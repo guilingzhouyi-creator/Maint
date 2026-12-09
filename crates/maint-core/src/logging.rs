@@ -258,6 +258,8 @@ struct MaintEventRecord<'a> {
     parent_op_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     domain: Option<&'a str>,
+    #[serde(rename = "sourceScope", skip_serializing_if = "Option::is_none")]
+    source_scope: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     outcome: Option<&'a str>,
     #[serde(rename = "durationMs", skip_serializing_if = "Option::is_none")]
@@ -273,6 +275,29 @@ struct MaintEventRecord<'a> {
     message: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     data: Option<&'a Value>,
+}
+
+/// Return `true` when `component` identifies a hosted third-party app, companion, or user extension task.
+#[must_use]
+pub fn is_third_party_component(component: &str) -> bool {
+    let low = component.trim().to_ascii_lowercase();
+    low.starts_with("companion:")
+        || low.starts_with("ext-task:")
+        || low.starts_with("ext:")
+        || low.starts_with("third-party:")
+        || low.starts_with("third_party:")
+}
+
+/// Classify a log event's origin tier as `"third_party"` vs `"core"`.
+#[must_use]
+pub fn component_source_scope(component: &str, domain: Option<&str>) -> &'static str {
+    if is_third_party_component(component)
+        || domain.is_some_and(|d| d.trim().eq_ignore_ascii_case("EXT"))
+    {
+        "third_party"
+    } else {
+        "core"
+    }
 }
 
 /// Parameters packed cleanly for `write_maint_event`.
@@ -350,7 +375,7 @@ fn storm_guard() -> &'static Mutex<LogStormGuard> {
     GUARD.get_or_init(|| Mutex::new(LogStormGuard::default()))
 }
 
-fn clean_log_message<'a>(raw: &'a str, redact_user_paths: bool) -> Cow<'a, str> {
+pub fn clean_log_message<'a>(raw: &'a str, redact_user_paths: bool) -> Cow<'a, str> {
     let red = redact_text_cow(raw);
     if matches!(&red, Cow::Owned(_)) {
         LOG_REDACTED_HITS.fetch_add(1, Ordering::Relaxed);
@@ -476,6 +501,7 @@ pub fn write_maint_event_meta_with(
         trace_id: eff_trace_id.as_deref(),
         parent_op_id: eff_parent_op_id.as_deref(),
         domain: Some(dom),
+        source_scope: Some(component_source_scope(ev.component, Some(dom))),
         outcome: meta.outcome.map(str::trim).filter(|s| !s.is_empty()),
         duration_ms: meta.duration_ms,
         sig_id: sig_id_opt.as_deref(),
@@ -556,21 +582,167 @@ pub fn append_rotating_component_lines_with<'a, I>(
 ) where
     I: IntoIterator<Item = &'a str>,
 {
-    use std::fmt::Write;
     let cfg = crate::cached_logging_policy(opts.main_dir);
     let parsed_lvl = LogLevel::parse_lossy(opts.level);
     if parsed_lvl.rank() < cfg.resolved_min_level(opts.component).rank() {
         return;
     }
+    append_component_lines_inner(
+        opts,
+        parsed_lvl,
+        lock,
+        cfg.component_rotation.max_file_bytes.max(4096),
+        cfg.component_rotation.keep_archives.max(1),
+        cfg.component_rotation.mirror_warn_error_to_central,
+        cfg.component_rotation.redact_lines,
+        cfg.redact_user_paths,
+    );
+}
 
+/// Write redacted, level-gated log lines into a dedicated third-party log stream (`logs\companions\<stem>.log`),
+/// isolating hosted app/task logs from core daemon streams while preserving optional `WARN+` central alerts.
+pub fn append_third_party_component_lines_with<'a, I>(
+    opts: AppendComponentLogOpts<'a, I>,
+    lock: &dyn LockPort,
+) where
+    I: IntoIterator<Item = &'a str>,
+{
+    append_third_party_component_lines_inner(opts, lock, true);
+}
+
+/// Write redacted, level-gated third-party log lines to the isolated companion log file only
+/// (without mirroring `WARN+` rows into `maintenance.jsonl`), used when callers emit their own
+/// structured `MaintEventMeta` record.
+pub fn append_third_party_component_lines_no_mirror_with<'a, I>(
+    opts: AppendComponentLogOpts<'a, I>,
+    lock: &dyn LockPort,
+) where
+    I: IntoIterator<Item = &'a str>,
+{
+    append_third_party_component_lines_inner(opts, lock, false);
+}
+
+fn append_third_party_component_lines_inner<'a, I>(
+    opts: AppendComponentLogOpts<'a, I>,
+    lock: &dyn LockPort,
+    allow_central_mirror: bool,
+) where
+    I: IntoIterator<Item = &'a str>,
+{
+    let cfg = crate::cached_logging_policy(opts.main_dir);
+    if !cfg.third_party.enabled {
+        return;
+    }
+    let parsed_lvl = LogLevel::parse_lossy(opts.level);
+    if parsed_lvl.rank() < cfg.resolved_min_level(opts.component).rank() {
+        return;
+    }
+    append_component_lines_inner(
+        opts,
+        parsed_lvl,
+        lock,
+        cfg.third_party.max_file_bytes.max(4096),
+        cfg.third_party.keep_archives.max(1),
+        allow_central_mirror && cfg.third_party.mirror_warn_error_to_central,
+        cfg.third_party.redact_lines,
+        cfg.redact_user_paths,
+    );
+}
+
+/// Resolve third-party log target inside `<out_dir>\logs\<separate_dir>\<stem>.log` and append one redacted line.
+#[allow(clippy::too_many_arguments)]
+pub fn append_third_party_component_log(
+    main_dir: &Path,
+    out_dir: &Path,
+    stem: &str,
+    component: &str,
+    level: &str,
+    msg: &str,
+    lock: &dyn LockPort,
+    elevated: bool,
+) {
+    append_third_party_component_log_with_mirror(
+        main_dir, out_dir, stem, component, level, msg, lock, elevated, true,
+    );
+}
+
+/// Same as [`append_third_party_component_log`], with explicit control over central `WARN+` mirroring.
+#[allow(clippy::too_many_arguments)]
+pub fn append_third_party_component_log_with_mirror(
+    main_dir: &Path,
+    out_dir: &Path,
+    stem: &str,
+    component: &str,
+    level: &str,
+    msg: &str,
+    lock: &dyn LockPort,
+    elevated: bool,
+    mirror_central: bool,
+) {
+    let cfg = crate::cached_logging_policy(main_dir);
+    let sep = cfg.third_party.separate_dir.trim();
+    let dir_name = if sep.is_empty() || sep.contains("..") || sep.contains(['/', '\\']) {
+        catalog::DIR_COMPANIONS
+    } else {
+        sep
+    };
+    let safe_stem: String = stem
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let clean_stem = safe_stem.trim_matches(['.', '_']);
+    let leaf = if clean_stem.is_empty() {
+        "companion"
+    } else {
+        clean_stem
+    };
+    let log_path = crate::OutPaths::new(out_dir)
+        .logs_dir()
+        .join(dir_name)
+        .join(format!("{leaf}.log"));
+    append_third_party_component_lines_inner(
+        AppendComponentLogOpts {
+            main_dir,
+            out_dir: Some(out_dir),
+            log_path: &log_path,
+            component,
+            level,
+            msgs: std::iter::once(msg),
+            elevated,
+        },
+        lock,
+        mirror_central,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_component_lines_inner<'a, I>(
+    opts: AppendComponentLogOpts<'a, I>,
+    parsed_lvl: LogLevel,
+    lock: &dyn LockPort,
+    max_bytes: u64,
+    keep: usize,
+    mirror_warn_err: bool,
+    redact_lines: bool,
+    redact_user_paths: bool,
+) where
+    I: IntoIterator<Item = &'a str>,
+{
+    use std::fmt::Write;
     let ts = Utc::now().format("%Y-%m-%d %H:%M:%SZ");
     let pid = std::process::id();
     let mut buf = String::new();
     let mut cleaned_msgs: Vec<String> = Vec::new();
-    let do_redact = cfg.component_rotation.redact_lines;
     for raw in opts.msgs {
-        let cleaned = if do_redact {
-            clean_log_message(raw, cfg.redact_user_paths).into_owned()
+        let cleaned = if redact_lines {
+            clean_log_message(raw, redact_user_paths).into_owned()
         } else {
             raw.to_owned()
         };
@@ -580,9 +752,7 @@ pub fn append_rotating_component_lines_with<'a, I>(
             parsed_lvl.as_str(),
             opts.component
         );
-        if cfg.component_rotation.mirror_warn_error_to_central
-            && parsed_lvl.rank() >= LogLevel::Warn.rank()
-        {
+        if mirror_warn_err && parsed_lvl.rank() >= LogLevel::Warn.rank() {
             cleaned_msgs.push(cleaned);
         }
     }
@@ -600,8 +770,6 @@ pub fn append_rotating_component_lines_with<'a, I>(
         catalog::IPC_MUTEX_COMPONENT_LOG,
         sha1_hex8(leaf)
     ));
-    let max_bytes = cfg.component_rotation.max_file_bytes.max(4096);
-    let keep = cfg.component_rotation.keep_archives.max(1);
     let mut pending: Option<PathBuf> = None;
     let lock_res = lock.with_lock(&mtx_name, 1000, &mut || {
         pending = rotate_log_file_defer_compress(opts.log_path, max_bytes, keep)

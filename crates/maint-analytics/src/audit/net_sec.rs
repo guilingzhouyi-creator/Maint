@@ -515,6 +515,9 @@ pub struct ManagedTaskHealthItem {
     pub missed_runs: Option<u32>,
     pub health_monitored: bool,
     pub healthy: bool,
+    pub optional: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub owner: String,
     pub issue: Option<String>,
 }
 
@@ -525,6 +528,8 @@ pub struct TaskCatalogHealthSummary {
     pub registered_count: usize,
     pub monitored_count: usize,
     pub unhealthy_count: usize,
+    pub optional_unregistered_count: usize,
+    pub optional_disabled_count: usize,
     pub failed_tasks: Vec<String>,
     pub stuck_tasks: Vec<String>,
     pub overdue_tasks: Vec<String>,
@@ -566,11 +571,19 @@ pub fn evaluate_catalog_tasks_health(
         if monitored {
             match hit {
                 None => {
-                    issue = Some("not_registered".to_owned());
+                    if tpl.optional {
+                        sum.optional_unregistered_count += 1;
+                    } else {
+                        issue = Some("not_registered".to_owned());
+                    }
                 }
                 Some(live) => {
                     if !live.enabled || live.state == TaskRunState::Disabled {
-                        issue = Some("disabled".to_owned());
+                        if tpl.optional {
+                            sum.optional_disabled_count += 1;
+                        } else {
+                            issue = Some("disabled".to_owned());
+                        }
                     } else if live.state == TaskRunState::Running
                         && tpl.health_check.max_running_sec > 0
                     {
@@ -637,13 +650,15 @@ pub fn evaluate_catalog_tasks_health(
             missed_runs: hit.and_then(|h| h.missed_runs),
             health_monitored: monitored,
             healthy,
+            optional: tpl.optional,
+            owner: tpl.owner.trim().to_owned(),
             issue,
         });
     }
     sum
 }
 
-pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value {
+pub(super) fn build_security_section(policy: &Policy, main_dir: &Path, out_dir: &Path) -> Value {
     let (def, tasks_res, mut orphan_audit, reliability_events, path_collisions, temp_uac_leftovers) =
         std::thread::scope(|s| {
             let h_def = s.spawn(query_defender_telemetry);
@@ -815,6 +830,29 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value 
         .collect();
     secret_env_keys.sort();
 
+    let probe_ctx = maint_win32::CompanionProbeContext::capture_for(&policy.companion_supervisors);
+    let mut comp_running = 0usize;
+    let mut comp_paused = 0usize;
+    let mut comp_optional = 0usize;
+    let mut comp_third_party = 0usize;
+    for spec in &policy.companion_supervisors {
+        if spec.optional {
+            comp_optional += 1;
+        }
+        if !spec.owner.trim().is_empty() || !spec.log_component.trim().is_empty() {
+            comp_third_party += 1;
+        }
+        if !spec.enabled {
+            continue;
+        }
+        let lp = maint_win32::probe_companion_health_in(Some(&probe_ctx), spec, Some(out_dir));
+        if lp.paused {
+            comp_paused += 1;
+        } else if lp.all_companions_up {
+            comp_running += 1;
+        }
+    }
+
     json!({
         "defenderRtpEnabled": def.rtp_enabled,
         "devDriveProtection": def.dev_drive_protection,
@@ -823,6 +861,13 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path) -> Value 
         "tempUacLeftovers": temp_uac_leftovers,
         "unregisteredHighestTasks": unreg_tasks,
         "managedTasksHealth": managed_tasks_health,
+        "companionSummary": {
+            "total": policy.companion_supervisors.len(),
+            "running": comp_running,
+            "paused": comp_paused,
+            "optional": comp_optional,
+            "thirdPartyCount": comp_third_party,
+        },
         "adminScriptsCount": admin_scripts_total,
         "adminScriptsBad": admin_scripts_bad,
         "orphanAudit": orphan_audit,

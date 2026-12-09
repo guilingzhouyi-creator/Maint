@@ -586,10 +586,75 @@ pub(crate) enum Cmd {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum CompanionCmd {
-    /// Inspect dependency ports, companion listeners, and pause state
+    /// Inspect dependency ports, companion listeners, pause state, and semantic HTTP liveness
     Status {
         #[arg(long)]
         id: Option<String>,
+        /// Skip semantic HTTP/JSON `liveness_checks` (TCP/PID checks only)
+        #[arg(long)]
+        no_liveness: bool,
+    },
+    /// Register/update a companion supervisor in `third-party-extensions.json` (`--user-scope`) or `policy.local.json` (use `--approve` to persist)
+    Register {
+        /// Inline JSON payload conforming to `CompanionSupervisorSpec`
+        #[arg(long)]
+        spec_json: Option<String>,
+        /// Path to a JSON file conforming to `CompanionSupervisorSpec`
+        #[arg(long)]
+        spec_file: Option<PathBuf>,
+        /// Persist into Medium-IL `config\third-party-extensions.json` instead of High-IL `policy.local.json`
+        #[arg(long)]
+        user_scope: bool,
+        /// Mark companion as optional (missing/stopped does not mark host audit degraded)
+        #[arg(long)]
+        optional: bool,
+        /// Logical owner/plugin group tag (e.g. `qq-agent-stack`)
+        #[arg(long)]
+        owner: Option<String>,
+        /// Override isolated log component/file stem (default `companion:<id>`)
+        #[arg(long)]
+        log_component: Option<String>,
+    },
+    /// Remove a registered companion supervisor by ID (use `--approve` to persist)
+    Remove {
+        #[arg(long)]
+        id: String,
+        /// Remove from `config\third-party-extensions.json` instead of `policy.local.json`
+        #[arg(long)]
+        user_scope: bool,
+    },
+    /// Tail isolated third-party companion log files under `logs\companions\`, cluster errors, or prune stale fragments
+    Logs {
+        #[arg(long)]
+        id: Option<String>,
+        /// Maximum tail lines per log file
+        #[arg(long, default_value_t = 50)]
+        lines: usize,
+        /// Also inspect files matching `app_log_globs` on matching companion specs
+        #[arg(long)]
+        include_app_logs: bool,
+        /// Aggregate & rank normalized `[ERROR|WARN|CRITICAL]` / `[E]` signatures across companion/app logs
+        #[arg(long)]
+        cluster_errors: bool,
+        /// Prune stale rotated files matching `app_log_globs` honoring `app_log_retention` (requires `--approve`)
+        #[arg(long)]
+        prune_app_logs: bool,
+    },
+    /// Set a Maint-managed TTL pause flag (`state\companion-pause-<id>.json`) to pause supervision safely (use `--approve`)
+    Pause {
+        #[arg(long)]
+        id: String,
+        /// Auto-expiry TTL in seconds (`0` = no automatic expiry)
+        #[arg(long, default_value_t = 600)]
+        ttl_sec: u64,
+        /// Human/agent reason recorded into the pause state & isolated companion log
+        #[arg(long)]
+        reason: Option<String>,
+    },
+    /// Clear a Maint-managed pause flag so normal supervision resumes (use `--approve`)
+    Resume {
+        #[arg(long)]
+        id: String,
     },
     /// Probe dependency (optionally waiting up to `--wait-sec`) and sync companion start/stop
     Sync {
@@ -730,7 +795,7 @@ pub(crate) enum TasksCmd {
         #[arg(long)]
         include_digest_task: bool,
     },
-    /// Register a single scheduled task via COM and persist to `tasks_catalog.custom_specs` (use `--approve` to apply)
+    /// Register a single scheduled task via COM and persist to `tasks_catalog.custom_specs` or `third-party-extensions.json` (`--user-scope`; use `--approve` to apply)
     Register {
         /// Inline JSON payload conforming to `ScheduledTaskTemplateSpec`
         #[arg(long)]
@@ -741,14 +806,29 @@ pub(crate) enum TasksCmd {
         /// Also record highest-privilege task into `elevation-registry.local.json`
         #[arg(long)]
         register_elevation: bool,
+        /// Persist into Medium-IL `config\third-party-extensions.json` (Limited RunLevel, shell wrappers blocked)
+        #[arg(long)]
+        user_scope: bool,
+        /// Mark task as optional (unregistered/disabled will not degrade catalog health)
+        #[arg(long)]
+        optional: bool,
+        /// Logical owner/plugin group tag (e.g. `qq-agent-stack`)
+        #[arg(long)]
+        owner: Option<String>,
+        /// Override isolated log component/file stem (default `ext-task:<id>`)
+        #[arg(long)]
+        log_component: Option<String>,
     },
     /// Unregister a single scheduled task via COM (use `--approve` to apply)
     Unregister {
         /// Catalog `id` or Task Scheduler path (e.g. `\MyTask`)
         target: String,
-        /// Keep entry in `tasks_catalog.custom_specs` instead of removing it
+        /// Keep entry in config instead of removing it
         #[arg(long)]
         keep_config: bool,
+        /// Only remove from `config\third-party-extensions.json` without touching High-IL `policy.local.json`
+        #[arg(long)]
+        user_scope: bool,
     },
     /// Trigger execution of a single scheduled task via COM (`IRegisteredTask::Run`)
     Run { target: String },
@@ -827,6 +907,9 @@ pub(crate) enum ReportCmd {
         op_id: Option<String>,
         #[arg(long)]
         trace_id: Option<String>,
+        /// Scope filter: `all`, `core`, or `third_party`
+        #[arg(long, value_parser = ["all", "core", "third_party"], default_value = "all")]
+        scope: String,
         #[arg(long)]
         no_external: bool,
         #[arg(long)]

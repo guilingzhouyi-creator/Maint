@@ -385,6 +385,11 @@ pub fn anomaly_domain(component: &str, message: &str) -> &'static str {
     if contains_any(&c, &["uac", "elev"]) || contains_any(message, &["CON-ELEV", "UAC_"]) {
         return "UAC";
     }
+    if crate::logging::is_third_party_component(&c)
+        || contains_any(message, &["companion=", "ext-task:", "third_party"])
+    {
+        return "EXT";
+    }
     if c.contains("audit") {
         return "AUDIT";
     }
@@ -406,6 +411,7 @@ pub fn domain_hint_cmd(domain: &str) -> String {
         "NET" => "audit --scope Network --agent-summary",
         "UAC" => "audit --scope Security --no-wsl --agent-summary",
         "AGENT" => "report logs --domain AGENT --agent-summary",
+        "EXT" => "report logs --scope third_party --agent-summary",
         _ => "report logs --hours 24 --agent-summary",
     };
     format!("\"{exe}\" {suffix}")

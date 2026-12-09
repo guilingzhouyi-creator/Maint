@@ -62,6 +62,10 @@ struct TasksManageArgs {
     task: Option<Value>,
     register_elevation: Option<bool>,
     remove_config: Option<bool>,
+    user_scope: Option<bool>,
+    optional: Option<bool>,
+    owner: Option<String>,
+    log_component: Option<String>,
     include_elevated: Option<bool>,
     include_digest_task: Option<bool>,
     dry_run: Option<bool>,
@@ -304,13 +308,24 @@ fn handle_maint_tasks(
             let tv = a.task.as_ref().ok_or_else(|| {
                 DispatchErr::Protocol(-32602, "missing `task` object for register".to_owned())
             })?;
-            let spec: maint_core::config::ScheduledTaskTemplateSpec =
+            let mut spec: maint_core::config::ScheduledTaskTemplateSpec =
                 serde_json::from_value(tv.clone()).map_err(MaintError::from)?;
-            serialize_tool_result(run_task_register(
+            if a.optional.unwrap_or(false) {
+                spec.optional = true;
+            }
+            if let Some(o) = a.owner {
+                spec.owner = o;
+            }
+            if let Some(lc) = a.log_component {
+                spec.log_component = lc;
+            }
+            serialize_tool_result(run_task_register_scoped(
                 main_dir,
+                None,
                 &pol,
                 spec,
                 a.register_elevation.unwrap_or(false),
+                a.user_scope.unwrap_or(false),
                 eff_dry,
             )?)
         }
@@ -318,11 +333,13 @@ fn handle_maint_tasks(
             let target = a.target.as_deref().ok_or_else(|| {
                 DispatchErr::Protocol(-32602, "missing `target` for unregister".to_owned())
             })?;
-            serialize_tool_result(run_task_unregister(
+            serialize_tool_result(run_task_unregister_scoped(
                 main_dir,
+                None,
                 &pol,
                 target,
                 a.remove_config.unwrap_or(true),
+                a.user_scope.unwrap_or(false),
                 eff_dry,
             )?)
         }

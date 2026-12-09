@@ -1,9 +1,14 @@
 use maint_analytics::audit::{evaluate_catalog_tasks_health, SCHED_NON_FAILURE_CODES};
 use maint_core::config::{
-    catalog, ElevationRegistry, ElevationTaskEntry, Policy, ScheduledTaskTemplateSpec,
+    catalog, ElevationRegistry, ElevationTaskEntry, OutPaths, Policy, ScheduledTaskTemplateSpec,
     TasksCatalogCfg,
 };
+use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::error::MaintError;
+use maint_core::third_party::{
+    load_third_party_extensions, merge_user_extensions_into_policy, save_third_party_extensions,
+    validate_third_party_safe_task, ThirdPartyExtensionsDoc,
+};
 use maint_win32::os_env::is_current_process_admin;
 use maint_win32::sync::NamedEvent;
 use maint_win32::win_tasks::{
@@ -14,7 +19,7 @@ use maint_win32::win_tasks::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TaskControlOp {
@@ -66,6 +71,10 @@ pub(crate) struct MaintTaskStatusRow {
     pub admin_required: bool,
     #[serde(rename = "canModify")]
     pub can_modify: bool,
+    #[serde(default)]
+    pub optional: bool,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub owner: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -198,7 +207,25 @@ fn row_from_live_and_template(ctx: TaskRowCtx<'_>) -> MaintTaskStatusRow {
         issue: ctx.health_issue,
         admin_required: eff_highest,
         can_modify: !eff_highest || ctx.is_admin,
+        optional: ctx.tpl.is_some_and(|t| t.optional),
+        owner: ctx
+            .tpl
+            .map(ScheduledTaskTemplateSpec::resolved_owner)
+            .unwrap_or_default()
+            .to_owned(),
     }
+}
+
+fn effective_policy_with_user_extensions(
+    main_dir: &Path,
+    out_dir_override: Option<&Path>,
+    policy: &Policy,
+) -> (PathBuf, Policy, ThirdPartyExtensionsDoc) {
+    let out_dir = resolve_out_dir_from_home(main_dir, out_dir_override);
+    let doc = load_third_party_extensions(&out_dir);
+    let mut eff = policy.clone();
+    let _ = merge_user_extensions_into_policy(&mut eff, &doc);
+    (out_dir, eff, doc)
 }
 
 fn signal_task_hot_reload(main_dir: &Path, policy: &Policy) -> Value {
@@ -215,8 +242,10 @@ pub(crate) fn run_tasks_status_filtered(
     include_digest_task: bool,
     target_filter: Option<&str>,
 ) -> anyhow::Result<MaintTasksReport> {
-    let templates = resolve_catalog_templates(policy);
-    let specs = build_task_specs_with_digest(main_dir, policy, true, include_digest_task);
+    let (_out_dir, eff_policy, _ext_doc) =
+        effective_policy_with_user_extensions(main_dir, None, policy);
+    let templates = resolve_catalog_templates(&eff_policy);
+    let specs = build_task_specs_with_digest(main_dir, &eff_policy, true, include_digest_task);
     let is_admin = is_current_process_admin();
     let filter_opt = target_filter.map(str::trim).filter(|s| !s.is_empty());
 
@@ -377,6 +406,11 @@ pub(crate) fn run_tasks_install_with_opts(
             issue: None,
             admin_required: spec.highest_run_level,
             can_modify: !spec.highest_run_level || is_admin,
+            optional: tpl_opt.is_some_and(|t| t.optional),
+            owner: tpl_opt
+                .map(ScheduledTaskTemplateSpec::resolved_owner)
+                .unwrap_or_default()
+                .to_owned(),
         });
     }
 
@@ -439,31 +473,75 @@ pub(crate) fn run_tasks_uninstall_with_opts(
     })
 }
 
-/// Register a single validated scheduled task template in Task Scheduler COM and `policy.local.json`.
+#[cfg(test)]
 pub(crate) fn run_task_register(
     main_dir: &Path,
     policy: &Policy,
+    spec: ScheduledTaskTemplateSpec,
+    register_elevation: bool,
+    dry_run: bool,
+) -> anyhow::Result<MaintTasksReport> {
+    run_task_register_scoped(
+        main_dir,
+        None,
+        policy,
+        spec,
+        register_elevation,
+        false,
+        dry_run,
+    )
+}
+
+/// Register a single validated scheduled task template in Task Scheduler COM and either
+/// Medium-IL `third-party-extensions.json` (`user_scope = true`) or `policy.local.json`.
+pub(crate) fn run_task_register_scoped(
+    main_dir: &Path,
+    out_dir_override: Option<&Path>,
+    policy: &Policy,
     mut spec: ScheduledTaskTemplateSpec,
     register_elevation: bool,
+    user_scope: bool,
     dry_run: bool,
 ) -> anyhow::Result<MaintTasksReport> {
     spec.task_path = normalize_task_path(&spec.task_path);
     spec.validate(false)?;
-
-    let mut next_custom = policy.tasks_catalog.custom_specs.clone();
-    next_custom.retain(|c| {
-        !c.id.trim().eq_ignore_ascii_case(spec.id.trim())
-            && !c
-                .task_path
-                .trim()
-                .eq_ignore_ascii_case(spec.task_path.trim())
-    });
-    next_custom.push(spec.clone());
-    TasksCatalogCfg {
-        specs: policy.tasks_catalog.specs.clone(),
-        custom_specs: next_custom.clone(),
+    if user_scope {
+        if register_elevation {
+            return Err(MaintError::InvalidConfig(
+                "`--register-elevation` is forbidden with `--user-scope`".to_owned(),
+            )
+            .into());
+        }
+        validate_third_party_safe_task(&spec)?;
     }
-    .validate()?;
+
+    let out_dir = resolve_out_dir_from_home(main_dir, out_dir_override);
+    let mut ext_doc = load_third_party_extensions(&out_dir);
+    let mut next_custom = policy.tasks_catalog.custom_specs.clone();
+    if user_scope {
+        ext_doc.third_party_tasks.retain(|c| {
+            !c.id.trim().eq_ignore_ascii_case(spec.id.trim())
+                && !c
+                    .task_path
+                    .trim()
+                    .eq_ignore_ascii_case(spec.task_path.trim())
+        });
+        ext_doc.third_party_tasks.push(spec.clone());
+    } else {
+        next_custom.retain(|c| {
+            !c.id.trim().eq_ignore_ascii_case(spec.id.trim())
+                && !c
+                    .task_path
+                    .trim()
+                    .eq_ignore_ascii_case(spec.task_path.trim())
+        });
+        next_custom.push(spec.clone());
+        TasksCatalogCfg {
+            specs: policy.tasks_catalog.specs.clone(),
+            custom_specs: next_custom.clone(),
+        }
+        .validate()?;
+    }
 
     let is_admin = is_current_process_admin();
     if spec.highest_run_level && !is_admin && !dry_run {
@@ -491,12 +569,22 @@ pub(crate) fn run_task_register(
         if spec.highest_run_level && !is_admin {
             skipped.push(format!("{}(requires-admin)", win_spec.task_path));
         }
+        let target_store = if user_scope {
+            Some(
+                OutPaths::new(&out_dir)
+                    .third_party_extensions()
+                    .display()
+                    .to_string(),
+            )
+        } else {
+            None
+        };
         return Ok(MaintTasksReport {
             ok: true,
             action: "register".to_owned(),
             dry_run: true,
             persisted: Some(false),
-            policy_local_path: None,
+            policy_local_path: target_store,
             hot_reload_signaled: Some(json!({ "user": false, "sys": false })),
             tasks: vec![row_from_live_and_template(TaskRowCtx {
                 tpl: Some(&spec),
@@ -520,13 +608,18 @@ pub(crate) fn run_task_register(
         let _ = set_scheduled_task_enabled(&win_spec.task_path, false);
     }
 
-    let custom_val = serde_json::to_value(&next_custom)?;
-    let local_p = maint_core::pool::update_policy_local_overlay(
-        main_dir,
-        &[("/tasks_catalog/custom_specs", custom_val)],
-    )?;
+    let local_p = if user_scope {
+        save_third_party_extensions(&out_dir, &ext_doc)?;
+        OutPaths::new(&out_dir).third_party_extensions()
+    } else {
+        let custom_val = serde_json::to_value(&next_custom)?;
+        maint_core::pool::update_policy_local_overlay(
+            main_dir,
+            &[("/tasks_catalog/custom_specs", custom_val)],
+        )?
+    };
 
-    if register_elevation && spec.highest_run_level {
+    if !user_scope && register_elevation && spec.highest_run_level {
         let reg_base = policy.resolve_cfg_path(
             &policy.elevation_registry_path,
             main_dir,
@@ -581,19 +674,24 @@ pub(crate) fn run_task_register(
     })
 }
 
-/// Unregister a single scheduled task via COM and optionally prune it from `custom_specs`.
-pub(crate) fn run_task_unregister(
+/// Unregister a single scheduled task via COM and prune it from `third-party-extensions.json`
+/// and/or `policy.local.json` (`user_scope = true` only touches `third-party-extensions.json`).
+pub(crate) fn run_task_unregister_scoped(
     main_dir: &Path,
+    out_dir_override: Option<&Path>,
     policy: &Policy,
     target: &str,
     remove_config: bool,
+    user_scope: bool,
     dry_run: bool,
 ) -> anyhow::Result<MaintTasksReport> {
     let t = target.trim();
     if t.is_empty() {
         return Err(MaintError::InvalidConfig("missing task `target`".to_owned()).into());
     }
-    let templates = resolve_catalog_templates(policy);
+    let (out_dir, eff_policy, mut ext_doc) =
+        effective_policy_with_user_extensions(main_dir, out_dir_override, policy);
+    let templates = resolve_catalog_templates(&eff_policy);
     let matched_tpl = templates.iter().find(|tpl| target_matches_template(tpl, t));
     let task_path = matched_tpl
         .map(|tpl| tpl.task_path.clone())
@@ -651,22 +749,41 @@ pub(crate) fn run_task_unregister(
     let mut policy_local_path = None;
     let mut hot_reload = None;
     if remove_config {
-        let mut next_custom = policy.tasks_catalog.custom_specs.clone();
-        let before = next_custom.len();
-        next_custom.retain(|c| {
+        let ext_before = ext_doc.third_party_tasks.len();
+        ext_doc.third_party_tasks.retain(|c| {
             !target_matches_template(c, t) && !c.task_path.trim().eq_ignore_ascii_case(&task_path)
         });
-        if next_custom.len() != before {
-            let local_p = maint_core::pool::update_policy_local_overlay(
-                main_dir,
-                &[(
-                    "/tasks_catalog/custom_specs",
-                    serde_json::to_value(&next_custom)?,
-                )],
-            )?;
+        if ext_doc.third_party_tasks.len() != ext_before {
+            save_third_party_extensions(&out_dir, &ext_doc)?;
             persisted = true;
-            policy_local_path = Some(local_p.display().to_string());
+            policy_local_path = Some(
+                OutPaths::new(&out_dir)
+                    .third_party_extensions()
+                    .display()
+                    .to_string(),
+            );
             hot_reload = Some(signal_task_hot_reload(main_dir, policy));
+        }
+
+        if !user_scope {
+            let mut next_custom = policy.tasks_catalog.custom_specs.clone();
+            let before = next_custom.len();
+            next_custom.retain(|c| {
+                !target_matches_template(c, t)
+                    && !c.task_path.trim().eq_ignore_ascii_case(&task_path)
+            });
+            if next_custom.len() != before {
+                let local_p = maint_core::pool::update_policy_local_overlay(
+                    main_dir,
+                    &[(
+                        "/tasks_catalog/custom_specs",
+                        serde_json::to_value(&next_custom)?,
+                    )],
+                )?;
+                persisted = true;
+                policy_local_path = Some(local_p.display().to_string());
+                hot_reload = Some(signal_task_hot_reload(main_dir, policy));
+            }
         }
     }
 
@@ -696,7 +813,9 @@ pub(crate) fn run_task_control(
     if t.is_empty() {
         return Err(MaintError::InvalidConfig("missing task `target`".to_owned()).into());
     }
-    let templates = resolve_catalog_templates(policy);
+    let (_out_dir, eff_policy, _ext_doc) =
+        effective_policy_with_user_extensions(main_dir, None, policy);
+    let templates = resolve_catalog_templates(&eff_policy);
     let matched_tpl = templates.iter().find(|tpl| target_matches_template(tpl, t));
     let task_path = matched_tpl
         .map(|tpl| tpl.task_path.clone())
@@ -896,5 +1015,52 @@ mod tests {
             ..Default::default()
         };
         assert!(run_task_register(Path::new(r"C:\MaintHome"), &pol, bad, false, true).is_err());
+
+        let opt_user = ScheduledTaskTemplateSpec {
+            id: "ext_probe".to_owned(),
+            task_path: r"\Ext-Probe".to_owned(),
+            description: "Optional user probe".to_owned(),
+            target_binary: r"C:\Tools\python.exe".to_owned(),
+            arguments: r"probe.py".to_owned(),
+            trigger_kind: "interval".to_owned(),
+            repetition_interval_iso: Some("PT10M".to_owned()),
+            optional: true,
+            owner: "qq-agent-stack".to_owned(),
+            ..Default::default()
+        };
+        let user_rep = run_task_register_scoped(
+            Path::new(r"C:\MaintHome"),
+            None,
+            &pol,
+            opt_user,
+            false,
+            true,
+            true,
+        );
+        assert!(user_rep.is_ok());
+        if let Ok(rep) = user_rep {
+            assert!(rep.tasks[0].optional);
+            assert_eq!(rep.tasks[0].owner, "qq-agent-stack");
+        }
+
+        let unsafe_elev = ScheduledTaskTemplateSpec {
+            id: "bad_elev".to_owned(),
+            task_path: r"\Ext-Elev".to_owned(),
+            target_binary: r"C:\Tools\python.exe".to_owned(),
+            highest_run_level: true,
+            trigger_kind: "interval".to_owned(),
+            repetition_interval_iso: Some("PT10M".to_owned()),
+            ..Default::default()
+        };
+        assert!(run_task_register_scoped(
+            Path::new(r"C:\MaintHome"),
+            None,
+            &pol,
+            unsafe_elev,
+            false,
+            true,
+            true,
+        )
+        .is_err());
     }
 }

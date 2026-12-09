@@ -143,6 +143,23 @@ mod tests {
         assert_eq!(summary.unhealthy_count, 2);
         assert_eq!(summary.failed_tasks, vec![r"\T-Fail".to_owned()]);
         assert_eq!(summary.stuck_tasks, vec![r"\T-Stuck".to_owned()]);
+
+        let opt_missing = ScheduledTaskTemplateSpec {
+            id: "opt_third_party".to_owned(),
+            task_path: r"\Maint-Ext\OptBot".to_owned(),
+            optional: true,
+            owner: "demo-bot".to_owned(),
+            health_check: TaskHealthPolicyCfg {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let opt_sum = super::evaluate_catalog_tasks_health(&[opt_missing], &[], now);
+        assert_eq!(opt_sum.unhealthy_count, 0);
+        assert_eq!(opt_sum.optional_unregistered_count, 1);
+        assert!(opt_sum.items[0].healthy);
+        assert!(opt_sum.items[0].optional);
     }
 
     #[test]

@@ -106,6 +106,7 @@ pub(super) struct ClusterAccum {
     pub(super) op_ids: HashSet<String>,
     pub(super) sample_msg: String,
     pub(super) hint_cmd: String,
+    pub(super) source_scope: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -117,6 +118,7 @@ pub struct LogFilterOpts {
     pub op_id: String,
     pub trace_id: String,
     pub include_external: bool,
+    pub source_scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -149,6 +151,8 @@ pub struct LogCluster {
     pub sample_msg: String,
     #[serde(rename = "hintCmd")]
     pub hint_cmd: String,
+    #[serde(rename = "sourceScope", default)]
+    pub source_scope: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -162,6 +166,8 @@ pub struct RecentWarnErr {
     pub op_id: String,
     #[serde(rename = "suppressedCount", skip_serializing_if = "Option::is_none")]
     pub suppressed_count: Option<u64>,
+    #[serde(rename = "sourceScope", default)]
+    pub source_scope: String,
     pub message: String,
 }
 
@@ -218,6 +224,8 @@ pub struct OpTraceEntry {
     pub duration_ms: Option<u64>,
     #[serde(rename = "suppressedCount", skip_serializing_if = "Option::is_none")]
     pub suppressed_count: Option<u64>,
+    #[serde(rename = "sourceScope", default)]
+    pub source_scope: String,
     pub message: String,
 }
 
@@ -233,6 +241,10 @@ pub struct LogHealthSnapshot {
     pub central_jsonl_bytes: u64,
     #[serde(rename = "pendingCompressFiles")]
     pub pending_compress_files: usize,
+    #[serde(rename = "thirdPartyStorageMb", default)]
+    pub third_party_storage_mb: f64,
+    #[serde(rename = "thirdPartyLogFiles", default)]
+    pub third_party_log_files: usize,
     #[serde(rename = "runtimeMetrics")]
     pub runtime_metrics: maint_core::logging::LogRuntimeSnapshot,
 }
@@ -245,6 +257,8 @@ pub struct LastByComponentEntry {
     pub domain: String,
     #[serde(rename = "opId")]
     pub op_id: String,
+    #[serde(rename = "sourceScope", default)]
+    pub source_scope: String,
     pub msg: String,
 }
 
@@ -266,6 +280,8 @@ pub struct LogAnalyticsReport {
     pub by_component: BTreeMap<String, usize>,
     #[serde(rename = "byDomain")]
     pub by_domain: BTreeMap<String, DomainCount>,
+    #[serde(rename = "bySourceScope", default)]
+    pub by_source_scope: BTreeMap<String, usize>,
     #[serde(rename = "warnErrorCount")]
     pub warn_error_count: usize,
     #[serde(rename = "uniqueClustersCount")]

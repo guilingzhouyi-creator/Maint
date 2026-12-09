@@ -100,6 +100,9 @@ pub fn format_logs_agent_summary_value(an: &LogAnalyticsReport, op_id: &str) -> 
         if !dom_summary.is_empty() {
             root.insert("byDomWarn".to_owned(), Value::Object(dom_summary.clone()));
         }
+        if an.by_source_scope.values().any(|&v| v > 0) {
+            root.insert("byScope".to_owned(), json!(an.by_source_scope));
+        }
         if !cl.is_empty() {
             root.insert("clusters".to_owned(), Value::Array(cl.to_vec()));
         }
@@ -325,6 +328,7 @@ mod tests {
                 op_count: 1,
                 sample_msg: "circuit breaker open".to_owned(),
                 hint_cmd: "maint audit --scope Network".to_owned(),
+                source_scope: "core".to_owned(),
             }],
             recent_warn_errors: Vec::new(),
             correlated_spikes: Vec::new(),
@@ -332,6 +336,7 @@ mod tests {
             op_trace: Vec::new(),
             last_by_component: BTreeMap::new(),
             recent_incidents: Vec::new(),
+            by_source_scope: BTreeMap::new(),
             log_health: Default::default(),
             top_next_cmd: "maint audit --scope Network".to_owned(),
         };

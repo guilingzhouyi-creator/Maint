@@ -148,6 +148,39 @@ impl Default for ComponentRotationCfg {
     }
 }
 
+/// Separate logging configuration for hosted third-party apps, companions, and optional user tasks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThirdPartyLogCfg {
+    pub enabled: bool,
+    #[serde(rename = "separateDir")]
+    pub separate_dir: String,
+    #[serde(rename = "defaultMinLevel")]
+    pub default_min_level: String,
+    #[serde(rename = "maxFileBytes")]
+    pub max_file_bytes: u64,
+    #[serde(rename = "keepArchives")]
+    pub keep_archives: usize,
+    #[serde(rename = "mirrorWarnErrorToCentral")]
+    pub mirror_warn_error_to_central: bool,
+    #[serde(rename = "redactLines")]
+    pub redact_lines: bool,
+}
+
+impl Default for ThirdPartyLogCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            separate_dir: catalog::DIR_COMPANIONS.to_owned(),
+            default_min_level: "INFO".to_owned(),
+            max_file_bytes: 2_097_152,
+            keep_archives: 4,
+            mirror_warn_error_to_central: true,
+            redact_lines: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WinEventLogCfg {
@@ -199,6 +232,8 @@ pub struct LoggingPolicy {
     pub redact_user_paths: bool,
     #[serde(rename = "componentRotation")]
     pub component_rotation: ComponentRotationCfg,
+    #[serde(rename = "thirdParty")]
+    pub third_party: ThirdPartyLogCfg,
     #[serde(rename = "winEventLog")]
     pub win_event_log: WinEventLogCfg,
     #[serde(rename = "historyMetricsMaxRows")]
@@ -237,6 +272,7 @@ impl Default for LoggingPolicy {
             storm_burst_cache_size: 64,
             redact_user_paths: false,
             component_rotation: ComponentRotationCfg::default(),
+            third_party: ThirdPartyLogCfg::default(),
             win_event_log: WinEventLogCfg::default(),
             history_metrics_max_rows: 90,
             boot_snapshots_max_rows: 30,
@@ -371,6 +407,29 @@ impl LoggingPolicy {
                 "componentRotation.keepArchives must be >= 1".to_owned(),
             ));
         }
+        if crate::logging::LogLevel::parse_strict(&self.third_party.default_min_level).is_none() {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid LoggingPolicy.thirdParty.defaultMinLevel `{}`",
+                self.third_party.default_min_level
+            )));
+        }
+        let sd = self.third_party.separate_dir.trim();
+        if sd.is_empty() || sd.contains("..") || sd.contains(['/', '\\', ':', '\0']) {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid LoggingPolicy.thirdParty.separateDir `{}`",
+                self.third_party.separate_dir
+            )));
+        }
+        if self.third_party.max_file_bytes < 4096 {
+            return Err(MaintError::InvalidConfig(
+                "thirdParty.maxFileBytes must be >= 4096".to_owned(),
+            ));
+        }
+        if self.third_party.keep_archives < 1 {
+            return Err(MaintError::InvalidConfig(
+                "thirdParty.keepArchives must be >= 1".to_owned(),
+            ));
+        }
         Ok(())
     }
 
@@ -384,6 +443,13 @@ impl LoggingPolicy {
                 .find(|(k, _)| k.eq_ignore_ascii_case(component))
             {
                 if let Some(parsed) = crate::logging::LogLevel::parse_strict(lv) {
+                    return parsed;
+                }
+            }
+            if crate::logging::is_third_party_component(component) {
+                if let Some(parsed) =
+                    crate::logging::LogLevel::parse_strict(&self.third_party.default_min_level)
+                {
                     return parsed;
                 }
             }

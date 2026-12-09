@@ -192,9 +192,9 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
         Cmd::Zones { action } => {
             crate::agent_ops::cmd_zones(action, main_dir, g_dry, g_approve, g_fmt, g_agent)
         }
-        Cmd::Companion { action } => {
-            crate::ops_companion::cmd_companion(action, main_dir, g_dry, g_fmt, g_agent, g_quiet)
-        }
+        Cmd::Companion { action } => crate::ops_companion::cmd_companion(
+            action, main_dir, &out_dir, g_dry, g_approve, g_fmt, g_agent, g_quiet,
+        ),
         Cmd::McpServe { profile } => run_mcp_serve(
             main_dir,
             &out_dir,
@@ -474,6 +474,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 domain,
                 op_id,
                 trace_id,
+                scope,
                 no_external,
                 json_only,
             } => {
@@ -488,6 +489,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                         op_id: op_id.clone().unwrap_or_default(),
                         trace_id: trace_id.unwrap_or_default(),
                         include_external: !no_external,
+                        source_scope: Some(scope),
                     },
                 )?;
                 let op = op_id.as_deref().unwrap_or("");

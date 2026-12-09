@@ -631,6 +631,7 @@ pub(super) fn handle_http_conn(
                 op_id: op_id.clone(),
                 trace_id,
                 include_external: parse_query_bool(target, "includeExternal").unwrap_or(false),
+                source_scope: parse_query_param(target, "scope"),
             };
             match crate::logs::get_maint_log_analytics(
                 Some(&shared.out_dir),

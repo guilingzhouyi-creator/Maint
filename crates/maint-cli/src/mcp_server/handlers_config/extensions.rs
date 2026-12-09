@@ -12,6 +12,7 @@ struct ExtensionsArgs {
     approve: Option<bool>,
     force: Option<bool>,
     merge_objects: Option<bool>,
+    user_scope: Option<bool>,
     adapter: Option<Value>,
     id: Option<String>,
     enabled: Option<bool>,
@@ -20,6 +21,11 @@ struct ExtensionsArgs {
     companion: Option<Value>,
     wait_sec: Option<u64>,
     stop_if_dep_down: Option<bool>,
+    ttl_sec: Option<u64>,
+    reason: Option<String>,
+    include_app_logs: Option<bool>,
+    cluster_errors: Option<bool>,
+    lines: Option<usize>,
     component: Option<String>,
     config: Option<Value>,
     session_policy: Option<Value>,
@@ -163,10 +169,61 @@ pub(crate) fn handle_maint_extensions(
         }
         "list_companions" => {
             let rep = crate::ops_companion::execute_companion_report(
-                crate::cli_args::CompanionCmd::Status { id: parsed.id },
+                crate::cli_args::CompanionCmd::Status {
+                    id: parsed.id,
+                    no_liveness: false,
+                },
+                main_dir,
+                out_dir,
                 &current_pol,
                 true,
-            );
+                false,
+            )?;
+            Ok(serde_json::to_value(rep).map_err(MaintError::from)?)
+        }
+        "companion_logs" => {
+            let rep = crate::ops_companion::execute_companion_report(
+                crate::cli_args::CompanionCmd::Logs {
+                    id: parsed.id,
+                    lines: parsed.lines.unwrap_or(50),
+                    include_app_logs: parsed.include_app_logs.unwrap_or(false),
+                    cluster_errors: parsed.cluster_errors.unwrap_or(false),
+                    prune_app_logs: false,
+                },
+                main_dir,
+                out_dir,
+                &current_pol,
+                true,
+                false,
+            )?;
+            Ok(serde_json::to_value(rep).map_err(MaintError::from)?)
+        }
+        "pause_companion" | "resume_companion" => {
+            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+            let approve = parsed.approve.unwrap_or(false);
+            let eff_dry = dry_run || !approve;
+            let id_raw = parsed.id.as_deref().ok_or_else(|| {
+                MaintError::InvalidConfig(format!("missing companion `id` for {action}"))
+            })?;
+            let rep = if action == "pause_companion" {
+                crate::ops_companion::pause_companion_spec(
+                    main_dir,
+                    out_dir,
+                    &current_pol,
+                    id_raw,
+                    parsed.ttl_sec.unwrap_or(600),
+                    parsed.reason.as_deref().unwrap_or("mcp-pause"),
+                    eff_dry,
+                )?
+            } else {
+                crate::ops_companion::resume_companion_spec(
+                    main_dir,
+                    out_dir,
+                    &current_pol,
+                    id_raw,
+                    eff_dry,
+                )?
+            };
             Ok(serde_json::to_value(rep).map_err(MaintError::from)?)
         }
         "sync_companion" | "stop_companion" => {
@@ -182,7 +239,50 @@ pub(crate) fn handle_maint_extensions(
             } else {
                 crate::cli_args::CompanionCmd::Stop { id: parsed.id }
             };
-            let rep = crate::ops_companion::execute_companion_report(cmd, &current_pol, eff_dry);
+            let rep = crate::ops_companion::execute_companion_report(
+                cmd,
+                main_dir,
+                out_dir,
+                &current_pol,
+                eff_dry,
+                approve,
+            )?;
+            Ok(serde_json::to_value(rep).map_err(MaintError::from)?)
+        }
+        "upsert_companion" if parsed.user_scope.unwrap_or(false) => {
+            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+            let approve = parsed.approve.unwrap_or(false);
+            let eff_dry = dry_run || !approve;
+            let cv = parsed.companion.as_ref().ok_or_else(|| {
+                MaintError::InvalidConfig("missing `companion` object".to_owned())
+            })?;
+            let spec: maint_core::config::CompanionSupervisorSpec =
+                serde_json::from_value(cv.clone()).map_err(MaintError::from)?;
+            let rep = crate::ops_companion::upsert_companion_spec(
+                main_dir,
+                out_dir,
+                &current_pol,
+                spec,
+                true,
+                eff_dry,
+            )?;
+            Ok(serde_json::to_value(rep).map_err(MaintError::from)?)
+        }
+        "remove_companion" if parsed.user_scope.unwrap_or(false) => {
+            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+            let approve = parsed.approve.unwrap_or(false);
+            let eff_dry = dry_run || !approve;
+            let id_raw = parsed.id.as_deref().ok_or_else(|| {
+                MaintError::InvalidConfig("missing companion `id` for remove_companion".to_owned())
+            })?;
+            let rep = crate::ops_companion::remove_companion_spec(
+                main_dir,
+                out_dir,
+                &current_pol,
+                id_raw,
+                true,
+                eff_dry,
+            )?;
             Ok(serde_json::to_value(rep).map_err(MaintError::from)?)
         }
         "discover_optional" => {

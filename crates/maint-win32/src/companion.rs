@@ -1,13 +1,27 @@
-use crate::memory_pdh::find_matching_process_pids_ci;
-use crate::network_win::{query_listening_port_set, tcp_connect_probe};
+use crate::memory_pdh::{any_process_matches_ci, snapshot_processes_soa};
+use crate::network_win::{query_listening_port_set, tcp_connect_probe, winhttp_request};
 use crate::os_env::hidden_command;
-use maint_core::config::{expand_env_vars, CompanionSupervisorSpec};
+use maint_core::config::{
+    expand_env_vars, CompanionLivenessProbeSpec, CompanionSupervisorSpec, CompanionWatchReloadCfg,
+    OutPaths,
+};
 use maint_core::sync::read_json_no_bom;
 use serde::Serialize;
 use serde_json::Value;
-use std::path::Path;
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompanionLivenessLive {
+    pub id: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    pub detail: String,
+}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,9 +33,12 @@ pub struct CompanionLiveProbe {
     pub dependency_proc_alive: bool,
     pub all_companions_up: bool,
     pub any_companion_up: bool,
+    pub semantic_healthy: bool,
     pub listening_ports: Vec<u16>,
     pub paused: bool,
     pub paused_by: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub liveness: Vec<CompanionLivenessLive>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,7 +155,7 @@ pub fn evaluate_companion_transition(
     CompanionAction::Stop
 }
 
-fn check_pause_flag_active(path: &Path) -> bool {
+fn check_pause_flag_active_at(path: &Path, now_unix: i64) -> bool {
     if !path.is_file() {
         return false;
     }
@@ -146,10 +163,153 @@ fn check_pause_flag_active(path: &Path) -> bool {
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
     {
-        return read_json_no_bom::<Value>(path)
-            .is_ok_and(|v| v.get("enabled").and_then(Value::as_bool).unwrap_or(false));
+        let Ok(v) = read_json_no_bom::<Value>(path) else {
+            return false;
+        };
+        if !v.get("enabled").and_then(Value::as_bool).unwrap_or(false) {
+            return false;
+        }
+        let exp = v
+            .get("expires_at")
+            .or_else(|| v.get("expiresAt"))
+            .and_then(|x| {
+                x.as_i64()
+                    .or_else(|| x.as_f64().map(|f| f as i64))
+                    .or_else(|| x.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+            })
+            .unwrap_or(0);
+        if exp > 0 && now_unix >= exp {
+            return false;
+        }
+        if let Some(iso) = v
+            .get("expiresAtUtc")
+            .or_else(|| v.get("expires_at_utc"))
+            .and_then(Value::as_str)
+        {
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso.trim()) {
+                if now_unix >= dt.timestamp() {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
     true
+}
+
+fn check_pause_flag_active(path: &Path) -> bool {
+    check_pause_flag_active_at(path, chrono::Utc::now().timestamp())
+}
+
+fn resolve_bearer_token(env_key: &str, env_file: &str) -> Option<String> {
+    let key = env_key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    if let Ok(v) = std::env::var(key) {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(t.to_owned());
+        }
+    }
+    let ef = env_file.trim();
+    if ef.is_empty() {
+        return None;
+    }
+    let expanded = expand_env_vars(ef);
+    let raw = std::fs::read_to_string(expanded).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let clean = trimmed.strip_prefix("export ").unwrap_or(trimmed).trim();
+        if let Some((k, v)) = clean.split_once('=') {
+            if k.trim() == key {
+                let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+                if !val.is_empty() {
+                    return Some(val.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Evaluate HTTP status & RFC 6901 JSON Pointer assertions for a semantic keep-alive probe.
+#[must_use]
+pub fn evaluate_liveness_response(
+    probe: &CompanionLivenessProbeSpec,
+    status: u16,
+    body: &[u8],
+) -> (bool, String) {
+    let want_status = probe.resolved_expected_status();
+    if status != want_status {
+        return (
+            false,
+            format!("http_status={status} expected={want_status}"),
+        );
+    }
+    if probe.json_equals.is_empty() {
+        return (true, format!("http_status={status}"));
+    }
+    let Ok(json_val) = serde_json::from_slice::<Value>(body) else {
+        return (false, "invalid_json_response".to_owned());
+    };
+    for (ptr, expected) in &probe.json_equals {
+        match json_val.pointer(ptr) {
+            Some(actual) if actual == expected => {}
+            Some(actual) => {
+                return (
+                    false,
+                    format!("pointer={ptr} got={actual} expected={expected}"),
+                );
+            }
+            None => {
+                return (false, format!("missing_pointer={ptr} expected={expected}"));
+            }
+        }
+    }
+    (
+        true,
+        format!(
+            "http_status={status} assertions={}",
+            probe.json_equals.len()
+        ),
+    )
+}
+
+/// Execute a configured loopback/HTTP + JSON semantic liveness probe directly via WinHTTP.
+#[must_use]
+pub fn probe_companion_liveness_check(probe: &CompanionLivenessProbeSpec) -> CompanionLivenessLive {
+    let url = expand_env_vars(probe.url.trim());
+    let hdr = resolve_bearer_token(&probe.bearer_token_env, &probe.env_file)
+        .map(|tok| format!("Authorization: Bearer {tok}\r\n"));
+    let timeout_i32 = i32::try_from(probe.resolved_timeout_ms()).unwrap_or(3000);
+    match winhttp_request(
+        probe.resolved_method(),
+        &url,
+        None,
+        hdr.as_deref(),
+        timeout_i32,
+    ) {
+        Ok(resp) => {
+            let status_u16 = u16::try_from(resp.status).unwrap_or(0);
+            let (ok, detail) = evaluate_liveness_response(probe, status_u16, &resp.body);
+            CompanionLivenessLive {
+                id: probe.id.clone(),
+                ok,
+                status: Some(status_u16),
+                detail,
+            }
+        }
+        Err(e) => CompanionLivenessLive {
+            id: probe.id.clone(),
+            ok: false,
+            status: None,
+            detail: format!("request_error={e}"),
+        },
+    }
 }
 
 #[inline]
@@ -158,21 +318,78 @@ fn is_loopback_host(host: &str) -> bool {
     trimmed == "127.0.0.1" || trimmed == "::1" || trimmed.eq_ignore_ascii_case("localhost")
 }
 
+/// Single-pass OS snapshot reused across multiple companion probes in one daemon/CLI tick.
+#[derive(Debug, Default)]
+pub struct CompanionProbeContext {
+    pub listen_ports: Option<HashSet<u16>>,
+    pub proc_names_lower: Option<HashSet<String>>,
+}
+
+impl CompanionProbeContext {
+    /// Capture only the kernel tables actually referenced by enabled `specs`.
+    #[must_use]
+    pub fn capture_for(specs: &[CompanionSupervisorSpec]) -> Self {
+        let need_ports = specs
+            .iter()
+            .any(|s| s.enabled && s.resolved_probe_mode() != "tcp_connect");
+        let need_procs = specs
+            .iter()
+            .any(|s| s.enabled && !s.dep_process_name.trim().is_empty());
+        let listen_ports = need_ports.then(query_listening_port_set);
+        let proc_names_lower = need_procs.then(|| {
+            snapshot_processes_soa()
+                .iter()
+                .map(|r| r.name_lower.to_owned())
+                .collect()
+        });
+        Self {
+            listen_ports,
+            proc_names_lower,
+        }
+    }
+
+    fn process_alive(&self, dep_proc: &str) -> Option<bool> {
+        let procs = self.proc_names_lower.as_ref()?;
+        let target = dep_proc.trim().to_ascii_lowercase();
+        let target_stem = target.strip_suffix(".exe").unwrap_or(&target);
+        Some(procs.iter().any(|n| {
+            let n_stem = n.strip_suffix(".exe").unwrap_or(n);
+            n == &target || n_stem == target_stem
+        }))
+    }
+}
+
 /// Probe dependency reachability, companion readiness ports, and pause flags cleanly without spawning children.
 #[must_use]
 pub fn probe_companion_health(spec: &CompanionSupervisorSpec) -> CompanionLiveProbe {
+    probe_companion_health_in(None, spec, None)
+}
+
+/// Same as [`probe_companion_health`], reusing a captured [`CompanionProbeContext`] and checking Maint pause flags under `out_dir`.
+#[must_use]
+pub fn probe_companion_health_in(
+    ctx: Option<&CompanionProbeContext>,
+    spec: &CompanionSupervisorSpec,
+    out_dir: Option<&Path>,
+) -> CompanionLiveProbe {
     let host = spec.resolved_dep_host();
     let timeout_ms = spec.resolved_probe_timeout_ms();
     let probe_mode = spec.resolved_probe_mode();
     let use_listen_table = probe_mode != "tcp_connect";
+    let owned_ports;
     let listen_ports = if use_listen_table {
-        Some(query_listening_port_set())
+        if let Some(c) = ctx.and_then(|c| c.listen_ports.as_ref()) {
+            Some(c)
+        } else {
+            owned_ports = query_listening_port_set();
+            Some(&owned_ports)
+        }
     } else {
         None
     };
 
     let dep_port_ok = if spec.dep_port > 0 {
-        if let Some(ref set) = listen_ports {
+        if let Some(set) = listen_ports {
             if probe_mode == "listen_socket" || is_loopback_host(host) {
                 set.contains(&spec.dep_port)
             } else {
@@ -186,8 +403,10 @@ pub fn probe_companion_health(spec: &CompanionSupervisorSpec) -> CompanionLivePr
     };
     let dep_proc_ok = if spec.dep_process_name.trim().is_empty() {
         true
+    } else if let Some(hit) = ctx.and_then(|c| c.process_alive(&spec.dep_process_name)) {
+        hit
     } else {
-        !find_matching_process_pids_ci(&[spec.dep_process_name.trim().to_owned()], &[]).is_empty()
+        any_process_matches_ci(&[spec.dep_process_name.trim().to_owned()], &[])
     };
     let dep_up = (spec.dep_port > 0 || !spec.dep_process_name.trim().is_empty())
         && dep_port_ok
@@ -198,7 +417,7 @@ pub fn probe_companion_health(spec: &CompanionSupervisorSpec) -> CompanionLivePr
         if p == 0 {
             continue;
         }
-        let open = match &listen_ports {
+        let open = match listen_ports {
             Some(set) => set.contains(&p),
             None => tcp_connect_probe("127.0.0.1", p, 250).0,
         };
@@ -211,6 +430,12 @@ pub fn probe_companion_health(spec: &CompanionSupervisorSpec) -> CompanionLivePr
     let all_companions_up = configured_ports > 0 && listening_ports.len() == configured_ports;
 
     let mut paused_by = Vec::new();
+    if let Some(od) = out_dir {
+        let managed_flag = OutPaths::new(od).companion_pause_file(&spec.id);
+        if check_pause_flag_active(&managed_flag) {
+            paused_by.push(managed_flag.display().to_string());
+        }
+    }
     for raw_flag in &spec.pause_flag_files {
         let trimmed = raw_flag.trim();
         if trimmed.is_empty() {
@@ -230,10 +455,183 @@ pub fn probe_companion_health(spec: &CompanionSupervisorSpec) -> CompanionLivePr
         dependency_proc_alive: !spec.dep_process_name.trim().is_empty() && dep_proc_ok,
         all_companions_up,
         any_companion_up,
+        semantic_healthy: true,
         listening_ports,
         paused: !paused_by.is_empty(),
         paused_by,
+        liveness: Vec::new(),
     }
+}
+
+/// Probe ports/processes/pause flags plus all configured HTTP JSON semantic [`CompanionLivenessProbeSpec`] checks.
+#[must_use]
+pub fn probe_companion_health_with_liveness(spec: &CompanionSupervisorSpec) -> CompanionLiveProbe {
+    probe_companion_health_with_liveness_in(None, spec, None)
+}
+
+/// Same as [`probe_companion_health_with_liveness`], reusing [`CompanionProbeContext`] and Maint `out_dir` pause flags.
+#[must_use]
+pub fn probe_companion_health_with_liveness_in(
+    ctx: Option<&CompanionProbeContext>,
+    spec: &CompanionSupervisorSpec,
+    out_dir: Option<&Path>,
+) -> CompanionLiveProbe {
+    let mut base = probe_companion_health_in(ctx, spec, out_dir);
+    if !spec.enabled || base.paused || !base.dependency_up || spec.liveness_checks.is_empty() {
+        return base;
+    }
+    let checks: Vec<CompanionLivenessLive> = spec
+        .liveness_checks
+        .iter()
+        .map(probe_companion_liveness_check)
+        .collect();
+    base.semantic_healthy = checks.iter().all(|c| c.ok);
+    base.liveness = checks;
+    base
+}
+
+const MAX_WATCH_FILES: usize = 4096;
+
+/// Bounded fingerprint snapshot for declarative source/config hot-reload watchers.
+#[derive(Debug, Clone, Default)]
+pub struct WatchTreeSnapshot {
+    pub file_count: usize,
+    pub fingerprint: u64,
+    pub json_files: Vec<PathBuf>,
+}
+
+fn fnv1a_update(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(1_099_511_628_211);
+    }
+}
+
+/// Snapshot tracked files under `cfg.watch_paths` while skipping ignored build/cache directories.
+#[must_use]
+pub fn snapshot_watch_tree(cfg: &CompanionWatchReloadCfg) -> WatchTreeSnapshot {
+    let exts: HashSet<String> = cfg
+        .include_extensions
+        .iter()
+        .filter_map(|e| {
+            let trimmed = e.trim().trim_start_matches('.').to_ascii_lowercase();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .collect();
+    let ignore: HashSet<String> = cfg
+        .ignore_dirs
+        .iter()
+        .map(|d| d.trim().to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .collect();
+
+    let mut entries: Vec<(String, u64, u128, PathBuf)> = Vec::new();
+    let mut stack: Vec<PathBuf> = Vec::new();
+    for raw in &cfg.watch_paths {
+        let expanded = expand_env_vars(raw.trim());
+        if expanded.is_empty() || expanded.contains("..") {
+            continue;
+        }
+        let p = PathBuf::from(expanded);
+        if p.is_file() {
+            if let Ok(meta) = std::fs::metadata(&p) {
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0_u128, |d| d.as_nanos());
+                entries.push((p.to_string_lossy().into_owned(), meta.len(), mtime_ns, p));
+            }
+        } else if p.is_dir() {
+            stack.push(p);
+        }
+    }
+
+    while let Some(dir) = stack.pop() {
+        if entries.len() >= MAX_WATCH_FILES {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            if entries.len() >= MAX_WATCH_FILES {
+                break;
+            }
+            let p = ent.path();
+            let Ok(ft) = ent.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+                    if ignore.contains(&name.to_ascii_lowercase()) {
+                        continue;
+                    }
+                }
+                stack.push(p);
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let ext_match = exts.is_empty()
+                || p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| exts.contains(&e.to_ascii_lowercase()));
+            if !ext_match {
+                continue;
+            }
+            if let Ok(meta) = ent.metadata() {
+                let mtime_ns = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0_u128, |d| d.as_nanos());
+                entries.push((p.to_string_lossy().into_owned(), meta.len(), mtime_ns, p));
+            }
+        }
+    }
+
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut hash: u64 = 14_695_981_039_346_656_037;
+    let mut json_files = Vec::new();
+    let mut seen_json = BTreeSet::new();
+    for (path_s, len, mt, pb) in &entries {
+        fnv1a_update(&mut hash, path_s.as_bytes());
+        fnv1a_update(&mut hash, &len.to_le_bytes());
+        fnv1a_update(&mut hash, &mt.to_le_bytes());
+        if pb
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            && seen_json.insert(path_s.clone())
+        {
+            json_files.push(pb.clone());
+        }
+    }
+
+    WatchTreeSnapshot {
+        file_count: entries.len(),
+        fingerprint: hash,
+        json_files,
+    }
+}
+
+/// Validate tracked `.json` files in pure Rust before triggering companion reload.
+pub fn validate_json_watch_files(files: &[PathBuf]) -> std::result::Result<usize, String> {
+    let mut checked = 0usize;
+    for path in files {
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("open {} failed: {e}", path.display()))?;
+        let reader = std::io::BufReader::new(file);
+        serde_json::from_reader::<_, Value>(reader)
+            .map_err(|e| format!("invalid JSON {}: {e}", path.display()))?;
+        checked += 1;
+    }
+    Ok(checked)
 }
 
 /// Split CLI arguments while respecting double/single quoted spans without shell interpolation.
@@ -464,10 +862,68 @@ mod tests {
         assert!(!check_pause_flag_active(&mj));
         let _ = std::fs::write(&mj, r#"{"enabled":true}"#);
         assert!(check_pause_flag_active(&mj));
+        let _ = std::fs::write(&mj, r#"{"enabled":true,"expires_at":1700000000}"#);
+        assert!(!check_pause_flag_active_at(&mj, 1_700_000_010));
+        assert!(check_pause_flag_active_at(&mj, 1_699_999_990));
 
         let sentinel = td.path().join("manual-stop.flag");
         assert!(!check_pause_flag_active(&sentinel));
         let _ = std::fs::write(&sentinel, "1");
         assert!(check_pause_flag_active(&sentinel));
+    }
+
+    #[test]
+    fn evaluate_liveness_response_checks_status_and_json_pointers() {
+        let mut chk = CompanionLivenessProbeSpec {
+            id: "onebot".to_owned(),
+            url: "http://127.0.0.1:3000/get_status".to_owned(),
+            expected_status: 200,
+            ..Default::default()
+        };
+        chk.json_equals
+            .insert("/retcode".to_owned(), serde_json::json!(0));
+        chk.json_equals
+            .insert("/data/online".to_owned(), serde_json::json!(true));
+        chk.json_equals
+            .insert("/data/good".to_owned(), serde_json::json!(true));
+
+        let good = br#"{"status":"ok","retcode":0,"data":{"online":true,"good":true}}"#;
+        assert!(evaluate_liveness_response(&chk, 200, good).0);
+
+        let logged_out = br#"{"status":"ok","retcode":0,"data":{"online":false,"good":true}}"#;
+        let res_bad = evaluate_liveness_response(&chk, 200, logged_out);
+        assert!(!res_bad.0);
+        assert!(res_bad.1.contains("/data/online"));
+
+        assert!(!evaluate_liveness_response(&chk, 503, good).0);
+    }
+
+    #[test]
+    fn watch_tree_snapshot_and_json_validation_work_and_ignore_caches() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let cache_dir = td.path().join("__pycache__");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        let _ = std::fs::write(cache_dir.join("ignored.py"), "x = 1\n");
+        let plugin_py = td.path().join("plugin.py");
+        let cfg_json = td.path().join("config.json");
+        let _ = std::fs::write(&plugin_py, "def hello(): pass\n");
+        let _ = std::fs::write(&cfg_json, r#"{"enabled": true}"#);
+
+        let wr = CompanionWatchReloadCfg {
+            enabled: true,
+            watch_paths: vec![td.path().display().to_string()],
+            ..Default::default()
+        };
+        let snap1 = snapshot_watch_tree(&wr);
+        assert_eq!(snap1.file_count, 2);
+        assert_eq!(snap1.json_files.len(), 1);
+        assert!(validate_json_watch_files(&snap1.json_files).is_ok());
+
+        let _ = std::fs::write(&cfg_json, r#"{"enabled": invalid"#);
+        let snap2 = snapshot_watch_tree(&wr);
+        assert_ne!(snap1.fingerprint, snap2.fingerprint);
+        assert!(validate_json_watch_files(&snap2.json_files).is_err());
     }
 }

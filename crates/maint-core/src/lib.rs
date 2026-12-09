@@ -38,6 +38,7 @@ pub mod release_report;
 pub mod rules;
 pub mod store;
 pub mod sync;
+pub mod third_party;
 pub mod tz_state;
 pub mod version;
 
@@ -76,7 +77,8 @@ pub use compat::{
 };
 pub use config::{
     catalog, classify_observed_listener, detect_proxy_stack_for_process, expand_env_vars,
-    expand_home_and_env, normalize_win_path, ActionTier, AgentAdapterSpec, CleanBehaviorCfg,
+    expand_home_and_env, normalize_win_path, ActionTier, AgentAdapterSpec, AppLogRetentionCfg,
+    CleanBehaviorCfg, CompanionLivenessProbeSpec, CompanionSupervisorSpec, CompanionWatchReloadCfg,
     ContextGovCfg, CustomCommandMeasureSpec, CustomProjectMarkerSpec, DeployPipelineCfg,
     DetectedProxyEndpoint, DevMemorySyncCfg, DnsDohConfig, DnsHealthState, DocsContractCfg,
     ElevationRegistry, GovernanceMatrix, HardwareGuardCfg, HomePaths, HotReloadCfg,
@@ -84,8 +86,9 @@ pub use config::{
     MonitoredPluginSpec, NormalizedPortEntry, NormalizedPortMap, NormalizedPortSummary,
     OrphanPruneRuleSpec, OutPaths, PathPrefixTrie, Policy, PortAppCategory, PortClassification,
     PortsConfig, ProxySetupPaths, ProxyTransportKind, RepoPaths, RuntimeMonCfg, RuntimePoolsCfg,
-    ScheduledTaskTemplateSpec, TaskHealthPolicyCfg, TasksCatalogCfg, TelemetryDigestCfg, WslGovCfg,
-    DEFAULT_CASCADE_NO_PROXY, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR, DEFAULT_WSL_PROXY_SCRIPT,
+    ScheduledTaskTemplateSpec, TaskHealthPolicyCfg, TasksCatalogCfg, TelemetryDigestCfg,
+    ThirdPartyLogCfg, WslGovCfg, DEFAULT_CASCADE_NO_PROXY, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
+    DEFAULT_WSL_PROXY_SCRIPT,
 };
 pub use discovery::{
     maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution,
@@ -94,10 +97,13 @@ pub use error::{MaintError, MaintErrorEnvelope, Result};
 pub use json_val::{val_bool, val_f64, val_i64, val_str, val_str_arr};
 pub use logging::{
     append_raw, append_rotating_component_lines_with, append_rotating_component_log,
-    compress_file_to_gz, current_trace_context, flush_pending_rotated_archives,
-    for_each_line_memchr, for_each_matching_line_memchr, format_utc_compact_iso, get_line_utc,
-    log_metrics_snapshot, new_op_id, new_trace_id, parse_utc_datetime, read_any_log_lines,
-    rotate_log_file, utc_compact_iso_stamp, write_maint_event_meta_with, write_maint_event_with,
+    append_third_party_component_lines_no_mirror_with, append_third_party_component_lines_with,
+    append_third_party_component_log, append_third_party_component_log_with_mirror,
+    component_source_scope, compress_file_to_gz, current_trace_context,
+    flush_pending_rotated_archives, for_each_line_memchr, for_each_matching_line_memchr,
+    format_utc_compact_iso, get_line_utc, is_third_party_component, log_metrics_snapshot,
+    new_op_id, new_trace_id, parse_utc_datetime, read_any_log_lines, rotate_log_file,
+    utc_compact_iso_stamp, write_maint_event_meta_with, write_maint_event_with,
     AppendComponentLogOpts, LogLevel, LogRuntimeSnapshot, MaintEvent, MaintEventMeta, TraceContext,
     TraceScope, UTC_COMPACT_ISO_FMT,
 };
@@ -166,6 +172,13 @@ pub use sync::{
     starts_with_ignore_ascii_case, strip_utf8_bom, sweep_stale_sync_artifacts,
     sweep_stale_sync_artifacts_in, truncate_chars_ellipsis, write_atomic_utf8, TempSandboxDir,
     ZipExtractLimits,
+};
+pub use third_party::{
+    clear_companion_pause_flag, is_reserved_core_task_path, load_third_party_extensions,
+    merge_user_extensions_into_policy, save_third_party_extensions, validate_third_party_doc,
+    validate_third_party_safe_companion, validate_third_party_safe_task,
+    write_companion_pause_flag, CompanionPauseState, ThirdPartyExtensionsDoc,
+    THIRD_PARTY_EXTENSIONS_SCHEMA,
 };
 pub use tz_state::{
     dedup_semicolon_list, parse_geoip_json, ExitInfo, TzSwitchDecision, TzSwitchStabilizer,

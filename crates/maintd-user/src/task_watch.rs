@@ -1,8 +1,10 @@
 use maint_analytics::audit::SCHED_NON_FAILURE_CODES;
 use maint_core::config::{Policy, ScheduledTaskTemplateSpec};
-use maint_core::logging::{LogLevel, MaintEvent};
+use maint_core::logging::{LogLevel, MaintEvent, MaintEventMeta};
 use maint_win32::network_win::append_user_log_cfg;
-use maint_win32::os_env::write_maint_event;
+use maint_win32::os_env::{
+    write_maint_event, write_maint_event_meta, write_third_party_component_log_file_only,
+};
 use maint_win32::win_tasks::{
     query_task, resolve_catalog_templates, run_scheduled_task, ScheduledTaskInfo, TaskRunState,
 };
@@ -63,26 +65,40 @@ pub(crate) fn evaluate_monitored_task_slot(
 
     match live {
         None => {
-            issue = Some("not_registered".to_owned());
-            if prev_issue.as_deref() != Some("not_registered") {
-                decision.event = Some((
-                    "task_missing",
-                    LogLevel::Warn,
-                    format!("task={} id={} not registered", tpl.task_path, tpl.id),
-                ));
-                decision.changed = true;
+            if tpl.optional {
+                issue = Some("optional_not_registered".to_owned());
+                if prev_issue.as_deref() != Some("optional_not_registered") {
+                    decision.changed = true;
+                }
+            } else {
+                issue = Some("not_registered".to_owned());
+                if prev_issue.as_deref() != Some("not_registered") {
+                    decision.event = Some((
+                        "task_missing",
+                        LogLevel::Warn,
+                        format!("task={} id={} not registered", tpl.task_path, tpl.id),
+                    ));
+                    decision.changed = true;
+                }
             }
         }
         Some(info) => {
             if !info.enabled || info.state == TaskRunState::Disabled {
-                issue = Some("disabled".to_owned());
-                if prev_issue.as_deref() != Some("disabled") {
-                    decision.event = Some((
-                        "task_disabled",
-                        LogLevel::Warn,
-                        format!("task={} id={} is disabled", tpl.task_path, tpl.id),
-                    ));
-                    decision.changed = true;
+                if tpl.optional {
+                    issue = Some("optional_disabled".to_owned());
+                    if prev_issue.as_deref() != Some("optional_disabled") {
+                        decision.changed = true;
+                    }
+                } else {
+                    issue = Some("disabled".to_owned());
+                    if prev_issue.as_deref() != Some("disabled") {
+                        decision.event = Some((
+                            "task_disabled",
+                            LogLevel::Warn,
+                            format!("task={} id={} is disabled", tpl.task_path, tpl.id),
+                        ));
+                        decision.changed = true;
+                    }
                 }
             } else if info.state == TaskRunState::Running {
                 if tpl.health_check.max_running_sec > 0 {
@@ -257,6 +273,57 @@ pub(crate) struct TaskWatchCtx<'a> {
     pub dry_run: bool,
 }
 
+fn emit_task_watch_log(
+    ctx: &TaskWatchCtx<'_>,
+    tpl: &ScheduledTaskTemplateSpec,
+    lvl: LogLevel,
+    ev_name: &str,
+    msg: &str,
+    rotate_bytes: u64,
+    keep_files: usize,
+) {
+    if tpl.is_third_party_task() {
+        let comp = tpl.resolved_log_component();
+        let stem = tpl.resolved_log_file_stem();
+        write_third_party_component_log_file_only(
+            ctx.main_dir,
+            ctx.out_dir,
+            &stem,
+            &comp,
+            lvl.as_str(),
+            msg,
+        );
+        let _ = write_maint_event_meta(
+            MaintEvent {
+                out_dir: Some(ctx.out_dir),
+                main_dir: ctx.main_dir,
+                component: &comp,
+                event: ev_name,
+                message: msg,
+                level: lvl,
+                op_id: ctx.op_id,
+                data: None,
+            },
+            MaintEventMeta {
+                domain: Some("EXT"),
+                ..Default::default()
+            },
+        );
+    } else {
+        append_user_log_cfg(ctx.tz_log, lvl.as_str(), msg, rotate_bytes, keep_files);
+        let _ = write_maint_event(MaintEvent {
+            out_dir: Some(ctx.out_dir),
+            main_dir: ctx.main_dir,
+            component: "maintd-user",
+            event: ev_name,
+            message: msg,
+            level: lvl,
+            op_id: ctx.op_id,
+            data: None,
+        });
+    }
+}
+
 pub(crate) fn tick_monitored_tasks(
     slots: &mut std::collections::HashMap<String, MonitoredTaskSlot>,
     snaps: &mut Vec<MonitoredTaskWatchSnap>,
@@ -296,17 +363,7 @@ pub(crate) fn tick_monitored_tasks(
         };
         let dec = evaluate_monitored_task_slot(slot, tpl, live_opt.as_ref(), now_utc, now_inst);
         if let Some((ev_name, lvl, msg)) = dec.event {
-            append_user_log_cfg(ctx.tz_log, lvl.as_str(), &msg, rotate_bytes, keep_files);
-            let _ = write_maint_event(MaintEvent {
-                out_dir: Some(ctx.out_dir),
-                main_dir: ctx.main_dir,
-                component: "maintd-user",
-                event: ev_name,
-                message: &msg,
-                level: lvl,
-                op_id: ctx.op_id,
-                data: None,
-            });
+            emit_task_watch_log(ctx, tpl, lvl, ev_name, &msg, rotate_bytes, keep_files);
         }
         if dec.should_restart && !ctx.dry_run {
             let restart_res = run_scheduled_task(&tpl.task_path);
@@ -322,17 +379,7 @@ pub(crate) fn tick_monitored_tasks(
                     format!("task={} id={} auto_restart_err={e}", tpl.task_path, tpl.id),
                 ),
             };
-            append_user_log_cfg(ctx.tz_log, lvl.as_str(), &msg, rotate_bytes, keep_files);
-            let _ = write_maint_event(MaintEvent {
-                out_dir: Some(ctx.out_dir),
-                main_dir: ctx.main_dir,
-                component: "maintd-user",
-                event: ev_name,
-                message: &msg,
-                level: lvl,
-                op_id: ctx.op_id,
-                data: None,
-            });
+            emit_task_watch_log(ctx, tpl, lvl, ev_name, &msg, rotate_bytes, keep_files);
         }
         *state_changed |= dec.changed;
         next_snaps.push(slot.snap.clone());
@@ -396,5 +443,49 @@ mod tests {
         assert_eq!(d3.event.map(|e| e.0), Some("task_recovered"));
         assert_eq!(slot.consecutive_failures, 0);
         assert!(!slot.circuit_open);
+    }
+
+    #[test]
+    fn optional_third_party_task_suppresses_missing_and_disabled_warnings_but_tracks_failures() {
+        let now = chrono::Utc::now();
+        let t0 = Instant::now();
+        let tpl = ScheduledTaskTemplateSpec {
+            id: "qq_liveness".to_owned(),
+            task_path: r"\QQBot-LivenessWatch".to_owned(),
+            optional: true,
+            owner: "qq-agent-stack".to_owned(),
+            health_check: TaskHealthPolicyCfg {
+                enabled: true,
+                restart_on_failure: true,
+                max_consecutive_failures: 1,
+                restart_cooldown_sec: 30,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(tpl.is_third_party_task());
+        assert_eq!(tpl.resolved_log_component(), "ext-task:qq_liveness");
+
+        let mut slot = MonitoredTaskSlot::default();
+        let d_missing = evaluate_monitored_task_slot(&mut slot, &tpl, None, now, t0);
+        assert!(d_missing.event.is_none());
+        assert_eq!(slot.snap.issue.as_deref(), Some("optional_not_registered"));
+
+        let disabled = ScheduledTaskInfo {
+            uri: r"\QQBot-LivenessWatch".to_owned(),
+            name: "QQBot-LivenessWatch".to_owned(),
+            enabled: false,
+            highest_run_level: false,
+            state: TaskRunState::Disabled,
+            last_run_time: None,
+            next_run_time: None,
+            last_task_result: None,
+            missed_runs: None,
+            exec_command: None,
+            exec_arguments: None,
+        };
+        let d_dis = evaluate_monitored_task_slot(&mut slot, &tpl, Some(&disabled), now, t0);
+        assert!(d_dis.event.is_none());
+        assert_eq!(slot.snap.issue.as_deref(), Some("optional_disabled"));
     }
 }

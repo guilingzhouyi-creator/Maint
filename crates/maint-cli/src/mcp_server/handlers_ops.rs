@@ -76,6 +76,7 @@ struct ReportsArgs {
     component: Option<String>,
     op_id: Option<String>,
     trace_id: Option<String>,
+    scope: Option<String>,
     include_external: Option<bool>,
     include_live: Option<bool>,
     sync_history: Option<bool>,
@@ -468,6 +469,13 @@ pub(super) fn handle_maint_reports(
                 }));
             }
             let include_external = parsed.include_external.unwrap_or(false);
+            let source_scope = parsed
+                .scope
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("all")
+                .to_owned();
             let an = get_maint_log_analytics(
                 Some(out_dir),
                 main_dir,
@@ -479,6 +487,7 @@ pub(super) fn handle_maint_reports(
                     op_id: op_id.clone(),
                     trace_id,
                     include_external,
+                    source_scope: Some(source_scope),
                 },
             )?;
             match section {

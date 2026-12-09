@@ -6,6 +6,13 @@
 
 ## [Unreleased]
 
+### 新增能力（Added）
+- **第三方应用生命周期托管、语义化保活探针与日志严格分流（`maint-core`、`maint-win32`、`maint-analytics`、`maint-cli`、`maintd-user`）**：
+  - 新增 Medium-IL 非提权扩展存储 `<out_dir>\config\third-party-extensions.json`（`--user-scope` / `userScope: true`），支持 `maintd-user` 热重载与严格安全校验（仅限 `Limited` 权限、禁止命令行 Shell 包装、禁止覆盖核心 `maint_*` / `maintd-*`），并与 High-IL `maintd-sys` 完全隔离；`run_audit` 自动合并用户扩展输出完整 `managedTasksHealth` 与 `companionSummary`。
+  - 在 `maint-win32::companion` 与 `maintd-user::companion_loop` 新增 HTTP/JSON 语义化存活探针（`CompanionLivenessProbeSpec`，支持环境变量/`.env` Bearer Token、JSON 指针断言、精准 `recover_command` 或回退重启与冷却退避）、按需声明式防抖源码/配置热重载监视器（`watch_reload: CompanionWatchReloadCfg` + 纯 Rust 有界目录扫描与 JSON 校验）、Maint 托管 TTL 暂停旗标（`state\companion-pause-<id>.json`、`maint companion pause|resume` 与 MCP `pause_companion|resume_companion`、以及 `expires_at`/`expiresAt`/`expiresAtUtc` TTL 过期解析），并引入单趟 `CompanionProbeContext` 内核端口/进程缓存复用及 `maintd-user` 状态快照中的 `companions` 实时状态字段。
+  - 为 `ScheduledTaskTemplateSpec` 与 `CompanionSupervisorSpec` 新增 `optional`、`owner` 与 `log_component` 属性：可选第三方任务未注册或禁用时不拉低主机审计健康评分或在 `task_watch` 中产生误报风暴。
+  - 实现内核核心流与第三方日志彻底分离：第三方守护及任务日志独立落盘至 `logs\companions\<stem>.log`（`ThirdPartyLogCfg` / `logging.thirdParty`），结构化事件打标 `domain = "EXT"` 与 `sourceScope = "core" | "third_party"`，并开放 `maint companion <register|remove|pause|resume|logs [--cluster-errors] [--prune-app-logs]>`、`app_log_retention`、`maint report logs --scope <all|core|third_party>`、Open Bus `?scope=` 与 MCP `maint_reports`/`maint_tasks`/`maint_extensions`（含 `companion_logs`）。
+
 ## [0.29.0] - 2026-12-08
 
 ### 新增能力（Added）

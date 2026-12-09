@@ -88,14 +88,22 @@ pub struct AuditRunResult {
 /// Complete Rust equivalent of `Invoke-Audit.ps1` across `Quick|Full|Security|Network|Context`.
 pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
     let sw = Instant::now();
-    let policy = maint_core::pool::global_policy_pool()
+    let policy_arc = maint_core::pool::global_policy_pool()
         .snapshot_for(opts.main_dir)?
         .policy;
     let out_dir = opts
         .out_dir_override
         .map(PathBuf::from)
-        .unwrap_or_else(|| policy.resolved_output_dir());
+        .unwrap_or_else(|| policy_arc.resolved_output_dir());
     let outp = maint_core::OutPaths::new(&out_dir);
+    let policy = if outp.third_party_extensions().is_file() {
+        let mut merged = (*policy_arc).clone();
+        let ext_doc = maint_core::load_third_party_extensions(&out_dir);
+        let _ = maint_core::merge_user_extensions_into_policy(&mut merged, &ext_doc);
+        std::sync::Arc::new(merged)
+    } else {
+        policy_arc
+    };
     let (log_dir, rep_dir) = (outp.logs_dir(), outp.reports_dir());
     fs::create_dir_all(&log_dir)?;
     fs::create_dir_all(&rep_dir)?;
@@ -241,7 +249,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         None
     };
     let sec_val = (matches!(opts.scope, AuditScope::Full | AuditScope::Security))
-        .then(|| build_security_section(&policy, opts.main_dir));
+        .then(|| build_security_section(&policy, opts.main_dir, &out_dir));
     #[cfg(feature = "sqlite-sessions")]
     let ctx_val = (opts.scope == AuditScope::Context || opts.include_context)
         .then(|| {

@@ -7,6 +7,13 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Hosted Third-Party Lifecycle, Semantic Keep-Alive & Isolated Logging (`maint-core`, `maint-win32`, `maint-analytics`, `maint-cli`, `maintd-user`)**:
+  - Added Medium-IL extension store `<out_dir>\config\third-party-extensions.json` (`--user-scope` / `userScope: true`) with hot-reload inside `maintd-user`, strict safety validation (`validate_third_party_safe_task`, `validate_third_party_safe_companion`: `Limited` privilege only, no shell wrappers, no protected `maint_*`/`maintd-*` target overrides), and strict High-IL `maintd-sys` isolation; `run_audit` merges user extensions for unified `managedTasksHealth` and emits a concise `companionSummary`.
+  - Added semantic HTTP/JSON liveness probes (`CompanionLivenessProbeSpec` on `CompanionSupervisorSpec` with Bearer env/`.env` auth, `expected_json_eq`, `recover_command` or fallback stop+start recovery, cooldowns), opt-in declarative debounced source/config hot-reload (`watch_reload: CompanionWatchReloadCfg` + pure Rust bounded `snapshot_watch_tree` + `validate_json_watch_files`), Maint-managed TTL pause flags (`state\companion-pause-<id>.json` via `maint companion pause|resume` and MCP `pause_companion|resume_companion`, plus `expires_at`/`expiresAt`/`expiresAtUtc` JSON TTL evaluation in `check_pause_flag_active_at`), and single-pass `CompanionProbeContext` port/process caching + live `companions` snapshots on `maintd-user` state JSON.
+  - Added `optional`, `owner`, and `log_component` attributes on `ScheduledTaskTemplateSpec` and `CompanionSupervisorSpec`: optional missing/disabled tasks no longer degrade catalog health audits (`evaluate_catalog_tasks_health`) or emit `task_watch` warning storms.
+  - Separated third-party operational logs from core `maintd-user` / `runtime-governor-user.log` streams into `logs\companions\<stem>.log` (`ThirdPartyLogCfg` / `logging.thirdParty`) tagged with `domain = "EXT"` and `sourceScope = "core" | "third_party"`, exposed via `maint companion <register|remove|pause|resume|logs [--cluster-errors] [--prune-app-logs]>`, `app_log_retention`, `maint report logs --scope <all|core|third_party>`, Open Bus `?scope=`, and MCP `maint_reports`/`maint_tasks`/`maint_extensions` (`companion_logs`).
+
 ## [0.29.0] - 2026-12-08
 
 ### Added

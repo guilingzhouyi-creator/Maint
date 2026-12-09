@@ -190,6 +190,28 @@ impl<'a> HomePaths<'a> {
     }
 }
 
+fn sanitize_log_stem(raw: &str) -> String {
+    let sanitized: String = raw
+        .trim()
+        .trim_start_matches("companion:")
+        .trim_start_matches("ext-task:")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches(['.', '_']);
+    if trimmed.is_empty() {
+        "companion".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 /// Zero-allocation canonical path resolver rooted at `<out_dir>`.
 #[derive(Debug, Clone, Copy)]
 pub struct OutPaths<'a> {
@@ -215,6 +237,33 @@ impl<'a> OutPaths<'a> {
     #[must_use]
     pub fn archive_logs_dir(self) -> PathBuf {
         self.logs_dir().join(DIR_ARCHIVE)
+    }
+
+    #[must_use]
+    pub fn companion_logs_dir(self) -> PathBuf {
+        self.logs_dir().join(DIR_COMPANIONS)
+    }
+
+    #[must_use]
+    pub fn companion_log_file(self, stem: &str) -> PathBuf {
+        self.companion_logs_dir()
+            .join(format!("{}.log", sanitize_log_stem(stem)))
+    }
+
+    #[must_use]
+    pub fn companion_pause_file(self, id: &str) -> PathBuf {
+        self.state_dir()
+            .join(format!("companion-pause-{}.json", sanitize_log_stem(id)))
+    }
+
+    #[must_use]
+    pub fn config_dir(self) -> PathBuf {
+        self.root.join(DIR_CONFIG)
+    }
+
+    #[must_use]
+    pub fn third_party_extensions(self) -> PathBuf {
+        self.config_dir().join(FILE_THIRD_PARTY_EXTENSIONS_JSON)
     }
 
     #[must_use]

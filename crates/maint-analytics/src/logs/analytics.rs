@@ -34,6 +34,8 @@ struct MaintLogRow<'a> {
     component: Option<&'a str>,
     event: Option<&'a str>,
     domain: Option<&'a str>,
+    #[serde(rename = "sourceScope")]
+    source_scope: Option<&'a str>,
     outcome: Option<&'a str>,
     #[serde(rename = "durationMs")]
     duration_ms: Option<u64>,
@@ -78,6 +80,24 @@ pub fn build_log_health_snapshot(out_dir: Option<&Path>, main_dir: &Path) -> Log
         }
     }
     let total_mb = round_n(total_bytes as f64 / (1024.0 * 1024.0), 2);
+    let mut third_party_bytes = 0u64;
+    let mut third_party_files = 0usize;
+    let sep = cfg.third_party.separate_dir.trim();
+    if !sep.is_empty() && !sep.contains("..") && !sep.contains(['/', '\\']) {
+        let tp_dir = log_dir.join(sep);
+        if let Ok(rd) = std::fs::read_dir(&tp_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.is_file() {
+                    third_party_files += 1;
+                    if let Ok(md) = ent.metadata() {
+                        third_party_bytes = third_party_bytes.saturating_add(md.len());
+                    }
+                }
+            }
+        }
+    }
+    let tp_mb = round_n(third_party_bytes as f64 / (1024.0 * 1024.0), 2);
     let budget_mb = cfg.lifecycle.max_total_storage_mb;
     let budget_pct = if budget_mb > 0.0 {
         round_n((total_mb / budget_mb) * 100.0, 1)
@@ -90,6 +110,8 @@ pub fn build_log_health_snapshot(out_dir: Option<&Path>, main_dir: &Path) -> Log
         budget_used_pct: budget_pct,
         central_jsonl_bytes,
         pending_compress_files: pending_files,
+        third_party_storage_mb: tp_mb,
+        third_party_log_files: third_party_files,
         runtime_metrics: log_metrics_snapshot(),
     }
 }
@@ -115,6 +137,14 @@ pub fn get_maint_log_analytics(
     ]);
     let mut by_comp: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_dom: BTreeMap<String, DomainCount> = BTreeMap::new();
+    let mut by_source_scope: BTreeMap<String, usize> =
+        BTreeMap::from([("core".to_owned(), 0), ("third_party".to_owned(), 0)]);
+    let scope_filter = opts
+        .source_scope
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(str::to_ascii_lowercase);
     let mut warn_err: maint_core::BoundedRing<RecentWarnErr, 25> = maint_core::BoundedRing::new();
     let mut cluster_map: maint_core::FastHashMap<String, ClusterAccum> = Default::default();
     let mut last_by_comp: BTreeMap<String, LastByComponentEntry> = BTreeMap::new();
@@ -234,6 +264,11 @@ pub fn get_maint_log_analytics(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| anomaly_domain(cp, red_msg_cow.as_ref()))
                 .to_owned();
+            let src_scope = row
+                .source_scope
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| maint_core::logging::component_source_scope(cp, Some(&dom)))
+                .to_owned();
 
             if !lv_filters.is_empty() && !lv_filters.contains(&lv.to_ascii_uppercase()) {
                 continue;
@@ -244,6 +279,11 @@ pub fn get_maint_log_analytics(
             if !dm_filters.is_empty() && !dm_filters.contains(&dom.to_ascii_uppercase()) {
                 continue;
             }
+            if let Some(ref sf) = scope_filter {
+                if !src_scope.eq_ignore_ascii_case(sf) {
+                    continue;
+                }
+            }
 
             let lv_own = lv.to_owned();
             let cp_own = cp.to_owned();
@@ -253,6 +293,7 @@ pub fn get_maint_log_analytics(
             matched_lines += 1;
             *by_level.entry(lv_own.clone()).or_insert(0) += 1;
             *by_comp.entry(cp_own.clone()).or_insert(0) += 1;
+            *by_source_scope.entry(src_scope.clone()).or_insert(0) += 1;
             let dc = by_dom.entry(dom.clone()).or_insert(DomainCount {
                 total: 0,
                 warn_error: 0,
@@ -268,6 +309,7 @@ pub fn get_maint_log_analytics(
                     level: lv_own.clone(),
                     domain: dom.clone(),
                     op_id: oid_own.clone(),
+                    source_scope: src_scope.clone(),
                     msg: red_msg.clone(),
                 },
             );
@@ -289,6 +331,7 @@ pub fn get_maint_log_analytics(
                     outcome: row.outcome.filter(|s| !s.is_empty()).map(ToOwned::to_owned),
                     duration_ms: row.duration_ms,
                     suppressed_count: row.suppressed_count,
+                    source_scope: src_scope.clone(),
                     message: red_msg.clone(),
                 });
             }
@@ -304,6 +347,7 @@ pub fn get_maint_log_analytics(
                     event: ev_own.clone(),
                     op_id: oid_own.clone(),
                     suppressed_count: row.suppressed_count,
+                    source_scope: src_scope.clone(),
                     message: red_msg.clone(),
                 });
                 let pre_sig_id = row.sig_id.filter(|s| !s.is_empty());
@@ -332,6 +376,7 @@ pub fn get_maint_log_analytics(
                             .filter(|s| !s.is_empty())
                             .map(ToOwned::to_owned)
                             .unwrap_or_else(|| domain_hint_cmd(&dom)),
+                        source_scope: src_scope,
                     }
                 });
                 cl.count += 1;
@@ -385,6 +430,7 @@ pub fn get_maint_log_analytics(
             op_count: c.op_ids.len(),
             sample_msg: c.sample_msg,
             hint_cmd: c.hint_cmd,
+            source_scope: c.source_scope,
         })
         .collect();
 
@@ -557,6 +603,7 @@ pub fn get_maint_log_analytics(
         by_level,
         by_component: by_comp,
         by_domain: by_dom,
+        by_source_scope,
         warn_error_count: wrn_cnt + err_cnt,
         unique_clusters_count: uniq_clusters_count,
         warn_error_clusters: clusters,
@@ -634,6 +681,62 @@ mod tests {
             assert_eq!(r.warn_error_clusters[0].sig_id, "UAC-cafebabe");
             assert_eq!(r.warn_error_clusters[1].suppressed_total, 4);
             assert!(r.log_health.central_jsonl_bytes > 0);
+        }
+    }
+
+    #[test]
+    fn source_scope_separates_core_and_third_party_events() {
+        let Ok(td) = tempfile::tempdir() else { return };
+        let log_dir = td.path().join("logs");
+        let comp_dir = log_dir.join("companions");
+        let main_dir = td.path().join("main");
+        let _ = std::fs::create_dir_all(&comp_dir);
+        let _ = std::fs::create_dir_all(&main_dir);
+        let now_ts = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let core_row = format!(
+            r#"{{"ts":"{now_ts}","opId":"op-core","level":"INFO","component":"maintd-user","event":"gov_tick","domain":"NET","message":"core ok"}}"#
+        );
+        let tp_row = format!(
+            r#"{{"ts":"{now_ts}","opId":"op-tp","level":"WARN","component":"companion:qq-agent-stack","event":"liveness_failed","domain":"EXT","sourceScope":"third_party","message":"onebot logged out"}}"#
+        );
+        let _ = std::fs::write(
+            log_dir.join("maintenance.jsonl"),
+            format!("{core_row}\n{tp_row}\n"),
+        );
+        let _ = std::fs::write(
+            comp_dir.join("qq-agent-stack.log"),
+            "sample companion line\n",
+        );
+
+        let all_rep = get_maint_log_analytics(
+            Some(td.path()),
+            &main_dir,
+            &LogFilterOpts {
+                hours: 24,
+                ..Default::default()
+            },
+        );
+        assert!(all_rep.is_ok());
+        if let Ok(r) = all_rep {
+            assert_eq!(r.total_matched_events, 2);
+            assert_eq!(r.by_source_scope.get("core").copied(), Some(1));
+            assert_eq!(r.by_source_scope.get("third_party").copied(), Some(1));
+            assert_eq!(r.log_health.third_party_log_files, 1);
+        }
+
+        let tp_only = get_maint_log_analytics(
+            Some(td.path()),
+            &main_dir,
+            &LogFilterOpts {
+                hours: 24,
+                source_scope: Some("third_party".to_owned()),
+                ..Default::default()
+            },
+        );
+        assert!(tp_only.is_ok());
+        if let Ok(r) = tp_only {
+            assert_eq!(r.total_matched_events, 1);
+            assert_eq!(r.by_domain.get("EXT").map(|d| d.warn_error), Some(1));
         }
     }
 }

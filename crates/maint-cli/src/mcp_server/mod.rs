@@ -5,8 +5,9 @@ use crate::ops_config::{
     ConfigTargetKind,
 };
 use crate::ops_tasks::{
-    run_task_control, run_task_register, run_task_unregister, run_tasks_install_with_opts,
-    run_tasks_status_filtered, run_tasks_uninstall_with_opts, TaskControlOp,
+    run_task_control, run_task_register_scoped, run_task_unregister_scoped,
+    run_tasks_install_with_opts, run_tasks_status_filtered, run_tasks_uninstall_with_opts,
+    TaskControlOp,
 };
 use crate::ops_verify::{run_verify_prod, VerifyProdOpts};
 use crate::protocol::build_cli_schema;

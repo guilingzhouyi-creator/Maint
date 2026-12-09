@@ -775,6 +775,15 @@ pub struct ScheduledTaskTemplateSpec {
     pub include_network_profile_event: bool,
     pub enabled: bool,
     pub health_check: TaskHealthPolicyCfg,
+    /// Optional third-party task flag (`true` prevents missing/disabled optional tasks from degrading host audit).
+    #[serde(default)]
+    pub optional: bool,
+    /// Owning application/extension identifier for grouping and isolation (e.g. `qq-agent-stack`).
+    #[serde(default)]
+    pub owner: String,
+    /// Dedicated component log channel override (defaults to `ext-task:<id>` for custom tasks).
+    #[serde(default)]
+    pub log_component: String,
 }
 
 impl Default for ScheduledTaskTemplateSpec {
@@ -801,11 +810,58 @@ impl Default for ScheduledTaskTemplateSpec {
             include_network_profile_event: false,
             enabled: true,
             health_check: TaskHealthPolicyCfg::default(),
+            optional: false,
+            owner: String::new(),
+            log_component: String::new(),
         }
     }
 }
 
 impl ScheduledTaskTemplateSpec {
+    #[must_use]
+    pub fn resolved_owner(&self) -> &str {
+        let o = self.owner.trim();
+        if o.is_empty() {
+            "custom"
+        } else {
+            o
+        }
+    }
+
+    /// Resolve whether this template targets an internal `maint*` core binary vs a third-party executable.
+    #[must_use]
+    pub fn is_third_party_task(&self) -> bool {
+        let tb = self.target_binary.trim().to_ascii_lowercase();
+        let core_bin = tb.is_empty()
+            || tb.ends_with("maint.exe")
+            || tb.ends_with("maintd-user.exe")
+            || tb.ends_with("maintd-sys.exe");
+        !core_bin || !self.owner.trim().is_empty() || !self.log_component.trim().is_empty()
+    }
+
+    #[must_use]
+    pub fn resolved_log_component(&self) -> String {
+        let custom = self.log_component.trim();
+        if !custom.is_empty() {
+            return custom.to_owned();
+        }
+        if self.is_third_party_task() {
+            format!("ext-task:{}", self.id.trim())
+        } else {
+            "maintd-user".to_owned()
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_log_file_stem(&self) -> String {
+        let o = self.owner.trim();
+        if !o.is_empty() {
+            o.to_owned()
+        } else {
+            format!("task-{}", self.id.trim())
+        }
+    }
+
     /// Validate task template schema, trigger values, safe task path, and health policy bounds.
     pub fn validate(&self, allow_microsoft_prefix: bool) -> Result<()> {
         if !crate::rules::is_valid_registry_id(&self.id) {
@@ -919,6 +975,20 @@ impl ScheduledTaskTemplateSpec {
         }
         self.health_check
             .validate(&format!("tasks_catalog[`{}`]", self.id))?;
+        if self.owner.contains(['\r', '\n', '\0', '/', '\\']) || self.owner.contains("..") {
+            return Err(MaintError::InvalidConfig(format!(
+                "tasks_catalog[`{}`].owner contains invalid path characters",
+                self.id
+            )));
+        }
+        if self.log_component.contains(['\r', '\n', '\0', '/', '\\'])
+            || self.log_component.contains("..")
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "tasks_catalog[`{}`].log_component contains invalid path characters",
+                self.id
+            )));
+        }
         Ok(())
     }
 }
@@ -1043,6 +1113,294 @@ impl Default for TasksCatalogCfg {
     }
 }
 
+/// Declarative HTTP + JSON semantic keep-alive probe attached to a [`CompanionSupervisorSpec`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CompanionLivenessProbeSpec {
+    pub id: String,
+    pub url: String,
+    pub method: String,
+    pub bearer_token_env: String,
+    pub env_file: String,
+    pub timeout_ms: u64,
+    pub interval_sec: u64,
+    pub expected_status: u16,
+    /// RFC 6901 JSON Pointer -> expected JSON value assertions (e.g. `"/retcode": 0`, `"/data/online": true`).
+    pub json_equals: std::collections::BTreeMap<String, serde_json::Value>,
+    pub unhealthy_threshold: u32,
+    pub recovery_cooldown_sec: u64,
+    /// Optional targeted recovery command (e.g., sub-service restart); falls back to companion `stop_command` + `start_command`.
+    pub recover_command: String,
+    pub recover_arguments: String,
+    pub allow_non_loopback: bool,
+}
+
+impl Default for CompanionLivenessProbeSpec {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            url: String::new(),
+            method: "GET".to_owned(),
+            bearer_token_env: String::new(),
+            env_file: String::new(),
+            timeout_ms: 3000,
+            interval_sec: 120,
+            expected_status: 200,
+            json_equals: std::collections::BTreeMap::new(),
+            unhealthy_threshold: 2,
+            recovery_cooldown_sec: 300,
+            recover_command: String::new(),
+            recover_arguments: String::new(),
+            allow_non_loopback: false,
+        }
+    }
+}
+
+impl CompanionLivenessProbeSpec {
+    #[must_use]
+    pub fn resolved_timeout_ms(&self) -> u64 {
+        or_pos_u64(self.timeout_ms, 3000).clamp(300, 15_000)
+    }
+
+    #[must_use]
+    pub fn resolved_interval_sec(&self) -> u64 {
+        or_pos_u64(self.interval_sec, 120).clamp(15, 3600)
+    }
+
+    #[must_use]
+    pub fn resolved_expected_status(&self) -> u16 {
+        if self.expected_status == 0 {
+            200
+        } else {
+            self.expected_status
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_unhealthy_threshold(&self) -> u32 {
+        if self.unhealthy_threshold == 0 {
+            2
+        } else {
+            self.unhealthy_threshold.clamp(1, 20)
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_recovery_cooldown_sec(&self) -> u64 {
+        or_pos_u64(self.recovery_cooldown_sec, 300).clamp(30, 86_400)
+    }
+
+    #[must_use]
+    pub fn resolved_method(&self) -> &str {
+        if self.method.trim().eq_ignore_ascii_case("POST") {
+            "POST"
+        } else {
+            "GET"
+        }
+    }
+
+    #[must_use]
+    pub fn is_loopback_url(raw_url: &str) -> bool {
+        let lower = raw_url.trim().to_ascii_lowercase();
+        let after_scheme = lower
+            .strip_prefix("http://")
+            .or_else(|| lower.strip_prefix("https://"))
+            .unwrap_or("");
+        let host_port = after_scheme.split('/').next().unwrap_or("");
+        if host_port.starts_with("[::1]") {
+            return true;
+        }
+        let host = host_port.split(':').next().unwrap_or("");
+        host == "127.0.0.1" || host == "localhost"
+    }
+
+    pub fn validate(&self, comp_id: &str) -> Result<()> {
+        if !crate::rules::is_valid_registry_id(&self.id) {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid companion_supervisors[`{comp_id}`].liveness_checks[].id `{}`",
+                self.id
+            )));
+        }
+        let u = self.url.trim();
+        let u_low = u.to_ascii_lowercase();
+        if !(u_low.starts_with("http://") || u_low.starts_with("https://")) {
+            return Err(MaintError::InvalidConfig(format!(
+                "companion_supervisors[`{comp_id}`].liveness_checks[`{}`].url must start with http:// or https://",
+                self.id
+            )));
+        }
+        if !self.allow_non_loopback && !Self::is_loopback_url(u) {
+            return Err(MaintError::InvalidConfig(format!(
+                "companion_supervisors[`{comp_id}`].liveness_checks[`{}`].url targets non-loopback host without allow_non_loopback=true",
+                self.id
+            )));
+        }
+        let m = self.method.trim();
+        if !m.is_empty() && !m.eq_ignore_ascii_case("GET") && !m.eq_ignore_ascii_case("POST") {
+            return Err(MaintError::InvalidConfig(format!(
+                "companion_supervisors[`{comp_id}`].liveness_checks[`{}`].method must be GET or POST",
+                self.id
+            )));
+        }
+        if self.expected_status != 0 && !(100..=599).contains(&self.expected_status) {
+            return Err(MaintError::InvalidConfig(format!(
+                "companion_supervisors[`{comp_id}`].liveness_checks[`{}`].expected_status out of range (100..=599)",
+                self.id
+            )));
+        }
+        for ptr in self.json_equals.keys() {
+            if !ptr.starts_with('/') {
+                return Err(MaintError::InvalidConfig(format!(
+                    "companion_supervisors[`{comp_id}`].liveness_checks[`{}`].json_equals key `{ptr}` must be an RFC 6901 JSON Pointer starting with '/'",
+                    self.id
+                )));
+            }
+        }
+        if self.env_file.contains("..")
+            || self.env_file.contains(['\r', '\n', '\0'])
+            || self.recover_command.contains(['\r', '\n', '\0'])
+            || self.recover_arguments.contains(['\r', '\n', '\0'])
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "companion_supervisors[`{comp_id}`].liveness_checks[`{}`] contains unsafe path/control characters",
+                self.id
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Bounded log retention rule for third-party application log globs (`maint companion logs --prune`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AppLogRetentionCfg {
+    pub enabled: bool,
+    pub keep_latest_files: usize,
+    pub max_age_days: u32,
+}
+
+impl Default for AppLogRetentionCfg {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            keep_latest_files: 10,
+            max_age_days: 7,
+        }
+    }
+}
+
+impl AppLogRetentionCfg {
+    #[must_use]
+    pub fn resolved_keep_latest_files(&self) -> usize {
+        self.keep_latest_files.clamp(1, 200)
+    }
+
+    #[must_use]
+    pub fn resolved_max_age_days(&self) -> u32 {
+        if self.max_age_days == 0 {
+            7
+        } else {
+            self.max_age_days.clamp(1, 365)
+        }
+    }
+}
+
+/// Opt-in declarative source/config hot-reload watcher hosted inside `maintd-user`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CompanionWatchReloadCfg {
+    pub enabled: bool,
+    pub watch_paths: Vec<String>,
+    pub include_extensions: Vec<String>,
+    pub ignore_dirs: Vec<String>,
+    pub debounce_sec: u64,
+    pub poll_interval_sec: u64,
+    pub auto_pause_ttl_sec: u64,
+    pub validate_json: bool,
+    pub preflight_command: String,
+    pub preflight_arguments: String,
+    pub reload_command: String,
+    pub reload_arguments: String,
+}
+
+impl Default for CompanionWatchReloadCfg {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            watch_paths: Vec::new(),
+            include_extensions: vec![
+                ".py".to_owned(),
+                ".json".to_owned(),
+                ".yaml".to_owned(),
+                ".yml".to_owned(),
+            ],
+            ignore_dirs: vec![
+                "__pycache__".to_owned(),
+                ".venv".to_owned(),
+                ".git".to_owned(),
+                "node_modules".to_owned(),
+                "target".to_owned(),
+            ],
+            debounce_sec: 8,
+            poll_interval_sec: 3,
+            auto_pause_ttl_sec: 300,
+            validate_json: true,
+            preflight_command: String::new(),
+            preflight_arguments: String::new(),
+            reload_command: String::new(),
+            reload_arguments: String::new(),
+        }
+    }
+}
+
+impl CompanionWatchReloadCfg {
+    #[must_use]
+    pub fn resolved_debounce_sec(&self) -> u64 {
+        self.debounce_sec.clamp(2, 120)
+    }
+
+    #[must_use]
+    pub fn resolved_poll_interval_sec(&self) -> u64 {
+        self.poll_interval_sec.clamp(2, 60)
+    }
+
+    #[must_use]
+    pub fn resolved_auto_pause_ttl_sec(&self) -> u64 {
+        if self.auto_pause_ttl_sec == 0 {
+            300
+        } else {
+            self.auto_pause_ttl_sec.clamp(30, 86_400)
+        }
+    }
+
+    pub fn validate(&self, comp_id: &str) -> Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.watch_paths.is_empty() {
+            return Err(MaintError::InvalidConfig(format!(
+                "companion_supervisors[`{comp_id}`].watch_reload.watch_paths cannot be empty when enabled"
+            )));
+        }
+        for wp in &self.watch_paths {
+            let clean = wp.trim();
+            if clean.is_empty() || clean.contains("..") || clean.contains(['\r', '\n', '\0']) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "companion_supervisors[`{comp_id}`].watch_reload.watch_paths invalid: {wp}"
+                )));
+            }
+        }
+        for raw_c in [&self.preflight_command, &self.reload_command] {
+            if raw_c.contains(['\r', '\n', '\0']) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "companion_supervisors[`{comp_id}`].watch_reload command contains control chars"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Declarative dependency-coupled companion service supervisor managed by `maintd-user` and `maint companion`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -1072,6 +1430,22 @@ pub struct CompanionSupervisorSpec {
     pub keep_alive: bool,
     pub stop_on_dependency_down: bool,
     pub stop_on_daemon_exit: bool,
+    /// Marks this companion as optional so disabled/absent instances remain informational.
+    pub optional: bool,
+    /// Owning application/extension identifier used to separate companion logs cleanly.
+    pub owner: String,
+    /// Dedicated component identifier for central & companion logs (defaults to `companion:<id>`).
+    pub log_component: String,
+    /// Optional HTTP + JSON semantic liveness probes to detect hung/logged-out companions even with open ports.
+    pub liveness_checks: Vec<CompanionLivenessProbeSpec>,
+    /// Optional read-only globs for inspecting external companion log errors (`maint companion logs`).
+    pub app_log_globs: Vec<String>,
+    /// Optional bounded retention policy for matched `app_log_globs` (`maint companion logs --prune`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_log_retention: Option<AppLogRetentionCfg>,
+    /// Opt-in debounced source/config hot-reload watcher hosted by `maintd-user`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch_reload: Option<CompanionWatchReloadCfg>,
 }
 
 impl Default for CompanionSupervisorSpec {
@@ -1099,11 +1473,42 @@ impl Default for CompanionSupervisorSpec {
             keep_alive: true,
             stop_on_dependency_down: true,
             stop_on_daemon_exit: false,
+            optional: false,
+            owner: String::new(),
+            log_component: String::new(),
+            liveness_checks: Vec::new(),
+            app_log_globs: Vec::new(),
+            app_log_retention: None,
+            watch_reload: None,
         }
     }
 }
 
 impl CompanionSupervisorSpec {
+    #[must_use]
+    pub fn resolved_owner(&self) -> &str {
+        let o = self.owner.trim();
+        if o.is_empty() {
+            self.id.trim()
+        } else {
+            o
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_log_component(&self) -> String {
+        let custom = self.log_component.trim();
+        if custom.is_empty() {
+            format!("companion:{}", self.id.trim())
+        } else {
+            custom.to_owned()
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_log_file_stem(&self) -> String {
+        self.resolved_owner().to_owned()
+    }
     #[must_use]
     pub fn resolved_dep_host(&self) -> &str {
         non_empty_trimmed(&self.dep_host, "127.0.0.1")
@@ -1182,6 +1587,27 @@ impl CompanionSupervisorSpec {
                     self.id
                 )));
             }
+        }
+        let mut seen_probes = std::collections::BTreeSet::new();
+        for probe in &self.liveness_checks {
+            probe.validate(&self.id)?;
+            if !seen_probes.insert(probe.id.trim().to_ascii_lowercase()) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "duplicate companion_supervisors[`{}`].liveness_checks[].id `{}`",
+                    self.id, probe.id
+                )));
+            }
+        }
+        for glob in &self.app_log_globs {
+            if glob.contains("..") || glob.contains(['\r', '\n', '\0']) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "companion_supervisors[`{}`].app_log_globs contains invalid path characters: {glob}",
+                    self.id
+                )));
+            }
+        }
+        if let Some(ref wr) = self.watch_reload {
+            wr.validate(&self.id)?;
         }
         Ok(())
     }

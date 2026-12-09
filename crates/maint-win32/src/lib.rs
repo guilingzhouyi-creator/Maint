@@ -29,8 +29,12 @@ pub mod wmi_storage;
 pub mod wof;
 
 pub use companion::{
-    evaluate_companion_transition, exec_companion_command, probe_companion_health, split_cli_args,
-    CompanionAction, CompanionEvalInput, CompanionEvalState, CompanionLiveProbe,
+    evaluate_companion_transition, evaluate_liveness_response, exec_companion_command,
+    probe_companion_health, probe_companion_health_in, probe_companion_health_with_liveness,
+    probe_companion_health_with_liveness_in, probe_companion_liveness_check, snapshot_watch_tree,
+    split_cli_args, validate_json_watch_files, CompanionAction, CompanionEvalInput,
+    CompanionEvalState, CompanionLiveProbe, CompanionLivenessLive, CompanionProbeContext,
+    WatchTreeSnapshot,
 };
 pub use daemon_rt::{
     build_daemon_status_payload, canonical_daemon_bin_name, create_named_event_or_exit,
@@ -116,7 +120,9 @@ pub use os_env::{
     fill_csprng_bytes, hidden_command, is_current_process_admin, metadata_is_reparse_or_symlink,
     resolve_known_folder_path, run_command_bounded, run_command_capture_bounded,
     run_command_in_bounded, run_hidden_capture, set_dir_modified, to_wide_nul, write_maint_event,
-    write_maint_event_meta, Win32PrivilegePort, WinKnownFolder, CREATE_NO_WINDOW_FLAG,
+    write_maint_event_meta, write_third_party_component_log,
+    write_third_party_component_log_file_only, Win32PrivilegePort, WinKnownFolder,
+    CREATE_NO_WINDOW_FLAG,
 };
 pub use pe_audit::{
     inspect_pe_bytes, read_pe_file_version, verify_stripped_pe32_plus, PeAuditInfo,

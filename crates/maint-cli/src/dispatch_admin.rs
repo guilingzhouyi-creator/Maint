@@ -23,8 +23,9 @@ use crate::ops_manual::{run_manual_archive, run_manual_log, run_manual_snapshot}
 #[cfg(feature = "dev-ops")]
 use crate::ops_release::{run_release, ReleaseOpts};
 use crate::ops_tasks::{
-    run_task_control, run_task_register, run_task_unregister, run_tasks_install_with_opts,
-    run_tasks_status_filtered, run_tasks_uninstall_with_opts, TaskControlOp,
+    run_task_control, run_task_register_scoped, run_task_unregister_scoped,
+    run_tasks_install_with_opts, run_tasks_status_filtered, run_tasks_uninstall_with_opts,
+    TaskControlOp,
 };
 use crate::ops_verify::{run_verify_prod, VerifyProdOpts};
 use crate::protocol::{print_value, CliOutputFormat};
@@ -685,6 +686,10 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     spec_json,
                     spec_file,
                     register_elevation,
+                    user_scope,
+                    optional,
+                    owner,
+                    log_component,
                 } => {
                     let raw = if let Some(inline) = spec_json {
                         inline
@@ -696,22 +701,40 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                         )
                         .into());
                     };
-                    let spec: maint_core::config::ScheduledTaskTemplateSpec =
+                    let mut spec: maint_core::config::ScheduledTaskTemplateSpec =
                         serde_json::from_str(&raw)?;
-                    run_task_register(
+                    if optional {
+                        spec.optional = true;
+                    }
+                    if let Some(o) = owner {
+                        spec.owner = o;
+                    }
+                    if let Some(lc) = log_component {
+                        spec.log_component = lc;
+                    }
+                    run_task_register_scoped(
                         main_dir,
+                        None,
                         &pol,
                         spec,
                         register_elevation,
+                        user_scope,
                         g_dry || !g_approve,
                     )?
                 }
                 TasksCmd::Unregister {
                     target,
                     keep_config,
-                } => {
-                    run_task_unregister(main_dir, &pol, &target, !keep_config, g_dry || !g_approve)?
-                }
+                    user_scope,
+                } => run_task_unregister_scoped(
+                    main_dir,
+                    None,
+                    &pol,
+                    &target,
+                    !keep_config,
+                    user_scope,
+                    g_dry || !g_approve,
+                )?,
                 TasksCmd::Run { target } => {
                     run_task_control(main_dir, &pol, &target, TaskControlOp::Run, g_dry)?
                 }

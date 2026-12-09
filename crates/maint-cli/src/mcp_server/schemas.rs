@@ -206,6 +206,7 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                     "component": { "type": "string" },
                     "opId": { "type": "string" },
                     "traceId": { "type": "string" },
+                    "scope": { "type": "string", "enum": ["all", "core", "third_party"], "default": "all" },
                     "compact": { "type": "boolean", "default": true },
                     "includeExternal": { "type": "boolean", "default": false },
                     "includeLive": { "type": "boolean", "default": false },
@@ -527,6 +528,10 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                         "task": { "type": "object" },
                         "registerElevation": { "type": "boolean", "default": false },
                         "removeConfig": { "type": "boolean", "default": true },
+                        "userScope": { "type": "boolean", "default": false },
+                        "optional": { "type": "boolean", "default": false },
+                        "owner": { "type": "string" },
+                        "logComponent": { "type": "string" },
                         "includeElevated": { "type": "boolean", "default": false },
                         "includeDigestTask": { "type": "boolean", "default": false },
                         "dryRun": { "type": "boolean", "default": ctx.default_dry_run },
@@ -552,8 +557,11 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                     "upsert_custom_marker",
                     "remove_custom_marker",
                     "list_companions",
+                    "companion_logs",
                     "upsert_companion",
                     "remove_companion",
+                    "pause_companion",
+                    "resume_companion",
                     "sync_companion",
                     "stop_companion",
                     "set_component_policy",
@@ -575,6 +583,7 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                     "discover_optional",
                     "probe_custom_markers",
                     "list_companions",
+                    "companion_logs",
                     "get_session_lifecycle",
                     "list_session_presets",
                     "preview_session_lifecycle",
@@ -587,71 +596,81 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
             } else {
                 annotations_ro()
             };
+            let mut ext_props = serde_json::Map::new();
+            if let Value::Object(m) = json!({
+                "action": { "type": "string", "enum": ext_actions, "default": "list" },
+                "id": { "type": "string" },
+                "enabled": { "type": "boolean" },
+                "force": { "type": "boolean", "default": false },
+                "mergeObjects": { "type": "boolean", "default": true },
+                "adapter": { "type": "object" },
+                "measure": { "type": "object" },
+                "customMarker": { "type": "object" },
+                "companion": { "type": "object" },
+                "userScope": { "type": "boolean", "default": false },
+                "waitSec": { "type": "integer", "minimum": 0 },
+                "stopIfDepDown": { "type": "boolean", "default": false },
+                "ttlSec": { "type": "integer", "minimum": 0 },
+                "reason": { "type": "string" },
+                "includeAppLogs": { "type": "boolean", "default": false },
+                "clusterErrors": { "type": "boolean", "default": false },
+                "lines": { "type": "integer", "minimum": 1, "maximum": 500 }
+            }) {
+                ext_props.extend(m);
+            }
+            if let Value::Object(m) = json!({
+                "component": {
+                    "type": "string",
+                    "enum": [
+                        "memory_bridge",
+                        "context_governance",
+                        "inference_governance",
+                        "dev_memory_sync",
+                        "session_governance",
+                        "session_auto_lifecycle",
+                        "subagent_gc",
+                        "agent_storage_governance",
+                        "telemetry_digest",
+                        "extras"
+                    ]
+                },
+                "config": { "type": "object" },
+                "sessionPolicy": { "type": "object" },
+                "subagentGcPolicy": { "type": "object" },
+                "subagentGcMode": { "type": "string", "enum": ["off", "trim_artifacts", "quarantine_after_distill", "seal_cold_vault"] },
+                "subagentMinAgeDays": { "type": "integer", "minimum": 1 },
+                "preset": {
+                    "type": "string",
+                    "enum": [
+                        "disabled_readonly",
+                        "distill_and_lzx",
+                        "balanced_hygiene",
+                        "full_lifecycle_vault"
+                    ]
+                },
+                "adapterId": { "type": "string" },
+                "ruleId": { "type": "string" },
+                "adapterOverride": { "type": "object" },
+                "ruleOverride": { "type": "object" },
+                "extraRule": { "type": "object" },
+                "agents": { "type": "array", "items": { "type": "string" } },
+                "reclaimCategories": { "type": "array", "items": { "type": "string" } },
+                "includeL1Compact": { "type": "boolean" },
+                "includeL4Seal": { "type": "boolean" },
+                "syncDevmem": { "type": "boolean" },
+                "dryRun": { "type": "boolean", "default": ctx.default_dry_run },
+                "approve": { "type": "boolean", "default": false }
+            }) {
+                ext_props.extend(m);
+            }
             tools.push(json!({
                 "name": "maint_extensions",
                 "title": "Manage Agent Adapters & Optional Extensions",
-                "description": "Dynamically discover, inspect, add/toggle agent_adapters, optional component policies (memory_bridge, context_governance, inference_governance, dev_memory_sync, session_governance, session_auto_lifecycle, subagent_gc, agent_storage_governance, telemetry_digest), SubAgent GC customization (get_subagent_gc, set_subagent_gc, preview_subagent_gc), per-adapter reclaim/compression rules, session lifecycle presets, and custom command measures in policy.local.json (dryRun=true default, approve=true to write, shell wrappers rejected).",
+                "description": "Dynamically discover, inspect, add/toggle agent_adapters, optional component policies (memory_bridge, context_governance, inference_governance, dev_memory_sync, session_governance, session_auto_lifecycle, subagent_gc, agent_storage_governance, telemetry_digest), SubAgent GC customization (get_subagent_gc, set_subagent_gc, preview_subagent_gc), per-adapter reclaim/compression rules, session lifecycle presets, companion pause/logs/supervision, and custom command measures in policy.local.json or third-party-extensions.json (dryRun=true default, approve=true to write, shell wrappers rejected).",
                 "annotations": ext_annotations,
                 "inputSchema": {
                     "type": "object",
-                    "properties": {
-                        "action": {
-                            "type": "string",
-                            "enum": ext_actions,
-                            "default": "list"
-                        },
-                        "id": { "type": "string" },
-                        "enabled": { "type": "boolean" },
-                        "force": { "type": "boolean", "default": false },
-                        "mergeObjects": { "type": "boolean", "default": true },
-                        "adapter": { "type": "object" },
-                        "measure": { "type": "object" },
-                        "customMarker": { "type": "object" },
-                        "companion": { "type": "object" },
-                        "waitSec": { "type": "integer", "minimum": 0 },
-                        "stopIfDepDown": { "type": "boolean", "default": false },
-                        "component": {
-                            "type": "string",
-                            "enum": [
-                                "memory_bridge",
-                                "context_governance",
-                                "inference_governance",
-                                "dev_memory_sync",
-                                "session_governance",
-                                "session_auto_lifecycle",
-                                "subagent_gc",
-                                "agent_storage_governance",
-                                "telemetry_digest",
-                                "extras"
-                            ]
-                        },
-                        "config": { "type": "object" },
-                        "sessionPolicy": { "type": "object" },
-                        "subagentGcPolicy": { "type": "object" },
-                        "subagentGcMode": { "type": "string", "enum": ["off", "trim_artifacts", "quarantine_after_distill", "seal_cold_vault"] },
-                        "subagentMinAgeDays": { "type": "integer", "minimum": 1 },
-                        "preset": {
-                            "type": "string",
-                            "enum": [
-                                "disabled_readonly",
-                                "distill_and_lzx",
-                                "balanced_hygiene",
-                                "full_lifecycle_vault"
-                            ]
-                        },
-                        "adapterId": { "type": "string" },
-                        "ruleId": { "type": "string" },
-                        "adapterOverride": { "type": "object" },
-                        "ruleOverride": { "type": "object" },
-                        "extraRule": { "type": "object" },
-                        "agents": { "type": "array", "items": { "type": "string" } },
-                        "reclaimCategories": { "type": "array", "items": { "type": "string" } },
-                        "includeL1Compact": { "type": "boolean" },
-                        "includeL4Seal": { "type": "boolean" },
-                        "syncDevmem": { "type": "boolean" },
-                        "dryRun": { "type": "boolean", "default": ctx.default_dry_run },
-                        "approve": { "type": "boolean", "default": false }
-                    }
+                    "properties": Value::Object(ext_props)
                 }
             }));
         }

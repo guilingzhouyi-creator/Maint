@@ -337,6 +337,7 @@ fn read_logs_report_resource(
     let mut level: Option<String> = None;
     let mut op_id = String::new();
     let mut trace_id = String::new();
+    let mut source_scope = "all".to_owned();
     if let Some((_, qs)) = uri.split_once('?') {
         for pair in qs.split('&').filter(|s| !s.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -354,6 +355,7 @@ fn read_logs_report_resource(
                 "level" => level = Some(v.to_owned()),
                 "opId" => op_id = v.to_owned(),
                 "traceId" => trace_id = v.to_owned(),
+                "scope" => source_scope = v.to_owned(),
                 _ => {}
             }
         }
@@ -369,6 +371,7 @@ fn read_logs_report_resource(
             op_id: op_id.clone(),
             trace_id,
             include_external: false,
+            source_scope: Some(source_scope),
         },
     )
     .map_err(|e| (-32000, e.to_string()))?;

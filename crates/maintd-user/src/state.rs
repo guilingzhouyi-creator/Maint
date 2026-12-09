@@ -1,4 +1,4 @@
-use super::companion_loop::CompanionSlot;
+use super::companion_loop::{collect_companion_snaps, CompanionSlot, CompanionWatchSnap};
 use super::task_watch::{MonitoredTaskSlot, MonitoredTaskWatchSnap};
 use crate::Args;
 use chrono::{DateTime, Utc};
@@ -63,6 +63,7 @@ struct UserStateSnap<'a> {
     telemetry_pipe_name: Option<String>,
     https_probe: Option<&'a [HttpsProbeTargetState]>,
     monitored_tasks: &'a [MonitoredTaskWatchSnap],
+    companions: Vec<CompanionWatchSnap>,
 }
 
 #[derive(Serialize)]
@@ -118,6 +119,8 @@ struct UserStateRecord<'a> {
     https_probe: Option<&'a [HttpsProbeTargetState]>,
     #[serde(rename = "monitoredTasks", skip_serializing_if = "Vec::is_empty")]
     monitored_tasks: Vec<MonitoredTaskWatchSnap>,
+    #[serde(rename = "companions", skip_serializing_if = "Vec::is_empty")]
+    companions: Vec<CompanionWatchSnap>,
 }
 
 fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
@@ -151,6 +154,7 @@ fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
         telemetry_pipe_name: snap.telemetry_pipe_name.clone(),
         https_probe: snap.https_probe,
         monitored_tasks: snap.monitored_tasks.to_vec(),
+        companions: snap.companions.clone(),
     };
     write_daemon_state_json(path, &rec);
 }
@@ -328,6 +332,27 @@ pub(crate) struct DaemonRuntimeState {
     pub monitored_task_snaps: Vec<MonitoredTaskWatchSnap>,
     pub task_watch_iv_sec: u64,
     pub next_task_watch_at: Instant,
+    pub third_party_sig: u64,
+}
+
+fn third_party_extensions_sig(out_dir: &Path) -> u64 {
+    let p = maint_core::OutPaths::new(out_dir).third_party_extensions();
+    let Ok(meta) = std::fs::metadata(&p) else {
+        return 0;
+    };
+    let len = meta.len();
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0_u128, |d| d.as_nanos());
+    let mixed = len ^ (mtime_ns as u64) ^ ((mtime_ns >> 64) as u64).rotate_left(17);
+    mixed.max(1)
+}
+
+fn merge_user_extensions_into(policy: &mut Policy, out_dir: &Path) {
+    let ext_doc = maint_core::third_party::load_third_party_extensions(out_dir);
+    let _ = maint_core::third_party::merge_user_extensions_into_policy(policy, &ext_doc);
 }
 
 impl DaemonRuntimeState {
@@ -337,7 +362,10 @@ impl DaemonRuntimeState {
         main_dir: PathBuf,
         exe_p: Option<PathBuf>,
     ) -> Self {
-        let policy = boot.policy;
+        let mut policy = boot.policy;
+        let out_dir_early = resolve_out_dir_from_home(&main_dir, None);
+        merge_user_extensions_into(Arc::make_mut(&mut policy), &out_dir_early);
+        let third_party_sig = third_party_extensions_sig(&out_dir_early);
         let op_id = new_op_id("usrd");
         let _ = write_maint_event(MaintEvent {
             out_dir: None,
@@ -570,6 +598,7 @@ impl DaemonRuntimeState {
             monitored_task_snaps: Vec::new(),
             task_watch_iv_sec,
             next_task_watch_at: Instant::now(),
+            third_party_sig,
         };
         rt.emit_snapshot("online", None, false, None);
         rt
@@ -617,6 +646,7 @@ impl DaemonRuntimeState {
                 telemetry_pipe_name: td_pipe,
                 https_probe: self.https_probe.snapshot(),
                 monitored_tasks: &self.monitored_task_snaps,
+                companions: collect_companion_snaps(&self.policy, &self.companion_slots),
             },
         );
     }
@@ -643,6 +673,7 @@ impl DaemonRuntimeState {
         };
         let cur_aux_sig =
             maint_core::aux_configs_sig(&self.main_dir, &self.setup_dir, &self.archive_dir);
+        let cur_ext_sig = third_party_extensions_sig(&self.out_dir);
         let Ok(snap) = snap_res else {
             return;
         };
@@ -667,6 +698,7 @@ impl DaemonRuntimeState {
         if snap.generation == self.cfg_generation
             && cur_ports_sig == self.ports_sig
             && cur_aux_sig == self.aux_sig
+            && cur_ext_sig == self.third_party_sig
             && !explicit_reload
         {
             return;
@@ -677,6 +709,8 @@ impl DaemonRuntimeState {
         let prev_env = self.env_cascade_enabled;
         let prev_tz = self.tz_cascade_enabled;
         self.policy = snap.policy;
+        merge_user_extensions_into(Arc::make_mut(&mut self.policy), &self.out_dir);
+        self.third_party_sig = cur_ext_sig;
         self.cfg_generation = snap.generation;
         if cur_aux_sig != self.aux_sig || explicit_reload {
             maint_core::invalidate_aux_config_caches(
@@ -926,16 +960,35 @@ impl DaemonRuntimeState {
 
         self.https_probe.shutdown();
         if !self.dry_run {
+            let probe_ctx =
+                maint_win32::CompanionProbeContext::capture_for(&self.policy.companion_supervisors);
             for spec in &self.policy.companion_supervisors {
                 if spec.enabled
                     && spec.stop_on_daemon_exit
                     && !spec.stop_command.trim().is_empty()
-                    && maint_win32::probe_companion_health(spec).any_companion_up
+                    && maint_win32::probe_companion_health_in(
+                        Some(&probe_ctx),
+                        spec,
+                        Some(&self.out_dir),
+                    )
+                    .any_companion_up
                 {
-                    let _ = maint_win32::exec_companion_command(
+                    let rc = maint_win32::exec_companion_command(
                         &spec.stop_command,
                         &spec.stop_arguments,
                         &spec.working_dir,
+                    )
+                    .unwrap_or(-1);
+                    let comp = spec.resolved_log_component();
+                    let stem = spec.resolved_log_file_stem();
+                    let msg = format!("companion={} op=daemon_exit_stop rc={rc}", spec.id);
+                    maint_win32::write_third_party_component_log_file_only(
+                        &self.main_dir,
+                        &self.out_dir,
+                        &stem,
+                        &comp,
+                        "INFO",
+                        &msg,
                     );
                 }
             }

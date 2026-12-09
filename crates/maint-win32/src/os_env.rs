@@ -558,6 +558,50 @@ pub fn write_maint_event(ev: MaintEvent<'_>) -> Result<()> {
     write_maint_event_meta(ev, MaintEventMeta::default())
 }
 
+/// Append a redacted line into the isolated third-party companion/task log (`logs\companions\<stem>.log`).
+pub fn write_third_party_component_log(
+    main_dir: &Path,
+    out_dir: &Path,
+    stem: &str,
+    component: &str,
+    level: &str,
+    msg: &str,
+) {
+    maint_core::append_third_party_component_log(
+        main_dir,
+        out_dir,
+        stem,
+        component,
+        level,
+        msg,
+        &Win32LockPort,
+        is_current_process_admin(),
+    );
+}
+
+/// Append a redacted line into `logs\companions\<stem>.log` without central `WARN+` mirroring
+/// (used when the caller already emits a domain-tagged structured `write_maint_event_meta`).
+pub fn write_third_party_component_log_file_only(
+    main_dir: &Path,
+    out_dir: &Path,
+    stem: &str,
+    component: &str,
+    level: &str,
+    msg: &str,
+) {
+    maint_core::append_third_party_component_log_with_mirror(
+        main_dir,
+        out_dir,
+        stem,
+        component,
+        level,
+        msg,
+        &Win32LockPort,
+        is_current_process_admin(),
+        false,
+    );
+}
+
 /// Append a causal-enriched structured JSONL + aligned text event and opt-in Win32 Event Log mirror.
 pub fn write_maint_event_meta(ev: MaintEvent<'_>, meta: MaintEventMeta<'_>) -> Result<()> {
     let cfg = maint_core::cached_logging_policy(ev.main_dir);
