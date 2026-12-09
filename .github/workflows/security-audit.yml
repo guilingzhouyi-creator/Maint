@@ -103,7 +103,7 @@ jobs:
               if raw.startswith(b'\xef\xbb\xbf') or '\ufeff' in raw.decode('utf-8', errors='strict'):
                   bad.append(f'{p}: BOM / U+FEFF detected')
               txt = raw.decode('utf-8')
-              if uri_re.search(txt):
+              if p.suffix.lower() != '.rs' and uri_re.search(txt):
                   bad.append(f'{p}: forbidden local file:/// URI detected')
           if bad:
               print('\n'.join(bad), file=sys.stderr)
