@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DistillSummary {
@@ -103,7 +103,7 @@ pub(super) struct ClusterAccum {
     pub(super) first_ts: String,
     pub(super) last_ts: String,
     pub(super) latest_op_id: String,
-    pub(super) op_ids: HashSet<String>,
+    pub(super) op_ids: maint_core::FastHashSet<String>,
     pub(super) sample_msg: String,
     pub(super) hint_cmd: String,
     pub(super) source_scope: String,

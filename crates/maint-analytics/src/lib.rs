@@ -6,23 +6,18 @@ pub mod clean_catalog;
 pub mod compute_guard;
 #[cfg(feature = "sqlite-sessions")]
 pub mod context_telemetry;
+#[cfg(feature = "dedup")]
 pub mod dedup;
 pub mod discovery;
 pub mod gc;
 pub mod governor;
 pub mod logs;
 pub mod memcache;
-#[cfg(feature = "sqlite-sessions")]
+#[cfg(all(feature = "sqlite-sessions", feature = "dedup"))]
 pub mod plan_engine;
 pub mod probe_engine;
 pub mod scan_zones;
 pub mod session_lifecycle;
-pub use maint_sessions::sessions_core;
-#[cfg(feature = "sqlite-sessions")]
-pub use maint_sessions::{
-    sessions_antigravity, sessions_archive, sessions_catalog, sessions_other, sqlite_maint,
-    usage_ledger,
-};
 #[cfg(feature = "sqlite-sessions")]
 pub mod sessions_pipeline;
 pub mod shared;
@@ -34,13 +29,15 @@ pub mod wsl_clean;
 mod tests {
     use super::gc::{gc_clean_category_name, gc_drive_key, write_maint_gc_event, GcLedgerEvent};
     use super::memcache::save_maint_runtime_trend_entry;
-    use super::sessions_core::{
+    use maint_core::config::WorkspaceAliasCfg;
+    use maint_core::math::quantile;
+    use maint_sessions::sessions_core::{
         extract_engineering_artifacts, normalize_to_repo_root_with, redact_secret_text,
         strip_boilerplate, ExtractArtifactsInput, WorkspaceNormCfg,
     };
-    use super::usage_ledger::{build_token_analytics, ingest_magpie_csv, open_ledger, IngestStats};
-    use maint_core::config::WorkspaceAliasCfg;
-    use maint_core::math::quantile;
+    use maint_sessions::usage_ledger::{
+        build_token_analytics, ingest_magpie_csv, open_ledger, IngestStats,
+    };
     use serde_json::json;
     use tempfile::tempdir;
 

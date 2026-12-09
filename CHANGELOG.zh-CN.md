@@ -6,6 +6,31 @@
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-09
+
+### 新增能力（Added）
+- **声明式第三方网络栈、进程别名隔离与 High-IL `.pbprofile` 热重载（`maint-core`、`maint-win32`、`maint-cli`、`maintd-user`、`maintd-sys`）**：
+  - 新增配置驱动的 `network_stacks` 注册表（`network-stacks.json`、`network-stacks.local.json` 与 `third-party-extensions.json` 用户态扩展）、带冲突校验与 `.base`/`.lkg` 回滚快照的 `.pbprofile` 规则编译器、CLI `maint net-stacks <status|register|remove|sync|env>` 与 MCP `maint_net_config` 栈动作（`get_stacks`、`sync_stacks`、`rollback_stacks`、`register_stack`、`remove_stack`）。
+  - 新增 SHA-256 校重的可执行进程别名同步（`ensure_process_aliases`，优先 NTFS 硬链接并支持跨卷原子复制）、伴生服务 `network_stack_id` 与 `CompanionSpawnEnv` 环境注入（`exec_companion_command_with_env`），以及 High-IL `maintd-sys` `.pbprofile` SHA-256 变更热重载感知（`last_profile_sha256` / `[PROFILE_RELOAD]`），同时严守高权限守护进程不读取用户可写扩展存储的安全边界。
+
+### 架构与变更（Changed）
+- **重大纯净契约里程碑：彻底退役历史兼容层并升级 `CompatGate`（工作区全量 Crate、`.mcp.json`）**：
+  - 将 `DevMemorySyncCfg` 合并入 `MemoryBridgeCfg`（`memory_bridge` + `kind = "dev-memory"`），彻底移除 `dev_memory_sync` 配置回落与 `REL_MEMORY_BRIDGE` 路径垫片；统一 `"audit-only"` 为 `"audit"`，移除 `--main-dir`、`--json-only` 与 `compact_legacy` 参数；将 `ProxyCapability.clash_detected` / `DEFAULT_USER_CLASH_WARMUP_SEC` / `clash_*` 全部规范化为厂商中立 `proxy_*` 命名；统一 `.mcp.json` 服务名为 `"maint"`，并将 `agent_catalog.default.json` 规则 ID 收敛为规范 `session.*` 与 `gateway.request_archive_prune`。
+  - 彻底移除 `maint-analytics` 对 `maint_sessions::*` 与 `compute_guard.rs` 的通配符重导出门面，上游消费方直接声明对 `maint_sessions` 的显式依赖；仅保留显式标注 `// INTEROP_EXTERNAL:` 的外部网关/AI 会话/GeoIP 解析逻辑。
+  - 将 `maint-core::compat` 升级至 `v1.0.0-clean-contract`，新增多行 `#[serde(alias)]` 扫描（`T1`）、Clap 别名与无注解双读回落 `T6` 门禁以及根目录 `.mcp.json*` 校验（`maint-dev compat gate`）。
+- **日志加锁统管、重载辅助收敛与 `maintd-sys` 模块化拆分（`maint-core`、`maint-win32`、`maint-cli`、`maintd-sys`）**：
+  - 在 `maint-core::logging` 新增 `append_rotating_component_lines_locked` 并为 `append_user_log_cfg`、`append_svc_log` 与 `append_rotating_component_lines` 补齐互斥轮转保护；将重复 `NamedEvent` 热重载信号抽离为 `maint_win32::daemon_rt::signal_daemons_reload`；为 MCP `maint_maintain(distill)` 路径补齐 `IPC_MUTEX_DISTILL` 互斥锁；并将 `maintd-sys` 拆分为 `cli`、`state`、`rescue` 与 `main` 清晰子模块。
+
+### 性能优化（Performance）
+- **全域热路径系统调用、堆分配与 I/O 压缩（`maint-core`、`maint-win32`、`maint-sessions`、`maint-analytics`、`maint-cli`）**：
+  - `maint-core` / `maint-win32`：`RollingStore::write_capped`/`append_raw_line_capped` 单句柄原子字节流写入、流式 `for_each_any_log_line`、栈缓冲区 `[u8; 256]` 哈希与 `redact_text_cow`、无锁 `VOLUME_SERIAL_CACHE` 与紧凑 `WalkWorkItem`、任务计划程序 COM 遍历裁剪 `\Microsoft\*`（`query_user_and_custom_tasks`）、单趟 `TCP_TABLE_OWNER_PID_LISTENER` 以及自适应 `NT_PROC_HIGH_WATER_U64S`。
+  - `maint-analytics` / `maint-sessions`：`FlexOptF64Visitor` 零分配浮点解析、`Cow<'static, str>` 趋势分类与时间戳前置预过滤（`read_trend_pts_windowed`）、前置编译并缓存 `PathPrefixTrie`、整数 `FILETIME` 阈值比对、`third-party-extensions.json` mtime 缓存与 PDH 并行重叠巡检，以及 `usage_ledger` SQLite `prepare_cached` 语句复用。
+- **特性剪裁、冷启动加速与零无效空转唤醒（`Cargo.toml`、`maint-analytics`、`maint-cli`、`maintd-user`、`maintd-sys`）**：
+  - 按需隔离 `dedup`/`blake3` 与 `flate2`（`maintd-user.exe` 不再链接去重哈希），移除 `maintd-sys`/`maint-analytics` 冗余依赖，跳过冷启动只读命令的同步残留清扫与急切 `Policy` 克隆，为 `load_session_lifecycle_state` 与 SSE 心跳超时（`push_bus` Condvar）引入缓存与退避，将日常 `aux_configs_sig` 轮询降频至 `30s`（显式热重载事件仍瞬时唤醒），并将无主动代理守护空转休眠延长至 `>= 60s`。
+
+### 问题修复（Fixed）
+- 修复 MCP `maint_reports` 的 `"subagents"` 白名单遗漏（`handlers_ops.rs`）及 `logs/retention.rs` 归档行数统计偏差。
+
 ## [0.30.0] - 2026-12-09
 
 ### 新增能力（Added）

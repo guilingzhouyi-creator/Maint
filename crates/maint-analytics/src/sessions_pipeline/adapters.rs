@@ -1,16 +1,4 @@
-pub use crate::discovery::{
-    expand_adapter_path, resolve_effective_adapters, resolve_effective_adapters_for_home,
-};
-use crate::sessions_antigravity::{
-    collect_antigravity_family, join_native_rel, mb_f, stat_file_ntfs, AgentStats,
-    AntigravityCollectCtx, SessionIndexRow,
-};
-use crate::sessions_core::WorkspaceNormCfg;
-use crate::sessions_other::{
-    collect_codex_family, collect_misc_light_agent, collect_sqlite_opencode_or_zcode,
-    collect_workbuddy_or_dsh, CodexCollectCtx, SqliteAgentCtx,
-};
-use crate::usage_ledger::LedgerSessionTokens;
+use crate::discovery::expand_adapter_path;
 use maint_core::config::catalog::{
     ACTION_KIND_QUARANTINE_CLEAN, ACTION_KIND_SEAL_COLD_ARCHIVE,
     RULE_GATEWAY_REQUEST_ARCHIVE_PRUNE, RULE_SESSION_BRAIN_MEDIA, RULE_SESSION_BRAIN_SCRATCH,
@@ -22,6 +10,16 @@ use maint_core::config::catalog::{
 use maint_core::config::{ActionTier, AgentAdapterSpec, AgentStorageGovCfg, Policy};
 use maint_core::math::{round_n, SECS_PER_DAY_F64};
 use maint_core::{glob_match_relpath_ci, FastHashMap, FastHashSet};
+use maint_sessions::sessions_antigravity::{
+    collect_antigravity_family, join_native_rel, mb_f, stat_file_ntfs, AgentStats,
+    AntigravityCollectCtx, SessionIndexRow,
+};
+use maint_sessions::sessions_core::WorkspaceNormCfg;
+use maint_sessions::sessions_other::{
+    collect_codex_family, collect_misc_light_agent, collect_sqlite_opencode_or_zcode,
+    collect_workbuddy_or_dsh, CodexCollectCtx, SqliteAgentCtx,
+};
+use maint_sessions::usage_ledger::LedgerSessionTokens;
 use maint_win32::filesystem_ntfs::{
     walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts, KernelEntryRef,
 };
@@ -475,7 +473,9 @@ fn infer_session_id_from_path(raw: &str) -> String {
         }
     }
     if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-        if let Some(uid) = crate::sessions_other::helpers::extract_uuid_from_filename(fname) {
+        if let Some(uid) =
+            maint_sessions::sessions_other::helpers::extract_uuid_from_filename(fname)
+        {
             return uid;
         }
         let clean = fname
@@ -1015,7 +1015,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let effective = resolve_effective_adapters(Some(&pol));
+        let effective = crate::discovery::resolve_effective_adapters(Some(&pol));
         assert_eq!(effective.len(), 1);
         assert_eq!(effective[0].id, "my-agent");
 
@@ -1033,7 +1033,7 @@ mod tests {
             hot_days: 3,
             comp_days: 3,
             policy_cfg: &pol.agent_storage_governance,
-            noise_keywords: &pol.dev_memory_sync.noise_keywords,
+            noise_keywords: &pol.memory_bridge.noise_keywords,
             gob_stems: &gob_stems,
             mp_distill_ids: &mp_ids,
             distilled_root: &dist,
@@ -1061,12 +1061,22 @@ mod tests {
 
         let roam = home.join("Roaming");
         let pol_auto = Policy::default();
-        let discovered = resolve_effective_adapters_for_home(Some(&pol_auto), home, &roam, None);
+        let discovered = crate::discovery::resolve_effective_adapters_for_home(
+            Some(&pol_auto),
+            home,
+            &roam,
+            None,
+        );
         assert!(discovered.iter().any(|a| a.id == "claude"));
 
         let mut pol_explicit = Policy::default();
         pol_explicit.session_governance.adapter_discovery_mode = "explicit_only".to_owned();
-        let skipped = resolve_effective_adapters_for_home(Some(&pol_explicit), home, &roam, None);
+        let skipped = crate::discovery::resolve_effective_adapters_for_home(
+            Some(&pol_explicit),
+            home,
+            &roam,
+            None,
+        );
         assert!(skipped.is_empty());
     }
 }

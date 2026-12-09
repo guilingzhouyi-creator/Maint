@@ -52,10 +52,11 @@ pub use services::{
     WinServiceState,
 };
 pub use supervisor_ops::{
-    append_svc_log, append_svc_log_for_home, detect_huorong_active, ensure_packet_driver_running,
-    forward_engine_errors, forward_engine_errors_for_home, optimize_tcp_stack_once,
-    resolve_bridge_exe, resolve_bridge_profile, spawn_doh_guard_thread, spawn_proxybridge,
-    stop_all_bridges, verify_bridge_integrity,
+    append_svc_log, append_svc_log_for_home, compute_bridge_profile_sha256_validated,
+    detect_huorong_active, ensure_packet_driver_running, forward_engine_errors,
+    forward_engine_errors_for_home, optimize_tcp_stack_once, resolve_bridge_exe,
+    resolve_bridge_profile, spawn_doh_guard_thread, spawn_proxybridge, stop_all_bridges,
+    verify_bridge_integrity,
 };
 pub use winhttp::{
     broadcast_setting_change, invalidate_winhttp_sessions, notify_wininet_proxy_changed,

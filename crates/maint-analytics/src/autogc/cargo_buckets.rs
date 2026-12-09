@@ -161,7 +161,7 @@ pub(super) fn scan_cargo_buckets_into(
     let dev_low = policy
         .resolved_dev_drive_prefix()
         .map(|s| s.to_ascii_lowercase());
-    let scanned_buckets: Vec<_> = crate::compute_guard::run_in_bounded_pool(
+    let scanned_buckets: Vec<_> = maint_sessions::pool::run_in_bounded_pool(
         hw.effective_threads,
         hw.background_io_priority,
         || {

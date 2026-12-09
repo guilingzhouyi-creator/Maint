@@ -19,7 +19,7 @@ use maint_win32::tz_lookup::{
     probe_toolchain_timezone, read_env_tz_baseline, ToolchainTzProbeReport,
 };
 use maint_win32::win_tasks::{
-    query_all_tasks, resolve_catalog_templates, ScheduledTaskInfo, TaskRunState,
+    query_user_and_custom_tasks, resolve_catalog_templates, ScheduledTaskInfo, TaskRunState,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -402,7 +402,7 @@ pub(super) fn build_network_section(
             !cl.is_empty() && name_lower.contains(&cl)
         })
     });
-    let clash_proc = procs.any_name_lower(|name_lower| {
+    let proxy_proc = procs.any_name_lower(|name_lower| {
         policy
             .network_profile
             .upstream_process_names
@@ -452,7 +452,7 @@ pub(super) fn build_network_section(
         proxy_bridge_expected,
         win_divert_state: format!("{wd_state:?}"),
         win_divert_running: windivert_running,
-        proxy_online: clash_proc,
+        proxy_online: proxy_proc,
         wildcard_violations: wildcard_ports,
         tcp_sockets: TcpSocketsSummary {
             total: tcp_stats.total,
@@ -498,8 +498,7 @@ pub fn parse_schtasks_xml_highest(xml: &str) -> Vec<String> {
     highest
 }
 
-/// Task Scheduler status codes representing normal/non-failure states (`Ready`, `Running`, `HasNotRun`).
-pub const SCHED_NON_FAILURE_CODES: &[i32] = &[0, 0x0004_1300, 0x0004_1301, 0x0004_1303];
+pub use maint_core::SCHED_NON_FAILURE_CODES;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -659,10 +658,21 @@ pub fn evaluate_catalog_tasks_health(
 }
 
 pub(super) fn build_security_section(policy: &Policy, main_dir: &Path, out_dir: &Path) -> Value {
+    let tpl_list = resolve_catalog_templates(policy);
+    let extra_ms_tasks: Vec<String> = tpl_list
+        .iter()
+        .filter(|t| {
+            t.task_path
+                .trim()
+                .get(..11)
+                .is_some_and(|p| p.eq_ignore_ascii_case(r"\microsoft\"))
+        })
+        .map(|t| t.task_path.trim().to_owned())
+        .collect();
     let (def, tasks_res, mut orphan_audit, reliability_events, path_collisions, temp_uac_leftovers) =
         std::thread::scope(|s| {
             let h_def = s.spawn(query_defender_telemetry);
-            let h_tasks = s.spawn(query_all_tasks);
+            let h_tasks = s.spawn(|| query_user_and_custom_tasks(&extra_ms_tasks));
             let h_orph = s.spawn(|| maint_win32::reg_helpers::scan_orphan_registry_and_path(12));
             let h_ev = s.spawn(|| maint_win32::sys_info::query_recent_system_events(168, 12));
             let h_col = s.spawn(|| maint_win32::sys_info::scan_path_executable_collisions(12));
@@ -689,7 +699,6 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path, out_dir: 
 
     let managed_tasks_health = if let Ok(ref tasks) = tasks_res {
         maint_win32::reg_helpers::scan_task_script_orphans(tasks, 12, &mut orphan_audit);
-        let tpl_list = resolve_catalog_templates(policy);
         Some(evaluate_catalog_tasks_health(
             &tpl_list,
             tasks,

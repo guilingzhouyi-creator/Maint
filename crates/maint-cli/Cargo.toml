@@ -33,17 +33,18 @@ workspace = true
 default = ["telemetry-digest"]
 telemetry-digest = ["maint-analytics/telemetry-digest"]
 testing = ["maint-core/testing"]
-dev-ops = ["maint-core/dev-ops"]
+dev-ops = ["maint-core/dev-ops", "dep:flate2"]
 mimalloc-alloc = ["dep:mimalloc"]
 
 [dependencies]
 maint-core.workspace = true
 maint-win32.workspace = true
-maint-analytics = { workspace = true, features = ["sqlite-sessions"] }
+maint-sessions = { workspace = true, features = ["sqlite-sessions"] }
+maint-analytics = { workspace = true, features = ["sqlite-sessions", "dedup"] }
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true
-flate2.workspace = true
+flate2 = { workspace = true, optional = true }
 mimalloc = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

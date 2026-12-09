@@ -5,7 +5,7 @@ use crate::shared::val_f64;
 use chrono::{DateTime, Duration, NaiveDate, Utc};
 use maint_core::error::Result;
 use maint_core::logging::{
-    compress_file_to_gz, get_line_utc, parse_utc_datetime as parse_utc_flex, read_any_log_lines,
+    compress_file_to_gz, for_each_any_log_line, get_line_utc, parse_utc_datetime as parse_utc_flex,
     rotate_log_file, utc_compact_iso_stamp,
 };
 use maint_core::math::round_n;
@@ -16,29 +16,80 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
+pub(super) fn parse_boot_dt_iso(raw: Option<&Value>) -> Option<(DateTime<Utc>, String)> {
+    let s = raw
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let dt = parse_utc_flex(s)?;
+    Some((dt, dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()))
+}
+
 pub(super) fn format_boot_iso(raw: Option<&Value>) -> String {
-    let Some(s) = raw.and_then(Value::as_str).map(str::trim) else {
-        return String::new();
-    };
-    parse_utc_flex(s)
-        .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-        .unwrap_or_default()
+    parse_boot_dt_iso(raw).map(|(_, s)| s).unwrap_or_default()
 }
 
 /// Merge two boot snapshot entries for the same `bootTimeUtc`, keeping earliest baseline + running peak envelopes.
 fn merge_boot_snapshot_rows(existing: Value, incoming: Value) -> Value {
     let cur_up = val_f64(&existing, "uptimeHours").unwrap_or(f64::MAX);
     let new_up = val_f64(&incoming, "uptimeHours").unwrap_or(f64::MAX);
-    let (mut base, other) = if new_up < cur_up {
-        (incoming.clone(), existing.clone())
-    } else {
-        (existing.clone(), incoming.clone())
+
+    // Compute cross-row max metrics, union offenders, and sum counts from `&Value` before moving ownership.
+    let max_f = |k1: &str, k2: &str| -> Option<f64> {
+        let a = val_f64(&existing, k1)
+            .into_iter()
+            .chain(val_f64(&existing, k2))
+            .reduce(f64::max);
+        let b = val_f64(&incoming, k1)
+            .into_iter()
+            .chain(val_f64(&incoming, k2))
+            .reduce(f64::max);
+        match (a, b) {
+            (Some(x), Some(y)) => Some(x.max(y)),
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
     };
-    let Some(base_obj) = base.as_object_mut() else {
-        return incoming;
+    let peak_used = max_f("peakUsedGb", "usedGb");
+    let peak_commit = max_f("peakCommitPct", "commitPct");
+    let peak_comp = max_f("peakCompressedMb", "compressedMb");
+    let peak_cpu = max_f("peakBootCpuPct", "peakBootCpuPct");
+    let peak_handles = max_f("peakHandleCount", "handleCount");
+    let early_app = if cur_up <= 0.25 && new_up <= 0.25 {
+        max_f("earlyAppPrivGb", "earlyAppPrivGb")
+    } else {
+        None
     };
 
-    // Backfill core baseline fields if the earlier row omitted them (e.g. legacy sparse row)
+    let mut offenders: Vec<String> = Vec::new();
+    for src in [&existing, &incoming] {
+        if let Some(arr) = src.get("startupOffenders").and_then(Value::as_array) {
+            for item in arr.iter().filter_map(Value::as_str) {
+                if !offenders.iter().any(|x| x == item) {
+                    offenders.push(item.to_owned());
+                }
+            }
+        }
+    }
+    let c1 = existing
+        .get("bootSamplesCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    let c2 = incoming
+        .get("bootSamplesCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+
+    let (mut base, other) = if new_up < cur_up {
+        (incoming, existing)
+    } else {
+        (existing, incoming)
+    };
+    let Some(base_obj) = base.as_object_mut() else {
+        return other;
+    };
+
+    // Backfill core baseline fields if the earlier row omitted them
     for k in [
         "usedGb",
         "availableGb",
@@ -68,62 +119,28 @@ fn merge_boot_snapshot_rows(existing: Value, incoming: Value) -> Value {
         }
     }
 
-    // Track peak envelopes across the boot window (up to ~15m uptime)
-    let max_f = |k1: &str, k2: &str| -> Option<f64> {
-        let a = val_f64(&existing, k1).or_else(|| val_f64(&existing, k2));
-        let b = val_f64(&incoming, k1).or_else(|| val_f64(&incoming, k2));
-        match (a, b) {
-            (Some(x), Some(y)) => Some(x.max(y)),
-            (Some(x), None) | (None, Some(x)) => Some(x),
-            (None, None) => None,
-        }
-    };
-    if let Some(v) = max_f("peakUsedGb", "usedGb") {
+    if let Some(v) = peak_used {
         base_obj.insert("peakUsedGb".to_owned(), serde_json::json!(v));
     }
-    if let Some(v) = max_f("peakCommitPct", "commitPct") {
+    if let Some(v) = peak_commit {
         base_obj.insert("peakCommitPct".to_owned(), serde_json::json!(v));
     }
-    if let Some(v) = max_f("peakCompressedMb", "compressedMb") {
+    if let Some(v) = peak_comp {
         base_obj.insert("peakCompressedMb".to_owned(), serde_json::json!(v));
     }
-    if let Some(v) = max_f("peakBootCpuPct", "peakBootCpuPct") {
+    if let Some(v) = peak_cpu {
         base_obj.insert("peakBootCpuPct".to_owned(), serde_json::json!(v));
     }
-    if let Some(v) = max_f("peakHandleCount", "handleCount") {
+    if let Some(v) = peak_handles {
         base_obj.insert("peakHandleCount".to_owned(), serde_json::json!(v as u64));
     }
-    // Delayed session auto-starts inside 0..10m update earlyAppPrivGb if higher
-    if cur_up <= 0.25 && new_up <= 0.25 {
-        if let Some(e) = max_f("earlyAppPrivGb", "earlyAppPrivGb") {
-            base_obj.insert("earlyAppPrivGb".to_owned(), serde_json::json!(e));
-        }
-    }
-
-    // Union startup offenders keeping unique PIDs/entries up to 8
-    let mut offenders: Vec<String> = Vec::new();
-    for src in [&existing, &incoming] {
-        if let Some(arr) = src.get("startupOffenders").and_then(Value::as_array) {
-            for item in arr.iter().filter_map(Value::as_str) {
-                if !offenders.iter().any(|x| x == item) {
-                    offenders.push(item.to_owned());
-                }
-            }
-        }
+    if let Some(e) = early_app {
+        base_obj.insert("earlyAppPrivGb".to_owned(), serde_json::json!(e));
     }
     if !offenders.is_empty() {
         offenders.truncate(8);
         base_obj.insert("startupOffenders".to_owned(), serde_json::json!(offenders));
     }
-
-    let c1 = existing
-        .get("bootSamplesCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(1);
-    let c2 = incoming
-        .get("bootSamplesCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(1);
     base_obj.insert(
         "bootSamplesCount".to_owned(),
         serde_json::json!(c1.saturating_add(c2).min(30)),
@@ -144,11 +161,7 @@ pub fn save_maint_boot_snapshot_entry(
         let mut by_boot: BTreeMap<i64, (String, Value)> = BTreeMap::new();
 
         let mut insert_row = |mut row: Value| {
-            let b_iso = format_boot_iso(row.get("bootTimeUtc"));
-            if b_iso.is_empty() {
-                return;
-            }
-            let Some(b_dt) = parse_utc_flex(&b_iso) else {
+            let Some((b_dt, b_iso)) = parse_boot_dt_iso(row.get("bootTimeUtc")) else {
                 return;
             };
             let ts = b_dt.timestamp();
@@ -177,17 +190,17 @@ pub fn save_maint_boot_snapshot_entry(
             }
         };
 
-        if let Ok(lines) = read_any_log_lines(boot_snap_path) {
-            for bl in lines {
-                if bl.trim().is_empty() {
-                    continue;
-                }
-                raw_lines.push(bl.clone());
-                if let Ok(bo) = serde_json::from_str::<Value>(&bl) {
-                    insert_row(bo);
-                }
+        let _ = for_each_any_log_line(boot_snap_path, |bl| {
+            if bl.trim().is_empty() {
+                return;
             }
-        }
+            if let Ok(bo) = serde_json::from_str::<Value>(bl) {
+                raw_lines.push(bl.to_owned());
+                insert_row(bo);
+            } else {
+                raw_lines.push(bl.to_owned());
+            }
+        });
         if let Some(ent) = new_entry {
             insert_row(ent.clone());
         }
@@ -234,21 +247,20 @@ pub(super) fn trim_stream_older_than_days(
         .modified()
         .map(DateTime::<Utc>::from)
         .unwrap_or_else(|_| Utc::now());
-    let all_lines = read_any_log_lines(path).ok()?;
-    if all_lines.len() <= 40 {
-        return None;
-    }
     let cutoff = Utc::now() - Duration::days(days);
     let mut old_lines = Vec::new();
     let mut keep_lines = Vec::new();
-    for ln in all_lines {
-        if get_line_utc(&ln, fallback_utc) < cutoff {
-            old_lines.push(ln);
+    let mut total_lines = 0usize;
+    for_each_any_log_line(path, |ln| {
+        total_lines += 1;
+        if get_line_utc(ln, fallback_utc) < cutoff {
+            old_lines.push(ln.to_owned());
         } else {
-            keep_lines.push(ln);
+            keep_lines.push(ln.to_owned());
         }
-    }
-    if old_lines.len() < 20 {
+    })
+    .ok()?;
+    if total_lines <= 40 || old_lines.len() < 20 {
         return None;
     }
     let _ = std::fs::create_dir_all(archive_sub_dir);

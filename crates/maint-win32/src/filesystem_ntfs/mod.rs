@@ -266,12 +266,27 @@ pub fn normalized_drive_root_upper(path: &Path) -> Option<String> {
     })
 }
 
-/// Query NTFS/ReFS `dwVolumeSerialNumber` for the volume hosting `path` (`0` if unavailable).
+static VOLUME_SERIAL_CACHE: [std::sync::atomic::AtomicU64; 26] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 26];
+
+/// Query NTFS/ReFS `dwVolumeSerialNumber` for the volume hosting `path` (`0` if unavailable),
+/// caching fixed-drive results atomically to eliminate repeated `GetVolumeInformationW` calls.
 #[must_use]
 pub fn query_volume_serial(path: &Path) -> u32 {
     let Some(drv_root) = normalized_drive_root_upper(path) else {
         return 0;
     };
+    let cache_slot = drv_root
+        .as_bytes()
+        .first()
+        .copied()
+        .and_then(|b| b.is_ascii_uppercase().then_some(usize::from(b - b'A')));
+    if let Some(slot) = cache_slot {
+        let cached = VOLUME_SERIAL_CACHE[slot].load(std::sync::atomic::Ordering::Relaxed);
+        if (cached >> 32) == 1 {
+            return cached as u32;
+        }
+    }
     let wide = to_wide_nul(&drv_root);
     let mut serial = 0u32;
     // SAFETY: NUL-terminated UTF-16 drive root and initialized `serial`.
@@ -287,11 +302,14 @@ pub fn query_volume_serial(path: &Path) -> u32 {
             0,
         ) != 0
     };
-    if ok {
-        serial
-    } else {
-        0
+    let out = if ok { serial } else { 0 };
+    if let (true, Some(slot)) = (ok && out != 0, cache_slot) {
+        VOLUME_SERIAL_CACHE[slot].store(
+            (1u64 << 32) | u64::from(out),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
+    out
 }
 
 fn query_reparse_tag_win32(path: &Path) -> u32 {
@@ -408,6 +426,9 @@ pub struct KernelEntryRef<'a> {
 /// Zero-cost monomorphizable visitor sink for [`walk_kernel_tree_with`].
 pub trait DirVisitSink: Sync {
     type Local: Default + Send;
+
+    /// Set `false` when the visitor never inspects `KernelEntryRef::parent_dir`, skipping per-directory UTF-16 -> `PathBuf` decoding.
+    const NEEDS_PARENT_DIR: bool = true;
 
     fn should_enter_dir(&self, _local: &mut Self::Local, _entry: &KernelEntryRef<'_>) -> bool {
         true

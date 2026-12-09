@@ -389,7 +389,14 @@ fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
         } else if let Some(ref mut ps) = pipe_srv {
             let _ = ps.poll_connected();
         }
-        let wait_dur = Duration::from_millis(if pipe_srv.is_some() { 250 } else { 1500 });
+        let has_sse = shared.active_sse_clients.load(Ordering::Relaxed) > 0;
+        let wait_dur = if pipe_srv.is_some() {
+            Duration::from_millis(500)
+        } else if has_sse {
+            Duration::from_millis(1500)
+        } else {
+            Duration::from_secs(5)
+        };
         if let Ok(guard) = shared.push_wake.0.lock() {
             let _ = shared.push_wake.1.wait_timeout(guard, wait_dur);
         } else {

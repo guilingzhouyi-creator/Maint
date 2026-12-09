@@ -67,13 +67,55 @@ pub struct DevmemSyncOutcome {
     pub report: Option<Value>,
 }
 
+struct CachedLifecycleState {
+    path: std::path::PathBuf,
+    mtime_ns: u128,
+    len: u64,
+    state: SessionLifecycleState,
+}
+
+fn lifecycle_state_cache() -> &'static std::sync::Mutex<Option<CachedLifecycleState>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedLifecycleState>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
 #[must_use]
 pub fn load_session_lifecycle_state(out_dir: &Path) -> SessionLifecycleState {
     let p = OutPaths::new(out_dir).session_lifecycle_state();
-    read_json_no_bom::<SessionLifecycleState>(&p).unwrap_or(SessionLifecycleState {
+    if let Ok(meta) = std::fs::metadata(&p) {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        let len = meta.len();
+        if let Some(hit) = lifecycle_state_cache().lock().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|c| c.path == p && c.mtime_ns == mtime_ns && c.len == len)
+                .map(|c| c.state.clone())
+        }) {
+            return hit;
+        }
+        let parsed =
+            read_json_no_bom::<SessionLifecycleState>(&p).unwrap_or(SessionLifecycleState {
+                schema: 1,
+                ..Default::default()
+            });
+        if let Ok(mut w) = lifecycle_state_cache().lock() {
+            *w = Some(CachedLifecycleState {
+                path: p,
+                mtime_ns,
+                len,
+                state: parsed.clone(),
+            });
+        }
+        return parsed;
+    }
+    SessionLifecycleState {
         schema: 1,
         ..Default::default()
-    })
+    }
 }
 
 pub fn save_session_lifecycle_state(out_dir: &Path, state: &SessionLifecycleState) -> Result<()> {
@@ -82,7 +124,11 @@ pub fn save_session_lifecycle_state(out_dir: &Path, state: &SessionLifecycleStat
     rec.schema = 1;
     let mut raw = serde_json::to_string_pretty(&rec)?;
     raw.push('\n');
-    write_atomic_utf8(&p, &raw)
+    write_atomic_utf8(&p, &raw)?;
+    if let Ok(mut w) = lifecycle_state_cache().lock() {
+        *w = None;
+    }
+    Ok(())
 }
 
 fn hours_since_iso(ts: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> Option<f64> {

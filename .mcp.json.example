@@ -1,6 +1,6 @@
 {
   "mcpServers": {
-    "pc-maintenance": {
+    "maint": {
       "command": "C:\\Maintenance\\bin\\maint.exe",
       "args": [
         "mcp-serve",

@@ -86,10 +86,7 @@ pub(super) fn build_series_and_drivers(
     for sp in win_spikes {
         let mut sp_fam: HashMap<String, f64> = HashMap::new();
         for trp in &sp.top_raw {
-            let fnm = val_str(trp, "family")
-                .filter(|s| !s.is_empty())
-                .or_else(|| val_str(trp, "name"))
-                .unwrap_or_default();
+            let fnm = val_str(trp, "family").unwrap_or_default();
             if fnm.is_empty() {
                 continue;
             }
@@ -211,7 +208,7 @@ pub(super) fn build_series_and_drivers(
             pin.record(p.pages_in_sec);
             comp.record(p.comp_mb);
 
-            *reg_cnts.entry(p.regime.as_str()).or_insert(0) += 1;
+            *reg_cnts.entry(p.regime.as_ref()).or_insert(0) += 1;
             if let Some(first_f) = p.top_fam3.first().and_then(|s| s.split(':').next()) {
                 if !first_f.contains('#') {
                     *drv_cnts.entry(first_f).or_insert(0) += 1;

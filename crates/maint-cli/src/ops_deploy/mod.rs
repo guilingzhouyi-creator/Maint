@@ -350,7 +350,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         resolve_out_dir_from_home(&opts.target_home, opts.out_dir_override.as_deref());
     if binaries_changed {
         deploy_warnings
-            .extend(maint_analytics::usage_ledger::checkpoint_canonical_wal_stores(&eff_out_dir));
+            .extend(maint_sessions::usage_ledger::checkpoint_canonical_wal_stores(&eff_out_dir));
     }
 
     let needs_uac = plan.restart_daemons

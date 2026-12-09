@@ -224,11 +224,13 @@ pub(super) fn govern_inference_daemon(
         }
     };
 
+    // INTEROP_EXTERNAL: external local inference server /health payload accepts snake_case and camelCase keys.
     let active_req = hv
         .get("active_requests")
         .or_else(|| hv.get("activeRequests"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    // INTEROP_EXTERNAL: external inference server loaded model list.
     let loaded_cnt = hv
         .get("loaded_models")
         .or_else(|| hv.get("loadedModels"))
@@ -247,11 +249,13 @@ pub(super) fn govern_inference_daemon(
             },
             Vec::len,
         );
+    // INTEROP_EXTERNAL: external inference server idle duration.
     let idle_sec = hv
         .get("idle_sec")
         .or_else(|| hv.get("idleSec"))
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
+    // INTEROP_EXTERNAL: external inference server VRAM allocation metric.
     let vram_mb = hv
         .get("vram_allocated_mb")
         .or_else(|| hv.get("vramMb"))

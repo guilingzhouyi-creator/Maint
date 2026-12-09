@@ -400,17 +400,6 @@ pub struct ContextGovCfg {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
-pub struct DevMemorySyncCfg {
-    pub enabled: bool,
-    pub min_signal_score: u32,
-    pub max_insert_per_run: usize,
-    pub projects_dir: String,
-    pub core_repos: Vec<String>,
-    pub noise_keywords: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default)]
 pub struct InferenceGovCfg {
     pub enabled: Option<bool>,
     pub endpoint: String,
@@ -691,7 +680,6 @@ pub struct Policy {
     pub agent_storage_governance: AgentStorageGovCfg,
     pub session_governance: super::session_cfg::SessionGovernanceCfg,
     pub context_governance: ContextGovCfg,
-    pub dev_memory_sync: DevMemorySyncCfg,
     pub a1_temp_exclude_regex: String,
     pub a6_exclude_dir_regex: String,
     pub code_roots: Vec<String>,
@@ -729,7 +717,6 @@ pub struct Policy {
     pub registered_rules: Vec<RegisteredRuleSpec>,
     pub registered_autogc_paths: Vec<AutoGcPathRuleSpec>,
     pub mcp: McpProfileCfg,
-    #[serde(rename = "wsl_clean")]
     pub wsl_clean: WslCleanCfg,
     pub clean_behavior: CleanBehaviorCfg,
     pub process_families: BTreeMap<String, String>,
@@ -1161,12 +1148,10 @@ impl Policy {
         abs_root.join("setup")
     }
 
-    /// Whether the memory bridge hook is active (explicit `memory_bridge.enabled` overrides `dev_memory_sync.enabled`).
+    /// Whether the memory bridge hook is active (`memory_bridge.enabled`).
     #[must_use]
     pub fn memory_bridge_active(&self) -> bool {
-        self.memory_bridge
-            .enabled
-            .unwrap_or(self.dev_memory_sync.enabled)
+        self.memory_bridge.enabled.unwrap_or(false)
     }
 
     /// Resolve path to optional memory bridge script if enabled, configured, and present on disk.

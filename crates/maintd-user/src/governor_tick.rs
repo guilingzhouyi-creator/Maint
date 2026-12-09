@@ -168,6 +168,8 @@ pub(crate) fn tick_background_workers(
             out_dir: &st.out_dir,
             tz_log: &st.tz_log,
             policy: &st.policy,
+            network_stacks: &st.network_stacks,
+            upstream_port: st.upstream_port,
             op_id: &st.op_id,
             dry_run: st.dry_run,
         },
@@ -226,7 +228,7 @@ pub(crate) fn tick_probes_and_telemetry(
         #[cfg(feature = "telemetry-digest")]
         st.push_bus
             .maybe_refresh_digest(false, "dev.maint.telemetry.digest.ready.v1");
-        st.emit_snapshot("online", st.last_clash_state, false, None);
+        st.emit_snapshot("online", st.last_proxy_state, false, None);
         st.last_snap = Instant::now();
     }
 
@@ -255,7 +257,9 @@ pub(crate) fn tick_probes_and_telemetry(
     } else {
         st.steady_polls = st.steady_polls.saturating_add(1);
     }
-    let mut wait_ms = if !st.proxy_active || st.steady_polls >= st.stable_req {
+    let mut wait_ms = if !st.proxy_active {
+        st.stable_poll_ms.max(60_000)
+    } else if st.steady_polls >= st.stable_req {
         st.stable_poll_ms
     } else {
         st.poll_sleep_ms

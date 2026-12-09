@@ -53,7 +53,7 @@ impl Args {
                         .ok_or_else(|| "missing --root-dir value".to_owned())?;
                     out.root_dir = Some(PathBuf::from(v));
                 }
-                "--home" | "--main-dir" => {
+                "--home" => {
                     let v = it.next().ok_or_else(|| format!("missing {arg} value"))?;
                     out.main_dir = Some(PathBuf::from(v));
                 }
@@ -61,7 +61,7 @@ impl Args {
                     return Err(format!("maintd-user {}", env!("CARGO_PKG_VERSION")));
                 }
                 "-h" | "--help" => {
-                    return Err("maintd-user [--once] [--dry-run] [--skip-governor] [--root-dir PATH] [--home PATH] [--main-dir PATH] [--bg-exec ...]".to_owned());
+                    return Err("maintd-user [--once] [--dry-run] [--skip-governor] [--root-dir PATH] [--home PATH] [--bg-exec ...]".to_owned());
                 }
                 other => return Err(format!("unknown flag: {other}")),
             }
@@ -92,7 +92,7 @@ impl Args {
 #[derive(Debug, Serialize)]
 pub(crate) struct UserSelfTest {
     pub ok: bool,
-    pub clash_upstream: bool,
+    pub proxy_upstream: bool,
     pub bridge_port_open: bool,
     pub current_tz: String,
     pub supervisor_alive: bool,
@@ -102,7 +102,7 @@ pub(crate) struct UserSelfTest {
 pub(crate) fn run_testing_self_test(upstream_port: u16, bridge_port: u16, sup_mutex_name: &str) {
     let out = UserSelfTest {
         ok: true,
-        clash_upstream: upstream_port > 0 && test_socks5_upstream("127.0.0.1", upstream_port, 400),
+        proxy_upstream: upstream_port > 0 && test_socks5_upstream("127.0.0.1", upstream_port, 400),
         bridge_port_open: bridge_port > 0 && tcp_connect_probe("127.0.0.1", bridge_port, 400).0,
         current_tz: query_current_windows_tz(),
         supervisor_alive: NamedMutex::is_existing(sup_mutex_name),
@@ -129,12 +129,9 @@ pub(crate) fn run_windowless_maint_exec(
     else {
         return 1;
     };
-    let has_home_flag = bg_args.iter().any(|a| {
-        a == "--home"
-            || a == "--main-dir"
-            || a.starts_with("--home=")
-            || a.starts_with("--main-dir=")
-    });
+    let has_home_flag = bg_args
+        .iter()
+        .any(|a| a == "--home" || a.starts_with("--home="));
     let mut cmd = maint_win32::hidden_command(&maint_exe);
     if !has_home_flag {
         cmd.arg("--home").arg(main_dir);

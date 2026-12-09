@@ -13,6 +13,9 @@ pub const ZONE_DEV_DRIVE: &str = "dev_drive";
 pub const ZONE_AI_AGENTS: &str = "ai_agents";
 pub const ZONE_CACHES_BLINDSPOT: &str = "caches_blindspot";
 
+/// Task Scheduler status codes representing normal/non-failure states (`Ready`, `Running`, `HasNotRun`).
+pub const SCHED_NON_FAILURE_CODES: &[i32] = &[0, 0x0004_1300, 0x0004_1301, 0x0004_1303];
+
 /// Pure OS-agnostic recognition zone specification supporting built-in and user-registered zones.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]

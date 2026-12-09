@@ -1,123 +1,96 @@
 # Config-Driven Architecture & Machine-Agnostic Generalization
 
-[English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Agent Telemetry Contract](agent-telemetry-contract.md)
-
-> Last Verified: 2026-12-08 (`v0.28.0`)
+> [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md)
 >
-> `Maint` (repository `pc-maintenance-rs`) runs reliably across heterogeneous laptops, CI runners, single-drive VMs, and ReFS Dev Drive workstations without recompiling. This guide explains overlays, neutral defaults, and generic kernel primitives.
+> Last Verified: 2026-12-09 (`v1.0.0`)
+>
+> `Maint` *(formerly `pc-maintenance-rs`)* runs identically across laptops, CI runners, single-drive VMs, and ReFS Dev Drive workstations without recompiling. This guide covers overlays, neutral defaults, declarative network stacks, and generic kernel pools.
 
 ---
 
 ## 1. Layered SSOT Configuration & Overlay Model
 
-Every `<MAINT_HOME>\config\` directory separates **portable baseline defaults** from **host-specific overlays**:
+Every `<MAINT_HOME>\config\` directory cleanly separates **portable baseline defaults** from **host-local overlays**:
 
-| File | Scope | Shared or Host-Local? | Loaded Via |
+| File | Scope | Ownership | Loaded Via |
 | :--- | :--- | :--- | :--- |
-| `policy.json` | Thresholds, schedules, AutoGC, `network_profile`, adapters | Portable SSOT baseline | `global_policy_pool().snapshot_for(home)` |
-| `policy.local.json` | Dev Drive root (`dev_drive_root`), extra protected paths, custom zones/rules/AutoGC paths, preset overrides | **Host-local** (preserved on upgrades) | Deep JSON merge over `policy.json` |
-| `logging-policy.json` (+ `.local.json`) | Log rotation, retention, sensitive redaction | Portable + host overlay | `cached_logging_policy(home)` (`GLOBAL_LOGGING_POLICY_CACHE`) |
+| `policy.json` | Thresholds, schedules, AutoGC, `network_profile`, `memory_bridge` (`kind`), adapters | Portable SSOT baseline | `global_policy_pool().snapshot_for(home)` |
+| `policy.local.json` | Dev Drive root, extra protected prefixes, custom zones/rules, preset overrides | **Host-local** (preserved on upgrade) | Deep JSON merge over `policy.json` |
+| `logging-policy.json` (+ `.local.json`) | Log rotation, `thirdParty` EXT routing, retention, credential redaction | Portable + host overlay | `cached_logging_policy(home)` |
 | `governance-matrix.json` | Canonical metadata for all `22` `CON-*` rules | Portable SSOT (`ssot_drift` tested) | `cached_governance_matrix` |
-| `agent_catalog.default.json` (+ `session_governance`) | Declarative multi-agent parsers, L1–L4 reclaim rules, FastCDC/Zstd vault & gateway interop | Portable SSOT + local overlay | `load_agent_catalog_doc` (`SessionGovernanceCfg`) |
+| `agent_catalog.default.json` | Declarative multi-agent parsers, `session.*` / `gateway.*` reclaim rules, `.maintpack` vault | Portable SSOT + local overlay | `load_agent_catalog_doc` |
 | `elevation-registry.json` | Capability-derived registered elevated tasks | Host capability derived | `ElevationRegistry::load` |
 | `ports.json` (+ `dns-doh-config.json`) | Optional normalized port roles, bindings, DoH templates | **Created only when opted in** | `cached_ports_config`, `cached_doh_config` |
+| `network-stacks.json` (+ `.local.json`) | Admin-managed declarative routing rules, `no_proxy` policy & `.pbprofile` source | Optional admin SSOT | `load_admin_network_stacks` |
+| `<out_dir>\config\third-party-extensions.json` | User-scope Medium-IL tasks, companions & user network stack entries | **User-writable** (ignored by `maintd-sys`) | `load_third_party_extensions` |
 
 ### Key Generalization Rules
-- **Machine-Agnostic Core (`Policy::default()`)**: Ships with empty host-specific paths (`dev_drive_root: ""`, `manual_path: ""`) and `network_profile.enabled = false`.
-- **Upgrades Preserve User State**: `maint deploy` never overwrites existing `config\policy.json`, `config\policy.local.json`, or `config\logging-policy.local.json`.
-- **Fail-Closed Path Guard (`PathPrefixTrie`)**: Mutations require `protected_prefixes` to be non-empty; every target resolves and checks `O(depth)` component-wise case-insensitive prefix matching inside `PathPrefixTrie` (`crates/maint-core/src/config/prefix_trie.rs`) before any deletion or extent clone.
-- **Unified Expansion, SSOT Constants, `ActionTier` & Dynamic CLI Schema**: All adapter/rule paths resolve through `expand_home_and_env` (`maint-core`) + `PathOriginSpec::LocalAppDataLow`, `REG_*`/`EXE_*`/`TASK_*`/timeout constants and `ActionTier` (`T0_READONLY`..`T3_ELEVATED_BATCH`) eliminate dual defaults (`runtime_trend_max_rows = 3072`, `LoggingPolicy::resolved_uncompressed_log_warn_days`, `ThresholdsCfg::resolved_*`), and MCP/agent CLI schema introspection derives dynamically via `clap::CommandFactory`.
+
+- **Machine-agnostic core (`Policy::default()`)**: Ships with empty host-specific paths (`dev_drive_root: ""`, `manual_path: ""`) and `network_profile.enabled = false`.
+- **Upgrades preserve user state**: `maint deploy` never overwrites existing `policy.json`, `policy.local.json`, or `logging-policy.local.json`.
+- **Fail-closed path guard (`PathPrefixTrie`)**: Mutations require non-empty `protected_prefixes` and pass $O(\text{depth})$ case-insensitive prefix matching in `PathPrefixTrie` before any delete or clone.
+- **Unified expansion & clean `v1.0.0` contracts**: Paths resolve through `expand_home_and_env`, `PathOriginSpec::LocalAppDataLow`, and `TOOLCHAIN_PROBES`. Generic `MemoryBridgeCfg` replaces legacy site-named memory sync keys, while CLI schemas derive live via `clap::CommandFactory`.
 
 ---
 
-## 2. Neutral Network Defaults & First-Install Disclosure
+## 2. Neutral Networking, Disclosure & Declarative Network Stacks
 
-Earlier scripts coupled host maintenance directly to a specific local proxy/DoH stack. Since `v0.11.0`, networking has operated as a purely config-driven subsystem:
+`Maint` keeps host networking untouched by default (`network_profile.enabled = false`). Active management is opt-in through first-install disclosure, `maint_net_config`, or `maint net-stacks`:
 
 ```mermaid
 flowchart LR
-    Init["maint init --discover"] --> Probe["Probe Listening Ports (iphlpapi)<br/>+ Capabilities"]
+    Init["maint init --discover"] --> Probe["Probe Listening Ports (iphlpapi)<br/>+ Hardware & Toolchains"]
     Probe --> Disclose["Emit NetworkManagementDisclosure<br/>(active listeners + neutral default)"]
-    Disclose -->|"Default / --network-mode ask"| Neutral["neutral preset<br/>network_profile.enabled = false"]
-    Disclose -->|"--network-mode skip"| Neutral
+    Disclose -->|"Default / --network-mode ask\|skip"| Neutral["neutral preset<br/>network_profile.enabled = false"]
     Disclose -->|"--network-mode managed / local_ports"| LocalPorts["local_ports preset<br/>Generic loopbacks + DoH policy"]
-    Disclose -->|"--network-preset auto_proxy"| AutoProxy["auto_proxy preset<br/>Vendor-agnostic proxy/TUN + ICU TZ cascade"]
+    Disclose -->|"--network-preset auto_proxy"| AutoProxy["auto_proxy preset<br/>Vendor-agnostic proxy/TUN + ICU TZ"]
     Disclose -->|"--network-preset proxypair_doh"| ProxyPair["proxypair_doh preset<br/>Bridge + Upstream + WinDivert + DoH"]
-    Neutral -.->|"Runtime Reconfigure"| McpNet["MCP maint_net_config<br/>(list_presets / apply_preset / set_config)"]
+    Neutral -.->|"Runtime Stacks & Aliases"| NetStacks["maint net-stacks / maint_net_config<br/>Compiles .pbprofile + CompanionSpawnEnv"]
 ```
 
-- **First-Install Transparency & Normalized Port Table**: `init --discover` inventories listening TCP sockets (emitting `NetworkManagementDisclosure` + O(1) `NormalizedPortMap` across 65,536 ports in `InitReport`, `capabilities`, and `audit`) and asks whether the user/agent wants normalized port & DNS/DoH governance or wants `Maint` to keep host networking untouched.
-- **Vendor-Agnostic `auto_proxy` & Timezone Cascade Preset**: `NetworkProfileCfg::preset_auto_proxy()` enables dynamic discovery across HTTP/SOCKS5/Mixed/PAC/TUN stacks (`KNOWN_PROXY_STACK_SPECS`), RFC 1928 GeoIP probing, Windows `icu.dll` IANA↔Windows timezone cascade with hysteresis (`TzSwitchStabilizer`), toolchain `TZ` / WSL sync, and lossless `state/env-tz-baseline.json` restoration on exit.
-- **Preset Convergence vs. Core Neutrality**: Site-specific client names, DoH provider URLs, and port assignments live inside named builders (`preset_local_ports()`, `preset_proxypair()`) or user-supplied JSON via `maint_net_config`—never inside `Policy::default()`.
-- **Table-Driven Validation**: `ClientPortBinding` (`JsonField`, `YamlKey`, `CliFlag`, `EnvVar`, `RegValue`) and `DohGuardPolicyCfg` let `net-verify`, `maintd-sys::supervisor`, and `maintd-user::cascade` enforce heterogeneous network stacks through data rather than hardcoded process names.
+- **First-install port disclosure & `auto_proxy`**: `init --discover` maps listening TCP sockets into a `65,536`-slot O(1) `NormalizedPortMap`. Opting into `auto_proxy` enables dynamic HTTP, SOCKS5 (RFC 1928), Mixed, WinINET/PAC, and TUN detection paired with Windows `icu.dll` timezone cascade (`TzSwitchStabilizer`) and lossless `state\env-tz-baseline.json` exit restoration.
+- **Declarative `network_stacks` & process aliases (`crates/maint-core/src/network_stacks.rs`)**:
+  - `NetworkStackSpec` lets hosts declare per-tool `NetworkRouteMode` (`DirectFirst`, `ProxyFirst`, `DirectOnly`, `Custom`), `NetworkNoProxyMode` (`Auto`, `Preserve`, `Wildcard`, `List`), `NetworkRuleSpec`, `NetworkProcessAliasSpec` (`source_exe`, `alias_exe`), and `NetworkEnvPolicySpec` (`unset_vars`, `set_vars`).
+  - `maint net-stacks sync --approve` detects rule collisions, builds provenance reports, atomically writes the active `.pbprofile` alongside `.base` and `.lkg` rollback snapshots, and syncs SHA-256-verified executable aliases via NTFS hardlinks (`ensure_process_aliases`).
+  - **Strict IL trust wall**: High-IL `maintd-sys.exe` **never reads** user-writable `third-party-extensions.json`; it only reloads validated admin-approved `.pbprofile` artifacts when their SHA-256 changes.
 
-### Optional HTTPS connectivity probe
+### Optional HTTPS Connectivity Probe
 
-- **Neutral Default & Local Opt-In**: `network_profile.https_probe` is disabled by default across all presets; enable it in `policy.local.json` for observation-only HTTPS checks via an explicit HTTP CONNECT proxy.
-- **Preset Preservation & Loopback Boundary**: Applying a network preset preserves local probe settings, while `proxy` must use a loopback IP and nonzero port (e.g., `127.0.0.1:8329` or `[::1]:8329`) aligned with `CON-PORT-03`.
+`network_profile.https_probe` stays disabled across all presets by default.
+When enabled in `policy.local.json`, it runs read-only HTTPS checks via an explicit loopback HTTP CONNECT proxy (`127.0.0.1:<port>` or `[::1]:<port>`, per `CON-PORT-03`).
 
-| Field | Default and validation |
-|---|---|
+| Field | Default & Validation |
+| :--- | :--- |
 | `enabled` | `false` |
-| `proxy` | Empty. Required when enabled. |
-| `targets` | Empty. Provide one to four entries when enabled, each with a unique `id` (1–64 ASCII letters, digits, `_`, or `-`) and unique `url`. URLs use `https://` and a DNS FQDN, with an optional port and path. Credentials, IP literals, loopback targets, query strings, and fragments are rejected. |
-| `interval_secs` | `60`, range `30`–`600` seconds |
-| `failure_threshold` | `3` consecutive failed samples. Must be positive. |
-| `recovery_threshold` | `2` consecutive reachable samples. Must be positive. |
-| `slow_threshold_ms` | Unset. Must be positive when supplied. |
-
-- **Overlay Patch & Reload**: Validate changes with `maint config patch --dry-run --target policy --pointer /network_profile/https_probe --json-value …`, persist via `--approve`, and apply live with `maint daemon reload`.
+| `proxy` | Empty; required loopback `host:port` when enabled |
+| `targets` | Empty; `1..=4` items with unique `id` (`[A-Za-z0-9_-]{1,64}`) and HTTPS FQDN `url` (no IP literals, loopback URLs, credentials, query strings, or fragments) |
+| `interval_secs` | `60` (allowed range `30..=600`) |
+| `failure_threshold` / `recovery_threshold` | `3` failed / `2` reachable samples (must be positive) |
+| `slow_threshold_ms` | Optional positive integer threshold |
 
 ---
 
 ## 3. Generic Kernel Primitives (`maint-core`)
 
-To guarantee zero-copy hot reads, thread safety, and testability across platforms, `maint-core` exposes reusable typed abstractions:
+`maint-core` stays 100% OS-agnostic while providing bounded, low-allocation primitives reused across Windows and unit tests (`pal::testing`):
 
-### Bounded Config Caching (`ConfigSnapshotCache<T>`)
-- `crates/maint-core/src/pool.rs` provides a generic `Arc<T>` snapshot cache indexed by home path and guarded by mtime/size/content checks (`PoolStats` tracks hits, misses, and bounded evictions).
-- `Policy`, `LoggingPolicy`, `PortsConfig`, `DnsDohConfig`, and `GovernanceMatrix` share this primitive, while `update_policy_local_overlay` guarantees atomic `policy.local.json` writes followed by `.force_reload(...)` across `maint_zones`, `maint_extensions`, `maint_net_config`, and `maint zones`.
-
-### Lock-Safe Typed Buffer, Ring, LRU & Regex Pools (`pool.rs`, `store.rs`, `math.rs`)
-Hot paths reuse pre-allocated heap buffers, bounded containers, and amortized storage instead of reallocating or rewriting full files per tick:
-- `AlignedU64Pool`: 8-byte aligned `Vec<u64>` slabs for Win32 `FileIdBothDirectoryInfo` and `NtQuerySystemInformation`.
-- `U16ScratchPool`: wide UTF-16 path scratch buffers (`with_wide_nul` stack fast path + `to_extended_wide_into`).
-- `ByteBufferPool` & `RollingStore<T>`: WinHTTP/log streaming chunks paired with high-watermark slack compaction using zero-`Vec<String>` `memchr` reverse byte-slicing.
-- `BoundedRing<T, N>`, `BoundedTopK<T>`, `BoundedLruCache<K, V>`, & `RunningStats`: constant-memory PID leak tracking rings, $O(N)$ top-K selection across process/finding pipelines, amortized-$O(1)$ indexed HTTP session LRU, and sentinel-free trend statistics.
-- `RegexPool` & `maint_core::static_regex!`: dynamic regex deduplication across catalog rules and `LoggingPolicy::validate`, paired with compile-time static regex caching across analytics extractors.
-
-### Typed Guarded Paths & Compact Interning (`arena.rs`)
-- **Typestate Wrappers (`GuardedTarget<Unchecked>` ➔ `GuardedTarget<Validated>`)**: Enforces compile-time separation between unverified user/config paths and paths cleared by `PathPrefixTrie`.
-- **Stack Strings (`InlineText<N>` with `Borrow<str>`) & Fast Non-Cryptographic Hasher (`FastHashMap` / `FastHashSet`)**: Eliminate heap churn and SipHash overhead during MFT `FileId` dedup, edge-hash maps, and high-frequency process/path lookups.
-
-### Declarative Probe IR & Projections (`probe_ir.rs`)
-All filesystem discovery and cleanup rules share a pure intermediate representation decoupled from Win32 I/O:
-
-- **`PathOriginSpec`**: `WindowsDir`, `LocalAppData`, `LocalAppDataLow`, `AppData`, `UserHome`, `ProgramData`, `DevRoot`, `ToolCache`, `Absolute` (`detectPaths` supports multi-anchor `winapp2`-style existence checks).
-- **`RuleMatcherSpec`**: `DirSize`, `AgedEntries`, `KeepNewestSubdirs`, `VersionedSubdirs`, `ZombieEmptyDirs`, `AgedLogsAndBackups`, `GlobFiles` (zero-heap `glob_match_ci`), `RecycleBinQuery`, `SqliteTablePrune`, `SqliteHealth`.
-- **`RuleEvalOpts` & `ProbeProjection<Ctx>`**: `evaluate_rule_matcher_pure_with_opts` executes purely against `FileSystemPort` + `ClockPort` in unit tests (`pal::testing`), while production injects `HostRuleEvaluator` (backed by Win32 `get_dir_stats_kernel` + `FileId` dedup) and projects a single `ProbeEvaluation` generically into either `AuditFinding` or `AutoGcCandidate`.
+| Primitive | File | What It Guarantees |
+| :--- | :--- | :--- |
+| **`ConfigSnapshotCache<T>`** | `pool.rs` | Per-home `Arc<T>` cache verified by `mtime`/size/content (`PoolStats` tracks hits and evictions); shared across configs with `update_policy_local_overlay` atomic reload. |
+| **`AlignedU64Pool` & `U16ScratchPool`** | `pool.rs` | 8-byte aligned `Vec<u64>` slabs for NT system queries and stack-fast UTF-16 `\\?\` path scratch buffers (`with_wide_nul`). |
+| **`RollingStore<T>`** | `store.rs` | Single-handle `SeekFrom::End(0)` appends paired with `memchr` reverse compaction and atomic byte writes (`write_atomic_bytes`). |
+| **`BoundedRing` / `BoundedTopK` / `BoundedLruCache` / `RunningStats`** | `math.rs`, `pool.rs` | Constant-memory PID rings, $O(N)$ top-K ranking, amortized-$O(1)$ LRU caches, and sentinel-free streaming OLS stats. |
+| **`GuardedTarget<S>` & `InlineText<N>`** | `arena.rs` | Typestate boundary forcing `PathPrefixTrie` checks before disk mutations, plus stack strings and `FastHashMap` to avoid heap/SipHash churn. |
+| **`ProbeIR` & `ProbeProjection<Ctx>`** | `probe_ir.rs` | Pure filesystem matcher IR (`DirSize`, `AgedEntries`, `KeepNewestSubdirs`, `GlobFiles`, `SqliteTablePrune`, `SqliteHealth`) tested purely offline against `pal::testing`. |
 
 ---
 
 ## 4. Runtime Extensibility Without Recompiling
 
-Users and coding agents can extend zones, audit rules, AutoGC paths, agent adapters, and custom diagnostic/cleanup measures at runtime strictly inside `policy.local.json`:
-- **CLI**: `maint init --discover` (discovers installed agents/optional plugins into `policy.local.json`), `maint zones list`, `maint zones probe --path <DIR>`, `maint zones discover-autogc`, `maint zones register-autogc --json-file <SPEC>`, `maint zones unregister-autogc --id <ID>`.
-- **MCP (`maint_zones` + on-demand `maint_extensions`)**:
-  - `maint_zones` supports `validate`, `probe_candidate`, `discover_autogc_paths`, `register_zone`, `register_rule`, `register_autogc_path`, and `set_wsl_policy` / `set_autogc_policy`.
-  - `maint_extensions` dynamically activates in `Standard` when extensions are configured (or via `extensions_exposure = "always"`), supporting `discover_optional`, `apply_discovered`, `upsert_adapter`/`toggle_adapter`, `upsert_custom_measure` (blocking `cmd`/`powershell`/`pwsh`/shell metacharacters), and `set_component_policy` (including `session_governance`)—every write defaulting to `dryRun: true` + `approve: true` with `PathPrefixTrie`, read-only SQL `SELECT` validation (`validate_readonly_select_sql`), & `validate()` protection.
-- **`maint_config` & `maint config` Universal 7-Config Control Plane**: Exposes RFC 6901 JSON Pointer (`list`, `get`, `schema`, `set`, `patch`, `reset_overlay`) management over all 7 SSOT configuration targets (`policy`, `logging_policy`, `ports`, `dns_doh`, `agent_catalog`, `governance_matrix`, `elevation_registry`), persisting only into `.local.json` overlays with automatic timestamped backups, immutable critical `protected_prefixes` & non-weakening safety bounds, `ConfigSnapshotCache` reload, and MCP `notifications/resources/updated`.
-- **Headless Optional `telemetry_digest`, `LoggingPolicy` v4 & Open Telemetry Bus (`maint digest` / `telemetry_push`)**: Opt-in component (`--with-statistics` or `maint_extensions`) computing configurable-window multi-volume trend curves (`byVolumeGb`) without any in-kernel SVG/UI rendering, paired with CNCF CloudEvents v1.0, OpenMetrics 1.0, OTLP/HTTP JSON, JSON Schema 2020-12, and AsyncAPI 3.0 contracts (`/v1/telemetry/{snapshot,series,stream}` + `/v1/logs/health` + `/v1/reports/*`). `LoggingPolicy` v4 routes per-component verbosity (`minLevel`/`componentLevels`), collapses bursts (`stormDedupSecs`), rotates lock-free `.pending -> .gz` logs (`reclaimStalePlainLogsAfterDays`), attaches `traceId`/`parentOpId`/`sigId`/`hintCmd`, and pairs with `AgentStorageGovCfg` (`agent_storage_governance`) and `live_offsets` schema-v2 cursors.
-- **4-Tier Lossless-First AI Session Storage Lifecycle (`agent_catalog.default.json` + `session_governance`)**:
-  - Zero hardcoded agent names, personal noise keywords, or external gateway paths in core Rust code: present agent stores on disk are discovered in read-only mode when `adapter_discovery_mode = "auto_present_readonly"`, governed declaratively across L1 (SQLite-safe `XPRESS4K` / sequential `LZX` WOF with WAL & entropy guards), L2 (reversible `QuarantineClean`), L3 (`sessions-catalog.sqlite` FTS5 + `sessions-ir.jsonl` IR export), and L4 (FastCDC + trained Zstd `.maintpack` cold vault with SHA-256 round-trip verification and 1-click rollback).
-- **Opt-In Memory & WSL Reclamation Overlays (`policy.local.json`)**:
-  - Core defaults keep `wsl_governor.enable_gentle_drop_caches`, `runtime_monitoring.enable_idle_ws_trim`, `runtime_monitoring.enable_low_priority_standby_rescue`, and `wsl_governor.ignored_daemon_args_patterns` neutral/off. Hosts can opt in via `policy.local.json` (plus `maint init --discover` for running WSL shims and `runtime_monitoring.extra_orphan_rules`) for multi-tier reclamation without hardcoding site-specific daemons in source.
-- **Opt-In Win32 Git Repository Probe & Dormant Precision (`autogc.git_gc`, `autogc.dormant_*`)**:
-  - `autogc.git_gc.enabled` (default `false`) enables single-pass `NtQueryDirectoryFileEx` `.git` inspection (`maint-win32::git_probe`) without spawning `git.exe`, surfacing loose objects, fragmented packs, stale `tmp_pack_*`/`.git/lfs/tmp`, dead linked worktrees, and advisory `.git/lfs/objects` footprint while failing closed on `.git/index.lock`/`MERGE_HEAD`/`REBASE_HEAD` and `git.exe` activity.
-  - Mutation gates (`safe_auto_clean_tmp_objects`, `safe_auto_prune_dead_worktrees`, `safe_auto_repack_loose` — never using `--prune=now` or deleting LFS objects), `dormant_subcache_independent_age`, `dormant_include_nested_artifacts`, and read-only `report_protected_dev_artifacts` (`T0_READONLY` without relaxing `protected_prefixes`) default to `false` for opt-in enablement.
-- **Scheduled Task Full-Lifecycle Governance (`tasks_catalog.custom_specs` + `TaskHealthPolicyCfg`)**:
-  - `ScheduledTaskTemplateSpec` validates trigger types (`logon|daily|weekly|interval|boot|idle`), ISO-8601 intervals/timeouts, `<RestartOnFailure>`, protected `\Microsoft\` namespace isolation, and unique IDs/paths in `Policy::validate()`.
-  - `maint tasks <register|unregister|run|stop|enable|disable|status>` and MCP `maint_tasks` manage individual COM tasks with live telemetry (`State`, `LastRunTime`, `NextRunTime`, `LastTaskResult`, `NumberOfMissedRuns`), while `maintd-user` watches health-enabled tasks for failures, timeouts, overdue intervals, and bounded circuit-broken restarts.
-- **Companion Supervisors, Adapter SSOT & Lossless Ledger Compaction (`companion_supervisors`, `agent-catalog`, `session_governance`)**:
-  - `CompanionSupervisorSpec` (`maint companion`, `maint_extensions`, `maintd-user`) coordinates dependency-coupled background services with startup/down grace, `probe_mode` (`"auto" | "listen_socket" | "tcp_connect"`), `unhealthy_threshold` anti-flap streaks, `probe_interval_sec`, TTL-aware JSON `pause_flags` (`expires_at`/`expiresAt`/`expiresAtUtc`), HTTP/JSON semantic `liveness_checks` with targeted `recover_command`, and graceful exit stops; Medium-IL user extensions live in `config\third-party-extensions.json` (`--user-scope`, `optional`, `owner`, `log_component`) with isolated logging under `logs\companions\<stem>.log` (`domain = "EXT"`, `sourceScope = "third_party"`). `mcp_worker_cmd_tokens_extra` and `custom_ledger_category_rules` extend worker/ledger classification without Rust edits.
-  - All analytics, AutoGC, and context-telemetry consumers merge `agent-catalog.json` + `policy.agent_adapters` via `resolve_effective_adapters_for_home`, while `session_governance.ledger_retain_days` rolls older `api_calls` rows losslessly into `api_calls_rollups`.
+Hosts and coding agents extend Maint cleanly via overlays—no Rust rebuild required:
+
+- **Dynamic zones, rules & measures (`maint zones`, `maint_zones`, `maint_extensions`)**: Register custom `RecognitionZoneSpec`, `AutoGcPathRuleSpec`, `agent_adapters`, and read-only `custom_measures` into `policy.local.json`. Shell trampolines (`cmd`, `powershell`, `pwsh`) and mutating SQL are rejected statically.
+- **7-config overlay plane (`maint config` / `maint_config`)**: RFC 6901 JSON Pointer reads/patches (`list`, `get`, `schema`, `set`, `patch`, `reset_overlay`) across all 7 SSOT configs with timestamped backups, immutable `protected_prefixes`, and `signal_daemons_reload`.
+- **Opt-in Git, dormant & WSL reclamation overlays**: `autogc.git_gc.enabled` (`false` by default) runs non-blocking `NtQueryDirectoryFileEx` `.git` hygiene (never running `--prune=now` or touching LFS objects), while `wsl_governor` / `runtime_monitoring` flags stay neutral unless opted in.
+- **Scheduled task & companion supervision**: `ScheduledTaskTemplateSpec` validates triggers (`logon|daily|weekly|interval|boot|idle`) and protects `\Microsoft\*`. `CompanionSupervisorSpec` adds `probe_mode`, anti-flap streaks, HTTP/JSON `liveness_checks`, debounced `watch_reload`, TTL `pause_flags`, `network_stack_id` (`CompanionSpawnEnv`), and mutex-locked `EXT` companion logs (`for_each_any_log_line` streaming reads).
+- **4-tier AI session vault & Open Telemetry Bus**: `agent_catalog.default.json` governs L1 WAL-safe WOF, L2 `QuarantineClean`, L3 `sessions-catalog.sqlite` FTS5 + `sessions-ir.jsonl`, and L4 FastCDC/Zstd `.maintpack` cold archives; `telemetry_digest` (`--with-statistics`) and `LoggingPolicy` v4 power strictly headless CloudEvents, OpenMetrics, OTLP, SSE, and Named Pipe streams.

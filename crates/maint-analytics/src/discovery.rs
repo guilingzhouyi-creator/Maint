@@ -202,7 +202,7 @@ pub fn probe_capabilities(
                 !expanded.trim().is_empty() && Path::new(expanded.trim()).is_file()
             })
     });
-    let clash_detected = policy.as_ref().is_some_and(|pol| {
+    let proxy_detected = policy.as_ref().is_some_and(|pol| {
         !pol.network_profile.upstream_process_names.is_empty()
             && procs_soa.names_lower.iter().any(|n| {
                 let nl = n.as_str();
@@ -217,7 +217,7 @@ pub fn probe_capabilities(
         configured: proxy_enabled && ports_present,
         ports_json_present: ports_present,
         bridge_exe_present: bridge_present,
-        clash_detected,
+        proxy_detected,
     };
 
     let (tcp_rows, _) = query_tcp_table();
@@ -779,14 +779,9 @@ pub fn discover_suggested_extensions(
         rep.rtk_config_dir = Some(r"%APPDATA%\rtk".to_owned());
     }
 
-    for rel in [
-        maint_core::config::catalog::REL_MEMORY_BRIDGE,
-        maint_core::config::catalog::REL_DEVMEM_BRIDGE,
-    ] {
-        if main_dir.join(rel).is_file() {
-            rep.memory_bridge_script = Some(rel.to_owned());
-            break;
-        }
+    let bridge_rel = maint_core::config::catalog::REL_DEVMEM_BRIDGE;
+    if main_dir.join(bridge_rel).is_file() {
+        rep.memory_bridge_script = Some(bridge_rel.to_owned());
     }
     if let Some(drv) = dev_drive_root {
         let proj = drv.join(r"dev-memory\projects");
@@ -940,24 +935,30 @@ pub fn apply_discovered_extensions_to_local_overlay(
         }
     }
 
-    if let Some(ref script) = rep.memory_bridge_script {
+    if rep.memory_bridge_script.is_some() || rep.dev_memory_projects_dir.is_some() {
         let mut mb: MemoryBridgeCfg = root_obj
             .get("memory_bridge")
             .and_then(|v| serde_json::from_value(v.clone()).ok())
             .unwrap_or_else(|| current_pol.memory_bridge.clone());
-        if force || mb.script_path.trim().is_empty() || mb.enabled.is_none() {
-            mb.enabled = Some(true);
-            mb.script_path = script.clone();
-            root_obj.insert("memory_bridge".to_owned(), serde_json::to_value(mb)?);
-            changed = true;
+        let mut mb_changed = false;
+        if let Some(ref script) = rep.memory_bridge_script {
+            if force || mb.script_path.trim().is_empty() || mb.enabled.is_none() {
+                mb.enabled = Some(true);
+                mb.script_path = script.clone();
+                mb_changed = true;
+            }
         }
-    }
-
-    if let Some(ref pdir) = rep.dev_memory_projects_dir {
-        let mut dms = current_pol.dev_memory_sync.clone();
-        if force || dms.projects_dir.trim().is_empty() {
-            dms.projects_dir = pdir.clone();
-            root_obj.insert("dev_memory_sync".to_owned(), serde_json::to_value(dms)?);
+        if let Some(ref pdir) = rep.dev_memory_projects_dir {
+            if force || mb.projects_dir.trim().is_empty() {
+                mb.projects_dir = pdir.clone();
+                mb_changed = true;
+            }
+        }
+        if mb_changed {
+            if mb.kind.trim().is_empty() {
+                mb.kind = "dev-memory".to_owned();
+            }
+            root_obj.insert("memory_bridge".to_owned(), serde_json::to_value(mb)?);
             changed = true;
         }
     }

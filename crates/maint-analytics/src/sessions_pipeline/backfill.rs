@@ -1,13 +1,15 @@
 use super::adapters::MagpieRequestArchiveCands;
-use crate::sessions_antigravity::{AgentStats, SessionIndexRow};
-use crate::sessions_catalog::{
+use maint_core::config::OutPaths;
+use maint_core::{FastHashMap, FastHashSet};
+use maint_sessions::sessions_antigravity::{AgentStats, SessionIndexRow};
+use maint_sessions::sessions_catalog::{
     backfill_missing_fts_from_distilled, export_normalized_ir_jsonl, fts_coverage_stats,
     list_cold_archives, upsert_digests_fts_batch, upsert_session_catalog_rows,
 };
-use crate::sessions_core::{read_distilled_gz, write_distilled_gz, ChildSubagentRollupItem};
-use crate::usage_ledger::SessionRollupInput;
-use maint_core::config::OutPaths;
-use maint_core::{FastHashMap, FastHashSet};
+use maint_sessions::sessions_core::{
+    read_distilled_gz, write_distilled_gz, ChildSubagentRollupItem,
+};
+use maint_sessions::usage_ledger::SessionRollupInput;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -139,7 +141,7 @@ pub(super) fn probe_wof_and_sync_catalog(
     let mode = opts.mode;
     let out_dir = opts.out_dir;
     // Deduplicated single-pass parallel Win32 WOF + SQLite sidecar probe across both catalog metadata & L1 pending paths.
-    let check_wof_meta = mode != "audit-only";
+    let check_wof_meta = mode != "audit";
     let mut probe_seen = FastHashSet::default();
     let mut probe_paths: Vec<String> = Vec::new();
     for st in agent_stats {
@@ -190,7 +192,7 @@ pub(super) fn probe_wof_and_sync_catalog(
     let fts_indexed_count = upsert_digests_fts_batch(cat_con, &all_new_digests).unwrap_or(0);
     let _ = upsert_session_catalog_rows(cat_con, all_rows, &extra_cat_meta);
     let _rollup_updated = apply_parent_subagent_rollups(cat_con, all_rows);
-    let bf_limit = backfill_limit_override.unwrap_or(if mode == "audit-only" { 0 } else { 256 });
+    let bf_limit = backfill_limit_override.unwrap_or(if mode == "audit" { 0 } else { 256 });
     let fts_backfilled_count = if bf_limit > 0 {
         backfill_missing_fts_from_distilled(cat_con, bf_limit).unwrap_or(0)
     } else {

@@ -1,0 +1,176 @@
+{
+  "schema": 1,
+  "version": "1.0.0",
+  "previousVersion": "1.0.0",
+  "releaseDate": "2026-12-09",
+  "generatedAtUtc": "2026-12-09T06:16:06Z",
+  "sourceRange": "v0.30.0..HEAD",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "",
+  "commits": [],
+  "changes": {
+    "sinceTag": "v0.30.0",
+    "toRef": "HEAD",
+    "commitCount": 0,
+    "filesChanged": 0,
+    "insertions": 0,
+    "deletions": 0,
+    "areas": []
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 9654272,
+      "sha256": "bf7c5a146a51175d4f5caf96d59862c78828ee157823a4ce4d8b1ef986589981",
+      "prevBytes": 9654272,
+      "prevSource": "baseline.json",
+      "deltaBytes": 0,
+      "deltaPct": 0.0
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 2555904,
+      "sha256": "deb6e7cd396dd0ff7cb265b1f1d0e148816e46f9d8e2e8e49d1a2ef6ebcfe411",
+      "prevBytes": 2555904,
+      "prevSource": "baseline.json",
+      "deltaBytes": 0,
+      "deltaPct": 0.0
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 4697088,
+      "sha256": "5478fc687f5ed48cdf2e894cc98d1a1ba7120eba32e3f54ff573509bbecf3ed6",
+      "prevBytes": 4697088,
+      "prevSource": "baseline.json",
+      "deltaBytes": 0,
+      "deltaPct": 0.0
+    }
+  ],
+  "benchmarks": {
+    "executed": true,
+    "ok": true,
+    "failCount": 0,
+    "warnCount": 1,
+    "note": "mode=Verify, totalMetrics=26",
+    "highlights": [
+      {
+        "layer": "Binary",
+        "metric": "maint.exe",
+        "unit": "B",
+        "baseline": 9654272.0,
+        "current": 9654272.0,
+        "maxSla": 10500000.0,
+        "deltaPct": 0.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-sys.exe",
+        "unit": "B",
+        "baseline": 2555904.0,
+        "current": 2555904.0,
+        "maxSla": 3500000.0,
+        "deltaPct": 0.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-user.exe",
+        "unit": "B",
+        "baseline": 4697088.0,
+        "current": 4697088.0,
+        "maxSla": 6500000.0,
+        "deltaPct": 0.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "snapshot_processes_soa",
+        "unit": "us",
+        "baseline": 2466.85,
+        "current": 4640.4,
+        "maxSla": 50000.0,
+        "deltaPct": 88.1,
+        "status": "WARN"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_capabilities_jsonl",
+        "unit": "ms",
+        "baseline": 156.1,
+        "current": 142.45,
+        "maxSla": 300.0,
+        "deltaPct": -8.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_schema_audit",
+        "unit": "ms",
+        "baseline": 28.86,
+        "current": 25.46,
+        "maxSla": 200.0,
+        "deltaPct": -11.8,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_audit_quick",
+        "unit": "ms",
+        "baseline": 924.14,
+        "current": 852.25,
+        "maxSla": 2500.0,
+        "deltaPct": -7.8,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_init_discover",
+        "unit": "ms",
+        "baseline": 186.74,
+        "current": 172.78,
+        "maxSla": 2500.0,
+        "deltaPct": -7.5,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_plan_clean",
+        "unit": "ms",
+        "baseline": 382.37,
+        "current": 288.42,
+        "maxSla": 2000.0,
+        "deltaPct": -24.6,
+        "status": "PASS"
+      }
+    ]
+  },
+  "gates": [
+    {
+      "name": "fmt / clippy / cargo test",
+      "command": "maint release --skip-checks",
+      "status": "NOT_RUN",
+      "summary": "skipped via --skip-checks"
+    },
+    {
+      "name": "release binary build",
+      "command": "maint-dev release --reuse-prebuilt-bins",
+      "status": "PASS",
+      "summary": "reused prebuilt target/release binaries (validated via PE32+, version, and zero self-test gates)"
+    },
+    {
+      "name": "PE32+ zero-debug & zero-test",
+      "command": "verify_stripped_pe32_plus + probe_binary_version + --help",
+      "status": "PASS",
+      "summary": "all 3 binaries clean PE32+ with version `1.0.0` and no self-test route"
+    },
+    {
+      "name": "maint bench (sandbox-only)",
+      "command": "maint bench --sandbox-only",
+      "status": "PASS",
+      "summary": "26 metrics checked (failCount=0, warnCount=1)",
+      "durationMs": 61985
+    }
+  ]
+}

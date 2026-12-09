@@ -1,10 +1,10 @@
-# Architecture & Engineering Evolution Chronicle (`v0.1.0 → v0.28.0`)
+# Architecture & Engineering Evolution Chronicle (`v0.1.0 → v1.0.0`)
 
 > [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Config-Driven Architecture](config-driven-architecture.md) · [Win32 Kernel Internals](win32-kernel-internals.md)
 >
-> Last Verified: 2026-12-08 (`v0.28.0`)
+> Last Verified: 2026-12-09 (`v1.0.0`)
 >
-> How `Maint` (formerly `pc-maintenance-rs`) evolved across nine architectural milestones from fragmented `PowerShell` host scripts into a zero-shim, dual-privilege, machine-agnostic Windows maintenance kernel, silent AutoGC engine, headless Open Telemetry Bus, and pure `v0.28.0` baseline.
+> How `Maint` *(formerly `pc-maintenance-rs`)* evolved from fragmented `PowerShell` host scripts into a zero-shim, Dual-IL, machine-agnostic Windows maintenance kernel, silent AutoGC engine, hosted companion & network stack orchestrator, and `v1.0.0-clean-contract` baseline.
 
 ---
 
@@ -21,20 +21,21 @@ flowchart TB
     P40["7 · Sessions & Proxy/TZ (v0.17.0 – v0.19.0)<br/>4-Tier Lossless AI Session Vault + SQLite FTS5 + FastCDC .maintpack<br/>O(1) NormalizedPortMap + Vendor-Agnostic Proxy/ICU TZ Cascade + Compact NET Logs"]
     P43["8 · Open Telemetry & Eco-GC (v0.20.0)<br/>Clean-Baseline CompatGate + Silent ReFS/NTFS AutoGC & Runway<br/>Headless CloudEvents/OpenMetrics/OTLP/SSE/Named Pipe + 7-Config maint_config"]
     P48["9 · Pure Architecture & Open Bus (v0.21.0 – v0.28.0)<br/>COM Tasks + Anti-Flap Companions + LoggingPolicy v4 + Open Bus HTTP/SSE<br/>ProcessTableSoA (-50% latency) + MDED05 + Zero Compat Shims (T1–T4 = 0)"]
+    P49["10 · Hosted Lifecycle, Network Stacks & 1.0.0 Contract (v0.29.0 – v1.0.0)<br/>maint-sessions Crate Extraction + Medium-IL Companions + EXT Logs<br/>NetworkStacks & Process Aliases + maintd-sys Split + v1.0.0-clean-contract"]
 
-    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43 --> P48
+    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43 --> P48 --> P49
 ```
 
 ### 7-Crate Workspace Boundary
 
 | Crate | Layer Role | Dependencies |
 | :--- | :--- | :--- |
-| `maint-core` | OS-agnostic SSOT schemas, `Policy`, `PathPrefixTrie`, `ObjectPool`, SQLite ledger | Pure Rust std |
-| `maint-win32` | Native Win32/NT/DXGI/IOCTL/WOF/USN/MFT/PDH/SIMD FFI primitives | `maint-core` |
+| `maint-core` | OS-agnostic SSOT schemas, `Policy`, `PathPrefixTrie`, `ObjectPool`, `network_stacks`, `third_party` | Pure Rust std |
+| `maint-win32` | Native Win32/NT/DXGI/IOCTL/WOF/USN/MFT/PDH/SIMD FFI, `companion`, `daemon_rt` | `maint-core` |
 | `maint-sessions` | Session redaction/distillation, `usage-ledger`, multi-agent adapters, `.maintpack` vault | `maint-core`, `maint-win32` |
-| `maint-analytics` | Rule engines, `22` `CON-*`, AutoGC, `dedup`, `discovery`, `docs-verify` | `maint-core`, `maint-win32`, `maint-sessions` |
-| `maint-cli` | Production `maint.exe` + MCP server (`--features dev-ops` builds `maint-dev.exe`) | `maint-analytics` |
-| `maintd-user` / `maintd-sys` | Windowless Medium-IL & High-IL background daemons + Task trampolines | `maint-core` .. `maint-analytics` |
+| `maint-analytics` | Rule engines, `22` `CON-*`, AutoGC, `dedup`, `discovery`, `docs-verify`, Open Bus | `maint-core`, `maint-win32`, `maint-sessions` |
+| `maint-cli` | Production `maint.exe` + MCP server (`--features dev-ops` builds `maint-dev.exe`) | `maint-core`, `maint-win32`, `maint-sessions`, `maint-analytics` |
+| `maintd-user` / `maintd-sys` | Windowless Medium-IL & High-IL background daemons (`cli`/`state`/`rescue`/`main`) | `maint-core` / `maint-win32` / `maint-analytics` (`default-features = false`) |
 
 ---
 
@@ -163,9 +164,21 @@ flowchart TB
 
 ---
 
-## Milestone Summary Table
+### 10 · Hosted Lifecycle, Network Stacks & Clean `1.0.0` Contract (`v0.29.0 – v1.0.0`)
 
-| Milestone | Version | Key Architectural Leap | Measured Impact |
+1. **Crate Extraction & Native NT/ReFS Upgrades (`v0.29.0`)**:
+   - Extracted AI session redaction/distillation, `usage-ledger`, and `.maintpack` into standalone `crates/maint-sessions` (`sqlite-sessions` opt-in), isolated `winreg` FFI inside `crates/maint-win32`, and added native NT CPU counters (`NtQuerySystemInformation`), `IOCTL_DISK_PERFORMANCE`, `ReadDirectoryChangesExW`, and `runningBinaryDrift` checks.
+2. **Medium-IL Companion Lifecycle & Isolated `EXT` Logging (`v0.30.0`)**:
+   - Added `<out_dir>\config\third-party-extensions.json` (`--user-scope` / `userScope: true`, strictly unreachable from High-IL `maintd-sys`), HTTP/JSON semantic liveness probes (`CompanionLivenessProbeSpec`), debounced JSON-validated `watch_reload`, TTL pause flags, `optional` task markers, and isolated `logs\companions\<stem>.log` (`domain = "EXT"`, `sourceScope = "third_party"`).
+3. **Declarative Network Stacks, Streaming Hotpaths & `v1.0.0-clean-contract` (`v1.0.0`)**:
+   - Added declarative `network_stacks` (`maint net-stacks` / `maint_net_config`), `.pbprofile` compilation with `.base`/`.lkg` rollback, SHA-256 NTFS-hardlink process aliases (`ensure_process_aliases`), `CompanionSpawnEnv` injection, and High-IL `.pbprofile` SHA-256 reload watching.
+   - Split `maintd-sys` into `cli`/`state`/`rescue`/`main`, locked log rotation (`append_rotating_component_lines_locked`), removed `maint_analytics::maint_sessions` wildcard re-exports, eliminated all CLI/Serde aliases and unannotated JSON dual-read fallbacks (`v1.0.0-clean-contract`), and switched hotpaths to streaming `for_each_any_log_line`, `FlexOptF64Visitor`, `VOLUME_SERIAL_CACHE`, and `prepare_cached` SQLite statements.
+
+---
+
+## Evolution Summary Table
+
+| Epoch | Version Range | Key Architectural Leap | Measured Impact |
 | :--- | :--- | :--- | :--- |
 | 1 · Core Split | `v0.1.0` | 6-crate Pure-Rust split, Dual-IL daemons, SHA-256 quarantine | Eliminated `1–2s` CLR cold start |
 | 2 · Zero-Shim Daemons | `v0.2.0–0.2.7` | 4-zone scheduler, 3-layer `bench`, COM tasks, windowless trampoline | Zero console flashes; `3x` daemon latency drop |
@@ -173,9 +186,10 @@ flowchart TB
 | 4 · Neutral Diet | `v0.9.0–0.12.0` | `maint-dev` split, neutral network preset, USN cursor, `LockFreeRing` | `maintd-user` `-47.8%`; `snapshot_processes` `-66%` |
 | 5 · Native NT | `v0.13.0–0.15.0` | WOF entropy, VHDX, DXGI/IOCTL, `NtQueryDirectoryFileEx`, `Reserved7` I/O, hardened MCP 2.0, O(1) LRU & SQLite indexes | `os_temp` `18.9x`; zero per-tick I/O thread spawns; `sandbox_plan_clean` `-56.6%` |
 | 6 · Concurrency & SSOT | `v0.16.0` | SPSC `LockFreeRing`, `<4GiB` ReFS clone, sticky multi-vol USN, pure-Win32 DevDrive, >64-core CPU, SSOT `ActionTier` & `static_regex!` | Zero unbounded WMI/CLI hangs; single-pass audit crawls; `190` workspace tests passing |
-| 7 · Sessions & Proxy/TZ | `v0.17.0–v0.19.0` | 4-tier FTS5 + FastCDC session vault, O(1) `NormalizedPortMap`, `auto_proxy` + `icu.dll` TZ cascade + `TzSwitchStabilizer`, `NET` log clustering | Zero Clash/ProxyBridge lock-in; sub-ms port classification; `216+` tests + `Maint` unification |
+| 7 · Sessions & Proxy/TZ | `v0.17.0–v0.19.0` | 4-tier FTS5 + FastCDC session vault, O(1) `NormalizedPortMap`, `auto_proxy` + `icu.dll` TZ cascade + `TzSwitchStabilizer`, `NET` log clustering | Zero vendor lock-in; sub-ms port classification; `216+` tests + `Maint` unification |
 | 8 · Open Telemetry & Eco-GC | `v0.20.0` | `CompatGate` (`T1–T4`), `maint migrate` transition, `RefsDirWatcher` + `GcRootsIndex`, `telemetry_digest`, CloudEvents/OpenMetrics/OTLP/SSE/Pipe, 7-config `maint_config` | Clean-baseline migrations; zero UI lock-in; `233+` workspace nextest checks |
-| 9 · Pure Arch & Open Bus | `v0.21.0–v0.28.0` | Generic COM tasks, anti-flap companions, `api_calls_rollups`, Open Bus HTTP/SSE, `LoggingPolicy` v4, `ProcessTableSoA`, `MDED05`, consolidated `maint_inspect`, zero compat shims (`T1–T4=0`), Win32 `offset_of!` route guard | `snapshot_processes_soa` `-50.4%` (`2.47 ms`); `maint.exe` `-6.5%`; `323+` workspace tests + SLSA release |
+| 9 · Pure Arch & Open Bus | `v0.21.0–v0.28.0` | Generic COM tasks, anti-flap companions, `api_calls_rollups`, Open Bus HTTP/SSE, `LoggingPolicy` v4, `ProcessTableSoA`, `MDED05`, consolidated `maint_inspect`, zero compat shims, Win32 `offset_of!` route guard | `snapshot_processes_soa` `-50.4%` (`2.47 ms`); `maint.exe` `-6.5%`; `323+` workspace tests + SLSA release |
+| 10 · Clean `1.0.0` Contract | `v0.29.0–v1.0.0` | `maint-sessions` split, Medium-IL companions + `EXT` logs, `network_stacks` + SHA-256 aliases, `maintd-sys` split, streaming logs/SoA, `v1.0.0-clean-contract` (`0` aliases/dual-reads) | `memcache_3072_report_build` `3.59 ms`; `usage_ledger_idempotent_reingest_1k` `188.55 us`; `maintd-sys` `2.44 MiB`; `337` workspace tests |
 
 ## Core Design Invariants (Do Not Regress)
 

@@ -18,7 +18,7 @@ use crate::tz_lookup::{
 use maint_core::config::catalog::{FILE_CURRENT_TZ_IANA, REL_ENV_TZ_BASELINE, REL_TZ_SYNC_REQUEST};
 use maint_core::config::{LocaleTriplet, ProxyTransportKind};
 use maint_core::logging::{
-    append_rotating_component_lines_with, append_rotating_component_log, new_op_id,
+    append_rotating_component_lines_locked, append_rotating_component_lines_with, new_op_id,
     AppendComponentLogOpts, LogLevel, MaintEvent,
 };
 use maint_core::sync::write_atomic_utf8;
@@ -40,13 +40,14 @@ pub fn append_user_log_cfg(
     rotate_bytes: u64,
     keep_files: usize,
 ) {
-    append_rotating_component_log(
+    append_rotating_component_lines_locked(
         log_path,
         "maintd-user",
         level,
-        msg,
+        std::iter::once(msg),
         rotate_bytes,
         keep_files,
+        &crate::sync::Win32LockPort,
     );
 }
 

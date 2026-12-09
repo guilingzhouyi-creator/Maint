@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updatedAtUtc": "2026-12-05T12:59:47Z",
+  "updatedAtUtc": "2026-12-09T06:02:00Z",
   "tolerance": {
     "microRegressionPct": 50.0,
     "microMinDeltaUs": 150.0,
@@ -9,16 +9,16 @@
   },
   "binaries": {
     "maint.exe": {
-      "baselineBytes": 10020864,
-      "maxBytes": 11000000
+      "baselineBytes": 9654272,
+      "maxBytes": 10500000
     },
     "maintd-sys.exe": {
-      "baselineBytes": 2852352,
-      "maxBytes": 4000000
+      "baselineBytes": 2555904,
+      "maxBytes": 3500000
     },
     "maintd-user.exe": {
-      "baselineBytes": 4753920,
-      "maxBytes": 9000000
+      "baselineBytes": 4697088,
+      "maxBytes": 6500000
     }
   },
   "microbenchmarks": {
@@ -27,31 +27,31 @@
       "maxUs": 15000.0
     },
     "boot_snapshot_envelope_merge": {
-      "baselineUs": 6633.5,
-      "maxUs": 35000.0
+      "baselineUs": 5071.1,
+      "maxUs": 25000.0
     },
     "mded05_edge_cache_lookup": {
-      "baselineUs": 1012.89,
-      "maxUs": 8000.0
+      "baselineUs": 797.84,
+      "maxUs": 6000.0
     },
     "memcache_3072_report_build": {
-      "baselineUs": 8462.3,
-      "maxUs": 90000.0
+      "baselineUs": 3585.0,
+      "maxUs": 45000.0
     },
     "pdh_sampler_collect_once": {
-      "baselineUs": 5794.3,
+      "baselineUs": 5684.75,
       "maxUs": 25000.0
     },
     "policy_overlay_deep_merge": {
-      "baselineUs": 86.27,
+      "baselineUs": 75.21,
       "maxUs": 1500.0
     },
     "query_os_memory_quick": {
-      "baselineUs": 25.5,
+      "baselineUs": 24.18,
       "maxUs": 500.0
     },
     "query_power_and_idle_status": {
-      "baselineUs": 0.68,
+      "baselineUs": 0.63,
       "maxUs": 250.0
     },
     "redact_text_mixed_4_lines": {
@@ -59,8 +59,8 @@
       "maxUs": 80.0
     },
     "rolling_store_3072_append_capped": {
-      "baselineUs": 9006.1,
-      "maxUs": 45000.0
+      "baselineUs": 8251.0,
+      "maxUs": 35000.0
     },
     "scan_zone_select_interleaved": {
       "baselineUs": 1.82,
@@ -75,29 +75,29 @@
       "maxUs": 50000.0
     },
     "usage_ledger_idempotent_reingest_1k": {
-      "baselineUs": 1316.3,
-      "maxUs": 15000.0
+      "baselineUs": 188.55,
+      "maxUs": 10000.0
     },
     "usage_ledger_query_analytics_1k": {
-      "baselineUs": 1335.9,
+      "baselineUs": 1324.3,
       "maxUs": 15000.0
     }
   },
   "sandboxCli": {
     "cli_capabilities_jsonl": {
-      "baselineMs": 160.97,
+      "baselineMs": 156.1,
       "maxMs": 300.0
     },
     "cli_help": {
-      "baselineMs": 29.18,
+      "baselineMs": 27.05,
       "maxMs": 200.0
     },
     "cli_schema_audit": {
-      "baselineMs": 29.63,
+      "baselineMs": 28.86,
       "maxMs": 200.0
     },
     "mcp_serve_init_list": {
-      "baselineMs": 30.36,
+      "baselineMs": 29.26,
       "maxMs": 300.0
     },
     "sandbox_audit_quick": {
@@ -113,7 +113,7 @@
       "maxMs": 750.0
     },
     "sandbox_plan_clean": {
-      "baselineMs": 415.12,
+      "baselineMs": 382.37,
       "maxMs": 2000.0
     }
   },

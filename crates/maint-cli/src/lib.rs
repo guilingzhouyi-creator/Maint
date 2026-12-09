@@ -17,6 +17,7 @@ mod ops_deploy;
 #[cfg(feature = "dev-ops")]
 mod ops_git;
 mod ops_manual;
+mod ops_net_stacks;
 #[cfg(feature = "dev-ops")]
 mod ops_release;
 mod ops_tasks;
@@ -27,14 +28,13 @@ mod uac_worker;
 mod zip_bundle;
 
 use clap::Parser;
-use cli_args::Cli;
+use cli_args::{Cli, Cmd};
 use cli_dispatch::run_cli;
 use maint_win32::os_env::enable_utf8_console;
 use protocol::{args_want_json, emit_cli_error, emit_parse_error, CliOutputFormat};
 
 pub fn run_cli_entrypoint() -> i32 {
     enable_utf8_console();
-    let _ = maint_core::sync::sweep_stale_sync_artifacts();
     let raw_args: Vec<String> = std::env::args().collect();
     let pre_wants_json = args_want_json(&raw_args);
     let cli = Box::new(match Cli::try_parse_from(&raw_args) {
@@ -52,6 +52,12 @@ pub fn run_cli_entrypoint() -> i32 {
             };
         }
     });
+    if !matches!(
+        cli.cmd,
+        Cmd::Capabilities | Cmd::Schema { .. } | Cmd::McpServe { .. }
+    ) {
+        let _ = maint_core::sync::sweep_stale_sync_artifacts();
+    }
     let wants_json = pre_wants_json
         || cli.agent_summary
         || matches!(
@@ -82,12 +88,7 @@ mod tests {
         ]);
         assert!(p1.is_ok());
         let p1_lower = Cli::try_parse_from([
-            "maint",
-            "audit",
-            "--scope",
-            "full",
-            "--quiet",
-            "--json-only",
+            "maint", "audit", "--scope", "full", "--quiet", "--format", "json",
         ]);
         assert!(p1_lower.is_ok());
         let p2 = Cli::try_parse_from(["maint", "doh", "nudge", "--quiet"]);

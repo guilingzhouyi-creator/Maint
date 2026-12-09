@@ -3,11 +3,6 @@
 use crate::autogc::{run_auto_gc, AutoGcOpts};
 use crate::clean::{run_clean, CleanOpts};
 use crate::dedup::{run_dedup, DedupExecutionMode, DedupOpts};
-use crate::sessions_archive::{restore_cold_session, seal_cold_session, SealedArchiveReceipt};
-use crate::sessions_catalog::{
-    export_normalized_ir_jsonl, list_active_cold_candidates, open_sessions_catalog_readonly,
-    resolve_session_source_paths, search_sessions_fts,
-};
 use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
 use chrono::{DateTime, Duration, Utc};
 use maint_core::config::catalog::{self, FILE_ROLLBACK_JSON};
@@ -15,6 +10,13 @@ use maint_core::config::Policy;
 use maint_core::error::{MaintError, Result};
 use maint_core::sync::write_atomic_utf8;
 use maint_core::{is_safe_op_id, lexically_normalize_abs, sha256_hex_bytes, OutPaths};
+use maint_sessions::sessions_archive::{
+    restore_cold_session, seal_cold_session, SealedArchiveReceipt,
+};
+use maint_sessions::sessions_catalog::{
+    export_normalized_ir_jsonl, list_active_cold_candidates, open_sessions_catalog_readonly,
+    resolve_session_source_paths, search_sessions_fts,
+};
 use maint_win32::refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 use maint_win32::wof::{
     compress_file_wof, compress_tree_wof, WofAlgorithm, WofCompressOpts, DEFAULT_LZX_MIN_BYTES,
@@ -339,17 +341,18 @@ pub fn build_plan_from_scan_opts(opts: &PlanBuildOpts<'_>) -> Result<MaintPlan> 
                     } else {
                         PLAN_KIND_NTFS_HARDLINK_DEDUP
                     };
+                    let protected_trie = policy.compiled_protected_trie();
                     for grp in drep.groups {
                         let Some(src_path) = grp.paths.first() else {
                             continue;
                         };
-                        if policy.is_protected_path(Path::new(src_path)) {
+                        if protected_trie.contains_or_is_descendant(Path::new(src_path)) {
                             continue;
                         }
                         let file_mb =
                             ((grp.file_bytes as f64 / 1_048_576.0) * 100.0).round() / 100.0;
                         for dup_path in grp.paths.iter().skip(1) {
-                            if policy.is_protected_path(Path::new(dup_path)) {
+                            if protected_trie.contains_or_is_descendant(Path::new(dup_path)) {
                                 continue;
                             }
                             steps.push(PlanStep {

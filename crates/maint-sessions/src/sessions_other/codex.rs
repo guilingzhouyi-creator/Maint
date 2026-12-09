@@ -570,6 +570,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                                 });
                             }
                         } else if matches!(pt.as_str(), "function_call" | "custom_tool_call") {
+                            // INTEROP_EXTERNAL: Codex rollout JSON uses `arguments` or `input`.
                             let raw_arg = val_str(pl, "arguments")
                                 .or_else(|| val_str(pl, "input"))
                                 .unwrap_or_default();
@@ -672,6 +673,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                     } else if want_turns
                         && matches!(pt.as_str(), "function_call" | "custom_tool_call")
                     {
+                        // INTEROP_EXTERNAL: Codex rollout JSON uses `arguments` or `input`.
                         let raw_arg = val_str(pl, "arguments")
                             .or_else(|| val_str(pl, "input"))
                             .unwrap_or_default();

@@ -42,6 +42,8 @@ pub const FILE_GOVERNANCE_MATRIX_JSON: &str = "governance-matrix.json";
 pub const FILE_GOVERNANCE_MATRIX_LOCAL_JSON: &str = "governance-matrix.local.json";
 pub const FILE_ELEVATION_REGISTRY_JSON: &str = "elevation-registry.json";
 pub const FILE_ELEVATION_REGISTRY_LOCAL_JSON: &str = "elevation-registry.local.json";
+pub const FILE_NETWORK_STACKS_JSON: &str = "network-stacks.json";
+pub const FILE_NETWORK_STACKS_LOCAL_JSON: &str = "network-stacks.local.json";
 pub const FILE_THIRD_PARTY_EXTENSIONS_JSON: &str = "third-party-extensions.json";
 pub const FILE_PORTS_JSON: &str = "ports.json";
 pub const FILE_PORTS_LOCAL_JSON: &str = "ports.local.json";
@@ -152,6 +154,7 @@ pub const CORE_CONFIG_FILES: &[&str] = &[
 pub const SITE_OVERLAY_FILES: &[&str] = &[
     FILE_POLICY_LOCAL_JSON,
     FILE_LOGGING_POLICY_LOCAL_JSON,
+    FILE_AGENT_CATALOG_JSON,
     FILE_README_MD,
     FILE_AGENTS_MD,
     FILE_ELEVATION_REGISTRY_JSON,
@@ -185,9 +188,9 @@ pub const REL_POLICY_LOCAL_JSON: &str = r"config\policy.local.json";
 pub const REL_LOGGING_POLICY_JSON: &str = r"config\logging-policy.json";
 pub const REL_GOVERNANCE_MATRIX_JSON: &str = r"config\governance-matrix.json";
 pub const REL_ELEVATION_REGISTRY_JSON: &str = r"config\elevation-registry.json";
+pub const REL_NETWORK_STACKS_JSON: &str = r"config\network-stacks.json";
+pub const REL_NETWORK_STACKS_LOCAL_JSON: &str = r"config\network-stacks.local.json";
 pub const REL_CONTRACT_DOC: &str = r"docs\agent-telemetry-contract.md";
-pub const REL_MEMORY_BRIDGE: &str = r"lib\memory_bridge.py";
-pub const REL_OPTIONAL_MEMORY_BRIDGE: &str = r"scripts\optional\memory_bridge.py";
 pub const FILE_DEVMEM_BRIDGE_PY: &str = "devmem_bridge.py";
 pub const REL_DEVMEM_BRIDGE: &str = r"lib\devmem_bridge.py";
 pub const REL_OPTIONAL_DEVMEM_BRIDGE: &str = r"scripts\optional\devmem_bridge.py";
@@ -251,7 +254,7 @@ pub const DEFAULT_WSL_SUBPROCESS_TIMEOUT_SEC: u64 = 8;
 pub const DEFAULT_NETSH_TIMEOUT_SEC: u64 = 5;
 pub const DEFAULT_MAX_HARDLINK_TRACK_IDS: usize = 250_000;
 pub const DEFAULT_USER_BOOT_GOV_DELAY_SEC: u64 = 15;
-pub const DEFAULT_USER_CLASH_WARMUP_SEC: u64 = 30;
+pub const DEFAULT_USER_PROXY_WARMUP_SEC: u64 = 30;
 pub const DEFAULT_USER_TZ_RECONCILE_INTERVAL_SEC: u64 = 30;
 pub const DEFAULT_USER_SESSION_LC_DEBOUNCE_SEC: u64 = 600;
 pub const DEFAULT_SYS_BRIDGE_RETRY_SEC: u64 = 30;

@@ -10,11 +10,10 @@ use maint_core::third_party::{
     validate_third_party_safe_task, ThirdPartyExtensionsDoc,
 };
 use maint_win32::os_env::is_current_process_admin;
-use maint_win32::sync::NamedEvent;
 use maint_win32::win_tasks::{
-    build_task_xml, delete_scheduled_task, query_all_tasks, query_task, register_task_xml,
-    resolve_catalog_templates, run_scheduled_task, set_scheduled_task_enabled, stop_scheduled_task,
-    template_to_task_spec, MaintTaskTrigger, ScheduledTaskInfo, TaskRunState,
+    build_task_xml, delete_scheduled_task, query_task, query_user_and_custom_tasks,
+    register_task_xml, resolve_catalog_templates, run_scheduled_task, set_scheduled_task_enabled,
+    stop_scheduled_task, template_to_task_spec, MaintTaskTrigger, ScheduledTaskInfo, TaskRunState,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -229,8 +228,7 @@ fn effective_policy_with_user_extensions(
 }
 
 fn signal_task_hot_reload(main_dir: &Path, policy: &Policy) -> Value {
-    let user_ok = NamedEvent::signal_existing(policy.hot_reload.resolved_user_reload_event());
-    let sys_ok = NamedEvent::signal_existing(policy.hot_reload.resolved_sys_reload_event());
+    let (user_ok, sys_ok) = maint_win32::daemon_rt::signal_daemons_reload(policy);
     let _ = maint_core::pool::global_policy_pool().force_reload(main_dir);
     json!({ "user": user_ok, "sys": sys_ok })
 }
@@ -257,7 +255,17 @@ pub(crate) fn run_tasks_status_filtered(
             .unwrap_or_else(|| normalize_task_path(target));
         query_task(&resolved_path)?.into_iter().collect()
     } else {
-        query_all_tasks()?
+        let extra_ms: Vec<String> = templates
+            .iter()
+            .filter(|t| {
+                t.task_path
+                    .trim()
+                    .get(..11)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(r"\microsoft\"))
+            })
+            .map(|t| t.task_path.trim().to_owned())
+            .collect();
+        query_user_and_custom_tasks(&extra_ms)?
     };
 
     let health = evaluate_catalog_tasks_health(&templates, &live, chrono::Utc::now());

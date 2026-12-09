@@ -10,6 +10,7 @@ use crate::config::catalog::{
 };
 use crate::config::{CompanionSupervisorSpec, OutPaths, Policy, ScheduledTaskTemplateSpec};
 use crate::error::{MaintError, Result};
+use crate::network_stacks::{validate_network_stack_spec, NetworkStackSpec};
 use crate::sync::{read_json_no_bom, write_atomic_utf8};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -51,6 +52,8 @@ pub struct ThirdPartyExtensionsDoc {
     pub schema: u32,
     pub third_party_tasks: Vec<ScheduledTaskTemplateSpec>,
     pub third_party_companions: Vec<CompanionSupervisorSpec>,
+    #[serde(default)]
+    pub network_stacks: Vec<NetworkStackSpec>,
 }
 
 impl Default for ThirdPartyExtensionsDoc {
@@ -59,6 +62,7 @@ impl Default for ThirdPartyExtensionsDoc {
             schema: THIRD_PARTY_EXTENSIONS_SCHEMA,
             third_party_tasks: Vec::new(),
             third_party_companions: Vec::new(),
+            network_stacks: Vec::new(),
         }
     }
 }
@@ -280,6 +284,16 @@ pub fn validate_third_party_doc(doc: &ThirdPartyExtensionsDoc) -> Result<()> {
             )));
         }
     }
+    let mut stack_ids = BTreeSet::new();
+    for s in &doc.network_stacks {
+        validate_network_stack_spec(s, true)?;
+        if !stack_ids.insert(s.id.trim().to_ascii_lowercase()) {
+            return Err(MaintError::InvalidConfig(format!(
+                "duplicate third-party network_stacks[].id `{}`",
+                s.id
+            )));
+        }
+    }
     Ok(())
 }
 
@@ -426,6 +440,7 @@ mod tests {
             schema: 1,
             third_party_tasks: vec![sample_safe_task()],
             third_party_companions: vec![comp],
+            network_stacks: Vec::new(),
         };
         let warns = merge_user_extensions_into_policy(&mut pol, &doc);
         assert!(warns.is_empty(), "unexpected warns: {warns:?}");

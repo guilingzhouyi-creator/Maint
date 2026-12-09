@@ -279,7 +279,7 @@ pub(crate) struct DaemonRuntimeState {
     pub sup_task_name: String,
     pub wsl_proxy_script: String,
     pub wsl_distro: Option<String>,
-    pub last_clash_state: Option<bool>,
+    pub last_proxy_state: Option<bool>,
     pub last_wake_utc: Option<String>,
     pub last_wsl_file_tz: String,
     pub last_wsl_live_tz: String,
@@ -307,6 +307,7 @@ pub(crate) struct DaemonRuntimeState {
     pub last_hb: Instant,
     pub last_snap: Instant,
     pub last_cfg_poll: Instant,
+    pub last_aux_poll: Instant,
     pub reload_requested: bool,
     pub external_wake_requested: bool,
     pub steady_polls: u32,
@@ -333,11 +334,12 @@ pub(crate) struct DaemonRuntimeState {
     pub task_watch_iv_sec: u64,
     pub next_task_watch_at: Instant,
     pub third_party_sig: u64,
+    pub network_stacks_sig: u64,
+    pub network_stacks: maint_core::NetworkStacksDoc,
 }
 
-fn third_party_extensions_sig(out_dir: &Path) -> u64 {
-    let p = maint_core::OutPaths::new(out_dir).third_party_extensions();
-    let Ok(meta) = std::fs::metadata(&p) else {
+fn path_mtime_sig(p: &Path) -> u64 {
+    let Ok(meta) = std::fs::metadata(p) else {
         return 0;
     };
     let len = meta.len();
@@ -350,9 +352,26 @@ fn third_party_extensions_sig(out_dir: &Path) -> u64 {
     mixed.max(1)
 }
 
-fn merge_user_extensions_into(policy: &mut Policy, out_dir: &Path) {
+fn third_party_extensions_sig(out_dir: &Path) -> u64 {
+    path_mtime_sig(&maint_core::OutPaths::new(out_dir).third_party_extensions())
+}
+
+fn admin_network_stacks_sig(main_dir: &Path) -> u64 {
+    let hp = maint_core::HomePaths::new(main_dir);
+    path_mtime_sig(&hp.network_stacks())
+        ^ path_mtime_sig(&hp.network_stacks_local()).rotate_left(13)
+}
+
+fn merge_user_extensions_into(
+    policy: &mut Policy,
+    main_dir: &Path,
+    out_dir: &Path,
+) -> maint_core::NetworkStacksDoc {
     let ext_doc = maint_core::third_party::load_third_party_extensions(out_dir);
     let _ = maint_core::third_party::merge_user_extensions_into_policy(policy, &ext_doc);
+    let admin_stacks = maint_core::load_admin_network_stacks(main_dir);
+    let (merged, _) = maint_core::merge_network_stacks(&admin_stacks, &ext_doc.network_stacks);
+    merged
 }
 
 impl DaemonRuntimeState {
@@ -364,8 +383,10 @@ impl DaemonRuntimeState {
     ) -> Self {
         let mut policy = boot.policy;
         let out_dir_early = resolve_out_dir_from_home(&main_dir, None);
-        merge_user_extensions_into(Arc::make_mut(&mut policy), &out_dir_early);
+        let network_stacks =
+            merge_user_extensions_into(Arc::make_mut(&mut policy), &main_dir, &out_dir_early);
         let third_party_sig = third_party_extensions_sig(&out_dir_early);
+        let network_stacks_sig = admin_network_stacks_sig(&main_dir);
         let op_id = new_op_id("usrd");
         let _ = write_maint_event(MaintEvent {
             out_dir: None,
@@ -545,7 +566,7 @@ impl DaemonRuntimeState {
             sup_task_name,
             wsl_proxy_script,
             wsl_distro,
-            last_clash_state: None,
+            last_proxy_state: None,
             last_wake_utc: None,
             last_wsl_file_tz,
             last_wsl_live_tz,
@@ -573,6 +594,7 @@ impl DaemonRuntimeState {
             last_hb: Instant::now(),
             last_snap: Instant::now(),
             last_cfg_poll: Instant::now(),
+            last_aux_poll: Instant::now(),
             reload_requested: false,
             external_wake_requested: false,
             steady_polls: 0,
@@ -599,6 +621,8 @@ impl DaemonRuntimeState {
             task_watch_iv_sec,
             next_task_watch_at: Instant::now(),
             third_party_sig,
+            network_stacks_sig,
+            network_stacks,
         };
         rt.emit_snapshot("online", None, false, None);
         rt
@@ -671,9 +695,14 @@ impl DaemonRuntimeState {
         } else {
             self.ports_sig
         };
-        let cur_aux_sig =
-            maint_core::aux_configs_sig(&self.main_dir, &self.setup_dir, &self.archive_dir);
+        let cur_aux_sig = if explicit_reload || self.last_aux_poll.elapsed().as_secs() >= 30 {
+            self.last_aux_poll = Instant::now();
+            maint_core::aux_configs_sig(&self.main_dir, &self.setup_dir, &self.archive_dir)
+        } else {
+            self.aux_sig
+        };
         let cur_ext_sig = third_party_extensions_sig(&self.out_dir);
+        let cur_net_sig = admin_network_stacks_sig(&self.main_dir);
         let Ok(snap) = snap_res else {
             return;
         };
@@ -699,6 +728,7 @@ impl DaemonRuntimeState {
             && cur_ports_sig == self.ports_sig
             && cur_aux_sig == self.aux_sig
             && cur_ext_sig == self.third_party_sig
+            && cur_net_sig == self.network_stacks_sig
             && !explicit_reload
         {
             return;
@@ -709,8 +739,13 @@ impl DaemonRuntimeState {
         let prev_env = self.env_cascade_enabled;
         let prev_tz = self.tz_cascade_enabled;
         self.policy = snap.policy;
-        merge_user_extensions_into(Arc::make_mut(&mut self.policy), &self.out_dir);
+        self.network_stacks = merge_user_extensions_into(
+            Arc::make_mut(&mut self.policy),
+            &self.main_dir,
+            &self.out_dir,
+        );
         self.third_party_sig = cur_ext_sig;
+        self.network_stacks_sig = cur_net_sig;
         self.cfg_generation = snap.generation;
         if cur_aux_sig != self.aux_sig || explicit_reload {
             maint_core::invalidate_aux_config_caches(
@@ -821,7 +856,7 @@ impl DaemonRuntimeState {
             || prev_tz != self.tz_cascade_enabled
         {
             invalidate_winhttp_sessions();
-            self.last_clash_state = None;
+            self.last_proxy_state = None;
             if (prev_active && !self.proxy_active) || (prev_env && !self.env_cascade_enabled) {
                 self.active_cascade_port = 0;
                 self.target_win_tz = None;

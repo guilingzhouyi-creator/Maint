@@ -314,33 +314,38 @@ pub(super) fn handle_maint_maintain(
                 let reclaim_cats = parsed.reclaim_categories.unwrap_or_default();
                 let lifecycle_auto = parsed.lifecycle_auto.unwrap_or(false);
                 let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
-                let rep = run_session_lifecycle_tick(&SessionLifecycleTickOpts {
-                    main_dir,
-                    home: &home,
-                    out_dir,
-                    policy: &policy,
-                    dry_run: !allow_mut,
-                    approve: allow_mut,
-                    lifecycle_auto,
-                    force_interval: parsed.force_interval.unwrap_or(false),
-                    skip_magpie: parsed.skip_magpie.unwrap_or(false),
-                    full_ledger_sync: parsed.full_ledger_sync.unwrap_or(false),
-                    skip_ledger_write: false,
-                    mode_override: parsed.mode.as_deref(),
-                    target_agents: &agents,
-                    reclaim_categories: &reclaim_cats,
-                    include_l1_compact: parsed.include_l1_compact,
-                    include_l4_seal: parsed.include_l4_seal,
-                    sync_devmem: parsed.sync_devmem,
-                    subagent_gc_mode_override: parsed.subagent_gc_mode.as_deref(),
-                    subagent_min_age_override: parsed.subagent_min_age_days,
-                    backfill_fts_limit: parsed.backfill_fts_limit,
+                let mtx = maint_core::sync::named_mutex_key(
+                    maint_core::config::catalog::IPC_MUTEX_DISTILL,
+                );
+                let rep = maint_win32::sync::with_named_mutex(&mtx, 15_000, || {
+                    run_session_lifecycle_tick(&SessionLifecycleTickOpts {
+                        main_dir,
+                        home: &home,
+                        out_dir,
+                        policy: &policy,
+                        dry_run: !allow_mut,
+                        approve: allow_mut,
+                        lifecycle_auto,
+                        force_interval: parsed.force_interval.unwrap_or(false),
+                        skip_magpie: parsed.skip_magpie.unwrap_or(false),
+                        full_ledger_sync: parsed.full_ledger_sync.unwrap_or(false),
+                        skip_ledger_write: false,
+                        mode_override: parsed.mode.as_deref(),
+                        target_agents: &agents,
+                        reclaim_categories: &reclaim_cats,
+                        include_l1_compact: parsed.include_l1_compact,
+                        include_l4_seal: parsed.include_l4_seal,
+                        sync_devmem: parsed.sync_devmem,
+                        subagent_gc_mode_override: parsed.subagent_gc_mode.as_deref(),
+                        subagent_min_age_override: parsed.subagent_min_age_days,
+                        backfill_fts_limit: parsed.backfill_fts_limit,
+                    })
                 })?;
                 return serde_json::to_value(rep)
                     .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))));
             }
             let eff_mode = match mode {
-                "audit" | "audit-only" => mode,
+                "audit" => mode,
                 "distill" | "clean" => {
                     if allow_mut {
                         mode
@@ -356,16 +361,20 @@ pub(super) fn handle_maint_maintain(
                 }
             };
             let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
-            let rep = run_unified_pipeline(&UnifiedPipelineOpts {
-                mode: eff_mode,
-                home: &home,
-                out_dir,
-                policy_cfg: &policy.agent_storage_governance,
-                main_dir: Some(main_dir),
-                policy: Some(&policy),
-                skip_magpie: parsed.skip_magpie.unwrap_or(false),
-                magpie_csv_file: None,
-                full_ledger_sync: parsed.full_ledger_sync.unwrap_or(false),
+            let mtx =
+                maint_core::sync::named_mutex_key(maint_core::config::catalog::IPC_MUTEX_DISTILL);
+            let rep = maint_win32::sync::with_named_mutex(&mtx, 15_000, || {
+                run_unified_pipeline(&UnifiedPipelineOpts {
+                    mode: eff_mode,
+                    home: &home,
+                    out_dir,
+                    policy_cfg: &policy.agent_storage_governance,
+                    main_dir: Some(main_dir),
+                    policy: Some(&policy),
+                    skip_magpie: parsed.skip_magpie.unwrap_or(false),
+                    magpie_csv_file: None,
+                    full_ledger_sync: parsed.full_ledger_sync.unwrap_or(false),
+                })
             })?;
             let mut val = serde_json::to_value(rep)
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))?;
@@ -415,6 +424,7 @@ pub(super) fn handle_maint_reports(
             | "all"
             | "tiers"
             | "reclaim"
+            | "subagents"
             | "search"
             | "archives"
             | "gateway"

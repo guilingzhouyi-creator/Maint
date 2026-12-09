@@ -482,7 +482,7 @@ fn scan_orphan_registry_inner(max_samples: usize, include_tasks: bool) -> Orphan
     }
 
     if include_tasks {
-        if let Ok(tasks) = crate::win_tasks::query_all_tasks() {
+        if let Ok(tasks) = crate::win_tasks::query_user_and_custom_tasks(&[]) {
             scan_task_script_orphans(&tasks, max_samples, &mut sum);
         }
     }

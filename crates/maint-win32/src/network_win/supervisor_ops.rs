@@ -9,12 +9,12 @@ use crate::sync::NamedEvent;
 use crate::sys_info::stop_requested;
 use maint_core::config::{expand_env_vars, NetworkProfileCfg, SupervisorPolicyCfg};
 use maint_core::logging::{
-    append_rotating_component_lines, append_rotating_component_lines_with,
-    append_rotating_component_log, rotate_log_file, AppendComponentLogOpts,
+    append_rotating_component_lines_locked, append_rotating_component_lines_with, rotate_log_file,
+    AppendComponentLogOpts,
 };
 use maint_core::pool::global_policy_pool;
-use maint_core::sha256_hex_file;
-use maint_core::sync::write_atomic_utf8;
+use maint_core::sync::{read_json_no_bom, sha256_hex_bytes, write_atomic_utf8};
+use maint_core::{sha256_hex_file, ProxyBridgeProfileDoc};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -25,7 +25,15 @@ use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
 
 pub fn append_svc_log(log_path: &Path, level: &str, msg: &str) {
-    append_rotating_component_log(log_path, "maintd-sys", level, msg, 2 * 1024 * 1024, 6);
+    append_rotating_component_lines_locked(
+        log_path,
+        "maintd-sys",
+        level,
+        std::iter::once(msg),
+        2 * 1024 * 1024,
+        6,
+        &crate::sync::Win32LockPort,
+    );
 }
 
 /// Write guarded, redacted, `LoggingPolicy`-bound `maintd-sys` log entry with optional `WARN+` central mirroring.
@@ -84,6 +92,15 @@ pub fn resolve_bridge_profile(
         .iter()
         .filter_map(|raw| expand_supervisor_candidate(raw, root, setup_dir))
         .find(|p| p.is_file())
+}
+
+/// Compute SHA-256 hex digest of `.pbprofile` only when it parses cleanly as a valid [`ProxyBridgeProfileDoc`].
+/// Fail-closed against half-written or invalid JSON profiles so running bridges stay alive safely.
+#[must_use]
+pub fn compute_bridge_profile_sha256_validated(path: &Path) -> Option<String> {
+    let raw = fs::read(path).ok()?;
+    let _: ProxyBridgeProfileDoc = read_json_no_bom(path).ok()?;
+    Some(sha256_hex_bytes(&raw))
 }
 
 pub fn verify_bridge_integrity(
@@ -344,13 +361,14 @@ pub fn forward_engine_errors_for_home(
                     &crate::sync::Win32LockPort,
                 );
             } else {
-                append_rotating_component_lines(
+                append_rotating_component_lines_locked(
                     svc_log,
                     "maintd-sys",
                     "WARN",
                     refs,
                     2 * 1024 * 1024,
                     6,
+                    &crate::sync::Win32LockPort,
                 );
             }
         }

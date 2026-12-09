@@ -5,10 +5,11 @@ use maint_core::config::{
     expand_env_vars, CompanionLivenessProbeSpec, CompanionSupervisorSpec, CompanionWatchReloadCfg,
     OutPaths,
 };
-use maint_core::sync::read_json_no_bom;
+use maint_core::network_stacks::{NetworkProcessAliasSpec, ResolvedCompanionNetwork};
+use maint_core::sync::{read_json_no_bom, sha256_hex_file};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -169,6 +170,7 @@ fn check_pause_flag_active_at(path: &Path, now_unix: i64) -> bool {
         if !v.get("enabled").and_then(Value::as_bool).unwrap_or(false) {
             return false;
         }
+        // INTEROP_EXTERNAL: external pause flag files accept snake_case and camelCase expiry fields.
         let exp = v
             .get("expires_at")
             .or_else(|| v.get("expiresAt"))
@@ -181,6 +183,7 @@ fn check_pause_flag_active_at(path: &Path, now_unix: i64) -> bool {
         if exp > 0 && now_unix >= exp {
             return false;
         }
+        // INTEROP_EXTERNAL: external pause flag files accept camelCase and snake_case RFC3339 timestamps.
         if let Some(iso) = v
             .get("expiresAtUtc")
             .or_else(|| v.get("expires_at_utc"))
@@ -672,11 +675,171 @@ pub fn split_cli_args(raw: &str) -> Vec<String> {
     args
 }
 
+/// Explicit environment overrides applied when spawning a companion process.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompanionSpawnEnv {
+    pub unset_vars: Vec<String>,
+    pub set_vars: BTreeMap<String, String>,
+}
+
+impl CompanionSpawnEnv {
+    #[must_use]
+    pub fn from_resolved_network(net: Option<&ResolvedCompanionNetwork>) -> Self {
+        match net {
+            Some(n) => Self {
+                unset_vars: n.unset_vars.clone(),
+                set_vars: n.set_vars.clone(),
+            },
+            None => Self::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessAliasSyncItem {
+    pub source_exe: String,
+    pub alias_exe: String,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Ensure isolated executable aliases exist and match `source_exe` content SHA-256
+/// (using NTFS hardlink first, falling back to atomic cross-volume copy).
+#[must_use]
+pub fn ensure_process_aliases(
+    aliases: &[NetworkProcessAliasSpec],
+    dry_run: bool,
+) -> Vec<ProcessAliasSyncItem> {
+    let mut out = Vec::with_capacity(aliases.len());
+    for raw in aliases {
+        let src_s = expand_env_vars(raw.source_exe.trim());
+        let dst_s = expand_env_vars(raw.alias_exe.trim());
+        let src = PathBuf::from(&src_s);
+        let dst = PathBuf::from(&dst_s);
+        if src_s.is_empty() || dst_s.is_empty() || src_s.contains("..") || dst_s.contains("..") {
+            out.push(ProcessAliasSyncItem {
+                source_exe: src_s,
+                alias_exe: dst_s,
+                action: "invalid".to_owned(),
+                error: Some("invalid source_exe or alias_exe path".to_owned()),
+            });
+            continue;
+        }
+        if !src.is_file() {
+            out.push(ProcessAliasSyncItem {
+                source_exe: src_s,
+                alias_exe: dst_s,
+                action: "missing_source".to_owned(),
+                error: Some("source executable does not exist".to_owned()),
+            });
+            continue;
+        }
+        let Ok((src_hash, _)) = sha256_hex_file(&src) else {
+            out.push(ProcessAliasSyncItem {
+                source_exe: src_s,
+                alias_exe: dst_s,
+                action: "hash_error".to_owned(),
+                error: Some("failed to hash source executable".to_owned()),
+            });
+            continue;
+        };
+        if dst.is_file() {
+            if let Ok((dst_hash, _)) = sha256_hex_file(&dst) {
+                if dst_hash == src_hash {
+                    out.push(ProcessAliasSyncItem {
+                        source_exe: src_s,
+                        alias_exe: dst_s,
+                        action: "in_sync".to_owned(),
+                        error: None,
+                    });
+                    continue;
+                }
+            }
+        }
+        if dry_run {
+            out.push(ProcessAliasSyncItem {
+                source_exe: src_s,
+                alias_exe: dst_s,
+                action: "would_sync".to_owned(),
+                error: None,
+            });
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                out.push(ProcessAliasSyncItem {
+                    source_exe: src_s,
+                    alias_exe: dst_s,
+                    action: "error".to_owned(),
+                    error: Some(format!("create alias dir failed: {e}")),
+                });
+                continue;
+            }
+        }
+        let tmp_name = format!(
+            ".{}.maint-alias.tmp",
+            dst.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("alias.exe")
+        );
+        let tmp_dst = dst.with_file_name(tmp_name);
+        let _ = std::fs::remove_file(&tmp_dst);
+        let (method, stage_res) = match std::fs::hard_link(&src, &tmp_dst) {
+            Ok(()) => ("hardlink", Ok(())),
+            Err(_) => ("copy", std::fs::copy(&src, &tmp_dst).map(|_| ())),
+        };
+        if let Err(e) = stage_res {
+            let _ = std::fs::remove_file(&tmp_dst);
+            out.push(ProcessAliasSyncItem {
+                source_exe: src_s,
+                alias_exe: dst_s,
+                action: "error".to_owned(),
+                error: Some(format!("stage alias failed ({method}): {e}")),
+            });
+            continue;
+        }
+        if let Err(e) = std::fs::rename(&tmp_dst, &dst) {
+            let _ = std::fs::remove_file(&tmp_dst);
+            out.push(ProcessAliasSyncItem {
+                source_exe: src_s,
+                alias_exe: dst_s,
+                action: "locked_or_error".to_owned(),
+                error: Some(format!("replace alias failed (running?): {e}")),
+            });
+            continue;
+        }
+        out.push(ProcessAliasSyncItem {
+            source_exe: src_s,
+            alias_exe: dst_s,
+            action: format!("synced_{method}"),
+            error: None,
+        });
+    }
+    out
+}
+
 /// Spawn companion start/stop command completely windowless (`CREATE_NO_WINDOW`) and return exit code.
 pub fn exec_companion_command(
     raw_cmd: &str,
     raw_args: &str,
     raw_work_dir: &str,
+) -> std::io::Result<i32> {
+    exec_companion_command_with_env(
+        raw_cmd,
+        raw_args,
+        raw_work_dir,
+        &CompanionSpawnEnv::default(),
+    )
+}
+
+/// Spawn companion command windowless (`CREATE_NO_WINDOW`) with explicit environment mutations.
+pub fn exec_companion_command_with_env(
+    raw_cmd: &str,
+    raw_args: &str,
+    raw_work_dir: &str,
+    env_cfg: &CompanionSpawnEnv,
 ) -> std::io::Result<i32> {
     let cmd_str = expand_env_vars(raw_cmd.trim());
     if cmd_str.is_empty() {
@@ -688,6 +851,12 @@ pub fn exec_companion_command(
     let expanded_args = expand_env_vars(raw_args.trim());
     let arg_vec = split_cli_args(&expanded_args);
     let mut cmd = hidden_command(&cmd_str);
+    for k in &env_cfg.unset_vars {
+        cmd.env_remove(k);
+    }
+    for (k, v) in &env_cfg.set_vars {
+        cmd.env(k, v);
+    }
     if !raw_work_dir.trim().is_empty() {
         let wd = expand_env_vars(raw_work_dir.trim());
         if Path::new(&wd).is_dir() {

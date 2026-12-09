@@ -143,7 +143,6 @@ pub(super) fn read_mcp_resource(
                         "memoryBridge": pol.memory_bridge,
                         "contextGovernance": pol.context_governance,
                         "inferenceGovernance": pol.inference_governance,
-                        "devMemorySync": pol.dev_memory_sync,
                         "sessionGovernance": pol.session_governance,
                         "telemetryDigest": pol.telemetry_digest,
                     }
@@ -268,7 +267,6 @@ pub(super) fn read_mcp_resource(
                     "sessionGovernance": pol.session_governance,
                     "subagentGc": pol.session_governance.subagent_gc,
                     "agentStorageGovernance": pol.agent_storage_governance,
-                    "devMemorySync": pol.dev_memory_sync,
                     "memoryBridge": pol.memory_bridge,
                 }),
             )

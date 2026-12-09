@@ -56,11 +56,7 @@ pub fn read_latest_push_seq(out_dir: &Path) -> u64 {
     RollingStore::<serde_json::Value>::new(&stream_p, 1)
         .read_tail(1)
         .first()
-        .and_then(|v| {
-            v.get("maintseq")
-                .or_else(|| v.get("seq"))
-                .and_then(serde_json::Value::as_u64)
-        })
+        .and_then(|v| v.get("maintseq").and_then(serde_json::Value::as_u64))
         .unwrap_or(0)
 }
 

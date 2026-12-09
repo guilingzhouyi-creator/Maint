@@ -31,10 +31,10 @@ pub fn build_token_analytics(
 
     let mut by_agent = Vec::new();
     {
-        let mut st = con.prepare(
-            "SELECT agent, SUM(reqs), SUM(errs), SUM(in_t), SUM(out_t), SUM(cr_t), SUM(r_t), SUM(cost), \
-             MAX(COUNT(DISTINCT CASE WHEN sess != '' THEN sess END), \
-                 (SELECT COUNT(DISTINCT sr.session) FROM session_rollups sr WHERE sr.agent = agg.agent)) \
+        let mut st = con.prepare_cached(
+            "SELECT agg.agent, SUM(agg.reqs), SUM(agg.errs), SUM(agg.in_t), SUM(agg.out_t), \
+             SUM(agg.cr_t), SUM(agg.r_t), SUM(agg.cost), \
+             MAX(COUNT(DISTINCT CASE WHEN agg.sess != '' THEN agg.sess END), COALESCE(sr_cnt.cnt, 0)) \
              FROM ( \
                SELECT agent, session AS sess, 1 AS reqs, CASE WHEN is_error=1 THEN 1 ELSE 0 END AS errs, \
                       input_tokens AS in_t, output_tokens AS out_t, cache_read_tokens AS cr_t, \
@@ -42,7 +42,11 @@ pub fn build_token_analytics(
                UNION ALL \
                SELECT agent, '' AS sess, requests, error_requests, input_tokens, output_tokens, \
                       cache_read_tokens, reasoning_tokens, cost_usd FROM api_calls_rollups \
-             ) agg GROUP BY agent ORDER BY SUM(reqs) DESC, SUM(cost) DESC",
+             ) agg \
+             LEFT JOIN ( \
+               SELECT agent, COUNT(DISTINCT session) AS cnt FROM session_rollups GROUP BY agent \
+             ) sr_cnt ON sr_cnt.agent = agg.agent \
+             GROUP BY agg.agent ORDER BY SUM(agg.reqs) DESC, SUM(agg.cost) DESC",
         )?;
         let iter = st.query_map([], |r| {
             let i_v: i64 = r.get(3)?;
@@ -68,7 +72,7 @@ pub fn build_token_analytics(
 
     let mut by_model = Vec::new();
     {
-        let mut st = con.prepare(
+        let mut st = con.prepare_cached(
             "SELECT model, SUM(reqs), SUM(in_t), SUM(out_t), SUM(cr_t), SUM(cost) FROM ( \
                SELECT model, 1 AS reqs, input_tokens AS in_t, output_tokens AS out_t, \
                       cache_read_tokens AS cr_t, cost_usd AS cost FROM api_calls \
@@ -97,7 +101,7 @@ pub fn build_token_analytics(
 
     let mut daily_14d = Vec::new();
     {
-        let mut st = con.prepare(
+        let mut st = con.prepare_cached(
             "SELECT day, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
              COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cost_usd),0.0) \
              FROM api_calls WHERE day != '1970-01-01' GROUP BY day ORDER BY day DESC LIMIT 14",
@@ -123,7 +127,7 @@ pub fn build_token_analytics(
 
     let mut monthly = Vec::new();
     {
-        let mut st = con.prepare(
+        let mut st = con.prepare_cached(
             "SELECT month, SUM(reqs), SUM(in_t), SUM(out_t), SUM(cr_t), SUM(cost) FROM ( \
                SELECT month, 1 AS reqs, input_tokens AS in_t, output_tokens AS out_t, \
                       cache_read_tokens AS cr_t, cost_usd AS cost FROM api_calls WHERE month != '1970-01' \
@@ -154,8 +158,9 @@ pub fn build_token_analytics(
     // Fast hash-join workspace attribution
     let mut ws_map: FastHashMap<String, String> = FastHashMap::default();
     {
-        let mut st =
-            con.prepare("SELECT session, MAX(workspace) FROM session_rollups GROUP BY session")?;
+        let mut st = con.prepare_cached(
+            "SELECT session, MAX(workspace) FROM session_rollups GROUP BY session",
+        )?;
         let iter = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for item in iter.flatten() {
             ws_map.insert(item.0, item.1);
@@ -173,7 +178,7 @@ pub fn build_token_analytics(
     let mut indexed_sessions: FastHashSet<String> = FastHashSet::default();
     let mut ws_agg: FastHashMap<String, WsAcc> = FastHashMap::default();
     {
-        let mut st = con.prepare(
+        let mut st = con.prepare_cached(
             "SELECT session, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), \
              COALESCE(SUM(cache_read_tokens),0), COALESCE(SUM(cost_usd),0.0) \
              FROM api_calls WHERE session != '' GROUP BY session",
@@ -211,7 +216,7 @@ pub fn build_token_analytics(
     let mut fb_cnt = 0usize;
     let (mut fb_req, mut fb_in, mut fb_out, mut fb_cache) = (0i64, 0i64, 0i64, 0i64);
     {
-        let mut st = con.prepare(
+        let mut st = con.prepare_cached(
             "SELECT session, in_tokens, out_tokens, cache_tokens, requests \
              FROM session_rollups WHERE (in_tokens > 0 OR out_tokens > 0 OR cache_tokens > 0)",
         )?;

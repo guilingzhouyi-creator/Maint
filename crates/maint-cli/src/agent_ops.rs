@@ -1,4 +1,4 @@
-use crate::protocol::{build_cli_schema, print_value, CliOutputFormat};
+use crate::protocol::{build_cli_schema, effective_output_format, print_value, CliOutputFormat};
 use maint_analytics::audit::CONSTRAINT_SPECS;
 use maint_analytics::autogc::AUTOGC_RULES;
 use maint_analytics::clean::CLEANUP_RULES;
@@ -7,7 +7,6 @@ use maint_analytics::discovery::{probe_capabilities, resolve_effective_adapters_
 use maint_core::config::{catalog, Policy};
 use maint_core::discovery::MaintHomeResolution;
 use maint_win32::os_env::is_current_process_admin;
-use maint_win32::sync::NamedEvent;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -152,7 +151,7 @@ pub(crate) fn cmd_capabilities(
     agent_summary: bool,
 ) -> anyhow::Result<i32> {
     let val = build_capabilities_payload_for_home(home_res, out_dir);
-    print_value(&val, format, agent_summary)?;
+    print_value(&val, effective_output_format(format, agent_summary))?;
     Ok(0)
 }
 
@@ -162,7 +161,7 @@ pub(crate) fn cmd_schema(
     agent_summary: bool,
 ) -> anyhow::Result<i32> {
     let val = build_cli_schema(command);
-    print_value(&val, format, agent_summary)?;
+    print_value(&val, effective_output_format(format, agent_summary))?;
     Ok(0)
 }
 
@@ -179,7 +178,7 @@ pub(crate) fn cmd_daemon_status(
     agent_summary: bool,
 ) -> anyhow::Result<i32> {
     let val = build_daemon_status_payload(main_dir, out_dir);
-    print_value(&val, format, agent_summary)?;
+    print_value(&val, effective_output_format(format, agent_summary))?;
     Ok(0)
 }
 
@@ -190,7 +189,7 @@ pub(crate) fn cmd_daemon_reload(
     agent_summary: bool,
 ) -> anyhow::Result<i32> {
     let val = trigger_daemon_reload_and_verify(main_dir, out_dir)?;
-    print_value(&val, format, agent_summary)?;
+    print_value(&val, effective_output_format(format, agent_summary))?;
     Ok(0)
 }
 
@@ -214,8 +213,7 @@ fn persist_autogc_paths_if_approved(
         local_overlay_path(&base_p).unwrap_or_else(|| main_dir.join(catalog::REL_POLICY_LOCAL_JSON))
     };
     if mutated {
-        let _ = NamedEvent::signal_existing(pol.hot_reload.resolved_user_reload_event());
-        let _ = NamedEvent::signal_existing(pol.hot_reload.resolved_sys_reload_event());
+        let _ = maint_win32::daemon_rt::signal_daemons_reload(pol);
     }
     Ok(json!({
         "ok": true,
@@ -307,6 +305,6 @@ pub(crate) fn cmd_zones(
             persist_autogc_paths_if_approved(main_dir, &pol, &next_ag, dry_run, approve)?
         }
     };
-    print_value(&out, format, agent_summary)?;
+    print_value(&out, effective_output_format(format, agent_summary))?;
     Ok(0)
 }

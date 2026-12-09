@@ -127,7 +127,7 @@ pub(super) fn scan_r_drive_breakdown_skip(
             .collect();
     dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let pairs: Vec<(String, f64)> = crate::compute_guard::run_in_default_bounded_pool(|| {
+    let pairs: Vec<(String, f64)> = maint_sessions::pool::run_in_default_bounded_pool(|| {
         dirs.into_par_iter()
             .filter_map(|(name, p)| {
                 let st = get_dir_stats_kernel(
@@ -653,7 +653,7 @@ pub(super) fn discover_dev_projects_in_roots(
         found: parallel_hits,
         custom_found: custom_parallel_hits,
         nested_caches: nested_cache_hits,
-    } = crate::compute_guard::run_in_default_bounded_pool(|| {
+    } = maint_sessions::pool::run_in_default_bounded_pool(|| {
         level_dirs
             .into_par_iter()
             .map(|(sub_root, sub_depth)| {
@@ -1214,7 +1214,7 @@ pub fn collect_redundant_incremental_sessions(
         }
     }
 
-    let freed: u64 = crate::compute_guard::run_in_default_bounded_pool(|| {
+    let freed: u64 = maint_sessions::pool::run_in_default_bounded_pool(|| {
         victims
             .par_iter()
             .map(|v| get_dir_stats_kernel_simple(v, true).physical_bytes)
@@ -1255,6 +1255,7 @@ pub(super) fn collect_sccache_lru_candidates(
         return (0, 0, Vec::new());
     }
     let cutoff = Utc::now() - Duration::seconds((min_age_hours * 3600.0) as i64);
+    let cutoff_ft = maint_core::unix_secs_to_filetime_100ns(cutoff.timestamp().max(0));
     let mut total_bytes = 0u64;
     let mut top_cold: Vec<(i64, u64, PathBuf)> = Vec::new();
     let mut subdirs: Vec<PathBuf> = Vec::new();
@@ -1286,7 +1287,7 @@ pub(super) fn collect_sccache_lru_candidates(
 
     type SccacheShardScan = (u64, Vec<(i64, u64, PathBuf)>);
     struct SccacheWalkSink {
-        cutoff: DateTime<Utc>,
+        cutoff_ft: u64,
         out: std::sync::Mutex<SccacheShardScan>,
     }
     impl DirVisitSink for SccacheWalkSink {
@@ -1295,14 +1296,12 @@ pub(super) fn collect_sccache_lru_candidates(
             use std::os::windows::ffi::OsStringExt;
             let len = entry.logical_eof;
             local.0 = local.0.saturating_add(len);
-            if entry.last_write_ft > 0 {
+            if entry.last_write_ft > 0 && entry.last_write_ft < self.cutoff_ft {
                 let dt = filetime_to_datetime_utc(entry.last_write_ft);
-                if dt < self.cutoff {
-                    let p = entry
-                        .parent_dir
-                        .join(std::ffi::OsString::from_wide(entry.name_u16));
-                    local.1.push((dt.timestamp(), len, p));
-                }
+                let p = entry
+                    .parent_dir
+                    .join(std::ffi::OsString::from_wide(entry.name_u16));
+                local.1.push((dt.timestamp(), len, p));
             }
         }
         fn merge(&self, locals: Vec<Self::Local>) {
@@ -1315,12 +1314,12 @@ pub(super) fn collect_sccache_lru_candidates(
         }
     }
     let shard_results: Vec<SccacheShardScan> =
-        crate::compute_guard::run_in_default_bounded_pool(|| {
+        maint_sessions::pool::run_in_default_bounded_pool(|| {
             subdirs
                 .into_par_iter()
                 .map(|sub| {
                     let sink = SccacheWalkSink {
-                        cutoff,
+                        cutoff_ft,
                         out: std::sync::Mutex::new((0, Vec::new())),
                     };
                     walk_kernel_tree_with(&sub, KernelDirScanOpts::default(), 1, true, &sink);
@@ -1588,7 +1587,7 @@ pub(crate) fn scan_dormant_tools(
         }
     }
 
-    let mut out: Vec<DormantToolEntry> = crate::compute_guard::run_in_default_bounded_pool(|| {
+    let mut out: Vec<DormantToolEntry> = maint_sessions::pool::run_in_default_bounded_pool(|| {
         check_dirs
             .into_par_iter()
             .filter_map(|(label, p, scope)| {

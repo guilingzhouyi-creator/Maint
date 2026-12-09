@@ -7,10 +7,6 @@ use maint_win32::{
     snapshot_processes_soa, update_win32_scan_hints, PowerAndIdleStatus,
 };
 
-pub use maint_sessions::pool::{
-    active_guard_pool_hints, run_in_bounded_pool, run_in_default_bounded_pool,
-};
-
 #[derive(Debug, Clone)]
 pub struct HardwareGuardEval {
     pub effective_threads: usize,

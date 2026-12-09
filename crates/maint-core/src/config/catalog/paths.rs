@@ -95,6 +95,16 @@ impl<'a> HomePaths<'a> {
     }
 
     #[must_use]
+    pub fn network_stacks(self) -> PathBuf {
+        self.config_dir().join(FILE_NETWORK_STACKS_JSON)
+    }
+
+    #[must_use]
+    pub fn network_stacks_local(self) -> PathBuf {
+        self.config_dir().join(FILE_NETWORK_STACKS_LOCAL_JSON)
+    }
+
+    #[must_use]
     pub fn agent_catalog(self) -> PathBuf {
         self.config_dir().join(FILE_AGENT_CATALOG_JSON)
     }

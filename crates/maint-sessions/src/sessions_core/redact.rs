@@ -244,6 +244,7 @@ pub fn summarize_tool_call(
     if let Some(val) = args_val {
         if let Some(obj) = val.as_object() {
             if let Some(edits) = obj.get("edits").and_then(Value::as_array) {
+                // INTEROP_EXTERNAL: external agent tool arguments vary between `path` and `Path`.
                 let first_p = edits
                     .first()
                     .and_then(|e| e.get("path").or_else(|| e.get("Path")))
@@ -255,6 +256,7 @@ pub fn summarize_tool_call(
                     format!("{} edit(s): {first_p}", edits.len())
                 };
                 target = Some(redact_secret_text(&s, 120, true));
+            // INTEROP_EXTERNAL: external command runner tool args accept `{command}` object or string entry.
             } else if let Some(cmds) = obj.get("commands").and_then(Value::as_array) {
                 let first_c = cmds
                     .first()
@@ -279,6 +281,7 @@ pub fn summarize_tool_call(
                     format!("{} query(ies): {first_q}", qs.len())
                 };
                 target = Some(redact_secret_text(&s, 120, true));
+            // INTEROP_EXTERNAL: external batch file-tool logs accept `paths`, `outlines`, or `lineRanges`.
             } else if let Some(ps) = obj
                 .get("paths")
                 .or_else(|| obj.get("outlines"))

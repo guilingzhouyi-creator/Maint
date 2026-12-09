@@ -15,8 +15,6 @@ use crate::session_lifecycle::{
     evaluate_session_lifecycle_due, load_session_lifecycle_state, run_devmem_sync_bridge,
     save_session_lifecycle_state, SessionLifecycleState,
 };
-use crate::sessions_archive::seal_cold_session;
-use crate::usage_ledger::usage_ledger_db_path;
 use maint_core::config::catalog::{
     ACTION_KIND_QUARANTINE_CLEAN, ACTION_KIND_SEAL_COLD_ARCHIVE, IPC_MUTEX_DISTILL,
 };
@@ -25,6 +23,8 @@ use maint_core::error::Result;
 use maint_core::math::round_n;
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_core::FastHashSet;
+use maint_sessions::sessions_archive::seal_cold_session;
+use maint_sessions::usage_ledger::usage_ledger_db_path;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -464,9 +464,8 @@ pub fn run_session_lifecycle_tick(
     let mtx = named_mutex_key(IPC_MUTEX_DISTILL);
     let sw = std::time::Instant::now();
     maint_win32::sync::with_named_mutex(&mtx, 15_000, || {
-        let pipeline_mode = if effective_dry_run || eff_mode == "audit" || eff_mode == "audit-only"
-        {
-            "audit-only"
+        let pipeline_mode = if effective_dry_run || eff_mode == "audit" {
+            "audit"
         } else if want_l2 {
             "clean"
         } else {
@@ -686,7 +685,7 @@ pub fn run_session_lifecycle_tick(
             && opts.policy.memory_bridge_active()
             && (opts.force_interval || due_status.devmem_due || summary.newly_distilled > 0)
         {
-            let max_ins = opts.policy.dev_memory_sync.max_insert_per_run.max(1);
+            let max_ins = opts.policy.memory_bridge.max_insert_per_run.max(1);
             match run_devmem_sync_bridge(
                 opts.main_dir,
                 opts.out_dir,

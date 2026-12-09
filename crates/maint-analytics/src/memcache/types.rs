@@ -35,7 +35,7 @@ pub(crate) struct TrendPt {
     pub(crate) copy_boot_pct: Option<f64>,
     pub(crate) soft_hit_pct: Option<f64>,
     pub(crate) soft_boot_pct: Option<f64>,
-    pub(crate) regime: String,
+    pub(crate) regime: std::borrow::Cow<'static, str>,
     pub(crate) top3: Vec<String>,
     pub(crate) top_fam3: Vec<String>,
 }

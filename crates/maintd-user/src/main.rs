@@ -180,7 +180,7 @@ fn main() {
 }
 
 pub(crate) fn should_nudge_supervisor_on_boot<FReach, FMutex>(
-    clash_proc: bool,
+    proxy_proc: bool,
     started_elapsed_sec: u64,
     last_poke_elapsed_sec: u64,
     dry_run: bool,
@@ -191,7 +191,7 @@ where
     FReach: FnOnce() -> bool,
     FMutex: FnOnce() -> bool,
 {
-    clash_proc
+    proxy_proc
         && started_elapsed_sec >= 30
         && last_poke_elapsed_sec >= 30
         && !dry_run

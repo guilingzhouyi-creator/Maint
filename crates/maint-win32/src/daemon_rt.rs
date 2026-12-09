@@ -36,6 +36,15 @@ pub fn write_daemon_state_json<T: Serialize>(path: &Path, snap: &T) {
     }
 }
 
+/// Signal both `maintd-user` and `maintd-sys` hot-reload named events (`(user_ok, sys_ok)`).
+#[must_use]
+pub fn signal_daemons_reload(policy: &Policy) -> (bool, bool) {
+    (
+        NamedEvent::signal_existing(policy.hot_reload.resolved_user_reload_event()),
+        NamedEvent::signal_existing(policy.hot_reload.resolved_sys_reload_event()),
+    )
+}
+
 /// Create a named Win32 auto-reset event using `primary` name or `fallback` global/local name, exiting `3` on OS failure.
 pub fn create_named_event_or_exit(
     primary: &str,

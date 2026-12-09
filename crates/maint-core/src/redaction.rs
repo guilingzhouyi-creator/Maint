@@ -425,14 +425,12 @@ pub fn anomaly_signature(line: &str) -> String {
     }
     let p = patterns();
     let trimmed = line.trim_start();
-    let core: String = if trimmed.starts_with('{') {
+    if trimmed.starts_with('{') {
         if let Ok(head) = serde_json::from_str::<SigJsonHead<'_>>(trimmed) {
             if let Some(msg) = head.message {
                 let cp = head.component.filter(|s| !s.is_empty()).unwrap_or("log");
                 let ev = head.event.filter(|s| !s.is_empty()).unwrap_or("evt");
-                format!("{cp}|{ev}|{msg}")
-            } else {
-                line.to_owned()
+                return event_signature(cp, ev, msg);
             }
         } else if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) {
             if let Some(msg_val) = map.get("message") {
@@ -447,21 +445,17 @@ pub fn anomaly_signature(line: &str) -> String {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("evt");
                 let msg = msg_val.as_str().unwrap_or("");
-                format!("{cp}|{ev}|{msg}")
-            } else {
-                line.to_owned()
+                return event_signature(cp, ev, msg);
             }
-        } else {
-            line.to_owned()
         }
-    } else if let Some(caps) = p.text_prefix.captures(line) {
+        return normalize_signature_core(line, memchr::memchr(b'|', line.as_bytes()).is_some());
+    }
+    if let Some(caps) = p.text_prefix.captures(line) {
         let comp = caps.get(1).map(|m| m.as_str().trim()).unwrap_or("");
         let msg = caps.get(2).map(|m| m.as_str()).unwrap_or("");
-        format!("{comp}|text|{msg}")
-    } else {
-        line.to_owned()
-    };
-    normalize_signature_core(&core)
+        return event_signature(comp, "text", msg);
+    }
+    normalize_signature_core(line, memchr::memchr(b'|', line.as_bytes()).is_some())
 }
 
 /// Compute normalized signature directly from structured event fields (`component`, `event`, `msg`).
@@ -473,7 +467,14 @@ pub fn event_signature(component: &str, event: &str, msg: &str) -> String {
         component
     };
     let ev = if event.is_empty() { "evt" } else { event };
-    normalize_signature_core(&format!("{cp}|{ev}|{msg}"))
+    let msg_has_pipe = memchr::memchr(b'|', msg.as_bytes()).is_some();
+    let mut core = String::with_capacity(cp.len() + ev.len() + msg.len() + 2);
+    core.push_str(cp);
+    core.push('|');
+    core.push_str(ev);
+    core.push('|');
+    core.push_str(msg);
+    normalize_signature_core(&core, msg_has_pipe)
 }
 
 /// Deterministic `<DOMAIN>-<8hex>` signature ID shared by write-time pre-tagging and read-time clustering.
@@ -483,10 +484,9 @@ pub fn event_sig_id(component: &str, event: &str, domain: &str, msg: &str) -> St
     format!("{domain}-{}", sha1_hex8(&sig))
 }
 
-fn normalize_signature_core(core: &str) -> String {
+fn normalize_signature_core(core: &str, allow_pid_ft_pair: bool) -> String {
     let p = patterns();
-    let red = redact_text(core);
-    let mut cur: Cow<'_, str> = Cow::Borrowed(&red);
+    let mut cur: Cow<'_, str> = redact_text_cow(core);
     let sb = cur.as_bytes();
     let has_digit = has_ascii_digit(sb);
     let has_hash = memchr::memchr(b'#', sb).is_some();
@@ -563,7 +563,7 @@ fn normalize_signature_core(core: &str) -> String {
         }
     }
     if has_digit {
-        if memchr::memchr(b'|', cur.as_bytes()).is_some() {
+        if allow_pid_ft_pair {
             if let Cow::Owned(next) = p.pid_ft_pair.replace_all(&cur, "<SRC>|$1") {
                 cur = Cow::Owned(next);
             }
@@ -591,11 +591,15 @@ fn normalize_signature_core(core: &str) -> String {
         }
     }
     let s = cur.trim();
-
     if s.chars().count() > 200 {
         let mut out: String = s.chars().take(197).collect();
         out.push_str("...");
         out
+    } else if s.len() == cur.len() {
+        match cur {
+            Cow::Owned(owned) => owned,
+            Cow::Borrowed(b) => b.to_owned(),
+        }
     } else {
         s.to_owned()
     }
@@ -603,17 +607,28 @@ fn normalize_signature_core(core: &str) -> String {
 
 #[must_use]
 fn sha1_hex_full(input: &str) -> String {
-    let mut msg = input.as_bytes().to_vec();
-    let bit_len = (msg.len() as u64).saturating_mul(8);
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
+    let bytes = input.as_bytes();
+    let bit_len = (bytes.len() as u64).saturating_mul(8);
+    let pad_chunks_len = (bytes.len() + 9).div_ceil(64) * 64;
+    let mut stack_buf = [0u8; 256];
+    let mut heap_buf: Vec<u8>;
+    let padded: &[u8] = if pad_chunks_len <= stack_buf.len() {
+        stack_buf[..bytes.len()].copy_from_slice(bytes);
+        stack_buf[bytes.len()] = 0x80;
+        stack_buf[pad_chunks_len - 8..pad_chunks_len].copy_from_slice(&bit_len.to_be_bytes());
+        &stack_buf[..pad_chunks_len]
+    } else {
+        heap_buf = Vec::with_capacity(pad_chunks_len);
+        heap_buf.extend_from_slice(bytes);
+        heap_buf.push(0x80);
+        heap_buf.resize(pad_chunks_len - 8, 0);
+        heap_buf.extend_from_slice(&bit_len.to_be_bytes());
+        &heap_buf
+    };
 
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
     let mut w = [0u32; 80];
-    for chunk in msg.as_chunks::<64>().0 {
+    for chunk in padded.as_chunks::<64>().0 {
         for (i, slot) in w.iter_mut().take(16).enumerate() {
             let b = &chunk[i * 4..i * 4 + 4];
             *slot = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);

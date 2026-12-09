@@ -75,10 +75,7 @@ pub(crate) fn canonical_autogc_key(raw: &str) -> String {
 
 pub(crate) fn signal_hot_reload(main_dir: &Path) -> Value {
     let pol = cached_policy_or_default(main_dir);
-    let user =
-        maint_win32::sync::NamedEvent::signal_existing(pol.hot_reload.resolved_user_reload_event());
-    let sys =
-        maint_win32::sync::NamedEvent::signal_existing(pol.hot_reload.resolved_sys_reload_event());
+    let (user, sys) = maint_win32::daemon_rt::signal_daemons_reload(&pol);
     json!({
         "user": user,
         "sys": sys,

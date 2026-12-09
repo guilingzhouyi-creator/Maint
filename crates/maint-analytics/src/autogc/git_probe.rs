@@ -83,7 +83,7 @@ pub fn discover_git_repositories(policy: &Policy) -> Vec<(PathBuf, PathBuf)> {
     }
 
     let raw_hits: Vec<(PathBuf, PathBuf)> =
-        crate::compute_guard::run_in_default_bounded_pool(|| {
+        maint_sessions::pool::run_in_default_bounded_pool(|| {
             roots
                 .into_par_iter()
                 .flat_map(|root| {
@@ -146,7 +146,7 @@ pub(super) fn scan_git_repositories_for_autogc(
 
     let now_ft = current_windows_filetime();
     let stats_list: Vec<GitDirKernelStats> =
-        crate::compute_guard::run_in_default_bounded_pool(|| {
+        maint_sessions::pool::run_in_default_bounded_pool(|| {
             repos
                 .into_par_iter()
                 .map(|(repo_root, git_dir)| probe_git_dir_kernel(&repo_root, &git_dir, now_ft))

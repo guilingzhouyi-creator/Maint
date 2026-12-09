@@ -2,7 +2,7 @@
 """
 devmem_bridge.py - Optional Session Distillation -> Dev-Memory Sync Bridge.
 Machine-agnostic implementation: resolves `dev_memory` via active environment,
-`DEVMEM_SRC` / `DEV_MEMORY_HOME`, or `policy(.local).json` (`dev_memory_sync.projects_dir`
+`DEVMEM_SRC` / `DEV_MEMORY_HOME`, or `policy(.local).json` (`memory_bridge.projects_dir`
 / `dev_drive_root`). Never hardcodes personal workspaces or `R:\\`.
 """
 from __future__ import annotations
@@ -77,7 +77,7 @@ def _import_devmem_db(pol: dict):
         if val:
             candidates.append(Path(os.path.expandvars(val)) / "src")
 
-    dms = pol.get("dev_memory_sync") or {}
+    dms = pol.get("memory_bridge") or {}
     proj_dir = str(dms.get("projects_dir") or os.environ.get("DEV_MEMORY_PROJECTS_DIR", "")).strip()
     if proj_dir:
         expanded_proj = Path(os.path.expandvars(proj_dir))
@@ -152,7 +152,7 @@ def build_norm_context(pol: dict, out_dir: Path) -> tuple[list[tuple[str, str]],
         if exp:
             extra_roots.append(exp)
 
-    dms = pol.get("dev_memory_sync") or {}
+    dms = pol.get("memory_bridge") or {}
     core_repos: set[str] = set()
     for cr in dms.get("core_repos") or []:
         exp = _canon_slash(os.path.expandvars(str(cr)))
@@ -515,7 +515,7 @@ def main() -> int:
     args = ap.parse_args()
 
     pol = load_policy_with_local(args.policy_json)
-    dms = pol.get("dev_memory_sync") or {}
+    dms = pol.get("memory_bridge") or {}
     if dms.get("min_signal_score"):
         args.min_score = int(dms["min_signal_score"])
 

@@ -187,21 +187,24 @@ fn extract_registered_task_info(t: &IRegisteredTask, read_xml: bool) -> Option<S
             .ok()
             .and_then(|n| u32::try_from(n).ok());
 
-        let (exec_command, exec_arguments) =
-            if read_xml && !uri.to_ascii_lowercase().starts_with(r"\microsoft\") {
-                t.Xml()
-                    .ok()
-                    .map(|b| {
-                        let xml = b.to_string();
-                        (
-                            extract_xml_tag_value(&xml, "Command"),
-                            extract_xml_tag_value(&xml, "Arguments"),
-                        )
-                    })
-                    .unwrap_or((None, None))
-            } else {
-                (None, None)
-            };
+        let (exec_command, exec_arguments) = if read_xml
+            && !uri
+                .get(..11)
+                .is_some_and(|p| p.eq_ignore_ascii_case(r"\microsoft\"))
+        {
+            t.Xml()
+                .ok()
+                .map(|b| {
+                    let xml = b.to_string();
+                    (
+                        extract_xml_tag_value(&xml, "Command"),
+                        extract_xml_tag_value(&xml, "Arguments"),
+                    )
+                })
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
 
         Some(ScheduledTaskInfo {
             uri,
@@ -219,7 +222,12 @@ fn extract_registered_task_info(t: &IRegisteredTask, read_xml: bool) -> Option<S
     }
 }
 
-fn collect_folder_tasks(folder: &ITaskFolder, out: &mut Vec<ScheduledTaskInfo>, depth: usize) {
+fn collect_folder_tasks_filtered(
+    folder: &ITaskFolder,
+    extra_ms_prefixes: Option<&[String]>,
+    out: &mut Vec<ScheduledTaskInfo>,
+    depth: usize,
+) {
     if depth > 16 {
         return;
     }
@@ -242,7 +250,27 @@ fn collect_folder_tasks(folder: &ITaskFolder, out: &mut Vec<ScheduledTaskInfo>, 
                 for i in 1..=cnt {
                     let idx = VARIANT::from(i);
                     if let Ok(sub) = subs.get_Item(&idx) {
-                        collect_folder_tasks(&sub, out, depth + 1);
+                        if let Some(allowed_ms) = extra_ms_prefixes {
+                            let sub_path = sub.Path().map(|b| b.to_string()).unwrap_or_default();
+                            if sub_path
+                                .get(..10)
+                                .is_some_and(|p| p.eq_ignore_ascii_case(r"\microsoft"))
+                                && (sub_path.len() == 10
+                                    || sub_path.as_bytes().get(10) == Some(&b'\\'))
+                            {
+                                let sub_low = sub_path.to_ascii_lowercase();
+                                let want = allowed_ms.iter().any(|pref| {
+                                    let p_low = pref.to_ascii_lowercase();
+                                    p_low.starts_with(&sub_low)
+                                        && (p_low.len() == sub_low.len()
+                                            || p_low.as_bytes().get(sub_low.len()) == Some(&b'\\'))
+                                });
+                                if !want {
+                                    continue;
+                                }
+                            }
+                        }
+                        collect_folder_tasks_filtered(&sub, extra_ms_prefixes, out, depth + 1);
                     }
                 }
             }
@@ -261,7 +289,22 @@ pub fn query_all_tasks() -> Result<Vec<ScheduledTaskInfo>> {
         detail: e.to_string(),
     })?;
     let mut out = Vec::new();
-    collect_folder_tasks(&root, &mut out, 0);
+    collect_folder_tasks_filtered(&root, None, &mut out, 0);
+    Ok(out)
+}
+
+/// Enumerate user and custom scheduled tasks, skipping `\Microsoft\*` unless explicitly listed in `extra_ms_prefixes`.
+pub fn query_user_and_custom_tasks(extra_ms_prefixes: &[String]) -> Result<Vec<ScheduledTaskInfo>> {
+    let (_guard, svc) = connect_task_service()?;
+    let b_root = BSTR::from("\\");
+    // SAFETY: root folder `\` always exists on Task Scheduler service.
+    let root = unsafe { svc.GetFolder(&b_root) }.map_err(|e| MaintError::Win32 {
+        api: "ITaskService::GetFolder(\\)",
+        code: e.code().0 as u32,
+        detail: e.to_string(),
+    })?;
+    let mut out = Vec::new();
+    collect_folder_tasks_filtered(&root, Some(extra_ms_prefixes), &mut out, 0);
     Ok(out)
 }
 

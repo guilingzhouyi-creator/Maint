@@ -183,7 +183,7 @@ fn scan_aged_temp_snapshot(temp_dir: &Path, days: i64) -> (u64, usize, u64) {
         }
     }
     let dir_sizes: Vec<(u64, bool, bool)> = if subdirs.len() >= 4 {
-        crate::compute_guard::run_in_default_bounded_pool(|| {
+        maint_sessions::pool::run_in_default_bounded_pool(|| {
             subdirs
                 .into_par_iter()
                 .map(|(p, skip_age, is_old)| {
@@ -392,7 +392,7 @@ fn scan_blind_spot_dirs(
     };
     let effective_adapters =
         crate::discovery::resolve_effective_adapters_for_home(Some(policy), home, &roam_app, None);
-    let list_all: Vec<AuditFinding> = crate::compute_guard::run_in_bounded_pool(
+    let list_all: Vec<AuditFinding> = maint_sessions::pool::run_in_bounded_pool(
         crate::compute_guard::evaluate_hardware_guard_with_mode(
             &policy.hardware_guard,
             false,
@@ -504,7 +504,7 @@ fn collect_dev_drive_cargo_zone(
                 }
             }
         }
-        let b2_items: Vec<AuditFinding> = crate::compute_guard::run_in_default_bounded_pool(|| {
+        let b2_items: Vec<AuditFinding> = maint_sessions::pool::run_in_default_bounded_pool(|| {
             buckets
                 .into_par_iter()
                 .filter_map(|bkt| {
@@ -651,7 +651,7 @@ pub fn scan_audit_findings_dynamic(
     let sys_drv = env.sys_drive.clone();
     let rule_default_min_bytes = policy.thresholds.resolved_rule_default_min_mb() * 1_048_576;
     let probed: Vec<(String, AuditFinding)> =
-        crate::compute_guard::run_in_default_bounded_pool(|| {
+        maint_sessions::pool::run_in_default_bounded_pool(|| {
             rules
                 .par_iter()
                 .filter_map(|r| {

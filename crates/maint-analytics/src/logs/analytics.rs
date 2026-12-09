@@ -9,11 +9,11 @@ use chrono::{DateTime, Duration, Utc};
 use maint_core::config::expand_env_vars;
 use maint_core::error::Result;
 use maint_core::logging::{
-    get_line_utc, log_metrics_snapshot, parse_utc_datetime as parse_utc_flex, read_any_log_lines,
+    for_each_any_log_line, get_line_utc, log_metrics_snapshot, parse_utc_datetime as parse_utc_flex,
 };
 use maint_core::math::round_n;
 use maint_core::redaction::{
-    anomaly_domain, anomaly_signature, domain_hint_cmd, redact_text_cow, sha1_hex8,
+    anomaly_domain, anomaly_signature, domain_hint_cmd, event_signature, redact_text_cow, sha1_hex8,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -227,102 +227,127 @@ pub fn get_maint_log_analytics(
             .and_then(|s| s.to_str())
             .unwrap_or("maintenance.jsonl")
             .to_owned();
-        let Ok(lines) = read_any_log_lines(&src) else {
-            continue;
-        };
-        for ln in lines {
+        let _ = for_each_any_log_line(&src, |ln| {
             if ln.trim().is_empty() {
-                continue;
+                return;
             }
-            let Ok(row) = serde_json::from_str::<MaintLogRow<'_>>(&ln) else {
-                continue;
+            let Ok(row) = serde_json::from_str::<MaintLogRow<'_>>(ln) else {
+                return;
             };
             let oid = row.op_id.unwrap_or("");
             let tid = row.trace_id.unwrap_or("");
             if !opts.op_id.is_empty() && oid != opts.op_id {
-                continue;
+                return;
             }
             if !opts.trace_id.is_empty() && tid != opts.trace_id {
-                continue;
+                return;
             }
             let lu = row
                 .ts
                 .and_then(parse_utc_flex)
-                .unwrap_or_else(|| get_line_utc(&ln, Utc::now()));
+                .unwrap_or_else(|| get_line_utc(ln, Utc::now()));
             let explicit_corr = (!opts.op_id.is_empty() && oid == opts.op_id)
                 || (!opts.trace_id.is_empty() && tid == opts.trace_id);
             if lu < cutoff_utc && !explicit_corr {
-                continue;
+                return;
             }
             let lv = row.level.unwrap_or("");
             let cp = row.component.unwrap_or("");
             let ev = row.event.unwrap_or("");
             let msg_raw = row.message.unwrap_or("");
+            if !lv_filters.is_empty() && !lv_filters.contains(&lv.to_ascii_uppercase()) {
+                return;
+            }
+            if !cp_filters.is_empty() && !cp_filters.contains(cp) {
+                return;
+            }
             let red_msg_cow = redact_text_cow(msg_raw);
-            let dom = row
-                .domain
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| anomaly_domain(cp, red_msg_cow.as_ref()))
-                .to_owned();
+            let dom: std::borrow::Cow<'_, str> = match row.domain.filter(|s| !s.is_empty()) {
+                Some(d) => std::borrow::Cow::Borrowed(d),
+                None => std::borrow::Cow::Borrowed(anomaly_domain(cp, red_msg_cow.as_ref())),
+            };
+            if !dm_filters.is_empty() && !dm_filters.contains(&dom.to_ascii_uppercase()) {
+                return;
+            }
             let src_scope = row
                 .source_scope
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| maint_core::logging::component_source_scope(cp, Some(&dom)))
-                .to_owned();
-
-            if !lv_filters.is_empty() && !lv_filters.contains(&lv.to_ascii_uppercase()) {
-                continue;
-            }
-            if !cp_filters.is_empty() && !cp_filters.contains(cp) {
-                continue;
-            }
-            if !dm_filters.is_empty() && !dm_filters.contains(&dom.to_ascii_uppercase()) {
-                continue;
-            }
+                .unwrap_or_else(|| maint_core::logging::component_source_scope(cp, Some(&dom)));
             if let Some(ref sf) = scope_filter {
                 if !src_scope.eq_ignore_ascii_case(sf) {
-                    continue;
+                    return;
                 }
             }
 
-            let lv_own = lv.to_owned();
-            let cp_own = cp.to_owned();
-            let ev_own = ev.to_owned();
-            let oid_own = oid.to_owned();
-            let red_msg = red_msg_cow.into_owned();
             matched_lines += 1;
-            *by_level.entry(lv_own.clone()).or_insert(0) += 1;
-            *by_comp.entry(cp_own.clone()).or_insert(0) += 1;
-            *by_source_scope.entry(src_scope.clone()).or_insert(0) += 1;
-            let dc = by_dom.entry(dom.clone()).or_insert(DomainCount {
-                total: 0,
-                warn_error: 0,
-            });
+            if let Some(c) = by_level.get_mut(lv) {
+                *c += 1;
+            } else {
+                by_level.insert(lv.to_owned(), 1);
+            }
+            if let Some(c) = by_comp.get_mut(cp) {
+                *c += 1;
+            } else {
+                by_comp.insert(cp.to_owned(), 1);
+            }
+            if let Some(c) = by_source_scope.get_mut(src_scope) {
+                *c += 1;
+            } else {
+                by_source_scope.insert(src_scope.to_owned(), 1);
+            }
+            let dc = if let Some(existing) = by_dom.get_mut(dom.as_ref()) {
+                existing
+            } else {
+                by_dom
+                    .entry(dom.as_ref().to_owned())
+                    .or_insert(DomainCount {
+                        total: 0,
+                        warn_error: 0,
+                    })
+            };
             dc.total += 1;
+
+            let need_warn = matches!(lv, "WARN" | "ERROR" | "FATAL");
+            let need_trace = !opts.op_id.is_empty() || !opts.trace_id.is_empty();
             let lu_iso = lu.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
 
-            last_by_comp.insert(
-                cp_own.clone(),
-                LastByComponentEntry {
-                    ts: lu_iso.clone(),
-                    event: ev_own.clone(),
-                    level: lv_own.clone(),
-                    domain: dom.clone(),
-                    op_id: oid_own.clone(),
-                    source_scope: src_scope.clone(),
-                    msg: red_msg.clone(),
-                },
-            );
+            if let Some(slot) = last_by_comp.get_mut(cp) {
+                slot.ts = lu_iso.clone();
+                slot.event.clear();
+                slot.event.push_str(ev);
+                slot.level.clear();
+                slot.level.push_str(lv);
+                slot.domain.clear();
+                slot.domain.push_str(&dom);
+                slot.op_id.clear();
+                slot.op_id.push_str(oid);
+                slot.source_scope.clear();
+                slot.source_scope.push_str(src_scope);
+                slot.msg = red_msg_cow.as_ref().to_owned();
+            } else {
+                last_by_comp.insert(
+                    cp.to_owned(),
+                    LastByComponentEntry {
+                        ts: lu_iso.clone(),
+                        event: ev.to_owned(),
+                        level: lv.to_owned(),
+                        domain: dom.as_ref().to_owned(),
+                        op_id: oid.to_owned(),
+                        source_scope: src_scope.to_owned(),
+                        msg: red_msg_cow.as_ref().to_owned(),
+                    },
+                );
+            }
 
-            if !opts.op_id.is_empty() || !opts.trace_id.is_empty() {
+            if need_trace {
                 op_trace_list.push(OpTraceEntry {
                     ts: lu_iso.clone(),
                     source: src_name.clone(),
-                    level: lv_own.clone(),
-                    domain: dom.clone(),
-                    component: cp_own.clone(),
-                    event: ev_own.clone(),
-                    op_id: oid_own.clone(),
+                    level: lv.to_owned(),
+                    domain: dom.as_ref().to_owned(),
+                    component: cp.to_owned(),
+                    event: ev.to_owned(),
+                    op_id: oid.to_owned(),
                     trace_id: (!tid.is_empty()).then(|| tid.to_owned()),
                     parent_op_id: row
                         .parent_op_id
@@ -331,72 +356,80 @@ pub fn get_maint_log_analytics(
                     outcome: row.outcome.filter(|s| !s.is_empty()).map(ToOwned::to_owned),
                     duration_ms: row.duration_ms,
                     suppressed_count: row.suppressed_count,
-                    source_scope: src_scope.clone(),
-                    message: red_msg.clone(),
+                    source_scope: src_scope.to_owned(),
+                    message: red_msg_cow.as_ref().to_owned(),
                 });
             }
 
-            if matches!(lv, "WARN" | "ERROR" | "FATAL") {
+            if need_warn {
                 let extra_sup = row.suppressed_count.unwrap_or(0);
                 dc.warn_error += 1;
+                let red_msg = red_msg_cow.into_owned();
                 warn_err.push(RecentWarnErr {
                     ts: lu_iso.clone(),
-                    level: lv_own.clone(),
-                    domain: dom.clone(),
-                    component: cp_own.clone(),
-                    event: ev_own.clone(),
-                    op_id: oid_own.clone(),
+                    level: lv.to_owned(),
+                    domain: dom.as_ref().to_owned(),
+                    component: cp.to_owned(),
+                    event: ev.to_owned(),
+                    op_id: oid.to_owned(),
                     suppressed_count: row.suppressed_count,
-                    source_scope: src_scope.clone(),
+                    source_scope: src_scope.to_owned(),
                     message: red_msg.clone(),
                 });
                 let pre_sig_id = row.sig_id.filter(|s| !s.is_empty());
+                // Avoid second serde_json parse: derive signature directly from parsed (cp, ev, red_msg).
                 let cluster_key = pre_sig_id
                     .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| anomaly_signature(&ln));
-                let cl = cluster_map.entry(cluster_key.clone()).or_insert_with(|| {
+                    .unwrap_or_else(|| event_signature(cp, ev, &red_msg));
+                let cl = if let Some(existing) = cluster_map.get_mut(&cluster_key) {
+                    existing
+                } else {
                     let computed_id = pre_sig_id
                         .map(ToOwned::to_owned)
                         .unwrap_or_else(|| format!("{dom}-{}", sha1_hex8(&cluster_key)));
-                    ClusterAccum {
-                        sig_id: computed_id,
-                        domain: dom.clone(),
-                        level: lv_own.clone(),
-                        component: cp_own,
-                        event: ev_own,
-                        count: 0,
-                        suppressed_total: 0,
-                        first_ts: lu_iso.clone(),
-                        last_ts: lu_iso.clone(),
-                        latest_op_id: oid_own.clone(),
-                        op_ids: std::collections::HashSet::new(),
-                        sample_msg: red_msg.clone(),
-                        hint_cmd: row
-                            .hint_cmd
-                            .filter(|s| !s.is_empty())
-                            .map(ToOwned::to_owned)
-                            .unwrap_or_else(|| domain_hint_cmd(&dom)),
-                        source_scope: src_scope,
-                    }
-                });
+                    cluster_map
+                        .entry(cluster_key)
+                        .or_insert_with(|| ClusterAccum {
+                            sig_id: computed_id,
+                            domain: dom.as_ref().to_owned(),
+                            level: lv.to_owned(),
+                            component: cp.to_owned(),
+                            event: ev.to_owned(),
+                            count: 0,
+                            suppressed_total: 0,
+                            first_ts: lu_iso.clone(),
+                            last_ts: lu_iso.clone(),
+                            latest_op_id: oid.to_owned(),
+                            op_ids: maint_core::FastHashSet::default(),
+                            sample_msg: red_msg.clone(),
+                            hint_cmd: row
+                                .hint_cmd
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                                .unwrap_or_else(|| domain_hint_cmd(&dom)),
+                            source_scope: src_scope.to_owned(),
+                        })
+                };
                 cl.count += 1;
                 cl.suppressed_total = cl.suppressed_total.saturating_add(extra_sup);
                 if matches!(lv, "ERROR" | "FATAL") {
-                    cl.level = lv.to_owned();
+                    cl.level.clear();
+                    cl.level.push_str(lv);
                 }
                 if lu_iso < cl.first_ts {
                     cl.first_ts = lu_iso.clone();
                 }
                 if lu_iso >= cl.last_ts {
                     cl.last_ts = lu_iso;
-                    cl.latest_op_id = oid_own.clone();
+                    cl.latest_op_id.clear();
+                    cl.latest_op_id.push_str(oid);
                     cl.sample_msg = red_msg;
                 }
-                if !oid_own.is_empty() {
-                    cl.op_ids.insert(oid_own);
+                if !oid.is_empty() && !cl.op_ids.contains(oid) {
+                    cl.op_ids.insert(oid.to_owned());
                 }
             }
-        }
+        });
     }
 
     let mut latest_warn_errs: Vec<RecentWarnErr> = warn_err.iter().cloned().collect();

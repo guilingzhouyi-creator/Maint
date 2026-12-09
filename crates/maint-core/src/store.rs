@@ -1,5 +1,5 @@
 use crate::error::Result;
-use crate::sync::{path_mutex_name, write_atomic_utf8};
+use crate::sync::{path_mutex_name, write_atomic_bytes, write_atomic_utf8};
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -339,11 +339,13 @@ where
         } else {
             items
         };
-        let mut lines = Vec::with_capacity(slice.len());
+        let mut buf = Vec::with_capacity(slice.len().saturating_mul(160));
         for item in slice {
-            lines.push(serde_json::to_string(item)?);
+            serde_json::to_writer(&mut buf, item)?;
+            buf.push(b'\n');
         }
-        write_capped_lines(&self.path, &lines, self.max_rows)
+        write_atomic_bytes(&self.path, &buf)?;
+        Ok(slice.len())
     }
 
     /// Append a serializable item directly to the JSONL store without building an intermediate `serde_json::Value`.
@@ -378,27 +380,25 @@ where
             self.max_rows.saturating_add(self.compaction_slack)
         };
         let mut raw_bytes: Option<Vec<u8>> = None;
-        if let Ok(mut f) = File::open(&self.path) {
+        if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&self.path) {
             let len = f.metadata().map(|m| m.len()).unwrap_or(0);
             if len > 0 {
-                // Single read into pooled/reusable vector: counts newlines and avoids double `fs::read` on compaction.
-                let mut content = Vec::new();
-                if len <= 4 * 1024 * 1024 && f.read_to_end(&mut content).is_ok() {
-                    let ends_lf = content.last().copied() == Some(b'\n');
-                    if ends_lf {
-                        let lf_count = memchr::memchr_iter(b'\n', &content).count();
-                        if lf_count > 0 && (append_cap == 0 || lf_count < append_cap) {
-                            drop(f);
-                            let mut af = OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&self.path)?;
-                            af.write_all(line.as_bytes())?;
-                            af.write_all(b"\n")?;
-                            return Ok(lf_count + 1);
+                // Single handle reuse + single-read into pre-sized buffer: counts newlines and appends in place via `SeekFrom::End(0)`.
+                if len <= 4 * 1024 * 1024 {
+                    let mut content = Vec::with_capacity(len as usize + 1);
+                    if f.read_to_end(&mut content).is_ok() {
+                        let ends_lf = content.last().copied() == Some(b'\n');
+                        if ends_lf {
+                            let lf_count = memchr::memchr_iter(b'\n', &content).count();
+                            if lf_count > 0 && (append_cap == 0 || lf_count < append_cap) {
+                                f.seek(SeekFrom::End(0))?;
+                                f.write_all(line.as_bytes())?;
+                                f.write_all(b"\n")?;
+                                return Ok(lf_count + 1);
+                            }
                         }
+                        raw_bytes = Some(content);
                     }
-                    raw_bytes = Some(content);
                 } else {
                     let mut last_byte = [0u8; 1];
                     let ends_lf = f.seek(SeekFrom::End(-1)).is_ok()
@@ -417,20 +417,16 @@ where
                             }
                         }
                         if lf_count > 0 && (append_cap == 0 || lf_count < append_cap) {
-                            drop(f);
-                            let mut af = OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(&self.path)?;
-                            af.write_all(line.as_bytes())?;
-                            af.write_all(b"\n")?;
+                            f.seek(SeekFrom::End(0))?;
+                            f.write_all(line.as_bytes())?;
+                            f.write_all(b"\n")?;
                             return Ok(lf_count + 1);
                         }
                     }
                 }
             }
         }
-        // Single-allocation raw compaction using `memchr` reverse newline scan (no `Vec<String>` + `.join`).
+        // Single-allocation raw compaction using `memchr` reverse newline scan (no `Vec<String>` + lossy UTF-8 roundtrip).
         let raw_bytes = raw_bytes.unwrap_or_else(|| fs::read(&self.path).unwrap_or_default());
         let clean_bytes = raw_bytes
             .strip_prefix(b"\xEF\xBB\xBF")
@@ -460,16 +456,16 @@ where
         }
         let tail_slice = &trimmed_bytes[keep_start..];
         let cap_bytes = tail_slice.len() + 2 + line.len();
-        let mut out = String::with_capacity(cap_bytes);
+        let mut out = Vec::with_capacity(cap_bytes);
         if !tail_slice.is_empty() {
-            out.push_str(&String::from_utf8_lossy(tail_slice));
-            if !out.ends_with('\n') {
-                out.push('\n');
+            out.extend_from_slice(tail_slice);
+            if !out.ends_with(b"\n") {
+                out.push(b'\n');
             }
         }
-        out.push_str(line);
-        out.push('\n');
-        write_atomic_utf8(&self.path, &out)?;
+        out.extend_from_slice(line.as_bytes());
+        out.push(b'\n');
+        write_atomic_bytes(&self.path, &out)?;
         Ok(existing_rows.saturating_add(1).min(self.max_rows.max(1)))
     }
 

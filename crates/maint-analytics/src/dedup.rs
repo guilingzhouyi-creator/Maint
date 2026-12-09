@@ -550,6 +550,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     let mut hardlinks_skipped = 0usize;
     let mut cloud_placeholders_skipped = 0usize;
 
+    let protected_trie = policy.compiled_protected_trie();
     let mut run_dir_walk = || {
         #[derive(Default)]
         struct WalkLocal {
@@ -557,7 +558,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
             files: Vec<(String, u64, u64, u32, u32, u128)>,
         }
         struct DedupWalkSink<'a> {
-            policy: &'a Policy,
+            protected_trie: &'a maint_core::config::PathPrefixTrie,
             min_bytes: u64,
             out: std::sync::Mutex<WalkLocal>,
         }
@@ -576,7 +577,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                     return false;
                 }
                 let p = entry.parent_dir.join(&name);
-                !self.policy.is_protected_path(&p)
+                !self.protected_trie.contains_or_is_descendant(&p)
             }
 
             fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
@@ -593,7 +594,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                 let p = entry
                     .parent_dir
                     .join(std::ffi::OsString::from_wide(entry.name_u16));
-                if self.policy.is_protected_path(&p) {
+                if self.protected_trie.contains_or_is_descendant(&p) {
                     return;
                 }
                 local.files.push((
@@ -616,7 +617,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
             }
         }
         let sink = DedupWalkSink {
-            policy,
+            protected_trie: &protected_trie,
             min_bytes,
             out: std::sync::Mutex::new(WalkLocal::default()),
         };
@@ -696,7 +697,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                             &mut path_buf,
                             &mut sym_scratch,
                         );
-                        !policy.is_protected_path(Path::new(&path_buf))
+                        !protected_trie.contains_or_is_descendant(Path::new(&path_buf))
                     };
                     dir_cache.insert(e.dir_node, ok);
                     ok
@@ -742,7 +743,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                     continue;
                 }
                 arena_idx.materialize_entry_into(e, &mut path_buf, &mut sym_scratch);
-                if policy.is_protected_path(Path::new(&path_buf)) {
+                if protected_trie.contains_or_is_descendant(Path::new(&path_buf)) {
                     continue;
                 }
                 scanned_files += 1;
@@ -883,7 +884,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         hw.effective_threads
     };
     let fresh_hits: Vec<Stage2Hashed> =
-        crate::compute_guard::run_in_bounded_pool(io_threads, hw.background_io_priority, || {
+        maint_sessions::pool::run_in_bounded_pool(io_threads, hw.background_io_priority, || {
             to_hash
                 .into_par_iter()
                 .filter_map(|job| {
@@ -979,7 +980,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     // Files `<= TRIPLE_EDGE_LIMIT` (`12 KiB`) were completely read and hashed in Stage 2, skipping redundant open/read.
     type FullGroupVal = (PathBuf, u64, u64);
     let full_keyed: Vec<((u64, [u8; 32]), FullGroupVal)> =
-        crate::compute_guard::run_in_bounded_pool(io_threads, hw.background_io_priority, || {
+        maint_sessions::pool::run_in_bounded_pool(io_threads, hw.background_io_priority, || {
             partial_candidates
                 .into_par_iter()
                 .filter_map(|c| {
@@ -1061,7 +1062,9 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                 for (dup_p, _, dup_wft) in &unshared_dups {
                     let validated = GuardedTarget::new((canonical_p.as_path(), dup_p.as_path()))
                         .validate_with(|(s, d)| {
-                            if policy.is_protected_path(s) || policy.is_protected_path(d) {
+                            if protected_trie.contains_or_is_descendant(s)
+                                || protected_trie.contains_or_is_descendant(d)
+                            {
                                 return Err("protected_path");
                             }
                             if is_file_locked(s) || is_file_locked(d) {

@@ -12,23 +12,21 @@ pub(crate) enum CliOutputFormat {
     Human,
 }
 
+pub(crate) fn effective_output_format(
+    format: Option<CliOutputFormat>,
+    agent_summary: bool,
+) -> Option<CliOutputFormat> {
+    format.or_else(|| agent_summary.then_some(CliOutputFormat::Jsonl))
+}
+
 pub(crate) fn render_value<T: Serialize + ?Sized>(
     val: &T,
     format: Option<CliOutputFormat>,
-    compact_legacy: bool,
 ) -> anyhow::Result<String> {
     match format {
         Some(CliOutputFormat::Jsonl) => Ok(serde_json::to_string(val)?),
-        Some(CliOutputFormat::Json) => Ok(serde_json::to_string_pretty(val)?),
-        Some(CliOutputFormat::Md | CliOutputFormat::Human) => {
+        Some(CliOutputFormat::Json | CliOutputFormat::Md | CliOutputFormat::Human) | None => {
             Ok(serde_json::to_string_pretty(val)?)
-        }
-        None => {
-            if compact_legacy {
-                Ok(serde_json::to_string(val)?)
-            } else {
-                Ok(serde_json::to_string_pretty(val)?)
-            }
         }
     }
 }
@@ -36,9 +34,8 @@ pub(crate) fn render_value<T: Serialize + ?Sized>(
 pub(crate) fn print_value<T: Serialize + ?Sized>(
     val: &T,
     format: Option<CliOutputFormat>,
-    compact_legacy: bool,
 ) -> anyhow::Result<()> {
-    println!("{}", render_value(val, format, compact_legacy)?);
+    println!("{}", render_value(val, format)?);
     Ok(())
 }
 
@@ -47,7 +44,7 @@ pub(crate) fn print_value<T: Serialize + ?Sized>(
 pub(crate) fn args_want_json(args: &[String]) -> bool {
     let mut it = args.iter().peekable();
     while let Some(arg) = it.next() {
-        if arg == "--agent-summary" || arg == "--json-only" {
+        if arg == "--agent-summary" {
             return true;
         }
         if arg == "--format" {

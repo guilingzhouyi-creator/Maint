@@ -96,11 +96,55 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         .map(PathBuf::from)
         .unwrap_or_else(|| policy_arc.resolved_output_dir());
     let outp = maint_core::OutPaths::new(&out_dir);
-    let policy = if outp.third_party_extensions().is_file() {
-        let mut merged = (*policy_arc).clone();
-        let ext_doc = maint_core::load_third_party_extensions(&out_dir);
-        let _ = maint_core::merge_user_extensions_into_policy(&mut merged, &ext_doc);
-        std::sync::Arc::new(merged)
+    let ext_path = outp.third_party_extensions();
+    let policy = if let Ok(meta) = fs::metadata(&ext_path) {
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        let f_len = meta.len();
+        struct MergedPolicyCache {
+            base_ptr: usize,
+            ext_path: PathBuf,
+            mtime_ns: u128,
+            len: u64,
+            merged: std::sync::Arc<maint_core::config::Policy>,
+        }
+        static MERGED_POLICY_CACHE: std::sync::OnceLock<
+            std::sync::Mutex<Option<MergedPolicyCache>>,
+        > = std::sync::OnceLock::new();
+        let base_ptr = std::sync::Arc::as_ptr(&policy_arc) as usize;
+        let cache = MERGED_POLICY_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        let cached_hit = cache.lock().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|c| {
+                    c.base_ptr == base_ptr
+                        && c.ext_path == ext_path
+                        && c.mtime_ns == mtime_ns
+                        && c.len == f_len
+                })
+                .map(|hit| hit.merged.clone())
+        });
+        if let Some(hit) = cached_hit {
+            hit
+        } else {
+            let mut merged = (*policy_arc).clone();
+            let ext_doc = maint_core::load_third_party_extensions(&out_dir);
+            let _ = maint_core::merge_user_extensions_into_policy(&mut merged, &ext_doc);
+            let arc = std::sync::Arc::new(merged);
+            if let Ok(mut w) = cache.lock() {
+                *w = Some(MergedPolicyCache {
+                    base_ptr,
+                    ext_path,
+                    mtime_ns,
+                    len: f_len,
+                    merged: arc.clone(),
+                });
+            }
+            arc
+        }
     } else {
         policy_arc
     };
@@ -122,65 +166,86 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
     let dev_drv_path = policy.resolved_dev_drive();
     let dev_drv_prefix = extract_drive_prefix(dev_drv_path.as_deref());
 
-    // Overlap independent volume, WMI DevDrive, VHDX, log-analytics, and inference probes with the 500ms/2000ms PDH sample window.
-    let (hw_res, volumes, m2_info, vhdx_footprints, devdrive_volumes, inf_health, log_an_res) =
-        std::thread::scope(|scope| {
-            let h_vol = scope.spawn(|| {
-                if is_focused_domain {
-                    Vec::new()
-                } else {
-                    query_fixed_volumes()
-                }
-            });
-            let h_vhdx = scope.spawn(|| {
-                if is_focused_domain {
-                    (Vec::new(), None)
-                } else {
-                    discover_host_vhdx_and_largest_wsl(&localapp)
-                }
-            });
-            let h_ddv = scope.spawn(|| {
-                if is_focused_domain {
-                    Vec::new()
-                } else {
-                    maint_win32::wmi_storage::query_volumes_devdrive_info()
-                }
-            });
-            let h_inf = scope.spawn(|| {
-                if is_focused_domain {
-                    None
-                } else {
-                    resolve_inference_base_url(&policy.inference_governance.endpoint)
-                        .and_then(|base| probe_inference_health(&base, 800).ok())
-                }
-            });
-            let h_log = scope.spawn(|| {
-                get_maint_log_analytics(
-                    Some(&out_dir),
-                    opts.main_dir,
-                    &LogFilterOpts {
-                        hours: 24,
-                        include_external: !is_focused_domain,
-                        ..Default::default()
-                    },
-                )
-            });
-            let hw = collect_hardware_telemetry(opts.scope, is_focused_domain, &policy);
-            let (vhdx_footprints, m2_info) = h_vhdx.join().unwrap_or((Vec::new(), None));
-            (
-                hw,
-                h_vol.join().unwrap_or_default(),
-                m2_info,
-                vhdx_footprints,
-                h_ddv.join().unwrap_or_default(),
-                h_inf.join().unwrap_or(None),
-                h_log.join().unwrap_or_else(|_| {
-                    Err(maint_core::error::MaintError::Io(std::io::Error::other(
-                        "get_maint_log_analytics worker thread panicked",
-                    )))
-                }),
+    // Overlap independent volume, WMI DevDrive, VHDX, log-analytics, GC/MC trends, Quick network, and inference probes with the 500ms/2000ms PDH sample window.
+    let (
+        hw_res,
+        volumes,
+        m2_info,
+        vhdx_footprints,
+        devdrive_volumes,
+        inf_health,
+        log_an_res,
+        gc_built,
+        mc_built,
+        quick_net_val,
+    ) = std::thread::scope(|scope| {
+        let h_vol = scope.spawn(|| {
+            if is_focused_domain {
+                Vec::new()
+            } else {
+                query_fixed_volumes()
+            }
+        });
+        let h_vhdx = scope.spawn(|| {
+            if is_focused_domain {
+                (Vec::new(), None)
+            } else {
+                discover_host_vhdx_and_largest_wsl(&localapp)
+            }
+        });
+        let h_ddv = scope.spawn(|| {
+            if is_focused_domain {
+                Vec::new()
+            } else {
+                maint_win32::wmi_storage::query_volumes_devdrive_info()
+            }
+        });
+        let h_inf = scope.spawn(|| {
+            if is_focused_domain {
+                None
+            } else {
+                resolve_inference_base_url(&policy.inference_governance.endpoint)
+                    .and_then(|base| probe_inference_health(&base, 800).ok())
+            }
+        });
+        let h_log = scope.spawn(|| {
+            get_maint_log_analytics(
+                Some(&out_dir),
+                opts.main_dir,
+                &LogFilterOpts {
+                    hours: 24,
+                    include_external: !is_focused_domain,
+                    ..Default::default()
+                },
             )
         });
+        let h_gc = (!is_focused_domain).then(|| {
+            scope.spawn(|| build_maint_gc_trend_report(&out_dir, opts.main_dir, false).ok())
+        });
+        let h_mc = (!is_focused_domain).then(|| {
+            scope.spawn(|| build_maint_mem_cache_report(&out_dir, opts.main_dir, 48, None).ok())
+        });
+        let h_qnet = (opts.scope == AuditScope::Quick)
+            .then(|| scope.spawn(|| build_quick_network_section(&policy, &out_dir)));
+        let hw = collect_hardware_telemetry(opts.scope, is_focused_domain, &policy);
+        let (vhdx_footprints, m2_info) = h_vhdx.join().unwrap_or((Vec::new(), None));
+        (
+            hw,
+            h_vol.join().unwrap_or_default(),
+            m2_info,
+            vhdx_footprints,
+            h_ddv.join().unwrap_or_default(),
+            h_inf.join().unwrap_or(None),
+            h_log.join().unwrap_or_else(|_| {
+                Err(maint_core::error::MaintError::Io(std::io::Error::other(
+                    "get_maint_log_analytics worker thread panicked",
+                )))
+            }),
+            h_gc.and_then(|h| h.join().ok().flatten()),
+            h_mc.and_then(|h| h.join().ok().flatten()),
+            h_qnet.and_then(|h| h.join().ok()),
+        )
+    });
     let hw = hw_res?;
     let log_an = log_an_res?;
     let pt = summarize_process_telemetry(&hw.procs_soa, hw.boot_utc, &policy);
@@ -233,20 +298,10 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         .unwrap_or(0.0);
 
     let cache_db_mb = measure_inference_cache_mb(&policy, dev_drv_path.as_deref());
-    let (gc_built, mc_built) = if is_focused_domain {
-        (None, None)
-    } else {
-        (
-            build_maint_gc_trend_report(&out_dir, opts.main_dir, false).ok(),
-            build_maint_mem_cache_report(&out_dir, opts.main_dir, 48, None).ok(),
-        )
-    };
     let net_val = if matches!(opts.scope, AuditScope::Full | AuditScope::Network) {
         Some(build_network_section(&policy, &hw.procs_soa, &out_dir)?)
-    } else if opts.scope == AuditScope::Quick {
-        Some(build_quick_network_section(&policy, &out_dir))
     } else {
-        None
+        quick_net_val
     };
     let sec_val = (matches!(opts.scope, AuditScope::Full | AuditScope::Security))
         .then(|| build_security_section(&policy, opts.main_dir, &out_dir));

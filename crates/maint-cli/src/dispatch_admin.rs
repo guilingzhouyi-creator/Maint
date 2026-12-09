@@ -28,16 +28,16 @@ use crate::ops_tasks::{
     TaskControlOp,
 };
 use crate::ops_verify::{run_verify_prod, VerifyProdOpts};
-use crate::protocol::{print_value, CliOutputFormat};
+use crate::protocol::{effective_output_format, print_value, CliOutputFormat};
 use crate::uac_worker::{self, GitCommitSpec, UacPlan};
 use maint_analytics::audit::verify_docs_contract;
-use maint_analytics::usage_ledger::{
-    build_token_analytics, ingest_magpie_csv, open_ledger, pull_magpie_usage_incremental,
-    usage_ledger_db_path, IngestStats,
-};
 use maint_core::config::{expand_env_vars, Policy};
 use maint_core::discovery::MaintHomeResolution;
 use maint_core::sync::write_atomic_utf8;
+use maint_sessions::usage_ledger::{
+    build_token_analytics, ingest_magpie_csv, open_ledger, pull_magpie_usage_incremental,
+    usage_ledger_db_path, IngestStats,
+};
 #[cfg(feature = "testing")]
 use maint_win32::doh::doh_guard_decision;
 use maint_win32::doh::{
@@ -56,7 +56,6 @@ pub(crate) struct AdminDispatchCtx<'a> {
     pub out_dir: PathBuf,
     pub out_dir_override: Option<PathBuf>,
     pub home_res: &'a MaintHomeResolution,
-    pub policy_opt: Option<Box<Policy>>,
     pub g_fmt: Option<CliOutputFormat>,
     pub g_agent: bool,
     pub g_dry: bool,
@@ -84,15 +83,19 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
         out_dir,
         out_dir_override,
         home_res,
-        policy_opt,
         g_fmt,
         g_agent,
         g_dry,
         g_approve,
         g_quiet,
     } = ctx;
+    let out_fmt = effective_output_format(g_fmt, g_agent);
     #[cfg(not(feature = "testing"))]
     let _ = home_res;
+    let policy_opt = maint_core::pool::global_policy_pool()
+        .snapshot_for(main_dir)
+        .ok()
+        .map(|s| s.policy);
 
     match cmd {
         Cmd::SyncDevmem {
@@ -100,7 +103,6 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             all_repos,
             wake_gpu,
             max_insert,
-            json_only,
         } => {
             let policy = maint_core::global_policy_pool()
                 .snapshot_for(main_dir)?
@@ -119,12 +121,11 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     print_value(
                         &serde_json::from_str::<Value>(&res.stdout)
                             .unwrap_or_else(|_| json!({"ok":true,"status":res.status})),
-                        g_fmt,
-                        true,
+                        Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)),
                     )?;
-                } else if json_only {
+                } else if matches!(g_fmt, Some(CliOutputFormat::Json | CliOutputFormat::Jsonl)) {
                     if let Some(ref rep) = res.report {
-                        println!("{}", serde_json::to_string_pretty(rep)?);
+                        print_value(rep, g_fmt)?;
                     } else if !res.stdout.trim().is_empty() {
                         println!("{}", res.stdout.trim());
                     }
@@ -140,9 +141,12 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
         Cmd::NetVerify { setup_dir } => {
             let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
             let rep = verify_ports_contract(&sdir)?;
-            print_value(&rep, g_fmt, g_agent)?;
+            print_value(&rep, out_fmt)?;
             Ok(if rep.failed_count == 0 { 0 } else { 10 })
         }
+        Cmd::NetStacks { action } => crate::ops_net_stacks::cmd_net_stacks(
+            action, main_dir, &out_dir, g_dry, g_approve, g_fmt, g_agent, g_quiet,
+        ),
         Cmd::TzProbe { deep, setup_dir } => {
             let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
             let net_cfg = policy_opt
@@ -178,15 +182,14 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     "toolchainTzProbe": probe,
                     "baselineActive": baseline.as_ref().is_some_and(|b| b.override_active),
                 }),
-                g_fmt,
-                g_agent,
+                out_fmt,
             )?;
             Ok(if conflict { 10 } else { 0 })
         }
         Cmd::DocsVerify { setup_dir } => {
             let sdir = resolve_setup_dir(setup_dir, policy_opt.as_deref());
             let rep = verify_docs_contract(&sdir, Some(main_dir))?;
-            print_value(&rep, g_fmt, g_agent)?;
+            print_value(&rep, out_fmt)?;
             Ok(if rep.failed_count == 0 { 0 } else { 10 })
         }
         Cmd::Doh { action } => match action {
@@ -198,7 +201,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     .map(|p| p.network_profile.clone())
                     .unwrap_or_default();
                 let r = ensure_doh_tick_with(&sdir, &arch, &net_cfg, true, false)?;
-                print_value(&r, g_fmt, g_agent)?;
+                print_value(&r, out_fmt)?;
                 Ok(0)
             }
             DohCmd::Ensure { setup_dir } => {
@@ -210,7 +213,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     .unwrap_or_default();
                 let r = ensure_doh_tick_with(&sdir, &arch, &net_cfg, g_quiet, true)?;
                 if !g_quiet {
-                    print_value(&r, g_fmt, g_agent)?;
+                    print_value(&r, out_fmt)?;
                 }
                 Ok(0)
             }
@@ -294,8 +297,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 if !g_quiet {
                     print_value(
                         &json!({"nudged":signaled,"admin":admin,"fallbackApplied":fallback_ran}),
-                        g_fmt,
-                        true,
+                        Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)),
                     )?;
                 }
                 Ok(0)
@@ -316,7 +318,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     "supervisorAlive": NamedMutex::is_existing(sup_mutex),
                     "dnsHealth": st,
                 });
-                print_value(&out, g_fmt, g_agent)?;
+                print_value(&out, out_fmt)?;
                 Ok(0)
             }
             #[cfg(feature = "testing")]
@@ -338,7 +340,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 .map(|p| p.network_profile.clone())
                 .unwrap_or_default();
             let msgs = apply_proxy_hardening_with(&net_cfg)?;
-            print_value(&msgs, g_fmt, g_agent)?;
+            print_value(&msgs, out_fmt)?;
             Ok(0)
         }
         Cmd::TokenLedger { csv, full_sync } => {
@@ -365,12 +367,12 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 ingest_st = ingest_magpie_csv(&con, &csv_str)?;
             }
             let built = build_token_analytics(&con, &out_dir, ingest_st, None)?;
-            print_value(&built.report, g_fmt, g_agent)?;
+            print_value(&built.report, out_fmt)?;
             Ok(0)
         }
         Cmd::UacWorker { plan } => {
             let done = uac_worker::run_uac_worker(&plan)?;
-            print_value(&done, Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)), true)?;
+            print_value(&done, Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)))?;
             Ok(if done.ok { 0 } else { 1 })
         }
         Cmd::UacBatch {
@@ -395,11 +397,11 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             if let Some(plan_path) = plan {
                 if g_dry {
                     let val: Value = maint_core::sync::read_json_no_bom(&plan_path)?;
-                    print_value(&val, g_fmt, g_agent)?;
+                    print_value(&val, out_fmt)?;
                     return Ok(0);
                 }
                 let done = uac_worker::launch_uac_batch(&plan_path, timeout_sec)?;
-                print_value(&done, g_fmt, g_agent)?;
+                print_value(&done, out_fmt)?;
                 Ok(if done.ok { 0 } else { 1 })
             } else {
                 let stamp = maint_core::utc_compact_iso_stamp();
@@ -433,7 +435,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     ..Default::default()
                 };
                 if g_dry {
-                    print_value(&built, g_fmt, g_agent)?;
+                    print_value(&built, out_fmt)?;
                     return Ok(0);
                 }
                 let tmp_plan = std::env::temp_dir().join(format!("maint_uac_plan_{stamp}.json"));
@@ -445,7 +447,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 let _ = fs::remove_file(&tmp_plan);
                 let _ = fs::remove_file(tmp_plan.with_extension("done"));
                 let done = res?;
-                print_value(&done, g_fmt, g_agent)?;
+                print_value(&done, out_fmt)?;
                 Ok(if done.ok { 0 } else { 1 })
             }
         }
@@ -460,7 +462,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 expect_network_proxy,
             })?;
             if g_fmt.is_some() || g_agent {
-                print_value(&rep, g_fmt, g_agent)?;
+                print_value(&rep, out_fmt)?;
             } else if rep.ok {
                 println!(
                     "PROD_VERIFY_PASS home={} asserts={} logsBytes={}",
@@ -522,7 +524,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 dry_run: g_dry,
             })?;
             if g_fmt.is_some() || g_agent || rep.dry_run {
-                print_value(&rep, g_fmt, g_agent)?;
+                print_value(&rep, out_fmt)?;
             } else if let Some(ref v) = rep.verify {
                 if v.ok {
                     println!(
@@ -597,7 +599,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 dry_run: g_dry,
             })?;
             if g_fmt.is_some() || g_agent {
-                print_value(&rep, g_fmt, g_agent)?;
+                print_value(&rep, out_fmt)?;
             } else if rep.dry_run {
                 println!(
                     "RELEASE_DRY_RUN prev={} next={} zip={}",
@@ -642,7 +644,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 out_md,
             })?;
             if g_fmt.is_some() || g_agent {
-                print_value(&rep, g_fmt, g_agent)?;
+                print_value(&rep, out_fmt)?;
             } else {
                 println!("{}", format_bench_table(&rep));
             }
@@ -748,7 +750,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     run_task_control(main_dir, &pol, &target, TaskControlOp::Disable, g_dry)?
                 }
             };
-            print_value(&rep, g_fmt, g_agent)?;
+            print_value(&rep, out_fmt)?;
             Ok(if rep.ok { 0 } else { 1 })
         }
         Cmd::Config { action } => {
@@ -782,11 +784,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                         .and_then(Value::as_bool)
                         .unwrap_or(false)
                     {
-                        let _ = NamedEvent::signal_existing(
-                            pol.hot_reload.resolved_user_reload_event(),
-                        );
-                        let _ =
-                            NamedEvent::signal_existing(pol.hot_reload.resolved_sys_reload_event());
+                        let _ = maint_win32::daemon_rt::signal_daemons_reload(&pol);
                     }
                     rep
                 }
@@ -798,11 +796,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                         .and_then(Value::as_bool)
                         .unwrap_or(false)
                     {
-                        let _ = NamedEvent::signal_existing(
-                            pol.hot_reload.resolved_user_reload_event(),
-                        );
-                        let _ =
-                            NamedEvent::signal_existing(pol.hot_reload.resolved_sys_reload_event());
+                        let _ = maint_win32::daemon_rt::signal_daemons_reload(&pol);
                     }
                     rep
                 }
@@ -814,16 +808,12 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                         .and_then(Value::as_bool)
                         .unwrap_or(false)
                     {
-                        let _ = NamedEvent::signal_existing(
-                            pol.hot_reload.resolved_user_reload_event(),
-                        );
-                        let _ =
-                            NamedEvent::signal_existing(pol.hot_reload.resolved_sys_reload_event());
+                        let _ = maint_win32::daemon_rt::signal_daemons_reload(&pol);
                     }
                     rep
                 }
             };
-            print_value(&out, g_fmt, g_agent)?;
+            print_value(&out, out_fmt)?;
             Ok(0)
         }
         Cmd::Dedup {
@@ -883,7 +873,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     max_groups_reported: 50,
                 },
             )?;
-            print_value(&rep, g_fmt, g_agent)?;
+            print_value(&rep, out_fmt)?;
             Ok(0)
         }
         #[cfg(feature = "dev-ops")]
@@ -891,7 +881,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             ChangelogCmd::LintCommit { file } => {
                 let val = run_changelog_lint_commit(&file)?;
                 if !g_quiet {
-                    print_value(&val, g_fmt, g_agent)?;
+                    print_value(&val, out_fmt)?;
                 }
                 Ok(0)
             }
@@ -901,21 +891,21 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 if matches!(g_fmt, Some(CliOutputFormat::Md)) {
                     println!("{}", rep.rendered_notes);
                 } else {
-                    print_value(&rep, g_fmt, g_agent)?;
+                    print_value(&rep, out_fmt)?;
                 }
                 Ok(0)
             }
             ChangelogCmd::Sync { since } => {
                 let root = resolve_repo_root()?;
                 let rep = run_changelog_sync(&root, since.as_deref(), g_dry, g_approve)?;
-                print_value(&rep, g_fmt, g_agent)?;
+                print_value(&rep, out_fmt)?;
                 Ok(0)
             }
             ChangelogCmd::Lint { strict_version } => {
                 let root = resolve_repo_root()?;
                 let rep = run_changelog_lint(&root, strict_version)?;
                 if !g_quiet {
-                    print_value(&rep, g_fmt, g_agent)?;
+                    print_value(&rep, out_fmt)?;
                 }
                 Ok(if rep.ok { 0 } else { 30 })
             }
@@ -925,7 +915,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 if matches!(g_fmt, Some(CliOutputFormat::Md)) {
                     println!("{}", rep.notes);
                 } else {
-                    print_value(&rep, g_fmt, g_agent)?;
+                    print_value(&rep, out_fmt)?;
                 }
                 Ok(0)
             }
@@ -947,7 +937,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 if matches!(g_fmt, Some(CliOutputFormat::Md | CliOutputFormat::Human)) {
                     println!("{}", rep.markdown);
                 } else {
-                    print_value(&rep, g_fmt, g_agent)?;
+                    print_value(&rep, out_fmt)?;
                 }
                 Ok(0)
             }
@@ -956,12 +946,12 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
         Cmd::Git { action } => match action {
             GitCmd::InstallHooks => {
                 let rep = run_git_install_hooks(g_dry, g_approve)?;
-                print_value(&rep, g_fmt, g_agent)?;
+                print_value(&rep, out_fmt)?;
                 Ok(if rep.ok { 0 } else { 1 })
             }
             GitCmd::Preflight { full } => {
                 let rep = run_git_preflight(main_dir, full)?;
-                print_value(&rep, g_fmt, g_agent)?;
+                print_value(&rep, out_fmt)?;
                 Ok(if rep.ok { 0 } else { 1 })
             }
             GitCmd::Push {
@@ -983,14 +973,14 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     approve: g_approve,
                     main_dir: main_dir.to_owned(),
                 })?;
-                print_value(&rep, g_fmt, g_agent)?;
+                print_value(&rep, out_fmt)?;
                 Ok(if rep.ok { 0 } else { 1 })
             }
         },
         Cmd::Releases { action } => match action {
             ReleasesCmd::List => {
                 let rep = run_releases_list(main_dir, &out_dir)?;
-                print_value(&rep, g_fmt, g_agent)?;
+                print_value(&rep, out_fmt)?;
                 Ok(0)
             }
             ReleasesCmd::Show { version } => {
@@ -1000,7 +990,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                         println!("{md}");
                     }
                 } else {
-                    print_value(&rep, g_fmt, g_agent)?;
+                    print_value(&rep, out_fmt)?;
                 }
                 Ok(0)
             }
@@ -1016,7 +1006,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 "mainDir": main_dir.display().to_string(),
                 "outDir": out_dir.display().to_string(),
             });
-            print_value(&val, Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)), true)?;
+            print_value(&val, Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)))?;
             Ok(0)
         }
         Cmd::Manual { kind } => match kind {
@@ -1036,21 +1026,21 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     g_approve && !g_dry,
                 )?;
                 if !g_quiet {
-                    print_value(&val, g_fmt, g_agent)?;
+                    print_value(&val, out_fmt)?;
                 }
                 Ok(0)
             }
             ManualCmd::Snapshot => {
                 let val = run_manual_snapshot(main_dir, &out_dir, g_approve && !g_dry)?;
                 if !g_quiet {
-                    print_value(&val, g_fmt, g_agent)?;
+                    print_value(&val, out_fmt)?;
                 }
                 Ok(0)
             }
             ManualCmd::Archive { keep_latest } => {
                 let val = run_manual_archive(main_dir, &out_dir, keep_latest, g_approve && !g_dry)?;
                 if !g_quiet {
-                    print_value(&val, g_fmt, g_agent)?;
+                    print_value(&val, out_fmt)?;
                 }
                 Ok(0)
             }
@@ -1060,7 +1050,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             let fail_closed = matches!(action, CompatCmd::Gate);
             let (code, rep) = run_compat_audit(fail_closed)?;
             if !g_quiet {
-                print_value(&rep, g_fmt, g_agent)?;
+                print_value(&rep, out_fmt)?;
             }
             Ok(code)
         }

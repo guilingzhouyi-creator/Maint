@@ -452,13 +452,18 @@ fn decode_spi_names_compact(
     (CompactName::default(), CompactName::default())
 }
 
+static NT_PROC_HIGH_WATER_U64S: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(131_072);
+
 fn for_each_nt_process_record(
     mut on_rec: impl FnMut(u32, u32, CompactName, CompactName, &SYSTEM_PROCESS_INFORMATION, u64, f64),
 ) {
     let mut u64_buf = maint_core::global_aligned_u64_pool().acquire();
-    const INIT_U64S: usize = 65_536;
-    if u64_buf.len() < INIT_U64S {
-        u64_buf.resize(INIT_U64S, 0);
+    let init_u64s = NT_PROC_HIGH_WATER_U64S
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .clamp(65_536, 262_144);
+    if u64_buf.len() < init_u64s {
+        u64_buf.resize(init_u64s, 0);
     }
     let mut ret_len = 0u32;
     loop {
@@ -479,6 +484,8 @@ fn for_each_nt_process_record(
             && (ret_len as usize) > cap_bytes
         {
             let need_u64 = ((ret_len as usize) + 65_536).div_ceil(std::mem::size_of::<u64>());
+            NT_PROC_HIGH_WATER_U64S
+                .store(need_u64.min(262_144), std::sync::atomic::Ordering::Relaxed);
             u64_buf.resize(need_u64, 0);
             continue;
         }

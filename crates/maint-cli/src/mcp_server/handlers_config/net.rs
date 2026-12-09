@@ -15,6 +15,9 @@ struct NetConfigArgs {
     process_families: Option<Value>,
     ports_config: Option<Value>,
     dns_doh_config: Option<Value>,
+    network_stack: Option<Value>,
+    stack_id: Option<String>,
+    user_scope: Option<bool>,
 }
 
 pub(crate) fn handle_maint_net_config(
@@ -109,6 +112,70 @@ pub(crate) fn handle_maint_net_config(
             out_dir,
             default_dry_run,
         ),
+        "get_stacks" => {
+            let rep =
+                crate::ops_net_stacks::run_net_stacks_status(main_dir, out_dir, &current_policy)
+                    .map_err(|e| DispatchErr::Protocol(-32000, e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| DispatchErr::Protocol(-32000, e.to_string()))
+        }
+        "sync_stacks" | "rollback_stacks" => {
+            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+            let approve = parsed.approve.unwrap_or(false);
+            let rollback = action == "rollback_stacks";
+            let rep = crate::ops_net_stacks::run_net_stacks_sync(
+                main_dir,
+                out_dir,
+                &current_policy,
+                dry_run,
+                approve,
+                rollback,
+            )
+            .map_err(|e| DispatchErr::Protocol(-32000, e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| DispatchErr::Protocol(-32000, e.to_string()))
+        }
+        "register_stack" => {
+            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+            let approve = parsed.approve.unwrap_or(false);
+            let Some(val) = parsed.network_stack else {
+                return Err(DispatchErr::Protocol(
+                    -32602,
+                    "`networkStack` object is required for register_stack".to_owned(),
+                ));
+            };
+            let spec: maint_core::NetworkStackSpec =
+                serde_json::from_value(val).map_err(MaintError::from)?;
+            let rep = crate::ops_net_stacks::upsert_network_stack_spec(
+                main_dir,
+                out_dir,
+                &current_policy,
+                spec,
+                parsed.user_scope.unwrap_or(false),
+                dry_run || !approve,
+            )
+            .map_err(|e| DispatchErr::Protocol(-32000, e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| DispatchErr::Protocol(-32000, e.to_string()))
+        }
+        "remove_stack" => {
+            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+            let approve = parsed.approve.unwrap_or(false);
+            let sid = parsed.stack_id.as_deref().unwrap_or("").trim();
+            if sid.is_empty() {
+                return Err(DispatchErr::Protocol(
+                    -32602,
+                    "`stackId` is required for remove_stack".to_owned(),
+                ));
+            }
+            let rep = crate::ops_net_stacks::remove_network_stack_spec(
+                main_dir,
+                out_dir,
+                &current_policy,
+                sid,
+                parsed.user_scope.unwrap_or(false),
+                dry_run || !approve,
+            )
+            .map_err(|e| DispatchErr::Protocol(-32000, e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| DispatchErr::Protocol(-32000, e.to_string()))
+        }
         _ => Err(DispatchErr::Protocol(
             -32602,
             format!("unknown maint_net_config action `{action}`"),

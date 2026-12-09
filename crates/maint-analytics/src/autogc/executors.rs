@@ -316,7 +316,8 @@ pub(crate) fn compact_paths_lzx_detailed(
         *stats.by_source.entry(src.clone()).or_insert(0) += 1;
     }
     #[cfg(feature = "sqlite-sessions")]
-    let skip_db = out_dir.and_then(|od| crate::sessions_catalog::open_sessions_catalog(od).ok());
+    let skip_db =
+        out_dir.and_then(|od| maint_sessions::sessions_catalog::open_sessions_catalog(od).ok());
     #[cfg(feature = "sqlite-sessions")]
     let skip_known: Vec<bool> = paths
         .iter()
@@ -338,7 +339,7 @@ pub(crate) fn compact_paths_lzx_detailed(
                 .and_then(|d| i64::try_from(d.as_nanos()).ok())
                 .unwrap_or(0);
             let sz = i64::try_from(meta.len()).unwrap_or(0);
-            mt_ns > 0 && crate::sessions_catalog::is_wof_skip_cached(con, p, mt_ns, sz)
+            mt_ns > 0 && maint_sessions::sessions_catalog::is_wof_skip_cached(con, p, mt_ns, sz)
         })
         .collect();
     #[cfg(not(feature = "sqlite-sessions"))]
@@ -358,9 +359,9 @@ pub(crate) fn compact_paths_lzx_detailed(
     }
     let wof_mode = policy.autogc.resolved_wof_algorithm();
     let entropy_th = policy.autogc.resolved_wof_entropy_threshold();
-    let (max_threads, bg_prio) = crate::compute_guard::active_guard_pool_hints();
+    let (max_threads, bg_prio) = maint_sessions::pool::active_guard_pool_hints();
     let per_path: Vec<PerPathOut> =
-        crate::compute_guard::run_in_bounded_pool(max_threads, bg_prio, || {
+        maint_sessions::pool::run_in_bounded_pool(max_threads, bg_prio, || {
             paths
                 .par_iter()
                 .enumerate()
@@ -532,7 +533,7 @@ pub(crate) fn compact_paths_lzx_detailed(
         }
         #[cfg(feature = "sqlite-sessions")]
         if let (Some(ref con), Some((sp, mt_ns, sz, rsn))) = (&skip_db, r.record_skip) {
-            crate::sessions_catalog::record_wof_skip(con, Path::new(&sp), mt_ns, sz, rsn);
+            maint_sessions::sessions_catalog::record_wof_skip(con, Path::new(&sp), mt_ns, sz, rsn);
         }
     }
     stats.saved_bytes = stats.bytes_before.saturating_sub(stats.bytes_after);
@@ -585,17 +586,14 @@ pub(super) struct AutoGcExecCtx<'a> {
 #[cfg(feature = "sqlite-sessions")]
 pub(crate) fn session_reclaim_category_for(rule_id: &str, action_kind: &str) -> String {
     match rule_id {
-        "agy.logs_chunks" | "session.logs_chunks" => "GeminiLogsChunks".to_owned(),
-        "agy.transcript_full" | "session.transcript_full" => "GeminiTranscriptFull".to_owned(),
-        "agy.sysgen_shards" | "session.sysgen_shards" => "GeminiSysGenShards".to_owned(),
-        "agy.scratch" | "session.scratch_targets" => "GeminiScratch".to_owned(),
-        "agy.old_bin" | "session.old_bin" => "GeminiOldBin".to_owned(),
-        "agy.brain_media" | "session.brain_media" => "GeminiBrainMedia".to_owned(),
-        "zcode.rollout_old" | "session.rollout_logs" | "session.electron_cache" => {
-            "ZCodeCacheAndRollout".to_owned()
-        }
-        "magpie.request_archive_prune"
-        | maint_core::config::catalog::RULE_GATEWAY_REQUEST_ARCHIVE_PRUNE => {
+        "session.logs_chunks" => "GeminiLogsChunks".to_owned(),
+        "session.transcript_full" => "GeminiTranscriptFull".to_owned(),
+        "session.sysgen_shards" => "GeminiSysGenShards".to_owned(),
+        "session.scratch_targets" => "GeminiScratch".to_owned(),
+        "session.old_bin" => "GeminiOldBin".to_owned(),
+        "session.brain_media" => "GeminiBrainMedia".to_owned(),
+        "session.rollout_logs" | "session.electron_cache" => "ZCodeCacheAndRollout".to_owned(),
+        maint_core::config::catalog::RULE_GATEWAY_REQUEST_ARCHIVE_PRUNE => {
             "MagpieArchivePrune".to_owned()
         }
         maint_core::config::catalog::RULE_SESSION_SUBAGENT_ARTIFACTS => {
@@ -603,9 +601,7 @@ pub(crate) fn session_reclaim_category_for(rule_id: &str, action_kind: &str) -> 
         }
         maint_core::config::catalog::RULE_SESSION_BRAIN_SCRATCH => "GeminiBrainScratch".to_owned(),
         maint_core::config::catalog::RULE_SESSION_ORPHAN_WAL => "OrphanSqliteSidecar".to_owned(),
-        maint_core::config::catalog::RULE_SESSION_SUBAGENT_COLD | "claude.subagent_cold" => {
-            "SubAgentColdSession".to_owned()
-        }
+        maint_core::config::catalog::RULE_SESSION_SUBAGENT_COLD => "SubAgentColdSession".to_owned(),
         _ if action_kind == maint_core::config::catalog::ACTION_KIND_SEAL_COLD_ARCHIVE => {
             "AgentColdSeal".to_owned()
         }
@@ -822,8 +818,8 @@ pub(super) fn execute_candidates_and_lzx(
             }
             AutoGcAction::SqliteVacuum => {
                 #[cfg(feature = "sqlite-sessions")]
-                match crate::sqlite_maint::inspect_and_vacuum_sqlite(
-                    &crate::sqlite_maint::SqliteMaintOpts {
+                match maint_sessions::sqlite_maint::inspect_and_vacuum_sqlite(
+                    &maint_sessions::sqlite_maint::SqliteMaintOpts {
                         db_path: Path::new(&cand.path).to_path_buf(),
                         min_freelist_pct: policy.autogc.resolved_sqlite_vacuum_min_freelist_pct(),
                         min_wal_bytes: policy.autogc.resolved_sqlite_vacuum_min_wal_bytes(),
@@ -975,7 +971,7 @@ pub(super) fn execute_candidates_and_lzx(
             policy.session_governance.resolved_autogc_distill_mode()
         }
     } else {
-        "audit-only"
+        "audit"
     };
     let probe_sw = std::time::Instant::now();
     #[cfg(feature = "sqlite-sessions")]

@@ -43,7 +43,7 @@ pub struct ProxyCapability {
     pub configured: bool,
     pub ports_json_present: bool,
     pub bridge_exe_present: bool,
-    pub clash_detected: bool,
+    pub proxy_detected: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

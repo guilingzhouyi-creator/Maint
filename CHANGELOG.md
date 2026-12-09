@@ -7,6 +7,31 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-09
+
+### Added
+- **Declarative Third-Party Network Stacks, Process Aliases & High-IL `.pbprofile` Hot-Reload (`maint-core`, `maint-win32`, `maint-cli`, `maintd-user`, `maintd-sys`)**:
+  - Added config-driven `network_stacks` registry (`network-stacks.json`, `network-stacks.local.json`, and user-scope entries in `third-party-extensions.json`), `.pbprofile` rule compiler with collision analysis and `.base`/`.lkg` rollback snapshots, CLI `maint net-stacks <status|register|remove|sync|env>`, and MCP `maint_net_config` stack actions (`get_stacks`, `sync_stacks`, `rollback_stacks`, `register_stack`, `remove_stack`).
+  - Added SHA-256-verified executable alias isolation (`ensure_process_aliases` via NTFS hardlinks with atomic cross-volume copy fallback), `CompanionSupervisorSpec.network_stack_id` with injected `CompanionSpawnEnv` (`exec_companion_command_with_env`), and High-IL `maintd-sys` `.pbprofile` SHA-256 reload detection (`last_profile_sha256` / `[PROFILE_RELOAD]`) while keeping user-writable `third-party-extensions.json` unreadable to High-IL supervisors.
+
+### Changed
+- **BREAKING CLEAN-CONTRACT RELEASE: Complete Retirement of Legacy Compatibility Shims & Hardened `CompatGate` (`maint-core`, `maint-analytics`, `maint-cli`, `maintd-user`, `maintd-sys`, `.mcp.json`)**:
+  - Merged `DevMemorySyncCfg` into `MemoryBridgeCfg` (`memory_bridge` with explicit adapter `kind`), removed legacy `dev_memory_sync` policy schema fallback and `REL_MEMORY_BRIDGE` path shims, unified `"audit-only"` to `"audit"`, retired `--main-dir`, `--json-only`, and `compact_legacy` CLI/MCP flags, renamed `ProxyCapability.clash_detected` / `DEFAULT_USER_CLASH_WARMUP_SEC` / `clash_*` daemon fields to vendor-neutral `proxy_*` identifiers, standardized `.mcp.json` server name to `"maint"`, and consolidated `agent_catalog.default.json` rule IDs to canonical `session.*` and `gateway.request_archive_prune` schemes.
+  - Removed the `pub use maint_sessions::*` wildcard facade from `maint-analytics/src/lib.rs` and `compute_guard.rs` so `maint-cli` and `maint-analytics` depend explicitly on `maint-sessions`, while preserving `// INTEROP_EXTERNAL:` annotations solely for external AI session / GeoIP / gateway parsers.
+  - Upgraded `maint-core::compat` (`CURRENT_COMPAT_BUDGET.milestone = "v1.0.0-clean-contract"`) with multi-line `#[serde(alias)]` detection (`T1`), Clap alias and unannotated dual-read `T6` scanners, and root `.mcp.json*` verification (`maint-dev compat gate`).
+- **Unified Mutex-Protected Logging, Reload Helpers & `maintd-sys` Modularization (`maint-core`, `maint-win32`, `maint-cli`, `maintd-sys`)**:
+  - Added `append_rotating_component_lines_locked` in `maint-core::logging` and routed `append_user_log_cfg`, `append_svc_log`, and `append_rotating_component_lines` through mutex-protected rotation guards; centralized `signal_daemons_reload` into `maint_win32::daemon_rt`, added `IPC_MUTEX_DISTILL` mutex synchronization on MCP `maint_maintain(distill)`, and decomposed `maintd-sys` into modular `cli`, `state`, `rescue`, and `main` files.
+
+### Performance
+- **Hot-Path Syscall, Allocation & I/O Reductions Across All Crates (`maint-core`, `maint-win32`, `maint-sessions`, `maint-analytics`, `maint-cli`)**:
+  - `maint-core` & `maint-win32`: Single-handle `RollingStore::write_capped`/`append_raw_line_capped` atomic byte I/O, streaming `for_each_any_log_line`, `[u8; 256]` stack hashing + `redact_text_cow` in `redaction`, lock-free `VOLUME_SERIAL_CACHE` and suffix-length `WalkWorkItem` in `nt_walk`, Task Scheduler COM `\Microsoft\*` pruning (`query_user_and_custom_tasks`), single-pass `TCP_TABLE_OWNER_PID_LISTENER`, and adaptive `NT_PROC_HIGH_WATER_U64S` buffer reuse.
+  - `maint-analytics` & `maint-sessions`: Custom zero-alloc `FlexOptF64Visitor`, `Cow<'static, str>` trend regimes + cutoff pre-filtering (`read_trend_pts_windowed`), hoisted `PathPrefixTrie` compilation across `dedup`/`clean`/`probe_engine`/`plan_engine`/`collectors`, `FILETIME` integer comparisons in `collect_sccache_lru_candidates`, mtime-cached third-party extension policy merging + PDH-overlapped quick audit scopes, and SQLite `prepare_cached` statement reuse in `usage_ledger`.
+- **Binary Size, Feature Isolation, Cold-Start & Zero-Polling Idle Power (`Cargo.toml`, `maint-analytics`, `maint-cli`, `maintd-user`, `maintd-sys`)**:
+  - Gated `blake3`/`dedup` and `flate2` cleanly so `maintd-user.exe` (`default-features = false`) excludes deduplication hashing, removed unused `chrono` / `flate2` crate dependencies from `maintd-sys` and `maint-analytics`, deferred `sweep_stale_sync_artifacts` and `Policy` cloning off cold CLI/MCP inspection paths, cached `load_session_lifecycle_state` & SSE heartbeat Condvar timeouts (`push_bus`), throttled periodic `aux_configs_sig` stats to `30s` outside explicit reload events, and lengthened inactive daemon idle sleep to `>= 60s`.
+
+### Fixed
+- Resolved MCP `maint_reports` `"subagents"` allowlist omission (`handlers_ops.rs`) and `logs/retention.rs` archived line-cap accounting.
+
 ## [0.30.0] - 2026-12-09
 
 ### Added

@@ -36,11 +36,13 @@ pub fn parse_geoip_json(body: &[u8]) -> Option<ExitInfo> {
     if v.get("success").and_then(Value::as_bool) == Some(false) {
         return None;
     }
+    // INTEROP_EXTERNAL: external GeoIP providers use `query` (ip-api) or `ip` (ipwho.is/ipapi.co).
     let ip = v
         .get("query")
         .or_else(|| v.get("ip"))
         .and_then(Value::as_str)?
         .trim();
+    // INTEROP_EXTERNAL: GeoIP `timezone` may be a string or `{"id": "..."}`.
     let iana = v
         .get("timezone")
         .and_then(|tz| tz.as_str().or_else(|| tz.get("id").and_then(Value::as_str)))?
@@ -48,6 +50,7 @@ pub fn parse_geoip_json(body: &[u8]) -> Option<ExitInfo> {
     if ip.is_empty() || iana.is_empty() {
         return None;
     }
+    // INTEROP_EXTERNAL: GeoIP country code differs across ip-api/ipwho.is/ipapi.co.
     let country_code = v
         .get("countryCode")
         .or_else(|| v.get("country_code"))

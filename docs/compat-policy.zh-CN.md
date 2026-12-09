@@ -1,61 +1,51 @@
-# 兼容性生命周期与最大阈值清理门禁规范（`Maint`）
+# 兼容性生命周期与纯净契约门禁规范（`Maint`）
 
-[English](compat-policy.md) · [简体中文](compat-policy.zh-CN.md) · [文档中心](README.zh-CN.md) · [参与贡献](../CONTRIBUTING.zh-CN.md)
-
-> 最后验证：2026-12-08（`v0.28.0`）
-
-兼容层天然呈“只增不减”的熵增趋势：旧路径、SQLite 双读壳与 `#[serde(alias)]` 一旦堆积，就会拖慢演进。
-**Maint** 通过 `crates/maint-core/src/compat.rs` 与 `maint-dev compat gate` 实施 **可计量、带 TTL、单调收紧** 的清理门禁。
+> [English](compat-policy.md) · [简体中文](compat-policy.zh-CN.md) · [文档中心](README.zh-CN.md) · [参与贡献](../CONTRIBUTING.zh-CN.md)
+>
+> 最后验证：2026-12-09（`v1.0.0`）
+>
+> 历史别名与双读兼容壳会随着版本迭代持续制造架构熵增。**`Maint`** 通过 `crates/maint-core/src/compat.rs`、`maint-dev compat gate`、`ssot_drift`、`.githooks` 与 CI 强制实施只降不升的 **`v1.0.0-clean-contract`** 清理门禁。
 
 ---
 
 ## 1. 核心工程准则
 
-1. **禁止未登记的野生兼容层**：
-   任何代码变更均不得在 `COMPAT_REGISTRY` 之外私自引入 `#[serde(alias = ...)]`、运行期静默双路径降级、退场品牌字符（`PC-Maintenance` / `PCMaint`）或盘符/代理强耦合旧键（`cFreeGb`、`rFreeGb`、`clashOnline`）。
-2. **强制 TTL 生命周期与最小边界**：
-   `COMPAT_REGISTRY` 中的每条受控迁移项都必须明确声明：`introduced_ver`、`max_ttl_minors`、`sunset_ver`、`owner_module`、`target_replacement`、`cleanup_procedure`，并锁定最小 `allowed_files` 白名单与 `max_hits` 命中上限。
-3. **单调棘轮上限（Ratchet · 只降不升）**：
-   `CURRENT_COMPAT_BUDGET` 只允许随旧兼容层退役而向下收紧；严禁通过调高全局预算来规避清理责任。
-4. **Fail-Closed 门禁强制阻断**：
-   满足下列任一条件时，`maint-dev compat gate`、单元测试与推送流程立即返回非零失败码阻断合入与发版：
-   - 在白名单之外出现任意未登记兼容模式或别名；
-   - 任一登记条目超出 `max_hits` 命中上限，或到达 `current_version >= sunset_ver` 仍未清零（`expired_entries > 0`）；
-   - 全局任一维度指标超过 `CURRENT_COMPAT_BUDGET`。
+1. **零野生兼容漂移**：严禁私自新增 `#[serde(alias)]`、Clap CLI 参数别名、无注解 JSON `.or_else()` 双读回退、历史品牌残留或盘符/特定代理耦合键。
+2. **外部互操作显式标注（`// INTEROP_EXTERNAL:`）**：仅针对第三方外部格式（AI 会话解析、暂停旗标时间戳、GeoIP 接口）的兼容解析，必须附带清晰的 `// INTEROP_EXTERNAL:` 注释。
+3. **单调棘轮上限（`CURRENT_COMPAT_BUDGET`）**：契约上限从 `v0.28.0-architecture-pure` 进一步收紧至 `v1.0.0-clean-contract`，一旦归零便永不回放。
+4. **Fail-Closed 自动阻断**：`maint-dev compat gate` 扫描全工作区 Crate、`agent_catalog.default.json` 及根目录 `.mcp.json*`，任一指标超限或条目过期立即阻断合入与发版。
 
 ---
 
-## 2. 四大最大阈值清理门禁（`CURRENT_COMPAT_BUDGET`）
+## 2. `v1.0.0-clean-contract` 全零清理上限（`CURRENT_COMPAT_BUDGET`）
 
-| 阈值维度 | 门禁监控指标 | 干净基线上限 | 超阈值触发动作 |
+| 审计维度 | 门禁检查内容 | 干净上限 | 超限触发动作 |
 | :--- | :--- | :---: | :--- |
-| **T1 · 配置别名** | `crates/` 下非注释 `#[serde(..., alias = ...)]` 行数 | **`0`** | 阻断 `ssot_drift`、`git push` 与 CI |
-| **T2 · 品牌与任务残留** | 迁移器之外的 `PC-Maintenance` / `PCMaint` 引用 | **`0`** | 阻断构建；统一平替为 `Maint` 命名空间 |
-| **T3 · 盘符与代理耦合** | 迁移器之外的 `cFreeGb` / `rFreeGb` / `rDriveBreakdownGb` / `cUsn*` / `clashOnline` | **`0`** | 阻断合入；切换为通用 `systemDrive` / `devDrive` / `volumes` / `proxyOnline` |
-| **T4 · 数据壳与超期条目** | 热路径双读兼容壳或 `current_ver >= sunset_ver` 未清理条目 | **`0`** | 禁止发版；强制执行四步迁删流程 |
+| **`serde_aliases`** | `crates/` 下单行及跨行 `#[serde(..., alias = ...)]` | **`0`** | 阻断 `compat gate`、`git preflight` 与 CI |
+| **`cli_aliases`** | CLI 参数中的 `alias=`、`visible_alias=`、`short_alias=` | **`0`** | 阻断合入；仅保留唯一规范参数 |
+| **`unregistered_brand_refs`** | 非仓库 Slug 位置的遗留 `PC-Maintenance` / `PCMaint` | **`0`** | 阻断构建；统一使用 `Maint` 命名空间 |
+| **`unregistered_drive_proxy_keys`** | `cFreeGb`、`rFreeGb`、`clashOnline`、`clash_detected`、`clash=` | **`0`** | 阻断合入；统一泛化为 `proxy_*` 与卷结构 |
+| **`unregistered_storage_shims`** | `dev_memory_sync`、`REL_MEMORY_BRIDGE`、`--json-only`、`--main-dir`、`audit-only` | **`0`** | 阻断合入；统一使用 `memory_bridge`、`--format`、`--home`、`audit` |
+| **`dual_read_fallbacks`** | 无注解 JSON `.or_else()` 双读降级链（`T6` 门禁） | **`0`** | 除非明确标注 `// INTEROP_EXTERNAL:`，否则阻断 |
+| **`registered_migrator_hits` & `expired_entries`** | 活跃迁移桥接或到期未退役条目 | **`0`** | 禁止发版，强制物理移除 |
 
 ---
 
-## 3. 四步强制迁移与退役清理流转
+## 3. 四步强制迁删流程
 
-一旦兼容条目达到阈值上限或抵达 `sunset_ver`，必须按序完成以下四步迁移与清理流程方可合入或发布：
-
-1. **零运行期兼容壳**：运行期 Crate 严禁保留 JSON/SQLite/进程快照双读降级分支，直接更新结构化契约、`.local.json` 覆盖层与 `Maint` 命名空间。
-2. **新架构全量平替适配**：
-   将全部内核结构体、CLI/MCP 接口契约、计划任务模板、IPC 互斥锁前缀及发行版包名（`maint-v{ver}-win64.zip`）统一切换到 `Maint` 通用契约。
-3. **双端等价性验证**：
-   运行 `ssot_drift`、`cargo test`、`bench --sandbox-only` 与 `docs-verify` 验证跨层一致性。
-4. **物理删除与棘轮收紧**：
-   彻底移除遗留兼容分支与冗余别名，向下收紧 `CURRENT_COMPAT_BUDGET` 上限，并确认 `maint-dev compat gate` 通过（`ok: true`）。
+1. **剥离内部兼容壳**：内部契约不再保留 JSON/SQLite 双读退化，直接更新规范结构体与 `.local.json` 覆盖层。
+2. **统一切换规范命名**：对齐 CLI 标志、根目录 `.mcp.json*` 服务名（`"maint"`）、规则 ID（`session.*` / `gateway.*`）与分包构建档案。
+3. **跨层等价校验**：运行 `ssot_drift`、`cargo test --workspace`、`maint-dev bench --sandbox-only` 与 `maint docs-verify`。
+4. **物理清理与锁死**：删除过时路径，并确认 `maint-dev compat gate --format json` 返回 `ok: true` 且违例数为 `0`。
 
 ---
 
 ## 4. 常用治理命令
 
 ```powershell
-# 查看 COMPAT_REGISTRY 台账及当前各文件实际命中数
-.\target\release-dev\maint-dev.exe compat inventory --format json
+# 查看 COMPAT_REGISTRY 台账及各文件命中情况
+.\target\release\maint-dev.exe compat inventory --format json
 
-# 运行 Fail-Closed 兼容性最大阈值清理门禁检查
-.\target\release-dev\maint-dev.exe compat gate --format json
+# 按 v1.0.0-clean-contract 上限执行全工作区兼容门禁扫描
+.\target\release\maint-dev.exe compat gate --format json
 ```

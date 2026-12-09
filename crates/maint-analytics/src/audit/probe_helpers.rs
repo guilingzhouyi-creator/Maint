@@ -151,7 +151,7 @@ pub(super) fn load_or_refresh_sessions(
     #[cfg(feature = "sqlite-sessions")]
     if opts.scope == AuditScope::Full {
         let _ = run_unified_pipeline(&UnifiedPipelineOpts {
-            mode: "audit-only",
+            mode: "audit",
             home,
             out_dir,
             policy_cfg: &policy.agent_storage_governance,

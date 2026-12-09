@@ -1,8 +1,10 @@
 # 技术支持与社区交流指南
 
-[English](SUPPORT.md) · [简体中文](SUPPORT.zh-CN.md) · [贡献指南](CONTRIBUTING.zh-CN.md) · [安全策略](SECURITY.zh-CN.md)
+> [English](SUPPORT.md) · [简体中文](SUPPORT.zh-CN.md) · [贡献指南](CONTRIBUTING.zh-CN.md) · [安全策略](SECURITY.zh-CN.md)
+>
+> 最后验证：2026-12-09（`v1.0.0`）
 
-欢迎使用 `Maint`。为提高排查与协作效率，请根据问题类型选择对应渠道：
+请按问题类型选择下方对应渠道，以便维护者与社区更快定位并跟进：
 
 | 场景类别 | 推荐渠道 | 建议附带信息 |
 | :--- | :--- | :--- |
@@ -16,13 +18,15 @@
 
 ```powershell
 # 1. 核验发行包 SLSA 溯源签名与本机生产完整性
-gh attestation verify maint-vX.Y.Z-win64.zip -R guilingzhouyi-creator/Maint
+gh attestation verify maint-v1.0.0-win64.zip -R guilingzhouyi-creator/Maint
 .\maint.exe verify-prod --home <MAINT_HOME>
 
 # 2. 导出脱敏只读诊断摘要
 .\maint.exe --home <MAINT_HOME> capabilities --format jsonl
 .\maint.exe --home <MAINT_HOME> daemon status
+.\maint.exe --home <MAINT_HOME> companion status
+.\maint.exe --home <MAINT_HOME> net-stacks status
 .\maint.exe --home <MAINT_HOME> audit --scope Quick --no-wsl --agent-summary
 ```
 
-请勿在公开 Issue 或讨论区粘贴未脱敏令牌、私有代理端口口令或包含隐私的本地配置文件。
+请勿在公开 Issue 或讨论区粘贴未脱敏令牌、私有代理口令或包含隐私的本地配置文件。

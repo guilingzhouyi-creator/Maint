@@ -73,7 +73,6 @@ fn maint_maintain_properties(ctx: &McpExposureContext) -> Value {
             "type": "string",
             "enum": [
                 "audit",
-                "audit-only",
                 "distill",
                 "clean",
                 "export-ir",
@@ -432,7 +431,7 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["get", "list_presets", "apply_preset", "set_config", "tz_probe"],
+                            "enum": ["get", "list_presets", "apply_preset", "set_config", "tz_probe", "get_stacks", "sync_stacks", "register_stack", "remove_stack", "rollback_stacks"],
                             "default": "get"
                         },
                         "preset": { "type": "string", "enum": ["neutral", "auto_proxy", "local_ports", "proxypair_doh"] },
@@ -442,6 +441,9 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                         "portsConfig": { "type": "object" },
                         "dnsDohConfig": { "type": "object" },
                         "processFamilies": { "type": "object" },
+                        "networkStack": { "type": "object" },
+                        "stackId": { "type": "string" },
+                        "userScope": { "type": "boolean", "default": false },
                         "approve": { "type": "boolean", "default": false },
                         "dryRun": { "type": "boolean", "default": ctx.default_dry_run }
                     }
@@ -625,7 +627,6 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                         "memory_bridge",
                         "context_governance",
                         "inference_governance",
-                        "dev_memory_sync",
                         "session_governance",
                         "session_auto_lifecycle",
                         "subagent_gc",
@@ -666,7 +667,7 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
             tools.push(json!({
                 "name": "maint_extensions",
                 "title": "Manage Agent Adapters & Optional Extensions",
-                "description": "Dynamically discover, inspect, add/toggle agent_adapters, optional component policies (memory_bridge, context_governance, inference_governance, dev_memory_sync, session_governance, session_auto_lifecycle, subagent_gc, agent_storage_governance, telemetry_digest), SubAgent GC customization (get_subagent_gc, set_subagent_gc, preview_subagent_gc), per-adapter reclaim/compression rules, session lifecycle presets, companion pause/logs/supervision, and custom command measures in policy.local.json or third-party-extensions.json (dryRun=true default, approve=true to write, shell wrappers rejected).",
+                "description": "Dynamically discover, inspect, add/toggle agent_adapters, optional component policies (memory_bridge, context_governance, inference_governance, session_governance, session_auto_lifecycle, subagent_gc, agent_storage_governance, telemetry_digest), SubAgent GC customization (get_subagent_gc, set_subagent_gc, preview_subagent_gc), per-adapter reclaim/compression rules, session lifecycle presets, companion pause/logs/supervision, and custom command measures in policy.local.json or third-party-extensions.json (dryRun=true default, approve=true to write, shell wrappers rejected).",
                 "annotations": ext_annotations,
                 "inputSchema": {
                     "type": "object",

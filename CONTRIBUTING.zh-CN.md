@@ -1,8 +1,10 @@
 # 参与贡献（`Maint`）
 
-[English](CONTRIBUTING.md) · [简体中文](CONTRIBUTING.zh-CN.md) · [Agent 导读](AGENTS.md) · [文档中心](docs/README.zh-CN.md)
+> [English](CONTRIBUTING.md) · [简体中文](CONTRIBUTING.zh-CN.md) · [AI Agent 总纲](AGENTS.md) · [文档中心](docs/README.zh-CN.md) · [安全策略](SECURITY.zh-CN.md)
+>
+> 最后验证：2026-12-09（`v1.0.0`）
 
-感谢关注并参与 **Maint** *(前身标识 `pc-maintenance-rs`)*。由于本项目作为 Windows 双完整性级别系统维护内核、存储调优器与 Agent 遥测后端运行，所有改动均须遵循以下工程红线与零退化门禁。
+感谢关注并参与 **`Maint`** *(前身标识 `pc-maintenance-rs`)*。由于本项目作为 Windows 双完整性级别系统维护内核、存储调优器与 Agent 遥测后端运行，所有改动均须遵循以下工程红线与零退化门禁。
 
 ---
 
@@ -13,16 +15,17 @@
 2. **双向 SSOT 契约一致性**：
    `crates/maint-analytics/src/audit/rules.rs` 中的 `CONSTRAINT_SPECS`（22 条 `CON-*`）必须与 `GovernanceMatrix::default_baseline()` / `governance-matrix.json` 保持严格双向同步，由 `ssot_drift` 测试强制把关。
 3. **中立默认核心与边缘覆盖隔离**：
-   严禁将个人目录、本机特定盘符、第三方站点进程或强制网络劫持写入核心源码默认值（`Policy::default()` / `policy.json`）。本机差异应通过 `maint init --discover`、`*.local.json`、`ports.json` 或 `NetworkPreset` 注入。
-4. **OS 无关层与 Win32 FFI 隔离**：
-   保持 `crates/maint-core` 纯 OS 无关（依赖 `pal::testing` 替身做单测）；所有 `windows` / `windows-sys` / `winreg` 与 `CREATE_NO_WINDOW` 原语集中在 `crates/maint-win32`；禁止在热路径拉起交互式 `powershell.exe` / `cmd.exe`。
-5. **生产域与开发域隔离及保守 SemVer 规范**：
-   - 生产 `maint.exe` 绝不携带 `dev-ops` 或 `testing` 路由；`release`、`bench`、`changelog` 独占于 **`maint-dev.exe`**（`--features dev-ops`），测试辅助逻辑锁定在 `#[cfg(feature = "testing")]`（保证 `DebugDirectory == 0` 且零 `.pdb`）。
-   - `0.x` 阶段严格保持保守版本号演进（默认 `PATCH` 递进 `0.13.Y -> 0.13.(Y+1)`）：文档、CI、局部优化与重构判为 `small` (`PATCH`)；跨 `>= 3` 个运行时 Crate 或涉及 `cli_args`/`mcp_server`/`policy`/`rules` 公共契约且 `>= 250` 行的 `feat` 才判为 `medium`（仅显式 `--follow-commits`/`--bump-minor` 升 `MINOR`）；破坏性移除（`!` / `BREAKING CHANGE`）判为 `large`（须显式 `--confirm-major`）。
+   严禁将个人目录、本机特定盘符、第三方站点进程或强制网络劫持写入核心源码默认值（`Policy::default()` / `policy.json`）。本机差异应通过 `maint init --discover`、`*.local.json`、`ports.json`、`network-stacks.local.json` 或 `NetworkPreset` 注入。
+4. **OS 无关层、Win32 FFI 与显式 Crate 边界**：
+   保持 `crates/maint-core` 纯 OS 无关（依赖 `pal::testing` 替身做单测）；所有 `windows` / `windows-sys` / `winreg` 与 `CREATE_NO_WINDOW` 原语集中在 `crates/maint-win32`；禁止在热路径拉起交互式 `powershell.exe` / `cmd.exe`；需要会话能力的上游 Crate 须显式依赖 `maint-sessions`（不再通过 `maint-analytics` 通配重导出）。
+5. **生产域与开发域隔离及分包构建规范**：
+   - 生产 `maint.exe` 绝不携带 `dev-ops` 或 `testing` 路由；`release`、`bench`、`compat`、`changelog` 独占于 **`maint-dev.exe`**（`--features dev-ops`），测试辅助逻辑锁定在 `#[cfg(feature = "testing")]`（保证 `DebugDirectory == 0` 且零 `.pdb`）。
+   - 务必按包分别构建 `maint`、`maintd-user` 与 `maintd-sys`，防止特性合并把 `dedup`/`sqlite-sessions` 带入 `maintd-user.exe`。
+   - 严格保持保守 SemVer（默认 `PATCH`；跨 Crate 公共契约 `feat` 可通过 `--follow-commits`/`--bump-minor` 升 `MINOR`；破坏性移除必须显式 `--bump-major --confirm-major`）。
 6. **文档卫生与双语同步**：
-   全部 Markdown 须保持无 BOM UTF-8、零占位词（禁止 `TODO`/`TBD`/`FIXME`/`待补`）、禁止硬编码 `file:///` URI；改动 CLI/MCP/规则契约时请同步更新对应 `*.md` 与 `*.zh-CN.md`。
-7. **兼容性最大阈值清理门禁（`T1–T4` 单调棘轮）**：
-   严禁在 `COMPAT_REGISTRY`（`crates/maint-core/src/compat.rs`）之外引入未登记的 `#[serde(alias)]`、热路径双读退化、`PC-Maintenance`/`PCMaint` 遗留标识或盘符/代理强耦合字段（`cFreeGb`/`rFreeGb`/`clashOnline`）。兼容层触达上限或 `sunset_ver` 到期即触发 Fail-Closed 阻断，须先运行 `maint migrate` 无损迁移再物理删净并下调预算上限。详见 [`docs/compat-policy.zh-CN.md`](docs/compat-policy.zh-CN.md)。
+   全部 Markdown 须保持无 BOM UTF-8、零占位词（禁止 `TODO`/`TBD`/`FIXME`/`待补`）、零内部开发阶段措辞与零 `file:///` URI；改动 CLI/MCP/规则契约时请同步更新对应 `*.md` 与 `*.zh-CN.md`。
+7. **`v1.0.0-clean-contract` 兼容性清理门禁**：
+   严禁在 `COMPAT_REGISTRY`（`crates/maint-core/src/compat.rs`）之外引入未登记的 `#[serde(alias)]`、Clap CLI 别名、无注解 JSON 双读 `.or_else()` 回退（外部解析仅限显式 `// INTEROP_EXTERNAL:` 注释）、`PC-Maintenance`/`PCMaint` 遗留标识或盘符/代理强耦合字段（`cFreeGb`/`rFreeGb`/`clashOnline`）。超限即触发 `ssot_drift`、`maint-dev compat gate`、`maint-dev git push` 与 CI 阻断。详见 [`docs/compat-policy.zh-CN.md`](docs/compat-policy.zh-CN.md)。
 
 ---
 
@@ -45,7 +48,7 @@ cargo test --doc --workspace
 # 2. 供应链、许可证与版本冲突门禁
 cargo deny check
 
-# 3. 分别编译无调试生产二进制与开发版 maint-dev
+# 3. 分别编译无调试生产二进制与开发版 maint-dev（按包隔离构建）
 cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
 cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
 cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc

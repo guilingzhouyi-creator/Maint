@@ -145,17 +145,14 @@ fn is_dir_locked(dir: &Path) -> bool {
             if self.found.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
+            if !has_lock_probe_ext_u16(entry.name_u16) {
+                return;
+            }
             use std::os::windows::ffi::OsStringExt;
             let p = entry
                 .parent_dir
                 .join(std::ffi::OsString::from_wide(entry.name_u16));
-            let ext = p
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            if matches!(ext.as_str(), "exe" | "dll" | "vhdx" | "lock" | "pid") && is_file_locked(&p)
-            {
+            if is_file_locked(&p) {
                 self.found.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -184,8 +181,27 @@ fn append_line(log_file: &Path, line: &str) {
     }
 }
 
+fn has_lock_probe_ext_u16(name_u16: &[u16]) -> bool {
+    let Some(dot_pos) = name_u16.iter().rposition(|&c| c == b'.' as u16) else {
+        return false;
+    };
+    let ext = &name_u16[dot_pos + 1..];
+    fn eq_ascii_u16(a: &[u16], b: &[u8]) -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b.iter())
+                .all(|(&x, &y)| u8::try_from(x).is_ok_and(|c| c.eq_ignore_ascii_case(&y)))
+    }
+    eq_ascii_u16(ext, b"exe")
+        || eq_ascii_u16(ext, b"dll")
+        || eq_ascii_u16(ext, b"vhdx")
+        || eq_ascii_u16(ext, b"lock")
+        || eq_ascii_u16(ext, b"pid")
+}
+
 struct CleanRunCtx<'a> {
     policy: &'a Policy,
+    protected_trie: std::sync::Arc<maint_core::config::PathPrefixTrie>,
     opts: &'a CleanOpts<'a>,
     log_buf: String,
     dry_run: bool,
@@ -233,7 +249,7 @@ impl<'a> CleanRunCtx<'a> {
         if !seen_key.is_empty() && !self.seen_targets.insert(seen_key) {
             return;
         }
-        if self.policy.is_protected_path(target) {
+        if self.protected_trie.contains_or_is_descendant(target) {
             self.log_line(&format!("REFUSED_PROTECTED: {}", target.display()));
             return;
         }
@@ -442,6 +458,7 @@ fn clean_single_chromium_ide_store(
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(
                             maint_core::strip_utf8_bom(&raw),
                         ) {
+                            // INTEROP_EXTERNAL: VS Code workspace.json stores `folder` or `workspace` URI.
                             let uri_opt = v
                                 .get("folder")
                                 .and_then(|x| x.as_str())
@@ -1241,6 +1258,7 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
     let reg_rules = effective_registered_rules(&policy);
     let mut ctx = CleanRunCtx {
         policy: &policy,
+        protected_trie: policy.compiled_protected_trie(),
         opts: &opts,
         log_buf: String::with_capacity(4096),
         dry_run,

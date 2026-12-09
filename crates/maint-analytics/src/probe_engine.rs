@@ -85,13 +85,13 @@ impl HostRuleEvaluator {
             return eval;
         }
         let matched = if let Some(sql_txt) = count_sql.filter(|s| !s.trim().is_empty()) {
-            crate::sessions_core::open_readonly_sqlite(resolved, 400)
+            maint_sessions::sessions_core::open_readonly_sqlite(resolved, 400)
                 .ok()
                 .and_then(|con| con.query_row(sql_txt, [], |r| r.get::<_, i64>(0)).ok())
                 .unwrap_or(0)
                 > 0
         } else if let Some(tbl) = table.filter(|s| !s.trim().is_empty()) {
-            crate::sessions_core::open_readonly_sqlite(resolved, 400)
+            maint_sessions::sessions_core::open_readonly_sqlite(resolved, 400)
                 .ok()
                 .and_then(|con| {
                     con.query_row(&format!("SELECT COUNT(*) FROM \"{tbl}\""), [], |r| {
@@ -479,8 +479,9 @@ pub fn evaluate_registered_rule_host(
         dedup_hardlinks: true,
         include_total_bytes: false,
     };
+    let trie = policy.compiled_protected_trie();
     eval.evaluate_rule(rule.origin.as_ref(), &rule.matcher, env, &|p| {
-        policy.is_protected_path(p)
+        trie.contains_or_is_descendant(p)
     })
 }
 
@@ -497,9 +498,11 @@ pub fn preview_mcp_probe(
     let evaluator = HostRuleEvaluator::default();
     let norm_mode = mode.trim().to_ascii_lowercase();
 
+    let trie = policy.compiled_protected_trie();
+
     if let Some(ar) = autogc_opt {
         let eval = evaluator.evaluate_rule(Some(&ar.origin), &ar.matcher, &env, &|p| {
-            policy.is_protected_path(p)
+            trie.contains_or_is_descendant(p)
         })?;
         let cand = ar.project(
             &eval,
@@ -520,7 +523,7 @@ pub fn preview_mcp_probe(
 
     if let Some(r) = rule_opt {
         let eval = evaluator.evaluate_rule(r.origin.as_ref(), &r.matcher, &env, &|p| {
-            policy.is_protected_path(p)
+            trie.contains_or_is_descendant(p)
         })?;
         let finding = r.project(
             &eval,
@@ -551,8 +554,9 @@ pub fn preview_mcp_probe(
         path: raw_p.to_owned(),
     };
     let matcher = ad_hoc_matcher.cloned().unwrap_or(RuleMatcherSpec::DirSize);
-    let eval =
-        evaluator.evaluate_rule(Some(&ori), &matcher, &env, &|p| policy.is_protected_path(p))?;
+    let eval = evaluator.evaluate_rule(Some(&ori), &matcher, &env, &|p| {
+        trie.contains_or_is_descendant(p)
+    })?;
     Ok(McpProbePreview {
         ok: true,
         mode: if norm_mode == "autogc" {

@@ -1,8 +1,8 @@
 use super::probes::ctx_rxs;
 use crate::shared::{val_i64, val_str};
-use crate::usage_ledger::now_unix_secs;
 use maint_core::config::Policy;
 use maint_core::sync::write_atomic_utf8;
+use maint_sessions::usage_ledger::now_unix_secs;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -137,6 +137,7 @@ pub(super) fn parse_one_transcript(tpath: &Path, size: u64, mtime: f64) -> Trans
             }
             match name.as_str() {
                 "read_file" | "view_file" => {
+                    // INTEROP_EXTERNAL: support both `Path` and `AbsolutePath` across agent tool logs.
                     let raw_p = val_str(args, "Path")
                         .or_else(|| val_str(args, "AbsolutePath"))
                         .unwrap_or_default();
@@ -306,7 +307,7 @@ pub(super) fn collect_transcript_telemetry(
 
     let fresh_counter = AtomicUsize::new(0);
     let resolved: Vec<(String, f64, TranscriptCacheEntry)> =
-        crate::compute_guard::run_in_default_bounded_pool(|| {
+        maint_sessions::pool::run_in_default_bounded_pool(|| {
             entries
                 .into_par_iter()
                 .map(|(cid, tpath, sz, mt)| {

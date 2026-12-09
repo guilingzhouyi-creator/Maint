@@ -1,5 +1,6 @@
 use super::trend_io::{
-    ols_slope_per_hour, parse_trend_row, read_jsonl_safe, read_trend_pts_fast, resolve_boot_segment,
+    ols_slope_per_hour, parse_trend_row, read_jsonl_safe, read_trend_pts_fast,
+    read_trend_pts_windowed, resolve_boot_segment,
 };
 use super::types::{McSlopes, McSpikeRecord, McSummary, McThresholds, MemCacheAnalytics, TrendPt};
 use crate::shared::{val_f64, val_str, val_str_arr};
@@ -30,7 +31,8 @@ pub fn get_maint_mem_cache_analytics(
     let eff_hours = if hours <= 0 { 168 } else { hours };
     let cutoff_utc = now_utc - Duration::hours(eff_hours);
 
-    let mut all_trend: Vec<TrendPt> = read_trend_pts_fast(&outp.runtime_trend(), &cfg);
+    let mut all_trend: Vec<TrendPt> =
+        read_trend_pts_windowed(&outp.runtime_trend(), &cfg, Some(cutoff_utc));
     let raw_hist = read_jsonl_safe(&outp.history_metrics());
     let raw_spike = read_jsonl_safe(&outp.resource_spikes());
     let raw_boot = read_jsonl_safe(&outp.boot_snapshots());
@@ -55,9 +57,16 @@ pub fn get_maint_mem_cache_analytics(
         }
     }
 
-    all_trend.sort_by(|a, b| a.ts.cmp(&b.ts));
+    if !all_trend.is_sorted_by_key(|p| p.ts.as_str()) {
+        all_trend.sort_by(|a, b| a.ts.cmp(&b.ts));
+    }
     let mut win_trend: Vec<&TrendPt> = all_trend.iter().filter(|p| p.dt >= cutoff_utc).collect();
     if win_trend.is_empty() && !all_trend.is_empty() {
+        // Fallback when all recorded points predate `cutoff_utc`: re-read with full top3 vectors.
+        all_trend = read_trend_pts_fast(&outp.runtime_trend(), &cfg);
+        if !all_trend.is_sorted_by_key(|p| p.ts.as_str()) {
+            all_trend.sort_by(|a, b| a.ts.cmp(&b.ts));
+        }
         win_trend = all_trend.iter().collect();
     }
 
@@ -77,15 +86,12 @@ pub fn get_maint_mem_cache_analytics(
             .iter()
             .take(3)
             .map(|r| {
-                let fnm = val_str(r, "family")
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| val_str(r, "name"))
-                    .unwrap_or_default();
+                let fnm = val_str(r, "family").unwrap_or_default();
                 let pm = val_f64(r, "privMb").unwrap_or(0.0).round() as i64;
                 format!("{fnm}({pm}M)")
             })
             .collect();
-        let s_hit = val_f64(mem, "copyHitDeltaPct").or_else(|| val_f64(mem, "copyHitPct"));
+        let s_hit = val_f64(mem, "copyHitDeltaPct");
         let s_io = val_str_arr(mem, "topIo3")
             .into_iter()
             .take(2)
@@ -431,7 +437,7 @@ pub fn get_maint_mem_cache_analytics(
             mem_spikes_24h: mem_spikes_cnt,
             recent_2h_cache_miss,
             recent_2h_thrash: thrash_in_2h,
-            latest_regime: latest_pt.map_or_else(|| "UNKNOWN".to_owned(), |p| p.regime.clone()),
+            latest_regime: latest_pt.map_or_else(|| "UNKNOWN".to_owned(), |p| p.regime.as_ref().to_owned()),
         },
         slopes: McSlopes {
             used_slope_2h_gb_h: used_slope_2h,

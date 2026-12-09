@@ -39,7 +39,7 @@
       },
       "reclaim_rules": [
         {
-          "id": "agy.old_bin",
+          "id": "session.old_bin",
           "title": "Antigravity old binary remnants",
           "scope": "bin_dir",
           "rel_globs": ["language_server_*.old", "*.tmp"],
@@ -49,7 +49,7 @@
           "safe_auto": true
         },
         {
-          "id": "agy.scratch",
+          "id": "session.scratch_targets",
           "title": "Antigravity scratch directories",
           "scope": "store_root",
           "rel_globs": ["scratch/*"],
@@ -59,7 +59,7 @@
           "safe_auto": true
         },
         {
-          "id": "agy.transcript_full",
+          "id": "session.transcript_full",
           "title": "Antigravity bloated transcript_full.jsonl backups",
           "scope": "brain_session",
           "rel_globs": [".system_generated/logs/transcript_full.jsonl"],
@@ -70,7 +70,7 @@
           "safe_auto": true
         },
         {
-          "id": "agy.logs_chunks",
+          "id": "session.logs_chunks",
           "title": "Antigravity cold log chunks",
           "scope": "brain_session",
           "rel_globs": [".system_generated/logs/chunks"],
@@ -80,7 +80,7 @@
           "safe_auto": true
         },
         {
-          "id": "agy.brain_media",
+          "id": "session.brain_media",
           "title": "Antigravity cold non-uploaded screenshots/recordings",
           "scope": "brain_session",
           "rel_globs": ["*.png", "*.webp", "*.mp4", "*.webm"],
@@ -91,7 +91,7 @@
           "safe_auto": false
         },
         {
-          "id": "agy.sysgen_shards",
+          "id": "session.sysgen_shards",
           "title": "Antigravity cold .system_generated shards",
           "scope": "brain_session",
           "rel_globs": [".system_generated/temp", ".system_generated/traces"],
@@ -101,7 +101,7 @@
           "safe_auto": true
         },
         {
-          "id": "agy.subagent_archived",
+          "id": "session.subagent_cold",
           "title": "Antigravity cold subagent/archived session stores",
           "scope": "session_subagent",
           "rel_globs": ["conversations/<id>.db", "brain/<id>"],
@@ -156,7 +156,7 @@
       },
       "reclaim_rules": [
         {
-          "id": "codex.tmp_cache",
+          "id": "session.tmp_cache",
           "title": "Codex .tmp & rebuildable cache",
           "scope": "store_root",
           "rel_globs": [".tmp/*", "cache/*"],
@@ -226,7 +226,7 @@
       },
       "reclaim_rules": [
         {
-          "id": "zcode.rollout_old",
+          "id": "session.rollout_logs",
           "title": "ZCode aged model-io rollout logs",
           "scope": "store_root",
           "rel_globs": ["cli/rollout/model-io-*.jsonl"],
@@ -252,7 +252,7 @@
       },
       "reclaim_rules": [
         {
-          "id": "workbuddy.file_history_cold",
+          "id": "session.file_history_cold",
           "title": "WorkBuddy cold file-history snapshots (WOF/CoW)",
           "scope": "store_root",
           "rel_globs": ["file-history/**/*"],
@@ -285,7 +285,7 @@
       },
       "reclaim_rules": [
         {
-          "id": "claude.debug_old",
+          "id": "session.debug_old",
           "title": "Claude Code aged debug/file-history caches",
           "scope": "store_root",
           "rel_globs": ["debug/*", "file-history/**/*"],
@@ -295,7 +295,7 @@
           "safe_auto": true
         },
         {
-          "id": "claude.subagent_cold",
+          "id": "session.subagent_cold",
           "title": "Claude Code aged distilled SubAgent session transcripts",
           "scope": "session_subagent",
           "rel_globs": ["projects/**/subagents/*.jsonl", "projects/**/agent-*.jsonl"],
@@ -389,7 +389,7 @@
       "enabled": true,
       "reclaim_rules": [
         {
-          "id": "magpie.request_archive_prune",
+          "id": "gateway.request_archive_prune",
           "title": "Magpie aged request-archive payloads",
           "scope": "archive_dir",
           "rel_globs": ["**/*"],

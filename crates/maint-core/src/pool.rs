@@ -239,7 +239,7 @@ fn reset_aligned_u64_vec(v: &mut Vec<u64>) {
 }
 
 fn retain_aligned_u64_vec(v: &Vec<u64>) -> bool {
-    v.capacity() <= 131_072 // <= 1 MiB (covers 64 KiB dir scans and typical 512 KiB NT buffers)
+    v.capacity() <= 262_144 // <= 2 MiB (covers 64 KiB dir scans and busy Win11 NT process slabs)
 }
 
 static GLOBAL_ALIGNED_U64_POOL: OnceLock<AlignedU64Pool> = OnceLock::new();

@@ -1,8 +1,5 @@
 use super::adapters::{MagpieRequestArchiveCands, ReclaimCandidateItem};
 use super::UnifiedCliSummary;
-use crate::sessions_antigravity::{gb_f, mb_f, AgentStats, SessionIndexRow};
-use crate::sessions_core::DISTILL_SCHEMA_VERSION;
-use crate::usage_ledger::BuiltTokenAnalytics;
 use chrono::{DateTime, Utc};
 use maint_core::config::catalog::{
     RULE_SESSION_SUBAGENT_ARTIFACTS, RULE_SESSION_SUBAGENT_COLD, SESSION_ROLE_ROOT,
@@ -13,6 +10,9 @@ use maint_core::error::Result;
 use maint_core::math::{fmt_commas_u64, fmt_commas_usd, round_n};
 use maint_core::sync::write_atomic_utf8;
 use maint_core::FastHashMap;
+use maint_sessions::sessions_antigravity::{gb_f, mb_f, AgentStats, SessionIndexRow};
+use maint_sessions::sessions_core::DISTILL_SCHEMA_VERSION;
+use maint_sessions::usage_ledger::BuiltTokenAnalytics;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -71,7 +71,7 @@ fn collect_devmem_summary(policy: Option<&Policy>) -> DevMemSummary {
                 if !p.memory_bridge_active() {
                     return None;
                 }
-                let cfg_dir = p.dev_memory_sync.projects_dir.trim();
+                let cfg_dir = p.memory_bridge.projects_dir.trim();
                 if cfg_dir.is_empty() {
                     return None;
                 }
@@ -97,7 +97,7 @@ fn collect_devmem_summary(policy: Option<&Policy>) -> DevMemSummary {
             db_files.sort();
             for db_f in db_files {
                 let db_name = db_f.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if let Ok(con) = crate::sessions_core::open_readonly_sqlite(&db_f, 300) {
+                if let Ok(con) = maint_sessions::sessions_core::open_readonly_sqlite(&db_f, 300) {
                     if let Ok(act_cnt) = con.query_row(
                         "SELECT COUNT(*) FROM memories WHERE status='active'",
                         [],

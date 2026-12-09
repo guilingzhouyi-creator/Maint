@@ -91,7 +91,7 @@ pub(super) fn build_insights_and_verdict(inp: &InsightsInput<'_>) -> InsightsOut
         .iter()
         .filter(|p| {
             matches!(
-                p.regime.as_str(),
+                p.regime.as_ref(),
                 "HARD_FAULT_BURST" | "STANDBY_SQUEEZE" | "REPURPOSE_THRASH"
             )
         })

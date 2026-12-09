@@ -17,17 +17,17 @@ bench = false
 workspace = true
 
 [features]
-default = ["sqlite-sessions", "telemetry-digest"]
+default = ["sqlite-sessions", "telemetry-digest", "dedup"]
 sqlite-sessions = ["maint-core/sqlite", "maint-sessions/sqlite-sessions", "dep:rusqlite"]
 telemetry-digest = []
+dedup = ["dep:blake3"]
 
 [dependencies]
 maint-core.workspace = true
 maint-win32.workspace = true
 maint-sessions.workspace = true
-blake3.workspace = true
+blake3 = { workspace = true, optional = true }
 chrono.workspace = true
-flate2.workspace = true
 memchr.workspace = true
 rayon.workspace = true
 regex.workspace = true
@@ -42,4 +42,4 @@ tempfile.workspace = true
 [[bench]]
 name = "analytics_hotpaths"
 harness = false
-required-features = ["sqlite-sessions"]
+required-features = ["sqlite-sessions", "dedup"]

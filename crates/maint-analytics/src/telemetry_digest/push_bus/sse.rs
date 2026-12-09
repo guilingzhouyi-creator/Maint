@@ -137,15 +137,15 @@ pub(super) fn serve_sse_stream(
             }
             last_hb = Instant::now();
         }
+        let hb_wait = Duration::from_secs(15)
+            .saturating_sub(last_hb.elapsed())
+            .clamp(Duration::from_millis(500), Duration::from_secs(15));
         if let Ok(guard) = shared.push_wake.0.lock() {
             if *guard == seen_wake_gen && !stop.load(Ordering::Acquire) {
-                let _ = shared
-                    .push_wake
-                    .1
-                    .wait_timeout(guard, Duration::from_millis(500));
+                let _ = shared.push_wake.1.wait_timeout(guard, hb_wait);
             }
         } else {
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(hb_wait);
         }
     }
 }

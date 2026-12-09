@@ -246,18 +246,30 @@ impl ScanZoneCfg {
 #[serde(default)]
 pub struct MemoryBridgeCfg {
     pub enabled: Option<bool>,
+    pub kind: String,
     pub script_path: String,
     pub python_bin: String,
     pub timeout_sec: u64,
+    pub min_signal_score: u32,
+    pub max_insert_per_run: usize,
+    pub projects_dir: String,
+    pub core_repos: Vec<String>,
+    pub noise_keywords: Vec<String>,
 }
 
 impl Default for MemoryBridgeCfg {
     fn default() -> Self {
         Self {
             enabled: None,
+            kind: String::new(),
             script_path: String::new(),
             python_bin: "python".to_owned(),
             timeout_sec: 30,
+            min_signal_score: 0,
+            max_insert_per_run: 0,
+            projects_dir: String::new(),
+            core_repos: Vec::new(),
+            noise_keywords: Vec::new(),
         }
     }
 }
@@ -1446,6 +1458,9 @@ pub struct CompanionSupervisorSpec {
     /// Opt-in debounced source/config hot-reload watcher hosted by `maintd-user`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watch_reload: Option<CompanionWatchReloadCfg>,
+    /// Optional reference to a declared `NetworkStackSpec.id` controlling companion env/routing policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_stack_id: Option<String>,
 }
 
 impl Default for CompanionSupervisorSpec {
@@ -1480,6 +1495,7 @@ impl Default for CompanionSupervisorSpec {
             app_log_globs: Vec::new(),
             app_log_retention: None,
             watch_reload: None,
+            network_stack_id: None,
         }
     }
 }
@@ -1608,6 +1624,14 @@ impl CompanionSupervisorSpec {
         }
         if let Some(ref wr) = self.watch_reload {
             wr.validate(&self.id)?;
+        }
+        if let Some(ref nsid) = self.network_stack_id {
+            if !nsid.trim().is_empty() && !crate::rules::is_valid_registry_id(nsid.trim()) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "companion_supervisors[`{}`].network_stack_id `{}` invalid (allowed: [A-Za-z0-9_-])",
+                    self.id, nsid
+                )));
+            }
         }
         Ok(())
     }

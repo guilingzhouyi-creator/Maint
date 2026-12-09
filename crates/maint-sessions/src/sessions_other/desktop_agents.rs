@@ -257,6 +257,7 @@ pub fn collect_workbuddy_or_dsh(
                     .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
                     .ok_or(())
                 {
+                    // INTEROP_EXTERNAL: external session JSON uses `customTitle` or `title`.
                     if let Some(t) = val_str(&doc, "customTitle").or_else(|| val_str(&doc, "title"))
                     {
                         if !t.is_empty() {
@@ -305,6 +306,7 @@ pub fn collect_workbuddy_or_dsh(
                     if let Some(msgs) = doc.get("messages").and_then(Value::as_array) {
                         for m in msgs {
                             steps_n += 1;
+                            // INTEROP_EXTERNAL: external session messages use `type` or `role`.
                             let role_raw = val_str(m, "type")
                                 .or_else(|| val_str(m, "role"))
                                 .unwrap_or_default();
@@ -345,6 +347,7 @@ pub fn collect_workbuddy_or_dsh(
                             exp_cwds.push(c);
                         }
                     }
+                    // INTEROP_EXTERNAL: external session records link via `parentUuid` or `parentSession`.
                     if let Some(p_uuid) =
                         val_str(&rec, "parentUuid").or_else(|| val_str(&rec, "parentSession"))
                     {
@@ -411,11 +414,13 @@ pub fn collect_workbuddy_or_dsh(
                         rt.as_str(),
                         "user" | "assistant" | "user/message" | "assistant/message"
                     ) {
+                        // INTEROP_EXTERNAL: external turn envelopes nest payload in `message` or `data`.
                         let msg = rec
                             .get("message")
                             .or_else(|| rec.get("data"))
                             .unwrap_or(&rec);
                         let txt = strip_boilerplate(&extract_content_text(
+                            // INTEROP_EXTERNAL: external turn messages store body in `content` or `text`.
                             msg.get("content").or_else(|| msg.get("text")),
                         ));
                         if !txt.is_empty() {

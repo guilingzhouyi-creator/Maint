@@ -469,7 +469,6 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
             "devMemoryWarnErrors24h": log_an
                 .by_domain
                 .get("dev-memory")
-                .or_else(|| log_an.by_domain.get("memory-bridge"))
                 .map(|d| d.warn_error)
                 .unwrap_or(0),
             "devMemory": sess_v.and_then(|v| v.get("devMemory")).cloned(),
@@ -678,7 +677,7 @@ mod tests {
         let full = json!({
             "schemaVersion": 3,
             "generatedAt": "2026-12-08T00:00:00Z",
-            "mode": "audit-only",
+            "mode": "audit",
             "totals": { "physicalGb": 5.2, "safeReclaimMb": 120.0 },
             "devMemory": { "activeTotal": 100 },
             "tokenStats": { "allTime": { "requests": 500 } },

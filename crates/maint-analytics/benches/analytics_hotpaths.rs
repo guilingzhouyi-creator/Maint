@@ -10,14 +10,14 @@ use maint_analytics::scan_zones::{
     build_usn_dirty_zone_mask, select_interleaved_zones, ScanZone, ZoneAuditCacheEntry,
     ZoneProbeInput,
 };
-use maint_analytics::sessions_core::{
+use maint_core::config::{ScanZoneCfg, WorkspaceAliasCfg};
+use maint_sessions::sessions_core::{
     extract_engineering_artifacts, redact_secret_text, strip_boilerplate, ExtractArtifactsInput,
     WorkspaceNormCfg,
 };
-use maint_analytics::usage_ledger::{
+use maint_sessions::usage_ledger::{
     build_token_analytics, ingest_magpie_csv, open_ledger, IngestStats,
 };
-use maint_core::config::{ScanZoneCfg, WorkspaceAliasCfg};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;

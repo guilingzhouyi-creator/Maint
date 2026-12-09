@@ -20,6 +20,7 @@ use maint_analytics::clean_catalog::{
 };
 use maint_analytics::context_telemetry::invoke_context_audit;
 use maint_analytics::dedup::{run_dedup, DedupExecutionMode, DedupOpts};
+use maint_analytics::discovery::resolve_effective_adapters_for_home;
 use maint_analytics::discovery::{
     apply_discovered_extensions_to_local_overlay, discover_suggested_extensions, probe_capabilities,
 };
@@ -36,12 +37,8 @@ use maint_analytics::plan_engine::{
 };
 use maint_analytics::probe_engine::{discover_autogc_candidate_paths, preview_mcp_probe};
 use maint_analytics::session_lifecycle::evaluate_session_lifecycle_due;
-use maint_analytics::sessions_catalog::{
-    export_normalized_ir_jsonl, list_cold_archives, open_sessions_catalog_readonly,
-    query_recent_subagent_sessions, search_sessions_fts,
-};
 use maint_analytics::sessions_pipeline::{
-    resolve_effective_adapters_for_home, run_session_lifecycle_tick, run_unified_pipeline,
+    run_session_lifecycle_tick, run_unified_pipeline,
     SessionLifecycleOpts as SessionLifecycleTickOpts, UnifiedPipelineOpts,
 };
 #[cfg(feature = "telemetry-digest")]
@@ -49,9 +46,6 @@ use maint_analytics::telemetry_digest::{
     build_open_bus_discovery_payload, build_otlp_metrics_json, build_telemetry_asyncapi_3_0_with,
     build_telemetry_digest_report, build_telemetry_json_schema_2020_12, filter_curves_by_domain,
     parse_digest_window_query, read_latest_push_seq, render_openmetrics_1_0, DigestWindowQuery,
-};
-use maint_analytics::usage_ledger::{
-    build_token_analytics, open_ledger, usage_ledger_db_path, IngestStats,
 };
 use maint_core::config::{
     expand_env_vars, local_overlay_path, AgentAdapterSpec, AutoGcCfg, CustomCommandMeasureSpec,
@@ -65,6 +59,13 @@ use maint_core::rules::{
     RuleMatcherSpec,
 };
 use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
+use maint_sessions::sessions_catalog::{
+    export_normalized_ir_jsonl, list_cold_archives, open_sessions_catalog_readonly,
+    query_recent_subagent_sessions, search_sessions_fts,
+};
+use maint_sessions::usage_ledger::{
+    build_token_analytics, open_ledger, usage_ledger_db_path, IngestStats,
+};
 use maint_win32::doh::verify_ports_contract;
 use maint_win32::{trigger_daemon_reload_and_verify, NamedMutex};
 use serde::de::DeserializeOwned;
@@ -218,8 +219,7 @@ fn compute_exposure_context(
         || !pol.dev_drive_skip_dirs_extra.is_empty()
         || pol.memory_bridge_active()
         || pol.context_governance.enabled == Some(true)
-        || pol.inference_governance.enabled == Some(true)
-        || pol.dev_memory_sync.enabled;
+        || pol.inference_governance.enabled == Some(true);
     let extensions_exposure = {
         let s = pol.mcp.extensions_exposure.trim().to_ascii_lowercase();
         if s.is_empty() {
@@ -401,13 +401,15 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
     }
     static SURFACE_CACHE: OnceLock<Mutex<Vec<CachedSurface>>> = OnceLock::new();
 
-    let ctx = compute_exposure_context(main_dir, profile_override);
+    let lazy_ctx = std::cell::OnceCell::new();
+    let get_ctx = || lazy_ctx.get_or_init(|| compute_exposure_context(main_dir, profile_override));
 
     let cached_defs = |need_tools: bool| -> Value {
+        let ctx = get_ctx();
         let cell = SURFACE_CACHE.get_or_init(|| Mutex::new(Vec::new()));
         if let Ok(mut guard) = cell.lock() {
             if let Some(hit) = guard.iter().find(|c| {
-                c.main_dir == main_dir && c.profile_override == profile_override && c.ctx == ctx
+                c.main_dir == main_dir && c.profile_override == profile_override && &c.ctx == ctx
             }) {
                 return if need_tools {
                     hit.tools.clone()
@@ -415,8 +417,8 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
                     hit.resources.clone()
                 };
             }
-            let tools = tool_defs(&ctx);
-            let resources = resource_defs(&ctx);
+            let tools = tool_defs(ctx);
+            let resources = resource_defs(ctx);
             let out = if need_tools {
                 tools.clone()
             } else {
@@ -436,9 +438,9 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
             return out;
         }
         if need_tools {
-            tool_defs(&ctx)
+            tool_defs(ctx)
         } else {
-            resource_defs(&ctx)
+            resource_defs(ctx)
         }
     };
 
@@ -494,7 +496,7 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
         "resources/list" => rpc_ok(id, json!({ "resources": cached_defs(false) })),
         "resources/templates/list" => rpc_ok(
             id,
-            json!({ "resourceTemplates": resource_template_defs(&ctx) }),
+            json!({ "resourceTemplates": resource_template_defs(get_ctx()) }),
         ),
         "resources/read" => {
             let params = req.get("params").unwrap_or(&Value::Null);
@@ -521,7 +523,7 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
             let Some(uri) = params.get("uri").and_then(Value::as_str) else {
                 return Some(rpc_err(id, -32602, "missing params.uri"));
             };
-            if !is_known_resource_uri(uri, &ctx) {
+            if !is_known_resource_uri(uri, get_ctx()) {
                 return Some(rpc_err(
                     id,
                     -32602,
@@ -543,7 +545,7 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
                 return Some(rpc_err(id, -32602, "missing params.name"));
             };
             let args = params.get("arguments").unwrap_or(&Value::Null);
-            match get_mcp_prompt(name, args, ctx.expose_mutations) {
+            match get_mcp_prompt(name, args, get_ctx().expose_mutations) {
                 Ok(val) => rpc_ok(id, val),
                 Err((code, msg)) => rpc_err(id, code, &msg),
             }
@@ -554,7 +556,7 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
                 return Some(rpc_err(id, -32602, "missing params.name"));
             };
             let args = params.get("arguments").unwrap_or(&Value::Null);
-            match dispatch_tool_call(name, args, main_dir, out_dir, &ctx) {
+            match dispatch_tool_call(name, args, main_dir, out_dir, get_ctx()) {
                 Ok(payload) => {
                     let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
                     rpc_ok(
@@ -759,7 +761,7 @@ fn collect_updated_resource_notifications(
         }
     }
     #[cfg(feature = "telemetry-digest")]
-    {
+    if !subscribed_uris.is_empty() {
         let cur_seq = read_latest_push_seq(out_dir);
         if cur_seq > *last_push_seq {
             *last_push_seq = cur_seq;

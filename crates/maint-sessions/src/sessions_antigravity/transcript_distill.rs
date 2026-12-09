@@ -507,6 +507,7 @@ fn extract_tool_call_artifacts(
     if name.contains("apply_edits") {
         if let Some(edits) = obj.get("edits").and_then(Value::as_array) {
             for ed in edits {
+                // INTEROP_EXTERNAL: agent edit tool logs use lowercase `path` or PascalCase `Path`.
                 if let Some(p) = ed
                     .get("path")
                     .or_else(|| ed.get("Path"))

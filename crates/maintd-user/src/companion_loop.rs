@@ -1,12 +1,16 @@
 use maint_core::config::{CompanionLivenessProbeSpec, CompanionSupervisorSpec, Policy};
 use maint_core::logging::{LogLevel, MaintEvent, MaintEventMeta};
+use maint_core::network_stacks::{
+    resolve_companion_network_env, NetworkProcessAliasSpec, NetworkStacksDoc,
+};
 use maint_core::third_party::{clear_companion_pause_flag, write_companion_pause_flag};
 use maint_win32::os_env::{write_maint_event_meta, write_third_party_component_log_file_only};
 use maint_win32::sync::NamedMutex;
 use maint_win32::{
-    evaluate_companion_transition, exec_companion_command, probe_companion_health_in,
-    probe_companion_liveness_check, snapshot_watch_tree, validate_json_watch_files,
-    CompanionAction, CompanionEvalInput, CompanionEvalState, CompanionProbeContext,
+    ensure_process_aliases, evaluate_companion_transition, exec_companion_command_with_env,
+    probe_companion_health_in, probe_companion_liveness_check, snapshot_watch_tree,
+    validate_json_watch_files, CompanionAction, CompanionEvalInput, CompanionEvalState,
+    CompanionProbeContext, CompanionSpawnEnv,
 };
 use serde::Serialize;
 use std::collections::HashMap;
@@ -112,8 +116,31 @@ pub(crate) struct CompanionTickCtx<'a> {
     #[allow(dead_code)]
     pub tz_log: &'a Path,
     pub policy: &'a Policy,
+    pub network_stacks: &'a NetworkStacksDoc,
+    pub upstream_port: u16,
     pub op_id: &'a str,
     pub dry_run: bool,
+}
+
+fn resolve_companion_env_and_aliases(
+    spec: &CompanionSupervisorSpec,
+    ctx: &CompanionTickCtx<'_>,
+) -> (CompanionSpawnEnv, Vec<NetworkProcessAliasSpec>) {
+    let Some(stack_id) = spec
+        .network_stack_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return (CompanionSpawnEnv::default(), Vec::new());
+    };
+    let resolved = resolve_companion_network_env(stack_id, ctx.upstream_port, ctx.network_stacks);
+    let aliases = resolved
+        .as_ref()
+        .map(|r| r.process_aliases.clone())
+        .unwrap_or_default();
+    let env = CompanionSpawnEnv::from_resolved_network(resolved.as_ref());
+    (env, aliases)
 }
 
 fn emit_companion_log(
@@ -228,6 +255,7 @@ fn spawn_liveness_recover_worker(
     let stop_args = spec.stop_arguments.clone();
     let start_cmd = spec.start_command.clone();
     let start_args = spec.start_arguments.clone();
+    let (spawn_env, aliases) = resolve_companion_env_and_aliases(spec, ctx);
 
     emit_companion_log(
         ctx,
@@ -251,14 +279,21 @@ fn spawn_liveness_recover_worker(
         .spawn(move || {
             let lock_name = format!(r"Local\MaintCompanionSync_{id_owned}");
             let _guard = NamedMutex::acquire(&lock_name, 15_000).ok().flatten();
+            if !aliases.is_empty() {
+                let _ = ensure_process_aliases(&aliases, false);
+            }
             let code = if !rec_cmd.trim().is_empty() {
-                exec_companion_command(&rec_cmd, &rec_args, &wd_owned).unwrap_or(-1)
+                exec_companion_command_with_env(&rec_cmd, &rec_args, &wd_owned, &spawn_env)
+                    .unwrap_or(-1)
             } else {
                 if !stop_cmd.trim().is_empty() {
-                    let _ = exec_companion_command(&stop_cmd, &stop_args, &wd_owned);
+                    let _ = exec_companion_command_with_env(
+                        &stop_cmd, &stop_args, &wd_owned, &spawn_env,
+                    );
                     std::thread::sleep(Duration::from_secs(2));
                 }
-                exec_companion_command(&start_cmd, &start_args, &wd_owned).unwrap_or(-1)
+                exec_companion_command_with_env(&start_cmd, &start_args, &wd_owned, &spawn_env)
+                    .unwrap_or(-1)
             };
             res_out.store(code, std::sync::atomic::Ordering::Release);
             flag.store(false, std::sync::atomic::Ordering::Release);
@@ -307,6 +342,7 @@ fn spawn_watch_reload_worker(
     let start_cmd = spec.start_command.clone();
     let start_args = spec.start_arguments.clone();
     let out_dir_owned: PathBuf = ctx.out_dir.to_path_buf();
+    let (spawn_env, aliases) = resolve_companion_env_and_aliases(spec, ctx);
 
     emit_companion_log(
         ctx,
@@ -321,21 +357,34 @@ fn spawn_watch_reload_worker(
         .spawn(move || {
             let lock_name = format!(r"Local\MaintCompanionSync_{id_owned}");
             let _guard = NamedMutex::acquire(&lock_name, 15_000).ok().flatten();
+            if !aliases.is_empty() {
+                let _ = ensure_process_aliases(&aliases, false);
+            }
             let mut final_code = 0;
             if !pre_cmd.trim().is_empty() {
-                final_code = exec_companion_command(&pre_cmd, &pre_args, &wd_owned).unwrap_or(-1);
+                final_code =
+                    exec_companion_command_with_env(&pre_cmd, &pre_args, &wd_owned, &spawn_env)
+                        .unwrap_or(-1);
             }
             if final_code == 0 {
                 if !rel_cmd.trim().is_empty() {
                     final_code =
-                        exec_companion_command(&rel_cmd, &rel_args, &wd_owned).unwrap_or(-1);
+                        exec_companion_command_with_env(&rel_cmd, &rel_args, &wd_owned, &spawn_env)
+                            .unwrap_or(-1);
                 } else {
                     if !stop_cmd.trim().is_empty() {
-                        let _ = exec_companion_command(&stop_cmd, &stop_args, &wd_owned);
+                        let _ = exec_companion_command_with_env(
+                            &stop_cmd, &stop_args, &wd_owned, &spawn_env,
+                        );
                         std::thread::sleep(Duration::from_secs(2));
                     }
-                    final_code =
-                        exec_companion_command(&start_cmd, &start_args, &wd_owned).unwrap_or(-1);
+                    final_code = exec_companion_command_with_env(
+                        &start_cmd,
+                        &start_args,
+                        &wd_owned,
+                        &spawn_env,
+                    )
+                    .unwrap_or(-1);
                 }
             }
             if final_code == 0 {
@@ -738,6 +787,7 @@ pub(crate) fn tick_companions(
             let args_owned = args_s.clone();
             let wd_owned = spec.working_dir.clone();
             let id_owned = spec.id.clone();
+            let (spawn_env, aliases) = resolve_companion_env_and_aliases(spec, ctx);
             emit_companion_log(
                 ctx,
                 spec,
@@ -759,8 +809,16 @@ pub(crate) fn tick_companions(
                 .spawn(move || {
                     let lock_name = format!(r"Local\MaintCompanionSync_{id_owned}");
                     let _guard = NamedMutex::acquire(&lock_name, 15_000).ok().flatten();
-                    let code =
-                        exec_companion_command(&cmd_owned, &args_owned, &wd_owned).unwrap_or(-1);
+                    if action == CompanionAction::Start && !aliases.is_empty() {
+                        let _ = ensure_process_aliases(&aliases, false);
+                    }
+                    let code = exec_companion_command_with_env(
+                        &cmd_owned,
+                        &args_owned,
+                        &wd_owned,
+                        &spawn_env,
+                    )
+                    .unwrap_or(-1);
                     res_out.store(code, std::sync::atomic::Ordering::Release);
                     flag.store(false, std::sync::atomic::Ordering::Release);
                 });

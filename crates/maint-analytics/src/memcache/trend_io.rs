@@ -20,33 +20,68 @@ fn de_flex_opt_f64<'de, D>(deserializer: D) -> std::result::Result<Option<f64>, 
 where
     D: Deserializer<'de>,
 {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum NumOrStr<'a> {
-        F(f64),
-        Str(&'a str),
-        Other(serde::de::IgnoredAny),
+    struct FlexOptF64Visitor;
+    impl<'de> serde::de::Visitor<'de> for FlexOptF64Visitor {
+        type Value = Option<f64>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an optional float or numeric string")
+        }
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D2: Deserializer<'de>>(
+            self,
+            d: D2,
+        ) -> std::result::Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+        fn visit_f64<E: serde::de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+        fn visit_i64<E: serde::de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+            Ok(Some(v as f64))
+        }
+        fn visit_u64<E: serde::de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+            Ok(Some(v as f64))
+        }
+        fn visit_str<E: serde::de::Error>(self, s: &str) -> std::result::Result<Self::Value, E> {
+            Ok(s.trim().parse::<f64>().ok())
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while map
+                .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                .is_some()
+            {}
+            Ok(None)
+        }
     }
-    match Option::<NumOrStr<'_>>::deserialize(deserializer)? {
-        Some(NumOrStr::F(v)) => Ok(Some(v)),
-        Some(NumOrStr::Str(s)) => Ok(s.trim().parse::<f64>().ok()),
-        _ => Ok(None),
-    }
+    deserializer.deserialize_option(FlexOptF64Visitor)
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawTrendLine<'a> {
     #[serde(borrow, default)]
-    ts: Option<&'a str>,
+    ts: Option<std::borrow::Cow<'a, str>>,
     #[serde(default, deserialize_with = "de_flex_opt_f64")]
     used_gb: Option<f64>,
     #[serde(default)]
     copy_active: Option<bool>,
     #[serde(default, deserialize_with = "de_flex_opt_f64")]
     copy_hit_delta_pct: Option<f64>,
-    #[serde(default, deserialize_with = "de_flex_opt_f64")]
-    copy_hit_pct: Option<f64>,
     #[serde(default, deserialize_with = "de_flex_opt_f64")]
     pages_in_sec: Option<f64>,
     #[serde(default, deserialize_with = "de_flex_opt_f64")]
@@ -72,11 +107,11 @@ struct RawTrendLine<'a> {
     #[serde(default, deserialize_with = "de_flex_opt_f64")]
     soft_boot_pct: Option<f64>,
     #[serde(borrow, default)]
-    regime: Option<&'a str>,
-    #[serde(default)]
-    top3: Option<Vec<String>>,
-    #[serde(default)]
-    top_fam3: Option<Vec<String>>,
+    regime: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow, default)]
+    top3: Option<Vec<std::borrow::Cow<'a, str>>>,
+    #[serde(borrow, default)]
+    top_fam3: Option<Vec<std::borrow::Cow<'a, str>>>,
 }
 
 #[inline]
@@ -116,9 +151,25 @@ fn parse_iso_utc_z_fast(raw: &str) -> Option<(DateTime<Utc>, bool)> {
     parse_utc_flex(raw).map(|dt| (dt, false))
 }
 
-/// Stream-read and parse `runtime-trend.jsonl` directly into typed `TrendPt` rows, prefiltering non-trend lines with SIMD `memchr::memmem`.
+#[inline]
+fn extract_inline_iso_ts(raw: &[u8]) -> Option<&str> {
+    let key_idx = memchr::memmem::find(raw, br#""ts":"#)?;
+    let rest = &raw[key_idx + 5..];
+    let q1 = memchr::memchr(b'"', rest)?;
+    let after_q1 = &rest[q1 + 1..];
+    if after_q1.len() >= 21 && after_q1[20] == b'"' {
+        return std::str::from_utf8(&after_q1[..20]).ok();
+    }
+    None
+}
+
+/// Stream-read and parse `runtime-trend.jsonl` with optional UTC cutoff pre-filter before full JSON deserialization.
 #[must_use]
-pub(crate) fn read_trend_pts_fast(path: &Path, cfg: &McThresholds) -> Vec<TrendPt> {
+pub(crate) fn read_trend_pts_windowed(
+    path: &Path,
+    cfg: &McThresholds,
+    cutoff_utc: Option<DateTime<Utc>>,
+) -> Vec<TrendPt> {
     let Ok(f) = File::open(path) else {
         return Vec::new();
     };
@@ -127,19 +178,38 @@ pub(crate) fn read_trend_pts_fast(path: &Path, cfg: &McThresholds) -> Vec<TrendP
         .map_or(256, |m| (m.len() / 220).clamp(16, 4096) as usize);
     let mut out = Vec::with_capacity(cap_hint);
     let _ = maint_core::for_each_matching_line_memchr(f, b"\"usedGb\"", |_, raw| {
+        if let Some(cutoff) = cutoff_utc {
+            if let Some(ts_slice) = extract_inline_iso_ts(raw) {
+                if let Some((dt, true)) = parse_iso_utc_z_fast(ts_slice) {
+                    if dt < cutoff {
+                        return;
+                    }
+                }
+            }
+        }
         if let Ok(parsed) = serde_json::from_slice::<RawTrendLine<'_>>(raw) {
             if let Some(pt) = build_trend_pt_from_raw(parsed, cfg) {
-                out.push(pt);
+                if cutoff_utc.is_none_or(|c| pt.dt >= c) {
+                    out.push(pt);
+                }
             }
             return;
         }
         if let Ok(v) = serde_json::from_slice::<Value>(raw) {
             if let Some(pt) = parse_trend_row(&v, cfg) {
-                out.push(pt);
+                if cutoff_utc.is_none_or(|c| pt.dt >= c) {
+                    out.push(pt);
+                }
             }
         }
     });
     out
+}
+
+/// Stream-read and parse `runtime-trend.jsonl` directly into typed `TrendPt` rows, prefiltering non-trend lines with SIMD `memchr::memmem`.
+#[must_use]
+pub(crate) fn read_trend_pts_fast(path: &Path, cfg: &McThresholds) -> Vec<TrendPt> {
+    read_trend_pts_windowed(path, cfg, None)
 }
 
 struct TrendClassInput<'a> {
@@ -159,7 +229,7 @@ struct TrendClassInput<'a> {
 struct TrendClassification {
     is_cold_empty: bool,
     is_sb_squeezed: bool,
-    regime: String,
+    regime: std::borrow::Cow<'static, str>,
     likely_active_copy: bool,
     high_ops_copy: bool,
 }
@@ -177,42 +247,55 @@ fn classify_trend_pt(inp: &TrendClassInput<'_>, cfg: &McThresholds) -> TrendClas
         && inp.free_gb.is_none_or(|fr| fr >= cfg.cold_sb_min_gb)
         && inp.commit_pct < cfg.commit_warn_pct;
 
-    let mut reg = inp.regime_raw.to_owned();
-    if reg == "STANDBY_SQUEEZE" && is_cold_empty {
-        reg.clear();
-    } else if reg == "REPURPOSE_THRASH" && ample_standby && !is_sb_squeezed {
-        reg = "WORKLOAD_ALLOC_BURST".to_owned();
-    } else if reg == "HARD_FAULT_BURST"
-        && ample_standby
-        && inp.repurposed_sec.is_none_or(|r| r < cfg.rep_thrash_lim)
-    {
-        reg = "COLD_MEDIA_LOAD".to_owned();
-    }
-    if reg.is_empty() {
-        reg = if inp.pages_in_sec >= cfg.cm_pages_warn
-            && (is_sb_squeezed
-                || inp.commit_pct >= cfg.commit_warn_pct
-                || (!is_cold_no_pressure
-                    && !ample_standby
-                    && inp.copy_hit_pct.is_some_and(|h| h <= 5.0)))
-        {
-            "HARD_FAULT_BURST"
-        } else if is_sb_squeezed && inp.pages_in_sec >= 500.0 {
-            "STANDBY_SQUEEZE"
-        } else if inp.pages_in_sec >= cfg.cm_pages_warn && ample_standby {
-            "COLD_MEDIA_LOAD"
-        } else if inp.copy_hit_pct.is_some_and(|h| h < cfg.copy_warn_pct) {
-            "COLD_SCAN_LOW_HIT"
-        } else if inp.copy_active.is_none()
-            && inp.copy_hit_pct == Some(100.0)
-            && inp.pages_in_sec < 100.0
-        {
-            "IDLE_OR_LEGACY_WARM"
-        } else {
-            "HEALTHY_WARM"
+    let reg: std::borrow::Cow<'static, str> = match inp.regime_raw {
+        "" => std::borrow::Cow::Borrowed(""),
+        "STANDBY_SQUEEZE" if is_cold_empty => std::borrow::Cow::Borrowed(""),
+        "STANDBY_SQUEEZE" => std::borrow::Cow::Borrowed("STANDBY_SQUEEZE"),
+        "REPURPOSE_THRASH" if ample_standby && !is_sb_squeezed => {
+            std::borrow::Cow::Borrowed("WORKLOAD_ALLOC_BURST")
         }
-        .to_owned();
-    }
+        "REPURPOSE_THRASH" => std::borrow::Cow::Borrowed("REPURPOSE_THRASH"),
+        "HARD_FAULT_BURST"
+            if ample_standby && inp.repurposed_sec.is_none_or(|r| r < cfg.rep_thrash_lim) =>
+        {
+            std::borrow::Cow::Borrowed("COLD_MEDIA_LOAD")
+        }
+        "HARD_FAULT_BURST" => std::borrow::Cow::Borrowed("HARD_FAULT_BURST"),
+        "WORKLOAD_ALLOC_BURST" => std::borrow::Cow::Borrowed("WORKLOAD_ALLOC_BURST"),
+        "COLD_MEDIA_LOAD" => std::borrow::Cow::Borrowed("COLD_MEDIA_LOAD"),
+        "COLD_SCAN_LOW_HIT" => std::borrow::Cow::Borrowed("COLD_SCAN_LOW_HIT"),
+        "IDLE_OR_WARM" => std::borrow::Cow::Borrowed("IDLE_OR_WARM"),
+        "HEALTHY_WARM" => std::borrow::Cow::Borrowed("HEALTHY_WARM"),
+        other => std::borrow::Cow::Owned(other.to_owned()),
+    };
+    let reg = if reg.is_empty() {
+        std::borrow::Cow::Borrowed(
+            if inp.pages_in_sec >= cfg.cm_pages_warn
+                && (is_sb_squeezed
+                    || inp.commit_pct >= cfg.commit_warn_pct
+                    || (!is_cold_no_pressure
+                        && !ample_standby
+                        && inp.copy_hit_pct.is_some_and(|h| h <= 5.0)))
+            {
+                "HARD_FAULT_BURST"
+            } else if is_sb_squeezed && inp.pages_in_sec >= 500.0 {
+                "STANDBY_SQUEEZE"
+            } else if inp.pages_in_sec >= cfg.cm_pages_warn && ample_standby {
+                "COLD_MEDIA_LOAD"
+            } else if inp.copy_hit_pct.is_some_and(|h| h < cfg.copy_warn_pct) {
+                "COLD_SCAN_LOW_HIT"
+            } else if inp.copy_active.is_none()
+                && inp.copy_hit_pct == Some(100.0)
+                && inp.pages_in_sec < 100.0
+            {
+                "IDLE_OR_WARM"
+            } else {
+                "HEALTHY_WARM"
+            },
+        )
+    } else {
+        reg
+    };
 
     let likely_active_copy = inp
         .copy_active
@@ -232,10 +315,10 @@ fn classify_trend_pt(inp: &TrendClassInput<'_>, cfg: &McThresholds) -> TrendClas
 
 fn build_trend_pt_from_raw(raw: RawTrendLine<'_>, cfg: &McThresholds) -> Option<TrendPt> {
     let ts_raw = raw.ts?;
-    let (dt, exact_iso_z) = parse_iso_utc_z_fast(ts_raw)?;
+    let (dt, exact_iso_z) = parse_iso_utc_z_fast(ts_raw.as_ref())?;
     let row_used = raw.used_gb?;
     let copy_act = raw.copy_active;
-    let c_hit = raw.copy_hit_delta_pct.or(raw.copy_hit_pct);
+    let c_hit = raw.copy_hit_delta_pct;
     let pin = raw.pages_in_sec.unwrap_or(0.0);
     let c_ops = raw.copy_ops_sec;
     let soft_h = raw.soft_hit_pct;
@@ -257,17 +340,18 @@ fn build_trend_pt_from_raw(raw: RawTrendLine<'_>, cfg: &McThresholds) -> Option<
             copy_active: copy_act,
             copy_hit_pct: c_hit,
             copy_ops_sec: c_ops,
-            regime_raw: raw.regime.unwrap_or_default(),
+            regime_raw: raw.regime.as_deref().unwrap_or_default(),
         },
         cfg,
     );
 
     let (ts, day, hour_key, hour_label) = if exact_iso_z {
+        let s = ts_raw.as_ref();
         (
-            ts_raw.to_owned(),
-            ts_raw[..10].to_owned(),
-            ts_raw[..13].to_owned(),
-            format!("{}h", &ts_raw[11..13]),
+            ts_raw.clone().into_owned(),
+            s[..10].to_owned(),
+            s[..13].to_owned(),
+            format!("{}h", &s[11..13]),
         )
     } else {
         let formatted = dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -301,8 +385,18 @@ fn build_trend_pt_from_raw(raw: RawTrendLine<'_>, cfg: &McThresholds) -> Option<
         soft_hit_pct: soft_h,
         soft_boot_pct: raw.soft_boot_pct,
         regime: cls.regime,
-        top3: raw.top3.unwrap_or_default(),
-        top_fam3: raw.top_fam3.unwrap_or_default(),
+        top3: raw
+            .top3
+            .unwrap_or_default()
+            .into_iter()
+            .map(std::borrow::Cow::into_owned)
+            .collect(),
+        top_fam3: raw
+            .top_fam3
+            .unwrap_or_default()
+            .into_iter()
+            .map(std::borrow::Cow::into_owned)
+            .collect(),
     })
 }
 
@@ -421,7 +515,7 @@ pub(super) fn parse_trend_row(tr: &Value, cfg: &McThresholds) -> Option<TrendPt>
     } else {
         None
     };
-    let c_hit = val_f64(tr, "copyHitDeltaPct").or_else(|| val_f64(tr, "copyHitPct"));
+    let c_hit = val_f64(tr, "copyHitDeltaPct");
     let pin = val_f64(tr, "pagesInSec").unwrap_or(0.0);
     let c_ops = val_f64(tr, "copyOpsSec");
     let soft_h = val_f64(tr, "softHitPct");

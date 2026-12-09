@@ -810,14 +810,48 @@ fn append_component_lines_inner<'a, I>(
     }
 }
 
-/// Append a batch of formatted redacted component daemon log lines in a single rotation check + file append.
-pub fn append_rotating_component_lines<'a, I>(
+fn write_locked_component_buffer(
+    log_path: &Path,
+    buf: &[u8],
+    rotate_bytes: u64,
+    keep_files: usize,
+    lock: &dyn LockPort,
+) {
+    let leaf = log_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("component");
+    let mtx_name = named_mutex_key(&format!(
+        "{}_{}",
+        catalog::IPC_MUTEX_COMPONENT_LOG,
+        sha1_hex8(leaf)
+    ));
+    let mut pending: Option<PathBuf> = None;
+    let lock_res = lock.with_lock(&mtx_name, 1000, &mut || {
+        pending = rotate_log_file_defer_compress(log_path, rotate_bytes, keep_files)
+            .ok()
+            .flatten();
+        append_raw(log_path, buf)
+    });
+    if lock_res.is_err() {
+        LOG_DROPPED_LOCK_TIMEOUT.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    LOG_COMPONENT_WRITES.fetch_add(1, Ordering::Relaxed);
+    if let Some(p) = pending {
+        let _ = compress_pending_shard_best_effort(&p);
+    }
+}
+
+/// Write mutex-protected redacted component log lines with explicit rotation policy.
+pub fn append_rotating_component_lines_locked<'a, I>(
     log_path: &Path,
     component: &str,
     level: &str,
     msgs: I,
     rotate_bytes: u64,
     keep_files: usize,
+    lock: &dyn LockPort,
 ) where
     I: IntoIterator<Item = &'a str>,
 {
@@ -832,14 +866,41 @@ pub fn append_rotating_component_lines<'a, I>(
     if buf.is_empty() {
         return;
     }
-    if let Ok(Some(pending)) =
-        rotate_log_file_defer_compress(log_path, rotate_bytes.max(4096), keep_files.max(1))
-    {
-        let _ = compress_pending_shard_best_effort(&pending);
-    }
-    if append_raw(log_path, buf.as_bytes()).is_ok() {
-        LOG_COMPONENT_WRITES.fetch_add(1, Ordering::Relaxed);
-    }
+    write_locked_component_buffer(
+        log_path,
+        buf.as_bytes(),
+        rotate_bytes.max(4096),
+        keep_files.max(1),
+        lock,
+    );
+}
+
+/// Append a batch of formatted redacted component daemon log lines using an in-process mutex guard.
+pub fn append_rotating_component_lines<'a, I>(
+    log_path: &Path,
+    component: &str,
+    level: &str,
+    msgs: I,
+    rotate_bytes: u64,
+    keep_files: usize,
+) where
+    I: IntoIterator<Item = &'a str>,
+{
+    static INPROC_LOG_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    let guard = INPROC_LOG_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock();
+    let noop = crate::pal::NoopLockPort;
+    append_rotating_component_lines_locked(
+        log_path,
+        component,
+        level,
+        msgs,
+        rotate_bytes,
+        keep_files,
+        &noop,
+    );
+    drop(guard);
 }
 
 /// Append a formatted redacted component daemon log line with bounded size rotation (`rotate_log_file`).
@@ -1144,6 +1205,54 @@ where
             cb(idx, line);
         }
     })
+}
+
+/// Stream lines transparently from plain UTF-8 or `.gz` file using a reusable 64 KiB buffer (zero `Vec<String>`).
+pub fn for_each_any_log_line<F>(path: &Path, mut cb: F) -> Result<()>
+where
+    F: FnMut(&str),
+{
+    if !path.is_file() {
+        return Ok(());
+    }
+    let f = File::open(path).map_err(|source| MaintError::IoPath {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    fn stream_buf<R: BufRead>(mut reader: R, cb: &mut impl FnMut(&str)) {
+        let mut raw = Vec::with_capacity(512);
+        let mut idx = 0usize;
+        loop {
+            raw.clear();
+            let Ok(n) = reader.read_until(b'\n', &mut raw) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            let trimmed = raw
+                .strip_suffix(b"\n")
+                .unwrap_or(&raw)
+                .strip_suffix(b"\r")
+                .unwrap_or_else(|| raw.strip_suffix(b"\n").unwrap_or(&raw));
+            let clean = if idx == 0 && trimmed.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                &trimmed[3..]
+            } else {
+                trimmed
+            };
+            idx += 1;
+            let text = String::from_utf8_lossy(clean);
+            cb(&text);
+        }
+    }
+    if path.extension().is_some_and(|e| e == "gz") {
+        let reader = BufReader::with_capacity(65_536, GzDecoder::new(f));
+        stream_buf(reader, &mut cb);
+    } else {
+        let reader = BufReader::with_capacity(65_536, f);
+        stream_buf(reader, &mut cb);
+    }
+    Ok(())
 }
 
 /// Read lines transparently from plain UTF-8 or `.gz` file, stripping optional UTF-8 BOM on line 1.

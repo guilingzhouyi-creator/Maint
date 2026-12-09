@@ -598,7 +598,7 @@ impl Drop for SharedDirHandle {
 type WalkWorkItem = (
     Vec<u16>,
     usize,
-    Option<(std::sync::Arc<SharedDirHandle>, Vec<u16>)>,
+    Option<(std::sync::Arc<SharedDirHandle>, u16)>,
 );
 
 /// Open a direct child directory relative to an already-open parent directory handle
@@ -660,7 +660,7 @@ fn open_dir_relative_nt(
 #[allow(clippy::too_many_arguments)]
 fn visit_dir_into_sink<S: DirVisitSink>(
     dir_wide: &[u16],
-    rel_open: Option<&(std::sync::Arc<SharedDirHandle>, Vec<u16>)>,
+    rel_open: Option<&(std::sync::Arc<SharedDirHandle>, u16)>,
     depth: usize,
     keep_ext_prefix: bool,
     opts: KernelDirScanOpts,
@@ -674,10 +674,18 @@ fn visit_dir_into_sink<S: DirVisitSink>(
     child_wide: &mut Vec<u16>,
     push_child: &mut impl FnMut(WalkWorkItem),
 ) {
-    let cur = wide_to_display_path(dir_wide, keep_ext_prefix);
+    let cur = if S::NEEDS_PARENT_DIR {
+        wide_to_display_path(dir_wide, keep_ext_prefix)
+    } else {
+        PathBuf::new()
+    };
     let can_descend = opts.max_depth.is_none_or(|max_d| depth < max_d);
     let handle = rel_open
-        .and_then(|(parent, rel_name)| open_dir_relative_nt(parent.handle, rel_name))
+        .and_then(|(parent, name_len)| {
+            let end = dir_wide.len().saturating_sub(1);
+            let start = end.saturating_sub(usize::from(*name_len));
+            open_dir_relative_nt(parent.handle, dir_wide.get(start..end)?)
+        })
         .unwrap_or_else(|| {
             // SAFETY: `dir_wide` is NUL-terminated UTF-16 path; fallback open for root or stolen paths.
             unsafe {
@@ -758,9 +766,11 @@ fn visit_dir_into_sink<S: DirVisitSink>(
                         active_counter: active_parent_handles,
                     }));
                 }
-                let rel = shared_self
-                    .as_ref()
-                    .map(|arc| (std::sync::Arc::clone(arc), parsed.name_u16.to_vec()));
+                let rel = u16::try_from(parsed.name_u16.len()).ok().and_then(|nlen| {
+                    shared_self
+                        .as_ref()
+                        .map(|arc| (std::sync::Arc::clone(arc), nlen))
+                });
                 push_child((child_wide.clone(), depth + 1, rel));
             }
         } else {
@@ -1032,6 +1042,8 @@ struct ParallelStatsSink {
 
 impl DirVisitSink for ParallelStatsSink {
     type Local = ParallelStatsLocal;
+
+    const NEEDS_PARENT_DIR: bool = false;
 
     #[inline]
     fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {

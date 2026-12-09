@@ -1,14 +1,16 @@
 use crate::cli_args::CompanionCmd;
-use crate::protocol::{print_value, CliOutputFormat};
+use crate::ops_net_stacks::{load_merged_network_stacks, resolve_policy_upstream_port};
+use crate::protocol::{effective_output_format, print_value, CliOutputFormat};
 use maint_core::config::{CompanionSupervisorSpec, OutPaths, Policy};
+use maint_core::network_stacks::{resolve_companion_network_env, NetworkStacksDoc};
 use maint_core::third_party::{
     clear_companion_pause_flag, load_third_party_extensions, merge_user_extensions_into_policy,
     save_third_party_extensions, validate_third_party_safe_companion, write_companion_pause_flag,
 };
 use maint_win32::{
-    exec_companion_command, probe_companion_health_in, probe_companion_health_with_liveness_in,
-    write_third_party_component_log_file_only, CompanionLiveProbe, CompanionProbeContext,
-    NamedEvent, NamedMutex,
+    ensure_process_aliases, exec_companion_command_with_env, probe_companion_health_in,
+    probe_companion_health_with_liveness_in, write_third_party_component_log_file_only,
+    CompanionLiveProbe, CompanionProbeContext, CompanionSpawnEnv, NamedMutex,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -108,14 +110,49 @@ fn select_specs<'a>(
     }
 }
 
-fn sync_one(
-    ctx_probe: &CompanionProbeContext,
+fn resolve_spawn_ctx_for_spec(
     spec: &CompanionSupervisorSpec,
-    out_dir: &Path,
+    upstream_port: u16,
+    stacks: &NetworkStacksDoc,
+    dry_run: bool,
+) -> CompanionSpawnEnv {
+    let Some(stack_id) = spec
+        .network_stack_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return CompanionSpawnEnv::default();
+    };
+    let resolved = resolve_companion_network_env(stack_id, upstream_port, stacks);
+    if !dry_run {
+        if let Some(ref net) = resolved {
+            if !net.process_aliases.is_empty() {
+                let _ = ensure_process_aliases(&net.process_aliases, false);
+            }
+        }
+    }
+    CompanionSpawnEnv::from_resolved_network(resolved.as_ref())
+}
+
+struct SyncOneOpts<'a> {
+    ctx_probe: &'a CompanionProbeContext,
+    out_dir: &'a Path,
     wait_sec: u64,
     stop_if_dep_down: bool,
     dry_run: bool,
-) -> CompanionSyncRow {
+    upstream_port: u16,
+    stacks: &'a NetworkStacksDoc,
+}
+
+fn sync_one(spec: &CompanionSupervisorSpec, opts: &SyncOneOpts<'_>) -> CompanionSyncRow {
+    let ctx_probe = opts.ctx_probe;
+    let out_dir = opts.out_dir;
+    let wait_sec = opts.wait_sec;
+    let stop_if_dep_down = opts.stop_if_dep_down;
+    let dry_run = opts.dry_run;
+    let upstream_port = opts.upstream_port;
+    let stacks = opts.stacks;
     let lock_name = format!(r"Local\MaintCompanionSync_{}", spec.id);
     let _guard = NamedMutex::acquire(&lock_name, 15_000).ok().flatten();
 
@@ -170,10 +207,12 @@ fn sync_one(
                 probe,
             };
         }
-        return match exec_companion_command(
+        let spawn_env = resolve_spawn_ctx_for_spec(spec, upstream_port, stacks, false);
+        return match exec_companion_command_with_env(
             &spec.start_command,
             &spec.start_arguments,
             &spec.working_dir,
+            &spawn_env,
         ) {
             Ok(code) => {
                 let after = probe_companion_health_in(None, spec, Some(out_dir));
@@ -209,10 +248,12 @@ fn sync_one(
                 probe,
             };
         }
-        return match exec_companion_command(
+        let spawn_env = resolve_spawn_ctx_for_spec(spec, upstream_port, stacks, true);
+        return match exec_companion_command_with_env(
             &spec.stop_command,
             &spec.stop_arguments,
             &spec.working_dir,
+            &spawn_env,
         ) {
             Ok(code) => CompanionSyncRow {
                 id: spec.id.clone(),
@@ -245,8 +286,7 @@ fn sync_one(
 }
 
 fn signal_companion_reload(main_dir: &Path, policy: &Policy) -> Value {
-    let user_ok = NamedEvent::signal_existing(policy.hot_reload.resolved_user_reload_event());
-    let sys_ok = NamedEvent::signal_existing(policy.hot_reload.resolved_sys_reload_event());
+    let (user_ok, sys_ok) = maint_win32::daemon_rt::signal_daemons_reload(policy);
     let _ = maint_core::pool::global_policy_pool().force_reload(main_dir);
     json!({ "user": user_ok, "sys": sys_ok })
 }
@@ -990,16 +1030,29 @@ pub(crate) fn execute_companion_report(
             wait_sec,
             stop_if_dep_down,
         } => {
+            let (stacks, _, _) = load_merged_network_stacks(main_dir, out_dir);
+            let upstream_port = resolve_policy_upstream_port(main_dir, policy);
             let selected = select_specs(&specs, id.as_deref());
             let probe_ctx = CompanionProbeContext::capture_for(&specs);
+            let sync_opts = SyncOneOpts {
+                ctx_probe: &probe_ctx,
+                out_dir,
+                wait_sec,
+                stop_if_dep_down,
+                dry_run,
+                upstream_port,
+                stacks: &stacks,
+            };
             let items: Vec<CompanionSyncRow> = selected
                 .into_iter()
-                .map(|s| sync_one(&probe_ctx, s, out_dir, wait_sec, stop_if_dep_down, dry_run))
+                .map(|s| sync_one(s, &sync_opts))
                 .collect();
             let ok = items.iter().all(|r| r.error.is_none());
             Ok(CompanionReport::base(ok, "sync", dry_run, items))
         }
         CompanionCmd::Stop { id } => {
+            let (stacks, _, _) = load_merged_network_stacks(main_dir, out_dir);
+            let upstream_port = resolve_policy_upstream_port(main_dir, policy);
             let selected = select_specs(&specs, id.as_deref());
             let probe_ctx = CompanionProbeContext::capture_for(&specs);
             let items: Vec<CompanionSyncRow> = selected
@@ -1024,8 +1077,13 @@ pub(crate) fn execute_companion_report(
                             probe,
                         };
                     }
-                    match exec_companion_command(&s.stop_command, &s.stop_arguments, &s.working_dir)
-                    {
+                    let spawn_env = resolve_spawn_ctx_for_spec(s, upstream_port, &stacks, true);
+                    match exec_companion_command_with_env(
+                        &s.stop_command,
+                        &s.stop_arguments,
+                        &s.working_dir,
+                        &spawn_env,
+                    ) {
                         Ok(code) => CompanionSyncRow {
                             id: s.id.clone(),
                             outcome: if code == 0 {
@@ -1071,7 +1129,7 @@ pub(crate) fn cmd_companion(
     let report = execute_companion_report(action, main_dir, out_dir, &policy, g_dry, g_approve)?;
 
     if !g_quiet {
-        print_value(&report, g_fmt, g_agent)?;
+        print_value(&report, effective_output_format(g_fmt, g_agent))?;
     }
     Ok(if report.ok { 0 } else { 1 })
 }

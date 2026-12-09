@@ -2,7 +2,7 @@ use crate::agent_ops::{cmd_capabilities, cmd_daemon_reload, cmd_daemon_status, c
 use crate::cli_args::{Cli, CliNetworkInitMode, Cmd, DaemonCmd, ReportCmd};
 use crate::dispatch_admin::{dispatch_admin_cmd, AdminDispatchCtx};
 use crate::mcp_server::{run_mcp_serve, McpExposureProfile};
-use crate::protocol::{print_value, CliOutputFormat};
+use crate::protocol::{effective_output_format, print_value, CliOutputFormat};
 use maint_analytics::audit::{run_audit, AuditOpts};
 use maint_analytics::autogc::{run_auto_gc, AutoGcOpts};
 use maint_analytics::clean::{run_clean, CleanOpts};
@@ -107,7 +107,7 @@ fn cmd_init(
         "capabilities": registry,
         "discoveredExtensions": ext_rep,
     });
-    print_value(&payload, g_fmt, g_agent)?;
+    print_value(&payload, effective_output_format(g_fmt, g_agent))?;
     Ok(0)
 }
 
@@ -115,14 +115,11 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
     let exe_p = std::env::current_exe().ok();
     let home_res = resolve_maint_home(cli.main_dir.as_deref(), exe_p.as_deref());
     let main_dir = &home_res.main_dir;
-    let policy_opt = maint_core::pool::global_policy_pool()
-        .snapshot_for(main_dir)
-        .ok()
-        .map(|s| Box::new((*s.policy).clone()));
     let out_dir = resolve_out_dir_from_home(main_dir, cli.out_dir.as_deref());
     let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
     let g_fmt = cli.format;
     let g_agent = cli.agent_summary;
+    let out_fmt = effective_output_format(g_fmt, g_agent);
     let g_dry = cli.dry_run;
     let g_approve = cli.approve && !g_dry;
     let g_quiet = cli.quiet;
@@ -172,17 +169,17 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 "planPath": saved_path.display().to_string(),
                 "plan": plan,
             });
-            print_value(&out_val, g_fmt, g_agent)?;
+            print_value(&out_val, out_fmt)?;
             Ok(0)
         }
         Cmd::Apply { plan } => {
             let val = apply_plan_file(&plan, &out_dir, g_dry, g_approve)?;
-            print_value(&val, g_fmt, g_agent)?;
+            print_value(&val, out_fmt)?;
             Ok(0)
         }
         Cmd::Rollback { plan } => {
             let val = rollback_plan_file(&plan, &out_dir, g_dry)?;
-            print_value(&val, g_fmt, g_agent)?;
+            print_value(&val, out_fmt)?;
             Ok(0)
         }
         Cmd::Daemon { action } => match action {
@@ -207,7 +204,6 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
         Cmd::Audit {
             scope,
             no_wsl,
-            json_only,
             include_context,
             all_zones,
         } => {
@@ -221,22 +217,22 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 include_context,
                 all_zones,
             })?;
-            if json_only {
-                print_value(
-                    &res.report,
-                    Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)),
-                    true,
-                )?;
-            } else if g_fmt == Some(CliOutputFormat::Md) {
+            if g_fmt == Some(CliOutputFormat::Md) {
                 println!("{}", fs::read_to_string(&res.report_md_path)?);
             } else if g_fmt == Some(CliOutputFormat::Json) {
                 if g_agent {
                     let v: Value = serde_json::from_str(&res.agent_summary_json)?;
-                    print_value(&v, Some(CliOutputFormat::Json), false)?;
+                    print_value(&v, Some(CliOutputFormat::Json))?;
                 } else {
-                    print_value(&res.report, Some(CliOutputFormat::Json), false)?;
+                    print_value(&res.report, Some(CliOutputFormat::Json))?;
                 }
-            } else if g_agent || !g_quiet || g_fmt == Some(CliOutputFormat::Jsonl) {
+            } else if g_fmt == Some(CliOutputFormat::Jsonl) {
+                if g_agent {
+                    println!("{}", res.agent_summary_json);
+                } else {
+                    print_value(&res.report, Some(CliOutputFormat::Jsonl))?;
+                }
+            } else if g_agent || !g_quiet {
                 println!("{}", res.agent_summary_json);
             }
             Ok(res.exit_code)
@@ -269,7 +265,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 immediate_if_idle,
             })?;
             if !g_quiet {
-                print_value(&rep, g_fmt, g_agent)?;
+                print_value(&rep, out_fmt)?;
             }
             Ok(0)
         }
@@ -333,13 +329,9 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                         "executedCount": rep.executed.len(),
                         "executed": rep.executed,
                     });
-                    print_value(
-                        &compact,
-                        Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)),
-                        true,
-                    )?;
+                    print_value(&compact, Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)))?;
                 } else {
-                    print_value(&rep, g_fmt, false)?;
+                    print_value(&rep, g_fmt)?;
                 }
             }
             Ok(0)
@@ -364,7 +356,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 include_wsl: wsl,
             })?;
             if !g_quiet {
-                print_value(&rep, g_fmt, g_agent)?;
+                print_value(&rep, out_fmt)?;
             }
             Ok(0)
         }
@@ -372,7 +364,6 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             ReportCmd::Memcache {
                 hours,
                 include_live,
-                json_only,
             } => {
                 let live_val = if include_live {
                     let pol = maint_core::global_policy_pool()
@@ -425,9 +416,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 };
                 let built =
                     build_maint_mem_cache_report(&out_dir, main_dir, hours, live_val.as_ref())?;
-                if json_only
-                    || matches!(g_fmt, Some(CliOutputFormat::Json | CliOutputFormat::Jsonl))
-                {
+                if matches!(g_fmt, Some(CliOutputFormat::Json | CliOutputFormat::Jsonl)) {
                     let raw = fs::read_to_string(&built.json_path)?;
                     if g_fmt == Some(CliOutputFormat::Jsonl) {
                         let v: Value = serde_json::from_str(&raw)?;
@@ -442,17 +431,12 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 }
                 Ok(0)
             }
-            ReportCmd::Gc {
-                sync_history,
-                json_only,
-            } => {
+            ReportCmd::Gc { sync_history } => {
                 if sync_history {
                     let _ = sync_maint_gc_history(&out_dir, main_dir, false)?;
                 }
                 let built = build_maint_gc_trend_report(&out_dir, main_dir, sync_history)?;
-                if json_only
-                    || matches!(g_fmt, Some(CliOutputFormat::Json | CliOutputFormat::Jsonl))
-                {
+                if matches!(g_fmt, Some(CliOutputFormat::Json | CliOutputFormat::Jsonl)) {
                     let raw = fs::read_to_string(&built.json_path)?;
                     if g_fmt == Some(CliOutputFormat::Jsonl) {
                         let v: Value = serde_json::from_str(&raw)?;
@@ -476,7 +460,6 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 trace_id,
                 scope,
                 no_external,
-                json_only,
             } => {
                 let an = get_maint_log_analytics(
                     Some(&out_dir),
@@ -493,10 +476,8 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                     },
                 )?;
                 let op = op_id.as_deref().unwrap_or("");
-                if json_only
-                    || matches!(g_fmt, Some(CliOutputFormat::Json | CliOutputFormat::Jsonl))
-                {
-                    print_value(&an, Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)), true)?;
+                if matches!(g_fmt, Some(CliOutputFormat::Json | CliOutputFormat::Jsonl)) {
+                    print_value(&an, g_fmt)?;
                 } else if g_agent {
                     println!("{}", format_logs_agent_summary(&an, op));
                 } else {
@@ -513,7 +494,6 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 to,
                 bucket,
                 export_spec,
-                json_only,
             } => run_digest_cli(
                 main_dir,
                 &out_dir,
@@ -525,7 +505,6 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 bucket,
                 &export_spec,
                 false,
-                json_only,
                 g_fmt,
                 g_agent,
                 g_quiet,
@@ -541,7 +520,6 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             bucket,
             export_spec,
             push,
-            json_only,
         } => run_digest_cli(
             main_dir,
             &out_dir,
@@ -553,7 +531,6 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             bucket,
             &export_spec,
             push && !g_dry,
-            json_only,
             g_fmt,
             g_agent,
             g_quiet,
@@ -571,7 +548,6 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             backfill_fts_limit,
             skip_magpie,
             full_ledger_sync,
-            json_only,
             agent,
             search,
             export_ir,
@@ -604,7 +580,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                     allow_mut: !g_dry && g_approve,
                 })?;
                 if !g_quiet {
-                    print_value(&res, g_fmt, json_only || g_agent)?;
+                    print_value(&res, out_fmt)?;
                 }
                 return Ok(0);
             }
@@ -647,7 +623,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                     backfill_fts_limit,
                 })?;
                 if !g_quiet {
-                    print_value(&rep, g_fmt, json_only || g_agent)?;
+                    print_value(&rep, out_fmt)?;
                 }
                 return Ok(0);
             }
@@ -668,20 +644,17 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 })
             })?;
             if !g_quiet {
-                print_value(&res, g_fmt, json_only || g_agent)?;
+                print_value(&res, out_fmt)?;
             }
             Ok(0)
         }
-        Cmd::Context {
-            force_refresh,
-            json_only,
-        } => {
+        Cmd::Context { force_refresh } => {
             let policy = maint_core::global_policy_pool()
                 .snapshot_for(main_dir)?
                 .policy;
             let built =
                 invoke_context_audit(&home, &out_dir, main_dir, &policy, force_refresh, "cli")?;
-            if json_only || matches!(g_fmt, Some(CliOutputFormat::Json | CliOutputFormat::Jsonl)) {
+            if matches!(g_fmt, Some(CliOutputFormat::Json | CliOutputFormat::Jsonl)) {
                 let jp = maint_core::OutPaths::new(&out_dir).context_audit_latest_json();
                 if jp.is_file() {
                     let raw = fs::read_to_string(&jp)?;
@@ -708,7 +681,6 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 out_dir,
                 out_dir_override: cli.out_dir,
                 home_res: &home_res,
-                policy_opt,
                 g_fmt,
                 g_agent,
                 g_dry,
@@ -732,7 +704,6 @@ fn run_digest_cli(
     bucket: Option<String>,
     export_spec: &str,
     push: bool,
-    json_only: bool,
     g_fmt: Option<CliOutputFormat>,
     g_agent: bool,
     g_quiet: bool,
@@ -754,7 +725,7 @@ fn run_digest_cli(
                 }
                 "otlp" | "otlp-json" => {
                     let empty = serde_json::json!({ "resourceMetrics": [] });
-                    print_value(&empty, Some(g_fmt.unwrap_or(CliOutputFormat::Json)), true)?;
+                    print_value(&empty, Some(g_fmt.unwrap_or(CliOutputFormat::Json)))?;
                 }
                 _ => {
                     let payload = serde_json::json!({
@@ -763,11 +734,7 @@ fn run_digest_cli(
                         "skipped": true,
                         "reason": "telemetry_digest_disabled"
                     });
-                    print_value(
-                        &payload,
-                        Some(g_fmt.unwrap_or(CliOutputFormat::Json)),
-                        g_agent || json_only,
-                    )?;
+                    print_value(&payload, effective_output_format(g_fmt, g_agent))?;
                 }
             }
         }
@@ -805,24 +772,20 @@ fn run_digest_cli(
         }
         "otlp" | "otlp-json" => {
             let otlp = build_otlp_metrics_json(&built.digest);
-            print_value(&otlp, Some(g_fmt.unwrap_or(CliOutputFormat::Json)), true)?;
+            print_value(&otlp, Some(g_fmt.unwrap_or(CliOutputFormat::Json)))?;
             return Ok(0);
         }
         _ => {}
     }
-    if json_only || matches!(g_fmt, Some(CliOutputFormat::Json | CliOutputFormat::Jsonl)) {
+    if matches!(g_fmt, Some(CliOutputFormat::Json | CliOutputFormat::Jsonl)) {
         if let Some(po) = push_outcome {
             let mut val = serde_json::to_value(&built.digest)?;
             if let Some(obj) = val.as_object_mut() {
                 obj.insert("pushOutcome".to_owned(), serde_json::to_value(po)?);
             }
-            print_value(&val, Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)), true)?;
+            print_value(&val, g_fmt)?;
         } else {
-            print_value(
-                &built.digest,
-                Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)),
-                true,
-            )?;
+            print_value(&built.digest, g_fmt)?;
         }
     } else if g_agent {
         let mut summary = format_digest_agent_summary(&built.digest);
@@ -831,7 +794,7 @@ fn run_digest_cli(
                 obj.insert("pushOutcome".to_owned(), serde_json::to_value(po)?);
             }
         }
-        print_value(&summary, g_fmt, true)?;
+        print_value(&summary, Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)))?;
     } else {
         println!("{}", built.markdown);
     }

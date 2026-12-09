@@ -4,8 +4,15 @@
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-use maint_core::config::{expand_env_vars, Policy};
-use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
+mod cli;
+mod rescue;
+mod state;
+
+#[cfg(feature = "testing")]
+use cli::SelfTestResult;
+use cli::{resolve_main_dir, resolve_proxy_root, verify_admin_or_exit, Args};
+use maint_core::config::Policy;
+use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::now_iso_utc;
 use maint_core::pool::global_policy_pool;
@@ -14,464 +21,44 @@ use maint_core::ports_file_sig;
 use maint_core::sha256_hex_file;
 #[cfg(test)]
 use maint_core::sync::write_atomic_utf8;
-use maint_win32::daemon_rt::{
-    create_named_event_or_exit, read_prev_daemon_meta, write_daemon_state_json,
-};
-use maint_win32::doh::{
-    apply_proxy_hardening_with, ensure_doh_tick_with, remove_wsl_portproxy_with,
-    resolve_wsl_portproxy_listen_port,
-};
+use maint_win32::daemon_rt::{create_named_event_or_exit, read_prev_daemon_meta};
+use maint_win32::doh::{apply_proxy_hardening_with, ensure_doh_tick_with};
 #[cfg(feature = "testing")]
 use maint_win32::network_win::query_service_state;
 #[cfg(feature = "testing")]
 use maint_win32::network_win::resolve_bridge_exe;
 use maint_win32::network_win::{
-    append_svc_log, append_svc_log_for_home, detect_huorong_active, ensure_packet_driver_running,
-    forward_engine_errors_for_home, optimize_tcp_stack_once, resolve_bridge_profile,
-    set_winhttp_session_pool_max_entries, spawn_doh_guard_thread, spawn_proxybridge,
-    stop_all_bridges, tcp_connect_probe, test_socks5_upstream, verify_bridge_integrity,
+    append_svc_log, append_svc_log_for_home, compute_bridge_profile_sha256_validated,
+    detect_huorong_active, ensure_packet_driver_running, forward_engine_errors_for_home,
+    optimize_tcp_stack_once, resolve_bridge_profile, set_winhttp_session_pool_max_entries,
+    spawn_doh_guard_thread, spawn_proxybridge, stop_all_bridges, tcp_connect_probe,
+    test_socks5_upstream, verify_bridge_integrity,
 };
 use maint_win32::os_env::{is_current_process_admin, write_maint_event};
 use maint_win32::sync::{NamedEvent, NamedMutex};
 use maint_win32::sys_info::{
     enable_ctrl_c_handler, install_lifecycle_message_pump, mark_shutdown_flushed,
-    query_os_boot_and_uptime, query_power_transition, request_stop, stop_requested,
-    take_wake_requested,
+    query_os_boot_and_uptime, request_stop, stop_requested, take_wake_requested,
 };
-use maint_win32::tz_lookup::{
-    query_current_windows_tz, read_tz_sync_request, set_windows_tz, write_tz_sync_request,
+use maint_win32::usn_journal::UsnDirtyTracker;
+use maint_win32::{find_matching_process_pids_ci, terminate_process_pid};
+use rescue::{
+    cleanup_wsl_portproxy_for_setup, maybe_handle_standby_rescue, maybe_handle_sys_tz_sync,
 };
-use maint_win32::{
-    evaluate_low_priority_standby_rescue, find_matching_process_pids_ci,
-    purge_low_priority_standby_list, query_os_memory_quick, query_system_memory_lists,
-    terminate_process_pid,
+#[cfg(test)]
+use state::SysWaitOutcome;
+use state::{
+    generic_upstream_fallbacks_cached, wait_sys_events, write_sys_state_snapshot, SysStateSnap,
 };
-use serde::Serialize;
 use std::fs;
 #[cfg(feature = "testing")]
 use std::io::Write;
-use std::path::{Path, PathBuf};
 use std::process::Child;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 #[cfg(test)]
 use std::time::UNIX_EPOCH;
 use std::time::{Duration, Instant};
-
-#[derive(Debug, Default)]
-struct Args {
-    #[cfg(feature = "testing")]
-    self_test: bool,
-    once: bool,
-    root_dir: Option<PathBuf>,
-    main_dir: Option<PathBuf>,
-    skip_doh: bool,
-    /// Windowless High-IL DoH wake/nudge entrypoint for Scheduled Tasks (`\DNS-DoH-Guard`).
-    bg_doh_nudge: bool,
-}
-
-impl Args {
-    fn try_parse_from<I, T>(iter: I) -> Result<Self, String>
-    where
-        I: IntoIterator<Item = T>,
-        T: Into<String>,
-    {
-        let mut out = Self::default();
-        let mut it = iter.into_iter().map(Into::into);
-        let _prog = it.next();
-        while let Some(arg) = it.next() {
-            match arg.as_str() {
-                #[cfg(feature = "testing")]
-                "--self-test" => out.self_test = true,
-                "--once" => out.once = true,
-                "--skip-doh" => out.skip_doh = true,
-                "--bg-doh-nudge" => out.bg_doh_nudge = true,
-                "--root-dir" => {
-                    let v = it
-                        .next()
-                        .ok_or_else(|| "missing --root-dir value".to_owned())?;
-                    out.root_dir = Some(PathBuf::from(v));
-                }
-                "--home" | "--main-dir" => {
-                    let v = it.next().ok_or_else(|| format!("missing {arg} value"))?;
-                    out.main_dir = Some(PathBuf::from(v));
-                }
-                "-V" | "--version" => {
-                    return Err(format!("maintd-sys {}", env!("CARGO_PKG_VERSION")))
-                }
-                "-h" | "--help" => {
-                    return Err("maintd-sys [--once] [--skip-doh] [--bg-doh-nudge] [--root-dir PATH] [--home PATH] [--main-dir PATH]".to_owned());
-                }
-                other => return Err(format!("unknown flag: {other}")),
-            }
-        }
-        Ok(out)
-    }
-
-    fn parse_cli() -> Self {
-        let raw: Vec<String> = std::env::args().collect();
-        match Self::try_parse_from(raw.iter().cloned()) {
-            Ok(a) => a,
-            Err(msg) => {
-                if raw
-                    .iter()
-                    .any(|a| matches!(a.as_str(), "-V" | "--version" | "-h" | "--help"))
-                {
-                    println!("{msg}");
-                    std::process::exit(0);
-                }
-                eprintln!("{msg}");
-                std::process::exit(2);
-            }
-        }
-    }
-}
-
-#[cfg(feature = "testing")]
-#[derive(Debug, Serialize)]
-struct SelfTestResult {
-    ok: bool,
-    is_admin: bool,
-    root_dir: String,
-    ports_valid: bool,
-    bridge_exe_present: bool,
-    bridge_profile_present: bool,
-    windivert_state: String,
-    supervisor_mutex_held: bool,
-}
-
-fn resolve_proxy_root(cli_root: Option<PathBuf>, policy: &Policy) -> PathBuf {
-    cli_root.unwrap_or_else(|| PathBuf::from(expand_env_vars(&policy.network_profile.proxy_root)))
-}
-
-fn resolve_main_dir(cli_main: Option<PathBuf>) -> PathBuf {
-    resolve_maint_home(cli_main.as_deref(), std::env::current_exe().ok().as_deref()).main_dir
-}
-
-struct SysStateSnap<'a> {
-    uptime_sec: u64,
-    status: &'a str,
-    bridge_enabled: bool,
-    bridge_port: u16,
-    upstream_port: u16,
-    port_ready: Option<bool>,
-    rapid_fails: u32,
-    fault_notified: bool,
-    boot_time_utc: &'a str,
-    clean_shutdown: bool,
-    last_clean_shutdown_utc: Option<&'a str>,
-    last_wake_utc: Option<&'a str>,
-    last_mem_rescue_utc: Option<&'a str>,
-    mem_rescue_count: u32,
-    config_generation: u64,
-    ports_generation: u64,
-    aux_generation: u64,
-    hot_reload_lkg: bool,
-    last_reload_error: Option<&'a str>,
-    telemetry: &'a UsnTelemetryBatch,
-}
-
-#[derive(Serialize)]
-struct SysStateRecord<'a> {
-    schema: u8,
-    daemon: &'static str,
-    version: &'static str,
-    il: &'static str,
-    pid: u32,
-    ts: String,
-    #[serde(rename = "uptimeSec")]
-    uptime_sec: u64,
-    status: &'a str,
-    #[serde(rename = "bridgeEnabled")]
-    bridge_enabled: bool,
-    #[serde(rename = "bridgePort")]
-    bridge_port: u16,
-    #[serde(rename = "upstreamPort")]
-    upstream_port: u16,
-    #[serde(rename = "portReady")]
-    port_ready: Option<bool>,
-    #[serde(rename = "rapidFails")]
-    rapid_fails: u32,
-    #[serde(rename = "faultNotified")]
-    fault_notified: bool,
-    #[serde(rename = "bootTimeUtc")]
-    boot_time_utc: &'a str,
-    #[serde(rename = "cleanShutdown")]
-    clean_shutdown: bool,
-    #[serde(rename = "lastCleanShutdownUtc")]
-    last_clean_shutdown_utc: Option<&'a str>,
-    #[serde(rename = "lastWakeUtc")]
-    last_wake_utc: Option<&'a str>,
-    #[serde(rename = "lastMemRescueUtc")]
-    last_mem_rescue_utc: Option<&'a str>,
-    #[serde(rename = "memRescueCount")]
-    mem_rescue_count: u32,
-    #[serde(rename = "configGeneration")]
-    config_generation: u64,
-    #[serde(rename = "portsGeneration")]
-    ports_generation: u64,
-    #[serde(rename = "auxGeneration")]
-    aux_generation: u64,
-    #[serde(rename = "hotReloadLkg")]
-    hot_reload_lkg: bool,
-    #[serde(rename = "lastReloadError", skip_serializing_if = "Option::is_none")]
-    last_reload_error: Option<&'a str>,
-    #[serde(rename = "systemUsnJournalId")]
-    system_usn_journal_id: Option<u64>,
-    #[serde(rename = "systemUsnNext")]
-    system_usn_next: Option<i64>,
-    #[serde(rename = "systemUsnLowestValid")]
-    system_usn_lowest_valid: Option<i64>,
-    #[serde(rename = "systemUsnDirtyPrefixes")]
-    system_usn_dirty_prefixes: &'a [String],
-    #[serde(rename = "kernelRingDrained")]
-    kernel_ring_drained: usize,
-    #[serde(rename = "lastKernelEventKind")]
-    last_kernel_event_kind: Option<&'static str>,
-    #[serde(rename = "lastKernelEventQpc")]
-    last_kernel_event_qpc: u64,
-}
-
-use maint_win32::usn_journal::{UsnDirtyTracker, UsnTelemetryBatch};
-
-fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
-    let rec = SysStateRecord {
-        schema: 2,
-        daemon: "maintd-sys",
-        version: env!("CARGO_PKG_VERSION"),
-        il: "High",
-        pid: std::process::id(),
-        ts: maint_core::now_iso_utc(),
-        uptime_sec: snap.uptime_sec,
-        status: snap.status,
-        bridge_enabled: snap.bridge_enabled,
-        bridge_port: snap.bridge_port,
-        upstream_port: snap.upstream_port,
-        port_ready: snap.port_ready,
-        rapid_fails: snap.rapid_fails,
-        fault_notified: snap.fault_notified,
-        boot_time_utc: snap.boot_time_utc,
-        clean_shutdown: snap.clean_shutdown,
-        last_clean_shutdown_utc: snap.last_clean_shutdown_utc,
-        last_wake_utc: snap.last_wake_utc,
-        last_mem_rescue_utc: snap.last_mem_rescue_utc,
-        mem_rescue_count: snap.mem_rescue_count,
-        config_generation: snap.config_generation,
-        ports_generation: snap.ports_generation,
-        aux_generation: snap.aux_generation,
-        hot_reload_lkg: snap.hot_reload_lkg,
-        last_reload_error: snap.last_reload_error,
-        system_usn_journal_id: snap.telemetry.usn_journal.map(|u| u.journal_id),
-        system_usn_next: snap.telemetry.usn_journal.map(|u| u.next_usn),
-        system_usn_lowest_valid: snap.telemetry.usn_journal.map(|u| u.lowest_valid_usn),
-        system_usn_dirty_prefixes: &snap.telemetry.dirty_prefixes,
-        kernel_ring_drained: snap.telemetry.ring_drained,
-        last_kernel_event_kind: snap.telemetry.last_event_kind,
-        last_kernel_event_qpc: snap.telemetry.last_event_qpc,
-    };
-    write_daemon_state_json(path, &rec);
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-struct SysWaitOutcome {
-    stop: bool,
-    reload: bool,
-    mem_rescue: bool,
-    tz_sync: bool,
-}
-
-fn wait_sys_events(
-    stop_ev: &NamedEvent,
-    wake_ev: &NamedEvent,
-    reload_ev: &NamedEvent,
-    mem_rescue_ev: &NamedEvent,
-    tz_sync_ev: &NamedEvent,
-    timeout_ms: u32,
-) -> SysWaitOutcome {
-    match NamedEvent::wait_any(
-        &[stop_ev, wake_ev, reload_ev, mem_rescue_ev, tz_sync_ev],
-        timeout_ms,
-    ) {
-        Some(0) => SysWaitOutcome {
-            stop: true,
-            ..Default::default()
-        },
-        Some(2) => SysWaitOutcome {
-            reload: true,
-            ..Default::default()
-        },
-        Some(3) => SysWaitOutcome {
-            mem_rescue: true,
-            ..Default::default()
-        },
-        Some(4) => SysWaitOutcome {
-            tz_sync: true,
-            ..Default::default()
-        },
-        _ => SysWaitOutcome::default(),
-    }
-}
-
-fn maybe_handle_sys_tz_sync(main_dir: &Path, out_dir: &Path, svc_log: &Path) -> bool {
-    let req_path = out_dir.join(maint_core::config::catalog::REL_TZ_SYNC_REQUEST);
-    let Some(mut req) = read_tz_sync_request(&req_path) else {
-        return false;
-    };
-    if req.applied_utc.is_some() || req.target_win_tz.trim().is_empty() {
-        return false;
-    }
-    let cur = query_current_windows_tz();
-    let ok = if cur.eq_ignore_ascii_case(&req.target_win_tz) {
-        true
-    } else {
-        set_windows_tz(&req.target_win_tz)
-    };
-    req.applied_utc = Some(now_iso_utc());
-    req.applied_ok = Some(ok);
-    let _ = write_tz_sync_request(&req_path, &req);
-    let msg = format!(
-        "[SYS_TZ_SYNC] target={} iana={} reason={} prev={} ok={ok}",
-        req.target_win_tz, req.target_iana, req.reason, cur
-    );
-    append_svc_log(svc_log, if ok { "INFO" } else { "WARN" }, &msg);
-    let op_id = new_op_id("systz");
-    let data = serde_json::json!({
-        "winTz": req.target_win_tz,
-        "iana": req.target_iana,
-        "prevWinTz": cur,
-        "reason": req.reason,
-        "ok": ok,
-    });
-    let _ = write_maint_event(MaintEvent {
-        out_dir: Some(out_dir),
-        main_dir,
-        component: "maintd-sys",
-        event: "sys_tz_sync",
-        message: &msg,
-        level: if ok { LogLevel::Info } else { LogLevel::Warn },
-        op_id: &op_id,
-        data: Some(&data),
-    });
-    true
-}
-
-fn generic_upstream_fallbacks_cached() -> &'static [&'static str] {
-    static CACHE: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
-    CACHE
-        .get_or_init(|| {
-            maint_core::config::catalog::KNOWN_PROXY_STACK_SPECS
-                .iter()
-                .filter(|s| !s.is_bridge)
-                .flat_map(|s| s.process_names.iter().copied())
-                .collect()
-        })
-        .as_slice()
-}
-
-fn maybe_handle_standby_rescue(
-    policy: &Policy,
-    main_dir: &Path,
-    svc_log: &Path,
-    last_rescue_at: &mut Option<Instant>,
-    last_rescue_utc: &mut Option<String>,
-    rescue_count: &mut u32,
-) -> bool {
-    let age_min = last_rescue_at.map(|inst| inst.elapsed().as_secs_f64() / 60.0);
-    let since_wake_sec = query_power_transition().since_wake_sec;
-    let (Some(lists), Ok(mem)) = (query_system_memory_lists(), query_os_memory_quick()) else {
-        append_svc_log(
-            svc_log,
-            "WARN",
-            "[MEM_RESCUE_SKIP] reason=kernel_query_unavailable",
-        );
-        return false;
-    };
-    let dec = evaluate_low_priority_standby_rescue(
-        &lists,
-        mem.commit_pct,
-        &policy.runtime_monitoring,
-        age_min,
-        since_wake_sec,
-    );
-    if !dec.should_purge {
-        append_svc_log(
-            svc_log,
-            "INFO",
-            &format!(
-                "[MEM_RESCUE_SKIP] reason={:?} commit={}% lowPrio={}G highPrio={}G freeZero={}G",
-                dec.skip_reason,
-                mem.commit_pct,
-                dec.low_prio_gb,
-                dec.high_prio_gb,
-                dec.free_zero_gb
-            ),
-        );
-        return false;
-    }
-    match purge_low_priority_standby_list() {
-        Ok(true) => {
-            *last_rescue_at = Some(Instant::now());
-            *rescue_count = rescue_count.saturating_add(1);
-            let ts = now_iso_utc();
-            *last_rescue_utc = Some(ts);
-            let after_low_gb = query_system_memory_lists()
-                .map_or(dec.low_prio_gb, |after| after.low_priority_standby_gb);
-            let msg = format!(
-                "commit={}% lowPrioBefore={}G lowPrioAfter={}G highPrio={}G freeZero={}G",
-                mem.commit_pct, dec.low_prio_gb, after_low_gb, dec.high_prio_gb, dec.free_zero_gb
-            );
-            append_svc_log(svc_log, "INFO", &format!("[MEM_RESCUE] {msg}"));
-            let op_id = new_op_id("rescue");
-            let _ = write_maint_event(MaintEvent {
-                out_dir: None,
-                main_dir,
-                component: "maintd-sys",
-                event: "standby_low_prio_purge",
-                message: &msg,
-                level: LogLevel::Info,
-                op_id: &op_id,
-                data: None,
-            });
-            true
-        }
-        Ok(false) => {
-            append_svc_log(svc_log, "WARN", "[MEM_RESCUE_SKIP] reason=privilege_denied");
-            false
-        }
-        Err(e) => {
-            append_svc_log(svc_log, "WARN", &format!("[MEM_RESCUE_ERR] {e}"));
-            false
-        }
-    }
-}
-
-#[cfg(feature = "testing")]
-fn verify_admin_or_exit(self_test: bool) -> bool {
-    self_test || is_current_process_admin()
-}
-
-#[cfg(not(feature = "testing"))]
-fn verify_admin_or_exit() -> bool {
-    is_current_process_admin()
-}
-
-fn cleanup_wsl_portproxy_for_setup(
-    setup_dir: &Path,
-    sup: &maint_core::config::SupervisorPolicyCfg,
-    svc_log: &Path,
-) {
-    let Some(wsl_port) = resolve_wsl_portproxy_listen_port(setup_dir) else {
-        return;
-    };
-    let (ok, changed) = remove_wsl_portproxy_with(wsl_port, sup);
-    if changed {
-        append_svc_log(
-            svc_log,
-            "INFO",
-            &format!("[PORTPROXY_CLEANUP] listenPort={wsl_port} ok={ok}"),
-        );
-    }
-}
 
 fn main() {
     let _ = maint_core::sync::sweep_stale_sync_artifacts();
@@ -724,6 +311,7 @@ fn main() {
     let mut last_mem_rescue_utc: Option<String> = None;
     let mut mem_rescue_count = 0u32;
     let mut last_reload_err: Option<String> = None;
+    let mut last_profile_sha256: Option<String> = None;
     let started_at = Instant::now();
     let state_path = out_dir.join(maint_core::config::catalog::REL_DAEMON_SYS_STATE);
     let (boot_dt, _, _) = query_os_boot_and_uptime();
@@ -746,6 +334,7 @@ fn main() {
     let mut ports_generation: u64 = 1;
     let mut aux_sig = maint_core::aux_configs_sig(&main_dir, &setup_dir, &archive_dir);
     let mut aux_generation: u64 = 1;
+    let mut last_aux_poll = Instant::now();
     let mut last_usn_micro = Instant::now();
     const USN_MICRO_POLL_SEC: u64 = 20;
     let init_telem = usn_tracker.collect(&policy.resolved_system_drive());
@@ -798,7 +387,12 @@ fn main() {
             } else {
                 ports_sig
             };
-            let cur_aux_sig = maint_core::aux_configs_sig(&main_dir, &setup_dir, &archive_dir);
+            let cur_aux_sig = if explicit_reload || last_aux_poll.elapsed().as_secs() >= 30 {
+                last_aux_poll = Instant::now();
+                maint_core::aux_configs_sig(&main_dir, &setup_dir, &archive_dir)
+            } else {
+                aux_sig
+            };
             if let Ok(snap) = snap_res {
                 hot_reload_lkg = snap.loaded_from_lkg;
                 if let Some(ref err_s) = snap.last_error {
@@ -882,6 +476,7 @@ fn main() {
                             default_bridge_fallback,
                         );
                         stop_all_bridges(&mut child, &cur_pids);
+                        last_profile_sha256 = None;
                         bridge_retry_not_before = None;
                         if prev_en && !bridge_enabled {
                             cleanup_wsl_portproxy_for_setup(
@@ -893,6 +488,36 @@ fn main() {
                         last_port_ready = None;
                         port_down_streak = 0;
                         stable_hits = 0;
+                    } else if bridge_enabled {
+                        if let Some(next_sha) = resolve_bridge_profile(
+                            &root,
+                            &setup_dir,
+                            &policy.network_profile.supervisor_policy,
+                        )
+                        .and_then(|p| compute_bridge_profile_sha256_validated(&p))
+                        {
+                            if let Some(ref prev_sha) = last_profile_sha256 {
+                                if prev_sha != &next_sha {
+                                    let cur_pids = find_matching_process_pids_ci(
+                                        &policy.network_profile.bridge_process_names,
+                                        default_bridge_fallback,
+                                    );
+                                    if !cur_pids.is_empty() || child.is_some() {
+                                        stop_all_bridges(&mut child, &cur_pids);
+                                        bridge_retry_not_before = None;
+                                        last_port_ready = None;
+                                        port_down_streak = 0;
+                                        stable_hits = 0;
+                                        append_svc_log(
+                                            &svc_log,
+                                            "INFO",
+                                            "[PROFILE_RELOAD] ProxyBridge profile sha256 changed; restarting bridge",
+                                        );
+                                    }
+                                    last_profile_sha256 = None;
+                                }
+                            }
+                        }
                     }
                     state_changed = true;
                     let _ = doh_wake_ev.signal();
@@ -1025,6 +650,7 @@ fn main() {
                 );
                 if !still_up {
                     stop_all_bridges(&mut child, &cur_pids);
+                    last_profile_sha256 = None;
                     last_port_ready = Some(false);
                     port_down_streak = 0;
                     stable_hits = 0;
@@ -1082,7 +708,7 @@ fn main() {
                 &reload_ev,
                 &mem_rescue_ev,
                 &tz_sync_ev,
-                stable_poll_ms,
+                stable_poll_ms.max(60_000),
             );
             if wait_out.stop {
                 request_stop();
@@ -1140,6 +766,14 @@ fn main() {
 
         let mut next_wait_ms = base_poll_ms;
         if port_ready {
+            if last_profile_sha256.is_none() {
+                last_profile_sha256 = resolve_bridge_profile(
+                    &root,
+                    &setup_dir,
+                    &policy.network_profile.supervisor_policy,
+                )
+                .and_then(|p| compute_bridge_profile_sha256_validated(&p));
+            }
             port_down_streak = 0;
             bridge_retry_not_before = None;
             stable_hits = stable_hits.saturating_add(1);
@@ -1211,6 +845,7 @@ fn main() {
                         );
                         err_offset = 0;
                         let start_ts = Instant::now();
+                        last_profile_sha256 = compute_bridge_profile_sha256_validated(&prof);
                         child = spawn_proxybridge(&exe, &prof, &root, &bridge_log, &bridge_err);
                         let mut bound = false;
                         if child.is_some() {

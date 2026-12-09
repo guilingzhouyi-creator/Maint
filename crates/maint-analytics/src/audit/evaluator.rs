@@ -208,7 +208,7 @@ where
         None,
         format!("wildcardViolationsEmpty={wild_ok}"),
     );
-    let clash_on = nv_val
+    let proxy_on = nv_val
         .get("proxyOnline")
         .and_then(Value::as_bool)
         .unwrap_or(false);
@@ -217,7 +217,7 @@ where
         .and_then(Value::as_bool)
         .unwrap_or(true);
     let pb_ok = !bridge_expected
-        || !clash_on
+        || !proxy_on
         || (nv_val
             .get("supervisorMutexAlive")
             .and_then(Value::as_bool)
@@ -233,12 +233,12 @@ where
     };
     let detail = if hygiene_ok {
         format!(
-            "clash={clash_on} bridgeExpected={bridge_expected} supervisorAlive={} winDivert={} proxyHygiene=OK{tz_suffix}",
+            "upstreamProxy={proxy_on} bridgeExpected={bridge_expected} supervisorAlive={} winDivert={} proxyHygiene=OK{tz_suffix}",
             nv_val["supervisorMutexAlive"], nv_val["winDivertRunning"]
         )
     } else {
         format!(
-            "clash={clash_on} bridgeExpected={bridge_expected} supervisorAlive={} winDivert={} proxyHygiene=[{}]{tz_suffix}",
+            "upstreamProxy={proxy_on} bridgeExpected={bridge_expected} supervisorAlive={} winDivert={} proxyHygiene=[{}]{tz_suffix}",
             nv_val["supervisorMutexAlive"],
             nv_val["winDivertRunning"],
             hygiene_issues.join(", ")
@@ -603,11 +603,13 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
             .is_some_and(|pid| !procs.contains_pid(pid) && inf_health.is_none());
         let unload_ttl = policy.inference_governance.resolved_max_idle_unload_sec();
         let inf_stalled = inf_health.as_ref().is_some_and(|hv| {
+            // INTEROP_EXTERNAL: external local inference server /health payload accepts snake_case and camelCase keys.
             let active = hv
                 .get("active_requests")
                 .or_else(|| hv.get("activeRequests"))
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            // INTEROP_EXTERNAL: external inference server loaded model list.
             let loaded = hv
                 .get("loaded_models")
                 .or_else(|| hv.get("loadedModels"))
@@ -626,6 +628,7 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
                     },
                     Vec::len,
                 );
+            // INTEROP_EXTERNAL: external inference server idle duration.
             let idle_s = hv
                 .get("idle_sec")
                 .or_else(|| hv.get("idleSec"))

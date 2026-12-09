@@ -60,8 +60,8 @@ impl From<CliAuditScope> for AuditScope {
     about = "Unified Rust PC Maintenance & Network Governance CLI"
 )]
 pub(crate) struct Cli {
-    /// Maintenance home directory (aliases: --home, --main-dir; auto-discovered if omitted)
-    #[arg(long = "home", alias = "main-dir", global = true)]
+    /// Maintenance home directory (auto-discovered if omitted)
+    #[arg(long = "home", global = true)]
     pub(crate) main_dir: Option<PathBuf>,
     #[arg(long, global = true)]
     pub(crate) out_dir: Option<PathBuf>,
@@ -139,8 +139,6 @@ pub(crate) enum Cmd {
         scope: CliAuditScope,
         #[arg(long)]
         no_wsl: bool,
-        #[arg(long)]
-        json_only: bool,
         #[arg(long)]
         include_context: bool,
         #[arg(long)]
@@ -256,8 +254,6 @@ pub(crate) enum Cmd {
         #[arg(long)]
         full_ledger_sync: bool,
         #[arg(long)]
-        json_only: bool,
-        #[arg(long)]
         agent: Option<String>,
         #[arg(long)]
         search: Option<String>,
@@ -274,8 +270,6 @@ pub(crate) enum Cmd {
     Context {
         #[arg(long)]
         force_refresh: bool,
-        #[arg(long)]
-        json_only: bool,
     },
     /// Synchronize session highlights with external memory bridge (`devmem_bridge.py`)
     SyncDevmem {
@@ -287,13 +281,16 @@ pub(crate) enum Cmd {
         wake_gpu: bool,
         #[arg(long, default_value_t = 40)]
         max_insert: u32,
-        #[arg(long)]
-        json_only: bool,
     },
     /// Verify managed `ports.json`, WinNAT excluded ranges, PortProxy, and loopback bindings
     NetVerify {
         #[arg(long)]
         setup_dir: Option<PathBuf>,
+    },
+    /// Manage declarative third-party network stacks, `.pbprofile` rule composition, and companion routing env
+    NetStacks {
+        #[command(subcommand)]
+        action: NetStacksCmd,
     },
     /// Probe active proxy runtime and OS/toolchain/WSL timezone drift or conflicts
     TzProbe {
@@ -533,9 +530,6 @@ pub(crate) enum Cmd {
         /// Emit standardized CNCF CloudEvents v1.0 push event to `push-stream.jsonl`, Named Pipe/SSE, webhooks, and OTLP endpoints
         #[arg(long)]
         push: bool,
-        /// Print raw JSON payload (alias of `--format json`)
-        #[arg(long)]
-        json_only: bool,
     },
     /// Inspect, schema-check, patch (`.local.json`), and reset all 7 Maint config targets (T1 gated)
     Config {
@@ -582,6 +576,43 @@ pub(crate) enum Cmd {
     },
     #[cfg(feature = "testing")]
     SelfTest,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum NetStacksCmd {
+    /// Inspect merged network stacks, compiled `.pbprofile` hash/diff, rule provenance, and process conflicts
+    Status,
+    /// Register or update a declarative `NetworkStackSpec` in `network-stacks.local.json` or `third-party-extensions.json` (`--user-scope`)
+    Register {
+        /// Inline JSON payload conforming to `NetworkStackSpec`
+        #[arg(long)]
+        spec_json: Option<String>,
+        /// Path to a JSON file conforming to `NetworkStackSpec`
+        #[arg(long)]
+        spec_file: Option<PathBuf>,
+        /// Persist into Medium-IL `config\third-party-extensions.json` instead of High-IL `network-stacks.local.json`
+        #[arg(long)]
+        user_scope: bool,
+    },
+    /// Remove a registered `NetworkStackSpec` by ID (use `--approve` to persist)
+    Remove {
+        #[arg(long)]
+        id: String,
+        /// Remove from Medium-IL `config\third-party-extensions.json` instead of `network-stacks.local.json`
+        #[arg(long)]
+        user_scope: bool,
+    },
+    /// Preview or atomically compile `.pbprofile` + process aliases and trigger daemon hot reload (use `--approve` to persist)
+    Sync {
+        /// Restore the `.lkg` backup snapshot of the active `.pbprofile`
+        #[arg(long)]
+        rollback: bool,
+    },
+    /// Inspect resolved runtime environment mutations (`unsetVars`, `setVars`, `processAliases`) for a network stack ID
+    Env {
+        #[arg(long)]
+        id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -885,14 +916,10 @@ pub(crate) enum ReportCmd {
         hours: i64,
         #[arg(long)]
         include_live: bool,
-        #[arg(long)]
-        json_only: bool,
     },
     Gc {
         #[arg(long)]
         sync_history: bool,
-        #[arg(long)]
-        json_only: bool,
     },
     Logs {
         #[arg(long, default_value_t = 24)]
@@ -912,8 +939,6 @@ pub(crate) enum ReportCmd {
         scope: String,
         #[arg(long)]
         no_external: bool,
-        #[arg(long)]
-        json_only: bool,
     },
     #[cfg(feature = "telemetry-digest")]
     Digest {
@@ -931,8 +956,6 @@ pub(crate) enum ReportCmd {
         bucket: Option<String>,
         #[arg(long, default_value = "json")]
         export_spec: String,
-        #[arg(long)]
-        json_only: bool,
     },
 }
 

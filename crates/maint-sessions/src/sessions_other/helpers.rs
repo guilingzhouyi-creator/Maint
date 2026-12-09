@@ -50,6 +50,7 @@ pub(super) fn extract_content_text(v: Option<&Value>) -> String {
                 if let Some(s) = item.as_str() {
                     parts.push(s.to_owned());
                 } else if item.is_object() {
+                    // INTEROP_EXTERNAL: external assistant content blocks store string in `text`, `content`, or `output`.
                     let t = val_str(item, "text")
                         .or_else(|| val_str(item, "content"))
                         .or_else(|| val_str(item, "output"))
@@ -61,6 +62,7 @@ pub(super) fn extract_content_text(v: Option<&Value>) -> String {
             }
             parts.join("\n")
         }
+        // INTEROP_EXTERNAL: external content objects store string in `text` or `content`.
         Value::Object(_) => val_str(val, "text")
             .or_else(|| val_str(val, "content"))
             .unwrap_or_default(),

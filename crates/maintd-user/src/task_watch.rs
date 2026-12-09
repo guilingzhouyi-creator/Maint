@@ -1,6 +1,6 @@
-use maint_analytics::audit::SCHED_NON_FAILURE_CODES;
 use maint_core::config::{Policy, ScheduledTaskTemplateSpec};
 use maint_core::logging::{LogLevel, MaintEvent, MaintEventMeta};
+use maint_core::SCHED_NON_FAILURE_CODES;
 use maint_win32::network_win::append_user_log_cfg;
 use maint_win32::os_env::{
     write_maint_event, write_maint_event_meta, write_third_party_component_log_file_only,

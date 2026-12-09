@@ -30,6 +30,7 @@ pub mod json_val;
 pub mod logging;
 pub mod manual;
 pub mod math;
+pub mod network_stacks;
 pub mod pal;
 pub mod pool;
 pub mod probe_ir;
@@ -80,15 +81,14 @@ pub use config::{
     expand_home_and_env, normalize_win_path, ActionTier, AgentAdapterSpec, AppLogRetentionCfg,
     CleanBehaviorCfg, CompanionLivenessProbeSpec, CompanionSupervisorSpec, CompanionWatchReloadCfg,
     ContextGovCfg, CustomCommandMeasureSpec, CustomProjectMarkerSpec, DeployPipelineCfg,
-    DetectedProxyEndpoint, DevMemorySyncCfg, DnsDohConfig, DnsHealthState, DocsContractCfg,
-    ElevationRegistry, GovernanceMatrix, HardwareGuardCfg, HomePaths, HotReloadCfg,
-    InferenceGovCfg, LedgerCategoryRuleSpec, LocaleTriplet, LoggingPolicy, MemoryBridgeCfg,
-    MonitoredPluginSpec, NormalizedPortEntry, NormalizedPortMap, NormalizedPortSummary,
-    OrphanPruneRuleSpec, OutPaths, PathPrefixTrie, Policy, PortAppCategory, PortClassification,
-    PortsConfig, ProxySetupPaths, ProxyTransportKind, RepoPaths, RuntimeMonCfg, RuntimePoolsCfg,
-    ScheduledTaskTemplateSpec, TaskHealthPolicyCfg, TasksCatalogCfg, TelemetryDigestCfg,
-    ThirdPartyLogCfg, WslGovCfg, DEFAULT_CASCADE_NO_PROXY, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
-    DEFAULT_WSL_PROXY_SCRIPT,
+    DetectedProxyEndpoint, DnsDohConfig, DnsHealthState, DocsContractCfg, ElevationRegistry,
+    GovernanceMatrix, HardwareGuardCfg, HomePaths, HotReloadCfg, InferenceGovCfg,
+    LedgerCategoryRuleSpec, LocaleTriplet, LoggingPolicy, MemoryBridgeCfg, MonitoredPluginSpec,
+    NormalizedPortEntry, NormalizedPortMap, NormalizedPortSummary, OrphanPruneRuleSpec, OutPaths,
+    PathPrefixTrie, Policy, PortAppCategory, PortClassification, PortsConfig, ProxySetupPaths,
+    ProxyTransportKind, RepoPaths, RuntimeMonCfg, RuntimePoolsCfg, ScheduledTaskTemplateSpec,
+    TaskHealthPolicyCfg, TasksCatalogCfg, TelemetryDigestCfg, ThirdPartyLogCfg, WslGovCfg,
+    DEFAULT_CASCADE_NO_PROXY, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR, DEFAULT_WSL_PROXY_SCRIPT,
 };
 pub use discovery::{
     maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution,
@@ -96,16 +96,16 @@ pub use discovery::{
 pub use error::{MaintError, MaintErrorEnvelope, Result};
 pub use json_val::{val_bool, val_f64, val_i64, val_str, val_str_arr};
 pub use logging::{
-    append_raw, append_rotating_component_lines_with, append_rotating_component_log,
-    append_third_party_component_lines_no_mirror_with, append_third_party_component_lines_with,
-    append_third_party_component_log, append_third_party_component_log_with_mirror,
-    component_source_scope, compress_file_to_gz, current_trace_context,
-    flush_pending_rotated_archives, for_each_line_memchr, for_each_matching_line_memchr,
-    format_utc_compact_iso, get_line_utc, is_third_party_component, log_metrics_snapshot,
-    new_op_id, new_trace_id, parse_utc_datetime, read_any_log_lines, rotate_log_file,
-    utc_compact_iso_stamp, write_maint_event_meta_with, write_maint_event_with,
-    AppendComponentLogOpts, LogLevel, LogRuntimeSnapshot, MaintEvent, MaintEventMeta, TraceContext,
-    TraceScope, UTC_COMPACT_ISO_FMT,
+    append_raw, append_rotating_component_lines_locked, append_rotating_component_lines_with,
+    append_rotating_component_log, append_third_party_component_lines_no_mirror_with,
+    append_third_party_component_lines_with, append_third_party_component_log,
+    append_third_party_component_log_with_mirror, component_source_scope, compress_file_to_gz,
+    current_trace_context, flush_pending_rotated_archives, for_each_any_log_line,
+    for_each_line_memchr, for_each_matching_line_memchr, format_utc_compact_iso, get_line_utc,
+    is_third_party_component, log_metrics_snapshot, new_op_id, new_trace_id, parse_utc_datetime,
+    read_any_log_lines, rotate_log_file, utc_compact_iso_stamp, write_maint_event_meta_with,
+    write_maint_event_with, AppendComponentLogOpts, LogLevel, LogRuntimeSnapshot, MaintEvent,
+    MaintEventMeta, TraceContext, TraceScope, UTC_COMPACT_ISO_FMT,
 };
 pub use manual::{
     append_manual_history_line, archive_excess_history_entries, update_manual_snapshot_line,
@@ -117,6 +117,14 @@ pub use math::{
     strip_exe_suffix, unix_secs_to_filetime_100ns, BoundedRing, BoundedTopK, RunningStats,
     BYTES_PER_GIB, BYTES_PER_KIB, BYTES_PER_MIB, FILETIME_TICKS_PER_SEC,
     UNIX_EPOCH_IN_FILETIME_SECS,
+};
+pub use network_stacks::{
+    compile_network_stacks, load_admin_network_stacks, merge_network_stacks,
+    resolve_companion_network_env, save_admin_network_stacks_local, validate_network_stack_spec,
+    validate_network_stacks_doc, CompiledNetworkStacks, NetworkEnvPolicySpec, NetworkNoProxyMode,
+    NetworkProcessAliasSpec, NetworkRouteMode, NetworkRuleProvenance, NetworkRuleSpec,
+    NetworkStackConflict, NetworkStackSpec, NetworkStacksDoc, PbProxyConfig, PbProxyRule,
+    ProxyBridgeProfileDoc, ResolvedCompanionNetwork, NETWORK_STACKS_SCHEMA,
 };
 pub use pal::{
     with_lock_port, ClockPort, CommandOutput, DirEntryMeta, FileSystemPort, HttpPort, LockPort,
@@ -161,7 +169,8 @@ pub use rules::{
     merge_zone_specs, resolve_origin_path, should_activate_rule_detect, validate_matcher_spec,
     validate_zones_and_rules, validate_zones_rules_and_autogc, AcPatternMatcher,
     AutoGcPathRuleSpec, HostPathEnv, PathOriginSpec, RecognitionZoneSpec, RegisteredRuleSpec,
-    RuleMatcherSpec, ZONE_AI_AGENTS, ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
+    RuleMatcherSpec, SCHED_NON_FAILURE_CODES, ZONE_AI_AGENTS, ZONE_CACHES_BLINDSPOT,
+    ZONE_DEV_DRIVE, ZONE_OS_TEMP,
 };
 pub use store::{read_tail_lines, write_capped_lines, RollingStore};
 pub use sync::{

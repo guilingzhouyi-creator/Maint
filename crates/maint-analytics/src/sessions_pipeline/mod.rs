@@ -5,10 +5,7 @@ mod quarantine;
 pub mod report;
 mod subagent_gc;
 
-pub use adapters::{
-    default_agent_adapters, resolve_effective_adapters, resolve_effective_adapters_for_home,
-    MagpieRequestArchiveCands, ReclaimCandidateItem,
-};
+pub use adapters::{default_agent_adapters, MagpieRequestArchiveCands, ReclaimCandidateItem};
 pub use lifecycle::{run_session_lifecycle_tick, SessionLifecycleOpts, SessionLifecycleReport};
 pub(crate) use subagent_gc::run_subagent_gc_for_autogc;
 
@@ -20,17 +17,17 @@ use backfill::{build_session_rollup_inputs, probe_wof_and_sync_catalog};
 use quarantine::quarantine_safe_reclaim_candidates;
 use report::{build_unified_reports_and_summary, ReportBuildInput};
 
-use crate::sessions_catalog::{
-    load_parse_cache_lru, open_sessions_catalog, save_parse_cache_diff_lru,
-};
-use crate::sessions_core::WorkspaceNormCfg;
-use crate::usage_ledger::{
-    build_token_analytics, compact_api_calls_before_days, get_session_token_map, ingest_magpie_csv,
-    now_unix_secs, open_ledger, upsert_session_rollups, usage_ledger_db_path, IngestStats,
-};
 use maint_core::config::catalog::EXE_MAGPIE;
 use maint_core::config::{AgentStorageGovCfg, OutPaths, Policy};
 use maint_core::error::Result;
+use maint_sessions::sessions_catalog::{
+    load_parse_cache_lru, open_sessions_catalog, save_parse_cache_diff_lru,
+};
+use maint_sessions::sessions_core::WorkspaceNormCfg;
+use maint_sessions::usage_ledger::{
+    build_token_analytics, compact_api_calls_before_days, get_session_token_map, ingest_magpie_csv,
+    now_unix_secs, open_ledger, upsert_session_rollups, usage_ledger_db_path, IngestStats,
+};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -180,16 +177,20 @@ pub(crate) fn run_unified_pipeline_with_backfill(
         .map(PathBuf::from)
         .unwrap_or_else(|_| opts.home.join("AppData").join("Roaming"));
 
-    let adapters =
-        resolve_effective_adapters_for_home(opts.policy, opts.home, &roam_app, opts.main_dir)
-            .into_iter()
-            .filter(|ad| {
-                target_agents.is_empty()
-                    || target_agents
-                        .iter()
-                        .any(|f| f.trim().eq_ignore_ascii_case(&ad.id))
-            })
-            .collect::<Vec<_>>();
+    let adapters = crate::discovery::resolve_effective_adapters_for_home(
+        opts.policy,
+        opts.home,
+        &roam_app,
+        opts.main_dir,
+    )
+    .into_iter()
+    .filter(|ad| {
+        target_agents.is_empty()
+            || target_agents
+                .iter()
+                .any(|f| f.trim().eq_ignore_ascii_case(&ad.id))
+    })
+    .collect::<Vec<_>>();
     let active_gw = opts
         .policy
         .and_then(|p| p.session_governance.active_gateway());
@@ -225,7 +226,7 @@ pub(crate) fn run_unified_pipeline_with_backfill(
             .filter(|s| !s.trim().is_empty())
             .unwrap_or(EXE_MAGPIE);
         let gw_args: &[String] = active_gw.map_or(&[], |g| g.usage_csv_args.as_slice());
-        let (ct, w) = crate::usage_ledger::ingest::pull_magpie_usage_incremental_with_args(
+        let (ct, w) = maint_sessions::usage_ledger::ingest::pull_magpie_usage_incremental_with_args(
             &ledger_con,
             gw_exe,
             gw_args,
@@ -259,7 +260,7 @@ pub(crate) fn run_unified_pipeline_with_backfill(
             if !p.session_governance.noise_keywords.is_empty() {
                 p.session_governance.noise_keywords.as_slice()
             } else {
-                p.dev_memory_sync.noise_keywords.as_slice()
+                p.memory_bridge.noise_keywords.as_slice()
             }
         })
         .unwrap_or(&[]);
@@ -315,7 +316,7 @@ pub(crate) fn run_unified_pipeline_with_backfill(
     let retain_days = opts
         .policy
         .map_or(0, |p| p.session_governance.ledger_retain_days);
-    if opts.mode != "audit-only" && retain_days > 0 {
+    if opts.mode != "audit" && retain_days > 0 {
         let _ = compact_api_calls_before_days(&ledger_con, retain_days, Some(now_ts));
     }
     let tok_res = build_token_analytics(&ledger_con, opts.out_dir, ingest_stats, Some(now_ts))?;
@@ -430,7 +431,7 @@ mod tests {
         }];
         let cands = vec![
             ReclaimCandidateItem {
-                rule_id: "agy.subagent_archived".to_owned(),
+                rule_id: maint_core::config::catalog::RULE_SESSION_SUBAGENT_COLD.to_owned(),
                 agent: "antigravity".to_owned(),
                 title: "undistilled cold".to_owned(),
                 path: user_home.join(".codex").display().to_string(),
@@ -450,7 +451,7 @@ mod tests {
                 parent_active: false,
             },
             ReclaimCandidateItem {
-                rule_id: "agy.subagent_archived".to_owned(),
+                rule_id: maint_core::config::catalog::RULE_SESSION_SUBAGENT_COLD.to_owned(),
                 agent: "antigravity".to_owned(),
                 title: "distilled cold".to_owned(),
                 path: user_home.join(".codex").display().to_string(),

@@ -92,7 +92,7 @@ fn standalone_home_init_audit_clean_and_env_discovery() {
         .arg(home)
         .arg("--out-dir")
         .arg(out_dir)
-        .args(["audit", "--scope", "Quick", "--no-wsl", "--json-only"])
+        .args(["audit", "--scope", "Quick", "--no-wsl", "--format", "json"])
         .output();
     assert!(audit_out.is_ok(), "failed to spawn maint audit");
     let Ok(audit_res) = audit_out else {

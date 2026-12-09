@@ -1,9 +1,11 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, UdpSocket};
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP6ROW_OWNER_PID, MIB_TCPROW_OWNER_PID,
-    MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID,
+    MIB_UDPROW_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, TCP_TABLE_OWNER_PID_LISTENER,
+    UDP_TABLE_OWNER_PID,
 };
 use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
@@ -462,37 +464,33 @@ pub fn query_listening_port_set() -> HashSet<u16> {
     let mut ports = HashSet::new();
     let mut buf = maint_core::global_io_buffer_pool().acquire();
     for af in [AF_INET as u32, AF_INET6 as u32] {
-        let mut sz = 0u32;
-        // SAFETY: probe buffer size for extended TCP table.
-        unsafe {
-            let _ = GetExtendedTcpTable(
-                std::ptr::null_mut(),
-                &mut sz,
-                0,
-                af,
-                TCP_TABLE_OWNER_PID_ALL,
-                0,
-            );
-        }
-        if sz < 4 {
-            continue;
-        }
-        let need = sz as usize + 4096;
-        if buf.len() < need {
-            buf.resize(need, 0);
-        }
         let mut act_sz = buf.len() as u32;
-        // SAFETY: `buf` sized cleanly for `GetExtendedTcpTable`.
-        let rc = unsafe {
+        // SAFETY: `buf` is a pre-sized pooled buffer (64 KiB+); try single-call `TCP_TABLE_OWNER_PID_LISTENER` first.
+        let mut rc = unsafe {
             GetExtendedTcpTable(
                 buf.as_mut_ptr().cast(),
                 &mut act_sz,
                 0,
                 af,
-                TCP_TABLE_OWNER_PID_ALL,
+                TCP_TABLE_OWNER_PID_LISTENER,
                 0,
             )
         };
+        if rc == ERROR_INSUFFICIENT_BUFFER && (act_sz as usize) > buf.len() {
+            buf.resize((act_sz as usize).saturating_add(4096), 0);
+            act_sz = buf.len() as u32;
+            // SAFETY: resized `buf` fits `act_sz` bytes cleanly.
+            rc = unsafe {
+                GetExtendedTcpTable(
+                    buf.as_mut_ptr().cast(),
+                    &mut act_sz,
+                    0,
+                    af,
+                    TCP_TABLE_OWNER_PID_LISTENER,
+                    0,
+                )
+            };
+        }
         if rc != 0 || (act_sz as usize) < 4 {
             continue;
         }
@@ -509,9 +507,7 @@ pub fn query_listening_port_set() -> HashSet<u16> {
                             .cast::<MIB_TCPROW_OWNER_PID>(),
                     )
                 };
-                if row.dwState == crate::constants::TCP_STATE_LISTEN {
-                    ports.insert(u16::from_be((row.dwLocalPort & 0xFFFF) as u16));
-                }
+                ports.insert(u16::from_be((row.dwLocalPort & 0xFFFF) as u16));
             }
         } else {
             let row_sz = std::mem::size_of::<MIB_TCP6ROW_OWNER_PID>();
@@ -525,9 +521,7 @@ pub fn query_listening_port_set() -> HashSet<u16> {
                             .cast::<MIB_TCP6ROW_OWNER_PID>(),
                     )
                 };
-                if row.dwState == crate::constants::TCP_STATE_LISTEN {
-                    ports.insert(u16::from_be((row.dwLocalPort & 0xFFFF) as u16));
-                }
+                ports.insert(u16::from_be((row.dwLocalPort & 0xFFFF) as u16));
             }
         }
     }

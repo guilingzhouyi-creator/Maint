@@ -1,8 +1,6 @@
 use super::adapters::ReclaimCandidateItem;
 use super::quarantine::quarantine_selected_items;
 use super::UnifiedReclaimExecItem;
-use crate::sessions_archive::seal_cold_session;
-use crate::sessions_catalog::{mark_sessions_reclaimed, open_sessions_catalog};
 use maint_core::config::catalog::{
     ACTION_KIND_SEAL_COLD_ARCHIVE, RULE_SESSION_BRAIN_SCRATCH, RULE_SESSION_LOGS_CHUNKS,
     RULE_SESSION_SUBAGENT_ARTIFACTS, RULE_SESSION_SUBAGENT_COLD, RULE_SESSION_SYSGEN_SHARDS,
@@ -11,6 +9,8 @@ use maint_core::config::catalog::{
 use maint_core::config::{OutPaths, Policy, SubAgentGcCfg};
 use maint_core::math::round_n;
 use maint_core::FastHashSet;
+use maint_sessions::sessions_archive::seal_cold_session;
+use maint_sessions::sessions_catalog::{mark_sessions_reclaimed, open_sessions_catalog};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn resolve_effective_subagent_gc_mode<'a>(

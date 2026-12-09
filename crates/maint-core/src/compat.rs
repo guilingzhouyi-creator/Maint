@@ -44,9 +44,11 @@ pub struct CompatEntry {
 pub struct CompatBudgetCeiling {
     pub milestone: &'static str,
     pub max_serde_aliases: usize,
+    pub max_cli_aliases: usize,
     pub max_unregistered_brand_refs: usize,
     pub max_unregistered_drive_proxy_keys: usize,
     pub max_unregistered_storage_shims: usize,
+    pub max_dual_read_fallbacks: usize,
     pub max_registered_migrator_hits: usize,
     pub max_expired_entries: usize,
 }
@@ -55,22 +57,26 @@ impl CompatBudgetCeiling {
     #[must_use]
     pub const fn satisfied_by(&self, metrics: &CompatDimensionMetrics) -> bool {
         metrics.serde_aliases <= self.max_serde_aliases
+            && metrics.cli_aliases <= self.max_cli_aliases
             && metrics.unregistered_brand_refs <= self.max_unregistered_brand_refs
             && metrics.unregistered_drive_proxy_keys <= self.max_unregistered_drive_proxy_keys
             && metrics.unregistered_storage_shims <= self.max_unregistered_storage_shims
+            && metrics.dual_read_fallbacks <= self.max_dual_read_fallbacks
             && metrics.registered_migrator_hits <= self.max_registered_migrator_hits
             && metrics.expired_entries <= self.max_expired_entries
     }
 }
 
 /// Ratchet ceiling after architecture purification:
-/// zero runtime aliases, zero unregistered brand/drive/storage shims, and zero migration bridges.
+/// zero runtime aliases, zero CLI aliases, zero dual-read fallbacks, zero unregistered brand/drive/storage shims, and zero migration bridges.
 pub const CURRENT_COMPAT_BUDGET: CompatBudgetCeiling = CompatBudgetCeiling {
-    milestone: "v0.28.0-architecture-pure",
+    milestone: "v1.0.0-clean-contract",
     max_serde_aliases: 0,
+    max_cli_aliases: 0,
     max_unregistered_brand_refs: 0,
     max_unregistered_drive_proxy_keys: 0,
     max_unregistered_storage_shims: 0,
+    max_dual_read_fallbacks: 0,
     max_registered_migrator_hits: 0,
     max_expired_entries: 0,
 };
@@ -111,9 +117,11 @@ pub struct CompatViolation {
 #[serde(rename_all = "camelCase")]
 pub struct CompatDimensionMetrics {
     pub serde_aliases: usize,
+    pub cli_aliases: usize,
     pub unregistered_brand_refs: usize,
     pub unregistered_drive_proxy_keys: usize,
     pub unregistered_storage_shims: usize,
+    pub dual_read_fallbacks: usize,
     pub registered_migrator_hits: usize,
     pub expired_entries: usize,
 }
@@ -144,6 +152,9 @@ const UNREGISTERED_DRIVE_PROXY_PATTERNS: &[&str] = &[
     "rUsnNext",
     "clashOnline",
     "clash_online",
+    "clash_detected",
+    "clash=",
+    "DEFAULT_USER_CLASH_WARMUP_SEC",
     "c_free_gb",
     "r_free_gb",
     "r_drive_breakdown_gb",
@@ -168,6 +179,16 @@ const UNREGISTERED_STORAGE_SHIM_PATTERNS: &[&str] = &[
     "LEGACY_OUT_SHIMS",
     "LEGACY_HOME_SHIMS",
     "LEGACY_HOME_DIRS",
+    "dev_memory_sync",
+    "devMemorySync",
+    "DevMemorySyncCfg",
+    "REL_MEMORY_BRIDGE",
+    "REL_OPTIONAL_MEMORY_BRIDGE",
+    "audit-only",
+    "IDLE_OR_LEGACY_WARM",
+    "--json-only",
+    "--main-dir",
+    "compact_legacy",
 ];
 
 const UNREGISTERED_BRAND_PATTERNS: &[&str] = &[
@@ -204,6 +225,12 @@ fn collect_repo_scan_files(repo_root: &Path) -> Vec<std::path::PathBuf> {
         .join("agent_catalog.default.json");
     if catalog_json.is_file() {
         out.push(catalog_json);
+    }
+    for root_cfg in [".mcp.json", ".mcp.json.example"] {
+        let p = repo_root.join(root_cfg);
+        if p.is_file() {
+            out.push(p);
+        }
     }
     while let Some(dir) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else {
@@ -252,12 +279,55 @@ fn contains_legacy_brand_without_repo_slug(line: &str, pat: &str) -> bool {
     false
 }
 
-fn line_has_serde_alias(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.starts_with("//") {
+fn paren_delta(s: &str) -> isize {
+    let mut d = 0isize;
+    let mut in_str = false;
+    let mut esc = false;
+    for b in s.bytes() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'(' => d += 1,
+            b')' => d -= 1,
+            _ => {}
+        }
+    }
+    d
+}
+
+fn line_has_alias_key(trimmed: &str) -> bool {
+    let compact: String = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    compact.contains("alias=")
+        || compact.contains("visible_alias=")
+        || compact.contains("short_alias=")
+}
+
+fn line_has_json_dual_read_fallback(trimmed: &str) -> bool {
+    if !trimmed.contains(".or_else(||") {
         return false;
     }
-    trimmed.contains("#[serde(") && trimmed.contains("alias =")
+    let compact: String = trimmed
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
+    compact.contains(".or_else(||val_str(")
+        || compact.contains(".or_else(||val_f64(")
+        || compact.contains(".or_else(||val_i64(")
+        || compact.contains(".or_else(||val_bool(")
+        || compact.contains(".or_else(||val_str_arr(")
+        || (compact.contains(".or_else(||") && compact.contains(".get(\""))
 }
 
 /// Inspect all compatibility layers and enforce `COMPAT_REGISTRY` + `CURRENT_COMPAT_BUDGET` fail-closed.
@@ -305,9 +375,11 @@ fn evaluate_compat_workspace_with_spec(
     let mut entry_hits: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut metrics = CompatDimensionMetrics {
         serde_aliases: 0,
+        cli_aliases: 0,
         unregistered_brand_refs: 0,
         unregistered_drive_proxy_keys: 0,
         unregistered_storage_shims: 0,
+        dual_read_fallbacks: 0,
         registered_migrator_hits: 0,
         expired_entries: 0,
     };
@@ -322,22 +394,79 @@ fn evaluate_compat_workspace_with_spec(
         let Ok(raw) = fs::read_to_string(file) else {
             continue;
         };
+        let is_rs = rel.ends_with(".rs");
+        let lines: Vec<&str> = raw.lines().collect();
+        let mut serde_attr_depth = 0isize;
+        let mut cli_attr_depth = 0isize;
 
-        for (idx, line) in raw.lines().enumerate() {
+        for (idx, line) in lines.iter().copied().enumerate() {
             let line_no = idx + 1;
+            let trimmed = line.trim();
+            let is_comment = trimmed.starts_with("//");
 
-            // T1: #[serde(..., alias = ...)] attributes.
-            if line_has_serde_alias(line) {
-                metrics.serde_aliases += 1;
-                violations.push(CompatViolation {
-                    code: "SERDE_ALIAS_BUDGET_EXCEEDED",
-                    dimension: "ConfigAlias",
-                    file: rel.clone(),
-                    line: line_no,
-                    pattern: "serde(alias = ...)".to_owned(),
-                    message: "Unregistered #[serde(alias = ...)] violates clean-baseline zero-alias threshold.".to_owned(),
-                    remediation: "Normalize field names directly in canonical schema without serde aliases.".to_owned(),
-                });
+            if is_rs && !is_comment {
+                // T1: multi-line #[serde(..., alias = ...)] attributes.
+                if serde_attr_depth > 0 || trimmed.contains("#[serde(") {
+                    serde_attr_depth += paren_delta(trimmed);
+                    if line_has_alias_key(trimmed) {
+                        metrics.serde_aliases += 1;
+                        violations.push(CompatViolation {
+                            code: "SERDE_ALIAS_BUDGET_EXCEEDED",
+                            dimension: "ConfigAlias",
+                            file: rel.clone(),
+                            line: line_no,
+                            pattern: "serde(alias = ...)".to_owned(),
+                            message: "Unregistered #[serde(alias = ...)] violates clean-baseline zero-alias threshold.".to_owned(),
+                            remediation: "Normalize field names directly in canonical schema without serde aliases.".to_owned(),
+                        });
+                    }
+                    if serde_attr_depth < 0 {
+                        serde_attr_depth = 0;
+                    }
+                }
+
+                // T6a: Clap #[arg(... alias = ...)] / #[command(...)] aliases.
+                if cli_attr_depth > 0
+                    || trimmed.contains("#[arg(")
+                    || trimmed.contains("#[command(")
+                {
+                    cli_attr_depth += paren_delta(trimmed);
+                    if line_has_alias_key(trimmed) {
+                        metrics.cli_aliases += 1;
+                        violations.push(CompatViolation {
+                            code: "CLI_ALIAS_BUDGET_EXCEEDED",
+                            dimension: "CliAlias",
+                            file: rel.clone(),
+                            line: line_no,
+                            pattern: "arg/command alias".to_owned(),
+                            message: "CLI flag/command alias violates zero-compat baseline.".to_owned(),
+                            remediation: "Use the canonical CLI flag name directly without alias/visible_alias.".to_owned(),
+                        });
+                    }
+                    if cli_attr_depth < 0 {
+                        cli_attr_depth = 0;
+                    }
+                }
+
+                // T6b: JSON `.or_else(|| v.get("...") / val_*(...))` dual-read fallbacks without explicit external-interop tag.
+                if line_has_json_dual_read_fallback(trimmed) {
+                    let lo = idx.saturating_sub(4);
+                    let tagged_external = lines[lo..=idx]
+                        .iter()
+                        .any(|l| l.contains("INTEROP_EXTERNAL:"));
+                    if !tagged_external {
+                        metrics.dual_read_fallbacks += 1;
+                        violations.push(CompatViolation {
+                            code: "UNREGISTERED_DUAL_READ_FALLBACK",
+                            dimension: "DataStorage",
+                            file: rel.clone(),
+                            line: line_no,
+                            pattern: ".or_else(|| json_key)".to_owned(),
+                            message: "Unannotated JSON dual-read fallback key found outside INTEROP_EXTERNAL boundary.".to_owned(),
+                            remediation: "Use canonical single schema key, or document `// INTEROP_EXTERNAL: <reason>` if parsing an external vendor schema.".to_owned(),
+                        });
+                    }
+                }
             }
 
             // Track hits for registered registry entries on their allowed files.
@@ -532,10 +661,24 @@ mod tests {
             r#"
 #[derive(serde::Deserialize)]
 struct Bad {
-    #[serde(alias = "oldName")]
+    #[serde(
+        alias = "oldName"
+    )]
     old_name: String,
     #[serde(rename = "cFreeGb")]
     sys_free: f64,
+}
+#[derive(clap::Parser)]
+struct BadCli {
+    #[arg(long = "home", alias = "main-dir")]
+    home: Option<String>,
+}
+fn bad_json(v: &serde_json::Value) -> Option<&str> {
+    v.get("newKey").or_else(|| v.get("oldKey")).and_then(|x| x.as_str())
+}
+fn ok_external_json(v: &serde_json::Value) -> Option<&str> {
+    // INTEROP_EXTERNAL: external GeoIP format variance
+    v.get("query").or_else(|| v.get("ip")).and_then(|x| x.as_str())
 }
 const OLD_DIR: &str = r"%LOCALAPPDATA%\PC-Maintenance";
 "#,
@@ -547,12 +690,22 @@ const OLD_DIR: &str = r"%LOCALAPPDATA%\PC-Maintenance";
         if let Ok(r) = rep {
             assert!(!r.ok);
             assert_eq!(r.metrics.serde_aliases, 1);
+            assert_eq!(r.metrics.cli_aliases, 1);
+            assert_eq!(r.metrics.dual_read_fallbacks, 1);
             assert_eq!(r.metrics.unregistered_brand_refs, 1);
             assert_eq!(r.metrics.unregistered_drive_proxy_keys, 1);
             assert!(r
                 .violations
                 .iter()
                 .any(|v| v.code == "SERDE_ALIAS_BUDGET_EXCEEDED"));
+            assert!(r
+                .violations
+                .iter()
+                .any(|v| v.code == "CLI_ALIAS_BUDGET_EXCEEDED"));
+            assert!(r
+                .violations
+                .iter()
+                .any(|v| v.code == "UNREGISTERED_DUAL_READ_FALLBACK"));
             assert!(r
                 .violations
                 .iter()

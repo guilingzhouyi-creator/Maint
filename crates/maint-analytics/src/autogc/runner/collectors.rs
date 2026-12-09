@@ -383,7 +383,7 @@ fn collect_cold_wof_and_sparse(
         total_cold_bytes: u64,
     }
     struct ColdAssetSink<'a> {
-        policy: &'a Policy,
+        protected_trie: &'a maint_core::PathPrefixTrie,
         cutoff_ft: u64,
         min_sparse_bytes: u64,
         auto_sparse: bool,
@@ -407,7 +407,7 @@ fn collect_cold_wof_and_sparse(
                 .parent_dir
                 .join(std::ffi::OsString::from_wide(entry.name_u16));
             let depth = p.components().count().saturating_sub(self.root_comps);
-            depth <= 6 && !self.policy.is_protected_path(&p)
+            depth <= 6 && !self.protected_trie.contains_or_is_descendant(&p)
         }
 
         fn on_file(&self, local: &mut Self::Local, entry: &maint_win32::KernelEntryRef<'_>) {
@@ -418,7 +418,7 @@ fn collect_cold_wof_and_sparse(
             let p = entry
                 .parent_dir
                 .join(std::ffi::OsString::from_wide(entry.name_u16));
-            if self.policy.is_protected_path(&p) {
+            if self.protected_trie.contains_or_is_descendant(&p) {
                 return;
             }
             let len = entry.logical_eof;
@@ -467,6 +467,7 @@ fn collect_cold_wof_and_sparse(
         }
     }
 
+    let protected_trie = policy.compiled_protected_trie();
     let min_cold_age_days = eff_autogc.resolved_wof_cold_min_age_days();
     let min_sparse_bytes = eff_autogc.resolved_sparse_punch_min_bytes();
     let cutoff_ft = if min_cold_age_days <= 0.0 {
@@ -484,11 +485,11 @@ fn collect_cold_wof_and_sparse(
             continue;
         }
         let root_p = PathBuf::from(&root_exp);
-        if !root_p.is_dir() || policy.is_protected_path(&root_p) {
+        if !root_p.is_dir() || protected_trie.contains_or_is_descendant(&root_p) {
             continue;
         }
         let sink = ColdAssetSink {
-            policy,
+            protected_trie: &protected_trie,
             cutoff_ft,
             min_sparse_bytes,
             auto_sparse: eff_autogc.auto_sparse_punch_cold,
@@ -586,75 +587,81 @@ fn collect_dedup_candidates(
             }
         }
     }
-    if eff_autogc.auto_dedup_refs_clone {
-        if let Some(ref dr) = ctx.dev_root_opt {
-            if maint_win32::filesystem_ntfs::is_refs_volume_path(dr) && !dedup_targets.contains(dr)
-            {
-                dedup_targets.push(dr.clone());
+    #[cfg(feature = "dedup")]
+    {
+        if eff_autogc.auto_dedup_refs_clone {
+            if let Some(ref dr) = ctx.dev_root_opt {
+                if maint_win32::filesystem_ntfs::is_refs_volume_path(dr)
+                    && !dedup_targets.contains(dr)
+                {
+                    dedup_targets.push(dr.clone());
+                }
             }
         }
-    }
-    for target_root in dedup_targets {
-        if let Ok(drep) = crate::dedup::run_dedup(
-            policy,
-            &crate::dedup::DedupOpts {
-                root: target_root,
-                min_kb: 256,
-                dry_run: true,
-                cache_dir: Some(out_dir.join("state")),
-                ..Default::default()
-            },
-        ) {
-            if drep.reclaimable_bytes == 0 {
-                continue;
-            }
-            for grp in drep.groups.into_iter().take(12) {
-                if grp.paths.len() < 2 {
+        for target_root in dedup_targets {
+            if let Ok(drep) = crate::dedup::run_dedup(
+                policy,
+                &crate::dedup::DedupOpts {
+                    root: target_root,
+                    min_kb: 256,
+                    dry_run: true,
+                    cache_dir: Some(out_dir.join("state")),
+                    ..Default::default()
+                },
+            ) {
+                if drep.reclaimable_bytes == 0 {
                     continue;
                 }
-                let is_refs = drep.is_refs_volume;
-                let id = state.alloc_id();
-                let count = grp.paths.len();
-                let first_path = grp.paths[0].clone();
-                state.sidecar.insert(id.clone(), grp.paths);
-                state.candidates.push(build_candidate(CandidateSpec {
-                    id: id.clone(),
-                    category: if is_refs {
-                        "RefsBlockClone"
-                    } else {
-                        "NtfsImmutableHardlink"
-                    },
-                    title: format!(
-                        "{} 重复资产去重 ({count} 副本)",
-                        if is_refs {
-                            "ReFS CoW"
+                for grp in drep.groups.into_iter().take(12) {
+                    if grp.paths.len() < 2 {
+                        continue;
+                    }
+                    let is_refs = drep.is_refs_volume;
+                    let id = state.alloc_id();
+                    let count = grp.paths.len();
+                    let first_path = grp.paths[0].clone();
+                    state.sidecar.insert(id.clone(), grp.paths);
+                    state.candidates.push(build_candidate(CandidateSpec {
+                        id: id.clone(),
+                        category: if is_refs {
+                            "RefsBlockClone"
                         } else {
-                            "NTFS只读硬链接"
-                        }
-                    ),
-                    path: Path::new(&first_path),
-                    total_bytes_for_display: grp.file_bytes,
-                    reclaimable_bytes: grp.reclaimable_bytes,
-                    safe_auto: is_refs || eff_autogc.auto_dedup_ntfs_hardlink,
-                    locked: false,
-                    reason: format!(
-                        "{} 命中 {count} 份完全一致副本 ({:.2} MB 可节省)",
-                        drep.digest_algo,
-                        grp.reclaimable_bytes as f64 / 1_048_576.0
-                    ),
-                    action_kind: if is_refs {
-                        "RefsBlockClone"
-                    } else {
-                        "NtfsImmutableHardlink"
-                    },
-                    action_meta: json!({
-                        "pathCount": count,
-                        "sidecarRef": format!("autogc-paths.json#{id}")
-                    }),
-                }));
+                            "NtfsImmutableHardlink"
+                        },
+                        title: format!(
+                            "{} 重复资产去重 ({count} 副本)",
+                            if is_refs {
+                                "ReFS CoW"
+                            } else {
+                                "NTFS只读硬链接"
+                            }
+                        ),
+                        path: Path::new(&first_path),
+                        total_bytes_for_display: grp.file_bytes,
+                        reclaimable_bytes: grp.reclaimable_bytes,
+                        safe_auto: is_refs || eff_autogc.auto_dedup_ntfs_hardlink,
+                        locked: false,
+                        reason: format!(
+                            "{} 命中 {count} 份完全一致副本 ({:.2} MB 可节省)",
+                            drep.digest_algo,
+                            grp.reclaimable_bytes as f64 / 1_048_576.0
+                        ),
+                        action_kind: if is_refs {
+                            "RefsBlockClone"
+                        } else {
+                            "NtfsImmutableHardlink"
+                        },
+                        action_meta: json!({
+                            "pathCount": count,
+                            "sidecarRef": format!("autogc-paths.json#{id}")
+                        }),
+                    }));
+                }
             }
         }
     }
+    #[cfg(not(feature = "dedup"))]
+    let _ = (&dedup_targets, policy, out_dir, state);
 }
 
 fn collect_vhdx_candidates(ctx: &AutoGcScanCtx, policy: &Policy, state: &mut CollectedCandidates) {
@@ -721,6 +728,7 @@ fn collect_custom_registered_candidates(
     use maint_core::{ProbeProjection, RuleEvaluatorPort};
     let host_env = crate::clean_catalog::build_host_path_env(policy);
     let evaluator = HostRuleEvaluator::default();
+    let protected_trie = policy.compiled_protected_trie();
     let live_procs = ctx.procs.collect_running_names_lower();
     for ar in &policy.registered_autogc_paths {
         if !ar.enabled || ar.id.trim().is_empty() {
@@ -745,7 +753,7 @@ fn collect_custom_registered_candidates(
             .iter()
             .any(|lp| live_procs.contains(lp.to_ascii_lowercase().as_str()));
         if let Ok(eval) = evaluator.evaluate_rule(Some(&ar.origin), &ar.matcher, &host_env, &|p| {
-            policy.is_protected_path(p)
+            protected_trie.contains_or_is_descendant(p)
         }) {
             let min_b = ar.min_reclaim_mb.saturating_mul(1_048_576);
             if eval.matched_physical_bytes >= min_b && eval.hit_count > 0 {
@@ -994,17 +1002,17 @@ fn collect_sqlite_vacuum_candidate(
     out_dir: &Path,
     state: &mut CollectedCandidates,
 ) {
-    let ledger_db = crate::usage_ledger::usage_ledger_db_path(out_dir);
+    let ledger_db = maint_sessions::usage_ledger::usage_ledger_db_path(out_dir);
     let sql_min_freelist = eff_autogc.resolved_sqlite_vacuum_min_freelist_pct();
     let sql_min_wal = eff_autogc.resolved_sqlite_vacuum_min_wal_bytes();
-    if let Ok(sql_rep) =
-        crate::sqlite_maint::inspect_and_vacuum_sqlite(&crate::sqlite_maint::SqliteMaintOpts {
+    if let Ok(sql_rep) = maint_sessions::sqlite_maint::inspect_and_vacuum_sqlite(
+        &maint_sessions::sqlite_maint::SqliteMaintOpts {
             db_path: ledger_db.clone(),
             min_freelist_pct: sql_min_freelist,
             min_wal_bytes: sql_min_wal,
             dry_run: true,
-        })
-    {
+        },
+    ) {
         if sql_rep.before_freelist_pct >= sql_min_freelist || sql_rep.wal_bytes >= sql_min_wal {
             let est_recl = ((sql_rep.before_bytes as f64) * (sql_rep.before_freelist_pct / 100.0))
                 as u64

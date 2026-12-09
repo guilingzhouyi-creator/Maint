@@ -14,7 +14,7 @@ fn has_policy_cfg(dir: &Path) -> bool {
 }
 
 /// Resolve the active maintenance home directory cleanly in priority order:
-/// 1. Explicit non-default CLI `--home` / `--main-dir`
+/// 1. Explicit non-default CLI `--home`
 /// 2. `MAINT_HOME` environment variable
 /// 3. Executable directory (`<exe_dir>/config/policy.json`) or its parent (`<exe_dir>/../config/policy.json`, e.g., `<home>/bin/maint.exe`)
 /// 4. Standalone default (`%LOCALAPPDATA%\Maint` or `$HOME/.local/share/maint`)

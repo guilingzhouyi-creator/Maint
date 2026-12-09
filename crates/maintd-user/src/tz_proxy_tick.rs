@@ -2,7 +2,7 @@ use super::should_nudge_supervisor_on_boot;
 use super::state::DaemonRuntimeState;
 use chrono::{DateTime, Utc};
 use maint_core::config::catalog::{
-    DEFAULT_USER_CLASH_WARMUP_SEC, DEFAULT_USER_TZ_RECONCILE_INTERVAL_SEC,
+    DEFAULT_USER_PROXY_WARMUP_SEC, DEFAULT_USER_TZ_RECONCILE_INTERVAL_SEC,
 };
 use maint_core::logging::LogLevel;
 use maint_core::TzSwitchDecision;
@@ -51,14 +51,14 @@ pub(crate) fn tick_proxy_and_tz(
                 .daemon_schedule
                 .resolved_upstream_down_thresh_no_proc()
         };
-        if st.last_clash_state.is_none()
-            && st.started_at.elapsed().as_secs() < DEFAULT_USER_CLASH_WARMUP_SEC
+        if st.last_proxy_state.is_none()
+            && st.started_at.elapsed().as_secs() < DEFAULT_USER_PROXY_WARMUP_SEC
         {
             None
         } else if st.down_count >= thresh {
             Some(false)
         } else {
-            st.last_clash_state
+            st.last_proxy_state
         }
     };
 
@@ -87,7 +87,7 @@ pub(crate) fn tick_proxy_and_tz(
         );
     }
 
-    if st.last_clash_state == Some(true) && st.tz_cascade_enabled {
+    if st.last_proxy_state == Some(true) && st.tz_cascade_enabled {
         tick_active_tz_cascade(
             st,
             now_wall,
@@ -107,8 +107,8 @@ fn handle_proxy_up_down_transition(
     active_rt: &ActiveProxyRuntime,
     state_changed: &mut bool,
 ) {
-    if st.last_clash_state != Some(up_now) {
-        st.last_clash_state = Some(up_now);
+    if st.last_proxy_state != Some(up_now) {
+        st.last_proxy_state = Some(up_now);
         *state_changed = true;
         if up_now {
             if st.env_cascade_enabled && active_rt.port > 0 && !st.dry_run {

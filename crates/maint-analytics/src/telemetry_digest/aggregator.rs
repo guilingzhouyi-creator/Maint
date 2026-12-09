@@ -905,7 +905,7 @@ fn aggregate_ai_from_sqlite(
     sessions_physical_gb: f64,
 ) -> Option<(DigestAiDomain, Vec<QuantitativeCurve>)> {
     use super::types::DigestAiAgentSlice;
-    use crate::usage_ledger::{
+    use maint_sessions::usage_ledger::{
         open_ledger, query_token_buckets_range, query_top_agents_range, query_window_stats_range,
         usage_ledger_db_path,
     };

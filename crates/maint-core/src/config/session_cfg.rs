@@ -272,7 +272,7 @@ impl SessionAutoLifecycleCfg {
         match self.mode.trim().to_ascii_lowercase().as_str() {
             "clean_and_seal" => "clean_and_seal",
             "clean" => "clean",
-            "audit" | "audit-only" => "audit",
+            "audit" => "audit",
             _ => "distill",
         }
     }
@@ -357,11 +357,7 @@ impl SessionAutoLifecycleCfg {
             )));
         }
         let m = self.mode.trim().to_ascii_lowercase();
-        if !m.is_empty()
-            && !matches!(
-                m.as_str(),
-                "audit" | "audit-only" | "distill" | "clean" | "clean_and_seal"
-            )
+        if !m.is_empty() && !matches!(m.as_str(), "audit" | "distill" | "clean" | "clean_and_seal")
         {
             return Err(MaintError::InvalidConfig(format!(
                 "invalid session_governance.auto_lifecycle.mode `{}`",
@@ -600,7 +596,7 @@ impl SubAgentGcCfg {
 pub struct SessionGovernanceCfg {
     /// `"auto_present_readonly" | "explicit_only"`
     pub adapter_discovery_mode: String,
-    /// `"distill" | "clean" | "audit-only"`
+    /// `"distill" | "clean" | "audit"`
     pub autogc_distill_mode: String,
     pub capsule_max_turns: usize,
     pub capsule_max_chars: usize,
@@ -654,7 +650,6 @@ impl SessionGovernanceCfg {
     pub fn resolved_autogc_distill_mode(&self) -> &str {
         match self.autogc_distill_mode.trim() {
             "clean" => "clean",
-            "audit-only" => "audit-only",
             "audit" => "audit",
             _ => "distill",
         }

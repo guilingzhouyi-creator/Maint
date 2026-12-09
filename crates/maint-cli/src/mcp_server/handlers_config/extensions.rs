@@ -45,6 +45,11 @@ struct ExtensionsArgs {
     subagent_min_age_days: Option<u32>,
 }
 
+#[inline]
+fn mut_eff_dry(dry_run: Option<bool>, approve: Option<bool>, default_dry_run: bool) -> bool {
+    dry_run.unwrap_or(default_dry_run) || !approve.unwrap_or(false)
+}
+
 pub(crate) fn handle_maint_extensions(
     args: &Value,
     main_dir: &Path,
@@ -74,7 +79,6 @@ pub(crate) fn handle_maint_extensions(
                 "memoryBridge": current_pol.memory_bridge,
                 "contextGovernance": current_pol.context_governance,
                 "inferenceGovernance": current_pol.inference_governance,
-                "devMemorySync": current_pol.dev_memory_sync,
                 "sessionGovernance": current_pol.session_governance,
                 "sessionAutoLifecycle": current_pol.session_governance.auto_lifecycle,
                 "subagentGc": current_pol.session_governance.subagent_gc,
@@ -103,7 +107,6 @@ pub(crate) fn handle_maint_extensions(
                 "adapterOverrides": current_pol.session_governance.adapter_overrides,
                 "effectiveAdapters": effective_adapters,
                 "agentStorageGovernance": current_pol.agent_storage_governance,
-                "devMemorySync": current_pol.dev_memory_sync,
                 "memoryBridge": current_pol.memory_bridge,
             }))
         }
@@ -199,9 +202,7 @@ pub(crate) fn handle_maint_extensions(
             Ok(serde_json::to_value(rep).map_err(MaintError::from)?)
         }
         "pause_companion" | "resume_companion" => {
-            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
-            let approve = parsed.approve.unwrap_or(false);
-            let eff_dry = dry_run || !approve;
+            let eff_dry = mut_eff_dry(parsed.dry_run, parsed.approve, default_dry_run);
             let id_raw = parsed.id.as_deref().ok_or_else(|| {
                 MaintError::InvalidConfig(format!("missing companion `id` for {action}"))
             })?;
@@ -227,9 +228,8 @@ pub(crate) fn handle_maint_extensions(
             Ok(serde_json::to_value(rep).map_err(MaintError::from)?)
         }
         "sync_companion" | "stop_companion" => {
-            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+            let eff_dry = mut_eff_dry(parsed.dry_run, parsed.approve, default_dry_run);
             let approve = parsed.approve.unwrap_or(false);
-            let eff_dry = dry_run || !approve;
             let cmd = if action == "sync_companion" {
                 crate::cli_args::CompanionCmd::Sync {
                     id: parsed.id,
@@ -250,9 +250,7 @@ pub(crate) fn handle_maint_extensions(
             Ok(serde_json::to_value(rep).map_err(MaintError::from)?)
         }
         "upsert_companion" if parsed.user_scope.unwrap_or(false) => {
-            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
-            let approve = parsed.approve.unwrap_or(false);
-            let eff_dry = dry_run || !approve;
+            let eff_dry = mut_eff_dry(parsed.dry_run, parsed.approve, default_dry_run);
             let cv = parsed.companion.as_ref().ok_or_else(|| {
                 MaintError::InvalidConfig("missing `companion` object".to_owned())
             })?;
@@ -269,9 +267,7 @@ pub(crate) fn handle_maint_extensions(
             Ok(serde_json::to_value(rep).map_err(MaintError::from)?)
         }
         "remove_companion" if parsed.user_scope.unwrap_or(false) => {
-            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
-            let approve = parsed.approve.unwrap_or(false);
-            let eff_dry = dry_run || !approve;
+            let eff_dry = mut_eff_dry(parsed.dry_run, parsed.approve, default_dry_run);
             let id_raw = parsed.id.as_deref().ok_or_else(|| {
                 MaintError::InvalidConfig("missing companion `id` for remove_companion".to_owned())
             })?;
@@ -874,14 +870,6 @@ fn apply_component_policy_mutation(
             overlay_patches.push((
                 "inference_governance",
                 serde_json::to_value(&simulated.inference_governance).map_err(MaintError::from)?,
-            ));
-        }
-        "dev_memory_sync" => {
-            simulated.dev_memory_sync =
-                merge_typed_component(&simulated.dev_memory_sync, cfg_val, merge_objects)?;
-            overlay_patches.push((
-                "dev_memory_sync",
-                serde_json::to_value(&simulated.dev_memory_sync).map_err(MaintError::from)?,
             ));
         }
         "session_governance" => {

@@ -1,10 +1,10 @@
-# 架构与工程演进编年史（`v0.1.0 → v0.28.0`）
+# 架构与工程演进编年史（`v0.1.0 → v1.0.0`）
 
 > [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [配置驱动与泛化架构](config-driven-architecture.zh-CN.md) · [Win32 内核原语详解](win32-kernel-internals.zh-CN.md)
 >
-> 最后验证：2026-12-08（`v0.28.0`）
+> 最后验证：2026-12-09（`v1.0.0`）
 >
-> 讲述 `Maint`（前身历史标识 `pc-maintenance-rs`）如何从早期散落的 PowerShell 维护脚本，经由九个核心架构里程碑，一步步重构为零兼容壳、Dual-IL 双权限隔离、无厂商绑定代理与出口时区连续性编排、静默 AutoGC、无头开放遥测总线驱动的纯净化系统内核。
+> 记录 `Maint`（前身历史标识 `pc-maintenance-rs`）如何从早期散落的 PowerShell 维护脚本，演进为零兼容壳、Dual-IL 双权限隔离、第三方伴生托管与声明式网络栈、`v1.0.0-clean-contract` 纯净契约系统内核。
 
 ---
 
@@ -21,20 +21,21 @@ flowchart TB
     P40["7 · 会话金库与跨代理时区 (v0.17.0 – v0.19.0)<br/>四级无损 AI 会话 Vault + FTS5 + FastCDC .maintpack<br/>O(1) 端口规范化表 + 无厂商代理/ICU 时区联动 + Agent 紧凑 NET 日志"]
     P43["8 · 开放遥测内核与静默 AutoGC (v0.20.0)<br/>CompatGate 清理门禁 + ReFS/NTFS 静默 AutoGC 与寿命预测<br/>无头 CloudEvents/OpenMetrics/OTLP/SSE/命名管道 + 7 配置统一控制面"]
     P48["9 · 纯净化架构与开放总线 (v0.21.0 – v0.28.0)<br/>COM 任务生命周期 + 伴生防抖 + LoggingPolicy v4 + Open Bus SSE<br/>ProcessTableSoA (-50% 延迟) + MDED05 + 零兼容壳 (T1–T4 = 0)"]
+    P49["10 · 伴生托管、网络栈与 1.0.0 纯净契约 (v0.29.0 – v1.0.0)<br/>独立 maint-sessions + Medium-IL 伴生与 EXT 日志隔离<br/>声明式网络栈与进程别名 + maintd-sys 拆分 + v1.0.0-clean-contract"]
 
-    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43 --> P48
+    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43 --> P48 --> P49
 ```
 
 ### 七大 Workspace Crate 边界分层
 
 | Crate | 职责分层 | 依赖方向 |
 | :--- | :--- | :--- |
-| `maint-core` | 跨平台 SSOT 配置模型、`Policy`、`PathPrefixTrie`、`ObjectPool`、SQLite 台账 | 纯 Rust std |
-| `maint-win32` | 原生 Win32/NT/DXGI/IOCTL/WOF/USN/MFT/PDH/SIMD FFI 底层引擎 | `maint-core` |
+| `maint-core` | 跨平台 SSOT 配置模型、`Policy`、`PathPrefixTrie`、`ObjectPool`、`network_stacks`、`third_party` | 纯 Rust std |
+| `maint-win32` | 原生 Win32/NT/DXGI/IOCTL/WOF/USN/MFT/PDH/SIMD FFI、`companion`、`daemon_rt` | `maint-core` |
 | `maint-sessions` | AI 会话脱敏/蒸馏、`usage-ledger`、多助手适配器与 `.maintpack` 金库 | `maint-core`、`maint-win32` |
-| `maint-analytics` | 规则引擎、`22` 条 `CON-*`、AutoGC、`dedup`、`discovery`、`docs-verify` | `maint-core`、`maint-win32`、`maint-sessions` |
-| `maint-cli` | 生产 `maint.exe` 与 MCP 服务端（`--features dev-ops` 编译 `maint-dev.exe`） | `maint-analytics` |
-| `maintd-user` / `maintd-sys` | 无窗口 Medium-IL / High-IL 常驻守护进程与计划任务跳板 | `maint-core` .. `maint-analytics` |
+| `maint-analytics` | 规则引擎、`22` 条 `CON-*`、AutoGC、`dedup`、`discovery`、`docs-verify`、开放总线 | `maint-core`、`maint-win32`、`maint-sessions` |
+| `maint-cli` | 生产 `maint.exe` 与 MCP 服务端（`--features dev-ops` 编译 `maint-dev.exe`） | `maint-core`、`maint-win32`、`maint-sessions`、`maint-analytics` |
+| `maintd-user` / `maintd-sys` | 无窗口 Medium-IL / High-IL 常驻守护（`cli`/`state`/`rescue`/`main`） | `maint-core` / `maint-win32` / `maint-analytics`（`default-features = false`） |
 
 ---
 
@@ -163,9 +164,21 @@ flowchart TB
 
 ---
 
-## 演进里程碑总览表
+### 10 · 伴生托管、声明式网络栈与 `1.0.0` 纯净契约（`v0.29.0 – v1.0.0`）
 
-| 演进里程碑 | 版本区间 | 核心架构跨越 | 实测收益与变化 |
+1. **会话内核独立与原生 NT/ReFS 升级（`v0.29.0`）**：
+   - 将 AI 会话脱敏/蒸馏、`usage-ledger` 与 `.maintpack` 正式拆为独立 Crate `crates/maint-sessions`（`sqlite-sessions` 按需启用），把 `winreg` 彻底收口至 `crates/maint-win32`，并新增原生 NT CPU 采集、`IOCTL_DISK_PERFORMANCE`、`ReadDirectoryChangesExW` 与 `runningBinaryDrift` 运行态漂移检查。
+2. **Medium-IL 伴生生命周期与 `EXT` 日志彻底隔离（`v0.30.0`）**：
+   - 落地 `<out_dir>\config\third-party-extensions.json`（`--user-scope` / `userScope: true`，与 High-IL `maintd-sys` 彻底隔离）、HTTP/JSON 语义化保活探针（`CompanionLivenessProbeSpec`）、带 JSON 校验的防抖 `watch_reload`、TTL 暂停旗标、`optional` 任务标记以及独立分流日志 `logs\companions\<stem>.log`（`domain = "EXT"`、`sourceScope = "third_party"`）。
+3. **声明式网络栈、流式零分配热点与 `v1.0.0-clean-contract`（`v1.0.0`）**：
+   - 新增声明式 `network_stacks`（`maint net-stacks` / `maint_net_config`）、带 `.base`/`.lkg` 回滚快照的 `.pbprofile` 编译、SHA-256 NTFS 硬链接进程别名（`ensure_process_aliases`）、`CompanionSpawnEnv` 注入以及 High-IL `.pbprofile` SHA-256 热重载感知。
+   - 完成 `maintd-sys` 模块化拆分（`cli`/`state`/`rescue`/`main`），补齐互斥日志轮转（`append_rotating_component_lines_locked`），移除 `maint_analytics::maint_sessions` 通配重导出并清零全部 CLI/Serde 别名与 JSON 双读回退（`v1.0.0-clean-contract`），同步推进 `for_each_any_log_line` 流式读取、`FlexOptF64Visitor`、`VOLUME_SERIAL_CACHE` 与 SQLite `prepare_cached` 复用。
+
+---
+
+## 演进节点总览表
+
+| 演进节点 | 版本区间 | 核心架构跨越 | 实测收益与变化 |
 | :--- | :--- | :--- | :--- |
 | 1 · 纯 Rust 内核拆分 | `v0.1.0` | 6-Crate 纯 Rust 拆分、Dual-IL 隔离、SHA-256 隔离箱 | 消除 `1–2s` CLR 冷启动 |
 | 2 · 零 Shim 无窗守护 | `v0.2.0–0.2.7` | 4-Zone 调度、三层 `bench` 门禁、COM 任务、无窗口跳板 | 根治登录控制台窗口闪烁，守护延迟降 `3x` |
@@ -173,9 +186,10 @@ flowchart TB
 | 4 · 中立网络与瘦身 | `v0.9.0–0.12.0` | `maint-dev` 剥离、中立网络栈公示、USN 游标、`LockFreeRing` | `maintd-user` `-47.8%`；进程快照 `-66%` |
 | 5 · 原生 NT 与 MCP 加固 | `v0.13.0–0.15.0` | WOF 熵跳、VHDX、DXGI/IOCTL、`NtQueryDirectoryFileEx`、`Reserved7` I/O、MCP 加固、O(1) LRU 与 SQLite 索引 | `os_temp` `18.9x`；零额外 I/O 采集线程；`sandbox_plan_clean` 降 `56.6%` |
 | 6 · 并发安全与 SSOT 收口 | `v0.16.0` | SPSC 无锁环、分块 ReFS、粘性多卷 USN、纯 Win32 DevDrive、>64 核拓扑、`ActionTier` 与 SSOT 收口 | 全 WMI/子进程零无限阻塞；单遍审计去重；190 项工作区测试通过 |
-| 7 · 会话金库与跨代理时区 | `v0.17.0–v0.19.0` | 四级 FTS5 + FastCDC 会话归档、O(1) `NormalizedPortMap`、`auto_proxy` + `icu.dll` 时区联动 + `TzSwitchStabilizer`、`NET` 日志聚类 | 零 Clash/ProxyBridge 绑定；亚毫秒端口分类；216+ 项测试与 `Maint` 统一命名 |
+| 7 · 会话金库与跨代理时区 | `v0.17.0–v0.19.0` | 四级 FTS5 + FastCDC 会话归档、O(1) `NormalizedPortMap`、`auto_proxy` + `icu.dll` 时区联动 + `TzSwitchStabilizer`、`NET` 日志聚类 | 无厂商锁定；亚毫秒端口分类；216+ 项测试与 `Maint` 统一命名 |
 | 8 · 开放遥测与静默 AutoGC | `v0.20.0` | `CompatGate`（`T1–T4`）、`maint migrate` 过渡、`RefsDirWatcher` + `GcRootsIndex`、`telemetry_digest`、CloudEvents/OpenMetrics/OTLP/SSE/命名管道、7 配置 `maint_config` | 基线洁净迁移；无 UI 锁定；233+ 项工作区 nextest 全绿 |
 | 9 · 纯净化与开放总线 | `v0.21.0–v0.28.0` | COM 任务生命周期、伴生防抖、`api_calls_rollups`、Open Bus HTTP/SSE、`LoggingPolicy` v4、`ProcessTableSoA`、`MDED05`、聚合 `maint_inspect`、零兼容壳（`T1–T4=0`）、Win32 `offset_of!` 守卫 | `snapshot_processes_soa` `-50.4%`（`2.47 ms`）；`maint.exe` `-6.5%`；323+ 工作区测试 + SLSA 发版 |
+| 10 · 纯净 `1.0.0` 契约 | `v0.29.0–v1.0.0` | `maint-sessions` 独立、Medium-IL 伴生 + `EXT` 日志、`network_stacks` + SHA-256 别名、`maintd-sys` 拆分、流式日志与 `v1.0.0-clean-contract`（全零别名/双读） | `memcache_3072_report_build` `3.59 ms`；`usage_ledger_idempotent_reingest_1k` `188.55 us`；`maintd-sys` `2.44 MiB`；337 项工作区测试 |
 
 ## 不可退化的五大核心架构不变式
 
