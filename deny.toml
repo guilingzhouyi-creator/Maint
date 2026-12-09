@@ -1,4 +1,4 @@
-# Supply-chain, advisory, license, duplicate-crate, and source policy for `pc-maintenance-rs`
+# Supply-chain, advisory, license, duplicate-crate, and source policy for `Maint` (`pc-maintenance-rs`)
 
 [graph]
 targets = [
@@ -8,6 +8,7 @@ targets = [
 all-features = true
 
 [advisories]
+version = 2
 yanked = "deny"
 ignore = [
     # chrono 0.4 carries an informational unmaintained notice without a security vulnerability;
@@ -16,7 +17,8 @@ ignore = [
 ]
 
 [licenses]
-confidence-threshold = 0.8
+version = 2
+confidence-threshold = 0.9
 unused-allowed-license = "allow"
 allow = [
     "MIT",
@@ -37,6 +39,10 @@ multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
+deny = [
+    { name = "openssl-sys", reason = "Use WinHTTP / native Windows TLS rather than OpenSSL C bindings" },
+    { name = "native-tls", reason = "Use WinHTTP / native Windows TLS rather than openssl-backed wrappers" },
+]
 
 [sources]
 unknown-registry = "deny"

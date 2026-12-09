@@ -1,6 +1,7 @@
 use super::types::{MaintTelemetryDigestV1, QuantitativeCurve};
-use maint_core::logging::{log_metrics_snapshot, parse_utc_datetime, read_any_log_lines, LogLevel};
+use maint_core::logging::{log_metrics_snapshot, parse_utc_datetime, LogLevel};
 use maint_core::redaction::{anomaly_domain, redact_text_cow};
+use maint_core::store::read_tail_lines;
 use serde_json::{json, Value};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -439,12 +440,13 @@ fn collect_otlp_log_records(
     let jsonl_p = maint_core::OutPaths::new(out_dir)
         .logs_dir()
         .join(&cfg.central_jsonl);
-    let Ok(lines) = read_any_log_lines(&jsonl_p) else {
+    let max_rows = limit.clamp(1, 500);
+    let lines = read_tail_lines(&jsonl_p, max_rows.saturating_mul(4).max(256));
+    if lines.is_empty() {
         return Vec::new();
-    };
+    }
     let cutoff = chrono::Utc::now() - chrono::Duration::hours(hours.clamp(1, 24 * 30));
     let mut records = Vec::new();
-    let max_rows = limit.clamp(1, 500);
     for raw in lines.into_iter().rev() {
         if raw.trim().is_empty() {
             continue;
@@ -545,6 +547,165 @@ fn build_otlp_logs_json_inner(out_dir: &Path, main_dir: &Path, hours: i64, limit
     })
 }
 
+fn domains_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["diskGc", "memoryCache", "auditHealth", "aiSessions"],
+        "properties": {
+            "diskGc": disk_gc_domain_schema(),
+            "memoryCache": memory_cache_domain_schema(),
+            "auditHealth": audit_health_domain_schema(),
+            "aiSessions": ai_sessions_domain_schema()
+        }
+    })
+}
+
+fn disk_gc_domain_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["runs", "reclaimedGb", "reclaimedPrevGb", "byVolumeGb", "lzxSavedGb", "avgDailyGb", "volumeForecasts", "topCategories"],
+        "properties": {
+            "runs": { "type": "integer" },
+            "reclaimedGb": { "type": "number" },
+            "reclaimedPrevGb": { "type": "number" },
+            "deltaPct": { "type": ["number", "null"] },
+            "byVolumeGb": { "type": "object" },
+            "lzxSavedGb": { "type": "number" },
+            "avgDailyGb": { "type": "number" },
+            "pendingSafeGb": { "type": ["number", "null"] },
+            "volumeForecasts": { "type": "array" },
+            "topCategories": { "type": "array" }
+        }
+    })
+}
+
+fn memory_cache_domain_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["samples", "activeCopySamples", "avgUsedRamGb", "maxUsedRamGb", "avgCommitPct", "minStandbyGb", "avgCopyHitPct", "p10CopyHitPct", "avgSoftHitPct", "maxPagesInSec", "spikeEvents", "memVramReclaimedGb"],
+        "properties": {
+            "samples": { "type": "integer" },
+            "activeCopySamples": { "type": "integer" },
+            "avgUsedRamGb": { "type": ["number", "null"] },
+            "maxUsedRamGb": { "type": ["number", "null"] },
+            "avgCommitPct": { "type": ["number", "null"] },
+            "minStandbyGb": { "type": ["number", "null"] },
+            "avgCopyHitPct": { "type": ["number", "null"] },
+            "p10CopyHitPct": { "type": ["number", "null"] },
+            "avgSoftHitPct": { "type": ["number", "null"] },
+            "maxPagesInSec": { "type": "number" },
+            "spikeEvents": { "type": "integer" },
+            "memVramReclaimedGb": { "type": "number" }
+        }
+    })
+}
+
+fn audit_health_domain_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["runs", "healthyRuns", "healthyRatePct", "avgPassRatioPct", "latestVerdict", "verdictBreakdown"],
+        "properties": {
+            "runs": { "type": "integer" },
+            "healthyRuns": { "type": "integer" },
+            "healthyRatePct": { "type": ["number", "null"] },
+            "avgPassRatioPct": { "type": ["number", "null"] },
+            "latestVerdict": { "type": ["string", "null"] },
+            "verdictBreakdown": { "type": "object" }
+        }
+    })
+}
+
+fn ai_sessions_domain_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["dataSource", "requests", "errorRequests", "inTokens", "outTokens", "cacheReadTokens", "reasoningTokens", "cacheHitPct", "costUsd", "prevCostUsd", "distilledSessions", "totalSessions", "sessionsPhysicalGb", "topAgents"],
+        "properties": {
+            "dataSource": { "type": "string" },
+            "requests": { "type": "integer" },
+            "errorRequests": { "type": "integer" },
+            "inTokens": { "type": "integer" },
+            "outTokens": { "type": "integer" },
+            "cacheReadTokens": { "type": "integer" },
+            "reasoningTokens": { "type": "integer" },
+            "cacheHitPct": { "type": "number" },
+            "costUsd": { "type": "number" },
+            "prevCostUsd": { "type": "number" },
+            "costDeltaPct": { "type": ["number", "null"] },
+            "distilledSessions": { "type": "integer" },
+            "totalSessions": { "type": "integer" },
+            "sessionsPhysicalGb": { "type": "number" },
+            "topAgents": { "type": "array" }
+        }
+    })
+}
+
+fn open_bus_discovery_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": ["ok", "schemaVersion", "maintHome", "outDir", "enabled", "protocols", "auth", "routes", "mcpResources", "cloudEventTypes", "enableHint"],
+        "properties": {
+            "ok": { "type": "boolean" },
+            "schemaVersion": { "type": "string" },
+            "maintHome": { "type": "string" },
+            "outDir": { "type": "string" },
+            "enabled": { "type": "boolean" },
+            "sseEnabled": { "type": "boolean" },
+            "namedPipeEnabled": { "type": "boolean" },
+            "endpoint": { "type": ["string", "null"] },
+            "configuredEndpoint": { "type": "string" },
+            "pipeName": { "type": ["string", "null"] },
+            "configuredPipeName": { "type": "string" },
+            "latestSeq": { "type": "integer", "minimum": 0 },
+            "protocols": { "type": "array", "items": { "type": "string" } },
+            "auth": { "type": "object" },
+            "routes": { "type": "object" },
+            "mcpResources": { "type": "array", "items": { "type": "string" } },
+            "cloudEventTypes": { "type": "array", "items": { "type": "string" } },
+            "enableHint": { "type": "string" }
+        }
+    })
+}
+
+fn log_health_schema() -> Value {
+    json!({
+        "type": "object",
+        "required": [
+            "totalStorageMb",
+            "budgetMb",
+            "budgetUsedPct",
+            "centralJsonlBytes",
+            "pendingCompressFiles",
+            "thirdPartyStorageMb",
+            "thirdPartyLogFiles",
+            "runtimeMetrics"
+        ],
+        "properties": {
+            "totalStorageMb": { "type": "number" },
+            "budgetMb": { "type": "number" },
+            "budgetUsedPct": { "type": "number" },
+            "centralJsonlBytes": { "type": "integer" },
+            "pendingCompressFiles": { "type": "integer" },
+            "thirdPartyStorageMb": { "type": "number" },
+            "thirdPartyLogFiles": { "type": "integer" },
+            "runtimeMetrics": {
+                "type": "object",
+                "required": [
+                    "written",
+                    "componentWrites",
+                    "suppressedStorm",
+                    "droppedLockTimeout",
+                    "ioErrors",
+                    "asyncRingDropped",
+                    "rotations",
+                    "compressionErrors",
+                    "redactedHits",
+                    "winEventWrites"
+                ]
+            }
+        }
+    })
+}
+
 /// Emit a JSON Schema Draft 2020-12 contract describing `MaintTelemetryDigestV1` and CloudEvents v1.0 push frames.
 #[must_use]
 pub fn build_telemetry_json_schema_2020_12() -> Value {
@@ -623,28 +784,7 @@ pub fn build_telemetry_json_schema_2020_12() -> Value {
                         }
                     },
                     "kpis": { "$ref": "#/$defs/DigestKpisV1" },
-                    "domains": {
-                        "type": "object",
-                        "required": ["diskGc", "memoryCache", "auditHealth", "aiSessions"],
-                        "properties": {
-                            "diskGc": {
-                                "type": "object",
-                                "required": ["runs", "reclaimedGb", "byVolumeGb", "volumeForecasts", "topCategories"]
-                            },
-                            "memoryCache": {
-                                "type": "object",
-                                "required": ["samples", "spikeEvents"]
-                            },
-                            "auditHealth": {
-                                "type": "object",
-                                "required": ["runs", "healthyRuns", "verdictBreakdown"]
-                            },
-                            "aiSessions": {
-                                "type": "object",
-                                "required": ["dataSource", "requests", "costUsd"]
-                            }
-                        }
-                    },
+                    "domains": domains_schema(),
                     "curves": {
                         "type": "array",
                         "items": {
@@ -729,26 +869,7 @@ pub fn build_telemetry_json_schema_2020_12() -> Value {
                     "deltaPctVsPrev": { "type": ["number", "null"] }
                 }
             },
-            "OpenBusDiscoveryV1": {
-                "type": "object",
-                "required": ["ok", "schemaVersion", "enabled", "protocols", "auth", "routes", "mcpResources"],
-                "properties": {
-                    "ok": { "type": "boolean" },
-                    "schemaVersion": { "type": "string" },
-                    "enabled": { "type": "boolean" },
-                    "sseEnabled": { "type": "boolean" },
-                    "namedPipeEnabled": { "type": "boolean" },
-                    "endpoint": { "type": ["string", "null"] },
-                    "configuredEndpoint": { "type": "string" },
-                    "pipeName": { "type": ["string", "null"] },
-                    "configuredPipeName": { "type": "string" },
-                    "latestSeq": { "type": "integer", "minimum": 0 },
-                    "protocols": { "type": "array", "items": { "type": "string" } },
-                    "auth": { "type": "object" },
-                    "routes": { "type": "object" },
-                    "mcpResources": { "type": "array", "items": { "type": "string" } }
-                }
-            },
+            "OpenBusDiscoveryV1": open_bus_discovery_schema(),
             "TelemetryCloudEventDataV1": {
                 "type": "object",
                 "required": ["windowKind", "windowLabel", "kpis", "seriesIds", "deltaHighlights"],
@@ -787,25 +908,7 @@ pub fn build_telemetry_json_schema_2020_12() -> Value {
                     "data": { "$ref": "#/$defs/TelemetryCloudEventDataV1" }
                 }
             },
-            "LogHealthV1": {
-                "type": "object",
-                "required": [
-                    "totalStorageMb",
-                    "budgetMb",
-                    "budgetUsedPct",
-                    "centralJsonlBytes",
-                    "pendingCompressFiles",
-                    "runtimeMetrics"
-                ],
-                "properties": {
-                    "totalStorageMb": { "type": "number" },
-                    "budgetMb": { "type": "number" },
-                    "budgetUsedPct": { "type": "number" },
-                    "centralJsonlBytes": { "type": "integer" },
-                    "pendingCompressFiles": { "type": "integer" },
-                    "runtimeMetrics": { "type": "object" }
-                }
-            }
+            "LogHealthV1": log_health_schema()
         }
     })
 }

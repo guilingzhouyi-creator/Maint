@@ -47,6 +47,11 @@
           - ".github/**"
           - ".githooks/**"
           - ".config/**"
+          - ".editorconfig"
+          - "cliff.toml"
+          - "clippy.toml"
+          - "rustfmt.toml"
+          - "justfile"
           - "deny.toml"
           - "osv-scanner.toml"
 
@@ -60,7 +65,7 @@
   - changed-files:
       - any-glob-to-any-file:
           - "crates/maint-analytics/src/logs/**"
-          - "crates/maint-core/src/logging.rs"
+          - "crates/maint-core/src/logging/**"
           - "crates/maint-core/src/config/logging_cfg.rs"
           - "crates/maint-win32/src/win_event_log.rs"
 
@@ -93,11 +98,13 @@
 "domain: governance":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/maint-core/src/compat.rs"
+          - "crates/maint-core/src/compat/**"
           - "crates/maint-analytics/src/audit/rules.rs"
           - "crates/maint-analytics/tests/ssot_drift.rs"
+          - "clippy.toml"
           - "osv-scanner.toml"
           - "deny.toml"
+          - "SECURITY*.md"
           - "SECURITY*.md"
 
 "dependencies":

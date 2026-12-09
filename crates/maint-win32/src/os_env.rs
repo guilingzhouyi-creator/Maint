@@ -5,9 +5,7 @@ use crate::constants::{
 use crate::sync::Win32LockPort;
 use maint_core::config::catalog;
 use maint_core::error::Result;
-use maint_core::logging::{
-    current_trace_context, write_maint_event_meta_with, MaintEvent, MaintEventMeta,
-};
+use maint_core::logging::{current_trace_context, MaintEvent, MaintEventMeta};
 use maint_core::pal::PrivilegePort;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
@@ -605,7 +603,13 @@ pub fn write_third_party_component_log_file_only(
 /// Append a causal-enriched structured JSONL + aligned text event and opt-in Win32 Event Log mirror.
 pub fn write_maint_event_meta(ev: MaintEvent<'_>, meta: MaintEventMeta<'_>) -> Result<()> {
     let cfg = maint_core::cached_logging_policy(ev.main_dir);
-    write_maint_event_meta_with(ev, meta, &Win32LockPort, is_current_process_admin())?;
+    maint_core::write_maint_event_meta_with_cfg(
+        ev,
+        meta,
+        &cfg,
+        &Win32LockPort,
+        is_current_process_admin(),
+    )?;
     if cfg.win_event_log.enabled {
         crate::win_event_log::maybe_emit_win_event(
             &cfg.win_event_log,
@@ -617,6 +621,21 @@ pub fn write_maint_event_meta(ev: MaintEvent<'_>, meta: MaintEventMeta<'_>) -> R
         );
     }
     Ok(())
+}
+
+/// Enable non-blocking bounded async ring log sink for resident daemon processes.
+pub fn enable_daemon_async_logging() {
+    maint_core::enable_async_log_sink(std::sync::Arc::new(Win32LockPort));
+}
+
+/// Flush pending async log ring entries cleanly to disk.
+pub fn flush_daemon_async_logging() {
+    maint_core::flush_async_log_sink();
+}
+
+/// Flush and stop the background daemon log writer thread prior to clean shutdown.
+pub fn shutdown_daemon_async_logging() {
+    maint_core::shutdown_async_log_sink();
 }
 
 /// Fill `out` with cryptographically strong random bytes via Win32 `BCryptGenRandom`.

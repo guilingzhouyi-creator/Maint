@@ -286,6 +286,7 @@ fn init_com_security_guard() -> Option<ComGuard> {
 }
 
 fn bstr_or_empty(v: &VARIANT) -> String {
+    // SAFETY: `VARIANT` union read guarded strictly by `vt == VT_BSTR` tag check.
     unsafe {
         if v.Anonymous.Anonymous.vt == VT_BSTR {
             return v.Anonymous.Anonymous.Anonymous.bstrVal.to_string();
@@ -295,6 +296,7 @@ fn bstr_or_empty(v: &VARIANT) -> String {
 }
 
 fn i64_or_default(v: &VARIANT, default: i64) -> i64 {
+    // SAFETY: each `VARIANT` union arm read is guarded strictly by matching `vt` variant tag.
     unsafe {
         let vt = v.Anonymous.Anonymous.vt;
         if vt == VT_I4 {

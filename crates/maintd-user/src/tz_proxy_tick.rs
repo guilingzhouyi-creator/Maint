@@ -262,6 +262,16 @@ fn tick_active_tz_cascade(
         }
     }
 
+    // Drain any completed non-blocking GeoIP probe before checking whether a new probe is due.
+    let pending_geo = st.geo_result_slot.lock().ok().and_then(|mut g| g.take());
+    if let Some(exit_opt) = pending_geo {
+        if let Some(exit_info) = exit_opt {
+            handle_exit_geoip_observation(st, exit_info);
+        }
+        st.last_geo = Some(Instant::now());
+        st.last_geo_wall = Utc::now();
+    }
+
     let confirm_iv = st.policy.network_profile.resolved_tz_confirm_interval_sec();
     let geo_elapsed = st.last_geo.map_or(u64::MAX, |t| t.elapsed().as_secs());
     let geo_due = net_changed
@@ -269,7 +279,7 @@ fn tick_active_tz_cascade(
         || (st.pending_tz_stabilizing && geo_elapsed >= confirm_iv)
         || geo_elapsed >= st.geo_poll_sec
         || (now_wall - st.last_geo_wall).num_seconds() >= st.geo_poll_sec as i64;
-    if !geo_due {
+    if !geo_due || st.geo_in_flight.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
 
@@ -278,109 +288,136 @@ fn tick_active_tz_cascade(
     } else {
         st.upstream_port
     };
-    let geoip_refs: Vec<&str> = st.geoip_endpoints.iter().map(String::as_str).collect();
-    if let Some(exit_info) = probe_exit_geoip(
-        active_rt.transport,
-        &active_rt.host,
-        probe_port,
-        &geoip_refs,
-        st.policy.network_profile.resolved_geoip_timeout_ms(),
-    ) {
-        let now_epoch = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
-        match st.tz_stabilizer.observe(now_epoch, &exit_info) {
-            TzSwitchDecision::Commit(exit) => {
-                st.pending_tz_stabilizing = false;
-                st.last_stabilize_log = None;
-                st.target_win_tz = resolve_iana_to_windows_tz(&exit.iana);
-                st.last_exit_ip = exit.ip.clone();
-                apply_exit_timezone_and_toolchain(ExitTzApplyCtx {
-                    exit: &exit,
-                    toolchain_tz_override: st.policy.network_profile.toolchain_tz_override,
-                    dynamic_locale_from_exit: st.policy.network_profile.dynamic_locale_from_exit,
-                    locale_up: &st.policy.network_profile.locale_up,
-                    wsl_distro: st.wsl_distro.as_deref(),
-                    sys_tz_sync_event: &st.sys_tz_sync_event,
-                    archive_dir: &st.archive_dir,
-                    main_dir: &st.main_dir,
-                    out_dir: &st.out_dir,
-                    log_path: &st.tz_log,
-                    last_file_tz: &mut st.last_wsl_file_tz,
-                    last_live_tz: &mut st.last_wsl_live_tz,
-                    dry_run: st.dry_run,
-                });
+    let transport = active_rt.transport;
+    let host = active_rt.host.clone();
+    let geoip_endpoints = st.geoip_endpoints.clone();
+    let timeout_ms = st.policy.network_profile.resolved_geoip_timeout_ms();
+    if st
+        .geo_in_flight
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let in_flight = std::sync::Arc::clone(&st.geo_in_flight);
+    let slot = std::sync::Arc::clone(&st.geo_result_slot);
+    let wake_name = st.wake_ev_name.clone();
+    if std::thread::Builder::new()
+        .name("maint-geoip-bg".to_owned())
+        .spawn(move || {
+            let refs: Vec<&str> = geoip_endpoints.iter().map(String::as_str).collect();
+            let res = probe_exit_geoip(transport, &host, probe_port, &refs, timeout_ms);
+            if let Ok(mut guard) = slot.lock() {
+                *guard = Some(res);
             }
-            TzSwitchDecision::Stabilizing {
-                target_iana,
-                hits,
-                required_hits,
-                remaining_sec,
-            } => {
-                st.pending_tz_stabilizing = true;
-                let sig = (target_iana.clone(), hits);
-                if st.last_stabilize_log.as_ref() != Some(&sig) {
-                    st.last_stabilize_log = Some(sig);
-                    append_user_log_cfg(
-                        &st.tz_log,
-                        "INFO",
-                        &format!(
-                            "tz_stabilizing ip={} target={target_iana} hits={hits}/{required_hits} remaining_sec={remaining_sec}",
-                            exit_info.ip
-                        ),
-                        st.policy.network_profile.resolved_user_log_rotate_bytes(),
-                        st.policy.network_profile.resolved_user_log_keep_files(),
-                    );
-                }
-            }
-            TzSwitchDecision::CircuitOpen {
-                target_iana,
-                cooldown_remaining_sec,
-            } => {
-                st.pending_tz_stabilizing = false;
-                st.last_stabilize_log = None;
-                let msg = format!(
-                    "[TZ_FLAP_CIRCUIT_OPEN] suppressed target={target_iana} cooldown_remaining_sec={cooldown_remaining_sec}"
-                );
+            in_flight.store(false, std::sync::atomic::Ordering::Release);
+            let _ = maint_win32::sync::NamedEvent::signal_existing(&wake_name);
+        })
+        .is_err()
+    {
+        st.geo_in_flight
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn handle_exit_geoip_observation(st: &mut DaemonRuntimeState, exit_info: maint_core::ExitInfo) {
+    let now_epoch = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
+    match st.tz_stabilizer.observe(now_epoch, &exit_info) {
+        TzSwitchDecision::Commit(exit) => {
+            st.pending_tz_stabilizing = false;
+            st.last_stabilize_log = None;
+            st.target_win_tz = resolve_iana_to_windows_tz(&exit.iana);
+            st.last_exit_ip = exit.ip.clone();
+            apply_exit_timezone_and_toolchain(ExitTzApplyCtx {
+                exit: &exit,
+                toolchain_tz_override: st.policy.network_profile.toolchain_tz_override,
+                dynamic_locale_from_exit: st.policy.network_profile.dynamic_locale_from_exit,
+                locale_up: &st.policy.network_profile.locale_up,
+                wsl_distro: st.wsl_distro.as_deref(),
+                sys_tz_sync_event: &st.sys_tz_sync_event,
+                archive_dir: &st.archive_dir,
+                main_dir: &st.main_dir,
+                out_dir: &st.out_dir,
+                log_path: &st.tz_log,
+                last_file_tz: &mut st.last_wsl_file_tz,
+                last_live_tz: &mut st.last_wsl_live_tz,
+                dry_run: st.dry_run,
+            });
+        }
+        TzSwitchDecision::Stabilizing {
+            target_iana,
+            hits,
+            required_hits,
+            remaining_sec,
+        } => {
+            st.pending_tz_stabilizing = true;
+            let sig = (target_iana.clone(), hits);
+            if st.last_stabilize_log.as_ref() != Some(&sig) {
+                st.last_stabilize_log = Some(sig);
                 append_user_log_cfg(
                     &st.tz_log,
-                    "WARN",
-                    &msg,
+                    "INFO",
+                    &format!(
+                        "tz_stabilizing ip={} target={target_iana} hits={hits}/{required_hits} remaining_sec={remaining_sec}",
+                        exit_info.ip
+                    ),
                     st.policy.network_profile.resolved_user_log_rotate_bytes(),
                     st.policy.network_profile.resolved_user_log_keep_files(),
                 );
-                if !st.dry_run {
-                    emit_user_transition_event(
-                        &st.main_dir,
-                        &st.out_dir,
-                        "tz_flap_circuit_open",
-                        LogLevel::Warn,
-                        &msg,
-                        Some(serde_json::json!({
-                            "target": target_iana,
-                            "cooldownSec": cooldown_remaining_sec,
-                        })),
-                    );
-                }
             }
-            TzSwitchDecision::SameAsActive => {
-                st.pending_tz_stabilizing = false;
-                if st.last_exit_ip != exit_info.ip {
-                    append_user_log_cfg(
-                        &st.tz_log,
-                        "INFO",
-                        &format!(
-                            "node_alive ip={} iana={} tz={}",
-                            exit_info.ip,
-                            exit_info.iana,
-                            query_current_windows_tz()
-                        ),
-                        st.policy.network_profile.resolved_user_log_rotate_bytes(),
-                        st.policy.network_profile.resolved_user_log_keep_files(),
-                    );
-                    st.last_exit_ip = exit_info.ip;
-                }
+        }
+        TzSwitchDecision::CircuitOpen {
+            target_iana,
+            cooldown_remaining_sec,
+        } => {
+            st.pending_tz_stabilizing = false;
+            st.last_stabilize_log = None;
+            let msg = format!(
+                "[TZ_FLAP_CIRCUIT_OPEN] suppressed target={target_iana} cooldown_remaining_sec={cooldown_remaining_sec}"
+            );
+            append_user_log_cfg(
+                &st.tz_log,
+                "WARN",
+                &msg,
+                st.policy.network_profile.resolved_user_log_rotate_bytes(),
+                st.policy.network_profile.resolved_user_log_keep_files(),
+            );
+            if !st.dry_run {
+                emit_user_transition_event(
+                    &st.main_dir,
+                    &st.out_dir,
+                    "tz_flap_circuit_open",
+                    LogLevel::Warn,
+                    &msg,
+                    Some(serde_json::json!({
+                        "target": target_iana,
+                        "cooldownSec": cooldown_remaining_sec,
+                    })),
+                );
+            }
+        }
+        TzSwitchDecision::SameAsActive => {
+            st.pending_tz_stabilizing = false;
+            if st.last_exit_ip != exit_info.ip {
+                append_user_log_cfg(
+                    &st.tz_log,
+                    "INFO",
+                    &format!(
+                        "node_alive ip={} iana={} tz={}",
+                        exit_info.ip,
+                        exit_info.iana,
+                        query_current_windows_tz()
+                    ),
+                    st.policy.network_profile.resolved_user_log_rotate_bytes(),
+                    st.policy.network_profile.resolved_user_log_keep_files(),
+                );
+                st.last_exit_ip = exit_info.ip;
             }
         }
     }
-    st.last_geo = Some(Instant::now());
-    st.last_geo_wall = Utc::now();
 }

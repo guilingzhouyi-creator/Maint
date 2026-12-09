@@ -15,6 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, UNIX_EPOCH};
 
 mod http_router;
+mod mcp_http;
 mod sse;
 
 use http_router::handle_http_conn;
@@ -45,6 +46,7 @@ pub struct PushRuntimeState {
     pub latest_seq: AtomicU64,
     pub active_sse_clients: AtomicUsize,
     pub active_http_conns: AtomicUsize,
+    pub digest_refresh_in_flight: AtomicBool,
     pub push_wake: (Mutex<u64>, Condvar),
 }
 
@@ -119,6 +121,7 @@ impl PushBusRuntime {
             latest_seq: AtomicU64::new(initial_seq),
             active_sse_clients: AtomicUsize::new(0),
             active_http_conns: AtomicUsize::new(0),
+            digest_refresh_in_flight: AtomicBool::new(false),
             push_wake: (Mutex::new(0), Condvar::new()),
         });
         let stop = Arc::new(AtomicBool::new(false));
@@ -160,43 +163,94 @@ impl PushBusRuntime {
             .read()
             .map(|c| c.clone())
             .unwrap_or_default();
-        if !cfg.enabled {
-            return;
-        }
-        if !force {
-            let json_p = OutPaths::new(&self.shared.out_dir).telemetry_digest_latest_json();
-            let fresh = json_p
-                .metadata()
-                .and_then(|m| m.modified())
-                .and_then(|t| t.elapsed().map_err(std::io::Error::other))
-                .is_ok_and(|age| age.as_secs() < cfg.refresh_interval_sec.max(60));
-            if fresh {
+        Self::refresh_digest_shared(&self.shared, &cfg, force, reason);
+    }
+
+    /// Non-blocking digest refresh for daemon main loops: checks freshness in O(1) stat, then spawns at most one worker thread.
+    pub fn maybe_refresh_digest_async(&self, reason: &'static str) {
+        let cfg = self
+            .shared
+            .cfg
+            .read()
+            .map(|c| c.clone())
+            .unwrap_or_default();
+        if !cfg.enabled || Self::is_digest_fresh(&self.shared, &cfg) {
+            if cfg.enabled {
                 self.shared.latest_seq.store(
                     read_latest_push_seq(&self.shared.out_dir),
                     Ordering::Relaxed,
                 );
-                return;
             }
+            return;
+        }
+        if self
+            .shared
+            .digest_refresh_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let shared = Arc::clone(&self.shared);
+        if std::thread::Builder::new()
+            .name("maint-digest-bg".to_owned())
+            .spawn(move || {
+                Self::refresh_digest_shared(&shared, &cfg, true, reason);
+                shared
+                    .digest_refresh_in_flight
+                    .store(false, Ordering::Release);
+            })
+            .is_err()
+        {
+            self.shared
+                .digest_refresh_in_flight
+                .store(false, Ordering::Release);
+        }
+    }
+
+    fn is_digest_fresh(shared: &PushRuntimeState, cfg: &TelemetryDigestCfg) -> bool {
+        let json_p = OutPaths::new(&shared.out_dir).telemetry_digest_latest_json();
+        json_p
+            .metadata()
+            .and_then(|m| m.modified())
+            .and_then(|t| t.elapsed().map_err(std::io::Error::other))
+            .is_ok_and(|age| age.as_secs() < cfg.refresh_interval_sec.max(60))
+    }
+
+    fn refresh_digest_shared(
+        shared: &PushRuntimeState,
+        cfg: &TelemetryDigestCfg,
+        force: bool,
+        reason: &str,
+    ) {
+        if !cfg.enabled {
+            return;
+        }
+        if !force && Self::is_digest_fresh(shared, cfg) {
+            shared
+                .latest_seq
+                .store(read_latest_push_seq(&shared.out_dir), Ordering::Relaxed);
+            return;
         }
         if let Ok(built) = build_telemetry_digest_report(
-            &self.shared.out_dir,
-            &self.shared.main_dir,
+            &shared.out_dir,
+            &shared.main_dir,
             &DigestWindowQuery::default(),
             None,
             true,
         ) {
             if let Ok(outcome) = emit_telemetry_push_event(
-                &self.shared.out_dir,
-                &self.shared.main_dir,
+                &shared.out_dir,
+                &shared.main_dir,
                 reason,
                 &built.digest,
-                &cfg,
+                cfg,
             ) {
                 if outcome.emitted {
-                    self.shared.latest_seq.store(outcome.seq, Ordering::Relaxed);
-                    if let Ok(mut gen) = self.shared.push_wake.0.lock() {
+                    shared.latest_seq.store(outcome.seq, Ordering::Relaxed);
+                    if let Ok(mut gen) = shared.push_wake.0.lock() {
                         *gen = gen.wrapping_add(1);
-                        self.shared.push_wake.1.notify_all();
+                        shared.push_wake.1.notify_all();
                     }
                 }
             }
@@ -390,10 +444,15 @@ fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
             let _ = ps.poll_connected();
         }
         let has_sse = shared.active_sse_clients.load(Ordering::Relaxed) > 0;
-        let wait_dur = if pipe_srv.is_some() {
+        let has_pipe_client = pipe_srv
+            .as_ref()
+            .is_some_and(TelemetryPipeListener::is_client_connected);
+        let wait_dur = if has_pipe_client {
             Duration::from_millis(500)
         } else if has_sse {
             Duration::from_millis(1500)
+        } else if pipe_srv.is_some() {
+            Duration::from_millis(2000)
         } else {
             Duration::from_secs(5)
         };
@@ -715,6 +774,37 @@ mod tests {
                 assert!(resp.contains("200 OK"), "route {route} failed: {resp}");
                 assert!(resp.contains(needle), "route {route} missing {needle}");
             }
+        }
+
+        // Verify MCP 2025-11-25 Streamable HTTP `/mcp` + non-loopback Origin 403 enforcement
+        if let Ok(mut sock) = TcpStream::connect(host_port) {
+            let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#;
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(req.as_bytes());
+            let mut resp = String::new();
+            let _ = sock.read_to_string(&mut resp);
+            assert!(resp.contains("200 OK"), "POST /mcp failed: {resp}");
+            assert!(
+                resp.contains("Maint-OpenBus"),
+                "POST /mcp missing serverInfo: {resp}"
+            );
+        }
+        if let Ok(mut sock) = TcpStream::connect(host_port) {
+            let body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"maint_reports","arguments":{"kind":"sessions","section":"kpis"}}}"#;
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(req.as_bytes());
+            let mut resp = String::new();
+            let _ = sock.read_to_string(&mut resp);
+            assert!(
+                resp.contains("403 Forbidden"),
+                "expected 403 for foreign origin: {resp}"
+            );
         }
 
         if let Ok(mut sse) = TcpStream::connect(host_port) {

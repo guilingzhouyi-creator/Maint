@@ -38,6 +38,7 @@ struct RedactPatterns {
 
 fn patterns() -> &'static RedactPatterns {
     static PATS: OnceLock<RedactPatterns> = OnceLock::new();
+    // ALLOW_REASON: compile-time constant regex table initialized once in `OnceLock` and covered by unit tests.
     #[allow(clippy::expect_used)]
     PATS.get_or_init(|| {
         // Every regex below is a static constant verified by unit tests.
@@ -137,6 +138,7 @@ const SIG_CUES: &[&str] = &[
 
 fn redact_ac() -> &'static AhoCorasick {
     static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    // ALLOW_REASON: static `REDACT_CUES` automaton built once in `OnceLock`.
     #[allow(clippy::expect_used)]
     AC.get_or_init(|| {
         AhoCorasick::builder()
@@ -148,6 +150,7 @@ fn redact_ac() -> &'static AhoCorasick {
 
 fn sig_ac() -> &'static AhoCorasick {
     static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    // ALLOW_REASON: static `SIG_CUES` automaton built once in `OnceLock`.
     #[allow(clippy::expect_used)]
     AC.get_or_init(|| AhoCorasick::new(SIG_CUES).expect("static signature cues"))
 }

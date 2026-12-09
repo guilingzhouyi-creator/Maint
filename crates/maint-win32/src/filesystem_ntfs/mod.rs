@@ -345,6 +345,7 @@ fn query_reparse_tag_win32(path: &Path) -> u32 {
             std::ptr::null_mut(),
         ) != 0
     };
+    // SAFETY: `GetLastError` reads thread-local error immediately after `DeviceIoControl`.
     if (ok || unsafe { GetLastError() } == ERROR_MORE_DATA) && ret >= 4 {
         (raw[0] & 0xFFFF_FFFF) as u32
     } else {

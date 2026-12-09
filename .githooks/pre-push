@@ -38,11 +38,16 @@ if [ "$TAG_COUNT" -gt 3 ]; then
     exit 1
 fi
 
-# 2. Formatting and strict workspace Clippy gate
+# 2. Formatting, strict workspace Clippy, and zero-warning Rustdoc gates
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --quiet
 
-# 3. Tests (prefer cargo-nextest when installed; keep doc tests covered)
+# 3. Compat, architecture isolation, changelog, and docs gates
+cargo run --bin maint-dev --features dev-ops -- compat gate --format json >/dev/null
+cargo run --bin maint-dev --features dev-ops -- changelog lint --strict-version --format json >/dev/null
+
+# 4. Tests (prefer cargo-nextest when installed; keep isolated feature profiles covered)
 if [ "${SKIP_PRE_PUSH_TESTS:-0}" != "1" ]; then
     if command -v cargo-nextest >/dev/null 2>&1; then
         cargo nextest run --workspace --features maint-core/testing --no-fail-fast
@@ -50,9 +55,11 @@ if [ "${SKIP_PRE_PUSH_TESTS:-0}" != "1" ]; then
     else
         cargo test --workspace --features maint-core/testing --no-fail-fast
     fi
+    cargo test -p maint-analytics --no-default-features --lib
+    cargo test -p maint-analytics --features dedup --quiet
 fi
 
-# 4. Supply-chain check when Cargo.lock changed or cargo-deny is installed
+# 5. Supply-chain check when Cargo.lock changed or cargo-deny is installed
 if [ -f "deny.toml" ] && command -v cargo-deny >/dev/null 2>&1; then
     cargo deny check
 fi

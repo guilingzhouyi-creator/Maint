@@ -83,7 +83,7 @@ jobs:
       - name: Verify clean UTF-8, no local file URIs & no tracked binaries
         run: |
           set -euo pipefail
-          tracked_bins="$(git ls-files '*.exe' '*.pdb' '*.dll' '*.local.json' || true)"
+          tracked_bins="$(git ls-files '*.exe' '*.pdb' '*.dll' '*.local.json' '*.tmp-sync' '*.old-sync' || true)"
           if [ -n "$tracked_bins" ]; then
             echo "Forbidden artifacts tracked in git:" >&2
             echo "$tracked_bins" >&2
@@ -92,8 +92,11 @@ jobs:
           python3 - <<'PY'
           import pathlib, re, sys
           uri_re = re.compile(r'\]\(file:///|file:///(?:[A-Za-z]:[/\\]|Users/|home/|root/|mnt/|wsl)')
+          exts = {'.md', '.rs', '.py', '.ps1', '.sh', '.toml', '.yml', '.yaml'}
           bad = []
-          for p in pathlib.Path('.').rglob('*.md'):
+          for p in pathlib.Path('.').rglob('*'):
+              if not p.is_file() or p.suffix.lower() not in exts:
+                  continue
               if any(part in {'.git', 'target', 'dist'} for part in p.parts):
                   continue
               raw = p.read_bytes()
@@ -105,7 +108,7 @@ jobs:
           if bad:
               print('\n'.join(bad), file=sys.stderr)
               sys.exit(1)
-          print('Markdown UTF-8 and link hygiene verified.')
+          print('Repository UTF-8 and link neutrality hygiene verified across all text/source files.')
           PY
 
       - name: Enforce Conventional Commits on Pull Requests

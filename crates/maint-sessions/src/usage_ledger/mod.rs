@@ -4,7 +4,7 @@ pub mod report;
 
 pub use ingest::{
     checkpoint_canonical_wal_stores, checkpoint_sqlite_wal_file, compact_api_calls_before_days,
-    ingest_magpie_csv, now_unix_secs, open_ledger, pull_magpie_usage_csv,
+    ingest_magpie_csv, now_unix_secs, open_ledger, open_ledger_readonly, pull_magpie_usage_csv,
     pull_magpie_usage_incremental, usage_ledger_db_path, IngestStats,
 };
 pub use queries::{

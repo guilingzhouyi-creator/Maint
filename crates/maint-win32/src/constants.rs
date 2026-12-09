@@ -30,6 +30,9 @@ pub const STORAGE_DEVICE_SEEK_PENALTY_PROP_ID: u32 = 7;
 /// Medium-IL-signallable auto-reset NamedEvent SDDL (`SY/BA/OW = GA`, `IU = SYNCHRONIZE|EVENT_MODIFY_STATE`, SACL `ML;;NW;;;ME`).
 pub const DEFAULT_SYSTEM_MEM_RESCUE_SDDL: &str =
     "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x00100002;;;IU)S:(ML;;NW;;;ME)";
+/// Dual-IL cross-process IPC mutex SDDL (`SY/BA/OW = GA`, `IU = MUTEX_ALL_ACCESS (0x001F0001)`, SACL `ML;;NW;;;ME`).
+pub const DEFAULT_DUAL_IL_MUTEX_SDDL: &str =
+    "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x001F0001;;;IU)S:(ML;;NW;;;ME)";
 
 /// NT Native status codes consolidated from `phnt` / WDK headers.
 pub const NT_STATUS_SUCCESS: i32 = 0;

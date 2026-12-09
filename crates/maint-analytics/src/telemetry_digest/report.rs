@@ -6,10 +6,53 @@ use maint_core::config::Policy;
 use maint_core::error::Result;
 use maint_core::store::RollingStore;
 use maint_core::sync::write_atomic_utf8;
-use maint_core::OutPaths;
+use maint_core::{FastHashMap, OutPaths};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+struct CachedDigestEntry {
+    stat_sig: u128,
+    cached_at: Instant,
+    built: BuiltTelemetryDigest,
+}
+
+static DIGEST_REPORT_CACHE: OnceLock<Mutex<FastHashMap<String, CachedDigestEntry>>> =
+    OnceLock::new();
+
+fn digest_inputs_stat_sig(out_dir: &Path, main_dir: &Path) -> u128 {
+    let paths = OutPaths::new(out_dir);
+    let hp = maint_core::HomePaths::new(main_dir);
+    maint_core::pool::files_stat_sig(&[
+        &paths
+            .analytics_dir()
+            .join(maint_core::config::catalog::FILE_GC_LEDGER_JSONL),
+        &paths.runtime_trend(),
+        &paths.history_metrics(),
+        &paths.token_analytics_latest(),
+        &paths.sessions_analytics_latest(),
+        &hp.policy(),
+        &hp.policy_local(),
+    ])
+}
+
+fn digest_cache_key(out_dir: &Path, main_dir: &Path, q: &DigestWindowQuery) -> String {
+    format!(
+        "{}|{}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
+        maint_core::config::normalize_win_path(out_dir).to_ascii_lowercase(),
+        maint_core::config::normalize_win_path(main_dir).to_ascii_lowercase(),
+        q.preset,
+        q.days,
+        q.hours,
+        q.from_utc,
+        q.to_utc,
+        q.bucket,
+        q.tz_offset_minutes,
+        q.week_start_day
+    )
+}
 
 #[derive(Serialize)]
 struct DigestHistoryEntry {
@@ -200,6 +243,19 @@ pub fn build_telemetry_digest_report(
     now_override: Option<DateTime<Utc>>,
     write_artifacts: bool,
 ) -> Result<BuiltTelemetryDigest> {
+    let stat_sig = digest_inputs_stat_sig(out_dir, main_dir);
+    let cache_key = digest_cache_key(out_dir, main_dir, query);
+    if !write_artifacts && now_override.is_none() {
+        let map = DIGEST_REPORT_CACHE.get_or_init(|| Mutex::new(FastHashMap::default()));
+        if let Ok(guard) = map.lock() {
+            if let Some(hit) = guard.get(&cache_key) {
+                if hit.stat_sig == stat_sig && hit.cached_at.elapsed().as_secs() < 10 {
+                    return Ok(hit.built.clone());
+                }
+            }
+        }
+    }
+
     let pol = maint_core::global_policy_pool()
         .snapshot_for(main_dir)
         .map(|s| s.policy)
@@ -231,10 +287,10 @@ pub fn build_telemetry_digest_report(
                 &serde_json::to_string_pretty(&otlp)?,
             )?;
         }
-        let hist: RollingStore<Value> = RollingStore::new(
-            paths.telemetry_digest_history_jsonl(),
-            pol.telemetry_digest.history_max_entries.max(8),
-        );
+        let max_hist = pol.telemetry_digest.history_max_entries.max(8);
+        let hist: RollingStore<Value> =
+            RollingStore::new(paths.telemetry_digest_history_jsonl(), max_hist)
+                .with_compaction_slack((max_hist / 8).clamp(8, 128));
         let entry = DigestHistoryEntry {
             ts: digest.generated_at_utc.clone(),
             window_kind: digest.window.kind.clone(),
@@ -252,12 +308,29 @@ pub fn build_telemetry_digest_report(
         let _ = hist.append_serialized_capped(&entry);
     }
 
-    Ok(BuiltTelemetryDigest {
+    let built = BuiltTelemetryDigest {
         digest,
         markdown,
         json_path,
         md_path,
-    })
+    };
+    if now_override.is_none() {
+        let map = DIGEST_REPORT_CACHE.get_or_init(|| Mutex::new(FastHashMap::default()));
+        if let Ok(mut guard) = map.lock() {
+            if !guard.contains_key(&cache_key) && guard.len() >= 16 {
+                guard.clear();
+            }
+            guard.insert(
+                cache_key,
+                CachedDigestEntry {
+                    stat_sig,
+                    cached_at: Instant::now(),
+                    built: built.clone(),
+                },
+            );
+        }
+    }
+    Ok(built)
 }
 
 /// Compact token-efficient JSON payload for `--agent-summary` and MCP digest summaries.

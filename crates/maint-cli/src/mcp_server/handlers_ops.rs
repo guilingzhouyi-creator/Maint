@@ -406,33 +406,61 @@ pub(super) fn handle_maint_reports(
         .as_deref()
         .ok_or_else(|| DispatchErr::Protocol(-32602, "missing kind".to_owned()))?;
     let section = parsed.section.as_deref().unwrap_or("summary");
-    if !matches!(
-        section,
-        "summary"
-            | "agent"
-            | "trace"
-            | "categories"
-            | "daily"
-            | "recent"
-            | "insights"
-            | "kpis"
-            | "curves"
-            | "domains"
-            | "openmetrics"
-            | "otlp"
-            | "schema"
-            | "all"
-            | "tiers"
-            | "reclaim"
-            | "subagents"
-            | "search"
-            | "archives"
-            | "gateway"
-            | "health"
-    ) {
+    let valid_sections: &[&str] = match kind {
+        "logs" => &[
+            "summary",
+            "agent",
+            "trace",
+            "categories",
+            "recent",
+            "insights",
+            "health",
+            "all",
+        ],
+        "memcache" => &["summary", "all"],
+        "gc" => &[
+            "summary",
+            "categories",
+            "daily",
+            "recent",
+            "insights",
+            "all",
+        ],
+        "sessions" => &[
+            "summary",
+            "tiers",
+            "reclaim",
+            "subagents",
+            "search",
+            "archives",
+            "gateway",
+            "all",
+        ],
+        "digest" => &[
+            "summary",
+            "kpis",
+            "curves",
+            "domains",
+            "insights",
+            "openmetrics",
+            "otlp",
+            "schema",
+            "all",
+        ],
+        other => {
+            return Err(DispatchErr::Protocol(
+                -32602,
+                format!("unknown maint_reports kind `{other}`; expected one of: logs, memcache, gc, sessions, digest"),
+            ));
+        }
+    };
+    if !valid_sections.contains(&section) {
         return Err(DispatchErr::Protocol(
             -32602,
-            format!("unknown report section `{section}`"),
+            format!(
+                "section `{section}` is invalid for kind `{kind}`; valid sections: {}",
+                valid_sections.join(", ")
+            ),
         ));
     }
     let limit = parsed.limit.unwrap_or(20) as usize;
@@ -907,6 +935,12 @@ pub(super) fn handle_maint_reports(
                         "generatedAtUtc": d.generated_at_utc,
                         "window": d.window,
                         "domains": d.domains,
+                    }),
+                    "insights" => json!({
+                        "ok": true,
+                        "generatedAtUtc": d.generated_at_utc,
+                        "window": d.window,
+                        "insights": d.insights,
                     }),
                     "openmetrics" => json!({
                         "ok": true,

@@ -574,6 +574,7 @@ struct SharedDirHandle {
 // SAFETY: read-only NT directory handles (`FILE_LIST_DIRECTORY | SYNCHRONIZE`) are kernel-thread-safe
 // for relative `NtOpenFile` opens and closed once via `Arc` on last drop.
 unsafe impl Send for SharedDirHandle {}
+// SAFETY: handle ops are kernel-thread-safe and closed on last `Arc` drop.
 unsafe impl Sync for SharedDirHandle {}
 
 impl Drop for SharedDirHandle {

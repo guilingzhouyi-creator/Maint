@@ -53,6 +53,7 @@ pub fn query_video_adapters_fast() -> Vec<VideoAdapterStatus> {
                 break;
             };
             idx += 1;
+            // SAFETY: `adapter` was freshly returned by `EnumAdapters1`.
             let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
                 continue;
             };

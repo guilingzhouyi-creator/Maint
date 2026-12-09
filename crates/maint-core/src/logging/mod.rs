@@ -1,4 +1,3 @@
-use crate::arena::FastHashMap;
 use crate::config::catalog;
 use crate::error::{MaintError, Result};
 use crate::pal::LockPort;
@@ -19,8 +18,12 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::OnceLock;
+
+pub mod async_sink;
+mod storm_guard;
+
+pub use async_sink::{enable_async_log_sink, flush_async_log_sink, shutdown_async_log_sink};
 
 /// Canonical filename-safe UTC ISO-8601 basic timestamp (`YYYYMMDDTHHMMSSZ`), immune to local timezone/DST shifts.
 pub const UTC_COMPACT_ISO_FMT: &str = "%Y%m%dT%H%M%SZ";
@@ -29,6 +32,8 @@ static LOG_WRITTEN: AtomicU64 = AtomicU64::new(0);
 static LOG_COMPONENT_WRITES: AtomicU64 = AtomicU64::new(0);
 static LOG_SUPPRESSED_STORM: AtomicU64 = AtomicU64::new(0);
 static LOG_DROPPED_LOCK_TIMEOUT: AtomicU64 = AtomicU64::new(0);
+static LOG_IO_ERRORS: AtomicU64 = AtomicU64::new(0);
+static LOG_ASYNC_RING_DROPPED: AtomicU64 = AtomicU64::new(0);
 static LOG_ROTATIONS: AtomicU64 = AtomicU64::new(0);
 static LOG_COMPRESSION_ERRORS: AtomicU64 = AtomicU64::new(0);
 static LOG_REDACTED_HITS: AtomicU64 = AtomicU64::new(0);
@@ -44,6 +49,10 @@ pub struct LogRuntimeSnapshot {
     pub suppressed_storm: u64,
     #[serde(rename = "droppedLockTimeout")]
     pub dropped_lock_timeout: u64,
+    #[serde(rename = "ioErrors")]
+    pub io_errors: u64,
+    #[serde(rename = "asyncRingDropped")]
+    pub async_ring_dropped: u64,
     pub rotations: u64,
     #[serde(rename = "compressionErrors")]
     pub compression_errors: u64,
@@ -60,6 +69,8 @@ pub fn log_metrics_snapshot() -> LogRuntimeSnapshot {
         component_writes: LOG_COMPONENT_WRITES.load(Ordering::Relaxed),
         suppressed_storm: LOG_SUPPRESSED_STORM.load(Ordering::Relaxed),
         dropped_lock_timeout: LOG_DROPPED_LOCK_TIMEOUT.load(Ordering::Relaxed),
+        io_errors: LOG_IO_ERRORS.load(Ordering::Relaxed),
+        async_ring_dropped: LOG_ASYNC_RING_DROPPED.load(Ordering::Relaxed),
         rotations: LOG_ROTATIONS.load(Ordering::Relaxed),
         compression_errors: LOG_COMPRESSION_ERRORS.load(Ordering::Relaxed),
         redacted_hits: LOG_REDACTED_HITS.load(Ordering::Relaxed),
@@ -118,25 +129,43 @@ thread_local! {
     static TRACE_STACK: RefCell<Vec<TraceContext>> = const { RefCell::new(Vec::new()) };
 }
 
+fn env_trace_fallback(key: &str) -> Option<&'static str> {
+    if key == catalog::ENV_MAINT_TRACE_ID {
+        static TRACE_ENV: OnceLock<Option<String>> = OnceLock::new();
+        TRACE_ENV
+            .get_or_init(|| {
+                std::env::var(catalog::ENV_MAINT_TRACE_ID)
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .as_deref()
+    } else {
+        static PARENT_ENV: OnceLock<Option<String>> = OnceLock::new();
+        PARENT_ENV
+            .get_or_init(|| {
+                std::env::var(catalog::ENV_MAINT_PARENT_OP_ID)
+                    .ok()
+                    .map(|v| v.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+            .as_deref()
+    }
+}
+
 /// Read the active causal trace context from the thread-local stack or process `MAINT_TRACE_ID` env fallback.
 #[must_use]
 pub fn current_trace_context() -> TraceContext {
     let tl = TRACE_STACK.with(|st| st.borrow().last().cloned());
     let mut ctx = tl.unwrap_or_default();
     if ctx.trace_id.is_none() {
-        if let Ok(v) = std::env::var(catalog::ENV_MAINT_TRACE_ID) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                ctx.trace_id = Some(trimmed.to_owned());
-            }
+        if let Some(v) = env_trace_fallback(catalog::ENV_MAINT_TRACE_ID) {
+            ctx.trace_id = Some(v.to_owned());
         }
     }
     if ctx.parent_op_id.is_none() {
-        if let Ok(v) = std::env::var(catalog::ENV_MAINT_PARENT_OP_ID) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                ctx.parent_op_id = Some(trimmed.to_owned());
-            }
+        if let Some(v) = env_trace_fallback(catalog::ENV_MAINT_PARENT_OP_ID) {
+            ctx.parent_op_id = Some(v.to_owned());
         }
     }
     ctx
@@ -324,57 +353,6 @@ pub struct MaintEventMeta<'a> {
     pub bypass_storm_dedup: bool,
 }
 
-struct StormSlot {
-    window_start: Instant,
-    suppressed: u64,
-}
-
-#[derive(Default)]
-struct LogStormGuard {
-    slots: FastHashMap<String, StormSlot>,
-}
-
-impl LogStormGuard {
-    fn check(&mut self, key: String, window_secs: u64, max_slots: usize) -> (bool, Option<u64>) {
-        if window_secs == 0 {
-            return (true, None);
-        }
-        let now = Instant::now();
-        let window = Duration::from_secs(window_secs);
-        if let Some(slot) = self.slots.get_mut(&key) {
-            if now.duration_since(slot.window_start) < window {
-                slot.suppressed = slot.suppressed.saturating_add(1);
-                return (false, None);
-            }
-            let prev = slot.suppressed;
-            slot.window_start = now;
-            slot.suppressed = 0;
-            return (true, (prev > 0).then_some(prev));
-        }
-        let cap = max_slots.clamp(8, 1024);
-        if self.slots.len() >= cap {
-            self.slots
-                .retain(|_, v| now.duration_since(v.window_start) < window);
-            if self.slots.len() >= cap {
-                self.slots.clear();
-            }
-        }
-        self.slots.insert(
-            key,
-            StormSlot {
-                window_start: now,
-                suppressed: 0,
-            },
-        );
-        (true, None)
-    }
-}
-
-fn storm_guard() -> &'static Mutex<LogStormGuard> {
-    static GUARD: OnceLock<Mutex<LogStormGuard>> = OnceLock::new();
-    GUARD.get_or_init(|| Mutex::new(LogStormGuard::default()))
-}
-
 pub fn clean_log_message<'a>(raw: &'a str, redact_user_paths: bool) -> Cow<'a, str> {
     let red = redact_text_cow(raw);
     if matches!(&red, Cow::Owned(_)) {
@@ -409,6 +387,18 @@ pub fn write_maint_event_meta_with(
     elevated: bool,
 ) -> Result<()> {
     let cfg = crate::cached_logging_policy(ev.main_dir);
+    write_maint_event_meta_with_cfg(ev, meta, &cfg, lock, elevated)
+}
+
+/// Same as [`write_maint_event_meta_with`], reusing a pre-resolved [`LoggingPolicy`](crate::config::LoggingPolicy)
+/// so callers avoid redundant config `stat` syscalls.
+pub fn write_maint_event_meta_with_cfg(
+    ev: MaintEvent<'_>,
+    meta: MaintEventMeta<'_>,
+    cfg: &crate::config::LoggingPolicy,
+    lock: &dyn LockPort,
+    elevated: bool,
+) -> Result<()> {
     if ev.level.rank() < cfg.resolved_min_level(ev.component).rank() {
         return Ok(());
     }
@@ -419,12 +409,6 @@ pub fn write_maint_event_meta_with(
             crate::discovery::resolve_out_dir_from_home(ev.main_dir, None).join(catalog::DIR_LOGS)
         }
     };
-    if !log_dir.exists() {
-        std::fs::create_dir_all(&log_dir).map_err(|source| MaintError::IoPath {
-            path: log_dir.clone(),
-            source,
-        })?;
-    }
 
     let clean_msg = clean_log_message(ev.message, cfg.redact_user_paths);
     let clean_data = ev.data.cloned().map(|mut val| {
@@ -479,10 +463,11 @@ pub fn write_maint_event_meta_with(
             ev.event,
             sig_hash
         );
-        let (allow, prev_sup) = {
-            let mut guard = storm_guard().lock().unwrap_or_else(|e| e.into_inner());
-            guard.check(storm_key, cfg.storm_dedup_secs, cfg.storm_burst_cache_size)
-        };
+        let (allow, prev_sup) = storm_guard::check_storm_dedup(
+            storm_key,
+            cfg.storm_dedup_secs,
+            cfg.storm_burst_cache_size,
+        );
         if !allow {
             LOG_SUPPRESSED_STORM.fetch_add(1, Ordering::Relaxed);
             return Ok(());
@@ -534,6 +519,39 @@ pub fn write_maint_event_meta_with(
 
     let jsonl_path = log_dir.join(&cfg.central_jsonl);
     let text_path = log_dir.join(&cfg.central_text);
+
+    match async_sink::try_enqueue(async_sink::AsyncLogItem::Central {
+        jsonl_path: jsonl_path.clone(),
+        text_path: text_path.clone(),
+        json_line: json_line.into_bytes(),
+        text_line: text_line.into_bytes(),
+        max_bytes: cfg.max_file_bytes,
+        keep_archives: cfg.keep_archives,
+    }) {
+        async_sink::EnqueueOutcome::Enqueued => return Ok(()),
+        async_sink::EnqueueOutcome::Full if !is_warn_plus => return Ok(()),
+        async_sink::EnqueueOutcome::NotEnabled | async_sink::EnqueueOutcome::Full => {
+            // Re-serialize synchronously when ring is disabled (CLI) or full on WARN+ critical events.
+        }
+    }
+
+    let mut json_sync = serde_json::to_string(&rec)?;
+    json_sync.push('\n');
+    let text_sync = if let Some(sup) = suppressed_count {
+        format!(
+            "{now_iso} [{:<5}] [{}] [{}] [suppressed={sup}] {clean_msg}\n",
+            ev.level.as_str(),
+            ev.component,
+            ev.op_id
+        )
+    } else {
+        format!(
+            "{now_iso} [{:<5}] [{}] [{}] {clean_msg}\n",
+            ev.level.as_str(),
+            ev.component,
+            ev.op_id
+        )
+    };
     let mtx_name = named_mutex_key(catalog::IPC_MUTEX_CENTRAL_LOG);
 
     let mut pending_jsonl: Option<PathBuf> = None;
@@ -547,12 +565,16 @@ pub fn write_maint_event_meta_with(
             rotate_log_file_defer_compress(&text_path, cfg.max_file_bytes, cfg.keep_archives)
                 .ok()
                 .flatten();
-        append_raw(&jsonl_path, json_line.as_bytes())?;
-        append_raw(&text_path, text_line.as_bytes())?;
+        append_raw(&jsonl_path, json_sync.as_bytes())?;
+        append_raw(&text_path, text_sync.as_bytes())?;
         Ok(())
     });
     if let Err(err) = lock_res {
-        LOG_DROPPED_LOCK_TIMEOUT.fetch_add(1, Ordering::Relaxed);
+        if matches!(err, MaintError::LockTimeout { .. }) {
+            LOG_DROPPED_LOCK_TIMEOUT.fetch_add(1, Ordering::Relaxed);
+        } else {
+            LOG_IO_ERRORS.fetch_add(1, Ordering::Relaxed);
+        }
         return Err(err);
     }
     LOG_WRITTEN.fetch_add(1, Ordering::Relaxed);
@@ -585,6 +607,17 @@ pub fn append_rotating_component_lines_with<'a, I>(
     I: IntoIterator<Item = &'a str>,
 {
     let cfg = crate::cached_logging_policy(opts.main_dir);
+    append_rotating_component_lines_with_cfg(opts, &cfg, lock);
+}
+
+/// Same as [`append_rotating_component_lines_with`], reusing a pre-resolved [`LoggingPolicy`](crate::config::LoggingPolicy).
+pub fn append_rotating_component_lines_with_cfg<'a, I>(
+    opts: AppendComponentLogOpts<'a, I>,
+    cfg: &crate::config::LoggingPolicy,
+    lock: &dyn LockPort,
+) where
+    I: IntoIterator<Item = &'a str>,
+{
     let parsed_lvl = LogLevel::parse_lossy(opts.level);
     if parsed_lvl.rank() < cfg.resolved_min_level(opts.component).rank() {
         return;
@@ -592,6 +625,7 @@ pub fn append_rotating_component_lines_with<'a, I>(
     append_component_lines_inner(
         opts,
         parsed_lvl,
+        cfg,
         lock,
         cfg.component_rotation.max_file_bytes.max(4096),
         cfg.component_rotation.keep_archives.max(1),
@@ -609,7 +643,8 @@ pub fn append_third_party_component_lines_with<'a, I>(
 ) where
     I: IntoIterator<Item = &'a str>,
 {
-    append_third_party_component_lines_inner(opts, lock, true);
+    let cfg = crate::cached_logging_policy(opts.main_dir);
+    append_third_party_component_lines_inner(opts, &cfg, lock, true);
 }
 
 /// Write redacted, level-gated third-party log lines to the isolated companion log file only
@@ -621,17 +656,18 @@ pub fn append_third_party_component_lines_no_mirror_with<'a, I>(
 ) where
     I: IntoIterator<Item = &'a str>,
 {
-    append_third_party_component_lines_inner(opts, lock, false);
+    let cfg = crate::cached_logging_policy(opts.main_dir);
+    append_third_party_component_lines_inner(opts, &cfg, lock, false);
 }
 
 fn append_third_party_component_lines_inner<'a, I>(
     opts: AppendComponentLogOpts<'a, I>,
+    cfg: &crate::config::LoggingPolicy,
     lock: &dyn LockPort,
     allow_central_mirror: bool,
 ) where
     I: IntoIterator<Item = &'a str>,
 {
-    let cfg = crate::cached_logging_policy(opts.main_dir);
     if !cfg.third_party.enabled {
         return;
     }
@@ -642,6 +678,7 @@ fn append_third_party_component_lines_inner<'a, I>(
     append_component_lines_inner(
         opts,
         parsed_lvl,
+        cfg,
         lock,
         cfg.third_party.max_file_bytes.max(4096),
         cfg.third_party.keep_archives.max(1),
@@ -719,6 +756,7 @@ pub fn append_third_party_component_log_with_mirror(
             msgs: std::iter::once(msg),
             elevated,
         },
+        &cfg,
         lock,
         mirror_central,
     );
@@ -728,6 +766,7 @@ pub fn append_third_party_component_log_with_mirror(
 fn append_component_lines_inner<'a, I>(
     opts: AppendComponentLogOpts<'a, I>,
     parsed_lvl: LogLevel,
+    cfg: &crate::config::LoggingPolicy,
     lock: &dyn LockPort,
     max_bytes: u64,
     keep: usize,
@@ -762,30 +801,46 @@ fn append_component_lines_inner<'a, I>(
         return;
     }
 
-    let leaf = opts
-        .log_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("component");
-    let mtx_name = named_mutex_key(&format!(
-        "{}_{}",
-        catalog::IPC_MUTEX_COMPONENT_LOG,
-        sha1_hex8(leaf)
-    ));
-    let mut pending: Option<PathBuf> = None;
-    let lock_res = lock.with_lock(&mtx_name, 1000, &mut || {
-        pending = rotate_log_file_defer_compress(opts.log_path, max_bytes, keep)
-            .ok()
-            .flatten();
-        append_raw(opts.log_path, buf.as_bytes())
-    });
-    if lock_res.is_err() {
-        LOG_DROPPED_LOCK_TIMEOUT.fetch_add(1, Ordering::Relaxed);
-        return;
-    }
-    LOG_COMPONENT_WRITES.fetch_add(1, Ordering::Relaxed);
-    if let Some(p) = pending {
-        let _ = compress_pending_shard_best_effort(&p);
+    let async_queued = matches!(
+        async_sink::try_enqueue(async_sink::AsyncLogItem::Component {
+            log_path: opts.log_path.to_path_buf(),
+            bytes: buf.as_bytes().to_vec(),
+            max_bytes,
+            keep_archives: keep,
+        }),
+        async_sink::EnqueueOutcome::Enqueued
+    );
+
+    if !async_queued {
+        let leaf = opts
+            .log_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("component");
+        let mtx_name = named_mutex_key(&format!(
+            "{}_{}",
+            catalog::IPC_MUTEX_COMPONENT_LOG,
+            sha1_hex8(leaf)
+        ));
+        let mut pending: Option<PathBuf> = None;
+        let lock_res = lock.with_lock(&mtx_name, 1000, &mut || {
+            pending = rotate_log_file_defer_compress(opts.log_path, max_bytes, keep)
+                .ok()
+                .flatten();
+            append_raw(opts.log_path, buf.as_bytes())
+        });
+        if let Err(err) = lock_res {
+            if matches!(err, MaintError::LockTimeout { .. }) {
+                LOG_DROPPED_LOCK_TIMEOUT.fetch_add(1, Ordering::Relaxed);
+            } else {
+                LOG_IO_ERRORS.fetch_add(1, Ordering::Relaxed);
+            }
+            return;
+        }
+        LOG_COMPONENT_WRITES.fetch_add(1, Ordering::Relaxed);
+        if let Some(p) = pending {
+            let _ = compress_pending_shard_best_effort(&p);
+        }
     }
 
     if !cleaned_msgs.is_empty() {
@@ -795,7 +850,7 @@ fn append_component_lines_inner<'a, I>(
         } else {
             cleaned_msgs.join(" | ")
         };
-        let _ = write_maint_event_with(
+        let _ = write_maint_event_meta_with_cfg(
             MaintEvent {
                 out_dir: opts.out_dir,
                 main_dir: opts.main_dir,
@@ -806,6 +861,8 @@ fn append_component_lines_inner<'a, I>(
                 op_id: &op_id,
                 data: None,
             },
+            MaintEventMeta::default(),
+            cfg,
             lock,
             opts.elevated,
         );
@@ -819,6 +876,18 @@ fn write_locked_component_buffer(
     keep_files: usize,
     lock: &dyn LockPort,
 ) {
+    if matches!(
+        async_sink::try_enqueue(async_sink::AsyncLogItem::Component {
+            log_path: log_path.to_path_buf(),
+            bytes: buf.to_vec(),
+            max_bytes: rotate_bytes,
+            keep_archives: keep_files,
+        }),
+        async_sink::EnqueueOutcome::Enqueued
+    ) {
+        return;
+    }
+
     let leaf = log_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -835,8 +904,12 @@ fn write_locked_component_buffer(
             .flatten();
         append_raw(log_path, buf)
     });
-    if lock_res.is_err() {
-        LOG_DROPPED_LOCK_TIMEOUT.fetch_add(1, Ordering::Relaxed);
+    if let Err(err) = lock_res {
+        if matches!(err, MaintError::LockTimeout { .. }) {
+            LOG_DROPPED_LOCK_TIMEOUT.fetch_add(1, Ordering::Relaxed);
+        } else {
+            LOG_IO_ERRORS.fetch_add(1, Ordering::Relaxed);
+        }
         return;
     }
     LOG_COMPONENT_WRITES.fetch_add(1, Ordering::Relaxed);
@@ -983,10 +1056,9 @@ fn compress_file_to_gz_dest(
             path: tmp_path.clone(),
             source,
         })?;
-        let mut enc = GzEncoder::new(out_file, Compression::best());
+        let mut enc = GzEncoder::new(out_file, Compression::fast());
         std::io::copy(&mut src, &mut enc)?;
-        let out_file = enc.finish()?;
-        out_file.sync_all()?;
+        let _out_file = enc.finish()?;
     }
     let tmp_len = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
     if tmp_len == 0 {

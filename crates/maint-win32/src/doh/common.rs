@@ -7,17 +7,14 @@ use crate::network_win::{
 };
 use crate::os_env::is_current_process_admin;
 use crate::reg_helpers::{reg_set_str_if_diff, reg_set_u32_if_diff, reg_set_u64_if_diff};
-use chrono::Utc;
 use maint_core::config::{
     DnsHealthState, DohGuardPolicyCfg, NetworkProfileCfg, SupervisorPolicyCfg,
 };
 use maint_core::error::{MaintError, Result};
-use maint_core::logging::rotate_log_file;
+use maint_core::logging::{append_rotating_component_lines_locked, rotate_log_file};
 use maint_core::sync::write_atomic_utf8;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
@@ -104,25 +101,20 @@ pub(super) fn append_dns_log(
     detail: &str,
     level: &str,
 ) {
-    let now = Utc::now();
-    let ms = now.timestamp_subsec_millis() % 1000;
-    let pid = std::process::id();
     let msg = if detail.is_empty() {
         format!("event={event} action={action}")
     } else {
         format!("event={event} action={action} {detail}")
     };
-    let line = format!(
-        "{}.{ms:03}Z [{level:<5}] [{comp:<5}] [{pid}] {msg}\n",
-        now.format("%Y-%m-%d %H:%M:%S")
+    append_rotating_component_lines_locked(
+        log_path,
+        comp,
+        level,
+        std::iter::once(msg.as_str()),
+        524_288,
+        5,
+        &crate::sync::Win32LockPort,
     );
-    let _ = rotate_log_file(log_path, 524_288, 5, true);
-    if let Some(parent) = log_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
-        let _ = f.write_all(line.as_bytes());
-    }
 }
 
 #[derive(Debug, Clone, Copy)]

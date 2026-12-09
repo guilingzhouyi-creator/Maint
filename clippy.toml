@@ -1,0 +1,35 @@
+# Strict Clippy configuration aligned with workspace MSRV and safety policies.
+msrv = "1.89"
+
+doc-valid-idents = [
+    "AsyncAPI",
+    "BLAKE3",
+    "CloudEvents",
+    "DevDrive",
+    "Dual-IL",
+    "ETW",
+    "FastCDC",
+    "GeoIP",
+    "MFT",
+    "NVML",
+    "NTFS",
+    "OTLP",
+    "OpenMetrics",
+    "PDH",
+    "ReFS",
+    "RestartManager",
+    "SDDL",
+    "SOCKS5",
+    "SQLite",
+    "USN",
+    "VHDX",
+    "Wi-Fi",
+    "Win32",
+    "WMI",
+    "..",
+]
+
+disallowed-methods = [
+    { path = "std::env::set_var", reason = "Process-wide env mutation is race-prone / unsafe in Rust 2024; pass explicit configuration or Command::env instead" },
+    { path = "std::env::remove_var", reason = "Process-wide env mutation is race-prone / unsafe in Rust 2024; pass explicit configuration or Command::env_remove instead" },
+]

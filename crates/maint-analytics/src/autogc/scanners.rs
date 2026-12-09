@@ -95,8 +95,14 @@ pub(super) fn sccache_cap_for_watermark(watermark: &str, cfg: &AutoGcCfg) -> f64
 }
 
 pub(super) fn append_gc_log(log_path: &Path, line: &str) {
-    maint_core::logging::append_rotating_component_log(
-        log_path, "autogc", "INFO", line, 1_048_576, 5,
+    maint_core::logging::append_rotating_component_lines_locked(
+        log_path,
+        "autogc",
+        "INFO",
+        std::iter::once(line),
+        1_048_576,
+        5,
+        &maint_win32::sync::Win32LockPort,
     );
 }
 

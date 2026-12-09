@@ -12,7 +12,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 rust-version = "1.89"
 authors = ["guiling"]
@@ -34,6 +34,9 @@ panic = "deny"
 panic_in_result_fn = "deny"
 todo = "deny"
 unimplemented = "deny"
+dbg_macro = "deny"
+missing_safety_doc = "deny"
+undocumented_unsafe_blocks = "deny"
 
 [workspace.dependencies]
 maint-core = { path = "crates/maint-core" }

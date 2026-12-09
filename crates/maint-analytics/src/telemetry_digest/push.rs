@@ -91,6 +91,26 @@ fn webhook_event_matches(configured: &str, raw_event: &str, ce_type: &str) -> bo
     c == "*" || c.eq_ignore_ascii_case(raw_event) || c.eq_ignore_ascii_case(ce_type)
 }
 
+fn build_cloud_event_env(
+    seq: u64,
+    ce_type: String,
+    subject: &str,
+    data: TelemetryCloudEventDataV1,
+) -> TelemetryCloudEventV1 {
+    TelemetryCloudEventV1 {
+        specversion: "1.0".to_owned(),
+        id: maint_core::new_op_id("ce"),
+        source: "urn:maint:host-kernel".to_owned(),
+        event_type: ce_type,
+        subject: subject.to_owned(),
+        time: now_iso_utc(),
+        datacontenttype: "application/json".to_owned(),
+        dataschema: "/v1/telemetry/schema#/$defs/TelemetryCloudEventDataV1".to_owned(),
+        maintseq: seq,
+        data,
+    }
+}
+
 fn dispatch_cloud_event_and_sinks(
     out_dir: &Path,
     main_dir: &Path,
@@ -114,26 +134,44 @@ fn dispatch_cloud_event_and_sinks(
         });
     }
 
-    let seq = next_push_seq(out_dir);
     let ce_type = normalize_ce_type(event_type);
-    let env = TelemetryCloudEventV1 {
-        specversion: "1.0".to_owned(),
-        id: maint_core::new_op_id("ce"),
-        source: "urn:maint:host-kernel".to_owned(),
-        event_type: ce_type.clone(),
-        subject: subject.to_owned(),
-        time: now_iso_utc(),
-        datacontenttype: "application/json".to_owned(),
-        dataschema: "/v1/telemetry/schema#/$defs/TelemetryCloudEventDataV1".to_owned(),
-        maintseq: seq,
-        data,
-    };
-
-    if cfg.push.jsonl_stream_enabled {
+    let (seq, env) = if cfg.push.jsonl_stream_enabled {
+        let max_entries = cfg.push.jsonl_max_entries.max(16);
+        let slack = (max_entries / 8).clamp(8, 128);
         let store: RollingStore<TelemetryCloudEventV1> =
-            RollingStore::new(&stream_p, cfg.push.jsonl_max_entries.max(16));
-        store.append_serialized_capped(&env)?;
-    }
+            RollingStore::new(&stream_p, max_entries).with_compaction_slack(slack);
+        let mtx =
+            maint_core::sync::named_mutex_key(maint_core::config::catalog::IPC_MUTEX_PUSH_STREAM);
+        let mut locked_env = None;
+        match maint_win32::sync::with_named_mutex(&mtx, 1500, || -> Result<()> {
+            let s = next_push_seq(out_dir);
+            let env = build_cloud_event_env(s, ce_type.clone(), subject, data.clone());
+            store.append_serialized_capped(&env)?;
+            locked_env = Some((s, env));
+            Ok(())
+        }) {
+            Ok(()) => match locked_env {
+                Some(pair) => pair,
+                None => {
+                    let s = next_push_seq(out_dir);
+                    let env = build_cloud_event_env(s, ce_type.clone(), subject, data);
+                    (s, env)
+                }
+            },
+            Err(maint_core::error::MaintError::LockTimeout { .. }) => {
+                // Best-effort fallback only if mutex timed out; preserve monotonicity against disk seq.
+                let s = next_push_seq(out_dir);
+                let env = build_cloud_event_env(s, ce_type.clone(), subject, data);
+                store.append_serialized_capped(&env)?;
+                (s, env)
+            }
+            Err(e) => return Err(e),
+        }
+    } else {
+        let s = next_push_seq(out_dir);
+        let env = build_cloud_event_env(s, ce_type.clone(), subject, data);
+        (s, env)
+    };
 
     let mut wh_att = 0usize;
     let mut wh_ok = 0usize;

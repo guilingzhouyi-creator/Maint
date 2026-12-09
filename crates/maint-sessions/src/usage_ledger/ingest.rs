@@ -147,6 +147,16 @@ pub fn open_ledger(ledger_path: &Path) -> Result<Connection> {
     Ok(con)
 }
 
+/// Open existing `usage-ledger.sqlite` read-only with `busy_timeout`, skipping DDL/migrations for T0 telemetry queries.
+pub fn open_ledger_readonly(ledger_path: &Path) -> Result<Connection> {
+    let con = Connection::open_with_flags(
+        ledger_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    con.busy_timeout(Duration::from_millis(DEFAULT_SQLITE_BUSY_TIMEOUT_MS))?;
+    Ok(con)
+}
+
 /// Aggregate old `api_calls` rows older than `retain_days` into `api_calls_rollups` cleanly,
 /// preserving 100% of `allTime` / `byAgent` / `byModel` / `monthly` totals while bounding `usage-ledger.sqlite` growth.
 pub fn compact_api_calls_before_days(

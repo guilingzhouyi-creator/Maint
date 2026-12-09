@@ -339,6 +339,9 @@ pub(crate) struct DaemonRuntimeState {
     pub gov_rec_sec: Arc<AtomicU64>,
     pub session_lc_in_flight: Arc<AtomicBool>,
     pub last_session_lc_spawn: Option<Instant>,
+    pub geo_in_flight: Arc<AtomicBool>,
+    pub geo_result_slot: Arc<std::sync::Mutex<Option<Option<maint_core::ExitInfo>>>>,
+    pub wake_ev_name: String,
     pub companion_slots: HashMap<String, CompanionSlot>,
     pub pending_companion_down: bool,
     pub monitored_task_slots: HashMap<String, MonitoredTaskSlot>,
@@ -542,6 +545,7 @@ impl DaemonRuntimeState {
             policy.runtime_monitoring.worker_eco_qos,
         ));
 
+        let wake_ev_name = boot.wake_ev_name.clone();
         let rt = Self {
             main_dir,
             exe_p,
@@ -628,6 +632,9 @@ impl DaemonRuntimeState {
             gov_rec_sec: Arc::new(AtomicU64::new(gov_interval_sec)),
             session_lc_in_flight: Arc::new(AtomicBool::new(false)),
             last_session_lc_spawn: None,
+            geo_in_flight: Arc::new(AtomicBool::new(false)),
+            geo_result_slot: Arc::new(std::sync::Mutex::new(None)),
+            wake_ev_name,
             companion_slots: HashMap::new(),
             pending_companion_down: false,
             monitored_task_slots: HashMap::new(),

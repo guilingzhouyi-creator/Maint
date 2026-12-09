@@ -897,10 +897,13 @@ mod tests {
         assert!(soa.row(idx[&my_pid]).is_some_and(|r| r.pid == my_pid));
         if let Some(&row_i) = idx.get(&my_pid) {
             // Verify SYSTEM_PROCESS_INFORMATION::Reserved7[3..=4] agrees closely with GetProcessIoCounters.
+            // SAFETY: opens current process with query-only access; handle closed below.
             let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, my_pid) };
             if !h.is_null() {
                 let mut io = IO_COUNTERS::default();
+                // SAFETY: `h` is non-null process handle and `io` is valid out-struct.
                 let ok = unsafe { GetProcessIoCounters(h, &mut io) };
+                // SAFETY: `h` is owned open handle from `OpenProcess`.
                 unsafe {
                     let _ = CloseHandle(h);
                 }

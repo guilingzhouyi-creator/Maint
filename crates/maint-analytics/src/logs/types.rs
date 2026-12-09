@@ -47,6 +47,16 @@ pub(super) struct DistillStatsEntry {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub(super) struct DistillFileCursor {
+    pub(super) len: u64,
+    #[serde(rename = "mtimeNs")]
+    pub(super) mtime_ns: u128,
+    #[serde(rename = "daysSeen")]
+    pub(super) days_seen: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub(super) struct DistillIndex {
     pub(super) schema: u32,
     #[serde(rename = "updatedUtc")]
@@ -55,6 +65,8 @@ pub(super) struct DistillIndex {
     pub(super) extracted_days: Vec<String>,
     #[serde(rename = "extractedStats")]
     pub(super) extracted_stats: BTreeMap<String, DistillStatsEntry>,
+    #[serde(rename = "fileCursors")]
+    pub(super) file_cursors: BTreeMap<String, DistillFileCursor>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

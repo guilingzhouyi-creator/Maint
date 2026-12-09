@@ -94,6 +94,7 @@ pub fn default_user_maint_home() -> PathBuf {
             return PathBuf::from(localapp).join("Maint");
         }
     }
+    // INTEROP_EXTERNAL: cross-OS sandbox runners populate POSIX HOME when Windows USERPROFILE is absent.
     if let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) {
         if !home.trim().is_empty() {
             return PathBuf::from(home)

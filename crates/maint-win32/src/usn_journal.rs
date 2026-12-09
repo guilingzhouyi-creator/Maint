@@ -52,6 +52,7 @@ pub fn query_ntfs_usn_head(drive: &str) -> Option<UsnJournalHead> {
     if h == INVALID_HANDLE_VALUE || h.is_null() {
         return None;
     }
+    // SAFETY: `USN_JOURNAL_DATA_V0` POD struct zero-initialized before `DeviceIoControl`.
     let mut data: USN_JOURNAL_DATA_V0 = unsafe { std::mem::zeroed() };
     let mut returned = 0u32;
     // SAFETY: `h` is open volume handle and `data` matches `USN_JOURNAL_DATA_V0`.
@@ -949,6 +950,7 @@ impl RefsDirWatcher {
         // SAFETY: unnamed manual-reset event (`bManualReset = 1`) for `OVERLAPPED` completion polling.
         let event_handle = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
         if event_handle.is_null() {
+            // SAFETY: rollback `dir_handle` on event allocation failure.
             unsafe {
                 let _ = CloseHandle(dir_handle);
             }
@@ -988,6 +990,7 @@ impl RefsDirWatcher {
         if self.pending_read {
             return true;
         }
+        // SAFETY: `self.event_handle` is a live manual-reset event owned by this watcher.
         unsafe {
             let _ = ResetEvent(self.event_handle);
         }
@@ -1018,6 +1021,7 @@ impl RefsDirWatcher {
                     )
                 };
                 if rc == 0 {
+                    // SAFETY: capture error immediately after `ReadDirectoryChangesExW` returns 0.
                     let err = unsafe { GetLastError() };
                     if err != ERROR_IO_PENDING && matches!(err, 1 | 50 | 87) {
                         self.extended_mode = false;
@@ -1063,6 +1067,7 @@ impl RefsDirWatcher {
             self.pending_read = true;
             return true;
         }
+        // SAFETY: capture error immediately after `ReadDirectoryChangesW` returns 0.
         let err = unsafe { GetLastError() };
         if err == ERROR_IO_PENDING {
             self.pending_read = true;

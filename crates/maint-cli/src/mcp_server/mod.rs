@@ -64,7 +64,7 @@ use maint_sessions::sessions_catalog::{
     query_recent_subagent_sessions, search_sessions_fts,
 };
 use maint_sessions::usage_ledger::{
-    build_token_analytics, open_ledger, usage_ledger_db_path, IngestStats,
+    build_token_analytics, open_ledger_readonly, usage_ledger_db_path, IngestStats,
 };
 use maint_win32::doh::verify_ports_contract;
 use maint_win32::{trigger_daemon_reload_and_verify, NamedMutex};
@@ -81,6 +81,7 @@ mod handlers_config;
 mod handlers_ops;
 mod resources;
 mod schemas;
+mod schemas_output;
 #[cfg(test)]
 mod tests;
 
@@ -94,6 +95,53 @@ use schemas::{
     dynamic_inspect_targets, prompt_defs, resource_defs, resource_template_defs, tool_defs,
 };
 
+static STARTUP_EXE_SIG: OnceLock<(u64, u128)> = OnceLock::new();
+
+fn current_exe_stat_sig() -> Option<(u64, u128)> {
+    let exe = std::env::current_exe().ok()?;
+    let meta = std::fs::metadata(exe).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    Some((meta.len(), mtime_ns))
+}
+
+pub(super) fn record_startup_exe_sig() {
+    let _ = STARTUP_EXE_SIG.get_or_init(|| current_exe_stat_sig().unwrap_or((0, 0)));
+}
+
+#[must_use]
+pub(super) fn detect_running_binary_stale() -> bool {
+    let Some(start) = STARTUP_EXE_SIG.get().copied() else {
+        return false;
+    };
+    if start == (0, 0) {
+        return false;
+    }
+    current_exe_stat_sig().is_some_and(|cur| cur != (0, 0) && cur != start)
+}
+
+fn tool_resource_link(name: &str, args: &Value) -> Option<(&'static str, &'static str)> {
+    match name {
+        "maint_audit" => Some(("maint://reports/audit-latest", "Latest Audit Report")),
+        "maint_reports" => match args.get("kind").and_then(Value::as_str) {
+            Some("digest") => Some(("maint://telemetry/snapshot", "Telemetry Snapshot V1")),
+            Some("gc") => Some(("maint://reports/gc-trend", "GC Trend Report")),
+            Some("memcache") => Some(("maint://reports/memcache", "MemCache Report")),
+            Some("logs") => Some(("maint://logs/health", "Log Health Snapshot")),
+            _ => None,
+        },
+        "maint_inspect" => match args.get("target").and_then(Value::as_str) {
+            Some("capabilities") => Some(("maint://config/capabilities", "Host Capabilities")),
+            Some("daemons") => Some(("maint://runtime/daemons", "Dual-IL Daemon State")),
+            Some("context") => Some(("maint://config/extensions", "Context Governance")),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
@@ -446,6 +494,7 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
 
     let resp = match method {
         "initialize" => {
+            record_startup_exe_sig();
             let requested = req
                 .pointer("/params/protocolVersion")
                 .and_then(Value::as_str)
@@ -455,6 +504,7 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
                 .copied()
                 .find(|&v| v == requested)
                 .unwrap_or(SUPPORTED_MCP_PROTOCOL_VERSIONS[0]);
+            let stale = detect_running_binary_stale();
             rpc_ok(
                 id,
                 json!({
@@ -469,6 +519,10 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
                         "name": "Maint",
                         "title": "Maint Host Governance Kernel",
                         "version": env!("CARGO_PKG_VERSION"),
+                        "_meta": {
+                            "binaryStale": stale,
+                            "runningVersion": env!("CARGO_PKG_VERSION")
+                        }
                     },
                     "instructions": "Maint exposes host telemetry, audits, remediation planning, and optional safe mutations. All mutating tools default to dryRun=true and require explicit dryRun=false + approve=true to modify host state."
                 }),
@@ -559,10 +613,24 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
             match dispatch_tool_call(name, args, main_dir, out_dir, get_ctx()) {
                 Ok(payload) => {
                     let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+                    let mut content = vec![json!({ "type": "text", "text": text })];
+                    if let Some((uri, title)) = tool_resource_link(name, args) {
+                        content.push(json!({
+                            "type": "resource_link",
+                            "uri": uri,
+                            "name": title,
+                            "mimeType": "application/json",
+                            "annotations": {
+                                "audience": ["assistant"],
+                                "priority": 0.7,
+                                "lastModified": maint_core::now_iso_utc()
+                            }
+                        }));
+                    }
                     rpc_ok(
                         id,
                         json!({
-                            "content": [{ "type": "text", "text": text }],
+                            "content": content,
                             "structuredContent": payload,
                             "isError": false,
                         }),
@@ -829,6 +897,7 @@ pub(crate) fn run_mcp_serve(
     out_dir: &Path,
     profile_override: Option<McpExposureProfile>,
 ) -> anyhow::Result<i32> {
+    record_startup_exe_sig();
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());

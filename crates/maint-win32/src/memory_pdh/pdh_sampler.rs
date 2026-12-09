@@ -688,6 +688,7 @@ impl Drop for PdhSampler {
 
 fn read_raw_scalar(ch: PDH_HCOUNTER) -> RawCounterSample {
     let mut ctype = 0u32;
+    // SAFETY: `PDH_RAW_COUNTER` is a plain C struct safely zero-initialized before FFI write.
     let mut raw: PDH_RAW_COUNTER = unsafe { std::mem::zeroed() };
     // SAFETY: `ch` is a valid counter handle belonging to active query.
     let rc = unsafe { PdhGetRawCounterValue(ch, &mut ctype, &mut raw) };

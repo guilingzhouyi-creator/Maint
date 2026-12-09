@@ -6,7 +6,9 @@ use crate::memcache::BuiltMemCacheReport;
 use chrono::{DateTime, Utc};
 use maint_core::config::Policy;
 use maint_core::error::Result;
-use maint_core::logging::{LogLevel, MaintEvent};
+use maint_core::logging::{
+    append_rotating_component_lines_with, AppendComponentLogOpts, LogLevel, MaintEvent,
+};
 use maint_core::math::round_n;
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::filesystem_ntfs::VolumeSpaceInfo;
@@ -196,8 +198,6 @@ struct AuditCompactSummary<'a> {
     report_json: String,
     report_md: String,
 }
-use std::fs::OpenOptions;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -467,10 +467,20 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
             "vmmemRunning": vmmem_running,
             "vmmemPrivMb": round_n(vmmem_priv_mb, 1),
             "devMemoryWarnErrors24h": log_an
-                .by_domain
-                .get("dev-memory")
-                .map(|d| d.warn_error)
-                .unwrap_or(0),
+                .external_anomalies
+                .iter()
+                .filter(|a| a.origin.eq_ignore_ascii_case("dev-memory"))
+                .map(|a| a.count)
+                .sum::<usize>()
+                + log_an
+                    .warn_error_clusters
+                    .iter()
+                    .filter(|c| {
+                        let low = c.component.to_ascii_lowercase();
+                        low.contains("dev-memory") || low.contains("devmem")
+                    })
+                    .map(|c| c.count)
+                    .sum::<usize>(),
             "devMemory": sess_v.and_then(|v| v.get("devMemory")).cloned(),
         },
         "contextAudit": ctx_val,
@@ -522,18 +532,23 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
     write_atomic_utf8(&rep_md_path, &md_txt)?;
     write_atomic_utf8(&snap_md_path, &md_txt)?;
 
-    if let Ok(mut lf) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_dir.join(maint_core::config::catalog::FILE_AUDIT_LOG))
-    {
-        let _ = writeln!(
-            lf,
-            "{now_iso} scope={} verdict={verdict} pass={pass_cnt}/{tot_cnt} cFree={c_free} mem={}G",
-            opts.scope.as_str(),
-            os_mem.used_gb
-        );
-    }
+    let audit_log_line = format!(
+        "{now_iso} scope={} verdict={verdict} pass={pass_cnt}/{tot_cnt} cFree={c_free} mem={}G",
+        opts.scope.as_str(),
+        os_mem.used_gb
+    );
+    append_rotating_component_lines_with(
+        AppendComponentLogOpts {
+            main_dir: opts.main_dir,
+            out_dir: Some(out_dir),
+            log_path: &log_dir.join(maint_core::config::catalog::FILE_AUDIT_LOG),
+            component: "audit",
+            level: "INFO",
+            msgs: std::iter::once(audit_log_line.as_str()),
+            elevated: maint_win32::os_env::is_current_process_admin(),
+        },
+        &maint_win32::sync::Win32LockPort,
+    );
 
     let dur_s = round_n(sw.elapsed().as_secs_f64(), 1);
     let compact_anomalies: Vec<String> = constraints

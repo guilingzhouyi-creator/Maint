@@ -603,7 +603,7 @@ pub fn scan_audit_findings(
     scan_audit_findings_dynamic(policy, procs, full_scan, None).0
 }
 
-/// Dynamic string-zoned findings scanner backing both built-in [`ScanZone`]s and custom registered zones.
+/// Dynamic string-zoned findings scanner backing both built-in `ScanZone`s and custom registered zones.
 pub fn scan_audit_findings_dynamic(
     policy: &Policy,
     procs: &ProcessTableSoA,

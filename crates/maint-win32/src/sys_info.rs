@@ -229,6 +229,7 @@ pub fn install_lifecycle_message_pump(stop_ev: Arc<NamedEvent>, wake_ev: Option<
             if hwnd.is_null() {
                 return;
             }
+            // SAFETY: Win32 `MSG` POD struct zero-initialized before message pump loop.
             let mut msg: MSG = unsafe { std::mem::zeroed() };
             // SAFETY: thread-owned message queue pumped cleanly while process lives.
             while unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) } > 0 {
@@ -263,6 +264,7 @@ pub fn query_os_boot_and_uptime() -> (DateTime<Utc>, f64, f64) {
 
 /// Query OS page size in bytes cleanly via `GetSystemInfo`.
 fn os_page_size_bytes() -> u64 {
+    // SAFETY: `SYSTEM_INFO` POD struct zero-initialized before `GetSystemInfo`.
     let mut si: SYSTEM_INFO = unsafe { std::mem::zeroed() };
     // SAFETY: valid out-pointer to `SYSTEM_INFO`.
     unsafe { GetSystemInfo(&mut si) };
@@ -617,6 +619,7 @@ pub fn shell_execute_elevated(exe: &Path, args: &str, timeout_ms: u32) -> Result
         lpParameters: wargs.as_mut_ptr(),
         lpDirectory: std::ptr::null(),
         nShow: SW_SHOWNORMAL,
+        // SAFETY: remaining optional `SHELLEXECUTEINFOW` POD fields are valid zero-initialized.
         ..unsafe { std::mem::zeroed() }
     };
 

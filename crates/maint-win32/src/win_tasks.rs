@@ -673,6 +673,7 @@ fn ensure_task_folder_and_leaf(
         cur = match unsafe { cur.GetFolder(&b_seg) } {
             Ok(f) => f,
             Err(_) => {
+                // SAFETY: `cur` is valid COM `ITaskFolder` creation handle for step-by-step subfolder path.
                 unsafe { cur.CreateFolder(&b_seg, &empty) }.map_err(|e| MaintError::Win32 {
                     api: "ITaskFolder::CreateFolder",
                     code: e.code().0 as u32,

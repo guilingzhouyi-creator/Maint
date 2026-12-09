@@ -99,6 +99,7 @@ pub(super) fn safe_session_filename(sid: &str) -> String {
 
 pub fn extract_uuid_from_filename(name: &str) -> Option<String> {
     static RX: OnceLock<Regex> = OnceLock::new();
+    // ALLOW_REASON: static RFC-4122 UUID extraction regex initialized once in `OnceLock`.
     #[allow(clippy::expect_used)]
     let rx = RX.get_or_init(|| {
         Regex::new(r"(?i)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.jsonl(?:\.zst)?)?$")

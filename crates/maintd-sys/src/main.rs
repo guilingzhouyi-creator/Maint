@@ -214,6 +214,7 @@ fn main() {
     }
 
     install_lifecycle_message_pump(Arc::clone(&stop_ev), Some(Arc::clone(&wake_ev)));
+    maint_win32::os_env::enable_daemon_async_logging();
 
     if policy.network_profile.enabled {
         let _ = apply_proxy_hardening_with(&policy.network_profile);
@@ -248,7 +249,13 @@ fn main() {
         op_id: &op_id,
         data: None,
     });
-    append_svc_log(&svc_log, "INFO", "maintd-sys supervisor online");
+    append_svc_log_for_home(
+        &main_dir,
+        None,
+        &svc_log,
+        "INFO",
+        "maintd-sys supervisor online",
+    );
 
     let mut ports_sig = ports_file_sig(&ports_path);
     let mut ports_cfg_opt = maint_core::cached_ports_config(&ports_path).ok();
@@ -1012,7 +1019,14 @@ fn main() {
             telemetry: &telem,
         },
     );
-    append_svc_log(&svc_log, "INFO", "maintd-sys shutdown complete");
+    append_svc_log_for_home(
+        &main_dir,
+        None,
+        &svc_log,
+        "INFO",
+        "maintd-sys shutdown complete",
+    );
+    maint_win32::os_env::shutdown_daemon_async_logging();
     mark_shutdown_flushed();
 }
 

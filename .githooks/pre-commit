@@ -15,15 +15,15 @@ if [ -z "$STAGED" ]; then
     exit 0
 fi
 
-# 1. Block binaries, PDBs, build directories, and host-local overlays
-FORBIDDEN="$(printf '%s\n' "$STAGED" | grep -E -i '(\.(exe|pdb|dll)|\.local\.json|^target/|^dist/)' || true)"
+# 1. Block binaries, PDBs, build directories, backup/tmp residue, and host-local overlays
+FORBIDDEN="$(printf '%s\n' "$STAGED" | grep -E -i '(\.(exe|pdb|dll|bak|tmp-sync|old-sync)$|\.local\.json$|^target/|^dist/)' || true)"
 if [ -n "$FORBIDDEN" ]; then
     echo "pre-commit: forbidden artifact or host-local overlay staged:" >&2
     echo "$FORBIDDEN" >&2
     exit 1
 fi
 
-# 2. Check UTF-8 clean (no BOM) & no local file:/// URIs in staged Markdown
+# 2. Check UTF-8 clean (no BOM), no trailing whitespace on source/config, & no local file:/// URIs
 MD_FILES="$(printf '%s\n' "$STAGED" | grep -E '\.md$' || true)"
 if [ -n "$MD_FILES" ]; then
     if [ -x "$REPO_ROOT/target/release/maint.exe" ]; then
@@ -52,8 +52,42 @@ PY
     fi
 fi
 
+# Reject UTF-8 BOM & trailing whitespace on staged source/config files
+TEXT_CHECK="$(printf '%s\n' "$STAGED" | grep -E '\.(rs|toml|yml|yaml|json|ps1|sh)$' || true)"
+if [ -n "$TEXT_CHECK" ] && command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+    printf '%s\n' "$TEXT_CHECK" | python3 - <<'PY'
+import pathlib, sys
+bad = []
+for raw_path in sys.stdin:
+    p = pathlib.Path(raw_path.strip())
+    if not p.is_file():
+        continue
+    raw = p.read_bytes()
+    if raw.startswith(b'\xef\xbb\xbf'):
+        bad.append(f'{p}: UTF-8 BOM detected')
+    txt = raw.decode('utf-8', errors='strict')
+    for idx, ln in enumerate(txt.splitlines(), 1):
+        if ln.endswith((' ', '\t')):
+            bad.append(f'{p}:{idx}: trailing whitespace')
+            break
+if bad:
+    print('\n'.join(bad), file=sys.stderr)
+    sys.exit(1)
+PY
+fi
+
 # 3. Fast format check on staged Rust files
 RS_FILES="$(printf '%s\n' "$STAGED" | grep -E '\.rs$' || true)"
 if [ -n "$RS_FILES" ] && command -v rustfmt >/dev/null 2>&1; then
     printf '%s\n' "$RS_FILES" | xargs rustfmt --edition 2021 --check
+fi
+
+# 4. Incremental compat & isolation gate when maint-dev is already built
+CODE_OR_POLICY="$(printf '%s\n' "$STAGED" | grep -E '^(crates/|Cargo\.toml$|deny\.toml$|justfile$|\.github/|\.githooks/)' || true)"
+if [ -n "$CODE_OR_POLICY" ]; then
+    if [ -x "$REPO_ROOT/target/release-dev/maint-dev.exe" ]; then
+        "$REPO_ROOT/target/release-dev/maint-dev.exe" compat diff --base HEAD --format json >/dev/null
+    elif [ -x "$REPO_ROOT/target/debug/maint-dev.exe" ]; then
+        "$REPO_ROOT/target/debug/maint-dev.exe" compat diff --base HEAD --format json >/dev/null
+    fi
 fi

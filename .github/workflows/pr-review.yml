@@ -90,6 +90,52 @@ jobs:
             cmd /c "reviewdog -f=sarif -name=cargo-clippy -reporter=github-pr-review -filter-mode=added -fail-level=error < clippy-results.sarif"
           }
 
+  compat-sarif-review:
+    name: Compat & Architecture Isolation SARIF Review
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: write
+      checks: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Setup reviewdog
+        uses: reviewdog/action-setup@d8a7baabd7f3e8544ee4dbde3ee41d0011c3a93f # v1
+
+      - name: Cache Cargo registry & compat gate build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: pr-review-compat
+
+      - name: Run Maint compat & isolation gate with SARIF annotations
+        shell: pwsh
+        env:
+          REVIEWDOG_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --bin maint-dev --features dev-ops
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $prev = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          .\target\debug\maint-dev.exe compat gate --sarif compat-results.sarif --markdown-out compat-summary.md --format json | Out-Null
+          $gateRc = $LASTEXITCODE
+          $ErrorActionPreference = $prev
+          if ((Test-Path env:GITHUB_STEP_SUMMARY) -and (Test-Path -LiteralPath compat-summary.md)) {
+            Get-Content -LiteralPath compat-summary.md -Raw | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          if (Test-Path -LiteralPath compat-results.sarif) {
+            cmd /c "reviewdog -f=sarif -name=maint-compat -reporter=github-pr-review -filter-mode=added -fail-level=error < compat-results.sarif"
+          }
+          exit $gateRc
+
   pr-governance-summary:
     name: Contracts, Bilingual Parity & Risk Labels
     runs-on: ubuntu-latest
@@ -160,8 +206,8 @@ jobs:
             if (names.some(f => f.startsWith('crates/maint-win32/') || f.includes('uac_worker') || f.endsWith('rules.rs') || f.endsWith('prefix_trie.rs'))) {
               labelsToAdd.add('security-boundary');
             }
-            if (names.some(f => f.startsWith('.github/') || f.startsWith('.githooks/'))) {
-              labelsToAdd.add('ci');
+            if (names.some(f => f.startsWith('.github/') || f.startsWith('.githooks/') || f === 'justfile' || f === 'clippy.toml' || f === 'rustfmt.toml' || f === '.editorconfig')) {
+              labelsToAdd.add('area: ci');
             }
 
             // 4. Conventional PR title type & breaking-change heuristics
@@ -196,19 +242,24 @@ jobs:
               notes.push(`PR touches **${churn}** lines (\`size/XL\`): consider splitting independent changes if review becomes complex.`);
             }
 
-            // 6. Detect new `unsafe` lines introduced in PR patches
+            // 6. Detect new `unsafe` blocks or dangerous `#[allow(...)]` suppressions in PR patches
             let addedUnsafe = 0;
+            let addedAllow = 0;
             for (const f of files) {
               if (!f.patch) continue;
               for (const line of f.patch.split('\n')) {
-                if (line.startsWith('+') && !line.startsWith('+++') && /\bunsafe\b/.test(line)) {
-                  addedUnsafe++;
+                if (line.startsWith('+') && !line.startsWith('+++')) {
+                  if (/\bunsafe\b/.test(line)) addedUnsafe++;
+                  if (/#!?\[allow\(/.test(line)) addedAllow++;
                 }
               }
             }
             if (addedUnsafe > 0) {
-              labelsToAdd.add('unsafe-review');
-              notes.push(`PR adds **${addedUnsafe}** line(s) containing \`unsafe\` — verify \`// SAFETY:\` comments strictly.`);
+              labelsToAdd.add('security-boundary');
+              notes.push(`PR adds **${addedUnsafe}** line(s) containing \`unsafe\` — compiler enforces \`// SAFETY:\` comments (\`undocumented_unsafe_blocks = deny\`).`);
+            }
+            if (addedAllow > 0) {
+              notes.push(`PR adds **${addedAllow}** \`#[allow(...)]\` line(s) — high-risk suppressions require \`// ALLOW_REASON: <reason>\` (\`maint-dev compat gate\`).`);
             }
 
             // 7. Reconcile size/* and apply labels cleanly (skip gracefully on read-only fork PRs)
@@ -240,7 +291,7 @@ jobs:
               '',
               ...(warnings.length ? ['#### Action Needed', ...warnings.map(w => `- :warning: ${w}`), ''] : ['#### Contract Checks', '- :white_check_mark: No bilingual doc or policy drift warnings detected.', '']),
               ...(notes.length ? ['#### Reviewer Notes', ...notes.map(n => `- :information_source: ${n}`), ''] : []),
-              '> Local pre-push verification: `maint-dev git preflight --full` (includes `fmt`, 5-matrix `clippy`, `nextest`, `cargo-deny`, `changelog lint`, and `docs-verify`).'
+              '> Local pre-push verification: `just preflight` or `maint-dev git preflight --full` (`fmt`, 5-matrix `clippy`, `doc`, `nextest`, `cargo-deny`, `compat gate`, `changelog lint`, and `docs-verify`).'
             ].join('\n');
 
             try {

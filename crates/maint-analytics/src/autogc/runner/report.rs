@@ -452,7 +452,7 @@ fn emit_markdown_and_ledger(
             data: None,
         },
         MaintEventMeta {
-            domain: Some("disk_gc"),
+            domain: Some("DISK"),
             outcome: Some(outcome_str),
             duration_ms: Some(dur_ms),
             ..Default::default()

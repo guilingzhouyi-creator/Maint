@@ -801,6 +801,7 @@ pub fn punch_zero_ranges_sparse(path: &Path, min_zero_run: u64) -> Result<u64> {
         )
     };
     if h_raw == INVALID_HANDLE_VALUE || h_raw.is_null() {
+        // SAFETY: reads thread-local error immediately after failed `CreateFileW`.
         let code = unsafe { GetLastError() };
         return Err(MaintError::Win32 {
             api: "CreateFileW(sparse_punch)",
@@ -939,6 +940,7 @@ pub fn punch_zero_ranges_sparse(path: &Path, min_zero_run: u64) -> Result<u64> {
         ) != 0
     };
     if !ok_sparse {
+        // SAFETY: reads thread-local error immediately after failed `DeviceIoControl`.
         let code = unsafe { GetLastError() };
         if matches!(code, 1 | 50) {
             return Ok(0);

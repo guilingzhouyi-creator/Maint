@@ -227,7 +227,7 @@ pub(crate) fn tick_probes_and_telemetry(
     if *state_changed || st.last_snap.elapsed().as_secs() >= st.snap_interval_sec {
         #[cfg(feature = "telemetry-digest")]
         st.push_bus
-            .maybe_refresh_digest(false, "dev.maint.telemetry.digest.ready.v1");
+            .maybe_refresh_digest_async("dev.maint.telemetry.digest.ready.v1");
         st.emit_snapshot("online", st.last_proxy_state, false, None);
         st.last_snap = Instant::now();
     }

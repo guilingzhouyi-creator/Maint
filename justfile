@@ -1,0 +1,59 @@
+# Maint (`pc-maintenance-rs`) unified task & quality gate runner
+set windows-shell := ["pwsh.exe", "-NoLogo", "-NoProfile", "-Command"]
+
+default:
+    @just --list
+
+# Check Rust formatting across workspace
+fmt:
+    cargo fmt --all -- --check
+
+# Run 5-matrix zero-panic & documented-unsafe Clippy gate
+clippy:
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy -p maint-core --features testing --all-targets -- -D warnings
+    cargo clippy -p maint-cli --features dev-ops,mimalloc-alloc --all-targets -- -D warnings
+    cargo clippy -p maintd-user --features mimalloc-alloc --all-targets -- -D warnings
+    cargo clippy -p maintd-sys --features mimalloc-alloc --all-targets -- -D warnings
+
+# Enforce strict intra-doc link cleanliness across all crates
+doc:
+    $env:RUSTDOCFLAGS = '-D warnings'; cargo doc --workspace --no-deps --quiet
+
+# Run full workspace + isolated feature tests
+test:
+    cargo test --workspace --features maint-core/testing --no-fail-fast
+    cargo test --doc --workspace
+    cargo test -p maint-analytics --no-default-features --lib
+    cargo test -p maint-analytics --features dedup --quiet
+    cargo test -p maintd-user --features testing --quiet
+    cargo test -p maintd-sys --features testing --quiet
+    cargo test -p maint-cli --features "testing,dev-ops" --quiet
+
+# Enforce compatibility sunset gate, changelog, and docs contracts
+contracts:
+    cargo run --bin maint-dev --features dev-ops -- compat gate --format json
+    cargo run --bin maint-dev --features dev-ops -- changelog lint --strict-version --format json
+    cargo run --bin maint -- docs-verify --setup-dir . --format json
+
+# Compare compatibility layer governance against git base ref
+compat-diff base="origin/main":
+    cargo run --bin maint-dev --features dev-ops -- compat diff --base {{base}} --format md
+
+# Verify Cargo.toml / workspace dependency isolation boundaries
+isolation-audit:
+    cargo metadata --format-version 1 --locked --no-deps | Out-Null
+    cargo test -p maint-core --lib compat --quiet
+
+# Run full preflight gate via maint-dev
+preflight:
+    cargo run --bin maint-dev --features dev-ops -- git preflight --full --format json
+
+# Build production Release binaries per-package (preserving maintd-user feature isolation)
+build-prod:
+    cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
+    cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
+
+# Install repo-local .githooks into core.hooksPath
+install-hooks:
+    git config --local core.hooksPath .githooks

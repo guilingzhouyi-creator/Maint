@@ -392,5 +392,154 @@ mod tests {
         if let Some(p0) = v.pointer("/curves/0/points/0") {
             check_required(p0, "/$defs/CurvePointV1/required");
         }
+        // Full 1:1 property & required parity across KPIs, domains, CloudEvents, OpenBusDiscoveryV1, LogHealthV1
+        check_required(&v, "/$defs/MaintTelemetrySnapshotV1/required");
+        if let Some(kpis_v) = v.get("kpis") {
+            check_required(kpis_v, "/$defs/DigestKpisV1/required");
+        }
+        for dom_k in ["diskGc", "memoryCache", "auditHealth", "aiSessions"] {
+            if let Some(dom_v) = v.pointer(&format!("/domains/{dom_k}")) {
+                check_required(
+                    dom_v,
+                    &format!("/$defs/MaintTelemetrySnapshotV1/properties/domains/properties/{dom_k}/required"),
+                );
+            }
+        }
+        let ce = TelemetryCloudEventV1 {
+            specversion: "1.0".to_owned(),
+            id: "ce-schema-1".to_owned(),
+            source: "urn:maint:host-kernel".to_owned(),
+            event_type: "dev.maint.telemetry.digest.ready.v1".to_owned(),
+            subject: "rolling_7d".to_owned(),
+            time: "2026-12-09T00:00:00Z".to_owned(),
+            datacontenttype: "application/json".to_owned(),
+            dataschema: "/v1/telemetry/schema#/$defs/TelemetryCloudEventDataV1".to_owned(),
+            maintseq: 1,
+            data: TelemetryCloudEventDataV1 {
+                window_kind: "rolling_7d".to_owned(),
+                window_label: "Rolling 7d".to_owned(),
+                kpis: DigestKpis::default(),
+                series_ids: vec!["disk_reclaimed_gb".to_owned()],
+                delta_highlights: vec!["ok".to_owned()],
+            },
+        };
+        let ce_val = serde_json::to_value(&ce).unwrap_or(serde_json::Value::Null);
+        check_required(&ce_val, "/$defs/TelemetryCloudEventV1/required");
+        if let Some(ce_data) = ce_val.get("data") {
+            check_required(ce_data, "/$defs/TelemetryCloudEventDataV1/required");
+        }
+        let lh = crate::logs::LogHealthSnapshot::default();
+        let lh_val = serde_json::to_value(&lh).unwrap_or(serde_json::Value::Null);
+        check_required(&lh_val, "/$defs/LogHealthV1/required");
+        if let Some(rm) = lh_val.get("runtimeMetrics") {
+            check_required(rm, "/$defs/LogHealthV1/properties/runtimeMetrics/required");
+        }
+        let disc = super::push_bus::build_open_bus_discovery_payload(
+            std::path::Path::new("."),
+            std::path::Path::new("."),
+            &maint_core::config::TelemetryDigestCfg::default(),
+            None,
+            None,
+        );
+        check_required(&disc, "/$defs/OpenBusDiscoveryV1/required");
+    }
+
+    #[test]
+    fn digest_reads_token_analytics_fallback_and_readonly_sqlite_ledger() {
+        let Ok(out_dir) = tempfile::tempdir() else {
+            return;
+        };
+        let Ok(main_dir) = tempfile::tempdir() else {
+            return;
+        };
+        let sess_dir = OutPaths::new(out_dir.path()).analytics_sessions_dir();
+        assert!(fs::create_dir_all(&sess_dir).is_ok());
+
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let tok_json = serde_json::json!({
+            "schemaVersion": 1,
+            "generatedAt": chrono::Utc::now().to_rfc3339(),
+            "last7d": {
+                "requests": 120,
+                "errorRequests": 2,
+                "inTokens": 50000,
+                "outTokens": 10000,
+                "cacheReadTokens": 950000,
+                "reasoningTokens": 500,
+                "cacheHitPct": 95.0,
+                "costUsd": 12.3456
+            },
+            "byAgent": [
+                {
+                    "agent": "antigravity",
+                    "requests": 100,
+                    "inTokens": 40000,
+                    "outTokens": 8000,
+                    "cacheReadTokens": 800000,
+                    "cacheHitPct": 95.2,
+                    "costUsd": 10.5
+                }
+            ],
+            "daily14d": [
+                {
+                    "day": today,
+                    "requests": 120,
+                    "cacheHitPct": 95.0,
+                    "costUsd": 12.34
+                }
+            ]
+        });
+        assert!(fs::write(
+            OutPaths::new(out_dir.path()).token_analytics_latest(),
+            tok_json.to_string()
+        )
+        .is_ok());
+
+        let d_cached = compute_telemetry_digest(
+            out_dir.path(),
+            main_dir.path(),
+            &DigestWindowQuery::default(),
+            None,
+        );
+        assert!(d_cached.is_ok());
+        if let Ok(d) = d_cached {
+            assert_eq!(d.domains.ai_sessions.data_source, "cached_token_analytics");
+            assert_eq!(d.kpis.ai_requests, 120);
+            assert!((d.kpis.ai_cost_usd - 12.3456).abs() < 1e-4);
+            assert_eq!(d.domains.ai_sessions.top_agents.len(), 1);
+            assert!(d.curves.iter().any(|c| c.id == "ai_cost_and_cache_hit"));
+        }
+
+        // Now initialize real usage-ledger.sqlite at out_dir and verify sqlite_usage_ledger path works
+        let db_p = maint_sessions::usage_ledger::usage_ledger_db_path(out_dir.path());
+        let Ok(con) = maint_sessions::usage_ledger::open_ledger(&db_p) else {
+            return;
+        };
+        let now_s = chrono::Utc::now().timestamp() as f64;
+        let _ = con.execute(
+            "INSERT INTO api_calls (call_key, ts, epoch, day, month, source, agent, model, provider, session, input_tokens, output_tokens, cache_read_tokens, cost_usd, status, is_error)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'magpie', 'codex', 'gpt-6', 'openai', 'sess-1', 1000, 200, 9000, 1.25, '200', 0)",
+            rusqlite::params![
+                "k-1",
+                chrono::Utc::now().to_rfc3339(),
+                now_s,
+                today,
+                &today[..7]
+            ],
+        );
+        drop(con);
+
+        let d_sql = compute_telemetry_digest(
+            out_dir.path(),
+            main_dir.path(),
+            &DigestWindowQuery::default(),
+            None,
+        );
+        assert!(d_sql.is_ok());
+        if let Ok(d) = d_sql {
+            assert_eq!(d.domains.ai_sessions.data_source, "sqlite_usage_ledger");
+            assert_eq!(d.kpis.ai_requests, 1);
+            assert!((d.kpis.ai_cost_usd - 1.25).abs() < 1e-4);
+        }
     }
 }

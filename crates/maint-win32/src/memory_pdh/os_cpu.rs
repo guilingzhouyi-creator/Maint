@@ -191,6 +191,7 @@ pub fn query_power_and_idle_status() -> PowerAndIdleStatus {
     };
     // SAFETY: `lii.cbSize` initialized; `GetTickCount64` monotonic since boot.
     let user_idle_sec = if unsafe { GetLastInputInfo(&mut lii) } != 0 {
+        // SAFETY: `GetTickCount64` reads monotonic ms since boot without preconditions.
         let now_ticks = unsafe { GetTickCount64() } as u32;
         Some(u64::from(now_ticks.wrapping_sub(lii.dwTime)) / 1000)
     } else {
@@ -233,6 +234,7 @@ pub fn query_power_and_idle_status() -> PowerAndIdleStatus {
                         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                         ..Default::default()
                     };
+                    // SAFETY: `hmon` was validated non-null and `mi.cbSize` is initialized.
                     if !hmon.is_null() && unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
                         (
                             mi.rcMonitor.left,
@@ -595,6 +597,7 @@ pub fn combine_physical_memory_pages() -> Result<Option<u64>> {
             // SAFETY: `ntdll.dll` stays resident for process lifetime.
             let lib = unsafe { libloading::Library::new("ntdll.dll") }
                 .map_err(|e| ("LoadLibrary(ntdll.dll)", 126u32, e.to_string()))?;
+            // SAFETY: `lib` (`ntdll.dll`) stays cached in `OnceLock`; lookup NUL-terminated proc.
             let sym = unsafe { lib.get::<NtSetSysInfoMutFn>(b"NtSetSystemInformation\0") }
                 .map_err(|e| {
                     (
@@ -652,6 +655,7 @@ pub fn purge_low_priority_standby_list() -> Result<bool> {
             // SAFETY: `ntdll.dll` stays resident for process lifetime; caches `NtSetSystemInformation`.
             let lib = unsafe { libloading::Library::new("ntdll.dll") }
                 .map_err(|e| ("LoadLibrary(ntdll.dll)", 126u32, e.to_string()))?;
+            // SAFETY: `lib` (`ntdll.dll`) stays cached in `OnceLock`; lookup NUL-terminated proc.
             let sym_ptr = unsafe { lib.get::<NtSetSysInfoFn>(b"NtSetSystemInformation\0") }
                 .map_err(|e| {
                     (

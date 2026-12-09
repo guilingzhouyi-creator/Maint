@@ -111,11 +111,12 @@ pub fn build_open_bus_discovery_payload(
             "tokenFile": token_p.display().to_string(),
             "tokenFileExists": token_p.is_file(),
             "loopbackCorsOnly": true,
-            "methods": ["GET", "OPTIONS"]
+            "methods": ["GET", "POST", "DELETE", "OPTIONS"]
         },
         "routes": {
             "health": format!("{base_url}/v1/telemetry/health"),
             "discovery": format!("{base_url}/v1/telemetry/discovery"),
+            "mcp": format!("{base_url}/mcp"),
             "snapshot": format!("{base_url}/v1/telemetry/snapshot{{?window,bucket,days,hours}}"),
             "series": format!("{base_url}/v1/telemetry/series{{?window,bucket,domain}}"),
             "streamSse": format!("{base_url}/v1/telemetry/stream{{?lastEventId,types,includeSnapshot}}"),
@@ -180,19 +181,25 @@ pub fn parse_digest_window_query(target: &str) -> DigestWindowQuery {
     }
 }
 
-fn read_http_request_head(stream: &mut TcpStream) -> Option<String> {
+fn read_http_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>, bool)> {
     let mut acc = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
+    let mut header_end = None;
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 let take = n.min(MAX_HTTP_HDR_BYTES.saturating_sub(acc.len()));
                 acc.extend_from_slice(&chunk[..take]);
-                if acc.windows(4).any(|w| w == b"\r\n\r\n")
-                    || acc.windows(2).any(|w| w == b"\n\n")
-                    || acc.len() >= MAX_HTTP_HDR_BYTES
-                {
+                if let Some(pos) = acc.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    break;
+                }
+                if let Some(pos) = acc.windows(2).position(|w| w == b"\n\n") {
+                    header_end = Some(pos + 2);
+                    break;
+                }
+                if acc.len() >= MAX_HTTP_HDR_BYTES {
                     break;
                 }
             }
@@ -200,7 +207,41 @@ fn read_http_request_head(stream: &mut TcpStream) -> Option<String> {
             Err(_) => break,
         }
     }
-    (!acc.is_empty()).then(|| String::from_utf8_lossy(&acc).into_owned())
+    if acc.is_empty() {
+        return None;
+    }
+    let split_at = header_end.unwrap_or(acc.len());
+    let head_txt = String::from_utf8_lossy(&acc[..split_at]).into_owned();
+    let mut content_len: usize = 0;
+    for ln in head_txt.lines().skip(1) {
+        if ln.trim().is_empty() {
+            break;
+        }
+        if let Some((k, v)) = ln.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse::<usize>().unwrap_or(0);
+            }
+        }
+    }
+    const MAX_MCP_BODY_BYTES: usize = 256 * 1024;
+    if content_len > MAX_MCP_BODY_BYTES {
+        return Some((head_txt, Vec::new(), true));
+    }
+    let mut body = Vec::with_capacity(content_len);
+    if split_at < acc.len() {
+        let take = (acc.len() - split_at).min(content_len);
+        body.extend_from_slice(&acc[split_at..split_at + take]);
+    }
+    while body.len() < content_len {
+        let want = (content_len - body.len()).min(chunk.len());
+        match stream.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(_) => break,
+        }
+    }
+    Some((head_txt, body, false))
 }
 
 fn is_loopback_origin(origin: &str) -> bool {
@@ -226,7 +267,7 @@ pub(super) fn handle_http_conn(
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let Some(req_txt) = read_http_request_head(&mut stream) else {
+    let Some((req_txt, req_body, payload_too_large)) = read_http_request(&mut stream) else {
         return;
     };
     let mut lines = req_txt.lines();
@@ -238,6 +279,7 @@ pub(super) fn handle_http_conn(
     let mut auth_header: Option<String> = None;
     let mut last_event_id: Option<u64> = None;
     let mut origin_header: Option<String> = None;
+    let mut mcp_session_header: Option<String> = None;
     for ln in lines {
         if ln.trim().is_empty() {
             break;
@@ -249,7 +291,21 @@ pub(super) fn handle_http_conn(
                 last_event_id = v.trim().parse::<u64>().ok();
             } else if k.eq_ignore_ascii_case("origin") {
                 origin_header = Some(v.trim().to_owned());
+            } else if k.eq_ignore_ascii_case("mcp-session-id") {
+                mcp_session_header = Some(v.trim().to_owned());
             }
+        }
+    }
+    if let Some(ref org) = origin_header {
+        if !org.is_empty() && !is_loopback_origin(org) {
+            write_http_response(
+                &mut stream,
+                "403 Forbidden",
+                "application/json; charset=utf-8",
+                br#"{"ok":false,"error":"forbidden_origin"}"#,
+                None,
+            );
+            return;
         }
     }
     let cors_origin = origin_header.as_deref().filter(|o| is_loopback_origin(o));
@@ -264,7 +320,22 @@ pub(super) fn handle_http_conn(
         );
         return;
     }
-    if method != "GET" {
+    let path = target.split('?').next().unwrap_or("/");
+    if payload_too_large {
+        write_http_response(
+            &mut stream,
+            "413 Payload Too Large",
+            "application/json; charset=utf-8",
+            br#"{"ok":false,"error":"payload_too_large"}"#,
+            cors_origin,
+        );
+        return;
+    }
+    let method_allowed = match path {
+        "/mcp" => matches!(method, "POST" | "DELETE"),
+        _ => method == "GET",
+    };
+    if !method_allowed {
         write_http_response(
             &mut stream,
             "405 Method Not Allowed",
@@ -297,8 +368,7 @@ pub(super) fn handle_http_conn(
         }
     }
 
-    let path = target.split('?').next().unwrap_or("/");
-    if !cfg_snap.enabled && path != "/v1/telemetry/health" {
+    if !cfg_snap.enabled && path != "/v1/telemetry/health" && path != "/mcp" {
         write_http_response(
             &mut stream,
             "503 Service Unavailable",
@@ -306,6 +376,48 @@ pub(super) fn handle_http_conn(
             br#"{"ok":false,"error":"telemetry_digest_disabled"}"#,
             cors_origin,
         );
+        return;
+    }
+
+    if path == "/mcp" {
+        if method == "DELETE" {
+            write_http_response(
+                &mut stream,
+                "204 No Content",
+                "text/plain",
+                b"",
+                cors_origin,
+            );
+            return;
+        }
+        let ep = shared.live_endpoint.read().ok().and_then(|g| g.clone());
+        let pipe = shared.live_pipe.read().ok().and_then(|g| g.clone());
+        let out = super::mcp_http::handle_mcp_http_post(
+            &req_body,
+            mcp_session_header.as_deref(),
+            &shared.main_dir,
+            &shared.out_dir,
+            &cfg_snap,
+            ep.as_deref(),
+            pipe.as_deref(),
+        );
+        let mut hdr = format!(
+            "HTTP/1.1 {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nMcp-Session-Id: {}\r\nMcp-Protocol-Version: 2025-11-25\r\nConnection: close\r\n",
+            out.status,
+            out.body.len(),
+            out.session_id
+        );
+        if let Some(org) = cors_origin {
+            hdr.push_str(&format!(
+                "Access-Control-Allow-Origin: {org}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID\r\nVary: Origin\r\n"
+            ));
+        }
+        hdr.push_str("\r\n");
+        let _ = stream.write_all(hdr.as_bytes());
+        if !out.is_notification && !out.body.is_empty() {
+            let _ = stream.write_all(&out.body);
+        }
+        let _ = stream.flush();
         return;
     }
 
@@ -515,9 +627,12 @@ pub(super) fn handle_http_conn(
                     "policyLocal": hp.policy_local().is_file(),
                     "loggingPolicy": hp.logging_policy().is_file(),
                     "ports": hp.ports_config().is_file(),
+                    "dnsDoh": hp.dns_doh_config().is_file(),
+                    "networkStacks": hp.network_stacks().is_file(),
                     "agentCatalog": hp.agent_catalog().is_file(),
                     "governanceMatrix": hp.governance_matrix().is_file(),
                     "elevationRegistry": hp.elevation_registry().is_file(),
+                    "thirdPartyExtensions": OutPaths::new(&shared.out_dir).third_party_extensions().is_file(),
                 }
             });
             write_json_response(&mut stream, "200 OK", &payload, cors_origin);
@@ -745,7 +860,7 @@ pub(super) fn write_http_response(
     );
     if let Some(org) = cors_origin {
         hdr.push_str(&format!(
-            "Access-Control-Allow-Origin: {org}\r\nAccess-Control-Allow-Methods: GET, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Last-Event-ID\r\nVary: Origin\r\n"
+            "Access-Control-Allow-Origin: {org}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID\r\nVary: Origin\r\n"
         ));
     }
     hdr.push_str("\r\n");

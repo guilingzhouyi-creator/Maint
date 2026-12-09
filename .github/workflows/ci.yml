@@ -45,10 +45,14 @@ jobs:
         with:
           key: lint-test
 
-      - name: Check formatting & lockfile consistency
+      - name: Check formatting, Rustdoc strict links & lockfile consistency
+        shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           cargo fmt --all -- --check
           cargo check --workspace --locked
+          $env:RUSTDOCFLAGS = '-D warnings'
+          cargo doc --workspace --no-deps --quiet
 
       - name: Run 5-matrix zero-panic Clippy gate
         run: |
@@ -101,6 +105,10 @@ jobs:
           Invoke-CargoTest 'workspace (testing via nextest)' @('nextest', 'run', '--profile', 'ci', '--workspace', '--features', 'maint-core/testing')
           Invoke-CargoTest 'workspace doc-tests' @('test', '--doc', '--workspace')
           Invoke-CargoTest 'maint-analytics (no-default-features)' @('test', '-p', 'maint-analytics', '--no-default-features', '--lib')
+          Invoke-CargoTest 'maint-analytics (dedup)' @('test', '-p', 'maint-analytics', '--features', 'dedup', '--quiet')
+          Invoke-CargoTest 'maint-sessions (sqlite-sessions)' @('test', '-p', 'maint-sessions', '--features', 'sqlite-sessions', '--quiet')
+          Invoke-CargoTest 'maintd-user (testing)' @('test', '-p', 'maintd-user', '--features', 'testing', '--quiet')
+          Invoke-CargoTest 'maintd-sys (testing)' @('test', '-p', 'maintd-sys', '--features', 'testing', '--quiet')
           Invoke-CargoTest 'maint-cli (testing)' @('nextest', 'run', '--profile', 'ci', '-p', 'maint-cli', '--features', 'testing')
           Invoke-CargoTest 'maint-cli (dev-ops)' @('nextest', 'run', '--profile', 'ci', '-p', 'maint-cli', '--features', 'dev-ops')
 
@@ -191,9 +199,30 @@ jobs:
             Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
           }
 
-          Invoke-ContractCmd 'compat-gate' $maintDev @('compat', 'gate', '--format', 'json')
+          Invoke-ContractCmd 'compat-gate' $maintDev @('compat', 'gate', '--sarif', 'compat-results.sarif', '--markdown-out', 'compat-summary.md', '--format', 'json')
           Invoke-ContractCmd 'changelog-lint' $maintDev @('changelog', 'lint', '--strict-version', '--format', 'json')
           Invoke-ContractCmd 'docs-verify' $maint @('docs-verify', '--setup-dir', '.', '--format', 'json')
+
+          # Enforce release binary size SLA bounds from benches/baseline.json (Binary Lean Gate)
+          $baseline = Get-Content -LiteralPath 'benches/baseline.json' -Raw | ConvertFrom-Json
+          foreach ($binProp in $baseline.binaries.PSObject.Properties) {
+            $exePath = Join-Path $rel $binProp.Name
+            if (-not (Test-Path -LiteralPath $exePath)) {
+              throw "Missing release binary for lean SLA verification: $exePath"
+            }
+            $sizeBytes = (Get-Item -LiteralPath $exePath).Length
+            $maxBytes = [int64]$binProp.Value.maxBytes
+            Write-Output ("Binary lean check: {0} = {1} B (max {2} B)" -f $binProp.Name, $sizeBytes, $maxBytes)
+            if ($sizeBytes -gt $maxBytes) {
+              throw "Release binary $($binProp.Name) exceeded maxBytes SLA ($sizeBytes > $maxBytes)"
+            }
+          }
+
+          if (Test-Path env:GITHUB_STEP_SUMMARY) {
+            if (Test-Path -LiteralPath 'compat-summary.md') {
+              Get-Content -LiteralPath 'compat-summary.md' -Raw | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            }
+          }
 
           $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
           $sbx = Join-Path $env:TEMP ('ci_maint_' + $id)

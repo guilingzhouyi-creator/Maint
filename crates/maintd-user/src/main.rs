@@ -23,7 +23,7 @@ use maint_core::discovery::resolve_maint_home;
 use maint_core::now_iso_utc;
 use maint_win32::daemon_rt::create_named_event_or_exit;
 use maint_win32::network_win::{
-    append_user_log_cfg, invalidate_winhttp_sessions, IpInterfaceWatcher,
+    append_user_log_for_home, invalidate_winhttp_sessions, IpInterfaceWatcher,
 };
 use maint_win32::sync::{NamedEvent, NamedMutex};
 use maint_win32::sys_info::{
@@ -99,6 +99,7 @@ fn main() {
     }
 
     let mut st = DaemonRuntimeState::init(boot, &args, main_dir, exe_p);
+    maint_win32::os_env::enable_daemon_async_logging();
     while !stop_requested() {
         let now_wall = Utc::now();
         let wall_jump_sec = (now_wall - st.last_loop_wall).num_seconds();
@@ -119,12 +120,12 @@ fn main() {
         if power_resumed {
             let w_iso = now_iso_utc();
             st.last_wake_utc = Some(w_iso.clone());
-            append_user_log_cfg(
+            append_user_log_for_home(
+                &st.main_dir,
+                Some(&st.out_dir),
                 &st.tz_log,
                 "INFO",
                 &format!("power_resume reconciled jump_sec={wall_jump_sec} wake_ts={w_iso}"),
-                st.policy.network_profile.resolved_user_log_rotate_bytes(),
-                st.policy.network_profile.resolved_user_log_keep_files(),
             );
             st.last_geo_wall = now_wall - chrono::Duration::seconds(st.geo_poll_sec as i64 + 1);
             st.wall_next_gov_at =
@@ -176,6 +177,7 @@ fn main() {
     }
 
     st.shutdown();
+    maint_win32::os_env::shutdown_daemon_async_logging();
     mark_shutdown_flushed();
 }
 

@@ -404,6 +404,35 @@ pub(crate) fn run_git_preflight(main_dir: &Path, full: bool) -> anyhow::Result<G
         ] {
             checks.push(run_step_cmd(&root, label, "cargo", &extra_args)?);
         }
+
+        // Strict intra-doc link verification with RUSTDOCFLAGS=-D warnings
+        let sw_doc = Instant::now();
+        let doc_out = hidden_command("cargo")
+            .current_dir(&root)
+            .env("RUSTDOCFLAGS", "-D warnings")
+            .args(["doc", "--workspace", "--no-deps", "--quiet"])
+            .output()?;
+        let doc_ok = doc_out.status.success();
+        let doc_msg = if doc_ok {
+            "RUSTDOCFLAGS=-D warnings passed across workspace".to_owned()
+        } else {
+            String::from_utf8_lossy(&doc_out.stderr)
+                .lines()
+                .rev()
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(" | ")
+        };
+        checks.push(GitGateCheck {
+            name: "cargo-doc-strict".to_owned(),
+            ok: doc_ok,
+            skipped: false,
+            duration_ms: sw_doc.elapsed().as_millis() as u64,
+            detail: doc_msg,
+        });
     }
 
     let has_nextest = tool_is_available("cargo-nextest", &["--version"]);
@@ -510,11 +539,16 @@ pub(crate) fn run_git_preflight(main_dir: &Path, full: bool) -> anyhow::Result<G
         duration_ms: sw_cg.elapsed().as_millis() as u64,
         detail: if cg_rep.ok {
             format!(
-                "{} files scanned, aliases={}, unregistered_brand={}, unregistered_drive={}, violations=0",
+                "{} files scanned, aliases={}, brand={}, env={}, deprecated={}, suppressions={}, eager_regex={}, isolation={}, interop_boundaries={}, violations=0",
                 cg_rep.scanned_files,
-                cg_rep.metrics.serde_aliases,
+                cg_rep.metrics.serde_aliases + cg_rep.metrics.cli_aliases,
                 cg_rep.metrics.unregistered_brand_refs,
-                cg_rep.metrics.unregistered_drive_proxy_keys
+                cg_rep.metrics.unregistered_env_fallbacks,
+                cg_rep.metrics.unregistered_deprecated_attrs,
+                cg_rep.metrics.undocumented_lint_suppressions,
+                cg_rep.metrics.eager_regex_compilations,
+                cg_rep.metrics.architecture_isolation_violations,
+                cg_rep.interop_boundaries.len()
             )
         } else {
             format!("{} violation(s)", cg_rep.violations.len())

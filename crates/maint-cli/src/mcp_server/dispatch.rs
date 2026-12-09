@@ -650,7 +650,17 @@ fn dispatch_inspect_target(
 ) -> std::result::Result<Value, DispatchErr> {
     match target {
         "capabilities" => Ok(build_capabilities_payload(main_dir, out_dir)),
-        "daemons" => Ok(build_daemon_status_payload(main_dir, out_dir)),
+        "daemons" => {
+            let mut val = build_daemon_status_payload(main_dir, out_dir);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("ok".to_owned(), json!(true));
+                obj.insert(
+                    "binaryStale".to_owned(),
+                    json!(super::detect_running_binary_stale()),
+                );
+            }
+            Ok(val)
+        }
         "tasks" => invoke_typed_ctx(args, main_dir, out_dir, exec_tasks_status),
         "context" => invoke_typed_ctx(args, main_dir, out_dir, exec_context),
         "dedup" => invoke_typed_ctx(args, main_dir, out_dir, exec_dedup),
@@ -679,7 +689,7 @@ fn dispatch_inspect_target(
                     "ledgerPath": db_p.display().to_string(),
                 }));
             }
-            let con = open_ledger(&db_p)?;
+            let con = open_ledger_readonly(&db_p)?;
             let built = build_token_analytics(
                 &con,
                 out_dir,

@@ -5,7 +5,7 @@ use maint_core::logging::{parse_utc_datetime as parse_utc_flex, read_any_log_lin
 use maint_core::math::round_n;
 use maint_core::sync::named_mutex_key;
 use maint_win32::sync::with_named_mutex;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[must_use]
@@ -242,28 +242,35 @@ pub fn write_maint_gc_event(
             format!("{}|{}|{}", ev.source, ev.mode, ev.op_id).to_ascii_lowercase()
         };
 
-        let mut seen_evt: HashSet<String> = HashSet::new();
-        let mut seen_op: HashSet<String> = HashSet::new();
-        if let Ok(lines) = read_any_log_lines(&lp) {
-            for ln in lines {
-                if ln.trim().is_empty() {
-                    continue;
-                }
-                if let Ok(o) = serde_json::from_str::<super::types::GcLedgerEvent>(&ln) {
-                    if !o.event_id.is_empty() {
-                        seen_evt.insert(o.event_id.to_ascii_lowercase());
-                    }
-                    if !o.op_id.is_empty() {
-                        seen_op.insert(
-                            format!("{}|{}|{}", o.source, o.mode, o.op_id).to_ascii_lowercase(),
-                        );
-                    }
+        let mut duplicate = false;
+        let ev_needle = ev.event_id.as_str();
+        let op_needle = ev.op_id.as_str();
+        let contains_ci = |hay: &str, needle: &str| -> bool {
+            !needle.is_empty()
+                && hay
+                    .as_bytes()
+                    .windows(needle.len())
+                    .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+        };
+        let _ = maint_core::logging::for_each_any_log_line(&lp, |ln| {
+            if duplicate || ln.trim().is_empty() {
+                return;
+            }
+            if !contains_ci(ln, ev_needle) && !contains_ci(ln, op_needle) {
+                return;
+            }
+            if let Ok(o) = serde_json::from_str::<super::types::GcLedgerEvent>(ln) {
+                if (!ev_key.is_empty() && o.event_id.eq_ignore_ascii_case(&ev_key))
+                    || (!op_key.is_empty()
+                        && !o.op_id.is_empty()
+                        && format!("{}|{}|{}", o.source, o.mode, o.op_id)
+                            .eq_ignore_ascii_case(&op_key))
+                {
+                    duplicate = true;
                 }
             }
-        }
-        if (!ev_key.is_empty() && seen_evt.contains(&ev_key))
-            || (!op_key.is_empty() && seen_op.contains(&op_key))
-        {
+        });
+        if duplicate {
             return Ok(false);
         }
 

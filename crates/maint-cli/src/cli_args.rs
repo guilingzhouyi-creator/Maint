@@ -795,10 +795,45 @@ pub(crate) enum GitCmd {
 pub(crate) enum CompatCmd {
     /// Emit all registered compatibility entries, TTL expirations, and current budget metrics (exit 0)
     Inventory,
-    /// Alias of audit/gate check without failing exit code
-    Audit,
+    /// Audit compatibility & architecture drift without failing exit code
+    Audit {
+        /// Restrict check to files changed since `<BASE_REF>` (full-repo scan when omitted)
+        #[arg(long)]
+        base: Option<String>,
+        /// Write SARIF 2.1.0 diagnostics to file
+        #[arg(long)]
+        sarif: Option<PathBuf>,
+        /// Write Markdown governance report to file
+        #[arg(long = "markdown-out")]
+        markdown_out: Option<PathBuf>,
+    },
+    /// Compare compatibility & architecture drift across files modified since `<BASE_REF>`
+    Diff {
+        /// Git base ref to compare against (includes uncommitted working-tree changes)
+        #[arg(long, default_value = "origin/main")]
+        base: String,
+        /// Write SARIF 2.1.0 diagnostics to file
+        #[arg(long)]
+        sarif: Option<PathBuf>,
+        /// Write Markdown governance report to file
+        #[arg(long = "markdown-out")]
+        markdown_out: Option<PathBuf>,
+        /// Always exit 0 even when violations exist
+        #[arg(long)]
+        advisory: bool,
+    },
     /// Fail-closed enforcement gate: exits non-zero if unregistered drift, over-budget, or expired entries exist
-    Gate,
+    Gate {
+        /// Restrict check to files changed since `<BASE_REF>` (full-repo scan when omitted)
+        #[arg(long)]
+        base: Option<String>,
+        /// Write SARIF 2.1.0 diagnostics to file
+        #[arg(long)]
+        sarif: Option<PathBuf>,
+        /// Write Markdown governance report to file
+        #[arg(long = "markdown-out")]
+        markdown_out: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]

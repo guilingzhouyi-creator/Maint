@@ -2037,3 +2037,115 @@ fn mcp_v2_ui_resources_templates_and_discovery_work() {
         .and_then(|v| v.pointer("/result/structuredContent/logHealth"))
         .is_some());
 }
+
+#[test]
+fn mcp_all_tools_declare_output_schema_resource_links_and_kind_section_errors() {
+    let Ok(dir) = tempfile::TempDir::new() else {
+        return;
+    };
+    let home = dir.path().join("home");
+    let out_dir = dir.path().join("out");
+    let _ = std::fs::create_dir_all(home.join("config"));
+    let _ = std::fs::create_dir_all(&out_dir);
+    let mut pol = Policy::default();
+    pol.mcp.expose_mutation_tools = true;
+    pol.telemetry_digest.enabled = true;
+    assert!(write_atomic_utf8(
+        &home.join("config").join("policy.json"),
+        &serde_json::to_string_pretty(&pol).unwrap_or_default()
+    )
+    .is_ok());
+
+    let init = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-11-25" }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    assert_eq!(
+        init.as_ref()
+            .and_then(|v| v.pointer("/result/serverInfo/_meta/binaryStale"))
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+
+    let list = handle_jsonrpc_value_with_profile(
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    let tools = list
+        .as_ref()
+        .and_then(|v| v.pointer("/result/tools"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(tools.len(), 13);
+    for t in &tools {
+        let name = t.get("name").and_then(Value::as_str).unwrap_or("?");
+        assert!(
+            t.get("outputSchema").is_some(),
+            "{name} missing outputSchema"
+        );
+        assert!(t.get("annotations").is_some(), "{name} missing annotations");
+    }
+
+    // Cross-kind invalid section returns -32602 with valid sections hint
+    let bad = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_reports",
+                "arguments": { "kind": "sessions", "section": "kpis" }
+            }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    assert_eq!(
+        bad.as_ref()
+            .and_then(|v| v.pointer("/error/code"))
+            .and_then(Value::as_i64),
+        Some(-32602)
+    );
+    assert!(bad
+        .as_ref()
+        .and_then(|v| v.pointer("/error/message"))
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.contains("valid sections:")));
+
+    // digest(insights) returns ResourceLink alongside text
+    let dig = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_reports",
+                "arguments": { "kind": "digest", "section": "insights" }
+            }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    let content = dig
+        .as_ref()
+        .and_then(|v| v.pointer("/result/content"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert!(content.iter().any(
+        |c| c.get("type").and_then(Value::as_str) == Some("resource_link")
+            && c.get("uri").and_then(Value::as_str) == Some("maint://telemetry/snapshot")
+    ));
+}

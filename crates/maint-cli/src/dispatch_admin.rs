@@ -9,7 +9,7 @@ use crate::ops_changelog::{
     run_changelog_report, run_changelog_sync,
 };
 #[cfg(feature = "dev-ops")]
-use crate::ops_compat::run_compat_audit;
+use crate::ops_compat::run_compat_audit_with_opts;
 use crate::ops_config::{
     config_get, config_inventory, config_patch_or_set, config_reset_overlay, config_schema_summary,
     config_split_local,
@@ -1170,10 +1170,43 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
         },
         #[cfg(feature = "dev-ops")]
         Cmd::Compat { action } => {
-            let fail_closed = matches!(action, CompatCmd::Gate);
-            let (code, rep) = run_compat_audit(fail_closed)?;
+            let (fail_closed, base_ref, sarif_out, md_out) = match action {
+                CompatCmd::Inventory => (false, None, None, None),
+                CompatCmd::Audit {
+                    base,
+                    sarif,
+                    markdown_out,
+                } => (false, base, sarif, markdown_out),
+                CompatCmd::Diff {
+                    base,
+                    sarif,
+                    markdown_out,
+                    advisory,
+                } => (!advisory, Some(base), sarif, markdown_out),
+                CompatCmd::Gate {
+                    base,
+                    sarif,
+                    markdown_out,
+                } => (true, base, sarif, markdown_out),
+            };
+            let (code, rep) = run_compat_audit_with_opts(
+                fail_closed,
+                base_ref.as_deref(),
+                sarif_out.as_deref(),
+                md_out.as_deref(),
+            )?;
             if !g_quiet {
-                print_value(&rep, out_fmt)?;
+                if matches!(
+                    out_fmt,
+                    Some(
+                        crate::protocol::CliOutputFormat::Md
+                            | crate::protocol::CliOutputFormat::Human
+                    )
+                ) {
+                    println!("{}", maint_core::render_compat_markdown(&rep));
+                } else {
+                    print_value(&rep, out_fmt)?;
+                }
             }
             Ok(code)
         }

@@ -287,7 +287,8 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                     "type": "object",
                     "properties": maint_maintain_properties(ctx),
                     "required": ["action"]
-                }
+                },
+                "outputSchema": schemas_output::out_schema_maintain()
             }),
             json!({
                 "name": "maint_zones",
@@ -314,7 +315,8 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                         "id": { "type": "string" },
                         "name": { "type": "string" }
                     }
-                }
+                },
+                "outputSchema": schemas_output::out_schema_zones()
             }),
             json!({
                 "name": "maint_apply_plan",
@@ -329,7 +331,8 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                         "dryRun": { "type": "boolean", "default": ctx.default_dry_run }
                     },
                     "required": ["planPath"]
-                }
+                },
+                "outputSchema": schemas_output::out_schema_apply_plan()
             }),
             json!({
                 "name": "maint_rollback_plan",
@@ -343,7 +346,8 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                         "dryRun": { "type": "boolean", "default": false }
                     },
                     "required": ["planPath"]
-                }
+                },
+                "outputSchema": schemas_output::out_schema_rollback_plan()
             }),
         ]);
     }
@@ -451,7 +455,8 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                         "approve": { "type": "boolean", "default": false },
                         "dryRun": { "type": "boolean", "default": ctx.default_dry_run }
                     }
-                }
+                },
+                "outputSchema": schemas_output::out_schema_net_config()
             }));
             tools.push(json!({
                 "name": "maint_daemon_reload",
@@ -504,7 +509,8 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                     "expectNetworkProxy": { "type": "boolean", "default": false }
                 },
                 "required": ["target"]
-            }
+            },
+            "outputSchema": schemas_output::out_schema_inspect()
         }));
         if ctx.profile != McpExposureProfile::Core && ctx.expose_mutations {
             tools.push(json!({
@@ -543,7 +549,8 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                         "dryRun": { "type": "boolean", "default": ctx.default_dry_run },
                         "approve": { "type": "boolean", "default": false }
                     }
-                }
+                },
+                "outputSchema": schemas_output::out_schema_tasks()
             }));
         }
         if ctx.should_expose_extensions() {
@@ -676,7 +683,8 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": Value::Object(ext_props)
-                }
+                },
+                "outputSchema": schemas_output::out_schema_extensions()
             }));
         }
     }
@@ -756,7 +764,7 @@ pub(super) fn resource_template_defs(ctx: &McpExposureContext) -> Value {
             "uriTemplate": "maint://config/target/{target}",
             "name": "config_target",
             "title": "Inspect Maint Config Target",
-            "description": "Read effective JSON for one of the 7 Maint configuration targets (policy, logging_policy, ports, dns_doh, agent_catalog, governance_matrix, elevation_registry).",
+            "description": "Read effective JSON for one of the 9 Maint configuration targets (policy, logging_policy, ports, dns_doh, network_stacks, agent_catalog, governance_matrix, elevation_registry, third_party_extensions).",
             "mimeType": "application/json"
         }),
         json!({

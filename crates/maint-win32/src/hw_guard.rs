@@ -389,6 +389,7 @@ pub fn probe_nvme_smart_ioctl_by_drive(drive_idx: u32) -> Option<NvmeSmartHealth
     let desc_hdr = std::mem::offset_of!(STORAGE_PROTOCOL_DATA_DESCRIPTOR, ProtocolSpecificData);
     let data_off = req.protocol.ProtocolDataOffset as usize;
     let data_len = req.protocol.ProtocolDataLength as usize;
+    // SAFETY: `req` stays alive on stack and `ret` bounds populated buffer bytes.
     let raw_bytes = unsafe {
         std::slice::from_raw_parts(
             (&raw const req).cast::<u8>(),

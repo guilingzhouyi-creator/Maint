@@ -105,14 +105,25 @@ jobs:
           $runnerExe = Join-Path $env:RUNNER_TEMP 'maint-dev-releaser.exe'
           Copy-Item -LiteralPath '.\target\release-dev\maint-dev.exe' -Destination $runnerExe -Force
           if ($isKeepMode) {
+            $env:RUSTDOCFLAGS = '-D warnings'
+            cargo doc --workspace --no-deps --quiet
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             .\target\release\maint.exe docs-verify --setup-dir . --format json
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $runnerExe compat gate --format json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & $runnerExe changelog lint --strict-version --format json
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $baseline = Get-Content -LiteralPath 'benches/baseline.json' -Raw | ConvertFrom-Json
+            foreach ($binProp in $baseline.binaries.PSObject.Properties) {
+              $sz = (Get-Item -LiteralPath (Join-Path '.\target\release' $binProp.Name)).Length
+              $maxB = [int64]$binProp.Value.maxBytes
+              if ($sz -gt $maxB) { throw "$($binProp.Name) exceeded maxBytes ($sz > $maxB)" }
+            }
           }
           $bumpArgs = @()
           if ($env:EVENT_NAME -eq 'push') {

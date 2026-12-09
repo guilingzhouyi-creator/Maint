@@ -25,6 +25,7 @@ pub fn delete_firewall_rule(rule_name: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
+    // SAFETY: `with_fw_policy2` supplies initialized COM `INetFwPolicy2` interface for `Rules::Remove`.
     with_fw_policy2(|policy| unsafe {
         let rules = policy.Rules()?;
         let b_name = BSTR::from(trimmed);
@@ -39,6 +40,7 @@ pub fn set_firewall_rule_remote_addresses(rule_name: &str, remote_addrs: &str) -
     if trimmed.is_empty() || addrs.is_empty() {
         return false;
     }
+    // SAFETY: `with_fw_policy2` supplies initialized COM `INetFwPolicy2` interface for `Rules::Item`/`SetRemoteAddresses`.
     with_fw_policy2(|policy| unsafe {
         let rules = policy.Rules()?;
         let b_name = BSTR::from(trimmed);

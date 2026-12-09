@@ -10,6 +10,7 @@ macro_rules! static_regex {
     ($pattern:expr $(,)?) => {{
         static RX: ::std::sync::OnceLock<$crate::__macro_support::Regex> =
             ::std::sync::OnceLock::new();
+        // ALLOW_REASON: compile-time constant regex validated by CI tests inside `static_regex!`.
         #[allow(clippy::expect_used)]
         {
             RX.get_or_init(|| {
@@ -72,9 +73,10 @@ pub use changelog::{
 };
 #[cfg(any(feature = "dev-ops", test))]
 pub use compat::{
-    evaluate_compat_workspace, CompatAuditReport, CompatBudgetCeiling, CompatCategory,
-    CompatDimensionMetrics, CompatEntry, CompatEntryStatus, CompatViolation, COMPAT_REGISTRY,
-    CURRENT_COMPAT_BUDGET,
+    evaluate_compat_workspace, evaluate_compat_workspace_for_paths, render_compat_markdown,
+    render_compat_sarif, AllowSuppressionEntry, CompatAuditReport, CompatBudgetCeiling,
+    CompatCategory, CompatDimensionMetrics, CompatEntry, CompatEntryStatus, CompatViolation,
+    InteropBoundaryEntry, COMPAT_REGISTRY, CURRENT_COMPAT_BUDGET, MAX_COMPAT_TTL_MINORS,
 };
 pub use config::{
     catalog, classify_observed_listener, detect_proxy_stack_for_process, expand_env_vars,
@@ -97,15 +99,17 @@ pub use error::{MaintError, MaintErrorEnvelope, Result};
 pub use json_val::{val_bool, val_f64, val_i64, val_str, val_str_arr};
 pub use logging::{
     append_raw, append_rotating_component_lines_locked, append_rotating_component_lines_with,
-    append_rotating_component_log, append_third_party_component_lines_no_mirror_with,
-    append_third_party_component_lines_with, append_third_party_component_log,
-    append_third_party_component_log_with_mirror, component_source_scope, compress_file_to_gz,
-    current_trace_context, flush_pending_rotated_archives, for_each_any_log_line,
+    append_rotating_component_lines_with_cfg, append_rotating_component_log,
+    append_third_party_component_lines_no_mirror_with, append_third_party_component_lines_with,
+    append_third_party_component_log, append_third_party_component_log_with_mirror,
+    component_source_scope, compress_file_to_gz, current_trace_context, enable_async_log_sink,
+    flush_async_log_sink, flush_pending_rotated_archives, for_each_any_log_line,
     for_each_line_memchr, for_each_matching_line_memchr, format_utc_compact_iso, get_line_utc,
     is_third_party_component, log_metrics_snapshot, new_op_id, new_trace_id, parse_utc_datetime,
-    read_any_log_lines, rotate_log_file, utc_compact_iso_stamp, write_maint_event_meta_with,
-    write_maint_event_with, AppendComponentLogOpts, LogLevel, LogRuntimeSnapshot, MaintEvent,
-    MaintEventMeta, TraceContext, TraceScope, UTC_COMPACT_ISO_FMT,
+    read_any_log_lines, rotate_log_file, shutdown_async_log_sink, utc_compact_iso_stamp,
+    write_maint_event_meta_with, write_maint_event_meta_with_cfg, write_maint_event_with,
+    AppendComponentLogOpts, LogLevel, LogRuntimeSnapshot, MaintEvent, MaintEventMeta, TraceContext,
+    TraceScope, UTC_COMPACT_ISO_FMT,
 };
 pub use manual::{
     append_manual_history_line, archive_excess_history_entries, update_manual_snapshot_line,

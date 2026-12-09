@@ -55,6 +55,7 @@ pub fn query_service_state(service_name: &str) -> WinServiceState {
     if svc.0.is_null() {
         return WinServiceState::Missing;
     }
+    // SAFETY: `SERVICE_STATUS_PROCESS` is POD C struct zero-initialized prior to SCM query.
     let mut ssp: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
     let mut needed = 0u32;
     // SAFETY: `svc.0` valid; buffer sized cleanly to `SERVICE_STATUS_PROCESS`.
@@ -133,7 +134,7 @@ pub struct ScopedServicePauseGuard {
 }
 
 impl ScopedServicePauseGuard {
-    /// Stop `service_name` if it is in [`PAUSABLE_MAINT_SERVICES`] and currently `Running`.
+    /// Stop `service_name` if it is in `PAUSABLE_MAINT_SERVICES` and currently `Running`.
     #[must_use]
     pub fn pause_allowlisted(
         service_name: &str,

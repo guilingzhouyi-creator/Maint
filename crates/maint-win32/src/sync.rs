@@ -31,24 +31,70 @@ pub struct NamedMutex {
     _not_send_sync: std::marker::PhantomData<*const ()>,
 }
 
+fn with_sddl_security_attributes<R>(
+    sddl: &str,
+    f: impl FnOnce(Option<&SECURITY_ATTRIBUTES>) -> R,
+) -> R {
+    let sddl_w = to_wide_null(sddl);
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid NUL-terminated SDDL string and initialized stack pointer; `sd` freed with `LocalFree`.
+    let conv_ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            std::ptr::null_mut(),
+        ) != 0
+    };
+    if !conv_ok || sd.is_null() {
+        return f(None);
+    }
+    let sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let out = f(Some(&sa));
+    // SAFETY: `sd` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+    unsafe {
+        let _ = LocalFree(sd);
+    }
+    out
+}
+
 impl NamedMutex {
     /// Acquire or wait up to `timeout_ms` on an existing/newly-created named mutex.
     pub fn acquire(name: &str, timeout_ms: u32) -> Result<Option<Self>> {
-        let h = with_wide_nul(name, |wide| {
-            // SAFETY: `wide` is NUL-terminated UTF-16; `CreateMutexW` returns NULL only on failure.
-            unsafe { CreateMutexW(std::ptr::null(), 0, wide) }
+        let use_dual_il_sddl = name.starts_with(maint_core::config::catalog::IPC_MUTEX_PREFIX);
+        let (h, create_err) = with_wide_nul(name, |wide| {
+            if use_dual_il_sddl {
+                with_sddl_security_attributes(
+                    crate::constants::DEFAULT_DUAL_IL_MUTEX_SDDL,
+                    |sa_opt| {
+                        let sa_ptr = sa_opt.map_or(std::ptr::null(), std::ptr::from_ref);
+                        // SAFETY: `wide` is NUL-terminated UTF-16; `sa_ptr` is either null or valid SD.
+                        let handle = unsafe { CreateMutexW(sa_ptr, 0, wide) };
+                        // SAFETY: capture LastError immediately after `CreateMutexW` before `LocalFree`.
+                        let code = unsafe { GetLastError() };
+                        (handle, code)
+                    },
+                )
+            } else {
+                // SAFETY: `wide` is NUL-terminated UTF-16; `CreateMutexW` returns NULL only on failure.
+                let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide) };
+                // SAFETY: immediate error code query after `CreateMutexW`.
+                let code = unsafe { GetLastError() };
+                (handle, code)
+            }
         });
         if h.is_null() || h == INVALID_HANDLE_VALUE {
-            // SAFETY: thread-local Win32 error code immediately after failed API call.
-            let code = unsafe { GetLastError() };
             return Err(MaintError::Win32 {
                 api: "CreateMutexW",
-                code,
+                code: create_err,
                 detail: name.to_owned(),
             });
         }
-        // SAFETY: immediate error query after CreateMutexW determines whether mutex pre-existed.
-        let created_new = unsafe { GetLastError() } != ERROR_ALREADY_EXISTS;
+        let created_new = create_err != ERROR_ALREADY_EXISTS;
 
         // SAFETY: `h` is a valid mutex handle.
         let wait_rc = unsafe { WaitForSingleObject(h, timeout_ms) };
@@ -62,6 +108,7 @@ impl NamedMutex {
         }
         // SAFETY: capture WaitForSingleObject last error BEFORE CloseHandle overwrites it.
         let wait_err = if wait_rc == WAIT_FAILED {
+            // SAFETY: capture `GetLastError` immediately after `WAIT_FAILED` before `CloseHandle`.
             unsafe { GetLastError() }
         } else {
             0
@@ -159,38 +206,22 @@ impl NamedEvent {
     /// Create a High-IL-owned auto-reset NamedEvent whose SACL (`ML;;NW;;;ME`) and DACL permit
     /// Medium-IL processes in the interactive session to signal `EVENT_MODIFY_STATE` without exposing state.
     pub fn create_auto_reset_medium_signallable(name: &str) -> Result<Self> {
-        let sddl_w = to_wide_null(crate::constants::DEFAULT_SYSTEM_MEM_RESCUE_SDDL);
-        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-        // SAFETY: valid NUL-terminated SDDL string and initialized stack pointer; `sd` freed with `LocalFree`.
-        let conv_ok = unsafe {
-            ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl_w.as_ptr(),
-                SDDL_REVISION_1,
-                &mut sd,
-                std::ptr::null_mut(),
-            ) != 0
-        };
-        if !conv_ok || sd.is_null() {
-            return Self::create_auto_reset(name);
-        }
-        let sa = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: sd,
-            bInheritHandle: 0,
-        };
         let wide = to_wide_null(name);
-        // SAFETY: `sa` points to valid SD until after `CreateEventW`; capture error code before `LocalFree`.
-        let h = unsafe { CreateEventW(&raw const sa, 0, 0, wide.as_ptr()) };
-        let err_code = if h.is_null() || h == INVALID_HANDLE_VALUE {
-            // SAFETY: immediate error code after CreateEventW before `LocalFree` clears LastError.
-            unsafe { GetLastError() }
-        } else {
-            0
-        };
-        // SAFETY: `sd` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
-        unsafe {
-            let _ = LocalFree(sd);
-        }
+        let (h, err_code) = with_sddl_security_attributes(
+            crate::constants::DEFAULT_SYSTEM_MEM_RESCUE_SDDL,
+            |sa_opt| {
+                let sa_ptr = sa_opt.map_or(std::ptr::null(), std::ptr::from_ref);
+                // SAFETY: `sa_ptr` points to valid SD until after `CreateEventW`; capture error code before `LocalFree`.
+                let handle = unsafe { CreateEventW(sa_ptr, 0, 0, wide.as_ptr()) };
+                let code = if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                    // SAFETY: immediate error code after CreateEventW before `LocalFree` clears LastError.
+                    unsafe { GetLastError() }
+                } else {
+                    0
+                };
+                (handle, code)
+            },
+        );
         if h.is_null() || h == INVALID_HANDLE_VALUE {
             return Err(MaintError::Win32 {
                 api: "CreateEventW",
@@ -297,6 +328,7 @@ pub struct TelemetryPipeListener {
     connected: bool,
 }
 
+// SAFETY: `TelemetryPipeListener` exclusively owns `instance` Windows pipe HANDLE; methods take `&mut self` except read-only flag.
 unsafe impl Send for TelemetryPipeListener {}
 
 impl TelemetryPipeListener {
@@ -401,6 +433,12 @@ impl TelemetryPipeListener {
             let _ = (code, ERROR_IO_PENDING, ERROR_PIPE_LISTENING);
             false
         }
+    }
+
+    /// True when a Named Pipe reader is currently attached.
+    #[must_use]
+    pub const fn is_client_connected(&self) -> bool {
+        self.connected
     }
 
     /// Broadcast an NDJSON line (`payload_line` without or with `\n`) to a connected pipe client (re-arms on disconnect).

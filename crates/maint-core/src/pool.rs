@@ -432,7 +432,7 @@ impl<T> Clone for CachedSnapshotEntry<T> {
 /// Non-generic multi-file stat fingerprint helper (zero heap allocation, avoids monomorphization bloat).
 #[inline(never)]
 #[must_use]
-fn files_stat_sig(paths: &[&Path]) -> u128 {
+pub fn files_stat_sig(paths: &[&Path]) -> u128 {
     let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
     const PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
     for p in paths {

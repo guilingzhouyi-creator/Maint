@@ -3,8 +3,8 @@ use super::helpers::{
     resolve_log_dirs, sanitize_origin, trim_char_limit,
 };
 use super::types::{
-    DayOriginGroup, DistillIndex, DistillStatsEntry, DistillSummary, IncidentMeta, IncidentsIndex,
-    SigAgg, SpikeRow,
+    DayOriginGroup, DistillFileCursor, DistillIndex, DistillStatsEntry, DistillSummary,
+    IncidentMeta, IncidentsIndex, SigAgg, SpikeRow,
 };
 use crate::shared::val_str_arr;
 use chrono::{DateTime, Duration, TimeZone, Utc};
@@ -59,7 +59,7 @@ pub fn invoke_maint_log_distill(
     let mut seen = 0usize;
     let mut skipped = 0usize;
 
-    let mtx_name = named_mutex_key(maint_core::config::catalog::IPC_MUTEX_DISTILL);
+    let mtx_name = named_mutex_key(maint_core::config::catalog::IPC_MUTEX_LOG_DISTILL);
     with_named_mutex(&mtx_name, 1500, || {
         let mut seen_keys: HashSet<String> = HashSet::new();
         let mut seen_stats: HashMap<String, DistillStatsEntry> = HashMap::new();
@@ -127,13 +127,32 @@ pub fn invoke_maint_log_distill(
             }
         }
 
-        let spike_rows = load_spike_rows(&log_dir);
         let mut anoms_by_day: BTreeMap<String, DayOriginGroup> = BTreeMap::new();
+        let mut next_cursors: BTreeMap<String, DistillFileCursor> = BTreeMap::new();
 
         for (fpath, origin) in &scan_files {
             let Ok(meta) = std::fs::metadata(fpath) else {
                 continue;
             };
+            let file_len = meta.len();
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            let cursor_key = maint_core::config::normalize_win_path(fpath).to_ascii_lowercase();
+            if let Some(prev_c) = prev_idx
+                .as_ref()
+                .and_then(|p| p.file_cursors.get(&cursor_key))
+            {
+                if prev_c.len == file_len
+                    && prev_c.mtime_ns == mtime_ns
+                    && prev_c.days_seen.iter().all(|dk| seen_keys.contains(dk))
+                {
+                    next_cursors.insert(cursor_key, prev_c.clone());
+                    continue;
+                }
+            }
             let fallback_utc: DateTime<Utc> = meta
                 .modified()
                 .map(DateTime::<Utc>::from)
@@ -142,6 +161,7 @@ pub fn invoke_maint_log_distill(
                 continue;
             };
             let fname = fpath.file_name().and_then(|s| s.to_str()).unwrap_or("log");
+            let mut file_days_seen: BTreeSet<String> = BTreeSet::new();
             let _ = maint_core::for_each_line_memchr(f, |idx, raw_line| {
                 if raw_line.len() < 4 {
                     return;
@@ -159,6 +179,7 @@ pub fn invoke_maint_log_distill(
                 let utc = get_line_utc(&ln, fallback_utc);
                 let day_str = utc.format("%Y-%m-%d").to_string();
                 let day_key = format!("{day_str}|{origin}");
+                file_days_seen.insert(day_key.to_ascii_lowercase());
                 let day_utc = Utc
                     .from_utc_datetime(&utc.date_naive().and_hms_opt(0, 0, 0).unwrap_or_default());
 
@@ -218,7 +239,21 @@ pub fn invoke_maint_log_distill(
                     agg.op_ids.insert(op_id_val);
                 }
             });
+            next_cursors.insert(
+                cursor_key,
+                DistillFileCursor {
+                    len: file_len,
+                    mtime_ns,
+                    days_seen: file_days_seen.into_iter().collect(),
+                },
+            );
         }
+
+        let spike_rows = if anoms_by_day.is_empty() {
+            Vec::new()
+        } else {
+            load_spike_rows(&log_dir)
+        };
 
         let max_files = cfg.distill.max_context_files.max(1);
         let tail_lines = cfg.distill.context_tail_lines.max(1);
@@ -580,6 +615,7 @@ pub fn invoke_maint_log_distill(
                 p.schema == 2
                     && p.extracted_days == extracted_days
                     && p.extracted_stats == stats_btree
+                    && p.file_cursors == next_cursors
             });
         if !idx_unchanged {
             let idx_out = DistillIndex {
@@ -587,6 +623,7 @@ pub fn invoke_maint_log_distill(
                 updated_utc: now_iso.clone(),
                 extracted_days,
                 extracted_stats: stats_btree,
+                file_cursors: next_cursors,
             };
             let mut idx_json = serde_json::to_string_pretty(&idx_out)?;
             idx_json.push('\n');

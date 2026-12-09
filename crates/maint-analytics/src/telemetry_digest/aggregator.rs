@@ -834,10 +834,10 @@ fn aggregate_audit_history(
 #[cfg(not(feature = "sqlite-sessions"))]
 fn aggregate_ai_domain(
     out_dir: &Path,
-    _win: &ComputedWindowBounds,
+    win: &ComputedWindowBounds,
     _compare_prev: bool,
 ) -> (DigestAiDomain, Vec<QuantitativeCurve>) {
-    aggregate_ai_domain_impl(out_dir, None, false)
+    aggregate_ai_domain_impl(out_dir, win, false)
 }
 
 #[cfg(feature = "sqlite-sessions")]
@@ -846,12 +846,12 @@ fn aggregate_ai_domain(
     win: &ComputedWindowBounds,
     compare_prev: bool,
 ) -> (DigestAiDomain, Vec<QuantitativeCurve>) {
-    aggregate_ai_domain_impl(out_dir, Some(win), compare_prev)
+    aggregate_ai_domain_impl(out_dir, win, compare_prev)
 }
 
 fn aggregate_ai_domain_impl(
     out_dir: &Path,
-    win_opt: Option<&ComputedWindowBounds>,
+    win: &ComputedWindowBounds,
     compare_prev: bool,
 ) -> (DigestAiDomain, Vec<QuantitativeCurve>) {
     let paths = OutPaths::new(out_dir);
@@ -869,22 +869,31 @@ fn aggregate_ai_domain_impl(
 
     #[cfg(feature = "sqlite-sessions")]
     {
-        if let Some(win) = win_opt {
-            if let Some(res) = aggregate_ai_from_sqlite(
-                out_dir,
-                win,
-                compare_prev,
-                distilled_sessions,
-                total_sessions,
-                sessions_physical_gb,
-            ) {
-                return res;
-            }
+        if let Some(res) = aggregate_ai_from_sqlite(
+            out_dir,
+            win,
+            compare_prev,
+            distilled_sessions,
+            total_sessions,
+            sessions_physical_gb,
+        ) {
+            return res;
         }
     }
-    let _ = (win_opt, compare_prev);
+    let _ = compare_prev;
 
-    // Minimal build fallback (`sqlite-sessions` disabled, e.g. `maintd-user.exe`): read cached JSON report cleanly.
+    // Fallback for minimal builds (`maintd-user.exe`) or when SQLite is absent:
+    // consume `token-analytics-latest.json` written by `maint distill` / `maint token-ledger` so AI KPIs never get zeroed out.
+    if let Some(res) = aggregate_ai_from_cached_token_analytics(
+        &paths.token_analytics_latest(),
+        win,
+        distilled_sessions,
+        total_sessions,
+        sessions_physical_gb,
+    ) {
+        return res;
+    }
+
     let domain = DigestAiDomain {
         data_source: "cached_json".to_owned(),
         distilled_sessions,
@@ -893,6 +902,136 @@ fn aggregate_ai_domain_impl(
         ..Default::default()
     };
     (domain, Vec::new())
+}
+
+fn aggregate_ai_from_cached_token_analytics(
+    token_path: &Path,
+    win: &ComputedWindowBounds,
+    distilled_sessions: usize,
+    total_sessions: usize,
+    sessions_physical_gb: f64,
+) -> Option<(DigestAiDomain, Vec<QuantitativeCurve>)> {
+    use super::types::DigestAiAgentSlice;
+
+    let tok_v = read_json_no_bom::<Value>(token_path).ok()?;
+    let slice_key = if win.resolved.duration_hours <= 24.5 {
+        "last24h"
+    } else if win.resolved.duration_hours <= 192.0 {
+        "last7d"
+    } else if win.resolved.duration_hours <= 744.0 {
+        "last30d"
+    } else {
+        "allTime"
+    };
+    let w = tok_v.get(slice_key)?;
+    let requests = w.get("requests").and_then(Value::as_i64).unwrap_or(0);
+    let error_requests = w.get("errorRequests").and_then(Value::as_i64).unwrap_or(0);
+    let in_tokens = w.get("inTokens").and_then(Value::as_i64).unwrap_or(0);
+    let out_tokens = w.get("outTokens").and_then(Value::as_i64).unwrap_or(0);
+    let cache_read_tokens = w
+        .get("cacheReadTokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let reasoning_tokens = w
+        .get("reasoningTokens")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let cache_hit_pct = w.get("cacheHitPct").and_then(Value::as_f64).unwrap_or(0.0);
+    let cost_usd = round_n(w.get("costUsd").and_then(Value::as_f64).unwrap_or(0.0), 4);
+
+    let top_agents = tok_v
+        .get("byAgent")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(6)
+                .filter_map(|a| {
+                    let agent = a.get("agent")?.as_str()?.to_owned();
+                    Some(DigestAiAgentSlice {
+                        agent,
+                        requests: a.get("requests").and_then(Value::as_i64).unwrap_or(0),
+                        in_tokens: a.get("inTokens").and_then(Value::as_i64).unwrap_or(0),
+                        out_tokens: a.get("outTokens").and_then(Value::as_i64).unwrap_or(0),
+                        cache_read_tokens: a
+                            .get("cacheReadTokens")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0),
+                        cache_hit_pct: a.get("cacheHitPct").and_then(Value::as_f64).unwrap_or(0.0),
+                        cost_usd: round_n(
+                            a.get("costUsd").and_then(Value::as_f64).unwrap_or(0.0),
+                            4,
+                        ),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut daily_map: HashMap<String, (f64, f64, i64)> = HashMap::new();
+    if let Some(days) = tok_v.get("daily14d").and_then(Value::as_array) {
+        for d in days {
+            if let Some(day_s) = d.get("day").and_then(Value::as_str) {
+                let hit = d.get("cacheHitPct").and_then(Value::as_f64).unwrap_or(0.0);
+                let cost = d.get("costUsd").and_then(Value::as_f64).unwrap_or(0.0);
+                let req = d.get("requests").and_then(Value::as_i64).unwrap_or(0);
+                daily_map.insert(day_s.to_owned(), (hit, cost, req));
+            }
+        }
+    }
+
+    let mut curves = Vec::new();
+    if win.bucket_kind == "day" && !daily_map.is_empty() {
+        let mut ai_pts = Vec::with_capacity(win.resolved.bucket_keys.len());
+        for bk in &win.resolved.bucket_keys {
+            let lbl = short_bucket_label(bk, &win.bucket_kind);
+            let entry = daily_map.get(bk);
+            ai_pts.push(CurvePoint {
+                bucket: bk.clone(),
+                label: lbl,
+                value: entry.map(|e| round_n(e.0, 1)),
+                prev_value: None,
+                secondary: entry.map(|e| round_n(e.1, 2)),
+                min: None,
+                max: entry.map(|e| e.2 as f64),
+            });
+        }
+        let ai_stats = summarize_series(&ai_pts, false, None, None);
+        curves.push(QuantitativeCurve {
+            id: "ai_cost_and_cache_hit".to_owned(),
+            title: "AI Prompt Cache Hit% & Cost USD".to_owned(),
+            domain: "ai_sessions".to_owned(),
+            metric_kind: "ratio".to_owned(),
+            aggregation: "mean".to_owned(),
+            unit: "%".to_owned(),
+            secondary_unit: Some("USD".to_owned()),
+            thresholds: vec![CurveThreshold {
+                label: "TARGET_85%".to_owned(),
+                value: 85.0,
+                severity: "green".to_owned(),
+            }],
+            points: ai_pts,
+            stats: ai_stats,
+        });
+    }
+
+    let domain = DigestAiDomain {
+        data_source: "cached_token_analytics".to_owned(),
+        requests,
+        error_requests,
+        in_tokens,
+        out_tokens,
+        cache_read_tokens,
+        reasoning_tokens,
+        cache_hit_pct,
+        cost_usd,
+        prev_cost_usd: 0.0,
+        cost_delta_pct: None,
+        distilled_sessions,
+        total_sessions,
+        sessions_physical_gb: round_n(sessions_physical_gb, 2),
+        top_agents,
+    };
+    Some((domain, curves))
 }
 
 #[cfg(feature = "sqlite-sessions")]
@@ -906,14 +1045,14 @@ fn aggregate_ai_from_sqlite(
 ) -> Option<(DigestAiDomain, Vec<QuantitativeCurve>)> {
     use super::types::DigestAiAgentSlice;
     use maint_sessions::usage_ledger::{
-        open_ledger, query_token_buckets_range, query_top_agents_range, query_window_stats_range,
-        usage_ledger_db_path,
+        open_ledger_readonly, query_token_buckets_range, query_top_agents_range,
+        query_window_stats_range, usage_ledger_db_path,
     };
     let db_p = usage_ledger_db_path(out_dir);
     if !db_p.is_file() {
         return None;
     }
-    let con = open_ledger(out_dir).ok()?;
+    let con = open_ledger_readonly(&db_p).ok()?;
     let cur_from = win.from_utc.timestamp() as f64;
     let cur_to = win.to_utc.timestamp() as f64;
     let prev_from = win.prev_from_utc.timestamp() as f64;

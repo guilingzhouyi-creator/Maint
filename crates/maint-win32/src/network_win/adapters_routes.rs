@@ -72,12 +72,12 @@ pub fn query_active_adapters() -> Vec<NetworkAdapterInfo> {
                 let mut guid = String::new();
                 if !ad.AdapterName.is_null() {
                     // SAFETY: ANSI GUID string `{...}` NUL-terminated inside `buf`.
-                    if let Ok(s) =
-                        unsafe { std::ffi::CStr::from_ptr(ad.AdapterName.cast()) }.to_str()
-                    {
+                    let cstr = unsafe { std::ffi::CStr::from_ptr(ad.AdapterName.cast()) };
+                    if let Ok(s) = cstr.to_str() {
                         guid = s.to_owned();
                     }
                 }
+                // SAFETY: union variant `Anonymous` always holds `IfIndex` for `IP_ADAPTER_ADDRESSES_LH`.
                 let if_index = unsafe { ad.Anonymous1.Anonymous.IfIndex };
                 let (ipv4, ipv6, apipa) = collect_unicast(ad.FirstUnicastAddress);
                 let gateways = collect_gateways(ad.FirstGatewayAddress);
@@ -113,6 +113,7 @@ fn sockaddr_to_ip(
     if fam == AF_INET {
         // SAFETY: `AF_INET` layout matches `SOCKADDR_IN`.
         let sin = unsafe { std::ptr::read_unaligned(sa_ptr.cast::<SOCKADDR_IN>()) };
+        // SAFETY: `S_un.S_addr` is plain `u32` representation inside `IN_ADDR` union.
         let raw = unsafe { sin.sin_addr.S_un.S_addr };
         return Some((true, Ipv4Addr::from(raw.to_ne_bytes()).to_string()));
     }

@@ -62,6 +62,7 @@ fn kind_header_ac() -> &'static maint_core::AcPatternMatcher<u8> {
             ("decision", 1 << 4),
             ("strategy", 1 << 4),
         ];
+        // ALLOW_REASON: static `kind_header_ac` Aho-Corasick patterns built once in `OnceLock`.
         #[allow(clippy::expect_used)]
         maint_core::AcPatternMatcher::build_ascii_ci(items.iter().copied())
             .expect("static kind_header_ac")
@@ -80,6 +81,7 @@ fn kind_body_ac() -> &'static maint_core::AcPatternMatcher<u8> {
             ("修复", 1 << 1),
             ("resolved", 1 << 1),
         ];
+        // ALLOW_REASON: static `kind_body_ac` Aho-Corasick patterns built once in `OnceLock`.
         #[allow(clippy::expect_used)]
         maint_core::AcPatternMatcher::build_ascii_ci(items.iter().copied())
             .expect("static kind_body_ac")

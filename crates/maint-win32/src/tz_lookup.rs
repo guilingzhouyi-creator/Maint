@@ -391,6 +391,7 @@ pub fn windows_tz_to_iana(win_tz: &str) -> Option<String> {
 #[must_use]
 pub fn query_current_tz_utc_bias_minutes() -> Option<i32> {
     use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    // SAFETY: `TIME_ZONE_INFORMATION` POD struct zero-initialized before `GetTimeZoneInformation`.
     let mut tzi: TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: stack-allocated `TIME_ZONE_INFORMATION` out-parameter.
     let mode = unsafe { GetTimeZoneInformation(&mut tzi) };

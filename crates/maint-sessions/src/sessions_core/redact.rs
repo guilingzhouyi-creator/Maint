@@ -26,6 +26,7 @@ pub(super) struct ExtractRegexes {
 
 pub(super) fn rxs() -> &'static ExtractRegexes {
     static RX: OnceLock<ExtractRegexes> = OnceLock::new();
+    // ALLOW_REASON: static session redaction regex table initialized once in `OnceLock`.
     #[allow(clippy::expect_used)]
     RX.get_or_init(|| ExtractRegexes {
         query_secret: Regex::new(r#"(?i)([?&](?:token|key|secret|auth|sig|password)=)[^&\s'"]+"#)
@@ -144,6 +145,7 @@ fn boilerplate_open_ac() -> &'static maint_core::AcPatternMatcher<usize> {
         for (idx, tag) in BOILERPLATE_TAGS.iter().enumerate() {
             needles.push((format!("<{tag}"), idx));
         }
+        // ALLOW_REASON: static boilerplate HTML/XML tag automaton initialized once in `OnceLock`.
         #[allow(clippy::expect_used)]
         maint_core::AcPatternMatcher::build_ascii_ci(needles.iter().map(|(s, i)| (s.as_str(), *i)))
             .expect("static boilerplate tag AC")

@@ -63,6 +63,7 @@ pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
     }
     // SAFETY: proc pointers belong to `_lib` held static in `OnceLock` for process lifetime; C functions are thread-safe.
     unsafe impl Send for NvmlProcs {}
+    // SAFETY: proc pointers belong to `_lib` held static in `OnceLock`; NVML C queries are thread-safe.
     unsafe impl Sync for NvmlProcs {}
 
     static NVML_PROCS: OnceLock<Option<NvmlProcs>> = OnceLock::new();
