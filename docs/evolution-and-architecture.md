@@ -1,8 +1,8 @@
-# Architecture & Engineering Evolution Chronicle (`v0.1.0 → v1.1.0`)
+# Architecture & Engineering Evolution Chronicle (`v0.1.0 → v1.4.0+`)
 
 > [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Config-Driven Architecture](config-driven-architecture.md) · [Win32 Kernel Internals](win32-kernel-internals.md)
 >
-> Last Verified: 2026-12-09 (`v1.1.0`)
+> Last Verified: 2026-12-10 (`v1.4.0` + `Unreleased`)
 >
 > How `Maint` *(formerly `pc-maintenance-rs`)* evolved from fragmented `PowerShell` host scripts into a zero-shim, Dual-IL, machine-agnostic Windows maintenance kernel, silent AutoGC engine, hosted companion & network stack orchestrator, and `v1.0.0-clean-contract` baseline.
 
@@ -24,7 +24,9 @@ flowchart TB
     P49["10 · Hosted Lifecycle, Network Stacks & 1.0.0 Contract (v0.29.0 – v1.0.0)<br/>maint-sessions Crate Extraction + Medium-IL Companions + EXT Logs<br/>NetworkStacks & Process Aliases + maintd-sys Split + v1.0.0-clean-contract"]
     P50["11 · Unified 9-Config Control Plane & SSOT Hardening (v1.1.0)<br/>9-Target maint_config + Single-Path DoH/Ports SSOT + ports.local Hot-Reload<br/>config doctor Self-Healing + Deep split-local + Isolated Backup Dir"]
 
-    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43 --> P48 --> P49 --> P50
+    P51["12 · Strict Governance, Lifecycle DAG, DOD & Streaming Bus (v1.2.0 – v1.4.0+)<br/>14-Dim CompatGate + MFT Deep Hotspot Probes + 4+1 Control Plane<br/>Job Containment + LKG Ring + DOD SoA + maint.stream.v1 + 6-Cluster MCP"]
+
+    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43 --> P48 --> P49 --> P50 --> P51
 ```
 
 ### 7-Crate Workspace Boundary
@@ -200,6 +202,7 @@ flowchart TB
 | 9 · Pure Arch & Open Bus | `v0.21.0–v0.28.0` | Generic COM tasks, anti-flap companions, `api_calls_rollups`, Open Bus HTTP/SSE, `LoggingPolicy` v4, `ProcessTableSoA`, `MDED05`, consolidated `maint_inspect`, zero compat shims, Win32 `offset_of!` route guard | `snapshot_processes_soa` `-50.4%` (`2.47 ms`); `maint.exe` `-6.5%`; `323+` workspace tests + SLSA release |
 | 10 · Clean `1.0.0` Contract | `v0.29.0–v1.0.0` | `maint-sessions` split, Medium-IL companions + `EXT` logs, `network_stacks` + SHA-256 aliases, `maintd-sys` split, streaming logs/SoA, `v1.0.0-clean-contract` (`0` aliases/dual-reads) | `memcache_3072_report_build` `3.59 ms`; `usage_ledger_idempotent_reingest_1k` `188.55 us`; `maintd-sys` `2.44 MiB`; `337` workspace tests |
 | 11 · 9-Config Governance | `v1.1.0` | `9`-target `maint_config`, single-path `ports` / `dns-doh` SSOT + `ports.local` hot-reload, shadow field cleanup, off-dir backups, 17-pointer `split-local` & `config doctor` | Zero scattered config drift; `config doctor` self-healing with High-IL UAC fallback; `340+` workspace checks |
+| 12 · DAG, DOD & Streaming MCP | `v1.2.0–v1.4.0+` | 14-dim `CompatGate` (`AST`/`cargo-machete`/`deny`), adaptive MFT deep probes, 4+1 config plane + 8 domains, `CircuitBreaker`/`DependencyDag`/Win32 Job + `NativeDirWatcher`, `LkgCompileRing`, DOD UTF-16/`StringInterner`/`DenseBucketIndex`, `maint.stream.v1` NDJSON/OpenAPI 3.1, and 6-cluster `mcp_contract` SSOT | `maint.exe` `10.30 MB` SLA; single-pass zero-alloc Kondo scans; Open Bus HTTP/MCP parity + DNS-rebinding & `1 MiB` stdio guards |
 
 ## Core Design Invariants (Do Not Regress)
 

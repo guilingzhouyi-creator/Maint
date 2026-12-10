@@ -6,6 +6,20 @@
 
 ## [Unreleased]
 
+### 新增能力（Added）
+- **统一 NDJSON 逐帧流式输出（`--stream` / `maint.stream.v1`）与 Open Bus 标准 API（`maint-core`、`maint-analytics`、`maint-cli`）**：
+  - 在 `maint_core::stream` 提取 OS 无关流式契约（`NdjsonFrameV1`、`StreamFrameKind`、`StreamSink`、带节流刷写/取消检测/自动脱敏的 `NdjsonWriterSink`、`NoopStreamSink` 与 `VecStreamSink`），并为 CLI `audit`、`plan`、`autogc` 与 `report logs` 接入全局 `--stream` 逐帧 NDJSON 输出。
+  - 在 Open Telemetry 总线（`push_bus/http_router.rs`、`sse.rs`、`mod.rs`）新增 `GET /v1/telemetry/openapi.json`（OpenAPI 3.1.0）、分块 NDJSON 与游标分页路由 `GET /v1/streams/logs` 与 `GET /v1/streams/audit-history`、2 秒 TTL 单飞合并缓存（`snapshot_cache`）、OpenMetrics 总线运行计数、回环 `Host` DNS 重绑定防御（`403 Forbidden`）、统一 `MaintErrorEnvelope` HTTP 脱敏错误信封，以及 SSE 序列断裂显式告警事件 `dev.maint.telemetry.overrun.v1`。
+
+### 架构与加固（Changed & Hardened）
+- **ci,hooks,compat,toolchain**：修复 `release.yml` SBOM Python 脚本语法错误；补齐 CI `cargo tree -d --depth 0` 重复 crate、40 位 Action SHA 固定校验、`fuzz/Cargo.toml` 编译检查与 LF 行尾校验；将 `deny.toml` 升级为 `multiple-versions = "deny"` 并为 `dependabot.yml` 增加 7 天供应链冷却期；新增 `sgconfig.yml` + `.ast-grep/rules/` Rust 结构化 AST 规则、`.config/mutants.toml` 变异测试配置、确定性 fuzz 种子回放单元测试（`maint-core`、`maint-sessions`）、7 项严格 Clippy 工作区门禁、fail-closed `.githooks/pre-commit`，并在宿主机与 `maint-dev git preflight` 打通 `actionlint` / `zizmor` / `ast-grep` / `cargo-audit` 1:1 校验。
+- **core,win32,sessions,analytics,cli,daemons**：消除全部 22 处 `#[allow(clippy::too_many_arguments)]` 与 `#[allow(unused_mut)]`，收口为强类型参数/上下文结构体；将 `maint-analytics` 有界 Rayon 池从 `maint-sessions` 解耦（`sqlite-sessions` 可选依赖）并将 `maint-sessions` 纳入 `maintd-user` 依赖隔离禁令。
+- **MCP 6 大正交聚类 SSOT、Open Bus HTTP 全对齐与生产级上线守卫（`maint-core`、`maint-analytics`、`maint-cli`）**：
+  - 提炼 `maint_core::mcp_contract` SSOT：将全部 13 个 `maint_*` 工具规范归入 6 大能力聚类（`observe`、`telemetry`、`remediate`、`storage_policy`、`control_plane`、`extensions`），统一表驱动 `ACTION_REQ_RULES`、共享 `validate_reports_kind_section` 与 `canonical_tool_output_schema`、新增 `maint://protocol/catalog` 资源、`read_bounded_stdio_line`（`1 MiB` 行长上限防 OOM）、`bound_mcp_response_payload`（`1.5 MiB` 截断溢出）、`notifications/progress` 令牌推送，以及 stdio 与 Open Bus `POST /mcp`（支持 `prompts/*`、`resources/templates/list`、`logging/setLevel`、`Accept: text/event-stream` 流式响应与脱敏 `MaintErrorEnvelope`）1:1 对齐。
+
+### 性能优化（Performance）
+- **core,win32,sessions,analytics,cli,daemons**：将 `zstd/zdict_builder` 收口为可选特性 `maint-sessions/zstd-dict-train`，通过共享非泛型 `maint_core::to_pretty_json` 消除全仓 `serde_json::PrettyFormatter` 泛型膨胀，压缩 `schemas.rs`/`wire_standards.rs`/`http_router.rs` 静态 JSON Schema 常量，将内部状态缓存切换为紧凑 JSON，在 MCP stdio 循环中复用行缓冲并采用 `serde_json::to_writer` 零中转输出（读操作免重复上下文探针），通过 `std::thread::scope` 并发化 `probe_capabilities`，全面拓展 DOD 至热路径模块（`nt_walk` / `autogc` Kondo UTF-16 零分配切片比对、`logs/analytics` `StringInterner` + 延迟时间戳格式化、`telemetry_digest/aggregator` O(1) `DenseBucketIndex` + `McBucketsSoA` 列存、`audit_findings` 缓冲键复用、`usage_ledger/ingest` 批内字符串驻留与 `memcache` 切片聚合），优化 `RollingStore` 字节流读取与分块缓冲复用，并向下棘轮收紧 `benches/baseline.json` 基线。
+
 ## [1.4.0] - 2026-12-10
 
 ### 新增能力（Added）

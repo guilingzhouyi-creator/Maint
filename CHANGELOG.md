@@ -7,6 +7,20 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Unified NDJSON Streaming (`--stream` / `maint.stream.v1`) & Open Bus Standard APIs (`maint-core`, `maint-analytics`, `maint-cli`)**:
+  - Added OS-agnostic `maint_core::stream` (`NdjsonFrameV1`, `StreamFrameKind`, `StreamSink`, `NdjsonWriterSink` with throttled flush, cooperative cancellation checks, and secret redaction) and CLI global `--stream` support on `audit`, `plan`, `autogc`, and `report logs`.
+  - Expanded Open Telemetry Bus (`push_bus/http_router.rs`, `sse.rs`, `mod.rs`) with `GET /v1/telemetry/openapi.json` (OpenAPI 3.1.0), chunked NDJSON / cursor-paginated `GET /v1/streams/logs` and `GET /v1/streams/audit-history`, single-flight 2s snapshot coalescing (`snapshot_cache`), OpenMetrics bus counters, loopback `Host` DNS-rebinding rejection (`403 Forbidden`), unified `MaintErrorEnvelope` HTTP error formatting, and explicit `dev.maint.telemetry.overrun.v1` SSE sequence-gap signaling.
+
+### Changed & Hardened
+- **ci,hooks,compat,toolchain**: Fix `release.yml` SBOM Python syntax bug, add `cargo tree -d --depth 0` duplicate-crate & `.gitattributes` LF CI checks, enforce `multiple-versions = "deny"` in `deny.toml` + `dependabot.yml` 7-day supply-chain cooldown, add `fuzz/Cargo.toml` CI compile check, 40-char Action SHA-pin verification, `sgconfig.yml` + `.ast-grep/rules/` structural Rust AST rules, `.config/mutants.toml` mutation profile, deterministic fuzz seed replay unit tests (`maint-core`, `maint-sessions`), 7 stricter workspace Clippy lints, fail-closed `.githooks/pre-commit`, and full local parity (`actionlint`, `zizmor`, `ast-grep`, `cargo-audit`) in `maint-dev git preflight`.
+- **core,win32,sessions,analytics,cli,daemons**: Refactor all 22 `#[allow(clippy::too_many_arguments)]` + `#[allow(unused_mut)]` call sites into typed option/context structs; decouple `maint-analytics` bounded Rayon pool from `maint-sessions` (`sqlite-sessions` optional dep) and enforce `maintd-user` isolation from `maint-sessions`.
+- **MCP 6-Cluster SSOT, Open Bus HTTP Parity & Production Ceilings (`maint-core`, `maint-analytics`, `maint-cli`)**:
+  - Extracted `maint_core::mcp_contract` defining 6 orthogonal capability clusters (`observe`, `telemetry`, `remediate`, `storage_policy`, `control_plane`, `extensions`) across all 13 `maint_*` tools, table-driven `ACTION_REQ_RULES`, unified `validate_reports_kind_section`, `canonical_tool_output_schema`, `maint://protocol/catalog`, `1 MiB` bounded stdio JSON-RPC line reading (`read_bounded_stdio_line`), `1.5 MiB` `structuredContent` truncation (`bound_mcp_response_payload`), `notifications/progress` token emission, and secret-redacted `MaintErrorEnvelope` parity across stdio and Open Bus `POST /mcp` (`prompts/*`, `resources/templates/list`, `logging/setLevel`, and `Accept: text/event-stream`).
+
+### Performance
+- **core,win32,sessions,analytics,cli,daemons**: Gate `zstd/zdict_builder` behind opt-in `maint-sessions/zstd-dict-train`, eliminate workspace-wide `serde_json::PrettyFormatter` monomorphization via shared `maint_core::to_pretty_json`, compact static JSON schemas (`schemas.rs`, `wire_standards.rs`, `http_router.rs`), switch internal state caches to compact JSON, stream MCP stdio JSON via reusable buffers (`serde_json::to_writer`) without redundant read-only exposure probes, parallelize `probe_capabilities` via `std::thread::scope`, expand DOD across hot paths (`KernelEntryRef` zero-alloc UTF-16 slice matching in `nt_walk` / `autogc` Kondo scans, `StringInterner` + lazy ISO formatting in `logs/analytics`, `DenseBucketIndex` + `McBucketsSoA` in `telemetry_digest/aggregator`, reused scratch cache keys in `audit_findings`, batch interning in `usage_ledger/ingest`, and slice-based `TrendPt` aggregation in `memcache`), optimize `RollingStore` byte-slice reads/buffer reuse, and ratchet `benches/baseline.json` thresholds.
+
 ## [1.4.0] - 2026-12-10
 
 ### Added

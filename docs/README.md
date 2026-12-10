@@ -47,7 +47,7 @@ Maint/
     ├── agent-guide.{md,zh-CN.md}            # Agent playbook (T0 read-only -> T1/T3 reversible flow)
     ├── agent-telemetry-contract.{md,zh-CN.md} # Exit codes, CLI/MCP 2.0 contracts & 22 CON-* rules
     ├── config-driven-architecture.{md,zh-CN.md} # Neutral defaults, *.local.json, network_stacks & pools
-    ├── evolution-and-architecture.{md,zh-CN.md} # Architecture chronicle (v0.1.0 -> v1.1.0)
+    ├── evolution-and-architecture.{md,zh-CN.md} # Architecture chronicle (v0.1.0 -> v1.4.0+)
     ├── win32-kernel-internals.{md,zh-CN.md} # Dual-IL, NT/MFT/USN, WOF, VHDX, icu.dll & SIMD internals
     ├── compat-policy.{md,zh-CN.md}          # v1.2.0-strict-governance 14-dimension Compat & Isolation Gate
     ├── benchmarking.{md,zh-CN.md}           # 3-layer zero-regression SLA suite

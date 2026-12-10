@@ -31,7 +31,8 @@
 ```
 
 ### 全局标志（`maint.exe` 与 `maint-dev.exe`）
-`--home <DIR>`、`--out-dir <DIR>`、`--format <json|jsonl|md|human>`、`--agent-summary`、`--dry-run`、`--approve`、`--quiet`。
+- **基础标志**：`--home <DIR>`、`--out-dir <DIR>`、`--format <json|jsonl|md|human>`、`--agent-summary`、`--dry-run`、`--approve`、`--quiet`。
+- **流式输出**：`--stream` 为 `audit`、`plan`、`autogc`、`report logs` 逐帧输出 `maint.stream.v1` NDJSON（`meta`/`item`/`progress`/`summary`/`error`）。
 
 ---
 
@@ -67,9 +68,12 @@
 
 ## 3. 动态裁剪 MCP 服务端（`maint mcp-serve`，协议 `2025-11-25`）
 
-`maint mcp-serve` 根据 `--profile core|standard|full`（默认 `standard`）、`policy.mcp.expose_mutation_tools` 与宿主能力动态注册工具面：
+- **动态裁剪门控**：`maint mcp-serve` 根据 `--profile core|standard|full`（默认 `standard`）、`policy.mcp.expose_mutation_tools` 与宿主能力动态注册工具面。
+- **6 大正交聚类（`maint_core::mcp_contract`）**：全部 13 个 `maint_*` 工具规范归类为 `observe`、`telemetry`、`remediate`、`storage_policy`、`control_plane`、`extensions`。
 
-- **协议与能力声明**：支持 `2025-11-25`（默认）、`2025-06-18`、`2025-03-26`、`2024-11-05` 协商；声明 `logging`（`logging/setLevel`）、`resources/templates/list`、`title` 元数据及强类型 `outputSchema`。
+- **协议与能力声明**：
+  - 支持 `2025-11-25`（默认）、`2025-06-18`、`2025-03-26`、`2024-11-05` 协商；
+  - 声明 `logging`（`logging/setLevel`）、`resources/templates/list`、`title` + `_meta` 聚类元数据、Draft 2020-12 `outputSchema`、`notifications/progress` 令牌推送、`1 MiB` stdio 行长边界、`1.5 MiB` 体积封顶及全链路脱敏 `MaintErrorEnvelope`。
 
 ### 各 Profile 暴露工具列表
 - **核心只读集（`Core`，始终暴露）**：
@@ -88,8 +92,8 @@
   - `maint_inspect`：随宿主能力动态裁剪 `target` 枚举（固定含 `capabilities`、`daemons`、`tasks`、`context`、`dedup`、`path_collisions`、`eventlog`、`extensions`、`tz_probe`、`docs_verify`、`token_ledger`；启用网络时附加 `net` / `doh_status`；已部署时附加 `verify_prod` / `releases`；开发构建附加 `changelog`）。
 
 ### MCP Resources、模板、订阅推送与标准开放传输总线（无头纯数据平面）
-- **Resources（支持 `subscribe=true` 与 `listChanged=true`）与模板（`resources/templates/list`）**：`maint://runtime/daemons`、`maint://extensions/topology`、`maint://config/{capabilities,domains,catalog,target/<id>,zones,rules,extensions,schema,gateway-interop}`、`maint://reports/{audit-latest,audit-history,autogc-latest,memcache,gc-trend}`、`maint://logs/health`、`maint://analytics/{sessions,sessions-ir,session-lifecycle}`、`maint://telemetry/{snapshot,series,openmetrics,otlp-metrics,endpoints,push-stream,schema,asyncapi}`（`telemetryDigest.enabled = false` 时整体隐藏并拒绝读取；`schema`/`asyncapi` 受 `schema_discovery_enabled` 门控），支持模板 `maint://config/target/{target}`、`maint://telemetry/snapshot{?window,bucket}`、`maint://telemetry/series{?window,bucket,domain}`、`maint://reports/logs{?hours,domain,level,opId,traceId}`、`maint://reports/memcache{?hours}`，部署主目录或配置可用时附加 `maint://releases/deployments` 与手册锚点；配置变更、体检、守护进程重载、计划执行/回滚或推送流推进时自动发射 `notifications/resources/updated`。
-- **标准化开放推送与抓取总线（`maintd-user`、`maint_analytics::telemetry_digest::push_bus`）**：有界 `analytics/push-stream.jsonl`（CNCF **CloudEvents v1.0** `specversion="1.0"`、`dataschema="/v1/telemetry/schema#/$defs/TelemetryCloudEventDataV1"`，统一发射 `dev.maint.telemetry.{connected,digest.ready,audit.completed,gc.completed,config.reloaded,log.alert}.v1` 生命周期事件）、可选回环 `127.0.0.1` HTTP/1.1（含只读 `GET`/`OPTIONS` 与只读 `POST /mcp` 暴露 `maint_config` `domains`/`get` 与 `maint://config/domains`；含 `/metrics` **OpenMetrics 1.0** 含 `maint_log_*` 计数、`/v1/otlp/{metrics,logs}` **OTLP/HTTP JSON**、`/v1/telemetry/{discovery,health,snapshot,series,openmetrics,otlp-metrics,schema,asyncapi,stream}` 支持 `?domain=` 域过滤、SSE `?types=` 过滤与 `?includeSnapshot=true` 握手事件 + `Last-Event-ID` / `?lastEventId=` 全量追赶 + 每启动轮换 Bearer Token 存 `state/telemetry-push-token` + 回环 CORS，并暴露 `/v1/config/domains`、`/v1/runtime/{daemons,capabilities}`、`/v1/extensions/topology`、`/v1/network/compiled`、`/v1/logs/health` 与含 `configGenerations` 关联的 `/v1/reports/{audit-latest,memcache,gc-trend,audit-history,logs}`）、可选当前用户 SDDL ACL 命名管道 `\\.\pipe\MaintTelemetryV1`、CloudEvents Webhook 与 OTLP/HTTP JSON Collector 主动推送；日志遵循 `LoggingPolicy` v4（`minLevel`/`componentLevels`、`stormDedupSecs` 突刺折叠、锁外 `.pending -> .gz` 压缩、`traceId`/`parentOpId`/`sigId`/`hintCmd` 与可选 Win32 Event Log）；`maint capabilities`、`maint schema` 的 `openBus` 字段与 `maint://telemetry/endpoints` 对等披露端点元信息（严禁泄露原始 Bearer Token），所有 UI 与图表渲染完全由外部上层消费端承担。
+- **Resources（支持 `subscribe=true` 与 `listChanged=true`）与模板（`resources/templates/list`）**：`maint://protocol/catalog`、`maint://runtime/daemons`、`maint://extensions/topology`、`maint://config/{capabilities,domains,catalog,target/<id>,zones,rules,extensions,schema,gateway-interop}`、`maint://reports/{audit-latest,audit-history,autogc-latest,memcache,gc-trend}`、`maint://logs/health`、`maint://analytics/{sessions,sessions-ir,session-lifecycle}`、`maint://telemetry/{snapshot,series,openmetrics,otlp-metrics,endpoints,push-stream,schema,asyncapi}`（`telemetryDigest.enabled = false` 时整体隐藏并拒绝读取；`schema`/`asyncapi` 受 `schema_discovery_enabled` 门控），支持模板 `maint://config/target/{target}`、`maint://telemetry/snapshot{?window,bucket}`、`maint://telemetry/series{?window,bucket,domain}`、`maint://reports/logs{?hours,domain,level,opId,traceId}`、`maint://reports/memcache{?hours}`，部署主目录或配置可用时附加 `maint://releases/deployments` 与手册锚点；配置变更、体检、守护进程重载、计划执行/回滚或推送流推进时自动发射 `notifications/resources/updated`。
+- **标准化开放推送与抓取总线（`maintd-user`、`maint_analytics::telemetry_digest::push_bus`）**：有界 `analytics/push-stream.jsonl`（CNCF **CloudEvents v1.0** `specversion="1.0"`、`dataschema="/v1/telemetry/schema#/$defs/TelemetryCloudEventDataV1"`，统一发射 `dev.maint.telemetry.{connected,digest.ready,audit.completed,gc.completed,config.reloaded,log.alert,overrun}.v1` 生命周期事件）、可选回环 `127.0.0.1` HTTP/1.1（含 `GET`/`OPTIONS` 与 T0 只读 **Streamable HTTP `/mcp`** `POST`/`DELETE` 支持 `Accept: text/event-stream`、`prompts/*`、`resources/templates/list`、`logging/setLevel`、`maint://protocol/catalog` 及 `maint_reports`/`maint_inspect`/`maint_audit`/`maint_config`；含 `/metrics` **OpenMetrics 1.0** 含 `maint_log_*` 与 `maint_openbus_*` 计数、`/v1/otlp/{metrics,logs}` **OTLP/HTTP JSON**、`/v1/telemetry/{discovery,health,snapshot,series,openmetrics,otlp-metrics,schema,openapi.json,asyncapi,stream}` 支持 2s 单飞合并缓存、`?domain=` 域过滤、SSE `?types=` 过滤与 `?includeSnapshot=true` 握手事件 + `Last-Event-ID` / `?lastEventId=` 全量追赶 + 序列断裂 `overrun` 告警 + 每启动轮换 Bearer Token 存 `state/telemetry-push-token` + 回环 `Origin` 与 `Host` DNS 重绑定 `403` 防护，新增分块 NDJSON 与游标分页 `/v1/streams/{logs,audit-history}`，并暴露 `/v1/config/domains`、`/v1/runtime/{daemons,capabilities}`、`/v1/extensions/topology`、`/v1/network/compiled`、`/v1/logs/health` 与含 `configGenerations` 关联的 `/v1/reports/{audit-latest,memcache,gc-trend,audit-history,logs}`）、可选当前用户 SDDL ACL 命名管道 `\\.\pipe\MaintTelemetryV1`、CloudEvents Webhook 与 OTLP/HTTP JSON Collector 主动推送；日志遵循 `LoggingPolicy` v4（`minLevel`/`componentLevels`、`stormDedupSecs` 突刺折叠、锁外 `.pending -> .gz` 压缩、`traceId`/`parentOpId`/`sigId`/`hintCmd` 与可选 Win32 Event Log）；`maint capabilities`、`maint schema` 的 `openBus` 字段与 `maint://telemetry/endpoints` 对等披露端点元信息（严禁泄露原始 Bearer Token），所有 UI 与图表渲染完全由外部上层消费端承担。
 - **Prompts**：`maint_routine_checkup`、`maint_disk_triage`（含强类型参数校验与只读模式感知）。
 
 ---

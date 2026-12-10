@@ -47,7 +47,7 @@ Maint/
     ├── agent-guide.{md,zh-CN.md}              # Agent 安全操作手册（T0 只读 -> T1/T3 可逆流）
     ├── agent-telemetry-contract.{md,zh-CN.md} # 退出码、CLI/MCP 2.0 契约与 22 条 CON-* 规则
     ├── config-driven-architecture.{md,zh-CN.md} # 中立默认、*.local.json、网络栈与泛型池
-    ├── evolution-and-architecture.{md,zh-CN.md} # 架构演进编年史（v0.1.0 -> v1.1.0）
+    ├── evolution-and-architecture.{md,zh-CN.md} # 架构演进编年史（v0.1.0 -> v1.4.0+）
     ├── win32-kernel-internals.{md,zh-CN.md}   # Dual-IL、NT/MFT/USN、WOF、VHDX、icu.dll 与 SIMD
     ├── compat-policy.{md,zh-CN.md}            # v1.2.0-strict-governance 14 维兼容与架构隔离门禁
     ├── benchmarking.{md,zh-CN.md}             # 三层防退化基准门禁与 SLA 基线
