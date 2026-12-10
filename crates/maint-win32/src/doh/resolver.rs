@@ -229,9 +229,21 @@ pub fn set_doh_resolver_with(
         let _ = write_atomic_utf8(&applied_file, &format!("{js}\n"));
     }
 
-    let prev_rot = maint_core::cached_doh_config(config_file)
-        .ok()
-        .map(|s| s.rotation.clone());
+    let prev_rot = if config_file
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| {
+            n.eq_ignore_ascii_case(maint_core::config::catalog::FILE_NETWORK_JSON)
+                || n.eq_ignore_ascii_case(maint_core::config::catalog::FILE_NETWORK_LOCAL_JSON)
+        }) {
+        maint_core::config::NetworkConfig::load(config_file)
+            .ok()
+            .map(|nc| nc.doh.rotation)
+    } else {
+        maint_core::cached_doh_config(config_file)
+            .ok()
+            .map(|s| s.rotation.clone())
+    };
     let new_cfg = DnsDohConfig {
         schema: 1,
         server: opts.server.clone(),
@@ -242,7 +254,20 @@ pub fn set_doh_resolver_with(
         ipv6_template: opts.ipv6_template.clone(),
         rotation: prev_rot.unwrap_or_default(),
     };
-    if let Ok(js) = serde_json::to_string_pretty(&new_cfg) {
+    let is_unified_network = config_file
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| {
+            n.eq_ignore_ascii_case(maint_core::config::catalog::FILE_NETWORK_JSON)
+                || n.eq_ignore_ascii_case(maint_core::config::catalog::FILE_NETWORK_LOCAL_JSON)
+        });
+    if is_unified_network {
+        let base_net_p = config_file.with_file_name(maint_core::config::catalog::FILE_NETWORK_JSON);
+        if let Ok(doh_val) = serde_json::to_value(&new_cfg) {
+            let _ =
+                maint_core::update_config_local_overlay(&base_net_p, &[("/doh", doh_val)], false);
+        }
+    } else if let Ok(js) = serde_json::to_string_pretty(&new_cfg) {
         if let Some(parent) = config_file.parent() {
             let _ = fs::create_dir_all(parent);
         }

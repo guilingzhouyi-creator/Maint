@@ -211,9 +211,13 @@ impl WorkspaceNormCfg {
                 extra_roots.push(s);
             }
         }
-        let setup = policy.resolved_proxy_setup_dir();
-        if setup.exists() || !policy.network_ssot_path.trim().is_empty() {
-            extra_roots.push(setup.display().to_string());
+        if let Ok(plane) = maint_core::global_config_plane_pool().snapshot_for(main_dir) {
+            if plane.network.profile.enabled || plane.network.is_ports_configured() {
+                let setup = plane.network.resolved_proxy_setup_dir_in(main_dir);
+                if setup.exists() {
+                    extra_roots.push(setup.display().to_string());
+                }
+            }
         }
         let mut aliases: Vec<WorkspaceAliasCfg> = policy
             .workspace_aliases

@@ -1,4 +1,4 @@
-use maint_core::config::{expand_env_vars, Policy};
+use maint_core::config::expand_env_vars;
 use maint_core::discovery::resolve_maint_home;
 use maint_win32::os_env::is_current_process_admin;
 #[cfg(feature = "testing")]
@@ -87,8 +87,11 @@ pub(crate) struct SelfTestResult {
     pub supervisor_mutex_held: bool,
 }
 
-pub(crate) fn resolve_proxy_root(cli_root: Option<PathBuf>, policy: &Policy) -> PathBuf {
-    cli_root.unwrap_or_else(|| PathBuf::from(expand_env_vars(&policy.network_profile.proxy_root)))
+pub(crate) fn resolve_proxy_root(
+    cli_root: Option<PathBuf>,
+    network: &maint_core::config::NetworkConfig,
+) -> PathBuf {
+    cli_root.unwrap_or_else(|| PathBuf::from(expand_env_vars(&network.profile.proxy_root)))
 }
 
 pub(crate) fn resolve_main_dir(cli_main: Option<PathBuf>) -> PathBuf {

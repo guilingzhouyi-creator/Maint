@@ -736,19 +736,18 @@ pub fn apply_plan_file(
     }
     apply_res?;
     #[cfg(feature = "telemetry-digest")]
-    if !effective_dry_run
-        && !step_results.is_empty()
-        && policy.telemetry_digest.enabled
-        && policy.telemetry_digest.push.enabled
-    {
-        let _ = crate::telemetry_digest::emit_lifecycle_cloud_event(
-            out_dir,
-            Path::new(&plan.maint_home),
-            "dev.maint.telemetry.gc.completed.v1",
-            &plan.plan_id,
-            vec![format!("planStepsApplied={}", step_results.len())],
-            &policy.telemetry_digest,
-        );
+    if !effective_dry_run && !step_results.is_empty() {
+        let obs_cfg = maint_core::cached_logging_policy(Path::new(&plan.maint_home));
+        if obs_cfg.telemetry_digest.enabled && obs_cfg.telemetry_digest.push.enabled {
+            let _ = crate::telemetry_digest::emit_lifecycle_cloud_event(
+                out_dir,
+                Path::new(&plan.maint_home),
+                "dev.maint.telemetry.gc.completed.v1",
+                &plan.plan_id,
+                vec![format!("planStepsApplied={}", step_results.len())],
+                &obs_cfg.telemetry_digest,
+            );
+        }
     }
 
     Ok(json!({

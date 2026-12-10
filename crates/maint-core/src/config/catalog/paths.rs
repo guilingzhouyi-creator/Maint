@@ -65,6 +65,21 @@ impl<'a> HomePaths<'a> {
     }
 
     #[must_use]
+    pub fn network(self) -> PathBuf {
+        self.config_dir().join(FILE_NETWORK_JSON)
+    }
+
+    #[must_use]
+    pub fn network_local(self) -> PathBuf {
+        self.config_dir().join(FILE_NETWORK_LOCAL_JSON)
+    }
+
+    #[must_use]
+    pub fn catalog_overrides_local(self) -> PathBuf {
+        self.config_dir().join(FILE_CATALOG_OVERRIDES_LOCAL_JSON)
+    }
+
+    #[must_use]
     pub fn logging_policy(self) -> PathBuf {
         self.config_dir().join(FILE_LOGGING_POLICY_JSON)
     }
@@ -264,6 +279,17 @@ impl<'a> OutPaths<'a> {
     pub fn companion_pause_file(self, id: &str) -> PathBuf {
         self.state_dir()
             .join(format!("companion-pause-{}.json", sanitize_log_stem(id)))
+    }
+
+    #[must_use]
+    pub fn circuit_reset_file(self, id: &str) -> PathBuf {
+        self.state_dir()
+            .join(format!("circuit-reset-{}.flag", sanitize_log_stem(id)))
+    }
+
+    #[must_use]
+    pub fn network_lkg_ring_dir(self) -> PathBuf {
+        self.state_dir().join("network-lkg-ring")
     }
 
     #[must_use]

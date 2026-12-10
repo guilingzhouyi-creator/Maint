@@ -10,13 +10,13 @@ struct NetConfigArgs {
     dry_run: Option<bool>,
     approve: Option<bool>,
     preset: Option<String>,
-    network_ssot_path: Option<String>,
     network_profile: Option<Value>,
     process_families: Option<Value>,
     ports_config: Option<Value>,
     dns_doh_config: Option<Value>,
     network_stack: Option<Value>,
     stack_id: Option<String>,
+    generation: Option<u64>,
     user_scope: Option<bool>,
 }
 
@@ -28,9 +28,16 @@ pub(crate) fn handle_maint_net_config(
 ) -> std::result::Result<Value, DispatchErr> {
     let parsed: NetConfigArgs = parse_typed_args(args)?;
     let action = parsed.action.as_deref().unwrap_or("get");
-    let current_policy = maint_core::global_policy_pool()
+    let cfg_snap = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)
+        .ok();
+    let current_policy = cfg_snap
+        .as_ref()
         .map(|s| (*s.policy).clone())
+        .unwrap_or_default();
+    let current_network = cfg_snap
+        .as_ref()
+        .map(|s| (*s.network).clone())
         .unwrap_or_default();
 
     match action {
@@ -69,36 +76,24 @@ pub(crate) fn handle_maint_net_config(
         ),
         "get" => {
             let cap = probe_capabilities(Some(main_dir), Some(out_dir));
-            let sdir = current_policy.resolved_proxy_setup_dir_in(main_dir);
-            let ports_p = current_policy.resolved_ports_config_path_in(main_dir);
-            let doh_p = current_policy.resolved_doh_config_path_in(main_dir);
-            let ports = if ports_p.is_file() {
-                maint_core::cached_ports_config(&ports_p)
-                    .ok()
-                    .map(|a| (*a).clone())
-            } else {
-                None
-            };
-            let doh = if doh_p.is_file() {
-                maint_core::cached_doh_config(&doh_p)
-                    .ok()
-                    .map(|a| (*a).clone())
-            } else {
-                None
-            };
+            let sdir = current_network.resolved_proxy_setup_dir_in(main_dir);
+            let net_path = maint_core::HomePaths::new(main_dir).network();
             let normalized_port_map = maint_analytics::discovery::build_live_normalized_port_map(
-                ports.as_ref(),
+                current_network
+                    .is_ports_configured()
+                    .then_some(&current_network.ports),
                 None,
                 None,
             )
             .summary();
             Ok(json!({
                 "ok": true,
-                "networkSsotPath": current_policy.network_ssot_path,
+                "networkConfigPath": net_path.display().to_string(),
                 "setupDir": sdir.display().to_string(),
-                "networkProfile": current_policy.network_profile,
-                "portsConfig": ports,
-                "dnsDohConfig": doh,
+                "networkProfile": current_network.profile,
+                "portsConfig": current_network.ports,
+                "dnsDohConfig": current_network.doh,
+                "networkStacks": current_network.stacks,
                 "normalizedPortMap": normalized_port_map,
                 "networkDisclosure": cap.network_disclosure,
                 "poolStats": maint_core::all_core_pool_stats(),
@@ -108,14 +103,68 @@ pub(crate) fn handle_maint_net_config(
             action,
             &parsed,
             &current_policy,
+            &current_network,
             main_dir,
             out_dir,
             default_dry_run,
         ),
         "get_stacks" => {
             let rep =
-                crate::ops_net_stacks::run_net_stacks_status(main_dir, out_dir, &current_policy)
+                crate::ops_net_stacks::run_net_stacks_status(main_dir, out_dir, &current_network)
                     .map_err(|e| DispatchErr::Protocol(-32000, e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| DispatchErr::Protocol(-32000, e.to_string()))
+        }
+        "compile_diagnostics" => {
+            let rep =
+                crate::ops_net_stacks::run_net_stacks_status(main_dir, out_dir, &current_network)
+                    .map_err(|e| DispatchErr::Protocol(-32000, e.to_string()))?;
+            let (merged, _, _) =
+                crate::ops_net_stacks::load_merged_network_stacks(main_dir, out_dir);
+            let upstream = crate::ops_net_stacks::resolve_policy_upstream_port(&current_network);
+            let envs =
+                maint_core::network_stacks::resolve_all_companion_network_envs(upstream, &merged);
+            Ok(json!({
+                "ok": rep.ok,
+                "action": "compile_diagnostics",
+                "inSync": rep.in_sync,
+                "activeSha256": rep.active_sha256,
+                "compiledSha256": rep.compiled_sha256,
+                "conflicts": rep.conflicts,
+                "provenance": rep.provenance,
+                "mergeWarnings": rep.merge_warnings,
+                "resolvedEnvs": envs,
+            }))
+        }
+        "lkg_history" => {
+            let ring_dir = maint_core::OutPaths::new(out_dir).network_lkg_ring_dir();
+            let entries = maint_core::network_stacks::LkgCompileRing::list_entries(&ring_dir);
+            Ok(json!({
+                "ok": true,
+                "action": "lkg_history",
+                "ringDir": ring_dir.display().to_string(),
+                "count": entries.len(),
+                "entries": entries,
+            }))
+        }
+        "diff_stacks" => {
+            let rep =
+                crate::ops_net_stacks::run_net_stacks_diff(main_dir, out_dir, &current_network)
+                    .map_err(|e| DispatchErr::Protocol(-32000, e.to_string()))?;
+            serde_json::to_value(rep).map_err(|e| DispatchErr::Protocol(-32000, e.to_string()))
+        }
+        "rollback_lkg_gen" => {
+            let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
+            let approve = parsed.approve.unwrap_or(false);
+            let rep = crate::ops_net_stacks::run_net_stacks_rollback_gen(
+                main_dir,
+                out_dir,
+                &current_policy,
+                &current_network,
+                parsed.generation,
+                dry_run,
+                approve,
+            )
+            .map_err(|e| DispatchErr::Protocol(-32000, e.to_string()))?;
             serde_json::to_value(rep).map_err(|e| DispatchErr::Protocol(-32000, e.to_string()))
         }
         "sync_stacks" | "rollback_stacks" => {
@@ -126,6 +175,7 @@ pub(crate) fn handle_maint_net_config(
                 main_dir,
                 out_dir,
                 &current_policy,
+                &current_network,
                 dry_run,
                 approve,
                 rollback,
@@ -148,6 +198,7 @@ pub(crate) fn handle_maint_net_config(
                 main_dir,
                 out_dir,
                 &current_policy,
+                &current_network,
                 spec,
                 parsed.user_scope.unwrap_or(false),
                 dry_run || !approve,
@@ -169,6 +220,7 @@ pub(crate) fn handle_maint_net_config(
                 main_dir,
                 out_dir,
                 &current_policy,
+                &current_network,
                 sid,
                 parsed.user_scope.unwrap_or(false),
                 dry_run || !approve,
@@ -187,6 +239,7 @@ fn handle_mutate_net_config(
     action: &str,
     parsed: &NetConfigArgs,
     current_policy: &Policy,
+    current_network: &maint_core::config::NetworkConfig,
     main_dir: &Path,
     out_dir: &Path,
     default_dry_run: bool,
@@ -195,12 +248,13 @@ fn handle_mutate_net_config(
     let approve = parsed.approve.unwrap_or(false);
     let mutated = !dry_run && approve;
 
-    let base_policy_p = main_dir.join(maint_core::config::catalog::REL_POLICY_JSON);
-    let local_p = local_overlay_path(&base_policy_p)
-        .unwrap_or_else(|| main_dir.join(maint_core::config::catalog::REL_POLICY_LOCAL_JSON));
-    let mut simulated = current_policy.clone();
-    let mut next_ports_opt: Option<PortsConfig> = None;
-    let mut next_doh_opt: Option<DnsDohConfig> = None;
+    let hp = maint_core::HomePaths::new(main_dir);
+    let net_base_p = hp.network();
+    let net_local_p = hp.network_local();
+    let mut simulated_pol = current_policy.clone();
+    let mut simulated_net = current_network.clone();
+    let mut ports_changed = false;
+    let mut doh_changed = false;
 
     if action == "apply_preset" {
         let preset = parsed
@@ -211,34 +265,26 @@ fn handle_mutate_net_config(
             .to_ascii_lowercase();
         match preset.as_str() {
             "neutral" => {
-                simulated.network_profile = NetworkProfileCfg::default();
-                simulated.network_profile.managed_by_user = Some(false);
+                simulated_net.profile = NetworkProfileCfg::default();
+                simulated_net.profile.managed_by_user = Some(false);
             }
             "auto_proxy" | "auto" => {
-                simulated.network_profile = NetworkProfileCfg::preset_auto_proxy();
-                simulated.network_profile.managed_by_user = Some(true);
+                simulated_net.profile = NetworkProfileCfg::preset_auto_proxy();
+                simulated_net.profile.managed_by_user = Some(true);
             }
             "local_ports" | "local" => {
                 let cap = probe_capabilities(Some(main_dir), Some(out_dir));
-                simulated.network_ssot_path =
-                    maint_core::config::catalog::REL_PORTS_JSON.to_owned();
-                simulated.network_profile = NetworkProfileCfg::preset_local_ports();
-                next_ports_opt = Some(PortsConfig::build_neutral_managed_template(
+                simulated_net.profile = NetworkProfileCfg::preset_local_ports();
+                simulated_net.ports = PortsConfig::build_neutral_managed_template(
                     &cap.network_disclosure.discovered_ports(),
-                ));
+                );
+                ports_changed = true;
             }
             "proxypair_doh" | "proxypair" => {
-                simulated.network_profile = NetworkProfileCfg::preset_proxypair();
-                if simulated.network_ssot_path.trim().is_empty() {
-                    simulated.network_ssot_path =
-                        maint_core::config::catalog::REL_PORTS_JSON.to_owned();
-                }
-                if !simulated
-                    .resolved_proxy_setup_dir_in(main_dir)
-                    .join("ports.json")
-                    .is_file()
-                {
-                    next_ports_opt = Some(PortsConfig::preset_proxypair());
+                simulated_net.profile = NetworkProfileCfg::preset_proxypair();
+                if !simulated_net.is_ports_configured() {
+                    simulated_net.ports = PortsConfig::preset_proxypair();
+                    ports_changed = true;
                 }
             }
             other => {
@@ -248,15 +294,10 @@ fn handle_mutate_net_config(
                 ));
             }
         }
-        // The probe is selected separately from the networking preset.
-        simulated.network_profile.https_probe = current_policy.network_profile.https_probe.clone();
+        simulated_net.profile.https_probe = current_network.profile.https_probe.clone();
     } else {
-        if let Some(ssot) = parsed.network_ssot_path.as_deref() {
-            simulated.network_ssot_path = ssot.trim().to_owned();
-        }
         if let Some(np_val) = parsed.network_profile.as_ref() {
-            let merged_np = if let Ok(mut cur_v) = serde_json::to_value(&simulated.network_profile)
-            {
+            let merged_np = if let Ok(mut cur_v) = serde_json::to_value(&simulated_net.profile) {
                 if let (Some(dst), Some(src)) = (cur_v.as_object_mut(), np_val.as_object()) {
                     for (k, v) in src {
                         dst.insert(k.clone(), v.clone());
@@ -266,50 +307,45 @@ fn handle_mutate_net_config(
             } else {
                 np_val.clone()
             };
-            simulated.network_profile =
-                serde_json::from_value(merged_np).map_err(MaintError::from)?;
-            simulated.network_profile.managed_by_user = Some(true);
+            simulated_net.profile = serde_json::from_value(merged_np).map_err(MaintError::from)?;
+            simulated_net.profile.managed_by_user = Some(true);
         }
         if let Some(pf_val) = parsed.process_families.as_ref() {
-            simulated.process_families =
+            simulated_pol.process_families =
                 serde_json::from_value(pf_val.clone()).map_err(MaintError::from)?;
         }
         if let Some(pc_val) = parsed.ports_config.as_ref() {
-            next_ports_opt =
-                Some(serde_json::from_value(pc_val.clone()).map_err(MaintError::from)?);
+            simulated_net.ports =
+                serde_json::from_value(pc_val.clone()).map_err(MaintError::from)?;
+            ports_changed = true;
         }
         if let Some(dc_val) = parsed.dns_doh_config.as_ref() {
-            next_doh_opt = Some(serde_json::from_value(dc_val.clone()).map_err(MaintError::from)?);
+            simulated_net.doh = serde_json::from_value(dc_val.clone()).map_err(MaintError::from)?;
+            doh_changed = true;
         }
     }
 
-    simulated.validate()?;
-    let sdir = if simulated.network_ssot_path.trim().is_empty()
-        && simulated.network_profile.proxy_root.trim().is_empty()
-    {
-        main_dir.join("config")
-    } else {
-        simulated.resolved_proxy_setup_dir_in(main_dir)
-    };
-    let ports_path = simulated.resolved_ports_config_path_in(main_dir);
-    let doh_path = simulated.resolved_doh_config_path_in(main_dir);
+    simulated_net.validate()?;
+    simulated_pol.validate()?;
+    let sdir = simulated_net.resolved_proxy_setup_dir_in(main_dir);
 
     if mutated {
         persist_network_mutation(
             action,
             parsed,
-            &simulated,
+            &simulated_pol,
+            &simulated_net,
             main_dir,
-            &ports_path,
-            &doh_path,
-            next_ports_opt.as_ref(),
-            next_doh_opt.as_ref(),
+            &net_base_p,
+            ports_changed,
+            doh_changed,
         )?;
+        let _ = maint_core::config_plane::global_config_plane_pool().force_reload(main_dir);
     }
 
     let (proxy_cleanup_val, port_proxy_cleanup_val, tz_baseline_restored) =
-        if mutated && !simulated.network_profile.enabled {
-            cleanup_disabled_network_artifacts(main_dir, &simulated, out_dir, &sdir)
+        if mutated && !simulated_net.profile.enabled {
+            cleanup_disabled_network_artifacts(&simulated_net, out_dir, &sdir)
         } else {
             (Value::Null, Value::Null, false)
         };
@@ -324,12 +360,10 @@ fn handle_mutate_net_config(
         "action": action,
         "dryRun": !mutated,
         "persisted": mutated,
-        "policyLocalPath": local_p.display().to_string(),
-        "portsJsonPath": ports_path.display().to_string(),
-        "networkSsotPath": simulated.network_ssot_path,
-        "networkProfile": simulated.network_profile,
-        "portsConfigWritten": mutated && next_ports_opt.is_some(),
-        "dohConfigWritten": mutated && next_doh_opt.is_some(),
+        "networkLocalPath": net_local_p.display().to_string(),
+        "networkProfile": simulated_net.profile,
+        "portsConfigWritten": mutated && ports_changed,
+        "dohConfigWritten": mutated && doh_changed,
         "proxyCleanup": proxy_cleanup_val,
         "portProxyCleanup": port_proxy_cleanup_val,
         "tzBaselineRestored": tz_baseline_restored,
@@ -341,19 +375,16 @@ fn handle_mutate_net_config(
 fn persist_network_mutation(
     action: &str,
     parsed: &NetConfigArgs,
-    simulated: &Policy,
+    simulated_pol: &Policy,
+    simulated_net: &maint_core::config::NetworkConfig,
     main_dir: &Path,
-    ports_path: &Path,
-    doh_path: &Path,
-    next_ports_opt: Option<&PortsConfig>,
-    next_doh_opt: Option<&DnsDohConfig>,
+    net_base_p: &Path,
+    ports_changed: bool,
+    doh_changed: bool,
 ) -> std::result::Result<(), DispatchErr> {
-    let mut patches = vec![(
-        "network_ssot_path".to_owned(),
-        json!(simulated.network_ssot_path),
-    )];
+    let mut net_patches: Vec<(String, Value)> = Vec::new();
     if let Value::Object(mut fields) =
-        serde_json::to_value(&simulated.network_profile).map_err(MaintError::from)?
+        serde_json::to_value(&simulated_net.profile).map_err(MaintError::from)?
     {
         if action == "apply_preset"
             || parsed
@@ -364,54 +395,44 @@ fn persist_network_mutation(
         {
             fields.remove("https_probe");
         }
-        patches.extend(
+        net_patches.extend(
             fields
                 .into_iter()
-                .map(|(key, value)| (format!("/network_profile/{key}"), value)),
+                .map(|(key, value)| (format!("/profile/{key}"), value)),
         );
     }
-    if !simulated.process_families.is_empty() || parsed.process_families.is_some() {
-        patches.push((
-            "process_families".to_owned(),
-            serde_json::to_value(&simulated.process_families).map_err(MaintError::from)?,
+    if ports_changed {
+        net_patches.push((
+            "/ports".to_owned(),
+            serde_json::to_value(&simulated_net.ports).map_err(MaintError::from)?,
         ));
     }
-    let patches: Vec<_> = patches
-        .iter()
-        .map(|(key, value)| (key.as_str(), value.clone()))
-        .collect();
-    let _ = maint_core::pool::update_policy_local_overlay(main_dir, &patches)?;
-
-    if let Some(pc) = next_ports_opt {
-        if let Some(p_parent) = ports_path.parent() {
-            std::fs::create_dir_all(p_parent).map_err(|e| MaintError::IoPath {
-                path: p_parent.to_path_buf(),
-                source: e,
-            })?;
-        }
-        let mut p_txt = serde_json::to_string_pretty(pc).map_err(MaintError::from)?;
-        p_txt.push('\n');
-        write_atomic_utf8(ports_path, &p_txt)?;
-        maint_core::global_ports_cache().invalidate(ports_path);
+    if doh_changed {
+        net_patches.push((
+            "/doh".to_owned(),
+            serde_json::to_value(&simulated_net.doh).map_err(MaintError::from)?,
+        ));
     }
-    if let Some(dc) = next_doh_opt {
-        if let Some(d_parent) = doh_path.parent() {
-            std::fs::create_dir_all(d_parent).map_err(|e| MaintError::IoPath {
-                path: d_parent.to_path_buf(),
-                source: e,
-            })?;
-        }
-        let mut d_txt = serde_json::to_string_pretty(dc).map_err(MaintError::from)?;
-        d_txt.push('\n');
-        write_atomic_utf8(doh_path, &d_txt)?;
-        maint_core::global_doh_cache().invalidate(doh_path);
+    let refs: Vec<(&str, Value)> = net_patches
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.clone()))
+        .collect();
+    if !refs.is_empty() {
+        let _ = maint_core::pool::update_config_local_overlay(net_base_p, &refs, true)?;
+    }
+    if parsed.process_families.is_some() {
+        let pf_val =
+            serde_json::to_value(&simulated_pol.process_families).map_err(MaintError::from)?;
+        let _ = maint_core::pool::update_policy_local_overlay(
+            main_dir,
+            &[("process_families", pf_val)],
+        )?;
     }
     Ok(())
 }
 
 fn cleanup_disabled_network_artifacts(
-    main_dir: &Path,
-    simulated: &Policy,
+    simulated: &maint_core::config::NetworkConfig,
     out_dir: &Path,
     sdir: &Path,
 ) -> (Value, Value, bool) {
@@ -420,19 +441,19 @@ fn cleanup_disabled_network_artifacts(
     let tz_baseline_restored = maint_win32::restore_env_tz_from_baseline(
         &out_dir.join(maint_core::config::catalog::REL_ENV_TZ_BASELINE),
         Some(&out_dir.join(maint_core::config::catalog::REL_TZ_SYNC_REQUEST)),
-        Some(simulated.network_profile.resolved_sys_tz_sync_event()),
+        Some(simulated.profile.resolved_sys_tz_sync_event()),
     )
     .unwrap_or(false);
     let cascade_state_p = out_dir.join(maint_core::config::catalog::REL_CASCADE_PROXY_STATE);
     let marker_active =
         maint_win32::read_cascade_proxy_state(&cascade_state_p).is_some_and(|st| st.cascade_owned);
-    let wsl_script = simulated.network_profile.resolved_wsl_proxy_script();
+    let wsl_script = simulated.profile.resolved_wsl_proxy_script();
     let hygiene = maint_win32::probe_proxy_hygiene(false, wsl_script, marker_active, None);
     if marker_active || hygiene.orphan_cascade_detected {
         let cleaned = maint_win32::cleanup_cascade_proxy_artifacts(
             None,
             wsl_script,
-            simulated.network_profile.http_client.resolved_no_proxy(),
+            simulated.profile.http_client.resolved_no_proxy(),
             true,
             false,
         );
@@ -450,16 +471,20 @@ fn cleanup_disabled_network_artifacts(
             proxy_cleanup_val = v;
         }
     }
-    if let Some(wsl_port) = maint_win32::resolve_wsl_portproxy_listen_port(
-        &simulated.resolved_ports_config_path_in(main_dir),
-    )
-    .or_else(|| maint_win32::resolve_wsl_portproxy_listen_port(sdir))
+    if let Some(wsl_port) = simulated
+        .ports
+        .bridges
+        .wsl_port_proxy
+        .as_ref()
+        .map(|w| w.port)
+        .filter(|&p| p > 0)
+        .or_else(|| maint_win32::resolve_wsl_portproxy_listen_port(sdir))
     {
         let admin = maint_win32::os_env::is_current_process_admin();
         if admin {
             let (ok, changed) = maint_win32::remove_wsl_portproxy_with(
                 wsl_port,
-                &simulated.network_profile.supervisor_policy,
+                &simulated.profile.supervisor_policy,
             );
             port_proxy_cleanup_val = json!({
                 "port": wsl_port,

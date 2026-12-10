@@ -32,7 +32,7 @@ pub(crate) fn handle_maint_zones(
     let hp = maint_core::HomePaths::new(main_dir);
     let pol_path = hp.policy();
     let local_path = local_overlay_path(&pol_path).unwrap_or_else(|| hp.policy_local());
-    let current_pol = maint_core::pool::global_policy_pool()
+    let current_pol = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)?
         .policy;
 

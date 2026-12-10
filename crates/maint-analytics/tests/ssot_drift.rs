@@ -142,12 +142,7 @@ fn ssot_action_tier_thresholds_logging_and_catalog_constants_stay_aligned() {
     );
 
     let lp = LoggingPolicy::default();
-    assert_eq!(
-        maint_core::Policy::default()
-            .runtime_monitoring
-            .resolved_trend_max_rows(),
-        DEFAULT_TREND_MAX_ROWS
-    );
+    assert_eq!(lp.resolved_trend_max_rows(), DEFAULT_TREND_MAX_ROWS);
     assert_eq!(
         lp.resolved_uncompressed_log_warn_days(),
         catalog::DEFAULT_UNCOMPRESSED_LOG_WARN_DAYS

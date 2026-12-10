@@ -648,19 +648,22 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
         data: None,
     });
     #[cfg(feature = "telemetry-digest")]
-    if policy.telemetry_digest.enabled && policy.telemetry_digest.push.enabled {
-        let _ = crate::telemetry_digest::emit_lifecycle_cloud_event(
-            out_dir,
-            opts.main_dir,
-            "dev.maint.telemetry.audit.completed.v1",
-            opts.scope.as_str(),
-            vec![
-                format!("verdict={verdict}"),
-                format!("constraints={pass_cnt}/{tot_cnt}"),
-                format!("cFree={c_free:.1}GB"),
-            ],
-            &policy.telemetry_digest,
-        );
+    {
+        let obs_cfg = maint_core::cached_logging_policy(opts.main_dir);
+        if obs_cfg.telemetry_digest.enabled && obs_cfg.telemetry_digest.push.enabled {
+            let _ = crate::telemetry_digest::emit_lifecycle_cloud_event(
+                out_dir,
+                opts.main_dir,
+                "dev.maint.telemetry.audit.completed.v1",
+                opts.scope.as_str(),
+                vec![
+                    format!("verdict={verdict}"),
+                    format!("constraints={pass_cnt}/{tot_cnt}"),
+                    format!("cFree={c_free:.1}GB"),
+                ],
+                &obs_cfg.telemetry_digest,
+            );
+        }
     }
 
     Ok(AuditRunResult {

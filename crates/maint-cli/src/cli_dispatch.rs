@@ -71,17 +71,19 @@ fn cmd_init(
     let init_rep = init_maint_home_with_network(main_dir, &registry, force, resolved_net_mode)?;
     if with_statistics || without_statistics {
         let enable_stats = with_statistics && !without_statistics;
-        let _ = maint_core::pool::update_policy_local_overlay(
-            main_dir,
+        let lp_base = maint_core::HomePaths::new(main_dir).logging_policy();
+        let _ = maint_core::pool::update_config_local_overlay(
+            &lp_base,
             &[(
-                "/telemetry_digest",
+                "/telemetryDigest",
                 json!({
                     "enabled": enable_stats,
                     "scheduled_weekly_digest": enable_stats,
                 }),
             )],
+            true,
         )?;
-        let _ = maint_core::pool::global_policy_pool().force_reload(main_dir);
+        let _ = maint_core::config_plane::global_config_plane_pool().force_reload(main_dir);
     }
     let ext_rep = if discover {
         let rep = maint_analytics::discovery::discover_suggested_extensions(
@@ -92,7 +94,7 @@ fn cmd_init(
         let _ = maint_analytics::discovery::apply_discovered_extensions_to_local_overlay(
             main_dir, &rep, force,
         )?;
-        let _ = maint_core::pool::global_policy_pool().force_reload(main_dir);
+        let _ = maint_core::config_plane::global_config_plane_pool().force_reload(main_dir);
         Some(rep)
     } else {
         None
@@ -365,7 +367,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 include_live,
             } => {
                 let live_val = if include_live {
-                    let pol = maint_core::global_policy_pool()
+                    let pol = maint_core::config_plane::global_config_plane_pool()
                         .snapshot_for(main_dir)?
                         .policy;
                     let samp = maint_win32::memory_pdh::PdhSampler::open_system_monitor(false).ok();
@@ -554,7 +556,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             restore_archive,
             sources,
         } => {
-            let policy = maint_core::global_policy_pool()
+            let policy = maint_core::config_plane::global_config_plane_pool()
                 .snapshot_for(main_dir)?
                 .policy;
             let eff_mode = if restore_archive.is_some() {
@@ -648,7 +650,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             Ok(0)
         }
         Cmd::Context { force_refresh } => {
-            let policy = maint_core::global_policy_pool()
+            let policy = maint_core::config_plane::global_config_plane_pool()
                 .snapshot_for(main_dir)?
                 .policy;
             let built =
@@ -712,11 +714,14 @@ fn run_digest_cli(
         format_digest_agent_summary, render_openmetrics_1_0, DigestWindowQuery,
     };
 
-    let pol = maint_core::global_policy_pool()
+    let snap_opt = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)
-        .map(|s| s.policy)
+        .ok();
+    let td_cfg = snap_opt
+        .as_ref()
+        .map(|s| s.observability.telemetry_digest.clone())
         .unwrap_or_default();
-    if !pol.telemetry_digest.enabled {
+    if !td_cfg.enabled {
         if !g_quiet {
             match export_spec.trim().to_ascii_lowercase().as_str() {
                 "openmetrics" | "prom" | "prometheus" => {
@@ -756,7 +761,7 @@ fn run_digest_cli(
             main_dir,
             "dev.maint.telemetry.digest.ready.v1",
             &built.digest,
-            &pol.telemetry_digest,
+            &td_cfg,
         )?)
     } else {
         None

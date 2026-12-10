@@ -96,7 +96,7 @@ pub(crate) fn run_manual_log(
     note: &str,
     approve: bool,
 ) -> anyhow::Result<Value> {
-    let pol = maint_core::global_policy_pool()
+    let pol = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)?
         .policy;
     let man_path = PathBuf::from(expand_env_vars(&pol.manual_path));
@@ -142,7 +142,7 @@ pub(crate) fn run_manual_snapshot(
     out_dir: &Path,
     approve: bool,
 ) -> anyhow::Result<Value> {
-    let pol = maint_core::global_policy_pool()
+    let pol = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)?
         .policy;
     let man_path = PathBuf::from(expand_env_vars(&pol.manual_path));
@@ -206,7 +206,7 @@ pub(crate) fn run_manual_archive(
     keep_latest: usize,
     approve: bool,
 ) -> anyhow::Result<Value> {
-    let pol = maint_core::global_policy_pool()
+    let pol = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)?
         .policy;
     let man_path = PathBuf::from(expand_env_vars(&pol.manual_path));

@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod catalog_overrides;
 pub mod governance_cfg;
 pub mod logging_cfg;
 pub mod network_cfg;
@@ -10,6 +11,10 @@ pub mod telemetry_cfg;
 pub use catalog::{
     HomePaths, OutPaths, ProxySetupPaths, RepoPaths, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
 };
+pub use catalog_overrides::{
+    AgentCatalogOverrideCfg, CatalogOverridesDoc, ElevationRegistryOverrideCfg,
+    GovernanceMatrixOverrideCfg, CATALOG_OVERRIDES_SCHEMA,
+};
 
 use crate::error::Result;
 use serde_json::Value;
@@ -20,14 +25,16 @@ pub use governance_cfg::{
     GovernanceConstraintSpec, GovernanceMatrix,
 };
 pub use logging_cfg::{
-    ComponentRotationCfg, DistillCfg, LifecycleCfg, LoggingPolicy, ThirdPartyLogCfg, WinEventLogCfg,
+    ComponentRotationCfg, DistillCfg, LifecycleCfg, LoggingPolicy, ObservabilityConfig,
+    ThirdPartyLogCfg, WinEventLogCfg,
 };
 pub use network_cfg::{
     classify_observed_listener, detect_proxy_stack_for_process, BandInfo, BandPlanEntry,
     ClientBindingFormat, ClientPortBinding, DetectedProxyEndpoint, DnsDohConfig, DnsHealthState,
-    DohEndpointSet, DohRotationCfg, EphemeralPolicies, ExternalDynamicSvc, NormalizedPortEntry,
-    NormalizedPortMap, NormalizedPortSummary, PortAppCategory, PortClassification, PortRole,
-    PortsBridges, PortsConfig, ProxyTransportKind, RegisteredService, RetiredPort, WslPortProxyCfg,
+    DohEndpointSet, DohRotationCfg, EphemeralPolicies, ExternalDynamicSvc, NetworkConfig,
+    NormalizedPortEntry, NormalizedPortMap, NormalizedPortSummary, PortAppCategory,
+    PortClassification, PortRole, PortsBridges, PortsConfig, ProxyTransportKind, RegisteredService,
+    RetiredPort, WslPortProxyCfg,
 };
 pub use policy::{
     parse_https_probe_target, AgentAdapterSpec, AgentStorageGovCfg, AppLogRetentionCfg, AutoGcCfg,
@@ -36,10 +43,10 @@ pub use policy::{
     DeployPipelineCfg, DohDefaultsCfg, DohGuardPolicyCfg, HardwareGuardCfg, HotReloadCfg,
     HttpClientPolicyCfg, HttpsProbeCfg, HttpsProbeTarget, InferenceGovCfg, LedgerCategoryRuleSpec,
     LocaleTriplet, McpProfileCfg, MemoryBridgeCfg, MonitoredPluginSpec, NetworkLogRotationCfg,
-    NetworkProfileCfg, OrphanPruneRuleSpec, Policy, RuntimeMonCfg, RuntimePoolsCfg, ScanZoneCfg,
-    ScheduledTaskTemplateSpec, SupervisorPolicyCfg, SystemTuningCfg, TaskHealthPolicyCfg,
-    TasksCatalogCfg, ThresholdsCfg, WorkspaceAliasCfg, WslCleanCfg, WslGovCfg, DEFAULT_A1_DAYS,
-    DEFAULT_A6_MIN_REPORT_MB, DEFAULT_AGENT_HEALTHY_ALL_DISK_GB,
+    NetworkProfileCfg, OrphanPruneRuleSpec, Policy, ProcessIsolationCfg, RuntimeMonCfg,
+    RuntimePoolsCfg, ScanZoneCfg, ScheduledTaskTemplateSpec, SupervisorPolicyCfg, SystemTuningCfg,
+    TaskHealthPolicyCfg, TasksCatalogCfg, ThresholdsCfg, WorkspaceAliasCfg, WslCleanCfg, WslGovCfg,
+    DEFAULT_A1_DAYS, DEFAULT_A6_MIN_REPORT_MB, DEFAULT_AGENT_HEALTHY_ALL_DISK_GB,
     DEFAULT_AGENT_HEALTHY_RECLAIMABLE_SAFE_MB, DEFAULT_AGENT_HEALTHY_UNCOMPRESSED_COLD_MB,
     DEFAULT_CARGO_BUCKET_MIN_REPORT_MB, DEFAULT_CARGO_CAP_GREEN_MB, DEFAULT_CARGO_CAP_RED_MB,
     DEFAULT_CARGO_CAP_YELLOW_MB, DEFAULT_CARGO_INCREMENTAL_KEEP_SESSIONS,

@@ -6,6 +6,19 @@
 
 ## [Unreleased]
 
+### 新增能力（Added）
+- **4+1 统一配置收口与 8 域控制平面（`maint-core`、`maint-cli`、`maintd-user`、`maintd-sys`）**：
+  - 将历史 9 文件管理员配置收口为 4 个管理员核心文件（`policy(.local).json`、`network(.local).json`、`logging-policy(.local).json`、`catalog-overrides.local.json`）加用户态 `third-party-extensions.json`，新增 `ConfigPlanePool`、`CatalogOverridesDoc` 与无损升级命令 `maint config migrate`。
+  - 在 `maint config`、MCP `maint_config`、Open Bus `/v1/config/domains` 及 `maint://config/domains` 上打通 `--domain` / `domains` 逻辑域路由与 `doctor` 自动 UAC 兜底修补。
+- **第三方通用生命周期编排引擎与跨域依赖 DAG（`maint-core::lifecycle`、`maintd-user`、`maintd-sys`）**：
+  - 新增 OS 无关 `CircuitBreaker` + `BackoffSchedule`、带环路与同 ID 跨类型（`companion:` / `task:` / `net:`）隔离校验的 `DependencyDag`、三阶段 `ProbeSpec` / `ProbeRunner`（`Startup` / `Readiness` / `Liveness`），以及基于 `(spec_generation, observed_generation)` 代际收敛的水平触发 `ManagedSlotState` + `ManagedResourceSpec`。
+  - 将 `maintd-user` 伴生/任务循环与 `maintd-sys` `ProxyBridge` 退避全面收敛至统一熔断状态机与代际追踪，且通过 `ProcessIsolationCfg.kill_on_daemon_exit = false` 确保热部署期间 `qq-agent-stack` 不断流。
+- **Win32 Job Object 进程隔离与事件驱动 `NativeDirWatcher`（`maint-win32`）**：
+  - 新增 `Win32JobGuard`（Job Object + IOCP 账务与 `execution_timeout_sec` 超时整树清理）、有界线程池 `CompanionWorkerPool`、`exec_companion_command_isolated`（`CompanionExecOpts`）、`Win32ProbeRunner` 以及基于重叠 I/O `ReadDirectoryChangesW` + `CancelIoEx` 的 `NativeDirWatcher`，取代空转 3 秒全量目录遍历。
+- **声明式网络栈 2.0、阴影冲突诊断与有界 LKG 环（`maint-core::network_stacks`、`maint-cli`、MCP、Open Bus）**：
+  - 引入 `CidrRadixSet`、`DomainSuffixTrie`、`PortRangeSet` 与规则阴影冲突分析（`analyze_compiled_rule_shadows`），新增 `NetworkEnvCaseMode`（`DualCase` / `UppercaseOnly` / `Preserve`）、伴生环境变量预解析缓存、规则级 `diff_pb_profiles` 与 SHA-256 自校检 `LkgCompileRing`（`state\network-lkg-ring\`，支持已同步态无损初始化第 1 代基线）。
+  - 新增 CLI `maint companion topology`、`maint companion circuit-reset`、`maint net-stacks diff`、`maint net-stacks rollback --gen <N>`，MCP `maint_extensions`（`topology` / `circuit_reset`）、`maint_net_config`（`compile_diagnostics` / `lkg_history` / `diff_stacks` / `rollback_lkg_gen`）、资源 `maint://extensions/topology`，以及无头 Open Bus 端点 `/v1/extensions/topology` 与 `/v1/network/compiled`。
+
 ## [1.3.0] - 2026-12-10
 
 ### 新增能力（Added）

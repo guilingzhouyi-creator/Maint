@@ -159,6 +159,11 @@ pub(crate) fn tick_background_workers(
                 out_dir: &st.out_dir,
                 tz_log: &st.tz_log,
                 policy: &st.policy,
+                network: &st.network,
+                observability: &st.observability,
+                extension_dag: st.extension_dag.as_ref(),
+                companion_slots: &st.companion_slots,
+                network_stacks: &st.network_stacks,
                 op_id: &st.op_id,
                 dry_run: st.dry_run,
             },
@@ -172,6 +177,10 @@ pub(crate) fn tick_background_workers(
             out_dir: &st.out_dir,
             policy: &st.policy,
             network_stacks: &st.network_stacks,
+            pre_resolved_envs: &st.pre_resolved_envs,
+            extension_dag: st.extension_dag.as_ref(),
+            monitored_task_snaps: &st.monitored_task_snaps,
+            worker_pool: &st.companion_pool,
             upstream_port: st.upstream_port,
             op_id: &st.op_id,
             dry_run: st.dry_run,
@@ -188,16 +197,16 @@ pub(crate) fn tick_probes_and_telemetry(
     port_alive: bool,
     state_changed: &mut bool,
 ) -> u32 {
-    let probe_cfg = &st.policy.network_profile.https_probe;
-    let enabled_probe = (!st.dry_run && st.policy.network_profile.enabled && probe_cfg.enabled)
-        .then_some(probe_cfg);
+    let probe_cfg = &st.network.profile.https_probe;
+    let enabled_probe =
+        (!st.dry_run && st.network.profile.enabled && probe_cfg.enabled).then_some(probe_cfg);
     *state_changed |= st.https_probe.tick(
         enabled_probe,
         cfg_generation,
         power_resumed,
         |transitions, target| {
-            let rotate_bytes = st.policy.network_profile.resolved_user_log_rotate_bytes();
-            let keep_files = st.policy.network_profile.resolved_user_log_keep_files();
+            let rotate_bytes = st.observability.resolved_daemon_log_rotate_bytes();
+            let keep_files = st.observability.resolved_daemon_log_keep_files();
             if let Some(sample) = target.log_sample() {
                 append_user_log_cfg(&st.tz_log, "INFO", &sample, rotate_bytes, keep_files);
             }
@@ -249,8 +258,8 @@ pub(crate) fn tick_probes_and_telemetry(
                 st.last_exit_ip,
                 maint_win32::tz_lookup::query_current_windows_tz()
             ),
-            st.policy.network_profile.resolved_user_log_rotate_bytes(),
-            st.policy.network_profile.resolved_user_log_keep_files(),
+            st.observability.resolved_daemon_log_rotate_bytes(),
+            st.observability.resolved_daemon_log_keep_files(),
         );
         st.last_hb = Instant::now();
     }
@@ -269,8 +278,8 @@ pub(crate) fn tick_probes_and_telemetry(
     };
     if st.pending_tz_stabilizing {
         let confirm_ms = u32::try_from(
-            st.policy
-                .network_profile
+            st.network
+                .profile
                 .resolved_tz_confirm_interval_sec()
                 .saturating_mul(1000),
         )

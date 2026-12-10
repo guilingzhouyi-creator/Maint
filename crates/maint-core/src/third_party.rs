@@ -10,7 +10,10 @@ use crate::config::catalog::{
 };
 use crate::config::{CompanionSupervisorSpec, OutPaths, Policy, ScheduledTaskTemplateSpec};
 use crate::error::{MaintError, Result};
-use crate::network_stacks::{validate_network_stack_spec, NetworkStackSpec};
+use crate::lifecycle::{
+    DagNodeInput, DependencyDag, DependencyKind, ManagedUnitKind, ProbeSpec, ProbeTargetKind,
+};
+use crate::network_stacks::{validate_network_stack_spec, NetworkStackSpec, NetworkStacksDoc};
 use crate::sync::{read_json_no_bom, write_atomic_utf8};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -147,7 +150,44 @@ pub fn validate_third_party_safe_task(spec: &ScheduledTaskTemplateSpec) -> Resul
         &spec.arguments,
         &spec.working_dir,
     )?;
+    for dep in &spec.depends_on {
+        if let DependencyKind::HttpEndpointOk { url } = &dep.target {
+            let low = url.trim().to_ascii_lowercase();
+            if !(low.starts_with("http://127.0.0.1")
+                || low.starts_with("http://localhost")
+                || low.starts_with("http://[::1]"))
+            {
+                return Err(MaintError::InvalidConfig(format!(
+                    "third_party_tasks[`{}`].depends_on HTTP probe must target loopback only",
+                    spec.id
+                )));
+            }
+        }
+    }
     Ok(())
+}
+
+fn validate_third_party_probe(ctx: &str, probe: &ProbeSpec) -> Result<()> {
+    match &probe.target {
+        ProbeTargetKind::HttpJson {
+            allow_non_loopback, ..
+        } if *allow_non_loopback => Err(MaintError::InvalidConfig(format!(
+            "{ctx}.probes[`{}`]: allow_non_loopback=true is forbidden in Medium-IL third-party registry",
+            probe.id
+        ))),
+        ProbeTargetKind::CommandExit {
+            command,
+            arguments,
+            working_dir,
+            ..
+        } => validate_no_shell_injection(
+            &format!("{ctx}.probes[`{}`]", probe.id),
+            command,
+            arguments,
+            working_dir,
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// Fail-closed validation for user-registered optional third-party companion services.
@@ -202,7 +242,66 @@ pub fn validate_third_party_safe_companion(spec: &CompanionSupervisorSpec) -> Re
             )?;
         }
     }
+    if let Some(ref sp) = spec.startup_probe {
+        validate_third_party_probe(&ctx, sp)?;
+    }
+    for rp in &spec.readiness_probes {
+        validate_third_party_probe(&ctx, rp)?;
+    }
+    for dep in &spec.depends_on {
+        if let DependencyKind::HttpEndpointOk { url } = &dep.target {
+            let low = url.trim().to_ascii_lowercase();
+            if !(low.starts_with("http://127.0.0.1")
+                || low.starts_with("http://localhost")
+                || low.starts_with("http://[::1]"))
+            {
+                return Err(MaintError::InvalidConfig(format!(
+                    "{ctx}.depends_on HTTP probe `{url}` must target loopback only"
+                )));
+            }
+        }
+    }
     Ok(())
+}
+
+/// Build and validate a unified [`DependencyDag`] across enabled companions, monitored custom tasks,
+/// and declarative network stacks (`maint-core` OS-agnostic).
+pub fn build_extension_topology(
+    policy: &Policy,
+    network_stacks: &NetworkStacksDoc,
+) -> Result<DependencyDag> {
+    let mut inputs = Vec::new();
+    for stack in &network_stacks.stacks {
+        if stack.enabled {
+            inputs.push(DagNodeInput {
+                id: format!("net:{}", stack.id),
+                kind: ManagedUnitKind::NetworkStack,
+                owner: stack.resolved_owner().to_owned(),
+                dependencies: Vec::new(),
+            });
+        }
+    }
+    for comp in &policy.companion_supervisors {
+        if comp.enabled {
+            inputs.push(DagNodeInput {
+                id: comp.id.clone(),
+                kind: ManagedUnitKind::Companion,
+                owner: comp.resolved_owner().to_owned(),
+                dependencies: comp.effective_dependencies(),
+            });
+        }
+    }
+    for task in &policy.tasks_catalog.custom_specs {
+        if task.enabled && task.health_check.enabled {
+            inputs.push(DagNodeInput {
+                id: format!("task:{}", task.id),
+                kind: ManagedUnitKind::ScheduledTask,
+                owner: task.resolved_owner().to_owned(),
+                dependencies: task.depends_on.clone(),
+            });
+        }
+    }
+    DependencyDag::build(&inputs)
 }
 
 /// Maint-managed TTL pause flag persisted under `<out_dir>\state\companion-pause-<id>.json`.
@@ -253,6 +352,27 @@ pub fn clear_companion_pause_flag(out_dir: &Path, id: &str) -> Result<bool> {
     }
     std::fs::remove_file(&path)?;
     Ok(true)
+}
+
+/// Write a one-shot circuit-breaker reset request marker consumed by `maintd-user`.
+pub fn write_circuit_reset_flag(out_dir: &Path, id: &str) -> Result<PathBuf> {
+    let path = OutPaths::new(out_dir).circuit_reset_file(id);
+    let payload = format!(
+        "{{\"id\":\"{}\",\"requestedAtUtc\":\"{}\"}}\n",
+        id.trim(),
+        crate::now_iso_utc()
+    );
+    write_atomic_utf8(&path, &payload)?;
+    Ok(path)
+}
+
+/// Consume a pending circuit-breaker reset request marker for `id`, returning `true` if present.
+pub fn consume_circuit_reset_flag(out_dir: &Path, id: &str) -> bool {
+    let path = OutPaths::new(out_dir).circuit_reset_file(id);
+    if !path.is_file() {
+        return false;
+    }
+    std::fs::remove_file(&path).is_ok()
 }
 
 /// Validate every entry inside [`ThirdPartyExtensionsDoc`] (unique ids/paths + fail-closed security gates).

@@ -615,11 +615,19 @@ pub(crate) enum NetStacksCmd {
         #[arg(long)]
         user_scope: bool,
     },
-    /// Preview or atomically compile `.pbprofile` + process aliases and trigger daemon hot reload (use `--approve` to persist)
+    /// Sync (compile `.pbprofile` + process aliases) and trigger daemon hot reload (use `--approve` to persist)
     Sync {
         /// Restore the `.lkg` backup snapshot of the active `.pbprofile`
         #[arg(long)]
         rollback: bool,
+    },
+    /// Show rule-level diff between active `.pbprofile` and desired compiled stacks plus LKG ring history
+    Diff,
+    /// Roll back active `.pbprofile` to a recorded LKG ring generation (or `.lkg` sidecar if `--gen` is omitted)
+    Rollback {
+        /// Generation number recorded in `state\network-lkg-ring\`
+        #[arg(long = "gen")]
+        generation: Option<u64>,
     },
     /// Inspect resolved runtime environment mutations (`unsetVars`, `setVars`, `processAliases`) for a network stack ID
     Env {
@@ -713,6 +721,13 @@ pub(crate) enum CompanionCmd {
     Stop {
         #[arg(long)]
         id: Option<String>,
+    },
+    /// Inspect unified extension dependency DAG topology and live slot states
+    Topology,
+    /// Reset an open circuit breaker for a companion supervisor or monitored task (use `--approve`)
+    CircuitReset {
+        #[arg(long)]
+        id: String,
     },
 }
 
@@ -1069,21 +1084,27 @@ pub(crate) enum ManualCmd {
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum ConfigCmd {
-    /// List all 9 configuration targets, paths, overlay presence, and SHA-256 digests
+    /// List all 5 consolidated configuration targets, paths, overlay presence, and SHA-256 digests
     Inventory,
-    /// Read effective, base, or local_overlay value from a config target and optional JSON pointer
+    /// List all 8 logical configuration domains, generation counters, IL boundaries, and consumer crates
+    Domains,
+    /// Read effective, base, or local_overlay value from a config target/domain and optional JSON pointer
     Get {
-        #[arg(long, default_value = "policy")]
-        target: String,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        domain: Option<String>,
         #[arg(long)]
         pointer: Option<String>,
         #[arg(long, default_value = "effective")]
         view: String,
     },
-    /// Validate and patch a config target's `.local.json` overlay (requires `--approve` to persist)
+    /// Validate and patch a config target/domain `.local.json` overlay (requires `--approve` to persist)
     Patch {
-        #[arg(long, default_value = "policy")]
-        target: String,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        domain: Option<String>,
         #[arg(long)]
         pointer: Option<String>,
         #[arg(long)]
@@ -1091,21 +1112,27 @@ pub(crate) enum ConfigCmd {
         #[arg(long)]
         replace_objects: bool,
     },
-    /// Remove `.local.json` overlay keys or reset entire target overlay (requires `--approve` to persist)
+    /// Remove `.local.json` overlay keys or reset entire target/domain overlay (requires `--approve` to persist)
     ResetOverlay {
-        #[arg(long, default_value = "policy")]
-        target: String,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        domain: Option<String>,
         #[arg(long)]
         pointer: Option<String>,
     },
-    /// Emit field overview and safety guards for one or all 9 config targets
+    /// Emit field overview and safety guards for one or all consolidated config targets
     Schema {
         #[arg(long)]
         target: Option<String>,
+        #[arg(long)]
+        domain: Option<String>,
     },
     /// Split host-bound keys and nested host pointers out of `config\policy.json` into `config\policy.local.json` (requires `--approve` to persist)
     SplitLocal {},
-    /// Audit config hygiene (stale `.bak`, dead shadow fields, redundant `.local.json` keys, split DoH/ports) with optional `--fix --approve`
+    /// Migrate legacy v1.3 config files into the consolidated 4+1 layout with backup under `<out_dir>\backups\config\pre-v1.4\` (requires `--approve`)
+    Migrate {},
+    /// Audit config hygiene (legacy v1.3 layout, stale `.bak`, dead shadow fields, redundant `.local.json` keys) with optional `--fix --approve`
     Doctor {
         #[arg(long)]
         fix: bool,

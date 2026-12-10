@@ -1,6 +1,5 @@
 use super::runner::AuditConstraintRow;
 use maint_core::config::{ActionTier, GovernanceConstraintSpec, GovernanceMatrix, Policy};
-use maint_core::pool::cached_governance_matrix;
 use maint_core::FastHashMap;
 use std::borrow::Cow;
 use std::path::Path;
@@ -157,23 +156,14 @@ pub struct ConstraintRegistry {
 }
 
 impl ConstraintRegistry {
-    /// Load optional `governance-matrix.json` relative to `main_dir` using `policy.governance_matrix_path`.
+    /// Load effective [`GovernanceMatrix`] via unified `ConfigPlane` (compiled-in SSOT + sparse `catalog-overrides.local.json`).
     #[must_use]
-    pub fn from_policy_and_dir(policy: &Policy, main_dir: &Path) -> Self {
-        let gm_path = policy.resolve_cfg_path(
-            &policy.governance_matrix_path,
-            main_dir,
-            r"config\governance-matrix.json",
-        );
-        let matrix_by_id = cached_governance_matrix(&gm_path)
-            .map(|gm| {
-                gm.constraints
-                    .iter()
-                    .map(|c| (c.id.clone(), c.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Self { matrix_by_id }
+    pub fn from_policy_and_dir(_policy: &Policy, main_dir: &Path) -> Self {
+        let gm = maint_core::global_config_plane_pool()
+            .snapshot_for(main_dir)
+            .map(|s| s.effective_governance_matrix())
+            .unwrap_or_else(|_| GovernanceMatrix::default_baseline());
+        Self::from_matrix(&gm)
     }
 
     /// Build from an explicit `GovernanceMatrix` instance (useful in pure offline tests).

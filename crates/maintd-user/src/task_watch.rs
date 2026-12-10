@@ -1,5 +1,10 @@
 use maint_core::config::{Policy, ScheduledTaskTemplateSpec};
+use maint_core::lifecycle::{
+    CircuitStateKind, DependencyDag, LifecyclePhase, ManagedResourceKind, ManagedResourceSpec,
+    ManagedSlotState,
+};
 use maint_core::logging::{LogLevel, MaintEvent, MaintEventMeta};
+use maint_core::third_party::consume_circuit_reset_flag;
 use maint_core::SCHED_NON_FAILURE_CODES;
 use maint_win32::network_win::append_user_log_cfg;
 use maint_win32::os_env::{
@@ -10,6 +15,7 @@ use maint_win32::win_tasks::{
     TaskRunState,
 };
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -28,9 +34,15 @@ pub(crate) struct MonitoredTaskWatchSnap {
     pub circuit_open: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub issue: Option<String>,
+    pub phase: LifecyclePhase,
+    pub spec_generation: u64,
+    pub observed_generation: u64,
+    pub circuit_state: CircuitStateKind,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<String>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct MonitoredTaskSlot {
     pub last_seen_run_time: Option<String>,
     pub last_seen_result: Option<i32>,
@@ -39,7 +51,24 @@ pub(crate) struct MonitoredTaskSlot {
     pub stuck_warned_for_run: Option<String>,
     pub overdue_warned: bool,
     pub last_restart_at: Option<Instant>,
+    pub managed: ManagedSlotState,
     pub snap: MonitoredTaskWatchSnap,
+}
+
+impl Default for MonitoredTaskSlot {
+    fn default() -> Self {
+        Self {
+            last_seen_run_time: None,
+            last_seen_result: None,
+            consecutive_failures: 0,
+            circuit_open: false,
+            stuck_warned_for_run: None,
+            overdue_warned: false,
+            last_restart_at: None,
+            managed: ManagedSlotState::new("", ManagedResourceKind::ScheduledTask, 0),
+            snap: MonitoredTaskWatchSnap::default(),
+        }
+    }
 }
 
 pub(crate) struct MonitoredTaskDecision {
@@ -48,6 +77,7 @@ pub(crate) struct MonitoredTaskDecision {
     pub changed: bool,
 }
 
+#[allow(dead_code)] // ALLOW_REASON: Direct helper exercised by existing unit tests and default call path without dependencies.
 pub(crate) fn evaluate_monitored_task_slot(
     slot: &mut MonitoredTaskSlot,
     tpl: &ScheduledTaskTemplateSpec,
@@ -55,6 +85,25 @@ pub(crate) fn evaluate_monitored_task_slot(
     now_utc: chrono::DateTime<chrono::Utc>,
     now_inst: Instant,
 ) -> MonitoredTaskDecision {
+    evaluate_monitored_task_slot_with_deps(slot, tpl, live, now_utc, now_inst, &[])
+}
+
+pub(crate) fn evaluate_monitored_task_slot_with_deps(
+    slot: &mut MonitoredTaskSlot,
+    tpl: &ScheduledTaskTemplateSpec,
+    live: Option<&ScheduledTaskInfo>,
+    now_utc: chrono::DateTime<chrono::Utc>,
+    now_inst: Instant,
+    upstream_blockers: &[String],
+) -> MonitoredTaskDecision {
+    if slot.managed.id.is_empty() {
+        slot.managed.id = tpl.id.clone();
+    }
+    let spec_fp = tpl.spec_fingerprint();
+    let _ = slot.managed.sync_spec(spec_fp);
+    slot.managed.blocked_by = upstream_blockers.to_vec();
+    let now_sec = u64::try_from(now_utc.timestamp().max(0)).unwrap_or(0);
+
     let mut decision = MonitoredTaskDecision {
         event: None,
         should_restart: false,
@@ -140,10 +189,20 @@ pub(crate) fn evaluate_monitored_task_slot(
                     issue = Some(iss.clone());
                     if new_run {
                         slot.consecutive_failures = slot.consecutive_failures.saturating_add(1);
+                        let _ = slot.managed.circuit.record_failure(
+                            &tpl.circuit_breaker,
+                            now_sec,
+                            now_sec ^ (spec_fp & 0xFFFF_FFFF),
+                        );
                         let cap = tpl.health_check.max_consecutive_failures;
                         if tpl.health_check.restart_on_failure
                             && cap > 0
                             && slot.consecutive_failures <= cap
+                            && slot
+                                .managed
+                                .circuit
+                                .allow_attempt(&tpl.circuit_breaker, now_sec)
+                            && upstream_blockers.is_empty()
                         {
                             let cd_sec = tpl.health_check.restart_cooldown_sec.max(30);
                             let cd_ok = slot
@@ -153,6 +212,7 @@ pub(crate) fn evaluate_monitored_task_slot(
                                 slot.last_restart_at = Some(now_inst);
                                 decision.should_restart = true;
                             }
+                            slot.managed.phase = LifecyclePhase::Recovering;
                             decision.event = Some((
                                 "task_run_failed",
                                 LogLevel::Warn,
@@ -163,9 +223,12 @@ pub(crate) fn evaluate_monitored_task_slot(
                             ));
                         } else if tpl.health_check.restart_on_failure
                             && cap > 0
-                            && !slot.circuit_open
+                            && (!slot.circuit_open
+                                || slot.managed.circuit.state == CircuitStateKind::Open)
                         {
                             slot.circuit_open = true;
+                            slot.managed.circuit.state = CircuitStateKind::Open;
+                            slot.managed.phase = LifecyclePhase::CircuitOpen;
                             decision.event = Some((
                                 "task_circuit_open",
                                 LogLevel::Warn,
@@ -175,6 +238,11 @@ pub(crate) fn evaluate_monitored_task_slot(
                                 ),
                             ));
                         } else {
+                            slot.managed.phase = if !upstream_blockers.is_empty() {
+                                LifecyclePhase::WaitingDeps
+                            } else {
+                                LifecyclePhase::Degraded
+                            };
                             decision.event = Some((
                                 "task_run_failed",
                                 LogLevel::Warn,
@@ -183,9 +251,12 @@ pub(crate) fn evaluate_monitored_task_slot(
                         }
                         decision.changed = true;
                     }
-                } else if new_run && slot.consecutive_failures > 0 {
+                } else if new_run && (slot.consecutive_failures > 0 || slot.circuit_open) {
                     slot.consecutive_failures = 0;
                     slot.circuit_open = false;
+                    slot.managed.circuit.reset();
+                    slot.managed.mark_observed();
+                    slot.managed.phase = LifecyclePhase::Healthy;
                     slot.overdue_warned = false;
                     decision.event = Some((
                         "task_recovered",
@@ -193,6 +264,9 @@ pub(crate) fn evaluate_monitored_task_slot(
                         format!("task={} id={} recovered rc={rc}", tpl.task_path, tpl.id),
                     ));
                     decision.changed = true;
+                } else if normal && issue.is_none() {
+                    slot.managed.mark_observed();
+                    slot.managed.phase = LifecyclePhase::Healthy;
                 }
                 slot.last_seen_run_time = info.last_run_time.clone();
                 slot.last_seen_result = Some(rc);
@@ -249,6 +323,22 @@ pub(crate) fn evaluate_monitored_task_slot(
         decision.changed = true;
     }
 
+    if !upstream_blockers.is_empty() && !slot.circuit_open {
+        slot.managed.phase = LifecyclePhase::WaitingDeps;
+    } else if slot.circuit_open {
+        slot.managed.phase = LifecyclePhase::CircuitOpen;
+    } else if issue.is_none() && live.is_some_and(|l| l.enabled) {
+        slot.managed.phase = LifecyclePhase::Healthy;
+        slot.managed.mark_observed();
+    } else if issue.is_some()
+        && !matches!(
+            slot.managed.phase,
+            LifecyclePhase::Recovering | LifecyclePhase::CircuitOpen
+        )
+    {
+        slot.managed.phase = LifecyclePhase::Degraded;
+    }
+
     slot.snap = MonitoredTaskWatchSnap {
         id: tpl.id.clone(),
         task_path: tpl.task_path.clone(),
@@ -260,6 +350,15 @@ pub(crate) fn evaluate_monitored_task_slot(
         consecutive_failures: slot.consecutive_failures,
         circuit_open: slot.circuit_open,
         issue,
+        phase: slot.managed.phase,
+        spec_generation: slot.managed.spec_generation,
+        observed_generation: slot.managed.observed_generation,
+        circuit_state: if slot.circuit_open {
+            CircuitStateKind::Open
+        } else {
+            slot.managed.circuit.state
+        },
+        blocked_by: slot.managed.blocked_by.clone(),
     };
 
     decision
@@ -270,6 +369,11 @@ pub(crate) struct TaskWatchCtx<'a> {
     pub out_dir: &'a Path,
     pub tz_log: &'a Path,
     pub policy: &'a Policy,
+    pub network: &'a maint_core::config::NetworkConfig,
+    pub observability: &'a maint_core::config::LoggingPolicy,
+    pub extension_dag: Option<&'a DependencyDag>,
+    pub companion_slots: &'a HashMap<String, super::companion_loop::CompanionSlot>,
+    pub network_stacks: &'a maint_core::NetworkStacksDoc,
     pub op_id: &'a str,
     pub dry_run: bool,
 }
@@ -331,10 +435,11 @@ pub(crate) fn tick_monitored_tasks(
     ctx: &TaskWatchCtx<'_>,
     state_changed: &mut bool,
 ) {
-    let monitored: Vec<ScheduledTaskTemplateSpec> = resolve_catalog_templates(ctx.policy)
-        .into_iter()
-        .filter(|t| t.enabled && t.health_check.enabled)
-        .collect();
+    let monitored: Vec<ScheduledTaskTemplateSpec> =
+        resolve_catalog_templates(ctx.policy, &ctx.network.profile)
+            .into_iter()
+            .filter(|t| t.enabled && t.health_check.enabled)
+            .collect();
     if monitored.is_empty() {
         if !slots.is_empty() || !snaps.is_empty() {
             slots.clear();
@@ -344,8 +449,8 @@ pub(crate) fn tick_monitored_tasks(
         return;
     }
 
-    let rotate_bytes = ctx.policy.network_profile.resolved_user_log_rotate_bytes();
-    let keep_files = ctx.policy.network_profile.resolved_user_log_keep_files();
+    let rotate_bytes = ctx.observability.resolved_daemon_log_rotate_bytes();
+    let keep_files = ctx.observability.resolved_daemon_log_keep_files();
     let now_utc = chrono::Utc::now();
     let now_inst = Instant::now();
     let active_keys: std::collections::HashSet<String> = monitored
@@ -358,11 +463,74 @@ pub(crate) fn tick_monitored_tasks(
     let Ok(live_batch) = query_tasks_batch(&path_refs, false) else {
         return;
     };
+    let healthy_nodes: HashSet<String> = {
+        let mut set = HashSet::new();
+        for c in &ctx.policy.companion_supervisors {
+            if c.enabled
+                && ctx.companion_slots.get(&c.id).is_some_and(|sl| {
+                    sl.eval.managed_running
+                        && !sl.last_paused
+                        && sl.managed.circuit.state != CircuitStateKind::Open
+                })
+            {
+                set.insert(c.id.trim().to_ascii_lowercase());
+            }
+        }
+        for (tpl, live_opt) in monitored.iter().zip(&live_batch) {
+            if let Some(info) = live_opt {
+                let ok_exit = info.last_task_result.is_none_or(|rc| {
+                    tpl.health_check.is_exit_code_allowed(rc)
+                        || SCHED_NON_FAILURE_CODES.contains(&rc)
+                });
+                if info.enabled && ok_exit {
+                    set.insert(format!("task:{}", tpl.id.trim().to_ascii_lowercase()));
+                }
+            }
+        }
+        for ns in &ctx.network_stacks.stacks {
+            if ns.enabled {
+                set.insert(format!("net:{}", ns.id.trim().to_ascii_lowercase()));
+            }
+        }
+        set
+    };
     let mut next_snaps = Vec::with_capacity(monitored.len());
     for (tpl, live_opt) in monitored.iter().zip(live_batch) {
         let key = tpl.task_path.trim().to_ascii_lowercase();
         let slot = slots.entry(key).or_default();
-        let dec = evaluate_monitored_task_slot(slot, tpl, live_opt.as_ref(), now_utc, now_inst);
+        if consume_circuit_reset_flag(ctx.out_dir, &tpl.id) {
+            slot.consecutive_failures = 0;
+            slot.circuit_open = false;
+            slot.managed.circuit.reset();
+            slot.managed.phase = LifecyclePhase::Pending;
+            *state_changed = true;
+            emit_task_watch_log(
+                ctx,
+                tpl,
+                LogLevel::Info,
+                "task_circuit_reset",
+                &format!(
+                    "task={} id={} circuit_breaker manually reset",
+                    tpl.task_path, tpl.id
+                ),
+                rotate_bytes,
+                keep_files,
+            );
+        }
+        let node_key = format!("task:{}", tpl.id.trim().to_ascii_lowercase());
+        let upstream_blockers = ctx.extension_dag.map_or_else(Vec::new, |dag| {
+            dag.upstream_blockers(&node_key, |nid| {
+                healthy_nodes.contains(&nid.to_ascii_lowercase())
+            })
+        });
+        let dec = evaluate_monitored_task_slot_with_deps(
+            slot,
+            tpl,
+            live_opt.as_ref(),
+            now_utc,
+            now_inst,
+            &upstream_blockers,
+        );
         if let Some((ev_name, lvl, msg)) = dec.event {
             emit_task_watch_log(ctx, tpl, lvl, ev_name, &msg, rotate_bytes, keep_files);
         }

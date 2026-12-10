@@ -179,9 +179,9 @@ pub(crate) fn build_manifest_value(
 
 pub(super) fn detect_resident_daemons(
     target_home: &Path,
-    pol: &maint_core::config::Policy,
+    net_profile: &maint_core::config::NetworkProfileCfg,
 ) -> bool {
-    discover_resident_daemons(target_home, pol).any_alive()
+    discover_resident_daemons(target_home, net_profile).any_alive()
 }
 
 fn binaries_differ_from_target(stage_shas: &BTreeMap<String, String>, target_home: &Path) -> bool {
@@ -215,10 +215,43 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     let (mut deploy_warnings, _) =
         evaluate_pending_reboot_guard(os_ready.pending_reboot, false, opts.ignore_pending_reboot);
 
-    let pol_cfg = maint_core::global_policy_pool()
-        .snapshot_for(&opts.target_home)
-        .map(|s| s.policy)
-        .unwrap_or_default();
+    let v14_mig = if opts.target_home.join(catalog::REL_POLICY_JSON).is_file() {
+        crate::ops_config_migrate::prepare_v14_migration(&opts.target_home)?
+    } else {
+        crate::ops_config_migrate::prepare_v14_migration(&opts.target_home)
+            .ok()
+            .filter(|m| m.migration_needed)
+            .unwrap_or_else(|| crate::ops_config_migrate::PreparedV14Migration {
+                migration_needed: false,
+                effective_policy: maint_core::Policy::default(),
+                effective_network: maint_core::config::NetworkConfig::default(),
+                writes: Vec::new(),
+                removals: Vec::new(),
+                retired_keys: Vec::new(),
+                catalog_overrides_populated: false,
+                warnings: Vec::new(),
+            })
+    };
+    let (pol_cfg, net_cfg) = if v14_mig.migration_needed {
+        (
+            std::sync::Arc::new(v14_mig.effective_policy.clone()),
+            std::sync::Arc::new(v14_mig.effective_network.clone()),
+        )
+    } else {
+        let cfg_snap = maint_core::config_plane::global_config_plane_pool()
+            .snapshot_for(&opts.target_home)
+            .ok();
+        (
+            cfg_snap
+                .as_ref()
+                .map(|s| s.policy.clone())
+                .unwrap_or_default(),
+            cfg_snap
+                .as_ref()
+                .map(|s| s.network.clone())
+                .unwrap_or_default(),
+        )
+    };
 
     let (source_bin_dir, _archive_stage_td) = resolve_deploy_source_bin_dir(opts, &pol_cfg)?;
     let src_maint = source_bin_dir.join(catalog::BIN_MAINT_EXE);
@@ -260,21 +293,23 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         staged_bins,
         &op_id,
         prev_deployed_version.as_deref(),
+        v14_mig.migration_needed.then_some(&v14_mig),
         &mut deploy_warnings,
     )?;
 
-    let has_resident_daemons = detect_resident_daemons(&opts.target_home, &pol_cfg);
+    let has_resident_daemons = detect_resident_daemons(&opts.target_home, &net_cfg.profile);
     let binaries_changed =
         binaries_differ_from_target(&payloads.artifact_sha256s, &opts.target_home);
     let need_restart = has_resident_daemons
         && (binaries_changed
+            || v14_mig.migration_needed
             || opts.force_restart_daemons
             || !pol_cfg.deploy_pipeline.skip_daemon_restart_on_config_only);
     let notify_hot_reload = has_resident_daemons && !need_restart;
     let effective_install_tasks = opts.install_tasks
         || (binaries_changed && pol_cfg.deploy_pipeline.reconcile_tasks_on_binary_upgrade);
     let effective_elevated_tasks =
-        opts.include_elevated_tasks || (effective_install_tasks && pol_cfg.network_profile.enabled);
+        opts.include_elevated_tasks || (effective_install_tasks && net_cfg.profile.enabled);
     let mut git_commits = Vec::new();
     if opts.target_home.join(".git").exists() {
         if let Some(ref msg) = opts.git_commit_msg {
@@ -357,6 +392,17 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     if binaries_changed {
         deploy_warnings
             .extend(maint_sessions::usage_ledger::checkpoint_canonical_wal_stores(&eff_out_dir));
+    }
+    if v14_mig.migration_needed {
+        if let Ok((Some(bak_dir), bak_files)) =
+            crate::ops_config_migrate::snapshot_pre_v14_configs(&opts.target_home, &eff_out_dir)
+        {
+            deploy_warnings.push(format!(
+                "Snapshotted {} pre-v1.4 config file(s) to {}",
+                bak_files.len(),
+                bak_dir
+            ));
+        }
     }
 
     let needs_uac = plan.restart_daemons
@@ -473,16 +519,23 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         }
     }
 
-    let pol_after = maint_core::global_policy_pool()
+    let snap_after = maint_core::config_plane::global_config_plane_pool()
         .force_reload(&opts.target_home)
-        .map(|s| s.policy)
+        .ok();
+    let pol_after = snap_after
+        .as_ref()
+        .map(|s| s.policy.clone())
+        .unwrap_or_default();
+    let net_after = snap_after
+        .as_ref()
+        .map(|s| s.network.clone())
         .unwrap_or_default();
     let verify = run_verify_prod_out_of_process(
         &deployed_maint,
         &opts.target_home,
         opts.out_dir_override.as_deref(),
         has_resident_daemons,
-        has_resident_daemons && pol_after.network_profile.enabled,
+        has_resident_daemons && net_after.profile.enabled,
     )?;
 
     let mut rolled_back = false;

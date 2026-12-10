@@ -1,0 +1,200 @@
+use crate::config::governance_cfg::{
+    ElevationRegistry, ElevationTiers, GovernanceConstraintSpec, GovernanceMatrix,
+};
+use crate::config::policy::AgentAdapterSpec;
+use crate::config::session_cfg::{
+    default_agent_catalog_doc, AgentCatalogDoc, GatewayInteropProfileCfg,
+};
+use crate::error::Result;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+pub const CATALOG_OVERRIDES_SCHEMA: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct AgentCatalogOverrideCfg {
+    pub adapters: Vec<AgentAdapterSpec>,
+    pub gateways: Vec<GatewayInteropProfileCfg>,
+    pub default_noise_keywords: Vec<String>,
+    pub default_boilerplate_markers: Vec<String>,
+    pub default_artifact_prefixes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GovernanceMatrixOverrideCfg {
+    pub constraints: Vec<GovernanceConstraintSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ElevationRegistryOverrideCfg {
+    pub tiers: ElevationTiers,
+    #[serde(rename = "adminScripts")]
+    pub admin_scripts: Vec<String>,
+}
+
+/// Sparse host-local overrides for compiled-in SSOT catalogs (`config\catalog-overrides.local.json`).
+///
+/// Replaces static baseline files (`agent-catalog.json`, `governance-matrix.json`, `elevation-registry.json`)
+/// in `<MAINT_HOME>\config\` so clean installs ship zero large static catalog duplicates.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CatalogOverridesDoc {
+    pub schema: u32,
+    pub updated: String,
+    #[serde(rename = "agentCatalog", skip_serializing_if = "Option::is_none")]
+    pub agent_catalog: Option<AgentCatalogOverrideCfg>,
+    #[serde(rename = "governanceMatrix", skip_serializing_if = "Option::is_none")]
+    pub governance_matrix: Option<GovernanceMatrixOverrideCfg>,
+    #[serde(rename = "elevationRegistry", skip_serializing_if = "Option::is_none")]
+    pub elevation_registry: Option<ElevationRegistryOverrideCfg>,
+}
+
+impl Default for CatalogOverridesDoc {
+    fn default() -> Self {
+        Self {
+            schema: CATALOG_OVERRIDES_SCHEMA,
+            updated: String::new(),
+            agent_catalog: None,
+            governance_matrix: None,
+            elevation_registry: None,
+        }
+    }
+}
+
+impl CatalogOverridesDoc {
+    /// Load sparse `<main_dir>\config\catalog-overrides.local.json`, returning empty defaults when absent.
+    pub fn load_from_main_dir(main_dir: &Path) -> Result<Self> {
+        let p = super::HomePaths::new(main_dir).catalog_overrides_local();
+        if p.is_file() {
+            crate::sync::read_json_no_bom(&p)
+        } else {
+            Ok(Self::default())
+        }
+    }
+
+    /// Return `true` when all three override sections are unset/empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.agent_catalog.is_none()
+            && self.governance_matrix.is_none()
+            && self.elevation_registry.is_none()
+    }
+
+    /// Materialize the effective [`AgentCatalogDoc`] by overlaying sparse host overrides onto the compiled-in catalog.
+    #[must_use]
+    pub fn apply_to_agent_catalog(&self) -> AgentCatalogDoc {
+        let mut doc = default_agent_catalog_doc().clone();
+        if let Some(ref ov) = self.agent_catalog {
+            for ad in &ov.adapters {
+                if let Some(slot) = doc
+                    .adapters
+                    .iter_mut()
+                    .find(|x| x.id.eq_ignore_ascii_case(&ad.id))
+                {
+                    *slot = ad.clone();
+                } else {
+                    doc.adapters.push(ad.clone());
+                }
+            }
+            for gw in &ov.gateways {
+                if let Some(slot) = doc
+                    .gateways
+                    .iter_mut()
+                    .find(|x| x.id.eq_ignore_ascii_case(&gw.id))
+                {
+                    *slot = gw.clone();
+                } else {
+                    doc.gateways.push(gw.clone());
+                }
+            }
+            if !ov.default_noise_keywords.is_empty() {
+                doc.default_noise_keywords = ov.default_noise_keywords.clone();
+            }
+            if !ov.default_boilerplate_markers.is_empty() {
+                doc.default_boilerplate_markers = ov.default_boilerplate_markers.clone();
+            }
+            if !ov.default_artifact_prefixes.is_empty() {
+                doc.default_artifact_prefixes = ov.default_artifact_prefixes.clone();
+            }
+        }
+        doc
+    }
+
+    /// Materialize the effective [`GovernanceMatrix`] by overlaying sparse constraint overrides onto `default_baseline()`.
+    #[must_use]
+    pub fn apply_to_governance_matrix(&self) -> GovernanceMatrix {
+        let mut matrix = GovernanceMatrix::default_baseline();
+        if let Some(ref ov) = self.governance_matrix {
+            for c in &ov.constraints {
+                if let Some(slot) = matrix
+                    .constraints
+                    .iter_mut()
+                    .find(|x| x.id.eq_ignore_ascii_case(&c.id))
+                {
+                    *slot = c.clone();
+                } else {
+                    matrix.constraints.push(c.clone());
+                }
+            }
+        }
+        matrix
+    }
+
+    /// Materialize the effective [`ElevationRegistry`] by overlaying sparse host task/adminScript overrides onto capabilities defaults.
+    #[must_use]
+    pub fn apply_to_elevation_registry(
+        &self,
+        proxy_configured: bool,
+        main_dir: &Path,
+    ) -> ElevationRegistry {
+        let mut reg = ElevationRegistry::default_for_capabilities(proxy_configured, main_dir);
+        if let Some(ref ov) = self.elevation_registry {
+            if !ov.admin_scripts.is_empty() {
+                reg.admin_scripts = ov.admin_scripts.clone();
+            }
+            merge_task_entries(&mut reg.tiers.tier0_user, &ov.tiers.tier0_user);
+            merge_task_entries(
+                &mut reg.tiers.tier1_scheduled_limited,
+                &ov.tiers.tier1_scheduled_limited,
+            );
+            merge_task_entries(
+                &mut reg.tiers.tier1_scheduled_highest,
+                &ov.tiers.tier1_scheduled_highest,
+            );
+            if !ov.tiers.tier2_batch_order.is_empty() {
+                reg.tiers.tier2_batch_order = ov.tiers.tier2_batch_order.clone();
+            }
+            if !ov.tiers.tier3_standalone_human_gate.is_empty() {
+                reg.tiers.tier3_standalone_human_gate =
+                    ov.tiers.tier3_standalone_human_gate.clone();
+            }
+        }
+        reg
+    }
+}
+
+fn merge_task_entries(
+    dst: &mut Vec<crate::config::governance_cfg::ElevationTaskEntry>,
+    extra: &[crate::config::governance_cfg::ElevationTaskEntry],
+) {
+    for item in extra {
+        let norm = item
+            .task_name
+            .trim()
+            .trim_start_matches('\\')
+            .to_ascii_lowercase();
+        if let Some(slot) = dst.iter_mut().find(|x| {
+            x.task_name
+                .trim()
+                .trim_start_matches('\\')
+                .eq_ignore_ascii_case(&norm)
+        }) {
+            *slot = item.clone();
+        } else {
+            dst.push(item.clone());
+        }
+    }
+}

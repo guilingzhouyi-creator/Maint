@@ -555,17 +555,17 @@ mod tests {
         }
         assert!(std::fs::write(&stream_p, lines).is_ok());
 
-        let mut pol = maint_core::config::Policy::default();
-        pol.telemetry_digest.enabled = true;
-        pol.telemetry_digest.push.enabled = true;
-        pol.telemetry_digest.push.sse_enabled = true;
-        pol.telemetry_digest.push.sse_port = 0;
-        pol.telemetry_digest.push.sse_require_bearer = false;
+        let mut obs = maint_core::config::LoggingPolicy::default();
+        obs.telemetry_digest.enabled = true;
+        obs.telemetry_digest.push.enabled = true;
+        obs.telemetry_digest.push.sse_enabled = true;
+        obs.telemetry_digest.push.sse_port = 0;
+        obs.telemetry_digest.push.sse_require_bearer = false;
 
         let rt = PushBusRuntime::start(
             main_dir.path().to_path_buf(),
             out_dir.path().to_path_buf(),
-            pol.telemetry_digest,
+            obs.telemetry_digest,
         );
         let mut ep_opt = None;
         for _ in 0..40 {
@@ -612,22 +612,22 @@ mod tests {
         };
         let cfg_dir = main_dir.path().join("config");
         assert!(std::fs::create_dir_all(&cfg_dir).is_ok());
-        let mut pol = maint_core::config::Policy::default();
-        pol.telemetry_digest.enabled = true;
-        pol.telemetry_digest.push.enabled = true;
-        pol.telemetry_digest.push.sse_enabled = true;
-        pol.telemetry_digest.push.sse_port = 0;
-        pol.telemetry_digest.push.sse_require_bearer = true;
+        let mut obs = maint_core::config::LoggingPolicy::default();
+        obs.telemetry_digest.enabled = true;
+        obs.telemetry_digest.push.enabled = true;
+        obs.telemetry_digest.push.sse_enabled = true;
+        obs.telemetry_digest.push.sse_port = 0;
+        obs.telemetry_digest.push.sse_require_bearer = true;
         assert!(std::fs::write(
-            cfg_dir.join("policy.json"),
-            serde_json::to_string_pretty(&pol).unwrap_or_default()
+            cfg_dir.join("logging-policy.json"),
+            serde_json::to_string_pretty(&obs).unwrap_or_default()
         )
         .is_ok());
 
         let rt = PushBusRuntime::start(
             main_dir.path().to_path_buf(),
             out_dir.path().to_path_buf(),
-            pol.telemetry_digest,
+            obs.telemetry_digest,
         );
         rt.maybe_refresh_digest(true, "unit_test");
 
@@ -723,15 +723,15 @@ mod tests {
         let rep_dir = OutPaths::new(out_dir.path()).reports_dir();
         assert!(std::fs::create_dir_all(&cfg_dir).is_ok());
         assert!(std::fs::create_dir_all(&rep_dir).is_ok());
-        let mut pol = maint_core::config::Policy::default();
-        pol.telemetry_digest.enabled = true;
-        pol.telemetry_digest.push.enabled = true;
-        pol.telemetry_digest.push.sse_enabled = true;
-        pol.telemetry_digest.push.sse_port = 0;
-        pol.telemetry_digest.push.sse_require_bearer = false;
+        let mut obs = maint_core::config::LoggingPolicy::default();
+        obs.telemetry_digest.enabled = true;
+        obs.telemetry_digest.push.enabled = true;
+        obs.telemetry_digest.push.sse_enabled = true;
+        obs.telemetry_digest.push.sse_port = 0;
+        obs.telemetry_digest.push.sse_require_bearer = false;
         assert!(std::fs::write(
-            cfg_dir.join("policy.json"),
-            serde_json::to_string_pretty(&pol).unwrap_or_default()
+            cfg_dir.join("logging-policy.json"),
+            serde_json::to_string_pretty(&obs).unwrap_or_default()
         )
         .is_ok());
         assert!(std::fs::write(
@@ -748,7 +748,7 @@ mod tests {
         let rt = PushBusRuntime::start(
             main_dir.path().to_path_buf(),
             out_dir.path().to_path_buf(),
-            pol.telemetry_digest,
+            obs.telemetry_digest,
         );
         rt.emit_lifecycle_event(
             "dev.maint.telemetry.audit.completed.v1",

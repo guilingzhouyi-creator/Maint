@@ -311,7 +311,11 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
         );
     }
 
-    for core_rel in [catalog::REL_POLICY_JSON, catalog::REL_LOGGING_POLICY_JSON] {
+    for core_rel in [
+        catalog::REL_POLICY_JSON,
+        catalog::REL_NETWORK_JSON,
+        catalog::REL_LOGGING_POLICY_JSON,
+    ] {
         let raw = fs::read_to_string(home.join(core_rel)).unwrap_or_default();
         check(
             !contains_dev_leak(&raw),
@@ -712,11 +716,11 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
     // 6. Resident daemons, runtime version parity, purgatory process check, MCP serve, and logs
     if opts.expect_daemons {
         let dmn = run_cmd_capture(&maint_exe, &["--home", &home_str, "daemon", "status"]);
-        let pol_snap = maint_core::global_policy_pool().snapshot_for(home).ok();
-        let pol_net_enabled = pol_snap
-            .as_ref()
-            .is_some_and(|s| s.policy.network_profile.enabled);
-        let verify_runtime_ver = pol_snap
+        let cfg_snap = maint_core::config_plane::global_config_plane_pool()
+            .snapshot_for(home)
+            .ok();
+        let pol_net_enabled = cfg_snap.as_ref().is_some_and(|s| s.network.profile.enabled);
+        let verify_runtime_ver = cfg_snap
             .as_ref()
             .is_none_or(|s| s.policy.deploy_pipeline.verify_runtime_daemon_version);
         let expect_sys = opts.expect_network_proxy || pol_net_enabled;

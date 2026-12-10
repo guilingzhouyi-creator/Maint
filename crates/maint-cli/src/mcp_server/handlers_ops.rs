@@ -113,7 +113,7 @@ pub(super) fn handle_maint_maintain(
             let categories = parsed.categories.unwrap_or_default();
             let only_zone_ids: Vec<String> = match parsed.only_zones {
                 Some(arr) if !arr.is_empty() => {
-                    let pol_cur = maint_core::pool::global_policy_pool()
+                    let pol_cur = maint_core::config_plane::global_config_plane_pool()
                         .snapshot_for(main_dir)?
                         .policy;
                     let valid_zones = effective_recognition_zones(&pol_cur);
@@ -169,7 +169,7 @@ pub(super) fn handle_maint_maintain(
             }))
         }
         "dedup" => {
-            let pol = maint_core::pool::global_policy_pool()
+            let pol = maint_core::config_plane::global_config_plane_pool()
                 .snapshot_for(main_dir)?
                 .policy;
             if allow_mut {
@@ -264,7 +264,7 @@ pub(super) fn handle_maint_maintain(
         }
         "distill" => {
             let mode = parsed.mode.as_deref().unwrap_or("audit");
-            let policy = maint_core::pool::global_policy_pool()
+            let policy = maint_core::config_plane::global_config_plane_pool()
                 .snapshot_for(main_dir)?
                 .policy;
             if matches!(mode, "export-ir" | "seal" | "restore") {
@@ -529,11 +529,16 @@ pub(super) fn handle_maint_reports(
                     source_scope: Some(source_scope),
                 },
             )?;
+            let cfg_gens = maint_core::config_plane::global_config_plane_pool()
+                .snapshot_for(main_dir)
+                .map(|s| s.generations)
+                .unwrap_or_default();
             match section {
                 "agent" => {
                     let mut obj = format_logs_agent_summary_value(&an, &op_id);
                     if let Some(m) = obj.as_object_mut() {
                         m.insert("ok".to_owned(), json!(true));
+                        m.insert("configGenerations".to_owned(), json!(cfg_gens));
                     }
                     Ok(obj)
                 }
@@ -599,11 +604,18 @@ pub(super) fn handle_maint_reports(
                     "warnErrorClusters": an.warn_error_clusters.into_iter().take(limit).collect::<Vec<_>>(),
                     "externalAnomalies": an.external_anomalies.into_iter().take(limit).collect::<Vec<_>>(),
                 })),
-                "all" => Ok(ensure_ok_true(serialize_tool_result(an)?)),
+                "all" => {
+                    let mut val = ensure_ok_true(serialize_tool_result(an)?);
+                    if let Some(m) = val.as_object_mut() {
+                        m.insert("configGenerations".to_owned(), json!(cfg_gens));
+                    }
+                    Ok(val)
+                }
                 _ if compact => {
                     let mut obj = format_logs_agent_summary_value(&an, &op_id);
                     if let Some(m) = obj.as_object_mut() {
                         m.insert("ok".to_owned(), json!(true));
+                        m.insert("configGenerations".to_owned(), json!(cfg_gens));
                     }
                     Ok(obj)
                 }
@@ -615,6 +627,7 @@ pub(super) fn handle_maint_reports(
                     "warnErrorCount": an.warn_error_count,
                     "byLevel": an.by_level,
                     "byDomain": an.by_domain,
+                    "configGenerations": cfg_gens,
                     "warnErrorClusters": an.warn_error_clusters.into_iter().take(limit).collect::<Vec<_>>(),
                     "recentIncidents": an.recent_incidents.into_iter().take(limit).collect::<Vec<_>>(),
                 })),
@@ -824,8 +837,11 @@ pub(super) fn handle_maint_reports(
         "digest" => {
             #[cfg(feature = "telemetry-digest")]
             {
-                let pol = cached_policy_or_default(main_dir);
-                if !pol.telemetry_digest.enabled {
+                let obs = maint_core::config_plane::global_config_plane_pool()
+                    .snapshot_for(main_dir)
+                    .map(|s| (*s.observability).clone())
+                    .unwrap_or_default();
+                if !obs.telemetry_digest.enabled {
                     return Ok(json!({
                         "ok": true,
                         "enabled": false,
@@ -833,10 +849,10 @@ pub(super) fn handle_maint_reports(
                         "reason": "telemetry_digest_disabled",
                     }));
                 }
-                if section == "schema" && !pol.telemetry_digest.schema_discovery_enabled {
+                if section == "schema" && !obs.telemetry_digest.schema_discovery_enabled {
                     return Err(DispatchErr::Protocol(
                         -32601,
-                        "telemetry schema discovery is disabled in policy".to_owned(),
+                        "telemetry schema discovery is disabled in logging-policy".to_owned(),
                     ));
                 }
                 let window = parsed
@@ -910,7 +926,7 @@ pub(super) fn handle_maint_reports(
                             main_dir,
                             "dev.maint.telemetry.digest.ready.v1",
                             &built.digest,
-                            &pol.telemetry_digest,
+                            &obs.telemetry_digest,
                         )?,
                     )
                 } else {

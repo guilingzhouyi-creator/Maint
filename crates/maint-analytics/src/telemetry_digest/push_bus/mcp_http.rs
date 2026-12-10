@@ -143,6 +143,28 @@ fn open_bus_tools_list() -> Value {
                 "additionalProperties": true,
                 "properties": { "ok": { "type": "boolean" } }
             }
+        },
+        {
+            "name": "maint_config",
+            "title": "Inspect Config Domains & Effective Slices (Open Bus T0)",
+            "description": "T0 read-only inspection of Maint's consolidated config domains, physical ownership, IL boundary, and redacted effective settings (`domains` or `get`).",
+            "annotations": ro_annotations(),
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["domains", "get"] },
+                    "domain": { "type": "string" },
+                    "pointer": { "type": "string" }
+                }
+            },
+            "outputSchema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "required": ["ok"],
+                "additionalProperties": true,
+                "properties": { "ok": { "type": "boolean" } }
+            }
         }
     ])
 }
@@ -157,6 +179,7 @@ fn open_bus_resources_list() -> Value {
         { "uri": "maint://telemetry/asyncapi", "name": "telemetry_asyncapi", "mimeType": "application/yaml" },
         { "uri": "maint://runtime/daemons", "name": "runtime_daemons", "mimeType": "application/json" },
         { "uri": "maint://config/capabilities", "name": "capabilities", "mimeType": "application/json" },
+        { "uri": "maint://config/domains", "name": "config_domains", "mimeType": "application/json" },
         { "uri": "maint://logs/health", "name": "logs_health", "mimeType": "application/json" },
         { "uri": "maint://reports/audit-latest", "name": "audit_latest", "mimeType": "application/json" }
     ])
@@ -328,6 +351,11 @@ fn call_tool(
                     };
                     if let Some(m) = v.as_object_mut() {
                         m.insert("ok".to_owned(), json!(true));
+                        let cfg_gens = maint_core::global_config_plane_pool()
+                            .snapshot_for(main_dir)
+                            .ok()
+                            .map(|s| s.generations);
+                        m.insert("configGenerations".to_owned(), json!(cfg_gens));
                     }
                     Ok((v, Some("maint://logs/health")))
                 }
@@ -354,6 +382,81 @@ fn call_tool(
             let v = read_json_no_bom::<Value>(&p)
                 .map_err(|e| (-32004, format!("cached audit-latest unavailable: {e}")))?;
             Ok((v, Some("maint://reports/audit-latest")))
+        }
+        "maint_config" => {
+            let act = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("domains");
+            match act {
+                "domains" => {
+                    let domains = maint_core::build_domain_inventory(main_dir, Some(out_dir));
+                    let gens = maint_core::global_config_plane_pool()
+                        .snapshot_for(main_dir)
+                        .ok()
+                        .map(|s| s.generations);
+                    Ok((
+                        json!({
+                            "ok": true,
+                            "generations": gens,
+                            "domains": domains,
+                        }),
+                        Some("maint://config/domains"),
+                    ))
+                }
+                "get" => {
+                    let dom_raw = args
+                        .get("domain")
+                        .and_then(Value::as_str)
+                        .unwrap_or("observability_logs");
+                    let dom = maint_core::ConfigDomainId::parse(dom_raw)
+                        .map_err(|e| (-32602, e.to_string()))?;
+                    let spec = maint_core::domain_spec(dom);
+                    let hp = maint_core::HomePaths::new(main_dir);
+                    let mut raw_val = match dom {
+                        maint_core::ConfigDomainId::Network => {
+                            maint_core::config::load_json_with_local_overlay(&hp.network())
+                                .unwrap_or_else(|_| json!({}))
+                        }
+                        maint_core::ConfigDomainId::ObservabilityLogs => {
+                            maint_core::config::load_json_with_local_overlay(&hp.logging_policy())
+                                .unwrap_or_else(|_| json!({}))
+                        }
+                        maint_core::ConfigDomainId::GovernanceSsot => {
+                            read_json_no_bom::<Value>(&hp.catalog_overrides_local())
+                                .unwrap_or_else(|_| json!({}))
+                        }
+                        maint_core::ConfigDomainId::UserExtensions => {
+                            read_json_no_bom::<Value>(&OutPaths::new(out_dir).third_party_extensions())
+                                .unwrap_or_else(|_| json!({}))
+                        }
+                        _ => maint_core::config::load_json_with_local_overlay(&hp.policy())
+                            .unwrap_or_else(|_| json!({})),
+                    };
+                    maint_core::redact_json_value(&mut raw_val);
+                    let ptr = args.get("pointer").and_then(Value::as_str).unwrap_or("");
+                    let slice = if ptr.trim().is_empty() {
+                        raw_val
+                    } else {
+                        maint_core::read_json_pointer_value(&raw_val, ptr)
+                            .cloned()
+                            .ok_or_else(|| (-32602, format!("JSON pointer `{ptr}` not found")))?
+                    };
+                    Ok((
+                        json!({
+                            "ok": true,
+                            "domain": spec,
+                            "pointer": if ptr.trim().is_empty() { "/" } else { ptr.trim() },
+                            "value": slice,
+                        }),
+                        Some("maint://config/domains"),
+                    ))
+                }
+                other => Err((
+                    -32602,
+                    format!("Open Bus `maint_config` only allows T0 read-only `domains` or `get` (got `{other}`)"),
+                )),
+            }
         }
         other => Err((-32601, format!("tool `{other}` not exposed on T0 Open Bus"))),
     }
@@ -437,6 +540,14 @@ fn read_resource(
                 Some(main_dir),
                 Some(out_dir),
             ))
+            .unwrap_or_default(),
+        )),
+        "maint://config/domains" => Ok((
+            "application/json",
+            serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "domains": maint_core::build_domain_inventory(main_dir, Some(out_dir)),
+            }))
             .unwrap_or_default(),
         )),
         "maint://logs/health" => Ok((

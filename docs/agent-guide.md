@@ -51,11 +51,11 @@ maint-core  <──  maint-win32  <──  maint-sessions  <──┐
 1. Inspect capabilities first: `maint --home <MAINT_HOME> capabilities --format json` (or read MCP `maint://config/capabilities`).
 2. Run a sub-second quick audit: `maint --home <MAINT_HOME> audit --scope Quick --no-wsl --agent-summary` (or focused `Network` / `Security` / `Context`).
 3. Query `memcache`, `gc`, `logs` (`--scope core|third_party`), or telemetry digests via `maint report <kind>`, `maint digest`, or MCP `maint_reports` without re-walking disks.
-4. Read or patch any of the 9 core configs via `maint config <inventory|get|schema|doctor|patch|reset-overlay|split-local>` or MCP `maint_config` (protected prefixes and safety ceilings stay locked; `.bak` snapshots stay isolated in `<out_dir>\backups\config`).
+4. Read or patch any of the 5 consolidated config targets (8 logical domains) via `maint config <domains|inventory|get|schema|doctor|patch|reset-overlay|split-local|migrate>` or MCP `maint_config` (protected prefixes and safety ceilings stay locked; `.bak` snapshots stay isolated in `<out_dir>\backups\config`).
 
 ### Step B — Respect Network Neutrality & Dual-IL Boundaries
 
-- Fresh setups keep `network_profile.enabled = false` (`neutral`) and emit `networkDisclosure` listing detected sockets. Never force-enable presets without user consent; configure via `init --network-mode`, `maint_net_config`, `maint net-stacks`, or `maint tz-probe [--deep]`.
+- Fresh setups keep `network.profile.enabled = false` (`neutral`) in `config\network(.local).json` and emit `networkDisclosure` listing detected sockets. Never force-enable presets without user consent; configure via `init --network-mode`, `maint_net_config`, `maint net-stacks`, or `maint tz-probe [--deep]`.
 - User-scope companions and network stack overrides in `<out_dir>\config\third-party-extensions.json` run strictly at Medium IL without shell wrappers or core `\Maint-*` target overrides; `maintd-sys.exe` **never reads user-writable files** and only consumes admin-compiled `.pbprofile` artifacts.
 
 ### Step C — Remediate Through Guarded Plans (`T1 -> T3`)
@@ -73,7 +73,7 @@ maint-core  <──  maint-win32  <──  maint-sessions  <──┐
 - **Importing `maint_sessions` through `maint_analytics`**: As of `v1.0.0`, wildcard re-exports are removed; declare explicit dependencies on `maint-sessions`.
 - **Adding aliases, fallback reads, or legacy names**: `v1.0.0-clean-contract` sets `max_serde_aliases = 0`, `max_cli_aliases = 0`, and `max_dual_read_fallbacks = 0`. Run `maint-dev compat gate` to verify.
 - **Using `.unwrap()`, `.expect()`, or `panic!()`**: Denied workspace-wide by Clippy/Rust lints; return typed `MaintError` or explicit fallbacks.
-- **Hardcoding personal paths or weakening SLAs**: Put host specifics in `*.local.json`; optimize hot paths rather than raising `benches/baseline.json` limits; keep `CONSTRAINT_SPECS` 1:1 with `governance-matrix.json` (`ssot_drift`).
+- **Hardcoding personal paths or weakening SLAs**: Put host specifics in `*.local.json`; optimize hot paths rather than raising `benches/baseline.json` limits; keep `CONSTRAINT_SPECS` 1:1 with `GovernanceMatrix::default_baseline()` (`ssot_drift`).
 
 ---
 

@@ -24,6 +24,8 @@ pub(crate) struct SysStateSnap<'a> {
     pub aux_generation: u64,
     pub hot_reload_lkg: bool,
     pub last_reload_error: Option<&'a str>,
+    pub circuit_state: maint_core::CircuitStateKind,
+    pub observed_profile_sha256: Option<&'a str>,
     pub telemetry: &'a UsnTelemetryBatch,
 }
 
@@ -72,6 +74,13 @@ struct SysStateRecord<'a> {
     hot_reload_lkg: bool,
     #[serde(rename = "lastReloadError", skip_serializing_if = "Option::is_none")]
     last_reload_error: Option<&'a str>,
+    #[serde(rename = "circuitState")]
+    circuit_state: maint_core::CircuitStateKind,
+    #[serde(
+        rename = "observedProfileSha256",
+        skip_serializing_if = "Option::is_none"
+    )]
+    observed_profile_sha256: Option<&'a str>,
     #[serde(rename = "systemUsnJournalId")]
     system_usn_journal_id: Option<u64>,
     #[serde(rename = "systemUsnNext")]
@@ -115,6 +124,8 @@ pub(crate) fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
         aux_generation: snap.aux_generation,
         hot_reload_lkg: snap.hot_reload_lkg,
         last_reload_error: snap.last_reload_error,
+        circuit_state: snap.circuit_state,
+        observed_profile_sha256: snap.observed_profile_sha256,
         system_usn_journal_id: snap.telemetry.usn_journal.map(|u| u.journal_id),
         system_usn_next: snap.telemetry.usn_journal.map(|u| u.next_usn),
         system_usn_lowest_valid: snap.telemetry.usn_journal.map(|u| u.lowest_valid_usn),

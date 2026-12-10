@@ -61,9 +61,17 @@ pub(crate) fn handle_maint_extensions(
     let hp = maint_core::HomePaths::new(main_dir);
     let pol_path = hp.policy();
     let local_path = local_overlay_path(&pol_path).unwrap_or_else(|| hp.policy_local());
-    let current_pol = maint_core::pool::global_policy_pool()
-        .snapshot_for(main_dir)?
-        .policy;
+    let snap_opt = maint_core::config_plane::global_config_plane_pool()
+        .snapshot_for(main_dir)
+        .ok();
+    let current_pol = snap_opt
+        .as_ref()
+        .map(|s| std::sync::Arc::clone(&s.policy))
+        .unwrap_or_else(|| std::sync::Arc::new(Policy::default()));
+    let current_obs = snap_opt
+        .as_ref()
+        .map(|s| std::sync::Arc::clone(&s.observability))
+        .unwrap_or_else(|| std::sync::Arc::new(maint_core::config::LoggingPolicy::default()));
     let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
 
     match action {
@@ -83,7 +91,7 @@ pub(crate) fn handle_maint_extensions(
                 "sessionAutoLifecycle": current_pol.session_governance.auto_lifecycle,
                 "subagentGc": current_pol.session_governance.subagent_gc,
                 "agentStorageGovernance": current_pol.agent_storage_governance,
-                "telemetryDigest": current_pol.telemetry_digest,
+                "telemetryDigest": current_obs.telemetry_digest,
             },
             "detectedPreset": current_pol.session_governance.detected_lifecycle_preset(),
         })),
@@ -181,6 +189,26 @@ pub(crate) fn handle_maint_extensions(
                 &current_pol,
                 true,
                 false,
+            )?;
+            Ok(serde_json::to_value(rep).map_err(MaintError::from)?)
+        }
+        "topology" => {
+            crate::ops_companion::build_topology_report_value(main_dir, out_dir, &current_pol)
+                .map_err(|e| DispatchErr::Protocol(-32000, e.to_string()))
+        }
+        "circuit_reset" => {
+            let eff_dry = mut_eff_dry(parsed.dry_run, parsed.approve, default_dry_run);
+            let id_raw = parsed.id.as_deref().ok_or_else(|| {
+                MaintError::InvalidConfig(
+                    "missing companion/task `id` for circuit_reset".to_owned(),
+                )
+            })?;
+            let rep = crate::ops_companion::reset_companion_circuit(
+                main_dir,
+                out_dir,
+                &current_pol,
+                id_raw,
+                eff_dry,
             )?;
             Ok(serde_json::to_value(rep).map_err(MaintError::from)?)
         }
@@ -307,7 +335,7 @@ pub(crate) fn handle_maint_extensions(
             let persisted = if mutated {
                 let changed =
                     apply_discovered_extensions_to_local_overlay(main_dir, &discovered, force)?;
-                let _ = maint_core::pool::global_policy_pool().force_reload(main_dir);
+                let _ = maint_core::config_plane::global_config_plane_pool().force_reload(main_dir);
                 changed
             } else {
                 false
@@ -547,6 +575,48 @@ fn handle_mutate_extensions(
             apply_list_extension_mutation(action, parsed, &mut simulated, &mut overlay_patches)?;
         }
         "set_component_policy" => {
+            if parsed.component.as_deref() == Some("telemetry_digest") {
+                let cfg_val = parsed.config.as_ref().ok_or_else(|| {
+                    MaintError::InvalidConfig("missing `config` object".to_owned())
+                })?;
+                let cur_obs = maint_core::config_plane::global_config_plane_pool()
+                    .snapshot_for(main_dir)
+                    .map(|s| (*s.observability).clone())
+                    .unwrap_or_default();
+                let next: TelemetryDigestCfg =
+                    merge_typed_component(&cur_obs.telemetry_digest, cfg_val, merge_objects)?;
+                next.validate()?;
+                let td_val = serde_json::to_value(&next).map_err(MaintError::from)?;
+                let mutated = !dry_run && approve;
+                if mutated {
+                    let lp_base = maint_core::HomePaths::new(main_dir).logging_policy();
+                    let _ = maint_core::pool::update_config_local_overlay(
+                        &lp_base,
+                        &[("/telemetryDigest", td_val.clone())],
+                        false,
+                    )?;
+                    maint_core::pool::global_logging_policy_cache().invalidate(main_dir);
+                    let _ =
+                        maint_core::config_plane::global_config_plane_pool().force_reload(main_dir);
+                }
+                let hot_reload = if mutated {
+                    signal_hot_reload(main_dir)
+                } else {
+                    json!({ "user": false, "sys": false })
+                };
+                return Ok(json!({
+                    "ok": true,
+                    "action": action,
+                    "dryRun": !mutated,
+                    "persisted": mutated,
+                    "loggingPolicyLocalPath": maint_core::HomePaths::new(main_dir)
+                        .logging_policy_local()
+                        .display()
+                        .to_string(),
+                    "telemetryDigest": td_val,
+                    "hotReloadSignaled": hot_reload,
+                }));
+            }
             apply_component_policy_mutation(
                 parsed,
                 merge_objects,
@@ -909,16 +979,6 @@ fn apply_component_policy_mutation(
                 "agent_storage_governance",
                 serde_json::to_value(&simulated.agent_storage_governance)
                     .map_err(MaintError::from)?,
-            ));
-        }
-        "telemetry_digest" => {
-            let next: TelemetryDigestCfg =
-                merge_typed_component(&simulated.telemetry_digest, cfg_val, merge_objects)?;
-            next.validate()?;
-            simulated.telemetry_digest = next;
-            overlay_patches.push((
-                "telemetry_digest",
-                serde_json::to_value(&simulated.telemetry_digest).map_err(MaintError::from)?,
             ));
         }
         "extras" => {

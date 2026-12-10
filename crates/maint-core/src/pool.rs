@@ -736,13 +736,10 @@ pub fn global_elevation_registry_cache() -> &'static ConfigSnapshotCache<Elevati
     GLOBAL_ELEVATION_REGISTRY_CACHE.get_or_init(|| ConfigSnapshotCache::new(8))
 }
 
-/// Stat+SHA256 cached loader for [`LoggingPolicy`], invalidating on `policy(.local).json` or `logging-policy(.local).json` changes.
+/// Stat+SHA256 cached loader for [`LoggingPolicy`], invalidating on `logging-policy(.local).json` changes.
 #[must_use]
 #[inline(never)]
 pub fn cached_logging_policy(main_dir: &Path) -> Arc<LoggingPolicy> {
-    let pol_base = main_dir.join(crate::config::catalog::REL_POLICY_JSON);
-    let pol_local = local_overlay_path(&pol_base)
-        .unwrap_or_else(|| main_dir.join(crate::config::catalog::REL_POLICY_LOCAL_JSON));
     let lp_base = main_dir
         .join(crate::config::catalog::DIR_CONFIG)
         .join(crate::config::catalog::FILE_LOGGING_POLICY_JSON);
@@ -754,12 +751,7 @@ pub fn cached_logging_policy(main_dir: &Path) -> Arc<LoggingPolicy> {
     global_logging_policy_cache()
         .get_or_load_with(
             main_dir,
-            &[
-                pol_base.as_path(),
-                pol_local.as_path(),
-                lp_base.as_path(),
-                lp_local.as_path(),
-            ],
+            &[lp_base.as_path(), lp_local.as_path()],
             false,
             || Ok(LoggingPolicy::load_or_default(main_dir)),
         )
@@ -827,19 +819,12 @@ pub fn cached_governance_matrix(matrix_path: &Path) -> Result<Arc<GovernanceMatr
     )
 }
 
-/// Stat+SHA256 cached loader for [`AgentCatalogDoc`], invalidating on `agent-catalog(.local).json` changes.
+/// Stat+SHA256 cached loader for [`AgentCatalogDoc`], invalidating on `catalog-overrides.local.json` changes.
 #[inline(never)]
 pub fn cached_agent_catalog(main_dir: &Path) -> Result<Arc<AgentCatalogDoc>> {
-    let base = main_dir
-        .join(crate::config::catalog::DIR_CONFIG)
-        .join(crate::config::catalog::FILE_AGENT_CATALOG_JSON);
-    let local = local_overlay_path(&base).unwrap_or_else(|| {
-        main_dir
-            .join(crate::config::catalog::DIR_CONFIG)
-            .join(crate::config::catalog::FILE_AGENT_CATALOG_LOCAL_JSON)
-    });
+    let ov = crate::config::HomePaths::new(main_dir).catalog_overrides_local();
     global_agent_catalog_cache()
-        .get_or_load_with(main_dir, &[base.as_path(), local.as_path()], false, || {
+        .get_or_load_with(main_dir, &[ov.as_path()], false, || {
             load_agent_catalog_doc(Some(main_dir))
         })
         .map(|s| s.value)
@@ -855,44 +840,29 @@ pub fn cached_elevation_registry(reg_path: &Path) -> Result<Arc<ElevationRegistr
     )
 }
 
-/// Compute a lightweight combined stat signature for auxiliary configuration overlays watched by daemons.
+/// Compute a lightweight combined stat signature for consolidated domain files watched by daemons.
 #[must_use]
 #[inline(never)]
 pub fn aux_configs_sig(main_dir: &Path, setup_dir: &Path, archive_dir: &Path) -> u128 {
     let cfg_dir = main_dir.join(crate::config::catalog::DIR_CONFIG);
+    let net_base = cfg_dir.join(crate::config::catalog::FILE_NETWORK_JSON);
+    let net_local = cfg_dir.join(crate::config::catalog::FILE_NETWORK_LOCAL_JSON);
     let lp_base = cfg_dir.join(crate::config::catalog::FILE_LOGGING_POLICY_JSON);
     let lp_local = cfg_dir.join(crate::config::catalog::FILE_LOGGING_POLICY_LOCAL_JSON);
-    let gov_base = cfg_dir.join(crate::config::catalog::FILE_GOVERNANCE_MATRIX_JSON);
-    let gov_local = cfg_dir.join(crate::config::catalog::FILE_GOVERNANCE_MATRIX_LOCAL_JSON);
-    let elev_base = cfg_dir.join(crate::config::catalog::FILE_ELEVATION_REGISTRY_JSON);
-    let elev_local = cfg_dir.join(crate::config::catalog::FILE_ELEVATION_REGISTRY_LOCAL_JSON);
-    let cat_base = cfg_dir.join(crate::config::catalog::FILE_AGENT_CATALOG_JSON);
-    let cat_local = cfg_dir.join(crate::config::catalog::FILE_AGENT_CATALOG_LOCAL_JSON);
-    let stacks_base = cfg_dir.join(crate::config::catalog::FILE_NETWORK_STACKS_JSON);
-    let stacks_local = cfg_dir.join(crate::config::catalog::FILE_NETWORK_STACKS_LOCAL_JSON);
-    let doh_cfg = cfg_dir.join(crate::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
-    let doh_cfg_local = cfg_dir.join(crate::config::catalog::FILE_DNS_DOH_CONFIG_LOCAL_JSON);
-    let doh_arch = archive_dir.join(crate::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
-    let _ = setup_dir;
+    let cat_ov = cfg_dir.join(crate::config::catalog::FILE_CATALOG_OVERRIDES_LOCAL_JSON);
+    let _ = (setup_dir, archive_dir);
     files_stat_sig(&[
+        net_base.as_path(),
+        net_local.as_path(),
         lp_base.as_path(),
         lp_local.as_path(),
-        gov_base.as_path(),
-        gov_local.as_path(),
-        elev_base.as_path(),
-        elev_local.as_path(),
-        cat_base.as_path(),
-        cat_local.as_path(),
-        stacks_base.as_path(),
-        stacks_local.as_path(),
-        doh_cfg.as_path(),
-        doh_cfg_local.as_path(),
-        doh_arch.as_path(),
+        cat_ov.as_path(),
     ])
 }
 
-/// Invalidate the 6 auxiliary cached configuration snapshot pools without resetting `global_policy_pool()` generation.
+/// Invalidate auxiliary cached configuration snapshot pools without resetting `global_policy_pool()` generation.
 pub fn invalidate_aux_config_caches(main_dir: &Path, setup_or_ports: &Path, archive_dir: &Path) {
+    crate::config_plane::global_config_plane_pool().invalidate(main_dir);
     global_logging_policy_cache().invalidate(main_dir);
     global_agent_catalog_cache().invalidate(main_dir);
     global_governance_cache()

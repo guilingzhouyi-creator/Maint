@@ -126,18 +126,23 @@ pub fn build_open_bus_discovery_payload(
             "otlpMetrics": format!("{base_url}/v1/otlp/metrics"),
             "runtimeDaemons": format!("{base_url}/v1/runtime/daemons"),
             "runtimeCapabilities": format!("{base_url}/v1/runtime/capabilities"),
+            "configDomains": format!("{base_url}/v1/config/domains"),
             "reportsAuditLatest": format!("{base_url}/v1/reports/audit-latest"),
             "reportsMemcache": format!("{base_url}/v1/reports/memcache{{?hours}}"),
             "reportsGcTrend": format!("{base_url}/v1/reports/gc-trend"),
             "reportsAuditHistory": format!("{base_url}/v1/reports/audit-history{{?limit}}"),
             "reportsLogs": format!("{base_url}/v1/reports/logs{{?hours,domain,level,component,opId,traceId,compact}}"),
             "logsHealth": format!("{base_url}/v1/logs/health"),
-            "otlpLogs": format!("{base_url}/v1/otlp/logs{{?hours,limit}}")
+            "otlpLogs": format!("{base_url}/v1/otlp/logs{{?hours,limit}}"),
+            "extensionsTopology": format!("{base_url}/v1/extensions/topology"),
+            "networkCompiled": format!("{base_url}/v1/network/compiled")
         },
         "mcpResources": [
             "maint://runtime/daemons",
             "maint://config/capabilities",
+            "maint://config/domains",
             "maint://config/catalog",
+            "maint://extensions/topology",
             "maint://reports/audit-latest",
             "maint://reports/autogc-latest",
             "maint://reports/memcache",
@@ -162,7 +167,7 @@ pub fn build_open_bus_discovery_payload(
             "dev.maint.telemetry.config.reloaded.v1",
             "dev.maint.telemetry.log.alert.v1"
         ],
-        "enableHint": "maint config patch --target policy --pointer /telemetry_digest/push/sse_enabled --json-value true --approve"
+        "enableHint": "maint config patch --target logging_policy --pointer /telemetryDigest/push/sse_enabled --json-value true --approve"
     })
 }
 
@@ -607,9 +612,107 @@ pub(super) fn handle_http_conn(
                 ),
             }
         }
+        "/v1/config/domains" => {
+            let domains =
+                maint_core::build_domain_inventory(&shared.main_dir, Some(&shared.out_dir));
+            let plane_meta = maint_core::global_config_plane_pool()
+                .snapshot_for(&shared.main_dir)
+                .ok();
+            let daemons =
+                maint_win32::build_daemon_status_payload(&shared.main_dir, &shared.out_dir);
+            let payload = json!({
+                "ok": true,
+                "schemaVersion": "1.0",
+                "maintHome": shared.main_dir.display().to_string(),
+                "outDir": shared.out_dir.display().to_string(),
+                "generations": plane_meta.as_ref().map(|s| s.generations),
+                "loadedFromLkg": plane_meta.as_ref().is_some_and(|s| s.loaded_from_lkg),
+                "lastError": plane_meta.as_ref().and_then(|s| s.last_error.clone()),
+                "domainsCount": domains.len(),
+                "domains": domains,
+                "daemons": {
+                    "sysConfigGeneration": daemons.pointer("/sysDaemon/snapshot/configGeneration").cloned().unwrap_or(Value::Null),
+                    "userConfigGeneration": daemons.pointer("/userDaemon/snapshot/configGeneration").cloned().unwrap_or(Value::Null),
+                    "sysHotReloadLkg": daemons.pointer("/sysDaemon/snapshot/hotReloadLkg").cloned().unwrap_or(Value::Null),
+                    "userHotReloadLkg": daemons.pointer("/userDaemon/snapshot/hotReloadLkg").cloned().unwrap_or(Value::Null),
+                }
+            });
+            write_json_response(&mut stream, "200 OK", &payload, cors_origin);
+        }
         "/v1/runtime/daemons" => {
             let payload =
                 maint_win32::build_daemon_status_payload(&shared.main_dir, &shared.out_dir);
+            write_json_response(&mut stream, "200 OK", &payload, cors_origin);
+        }
+        "/v1/extensions/topology" => {
+            let snap_opt = maint_core::config_plane::global_config_plane_pool()
+                .snapshot_for(&shared.main_dir)
+                .ok();
+            let mut eff_pol = snap_opt
+                .as_ref()
+                .map(|s| (*s.policy).clone())
+                .unwrap_or_default();
+            let admin_stacks = snap_opt
+                .as_ref()
+                .map(|s| s.network.stacks.clone())
+                .unwrap_or_default();
+            let ext_doc = maint_core::third_party::load_third_party_extensions(&shared.out_dir);
+            let _ =
+                maint_core::third_party::merge_user_extensions_into_policy(&mut eff_pol, &ext_doc);
+            let (merged_stacks, merge_warnings) =
+                maint_core::merge_network_stacks(&admin_stacks, &ext_doc.network_stacks);
+            let dag =
+                maint_core::third_party::build_extension_topology(&eff_pol, &merged_stacks).ok();
+            let user_st: Value =
+                read_json_no_bom(&OutPaths::new(&shared.out_dir).daemon_user_state())
+                    .unwrap_or(Value::Null);
+            let payload = json!({
+                "ok": true,
+                "dag": dag,
+                "mergeWarnings": merge_warnings,
+                "liveCompanions": user_st.get("companions").cloned().unwrap_or_else(|| json!([])),
+                "liveTasks": user_st.get("monitoredTasks").cloned().unwrap_or_else(|| json!([])),
+            });
+            write_json_response(&mut stream, "200 OK", &payload, cors_origin);
+        }
+        "/v1/network/compiled" => {
+            let snap_opt = maint_core::config_plane::global_config_plane_pool()
+                .snapshot_for(&shared.main_dir)
+                .ok();
+            let net_cfg = snap_opt
+                .as_ref()
+                .map(|s| (*s.network).clone())
+                .unwrap_or_default();
+            let ext_doc = maint_core::third_party::load_third_party_extensions(&shared.out_dir);
+            let (merged_stacks, merge_warnings) =
+                maint_core::merge_network_stacks(&net_cfg.stacks, &ext_doc.network_stacks);
+            let upstream_port = net_cfg.resolve_proxy_ports().0;
+            let resolved_envs =
+                maint_core::resolve_all_companion_network_envs(upstream_port, &merged_stacks);
+            let ring_dir = OutPaths::new(&shared.out_dir).network_lkg_ring_dir();
+            let lkg_history = maint_core::LkgCompileRing::list_entries(&ring_dir);
+            let latest_snapshot = maint_core::LkgCompileRing::load_generation(&ring_dir, None)
+                .ok()
+                .map(|s| {
+                    json!({
+                        "generation": s.generation,
+                        "compiledAtUtc": s.compiled_at_utc,
+                        "profileSha256": s.profile_sha256,
+                        "sourceSha256": s.source_sha256,
+                        "conflicts": s.conflicts,
+                        "provenance": s.provenance,
+                        "mergedStackIds": s.merged_stack_ids,
+                    })
+                });
+            let payload = json!({
+                "ok": true,
+                "upstreamPort": upstream_port,
+                "stackCount": merged_stacks.stacks.len(),
+                "mergeWarnings": merge_warnings,
+                "resolvedEnvs": resolved_envs,
+                "lkgHistory": lkg_history,
+                "latestSnapshot": latest_snapshot,
+            });
             write_json_response(&mut stream, "200 OK", &payload, cors_origin);
         }
         "/v1/runtime/capabilities" => {
@@ -625,13 +728,11 @@ pub(super) fn handle_http_conn(
                 "configsPresent": {
                     "policy": hp.policy().is_file(),
                     "policyLocal": hp.policy_local().is_file(),
+                    "network": hp.network().is_file(),
+                    "networkLocal": hp.network_local().is_file(),
                     "loggingPolicy": hp.logging_policy().is_file(),
-                    "ports": hp.ports_config().is_file(),
-                    "dnsDoh": hp.dns_doh_config().is_file(),
-                    "networkStacks": hp.network_stacks().is_file(),
-                    "agentCatalog": hp.agent_catalog().is_file(),
-                    "governanceMatrix": hp.governance_matrix().is_file(),
-                    "elevationRegistry": hp.elevation_registry().is_file(),
+                    "loggingPolicyLocal": hp.logging_policy_local().is_file(),
+                    "catalogOverridesLocal": hp.catalog_overrides_local().is_file(),
                     "thirdPartyExtensions": OutPaths::new(&shared.out_dir).third_party_extensions().is_file(),
                 }
             });
@@ -754,15 +855,21 @@ pub(super) fn handle_http_conn(
                 &opts,
             ) {
                 Ok(an) => {
+                    let cfg_gens = maint_core::global_config_plane_pool()
+                        .snapshot_for(&shared.main_dir)
+                        .ok()
+                        .map(|s| s.generations);
                     let payload = if compact {
                         let mut v = crate::logs::format_logs_agent_summary_value(&an, &op_id);
                         if let Some(m) = v.as_object_mut() {
                             m.insert("ok".to_owned(), json!(true));
+                            m.insert("configGenerations".to_owned(), json!(cfg_gens));
                         }
                         v
                     } else {
                         json!({
                             "ok": true,
+                            "configGenerations": cfg_gens,
                             "analytics": an,
                         })
                     };

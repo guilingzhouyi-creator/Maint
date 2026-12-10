@@ -796,6 +796,12 @@ pub struct ScheduledTaskTemplateSpec {
     /// Dedicated component log channel override (defaults to `ext-task:<id>` for custom tasks).
     #[serde(default)]
     pub log_component: String,
+    /// Optional upstream dependencies checked before task execution/watch recovery.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<crate::lifecycle::DependencySpec>,
+    /// Unified circuit breaker policy for monitored task restarts.
+    #[serde(default)]
+    pub circuit_breaker: crate::lifecycle::CircuitBreakerPolicyCfg,
 }
 
 impl Default for ScheduledTaskTemplateSpec {
@@ -825,6 +831,8 @@ impl Default for ScheduledTaskTemplateSpec {
             optional: false,
             owner: String::new(),
             log_component: String::new(),
+            depends_on: Vec::new(),
+            circuit_breaker: crate::lifecycle::CircuitBreakerPolicyCfg::default(),
         }
     }
 }
@@ -1001,7 +1009,50 @@ impl ScheduledTaskTemplateSpec {
                 self.id
             )));
         }
+        self.circuit_breaker
+            .validate(&format!("tasks_catalog[`{}`]", self.id))?;
         Ok(())
+    }
+}
+
+impl crate::lifecycle::ManagedResourceSpec for ScheduledTaskTemplateSpec {
+    fn unit_id(&self) -> &str {
+        &self.id
+    }
+
+    fn resource_kind(&self) -> crate::lifecycle::ManagedResourceKind {
+        crate::lifecycle::ManagedResourceKind::ScheduledTask
+    }
+
+    fn unit_owner(&self) -> &str {
+        self.resolved_owner()
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn spec_fingerprint(&self) -> u64 {
+        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        crate::sync::sha256_bytes_raw(&bytes)
+            .get(..8)
+            .and_then(|s| s.try_into().ok())
+            .map_or(0, u64::from_le_bytes)
+    }
+
+    fn unit_dependencies(&self) -> &[crate::lifecycle::DependencySpec] {
+        &self.depends_on
+    }
+
+    fn circuit_policy(&self) -> crate::lifecycle::CircuitBreakerPolicyCfg {
+        let mut pol = self.circuit_breaker;
+        if self.health_check.enabled && self.health_check.max_consecutive_failures > 0 {
+            pol.failure_threshold = self.health_check.max_consecutive_failures;
+        }
+        if self.health_check.restart_cooldown_sec >= 30 {
+            pol.cooldown_base_sec = self.health_check.restart_cooldown_sec;
+        }
+        pol
     }
 }
 
@@ -1413,6 +1464,62 @@ impl CompanionWatchReloadCfg {
     }
 }
 
+/// Optional Win32 Job Object containment & timeout settings for companion child commands.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ProcessIsolationCfg {
+    /// Attach spawned start/stop/recovery commands to a tracked Win32 Job Object.
+    pub use_job_object: bool,
+    /// When `true` alongside `stop_on_daemon_exit`, attach `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+    /// Must remain `false` for zero-downtime live companions across `maint deploy` daemon restarts.
+    pub kill_on_daemon_exit: bool,
+    /// Optional memory commit ceiling in MiB enforced per job when `use_job_object = true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit_mb: Option<u64>,
+    /// Optional CPU rate percentage cap (`1..=100`) enforced when `use_job_object = true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_rate_pct: Option<u32>,
+    /// Timeout in seconds for spawned companion lifecycle/reload worker commands (`0` => default 120s).
+    pub execution_timeout_sec: u64,
+}
+
+impl Default for ProcessIsolationCfg {
+    fn default() -> Self {
+        Self {
+            use_job_object: true,
+            kill_on_daemon_exit: false,
+            memory_limit_mb: None,
+            cpu_rate_pct: None,
+            execution_timeout_sec: 120,
+        }
+    }
+}
+
+impl ProcessIsolationCfg {
+    #[must_use]
+    pub fn resolved_execution_timeout_sec(&self) -> u64 {
+        or_pos_u64(self.execution_timeout_sec, 120).clamp(10, 1800)
+    }
+
+    pub fn validate(&self, comp_id: &str) -> Result<()> {
+        if let Some(pct) = self.cpu_rate_pct {
+            if pct == 0 || pct > 100 {
+                return Err(MaintError::InvalidConfig(format!(
+                    "companion_supervisors[`{comp_id}`].isolation.cpu_rate_pct must be 1..=100 (got {pct})"
+                )));
+            }
+        }
+        if let Some(mem) = self.memory_limit_mb {
+            if mem < 16 {
+                return Err(MaintError::InvalidConfig(format!(
+                    "companion_supervisors[`{comp_id}`].isolation.memory_limit_mb must be >= 16 (got {mem})"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Declarative dependency-coupled companion service supervisor managed by `maintd-user` and `maint companion`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -1461,6 +1568,21 @@ pub struct CompanionSupervisorSpec {
     /// Optional reference to a declared `NetworkStackSpec.id` controlling companion env/routing policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_stack_id: Option<String>,
+    /// Optional DAG upstream dependencies (`companion_healthy`, `network_stack_ready`, `tcp_port_open`, etc.).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends_on: Vec<crate::lifecycle::DependencySpec>,
+    /// Optional startup readiness gate probe (masks early liveness faults during slow boot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_probe: Option<crate::lifecycle::ProbeSpec>,
+    /// Optional readiness probes gating downstream DAG dependents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub readiness_probes: Vec<crate::lifecycle::ProbeSpec>,
+    /// Unified circuit breaker and exponential backoff policy.
+    #[serde(default)]
+    pub circuit_breaker: crate::lifecycle::CircuitBreakerPolicyCfg,
+    /// Win32 Job Object containment & worker timeout policy (`kill_on_daemon_exit = false` by default).
+    #[serde(default)]
+    pub isolation: ProcessIsolationCfg,
 }
 
 impl Default for CompanionSupervisorSpec {
@@ -1496,6 +1618,11 @@ impl Default for CompanionSupervisorSpec {
             app_log_retention: None,
             watch_reload: None,
             network_stack_id: None,
+            depends_on: Vec::new(),
+            startup_probe: None,
+            readiness_probes: Vec::new(),
+            circuit_breaker: crate::lifecycle::CircuitBreakerPolicyCfg::default(),
+            isolation: ProcessIsolationCfg::default(),
         }
     }
 }
@@ -1563,6 +1690,57 @@ impl CompanionSupervisorSpec {
         } else {
             self.probe_interval_sec.clamp(3, 300)
         }
+    }
+
+    /// Project legacy `dep_*` / `network_stack_id` fields alongside explicit `depends_on` into one canonical DAG list.
+    #[must_use]
+    pub fn effective_dependencies(&self) -> Vec<crate::lifecycle::DependencySpec> {
+        use crate::lifecycle::{DependencyKind, DependencySpec};
+        let mut out = self.depends_on.clone();
+        if self.dep_port > 0 {
+            let target = DependencyKind::TcpPortOpen {
+                host: self.resolved_dep_host().to_owned(),
+                port: self.dep_port,
+            };
+            if !out.iter().any(|d| d.target == target) {
+                out.push(DependencySpec {
+                    target,
+                    required: true,
+                    startup_only: false,
+                });
+            }
+        }
+        let proc_name = self.dep_process_name.trim();
+        if !proc_name.is_empty() {
+            let target = DependencyKind::ProcessRunning {
+                image: proc_name.to_owned(),
+            };
+            if !out.iter().any(|d| d.target == target) {
+                out.push(DependencySpec {
+                    target,
+                    required: true,
+                    startup_only: false,
+                });
+            }
+        }
+        if let Some(nsid) = self
+            .network_stack_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let target = DependencyKind::NetworkStackReady {
+                id: nsid.to_owned(),
+            };
+            if !out.iter().any(|d| d.target == target) {
+                out.push(DependencySpec {
+                    target,
+                    required: false,
+                    startup_only: true,
+                });
+            }
+        }
+        out
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1633,7 +1811,60 @@ impl CompanionSupervisorSpec {
                 )));
             }
         }
+        if let Some(ref sp) = self.startup_probe {
+            sp.validate(&format!(
+                "companion_supervisors[`{}`].startup_probe",
+                self.id
+            ))?;
+        }
+        for rp in &self.readiness_probes {
+            rp.validate(&format!(
+                "companion_supervisors[`{}`].readiness_probes",
+                self.id
+            ))?;
+        }
+        self.circuit_breaker
+            .validate(&format!("companion_supervisors[`{}`]", self.id))?;
+        self.isolation.validate(&self.id)?;
         Ok(())
+    }
+}
+
+impl crate::lifecycle::ManagedResourceSpec for CompanionSupervisorSpec {
+    fn unit_id(&self) -> &str {
+        &self.id
+    }
+
+    fn resource_kind(&self) -> crate::lifecycle::ManagedResourceKind {
+        crate::lifecycle::ManagedResourceKind::Companion
+    }
+
+    fn unit_owner(&self) -> &str {
+        self.resolved_owner()
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    fn spec_fingerprint(&self) -> u64 {
+        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        crate::sync::sha256_bytes_raw(&bytes)
+            .get(..8)
+            .and_then(|s| s.try_into().ok())
+            .map_or(0, u64::from_le_bytes)
+    }
+
+    fn unit_dependencies(&self) -> &[crate::lifecycle::DependencySpec] {
+        &self.depends_on
+    }
+
+    fn circuit_policy(&self) -> crate::lifecycle::CircuitBreakerPolicyCfg {
+        let mut pol = self.circuit_breaker;
+        if self.restart_cooldown_sec > 0 {
+            pol.cooldown_base_sec = self.restart_cooldown_sec;
+        }
+        pol
     }
 }
 

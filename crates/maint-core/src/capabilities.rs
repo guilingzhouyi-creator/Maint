@@ -1,7 +1,4 @@
-use crate::config::{
-    ElevationRegistry, GovernanceMatrix, LoggingPolicy, NetworkProfileCfg, Policy, PortsConfig,
-    ThresholdsCfg,
-};
+use crate::config::{LoggingPolicy, NetworkProfileCfg, Policy, PortsConfig, ThresholdsCfg};
 use crate::error::Result;
 use crate::sync::write_atomic_utf8;
 use serde::{Deserialize, Serialize};
@@ -320,9 +317,6 @@ pub fn init_maint_home_with_network(
         output_dir: registry.out_dir.clone(),
         system_drive: registry.system_drive.clone(),
         dev_drive_root: String::new(),
-        elevation_registry_path: r"config\elevation-registry.json".to_owned(),
-        logging_policy_path: r"config\logging-policy.json".to_owned(),
-        governance_matrix_path: r"config\governance-matrix.json".to_owned(),
         protected_prefixes: vec![
             home_ref.display().to_string(),
             r"%USERPROFILE%\Documents".to_owned(),
@@ -360,51 +354,46 @@ pub fn init_maint_home_with_network(
         .cloned()
         .unwrap_or_else(|| "auto".to_owned());
 
-    let mut extra_ports_doc: Option<PortsConfig> = None;
+    let mut net_cfg = crate::config::NetworkConfig::default();
     let mut notice: Option<String> = None;
     match &net_mode {
         NetworkInitMode::Managed => {
-            policy.network_ssot_path = r"config\ports.json".to_owned();
-            policy.network_profile = NetworkProfileCfg::preset_local_ports();
-            extra_ports_doc = Some(PortsConfig::build_neutral_managed_template(
+            net_cfg.profile = NetworkProfileCfg::preset_local_ports();
+            net_cfg.ports = PortsConfig::build_neutral_managed_template(
                 &registry.network_disclosure.discovered_listeners,
-            ));
+            );
         }
         NetworkInitMode::Preset(preset) => {
             let p_low = preset.trim().to_ascii_lowercase();
             if p_low == "proxypair_doh" || p_low == "proxypair" {
-                policy.network_ssot_path = r"config\ports.json".to_owned();
-                policy.network_profile = NetworkProfileCfg::preset_proxypair();
-                extra_ports_doc = Some(PortsConfig::preset_proxypair());
+                net_cfg.profile = NetworkProfileCfg::preset_proxypair();
+                net_cfg.ports = PortsConfig::preset_proxypair();
             } else if p_low == "auto_proxy" || p_low == "auto" {
-                policy.network_ssot_path = r"config\ports.json".to_owned();
-                policy.network_profile = NetworkProfileCfg::preset_auto_proxy();
-                extra_ports_doc = Some(PortsConfig::build_neutral_managed_template(
+                net_cfg.profile = NetworkProfileCfg::preset_auto_proxy();
+                net_cfg.ports = PortsConfig::build_neutral_managed_template(
                     &registry.network_disclosure.discovered_ports(),
-                ));
+                );
             } else if p_low == "local_ports" || p_low == "local" {
-                policy.network_ssot_path = r"config\ports.json".to_owned();
-                policy.network_profile = NetworkProfileCfg::preset_local_ports();
-                extra_ports_doc = Some(PortsConfig::build_neutral_managed_template(
+                net_cfg.profile = NetworkProfileCfg::preset_local_ports();
+                net_cfg.ports = PortsConfig::build_neutral_managed_template(
                     &registry.network_disclosure.discovered_ports(),
-                ));
+                );
             } else {
-                policy.network_profile = NetworkProfileCfg::default();
-                policy.network_profile.managed_by_user = Some(false);
+                net_cfg.profile = NetworkProfileCfg::default();
+                net_cfg.profile.managed_by_user = Some(false);
             }
         }
         NetworkInitMode::Skip => {
-            policy.network_profile = NetworkProfileCfg::default();
-            policy.network_profile.managed_by_user = Some(false);
+            net_cfg.profile = NetworkProfileCfg::default();
+            net_cfg.profile.managed_by_user = Some(false);
         }
         NetworkInitMode::Ask => {
-            policy.network_profile = NetworkProfileCfg::default();
+            net_cfg.profile = NetworkProfileCfg::default();
             if registry.network_disclosure.disclosure_needed {
                 notice = Some(registry.network_disclosure.prompt_summary.clone());
             }
         }
     }
-    let net_elev_enabled = policy.network_profile.enabled;
     policy.memory_bridge.enabled = Some(registry.memory_bridge_available);
     policy.autogc = crate::config::AutoGcCfg {
         auto_safe_tier1: false,
@@ -412,47 +401,24 @@ pub fn init_maint_home_with_network(
         watermark_red_gb: crate::config::DEFAULT_WATERMARK_RED_GB,
         ..Default::default()
     };
-    policy.runtime_monitoring.trend_max_rows = crate::config::DEFAULT_TREND_MAX_ROWS;
-    policy.runtime_monitoring.trend_min_interval_sec =
-        crate::config::DEFAULT_TREND_MIN_INTERVAL_SEC;
     policy.validate()?;
+    net_cfg.validate()?;
 
-    let mut files: Vec<(&str, String)> = vec![
+    let obs_cfg = LoggingPolicy::default();
+    let files: Vec<(&str, String)> = vec![
         (
-            "policy.json",
+            crate::config::catalog::FILE_POLICY_JSON,
             format!("{}\n", serde_json::to_string_pretty(&policy)?),
         ),
         (
-            "logging-policy.json",
-            format!(
-                "{}\n",
-                serde_json::to_string_pretty(&LoggingPolicy::default())?
-            ),
+            crate::config::catalog::FILE_NETWORK_JSON,
+            format!("{}\n", serde_json::to_string_pretty(&net_cfg)?),
         ),
         (
-            "elevation-registry.json",
-            format!(
-                "{}\n",
-                serde_json::to_string_pretty(&ElevationRegistry::default_for_capabilities(
-                    net_elev_enabled,
-                    home_ref,
-                ))?
-            ),
-        ),
-        (
-            "governance-matrix.json",
-            format!(
-                "{}\n",
-                serde_json::to_string_pretty(&GovernanceMatrix::default_baseline())?
-            ),
+            crate::config::catalog::FILE_LOGGING_POLICY_JSON,
+            format!("{}\n", serde_json::to_string_pretty(&obs_cfg)?),
         ),
     ];
-    if let Some(ports_cfg) = extra_ports_doc {
-        files.push((
-            "ports.json",
-            format!("{}\n", serde_json::to_string_pretty(&ports_cfg)?),
-        ));
-    }
 
     for (name, body) in files {
         let p = cfg_dir.join(name);
@@ -499,12 +465,12 @@ pub struct UpgradeSsotPlan {
     pub warnings: Vec<String>,
 }
 
-/// Stage machine-agnostic SSOT baseline updates (`governance-matrix.json`, missing `agent-catalog.json` /
-/// `logging-policy.json` / `elevation-registry.json`) without clobbering existing `policy.json` or `*.local.json`.
+/// Stage missing consolidated baseline manifests (`network.json`, `logging-policy.json`)
+/// without clobbering existing `policy(.local).json`, `network.local.json`, or `logging-policy.local.json`.
 pub fn build_upgrade_ssot_files(
     stage_dir: &Path,
     target_home: &Path,
-    cap: &CapabilityRegistry,
+    _cap: &CapabilityRegistry,
 ) -> Result<UpgradeSsotPlan> {
     let target_hp = crate::HomePaths::new(target_home);
     let stage_hp = crate::HomePaths::new(stage_dir);
@@ -512,48 +478,16 @@ pub fn build_upgrade_ssot_files(
     fs::create_dir_all(&stage_cfg)?;
 
     let mut plan = UpgradeSsotPlan::default();
-    let baseline_gm = GovernanceMatrix::default_baseline();
-    let cur_gm =
-        crate::sync::read_json_no_bom::<GovernanceMatrix>(&target_hp.governance_matrix()).ok();
-    let gm_needs_refresh = match cur_gm {
-        None => true,
-        Some(ref gm) => {
-            gm.schema < baseline_gm.schema
-                || gm.constraints.len() != baseline_gm.constraints.len()
-                || gm
-                    .constraints
-                    .iter()
-                    .zip(baseline_gm.constraints.iter())
-                    .any(|(a, b)| a.id != b.id || a.tier != b.tier || a.rule != b.rule)
-        }
-    };
-    if gm_needs_refresh {
-        let out_p = stage_hp.governance_matrix();
-        let body = format!("{}\n", serde_json::to_string_pretty(&baseline_gm)?);
-        write_atomic_utf8(&out_p, &body)?;
-        plan.staged_files.push((
-            crate::config::catalog::REL_GOVERNANCE_MATRIX_JSON.to_owned(),
-            out_p,
-        ));
-        plan.updated_keys.push("governance_matrix".to_owned());
-    }
-
-    if !target_hp.agent_catalog().is_file() {
-        let out_p = stage_hp.agent_catalog();
+    if !target_hp.network().is_file() {
+        let out_p = stage_hp.network();
         let body = format!(
             "{}\n",
-            serde_json::to_string_pretty(crate::config::default_agent_catalog_doc())?
+            serde_json::to_string_pretty(&crate::config::NetworkConfig::default())?
         );
         write_atomic_utf8(&out_p, &body)?;
-        plan.staged_files.push((
-            format!(
-                "{}\\{}",
-                crate::config::catalog::REL_CONFIG_DIR,
-                crate::config::catalog::FILE_AGENT_CATALOG_JSON
-            ),
-            out_p,
-        ));
-        plan.updated_keys.push("agent_catalog".to_owned());
+        plan.staged_files
+            .push((crate::config::catalog::REL_NETWORK_JSON.to_owned(), out_p));
+        plan.updated_keys.push("network".to_owned());
     }
 
     if !target_hp.logging_policy().is_file() {
@@ -570,26 +504,19 @@ pub fn build_upgrade_ssot_files(
         plan.updated_keys.push("logging_policy".to_owned());
     }
 
-    if !target_hp.elevation_registry().is_file() {
-        let home_ref = if cap.maint_home.trim().is_empty() {
-            target_home
-        } else {
-            Path::new(&cap.maint_home)
-        };
-        let out_p = stage_hp.elevation_registry();
-        let body = format!(
-            "{}\n",
-            serde_json::to_string_pretty(&ElevationRegistry::default_for_capabilities(
-                cap.proxy_stack.configured,
-                home_ref,
-            ))?
-        );
-        write_atomic_utf8(&out_p, &body)?;
-        plan.staged_files.push((
-            crate::config::catalog::REL_ELEVATION_REGISTRY_JSON.to_owned(),
-            out_p,
-        ));
-        plan.updated_keys.push("elevation_registry".to_owned());
+    for legacy_file in [
+        crate::config::catalog::FILE_PORTS_JSON,
+        crate::config::catalog::FILE_DNS_DOH_CONFIG_JSON,
+        crate::config::catalog::FILE_NETWORK_STACKS_JSON,
+        crate::config::catalog::FILE_GOVERNANCE_MATRIX_JSON,
+        crate::config::catalog::FILE_ELEVATION_REGISTRY_JSON,
+        crate::config::catalog::FILE_AGENT_CATALOG_JSON,
+    ] {
+        if target_hp.config_dir().join(legacy_file).is_file() {
+            plan.warnings.push(format!(
+                "legacy config file `config\\{legacy_file}` detected; run `maint config migrate --approve` to consolidate cleanly"
+            ));
+        }
     }
 
     if let Ok(raw_pol) = crate::sync::read_json_no_bom::<serde_json::Value>(&target_hp.policy()) {

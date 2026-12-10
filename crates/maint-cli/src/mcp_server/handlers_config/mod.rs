@@ -13,6 +13,7 @@ pub(crate) use zones::handle_maint_zones;
 struct ConfigArgs {
     action: Option<String>,
     target: Option<String>,
+    domain: Option<String>,
     pointer: Option<String>,
     view: Option<String>,
     fix: Option<bool>,
@@ -92,6 +93,7 @@ pub(crate) fn commit_overlay_with_reload(
     let mutated = !dry_run && approve;
     if mutated && !patches.is_empty() {
         let _ = maint_core::pool::update_policy_local_overlay(main_dir, patches)?;
+        let _ = maint_core::config_plane::global_config_plane_pool().force_reload(main_dir);
     }
     let hot_reload = if mutated {
         signal_hot_reload(main_dir)
@@ -113,6 +115,11 @@ pub(super) fn handle_maint_config(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let domain_opt = parsed
+        .domain
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let pointer_opt = parsed.pointer.as_deref();
     let view = parsed.view.as_deref().unwrap_or("effective");
     let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
@@ -121,7 +128,11 @@ pub(super) fn handle_maint_config(
 
     match action {
         "inventory" => Ok(config_inventory(main_dir)?),
-        "schema" => Ok(config_schema_summary(main_dir, target_opt)?),
+        "domains" => {
+            let out_dir = maint_core::discovery::resolve_out_dir_from_home(main_dir, None);
+            Ok(config_domains(main_dir, &out_dir)?)
+        }
+        "schema" => Ok(config_schema_summary(main_dir, target_opt, domain_opt)?),
         "doctor" => {
             let out_dir = maint_core::discovery::resolve_out_dir_from_home(main_dir, None);
             let fix = parsed.fix.unwrap_or(false);
@@ -145,12 +156,14 @@ pub(super) fn handle_maint_config(
             }
             Ok(res)
         }
-        "get" => {
-            let target = target_opt.unwrap_or("policy");
-            Ok(config_get(main_dir, target, pointer_opt, view)?)
-        }
+        "get" => Ok(config_get(
+            main_dir,
+            target_opt,
+            domain_opt,
+            pointer_opt,
+            view,
+        )?),
         "validate" | "set" | "patch" => {
-            let target = target_opt.unwrap_or("policy");
             let val = parsed.value.ok_or_else(|| {
                 DispatchErr::Protocol(
                     -32602,
@@ -167,7 +180,8 @@ pub(super) fn handle_maint_config(
             };
             let mut res = config_patch_or_set(
                 main_dir,
-                target,
+                target_opt,
+                domain_opt,
                 pointer_opt,
                 val,
                 eff_merge,
@@ -189,9 +203,14 @@ pub(super) fn handle_maint_config(
             Ok(res)
         }
         "reset_overlay" => {
-            let target = target_opt.unwrap_or("policy");
-            let ptrs: Vec<&str> = pointer_opt.map_or_else(Vec::new, |p| vec![p]);
-            let mut res = config_reset_overlay(main_dir, target, &ptrs, dry_run, approve)?;
+            let mut res = config_reset_overlay(
+                main_dir,
+                target_opt,
+                domain_opt,
+                pointer_opt,
+                dry_run,
+                approve,
+            )?;
             let persisted = res
                 .get("persisted")
                 .and_then(Value::as_bool)

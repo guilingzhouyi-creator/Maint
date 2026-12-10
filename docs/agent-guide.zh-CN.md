@@ -51,11 +51,11 @@ maint-core  <──  maint-win32  <──  maint-sessions  <──┐
 1. 先调 `maint --home <MAINT_HOME> capabilities --format json`（或读 MCP `maint://config/capabilities`）摸清磁盘、Dev Drive、GPU、当前网络预设与 AI 存储。
 2. 跑一次轻量体检：`maint --home <MAINT_HOME> audit --scope Quick --no-wsl --agent-summary`（或按需查 `Network` / `Security` / `Context`）。
 3. 查历史趋势与日志用 `maint report <memcache|gc|logs [--scope core|third_party]>`、`maint digest` 或 MCP `maint_reports`，避免无谓重扫硬盘。
-4. 查改全部 9 类核心配置走 `maint config <inventory|get|schema|doctor|patch|reset-overlay|split-local>` 或 MCP `maint_config`（受保护前缀与安全下限始终锁定，配置备份统一落入 `<out_dir>\backups\config`）。
+4. 查改全部 5 个物理配置目标（8 个逻辑配置域）走 `maint config <domains|inventory|get|schema|doctor|patch|reset-overlay|split-local|migrate>` 或 MCP `maint_config`（受保护前缀与安全下限始终锁定，配置备份统一落入 `<out_dir>\backups\config`）。
 
 ### Step B — 严守网络中立与 Dual-IL 权限墙
 
-- 新主目录默认保持 `network_profile.enabled = false`（`neutral`），并通过 `capabilities.networkDisclosure` 公示现有监听端口。未经用户明确确认不要强开预设，配置切换走 `init --network-mode`、`maint_net_config`、`maint net-stacks` 或 `maint tz-probe [--deep]`。
+- 新主目录默认在 `config\network(.local).json` 保持 `network.profile.enabled = false`（`neutral`），并通过 `capabilities.networkDisclosure` 公示现有监听端口。未经用户明确确认不要强开预设，配置切换走 `init --network-mode`、`maint_net_config`、`maint net-stacks` 或 `maint tz-probe [--deep]`。
 - 写入 `<out_dir>\config\third-party-extensions.json` 的用户态伴生服务和网络栈仅在 Medium IL 下生效，且拦截 Shell 跳板与核心 `\Maint-*` 覆盖；High-IL `maintd-sys.exe` **绝不读取用户可写文件**，只消费管理员授权编译的 `.pbprofile`。
 
 ### Step C — 变更一律走可逆计划流（`T1 -> T3`）
@@ -73,7 +73,7 @@ maint-core  <──  maint-win32  <──  maint-sessions  <──┐
 - **继续通过 `maint_analytics` 间接重导出引用 `maint_sessions`**：`v1.0.0` 已移除通配重导出，消费方请直接在 `Cargo.toml` 显式依赖 `maint-sessions`。
 - **新增兼容别名、双读回退或遗留品牌/代理词**：`v1.0.0-clean-contract` 已把 `max_serde_aliases`、`max_cli_aliases` 与 `max_dual_read_fallbacks` 全锁为 `0`，请跑 `maint-dev compat gate` 核验。
 - **使用 `.unwrap()` / `.expect()` / `panic!()`**：全工作区编译红线直接 `deny`，必须返回 `MaintError` 或显式安全回退。
-- **硬编码个人路径或放宽基线 SLA**：本机特定配置写进 `*.local.json`；遇到慢路径必须优化代码而不是调大 `benches/baseline.json` 阈值；修改 `CON-*` 规则时务必同步 `governance-matrix.json`（由 `ssot_drift` 把关）。
+- **硬编码个人路径或放宽基线 SLA**：本机特定配置写进 `*.local.json`；遇到慢路径必须优化代码而不是调大 `benches/baseline.json` 阈值；修改 `CON-*` 规则时务必同步内建 `GovernanceMatrix::default_baseline()`（由 `ssot_drift` 把关）。
 
 ---
 

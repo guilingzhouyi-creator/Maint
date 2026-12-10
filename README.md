@@ -13,7 +13,7 @@ Read-only by default, reversible on disk, and native to any MCP 2.0 coding agent
 
 **[Docs](docs/README.md)** &nbsp;·&nbsp; **[Quick start](#quick-start)** &nbsp;·&nbsp; **[Changelog](CHANGELOG.md)** &nbsp;·&nbsp; **[For AI Agents](AGENTS.md)** &nbsp;·&nbsp; **[Security](SECURITY.md)** &nbsp;·&nbsp; **English** · [简体中文](README.zh-CN.md)
 
-<sub>Last Verified: 2026-12-10 (`v1.3.0`) · Release: [`v1.3.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v1.3.0) · [Download `maint-v1.3.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.3.0/maint-v1.3.0-win64.zip) · [SHA256SUMS](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.3.0/SHA256SUMS-v1.3.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.3.0/maint-v1.3.0-sbom.cdx.json)</sub>
+<sub>Last Verified: 2026-12-10 (`v1.4.0`) · Release: [`v1.4.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v1.4.0) · [Download `maint-v1.4.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.4.0/maint-v1.4.0-win64.zip) · [SHA256SUMS](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.4.0/SHA256SUMS-v1.4.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.4.0/maint-v1.4.0-sbom.cdx.json)</sub>
 
 </div>
 
@@ -29,7 +29,7 @@ Running dozens of dev toolchains, local proxy bridges, background services, and 
 - **Zero-wear storage optimization**: 4-zone interleaved AutoGC scheduling and `< 0.1 ms` NTFS USN Change Journal cursors skip clean volumes, while `ComputeGuard` yields to batteries, fullscreen apps, and warm NVMe drives.
 - **Silent Dual-IL background daemons**: Windowless Medium-IL `maintd-user.exe` and optional High-IL `maintd-sys.exe` replace flashing console windows and ad-hoc UAC prompts.
 - **Supervised companions & declarative network stacks**: Host user-scope services in `third-party-extensions.json` with HTTP/JSON liveness probes, debounced hot-reload, TTL pauses, isolated `EXT` logs, and compiled `.pbprofile` routing with process aliases.
-- **AI-native MCP 2.0 & Open Telemetry Bus**: Cold-start stdio `maint mcp-serve` (`Core` / `Standard` / `Full`), a 9-config JSON-Pointer overlay plane with `config doctor`, lossless SQLite FTS5 + `.maintpack` session vaults, and headless CloudEvents / OpenMetrics / OTLP / SSE streams.
+- **AI-native MCP 2.0 & Open Telemetry Bus**: Cold-start stdio `maint mcp-serve` (`Core` / `Standard` / `Full`), a 5-target / 8-domain JSON-Pointer overlay plane with `config doctor`, lossless SQLite FTS5 + `.maintpack` session vaults, and headless CloudEvents / OpenMetrics / OTLP / SSE streams.
 
 If you run a single stock Windows VM with no background agents, heavy build caches, or proxy routing, Windows built-in maintenance is plenty. If your workstation runs AI agents and dev toolchains all day, Maint keeps the host fast, observable, and safe to automate.
 
@@ -37,9 +37,9 @@ If you run a single stock Windows VM with no background agents, heavy build cach
 
 ## Quick start
 
-**1 · Download** [`maint-v1.3.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.3.0/maint-v1.3.0-win64.zip) and [`SHA256SUMS-v1.3.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.3.0/SHA256SUMS-v1.3.0.txt) from [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases), and extract into a dedicated home folder such as `C:\Maintenance`.
+**1 · Download** [`maint-v1.4.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.4.0/maint-v1.4.0-win64.zip) and [`SHA256SUMS-v1.4.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.4.0/SHA256SUMS-v1.4.0.txt) from [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases), and extract into a dedicated home folder such as `C:\Maintenance`.
 
-<sub>Verify SLSA provenance with `gh attestation verify maint-v1.3.0-win64.zip -R guilingzhouyi-creator/Maint`. Maint keeps networking neutral (`enabled = false`) and all paths machine-agnostic out of the box—your host overrides live strictly in `<MAINT_HOME>\config\*.local.json` and survive upgrades untouched.</sub>
+<sub>Verify SLSA provenance with `gh attestation verify maint-v1.4.0-win64.zip -R guilingzhouyi-creator/Maint`. Maint keeps networking neutral (`enabled = false`) and all paths machine-agnostic out of the box—your host overrides live strictly in `<MAINT_HOME>\config\*.local.json` and survive upgrades untouched.</sub>
 
 **2 · Discover your workstation** cleanly (read-only; modifies nothing outside `<MAINT_HOME>`):
 
@@ -95,7 +95,7 @@ cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,m
 .\target\release\maint-dev.exe git preflight --full
 .\target\release\maint-dev.exe compat gate --format json
 .\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
-.\target\release\maint.exe deploy --source-bin-dir dist\maint-v1.3.0-win64\bin --home C:\Maintenance --force-restart-daemons --approve
+.\target\release\maint.exe deploy --source-bin-dir dist\maint-v1.4.0-win64\bin --home C:\Maintenance --force-restart-daemons --approve
 ```
 
 </details>

@@ -7,10 +7,21 @@
 //! - High-IL supervisors (`maintd-sys.exe`) NEVER read user-writable `third-party-extensions.json`;
 //!   they only consume the active `.pbprofile` compiled/approved under explicit admin authorization.
 
+pub mod lkg_ring;
+pub mod radix_rules;
+
+pub use lkg_ring::{
+    diff_pb_profiles, LkgCompileRing, NetworkCompileSnapshot, NetworkLkgEntry, NetworkRuleDelta,
+    NetworkSnapshotDiff, DEFAULT_NETWORK_LKG_KEEP,
+};
+pub use radix_rules::{
+    analyze_compiled_rule_shadows, CidrPrefix, CidrRadixSet, DomainSuffixTrie, PortRangeSet,
+};
+
 use crate::config::expand_env_vars;
 use crate::error::{MaintError, Result};
 use crate::rules::is_valid_registry_id;
-use crate::sync::{read_json_no_bom, sha256_hex_bytes, write_atomic_utf8};
+use crate::sync::sha256_hex_bytes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,6 +84,15 @@ pub struct NetworkRuleSpec {
     pub proxy_config_id: Option<u32>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkEnvCaseMode {
+    #[default]
+    DualCase,
+    UppercaseOnly,
+    Preserve,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct NetworkEnvPolicySpec {
@@ -84,6 +104,8 @@ pub struct NetworkEnvPolicySpec {
     pub no_proxy_mode: NetworkNoProxyMode,
     pub no_proxy_hosts: Vec<String>,
     pub extra_env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub env_case_mode: NetworkEnvCaseMode,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -891,6 +913,8 @@ pub fn compile_network_stacks(
         }
     }
 
+    analyze_compiled_rule_shadows(&rules, &provenance, &aliases, &mut conflicts);
+
     out_profile.proxy_rules = rules;
     let mut rendered = serde_json::to_string_pretty(&out_profile)?;
     rendered.push('\n');
@@ -903,6 +927,58 @@ pub fn compile_network_stacks(
         conflicts,
         merged_stack_ids,
         process_aliases: aliases,
+    })
+}
+
+/// Pre-resolve deterministic runtime environments for every enabled stack keyed by lowercase `id`.
+#[must_use]
+pub fn resolve_all_companion_network_envs(
+    upstream_port: u16,
+    doc: &NetworkStacksDoc,
+) -> BTreeMap<String, ResolvedCompanionNetwork> {
+    let mut map = BTreeMap::new();
+    for s in &doc.stacks {
+        if s.enabled {
+            if let Some(env) = resolve_companion_network_env(&s.id, upstream_port, doc) {
+                map.insert(s.id.trim().to_ascii_lowercase(), env);
+            }
+        }
+    }
+    map
+}
+
+/// Compile a full generation-tracked immutable [`NetworkCompileSnapshot`] ready for LKG recording.
+pub fn compile_network_snapshot(
+    base_profile: &ProxyBridgeProfileDoc,
+    doc: &NetworkStacksDoc,
+    upstream_port_override: Option<u16>,
+    generation: u64,
+) -> Result<NetworkCompileSnapshot> {
+    let compiled = compile_network_stacks(base_profile, doc, upstream_port_override)?;
+    let source_bytes = serde_json::to_vec(doc)?;
+    let source_sha256 = sha256_hex_bytes(&source_bytes);
+    let eff_upstream = upstream_port_override.unwrap_or_else(|| {
+        compiled
+            .profile
+            .proxy_configs
+            .first()
+            .and_then(|c| c.port.trim().parse::<u16>().ok())
+            .unwrap_or(0)
+    });
+    let resolved_envs = resolve_all_companion_network_envs(eff_upstream, doc);
+    Ok(NetworkCompileSnapshot {
+        schema: 1,
+        generation: generation.max(1),
+        compiled_at_utc: crate::math::now_iso_utc(),
+        source_sha256,
+        profile_sha256: compiled.profile_sha256,
+        rendered_json: compiled.rendered_json,
+        profile: compiled.profile,
+        provenance: compiled.provenance,
+        conflicts: compiled.conflicts,
+        merged_stack_ids: compiled.merged_stack_ids,
+        process_aliases: compiled.process_aliases,
+        resolved_envs,
     })
 }
 
@@ -953,16 +1029,50 @@ pub fn resolve_companion_network_env(
         }
     };
 
+    let case_mode = stack.env_policy.env_case_mode;
+    let emit_cased_var = |upper: &str,
+                          lower: &str,
+                          val: String,
+                          set_m: &mut BTreeMap<String, String>,
+                          unset_v: &mut Vec<String>| {
+        match case_mode {
+            NetworkEnvCaseMode::DualCase => {
+                set_m.insert(upper.to_owned(), val.clone());
+                set_m.insert(lower.to_owned(), val);
+                unset_v.retain(|k| !k.eq_ignore_ascii_case(upper));
+            }
+            NetworkEnvCaseMode::UppercaseOnly => {
+                set_m.insert(upper.to_owned(), val);
+                unset_v.retain(|k| !k.eq_ignore_ascii_case(upper));
+                if !unset_v.iter().any(|k| k == lower) {
+                    unset_v.push(lower.to_owned());
+                }
+            }
+            NetworkEnvCaseMode::Preserve => {
+                set_m.insert(upper.to_owned(), val);
+                unset_v.retain(|k| k != upper);
+            }
+        }
+    };
+
     let want_default_proxy = matches!(stack.mode, NetworkRouteMode::ProxyFirst);
     if let Some(http_u) = resolve_url(&stack.env_policy.set_http_proxy, want_default_proxy) {
-        set_vars.insert("HTTP_PROXY".to_owned(), http_u.clone());
-        set_vars.insert("http_proxy".to_owned(), http_u);
-        unset_vars.retain(|k| !k.eq_ignore_ascii_case("HTTP_PROXY"));
+        emit_cased_var(
+            "HTTP_PROXY",
+            "http_proxy",
+            http_u,
+            &mut set_vars,
+            &mut unset_vars,
+        );
     }
     if let Some(https_u) = resolve_url(&stack.env_policy.set_https_proxy, want_default_proxy) {
-        set_vars.insert("HTTPS_PROXY".to_owned(), https_u.clone());
-        set_vars.insert("https_proxy".to_owned(), https_u);
-        unset_vars.retain(|k| !k.eq_ignore_ascii_case("HTTPS_PROXY"));
+        emit_cased_var(
+            "HTTPS_PROXY",
+            "https_proxy",
+            https_u,
+            &mut set_vars,
+            &mut unset_vars,
+        );
     }
 
     let eff_no_proxy_mode = match stack.env_policy.no_proxy_mode {
@@ -979,8 +1089,13 @@ pub fn resolve_companion_network_env(
     match eff_no_proxy_mode {
         NetworkNoProxyMode::Preserve => {}
         NetworkNoProxyMode::Wildcard => {
-            set_vars.insert("NO_PROXY".to_owned(), "*".to_owned());
-            set_vars.insert("no_proxy".to_owned(), "*".to_owned());
+            emit_cased_var(
+                "NO_PROXY",
+                "no_proxy",
+                "*".to_owned(),
+                &mut set_vars,
+                &mut unset_vars,
+            );
         }
         NetworkNoProxyMode::List | NetworkNoProxyMode::Auto => {
             let mut items: Vec<String> = vec![
@@ -1006,8 +1121,13 @@ pub fn resolve_companion_network_env(
                 }
             }
             let joined = merged_np.join(",");
-            set_vars.insert("NO_PROXY".to_owned(), joined.clone());
-            set_vars.insert("no_proxy".to_owned(), joined);
+            emit_cased_var(
+                "NO_PROXY",
+                "no_proxy",
+                joined,
+                &mut set_vars,
+                &mut unset_vars,
+            );
         }
     }
 
@@ -1031,36 +1151,26 @@ pub fn resolve_companion_network_env(
     })
 }
 
-/// Load `<main_dir>\config\network-stacks.json` overlaid with `network-stacks.local.json` (or default empty).
+/// Load admin network stacks from consolidated `<main_dir>\config\network(.local).json`.
 #[must_use]
 pub fn load_admin_network_stacks(main_dir: &Path) -> NetworkStacksDoc {
-    let hp = crate::config::HomePaths::new(main_dir);
-    let base_p = hp.network_stacks();
-    let local_p = hp.network_stacks_local();
-    if !base_p.is_file() && !local_p.is_file() {
-        return NetworkStacksDoc::default();
-    }
-    if base_p.is_file() {
-        crate::config::load_json_with_local_overlay(&base_p)
-            .ok()
-            .and_then(|v| serde_json::from_value::<NetworkStacksDoc>(v).ok())
-            .unwrap_or_default()
-    } else {
-        read_json_no_bom::<NetworkStacksDoc>(&local_p).unwrap_or_default()
-    }
+    crate::config::NetworkConfig::load_from_main_dir(main_dir)
+        .map(|net| net.stacks)
+        .unwrap_or_default()
 }
 
-/// Atomically persist `<main_dir>\config\network-stacks.local.json`.
+/// Atomically persist admin network stacks under `/stacks` in `<main_dir>\config\network.local.json`.
 pub fn save_admin_network_stacks_local(
     main_dir: &Path,
     doc: &NetworkStacksDoc,
 ) -> Result<std::path::PathBuf> {
     validate_network_stacks_doc(doc, false)?;
-    let path = crate::config::HomePaths::new(main_dir).network_stacks_local();
-    let mut json = serde_json::to_string_pretty(doc)?;
-    json.push('\n');
-    write_atomic_utf8(&path, &json)?;
-    Ok(path)
+    let hp = crate::config::HomePaths::new(main_dir);
+    let base_p = hp.network();
+    let val = serde_json::to_value(doc)?;
+    let local_p = crate::pool::update_config_local_overlay(&base_p, &[("/stacks", val)], false)?;
+    crate::config_plane::global_config_plane_pool().invalidate(main_dir);
+    Ok(local_p)
 }
 
 #[cfg(test)]

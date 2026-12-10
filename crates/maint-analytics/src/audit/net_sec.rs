@@ -1,10 +1,11 @@
 use crate::discovery::build_live_normalized_port_map;
 use maint_core::config::{
-    expand_env_vars, DnsHealthState, NormalizedPortSummary, Policy, ScheduledTaskTemplateSpec,
+    expand_env_vars, DnsHealthState, NetworkConfig, NormalizedPortSummary, Policy,
+    ScheduledTaskTemplateSpec,
 };
 use maint_core::error::Result;
 use maint_core::math::round_n;
-use maint_win32::doh::{verify_ports_contract_with_tcp, PortsVerifyReport};
+use maint_win32::doh::{verify_ports_contract_for_cfg_with_tcp, PortsVerifyReport};
 use maint_win32::filesystem_ntfs::get_physical_file_size;
 use maint_win32::memory_pdh::ProcessTableSoA;
 use maint_win32::network_win::{
@@ -270,14 +271,14 @@ pub(super) fn run_wsl_audit_script(distro: &str) -> Option<WslAuditSnapshot> {
     parse_wsl_audit_output(&out_s)
 }
 
-pub(super) fn build_quick_network_section(policy: &Policy, out_dir: &Path) -> Value {
+pub(super) fn build_quick_network_section(net_cfg: &NetworkConfig, out_dir: &Path) -> Value {
     let cascade_marker_active = read_cascade_proxy_state(
         &out_dir.join(maint_core::config::catalog::REL_CASCADE_PROXY_STATE),
     )
     .is_some_and(|st| st.cascade_owned);
-    let wsl_script = policy.network_profile.resolved_wsl_proxy_script();
+    let wsl_script = net_cfg.profile.resolved_wsl_proxy_script();
     let proxy_hygiene = probe_proxy_hygiene(
-        policy.network_profile.enabled,
+        net_cfg.profile.enabled,
         wsl_script,
         cascade_marker_active,
         None,
@@ -286,7 +287,7 @@ pub(super) fn build_quick_network_section(policy: &Policy, out_dir: &Path) -> Va
     let expected_exit_iana = read_env_tz_baseline(&baseline_p)
         .filter(|b| b.override_active)
         .and_then(|b| b.managed_exit_iana);
-    let wsl_tz_file = policy
+    let wsl_tz_file = net_cfg
         .resolved_proxy_setup_dir()
         .join(maint_core::config::catalog::DIR_ARCHIVE)
         .join(maint_core::config::catalog::FILE_CURRENT_TZ_IANA);
@@ -305,34 +306,29 @@ pub(super) fn build_quick_network_section(policy: &Policy, out_dir: &Path) -> Va
 }
 
 pub(super) fn build_network_section(
-    policy: &Policy,
+    net_cfg: &NetworkConfig,
     main_dir: &Path,
     procs: &ProcessTableSoA,
     out_dir: &Path,
 ) -> Result<Value> {
-    let proxy_dir = policy.resolved_proxy_setup_dir_in(main_dir);
-    let ports_path = policy.resolved_ports_config_path_in(main_dir);
-    let doh_cfg_p = policy.resolved_doh_config_path_in(main_dir);
+    let proxy_dir = net_cfg.resolved_proxy_setup_dir_in(main_dir);
+    let doh_cfg_p = maint_core::HomePaths::new(main_dir).network();
     let cascade_marker_active = read_cascade_proxy_state(
         &out_dir.join(maint_core::config::catalog::REL_CASCADE_PROXY_STATE),
     )
     .is_some_and(|st| st.cascade_owned);
-    let wsl_script = policy.network_profile.resolved_wsl_proxy_script();
+    let wsl_script = net_cfg.profile.resolved_wsl_proxy_script();
     let (tcp_rows, tcp_stats) = query_tcp_table();
     let listening_ports: std::collections::HashSet<u16> = tcp_rows
         .iter()
         .filter(|r| r.state == 2 && r.local_port > 0)
         .map(|r| r.local_port)
         .collect();
-    let ports_cfg_opt = ports_path
-        .is_file()
-        .then(|| maint_core::cached_ports_config(&ports_path).ok())
-        .flatten();
+    let ports_configured = net_cfg.is_ports_configured();
+    let ports_cfg_opt = ports_configured.then_some(&net_cfg.ports);
     let normalized_ports =
-        build_live_normalized_port_map(ports_cfg_opt.as_deref(), Some(procs), Some(&tcp_rows))
-            .summary();
-    let active_proxy_runtime =
-        discover_active_proxy_runtime(&policy.network_profile, ports_cfg_opt.as_deref());
+        build_live_normalized_port_map(ports_cfg_opt, Some(procs), Some(&tcp_rows)).summary();
+    let active_proxy_runtime = discover_active_proxy_runtime(&net_cfg.profile, ports_cfg_opt);
     let baseline_p = out_dir.join(maint_core::config::catalog::REL_ENV_TZ_BASELINE);
     let expected_exit_iana = read_env_tz_baseline(&baseline_p)
         .filter(|b| b.override_active)
@@ -345,26 +341,24 @@ pub(super) fn build_network_section(
         Some(&baseline_p),
         Some(&wsl_tz_file),
     );
-    let proxy_bridge_expected = ports_cfg_opt.as_ref().is_some_and(|c| {
-        c.resolve_proxy_ports(
-            &policy.network_profile.upstream_role,
-            &policy.network_profile.bridge_role,
-        )
-        .1 > 0
+    let proxy_bridge_expected = ports_cfg_opt.is_some_and(|c| {
+        c.resolve_proxy_ports(&net_cfg.profile.upstream_role, &net_cfg.profile.bridge_role)
+            .1
+            > 0
     });
-    if !policy.network_profile.enabled || !ports_path.is_file() {
+    if !net_cfg.profile.enabled || !ports_configured {
         let proxy_hygiene = probe_proxy_hygiene(
-            policy.network_profile.enabled,
+            net_cfg.profile.enabled,
             wsl_script,
             cascade_marker_active,
             Some(&listening_ports),
         );
         return Ok(json!({
             "skipped": true,
-            "reason": if !policy.network_profile.enabled {
+            "reason": if !net_cfg.profile.enabled {
                 "network_profile.enabled=false"
             } else {
-                "ports.json not present"
+                "network.ports not configured"
             },
             "proxyBridgeExpected": proxy_bridge_expected,
             "proxyHygiene": proxy_hygiene,
@@ -379,15 +373,16 @@ pub(super) fn build_network_section(
         cascade_marker_active,
         Some(&listening_ports),
     );
-    let ports_rep = verify_ports_contract_with_tcp(&ports_path, &tcp_rows).ok();
-    let sup_mtx = policy.network_profile.resolved_supervisor_mutex().trim();
+    let ports_rep =
+        verify_ports_contract_for_cfg_with_tcp(&proxy_dir, &net_cfg.ports, &tcp_rows).ok();
+    let sup_mtx = net_cfg.profile.resolved_supervisor_mutex().trim();
     let mtx_alive = if sup_mtx.is_empty() {
         false
     } else {
         NamedMutex::is_existing(sup_mtx)
     };
-    let drv_name = policy
-        .network_profile
+    let drv_name = net_cfg
+        .profile
         .supervisor_policy
         .packet_driver_service
         .trim();
@@ -399,33 +394,26 @@ pub(super) fn build_network_section(
         (st, run)
     };
     let pb_proc = procs.any_name_lower(|name_lower| {
-        policy.network_profile.bridge_process_names.iter().any(|b| {
+        net_cfg.profile.bridge_process_names.iter().any(|b| {
             let cl = b.trim().to_ascii_lowercase();
             !cl.is_empty() && name_lower.contains(&cl)
         })
     });
     let proxy_proc = procs.any_name_lower(|name_lower| {
-        policy
-            .network_profile
-            .upstream_process_names
-            .iter()
-            .any(|u| {
-                let cl = u.trim().to_ascii_lowercase();
-                !cl.is_empty() && name_lower.contains(&cl)
-            })
+        net_cfg.profile.upstream_process_names.iter().any(|u| {
+            let cl = u.trim().to_ascii_lowercase();
+            !cl.is_empty() && name_lower.contains(&cl)
+        })
     });
 
     let mut wildcard_ports: Vec<u16> = Vec::new();
-    let loopback_only_ports: FastHashSet<u16> =
-        if let Ok(pc) = maint_core::cached_ports_config(&ports_path) {
-            pc.roles
-                .values()
-                .filter(|r| r.exposure_policy.eq_ignore_ascii_case("LoopbackOnly"))
-                .map(|r| r.port)
-                .collect()
-        } else {
-            FastHashSet::default()
-        };
+    let loopback_only_ports: FastHashSet<u16> = net_cfg
+        .ports
+        .roles
+        .values()
+        .filter(|r| r.exposure_policy.eq_ignore_ascii_case("LoopbackOnly"))
+        .map(|r| r.port)
+        .collect();
     for r in &tcp_rows {
         if r.state == 2
             && (r.local_addr == "0.0.0.0" || r.local_addr == "::")
@@ -436,8 +424,9 @@ pub(super) fn build_network_section(
         }
     }
 
+    let _ = doh_cfg_p;
     let doh_health_p = proxy_dir.join(maint_core::config::catalog::REL_ARCHIVE_DNS_HEALTH);
-    let doh_cfg = maint_core::cached_doh_config(&doh_cfg_p).ok();
+    let doh_cfg = net_cfg.has_doh_configured().then_some(&net_cfg.doh);
     let doh_health = fs::read_to_string(&doh_health_p)
         .ok()
         .and_then(|s| serde_json::from_str::<DnsHealthState>(maint_core::strip_utf8_bom(&s)).ok());
@@ -658,8 +647,13 @@ pub fn evaluate_catalog_tasks_health(
     sum
 }
 
-pub(super) fn build_security_section(policy: &Policy, main_dir: &Path, out_dir: &Path) -> Value {
-    let tpl_list = resolve_catalog_templates(policy);
+pub(super) fn build_security_section(
+    policy: &Policy,
+    net_cfg: &NetworkConfig,
+    main_dir: &Path,
+    out_dir: &Path,
+) -> Value {
+    let tpl_list = resolve_catalog_templates(policy, &net_cfg.profile);
     let extra_ms_tasks: Vec<String> = tpl_list
         .iter()
         .filter(|t| {
@@ -709,16 +703,20 @@ pub(super) fn build_security_section(policy: &Policy, main_dir: &Path, out_dir: 
         None
     };
 
-    let reg_path = policy.resolve_cfg_path(
-        &policy.elevation_registry_path,
-        main_dir,
-        r"config\elevation-registry.json",
-    );
+    let reg = maint_core::global_config_plane_pool()
+        .snapshot_for(main_dir)
+        .map(|s| s.effective_elevation_registry(net_cfg.profile.enabled, main_dir))
+        .unwrap_or_else(|_| {
+            maint_core::config::ElevationRegistry::default_for_capabilities(
+                net_cfg.profile.enabled,
+                main_dir,
+            )
+        });
     let mut unreg_tasks: Vec<String> = Vec::new();
-    let mut admin_scripts_total = 0usize;
+    let admin_scripts_total;
     let mut admin_scripts_bad: Vec<String> = Vec::new();
 
-    if let Ok(reg) = maint_core::cached_elevation_registry(&reg_path) {
+    {
         let reg_highest = reg.registered_highest_names_lower();
         let reg_all = reg.registered_task_names_lower();
         if let Ok(tasks) = tasks_res {

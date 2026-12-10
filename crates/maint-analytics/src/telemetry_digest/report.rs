@@ -2,7 +2,6 @@ use super::aggregator::compute_telemetry_digest;
 use super::types::{BuiltTelemetryDigest, DigestWindowQuery, MaintTelemetryDigestV1};
 use super::wire_standards::{build_otlp_metrics_json, render_openmetrics_1_0};
 use chrono::{DateTime, Utc};
-use maint_core::config::Policy;
 use maint_core::error::Result;
 use maint_core::store::RollingStore;
 use maint_core::sync::write_atomic_utf8;
@@ -256,10 +255,7 @@ pub fn build_telemetry_digest_report(
         }
     }
 
-    let pol = maint_core::global_policy_pool()
-        .snapshot_for(main_dir)
-        .map(|s| s.policy)
-        .unwrap_or_else(|_| std::sync::Arc::new(Policy::default()));
+    let obs = maint_core::cached_logging_policy(main_dir);
     let digest = compute_telemetry_digest(out_dir, main_dir, query, now_override)?;
     let markdown = render_digest_markdown(&digest);
 
@@ -272,22 +268,22 @@ pub fn build_telemetry_digest_report(
         if !rep_dir.exists() {
             std::fs::create_dir_all(&rep_dir)?;
         }
-        if pol.telemetry_digest.emit_snapshot_file {
+        if obs.telemetry_digest.emit_snapshot_file {
             write_atomic_utf8(&json_path, &serde_json::to_string_pretty(&digest)?)?;
             write_atomic_utf8(&md_path, &format!("{markdown}\n"))?;
         }
-        if pol.telemetry_digest.openmetrics_enabled {
+        if obs.telemetry_digest.openmetrics_enabled {
             let om = render_openmetrics_1_0(&digest);
             write_atomic_utf8(&paths.telemetry_openmetrics_prom(), &om)?;
         }
-        if pol.telemetry_digest.otlp_http_json_enabled {
+        if obs.telemetry_digest.otlp_http_json_enabled {
             let otlp = build_otlp_metrics_json(&digest);
             write_atomic_utf8(
                 &paths.telemetry_otlp_latest_json(),
                 &serde_json::to_string_pretty(&otlp)?,
             )?;
         }
-        let max_hist = pol.telemetry_digest.history_max_entries.max(8);
+        let max_hist = obs.telemetry_digest.history_max_entries.max(8);
         let hist: RollingStore<Value> =
             RollingStore::new(paths.telemetry_digest_history_jsonl(), max_hist)
                 .with_compaction_slack((max_hist / 8).clamp(8, 128));

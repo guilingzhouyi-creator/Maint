@@ -78,10 +78,10 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
         "proxy": "127.0.0.1:8329",
         "targets": [{"id": "media", "url": "https://media.example.org/check"}]
     });
-    let overlay_path = home.join("config").join("policy.local.json");
+    let overlay_path = home.join("config").join("network.local.json");
     assert!(std::fs::write(
         &overlay_path,
-        json!({"network_profile": {"https_probe": probe}}).to_string()
+        json!({"profile": {"https_probe": probe}}).to_string()
     )
     .is_ok());
     let net_apply = handle_jsonrpc_value(
@@ -109,16 +109,16 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             .and_then(Value::as_bool),
         Some(true)
     );
-    assert!(home.join("config").join("ports.json").is_file());
+    assert!(home.join("config").join("network.local.json").is_file());
     let overlay = maint_core::sync::read_json_no_bom::<Value>(&overlay_path).ok();
     assert_eq!(
         overlay
             .as_ref()
-            .and_then(|v| v.pointer("/network_profile/https_probe")),
+            .and_then(|v| v.pointer("/profile/https_probe")),
         Some(&probe)
     );
-    let effective = Policy::load_from_main_dir(&home).ok();
-    assert!(effective.is_some_and(|policy| policy.network_profile.https_probe.enabled));
+    let effective = maint_core::config::NetworkConfig::load_from_main_dir(&home).ok();
+    assert!(effective.is_some_and(|net| net.profile.https_probe.enabled));
 
     // Core profile exposes 7 tools (including symmetric maint_rollback_plan alongside maint_apply_plan).
     let list_core = handle_jsonrpc_value_with_profile(
@@ -904,7 +904,26 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             .and_then(|v| v.pointer("/result/structuredContent/targets"))
             .and_then(Value::as_array)
             .map_or(0, Vec::len),
-        9
+        5
+    );
+
+    let cfg_doms = handle_jsonrpc_value(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 591,
+            "method": "tools/call",
+            "params": { "name": "maint_config", "arguments": { "action": "domains" } }
+        }),
+        &home,
+        &out_dir,
+    );
+    assert_eq!(
+        cfg_doms
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/domains"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len),
+        8
     );
 
     let mut subs = BTreeSet::new();
@@ -914,7 +933,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "jsonrpc": "2.0",
             "id": 60,
             "method": "resources/subscribe",
-            "params": { "uri": "maint://config/target/policy" }
+            "params": { "uri": "maint://config/target/logging_policy" }
         }),
         &home,
         &out_dir,
@@ -933,8 +952,8 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
                 "name": "maint_config",
                 "arguments": {
                     "action": "patch",
-                    "target": "policy",
-                    "pointer": "/telemetry_digest/default_window",
+                    "domain": "observability_logs",
+                    "pointer": "/telemetryDigest/default_window",
                     "value": "rolling_14d",
                     "dryRun": false,
                     "approve": true
@@ -957,7 +976,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
     assert!(notifs.iter().any(|n| {
         n.get("method").and_then(Value::as_str) == Some("notifications/resources/updated")
             && n.pointer("/params/uri").and_then(Value::as_str)
-                == Some("maint://config/target/policy")
+                == Some("maint://config/target/logging_policy")
     }));
 
     #[cfg(feature = "telemetry-digest")]
@@ -1319,13 +1338,20 @@ fn mcp_v2025_protocol_negotiation_validation_and_parity_work() {
     // Disable mutations and telemetry_digest: schemas narrow and telemetry resources disappear cleanly
     let mut pol = Policy::load_from_main_dir(&home).unwrap_or_default();
     pol.mcp.expose_mutation_tools = false;
-    pol.telemetry_digest.enabled = false;
     assert!(write_atomic_utf8(
         &home.join("config").join("policy.json"),
         &serde_json::to_string_pretty(&pol).unwrap_or_default()
     )
     .is_ok());
-    let _ = maint_core::pool::global_policy_pool().force_reload(&home);
+    let mut lp = maint_core::config::LoggingPolicy::load_or_default(&home);
+    lp.telemetry_digest.enabled = false;
+    assert!(write_atomic_utf8(
+        &home.join("config").join("logging-policy.json"),
+        &serde_json::to_string_pretty(&lp).unwrap_or_default()
+    )
+    .is_ok());
+    let _ = std::fs::remove_file(home.join("config").join("logging-policy.local.json"));
+    let _ = maint_core::config_plane::global_config_plane_pool().force_reload(&home);
 
     let ro_tools = handle_jsonrpc_value_with_profile(
         &json!({"jsonrpc":"2.0","id":14,"method":"tools/list"}),
@@ -2049,10 +2075,16 @@ fn mcp_all_tools_declare_output_schema_resource_links_and_kind_section_errors() 
     let _ = std::fs::create_dir_all(&out_dir);
     let mut pol = Policy::default();
     pol.mcp.expose_mutation_tools = true;
-    pol.telemetry_digest.enabled = true;
     assert!(write_atomic_utf8(
         &home.join("config").join("policy.json"),
         &serde_json::to_string_pretty(&pol).unwrap_or_default()
+    )
+    .is_ok());
+    let mut lp = maint_core::config::LoggingPolicy::default();
+    lp.telemetry_digest.enabled = true;
+    assert!(write_atomic_utf8(
+        &home.join("config").join("logging-policy.json"),
+        &serde_json::to_string_pretty(&lp).unwrap_or_default()
     )
     .is_ok());
 

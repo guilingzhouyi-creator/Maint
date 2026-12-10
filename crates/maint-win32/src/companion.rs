@@ -5,6 +5,7 @@ use maint_core::config::{
     expand_env_vars, CompanionLivenessProbeSpec, CompanionSupervisorSpec, CompanionWatchReloadCfg,
     OutPaths,
 };
+use maint_core::lifecycle::{ProbePhaseRole, ProbeRunner, ProbeTargetKind, ProbeVerdict};
 use maint_core::network_stacks::{NetworkProcessAliasSpec, ResolvedCompanionNetwork};
 use maint_core::sync::{read_json_no_bom, sha256_hex_file};
 use serde::Serialize;
@@ -346,7 +347,7 @@ impl CompanionProbeContext {
         }
     }
 
-    fn process_alive(&self, dep_proc: &str) -> Option<bool> {
+    pub fn process_alive(&self, dep_proc: &str) -> Option<bool> {
         let procs = self.proc_names_soa.as_ref()?;
         let target = dep_proc.trim();
         if target.is_empty() {
@@ -363,6 +364,115 @@ impl CompanionProbeContext {
             let n_stem = n.strip_suffix(".exe").unwrap_or(n);
             n.eq_ignore_ascii_case(target) || n_stem.eq_ignore_ascii_case(target_stem)
         }))
+    }
+}
+
+/// Win32 implementation of [`maint_core::ProbeRunner`] reusing a shared [`CompanionProbeContext`].
+pub struct Win32ProbeRunner<'a> {
+    pub ctx: Option<&'a CompanionProbeContext>,
+}
+
+impl ProbeRunner for Win32ProbeRunner<'_> {
+    fn run_probe(&self, id: &str, role: ProbePhaseRole, target: &ProbeTargetKind) -> ProbeVerdict {
+        let t0 = Instant::now();
+        let (ok, status_code, detail) = match target {
+            ProbeTargetKind::ListenSocket { port } => {
+                let open = if let Some(set) = self.ctx.and_then(|c| c.listen_ports.as_ref()) {
+                    set.contains(port)
+                } else {
+                    tcp_connect_probe("127.0.0.1", *port, 250).0
+                };
+                (
+                    open,
+                    None,
+                    if open {
+                        format!("listen_port={port} up")
+                    } else {
+                        format!("listen_port={port} closed")
+                    },
+                )
+            }
+            ProbeTargetKind::TcpConnect {
+                host,
+                port,
+                timeout_ms,
+            } => {
+                let (open, ms) = tcp_connect_probe(host, *port, (*timeout_ms).clamp(100, 10_000));
+                (
+                    open,
+                    None,
+                    if open {
+                        format!("tcp={host}:{port} ok ({ms}ms)")
+                    } else {
+                        format!("tcp={host}:{port} unreachable")
+                    },
+                )
+            }
+            ProbeTargetKind::ProcessAlive { image } => {
+                let alive = self
+                    .ctx
+                    .and_then(|c| c.process_alive(image))
+                    .unwrap_or_else(|| any_process_matches_ci(&[image.trim().to_owned()], &[]));
+                (
+                    alive,
+                    None,
+                    if alive {
+                        format!("proc={image} alive")
+                    } else {
+                        format!("proc={image} absent")
+                    },
+                )
+            }
+            ProbeTargetKind::HttpJson {
+                url,
+                method,
+                bearer_token_env,
+                env_file,
+                expected_status,
+                json_equals,
+                timeout_ms,
+                allow_non_loopback,
+            } => {
+                let spec = CompanionLivenessProbeSpec {
+                    id: id.to_owned(),
+                    url: url.clone(),
+                    method: method.clone(),
+                    bearer_token_env: bearer_token_env.clone(),
+                    env_file: env_file.clone(),
+                    timeout_ms: *timeout_ms,
+                    expected_status: *expected_status,
+                    json_equals: json_equals.clone(),
+                    allow_non_loopback: *allow_non_loopback,
+                    ..Default::default()
+                };
+                let res = probe_companion_liveness_check(&spec);
+                (res.ok, res.status, res.detail)
+            }
+            ProbeTargetKind::CommandExit {
+                command,
+                arguments,
+                working_dir,
+                expected_codes,
+            } => match exec_companion_command(command, arguments, working_dir) {
+                Ok(code) => {
+                    let ok = if expected_codes.is_empty() {
+                        code == 0
+                    } else {
+                        expected_codes.contains(&code)
+                    };
+                    (ok, None, format!("exit_code={code}"))
+                }
+                Err(e) => (false, None, format!("exec_error={e}")),
+            },
+        };
+        ProbeVerdict {
+            id: id.to_owned(),
+            role,
+            ok,
+            detail,
+            status_code,
+            elapsed_ms: u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX),
+        }
     }
 }
 

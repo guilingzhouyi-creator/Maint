@@ -72,19 +72,33 @@ pub(super) fn read_mcp_resource(
     main_dir: &Path,
     out_dir: &Path,
 ) -> std::result::Result<(String, String), (i64, String)> {
-    let pol = cached_policy_or_default(main_dir);
+    let snap_opt = maint_core::config_plane::global_config_plane_pool()
+        .snapshot_for(main_dir)
+        .ok();
+    let pol = snap_opt
+        .as_ref()
+        .map(|s| std::sync::Arc::clone(&s.policy))
+        .unwrap_or_else(|| std::sync::Arc::new(Policy::default()));
+    let obs = snap_opt
+        .as_ref()
+        .map(|s| std::sync::Arc::clone(&s.observability))
+        .unwrap_or_else(|| std::sync::Arc::new(maint_core::config::LoggingPolicy::default()));
     match uri {
         "maint://config/capabilities" => json_pretty(
             "capabilities",
             &build_capabilities_payload(main_dir, out_dir),
         ),
+        "maint://config/domains" => {
+            let doms = config_domains(main_dir, out_dir).map_err(|e| (-32000, e.to_string()))?;
+            json_pretty("domains", &doms)
+        }
         "maint://config/catalog" => {
             let inv = config_inventory(main_dir).map_err(|e| (-32000, e.to_string()))?;
             json_pretty("catalog", &inv)
         }
         other if other.starts_with("maint://config/target/") => {
             let target_id = &other["maint://config/target/".len()..];
-            let got = config_get(main_dir, target_id, None, "effective")
+            let got = config_get(main_dir, Some(target_id), None, None, "effective")
                 .map_err(|e| (-32002, e.to_string()))?;
             json_pretty("config target", &got)
         }
@@ -144,7 +158,7 @@ pub(super) fn read_mcp_resource(
                         "contextGovernance": pol.context_governance,
                         "inferenceGovernance": pol.inference_governance,
                         "sessionGovernance": pol.session_governance,
-                        "telemetryDigest": pol.telemetry_digest,
+                        "telemetryDigest": obs.telemetry_digest,
                     }
                 }),
             )
@@ -153,6 +167,11 @@ pub(super) fn read_mcp_resource(
             "daemon status",
             &build_daemon_status_payload(main_dir, out_dir),
         ),
+        "maint://extensions/topology" => {
+            let topo = crate::ops_companion::build_topology_report_value(main_dir, out_dir, &pol)
+                .map_err(|e| (-32000, e.to_string()))?;
+            json_pretty("extensions topology", &topo)
+        }
         "maint://reports/audit-latest" => {
             let p = OutPaths::new(out_dir).audit_latest_json();
             let txt = read_mcp_resource_bounded(&p, "application/json").map_err(|e| {
@@ -319,7 +338,7 @@ pub(super) fn read_mcp_resource(
         }
         #[cfg(feature = "telemetry-digest")]
         other if other.starts_with("maint://telemetry/") => {
-            read_telemetry_resource(other, &pol, main_dir, out_dir)
+            read_telemetry_resource(other, &obs, main_dir, out_dir)
         }
         _ => Err((-32002, format!("unknown resource URI `{uri}`"))),
     }
@@ -379,12 +398,15 @@ fn read_logs_report_resource(
 #[cfg(feature = "telemetry-digest")]
 fn read_telemetry_resource(
     uri: &str,
-    pol: &Policy,
+    obs: &maint_core::config::LoggingPolicy,
     main_dir: &Path,
     out_dir: &Path,
 ) -> std::result::Result<(String, String), (i64, String)> {
-    if !pol.telemetry_digest.enabled {
-        return Err((-32002, "telemetry_digest is disabled in policy".to_owned()));
+    if !obs.telemetry_digest.enabled {
+        return Err((
+            -32002,
+            "telemetryDigest is disabled in logging-policy".to_owned(),
+        ));
     }
     let (base_uri, query_opt) = match uri.split_once('?') {
         Some((b, q)) => (b, Some(q)),
@@ -514,10 +536,10 @@ fn read_telemetry_resource(
             }
         }
         "maint://telemetry/schema" => {
-            if !pol.telemetry_digest.schema_discovery_enabled {
+            if !obs.telemetry_digest.schema_discovery_enabled {
                 return Err((
                     -32002,
-                    "telemetry schema discovery is disabled in policy".to_owned(),
+                    "telemetry schema discovery is disabled in logging-policy".to_owned(),
                 ));
             }
             let txt = serde_json::to_string_pretty(&build_telemetry_json_schema_2020_12())
@@ -529,25 +551,25 @@ fn read_telemetry_resource(
             let payload = build_open_bus_discovery_payload(
                 main_dir,
                 out_dir,
-                &pol.telemetry_digest,
+                &obs.telemetry_digest,
                 live_ep.as_deref(),
                 live_pipe.as_deref(),
             );
             json_pretty("endpoints", &payload)
         }
         "maint://telemetry/asyncapi" => {
-            if !pol.telemetry_digest.schema_discovery_enabled {
+            if !obs.telemetry_digest.schema_discovery_enabled {
                 return Err((
                     -32002,
-                    "telemetry schema discovery is disabled in policy".to_owned(),
+                    "telemetry schema discovery is disabled in logging-policy".to_owned(),
                 ));
             }
             let (live_ep, live_pipe) = crate::agent_ops::read_live_telemetry_binding(out_dir);
             let eff_host = live_ep.unwrap_or_else(|| {
                 format!(
                     "{}:{}",
-                    pol.telemetry_digest.push.resolved_bind_addr(),
-                    pol.telemetry_digest.push.sse_port
+                    obs.telemetry_digest.push.resolved_bind_addr(),
+                    obs.telemetry_digest.push.sse_port
                 )
             });
             let eff_pipe = live_pipe

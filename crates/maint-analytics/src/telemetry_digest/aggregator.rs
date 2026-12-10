@@ -116,16 +116,27 @@ pub fn compute_telemetry_digest(
         .snapshot_for(main_dir)
         .map(|s| s.policy)
         .unwrap_or_else(|_| std::sync::Arc::new(Policy::default()));
+    let obs = maint_core::cached_logging_policy(main_dir);
     let now_utc = now_override.unwrap_or_else(Utc::now);
-    let win = resolve_digest_window(query, &pol.telemetry_digest, now_utc)?;
+    let win = resolve_digest_window(query, &obs.telemetry_digest, now_utc)?;
     let paths = OutPaths::new(out_dir);
 
-    let (disk_gc, mut disk_curves, mem_gc_gb) =
-        aggregate_disk_and_gc(out_dir, main_dir, &pol, &win)?;
-    let (memory_cache, mem_curves) = aggregate_memory_and_cache(out_dir, &pol, &win);
+    let (disk_gc, mut disk_curves, mem_gc_gb) = aggregate_disk_and_gc(
+        out_dir,
+        main_dir,
+        &pol,
+        obs.telemetry_digest.compare_previous_period,
+        &win,
+    )?;
+    let (memory_cache, mem_curves) = aggregate_memory_and_cache(
+        out_dir,
+        &pol,
+        obs.telemetry_digest.compare_previous_period,
+        &win,
+    );
     let (audit_health, audit_curves) = aggregate_audit_history(out_dir, &win, &mut disk_curves);
     let (ai_sessions, ai_curves) =
-        aggregate_ai_domain(out_dir, &win, pol.telemetry_digest.compare_previous_period);
+        aggregate_ai_domain(out_dir, &win, obs.telemetry_digest.compare_previous_period);
 
     let mut curves = Vec::new();
     curves.extend(disk_curves);
@@ -175,6 +186,7 @@ fn aggregate_disk_and_gc(
     out_dir: &Path,
     main_dir: &Path,
     pol: &Policy,
+    compare_prev: bool,
     win: &ComputedWindowBounds,
 ) -> Result<(DigestDiskDomain, Vec<QuantitativeCurve>, f64)> {
     let ledger_exists = gc_ledger_path(out_dir).is_file();
@@ -209,7 +221,6 @@ fn aggregate_disk_and_gc(
         last_ts: String,
     }
     let mut cats: BTreeMap<String, CatAcc> = BTreeMap::new();
-    let compare_prev = pol.telemetry_digest.compare_previous_period;
     let prev_span_secs = (win.prev_to_utc - win.prev_from_utc).num_seconds().max(1) as f64;
     let n_buckets = win.resolved.bucket_keys.len().max(1);
 
@@ -442,6 +453,7 @@ fn aggregate_disk_and_gc(
 fn aggregate_memory_and_cache(
     out_dir: &Path,
     pol: &Policy,
+    compare_prev: bool,
     win: &ComputedWindowBounds,
 ) -> (DigestMemCacheDomain, Vec<QuantitativeCurve>) {
     let trend_path = OutPaths::new(out_dir).runtime_trend();
@@ -460,7 +472,6 @@ fn aggregate_memory_and_cache(
     let mut max_pin = 0.0_f64;
     let mut total_samples = 0usize;
 
-    let compare_prev = pol.telemetry_digest.compare_previous_period;
     for p in &pts {
         if compare_prev && p.dt >= win.prev_from_utc && p.dt < win.prev_to_utc {
             prev_used.push(p.used_gb);

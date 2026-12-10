@@ -371,8 +371,6 @@ pub struct NetworkProfileCfg {
     pub geoip_endpoints: Vec<String>,
     pub geoip_timeout_ms: i32,
     pub probe_timeout_ms: u64,
-    pub user_log_rotate_bytes: u64,
-    pub user_log_keep_files: usize,
     pub locale_up: LocaleTriplet,
     pub locale_down: LocaleTriplet,
     pub doh_defaults: DohDefaultsCfg,
@@ -420,8 +418,6 @@ impl Default for NetworkProfileCfg {
             geoip_endpoints: Vec::new(),
             geoip_timeout_ms: 3500,
             probe_timeout_ms: 900,
-            user_log_rotate_bytes: 512 * 1024,
-            user_log_keep_files: 5,
             locale_up: LocaleTriplet::default(),
             locale_down: LocaleTriplet::default(),
             doh_defaults: DohDefaultsCfg::default(),
@@ -505,8 +501,6 @@ impl NetworkProfileCfg {
             ],
             geoip_timeout_ms: 3500,
             probe_timeout_ms: 900,
-            user_log_rotate_bytes: 512 * 1024,
-            user_log_keep_files: 5,
             locale_up: LocaleTriplet::default(),
             locale_down: LocaleTriplet {
                 locale_name: "zh-CN".to_owned(),
@@ -676,16 +670,6 @@ impl NetworkProfileCfg {
     #[must_use]
     pub fn resolved_probe_timeout_ms(&self) -> u64 {
         or_pos_u64(self.probe_timeout_ms, 900)
-    }
-
-    #[must_use]
-    pub fn resolved_user_log_rotate_bytes(&self) -> u64 {
-        or_pos_u64(self.user_log_rotate_bytes, 512 * 1024)
-    }
-
-    #[must_use]
-    pub fn resolved_user_log_keep_files(&self) -> usize {
-        or_pos_usize(self.user_log_keep_files, 5)
     }
 }
 

@@ -132,7 +132,7 @@ pub(crate) fn subcommand_tier(parent: &str, sub: &str) -> &'static str {
     match (parent, sub) {
         ("daemon", "status")
         | ("tasks", "status")
-        | ("config", "inventory" | "get" | "schema")
+        | ("config", "inventory" | "domains" | "get" | "schema")
         | ("zones", "list" | "probe" | "discover-autogc")
         | ("report", _)
         | ("doh", "check" | "status")
@@ -142,7 +142,7 @@ pub(crate) fn subcommand_tier(parent: &str, sub: &str) -> &'static str {
         #[cfg(feature = "dev-ops")]
         ("changelog", "preview" | "lint" | "lint-commit" | "notes" | "report")
         | ("git", "preflight") => "T0_READONLY",
-        ("config", "split-local") | ("tasks", "register" | "unregister") => {
+        ("config", "split-local" | "migrate") | ("tasks", "register" | "unregister") => {
             "T2_USER_APPROVAL_GATED"
         }
         ("daemon", "reload")
@@ -286,6 +286,7 @@ pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
             "/v1/telemetry/stream",
             "/v1/runtime/daemons",
             "/v1/runtime/capabilities",
+            "/v1/config/domains",
             "/v1/reports/audit-latest",
             "/v1/reports/memcache",
             "/v1/reports/gc-trend",

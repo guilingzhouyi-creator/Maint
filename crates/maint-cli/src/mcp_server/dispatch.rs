@@ -202,7 +202,7 @@ fn exec_context(
     main_dir: &Path,
     out_dir: &Path,
 ) -> std::result::Result<Value, DispatchErr> {
-    let pol = maint_core::pool::global_policy_pool()
+    let pol = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)?
         .policy;
     let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
@@ -223,18 +223,19 @@ fn exec_net_verify(
     main_dir: &Path,
     _out_dir: &Path,
 ) -> std::result::Result<Value, DispatchErr> {
-    let pol = maint_core::pool::global_policy_pool()
+    let net_opt = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)
         .ok()
-        .map(|s| s.policy);
-    let ports_p = if let Some(sd) = a.setup_dir.map(PathBuf::from) {
-        sd.join(maint_core::config::catalog::FILE_PORTS_JSON)
-    } else if let Some(p) = pol.as_deref() {
-        p.resolved_ports_config_path_in(main_dir)
+        .map(|s| s.network);
+    let rep = if let Some(sd) = a.setup_dir.map(PathBuf::from) {
+        verify_ports_contract(&sd.join(maint_core::config::catalog::FILE_PORTS_JSON))?
     } else {
-        resolve_setup_dir(None, None).join(maint_core::config::catalog::FILE_PORTS_JSON)
+        let net_cfg = net_opt.as_deref().cloned().unwrap_or_default();
+        let sdir = net_cfg.resolved_proxy_setup_dir_in(main_dir);
+        let tcp_rows = maint_win32::network_win::query_tcp_listener_rows();
+        maint_win32::verify_ports_contract_for_cfg_with_tcp(&sdir, &net_cfg.ports, &tcp_rows)?
     };
-    serialize_tool_result(verify_ports_contract(&ports_p)?)
+    serialize_tool_result(rep)
 }
 
 pub(super) fn exec_tz_probe(
@@ -242,9 +243,12 @@ pub(super) fn exec_tz_probe(
     main_dir: &Path,
     out_dir: &Path,
 ) -> std::result::Result<Value, DispatchErr> {
-    let pol = cached_policy_or_default(main_dir);
+    let net_cfg = maint_core::config_plane::global_config_plane_pool()
+        .snapshot_for(main_dir)
+        .map(|s| (*s.network).clone())
+        .unwrap_or_default();
     let has_override = a.setup_dir.is_some();
-    let sdir = resolve_setup_dir(a.setup_dir.map(PathBuf::from), Some(&pol));
+    let sdir = resolve_setup_dir(a.setup_dir.map(PathBuf::from), Some(&net_cfg), main_dir);
     let baseline_p = out_dir.join(maint_core::config::catalog::REL_ENV_TZ_BASELINE);
     let baseline = maint_win32::read_env_tz_baseline(&baseline_p);
     let expected_exit_iana = baseline
@@ -252,14 +256,17 @@ pub(super) fn exec_tz_probe(
         .filter(|b| b.override_active)
         .and_then(|b| b.managed_exit_iana.as_deref());
     let wsl_file = sdir.join("archive").join("current-tz.iana");
-    let ports_p = if has_override {
-        sdir.join(maint_core::config::catalog::FILE_PORTS_JSON)
+    let ports_cfg_opt = if has_override {
+        maint_core::cached_ports_config(&sdir.join(maint_core::config::catalog::FILE_PORTS_JSON))
+            .ok()
+            .map(|a| (*a).clone())
     } else {
-        pol.resolved_ports_config_path_in(main_dir)
+        net_cfg
+            .is_ports_configured()
+            .then_some(net_cfg.ports.clone())
     };
-    let ports_cfg_opt = maint_core::cached_ports_config(&ports_p).ok();
     let runtime =
-        maint_win32::discover_active_proxy_runtime(&pol.network_profile, ports_cfg_opt.as_deref());
+        maint_win32::discover_active_proxy_runtime(&net_cfg.profile, ports_cfg_opt.as_ref());
     let probe = maint_win32::probe_toolchain_timezone_with_runtimes(
         expected_exit_iana,
         Some(&baseline_p),
@@ -296,7 +303,7 @@ fn handle_maint_tasks(
 ) -> std::result::Result<Value, DispatchErr> {
     let a: TasksManageArgs = parse_typed_args(args)?;
     let action = a.action.as_deref().unwrap_or("status");
-    let pol = maint_core::pool::global_policy_pool()
+    let pol = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)
         .map(|s| s.policy)
         .unwrap_or_else(|_| cached_policy_or_default(main_dir));
@@ -579,6 +586,7 @@ fn dispatch_tool_call_inner(
                         | "discover_optional"
                         | "probe_custom_markers"
                         | "list_companions"
+                        | "topology"
                         | "get_session_lifecycle"
                         | "list_session_presets"
                         | "preview_session_lifecycle"
@@ -669,8 +677,11 @@ fn dispatch_inspect_target(
         "docs_verify" => {
             let a: SetupDirArgs = parse_typed_args(args)?;
             let setup_dir = a.setup_dir.map(PathBuf::from);
-            let pol = cached_policy_or_default(main_dir);
-            let sdir = resolve_setup_dir(setup_dir, Some(&pol));
+            let net_cfg = maint_core::config_plane::global_config_plane_pool()
+                .snapshot_for(main_dir)
+                .map(|s| (*s.network).clone())
+                .unwrap_or_default();
+            let sdir = resolve_setup_dir(setup_dir, Some(&net_cfg), main_dir);
             let rep = verify_docs_contract(&sdir, Some(main_dir))?;
             let mut val = serialize_tool_result(rep)?;
             if let Some(obj) = val.as_object_mut() {
@@ -711,8 +722,11 @@ fn dispatch_inspect_target(
         "doh_status" => {
             let a: SetupDirArgs = parse_typed_args(args)?;
             let setup_dir = a.setup_dir.map(PathBuf::from);
-            let pol = cached_policy_or_default(main_dir);
-            let sdir = resolve_setup_dir(setup_dir, Some(&pol));
+            let net_cfg = maint_core::config_plane::global_config_plane_pool()
+                .snapshot_for(main_dir)
+                .map(|s| (*s.network).clone())
+                .unwrap_or_default();
+            let sdir = resolve_setup_dir(setup_dir, Some(&net_cfg), main_dir);
             let health_p = sdir.join(maint_core::config::catalog::REL_ARCHIVE_DNS_HEALTH);
             let st: Value = std::fs::read_to_string(&health_p)
                 .ok()
@@ -720,7 +734,7 @@ fn dispatch_inspect_target(
                 .unwrap_or_else(|| json!({}));
             Ok(json!({
                 "ok": true,
-                "supervisorAlive": NamedMutex::is_existing(pol.network_profile.resolved_supervisor_mutex()),
+                "supervisorAlive": NamedMutex::is_existing(net_cfg.profile.resolved_supervisor_mutex()),
                 "dnsHealth": st,
             }))
         }

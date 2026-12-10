@@ -78,6 +78,10 @@ pub(crate) struct CompanionReport {
     pub error_clusters: Vec<CompanionLogClusterRow>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prune_report: Option<AppLogPruneReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub topology: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub circuit_reset: Option<Value>,
 }
 
 impl CompanionReport {
@@ -93,6 +97,8 @@ impl CompanionReport {
             log_tails: Vec::new(),
             error_clusters: Vec::new(),
             prune_report: None,
+            topology: None,
+            circuit_reset: None,
         }
     }
 }
@@ -287,7 +293,7 @@ fn sync_one(spec: &CompanionSupervisorSpec, opts: &SyncOneOpts<'_>) -> Companion
 
 fn signal_companion_reload(main_dir: &Path, policy: &Policy) -> Value {
     let (user_ok, sys_ok) = maint_win32::daemon_rt::signal_daemons_reload(policy);
-    let _ = maint_core::pool::global_policy_pool().force_reload(main_dir);
+    let _ = maint_core::config_plane::global_config_plane_pool().force_reload(main_dir);
     json!({ "user": user_ok, "sys": sys_ok })
 }
 
@@ -487,8 +493,15 @@ fn prune_app_logs_for_specs(
 ) -> AppLogPruneReport {
     let mut rep = AppLogPruneReport::default();
     let now = SystemTime::now();
+    let global_ret = maint_core::config_plane::global_config_plane_pool()
+        .snapshot_for(main_dir)
+        .map(|s| s.observability.app_log_retention.clone())
+        .unwrap_or_default();
     for spec in specs {
-        let ret = spec.app_log_retention.clone().unwrap_or_default();
+        let ret = match spec.app_log_retention {
+            Some(ref r) => r.clone(),
+            None => global_ret.clone(),
+        };
         if !ret.enabled {
             continue;
         }
@@ -850,6 +863,102 @@ pub(crate) fn remove_companion_spec(
     Ok(rep)
 }
 
+/// Build consolidated dependency DAG topology + live daemon companion/task slot state payload.
+pub(crate) fn build_topology_report_value(
+    main_dir: &Path,
+    out_dir: &Path,
+    policy: &Policy,
+) -> anyhow::Result<Value> {
+    let mut merged_pol = policy.clone();
+    let ext_doc = load_third_party_extensions(out_dir);
+    let _ = merge_user_extensions_into_policy(&mut merged_pol, &ext_doc);
+    let (stacks, _, merge_warnings) = load_merged_network_stacks(main_dir, out_dir);
+    let dag = maint_core::third_party::build_extension_topology(&merged_pol, &stacks)?;
+    let user_state_path = OutPaths::new(out_dir).daemon_user_state();
+    let user_state: Value =
+        maint_core::sync::read_json_no_bom(&user_state_path).unwrap_or(Value::Null);
+    let live_companions = user_state
+        .get("companions")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    let live_tasks = user_state
+        .get("monitoredTasks")
+        .cloned()
+        .unwrap_or_else(|| json!([]));
+    Ok(json!({
+        "ok": true,
+        "dag": dag,
+        "nodeCount": dag.nodes.len(),
+        "edgeCount": dag.edges.len(),
+        "topoTiers": dag.topo_tiers,
+        "mergeWarnings": merge_warnings,
+        "liveCompanions": live_companions,
+        "liveTasks": live_tasks,
+    }))
+}
+
+/// Request a circuit-breaker reset for a configured companion or monitored custom task.
+pub(crate) fn reset_companion_circuit(
+    main_dir: &Path,
+    out_dir: &Path,
+    policy: &Policy,
+    id: &str,
+    dry_run: bool,
+) -> anyhow::Result<CompanionReport> {
+    let needle = id.trim();
+    if needle.is_empty() {
+        return Err(maint_core::MaintError::InvalidConfig(
+            "circuit-reset requires non-empty --id".to_owned(),
+        )
+        .into());
+    }
+    let specs = effective_companions(out_dir, policy);
+    let ext_doc = load_third_party_extensions(out_dir);
+    let comp_match = specs
+        .iter()
+        .find(|s| s.id.trim().eq_ignore_ascii_case(needle));
+    let task_match = policy
+        .tasks_catalog
+        .custom_specs
+        .iter()
+        .chain(ext_doc.third_party_tasks.iter())
+        .find(|t| t.id.trim().eq_ignore_ascii_case(needle));
+    let matched_id = if let Some(c) = comp_match {
+        c.id.clone()
+    } else if let Some(t) = task_match {
+        t.id.clone()
+    } else {
+        return Err(maint_core::MaintError::InvalidConfig(format!(
+            "unknown companion or monitored task id `{needle}`"
+        ))
+        .into());
+    };
+
+    let flag_path = OutPaths::new(out_dir).circuit_reset_file(&matched_id);
+    if dry_run {
+        let mut rep = CompanionReport::base(true, "circuit_reset", true, Vec::new());
+        rep.persisted = Some(false);
+        rep.storage_path = Some(flag_path.display().to_string());
+        rep.circuit_reset = Some(json!({
+            "id": matched_id,
+            "wouldWriteFlag": true,
+        }));
+        return Ok(rep);
+    }
+
+    let written = maint_core::third_party::write_circuit_reset_flag(out_dir, &matched_id)?;
+    let reload = signal_companion_reload(main_dir, policy);
+    let mut rep = CompanionReport::base(true, "circuit_reset", false, Vec::new());
+    rep.persisted = Some(true);
+    rep.storage_path = Some(written.display().to_string());
+    rep.hot_reload_signaled = Some(reload);
+    rep.circuit_reset = Some(json!({
+        "id": matched_id,
+        "flagWritten": true,
+    }));
+    Ok(rep)
+}
+
 pub(crate) fn execute_companion_report(
     action: CompanionCmd,
     main_dir: &Path,
@@ -952,7 +1061,10 @@ pub(crate) fn execute_companion_report(
             cluster_errors,
             prune_app_logs,
         } => {
-            let log_cfg = maint_core::cached_logging_policy(main_dir);
+            let log_cfg = maint_core::config_plane::global_config_plane_pool()
+                .snapshot_for(main_dir)
+                .map(|s| (*s.observability).clone())
+                .unwrap_or_default();
             let op_paths = OutPaths::new(out_dir);
             let selected = select_specs(&specs, id.as_deref());
             let prune_report = if prune_app_logs {
@@ -1031,7 +1143,11 @@ pub(crate) fn execute_companion_report(
             stop_if_dep_down,
         } => {
             let (stacks, _, _) = load_merged_network_stacks(main_dir, out_dir);
-            let upstream_port = resolve_policy_upstream_port(main_dir, policy);
+            let net_cfg = maint_core::config_plane::global_config_plane_pool()
+                .snapshot_for(main_dir)
+                .map(|s| (*s.network).clone())
+                .unwrap_or_default();
+            let upstream_port = resolve_policy_upstream_port(&net_cfg);
             let selected = select_specs(&specs, id.as_deref());
             let probe_ctx = CompanionProbeContext::capture_for(&specs);
             let sync_opts = SyncOneOpts {
@@ -1052,7 +1168,11 @@ pub(crate) fn execute_companion_report(
         }
         CompanionCmd::Stop { id } => {
             let (stacks, _, _) = load_merged_network_stacks(main_dir, out_dir);
-            let upstream_port = resolve_policy_upstream_port(main_dir, policy);
+            let net_cfg = maint_core::config_plane::global_config_plane_pool()
+                .snapshot_for(main_dir)
+                .map(|s| (*s.network).clone())
+                .unwrap_or_default();
+            let upstream_port = resolve_policy_upstream_port(&net_cfg);
             let selected = select_specs(&specs, id.as_deref());
             let probe_ctx = CompanionProbeContext::capture_for(&specs);
             let items: Vec<CompanionSyncRow> = selected
@@ -1109,6 +1229,15 @@ pub(crate) fn execute_companion_report(
             let ok = items.iter().all(|r| r.error.is_none());
             Ok(CompanionReport::base(ok, "stop", dry_run, items))
         }
+        CompanionCmd::Topology => {
+            let topo = build_topology_report_value(main_dir, out_dir, policy)?;
+            let mut rep = CompanionReport::base(true, "topology", true, Vec::new());
+            rep.topology = Some(topo);
+            Ok(rep)
+        }
+        CompanionCmd::CircuitReset { id } => {
+            reset_companion_circuit(main_dir, out_dir, policy, &id, dry_run || !approve)
+        }
     }
 }
 
@@ -1123,7 +1252,7 @@ pub(crate) fn cmd_companion(
     g_agent: bool,
     g_quiet: bool,
 ) -> anyhow::Result<i32> {
-    let policy = maint_core::pool::global_policy_pool()
+    let policy = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)?
         .policy;
     let report = execute_companion_report(action, main_dir, out_dir, &policy, g_dry, g_approve)?;
@@ -1233,5 +1362,79 @@ mod tests {
         };
         assert!(bad.validate().is_ok());
         assert!(upsert_companion_spec(dir.path(), dir.path(), &pol, bad, true, true).is_err());
+    }
+
+    #[test]
+    fn companion_topology_and_circuit_reset_roundtrip() {
+        let Ok(dir) = tempfile::tempdir() else {
+            return;
+        };
+        let main_dir = dir.path();
+        let out_dir = main_dir.join("out");
+        let pol = Policy::default();
+        let spec = CompanionSupervisorSpec {
+            id: "bot_worker".to_owned(),
+            owner: "bot-stack".to_owned(),
+            enabled: true,
+            optional: true,
+            dep_port: 18080,
+            readiness_ports: vec![6190],
+            start_command: r"C:\Python\pythonw.exe".to_owned(),
+            start_arguments: "start.py".to_owned(),
+            depends_on: vec![maint_core::DependencySpec {
+                target: maint_core::DependencyKind::NetworkStackReady {
+                    id: "bot_net".to_owned(),
+                },
+                required: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let up_res = upsert_companion_spec(main_dir, &out_dir, &pol, spec, true, false);
+        assert!(up_res.is_ok(), "upsert failed: {:?}", up_res.err());
+        assert!(crate::ops_net_stacks::upsert_network_stack_spec(
+            main_dir,
+            &out_dir,
+            &pol,
+            &maint_core::config::NetworkConfig::default(),
+            maint_core::NetworkStackSpec {
+                id: "bot_net".to_owned(),
+                owner: "bot-stack".to_owned(),
+                enabled: true,
+                optional: true,
+                mode: maint_core::NetworkRouteMode::DirectFirst,
+                process_names: vec!["pythonw.exe".to_owned()],
+                ..Default::default()
+            },
+            true,
+            false,
+        )
+        .is_ok());
+
+        let topo = build_topology_report_value(main_dir, &out_dir, &pol);
+        assert!(topo.is_ok(), "topology failed: {:?}", topo.err());
+        if let Ok(v) = topo {
+            assert_eq!(v.get("ok").and_then(Value::as_bool), Some(true));
+            assert!(v.get("nodeCount").and_then(Value::as_u64).unwrap_or(0) >= 2);
+        }
+
+        let dry_reset = reset_companion_circuit(main_dir, &out_dir, &pol, "bot_worker", true);
+        assert!(dry_reset.is_ok());
+        assert!(!OutPaths::new(&out_dir)
+            .circuit_reset_file("bot_worker")
+            .is_file());
+
+        let live_reset = reset_companion_circuit(main_dir, &out_dir, &pol, "bot_worker", false);
+        assert!(live_reset.is_ok());
+        assert!(OutPaths::new(&out_dir)
+            .circuit_reset_file("bot_worker")
+            .is_file());
+        assert!(maint_core::third_party::consume_circuit_reset_flag(
+            &out_dir,
+            "bot_worker"
+        ));
+        assert!(!OutPaths::new(&out_dir)
+            .circuit_reset_file("bot_worker")
+            .is_file());
     }
 }

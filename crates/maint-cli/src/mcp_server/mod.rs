@@ -1,8 +1,8 @@
 use crate::agent_ops::{build_capabilities_payload, build_daemon_status_payload};
 use crate::dispatch_admin::resolve_setup_dir;
 use crate::ops_config::{
-    config_get, config_inventory, config_patch_or_set, config_reset_overlay, config_schema_summary,
-    ConfigTargetKind,
+    config_domains, config_get, config_inventory, config_patch_or_set, config_reset_overlay,
+    config_schema_summary, resolve_target_and_domain, ConfigTargetKind,
 };
 use crate::ops_tasks::{
     run_task_control, run_task_register_scoped, run_task_unregister_scoped,
@@ -48,9 +48,9 @@ use maint_analytics::telemetry_digest::{
 };
 use maint_core::config::{
     expand_env_vars, local_overlay_path, AgentAdapterSpec, AutoGcCfg, CustomCommandMeasureSpec,
-    CustomProjectMarkerSpec, DaemonScheduleCfg, DnsDohConfig, HardwareGuardCfg, McpProfileCfg,
-    NetworkProfileCfg, OutPaths, Policy, PortsConfig, ScanZoneCfg, SessionGovernanceCfg,
-    TelemetryDigestCfg, ThresholdsCfg, WslCleanCfg,
+    CustomProjectMarkerSpec, DaemonScheduleCfg, HardwareGuardCfg, McpProfileCfg, NetworkProfileCfg,
+    OutPaths, Policy, PortsConfig, ScanZoneCfg, SessionGovernanceCfg, TelemetryDigestCfg,
+    ThresholdsCfg, WslCleanCfg,
 };
 use maint_core::error::{MaintError, MaintErrorEnvelope};
 use maint_core::rules::{
@@ -235,7 +235,7 @@ fn mcp_log_level_rank(raw: &str) -> u8 {
 }
 
 fn cached_policy_or_default(main_dir: &Path) -> std::sync::Arc<Policy> {
-    maint_core::pool::global_policy_pool()
+    maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)
         .map(|s| s.policy)
         .unwrap_or_else(|_| std::sync::Arc::new(Policy::default()))
@@ -245,11 +245,24 @@ fn compute_exposure_context(
     main_dir: &Path,
     profile_override: Option<McpExposureProfile>,
 ) -> McpExposureContext {
-    let pol = cached_policy_or_default(main_dir);
+    let snap_opt = maint_core::config_plane::global_config_plane_pool()
+        .snapshot_for(main_dir)
+        .ok();
+    let pol = snap_opt
+        .as_ref()
+        .map(|s| std::sync::Arc::clone(&s.policy))
+        .unwrap_or_else(|| std::sync::Arc::new(Policy::default()));
+    let net = snap_opt
+        .as_ref()
+        .map(|s| std::sync::Arc::clone(&s.network))
+        .unwrap_or_else(|| std::sync::Arc::new(maint_core::config::NetworkConfig::default()));
+    let obs = snap_opt
+        .as_ref()
+        .map(|s| std::sync::Arc::clone(&s.observability))
+        .unwrap_or_else(|| std::sync::Arc::new(maint_core::config::LoggingPolicy::default()));
     let profile = profile_override
         .unwrap_or_else(|| McpExposureProfile::from_str_opt(Some(&pol.mcp.profile)));
-    let ports_file = pol.resolved_ports_config_path_in(main_dir);
-    let proxy_configured = pol.network_profile.enabled && ports_file.is_file();
+    let proxy_configured = net.profile.enabled && net.is_ports_configured();
     let prod_initialized = main_dir.join("config").join("policy.json").is_file()
         || main_dir
             .join("releases")
@@ -288,8 +301,8 @@ fn compute_exposure_context(
         manual_present,
         extensions_configured,
         extensions_exposure,
-        telemetry_enabled: pol.telemetry_digest.enabled,
-        schema_discovery_enabled: pol.telemetry_digest.schema_discovery_enabled,
+        telemetry_enabled: obs.telemetry_digest.enabled,
+        schema_discovery_enabled: obs.telemetry_digest.schema_discovery_enabled,
     }
 }
 
@@ -650,9 +663,12 @@ fn collect_updated_resource_notifications(
         let _ = (main_dir, out_dir);
         return Vec::new();
     }
-    let pol = cached_policy_or_default(main_dir);
+    let obs = maint_core::config_plane::global_config_plane_pool()
+        .snapshot_for(main_dir)
+        .map(|s| (*s.observability).clone())
+        .unwrap_or_default();
     let telemetry_notify_allowed =
-        pol.telemetry_digest.enabled && pol.telemetry_digest.push.mcp_subscribe_enabled;
+        obs.telemetry_digest.enabled && obs.telemetry_digest.push.mcp_subscribe_enabled;
     let mut notify_uris: BTreeSet<String> = BTreeSet::new();
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     if method == "tools/call" {
@@ -677,12 +693,19 @@ fn collect_updated_resource_notifications(
         if persisted {
             match name {
                 "maint_config" => {
-                    let tgt = req
-                        .pointer("/params/arguments/target")
-                        .and_then(Value::as_str)
-                        .and_then(|s| ConfigTargetKind::parse(s).ok());
-                    if subscribed_uris.contains("maint://config/catalog") {
-                        notify_uris.insert("maint://config/catalog".to_owned());
+                    let tgt = resolve_target_and_domain(
+                        req.pointer("/params/arguments/target")
+                            .and_then(Value::as_str),
+                        req.pointer("/params/arguments/domain")
+                            .and_then(Value::as_str),
+                        None,
+                    )
+                    .ok()
+                    .map(|(t, _, _)| t);
+                    for u in ["maint://config/catalog", "maint://config/domains"] {
+                        if subscribed_uris.contains(u) {
+                            notify_uris.insert(u.to_owned());
+                        }
                     }
                     if let Some(t) = tgt {
                         let uri = format!("maint://config/target/{}", t.id());
@@ -699,6 +722,10 @@ fn collect_updated_resource_notifications(
                                     notify_uris.insert(u.to_owned());
                                 }
                             }
+                        } else if t == ConfigTargetKind::Network
+                            && subscribed_uris.contains("maint://runtime/daemons")
+                        {
+                            notify_uris.insert("maint://runtime/daemons".to_owned());
                         }
                     }
                     if subscribed_uris.contains("maint://config/extensions") {
@@ -709,6 +736,7 @@ fn collect_updated_resource_notifications(
                     for u in [
                         "maint://config/extensions",
                         "maint://config/target/policy",
+                        "maint://config/domains",
                         "maint://analytics/session-lifecycle",
                     ] {
                         if subscribed_uris.contains(u) {
@@ -721,6 +749,7 @@ fn collect_updated_resource_notifications(
                         "maint://config/zones",
                         "maint://config/rules",
                         "maint://config/target/policy",
+                        "maint://config/domains",
                     ] {
                         if subscribed_uris.contains(u) {
                             notify_uris.insert(u.to_owned());
@@ -729,9 +758,9 @@ fn collect_updated_resource_notifications(
                 }
                 "maint_net_config" => {
                     for u in [
-                        "maint://config/target/ports",
-                        "maint://config/target/dns_doh",
+                        "maint://config/target/network",
                         "maint://config/target/policy",
+                        "maint://config/domains",
                     ] {
                         if subscribed_uris.contains(u) {
                             notify_uris.insert(u.to_owned());

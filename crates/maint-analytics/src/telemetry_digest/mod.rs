@@ -48,12 +48,12 @@ mod tests {
         let Ok(main_dir) = tempdir() else { return };
         let cfg_dir = main_dir.path().join("config");
         assert!(fs::create_dir_all(&cfg_dir).is_ok());
-        let mut pol = maint_core::config::Policy::default();
-        pol.telemetry_digest.enabled = true;
-        pol.telemetry_digest.timezone_mode = "utc".to_owned();
+        let mut obs = maint_core::config::LoggingPolicy::default();
+        obs.telemetry_digest.enabled = true;
+        obs.telemetry_digest.timezone_mode = "utc".to_owned();
         assert!(fs::write(
-            cfg_dir.join("policy.json"),
-            serde_json::to_string_pretty(&pol).unwrap_or_default()
+            cfg_dir.join("logging-policy.json"),
+            serde_json::to_string_pretty(&obs).unwrap_or_default()
         )
         .is_ok());
 
@@ -186,7 +186,7 @@ mod tests {
             main_dir.path(),
             "digest_ready",
             &built.digest,
-            &pol.telemetry_digest,
+            &obs.telemetry_digest,
         );
         assert!(pushed.is_ok());
         let Ok(pushed) = pushed else { return };
@@ -208,10 +208,10 @@ mod tests {
         };
         let cfg_dir_no_prev = main_dir_no_prev.path().join("config");
         assert!(fs::create_dir_all(&cfg_dir_no_prev).is_ok());
-        pol.telemetry_digest.compare_previous_period = false;
+        obs.telemetry_digest.compare_previous_period = false;
         assert!(fs::write(
-            cfg_dir_no_prev.join("policy.json"),
-            serde_json::to_string_pretty(&pol).unwrap_or_default()
+            cfg_dir_no_prev.join("logging-policy.json"),
+            serde_json::to_string_pretty(&obs).unwrap_or_default()
         )
         .is_ok());
         let no_prev = compute_telemetry_digest(

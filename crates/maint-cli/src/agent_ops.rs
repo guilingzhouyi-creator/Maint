@@ -36,10 +36,14 @@ pub(crate) fn build_capabilities_payload_for_home(
     let main_dir = &home_res.main_dir;
     let mut cap = probe_capabilities(Some(main_dir), Some(out_dir));
     cap.home_source = home_res.source.to_owned();
-    let policy_opt = maint_core::pool::global_policy_pool()
+    let cfg_snap = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)
-        .ok()
-        .map(|s| s.policy);
+        .ok();
+    let policy_opt = cfg_snap.as_ref().map(|s| std::sync::Arc::clone(&s.policy));
+    #[cfg(feature = "telemetry-digest")]
+    let obs_opt = cfg_snap
+        .as_ref()
+        .map(|s| std::sync::Arc::clone(&s.observability));
     let home_dir = std::env::var("USERPROFILE")
         .map(std::path::PathBuf::from)
         .unwrap_or_default();
@@ -72,10 +76,10 @@ pub(crate) fn build_capabilities_payload_for_home(
         });
     #[cfg(feature = "telemetry-digest")]
     let open_bus = {
-        let default_pol = Policy::default();
-        let td_cfg = policy_opt
+        let default_obs = maint_core::config::LoggingPolicy::default();
+        let td_cfg = obs_opt
             .as_deref()
-            .map_or(&default_pol.telemetry_digest, |p| &p.telemetry_digest);
+            .map_or(&default_obs.telemetry_digest, |o| &o.telemetry_digest);
         let (live_ep, live_pipe) = read_live_telemetry_binding(out_dir);
         maint_analytics::telemetry_digest::build_open_bus_discovery_payload(
             main_dir,
@@ -241,7 +245,7 @@ pub(crate) fn cmd_zones(
     use maint_core::rules::{validate_zones_rules_and_autogc, AutoGcPathRuleSpec, RuleMatcherSpec};
     use maint_core::sync::read_json_no_bom;
 
-    let pol = maint_core::global_policy_pool()
+    let pol = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)?
         .policy;
     let out: Value = match action {

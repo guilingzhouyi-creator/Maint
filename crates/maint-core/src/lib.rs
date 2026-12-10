@@ -25,9 +25,11 @@ pub mod changelog;
 #[cfg(any(feature = "dev-ops", test))]
 pub mod compat;
 pub mod config;
+pub mod config_plane;
 pub mod discovery;
 pub mod error;
 pub mod json_val;
+pub mod lifecycle;
 pub mod logging;
 pub mod manual;
 pub mod math;
@@ -82,17 +84,25 @@ pub use compat::{
 };
 pub use config::{
     catalog, classify_observed_listener, detect_proxy_stack_for_process, expand_env_vars,
-    expand_home_and_env, normalize_win_path, ActionTier, AgentAdapterSpec, AppLogRetentionCfg,
-    CleanBehaviorCfg, CompanionLivenessProbeSpec, CompanionSupervisorSpec, CompanionWatchReloadCfg,
-    ContextGovCfg, CustomCommandMeasureSpec, CustomProjectMarkerSpec, DeployPipelineCfg,
-    DetectedProxyEndpoint, DnsDohConfig, DnsHealthState, DocsContractCfg, ElevationRegistry,
-    GovernanceMatrix, HardwareGuardCfg, HomePaths, HotReloadCfg, InferenceGovCfg,
-    LedgerCategoryRuleSpec, LocaleTriplet, LoggingPolicy, MemoryBridgeCfg, MonitoredPluginSpec,
-    NormalizedPortEntry, NormalizedPortMap, NormalizedPortSummary, OrphanPruneRuleSpec, OutPaths,
-    PathPrefixTrie, Policy, PortAppCategory, PortClassification, PortsConfig, ProxySetupPaths,
+    expand_home_and_env, normalize_win_path, ActionTier, AgentAdapterSpec, AgentCatalogOverrideCfg,
+    AppLogRetentionCfg, CatalogOverridesDoc, CleanBehaviorCfg, CompanionLivenessProbeSpec,
+    CompanionSupervisorSpec, CompanionWatchReloadCfg, ContextGovCfg, CustomCommandMeasureSpec,
+    CustomProjectMarkerSpec, DeployPipelineCfg, DetectedProxyEndpoint, DnsDohConfig,
+    DnsHealthState, DocsContractCfg, ElevationRegistry, ElevationRegistryOverrideCfg,
+    GovernanceMatrix, GovernanceMatrixOverrideCfg, HardwareGuardCfg, HomePaths, HotReloadCfg,
+    InferenceGovCfg, LedgerCategoryRuleSpec, LocaleTriplet, LoggingPolicy, MemoryBridgeCfg,
+    MonitoredPluginSpec, NetworkConfig, NormalizedPortEntry, NormalizedPortMap,
+    NormalizedPortSummary, ObservabilityConfig, OrphanPruneRuleSpec, OutPaths, PathPrefixTrie,
+    Policy, PortAppCategory, PortClassification, PortsConfig, ProcessIsolationCfg, ProxySetupPaths,
     ProxyTransportKind, RepoPaths, RuntimeMonCfg, RuntimePoolsCfg, ScheduledTaskTemplateSpec,
     TaskHealthPolicyCfg, TasksCatalogCfg, TelemetryDigestCfg, ThirdPartyLogCfg, WslGovCfg,
     DEFAULT_CASCADE_NO_PROXY, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR, DEFAULT_WSL_PROXY_SCRIPT,
+};
+pub use config_plane::{
+    build_domain_inventory, domain_spec, global_config_plane_pool, ConfigDomainFingerprints,
+    ConfigDomainId, ConfigDomainSpec, ConfigDomainStatusRow, ConfigPlanePool, ConfigPlaneSnapshot,
+    CoreHostView, DaemonRuntimeView, DomainGenerationSet, SessionsMemoryView, StorageGcView,
+    CONFIG_DOMAIN_SPECS,
 };
 pub use discovery::{
     maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution,
@@ -100,6 +110,13 @@ pub use discovery::{
 pub use error::{MaintError, MaintErrorEnvelope, Result};
 pub use json_val::{
     mcp_ro_annotations, rpc_err, rpc_ok, val_bool, val_f64, val_i64, val_str, val_str_arr,
+};
+pub use lifecycle::{
+    BackoffSchedule, CircuitBreaker, CircuitBreakerPolicyCfg, CircuitStateKind, CircuitTransition,
+    DagEdgeSummary, DagNodeInput, DagNodeSummary, DependencyDag, DependencyKind, DependencySpec,
+    LifecyclePhase, ManagedResourceKind, ManagedResourceSpec, ManagedSlotState, ManagedUnitKind,
+    ProbePhaseRole, ProbePipelineState, ProbeRunner, ProbeSpec, ProbeTargetKind, ProbeVerdict,
+    ReconcileAction, ReconcileStepInput,
 };
 pub use logging::{
     append_raw, append_rotating_component_lines_locked, append_rotating_component_lines_with,
@@ -124,12 +141,17 @@ pub use math::{
     BYTES_PER_KIB, BYTES_PER_MIB, FILETIME_TICKS_PER_SEC, UNIX_EPOCH_IN_FILETIME_SECS,
 };
 pub use network_stacks::{
-    compile_network_stacks, load_admin_network_stacks, merge_network_stacks,
-    resolve_companion_network_env, save_admin_network_stacks_local, validate_network_stack_spec,
-    validate_network_stacks_doc, CompiledNetworkStacks, NetworkEnvPolicySpec, NetworkNoProxyMode,
-    NetworkProcessAliasSpec, NetworkRouteMode, NetworkRuleProvenance, NetworkRuleSpec,
-    NetworkStackConflict, NetworkStackSpec, NetworkStacksDoc, PbProxyConfig, PbProxyRule,
-    ProxyBridgeProfileDoc, ResolvedCompanionNetwork, NETWORK_STACKS_SCHEMA,
+    analyze_compiled_rule_shadows, compile_network_snapshot, compile_network_stacks,
+    diff_pb_profiles, load_admin_network_stacks, merge_network_stacks,
+    resolve_all_companion_network_envs, resolve_companion_network_env,
+    save_admin_network_stacks_local, validate_network_stack_spec, validate_network_stacks_doc,
+    CidrPrefix, CidrRadixSet, CompiledNetworkStacks, DomainSuffixTrie, LkgCompileRing,
+    NetworkCompileSnapshot, NetworkEnvCaseMode, NetworkEnvPolicySpec, NetworkLkgEntry,
+    NetworkNoProxyMode, NetworkProcessAliasSpec, NetworkRouteMode, NetworkRuleDelta,
+    NetworkRuleProvenance, NetworkRuleSpec, NetworkSnapshotDiff, NetworkStackConflict,
+    NetworkStackSpec, NetworkStacksDoc, PbProxyConfig, PbProxyRule, PortRangeSet,
+    ProxyBridgeProfileDoc, ResolvedCompanionNetwork, DEFAULT_NETWORK_LKG_KEEP,
+    NETWORK_STACKS_SCHEMA,
 };
 pub use pal::{
     ClockPort, CommandOutput, DirEntryMeta, FileSystemPort, HttpPort, LockPort, NoopLockPort,
@@ -188,9 +210,9 @@ pub use sync::{
     ZipExtractLimits,
 };
 pub use third_party::{
-    clear_companion_pause_flag, is_reserved_core_task_path, load_third_party_extensions,
-    merge_user_extensions_into_policy, save_third_party_extensions, validate_third_party_doc,
-    validate_third_party_safe_companion, validate_third_party_safe_task,
+    build_extension_topology, clear_companion_pause_flag, is_reserved_core_task_path,
+    load_third_party_extensions, merge_user_extensions_into_policy, save_third_party_extensions,
+    validate_third_party_doc, validate_third_party_safe_companion, validate_third_party_safe_task,
     write_companion_pause_flag, CompanionPauseState, ThirdPartyExtensionsDoc,
     THIRD_PARTY_EXTENSIONS_SCHEMA,
 };
@@ -410,10 +432,11 @@ mod tests {
             assert_eq!(pol.daemon_schedule.governor_idle_interval_sec, 600);
             assert_eq!(pol.daemon_schedule.governor_pressure_interval_sec, 120);
             assert_eq!(pol.daemon_schedule.stable_poll_sleep_ms, 9000);
-            assert_eq!(pol.runtime_monitoring.trend_max_rows, 3072);
             assert!(pol.hardware_guard.enabled);
             assert_eq!(pol.hardware_guard.max_scan_threads, 4);
         }
+        let obs = LoggingPolicy::load_or_default(&home);
+        assert_eq!(obs.resolved_trend_max_rows(), 3072);
     }
 
     #[test]

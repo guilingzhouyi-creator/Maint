@@ -1640,9 +1640,15 @@ pub(crate) fn scan_dormant_tools(
             }
         }
     }
-    if let Some(leaf) = PathBuf::from(expand_env_vars(&policy.network_profile.proxy_root))
-        .file_name()
-        .and_then(|s| s.to_str())
+    if let Some(leaf) = maint_core::global_config_plane_pool()
+        .snapshot_for(&maint_core::resolve_maint_home(None, None).main_dir)
+        .ok()
+        .and_then(|s| {
+            PathBuf::from(expand_env_vars(&s.network.profile.proxy_root))
+                .file_name()
+                .map(std::ffi::OsStr::to_os_string)
+        })
+        .and_then(|s| s.to_str().map(ToOwned::to_owned))
     {
         let low = leaf.trim().to_ascii_lowercase();
         if !low.is_empty() {

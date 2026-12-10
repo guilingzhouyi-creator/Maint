@@ -10,11 +10,14 @@ use maint_core::config::catalog::{
     REL_DAEMON_USER_STATE,
 };
 use maint_core::config::{
-    expand_env_vars, or_pos_u64, Policy, PortsConfig, ProxySetupPaths, ProxyTransportKind,
+    expand_env_vars, or_pos_u64, LoggingPolicy, NetworkConfig, Policy, PortsConfig,
+    ProxySetupPaths, ProxyTransportKind,
+};
+use maint_core::config_plane::{
+    global_config_plane_pool, ConfigPlaneSnapshot, DomainGenerationSet,
 };
 use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
-use maint_core::pool::global_policy_pool;
 use maint_core::{now_iso_utc, ports_file_sig, TzSwitchStabilizer};
 use maint_win32::daemon_rt::{read_prev_daemon_meta, write_daemon_state_json};
 use maint_win32::is_pid_alive_fast;
@@ -165,6 +168,9 @@ fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
 
 pub(crate) struct DaemonBootstrapConfig {
     pub policy: Arc<Policy>,
+    pub network: Arc<NetworkConfig>,
+    pub observability: Arc<LoggingPolicy>,
+    pub generations: DomainGenerationSet,
     pub cfg_generation: u64,
     pub setup_dir: PathBuf,
     pub archive_dir: PathBuf,
@@ -186,49 +192,66 @@ pub(crate) struct DaemonBootstrapConfig {
 
 impl DaemonBootstrapConfig {
     pub fn load(args: &Args, main_dir: &Path) -> Self {
-        let initial_snap = global_policy_pool().snapshot_for(main_dir).ok();
-        let policy = initial_snap
-            .as_ref()
-            .map_or_else(|| Arc::new(Policy::default()), |s| Arc::clone(&s.policy));
-        let cfg_generation = initial_snap.as_ref().map_or(0, |s| s.generation);
+        let initial_snap: Option<ConfigPlaneSnapshot> =
+            global_config_plane_pool().snapshot_for(main_dir).ok();
+        let (policy, network, observability, generations) = initial_snap.as_ref().map_or_else(
+            || {
+                (
+                    Arc::new(Policy::default()),
+                    Arc::new(NetworkConfig::default()),
+                    Arc::new(LoggingPolicy::default()),
+                    DomainGenerationSet::default(),
+                )
+            },
+            |s| {
+                (
+                    Arc::clone(&s.policy),
+                    Arc::clone(&s.network),
+                    Arc::clone(&s.observability),
+                    s.generations,
+                )
+            },
+        );
+        let cfg_generation = generations.core;
         let root = args
             .root_dir
             .clone()
-            .unwrap_or_else(|| PathBuf::from(expand_env_vars(&policy.network_profile.proxy_root)));
+            .unwrap_or_else(|| PathBuf::from(expand_env_vars(&network.profile.proxy_root)));
         let proxy_paths = ProxySetupPaths::new(&root);
         let root_dir_override = args.root_dir.is_some();
         let setup_dir = if root_dir_override {
             proxy_paths.setup_dir()
         } else {
-            policy.resolved_proxy_setup_dir_in(main_dir)
+            network.resolved_proxy_setup_dir_in(main_dir)
         };
         let archive_dir = setup_dir.join(DIR_ARCHIVE);
         let ports_path = if root_dir_override {
             setup_dir.join(FILE_PORTS_JSON)
         } else {
-            policy.resolved_ports_config_path_in(main_dir)
+            maint_core::HomePaths::new(main_dir).network()
         };
         let tz_log = proxy_paths.timezone_cascade_log();
-        let ports_sig = ports_file_sig(&ports_path);
+        let ports_sig = if root_dir_override {
+            ports_file_sig(&ports_path)
+        } else {
+            u128::from(generations.network)
+        };
         let aux_sig = maint_core::aux_configs_sig(main_dir, &setup_dir, &archive_dir);
-        let ports_cfg_opt = maint_core::cached_ports_config(&ports_path).ok();
+        let ports_cfg_opt = if root_dir_override && ports_path.is_file() {
+            maint_core::cached_ports_config(&ports_path).ok()
+        } else {
+            network
+                .is_ports_configured()
+                .then(|| Arc::new(network.ports.clone()))
+        };
         let (upstream_port, bridge_port) = ports_cfg_opt.as_ref().map_or((0, 0), |c| {
-            c.resolve_proxy_ports(
-                &policy.network_profile.upstream_role,
-                &policy.network_profile.bridge_role,
-            )
+            c.resolve_proxy_ports(&network.profile.upstream_role, &network.profile.bridge_role)
         });
-        let sup_mutex_name = policy
-            .network_profile
-            .resolved_supervisor_mutex()
-            .to_owned();
-        let tz_mutex_name = policy.network_profile.resolved_tz_mutex().to_owned();
-        let user_mutex_name = policy
-            .network_profile
-            .resolved_user_daemon_mutex()
-            .to_owned();
-        let wake_ev_name = policy.network_profile.resolved_user_wake_event().to_owned();
-        let stop_ev_name = policy.network_profile.resolved_user_stop_event().to_owned();
+        let sup_mutex_name = network.profile.resolved_supervisor_mutex().to_owned();
+        let tz_mutex_name = network.profile.resolved_tz_mutex().to_owned();
+        let user_mutex_name = network.profile.resolved_user_daemon_mutex().to_owned();
+        let wake_ev_name = network.profile.resolved_user_wake_event().to_owned();
+        let stop_ev_name = network.profile.resolved_user_stop_event().to_owned();
         let reload_ev_name = policy.hot_reload.resolved_user_reload_event().to_owned();
         set_winhttp_session_pool_max_entries(policy.runtime_pools.http_session_pool_max_entries);
         maint_core::global_io_buffer_pool()
@@ -236,6 +259,9 @@ impl DaemonBootstrapConfig {
 
         Self {
             policy,
+            network,
+            observability,
+            generations,
             cfg_generation,
             setup_dir,
             archive_dir,
@@ -276,6 +302,9 @@ pub(crate) struct DaemonRuntimeState {
     pub unclean_restart_detected: bool,
     pub last_clean_shutdown_utc: Option<String>,
     pub policy: Arc<Policy>,
+    pub network: Arc<NetworkConfig>,
+    pub observability: Arc<LoggingPolicy>,
+    pub generations: DomainGenerationSet,
     pub cfg_generation: u64,
     pub ports_generation: u64,
     pub aux_generation: u64,
@@ -355,8 +384,11 @@ pub(crate) struct DaemonRuntimeState {
     pub task_watch_iv_sec: u64,
     pub next_task_watch_at: Instant,
     pub third_party_sig: u64,
-    pub network_stacks_sig: u64,
     pub network_stacks: maint_core::NetworkStacksDoc,
+    pub extension_dag: Option<maint_core::DependencyDag>,
+    pub pre_resolved_envs:
+        Arc<std::collections::BTreeMap<String, maint_core::ResolvedCompanionNetwork>>,
+    pub companion_pool: maint_win32::CompanionWorkerPool,
 }
 
 fn path_mtime_sig(p: &Path) -> u64 {
@@ -377,21 +409,14 @@ fn third_party_extensions_sig(out_dir: &Path) -> u64 {
     path_mtime_sig(&maint_core::OutPaths::new(out_dir).third_party_extensions())
 }
 
-fn admin_network_stacks_sig(main_dir: &Path) -> u64 {
-    let hp = maint_core::HomePaths::new(main_dir);
-    path_mtime_sig(&hp.network_stacks())
-        ^ path_mtime_sig(&hp.network_stacks_local()).rotate_left(13)
-}
-
 fn merge_user_extensions_into(
     policy: &mut Policy,
-    main_dir: &Path,
+    admin_stacks: &maint_core::NetworkStacksDoc,
     out_dir: &Path,
 ) -> maint_core::NetworkStacksDoc {
     let ext_doc = maint_core::third_party::load_third_party_extensions(out_dir);
     let _ = maint_core::third_party::merge_user_extensions_into_policy(policy, &ext_doc);
-    let admin_stacks = maint_core::load_admin_network_stacks(main_dir);
-    let (merged, _) = maint_core::merge_network_stacks(&admin_stacks, &ext_doc.network_stacks);
+    let (merged, _) = maint_core::merge_network_stacks(admin_stacks, &ext_doc.network_stacks);
     merged
 }
 
@@ -403,11 +428,19 @@ impl DaemonRuntimeState {
         exe_p: Option<PathBuf>,
     ) -> Self {
         let mut policy = boot.policy;
+        let network = boot.network;
+        let observability = boot.observability;
         let out_dir_early = resolve_out_dir_from_home(&main_dir, None);
         let network_stacks =
-            merge_user_extensions_into(Arc::make_mut(&mut policy), &main_dir, &out_dir_early);
+            merge_user_extensions_into(Arc::make_mut(&mut policy), &network.stacks, &out_dir_early);
+        let extension_dag =
+            maint_core::third_party::build_extension_topology(&policy, &network_stacks).ok();
+        let pre_resolved_envs = Arc::new(maint_core::resolve_all_companion_network_envs(
+            boot.upstream_port,
+            &network_stacks,
+        ));
+        let companion_pool = maint_win32::CompanionWorkerPool::new(4);
         let third_party_sig = third_party_extensions_sig(&out_dir_early);
-        let network_stacks_sig = admin_network_stacks_sig(&main_dir);
         let op_id = new_op_id("usrd");
         let _ = write_maint_event(MaintEvent {
             out_dir: None,
@@ -426,8 +459,8 @@ impl DaemonRuntimeState {
                 "maintd-user online upstream={} bridge={} gen={}",
                 boot.upstream_port, boot.bridge_port, boot.cfg_generation
             ),
-            policy.network_profile.resolved_user_log_rotate_bytes(),
-            policy.network_profile.resolved_user_log_keep_files(),
+            observability.resolved_daemon_log_rotate_bytes(),
+            observability.resolved_daemon_log_keep_files(),
         );
 
         let started_at = Instant::now();
@@ -466,34 +499,23 @@ impl DaemonRuntimeState {
                 &boot.tz_log,
                 "WARN",
                 &msg,
-                policy.network_profile.resolved_user_log_rotate_bytes(),
-                policy.network_profile.resolved_user_log_keep_files(),
+                observability.resolved_daemon_log_rotate_bytes(),
+                observability.resolved_daemon_log_keep_files(),
             );
         }
 
-        let proxy_active = policy.network_profile.enabled;
-        let env_cascade_enabled =
-            policy.network_profile.enabled && policy.network_profile.proxy_env_cascade;
-        let tz_cascade_enabled =
-            policy.network_profile.enabled && policy.network_profile.timezone_cascade;
-        let sys_tz_sync_event = policy
-            .network_profile
-            .resolved_sys_tz_sync_event()
-            .to_owned();
-        let geoip_endpoints: Vec<String> = policy
-            .network_profile
+        let proxy_active = network.profile.enabled;
+        let env_cascade_enabled = network.profile.enabled && network.profile.proxy_env_cascade;
+        let tz_cascade_enabled = network.profile.enabled && network.profile.timezone_cascade;
+        let sys_tz_sync_event = network.profile.resolved_sys_tz_sync_event().to_owned();
+        let geoip_endpoints: Vec<String> = network
+            .profile
             .resolved_geoip_endpoints()
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let sup_task_name = policy
-            .network_profile
-            .resolved_supervisor_task_name()
-            .to_owned();
-        let wsl_proxy_script = policy
-            .network_profile
-            .resolved_wsl_proxy_script()
-            .to_owned();
+        let sup_task_name = network.profile.resolved_supervisor_task_name().to_owned();
+        let wsl_proxy_script = network.profile.resolved_wsl_proxy_script().to_owned();
         let wsl_distro = resolve_wsl_distro(&policy.wsl_governor.distro);
         let mut last_wsl_file_tz = String::new();
         let mut last_wsl_live_tz = String::new();
@@ -501,8 +523,8 @@ impl DaemonRuntimeState {
             reconcile_inactive_cascade_state(InactiveCascadeCtx {
                 cascade_state_path: &cascade_state_path,
                 wsl_proxy_script: &wsl_proxy_script,
-                no_proxy: policy.network_profile.http_client.resolved_no_proxy(),
-                fallback_iana_tz: policy.network_profile.fallback_iana_tz.as_deref(),
+                no_proxy: network.profile.http_client.resolved_no_proxy(),
+                fallback_iana_tz: network.profile.fallback_iana_tz.as_deref(),
                 wsl_distro: wsl_distro.as_deref(),
                 sys_tz_sync_event: &sys_tz_sync_event,
                 force_teardown: false,
@@ -520,14 +542,14 @@ impl DaemonRuntimeState {
         let push_bus = PushBusRuntime::start(
             main_dir.clone(),
             out_dir.clone(),
-            policy.telemetry_digest.clone(),
+            observability.telemetry_digest.clone(),
         );
         let tz_stabilizer = TzSwitchStabilizer::new(
-            policy.network_profile.resolved_tz_switch_stabilize_sec(),
-            policy.network_profile.resolved_tz_switch_min_confirm_hits(),
-            policy.network_profile.resolved_tz_flap_max_switches(),
-            policy.network_profile.resolved_tz_flap_window_sec(),
-            policy.network_profile.resolved_tz_flap_cooldown_sec(),
+            network.profile.resolved_tz_switch_stabilize_sec(),
+            network.profile.resolved_tz_switch_min_confirm_hits(),
+            network.profile.resolved_tz_flap_max_switches(),
+            network.profile.resolved_tz_flap_window_sec(),
+            network.profile.resolved_tz_flap_cooldown_sec(),
         );
         let geo_poll_sec = or_pos_u64(policy.daemon_schedule.geoip_poll_sec, 150);
         let gov_interval_sec = or_pos_u64(policy.daemon_schedule.governor_interval_sec, 300);
@@ -571,9 +593,16 @@ impl DaemonRuntimeState {
             unclean_restart_detected,
             last_clean_shutdown_utc,
             policy,
+            network,
+            observability,
+            generations: boot.generations,
             cfg_generation: boot.cfg_generation,
-            ports_generation: 1,
-            aux_generation: 1,
+            ports_generation: boot.generations.network.max(1),
+            aux_generation: boot
+                .generations
+                .observability
+                .saturating_add(boot.generations.catalog_overrides)
+                .max(1),
             hot_reload_lkg: false,
             last_reload_err: None,
             ports_sig: boot.ports_sig,
@@ -650,8 +679,10 @@ impl DaemonRuntimeState {
             task_watch_iv_sec,
             next_task_watch_at: Instant::now(),
             third_party_sig,
-            network_stacks_sig,
             network_stacks,
+            extension_dag,
+            pre_resolved_envs,
+            companion_pool,
         };
         rt.emit_snapshot("online", None, false, None);
         rt
@@ -725,17 +756,11 @@ impl DaemonRuntimeState {
         }
         self.last_cfg_poll = Instant::now();
         let snap_res = if explicit_reload {
-            global_policy_pool().force_reload(&self.main_dir)
+            global_config_plane_pool().force_reload(&self.main_dir)
         } else {
-            global_policy_pool().snapshot_for(&self.main_dir)
+            global_config_plane_pool().snapshot_for(&self.main_dir)
         };
-        if !self.root_dir_override {
-            let next_ports_path = self.policy.resolved_ports_config_path_in(&self.main_dir);
-            if next_ports_path != self.ports_path {
-                self.ports_path = next_ports_path;
-            }
-        }
-        let cur_ports_sig = if self.policy.hot_reload.watch_ports_json {
+        let cur_ports_sig = if self.root_dir_override && self.policy.hot_reload.watch_ports_json {
             ports_file_sig(&self.ports_path)
         } else {
             self.ports_sig
@@ -747,7 +772,6 @@ impl DaemonRuntimeState {
             self.aux_sig
         };
         let cur_ext_sig = third_party_extensions_sig(&self.out_dir);
-        let cur_net_sig = admin_network_stacks_sig(&self.main_dir);
         let Ok(snap) = snap_res else {
             return;
         };
@@ -759,7 +783,7 @@ impl DaemonRuntimeState {
                     Some(&self.out_dir),
                     &self.tz_log,
                     "WARN",
-                    &format!("[HOT_RELOAD_LKG] gen={} err={err_s}", snap.generation),
+                    &format!("[HOT_RELOAD_LKG] gen={} err={err_s}", snap.generations.core),
                 );
                 self.last_reload_err = Some(err_s.clone());
             }
@@ -769,11 +793,10 @@ impl DaemonRuntimeState {
         } else {
             self.last_reload_err = None;
         }
-        if snap.generation == self.cfg_generation
+        if snap.generations == self.generations
             && cur_ports_sig == self.ports_sig
             && cur_aux_sig == self.aux_sig
             && cur_ext_sig == self.third_party_sig
-            && cur_net_sig == self.network_stacks_sig
             && !explicit_reload
         {
             return;
@@ -783,73 +806,103 @@ impl DaemonRuntimeState {
         let prev_active = self.proxy_active;
         let prev_env = self.env_cascade_enabled;
         let prev_tz = self.tz_cascade_enabled;
+        let prev_net_gen = self.generations.network;
+        let prev_obs_gen = self.generations.observability;
+        let prev_cat_gen = self.generations.catalog_overrides;
         self.policy = snap.policy;
+        self.network = snap.network;
+        self.observability = snap.observability;
+        self.generations = snap.generations;
         self.network_stacks = merge_user_extensions_into(
             Arc::make_mut(&mut self.policy),
-            &self.main_dir,
+            &self.network.stacks,
             &self.out_dir,
         );
+        if let Ok(dag) =
+            maint_core::third_party::build_extension_topology(&self.policy, &self.network_stacks)
+        {
+            self.extension_dag = Some(dag);
+        }
         self.third_party_sig = cur_ext_sig;
-        self.network_stacks_sig = cur_net_sig;
-        self.cfg_generation = snap.generation;
-        if cur_aux_sig != self.aux_sig || explicit_reload {
+        self.cfg_generation = self.generations.core;
+        if !self.root_dir_override {
+            let next_setup_dir = self.network.resolved_proxy_setup_dir_in(&self.main_dir);
+            if next_setup_dir != self.setup_dir {
+                self.setup_dir = next_setup_dir;
+                self.archive_dir = self.setup_dir.join(DIR_ARCHIVE);
+            }
+        }
+        if cur_aux_sig != self.aux_sig
+            || self.generations.observability != prev_obs_gen
+            || self.generations.catalog_overrides != prev_cat_gen
+            || explicit_reload
+        {
             maint_core::invalidate_aux_config_caches(
                 &self.main_dir,
                 &self.ports_path,
                 &self.archive_dir,
             );
             self.aux_sig = cur_aux_sig;
-            self.aux_generation = self.aux_generation.saturating_add(1);
+            self.aux_generation = self
+                .generations
+                .observability
+                .saturating_add(self.generations.catalog_overrides)
+                .max(self.aux_generation.saturating_add(1));
         }
-        if cur_ports_sig != self.ports_sig || explicit_reload {
-            self.ports_cfg_opt = maint_core::cached_ports_config(&self.ports_path).ok();
+        if cur_ports_sig != self.ports_sig
+            || self.generations.network != prev_net_gen
+            || explicit_reload
+        {
+            self.ports_cfg_opt = if self.root_dir_override && self.ports_path.is_file() {
+                maint_core::cached_ports_config(&self.ports_path).ok()
+            } else {
+                self.network
+                    .is_ports_configured()
+                    .then(|| Arc::new(self.network.ports.clone()))
+            };
             self.ports_sig = cur_ports_sig;
-            self.ports_generation = self.ports_generation.saturating_add(1);
+            self.ports_generation = if self.root_dir_override {
+                self.ports_generation.saturating_add(1)
+            } else {
+                self.generations.network.max(self.ports_generation)
+            };
         }
         (self.upstream_port, self.bridge_port) = self.ports_cfg_opt.as_ref().map_or((0, 0), |c| {
             c.resolve_proxy_ports(
-                &self.policy.network_profile.upstream_role,
-                &self.policy.network_profile.bridge_role,
+                &self.network.profile.upstream_role,
+                &self.network.profile.bridge_role,
             )
         });
-        self.proxy_active = self.policy.network_profile.enabled;
+        self.pre_resolved_envs = Arc::new(maint_core::resolve_all_companion_network_envs(
+            self.upstream_port,
+            &self.network_stacks,
+        ));
+        self.proxy_active = self.network.profile.enabled;
         self.env_cascade_enabled =
-            self.policy.network_profile.enabled && self.policy.network_profile.proxy_env_cascade;
+            self.network.profile.enabled && self.network.profile.proxy_env_cascade;
         self.tz_cascade_enabled =
-            self.policy.network_profile.enabled && self.policy.network_profile.timezone_cascade;
-        self.sys_tz_sync_event = self
-            .policy
-            .network_profile
-            .resolved_sys_tz_sync_event()
-            .to_owned();
+            self.network.profile.enabled && self.network.profile.timezone_cascade;
+        self.sys_tz_sync_event = self.network.profile.resolved_sys_tz_sync_event().to_owned();
         self.geoip_endpoints = self
-            .policy
-            .network_profile
+            .network
+            .profile
             .resolved_geoip_endpoints()
             .into_iter()
             .map(str::to_owned)
             .collect();
         self.tz_stabilizer.update_tuning(
-            self.policy
-                .network_profile
-                .resolved_tz_switch_stabilize_sec(),
-            self.policy
-                .network_profile
-                .resolved_tz_switch_min_confirm_hits(),
-            self.policy.network_profile.resolved_tz_flap_max_switches(),
-            self.policy.network_profile.resolved_tz_flap_window_sec(),
-            self.policy.network_profile.resolved_tz_flap_cooldown_sec(),
+            self.network.profile.resolved_tz_switch_stabilize_sec(),
+            self.network.profile.resolved_tz_switch_min_confirm_hits(),
+            self.network.profile.resolved_tz_flap_max_switches(),
+            self.network.profile.resolved_tz_flap_window_sec(),
+            self.network.profile.resolved_tz_flap_cooldown_sec(),
         );
         self.sup_task_name = self
-            .policy
-            .network_profile
+            .network
+            .profile
             .resolved_supervisor_task_name()
             .to_owned();
-        self.wsl_proxy_script = self
-            .policy
-            .network_profile
-            .resolved_wsl_proxy_script()
-            .to_owned();
+        self.wsl_proxy_script = self.network.profile.resolved_wsl_proxy_script().to_owned();
         self.wsl_distro = resolve_wsl_distro(&self.policy.wsl_governor.distro);
         self.geo_poll_sec = or_pos_u64(self.policy.daemon_schedule.geoip_poll_sec, 150);
         self.gov_interval_sec = or_pos_u64(self.policy.daemon_schedule.governor_interval_sec, 300);
@@ -861,7 +914,8 @@ impl DaemonRuntimeState {
             .daemon_schedule
             .resolved_state_snapshot_interval_sec();
         #[cfg(feature = "telemetry-digest")]
-        self.push_bus.reconcile(&self.policy.telemetry_digest);
+        self.push_bus
+            .reconcile(&self.observability.telemetry_digest);
         self.stable_req = self
             .policy
             .daemon_schedule
@@ -878,6 +932,7 @@ impl DaemonRuntimeState {
             .resolved_task_watch_interval_sec();
         for slot in self.monitored_task_slots.values_mut() {
             slot.circuit_open = false;
+            slot.managed.circuit.reset();
         }
         self.next_task_watch_at = Instant::now();
         set_winhttp_session_pool_max_entries(
@@ -910,8 +965,8 @@ impl DaemonRuntimeState {
                 reconcile_inactive_cascade_state(InactiveCascadeCtx {
                     cascade_state_path: &self.cascade_state_path,
                     wsl_proxy_script: &self.wsl_proxy_script,
-                    no_proxy: self.policy.network_profile.http_client.resolved_no_proxy(),
-                    fallback_iana_tz: self.policy.network_profile.fallback_iana_tz.as_deref(),
+                    no_proxy: self.network.profile.http_client.resolved_no_proxy(),
+                    fallback_iana_tz: self.network.profile.fallback_iana_tz.as_deref(),
                     wsl_distro: self.wsl_distro.as_deref(),
                     sys_tz_sync_event: &self.sys_tz_sync_event,
                     force_teardown: true,
@@ -929,7 +984,7 @@ impl DaemonRuntimeState {
                 self.pending_tz_stabilizing = false;
                 self.tz_stabilizer.reset();
                 let _ = restore_cascade_env_and_tz(RestoreEnvTzCtx {
-                    fallback_iana_tz: self.policy.network_profile.fallback_iana_tz.as_deref(),
+                    fallback_iana_tz: self.network.profile.fallback_iana_tz.as_deref(),
                     wsl_distro: self.wsl_distro.as_deref(),
                     sys_tz_sync_event: &self.sys_tz_sync_event,
                     archive_dir: &self.archive_dir,
@@ -948,7 +1003,7 @@ impl DaemonRuntimeState {
                 teardown_stale_upstream_port(
                     prev_up,
                     &self.wsl_proxy_script,
-                    self.policy.network_profile.http_client.resolved_no_proxy(),
+                    self.network.profile.http_client.resolved_no_proxy(),
                     &self.tz_log,
                     self.dry_run,
                 );
@@ -988,8 +1043,11 @@ impl DaemonRuntimeState {
             component: "maintd-user",
             event: "config_reloaded",
             message: &format!(
-                "gen={} auxGen={} portsGen={} lkg={}",
-                self.cfg_generation,
+                "gen={} netGen={} obsGen={} catGen={} auxGen={} portsGen={} lkg={}",
+                self.generations.core,
+                self.generations.network,
+                self.generations.observability,
+                self.generations.catalog_overrides,
                 self.aux_generation,
                 self.ports_generation,
                 self.hot_reload_lkg
@@ -1005,8 +1063,8 @@ impl DaemonRuntimeState {
             reconcile_inactive_cascade_state(InactiveCascadeCtx {
                 cascade_state_path: &self.cascade_state_path,
                 wsl_proxy_script: &self.wsl_proxy_script,
-                no_proxy: self.policy.network_profile.http_client.resolved_no_proxy(),
-                fallback_iana_tz: self.policy.network_profile.fallback_iana_tz.as_deref(),
+                no_proxy: self.network.profile.http_client.resolved_no_proxy(),
+                fallback_iana_tz: self.network.profile.fallback_iana_tz.as_deref(),
                 wsl_distro: self.wsl_distro.as_deref(),
                 sys_tz_sync_event: &self.sys_tz_sync_event,
                 force_teardown: self.active_cascade_port > 0,
@@ -1052,12 +1110,29 @@ impl DaemonRuntimeState {
                     )
                     .any_companion_up
                 {
-                    let rc = maint_win32::exec_companion_command(
-                        &spec.stop_command,
-                        &spec.stop_arguments,
-                        &spec.working_dir,
+                    let pre_resolved = self
+                        .pre_resolved_envs
+                        .get(&spec.id.to_ascii_lowercase())
+                        .or_else(|| {
+                            spec.network_stack_id.as_deref().and_then(|sid| {
+                                self.pre_resolved_envs.get(&sid.to_ascii_lowercase())
+                            })
+                        });
+                    let spawn_env =
+                        maint_win32::CompanionSpawnEnv::from_resolved_network(pre_resolved);
+                    let rc = maint_win32::exec_companion_command_isolated(
+                        &maint_win32::CompanionExecOpts {
+                            raw_cmd: &spec.stop_command,
+                            raw_args: &spec.stop_arguments,
+                            raw_work_dir: &spec.working_dir,
+                            env_cfg: &spawn_env,
+                            isolation: &spec.isolation,
+                            stop_on_daemon_exit: spec.stop_on_daemon_exit,
+                            job_name: None,
+                            cancel_flag: None,
+                        },
                     )
-                    .unwrap_or(-1);
+                    .map_or(-1, |(c, _)| c);
                     let comp = spec.resolved_log_component();
                     let stem = spec.resolved_log_file_stem();
                     let msg = format!("companion={} op=daemon_exit_stop rc={rc}", spec.id);
@@ -1079,8 +1154,8 @@ impl DaemonRuntimeState {
             &self.tz_log,
             "INFO",
             "maintd-user shutdown complete",
-            self.policy.network_profile.resolved_user_log_rotate_bytes(),
-            self.policy.network_profile.resolved_user_log_keep_files(),
+            self.observability.resolved_daemon_log_rotate_bytes(),
+            self.observability.resolved_daemon_log_keep_files(),
         );
         let _ = Ordering::AcqRel;
     }

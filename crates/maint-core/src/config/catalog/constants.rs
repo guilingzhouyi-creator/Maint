@@ -34,6 +34,9 @@ pub const DIR_SETUP: &str = "setup";
 
 pub const FILE_POLICY_JSON: &str = "policy.json";
 pub const FILE_POLICY_LOCAL_JSON: &str = "policy.local.json";
+pub const FILE_NETWORK_JSON: &str = "network.json";
+pub const FILE_NETWORK_LOCAL_JSON: &str = "network.local.json";
+pub const FILE_CATALOG_OVERRIDES_LOCAL_JSON: &str = "catalog-overrides.local.json";
 pub const FILE_AGENT_CATALOG_JSON: &str = "agent-catalog.json";
 pub const FILE_AGENT_CATALOG_LOCAL_JSON: &str = "agent-catalog.local.json";
 pub const FILE_LOGGING_POLICY_JSON: &str = "logging-policy.json";
@@ -145,21 +148,18 @@ pub const DIR_RELEASES_DOCS_UNIX: &str = "docs/releases/";
 /// Machine-agnostic core configuration manifests under `<main_dir>\config`.
 pub const CORE_CONFIG_FILES: &[&str] = &[
     FILE_POLICY_JSON,
+    FILE_NETWORK_JSON,
     FILE_LOGGING_POLICY_JSON,
-    FILE_GOVERNANCE_MATRIX_JSON,
-    FILE_ELEVATION_REGISTRY_JSON,
 ];
 
 /// Site-specific overlay files permitted during `--site-overlay-dir` merges.
 pub const SITE_OVERLAY_FILES: &[&str] = &[
     FILE_POLICY_LOCAL_JSON,
+    FILE_NETWORK_LOCAL_JSON,
     FILE_LOGGING_POLICY_LOCAL_JSON,
-    FILE_AGENT_CATALOG_JSON,
+    FILE_CATALOG_OVERRIDES_LOCAL_JSON,
     FILE_README_MD,
     FILE_AGENTS_MD,
-    FILE_ELEVATION_REGISTRY_JSON,
-    FILE_POLICY_JSON,
-    FILE_LOGGING_POLICY_JSON,
 ];
 
 /// Root-level documentation files copied alongside release bundles.
@@ -186,7 +186,11 @@ pub const FILE_AGENT_CATALOG_DEF_EXT: &str = ".sha256";
 pub const REL_BUILD_MANIFEST: &str = r"bin\maint-build-manifest.json";
 pub const REL_POLICY_JSON: &str = r"config\policy.json";
 pub const REL_POLICY_LOCAL_JSON: &str = r"config\policy.local.json";
+pub const REL_NETWORK_JSON: &str = r"config\network.json";
+pub const REL_NETWORK_LOCAL_JSON: &str = r"config\network.local.json";
+pub const REL_CATALOG_OVERRIDES_LOCAL_JSON: &str = r"config\catalog-overrides.local.json";
 pub const REL_LOGGING_POLICY_JSON: &str = r"config\logging-policy.json";
+pub const REL_LOGGING_POLICY_LOCAL_JSON: &str = r"config\logging-policy.local.json";
 pub const REL_GOVERNANCE_MATRIX_JSON: &str = r"config\governance-matrix.json";
 pub const REL_ELEVATION_REGISTRY_JSON: &str = r"config\elevation-registry.json";
 pub const REL_NETWORK_STACKS_JSON: &str = r"config\network-stacks.json";

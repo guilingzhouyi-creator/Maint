@@ -101,19 +101,16 @@ pub(super) fn prepare_release_source_dir(
         };
         format!("https://api.github.com/repos/{owner}/{repo}/releases/tags/{norm_tag}")
     };
-    let proxy = pol_cfg
-        .network_profile
+    let net_cfg = maint_core::config_plane::global_config_plane_pool()
+        .snapshot_for(target_home)
+        .map(|s| (*s.network).clone())
+        .unwrap_or_default();
+    let proxy = net_cfg
+        .profile
         .enabled
         .then(|| {
-            maint_core::cached_ports_config(&pol_cfg.resolved_ports_config_path_in(target_home))
-                .ok()
-                .and_then(|c| {
-                    c.roles
-                        .get(&pol_cfg.network_profile.upstream_role)
-                        .map(|r| r.port)
-                })
-                .filter(|&p| p > 0)
-                .map(|p| format!("127.0.0.1:{p}"))
+            let up = net_cfg.resolve_proxy_ports().0;
+            (up > 0).then(|| format!("127.0.0.1:{up}"))
         })
         .flatten();
     let hdrs = "Accept: application/vnd.github+json\r\nUser-Agent: Maint-Updater/1.0";
@@ -123,7 +120,7 @@ pub(super) fn prepare_release_source_dir(
         proxy.as_deref(),
         Some(hdrs),
         15_000,
-        &pol_cfg.network_profile.http_client,
+        &net_cfg.profile.http_client,
     )?;
     if !(200..300).contains(&resp.status) {
         return Err(MaintError::ExternalCommand {
@@ -168,7 +165,7 @@ pub(super) fn prepare_release_source_dir(
         Some(dl_hdr),
         60_000,
         64 * 1024 * 1024,
-        &pol_cfg.network_profile.http_client,
+        &net_cfg.profile.http_client,
     )?;
 
     let sha_asset = assets
@@ -197,7 +194,7 @@ pub(super) fn prepare_release_source_dir(
         Some("User-Agent: Maint-Updater/1.0"),
         15_000,
         16 * 1024,
-        &pol_cfg.network_profile.http_client,
+        &net_cfg.profile.http_client,
     )?;
     verify_archive_sha256_sidecar(&zip_path)?;
     if actual_sha.is_empty() {

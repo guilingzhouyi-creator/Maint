@@ -201,11 +201,18 @@ pub(crate) fn run_deploy_rollback(
 
     let stamp = maint_core::utc_compact_iso_stamp();
     let op_id = format!("rollback-{stamp}");
-    let pol_cfg = maint_core::global_policy_pool()
+    let cfg_snap = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(target_home)
-        .map(|s| s.policy)
+        .ok();
+    let pol_cfg = cfg_snap
+        .as_ref()
+        .map(|s| s.policy.clone())
         .unwrap_or_default();
-    let has_resident_daemons = detect_resident_daemons(target_home, &pol_cfg);
+    let net_cfg = cfg_snap
+        .as_ref()
+        .map(|s| s.network.clone())
+        .unwrap_or_default();
+    let has_resident_daemons = detect_resident_daemons(target_home, &net_cfg.profile);
 
     let _rollback_ledger_td = if !dry_run {
         stage_rollback_ledger_update(
@@ -273,16 +280,16 @@ pub(crate) fn run_deploy_rollback(
     }
 
     let deployed_maint = target_home.join(catalog::REL_BIN_DIR).join("maint.exe");
-    let pol_after = maint_core::global_policy_pool()
+    let net_after = maint_core::config_plane::global_config_plane_pool()
         .force_reload(target_home)
-        .map(|s| s.policy)
+        .map(|s| s.network)
         .unwrap_or_default();
     let verify = run_verify_prod_out_of_process(
         &deployed_maint,
         target_home,
         out_dir_override,
         has_resident_daemons,
-        has_resident_daemons && pol_after.network_profile.enabled,
+        has_resident_daemons && net_after.profile.enabled,
     )?;
 
     let restored_ver = read_json_no_bom::<Value>(&target_home.join(catalog::REL_BUILD_MANIFEST))

@@ -1,6 +1,6 @@
 use maint_analytics::audit::{evaluate_catalog_tasks_health, SCHED_NON_FAILURE_CODES};
 use maint_core::config::{
-    catalog, ElevationRegistry, ElevationTaskEntry, OutPaths, Policy, ScheduledTaskTemplateSpec,
+    CatalogOverridesDoc, ElevationTaskEntry, OutPaths, Policy, ScheduledTaskTemplateSpec,
     TasksCatalogCfg,
 };
 use maint_core::discovery::resolve_out_dir_from_home;
@@ -229,7 +229,7 @@ fn effective_policy_with_user_extensions(
 
 fn signal_task_hot_reload(main_dir: &Path, policy: &Policy) -> Value {
     let (user_ok, sys_ok) = maint_win32::daemon_rt::signal_daemons_reload(policy);
-    let _ = maint_core::pool::global_policy_pool().force_reload(main_dir);
+    let _ = maint_core::config_plane::global_config_plane_pool().force_reload(main_dir);
     json!({ "user": user_ok, "sys": sys_ok })
 }
 
@@ -242,8 +242,26 @@ pub(crate) fn run_tasks_status_filtered(
 ) -> anyhow::Result<MaintTasksReport> {
     let (_out_dir, eff_policy, _ext_doc) =
         effective_policy_with_user_extensions(main_dir, None, policy);
-    let templates = resolve_catalog_templates(&eff_policy);
-    let specs = build_task_specs_with_digest(main_dir, &eff_policy, true, include_digest_task);
+    let cfg_snap = maint_core::config_plane::global_config_plane_pool()
+        .snapshot_for(main_dir)
+        .ok();
+    let net_profile = cfg_snap
+        .as_ref()
+        .map(|s| s.network.profile.clone())
+        .unwrap_or_default();
+    let td_cfg = cfg_snap
+        .as_ref()
+        .map(|s| s.observability.telemetry_digest.clone())
+        .unwrap_or_default();
+    let templates = resolve_catalog_templates(&eff_policy, &net_profile);
+    let specs = build_task_specs_with_digest(
+        main_dir,
+        &eff_policy,
+        &net_profile,
+        &td_cfg,
+        true,
+        include_digest_task,
+    );
     let is_admin = is_current_process_admin();
     let filter_opt = target_filter.map(str::trim).filter(|s| !s.is_empty());
 
@@ -361,9 +379,26 @@ pub(crate) fn run_tasks_install_with_opts(
     include_digest_task: bool,
     dry_run: bool,
 ) -> anyhow::Result<MaintTasksReport> {
-    let templates = resolve_catalog_templates(policy);
-    let specs =
-        build_task_specs_with_digest(main_dir, policy, include_elevated, include_digest_task);
+    let cfg_snap = maint_core::config_plane::global_config_plane_pool()
+        .snapshot_for(main_dir)
+        .ok();
+    let net_profile = cfg_snap
+        .as_ref()
+        .map(|s| s.network.profile.clone())
+        .unwrap_or_default();
+    let td_cfg = cfg_snap
+        .as_ref()
+        .map(|s| s.observability.telemetry_digest.clone())
+        .unwrap_or_default();
+    let templates = resolve_catalog_templates(policy, &net_profile);
+    let specs = build_task_specs_with_digest(
+        main_dir,
+        policy,
+        &net_profile,
+        &td_cfg,
+        include_elevated,
+        include_digest_task,
+    );
     let is_admin = is_current_process_admin();
     let mut registered = Vec::new();
     let mut skipped = Vec::new();
@@ -443,8 +478,25 @@ pub(crate) fn run_tasks_uninstall_with_opts(
     include_digest_task: bool,
     dry_run: bool,
 ) -> anyhow::Result<MaintTasksReport> {
-    let specs =
-        build_task_specs_with_digest(main_dir, policy, include_elevated, include_digest_task);
+    let cfg_snap = maint_core::config_plane::global_config_plane_pool()
+        .snapshot_for(main_dir)
+        .ok();
+    let net_profile = cfg_snap
+        .as_ref()
+        .map(|s| s.network.profile.clone())
+        .unwrap_or_default();
+    let td_cfg = cfg_snap
+        .as_ref()
+        .map(|s| s.observability.telemetry_digest.clone())
+        .unwrap_or_default();
+    let specs = build_task_specs_with_digest(
+        main_dir,
+        policy,
+        &net_profile,
+        &td_cfg,
+        include_elevated,
+        include_digest_task,
+    );
     let mut registered = Vec::new();
     let mut skipped = Vec::new();
     let mut errors = Vec::new();
@@ -628,30 +680,32 @@ pub(crate) fn run_task_register_scoped(
     };
 
     if !user_scope && register_elevation && spec.highest_run_level {
-        let reg_base = policy.resolve_cfg_path(
-            &policy.elevation_registry_path,
-            main_dir,
-            catalog::REL_ELEVATION_REGISTRY_JSON,
-        );
-        let mut reg = ElevationRegistry::load(&reg_base).unwrap_or_default();
+        let mut cat_ov = CatalogOverridesDoc::load_from_main_dir(main_dir).unwrap_or_default();
+        let mut elev_ov = cat_ov.elevation_registry.take().unwrap_or_default();
         let norm_name = win_spec.task_path.trim_start_matches('\\').to_owned();
-        reg.tiers.tier1_scheduled_highest.retain(|e| {
+        elev_ov.tiers.tier1_scheduled_highest.retain(|e| {
             !e.task_name
                 .trim_start_matches('\\')
                 .eq_ignore_ascii_case(&norm_name)
         });
-        reg.tiers.tier1_scheduled_highest.push(ElevationTaskEntry {
-            order: Some(50),
-            task_name: norm_name,
-            trigger: describe_trigger(&win_spec.trigger),
-            binary: cmd_str.clone(),
-            script: String::new(),
-            purpose: spec.description.clone(),
-        });
-        let val = serde_json::to_value(&reg.tiers.tier1_scheduled_highest)?;
+        elev_ov
+            .tiers
+            .tier1_scheduled_highest
+            .push(ElevationTaskEntry {
+                order: Some(50),
+                task_name: norm_name,
+                trigger: describe_trigger(&win_spec.trigger),
+                binary: cmd_str.clone(),
+                script: String::new(),
+                purpose: spec.description.clone(),
+            });
+        let val = serde_json::to_value(&elev_ov.tiers.tier1_scheduled_highest)?;
+        let virt_base = maint_core::HomePaths::new(main_dir)
+            .config_dir()
+            .join("catalog-overrides.json");
         let _ = maint_core::pool::update_config_local_overlay(
-            &reg_base,
-            &[("/tiers/tier1_scheduled_highest", val)],
+            &virt_base,
+            &[("/elevationRegistry/tiers/tier1_scheduled_highest", val)],
             false,
         );
     }
@@ -699,7 +753,11 @@ pub(crate) fn run_task_unregister_scoped(
     }
     let (out_dir, eff_policy, mut ext_doc) =
         effective_policy_with_user_extensions(main_dir, out_dir_override, policy);
-    let templates = resolve_catalog_templates(&eff_policy);
+    let net_profile = maint_core::config_plane::global_config_plane_pool()
+        .snapshot_for(main_dir)
+        .map(|s| s.network.profile.clone())
+        .unwrap_or_default();
+    let templates = resolve_catalog_templates(&eff_policy, &net_profile);
     let matched_tpl = templates.iter().find(|tpl| target_matches_template(tpl, t));
     let task_path = matched_tpl
         .map(|tpl| tpl.task_path.clone())
@@ -823,7 +881,11 @@ pub(crate) fn run_task_control(
     }
     let (_out_dir, eff_policy, _ext_doc) =
         effective_policy_with_user_extensions(main_dir, None, policy);
-    let templates = resolve_catalog_templates(&eff_policy);
+    let net_profile = maint_core::config_plane::global_config_plane_pool()
+        .snapshot_for(main_dir)
+        .map(|s| s.network.profile.clone())
+        .unwrap_or_default();
+    let templates = resolve_catalog_templates(&eff_policy, &net_profile);
     let matched_tpl = templates.iter().find(|tpl| target_matches_template(tpl, t));
     let task_path = matched_tpl
         .map(|tpl| tpl.task_path.clone())
@@ -938,16 +1000,18 @@ mod tests {
 
     #[test]
     fn default_task_specs_use_windowless_daemons_not_console_maint() {
-        let mut pol = Policy::default();
-        let neutral_specs = build_default_task_specs(Path::new(r"C:\MaintHome"), &pol, true);
+        let pol = Policy::default();
+        let neutral_np = maint_core::config::NetworkProfileCfg::default();
+        let neutral_specs =
+            build_default_task_specs(Path::new(r"C:\MaintHome"), &pol, &neutral_np, true);
         assert_eq!(neutral_specs.len(), 5);
         assert_eq!(
             neutral_specs.iter().filter(|s| s.highest_run_level).count(),
             1
         );
 
-        pol.network_profile = maint_core::config::NetworkProfileCfg::preset_proxypair();
-        let specs = build_default_task_specs(Path::new(r"C:\MaintHome"), &pol, true);
+        let proxy_np = maint_core::config::NetworkProfileCfg::preset_proxypair();
+        let specs = build_default_task_specs(Path::new(r"C:\MaintHome"), &pol, &proxy_np, true);
         assert_eq!(specs.len(), 6);
         assert_eq!(specs.iter().filter(|s| s.highest_run_level).count(), 2);
         for s in &specs {

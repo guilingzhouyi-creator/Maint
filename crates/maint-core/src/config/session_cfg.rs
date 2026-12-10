@@ -809,49 +809,14 @@ pub fn default_agent_catalog_doc() -> &'static AgentCatalogDoc {
     })
 }
 
-/// Load default agent catalog overlaid with optional `<main_dir>\config\agent-catalog.local.json`.
+/// Load default agent catalog overlaid with sparse `<main_dir>\config\catalog-overrides.local.json`.
 pub fn load_agent_catalog_doc(main_dir: Option<&Path>) -> Result<AgentCatalogDoc> {
-    let mut doc = default_agent_catalog_doc().clone();
     if let Some(dir) = main_dir {
-        let overlay = dir
-            .join(super::catalog::DIR_CONFIG)
-            .join(super::catalog::FILE_AGENT_CATALOG_LOCAL_JSON);
-        if overlay.is_file() {
-            let parsed: AgentCatalogDoc = crate::sync::read_json_no_bom(&overlay)?;
-            for ad in parsed.adapters {
-                if let Some(slot) = doc
-                    .adapters
-                    .iter_mut()
-                    .find(|x| x.id.eq_ignore_ascii_case(&ad.id))
-                {
-                    *slot = ad;
-                } else {
-                    doc.adapters.push(ad);
-                }
-            }
-            for gw in parsed.gateways {
-                if let Some(slot) = doc
-                    .gateways
-                    .iter_mut()
-                    .find(|x| x.id.eq_ignore_ascii_case(&gw.id))
-                {
-                    *slot = gw;
-                } else {
-                    doc.gateways.push(gw);
-                }
-            }
-            if !parsed.default_noise_keywords.is_empty() {
-                doc.default_noise_keywords = parsed.default_noise_keywords;
-            }
-            if !parsed.default_boilerplate_markers.is_empty() {
-                doc.default_boilerplate_markers = parsed.default_boilerplate_markers;
-            }
-            if !parsed.default_artifact_prefixes.is_empty() {
-                doc.default_artifact_prefixes = parsed.default_artifact_prefixes;
-            }
-        }
+        let doc = super::CatalogOverridesDoc::load_from_main_dir(dir)?;
+        Ok(doc.apply_to_agent_catalog())
+    } else {
+        Ok(default_agent_catalog_doc().clone())
     }
-    Ok(doc)
 }
 
 #[cfg(test)]

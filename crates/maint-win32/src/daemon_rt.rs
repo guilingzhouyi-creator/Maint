@@ -106,7 +106,10 @@ pub fn canonical_daemon_bin_name(name_lower: &str) -> Option<&'static str> {
 
 /// Discover resident daemons, transient `--bg-*` workers, and stale purgatory `.old-sync` images anchored to `target_home`.
 #[must_use]
-pub fn discover_resident_daemons(target_home: &Path, pol: &Policy) -> ResidentDaemonsSnapshot {
+pub fn discover_resident_daemons(
+    target_home: &Path,
+    net_profile: &maint_core::config::NetworkProfileCfg,
+) -> ResidentDaemonsSnapshot {
     let target_bin_dir = maint_core::HomePaths::new(target_home).bin_dir();
     let target_purgatory_dir = target_home.join(catalog::REL_PURGATORY_BACKUP);
     let target_bin_norm =
@@ -115,8 +118,8 @@ pub fn discover_resident_daemons(target_home: &Path, pol: &Policy) -> ResidentDa
         maint_core::config::normalize_win_path(&target_purgatory_dir).to_ascii_lowercase();
     let target_bin_prefix = format!("{target_bin_norm}\\");
     let target_purg_prefix = format!("{target_purg_norm}\\");
-    let sup_mutex = pol.network_profile.resolved_supervisor_mutex();
-    let user_mutex = pol.network_profile.resolved_user_daemon_mutex();
+    let sup_mutex = net_profile.resolved_supervisor_mutex();
+    let user_mutex = net_profile.resolved_user_daemon_mutex();
     let self_pid = std::process::id();
     let mut snap = ResidentDaemonsSnapshot {
         sys_mutex_alive: NamedMutex::is_existing(sup_mutex),
@@ -203,16 +206,19 @@ fn state_hot_reload_lkg(state: &Value) -> bool {
 /// Build the unified JSON status payload for `maint daemon status` and MCP `maint_daemon_status`.
 #[must_use]
 pub fn build_daemon_status_payload(main_dir: &Path, out_dir: &Path) -> Value {
-    let pol = maint_core::global_policy_pool()
+    let plane = maint_core::global_config_plane_pool()
         .snapshot_for(main_dir)
-        .map(|s| s.policy)
+        .ok();
+    let net_profile = plane
+        .as_ref()
+        .map(|s| s.network.profile.clone())
         .unwrap_or_default();
     let outp = maint_core::OutPaths::new(out_dir);
-    let sup_mutex = pol.network_profile.resolved_supervisor_mutex();
-    let user_mutex = pol.network_profile.resolved_user_daemon_mutex();
+    let sup_mutex = net_profile.resolved_supervisor_mutex();
+    let user_mutex = net_profile.resolved_user_daemon_mutex();
     let sys_state = read_daemon_state_val(&outp.daemon_sys_state());
     let user_state = read_daemon_state_val(&outp.daemon_user_state());
-    let daemons = discover_resident_daemons(main_dir, &pol);
+    let daemons = discover_resident_daemons(main_dir, &net_profile);
 
     json!({
         "ok": true,
@@ -238,14 +244,15 @@ pub fn build_daemon_status_payload(main_dir: &Path, out_dir: &Path) -> Value {
     })
 }
 
-/// Validate policy, signal user/system daemon hot-reload events, and poll generation advancement + LKG health.
+/// Validate unified ConfigPlane, signal user/system daemon hot-reload events, and poll generation advancement + LKG health.
 pub fn trigger_daemon_reload_and_verify(main_dir: &Path, out_dir: &Path) -> Result<Value> {
-    let pol = maint_core::global_policy_pool()
-        .force_reload(main_dir)?
-        .policy;
+    let plane = maint_core::global_config_plane_pool().force_reload(main_dir)?;
+    let pol = &plane.policy;
+    let net = &plane.network;
     pol.validate()?;
-    let setup_dir = pol.resolved_proxy_setup_dir_in(main_dir);
-    let ports_path = pol.resolved_ports_config_path_in(main_dir);
+    net.validate()?;
+    let setup_dir = net.resolved_proxy_setup_dir_in(main_dir);
+    let ports_path = maint_core::HomePaths::new(main_dir).network();
     let archive_dir = setup_dir.join(maint_core::config::catalog::DIR_ARCHIVE);
     maint_core::invalidate_aux_config_caches(main_dir, &ports_path, &archive_dir);
 
@@ -260,8 +267,8 @@ pub fn trigger_daemon_reload_and_verify(main_dir: &Path, out_dir: &Path) -> Resu
     let user_ports_before = state_ports_generation(&user_before);
     let sys_aux_before = state_aux_generation(&sys_before);
     let user_aux_before = state_aux_generation(&user_before);
-    let user_alive = NamedMutex::is_existing(pol.network_profile.resolved_user_daemon_mutex());
-    let sys_alive = NamedMutex::is_existing(pol.network_profile.resolved_supervisor_mutex());
+    let user_alive = NamedMutex::is_existing(net.profile.resolved_user_daemon_mutex());
+    let sys_alive = NamedMutex::is_existing(net.profile.resolved_supervisor_mutex());
 
     let user_ev = pol.hot_reload.resolved_user_reload_event();
     let sys_ev = pol.hot_reload.resolved_sys_reload_event();

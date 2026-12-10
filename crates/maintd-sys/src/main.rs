@@ -11,18 +11,20 @@ mod state;
 #[cfg(feature = "testing")]
 use cli::SelfTestResult;
 use cli::{resolve_main_dir, resolve_proxy_root, verify_admin_or_exit, Args};
-use maint_core::config::Policy;
+use maint_core::config::{NetworkConfig, Policy};
+use maint_core::config_plane::{global_config_plane_pool, DomainGenerationSet};
 use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::now_iso_utc;
-use maint_core::pool::global_policy_pool;
 use maint_core::ports_file_sig;
 #[cfg(test)]
 use maint_core::sha256_hex_file;
 #[cfg(test)]
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::daemon_rt::{create_named_event_or_exit, read_prev_daemon_meta};
-use maint_win32::doh::{apply_proxy_hardening_with, ensure_doh_tick_with, DohPaths};
+use maint_win32::doh::{
+    apply_proxy_hardening_with, ensure_doh_tick_for_network, ensure_doh_tick_with, DohPaths,
+};
 #[cfg(feature = "testing")]
 use maint_win32::network_win::query_service_state;
 #[cfg(feature = "testing")]
@@ -67,34 +69,46 @@ fn main() {
     let _ = maint_core::sync::sweep_stale_sync_artifacts();
     let args = Args::parse_cli();
     let main_dir = resolve_main_dir(args.main_dir);
-    let initial_snap = global_policy_pool().snapshot_for(&main_dir).ok();
-    let mut policy = initial_snap
-        .as_ref()
-        .map_or_else(|| Arc::new(Policy::default()), |s| Arc::clone(&s.policy));
-    let mut cfg_generation = initial_snap.as_ref().map_or(0, |s| s.generation);
+    let initial_snap = global_config_plane_pool().snapshot_for(&main_dir).ok();
+    let (mut policy, mut network, mut generations) = initial_snap.as_ref().map_or_else(
+        || {
+            (
+                Arc::new(Policy::default()),
+                Arc::new(NetworkConfig::default()),
+                DomainGenerationSet::default(),
+            )
+        },
+        |s| (Arc::clone(&s.policy), Arc::clone(&s.network), s.generations),
+    );
+    let mut cfg_generation = generations.core;
     let mut hot_reload_lkg = false;
-    let root = resolve_proxy_root(args.root_dir.clone(), &policy);
+    let root = resolve_proxy_root(args.root_dir.clone(), &network);
     let proxy_paths = maint_core::ProxySetupPaths::new(&root);
-    let setup_dir = if args.root_dir.is_some() {
+    let mut setup_dir = if args.root_dir.is_some() {
         proxy_paths.setup_dir()
     } else {
-        policy.resolved_proxy_setup_dir_in(&main_dir)
+        network.resolved_proxy_setup_dir_in(&main_dir)
     };
-    let archive_dir = setup_dir.join(maint_core::config::catalog::DIR_ARCHIVE);
-    let mut ports_path = if args.root_dir.is_some() {
+    let mut archive_dir = setup_dir.join(maint_core::config::catalog::DIR_ARCHIVE);
+    let hp_main = maint_core::HomePaths::new(&main_dir);
+    let ports_path = if args.root_dir.is_some() {
         setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON)
     } else {
-        policy.resolved_ports_config_path_in(&main_dir)
+        hp_main.network()
     };
-    let doh_cfg_path = policy.resolved_doh_config_path_in(&main_dir);
+    let doh_cfg_path = hp_main.network();
     let svc_log = proxy_paths.service_log();
 
     if args.bg_doh_nudge {
-        let wake_name = policy.network_profile.resolved_sys_wake_event();
+        let wake_name = network.profile.resolved_sys_wake_event();
         let signaled = NamedEvent::signal_existing(wake_name);
-        if !signaled && is_current_process_admin() && policy.network_profile.enabled {
+        if !signaled && is_current_process_admin() && network.profile.enabled {
             let paths = DohPaths::with_files(&setup_dir, &archive_dir, &ports_path, &doh_cfg_path);
-            let _ = ensure_doh_tick_with(&paths, &policy.network_profile, true, true);
+            let _ = if args.root_dir.is_some() {
+                ensure_doh_tick_with(&paths, &network.profile, true, true)
+            } else {
+                ensure_doh_tick_for_network(&paths, &network, true, true)
+            };
         }
         return;
     }
@@ -114,8 +128,12 @@ fn main() {
 
     #[cfg(feature = "testing")]
     if args.self_test {
-        let sup_pol = &policy.network_profile.supervisor_policy;
-        let ports_ok = maint_core::cached_ports_config(&ports_path).is_ok();
+        let sup_pol = &network.profile.supervisor_policy;
+        let ports_ok = if args.root_dir.is_some() {
+            maint_core::cached_ports_config(&ports_path).is_ok()
+        } else {
+            network.is_ports_configured()
+        };
         let exe_ok = resolve_bridge_exe(&root, &setup_dir, sup_pol).is_some();
         let prof_ok = resolve_bridge_profile(&root, &setup_dir, sup_pol).is_some();
         let drv = sup_pol.packet_driver_service.trim();
@@ -133,7 +151,7 @@ fn main() {
             bridge_profile_present: prof_ok,
             windivert_state: wd,
             supervisor_mutex_held: NamedMutex::is_existing(
-                policy.network_profile.resolved_supervisor_mutex(),
+                network.profile.resolved_supervisor_mutex(),
             ),
         };
         if let Ok(js) = serde_json::to_string(&res) {
@@ -144,9 +162,9 @@ fn main() {
         return;
     }
 
-    let sup_mutex_name = policy.network_profile.resolved_supervisor_mutex();
-    let wake_ev_name = policy.network_profile.resolved_sys_wake_event();
-    let stop_ev_name = policy.network_profile.resolved_sys_stop_event();
+    let sup_mutex_name = network.profile.resolved_supervisor_mutex();
+    let wake_ev_name = network.profile.resolved_sys_wake_event();
+    let stop_ev_name = network.profile.resolved_sys_stop_event();
 
     let Ok(Some(_sup_mtx)) = NamedMutex::acquire_single_instance(sup_mutex_name) else {
         append_svc_log(
@@ -194,10 +212,7 @@ fn main() {
         maint_core::config::catalog::EVENT_SYS_MEM_RESCUE_FALLBACK,
         true,
     );
-    let tz_sync_ev_name = policy
-        .network_profile
-        .resolved_sys_tz_sync_event()
-        .to_owned();
+    let tz_sync_ev_name = network.profile.resolved_sys_tz_sync_event().to_owned();
     let tz_sync_ev = create_named_event_or_exit(
         &tz_sync_ev_name,
         maint_core::config::catalog::EVENT_SYS_TZ_SYNC_FALLBACK,
@@ -210,9 +225,13 @@ fn main() {
     let default_bridge_fallback = default_bridge_fallback.as_slice();
 
     if args.once {
-        if policy.network_profile.enabled {
+        if network.profile.enabled {
             let paths = DohPaths::with_files(&setup_dir, &archive_dir, &ports_path, &doh_cfg_path);
-            let _ = ensure_doh_tick_with(&paths, &policy.network_profile, true, true);
+            let _ = if args.root_dir.is_some() {
+                ensure_doh_tick_with(&paths, &network.profile, true, true)
+            } else {
+                ensure_doh_tick_for_network(&paths, &network, true, true)
+            };
         }
         return;
     }
@@ -220,15 +239,11 @@ fn main() {
     install_lifecycle_message_pump(Arc::clone(&stop_ev), Some(Arc::clone(&wake_ev)));
     maint_win32::os_env::enable_daemon_async_logging();
 
-    if policy.network_profile.enabled {
-        let _ = apply_proxy_hardening_with(&policy.network_profile);
-        optimize_tcp_stack_once(&policy.network_profile.supervisor_policy, &svc_log);
+    if network.profile.enabled {
+        let _ = apply_proxy_hardening_with(&network.profile);
+        optimize_tcp_stack_once(&network.profile.supervisor_policy, &svc_log);
     } else {
-        cleanup_wsl_portproxy_for_setup(
-            &setup_dir,
-            &policy.network_profile.supervisor_policy,
-            &svc_log,
-        );
+        cleanup_wsl_portproxy_for_setup(&setup_dir, &network.profile.supervisor_policy, &svc_log);
     }
     let doh_thread = if !args.skip_doh {
         Some(spawn_doh_guard_thread(
@@ -261,26 +276,54 @@ fn main() {
         "maintd-sys supervisor online",
     );
 
-    let mut ports_sig = ports_file_sig(&ports_path);
-    let mut ports_cfg_opt = maint_core::cached_ports_config(&ports_path).ok();
+    let mut ports_sig = if args.root_dir.is_some() {
+        ports_file_sig(&ports_path)
+    } else {
+        u128::from(generations.network)
+    };
+    let mut ports_cfg_opt = if args.root_dir.is_some() && ports_path.is_file() {
+        maint_core::cached_ports_config(&ports_path).ok()
+    } else {
+        network
+            .is_ports_configured()
+            .then(|| Arc::new(network.ports.clone()))
+    };
     let (mut upstream_port, mut bridge_port) = ports_cfg_opt.as_ref().map_or((0, 0), |c| {
-        c.resolve_proxy_ports(
-            &policy.network_profile.upstream_role,
-            &policy.network_profile.bridge_role,
-        )
+        c.resolve_proxy_ports(&network.profile.upstream_role, &network.profile.bridge_role)
     });
-    let mut bridge_enabled = policy.network_profile.enabled && upstream_port > 0 && bridge_port > 0;
+    let mut bridge_enabled = network.profile.enabled && upstream_port > 0 && bridge_port > 0;
     if !bridge_enabled {
         append_svc_log(
             &svc_log,
             "INFO",
-            "ProxyBridge supervision disabled (network_profile disabled or ports.json missing)",
+            "ProxyBridge supervision disabled (network profile disabled or ports missing)",
         );
     }
 
+    fn build_bridge_cb_policy(sched: &[u64], cb_after: u32) -> maint_core::CircuitBreakerPolicyCfg {
+        let base = sched.first().copied().unwrap_or(5);
+        let max_s = sched.last().copied().unwrap_or(60).max(base);
+        maint_core::CircuitBreakerPolicyCfg {
+            enabled: true,
+            failure_threshold: cb_after.max(1),
+            cooldown_base_sec: base,
+            cooldown_max_sec: max_s,
+            backoff_factor: 2,
+            half_open_success_threshold: 1,
+            success_reset_sec: 120,
+            jitter_pct: 10,
+        }
+    }
+    fn epoch_sec() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }
     let mut backoff_sched: Vec<u64> = policy.daemon_schedule.resolved_backoff_schedule();
     let mut stable_req = policy.daemon_schedule.resolved_stable_polls_after_start();
     let mut cb_after = policy.daemon_schedule.resolved_circuit_break_after();
+    let mut bridge_cb_policy = build_bridge_cb_policy(&backoff_sched, cb_after);
+    let mut bridge_cb = maint_core::CircuitBreaker::default();
     let mut hb_sec = policy.daemon_schedule.resolved_sys_heartbeat_sec();
     let mut base_poll_ms = policy.daemon_schedule.resolved_poll_sleep_ms();
     let mut stable_poll_ms = policy.daemon_schedule.resolved_stable_poll_sleep_ms();
@@ -334,9 +377,12 @@ fn main() {
     usn_tracker.set_noise_substrings(policy.scan_zones.resolved_usn_noise_substrings());
     let mut dir_watch = DirChangeWatcher::start(&main_dir);
     let mut usn_wake_requested = false;
-    let mut ports_generation: u64 = 1;
+    let mut ports_generation: u64 = generations.network.max(1);
     let mut aux_sig = maint_core::aux_configs_sig(&main_dir, &setup_dir, &archive_dir);
-    let mut aux_generation: u64 = 1;
+    let mut aux_generation: u64 = generations
+        .observability
+        .saturating_add(generations.catalog_overrides)
+        .max(1);
     let mut last_aux_poll = Instant::now();
     let mut last_usn_micro = Instant::now();
     const USN_MICRO_POLL_SEC: u64 = 20;
@@ -368,6 +414,8 @@ fn main() {
             aux_generation,
             hot_reload_lkg,
             last_reload_error: None,
+            circuit_state: bridge_cb.state,
+            observed_profile_sha256: last_profile_sha256.as_deref(),
             telemetry: &init_telem,
         },
     );
@@ -385,11 +433,11 @@ fn main() {
         {
             last_cfg_poll = Instant::now();
             let snap_res = if explicit_reload {
-                global_policy_pool().force_reload(&main_dir)
+                global_config_plane_pool().force_reload(&main_dir)
             } else {
-                global_policy_pool().snapshot_for(&main_dir)
+                global_config_plane_pool().snapshot_for(&main_dir)
             };
-            let cur_ports_sig = if policy.hot_reload.watch_ports_json {
+            let cur_ports_sig = if args.root_dir.is_some() && policy.hot_reload.watch_ports_json {
                 ports_file_sig(&ports_path)
             } else {
                 ports_sig
@@ -409,7 +457,7 @@ fn main() {
                             Some(&out_dir),
                             &svc_log,
                             "WARN",
-                            &format!("[HOT_RELOAD_LKG] gen={} err={err_s}", snap.generation),
+                            &format!("[HOT_RELOAD_LKG] gen={} err={err_s}", snap.generations.core),
                         );
                         last_reload_err = Some(err_s.clone());
                     }
@@ -419,7 +467,7 @@ fn main() {
                 } else {
                     last_reload_err = None;
                 }
-                if snap.generation != cfg_generation
+                if snap.generations != generations
                     || cur_ports_sig != ports_sig
                     || cur_aux_sig != aux_sig
                     || explicit_reload
@@ -427,38 +475,68 @@ fn main() {
                     let prev_up = upstream_port;
                     let prev_br = bridge_port;
                     let prev_en = bridge_enabled;
+                    let prev_net_gen = generations.network;
+                    let prev_obs_gen = generations.observability;
+                    let prev_cat_gen = generations.catalog_overrides;
                     policy = snap.policy;
-                    cfg_generation = snap.generation;
+                    network = snap.network;
+                    generations = snap.generations;
+                    cfg_generation = generations.core;
                     if args.root_dir.is_none() {
-                        ports_path = policy.resolved_ports_config_path_in(&main_dir);
+                        let next_setup_dir = network.resolved_proxy_setup_dir_in(&main_dir);
+                        if next_setup_dir != setup_dir {
+                            setup_dir = next_setup_dir;
+                            archive_dir = setup_dir.join(maint_core::config::catalog::DIR_ARCHIVE);
+                        }
                     }
                     usn_tracker
                         .set_noise_substrings(policy.scan_zones.resolved_usn_noise_substrings());
-                    if cur_aux_sig != aux_sig || explicit_reload {
+                    if cur_aux_sig != aux_sig
+                        || generations.observability != prev_obs_gen
+                        || generations.catalog_overrides != prev_cat_gen
+                        || explicit_reload
+                    {
                         maint_core::invalidate_aux_config_caches(
                             &main_dir,
                             &ports_path,
                             &archive_dir,
                         );
                         aux_sig = cur_aux_sig;
-                        aux_generation = aux_generation.saturating_add(1);
+                        aux_generation = generations
+                            .observability
+                            .saturating_add(generations.catalog_overrides)
+                            .max(aux_generation.saturating_add(1));
                     }
-                    if cur_ports_sig != ports_sig || explicit_reload {
-                        ports_cfg_opt = maint_core::cached_ports_config(&ports_path).ok();
+                    if cur_ports_sig != ports_sig
+                        || generations.network != prev_net_gen
+                        || explicit_reload
+                    {
+                        ports_cfg_opt = if args.root_dir.is_some() && ports_path.is_file() {
+                            maint_core::cached_ports_config(&ports_path).ok()
+                        } else {
+                            network
+                                .is_ports_configured()
+                                .then(|| Arc::new(network.ports.clone()))
+                        };
                         ports_sig = cur_ports_sig;
-                        ports_generation = ports_generation.saturating_add(1);
+                        ports_generation = if args.root_dir.is_some() {
+                            ports_generation.saturating_add(1)
+                        } else {
+                            generations.network.max(ports_generation)
+                        };
                     }
                     (upstream_port, bridge_port) = ports_cfg_opt.as_ref().map_or((0, 0), |c| {
                         c.resolve_proxy_ports(
-                            &policy.network_profile.upstream_role,
-                            &policy.network_profile.bridge_role,
+                            &network.profile.upstream_role,
+                            &network.profile.bridge_role,
                         )
                     });
                     bridge_enabled =
-                        policy.network_profile.enabled && upstream_port > 0 && bridge_port > 0;
+                        network.profile.enabled && upstream_port > 0 && bridge_port > 0;
                     backoff_sched = policy.daemon_schedule.resolved_backoff_schedule();
                     stable_req = policy.daemon_schedule.resolved_stable_polls_after_start();
                     cb_after = policy.daemon_schedule.resolved_circuit_break_after();
+                    bridge_cb_policy = build_bridge_cb_policy(&backoff_sched, cb_after);
                     hb_sec = policy.daemon_schedule.resolved_sys_heartbeat_sec();
                     base_poll_ms = policy.daemon_schedule.resolved_poll_sleep_ms();
                     stable_poll_ms = policy.daemon_schedule.resolved_stable_poll_sleep_ms();
@@ -479,7 +557,7 @@ fn main() {
                         || (prev_en && !bridge_enabled)
                     {
                         let cur_pids = find_matching_process_pids_ci(
-                            &policy.network_profile.bridge_process_names,
+                            &network.profile.bridge_process_names,
                             default_bridge_fallback,
                         );
                         stop_all_bridges(&mut child, &cur_pids);
@@ -487,8 +565,8 @@ fn main() {
                         bridge_retry_not_before = None;
                         if prev_en && !bridge_enabled {
                             cleanup_wsl_portproxy_for_setup(
-                                &ports_path,
-                                &policy.network_profile.supervisor_policy,
+                                &setup_dir,
+                                &network.profile.supervisor_policy,
                                 &svc_log,
                             );
                         }
@@ -499,14 +577,14 @@ fn main() {
                         if let Some(next_sha) = resolve_bridge_profile(
                             &root,
                             &setup_dir,
-                            &policy.network_profile.supervisor_policy,
+                            &network.profile.supervisor_policy,
                         )
                         .and_then(|p| compute_bridge_profile_sha256_validated(&p))
                         {
                             if let Some(ref prev_sha) = last_profile_sha256 {
                                 if prev_sha != &next_sha {
                                     let cur_pids = find_matching_process_pids_ci(
-                                        &policy.network_profile.bridge_process_names,
+                                        &network.profile.bridge_process_names,
                                         default_bridge_fallback,
                                     );
                                     if !cur_pids.is_empty() || child.is_some() {
@@ -597,6 +675,8 @@ fn main() {
                             aux_generation,
                             hot_reload_lkg,
                             last_reload_error: last_reload_err.as_deref(),
+                            circuit_state: maint_core::CircuitStateKind::Closed,
+                            observed_profile_sha256: None,
                             telemetry: &telem,
                         },
                     );
@@ -640,9 +720,9 @@ fn main() {
         let generic_upstream_fallbacks = generic_upstream_fallbacks_cached();
         let (upstream_gui_running, bridge_pids) =
             maint_win32::memory_pdh::match_process_names_dual_ci(
-                &policy.network_profile.upstream_process_names,
+                &network.profile.upstream_process_names,
                 generic_upstream_fallbacks,
-                &policy.network_profile.bridge_process_names,
+                &network.profile.bridge_process_names,
                 default_bridge_fallback,
             );
 
@@ -655,9 +735,9 @@ fn main() {
                 );
                 let _ = stop_ev.wait(policy.daemon_schedule.resolved_clash_exit_grace_ms());
                 let (still_up, cur_pids) = maint_win32::memory_pdh::match_process_names_dual_ci(
-                    &policy.network_profile.upstream_process_names,
+                    &network.profile.upstream_process_names,
                     generic_upstream_fallbacks,
-                    &policy.network_profile.bridge_process_names,
+                    &network.profile.bridge_process_names,
                     default_bridge_fallback,
                 );
                 if !still_up {
@@ -701,6 +781,8 @@ fn main() {
                         aux_generation,
                         hot_reload_lkg,
                         last_reload_error: last_reload_err.as_deref(),
+                        circuit_state: bridge_cb.state,
+                        observed_profile_sha256: last_profile_sha256.as_deref(),
                         telemetry: &telem,
                     },
                 );
@@ -749,7 +831,13 @@ fn main() {
                         &format!("ProxyBridge_CLI exited code={c_disp}"),
                     );
                     child = None;
-                    rapid_fails = rapid_fails.saturating_add(1);
+                    let now_sec = epoch_sec();
+                    let _ = bridge_cb.record_failure(
+                        &bridge_cb_policy,
+                        now_sec,
+                        now_sec ^ u64::from(bridge_port),
+                    );
+                    rapid_fails = bridge_cb.consecutive_failures;
                 }
                 Ok(None) => {}
                 Err(_) => {
@@ -766,7 +854,7 @@ fn main() {
             &svc_log,
             policy.daemon_schedule.resolved_engine_error_chunk_bytes(),
         );
-        let probe_timeout = policy.network_profile.resolved_probe_timeout_ms();
+        let probe_timeout = network.profile.resolved_probe_timeout_ms();
         let (port_ready, probe_ms) = tcp_connect_probe("127.0.0.1", bridge_port, probe_timeout);
         if last_port_ready != Some(port_ready) {
             append_svc_log(
@@ -784,12 +872,9 @@ fn main() {
         let mut next_wait_ms = base_poll_ms;
         if port_ready {
             if last_profile_sha256.is_none() {
-                last_profile_sha256 = resolve_bridge_profile(
-                    &root,
-                    &setup_dir,
-                    &policy.network_profile.supervisor_policy,
-                )
-                .and_then(|p| compute_bridge_profile_sha256_validated(&p));
+                last_profile_sha256 =
+                    resolve_bridge_profile(&root, &setup_dir, &network.profile.supervisor_policy)
+                        .and_then(|p| compute_bridge_profile_sha256_validated(&p));
             }
             port_down_streak = 0;
             bridge_retry_not_before = None;
@@ -800,6 +885,9 @@ fn main() {
                     "INFO",
                     &format!("ProxyBridge stabilized after {stable_hits} polls; reset backoff"),
                 );
+                let now_sec = epoch_sec();
+                let _ = bridge_cb.record_success(&bridge_cb_policy, now_sec);
+                bridge_cb.reset();
                 rapid_fails = 0;
                 fault_notified = false;
             }
@@ -829,7 +917,13 @@ fn main() {
                 || port_down_streak >= policy.daemon_schedule.resolved_port_down_grace_polls()
             {
                 if !bridge_pids.is_empty() {
-                    rapid_fails = rapid_fails.saturating_add(1);
+                    let now_sec = epoch_sec();
+                    let _ = bridge_cb.record_failure(
+                        &bridge_cb_policy,
+                        now_sec,
+                        now_sec ^ u64::from(bridge_port),
+                    );
+                    rapid_fails = bridge_cb.consecutive_failures;
                     stop_all_bridges(&mut child, &bridge_pids);
                     std::thread::sleep(Duration::from_millis(
                         maint_core::config::catalog::DEFAULT_SYS_CHILD_POLL_MS,
@@ -842,24 +936,21 @@ fn main() {
                         verify_bridge_integrity(
                             &root,
                             &setup_dir,
-                            &policy.network_profile.supervisor_policy,
+                            &network.profile.supervisor_policy,
                             &svc_log,
                         ),
                         resolve_bridge_profile(
                             &root,
                             &setup_dir,
-                            &policy.network_profile.supervisor_policy,
+                            &network.profile.supervisor_policy,
                         ),
                     ) {
                         ensure_packet_driver_running(
                             &exe,
-                            &policy.network_profile.supervisor_policy,
+                            &network.profile.supervisor_policy,
                             &svc_log,
                         );
-                        optimize_tcp_stack_once(
-                            &policy.network_profile.supervisor_policy,
-                            &svc_log,
-                        );
+                        optimize_tcp_stack_once(&network.profile.supervisor_policy, &svc_log);
                         err_offset = 0;
                         let start_ts = Instant::now();
                         last_profile_sha256 = compute_bridge_profile_sha256_validated(&prof);
@@ -896,11 +987,22 @@ fn main() {
                                 bridge_pid,
                             );
                         } else {
-                            rapid_fails = rapid_fails.saturating_add(1);
+                            let now_sec = epoch_sec();
+                            let _ = bridge_cb.record_failure(
+                                &bridge_cb_policy,
+                                now_sec,
+                                now_sec ^ u64::from(bridge_port),
+                            );
+                            rapid_fails = bridge_cb.consecutive_failures;
                             let idx = (rapid_fails.saturating_sub(1) as usize)
                                 .min(backoff_sched.len() - 1);
-                            let wait_sec = backoff_sched[idx];
-                            if rapid_fails >= cb_after && !fault_notified {
+                            let wait_sec = bridge_cb
+                                .remaining_cooldown_sec(now_sec)
+                                .max(backoff_sched[idx]);
+                            if (rapid_fails >= cb_after
+                                || bridge_cb.state == maint_core::CircuitStateKind::Open)
+                                && !fault_notified
+                            {
                                 fault_notified = true;
                                 let hr = detect_huorong_active();
                                 append_svc_log(
@@ -959,6 +1061,8 @@ fn main() {
                         aux_generation,
                         hot_reload_lkg,
                         last_reload_error: last_reload_err.as_deref(),
+                        circuit_state: bridge_cb.state,
+                        observed_profile_sha256: last_profile_sha256.as_deref(),
                         telemetry: &telem,
                     },
                 );
@@ -1006,16 +1110,12 @@ fn main() {
         let _ = jh.join();
     }
     let final_pids = find_matching_process_pids_ci(
-        &policy.network_profile.bridge_process_names,
+        &network.profile.bridge_process_names,
         default_bridge_fallback,
     );
     stop_all_bridges(&mut child, &final_pids);
     if !bridge_enabled {
-        cleanup_wsl_portproxy_for_setup(
-            &ports_path,
-            &policy.network_profile.supervisor_policy,
-            &svc_log,
-        );
+        cleanup_wsl_portproxy_for_setup(&setup_dir, &network.profile.supervisor_policy, &svc_log);
     }
     let clean_ts = now_iso_utc();
     let telem = usn_tracker.collect(&policy.resolved_system_drive());
@@ -1041,6 +1141,8 @@ fn main() {
             aux_generation,
             hot_reload_lkg,
             last_reload_error: last_reload_err.as_deref(),
+            circuit_state: bridge_cb.state,
+            observed_profile_sha256: last_profile_sha256.as_deref(),
             telemetry: &telem,
         },
     );

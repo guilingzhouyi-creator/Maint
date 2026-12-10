@@ -173,13 +173,13 @@ fn dispatch_cloud_event_and_sinks(
     let has_otlp =
         otlp_digest.is_some() && cfg.push.otlp_export_endpoints.iter().any(|e| e.enabled);
     if has_wh || has_otlp {
-        let pol_opt = maint_core::global_policy_pool()
+        let net_opt = maint_core::global_config_plane_pool()
             .snapshot_for(main_dir)
             .ok()
-            .map(|s| s.policy);
-        let http_pol = pol_opt
+            .map(|s| s.network);
+        let http_pol = net_opt
             .as_deref()
-            .map(|p| &p.network_profile.http_client)
+            .map(|n| &n.profile.http_client)
             .cloned()
             .unwrap_or_default();
         if has_wh {

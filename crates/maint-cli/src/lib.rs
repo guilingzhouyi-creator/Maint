@@ -14,6 +14,7 @@ mod ops_companion;
 mod ops_compat;
 mod ops_config;
 mod ops_config_doctor;
+mod ops_config_migrate;
 mod ops_deploy;
 #[cfg(feature = "dev-ops")]
 mod ops_git;

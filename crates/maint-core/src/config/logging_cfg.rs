@@ -1,4 +1,4 @@
-use crate::config::{catalog, expand_env_vars};
+use crate::config::catalog;
 use crate::error::{MaintError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -242,14 +242,29 @@ pub struct LoggingPolicy {
     pub boot_snapshot_keep_days: i64,
     #[serde(rename = "rollbackBackupKeepDays")]
     pub rollback_backup_keep_days: i64,
+    #[serde(rename = "daemonLogRotateBytes")]
+    pub daemon_log_rotate_bytes: u64,
+    #[serde(rename = "daemonLogKeepFiles")]
+    pub daemon_log_keep_files: usize,
+    #[serde(rename = "trendMaxRows")]
+    pub trend_max_rows: usize,
+    #[serde(rename = "trendMinIntervalSec")]
+    pub trend_min_interval_sec: f64,
+    #[serde(rename = "appLogRetention")]
+    pub app_log_retention: super::policy::AppLogRetentionCfg,
+    #[serde(rename = "telemetryDigest")]
+    pub telemetry_digest: super::telemetry_cfg::TelemetryDigestCfg,
     pub distill: DistillCfg,
     pub lifecycle: LifecycleCfg,
 }
 
+/// Semantic alias highlighting that `LoggingPolicy` is the unified logging + retention + telemetry config domain.
+pub type ObservabilityConfig = LoggingPolicy;
+
 impl Default for LoggingPolicy {
     fn default() -> Self {
         Self {
-            schema: 4,
+            schema: 5,
             updated: String::new(),
             central_jsonl: "maintenance.jsonl".to_owned(),
             central_text: "maintenance.log".to_owned(),
@@ -269,6 +284,12 @@ impl Default for LoggingPolicy {
             gc_ledger_max_rows: 5000,
             boot_snapshot_keep_days: 60,
             rollback_backup_keep_days: 30,
+            daemon_log_rotate_bytes: 512 * 1024,
+            daemon_log_keep_files: 5,
+            trend_max_rows: super::policy::DEFAULT_TREND_MAX_ROWS,
+            trend_min_interval_sec: super::policy::DEFAULT_TREND_MIN_INTERVAL_SEC,
+            app_log_retention: super::policy::AppLogRetentionCfg::default(),
+            telemetry_digest: super::telemetry_cfg::TelemetryDigestCfg::default(),
             distill: DistillCfg::default(),
             lifecycle: LifecycleCfg::default(),
         }
@@ -276,6 +297,32 @@ impl Default for LoggingPolicy {
 }
 
 impl LoggingPolicy {
+    /// Resolve daemon text log rotation ceiling (`daemonLogRotateBytes`, default 512 KiB).
+    #[must_use]
+    pub fn resolved_daemon_log_rotate_bytes(&self) -> u64 {
+        super::or_pos_u64(self.daemon_log_rotate_bytes, 512 * 1024)
+    }
+
+    /// Resolve daemon rotated archive count (`daemonLogKeepFiles`, default 5).
+    #[must_use]
+    pub fn resolved_daemon_log_keep_files(&self) -> usize {
+        super::or_pos_usize(self.daemon_log_keep_files, 5)
+    }
+
+    /// Resolve runtime trend retention row limit (`trendMaxRows`, default `DEFAULT_TREND_MAX_ROWS`).
+    #[must_use]
+    pub fn resolved_trend_max_rows(&self) -> usize {
+        super::or_pos_usize(self.trend_max_rows, super::policy::DEFAULT_TREND_MAX_ROWS)
+    }
+
+    /// Resolve minimum runtime trend append interval in seconds (`trendMinIntervalSec`).
+    #[must_use]
+    pub fn resolved_trend_min_interval_sec(&self) -> f64 {
+        super::or_pos_f64(
+            self.trend_min_interval_sec,
+            super::policy::DEFAULT_TREND_MIN_INTERVAL_SEC,
+        )
+    }
     /// Resolve age threshold (days) beyond which uncompressed loose log artifacts trigger `CON-LOG-01`.
     #[must_use]
     pub fn resolved_uncompressed_log_warn_days(&self) -> i64 {
@@ -296,42 +343,33 @@ impl LoggingPolicy {
         Ok(parsed)
     }
 
+    /// Canonical path to `<main_dir>\config\logging-policy.json` (no cross-file jump pointer).
     #[must_use]
     pub fn resolve_policy_candidate_path(main_dir: &Path) -> PathBuf {
-        let pol_p = main_dir
-            .join(super::catalog::DIR_CONFIG)
-            .join(super::catalog::FILE_POLICY_JSON);
-        let cfg_rel = super::load_json_with_local_overlay(&pol_p)
-            .ok()
-            .and_then(|v| {
-                v.get("logging_policy_path")
-                    .and_then(|x| x.as_str())
-                    .map(ToOwned::to_owned)
-            })
-            .filter(|s| !s.trim().is_empty());
-
-        cfg_rel
-            .map(|r| {
-                let exp = expand_env_vars(&r);
-                let p = PathBuf::from(&exp);
-                if p.is_absolute() {
-                    p
-                } else {
-                    main_dir.join(p)
-                }
-            })
-            .filter(|p| p.is_file())
-            .unwrap_or_else(|| {
-                main_dir
-                    .join(super::catalog::DIR_CONFIG)
-                    .join(super::catalog::FILE_LOGGING_POLICY_JSON)
-            })
+        super::HomePaths::new(main_dir).logging_policy()
     }
 
     #[must_use]
     pub fn load_or_default(main_dir: &Path) -> Self {
         let candidate = Self::resolve_policy_candidate_path(main_dir);
-        Self::load_from_path(&candidate).unwrap_or_default()
+        if candidate.is_file() {
+            return Self::load_from_path(&candidate).unwrap_or_default();
+        }
+        let local_p = super::HomePaths::new(main_dir).logging_policy_local();
+        if local_p.is_file() {
+            if let (Ok(mut base), Ok(ov)) = (
+                serde_json::to_value(Self::default()),
+                crate::sync::read_json_no_bom::<serde_json::Value>(&local_p),
+            ) {
+                super::merge_json_overlay(&mut base, ov);
+                if let Ok(parsed) = serde_json::from_value::<Self>(base) {
+                    if parsed.validate().is_ok() {
+                        return parsed;
+                    }
+                }
+            }
+        }
+        Self::default()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -418,6 +456,7 @@ impl LoggingPolicy {
                 "thirdParty.keepArchives must be >= 1".to_owned(),
             ));
         }
+        self.telemetry_digest.validate()?;
         Ok(())
     }
 

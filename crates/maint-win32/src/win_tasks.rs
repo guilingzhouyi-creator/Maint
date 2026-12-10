@@ -751,6 +751,7 @@ pub fn register_task_xml(task_path: &str, xml: &str) -> Result<()> {
 #[must_use]
 pub fn resolve_catalog_templates(
     policy: &maint_core::config::Policy,
+    net_profile: &maint_core::config::NetworkProfileCfg,
 ) -> Vec<maint_core::config::ScheduledTaskTemplateSpec> {
     let mut templates = if policy.tasks_catalog.specs.is_empty() {
         maint_core::config::TasksCatalogCfg::default().specs
@@ -778,10 +779,7 @@ pub fn resolve_catalog_templates(
                 .resolved_user_daemon_task_name()
                 .to_owned();
         } else if tpl.id == "proxy_supervisor" {
-            tpl.task_path = policy
-                .network_profile
-                .resolved_supervisor_task_name()
-                .to_owned();
+            tpl.task_path = net_profile.resolved_supervisor_task_name().to_owned();
         }
     }
     templates
@@ -905,9 +903,10 @@ pub fn template_to_task_spec(
 pub fn build_default_task_specs(
     main_dir: &std::path::Path,
     policy: &maint_core::config::Policy,
+    net_profile: &maint_core::config::NetworkProfileCfg,
     include_elevated: bool,
 ) -> Vec<MaintTaskSpec> {
-    resolve_catalog_templates(policy)
+    resolve_catalog_templates(policy, net_profile)
         .into_iter()
         .filter(|tpl| tpl.enabled && (!tpl.highest_run_level || include_elevated))
         .filter_map(|tpl| template_to_task_spec(main_dir, &tpl))
@@ -915,23 +914,22 @@ pub fn build_default_task_specs(
 }
 
 /// Build standard windowless Scheduled Task catalog, optionally appending `\Maint-WeeklyDigest`
-/// when `include_digest_task` or `policy.telemetry_digest.scheduled_weekly_digest` is true.
+/// when `include_digest_task` or `telemetry_digest.scheduled_weekly_digest` is true.
 #[must_use]
 pub fn build_task_specs_with_digest(
     main_dir: &std::path::Path,
     policy: &maint_core::config::Policy,
+    net_profile: &maint_core::config::NetworkProfileCfg,
+    telemetry_digest: &maint_core::config::TelemetryDigestCfg,
     include_elevated: bool,
     include_digest_task: bool,
 ) -> Vec<MaintTaskSpec> {
-    let mut specs = build_default_task_specs(main_dir, policy, include_elevated);
-    let want_digest = include_digest_task || policy.telemetry_digest.scheduled_weekly_digest;
+    let mut specs = build_default_task_specs(main_dir, policy, net_profile, include_elevated);
+    let want_digest = include_digest_task || telemetry_digest.scheduled_weekly_digest;
     if want_digest {
         let hp = maint_core::HomePaths::new(main_dir);
         let work_dir = main_dir.display().to_string();
-        let task_path = policy
-            .telemetry_digest
-            .resolved_digest_task_name()
-            .to_owned();
+        let task_path = telemetry_digest.resolved_digest_task_name().to_owned();
         if !specs
             .iter()
             .any(|s| s.task_path.eq_ignore_ascii_case(&task_path))
@@ -1041,7 +1039,13 @@ mod tests {
     #[test]
     fn custom_specs_preserve_defaults_and_support_external_working_dir() {
         let mut pol = maint_core::config::Policy::default();
-        let base = build_default_task_specs(std::path::Path::new(r"C:\Maintenance"), &pol, true);
+        let net_prof = maint_core::config::NetworkProfileCfg::default();
+        let base = build_default_task_specs(
+            std::path::Path::new(r"C:\Maintenance"),
+            &pol,
+            &net_prof,
+            true,
+        );
         pol.tasks_catalog
             .custom_specs
             .push(maint_core::config::ScheduledTaskTemplateSpec {
@@ -1056,7 +1060,12 @@ mod tests {
                 delay_iso: Some("PT8S".to_owned()),
                 ..Default::default()
             });
-        let built = build_default_task_specs(std::path::Path::new(r"C:\Maintenance"), &pol, true);
+        let built = build_default_task_specs(
+            std::path::Path::new(r"C:\Maintenance"),
+            &pol,
+            &net_prof,
+            true,
+        );
         assert_eq!(built.len(), base.len() + 1);
         assert!(built
             .iter()

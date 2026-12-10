@@ -331,7 +331,7 @@ pub(super) fn finalize_and_emit_report(
 fn emit_markdown_and_ledger(
     ctx: &AutoGcScanCtx,
     opts: &AutoGcOpts<'_>,
-    #[cfg_attr(not(feature = "telemetry-digest"), allow(unused_variables))] policy: &Policy,
+    _policy: &Policy,
     out_dir: &Path,
     outp: &OutPaths,
     log_file: &Path,
@@ -410,18 +410,21 @@ fn emit_markdown_and_ledger(
         );
         let _ = build_maint_gc_trend_report(out_dir, opts.main_dir, false);
         #[cfg(feature = "telemetry-digest")]
-        if policy.telemetry_digest.enabled && policy.telemetry_digest.push.enabled {
-            let _ = crate::telemetry_digest::emit_lifecycle_cloud_event(
-                out_dir,
-                opts.main_dir,
-                "dev.maint.telemetry.gc.completed.v1",
-                mode_str,
-                vec![
-                    format!("reclaimedMb={total_reclaimed_mb:.1}"),
-                    format!("watermark={watermark_after}"),
-                ],
-                &policy.telemetry_digest,
-            );
+        {
+            let obs_cfg = maint_core::cached_logging_policy(opts.main_dir);
+            if obs_cfg.telemetry_digest.enabled && obs_cfg.telemetry_digest.push.enabled {
+                let _ = crate::telemetry_digest::emit_lifecycle_cloud_event(
+                    out_dir,
+                    opts.main_dir,
+                    "dev.maint.telemetry.gc.completed.v1",
+                    mode_str,
+                    vec![
+                        format!("reclaimedMb={total_reclaimed_mb:.1}"),
+                        format!("watermark={watermark_after}"),
+                    ],
+                    &obs_cfg.telemetry_digest,
+                );
+            }
         }
     }
 

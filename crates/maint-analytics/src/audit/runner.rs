@@ -162,6 +162,10 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         AuditScope::Security | AuditScope::Network | AuditScope::Context
     );
 
+    let net_cfg = maint_core::global_config_plane_pool()
+        .snapshot_for(opts.main_dir)
+        .map(|s| s.network)
+        .unwrap_or_default();
     let sys_drv = policy.resolved_system_drive();
     let dev_drv_path = policy.resolved_dev_drive();
     let dev_drv_prefix = extract_drive_prefix(dev_drv_path.as_deref());
@@ -226,7 +230,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
             scope.spawn(|| build_maint_mem_cache_report(&out_dir, opts.main_dir, 48, None).ok())
         });
         let h_qnet = (opts.scope == AuditScope::Quick)
-            .then(|| scope.spawn(|| build_quick_network_section(&policy, &out_dir)));
+            .then(|| scope.spawn(|| build_quick_network_section(&net_cfg, &out_dir)));
         let hw = collect_hardware_telemetry(opts.scope, is_focused_domain, &policy);
         let (vhdx_footprints, m2_info) = h_vhdx.join().unwrap_or((Vec::new(), None));
         (
@@ -300,7 +304,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
     let cache_db_mb = measure_inference_cache_mb(&policy, dev_drv_path.as_deref());
     let net_val = if matches!(opts.scope, AuditScope::Full | AuditScope::Network) {
         Some(build_network_section(
-            &policy,
+            &net_cfg,
             opts.main_dir,
             &hw.procs_soa,
             &out_dir,
@@ -309,7 +313,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         quick_net_val
     };
     let sec_val = (matches!(opts.scope, AuditScope::Full | AuditScope::Security))
-        .then(|| build_security_section(&policy, opts.main_dir, &out_dir));
+        .then(|| build_security_section(&policy, &net_cfg, opts.main_dir, &out_dir));
     #[cfg(feature = "sqlite-sessions")]
     let ctx_val = (opts.scope == AuditScope::Context || opts.include_context)
         .then(|| {

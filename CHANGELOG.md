@@ -7,6 +7,19 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Unified 4+1 Configuration Consolidation & 8-Domain Control Plane (`maint-core`, `maint-cli`, `maintd-user`, `maintd-sys`)**:
+  - Consolidated legacy 9-file admin config layouts into 4 admin targets (`policy(.local).json`, `network(.local).json`, `logging-policy(.local).json`, `catalog-overrides.local.json`) paired with Medium-IL `third-party-extensions.json`, backed by `ConfigPlanePool`, `CatalogOverridesDoc`, and `maint config migrate`.
+  - Added `--domain` / `domain` / `domains` routing across `maint config`, MCP `maint_config`, Open Bus `/v1/config/domains`, and `maint://config/domains` with automatic UAC elevation fallback for High-IL `doctor` fixes.
+- **Generic Lifecycle Orchestrator & Cross-Resource Dependency DAG (`maint-core::lifecycle`, `maintd-user`, `maintd-sys`)**:
+  - Added OS-agnostic `CircuitBreaker` + `BackoffSchedule`, cycle-checked `DependencyDag` (`companion:` / `task:` / `net:` kind isolation), 3-phase `ProbeSpec` / `ProbeRunner` / `ProbePipelineState` (`Startup` / `Readiness` / `Liveness`), and level-triggered `(spec_generation, observed_generation)` `ManagedSlotState` + `ManagedResourceSpec`.
+  - Unified `maintd-user` companion/task loops and `maintd-sys` `ProxyBridge` supervision onto shared circuit-breaker & generation tracking without touching live `qq-agent-stack` across daemon restarts (`ProcessIsolationCfg.kill_on_daemon_exit = false`).
+- **Win32 Job Containment & Event-Driven `NativeDirWatcher` (`maint-win32`)**:
+  - Added `Win32JobGuard` (Job Object + IOCP accounting + `execution_timeout_sec` tree termination), `CompanionWorkerPool`, `exec_companion_command_isolated` (`CompanionExecOpts`), `Win32ProbeRunner`, and overlapped `ReadDirectoryChangesW` + `CancelIoEx` `NativeDirWatcher` eliminating idle 3-second directory scans.
+- **Declarative Network Stacks 2.0, Rule Shadow Analysis & Bounded LKG Ring (`maint-core::network_stacks`, `maint-cli`, MCP, Open Bus)**:
+  - Upgraded `network_stacks` with `CidrRadixSet`, `DomainSuffixTrie`, `PortRangeSet`, `analyze_compiled_rule_shadows`, `NetworkEnvCaseMode` (`DualCase` / `UppercaseOnly` / `Preserve`), pre-resolved companion env caching, semantic `diff_pb_profiles`, and SHA-256-verified `LkgCompileRing` (`state\network-lkg-ring\`).
+  - Added CLI `maint companion topology`, `maint companion circuit-reset`, `maint net-stacks diff`, and `maint net-stacks rollback --gen <N>`, MCP `maint_extensions` (`topology`, `circuit_reset`), `maint_net_config` (`compile_diagnostics`, `lkg_history`, `diff_stacks`, `rollback_lkg_gen`), resource `maint://extensions/topology`, and headless Open Bus GET `/v1/extensions/topology` & `/v1/network/compiled`.
+
 ## [1.3.0] - 2026-12-10
 
 ### Added

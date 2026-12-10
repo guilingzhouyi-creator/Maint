@@ -489,7 +489,6 @@ pub struct OrphanPruneRuleSpec {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuntimeMonCfg {
-    pub trend_max_rows: usize,
     pub leak_track_min_priv_mb: f64,
     pub leak_min_growth_mb: f64,
     pub leak_min_windows: usize,
@@ -515,7 +514,6 @@ pub struct RuntimeMonCfg {
     pub mem_creep_warn_slope_gb_h: f64,
     pub standby_squeeze_slope_gb_h: f64,
     pub copy_active_min_ops_per_sec: f64,
-    pub trend_min_interval_sec: f64,
     pub cold_media_standby_min_gb: f64,
     pub static_reserver_max_growth_mb: f64,
     pub static_reserver_names: Vec<String>,
@@ -541,7 +539,6 @@ pub struct RuntimeMonCfg {
 impl Default for RuntimeMonCfg {
     fn default() -> Self {
         Self {
-            trend_max_rows: 0,
             leak_track_min_priv_mb: 0.0,
             leak_min_growth_mb: 0.0,
             leak_min_windows: 0,
@@ -567,7 +564,6 @@ impl Default for RuntimeMonCfg {
             mem_creep_warn_slope_gb_h: 0.0,
             standby_squeeze_slope_gb_h: 0.0,
             copy_active_min_ops_per_sec: 0.0,
-            trend_min_interval_sec: 0.0,
             cold_media_standby_min_gb: 0.0,
             static_reserver_max_growth_mb: 0.0,
             static_reserver_names: Vec::new(),
@@ -640,16 +636,6 @@ impl RuntimeMonCfg {
     pub fn resolved_ws_trim_cooldown_minutes(&self) -> f64 {
         or_pos_f64(self.ws_trim_cooldown_minutes, 15.0).clamp(1.0, 240.0)
     }
-
-    #[must_use]
-    pub fn resolved_trend_max_rows(&self) -> usize {
-        or_pos_usize(self.trend_max_rows, DEFAULT_TREND_MAX_ROWS)
-    }
-
-    #[must_use]
-    pub fn resolved_trend_min_interval_sec(&self) -> f64 {
-        or_pos_f64(self.trend_min_interval_sec, DEFAULT_TREND_MIN_INTERVAL_SEC)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -690,17 +676,12 @@ pub struct Policy {
     pub protected_prefixes: Vec<String>,
     pub workspace_aliases: Vec<WorkspaceAliasCfg>,
     pub extra_workspace_roots: Vec<String>,
-    pub network_ssot_path: String,
-    pub elevation_registry_path: String,
-    pub logging_policy_path: String,
-    pub governance_matrix_path: String,
     pub inference_governance: InferenceGovCfg,
     pub wsl_governor: WslGovCfg,
     pub runtime_monitoring: RuntimeMonCfg,
     pub autogc: AutoGcCfg,
     pub scan_zones: ScanZoneCfg,
     pub system_tuning: SystemTuningCfg,
-    pub network_profile: NetworkProfileCfg,
     pub daemon_schedule: DaemonScheduleCfg,
     pub deploy_pipeline: DeployPipelineCfg,
     pub hot_reload: HotReloadCfg,
@@ -709,7 +690,6 @@ pub struct Policy {
     pub runtime_pools: RuntimePoolsCfg,
     pub hardware_guard: HardwareGuardCfg,
     pub memory_bridge: MemoryBridgeCfg,
-    pub telemetry_digest: super::telemetry_cfg::TelemetryDigestCfg,
     pub agent_adapters: Vec<AgentAdapterSpec>,
     pub custom_measures: Vec<CustomCommandMeasureSpec>,
     pub custom_project_markers: Vec<CustomProjectMarkerSpec>,
@@ -757,8 +737,6 @@ impl Policy {
         self.autogc.validate()?;
         self.hardware_guard.validate()?;
         self.session_governance.validate()?;
-        self.telemetry_digest.validate()?;
-        self.network_profile.https_probe.validate()?;
         for (name, v) in [
             ("thresholds.m1_healthy_gb", t.m1_healthy_gb),
             ("thresholds.m1_full_gb", t.m1_full_gb),
@@ -1113,97 +1091,6 @@ impl Policy {
         } else {
             None
         }
-    }
-
-    /// Resolve runtime proxy setup workspace (`network_profile.proxy_root\setup` when set, else `network_ssot_path` parent).
-    #[must_use]
-    pub fn resolved_proxy_setup_dir(&self) -> PathBuf {
-        let root_raw = self.network_profile.proxy_root.trim();
-        if !root_raw.is_empty() {
-            return PathBuf::from(expand_env_vars(root_raw)).join("setup");
-        }
-        let ssot = self.network_ssot_path.trim();
-        if !ssot.is_empty() {
-            let p = PathBuf::from(expand_env_vars(ssot));
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    return parent.to_path_buf();
-                }
-            }
-        }
-        PathBuf::from(expand_env_vars(DEFAULT_PROXYPAIR_DIR)).join("setup")
-    }
-
-    /// Resolve runtime proxy setup workspace relative to `main_dir`.
-    #[must_use]
-    pub fn resolved_proxy_setup_dir_in(&self, main_dir: &Path) -> PathBuf {
-        let root_raw = self.network_profile.proxy_root.trim();
-        if !root_raw.is_empty() {
-            let root_p = PathBuf::from(expand_env_vars(root_raw));
-            let abs_root = if root_p.is_absolute() {
-                root_p
-            } else {
-                main_dir.join(root_p)
-            };
-            return abs_root.join("setup");
-        }
-        let ssot = self.network_ssot_path.trim();
-        if !ssot.is_empty() {
-            let p = PathBuf::from(expand_env_vars(ssot));
-            let abs = if p.is_absolute() { p } else { main_dir.join(p) };
-            if let Some(parent) = abs.parent() {
-                if !parent.as_os_str().is_empty() {
-                    return parent.to_path_buf();
-                }
-            }
-        }
-        main_dir.join("config")
-    }
-
-    /// Resolve the canonical `ports.json` SSOT path (`network_ssot_path` or `<main_dir>\config\ports.json`).
-    #[must_use]
-    pub fn resolved_ports_config_path_in(&self, main_dir: &Path) -> PathBuf {
-        let ssot = self.network_ssot_path.trim();
-        if !ssot.is_empty() {
-            let p = PathBuf::from(expand_env_vars(ssot));
-            return if p.is_absolute() || main_dir.as_os_str().is_empty() {
-                p
-            } else {
-                main_dir.join(p)
-            };
-        }
-        if !main_dir.as_os_str().is_empty() {
-            return crate::config::catalog::HomePaths::new(main_dir).ports_config();
-        }
-        self.resolved_proxy_setup_dir()
-            .join(crate::config::catalog::FILE_PORTS_JSON)
-    }
-
-    /// Resolve the canonical `ports.json` SSOT path without an explicit home dir.
-    #[must_use]
-    pub fn resolved_ports_config_path(&self) -> PathBuf {
-        let ssot = self.network_ssot_path.trim();
-        if !ssot.is_empty() {
-            let p = PathBuf::from(expand_env_vars(ssot));
-            if p.is_absolute() {
-                return p;
-            }
-            return crate::discovery::resolve_maint_home(None, None)
-                .main_dir
-                .join(&p);
-        }
-        self.resolved_proxy_setup_dir()
-            .join(crate::config::catalog::FILE_PORTS_JSON)
-    }
-
-    /// Resolve the canonical `dns-doh-config.json` SSOT path under `<main_dir>\config\`.
-    #[must_use]
-    pub fn resolved_doh_config_path_in(&self, main_dir: &Path) -> PathBuf {
-        if !main_dir.as_os_str().is_empty() {
-            return crate::config::catalog::HomePaths::new(main_dir).dns_doh_config();
-        }
-        self.resolved_proxy_setup_dir()
-            .join(crate::config::catalog::REL_ARCHIVE_DNS_DOH_CONFIG)
     }
 
     /// Whether the memory bridge hook is active (`memory_bridge.enabled`).

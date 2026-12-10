@@ -900,6 +900,119 @@ impl NormalizedPortMap {
     }
 }
 
+/// Consolidated network control-plane configuration (`config\network(.local).json`).
+///
+/// Unifies proxy/timezone runtime profile, normalized port map, DNS-over-HTTPS policy,
+/// and admin-managed declarative network stacks behind one strict IL-safe SSOT.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkConfig {
+    pub schema: u32,
+    pub updated: String,
+    pub profile: super::NetworkProfileCfg,
+    pub ports: PortsConfig,
+    pub doh: DnsDohConfig,
+    pub stacks: crate::network_stacks::NetworkStacksDoc,
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            schema: 1,
+            updated: String::new(),
+            profile: super::NetworkProfileCfg::default(),
+            ports: PortsConfig::default(),
+            doh: DnsDohConfig::default(),
+            stacks: crate::network_stacks::NetworkStacksDoc::default(),
+        }
+    }
+}
+
+impl NetworkConfig {
+    /// Load consolidated `network.json` + optional `network.local.json` overlay from `path`.
+    pub fn load(path: &Path) -> Result<Self> {
+        let val = super::load_json_with_local_overlay(path)?;
+        let parsed: Self = serde_json::from_value(val)?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    /// Load consolidated `config\network(.local).json` under `main_dir`, returning neutral defaults when absent.
+    pub fn load_from_main_dir(main_dir: &Path) -> Result<Self> {
+        let hp = super::HomePaths::new(main_dir);
+        let base_p = hp.network();
+        if base_p.is_file() {
+            Self::load(&base_p)
+        } else {
+            let local_p = hp.network_local();
+            if local_p.is_file() {
+                let mut val = serde_json::to_value(Self::default())?;
+                let ov = crate::sync::read_json_no_bom::<serde_json::Value>(&local_p)?;
+                super::merge_json_overlay(&mut val, ov);
+                let parsed: Self = serde_json::from_value(val)?;
+                parsed.validate()?;
+                Ok(parsed)
+            } else {
+                Ok(Self::default())
+            }
+        }
+    }
+
+    /// Validate nested `profile.https_probe` and all declarative admin `stacks`.
+    pub fn validate(&self) -> Result<()> {
+        self.profile.https_probe.validate()?;
+        for stack in &self.stacks.stacks {
+            crate::network_stacks::validate_network_stack_spec(stack, false)?;
+        }
+        Ok(())
+    }
+
+    /// Resolve runtime proxy setup workspace without explicit home directory.
+    #[must_use]
+    pub fn resolved_proxy_setup_dir(&self) -> std::path::PathBuf {
+        let root_raw = self.profile.proxy_root.trim();
+        if !root_raw.is_empty() {
+            return std::path::PathBuf::from(super::expand_env_vars(root_raw)).join("setup");
+        }
+        std::path::PathBuf::from(super::expand_env_vars(super::DEFAULT_PROXYPAIR_DIR)).join("setup")
+    }
+
+    /// Resolve runtime proxy setup workspace relative to `main_dir`.
+    #[must_use]
+    pub fn resolved_proxy_setup_dir_in(&self, main_dir: &Path) -> std::path::PathBuf {
+        let root_raw = self.profile.proxy_root.trim();
+        if !root_raw.is_empty() {
+            let root_p = std::path::PathBuf::from(super::expand_env_vars(root_raw));
+            let abs_root = if root_p.is_absolute() {
+                root_p
+            } else {
+                main_dir.join(root_p)
+            };
+            return abs_root.join("setup");
+        }
+        main_dir.join(super::catalog::DIR_CONFIG)
+    }
+
+    /// Resolve upstream/bridge proxy port pair using `profile.{upstream_role, bridge_role}`.
+    #[must_use]
+    pub fn resolve_proxy_ports(&self) -> (u16, u16) {
+        self.ports
+            .resolve_proxy_ports(&self.profile.upstream_role, &self.profile.bridge_role)
+    }
+
+    /// Return `true` when explicit managed roles or bands are present.
+    #[must_use]
+    pub fn is_ports_configured(&self) -> bool {
+        !self.ports.roles.is_empty() || !self.ports.bands.is_empty()
+    }
+
+    /// Return `true` when explicit primary DoH server or template is present.
+    #[must_use]
+    pub fn has_doh_configured(&self) -> bool {
+        !self.doh.server.trim().is_empty() || !self.doh.template.trim().is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

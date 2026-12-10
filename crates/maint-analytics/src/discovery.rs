@@ -173,19 +173,17 @@ pub fn probe_capabilities(
     };
 
     let procs_soa = snapshot_processes_soa();
-    let ports_path_opt = policy
+    let net_cfg_opt = maint_core::global_config_plane_pool()
+        .snapshot_for(&res.main_dir)
+        .ok()
+        .map(|s| s.network);
+    let ports_present = net_cfg_opt
         .as_ref()
-        .map(|p| p.resolved_ports_config_path_in(&res.main_dir))
-        .filter(|p| p.is_file())
-        .or_else(|| {
-            let candidate = res.main_dir.join("config").join("ports.json");
-            candidate.is_file().then_some(candidate)
-        });
-    let ports_present = ports_path_opt.as_ref().is_some_and(|p| p.is_file());
-    let bridge_present = policy.as_ref().is_some_and(|pol| {
-        let sdir = pol.resolved_proxy_setup_dir();
+        .is_some_and(|nc| nc.is_ports_configured());
+    let bridge_present = net_cfg_opt.as_ref().is_some_and(|nc| {
+        let sdir = nc.resolved_proxy_setup_dir_in(&res.main_dir);
         let root_d = sdir.parent().unwrap_or(&sdir);
-        pol.network_profile
+        nc.profile
             .supervisor_policy
             .bridge_exe_candidates
             .iter()
@@ -197,17 +195,17 @@ pub fn probe_capabilities(
                 !expanded.trim().is_empty() && Path::new(expanded.trim()).is_file()
             })
     });
-    let proxy_detected = policy.as_ref().is_some_and(|pol| {
-        !pol.network_profile.upstream_process_names.is_empty()
+    let proxy_detected = net_cfg_opt.as_ref().is_some_and(|nc| {
+        !nc.profile.upstream_process_names.is_empty()
             && procs_soa.names_lower.iter().any(|n| {
                 let nl = n.as_str();
-                pol.network_profile
+                nc.profile
                     .upstream_process_names
                     .iter()
                     .any(|u| nl.contains(&u.trim().to_ascii_lowercase()))
             })
     });
-    let proxy_enabled = policy.as_ref().is_some_and(|p| p.network_profile.enabled);
+    let proxy_enabled = net_cfg_opt.as_ref().is_some_and(|nc| nc.profile.enabled);
     let proxy_stack = ProxyCapability {
         configured: proxy_enabled && ports_present,
         ports_json_present: ports_present,
@@ -224,12 +222,12 @@ pub fn probe_capabilities(
             .zip(procs_soa.names.iter().map(|n| n.as_str())),
         &tcp_rows,
     );
-    let ports_cfg_opt = ports_path_opt
-        .as_deref()
-        .filter(|p| p.is_file())
-        .and_then(|p| maint_core::cached_ports_config(p).ok());
+    let ports_cfg_opt = net_cfg_opt
+        .as_ref()
+        .filter(|nc| nc.is_ports_configured())
+        .map(|nc| &nc.ports);
     let port_map = maint_core::NormalizedPortMap::from_ports_and_observed(
-        ports_cfg_opt.as_deref(),
+        ports_cfg_opt,
         &discovered_listeners,
     );
     let port_summary = port_map.summary();
@@ -248,13 +246,13 @@ pub fn probe_capabilities(
     let listener_cnt = discovered_listeners.len();
     let currently_managed = proxy_enabled;
     let disclosure_needed = !currently_managed
-        && policy
+        && net_cfg_opt
             .as_ref()
-            .is_none_or(|p| p.network_profile.managed_by_user.is_none());
-    let active_preset = policy.as_ref().map_or_else(
+            .is_none_or(|nc| nc.profile.managed_by_user.is_none());
+    let active_preset = net_cfg_opt.as_ref().map_or_else(
         || "neutral".to_owned(),
-        |p| {
-            let pr = p.network_profile.preset.trim();
+        |nc| {
+            let pr = nc.profile.preset.trim();
             if pr.is_empty() {
                 "neutral".to_owned()
             } else {

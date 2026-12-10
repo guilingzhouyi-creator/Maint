@@ -219,6 +219,7 @@ pub(super) fn wait_stop_resident_daemons(
     bin_dir: &Path,
     out_dir: &Path,
     policy: &Policy,
+    net_profile: &maint_core::config::NetworkProfileCfg,
     user_task: &str,
     sup_task: Option<&str>,
 ) {
@@ -242,7 +243,7 @@ pub(super) fn wait_stop_resident_daemons(
         if let Some(home_dir) = bin_dir.parent() {
             let drain_iters = (dp.resolved_drain_wait_ms() / poll_ms).max(1) as u32;
             for _ in 0..drain_iters {
-                let snap = maint_win32::discover_resident_daemons(home_dir, policy);
+                let snap = maint_win32::discover_resident_daemons(home_dir, net_profile);
                 if snap.bg_worker_pids.is_empty() {
                     break;
                 }
@@ -253,12 +254,8 @@ pub(super) fn wait_stop_resident_daemons(
 
     // 1. Signal clean in-process shutdown via NamedEvent first and wait before calling Task Scheduler Stop,
     //    because IRegisteredTask::Stop immediately hard-terminates active task processes.
-    let _ = maint_win32::sync::NamedEvent::signal_existing(
-        policy.network_profile.resolved_sys_stop_event(),
-    );
-    let _ = maint_win32::sync::NamedEvent::signal_existing(
-        policy.network_profile.resolved_user_stop_event(),
-    );
+    let _ = maint_win32::sync::NamedEvent::signal_existing(net_profile.resolved_sys_stop_event());
+    let _ = maint_win32::sync::NamedEvent::signal_existing(net_profile.resolved_user_stop_event());
 
     let mut tasks = Vec::new();
     if is_safe_task_name(user_task) {

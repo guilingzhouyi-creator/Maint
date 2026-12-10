@@ -4,8 +4,16 @@ use crate::ops_config::{
     resolve_target_paths_with_out, validate_merged_target, write_config_backup_in_out_dir,
     ConfigTargetKind,
 };
-use maint_core::config::catalog::FILE_DNS_DOH_CONFIG_JSON;
-use maint_core::config::{merge_json_overlay, DnsDohConfig, LoggingPolicy};
+use crate::ops_config_migrate::{
+    config_migrate, detect_retired_policy_keys, LEGACY_SUPERSEDED_CONFIG_FILES,
+};
+use maint_core::config::catalog::{
+    FILE_CATALOG_OVERRIDES_LOCAL_JSON, FILE_DNS_DOH_CONFIG_JSON, FILE_LOGGING_POLICY_JSON,
+    FILE_LOGGING_POLICY_LOCAL_JSON, FILE_NETWORK_JSON, FILE_NETWORK_LOCAL_JSON, FILE_POLICY_JSON,
+    FILE_POLICY_LOCAL_JSON,
+};
+use maint_core::config::{merge_json_overlay, LoggingPolicy};
+use maint_core::config_plane::global_config_plane_pool;
 use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
 use maint_core::{HomePaths, OutPaths, Result};
 use serde::Serialize;
@@ -30,22 +38,13 @@ struct DoctorIssue {
 
 fn canonical_config_filenames() -> BTreeSet<&'static str> {
     BTreeSet::from([
-        "policy.json",
-        "policy.local.json",
-        "logging-policy.json",
-        "logging-policy.local.json",
-        "ports.json",
-        "ports.local.json",
-        "dns-doh-config.json",
-        "dns-doh-config.local.json",
-        "network-stacks.json",
-        "network-stacks.local.json",
-        "agent-catalog.json",
-        "agent-catalog.local.json",
-        "governance-matrix.json",
-        "governance-matrix.local.json",
-        "elevation-registry.json",
-        "elevation-registry.local.json",
+        FILE_POLICY_JSON,
+        FILE_POLICY_LOCAL_JSON,
+        FILE_NETWORK_JSON,
+        FILE_NETWORK_LOCAL_JSON,
+        FILE_LOGGING_POLICY_JSON,
+        FILE_LOGGING_POLICY_LOCAL_JSON,
+        FILE_CATALOG_OVERRIDES_LOCAL_JSON,
         "docs-contract.json",
     ])
 }
@@ -95,6 +94,7 @@ fn scan_config_dir_hygiene(
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
+    let legacy_set: BTreeSet<&str> = LEGACY_SUPERSEDED_CONFIG_FILES.iter().copied().collect();
     for ent in rd.flatten() {
         let p = ent.path();
         if !p.is_file() {
@@ -125,6 +125,9 @@ fn scan_config_dir_hygiene(
             });
             continue;
         }
+        if legacy_set.contains(lower.as_str()) {
+            continue;
+        }
         if !allowed.contains(lower.as_str()) {
             issues.push(DoctorIssue {
                 id: format!("unmanaged-file:{name}"),
@@ -137,6 +140,46 @@ fn scan_config_dir_hygiene(
             });
         }
     }
+}
+
+fn check_and_fix_legacy_layout(
+    main_dir: &Path,
+    out_dir: &Path,
+    mutated: bool,
+    issues: &mut Vec<DoctorIssue>,
+) -> Result<(bool, bool)> {
+    let hp = HomePaths::new(main_dir);
+    let legacy_present: Vec<String> = LEGACY_SUPERSEDED_CONFIG_FILES
+        .iter()
+        .filter(|name| hp.config_dir().join(name).is_file())
+        .map(|s| (*s).to_owned())
+        .collect();
+    let retired_keys = detect_retired_policy_keys(main_dir);
+    if legacy_present.is_empty() && retired_keys.is_empty() {
+        return Ok((false, false));
+    }
+
+    let mut fixed = false;
+    let mut used_uac = false;
+    if mutated {
+        let rep = config_migrate(main_dir, out_dir, false, true)?;
+        fixed = rep.persisted;
+        used_uac = rep.used_uac;
+    }
+
+    issues.push(DoctorIssue {
+        id: "legacy-v13-config-layout".to_owned(),
+        severity: "warn",
+        category: "legacy_config_layout",
+        path: hp.config_dir().display().to_string(),
+        detail: format!(
+            "Legacy v1.3 files {:?} / retired policy keys {:?} should be consolidated into 4 core targets (`policy`, `network`, `logging-policy`, `catalog-overrides.local`); run `maint config migrate --approve`.",
+            legacy_present, retired_keys
+        ),
+        auto_fixable: true,
+        fixed,
+    });
+    Ok((fixed, used_uac))
 }
 
 fn check_and_fix_dead_logging_fields(
@@ -194,12 +237,17 @@ fn check_and_fix_dead_logging_fields(
             }
         }
         issues.push(DoctorIssue {
-            id: format!("dead-logging-fields:{}", path.file_name().and_then(|s| s.to_str()).unwrap_or("logging")),
+            id: format!(
+                "dead-logging-fields:{}",
+                path.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("logging")
+            ),
             severity: "warn",
             category: "dead_shadow_fields",
             path: path.display().to_string(),
             detail: format!(
-                "Deprecated shadow keys {:?} are superseded by OutPaths / Policy.runtime_monitoring.",
+                "Deprecated shadow keys {:?} are superseded by OutPaths / Policy.runtime_monitoring / logging-policy.json.",
                 found
             ),
             auto_fixable: true,
@@ -276,83 +324,57 @@ fn check_and_fix_redundant_overlays(
 }
 
 fn check_network_config_convergence(main_dir: &Path, issues: &mut Vec<DoctorIssue>) {
-    let pol = maint_core::pool::global_policy_pool()
+    let net_cfg = global_config_plane_pool()
         .snapshot_for(main_dir)
-        .map(|s| (*s.policy).clone())
+        .map(|s| (*s.network).clone())
         .unwrap_or_default();
-    let cfg_dir = HomePaths::new(main_dir).config_dir();
-    let ports_p = pol.resolved_ports_config_path_in(main_dir);
-    if !pol.network_ssot_path.trim().is_empty() && !ports_p.starts_with(&cfg_dir) {
+
+    let setup_dir = net_cfg.resolved_proxy_setup_dir_in(main_dir);
+    let legacy_doh = setup_dir
+        .join(maint_core::config::catalog::DIR_ARCHIVE)
+        .join(FILE_DNS_DOH_CONFIG_JSON);
+    if legacy_doh.is_file() {
         issues.push(DoctorIssue {
-            id: "external-ports-ssot".to_owned(),
+            id: "legacy-archive-doh-config".to_owned(),
             severity: "warn",
-            category: "split_network_ssot_path",
-            path: ports_p.display().to_string(),
+            category: "split_doh_ssot",
+            path: legacy_doh.display().to_string(),
             detail: format!(
-                "network_ssot_path resolves outside `{}` ({}); migrate to `config\\ports.json` for unified control-plane management.",
-                cfg_dir.display(),
-                ports_p.display()
+                "Stale legacy `{}` sits in archive directory; consolidated DoH SSOT lives inside `{}`.",
+                legacy_doh.display(),
+                HomePaths::new(main_dir).network().display()
             ),
             auto_fixable: false,
             fixed: false,
         });
     }
 
-    let setup_dir = pol.resolved_proxy_setup_dir_in(main_dir);
-    let legacy_doh = setup_dir
-        .join(maint_core::config::catalog::DIR_ARCHIVE)
-        .join(FILE_DNS_DOH_CONFIG_JSON);
-    let canonical_doh = HomePaths::new(main_dir).dns_doh_config();
-    if legacy_doh.is_file() {
-        let detail = if !canonical_doh.is_file() {
-            format!(
-                "DoH config still sits at legacy path `{}`; canonical SSOT is `{}`.",
-                legacy_doh.display(),
-                canonical_doh.display()
-            )
-        } else {
-            format!(
-                "Duplicate legacy `{}` exists alongside canonical `{}`.",
-                legacy_doh.display(),
-                canonical_doh.display()
-            )
-        };
-        issues.push(DoctorIssue {
-            id: "legacy-archive-doh-config".to_owned(),
-            severity: "warn",
-            category: "split_doh_ssot",
-            path: legacy_doh.display().to_string(),
-            detail,
-            auto_fixable: false,
-            fixed: false,
-        });
-    }
-
-    if canonical_doh.is_file() && pol.network_profile.enabled {
-        if let Ok(dc) = DnsDohConfig::load(&canonical_doh) {
-            let dd = &pol.network_profile.doh_defaults;
-            if !dd.server.trim().is_empty()
-                && !dc.server.trim().is_empty()
-                && !dd.server.trim().eq_ignore_ascii_case(dc.server.trim())
-            {
-                issues.push(DoctorIssue {
-                    id: "doh-defaults-mismatch".to_owned(),
-                    severity: "warn",
-                    category: "split_doh_ssot",
-                    path: canonical_doh.display().to_string(),
-                    detail: format!(
-                        "`dns-doh-config.json` active server `{}` differs from `policy.network_profile.doh_defaults.server` (`{}`).",
-                        dc.server, dd.server
-                    ),
-                    auto_fixable: false,
-                    fixed: false,
-                });
-            }
+    if net_cfg.profile.enabled && net_cfg.has_doh_configured() {
+        let dd = &net_cfg.profile.doh_defaults;
+        if !dd.server.trim().is_empty()
+            && !net_cfg.doh.server.trim().is_empty()
+            && !dd
+                .server
+                .trim()
+                .eq_ignore_ascii_case(net_cfg.doh.server.trim())
+        {
+            issues.push(DoctorIssue {
+                id: "doh-defaults-mismatch".to_owned(),
+                severity: "warn",
+                category: "split_doh_ssot",
+                path: HomePaths::new(main_dir).network().display().to_string(),
+                detail: format!(
+                    "`network.doh.server` (`{}`) differs from `network.profile.doh_defaults.server` (`{}`).",
+                    net_cfg.doh.server, dd.server
+                ),
+                auto_fixable: false,
+                fixed: false,
+            });
         }
     }
 }
 
-/// Audit Maint configuration hygiene across all 9 targets and optional `--fix --approve` auto-remediation.
+/// Audit Maint configuration hygiene across consolidated targets and optional `--fix --approve` auto-remediation.
 pub(crate) fn config_doctor(
     main_dir: &Path,
     out_dir: &Path,
@@ -368,6 +390,9 @@ pub(crate) fn config_doctor(
     };
     let hp = HomePaths::new(main_dir);
     let op = OutPaths::new(out_dir);
+
+    let (migrated_ok, migrate_used_uac) =
+        check_and_fix_legacy_layout(main_dir, out_dir, mutated, &mut issues)?;
 
     scan_config_dir_hygiene(
         &hp.config_dir(),
@@ -449,7 +474,8 @@ pub(crate) fn config_doctor(
         for (target, base_p) in &pending.invalidate_targets {
             invalidate_target_cache(main_dir, *target, base_p);
         }
-        uac || split_used_uac
+        let _ = global_config_plane_pool().force_reload(main_dir);
+        uac || split_used_uac || migrate_used_uac
     } else {
         false
     };
@@ -462,7 +488,7 @@ pub(crate) fn config_doctor(
         "ok": remaining_count == 0,
         "fixRequested": fix,
         "dryRun": !mutated,
-        "persisted": mutated && fixed_count > 0,
+        "persisted": mutated && (fixed_count > 0 || migrated_ok),
         "usedUac": used_uac,
         "issueCount": issues.len(),
         "fixedCount": fixed_count,
@@ -476,6 +502,10 @@ pub(crate) fn config_doctor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use maint_core::config::{
+        default_agent_catalog_doc, CatalogOverridesDoc, DnsDohConfig, GovernanceMatrix,
+        NetworkConfig, PortsConfig,
+    };
     use maint_core::{Policy, TempSandboxDir};
 
     #[test]
@@ -494,6 +524,11 @@ mod tests {
             serde_json::to_vec(&Policy::default()).unwrap_or_default()
         )
         .is_ok());
+        assert!(std::fs::write(
+            cfg.join("network.json"),
+            serde_json::to_vec(&NetworkConfig::default()).unwrap_or_default()
+        )
+        .is_ok());
         assert!(std::fs::write(cfg.join("policy.local.json.bak"), "{}").is_ok());
         assert!(std::fs::write(
             cfg.join("logging-policy.json"),
@@ -503,11 +538,6 @@ mod tests {
         assert!(std::fs::write(
             cfg.join("logging-policy.local.json"),
             r#"{"minLevel":"INFO","distill":{"adjacentDays":3}}"#,
-        )
-        .is_ok());
-        assert!(std::fs::write(
-            cfg.join("dns-doh-config.json"),
-            serde_json::to_vec(&DnsDohConfig::default()).unwrap_or_default()
         )
         .is_ok());
         assert!(std::fs::write(home.join("service.log"), "old log\n").is_ok());
@@ -527,5 +557,131 @@ mod tests {
 
         let clean = config_doctor(&home, &out, false, false).unwrap_or(Value::Null);
         assert_eq!(clean.get("ok").and_then(Value::as_bool), Some(true));
+    }
+
+    #[test]
+    fn migrate_consolidates_legacy_v13_layout_and_preserves_custom_overrides() {
+        let Ok(sb) = TempSandboxDir::create("maint_config_migrate") else {
+            return;
+        };
+        let home = sb.path().join("home");
+        let out = sb.path().join("out");
+        let cfg = home.join("config");
+        assert!(std::fs::create_dir_all(&cfg).is_ok());
+
+        // Realistic v1.3 layout with 11 legacy files + custom host overrides in policy.local/ports.local/elevation-registry.local
+        assert!(std::fs::write(
+            cfg.join("policy.json"),
+            serde_json::to_string_pretty(&Policy::default()).unwrap_or_default()
+        )
+        .is_ok());
+        assert!(std::fs::write(
+            cfg.join("policy.local.json"),
+            serde_json::to_string_pretty(&json!({
+                "dev_drive_root": r"R:\",
+                "network_profile": {
+                    "enabled": true,
+                    "proxy_root": r"C:\Proxypair",
+                    "user_log_rotate_bytes": 1048576
+                },
+                "telemetry_digest": {
+                    "enabled": true,
+                    "default_window": "rolling_14d"
+                }
+            }))
+            .unwrap_or_default()
+        )
+        .is_ok());
+        let mut ports = PortsConfig::default();
+        ports.bands.insert(
+            "aiServices".to_owned(),
+            maint_core::config::BandInfo {
+                range: [11400, 11499],
+                policy: "LoopbackOnly".to_owned(),
+                registered_services: Vec::new(),
+            },
+        );
+        assert!(std::fs::write(
+            cfg.join("ports.local.json"),
+            serde_json::to_string_pretty(&ports).unwrap_or_default()
+        )
+        .is_ok());
+        assert!(std::fs::write(
+            cfg.join("dns-doh-config.json"),
+            serde_json::to_string_pretty(&DnsDohConfig {
+                server: "1.1.1.1".to_owned(),
+                template: "https://cloudflare-dns.com/dns-query".to_owned(),
+                ..Default::default()
+            })
+            .unwrap_or_default()
+        )
+        .is_ok());
+        assert!(std::fs::write(
+            cfg.join("elevation-registry.local.json"),
+            serde_json::to_string_pretty(&json!({
+                "adminScripts": [r"C:\Custom\admin.exe"],
+                "tiers": {
+                    "tier1_scheduled_highest": [{
+                        "task_name": r"\Custom-High",
+                        "trigger": "Logon",
+                        "binary": r"C:\Custom\tool.exe",
+                        "purpose": "custom elevated helper"
+                    }]
+                }
+            }))
+            .unwrap_or_default()
+        )
+        .is_ok());
+        assert!(std::fs::write(
+            cfg.join("agent-catalog.json"),
+            serde_json::to_string_pretty(default_agent_catalog_doc()).unwrap_or_default()
+        )
+        .is_ok());
+        assert!(std::fs::write(
+            cfg.join("governance-matrix.json"),
+            serde_json::to_string_pretty(&GovernanceMatrix::default_baseline()).unwrap_or_default()
+        )
+        .is_ok());
+
+        let dry = config_migrate(&home, &out, true, false);
+        assert!(dry.is_ok(), "dry migrate failed: {:?}", dry.err());
+        assert!(dry
+            .as_ref()
+            .is_ok_and(|r| r.migration_needed && !r.persisted));
+
+        let live = config_migrate(&home, &out, false, true);
+        assert!(live.is_ok(), "live migrate failed: {:?}", live.err());
+        if let Ok(rep) = live {
+            assert!(rep.persisted);
+            assert!(rep.backup_dir.is_some());
+        }
+        assert!(!cfg.join("ports.local.json").exists());
+        assert!(!cfg.join("dns-doh-config.json").exists());
+        assert!(!cfg.join("agent-catalog.json").exists());
+        assert!(!cfg.join("governance-matrix.json").exists());
+        assert!(!cfg.join("elevation-registry.local.json").exists());
+
+        let net = NetworkConfig::load_from_main_dir(&home).unwrap_or_default();
+        assert!(net.profile.enabled);
+        assert_eq!(net.doh.server, "1.1.1.1");
+        assert!(net.ports.bands.contains_key("aiServices"));
+
+        let lp = LoggingPolicy::load_or_default(&home);
+        assert!(lp.telemetry_digest.enabled);
+        assert_eq!(lp.telemetry_digest.default_window, "rolling_14d");
+        assert_eq!(lp.daemon_log_rotate_bytes, 1_048_576);
+
+        let cat = CatalogOverridesDoc::load_from_main_dir(&home).unwrap_or_default();
+        assert!(cat.elevation_registry.is_some());
+        assert!(cat.agent_catalog.is_none());
+        assert!(cat.governance_matrix.is_none());
+
+        let pol_local =
+            read_json_no_bom::<Value>(&cfg.join("policy.local.json")).unwrap_or(Value::Null);
+        assert!(pol_local.get("network_profile").is_none());
+        assert!(pol_local.get("telemetry_digest").is_none());
+
+        let doc_check = config_doctor(&home, &out, false, false).unwrap_or(Value::Null);
+        assert_eq!(doc_check.get("ok").and_then(Value::as_bool), Some(true));
     }
 }

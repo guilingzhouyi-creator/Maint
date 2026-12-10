@@ -712,8 +712,9 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         })?;
 
         let trend_rows = if !opts.dry_run {
-            let max_r = policy.runtime_monitoring.resolved_trend_max_rows();
-            let min_iv = policy.runtime_monitoring.resolved_trend_min_interval_sec();
+            let obs_cfg = maint_core::cached_logging_policy(opts.main_dir);
+            let max_r = obs_cfg.resolved_trend_max_rows();
+            let min_iv = obs_cfg.resolved_trend_min_interval_sec();
             save_maint_runtime_trend_entry(&outp.runtime_trend(), &trend_entry, max_r, min_iv)
                 .map(|r| r.rows)
                 .unwrap_or(0)

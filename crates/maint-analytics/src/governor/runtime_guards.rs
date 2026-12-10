@@ -356,12 +356,17 @@ impl ProtectedProcSet {
         for &p in DEFAULT_WS_TRIM_PROTECTED_NAMES {
             Self::insert_raw(&mut stems, p);
         }
+        let home = maint_core::resolve_maint_home(None, None).main_dir;
+        let net_cfg = maint_core::global_config_plane_pool()
+            .snapshot_for(&home)
+            .map(|s| s.network)
+            .unwrap_or_default();
         for p in policy
             .runtime_monitoring
             .ws_trim_protected_names
             .iter()
-            .chain(policy.network_profile.bridge_process_names.iter())
-            .chain(policy.network_profile.upstream_process_names.iter())
+            .chain(net_cfg.profile.bridge_process_names.iter())
+            .chain(net_cfg.profile.upstream_process_names.iter())
         {
             Self::insert_raw(&mut stems, p);
         }

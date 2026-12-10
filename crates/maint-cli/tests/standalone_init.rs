@@ -54,11 +54,22 @@ fn standalone_home_init_audit_clean_and_env_discovery() {
 
     for rel in [
         r"config\policy.json",
+        r"config\network.json",
         r"config\logging-policy.json",
-        r"config\governance-matrix.json",
-        r"config\elevation-registry.json",
     ] {
         assert!(home.join(rel).is_file(), "missing generated config: {rel}");
+    }
+    for legacy in [
+        r"config\governance-matrix.json",
+        r"config\elevation-registry.json",
+        r"config\agent_catalog.default.json",
+        r"config\ports.json",
+        r"config\network-stacks.json",
+    ] {
+        assert!(
+            !home.join(legacy).exists(),
+            "unexpected legacy config on fresh v1.4 init: {legacy}"
+        );
     }
 
     // 2. Verify `MAINT_HOME` environment variable discovery without explicit `--home`
@@ -241,16 +252,52 @@ fn standalone_home_init_audit_clean_and_env_discovery() {
         );
     }
 
-    // 8. Verify Stage 5 zero-shim native routes (`tasks --dry-run`, `uac-batch --dry-run`, and 22-constraint matrix)
-    let gm_raw = std::fs::read_to_string(home.join(r"config\governance-matrix.json"));
-    assert!(gm_raw.is_ok());
-    if let Ok(raw) = gm_raw {
-        let parsed: Result<Value, _> = serde_json::from_str(&raw);
+    // 8. Verify Stage 5 zero-shim native routes (`tasks --dry-run`, `uac-batch --dry-run`, and 22-constraint matrix via Config Plane)
+    let gm_out = Command::new(exe)
+        .arg("--home")
+        .arg(home)
+        .arg("--out-dir")
+        .arg(out_dir)
+        .args([
+            "config",
+            "get",
+            "--domain",
+            "governance_ssot",
+            "--pointer",
+            "/governanceMatrix/constraints",
+        ])
+        .output();
+    assert!(gm_out.is_ok(), "failed to spawn maint config get");
+    if let Ok(gr) = gm_out {
+        assert!(
+            gr.status.success(),
+            "maint config get governance_ssot failed"
+        );
+        let parsed: Result<Value, _> = serde_json::from_slice(&gr.stdout);
         assert_eq!(
             parsed
                 .ok()
-                .and_then(|v| v.get("constraints").and_then(Value::as_array).map(Vec::len)),
+                .and_then(|v| v.get("value").and_then(Value::as_array).map(Vec::len)),
             Some(22)
+        );
+    }
+
+    let dom_out = Command::new(exe)
+        .arg("--home")
+        .arg(home)
+        .arg("--out-dir")
+        .arg(out_dir)
+        .args(["config", "domains"])
+        .output();
+    assert!(dom_out.is_ok(), "failed to spawn maint config domains");
+    if let Ok(dr) = dom_out {
+        assert!(dr.status.success(), "maint config domains failed");
+        let parsed: Result<Value, _> = serde_json::from_slice(&dr.stdout);
+        assert_eq!(
+            parsed
+                .ok()
+                .and_then(|v| v.get("domains").and_then(Value::as_array).map(Vec::len)),
+            Some(8)
         );
     }
 

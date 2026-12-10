@@ -28,8 +28,7 @@ pub(crate) fn tick_proxy_and_tz(
     if !st.proxy_active {
         return false;
     }
-    let active_rt =
-        discover_active_proxy_runtime(&st.policy.network_profile, st.ports_cfg_opt.as_deref());
+    let active_rt = discover_active_proxy_runtime(&st.network.profile, st.ports_cfg_opt.as_deref());
     let proxy_proc_alive = active_rt.process_name.is_some();
     let alive_now = active_rt.detected;
     if alive_now && st.last_runtime_transport != active_rt.transport {
@@ -82,8 +81,8 @@ pub(crate) fn tick_proxy_and_tz(
             &st.tz_log,
             "INFO",
             &format!("Poked {} because bridge mutex absent", st.sup_task_name),
-            st.policy.network_profile.resolved_user_log_rotate_bytes(),
-            st.policy.network_profile.resolved_user_log_keep_files(),
+            st.observability.resolved_daemon_log_rotate_bytes(),
+            st.observability.resolved_daemon_log_keep_files(),
         );
     }
 
@@ -116,7 +115,7 @@ fn handle_proxy_up_down_transition(
                     enable: true,
                     upstream_port: active_rt.port,
                     wsl_proxy_script: &st.wsl_proxy_script,
-                    no_proxy: st.policy.network_profile.http_client.resolved_no_proxy(),
+                    no_proxy: st.network.profile.http_client.resolved_no_proxy(),
                     log_path: &st.tz_log,
                     cascade_state_path: &st.cascade_state_path,
                 });
@@ -140,8 +139,8 @@ fn handle_proxy_up_down_transition(
                 &st.tz_log,
                 "INFO",
                 &msg,
-                st.policy.network_profile.resolved_user_log_rotate_bytes(),
-                st.policy.network_profile.resolved_user_log_keep_files(),
+                st.observability.resolved_daemon_log_rotate_bytes(),
+                st.observability.resolved_daemon_log_keep_files(),
             );
             if !st.dry_run {
                 emit_user_transition_event(
@@ -167,13 +166,13 @@ fn handle_proxy_up_down_transition(
                         enable: false,
                         upstream_port: st.active_cascade_port.max(st.upstream_port),
                         wsl_proxy_script: &st.wsl_proxy_script,
-                        no_proxy: st.policy.network_profile.http_client.resolved_no_proxy(),
+                        no_proxy: st.network.profile.http_client.resolved_no_proxy(),
                         log_path: &st.tz_log,
                         cascade_state_path: &st.cascade_state_path,
                     });
                 }
                 let _ = restore_cascade_env_and_tz(RestoreEnvTzCtx {
-                    fallback_iana_tz: st.policy.network_profile.fallback_iana_tz.as_deref(),
+                    fallback_iana_tz: st.network.profile.fallback_iana_tz.as_deref(),
                     wsl_distro: st.wsl_distro.as_deref(),
                     sys_tz_sync_event: &st.sys_tz_sync_event,
                     archive_dir: &st.archive_dir,
@@ -210,7 +209,7 @@ fn handle_proxy_up_down_transition(
             teardown_stale_upstream_port(
                 st.active_cascade_port,
                 &st.wsl_proxy_script,
-                st.policy.network_profile.http_client.resolved_no_proxy(),
+                st.network.profile.http_client.resolved_no_proxy(),
                 &st.tz_log,
                 false,
             );
@@ -219,7 +218,7 @@ fn handle_proxy_up_down_transition(
             enable: true,
             upstream_port: active_rt.port,
             wsl_proxy_script: &st.wsl_proxy_script,
-            no_proxy: st.policy.network_profile.http_client.resolved_no_proxy(),
+            no_proxy: st.network.profile.http_client.resolved_no_proxy(),
             log_path: &st.tz_log,
             cascade_state_path: &st.cascade_state_path,
         });
@@ -246,7 +245,7 @@ fn tick_active_tz_cascade(
         if need_reconcile {
             reconcile_toolchain_tz_conflicts(TzConflictReconcileCtx {
                 expected_exit_iana: &active_iana,
-                toolchain_tz_override: st.policy.network_profile.toolchain_tz_override,
+                toolchain_tz_override: st.network.profile.toolchain_tz_override,
                 wsl_distro: st.wsl_distro.as_deref(),
                 sys_tz_sync_event: &st.sys_tz_sync_event,
                 archive_dir: &st.archive_dir,
@@ -272,7 +271,7 @@ fn tick_active_tz_cascade(
         st.last_geo_wall = Utc::now();
     }
 
-    let confirm_iv = st.policy.network_profile.resolved_tz_confirm_interval_sec();
+    let confirm_iv = st.network.profile.resolved_tz_confirm_interval_sec();
     let geo_elapsed = st.last_geo.map_or(u64::MAX, |t| t.elapsed().as_secs());
     let geo_due = net_changed
         || power_resumed
@@ -291,7 +290,7 @@ fn tick_active_tz_cascade(
     let transport = active_rt.transport;
     let host = active_rt.host.clone();
     let geoip_endpoints = st.geoip_endpoints.clone();
-    let timeout_ms = st.policy.network_profile.resolved_geoip_timeout_ms();
+    let timeout_ms = st.network.profile.resolved_geoip_timeout_ms();
     if st
         .geo_in_flight
         .compare_exchange(
@@ -335,9 +334,9 @@ fn handle_exit_geoip_observation(st: &mut DaemonRuntimeState, exit_info: maint_c
             st.last_exit_ip = exit.ip.clone();
             apply_exit_timezone_and_toolchain(ExitTzApplyCtx {
                 exit: &exit,
-                toolchain_tz_override: st.policy.network_profile.toolchain_tz_override,
-                dynamic_locale_from_exit: st.policy.network_profile.dynamic_locale_from_exit,
-                locale_up: &st.policy.network_profile.locale_up,
+                toolchain_tz_override: st.network.profile.toolchain_tz_override,
+                dynamic_locale_from_exit: st.network.profile.dynamic_locale_from_exit,
+                locale_up: &st.network.profile.locale_up,
                 wsl_distro: st.wsl_distro.as_deref(),
                 sys_tz_sync_event: &st.sys_tz_sync_event,
                 archive_dir: &st.archive_dir,
@@ -366,8 +365,8 @@ fn handle_exit_geoip_observation(st: &mut DaemonRuntimeState, exit_info: maint_c
                         "tz_stabilizing ip={} target={target_iana} hits={hits}/{required_hits} remaining_sec={remaining_sec}",
                         exit_info.ip
                     ),
-                    st.policy.network_profile.resolved_user_log_rotate_bytes(),
-                    st.policy.network_profile.resolved_user_log_keep_files(),
+                    st.observability.resolved_daemon_log_rotate_bytes(),
+                    st.observability.resolved_daemon_log_keep_files(),
                 );
             }
         }
@@ -384,8 +383,8 @@ fn handle_exit_geoip_observation(st: &mut DaemonRuntimeState, exit_info: maint_c
                 &st.tz_log,
                 "WARN",
                 &msg,
-                st.policy.network_profile.resolved_user_log_rotate_bytes(),
-                st.policy.network_profile.resolved_user_log_keep_files(),
+                st.observability.resolved_daemon_log_rotate_bytes(),
+                st.observability.resolved_daemon_log_keep_files(),
             );
             if !st.dry_run {
                 emit_user_transition_event(
@@ -413,8 +412,8 @@ fn handle_exit_geoip_observation(st: &mut DaemonRuntimeState, exit_info: maint_c
                         exit_info.iana,
                         query_current_windows_tz()
                     ),
-                    st.policy.network_profile.resolved_user_log_rotate_bytes(),
-                    st.policy.network_profile.resolved_user_log_keep_files(),
+                    st.observability.resolved_daemon_log_rotate_bytes(),
+                    st.observability.resolved_daemon_log_keep_files(),
                 );
                 st.last_exit_ip = exit_info.ip;
             }

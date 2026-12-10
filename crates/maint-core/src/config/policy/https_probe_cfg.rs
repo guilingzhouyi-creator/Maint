@@ -38,7 +38,7 @@ impl Default for HttpsProbeCfg {
 }
 
 impl HttpsProbeCfg {
-    pub(super) fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         let invalid =
             |field| MaintError::InvalidConfig(format!("network_profile.https_probe.{field}"));
         if !(30..=600).contains(&self.interval_secs) {
@@ -144,7 +144,7 @@ pub fn parse_https_probe_target(url: &str) -> Option<(String, u16, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{NetworkProfileCfg, Policy};
+    use crate::config::{NetworkConfig, NetworkProfileCfg};
     use serde_json::json;
     use std::fs;
 
@@ -231,25 +231,25 @@ mod tests {
         let home = tempfile::tempdir()?;
         let config_dir = home.path().join("config");
         fs::create_dir(&config_dir)?;
-        let mut policy = Policy {
-            network_profile: NetworkProfileCfg::preset_proxypair(),
-            ..Policy::default()
+        let mut net = NetworkConfig {
+            profile: NetworkProfileCfg::preset_proxypair(),
+            ..NetworkConfig::default()
         };
-        policy.network_profile.https_probe.proxy = "[::1]:8329".to_owned();
-        fs::write(config_dir.join("policy.json"), serde_json::to_vec(&policy)?)?;
-        let local_path = config_dir.join("policy.local.json");
+        net.profile.https_probe.proxy = "[::1]:8329".to_owned();
+        fs::write(config_dir.join("network.json"), serde_json::to_vec(&net)?)?;
+        let local_path = config_dir.join("network.local.json");
         fs::write(
             &local_path,
             serde_json::to_vec(&json!({
-                "network_profile": { "https_probe": {
+                "profile": { "https_probe": {
                     "enabled": true,
                     "targets": enabled_probe().targets,
                     "interval_secs": 30,
                 } }
             }))?,
         )?;
-        let effective = Policy::load_from_main_dir(home.path())?;
-        if effective.network_profile.preset != "proxypair_doh" {
+        let effective = NetworkConfig::load_from_main_dir(home.path())?;
+        if effective.profile.preset != "proxypair_doh" {
             return Err(MaintError::InvalidConfig(
                 "probe overlay changed the network preset".to_owned(),
             ));
@@ -259,17 +259,17 @@ mod tests {
             interval_secs: 30,
             ..enabled_probe()
         };
-        if effective.network_profile.https_probe != expected {
+        if effective.profile.https_probe != expected {
             return Err(MaintError::InvalidConfig(format!(
                 "unexpected merged probe configuration: {:?}",
-                effective.network_profile.https_probe
+                effective.profile.https_probe
             )));
         }
         fs::write(
             local_path,
-            r#"{"network_profile":{"https_probe":{"enabled":true}}}"#,
+            r#"{"profile":{"https_probe":{"enabled":true}}}"#,
         )?;
-        match Policy::load_from_main_dir(home.path()) {
+        match NetworkConfig::load_from_main_dir(home.path()) {
             Err(MaintError::InvalidConfig(message))
                 if message.contains("network_profile.https_probe.targets") =>
             {

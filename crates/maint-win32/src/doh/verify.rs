@@ -121,6 +121,15 @@ pub fn verify_ports_contract_with_tcp(
     tcp_rows: &[TcpRow],
 ) -> Result<PortsVerifyReport> {
     let cfg = maint_core::cached_ports_config(&super::common::resolve_ports_file_path(setup_dir))?;
+    verify_ports_contract_for_cfg_with_tcp(setup_dir, &cfg, tcp_rows)
+}
+
+/// Config-driven port-band & external client binding verification against an in-memory [`maint_core::PortsConfig`].
+pub fn verify_ports_contract_for_cfg_with_tcp(
+    setup_dir: &Path,
+    cfg: &maint_core::config::PortsConfig,
+    tcp_rows: &[TcpRow],
+) -> Result<PortsVerifyReport> {
     let mut checks = Vec::new();
     let mut push = |name: &str, ok: bool, detail: String| {
         checks.push(PortCheckItem {

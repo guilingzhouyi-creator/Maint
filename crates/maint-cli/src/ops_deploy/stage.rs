@@ -263,6 +263,7 @@ pub(super) fn stage_docs_configs_and_ledger(
     staged_bins: Vec<StagedBinaryArtifact<'_>>,
     op_id: &str,
     prev_deployed_version: Option<&str>,
+    v14_mig: Option<&crate::ops_config_migrate::PreparedV14Migration>,
     deploy_warnings: &mut Vec<String>,
 ) -> anyhow::Result<(StagedPayloads, String)> {
     let stage_bin = stage_dir.join(catalog::REL_BIN_DIR);
@@ -307,19 +308,6 @@ pub(super) fn stage_docs_configs_and_ledger(
     });
 
     if let Some(root) = repo_root {
-        let overlay_has_readme = opts
-            .site_overlay_dir
-            .as_ref()
-            .is_some_and(|d| d.join("README.md").is_file());
-        if !overlay_has_readme && !opts.target_home.join("README.md").is_file() {
-            let readme_stage = stage_dir.join("README.md");
-            let stub_readme = "# Maint Runtime Home\n\nManaged by `bin\\maint.exe`, `bin\\maintd-user.exe`, and `bin\\maintd-sys.exe`.\n\n- Telemetry & schema contract: [docs/agent-telemetry-contract.md](docs/agent-telemetry-contract.md)\n- Configuration: `config\\policy.json` (machine-agnostic) + `config\\policy.local.json` (site overrides)\n";
-            write_atomic_utf8(&readme_stage, stub_readme)?;
-            sync_pairs.push(SyncPair {
-                src: readme_stage.display().to_string(),
-                dst: opts.target_home.join("README.md").display().to_string(),
-            });
-        }
         let doc_src = root.join(r"docs\agent-telemetry-contract.md");
         if doc_src.is_file() {
             let doc_stage = stage_doc.join("agent-telemetry-contract.md");
@@ -328,7 +316,7 @@ pub(super) fn stage_docs_configs_and_ledger(
             let sanitized_doc = rewrite_unresolvable_doc_links_for_doc(
                 &raw_doc,
                 &[&stage_doc, stage_dir, &target_doc_dir, &opts.target_home],
-                &[catalog::FILE_CONTRACT_DOC],
+                &[catalog::FILE_CONTRACT_DOC, "README.md", "AGENTS.md"],
             );
             write_atomic_utf8(&doc_stage, &sanitized_doc)?;
             sync_pairs.push(SyncPair {
@@ -338,6 +326,61 @@ pub(super) fn stage_docs_configs_and_ledger(
                     .join(r"docs\agent-telemetry-contract.md")
                     .display()
                     .to_string(),
+            });
+        }
+        let overlay_has_readme = opts
+            .site_overlay_dir
+            .as_ref()
+            .is_some_and(|d| d.join("README.md").is_file());
+        if !overlay_has_readme {
+            let readme_stage = stage_dir.join("README.md");
+            let src_readme = root.join("README.md");
+            if src_readme.is_file() {
+                let raw_readme = read_utf8_no_bom(&src_readme)?;
+                let sanitized_readme = rewrite_unresolvable_doc_links_for_doc(
+                    &raw_readme,
+                    &[stage_dir, &opts.target_home],
+                    &[
+                        "docs/agent-telemetry-contract.md",
+                        "CHANGELOG.md",
+                        "AGENTS.md",
+                    ],
+                );
+                write_atomic_utf8(&readme_stage, &sanitized_readme)?;
+                sync_pairs.push(SyncPair {
+                    src: readme_stage.display().to_string(),
+                    dst: opts.target_home.join("README.md").display().to_string(),
+                });
+            } else if !opts.target_home.join("README.md").is_file() {
+                let stub_readme = "# Maint Runtime Home\n\n> Last Verified: 2026-12-10\n\nManaged by `bin\\maint.exe`, `bin\\maintd-user.exe`, and `bin\\maintd-sys.exe`.\n\n- Telemetry & schema contract: [docs/agent-telemetry-contract.md](docs/agent-telemetry-contract.md)\n- Configuration: `config\\policy.json` (machine-agnostic) + `config\\policy.local.json` (site overrides)\n";
+                write_atomic_utf8(&readme_stage, stub_readme)?;
+                sync_pairs.push(SyncPair {
+                    src: readme_stage.display().to_string(),
+                    dst: opts.target_home.join("README.md").display().to_string(),
+                });
+            }
+        }
+        let overlay_has_agents = opts
+            .site_overlay_dir
+            .as_ref()
+            .is_some_and(|d| d.join("AGENTS.md").is_file());
+        let src_agents = root.join("AGENTS.md");
+        if !overlay_has_agents && src_agents.is_file() {
+            let agents_stage = stage_dir.join("AGENTS.md");
+            let raw_agents = read_utf8_no_bom(&src_agents)?;
+            let sanitized_agents = rewrite_unresolvable_doc_links_for_doc(
+                &raw_agents,
+                &[stage_dir, &opts.target_home],
+                &[
+                    "docs/agent-telemetry-contract.md",
+                    "CHANGELOG.md",
+                    "README.md",
+                ],
+            );
+            write_atomic_utf8(&agents_stage, &sanitized_agents)?;
+            sync_pairs.push(SyncPair {
+                src: agents_stage.display().to_string(),
+                dst: opts.target_home.join("AGENTS.md").display().to_string(),
             });
         }
     }
@@ -442,11 +485,14 @@ pub(super) fn stage_docs_configs_and_ledger(
         }
     }
 
+    let mut remove_files = Vec::new();
     stage_configs_and_overlays(
         opts,
         stage_dir,
         &stage_cfg,
+        v14_mig,
         &mut sync_pairs,
+        &mut remove_files,
         deploy_warnings,
     )?;
 
@@ -454,7 +500,6 @@ pub(super) fn stage_docs_configs_and_ledger(
     if opts.target_home.join("tests").is_dir() {
         remove_dirs.push("tests".to_owned());
     }
-    let mut remove_files = Vec::new();
     if let Ok(rd) = fs::read_dir(opts.target_home.join(catalog::REL_BIN_DIR)) {
         for ent in rd.flatten() {
             let name = ent.file_name().to_string_lossy().into_owned();
@@ -482,7 +527,9 @@ fn stage_configs_and_overlays(
     opts: &DeployOpts,
     stage_dir: &Path,
     stage_cfg: &Path,
+    v14_mig: Option<&crate::ops_config_migrate::PreparedV14Migration>,
     sync_pairs: &mut Vec<SyncPair>,
+    remove_files: &mut Vec<String>,
     deploy_warnings: &mut Vec<String>,
 ) -> anyhow::Result<()> {
     let mut cap = probe_capabilities(Some(stage_dir), opts.out_dir_override.as_deref());
@@ -520,6 +567,31 @@ fn stage_configs_and_overlays(
                     .to_string(),
             });
         }
+    } else if let Some(mig) = v14_mig.filter(|m| m.migration_needed) {
+        fs::create_dir_all(stage_cfg)?;
+        for (dst_abs, body) in &mig.writes {
+            if let Some(name) = dst_abs.file_name() {
+                let staged = stage_cfg.join(name);
+                write_atomic_utf8(&staged, body)?;
+                sync_pairs.push(SyncPair {
+                    src: staged.display().to_string(),
+                    dst: dst_abs.display().to_string(),
+                });
+            }
+        }
+        for rem in &mig.removals {
+            if let Ok(rel) = rem.strip_prefix(&opts.target_home) {
+                remove_files.push(rel.display().to_string());
+            } else if let Some(name) = rem.file_name().and_then(|s| s.to_str()) {
+                remove_files.push(format!("{}\\{name}", catalog::REL_CONFIG_DIR));
+            }
+        }
+        deploy_warnings.push(format!(
+            "Atomic v1.3 -> v1.4 config consolidation staged (writes={}, removals={})",
+            mig.writes.len(),
+            mig.removals.len()
+        ));
+        deploy_warnings.extend(mig.warnings.iter().cloned());
     } else {
         let ssot_plan = build_upgrade_ssot_files(stage_dir, &opts.target_home, &cap)?;
         for (rel_dst, staged_src) in ssot_plan.staged_files {
@@ -552,8 +624,10 @@ fn stage_configs_and_overlays(
 
     if opts.with_statistics || opts.without_statistics {
         let enable_stats = opts.with_statistics && !opts.without_statistics;
-        let target_local = opts.target_home.join(catalog::REL_POLICY_LOCAL_JSON);
-        let stage_local = stage_cfg.join(catalog::FILE_POLICY_LOCAL_JSON);
+        let target_local = opts
+            .target_home
+            .join(catalog::REL_LOGGING_POLICY_LOCAL_JSON);
+        let stage_local = stage_cfg.join(catalog::FILE_LOGGING_POLICY_LOCAL_JSON);
         let mut base_ov = if stage_local.is_file() {
             read_json_no_bom(&stage_local).unwrap_or_else(|_| json!({}))
         } else if target_local.is_file() {
@@ -564,7 +638,7 @@ fn stage_configs_and_overlays(
         maint_core::config::merge_json_overlay(
             &mut base_ov,
             json!({
-                "telemetry_digest": {
+                "telemetryDigest": {
                     "enabled": enable_stats,
                     "scheduled_weekly_digest": enable_stats,
                 }

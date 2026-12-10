@@ -124,10 +124,14 @@ impl<'a> LzxPolicyMatcher<'a> {
             rustup_home,
             nuget_packages,
         );
-        if policy.network_profile.enabled {
-            let ps = maint_core::config::normalize_win_path(&policy.resolved_proxy_setup_dir());
-            if !ps.is_empty() {
-                blocked_prefixes_raw.push(ps);
+        if let Ok(plane) = maint_core::global_config_plane_pool().snapshot_for(home) {
+            if plane.network.profile.enabled {
+                let ps = maint_core::config::normalize_win_path(
+                    &plane.network.resolved_proxy_setup_dir(),
+                );
+                if !ps.is_empty() {
+                    blocked_prefixes_raw.push(ps);
+                }
             }
         }
         let blocked_trie = maint_core::PathPrefixTrie::compile(&blocked_prefixes_raw);

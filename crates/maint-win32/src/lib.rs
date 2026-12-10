@@ -5,8 +5,10 @@ pub mod doh;
 pub mod dxgi_gpu;
 pub mod event_ring;
 pub mod filesystem_ntfs;
+pub mod fs_watch;
 pub mod git_probe;
 pub mod hw_guard;
+pub mod job_supervisor;
 pub mod lock_probe;
 pub mod memory_pdh;
 pub mod network_win;
@@ -34,7 +36,7 @@ pub use companion::{
     probe_companion_health_with_liveness_in, probe_companion_liveness_check, snapshot_watch_tree,
     split_cli_args, validate_json_watch_files, CompanionAction, CompanionEvalInput,
     CompanionEvalState, CompanionLiveProbe, CompanionLivenessLive, CompanionProbeContext,
-    CompanionSpawnEnv, ProcessAliasSyncItem, WatchTreeSnapshot,
+    CompanionSpawnEnv, ProcessAliasSyncItem, WatchTreeSnapshot, Win32ProbeRunner,
 };
 pub use daemon_rt::{
     build_daemon_status_payload, canonical_daemon_bin_name, create_named_event_or_exit,
@@ -43,10 +45,10 @@ pub use daemon_rt::{
 };
 pub use doh::{
     apply_proxy_hardening, apply_proxy_hardening_with, apply_reg_policy_batch, doh_guard_decision,
-    ensure_doh_tick_with, remove_wsl_portproxy_with, resolve_ports_file_path,
-    resolve_wsl_portproxy_listen_port, restore_dns_baseline_with, set_doh_resolver_with,
-    verify_ports_contract, DohApplyOpts, DohGuardReport, DohPaths, DohRestoreOpts,
-    PortsVerifyReport, RegPolicyVal,
+    ensure_doh_tick_for_network, ensure_doh_tick_with, remove_wsl_portproxy_with,
+    resolve_ports_file_path, resolve_wsl_portproxy_listen_port, restore_dns_baseline_with,
+    set_doh_resolver_with, verify_ports_contract, verify_ports_contract_for_cfg_with_tcp,
+    DohApplyOpts, DohGuardReport, DohPaths, DohRestoreOpts, PortsVerifyReport, RegPolicyVal,
 };
 pub use dxgi_gpu::query_video_adapters_fast;
 pub use event_ring::{
@@ -71,11 +73,16 @@ pub use filesystem_ntfs::{
     QuarantineTransferReport, UnbufferedSequentialReader, VolumeSpaceInfo, WalkFileMeta,
     Win32KernelFsPort,
 };
+pub use fs_watch::{NativeDirWatcher, NativeWatchPollResult};
 pub use hw_guard::{
     apply_file_very_low_io_priority, parse_nvme_health_info_log, probe_nvme_smart_ioctl_by_drive,
     query_max_nvme_temp_c_cached, set_process_eco_qos_and_mem_priority, update_win32_scan_hints,
     win32_scan_hints, BackgroundThreadPriorityGuard, NvmeSmartHealthSample, ProcessEcoQosGuard,
     ProcessMemoryPriorityGuard,
+};
+pub use job_supervisor::{
+    exec_companion_command_isolated, CompanionExecOpts, CompanionWorkerPool, JobAccountingSnapshot,
+    JobObjectConfig, Win32JobGuard,
 };
 pub use lock_probe::{query_locking_processes, LockingProcessInfo};
 pub use memory_pdh::{

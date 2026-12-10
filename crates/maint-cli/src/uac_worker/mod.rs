@@ -16,7 +16,7 @@ use git_ops::execute_git_commit;
 use maint_analytics::gc::{
     build_maint_gc_trend_report, write_maint_gc_event, GcLedgerEvent, GcLedgerItem,
 };
-use maint_core::config::{expand_env_vars, Policy};
+use maint_core::config::{expand_env_vars, NetworkConfig, Policy};
 use maint_core::discovery::resolve_maint_home;
 use maint_core::error::{MaintError, Result};
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
@@ -155,14 +155,12 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
         PathBuf::from(&plan.main_dir)
     };
     let policy_path = maint_core::HomePaths::new(&main_dir).policy();
-    let mut policy = if policy_path.is_file() {
-        (*maint_core::global_policy_pool()
-            .snapshot_for(&main_dir)?
-            .policy)
-            .clone()
+    let (mut policy, mut network) = if policy_path.is_file() {
+        let snap = maint_core::config_plane::global_config_plane_pool().snapshot_for(&main_dir)?;
+        ((*snap.policy).clone(), (*snap.network).clone())
     } else if !plan.sync_pairs.is_empty() {
         // Fresh bootstrap deploy where `policy.json` is being materialized by `sync_pairs`.
-        Policy::default()
+        (Policy::default(), NetworkConfig::default())
     } else {
         return Err(MaintError::InvalidConfig(format!(
             "missing policy.json for uac-worker at {}",
@@ -245,21 +243,22 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
     }
 
     if plan.proxy_hardening {
-        match apply_proxy_hardening_with(&policy.network_profile) {
+        match apply_proxy_hardening_with(&network.profile) {
             Ok(msgs) => executed.push(format!("ProxyHardening:{}", msgs.join(","))),
             Err(e) => errors.push(format!("ProxyHardening failed: {e}")),
         }
     }
 
     if plan.restart_daemons {
-        let sup_task_opt = policy
-            .network_profile
+        let sup_task_opt = network
+            .profile
             .enabled
-            .then_some(policy.network_profile.resolved_supervisor_task_name());
+            .then_some(network.profile.resolved_supervisor_task_name());
         wait_stop_resident_daemons(
             &main_dir.join(maint_core::config::catalog::REL_BIN_DIR),
             &out_dir,
             &policy,
+            &network.profile,
             policy.daemon_schedule.resolved_user_daemon_task_name(),
             sup_task_opt,
         );
@@ -270,6 +269,7 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
         &main_dir,
         out_override.as_deref(),
         &mut policy,
+        &mut network,
         &mut out_dir,
         &mut executed,
         &mut errors,
@@ -287,7 +287,14 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
         );
     }
 
-    apply_tasks_and_restart(&plan, &main_dir, &policy, &mut executed, &mut errors);
+    apply_tasks_and_restart(
+        &plan,
+        &main_dir,
+        &policy,
+        &network,
+        &mut executed,
+        &mut errors,
+    );
     if plan.notify_hot_reload {
         match maint_win32::trigger_daemon_reload_and_verify(&main_dir, &out_dir) {
             Ok(rep) => {
@@ -430,11 +437,13 @@ fn rotate_last_good_into_generations(
     archived
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_plan_files_and_reload(
     plan: &UacPlan,
     main_dir: &Path,
     out_override: Option<&Path>,
     policy: &mut Policy,
+    network: &mut NetworkConfig,
     out_dir: &mut PathBuf,
     executed: &mut Vec<String>,
     errors: &mut Vec<String>,
@@ -504,8 +513,11 @@ fn sync_plan_files_and_reload(
         std::time::Duration::from_secs(1),
     );
     if !plan.sync_pairs.is_empty() {
-        if let Ok(reloaded) = maint_core::global_policy_pool().force_reload(main_dir) {
+        if let Ok(reloaded) =
+            maint_core::config_plane::global_config_plane_pool().force_reload(main_dir)
+        {
             *policy = (*reloaded.policy).clone();
+            *network = (*reloaded.network).clone();
             *out_dir = out_override
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| policy.resolved_output_dir());
@@ -517,6 +529,7 @@ fn apply_tasks_and_restart(
     plan: &UacPlan,
     main_dir: &Path,
     policy: &Policy,
+    network: &NetworkConfig,
     executed: &mut Vec<String>,
     errors: &mut Vec<String>,
 ) {
@@ -543,10 +556,10 @@ fn apply_tasks_and_restart(
         }
     }
     if plan.restart_daemons {
-        let sup_task_opt = policy
-            .network_profile
+        let sup_task_opt = network
+            .profile
             .enabled
-            .then_some(policy.network_profile.resolved_supervisor_task_name());
+            .then_some(network.profile.resolved_supervisor_task_name());
         ensure_start_resident_daemons(
             executed,
             policy,
