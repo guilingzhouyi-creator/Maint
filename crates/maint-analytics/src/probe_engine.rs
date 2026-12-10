@@ -1,10 +1,10 @@
 //! Host probe engine implementing `RuleEvaluatorPort`, generic projections, and AutoGC path candidate discovery.
 
-use crate::audit_findings::AuditFinding;
 use crate::autogc::rules::{build_candidate, CandidateSpec};
 use crate::autogc::runner::AutoGcCandidate;
 use crate::autogc::scanners::scan_dormant_tools;
 use crate::clean_catalog::build_host_path_env;
+use crate::shared::AuditFinding;
 use maint_core::config::catalog::{
     ACTION_KIND_COMPACT_NTFS_PATHS, ACTION_KIND_NONE, ACTION_KIND_REMOVE_DIR,
     ACTION_KIND_REMOVE_PATHS_SIDECAR,

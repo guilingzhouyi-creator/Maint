@@ -799,7 +799,8 @@ pub fn write_distilled_gz(digest: &DistilledDigest, out_gz: &Path) -> Result<()>
         let f = File::create(&tmp_path)?;
         let bw = BufWriter::with_capacity(65_536, f);
         let mut gz = GzEncoder::new(bw, Compression::new(6));
-        serde_json::to_writer(&mut gz, digest)?;
+        let raw = serde_json::to_string(digest)?;
+        gz.write_all(raw.as_bytes())?;
         gz.flush()?;
         let bw = gz.finish()?;
         let f = bw

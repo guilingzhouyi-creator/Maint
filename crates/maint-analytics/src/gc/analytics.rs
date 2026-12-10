@@ -487,7 +487,7 @@ pub fn get_maint_gc_analytics(
     )
     .ok()
     .and_then(|v| v.get("volumeBurnEmas").cloned())
-    .and_then(|v| serde_json::from_value(v).ok())
+    .and_then(|v| maint_core::config::parse_json_value(&v).ok())
     .unwrap_or_default();
 
     let mut volume_forecasts: Vec<VolumeRunwayForecast> = Vec::new();

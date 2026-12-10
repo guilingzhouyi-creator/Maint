@@ -80,6 +80,7 @@ pub(crate) fn resolve_toolchain_store_roots_with_env(
     roots
 }
 
+#[cfg(feature = "full-scanners")]
 #[must_use]
 pub(crate) fn discover_rustup_tmp_roots_with_env(
     home: &Path,

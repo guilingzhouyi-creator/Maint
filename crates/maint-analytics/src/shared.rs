@@ -1,17 +1,179 @@
 use chrono::{DateTime, Utc};
 use maint_core::config::{expand_env_vars, or_pos_f64, Policy};
 use maint_core::math::round_n;
-use maint_core::FastHashMap;
-use maint_win32::filesystem_ntfs::filetime_to_datetime_utc;
+use maint_core::{FastHashMap, FastHashSet};
+use maint_win32::filesystem_ntfs::{
+    filetime_to_datetime_utc, get_physical_file_size, walk_kernel_tree_with, DirVisitSink,
+    KernelDirScanOpts, KernelEntryRef,
+};
 use maint_win32::memory_pdh::{MemCacheDelta, OsMemoryQuick, ProcessTableSoA};
 use maint_win32::network_win::{is_loopback_http_reachable, winhttp_request};
 use maint_win32::os_env::run_command_capture_in_cwd_bounded;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub use maint_core::{val_bool, val_f64, val_i64, val_str, val_str_arr};
+
+/// Compact storage/audit finding shared across `probe_engine`, `scan_zones`, and `audit_findings`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditFinding {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub bytes: u64,
+    pub gb: f64,
+    pub mb: f64,
+    pub approval: String,
+    pub elevate: bool,
+    pub cleanable: bool,
+    #[serde(rename = "runningLock")]
+    pub running_lock: bool,
+    pub note: String,
+}
+
+/// Struct-of-Arrays (SoA) hot-column layout for [`AuditFinding`] reducing stride during cleanable/lock aggregations.
+#[derive(Debug, Clone, Default)]
+pub struct AuditFindingTableSoA {
+    pub bytes: Vec<u64>,
+    /// Bit 0 = cleanable, Bit 1 = elevate, Bit 2 = running_lock.
+    pub flags: Vec<u8>,
+}
+
+impl AuditFindingTableSoA {
+    #[must_use]
+    pub fn from_findings(findings: &[AuditFinding]) -> Self {
+        let mut bytes = Vec::with_capacity(findings.len());
+        let mut flags = Vec::with_capacity(findings.len());
+        for f in findings {
+            bytes.push(f.bytes);
+            flags.push(
+                u8::from(f.cleanable)
+                    | (u8::from(f.elevate) << 1)
+                    | (u8::from(f.running_lock) << 2),
+            );
+        }
+        Self { bytes, flags }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    #[must_use]
+    pub fn sum_cleanable_bytes(&self) -> u64 {
+        self.bytes
+            .iter()
+            .zip(self.flags.iter())
+            .filter_map(|(&b, &fl)| ((fl & 1) != 0).then_some(b))
+            .sum()
+    }
+}
+
+/// Discover Docker Desktop and WSL2 `.vhdx` virtual disks plus the largest WSL2 store candidate.
+pub(crate) fn discover_host_vhdx_and_largest_wsl(
+    localapp: &str,
+) -> (Vec<Value>, Option<(PathBuf, f64, f64)>) {
+    let mut seen = FastHashSet::default();
+    let mut out: Vec<(u64, Value)> = Vec::new();
+    let mut best_wsl: Option<(PathBuf, u64, u64)> = None;
+    let mut inspect_file = |kind: &str, p: PathBuf, track_best_wsl: bool| {
+        if !p.is_file() {
+            return;
+        }
+        let key = p.to_string_lossy().to_ascii_lowercase();
+        if !seen.insert(key) {
+            return;
+        }
+        let log_b = p.metadata().map(|m| m.len()).unwrap_or(0);
+        let phy_b = get_physical_file_size(&p).unwrap_or(log_b);
+        if track_best_wsl && best_wsl.as_ref().is_none_or(|b| log_b > b.1) {
+            best_wsl = Some((p.clone(), log_b, phy_b));
+        }
+        let log_gb = round_n(log_b as f64 / 1_073_741_824.0, 2);
+        let phy_gb = round_n(phy_b as f64 / 1_073_741_824.0, 2);
+        out.push((
+            phy_b,
+            json!({
+                "kind": kind,
+                "path": p.display().to_string(),
+                "logicalGb": log_gb,
+                "physicalGb": phy_gb,
+                "isSparse": phy_b < ((log_b as f64 * 0.96) as u64),
+            }),
+        ));
+    };
+
+    let base = Path::new(localapp);
+    for (kind, rel) in [
+        ("docker_desktop_data", r"Docker\wsl\disk\docker_data.vhdx"),
+        ("docker_wsl_data", r"Docker\wsl\data\ext4.vhdx"),
+    ] {
+        inspect_file(kind, base.join(rel), false);
+    }
+    for (kind, sub, depth, track_best) in [
+        ("wsl2", "wsl", 3usize, true),
+        ("wsl_store_pkg", "Packages", 3usize, true),
+    ] {
+        let root = base.join(sub);
+        if root.is_dir() {
+            struct VhdxWalkSink {
+                out: std::sync::Mutex<Vec<PathBuf>>,
+            }
+            impl DirVisitSink for VhdxWalkSink {
+                type Local = Vec<PathBuf>;
+                fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
+                    if entry.name_eq_ascii_icase("ext4.vhdx") {
+                        use std::os::windows::ffi::OsStringExt;
+                        let nm = std::ffi::OsString::from_wide(entry.name_u16);
+                        local.push(entry.parent_dir.join(nm));
+                    }
+                }
+                fn merge(&self, locals: Vec<Self::Local>) {
+                    if let Ok(mut g) = self.out.lock() {
+                        for l in locals {
+                            g.extend(l);
+                        }
+                    }
+                }
+            }
+            let sink = VhdxWalkSink {
+                out: std::sync::Mutex::new(Vec::new()),
+            };
+            walk_kernel_tree_with(
+                &root,
+                KernelDirScanOpts {
+                    max_depth: Some(depth.saturating_sub(1)),
+                    ..Default::default()
+                },
+                1,
+                false,
+                &sink,
+            );
+            if let Ok(files) = sink.out.into_inner() {
+                for p in files {
+                    inspect_file(kind, p, track_best);
+                }
+            }
+        }
+    }
+    out.sort_by_key(|a| std::cmp::Reverse(a.0));
+    let largest_wsl = best_wsl.map(|(p, l, ph)| {
+        (
+            p,
+            round_n(l as f64 / 1_073_741_824.0, 2),
+            round_n(ph as f64 / 1_073_741_824.0, 2),
+        )
+    });
+    (out.into_iter().map(|(_, v)| v).collect(), largest_wsl)
+}
 
 #[cfg(test)]
 static EMPTY_CUSTOM_FAMILIES: BTreeMap<String, String> = BTreeMap::new();
@@ -464,5 +626,41 @@ mod tests {
             classify_process_family_with("ollama.exe", &custom),
             "LocalLLM"
         );
+    }
+
+    #[test]
+    fn audit_finding_soa_sum_matches_row_iteration() {
+        let rows = vec![
+            super::AuditFinding {
+                id: "A1".to_owned(),
+                name: "temp".to_owned(),
+                path: r"C:\Temp".to_owned(),
+                bytes: 1_000_000,
+                gb: 0.0,
+                mb: 1.0,
+                approval: "safe".to_owned(),
+                elevate: false,
+                cleanable: true,
+                running_lock: false,
+                note: String::new(),
+            },
+            super::AuditFinding {
+                id: "A2".to_owned(),
+                name: "locked".to_owned(),
+                path: r"C:\Busy".to_owned(),
+                bytes: 5_000_000,
+                gb: 0.0,
+                mb: 5.0,
+                approval: "locked".to_owned(),
+                elevate: true,
+                cleanable: false,
+                running_lock: true,
+                note: String::new(),
+            },
+        ];
+        let soa = super::AuditFindingTableSoA::from_findings(&rows);
+        assert_eq!(soa.len(), 2);
+        assert!(!soa.is_empty());
+        assert_eq!(soa.sum_cleanable_bytes(), 1_000_000);
     }
 }

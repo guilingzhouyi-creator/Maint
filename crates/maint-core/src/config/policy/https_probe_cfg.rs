@@ -221,7 +221,7 @@ mod tests {
         ] {
             let mut merged = json!(valid);
             crate::config::merge_json_overlay(&mut merged, invalid_fields);
-            let cfg = serde_json::from_value::<HttpsProbeCfg>(merged);
+            let cfg = crate::config::parse_json_value::<HttpsProbeCfg>(&merged);
             assert!(matches!(cfg, Ok(cfg) if cfg.validate().is_err()));
         }
     }
@@ -236,11 +236,14 @@ mod tests {
             ..NetworkConfig::default()
         };
         net.profile.https_probe.proxy = "[::1]:8329".to_owned();
-        fs::write(config_dir.join("network.json"), serde_json::to_vec(&net)?)?;
+        fs::write(
+            config_dir.join("network.json"),
+            serde_json::to_string(&net)?,
+        )?;
         let local_path = config_dir.join("network.local.json");
         fs::write(
             &local_path,
-            serde_json::to_vec(&json!({
+            serde_json::to_string(&json!({
                 "profile": { "https_probe": {
                     "enabled": true,
                     "targets": enabled_probe().targets,

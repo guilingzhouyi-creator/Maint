@@ -1033,8 +1033,8 @@ impl crate::lifecycle::ManagedResourceSpec for ScheduledTaskTemplateSpec {
     }
 
     fn spec_fingerprint(&self) -> u64 {
-        let bytes = serde_json::to_vec(self).unwrap_or_default();
-        crate::sync::sha256_bytes_raw(&bytes)
+        let bytes = serde_json::to_string(self).unwrap_or_default();
+        crate::sync::sha256_bytes_raw(bytes.as_bytes())
             .get(..8)
             .and_then(|s| s.try_into().ok())
             .map_or(0, u64::from_le_bytes)
@@ -1848,8 +1848,8 @@ impl crate::lifecycle::ManagedResourceSpec for CompanionSupervisorSpec {
     }
 
     fn spec_fingerprint(&self) -> u64 {
-        let bytes = serde_json::to_vec(self).unwrap_or_default();
-        crate::sync::sha256_bytes_raw(&bytes)
+        let bytes = serde_json::to_string(self).unwrap_or_default();
+        crate::sync::sha256_bytes_raw(bytes.as_bytes())
             .get(..8)
             .and_then(|s| s.try_into().ok())
             .map_or(0, u64::from_le_bytes)

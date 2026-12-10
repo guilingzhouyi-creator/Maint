@@ -12,15 +12,17 @@ bench = false
 [[test]]
 name = "ssot_drift"
 bench = false
+required-features = ["full-scanners"]
 
 [lints]
 workspace = true
 
 [features]
-default = ["sqlite-sessions", "telemetry-digest", "dedup"]
+default = ["sqlite-sessions", "telemetry-digest", "dedup", "full-scanners"]
 sqlite-sessions = ["maint-core/sqlite", "dep:maint-sessions", "maint-sessions/sqlite-sessions", "dep:rusqlite"]
 telemetry-digest = []
 dedup = ["dep:blake3"]
+full-scanners = []
 
 [dependencies]
 maint-core.workspace = true

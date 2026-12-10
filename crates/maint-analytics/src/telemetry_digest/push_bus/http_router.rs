@@ -3,8 +3,8 @@ use super::sse::serve_sse_stream;
 use super::{CachedOpenBusDigest, PushRuntimeState};
 use crate::telemetry_digest::{
     build_otlp_metrics_json, build_telemetry_asyncapi_3_0_with, build_telemetry_digest_report,
-    build_telemetry_json_schema_2020_12, read_latest_push_seq, render_openmetrics_1_0,
-    wire_standards, DigestWindowQuery, MaintTelemetryDigestV1, QuantitativeCurve,
+    read_latest_push_seq, render_openmetrics_1_0, wire_standards, DigestWindowQuery,
+    MaintTelemetryDigestV1, QuantitativeCurve,
 };
 use maint_core::config::TelemetryDigestCfg;
 use maint_core::store::RollingStore;
@@ -69,7 +69,7 @@ pub fn filter_curves_by_domain(
         .collect()
 }
 
-const OPEN_BUS_DISCOVERY_TEMPLATE: &str = r#"{"ok":true,"schemaVersion":"1.0","protocols":["cloudevents/1.0","openmetrics/1.0","otlp-http-json/1.0","json-schema/2020-12","asyncapi/3.0","mcp/2025-11-25"],"mcpResources":["maint://runtime/daemons","maint://config/capabilities","maint://config/domains","maint://config/catalog","maint://extensions/topology","maint://reports/audit-latest","maint://reports/autogc-latest","maint://reports/memcache","maint://reports/gc-trend","maint://reports/audit-history","maint://reports/logs","maint://logs/health","maint://telemetry/endpoints","maint://telemetry/snapshot","maint://telemetry/series","maint://telemetry/openmetrics","maint://telemetry/otlp-metrics","maint://telemetry/push-stream","maint://telemetry/schema","maint://telemetry/asyncapi"],"cloudEventTypes":["dev.maint.telemetry.connected.v1","dev.maint.telemetry.digest.ready.v1","dev.maint.telemetry.audit.completed.v1","dev.maint.telemetry.gc.completed.v1","dev.maint.telemetry.config.reloaded.v1","dev.maint.telemetry.log.alert.v1"],"enableHint":"maint config patch --target logging_policy --pointer /telemetryDigest/push/sse_enabled --json-value true --approve"}"#;
+const OPEN_BUS_DISCOVERY_STATIC_PREFIX: &str = r#"{"ok":true,"schemaVersion":"1.0","protocols":["cloudevents/1.0","openmetrics/1.0","otlp-http-json/1.0","json-schema/2020-12","asyncapi/3.0","mcp/2025-11-25"],"mcpResources":["maint://runtime/daemons","maint://config/capabilities","maint://config/domains","maint://config/catalog","maint://extensions/topology","maint://reports/audit-latest","maint://reports/autogc-latest","maint://reports/memcache","maint://reports/gc-trend","maint://reports/audit-history","maint://reports/logs","maint://logs/health","maint://telemetry/endpoints","maint://telemetry/snapshot","maint://telemetry/series","maint://telemetry/openmetrics","maint://telemetry/otlp-metrics","maint://telemetry/push-stream","maint://telemetry/schema","maint://telemetry/asyncapi"],"cloudEventTypes":["dev.maint.telemetry.connected.v1","dev.maint.telemetry.digest.ready.v1","dev.maint.telemetry.audit.completed.v1","dev.maint.telemetry.gc.completed.v1","dev.maint.telemetry.config.reloaded.v1","dev.maint.telemetry.log.alert.v1"],"enableHint":"maint config patch --target logging_policy --pointer /telemetryDigest/push/sse_enabled --json-value true --approve","#;
 
 const OPEN_BUS_ROUTES: [(&str, &str); 25] = [
     ("health", "/v1/telemetry/health"),
@@ -114,15 +114,32 @@ const OPEN_BUS_ROUTES: [(&str, &str); 25] = [
     ("networkCompiled", "/v1/network/compiled"),
 ];
 
-/// Build the canonical headless Open Bus discovery payload (`OpenBusDiscoveryV1`) without exposing raw Bearer secrets.
+fn push_json_str(out: &mut String, s: &str) {
+    if let Ok(q) = serde_json::to_string(s) {
+        out.push_str(&q);
+    } else {
+        out.push_str("\"\"");
+    }
+}
+
+fn push_json_opt_str(out: &mut String, opt: Option<&str>) {
+    match opt {
+        Some(s) => push_json_str(out, s),
+        None => out.push_str("null"),
+    }
+}
+
+/// Build the canonical Open Bus discovery JSON directly without allocating intermediate `serde_json::Map`s.
 #[must_use]
-pub fn build_open_bus_discovery_payload(
+pub(super) fn build_open_bus_discovery_json(
     main_dir: &Path,
     out_dir: &Path,
     cfg: &TelemetryDigestCfg,
     live_endpoint: Option<&str>,
     live_pipe: Option<&str>,
-) -> Value {
+) -> String {
+    use std::fmt::Write as _;
+
     let outp = OutPaths::new(out_dir);
     let configured_ep = format!(
         "http://{}:{}",
@@ -132,63 +149,64 @@ pub fn build_open_bus_discovery_payload(
     let seq = read_latest_push_seq(out_dir);
     let token_p = outp.telemetry_push_token_file();
     let base_url = live_endpoint.unwrap_or(&configured_ep);
+    let sse_on = cfg.enabled && cfg.push.enabled && cfg.push.sse_enabled;
+    let pipe_on = cfg.enabled && cfg.push.enabled && cfg.push.named_pipe_enabled;
 
-    let mut routes = serde_json::Map::with_capacity(OPEN_BUS_ROUTES.len());
-    for (key, suffix) in OPEN_BUS_ROUTES {
+    let mut out = String::with_capacity(2800);
+    out.push_str(OPEN_BUS_DISCOVERY_STATIC_PREFIX);
+    out.push_str("\"maintHome\":");
+    push_json_str(&mut out, &main_dir.display().to_string());
+    out.push_str(",\"outDir\":");
+    push_json_str(&mut out, &out_dir.display().to_string());
+    let _ = write!(
+        out,
+        ",\"enabled\":{},\"sseEnabled\":{},\"namedPipeEnabled\":{},\"endpoint\":",
+        cfg.enabled, sse_on, pipe_on
+    );
+    push_json_opt_str(&mut out, live_endpoint);
+    out.push_str(",\"configuredEndpoint\":");
+    push_json_str(&mut out, &configured_ep);
+    out.push_str(",\"pipeName\":");
+    push_json_opt_str(&mut out, live_pipe);
+    out.push_str(",\"configuredPipeName\":");
+    push_json_str(&mut out, cfg.push.resolved_pipe_name());
+    let _ = write!(
+        out,
+        ",\"latestSeq\":{seq},\"auth\":{{\"bearerRequired\":{},\"tokenFile\":",
+        cfg.push.sse_require_bearer
+    );
+    push_json_str(&mut out, &token_p.display().to_string());
+    let _ = write!(
+        out,
+        ",\"tokenFileExists\":{},\"loopbackCorsOnly\":true,\"methods\":[\"GET\",\"POST\",\"DELETE\",\"OPTIONS\"]}},\"routes\":{{",
+        token_p.is_file()
+    );
+    for (idx, &(key, suffix)) in OPEN_BUS_ROUTES.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, key);
+        out.push(':');
         let mut full = String::with_capacity(base_url.len() + suffix.len());
         full.push_str(base_url);
         full.push_str(suffix);
-        routes.insert(key.to_owned(), Value::String(full));
+        push_json_str(&mut out, &full);
     }
+    out.push_str("}}");
+    out
+}
 
-    let mut root: serde_json::Map<String, Value> =
-        serde_json::from_str(OPEN_BUS_DISCOVERY_TEMPLATE).unwrap_or_default();
-    root.insert(
-        "maintHome".to_owned(),
-        Value::String(main_dir.display().to_string()),
-    );
-    root.insert(
-        "outDir".to_owned(),
-        Value::String(out_dir.display().to_string()),
-    );
-    root.insert("enabled".to_owned(), Value::Bool(cfg.enabled));
-    root.insert(
-        "sseEnabled".to_owned(),
-        Value::Bool(cfg.enabled && cfg.push.enabled && cfg.push.sse_enabled),
-    );
-    root.insert(
-        "namedPipeEnabled".to_owned(),
-        Value::Bool(cfg.enabled && cfg.push.enabled && cfg.push.named_pipe_enabled),
-    );
-    root.insert(
-        "endpoint".to_owned(),
-        live_endpoint.map_or(Value::Null, |s| Value::String(s.to_owned())),
-    );
-    root.insert(
-        "configuredEndpoint".to_owned(),
-        Value::String(configured_ep),
-    );
-    root.insert(
-        "pipeName".to_owned(),
-        live_pipe.map_or(Value::Null, |s| Value::String(s.to_owned())),
-    );
-    root.insert(
-        "configuredPipeName".to_owned(),
-        Value::String(cfg.push.resolved_pipe_name().to_owned()),
-    );
-    root.insert("latestSeq".to_owned(), Value::from(seq));
-    root.insert(
-        "auth".to_owned(),
-        json!({
-            "bearerRequired": cfg.push.sse_require_bearer,
-            "tokenFile": token_p.display().to_string(),
-            "tokenFileExists": token_p.is_file(),
-            "loopbackCorsOnly": true,
-            "methods": ["GET", "POST", "DELETE", "OPTIONS"]
-        }),
-    );
-    root.insert("routes".to_owned(), Value::Object(routes));
-    Value::Object(root)
+/// Build the canonical headless Open Bus discovery payload (`OpenBusDiscoveryV1`) without exposing raw Bearer secrets.
+#[must_use]
+pub fn build_open_bus_discovery_payload(
+    main_dir: &Path,
+    out_dir: &Path,
+    cfg: &TelemetryDigestCfg,
+    live_endpoint: Option<&str>,
+    live_pipe: Option<&str>,
+) -> Value {
+    let raw = build_open_bus_discovery_json(main_dir, out_dir, cfg, live_endpoint, live_pipe);
+    serde_json::from_str(&raw).unwrap_or(Value::Null)
 }
 
 #[must_use]
@@ -333,49 +351,38 @@ fn get_or_build_cached_digest(
     Ok(arc)
 }
 
-fn build_open_bus_openapi_3_1(base_ep: &str) -> Value {
-    let mut paths = serde_json::Map::with_capacity(OPEN_BUS_ROUTES.len());
+fn build_open_bus_openapi_3_1_json(base_ep: &str) -> String {
+    use std::fmt::Write as _;
+
+    let server_url = serde_json::to_string(base_ep).unwrap_or_else(|_| "\"\"".to_owned());
+    let mut out = String::with_capacity(3072);
+    let _ = write!(
+        out,
+        r#"{{"openapi":"3.1.0","info":{{"title":"Maint Open Telemetry Bus","version":"{}","description":"Headless loopback HTTP/1.1 + SSE + Streamable MCP observability and streaming API."}},"servers":[{{"url":{server_url}}}],"paths":{{"#,
+        env!("CARGO_PKG_VERSION")
+    );
+    let mut first = true;
     for &(name, raw_tmpl) in &OPEN_BUS_ROUTES {
         let p = raw_tmpl.split('{').next().unwrap_or(raw_tmpl);
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        let path_json = serde_json::to_string(p).unwrap_or_else(|_| "\"\"".to_owned());
         if p == "/mcp" {
-            paths.insert(
-                p.to_owned(),
-                json!({
-                    "post": {
-                        "operationId": "mcpPost",
-                        "summary": "MCP 2025-11-25 Streamable HTTP JSON-RPC endpoint (T0 read-only)",
-                        "responses": { "200": { "description": "JSON-RPC response or SSE stream" } }
-                    },
-                    "delete": {
-                        "operationId": "mcpSessionDelete",
-                        "summary": "Terminate active Mcp-Session-Id",
-                        "responses": { "204": { "description": "Session terminated" } }
-                    }
-                }),
+            let _ = write!(
+                out,
+                r#"{path_json}:{{"post":{{"operationId":"mcpPost","summary":"MCP 2025-11-25 Streamable HTTP JSON-RPC endpoint (T0 read-only)","responses":{{"200":{{"description":"JSON-RPC response or SSE stream"}}}}}},"delete":{{"operationId":"mcpSessionDelete","summary":"Terminate active Mcp-Session-Id","responses":{{"204":{{"description":"Session terminated"}}}}}}}}"#
             );
         } else {
-            paths.insert(
-                p.to_owned(),
-                json!({
-                    "get": {
-                        "operationId": name,
-                        "summary": format!("Open Bus GET `{name}` endpoint"),
-                        "responses": { "200": { "description": "OK" } }
-                    }
-                }),
+            let _ = write!(
+                out,
+                r#"{path_json}:{{"get":{{"operationId":"{name}","summary":"Open Bus GET `{name}` endpoint","responses":{{"200":{{"description":"OK"}}}}}}}}"#
             );
         }
     }
-    json!({
-        "openapi": "3.1.0",
-        "info": {
-            "title": "Maint Open Telemetry Bus",
-            "version": env!("CARGO_PKG_VERSION"),
-            "description": "Headless loopback HTTP/1.1 + SSE + Streamable MCP observability and streaming API."
-        },
-        "servers": [{ "url": base_ep }],
-        "paths": Value::Object(paths)
-    })
+    out.push_str("}}");
+    out
 }
 
 fn write_chunked_ndjson_head(stream: &mut TcpStream, cors_origin: Option<&str>) -> bool {
@@ -418,11 +425,11 @@ fn write_ndjson_frame_chunk<T: serde::Serialize>(
         op_id,
         payload,
     };
-    let Ok(mut line) = serde_json::to_vec(&frame) else {
+    let Ok(mut line) = serde_json::to_string(&frame) else {
         return false;
     };
-    line.push(b'\n');
-    write_http_chunk(stream, &line)
+    line.push('\n');
+    write_http_chunk(stream, line.as_bytes())
 }
 
 pub(super) fn handle_http_conn(
@@ -697,14 +704,20 @@ pub(super) fn handle_http_conn(
         "/v1/telemetry/discovery" => {
             let ep = shared.live_endpoint.read().ok().and_then(|g| g.clone());
             let pipe = shared.live_pipe.read().ok().and_then(|g| g.clone());
-            let payload = build_open_bus_discovery_payload(
+            let body = build_open_bus_discovery_json(
                 &shared.main_dir,
                 &shared.out_dir,
                 &cfg_snap,
                 ep.as_deref(),
                 pipe.as_deref(),
             );
-            write_json_response(&mut stream, "200 OK", &payload, cors_origin);
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                body.as_bytes(),
+                cors_origin,
+            );
         }
         "/metrics" => {
             if !cfg_snap.openmetrics_enabled {
@@ -780,8 +793,14 @@ pub(super) fn handle_http_conn(
                 cfg_snap.push.resolved_bind_addr(),
                 cfg_snap.push.sse_port
             );
-            let spec = build_open_bus_openapi_3_1(ep.as_deref().unwrap_or(&fallback_ep));
-            write_json_response(&mut stream, "200 OK", &spec, cors_origin);
+            let spec = build_open_bus_openapi_3_1_json(ep.as_deref().unwrap_or(&fallback_ep));
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                spec.as_bytes(),
+                cors_origin,
+            );
         }
         "/v1/telemetry/schema" => {
             if !cfg_snap.schema_discovery_enabled {
@@ -794,13 +813,11 @@ pub(super) fn handle_http_conn(
                 );
                 return;
             }
-            let body =
-                serde_json::to_vec(&build_telemetry_json_schema_2020_12()).unwrap_or_default();
             write_http_response(
                 &mut stream,
                 "200 OK",
                 "application/schema+json; charset=utf-8",
-                &body,
+                super::super::wire_standards::TELEMETRY_JSON_SCHEMA_2020_12_STR.as_bytes(),
                 cors_origin,
             );
         }
@@ -1382,12 +1399,12 @@ fn write_json_response<T: serde::Serialize>(
     payload: &T,
     cors_origin: Option<&str>,
 ) {
-    let body = serde_json::to_vec(payload).unwrap_or_default();
+    let body = serde_json::to_string(payload).unwrap_or_default();
     write_http_response(
         stream,
         status,
         "application/json; charset=utf-8",
-        &body,
+        body.as_bytes(),
         cors_origin,
     );
 }

@@ -239,10 +239,10 @@ pub(crate) fn validate_merged_target(
 ) -> Result<()> {
     match target {
         ConfigTargetKind::Policy => {
-            let next: Policy = serde_json::from_value(merged.clone())?;
+            let next: Policy = maint_core::config::parse_json_value(merged)?;
             next.validate()?;
             next.require_mutation_safelist()?;
-            if let Ok(prev) = serde_json::from_value::<Policy>(prev_effective.clone()) {
+            if let Ok(prev) = maint_core::config::parse_json_value::<Policy>(prev_effective) {
                 let next_lower: BTreeSet<String> = next
                     .protected_prefixes
                     .iter()
@@ -272,7 +272,7 @@ pub(crate) fn validate_merged_target(
             }
         }
         ConfigTargetKind::Network => {
-            let next: NetworkConfig = serde_json::from_value(merged.clone())?;
+            let next: NetworkConfig = maint_core::config::parse_json_value(merged)?;
             next.validate()?;
             let mut seen_ports = BTreeSet::new();
             for (name, role) in &next.ports.roles {
@@ -312,11 +312,11 @@ pub(crate) fn validate_merged_target(
             }
         }
         ConfigTargetKind::LoggingPolicy => {
-            let next: LoggingPolicy = serde_json::from_value(merged.clone())?;
+            let next: LoggingPolicy = maint_core::config::parse_json_value(merged)?;
             next.validate()?;
         }
         ConfigTargetKind::CatalogOverrides => {
-            let next: CatalogOverridesDoc = serde_json::from_value(merged.clone())?;
+            let next: CatalogOverridesDoc = maint_core::config::parse_json_value(merged)?;
             let eff_cat = next.apply_to_agent_catalog();
             for ad in &eff_cat.adapters {
                 if ad.id.trim().is_empty() {
@@ -346,7 +346,7 @@ pub(crate) fn validate_merged_target(
             let _ = next.apply_to_elevation_registry(net_enabled, main_dir);
         }
         ConfigTargetKind::ThirdPartyExtensions => {
-            let next: ThirdPartyExtensionsDoc = serde_json::from_value(merged.clone())?;
+            let next: ThirdPartyExtensionsDoc = maint_core::config::parse_json_value(merged)?;
             validate_third_party_doc(&next)?;
         }
     }
@@ -619,7 +619,7 @@ pub fn config_split_local(main_dir: &Path, dry_run: bool, approve: bool) -> Resu
 
     let mut merged = next_base_val.clone();
     merge_json_overlay(&mut merged, next_local_val.clone());
-    let validated_pol: Policy = serde_json::from_value(merged)?;
+    let validated_pol: Policy = maint_core::config::parse_json_value(&merged)?;
     validated_pol.validate()?;
 
     let will_persist = !dry_run && approve;
@@ -699,7 +699,7 @@ pub(crate) fn config_inventory(main_dir: &Path) -> Result<Value> {
     for t in ConfigTargetKind::ALL {
         let (base_p, local_p) = resolve_target_paths_with_out(main_dir, &out_dir, t);
         let eff = load_effective_target_json(main_dir, t, &base_p, &local_p)?;
-        let eff_bytes = serde_json::to_vec(&eff).unwrap_or_default();
+        let eff_bytes = serde_json::to_string(&eff).unwrap_or_default();
         let sections: Vec<String> = eff
             .as_object()
             .map(|m| m.keys().cloned().collect())
@@ -714,7 +714,7 @@ pub(crate) fn config_inventory(main_dir: &Path) -> Result<Value> {
             "userScoped": t == ConfigTargetKind::ThirdPartyExtensions,
             "localOverlayPath": local_p.display().to_string(),
             "localOverlayExists": local_p.is_file(),
-            "sha256": sha256_hex_bytes(&eff_bytes),
+            "sha256": sha256_hex_bytes(eff_bytes.as_bytes()),
             "sectionsCount": sections.len(),
             "topSections": sections,
             "hotReloadable": true,
@@ -1176,9 +1176,9 @@ mod tests {
             output_dir: home.join("out").display().to_string(),
             ..Default::default()
         };
-        std::fs::write(dir.join("policy.json"), serde_json::to_vec(&pol)?)?;
+        std::fs::write(dir.join("policy.json"), serde_json::to_string(&pol)?)?;
         let net = NetworkConfig::default();
-        std::fs::write(dir.join("network.json"), serde_json::to_vec(&net)?)?;
+        std::fs::write(dir.join("network.json"), serde_json::to_string(&net)?)?;
         let pointer = Some("/profile/https_probe");
         let overlay = dir.join("network.local.json");
         let result = config_patch_or_set(ConfigPatchReq {

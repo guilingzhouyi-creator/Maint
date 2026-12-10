@@ -224,7 +224,7 @@ fn check_and_fix_dead_logging_fields(
                 merge_json_overlay(&mut eff, val.clone());
                 eff
             };
-            if let Ok(lp) = serde_json::from_value::<LoggingPolicy>(base) {
+            if let Ok(lp) = maint_core::config::parse_json_value::<LoggingPolicy>(&base) {
                 if lp.validate().is_ok() {
                     let _ = write_config_backup_in_out_dir(out_dir, &path);
                     let pretty = maint_core::to_pretty_json(&val)?;
@@ -521,12 +521,12 @@ mod tests {
 
         assert!(std::fs::write(
             cfg.join("policy.json"),
-            serde_json::to_vec(&Policy::default()).unwrap_or_default()
+            serde_json::to_string(&Policy::default()).unwrap_or_default()
         )
         .is_ok());
         assert!(std::fs::write(
             cfg.join("network.json"),
-            serde_json::to_vec(&NetworkConfig::default()).unwrap_or_default()
+            serde_json::to_string(&NetworkConfig::default()).unwrap_or_default()
         )
         .is_ok());
         assert!(std::fs::write(cfg.join("policy.local.json.bak"), "{}").is_ok());

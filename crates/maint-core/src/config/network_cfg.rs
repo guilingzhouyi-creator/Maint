@@ -149,7 +149,7 @@ pub struct PortsConfig {
 impl PortsConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let val = super::load_json_with_local_overlay(path)?;
-        serde_json::from_value(val).map_err(Into::into)
+        super::parse_json_value(&val)
     }
 
     /// Build a neutral, machine-agnostic managed `ports.json` template from observed listening services `(port, proc_name, exposure)`.
@@ -420,7 +420,7 @@ pub struct DnsDohConfig {
 impl DnsDohConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let val = super::load_json_with_local_overlay(path)?;
-        serde_json::from_value(val).map_err(Into::into)
+        super::parse_json_value(&val)
     }
 }
 
@@ -932,7 +932,7 @@ impl NetworkConfig {
     /// Load consolidated `network.json` + optional `network.local.json` overlay from `path`.
     pub fn load(path: &Path) -> Result<Self> {
         let val = super::load_json_with_local_overlay(path)?;
-        let parsed: Self = serde_json::from_value(val)?;
+        let parsed: Self = super::parse_json_value(&val)?;
         parsed.validate()?;
         Ok(parsed)
     }
@@ -949,7 +949,7 @@ impl NetworkConfig {
                 let mut val = serde_json::to_value(Self::default())?;
                 let ov = crate::sync::read_json_no_bom::<serde_json::Value>(&local_p)?;
                 super::merge_json_overlay(&mut val, ov);
-                let parsed: Self = serde_json::from_value(val)?;
+                let parsed: Self = super::parse_json_value(&val)?;
                 parsed.validate()?;
                 Ok(parsed)
             } else {

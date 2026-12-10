@@ -192,7 +192,7 @@ fn synthesize_catalog_overrides(
             &hp.agent_catalog_local(),
             serde_json::to_value(base_doc).unwrap_or_else(|_| json!({})),
         );
-        if let Ok(eff_doc) = serde_json::from_value::<AgentCatalogDoc>(eff_val) {
+        if let Ok(eff_doc) = maint_core::config::parse_json_value::<AgentCatalogDoc>(&eff_val) {
             let mut cat_ov = AgentCatalogOverrideCfg::default();
             for ad in &eff_doc.adapters {
                 let matches_base = base_doc.adapters.iter().any(|b| {
@@ -242,7 +242,7 @@ fn synthesize_catalog_overrides(
             &hp.governance_matrix_local(),
             serde_json::to_value(&base_mat).unwrap_or_else(|_| json!({})),
         );
-        if let Ok(eff_mat) = serde_json::from_value::<GovernanceMatrix>(eff_val) {
+        if let Ok(eff_mat) = maint_core::config::parse_json_value::<GovernanceMatrix>(&eff_val) {
             let mut changed = Vec::new();
             for c in &eff_mat.constraints {
                 let matches_base = base_mat.constraints.iter().any(|b| {
@@ -272,7 +272,7 @@ fn synthesize_catalog_overrides(
             &hp.elevation_registry_local(),
             serde_json::to_value(&base_reg).unwrap_or_else(|_| json!({})),
         );
-        if let Ok(eff_reg) = serde_json::from_value::<ElevationRegistry>(eff_val) {
+        if let Ok(eff_reg) = maint_core::config::parse_json_value::<ElevationRegistry>(&eff_val) {
             let mut elev_ov = ElevationRegistryOverrideCfg::default();
             elev_ov.tiers.tier0_user =
                 diff_task_entries(&eff_reg.tiers.tier0_user, &base_reg.tiers.tier0_user);
@@ -463,7 +463,7 @@ pub(crate) fn prepare_v14_migration(main_dir: &Path) -> Result<PreparedV14Migrat
     let mut merged_pol = pol_default_val.clone();
     merge_json_overlay(&mut merged_pol, next_pol_base.clone());
     merge_json_overlay(&mut merged_pol, next_pol_local.clone());
-    let validated_pol: Policy = serde_json::from_value(merged_pol)?;
+    let validated_pol: Policy = maint_core::config::parse_json_value(&merged_pol)?;
     validated_pol.validate()?;
 
     if hp.policy().is_file() && next_pol_base != pol_base_raw {
@@ -500,7 +500,7 @@ pub(crate) fn prepare_v14_migration(main_dir: &Path) -> Result<PreparedV14Migrat
         m.remove("user_log_rotate_bytes");
         m.remove("user_log_keep_files");
     }
-    net_eff.profile = serde_json::from_value::<NetworkProfileCfg>(net_prof_val)?;
+    net_eff.profile = maint_core::config::parse_json_value::<NetworkProfileCfg>(&net_prof_val)?;
 
     let legacy_ports_base = resolve_legacy_ports_base_path(main_dir, &pol_eff_raw);
     if legacy_ports_base.is_file() || hp.ports_config_local().is_file() {
@@ -509,7 +509,7 @@ pub(crate) fn prepare_v14_migration(main_dir: &Path) -> Result<PreparedV14Migrat
             &hp.ports_config_local(),
             serde_json::to_value(&net_eff.ports)?,
         );
-        net_eff.ports = serde_json::from_value::<PortsConfig>(p_val)?;
+        net_eff.ports = maint_core::config::parse_json_value::<PortsConfig>(&p_val)?;
     }
 
     if hp.dns_doh_config().is_file() || hp.dns_doh_config_local().is_file() {
@@ -518,7 +518,7 @@ pub(crate) fn prepare_v14_migration(main_dir: &Path) -> Result<PreparedV14Migrat
             &hp.dns_doh_config_local(),
             serde_json::to_value(&net_eff.doh)?,
         );
-        net_eff.doh = serde_json::from_value::<DnsDohConfig>(d_val)?;
+        net_eff.doh = maint_core::config::parse_json_value::<DnsDohConfig>(&d_val)?;
     }
 
     if hp.network_stacks().is_file() || hp.network_stacks_local().is_file() {
@@ -527,14 +527,14 @@ pub(crate) fn prepare_v14_migration(main_dir: &Path) -> Result<PreparedV14Migrat
             &hp.network_stacks_local(),
             serde_json::to_value(&net_eff.stacks)?,
         );
-        net_eff.stacks = serde_json::from_value::<NetworkStacksDoc>(s_val)?;
+        net_eff.stacks = maint_core::config::parse_json_value::<NetworkStacksDoc>(&s_val)?;
     }
     net_eff.validate()?;
 
     let mut net_base = NetworkConfig::default();
     if hp.network().is_file() {
-        net_base =
-            serde_json::from_value(read_json_obj_or_empty(&hp.network())).unwrap_or_default();
+        net_base = maint_core::config::parse_json_value(&read_json_obj_or_empty(&hp.network()))
+            .unwrap_or_default();
     }
     if net_base.updated.trim().is_empty() {
         net_base.updated = now_iso_utc();
@@ -580,7 +580,7 @@ pub(crate) fn prepare_v14_migration(main_dir: &Path) -> Result<PreparedV14Migrat
             m.insert("daemonLogKeepFiles".to_owned(), json!(kf));
         }
         if let Some(td_val) = pol_eff_raw.get("telemetry_digest") {
-            if let Ok(td_cfg) = serde_json::from_value::<TelemetryDigestCfg>(td_val.clone()) {
+            if let Ok(td_cfg) = maint_core::config::parse_json_value::<TelemetryDigestCfg>(td_val) {
                 let mut cur_td = m
                     .get("telemetryDigest")
                     .cloned()
@@ -604,7 +604,7 @@ pub(crate) fn prepare_v14_migration(main_dir: &Path) -> Result<PreparedV14Migrat
             m.insert("trendMinIntervalSec".to_owned(), json!(tmi));
         }
     }
-    let validated_lp: LoggingPolicy = serde_json::from_value(lp_eff_val.clone())?;
+    let validated_lp: LoggingPolicy = maint_core::config::parse_json_value(&lp_eff_val)?;
     validated_lp.validate()?;
 
     let mut next_lp_base = lp_default.clone();

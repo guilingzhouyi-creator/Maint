@@ -40,7 +40,7 @@ mimalloc-alloc = ["dep:mimalloc"]
 maint-core.workspace = true
 maint-win32.workspace = true
 maint-sessions = { workspace = true, features = ["sqlite-sessions"] }
-maint-analytics = { workspace = true, features = ["sqlite-sessions", "dedup"] }
+maint-analytics = { workspace = true, features = ["sqlite-sessions", "dedup", "full-scanners"] }
 anyhow.workspace = true
 chrono.workspace = true
 clap.workspace = true

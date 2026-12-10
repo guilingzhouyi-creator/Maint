@@ -212,14 +212,14 @@ fn decompress_payload_zstd(compressed: &[u8], dict: Option<&[u8]>) -> Result<Vec
 }
 
 fn encode_pack_bytes(manifest: &ColdPackManifest, compressed: &[u8]) -> Result<Vec<u8>> {
-    let man_bytes = serde_json::to_vec(manifest)?;
+    let man_bytes = serde_json::to_string(manifest)?;
     let man_len = u32::try_from(man_bytes.len()).map_err(|_| {
         MaintError::InvalidConfig("cold archive manifest exceeds u32 size limit".to_owned())
     })?;
     let mut blob = Vec::with_capacity(PACK_MAGIC.len() + 4 + man_bytes.len() + compressed.len());
     blob.extend_from_slice(PACK_MAGIC);
     blob.extend_from_slice(&man_len.to_le_bytes());
-    blob.extend_from_slice(&man_bytes);
+    blob.extend_from_slice(man_bytes.as_bytes());
     blob.extend_from_slice(compressed);
     Ok(blob)
 }

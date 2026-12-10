@@ -5,8 +5,8 @@ use maint_core::config::{
 };
 use maint_core::error::Result;
 use maint_core::math::round_n;
+use maint_core::FastHashSet;
 use maint_win32::doh::{verify_ports_contract_for_cfg_with_tcp, PortsVerifyReport};
-use maint_win32::filesystem_ntfs::get_physical_file_size;
 use maint_win32::memory_pdh::ProcessTableSoA;
 use maint_win32::network_win::{
     discover_active_proxy_runtime, probe_proxy_hygiene, query_active_adapters, query_service_state,
@@ -52,111 +52,12 @@ struct NetworkSectionReport {
     active_proxy_runtime: ActiveProxyRuntime,
     toolchain_tz_probe: ToolchainTzProbeReport,
 }
-use maint_core::FastHashSet;
-use maint_win32::filesystem_ntfs::{
-    walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts, KernelEntryRef,
-};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 const WSL_AUDIT_SH: &str = include_str!("../wsl_audit.sh");
 
-pub(crate) fn discover_host_vhdx_and_largest_wsl(
-    localapp: &str,
-) -> (Vec<Value>, Option<(PathBuf, f64, f64)>) {
-    let mut seen = FastHashSet::default();
-    let mut out: Vec<(u64, Value)> = Vec::new();
-    let mut best_wsl: Option<(PathBuf, u64, u64)> = None;
-    let mut inspect_file = |kind: &str, p: PathBuf, track_best_wsl: bool| {
-        if !p.is_file() {
-            return;
-        }
-        let key = p.to_string_lossy().to_ascii_lowercase();
-        if !seen.insert(key) {
-            return;
-        }
-        let log_b = p.metadata().map(|m| m.len()).unwrap_or(0);
-        let phy_b = get_physical_file_size(&p).unwrap_or(log_b);
-        if track_best_wsl && best_wsl.as_ref().is_none_or(|b| log_b > b.1) {
-            best_wsl = Some((p.clone(), log_b, phy_b));
-        }
-        let log_gb = round_n(log_b as f64 / 1_073_741_824.0, 2);
-        let phy_gb = round_n(phy_b as f64 / 1_073_741_824.0, 2);
-        out.push((
-            phy_b,
-            json!({
-                "kind": kind,
-                "path": p.display().to_string(),
-                "logicalGb": log_gb,
-                "physicalGb": phy_gb,
-                "isSparse": phy_b < ((log_b as f64 * 0.96) as u64),
-            }),
-        ));
-    };
-
-    let base = Path::new(localapp);
-    for (kind, rel) in [
-        ("docker_desktop_data", r"Docker\wsl\disk\docker_data.vhdx"),
-        ("docker_wsl_data", r"Docker\wsl\data\ext4.vhdx"),
-    ] {
-        inspect_file(kind, base.join(rel), false);
-    }
-    for (kind, sub, depth, track_best) in [
-        ("wsl2", "wsl", 3usize, true),
-        ("wsl_store_pkg", "Packages", 3usize, true),
-    ] {
-        let root = base.join(sub);
-        if root.is_dir() {
-            struct VhdxWalkSink {
-                out: std::sync::Mutex<Vec<PathBuf>>,
-            }
-            impl DirVisitSink for VhdxWalkSink {
-                type Local = Vec<PathBuf>;
-                fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
-                    use std::os::windows::ffi::OsStringExt;
-                    let nm = std::ffi::OsString::from_wide(entry.name_u16);
-                    if nm.to_string_lossy().eq_ignore_ascii_case("ext4.vhdx") {
-                        local.push(entry.parent_dir.join(nm));
-                    }
-                }
-                fn merge(&self, locals: Vec<Self::Local>) {
-                    if let Ok(mut g) = self.out.lock() {
-                        for l in locals {
-                            g.extend(l);
-                        }
-                    }
-                }
-            }
-            let sink = VhdxWalkSink {
-                out: std::sync::Mutex::new(Vec::new()),
-            };
-            walk_kernel_tree_with(
-                &root,
-                KernelDirScanOpts {
-                    max_depth: Some(depth.saturating_sub(1)),
-                    ..Default::default()
-                },
-                1,
-                false,
-                &sink,
-            );
-            if let Ok(files) = sink.out.into_inner() {
-                for p in files {
-                    inspect_file(kind, p, track_best);
-                }
-            }
-        }
-    }
-    out.sort_by_key(|a| std::cmp::Reverse(a.0));
-    let largest_wsl = best_wsl.map(|(p, l, ph)| {
-        (
-            p,
-            round_n(l as f64 / 1_073_741_824.0, 2),
-            round_n(ph as f64 / 1_073_741_824.0, 2),
-        )
-    });
-    (out.into_iter().map(|(_, v)| v).collect(), largest_wsl)
-}
+pub(crate) use crate::shared::discover_host_vhdx_and_largest_wsl;
 
 #[cfg(test)]
 pub(super) fn discover_host_vhdx_footprints(localapp: &str) -> Vec<Value> {

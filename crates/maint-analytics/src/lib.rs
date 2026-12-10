@@ -1,6 +1,9 @@
+#[cfg(feature = "full-scanners")]
 pub mod audit;
+#[cfg(feature = "full-scanners")]
 pub mod audit_findings;
 pub mod autogc;
+#[cfg(feature = "full-scanners")]
 pub mod clean;
 pub mod clean_catalog;
 pub mod compute_guard;
@@ -26,7 +29,7 @@ pub mod shared;
 pub mod telemetry_digest;
 pub mod wsl_clean;
 
-#[cfg(all(test, feature = "sqlite-sessions"))]
+#[cfg(all(test, feature = "sqlite-sessions", feature = "full-scanners"))]
 mod tests {
     use super::gc::{gc_clean_category_name, gc_drive_key, write_maint_gc_event, GcLedgerEvent};
     use super::memcache::save_maint_runtime_trend_entry;

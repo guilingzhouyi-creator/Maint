@@ -124,6 +124,13 @@ pub fn or_pos_usize(val: usize, default: usize) -> usize {
     }
 }
 
+/// Deserialize a merged `serde_json::Value` through the canonical `StrRead` JSON parser,
+/// avoiding duplicate `ValueDeserializer` monomorphization across large config structs.
+pub fn parse_json_value<T: serde::de::DeserializeOwned>(val: &Value) -> Result<T> {
+    let raw = serde_json::to_string(val)?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
 /// Expand `%VAR%` environment placeholders using case-insensitive lookup matching Windows `[Environment]::ExpandEnvironmentVariables`.
 #[must_use]
 pub fn expand_env_vars(raw: &str) -> String {

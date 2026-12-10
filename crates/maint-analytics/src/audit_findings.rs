@@ -17,27 +17,12 @@ use maint_win32::filesystem_ntfs::{
 };
 use maint_win32::memory_pdh::ProcessTableSoA;
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AuditFinding {
-    pub id: String,
-    pub name: String,
-    pub path: String,
-    pub bytes: u64,
-    pub gb: f64,
-    pub mb: f64,
-    pub approval: String,
-    pub elevate: bool,
-    pub cleanable: bool,
-    #[serde(rename = "runningLock")]
-    pub running_lock: bool,
-    pub note: String,
-}
+pub use crate::shared::AuditFinding;
 
 #[derive(Debug, Clone)]
 pub struct FindingsSummary {

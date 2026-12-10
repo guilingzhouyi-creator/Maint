@@ -1,5 +1,5 @@
-use crate::audit_findings::AuditFinding;
 use crate::autogc::AutoGcCandidate;
+use crate::shared::AuditFinding;
 use chrono::{DateTime, Utc};
 use maint_core::capabilities::CapabilityRegistry;
 use maint_core::config::ScanZoneCfg;

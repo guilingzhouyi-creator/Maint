@@ -338,7 +338,7 @@ impl LoggingPolicy {
     /// Load and validate logging policy from `path` (merging optional `*.local.json` sibling overlay).
     pub fn load_from_path(path: &Path) -> Result<Self> {
         let merged = super::load_json_with_local_overlay(path)?;
-        let parsed: Self = serde_json::from_value(merged)?;
+        let parsed: Self = super::parse_json_value(&merged)?;
         parsed.validate()?;
         Ok(parsed)
     }
@@ -362,7 +362,7 @@ impl LoggingPolicy {
                 crate::sync::read_json_no_bom::<serde_json::Value>(&local_p),
             ) {
                 super::merge_json_overlay(&mut base, ov);
-                if let Ok(parsed) = serde_json::from_value::<Self>(base) {
+                if let Ok(parsed) = super::parse_json_value::<Self>(&base) {
                     if parsed.validate().is_ok() {
                         return parsed;
                     }

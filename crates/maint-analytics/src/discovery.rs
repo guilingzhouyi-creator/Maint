@@ -921,7 +921,7 @@ pub fn apply_discovered_extensions_to_local_overlay(
     {
         let mut cg: ContextGovCfg = root_obj
             .get("context_governance")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .and_then(|v| maint_core::config::parse_json_value(v).ok())
             .unwrap_or_else(|| current_pol.context_governance.clone());
         let mut cg_changed = false;
         if cg.enabled.is_none() {
@@ -968,7 +968,7 @@ pub fn apply_discovered_extensions_to_local_overlay(
     if rep.memory_bridge_script.is_some() || rep.dev_memory_projects_dir.is_some() {
         let mut mb: MemoryBridgeCfg = root_obj
             .get("memory_bridge")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .and_then(|v| maint_core::config::parse_json_value(v).ok())
             .unwrap_or_else(|| current_pol.memory_bridge.clone());
         let mut mb_changed = false;
         if let Some(ref script) = rep.memory_bridge_script {
@@ -996,7 +996,7 @@ pub fn apply_discovered_extensions_to_local_overlay(
     if let Some(ref cdb) = rep.inference_cache_db {
         let mut ig: InferenceGovCfg = root_obj
             .get("inference_governance")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .and_then(|v| maint_core::config::parse_json_value(v).ok())
             .unwrap_or_else(|| current_pol.inference_governance.clone());
         if force || ig.cache_db_path.trim().is_empty() {
             ig.cache_db_path = cdb.clone();
@@ -1008,7 +1008,7 @@ pub fn apply_discovered_extensions_to_local_overlay(
     if !rep.wsl_ignored_daemon_args.is_empty() {
         let mut wg: WslGovCfg = root_obj
             .get("wsl_governor")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .and_then(|v| maint_core::config::parse_json_value(v).ok())
             .unwrap_or_else(|| current_pol.wsl_governor.clone());
         let before_len = wg.ignored_daemon_args_patterns.len();
         let mut seen: BTreeSet<String> = wg

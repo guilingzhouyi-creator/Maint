@@ -192,8 +192,9 @@ impl<W: Write> StreamSink for NdjsonWriterSink<W> {
             op_id: &self.op_id,
             payload: payload_ref,
         };
-        serde_json::to_writer(&mut self.writer, &frame)?;
-        self.writer.write_all(b"\n")?;
+        let mut line = serde_json::to_string(&frame)?;
+        line.push('\n');
+        self.writer.write_all(line.as_bytes())?;
         if matches!(
             kind,
             StreamFrameKind::Meta | StreamFrameKind::Summary | StreamFrameKind::Error

@@ -146,8 +146,8 @@ pub struct PlanFingerprintPayload<'a> {
 }
 
 pub fn compute_plan_fingerprint_sha256(payload: &PlanFingerprintPayload<'_>) -> Result<String> {
-    let raw = serde_json::to_vec(payload)?;
-    Ok(sha256_hex_bytes(&raw))
+    let raw = serde_json::to_string(payload)?;
+    Ok(sha256_hex_bytes(raw.as_bytes()))
 }
 
 fn is_path_within_dir(candidate: &Path, root: &Path) -> bool {

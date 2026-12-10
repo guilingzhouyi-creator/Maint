@@ -422,7 +422,8 @@ where
         };
         let mut buf = Vec::with_capacity(slice.len().saturating_mul(160));
         for item in slice {
-            serde_json::to_writer(&mut buf, item)?;
+            let line = serde_json::to_string(item)?;
+            buf.extend_from_slice(line.as_bytes());
             buf.push(b'\n');
         }
         write_atomic_bytes(&self.path, &buf)?;

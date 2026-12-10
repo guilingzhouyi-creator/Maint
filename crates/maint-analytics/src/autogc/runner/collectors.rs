@@ -682,7 +682,7 @@ fn collect_dedup_candidates(
 }
 
 fn collect_vhdx_candidates(ctx: &AutoGcScanCtx, policy: &Policy, state: &mut CollectedCandidates) {
-    let (vhdx_list, _) = crate::audit::net_sec::discover_host_vhdx_and_largest_wsl(&ctx.localapp);
+    let (vhdx_list, _) = crate::shared::discover_host_vhdx_and_largest_wsl(&ctx.localapp);
     for v in vhdx_list {
         let Some(vp_str) = v.get("path").and_then(Value::as_str) else {
             continue;

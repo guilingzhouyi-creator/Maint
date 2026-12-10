@@ -66,9 +66,10 @@ mod rules_apps;
 mod rules_core;
 mod rules_system;
 
+#[cfg(feature = "full-scanners")]
+pub(crate) use resolvers::discover_rustup_tmp_roots_with_env;
 pub(crate) use resolvers::{
-    discover_rustup_tmp_roots_with_env, resolve_toolchain_store_dirs_with_env,
-    resolve_toolchain_store_roots_with_env,
+    resolve_toolchain_store_dirs_with_env, resolve_toolchain_store_roots_with_env,
 };
 
 /// Unified built-in declarative rule specs (`CleanerML`-inspired SSOT covering OS temp, Dev Drive, and blindspots).
@@ -138,11 +139,11 @@ pub fn collect_blindspot_skip_names(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clean::CLEANUP_RULES;
 
     #[test]
     fn clean_catalog_entries_are_well_formed_and_consistent() {
-        for rule in CLEANUP_RULES {
+        #[cfg(feature = "full-scanners")]
+        for rule in crate::clean::CLEANUP_RULES {
             assert_eq!(rule.action_tier, "T1_USER_AUTO_SAFE");
             assert!(!rule.id.is_empty());
         }

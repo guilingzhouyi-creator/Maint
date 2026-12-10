@@ -955,8 +955,8 @@ pub fn compile_network_snapshot(
     generation: u64,
 ) -> Result<NetworkCompileSnapshot> {
     let compiled = compile_network_stacks(base_profile, doc, upstream_port_override)?;
-    let source_bytes = serde_json::to_vec(doc)?;
-    let source_sha256 = sha256_hex_bytes(&source_bytes);
+    let source_bytes = serde_json::to_string(doc)?;
+    let source_sha256 = sha256_hex_bytes(source_bytes.as_bytes());
     let eff_upstream = upstream_port_override.unwrap_or_else(|| {
         compiled
             .profile

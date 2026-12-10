@@ -723,7 +723,7 @@ impl Policy {
         let p = main_dir.join("config").join("policy.json");
         let parsed: Self = if super::local_overlay_path(&p).is_some_and(|lp| lp.is_file()) {
             let merged = super::load_json_with_local_overlay(&p)?;
-            serde_json::from_value(merged)?
+            super::parse_json_value(&merged)?
         } else {
             crate::sync::read_json_no_bom(&p)?
         };
