@@ -1,5 +1,5 @@
-use super::helpers::trim_char_limit;
 use super::types::LogAnalyticsReport;
+use maint_core::truncate_chars_ellipsis;
 use serde_json::{json, Map, Value};
 
 pub fn format_logs_agent_summary_value(an: &LogAnalyticsReport, op_id: &str) -> Value {
@@ -36,7 +36,10 @@ pub fn format_logs_agent_summary_value(an: &LogAnalyticsReport, op_id: &str) -> 
             if !c.latest_op_id.is_empty() {
                 m.insert("op".to_owned(), json!(c.latest_op_id));
             }
-            m.insert("msg".to_owned(), json!(trim_char_limit(&c.sample_msg, 180)));
+            m.insert(
+                "msg".to_owned(),
+                json!(truncate_chars_ellipsis(&c.sample_msg, 180)),
+            );
             if !c.hint_cmd.is_empty() && c.hint_cmd != an.top_next_cmd {
                 m.insert("next".to_owned(), json!(c.hint_cmd));
             }
@@ -53,7 +56,7 @@ pub fn format_logs_agent_summary_value(an: &LogAnalyticsReport, op_id: &str) -> 
                 "dom": ea.domain,
                 "cnt": ea.count,
                 "ts": ea.last_ts,
-                "msg": trim_char_limit(&ea.sample, 160),
+                "msg": truncate_chars_ellipsis(&ea.sample, 160),
             })
         })
         .collect();
@@ -146,7 +149,7 @@ pub fn format_logs_agent_summary_value(an: &LogAnalyticsReport, op_id: &str) -> 
                         "{hms} [{}|{}]{dur_part}{sup_part} {}",
                         t.level,
                         t.component,
-                        trim_char_limit(&t.message, 150)
+                        truncate_chars_ellipsis(&t.message, 150)
                     )
                 })
                 .collect();

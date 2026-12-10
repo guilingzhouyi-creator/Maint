@@ -70,7 +70,7 @@ pub fn query_ntfs_usn_head(drive: &str) -> Option<UsnJournalHead> {
     head
 }
 
-/// Incremental dirty parent summary returned by [`read_usn_dirty_parents`].
+/// Incremental dirty parent summary returned by `UsnDirtyTracker`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsnDirtySummary {
@@ -305,28 +305,6 @@ fn read_usn_dirty_parents_on_handle(
         unique_parent_frns,
         dirty_paths: dirty_set.into_iter().collect(),
     })
-}
-
-pub fn read_usn_dirty_parents(
-    drive: &str,
-    since_usn: i64,
-    journal_id: u64,
-    max_records: usize,
-) -> Option<UsnDirtySummary> {
-    let h = open_volume_handle(drive)?;
-    let slot = drive
-        .trim()
-        .as_bytes()
-        .first()
-        .map_or(0, |b| b.to_ascii_uppercase());
-    let out = query_ntfs_usn_head_with_handle(h).and_then(|head| {
-        read_usn_dirty_parents_on_handle(h, slot, head, since_usn, journal_id, max_records, None)
-    });
-    // SAFETY: closes valid volume handle.
-    unsafe {
-        let _ = CloseHandle(h);
-    }
-    out
 }
 
 /// Traversal backend selector for volume/directory scanning (`Auto` uses MFT FRN on elevated NTFS volumes,
@@ -737,18 +715,6 @@ fn enum_ntfs_mft_drive_arena(drv_letter: char, opts: MftEnumOptions) -> Option<M
 type MftSnapshotCache = RwLock<FastHashMap<char, (Instant, usize, Arc<MftArenaIndex>)>>;
 static MFT_SNAPSHOT_CACHE: OnceLock<MftSnapshotCache> = OnceLock::new();
 
-#[inline]
-#[allow(dead_code)] // ALLOW_REASON: retained for helper/unit visibility alongside matching_dir_nodes DP path matcher.
-fn path_eq_or_under_ignore_ascii_case(dir_path: &str, prefix_low: &str) -> bool {
-    let db = dir_path.as_bytes();
-    let pb = prefix_low.as_bytes();
-    if db.len() == pb.len() {
-        db.eq_ignore_ascii_case(pb)
-    } else {
-        db.len() > pb.len() && db[pb.len()] == b'\\' && db[..pb.len()].eq_ignore_ascii_case(pb)
-    }
-}
-
 fn parse_drive_and_root_norm(root: &std::path::Path) -> Option<(char, String)> {
     let abs = std::path::absolute(root).ok()?;
     let abs_s = abs.to_string_lossy();
@@ -760,15 +726,6 @@ fn parse_drive_and_root_norm(root: &std::path::Path) -> Option<(char, String)> {
     let drv = (bytes[0] as char).to_ascii_uppercase();
     let norm_low = clean.trim_end_matches('\\').to_ascii_lowercase();
     Some((drv, norm_low))
-}
-
-/// Drop all cached drive-level NTFS `$MFT` snapshots.
-pub fn invalidate_ntfs_mft_cache() {
-    if let Some(lock) = MFT_SNAPSHOT_CACHE.get() {
-        if let Ok(mut guard) = lock.write() {
-            guard.clear();
-        }
-    }
 }
 
 /// Read an already-cached drive-level [`MftArenaIndex`] snapshot for `root`'s volume without issuing new kernel IOCTLs.

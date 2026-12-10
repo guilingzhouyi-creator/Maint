@@ -14,4 +14,4 @@ pub use probes::{
     WorkspaceContextFull, WorkspaceSkillItem, CONTEXT_SCHEMA_VERSION,
 };
 pub use report::{invoke_context_audit, BuiltContextAudit};
-pub use rtk::{audit_rtk_leaks, RtkLeakItem, RtkLeaksAudit};
+pub use rtk::{RtkLeakItem, RtkLeaksAudit};

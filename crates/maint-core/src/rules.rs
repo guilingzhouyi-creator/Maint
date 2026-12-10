@@ -228,26 +228,6 @@ impl Default for AutoGcPathRuleSpec {
     }
 }
 
-/// Merge built-in AutoGC path rules with user-registered rules (`custom` overrides matching `id`).
-#[must_use]
-pub fn merge_autogc_path_rules(
-    base: Vec<AutoGcPathRuleSpec>,
-    custom: &[AutoGcPathRuleSpec],
-) -> Vec<AutoGcPathRuleSpec> {
-    let mut out = base;
-    for r in custom {
-        if !r.enabled || r.id.trim().is_empty() {
-            continue;
-        }
-        if let Some(pos) = out.iter().position(|b| b.id.eq_ignore_ascii_case(&r.id)) {
-            out[pos] = r.clone();
-        } else {
-            out.push(r.clone());
-        }
-    }
-    out
-}
-
 pub fn is_shallow_system_root(path: &Path) -> bool {
     let s = path.to_string_lossy().replace('/', "\\");
     let stripped = s

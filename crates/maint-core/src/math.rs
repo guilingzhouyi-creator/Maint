@@ -149,16 +149,6 @@ pub fn fmt_commas_usd(val: f64) -> String {
     format!("{prefix}{}.{frac_p}", fmt_commas_u64(int_val))
 }
 
-/// Non-inlined unstable `f64::total_cmp` slice sorter eliminating DriftSort stable-sort monomorph bloat (~800 KiB).
-#[inline(never)]
-pub fn sort_f64_by_total(slice: &mut [f64], descending: bool) {
-    if descending {
-        slice.sort_unstable_by(|a, b| b.total_cmp(a));
-    } else {
-        slice.sort_unstable_by(f64::total_cmp);
-    }
-}
-
 /// Non-inlined unstable key-based float sorter for audit/report structs.
 #[inline(never)]
 pub fn sort_by_f64_key<T>(slice: &mut [T], descending: bool, mut key: impl FnMut(&T) -> f64) {

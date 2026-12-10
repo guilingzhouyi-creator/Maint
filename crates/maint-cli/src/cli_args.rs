@@ -396,6 +396,7 @@ pub(crate) enum Cmd {
         /// Disable optional unified telemetry digest & omit `\Maint-WeeklyDigest`
         #[arg(long)]
         without_statistics: bool,
+        #[cfg(feature = "dev-ops")]
         #[arg(long)]
         run_bench: bool,
         #[arg(long)]

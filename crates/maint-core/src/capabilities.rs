@@ -9,14 +9,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(tag = "status", rename_all = "UPPERCASE")]
-pub enum CapabilityStatus {
-    Available,
-    Skipped { reason: String },
-    Degraded { detail: String },
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredVolume {
     pub drive: String,

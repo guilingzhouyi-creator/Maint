@@ -556,27 +556,6 @@ pub fn write_maint_event(ev: MaintEvent<'_>) -> Result<()> {
     write_maint_event_meta(ev, MaintEventMeta::default())
 }
 
-/// Append a redacted line into the isolated third-party companion/task log (`logs\companions\<stem>.log`).
-pub fn write_third_party_component_log(
-    main_dir: &Path,
-    out_dir: &Path,
-    stem: &str,
-    component: &str,
-    level: &str,
-    msg: &str,
-) {
-    maint_core::append_third_party_component_log(
-        main_dir,
-        out_dir,
-        stem,
-        component,
-        level,
-        msg,
-        &Win32LockPort,
-        is_current_process_admin(),
-    );
-}
-
 /// Append a redacted line into `logs\companions\<stem>.log` without central `WARN+` mirroring
 /// (used when the caller already emits a domain-tagged structured `write_maint_event_meta`).
 pub fn write_third_party_component_log_file_only(
@@ -626,11 +605,6 @@ pub fn write_maint_event_meta(ev: MaintEvent<'_>, meta: MaintEventMeta<'_>) -> R
 /// Enable non-blocking bounded async ring log sink for resident daemon processes.
 pub fn enable_daemon_async_logging() {
     maint_core::enable_async_log_sink(std::sync::Arc::new(Win32LockPort));
-}
-
-/// Flush pending async log ring entries cleanly to disk.
-pub fn flush_daemon_async_logging() {
-    maint_core::flush_async_log_sink();
 }
 
 /// Flush and stop the background daemon log writer thread prior to clean shutdown.

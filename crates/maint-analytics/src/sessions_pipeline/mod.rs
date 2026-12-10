@@ -5,7 +5,7 @@ mod quarantine;
 pub mod report;
 mod subagent_gc;
 
-pub use adapters::{default_agent_adapters, MagpieRequestArchiveCands, ReclaimCandidateItem};
+pub use adapters::{MagpieRequestArchiveCands, ReclaimCandidateItem};
 pub use lifecycle::{run_session_lifecycle_tick, SessionLifecycleOpts, SessionLifecycleReport};
 pub(crate) use subagent_gc::run_subagent_gc_for_autogc;
 

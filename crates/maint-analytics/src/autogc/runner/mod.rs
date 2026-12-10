@@ -248,6 +248,7 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
         .unwrap_or_else(|| policy.resolved_output_dir());
     let outp = maint_core::OutPaths::new(&out_dir);
     let log_dir = outp.logs_dir();
+    let log_file = log_dir.join(FILE_AUTOGC_ROTATING_LOG);
     let rep_dir = outp.reports_dir();
     fs::create_dir_all(&log_dir)?;
     fs::create_dir_all(&rep_dir)?;
@@ -275,8 +276,12 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
                 .get("startedUtc")
                 .and_then(Value::as_str)
                 .unwrap_or("?");
-            eprintln!(
-                "[maint autogc] waiting on busy mutex held by pid={pid} mode={h_mode} opId={h_op} started={started}"
+            append_gc_log(
+                &log_file,
+                &format!(
+                    "[{}] [maint autogc] waiting on busy mutex held by pid={pid} mode={h_mode} opId={h_op} started={started}",
+                    Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
+                ),
             );
         }
         NamedMutex::acquire(&mtx, 117_500)?.ok_or_else(|| MaintError::LockTimeout {
@@ -299,7 +304,6 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
     );
     let _active_guard = ActiveLockFileGuard(active_lock_path);
 
-    let log_file = log_dir.join(FILE_AUTOGC_ROTATING_LOG);
     let mut ctx = prepare_scan_context(opts, &policy, &eff_autogc, &out_dir);
     let zone_sw = Instant::now();
     append_gc_log(

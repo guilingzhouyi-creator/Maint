@@ -1,4 +1,24 @@
-use serde_json::Value;
+use serde_json::{json, Value};
+
+#[must_use]
+pub fn rpc_ok(id: Value, result: Value) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+}
+
+#[must_use]
+pub fn rpc_err(id: Value, code: i64, message: &str) -> Value {
+    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
+}
+
+#[must_use]
+pub fn mcp_ro_annotations() -> Value {
+    json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
+    })
+}
 
 #[must_use]
 pub fn val_f64(v: &Value, key: &str) -> Option<f64> {

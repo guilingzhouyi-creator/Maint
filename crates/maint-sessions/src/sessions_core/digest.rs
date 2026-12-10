@@ -7,7 +7,6 @@ use maint_core::error::Result;
 use maint_core::logging::parse_utc_datetime as parse_utc_flex;
 use maint_core::math::percent_decode;
 pub use maint_core::redaction::sha1_hex;
-use maint_core::redaction::sha1_hex8;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -815,16 +814,4 @@ pub fn read_distilled_gz(in_gz: &Path) -> Result<DistilledDigest> {
     let reader = BufReader::with_capacity(65_536, dec);
     let parsed: DistilledDigest = serde_json::from_reader(reader)?;
     Ok(parsed)
-}
-
-#[inline]
-#[must_use]
-pub fn sha1_hex_pub(s: &str) -> String {
-    sha1_hex(s)
-}
-
-#[inline]
-#[must_use]
-pub fn sha1_hex8_pub(s: &str) -> String {
-    sha1_hex8(s)
 }

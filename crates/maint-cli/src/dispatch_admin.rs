@@ -601,6 +601,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             include_elevated_tasks,
             with_statistics,
             without_statistics,
+            #[cfg(feature = "dev-ops")]
             run_bench,
             rollback,
             rollback_gen,
@@ -622,6 +623,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 include_elevated_tasks,
                 with_statistics,
                 without_statistics,
+                #[cfg(feature = "dev-ops")]
                 run_bench,
                 rollback,
                 rollback_gen,

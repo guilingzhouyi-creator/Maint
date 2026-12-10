@@ -603,37 +603,7 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
             .is_some_and(|pid| !procs.contains_pid(pid) && inf_health.is_none());
         let unload_ttl = policy.inference_governance.resolved_max_idle_unload_sec();
         let inf_stalled = inf_health.as_ref().is_some_and(|hv| {
-            // INTEROP_EXTERNAL: external local inference server /health payload accepts snake_case and camelCase keys.
-            let active = hv
-                .get("active_requests")
-                .or_else(|| hv.get("activeRequests"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            // INTEROP_EXTERNAL: external inference server loaded model list.
-            let loaded = hv
-                .get("loaded_models")
-                .or_else(|| hv.get("loadedModels"))
-                .and_then(Value::as_array)
-                .map_or_else(
-                    || {
-                        usize::from(
-                            hv.get("embed_ready")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                        ) + usize::from(
-                            hv.get("rerank_ready")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
-                        )
-                    },
-                    Vec::len,
-                );
-            // INTEROP_EXTERNAL: external inference server idle duration.
-            let idle_s = hv
-                .get("idle_sec")
-                .or_else(|| hv.get("idleSec"))
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
+            let (active, loaded, idle_s, _) = crate::shared::parse_inference_health_metrics(hv);
             loaded > 0 && active == 0 && idle_s > unload_ttl
         });
         let inf_ok = !zombie_pid && !inf_stalled;

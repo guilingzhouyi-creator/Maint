@@ -1,6 +1,6 @@
 use super::helpers::{
     compile_opt_regex, load_spike_rows, noise_context_rx, read_first_lines, read_tail_lines,
-    resolve_log_dirs, sanitize_origin, trim_char_limit,
+    resolve_log_dirs, sanitize_origin,
 };
 use super::types::{
     DayOriginGroup, DistillFileCursor, DistillIndex, DistillStatsEntry, DistillSummary,
@@ -13,6 +13,7 @@ use maint_core::error::Result;
 use maint_core::logging::get_line_utc;
 use maint_core::redaction::{anomaly_domain, anomaly_signature, redact_text};
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
+use maint_core::truncate_chars_ellipsis;
 use maint_win32::sync::with_named_mutex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -319,7 +320,7 @@ pub fn invoke_maint_log_distill(
             sorted_sigs.sort_by_key(|a| std::cmp::Reverse(a.count));
             let top_sig = sorted_sigs
                 .first()
-                .map(|s| trim_char_limit(&s.signature, 160))
+                .map(|s| truncate_chars_ellipsis(&s.signature, 160))
                 .unwrap_or_default();
             let dom_list: Vec<String> = grp.domains.iter().cloned().collect();
 

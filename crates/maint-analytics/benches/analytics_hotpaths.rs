@@ -252,7 +252,30 @@ fn main() {
     });
 
     runner.run_batched("mded05_edge_cache_lookup", 10, 40, 200, || {
-        maint_analytics::dedup::bench_mded05_lookup(40_000, 128)
+        use maint_analytics::dedup::{EdgeCacheIndex, EdgeCacheRecord};
+        let entry_count = 40_000usize;
+        let queries = 128usize;
+        let mut records = Vec::with_capacity(entry_count);
+        for i in 0..entry_count {
+            let mut key = [0u8; 16];
+            key[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            records.push(EdgeCacheRecord {
+                path_hash128: key,
+                len: 4096 + i as u64,
+                mtime_ft: 100,
+                edge_blake3: [0xABu8; 32],
+            });
+        }
+        let idx = EdgeCacheIndex::from_records(records);
+        let mut hits = 0usize;
+        for q in 0..queries {
+            let mut needle = [0u8; 16];
+            needle[..8].copy_from_slice(&(((q * 7919) % entry_count) as u64).to_be_bytes());
+            if idx.lookup(needle).is_some() {
+                hits += 1;
+            }
+        }
+        hits
     });
 
     if let Ok(td) = tempfile::tempdir() {

@@ -905,7 +905,7 @@ pub fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool) -> Re
     }))
 }
 
-pub struct SessionLifecycleOpts<'a> {
+pub struct SessionLifecyclePlanOpts<'a> {
     pub mode: &'a str,
     pub out_dir: &'a Path,
     pub policy: &'a Policy,
@@ -1095,7 +1095,7 @@ fn append_session_plan_steps(
 }
 
 /// Shared CLI & MCP dispatcher for session catalog FTS5 search, IR export, Level 4 seal, and lossless restore.
-pub fn run_session_lifecycle_op(opts: &SessionLifecycleOpts<'_>) -> Result<Value> {
+pub fn run_session_lifecycle_op(opts: &SessionLifecyclePlanOpts<'_>) -> Result<Value> {
     if let Some(q) = opts.query.map(str::trim).filter(|s| !s.is_empty()) {
         let con = open_sessions_catalog_readonly(opts.out_dir)?;
         let hits = search_sessions_fts(&con, q, opts.agent, 50)?;

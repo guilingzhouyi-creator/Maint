@@ -170,7 +170,6 @@ pub(crate) fn tick_background_workers(
         &CompanionTickCtx {
             main_dir: &st.main_dir,
             out_dir: &st.out_dir,
-            tz_log: &st.tz_log,
             policy: &st.policy,
             network_stacks: &st.network_stacks,
             upstream_port: st.upstream_port,

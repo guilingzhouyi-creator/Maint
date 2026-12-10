@@ -105,19 +105,6 @@ pub fn new_op_id(prefix: &str) -> String {
     format!("{prefix}-{}-{mix:04x}", format_utc_compact_iso(now))
 }
 
-/// Generate a W3C Trace-Context compatible 16-byte lowercase hex trace identifier (32 hex chars).
-#[must_use]
-pub fn new_trace_id() -> String {
-    let now = Utc::now();
-    let secs = u64::try_from(now.timestamp()).unwrap_or(0);
-    let nanos = u64::from(now.timestamp_subsec_nanos());
-    let pid = u64::from(std::process::id());
-    let seq = LOG_WRITTEN.fetch_add(0, Ordering::Relaxed);
-    let hi = (secs << 24) ^ (nanos & 0x00FF_FFFF);
-    let lo = (pid.wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ seq.wrapping_add(1);
-    format!("{hi:016x}{lo:016x}")
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct TraceContext {
     pub trace_id: Option<String>,
@@ -628,31 +615,6 @@ pub fn append_rotating_component_lines_with_cfg<'a, I>(
     );
 }
 
-/// Write redacted, level-gated log lines into a dedicated third-party log stream (`logs\companions\<stem>.log`),
-/// isolating hosted app/task logs from core daemon streams while preserving optional `WARN+` central alerts.
-pub fn append_third_party_component_lines_with<'a, I>(
-    opts: AppendComponentLogOpts<'a, I>,
-    lock: &dyn LockPort,
-) where
-    I: IntoIterator<Item = &'a str>,
-{
-    let cfg = crate::cached_logging_policy(opts.main_dir);
-    append_third_party_component_lines_inner(opts, &cfg, lock, true);
-}
-
-/// Write redacted, level-gated third-party log lines to the isolated companion log file only
-/// (without mirroring `WARN+` rows into `maintenance.jsonl`), used when callers emit their own
-/// structured `MaintEventMeta` record.
-pub fn append_third_party_component_lines_no_mirror_with<'a, I>(
-    opts: AppendComponentLogOpts<'a, I>,
-    lock: &dyn LockPort,
-) where
-    I: IntoIterator<Item = &'a str>,
-{
-    let cfg = crate::cached_logging_policy(opts.main_dir);
-    append_third_party_component_lines_inner(opts, &cfg, lock, false);
-}
-
 fn append_third_party_component_lines_inner<'a, I>(
     opts: AppendComponentLogOpts<'a, I>,
     cfg: &crate::config::LoggingPolicy,
@@ -972,25 +934,6 @@ pub fn append_rotating_component_lines<'a, I>(
         &noop,
     );
     drop(guard);
-}
-
-/// Append a formatted redacted component daemon log line with bounded size rotation (`rotate_log_file`).
-pub fn append_rotating_component_log(
-    log_path: &Path,
-    component: &str,
-    level: &str,
-    msg: &str,
-    rotate_bytes: u64,
-    keep_files: usize,
-) {
-    append_rotating_component_lines(
-        log_path,
-        component,
-        level,
-        std::iter::once(msg),
-        rotate_bytes,
-        keep_files,
-    );
 }
 
 pub fn append_raw(path: &Path, bytes: &[u8]) -> Result<()> {

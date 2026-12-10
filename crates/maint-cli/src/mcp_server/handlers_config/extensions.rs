@@ -380,7 +380,7 @@ fn handle_preview_session_lifecycle(
     preview_pol.validate()?;
     let agents_slice = parsed.agents.as_deref().unwrap_or(&[]);
     let reclaim_slice = parsed.reclaim_categories.as_deref().unwrap_or(&[]);
-    let rep = run_session_lifecycle_tick(&SessionLifecycleTickOpts {
+    let rep = run_session_lifecycle_tick(&SessionLifecycleOpts {
         main_dir,
         home,
         out_dir,
@@ -442,7 +442,7 @@ fn handle_preview_subagent_gc(
     }
     preview_pol.validate()?;
     let agents_slice = parsed.agents.as_deref().unwrap_or(&[]);
-    let rep = run_session_lifecycle_tick(&SessionLifecycleTickOpts {
+    let rep = run_session_lifecycle_tick(&SessionLifecycleOpts {
         main_dir,
         home,
         out_dir,

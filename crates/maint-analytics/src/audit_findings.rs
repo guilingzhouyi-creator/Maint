@@ -594,15 +594,6 @@ fn evaluate_registered_rule_precise(
     ev.exists.then_some(ev)
 }
 
-/// Parallel directory findings scanner matching `Invoke-Audit` `A1..A14 / B2 / B4 / F` plus dynamic registered zones.
-pub fn scan_audit_findings(
-    policy: &Policy,
-    procs: &ProcessTableSoA,
-    full_scan: bool,
-) -> FindingsSummary {
-    scan_audit_findings_dynamic(policy, procs, full_scan, None).0
-}
-
 /// Dynamic string-zoned findings scanner backing both built-in `ScanZone`s and custom registered zones.
 pub fn scan_audit_findings_dynamic(
     policy: &Policy,

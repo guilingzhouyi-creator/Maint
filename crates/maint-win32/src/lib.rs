@@ -30,8 +30,7 @@ pub mod wof;
 
 pub use companion::{
     ensure_process_aliases, evaluate_companion_transition, evaluate_liveness_response,
-    exec_companion_command, exec_companion_command_with_env, probe_companion_health,
-    probe_companion_health_in, probe_companion_health_with_liveness,
+    exec_companion_command, exec_companion_command_with_env, probe_companion_health_in,
     probe_companion_health_with_liveness_in, probe_companion_liveness_check, snapshot_watch_tree,
     split_cli_args, validate_json_watch_files, CompanionAction, CompanionEvalInput,
     CompanionEvalState, CompanionLiveProbe, CompanionLivenessLive, CompanionProbeContext,
@@ -44,10 +43,10 @@ pub use daemon_rt::{
 };
 pub use doh::{
     apply_proxy_hardening, apply_proxy_hardening_with, apply_reg_policy_batch, doh_guard_decision,
-    ensure_doh_tick_with, remove_wsl_portproxy, remove_wsl_portproxy_with, resolve_ports_file_path,
-    resolve_wsl_portproxy_listen_port, restore_dns_baseline, restore_dns_baseline_with,
-    set_doh_resolver, set_doh_resolver_with, verify_ports_contract, DohApplyOpts, DohGuardReport,
-    DohPaths, DohRestoreOpts, PortsVerifyReport, RegPolicyVal,
+    ensure_doh_tick_with, remove_wsl_portproxy_with, resolve_ports_file_path,
+    resolve_wsl_portproxy_listen_port, restore_dns_baseline_with, set_doh_resolver_with,
+    verify_ports_contract, DohApplyOpts, DohGuardReport, DohPaths, DohRestoreOpts,
+    PortsVerifyReport, RegPolicyVal,
 };
 pub use dxgi_gpu::query_video_adapters_fast;
 pub use event_ring::{
@@ -103,13 +102,12 @@ pub use network_win::{
     query_default_routes, query_listening_port_set, query_service_state, query_tcp_listener_rows,
     query_tcp_table, query_udp_v4_table, read_cascade_proxy_state, set_interface_dns_servers,
     set_service_demand_start, set_winhttp_session_pool_max_entries, socks5_http_get,
-    start_service_by_name, tcp_connect_probe, test_doh_template_endpoint,
-    test_doh_template_endpoint_for, test_http_proxy_connect, test_socks5_upstream,
-    winhttp_download_to_file, winhttp_post_json, winhttp_request, winhttp_session_pool_stats,
-    write_cascade_proxy_state, ActiveProxyRuntime, CascadeCleanupReport, CascadeProxyState,
-    DefaultRouteRow, HttpResponse, IpInterfaceWatcher, NetworkAdapterInfo, ProxyHygieneReport,
-    ProxyHygieneSnapshot, ScopedServicePauseGuard, TcpRow, TcpStatsSummary, UdpEndpointRow,
-    WinServiceState,
+    start_service_by_name, tcp_connect_probe, test_doh_template_endpoint_for,
+    test_http_proxy_connect, test_socks5_upstream, winhttp_download_to_file, winhttp_post_json,
+    winhttp_request, write_cascade_proxy_state, ActiveProxyRuntime, CascadeCleanupReport,
+    CascadeProxyState, DefaultRouteRow, HttpResponse, IpInterfaceWatcher, NetworkAdapterInfo,
+    ProxyHygieneReport, ProxyHygieneSnapshot, ScopedServicePauseGuard, TcpRow, TcpStatsSummary,
+    UdpEndpointRow, WinServiceState,
 };
 pub use ntfs_dedup::{
     link_immutable_duplicate_ntfs, link_immutable_duplicate_ntfs_preverified,
@@ -121,12 +119,12 @@ pub use os_env::{
     fill_csprng_bytes, hidden_command, is_current_process_admin, metadata_is_reparse_or_symlink,
     resolve_known_folder_path, run_command_bounded, run_command_capture_bounded,
     run_command_in_bounded, run_hidden_capture, set_dir_modified, to_wide_nul, write_maint_event,
-    write_maint_event_meta, write_third_party_component_log,
-    write_third_party_component_log_file_only, Win32PrivilegePort, WinKnownFolder,
-    CREATE_NO_WINDOW_FLAG,
+    write_maint_event_meta, write_third_party_component_log_file_only, Win32PrivilegePort,
+    WinKnownFolder, CREATE_NO_WINDOW_FLAG,
 };
 pub use pe_audit::{
-    inspect_pe_bytes, read_pe_file_version, verify_stripped_pe32_plus, PeAuditInfo,
+    inspect_pe_bytes, read_pe_file_version, verify_pe_execution_level, verify_stripped_pe32_plus,
+    PeAuditInfo,
 };
 pub use refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 pub use reg_helpers::{
@@ -171,11 +169,10 @@ pub use tz_lookup::{
     EnvTzBaseline, RuntimeTzCheckItem, ToolchainTzProbeReport, TzSyncRequest,
 };
 pub use usn_journal::{
-    enum_ntfs_mft_arena_with_opts, invalidate_ntfs_mft_cache, peek_cached_ntfs_mft_arena,
-    query_dir_children_meta_batch, query_ntfs_usn_head, read_usn_dirty_parents,
-    stat_mft_parent_dirs_batch, DirChildMeta, MftArenaEntry, MftArenaIndex, MftEnumOptions,
-    RefsDirWatcher, UsnDirtySummary, UsnDirtyTracker, UsnJournalHead, UsnTelemetryBatch,
-    VolumeScanBackend,
+    enum_ntfs_mft_arena_with_opts, peek_cached_ntfs_mft_arena, query_dir_children_meta_batch,
+    query_ntfs_usn_head, stat_mft_parent_dirs_batch, DirChildMeta, MftArenaEntry, MftArenaIndex,
+    MftEnumOptions, RefsDirWatcher, UsnDirtySummary, UsnDirtyTracker, UsnJournalHead,
+    UsnTelemetryBatch, VolumeScanBackend,
 };
 pub use vhd_compact::{compact_vhdx_native, VhdCompactResult};
 pub use win_tasks::{

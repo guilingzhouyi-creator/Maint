@@ -1362,6 +1362,7 @@ pub fn lint_changelog_text(
 }
 
 /// Lint both `CHANGELOG.md` and `CHANGELOG.zh-CN.md` (structure, descending SemVer, deduplicated categories, and 100% version parity).
+#[cfg(any(test, feature = "dev-ops"))]
 #[must_use]
 pub fn lint_bilingual_changelogs(
     en_text: &str,

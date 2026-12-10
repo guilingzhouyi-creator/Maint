@@ -163,6 +163,7 @@ pub const SITE_OVERLAY_FILES: &[&str] = &[
 ];
 
 /// Root-level documentation files copied alongside release bundles.
+#[cfg(any(test, feature = "dev-ops"))]
 pub const RELEASE_ROOT_DOCS: &[&str] = &[
     FILE_README_MD,
     FILE_README_ZH_MD,

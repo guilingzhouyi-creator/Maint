@@ -336,10 +336,6 @@ pub fn ensure_wsl_portproxy_with(
     (ok, ok)
 }
 
-pub fn ensure_wsl_portproxy(wsl_port: u16, upstream_port: u16) -> (bool, bool) {
-    ensure_wsl_portproxy_with(wsl_port, upstream_port, &SupervisorPolicyCfg::default())
-}
-
 /// Paths separating runtime ProxyPair archive/setup state from declarative `ports` & `dns-doh-config` SSOT files.
 #[derive(Debug, Clone, Copy)]
 pub struct DohPaths<'a> {
@@ -431,10 +427,6 @@ pub fn remove_wsl_portproxy_with(wsl_port: u16, sup: &SupervisorPolicyCfg) -> (b
         changed = true;
     }
     (pp_ok, changed)
-}
-
-pub fn remove_wsl_portproxy(wsl_port: u16) -> (bool, bool) {
-    remove_wsl_portproxy_with(wsl_port, &SupervisorPolicyCfg::default())
 }
 
 pub(super) fn find_primary_adapter() -> Option<NetworkAdapterInfo> {

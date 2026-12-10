@@ -5,7 +5,7 @@ use crate::gc::{gc_drive_key, GcLedgerItem};
 #[cfg(feature = "sqlite-sessions")]
 use crate::sessions_pipeline::{run_unified_pipeline_filtered, UnifiedPipelineOpts};
 use maint_core::config::Policy;
-use maint_core::math::{BYTES_PER_MIB, BYTES_PER_MIB_U64};
+use maint_core::math::{bytes_to_mb, BYTES_PER_MIB, BYTES_PER_MIB_U64};
 #[cfg(feature = "sqlite-sessions")]
 use maint_core::sync::read_json_no_bom;
 use maint_core::FastHashSet;
@@ -29,11 +29,6 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration as StdDuration;
-
-#[inline]
-fn bytes_to_mb1(bytes: u64) -> f64 {
-    round_n(bytes as f64 / BYTES_PER_MIB, 1)
-}
 
 pub(crate) fn cargo_sweep_args(cap_mb: u64, days: u64, force_sweep: bool) -> Vec<String> {
     if !force_sweep && cap_mb > 0 {
@@ -732,7 +727,7 @@ pub(super) fn execute_candidates_and_lzx(
                         });
                     });
                 }
-                bytes_to_mb1(freed_b.load(Ordering::Relaxed))
+                bytes_to_mb(freed_b.load(Ordering::Relaxed), 1)
             }
             AutoGcAction::CompactNtfsPaths => {
                 let target_list: Vec<String> = sidecar
@@ -742,7 +737,7 @@ pub(super) fn execute_candidates_and_lzx(
                     .unwrap_or_else(|| vec![cand.path.clone()]);
                 let stats =
                     compact_paths_lzx_detailed(policy, home, Some(out_dir), &target_list, log_file);
-                bytes_to_mb1(stats.bytes_before.saturating_sub(stats.bytes_after))
+                bytes_to_mb(stats.bytes_before.saturating_sub(stats.bytes_after), 1)
             }
             AutoGcAction::RefsBlockClone => {
                 let mut pairs_reclaimed = 0u64;
@@ -764,7 +759,7 @@ pub(super) fn execute_candidates_and_lzx(
                         }
                     }
                 }
-                bytes_to_mb1(pairs_reclaimed)
+                bytes_to_mb(pairs_reclaimed, 1)
             }
             AutoGcAction::NtfsImmutableHardlink => {
                 let mut pairs_reclaimed = 0u64;
@@ -786,7 +781,7 @@ pub(super) fn execute_candidates_and_lzx(
                         }
                     }
                 }
-                bytes_to_mb1(pairs_reclaimed)
+                bytes_to_mb(pairs_reclaimed, 1)
             }
             AutoGcAction::SparseZeroPunch => {
                 let target_list: Vec<String> = sidecar
@@ -803,7 +798,7 @@ pub(super) fn execute_candidates_and_lzx(
                         }
                     }
                 }
-                bytes_to_mb1(saved)
+                bytes_to_mb(saved, 1)
             }
             AutoGcAction::VhdxCompact => {
                 let p = Path::new(&cand.path);
@@ -814,7 +809,7 @@ pub(super) fn execute_candidates_and_lzx(
                     let Ok(freed) = punch_zero_ranges_sparse(p, 1024 * 1024) else {
                         continue;
                     };
-                    bytes_to_mb1(freed)
+                    bytes_to_mb(freed, 1)
                 } else {
                     continue;
                 }
@@ -903,7 +898,7 @@ pub(super) fn execute_candidates_and_lzx(
                     continue;
                 }
                 let after_b = get_dir_stats_kernel_simple(&obj_dir, true).physical_bytes;
-                bytes_to_mb1(before_b.saturating_sub(after_b))
+                bytes_to_mb(before_b.saturating_sub(after_b), 1)
             }
             AutoGcAction::None => continue,
         };

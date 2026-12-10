@@ -5,7 +5,7 @@ use super::probe_tables::{base64url_no_pad, build_dns_a_query};
 use crate::os_env::to_wide_nul as to_wide_null;
 use maint_core::config::HttpClientPolicyCfg;
 use maint_core::error::{MaintError, Result};
-use maint_core::pool::{global_io_buffer_pool, BoundedLruCache, PoolStats};
+use maint_core::pool::{global_io_buffer_pool, BoundedLruCache};
 use std::ffi::c_void;
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Networking::WinHttp::{
@@ -64,26 +64,13 @@ pub fn set_winhttp_session_pool_max_entries(max_entries: usize) {
 }
 
 /// Inspect `(hits, misses, active_sessions)` in the shared WinHTTP session pool.
+#[cfg(test)]
 #[must_use]
 pub fn winhttp_session_pool_stats() -> (u64, u64, usize) {
     session_pool().lock().map_or((0, 0, 0), |g| {
         let s = g.stats();
         (s.hits, s.misses, s.entries)
     })
-}
-
-/// Inspect full [`PoolStats`] telemetry for the shared WinHTTP session pool.
-#[must_use]
-pub fn winhttp_session_pool_stats_full() -> PoolStats {
-    session_pool().lock().map_or(
-        PoolStats {
-            hits: 0,
-            misses: 0,
-            evictions: 0,
-            entries: 0,
-        },
-        |g| g.stats(),
-    )
 }
 
 fn acquire_pooled_winhttp_session(
@@ -565,12 +552,6 @@ pub fn test_doh_template_endpoint_for(template: &str, domain: &str, timeout_ms: 
     }
     let ancount = u16::from_be_bytes([resp.body[6], resp.body[7]]);
     ancount > 0
-}
-
-/// Probe an RFC 8484 DoH template URL directly (`?dns=<base64url>`) with `example.com`.
-#[must_use]
-pub fn test_doh_template_endpoint(template: &str, timeout_ms: i32) -> bool {
-    test_doh_template_endpoint_for(template, "example.com", timeout_ms)
 }
 
 /// Notify WinINET (`INTERNET_OPTION_SETTINGS_CHANGED=39`, `INTERNET_OPTION_REFRESH=37`).

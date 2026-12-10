@@ -366,13 +366,7 @@ impl CompanionProbeContext {
     }
 }
 
-/// Probe dependency reachability, companion readiness ports, and pause flags cleanly without spawning children.
-#[must_use]
-pub fn probe_companion_health(spec: &CompanionSupervisorSpec) -> CompanionLiveProbe {
-    probe_companion_health_in(None, spec, None)
-}
-
-/// Same as [`probe_companion_health`], reusing a captured [`CompanionProbeContext`] and checking Maint pause flags under `out_dir`.
+/// Probe dependency reachability, companion readiness ports, and pause flags reusing [`CompanionProbeContext`] under `out_dir`.
 #[must_use]
 pub fn probe_companion_health_in(
     ctx: Option<&CompanionProbeContext>,
@@ -470,13 +464,7 @@ pub fn probe_companion_health_in(
     }
 }
 
-/// Probe ports/processes/pause flags plus all configured HTTP JSON semantic [`CompanionLivenessProbeSpec`] checks.
-#[must_use]
-pub fn probe_companion_health_with_liveness(spec: &CompanionSupervisorSpec) -> CompanionLiveProbe {
-    probe_companion_health_with_liveness_in(None, spec, None)
-}
-
-/// Same as [`probe_companion_health_with_liveness`], reusing [`CompanionProbeContext`] and Maint `out_dir` pause flags.
+/// Probe ports/processes/pause flags plus configured HTTP JSON semantic [`CompanionLivenessProbeSpec`] checks under `out_dir`.
 #[must_use]
 pub fn probe_companion_health_with_liveness_in(
     ctx: Option<&CompanionProbeContext>,

@@ -59,19 +59,6 @@ pub trait RuleEvaluatorPort {
     ) -> Result<ProbeEvaluation>;
 }
 
-/// Functional adapter allowing ad-hoc closures to act as reusable [`ProbeProjection`]s cleanly.
-pub fn project_target<Spec, C, Out, F>(
-    spec: &Spec,
-    eval: &ProbeEvaluation,
-    ctx: &C,
-    mapper: F,
-) -> Out
-where
-    F: FnOnce(&Spec, &ProbeEvaluation, &C) -> Out,
-{
-    mapper(spec, eval, ctx)
-}
-
 fn dir_logical_size_pal(fs: &dyn FileSystemPort, dir: &Path) -> u64 {
     let Ok(entries) = fs.read_dir_entries(dir) else {
         return 0;

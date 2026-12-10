@@ -536,23 +536,6 @@ pub fn scan_dead_rust_toolchain_artifacts_with_projects(
     hits
 }
 
-#[must_use]
-pub fn scan_dead_rust_toolchain_artifacts(
-    policy: &Policy,
-    home: &Path,
-    min_age_days: f64,
-    min_bytes: u64,
-) -> Vec<DeadToolchainBuildHit> {
-    let projects = discover_dev_projects_kondo(policy, home);
-    scan_dead_rust_toolchain_artifacts_with_projects(
-        policy,
-        home,
-        &projects,
-        min_age_days,
-        min_bytes,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

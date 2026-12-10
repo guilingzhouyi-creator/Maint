@@ -9,7 +9,7 @@ use super::super::{build_telemetry_digest_report, DigestWindowQuery};
 use super::http_router::build_open_bus_discovery_payload;
 use maint_core::config::TelemetryDigestCfg;
 use maint_core::sync::read_json_no_bom;
-use maint_core::{now_iso_utc, OutPaths};
+use maint_core::{mcp_ro_annotations as ro_annotations, now_iso_utc, rpc_err, rpc_ok, OutPaths};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -20,23 +20,6 @@ pub(super) struct McpHttpOutcome {
     pub body: Vec<u8>,
     pub session_id: String,
     pub is_notification: bool,
-}
-
-fn rpc_ok(id: Value, result: Value) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "result": result })
-}
-
-fn rpc_err(id: Value, code: i64, message: &str) -> Value {
-    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
-}
-
-fn ro_annotations() -> Value {
-    json!({
-        "readOnlyHint": true,
-        "destructiveHint": false,
-        "idempotentHint": true,
-        "openWorldHint": false
-    })
 }
 
 fn validate_kind_section(kind: &str, section: &str) -> Result<(), String> {

@@ -274,7 +274,7 @@ pub(super) fn handle_maint_maintain(
                     .into_iter()
                     .map(PathBuf::from)
                     .collect();
-                let res = run_session_lifecycle_op(&SessionLifecycleOpts {
+                let res = run_session_lifecycle_op(&SessionLifecyclePlanOpts {
                     out_dir,
                     policy: &policy,
                     mode,
@@ -319,7 +319,7 @@ pub(super) fn handle_maint_maintain(
                     maint_core::config::catalog::IPC_MUTEX_DISTILL,
                 );
                 let rep = maint_win32::sync::with_named_mutex(&mtx, 15_000, || {
-                    run_session_lifecycle_tick(&SessionLifecycleTickOpts {
+                    run_session_lifecycle_tick(&SessionLifecycleOpts {
                         main_dir,
                         home: &home,
                         out_dir,

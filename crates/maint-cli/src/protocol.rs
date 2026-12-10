@@ -115,12 +115,13 @@ fn command_tier(name: &str) -> &'static str {
         "audit" | "capabilities" | "schema" | "plan" | "report" | "context" | "net-verify"
         | "docs-verify" | "releases" | "verify-prod" | "digest" => "T0_READONLY",
         "apply" | "clean" | "governor" | "autogc" | "init" | "manual" | "rollback" | "zones"
-        | "distill" | "dedup" | "sync-devmem" | "token-ledger" | "bench" | "changelog"
-        | "mcp-serve" => "T1_USER_AUTO_SAFE",
+        | "distill" | "dedup" | "sync-devmem" | "token-ledger" | "mcp-serve" => "T1_USER_AUTO_SAFE",
+        #[cfg(feature = "dev-ops")]
+        "bench" | "changelog" => "T1_USER_AUTO_SAFE",
         "daemon" | "tasks" | "config" => "T1_MIXED_SUBCOMMAND",
-        "deploy" | "uac-batch" | "uac-worker" | "doh" | "harden" | "release" | "git" => {
-            "T3_ELEVATED_BATCH"
-        }
+        "deploy" | "uac-batch" | "uac-worker" | "doh" | "harden" => "T3_ELEVATED_BATCH",
+        #[cfg(feature = "dev-ops")]
+        "release" | "git" | "compat" => "T3_ELEVATED_BATCH",
         #[cfg(feature = "testing")]
         "self-test" => "T0_READONLY",
         _ => "T2_UNKNOWN_VERIFY",
@@ -134,9 +135,12 @@ pub(crate) fn subcommand_tier(parent: &str, sub: &str) -> &'static str {
         | ("config", "inventory" | "get" | "schema")
         | ("zones", "list" | "probe" | "discover-autogc")
         | ("report", _)
-        | ("doh", "check" | "status" | "selftest")
-        | ("releases", _)
-        | ("changelog", "preview" | "lint" | "lint-commit" | "notes" | "report")
+        | ("doh", "check" | "status")
+        | ("releases", _) => "T0_READONLY",
+        #[cfg(feature = "testing")]
+        ("doh", "selftest") => "T0_READONLY",
+        #[cfg(feature = "dev-ops")]
+        ("changelog", "preview" | "lint" | "lint-commit" | "notes" | "report")
         | ("git", "preflight") => "T0_READONLY",
         ("config", "split-local") | ("tasks", "register" | "unregister") => {
             "T2_USER_APPROVAL_GATED"
@@ -145,9 +149,9 @@ pub(crate) fn subcommand_tier(parent: &str, sub: &str) -> &'static str {
         | ("config", "patch" | "reset-overlay")
         | ("zones", "register-autogc" | "unregister-autogc")
         | ("tasks", "run" | "stop" | "enable" | "disable")
-        | ("manual", _)
-        | ("changelog", "sync")
-        | ("git", "install-hooks" | "push") => "T1_USER_AUTO_SAFE",
+        | ("manual", _) => "T1_USER_AUTO_SAFE",
+        #[cfg(feature = "dev-ops")]
+        ("changelog", "sync") | ("git", "install-hooks" | "push") => "T1_USER_AUTO_SAFE",
         ("tasks", "install" | "uninstall") | ("doh", "ensure" | "apply" | "restore" | "nudge") => {
             "T3_ELEVATED_BATCH"
         }

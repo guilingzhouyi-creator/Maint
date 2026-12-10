@@ -70,11 +70,6 @@ pub(super) fn run_rtk_gain_json() -> Option<Value> {
 }
 
 #[must_use]
-pub fn audit_rtk_leaks(rolling_days: i64) -> RtkLeaksAudit {
-    audit_rtk_leaks_with_cfg(rolling_days, &ContextGovCfg::default())
-}
-
-#[must_use]
 pub fn audit_rtk_leaks_with_cfg(rolling_days: i64, cg: &ContextGovCfg) -> RtkLeaksAudit {
     if !cg.rtk_audit_enabled {
         return RtkLeaksAudit {

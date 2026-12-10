@@ -54,6 +54,8 @@ pub use capabilities::{
     init_maint_home_with_network, CapabilityRegistry, InitReport, NetworkInitMode,
     NetworkManagementDisclosure, ProbeSnapshot, UpgradeSsotPlan,
 };
+#[cfg(any(test, feature = "dev-ops"))]
+pub use changelog::lint_bilingual_changelogs;
 #[cfg(feature = "dev-ops")]
 pub use changelog::{
     classify_bump_from_commits_and_diff, compose_release_body, compose_release_body_with_diff,
@@ -67,9 +69,9 @@ pub use changelog::{
     RecommendedBump,
 };
 pub use changelog::{
-    extract_version_section, lint_bilingual_changelogs, lint_changelog_text,
-    normalize_subsection_key, rewrite_unresolvable_doc_links_for_doc,
-    rewrite_unresolvable_doc_links_for_prod, ChangelogLintReport,
+    extract_version_section, lint_changelog_text, normalize_subsection_key,
+    rewrite_unresolvable_doc_links_for_doc, rewrite_unresolvable_doc_links_for_prod,
+    ChangelogLintReport,
 };
 #[cfg(any(feature = "dev-ops", test))]
 pub use compat::{
@@ -96,31 +98,30 @@ pub use discovery::{
     maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution,
 };
 pub use error::{MaintError, MaintErrorEnvelope, Result};
-pub use json_val::{val_bool, val_f64, val_i64, val_str, val_str_arr};
+pub use json_val::{
+    mcp_ro_annotations, rpc_err, rpc_ok, val_bool, val_f64, val_i64, val_str, val_str_arr,
+};
 pub use logging::{
     append_raw, append_rotating_component_lines_locked, append_rotating_component_lines_with,
-    append_rotating_component_lines_with_cfg, append_rotating_component_log,
-    append_third_party_component_lines_no_mirror_with, append_third_party_component_lines_with,
-    append_third_party_component_log, append_third_party_component_log_with_mirror,
-    component_source_scope, compress_file_to_gz, current_trace_context, enable_async_log_sink,
-    flush_async_log_sink, flush_pending_rotated_archives, for_each_any_log_line,
-    for_each_line_memchr, for_each_matching_line_memchr, format_utc_compact_iso, get_line_utc,
-    is_third_party_component, log_metrics_snapshot, new_op_id, new_trace_id, parse_utc_datetime,
-    read_any_log_lines, rotate_log_file, shutdown_async_log_sink, utc_compact_iso_stamp,
-    write_maint_event_meta_with, write_maint_event_meta_with_cfg, write_maint_event_with,
-    AppendComponentLogOpts, LogLevel, LogRuntimeSnapshot, MaintEvent, MaintEventMeta, TraceContext,
-    TraceScope, UTC_COMPACT_ISO_FMT,
+    append_rotating_component_lines_with_cfg, append_third_party_component_log,
+    append_third_party_component_log_with_mirror, component_source_scope, compress_file_to_gz,
+    current_trace_context, enable_async_log_sink, flush_async_log_sink,
+    flush_pending_rotated_archives, for_each_any_log_line, for_each_line_memchr,
+    for_each_matching_line_memchr, format_utc_compact_iso, get_line_utc, is_third_party_component,
+    log_metrics_snapshot, new_op_id, parse_utc_datetime, read_any_log_lines, rotate_log_file,
+    shutdown_async_log_sink, utc_compact_iso_stamp, write_maint_event_meta_with,
+    write_maint_event_meta_with_cfg, write_maint_event_with, AppendComponentLogOpts, LogLevel,
+    LogRuntimeSnapshot, MaintEvent, MaintEventMeta, TraceContext, TraceScope, UTC_COMPACT_ISO_FMT,
 };
 pub use manual::{
     append_manual_history_line, archive_excess_history_entries, update_manual_snapshot_line,
     validate_utf8_no_bom_nl,
 };
 pub use math::{
-    fmt_commas_u64, fmt_commas_usd, format_utc_iso, is_ascii_uuid, now_iso_utc, percent_decode,
-    quantile, round_n, select_top_k_unstable_by, sort_by_f64_key, sort_f64_by_total,
-    strip_exe_suffix, unix_secs_to_filetime_100ns, BoundedRing, BoundedTopK, RunningStats,
-    BYTES_PER_GIB, BYTES_PER_KIB, BYTES_PER_MIB, FILETIME_TICKS_PER_SEC,
-    UNIX_EPOCH_IN_FILETIME_SECS,
+    bytes_to_mb, fmt_commas_u64, fmt_commas_usd, format_utc_iso, is_ascii_uuid, now_iso_utc,
+    percent_decode, quantile, round_n, select_top_k_unstable_by, sort_by_f64_key, strip_exe_suffix,
+    unix_secs_to_filetime_100ns, BoundedRing, BoundedTopK, RunningStats, BYTES_PER_GIB,
+    BYTES_PER_KIB, BYTES_PER_MIB, FILETIME_TICKS_PER_SEC, UNIX_EPOCH_IN_FILETIME_SECS,
 };
 pub use network_stacks::{
     compile_network_stacks, load_admin_network_stacks, merge_network_stacks,
@@ -131,8 +132,8 @@ pub use network_stacks::{
     ProxyBridgeProfileDoc, ResolvedCompanionNetwork, NETWORK_STACKS_SCHEMA,
 };
 pub use pal::{
-    with_lock_port, ClockPort, CommandOutput, DirEntryMeta, FileSystemPort, HttpPort, LockPort,
-    NoopLockPort, PalHttpResponse, PrivilegePort, ProcessPort, StdFileSystemPort, SystemClockPort,
+    ClockPort, CommandOutput, DirEntryMeta, FileSystemPort, HttpPort, LockPort, NoopLockPort,
+    PalHttpResponse, PrivilegePort, ProcessPort, StdFileSystemPort, SystemClockPort,
     UnprivilegedPort,
 };
 pub use pool::{
@@ -141,16 +142,16 @@ pub use pool::{
     cached_ports_config, global_agent_catalog_cache, global_aligned_u64_pool, global_doh_cache,
     global_elevation_registry_cache, global_governance_cache, global_io_buffer_pool,
     global_logging_policy_cache, global_path_vec_pool, global_policy_pool, global_ports_cache,
-    global_regex_pool, global_u16_scratch_pool, invalidate_all_config_caches,
-    invalidate_aux_config_caches, ports_file_sig, read_json_pointer_value,
-    remove_json_pointer_value, reset_config_local_overlay, update_config_local_overlay,
-    update_policy_local_overlay, AlignedU64Pool, BoundedLruCache, ByteBufferPool, CachedSnapshot,
-    ConfigSnapshotCache, ConfigSnapshotPool, CorePoolsSummary, ObjectPool, PathVecPool,
-    PolicySnapshot, PoolStats, PooledByteBuf, PooledGuard, RegexPool, U16ScratchPool,
+    global_regex_pool, global_u16_scratch_pool, invalidate_aux_config_caches, ports_file_sig,
+    read_json_pointer_value, remove_json_pointer_value, reset_config_local_overlay,
+    update_config_local_overlay, update_policy_local_overlay, AlignedU64Pool, BoundedLruCache,
+    ByteBufferPool, CachedSnapshot, ConfigSnapshotCache, ConfigSnapshotPool, CorePoolsSummary,
+    ObjectPool, PathVecPool, PolicySnapshot, PoolStats, PooledByteBuf, PooledGuard, RegexPool,
+    U16ScratchPool,
 };
 pub use probe_ir::{
-    evaluate_rule_matcher_pure, evaluate_rule_matcher_pure_with_opts, project_target, MatchedLeaf,
-    ProbeEvaluation, ProbeProjection, RuleEvalOpts, RuleEvaluatorPort,
+    evaluate_rule_matcher_pure, evaluate_rule_matcher_pure_with_opts, MatchedLeaf, ProbeEvaluation,
+    ProbeProjection, RuleEvalOpts, RuleEvaluatorPort,
 };
 pub use redaction::{
     anomaly_domain, anomaly_signature, domain_hint_cmd, event_sig_id, event_signature,
@@ -169,8 +170,8 @@ pub use release_report::{
 pub use rules::{
     builtin_recognition_zones, capability_satisfied, eval_aged_entries, eval_keep_newest_subdirs,
     eval_versioned_subdirs, eval_zombie_empty_dirs, glob_match_ci, glob_match_relpath_ci,
-    is_shallow_system_root, is_valid_registry_id, merge_autogc_path_rules, merge_rule_specs,
-    merge_zone_specs, resolve_origin_path, should_activate_rule_detect, validate_matcher_spec,
+    is_shallow_system_root, is_valid_registry_id, merge_rule_specs, merge_zone_specs,
+    resolve_origin_path, should_activate_rule_detect, validate_matcher_spec,
     validate_zones_and_rules, validate_zones_rules_and_autogc, AcPatternMatcher,
     AutoGcPathRuleSpec, HostPathEnv, PathOriginSpec, RecognitionZoneSpec, RegisteredRuleSpec,
     RuleMatcherSpec, SCHED_NON_FAILURE_CODES, ZONE_AI_AGENTS, ZONE_CACHES_BLINDSPOT,

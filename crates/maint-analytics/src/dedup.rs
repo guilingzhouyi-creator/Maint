@@ -163,12 +163,13 @@ struct FileCandidate {
 }
 
 /// Cache-line-aligned (64-byte) fixed-stride POD record for zero-String-allocation `MDED05` lookup.
+#[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct EdgeCacheRecord {
-    path_hash128: [u8; 16],
-    len: u64,
-    mtime_ft: i64,
-    edge_blake3: [u8; 32],
+pub struct EdgeCacheRecord {
+    pub path_hash128: [u8; 16],
+    pub len: u64,
+    pub mtime_ft: i64,
+    pub edge_blake3: [u8; 32],
 }
 
 fn hash_path_lower128(path: &Path) -> [u8; 16] {
@@ -199,14 +200,21 @@ fn hash32_to_hex(h: &[u8; 32]) -> String {
 }
 
 /// Sorted fixed-stride `MDED05` index supporting $O(\log N)$ binary search with zero heap `String` keys.
+#[doc(hidden)]
 #[derive(Debug, Default)]
-struct EdgeCacheIndex {
+pub struct EdgeCacheIndex {
     records: Vec<EdgeCacheRecord>,
 }
 
 impl EdgeCacheIndex {
+    #[must_use]
+    pub fn from_records(records: Vec<EdgeCacheRecord>) -> Self {
+        Self { records }
+    }
+
     #[inline]
-    fn lookup(&self, key: [u8; 16]) -> Option<(u64, i64, [u8; 32])> {
+    #[must_use]
+    pub fn lookup(&self, key: [u8; 16]) -> Option<(u64, i64, [u8; 32])> {
         self.records
             .binary_search_by_key(&key, |r| r.path_hash128)
             .ok()
@@ -343,33 +351,6 @@ fn save_edge_cache(
     }
     let target = d.join(EDGE_CACHE_FILE_BLAKE3);
     let _ = maint_core::sync::write_atomic_bytes(&target, &raw);
-}
-
-#[doc(hidden)]
-#[must_use]
-pub fn bench_mded05_lookup(entry_count: usize, queries: usize) -> usize {
-    let mut records = Vec::with_capacity(entry_count);
-    for i in 0..entry_count {
-        let mut key = [0u8; 16];
-        key[..8].copy_from_slice(&(i as u64).to_be_bytes());
-        records.push(EdgeCacheRecord {
-            path_hash128: key,
-            len: 4096 + i as u64,
-            mtime_ft: 100,
-            edge_blake3: [0xABu8; 32],
-        });
-    }
-    let idx = EdgeCacheIndex { records };
-    let mut hits = 0usize;
-    let span = entry_count.max(1);
-    for q in 0..queries {
-        let mut needle = [0u8; 16];
-        needle[..8].copy_from_slice(&(((q * 7919) % span) as u64).to_be_bytes());
-        if idx.lookup(needle).is_some() {
-            hits += 1;
-        }
-    }
-    hits
 }
 
 fn hash_file_stream_blake3(path: &Path, len: u64, attributes: u32) -> std::io::Result<[u8; 32]> {

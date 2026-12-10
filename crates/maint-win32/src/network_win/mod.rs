@@ -53,15 +53,13 @@ pub use services::{
 };
 pub use supervisor_ops::{
     append_svc_log, append_svc_log_for_home, compute_bridge_profile_sha256_validated,
-    detect_huorong_active, ensure_packet_driver_running, forward_engine_errors,
-    forward_engine_errors_for_home, optimize_tcp_stack_once, resolve_bridge_exe,
-    resolve_bridge_profile, spawn_doh_guard_thread, spawn_proxybridge, stop_all_bridges,
-    verify_bridge_integrity,
+    detect_huorong_active, ensure_packet_driver_running, forward_engine_errors_for_home,
+    optimize_tcp_stack_once, resolve_bridge_exe, resolve_bridge_profile, spawn_doh_guard_thread,
+    spawn_proxybridge, stop_all_bridges, verify_bridge_integrity,
 };
 pub use winhttp::{
     broadcast_setting_change, invalidate_winhttp_sessions, notify_wininet_proxy_changed,
-    reset_winhttp_default_proxy, set_winhttp_session_pool_max_entries, test_doh_template_endpoint,
+    reset_winhttp_default_proxy, set_winhttp_session_pool_max_entries,
     test_doh_template_endpoint_for, winhttp_download_to_file, winhttp_post_json, winhttp_request,
-    winhttp_request_with_policy, winhttp_session_pool_stats, winhttp_session_pool_stats_full,
-    HttpResponse,
+    winhttp_request_with_policy, HttpResponse,
 };

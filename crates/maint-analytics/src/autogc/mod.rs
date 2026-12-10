@@ -8,8 +8,7 @@ pub mod runner;
 pub mod scanners;
 
 pub use ecosystem::{
-    evaluate_ecosystem_artifacts, scan_dead_rust_toolchain_artifacts, DeadToolchainBuildHit,
-    EnrichedDormantArtifact, GcRootsIndex,
+    evaluate_ecosystem_artifacts, DeadToolchainBuildHit, EnrichedDormantArtifact, GcRootsIndex,
 };
 pub use rules::{AutoGcRuleSpec, AUTOGC_RULES};
 

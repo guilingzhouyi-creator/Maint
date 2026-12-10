@@ -399,6 +399,7 @@ pub fn default_bridge_process_names() -> Vec<&'static str> {
 }
 
 /// Return Clash-family GUI/core process names derived from [`KNOWN_PROXY_STACK_SPECS`].
+#[cfg(test)]
 #[must_use]
 pub fn known_clash_gui_names() -> &'static [&'static str] {
     KNOWN_PROXY_STACK_SPECS

@@ -919,12 +919,6 @@ pub fn invalidate_aux_config_caches(main_dir: &Path, setup_or_ports: &Path, arch
     );
 }
 
-/// Invalidate all 7 cached configuration snapshot pools after an atomic config mutation or hot-reload signal.
-pub fn invalidate_all_config_caches(main_dir: &Path, setup_dir: &Path, archive_dir: &Path) {
-    global_policy_pool().invalidate(main_dir);
-    invalidate_aux_config_caches(main_dir, setup_dir, archive_dir);
-}
-
 fn decode_pointer_tokens(pointer: &str) -> Result<Vec<String>> {
     let trimmed = pointer.trim();
     if trimmed.is_empty() {

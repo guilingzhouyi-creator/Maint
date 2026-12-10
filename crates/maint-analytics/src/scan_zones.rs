@@ -523,62 +523,6 @@ pub fn build_usn_dirty_zone_mask(
     mask
 }
 
-/// Select dynamic recognition zones interleaving across runs while enforcing TTL, volume deltas, and capability gates.
-#[must_use]
-pub fn select_dynamic_zones<T: ZoneMetaView>(
-    cache: &BTreeMap<String, T>,
-    cursor: &mut usize,
-    zones: &[RecognitionZoneSpec],
-    caps: Option<&CapabilityRegistry>,
-    input: &ZoneProbeInput<'_>,
-) -> DynamicZoneSelection {
-    select_dynamic_zones_with_dirty(cache, cursor, zones, caps, input, 0)
-}
-
-/// Select dynamic recognition zones, prioritizing zones touched in `dirty_zone_mask` (from `cUsnDirtyPrefixes`).
-#[must_use]
-pub fn select_dynamic_zones_with_dirty<T: ZoneMetaView>(
-    cache: &BTreeMap<String, T>,
-    cursor: &mut usize,
-    zones: &[RecognitionZoneSpec],
-    caps: Option<&CapabilityRegistry>,
-    input: &ZoneProbeInput<'_>,
-    dirty_zone_mask: u32,
-) -> DynamicZoneSelection {
-    select_dynamic_zones_with_dirty_prefixes(
-        cache,
-        cursor,
-        zones,
-        caps,
-        input,
-        dirty_zone_mask,
-        &[],
-    )
-}
-
-/// Select dynamic recognition zones using both bitmask hits and custom [`RecognitionZoneSpec::usn_watch_prefixes`].
-#[must_use]
-pub fn select_dynamic_zones_with_dirty_prefixes<T: ZoneMetaView>(
-    cache: &BTreeMap<String, T>,
-    cursor: &mut usize,
-    zones: &[RecognitionZoneSpec],
-    caps: Option<&CapabilityRegistry>,
-    input: &ZoneProbeInput<'_>,
-    dirty_zone_mask: u32,
-    dirty_prefixes: &[String],
-) -> DynamicZoneSelection {
-    select_dynamic_zones_with_dirty_prefixes_and_volumes(
-        cache,
-        cursor,
-        zones,
-        caps,
-        input,
-        dirty_zone_mask,
-        dirty_prefixes,
-        None,
-    )
-}
-
 /// Select dynamic recognition zones using bitmask hits, custom [`RecognitionZoneSpec::usn_watch_prefixes`],
 /// and per-volume NTFS USN heads across all mounted fixed volumes.
 #[allow(clippy::too_many_arguments)]
@@ -839,8 +783,17 @@ pub fn select_interleaved_zones_with_dirty<T: ZoneMetaView>(
     dirty_zone_mask: u32,
 ) -> ZoneSelection {
     let zones = builtin_recognition_zones(input.cfg);
-    select_dynamic_zones_with_dirty(cache, cursor, &zones, None, input, dirty_zone_mask)
-        .to_builtin_selection()
+    select_dynamic_zones_with_dirty_prefixes_and_volumes(
+        cache,
+        cursor,
+        &zones,
+        None,
+        input,
+        dirty_zone_mask,
+        &[],
+        None,
+    )
+    .to_builtin_selection()
 }
 
 #[cfg(test)]

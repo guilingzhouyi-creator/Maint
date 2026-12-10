@@ -113,9 +113,6 @@ pub(crate) fn collect_companion_snaps(
 pub(crate) struct CompanionTickCtx<'a> {
     pub main_dir: &'a Path,
     pub out_dir: &'a Path,
-    // ALLOW_REASON: retains timezone log path on supervisor context for TZ-scoped companion telemetry.
-    #[allow(dead_code)]
-    pub tz_log: &'a Path,
     pub policy: &'a Policy,
     pub network_stacks: &'a NetworkStacksDoc,
     pub upstream_port: u16,

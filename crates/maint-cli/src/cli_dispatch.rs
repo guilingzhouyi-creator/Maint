@@ -18,11 +18,10 @@ use maint_analytics::logs::{
 use maint_analytics::memcache::{build_maint_mem_cache_report, format_mem_cache_agent_summary};
 use maint_analytics::plan_engine::{
     apply_plan_file, build_plan_from_scan, rollback_plan_file, run_session_lifecycle_op,
-    SessionLifecycleOpts,
+    SessionLifecyclePlanOpts,
 };
 use maint_analytics::sessions_pipeline::{
-    run_session_lifecycle_tick, run_unified_pipeline,
-    SessionLifecycleOpts as SessionLifecycleTickOpts, UnifiedPipelineOpts,
+    run_session_lifecycle_tick, run_unified_pipeline, SessionLifecycleOpts, UnifiedPipelineOpts,
 };
 use maint_core::capabilities::{init_maint_home_with_network, NetworkInitMode};
 use maint_core::config::OutPaths;
@@ -568,7 +567,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 mode.as_str()
             };
             if search.is_some() || matches!(eff_mode, "export-ir" | "seal" | "restore") {
-                let res = run_session_lifecycle_op(&SessionLifecycleOpts {
+                let res = run_session_lifecycle_op(&SessionLifecyclePlanOpts {
                     out_dir: &out_dir,
                     policy: &policy,
                     mode: eff_mode,
@@ -600,7 +599,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                     .filter(|s| !s.is_empty())
                     .map(|s| vec![s.to_owned()])
                     .unwrap_or_default();
-                let rep = run_session_lifecycle_tick(&SessionLifecycleTickOpts {
+                let rep = run_session_lifecycle_tick(&SessionLifecycleOpts {
                     main_dir,
                     home: &home,
                     out_dir: &out_dir,

@@ -302,12 +302,6 @@ fn spec(
     }
 }
 
-/// Neutral baseline returns empty adapters; host-specific adapters are populated via `policy.agent_adapters` or `init --discover`.
-#[must_use]
-pub fn default_agent_adapters() -> Vec<AgentAdapterSpec> {
-    Vec::new()
-}
-
 pub(super) struct AdapterCollectArgs<'a> {
     pub home: &'a Path,
     pub roam_app: &'a Path,

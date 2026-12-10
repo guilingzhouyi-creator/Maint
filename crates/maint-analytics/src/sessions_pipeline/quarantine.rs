@@ -6,10 +6,6 @@ use maint_core::math::round_n;
 use maint_core::sync::write_atomic_utf8;
 use std::path::{Path, PathBuf};
 
-fn move_cross_volume_safe(src: &Path, dst: &Path) -> std::io::Result<()> {
-    maint_win32::move_cross_volume_safe(src, dst, true)
-}
-
 fn purge_expired_session_quarantines(q_base: &Path, ttl_days: u32) {
     let keep_secs = u64::from(ttl_days.max(1)) * 86_400;
     let Ok(rd) = std::fs::read_dir(q_base) else {
@@ -114,7 +110,7 @@ pub(super) fn quarantine_selected_items(
         if std::fs::create_dir_all(&q_sub).is_err() {
             continue;
         }
-        if move_cross_volume_safe(src, &dst).is_ok() {
+        if maint_win32::move_cross_volume_safe(src, &dst, true).is_ok() {
             count += 1;
             bytes = bytes.saturating_add(item.bytes);
             exec_items.push(UnifiedReclaimExecItem {

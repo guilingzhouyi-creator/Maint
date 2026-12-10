@@ -299,15 +299,6 @@ pub fn stop_all_bridges(child: &mut Option<Child>, extra_pids: &[u32]) {
     }
 }
 
-pub fn forward_engine_errors(
-    bridge_err: &Path,
-    offset: &mut u64,
-    svc_log: &Path,
-    chunk_bytes: usize,
-) {
-    forward_engine_errors_for_home(None, None, bridge_err, offset, svc_log, chunk_bytes);
-}
-
 /// Forward engine error deltas via `LoggingPolicy`-governed, redacted, mutex-guarded writer when `main_dir` is provided.
 pub fn forward_engine_errors_for_home(
     main_dir: Option<&Path>,

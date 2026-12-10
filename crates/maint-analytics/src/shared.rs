@@ -2,19 +2,18 @@ use chrono::{DateTime, Utc};
 use maint_core::config::{expand_env_vars, or_pos_f64, Policy};
 use maint_core::math::round_n;
 use maint_core::FastHashMap;
-use maint_win32::filesystem_ntfs::{
-    filetime_to_datetime_utc, get_dir_stats_kernel_simple, remove_tree_safe,
-};
+use maint_win32::filesystem_ntfs::filetime_to_datetime_utc;
 use maint_win32::memory_pdh::{MemCacheDelta, OsMemoryQuick, ProcessTableSoA};
 use maint_win32::network_win::{is_loopback_http_reachable, winhttp_request};
 use maint_win32::os_env::run_command_capture_in_cwd_bounded;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub use maint_core::{val_bool, val_f64, val_i64, val_str, val_str_arr};
 
+#[cfg(test)]
 static EMPTY_CUSTOM_FAMILIES: BTreeMap<String, String> = BTreeMap::new();
 
 /// Unified runtime process-family normalization shared across `audit` and `governor`,
@@ -64,12 +63,6 @@ pub fn classify_process_family_with<'a>(
     }
 }
 
-/// Unified runtime process-family normalization shared across `audit` and `governor`.
-#[must_use]
-pub fn classify_process_family(raw_name: &str) -> &str {
-    classify_process_family_with(raw_name, &EMPTY_CUSTOM_FAMILIES)
-}
-
 /// Shared guard recognizing live Rust-analyzer `proc-macro-srv*` temporary folders.
 #[must_use]
 pub fn is_proc_macro_temp_dir(name: &str, is_dir: bool) -> bool {
@@ -80,53 +73,46 @@ pub fn is_proc_macro_temp_dir(name: &str, is_dir: bool) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case(b"proc-macro-srv"))
 }
 
-/// Shared live compiler detection (`cargo` / `rustc`).
-#[must_use]
-pub fn is_cargo_or_rustc_running(procs: &ProcessTableSoA) -> bool {
-    procs.any_name_lower(|nl| matches!(nl, "cargo" | "cargo.exe" | "rustc" | "rustc.exe"))
-}
-
-/// Shared live language-server detection (`rust-analyzer` / `proc-macro-srv`).
-#[must_use]
-pub fn is_rust_analyzer_running(procs: &ProcessTableSoA) -> bool {
-    procs.any_name_lower(|nl| {
-        matches!(
-            nl,
-            "rust-analyzer"
-                | "rust-analyzer.exe"
-                | "rust-analyzer-proc-macro-srv"
-                | "rust-analyzer-proc-macro-srv.exe"
-        )
-    })
-}
-
-/// Safe directory/file deletion measuring reclaimed MiB from before/after directory stats.
-#[must_use]
-pub fn reclaim_tree_measured(
-    policy: &Policy,
-    target: &Path,
-    contents_only: bool,
-    use_physical: bool,
-) -> (f64, u32) {
-    let measure = |p: &Path| -> u64 {
-        if !p.exists() {
-            return 0;
-        }
-        if p.is_file() {
-            return p.metadata().map(|m| m.len()).unwrap_or(0);
-        }
-        let st = get_dir_stats_kernel_simple(p, use_physical);
-        if use_physical {
-            st.physical_bytes
-        } else {
-            st.logical_bytes
-        }
-    };
-    let before = measure(target);
-    let skipped = remove_tree_safe(policy, target, contents_only).unwrap_or(1);
-    let after = measure(target);
-    let freed_mb = round_n(before.saturating_sub(after) as f64 / 1_048_576.0, 2);
-    (freed_mb, skipped)
+/// Parse external local inference `/health` metrics across snake_case and camelCase schemas.
+pub(crate) fn parse_inference_health_metrics(hv: &Value) -> (u64, usize, f64, f64) {
+    // INTEROP_EXTERNAL: external local inference server /health payload accepts snake_case and camelCase keys.
+    let active_req = hv
+        .get("active_requests")
+        .or_else(|| hv.get("activeRequests"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    // INTEROP_EXTERNAL: external inference server loaded model list.
+    let loaded_cnt = hv
+        .get("loaded_models")
+        .or_else(|| hv.get("loadedModels"))
+        .and_then(Value::as_array)
+        .map_or_else(
+            || {
+                let emb = hv
+                    .get("embed_ready")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let rnk = hv
+                    .get("rerank_ready")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                usize::from(emb) + usize::from(rnk)
+            },
+            Vec::len,
+        );
+    // INTEROP_EXTERNAL: external inference server idle duration.
+    let idle_sec = hv
+        .get("idle_sec")
+        .or_else(|| hv.get("idleSec"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    // INTEROP_EXTERNAL: external inference server VRAM allocation metric.
+    let vram_mb = hv
+        .get("vram_allocated_mb")
+        .or_else(|| hv.get("vramMb"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    (active_req, loaded_cnt, idle_sec, vram_mb)
 }
 
 pub(crate) struct BootSnapshotInput<'a> {
@@ -440,8 +426,12 @@ pub fn execute_custom_measures_for_phase(
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_process_family, classify_process_family_with};
+    use super::{classify_process_family_with, EMPTY_CUSTOM_FAMILIES};
     use std::collections::BTreeMap;
+
+    fn classify_process_family(raw_name: &str) -> &str {
+        classify_process_family_with(raw_name, &EMPTY_CUSTOM_FAMILIES)
+    }
 
     #[test]
     fn classify_process_family_normalizes_general_dev_runtimes() {

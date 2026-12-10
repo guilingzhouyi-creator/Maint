@@ -33,13 +33,12 @@ use maint_analytics::logs::{
 use maint_analytics::memcache::build_maint_mem_cache_report;
 use maint_analytics::plan_engine::{
     apply_plan_file, build_plan_from_scan_opts, rollback_plan_file, run_session_lifecycle_op,
-    PlanBuildOpts, PlanTarget, SessionLifecycleOpts,
+    PlanBuildOpts, PlanTarget, SessionLifecyclePlanOpts,
 };
 use maint_analytics::probe_engine::{discover_autogc_candidate_paths, preview_mcp_probe};
 use maint_analytics::session_lifecycle::evaluate_session_lifecycle_due;
 use maint_analytics::sessions_pipeline::{
-    run_session_lifecycle_tick, run_unified_pipeline,
-    SessionLifecycleOpts as SessionLifecycleTickOpts, UnifiedPipelineOpts,
+    run_session_lifecycle_tick, run_unified_pipeline, SessionLifecycleOpts, UnifiedPipelineOpts,
 };
 #[cfg(feature = "telemetry-digest")]
 use maint_analytics::telemetry_digest::{
@@ -59,6 +58,7 @@ use maint_core::rules::{
     RuleMatcherSpec,
 };
 use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
+use maint_core::{mcp_ro_annotations as annotations_ro, rpc_err, rpc_ok};
 use maint_sessions::sessions_catalog::{
     export_normalized_ir_jsonl, list_cold_archives, open_sessions_catalog_readonly,
     query_recent_subagent_sessions, search_sessions_fts,
@@ -291,34 +291,6 @@ fn compute_exposure_context(
         telemetry_enabled: pol.telemetry_digest.enabled,
         schema_discovery_enabled: pol.telemetry_digest.schema_discovery_enabled,
     }
-}
-
-fn rpc_ok(id: Value, result: Value) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result,
-    })
-}
-
-fn rpc_err(id: Value, code: i64, message: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": {
-            "code": code,
-            "message": message,
-        }
-    })
-}
-
-fn annotations_ro() -> Value {
-    json!({
-        "readOnlyHint": true,
-        "destructiveHint": false,
-        "idempotentHint": true,
-        "openWorldHint": false
-    })
 }
 
 fn annotations_mut(destructive: bool, idempotent: bool) -> Value {

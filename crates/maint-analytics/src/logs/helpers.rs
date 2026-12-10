@@ -11,10 +11,6 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub(super) fn trim_char_limit(s: &str, max_chars: usize) -> String {
-    maint_core::truncate_chars_ellipsis(s, max_chars)
-}
-
 pub(super) fn read_tail_lines(path: &Path, max_lines: usize) -> Vec<String> {
     if !path.is_file() || max_lines == 0 {
         return Vec::new();

@@ -13,7 +13,7 @@ use maint_win32::filesystem_ntfs::{
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -677,37 +677,6 @@ where
         verified_sha256: verify_sha256,
         restored_paths,
     })
-}
-
-/// Inspect cold archive entries in `sessions-catalog.sqlite` without reading `.maintpack` files.
-pub fn open_readonly_pack_manifest(pack_path: &Path) -> Result<ColdPackManifest> {
-    let mut f = File::open(pack_path).map_err(|source| MaintError::IoPath {
-        path: pack_path.to_path_buf(),
-        source,
-    })?;
-    let mut prefix = [0u8; 4096];
-    let n = f.read(&mut prefix).map_err(MaintError::Io)?;
-    if n < PACK_MAGIC.len() + 4 || &prefix[..PACK_MAGIC.len()] != PACK_MAGIC {
-        return Err(MaintError::InvalidConfig(
-            "invalid .maintpack header".to_owned(),
-        ));
-    }
-    let lb: [u8; 4] = prefix[PACK_MAGIC.len()..PACK_MAGIC.len() + 4]
-        .try_into()
-        .map_err(|_| MaintError::InvalidConfig("truncated .maintpack header".to_owned()))?;
-    let man_len = u32::from_le_bytes(lb) as usize;
-    let total_need = PACK_MAGIC.len() + 4 + man_len;
-    let mut full = Vec::with_capacity(total_need);
-    full.extend_from_slice(&prefix[..n]);
-    if full.len() < total_need {
-        let rem = total_need - full.len();
-        let mut tail = vec![0u8; rem];
-        f.read_exact(&mut tail).map_err(MaintError::Io)?;
-        full.extend_from_slice(&tail);
-    }
-    let manifest: ColdPackManifest =
-        serde_json::from_slice(&full[PACK_MAGIC.len() + 4..total_need])?;
-    Ok(manifest)
 }
 
 #[cfg(test)]

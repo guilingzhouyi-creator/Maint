@@ -7,7 +7,7 @@ use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::error::Result;
 use maint_core::store::RollingStore;
 use maint_core::{now_iso_utc, FastHashMap, OutPaths};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -27,14 +27,6 @@ pub struct PushDispatchOutcome {
     pub otlp_attempted: usize,
     #[serde(rename = "otlpSucceeded")]
     pub otlp_succeeded: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-#[serde(default)]
-pub struct PushCursorMeta {
-    pub seq: u64,
-    #[serde(rename = "emittedAtUtc")]
-    pub emitted_at_utc: String,
 }
 
 fn next_push_seq(out_dir: &Path) -> u64 {

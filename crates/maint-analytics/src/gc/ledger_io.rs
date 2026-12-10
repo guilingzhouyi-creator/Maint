@@ -122,11 +122,6 @@ pub fn gc_category_from_title_with_rules(
     fallback.to_owned()
 }
 
-#[must_use]
-pub fn gc_category_from_title(title: &str, fallback: &str) -> String {
-    gc_category_from_title_with_rules(title, fallback, &[])
-}
-
 /// Category mapping for Invoke-Clean log backfill with configurable pattern overrides.
 #[must_use]
 pub fn gc_clean_category_name_with_rules(

@@ -268,12 +268,6 @@ pub fn pull_usage_csv_with_args(
     }
 }
 
-/// Spawn `magpie.com usage --csv` cleanly with bounded timeout and UTF-8 capture.
-#[must_use]
-pub fn pull_magpie_usage_csv(magpie_bin: &str, window: &str, timeout_sec: f64) -> String {
-    pull_usage_csv_with_args(magpie_bin, &[], window, timeout_sec)
-}
-
 pub fn pull_magpie_usage_incremental_with_args(
     con: &Connection,
     magpie_bin: &str,

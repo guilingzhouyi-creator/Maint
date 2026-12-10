@@ -393,7 +393,15 @@ fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
                     .ok();
             }
             Err(e) => {
-                eprintln!("[telemetry_push] SSE TcpListener bind {bind_addr} failed: {e}");
+                let msg = format!("SSE TcpListener bind {bind_addr} failed: {e}");
+                maint_core::logging::append_rotating_component_lines(
+                    &OutPaths::new(&shared.out_dir).maintenance_log(),
+                    "telemetry_push",
+                    "WARN",
+                    [msg.as_str()],
+                    2 * 1024 * 1024,
+                    3,
+                );
             }
         }
     }
@@ -408,7 +416,15 @@ fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
                 Some(srv)
             }
             Err(e) => {
-                eprintln!("[telemetry_push] TelemetryPipeListener bind {pn} failed: {e}");
+                let msg = format!("TelemetryPipeListener bind {pn} failed: {e}");
+                maint_core::logging::append_rotating_component_lines(
+                    &OutPaths::new(&shared.out_dir).maintenance_log(),
+                    "telemetry_push",
+                    "WARN",
+                    [msg.as_str()],
+                    2 * 1024 * 1024,
+                    3,
+                );
                 None
             }
         }

@@ -13,28 +13,6 @@ pub trait LockPort: Send + Sync {
     ) -> Result<()>;
 }
 
-/// Typed convenience wrapper over [`LockPort::with_lock`] returning arbitrary values.
-pub fn with_lock_port<T, F>(
-    lock: &dyn LockPort,
-    name: &str,
-    timeout_ms: u32,
-    mut action: F,
-) -> Result<T>
-where
-    F: FnMut() -> Result<T>,
-{
-    let mut slot: Option<T> = None;
-    lock.with_lock(name, timeout_ms, &mut || {
-        slot = Some(action()?);
-        Ok(())
-    })?;
-    slot.ok_or_else(|| {
-        crate::error::MaintError::InvalidConfig(format!(
-            "lock callback completed without output for `{name}`"
-        ))
-    })
-}
-
 /// Token / privilege inspection port.
 pub trait PrivilegePort: Send + Sync {
     fn is_elevated(&self) -> bool;

@@ -16,7 +16,6 @@ use maint_core::error::Result;
 use maint_core::sync::write_atomic_utf8;
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
 use winreg::enums::HKEY_LOCAL_MACHINE;
 use winreg::RegKey;
 
@@ -279,16 +278,6 @@ pub fn set_doh_resolver_with(
     Ok(0)
 }
 
-pub fn set_doh_resolver(setup_dir: &Path, archive_dir: &Path, opts: DohApplyOpts) -> Result<i32> {
-    let ports_p = setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON);
-    let doh_p = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
-    set_doh_resolver_with(
-        &DohPaths::with_files(setup_dir, archive_dir, &ports_p, &doh_p),
-        opts,
-        &NetworkProfileCfg::default(),
-    )
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct DohRestoreOpts {
     pub quiet: bool,
@@ -475,20 +464,6 @@ pub fn restore_dns_baseline_with(
     );
     let _ = opts.quiet;
     Ok(if ok { 0 } else { 1 })
-}
-
-pub fn restore_dns_baseline(
-    setup_dir: &Path,
-    archive_dir: &Path,
-    opts: DohRestoreOpts,
-) -> Result<i32> {
-    let ports_p = setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON);
-    let doh_p = archive_dir.join(maint_core::config::catalog::FILE_DNS_DOH_CONFIG_JSON);
-    restore_dns_baseline_with(
-        &DohPaths::with_files(setup_dir, archive_dir, &ports_p, &doh_p),
-        opts,
-        &NetworkProfileCfg::default(),
-    )
 }
 
 #[cfg(test)]
