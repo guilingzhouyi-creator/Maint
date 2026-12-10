@@ -115,8 +115,8 @@ jobs:
 
       - name: Verify feature powerset permutations (cargo-hack)
         run: |
-          cargo hack check --locked --no-dev-deps -p maint-core -p maint-win32 -p maint-sessions -p maint-analytics -p maintd-user -p maintd-sys --feature-powerset --depth 2
-          cargo hack check --locked --no-dev-deps -p maint-cli --each-feature
+          cargo hack check --locked -p maint-core -p maint-win32 -p maint-sessions -p maint-analytics -p maintd-user -p maintd-sys --feature-powerset --depth 2
+          cargo hack check --locked -p maint-cli --each-feature
 
   lint-and-test:
     name: Format, Multi-Feature Clippy & Tests

@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 /// Read live Open Bus `(telemetryPushEndpoint, telemetryPipeName)` from `daemon-user-state.json`.
+#[cfg(feature = "telemetry-digest")]
 pub(crate) fn read_live_telemetry_binding(out_dir: &Path) -> (Option<String>, Option<String>) {
     let state_val: Option<Value> =
         maint_core::sync::read_json_no_bom(&maint_core::OutPaths::new(out_dir).daemon_user_state())
