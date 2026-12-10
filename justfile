@@ -50,11 +50,21 @@ hygiene:
 compat-diff base="origin/main":
     cargo run --bin maint-dev --features dev-ops -- compat diff --base {{base}} --format md
 
-# Verify Cargo.toml / workspace dependency isolation and unused deps
+# Verify Cargo.toml / workspace dependency isolation, duplicate versions, and unused deps
 isolation-audit:
     cargo metadata --format-version 1 --locked --no-deps | Out-Null
     cargo test -p maint-core --lib compat --quiet
+    cargo tree --locked -p maint-core --all-features --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(windows|windows-sys|winreg) ' | ForEach-Object { throw "maint-core leaked OS dep: $_" }
+    cargo tree --locked -p maintd-user --no-default-features --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-sessions|rusqlite|libsqlite3-sys|zstd|blake3|fastcdc|parking_lot) ' | ForEach-Object { throw "maintd-user(minimal) leaked dep: $_" }
+    cargo tree --locked -p maintd-user --features mimalloc-alloc --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-sessions|rusqlite|libsqlite3-sys|zstd|blake3|fastcdc|parking_lot) ' | ForEach-Object { throw "maintd-user leaked dep: $_" }
+    cargo tree --locked -p maintd-sys --all-features --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-analytics|maint-sessions|rusqlite|rayon|zstd|blake3) ' | ForEach-Object { throw "maintd-sys leaked dep: $_" }
+    cargo tree --locked -p maint-cli --features mimalloc-alloc --edges normal --prefix none --format "{p}" | Select-String -Pattern '^parking_lot ' | ForEach-Object { throw "maint-cli leaked dep: $_" }
     if (Get-Command cargo-machete -ErrorAction SilentlyContinue) { cargo machete --skip-target-dir }
+    if ((Test-Path sgconfig.yml) -and (Get-Command ast-grep -ErrorAction SilentlyContinue)) { ast-grep scan --error }
+
+# Prebuild maint-dev (release-dev) for instant pre-commit/pre-push hook execution
+build-dev:
+    cargo build --profile release-dev --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
 
 # Run full preflight gate via maint-dev
 preflight:
@@ -65,6 +75,31 @@ build-prod:
     cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
     cargo build --release --locked -p maintd-user --bin maintd-user --features mimalloc-alloc
     cargo build --release --locked -p maintd-sys --bin maintd-sys --features mimalloc-alloc
+
+# Build production Release binaries and enforce PE32+ + benches/baseline.json size SLAs
+size-gate: build-prod
+    cargo run --bin maint-dev --features dev-ops -- bench --binaries-only --exe-path target/release/maint.exe
+
+# Inspect duplicate crate versions in Cargo.lock
+dup-deps:
+    cargo tree -d --locked --edges normal
+
+# Inspect .text binary bloat breakdown across all 3 release binaries (via release-dev symbols)
+bloat-audit:
+    if (Get-Command cargo-bloat -ErrorAction SilentlyContinue) { cargo bloat --profile release-dev --locked -p maint-cli --bin maint --features mimalloc-alloc --crates -n 20; cargo bloat --profile release-dev --locked -p maintd-user --bin maintd-user --features mimalloc-alloc --crates -n 15; cargo bloat --profile release-dev --locked -p maintd-sys --bin maintd-sys --features mimalloc-alloc --crates -n 15 } else { Write-Error "cargo-bloat not installed" }
+
+# Run ast-grep structural Rust architecture rules
+ast-audit:
+    ast-grep scan --error
+
+# Validate GitHub Actions workflows locally (syntax + security)
+workflow-audit:
+    actionlint
+    zizmor --no-progress .github/workflows/
+
+# Run targeted mutation tests on security/compat core (git diff vs origin/main or full scoped config)
+mutants-check base="origin/main":
+    cargo mutants --config .config/mutants.toml --in-diff (git diff {{base}} -- . ':!*.md') --baseline skip
 
 # Install repo-local .githooks into core.hooksPath
 install-hooks:

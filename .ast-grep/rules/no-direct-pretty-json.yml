@@ -1,0 +1,24 @@
+id: no-direct-pretty-json
+language: Rust
+severity: error
+message: "Direct `to_string_pretty` / `to_writer_pretty` instantiates per-type `PrettyFormatter` binary bloat."
+note: "Use `maint_core::to_pretty_json(&val)` instead."
+files:
+  - "crates/*/src/**/*.rs"
+ignores:
+  - "crates/maint-core/src/json_val.rs"
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  any:
+    - pattern: serde_json::to_string_pretty($$$)
+    - pattern: serde_json::to_writer_pretty($$$)
+    - pattern: to_string_pretty($$$)
+    - pattern: to_writer_pretty($$$)
+  not:
+    inside:
+      kind: mod_item
+      has:
+        kind: attribute_item
+        regex: "cfg\\(\\s*test\\s*\\)"
+      stopBy: end

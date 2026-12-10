@@ -1,9 +1,10 @@
 #!/usr/bin/env sh
-# Fast pre-commit hygiene gate for pc-maintenance-rs.
+# Shift-left pre-commit hygiene & incremental gate for pc-maintenance-rs.
 # Bypass intentionally only for emergencies: SKIP_PRE_COMMIT=1 git commit ...
 set -eu
 
 if [ "${SKIP_PRE_COMMIT:-0}" = "1" ]; then
+    echo "pre-commit: WARNING bypassed via SKIP_PRE_COMMIT=1" >&2
     exit 0
 fi
 
@@ -23,81 +24,129 @@ if [ -n "$FORBIDDEN" ]; then
     exit 1
 fi
 
-# 2. Check UTF-8 clean (no BOM), no trailing whitespace on source/config, & no local file:/// URIs
-MD_FILES="$(printf '%s\n' "$STAGED" | grep -E '\.md$' || true)"
-if [ -n "$MD_FILES" ]; then
-    if [ -x "$REPO_ROOT/target/release/maint.exe" ]; then
-        "$REPO_ROOT/target/release/maint.exe" docs-verify --setup-dir "$REPO_ROOT" >/dev/null
-    elif command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
-        printf '%s\n' "$MD_FILES" | python3 - <<'PY'
-import pathlib, re, sys
+# 2. Check UTF-8 clean (no BOM), LF line endings (.gitattributes), no trailing whitespace, no file:/// URIs, & bilingual parity
+if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+    printf '%s\n' "$STAGED" | python3 - <<'PY'
+import os, pathlib, re, sys
+
 uri_re = re.compile(r'\]\(file:///|file:///(?:[A-Za-z]:[/\\]|Users/|home/|root/|mnt/|wsl)')
+lf_exts = {'.rs', '.toml', '.yml', '.yaml', '.md', '.json', '.sh'}
+uri_exts = {'.md', '.yml', '.yaml', '.toml', '.ps1', '.sh', '.py'}
+ws_exts = {'.rs', '.toml', '.yml', '.yaml', '.json', '.ps1', '.sh'}
+bilingual_roots = {'README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'CODE_OF_CONDUCT.md', 'SUPPORT.md', 'CHANGELOG.md'}
+
+staged = [line.strip().replace('\\', '/') for line in sys.stdin if line.strip()]
+staged_set = set(staged)
 bad = []
-for raw_path in sys.stdin:
-    p = pathlib.Path(raw_path.strip())
+
+for rel in staged:
+    p = pathlib.Path(rel)
     if not p.is_file():
         continue
     raw = p.read_bytes()
     if raw.startswith(b'\xef\xbb\xbf'):
-        bad.append(f'{p}: UTF-8 BOM detected')
-    txt = raw.decode('utf-8', errors='strict')
+        bad.append(f'{rel}: UTF-8 BOM detected')
+        continue
+    try:
+        txt = raw.decode('utf-8', errors='strict')
+    except UnicodeDecodeError as exc:
+        bad.append(f'{rel}: invalid UTF-8 ({exc})')
+        continue
     if '\ufeff' in txt:
-        bad.append(f'{p}: U+FEFF detected')
-    if uri_re.search(txt):
-        bad.append(f'{p}: local file:/// URI detected')
+        bad.append(f'{rel}: U+FEFF detected')
+
+    ext = p.suffix.lower()
+    is_hook = rel.startswith('.githooks/')
+    if is_hook or ext in lf_exts or p.name in {'justfile', '.editorconfig', '.gitattributes'}:
+        if b'\r\n' in raw:
+            bad.append(f'{rel}: CRLF line endings violate .gitattributes LF policy')
+    if ext in uri_exts and uri_re.search(txt):
+        bad.append(f'{rel}: forbidden local file:/// URI detected')
+    if ext in ws_exts:
+        for idx, ln in enumerate(txt.splitlines(), 1):
+            if ln.endswith((' ', '\t')):
+                bad.append(f'{rel}:{idx}: trailing whitespace')
+                break
+
+if os.environ.get('ALLOW_SINGLE_LANG', '0') != '1':
+    for rel in staged:
+        if rel.startswith('docs/releases/'):
+            continue
+        is_doc_root = rel in bilingual_roots or rel.replace('.zh-CN.md', '.md') in bilingual_roots
+        is_docs_tree = rel.startswith('docs/') and rel.endswith('.md')
+        if not (is_doc_root or is_docs_tree):
+            continue
+        if rel.endswith('.zh-CN.md'):
+            pair = rel[:-len('.zh-CN.md')] + '.md'
+        elif rel.endswith('.md'):
+            pair = rel[:-len('.md')] + '.zh-CN.md'
+        else:
+            continue
+        if pathlib.Path(pair).is_file() and pair not in staged_set:
+            bad.append(f'{rel}: bilingual pair `{pair}` is not staged (set ALLOW_SINGLE_LANG=1 to bypass intentionally)')
+
 if bad:
     print('\n'.join(bad), file=sys.stderr)
     sys.exit(1)
 PY
-    fi
 fi
 
-# Reject UTF-8 BOM & trailing whitespace on staged source/config files
-TEXT_CHECK="$(printf '%s\n' "$STAGED" | grep -E '\.(rs|toml|yml|yaml|json|ps1|sh)$' || true)"
-if [ -n "$TEXT_CHECK" ] && command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
-    printf '%s\n' "$TEXT_CHECK" | python3 - <<'PY'
-import pathlib, sys
-bad = []
-for raw_path in sys.stdin:
-    p = pathlib.Path(raw_path.strip())
-    if not p.is_file():
-        continue
-    raw = p.read_bytes()
-    if raw.startswith(b'\xef\xbb\xbf'):
-        bad.append(f'{p}: UTF-8 BOM detected')
-    txt = raw.decode('utf-8', errors='strict')
-    for idx, ln in enumerate(txt.splitlines(), 1):
-        if ln.endswith((' ', '\t')):
-            bad.append(f'{p}:{idx}: trailing whitespace')
-            break
-if bad:
-    print('\n'.join(bad), file=sys.stderr)
-    sys.exit(1)
-PY
+MD_FILES="$(printf '%s\n' "$STAGED" | grep -E '\.md$' || true)"
+if [ -n "$MD_FILES" ] && [ -x "$REPO_ROOT/target/release/maint.exe" ]; then
+    "$REPO_ROOT/target/release/maint.exe" docs-verify --setup-dir "$REPO_ROOT" >/dev/null
 fi
 
-# 3. Fast format check on staged Rust files
+# 3. Fast format check & structural AST lint on staged Rust files
 RS_FILES="$(printf '%s\n' "$STAGED" | grep -E '\.rs$' || true)"
 if [ -n "$RS_FILES" ] && command -v rustfmt >/dev/null 2>&1; then
     printf '%s\n' "$RS_FILES" | xargs rustfmt --edition 2021 --check
 fi
+if [ -n "$RS_FILES" ] && [ -f "$REPO_ROOT/sgconfig.yml" ] && command -v ast-grep >/dev/null 2>&1; then
+    printf '%s\n' "$RS_FILES" | xargs ast-grep scan --error
+fi
 
-# 4. Incremental compat & isolation gate when maint-dev is already built
-CODE_OR_POLICY="$(printf '%s\n' "$STAGED" | grep -E '^(crates/|Cargo\.toml$|deny\.toml$|[Jj]ustfile$|\.github/|\.githooks/)' || true)"
-if [ -n "$CODE_OR_POLICY" ]; then
-    if [ -x "$REPO_ROOT/target/release-dev/maint-dev.exe" ]; then
-        "$REPO_ROOT/target/release-dev/maint-dev.exe" compat diff --base HEAD --format json >/dev/null
-    elif [ -x "$REPO_ROOT/target/debug/maint-dev.exe" ]; then
-        "$REPO_ROOT/target/debug/maint-dev.exe" compat diff --base HEAD --format json >/dev/null
+# 4. Incremental typo check on staged files when typos is installed
+if command -v typos >/dev/null 2>&1 && [ -f "$REPO_ROOT/typos.toml" ]; then
+    TEXT_FOR_TYPOS="$(printf '%s\n' "$STAGED" | grep -E '\.(rs|md|toml|yml|yaml|ps1|sh|py)$' || true)"
+    if [ -n "$TEXT_FOR_TYPOS" ]; then
+        printf '%s\n' "$TEXT_FOR_TYPOS" | xargs typos --config "$REPO_ROOT/typos.toml"
     fi
 fi
 
-# 5. Baseline SLA anti-relaxation gate when benches/baseline.json is staged
+# 5. Lockfile parity check when Cargo.toml or Cargo.lock is staged
+CARGO_TOUCHED="$(printf '%s\n' "$STAGED" | grep -E '(^|/)Cargo\.(toml|lock)$' || true)"
+if [ -n "$CARGO_TOUCHED" ]; then
+    cargo metadata --format-version 1 --locked --no-deps >/dev/null
+fi
+
+# 6. Incremental compat, isolation & baseline-lock gate (never silently skip when code/policy/baseline changed)
+CODE_OR_POLICY="$(printf '%s\n' "$STAGED" | grep -E '^(crates/|Cargo\.toml$|deny\.toml$|[Jj]ustfile$|\.github/|\.githooks/)' || true)"
 BASELINE_STAGED="$(printf '%s\n' "$STAGED" | grep -E '^benches/baseline\.json$' || true)"
-if [ -n "$BASELINE_STAGED" ]; then
+if [ -n "$CODE_OR_POLICY" ] || [ -n "$BASELINE_STAGED" ]; then
+    MAINT_DEV_BIN=""
     if [ -x "$REPO_ROOT/target/release-dev/maint-dev.exe" ]; then
-        "$REPO_ROOT/target/release-dev/maint-dev.exe" bench --check-baseline --base HEAD --format json >/dev/null
+        MAINT_DEV_BIN="$REPO_ROOT/target/release-dev/maint-dev.exe"
     elif [ -x "$REPO_ROOT/target/debug/maint-dev.exe" ]; then
-        "$REPO_ROOT/target/debug/maint-dev.exe" bench --check-baseline --base HEAD --format json >/dev/null
+        MAINT_DEV_BIN="$REPO_ROOT/target/debug/maint-dev.exe"
+    elif [ "${MAINT_HOOK_AUTOBUILD:-1}" = "1" ]; then
+        echo "pre-commit: building maint-dev.exe for incremental compat/baseline gate..." >&2
+        cargo build --locked -p maint-cli --bin maint-dev --features dev-ops
+        MAINT_DEV_BIN="$REPO_ROOT/target/debug/maint-dev.exe"
+    else
+        echo "pre-commit: maint-dev.exe missing and MAINT_HOOK_AUTOBUILD=0; run 'just build-dev' first." >&2
+        exit 1
     fi
+
+    if [ -n "$CODE_OR_POLICY" ]; then
+        "$MAINT_DEV_BIN" compat diff --base HEAD --format json >/dev/null
+    fi
+    if [ -n "$BASELINE_STAGED" ]; then
+        "$MAINT_DEV_BIN" bench --check-baseline --base HEAD --format json >/dev/null
+    fi
+fi
+
+# 7. Fast SSOT drift check when CON-* rules or config schemas are staged
+SSOT_TOUCHED="$(printf '%s\n' "$STAGED" | grep -E '^(crates/maint-analytics/src/audit/rules\.rs$|crates/maint-core/src/config/)' || true)"
+if [ -n "$SSOT_TOUCHED" ]; then
+    cargo test -p maint-analytics --test ssot_drift --quiet
 fi

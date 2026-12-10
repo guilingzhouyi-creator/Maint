@@ -1,6 +1,6 @@
 {
   "schema": 2,
-  "updatedAtUtc": "2026-12-10T05:30:00Z",
+  "updatedAtUtc": "2026-12-10T14:52:00Z",
   "tolerance": {
     "microDriftPct": 20.0,
     "microRegressionPct": 35.0,
@@ -15,19 +15,19 @@
   },
   "binaries": {
     "maint.exe": {
-      "baselineBytes": 10315264,
-      "warnBytes": 10450000,
-      "maxBytes": 10500000
+      "baselineBytes": 10250752,
+      "warnBytes": 10370000,
+      "maxBytes": 10440000
     },
     "maintd-sys.exe": {
       "baselineBytes": 3174912,
-      "warnBytes": 3350000,
-      "maxBytes": 3500000
+      "warnBytes": 3340000,
+      "maxBytes": 3480000
     },
     "maintd-user.exe": {
       "baselineBytes": 5388288,
-      "warnBytes": 5750000,
-      "maxBytes": 6000000
+      "warnBytes": 5720000,
+      "maxBytes": 5950000
     }
   },
   "microbenchmarks": {
@@ -189,9 +189,9 @@
   },
   "sandboxCli": {
     "cli_capabilities_jsonl": {
-      "baselineMs": 144.55,
-      "warnMs": 200.0,
-      "maxMs": 280.0
+      "baselineMs": 97.87,
+      "warnMs": 160.0,
+      "maxMs": 240.0
     },
     "cli_help": {
       "baselineMs": 26.59,
@@ -214,9 +214,9 @@
       "maxMs": 2000.0
     },
     "sandbox_init_discover": {
-      "baselineMs": 166.21,
-      "warnMs": 300.0,
-      "maxMs": 1200.0
+      "baselineMs": 105.93,
+      "warnMs": 200.0,
+      "maxMs": 900.0
     },
     "sandbox_memcache_3072_report": {
       "baselineMs": 31.52,

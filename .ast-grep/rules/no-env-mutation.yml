@@ -1,0 +1,23 @@
+id: no-env-mutation
+language: Rust
+severity: error
+message: "Process-wide env mutation (`set_var` / `remove_var`) is race-prone and UB-hazardous in Rust 2024."
+note: "Pass explicit config values or use `Command::env` / `Command::env_remove`."
+files:
+  - "crates/*/src/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  any:
+    - pattern: std::env::set_var($$$)
+    - pattern: std::env::remove_var($$$)
+    - pattern: env::set_var($$$)
+    - pattern: env::remove_var($$$)
+  not:
+    inside:
+      kind: mod_item
+      has:
+        kind: attribute_item
+        regex: "cfg\\(\\s*test\\s*\\)"
+      stopBy: end

@@ -1,0 +1,25 @@
+id: no-direct-command-new
+language: Rust
+severity: error
+message: "Direct `Command::new` spawn prohibited outside `maint-win32` / `maint-cli`."
+note: "Route subprocess invocation through `maint_win32::hidden_command` or a PAL boundary."
+files:
+  - "crates/maint-core/src/**/*.rs"
+  - "crates/maint-sessions/src/**/*.rs"
+  - "crates/maint-analytics/src/**/*.rs"
+  - "crates/maintd-user/src/**/*.rs"
+  - "crates/maintd-sys/src/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  any:
+    - pattern: std::process::Command::new($$$)
+    - pattern: Command::new($$$)
+  not:
+    inside:
+      kind: mod_item
+      has:
+        kind: attribute_item
+        regex: "cfg\\(\\s*test\\s*\\)"
+      stopBy: end

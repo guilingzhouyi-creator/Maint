@@ -1,0 +1,25 @@
+id: no-eprintln-in-libs
+language: Rust
+severity: error
+message: "Library crates must not emit raw `eprintln!` to stderr (corrupts MCP JSON-RPC / windowless daemons)."
+note: "Route warnings through `maint_core::logging` or return typed `MaintError`."
+files:
+  - "crates/maint-core/src/**/*.rs"
+  - "crates/maint-win32/src/**/*.rs"
+  - "crates/maint-sessions/src/**/*.rs"
+  - "crates/maint-analytics/src/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  kind: macro_invocation
+  has:
+    field: macro
+    regex: "^eprintln$"
+  not:
+    inside:
+      kind: mod_item
+      has:
+        kind: attribute_item
+        regex: "cfg\\(\\s*test\\s*\\)"
+      stopBy: end

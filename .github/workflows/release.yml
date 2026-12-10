@@ -176,6 +176,15 @@ jobs:
           $sbomOut = Join-Path 'dist' ("maint-v{0}-sbom.cdx.json" -f $ver)
           $py = @'
           import datetime, json, re, subprocess, sys
+          meta_raw = subprocess.check_output(
+              ['cargo', 'metadata', '--locked', '--format-version', '1'],
+              text=True,
+          )
+          meta = json.loads(meta_raw)
+          license_map = {
+              (p['name'], p['version']): p.get('license')
+              for p in meta.get('packages', [])
+          }
           crates_map = {}
           for pkg in ('maint-cli', 'maintd-user', 'maintd-sys'):
               out = subprocess.check_output(
@@ -202,10 +211,9 @@ jobs:
                   'version': version,
                   'purl': f'pkg:cargo/{name}@{version}',
               }
-              comps.append(comp)
-              }
-              if p.get('license'):
-                  comp['licenses'] = [{'expression': p['license']}]
+              lic = license_map.get((name, version))
+              if lic:
+                  comp['licenses'] = [{'expression': lic}]
               comps.append(comp)
           bom = {
               'bomFormat': 'CycloneDX',

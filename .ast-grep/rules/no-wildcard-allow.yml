@@ -1,0 +1,23 @@
+id: no-wildcard-allow
+language: Rust
+severity: error
+message: "Wildcard lint suppression (`allow(warnings)` / `allow(clippy::all)` / crate-level `#![allow]`) is forbidden."
+note: "Fix the underlying diagnostic or document a narrowly scoped lint with `// ALLOW_REASON:`."
+files:
+  - "crates/*/src/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  any:
+    - kind: attribute_item
+      regex: "allow\\([^)]*(warnings|clippy::all|clippy::restriction|clippy::pedantic)"
+    - kind: inner_attribute_item
+      regex: "allow\\("
+  not:
+    inside:
+      kind: mod_item
+      has:
+        kind: attribute_item
+        regex: "cfg\\(\\s*test\\s*\\)"
+      stopBy: end

@@ -56,6 +56,13 @@ cloned_instead_of_copied = "deny"
 manual_assert = "deny"
 unused_async = "deny"
 unnecessary_safety_comment = "deny"
+implicit_clone = "deny"
+lossy_float_literal = "deny"
+str_to_string = "deny"
+fn_params_excessive_bools = "deny"
+needless_pass_by_ref_mut = "deny"
+unnecessary_self_imports = "deny"
+mutex_atomic = "deny"
 
 [workspace.dependencies]
 maint-core = { path = "crates/maint-core" }
@@ -87,7 +94,7 @@ thiserror = "2.0"
 windows = "0.62"
 windows-sys = "0.61"
 winreg = "0.56"
-zstd = { version = "0.14", default-features = false, features = ["arrays", "zdict_builder"] }
+zstd = { version = "0.14", default-features = false, features = ["arrays"] }
 
 [profile.dev.package.libsqlite3-sys]
 opt-level = 2

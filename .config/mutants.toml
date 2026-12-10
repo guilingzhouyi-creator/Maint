@@ -1,0 +1,15 @@
+# Scoped mutation-testing profile for `cargo mutants` (`cargo-mutants v27+`)
+# Run full high-risk gate: `just mutants-check` or `cargo mutants --in-diff <patch>`
+examine_globs = [
+  "crates/maint-core/src/compat/*.rs",
+  "crates/maint-core/src/redaction.rs",
+  "crates/maint-core/src/rules.rs",
+  "crates/maint-core/src/prefix_trie.rs",
+]
+exclude_globs = [
+  "**/tests.rs",
+  "**/tests/**",
+]
+additional_cargo_test_args = ["--features", "maint-core/testing"]
+timeout_multiplier = 2.0
+minimum_test_timeout = 30.0
