@@ -191,14 +191,34 @@ where
     /// Parse all valid JSONL entries in order, tolerating UTF-8 BOM and blank/corrupt lines.
     #[must_use]
     pub fn read_all(&self) -> Vec<T> {
-        let Ok(raw) = fs::read_to_string(&self.path) else {
+        let Ok(raw) = fs::read(&self.path) else {
             return Vec::new();
         };
-        crate::sync::strip_utf8_bom(&raw)
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .filter_map(|l| serde_json::from_str::<T>(l).ok())
-            .collect()
+        let clean = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+        let mut out = Vec::with_capacity((clean.len() / 160).clamp(16, 4096));
+        let mut start = 0usize;
+        for nl in memchr::memchr_iter(b'\n', clean) {
+            let line = clean[start..nl]
+                .strip_suffix(b"\r")
+                .unwrap_or(&clean[start..nl]);
+            if !line.iter().all(|b| b.is_ascii_whitespace()) {
+                if let Ok(item) = serde_json::from_slice::<T>(line) {
+                    out.push(item);
+                }
+            }
+            start = nl + 1;
+        }
+        if start < clean.len() {
+            let line = clean[start..]
+                .strip_suffix(b"\r")
+                .unwrap_or(&clean[start..]);
+            if !line.iter().all(|b| b.is_ascii_whitespace()) {
+                if let Ok(item) = serde_json::from_slice::<T>(line) {
+                    out.push(item);
+                }
+            }
+        }
+        out
     }
 
     /// Read up to the most recent `limit` parsed entries, reverse-seeking from EOF on large files.
@@ -300,6 +320,7 @@ where
         let mut carry: Vec<u8> = Vec::new();
         let mut rev_items: Vec<T> = Vec::new();
         let mut chunk_buf = Vec::with_capacity(CHUNK_BYTES as usize);
+        let mut join_buf = Vec::new();
 
         'chunks: while pos > 0 {
             let start = pos.saturating_sub(CHUNK_BYTES);
@@ -312,24 +333,24 @@ where
             }
             pos = start;
 
-            let mut segment = if carry.is_empty() {
-                std::mem::take(&mut chunk_buf)
-            } else {
-                let mut joined = Vec::with_capacity(len + carry.len());
-                joined.extend_from_slice(&chunk_buf);
-                joined.extend_from_slice(&carry);
+            let use_joined = !carry.is_empty();
+            if use_joined {
+                join_buf.clear();
+                join_buf.reserve(len + carry.len());
+                join_buf.extend_from_slice(&chunk_buf);
+                join_buf.extend_from_slice(&carry);
                 carry.clear();
-                joined
-            };
+            }
+            let segment: &[u8] = if use_joined { &join_buf } else { &chunk_buf };
 
             let search_from = if pos > 0 {
-                match memchr::memchr(b'\n', &segment) {
+                match memchr::memchr(b'\n', segment) {
                     Some(nl_idx) => {
                         carry.extend_from_slice(&segment[..nl_idx]);
                         nl_idx + 1
                     }
                     None => {
-                        carry = segment;
+                        carry.extend_from_slice(segment);
                         continue;
                     }
                 }
@@ -373,8 +394,6 @@ where
                     }
                 }
             }
-            segment.clear();
-            chunk_buf = segment;
         }
 
         if !carry.is_empty() && rev_items.len() < limit {

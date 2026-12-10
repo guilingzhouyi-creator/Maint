@@ -204,7 +204,7 @@ impl LkgCompileRing {
         }
         let file_name = format!("net-gen-{gen:06}.json");
         let snap_path = ring_dir.join(&file_name);
-        let mut body = serde_json::to_string_pretty(&snap)?;
+        let mut body = serde_json::to_string(&snap)?;
         body.push('\n');
         write_atomic_utf8(&snap_path, &body)?;
 
@@ -228,7 +228,7 @@ impl LkgCompileRing {
             }
         }
         idx.next_generation = gen.saturating_add(1);
-        let mut idx_body = serde_json::to_string_pretty(&idx)?;
+        let mut idx_body = serde_json::to_string(&idx)?;
         idx_body.push('\n');
         write_atomic_utf8(&Self::index_path(ring_dir), &idx_body)?;
         Ok(entry)

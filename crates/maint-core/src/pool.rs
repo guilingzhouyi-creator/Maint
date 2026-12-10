@@ -1022,7 +1022,7 @@ pub fn update_config_local_overlay(
         };
         apply_json_pointer_value(&mut local_val, &norm_ptr, val.clone(), merge_objects)?;
     }
-    let mut rendered = serde_json::to_string_pretty(&local_val).map_err(MaintError::from)?;
+    let mut rendered = crate::to_pretty_json(&local_val).map_err(MaintError::from)?;
     rendered.push('\n');
     crate::sync::write_atomic_utf8(&local_path, &rendered)?;
     Ok(local_path)
@@ -1064,8 +1064,7 @@ pub fn reset_config_local_overlay(
         if local_val.as_object().is_some_and(|m| m.is_empty()) {
             let _ = fs::remove_file(&local_path);
         } else {
-            let mut rendered =
-                serde_json::to_string_pretty(&local_val).map_err(MaintError::from)?;
+            let mut rendered = crate::to_pretty_json(&local_val).map_err(MaintError::from)?;
             rendered.push('\n');
             crate::sync::write_atomic_utf8(&local_path, &rendered)?;
         }
@@ -1295,11 +1294,7 @@ mod tests {
         let Ok(td) = tempfile::tempdir() else { return };
         let ports_p = td.path().join("ports.json");
         let cfg = PortsConfig::preset_proxypair();
-        assert!(fs::write(
-            &ports_p,
-            serde_json::to_string_pretty(&cfg).unwrap_or_default()
-        )
-        .is_ok());
+        assert!(fs::write(&ports_p, crate::to_pretty_json(&cfg).unwrap_or_default()).is_ok());
 
         let c1 = cached_ports_config(&ports_p);
         let c2 = cached_ports_config(&ports_p);
@@ -1325,11 +1320,7 @@ mod tests {
         assert!(fs::create_dir_all(&cfg_dir).is_ok());
         let ports_p = cfg_dir.join("ports.json");
         let cfg = PortsConfig::preset_proxypair();
-        assert!(fs::write(
-            &ports_p,
-            serde_json::to_string_pretty(&cfg).unwrap_or_default()
-        )
-        .is_ok());
+        assert!(fs::write(&ports_p, crate::to_pretty_json(&cfg).unwrap_or_default()).is_ok());
 
         let local_p = update_config_local_overlay(
             &ports_p,

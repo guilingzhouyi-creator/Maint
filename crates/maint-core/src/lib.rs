@@ -33,6 +33,7 @@ pub mod lifecycle;
 pub mod logging;
 pub mod manual;
 pub mod math;
+pub mod mcp_contract;
 pub mod network_stacks;
 pub mod pal;
 pub mod pool;
@@ -41,6 +42,7 @@ pub mod redaction;
 pub mod release_report;
 pub mod rules;
 pub mod store;
+pub mod stream;
 pub mod sync;
 pub mod third_party;
 pub mod tz_state;
@@ -109,7 +111,8 @@ pub use discovery::{
 };
 pub use error::{MaintError, MaintErrorEnvelope, Result};
 pub use json_val::{
-    mcp_ro_annotations, rpc_err, rpc_ok, val_bool, val_f64, val_i64, val_str, val_str_arr,
+    mcp_ro_annotations, rpc_err, rpc_ok, to_pretty_json, val_bool, val_f64, val_i64, val_str,
+    val_str_arr,
 };
 pub use lifecycle::{
     BackoffSchedule, CircuitBreaker, CircuitBreakerPolicyCfg, CircuitStateKind, CircuitTransition,
@@ -121,14 +124,14 @@ pub use lifecycle::{
 pub use logging::{
     append_raw, append_rotating_component_lines_locked, append_rotating_component_lines_with,
     append_rotating_component_lines_with_cfg, append_third_party_component_log,
-    append_third_party_component_log_with_mirror, component_source_scope, compress_file_to_gz,
-    current_trace_context, enable_async_log_sink, flush_async_log_sink,
-    flush_pending_rotated_archives, for_each_any_log_line, for_each_line_memchr,
-    for_each_matching_line_memchr, format_utc_compact_iso, get_line_utc, is_third_party_component,
-    log_metrics_snapshot, new_op_id, parse_utc_datetime, read_any_log_lines, rotate_log_file,
-    shutdown_async_log_sink, utc_compact_iso_stamp, write_maint_event_meta_with,
-    write_maint_event_meta_with_cfg, write_maint_event_with, AppendComponentLogOpts, LogLevel,
-    LogRuntimeSnapshot, MaintEvent, MaintEventMeta, TraceContext, TraceScope, UTC_COMPACT_ISO_FMT,
+    component_source_scope, compress_file_to_gz, current_trace_context, enable_async_log_sink,
+    flush_async_log_sink, flush_pending_rotated_archives, for_each_any_log_line,
+    for_each_line_memchr, for_each_matching_line_memchr, format_utc_compact_iso, get_line_utc,
+    is_third_party_component, log_metrics_snapshot, new_op_id, parse_utc_datetime,
+    read_any_log_lines, rotate_log_file, shutdown_async_log_sink, utc_compact_iso_stamp,
+    write_maint_event_meta_with, write_maint_event_meta_with_cfg, write_maint_event_with,
+    AppendComponentLogOpts, LogLevel, LogRuntimeSnapshot, MaintEvent, MaintEventMeta,
+    ThirdPartyComponentLog, TraceContext, TraceScope, UTC_COMPACT_ISO_FMT,
 };
 pub use manual::{
     append_manual_history_line, archive_excess_history_entries, update_manual_snapshot_line,
@@ -139,6 +142,13 @@ pub use math::{
     percent_decode, quantile, round_n, select_top_k_unstable_by, sort_by_f64_key, strip_exe_suffix,
     unix_secs_to_filetime_100ns, BoundedRing, BoundedTopK, RunningStats, BYTES_PER_GIB,
     BYTES_PER_KIB, BYTES_PER_MIB, FILETIME_TICKS_PER_SEC, UNIX_EPOCH_IN_FILETIME_SECS,
+};
+pub use mcp_contract::{
+    bound_mcp_response_payload, build_mcp_protocol_catalog_payload, build_output_schema,
+    canonical_tool_output_schema, mcp_catalog_entry, mcp_tool_cluster, redact_error_envelope,
+    validate_clustered_action_args, validate_reports_kind_section, McpToolCatalogEntry,
+    McpToolCluster, ALL_MCP_CLUSTERS, MAX_MCP_RESPONSE_BYTES, MAX_MCP_STDIO_LINE_BYTES,
+    MCP_TOOL_CATALOG, SUPPORTED_MCP_VERSIONS,
 };
 pub use network_stacks::{
     analyze_compiled_rule_shadows, compile_network_snapshot, compile_network_stacks,
@@ -177,7 +187,7 @@ pub use probe_ir::{
 };
 pub use redaction::{
     anomaly_domain, anomaly_signature, domain_hint_cmd, event_sig_id, event_signature,
-    redact_json_value, redact_text, redact_user_paths_cow, sha1_hex8,
+    redact_json_value, redact_text, redact_text_cow, redact_user_paths_cow, sha1_hex8,
 };
 pub use release_report::{
     append_deployment_ledger_jsonl, parse_deployment_ledger, render_deployments_index_markdown,
@@ -200,6 +210,11 @@ pub use rules::{
     ZONE_DEV_DRIVE, ZONE_OS_TEMP,
 };
 pub use store::{read_tail_lines, write_capped_lines, RollingStore};
+pub use stream::{
+    emit_stream_envelope, emit_stream_error, emit_typed_frame, NdjsonFrameV1, NdjsonWriterSink,
+    NoopStreamSink, OwnedNdjsonFrameV1, StreamFrameKind, StreamSink, VecStreamSink,
+    STREAM_SCHEMA_V1,
+};
 pub use sync::{
     camel_to_snake_key, contains_ignore_ascii_case, contains_local_file_uri,
     extract_zip_archive_safe, find_repo_root_near, is_safe_op_id, lexically_normalize_abs,
@@ -476,5 +491,30 @@ mod tests {
                 (2, "last".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn fuzz_seed_regression_smoke() {
+        let adv_strings = [
+            "",
+            "\0\u{FFFD}\r\n",
+            "***???***",
+            "Bearer \0secret\tghp_abc12345678901234567890",
+            r#"{"a":{"b":{"c":[]}},"arr":[1,true,null,"中文{[}]\\\""]}"#,
+        ];
+        for seed in adv_strings {
+            let _ = redact_text(seed);
+            let _ = rules::glob_match_ci(seed, "SampleFile.log");
+            let _ = rules::glob_match_ci("*Sample*", seed);
+            let _ = to_pretty_json(&seed);
+        }
+        let mut base = serde_json::json!({ "version": "2.0", "nested": { "k": 1 } });
+        for overlay in [
+            serde_json::Value::Null,
+            serde_json::json!({ "nested": { "k": 2, "extra": [1, 2] } }),
+            serde_json::json!([1, 2, 3]),
+        ] {
+            config::merge_json_overlay(&mut base, overlay);
+        }
     }
 }

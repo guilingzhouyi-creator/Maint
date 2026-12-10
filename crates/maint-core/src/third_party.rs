@@ -338,7 +338,7 @@ pub fn write_companion_pause_flag(
         expires_at,
         created_at_utc: now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
     };
-    let mut json = serde_json::to_string_pretty(&st)?;
+    let mut json = crate::to_pretty_json(&st)?;
     json.push('\n');
     write_atomic_utf8(&path, &json)?;
     Ok((path, st))
@@ -431,7 +431,7 @@ pub fn load_third_party_extensions(out_dir: &Path) -> ThirdPartyExtensionsDoc {
 pub fn save_third_party_extensions(out_dir: &Path, doc: &ThirdPartyExtensionsDoc) -> Result<()> {
     validate_third_party_doc(doc)?;
     let path = OutPaths::new(out_dir).third_party_extensions();
-    let mut json = serde_json::to_string_pretty(doc)?;
+    let mut json = crate::to_pretty_json(doc)?;
     json.push('\n');
     write_atomic_utf8(&path, &json)
 }

@@ -46,13 +46,24 @@ const MONITORED_SUPPRESSION_KEYS: &[&str] = &[
     "clippy::disallowed_methods",
     "clippy::dbg_macro",
     "clippy::await_holding_lock",
+    "clippy::fn_params_excessive_bools",
+    "clippy::implicit_clone",
+    "clippy::lossy_float_literal",
     "clippy::mem_forget",
+    "clippy::mutex_atomic",
+    "clippy::needless_pass_by_ref_mut",
     "clippy::rc_mutex",
     "clippy::redundant_clone",
     "clippy::inefficient_to_string",
     "clippy::large_types_passed_by_value",
     "clippy::manual_let_else",
     "clippy::match_same_arms",
+    "clippy::needless_pass_by_value",
+    "clippy::str_to_string",
+    "clippy::too_many_arguments",
+    "clippy::type_complexity",
+    "clippy::unnecessary_self_imports",
+    "clippy::unnecessary_wraps",
     "clippy::zero_sized_map_values",
     "clippy::correctness",
     "clippy::suspicious",
@@ -62,6 +73,7 @@ const MONITORED_SUPPRESSION_KEYS: &[&str] = &[
     "clippy::restriction",
     "clippy::all",
     "clippy::pedantic",
+    "unused_mut",
     "warnings",
     "dead_code",
     "deprecated",
@@ -804,6 +816,23 @@ pub(super) fn scan_file_contents(
                         remediation: "Route warning through `maint_core::logging` or return typed `MaintError`.".to_owned(),
                     });
                 }
+                let direct_pretty_str = ["to_string", "_pretty("].concat();
+                let direct_pretty_wtr = ["to_writer", "_pretty("].concat();
+                if rel != "crates/maint-core/src/json_val.rs"
+                    && (code_only.contains(&direct_pretty_str)
+                        || code_only.contains(&direct_pretty_wtr))
+                {
+                    acc.metrics.architecture_isolation_violations += 1;
+                    acc.violations.push(CompatViolation {
+                        code: "DIRECT_PRETTY_JSON_MONOMORPH",
+                        dimension: "ArchitectureIsolation",
+                        file: rel.to_owned(),
+                        line: line_no,
+                        pattern: direct_pretty_str,
+                        message: "Direct `serde_json::to_string_pretty`/`to_writer_pretty` instantiates per-type `PrettyFormatter` bloat across binaries.".to_owned(),
+                        remediation: "Use `maint_core::to_pretty_json(&val)` instead.".to_owned(),
+                    });
+                }
             }
         }
 
@@ -1145,6 +1174,11 @@ fn audit_crate_manifest_isolation(rel: &str, lines: &[&str], acc: &mut ScanAccum
             ("windows.", "CORE_OS_BOUNDARY_BREACH", "maint-core must remain OS-agnostic (no windows crate)."),
             ("windows-sys", "CORE_OS_BOUNDARY_BREACH", "maint-core must remain OS-agnostic (no windows-sys crate)."),
             ("winreg", "CORE_OS_BOUNDARY_BREACH", "maint-core must remain OS-agnostic (no winreg crate)."),
+            ("rayon", "CORE_BOUNDARY_LEAK", "maint-core must stay lightweight without rayon."),
+            ("clap", "CORE_BOUNDARY_LEAK", "maint-core must remain CLI-parser-agnostic (no clap)."),
+            ("blake3", "CORE_BOUNDARY_LEAK", "maint-core must not depend on blake3."),
+            ("zstd", "CORE_BOUNDARY_LEAK", "maint-core must not depend on zstd."),
+            ("fastcdc", "CORE_BOUNDARY_LEAK", "maint-core must not depend on fastcdc."),
         ],
         "crates/maintd-user/Cargo.toml" => &[
             ("maint-sessions", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain isolated from maint-sessions/SQLite."),
@@ -1154,6 +1188,8 @@ fn audit_crate_manifest_isolation(rel: &str, lines: &[&str], acc: &mut ScanAccum
             ("blake3", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain compact without blake3 dedup dependency."),
             ("fastcdc", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain compact without fastcdc dedup dependency."),
             ("\"dedup\"", "USER_DAEMON_FEATURE_LEAK", "maintd-user must not enable maint-analytics dedup feature."),
+            ("clap", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain compact without clap."),
+            ("parking_lot", "USER_DAEMON_FEATURE_LEAK", "maintd-user must not link parking_lot."),
         ],
         "crates/maintd-sys/Cargo.toml" => &[
             ("maint-analytics", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must remain minimal without maint-analytics."),
@@ -1162,6 +1198,8 @@ fn audit_crate_manifest_isolation(rel: &str, lines: &[&str], acc: &mut ScanAccum
             ("rayon", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must not link rayon thread pool."),
             ("zstd", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must not link zstd."),
             ("blake3", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must not link blake3."),
+            ("clap", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must remain compact without clap."),
+            ("parking_lot", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must not link parking_lot."),
         ],
         _ => return,
     };

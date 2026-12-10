@@ -623,6 +623,8 @@ pub fn old_api() {}
 fn bad_allow(x: Option<i32>) -> i32 {
     x.unwrap()
 }
+#[allow(clippy::too_many_arguments)]
+fn bad_many_args(_a: i32, _b: i32, _c: i32, _d: i32, _e: i32, _f: i32, _g: i32, _h: i32) {}
 #[expect(
     clippy::redundant_clone
 )]
@@ -697,7 +699,7 @@ const OLD_DIR: &str = r"%LOCALAPPDATA%\PC-Maintenance";
             assert!(r.metrics.unregistered_brand_refs >= 1);
             assert_eq!(r.metrics.unregistered_drive_proxy_keys, 1);
             assert_eq!(r.metrics.unregistered_deprecated_attrs, 1);
-            assert_eq!(r.metrics.undocumented_lint_suppressions, 3);
+            assert_eq!(r.metrics.undocumented_lint_suppressions, 4);
             assert_eq!(r.metrics.eager_regex_compilations, 1);
             assert_eq!(r.metrics.invalid_interop_annotations, 1);
             assert!(r.metrics.unregistered_env_fallbacks >= 2);

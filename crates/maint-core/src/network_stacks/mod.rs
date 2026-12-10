@@ -916,7 +916,7 @@ pub fn compile_network_stacks(
     analyze_compiled_rule_shadows(&rules, &provenance, &aliases, &mut conflicts);
 
     out_profile.proxy_rules = rules;
-    let mut rendered = serde_json::to_string_pretty(&out_profile)?;
+    let mut rendered = crate::to_pretty_json(&out_profile)?;
     rendered.push('\n');
     let profile_sha256 = sha256_hex_bytes(rendered.as_bytes());
     Ok(CompiledNetworkStacks {

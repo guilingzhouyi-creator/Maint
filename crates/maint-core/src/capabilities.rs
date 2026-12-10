@@ -408,15 +408,15 @@ pub fn init_maint_home_with_network(
     let files: Vec<(&str, String)> = vec![
         (
             crate::config::catalog::FILE_POLICY_JSON,
-            format!("{}\n", serde_json::to_string_pretty(&policy)?),
+            format!("{}\n", crate::to_pretty_json(&policy)?),
         ),
         (
             crate::config::catalog::FILE_NETWORK_JSON,
-            format!("{}\n", serde_json::to_string_pretty(&net_cfg)?),
+            format!("{}\n", crate::to_pretty_json(&net_cfg)?),
         ),
         (
             crate::config::catalog::FILE_LOGGING_POLICY_JSON,
-            format!("{}\n", serde_json::to_string_pretty(&obs_cfg)?),
+            format!("{}\n", crate::to_pretty_json(&obs_cfg)?),
         ),
     ];
 
@@ -437,7 +437,7 @@ pub fn init_maint_home_with_network(
             if !local_p.exists() || force {
                 let local_body = format!(
                     "{}\n",
-                    serde_json::to_string_pretty(&serde_json::json!({
+                    crate::to_pretty_json(&serde_json::json!({
                         "dev_drive_root": trimmed,
                     }))?
                 );
@@ -482,7 +482,7 @@ pub fn build_upgrade_ssot_files(
         let out_p = stage_hp.network();
         let body = format!(
             "{}\n",
-            serde_json::to_string_pretty(&crate::config::NetworkConfig::default())?
+            crate::to_pretty_json(&crate::config::NetworkConfig::default())?
         );
         write_atomic_utf8(&out_p, &body)?;
         plan.staged_files
@@ -492,10 +492,7 @@ pub fn build_upgrade_ssot_files(
 
     if !target_hp.logging_policy().is_file() {
         let out_p = stage_hp.logging_policy();
-        let body = format!(
-            "{}\n",
-            serde_json::to_string_pretty(&LoggingPolicy::default())?
-        );
+        let body = format!("{}\n", crate::to_pretty_json(&LoggingPolicy::default())?);
         write_atomic_utf8(&out_p, &body)?;
         plan.staged_files.push((
             crate::config::catalog::REL_LOGGING_POLICY_JSON.to_owned(),

@@ -604,14 +604,16 @@ pub fn append_rotating_component_lines_with_cfg<'a, I>(
     }
     append_component_lines_inner(
         opts,
-        parsed_lvl,
-        cfg,
-        lock,
-        cfg.component_rotation.max_file_bytes.max(4096),
-        cfg.component_rotation.keep_archives.max(1),
-        cfg.component_rotation.mirror_warn_error_to_central,
-        cfg.component_rotation.redact_lines,
-        cfg.redact_user_paths,
+        ComponentLogPolicy {
+            parsed_lvl,
+            cfg,
+            lock,
+            max_bytes: cfg.component_rotation.max_file_bytes.max(4096),
+            keep: cfg.component_rotation.keep_archives.max(1),
+            mirror_warn_err: cfg.component_rotation.mirror_warn_error_to_central,
+            redact_lines: cfg.component_rotation.redact_lines,
+            redact_user_paths: cfg.redact_user_paths,
+        },
     );
 }
 
@@ -632,55 +634,43 @@ fn append_third_party_component_lines_inner<'a, I>(
     }
     append_component_lines_inner(
         opts,
-        parsed_lvl,
-        cfg,
-        lock,
-        cfg.third_party.max_file_bytes.max(4096),
-        cfg.third_party.keep_archives.max(1),
-        allow_central_mirror && cfg.third_party.mirror_warn_error_to_central,
-        cfg.third_party.redact_lines,
-        cfg.redact_user_paths,
+        ComponentLogPolicy {
+            parsed_lvl,
+            cfg,
+            lock,
+            max_bytes: cfg.third_party.max_file_bytes.max(4096),
+            keep: cfg.third_party.keep_archives.max(1),
+            mirror_warn_err: allow_central_mirror && cfg.third_party.mirror_warn_error_to_central,
+            redact_lines: cfg.third_party.redact_lines,
+            redact_user_paths: cfg.redact_user_paths,
+        },
     );
+}
+
+/// Parameters for [`append_third_party_component_log`].
+pub struct ThirdPartyComponentLog<'a> {
+    pub main_dir: &'a Path,
+    pub out_dir: &'a Path,
+    pub stem: &'a str,
+    pub component: &'a str,
+    pub level: &'a str,
+    pub msg: &'a str,
+    pub lock: &'a dyn LockPort,
+    pub elevated: bool,
+    pub mirror_central: bool,
 }
 
 /// Resolve third-party log target inside `<out_dir>\logs\<separate_dir>\<stem>.log` and append one redacted line.
-#[allow(clippy::too_many_arguments)]
-pub fn append_third_party_component_log(
-    main_dir: &Path,
-    out_dir: &Path,
-    stem: &str,
-    component: &str,
-    level: &str,
-    msg: &str,
-    lock: &dyn LockPort,
-    elevated: bool,
-) {
-    append_third_party_component_log_with_mirror(
-        main_dir, out_dir, stem, component, level, msg, lock, elevated, true,
-    );
-}
-
-/// Same as [`append_third_party_component_log`], with explicit control over central `WARN+` mirroring.
-#[allow(clippy::too_many_arguments)]
-pub fn append_third_party_component_log_with_mirror(
-    main_dir: &Path,
-    out_dir: &Path,
-    stem: &str,
-    component: &str,
-    level: &str,
-    msg: &str,
-    lock: &dyn LockPort,
-    elevated: bool,
-    mirror_central: bool,
-) {
-    let cfg = crate::cached_logging_policy(main_dir);
+pub fn append_third_party_component_log(req: ThirdPartyComponentLog<'_>) {
+    let cfg = crate::cached_logging_policy(req.main_dir);
     let sep = cfg.third_party.separate_dir.trim();
     let dir_name = if sep.is_empty() || sep.contains("..") || sep.contains(['/', '\\']) {
         catalog::DIR_COMPANIONS
     } else {
         sep
     };
-    let safe_stem: String = stem
+    let safe_stem: String = req
+        .stem
         .trim()
         .chars()
         .map(|c| {
@@ -697,40 +687,53 @@ pub fn append_third_party_component_log_with_mirror(
     } else {
         clean_stem
     };
-    let log_path = crate::OutPaths::new(out_dir)
+    let log_path = crate::OutPaths::new(req.out_dir)
         .logs_dir()
         .join(dir_name)
         .join(format!("{leaf}.log"));
     append_third_party_component_lines_inner(
         AppendComponentLogOpts {
-            main_dir,
-            out_dir: Some(out_dir),
+            main_dir: req.main_dir,
+            out_dir: Some(req.out_dir),
             log_path: &log_path,
-            component,
-            level,
-            msgs: std::iter::once(msg),
-            elevated,
+            component: req.component,
+            level: req.level,
+            msgs: std::iter::once(req.msg),
+            elevated: req.elevated,
         },
         &cfg,
-        lock,
-        mirror_central,
+        req.lock,
+        req.mirror_central,
     );
 }
 
-#[allow(clippy::too_many_arguments)]
-fn append_component_lines_inner<'a, I>(
-    opts: AppendComponentLogOpts<'a, I>,
+struct ComponentLogPolicy<'a> {
     parsed_lvl: LogLevel,
-    cfg: &crate::config::LoggingPolicy,
-    lock: &dyn LockPort,
+    cfg: &'a crate::config::LoggingPolicy,
+    lock: &'a dyn LockPort,
     max_bytes: u64,
     keep: usize,
     mirror_warn_err: bool,
     redact_lines: bool,
     redact_user_paths: bool,
+}
+
+fn append_component_lines_inner<'a, I>(
+    opts: AppendComponentLogOpts<'a, I>,
+    policy: ComponentLogPolicy<'_>,
 ) where
     I: IntoIterator<Item = &'a str>,
 {
+    let ComponentLogPolicy {
+        parsed_lvl,
+        cfg,
+        lock,
+        max_bytes,
+        keep,
+        mirror_warn_err,
+        redact_lines,
+        redact_user_paths,
+    } = policy;
     use std::fmt::Write;
     let ts = Utc::now().format("%Y-%m-%d %H:%M:%SZ");
     let pid = std::process::id();
