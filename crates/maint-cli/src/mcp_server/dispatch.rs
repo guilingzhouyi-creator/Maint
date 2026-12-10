@@ -326,7 +326,7 @@ fn handle_maint_tasks(
                 DispatchErr::Protocol(-32602, "missing `task` object for register".to_owned())
             })?;
             let mut spec: maint_core::config::ScheduledTaskTemplateSpec =
-                serde_json::from_value(tv.clone()).map_err(MaintError::from)?;
+                maint_core::config::parse_json_value(tv)?;
             if a.optional.unwrap_or(false) {
                 spec.optional = true;
             }
@@ -642,6 +642,25 @@ fn dispatch_tool_call_inner(
                     -32602,
                     format!("inspect target `{target}` is unavailable in current host context"),
                 ));
+            }
+            if target == "probe_candidate" {
+                if let Err(msg) = maint_core::validate_clustered_action_args(
+                    "maint_inspect",
+                    "probe_candidate",
+                    args,
+                ) {
+                    return Err(DispatchErr::Protocol(-32602, msg));
+                }
+                let pol = maint_core::config_plane::global_config_plane_pool()
+                    .snapshot_for(main_dir)?
+                    .policy;
+                return super::handlers_config::execute_probe_candidate_args(args, &pol);
+            }
+            if target == "autogc_paths" {
+                let pol = maint_core::config_plane::global_config_plane_pool()
+                    .snapshot_for(main_dir)?
+                    .policy;
+                return super::handlers_config::execute_autogc_paths_args(args, &pol);
             }
             if target == "extensions" {
                 let act_raw = a.action.as_deref().unwrap_or("list");

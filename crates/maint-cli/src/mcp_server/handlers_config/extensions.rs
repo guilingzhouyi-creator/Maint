@@ -283,7 +283,7 @@ pub(crate) fn handle_maint_extensions(
                 MaintError::InvalidConfig("missing `companion` object".to_owned())
             })?;
             let spec: maint_core::config::CompanionSupervisorSpec =
-                serde_json::from_value(cv.clone()).map_err(MaintError::from)?;
+                maint_core::config::parse_json_value(cv)?;
             let rep = crate::ops_companion::upsert_companion_spec(
                 main_dir,
                 out_dir,
@@ -728,8 +728,7 @@ fn apply_list_extension_mutation(
                 .adapter
                 .as_ref()
                 .ok_or_else(|| MaintError::InvalidConfig("missing `adapter` object".to_owned()))?;
-            let spec: AgentAdapterSpec =
-                serde_json::from_value(av.clone()).map_err(MaintError::from)?;
+            let spec: AgentAdapterSpec = maint_core::config::parse_json_value(av)?;
             simulated
                 .agent_adapters
                 .retain(|a| !a.id.eq_ignore_ascii_case(&spec.id));
@@ -783,8 +782,7 @@ fn apply_list_extension_mutation(
                 .measure
                 .as_ref()
                 .ok_or_else(|| MaintError::InvalidConfig("missing `measure` object".to_owned()))?;
-            let spec: CustomCommandMeasureSpec =
-                serde_json::from_value(mv.clone()).map_err(MaintError::from)?;
+            let spec: CustomCommandMeasureSpec = maint_core::config::parse_json_value(mv)?;
             simulated
                 .custom_measures
                 .retain(|m| !m.id.eq_ignore_ascii_case(&spec.id));
@@ -837,8 +835,7 @@ fn apply_list_extension_mutation(
             let mv = parsed.custom_marker.as_ref().ok_or_else(|| {
                 MaintError::InvalidConfig("missing `customMarker` object".to_owned())
             })?;
-            let spec: CustomProjectMarkerSpec =
-                serde_json::from_value(mv.clone()).map_err(MaintError::from)?;
+            let spec: CustomProjectMarkerSpec = maint_core::config::parse_json_value(mv)?;
             if spec.marker_file.trim().is_empty() || spec.artifact_dir.trim().is_empty() {
                 return Err(MaintError::InvalidConfig(
                     "`customMarker` requires non-empty marker_file and artifact_dir".to_owned(),
@@ -876,7 +873,7 @@ fn apply_list_extension_mutation(
                 MaintError::InvalidConfig("missing `companion` object".to_owned())
             })?;
             let spec: maint_core::config::CompanionSupervisorSpec =
-                serde_json::from_value(cv.clone()).map_err(MaintError::from)?;
+                maint_core::config::parse_json_value(cv)?;
             simulated
                 .companion_supervisors
                 .retain(|c| !c.id.eq_ignore_ascii_case(&spec.id));
@@ -1002,8 +999,7 @@ fn apply_component_policy_mutation(
                 }
             }
             if let Some(m) = cfg_val.get("customProjectMarkers") {
-                simulated.custom_project_markers =
-                    serde_json::from_value(m.clone()).map_err(MaintError::from)?;
+                simulated.custom_project_markers = maint_core::config::parse_json_value(m)?;
                 overlay_patches.push((
                     "custom_project_markers",
                     serde_json::to_value(&simulated.custom_project_markers)
@@ -1012,7 +1008,7 @@ fn apply_component_policy_mutation(
             }
             if let Some(v) = cfg_val.get("blindspotVendorSafelistExtra") {
                 simulated.blindspot_vendor_safelist_extra =
-                    serde_json::from_value(v.clone()).map_err(MaintError::from)?;
+                    maint_core::config::parse_json_value(v)?;
                 overlay_patches.push((
                     "blindspot_vendor_safelist_extra",
                     serde_json::to_value(&simulated.blindspot_vendor_safelist_extra)
@@ -1020,8 +1016,7 @@ fn apply_component_policy_mutation(
                 ));
             }
             if let Some(d) = cfg_val.get("devDriveSkipDirsExtra") {
-                simulated.dev_drive_skip_dirs_extra =
-                    serde_json::from_value(d.clone()).map_err(MaintError::from)?;
+                simulated.dev_drive_skip_dirs_extra = maint_core::config::parse_json_value(d)?;
                 overlay_patches.push((
                     "dev_drive_skip_dirs_extra",
                     serde_json::to_value(&simulated.dev_drive_skip_dirs_extra)
@@ -1121,7 +1116,7 @@ fn apply_upsert_adapter_rule(
     }
     if let Some(ref extra_val) = parsed.extra_rule {
         let spec: maint_core::config::SessionReclaimRuleSpec =
-            serde_json::from_value(extra_val.clone()).map_err(MaintError::from)?;
+            maint_core::config::parse_json_value(extra_val)?;
         if !matches!(
             spec.action_kind.as_str(),
             "QuarantineClean" | "LzxCompress" | "Xpress4kCompress" | "SealColdArchive"

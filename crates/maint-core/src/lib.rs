@@ -145,10 +145,13 @@ pub use math::{
 };
 pub use mcp_contract::{
     bound_mcp_response_payload, build_mcp_protocol_catalog_payload, build_output_schema,
-    canonical_tool_output_schema, mcp_catalog_entry, mcp_tool_cluster, redact_error_envelope,
-    validate_clustered_action_args, validate_reports_kind_section, McpToolCatalogEntry,
-    McpToolCluster, ALL_MCP_CLUSTERS, MAX_MCP_RESPONSE_BYTES, MAX_MCP_STDIO_LINE_BYTES,
-    MCP_TOOL_CATALOG, SUPPORTED_MCP_VERSIONS,
+    canonical_tool_output_schema, dispatch_mcp_jsonrpc, filter_mcp_tools,
+    format_mcp_resource_read_ok, format_mcp_tool_call_err, format_mcp_tool_call_ok,
+    mcp_catalog_entry, mcp_tool_cluster, negotiate_mcp_protocol_version, redact_error_envelope,
+    validate_clustered_action_args, validate_reports_kind_section, McpBackendEngine,
+    McpToolCallErr, McpToolCallResult, McpToolCatalogEntry, McpToolCluster, ALL_MCP_CLUSTERS,
+    MAX_MCP_RESPONSE_BYTES, MAX_MCP_STDIO_LINE_BYTES, MCP_TOOL_CATALOG, SUPPORTED_MCP_LOG_LEVELS,
+    SUPPORTED_MCP_VERSIONS,
 };
 pub use network_stacks::{
     analyze_compiled_rule_shadows, compile_network_snapshot, compile_network_stacks,

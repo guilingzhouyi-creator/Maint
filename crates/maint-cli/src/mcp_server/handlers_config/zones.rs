@@ -52,16 +52,8 @@ pub(crate) fn handle_maint_zones(
                 "effectiveZoneIds": zones.iter().map(|z| z.id.as_str()).collect::<Vec<_>>(),
             }))
         }
-        "probe_candidate" => handle_probe_candidate(parsed, &current_pol),
-        "discover_autogc_paths" => {
-            let limit = parsed.limit.map_or(15, |n| n as usize);
-            let suggestions = discover_autogc_candidate_paths(&current_pol, limit);
-            Ok(json!({
-                "ok": true,
-                "count": suggestions.len(),
-                "suggestions": suggestions,
-            }))
-        }
+        "probe_candidate" => handle_probe_candidate(&parsed, &current_pol),
+        "discover_autogc_paths" => execute_autogc_paths_parsed(parsed.limit, &current_pol),
         "get_wsl_policy" => Ok(json!({
             "ok": true,
             "wslClean": current_pol.wsl_clean,
@@ -173,20 +165,20 @@ pub(crate) fn handle_maint_zones(
 }
 
 fn handle_probe_candidate(
-    parsed: ZonesArgs,
+    parsed: &ZonesArgs,
     current_pol: &Policy,
 ) -> std::result::Result<Value, DispatchErr> {
     let mode = parsed.mode.as_deref().unwrap_or("audit");
-    let rule_opt: Option<RegisteredRuleSpec> = match parsed.rule {
-        Some(v) if !v.is_null() => Some(serde_json::from_value(v).map_err(MaintError::from)?),
+    let rule_opt: Option<RegisteredRuleSpec> = match &parsed.rule {
+        Some(v) if !v.is_null() => Some(maint_core::config::parse_json_value(v)?),
         _ => None,
     };
-    let autogc_opt: Option<AutoGcPathRuleSpec> = match parsed.autogc_rule {
-        Some(v) if !v.is_null() => Some(serde_json::from_value(v).map_err(MaintError::from)?),
+    let autogc_opt: Option<AutoGcPathRuleSpec> = match &parsed.autogc_rule {
+        Some(v) if !v.is_null() => Some(maint_core::config::parse_json_value(v)?),
         _ => None,
     };
-    let matcher_opt: Option<RuleMatcherSpec> = match parsed.matcher {
-        Some(v) if !v.is_null() => Some(serde_json::from_value(v).map_err(MaintError::from)?),
+    let matcher_opt: Option<RuleMatcherSpec> = match &parsed.matcher {
+        Some(v) if !v.is_null() => Some(maint_core::config::parse_json_value(v)?),
         _ => None,
     };
     let prev = preview_mcp_probe(
@@ -198,6 +190,35 @@ fn handle_probe_candidate(
         matcher_opt.as_ref(),
     )?;
     Ok(serde_json::to_value(prev).map_err(MaintError::from)?)
+}
+
+fn execute_autogc_paths_parsed(
+    limit: Option<u64>,
+    current_pol: &Policy,
+) -> std::result::Result<Value, DispatchErr> {
+    let limit = limit.map_or(15, |n| n as usize);
+    let suggestions = discover_autogc_candidate_paths(current_pol, limit);
+    Ok(json!({
+        "ok": true,
+        "count": suggestions.len(),
+        "suggestions": suggestions,
+    }))
+}
+
+pub(crate) fn execute_probe_candidate_args(
+    args: &Value,
+    current_pol: &Policy,
+) -> std::result::Result<Value, DispatchErr> {
+    let parsed: ZonesArgs = parse_typed_args(args)?;
+    handle_probe_candidate(&parsed, current_pol)
+}
+
+pub(crate) fn execute_autogc_paths_args(
+    args: &Value,
+    current_pol: &Policy,
+) -> std::result::Result<Value, DispatchErr> {
+    let parsed: ZonesArgs = parse_typed_args(args)?;
+    execute_autogc_paths_parsed(parsed.limit, current_pol)
 }
 
 fn handle_set_autogc_policy(
@@ -228,7 +249,7 @@ fn handle_set_autogc_policy(
             m.insert(snake_k, v.clone());
         }
     }
-    let next_autogc: AutoGcCfg = serde_json::from_value(merged_val).map_err(MaintError::from)?;
+    let next_autogc: AutoGcCfg = maint_core::config::parse_json_value(&merged_val)?;
     let mut simulated = current_pol.clone();
     simulated.autogc = next_autogc.clone();
     simulated.validate()?;
@@ -316,26 +337,22 @@ fn handle_set_governance_policy(
     for (k, v) in gov_obj {
         match k.as_str() {
             "codeRoots" | "code_roots" => {
-                simulated.code_roots =
-                    serde_json::from_value(v.clone()).map_err(MaintError::from)?;
+                simulated.code_roots = maint_core::config::parse_json_value(v)?;
                 patches.push(("code_roots", v.clone()));
             }
             "protectedPrefixes" | "protected_prefixes" => {
-                simulated.protected_prefixes =
-                    serde_json::from_value(v.clone()).map_err(MaintError::from)?;
+                simulated.protected_prefixes = maint_core::config::parse_json_value(v)?;
                 patches.push(("protected_prefixes", v.clone()));
             }
             "watchedDataDrives" | "watched_data_drives" => {
-                simulated.autogc.watched_data_drives =
-                    serde_json::from_value(v.clone()).map_err(MaintError::from)?;
+                simulated.autogc.watched_data_drives = maint_core::config::parse_json_value(v)?;
                 patches.push((
                     "autogc",
                     serde_json::to_value(&simulated.autogc).map_err(MaintError::from)?,
                 ));
             }
             "hardwareGuard" | "hardware_guard" => {
-                let hw: HardwareGuardCfg =
-                    serde_json::from_value(v.clone()).map_err(MaintError::from)?;
+                let hw: HardwareGuardCfg = maint_core::config::parse_json_value(v)?;
                 simulated.hardware_guard = hw;
                 patches.push((
                     "hardware_guard",
@@ -343,8 +360,7 @@ fn handle_set_governance_policy(
                 ));
             }
             "scanZones" | "scan_zones" => {
-                let sz: ScanZoneCfg =
-                    serde_json::from_value(v.clone()).map_err(MaintError::from)?;
+                let sz: ScanZoneCfg = maint_core::config::parse_json_value(v)?;
                 simulated.scan_zones = sz;
                 patches.push((
                     "scan_zones",
@@ -352,8 +368,7 @@ fn handle_set_governance_policy(
                 ));
             }
             "thresholds" => {
-                let th: ThresholdsCfg =
-                    serde_json::from_value(v.clone()).map_err(MaintError::from)?;
+                let th: ThresholdsCfg = maint_core::config::parse_json_value(v)?;
                 simulated.thresholds = th;
                 patches.push((
                     "thresholds",
@@ -361,8 +376,7 @@ fn handle_set_governance_policy(
                 ));
             }
             "daemonSchedule" | "daemon_schedule" => {
-                let ds: DaemonScheduleCfg =
-                    serde_json::from_value(v.clone()).map_err(MaintError::from)?;
+                let ds: DaemonScheduleCfg = maint_core::config::parse_json_value(v)?;
                 simulated.daemon_schedule = ds;
                 patches.push((
                     "daemon_schedule",
@@ -370,8 +384,7 @@ fn handle_set_governance_policy(
                 ));
             }
             "mcp" => {
-                let mp: McpProfileCfg =
-                    serde_json::from_value(v.clone()).map_err(MaintError::from)?;
+                let mp: McpProfileCfg = maint_core::config::parse_json_value(v)?;
                 simulated.mcp = mp;
                 patches.push((
                     "mcp",
@@ -421,7 +434,7 @@ fn handle_set_wsl_policy(
         .wsl_policy
         .as_ref()
         .ok_or_else(|| MaintError::InvalidConfig("missing `wslPolicy` object".to_owned()))?;
-    let wsl_cfg: WslCleanCfg = serde_json::from_value(w_val.clone()).map_err(MaintError::from)?;
+    let wsl_cfg: WslCleanCfg = maint_core::config::parse_json_value(w_val)?;
     let mut simulated = current_pol.clone();
     simulated.wsl_clean = wsl_cfg.clone();
     simulated.validate()?;
@@ -462,8 +475,7 @@ fn handle_mutate_registered(
                 .zone
                 .as_ref()
                 .ok_or_else(|| MaintError::InvalidConfig("missing `zone` object".to_owned()))?;
-            let zone: RecognitionZoneSpec =
-                serde_json::from_value(z_val.clone()).map_err(MaintError::from)?;
+            let zone: RecognitionZoneSpec = maint_core::config::parse_json_value(z_val)?;
             next_zones.retain(|z| !z.id.eq_ignore_ascii_case(&zone.id));
             next_zones.push(zone);
         }
@@ -479,8 +491,7 @@ fn handle_mutate_registered(
                 .rule
                 .as_ref()
                 .ok_or_else(|| MaintError::InvalidConfig("missing `rule` object".to_owned()))?;
-            let rule: RegisteredRuleSpec =
-                serde_json::from_value(r_val.clone()).map_err(MaintError::from)?;
+            let rule: RegisteredRuleSpec = maint_core::config::parse_json_value(r_val)?;
             next_rules.retain(|r| {
                 !(r.id.eq_ignore_ascii_case(&rule.id) && r.name.eq_ignore_ascii_case(&rule.name))
             });
@@ -502,8 +513,7 @@ fn handle_mutate_registered(
             let a_val = parsed.autogc_rule.as_ref().ok_or_else(|| {
                 MaintError::InvalidConfig("missing `autogcRule` object".to_owned())
             })?;
-            let rule: AutoGcPathRuleSpec =
-                serde_json::from_value(a_val.clone()).map_err(MaintError::from)?;
+            let rule: AutoGcPathRuleSpec = maint_core::config::parse_json_value(a_val)?;
             next_autogc.retain(|r| !r.id.eq_ignore_ascii_case(&rule.id));
             next_autogc.push(rule);
         }

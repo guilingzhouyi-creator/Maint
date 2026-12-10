@@ -192,8 +192,7 @@ pub(crate) fn handle_maint_net_config(
                     "`networkStack` object is required for register_stack".to_owned(),
                 ));
             };
-            let spec: maint_core::NetworkStackSpec =
-                serde_json::from_value(val).map_err(MaintError::from)?;
+            let spec: maint_core::NetworkStackSpec = maint_core::config::parse_json_value(&val)?;
             let rep = crate::ops_net_stacks::upsert_network_stack_spec(
                 main_dir,
                 out_dir,
@@ -307,20 +306,18 @@ fn handle_mutate_net_config(
             } else {
                 np_val.clone()
             };
-            simulated_net.profile = serde_json::from_value(merged_np).map_err(MaintError::from)?;
+            simulated_net.profile = maint_core::config::parse_json_value(&merged_np)?;
             simulated_net.profile.managed_by_user = Some(true);
         }
         if let Some(pf_val) = parsed.process_families.as_ref() {
-            simulated_pol.process_families =
-                serde_json::from_value(pf_val.clone()).map_err(MaintError::from)?;
+            simulated_pol.process_families = maint_core::config::parse_json_value(pf_val)?;
         }
         if let Some(pc_val) = parsed.ports_config.as_ref() {
-            simulated_net.ports =
-                serde_json::from_value(pc_val.clone()).map_err(MaintError::from)?;
+            simulated_net.ports = maint_core::config::parse_json_value(pc_val)?;
             ports_changed = true;
         }
         if let Some(dc_val) = parsed.dns_doh_config.as_ref() {
-            simulated_net.doh = serde_json::from_value(dc_val.clone()).map_err(MaintError::from)?;
+            simulated_net.doh = maint_core::config::parse_json_value(dc_val)?;
             doh_changed = true;
         }
     }

@@ -6,7 +6,9 @@ mod zones;
 
 pub(crate) use extensions::handle_maint_extensions;
 pub(crate) use net::handle_maint_net_config;
-pub(crate) use zones::handle_maint_zones;
+pub(crate) use zones::{
+    execute_autogc_paths_args, execute_probe_candidate_args, handle_maint_zones,
+};
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -29,15 +31,11 @@ fn merge_typed_component<T: Serialize + DeserializeOwned>(
     merge_objects: bool,
 ) -> std::result::Result<T, DispatchErr> {
     if !merge_objects {
-        return serde_json::from_value(patch.clone())
-            .map_err(MaintError::from)
-            .map_err(DispatchErr::from);
+        return maint_core::config::parse_json_value(patch).map_err(DispatchErr::from);
     }
     let mut base = serde_json::to_value(current).map_err(MaintError::from)?;
     maint_core::config::merge_json_overlay(&mut base, patch.clone());
-    serde_json::from_value(base)
-        .map_err(MaintError::from)
-        .map_err(DispatchErr::from)
+    maint_core::config::parse_json_value(&base).map_err(DispatchErr::from)
 }
 
 fn apply_session_policy_patch(

@@ -58,7 +58,10 @@ use maint_core::rules::{
     RuleMatcherSpec,
 };
 use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
-use maint_core::{mcp_ro_annotations as annotations_ro, rpc_err, rpc_ok};
+use maint_core::{
+    dispatch_mcp_jsonrpc, mcp_ro_annotations as annotations_ro, rpc_err, McpBackendEngine,
+    McpToolCallErr, McpToolCallResult, SUPPORTED_MCP_LOG_LEVELS,
+};
 use maint_sessions::sessions_catalog::{
     export_normalized_ir_jsonl, list_cold_archives, open_sessions_catalog_readonly,
     query_recent_subagent_sessions, search_sessions_fts,
@@ -142,19 +145,6 @@ fn tool_resource_link(name: &str, args: &Value) -> Option<(&'static str, &'stati
         _ => None,
     }
 }
-const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] =
-    &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
-
-const SUPPORTED_MCP_LOG_LEVELS: &[&str] = &[
-    "debug",
-    "info",
-    "notice",
-    "warning",
-    "error",
-    "critical",
-    "alert",
-    "emergency",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum McpExposureProfile {
@@ -356,13 +346,22 @@ impl From<MaintError> for DispatchErr {
     }
 }
 
+fn write_stdio_json_line(
+    out: &mut io::BufWriter<io::StdoutLock<'_>>,
+    val: &Value,
+) -> io::Result<()> {
+    let raw = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_owned());
+    out.write_all(raw.as_bytes())?;
+    out.write_all(b"\n")
+}
+
 fn parse_typed_args<A: DeserializeOwned + Default>(
     args: &Value,
 ) -> std::result::Result<A, DispatchErr> {
     if args.is_null() {
         Ok(A::default())
     } else {
-        serde_json::from_value(args.clone())
+        maint_core::config::parse_json_value(args)
             .map_err(|e| DispatchErr::Protocol(-32602, format!("invalid params: {e}")))
     }
 }
@@ -406,26 +405,6 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
     out_dir: &Path,
     profile_override: Option<McpExposureProfile>,
 ) -> Option<Value> {
-    let Some(obj) = req.as_object() else {
-        return Some(rpc_err(Value::Null, -32600, "invalid JSON-RPC request"));
-    };
-    let has_id = obj.contains_key("id");
-    let id = obj.get("id").cloned().unwrap_or(Value::Null);
-    if !has_id {
-        return None;
-    }
-    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Some(rpc_err(
-            id,
-            -32600,
-            "invalid JSON-RPC version (expected 2.0)",
-        ));
-    }
-    let method = obj.get("method").and_then(Value::as_str).unwrap_or("");
-    if method == "ping" {
-        return Some(rpc_ok(id, json!({})));
-    }
-
     struct CachedSurface {
         main_dir: PathBuf,
         profile_override: Option<McpExposureProfile>,
@@ -435,237 +414,177 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
     }
     static SURFACE_CACHE: OnceLock<Mutex<Vec<CachedSurface>>> = OnceLock::new();
 
-    let lazy_ctx = std::cell::OnceCell::new();
-    let get_ctx = || lazy_ctx.get_or_init(|| compute_exposure_context(main_dir, profile_override));
+    struct StdioMcpBackend<'a> {
+        main_dir: &'a Path,
+        out_dir: &'a Path,
+        profile_override: Option<McpExposureProfile>,
+        lazy_ctx: std::cell::OnceCell<McpExposureContext>,
+    }
 
-    let cached_defs = |need_tools: bool| -> Value {
-        let ctx = get_ctx();
-        let cell = SURFACE_CACHE.get_or_init(|| Mutex::new(Vec::new()));
-        if let Ok(mut guard) = cell.lock() {
-            if let Some(hit) = guard.iter_mut().find(|c| {
-                c.main_dir == main_dir && c.profile_override == profile_override && &c.ctx == ctx
-            }) {
-                let slot = if need_tools {
-                    &mut hit.tools
-                } else {
-                    &mut hit.resources
-                };
-                if let Some(existing) = slot {
-                    return existing.clone();
+    impl<'a> StdioMcpBackend<'a> {
+        fn get_ctx(&self) -> &McpExposureContext {
+            self.lazy_ctx
+                .get_or_init(|| compute_exposure_context(self.main_dir, self.profile_override))
+        }
+
+        fn cached_defs(&self, need_tools: bool) -> Value {
+            let ctx = self.get_ctx();
+            let cell = SURFACE_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+            if let Ok(mut guard) = cell.lock() {
+                if let Some(hit) = guard.iter_mut().find(|c| {
+                    c.main_dir == self.main_dir
+                        && c.profile_override == self.profile_override
+                        && &c.ctx == ctx
+                }) {
+                    let slot = if need_tools {
+                        &mut hit.tools
+                    } else {
+                        &mut hit.resources
+                    };
+                    if let Some(existing) = slot {
+                        return existing.clone();
+                    }
+                    let built = if need_tools {
+                        tool_defs(ctx)
+                    } else {
+                        resource_defs(ctx)
+                    };
+                    *slot = Some(built.clone());
+                    return built;
                 }
                 let built = if need_tools {
                     tool_defs(ctx)
                 } else {
                     resource_defs(ctx)
                 };
-                *slot = Some(built.clone());
+                guard.retain(|c| {
+                    !(c.main_dir == self.main_dir && c.profile_override == self.profile_override)
+                });
+                if guard.len() >= 8 {
+                    guard.remove(0);
+                }
+                guard.push(CachedSurface {
+                    main_dir: self.main_dir.to_path_buf(),
+                    profile_override: self.profile_override,
+                    ctx: ctx.clone(),
+                    tools: if need_tools {
+                        Some(built.clone())
+                    } else {
+                        None
+                    },
+                    resources: if need_tools {
+                        None
+                    } else {
+                        Some(built.clone())
+                    },
+                });
                 return built;
             }
-            let built = if need_tools {
+            if need_tools {
                 tool_defs(ctx)
             } else {
                 resource_defs(ctx)
-            };
-            guard.retain(|c| !(c.main_dir == main_dir && c.profile_override == profile_override));
-            if guard.len() >= 8 {
-                guard.remove(0);
             }
-            guard.push(CachedSurface {
-                main_dir: main_dir.to_path_buf(),
-                profile_override,
-                ctx: ctx.clone(),
-                tools: if need_tools {
-                    Some(built.clone())
-                } else {
-                    None
-                },
-                resources: if need_tools {
-                    None
-                } else {
-                    Some(built.clone())
-                },
-            });
-            return built;
         }
-        if need_tools {
-            tool_defs(ctx)
-        } else {
-            resource_defs(ctx)
-        }
-    };
+    }
 
-    let resp = match method {
-        "initialize" => {
+    impl McpBackendEngine for StdioMcpBackend<'_> {
+        fn initialize_result(&mut self, negotiated_version: &str) -> Value {
             record_startup_exe_sig();
-            let requested = req
-                .pointer("/params/protocolVersion")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let negotiated = SUPPORTED_MCP_PROTOCOL_VERSIONS
-                .iter()
-                .copied()
-                .find(|&v| v == requested)
-                .unwrap_or(SUPPORTED_MCP_PROTOCOL_VERSIONS[0]);
             let stale = detect_running_binary_stale();
-            rpc_ok(
-                id,
-                json!({
-                    "protocolVersion": negotiated,
-                    "capabilities": {
-                        "tools": { "listChanged": true },
-                        "resources": { "subscribe": true, "listChanged": true },
-                        "prompts": { "listChanged": false },
-                        "logging": {}
-                    },
-                    "serverInfo": {
-                        "name": "Maint",
-                        "title": "Maint Host Governance Kernel",
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "_meta": {
-                            "binaryStale": stale,
-                            "runningVersion": env!("CARGO_PKG_VERSION")
-                        }
-                    },
-                    "instructions": "Maint exposes host telemetry, audits, remediation planning, and optional safe mutations. All mutating tools default to dryRun=true and require explicit dryRun=false + approve=true to modify host state."
-                }),
-            )
+            json!({
+                "protocolVersion": negotiated_version,
+                "capabilities": {
+                    "tools": { "listChanged": true },
+                    "resources": { "subscribe": true, "listChanged": true },
+                    "prompts": { "listChanged": false },
+                    "logging": {}
+                },
+                "serverInfo": {
+                    "name": "Maint",
+                    "title": "Maint Host Governance Kernel",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "_meta": {
+                        "binaryStale": stale,
+                        "runningVersion": env!("CARGO_PKG_VERSION")
+                    }
+                },
+                "instructions": "Maint exposes host telemetry, audits, remediation planning, and optional safe mutations. All mutating tools default to dryRun=true and require explicit dryRun=false + approve=true to modify host state."
+            })
         }
-        "logging/setLevel" => {
-            let params = req.get("params").unwrap_or(&Value::Null);
-            let Some(level) = params.get("level").and_then(Value::as_str) else {
-                return Some(rpc_err(id, -32602, "missing params.level"));
-            };
+
+        fn set_log_level(&mut self, level: &str) -> std::result::Result<(), (i64, String)> {
             if !SUPPORTED_MCP_LOG_LEVELS.contains(&level) {
-                return Some(rpc_err(
-                    id,
-                    -32602,
-                    &format!("unsupported logging level `{level}`"),
-                ));
+                return Err((-32602, format!("unsupported logging level `{level}`")));
             }
             MCP_SESSION_LOG_RANK.store(
                 mcp_log_level_rank(level),
                 std::sync::atomic::Ordering::Relaxed,
             );
-            rpc_ok(id, json!({}))
+            Ok(())
         }
-        "tools/list" => rpc_ok(id, json!({ "tools": cached_defs(true) })),
-        "resources/list" => rpc_ok(id, json!({ "resources": cached_defs(false) })),
-        "resources/templates/list" => rpc_ok(
-            id,
-            json!({ "resourceTemplates": resource_template_defs(get_ctx()) }),
-        ),
-        "resources/read" => {
-            let params = req.get("params").unwrap_or(&Value::Null);
-            let Some(uri) = params.get("uri").and_then(Value::as_str) else {
-                return Some(rpc_err(id, -32602, "missing params.uri"));
-            };
-            match read_mcp_resource(uri, main_dir, out_dir) {
-                Ok((mime, text)) => rpc_ok(
-                    id,
-                    json!({
-                        "contents": [{
-                            "uri": uri,
-                            "mimeType": mime,
-                            "text": text
-                        }]
-                    }),
-                ),
-                Err((code, msg)) => rpc_err(id, code, &msg),
+
+        fn list_tools(&mut self) -> Value {
+            self.cached_defs(true)
+        }
+
+        fn call_tool(&mut self, name: &str, args: &Value) -> McpToolCallResult {
+            match dispatch_tool_call(name, args, self.main_dir, self.out_dir, self.get_ctx()) {
+                Ok(raw_payload) => Ok((raw_payload, tool_resource_link(name, args))),
+                Err(DispatchErr::Protocol(code, msg)) => Err(McpToolCallErr::Protocol(code, msg)),
+                Err(DispatchErr::Tool(ToolRpcErr(env))) => Err(McpToolCallErr::Envelope(env)),
             }
         }
-        "prompts/list" => rpc_ok(id, json!({ "prompts": prompt_defs() })),
-        "resources/subscribe" => {
-            let params = req.get("params").unwrap_or(&Value::Null);
-            let Some(uri) = params.get("uri").and_then(Value::as_str) else {
-                return Some(rpc_err(id, -32602, "missing params.uri"));
-            };
-            if !is_known_resource_uri(uri, get_ctx()) {
-                return Some(rpc_err(
-                    id,
+
+        fn list_resources(&mut self) -> Value {
+            self.cached_defs(false)
+        }
+
+        fn list_resource_templates(&mut self) -> Value {
+            resource_template_defs(self.get_ctx())
+        }
+
+        fn read_resource(
+            &mut self,
+            uri: &str,
+        ) -> std::result::Result<(String, String), (i64, String)> {
+            read_mcp_resource(uri, self.main_dir, self.out_dir)
+        }
+
+        fn list_prompts(&mut self) -> Value {
+            prompt_defs()
+        }
+
+        fn get_prompt(
+            &mut self,
+            name: &str,
+            args: &Value,
+        ) -> std::result::Result<Value, (i64, String)> {
+            get_mcp_prompt(name, args, self.get_ctx().expose_mutations)
+        }
+
+        fn subscribe_resource(&mut self, uri: &str) -> std::result::Result<(), (i64, String)> {
+            if !is_known_resource_uri(uri, self.get_ctx()) {
+                return Err((
                     -32602,
-                    &format!("unknown or unavailable resource URI `{uri}`"),
+                    format!("unknown or unavailable resource URI `{uri}`"),
                 ));
             }
-            rpc_ok(id, json!({}))
+            Ok(())
         }
-        "resources/unsubscribe" => {
-            let params = req.get("params").unwrap_or(&Value::Null);
-            let Some(_uri) = params.get("uri").and_then(Value::as_str) else {
-                return Some(rpc_err(id, -32602, "missing params.uri"));
-            };
-            rpc_ok(id, json!({}))
+
+        fn unsubscribe_resource(&mut self, _uri: &str) -> std::result::Result<(), (i64, String)> {
+            Ok(())
         }
-        "prompts/get" => {
-            let params = req.get("params").unwrap_or(&Value::Null);
-            let Some(name) = params.get("name").and_then(Value::as_str) else {
-                return Some(rpc_err(id, -32602, "missing params.name"));
-            };
-            let args = params.get("arguments").unwrap_or(&Value::Null);
-            match get_mcp_prompt(name, args, get_ctx().expose_mutations) {
-                Ok(val) => rpc_ok(id, val),
-                Err((code, msg)) => rpc_err(id, code, &msg),
-            }
-        }
-        "tools/call" => {
-            let params = req.get("params").unwrap_or(&Value::Null);
-            let Some(name) = params.get("name").and_then(Value::as_str) else {
-                return Some(rpc_err(id, -32602, "missing params.name"));
-            };
-            let args = params.get("arguments").unwrap_or(&Value::Null);
-            match dispatch_tool_call(name, args, main_dir, out_dir, get_ctx()) {
-                Ok(raw_payload) => {
-                    let link_info = tool_resource_link(name, args);
-                    let (payload, _trunc) = maint_core::bound_mcp_response_payload(
-                        raw_payload,
-                        maint_core::MAX_MCP_RESPONSE_BYTES,
-                        link_info.map(|(u, _)| u),
-                    );
-                    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
-                    let mut content = vec![json!({ "type": "text", "text": text })];
-                    if let Some((uri, title)) = link_info {
-                        content.push(json!({
-                            "type": "resource_link",
-                            "uri": uri,
-                            "name": title,
-                            "mimeType": "application/json",
-                            "annotations": {
-                                "audience": ["assistant"],
-                                "priority": 0.7,
-                                "lastModified": maint_core::now_iso_utc()
-                            }
-                        }));
-                    }
-                    rpc_ok(
-                        id,
-                        json!({
-                            "content": content,
-                            "structuredContent": payload,
-                            "isError": false,
-                        }),
-                    )
-                }
-                Err(DispatchErr::Protocol(code, msg)) => {
-                    rpc_err(id, code, maint_core::redact_text_cow(&msg).as_ref())
-                }
-                Err(DispatchErr::Tool(ToolRpcErr(env))) => {
-                    let clean_env = maint_core::redact_error_envelope(env);
-                    let text =
-                        serde_json::to_string(&clean_env).unwrap_or_else(|_| "{}".to_owned());
-                    rpc_ok(
-                        id,
-                        json!({
-                            "content": [{ "type": "text", "text": text }],
-                            "structuredContent": clean_env,
-                            "isError": true,
-                        }),
-                    )
-                }
-            }
-        }
-        "" => rpc_err(id, -32600, "missing JSON-RPC method"),
-        _ => rpc_err(id, -32601, &format!("method not found: {method}")),
+    }
+
+    let mut backend = StdioMcpBackend {
+        main_dir,
+        out_dir,
+        profile_override,
+        lazy_ctx: std::cell::OnceCell::new(),
     };
-    Some(resp)
+    dispatch_mcp_jsonrpc(req, &mut backend, &maint_core::now_iso_utc())
 }
 
 #[cfg(test)]
@@ -994,8 +913,7 @@ pub(crate) fn run_mcp_serve(
                 -32600,
                 "JSON-RPC request line exceeds 1 MiB stdio ceiling",
             );
-            serde_json::to_writer(&mut out, &err_val)?;
-            out.write_all(b"\n")?;
+            write_stdio_json_line(&mut out, &err_val)?;
             out.flush()?;
             continue;
         }
@@ -1030,8 +948,7 @@ pub(crate) fn run_mcp_serve(
                                 ),
                             }
                         });
-                        serde_json::to_writer(&mut out, &start_notif)?;
-                        out.write_all(b"\n")?;
+                        write_stdio_json_line(&mut out, &start_notif)?;
                         out.flush()?;
                     }
                 }
@@ -1063,12 +980,10 @@ pub(crate) fn run_mcp_serve(
                     ),
                 }
             });
-            serde_json::to_writer(&mut out, &done_notif)?;
-            out.write_all(b"\n")?;
+            write_stdio_json_line(&mut out, &done_notif)?;
         }
         if let Some(val) = resp {
-            serde_json::to_writer(&mut out, &val)?;
-            out.write_all(b"\n")?;
+            write_stdio_json_line(&mut out, &val)?;
             if can_mutate_surface {
                 let cur_ctx = compute_exposure_context(main_dir, profile_override);
                 if cur_ctx != last_ctx {
@@ -1079,21 +994,18 @@ pub(crate) fn run_mcp_serve(
                         "jsonrpc": "2.0",
                         "method": "notifications/tools/list_changed"
                     });
-                    serde_json::to_writer(&mut out, &tool_notif)?;
-                    out.write_all(b"\n")?;
+                    write_stdio_json_line(&mut out, &tool_notif)?;
                     if resources_changed {
                         let res_notif = json!({
                             "jsonrpc": "2.0",
                             "method": "notifications/resources/list_changed"
                         });
-                        serde_json::to_writer(&mut out, &res_notif)?;
-                        out.write_all(b"\n")?;
+                        write_stdio_json_line(&mut out, &res_notif)?;
                     }
                 }
             }
             for rn in resource_notifs {
-                serde_json::to_writer(&mut out, &rn)?;
-                out.write_all(b"\n")?;
+                write_stdio_json_line(&mut out, &rn)?;
             }
             out.flush()?;
         }

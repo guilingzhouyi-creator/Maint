@@ -2,6 +2,7 @@
 //! definitions, shared parameter validation, payload ceilings, and secret-safe error envelopes.
 
 use crate::error::MaintErrorEnvelope;
+use crate::json_val::{rpc_err, rpc_ok};
 use crate::redaction::redact_text_cow;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -15,6 +16,18 @@ pub const MAX_MCP_RESPONSE_BYTES: usize = 1536 * 1024;
 /// Supported MCP protocol negotiation order (newest preferred).
 pub const SUPPORTED_MCP_VERSIONS: [&str; 4] =
     ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+/// Canonical MCP `logging/setLevel` severity names (RFC 5424 order).
+pub const SUPPORTED_MCP_LOG_LEVELS: [&str; 8] = [
+    "debug",
+    "info",
+    "notice",
+    "warning",
+    "error",
+    "critical",
+    "alert",
+    "emergency",
+];
 
 /// Canonical orthogonal capability clusters governing all `maint_*` MCP tools (transition baseline for v1.14.x).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -119,6 +132,8 @@ pub const MCP_TOOL_CATALOG: [McpToolCatalogEntry; 13] = [
             "token_ledger",
             "telemetry_discovery",
             "logs_health",
+            "probe_candidate",
+            "autogc_paths",
         ],
     },
     McpToolCatalogEntry {
@@ -501,16 +516,15 @@ pub fn validate_clustered_action_args(
             "maint_config action `{action}` requires non-empty `target` or `domain`"
         ));
     }
-    if tool_name == "maint_zones"
-        && action == "probe_candidate"
+    if ((tool_name == "maint_zones" && action == "probe_candidate")
+        || (tool_name == "maint_inspect" && action == "probe_candidate"))
         && !has_non_empty_str(args, "path")
         && !has_object(args, "autogcRule")
         && !has_object(args, "rule")
     {
-        return Err(
-            "maint_zones action `probe_candidate` requires one of: path, autogcRule, rule"
-                .to_owned(),
-        );
+        return Err(format!(
+            "{tool_name} `probe_candidate` requires one of: path, autogcRule, rule"
+        ));
     }
     for rule in ACTION_REQ_RULES {
         if rule.tool == tool_name && rule.actions.contains(&action) {
@@ -821,6 +835,276 @@ pub fn bound_mcp_response_payload(
     (payload, truncated)
 }
 
+/// Negotiate the highest mutually supported MCP protocol version.
+#[must_use]
+pub fn negotiate_mcp_protocol_version(requested: &str) -> &'static str {
+    SUPPORTED_MCP_VERSIONS
+        .iter()
+        .copied()
+        .find(|&v| v == requested)
+        .unwrap_or(SUPPORTED_MCP_VERSIONS[0])
+}
+
+/// Filter and optionally compact an MCP `tools/list` array for progressive token-light discovery.
+pub fn filter_mcp_tools(
+    tools: Value,
+    cluster: Option<&str>,
+    compact: bool,
+) -> std::result::Result<Value, String> {
+    if let Some(c) = cluster {
+        if !ALL_MCP_CLUSTERS.iter().any(|k| k.as_str() == c) {
+            return Err(format!(
+                "unknown MCP cluster `{c}` (expected: observe, telemetry, remediate, storage_policy, control_plane, extensions)"
+            ));
+        }
+    }
+    let Value::Array(items) = tools else {
+        return Ok(tools);
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for mut item in items {
+        if let Some(target_cluster) = cluster {
+            let item_cluster = item.pointer("/_meta/cluster").and_then(Value::as_str);
+            if item_cluster != Some(target_cluster) {
+                continue;
+            }
+        }
+        if compact {
+            if let Some(obj) = item.as_object_mut() {
+                obj.remove("inputSchema");
+                obj.remove("outputSchema");
+            }
+        }
+        out.push(item);
+    }
+    Ok(Value::Array(out))
+}
+
+/// Format a successful MCP `tools/call` result with payload bounding, optional `resource_link`, and `structuredContent`.
+#[must_use]
+pub fn format_mcp_tool_call_ok(
+    raw_payload: Value,
+    link_info: Option<(&str, &str)>,
+    timestamp_iso: &str,
+) -> Value {
+    let (payload, _trunc) = bound_mcp_response_payload(
+        raw_payload,
+        MAX_MCP_RESPONSE_BYTES,
+        link_info.map(|(u, _)| u),
+    );
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    if let Some((uri, title)) = link_info {
+        content.push(json!({
+            "type": "resource_link",
+            "uri": uri,
+            "name": title,
+            "mimeType": "application/json",
+            "annotations": {
+                "audience": ["assistant"],
+                "priority": 0.7,
+                "lastModified": timestamp_iso
+            }
+        }));
+    }
+    json!({
+        "content": content,
+        "structuredContent": payload,
+        "isError": false
+    })
+}
+
+/// Format a secret-redacted MCP `tools/call` application error envelope (`isError: true`).
+#[must_use]
+pub fn format_mcp_tool_call_err(env: MaintErrorEnvelope) -> Value {
+    let clean_env = redact_error_envelope(env);
+    let err_text = serde_json::to_string(&clean_env).unwrap_or_else(|_| "{}".to_owned());
+    json!({
+        "content": [{ "type": "text", "text": err_text }],
+        "structuredContent": clean_env,
+        "isError": true
+    })
+}
+
+/// Format a canonical MCP `resources/read` result object.
+#[must_use]
+pub fn format_mcp_resource_read_ok(uri: &str, mime: &str, text: String) -> Value {
+    json!({
+        "contents": [{
+            "uri": uri,
+            "mimeType": mime,
+            "text": text
+        }]
+    })
+}
+
+/// Shared transport-neutral error for [`McpBackendEngine::call_tool`].
+pub enum McpToolCallErr {
+    Protocol(i64, String),
+    Envelope(MaintErrorEnvelope),
+}
+
+/// Shared transport-neutral return type for [`McpBackendEngine::call_tool`].
+pub type McpToolCallResult =
+    std::result::Result<(Value, Option<(&'static str, &'static str)>), McpToolCallErr>;
+
+/// Transport-neutral MCP server backend implemented by stdio `maint mcp-serve` and Open Bus `POST /mcp`.
+pub trait McpBackendEngine {
+    fn initialize_result(&mut self, negotiated_version: &str) -> Value;
+    fn set_log_level(&mut self, _level: &str) -> std::result::Result<(), (i64, String)> {
+        Ok(())
+    }
+    fn list_tools(&mut self) -> Value;
+    fn call_tool(&mut self, name: &str, args: &Value) -> McpToolCallResult;
+    fn list_resources(&mut self) -> Value;
+    fn list_resource_templates(&mut self) -> Value;
+    fn read_resource(&mut self, uri: &str) -> std::result::Result<(String, String), (i64, String)>;
+    fn list_prompts(&mut self) -> Value;
+    fn get_prompt(&mut self, name: &str, args: &Value)
+        -> std::result::Result<Value, (i64, String)>;
+    fn subscribe_resource(&mut self, _uri: &str) -> std::result::Result<(), (i64, String)> {
+        Err((
+            -32601,
+            "resources/subscribe not supported on this transport".to_owned(),
+        ))
+    }
+    fn unsubscribe_resource(&mut self, _uri: &str) -> std::result::Result<(), (i64, String)> {
+        Err((
+            -32601,
+            "resources/unsubscribe not supported on this transport".to_owned(),
+        ))
+    }
+}
+
+/// Unified JSON-RPC 2.0 frame dispatcher shared by stdio `maint mcp-serve` and Open Bus `POST /mcp`.
+/// Returns `None` for notifications (requests without `"id"`).
+pub fn dispatch_mcp_jsonrpc(
+    req: &Value,
+    backend: &mut dyn McpBackendEngine,
+    timestamp_iso: &str,
+) -> Option<Value> {
+    let Some(obj) = req.as_object() else {
+        return Some(rpc_err(Value::Null, -32600, "invalid JSON-RPC request"));
+    };
+    let id = obj.get("id")?.clone();
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(rpc_err(
+            id,
+            -32600,
+            "invalid JSON-RPC version (expected 2.0)",
+        ));
+    }
+    let method = obj.get("method").and_then(Value::as_str).unwrap_or("");
+    let resp = match method {
+        "ping" => rpc_ok(id, json!({})),
+        "initialize" => {
+            let requested = req
+                .pointer("/params/protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let negotiated = negotiate_mcp_protocol_version(requested);
+            rpc_ok(id, backend.initialize_result(negotiated))
+        }
+        "logging/setLevel" => {
+            let Some(level) = req.pointer("/params/level").and_then(Value::as_str) else {
+                return Some(rpc_err(id, -32602, "missing params.level"));
+            };
+            if !SUPPORTED_MCP_LOG_LEVELS.contains(&level) {
+                return Some(rpc_err(
+                    id,
+                    -32602,
+                    &format!("unsupported logging level `{level}`"),
+                ));
+            }
+            match backend.set_log_level(level) {
+                Ok(()) => rpc_ok(id, json!({})),
+                Err((code, msg)) => rpc_err(id, code, &msg),
+            }
+        }
+        "tools/list" => {
+            let params = req.get("params").unwrap_or(&Value::Null);
+            let cluster = params
+                .get("cluster")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let compact = params
+                .get("compact")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let tools = backend.list_tools();
+            match filter_mcp_tools(tools, cluster, compact) {
+                Ok(filtered) => rpc_ok(id, json!({ "tools": filtered })),
+                Err(msg) => rpc_err(id, -32602, &msg),
+            }
+        }
+        "tools/call" => {
+            let params = req.get("params").unwrap_or(&Value::Null);
+            let Some(tname) = params.get("name").and_then(Value::as_str) else {
+                return Some(rpc_err(id, -32602, "missing params.name"));
+            };
+            let targs = params.get("arguments").unwrap_or(&Value::Null);
+            match backend.call_tool(tname, targs) {
+                Ok((raw_payload, link_info)) => rpc_ok(
+                    id,
+                    format_mcp_tool_call_ok(raw_payload, link_info, timestamp_iso),
+                ),
+                Err(McpToolCallErr::Protocol(code, msg)) => {
+                    rpc_err(id, code, redact_text_cow(&msg).as_ref())
+                }
+                Err(McpToolCallErr::Envelope(env)) => rpc_ok(id, format_mcp_tool_call_err(env)),
+            }
+        }
+        "resources/list" => rpc_ok(id, json!({ "resources": backend.list_resources() })),
+        "resources/templates/list" => rpc_ok(
+            id,
+            json!({ "resourceTemplates": backend.list_resource_templates() }),
+        ),
+        "resources/read" => {
+            let Some(uri) = req.pointer("/params/uri").and_then(Value::as_str) else {
+                return Some(rpc_err(id, -32602, "missing params.uri"));
+            };
+            match backend.read_resource(uri) {
+                Ok((mime, text)) => rpc_ok(id, format_mcp_resource_read_ok(uri, &mime, text)),
+                Err((code, msg)) => rpc_err(id, code, &msg),
+            }
+        }
+        "resources/subscribe" => {
+            let Some(uri) = req.pointer("/params/uri").and_then(Value::as_str) else {
+                return Some(rpc_err(id, -32602, "missing params.uri"));
+            };
+            match backend.subscribe_resource(uri) {
+                Ok(()) => rpc_ok(id, json!({})),
+                Err((code, msg)) => rpc_err(id, code, &msg),
+            }
+        }
+        "resources/unsubscribe" => {
+            let Some(_uri) = req.pointer("/params/uri").and_then(Value::as_str) else {
+                return Some(rpc_err(id, -32602, "missing params.uri"));
+            };
+            match backend.unsubscribe_resource(_uri) {
+                Ok(()) => rpc_ok(id, json!({})),
+                Err((code, msg)) => rpc_err(id, code, &msg),
+            }
+        }
+        "prompts/list" => rpc_ok(id, json!({ "prompts": backend.list_prompts() })),
+        "prompts/get" => {
+            let params = req.get("params").unwrap_or(&Value::Null);
+            let Some(pname) = params.get("name").and_then(Value::as_str) else {
+                return Some(rpc_err(id, -32602, "missing params.name"));
+            };
+            let pargs = params.get("arguments").unwrap_or(&Value::Null);
+            match backend.get_prompt(pname, pargs) {
+                Ok(val) => rpc_ok(id, val),
+                Err((code, msg)) => rpc_err(id, code, &msg),
+            }
+        }
+        "" => rpc_err(id, -32600, "missing JSON-RPC method"),
+        _ => rpc_err(id, -32601, &format!("method not found: {method}")),
+    };
+    Some(resp)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,5 +1170,32 @@ mod tests {
         );
         let serialized = serde_json::to_string(&bounded).unwrap_or_default();
         assert!(serialized.len() <= 4096);
+    }
+
+    #[test]
+    fn filter_mcp_tools_supports_cluster_and_compact_disclosure() {
+        let tools = json!([
+            {
+                "name": "maint_audit",
+                "_meta": { "cluster": "observe" },
+                "inputSchema": { "type": "object" },
+                "outputSchema": { "type": "object" }
+            },
+            {
+                "name": "maint_reports",
+                "_meta": { "cluster": "telemetry" },
+                "inputSchema": { "type": "object" },
+                "outputSchema": { "type": "object" }
+            }
+        ]);
+        let obs = filter_mcp_tools(tools.clone(), Some("observe"), true).unwrap_or(Value::Null);
+        let arr = obs.as_array().map_or(&[][..], Vec::as_slice);
+        assert_eq!(arr.len(), 1);
+        assert_eq!(
+            arr[0].get("name").and_then(Value::as_str),
+            Some("maint_audit")
+        );
+        assert!(arr[0].get("inputSchema").is_none());
+        assert!(filter_mcp_tools(tools, Some("nonexistent"), false).is_err());
     }
 }

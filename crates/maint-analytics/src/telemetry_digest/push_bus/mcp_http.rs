@@ -3,17 +3,17 @@
 
 use super::super::wire_standards::{
     build_otlp_logs_json, build_otlp_metrics_json, build_telemetry_asyncapi_3_0,
-    build_telemetry_json_schema_2020_12, render_openmetrics_1_0,
+    build_telemetry_json_schema_2020_12, render_openmetrics_1_0, TELEMETRY_JSON_SCHEMA_2020_12_STR,
 };
 use super::super::{build_telemetry_digest_report, DigestWindowQuery};
 use super::http_router::build_open_bus_discovery_payload;
 use maint_core::config::TelemetryDigestCfg;
 use maint_core::sync::read_json_no_bom;
 use maint_core::{
-    bound_mcp_response_payload, build_mcp_protocol_catalog_payload, canonical_tool_output_schema,
-    mcp_catalog_entry, mcp_ro_annotations as ro_annotations, now_iso_utc, redact_error_envelope,
-    redact_text_cow, rpc_err, rpc_ok, validate_reports_kind_section, MaintErrorEnvelope, OutPaths,
-    MAX_MCP_RESPONSE_BYTES, SUPPORTED_MCP_VERSIONS,
+    build_mcp_protocol_catalog_payload, canonical_tool_output_schema, dispatch_mcp_jsonrpc,
+    mcp_catalog_entry, mcp_ro_annotations as ro_annotations, now_iso_utc, rpc_err,
+    validate_reports_kind_section, MaintErrorEnvelope, McpBackendEngine, McpToolCallErr,
+    McpToolCallResult, OutPaths,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -31,6 +31,7 @@ fn open_bus_tool_meta(name: &str) -> Value {
             "cluster": entry.cluster.as_str(),
             "tier": entry.tier,
             "minProfile": entry.min_profile,
+            "actionSubgroups": entry.action_subgroups,
             "transports": ["stdio", "http"],
         })
     } else {
@@ -540,7 +541,7 @@ fn read_resource(
         }
         "maint://telemetry/schema" => Ok((
             "application/schema+json",
-            maint_core::to_pretty_json(&build_telemetry_json_schema_2020_12()).unwrap_or_default(),
+            TELEMETRY_JSON_SCHEMA_2020_12_STR.to_owned(),
         )),
         "maint://telemetry/asyncapi" => Ok(("application/yaml", build_telemetry_asyncapi_3_0())),
         "maint://runtime/daemons" => Ok((
@@ -589,6 +590,93 @@ fn read_resource(
     }
 }
 
+struct OpenBusMcpBackend<'a> {
+    main_dir: &'a Path,
+    out_dir: &'a Path,
+    cfg: &'a TelemetryDigestCfg,
+    live_ep: Option<&'a str>,
+    live_pipe: Option<&'a str>,
+}
+
+impl McpBackendEngine for OpenBusMcpBackend<'_> {
+    fn initialize_result(&mut self, negotiated_version: &str) -> Value {
+        json!({
+            "protocolVersion": negotiated_version,
+            "capabilities": {
+                "tools": { "listChanged": false },
+                "resources": { "subscribe": false, "listChanged": false },
+                "prompts": { "listChanged": false },
+                "logging": {}
+            },
+            "serverInfo": {
+                "name": "Maint-OpenBus",
+                "title": "Maint Open Telemetry Bus (Streamable HTTP MCP)",
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "instructions": "Loopback T0 read-only MCP endpoint over Open Telemetry Bus."
+        })
+    }
+
+    fn list_tools(&mut self) -> Value {
+        open_bus_tools_list()
+    }
+
+    fn call_tool(&mut self, name: &str, args: &Value) -> McpToolCallResult {
+        match call_tool(
+            name,
+            args,
+            self.main_dir,
+            self.out_dir,
+            self.cfg,
+            self.live_ep,
+            self.live_pipe,
+        ) {
+            Ok((payload, uri_opt)) => Ok((payload, uri_opt.map(|u| (u, u)))),
+            Err((code, msg)) => Err(McpToolCallErr::Envelope(MaintErrorEnvelope {
+                ok: false,
+                exit_code: if code == -32602 { 30 } else { 1 },
+                error_code: match code {
+                    -32602 => "E_INVALID_PARAMS".to_owned(),
+                    -32004 => "E_NOT_FOUND".to_owned(),
+                    -32601 => "E_NOT_EXPOSED".to_owned(),
+                    _ => "E_OPEN_BUS_MCP".to_owned(),
+                },
+                message: msg,
+                retryable: false,
+                hint: "Open Bus `/mcp` enforces T0 read-only access. Check args or use `maint mcp-serve` for T1 ops.".to_owned(),
+            })),
+        }
+    }
+
+    fn list_resources(&mut self) -> Value {
+        open_bus_resources_list()
+    }
+
+    fn list_resource_templates(&mut self) -> Value {
+        open_bus_resource_templates_list()
+    }
+
+    fn read_resource(&mut self, uri: &str) -> Result<(String, String), (i64, String)> {
+        read_resource(
+            uri,
+            self.main_dir,
+            self.out_dir,
+            self.cfg,
+            self.live_ep,
+            self.live_pipe,
+        )
+        .map(|(mime, text)| (mime.to_owned(), text))
+    }
+
+    fn list_prompts(&mut self) -> Value {
+        open_bus_prompts_list()
+    }
+
+    fn get_prompt(&mut self, name: &str, args: &Value) -> Result<Value, (i64, String)> {
+        open_bus_get_prompt(name, args)
+    }
+}
+
 pub(super) fn handle_mcp_http_post(
     body_bytes: &[u8],
     session_hdr: Option<&str>,
@@ -604,8 +692,9 @@ pub(super) fn handle_mcp_http_post(
         .map_or_else(|| maint_core::new_op_id("mcp"), ToOwned::to_owned);
 
     let Ok(req) = serde_json::from_slice::<Value>(body_bytes) else {
-        let body = serde_json::to_vec(&rpc_err(Value::Null, -32700, "invalid JSON-RPC payload"))
-            .unwrap_or_default();
+        let body = serde_json::to_string(&rpc_err(Value::Null, -32700, "invalid JSON-RPC payload"))
+            .unwrap_or_default()
+            .into_bytes();
         return McpHttpOutcome {
             status: "400 Bad Request",
             body,
@@ -614,7 +703,14 @@ pub(super) fn handle_mcp_http_post(
         };
     };
 
-    let Some(id) = req.get("id").cloned() else {
+    let mut backend = OpenBusMcpBackend {
+        main_dir,
+        out_dir,
+        cfg,
+        live_ep,
+        live_pipe,
+    };
+    let Some(resp) = dispatch_mcp_jsonrpc(&req, &mut backend, &now_iso_utc()) else {
         return McpHttpOutcome {
             status: "202 Accepted",
             body: Vec::new(),
@@ -622,180 +718,12 @@ pub(super) fn handle_mcp_http_post(
             is_notification: true,
         };
     };
-    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-    let resp = match method {
-        "ping" => rpc_ok(id, json!({})),
-        "initialize" => {
-            let requested = req
-                .pointer("/params/protocolVersion")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let negotiated = SUPPORTED_MCP_VERSIONS
-                .iter()
-                .copied()
-                .find(|&v| v == requested)
-                .unwrap_or(SUPPORTED_MCP_VERSIONS[0]);
-            rpc_ok(
-                id,
-                json!({
-                    "protocolVersion": negotiated,
-                    "capabilities": {
-                        "tools": { "listChanged": false },
-                        "resources": { "subscribe": false, "listChanged": false },
-                        "prompts": { "listChanged": false },
-                        "logging": {}
-                    },
-                    "serverInfo": {
-                        "name": "Maint-OpenBus",
-                        "title": "Maint Open Telemetry Bus (Streamable HTTP MCP)",
-                        "version": env!("CARGO_PKG_VERSION")
-                    },
-                    "instructions": "Loopback T0 read-only MCP endpoint over Open Telemetry Bus."
-                }),
-            )
-        }
-        "logging/setLevel" => {
-            let level = req
-                .pointer("/params/level")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if matches!(
-                level,
-                "debug"
-                    | "info"
-                    | "notice"
-                    | "warning"
-                    | "error"
-                    | "critical"
-                    | "alert"
-                    | "emergency"
-            ) {
-                rpc_ok(id, json!({}))
-            } else {
-                rpc_err(id, -32602, &format!("unsupported logging level `{level}`"))
-            }
-        }
-        "tools/list" => rpc_ok(id, json!({ "tools": open_bus_tools_list() })),
-        "tools/call" => {
-            let params = req.get("params").unwrap_or(&Value::Null);
-            let Some(tname) = params.get("name").and_then(Value::as_str) else {
-                return McpHttpOutcome {
-                    status: "200 OK",
-                    body: serde_json::to_vec(&rpc_err(id, -32602, "missing params.name"))
-                        .unwrap_or_default(),
-                    session_id,
-                    is_notification: false,
-                };
-            };
-            let targs = params.get("arguments").unwrap_or(&Value::Null);
-            match call_tool(tname, targs, main_dir, out_dir, cfg, live_ep, live_pipe) {
-                Ok((raw_payload, link_uri)) => {
-                    let (payload, _trunc) =
-                        bound_mcp_response_payload(raw_payload, MAX_MCP_RESPONSE_BYTES, link_uri);
-                    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
-                    let mut content = vec![json!({ "type": "text", "text": text })];
-                    if let Some(uri) = link_uri {
-                        content.push(json!({
-                            "type": "resource_link",
-                            "uri": uri,
-                            "name": tname,
-                            "mimeType": "application/json",
-                            "annotations": {
-                                "audience": ["assistant"],
-                                "priority": 0.7,
-                                "lastModified": now_iso_utc()
-                            }
-                        }));
-                    }
-                    rpc_ok(
-                        id,
-                        json!({
-                            "content": content,
-                            "structuredContent": payload,
-                            "isError": false
-                        }),
-                    )
-                }
-                Err((code, msg)) => {
-                    let env = redact_error_envelope(MaintErrorEnvelope {
-                        ok: false,
-                        exit_code: if code == -32602 { 30 } else { 1 },
-                        error_code: match code {
-                            -32602 => "E_INVALID_PARAMS".to_owned(),
-                            -32004 => "E_NOT_FOUND".to_owned(),
-                            -32601 => "E_NOT_EXPOSED".to_owned(),
-                            _ => "E_OPEN_BUS_MCP".to_owned(),
-                        },
-                        message: msg,
-                        retryable: false,
-                        hint: "Open Bus `/mcp` enforces T0 read-only access. Check args or use `maint mcp-serve` for T1 ops.".to_owned(),
-                    });
-                    let err_text = serde_json::to_string(&env).unwrap_or_else(|_| "{}".to_owned());
-                    rpc_ok(
-                        id,
-                        json!({
-                            "content": [{ "type": "text", "text": err_text }],
-                            "structuredContent": env,
-                            "isError": true
-                        }),
-                    )
-                }
-            }
-        }
-        "resources/list" => rpc_ok(id, json!({ "resources": open_bus_resources_list() })),
-        "resources/templates/list" => rpc_ok(
-            id,
-            json!({ "resourceTemplates": open_bus_resource_templates_list() }),
-        ),
-        "prompts/list" => rpc_ok(id, json!({ "prompts": open_bus_prompts_list() })),
-        "prompts/get" => {
-            let params = req.get("params").unwrap_or(&Value::Null);
-            let Some(pname) = params.get("name").and_then(Value::as_str) else {
-                return McpHttpOutcome {
-                    status: "200 OK",
-                    body: serde_json::to_vec(&rpc_err(id, -32602, "missing params.name"))
-                        .unwrap_or_default(),
-                    session_id,
-                    is_notification: false,
-                };
-            };
-            let pargs = params.get("arguments").unwrap_or(&Value::Null);
-            match open_bus_get_prompt(pname, pargs) {
-                Ok(val) => rpc_ok(id, val),
-                Err((code, msg)) => rpc_err(id, code, redact_text_cow(&msg).as_ref()),
-            }
-        }
-        "resources/read" => {
-            let Some(uri) = req.pointer("/params/uri").and_then(Value::as_str) else {
-                let body = serde_json::to_vec(&rpc_err(id, -32602, "missing params.uri"))
-                    .unwrap_or_default();
-                return McpHttpOutcome {
-                    status: "200 OK",
-                    body,
-                    session_id,
-                    is_notification: false,
-                };
-            };
-            match read_resource(uri, main_dir, out_dir, cfg, live_ep, live_pipe) {
-                Ok((mime, text)) => rpc_ok(
-                    id,
-                    json!({
-                        "contents": [{
-                            "uri": uri,
-                            "mimeType": mime,
-                            "text": text
-                        }]
-                    }),
-                ),
-                Err((code, msg)) => rpc_err(id, code, &msg),
-            }
-        }
-        other => rpc_err(id, -32601, &format!("method not found: {other}")),
-    };
 
     McpHttpOutcome {
         status: "200 OK",
-        body: serde_json::to_vec(&resp).unwrap_or_default(),
+        body: serde_json::to_string(&resp)
+            .unwrap_or_default()
+            .into_bytes(),
         session_id,
         is_notification: false,
     }

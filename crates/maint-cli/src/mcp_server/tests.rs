@@ -2278,4 +2278,69 @@ fn mcp_cluster_ssot_parity_and_bounded_stdio_line() {
     let second = read_bounded_stdio_line(&mut cur, &mut line_buf, 64).unwrap_or(None);
     assert_eq!(second, Some(true));
     assert_eq!(line_buf.trim(), "{\"ok\":true}");
+
+    // v1.14.2 progressive disclosure (`cluster` + `compact`) & orthogonal `Observe` routes on `maint_inspect`
+    let obs_compact = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/list",
+            "params": { "cluster": "observe", "compact": true }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Standard),
+    );
+    let obs_tools = obs_compact
+        .as_ref()
+        .and_then(|v| v.pointer("/result/tools"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    assert_eq!(obs_tools.len(), 2);
+    assert!(obs_tools.iter().all(|t| t.get("inputSchema").is_none()));
+
+    let probe_obs = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_inspect",
+                "arguments": { "target": "probe_candidate", "path": home.display().to_string() }
+            }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Standard),
+    );
+    assert_eq!(
+        probe_obs
+            .as_ref()
+            .and_then(|v| v.pointer("/result/isError"))
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+
+    let autogc_obs = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 105,
+            "method": "tools/call",
+            "params": {
+                "name": "maint_inspect",
+                "arguments": { "target": "autogc_paths", "limit": 3 }
+            }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Standard),
+    );
+    assert_eq!(
+        autogc_obs
+            .as_ref()
+            .and_then(|v| v.pointer("/result/structuredContent/ok"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
 }
