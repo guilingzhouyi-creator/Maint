@@ -145,7 +145,7 @@ jobs:
               $bumpArgs += '--confirm-major'
             }
           }
-          if ($env:INPUT_RUN_BENCH -eq 'true') {
+          if (($env:EVENT_NAME -eq 'push') -and ($env:INPUT_RUN_BENCH -ne 'false')) -or ($env:INPUT_RUN_BENCH -eq 'true') {
             $bumpArgs += '--run-bench'
           }
           & $runnerExe release @bumpArgs --format json
@@ -161,7 +161,17 @@ jobs:
           from collections import deque
           import datetime, json, subprocess, sys
           raw = subprocess.check_output(
-              ['cargo', 'metadata', '--format-version', '1', '--locked', '--filter-platform', 'x86_64-pc-windows-gnu'],
+              [
+                  'cargo',
+                  'metadata',
+                  '--format-version',
+                  '1',
+                  '--locked',
+                  '--filter-platform',
+                  'x86_64-pc-windows-msvc',
+                  '--features',
+                  'maint-cli/mimalloc-alloc,maintd-user/mimalloc-alloc,maintd-sys/mimalloc-alloc',
+              ],
               text=True,
           )
           m = json.loads(raw)

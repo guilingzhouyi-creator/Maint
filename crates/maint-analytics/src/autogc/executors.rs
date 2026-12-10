@@ -354,6 +354,7 @@ pub(crate) fn compact_paths_lzx_detailed(
         before: u64,
         after: u64,
         log_line: Option<String>,
+        // ALLOW_REASON: PerPathOut.record_skip is consumed only when sqlite-sessions persists WOF skip records.
         #[cfg_attr(not(feature = "sqlite-sessions"), allow(dead_code))]
         record_skip: Option<(String, i64, i64, &'static str)>,
     }

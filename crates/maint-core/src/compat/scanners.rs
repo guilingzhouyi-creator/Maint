@@ -33,14 +33,24 @@ const ROOT_CONFIG_FILES: &[&str] = &[
 const LEGACY_ENV_PATTERNS: &[&str] = &["PCMAINT_", "PC_MAINTENANCE_"];
 
 const MONITORED_SUPPRESSION_KEYS: &[&str] = &[
+    "unsafe_op_in_unsafe_fn",
     "clippy::unwrap_used",
     "clippy::expect_used",
     "clippy::panic",
     "clippy::panic_in_result_fn",
+    "clippy::todo",
+    "clippy::unimplemented",
     "clippy::undocumented_unsafe_blocks",
     "clippy::missing_safety_doc",
     "clippy::disallowed_methods",
     "clippy::dbg_macro",
+    "clippy::await_holding_lock",
+    "clippy::mem_forget",
+    "clippy::rc_mutex",
+    "clippy::redundant_clone",
+    "clippy::all",
+    "clippy::pedantic",
+    "warnings",
     "dead_code",
     "deprecated",
 ];
@@ -250,17 +260,29 @@ fn has_valid_interop_context(lines: &[&str], idx: usize) -> bool {
 }
 
 fn line_has_literal_regex_new(code: &str) -> bool {
-    let Some(idx) = code.find("Regex::new(") else {
-        return false;
-    };
-    let rest = code[idx + "Regex::new(".len()..].trim_start();
-    rest.starts_with('"') || rest.starts_with("r\"") || rest.starts_with("r#\"")
+    for pat in [
+        "Regex::new(",
+        "RegexBuilder::new(",
+        "RegexSet::new(",
+        "AhoCorasick::new(",
+    ] {
+        if let Some(idx) = code.find(pat) {
+            let rest = code[idx + pat.len()..].trim_start();
+            if pat == "AhoCorasick::new("
+                || pat == "RegexSet::new("
+                || rest.starts_with('"')
+                || rest.starts_with("r\"")
+                || rest.starts_with("r#\"")
+                || rest.is_empty()
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn line_has_monitored_allow(trimmed: &str) -> Option<&'static str> {
-    if !(trimmed.starts_with("#[allow(") || trimmed.starts_with("#![allow(")) {
-        return None;
-    }
     MONITORED_SUPPRESSION_KEYS
         .iter()
         .copied()
@@ -318,6 +340,8 @@ pub(super) fn scan_file_contents(
 
     let mut serde_attr_depth = 0isize;
     let mut cli_attr_depth = 0isize;
+    let mut allow_attr_depth = 0isize;
+    let mut allow_attr_start = 0usize;
     let mut in_block_comment = false;
     let mut pending_cfg_test = false;
     let mut test_brace_depth = 0isize;
@@ -340,7 +364,10 @@ pub(super) fn scan_file_contents(
                 in_block_comment = true;
                 continue;
             }
-            if trimmed.contains("#[cfg(test)]") {
+            if trimmed.contains("#[cfg(test)]")
+                || trimmed.contains("#[cfg(all(test,")
+                || trimmed.contains("#[cfg(any(test,")
+            {
                 pending_cfg_test = true;
             }
             if pending_cfg_test || test_brace_depth > 0 {
@@ -521,40 +548,55 @@ pub(super) fn scan_file_contents(
                 });
             }
 
-            // T9: Monitored `#[allow(...)]` suppressions require explicit `// ALLOW_REASON:` outside benches/tests.
-            if !in_test_scope && !is_bench_file(rel) {
-                if let Some(key) = line_has_monitored_allow(trimmed) {
-                    let lo = idx.saturating_sub(2);
-                    let reason_opt = lines[lo..=idx]
-                        .iter()
-                        .find_map(|l| extract_tag_reason(l, "ALLOW_REASON:"))
-                        .filter(|r| r.len() >= 10 && !is_reason_evasive(r));
-                    if let Some(reason) = reason_opt {
-                        acc.documented_suppressions.push(AllowSuppressionEntry {
-                            file: rel.to_owned(),
-                            line: line_no,
-                            lint: key.to_owned(),
-                            reason,
-                        });
-                    } else {
-                        acc.metrics.undocumented_lint_suppressions += 1;
-                        acc.violations.push(CompatViolation {
-                            code: "UNDOCUMENTED_LINT_SUPPRESSION",
-                            dimension: "SafetySuppression",
-                            file: rel.to_owned(),
-                            line: line_no,
-                            pattern: key.to_owned(),
-                            message: format!(
-                                "Monitored suppression `#[allow({key})]` requires explicit `// ALLOW_REASON: <reason>`."
-                            ),
-                            remediation: "Eliminate suppression or add `// ALLOW_REASON: <concrete invariant>` above attribute."
-                                .to_owned(),
-                        });
+            // T9: Monitored `#[allow(...)]` / `#[expect(...)]` / multi-line / `#[cfg_attr(..., allow|expect(...))]` suppressions require explicit `// ALLOW_REASON:` outside benches/tests.
+            let is_allow_attr_start = code_only.starts_with("#[allow(")
+                || code_only.starts_with("#![allow(")
+                || code_only.starts_with("#[expect(")
+                || code_only.starts_with("#![expect(")
+                || (code_only.starts_with("#[cfg_attr(")
+                    && (code_only.contains("allow(") || code_only.contains("expect(")));
+            if allow_attr_depth > 0 || is_allow_attr_start {
+                if allow_attr_depth == 0 {
+                    allow_attr_start = idx;
+                }
+                allow_attr_depth += paren_delta(code_only);
+                if !in_test_scope && !is_bench_file(rel) {
+                    if let Some(key) = line_has_monitored_allow(code_only) {
+                        let lo = allow_attr_start.saturating_sub(2);
+                        let reason_opt = lines[lo..=idx]
+                            .iter()
+                            .find_map(|l| extract_tag_reason(l, "ALLOW_REASON:"))
+                            .filter(|r| r.len() >= 10 && !is_reason_evasive(r));
+                        if let Some(reason) = reason_opt {
+                            acc.documented_suppressions.push(AllowSuppressionEntry {
+                                file: rel.to_owned(),
+                                line: line_no,
+                                lint: key.to_owned(),
+                                reason,
+                            });
+                        } else {
+                            acc.metrics.undocumented_lint_suppressions += 1;
+                            acc.violations.push(CompatViolation {
+                                code: "UNDOCUMENTED_LINT_SUPPRESSION",
+                                dimension: "SafetySuppression",
+                                file: rel.to_owned(),
+                                line: line_no,
+                                pattern: key.to_owned(),
+                                message: format!(
+                                    "Monitored suppression `#[allow|expect({key})]` requires explicit `// ALLOW_REASON: <reason>`."
+                                ),
+                                remediation: "Eliminate suppression or add `// ALLOW_REASON: <concrete invariant>` above attribute."
+                                    .to_owned(),
+                            });
+                        }
                     }
+                }
+                if allow_attr_depth < 0 {
+                    allow_attr_depth = 0;
                 }
             }
 
-            // T10: Literal `Regex::new("...")` in production code must reside in `OnceLock`/`LazyLock`/`static_regex!`.
+            // T10: Literal `Regex::new("...")` / `RegexBuilder` / `RegexSet` / `AhoCorasick::new` in production code must reside in `OnceLock`/`LazyLock`/`static_regex!`.
             let inside_once_init = once_brace_depth > 0
                 || code_only.contains("get_or_init(")
                 || code_only.contains("LazyLock::new(")
@@ -576,10 +618,11 @@ pub(super) fn scan_file_contents(
                 });
             }
 
-            // T11b: Forbid raw `std::process::Command::new` / shell spawns in OS-agnostic core, analytics, and daemon crates.
+            // T11b: Forbid raw `std::process::Command::new` / shell spawns in core, sessions, analytics, and daemon crates.
             if !in_test_scope
                 && !is_bench_file(rel)
                 && (rel.starts_with("crates/maint-core/src/")
+                    || rel.starts_with("crates/maint-sessions/src/")
                     || rel.starts_with("crates/maint-analytics/src/")
                     || rel.starts_with("crates/maintd-user/src/")
                     || rel.starts_with("crates/maintd-sys/src/"))
@@ -829,6 +872,46 @@ fn audit_crate_manifest_isolation(rel: &str, lines: &[&str], acc: &mut ScanAccum
         ],
         _ => return,
     };
+
+    // Prevent transitive optional dependency promotion into lightweight daemon binaries.
+    if matches!(
+        rel,
+        "crates/maint-analytics/Cargo.toml" | "crates/maint-sessions/Cargo.toml"
+    ) {
+        let mut in_deps = false;
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with('[') {
+                in_deps = trimmed == "[dependencies]";
+                continue;
+            }
+            if !in_deps {
+                continue;
+            }
+            for dep in ["rusqlite", "blake3", "zstd", "fastcdc"] {
+                let is_decl = trimmed.starts_with(&format!("{dep} "))
+                    || trimmed.starts_with(&format!("{dep}."))
+                    || trimmed.starts_with(&format!("{dep}="));
+                if is_decl && !trimmed.contains("optional = true") {
+                    acc.metrics.architecture_isolation_violations += 1;
+                    acc.violations.push(CompatViolation {
+                        code: "TRANSITIVE_OPTIONAL_DEP_PROMOTED",
+                        dimension: "ArchitectureIsolation",
+                        file: rel.to_owned(),
+                        line: idx + 1,
+                        pattern: dep.to_owned(),
+                        message: format!(
+                            "Heavy dependency `{dep}` in `{rel}` must stay `optional = true` to preserve minimal daemon binary isolation."
+                        ),
+                        remediation: format!("Keep `{dep} = {{ workspace = true, optional = true }}` gated by opt-in feature."),
+                    });
+                }
+            }
+        }
+    }
 
     let mut in_dev_deps = false;
     for (idx, line) in lines.iter().enumerate() {

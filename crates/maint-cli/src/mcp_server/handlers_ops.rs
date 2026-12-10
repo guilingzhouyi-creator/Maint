@@ -63,6 +63,7 @@ struct MaintainArgs {
 }
 
 #[derive(Default, Deserialize)]
+// ALLOW_REASON: ReportsArgs is constructed and read only when telemetry-digest feature is enabled.
 #[cfg_attr(not(feature = "telemetry-digest"), allow(dead_code))]
 #[serde(default, rename_all = "camelCase")]
 struct ReportsArgs {

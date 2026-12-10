@@ -614,9 +614,15 @@ struct BadCli {
 }
 #[deprecated(note = "never ends")]
 pub fn old_api() {}
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::expect_used)]
 fn bad_allow(x: Option<i32>) -> i32 {
     x.unwrap()
+}
+#[expect(
+    clippy::redundant_clone
+)]
+fn bad_expect(s: &String) -> String {
+    s.clone()
 }
 fn bad_eager_regex(s: &str) -> bool {
     let rx = regex::Regex::new("^foo").ok();
@@ -673,7 +679,7 @@ const OLD_DIR: &str = r"%LOCALAPPDATA%\PC-Maintenance";
             assert!(r.metrics.unregistered_brand_refs >= 1);
             assert_eq!(r.metrics.unregistered_drive_proxy_keys, 1);
             assert_eq!(r.metrics.unregistered_deprecated_attrs, 1);
-            assert_eq!(r.metrics.undocumented_lint_suppressions, 1);
+            assert_eq!(r.metrics.undocumented_lint_suppressions, 2);
             assert_eq!(r.metrics.eager_regex_compilations, 1);
             assert_eq!(r.metrics.invalid_interop_annotations, 1);
             assert!(r.metrics.unregistered_env_fallbacks >= 2);

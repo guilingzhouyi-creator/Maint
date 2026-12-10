@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 maint-core = { path = "../crates/maint-core" }
-maint-analytics = { path = "../crates/maint-analytics" }
+maint-sessions = { path = "../crates/maint-sessions" }
 
 [[bin]]
 name = "fuzz_pb_field_iter"
