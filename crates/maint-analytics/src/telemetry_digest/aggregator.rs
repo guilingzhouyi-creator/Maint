@@ -4,7 +4,7 @@ use super::types::{
     DigestKpis, DigestMemCacheDomain, DigestVolumeForecast, DigestWindowQuery,
     MaintTelemetryDigestV1, QuantitativeCurve,
 };
-use super::window::{bucket_key_for_dt, resolve_digest_window, ComputedWindowBounds};
+use super::window::{resolve_digest_window, ComputedWindowBounds};
 use crate::gc::analytics::get_maint_gc_analytics;
 use crate::gc::ledger_io::{gc_drive_key, gc_ledger_path, read_maint_gc_ledger};
 use crate::memcache::trend_io::read_trend_pts_fast;
@@ -78,31 +78,87 @@ fn summarize_series(
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct DiskBucketAcc {
     disk_mb: f64,
     dev_mb: f64,
     lzx_mb: f64,
+    non_empty: bool,
 }
 
 #[derive(Default)]
-struct McBucketAcc {
-    samples: usize,
-    used_sum: f64,
-    used_max: f64,
-    commit_sum: f64,
-    standby_min: Option<f64>,
-    copy_hits: Vec<f64>,
-    soft_hits: Vec<f64>,
+struct McBucketsSoA {
+    samples: Vec<usize>,
+    used_sum: Vec<f64>,
+    used_max: Vec<f64>,
+    commit_sum: Vec<f64>,
+    standby_min: Vec<Option<f64>>,
+    copy_sum: Vec<f64>,
+    copy_cnt: Vec<u32>,
+    soft_sum: Vec<f64>,
+    soft_cnt: Vec<u32>,
 }
 
-#[derive(Default)]
+impl McBucketsSoA {
+    fn with_len(n: usize) -> Self {
+        Self {
+            samples: vec![0; n],
+            used_sum: vec![0.0; n],
+            used_max: vec![0.0; n],
+            commit_sum: vec![0.0; n],
+            standby_min: vec![None; n],
+            copy_sum: vec![0.0; n],
+            copy_cnt: vec![0; n],
+            soft_sum: vec![0.0; n],
+            soft_cnt: vec![0; n],
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
 struct AuditBucketAcc {
     runs: usize,
     healthy: usize,
     pass_ratio_sum: f64,
     system_free_end: Option<f64>,
     dev_free_end: Option<f64>,
+}
+
+/// O(1) arithmetic timestamp-to-bucket index eliminating per-sample `String` allocation and `HashMap` lookup.
+struct DenseBucketIndex {
+    tz_secs: i64,
+    step_secs: i64,
+    first_unit: i64,
+    len: usize,
+}
+
+impl DenseBucketIndex {
+    fn from_window(win: &ComputedWindowBounds) -> Self {
+        let step_secs = if win.bucket_kind == "hour" {
+            3600
+        } else {
+            86_400
+        };
+        let tz_secs = i64::from(win.tz_offset_minutes) * 60;
+        let first_unit = (win.from_utc.timestamp() + tz_secs).div_euclid(step_secs);
+        Self {
+            tz_secs,
+            step_secs,
+            first_unit,
+            len: win.resolved.bucket_keys.len(),
+        }
+    }
+
+    #[inline]
+    fn index_of(&self, dt: DateTime<Utc>) -> Option<usize> {
+        let unit = (dt.timestamp() + self.tz_secs).div_euclid(self.step_secs);
+        let rel = unit - self.first_unit;
+        if rel < 0 {
+            return None;
+        }
+        let idx = rel as usize;
+        (idx < self.len).then_some(idx)
+    }
 }
 
 /// Aggregate disk GC, memory/cache, audit constraints, and AI sessions/token ledger across an arbitrary `[from, to]` window.
@@ -205,8 +261,10 @@ fn aggregate_disk_and_gc(
         .resolved_dev_drive_prefix()
         .map(|s| s.trim_end_matches(':').to_ascii_uppercase());
 
-    let mut cur_buckets: HashMap<String, DiskBucketAcc> = HashMap::new();
-    let mut prev_by_idx: HashMap<usize, f64> = HashMap::new();
+    let bucket_index = DenseBucketIndex::from_window(win);
+    let mut cur_buckets = vec![DiskBucketAcc::default(); win.resolved.bucket_keys.len()];
+    let mut prev_by_idx = vec![0.0_f64; win.resolved.bucket_keys.len()];
+    let mut prev_has_val = vec![false; win.resolved.bucket_keys.len()];
     let mut runs = 0usize;
     let mut tot_disk_mb = 0.0_f64;
     let mut by_volume_mb: BTreeMap<String, f64> = BTreeMap::new();
@@ -236,14 +294,20 @@ fn aggregate_disk_and_gc(
             prev_disk_mb += ev.disk_reclaimed_mb;
             let frac = ((dt - win.prev_from_utc).num_seconds().max(0) as f64) / prev_span_secs;
             let idx = ((frac * n_buckets as f64).floor() as usize).min(n_buckets - 1);
-            *prev_by_idx.entry(idx).or_insert(0.0) += ev.disk_reclaimed_mb;
+            if idx < prev_by_idx.len() {
+                prev_by_idx[idx] += ev.disk_reclaimed_mb;
+                prev_has_val[idx] = true;
+            }
             continue;
         }
         if dt < win.from_utc || dt > win.to_utc {
             continue;
         }
-        let bk = bucket_key_for_dt(dt, win.tz_offset_minutes, &win.bucket_kind);
-        let acc = cur_buckets.entry(bk).or_default();
+        let Some(b_idx) = bucket_index.index_of(dt) else {
+            continue;
+        };
+        let acc = &mut cur_buckets[b_idx];
+        acc.non_empty = true;
         if ev.mem_reclaimed_mb > 0.0 || ev.vram_reclaimed_mb > 0.0 {
             tot_mem_vram_mb += ev.mem_reclaimed_mb + ev.vram_reclaimed_mb;
         }
@@ -319,17 +383,17 @@ fn aggregate_disk_and_gc(
 
     for (i, bk) in win.resolved.bucket_keys.iter().enumerate() {
         let lbl = short_bucket_label(bk, &win.bucket_kind);
-        let acc = cur_buckets.get(bk);
-        let gb = round_n(acc.map_or(0.0, |a| a.disk_mb) / 1024.0, 2);
-        let lzx_gb = round_n(acc.map_or(0.0, |a| a.lzx_mb) / 1024.0, 3);
-        let prev_gb = prev_by_idx.get(&i).map(|v| round_n(*v / 1024.0, 2));
+        let acc = cur_buckets[i];
+        let gb = round_n(if acc.non_empty { acc.disk_mb } else { 0.0 } / 1024.0, 2);
+        let lzx_gb = round_n(if acc.non_empty { acc.lzx_mb } else { 0.0 } / 1024.0, 3);
+        let prev_gb = prev_has_val[i].then(|| round_n(prev_by_idx[i] / 1024.0, 2));
         running_gb = round_n(running_gb + gb, 2);
         daily_pts.push(CurvePoint {
             bucket: bk.clone(),
             label: lbl.clone(),
             value: Some(gb),
             prev_value: prev_gb,
-            secondary: acc.map(|a| round_n(a.dev_mb / 1024.0, 2)),
+            secondary: acc.non_empty.then(|| round_n(acc.dev_mb / 1024.0, 2)),
             min: None,
             max: None,
         });
@@ -460,7 +524,8 @@ fn aggregate_memory_and_cache(
     let cfg = McThresholds::from_policy(pol);
     let pts = read_trend_pts_fast(&trend_path, &cfg);
 
-    let mut cur_buckets: HashMap<String, McBucketAcc> = HashMap::new();
+    let bucket_index = DenseBucketIndex::from_window(win);
+    let mut cur_buckets = McBucketsSoA::with_len(win.resolved.bucket_keys.len());
     let mut prev_copy_hits = Vec::new();
     let mut prev_used = Vec::new();
     let mut cur_used = Vec::new();
@@ -502,22 +567,25 @@ fn aggregate_memory_and_cache(
             cur_soft_hits.push(sh);
         }
 
-        let bk = bucket_key_for_dt(p.dt, win.tz_offset_minutes, &win.bucket_kind);
-        let acc = cur_buckets.entry(bk).or_default();
-        acc.samples += 1;
-        acc.used_sum += p.used_gb;
-        acc.used_max = acc.used_max.max(p.used_gb);
-        acc.commit_sum += p.commit_pct;
-        if let Some(sb) = p.standby_gb {
-            acc.standby_min = Some(acc.standby_min.map_or(sb, |m| m.min(sb)));
-        }
-        if p.likely_active_copy {
-            if let Some(ch) = p.copy_hit_pct {
-                acc.copy_hits.push(ch);
+        if let Some(bi) = bucket_index.index_of(p.dt) {
+            cur_buckets.samples[bi] += 1;
+            cur_buckets.used_sum[bi] += p.used_gb;
+            cur_buckets.used_max[bi] = cur_buckets.used_max[bi].max(p.used_gb);
+            cur_buckets.commit_sum[bi] += p.commit_pct;
+            if let Some(sb) = p.standby_gb {
+                cur_buckets.standby_min[bi] =
+                    Some(cur_buckets.standby_min[bi].map_or(sb, |m| m.min(sb)));
             }
-        }
-        if let Some(sh) = p.soft_hit_pct {
-            acc.soft_hits.push(sh);
+            if p.likely_active_copy {
+                if let Some(ch) = p.copy_hit_pct {
+                    cur_buckets.copy_sum[bi] += ch;
+                    cur_buckets.copy_cnt[bi] += 1;
+                }
+            }
+            if let Some(sh) = p.soft_hit_pct {
+                cur_buckets.soft_sum[bi] += sh;
+                cur_buckets.soft_cnt[bi] += 1;
+            }
         }
     }
 
@@ -538,49 +606,32 @@ fn aggregate_memory_and_cache(
     let mut used_pts = Vec::with_capacity(win.resolved.bucket_keys.len());
     let mut sb_pts = Vec::with_capacity(win.resolved.bucket_keys.len());
     let mut hit_pts = Vec::with_capacity(win.resolved.bucket_keys.len());
-    for bk in &win.resolved.bucket_keys {
+    for (i, bk) in win.resolved.bucket_keys.iter().enumerate() {
         let lbl = short_bucket_label(bk, &win.bucket_kind);
-        let acc = cur_buckets.get(bk);
+        let samples = cur_buckets.samples[i];
         used_pts.push(CurvePoint {
             bucket: bk.clone(),
             label: lbl.clone(),
-            value: acc
-                .filter(|a| a.samples > 0)
-                .map(|a| round_n(a.used_sum / a.samples as f64, 2)),
+            value: (samples > 0).then(|| round_n(cur_buckets.used_sum[i] / samples as f64, 2)),
             prev_value: None,
-            secondary: acc
-                .filter(|a| a.samples > 0)
-                .map(|a| round_n(a.commit_sum / a.samples as f64, 1)),
+            secondary: (samples > 0)
+                .then(|| round_n(cur_buckets.commit_sum[i] / samples as f64, 1)),
             min: None,
-            max: acc
-                .filter(|a| a.samples > 0)
-                .map(|a| round_n(a.used_max, 2)),
+            max: (samples > 0).then(|| round_n(cur_buckets.used_max[i], 2)),
         });
         sb_pts.push(CurvePoint {
             bucket: bk.clone(),
             label: lbl.clone(),
-            value: acc.and_then(|a| a.standby_min).map(|v| round_n(v, 2)),
+            value: cur_buckets.standby_min[i].map(|v| round_n(v, 2)),
             prev_value: None,
             secondary: None,
             min: None,
             max: None,
         });
-        let avg_c = acc.and_then(|a| {
-            (!a.copy_hits.is_empty()).then(|| {
-                round_n(
-                    a.copy_hits.iter().sum::<f64>() / a.copy_hits.len() as f64,
-                    1,
-                )
-            })
-        });
-        let avg_s = acc.and_then(|a| {
-            (!a.soft_hits.is_empty()).then(|| {
-                round_n(
-                    a.soft_hits.iter().sum::<f64>() / a.soft_hits.len() as f64,
-                    1,
-                )
-            })
-        });
+        let cc = cur_buckets.copy_cnt[i];
+        let avg_c = (cc > 0).then(|| round_n(cur_buckets.copy_sum[i] / f64::from(cc), 1));
+        let sc = cur_buckets.soft_cnt[i];
+        let avg_s = (sc > 0).then(|| round_n(cur_buckets.soft_sum[i] / f64::from(sc), 1));
         hit_pts.push(CurvePoint {
             bucket: bk.clone(),
             label: lbl,
@@ -708,7 +759,8 @@ fn aggregate_audit_history(
     let rows = RollingStore::<AuditHistRow>::new(&hist_p, 0).read_tail_until(10_000, |r| {
         parse_utc_flex(&r.ts).is_some_and(|dt| dt < win.from_utc)
     });
-    let mut cur_buckets: HashMap<String, AuditBucketAcc> = HashMap::new();
+    let bucket_index = DenseBucketIndex::from_window(win);
+    let mut cur_buckets = vec![AuditBucketAcc::default(); win.resolved.bucket_keys.len()];
     let mut total_runs = 0usize;
     let mut healthy_runs = 0usize;
     let mut pass_ratios = Vec::new();
@@ -740,42 +792,41 @@ fn aggregate_audit_history(
         let ratio = if tot > 0.0 { pass * 100.0 / tot } else { 100.0 };
         pass_ratios.push(ratio);
 
-        let bk = bucket_key_for_dt(dt, win.tz_offset_minutes, &win.bucket_kind);
-        let acc = cur_buckets.entry(bk).or_default();
-        acc.runs += 1;
-        if is_h {
-            acc.healthy += 1;
-        }
-        acc.pass_ratio_sum += ratio;
-        if let Some(cf) = r.system_free_gb.filter(|&x| x > 0.0) {
-            acc.system_free_end = Some(cf);
-        }
-        if let Some(rf) = r.dev_free_gb.filter(|&x| x > 0.0) {
-            acc.dev_free_end = Some(rf);
+        if let Some(bi) = bucket_index.index_of(dt) {
+            let acc = &mut cur_buckets[bi];
+            acc.runs += 1;
+            if is_h {
+                acc.healthy += 1;
+            }
+            acc.pass_ratio_sum += ratio;
+            if let Some(cf) = r.system_free_gb.filter(|&x| x > 0.0) {
+                acc.system_free_end = Some(cf);
+            }
+            if let Some(rf) = r.dev_free_gb.filter(|&x| x > 0.0) {
+                acc.dev_free_end = Some(rf);
+            }
         }
     }
 
     let mut pass_pts = Vec::with_capacity(win.resolved.bucket_keys.len());
     let mut sys_free_pts = Vec::with_capacity(win.resolved.bucket_keys.len());
     let mut dev_free_pts = Vec::with_capacity(win.resolved.bucket_keys.len());
-    for bk in &win.resolved.bucket_keys {
+    for (i, bk) in win.resolved.bucket_keys.iter().enumerate() {
         let lbl = short_bucket_label(bk, &win.bucket_kind);
-        let acc = cur_buckets.get(bk);
+        let acc = cur_buckets[i];
         pass_pts.push(CurvePoint {
             bucket: bk.clone(),
             label: lbl.clone(),
-            value: acc
-                .filter(|a| a.runs > 0)
-                .map(|a| round_n(a.pass_ratio_sum / a.runs as f64, 1)),
+            value: (acc.runs > 0).then(|| round_n(acc.pass_ratio_sum / acc.runs as f64, 1)),
             prev_value: None,
-            secondary: acc.map(|a| a.runs as f64),
+            secondary: (acc.runs > 0).then_some(acc.runs as f64),
             min: None,
             max: None,
         });
         sys_free_pts.push(CurvePoint {
             bucket: bk.clone(),
             label: lbl.clone(),
-            value: acc.and_then(|a| a.system_free_end).map(|v| round_n(v, 2)),
+            value: acc.system_free_end.map(|v| round_n(v, 2)),
             prev_value: None,
             secondary: None,
             min: None,
@@ -784,7 +835,7 @@ fn aggregate_audit_history(
         dev_free_pts.push(CurvePoint {
             bucket: bk.clone(),
             label: lbl,
-            value: acc.and_then(|a| a.dev_free_end).map(|v| round_n(v, 2)),
+            value: acc.dev_free_end.map(|v| round_n(v, 2)),
             prev_value: None,
             secondary: None,
             min: None,
@@ -1260,4 +1311,49 @@ fn synthesize_insights(
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::window::bucket_key_for_dt;
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn dense_bucket_index_matches_bucket_key_for_dt() {
+        let cfg = maint_core::config::TelemetryDigestCfg {
+            timezone_mode: "offset".to_owned(),
+            ..Default::default()
+        };
+        for (preset, tz_min) in [
+            ("rolling_24h", 480i32),
+            ("rolling_7d", -300),
+            ("rolling_7d", 0),
+        ] {
+            let q = DigestWindowQuery {
+                preset: Some(preset.to_owned()),
+                tz_offset_minutes: Some(tz_min),
+                ..Default::default()
+            };
+            let now = Utc
+                .with_ymd_and_hms(2026, 12, 10, 14, 30, 0)
+                .single()
+                .unwrap_or_else(Utc::now);
+            let Ok(win) = resolve_digest_window(&q, &cfg, now) else {
+                continue;
+            };
+            let idx = DenseBucketIndex::from_window(&win);
+            let mut probe = win.from_utc;
+            while probe <= win.to_utc {
+                let bk = bucket_key_for_dt(probe, win.tz_offset_minutes, &win.bucket_kind);
+                let expected = win.resolved.bucket_keys.iter().position(|k| k == &bk);
+                assert_eq!(
+                    idx.index_of(probe),
+                    expected,
+                    "mismatch for preset={preset} tz={tz_min} probe={probe} bk={bk}"
+                );
+                probe += chrono::Duration::minutes(35);
+            }
+        }
+    }
 }

@@ -216,30 +216,34 @@ fn cloud_placeholder_mask_is_detected_on_walk_file_meta() {
 #[test]
 fn kernel_entry_size_resolution_handles_wof_allocation_and_nested_utf16_stack() {
     let (log, phys_uncomp) = resolve_kernel_entry_sizes(
-        0x20,
-        0,
-        65_536,
-        65_536,
-        true,
-        true,
-        false,
-        &[],
-        &[],
+        &KernelSizeQuery {
+            attrs: 0x20,
+            reparse_tag: 0,
+            logical_eof: 65_536,
+            alloc_size: 65_536,
+            compute_physical: true,
+            probe_wof: true,
+            is_refs: false,
+            dir_wide: &[],
+            name_u16: &[],
+        },
         &mut Vec::new(),
     );
     assert_eq!(log, 65_536);
     assert_eq!(phys_uncomp, 65_536);
 
     let (log2, phys_wof) = resolve_kernel_entry_sizes(
-        0x20,
-        crate::constants::IO_REPARSE_TAG_WOF_U32,
-        754_790,
-        229_376,
-        true,
-        true,
-        false,
-        &[],
-        &[],
+        &KernelSizeQuery {
+            attrs: 0x20,
+            reparse_tag: crate::constants::IO_REPARSE_TAG_WOF_U32,
+            logical_eof: 754_790,
+            alloc_size: 229_376,
+            compute_physical: true,
+            probe_wof: true,
+            is_refs: false,
+            dir_wide: &[],
+            name_u16: &[],
+        },
         &mut Vec::new(),
     );
     assert_eq!(log2, 754_790);

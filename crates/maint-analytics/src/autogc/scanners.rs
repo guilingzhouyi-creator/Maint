@@ -133,7 +133,7 @@ pub(super) fn scan_r_drive_breakdown_skip(
             .collect();
     dirs.sort_by(|a, b| a.0.cmp(&b.0));
 
-    let pairs: Vec<(String, f64)> = maint_sessions::pool::run_in_default_bounded_pool(|| {
+    let pairs: Vec<(String, f64)> = crate::pool::run_in_default_bounded_pool(|| {
         dirs.into_par_iter()
             .filter_map(|(name, p)| {
                 let st = get_dir_stats_kernel(
@@ -359,23 +359,6 @@ pub(super) fn is_kondo_skip_dir_public(name: &str) -> bool {
     is_kondo_skip_dir(name)
 }
 
-pub(super) fn ecosystem_for_nested_safe_cache(name: &str) -> Option<&'static str> {
-    if name.eq_ignore_ascii_case(".mypy_cache")
-        || name.eq_ignore_ascii_case(".ruff_cache")
-        || name.eq_ignore_ascii_case(".pytest_cache")
-        || name.eq_ignore_ascii_case("__pycache__")
-    {
-        Some("python")
-    } else if name.eq_ignore_ascii_case(".turbo")
-        || name.eq_ignore_ascii_case(".vite")
-        || name.eq_ignore_ascii_case(".parcel-cache")
-    {
-        Some("node")
-    } else {
-        None
-    }
-}
-
 fn dir_has_pyinstaller_spec(dir: &Path) -> bool {
     fs::read_dir(dir).ok().is_some_and(|rd| {
         rd.flatten().any(|e| {
@@ -385,6 +368,62 @@ fn dir_has_pyinstaller_spec(dir: &Path) -> bool {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("spec"))
         })
     })
+}
+
+fn u16_eq_ascii_exact(slice: &[u16], ascii: &str) -> bool {
+    let ab = ascii.as_bytes();
+    slice.len() == ab.len()
+        && slice
+            .iter()
+            .zip(ab.iter())
+            .all(|(&w, &b)| w == u16::from(b))
+}
+
+fn is_kondo_skip_dir_entry(entry: &maint_win32::filesystem_ntfs::KernelEntryRef<'_>) -> bool {
+    if PROJECT_MARKERS.iter().any(|spec| {
+        spec.artifact_dirs
+            .iter()
+            .any(|d| u16_eq_ascii_exact(entry.name_u16, d))
+    }) {
+        return true;
+    }
+    if maint_core::config::catalog::SYSTEM_VOLUME_RESERVED_DIRS
+        .iter()
+        .any(|r| entry.name_eq_ascii_icase(r))
+    {
+        return true;
+    }
+    [
+        ".git",
+        ".idea",
+        ".vs",
+        ".cargo",
+        ".rustup",
+        ".nuget",
+        "site-packages",
+        "fuzz",
+    ]
+    .iter()
+    .any(|d| u16_eq_ascii_exact(entry.name_u16, d))
+}
+
+fn ecosystem_for_nested_safe_cache_entry(
+    entry: &maint_win32::filesystem_ntfs::KernelEntryRef<'_>,
+) -> Option<&'static str> {
+    if entry.name_eq_ascii_icase(".mypy_cache")
+        || entry.name_eq_ascii_icase(".ruff_cache")
+        || entry.name_eq_ascii_icase(".pytest_cache")
+        || entry.name_eq_ascii_icase("__pycache__")
+    {
+        Some("python")
+    } else if entry.name_eq_ascii_icase(".turbo")
+        || entry.name_eq_ascii_icase(".vite")
+        || entry.name_eq_ascii_icase(".parcel-cache")
+    {
+        Some("node")
+    } else {
+        None
+    }
 }
 
 fn is_kondo_skip_dir(name: &str) -> bool {
@@ -652,7 +691,7 @@ pub(super) fn discover_dev_projects_in_roots(
     }
     #[derive(Default)]
     struct KondoLocal {
-        leaf_memo: maint_core::FastHashMap<PathBuf, bool>,
+        leaf_memo: maint_core::FastHashMap<u64, bool>,
         found: Vec<MarkerHit>,
         custom_found: Vec<CustomMarkerHit>,
         nested_caches: Vec<NestedCacheHit>,
@@ -668,17 +707,19 @@ pub(super) fn discover_dev_projects_in_roots(
 
         fn should_enter_dir(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) -> bool {
             use std::os::windows::ffi::OsStringExt;
-            let name_os = std::ffi::OsString::from_wide(entry.name_u16);
-            let nm = name_os.to_string_lossy();
-            let dir_path = entry.parent_dir.join(&name_os);
-            if is_kondo_skip_dir(&nm) {
+            if is_kondo_skip_dir_entry(entry) {
                 if self.include_nested_artifacts {
-                    if let Some(eco) = ecosystem_for_nested_safe_cache(&nm) {
-                        local.nested_caches.push((dir_path, eco));
+                    if let Some(eco) = ecosystem_for_nested_safe_cache_entry(entry) {
+                        let name_os = std::ffi::OsString::from_wide(entry.name_u16);
+                        local
+                            .nested_caches
+                            .push((entry.parent_dir.join(&name_os), eco));
                     }
                 }
                 return false;
             }
+            let name_os = std::ffi::OsString::from_wide(entry.name_u16);
+            let dir_path = entry.parent_dir.join(&name_os);
             if self.toolchain_trie.contains_or_is_descendant(&dir_path)
                 || is_kondo_monorepo_frontend_src(&dir_path)
             {
@@ -687,41 +728,45 @@ pub(super) fn discover_dev_projects_in_roots(
             if self.include_nested_artifacts {
                 return true;
             }
+            let parent_hash = entry.parent_path_hash();
             let is_leaf = *local
                 .leaf_memo
-                .entry(entry.parent_dir.to_path_buf())
+                .entry(parent_hash)
                 .or_insert_with(|| dir_has_leaf_project_marker(entry.parent_dir));
             !is_leaf
         }
 
         fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
             use std::os::windows::ffi::OsStringExt;
-            let name_os = std::ffi::OsString::from_wide(entry.name_u16);
-            let fname = name_os.to_string_lossy();
-            let fpath = entry.parent_dir.join(&name_os);
-            let ext_low = fpath
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
+            let mut materialized: Option<PathBuf> = None;
+            let mut materialize = || -> PathBuf {
+                materialized
+                    .get_or_insert_with(|| {
+                        let name_os = std::ffi::OsString::from_wide(entry.name_u16);
+                        entry.parent_dir.join(&name_os)
+                    })
+                    .clone()
+            };
             for spec in PROJECT_MARKERS {
                 let name_hit = spec
                     .manifest_names
                     .iter()
-                    .any(|m| fname.eq_ignore_ascii_case(m));
-                let ext_hit =
-                    !ext_low.is_empty() && spec.manifest_exts.iter().any(|e| ext_low == *e);
+                    .any(|m| entry.name_eq_ascii_icase(m));
+                let ext_hit = spec
+                    .manifest_exts
+                    .iter()
+                    .any(|e| entry.ext_eq_ascii_icase(e));
                 if name_hit || ext_hit {
-                    local.found.push((fpath.clone(), spec));
+                    local.found.push((materialize(), spec));
                 }
             }
             for (c_idx, cm) in self.custom_markers.iter().enumerate() {
                 let mf = cm.marker_file.trim();
                 if !mf.is_empty()
                     && !cm.artifact_dir.trim().is_empty()
-                    && fname.eq_ignore_ascii_case(mf)
+                    && entry.name_eq_ascii_icase(mf)
                 {
-                    local.custom_found.push((fpath.clone(), c_idx));
+                    local.custom_found.push((materialize(), c_idx));
                 }
             }
         }
@@ -740,7 +785,7 @@ pub(super) fn discover_dev_projects_in_roots(
         found: parallel_hits,
         custom_found: custom_parallel_hits,
         nested_caches: nested_cache_hits,
-    } = maint_sessions::pool::run_in_default_bounded_pool(|| {
+    } = crate::pool::run_in_default_bounded_pool(|| {
         level_dirs
             .into_par_iter()
             .map(|(sub_root, sub_depth)| {
@@ -1375,7 +1420,7 @@ pub fn collect_redundant_incremental_sessions(
         }
     }
 
-    let freed: u64 = maint_sessions::pool::run_in_default_bounded_pool(|| {
+    let freed: u64 = crate::pool::run_in_default_bounded_pool(|| {
         victims
             .par_iter()
             .map(|v| get_dir_stats_kernel_simple(v, true).physical_bytes)
@@ -1474,20 +1519,19 @@ pub(super) fn collect_sccache_lru_candidates(
             }
         }
     }
-    let shard_results: Vec<SccacheShardScan> =
-        maint_sessions::pool::run_in_default_bounded_pool(|| {
-            subdirs
-                .into_par_iter()
-                .map(|sub| {
-                    let sink = SccacheWalkSink {
-                        cutoff_ft,
-                        out: std::sync::Mutex::new((0, Vec::new())),
-                    };
-                    walk_kernel_tree_with(&sub, KernelDirScanOpts::default(), 1, true, &sink);
-                    sink.out.into_inner().unwrap_or_default()
-                })
-                .collect()
-        });
+    let shard_results: Vec<SccacheShardScan> = crate::pool::run_in_default_bounded_pool(|| {
+        subdirs
+            .into_par_iter()
+            .map(|sub| {
+                let sink = SccacheWalkSink {
+                    cutoff_ft,
+                    out: std::sync::Mutex::new((0, Vec::new())),
+                };
+                walk_kernel_tree_with(&sub, KernelDirScanOpts::default(), 1, true, &sink);
+                sink.out.into_inner().unwrap_or_default()
+            })
+            .collect()
+    });
 
     let mut cold_files = top_cold;
     for (st, sc) in shard_results {
@@ -1783,7 +1827,7 @@ pub(crate) fn scan_dormant_tools(
         }
     }
 
-    let mut out: Vec<DormantToolEntry> = maint_sessions::pool::run_in_default_bounded_pool(|| {
+    let mut out: Vec<DormantToolEntry> = crate::pool::run_in_default_bounded_pool(|| {
         check_dirs
             .into_par_iter()
             .filter_map(|(label, p, scope)| {

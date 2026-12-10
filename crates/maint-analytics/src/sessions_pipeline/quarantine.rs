@@ -146,7 +146,7 @@ pub(super) fn quarantine_selected_items(
             }
         }
         let rp = q_root.join("rollback.json");
-        if let Ok(raw) = serde_json::to_string_pretty(&receipt) {
+        if let Ok(raw) = maint_core::to_pretty_json(&receipt) {
             let _ = write_atomic_utf8(&rp, &raw);
         }
         Some(rp)

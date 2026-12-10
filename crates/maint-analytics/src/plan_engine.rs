@@ -730,7 +730,7 @@ pub fn apply_plan_file(
             applied_at_utc: Utc::now().to_rfc3339(),
             items: rollback_items,
         };
-        let mut s = serde_json::to_string_pretty(&receipt)?;
+        let mut s = maint_core::to_pretty_json(&receipt)?;
         s.push('\n');
         write_atomic_utf8(&receipt_path, &s)?;
     }
@@ -891,7 +891,7 @@ pub fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool) -> Re
                 applied_at_utc: receipt.applied_at_utc,
                 items: remaining,
             };
-            let _ = write_atomic_utf8(&receipt_path, &serde_json::to_string_pretty(&updated)?);
+            let _ = write_atomic_utf8(&receipt_path, &maint_core::to_pretty_json(&updated)?);
         }
     }
 
@@ -1247,7 +1247,7 @@ mod tests {
         let plan_p = td.path().join("plan.json");
         assert!(fs::write(
             &plan_p,
-            serde_json::to_string_pretty(&plan).unwrap_or_default()
+            maint_core::to_pretty_json(&plan).unwrap_or_default()
         )
         .is_ok());
         assert!(load_and_validate_plan(&plan_p).is_ok());
@@ -1322,7 +1322,7 @@ mod tests {
         let plan_p = td.path().join("plan_partial.json");
         assert!(fs::write(
             &plan_p,
-            serde_json::to_string_pretty(&plan).unwrap_or_default()
+            maint_core::to_pretty_json(&plan).unwrap_or_default()
         )
         .is_ok());
 

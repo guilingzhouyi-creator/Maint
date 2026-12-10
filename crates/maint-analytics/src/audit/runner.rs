@@ -419,16 +419,16 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         warn_error_count: log_an.warn_error_count,
         is_focused_domain,
     });
-    let triage_val = build_triage_value(
-        &constraints,
-        &findings_sum.totals,
-        &sys_drv,
+    let triage_val = build_triage_value(super::probe_helpers::AuditTriageInput {
+        constraints: &constraints,
+        totals: &findings_sum.totals,
+        sys_drv: &sys_drv,
         verdict,
         pass_cnt,
         tot_cnt,
         inc_cnt,
-        triage_trigger_mb,
-    );
+        cleanable_trigger_mb: triage_trigger_mb,
+    });
     let m6_val = build_m6_value(&hw, &pt, hw.procs_soa.len());
     let _ = (opts.quiet, opts.agent_summary);
 

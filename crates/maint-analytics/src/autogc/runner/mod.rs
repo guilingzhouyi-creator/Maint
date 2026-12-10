@@ -23,8 +23,12 @@ use std::time::Instant;
 use collectors::collect_all_candidates;
 use preflight::{
     check_boot_quiet_or_hw_guard, persist_zone_cache, prepare_scan_context, HwGuardOutcome,
+    ZoneCachePersistInput,
 };
-use report::{append_wsl_and_custom_executions, finalize_and_emit_report, PostExecMutationAcc};
+use report::{
+    append_wsl_and_custom_executions, finalize_and_emit_report, AutoGcReportInput,
+    PostExecMutationAcc,
+};
 
 #[derive(Debug, Clone)]
 pub struct AutoGcOpts<'a> {
@@ -340,15 +344,17 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
     );
     persist_zone_cache(
         &mut ctx,
-        &out_dir,
-        &collected.candidates,
-        collected.live_scanned_len,
-        &collected.cand_zones,
-        &collected.sidecar,
-        &collected.dev_breakdown,
-        &collected.cargo_bucket_bytes_map,
-        &now_zone_iso,
-        z_dur_ms,
+        ZoneCachePersistInput {
+            out_dir: &out_dir,
+            candidates: &collected.candidates,
+            live_scanned_len: collected.live_scanned_len,
+            cand_zones: &collected.cand_zones,
+            sidecar: &collected.sidecar,
+            dev_breakdown: &collected.dev_breakdown,
+            cargo_bucket_bytes_map: &collected.cargo_bucket_bytes_map,
+            now_zone_iso: &now_zone_iso,
+            z_dur_ms,
+        },
     );
 
     let mut acc = PostExecMutationAcc::from(exec_out);
@@ -361,21 +367,21 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
         &mut acc,
     );
 
-    finalize_and_emit_report(
-        &ctx,
+    finalize_and_emit_report(AutoGcReportInput {
+        ctx: &ctx,
         opts,
-        &policy,
-        &eff_autogc,
-        &out_dir,
-        &log_file,
+        policy: &policy,
+        eff_autogc: &eff_autogc,
+        out_dir: &out_dir,
+        log_file: &log_file,
         sw,
-        &op_id,
+        op_id: &op_id,
         mode_str,
         lock_wait_ms,
         scan_zone_ms,
-        collected.dev_breakdown,
-        &collected.sidecar,
-        collected.candidates,
+        dev_breakdown: collected.dev_breakdown,
+        sidecar: &collected.sidecar,
+        candidates: collected.candidates,
         acc,
-    )
+    })
 }

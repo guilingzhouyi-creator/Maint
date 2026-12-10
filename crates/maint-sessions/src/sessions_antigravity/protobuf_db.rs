@@ -521,4 +521,20 @@ mod tests {
             "ses_other"
         ));
     }
+
+    #[test]
+    fn pb_fuzz_seed_regression_smoke() {
+        let seeds: &[&[u8]] = &[
+            b"",
+            b"\x00",
+            b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01",
+            b"\x08\x96\x01\x12\xff\xff\xff\x0f",
+            b"\x0e\x0f\x16\x17",
+            b"\x12\x0ahello\x00\xff\xfe",
+        ];
+        for raw in seeds {
+            let _ = parse_agy_step_pb(raw, true);
+            let _ = crate::sessions_antigravity::brain::check_pb_pinned(raw);
+        }
+    }
 }

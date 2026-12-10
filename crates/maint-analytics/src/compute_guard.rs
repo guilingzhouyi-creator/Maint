@@ -180,6 +180,8 @@ pub fn evaluate_hardware_guard_with_mode(
         force_ignore,
         is_emergency_red,
     );
+    crate::pool::set_guard_pool_hints(eval.effective_threads, eval.background_io_priority);
+    #[cfg(feature = "sqlite-sessions")]
     maint_sessions::pool::set_guard_pool_hints(eval.effective_threads, eval.background_io_priority);
     update_win32_scan_hints(eval.effective_threads, eval.background_io_priority);
     eval

@@ -266,9 +266,11 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
             has_dev_drive: dev_drv_prefix.is_some(),
             system_usn_head: sys_usn_head,
         },
-        dirty_zone_mask,
-        &dirty_prefixes,
-        Some(&vol_usn_heads),
+        &crate::scan_zones::DynamicZoneSignals {
+            dirty_zone_mask,
+            dirty_prefixes: &dirty_prefixes,
+            volume_usn_heads: Some(&vol_usn_heads),
+        },
     );
     let active_set = sel.scan_id_set();
     let zone_sw = Instant::now();
@@ -523,17 +525,28 @@ pub(super) fn record_audit_history(input: &AuditHistoryInput<'_>) -> Option<Valu
     delta_since
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn build_triage_value(
-    constraints: &[AuditConstraintRow],
-    totals: &Value,
-    sys_drv: &str,
-    verdict: &str,
-    pass_cnt: usize,
-    tot_cnt: usize,
-    inc_cnt: usize,
-    cleanable_trigger_mb: u64,
-) -> Value {
+pub(super) struct AuditTriageInput<'a> {
+    pub constraints: &'a [AuditConstraintRow],
+    pub totals: &'a Value,
+    pub sys_drv: &'a str,
+    pub verdict: &'a str,
+    pub pass_cnt: usize,
+    pub tot_cnt: usize,
+    pub inc_cnt: usize,
+    pub cleanable_trigger_mb: u64,
+}
+
+pub(super) fn build_triage_value(input: AuditTriageInput<'_>) -> Value {
+    let AuditTriageInput {
+        constraints,
+        totals,
+        sys_drv,
+        verdict,
+        pass_cnt,
+        tot_cnt,
+        inc_cnt,
+        cleanable_trigger_mb,
+    } = input;
     #[derive(Default, Serialize)]
     struct AnomalyCounts {
         critical: usize,

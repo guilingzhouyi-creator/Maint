@@ -261,9 +261,11 @@ pub(super) fn prepare_scan_context(
             has_dev_drive: dev_root_opt.is_some(),
             system_usn_head: sys_usn_head,
         },
-        dirty_zone_mask,
-        &dirty_prefixes,
-        Some(&vol_usn_heads),
+        &crate::scan_zones::DynamicZoneSignals {
+            dirty_zone_mask,
+            dirty_prefixes: &dirty_prefixes,
+            volume_usn_heads: Some(&vol_usn_heads),
+        },
     );
     let active_zone_ids: FastHashSet<String> = if has_explicit_zones {
         opts.only_zones
@@ -367,19 +369,30 @@ pub(super) fn prepare_scan_context(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn persist_zone_cache(
-    ctx: &mut AutoGcScanCtx,
-    out_dir: &Path,
-    candidates: &[AutoGcCandidate],
-    live_scanned_len: usize,
-    cand_zones: &[String],
-    sidecar: &BTreeMap<String, Vec<String>>,
-    dev_breakdown: &BTreeMap<String, f64>,
-    cargo_bucket_bytes_map: &BTreeMap<String, u64>,
-    now_zone_iso: &str,
-    z_dur_ms: u64,
-) {
+pub(super) struct ZoneCachePersistInput<'a> {
+    pub out_dir: &'a Path,
+    pub candidates: &'a [AutoGcCandidate],
+    pub live_scanned_len: usize,
+    pub cand_zones: &'a [String],
+    pub sidecar: &'a BTreeMap<String, Vec<String>>,
+    pub dev_breakdown: &'a BTreeMap<String, f64>,
+    pub cargo_bucket_bytes_map: &'a BTreeMap<String, u64>,
+    pub now_zone_iso: &'a str,
+    pub z_dur_ms: u64,
+}
+
+pub(super) fn persist_zone_cache(ctx: &mut AutoGcScanCtx, input: ZoneCachePersistInput<'_>) {
+    let ZoneCachePersistInput {
+        out_dir,
+        candidates,
+        live_scanned_len,
+        cand_zones,
+        sidecar,
+        dev_breakdown,
+        cargo_bucket_bytes_map,
+        now_zone_iso,
+        z_dur_ms,
+    } = input;
     if ctx.active_zones_vec.is_empty() {
         return;
     }

@@ -48,7 +48,8 @@ pub struct FindingsSummary {
 #[derive(Default)]
 struct DirStatsSessionState {
     depth: usize,
-    entries: FastHashMap<(String, bool), u64>,
+    entries: FastHashMap<String, u64>,
+    scratch_key: String,
 }
 
 static DIR_STATS_SESSION_CACHE: std::sync::OnceLock<std::sync::Mutex<DirStatsSessionState>> =
@@ -77,6 +78,10 @@ impl Drop for DirStatsSessionGuard {
                     if g.entries.capacity() > 1024 {
                         g.entries.shrink_to(256);
                     }
+                    g.scratch_key.clear();
+                    if g.scratch_key.capacity() > 1024 {
+                        g.scratch_key.shrink_to(256);
+                    }
                 }
             }
         }
@@ -85,20 +90,32 @@ impl Drop for DirStatsSessionGuard {
 
 fn dir_stats_session_cached(p: &Path, use_phys: bool, compute: impl FnOnce() -> u64) -> u64 {
     if let Some(lock) = DIR_STATS_SESSION_CACHE.get() {
-        let key = (p.to_string_lossy().to_ascii_lowercase(), use_phys);
-        if let Ok(g) = lock.lock() {
-            if g.depth == 0 {
-                drop(g);
-                return compute();
+        let mut cache_active = false;
+        if let Ok(mut g) = lock.lock() {
+            if g.depth > 0 {
+                cache_active = true;
+                g.scratch_key.clear();
+                g.scratch_key.push_str(if use_phys { "P:" } else { "L:" });
+                let raw = p.to_string_lossy();
+                g.scratch_key.push_str(&raw);
+                g.scratch_key[2..].make_ascii_lowercase();
+                if let Some(&cached) = g.entries.get(g.scratch_key.as_str()) {
+                    return cached;
+                }
             }
-            if let Some(&cached) = g.entries.get(&key) {
-                return cached;
-            }
+        }
+        if !cache_active {
+            return compute();
         }
         let val = compute();
         if let Ok(mut g) = lock.lock() {
             if g.depth > 0 {
-                g.entries.insert(key, val);
+                g.scratch_key.clear();
+                g.scratch_key.push_str(if use_phys { "P:" } else { "L:" });
+                g.scratch_key.push_str(&p.to_string_lossy());
+                g.scratch_key[2..].make_ascii_lowercase();
+                let owned = g.scratch_key.clone();
+                g.entries.insert(owned, val);
             }
         }
         return val;
@@ -184,7 +201,7 @@ fn scan_aged_temp_snapshot(temp_dir: &Path, days: i64) -> (u64, usize, u64) {
         }
     }
     let dir_sizes: Vec<(u64, bool, bool)> = if subdirs.len() >= 4 {
-        maint_sessions::pool::run_in_default_bounded_pool(|| {
+        crate::pool::run_in_default_bounded_pool(|| {
             subdirs
                 .into_par_iter()
                 .map(|(p, skip_age, is_old)| {
@@ -468,7 +485,7 @@ fn scan_blind_spot_dirs(
     };
     let effective_adapters =
         crate::discovery::resolve_effective_adapters_for_home(Some(policy), home, &roam_app, None);
-    let list_all: Vec<AuditFinding> = maint_sessions::pool::run_in_bounded_pool(
+    let list_all: Vec<AuditFinding> = crate::pool::run_in_bounded_pool(
         crate::compute_guard::evaluate_hardware_guard_with_mode(
             &policy.hardware_guard,
             false,
@@ -653,7 +670,7 @@ fn collect_dev_drive_cargo_zone(
         .filter(|cb| cb.is_dir());
     if let Some(ref cb) = dev_cargo_dir {
         let buckets = crate::autogc::scanners::discover_cargo_build_buckets(cb);
-        let b2_items: Vec<AuditFinding> = maint_sessions::pool::run_in_default_bounded_pool(|| {
+        let b2_items: Vec<AuditFinding> = crate::pool::run_in_default_bounded_pool(|| {
             buckets
                 .into_par_iter()
                 .filter_map(|bkt| {
@@ -790,51 +807,50 @@ pub fn scan_audit_findings_dynamic(
 
     let sys_drv = env.sys_drive.clone();
     let rule_default_min_bytes = policy.thresholds.resolved_rule_default_min_mb() * 1_048_576;
-    let probed: Vec<(String, AuditFinding)> =
-        maint_sessions::pool::run_in_default_bounded_pool(|| {
-            rules
-                .par_iter()
-                .filter_map(|r| {
-                    let ev = evaluate_registered_rule_precise(r, &env, policy, full_scan)?;
-                    let b = ev.matched_physical_bytes;
-                    if b < r.min_report_bytes {
-                        return None;
-                    }
-                    if let Some(trig_gb) = r.trigger_gb {
-                        let b_gb = b as f64 / maint_core::math::BYTES_PER_GIB;
-                        if b_gb < trig_gb
-                            && !r.approval.eq_ignore_ascii_case("report-only")
-                            && r.approval != "只报告"
-                        {
-                            // Below trigger_gb -> keep informational only if >= configured min, else skip noise
-                            if b < rule_default_min_bytes {
-                                return None;
-                            }
+    let probed: Vec<(String, AuditFinding)> = crate::pool::run_in_default_bounded_pool(|| {
+        rules
+            .par_iter()
+            .filter_map(|r| {
+                let ev = evaluate_registered_rule_precise(r, &env, policy, full_scan)?;
+                let b = ev.matched_physical_bytes;
+                if b < r.min_report_bytes {
+                    return None;
+                }
+                if let Some(trig_gb) = r.trigger_gb {
+                    let b_gb = b as f64 / maint_core::math::BYTES_PER_GIB;
+                    if b_gb < trig_gb
+                        && !r.approval.eq_ignore_ascii_case("report-only")
+                        && r.approval != "只报告"
+                    {
+                        // Below trigger_gb -> keep informational only if >= configured min, else skip noise
+                        if b < rule_default_min_bytes {
+                            return None;
                         }
                     }
-                    let locked = r
-                        .lock_procs
-                        .iter()
-                        .any(|lp| running.contains(lp.to_ascii_lowercase().as_str()));
-                    let cleanable_eff = r.cleanable
-                        && b > 0
-                        && !ev.is_protected
-                        && r.trigger_gb
-                            .is_none_or(|tg| (b as f64 / maint_core::math::BYTES_PER_GIB) >= tg);
-                    Some((
-                        r.zone_id.clone(),
-                        r.project(
-                            &ev,
-                            &AuditFindingProjCtx {
-                                cleanable_eff,
-                                running_lock: locked,
-                                fallback_recycle_root: format!("{sys_drv}\\$Recycle.Bin"),
-                            },
-                        ),
-                    ))
-                })
-                .collect()
-        });
+                }
+                let locked = r
+                    .lock_procs
+                    .iter()
+                    .any(|lp| running.contains(lp.to_ascii_lowercase().as_str()));
+                let cleanable_eff = r.cleanable
+                    && b > 0
+                    && !ev.is_protected
+                    && r.trigger_gb
+                        .is_none_or(|tg| (b as f64 / maint_core::math::BYTES_PER_GIB) >= tg);
+                Some((
+                    r.zone_id.clone(),
+                    r.project(
+                        &ev,
+                        &AuditFindingProjCtx {
+                            cleanable_eff,
+                            running_lock: locked,
+                            fallback_recycle_root: format!("{sys_drv}\\$Recycle.Bin"),
+                        },
+                    ),
+                ))
+            })
+            .collect()
+    });
     for (zid, f) in probed {
         by_zone.entry(zid).or_default().push(f.clone());
         items.push(f);

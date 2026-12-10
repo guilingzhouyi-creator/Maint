@@ -5,8 +5,9 @@ use super::types::{
 use crate::shared::{val_f64, val_i64, val_str, val_str_arr};
 use maint_core::logging::parse_utc_datetime as parse_utc_flex;
 use maint_core::math::{quantile, round_n};
+use maint_core::FastHashMap;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 pub(super) struct SeriesOutput {
     pub top_drivers: Vec<McDriver>,
@@ -16,7 +17,7 @@ pub(super) struct SeriesOutput {
 }
 
 pub(super) fn build_series_and_drivers(
-    win_trend: &[&TrendPt],
+    win_trend: &[TrendPt],
     all_trend: &[TrendPt],
     win_spikes: &[&McSpikeRecord],
     raw_hist: &[Value],
@@ -84,7 +85,7 @@ pub(super) fn build_series_and_drivers(
         }
     }
     for sp in win_spikes {
-        let mut sp_fam: HashMap<String, f64> = HashMap::new();
+        let mut sp_fam: FastHashMap<String, f64> = FastHashMap::default();
         for trp in &sp.top_raw {
             let fnm = val_str(trp, "family").unwrap_or_default();
             if fnm.is_empty() {
@@ -140,13 +141,13 @@ pub(super) fn build_series_and_drivers(
         .collect();
 
     // Hourly 24h aggregation
-    let mut spike_by_hour: HashMap<String, usize> = HashMap::new();
+    let mut spike_by_hour: FastHashMap<&str, usize> = FastHashMap::default();
     for sp in win_spikes {
-        *spike_by_hour.entry(sp.hour_key.clone()).or_insert(0) += 1;
+        *spike_by_hour.entry(sp.hour_key.as_str()).or_insert(0) += 1;
     }
-    let mut hourly_map: BTreeMap<String, Vec<&TrendPt>> = BTreeMap::new();
+    let mut hourly_map: BTreeMap<&str, Vec<&TrendPt>> = BTreeMap::new();
     for pt in win_trend {
-        hourly_map.entry(pt.hour_key.clone()).or_default().push(pt);
+        hourly_map.entry(pt.hour_key_slice()).or_default().push(pt);
     }
     let skip_h = hourly_map.len().saturating_sub(24);
     let mut hourly_series = Vec::new();
@@ -175,8 +176,8 @@ pub(super) fn build_series_and_drivers(
         let mut commit = maint_core::RunningStats::default();
         let mut pin = maint_core::RunningStats::default();
         let mut comp = maint_core::RunningStats::default();
-        let mut reg_cnts: HashMap<&str, usize> = HashMap::new();
-        let mut drv_cnts: HashMap<&str, usize> = HashMap::new();
+        let mut reg_cnts: FastHashMap<&str, usize> = FastHashMap::default();
+        let mut drv_cnts: FastHashMap<&str, usize> = FastHashMap::default();
 
         for p in &grp {
             if let Some(ch) = p.copy_hit_pct {
@@ -245,8 +246,8 @@ pub(super) fn build_series_and_drivers(
             .unwrap_or_else(|| "-".to_owned());
 
         hourly_series.push(HourlyMcPoint {
-            hour: hk,
-            label: grp[0].hour_label.clone(),
+            hour: hk.to_owned(),
+            label: grp[0].hour_label_str().to_owned(),
             samples: grp.len(),
             active_copy_cnt: act_h_cnt,
             avg_copy_hit_pct: h_copy_avg,
@@ -260,7 +261,7 @@ pub(super) fn build_series_and_drivers(
             min_free_zero_gb: stats_min(&fz, 2),
             max_pages_in_sec: stats_max(&pin, 1).unwrap_or(0.0),
             avg_comp_mb: stats_avg(&comp, 0).unwrap_or(0.0),
-            spike_cnt: *spike_by_hour.get(&grp[0].hour_key).unwrap_or(&0),
+            spike_cnt: *spike_by_hour.get(hk).unwrap_or(&0),
             dominant_regime: dom_reg,
             top_driver: top_drv,
         });
@@ -287,7 +288,12 @@ pub(super) fn build_series_and_drivers(
     }
     let mut day_map: BTreeMap<String, DayAcc> = BTreeMap::new();
     for pt in all_trend {
-        let dm = day_map.entry(pt.day.clone()).or_default();
+        let day_s = pt.day_slice();
+        let dm = if let Some(existing) = day_map.get_mut(day_s) {
+            existing
+        } else {
+            day_map.entry(day_s.to_owned()).or_default()
+        };
         dm.trend_cnt += 1;
         dm.used_sum += pt.used_gb;
         if pt.used_gb > dm.used_max {

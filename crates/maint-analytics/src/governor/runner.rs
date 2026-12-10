@@ -88,7 +88,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             };
             state.last_checked_utc = Some(now_iso.clone());
             if !opts.dry_run {
-                let mut s_json = serde_json::to_string_pretty(&state)?;
+                let mut s_json = serde_json::to_string(&state)?;
                 s_json.push('\n');
                 write_atomic_utf8(&state_path, &s_json)?;
             }
@@ -1003,7 +1003,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
 
         state.last_checked_utc = Some(now_iso.clone());
         if !opts.dry_run {
-            let mut s_json = serde_json::to_string_pretty(&state)?;
+            let mut s_json = serde_json::to_string(&state)?;
             s_json.push('\n');
             write_atomic_utf8(&state_path, &s_json)?;
         }

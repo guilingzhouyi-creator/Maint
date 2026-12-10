@@ -163,17 +163,22 @@ fn ensure_session_zstd_dict(
             }
         }
     }
-    let total_bytes: usize = samples.iter().map(|s| s.len()).sum();
-    if total_bytes < 16 * 1024 || samples.len() < 4 {
-        return None;
-    }
-    let max_size = (dict_kb.clamp(16, 256)) * 1024;
-    if let Ok(dict) = zstd::dict::from_samples(samples, max_size) {
-        if !dict.is_empty() {
-            let _ = write_atomic_bytes(dict_path, &dict);
-            return Some(dict);
+    #[cfg(feature = "zstd-dict-train")]
+    {
+        let total_bytes: usize = samples.iter().map(|s| s.len()).sum();
+        if total_bytes < 16 * 1024 || samples.len() < 4 {
+            return None;
+        }
+        let max_size = (dict_kb.clamp(16, 256)) * 1024;
+        if let Ok(dict) = zstd::dict::from_samples(samples, max_size) {
+            if !dict.is_empty() {
+                let _ = write_atomic_bytes(dict_path, &dict);
+                return Some(dict);
+            }
         }
     }
+    #[cfg(not(feature = "zstd-dict-train"))]
+    let _ = (samples, dict_kb);
     None
 }
 

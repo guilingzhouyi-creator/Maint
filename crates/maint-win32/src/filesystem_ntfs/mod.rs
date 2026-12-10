@@ -484,6 +484,69 @@ pub struct KernelEntryRef<'a> {
     pub volume_serial: u32,
 }
 
+#[inline]
+fn u16_eq_ascii_icase(slice: &[u16], ascii: &str) -> bool {
+    let ab = ascii.as_bytes();
+    if slice.len() != ab.len() {
+        return false;
+    }
+    slice
+        .iter()
+        .zip(ab.iter())
+        .all(|(&w, &b)| w <= 0x7F && (w as u8).eq_ignore_ascii_case(&b))
+}
+
+impl KernelEntryRef<'_> {
+    /// Zero-allocation case-insensitive ASCII exact comparison against `self.name_u16`.
+    #[inline]
+    #[must_use]
+    pub fn name_eq_ascii_icase(&self, ascii: &str) -> bool {
+        u16_eq_ascii_icase(self.name_u16, ascii)
+    }
+
+    /// Zero-allocation case-insensitive ASCII prefix check against `self.name_u16`.
+    #[inline]
+    #[must_use]
+    pub fn name_starts_with_ascii_icase(&self, prefix: &str) -> bool {
+        let pb = prefix.as_bytes();
+        self.name_u16.len() >= pb.len() && u16_eq_ascii_icase(&self.name_u16[..pb.len()], prefix)
+    }
+
+    /// Zero-allocation case-insensitive ASCII suffix check against `self.name_u16`.
+    #[inline]
+    #[must_use]
+    pub fn name_ends_with_ascii_icase(&self, suffix: &str) -> bool {
+        let sb = suffix.as_bytes();
+        self.name_u16.len() >= sb.len()
+            && u16_eq_ascii_icase(&self.name_u16[self.name_u16.len() - sb.len()..], suffix)
+    }
+
+    /// Zero-allocation case-insensitive extension match (pass extension without leading `.`).
+    #[inline]
+    #[must_use]
+    pub fn ext_eq_ascii_icase(&self, ext_no_dot: &str) -> bool {
+        let eb = ext_no_dot.as_bytes();
+        if eb.is_empty() || self.name_u16.len() <= eb.len() + 1 {
+            return false;
+        }
+        let dot_pos = self.name_u16.len() - eb.len() - 1;
+        self.name_u16[dot_pos] == u16::from(b'.')
+            && u16_eq_ascii_icase(&self.name_u16[dot_pos + 1..], ext_no_dot)
+    }
+
+    /// Fast 64-bit FNV-1a hash of `parent_dir` raw OS bytes for zero-alloc memoization tables.
+    #[inline]
+    #[must_use]
+    pub fn parent_path_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in self.parent_dir.as_os_str().as_encoded_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        h ^ ((self.parent_dir.as_os_str().len() as u64) << 40)
+    }
+}
+
 /// Zero-cost monomorphizable visitor sink for [`walk_kernel_tree_with`].
 pub trait DirVisitSink: Sync {
     type Local: Default + Send;

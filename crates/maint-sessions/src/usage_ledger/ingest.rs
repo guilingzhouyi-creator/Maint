@@ -3,7 +3,7 @@ use chrono::Datelike;
 use maint_core::config::catalog::DEFAULT_SQLITE_BUSY_TIMEOUT_MS;
 use maint_core::error::Result;
 use maint_core::logging::parse_utc_datetime as parse_utc_flex;
-use maint_core::sha256_parts_hex_buf;
+use maint_core::{sha256_parts_hex_buf, StreamFrameKind, StreamSink, StringInterner};
 use maint_win32::os_env::{decode_win_cli_bytes, run_command_capture_bounded};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -653,6 +653,15 @@ pub struct IngestStats {
 
 /// Idempotently insert Magpie CSV usage calls into SQLite via SHA-256 call keys.
 pub fn ingest_magpie_csv(con: &Connection, csv_text: &str) -> Result<IngestStats> {
+    ingest_magpie_csv_with_sink(con, csv_text, None)
+}
+
+/// Ingest Magpie usage CSV rows using batch-local string interning and optional incremental progress streaming.
+pub fn ingest_magpie_csv_with_sink(
+    con: &Connection,
+    csv_text: &str,
+    mut sink: Option<&mut dyn StreamSink>,
+) -> Result<IngestStats> {
     if csv_text.is_empty() {
         return Ok(IngestStats {
             total_csv_rows: 0,
@@ -691,6 +700,7 @@ pub fn ingest_magpie_csv(con: &Connection, csv_text: &str) -> Result<IngestStats
     let mut key_buf = String::with_capacity(256);
     let mut key_hex = [0u8; 64];
     let mut ymd_buf = [0u8; 10];
+    let mut dim_interner = StringInterner::with_capacity(64, 2048);
 
     let tx = con.unchecked_transaction()?;
     {
@@ -703,25 +713,29 @@ pub fn ingest_magpie_csv(con: &Connection, csv_text: &str) -> Result<IngestStats
         )?;
 
         while next_csv_record(stripped, &mut pos, &mut row, &mut quote_buf) {
+            if sink.as_deref().is_some_and(StreamSink::should_cancel) {
+                break;
+            }
             let t_raw = col_slice(&row, cols.time);
             if t_raw.is_empty() {
                 continue;
             }
             total_rows += 1;
-            let src = match col_slice(&row, cols.source) {
+            let src_raw = match col_slice(&row, cols.source) {
                 "" => "gateway",
                 v => v,
             };
+            let src_id = dim_interner.intern(src_raw);
             let agent_raw = col_slice(&row, cols.agent);
-            let agent: &str = if agent_raw.is_empty() {
-                "unknown"
+            let agent_id = if agent_raw.is_empty() {
+                dim_interner.intern("unknown")
             } else {
                 agent_buf.clear();
                 agent_buf.push_str(agent_raw);
                 agent_buf.make_ascii_lowercase();
-                agent_buf.as_str()
+                dim_interner.intern(&agent_buf)
             };
-            let model = [
+            let model_raw = [
                 col_slice(&row, cols.model),
                 col_slice(&row, cols.served_model),
                 col_slice(&row, cols.requested_model),
@@ -729,7 +743,12 @@ pub fn ingest_magpie_csv(con: &Connection, csv_text: &str) -> Result<IngestStats
             .into_iter()
             .find(|s| !s.is_empty())
             .unwrap_or("unknown");
-            let provider = col_slice(&row, cols.provider);
+            let model_id = dim_interner.intern(model_raw);
+            let prov_id = dim_interner.intern(col_slice(&row, cols.provider));
+            let src = dim_interner.resolve(src_id);
+            let agent = dim_interner.resolve(agent_id);
+            let model = dim_interner.resolve(model_id);
+            let provider = dim_interner.resolve(prov_id);
             let session_raw = col_slice(&row, cols.session);
             session_buf.clear();
             session_buf.push_str(session_raw);
@@ -776,6 +795,18 @@ pub fn ingest_magpie_csv(con: &Connection, csv_text: &str) -> Result<IngestStats
                 out_tok, cw_tok, cr_tok, reas_tok, cost_usd, credits, dur_ms, ttft_ms, status,
                 is_err,
             ])?;
+            if total_rows.is_multiple_of(500) {
+                if let Some(s) = sink.as_deref_mut() {
+                    let _ = s.emit_frame_value(
+                        StreamFrameKind::Progress,
+                        &serde_json::json!({
+                            "stage": "usage_ledger_ingest",
+                            "totalRows": total_rows,
+                            "insertedRows": inserted_rows,
+                        }),
+                    );
+                }
+            }
         }
     }
     tx.commit()?;

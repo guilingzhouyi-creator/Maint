@@ -187,10 +187,8 @@ pub(super) fn scan_cargo_buckets_into(
     let dev_low = policy
         .resolved_dev_drive_prefix()
         .map(|s| s.to_ascii_lowercase());
-    let scanned_buckets: Vec<_> = maint_sessions::pool::run_in_bounded_pool(
-        hw.effective_threads,
-        hw.background_io_priority,
-        || {
+    let scanned_buckets: Vec<_> =
+        crate::pool::run_in_bounded_pool(hw.effective_threads, hw.background_io_priority, || {
             dirty_buckets
                 .into_par_iter()
                 .map(|bkt| {
@@ -248,8 +246,7 @@ pub(super) fn scan_cargo_buckets_into(
                     )
                 })
                 .collect()
-        },
-    );
+        });
 
     let cargo_build_tot_bytes: u64 = cached_reused_bytes
         .saturating_add(scanned_buckets.iter().map(|(phys, _)| *phys).sum::<u64>());

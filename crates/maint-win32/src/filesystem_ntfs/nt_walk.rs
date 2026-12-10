@@ -90,44 +90,48 @@ fn nt_query_dir_batch(
     (valid_bytes > 0, valid_bytes, false)
 }
 
+/// Input metadata for [`resolve_kernel_entry_sizes`].
+pub(super) struct KernelSizeQuery<'a> {
+    pub attrs: u32,
+    pub reparse_tag: u32,
+    pub logical_eof: u64,
+    pub alloc_size: u64,
+    pub compute_physical: bool,
+    pub probe_wof: bool,
+    pub is_refs: bool,
+    pub dir_wide: &'a [u16],
+    pub name_u16: &'a [u16],
+}
+
 /// Compute logical and physical sizes for a file entry returned from kernel directory query.
 #[inline]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_kernel_entry_sizes(
-    attrs: u32,
-    reparse_tag: u32,
-    logical_eof: u64,
-    alloc_size: u64,
-    compute_physical: bool,
-    probe_wof: bool,
-    is_refs: bool,
-    dir_wide: &[u16],
-    name_u16: &[u16],
+    q: &KernelSizeQuery<'_>,
     child_wide: &mut Vec<u16>,
 ) -> (u64, u64) {
-    let local_alloc = alloc_size.min(logical_eof);
-    if (attrs & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0 {
+    let local_alloc = q.alloc_size.min(q.logical_eof);
+    if (q.attrs & FILE_ATTR_CLOUD_PLACEHOLDER_MASK) != 0 {
         // Never hydrate offline cloud placeholders (OneDrive/iCloud/ProjFS); report only local allocated footprint.
         return (local_alloc, local_alloc);
     }
-    if !compute_physical {
-        return (logical_eof, logical_eof);
+    if !q.compute_physical {
+        return (q.logical_eof, q.logical_eof);
     }
-    let phys = if (attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTR_SPARSE_U32)) != 0
-        || (alloc_size > 0 && alloc_size < logical_eof)
+    let phys = if (q.attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTR_SPARSE_U32)) != 0
+        || (q.alloc_size > 0 && q.alloc_size < q.logical_eof)
     {
         local_alloc
-    } else if probe_wof
-        && !is_refs
-        && ((alloc_size == 0 && logical_eof >= WOF_PROBE_MIN_BYTES)
-            || reparse_tag == IO_REPARSE_TAG_WOF_U32)
+    } else if q.probe_wof
+        && !q.is_refs
+        && ((q.alloc_size == 0 && q.logical_eof >= WOF_PROBE_MIN_BYTES)
+            || q.reparse_tag == IO_REPARSE_TAG_WOF_U32)
     {
-        append_child_extended_wide(dir_wide, name_u16, child_wide);
-        get_physical_file_size_wide(child_wide).unwrap_or(logical_eof)
+        append_child_extended_wide(q.dir_wide, q.name_u16, child_wide);
+        get_physical_file_size_wide(child_wide).unwrap_or(q.logical_eof)
     } else {
-        logical_eof
+        q.logical_eof
     };
-    (logical_eof, phys)
+    (q.logical_eof, phys)
 }
 
 /// Read logical/physical size, compression status, and UNIX epoch seconds for `path` without leaking Win32 traits.
@@ -436,15 +440,21 @@ fn root_has_extended_prefix(root: &Path) -> bool {
     root.to_string_lossy().starts_with(NT_EXTENDED_PREFIX)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct WalkDirShared<'a, S: DirVisitSink> {
+    keep_ext_prefix: bool,
+    opts: KernelDirScanOpts,
+    is_refs: bool,
+    vol_serial: u32,
+    bg_priority: bool,
+    active_parent_handles: &'a std::sync::atomic::AtomicUsize,
+    sink: &'a S,
+}
+
 fn fallback_findfirst_into_sink<S: DirVisitSink>(
     cur: &Path,
     dir_wide: &[u16],
     depth: usize,
-    opts: KernelDirScanOpts,
-    is_refs: bool,
-    vol_serial: u32,
-    sink: &S,
+    shared: &WalkDirShared<'_, S>,
     local_state: &mut S::Local,
     push_child: &mut impl FnMut(Box<[u16]>, usize),
 ) {
@@ -452,7 +462,7 @@ fn fallback_findfirst_into_sink<S: DirVisitSink>(
     let mut pat = maint_core::global_u16_scratch_pool().acquire();
     append_search_wildcard_from_wide(dir_wide, &mut pat);
     let mut child_wide = maint_core::global_u16_scratch_pool().acquire();
-    let can_descend = opts.max_depth.is_none_or(|max_d| depth < max_d);
+    let can_descend = shared.opts.max_depth.is_none_or(|max_d| depth < max_d);
     // SAFETY: `pat` NUL-terminated UTF-16; `fd` stack struct. Handle closed below.
     let h = unsafe {
         FindFirstFileExW(
@@ -487,15 +497,17 @@ fn fallback_findfirst_into_sink<S: DirVisitSink>(
                 (0, 0)
             } else {
                 resolve_kernel_entry_sizes(
-                    fd.dwFileAttributes,
-                    fd.dwReserved0,
-                    sz,
-                    sz,
-                    opts.compute_physical,
-                    opts.probe_wof_physical,
-                    is_refs,
-                    dir_wide,
-                    nm_slice,
+                    &KernelSizeQuery {
+                        attrs: fd.dwFileAttributes,
+                        reparse_tag: fd.dwReserved0,
+                        logical_eof: sz,
+                        alloc_size: sz,
+                        compute_physical: shared.opts.compute_physical,
+                        probe_wof: shared.opts.probe_wof_physical,
+                        is_refs: shared.is_refs,
+                        dir_wide,
+                        name_u16: nm_slice,
+                    },
                     &mut child_wide,
                 )
             };
@@ -512,15 +524,15 @@ fn fallback_findfirst_into_sink<S: DirVisitSink>(
                 physical_bytes: eff_phys,
                 last_write_ft: ft_to_u64(fd.ftLastWriteTime),
                 file_id_128: 0,
-                volume_serial: vol_serial,
+                volume_serial: shared.vol_serial,
             };
             if is_dir {
-                if can_descend && sink.should_enter_dir(local_state, &kentry) {
+                if can_descend && shared.sink.should_enter_dir(local_state, &kentry) {
                     append_child_extended_wide(dir_wide, nm_slice, &mut child_wide);
                     push_child(child_wide.as_slice().into(), depth + 1);
                 }
             } else {
-                sink.on_file(local_state, &kentry);
+                shared.sink.on_file(local_state, &kentry);
             }
         }
         // SAFETY: continues enumeration on valid `FindFirstFileExW` handle.
@@ -628,29 +640,26 @@ fn open_dir_relative_nt(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct WalkDirScratch<'a, L> {
+    local_state: &'a mut L,
+    raw_buf: &'a mut [u64],
+    child_wide: &'a mut Vec<u16>,
+}
+
 fn visit_dir_into_sink<S: DirVisitSink>(
     dir_wide: &[u16],
     rel_open: Option<&(std::sync::Arc<SharedDirHandle>, u16)>,
     depth: usize,
-    keep_ext_prefix: bool,
-    opts: KernelDirScanOpts,
-    is_refs: bool,
-    vol_serial: u32,
-    bg_priority: bool,
-    active_parent_handles: &std::sync::atomic::AtomicUsize,
-    sink: &S,
-    local_state: &mut S::Local,
-    raw_buf: &mut [u64],
-    child_wide: &mut Vec<u16>,
+    shared: &WalkDirShared<'_, S>,
+    scratch: &mut WalkDirScratch<'_, S::Local>,
     push_child: &mut impl FnMut(WalkWorkItem),
 ) {
     let cur = if S::NEEDS_PARENT_DIR {
-        wide_to_display_path(dir_wide, keep_ext_prefix)
+        wide_to_display_path(dir_wide, shared.keep_ext_prefix)
     } else {
         PathBuf::new()
     };
-    let can_descend = opts.max_depth.is_none_or(|max_d| depth < max_d);
+    let can_descend = shared.opts.max_depth.is_none_or(|max_d| depth < max_d);
     let handle = rel_open
         .and_then(|(parent, name_len)| {
             let end = dir_wide.len().saturating_sub(1);
@@ -678,36 +687,35 @@ fn visit_dir_into_sink<S: DirVisitSink>(
             &cur,
             dir_wide,
             depth,
-            opts,
-            is_refs,
-            vol_serial,
-            sink,
-            local_state,
+            shared,
+            scratch.local_state,
             &mut |next_wide, next_depth| push_child((next_wide, next_depth, None)),
         );
         return;
     }
-    if bg_priority {
+    if shared.bg_priority {
         let _ = crate::hw_guard::apply_handle_very_low_io_priority(handle);
     }
 
     let mut shared_self: Option<std::sync::Arc<SharedDirHandle>> = None;
-    let ok_nt = scan_dir_handle_nt(handle, raw_buf, |parsed| {
+    let ok_nt = scan_dir_handle_nt(handle, scratch.raw_buf, |parsed| {
         let is_dir = (parsed.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
         let (eff_logical, eff_phys) = if is_dir {
             (0, 0)
         } else {
             resolve_kernel_entry_sizes(
-                parsed.attributes,
-                parsed.reparse_tag,
-                parsed.end_of_file,
-                parsed.allocation_size,
-                opts.compute_physical,
-                opts.probe_wof_physical,
-                is_refs,
-                dir_wide,
-                parsed.name_u16,
-                child_wide,
+                &KernelSizeQuery {
+                    attrs: parsed.attributes,
+                    reparse_tag: parsed.reparse_tag,
+                    logical_eof: parsed.end_of_file,
+                    alloc_size: parsed.allocation_size,
+                    compute_physical: shared.opts.compute_physical,
+                    probe_wof: shared.opts.probe_wof_physical,
+                    is_refs: shared.is_refs,
+                    dir_wide,
+                    name_u16: parsed.name_u16,
+                },
+                scratch.child_wide,
             )
         };
         let kentry = KernelEntryRef {
@@ -723,19 +731,23 @@ fn visit_dir_into_sink<S: DirVisitSink>(
             physical_bytes: eff_phys,
             last_write_ft: parsed.write_ft,
             file_id_128: parsed.file_id_128,
-            volume_serial: vol_serial,
+            volume_serial: shared.vol_serial,
         };
         if is_dir {
-            if can_descend && sink.should_enter_dir(local_state, &kentry) {
-                append_child_extended_wide(dir_wide, parsed.name_u16, child_wide);
+            if can_descend && shared.sink.should_enter_dir(scratch.local_state, &kentry) {
+                append_child_extended_wide(dir_wide, parsed.name_u16, scratch.child_wide);
                 if shared_self.is_none()
-                    && active_parent_handles.load(std::sync::atomic::Ordering::Relaxed)
+                    && shared
+                        .active_parent_handles
+                        .load(std::sync::atomic::Ordering::Relaxed)
                         < MAX_OPEN_PARENT_HANDLES
                 {
-                    active_parent_handles.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    shared
+                        .active_parent_handles
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     shared_self = Some(std::sync::Arc::new(SharedDirHandle {
                         handle,
-                        active_counter: active_parent_handles,
+                        active_counter: shared.active_parent_handles,
                     }));
                 }
                 let rel = u16::try_from(parsed.name_u16.len()).ok().and_then(|nlen| {
@@ -743,10 +755,10 @@ fn visit_dir_into_sink<S: DirVisitSink>(
                         .as_ref()
                         .map(|arc| (std::sync::Arc::clone(arc), nlen))
                 });
-                push_child((child_wide.as_slice().into(), depth + 1, rel));
+                push_child((scratch.child_wide.as_slice().into(), depth + 1, rel));
             }
         } else {
-            sink.on_file(local_state, &kentry);
+            shared.sink.on_file(scratch.local_state, &kentry);
         }
     });
     if shared_self.is_none() {
@@ -760,11 +772,8 @@ fn visit_dir_into_sink<S: DirVisitSink>(
             &cur,
             dir_wide,
             depth,
-            opts,
-            is_refs,
-            vol_serial,
-            sink,
-            local_state,
+            shared,
+            scratch.local_state,
             &mut |next_wide, next_depth| push_child((next_wide, next_depth, None)),
         );
     }
@@ -830,6 +839,15 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
 
     let keep_ext_prefix = root_has_extended_prefix(root);
     let active_parent_handles = std::sync::atomic::AtomicUsize::new(0);
+    let shared_walk = WalkDirShared {
+        keep_ext_prefix,
+        opts,
+        is_refs,
+        vol_serial,
+        bg_priority,
+        active_parent_handles: &active_parent_handles,
+        sink,
+    };
     let worker_cnt = if workers == 0 {
         crate::hw_guard::win32_scan_hints().0.clamp(1, 8)
     } else {
@@ -844,6 +862,11 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
             raw_buf.resize(SCAN_U64S, 0);
         }
         let mut child_wide = maint_core::global_u16_scratch_pool().acquire();
+        let mut scratch = WalkDirScratch {
+            local_state: &mut local_state,
+            raw_buf: &mut raw_buf[..SCAN_U64S],
+            child_wide: &mut child_wide,
+        };
         let mut stack: Vec<WalkWorkItem> = Vec::with_capacity(64);
         stack.push((to_extended_wide(root).into_boxed_slice(), 0, None));
         while let Some((dir_wide, depth, rel_open)) = stack.pop() {
@@ -851,16 +874,8 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
                 &dir_wide,
                 rel_open.as_ref(),
                 depth,
-                keep_ext_prefix,
-                opts,
-                is_refs,
-                vol_serial,
-                bg_priority,
-                &active_parent_handles,
-                sink,
-                &mut local_state,
-                &mut raw_buf[..SCAN_U64S],
-                &mut child_wide,
+                &shared_walk,
+                &mut scratch,
                 &mut |item| stack.push(item),
             );
         }
@@ -884,7 +899,7 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
                 let inj = &injector;
                 let all_stealers = &stealers;
                 let pend = &pending;
-                let act_handles = &active_parent_handles;
+                let shared_ref = &shared_walk;
                 scope.spawn(move || {
                     let _bg = crate::hw_guard::BackgroundThreadPriorityGuard::enter(bg_priority);
                     const SCAN_U64S: usize = KERNEL_DIR_INFO_SLAB_U64;
@@ -894,6 +909,11 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
                         raw_buf.resize(SCAN_U64S, 0);
                     }
                     let mut child_wide = maint_core::global_u16_scratch_pool().acquire();
+                    let mut scratch = WalkDirScratch {
+                        local_state: &mut local_state,
+                        raw_buf: &mut raw_buf[..SCAN_U64S],
+                        child_wide: &mut child_wide,
+                    };
                     let mut empty_spins = 0u32;
 
                     loop {
@@ -930,16 +950,8 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
                             &dir_wide,
                             rel_open.as_ref(),
                             depth,
-                            keep_ext_prefix,
-                            opts,
-                            is_refs,
-                            vol_serial,
-                            bg_priority,
-                            act_handles,
-                            sink,
-                            &mut local_state,
-                            &mut raw_buf[..SCAN_U64S],
-                            &mut child_wide,
+                            shared_ref,
+                            &mut scratch,
                             &mut |item| {
                                 pend.fetch_add(1, Ordering::AcqRel);
                                 local_q.push(item);
@@ -1223,15 +1235,17 @@ impl maint_core::pal::FileSystemPort for Win32KernelFsPort {
                     (0, 0)
                 } else {
                     resolve_kernel_entry_sizes(
-                        parsed.attributes,
-                        parsed.reparse_tag,
-                        parsed.end_of_file,
-                        parsed.allocation_size,
-                        true,
-                        true,
-                        is_refs,
-                        &dir_wide,
-                        parsed.name_u16,
+                        &KernelSizeQuery {
+                            attrs: parsed.attributes,
+                            reparse_tag: parsed.reparse_tag,
+                            logical_eof: parsed.end_of_file,
+                            alloc_size: parsed.allocation_size,
+                            compute_physical: true,
+                            probe_wof: true,
+                            is_refs,
+                            dir_wide: &dir_wide,
+                            name_u16: parsed.name_u16,
+                        },
                         &mut child_wide,
                     )
                 };

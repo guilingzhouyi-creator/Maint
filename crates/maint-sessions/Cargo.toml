@@ -15,6 +15,7 @@ workspace = true
 [features]
 default = []
 sqlite-sessions = ["maint-core/sqlite", "dep:rusqlite", "dep:zstd", "dep:fastcdc"]
+zstd-dict-train = ["zstd/zdict_builder"]
 
 [dependencies]
 maint-core.workspace = true

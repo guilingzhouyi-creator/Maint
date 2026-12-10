@@ -659,7 +659,7 @@ pub fn write_env_tz_baseline(
     path: &std::path::Path,
     st: &EnvTzBaseline,
 ) -> maint_core::error::Result<()> {
-    let mut txt = serde_json::to_string_pretty(st).map_err(maint_core::MaintError::from)?;
+    let mut txt = maint_core::to_pretty_json(st).map_err(maint_core::MaintError::from)?;
     txt.push('\n');
     maint_core::sync::write_atomic_utf8(path, &txt)
 }
@@ -675,7 +675,7 @@ pub fn write_tz_sync_request(
     path: &std::path::Path,
     req: &TzSyncRequest,
 ) -> maint_core::error::Result<()> {
-    let mut txt = serde_json::to_string_pretty(req).map_err(maint_core::MaintError::from)?;
+    let mut txt = maint_core::to_pretty_json(req).map_err(maint_core::MaintError::from)?;
     txt.push('\n');
     maint_core::sync::write_atomic_utf8(path, &txt)
 }
@@ -869,29 +869,38 @@ pub fn apply_locale_and_geo(
     changed
 }
 
+/// Input snapshot for [`evaluate_tz_conflicts_for_mode`].
+pub struct TzConflictInput<'a> {
+    pub expected_exit_iana: Option<&'a str>,
+    pub expected_win_tz: Option<&'a str>,
+    pub os_win_tz: &'a str,
+    pub os_inferred_iana: Option<&'a str>,
+    pub hkcu_env_tz: Option<&'a str>,
+    pub process_env_tz: Option<&'a str>,
+    pub wsl_tz: Option<&'a str>,
+    pub require_hkcu_tz: bool,
+    pub include_process_env: bool,
+}
+
 /// Mode-aware conflict classifier comparing expected exit zone against OS, HKCU env, process env, and WSL zones.
 ///
 /// Allows background daemon repair checks to pass `require_hkcu_tz` and `include_process_env = false`
 /// so inherited parent-shell `TZ` variables do not trigger endless repair loops.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
-pub fn evaluate_tz_conflicts_for_mode(
-    expected_exit_iana: Option<&str>,
-    expected_win_tz: Option<&str>,
-    os_win_tz: &str,
-    os_inferred_iana: Option<&str>,
-    hkcu_env_tz: Option<&str>,
-    process_env_tz: Option<&str>,
-    wsl_tz: Option<&str>,
-    require_hkcu_tz: bool,
-    include_process_env: bool,
-) -> Vec<String> {
+pub fn evaluate_tz_conflicts_for_mode(input: &TzConflictInput<'_>) -> Vec<String> {
     let mut reasons = Vec::new();
-    let Some(exp_iana) = expected_exit_iana.map(str::trim).filter(|s| !s.is_empty()) else {
+    let Some(exp_iana) = input
+        .expected_exit_iana
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
         // Without an active expected exit IANA, check OS vs user `HKCU\TZ` divergence.
         if let (Some(os_iana), Some(env_tz)) = (
-            os_inferred_iana.map(str::trim).filter(|s| !s.is_empty()),
-            hkcu_env_tz.map(str::trim).filter(|s| !s.is_empty()),
+            input
+                .os_inferred_iana
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            input.hkcu_env_tz.map(str::trim).filter(|s| !s.is_empty()),
         ) {
             if !os_iana.eq_ignore_ascii_case(env_tz) {
                 reasons.push(format!("hkcu_env_tz_mismatch({env_tz} != {os_iana})"));
@@ -900,13 +909,20 @@ pub fn evaluate_tz_conflicts_for_mode(
         return reasons;
     };
 
-    if let Some(exp_w) = expected_win_tz.map(str::trim).filter(|s| !s.is_empty()) {
-        if !os_win_tz.eq_ignore_ascii_case(exp_w) {
-            reasons.push(format!("os_win_tz_mismatch({os_win_tz} != {exp_w})"));
+    if let Some(exp_w) = input
+        .expected_win_tz
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !input.os_win_tz.eq_ignore_ascii_case(exp_w) {
+            reasons.push(format!(
+                "os_win_tz_mismatch({} != {exp_w})",
+                input.os_win_tz
+            ));
         }
     }
-    if require_hkcu_tz {
-        match hkcu_env_tz.map(str::trim).filter(|s| !s.is_empty()) {
+    if input.require_hkcu_tz {
+        match input.hkcu_env_tz.map(str::trim).filter(|s| !s.is_empty()) {
             Some(env_tz) if !env_tz.eq_ignore_ascii_case(exp_iana) => {
                 reasons.push(format!("hkcu_env_tz_conflict({env_tz} != {exp_iana})"));
             }
@@ -916,14 +932,18 @@ pub fn evaluate_tz_conflicts_for_mode(
             _ => {}
         }
     }
-    if include_process_env {
-        if let Some(ptz) = process_env_tz.map(str::trim).filter(|s| !s.is_empty()) {
+    if input.include_process_env {
+        if let Some(ptz) = input
+            .process_env_tz
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             if !ptz.eq_ignore_ascii_case(exp_iana) {
                 reasons.push(format!("process_env_tz_conflict({ptz} != {exp_iana})"));
             }
         }
     }
-    if let Some(wtz) = wsl_tz.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(wtz) = input.wsl_tz.map(str::trim).filter(|s| !s.is_empty()) {
         if !wtz.eq_ignore_ascii_case(exp_iana) {
             reasons.push(format!("wsl_tz_conflict({wtz} != {exp_iana})"));
         }
@@ -942,7 +962,7 @@ pub fn evaluate_tz_conflicts(
     process_env_tz: Option<&str>,
     wsl_tz: Option<&str>,
 ) -> Vec<String> {
-    evaluate_tz_conflicts_for_mode(
+    evaluate_tz_conflicts_for_mode(&TzConflictInput {
         expected_exit_iana,
         expected_win_tz,
         os_win_tz,
@@ -950,9 +970,9 @@ pub fn evaluate_tz_conflicts(
         hkcu_env_tz,
         process_env_tz,
         wsl_tz,
-        true,
-        true,
-    )
+        require_hkcu_tz: true,
+        include_process_env: true,
+    })
 }
 
 /// Tier-1 zero-subprocess probe inspecting OS, HKCU Environment, Process Env, International/Geo, and optional baseline.
@@ -1237,17 +1257,17 @@ mod tests {
         assert!(aligned.is_empty());
 
         // Background mode: skip HKCU check when toolchain override disabled, and skip inherited process TZ.
-        let daemon_ok = evaluate_tz_conflicts_for_mode(
-            Some("America/New_York"),
-            Some("Eastern Standard Time"),
-            "Eastern Standard Time",
-            Some("America/New_York"),
-            None,
-            Some("Asia/Shanghai"),
-            Some("America/New_York"),
-            false,
-            false,
-        );
+        let daemon_ok = evaluate_tz_conflicts_for_mode(&TzConflictInput {
+            expected_exit_iana: Some("America/New_York"),
+            expected_win_tz: Some("Eastern Standard Time"),
+            os_win_tz: "Eastern Standard Time",
+            os_inferred_iana: Some("America/New_York"),
+            hkcu_env_tz: None,
+            process_env_tz: Some("Asia/Shanghai"),
+            wsl_tz: Some("America/New_York"),
+            require_hkcu_tz: false,
+            include_process_env: false,
+        });
         assert!(daemon_ok.is_empty());
 
         // Neutral mode detects orphan HKCU TZ divergence against OS TZ.

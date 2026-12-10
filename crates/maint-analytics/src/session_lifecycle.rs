@@ -122,7 +122,7 @@ pub fn save_session_lifecycle_state(out_dir: &Path, state: &SessionLifecycleStat
     let p = OutPaths::new(out_dir).session_lifecycle_state();
     let mut rec = state.clone();
     rec.schema = 1;
-    let mut raw = serde_json::to_string_pretty(&rec)?;
+    let mut raw = serde_json::to_string(&rec)?;
     raw.push('\n');
     write_atomic_utf8(&p, &raw)?;
     if let Ok(mut w) = lifecycle_state_cache().lock() {

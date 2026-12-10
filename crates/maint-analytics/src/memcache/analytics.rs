@@ -66,15 +66,16 @@ pub fn get_maint_mem_cache_analytics(
     if !all_trend.is_sorted_by_key(|p| p.ts.as_str()) {
         all_trend.sort_by(|a, b| a.ts.cmp(&b.ts));
     }
-    let mut win_trend: Vec<&TrendPt> = all_trend.iter().filter(|p| p.dt >= cutoff_utc).collect();
-    if win_trend.is_empty() && !all_trend.is_empty() {
+    let mut win_start = all_trend.partition_point(|p| p.dt < cutoff_utc);
+    if win_start >= all_trend.len() && !all_trend.is_empty() {
         // Fallback when all recorded points predate `cutoff_utc`: re-read with full top3 vectors.
         all_trend = read_trend_pts_fast(&outp.runtime_trend(), &cfg);
         if !all_trend.is_sorted_by_key(|p| p.ts.as_str()) {
             all_trend.sort_by(|a, b| a.ts.cmp(&b.ts));
         }
-        win_trend = all_trend.iter().collect();
+        win_start = 0;
     }
+    let win_trend: &[TrendPt] = &all_trend[win_start..];
 
     // Spikes
     let mut all_spikes: Vec<McSpikeRecord> = Vec::new();
@@ -146,35 +147,37 @@ pub fn get_maint_mem_cache_analytics(
         .filter(|s| s.triggers.iter().any(|t| t == "MEM"))
         .count();
 
-    // Window KPIs
-    let exact_active_pts: Vec<&TrendPt> = win_trend
-        .iter()
-        .copied()
-        .filter(|p| p.copy_active == Some(true) && p.copy_hit_pct.is_some())
-        .collect();
-    let high_ops_pts: Vec<&TrendPt> = win_trend
-        .iter()
-        .copied()
-        .filter(|p| p.high_ops_copy)
-        .collect();
-    let low_ops_filtered_cnt = exact_active_pts.iter().filter(|p| !p.high_ops_copy).count();
-    let active_basis = if high_ops_pts.len() >= 3 {
-        "ops_gated_delta"
-    } else if exact_active_pts.len() >= 3 {
-        "exact_delta"
+    // Window KPIs (single-pass mode tally + scalar/quantile accumulation without extra Vec<&TrendPt> buffers)
+    let mut exact_active_cnt = 0usize;
+    let mut high_ops_cnt = 0usize;
+    let mut heuristic_cnt = 0usize;
+    let mut low_ops_filtered_cnt = 0usize;
+    for p in win_trend {
+        if p.copy_active == Some(true) && p.copy_hit_pct.is_some() {
+            exact_active_cnt += 1;
+            if !p.high_ops_copy {
+                low_ops_filtered_cnt += 1;
+            }
+        }
+        if p.high_ops_copy {
+            high_ops_cnt += 1;
+        }
+        if p.likely_active_copy && p.copy_hit_pct.is_some() {
+            heuristic_cnt += 1;
+        }
+    }
+    #[derive(Clone, Copy)]
+    enum ActiveBasisMode {
+        HighOps,
+        Exact,
+        Heuristic,
+    }
+    let (active_basis, basis_mode, active_cap) = if high_ops_cnt >= 3 {
+        ("ops_gated_delta", ActiveBasisMode::HighOps, high_ops_cnt)
+    } else if exact_active_cnt >= 3 {
+        ("exact_delta", ActiveBasisMode::Exact, exact_active_cnt)
     } else {
-        "heuristic"
-    };
-    let active_copy_pts: Vec<&TrendPt> = if high_ops_pts.len() >= 3 {
-        high_ops_pts
-    } else if exact_active_pts.len() >= 3 {
-        exact_active_pts
-    } else {
-        win_trend
-            .iter()
-            .copied()
-            .filter(|p| p.likely_active_copy && p.copy_hit_pct.is_some())
-            .collect()
+        ("heuristic", ActiveBasisMode::Heuristic, heuristic_cnt)
     };
 
     #[derive(Default)]
@@ -211,18 +214,10 @@ pub fn get_maint_mem_cache_analytics(
         }
     }
 
-    let mut active_hits: Vec<f64> = Vec::with_capacity(active_copy_pts.len());
+    let mut active_hits: Vec<f64> = Vec::with_capacity(active_cap);
     let mut act_acc = ScalarAcc::default();
     let mut low_copy_hit_cnt = 0usize;
-    for p in &active_copy_pts {
-        if let Some(v) = p.copy_hit_pct {
-            active_hits.push(v);
-            act_acc.push(v);
-            if v < cfg.copy_warn_pct {
-                low_copy_hit_cnt += 1;
-            }
-        }
-    }
+    let mut active_copy_samples = 0usize;
 
     let mut soft_hits: Vec<f64> = Vec::with_capacity(win_trend.len());
     let mut soft_acc = ScalarAcc::default();
@@ -239,7 +234,22 @@ pub fn get_maint_mem_cache_analytics(
     let mut hard_fault_cnt = 0usize;
     let mut sb_squeeze_cnt = 0usize;
 
-    for p in &win_trend {
+    for p in win_trend {
+        let is_active_sample = match basis_mode {
+            ActiveBasisMode::HighOps => p.high_ops_copy,
+            ActiveBasisMode::Exact => p.copy_active == Some(true) && p.copy_hit_pct.is_some(),
+            ActiveBasisMode::Heuristic => p.likely_active_copy && p.copy_hit_pct.is_some(),
+        };
+        if is_active_sample {
+            active_copy_samples += 1;
+            if let Some(v) = p.copy_hit_pct {
+                active_hits.push(v);
+                act_acc.push(v);
+                if v < cfg.copy_warn_pct {
+                    low_copy_hit_cnt += 1;
+                }
+            }
+        }
         if let Some(v) = p.soft_hit_pct {
             soft_hits.push(v);
             soft_acc.push(v);
@@ -348,7 +358,7 @@ pub fn get_maint_mem_cache_analytics(
     });
 
     let ser = super::series::build_series_and_drivers(
-        &win_trend,
+        win_trend,
         &all_trend,
         &win_spikes,
         &raw_hist,
@@ -406,8 +416,8 @@ pub fn get_maint_mem_cache_analytics(
         summary: McSummary {
             total_trend_samples: all_trend.len(),
             window_samples: win_trend.len(),
-            active_copy_samples: active_copy_pts.len(),
-            idle_copy_samples: win_trend.len().saturating_sub(active_copy_pts.len()),
+            active_copy_samples,
+            idle_copy_samples: win_trend.len().saturating_sub(active_copy_samples),
             low_ops_filtered_samples: low_ops_filtered_cnt,
             active_hit_basis: active_basis.to_owned(),
             avg_active_copy_hit_pct: avg_active_copy_hit,

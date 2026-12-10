@@ -302,7 +302,7 @@ fn execute_l4_seals(
             "maintHome": opts.main_dir.display().to_string(),
             "items": seal_rollback_entries,
         });
-        if let Ok(raw) = serde_json::to_string_pretty(&receipt_doc) {
+        if let Ok(raw) = maint_core::to_pretty_json(&receipt_doc) {
             if write_atomic_utf8(&rp, &raw).is_ok() {
                 rollback_receipt_path = Some(rp.display().to_string());
             }
@@ -315,7 +315,6 @@ fn execute_l4_seals(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn record_lifecycle_gc_ledger(
     opts: &SessionLifecycleOpts<'_>,
     eff_mode: &str,

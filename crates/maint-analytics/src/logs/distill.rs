@@ -626,7 +626,7 @@ pub fn invoke_maint_log_distill(
                 extracted_stats: stats_btree,
                 file_cursors: next_cursors,
             };
-            let mut idx_json = serde_json::to_string_pretty(&idx_out)?;
+            let mut idx_json = maint_core::to_pretty_json(&idx_out)?;
             idx_json.push('\n');
             write_atomic_utf8(&idx_path, &idx_json)?;
         }
@@ -646,7 +646,7 @@ pub fn invoke_maint_log_distill(
                 total_bundles: live_meta.len(),
                 incidents: live_meta,
             };
-            let mut s_idx_json = serde_json::to_string_pretty(&s_idx_out)?;
+            let mut s_idx_json = maint_core::to_pretty_json(&s_idx_out)?;
             s_idx_json.push('\n');
             write_atomic_utf8(&s_idx_path, &s_idx_json)?;
         }

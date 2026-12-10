@@ -164,7 +164,7 @@ pub(super) fn probe_wof_and_sync_catalog(
         }
     }
     let wof_probe_map: FastHashMap<String, (maint_win32::WofBackingState, bool)> =
-        maint_sessions::pool::run_in_default_bounded_pool(|| {
+        crate::pool::run_in_default_bounded_pool(|| {
             probe_paths
                 .into_par_iter()
                 .map(|p| {

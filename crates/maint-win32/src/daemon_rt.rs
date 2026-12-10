@@ -30,7 +30,7 @@ pub fn read_prev_daemon_meta(state_path: &Path) -> PrevDaemonStateMeta {
 
 /// Serialize a typed daemon state snapshot atomically without intermediate `serde_json::Value` trees.
 pub fn write_daemon_state_json<T: Serialize>(path: &Path, snap: &T) {
-    if let Ok(mut js) = serde_json::to_string_pretty(snap) {
+    if let Ok(mut js) = maint_core::to_pretty_json(snap) {
         js.push('\n');
         let _ = write_atomic_utf8(path, &js);
     }

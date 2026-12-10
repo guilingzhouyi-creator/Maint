@@ -155,24 +155,42 @@ pub(super) fn append_wsl_and_custom_executions(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn finalize_and_emit_report(
-    ctx: &AutoGcScanCtx,
-    opts: &AutoGcOpts<'_>,
-    policy: &Policy,
-    eff_autogc: &AutoGcCfg,
-    out_dir: &Path,
-    log_file: &Path,
-    sw: Instant,
-    op_id: &str,
-    mode_str: &str,
-    lock_wait_ms: u64,
-    scan_zone_ms: u64,
-    dev_breakdown: BTreeMap<String, f64>,
-    sidecar: &BTreeMap<String, Vec<String>>,
-    candidates: Vec<AutoGcCandidate>,
-    acc: PostExecMutationAcc,
-) -> Result<AutoGcReport> {
+pub(super) struct AutoGcReportInput<'a> {
+    pub ctx: &'a AutoGcScanCtx,
+    pub opts: &'a AutoGcOpts<'a>,
+    pub policy: &'a Policy,
+    pub eff_autogc: &'a AutoGcCfg,
+    pub out_dir: &'a Path,
+    pub log_file: &'a Path,
+    pub sw: Instant,
+    pub op_id: &'a str,
+    pub mode_str: &'a str,
+    pub lock_wait_ms: u64,
+    pub scan_zone_ms: u64,
+    pub dev_breakdown: BTreeMap<String, f64>,
+    pub sidecar: &'a BTreeMap<String, Vec<String>>,
+    pub candidates: Vec<AutoGcCandidate>,
+    pub acc: PostExecMutationAcc,
+}
+
+pub(super) fn finalize_and_emit_report(input: AutoGcReportInput<'_>) -> Result<AutoGcReport> {
+    let AutoGcReportInput {
+        ctx,
+        opts,
+        policy,
+        eff_autogc,
+        out_dir,
+        log_file,
+        sw,
+        op_id,
+        mode_str,
+        lock_wait_ms,
+        scan_zone_ms,
+        dev_breakdown,
+        sidecar,
+        candidates,
+        acc,
+    } = input;
     #[cfg(feature = "sqlite-sessions")]
     let ctx_summary = if !opts.skip_context_audit {
         if let Ok(ca) =
@@ -185,6 +203,8 @@ pub(super) fn finalize_and_emit_report(
     } else {
         None
     };
+    #[cfg(not(feature = "sqlite-sessions"))]
+    let _ = policy;
     #[cfg(not(feature = "sqlite-sessions"))]
     let ctx_summary: Option<Value> = None;
 
@@ -240,10 +260,7 @@ pub(super) fn finalize_and_emit_report(
         .count();
 
     let outp = OutPaths::new(out_dir);
-    write_atomic_utf8(
-        &outp.autogc_paths_json(),
-        &serde_json::to_string_pretty(sidecar)?,
-    )?;
+    write_atomic_utf8(&outp.autogc_paths_json(), &serde_json::to_string(sidecar)?)?;
 
     let report = AutoGcReport {
         schema_version: "2.2".to_owned(),
@@ -304,49 +321,66 @@ pub(super) fn finalize_and_emit_report(
     };
 
     write_atomic_utf8(&outp.autogc_latest_json(), &serde_json::to_string(&report)?)?;
-    emit_markdown_and_ledger(
+    emit_markdown_and_ledger(AutoGcLedgerEmitInput {
         ctx,
         opts,
-        policy,
         out_dir,
-        &outp,
+        outp: &outp,
         log_file,
         sw,
         op_id,
         mode_str,
-        &watermark_after,
+        watermark_after: &watermark_after,
         c_after,
         r_after,
-        &report,
-        acc.total_reclaimed_mb,
-        acc.by_drive,
-        acc.by_cat,
-        acc.ledger_items,
-    )?;
+        report: &report,
+        total_reclaimed_mb: acc.total_reclaimed_mb,
+        by_drive: acc.by_drive,
+        by_cat: acc.by_cat,
+        ledger_items: acc.ledger_items,
+    })?;
 
     Ok(report)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_markdown_and_ledger(
-    ctx: &AutoGcScanCtx,
-    opts: &AutoGcOpts<'_>,
-    _policy: &Policy,
-    out_dir: &Path,
-    outp: &OutPaths,
-    log_file: &Path,
+struct AutoGcLedgerEmitInput<'a> {
+    ctx: &'a AutoGcScanCtx,
+    opts: &'a AutoGcOpts<'a>,
+    out_dir: &'a Path,
+    outp: &'a OutPaths<'a>,
+    log_file: &'a Path,
     sw: Instant,
-    op_id: &str,
-    mode_str: &str,
-    watermark_after: &str,
+    op_id: &'a str,
+    mode_str: &'a str,
+    watermark_after: &'a str,
     c_after: f64,
     r_after: Option<f64>,
-    report: &AutoGcReport,
+    report: &'a AutoGcReport,
     total_reclaimed_mb: f64,
     by_drive: BTreeMap<String, f64>,
     by_cat: BTreeMap<String, f64>,
     ledger_items: Vec<GcLedgerItem>,
-) -> Result<()> {
+}
+
+fn emit_markdown_and_ledger(input: AutoGcLedgerEmitInput<'_>) -> Result<()> {
+    let AutoGcLedgerEmitInput {
+        ctx,
+        opts,
+        out_dir,
+        outp,
+        log_file,
+        sw,
+        op_id,
+        mode_str,
+        watermark_after,
+        c_after,
+        r_after,
+        report,
+        total_reclaimed_mb,
+        by_drive,
+        by_cat,
+        ledger_items,
+    } = input;
     let dev_free_display = if ctx.dev_drv_opt.is_some() {
         format!("{} 可用 **{:.2} GB**", ctx.dev_tag, r_after.unwrap_or(0.0))
     } else {

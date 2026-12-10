@@ -13,7 +13,8 @@ use crate::tz_lookup::{
     evaluate_tz_conflicts_for_mode, probe_toolchain_timezone, query_current_windows_tz,
     read_env_tz_baseline, read_tz_sync_request, resolve_iana_to_windows_tz,
     restore_env_tz_from_baseline, set_windows_tz, snapshot_current_env_tz_baseline,
-    windows_tz_to_iana, write_env_tz_baseline, write_tz_sync_request, TzSyncRequest,
+    windows_tz_to_iana, write_env_tz_baseline, write_tz_sync_request, TzConflictInput,
+    TzSyncRequest,
 };
 use maint_core::config::catalog::{FILE_CURRENT_TZ_IANA, REL_ENV_TZ_BASELINE, REL_TZ_SYNC_REQUEST};
 use maint_core::config::{LocaleTriplet, ProxyTransportKind};
@@ -527,17 +528,17 @@ pub fn reconcile_toolchain_tz_conflicts(ctx: TzConflictReconcileCtx<'_>) {
         Some(&wsl_file),
     );
     let exp_win = resolve_iana_to_windows_tz(expected_exit_iana);
-    let action_conflicts = evaluate_tz_conflicts_for_mode(
-        Some(expected_exit_iana),
-        exp_win.as_deref(),
-        &rep.os_win_tz,
-        rep.os_inferred_iana.as_deref(),
-        rep.hkcu_env_tz.as_deref(),
-        rep.process_env_tz.as_deref(),
-        rep.wsl_tz.as_deref(),
-        ctx.toolchain_tz_override,
-        false,
-    );
+    let action_conflicts = evaluate_tz_conflicts_for_mode(&TzConflictInput {
+        expected_exit_iana: Some(expected_exit_iana),
+        expected_win_tz: exp_win.as_deref(),
+        os_win_tz: &rep.os_win_tz,
+        os_inferred_iana: rep.os_inferred_iana.as_deref(),
+        hkcu_env_tz: rep.hkcu_env_tz.as_deref(),
+        process_env_tz: rep.process_env_tz.as_deref(),
+        wsl_tz: rep.wsl_tz.as_deref(),
+        require_hkcu_tz: ctx.toolchain_tz_override,
+        include_process_env: false,
+    });
     if action_conflicts.is_empty() {
         return;
     }

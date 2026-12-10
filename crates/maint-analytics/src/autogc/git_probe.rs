@@ -90,33 +90,32 @@ pub fn discover_git_repositories(policy: &Policy) -> Vec<(PathBuf, PathBuf)> {
         }
     }
 
-    let raw_hits: Vec<(PathBuf, PathBuf)> =
-        maint_sessions::pool::run_in_default_bounded_pool(|| {
-            roots
-                .into_par_iter()
-                .flat_map(|root| {
-                    let sink = GitRepoDiscoverySink {
-                        vcs_dirs: &vcs_dirs,
-                        scan_nested_repos,
-                        out: Mutex::new(Vec::new()),
-                    };
-                    walk_kernel_tree_with(
-                        &root,
-                        KernelDirScanOpts {
-                            compute_physical: false,
-                            probe_wof_physical: false,
-                            dedup_hardlinks: false,
-                            max_tracked_file_ids: 0,
-                            max_depth: Some(max_depth),
-                        },
-                        1,
-                        true,
-                        &sink,
-                    );
-                    sink.out.into_inner().unwrap_or_default()
-                })
-                .collect()
-        });
+    let raw_hits: Vec<(PathBuf, PathBuf)> = crate::pool::run_in_default_bounded_pool(|| {
+        roots
+            .into_par_iter()
+            .flat_map(|root| {
+                let sink = GitRepoDiscoverySink {
+                    vcs_dirs: &vcs_dirs,
+                    scan_nested_repos,
+                    out: Mutex::new(Vec::new()),
+                };
+                walk_kernel_tree_with(
+                    &root,
+                    KernelDirScanOpts {
+                        compute_physical: false,
+                        probe_wof_physical: false,
+                        dedup_hardlinks: false,
+                        max_tracked_file_ids: 0,
+                        max_depth: Some(max_depth),
+                    },
+                    1,
+                    true,
+                    &sink,
+                );
+                sink.out.into_inner().unwrap_or_default()
+            })
+            .collect()
+    });
 
     let mut seen: FastHashSet<String> = FastHashSet::default();
     let mut repos = Vec::with_capacity(raw_hits.len());
@@ -154,13 +153,12 @@ pub(super) fn scan_git_repositories_for_autogc(
     }
 
     let now_ft = current_windows_filetime();
-    let stats_list: Vec<GitDirKernelStats> =
-        maint_sessions::pool::run_in_default_bounded_pool(|| {
-            repos
-                .into_par_iter()
-                .map(|(repo_root, git_dir)| probe_git_dir_kernel(&repo_root, &git_dir, now_ft))
-                .collect()
-        });
+    let stats_list: Vec<GitDirKernelStats> = crate::pool::run_in_default_bounded_pool(|| {
+        repos
+            .into_par_iter()
+            .map(|(repo_root, git_dir)| probe_git_dir_kernel(&repo_root, &git_dir, now_ft))
+            .collect()
+    });
 
     let loose_thresh = git_cfg.resolved_loose_object_threshold();
     let pack_thresh = git_cfg.resolved_pack_fragment_threshold();

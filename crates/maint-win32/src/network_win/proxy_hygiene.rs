@@ -525,7 +525,7 @@ pub fn write_cascade_proxy_state(path: &Path, state: &CascadeProxyState) -> main
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let body = serde_json::to_string_pretty(state)?;
+    let body = maint_core::to_pretty_json(state)?;
     maint_core::sync::write_atomic_utf8(path, &body)
 }
 

@@ -15,6 +15,7 @@ use maint_core::math::round_n;
 use maint_core::redaction::{
     anomaly_domain, anomaly_signature, domain_hint_cmd, event_signature, redact_text_cow, sha1_hex8,
 };
+use maint_core::{FastHashMap, StringInterner, SymId};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -130,15 +131,27 @@ pub fn get_maint_log_analytics(
     let hours = if opts.hours <= 0 { 24 } else { opts.hours };
     let cutoff_utc = Utc::now() - Duration::hours(hours);
 
-    let mut by_level: BTreeMap<String, usize> = BTreeMap::from([
-        ("ERROR".to_owned(), 0),
-        ("INFO".to_owned(), 0),
-        ("WARN".to_owned(), 0),
-    ]);
-    let mut by_comp: BTreeMap<String, usize> = BTreeMap::new();
-    let mut by_dom: BTreeMap<String, DomainCount> = BTreeMap::new();
-    let mut by_source_scope: BTreeMap<String, usize> =
-        BTreeMap::from([("core".to_owned(), 0), ("third_party".to_owned(), 0)]);
+    let mut arena = StringInterner::with_capacity(64, 4096);
+    let mut by_level_id: FastHashMap<SymId, usize> = FastHashMap::default();
+    for init_lv in ["ERROR", "INFO", "WARN"] {
+        by_level_id.insert(arena.intern(init_lv), 0);
+    }
+    let mut by_comp_id: FastHashMap<SymId, usize> = FastHashMap::default();
+    let mut by_dom_id: FastHashMap<SymId, DomainCount> = FastHashMap::default();
+    let mut by_scope_id: FastHashMap<SymId, usize> = FastHashMap::default();
+    for init_sc in ["core", "third_party"] {
+        by_scope_id.insert(arena.intern(init_sc), 0);
+    }
+    struct LastCompSlot {
+        ts_ms: i64,
+        event: SymId,
+        level: SymId,
+        domain: SymId,
+        op_id: String,
+        source_scope: SymId,
+        msg: String,
+    }
+    let mut last_by_comp_id: FastHashMap<SymId, LastCompSlot> = FastHashMap::default();
     let scope_filter = opts
         .source_scope
         .as_deref()
@@ -147,7 +160,6 @@ pub fn get_maint_log_analytics(
         .map(str::to_ascii_lowercase);
     let mut warn_err: maint_core::BoundedRing<RecentWarnErr, 25> = maint_core::BoundedRing::new();
     let mut cluster_map: maint_core::FastHashMap<String, ClusterAccum> = Default::default();
-    let mut last_by_comp: BTreeMap<String, LastByComponentEntry> = BTreeMap::new();
     let mut op_trace_list: Vec<OpTraceEntry> = Vec::new();
     let mut matched_lines = 0usize;
 
@@ -280,64 +292,55 @@ pub fn get_maint_log_analytics(
             }
 
             matched_lines += 1;
-            if let Some(c) = by_level.get_mut(lv) {
-                *c += 1;
-            } else {
-                by_level.insert(lv.to_owned(), 1);
-            }
-            if let Some(c) = by_comp.get_mut(cp) {
-                *c += 1;
-            } else {
-                by_comp.insert(cp.to_owned(), 1);
-            }
-            if let Some(c) = by_source_scope.get_mut(src_scope) {
-                *c += 1;
-            } else {
-                by_source_scope.insert(src_scope.to_owned(), 1);
-            }
-            let dc = if let Some(existing) = by_dom.get_mut(dom.as_ref()) {
-                existing
-            } else {
-                by_dom
-                    .entry(dom.as_ref().to_owned())
-                    .or_insert(DomainCount {
-                        total: 0,
-                        warn_error: 0,
-                    })
-            };
+            let lv_id = arena.intern(lv);
+            let cp_id = arena.intern(cp);
+            let ev_id = arena.intern(ev);
+            let dom_id = arena.intern(dom.as_ref());
+            let sc_id = arena.intern(src_scope);
+
+            *by_level_id.entry(lv_id).or_insert(0) += 1;
+            *by_comp_id.entry(cp_id).or_insert(0) += 1;
+            *by_scope_id.entry(sc_id).or_insert(0) += 1;
+            let dc = by_dom_id.entry(dom_id).or_insert(DomainCount {
+                total: 0,
+                warn_error: 0,
+            });
             dc.total += 1;
 
             let need_warn = matches!(lv, "WARN" | "ERROR" | "FATAL");
             let need_trace = !opts.op_id.is_empty() || !opts.trace_id.is_empty();
-            let lu_iso = lu.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+            let lu_ms = lu.timestamp_millis();
 
-            if let Some(slot) = last_by_comp.get_mut(cp) {
-                slot.ts = lu_iso.clone();
-                slot.event.clear();
-                slot.event.push_str(ev);
-                slot.level.clear();
-                slot.level.push_str(lv);
-                slot.domain.clear();
-                slot.domain.push_str(&dom);
+            if let Some(slot) = last_by_comp_id.get_mut(&cp_id) {
+                slot.ts_ms = lu_ms;
+                slot.event = ev_id;
+                slot.level = lv_id;
+                slot.domain = dom_id;
+                slot.source_scope = sc_id;
                 slot.op_id.clear();
                 slot.op_id.push_str(oid);
-                slot.source_scope.clear();
-                slot.source_scope.push_str(src_scope);
-                slot.msg = red_msg_cow.as_ref().to_owned();
+                slot.msg.clear();
+                slot.msg.push_str(red_msg_cow.as_ref());
             } else {
-                last_by_comp.insert(
-                    cp.to_owned(),
-                    LastByComponentEntry {
-                        ts: lu_iso.clone(),
-                        event: ev.to_owned(),
-                        level: lv.to_owned(),
-                        domain: dom.as_ref().to_owned(),
+                last_by_comp_id.insert(
+                    cp_id,
+                    LastCompSlot {
+                        ts_ms: lu_ms,
+                        event: ev_id,
+                        level: lv_id,
+                        domain: dom_id,
                         op_id: oid.to_owned(),
-                        source_scope: src_scope.to_owned(),
+                        source_scope: sc_id,
                         msg: red_msg_cow.as_ref().to_owned(),
                     },
                 );
             }
+
+            let lu_iso = if need_trace || need_warn {
+                lu.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+            } else {
+                String::new()
+            };
 
             if need_trace {
                 op_trace_list.push(OpTraceEntry {
@@ -431,6 +434,43 @@ pub fn get_maint_log_analytics(
             }
         });
     }
+
+    let by_level: BTreeMap<String, usize> = by_level_id
+        .into_iter()
+        .map(|(id, c)| (arena.resolve(id).to_owned(), c))
+        .collect();
+    let by_comp: BTreeMap<String, usize> = by_comp_id
+        .into_iter()
+        .map(|(id, c)| (arena.resolve(id).to_owned(), c))
+        .collect();
+    let by_dom: BTreeMap<String, DomainCount> = by_dom_id
+        .into_iter()
+        .map(|(id, c)| (arena.resolve(id).to_owned(), c))
+        .collect();
+    let by_source_scope: BTreeMap<String, usize> = by_scope_id
+        .into_iter()
+        .map(|(id, c)| (arena.resolve(id).to_owned(), c))
+        .collect();
+    let last_by_comp: BTreeMap<String, LastByComponentEntry> = last_by_comp_id
+        .into_iter()
+        .map(|(id, s)| {
+            let ts = DateTime::<Utc>::from_timestamp_millis(s.ts_ms)
+                .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+                .unwrap_or_default();
+            (
+                arena.resolve(id).to_owned(),
+                LastByComponentEntry {
+                    ts,
+                    event: arena.resolve(s.event).to_owned(),
+                    level: arena.resolve(s.level).to_owned(),
+                    domain: arena.resolve(s.domain).to_owned(),
+                    op_id: s.op_id,
+                    source_scope: arena.resolve(s.source_scope).to_owned(),
+                    msg: s.msg,
+                },
+            )
+        })
+        .collect();
 
     let mut latest_warn_errs: Vec<RecentWarnErr> = warn_err.iter().cloned().collect();
     latest_warn_errs.reverse();

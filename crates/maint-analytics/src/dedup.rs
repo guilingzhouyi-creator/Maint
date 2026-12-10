@@ -862,7 +862,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         hw.effective_threads
     };
     let fresh_hits: Vec<Stage2Hashed> =
-        maint_sessions::pool::run_in_bounded_pool(io_threads, hw.background_io_priority, || {
+        crate::pool::run_in_bounded_pool(io_threads, hw.background_io_priority, || {
             to_hash
                 .into_par_iter()
                 .filter_map(|job| {
@@ -958,7 +958,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     // Files `<= TRIPLE_EDGE_LIMIT` (`12 KiB`) were completely read and hashed in Stage 2, skipping redundant open/read.
     type FullGroupVal = (PathBuf, u64, u64);
     let full_keyed: Vec<((u64, [u8; 32]), FullGroupVal)> =
-        maint_sessions::pool::run_in_bounded_pool(io_threads, hw.background_io_priority, || {
+        crate::pool::run_in_bounded_pool(io_threads, hw.background_io_priority, || {
             partial_candidates
                 .into_par_iter()
                 .filter_map(|c| {

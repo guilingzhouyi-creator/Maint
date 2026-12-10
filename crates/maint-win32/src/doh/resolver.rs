@@ -128,7 +128,7 @@ pub fn set_doh_resolver_with(
             ipv4: v4,
             ipv6: v6,
         };
-        if let Ok(js) = serde_json::to_string_pretty(&bl) {
+        if let Ok(js) = maint_core::to_pretty_json(&bl) {
             let _ = write_atomic_utf8(&baseline_file, &format!("{js}\n"));
         }
         append_dns_log(
@@ -225,7 +225,7 @@ pub fn set_doh_resolver_with(
         template: opts.template.clone(),
         ipv6_template: opts.ipv6_template.clone(),
     };
-    if let Ok(js) = serde_json::to_string_pretty(&applied) {
+    if let Ok(js) = maint_core::to_pretty_json(&applied) {
         let _ = write_atomic_utf8(&applied_file, &format!("{js}\n"));
     }
 
@@ -267,7 +267,7 @@ pub fn set_doh_resolver_with(
             let _ =
                 maint_core::update_config_local_overlay(&base_net_p, &[("/doh", doh_val)], false);
         }
-    } else if let Ok(js) = serde_json::to_string_pretty(&new_cfg) {
+    } else if let Ok(js) = maint_core::to_pretty_json(&new_cfg) {
         if let Some(parent) = config_file.parent() {
             let _ = fs::create_dir_all(parent);
         }

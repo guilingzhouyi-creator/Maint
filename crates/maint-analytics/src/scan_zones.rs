@@ -160,7 +160,7 @@ impl ScanZoneCacheStore {
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut raw = serde_json::to_string_pretty(self)?;
+        let mut raw = serde_json::to_string(self)?;
         raw.push('\n');
         write_atomic_utf8(&p, &raw)
     }
@@ -523,9 +523,16 @@ pub fn build_usn_dirty_zone_mask(
     mask
 }
 
+/// USN dirty-zone and per-volume journal hints for [`select_dynamic_zones_with_dirty_prefixes_and_volumes`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DynamicZoneSignals<'a> {
+    pub dirty_zone_mask: u32,
+    pub dirty_prefixes: &'a [String],
+    pub volume_usn_heads: Option<&'a BTreeMap<String, UsnJournalHead>>,
+}
+
 /// Select dynamic recognition zones using bitmask hits, custom [`RecognitionZoneSpec::usn_watch_prefixes`],
 /// and per-volume NTFS USN heads across all mounted fixed volumes.
-#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn select_dynamic_zones_with_dirty_prefixes_and_volumes<T: ZoneMetaView>(
     cache: &BTreeMap<String, T>,
@@ -533,10 +540,11 @@ pub fn select_dynamic_zones_with_dirty_prefixes_and_volumes<T: ZoneMetaView>(
     zones: &[RecognitionZoneSpec],
     caps: Option<&CapabilityRegistry>,
     input: &ZoneProbeInput<'_>,
-    dirty_zone_mask: u32,
-    dirty_prefixes: &[String],
-    volume_usn_heads: Option<&BTreeMap<String, UsnJournalHead>>,
+    signals: &DynamicZoneSignals<'_>,
 ) -> DynamicZoneSelection {
+    let dirty_zone_mask = signals.dirty_zone_mask;
+    let dirty_prefixes = signals.dirty_prefixes;
+    let volume_usn_heads = signals.volume_usn_heads;
     let mut eligible: Vec<&RecognitionZoneSpec> = Vec::with_capacity(zones.len());
     let mut skipped_by_cap: Vec<String> = Vec::new();
     for z in zones.iter().filter(|z| z.enabled) {
@@ -788,9 +796,10 @@ pub fn select_interleaved_zones_with_dirty<T: ZoneMetaView>(
         &zones,
         None,
         input,
-        dirty_zone_mask,
-        &[],
-        None,
+        &DynamicZoneSignals {
+            dirty_zone_mask,
+            ..Default::default()
+        },
     )
     .to_builtin_selection()
 }
@@ -1142,9 +1151,10 @@ mod tests {
                 has_dev_drive: true,
                 system_usn_head: None,
             },
-            0,
-            &[],
-            Some(&cur_vols),
+            &DynamicZoneSignals {
+                volume_usn_heads: Some(&cur_vols),
+                ..Default::default()
+            },
         );
         assert!(sel.scan_zone_ids.contains(&ZONE_DEV_DRIVE.to_owned()));
 
@@ -1218,9 +1228,10 @@ mod tests {
                     lowest_valid_usn: 0,
                 }),
             },
-            0,
-            &[],
-            Some(&prev_vols),
+            &DynamicZoneSignals {
+                volume_usn_heads: Some(&prev_vols),
+                ..Default::default()
+            },
         );
         assert!(sel.scan_zone_ids.contains(&ZONE_DEV_DRIVE.to_owned()));
     }

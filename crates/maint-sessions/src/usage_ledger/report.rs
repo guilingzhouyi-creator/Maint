@@ -293,7 +293,7 @@ pub fn build_token_analytics(
     let md_path = outp.token_analytics_latest_md();
     write_atomic_utf8(
         &json_path,
-        &format!("{}\n", serde_json::to_string_pretty(&report)?),
+        &format!("{}\n", maint_core::to_pretty_json(&report)?),
     )?;
 
     let mut md = vec![

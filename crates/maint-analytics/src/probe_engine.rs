@@ -226,29 +226,35 @@ impl RuleEvaluatorPort for HostRuleEvaluator {
                 min_size_bytes,
                 min_age_days,
                 exclude_path_regex,
-            } => Ok(self.eval_aged_logs_kernel(
-                &resolved,
-                extensions,
-                *min_size_bytes,
-                *min_age_days,
-                exclude_path_regex,
-                is_protected,
-                sw,
-            )?),
+            } => {
+                let mut ev = self.eval_aged_logs_kernel(
+                    &resolved,
+                    extensions,
+                    *min_size_bytes,
+                    *min_age_days,
+                    exclude_path_regex,
+                    is_protected,
+                )?;
+                ev.eval_ms = sw.elapsed().as_millis() as u64;
+                Ok(ev)
+            }
             RuleMatcherSpec::GlobFiles {
                 patterns,
                 exclude_patterns,
                 min_age_days,
                 recursive,
-            } => Ok(self.eval_glob_files_kernel(
-                &resolved,
-                patterns,
-                exclude_patterns,
-                *min_age_days,
-                *recursive,
-                is_protected,
-                sw,
-            )),
+            } => {
+                let mut ev = self.eval_glob_files_kernel(
+                    &resolved,
+                    patterns,
+                    exclude_patterns,
+                    *min_age_days,
+                    *recursive,
+                    is_protected,
+                );
+                ev.eval_ms = sw.elapsed().as_millis() as u64;
+                Ok(ev)
+            }
             RuleMatcherSpec::SqliteTablePrune { table, .. } => Ok(Self::eval_sqlite_matcher(
                 &resolved,
                 Some(table.as_str()),
@@ -327,7 +333,7 @@ impl RuleEvaluatorPort for HostRuleEvaluator {
                 {
                     use rayon::prelude::*;
                     let per_victim: Vec<(u64, u64, u64)> = if ev.victim_paths.len() >= 4 {
-                        maint_sessions::pool::run_in_default_bounded_pool(|| {
+                        crate::pool::run_in_default_bounded_pool(|| {
                             ev.victim_paths
                                 .par_iter()
                                 .enumerate()
@@ -411,7 +417,6 @@ impl RuleEvaluatorPort for HostRuleEvaluator {
 }
 
 impl HostRuleEvaluator {
-    #[allow(clippy::too_many_arguments)]
     fn eval_aged_logs_kernel(
         &self,
         resolved: &Path,
@@ -420,7 +425,6 @@ impl HostRuleEvaluator {
         min_age_days: u32,
         exclude_path_regex: &str,
         is_protected: &dyn Fn(&Path) -> bool,
-        sw: Instant,
     ) -> Result<ProbeEvaluation> {
         let mut ev = ProbeEvaluation {
             resolved_path: Some(resolved.display().to_string()),
@@ -429,7 +433,6 @@ impl HostRuleEvaluator {
             ..Default::default()
         };
         if !ev.exists || !ev.is_dir {
-            ev.eval_ms = sw.elapsed().as_millis() as u64;
             return Ok(ev);
         }
         let rx_opt = if exclude_path_regex.trim().is_empty() {
@@ -547,11 +550,9 @@ impl HostRuleEvaluator {
             }
             ev.victim_paths.push(p_str);
         }
-        ev.eval_ms = sw.elapsed().as_millis() as u64;
         Ok(ev)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn eval_glob_files_kernel(
         &self,
         resolved: &Path,
@@ -560,7 +561,6 @@ impl HostRuleEvaluator {
         min_age_days: u32,
         recursive: bool,
         is_protected: &dyn Fn(&Path) -> bool,
-        sw: Instant,
     ) -> ProbeEvaluation {
         let mut ev = ProbeEvaluation {
             resolved_path: Some(resolved.display().to_string()),
@@ -569,7 +569,6 @@ impl HostRuleEvaluator {
             ..Default::default()
         };
         if !ev.exists || !ev.is_dir {
-            ev.eval_ms = sw.elapsed().as_millis() as u64;
             return ev;
         }
         let now = chrono::Utc::now();
@@ -681,7 +680,6 @@ impl HostRuleEvaluator {
             }
             ev.victim_paths.push(p_str);
         }
-        ev.eval_ms = sw.elapsed().as_millis() as u64;
         ev
     }
 }

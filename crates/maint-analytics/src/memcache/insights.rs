@@ -1,4 +1,3 @@
-use super::trend_io::min_opt;
 use super::types::{McDriver, McInsight, McNextAction, McSpikeRecord, McThresholds, TrendPt};
 use crate::shared::val_bool;
 use chrono::{DateTime, Utc};
@@ -64,37 +63,34 @@ pub(super) fn build_insights_and_verdict(inp: &InsightsInput<'_>) -> InsightsOut
         is_tail_recovering,
         cfg,
     } = *inp;
-    // Insights & verdict
-    let recent_2h_pts: Vec<&TrendPt> = all_trend
-        .iter()
-        .filter(|p| (now_utc - p.dt).num_seconds() <= 7200)
-        .collect();
-    let max_pages_in_2h = recent_2h_pts
-        .iter()
-        .map(|p| p.pages_in_sec)
-        .reduce(f64::max)
-        .map(|v| round_n(v, 1));
-    let mut r2h_sb: Vec<f64> = recent_2h_pts
-        .iter()
-        .filter(|p| !p.is_cold_empty)
-        .filter_map(|p| p.standby_gb)
-        .collect();
-    if r2h_sb.is_empty() {
-        r2h_sb = recent_2h_pts.iter().filter_map(|p| p.standby_gb).collect();
+    // Insights & verdict (zero-alloc single-pass over trailing 2h slice)
+    let mut max_pages_2h_raw: Option<f64> = None;
+    let mut min_sb_non_cold: Option<f64> = None;
+    let mut min_sb_any: Option<f64> = None;
+    let mut thrash_in_2h = 0usize;
+    for p in all_trend {
+        if (now_utc - p.dt).num_seconds() > 7200 {
+            continue;
+        }
+        max_pages_2h_raw = Some(max_pages_2h_raw.map_or(p.pages_in_sec, |m| m.max(p.pages_in_sec)));
+        if let Some(sb) = p.standby_gb {
+            min_sb_any = Some(min_sb_any.map_or(sb, |m| m.min(sb)));
+            if !p.is_cold_empty {
+                min_sb_non_cold = Some(min_sb_non_cold.map_or(sb, |m| m.min(sb)));
+            }
+        }
+        if matches!(
+            p.regime.as_ref(),
+            "HARD_FAULT_BURST" | "STANDBY_SQUEEZE" | "REPURPOSE_THRASH"
+        ) {
+            thrash_in_2h += 1;
+        }
     }
-    let min_standby_2h = min_opt(&r2h_sb, 2);
+    let max_pages_in_2h = max_pages_2h_raw.map(|v| round_n(v, 1));
+    let min_standby_2h = min_sb_non_cold.or(min_sb_any).map(|v| round_n(v, 2));
     let recent_2h_cache_miss = cache_miss_win
         .iter()
         .filter(|s| (now_utc - s.dt).num_seconds() <= 7200)
-        .count();
-    let thrash_in_2h = recent_2h_pts
-        .iter()
-        .filter(|p| {
-            matches!(
-                p.regime.as_ref(),
-                "HARD_FAULT_BURST" | "STANDBY_SQUEEZE" | "REPURPOSE_THRASH"
-            )
-        })
         .count();
 
     let mut insights: Vec<McInsight> = Vec::new();

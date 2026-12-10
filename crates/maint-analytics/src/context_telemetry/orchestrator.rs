@@ -415,7 +415,7 @@ pub fn build_context_analytics(
 
     write_atomic_utf8(
         &op.context_analytics_latest(),
-        &format!("{}\n", serde_json::to_string_pretty(&report)?),
+        &format!("{}\n", maint_core::to_pretty_json(&report)?),
     )?;
     Ok(report)
 }

@@ -359,168 +359,167 @@ pub(crate) fn compact_paths_lzx_detailed(
     }
     let wof_mode = policy.autogc.resolved_wof_algorithm();
     let entropy_th = policy.autogc.resolved_wof_entropy_threshold();
-    let (max_threads, bg_prio) = maint_sessions::pool::active_guard_pool_hints();
-    let per_path: Vec<PerPathOut> =
-        maint_sessions::pool::run_in_bounded_pool(max_threads, bg_prio, || {
-            paths
-                .par_iter()
-                .enumerate()
-                .map(|(i, raw)| {
-                    if skip_known[i] {
-                        return PerPathOut {
-                            compressed: 0,
-                            skipped: 1,
-                            protected: 0,
-                            before: 0,
-                            after: 0,
-                            log_line: None,
-                            record_skip: None,
-                        };
-                    }
-                    let p = Path::new(raw);
-                    if !p.exists() {
-                        return PerPathOut {
-                            compressed: 0,
-                            skipped: 1,
-                            protected: 0,
-                            before: 0,
-                            after: 0,
-                            log_line: None,
-                            record_skip: None,
-                        };
-                    }
-                    if matcher.is_blocked(p) {
-                        return PerPathOut {
-                            compressed: 0,
-                            skipped: 0,
-                            protected: 1,
-                            before: 0,
-                            after: 0,
-                            log_line: None,
-                            record_skip: None,
-                        };
-                    }
-                    let src = &sources[i];
-                    let algo = if wof_mode == "adaptive" {
-                        let is_db = p.extension().and_then(|s| s.to_str()).is_some_and(|e| {
-                            e.eq_ignore_ascii_case("db")
-                                || e.eq_ignore_ascii_case("sqlite")
-                                || e.eq_ignore_ascii_case("sqlite3")
-                        });
-                        if is_db {
-                            WofAlgorithm::Xpress4k
-                        } else if !p.is_dir() {
-                            WofAlgorithm::Lzx
-                        } else {
-                            let _ = src;
-                            WofAlgorithm::Xpress8k
-                        }
-                    } else {
-                        WofAlgorithm::from_name(wof_mode)
-                    };
-                    let b = get_dir_stats_kernel_simple(p, true).physical_bytes;
-                    let (mut compressed, mut skipped, mut log_line, mut record_skip) =
-                        (0u64, 0u64, None, None);
-                    if p.is_dir() {
-                        let sum = compress_tree_wof(
-                            p,
-                            &WofCompressOpts {
-                                algo,
-                                min_bytes: DEFAULT_LZX_MIN_BYTES,
-                                min_age_days: policy.autogc.resolved_wof_cold_min_age_days(),
-                                prefilter_incompressible: true,
-                                entropy_threshold: Some(entropy_th),
-                                min_savings_pct: Some(policy.autogc.resolved_wof_min_savings_pct()),
-                            },
-                        );
-                        compressed = sum.files_compressed;
-                        skipped = sum.files_skipped;
-                        log_line = Some(format!(
-                            "compact_wof algo={algo:?} dir={raw} compressed={} skipped={}",
-                            sum.files_compressed, sum.files_skipped
-                        ));
-                    } else if p.is_file() {
-                        let meta = fs::symlink_metadata(p).ok();
-                        let len = meta.as_ref().map_or(0, fs::Metadata::len);
-                        let mt_ns = meta
-                            .as_ref()
-                            .and_then(|m| m.modified().ok())
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .and_then(|d| i64::try_from(d.as_nanos()).ok())
-                            .unwrap_or(0);
-                        let attrs = {
-                            #[cfg(windows)]
-                            {
-                                use std::os::windows::fs::MetadataExt;
-                                meta.as_ref().map_or(0, MetadataExt::file_attributes)
-                            }
-                            #[cfg(not(windows))]
-                            {
-                                0u32
-                            }
-                        };
-                        if len >= DEFAULT_LZX_MIN_BYTES
-                            && !maint_win32::should_skip_wof_file_with_entropy(
-                                p,
-                                len,
-                                attrs,
-                                DEFAULT_LZX_MIN_BYTES,
-                                Some(entropy_th),
-                            )
-                        {
-                            let min_pct = policy.autogc.resolved_wof_min_savings_pct();
-                            match compress_file_wof(p, algo, Some(min_pct)) {
-                                Ok(out) if out.compressed => compressed = 1,
-                                Ok(out) => {
-                                    skipped = 1;
-                                    if mt_ns > 0 {
-                                        let reason = if out.reverted_low_gain {
-                                            "low_savings_reverted"
-                                        } else {
-                                            "not_beneficial"
-                                        };
-                                        record_skip = Some((
-                                            raw.clone(),
-                                            mt_ns,
-                                            i64::try_from(len).unwrap_or(0),
-                                            reason,
-                                        ));
-                                    }
-                                }
-                                Err(e) => {
-                                    skipped = 1;
-                                    log_line = Some(format!("WARN compact_wof path={raw} err={e}"));
-                                }
-                            }
-                        } else {
-                            skipped = 1;
-                            if mt_ns > 0 && len >= DEFAULT_LZX_MIN_BYTES {
-                                record_skip = Some((
-                                    raw.clone(),
-                                    mt_ns,
-                                    i64::try_from(len).unwrap_or(0),
-                                    "high_entropy_or_attr",
-                                ));
-                            }
-                        }
-                    }
-                    let a = if compressed > 0 {
-                        get_dir_stats_kernel_simple(p, true).physical_bytes
-                    } else {
-                        b
-                    };
-                    PerPathOut {
-                        compressed,
-                        skipped,
+    let (max_threads, bg_prio) = crate::pool::active_guard_pool_hints();
+    let per_path: Vec<PerPathOut> = crate::pool::run_in_bounded_pool(max_threads, bg_prio, || {
+        paths
+            .par_iter()
+            .enumerate()
+            .map(|(i, raw)| {
+                if skip_known[i] {
+                    return PerPathOut {
+                        compressed: 0,
+                        skipped: 1,
                         protected: 0,
-                        before: b,
-                        after: a,
-                        log_line,
-                        record_skip,
+                        before: 0,
+                        after: 0,
+                        log_line: None,
+                        record_skip: None,
+                    };
+                }
+                let p = Path::new(raw);
+                if !p.exists() {
+                    return PerPathOut {
+                        compressed: 0,
+                        skipped: 1,
+                        protected: 0,
+                        before: 0,
+                        after: 0,
+                        log_line: None,
+                        record_skip: None,
+                    };
+                }
+                if matcher.is_blocked(p) {
+                    return PerPathOut {
+                        compressed: 0,
+                        skipped: 0,
+                        protected: 1,
+                        before: 0,
+                        after: 0,
+                        log_line: None,
+                        record_skip: None,
+                    };
+                }
+                let src = &sources[i];
+                let algo = if wof_mode == "adaptive" {
+                    let is_db = p.extension().and_then(|s| s.to_str()).is_some_and(|e| {
+                        e.eq_ignore_ascii_case("db")
+                            || e.eq_ignore_ascii_case("sqlite")
+                            || e.eq_ignore_ascii_case("sqlite3")
+                    });
+                    if is_db {
+                        WofAlgorithm::Xpress4k
+                    } else if !p.is_dir() {
+                        WofAlgorithm::Lzx
+                    } else {
+                        let _ = src;
+                        WofAlgorithm::Xpress8k
                     }
-                })
-                .collect()
-        });
+                } else {
+                    WofAlgorithm::from_name(wof_mode)
+                };
+                let b = get_dir_stats_kernel_simple(p, true).physical_bytes;
+                let (mut compressed, mut skipped, mut log_line, mut record_skip) =
+                    (0u64, 0u64, None, None);
+                if p.is_dir() {
+                    let sum = compress_tree_wof(
+                        p,
+                        &WofCompressOpts {
+                            algo,
+                            min_bytes: DEFAULT_LZX_MIN_BYTES,
+                            min_age_days: policy.autogc.resolved_wof_cold_min_age_days(),
+                            prefilter_incompressible: true,
+                            entropy_threshold: Some(entropy_th),
+                            min_savings_pct: Some(policy.autogc.resolved_wof_min_savings_pct()),
+                        },
+                    );
+                    compressed = sum.files_compressed;
+                    skipped = sum.files_skipped;
+                    log_line = Some(format!(
+                        "compact_wof algo={algo:?} dir={raw} compressed={} skipped={}",
+                        sum.files_compressed, sum.files_skipped
+                    ));
+                } else if p.is_file() {
+                    let meta = fs::symlink_metadata(p).ok();
+                    let len = meta.as_ref().map_or(0, fs::Metadata::len);
+                    let mt_ns = meta
+                        .as_ref()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .and_then(|d| i64::try_from(d.as_nanos()).ok())
+                        .unwrap_or(0);
+                    let attrs = {
+                        #[cfg(windows)]
+                        {
+                            use std::os::windows::fs::MetadataExt;
+                            meta.as_ref().map_or(0, MetadataExt::file_attributes)
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            0u32
+                        }
+                    };
+                    if len >= DEFAULT_LZX_MIN_BYTES
+                        && !maint_win32::should_skip_wof_file_with_entropy(
+                            p,
+                            len,
+                            attrs,
+                            DEFAULT_LZX_MIN_BYTES,
+                            Some(entropy_th),
+                        )
+                    {
+                        let min_pct = policy.autogc.resolved_wof_min_savings_pct();
+                        match compress_file_wof(p, algo, Some(min_pct)) {
+                            Ok(out) if out.compressed => compressed = 1,
+                            Ok(out) => {
+                                skipped = 1;
+                                if mt_ns > 0 {
+                                    let reason = if out.reverted_low_gain {
+                                        "low_savings_reverted"
+                                    } else {
+                                        "not_beneficial"
+                                    };
+                                    record_skip = Some((
+                                        raw.clone(),
+                                        mt_ns,
+                                        i64::try_from(len).unwrap_or(0),
+                                        reason,
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                skipped = 1;
+                                log_line = Some(format!("WARN compact_wof path={raw} err={e}"));
+                            }
+                        }
+                    } else {
+                        skipped = 1;
+                        if mt_ns > 0 && len >= DEFAULT_LZX_MIN_BYTES {
+                            record_skip = Some((
+                                raw.clone(),
+                                mt_ns,
+                                i64::try_from(len).unwrap_or(0),
+                                "high_entropy_or_attr",
+                            ));
+                        }
+                    }
+                }
+                let a = if compressed > 0 {
+                    get_dir_stats_kernel_simple(p, true).physical_bytes
+                } else {
+                    b
+                };
+                PerPathOut {
+                    compressed,
+                    skipped,
+                    protected: 0,
+                    before: b,
+                    after: a,
+                    log_line,
+                    record_skip,
+                }
+            })
+            .collect()
+    });
 
     for r in per_path {
         stats.compressed_files += r.compressed;
@@ -712,7 +711,7 @@ pub(super) fn execute_candidates_and_lzx(
             AutoGcAction::TrimSccacheLru | AutoGcAction::RemovePathsSidecar => {
                 let freed_b = AtomicU64::new(0);
                 if let Some(paths) = sidecar.get(&cand.id) {
-                    maint_sessions::pool::run_in_default_bounded_pool(|| {
+                    crate::pool::run_in_default_bounded_pool(|| {
                         paths.par_iter().for_each(|raw| {
                             let p = Path::new(raw);
                             if policy.ensure_unprotected(p).is_ok() {

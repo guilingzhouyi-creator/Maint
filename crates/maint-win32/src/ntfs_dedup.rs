@@ -7,7 +7,7 @@ use crate::filesystem_ntfs::{
 };
 use maint_core::error::{MaintError, Result};
 use maint_core::sync::sha256_file_raw;
-use std::fs::{self};
+use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use windows_sys::Win32::Storage::FileSystem::{

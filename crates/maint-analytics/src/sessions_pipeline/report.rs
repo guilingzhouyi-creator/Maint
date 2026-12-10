@@ -441,7 +441,7 @@ pub(super) fn build_unified_reports_and_summary(
     write_atomic_utf8(
         &inp.sess_dir
             .join(maint_core::config::catalog::FILE_SESSIONS_ANALYTICS_LATEST_JSON),
-        &format!("{}\n", serde_json::to_string_pretty(&unified)?),
+        &format!("{}\n", maint_core::to_pretty_json(&unified)?),
     )?;
 
     let gem_safe_mb = round_n(mb_f(gem_safe_bytes), 1);

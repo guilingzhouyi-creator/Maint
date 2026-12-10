@@ -307,7 +307,7 @@ pub(super) fn collect_transcript_telemetry(
 
     let fresh_counter = AtomicUsize::new(0);
     let resolved: Vec<(String, f64, TranscriptCacheEntry)> =
-        maint_sessions::pool::run_in_default_bounded_pool(|| {
+        crate::pool::run_in_default_bounded_pool(|| {
             entries
                 .into_par_iter()
                 .map(|(cid, tpath, sz, mt)| {

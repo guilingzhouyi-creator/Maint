@@ -15,9 +15,6 @@ pub struct TrendSaveResult {
 pub(crate) struct TrendPt {
     pub(crate) ts: String,
     pub(crate) dt: DateTime<Utc>,
-    pub(crate) day: String,
-    pub(crate) hour_key: String,
-    pub(crate) hour_label: String,
     pub(crate) used_gb: f64,
     pub(crate) commit_pct: f64,
     pub(crate) standby_gb: Option<f64>,
@@ -38,6 +35,39 @@ pub(crate) struct TrendPt {
     pub(crate) regime: std::borrow::Cow<'static, str>,
     pub(crate) top3: Vec<String>,
     pub(crate) top_fam3: Vec<String>,
+}
+
+const HOUR_LABELS: [&str; 24] = [
+    "00h", "01h", "02h", "03h", "04h", "05h", "06h", "07h", "08h", "09h", "10h", "11h", "12h",
+    "13h", "14h", "15h", "16h", "17h", "18h", "19h", "20h", "21h", "22h", "23h",
+];
+
+impl TrendPt {
+    #[inline]
+    pub(crate) fn day_slice(&self) -> &str {
+        self.ts.get(..10).unwrap_or(&self.ts)
+    }
+
+    #[inline]
+    pub(crate) fn hour_key_slice(&self) -> &str {
+        self.ts.get(..13).unwrap_or(&self.ts)
+    }
+
+    #[inline]
+    pub(crate) fn hour_label_str(&self) -> &'static str {
+        let b = self.ts.as_bytes();
+        if b.len() >= 13 {
+            let hi = b[11].wrapping_sub(b'0');
+            let lo = b[12].wrapping_sub(b'0');
+            if hi < 10 && lo < 10 {
+                let hr = (hi as usize) * 10 + (lo as usize);
+                if let Some(&lbl) = HOUR_LABELS.get(hr) {
+                    return lbl;
+                }
+            }
+        }
+        "00h"
+    }
 }
 
 pub(crate) struct McThresholds {

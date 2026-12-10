@@ -76,17 +76,29 @@ pub fn upsert_session_rollups(con: &Connection, rows: &[SessionRollupInput]) -> 
              cache_tokens=MAX(session_rollups.cache_tokens, excluded.cache_tokens), \
              requests=MAX(session_rollups.requests, excluded.requests)",
         )?;
+        let mut sid_buf = String::with_capacity(64);
+        let mut ag_buf = String::with_capacity(32);
         for r in rows {
-            let sid = r.session.trim().to_ascii_lowercase();
-            if sid.is_empty() {
+            let sid_trimmed = r.session.trim();
+            if sid_trimmed.is_empty() {
                 continue;
             }
-            let ag = if r.agent.trim().is_empty() {
-                "unknown".to_owned()
+            sid_buf.clear();
+            sid_buf.push_str(sid_trimmed);
+            sid_buf.make_ascii_lowercase();
+            let ag_trimmed = r.agent.trim();
+            let ag: &str = if ag_trimmed.is_empty() {
+                "unknown"
             } else {
-                r.agent.trim().to_ascii_lowercase()
+                ag_buf.clear();
+                ag_buf.push_str(ag_trimmed);
+                ag_buf.make_ascii_lowercase();
+                ag_buf.as_str()
             };
-            let title: String = r.title.chars().take(160).collect();
+            let title: &str = match r.title.char_indices().nth(160) {
+                Some((cut, _)) => &r.title[..cut],
+                None => &r.title,
+            };
             let ws = if r.workspace.is_empty() {
                 "(no-workspace)"
             } else {
@@ -99,7 +111,7 @@ pub fn upsert_session_rollups(con: &Connection, rows: &[SessionRollupInput]) -> 
             };
             stmt.execute(params![
                 ag,
-                sid,
+                sid_buf.as_str(),
                 ws,
                 title,
                 role,

@@ -145,34 +145,128 @@ pub fn probe_capabilities(
         Policy::resolved_system_drive,
     );
 
-    let volumes: Vec<DiscoveredVolume> = query_fixed_volumes()
-        .into_iter()
-        .map(|v| {
-            let is_sys = v.drive.eq_ignore_ascii_case(&sys_drv);
-            let fs_low = v.fs.to_ascii_lowercase();
-            let root_p = PathBuf::from(format!("{}\\", v.drive));
-            let is_dev_drive = fs_low == "refs"
-                || maint_win32::wof::query_is_persistent_dev_volume(&root_p) == Some(true);
-            DiscoveredVolume {
-                is_dev_drive,
-                is_system: is_sys,
-                drive: v.drive,
-                filesystem: v.fs,
-                size_gb: v.size_gb,
-                free_gb: v.free_gb,
+    let home_dir = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
+    let cat_doc = maint_core::cached_agent_catalog(&res.main_dir)
+        .map(|arc| (*arc).clone())
+        .unwrap_or_else(|_| default_agent_catalog_doc().clone());
+
+    // Run disjoint hardware, process/TCP, WSL/OS/Defender, and toolchain/store discovery lanes concurrently.
+    let (
+        (volumes, wsl_distros),
+        (gpu, toolchains, tool_cache_paths),
+        (procs_soa, tcp_rows),
+        (defender, os_ready, active_power_scheme, agent_stores),
+    ) = std::thread::scope(|s| {
+        let sys_drv_ref = sys_drv.as_str();
+        let main_dir_ref = &res.main_dir;
+        let home_dir_ref = &home_dir;
+        let cat_doc_ref = &cat_doc;
+        let pol_ref = policy.as_deref();
+
+        let h_vol = s.spawn(move || {
+            let vols: Vec<DiscoveredVolume> = query_fixed_volumes()
+                .into_iter()
+                .map(|v| {
+                    let is_sys = v.drive.eq_ignore_ascii_case(sys_drv_ref);
+                    let fs_low = v.fs.to_ascii_lowercase();
+                    let root_p = PathBuf::from(format!("{}\\", v.drive));
+                    let is_dev_drive = fs_low == "refs"
+                        || maint_win32::wof::query_is_persistent_dev_volume(&root_p) == Some(true);
+                    DiscoveredVolume {
+                        is_dev_drive,
+                        is_system: is_sys,
+                        drive: v.drive,
+                        filesystem: v.fs,
+                        size_gb: v.size_gb,
+                        free_gb: v.free_gb,
+                    }
+                })
+                .collect();
+            (vols, discover_wsl_distros())
+        });
+
+        let h_gpu = s.spawn(move || {
+            let nv = query_nvidia_nvml();
+            let adapters = query_video_adapters_fast();
+            let gpu = GpuCapability {
+                present: nv.is_some() || !adapters.is_empty(),
+                adapter_names: adapters.into_iter().map(|a| a.name).collect(),
+                nvml_available: nv.is_some(),
+            };
+            let found_bins = find_path_executables(maint_core::config::catalog::TOOLCHAIN_PROBES);
+            let mut toolchains: Vec<String> = maint_core::config::catalog::TOOLCHAIN_PROBES
+                .iter()
+                .filter(|&&tool| found_bins.get(tool).is_some_and(|paths| !paths.is_empty()))
+                .map(|&tool| tool.to_owned())
+                .collect();
+            toolchains.sort();
+            (gpu, toolchains, probe_tool_cache_paths())
+        });
+
+        let h_proc = s.spawn(|| {
+            let procs = snapshot_processes_soa();
+            let (tcp_rows, _) = query_tcp_table();
+            (procs, tcp_rows)
+        });
+
+        let defender = query_defender_telemetry();
+        let os_ready = query_os_readiness_telemetry();
+        let power = query_active_power_scheme_name();
+        let mut stores: Vec<DiscoveredAgentStore> = cat_doc_ref
+            .adapters
+            .iter()
+            .filter_map(|ad| {
+                let first_raw = ad.store_paths.first()?;
+                let expanded = expand_home_rel_probe(first_raw, home_dir_ref);
+                let present = ad
+                    .store_paths
+                    .iter()
+                    .any(|raw| expand_home_rel_probe(raw, home_dir_ref).is_dir());
+                Some(DiscoveredAgentStore {
+                    id: ad.id.clone(),
+                    present,
+                    path: expanded.display().to_string(),
+                })
+            })
+            .collect();
+        if let Some(pol) = pol_ref {
+            for ad in &pol.agent_adapters {
+                if !ad.enabled || ad.id.trim().is_empty() {
+                    continue;
+                }
+                if stores
+                    .iter()
+                    .any(|s| s.id.eq_ignore_ascii_case(ad.id.trim()))
+                {
+                    continue;
+                }
+                if let Some(first_raw) = ad.store_paths.first() {
+                    let expanded = PathBuf::from(maint_core::config::expand_env_vars(first_raw));
+                    let present = ad.store_paths.iter().any(|raw| {
+                        PathBuf::from(maint_core::config::expand_env_vars(raw)).is_dir()
+                    });
+                    stores.push(DiscoveredAgentStore {
+                        id: ad.id.trim().to_owned(),
+                        present,
+                        path: expanded.display().to_string(),
+                    });
+                }
             }
-        })
-        .collect();
+        }
+        let _ = main_dir_ref;
 
-    let nv = query_nvidia_nvml();
-    let adapters = query_video_adapters_fast();
-    let gpu = GpuCapability {
-        present: nv.is_some() || !adapters.is_empty(),
-        adapter_names: adapters.into_iter().map(|a| a.name).collect(),
-        nvml_available: nv.is_some(),
-    };
-
-    let procs_soa = snapshot_processes_soa();
+        let vol_res = h_vol.join().unwrap_or_default();
+        let gpu_res = h_gpu
+            .join()
+            .unwrap_or_else(|_| (GpuCapability::default(), Vec::new(), Default::default()));
+        let proc_res = h_proc.join().unwrap_or_default();
+        (
+            vol_res,
+            gpu_res,
+            proc_res,
+            (defender, os_ready, power, stores),
+        )
+    });
     let net_cfg_opt = maint_core::global_config_plane_pool()
         .snapshot_for(&res.main_dir)
         .ok()
@@ -213,7 +307,7 @@ pub fn probe_capabilities(
         proxy_detected,
     };
 
-    let (tcp_rows, _) = query_tcp_table();
+    let (tcp_rows, _) = (tcp_rows, ());
     let discovered_listeners = collect_observed_listeners_pairs(
         procs_soa
             .pids
@@ -289,67 +383,10 @@ pub fn probe_capabilities(
         discovered_listeners,
     };
 
-    let home_dir = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
-    let cat_doc = maint_core::cached_agent_catalog(&res.main_dir)
-        .map(|arc| (*arc).clone())
-        .unwrap_or_else(|_| default_agent_catalog_doc().clone());
-    let mut agent_stores: Vec<DiscoveredAgentStore> = cat_doc
-        .adapters
-        .iter()
-        .filter_map(|ad| {
-            let first_raw = ad.store_paths.first()?;
-            let expanded = expand_home_rel_probe(first_raw, &home_dir);
-            let present = ad
-                .store_paths
-                .iter()
-                .any(|raw| expand_home_rel_probe(raw, &home_dir).is_dir());
-            Some(DiscoveredAgentStore {
-                id: ad.id.clone(),
-                present,
-                path: expanded.display().to_string(),
-            })
-        })
-        .collect();
-    if let Some(pol) = policy.as_ref() {
-        for ad in &pol.agent_adapters {
-            if !ad.enabled || ad.id.trim().is_empty() {
-                continue;
-            }
-            if agent_stores
-                .iter()
-                .any(|s| s.id.eq_ignore_ascii_case(ad.id.trim()))
-            {
-                continue;
-            }
-            if let Some(first_raw) = ad.store_paths.first() {
-                let expanded = PathBuf::from(maint_core::config::expand_env_vars(first_raw));
-                let present = ad
-                    .store_paths
-                    .iter()
-                    .any(|raw| PathBuf::from(maint_core::config::expand_env_vars(raw)).is_dir());
-                agent_stores.push(DiscoveredAgentStore {
-                    id: ad.id.trim().to_owned(),
-                    present,
-                    path: expanded.display().to_string(),
-                });
-            }
-        }
-    }
-
     let memory_bridge_available = policy
         .as_ref()
         .is_some_and(|p| p.resolved_memory_bridge_script(&res.main_dir).is_some());
 
-    let found_bins = find_path_executables(maint_core::config::catalog::TOOLCHAIN_PROBES);
-    let mut toolchains: Vec<String> = maint_core::config::catalog::TOOLCHAIN_PROBES
-        .iter()
-        .filter(|&&tool| found_bins.get(tool).is_some_and(|paths| !paths.is_empty()))
-        .map(|&tool| tool.to_owned())
-        .collect();
-    toolchains.sort();
-
-    let defender = query_defender_telemetry();
-    let os_ready = query_os_readiness_telemetry();
     let mem_comp_running = procs_soa
         .names_lower
         .iter()
@@ -374,7 +411,7 @@ pub fn probe_capabilities(
         long_paths_enabled: os_ready.long_paths_enabled,
         developer_mode_enabled: os_ready.developer_mode_enabled,
         pending_reboot: os_ready.pending_reboot,
-        active_power_scheme: query_active_power_scheme_name(),
+        active_power_scheme,
     };
 
     build_capability_registry(ProbeSnapshot {
@@ -383,14 +420,14 @@ pub fn probe_capabilities(
         out_dir,
         system_drive: sys_drv,
         volumes,
-        wsl_distros: discover_wsl_distros(),
+        wsl_distros,
         gpu,
         proxy_stack,
         agent_stores,
         memory_bridge_available,
         toolchains,
         windows_optimization,
-        tool_cache_paths: probe_tool_cache_paths(),
+        tool_cache_paths,
         network_disclosure,
     })
 }
@@ -993,7 +1030,7 @@ pub fn apply_discovered_extensions_to_local_overlay(
     if changed {
         write_atomic_utf8(
             &local_p,
-            &format!("{}\n", serde_json::to_string_pretty(&overlay)?),
+            &format!("{}\n", maint_core::to_pretty_json(&overlay)?),
         )?;
     }
     Ok(changed)

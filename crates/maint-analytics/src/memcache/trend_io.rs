@@ -345,28 +345,15 @@ fn build_trend_pt_from_raw(raw: RawTrendLine<'_>, cfg: &McThresholds) -> Option<
         cfg,
     );
 
-    let (ts, day, hour_key, hour_label) = if exact_iso_z {
-        let s = ts_raw.as_ref();
-        (
-            ts_raw.clone().into_owned(),
-            s[..10].to_owned(),
-            s[..13].to_owned(),
-            format!("{}h", &s[11..13]),
-        )
+    let ts = if exact_iso_z {
+        ts_raw.into_owned()
     } else {
-        let formatted = dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        let d = formatted[..10].to_owned();
-        let hk = formatted[..13].to_owned();
-        let hl = format!("{}h", &formatted[11..13]);
-        (formatted, d, hk, hl)
+        dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
     };
 
     Some(TrendPt {
         ts,
         dt,
-        day,
-        hour_key,
-        hour_label,
         used_gb: row_used,
         commit_pct: row_commit,
         standby_gb: row_sb,
@@ -546,9 +533,6 @@ pub(super) fn parse_trend_row(tr: &Value, cfg: &McThresholds) -> Option<TrendPt>
     Some(TrendPt {
         ts: dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         dt,
-        day: dt.format("%Y-%m-%d").to_string(),
-        hour_key: dt.format("%Y-%m-%dT%H").to_string(),
-        hour_label: format!("{}h", dt.format("%H")),
         used_gb: row_used,
         commit_pct: row_commit,
         standby_gb: row_sb,
@@ -581,11 +565,4 @@ pub(super) fn avg_opt(vals: &[f64], digits: i32) -> Option<f64> {
             digits,
         ))
     }
-}
-
-pub(super) fn min_opt(vals: &[f64], digits: i32) -> Option<f64> {
-    vals.iter()
-        .copied()
-        .reduce(f64::min)
-        .map(|v| round_n(v, digits))
 }

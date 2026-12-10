@@ -566,17 +566,17 @@ pub fn write_third_party_component_log_file_only(
     level: &str,
     msg: &str,
 ) {
-    maint_core::append_third_party_component_log_with_mirror(
+    maint_core::append_third_party_component_log(maint_core::ThirdPartyComponentLog {
         main_dir,
         out_dir,
         stem,
         component,
         level,
         msg,
-        &Win32LockPort,
-        is_current_process_admin(),
-        false,
-    );
+        lock: &Win32LockPort,
+        elevated: is_current_process_admin(),
+        mirror_central: false,
+    });
 }
 
 /// Append a causal-enriched structured JSONL + aligned text event and opt-in Win32 Event Log mirror.

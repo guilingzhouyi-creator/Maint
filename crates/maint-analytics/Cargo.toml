@@ -18,14 +18,14 @@ workspace = true
 
 [features]
 default = ["sqlite-sessions", "telemetry-digest", "dedup"]
-sqlite-sessions = ["maint-core/sqlite", "maint-sessions/sqlite-sessions", "dep:rusqlite"]
+sqlite-sessions = ["maint-core/sqlite", "dep:maint-sessions", "maint-sessions/sqlite-sessions", "dep:rusqlite"]
 telemetry-digest = []
 dedup = ["dep:blake3"]
 
 [dependencies]
 maint-core.workspace = true
 maint-win32.workspace = true
-maint-sessions.workspace = true
+maint-sessions = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
 chrono.workspace = true
 memchr.workspace = true
