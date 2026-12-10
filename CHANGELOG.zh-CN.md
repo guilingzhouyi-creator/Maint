@@ -6,11 +6,15 @@
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-10
+
 ### 新增能力（Added）
 - **自适应多层级磁盘热点下钻与 `$MFT` 任意深度叶名检索（`maint-win32`、`maint-analytics`、`maint-core`）**：
   - 在 `filesystem_ntfs/nt_walk.rs` 新增单遍并发内核聚合引擎 `probe_dir_hotspot_tree` 与 `select_adaptive_hotspot_nodes`（关闭 `NEEDS_PARENT_DIR` 零 `PathBuf` 解码、64 分片硬链接 `FileId` 去重、全深度向上汇总，深层体积零遗漏）。
   - 新增 `discover_dev_hotspots`（`autogc/scanners.rs`），重构 `scan_blind_spot_dirs`（`audit_findings.rs`）打破此前整目录跳过 `Microsoft` / `Google` / `Programs` 等大厂商容器的盲区，精准下钻定位 2~8 层真实膨胀缓存子目录；升级 `find_safe_program_cache_subdir`（`probe_engine.rs`）支持多层级热点回退探测，并扩展 `scan_dormant_tools` 穿透大厂商与工具容器。
   - 在 `AutoGcCfg` 与 `GitGcCfg` 新增可配置探测深度控制项（`project_discovery_max_depth = 12`、`git_gc.max_discovery_depth = 12`、`git_gc.scan_nested_repos = true`、`cold_asset_max_depth = 16`、`hotspot_drilldown_depth = 8`），并在 `MftArenaIndex`（`usn_journal.rs`）新增 $O(N)$ 任意深度叶名索引方法 `find_paths_by_leaf_names`。
+
+- **win32,analytics,core,docs**: add adaptive multi-level hotspot probes, deep recursion hardening, and v1.3.0 docs (`adf6ced`)
 
 ### 架构调整与问题修复（Changed & Fixed）
 - **极深递归安全、Cargo 桶任意深度探测与 `>260` 字符超长路径加固（`maint-core`、`maint-win32`、`maint-analytics`）**：
@@ -19,6 +23,27 @@
   - 抽取统一 `discover_cargo_build_buckets`（支持 `1..=6` 层与交叉编译 `<target-triple>` 目录）取代 3 处重复 2 层硬编码；将 `match_root_from_dep_files` 扩展至全自定义 Cargo Profile、Kondo 工作区标记前缀扫描放宽至 `32 KiB`；将 `B5` 失效 `.venv` 探针（`collect_dev_stale_venvs`）升级为多层核内遍历，同步放宽 `A6`（4 层）、`clean_a8_updaters`、`clean_a12_dumps_and_agy`（3 层日志）、`.git` 内部遍历（12 层）与 `audit/docs`（4 层）。
 - **规则引擎并行核快路径（`maint-analytics`）**：
   - 在 `HostRuleEvaluator` 中为 `AgedLogsAndBackups` 与 `GlobFiles` 接入直连 `walk_kernel_tree_with` 的并发筛选路径（免除每文件 WOF IOCTL 放大与中间 `DirEntryMeta` 堆分配），并将多目标目录体积汇总改为 Rayon 并行统计、将冷资产 `is_file_locked` 校验后置过滤。
+- **autogc**: prevent cross-volume USN cache blindspot and TTL doubling on ReFS dev drives (`6d29ea7`)
+- **compat,ci**: harden compat AST/isolation gates, PE/prod checks, and release workflows (`5db023e`)
+- **ci**: drop --no-dev-deps from locked cargo-hack check and gate read_live_telemetry_binding (`5834416`)
+- **ci**: resolve remaining typos word-split hits and fix overlaid typo (`91ec92e`)
+- **ci**: exempt code identifiers in typos and add maint-sessions microbenchmarks (`79d594a`)
+- **ci**: scope file URI literal check away from Rust unit tests (`bf0861d`)
+
+### 性能优化（Performance）
+- **bench,docs**: upgrade 5-tier gradient SLA engine, 49-metric coverage, and anti-relaxation lock (`835cc59`)
+- **win32,core,sessions,analytics,daemons**: optimize kernel probes, event loops, IO, and SQLite (`9c39871`)
+
+### 架构与变更（Changed）
+- **core,win32,sessions,analytics,cli,daemons**: remove dead wrappers, deduplicate helpers, and isolate test/dev-ops code (`b016a38`)
+
+### 工程与流水线（CI & Build）
+- **gates,lint**: enforce 9 new clippy lints, baseline lock, and full preflight/pre-push parity (`f94b16e`)
+- **gates**: fix actionlint installer, fuzz target, release SBOM, and compat AST depth (`5fb7c64`)
+- **gates**: enforce Clippy perf/safety lints, MSRV 1.89, cargo-hack, machete, typos, and actionlint (`4bb2421`)
+  - Enable workspace redundant_clone, mem_forget, manual_let_else, await_holding_lock, zero_sized_map_values, large_types_passed_by_value, match_same_arms, inefficient_to_string, rc_mutex, and unused_import_braces = deny and fix all existing sites
+  - Enforce [lints] workspace = true, package workspace inheritance, and zero default testing/dev-ops feature leaks in compat scanners
+  - Add typos.toml, nextest CI JUnit/leak profile, cargo-machete in preflight/hooks/justfile, and CI jobs for typos, actionlint, MSRV 1.89 check, and cargo-hack feature powerset
 
 ## [1.2.0] - 2026-12-09
 

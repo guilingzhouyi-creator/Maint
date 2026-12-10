@@ -7,11 +7,27 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-10
+
 ### Added
 - **Adaptive Multi-Level Hotspot Drill-Down & `$MFT` Arbitrary-Depth Leaf Probe (`maint-win32`, `maint-analytics`, `maint-core`)**:
   - Added `probe_dir_hotspot_tree` and `select_adaptive_hotspot_nodes` (`filesystem_ntfs/nt_walk.rs`) using a single-pass `NEEDS_PARENT_DIR = false` kernel walk with 64-shard `FileId` dedup and bottom-up prefix roll-up so files deeper than `max_hotspot_depth` roll up cleanly with zero lost bytes.
   - Added `discover_dev_hotspots` (`autogc/scanners.rs`), upgraded `scan_blind_spot_dirs` (`audit_findings.rs`) to drill through large `LocalAppData`/`Roaming` vendor containers (`Microsoft`, `Google`, `Programs`, etc.) instead of hiding nested bloat, upgraded `find_safe_program_cache_subdir` (`probe_engine.rs`) with multi-level hotspot fallback, and expanded `scan_dormant_tools` into vendor/tool containers.
   - Added configurable probe depth fields to `AutoGcCfg` & `GitGcCfg` (`project_discovery_max_depth = 12`, `git_gc.max_discovery_depth = 12`, `git_gc.scan_nested_repos = true`, `cold_asset_max_depth = 16`, `hotspot_drilldown_depth = 8`), and added `MftArenaIndex::find_paths_by_leaf_names` (`usn_journal.rs`) for O(N) deep MFT leaf discovery.
+
+- **win32,analytics,core,docs**: add adaptive multi-level hotspot probes, deep recursion hardening, and v1.3.0 docs (`adf6ced`)
+
+### Fixed
+- **autogc**: prevent cross-volume USN cache blindspot and TTL doubling on ReFS dev drives (`6d29ea7`)
+- **compat,ci**: harden compat AST/isolation gates, PE/prod checks, and release workflows (`5db023e`)
+- **ci**: drop --no-dev-deps from locked cargo-hack check and gate read_live_telemetry_binding (`5834416`)
+- **ci**: resolve remaining typos word-split hits and fix overlaid typo (`91ec92e`)
+- **ci**: exempt code identifiers in typos and add maint-sessions microbenchmarks (`79d594a`)
+- **ci**: scope file URI literal check away from Rust unit tests (`bf0861d`)
+
+### Performance
+- **bench,docs**: upgrade 5-tier gradient SLA engine, 49-metric coverage, and anti-relaxation lock (`835cc59`)
+- **win32,core,sessions,analytics,daemons**: optimize kernel probes, event loops, IO, and SQLite (`9c39871`)
 
 ### Changed & Fixed
 - **Deep Recursive Probes, Cargo Bucket Discovery & Long-Path (`>260` char) Safety (`maint-core`, `maint-win32`, `maint-analytics`)**:
@@ -20,6 +36,15 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Replaced 3 duplicated hardcoded 2-level `<dev_root>\cargo-build` scanners with shared multi-depth `discover_cargo_build_buckets` (`1..=6` levels + target-triple layouts), expanded `match_root_from_dep_files` across all Cargo profiles (`collect_cargo_profile_dirs`), raised Kondo `dir_has_leaf_project_marker` prefix scan to `32 KiB`, upgraded `B5` stale `.venv` detection (`collect_dev_stale_venvs`) to multi-level kernel walk, and widened `A6`, `clean_a8_updaters`, `clean_a12_dumps_and_agy`, `.git` internal depth (`12`), and `audit/docs` (`max_depth = 4`).
 - **Kernel-Native Parallel Rule Matching (`maint-analytics`)**:
   - Added direct `walk_kernel_tree_with` fast paths in `HostRuleEvaluator` for `AgedLogsAndBackups` and `GlobFiles` (avoiding per-dir `DirEntryMeta` allocations and unnecessary per-file WOF IOCTLs), parallelized multi-victim directory sizing via Rayon, and moved `collect_cold_wof_and_sparse` `is_file_locked` filtering post-walk.
+- **core,win32,sessions,analytics,cli,daemons**: remove dead wrappers, deduplicate helpers, and isolate test/dev-ops code (`b016a38`)
+
+### CI & Build
+- **gates,lint**: enforce 9 new clippy lints, baseline lock, and full preflight/pre-push parity (`f94b16e`)
+- **gates**: fix actionlint installer, fuzz target, release SBOM, and compat AST depth (`5fb7c64`)
+- **gates**: enforce Clippy perf/safety lints, MSRV 1.89, cargo-hack, machete, typos, and actionlint (`4bb2421`)
+  - Enable workspace redundant_clone, mem_forget, manual_let_else, await_holding_lock, zero_sized_map_values, large_types_passed_by_value, match_same_arms, inefficient_to_string, rc_mutex, and unused_import_braces = deny and fix all existing sites
+  - Enforce [lints] workspace = true, package workspace inheritance, and zero default testing/dev-ops feature leaks in compat scanners
+  - Add typos.toml, nextest CI JUnit/leak profile, cargo-machete in preflight/hooks/justfile, and CI jobs for typos, actionlint, MSRV 1.89 check, and cargo-hack feature powerset
 
 ## [1.2.0] - 2026-12-09
 
