@@ -388,7 +388,7 @@ fn collect_cold_wof_and_sparse(
         min_sparse_bytes: u64,
         auto_sparse: bool,
         root_is_refs: bool,
-        root_comps: usize,
+        max_cold_depth: usize,
         out: std::sync::Mutex<ColdAssetLocal>,
     }
     impl maint_win32::DirVisitSink for ColdAssetSink<'_> {
@@ -399,13 +399,14 @@ fn collect_cold_wof_and_sparse(
             _local: &mut Self::Local,
             entry: &maint_win32::KernelEntryRef<'_>,
         ) -> bool {
-            if (entry.attributes & maint_win32::constants::FILE_ATTR_REPARSE_POINT_U32) != 0 {
+            if entry.depth >= self.max_cold_depth
+                || (entry.attributes & maint_win32::constants::FILE_ATTR_REPARSE_POINT_U32) != 0
+            {
                 return false;
             }
             let cname = maint_win32::simd_utf16::utf16_decode_compact(entry.name_u16);
             let p = entry.parent_dir.join(cname.as_str());
-            let depth = p.components().count().saturating_sub(self.root_comps);
-            depth <= 6 && !self.protected_trie.contains_or_is_descendant(&p)
+            !self.protected_trie.contains_or_is_descendant(&p)
         }
 
         fn on_file(&self, local: &mut Self::Local, entry: &maint_win32::KernelEntryRef<'_>) {
@@ -450,10 +451,10 @@ fn collect_cold_wof_and_sparse(
             if self.protected_trie.contains_or_is_descendant(&p) {
                 return;
             }
-            if sparse_ext && !maint_win32::filesystem_ntfs::is_file_locked(&p) {
+            if sparse_ext {
                 local.sparse_files.push((p.clone(), len));
             }
-            if wof_candidate && !maint_win32::filesystem_ntfs::is_file_locked(&p) {
+            if wof_candidate {
                 local.total_cold_bytes = local.total_cold_bytes.saturating_add(len);
                 local.cold_wof_files.push(p.display().to_string());
             }
@@ -473,6 +474,13 @@ fn collect_cold_wof_and_sparse(
     let protected_trie = policy.compiled_protected_trie();
     let min_cold_age_days = eff_autogc.resolved_wof_cold_min_age_days();
     let min_sparse_bytes = eff_autogc.resolved_sparse_punch_min_bytes();
+    let max_cold_depth = eff_autogc.resolved_cold_asset_max_depth();
+    let cold_hw = crate::compute_guard::evaluate_hardware_guard_with_mode(
+        &policy.hardware_guard,
+        false,
+        false,
+        crate::compute_guard::HardwareGuardMode::ReadOnlyFast,
+    );
     let cutoff_ft = if min_cold_age_days <= 0.0 {
         u64::MAX
     } else {
@@ -497,7 +505,7 @@ fn collect_cold_wof_and_sparse(
             min_sparse_bytes,
             auto_sparse: eff_autogc.auto_sparse_punch_cold,
             root_is_refs: maint_win32::filesystem_ntfs::is_refs_volume_path(&root_p),
-            root_comps: root_p.components().count(),
+            max_cold_depth,
             out: std::sync::Mutex::new(ColdAssetLocal::default()),
         };
         maint_win32::walk_kernel_tree_with(
@@ -509,11 +517,17 @@ fn collect_cold_wof_and_sparse(
                 max_tracked_file_ids: 100_000,
                 max_depth: None,
             },
-            0,
-            true,
+            cold_hw.effective_threads,
+            cold_hw.background_io_priority,
             &sink,
         );
-        let collected = sink.out.into_inner().unwrap_or_default();
+        let mut collected = sink.out.into_inner().unwrap_or_default();
+        collected
+            .cold_wof_files
+            .retain(|ps| !maint_win32::filesystem_ntfs::is_file_locked(Path::new(ps)));
+        collected
+            .sparse_files
+            .retain(|(sp, _)| !maint_win32::filesystem_ntfs::is_file_locked(sp));
         if !collected.cold_wof_files.is_empty() {
             let id = state.alloc_id();
             let count = collected.cold_wof_files.len();

@@ -425,7 +425,7 @@ pub fn probe_git_dir_kernel(repo_root: &Path, git_dir: &Path, now_ft: u64) -> Gi
             probe_wof_physical: false,
             dedup_hardlinks: true,
             max_tracked_file_ids: 250_000,
-            max_depth: Some(4),
+            max_depth: Some(12),
         },
         1,
         true,

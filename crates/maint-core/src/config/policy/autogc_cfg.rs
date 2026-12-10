@@ -28,6 +28,10 @@ pub struct GitGcCfg {
     pub min_report_mb: u64,
     /// Directory names recognized as Git metadata roots (default `[".git"]`; never auto-touches `.taxis` unless explicitly opted in).
     pub include_vcs_dirs: Vec<String>,
+    /// Maximum directory traversal depth from each `code_root`/`extra_repo_root` when discovering Git repositories (default `12`).
+    pub max_discovery_depth: usize,
+    /// When `true` (default), continue scanning non-artifact subdirectories inside a discovered `.git` repo for nested sub-repositories/submodules.
+    pub scan_nested_repos: bool,
 }
 
 impl Default for GitGcCfg {
@@ -45,11 +49,17 @@ impl Default for GitGcCfg {
             tmp_min_age_hours: DEFAULT_GIT_TMP_MIN_AGE_HOURS,
             min_report_mb: DEFAULT_GIT_MIN_REPORT_MB,
             include_vcs_dirs: vec![".git".to_owned()],
+            max_discovery_depth: DEFAULT_GIT_DISCOVERY_MAX_DEPTH,
+            scan_nested_repos: true,
         }
     }
 }
 
 impl GitGcCfg {
+    #[must_use]
+    pub fn resolved_max_discovery_depth(&self) -> usize {
+        or_pos_usize(self.max_discovery_depth, DEFAULT_GIT_DISCOVERY_MAX_DEPTH).min(64)
+    }
     #[must_use]
     pub fn resolved_loose_object_threshold(&self) -> u64 {
         or_pos_u64(
@@ -233,6 +243,12 @@ pub struct AutoGcCfg {
     pub report_protected_dev_artifacts: bool,
     /// Opt-in Win32 kernel Git repository bloat probe and safe incremental maintenance settings.
     pub git_gc: GitGcCfg,
+    /// Maximum directory traversal depth from each `code_root` for project/artifact discovery (default `12`).
+    pub project_discovery_max_depth: usize,
+    /// Maximum directory traversal depth for `wof_cold_compress_roots` & sparse probing (default `16`).
+    pub cold_asset_max_depth: usize,
+    /// Maximum multi-level hotspot drill-down depth for blindspot & Dev Drive breakdowns (default `8`).
+    pub hotspot_drilldown_depth: usize,
 }
 
 impl Default for AutoGcCfg {
@@ -296,6 +312,9 @@ impl Default for AutoGcCfg {
             dormant_include_nested_artifacts: false,
             report_protected_dev_artifacts: false,
             git_gc: GitGcCfg::default(),
+            project_discovery_max_depth: DEFAULT_PROJECT_DISCOVERY_MAX_DEPTH,
+            cold_asset_max_depth: DEFAULT_COLD_ASSET_MAX_DEPTH,
+            hotspot_drilldown_depth: DEFAULT_HOTSPOT_DRILLDOWN_DEPTH,
         }
     }
 }
@@ -680,5 +699,28 @@ impl AutoGcCfg {
             self.sqlite_vacuum_min_wal_mb,
             DEFAULT_SQLITE_VACUUM_MIN_WAL_MB,
         ) * 1_048_576
+    }
+
+    #[must_use]
+    pub fn resolved_project_discovery_max_depth(&self) -> usize {
+        or_pos_usize(
+            self.project_discovery_max_depth,
+            DEFAULT_PROJECT_DISCOVERY_MAX_DEPTH,
+        )
+        .min(64)
+    }
+
+    #[must_use]
+    pub fn resolved_cold_asset_max_depth(&self) -> usize {
+        or_pos_usize(self.cold_asset_max_depth, DEFAULT_COLD_ASSET_MAX_DEPTH).min(64)
+    }
+
+    #[must_use]
+    pub fn resolved_hotspot_drilldown_depth(&self) -> usize {
+        or_pos_usize(
+            self.hotspot_drilldown_depth,
+            DEFAULT_HOTSPOT_DRILLDOWN_DEPTH,
+        )
+        .min(32)
     }
 }

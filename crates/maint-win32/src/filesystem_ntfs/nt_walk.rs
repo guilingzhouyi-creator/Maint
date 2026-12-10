@@ -436,37 +436,6 @@ fn root_has_extended_prefix(root: &Path) -> bool {
     root.to_string_lossy().starts_with(NT_EXTENDED_PREFIX)
 }
 
-fn wide_to_display_path(dir_wide_nul: &[u16], keep_ext_prefix: bool) -> PathBuf {
-    let len = dir_wide_nul
-        .iter()
-        .position(|&c| c == 0)
-        .unwrap_or(dir_wide_nul.len());
-    let slice = &dir_wide_nul[..len];
-    if !keep_ext_prefix {
-        const UNC_PFX: [u16; 8] = [
-            b'\\' as u16,
-            b'\\' as u16,
-            b'?' as u16,
-            b'\\' as u16,
-            b'U' as u16,
-            b'N' as u16,
-            b'C' as u16,
-            b'\\' as u16,
-        ];
-        const EXT_PFX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
-        if slice.starts_with(&UNC_PFX) {
-            let mut s = String::with_capacity(slice.len().saturating_sub(4));
-            s.push_str(r"\\");
-            s.push_str(&crate::simd_utf16::utf16_decode_orig_lossy(&slice[8..]));
-            return PathBuf::from(s);
-        }
-        if slice.starts_with(&EXT_PFX) {
-            return PathBuf::from(crate::simd_utf16::utf16_decode_orig_lossy(&slice[4..]));
-        }
-    }
-    PathBuf::from(crate::simd_utf16::utf16_decode_orig_lossy(slice))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn fallback_findfirst_into_sink<S: DirVisitSink>(
     cur: &Path,
@@ -534,6 +503,7 @@ fn fallback_findfirst_into_sink<S: DirVisitSink>(
                 parent_dir: cur,
                 parent_wide: dir_wide,
                 name_u16: nm_slice,
+                depth,
                 is_dir,
                 attributes: fd.dwFileAttributes,
                 reparse_tag: fd.dwReserved0,
@@ -744,6 +714,7 @@ fn visit_dir_into_sink<S: DirVisitSink>(
             parent_dir: &cur,
             parent_wide: dir_wide,
             name_u16: parsed.name_u16,
+            depth,
             is_dir,
             attributes: parsed.attributes,
             reparse_tag: parsed.reparse_tag,
@@ -812,7 +783,7 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
     use crossbeam_deque::{Injector, Steal, Worker};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    let Ok(meta) = std::fs::symlink_metadata(root) else {
+    let Ok(meta) = symlink_metadata_long_safe(root) else {
         return;
     };
     if is_root_reparse_blocked(root, &meta) {
@@ -838,6 +809,7 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
             parent_dir: parent,
             parent_wide: &parent_wide,
             name_u16: &name_u16,
+            depth: 0,
             is_dir: false,
             attributes: meta.file_attributes(),
             reparse_tag: 0,
@@ -858,7 +830,11 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
 
     let keep_ext_prefix = root_has_extended_prefix(root);
     let active_parent_handles = std::sync::atomic::AtomicUsize::new(0);
-    let worker_cnt = workers.clamp(1, 8);
+    let worker_cnt = if workers == 0 {
+        crate::hw_guard::win32_scan_hints().0.clamp(1, 8)
+    } else {
+        workers.clamp(1, 8)
+    };
     if worker_cnt <= 1 {
         const SCAN_U64S: usize = KERNEL_DIR_INFO_SLAB_U64;
         let _bg = crate::hw_guard::BackgroundThreadPriorityGuard::enter(bg_priority);
@@ -1276,6 +1252,37 @@ impl maint_core::pal::FileSystemPort for Win32KernelFsPort {
     }
 }
 
+fn lexically_normalize_win_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut stack: Vec<std::ffi::OsString> = Vec::new();
+    let mut prefix: Option<std::ffi::OsString> = None;
+    let mut has_root = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => prefix = Some(p.as_os_str().to_os_string()),
+            Component::RootDir => has_root = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !stack.is_empty() {
+                    stack.pop();
+                }
+            }
+            Component::Normal(seg) => stack.push(seg.to_os_string()),
+        }
+    }
+    let mut out = PathBuf::new();
+    if let Some(p) = prefix {
+        out.push(p);
+    }
+    if has_root {
+        out.push(r"\");
+    }
+    for seg in stack {
+        out.push(seg);
+    }
+    out
+}
+
 /// Bounded read-only scan for dangling NTFS symlinks/junctions (`FILE_ATTRIBUTE_REPARSE_POINT`) whose target does not exist (`czkawka` parity).
 #[must_use]
 pub fn find_dangling_reparse_points(
@@ -1285,18 +1292,77 @@ pub fn find_dangling_reparse_points(
 ) -> Vec<PathBuf> {
     const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
     const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+    const HARD_MAX_DEPTH: usize = 512;
 
     let mut hits = Vec::new();
-    if !root.is_dir() || max_hits == 0 {
+    if max_hits == 0 || symlink_metadata_long_safe(root).is_err_and(|_| !root.is_dir()) {
         return hits;
     }
-    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
-    let mut pat_w: Vec<u16> = Vec::with_capacity(260);
-    while let Some((dir, depth)) = stack.pop() {
+    let eff_max_depth = max_depth.min(HARD_MAX_DEPTH);
+    let keep_ext_prefix = root_has_extended_prefix(root);
+    let mut stack: Vec<(Box<[u16]>, usize)> = vec![(to_extended_wide(root).into_boxed_slice(), 0)];
+    let mut raw_buf = maint_core::global_aligned_u64_pool().acquire();
+    if raw_buf.len() < KERNEL_DIR_INFO_SLAB_U64 {
+        raw_buf.resize(KERNEL_DIR_INFO_SLAB_U64, 0);
+    }
+    let mut child_wide = maint_core::global_u16_scratch_pool().acquire();
+    let mut pat_w = maint_core::global_u16_scratch_pool().acquire();
+
+    let check_reparse = |dir_disp: &Path, child_w: &[u16], out: &mut Vec<PathBuf>| {
+        if out.len() >= max_hits {
+            return;
+        }
+        let child_fs = wide_to_display_path(child_w, true);
+        if let Ok(target) = std::fs::read_link(&child_fs) {
+            let resolved = if target.is_absolute() {
+                target
+            } else {
+                let raw_joined = dir_disp.join(&target);
+                lexically_normalize_win_path(&raw_joined)
+            };
+            let exists = symlink_metadata_long_safe(&resolved).is_ok()
+                || extended_path_if_long(&resolved).exists();
+            if !exists {
+                out.push(wide_to_display_path(child_w, keep_ext_prefix));
+            }
+        }
+    };
+
+    while let Some((dir_wide, depth)) = stack.pop() {
         if hits.len() >= max_hits {
             break;
         }
-        to_win32_search_pattern_into(&dir, &mut pat_w);
+        let dir_disp = wide_to_display_path(&dir_wide, keep_ext_prefix);
+        let ok_nt = for_each_nt_dir_entry_with_scratch(
+            &dir_wide,
+            &mut raw_buf[..KERNEL_DIR_INFO_SLAB_U64],
+            |parsed| {
+                if hits.len() >= max_hits {
+                    return;
+                }
+                let is_reparse = (parsed.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+                let is_dir = (parsed.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                let want_reparse = is_reparse
+                    && matches!(
+                        parsed.reparse_tag,
+                        IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+                    );
+                let want_dir = is_dir && !is_reparse && depth < eff_max_depth;
+                if want_reparse || want_dir {
+                    append_child_extended_wide(&dir_wide, parsed.name_u16, &mut child_wide);
+                    if want_reparse {
+                        check_reparse(&dir_disp, &child_wide, &mut hits);
+                    } else {
+                        stack.push((child_wide.as_slice().into(), depth + 1));
+                    }
+                }
+            },
+        );
+        if ok_nt {
+            continue;
+        }
+
+        append_search_wildcard_from_wide(&dir_wide, &mut pat_w);
         let mut fd = WIN32_FIND_DATAW::default();
         // SAFETY: `pat_w` is NUL-terminated UTF-16 pattern, `fd` is zero-initialized `WIN32_FIND_DATAW`.
         let h = unsafe {
@@ -1320,7 +1386,7 @@ pub fn find_dangling_reparse_points(
                     fd.dwReserved0,
                     IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
                 );
-            let want_dir = is_dir && !is_reparse && depth < max_depth;
+            let want_dir = is_dir && !is_reparse && depth < eff_max_depth;
             if (want_reparse || want_dir)
                 && !((fd.cFileName[0] == b'.' as u16 && fd.cFileName[1] == 0)
                     || (fd.cFileName[0] == b'.' as u16
@@ -1332,24 +1398,14 @@ pub fn find_dangling_reparse_points(
                     .iter()
                     .position(|&c| c == 0)
                     .unwrap_or(MAX_PATH as usize);
-                let name = crate::simd_utf16::utf16_decode_compact(&fd.cFileName[..len]);
-                let child = dir.join(name.as_str());
+                append_child_extended_wide(&dir_wide, &fd.cFileName[..len], &mut child_wide);
                 if want_reparse {
-                    if let Ok(target) = std::fs::read_link(&child) {
-                        let resolved = if target.is_absolute() {
-                            target
-                        } else {
-                            dir.join(target)
-                        };
-                        if !resolved.exists() {
-                            hits.push(child);
-                            if hits.len() >= max_hits {
-                                break;
-                            }
-                        }
+                    check_reparse(&dir_disp, &child_wide, &mut hits);
+                    if hits.len() >= max_hits {
+                        break;
                     }
                 } else {
-                    stack.push((child, depth + 1));
+                    stack.push((child_wide.as_slice().into(), depth + 1));
                 }
             }
             // SAFETY: valid FindFirst handle and initialized `fd`.
@@ -1363,4 +1419,383 @@ pub fn find_dangling_reparse_points(
         }
     }
     hits
+}
+
+/// Multi-level directory hotspot node aggregated in a single kernel traversal pass.
+#[derive(Debug, Clone)]
+pub struct DirHotspotNode {
+    pub path: PathBuf,
+    pub rel_path: String,
+    pub depth: usize,
+    pub logical_bytes: u64,
+    pub physical_bytes: u64,
+    pub direct_file_count: u64,
+    pub subtree_file_count: u64,
+    pub max_write_ft: u64,
+    pub has_child_dirs: bool,
+}
+
+/// Options controlling single-pass multi-level hotspot aggregation [`probe_dir_hotspot_tree`].
+#[derive(Debug, Clone, Copy)]
+pub struct HotspotScanOpts {
+    pub max_hotspot_depth: usize,
+    pub compute_physical: bool,
+    pub probe_wof_physical: bool,
+    pub dedup_hardlinks: bool,
+    pub max_tracked_file_ids: usize,
+    pub workers: usize,
+    pub bg_priority: bool,
+}
+
+impl Default for HotspotScanOpts {
+    fn default() -> Self {
+        Self {
+            max_hotspot_depth: maint_core::config::policy::DEFAULT_HOTSPOT_DRILLDOWN_DEPTH,
+            compute_physical: true,
+            probe_wof_physical: false,
+            dedup_hardlinks: true,
+            max_tracked_file_ids: MAX_HARDLINK_TRACK_IDS,
+            workers: 0,
+            bg_priority: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct HotspotDirectAgg {
+    logical_bytes: u64,
+    physical_bytes: u64,
+    file_count: u64,
+    max_write_ft: u64,
+    has_child_dirs: bool,
+}
+
+fn rel_bucket_from_parent_wide(
+    parent_wide: &[u16],
+    root_prefix_len: usize,
+    max_depth: usize,
+) -> String {
+    let no_nul_len = parent_wide
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(parent_wide.len());
+    if no_nul_len <= root_prefix_len || max_depth == 0 {
+        return String::new();
+    }
+    let mut start = root_prefix_len;
+    while start < no_nul_len && parent_wide[start] == b'\\' as u16 {
+        start += 1;
+    }
+    if start >= no_nul_len {
+        return String::new();
+    }
+    let rel_u16 = &parent_wide[start..no_nul_len];
+    let mut seps = 0usize;
+    let mut cap_end = rel_u16.len();
+    for (idx, &ch) in rel_u16.iter().enumerate() {
+        if ch == b'\\' as u16 {
+            seps += 1;
+            if seps >= max_depth {
+                cap_end = idx;
+                break;
+            }
+        }
+    }
+    crate::simd_utf16::utf16_decode_orig_lossy(&rel_u16[..cap_end])
+}
+
+/// Probe `root` in a single parallel kernel traversal pass and roll up subtree statistics at every depth `0..=max_hotspot_depth`.
+/// Files deeper than `max_hotspot_depth` roll up into their ancestor bucket at `max_hotspot_depth` so zero bytes are lost.
+#[must_use]
+pub fn probe_dir_hotspot_tree(root: &Path, opts: HotspotScanOpts) -> Vec<DirHotspotNode> {
+    use maint_core::FastHashSet;
+    use std::sync::{Arc, Mutex};
+
+    if symlink_metadata_long_safe(root).is_err_and(|_| !root.is_dir()) {
+        return Vec::new();
+    }
+    let eff_max_depth = opts.max_hotspot_depth.clamp(1, 32);
+    let root_wide = to_extended_wide(root);
+    let mut root_prefix_len = root_wide
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(root_wide.len());
+    while root_prefix_len > 0
+        && root_wide[root_prefix_len - 1] == b'\\' as u16
+        && !(root_prefix_len == 7
+            && root_wide.starts_with(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]))
+    {
+        root_prefix_len -= 1;
+    }
+
+    const FID_SHARDS: usize = 64;
+    type FileIdShardSet = Arc<Vec<Mutex<FastHashSet<(u32, u128)>>>>;
+    let fid_shards: Option<FileIdShardSet> = opts.dedup_hardlinks.then(|| {
+        let cap_per_shard = (opts.max_tracked_file_ids / FID_SHARDS).clamp(256, 8192);
+        Arc::new(
+            (0..FID_SHARDS)
+                .map(|_| {
+                    Mutex::new(FastHashSet::with_capacity_and_hasher(
+                        cap_per_shard,
+                        Default::default(),
+                    ))
+                })
+                .collect(),
+        )
+    });
+    let per_shard_cap = (opts.max_tracked_file_ids / FID_SHARDS).max(64);
+
+    #[derive(Default)]
+    struct HotspotLocal {
+        buckets: maint_core::FastHashMap<String, HotspotDirectAgg>,
+        last_parent_wide: Vec<u16>,
+        last_rel_key: String,
+    }
+    struct HotspotSink<'a> {
+        root_prefix_len: usize,
+        max_hotspot_depth: usize,
+        fid_shards: Option<FileIdShardSet>,
+        per_shard_cap: usize,
+        out: Mutex<maint_core::FastHashMap<String, HotspotDirectAgg>>,
+        _marker: std::marker::PhantomData<&'a ()>,
+    }
+    impl HotspotSink<'_> {
+        #[inline]
+        fn resolve_bucket_key<'a>(
+            &self,
+            local: &'a mut HotspotLocal,
+            parent_wide: &[u16],
+        ) -> &'a str {
+            if local.last_parent_wide.as_slice() != parent_wide {
+                local.last_parent_wide.clear();
+                local.last_parent_wide.extend_from_slice(parent_wide);
+                local.last_rel_key = rel_bucket_from_parent_wide(
+                    parent_wide,
+                    self.root_prefix_len,
+                    self.max_hotspot_depth,
+                );
+            }
+            &local.last_rel_key
+        }
+    }
+    impl DirVisitSink for HotspotSink<'_> {
+        type Local = HotspotLocal;
+        const NEEDS_PARENT_DIR: bool = false;
+
+        fn should_enter_dir(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) -> bool {
+            if (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return false;
+            }
+            if entry.depth < self.max_hotspot_depth {
+                let key = self.resolve_bucket_key(local, entry.parent_wide).to_owned();
+                let agg = local.buckets.entry(key).or_default();
+                agg.has_child_dirs = true;
+            }
+            true
+        }
+
+        fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
+            if let Some(ref shards) = self.fid_shards {
+                if entry.file_id_128 != 0 {
+                    let shard_idx = (entry.file_id_128 as usize) & (FID_SHARDS - 1);
+                    if let Ok(mut guard) = shards[shard_idx].lock() {
+                        if guard.len() < self.per_shard_cap
+                            && !guard.insert((entry.volume_serial, entry.file_id_128))
+                        {
+                            return;
+                        }
+                    }
+                }
+            }
+            let key = self.resolve_bucket_key(local, entry.parent_wide).to_owned();
+            let agg = local.buckets.entry(key).or_default();
+            agg.logical_bytes = agg.logical_bytes.saturating_add(entry.logical_eof);
+            agg.physical_bytes = agg.physical_bytes.saturating_add(entry.physical_bytes);
+            agg.file_count = agg.file_count.saturating_add(1);
+            agg.max_write_ft = agg.max_write_ft.max(entry.last_write_ft);
+        }
+
+        fn merge(&self, locals: Vec<Self::Local>) {
+            if let Ok(mut g) = self.out.lock() {
+                for l in locals {
+                    for (k, v) in l.buckets {
+                        let dst = g.entry(k).or_default();
+                        dst.logical_bytes = dst.logical_bytes.saturating_add(v.logical_bytes);
+                        dst.physical_bytes = dst.physical_bytes.saturating_add(v.physical_bytes);
+                        dst.file_count = dst.file_count.saturating_add(v.file_count);
+                        dst.max_write_ft = dst.max_write_ft.max(v.max_write_ft);
+                        dst.has_child_dirs |= v.has_child_dirs;
+                    }
+                }
+            }
+        }
+    }
+
+    let sink = HotspotSink {
+        root_prefix_len,
+        max_hotspot_depth: eff_max_depth,
+        fid_shards,
+        per_shard_cap,
+        out: Mutex::new(maint_core::FastHashMap::default()),
+        _marker: std::marker::PhantomData,
+    };
+    walk_kernel_tree_with(
+        root,
+        KernelDirScanOpts {
+            compute_physical: opts.compute_physical,
+            probe_wof_physical: opts.probe_wof_physical,
+            dedup_hardlinks: false,
+            max_tracked_file_ids: 0,
+            max_depth: None,
+        },
+        opts.workers,
+        opts.bg_priority,
+        &sink,
+    );
+
+    let direct_map = sink.out.into_inner().unwrap_or_default();
+    if direct_map.is_empty() {
+        return Vec::new();
+    }
+
+    // Bottom-up roll-up across every ancestor prefix so every directory depth receives exact subtree sums.
+    let mut rolled: maint_core::FastHashMap<String, DirHotspotNode> =
+        maint_core::FastHashMap::with_capacity_and_hasher(direct_map.len() * 2, Default::default());
+    let ensure_node =
+        |map: &mut maint_core::FastHashMap<String, DirHotspotNode>, rel: &str, depth: usize| {
+            map.entry(rel.to_owned()).or_insert_with(|| DirHotspotNode {
+                path: if rel.is_empty() {
+                    root.to_path_buf()
+                } else {
+                    root.join(rel)
+                },
+                rel_path: rel.to_owned(),
+                depth,
+                logical_bytes: 0,
+                physical_bytes: 0,
+                direct_file_count: 0,
+                subtree_file_count: 0,
+                max_write_ft: 0,
+                has_child_dirs: false,
+            });
+        };
+
+    for (rel, agg) in direct_map {
+        let depth = if rel.is_empty() {
+            0
+        } else {
+            rel.bytes().filter(|&b| b == b'\\').count() + 1
+        };
+        ensure_node(&mut rolled, &rel, depth);
+        if let Some(n) = rolled.get_mut(&rel) {
+            n.logical_bytes = n.logical_bytes.saturating_add(agg.logical_bytes);
+            n.physical_bytes = n.physical_bytes.saturating_add(agg.physical_bytes);
+            n.direct_file_count = n.direct_file_count.saturating_add(agg.file_count);
+            n.subtree_file_count = n.subtree_file_count.saturating_add(agg.file_count);
+            n.max_write_ft = n.max_write_ft.max(agg.max_write_ft);
+            n.has_child_dirs |= agg.has_child_dirs;
+        }
+        let mut cur: &str = &rel;
+        while !cur.is_empty() {
+            let parent = cur.rsplit_once('\\').map_or("", |(p, _)| p);
+            let p_depth = if parent.is_empty() {
+                0
+            } else {
+                parent.bytes().filter(|&b| b == b'\\').count() + 1
+            };
+            ensure_node(&mut rolled, parent, p_depth);
+            if let Some(pn) = rolled.get_mut(parent) {
+                pn.logical_bytes = pn.logical_bytes.saturating_add(agg.logical_bytes);
+                pn.physical_bytes = pn.physical_bytes.saturating_add(agg.physical_bytes);
+                pn.subtree_file_count = pn.subtree_file_count.saturating_add(agg.file_count);
+                pn.max_write_ft = pn.max_write_ft.max(agg.max_write_ft);
+                pn.has_child_dirs = true;
+            }
+            cur = parent;
+        }
+    }
+
+    let mut nodes: Vec<DirHotspotNode> = rolled.into_values().collect();
+    nodes.sort_by(|a, b| {
+        a.depth
+            .cmp(&b.depth)
+            .then_with(|| b.physical_bytes.cmp(&a.physical_bytes))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    nodes
+}
+
+/// Adaptively drill down through [`DirHotspotNode`] containers into specific bloated multi-level subdirectories,
+/// retaining parent containers only when no qualifying child subtree dominates or passes `min_bytes`.
+#[must_use]
+pub fn select_adaptive_hotspot_nodes(
+    nodes: &[DirHotspotNode],
+    min_bytes: u64,
+    top_k: usize,
+    is_drill_container: impl Fn(&DirHotspotNode) -> bool,
+    is_atomic_leaf: impl Fn(&DirHotspotNode) -> bool,
+) -> Vec<DirHotspotNode> {
+    let Some(root_idx) = nodes.iter().position(|n| n.depth == 0) else {
+        return Vec::new();
+    };
+    let mut by_rel: maint_core::FastHashMap<&str, usize> =
+        maint_core::FastHashMap::with_capacity_and_hasher(nodes.len(), Default::default());
+    for (i, n) in nodes.iter().enumerate() {
+        by_rel.insert(n.rel_path.as_str(), i);
+    }
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+    for (i, n) in nodes.iter().enumerate() {
+        if n.depth == 0 {
+            continue;
+        }
+        let parent_rel = n.rel_path.rsplit_once('\\').map_or("", |(p, _)| p);
+        if let Some(&p_idx) = by_rel.get(parent_rel) {
+            children[p_idx].push(i);
+        }
+    }
+    for ch in &mut children {
+        ch.sort_by(|&ia, &ib| nodes[ib].physical_bytes.cmp(&nodes[ia].physical_bytes));
+    }
+
+    let mut selected = Vec::new();
+    let mut queue: Vec<usize> = vec![root_idx];
+    while let Some(idx) = queue.pop() {
+        let node = &nodes[idx];
+        if node.depth > 0 && node.physical_bytes < min_bytes {
+            continue;
+        }
+        if node.depth > 0 && is_atomic_leaf(node) {
+            selected.push(node.clone());
+            continue;
+        }
+        let qual_children: Vec<usize> = children[idx]
+            .iter()
+            .copied()
+            .filter(|&c_idx| nodes[c_idx].physical_bytes >= min_bytes)
+            .collect();
+        let child_sum: u64 = qual_children
+            .iter()
+            .map(|&c_idx| nodes[c_idx].physical_bytes)
+            .fold(0u64, u64::saturating_add);
+        let dominant_children = node.physical_bytes > 0
+            && child_sum.saturating_mul(100) >= node.physical_bytes.saturating_mul(55);
+        let should_drill = !qual_children.is_empty()
+            && (node.depth == 0 || is_drill_container(node) || dominant_children);
+        if should_drill {
+            for c_idx in qual_children.into_iter().rev() {
+                queue.push(c_idx);
+            }
+        } else if node.depth > 0 {
+            selected.push(node.clone());
+        }
+    }
+    selected.sort_by(|a, b| {
+        b.physical_bytes
+            .cmp(&a.physical_bytes)
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+    if top_k > 0 && selected.len() > top_k {
+        selected.truncate(top_k);
+    }
+    selected
 }

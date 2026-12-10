@@ -137,6 +137,65 @@ fn append_child_extended_wide(dir_wide: &[u16], child_u16: &[u16], out: &mut Vec
     out.push(0);
 }
 
+/// Convert NUL-terminated UTF-16 `\\?\` or `\\?\UNC\` slice back into display `PathBuf`.
+pub(crate) fn wide_to_display_path(dir_wide_nul: &[u16], keep_ext_prefix: bool) -> PathBuf {
+    let len = dir_wide_nul
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(dir_wide_nul.len());
+    let slice = &dir_wide_nul[..len];
+    if !keep_ext_prefix {
+        const UNC_PFX: [u16; 8] = [
+            b'\\' as u16,
+            b'\\' as u16,
+            b'?' as u16,
+            b'\\' as u16,
+            b'U' as u16,
+            b'N' as u16,
+            b'C' as u16,
+            b'\\' as u16,
+        ];
+        const EXT_PFX: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+        if slice.starts_with(&UNC_PFX) {
+            let mut s = String::with_capacity(slice.len().saturating_sub(4));
+            s.push_str(r"\\");
+            s.push_str(&crate::simd_utf16::utf16_decode_orig_lossy(&slice[8..]));
+            return PathBuf::from(s);
+        }
+        if slice.starts_with(&EXT_PFX) {
+            return PathBuf::from(crate::simd_utf16::utf16_decode_orig_lossy(&slice[4..]));
+        }
+    }
+    PathBuf::from(crate::simd_utf16::utf16_decode_orig_lossy(slice))
+}
+
+/// Prefix `path` with `\\?\` when it approaches or exceeds `MAX_PATH` so `std::fs` calls remain safe on deep trees.
+pub(crate) fn extended_path_if_long(path: &Path) -> std::borrow::Cow<'_, Path> {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(NT_EXTENDED_PREFIX) || raw.len() < 240 {
+        return std::borrow::Cow::Borrowed(path);
+    }
+    let mut wide = maint_core::global_u16_scratch_pool().acquire();
+    to_extended_wide_into(path, &mut wide);
+    std::borrow::Cow::Owned(wide_to_display_path(&wide, true))
+}
+
+/// Query `symlink_metadata` transparently supporting `>260`-character unprefixed Windows paths.
+#[inline]
+pub(crate) fn symlink_metadata_long_safe(path: &Path) -> std::io::Result<std::fs::Metadata> {
+    let eff = extended_path_if_long(path);
+    match std::fs::symlink_metadata(eff.as_ref()) {
+        Ok(m) => Ok(m),
+        Err(e) if matches!(eff, std::borrow::Cow::Borrowed(_)) => {
+            let mut wide = maint_core::global_u16_scratch_pool().acquire();
+            to_extended_wide_into(path, &mut wide);
+            let ext_p = wide_to_display_path(&wide, true);
+            std::fs::symlink_metadata(&ext_p).map_err(|_| e)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 #[inline]
 pub fn to_extended_wide_into(p: &Path, out: &mut Vec<u16>) {
     out.clear();
@@ -413,6 +472,7 @@ pub struct KernelEntryRef<'a> {
     pub parent_dir: &'a Path,
     pub parent_wide: &'a [u16],
     pub name_u16: &'a [u16],
+    pub depth: usize,
     pub is_dir: bool,
     pub attributes: u32,
     pub reparse_tag: u32,

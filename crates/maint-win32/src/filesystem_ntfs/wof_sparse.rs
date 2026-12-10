@@ -1152,13 +1152,15 @@ pub fn sample_dir_hardlink_sharing(root: &Path, max_samples: usize) -> CasLinkSa
         has_pnpm_store_layout: root.join(".pnpm").is_dir(),
         ..Default::default()
     };
+    const MAX_SAMPLE_DEPTH: usize = 256;
     let cap = max_samples.clamp(4, 128);
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
         if out.sampled_files >= cap {
             break;
         }
-        let Ok(rd) = std::fs::read_dir(&dir) else {
+        let dir_fs = extended_path_if_long(&dir);
+        let Ok(rd) = std::fs::read_dir(dir_fs.as_ref()) else {
             continue;
         };
         for ent in rd.flatten() {
@@ -1166,14 +1168,16 @@ pub fn sample_dir_hardlink_sharing(root: &Path, max_samples: usize) -> CasLinkSa
                 break;
             }
             let p = ent.path();
-            let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            let Ok(meta) = symlink_metadata_long_safe(&p) else {
                 continue;
             };
             if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                 continue;
             }
             if meta.is_dir() {
-                stack.push(p);
+                if depth < MAX_SAMPLE_DEPTH {
+                    stack.push((p, depth + 1));
+                }
                 continue;
             }
             if !meta.is_file() || meta.len() == 0 {

@@ -790,4 +790,71 @@ mod tests {
             .iter()
             .all(|c| c.action_kind == "None" && !c.safe_auto && c.reclaimable_bytes == 0));
     }
+
+    #[test]
+    fn deep_project_git_and_cargo_bucket_probes_handle_arbitrary_nesting() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let code_root = td.path().join("code");
+        let deep_repo = code_root
+            .join("org")
+            .join("team")
+            .join("domain")
+            .join("suite")
+            .join("group")
+            .join("sub")
+            .join("deep_rust_pkg");
+        let target_dir = deep_repo.join("target");
+        let git_dir = deep_repo.join(".git");
+        assert!(fs::create_dir_all(&target_dir).is_ok());
+        assert!(fs::create_dir_all(&git_dir).is_ok());
+        assert!(fs::write(
+            deep_repo.join("Cargo.toml"),
+            "[package]\nname = \"deep_rust_pkg\"\nversion = \"0.1.0\"\n"
+        )
+        .is_ok());
+
+        // Nested repo inside parent monorepo root (8 levels deep total > old depth caps 5/6).
+        let outer_git = code_root.join("org").join(".git");
+        assert!(fs::create_dir_all(&outer_git).is_ok());
+
+        let pol = maint_core::config::Policy {
+            code_roots: vec![code_root.display().to_string()],
+            ..Default::default()
+        };
+        let projects = super::scanners::discover_dev_projects_kondo(&pol, td.path());
+        assert!(
+            projects.iter().any(|p| p.pkg_name == "deep_rust_pkg"),
+            "deep project at depth 8 must be discovered (found={:?})",
+            projects.iter().map(|p| &p.pkg_name).collect::<Vec<_>>()
+        );
+
+        let repos = super::git_probe::discover_git_repositories(&pol);
+        assert!(repos.iter().any(|(r, _)| r == &code_root.join("org")));
+        assert!(
+            repos.iter().any(|(r, _)| r == &deep_repo),
+            "deep nested git repo at depth 8 must be discovered (repos={repos:?})"
+        );
+
+        // Multi-level cargo-build buckets (1-level, 2-level, 3-level).
+        let cb = td.path().join("cargo-build");
+        let b1 = cb.join("solo_bucket").join("debug").join(".fingerprint");
+        let b2 = cb
+            .join("grp")
+            .join("two_level")
+            .join("release")
+            .join("deps");
+        let b3 = cb
+            .join("grp")
+            .join("subgrp")
+            .join("three_level")
+            .join("ci")
+            .join("incremental");
+        for p in [&b1, &b2, &b3] {
+            assert!(fs::create_dir_all(p).is_ok());
+        }
+        let buckets = super::scanners::discover_cargo_build_buckets(&cb);
+        assert_eq!(buckets.len(), 3, "buckets={buckets:?}");
+    }
 }

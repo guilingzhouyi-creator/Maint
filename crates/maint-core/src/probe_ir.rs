@@ -9,7 +9,7 @@ use crate::rules::{
 };
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Single matched directory/file entry emitted by a probe pass.
@@ -60,15 +60,21 @@ pub trait RuleEvaluatorPort {
 }
 
 fn dir_logical_size_pal(fs: &dyn FileSystemPort, dir: &Path) -> u64 {
-    let Ok(entries) = fs.read_dir_entries(dir) else {
-        return 0;
-    };
+    const MAX_PAL_DEPTH: usize = 256;
     let mut tot = 0u64;
-    for ent in entries {
-        if ent.is_dir {
-            tot = tot.saturating_add(dir_logical_size_pal(fs, &dir.join(&ent.name)));
-        } else {
-            tot = tot.saturating_add(ent.size_bytes);
+    let mut stack: Vec<(PathBuf, usize)> = vec![(dir.to_path_buf(), 0)];
+    while let Some((cur, depth)) = stack.pop() {
+        let Ok(entries) = fs.read_dir_entries(&cur) else {
+            continue;
+        };
+        for ent in entries {
+            if ent.is_dir {
+                if depth < MAX_PAL_DEPTH {
+                    stack.push((cur.join(&ent.name), depth + 1));
+                }
+            } else {
+                tot = tot.saturating_add(ent.size_bytes);
+            }
         }
     }
     tot

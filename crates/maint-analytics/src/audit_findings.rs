@@ -12,7 +12,8 @@ use maint_core::rules::{
 use maint_core::{FastHashMap, FastHashSet, ProbeProjection};
 use maint_win32::filesystem_ntfs::{
     get_dir_stats_kernel, get_dir_stats_kernel_simple, get_dir_stats_parallel, is_file_locked,
-    list_top_level_entries_win32, KernelDirScanOpts,
+    list_top_level_entries_win32, probe_dir_hotspot_tree, select_adaptive_hotspot_nodes,
+    walk_kernel_tree_with, DirVisitSink, HotspotScanOpts, KernelDirScanOpts, KernelEntryRef,
 };
 use maint_win32::memory_pdh::ProcessTableSoA;
 use rayon::prelude::*;
@@ -322,6 +323,72 @@ fn is_orphan_app_candidate_with_ft(
         .is_some_and(|d| d.as_secs() >= 45 * SECS_PER_DAY_U64)
 }
 
+fn is_blindspot_container_segment(seg_low: &str) -> bool {
+    matches!(
+        seg_low,
+        "microsoft"
+            | "google"
+            | "programs"
+            | "bravesoftware"
+            | "mozilla"
+            | "jetbrains"
+            | "adobe"
+            | "tencent"
+            | "bilibili"
+            | "anthropic"
+            | "openai"
+            | "steam"
+            | "nvidia"
+            | "nvidia corporation"
+            | "intel"
+            | "amd"
+            | "user data"
+            | "application"
+            | "data"
+            | "roaming"
+            | "local"
+            | "cache"
+            | "caches"
+    )
+}
+
+fn is_blindspot_container_node(rel_path: &str, l1_low: &str) -> bool {
+    if is_blindspot_container_segment(l1_low) && !rel_path.contains('\\') {
+        return true;
+    }
+    rel_path
+        .rsplit('\\')
+        .next()
+        .is_some_and(|seg| is_blindspot_container_segment(&seg.to_ascii_lowercase()))
+}
+
+fn is_blindspot_atomic_leaf(rel_path: &str) -> bool {
+    let leaf = rel_path.rsplit('\\').next().unwrap_or(rel_path);
+    let low = leaf.to_ascii_lowercase();
+    matches!(
+        low.as_str(),
+        "cache"
+            | "cache_data"
+            | "code cache"
+            | "gpucache"
+            | "dawngraphitecache"
+            | "dawnwebgpucache"
+            | "shadercache"
+            | "service worker"
+            | "indexeddb"
+            | "crashpad"
+            | "logs"
+            | "cacheddata"
+            | "cachedextensionvsixs"
+            | "node_modules"
+            | "target"
+            | ".venv"
+            | "venv"
+            | ".git"
+            | "deriveddatacache"
+    )
+}
+
 fn scan_blind_spot_dirs(
     policy: &Policy,
     home: &Path,
@@ -333,6 +400,7 @@ fn scan_blind_spot_dirs(
         .thresholds
         .resolved_rule_default_min_mb()
         .saturating_mul(BYTES_PER_MIB_U64);
+    let drill_depth = policy.autogc.resolved_hotspot_drilldown_depth();
     let installed_cell: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let get_installed = || {
         installed_cell.get_or_init(|| {
@@ -345,10 +413,10 @@ fn scan_blind_spot_dirs(
     };
     let mut targets: Vec<(String, String, PathBuf, bool)> = Vec::new();
     for (base, prefix, is_appdata_scope) in [
-        (home.to_path_buf(), "用户根目录: ", false),
-        (PathBuf::from(localapp), "LocalAppData大目录: ", true),
-        (PathBuf::from(appdata), "Roaming大目录: ", true),
-        (home.join(".config"), "~/.config大目录: ", false),
+        (home.to_path_buf(), "用户根目录", false),
+        (PathBuf::from(localapp), "LocalAppData", true),
+        (PathBuf::from(appdata), "Roaming", true),
+        (home.join(".config"), "~/.config", false),
     ] {
         for ent in list_top_level_entries_win32(&base) {
             if !ent.is_dir {
@@ -359,10 +427,18 @@ fn scan_blind_spot_dirs(
             if base == home && !ent.name.starts_with('.') && low != "scoop" {
                 continue;
             }
+            if is_appdata_scope
+                && matches!(
+                    low.as_str(),
+                    "temp" | "packages" | "maint" | "crashdumps" | "d3dscache"
+                )
+            {
+                continue;
+            }
             if known_skip.contains(low.as_str()) || policy.is_protected_path(&p) {
                 continue;
             }
-            targets.push((format!("{prefix}{}", ent.name), low, p, is_appdata_scope));
+            targets.push((prefix.to_owned(), ent.name, p, is_appdata_scope));
         }
     }
     let kopts = KernelDirScanOpts {
@@ -404,38 +480,121 @@ fn scan_blind_spot_dirs(
         || {
             targets
                 .into_par_iter()
-                .filter_map(|(title, low, p, is_appdata_scope)| {
-                    let st = get_dir_stats_kernel(&p, kopts);
-                    let b = st.physical_bytes;
-                    if b < min_bytes {
-                        return None;
+                .flat_map(|(scope_label, l1_name, p, is_appdata_scope)| {
+                    let low = l1_name.to_ascii_lowercase();
+                    if !is_appdata_scope {
+                        let st = get_dir_stats_kernel(&p, kopts);
+                        let b = st.physical_bytes;
+                        if b < min_bytes {
+                            return Vec::new();
+                        }
+                        return vec![make_finding(FindingInput {
+                            id: "F",
+                            name: &format!("{scope_label}大目录: {l1_name}"),
+                            path: &p,
+                            bytes: b,
+                            approval: "只报告",
+                            elevate: false,
+                            cleanable: false,
+                            running_lock: false,
+                            note: "CLI/工具/运行态盲区观测（>=250MB）",
+                        })];
                     }
-                    let orphan = is_appdata_scope
-                        && is_orphan_app_candidate_with_ft(
+
+                    // Multi-level adaptive drill-down inside LocalAppData / Roaming containers.
+                    let nodes = probe_dir_hotspot_tree(
+                        &p,
+                        HotspotScanOpts {
+                            max_hotspot_depth: drill_depth,
+                            compute_physical: true,
+                            probe_wof_physical: false,
+                            dedup_hardlinks: true,
+                            max_tracked_file_ids: 200_000,
+                            workers: 1,
+                            bg_priority: true,
+                        },
+                    );
+                    let Some(root_node) = nodes.iter().find(|n| n.depth == 0) else {
+                        return Vec::new();
+                    };
+                    if root_node.physical_bytes < min_bytes {
+                        return Vec::new();
+                    }
+                    let drilled = select_adaptive_hotspot_nodes(
+                        &nodes,
+                        min_bytes,
+                        6,
+                        |n| n.depth <= 1 || is_blindspot_container_node(&n.rel_path, &low),
+                        |n| is_blindspot_atomic_leaf(&n.rel_path),
+                    );
+                    let mut findings = Vec::new();
+                    for hn in drilled {
+                        if policy.is_protected_path(&hn.path) {
+                            continue;
+                        }
+                        let leaf_seg_low = hn
+                            .rel_path
+                            .rsplit('\\')
+                            .next()
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if known_skip.contains(leaf_seg_low.as_str()) {
+                            continue;
+                        }
+                        let orphan = is_orphan_app_candidate_with_ft(
+                            policy,
+                            &effective_adapters,
+                            &hn.path,
+                            &low,
+                            get_installed(),
+                            hn.max_write_ft,
+                            cutoff_45d_ft,
+                        );
+                        let note = if orphan {
+                            "CLI/工具/运行态盲区观测（>=250MB）[疑似已卸载软件残留缓存 — T0 只读]"
+                        } else {
+                            "CLI/工具/运行态多层级盲区下钻观测（>=250MB）"
+                        };
+                        findings.push(make_finding(FindingInput {
+                            id: "F",
+                            name: &format!("{scope_label}盲区下钻: {l1_name}\\{}", hn.rel_path),
+                            path: &hn.path,
+                            bytes: hn.physical_bytes,
+                            approval: "只报告",
+                            elevate: false,
+                            cleanable: false,
+                            running_lock: false,
+                            note,
+                        }));
+                    }
+                    if findings.is_empty() && !is_blindspot_container_segment(&low) {
+                        let orphan = is_orphan_app_candidate_with_ft(
                             policy,
                             &effective_adapters,
                             &p,
                             &low,
                             get_installed(),
-                            st.max_write_ft,
+                            root_node.max_write_ft,
                             cutoff_45d_ft,
                         );
-                    let note = if orphan {
-                        "CLI/工具/运行态盲区观测（>=250MB）[疑似已卸载软件残留缓存 — T0 只读]"
-                    } else {
-                        "CLI/工具/运行态盲区观测（>=250MB）"
-                    };
-                    Some(make_finding(FindingInput {
-                        id: "F",
-                        name: &title,
-                        path: &p,
-                        bytes: b,
-                        approval: "只报告",
-                        elevate: false,
-                        cleanable: false,
-                        running_lock: false,
-                        note,
-                    }))
+                        let note = if orphan {
+                            "CLI/工具/运行态盲区观测（>=250MB）[疑似已卸载软件残留缓存 — T0 只读]"
+                        } else {
+                            "CLI/工具/运行态盲区观测（>=250MB）"
+                        };
+                        findings.push(make_finding(FindingInput {
+                            id: "F",
+                            name: &format!("{scope_label}大目录: {l1_name}"),
+                            path: &p,
+                            bytes: root_node.physical_bytes,
+                            approval: "只报告",
+                            elevate: false,
+                            cleanable: false,
+                            running_lock: false,
+                            note,
+                        }));
+                    }
+                    findings
                 })
                 .collect()
         },
@@ -493,17 +652,7 @@ fn collect_dev_drive_cargo_zone(
         .map(|d| d.join("cargo-build"))
         .filter(|cb| cb.is_dir());
     if let Some(ref cb) = dev_cargo_dir {
-        let mut buckets: Vec<PathBuf> = Vec::new();
-        for e1 in list_top_level_entries_win32(cb) {
-            if e1.is_dir {
-                let p1 = cb.join(&e1.name);
-                for e2 in list_top_level_entries_win32(&p1) {
-                    if e2.is_dir {
-                        buckets.push(p1.join(&e2.name));
-                    }
-                }
-            }
-        }
+        let buckets = crate::autogc::scanners::discover_cargo_build_buckets(cb);
         let b2_items: Vec<AuditFinding> = maint_sessions::pool::run_in_default_bounded_pool(|| {
             buckets
                 .into_par_iter()
@@ -1073,9 +1222,9 @@ fn collect_a6_multi_version_dirs(policy: &Policy) -> Vec<AuditFinding> {
     let pf86 =
         std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_owned());
 
-    let mut roots: Vec<(PathBuf, usize)> = vec![(PathBuf::from(pf), 2), (PathBuf::from(pf86), 2)];
+    let mut roots: Vec<(PathBuf, usize)> = vec![(PathBuf::from(pf), 4), (PathBuf::from(pf86), 4)];
     if !localapp.is_empty() {
-        roots.push((Path::new(&localapp).join("Programs"), 2));
+        roots.push((Path::new(&localapp).join("Programs"), 3));
     }
 
     let mut out = Vec::new();
@@ -1133,16 +1282,18 @@ fn collect_a6_multi_version_dirs(policy: &Policy) -> Vec<AuditFinding> {
         if !root.is_dir() {
             continue;
         }
-        inspect_dir(&root);
-        for e1 in list_top_level_entries_win32(&root) {
-            if e1.is_dir {
-                let p1 = root.join(&e1.name);
-                inspect_dir(&p1);
-                if max_d >= 2 {
-                    for e2 in list_top_level_entries_win32(&p1) {
-                        if e2.is_dir {
-                            inspect_dir(&p1.join(&e2.name));
-                        }
+        let mut stack: Vec<(PathBuf, usize)> = vec![(root, 0)];
+        while let Some((cur, depth)) = stack.pop() {
+            inspect_dir(&cur);
+            if depth >= max_d {
+                continue;
+            }
+            for ent in list_top_level_entries_win32(&cur) {
+                if ent.is_dir && !ver_rx.is_match(&ent.name) {
+                    let next = cur.join(&ent.name);
+                    let next_low = next.to_string_lossy().to_ascii_lowercase();
+                    if !next_low.contains("windowsapps") && !next_low.contains("winsxs") {
+                        stack.push((next, depth + 1));
                     }
                 }
             }
@@ -1153,44 +1304,107 @@ fn collect_a6_multi_version_dirs(policy: &Policy) -> Vec<AuditFinding> {
 
 #[must_use]
 fn collect_dev_stale_venvs(policy: &Policy) -> Vec<AuditFinding> {
-    let mut out = Vec::new();
+    struct VenvWalkSink {
+        out: std::sync::Mutex<Vec<PathBuf>>,
+    }
+    impl DirVisitSink for VenvWalkSink {
+        type Local = Vec<PathBuf>;
+
+        fn should_enter_dir(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) -> bool {
+            let cname = maint_win32::simd_utf16::utf16_decode_compact(entry.name_u16);
+            let nm = cname.as_str();
+            if nm.eq_ignore_ascii_case(".venv") || nm.eq_ignore_ascii_case("venv") {
+                let venv = entry.parent_dir.join(nm);
+                if venv.join("pyvenv.cfg").is_file() {
+                    local.push(venv);
+                }
+                return false;
+            }
+            !matches!(
+                nm.to_ascii_lowercase().as_str(),
+                ".git"
+                    | "node_modules"
+                    | "target"
+                    | ".cargo"
+                    | ".rustup"
+                    | ".nuget"
+                    | "__pycache__"
+                    | ".pytest_cache"
+                    | ".mypy_cache"
+                    | ".next"
+                    | ".turbo"
+                    | "dist"
+                    | "build"
+                    | "out"
+                    | "bin"
+                    | "obj"
+            )
+        }
+
+        fn on_file(&self, _local: &mut Self::Local, _entry: &KernelEntryRef<'_>) {}
+
+        fn merge(&self, locals: Vec<Self::Local>) {
+            if let Ok(mut g) = self.out.lock() {
+                for l in locals {
+                    g.extend(l);
+                }
+            }
+        }
+    }
+
+    let max_depth = policy.autogc.resolved_project_discovery_max_depth();
+    let mut venv_dirs: Vec<PathBuf> = Vec::new();
     for raw_root in &policy.code_roots {
         let root = PathBuf::from(maint_core::expand_env_vars(raw_root));
         if !root.is_dir() {
             continue;
         }
-        for proj in list_top_level_entries_win32(&root) {
-            if !proj.is_dir {
-                continue;
-            }
-            let pp = root.join(&proj.name);
-            let venv = pp.join(".venv");
-            let cfg = venv.join("pyvenv.cfg");
-            if !cfg.is_file() {
-                continue;
-            }
-            if let Ok(raw) = fs::read_to_string(&cfg) {
-                for ln in raw.lines() {
-                    if let Some((k, v)) = ln.split_once('=') {
-                        if k.trim().eq_ignore_ascii_case("home") {
-                            let base = Path::new(v.trim());
-                            if !base.exists() {
-                                let b = dir_finding_bytes(&venv, false);
-                                out.push(make_finding(FindingInput {
-                                    id: "B5",
-                                    name: "失效 .venv 基解释器",
-                                    path: &venv,
-                                    bytes: b.max(4096),
-                                    approval: "按R1",
-                                    elevate: false,
-                                    cleanable: false,
-                                    running_lock: false,
-                                    note:
-                                        "pyvenv.cfg 指向不存在 Python；建议 uv venv --python 重建",
-                                }));
-                            }
-                            break;
+        let sink = VenvWalkSink {
+            out: std::sync::Mutex::new(Vec::new()),
+        };
+        walk_kernel_tree_with(
+            &root,
+            KernelDirScanOpts {
+                compute_physical: false,
+                probe_wof_physical: false,
+                dedup_hardlinks: false,
+                max_tracked_file_ids: 0,
+                max_depth: Some(max_depth),
+            },
+            2,
+            true,
+            &sink,
+        );
+        if let Ok(found) = sink.out.into_inner() {
+            venv_dirs.extend(found);
+        }
+    }
+    venv_dirs.sort();
+    venv_dirs.dedup();
+
+    let mut out = Vec::new();
+    for venv in venv_dirs {
+        let cfg = venv.join("pyvenv.cfg");
+        if let Ok(raw) = fs::read_to_string(&cfg) {
+            for ln in raw.lines() {
+                if let Some((k, v)) = ln.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("home") {
+                        let base = Path::new(v.trim());
+                        if !base.exists() {
+                            let b = dir_finding_bytes(&venv, false);
+                            out.push(make_finding(FindingInput {
+                                id: "B5",
+                                name: "失效 .venv 基解释器",
+                                path: &venv,
+                                bytes: b.max(4096),
+                                approval: "按R1",
+                                elevate: false,
+                                cleanable: false,
+                                running_lock: false,
+                                note: "pyvenv.cfg 指向不存在 Python；建议 uv venv --python 重建",
+                            }));
                         }
+                        break;
                     }
                 }
             }
@@ -1301,5 +1515,65 @@ Component Store Cleanup Recommended : Yes
         assert!(rec);
         assert_eq!(hint.as_deref(), Some("1.24 GB"));
         assert!(parse_human_size_bytes(hint.as_deref().unwrap_or("")) > 1_000_000_000);
+    }
+
+    #[test]
+    fn nested_stale_venv_is_discovered_at_multi_level_depth() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let nested_venv = td
+            .path()
+            .join("group_a")
+            .join("sub_team")
+            .join("ml_app")
+            .join(".venv");
+        assert!(fs::create_dir_all(&nested_venv).is_ok());
+        assert!(fs::write(
+            nested_venv.join("pyvenv.cfg"),
+            "home = Z:\\__nonexistent_python_dir_for_test__\ninclude-system-site-packages = false\n"
+        )
+        .is_ok());
+        let pol = Policy {
+            code_roots: vec![td.path().display().to_string()],
+            ..Default::default()
+        };
+        let findings = collect_dev_stale_venvs(&pol);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].id, "B5");
+        assert!(findings[0].path.ends_with(".venv"));
+    }
+
+    #[test]
+    fn blindspot_drilldown_pinpoints_multi_level_vendor_subdir() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let localapp = td.path().join("Local");
+        let nested_cache = localapp
+            .join("Microsoft")
+            .join("Edge")
+            .join("User Data")
+            .join("Default")
+            .join("Cache");
+        assert!(fs::create_dir_all(&nested_cache).is_ok());
+        assert!(fs::write(nested_cache.join("data_0.bin"), vec![0x42u8; 2 * 1_048_576]).is_ok());
+
+        let mut pol = Policy::default();
+        pol.thresholds.rule_default_min_mb = 1;
+        let skip = FastHashSet::default();
+        let findings = scan_blind_spot_dirs(
+            &pol,
+            td.path(),
+            &localapp.display().to_string(),
+            &td.path().join("Roaming").display().to_string(),
+            &skip,
+        );
+        assert!(
+            !findings.is_empty(),
+            "expected multi-level blindspot drilldown"
+        );
+        assert!(findings[0].name.contains("Edge"));
+        assert!(findings[0].name.contains("Cache"));
     }
 }

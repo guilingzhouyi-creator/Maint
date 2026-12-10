@@ -200,7 +200,7 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
             walk_kernel_tree_with(
                 &docs_dir,
                 KernelDirScanOpts {
-                    max_depth: Some(1),
+                    max_depth: Some(4),
                     ..Default::default()
                 },
                 1,

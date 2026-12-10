@@ -201,40 +201,54 @@ fn remove_file_clearing_readonly(p: &Path, _attrs: u32) -> bool {
 
 fn remove_dir_tree_clearing_readonly(policy: &Policy, dir: &Path) -> u32 {
     use std::os::windows::fs::MetadataExt;
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return 1;
-    };
+    const MAX_RM_DEPTH: usize = 512;
+
     let mut skipped = 0u32;
-    for ent in rd {
-        let Ok(de) = ent else {
-            skipped += 1;
-            continue;
-        };
-        let p = de.path();
-        let Ok(meta) = std::fs::symlink_metadata(&p) else {
-            skipped += 1;
-            continue;
-        };
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-            || meta.file_type().is_symlink()
-        {
-            skipped += 1;
+    let mut stack: Vec<(PathBuf, usize, bool)> = vec![(dir.to_path_buf(), 0, false)];
+    while let Some((cur_dir, depth, expanded)) = stack.pop() {
+        let cur_fs = extended_path_if_long(&cur_dir);
+        if expanded {
+            if delete_path_posix_or_clear_readonly(cur_fs.as_ref()).is_err() {
+                skipped += 1;
+            }
             continue;
         }
-        if meta.is_dir() {
-            if policy.ensure_safe_to_delete_tree(&p).is_err() {
+        let Ok(rd) = std::fs::read_dir(cur_fs.as_ref()) else {
+            skipped += 1;
+            continue;
+        };
+        stack.push((cur_dir, depth, true));
+        for ent in rd {
+            let Ok(de) = ent else {
+                skipped += 1;
+                continue;
+            };
+            let p = de.path();
+            let Ok(meta) = symlink_metadata_long_safe(&p) else {
+                skipped += 1;
+                continue;
+            };
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                || meta.file_type().is_symlink()
+            {
                 skipped += 1;
                 continue;
             }
-            skipped += remove_dir_tree_clearing_readonly(policy, &p);
-        } else if !policy.is_protected_path(&p)
-            && !remove_file_clearing_readonly(&p, meta.file_attributes())
-        {
-            skipped += 1;
+            if meta.is_dir() {
+                if depth >= MAX_RM_DEPTH || policy.ensure_safe_to_delete_tree(&p).is_err() {
+                    skipped += 1;
+                    continue;
+                }
+                stack.push((p, depth + 1, false));
+            } else if !policy.is_protected_path(&p)
+                && !remove_file_clearing_readonly(
+                    extended_path_if_long(&p).as_ref(),
+                    meta.file_attributes(),
+                )
+            {
+                skipped += 1;
+            }
         }
-    }
-    if delete_path_posix_or_clear_readonly(dir).is_err() {
-        skipped += 1;
     }
     skipped
 }
@@ -243,7 +257,7 @@ fn remove_dir_tree_clearing_readonly(policy: &Policy, dir: &Path) -> u32 {
 /// ancestor directories of protected prefixes, and NTFS reparse points / symlinks.
 pub fn remove_tree_safe(policy: &Policy, target: &Path, contents_only: bool) -> Result<u32> {
     use std::os::windows::fs::MetadataExt;
-    let Ok(meta) = std::fs::symlink_metadata(target) else {
+    let Ok(meta) = symlink_metadata_long_safe(target) else {
         policy.ensure_unprotected(target)?;
         return Ok(0);
     };
@@ -650,35 +664,40 @@ pub fn move_to_quarantine_resilient(
     Ok(report)
 }
 
-/// Recursively collect `.pdb` symbol files beneath `dir` (skipping `.git` and optionally Cargo scratch subdirs).
+/// Iteratively collect `.pdb` symbol files beneath `dir` (skipping `.git` and optionally Cargo scratch subdirs).
 pub fn collect_pdb_files_in(dir: &Path, allow_cargo_scratch: bool, hits: &mut Vec<String>) {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let is_cargo_profile =
-        allow_cargo_scratch && (dir.join("deps").is_dir() || dir.join(".cargo-lock").is_file());
-    for ent in rd.flatten() {
-        let p = ent.path();
-        if ent.file_type().is_ok_and(|t| t.is_dir()) {
-            let name_low = ent.file_name().to_string_lossy().to_ascii_lowercase();
-            if name_low == ".git" {
-                continue;
-            }
-            if is_cargo_profile
-                && matches!(
-                    name_low.as_str(),
-                    "build" | "deps" | "incremental" | ".fingerprint" | "examples"
-                )
+    const MAX_PDB_SCAN_DEPTH: usize = 512;
+    let mut stack: Vec<(PathBuf, usize, bool)> = vec![(dir.to_path_buf(), 0, allow_cargo_scratch)];
+    while let Some((cur, depth, check_cargo_scratch)) = stack.pop() {
+        let cur_fs = extended_path_if_long(&cur);
+        let Ok(rd) = std::fs::read_dir(cur_fs.as_ref()) else {
+            continue;
+        };
+        let is_cargo_profile = check_cargo_scratch
+            && (cur_fs.join("deps").is_dir() || cur_fs.join(".cargo-lock").is_file());
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if ent.file_type().is_ok_and(|t| t.is_dir()) {
+                let name_low = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                if name_low == ".git" || depth >= MAX_PDB_SCAN_DEPTH {
+                    continue;
+                }
+                if is_cargo_profile
+                    && matches!(
+                        name_low.as_str(),
+                        "build" | "deps" | "incremental" | ".fingerprint" | "examples"
+                    )
+                {
+                    continue;
+                }
+                stack.push((p, depth + 1, false));
+            } else if p
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pdb"))
             {
-                continue;
+                hits.push(p.display().to_string());
             }
-            collect_pdb_files_in(&p, false, hits);
-        } else if p
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("pdb"))
-        {
-            hits.push(p.display().to_string());
         }
     }
 }

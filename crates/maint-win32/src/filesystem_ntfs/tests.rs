@@ -372,3 +372,60 @@ fn unbuffered_sequential_reader_matches_standard_read_on_unaligned_size() {
         assert_eq!(actual, expected);
     }
 }
+
+#[test]
+fn deep_long_path_and_hotspot_tree_probe_roll_up_all_levels() {
+    let Ok(td) = tempfile::tempdir() else {
+        return;
+    };
+    // Build a deep >260-char nested tree using `\\?\` prefix for test creation, then verify unprefixed `root` probes work cleanly.
+    let mut cur_ext = wide_to_display_path(&to_extended_wide(td.path()), true);
+    for lvl in 0..10usize {
+        cur_ext = cur_ext.join(format!("deep_segment_{lvl}_padding_1234567890"));
+    }
+    let leaf_node_mods = cur_ext.join("node_modules");
+    let ok_mkdir = std::fs::create_dir_all(&leaf_node_mods).is_ok();
+    assert!(ok_mkdir, "create deep >260 char directory failed");
+    let big_file = leaf_node_mods.join("bundle.bin");
+    let pdb_file = cur_ext.join("app.pdb");
+    assert!(std::fs::write(&big_file, vec![0xABu8; 32_768]).is_ok());
+    assert!(std::fs::write(&pdb_file, vec![0xCDu8; 4096]).is_ok());
+
+    // Confirm unprefixed `collect_pdb_files_in` finds the >260 char `.pdb` iteratively.
+    let mut pdbs = Vec::new();
+    collect_pdb_files_in(td.path(), false, &mut pdbs);
+    assert_eq!(pdbs.len(), 1);
+
+    // Confirm `probe_dir_hotspot_tree` exposes multi-level nodes and rolls deep bytes past max_hotspot_depth.
+    let nodes = probe_dir_hotspot_tree(
+        td.path(),
+        HotspotScanOpts {
+            max_hotspot_depth: 4,
+            compute_physical: false,
+            probe_wof_physical: false,
+            dedup_hardlinks: false,
+            workers: 2,
+            ..Default::default()
+        },
+    );
+    assert!(nodes
+        .iter()
+        .any(|n| n.depth == 0 && n.logical_bytes >= 36_864));
+    let drilled = select_adaptive_hotspot_nodes(
+        &nodes,
+        16_384,
+        10,
+        |n| n.rel_path.starts_with("deep_segment_0"),
+        |n| n.rel_path.ends_with("node_modules"),
+    );
+    assert!(!drilled.is_empty());
+    assert!(drilled
+        .iter()
+        .all(|n| n.depth >= 4 && n.logical_bytes >= 36_864));
+
+    // Confirm iterative `remove_tree_safe` removes >260 char nested directories cleanly.
+    let pol = maint_core::config::Policy::default();
+    let rm_res = remove_tree_safe(&pol, td.path(), true);
+    assert!(rm_res.is_ok());
+    assert_eq!(get_dir_stats_kernel_simple(td.path(), false).file_count, 0);
+}

@@ -18,7 +18,6 @@ use maint_win32::filesystem_ntfs::{get_dir_stats_kernel, KernelDirScanOpts};
 use rayon::prelude::*;
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(super) struct CargoBucketScanCtx<'a> {
@@ -121,21 +120,7 @@ pub(super) fn scan_cargo_buckets_into(
     let inc_window_h = autogc.resolved_cargo_incremental_window_hours();
     let inc_keep = autogc.resolved_cargo_incremental_keep_sessions();
     let red_soft_cap_mb = autogc.resolved_cargo_cap_mb("RED");
-    let mut buckets: Vec<PathBuf> = Vec::new();
-    if let Ok(l1) = fs::read_dir(&cargo_build_root) {
-        for e1 in l1.flatten() {
-            if !e1.path().is_dir() {
-                continue;
-            }
-            if let Ok(l2) = fs::read_dir(e1.path()) {
-                for e2 in l2.flatten() {
-                    if e2.path().is_dir() {
-                        buckets.push(e2.path());
-                    }
-                }
-            }
-        }
-    }
+    let buckets = super::scanners::discover_cargo_build_buckets(&cargo_build_root);
     let usn_covers_root = usn_covers_root_volume(&cargo_build_root, usn_dirty_prefixes);
     let can_reuse_clean_buckets = !opts.force_cargo_sweep
         && watermark == "GREEN"
@@ -473,6 +458,7 @@ mod tests {
     use super::*;
     use crate::autogc::scanners::{resolve_bucket_workspace_hint, LiveCargoProject};
     use maint_core::FastHashSet;
+    use std::fs;
 
     #[test]
     fn resolve_bucket_prefers_enclosing_workspace_via_dep_info_and_majority_vote() {

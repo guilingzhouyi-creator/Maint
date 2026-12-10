@@ -28,16 +28,16 @@ use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-const MAX_GIT_REPO_DISCOVERY_DEPTH: usize = 5;
-
 struct GitRepoDiscoverySink<'a> {
     vcs_dirs: &'a [String],
+    scan_nested_repos: bool,
     out: Mutex<Vec<(PathBuf, PathBuf)>>,
 }
 
 #[derive(Default)]
 struct GitRepoDiscoveryLocal {
     found: Vec<(PathBuf, PathBuf)>,
+    repo_parents: FastHashSet<PathBuf>,
 }
 
 impl DirVisitSink for GitRepoDiscoverySink<'_> {
@@ -48,7 +48,13 @@ impl DirVisitSink for GitRepoDiscoverySink<'_> {
         let nm = name_os.to_string_lossy();
         if self.vcs_dirs.iter().any(|v| nm.eq_ignore_ascii_case(v)) {
             let vcs_dir = entry.parent_dir.join(&name_os);
+            if !self.scan_nested_repos {
+                local.repo_parents.insert(entry.parent_dir.to_path_buf());
+            }
             local.found.push((entry.parent_dir.to_path_buf(), vcs_dir));
+            return false;
+        }
+        if !self.scan_nested_repos && local.repo_parents.contains(entry.parent_dir) {
             return false;
         }
         !is_kondo_skip_dir_public(&nm)
@@ -70,6 +76,8 @@ impl DirVisitSink for GitRepoDiscoverySink<'_> {
 #[must_use]
 pub fn discover_git_repositories(policy: &Policy) -> Vec<(PathBuf, PathBuf)> {
     let vcs_dirs = policy.autogc.git_gc.resolved_vcs_dirs();
+    let max_depth = policy.autogc.git_gc.resolved_max_discovery_depth();
+    let scan_nested_repos = policy.autogc.git_gc.scan_nested_repos;
     let mut roots: Vec<PathBuf> = Vec::new();
     for raw in policy
         .code_roots
@@ -89,6 +97,7 @@ pub fn discover_git_repositories(policy: &Policy) -> Vec<(PathBuf, PathBuf)> {
                 .flat_map(|root| {
                     let sink = GitRepoDiscoverySink {
                         vcs_dirs: &vcs_dirs,
+                        scan_nested_repos,
                         out: Mutex::new(Vec::new()),
                     };
                     walk_kernel_tree_with(
@@ -98,7 +107,7 @@ pub fn discover_git_repositories(policy: &Policy) -> Vec<(PathBuf, PathBuf)> {
                             probe_wof_physical: false,
                             dedup_hardlinks: false,
                             max_tracked_file_ids: 0,
-                            max_depth: Some(MAX_GIT_REPO_DISCOVERY_DEPTH),
+                            max_depth: Some(max_depth),
                         },
                         1,
                         true,

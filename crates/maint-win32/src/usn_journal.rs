@@ -460,6 +460,75 @@ impl MftArenaIndex {
         }
         Some(allowed)
     }
+
+    /// Find full paths for files or directories under `root` whose leaf segment case-insensitively matches `leaf_names_ci`,
+    /// directly from the prefix-compressed `$MFT` arena at arbitrary directory depth.
+    #[must_use]
+    pub fn find_paths_by_leaf_names(
+        &self,
+        root: &std::path::Path,
+        leaf_names_ci: &[&str],
+        only_dirs: bool,
+    ) -> Vec<std::path::PathBuf> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+        if leaf_names_ci.is_empty() {
+            return Vec::new();
+        }
+        let allowed = self.matching_dir_nodes(root);
+        let mut out = Vec::new();
+        let mut seen = FastHashSet::default();
+        let mut path_s = String::with_capacity(160);
+        let mut sym_scratch = Vec::with_capacity(16);
+
+        // Scan directory nodes themselves when caller searches for directory leaves (e.g. `.git`, `.venv`, `target`).
+        let n = self.arena.node_count();
+        for i in 0..n {
+            let nid = maint_core::PathNodeId(i as u32);
+            if let Some(ref allow) = allowed {
+                if !allow.contains(&nid) {
+                    continue;
+                }
+            }
+            if let Some((_, seg)) = self.arena.node_info(nid) {
+                if leaf_names_ci
+                    .iter()
+                    .any(|want| seg.eq_ignore_ascii_case(want))
+                {
+                    self.arena
+                        .materialize_into(nid, &mut path_s, &mut sym_scratch);
+                    let low = path_s.to_ascii_lowercase();
+                    if seen.insert(low) {
+                        out.push(std::path::PathBuf::from(&path_s));
+                    }
+                }
+            }
+        }
+
+        if !only_dirs {
+            for e in &self.entries {
+                if (e.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    continue;
+                }
+                if let Some(ref allow) = allowed {
+                    if !allow.contains(&e.dir_node) {
+                        continue;
+                    }
+                }
+                if leaf_names_ci
+                    .iter()
+                    .any(|want| e.name.as_str().eq_ignore_ascii_case(want))
+                {
+                    self.materialize_entry_into(e, &mut path_s, &mut sym_scratch);
+                    let low = path_s.to_ascii_lowercase();
+                    if seen.insert(low) {
+                        out.push(std::path::PathBuf::from(&path_s));
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
+    }
 }
 
 /// Bulk child metadata returned from `NtQueryDirectoryFileEx` (`FileIdExtdDirectoryInformation` -> `Full` fallback).
@@ -1629,6 +1698,21 @@ mod tests {
         assert!(sub_match
             .as_ref()
             .is_some_and(|s| s.contains(&dir_a) && !s.contains(&dir_b)));
+        let deep_cache_dirs =
+            idx.find_paths_by_leaf_names(std::path::Path::new(r"C:\Users\dev"), &["cache"], true);
+        assert_eq!(
+            deep_cache_dirs,
+            vec![std::path::PathBuf::from(r"C:\Users\dev\cache")]
+        );
+        let deep_files = idx.find_paths_by_leaf_names(
+            std::path::Path::new(r"C:\Users\dev"),
+            &["blob.bin"],
+            false,
+        );
+        assert_eq!(
+            deep_files,
+            vec![std::path::PathBuf::from(r"C:\Users\dev\cache\blob.bin")]
+        );
 
         let Ok(td) = tempfile::tempdir() else {
             return;

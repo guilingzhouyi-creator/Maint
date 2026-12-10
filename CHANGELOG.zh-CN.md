@@ -6,6 +6,20 @@
 
 ## [Unreleased]
 
+### 新增能力（Added）
+- **自适应多层级磁盘热点下钻与 `$MFT` 任意深度叶名检索（`maint-win32`、`maint-analytics`、`maint-core`）**：
+  - 在 `filesystem_ntfs/nt_walk.rs` 新增单遍并发内核聚合引擎 `probe_dir_hotspot_tree` 与 `select_adaptive_hotspot_nodes`（关闭 `NEEDS_PARENT_DIR` 零 `PathBuf` 解码、64 分片硬链接 `FileId` 去重、全深度向上汇总，深层体积零遗漏）。
+  - 新增 `discover_dev_hotspots`（`autogc/scanners.rs`），重构 `scan_blind_spot_dirs`（`audit_findings.rs`）打破此前整目录跳过 `Microsoft` / `Google` / `Programs` 等大厂商容器的盲区，精准下钻定位 2~8 层真实膨胀缓存子目录；升级 `find_safe_program_cache_subdir`（`probe_engine.rs`）支持多层级热点回退探测，并扩展 `scan_dormant_tools` 穿透大厂商与工具容器。
+  - 在 `AutoGcCfg` 与 `GitGcCfg` 新增可配置探测深度控制项（`project_discovery_max_depth = 12`、`git_gc.max_discovery_depth = 12`、`git_gc.scan_nested_repos = true`、`cold_asset_max_depth = 16`、`hotspot_drilldown_depth = 8`），并在 `MftArenaIndex`（`usn_journal.rs`）新增 $O(N)$ 任意深度叶名索引方法 `find_paths_by_leaf_names`。
+
+### 架构调整与问题修复（Changed & Fixed）
+- **极深递归安全、Cargo 桶任意深度探测与 `>260` 字符超长路径加固（`maint-core`、`maint-win32`、`maint-analytics`）**：
+  - 为 `KernelEntryRef` 直接透传零分配 `depth` 字段；修复 `walk_kernel_tree_with` 与 `collect_cold_wof_and_sparse` 传入 `workers == 0` 退化单线程的缺陷；通过 `symlink_metadata_long_safe` 与显式 `\\?\` 扩展路径加固入口 `root` 与 `find_dangling_reparse_points`（改用原生 NT 目录扫描 + 词法相对链接解析）。
+  - 将 `remove_dir_tree_clearing_readonly`、`collect_pdb_files_in` 与 `dir_logical_size_pal` 从纯函数递归彻底重构为带 512/256 层防环上限的**显式迭代栈**，消除极端深层树栈溢出风险。
+  - 抽取统一 `discover_cargo_build_buckets`（支持 `1..=6` 层与交叉编译 `<target-triple>` 目录）取代 3 处重复 2 层硬编码；将 `match_root_from_dep_files` 扩展至全自定义 Cargo Profile、Kondo 工作区标记前缀扫描放宽至 `32 KiB`；将 `B5` 失效 `.venv` 探针（`collect_dev_stale_venvs`）升级为多层核内遍历，同步放宽 `A6`（4 层）、`clean_a8_updaters`、`clean_a12_dumps_and_agy`（3 层日志）、`.git` 内部遍历（12 层）与 `audit/docs`（4 层）。
+- **规则引擎并行核快路径（`maint-analytics`）**：
+  - 在 `HostRuleEvaluator` 中为 `AgedLogsAndBackups` 与 `GlobFiles` 接入直连 `walk_kernel_tree_with` 的并发筛选路径（免除每文件 WOF IOCTL 放大与中间 `DirEntryMeta` 堆分配），并将多目标目录体积汇总改为 Rayon 并行统计、将冷资产 `is_file_locked` 校验后置过滤。
+
 ## [1.2.0] - 2026-12-09
 
 ### 新增能力（Added）

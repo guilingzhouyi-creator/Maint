@@ -154,6 +154,74 @@ pub(super) fn scan_r_drive_breakdown_skip(
     pairs.into_iter().collect()
 }
 
+/// Single-pass multi-level adaptive hotspot probe on `dev_root` identifying specific deep bloated subdirectories
+/// (e.g. `<dev_root>\CODE\<repo>\target`, `<dev_root>\devtools\<tool>\...`) without losing intermediate wrappers.
+#[must_use]
+pub fn discover_dev_hotspots(
+    dev_root: &Path,
+    policy: &Policy,
+    min_bytes: u64,
+    top_k: usize,
+) -> Vec<maint_win32::DirHotspotNode> {
+    if !dev_root.is_dir() {
+        return Vec::new();
+    }
+    let nodes = maint_win32::probe_dir_hotspot_tree(
+        dev_root,
+        maint_win32::HotspotScanOpts {
+            max_hotspot_depth: policy.autogc.resolved_hotspot_drilldown_depth(),
+            compute_physical: true,
+            probe_wof_physical: false,
+            dedup_hardlinks: true,
+            ..Default::default()
+        },
+    );
+    let mut selected = maint_win32::select_adaptive_hotspot_nodes(
+        &nodes,
+        min_bytes,
+        top_k.saturating_mul(2).max(16),
+        |n| {
+            let low = n
+                .rel_path
+                .rsplit('\\')
+                .next()
+                .unwrap_or(&n.rel_path)
+                .to_ascii_lowercase();
+            n.depth <= 1
+                || matches!(
+                    low.as_str(),
+                    "code" | "devtools" | "tools" | "cargo-build" | "vscode-extensions"
+                )
+        },
+        |n| {
+            let low = n
+                .rel_path
+                .rsplit('\\')
+                .next()
+                .unwrap_or(&n.rel_path)
+                .to_ascii_lowercase();
+            matches!(
+                low.as_str(),
+                "target"
+                    | "node_modules"
+                    | ".venv"
+                    | "venv"
+                    | ".git"
+                    | "sccache"
+                    | "uv-cache"
+                    | "npm-cache"
+                    | "pnpm-store"
+                    | "gradle"
+            )
+        },
+    );
+    selected.retain(|n| !policy.is_protected_path(&n.path));
+    if top_k > 0 && selected.len() > top_k {
+        selected.truncate(top_k);
+    }
+    selected
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct ProjectMarkerSpec {
     pub ecosystem: &'static str,
@@ -372,7 +440,7 @@ fn file_prefix_contains(path: &Path, needle: &[u8], ascii_ci: bool) -> bool {
     let Ok(mut f) = fs::File::open(path) else {
         return false;
     };
-    let mut buf = [0u8; 8192];
+    let mut buf = [0u8; 32_768];
     let mut n = 0usize;
     while n < buf.len() {
         match f.read(&mut buf[n..]) {
@@ -505,7 +573,9 @@ pub(super) fn discover_dev_projects_in_roots(
     roots_in: &[PathBuf],
     include_nested_artifacts: bool,
 ) -> Vec<DiscoveredProject> {
-    let scan_roots: Vec<(PathBuf, usize)> = roots_in.iter().cloned().map(|r| (r, 6usize)).collect();
+    let max_depth = policy.autogc.resolved_project_discovery_max_depth();
+    let scan_roots: Vec<(PathBuf, usize)> =
+        roots_in.iter().cloned().map(|r| (r, max_depth)).collect();
 
     let dev_root_opt = policy.resolved_dev_drive();
     let cargo_env = std::env::var_os("CARGO_HOME").map(PathBuf::from);
@@ -948,6 +1018,73 @@ pub(crate) fn bucket_top_level_crates(bucket: &Path) -> Vec<String> {
     names
 }
 
+fn is_cargo_profile_marker_dir(dir: &Path) -> bool {
+    dir.join(".fingerprint").is_dir()
+        || dir.join("deps").is_dir()
+        || dir.join("incremental").is_dir()
+}
+
+fn looks_like_rust_target_triple(dir: &Path) -> bool {
+    let Some(name) = dir.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let low = name.to_ascii_lowercase();
+    low.contains("-windows-")
+        || low.contains("-unknown-")
+        || low.contains("-pc-")
+        || low.contains("-linux-")
+        || low.contains("-apple-")
+        || low.contains("-android")
+        || low.contains("-wasi")
+}
+
+/// Discover Cargo `target` / build bucket roots under `<dev_root>\cargo-build` across arbitrary nesting depths (`1..=6`),
+/// supporting `<group>\<crate_bucket>`, single-level, `<target-triple>\<profile>`, and deeper custom layouts.
+#[must_use]
+pub(crate) fn discover_cargo_build_buckets(cargo_build_root: &Path) -> Vec<PathBuf> {
+    const MAX_BUCKET_SCAN_DEPTH: usize = 6;
+    if !cargo_build_root.is_dir() {
+        return Vec::new();
+    }
+    let mut buckets = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(cargo_build_root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let entries = maint_win32::filesystem_ntfs::list_top_level_entries_win32(&dir);
+        let child_dirs: Vec<PathBuf> = entries
+            .into_iter()
+            .filter(|e| e.is_dir)
+            .map(|e| dir.join(e.name))
+            .collect();
+        if depth > 0 {
+            let has_root_marker = dir.join(".cargo-lock").is_file()
+                || dir.join(".rustc_info.json").is_file()
+                || dir.join("CACHEDIR.TAG").is_file();
+            let has_profile_child = child_dirs.iter().any(|c| {
+                is_cargo_profile_marker_dir(c)
+                    || (looks_like_rust_target_triple(c)
+                        && list_top_level_entries_win32(c)
+                            .into_iter()
+                            .any(|gc| gc.is_dir && is_cargo_profile_marker_dir(&c.join(gc.name))))
+            });
+            if has_root_marker || has_profile_child || (depth == 2 && child_dirs.is_empty()) {
+                buckets.push(dir);
+                continue;
+            }
+        }
+        if depth >= MAX_BUCKET_SCAN_DEPTH {
+            if depth >= 2 {
+                buckets.push(dir);
+            }
+            continue;
+        }
+        for c in child_dirs {
+            stack.push((c, depth + 1));
+        }
+    }
+    buckets.sort();
+    buckets
+}
+
 fn match_root_from_dep_files(
     bucket: &Path,
     projects: &[LiveCargoProject],
@@ -958,14 +1095,21 @@ fn match_root_from_dep_files(
     let mut buf = [0u8; 2048];
     let mut rel_scores: Vec<usize> = vec![0; projects.len()];
 
-    for profile in ["debug", "release"] {
-        let deps_dir = bucket.join(profile).join("deps");
+    let mut profile_dirs = super::cargo_pruner::collect_cargo_profile_dirs(bucket);
+    for std_prof in ["debug", "release"] {
+        let cand = bucket.join(std_prof);
+        if cand.is_dir() && !profile_dirs.contains(&cand) {
+            profile_dirs.push(cand);
+        }
+    }
+    for prof_dir in profile_dirs {
+        let deps_dir = prof_dir.join("deps");
         let Ok(rd) = fs::read_dir(&deps_dir) else {
             continue;
         };
         for ent in rd.flatten() {
             visited += 1;
-            if visited >= 240 || checked >= 24 {
+            if visited >= 400 || checked >= 32 {
                 break;
             }
             let p = ent.path();
@@ -1592,15 +1736,44 @@ pub(crate) fn scan_dormant_tools(
                 continue;
             }
             let low = ent.name.to_ascii_lowercase();
+            let p = base.join(&ent.name);
+            if is_toolchain_store_root(&p, &toolchain_roots) {
+                continue;
+            }
             if (scope == "DevDrive" && skip_r.contains(low.as_str()))
                 || (scope != "DevDrive" && skip_appdata.contains(low.as_str()))
             {
+                // Vendor/container wrappers may still house dormant tool/cache subdirectories at deeper levels.
+                let is_container = (scope == "AppData"
+                    && matches!(
+                        low.as_str(),
+                        "microsoft" | "google" | "adobe" | "jetbrains" | "tencent"
+                    ))
+                    || (scope == "DevDrive" && matches!(low.as_str(), "devtools" | "tools"));
+                if is_container {
+                    for sub in list_top_level_entries_win32(&p) {
+                        if !sub.is_dir {
+                            continue;
+                        }
+                        let sub_low = sub.name.to_ascii_lowercase();
+                        if skip_appdata.contains(sub_low.as_str())
+                            || skip_r.contains(sub_low.as_str())
+                        {
+                            continue;
+                        }
+                        let sp = p.join(&sub.name);
+                        if !is_toolchain_store_root(&sp, &toolchain_roots) {
+                            check_dirs.push((
+                                format!("{prefix}{}\\{}", ent.name, sub.name),
+                                sp,
+                                scope,
+                            ));
+                        }
+                    }
+                }
                 continue;
             }
-            let p = base.join(&ent.name);
-            if !is_toolchain_store_root(&p, &toolchain_roots) {
-                check_dirs.push((format!("{prefix}{}", ent.name), p, scope));
-            }
+            check_dirs.push((format!("{prefix}{}", ent.name), p, scope));
         }
     }
 

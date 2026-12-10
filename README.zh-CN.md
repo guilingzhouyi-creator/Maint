@@ -13,7 +13,7 @@
 
 **[文档中心](docs/README.zh-CN.md)** &nbsp;·&nbsp; **[快速开始](#快速开始)** &nbsp;·&nbsp; **[更新日志](CHANGELOG.zh-CN.md)** &nbsp;·&nbsp; **[Agent 导读](docs/agent-guide.zh-CN.md)** &nbsp;·&nbsp; **[安全策略](SECURITY.zh-CN.md)** &nbsp;·&nbsp; [English](README.md) · **简体中文**
 
-<sub>最后验证：2026-12-09（`v1.1.0`）· 最新发布：[`v1.1.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v1.1.0) · [下载 `maint-v1.1.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.1.0/maint-v1.1.0-win64.zip) · [SHA256 校验](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.1.0/SHA256SUMS-v1.1.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.1.0/maint-v1.1.0-sbom.cdx.json)</sub>
+<sub>最后验证：2026-12-10（`v1.3.0`）· 最新发布：[`v1.3.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v1.3.0) · [下载 `maint-v1.3.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.3.0/maint-v1.3.0-win64.zip) · [SHA256 校验](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.3.0/SHA256SUMS-v1.3.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.3.0/maint-v1.3.0-sbom.cdx.json)</sub>
 
 </div>
 
@@ -37,9 +37,9 @@
 
 ## 快速开始
 
-**1 · 下载**：前往 [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases) 下载 [`maint-v1.1.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.1.0/maint-v1.1.0-win64.zip) 与 [`SHA256SUMS-v1.1.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.1.0/SHA256SUMS-v1.1.0.txt)，解压到独立主目录（如 `C:\Maintenance`）。
+**1 · 下载**：前往 [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases) 下载 [`maint-v1.3.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.3.0/maint-v1.3.0-win64.zip) 与 [`SHA256SUMS-v1.3.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.3.0/SHA256SUMS-v1.3.0.txt)，解压到独立主目录（如 `C:\Maintenance`）。
 
-<sub>可用 `gh attestation verify maint-v1.1.0-win64.zip -R guilingzhouyi-creator/Maint` 核验 SLSA 构建溯源。Maint 出厂保持网络中立（`enabled = false`）且零私有路径硬编码；本机差异统一落在 `<MAINT_HOME>\config\*.local.json`，升级永不覆盖。</sub>
+<sub>可用 `gh attestation verify maint-v1.3.0-win64.zip -R guilingzhouyi-creator/Maint` 核验 SLSA 构建溯源。Maint 出厂保持网络中立（`enabled = false`）且零私有路径硬编码；本机差异统一落在 `<MAINT_HOME>\config\*.local.json`，升级永不覆盖。</sub>
 
 **2 · 探测本机画像**（纯只读，不会改动 `<MAINT_HOME>` 之外的任何系统设置）：
 
@@ -95,7 +95,7 @@ cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,m
 .\target\release\maint-dev.exe git preflight --full
 .\target\release\maint-dev.exe compat gate --format json
 .\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
-.\target\release\maint.exe deploy --source-bin-dir dist\maint-v1.1.0-win64\bin --home C:\Maintenance --force-restart-daemons --approve
+.\target\release\maint.exe deploy --source-bin-dir dist\maint-v1.3.0-win64\bin --home C:\Maintenance --force-restart-daemons --approve
 ```
 
 </details>

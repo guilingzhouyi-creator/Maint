@@ -782,7 +782,15 @@ fn clean_a4_pkg_caches(ctx: &mut CleanRunCtx<'_>) {
 }
 
 fn clean_a8_updaters(ctx: &mut CleanRunCtx<'_>) {
-    if let Ok(entries) = fs::read_dir(ctx.localapp) {
+    let mut scan_roots = vec![Path::new(ctx.localapp).to_path_buf()];
+    let programs_dir = Path::new(ctx.localapp).join("Programs");
+    if programs_dir.is_dir() {
+        scan_roots.push(programs_dir);
+    }
+    for base in scan_roots {
+        let Ok(entries) = fs::read_dir(&base) else {
+            continue;
+        };
         for ent in entries.flatten() {
             let p = ent.path();
             let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -1013,30 +1021,33 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
     let cut_7d = Utc::now() - Duration::days(7);
     let min_log_b = 5 * 1024 * 1024;
     for base in [Path::new(ctx.localapp), Path::new(ctx.appdata)] {
-        let Ok(vendors) = fs::read_dir(base) else {
-            continue;
-        };
-        for vend in vendors.flatten() {
-            let vp = vend.path();
-            if !vp.is_dir() {
+        let mut stack: Vec<(PathBuf, usize)> = vec![(base.to_path_buf(), 0)];
+        while let Some((cur, depth)) = stack.pop() {
+            let Ok(entries) = fs::read_dir(&cur) else {
                 continue;
-            }
-            let nm_low = vp
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if matches!(
-                nm_low.as_str(),
-                "temp" | "packages" | "winget" | "maint" | ".minecraft" | "saved games"
-            ) || nm_low.contains("terraria")
-            {
-                continue;
-            }
-            clean_aged_large_logs_flat_dir(ctx, &vp, cut_7d, min_log_b);
-            let lp = vp.join("logs");
-            if lp.is_dir() {
-                clean_aged_large_logs_flat_dir(ctx, &lp, cut_7d, min_log_b);
+            };
+            for ent in entries.flatten() {
+                let vp = ent.path();
+                if !ent.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()) {
+                    continue;
+                }
+                let nm_low = vp
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if matches!(
+                    nm_low.as_str(),
+                    "temp" | "packages" | "winget" | "maint" | ".minecraft" | "saved games"
+                ) || nm_low.contains("terraria")
+                    || ctx.policy.is_protected_path(&vp)
+                {
+                    continue;
+                }
+                clean_aged_large_logs_flat_dir(ctx, &vp, cut_7d, min_log_b);
+                if depth < 2 {
+                    stack.push((vp, depth + 1));
+                }
             }
         }
     }

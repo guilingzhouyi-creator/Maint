@@ -490,19 +490,7 @@ pub fn scan_dead_rust_toolchain_artifacts_with_projects(
     }
     if let Some(ref dr) = dev_root_opt {
         let cb = dr.join("cargo-build");
-        if let Ok(l1_rd) = fs::read_dir(&cb) {
-            for l1 in l1_rd.flatten() {
-                if l1.path().is_dir() {
-                    if let Ok(l2_rd) = fs::read_dir(l1.path()) {
-                        for l2 in l2_rd.flatten() {
-                            if l2.path().is_dir() {
-                                roots_to_check.push(l2.path());
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        roots_to_check.extend(super::scanners::discover_cargo_build_buckets(&cb));
     }
 
     let mut hits = Vec::new();

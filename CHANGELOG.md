@@ -7,6 +7,20 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Adaptive Multi-Level Hotspot Drill-Down & `$MFT` Arbitrary-Depth Leaf Probe (`maint-win32`, `maint-analytics`, `maint-core`)**:
+  - Added `probe_dir_hotspot_tree` and `select_adaptive_hotspot_nodes` (`filesystem_ntfs/nt_walk.rs`) using a single-pass `NEEDS_PARENT_DIR = false` kernel walk with 64-shard `FileId` dedup and bottom-up prefix roll-up so files deeper than `max_hotspot_depth` roll up cleanly with zero lost bytes.
+  - Added `discover_dev_hotspots` (`autogc/scanners.rs`), upgraded `scan_blind_spot_dirs` (`audit_findings.rs`) to drill through large `LocalAppData`/`Roaming` vendor containers (`Microsoft`, `Google`, `Programs`, etc.) instead of hiding nested bloat, upgraded `find_safe_program_cache_subdir` (`probe_engine.rs`) with multi-level hotspot fallback, and expanded `scan_dormant_tools` into vendor/tool containers.
+  - Added configurable probe depth fields to `AutoGcCfg` & `GitGcCfg` (`project_discovery_max_depth = 12`, `git_gc.max_discovery_depth = 12`, `git_gc.scan_nested_repos = true`, `cold_asset_max_depth = 16`, `hotspot_drilldown_depth = 8`), and added `MftArenaIndex::find_paths_by_leaf_names` (`usn_journal.rs`) for O(N) deep MFT leaf discovery.
+
+### Changed & Fixed
+- **Deep Recursive Probes, Cargo Bucket Discovery & Long-Path (`>260` char) Safety (`maint-core`, `maint-win32`, `maint-analytics`)**:
+  - Exposed zero-alloc `KernelEntryRef::depth` directly from `walk_kernel_tree_with`, fixed `workers == 0` in `walk_kernel_tree_with` / `collect_cold_wof_and_sparse` to resolve hardware-guarded multi-threading instead of pinning to 1 thread, and added `symlink_metadata_long_safe` / extended `\\?\` handling across `walk_kernel_tree_with` and `find_dangling_reparse_points`.
+  - Replaced unbounded call-stack recursion in `remove_dir_tree_clearing_readonly`, `collect_pdb_files_in`, and `dir_logical_size_pal` with explicit iterative stacks guarded against deep cycles/reparse loops.
+  - Replaced 3 duplicated hardcoded 2-level `<dev_root>\cargo-build` scanners with shared multi-depth `discover_cargo_build_buckets` (`1..=6` levels + target-triple layouts), expanded `match_root_from_dep_files` across all Cargo profiles (`collect_cargo_profile_dirs`), raised Kondo `dir_has_leaf_project_marker` prefix scan to `32 KiB`, upgraded `B5` stale `.venv` detection (`collect_dev_stale_venvs`) to multi-level kernel walk, and widened `A6`, `clean_a8_updaters`, `clean_a12_dumps_and_agy`, `.git` internal depth (`12`), and `audit/docs` (`max_depth = 4`).
+- **Kernel-Native Parallel Rule Matching (`maint-analytics`)**:
+  - Added direct `walk_kernel_tree_with` fast paths in `HostRuleEvaluator` for `AgedLogsAndBackups` and `GlobFiles` (avoiding per-dir `DirEntryMeta` allocations and unnecessary per-file WOF IOCTLs), parallelized multi-victim directory sizing via Rayon, and moved `collect_cold_wof_and_sparse` `is_file_locked` filtering post-walk.
+
 ## [1.2.0] - 2026-12-09
 
 ### Added

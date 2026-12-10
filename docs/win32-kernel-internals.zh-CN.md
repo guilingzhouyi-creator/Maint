@@ -40,8 +40,8 @@
 ### 目录扫描与 MFT 全卷索引
 
 - **顶层快速枚举（`list_top_level_entries_win32`）**：单遍 `FindFirstFileExW(LARGE_FETCH)` 一次获取文件名、属性、体积与 `FILETIME`（`%TEMP%` 提速 **18.9 倍**：`2005 ms -> 106 ms`）。
-- **统一原生 `NtQueryDirectoryFileEx` 工作窃取（`walk_kernel_tree_with`、`get_dir_stats_kernel`）**：直连 `ntdll!NtQueryDirectoryFileEx` 与纯 UTF-16 `\\?\` `crossbeam_deque` 队列，用紧凑 `u16` 子节点长度索引替代 `WalkWorkItem` 堆分配，对不看父路径的 `ParallelStatsSink`（`DirVisitSink::NEEDS_PARENT_DIR = false`）跳过 UTF-16→`PathBuf` 解码，内置云盘存根守卫（`FILE_ATTR_CLOUD_PLACEHOLDER_MASK`）及无锁盘符序列号缓存 `VOLUME_SERIAL_CACHE`（`[AtomicU64; 26]`）。
-- **MFT FRN Arena 与粘性 USN 游标**：高权限 NTFS 卷通过 `MFT_ENUM_DATA_V0` 构建前缀压缩 `MftArenaIndex` 并按父目录批量 `NtQueryDirectoryFileEx` 补齐属性；`< 0.1 ms` `FSCTL_QUERY_USN_JOURNAL` 游标追踪脏分区，ReFS 卷使用异步 `RefsDirWatcher`（`ReadDirectoryChangesW` + `OVERLAPPED` + `CancelIoEx`）。
+- **统一原生 `NtQueryDirectoryFileEx` 工作窃取（`walk_kernel_tree_with`、`get_dir_stats_kernel`、`probe_dir_hotspot_tree`）**：直连 `ntdll!NtQueryDirectoryFileEx` 与纯 UTF-16 `\\?\` `crossbeam_deque` 队列，零分配透传 `KernelEntryRef::depth`，并在 `ops.rs`、`find_dangling_reparse_points` 与 `ProbeIR` 中用 `symlink_metadata_long_safe` + 显式迭代栈（512 层防环上限）安全覆盖 `>260` 字符超长路径；不看父路径时通过 `NEEDS_PARENT_DIR = false` 跳过 `PathBuf` 解码，内置云盘存根守卫、`VOLUME_SERIAL_CACHE` 以及 64 分片硬链接去重的单遍多层级热点钻取引擎（`probe_dir_hotspot_tree` / `select_adaptive_hotspot_nodes`）。
+- **MFT FRN Arena 与粘性 USN 游标**：高权限 NTFS 卷通过 `MFT_ENUM_DATA_V0` 构建前缀压缩 `MftArenaIndex`（`stat_mft_parent_dirs_batch` 及跨任意深度 $O(N)$ `find_paths_by_leaf_names` 叶名定位）；`< 0.1 ms` `FSCTL_QUERY_USN_JOURNAL` 游标追踪脏分区，ReFS 卷使用异步 `RefsDirWatcher`（`ReadDirectoryChangesW` + `OVERLAPPED` + `CancelIoEx`）。
 
 ### 无损压缩、稀疏打孔、CoW 去重与离线 VHDX
 
