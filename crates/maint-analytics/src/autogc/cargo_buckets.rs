@@ -42,6 +42,43 @@ pub(super) struct CargoBucketScanOut<'a> {
     pub sidecar: &'a mut BTreeMap<String, Vec<String>>,
 }
 
+fn volume_drive_key(path: &Path) -> Option<String> {
+    let norm = maint_core::config::normalize_win_path(path);
+    let trimmed = norm.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        Some(format!("{}:", (bytes[0] as char).to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
+fn usn_covers_root_volume(root: &Path, dirty_prefixes: &[String]) -> bool {
+    let Some(root_drv) = volume_drive_key(root) else {
+        return false;
+    };
+    dirty_prefixes
+        .iter()
+        .any(|raw| volume_drive_key(Path::new(raw.trim())).is_some_and(|drv| drv == root_drv))
+}
+
+fn can_reuse_clean_dev_bucket(
+    bkt: &Path,
+    cached_bytes: u64,
+    soft_trim_cap_bytes: u64,
+    ent: &crate::scan_zones::ZoneAutoGcCacheEntry,
+) -> bool {
+    if cached_bytes <= soft_trim_cap_bytes.saturating_add(64 * BYTES_PER_MIB_U64) {
+        return true;
+    }
+    ent.candidates.iter().any(|c| {
+        Path::new(&c.path)
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&bkt.to_string_lossy())
+            && matches!(c.category.as_str(), "CargoSweep" | "OrphanBucket")
+    })
+}
+
 /// Scan Dev Drive `cargo-build/` buckets for cap trimming, orphaned buckets, and incremental session pruning.
 pub(super) fn scan_cargo_buckets_into(
     ctx: &CargoBucketScanCtx<'_>,
@@ -99,15 +136,19 @@ pub(super) fn scan_cargo_buckets_into(
             }
         }
     }
+    let usn_covers_root = usn_covers_root_volume(&cargo_build_root, usn_dirty_prefixes);
     let can_reuse_clean_buckets = !opts.force_cargo_sweep
         && watermark == "GREEN"
-        && !usn_dirty_prefixes.is_empty()
+        && usn_covers_root
         && cached_dev_zone.is_some_and(|ent| {
             !ent.cargo_bucket_bytes.is_empty()
                 && chrono::DateTime::parse_from_rfc3339(&ent.scanned_utc).is_ok_and(|dt| {
                     (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_hours() < 12
                 })
         });
+    let reuse_soft_cap_bytes = base_cap_mb
+        .min(red_soft_cap_mb)
+        .saturating_mul(BYTES_PER_MIB_U64);
     let mut dirty_buckets: Vec<PathBuf> = Vec::with_capacity(buckets.len());
     let mut cached_reused_bytes = 0u64;
     for bkt in buckets {
@@ -115,37 +156,37 @@ pub(super) fn scan_cargo_buckets_into(
         if can_reuse_clean_buckets
             && !crate::scan_zones::is_bucket_dirty_by_usn(&bkt, usn_dirty_prefixes)
         {
-            if let Some(cached_b) = cached_dev_zone.and_then(|ent| ent.cargo_bucket_bytes.get(&key))
+            if let Some((ent, cached_b)) = cached_dev_zone
+                .and_then(|ent| ent.cargo_bucket_bytes.get(&key).map(|b| (ent, *b)))
+                .filter(|(ent, b)| can_reuse_clean_dev_bucket(&bkt, *b, reuse_soft_cap_bytes, ent))
             {
-                cached_reused_bytes = cached_reused_bytes.saturating_add(*cached_b);
-                bucket_bytes_out.insert(key, *cached_b);
-                if let Some(ent) = cached_dev_zone {
-                    for cached_c in &ent.candidates {
-                        if Path::new(&cached_c.path)
-                            .to_string_lossy()
-                            .eq_ignore_ascii_case(&bkt.to_string_lossy())
-                        {
-                            let mut cloned = cached_c.clone();
-                            let old_id = cloned.id.clone();
-                            let new_id = alloc_id();
-                            cloned.id = new_id.clone();
-                            cloned.locked = cargo_busy;
-                            if cargo_busy {
-                                cloned.safe_auto = false;
-                            }
-                            if let Some(paths) = ent.sidecar.get(&old_id) {
-                                sidecar.insert(new_id.clone(), paths.clone());
-                                if let Some(meta_obj) = cloned.action_meta.as_object_mut() {
-                                    if meta_obj.contains_key("sidecarRef") {
-                                        meta_obj.insert(
-                                            "sidecarRef".to_owned(),
-                                            json!(format!("autogc-paths.json#{new_id}")),
-                                        );
-                                    }
+                cached_reused_bytes = cached_reused_bytes.saturating_add(cached_b);
+                bucket_bytes_out.insert(key, cached_b);
+                for cached_c in &ent.candidates {
+                    if Path::new(&cached_c.path)
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&bkt.to_string_lossy())
+                    {
+                        let mut cloned = cached_c.clone();
+                        let old_id = cloned.id.clone();
+                        let new_id = alloc_id();
+                        cloned.id = new_id.clone();
+                        cloned.locked = cargo_busy;
+                        if cargo_busy {
+                            cloned.safe_auto = false;
+                        }
+                        if let Some(paths) = ent.sidecar.get(&old_id) {
+                            sidecar.insert(new_id.clone(), paths.clone());
+                            if let Some(meta_obj) = cloned.action_meta.as_object_mut() {
+                                if meta_obj.contains_key("sidecarRef") {
+                                    meta_obj.insert(
+                                        "sidecarRef".to_owned(),
+                                        json!(format!("autogc-paths.json#{new_id}")),
+                                    );
                                 }
                             }
-                            candidates.push(cloned);
                         }
+                        candidates.push(cloned);
                     }
                 }
                 continue;
@@ -552,5 +593,32 @@ mod tests {
             matched.as_ref().map(|(n, _)| n.as_str()),
             Some("fractal-git")
         );
+    }
+
+    #[test]
+    fn cross_volume_usn_blindspot_never_skips_refs_dev_drive_buckets() {
+        let c_dirty = vec![r"C:\Users\demo\AppData\Local\Temp\pkg".to_owned()];
+        assert!(!usn_covers_root_volume(
+            Path::new(r"R:\cargo-build"),
+            &c_dirty
+        ));
+        assert!(usn_covers_root_volume(
+            Path::new(r"C:\cargo-build"),
+            &c_dirty
+        ));
+        let r_dirty = vec![r"R:\cargo-build\47\c1462c5cad47e9\debug".to_owned()];
+        assert!(usn_covers_root_volume(
+            Path::new(r"R:\cargo-build"),
+            &r_dirty
+        ));
+
+        let bkt = Path::new(r"R:\cargo-build\47\c1462c5cad47e9");
+        let empty_cache = crate::scan_zones::ZoneAutoGcCacheEntry::default();
+        assert!(!can_reuse_clean_dev_bucket(
+            bkt,
+            79 * BYTES_PER_GIB_U64,
+            4096 * BYTES_PER_MIB_U64,
+            &empty_cache,
+        ));
     }
 }

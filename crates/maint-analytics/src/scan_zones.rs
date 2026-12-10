@@ -662,7 +662,13 @@ pub fn select_dynamic_zones_with_dirty_prefixes_and_volumes<T: ZoneMetaView>(
                     let mut all_quiet = !zone_dirty_hit && !d_vol;
                     let mut churn = false;
                     let mut matched_non_sys = false;
+                    let sys_jid = ent.prev_usn_journal_id();
                     for (drv, prev_head) in prev_vols {
+                        // Exclude the OS system volume journal when evaluating Dev Drive USN coverage
+                        // so a quiet C: NTFS journal never masks an active ReFS Dev Drive (e.g. R:).
+                        if sys_jid.is_some_and(|id| id == prev_head.journal_id) {
+                            continue;
+                        }
                         if let Some(cur_head) = cur_vols.get(drv) {
                             matched_non_sys = true;
                             if cur_head.journal_id != prev_head.journal_id
@@ -687,19 +693,12 @@ pub fn select_dynamic_zones_with_dirty_prefixes_and_volumes<T: ZoneMetaView>(
                     if matched_non_sys {
                         (adv, all_quiet, churn)
                     } else {
-                        (
-                            custom_prefix_hit || zone_dirty_hit,
-                            !zone_dirty_hit && !d_vol,
-                            false,
-                        )
+                        // ReFS Dev Drive lacks a USN journal: never mark `quiet=true` to double TTL.
+                        (custom_prefix_hit || zone_dirty_hit, false, false)
                     }
                 } else {
-                    // Dev Drives are commonly ReFS (no NTFS USN journal): rely on explicit prefix hits or volume delta rather than faking permanent USN churn.
-                    (
-                        custom_prefix_hit || zone_dirty_hit,
-                        !zone_dirty_hit && !d_vol,
-                        false,
-                    )
+                    // Dev Drives are commonly ReFS (no NTFS USN journal): never mark `quiet=true` to double TTL.
+                    (custom_prefix_hit || zone_dirty_hit, false, false)
                 };
                 if !zone.uses_dev_drive {
                     if let (Some(cur_vols), Some(prev_vols)) =
@@ -1161,5 +1160,68 @@ mod tests {
         let policy = maint_core::config::Policy::default();
         let mask = build_usn_dirty_zone_mask(&[r"C:\Users\u\.m2\repository".to_owned()], &policy);
         assert_ne!(mask & ZONE_BIT_CACHES_BLINDSPOT, 0);
+    }
+
+    #[test]
+    fn refs_dev_drive_without_non_sys_usn_does_not_double_ttl_at_13h() {
+        let now = Utc::now();
+        let cfg = ScanZoneCfg::default();
+        let mut prev_vols = BTreeMap::new();
+        prev_vols.insert(
+            "C:".to_owned(),
+            UsnJournalHead {
+                journal_id: 777,
+                next_usn: 10_000,
+                lowest_valid_usn: 0,
+            },
+        );
+        let mut cache: BTreeMap<String, ZoneAutoGcCacheEntry> = BTreeMap::new();
+        for z in ScanZone::all() {
+            let age = if z == ScanZone::DevDrive {
+                // 13h exceeds default 12h TTL; only doubled 24h TTL would wrongly skip DevDrive.
+                Duration::hours(13)
+            } else {
+                Duration::minutes(5)
+            };
+            cache.insert(
+                z.as_str().to_owned(),
+                ZoneAutoGcCacheEntry {
+                    scanned_utc: (now - age).to_rfc3339(),
+                    system_free_gb: Some(150.0),
+                    dev_free_gb: Some(40.0),
+                    usn_journal_id: Some(777),
+                    usn_next: Some(10_000),
+                    volume_usn_heads: prev_vols.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+        let zones = builtin_recognition_zones(&cfg);
+        let mut cursor = 0usize;
+        let sel = select_dynamic_zones_with_dirty_prefixes_and_volumes(
+            &cache,
+            &mut cursor,
+            &zones,
+            None,
+            &ZoneProbeInput {
+                cfg: &cfg,
+                now_utc: now,
+                system_free_gb: 150.0,
+                dev_free_gb: Some(40.0),
+                force_all: false,
+                emergency: false,
+                defer_heavy: false,
+                has_dev_drive: true,
+                system_usn_head: Some(UsnJournalHead {
+                    journal_id: 777,
+                    next_usn: 10_100,
+                    lowest_valid_usn: 0,
+                }),
+            },
+            0,
+            &[],
+            Some(&prev_vols),
+        );
+        assert!(sel.scan_zone_ids.contains(&ZONE_DEV_DRIVE.to_owned()));
     }
 }
