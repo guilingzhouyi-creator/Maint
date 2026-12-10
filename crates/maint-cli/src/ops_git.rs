@@ -260,6 +260,10 @@ pub(crate) fn run_git_install_hooks(
             available: tool_is_available("cargo", &["llvm-cov", "--version"]),
         },
         GitToolReadiness {
+            tool: "typos".to_owned(),
+            available: tool_is_available("typos", &["--version"]),
+        },
+        GitToolReadiness {
             tool: "zizmor".to_owned(),
             available: tool_is_available("zizmor", &["--version"]),
         },
@@ -497,6 +501,58 @@ pub(crate) fn run_git_preflight(main_dir: &Path, full: bool) -> anyhow::Result<G
                     "--no-fail-fast",
                 ],
             )?);
+            checks.push(run_step_cmd(
+                &root,
+                "cargo-test-analytics-dedup",
+                "cargo",
+                &[
+                    "test",
+                    "-p",
+                    "maint-analytics",
+                    "--features",
+                    "dedup",
+                    "--quiet",
+                ],
+            )?);
+            checks.push(run_step_cmd(
+                &root,
+                "cargo-test-sessions-sqlite",
+                "cargo",
+                &[
+                    "test",
+                    "-p",
+                    "maint-sessions",
+                    "--features",
+                    "sqlite-sessions",
+                    "--quiet",
+                ],
+            )?);
+            checks.push(run_step_cmd(
+                &root,
+                "cargo-test-user-daemon",
+                "cargo",
+                &[
+                    "test",
+                    "-p",
+                    "maintd-user",
+                    "--features",
+                    "testing",
+                    "--quiet",
+                ],
+            )?);
+            checks.push(run_step_cmd(
+                &root,
+                "cargo-test-sys-daemon",
+                "cargo",
+                &[
+                    "test",
+                    "-p",
+                    "maintd-sys",
+                    "--features",
+                    "testing",
+                    "--quiet",
+                ],
+            )?);
         }
     } else {
         checks.push(run_step_cmd(
@@ -568,6 +624,160 @@ pub(crate) fn run_git_preflight(main_dir: &Path, full: bool) -> anyhow::Result<G
         ),
     });
 
+    let baseline_file = root.join("benches").join("baseline.json");
+    if baseline_file.is_file() {
+        let sw_bl = Instant::now();
+        let origin_ref =
+            git_stdout_trim(&root, &["rev-parse", "--verify", "--quiet", "origin/main"])
+                .ok()
+                .map(|_| "origin/main".to_owned());
+        let bl_res =
+            crate::bench_baseline::check_baseline_contract(&baseline_file, origin_ref.as_deref());
+        let (ok, detail) = match bl_res {
+            Ok(rep) if rep.ok => (
+                true,
+                format!(
+                    "{} metrics, tightened={}, added={}, violations=0",
+                    rep.total_metrics, rep.tightened_count, rep.added_count
+                ),
+            ),
+            Ok(rep) => (false, rep.violations.join("; ")),
+            Err(err) => (false, format!("baseline check error: {err}")),
+        };
+        checks.push(GitGateCheck {
+            name: "bench-baseline-lock".to_owned(),
+            ok,
+            skipped: false,
+            duration_ms: sw_bl.elapsed().as_millis() as u64,
+            detail,
+        });
+    }
+
+    let sw_tree = Instant::now();
+    let tree_rules: &[(&str, &[&str], &[&str])] = &[
+        (
+            "maint-core",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maint-core",
+                "--all-features",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &["windows ", "windows-sys ", "winreg "],
+        ),
+        (
+            "maintd-user",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maintd-user",
+                "--features",
+                "mimalloc-alloc",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "rusqlite ",
+                "libsqlite3-sys ",
+                "zstd ",
+                "blake3 ",
+                "fastcdc ",
+                "parking_lot ",
+            ],
+        ),
+        (
+            "maintd-sys",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maintd-sys",
+                "--all-features",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "maint-analytics ",
+                "maint-sessions ",
+                "rusqlite ",
+                "rayon ",
+                "zstd ",
+                "blake3 ",
+            ],
+        ),
+        (
+            "maint-cli",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maint-cli",
+                "--features",
+                "mimalloc-alloc",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &["parking_lot "],
+        ),
+    ];
+    let mut tree_violations = Vec::new();
+    for (pkg, args, banned) in tree_rules {
+        match hidden_command("cargo")
+            .current_dir(&root)
+            .args(*args)
+            .output()
+        {
+            Ok(out) if out.status.success() => {
+                let txt = String::from_utf8_lossy(&out.stdout);
+                for b in *banned {
+                    let needle = b.trim();
+                    if txt
+                        .lines()
+                        .any(|ln| ln.split_whitespace().next() == Some(needle))
+                    {
+                        tree_violations.push(format!("{pkg} leaked forbidden dep `{needle}`"));
+                    }
+                }
+            }
+            Ok(out) => tree_violations.push(format!(
+                "cargo tree {pkg} failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )),
+            Err(err) => tree_violations.push(format!("cargo tree {pkg} error: {err}")),
+        }
+    }
+    checks.push(GitGateCheck {
+        name: "crate-isolation-tree".to_owned(),
+        ok: tree_violations.is_empty(),
+        skipped: false,
+        duration_ms: sw_tree.elapsed().as_millis() as u64,
+        detail: if tree_violations.is_empty() {
+            "maint-core/maintd-user/maintd-sys/maint-cli isolation verified".to_owned()
+        } else {
+            tree_violations.join("; ")
+        },
+    });
+
     if root.join("deny.toml").is_file() && tool_is_available("cargo-deny", &["--version"]) {
         checks.push(run_step_cmd(
             &root,
@@ -598,6 +808,24 @@ pub(crate) fn run_git_preflight(main_dir: &Path, full: bool) -> anyhow::Result<G
             "cargo-machete",
             "cargo",
             &["machete", "--skip-target-dir"],
+        )?);
+    }
+
+    if tool_is_available("typos", &["--version"]) && root.join("typos.toml").is_file() {
+        checks.push(run_step_cmd(
+            &root,
+            "typos",
+            "typos",
+            &["--config", "typos.toml"],
+        )?);
+    }
+
+    if tool_is_available("actionlint", &["--version"]) && root.join(".github/workflows").is_dir() {
+        checks.push(run_step_cmd(
+            &root,
+            "actionlint-workflows",
+            "actionlint",
+            &[],
         )?);
     }
 

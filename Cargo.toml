@@ -47,6 +47,15 @@ mem_forget = "deny"
 rc_mutex = "deny"
 redundant_clone = "deny"
 zero_sized_map_values = "deny"
+needless_continue = "deny"
+empty_structs_with_brackets = "deny"
+rest_pat_in_fully_bound_structs = "deny"
+rc_buffer = "deny"
+flat_map_option = "deny"
+cloned_instead_of_copied = "deny"
+manual_assert = "deny"
+unused_async = "deny"
+unnecessary_safety_comment = "deny"
 
 [workspace.dependencies]
 maint-core = { path = "crates/maint-core" }

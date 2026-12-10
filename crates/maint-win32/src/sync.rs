@@ -109,7 +109,7 @@ impl NamedMutex {
                 _not_send_sync: std::marker::PhantomData,
             }));
         }
-        // SAFETY: capture WaitForSingleObject last error BEFORE CloseHandle overwrites it.
+        // Capture WaitForSingleObject last error BEFORE CloseHandle overwrites it.
         let wait_err = if wait_rc == WAIT_FAILED {
             // SAFETY: capture `GetLastError` immediately after `WAIT_FAILED` before `CloseHandle`.
             unsafe { GetLastError() }

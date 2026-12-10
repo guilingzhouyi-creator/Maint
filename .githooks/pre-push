@@ -43,23 +43,37 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --quiet
 
-# 3. Compat, architecture isolation, changelog, and docs gates
+# 3. Compat, architecture isolation, changelog, baseline-lock, and docs gates
 cargo run --bin maint-dev --features dev-ops -- compat gate --format json >/dev/null
 cargo run --bin maint-dev --features dev-ops -- changelog lint --strict-version --format json >/dev/null
+cargo run --bin maint-dev --features dev-ops -- bench --check-baseline --format json >/dev/null
+if command -v typos >/dev/null 2>&1 && [ -f "typos.toml" ]; then
+    typos --config typos.toml
+fi
 
 # 4. Tests (prefer cargo-nextest when installed; keep isolated feature profiles covered)
 if [ "${SKIP_PRE_PUSH_TESTS:-0}" != "1" ]; then
     if command -v cargo-nextest >/dev/null 2>&1; then
         cargo nextest run --workspace --features maint-core/testing --no-fail-fast
         cargo test --doc --workspace
+        cargo nextest run -p maint-cli --features testing --no-fail-fast
+        cargo nextest run -p maint-cli --features dev-ops --no-fail-fast
     else
         cargo test --workspace --features maint-core/testing --no-fail-fast
+        cargo test -p maint-cli --features "testing,dev-ops" --quiet
     fi
     cargo test -p maint-analytics --no-default-features --lib
     cargo test -p maint-analytics --features dedup --quiet
+    cargo test -p maint-sessions --features sqlite-sessions --quiet
+    cargo test -p maintd-user --features testing --quiet
+    cargo test -p maintd-sys --features testing --quiet
 fi
 
-# 5. Supply-chain & unused-dependency checks when tools are installed
+# 5. Transitive dependency isolation, supply-chain & unused-dependency checks
+cargo tree --locked -p maint-core --all-features --edges normal --prefix none --format "{p}" | (! grep -E -q '^(windows|windows-sys|winreg) ')
+cargo tree --locked -p maintd-user --features mimalloc-alloc --edges normal --prefix none --format "{p}" | (! grep -E -q '^(rusqlite|libsqlite3-sys|zstd|blake3|fastcdc|parking_lot) ')
+cargo tree --locked -p maintd-sys --all-features --edges normal --prefix none --format "{p}" | (! grep -E -q '^(maint-analytics|maint-sessions|rusqlite|rayon|zstd|blake3) ')
+cargo tree --locked -p maint-cli --features mimalloc-alloc --edges normal --prefix none --format "{p}" | (! grep -E -q '^parking_lot ')
 if [ -f "deny.toml" ] && command -v cargo-deny >/dev/null 2>&1; then
     cargo deny check
 fi

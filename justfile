@@ -30,11 +30,21 @@ test:
     cargo test -p maintd-sys --features testing --quiet
     cargo test -p maint-cli --features "testing,dev-ops" --quiet
 
-# Enforce compatibility sunset gate, changelog, and docs contracts
+# Enforce compatibility sunset gate, changelog, baseline-lock, and docs contracts
 contracts:
     cargo run --bin maint-dev --features dev-ops -- compat gate --format json
     cargo run --bin maint-dev --features dev-ops -- changelog lint --strict-version --format json
+    cargo run --bin maint-dev --features dev-ops -- bench --check-baseline --format json
     cargo run --bin maint -- docs-verify --setup-dir . --format json
+
+# Validate benchmark gradient invariants and guard against SLA relaxation
+bench-check base="origin/main":
+    cargo run --bin maint-dev --features dev-ops -- bench --check-baseline --base {{base}} --format json
+
+# Run typos & supply-chain checks when host tools are installed
+hygiene:
+    if (Get-Command typos -ErrorAction SilentlyContinue) { typos --config typos.toml }
+    if (Get-Command cargo-deny -ErrorAction SilentlyContinue) { cargo deny check }
 
 # Compare compatibility layer governance against git base ref
 compat-diff base="origin/main":

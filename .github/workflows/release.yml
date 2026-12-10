@@ -109,6 +109,8 @@ jobs:
           Copy-Item -LiteralPath '.\target\release-dev\maint-dev.exe' -Destination $runnerExe -Force
           & $runnerExe compat gate --format json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $runnerExe bench --check-baseline --format json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($isKeepMode) {
             cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -218,7 +218,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           cargo llvm-cov nextest --profile ci --workspace --features maint-core/testing --lcov --output-path lcov.info
-          $covTxt = cargo llvm-cov report --summary-only --fail-under-lines 50
+          $covTxt = cargo llvm-cov report --summary-only --fail-under-lines 52
           Write-Output $covTxt
           if (Test-Path env:GITHUB_STEP_SUMMARY) {
             "### LLVM Coverage Summary" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
@@ -306,6 +306,7 @@ jobs:
 
           Invoke-ContractCmd 'compat-gate' $maintDev @('compat', 'gate', '--sarif', 'compat-results.sarif', '--markdown-out', 'compat-summary.md', '--format', 'json')
           Invoke-ContractCmd 'changelog-lint' $maintDev @('changelog', 'lint', '--strict-version', '--format', 'json')
+          Invoke-ContractCmd 'bench-baseline-lock' $maintDev @('bench', '--check-baseline', '--format', 'json')
           Invoke-ContractCmd 'docs-verify' $maint @('docs-verify', '--setup-dir', '.', '--format', 'json')
 
           # Enforce release binary size SLA bounds from benches/baseline.json (Binary Lean Gate)

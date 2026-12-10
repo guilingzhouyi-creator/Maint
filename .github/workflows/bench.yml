@@ -25,6 +25,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install Rust stable toolchain
@@ -42,18 +43,22 @@ jobs:
           cargo build --release --locked -p maintd-sys --bin maintd-sys --features mimalloc-alloc
           cargo build --profile release-dev --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
 
-      - name: Run pure-Rust workspace microbenchmarks
-        run: |
-          cargo bench -p maint-core
-          cargo bench -p maint-win32
-          cargo bench -p maint-sessions
-          cargo bench -p maint-analytics
-
-      - name: Run sandboxed binary & CLI SLA gate
+      - name: Enforce baseline anti-relaxation lock & 3-layer micro/sandbox gradient SLA gate
         shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           $ErrorActionPreference = 'Stop'
-          .\target\release-dev\maint-dev.exe bench --sandbox-only --skip-micro --exe-path .\target\release\maint.exe --iterations 3 --out-json bench-report.json --out-md bench-report.md
+          if ($env:EVENT_NAME -eq 'pull_request' -and -not [string]::IsNullOrWhiteSpace($env:BASE_REF)) {
+            git fetch origin $env:BASE_REF --depth=1
+            .\target\release-dev\maint-dev.exe bench --check-baseline --base "origin/$($env:BASE_REF)" --format json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            .\target\release-dev\maint-dev.exe bench --check-baseline --format json
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          .\target\release-dev\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe --iterations 3 --out-json bench-report.json --out-md bench-report.md
 
       - name: Publish benchmark summary
         if: always()

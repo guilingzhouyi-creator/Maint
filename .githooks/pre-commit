@@ -83,11 +83,21 @@ if [ -n "$RS_FILES" ] && command -v rustfmt >/dev/null 2>&1; then
 fi
 
 # 4. Incremental compat & isolation gate when maint-dev is already built
-CODE_OR_POLICY="$(printf '%s\n' "$STAGED" | grep -E '^(crates/|Cargo\.toml$|deny\.toml$|justfile$|\.github/|\.githooks/)' || true)"
+CODE_OR_POLICY="$(printf '%s\n' "$STAGED" | grep -E '^(crates/|Cargo\.toml$|deny\.toml$|[Jj]ustfile$|\.github/|\.githooks/)' || true)"
 if [ -n "$CODE_OR_POLICY" ]; then
     if [ -x "$REPO_ROOT/target/release-dev/maint-dev.exe" ]; then
         "$REPO_ROOT/target/release-dev/maint-dev.exe" compat diff --base HEAD --format json >/dev/null
     elif [ -x "$REPO_ROOT/target/debug/maint-dev.exe" ]; then
         "$REPO_ROOT/target/debug/maint-dev.exe" compat diff --base HEAD --format json >/dev/null
+    fi
+fi
+
+# 5. Baseline SLA anti-relaxation gate when benches/baseline.json is staged
+BASELINE_STAGED="$(printf '%s\n' "$STAGED" | grep -E '^benches/baseline\.json$' || true)"
+if [ -n "$BASELINE_STAGED" ]; then
+    if [ -x "$REPO_ROOT/target/release-dev/maint-dev.exe" ]; then
+        "$REPO_ROOT/target/release-dev/maint-dev.exe" bench --check-baseline --base HEAD --format json >/dev/null
+    elif [ -x "$REPO_ROOT/target/debug/maint-dev.exe" ]; then
+        "$REPO_ROOT/target/debug/maint-dev.exe" bench --check-baseline --base HEAD --format json >/dev/null
     fi
 fi

@@ -633,7 +633,7 @@ fn decode_wide_ptr_ascii_or_string(
         len += 1;
     }
     if is_ascii && len < ascii_buf.len() {
-        // SAFETY: all bytes copied into `ascii_buf[..len]` are `< 0x80` (valid ASCII/UTF-8).
+        // Guarantee: all bytes copied into `ascii_buf[..len]` are `< 0x80` (valid ASCII/UTF-8).
         if let Ok(s) = std::str::from_utf8(&ascii_buf[..len]) {
             return Ok(s);
         }

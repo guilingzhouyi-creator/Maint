@@ -203,7 +203,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>, bool)> 
                     break;
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(_) => break,
         }
     }
@@ -237,7 +237,7 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>, bool)> 
         match stream.read(&mut chunk[..want]) {
             Ok(0) => break,
             Ok(n) => body.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(_) => break,
         }
     }

@@ -582,7 +582,7 @@ pub fn utf16_decode_compact(units: &[u16]) -> maint_core::CompactName {
         for (dst, &u) in buf[..units.len()].iter_mut().zip(units.iter()) {
             *dst = u as u8;
         }
-        // SAFETY: `utf16_is_ascii` checked above, so `&buf[..units.len()]` is valid ASCII UTF-8.
+        // Guarantee: `utf16_is_ascii` checked above, so `&buf[..units.len()]` is valid ASCII UTF-8.
         if let Ok(s) = std::str::from_utf8(&buf[..units.len()]) {
             return maint_core::CompactName::from_str_slice(s);
         }
