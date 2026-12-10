@@ -19,9 +19,13 @@ use std::path::{Path, PathBuf};
 
 pub(crate) use releases::{run_releases_list, run_releases_show};
 pub(crate) use rollback::run_deploy_rollback;
+#[cfg(feature = "dev-ops")]
+use stage::maybe_run_predeploy_bench;
+#[cfg(feature = "dev-ops")]
+pub(crate) use stage::verify_clean_prod_binary_surface;
 use stage::{
-    append_deploy_ledger_to_sync, maybe_run_predeploy_bench, resolve_deploy_source_bin_dir,
-    stage_and_verify_binaries, stage_docs_configs_and_ledger,
+    append_deploy_ledger_to_sync, resolve_deploy_source_bin_dir, stage_and_verify_binaries,
+    stage_docs_configs_and_ledger,
 };
 use uac_exec::{
     execute_staged_uac_plan, is_dir_writable_probe, record_deploy_audit,
@@ -43,6 +47,7 @@ pub(crate) struct DeployOpts {
     pub include_elevated_tasks: bool,
     pub with_statistics: bool,
     pub without_statistics: bool,
+    #[cfg(feature = "dev-ops")]
     pub run_bench: bool,
     pub rollback: bool,
     pub rollback_gen: Option<String>,
@@ -231,6 +236,7 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
 
     let (maint_ver, staged_bins) =
         stage_and_verify_binaries(&source_bin_dir, &stage_bin, catalog::CORE_BINARIES)?;
+    #[cfg(feature = "dev-ops")]
     maybe_run_predeploy_bench(opts, &src_maint, &pol_cfg)?;
 
     let stamp = maint_core::utc_compact_iso_stamp();

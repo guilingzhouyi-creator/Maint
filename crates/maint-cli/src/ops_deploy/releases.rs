@@ -23,7 +23,12 @@ fn parse_github_owner_repo(repo_url: &str) -> Option<(String, String)> {
 pub(super) fn verify_archive_sha256_sidecar(archive_path: &Path) -> anyhow::Result<()> {
     let sidecar = PathBuf::from(format!("{}.sha256", archive_path.display()));
     if !sidecar.is_file() {
-        return Ok(());
+        return Err(MaintError::InvalidConfig(format!(
+            "missing required SHA-256 sidecar `{}` for archive {}",
+            sidecar.display(),
+            archive_path.display()
+        ))
+        .into());
     }
     let raw = read_utf8_no_bom(&sidecar)?;
     let expected = raw
@@ -166,28 +171,36 @@ pub(super) fn prepare_release_source_dir(
         &pol_cfg.network_profile.http_client,
     )?;
 
-    if let Some(sha_asset) = assets.iter().find(|a| {
-        a.get("name")
-            .and_then(Value::as_str)
-            .is_some_and(|n| n == format!("{zip_name}.sha256"))
-    }) {
-        if let Some(sha_url) = sha_asset
-            .get("browser_download_url")
-            .and_then(Value::as_str)
-        {
-            let sha_path = stage_parent.join(format!("{zip_name}.sha256"));
-            let _ = winhttp_download_to_file(
-                sha_url,
-                &sha_path,
-                proxy.as_deref(),
-                Some("User-Agent: Maint-Updater/1.0"),
-                15_000,
-                16 * 1024,
-                &pol_cfg.network_profile.http_client,
-            )?;
-            verify_archive_sha256_sidecar(&zip_path)?;
-        }
-    } else if actual_sha.is_empty() {
+    let sha_asset = assets
+        .iter()
+        .find(|a| {
+            a.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n == format!("{zip_name}.sha256"))
+        })
+        .ok_or_else(|| {
+            MaintError::InvalidConfig(format!(
+                "GitHub release asset `{zip_name}` missing required `{zip_name}.sha256` checksum"
+            ))
+        })?;
+    let sha_url = sha_asset
+        .get("browser_download_url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            MaintError::InvalidConfig("checksum asset missing download URL".to_owned())
+        })?;
+    let sha_path = stage_parent.join(format!("{zip_name}.sha256"));
+    let _ = winhttp_download_to_file(
+        sha_url,
+        &sha_path,
+        proxy.as_deref(),
+        Some("User-Agent: Maint-Updater/1.0"),
+        15_000,
+        16 * 1024,
+        &pol_cfg.network_profile.http_client,
+    )?;
+    verify_archive_sha256_sidecar(&zip_path)?;
+    if actual_sha.is_empty() {
         return Err(MaintError::InvalidConfig("downloaded ZIP SHA-256 empty".to_owned()).into());
     }
     Ok(zip_path)

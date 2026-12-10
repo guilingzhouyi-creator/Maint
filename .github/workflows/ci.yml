@@ -61,7 +61,9 @@ jobs:
           actionlint
           cargo tree --locked -p maint-core --all-features | (! grep -E -q '(^| )(windows|windows-sys|winreg) ')
           cargo tree --locked -p maintd-user --no-default-features | (! grep -E -q '(^| )(rusqlite|libsqlite3-sys|zstd|blake3|fastcdc) ')
+          cargo tree --locked -p maintd-user --features mimalloc-alloc | (! grep -E -q '(^| )(rusqlite|libsqlite3-sys|zstd|blake3|fastcdc) ')
           cargo tree --locked -p maintd-sys --all-features | (! grep -E -q '(^| )(maint-analytics|maint-sessions|rusqlite|rayon|zstd|blake3) ')
+          cargo tree --locked -p maint-cli --features mimalloc-alloc --edges normal | (! grep -E -q '(^| )(parking_lot) ')
 
       - name: Verify maint-core OS-agnostic portability on Linux
         run: cargo test --locked -p maint-core --all-features
@@ -260,7 +262,8 @@ jobs:
       - name: Build isolated stripped release binaries & maint-dev
         run: |
           cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
-          cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
+          cargo build --release --locked -p maintd-user --bin maintd-user --features mimalloc-alloc
+          cargo build --release --locked -p maintd-sys --bin maintd-sys --features mimalloc-alloc
           cargo build --profile release-dev --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
 
       - name: Compile workspace microbenchmarks

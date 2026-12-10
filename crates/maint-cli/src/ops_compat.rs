@@ -30,18 +30,23 @@ fn collect_changed_paths(repo_root: &Path, base_ref: &str) -> anyhow::Result<BTr
         .output()
         .is_ok_and(|o| o.status.success());
 
-    if has_base {
-        let range = format!("{base_ref}...HEAD");
-        let out = hidden_command("git")
-            .current_dir(repo_root)
-            .args(["diff", "--name-only", &range])
-            .output()?;
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let rel = line.trim().replace('\\', "/");
-                if !rel.is_empty() {
-                    paths.insert(rel);
-                }
+    if !has_base {
+        return Err(MaintError::InvalidConfig(format!(
+            "git base ref `{base_ref}` could not be verified (shallow clone or missing ref)"
+        ))
+        .into());
+    }
+
+    let range = format!("{base_ref}...HEAD");
+    let out = hidden_command("git")
+        .current_dir(repo_root)
+        .args(["diff", "--name-only", &range])
+        .output()?;
+    if out.status.success() {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let rel = line.trim().replace('\\', "/");
+            if !rel.is_empty() {
+                paths.insert(rel);
             }
         }
     }
@@ -103,10 +108,4 @@ pub(crate) fn run_compat_audit_with_opts(
     }
     let code = if !fail_on_breach || report.ok { 0 } else { 30 };
     Ok((code, report))
-}
-
-// ALLOW_REASON: retained convenience wrapper for default zero-arg compat callers.
-#[allow(dead_code)]
-pub(crate) fn run_compat_audit(fail_on_breach: bool) -> anyhow::Result<(i32, CompatAuditReport)> {
-    run_compat_audit_with_opts(fail_on_breach, None, None, None)
 }

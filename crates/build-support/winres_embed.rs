@@ -211,6 +211,12 @@ pub fn emit(original_filename: &str, file_description: &str, require_admin_in_re
     };
 
     if !compiled {
+        if env::var("PROFILE").as_deref() == Ok("release") {
+            println!(
+                "cargo:error=Missing Windows resource compiler for `{env_name}` in release build: cannot omit PE manifest/VERSIONINFO for {original_filename}"
+            );
+            std::process::exit(1);
+        }
         println!(
             "cargo:warning=No Windows resource compiler available for {env_name}; skipping PE manifest/VERSIONINFO embedding for {original_filename}"
         );

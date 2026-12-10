@@ -35,7 +35,32 @@ fn contains_dev_leak(raw: &str) -> bool {
         || low.contains("/target/release/")
         || low.contains(r"\.cargo\registry\")
         || low.contains("/.cargo/registry/")
+        || low.contains(r"r:\")
+        || low.contains("r:/")
+        || low.contains(r"c:\code")
+        || low.contains("c:/code")
         || low.contains("dev-memory")
+}
+
+fn collect_ps1_files_recursive(dir: &Path, hits: &mut Vec<String>) {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if !matches!(name, ".git" | ".deploy-backup") {
+                collect_ps1_files_recursive(&p, hits);
+            }
+        } else if p
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+        {
+            hits.push(p.display().to_string());
+        }
+    }
 }
 
 pub(crate) fn contains_self_test(raw: &str) -> bool {
@@ -140,6 +165,13 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
             leftover_sync.join(", ")
         ),
     );
+    check(
+        !bin_dir.join(catalog::BIN_MAINT_DEV_EXE).exists(),
+        format!(
+            "Production bin\\ must NOT contain developer binary {}",
+            catalog::BIN_MAINT_DEV_EXE
+        ),
+    );
 
     {
         let shim = "Invoke-Audit.ps1";
@@ -195,6 +227,14 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
                 &["changelog", "--help"][..],
                 "changelog --help (stripped dev-ops domain)",
             ),
+            (
+                &["compat", "--help"][..],
+                "compat --help (stripped dev-ops domain)",
+            ),
+            (
+                &["git", "--help"][..],
+                "git --help (stripped dev-ops domain)",
+            ),
         ] {
             let probe = run_cmd_capture(&maint_exe, args);
             check(
@@ -205,6 +245,13 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
                 ),
             );
         }
+        let deploy_help = run_cmd_capture(&maint_exe, &["deploy", "--help"]);
+        check(
+            deploy_help
+                .as_ref()
+                .is_ok_and(|(c, t)| *c == 0 && !t.contains("--run-bench")),
+            "Production maint deploy --help leaked dev-ops --run-bench flag".to_owned(),
+        );
     }
     if user_exe.is_file() {
         let uhelp = run_cmd_capture(&user_exe, &["--help"]);
@@ -214,22 +261,30 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
                 .is_ok_and(|(c, t)| *c == 0 && !contains_self_test(t)),
             "Production maintd-user --help leaked --self-test flag".to_owned(),
         );
+        let ust = run_cmd_capture(&user_exe, &["--self-test"]);
+        check(
+            ust.as_ref().is_ok_and(|(c, _)| *c == 2),
+            format!(
+                "Production maintd-user --self-test should exit 2, got {:?}",
+                ust.map(|(c, _)| c)
+            ),
+        );
+    }
+    if sys_exe.is_file() && maint_win32::is_current_process_admin() {
+        let sst = run_cmd_capture(&sys_exe, &["--self-test"]);
+        check(
+            sst.as_ref().is_ok_and(|(c, _)| *c == 2),
+            format!(
+                "Production maintd-sys --self-test should exit 2, got {:?}",
+                sst.map(|(c, _)| c)
+            ),
+        );
     }
 
     // 3. SSOT configs, machine-agnostic core purity & legacy script absence
     {
         let mut ps_files = Vec::new();
-        if let Ok(rd) = fs::read_dir(home) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
-                {
-                    ps_files.push(p.display().to_string());
-                }
-            }
-        }
+        collect_ps1_files_recursive(home, &mut ps_files);
         check(
             ps_files.is_empty(),
             format!(
@@ -318,11 +373,34 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
             if !bin.is_file() {
                 continue;
             }
-            if let Some(pe_ver) = maint_win32::read_pe_file_version(bin) {
+            let expected_level = if is_admin_only {
+                "requireAdministrator"
+            } else {
+                "asInvoker"
+            };
+            let lvl_res = maint_win32::verify_pe_execution_level(bin, expected_level);
+            check(
+                lvl_res.is_ok(),
+                format!(
+                    "{label} UAC manifest check failed: {}",
+                    lvl_res.err().map(|e| e.to_string()).unwrap_or_default()
+                ),
+            );
+            let pe_ver = maint_win32::read_pe_file_version(bin);
+            check(
+                pe_ver.as_deref() == Some(expected_str.as_str()),
+                format!(
+                    "{label} PE FileVersion must match manifest version {expected_str}, got {:?}",
+                    pe_ver
+                ),
+            );
+            if let Some(expected_sha) = manifest_shas.get(label) {
+                let disk_sha = maint_core::sha256_hex_file(bin).ok().map(|(s, _)| s);
                 check(
-                    pe_ver == expected_str,
+                    disk_sha.as_deref() == Some(expected_sha.as_str()),
                     format!(
-                        "{label} PE FileVersion must match manifest version {expected_str}, got {pe_ver}"
+                        "{label} on-disk SHA-256 `{:?}` mismatches manifest `{expected_sha}`",
+                        disk_sha
                     ),
                 );
             }
@@ -717,10 +795,36 @@ pub(crate) fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyPro
 
     let mcp_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
     let mcp = run_cmd_with_stdin(&maint_exe, &["--home", &home_str, "mcp-serve"], mcp_req);
-    let mcp_ok = mcp
+    let mcp_lines: Vec<Value> = mcp
         .as_ref()
-        .is_ok_and(|(c, txt)| *c == 0 && txt.lines().filter(|l| !l.trim().is_empty()).count() == 2);
-    check(mcp_ok, "maint mcp-serve failed".to_owned());
+        .ok()
+        .filter(|(c, _)| *c == 0)
+        .map(|(_, txt)| {
+            txt.lines()
+                .filter(|l| !l.trim().is_empty())
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mcp_ok = mcp_lines.len() == 2
+        && mcp_lines[1]
+            .pointer("/result/tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| {
+                !tools.is_empty()
+                    && tools.iter().all(|t| {
+                        let nm = t.get("name").and_then(Value::as_str).unwrap_or("");
+                        let schema_s = t.to_string();
+                        !nm.contains("self_test")
+                            && !nm.contains("release")
+                            && !nm.contains("bench")
+                            && !schema_s.contains("\"changelog\"")
+                    })
+            });
+    check(
+        mcp_ok,
+        "maint mcp-serve tools/list failed or exposed non-production schema".to_owned(),
+    );
 
     let logs = if let Some(ref ov) = opts.out_dir_override {
         let ov_str = ov.display().to_string();

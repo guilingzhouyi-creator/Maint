@@ -490,6 +490,11 @@ pub fn render_compat_markdown(report: &CompatAuditReport) -> String {
             m.architecture_isolation_violations,
             b.max_architecture_isolation_violations,
         ),
+        (
+            "registered_migrator_hits",
+            m.registered_migrator_hits,
+            b.max_registered_migrator_hits,
+        ),
         ("expired_entries", m.expired_entries, b.max_expired_entries),
     ] {
         let _ = writeln!(&mut out, "| `{name}` | {val} | {ceil} |");
@@ -614,7 +619,7 @@ struct BadCli {
 }
 #[deprecated(note = "never ends")]
 pub fn old_api() {}
-#[allow(clippy::expect_used)]
+#[inline] #[allow(clippy::expect_used, clippy::manual_let_else)]
 fn bad_allow(x: Option<i32>) -> i32 {
     x.unwrap()
 }
@@ -623,6 +628,12 @@ fn bad_allow(x: Option<i32>) -> i32 {
 )]
 fn bad_expect(s: &String) -> String {
     s.clone()
+}
+#[cfg(debug_assertions)]
+fn bad_debug_only() {}
+#[cfg(any(test, feature = "dev-ops"))]
+fn bad_any_test() {
+    dbg!(42);
 }
 fn bad_eager_regex(s: &str) -> bool {
     let rx = regex::Regex::new("^foo").ok();
@@ -635,7 +646,7 @@ fn bad_json(v: &serde_json::Value) -> Option<&str> {
     v.get("newKey").or_else(|| v.get("oldKey")).and_then(|x| x.as_str())
 }
 fn bad_interop(v: &serde_json::Value) -> Option<&str> {
-    // INTEROP_EXTERNAL: temp
+    // INTEROP_EXTERNAL: temp bypass for long reason check
     v.get("a").or_else(|| v.get("b")).and_then(|x| x.as_str())
 }
 fn ok_external_json(v: &serde_json::Value) -> Option<&str> {
@@ -652,7 +663,14 @@ const OLD_DIR: &str = r"%LOCALAPPDATA%\PC-Maintenance";
                 .join("crates")
                 .join("maint-core")
                 .join("Cargo.toml"),
-            "[package]\nname = \"maint-core\"\n[features]\ndefault = [\"testing\"]\n[dependencies]\nwindows-sys = \"0.61\"\n",
+            "[package]\nname = \"maint-core\"\n[features]\ndefault = [\n  \"testing\"\n]\n[dependencies]\nwindows-sys = \"0.61\"\n",
+        )
+        .is_ok());
+        let analytics_dir = sb.path().join("crates").join("maint-analytics");
+        assert!(fs::create_dir_all(&analytics_dir).is_ok());
+        assert!(fs::write(
+            analytics_dir.join("Cargo.toml"),
+            "[package]\nname = \"maint-analytics\"\nversion.workspace = true\nedition.workspace = true\nrust-version.workspace = true\n[lints]\nworkspace = true\n[dependencies]\nrusqlite = { workspace = true }\n",
         )
         .is_ok());
         assert!(fs::write(
@@ -679,11 +697,20 @@ const OLD_DIR: &str = r"%LOCALAPPDATA%\PC-Maintenance";
             assert!(r.metrics.unregistered_brand_refs >= 1);
             assert_eq!(r.metrics.unregistered_drive_proxy_keys, 1);
             assert_eq!(r.metrics.unregistered_deprecated_attrs, 1);
-            assert_eq!(r.metrics.undocumented_lint_suppressions, 2);
+            assert_eq!(r.metrics.undocumented_lint_suppressions, 3);
             assert_eq!(r.metrics.eager_regex_compilations, 1);
             assert_eq!(r.metrics.invalid_interop_annotations, 1);
             assert!(r.metrics.unregistered_env_fallbacks >= 2);
-            assert_eq!(r.metrics.architecture_isolation_violations, 6);
+            assert!(r.metrics.architecture_isolation_violations >= 9);
+            assert!(r
+                .violations
+                .iter()
+                .any(|v| v.code == "TRANSITIVE_OPTIONAL_DEP_PROMOTED"));
+            assert!(r
+                .violations
+                .iter()
+                .any(|v| v.code == "FORBIDDEN_DEBUG_ONLY_CODE"));
+            assert!(r.violations.iter().any(|v| v.code == "FORBIDDEN_DBG_MACRO"));
             assert!(r
                 .violations
                 .iter()
@@ -735,7 +762,7 @@ const OLD_DIR: &str = r"%LOCALAPPDATA%\PC-Maintenance";
             },
             CompatEntry {
                 id: "COMPAT-TEST-TTL-AND-DANGLING",
-                category: CompatCategory::DataStorage,
+                category: CompatCategory::ConfigAlias,
                 introduced_ver: SemVer3::new(1, 1, 0),
                 max_ttl_minors: 5,
                 sunset_ver: SemVer3::new(1, 6, 0),
@@ -747,6 +774,10 @@ const OLD_DIR: &str = r"%LOCALAPPDATA%\PC-Maintenance";
                 max_hits: 1,
             },
         ];
+        assert_ne!(
+            CompatCategory::SystemObject,
+            CompatCategory::ReleaseArtifact
+        );
 
         let rep = evaluate_compat_workspace_with_spec(
             sb.path(),

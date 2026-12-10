@@ -4,6 +4,7 @@ use super::releases::{
 };
 use super::{build_manifest_value, detect_target_toolchain, DeployOpts};
 #[cfg(feature = "dev-ops")]
+#[cfg(feature = "dev-ops")]
 use crate::ops_bench::{run_bench_gate, BenchGateOpts};
 use crate::ops_verify::contains_self_test;
 use crate::uac_worker::SyncPair;
@@ -70,16 +71,78 @@ pub(super) fn resolve_deploy_source_bin_dir(
         .into());
     }
     maint_win32::check_no_pdbs_in(&source_bin_dir, true)?;
-    let src_maint = source_bin_dir.join(catalog::BIN_MAINT_EXE);
+    verify_clean_prod_binary_surface(&source_bin_dir)?;
+    Ok((source_bin_dir, archive_stage_td))
+}
+
+/// Enforce that `bin_dir` contains clean stripped PE32+ release binaries with zero `testing`/`dev-ops` routes and proper UAC execution levels.
+pub(crate) fn verify_clean_prod_binary_surface(bin_dir: &Path) -> anyhow::Result<()> {
+    maint_win32::check_no_pdbs_in(bin_dir, true)?;
+    let src_maint = bin_dir.join(catalog::BIN_MAINT_EXE);
     let help_out = hidden_command(&src_maint).arg("--help").output()?;
     let help_txt = String::from_utf8_lossy(&help_out.stdout);
-    if contains_self_test(&help_txt) {
+    if !help_out.status.success() || contains_self_test(&help_txt) {
         return Err(MaintError::InvalidConfig(
-            "refusing release maint.exe exposing self-test route".to_owned(),
+            "refusing release maint.exe exposing self-test route or failing --help".to_owned(),
         )
         .into());
     }
-    Ok((source_bin_dir, archive_stage_td))
+    let dep_help = hidden_command(&src_maint)
+        .args(["deploy", "--help"])
+        .output()?;
+    if String::from_utf8_lossy(&dep_help.stdout).contains("--run-bench") {
+        return Err(MaintError::InvalidConfig(
+            "refusing release maint.exe exposing dev-ops `--run-bench` flag".to_owned(),
+        )
+        .into());
+    }
+    for args in [
+        &["self-test"][..],
+        &["doh", "selftest"][..],
+        &["release", "--help"][..],
+        &["bench", "--help"][..],
+        &["changelog", "--help"][..],
+        &["compat", "--help"][..],
+        &["git", "--help"][..],
+    ] {
+        let out = hidden_command(&src_maint).args(args).output()?;
+        if out.status.code() != Some(30) {
+            return Err(MaintError::InvalidConfig(format!(
+                "refusing release maint.exe where {:?} exited {:?} instead of 30",
+                args,
+                out.status.code()
+            ))
+            .into());
+        }
+    }
+    let user_exe = bin_dir.join(catalog::BIN_MAINTD_USER_EXE);
+    if user_exe.is_file() {
+        maint_win32::verify_pe_execution_level(&user_exe, "asInvoker")?;
+        let st_out = hidden_command(&user_exe).arg("--self-test").output()?;
+        if st_out.status.code() != Some(2) {
+            return Err(MaintError::InvalidConfig(format!(
+                "refusing release maintd-user.exe where --self-test exited {:?}",
+                st_out.status.code()
+            ))
+            .into());
+        }
+    }
+    let sys_exe = bin_dir.join(catalog::BIN_MAINTD_SYS_EXE);
+    if sys_exe.is_file() {
+        maint_win32::verify_pe_execution_level(&sys_exe, "requireAdministrator")?;
+        if maint_win32::is_current_process_admin() {
+            let st_out = hidden_command(&sys_exe).arg("--self-test").output()?;
+            if st_out.status.code() != Some(2) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "refusing release maintd-sys.exe where --self-test exited {:?}",
+                    st_out.status.code()
+                ))
+                .into());
+            }
+        }
+    }
+    maint_win32::verify_pe_execution_level(&src_maint, "asInvoker")?;
+    Ok(())
 }
 
 pub(super) fn stage_and_verify_binaries<'a>(
@@ -145,6 +208,7 @@ pub(super) fn stage_and_verify_binaries<'a>(
     Ok((maint_ver, staged_bins))
 }
 
+#[cfg(feature = "dev-ops")]
 pub(super) fn maybe_run_predeploy_bench(
     opts: &DeployOpts,
     src_maint: &Path,
@@ -153,42 +217,31 @@ pub(super) fn maybe_run_predeploy_bench(
     if !opts.run_bench {
         return Ok(());
     }
-    #[cfg(feature = "dev-ops")]
-    {
-        let rep = run_bench_gate(&BenchGateOpts {
-            record: false,
-            exe_path: Some(src_maint.to_path_buf()),
-            live_home: opts.target_home.clone(),
-            baseline_path: None,
-            sandbox_only: true,
-            include_live_host_readonly: false,
-            skip_micro: true,
-            strict_baseline: false,
-            iterations: pol_cfg
-                .deploy_pipeline
-                .sandbox_verify_bench_iterations
-                .max(1),
-            out_json: None,
-            out_md: None,
-        })?;
-        if !rep.ok {
-            return Err(MaintError::ExternalCommand {
-                cmd: "bench(pre-deploy-sandbox)".to_owned(),
-                exit_code: 1,
-                stderr: format!("failures={}", rep.fail_count),
-            }
-            .into());
+    let rep = run_bench_gate(&BenchGateOpts {
+        record: false,
+        exe_path: Some(src_maint.to_path_buf()),
+        live_home: opts.target_home.clone(),
+        baseline_path: None,
+        sandbox_only: true,
+        include_live_host_readonly: false,
+        skip_micro: true,
+        strict_baseline: false,
+        iterations: pol_cfg
+            .deploy_pipeline
+            .sandbox_verify_bench_iterations
+            .max(1),
+        out_json: None,
+        out_md: None,
+    })?;
+    if !rep.ok {
+        return Err(MaintError::ExternalCommand {
+            cmd: "bench(pre-deploy-sandbox)".to_owned(),
+            exit_code: 1,
+            stderr: format!("failures={}", rep.fail_count),
         }
-        Ok(())
+        .into());
     }
-    #[cfg(not(feature = "dev-ops"))]
-    {
-        let _ = (src_maint, pol_cfg);
-        Err(MaintError::InvalidConfig(
-            "deploy --run-bench requires maint-dev (--features dev-ops)".to_owned(),
-        )
-        .into())
-    }
+    Ok(())
 }
 
 pub(super) struct StagedPayloads {

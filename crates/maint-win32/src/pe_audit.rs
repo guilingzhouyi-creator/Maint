@@ -17,6 +17,7 @@ pub struct PeAuditInfo {
 }
 
 impl PeAuditInfo {
+    #[cfg(test)]
     #[must_use]
     pub const fn is_clean_stripped(&self) -> bool {
         self.is_pe32_plus
@@ -51,7 +52,23 @@ pub fn inspect_pe_bytes(bytes: &[u8], label: &str) -> Result<PeAuditInfo> {
             "Invalid PE signature or truncated header in {label}"
         )));
     }
+    let opt_hdr_size = u16::from_le_bytes([bytes[pe + 20], bytes[pe + 21]]);
     let magic = u16::from_le_bytes([bytes[pe + 24], bytes[pe + 25]]);
+    let num_rva = if magic == 0x020B && opt_hdr_size >= 112 {
+        u32::from_le_bytes([
+            bytes[pe + 24 + 108],
+            bytes[pe + 24 + 109],
+            bytes[pe + 24 + 110],
+            bytes[pe + 24 + 111],
+        ])
+    } else {
+        0
+    };
+    if magic == 0x020B && (opt_hdr_size < 168 || num_rva < 7) {
+        return Err(MaintError::InvalidConfig(format!(
+            "Truncated PE32+ OptionalHeader/DataDirectories in {label}: optSize={opt_hdr_size} numRva={num_rva}"
+        )));
+    }
     let ptr_sym = u32::from_le_bytes([
         bytes[pe + 12],
         bytes[pe + 13],
@@ -172,11 +189,87 @@ fn verify_debug_directory_clean(bytes: &[u8], info: PeAuditInfo, label: &str) ->
                 "Forbidden PE DebugDirectory entry type {dbg_type} in {label} (CodeView/PDB or debug symbols not allowed)"
             )));
         }
+        let data_sz = u32::from_le_bytes([
+            bytes[entry_off + 16],
+            bytes[entry_off + 17],
+            bytes[entry_off + 18],
+            bytes[entry_off + 19],
+        ]) as usize;
+        let data_ptr = u32::from_le_bytes([
+            bytes[entry_off + 24],
+            bytes[entry_off + 25],
+            bytes[entry_off + 26],
+            bytes[entry_off + 27],
+        ]) as usize;
+        if data_ptr > 0 && data_sz > 0 {
+            if data_sz > 65_536 || data_ptr.saturating_add(data_sz) > bytes.len() {
+                return Err(MaintError::InvalidConfig(format!(
+                    "Suspicious PE DebugDirectory payload bounds in {label}: type={dbg_type} ptr={data_ptr} size={data_sz}"
+                )));
+            }
+            let payload = &bytes[data_ptr..data_ptr + data_sz];
+            if payload.windows(4).any(|w| w == b"RSDS" || w == b"NB10")
+                || payload
+                    .windows(5)
+                    .any(|w| w.eq_ignore_ascii_case(b".pdb\0"))
+            {
+                return Err(MaintError::InvalidConfig(format!(
+                    "Forbidden CodeView/PDB reference leaked inside PE DebugDirectory payload in {label}"
+                )));
+            }
+        }
     }
     Ok(())
 }
 
-/// Read an executable from disk and enforce stripped PE32+ (zero COFF symbols and zero PDB/CodeView debug info).
+fn verify_pe_sections_clean(bytes: &[u8], label: &str) -> Result<()> {
+    let pe = i32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    let num_sections = u16::from_le_bytes([bytes[pe + 6], bytes[pe + 7]]) as usize;
+    let opt_hdr_size = u16::from_le_bytes([bytes[pe + 20], bytes[pe + 21]]) as usize;
+    let Some(sec_base) = pe.checked_add(24).and_then(|v| v.checked_add(opt_hdr_size)) else {
+        return Err(MaintError::InvalidConfig(format!(
+            "Overflow computing PE section header offset in {label}"
+        )));
+    };
+    for idx in 0..num_sections {
+        let Some(off) = sec_base.checked_add(idx * 40) else {
+            break;
+        };
+        if off + 40 > bytes.len() {
+            break;
+        }
+        let raw_name = &bytes[off..off + 8];
+        let end = raw_name.iter().position(|&b| b == 0).unwrap_or(8);
+        let name = String::from_utf8_lossy(&raw_name[..end]);
+        let low = name.to_ascii_lowercase();
+        if low.starts_with(".debug_") || low.starts_with(".zdebug_") || low.starts_with(".gnu_deb")
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "Forbidden DWARF/GNU debug section `{name}` present in {label}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verify embedded Win32 PE application manifest declares the expected `requestedExecutionLevel` (`asInvoker` or `requireAdministrator`).
+pub fn verify_pe_execution_level(path: &Path, expected_level: &str) -> Result<()> {
+    let bytes = fs::read(path).map_err(|source| MaintError::IoPath {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let label = path.display().to_string();
+    let needle = format!("level=\"{expected_level}\"");
+    let has_match = bytes.windows(needle.len()).any(|w| w == needle.as_bytes());
+    if !has_match {
+        return Err(MaintError::InvalidConfig(format!(
+            "PE manifest in {label} missing expected requestedExecutionLevel (`{needle}`)"
+        )));
+    }
+    Ok(())
+}
+
+/// Read an executable from disk and enforce stripped PE32+ (zero COFF symbols, zero DWARF sections, and zero PDB/CodeView debug info).
 pub fn verify_stripped_pe32_plus(path: &Path) -> Result<PeAuditInfo> {
     let bytes = fs::read(path).map_err(|source| MaintError::IoPath {
         path: path.to_path_buf(),
@@ -195,6 +288,7 @@ pub fn verify_stripped_pe32_plus(path: &Path) -> Result<PeAuditInfo> {
             info.pointer_to_symbol_table, info.number_of_symbols
         )));
     }
+    verify_pe_sections_clean(&bytes, &label)?;
     verify_debug_directory_clean(&bytes, info, &label)?;
     Ok(info)
 }
@@ -279,7 +373,9 @@ mod tests {
         let pe = 0x80usize;
         buf[0x3C..0x40].copy_from_slice(&(pe as u32).to_le_bytes());
         buf[pe..pe + 4].copy_from_slice(b"PE\0\0");
+        buf[pe + 20..pe + 22].copy_from_slice(&240u16.to_le_bytes()); // SizeOfOptionalHeader
         buf[pe + 24..pe + 26].copy_from_slice(&0x020Bu16.to_le_bytes());
+        buf[pe + 24 + 108..pe + 24 + 112].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
         buf
     }
 
@@ -327,6 +423,14 @@ mod tests {
         assert!(cv_info
             .and_then(|v| verify_debug_directory_clean(&pe_sec, v, "cv.exe"))
             .is_err());
+
+        // DWARF `.debug_info` section must always be rejected even when DebugDirectory is empty.
+        let mut dwarf_pe = synthetic_clean_pe32_plus();
+        dwarf_pe.resize(1024, 0);
+        dwarf_pe[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes());
+        let d_sec = pe + 24 + 240;
+        dwarf_pe[d_sec..d_sec + 8].copy_from_slice(b".debug_i");
+        assert!(verify_pe_sections_clean(&dwarf_pe, "dwarf.exe").is_err());
     }
 
     #[test]

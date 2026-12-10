@@ -1,6 +1,6 @@
 use super::{
-    AllowSuppressionEntry, CompatBudgetCeiling, CompatCategory, CompatDimensionMetrics,
-    CompatEntry, CompatViolation, InteropBoundaryEntry, UNREGISTERED_BRAND_PATTERNS,
+    AllowSuppressionEntry, CompatBudgetCeiling, CompatDimensionMetrics, CompatEntry,
+    CompatViolation, InteropBoundaryEntry, UNREGISTERED_BRAND_PATTERNS,
     UNREGISTERED_DRIVE_PROXY_PATTERNS, UNREGISTERED_STORAGE_SHIM_PATTERNS,
 };
 use std::collections::{BTreeMap, BTreeSet};
@@ -34,6 +34,7 @@ const LEGACY_ENV_PATTERNS: &[&str] = &["PCMAINT_", "PC_MAINTENANCE_"];
 
 const MONITORED_SUPPRESSION_KEYS: &[&str] = &[
     "unsafe_op_in_unsafe_fn",
+    "unused_import_braces",
     "clippy::unwrap_used",
     "clippy::expect_used",
     "clippy::panic",
@@ -48,6 +49,17 @@ const MONITORED_SUPPRESSION_KEYS: &[&str] = &[
     "clippy::mem_forget",
     "clippy::rc_mutex",
     "clippy::redundant_clone",
+    "clippy::inefficient_to_string",
+    "clippy::large_types_passed_by_value",
+    "clippy::manual_let_else",
+    "clippy::match_same_arms",
+    "clippy::zero_sized_map_values",
+    "clippy::correctness",
+    "clippy::suspicious",
+    "clippy::perf",
+    "clippy::style",
+    "clippy::complexity",
+    "clippy::restriction",
     "clippy::all",
     "clippy::pedantic",
     "warnings",
@@ -55,8 +67,15 @@ const MONITORED_SUPPRESSION_KEYS: &[&str] = &[
     "deprecated",
 ];
 
-const EVASIVE_JUSTIFICATION_WORDS: &[&str] =
-    &["todo", "fixme", "temporary", "workaround", "hack", "tbd"];
+const EVASIVE_JUSTIFICATION_WORDS: &[&str] = &[
+    "todo",
+    "fixme",
+    "temp",
+    "temporary",
+    "workaround",
+    "hack",
+    "tbd",
+];
 
 pub(super) struct ScanAccum<'a> {
     pub metrics: &'a mut CompatDimensionMetrics,
@@ -161,53 +180,93 @@ pub(super) fn contains_legacy_brand_without_repo_slug(line: &str, pat: &str) -> 
     false
 }
 
-fn paren_delta(s: &str) -> isize {
-    let mut d = 0isize;
-    let mut in_str = false;
-    let mut esc = false;
-    for b in s.bytes() {
-        if in_str {
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
+fn scan_rust_code_tokens<F>(s: &str, mut on_char: F)
+where
+    F: FnMut(usize, u8) -> bool,
+{
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        // Raw string literal: r"...", r#"..."#, r##"..."##
+        if b[i] == b'r' {
+            let mut hashes = 0usize;
+            while i + 1 + hashes < b.len() && b[i + 1 + hashes] == b'#' {
+                hashes += 1;
+            }
+            if i + 1 + hashes < b.len() && b[i + 1 + hashes] == b'"' {
+                i += 2 + hashes;
+                while i < b.len() {
+                    if b[i] == b'"'
+                        && i + hashes < b.len()
+                        && b[i + 1..=i + hashes].iter().all(|&c| c == b'#')
+                    {
+                        i += 1 + hashes;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        // Normal or byte string literal
+        if b[i] == b'"' {
+            i += 1;
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    i += 2;
+                } else if b[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
             }
             continue;
         }
-        match b {
-            b'"' => in_str = true,
-            b'(' => d += 1,
-            b')' => d -= 1,
-            _ => {}
+        // Char or byte char literal (do not treat Rust lifetimes `'a` or `'static` as char literals)
+        if b[i] == b'\'' {
+            if i + 2 < b.len() && b[i + 1] == b'\\' {
+                if let Some(rel_end) = b[i + 2..].iter().position(|&c| c == b'\'') {
+                    if rel_end <= 6 {
+                        i = i + 2 + rel_end + 1;
+                        continue;
+                    }
+                }
+            } else if i + 2 < b.len() && b[i + 2] == b'\'' {
+                i += 3;
+                continue;
+            }
         }
+        if !on_char(i, b[i]) {
+            break;
+        }
+        i += 1;
     }
+}
+
+fn paren_delta(s: &str) -> isize {
+    let mut d = 0isize;
+    scan_rust_code_tokens(s, |_, c| {
+        if c == b'(' {
+            d += 1;
+        } else if c == b')' {
+            d -= 1;
+        }
+        true
+    });
     d
 }
 
 fn brace_delta_outside_strings(s: &str) -> isize {
     let mut d = 0isize;
-    let mut in_str = false;
-    let mut esc = false;
-    for b in s.bytes() {
-        if in_str {
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            continue;
+    scan_rust_code_tokens(s, |_, c| {
+        if c == b'{' {
+            d += 1;
+        } else if c == b'}' {
+            d -= 1;
         }
-        match b {
-            b'"' => in_str = true,
-            b'{' => d += 1,
-            b'}' => d -= 1,
-            _ => {}
-        }
-    }
+        true
+    });
     d
 }
 
@@ -217,8 +276,11 @@ fn line_has_alias_key(trimmed: &str) -> bool {
         .filter(|c| !c.is_ascii_whitespace())
         .collect();
     compact.contains("alias=")
+        || compact.contains("aliases=")
         || compact.contains("visible_alias=")
+        || compact.contains("visible_aliases=")
         || compact.contains("short_alias=")
+        || compact.contains("visible_short_alias=")
 }
 
 fn line_has_json_dual_read_fallback(trimmed: &str) -> bool {
@@ -262,6 +324,7 @@ fn has_valid_interop_context(lines: &[&str], idx: usize) -> bool {
 fn line_has_literal_regex_new(code: &str) -> bool {
     for pat in [
         "Regex::new(",
+        "regex::bytes::Regex::new(",
         "RegexBuilder::new(",
         "RegexSet::new(",
         "AhoCorasick::new(",
@@ -272,7 +335,7 @@ fn line_has_literal_regex_new(code: &str) -> bool {
                 || pat == "RegexSet::new("
                 || rest.starts_with('"')
                 || rest.starts_with("r\"")
-                || rest.starts_with("r#\"")
+                || rest.starts_with("r#")
                 || rest.is_empty()
             {
                 return true;
@@ -282,11 +345,12 @@ fn line_has_literal_regex_new(code: &str) -> bool {
     false
 }
 
-fn line_has_monitored_allow(trimmed: &str) -> Option<&'static str> {
+fn line_monitored_allows(trimmed: &str) -> Vec<&'static str> {
     MONITORED_SUPPRESSION_KEYS
         .iter()
         .copied()
-        .find(|key| trimmed.contains(key))
+        .filter(|key| trimmed.contains(key))
+        .collect()
 }
 
 fn is_bench_file(rel: &str) -> bool {
@@ -294,31 +358,16 @@ fn is_bench_file(rel: &str) -> bool {
 }
 
 fn strip_line_comment_outside_strings(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut in_str = false;
-    let mut esc = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-            i += 1;
-            continue;
+    let b = line.as_bytes();
+    let mut cut = line.len();
+    scan_rust_code_tokens(line, |i, c| {
+        if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+            cut = i;
+            return false;
         }
-        if b == b'"' {
-            in_str = true;
-        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            return &line[..i];
-        }
-        i += 1;
-    }
-    line
+        true
+    });
+    &line[..cut]
 }
 
 pub(super) fn scan_file_contents(
@@ -342,7 +391,7 @@ pub(super) fn scan_file_contents(
     let mut cli_attr_depth = 0isize;
     let mut allow_attr_depth = 0isize;
     let mut allow_attr_start = 0usize;
-    let mut in_block_comment = false;
+    let mut block_comment_depth = 0usize;
     let mut pending_cfg_test = false;
     let mut test_brace_depth = 0isize;
     let mut pending_once_init = false;
@@ -350,28 +399,65 @@ pub(super) fn scan_file_contents(
 
     for (idx, line) in lines.iter().copied().enumerate() {
         let line_no = idx + 1;
-        let trimmed = line.trim();
 
-        // Update Rust test-module and block-comment tracking.
+        // Update Rust test-module and nested/inline block-comment tracking.
+        let mut effective_line = line;
         if is_rs {
-            if in_block_comment {
-                if trimmed.contains("*/") {
-                    in_block_comment = false;
+            if block_comment_depth > 0 {
+                let mut i = 0usize;
+                let lb = line.as_bytes();
+                let mut closed_at = None;
+                while i + 1 < lb.len() {
+                    if lb[i] == b'/' && lb[i + 1] == b'*' {
+                        block_comment_depth += 1;
+                        i += 2;
+                        continue;
+                    }
+                    if lb[i] == b'*' && lb[i + 1] == b'/' {
+                        block_comment_depth -= 1;
+                        i += 2;
+                        if block_comment_depth == 0 {
+                            closed_at = Some(i);
+                            break;
+                        }
+                        continue;
+                    }
+                    i += 1;
                 }
-                continue;
+                let Some(end_idx) = closed_at else {
+                    continue;
+                };
+                effective_line = &line[end_idx..];
+            } else if let Some(open_idx) = strip_line_comment_outside_strings(line).find("/*") {
+                let mut i = open_idx;
+                let lb = line.as_bytes();
+                while i + 1 < lb.len() {
+                    if lb[i] == b'/' && lb[i + 1] == b'*' {
+                        block_comment_depth += 1;
+                        i += 2;
+                        continue;
+                    }
+                    if lb[i] == b'*' && lb[i + 1] == b'/' && block_comment_depth > 0 {
+                        block_comment_depth -= 1;
+                        i += 2;
+                        if block_comment_depth == 0 {
+                            break;
+                        }
+                        continue;
+                    }
+                    i += 1;
+                }
+                if block_comment_depth > 0 {
+                    effective_line = &line[..open_idx];
+                }
             }
-            if trimmed.starts_with("/*") && !trimmed.contains("*/") {
-                in_block_comment = true;
-                continue;
-            }
-            if trimmed.contains("#[cfg(test)]")
-                || trimmed.contains("#[cfg(all(test,")
-                || trimmed.contains("#[cfg(any(test,")
-            {
+            let eff_trim = effective_line.trim();
+            // Never exempt #[cfg(any(test, ...))] since it can compile into production artifacts.
+            if eff_trim.contains("#[cfg(test)]") || eff_trim.contains("#[cfg(all(test,") {
                 pending_cfg_test = true;
             }
             if pending_cfg_test || test_brace_depth > 0 {
-                let code_part = strip_line_comment_outside_strings(line);
+                let code_part = strip_line_comment_outside_strings(effective_line);
                 let delta = brace_delta_outside_strings(code_part);
                 if pending_cfg_test && delta > 0 {
                     test_brace_depth += delta;
@@ -381,11 +467,12 @@ pub(super) fn scan_file_contents(
                     if test_brace_depth <= 0 {
                         test_brace_depth = 0;
                     }
-                } else if trimmed.ends_with(';') {
+                } else if eff_trim.ends_with(';') {
                     pending_cfg_test = false;
                 }
             }
         }
+        let trimmed = effective_line.trim();
 
         let in_test_scope = test_brace_depth > 0 || rel.contains("/tests/");
         let is_comment = trimmed.starts_with("//");
@@ -416,8 +503,18 @@ pub(super) fn scan_file_contents(
             }
         }
 
-        if is_rs && !is_comment {
+        if is_rs && !is_comment && !trimmed.is_empty() {
             let code_only = strip_line_comment_outside_strings(trimmed);
+            let prev_code_window = if idx > 0 {
+                let lo = idx.saturating_sub(2);
+                lines[lo..idx]
+                    .iter()
+                    .map(|l| strip_line_comment_outside_strings(l.trim()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                String::new()
+            };
             if code_only.contains("get_or_init(")
                 || code_only.contains("LazyLock::new(")
                 || code_only.contains("static_regex!")
@@ -489,10 +586,12 @@ pub(super) fn scan_file_contents(
                 }
             }
 
-            // T6b: JSON `.or_else(|| ...)` dual-read fallbacks without valid INTEROP_EXTERNAL boundary.
-            if line_has_json_dual_read_fallback(code_only)
-                && !has_valid_interop_context(&lines, idx)
-            {
+            // T6b: JSON `.or_else(|| ...)` dual-read fallbacks (single-line or multi-line) without INTEROP_EXTERNAL boundary.
+            let multi_json_fallback = line_has_json_dual_read_fallback(code_only)
+                || (code_only.contains(".or_else(||")
+                    && (prev_code_window.contains(".get(\"") || prev_code_window.contains("val_"))
+                    && (code_only.contains(".get(\"") || code_only.contains("val_")));
+            if multi_json_fallback && !has_valid_interop_context(&lines, idx) {
                 acc.metrics.dual_read_fallbacks += 1;
                 acc.violations.push(CompatViolation {
                     code: "UNREGISTERED_DUAL_READ_FALLBACK",
@@ -510,10 +609,13 @@ pub(super) fn scan_file_contents(
             }
 
             // T7: Unregistered environment variable fallback chains outside INTEROP_EXTERNAL.
-            if (code_only.contains("env::var(") || code_only.contains("env::var_os("))
-                && code_only.contains(".or_else(")
-                && !has_valid_interop_context(&lines, idx)
-            {
+            let multi_env_fallback = ((code_only.contains("env::var(")
+                || code_only.contains("env::var_os("))
+                && code_only.contains(".or_else("))
+                || (code_only.contains(".or_else(")
+                    && (prev_code_window.contains("env::var(")
+                        || prev_code_window.contains("env::var_os(")));
+            if multi_env_fallback && !has_valid_interop_context(&lines, idx) {
                 acc.metrics.unregistered_env_fallbacks += 1;
                 acc.violations.push(CompatViolation {
                     code: "UNREGISTERED_ENV_FALLBACK",
@@ -548,46 +650,62 @@ pub(super) fn scan_file_contents(
                 });
             }
 
-            // T9: Monitored `#[allow(...)]` / `#[expect(...)]` / multi-line / `#[cfg_attr(..., allow|expect(...))]` suppressions require explicit `// ALLOW_REASON:` outside benches/tests.
-            let is_allow_attr_start = code_only.starts_with("#[allow(")
-                || code_only.starts_with("#![allow(")
-                || code_only.starts_with("#[expect(")
-                || code_only.starts_with("#![expect(")
-                || (code_only.starts_with("#[cfg_attr(")
-                    && (code_only.contains("allow(") || code_only.contains("expect(")));
+            // T9: Monitored `#[allow(...)]` / `#[expect(...)]` / stacked / multi-line / `#[cfg_attr(..., allow|expect(...))]` suppressions require explicit `// ALLOW_REASON:` outside benches/tests.
+            let is_allow_attr_start = code_only.contains("#[allow(")
+                || code_only.contains("#![allow(")
+                || code_only.contains("#[expect(")
+                || code_only.contains("#![expect(")
+                || code_only.contains("#[cfg_attr(")
+                || code_only.contains("#![cfg_attr(");
             if allow_attr_depth > 0 || is_allow_attr_start {
                 if allow_attr_depth == 0 {
                     allow_attr_start = idx;
                 }
                 allow_attr_depth += paren_delta(code_only);
                 if !in_test_scope && !is_bench_file(rel) {
-                    if let Some(key) = line_has_monitored_allow(code_only) {
-                        let lo = allow_attr_start.saturating_sub(2);
-                        let reason_opt = lines[lo..=idx]
-                            .iter()
-                            .find_map(|l| extract_tag_reason(l, "ALLOW_REASON:"))
-                            .filter(|r| r.len() >= 10 && !is_reason_evasive(r));
-                        if let Some(reason) = reason_opt {
-                            acc.documented_suppressions.push(AllowSuppressionEntry {
-                                file: rel.to_owned(),
-                                line: line_no,
-                                lint: key.to_owned(),
-                                reason,
-                            });
-                        } else {
-                            acc.metrics.undocumented_lint_suppressions += 1;
-                            acc.violations.push(CompatViolation {
-                                code: "UNDOCUMENTED_LINT_SUPPRESSION",
-                                dimension: "SafetySuppression",
-                                file: rel.to_owned(),
-                                line: line_no,
-                                pattern: key.to_owned(),
-                                message: format!(
-                                    "Monitored suppression `#[allow|expect({key})]` requires explicit `// ALLOW_REASON: <reason>`."
-                                ),
-                                remediation: "Eliminate suppression or add `// ALLOW_REASON: <concrete invariant>` above attribute."
-                                    .to_owned(),
-                            });
+                    let is_active_allow_line = code_only.contains("allow(")
+                        || code_only.contains("expect(")
+                        || lines[allow_attr_start..=idx].iter().any(|l| {
+                            let c = strip_line_comment_outside_strings(l.trim());
+                            c.contains("#[allow(")
+                                || c.contains("#![allow(")
+                                || c.contains("#[expect(")
+                                || c.contains("#![expect(")
+                                || c.contains("allow(")
+                                || c.contains("expect(")
+                        });
+                    if is_active_allow_line {
+                        let matched_keys = line_monitored_allows(code_only);
+                        if !matched_keys.is_empty() {
+                            let lo = allow_attr_start.saturating_sub(2);
+                            let reason_opt = lines[lo..=idx]
+                                .iter()
+                                .find_map(|l| extract_tag_reason(l, "ALLOW_REASON:"))
+                                .filter(|r| r.len() >= 10 && !is_reason_evasive(r));
+                            for key in matched_keys {
+                                if let Some(ref reason) = reason_opt {
+                                    acc.documented_suppressions.push(AllowSuppressionEntry {
+                                        file: rel.to_owned(),
+                                        line: line_no,
+                                        lint: key.to_owned(),
+                                        reason: reason.clone(),
+                                    });
+                                } else {
+                                    acc.metrics.undocumented_lint_suppressions += 1;
+                                    acc.violations.push(CompatViolation {
+                                        code: "UNDOCUMENTED_LINT_SUPPRESSION",
+                                        dimension: "SafetySuppression",
+                                        file: rel.to_owned(),
+                                        line: line_no,
+                                        pattern: key.to_owned(),
+                                        message: format!(
+                                            "Monitored suppression `#[allow|expect({key})]` requires explicit `// ALLOW_REASON: <reason>`."
+                                        ),
+                                        remediation: "Eliminate suppression or add `// ALLOW_REASON: <concrete invariant>` above attribute."
+                                            .to_owned(),
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -641,6 +759,51 @@ pub(super) fn scan_file_contents(
                     remediation: "Route subprocess invocation through `maint_win32::hidden_command` or PAL port."
                         .to_owned(),
                 });
+            }
+
+            // T12: Forbid debug-only attributes, `dbg!(`, and library `eprintln!(` from leaking into production artifacts.
+            if !in_test_scope && !is_bench_file(rel) {
+                if code_only.contains("debug_assertions") {
+                    acc.metrics.architecture_isolation_violations += 1;
+                    acc.violations.push(CompatViolation {
+                        code: "FORBIDDEN_DEBUG_ONLY_CODE",
+                        dimension: "ArchitectureIsolation",
+                        file: rel.to_owned(),
+                        line: line_no,
+                        pattern: "debug_assertions".to_owned(),
+                        message: "Debug-only conditional compilation (`debug_assertions`) must not be embedded in production source.".to_owned(),
+                        remediation: "Remove debug-only branch or gate explicitly under `#[cfg(test)]`.".to_owned(),
+                    });
+                }
+                if code_only.contains("dbg!(") {
+                    acc.metrics.architecture_isolation_violations += 1;
+                    acc.violations.push(CompatViolation {
+                        code: "FORBIDDEN_DBG_MACRO",
+                        dimension: "ArchitectureIsolation",
+                        file: rel.to_owned(),
+                        line: line_no,
+                        pattern: "dbg!(".to_owned(),
+                        message: "Debug macro `dbg!(` is strictly forbidden in production code.".to_owned(),
+                        remediation: "Remove `dbg!(` or route diagnostics through structured redacted logging.".to_owned(),
+                    });
+                }
+                if (rel.starts_with("crates/maint-core/src/")
+                    || rel.starts_with("crates/maint-win32/src/")
+                    || rel.starts_with("crates/maint-sessions/src/")
+                    || rel.starts_with("crates/maint-analytics/src/"))
+                    && code_only.contains("eprintln!(")
+                {
+                    acc.metrics.architecture_isolation_violations += 1;
+                    acc.violations.push(CompatViolation {
+                        code: "LIBRARY_STDERR_LEAK",
+                        dimension: "ArchitectureIsolation",
+                        file: rel.to_owned(),
+                        line: line_no,
+                        pattern: "eprintln!(".to_owned(),
+                        message: "Library/daemon crates must not emit raw `eprintln!` to stderr (breaks MCP/JSON and windowless daemons).".to_owned(),
+                        remediation: "Route warning through `maint_core::logging` or return typed `MaintError`.".to_owned(),
+                    });
+                }
             }
         }
 
@@ -773,8 +936,69 @@ fn audit_crate_manifest_isolation(rel: &str, lines: &[&str], acc: &mut ScanAccum
     let is_member_manifest = rel.starts_with("crates/") && rel.ends_with("/Cargo.toml");
     let has_package_section = lines.iter().any(|l| l.trim() == "[package]");
 
+    if rel == "Cargo.toml" {
+        let mut cur_sec = "";
+        let mut has_rel_strip = false;
+        let mut has_rel_dbg0 = false;
+        let mut has_rel_dbg_assert_false = false;
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed.starts_with('[') {
+                cur_sec = trimmed;
+                continue;
+            }
+            match cur_sec {
+                "[workspace.dependencies]" => {
+                    for dep in ["maint-sessions", "maint-analytics"] {
+                        if (trimmed.starts_with(&format!("{dep} "))
+                            || trimmed.starts_with(&format!("{dep}=")))
+                            && !trimmed.contains("default-features = false")
+                        {
+                            acc.metrics.architecture_isolation_violations += 1;
+                            acc.violations.push(CompatViolation {
+                                code: "WORKSPACE_DEFAULT_FEATURES_LEAK",
+                                dimension: "ArchitectureIsolation",
+                                file: rel.to_owned(),
+                                line: idx + 1,
+                                pattern: dep.to_owned(),
+                                message: format!("Workspace dependency `{dep}` must keep `default-features = false`."),
+                                remediation: "Preserve `default-features = false` on optional heavy workspace crates.".to_owned(),
+                            });
+                        }
+                    }
+                }
+                "[profile.release]" => {
+                    if trimmed == "strip = \"symbols\"" {
+                        has_rel_strip = true;
+                    } else if trimmed == "debug = 0" {
+                        has_rel_dbg0 = true;
+                    } else if trimmed == "debug-assertions = false" {
+                        has_rel_dbg_assert_false = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !has_rel_strip || !has_rel_dbg0 || !has_rel_dbg_assert_false {
+            acc.metrics.architecture_isolation_violations += 1;
+            acc.violations.push(CompatViolation {
+                code: "RELEASE_PROFILE_DEBUG_LEAK",
+                dimension: "ArchitectureIsolation",
+                file: rel.to_owned(),
+                line: 1,
+                pattern: "[profile.release]".to_owned(),
+                message: "Root `[profile.release]` must enforce `strip = \"symbols\"`, `debug = 0`, and `debug-assertions = false`.".to_owned(),
+                remediation: "Restore stripped zero-debug `[profile.release]` configuration.".to_owned(),
+            });
+        }
+    }
+
     if is_member_manifest && has_package_section {
         let mut cur_section = "";
+        let mut in_default_array = false;
         let mut has_version_ws = false;
         let mut has_edition_ws = false;
         let mut has_msrv_ws = false;
@@ -787,6 +1011,7 @@ fn audit_crate_manifest_isolation(rel: &str, lines: &[&str], acc: &mut ScanAccum
             }
             if t.starts_with('[') {
                 cur_section = t;
+                in_default_array = false;
                 continue;
             }
             match cur_section {
@@ -802,19 +1027,46 @@ fn audit_crate_manifest_isolation(rel: &str, lines: &[&str], acc: &mut ScanAccum
                 "[lints]" if t.starts_with("workspace") && t.contains("true") => {
                     has_lints_ws = true;
                 }
-                "[features]"
-                    if t.starts_with("default")
-                        && (t.contains("\"testing\"") || t.contains("\"dev-ops\"")) =>
-                {
+                "[features]" => {
+                    let check_default_line = if t.starts_with("default") && t.contains('=') {
+                        in_default_array = t.contains('[') && !t.contains(']');
+                        true
+                    } else if in_default_array {
+                        if t.contains(']') {
+                            in_default_array = false;
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    if check_default_line
+                        && (t.contains("\"testing\"")
+                            || t.contains("\"dev-ops\"")
+                            || t.contains("/testing\"")
+                            || t.contains("/dev-ops\""))
+                    {
+                        acc.metrics.architecture_isolation_violations += 1;
+                        acc.violations.push(CompatViolation {
+                            code: "DEFAULT_FEATURE_LEAK",
+                            dimension: "ArchitectureIsolation",
+                            file: rel.to_owned(),
+                            line: idx + 1,
+                            pattern: "default = [...]".to_owned(),
+                            message: "Member crate `default` features must never auto-enable `testing` or `dev-ops`.".to_owned(),
+                            remediation: "Keep `testing` and `dev-ops` strictly opt-in.".to_owned(),
+                        });
+                    }
+                }
+                "[dependencies]" if t.contains("\"testing\"") || t.contains("\"dev-ops\"") => {
                     acc.metrics.architecture_isolation_violations += 1;
                     acc.violations.push(CompatViolation {
-                        code: "DEFAULT_FEATURE_LEAK",
+                        code: "PROD_TEST_DEV_FEATURE_LEAK",
                         dimension: "ArchitectureIsolation",
                         file: rel.to_owned(),
                         line: idx + 1,
-                        pattern: "default = [...]".to_owned(),
-                        message: "Member crate `default` features must never auto-enable `testing` or `dev-ops`.".to_owned(),
-                        remediation: "Keep `testing` and `dev-ops` strictly opt-in.".to_owned(),
+                        pattern: t.to_owned(),
+                        message: "Production `[dependencies]` must never unconditionally enable `testing` or `dev-ops` features.".to_owned(),
+                        remediation: "Move `testing`/`dev-ops` dependencies strictly into `[dev-dependencies]` or opt-in `[features]`.".to_owned(),
                     });
                 }
                 _ => {}
@@ -846,32 +1098,6 @@ fn audit_crate_manifest_isolation(rel: &str, lines: &[&str], acc: &mut ScanAccum
             });
         }
     }
-
-    let forbidden: &[(&str, &str, &str)] = match rel {
-        "crates/maint-core/Cargo.toml" => &[
-            ("windows =", "CORE_OS_BOUNDARY_BREACH", "maint-core must remain OS-agnostic (no windows crate)."),
-            ("windows-sys", "CORE_OS_BOUNDARY_BREACH", "maint-core must remain OS-agnostic (no windows-sys crate)."),
-            ("winreg", "CORE_OS_BOUNDARY_BREACH", "maint-core must remain OS-agnostic (no winreg crate)."),
-        ],
-        "crates/maintd-user/Cargo.toml" => &[
-            ("maint-sessions", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain isolated from maint-sessions/SQLite."),
-            ("rusqlite", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain isolated from rusqlite."),
-            ("sqlite-sessions", "USER_DAEMON_FEATURE_LEAK", "maintd-user must keep default-features = false on maint-analytics (no sqlite-sessions)."),
-            ("zstd", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain compact without zstd dependency."),
-            ("blake3", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain compact without blake3 dedup dependency."),
-            ("fastcdc", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain compact without fastcdc dedup dependency."),
-            ("\"dedup\"", "USER_DAEMON_FEATURE_LEAK", "maintd-user must not enable maint-analytics dedup feature."),
-        ],
-        "crates/maintd-sys/Cargo.toml" => &[
-            ("maint-analytics", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must remain minimal without maint-analytics."),
-            ("maint-sessions", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must remain minimal without maint-sessions."),
-            ("rusqlite", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must not link rusqlite."),
-            ("rayon", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must not link rayon thread pool."),
-            ("zstd", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must not link zstd."),
-            ("blake3", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must not link blake3."),
-        ],
-        _ => return,
-    };
 
     // Prevent transitive optional dependency promotion into lightweight daemon binaries.
     if matches!(
@@ -912,6 +1138,33 @@ fn audit_crate_manifest_isolation(rel: &str, lines: &[&str], acc: &mut ScanAccum
             }
         }
     }
+
+    let forbidden: &[(&str, &str, &str)] = match rel {
+        "crates/maint-core/Cargo.toml" => &[
+            ("windows =", "CORE_OS_BOUNDARY_BREACH", "maint-core must remain OS-agnostic (no windows crate)."),
+            ("windows.", "CORE_OS_BOUNDARY_BREACH", "maint-core must remain OS-agnostic (no windows crate)."),
+            ("windows-sys", "CORE_OS_BOUNDARY_BREACH", "maint-core must remain OS-agnostic (no windows-sys crate)."),
+            ("winreg", "CORE_OS_BOUNDARY_BREACH", "maint-core must remain OS-agnostic (no winreg crate)."),
+        ],
+        "crates/maintd-user/Cargo.toml" => &[
+            ("maint-sessions", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain isolated from maint-sessions/SQLite."),
+            ("rusqlite", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain isolated from rusqlite."),
+            ("sqlite-sessions", "USER_DAEMON_FEATURE_LEAK", "maintd-user must keep default-features = false on maint-analytics (no sqlite-sessions)."),
+            ("zstd", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain compact without zstd dependency."),
+            ("blake3", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain compact without blake3 dedup dependency."),
+            ("fastcdc", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain compact without fastcdc dedup dependency."),
+            ("\"dedup\"", "USER_DAEMON_FEATURE_LEAK", "maintd-user must not enable maint-analytics dedup feature."),
+        ],
+        "crates/maintd-sys/Cargo.toml" => &[
+            ("maint-analytics", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must remain minimal without maint-analytics."),
+            ("maint-sessions", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must remain minimal without maint-sessions."),
+            ("rusqlite", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must not link rusqlite."),
+            ("rayon", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must not link rayon thread pool."),
+            ("zstd", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must not link zstd."),
+            ("blake3", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must not link blake3."),
+        ],
+        _ => return,
+    };
 
     let mut in_dev_deps = false;
     for (idx, line) in lines.iter().enumerate() {
@@ -1095,8 +1348,4 @@ pub(super) fn check_global_budget_ceilings(
             remediation: "Delete deprecated items or register bounded sunset entry.".to_owned(),
         });
     }
-    let _ = matches!(
-        (CompatCategory::DataStorage, budget.milestone),
-        (CompatCategory::DataStorage, _)
-    );
 }

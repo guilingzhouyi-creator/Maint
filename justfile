@@ -53,7 +53,8 @@ preflight:
 # Build production Release binaries per-package (preserving maintd-user feature isolation)
 build-prod:
     cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
-    cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
+    cargo build --release --locked -p maintd-user --bin maintd-user --features mimalloc-alloc
+    cargo build --release --locked -p maintd-sys --bin maintd-sys --features mimalloc-alloc
 
 # Install repo-local .githooks into core.hooksPath
 install-hooks:

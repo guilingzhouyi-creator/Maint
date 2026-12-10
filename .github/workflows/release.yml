@@ -100,30 +100,22 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $isKeepMode = ($env:EVENT_NAME -eq 'push') -or ($env:INPUT_BUMP_KIND -eq 'keep')
+          $env:RUSTDOCFLAGS = '-D warnings'
+          cargo doc --workspace --no-deps --quiet
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --profile release-dev --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $runnerExe = Join-Path $env:RUNNER_TEMP 'maint-dev-releaser.exe'
           Copy-Item -LiteralPath '.\target\release-dev\maint-dev.exe' -Destination $runnerExe -Force
+          & $runnerExe compat gate --format json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($isKeepMode) {
-            $env:RUSTDOCFLAGS = '-D warnings'
-            cargo doc --workspace --no-deps --quiet
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
+            cargo build --release --locked -p maintd-user --bin maintd-user --features mimalloc-alloc
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            .\target\release\maint.exe docs-verify --setup-dir . --format json
+            cargo build --release --locked -p maintd-sys --bin maintd-sys --features mimalloc-alloc
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & $runnerExe compat gate --format json
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & $runnerExe changelog lint --strict-version --format json
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $baseline = Get-Content -LiteralPath 'benches/baseline.json' -Raw | ConvertFrom-Json
-            foreach ($binProp in $baseline.binaries.PSObject.Properties) {
-              $sz = (Get-Item -LiteralPath (Join-Path '.\target\release' $binProp.Name)).Length
-              $maxB = [int64]$binProp.Value.maxBytes
-              if ($sz -gt $maxB) { throw "$($binProp.Name) exceeded maxBytes ($sz > $maxB)" }
-            }
           }
           $bumpArgs = @()
           if ($env:EVENT_NAME -eq 'push') {
@@ -150,6 +142,29 @@ jobs:
           }
           & $runnerExe release @bumpArgs --format json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $rel = Join-Path $PWD 'target\release'
+          $pdbs = @(Get-ChildItem $rel -Filter '*.pdb' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name)
+          if ($pdbs.Count -gt 0) { throw "Forbidden .pdb debug artifacts in ${rel}: $($pdbs -join ', ')" }
+          .\target\release\maint.exe docs-verify --setup-dir . --format json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $runnerExe changelog lint --strict-version --format json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $baseline = Get-Content -LiteralPath 'benches/baseline.json' -Raw | ConvertFrom-Json
+          foreach ($binProp in $baseline.binaries.PSObject.Properties) {
+            $sz = (Get-Item -LiteralPath (Join-Path $rel $binProp.Name)).Length
+            $maxB = [int64]$binProp.Value.maxBytes
+            if ($sz -gt $maxB) { throw "$($binProp.Name) exceeded maxBytes ($sz > $maxB)" }
+          }
+          $id = [guid]::NewGuid().ToString('N').Substring(0, 8)
+          $sbx = Join-Path $env:TEMP ('rel_maint_' + $id)
+          $sbxOut = Join-Path $env:TEMP ('rel_maint_out_' + $id)
+          try {
+            .\target\release\maint.exe --out-dir $sbxOut deploy --source-bin-dir $rel --target $sbx --approve
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -LiteralPath $sbx -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $sbxOut -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Generate CycloneDX SBOM asset
         shell: pwsh
@@ -158,61 +173,34 @@ jobs:
           $ver = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
           $sbomOut = Join-Path 'dist' ("maint-v{0}-sbom.cdx.json" -f $ver)
           $py = @'
-          from collections import deque
-          import datetime, json, subprocess, sys
-          raw = subprocess.check_output(
-              [
-                  'cargo',
-                  'metadata',
-                  '--format-version',
-                  '1',
-                  '--locked',
-                  '--filter-platform',
-                  'x86_64-pc-windows-msvc',
-                  '--features',
-                  'maint-cli/mimalloc-alloc,maintd-user/mimalloc-alloc,maintd-sys/mimalloc-alloc',
-              ],
-              text=True,
-          )
-          m = json.loads(raw)
-          ws_ids = set(m.get('workspace_members', []))
-          pkgs = {p['id']: p for p in m.get('packages', [])}
-          ship_roots = {
-              p['id']
-              for p in pkgs.values()
-              if p['id'] in ws_ids and p['name'] in {'maint-cli', 'maintd-user', 'maintd-sys'}
-          }
-          nodes = {n['id']: n for n in m.get('resolve', {}).get('nodes', [])}
-          reachable = set()
-          q = deque(ship_roots)
-          while q:
-              cur = q.popleft()
-              if cur in reachable:
-                  continue
-              reachable.add(cur)
-              node = nodes.get(cur)
-              if not node:
-                  continue
-              for dep in node.get('deps', []):
-                  kinds = [k.get('kind') for k in dep.get('dep_kinds', [])]
-                  if kinds and not any(k is None or k == 'build' for k in kinds):
+          import datetime, json, re, subprocess, sys
+          crates_map = {}
+          for pkg in ('maint-cli', 'maintd-user', 'maintd-sys'):
+              out = subprocess.check_output(
+                  [
+                      'cargo', 'tree', '--locked', '-p', pkg, '--features', 'mimalloc-alloc',
+                      '--edges', 'normal', '--prefix', 'none', '--format', '{p}',
+                  ],
+                  text=True,
+              )
+              for line in out.splitlines():
+                  m = re.match(r'^([A-Za-z0-9_-]+)\s+v([^\s]+)(?:\s+\(([^)]+)\))?', line.strip())
+                  if not m:
                       continue
-                  if dep.get('name') == 'maint_core' and cur in ws_ids:
-                      # Shipped bins never enable testing/dev-ops features.
-                      pass
-                  q.append(dep['pkg'])
+                  name, version, path = m.group(1), m.group(2), m.group(3)
+                  if path:
+                      continue
+                  crates_map[name] = version
           comps = []
-          for pid in sorted(reachable):
-              if pid in ws_ids or pid not in pkgs:
-                  continue
-              p = pkgs[pid]
-              name = p['name']
-              version = p['version']
+          for name in sorted(crates_map):
+              version = crates_map[name]
               comp = {
                   'type': 'library',
                   'name': name,
                   'version': version,
                   'purl': f'pkg:cargo/{name}@{version}',
+              }
+              comps.append(comp)
               }
               if p.get('license'):
                   comp['licenses'] = [{'expression': p['license']}]

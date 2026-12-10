@@ -488,17 +488,36 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             summary: "0 warnings with testing feature enabled".to_owned(),
             duration_ms: Some(clippy_tst_ms),
         });
-        let (test_out, test_ms) = run_cargo_captured(
-            &repo_root,
-            &["test", "--workspace", "--features", "maint-core/testing"],
-            "cargo test",
-        )?;
+        let (_, test_out, test_ms) = {
+            let (out, ms) = run_cargo_captured(
+                &repo_root,
+                &["test", "--workspace", "--features", "maint-core/testing"],
+                "cargo test",
+            )?;
+            ((), out, ms)
+        };
         gates.push(VerificationGateEntry {
             name: "cargo test".to_owned(),
             command: "cargo test --workspace --features maint-core/testing".to_owned(),
             status: CheckStatus::Pass,
             summary: parse_cargo_test_summary(&test_out),
             duration_ms: Some(test_ms),
+        });
+        let (cg_code, cg_rep) =
+            crate::ops_compat::run_compat_audit_with_opts(true, None, None, None)?;
+        if cg_code != 0 || !cg_rep.ok {
+            return Err(MaintError::InvalidConfig(format!(
+                "compat gate failed with {} violation(s)",
+                cg_rep.violations.len()
+            ))
+            .into());
+        }
+        gates.push(VerificationGateEntry {
+            name: "compat gate".to_owned(),
+            command: "maint-dev compat gate --format json".to_owned(),
+            status: CheckStatus::Pass,
+            summary: format!("{} files scanned, 0 violations", cg_rep.scanned_files),
+            duration_ms: None,
         });
     } else {
         gates.push(VerificationGateEntry {
@@ -536,7 +555,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             ],
             "cargo build --release maint (mimalloc-alloc)",
         )?;
-        let (_, build_daemons_ms) = run_cargo_captured(
+        let (_, build_user_ms) = run_cargo_captured(
             &repo_root,
             &[
                 "build",
@@ -546,6 +565,17 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
                 "maintd-user",
                 "--bin",
                 "maintd-user",
+                "--features",
+                "mimalloc-alloc",
+            ],
+            "cargo build --release maintd-user (mimalloc-alloc)",
+        )?;
+        let (_, build_sys_ms) = run_cargo_captured(
+            &repo_root,
+            &[
+                "build",
+                "--release",
+                "--locked",
                 "-p",
                 "maintd-sys",
                 "--bin",
@@ -553,9 +583,9 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
                 "--features",
                 "mimalloc-alloc",
             ],
-            "cargo build --release maintd-user + maintd-sys (mimalloc-alloc)",
+            "cargo build --release maintd-sys (mimalloc-alloc)",
         )?;
-        let build_ms = build_cli_ms + build_daemons_ms;
+        let build_ms = build_cli_ms + build_user_ms + build_sys_ms;
         gates.push(VerificationGateEntry {
             name: "release binary build".to_owned(),
             command: "cargo build --release --locked (-p maint-cli, -p maintd-user, -p maintd-sys)"
@@ -589,22 +619,14 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         }
     }
 
-    let help_out = hidden_command(release_bin_dir.join(maint_core::config::catalog::BIN_MAINT_EXE))
-        .arg("--help")
-        .output()?;
-    let help_txt = String::from_utf8_lossy(&help_out.stdout).to_ascii_lowercase();
-    if help_txt.contains("self-test") || help_txt.contains("selftest") {
-        return Err(maint_core::MaintError::InvalidConfig(
-            "release maint.exe unexpectedly exposes self-test route".to_owned(),
-        )
-        .into());
-    }
+    crate::ops_deploy::verify_clean_prod_binary_surface(&release_bin_dir)?;
     gates.push(VerificationGateEntry {
         name: "PE32+ zero-debug & zero-test".to_owned(),
-        command: "verify_stripped_pe32_plus + probe_binary_version + --help".to_owned(),
+        command: "verify_stripped_pe32_plus + probe_binary_version + verify_clean_prod_binary_surface"
+            .to_owned(),
         status: CheckStatus::Pass,
         summary: format!(
-            "all 3 binaries clean PE32+ with version `{next_ver}` and no self-test route"
+            "all 3 binaries clean PE32+ with version `{next_ver}`, proper UAC manifests, and zero test/dev-ops surface"
         ),
         duration_ms: None,
     });
