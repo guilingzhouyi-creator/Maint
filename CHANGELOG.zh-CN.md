@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-10
+
 ### 新增能力（Added）
 - **4+1 统一配置收口与 8 域控制平面（`maint-core`、`maint-cli`、`maintd-user`、`maintd-sys`）**：
   - 将历史 9 文件管理员配置收口为 4 个管理员核心文件（`policy(.local).json`、`network(.local).json`、`logging-policy(.local).json`、`catalog-overrides.local.json`）加用户态 `third-party-extensions.json`，新增 `ConfigPlanePool`、`CatalogOverridesDoc` 与无损升级命令 `maint config migrate`。
@@ -18,6 +20,10 @@
 - **声明式网络栈 2.0、阴影冲突诊断与有界 LKG 环（`maint-core::network_stacks`、`maint-cli`、MCP、Open Bus）**：
   - 引入 `CidrRadixSet`、`DomainSuffixTrie`、`PortRangeSet` 与规则阴影冲突分析（`analyze_compiled_rule_shadows`），新增 `NetworkEnvCaseMode`（`DualCase` / `UppercaseOnly` / `Preserve`）、伴生环境变量预解析缓存、规则级 `diff_pb_profiles` 与 SHA-256 自校检 `LkgCompileRing`（`state\network-lkg-ring\`，支持已同步态无损初始化第 1 代基线）。
   - 新增 CLI `maint companion topology`、`maint companion circuit-reset`、`maint net-stacks diff`、`maint net-stacks rollback --gen <N>`，MCP `maint_extensions`（`topology` / `circuit_reset`）、`maint_net_config`（`compile_diagnostics` / `lkg_history` / `diff_stacks` / `rollback_lkg_gen`）、资源 `maint://extensions/topology`，以及无头 Open Bus 端点 `/v1/extensions/topology` 与 `/v1/network/compiled`。
+- **core,win32,analytics,cli,daemons,docs**: consolidate 4+1 config plane and generalize lifecycle & network-stack orchestration (`f0809de`)
+
+### 性能优化（Performance）
+- **cli,analytics,build**: trim maint.exe release binary size below 10.5MB SLA (`f36adb7`)
 
 ## [1.3.0] - 2026-12-10
 

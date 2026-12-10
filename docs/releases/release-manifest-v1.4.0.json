@@ -1,0 +1,486 @@
+{
+  "schema": 1,
+  "version": "1.4.0",
+  "previousVersion": "1.3.0",
+  "releaseDate": "2026-12-10",
+  "generatedAtUtc": "2026-12-10T12:20:15Z",
+  "sourceRange": "v1.3.0..HEAD",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "### Added\n- **Unified 4+1 Configuration Consolidation & 8-Domain Control Plane (`maint-core`, `maint-cli`, `maintd-user`, `maintd-sys`)**:\n  - Consolidated legacy 9-file admin config layouts into 4 admin targets (`policy(.local).json`, `network(.local).json`, `logging-policy(.local).json`, `catalog-overrides.local.json`) paired with Medium-IL `third-party-extensions.json`, backed by `ConfigPlanePool`, `CatalogOverridesDoc`, and `maint config migrate`.\n  - Added `--domain` / `domain` / `domains` routing across `maint config`, MCP `maint_config`, Open Bus `/v1/config/domains`, and `maint://config/domains` with automatic UAC elevation fallback for High-IL `doctor` fixes.\n- **Generic Lifecycle Orchestrator & Cross-Resource Dependency DAG (`maint-core::lifecycle`, `maintd-user`, `maintd-sys`)**:\n  - Added OS-agnostic `CircuitBreaker` + `BackoffSchedule`, cycle-checked `DependencyDag` (`companion:` / `task:` / `net:` kind isolation), 3-phase `ProbeSpec` / `ProbeRunner` / `ProbePipelineState` (`Startup` / `Readiness` / `Liveness`), and level-triggered `(spec_generation, observed_generation)` `ManagedSlotState` + `ManagedResourceSpec`.\n  - Unified `maintd-user` companion/task loops and `maintd-sys` `ProxyBridge` supervision onto shared circuit-breaker & generation tracking without touching live `qq-agent-stack` across daemon restarts (`ProcessIsolationCfg.kill_on_daemon_exit = false`).\n- **Win32 Job Containment & Event-Driven `NativeDirWatcher` (`maint-win32`)**:\n  - Added `Win32JobGuard` (Job Object + IOCP accounting + `execution_timeout_sec` tree termination), `CompanionWorkerPool`, `exec_companion_command_isolated` (`CompanionExecOpts`), `Win32ProbeRunner`, and overlapped `ReadDirectoryChangesW` + `CancelIoEx` `NativeDirWatcher` eliminating idle 3-second directory scans.\n- **Declarative Network Stacks 2.0, Rule Shadow Analysis & Bounded LKG Ring (`maint-core::network_stacks`, `maint-cli`, MCP, Open Bus)**:\n  - Upgraded `network_stacks` with `CidrRadixSet`, `DomainSuffixTrie`, `PortRangeSet`, `analyze_compiled_rule_shadows`, `NetworkEnvCaseMode` (`DualCase` / `UppercaseOnly` / `Preserve`), pre-resolved companion env caching, semantic `diff_pb_profiles`, and SHA-256-verified `LkgCompileRing` (`state\\network-lkg-ring\\`).\n  - Added CLI `maint companion topology`, `maint companion circuit-reset`, `maint net-stacks diff`, and `maint net-stacks rollback --gen <N>`, MCP `maint_extensions` (`topology`, `circuit_reset`), `maint_net_config` (`compile_diagnostics`, `lkg_history`, `diff_stacks`, `rollback_lkg_gen`), resource `maint://extensions/topology`, and headless Open Bus GET `/v1/extensions/topology` & `/v1/network/compiled`.",
+  "commits": [
+    {
+      "shortHash": "f36adb7",
+      "kind": "perf",
+      "scope": "cli,analytics,build",
+      "description": "trim maint.exe release binary size below 10.5MB SLA",
+      "breaking": false,
+      "section": "### Performance"
+    },
+    {
+      "shortHash": "f0809de",
+      "kind": "feat",
+      "scope": "core,win32,analytics,cli,daemons,docs",
+      "description": "consolidate 4+1 config plane and generalize lifecycle & network-stack orchestration",
+      "breaking": false,
+      "section": "### Added"
+    }
+  ],
+  "changes": {
+    "sinceTag": "v1.3.0",
+    "toRef": "HEAD",
+    "commitCount": 2,
+    "filesChanged": 113,
+    "insertions": 11295,
+    "deletions": 3487,
+    "areas": [
+      {
+        "area": "maint-cli",
+        "files": 32,
+        "insertions": 3876,
+        "deletions": 1811,
+        "samplePaths": [
+          "crates/maint-cli/src/agent_ops.rs",
+          "crates/maint-cli/src/cli_args.rs",
+          "crates/maint-cli/src/cli_dispatch.rs",
+          "crates/maint-cli/src/dispatch_admin.rs",
+          "crates/maint-cli/src/lib.rs",
+          "crates/maint-cli/src/mcp_server/dispatch.rs"
+        ],
+        "allPaths": [
+          "crates/maint-cli/src/agent_ops.rs",
+          "crates/maint-cli/src/cli_args.rs",
+          "crates/maint-cli/src/cli_dispatch.rs",
+          "crates/maint-cli/src/dispatch_admin.rs",
+          "crates/maint-cli/src/lib.rs",
+          "crates/maint-cli/src/mcp_server/dispatch.rs",
+          "crates/maint-cli/src/mcp_server/handlers_config/extensions.rs",
+          "crates/maint-cli/src/mcp_server/handlers_config/mod.rs",
+          "crates/maint-cli/src/mcp_server/handlers_config/net.rs",
+          "crates/maint-cli/src/mcp_server/handlers_config/zones.rs",
+          "crates/maint-cli/src/mcp_server/handlers_ops.rs",
+          "crates/maint-cli/src/mcp_server/mod.rs",
+          "crates/maint-cli/src/mcp_server/resources.rs",
+          "crates/maint-cli/src/mcp_server/schemas.rs",
+          "crates/maint-cli/src/mcp_server/schemas_output.rs",
+          "crates/maint-cli/src/mcp_server/tests.rs",
+          "crates/maint-cli/src/ops_companion.rs",
+          "crates/maint-cli/src/ops_config.rs",
+          "crates/maint-cli/src/ops_config_doctor.rs",
+          "crates/maint-cli/src/ops_config_migrate.rs",
+          "crates/maint-cli/src/ops_deploy/mod.rs",
+          "crates/maint-cli/src/ops_deploy/releases.rs",
+          "crates/maint-cli/src/ops_deploy/rollback.rs",
+          "crates/maint-cli/src/ops_deploy/stage.rs",
+          "crates/maint-cli/src/ops_manual.rs",
+          "crates/maint-cli/src/ops_net_stacks.rs",
+          "crates/maint-cli/src/ops_tasks.rs",
+          "crates/maint-cli/src/ops_verify.rs",
+          "crates/maint-cli/src/protocol.rs",
+          "crates/maint-cli/src/uac_worker/fs_ops.rs",
+          "crates/maint-cli/src/uac_worker/mod.rs",
+          "crates/maint-cli/tests/standalone_init.rs"
+        ]
+      },
+      {
+        "area": "maint-core",
+        "files": 24,
+        "insertions": 4081,
+        "deletions": 446,
+        "samplePaths": [
+          "crates/maint-core/src/capabilities.rs",
+          "crates/maint-core/src/config/catalog/constants.rs",
+          "crates/maint-core/src/config/catalog/paths.rs",
+          "crates/maint-core/src/config/catalog_overrides.rs",
+          "crates/maint-core/src/config/logging_cfg.rs",
+          "crates/maint-core/src/config/mod.rs"
+        ],
+        "allPaths": [
+          "crates/maint-core/src/capabilities.rs",
+          "crates/maint-core/src/config/catalog/constants.rs",
+          "crates/maint-core/src/config/catalog/paths.rs",
+          "crates/maint-core/src/config/catalog_overrides.rs",
+          "crates/maint-core/src/config/logging_cfg.rs",
+          "crates/maint-core/src/config/mod.rs",
+          "crates/maint-core/src/config/network_cfg.rs",
+          "crates/maint-core/src/config/policy.rs",
+          "crates/maint-core/src/config/policy/https_probe_cfg.rs",
+          "crates/maint-core/src/config/policy/network_profile_cfg.rs",
+          "crates/maint-core/src/config/policy/runtime_cfg.rs",
+          "crates/maint-core/src/config/session_cfg.rs",
+          "crates/maint-core/src/config_plane/mod.rs",
+          "crates/maint-core/src/lib.rs",
+          "crates/maint-core/src/lifecycle/circuit.rs",
+          "crates/maint-core/src/lifecycle/dag.rs",
+          "crates/maint-core/src/lifecycle/mod.rs",
+          "crates/maint-core/src/lifecycle/probes.rs",
+          "crates/maint-core/src/lifecycle/reconciler.rs",
+          "crates/maint-core/src/network_stacks/lkg_ring.rs",
+          "crates/maint-core/src/network_stacks/radix_rules.rs",
+          "crates/maint-core/src/pool.rs",
+          "crates/maint-core/src/third_party.rs",
+          "crates/maint-core/src/{network_stacks.rs => network_stacks/mod.rs}"
+        ]
+      },
+      {
+        "area": "maint-analytics",
+        "files": 22,
+        "insertions": 880,
+        "deletions": 687,
+        "samplePaths": [
+          "crates/maint-analytics/src/audit/docs.rs",
+          "crates/maint-analytics/src/audit/net_sec.rs",
+          "crates/maint-analytics/src/audit/report.rs",
+          "crates/maint-analytics/src/audit/rules.rs",
+          "crates/maint-analytics/src/audit/runner.rs",
+          "crates/maint-analytics/src/autogc/executors.rs"
+        ],
+        "allPaths": [
+          "crates/maint-analytics/src/audit/docs.rs",
+          "crates/maint-analytics/src/audit/net_sec.rs",
+          "crates/maint-analytics/src/audit/report.rs",
+          "crates/maint-analytics/src/audit/rules.rs",
+          "crates/maint-analytics/src/audit/runner.rs",
+          "crates/maint-analytics/src/autogc/executors.rs",
+          "crates/maint-analytics/src/autogc/runner/report.rs",
+          "crates/maint-analytics/src/autogc/scanners.rs",
+          "crates/maint-analytics/src/discovery.rs",
+          "crates/maint-analytics/src/governor/runner.rs",
+          "crates/maint-analytics/src/governor/runtime_guards.rs",
+          "crates/maint-analytics/src/logs/distill.rs",
+          "crates/maint-analytics/src/plan_engine.rs",
+          "crates/maint-analytics/src/telemetry_digest/aggregator.rs",
+          "crates/maint-analytics/src/telemetry_digest/mod.rs",
+          "crates/maint-analytics/src/telemetry_digest/push.rs",
+          "crates/maint-analytics/src/telemetry_digest/push_bus/http_router.rs",
+          "crates/maint-analytics/src/telemetry_digest/push_bus/mcp_http.rs",
+          "crates/maint-analytics/src/telemetry_digest/push_bus/mod.rs",
+          "crates/maint-analytics/src/telemetry_digest/report.rs",
+          "crates/maint-analytics/src/telemetry_digest/wire_standards.rs",
+          "crates/maint-analytics/tests/ssot_drift.rs"
+        ]
+      },
+      {
+        "area": "maint-win32",
+        "files": 12,
+        "insertions": 1188,
+        "deletions": 85,
+        "samplePaths": [
+          "crates/maint-win32/Cargo.toml",
+          "crates/maint-win32/src/companion.rs",
+          "crates/maint-win32/src/daemon_rt.rs",
+          "crates/maint-win32/src/doh/guard.rs",
+          "crates/maint-win32/src/doh/mod.rs",
+          "crates/maint-win32/src/doh/resolver.rs"
+        ],
+        "allPaths": [
+          "crates/maint-win32/Cargo.toml",
+          "crates/maint-win32/src/companion.rs",
+          "crates/maint-win32/src/daemon_rt.rs",
+          "crates/maint-win32/src/doh/guard.rs",
+          "crates/maint-win32/src/doh/mod.rs",
+          "crates/maint-win32/src/doh/resolver.rs",
+          "crates/maint-win32/src/doh/verify.rs",
+          "crates/maint-win32/src/fs_watch.rs",
+          "crates/maint-win32/src/job_supervisor.rs",
+          "crates/maint-win32/src/lib.rs",
+          "crates/maint-win32/src/network_win/supervisor_ops.rs",
+          "crates/maint-win32/src/win_tasks.rs"
+        ]
+      },
+      {
+        "area": "maintd-user",
+        "files": 5,
+        "insertions": 906,
+        "deletions": 262,
+        "samplePaths": [
+          "crates/maintd-user/src/companion_loop.rs",
+          "crates/maintd-user/src/governor_tick.rs",
+          "crates/maintd-user/src/state.rs",
+          "crates/maintd-user/src/task_watch.rs",
+          "crates/maintd-user/src/tz_proxy_tick.rs"
+        ],
+        "allPaths": [
+          "crates/maintd-user/src/companion_loop.rs",
+          "crates/maintd-user/src/governor_tick.rs",
+          "crates/maintd-user/src/state.rs",
+          "crates/maintd-user/src/task_watch.rs",
+          "crates/maintd-user/src/tz_proxy_tick.rs"
+        ]
+      },
+      {
+        "area": "maintd-sys",
+        "files": 3,
+        "insertions": 216,
+        "deletions": 100,
+        "samplePaths": [
+          "crates/maintd-sys/src/cli.rs",
+          "crates/maintd-sys/src/main.rs",
+          "crates/maintd-sys/src/state.rs"
+        ],
+        "allPaths": [
+          "crates/maintd-sys/src/cli.rs",
+          "crates/maintd-sys/src/main.rs",
+          "crates/maintd-sys/src/state.rs"
+        ]
+      },
+      {
+        "area": "docs",
+        "files": 13,
+        "insertions": 140,
+        "deletions": 92,
+        "samplePaths": [
+          "AGENTS.md",
+          "CHANGELOG.md",
+          "CHANGELOG.zh-CN.md",
+          "README.md",
+          "README.zh-CN.md",
+          "docs/README.md"
+        ],
+        "allPaths": [
+          "AGENTS.md",
+          "CHANGELOG.md",
+          "CHANGELOG.zh-CN.md",
+          "README.md",
+          "README.zh-CN.md",
+          "docs/README.md",
+          "docs/README.zh-CN.md",
+          "docs/agent-guide.md",
+          "docs/agent-guide.zh-CN.md",
+          "docs/agent-telemetry-contract.md",
+          "docs/agent-telemetry-contract.zh-CN.md",
+          "docs/config-driven-architecture.md",
+          "docs/config-driven-architecture.zh-CN.md"
+        ]
+      },
+      {
+        "area": "ci-and-config",
+        "files": 2,
+        "insertions": 8,
+        "deletions": 4,
+        "samplePaths": [
+          "Cargo.toml",
+          "crates/maint-sessions/src/sessions_core/digest.rs"
+        ],
+        "allPaths": [
+          "Cargo.toml",
+          "crates/maint-sessions/src/sessions_core/digest.rs"
+        ]
+      }
+    ]
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 10364416,
+      "sha256": "27afef422f31007dc65b54fbce78e8529a0241a5d0a0495dae38055f5066111d",
+      "prevBytes": 10440704,
+      "prevSource": "v1.3.0",
+      "deltaBytes": -76288,
+      "deltaPct": -0.73
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 3319808,
+      "sha256": "fb0f2686c13fc97ba0b11c535f4c0b53baef343f782dd050184aad18edfe68f9",
+      "prevBytes": 3177984,
+      "prevSource": "v1.3.0",
+      "deltaBytes": 141824,
+      "deltaPct": 4.46
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 5658112,
+      "sha256": "5e353e7f31f4899005b248665ea453ac26e898122e2b6980069de610aa508303",
+      "prevBytes": 5448192,
+      "prevSource": "v1.3.0",
+      "deltaBytes": 209920,
+      "deltaPct": 3.85
+    }
+  ],
+  "benchmarks": {
+    "executed": true,
+    "ok": true,
+    "failCount": 0,
+    "warnCount": 1,
+    "note": "mode=Verify, totalMetrics=42",
+    "highlights": [
+      {
+        "layer": "Binary",
+        "metric": "maint.exe",
+        "unit": "B",
+        "baseline": 10315264.0,
+        "current": 10364416.0,
+        "maxSla": 10500000.0,
+        "deltaPct": 0.5,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-sys.exe",
+        "unit": "B",
+        "baseline": 3174912.0,
+        "current": 3319808.0,
+        "maxSla": 3500000.0,
+        "deltaPct": 4.6,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-user.exe",
+        "unit": "B",
+        "baseline": 5388288.0,
+        "current": 5658112.0,
+        "maxSla": 6000000.0,
+        "deltaPct": 5.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "boot_snapshot_envelope_merge",
+        "unit": "us",
+        "baseline": 5915.8,
+        "current": 4874.0,
+        "maxSla": 18000.0,
+        "deltaPct": -17.6,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "dedup_120_files_blake3",
+        "unit": "us",
+        "baseline": 10883.35,
+        "current": 8994.0,
+        "maxSla": 45000.0,
+        "deltaPct": -17.4,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "kernel_walk_dir_visit_sink",
+        "unit": "us",
+        "baseline": 576.15,
+        "current": 1194.7,
+        "maxSla": 3000.0,
+        "deltaPct": 107.4,
+        "status": "WARN"
+      },
+      {
+        "layer": "Micro",
+        "metric": "kuser_interrupt_time_read_1k",
+        "unit": "us",
+        "baseline": 0.05,
+        "current": 0.0,
+        "maxSla": 5.0,
+        "deltaPct": -100.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "rolling_store_3072_append_capped",
+        "unit": "us",
+        "baseline": 8406.5,
+        "current": 7283.4,
+        "maxSla": 25000.0,
+        "deltaPct": -13.4,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_capabilities_jsonl",
+        "unit": "ms",
+        "baseline": 144.55,
+        "current": 165.78,
+        "maxSla": 280.0,
+        "deltaPct": 14.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_audit_quick",
+        "unit": "ms",
+        "baseline": 855.31,
+        "current": 840.79,
+        "maxSla": 2000.0,
+        "deltaPct": -1.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_init_discover",
+        "unit": "ms",
+        "baseline": 166.21,
+        "current": 174.94,
+        "maxSla": 1200.0,
+        "deltaPct": 5.3,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_plan_clean",
+        "unit": "ms",
+        "baseline": 270.94,
+        "current": 259.0,
+        "maxSla": 1200.0,
+        "deltaPct": -4.4,
+        "status": "PASS"
+      }
+    ]
+  },
+  "gates": [
+    {
+      "name": "cargo fmt",
+      "command": "cargo fmt --all -- --check",
+      "status": "PASS",
+      "summary": "formatting check passed with zero diffs",
+      "durationMs": 1772
+    },
+    {
+      "name": "cargo clippy (default)",
+      "command": "cargo clippy --workspace --all-targets -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings in production profile",
+      "durationMs": 21710
+    },
+    {
+      "name": "cargo clippy (testing)",
+      "command": "cargo clippy --workspace --all-targets --features maint-core/testing -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings with testing feature enabled",
+      "durationMs": 228
+    },
+    {
+      "name": "cargo test",
+      "command": "cargo test --workspace --features maint-core/testing",
+      "status": "PASS",
+      "summary": "360 passed, 0 failed, 0 ignored across 10 active suites (16 total test targets)",
+      "durationMs": 76730
+    },
+    {
+      "name": "compat gate",
+      "command": "maint-dev compat gate --format json",
+      "status": "PASS",
+      "summary": "324 files scanned, 0 violations"
+    },
+    {
+      "name": "release binary build",
+      "command": "cargo build --release --locked (-p maint-cli, -p maintd-user, -p maintd-sys)",
+      "status": "PASS",
+      "summary": "built stripped PE32+ release binaries with isolated feature graphs (`--locked`)",
+      "durationMs": 186834
+    },
+    {
+      "name": "PE32+ zero-debug & zero-test",
+      "command": "verify_stripped_pe32_plus + probe_binary_version + verify_clean_prod_binary_surface",
+      "status": "PASS",
+      "summary": "all 3 binaries clean PE32+ with version `1.4.0`, proper UAC manifests, and zero test/dev-ops surface"
+    },
+    {
+      "name": "maint bench (sandbox-only)",
+      "command": "maint bench --sandbox-only",
+      "status": "PASS",
+      "summary": "42 metrics checked (failCount=0, warnCount=1)",
+      "durationMs": 46365
+    }
+  ]
+}

@@ -7,6 +7,8 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-10
+
 ### Added
 - **Unified 4+1 Configuration Consolidation & 8-Domain Control Plane (`maint-core`, `maint-cli`, `maintd-user`, `maintd-sys`)**:
   - Consolidated legacy 9-file admin config layouts into 4 admin targets (`policy(.local).json`, `network(.local).json`, `logging-policy(.local).json`, `catalog-overrides.local.json`) paired with Medium-IL `third-party-extensions.json`, backed by `ConfigPlanePool`, `CatalogOverridesDoc`, and `maint config migrate`.
@@ -19,6 +21,10 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Declarative Network Stacks 2.0, Rule Shadow Analysis & Bounded LKG Ring (`maint-core::network_stacks`, `maint-cli`, MCP, Open Bus)**:
   - Upgraded `network_stacks` with `CidrRadixSet`, `DomainSuffixTrie`, `PortRangeSet`, `analyze_compiled_rule_shadows`, `NetworkEnvCaseMode` (`DualCase` / `UppercaseOnly` / `Preserve`), pre-resolved companion env caching, semantic `diff_pb_profiles`, and SHA-256-verified `LkgCompileRing` (`state\network-lkg-ring\`).
   - Added CLI `maint companion topology`, `maint companion circuit-reset`, `maint net-stacks diff`, and `maint net-stacks rollback --gen <N>`, MCP `maint_extensions` (`topology`, `circuit_reset`), `maint_net_config` (`compile_diagnostics`, `lkg_history`, `diff_stacks`, `rollback_lkg_gen`), resource `maint://extensions/topology`, and headless Open Bus GET `/v1/extensions/topology` & `/v1/network/compiled`.
+- **core,win32,analytics,cli,daemons,docs**: consolidate 4+1 config plane and generalize lifecycle & network-stack orchestration (`f0809de`)
+
+### Performance
+- **cli,analytics,build**: trim maint.exe release binary size below 10.5MB SLA (`f36adb7`)
 
 ## [1.3.0] - 2026-12-10
 
