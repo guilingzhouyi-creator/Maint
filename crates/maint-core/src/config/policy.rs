@@ -8,7 +8,6 @@ use crate::rules::{
     is_valid_registry_id, validate_zones_rules_and_autogc, AutoGcPathRuleSpec, RecognitionZoneSpec,
     RegisteredRuleSpec,
 };
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -738,8 +737,12 @@ impl Policy {
     /// Load and validate policy JSON from `<main_dir>\config\policy.json` (merging optional `policy.local.json`).
     pub fn load_from_main_dir(main_dir: &Path) -> Result<Self> {
         let p = main_dir.join("config").join("policy.json");
-        let merged = super::load_json_with_local_overlay(&p)?;
-        let parsed: Self = serde_json::from_value(merged)?;
+        let parsed: Self = if super::local_overlay_path(&p).is_some_and(|lp| lp.is_file()) {
+            let merged = super::load_json_with_local_overlay(&p)?;
+            serde_json::from_value(merged)?
+        } else {
+            crate::sync::read_json_no_bom(&p)?
+        };
         parsed.validate()?;
         Ok(parsed)
     }
@@ -885,7 +888,8 @@ impl Policy {
             ("a1_temp_exclude_regex", &self.a1_temp_exclude_regex),
             ("a6_exclude_dir_regex", &self.a6_exclude_dir_regex),
         ] {
-            if !rx.trim().is_empty() && Regex::new(rx).is_err() {
+            if !rx.trim().is_empty() && crate::pool::global_regex_pool().get_or_compile(rx).is_err()
+            {
                 return Err(MaintError::InvalidConfig(format!(
                     "invalid regex in {name}: {rx}"
                 )));

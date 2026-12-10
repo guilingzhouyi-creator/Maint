@@ -266,44 +266,87 @@ const CLDR_WINDOWS_TO_IANA_FALLBACK: &[(&str, &str)] = &[
     ("UTC", "UTC"),
 ];
 
-fn icu_library() -> Option<&'static libloading::Library> {
-    static ICU_LIB: std::sync::OnceLock<Option<libloading::Library>> = std::sync::OnceLock::new();
-    ICU_LIB
+type FnIcuGetWinId = unsafe extern "system" fn(
+    id: *const u16,
+    id_len: i32,
+    win_id: *mut u16,
+    cap: i32,
+    status: *mut i32,
+) -> i32;
+type FnIcuGetIanaId = unsafe extern "system" fn(
+    win_id: *const u16,
+    win_len: i32,
+    region: *const i8,
+    out_id: *mut u16,
+    cap: i32,
+    status: *mut i32,
+) -> i32;
+
+struct IcuTzProcs {
+    _lib: libloading::Library,
+    get_win_id: Option<FnIcuGetWinId>,
+    get_iana_id: Option<FnIcuGetIanaId>,
+}
+
+// SAFETY: proc pointers belong to `_lib` held resident in `OnceLock` for process lifetime; ICU timezone queries are thread-safe.
+unsafe impl Send for IcuTzProcs {}
+// SAFETY: ICU4C timezone lookup symbols operate read-only on immutable CLDR tables.
+unsafe impl Sync for IcuTzProcs {}
+
+fn icu_procs() -> Option<&'static IcuTzProcs> {
+    static ICU_PROCS: std::sync::OnceLock<Option<IcuTzProcs>> = std::sync::OnceLock::new();
+    ICU_PROCS
         .get_or_init(|| {
             let icu_path = crate::os_env::cached_system_root().join(r"System32\icu.dll");
-            // SAFETY: loads Windows built-in System32 ICU DLL read-only when present.
-            unsafe { libloading::Library::new(icu_path).ok() }
+            // SAFETY: loads Windows built-in System32 ICU DLL read-only and resolves timezone conversion symbols once.
+            unsafe {
+                let lib = libloading::Library::new(icu_path).ok()?;
+                let get_win_id = lib
+                    .get::<FnIcuGetWinId>(b"ucal_getWindowsTimeZoneID\0")
+                    .ok()
+                    .map(|s| *s);
+                let get_iana_id = lib
+                    .get::<FnIcuGetIanaId>(b"ucal_getTimeZoneIDForWindowsID\0")
+                    .ok()
+                    .map(|s| *s);
+                Some(IcuTzProcs {
+                    _lib: lib,
+                    get_win_id,
+                    get_iana_id,
+                })
+            }
         })
         .as_ref()
 }
 
-fn encode_utf16_slice(s: &str) -> Vec<u16> {
-    s.encode_utf16().collect()
+fn with_stack_utf16<R>(s: &str, f: impl FnOnce(&[u16]) -> Option<R>) -> Option<R> {
+    let mut stack = [0u16; 96];
+    let mut n = 0usize;
+    for u in s.encode_utf16() {
+        if n < stack.len() {
+            stack[n] = u;
+            n += 1;
+        } else {
+            let owned: Vec<u16> = s.encode_utf16().collect();
+            return f(&owned);
+        }
+    }
+    f(&stack[..n])
 }
 
 fn icu_iana_to_windows_tz(iana: &str) -> Option<String> {
-    type FnGetWinId = unsafe extern "system" fn(
-        id: *const u16,
-        id_len: i32,
-        win_id: *mut u16,
-        cap: i32,
-        status: *mut i32,
-    ) -> i32;
-
     let clean = iana.trim();
     if clean.is_empty() {
         return None;
     }
-    let lib = icu_library()?;
-    // SAFETY: queries documented ICU4C `ucal_getWindowsTimeZoneID` symbol.
-    let func: libloading::Symbol<'_, FnGetWinId> =
-        unsafe { lib.get(b"ucal_getWindowsTimeZoneID\0") }.ok()?;
-    let in_u16 = encode_utf16_slice(clean);
-    let in_len = i32::try_from(in_u16.len()).ok()?;
+    let func = icu_procs()?.get_win_id?;
     let mut out = [0u16; 128];
     let mut status: i32 = 0;
-    // SAFETY: passes valid UTF-16 input slice and writable stack buffer to ICU.
-    let written = unsafe { func(in_u16.as_ptr(), in_len, out.as_mut_ptr(), 128, &mut status) };
+    let written = with_stack_utf16(clean, |in_u16| {
+        let in_len = i32::try_from(in_u16.len()).ok()?;
+        // SAFETY: passes valid UTF-16 input slice and writable stack buffer to ICU.
+        Some(unsafe { func(in_u16.as_ptr(), in_len, out.as_mut_ptr(), 128, &mut status) })
+    })?;
     if status > 0 || written <= 0 {
         return None;
     }
@@ -316,38 +359,27 @@ fn icu_iana_to_windows_tz(iana: &str) -> Option<String> {
 }
 
 fn icu_windows_tz_to_iana(win_tz: &str) -> Option<String> {
-    type FnGetIanaId = unsafe extern "system" fn(
-        win_id: *const u16,
-        win_len: i32,
-        region: *const i8,
-        out_id: *mut u16,
-        cap: i32,
-        status: *mut i32,
-    ) -> i32;
-
     let clean = win_tz.trim();
     if clean.is_empty() {
         return None;
     }
-    let lib = icu_library()?;
-    // SAFETY: queries documented ICU4C `ucal_getTimeZoneIDForWindowsID` symbol.
-    let func: libloading::Symbol<'_, FnGetIanaId> =
-        unsafe { lib.get(b"ucal_getTimeZoneIDForWindowsID\0") }.ok()?;
-    let in_u16 = encode_utf16_slice(clean);
-    let in_len = i32::try_from(in_u16.len()).ok()?;
+    let func = icu_procs()?.get_iana_id?;
     let mut out = [0u16; 128];
     let mut status: i32 = 0;
-    // SAFETY: passes valid UTF-16 Windows TZ ID and null region for default ("001") canonical IANA zone.
-    let written = unsafe {
-        func(
-            in_u16.as_ptr(),
-            in_len,
-            std::ptr::null(),
-            out.as_mut_ptr(),
-            128,
-            &mut status,
-        )
-    };
+    let written = with_stack_utf16(clean, |in_u16| {
+        let in_len = i32::try_from(in_u16.len()).ok()?;
+        // SAFETY: passes valid UTF-16 Windows TZ ID and null region for default ("001") canonical IANA zone.
+        Some(unsafe {
+            func(
+                in_u16.as_ptr(),
+                in_len,
+                std::ptr::null(),
+                out.as_mut_ptr(),
+                128,
+                &mut status,
+            )
+        })
+    })?;
     if status > 0 || written <= 0 {
         return None;
     }

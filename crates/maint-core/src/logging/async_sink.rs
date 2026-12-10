@@ -146,21 +146,30 @@ pub fn shutdown_async_log_sink() {
 
 pub(super) enum EnqueueOutcome {
     Enqueued,
-    NotEnabled,
-    Full,
+    NotEnabled(AsyncLogItem),
+    Full(AsyncLogItem),
+}
+
+#[inline]
+pub(super) fn is_enabled() -> bool {
+    let Some(h) = ASYNC_SINK.get() else {
+        return false;
+    };
+    let guard = h.state.lock().unwrap_or_else(|e| e.into_inner());
+    guard.worker_started && !guard.stopped
 }
 
 pub(super) fn try_enqueue(item: AsyncLogItem) -> EnqueueOutcome {
     let Some(h) = ASYNC_SINK.get() else {
-        return EnqueueOutcome::NotEnabled;
+        return EnqueueOutcome::NotEnabled(item);
     };
     let mut guard = h.state.lock().unwrap_or_else(|e| e.into_inner());
     if !guard.worker_started || guard.stopped {
-        return EnqueueOutcome::NotEnabled;
+        return EnqueueOutcome::NotEnabled(item);
     }
     if guard.queue.len() >= ASYNC_RING_CAPACITY {
         super::LOG_ASYNC_RING_DROPPED.fetch_add(1, Ordering::Relaxed);
-        return EnqueueOutcome::Full;
+        return EnqueueOutcome::Full(item);
     }
     guard.queue.push_back(item);
     h.cvar.notify_one();

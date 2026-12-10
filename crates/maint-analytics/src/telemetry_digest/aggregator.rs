@@ -9,7 +9,6 @@ use crate::gc::analytics::get_maint_gc_analytics;
 use crate::gc::ledger_io::{gc_drive_key, gc_ledger_path, read_maint_gc_ledger};
 use crate::memcache::trend_io::read_trend_pts_fast;
 use crate::memcache::types::McThresholds;
-use crate::shared::{val_f64, val_str};
 use chrono::{DateTime, Utc};
 use maint_core::config::Policy;
 use maint_core::error::Result;
@@ -18,6 +17,7 @@ use maint_core::math::{quantile, round_n};
 use maint_core::store::RollingStore;
 use maint_core::sync::read_json_no_bom;
 use maint_core::{now_iso_utc, OutPaths};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
@@ -510,15 +510,18 @@ fn aggregate_memory_and_cache(
         }
     }
 
+    #[derive(Deserialize, Serialize)]
+    struct SpikeTsRow {
+        #[serde(default)]
+        ts: String,
+    }
     let spikes_p = OutPaths::new(out_dir).resource_spikes();
-    let spike_events = RollingStore::<Value>::new(&spikes_p, 0)
-        .read_all()
-        .into_iter()
-        .filter(|v| {
-            val_str(v, "ts")
-                .and_then(|s| parse_utc_flex(&s))
-                .is_some_and(|dt| dt >= win.from_utc && dt <= win.to_utc)
+    let spike_events = RollingStore::<SpikeTsRow>::new(&spikes_p, 0)
+        .read_tail_until(10_000, |r| {
+            parse_utc_flex(&r.ts).is_some_and(|dt| dt < win.from_utc)
         })
+        .into_iter()
+        .filter(|r| parse_utc_flex(&r.ts).is_some_and(|dt| dt >= win.from_utc && dt <= win.to_utc))
         .count();
 
     let mut used_pts = Vec::with_capacity(win.resolved.bucket_keys.len());
@@ -674,8 +677,26 @@ fn aggregate_audit_history(
     win: &ComputedWindowBounds,
     disk_curves: &mut Vec<QuantitativeCurve>,
 ) -> (DigestAuditDomain, Vec<QuantitativeCurve>) {
+    #[derive(Deserialize, Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AuditHistRow {
+        #[serde(default)]
+        ts: String,
+        #[serde(default)]
+        verdict: String,
+        #[serde(default)]
+        con_pass: Option<f64>,
+        #[serde(default)]
+        con_tot: Option<f64>,
+        #[serde(default)]
+        system_free_gb: Option<f64>,
+        #[serde(default)]
+        dev_free_gb: Option<f64>,
+    }
     let hist_p = OutPaths::new(out_dir).history_metrics();
-    let rows = RollingStore::<Value>::new(&hist_p, 0).read_all();
+    let rows = RollingStore::<AuditHistRow>::new(&hist_p, 0).read_tail_until(10_000, |r| {
+        parse_utc_flex(&r.ts).is_some_and(|dt| dt < win.from_utc)
+    });
     let mut cur_buckets: HashMap<String, AuditBucketAcc> = HashMap::new();
     let mut total_runs = 0usize;
     let mut healthy_runs = 0usize;
@@ -684,14 +705,18 @@ fn aggregate_audit_history(
     let mut latest_verdict = None;
 
     for r in &rows {
-        let Some(dt) = val_str(r, "ts").and_then(|s| parse_utc_flex(&s)) else {
+        let Some(dt) = parse_utc_flex(&r.ts) else {
             continue;
         };
         if dt < win.from_utc || dt > win.to_utc {
             continue;
         }
         total_runs += 1;
-        let v_str = val_str(r, "verdict").unwrap_or_else(|| "UNKNOWN".to_owned());
+        let v_str = if r.verdict.is_empty() {
+            "UNKNOWN".to_owned()
+        } else {
+            r.verdict.clone()
+        };
         *verdicts.entry(v_str.clone()).or_insert(0) += 1;
         let is_h = v_str.eq_ignore_ascii_case("HEALTHY");
         if is_h {
@@ -699,8 +724,8 @@ fn aggregate_audit_history(
         }
         latest_verdict = Some(v_str);
 
-        let pass = val_f64(r, "conPass").unwrap_or(0.0);
-        let tot = val_f64(r, "conTot").unwrap_or(0.0);
+        let pass = r.con_pass.unwrap_or(0.0);
+        let tot = r.con_tot.unwrap_or(0.0);
         let ratio = if tot > 0.0 { pass * 100.0 / tot } else { 100.0 };
         pass_ratios.push(ratio);
 
@@ -711,10 +736,10 @@ fn aggregate_audit_history(
             acc.healthy += 1;
         }
         acc.pass_ratio_sum += ratio;
-        if let Some(cf) = val_f64(r, "systemFreeGb").filter(|&x| x > 0.0) {
+        if let Some(cf) = r.system_free_gb.filter(|&x| x > 0.0) {
             acc.system_free_end = Some(cf);
         }
-        if let Some(rf) = val_f64(r, "devFreeGb").filter(|&x| x > 0.0) {
+        if let Some(rf) = r.dev_free_gb.filter(|&x| x > 0.0) {
             acc.dev_free_end = Some(rf);
         }
     }

@@ -35,7 +35,7 @@ use maint_win32::network_win::{
     test_socks5_upstream, verify_bridge_integrity,
 };
 use maint_win32::os_env::{is_current_process_admin, write_maint_event};
-use maint_win32::sync::{NamedEvent, NamedMutex};
+use maint_win32::sync::{DirChangeWatcher, NamedEvent, NamedMutex};
 use maint_win32::sys_info::{
     enable_ctrl_c_handler, install_lifecycle_message_pump, mark_shutdown_flushed,
     query_os_boot_and_uptime, request_stop, stop_requested, take_wake_requested,
@@ -46,9 +46,12 @@ use rescue::{
     cleanup_wsl_portproxy_for_setup, maybe_handle_standby_rescue, maybe_handle_sys_tz_sync,
 };
 #[cfg(test)]
+use state::wait_sys_events;
+#[cfg(test)]
 use state::SysWaitOutcome;
 use state::{
-    generic_upstream_fallbacks_cached, wait_sys_events, write_sys_state_snapshot, SysStateSnap,
+    generic_upstream_fallbacks_cached, wait_sys_events_with_watchers, write_sys_state_snapshot,
+    SysStateSnap,
 };
 use std::fs;
 #[cfg(feature = "testing")]
@@ -155,6 +158,7 @@ fn main() {
     };
 
     enable_ctrl_c_handler();
+    let _mem_prio = maint_win32::ProcessMemoryPriorityGuard::enter(true);
     let stop_ev = create_named_event_or_exit(
         stop_ev_name,
         maint_core::config::catalog::EVENT_SYS_STOP_FALLBACK,
@@ -328,6 +332,8 @@ fn main() {
     let mut last_wake_utc: Option<String> = None;
     let mut usn_tracker = UsnDirtyTracker::new();
     usn_tracker.set_noise_substrings(policy.scan_zones.resolved_usn_noise_substrings());
+    let mut dir_watch = DirChangeWatcher::start(&main_dir);
+    let mut usn_wake_requested = false;
     let mut ports_generation: u64 = 1;
     let mut aux_sig = maint_core::aux_configs_sig(&main_dir, &setup_dir, &archive_dir);
     let mut aux_generation: u64 = 1;
@@ -369,7 +375,11 @@ fn main() {
     while !stop_requested() {
         let mut state_changed = false;
         let explicit_reload = std::mem::take(&mut reload_requested);
-        let reload_iv = policy.hot_reload.resolved_check_interval_sec();
+        let reload_iv = if dir_watch.is_some() {
+            policy.hot_reload.resolved_check_interval_sec().max(60)
+        } else {
+            policy.hot_reload.resolved_check_interval_sec()
+        };
         if explicit_reload
             || (policy.hot_reload.enabled && last_cfg_poll.elapsed().as_secs() >= reload_iv)
         {
@@ -556,7 +566,8 @@ fn main() {
         }
         if !bridge_enabled {
             let idle_usn_sec = snap_interval_sec.max(USN_MICRO_POLL_SEC);
-            let need_micro_usn = last_usn_micro.elapsed().as_secs() >= idle_usn_sec;
+            let need_micro_usn = std::mem::take(&mut usn_wake_requested)
+                || last_usn_micro.elapsed().as_secs() >= idle_usn_sec;
             if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec || need_micro_usn
             {
                 let (telem, dirty_hit) =
@@ -605,12 +616,15 @@ fn main() {
             }
             let idle_wait_ms =
                 stable_poll_ms.min(idle_usn_sec.saturating_mul(1000).min(u32::MAX as u64) as u32);
-            let wait_out = wait_sys_events(
+            let refs_handles = usn_tracker.refs_wait_handles();
+            let wait_out = wait_sys_events_with_watchers(
                 &stop_ev,
                 &wake_ev,
                 &reload_ev,
                 &mem_rescue_ev,
                 &tz_sync_ev,
+                &mut dir_watch,
+                &refs_handles,
                 idle_wait_ms,
             );
             if wait_out.stop {
@@ -620,6 +634,7 @@ fn main() {
             reload_requested = wait_out.reload;
             mem_rescue_requested = wait_out.mem_rescue;
             tz_sync_requested = wait_out.tz_sync;
+            usn_wake_requested = wait_out.usn_dirty;
             continue;
         }
         let generic_upstream_fallbacks = generic_upstream_fallbacks_cached();
@@ -659,7 +674,10 @@ fn main() {
                     );
                 }
             }
-            if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec {
+            if state_changed
+                || std::mem::take(&mut usn_wake_requested)
+                || last_snap.elapsed().as_secs() >= snap_interval_sec
+            {
                 let telem = usn_tracker.collect(&policy.resolved_system_drive());
                 write_sys_state_snapshot(
                     &state_path,
@@ -699,12 +717,14 @@ fn main() {
                 );
                 last_hb = Instant::now();
             }
-            let wait_out = wait_sys_events(
+            let wait_out = wait_sys_events_with_watchers(
                 &stop_ev,
                 &wake_ev,
                 &reload_ev,
                 &mem_rescue_ev,
                 &tz_sync_ev,
+                &mut dir_watch,
+                &[],
                 stable_poll_ms.max(60_000),
             );
             if wait_out.stop {
@@ -910,7 +930,8 @@ fn main() {
             }
         }
 
-        let need_micro_usn = last_usn_micro.elapsed().as_secs() >= USN_MICRO_POLL_SEC;
+        let need_micro_usn = std::mem::take(&mut usn_wake_requested)
+            || last_usn_micro.elapsed().as_secs() >= USN_MICRO_POLL_SEC;
         if state_changed || last_snap.elapsed().as_secs() >= snap_interval_sec || need_micro_usn {
             let (telem, dirty_hit) =
                 usn_tracker.collect_with_delta(&policy.resolved_system_drive());
@@ -958,12 +979,15 @@ fn main() {
             last_hb = Instant::now();
         }
 
-        let wait_out = wait_sys_events(
+        let refs_handles = usn_tracker.refs_wait_handles();
+        let wait_out = wait_sys_events_with_watchers(
             &stop_ev,
             &wake_ev,
             &reload_ev,
             &mem_rescue_ev,
             &tz_sync_ev,
+            &mut dir_watch,
+            &refs_handles,
             next_wait_ms.min((USN_MICRO_POLL_SEC * 1000) as u32),
         );
         if wait_out.stop {
@@ -973,6 +997,7 @@ fn main() {
         reload_requested = wait_out.reload;
         mem_rescue_requested = wait_out.mem_rescue;
         tz_sync_requested = wait_out.tz_sync;
+        usn_wake_requested = wait_out.usn_dirty;
     }
 
     let _ = doh_wake_ev.signal();

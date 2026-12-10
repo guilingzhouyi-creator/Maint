@@ -713,21 +713,23 @@ pub(super) fn execute_candidates_and_lzx(
             AutoGcAction::TrimSccacheLru | AutoGcAction::RemovePathsSidecar => {
                 let freed_b = AtomicU64::new(0);
                 if let Some(paths) = sidecar.get(&cand.id) {
-                    paths.par_iter().for_each(|raw| {
-                        let p = Path::new(raw);
-                        if policy.ensure_unprotected(p).is_ok() {
-                            if p.is_file() {
-                                let b = p.metadata().map(|m| m.len()).unwrap_or(0);
-                                if fs::remove_file(p).is_ok() {
-                                    freed_b.fetch_add(b, Ordering::Relaxed);
-                                }
-                            } else if p.is_dir() {
-                                let b = get_dir_stats_kernel_simple(p, true).physical_bytes;
-                                if remove_tree_safe(policy, p, false).is_ok() {
-                                    freed_b.fetch_add(b, Ordering::Relaxed);
+                    maint_sessions::pool::run_in_default_bounded_pool(|| {
+                        paths.par_iter().for_each(|raw| {
+                            let p = Path::new(raw);
+                            if policy.ensure_unprotected(p).is_ok() {
+                                if p.is_file() {
+                                    let b = p.metadata().map(|m| m.len()).unwrap_or(0);
+                                    if fs::remove_file(p).is_ok() {
+                                        freed_b.fetch_add(b, Ordering::Relaxed);
+                                    }
+                                } else if p.is_dir() {
+                                    let b = get_dir_stats_kernel_simple(p, true).physical_bytes;
+                                    if remove_tree_safe(policy, p, false).is_ok() {
+                                        freed_b.fetch_add(b, Ordering::Relaxed);
+                                    }
                                 }
                             }
-                        }
+                        });
                     });
                 }
                 bytes_to_mb1(freed_b.load(Ordering::Relaxed))

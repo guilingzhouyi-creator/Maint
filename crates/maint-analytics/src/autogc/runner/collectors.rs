@@ -399,58 +399,61 @@ fn collect_cold_wof_and_sparse(
             _local: &mut Self::Local,
             entry: &maint_win32::KernelEntryRef<'_>,
         ) -> bool {
-            use std::os::windows::ffi::OsStringExt;
             if (entry.attributes & maint_win32::constants::FILE_ATTR_REPARSE_POINT_U32) != 0 {
                 return false;
             }
-            let p = entry
-                .parent_dir
-                .join(std::ffi::OsString::from_wide(entry.name_u16));
+            let cname = maint_win32::simd_utf16::utf16_decode_compact(entry.name_u16);
+            let p = entry.parent_dir.join(cname.as_str());
             let depth = p.components().count().saturating_sub(self.root_comps);
             depth <= 6 && !self.protected_trie.contains_or_is_descendant(&p)
         }
 
         fn on_file(&self, local: &mut Self::Local, entry: &maint_win32::KernelEntryRef<'_>) {
-            use std::os::windows::ffi::OsStringExt;
             if entry.last_write_ft == 0 || entry.last_write_ft > self.cutoff_ft {
                 return;
             }
-            let p = entry
-                .parent_dir
-                .join(std::ffi::OsString::from_wide(entry.name_u16));
-            if self.protected_trie.contains_or_is_descendant(&p) {
-                return;
-            }
             let len = entry.logical_eof;
-            if self.auto_sparse
-                && len >= self.min_sparse_bytes
-                && matches!(
-                    p.extension()
-                        .and_then(|s| s.to_str())
-                        .map(|s| s.to_ascii_lowercase())
-                        .as_deref(),
-                    Some("vhdx" | "img" | "log" | "raw" | "bak")
-                )
-                && !maint_win32::filesystem_ntfs::is_file_locked(&p)
-            {
-                local.sparse_files.push((p.clone(), len));
-            }
+            let want_sparse = self.auto_sparse && len >= self.min_sparse_bytes;
             let already_packed = (entry.attributes
                 & (maint_win32::constants::FILE_ATTR_COMPRESSED_U32
                     | maint_win32::constants::FILE_ATTR_ENCRYPTED_U32))
                 != 0
                 || entry.reparse_tag == maint_win32::constants::IO_REPARSE_TAG_WOF_U32;
-            if !self.root_is_refs
+            let maybe_wof = !self.root_is_refs
                 && !already_packed
-                && len >= maint_win32::wof::DEFAULT_LZX_MIN_BYTES
+                && len >= maint_win32::wof::DEFAULT_LZX_MIN_BYTES;
+            if !want_sparse && !maybe_wof {
+                return;
+            }
+            let cname = maint_win32::simd_utf16::utf16_decode_compact(entry.name_u16);
+            let nm = cname.as_str();
+            let sparse_ext = want_sparse
+                && Path::new(nm)
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|ext| {
+                        ["vhdx", "img", "log", "raw", "bak"]
+                            .iter()
+                            .any(|w| ext.eq_ignore_ascii_case(w))
+                    });
+            let wof_candidate = maybe_wof
                 && !maint_win32::wof::should_skip_lzx_file(
-                    &p,
+                    Path::new(nm),
                     len,
                     entry.attributes,
                     maint_win32::wof::DEFAULT_LZX_MIN_BYTES,
-                )
-                && !maint_win32::filesystem_ntfs::is_file_locked(&p)
-            {
+                );
+            if !sparse_ext && !wof_candidate {
+                return;
+            }
+            let p = entry.parent_dir.join(nm);
+            if self.protected_trie.contains_or_is_descendant(&p) {
+                return;
+            }
+            if sparse_ext && !maint_win32::filesystem_ntfs::is_file_locked(&p) {
+                local.sparse_files.push((p.clone(), len));
+            }
+            if wof_candidate && !maint_win32::filesystem_ntfs::is_file_locked(&p) {
                 local.total_cold_bytes = local.total_cold_bytes.saturating_add(len);
                 local.cold_wof_files.push(p.display().to_string());
             }

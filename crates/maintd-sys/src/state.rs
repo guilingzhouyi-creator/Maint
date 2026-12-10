@@ -1,5 +1,5 @@
 use maint_win32::daemon_rt::write_daemon_state_json;
-use maint_win32::sync::NamedEvent;
+use maint_win32::sync::{DirChangeWatcher, NamedEvent};
 use maint_win32::usn_journal::UsnTelemetryBatch;
 use serde::Serialize;
 use std::path::Path;
@@ -132,8 +132,10 @@ pub(crate) struct SysWaitOutcome {
     pub reload: bool,
     pub mem_rescue: bool,
     pub tz_sync: bool,
+    pub usn_dirty: bool,
 }
 
+#[cfg(test)]
 pub(crate) fn wait_sys_events(
     stop_ev: &NamedEvent,
     wake_ev: &NamedEvent,
@@ -142,8 +144,41 @@ pub(crate) fn wait_sys_events(
     tz_sync_ev: &NamedEvent,
     timeout_ms: u32,
 ) -> SysWaitOutcome {
-    match NamedEvent::wait_any(
+    let mut no_dir = None;
+    wait_sys_events_with_watchers(
+        stop_ev,
+        wake_ev,
+        reload_ev,
+        mem_rescue_ev,
+        tz_sync_ev,
+        &mut no_dir,
+        &[],
+        timeout_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wait_sys_events_with_watchers(
+    stop_ev: &NamedEvent,
+    wake_ev: &NamedEvent,
+    reload_ev: &NamedEvent,
+    mem_rescue_ev: &NamedEvent,
+    tz_sync_ev: &NamedEvent,
+    dir_watch: &mut Option<DirChangeWatcher>,
+    extra_usn_handles: &[isize],
+    timeout_ms: u32,
+) -> SysWaitOutcome {
+    let mut extra = Vec::with_capacity(1 + extra_usn_handles.len());
+    let dir_idx = dir_watch.as_ref().map(|w| {
+        extra.push(w.raw_handle());
+        5usize
+    });
+    let usn_start_idx = 5 + extra.len();
+    extra.extend_from_slice(extra_usn_handles);
+
+    match NamedEvent::wait_any_with_extra(
         &[stop_ev, wake_ev, reload_ev, mem_rescue_ev, tz_sync_ev],
+        &extra,
         timeout_ms,
     ) {
         Some(0) => SysWaitOutcome {
@@ -160,6 +195,21 @@ pub(crate) fn wait_sys_events(
         },
         Some(4) => SysWaitOutcome {
             tz_sync: true,
+            ..Default::default()
+        },
+        Some(idx) if dir_idx == Some(idx) => {
+            if let Some(w) = dir_watch.as_mut() {
+                if !w.rearm() {
+                    *dir_watch = None;
+                }
+            }
+            SysWaitOutcome {
+                reload: true,
+                ..Default::default()
+            }
+        }
+        Some(idx) if idx >= usn_start_idx => SysWaitOutcome {
+            usn_dirty: true,
             ..Default::default()
         },
         _ => SysWaitOutcome::default(),

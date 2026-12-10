@@ -22,7 +22,7 @@ pub fn get_session_token_map(con: &Connection) -> Result<FastHashMap<String, Led
     let mut stmt = con.prepare(
         "SELECT lower(session), SUM(input_tokens), SUM(output_tokens), SUM(cache_read_tokens), \
          SUM(cache_write_tokens), SUM(reasoning_tokens), SUM(cost_usd), COUNT(*) \
-         FROM api_calls WHERE session != '' GROUP BY session",
+         FROM api_calls WHERE session != '' GROUP BY lower(session)",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((

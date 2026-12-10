@@ -100,10 +100,14 @@ pub(crate) fn tick_background_workers(
             || st.policy.session_governance.subagent_gc.enabled)
         && !st.session_lc_in_flight.load(Ordering::Acquire)
         && st
+            .last_session_lc_check
+            .is_none_or(|t| t.elapsed().as_secs() >= 60)
+        && st
             .last_session_lc_spawn
             .is_none_or(|t| t.elapsed().as_secs() >= DEFAULT_USER_SESSION_LC_DEBOUNCE_SEC)
         && maint_core::HomePaths::new(&st.main_dir).policy().is_file()
     {
+        st.last_session_lc_check = Some(Instant::now());
         let due_st = maint_analytics::session_lifecycle::evaluate_session_lifecycle_due(
             &st.out_dir,
             &st.policy,

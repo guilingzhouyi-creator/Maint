@@ -4,8 +4,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::OnceLock;
 
-use super::digest::sha1_hex;
-
 pub const DISTILL_SCHEMA_VERSION: u32 = 3;
 
 pub(super) struct ExtractRegexes {
@@ -423,7 +421,7 @@ pub fn compact_dialogue_turns(
     if raw_turns.is_empty() {
         return Vec::new();
     }
-    let mut seen_hashes: FastHashSet<String> = FastHashSet::default();
+    let mut seen_hashes: FastHashSet<(u8, [u32; 5])> = FastHashSet::default();
     let mut cleaned: Vec<CompactTurn> = Vec::new();
     for t in raw_turns {
         let role = if t.role.is_empty() {
@@ -437,9 +435,13 @@ pub fn compact_dialogue_turns(
             continue;
         }
         if txt.chars().count() > 120 {
-            let pfx: String = txt.chars().take(320).collect();
-            let sig = format!("{role}:{}", sha1_hex(&pfx));
-            if !seen_hashes.insert(sig) {
+            let pfx_end = txt
+                .char_indices()
+                .nth(320)
+                .map_or(txt.len(), |(idx, _)| idx);
+            let role_tag = role.as_bytes().first().copied().unwrap_or(0);
+            let words = maint_core::redaction::sha1_words(&txt[..pfx_end]);
+            if !seen_hashes.insert((role_tag, words)) {
                 let head: String = txt.chars().take(140).collect();
                 txt = format!("{head} [dedup-preamble]");
             }

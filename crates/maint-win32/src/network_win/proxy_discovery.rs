@@ -1,7 +1,9 @@
 use super::adapters_routes::{
     query_active_adapters, query_best_ipv4_interface_index, query_default_routes,
 };
-use super::probe_tables::{is_loopback_ip, probe_proxy_port_protocol, query_tcp_table, TcpRow};
+use super::probe_tables::{
+    is_loopback_ip, probe_proxy_port_protocol, query_tcp_listener_rows, TcpRow,
+};
 use super::proxy_hygiene::parse_loopback_proxy_port;
 use crate::constants::{REG_HKCU_ENVIRONMENT_SUBKEY, REG_INTERNET_SETTINGS_SUBKEY};
 use crate::memory_pdh::{snapshot_processes_soa, ProcessTableSoA};
@@ -204,7 +206,14 @@ pub fn discover_active_proxy_runtime(
         c.resolve_proxy_ports(&net_cfg.upstream_role, &net_cfg.bridge_role)
     });
 
-    if cfg_up > 0 {
+    let tcp_rows = query_tcp_listener_rows();
+    let listening_ports: HashSet<u16> = tcp_rows
+        .iter()
+        .filter(|r| r.state == 2 && r.local_port > 0)
+        .map(|r| r.local_port)
+        .collect();
+
+    if cfg_up > 0 && listening_ports.contains(&cfg_up) {
         if let Some(kind) = probe_proxy_port_protocol("127.0.0.1", cfg_up, probe_ms) {
             return ActiveProxyRuntime {
                 detected: true,
@@ -228,12 +237,6 @@ pub fn discover_active_proxy_runtime(
         };
     }
 
-    let (tcp_rows, _) = query_tcp_table();
-    let listening_ports: HashSet<u16> = tcp_rows
-        .iter()
-        .filter(|r| r.state == 2 && r.local_port > 0)
-        .map(|r| r.local_port)
-        .collect();
     let procs = snapshot_processes_soa();
     let candidates =
         collect_candidate_ports_from_processes(&procs, &tcp_rows, &net_cfg.upstream_process_names);

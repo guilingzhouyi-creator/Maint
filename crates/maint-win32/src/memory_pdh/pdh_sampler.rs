@@ -109,24 +109,21 @@ pub struct PdhSampler {
     query: PDH_HQUERY,
     counters: Vec<(PdhCounterKey, PDH_HCOUNTER, bool)>,
     native_cpu: bool,
-    native_disk_indices: Vec<u32>,
+    native_disks: Vec<(u32, crate::os_env::OwnedWinHandle)>,
 }
 
-fn query_disks_ioctl_into(
-    indices: &[u32],
-    disks: &mut FastHashMap<String, DiskRawSample>,
-) -> Vec<u32> {
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+fn open_physical_drive_handles(indices: &[u32]) -> Vec<(u32, crate::os_env::OwnedWinHandle)> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
     };
     use windows_sys::Win32::System::Ioctl::{DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE};
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
-    let mut active = Vec::new();
+    let mut handles = Vec::new();
     for &idx in indices {
         let dev = format!("\\\\.\\PhysicalDrive{idx}");
-        let ok_dev = with_wide_nul(&dev, |wp| {
+        let h_opt = with_wide_nul(&dev, |wp| {
             // SAFETY: NUL-terminated device path opened with 0 data access for `IOCTL_DISK_PERFORMANCE`.
             let h = unsafe {
                 CreateFileW(
@@ -144,8 +141,8 @@ fn query_disks_ioctl_into(
             }
             let mut dp = DISK_PERFORMANCE::default();
             let mut ret = 0u32;
-            // SAFETY: `dp` is `#[repr(C)]` `DISK_PERFORMANCE` buffer; `h` is open disk handle.
-            let ioctl_ok = unsafe {
+            // SAFETY: probes whether `IOCTL_DISK_PERFORMANCE` is supported before caching handle.
+            let ok = unsafe {
                 DeviceIoControl(
                     h,
                     IOCTL_DISK_PERFORMANCE,
@@ -157,18 +154,47 @@ fn query_disks_ioctl_into(
                     std::ptr::null_mut(),
                 )
             };
-            // SAFETY: valid handle opened above.
-            unsafe {
-                let _ = CloseHandle(h);
-            }
-            if ioctl_ok != 0 && ret as usize >= std::mem::size_of::<DISK_PERFORMANCE>() {
-                Some(dp)
+            if ok != 0 && ret as usize >= std::mem::size_of::<DISK_PERFORMANCE>() {
+                Some(crate::os_env::OwnedWinHandle(h))
             } else {
+                // SAFETY: closes handle when `IOCTL_DISK_PERFORMANCE` is unsupported.
+                unsafe {
+                    let _ = windows_sys::Win32::Foundation::CloseHandle(h);
+                }
                 None
             }
         });
-        if let Some(dp) = ok_dev {
-            active.push(idx);
+        if let Some(owned) = h_opt {
+            handles.push((idx, owned));
+        }
+    }
+    handles
+}
+
+fn query_cached_disks_ioctl_into(
+    handles: &[(u32, crate::os_env::OwnedWinHandle)],
+    disks: &mut FastHashMap<String, DiskRawSample>,
+) {
+    use windows_sys::Win32::System::Ioctl::{DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE};
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    for (idx, owned) in handles {
+        let mut dp = DISK_PERFORMANCE::default();
+        let mut ret = 0u32;
+        // SAFETY: `owned.0` is an open persistent `PhysicalDriveN` metadata handle; `dp` is `#[repr(C)]`.
+        let ioctl_ok = unsafe {
+            DeviceIoControl(
+                owned.0,
+                IOCTL_DISK_PERFORMANCE,
+                std::ptr::null(),
+                0,
+                (&raw mut dp).cast(),
+                std::mem::size_of::<DISK_PERFORMANCE>() as u32,
+                &mut ret,
+                std::ptr::null_mut(),
+            )
+        };
+        if ioctl_ok != 0 && ret as usize >= std::mem::size_of::<DISK_PERFORMANCE>() {
             let name = idx.to_string();
             disks.insert(
                 name.clone(),
@@ -187,7 +213,6 @@ fn query_disks_ioctl_into(
             );
         }
     }
-    active
 }
 
 fn fill_native_mem_quick(snap: &mut PerfSnapshot) {
@@ -249,13 +274,12 @@ impl PdhSampler {
             });
         }
         let native_cpu = super::os_cpu::query_cpu_perf_nt().is_some();
-        let native_disk_indices = if include_cpu_and_disk {
-            let mut probe = FastHashMap::default();
-            query_disks_ioctl_into(&[0, 1, 2, 3, 4, 5, 6, 7], &mut probe)
+        let native_disks_vec = if include_cpu_and_disk {
+            open_physical_drive_handles(&[0, 1, 2, 3, 4, 5, 6, 7])
         } else {
             Vec::new()
         };
-        let native_disks = !native_disk_indices.is_empty();
+        let native_disks = !native_disks_vec.is_empty();
 
         let mut paths: Vec<(PdhCounterKey, &'static str, bool)> = vec![
             (
@@ -413,7 +437,7 @@ impl PdhSampler {
             query,
             counters,
             native_cpu,
-            native_disk_indices,
+            native_disks: native_disks_vec,
         })
     }
 
@@ -437,8 +461,8 @@ impl PdhSampler {
                 snap.dpc_time = cpu.dpc_100ns;
             }
         }
-        if !self.native_disk_indices.is_empty() {
-            let _ = query_disks_ioctl_into(&self.native_disk_indices, &mut snap.disks);
+        if !self.native_disks.is_empty() {
+            query_cached_disks_ioctl_into(&self.native_disks, &mut snap.disks);
         }
         let mut scratch = maint_core::global_aligned_u64_pool().acquire();
         for &(key, ch, is_arr) in &self.counters {

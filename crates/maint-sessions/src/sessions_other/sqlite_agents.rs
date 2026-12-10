@@ -218,7 +218,7 @@ pub fn collect_sqlite_opencode_or_zcode(
                     let mut cmds = Vec::new();
                     let mut raw_turns: Vec<RawTurn> = Vec::new();
                     let mut msg_roles: HashMap<String, String> = HashMap::new();
-                    if let Ok(mut ms) = con.prepare(
+                    if let Ok(mut ms) = con.prepare_cached(
                         "SELECT id, data FROM message WHERE session_id = ?1 ORDER BY time_created",
                     ) {
                         if let Ok(miter) = ms.query_map([&sid_s], |r| {
@@ -234,7 +234,7 @@ pub fn collect_sqlite_opencode_or_zcode(
                             }
                         }
                     }
-                    if let Ok(mut ps) = con.prepare(
+                    if let Ok(mut ps) = con.prepare_cached(
                         "SELECT message_id, data FROM part WHERE session_id = ?1 ORDER BY time_created",
                     ) {
                         if let Ok(piter) = ps.query_map([&sid_s], |r| {

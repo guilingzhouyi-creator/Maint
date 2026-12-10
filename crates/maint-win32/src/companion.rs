@@ -1,4 +1,4 @@
-use crate::memory_pdh::{any_process_matches_ci, snapshot_processes_soa};
+use crate::memory_pdh::{any_process_matches_ci, snapshot_processes_soa, ProcessTableSoA};
 use crate::network_win::{query_listening_port_set, tcp_connect_probe, winhttp_request};
 use crate::os_env::hidden_command;
 use maint_core::config::{
@@ -9,7 +9,7 @@ use maint_core::network_stacks::{NetworkProcessAliasSpec, ResolvedCompanionNetwo
 use maint_core::sync::{read_json_no_bom, sha256_hex_file};
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -325,7 +325,7 @@ fn is_loopback_host(host: &str) -> bool {
 #[derive(Debug, Default)]
 pub struct CompanionProbeContext {
     pub listen_ports: Option<HashSet<u16>>,
-    pub proc_names_lower: Option<HashSet<String>>,
+    pub proc_names_soa: Option<ProcessTableSoA>,
 }
 
 impl CompanionProbeContext {
@@ -339,25 +339,29 @@ impl CompanionProbeContext {
             .iter()
             .any(|s| s.enabled && !s.dep_process_name.trim().is_empty());
         let listen_ports = need_ports.then(query_listening_port_set);
-        let proc_names_lower = need_procs.then(|| {
-            snapshot_processes_soa()
-                .iter()
-                .map(|r| r.name_lower.to_owned())
-                .collect()
-        });
+        let proc_names_soa = need_procs.then(snapshot_processes_soa);
         Self {
             listen_ports,
-            proc_names_lower,
+            proc_names_soa,
         }
     }
 
     fn process_alive(&self, dep_proc: &str) -> Option<bool> {
-        let procs = self.proc_names_lower.as_ref()?;
-        let target = dep_proc.trim().to_ascii_lowercase();
-        let target_stem = target.strip_suffix(".exe").unwrap_or(&target);
-        Some(procs.iter().any(|n| {
+        let procs = self.proc_names_soa.as_ref()?;
+        let target = dep_proc.trim();
+        if target.is_empty() {
+            return Some(false);
+        }
+        let target_stem =
+            if target.len() > 4 && target[target.len() - 4..].eq_ignore_ascii_case(".exe") {
+                &target[..target.len() - 4]
+            } else {
+                target
+            };
+        Some(procs.names_lower.iter().any(|cn| {
+            let n = cn.as_str();
             let n_stem = n.strip_suffix(".exe").unwrap_or(n);
-            n == &target || n_stem == target_stem
+            n.eq_ignore_ascii_case(target) || n_stem.eq_ignore_ascii_case(target_stem)
         }))
     }
 }
@@ -513,18 +517,18 @@ fn fnv1a_update(h: &mut u64, bytes: &[u8]) {
 /// Snapshot tracked files under `cfg.watch_paths` while skipping ignored build/cache directories.
 #[must_use]
 pub fn snapshot_watch_tree(cfg: &CompanionWatchReloadCfg) -> WatchTreeSnapshot {
-    let exts: HashSet<String> = cfg
+    let exts: Vec<&str> = cfg
         .include_extensions
         .iter()
         .filter_map(|e| {
-            let trimmed = e.trim().trim_start_matches('.').to_ascii_lowercase();
+            let trimmed = e.trim().trim_start_matches('.');
             (!trimmed.is_empty()).then_some(trimmed)
         })
         .collect();
-    let ignore: HashSet<String> = cfg
+    let ignore: Vec<&str> = cfg
         .ignore_dirs
         .iter()
-        .map(|d| d.trim().to_ascii_lowercase())
+        .map(|d| d.trim())
         .filter(|d| !d.is_empty())
         .collect();
 
@@ -570,7 +574,7 @@ pub fn snapshot_watch_tree(cfg: &CompanionWatchReloadCfg) -> WatchTreeSnapshot {
             }
             if ft.is_dir() {
                 if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-                    if ignore.contains(&name.to_ascii_lowercase()) {
+                    if ignore.iter().any(|d| d.eq_ignore_ascii_case(name)) {
                         continue;
                     }
                 }
@@ -583,7 +587,7 @@ pub fn snapshot_watch_tree(cfg: &CompanionWatchReloadCfg) -> WatchTreeSnapshot {
             let ext_match = exts.is_empty()
                 || p.extension()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|e| exts.contains(&e.to_ascii_lowercase()));
+                    .is_some_and(|e| exts.iter().any(|want| e.eq_ignore_ascii_case(want)));
             if !ext_match {
                 continue;
             }
@@ -598,11 +602,12 @@ pub fn snapshot_watch_tree(cfg: &CompanionWatchReloadCfg) -> WatchTreeSnapshot {
         }
     }
 
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    entries.dedup_by(|a, b| a.0 == b.0);
+    let total_files = entries.len();
     let mut hash: u64 = 14_695_981_039_346_656_037;
     let mut json_files = Vec::new();
-    let mut seen_json = BTreeSet::new();
-    for (path_s, len, mt, pb) in &entries {
+    for (path_s, len, mt, pb) in entries {
         fnv1a_update(&mut hash, path_s.as_bytes());
         fnv1a_update(&mut hash, &len.to_le_bytes());
         fnv1a_update(&mut hash, &mt.to_le_bytes());
@@ -610,14 +615,13 @@ pub fn snapshot_watch_tree(cfg: &CompanionWatchReloadCfg) -> WatchTreeSnapshot {
             .extension()
             .and_then(|s| s.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-            && seen_json.insert(path_s.clone())
         {
-            json_files.push(pb.clone());
+            json_files.push(pb);
         }
     }
 
     WatchTreeSnapshot {
-        file_count: entries.len(),
+        file_count: total_files,
         fingerprint: hash,
         json_files,
     }

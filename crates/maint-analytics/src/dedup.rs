@@ -570,13 +570,12 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                 _local: &mut Self::Local,
                 entry: &KernelEntryRef<'_>,
             ) -> bool {
-                use std::os::windows::ffi::OsStringExt;
-                let name = std::ffi::OsString::from_wide(entry.name_u16);
-                let name_str = name.to_string_lossy();
-                if is_excluded_dedup_dir(&name_str) {
+                let cname = maint_win32::simd_utf16::utf16_decode_compact(entry.name_u16);
+                let name_str = cname.as_str();
+                if is_excluded_dedup_dir(name_str) {
                     return false;
                 }
-                let p = entry.parent_dir.join(&name);
+                let p = entry.parent_dir.join(name_str);
                 !self.protected_trie.contains_or_is_descendant(&p)
             }
 
@@ -590,10 +589,8 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
                 if entry.logical_eof < self.min_bytes {
                     return;
                 }
-                use std::os::windows::ffi::OsStringExt;
-                let p = entry
-                    .parent_dir
-                    .join(std::ffi::OsString::from_wide(entry.name_u16));
+                let cname = maint_win32::simd_utf16::utf16_decode_compact(entry.name_u16);
+                let p = entry.parent_dir.join(cname.as_str());
                 if self.protected_trie.contains_or_is_descendant(&p) {
                     return;
                 }

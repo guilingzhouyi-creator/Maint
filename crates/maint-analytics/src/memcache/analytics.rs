@@ -34,8 +34,14 @@ pub fn get_maint_mem_cache_analytics(
     let mut all_trend: Vec<TrendPt> =
         read_trend_pts_windowed(&outp.runtime_trend(), &cfg, Some(cutoff_utc));
     let raw_hist = read_jsonl_safe(&outp.history_metrics());
-    let raw_spike = read_jsonl_safe(&outp.resource_spikes());
-    let raw_boot = read_jsonl_safe(&outp.boot_snapshots());
+    let raw_spike = maint_core::store::RollingStore::<Value>::new(outp.resource_spikes(), 0)
+        .read_tail_until(10_000, |v| {
+            val_str(v, "ts")
+                .and_then(|s| parse_utc_flex(&s))
+                .is_some_and(|dt| dt < cutoff_utc)
+        });
+    let raw_boot =
+        maint_core::store::RollingStore::<Value>::new(outp.boot_snapshots(), 0).read_tail(32);
 
     let elev_snap: Option<Value> = std::fs::read_to_string(outp.elevated_snapshot())
         .ok()

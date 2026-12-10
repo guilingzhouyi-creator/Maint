@@ -317,7 +317,9 @@ impl Drop for PooledByteBuf<'_> {
         if let Some(mut v) = self.buf.take() {
             let cap_limit = self.pool.buf_capacity.saturating_mul(2);
             if v.capacity() <= cap_limit {
-                v.resize(self.pool.buf_capacity, 0);
+                if v.len() != self.pool.buf_capacity {
+                    v.resize(self.pool.buf_capacity, 0);
+                }
                 let max_s = self.pool.max_slots.load(Ordering::Relaxed);
                 if let Ok(mut g) = self.pool.slots.lock() {
                     if g.len() < max_s {

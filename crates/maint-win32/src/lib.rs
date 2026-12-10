@@ -100,8 +100,8 @@ pub use network_win::{
     is_loopback_http_reachable, notify_wininet_proxy_changed, parse_curlrc_loopback_proxy,
     parse_loopback_http_port, parse_loopback_proxy_port, probe_dns_udp_server, probe_proxy_hygiene,
     probe_proxy_port_protocol, query_active_adapters, query_best_ipv4_interface_index,
-    query_default_routes, query_listening_port_set, query_service_state, query_tcp_table,
-    query_udp_v4_table, read_cascade_proxy_state, set_interface_dns_servers,
+    query_default_routes, query_listening_port_set, query_service_state, query_tcp_listener_rows,
+    query_tcp_table, query_udp_v4_table, read_cascade_proxy_state, set_interface_dns_servers,
     set_service_demand_start, set_winhttp_session_pool_max_entries, socks5_http_get,
     start_service_by_name, tcp_connect_probe, test_doh_template_endpoint,
     test_doh_template_endpoint_for, test_http_proxy_connect, test_socks5_upstream,
@@ -141,7 +141,10 @@ pub use simd_utf16::{
     utf16_decode_with_lower, utf16_ends_with_ascii_lower, utf16_eq_ignore_ascii_case,
     utf16_is_ascii, utf16_push_lower_lossy, SimdDispatchMode,
 };
-pub use sync::{with_named_mutex, NamedEvent, NamedMutex, TelemetryPipeListener, Win32LockPort};
+pub use sync::{
+    with_named_mutex, DirChangeWatcher, NamedEvent, NamedMutex, TelemetryPipeListener,
+    Win32LockPort,
+};
 pub use sys_info::{
     canonical_power_scheme_label, enable_ctrl_c_handler, find_path_executables,
     install_shutdown_event, query_active_power_scheme_name, query_defender_telemetry,
@@ -177,10 +180,10 @@ pub use usn_journal::{
 pub use vhd_compact::{compact_vhdx_native, VhdCompactResult};
 pub use win_tasks::{
     build_default_task_specs, build_task_specs_with_digest, build_task_xml, delete_scheduled_task,
-    ole_date_to_rfc3339, query_all_tasks, query_task, query_user_and_custom_tasks,
-    register_task_xml, resolve_catalog_templates, run_scheduled_task, set_scheduled_task_enabled,
-    stop_scheduled_task, template_to_task_spec, MaintTaskSpec, MaintTaskTrigger, ScheduledTaskInfo,
-    TaskRunState,
+    ole_date_to_rfc3339, query_all_tasks, query_task, query_tasks_batch,
+    query_user_and_custom_tasks, register_task_xml, resolve_catalog_templates, run_scheduled_task,
+    set_scheduled_task_enabled, stop_scheduled_task, template_to_task_spec, MaintTaskSpec,
+    MaintTaskTrigger, ScheduledTaskInfo, TaskRunState,
 };
 pub use wmi_storage::{
     configure_defender_exclusions_and_cpu, query_mmagent_status, query_physical_disks_health,

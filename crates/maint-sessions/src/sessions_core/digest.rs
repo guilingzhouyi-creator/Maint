@@ -12,9 +12,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Write};
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 fn kind_header_ac() -> &'static maint_core::AcPatternMatcher<u8> {
     static AC: OnceLock<maint_core::AcPatternMatcher<u8>> = OnceLock::new();
@@ -95,6 +95,106 @@ pub struct WorkspaceNormCfg {
     pub extra_roots: Vec<String>,
 }
 
+struct PreparedNormCfg {
+    aliases: Vec<(String, String, String)>,
+    extra_roots: Vec<(String, String, String)>,
+    code_roots: Vec<(String, String, String, String)>,
+}
+
+fn norm_cfg_hash(cfg: &WorkspaceNormCfg) -> u64 {
+    let mut h = 14_695_981_039_346_656_037_u64;
+    let mut mix = |s: &str| {
+        for &b in s.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(1_099_511_628_211);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(1_099_511_628_211);
+    };
+    for a in &cfg.aliases {
+        mix(&a.from);
+        mix(&a.to);
+    }
+    mix("EXTRA");
+    for e in &cfg.extra_roots {
+        mix(e);
+    }
+    mix("CODE");
+    for c in &cfg.code_roots {
+        mix(c);
+    }
+    h
+}
+
+fn get_prepared_norm(cfg: &WorkspaceNormCfg) -> Arc<PreparedNormCfg> {
+    static CACHE: OnceLock<Mutex<maint_core::pool::BoundedLruCache<u64, Arc<PreparedNormCfg>>>> =
+        OnceLock::new();
+    let key = norm_cfg_hash(cfg);
+    let pool = CACHE.get_or_init(|| Mutex::new(maint_core::pool::BoundedLruCache::new(8)));
+    if let Ok(mut guard) = pool.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return hit;
+        }
+    }
+    let aliases = cfg
+        .aliases
+        .iter()
+        .filter_map(|a| {
+            let fl = decode_uri_or_path(&a.from)
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            (!fl.is_empty()).then(|| {
+                let fl_slash = format!("{fl}/");
+                (fl, fl_slash, decode_uri_or_path(&a.to))
+            })
+        })
+        .collect();
+    let extra_roots = cfg
+        .extra_roots
+        .iter()
+        .filter_map(|er| {
+            let clean = decode_uri_or_path(er);
+            let kl = clean
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase();
+            (!kl.is_empty()).then(|| {
+                let kl_slash = format!("{kl}/");
+                (kl, kl_slash, clean)
+            })
+        })
+        .collect();
+    let code_roots = cfg
+        .code_roots
+        .iter()
+        .filter_map(|cr| {
+            let cont_clean = decode_uri_or_path(cr);
+            let cont_slash = cont_clean
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_owned();
+            if cont_slash.is_empty() {
+                return None;
+            }
+            let low = cont_slash.to_ascii_lowercase();
+            let low_slash = format!("{low}/");
+            let pfx = format!("{cont_slash}/");
+            let back = cont_slash.replace('/', "\\");
+            Some((low_slash, pfx, cont_slash, back))
+        })
+        .collect();
+    let prep = Arc::new(PreparedNormCfg {
+        aliases,
+        extra_roots,
+        code_roots,
+    });
+    if let Ok(mut guard) = pool.lock() {
+        guard.insert(key, Arc::clone(&prep));
+    }
+    prep
+}
+
 impl WorkspaceNormCfg {
     /// Build workspace normalization rules strictly from `Policy` and resolved runtime directories.
     #[must_use]
@@ -139,31 +239,24 @@ impl WorkspaceNormCfg {
     }
 
     fn is_candidate_path(&self, low_slash: &str) -> bool {
-        if self.aliases.iter().any(|a| {
-            let fl = decode_uri_or_path(&a.from)
-                .replace('\\', "/")
-                .trim_end_matches('/')
-                .to_ascii_lowercase();
-            !fl.is_empty() && (low_slash == fl || low_slash.starts_with(&format!("{fl}/")))
-        }) {
+        let prep = get_prepared_norm(self);
+        if prep
+            .aliases
+            .iter()
+            .any(|(fl, fl_s, _)| low_slash == fl || low_slash.starts_with(fl_s.as_str()))
+        {
             return true;
         }
-        if self.extra_roots.iter().any(|er| {
-            let erl = decode_uri_or_path(er)
-                .replace('\\', "/")
-                .trim_end_matches('/')
-                .to_ascii_lowercase();
-            !erl.is_empty() && (low_slash == erl || low_slash.starts_with(&format!("{erl}/")))
-        }) {
+        if prep
+            .extra_roots
+            .iter()
+            .any(|(kl, kl_s, _)| low_slash == kl || low_slash.starts_with(kl_s.as_str()))
+        {
             return true;
         }
-        self.code_roots.iter().any(|cr| {
-            let crl = decode_uri_or_path(cr)
-                .replace('\\', "/")
-                .trim_end_matches('/')
-                .to_ascii_lowercase();
-            !crl.is_empty() && low_slash.starts_with(&format!("{crl}/"))
-        })
+        prep.code_roots
+            .iter()
+            .any(|(low_s, _, _, _)| low_slash.starts_with(low_s.as_str()))
     }
 }
 
@@ -242,43 +335,26 @@ pub fn normalize_to_repo_root_with(path_str: &str, cfg: &WorkspaceNormCfg) -> St
             return format!("(worktree:{seg})");
         }
     }
-    for a in &cfg.aliases {
-        let fl = decode_uri_or_path(&a.from)
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_ascii_lowercase();
-        if !fl.is_empty() && (low == fl || low.starts_with(&format!("{fl}/"))) {
-            return decode_uri_or_path(&a.to);
+    let prep = get_prepared_norm(cfg);
+    for (fl, fl_s, to_clean) in &prep.aliases {
+        if low == *fl || low.starts_with(fl_s.as_str()) {
+            return to_clean.clone();
         }
     }
-    for kroot in &cfg.extra_roots {
-        let clean = decode_uri_or_path(kroot);
-        let kl = clean
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_ascii_lowercase();
-        if !kl.is_empty() && (low == kl || low.starts_with(&format!("{kl}/"))) {
-            return clean;
+    for (kl, kl_s, clean) in &prep.extra_roots {
+        if low == *kl || low.starts_with(kl_s.as_str()) {
+            return clean.clone();
         }
     }
-    for cont in &cfg.code_roots {
-        let cont_clean = decode_uri_or_path(cont);
-        let cont_slash = cont_clean
-            .replace('\\', "/")
-            .trim_end_matches('/')
-            .to_owned();
-        if cont_slash.is_empty() {
-            continue;
-        }
-        let cont_pfx = format!("{cont_slash}/");
+    for (_, cont_pfx, _, cont_back) in &prep.code_roots {
         if p_slash
             .get(..cont_pfx.len())
-            .is_some_and(|pref| pref.eq_ignore_ascii_case(&cont_pfx))
+            .is_some_and(|pref| pref.eq_ignore_ascii_case(cont_pfx))
         {
             let rest = p_slash[cont_pfx.len()..].trim_start_matches('/');
             let seg = rest.split('/').next().unwrap_or("");
             if !seg.is_empty() && !seg.starts_with('.') {
-                return format!("{cont_slash}\\{seg}").replace('/', "\\");
+                return format!("{cont_back}\\{seg}");
             }
         }
     }
@@ -716,12 +792,16 @@ pub fn write_distilled_gz(digest: &DistilledDigest, out_gz: &Path) -> Result<()>
         }
     }
     let tmp_path = out_gz.with_extension("tmp");
-    let raw_json = serde_json::to_vec(digest)?;
     {
         let f = File::create(&tmp_path)?;
-        let mut gz = GzEncoder::new(f, Compression::new(6));
-        gz.write_all(&raw_json)?;
-        let f = gz.finish()?;
+        let bw = BufWriter::with_capacity(65_536, f);
+        let mut gz = GzEncoder::new(bw, Compression::new(6));
+        serde_json::to_writer(&mut gz, digest)?;
+        gz.flush()?;
+        let bw = gz.finish()?;
+        let f = bw
+            .into_inner()
+            .map_err(|e| std::io::Error::new(e.error().kind(), e.to_string()))?;
         f.sync_all()?;
     }
     std::fs::rename(&tmp_path, out_gz)?;
@@ -731,8 +811,9 @@ pub fn write_distilled_gz(digest: &DistilledDigest, out_gz: &Path) -> Result<()>
 /// Read and decode a distilled `.json.gz` capsule back into `DistilledDigest`.
 pub fn read_distilled_gz(in_gz: &Path) -> Result<DistilledDigest> {
     let f = File::open(in_gz)?;
-    let dec = GzDecoder::new(f);
-    let parsed: DistilledDigest = serde_json::from_reader(dec)?;
+    let dec = GzDecoder::new(BufReader::with_capacity(65_536, f));
+    let reader = BufReader::with_capacity(65_536, dec);
+    let parsed: DistilledDigest = serde_json::from_reader(reader)?;
     Ok(parsed)
 }
 

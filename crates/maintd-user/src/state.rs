@@ -59,11 +59,15 @@ struct UserStateSnap<'a> {
     last_reload_error: Option<&'a str>,
     telemetry_digest_enabled: bool,
     telemetry_push_seq: u64,
-    telemetry_push_endpoint: Option<String>,
-    telemetry_pipe_name: Option<String>,
+    telemetry_push_endpoint: Option<&'a str>,
+    telemetry_pipe_name: Option<&'a str>,
     https_probe: Option<&'a [HttpsProbeTargetState]>,
     monitored_tasks: &'a [MonitoredTaskWatchSnap],
-    companions: Vec<CompanionWatchSnap>,
+    companions: &'a [CompanionWatchSnap],
+}
+
+fn slice_is_empty<T>(s: &[T]) -> bool {
+    s.is_empty()
 }
 
 #[derive(Serialize)]
@@ -112,15 +116,15 @@ struct UserStateRecord<'a> {
     #[serde(rename = "telemetryPushSeq")]
     telemetry_push_seq: u64,
     #[serde(rename = "telemetryPushEndpoint")]
-    telemetry_push_endpoint: Option<String>,
+    telemetry_push_endpoint: Option<&'a str>,
     #[serde(rename = "telemetryPipeName")]
-    telemetry_pipe_name: Option<String>,
+    telemetry_pipe_name: Option<&'a str>,
     #[serde(rename = "httpsProbe", skip_serializing_if = "Option::is_none")]
     https_probe: Option<&'a [HttpsProbeTargetState]>,
-    #[serde(rename = "monitoredTasks", skip_serializing_if = "Vec::is_empty")]
-    monitored_tasks: Vec<MonitoredTaskWatchSnap>,
-    #[serde(rename = "companions", skip_serializing_if = "Vec::is_empty")]
-    companions: Vec<CompanionWatchSnap>,
+    #[serde(rename = "monitoredTasks", skip_serializing_if = "slice_is_empty")]
+    monitored_tasks: &'a [MonitoredTaskWatchSnap],
+    #[serde(rename = "companions", skip_serializing_if = "slice_is_empty")]
+    companions: &'a [CompanionWatchSnap],
 }
 
 fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
@@ -150,11 +154,11 @@ fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
         last_reload_error: snap.last_reload_error,
         telemetry_digest_enabled: snap.telemetry_digest_enabled,
         telemetry_push_seq: snap.telemetry_push_seq,
-        telemetry_push_endpoint: snap.telemetry_push_endpoint.clone(),
-        telemetry_pipe_name: snap.telemetry_pipe_name.clone(),
+        telemetry_push_endpoint: snap.telemetry_push_endpoint,
+        telemetry_pipe_name: snap.telemetry_pipe_name,
         https_probe: snap.https_probe,
-        monitored_tasks: snap.monitored_tasks.to_vec(),
-        companions: snap.companions.clone(),
+        monitored_tasks: snap.monitored_tasks,
+        companions: snap.companions,
     };
     write_daemon_state_json(path, &rec);
 }
@@ -339,6 +343,8 @@ pub(crate) struct DaemonRuntimeState {
     pub gov_rec_sec: Arc<AtomicU64>,
     pub session_lc_in_flight: Arc<AtomicBool>,
     pub last_session_lc_spawn: Option<Instant>,
+    pub last_session_lc_check: Option<Instant>,
+    pub has_dir_watch: bool,
     pub geo_in_flight: Arc<AtomicBool>,
     pub geo_result_slot: Arc<std::sync::Mutex<Option<Option<maint_core::ExitInfo>>>>,
     pub wake_ev_name: String,
@@ -632,6 +638,8 @@ impl DaemonRuntimeState {
             gov_rec_sec: Arc::new(AtomicU64::new(gov_interval_sec)),
             session_lc_in_flight: Arc::new(AtomicBool::new(false)),
             last_session_lc_spawn: None,
+            last_session_lc_check: None,
+            has_dir_watch: false,
             geo_in_flight: Arc::new(AtomicBool::new(false)),
             geo_result_slot: Arc::new(std::sync::Mutex::new(None)),
             wake_ev_name,
@@ -659,13 +667,19 @@ impl DaemonRuntimeState {
         #[cfg(feature = "telemetry-digest")]
         let (td_enabled, td_seq, td_ep, td_pipe) = self.push_bus.snapshot_meta();
         #[cfg(not(feature = "telemetry-digest"))]
-        let (td_enabled, td_seq, td_ep, td_pipe) = (false, 0, None, None);
+        let (td_enabled, td_seq, td_ep, td_pipe): (
+            bool,
+            u64,
+            Option<String>,
+            Option<String>,
+        ) = (false, 0, None, None);
 
         let clean_ref = if clean_shutdown {
             clean_ts
         } else {
             self.last_clean_shutdown_utc.as_deref()
         };
+        let companions = collect_companion_snaps(&self.policy, &self.companion_slots);
         write_user_state_snapshot(
             &self.state_path,
             &UserStateSnap {
@@ -687,18 +701,22 @@ impl DaemonRuntimeState {
                 last_reload_error: self.last_reload_err.as_deref(),
                 telemetry_digest_enabled: td_enabled,
                 telemetry_push_seq: td_seq,
-                telemetry_push_endpoint: td_ep,
-                telemetry_pipe_name: td_pipe,
+                telemetry_push_endpoint: td_ep.as_deref(),
+                telemetry_pipe_name: td_pipe.as_deref(),
                 https_probe: self.https_probe.snapshot(),
                 monitored_tasks: &self.monitored_task_snaps,
-                companions: collect_companion_snaps(&self.policy, &self.companion_slots),
+                companions: &companions,
             },
         );
     }
 
     pub fn check_hot_reload(&mut self, state_changed: &mut bool) {
         let explicit_reload = std::mem::take(&mut self.reload_requested);
-        let reload_iv = self.policy.hot_reload.resolved_check_interval_sec();
+        let reload_iv = if self.has_dir_watch {
+            self.policy.hot_reload.resolved_check_interval_sec().max(60)
+        } else {
+            self.policy.hot_reload.resolved_check_interval_sec()
+        };
         if !explicit_reload
             && (!self.policy.hot_reload.enabled
                 || self.last_cfg_poll.elapsed().as_secs() < reload_iv)

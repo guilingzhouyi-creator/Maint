@@ -211,19 +211,30 @@ where
             return Vec::new();
         };
         let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+        if file_len == 0 {
+            return Vec::new();
+        }
         if file_len <= 65_536 {
-            let mut all = self.read_all();
+            let mut raw = String::with_capacity(file_len as usize);
+            if f.read_to_string(&mut raw).is_err() {
+                return Vec::new();
+            }
+            let mut all: Vec<T> = crate::sync::strip_utf8_bom(&raw)
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .filter_map(|l| serde_json::from_str::<T>(l).ok())
+                .collect();
             if all.len() > limit {
                 all = all.split_off(all.len() - limit);
             }
             return all;
         }
-        // Scan backwards in 16 KiB chunks to find at least `limit + 1` newlines so we avoid parsing old rows.
-        const CHUNK_SZ: u64 = 16_384;
+        // Scan backwards in 64 KiB pooled chunks to find at least `limit + 1` newlines so we avoid parsing old rows.
+        const CHUNK_SZ: u64 = 65_536;
         let mut pos = file_len;
         let mut target_start = 0u64;
         let mut seen_lf = 0usize;
-        let mut buf = [0u8; 16_384];
+        let mut buf = crate::pool::global_io_buffer_pool().acquire();
         let mut skip_trailing_lf = true;
         'scan: while pos > 0 {
             let read_len = pos.min(CHUNK_SZ) as usize;
@@ -246,13 +257,6 @@ where
                 }
             }
             pos = chunk_start;
-        }
-        if target_start == 0 {
-            let mut all = self.read_all();
-            if all.len() > limit {
-                all = all.split_off(all.len() - limit);
-            }
-            return all;
         }
         if f.seek(SeekFrom::Start(target_start)).is_err() {
             return Vec::new();
@@ -598,62 +602,101 @@ where
         F: FnOnce(&T) -> bool,
     {
         if self.path.is_file() {
-            if let Ok(mut f) = File::open(&self.path) {
-                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
-                if len > 0 {
-                    // Inspect only the trailing 16 KiB to avoid full-file read when `should_replace_last` returns false.
-                    let tail_cap = len.min(16_384);
-                    let tail_off = len - tail_cap;
-                    if f.seek(SeekFrom::Start(tail_off)).is_ok() {
-                        let mut tail_buf = Vec::with_capacity(tail_cap as usize);
-                        if f.read_to_end(&mut tail_buf).is_ok() {
-                            let clean = if tail_off == 0 {
-                                tail_buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&tail_buf)
-                            } else {
-                                &tail_buf[..]
-                            };
-                            let trimmed = clean.strip_suffix(b"\n").unwrap_or(clean);
-                            let last_start_rel = memchr::memchr_iter(b'\n', trimmed)
-                                .next_back()
-                                .map_or(0, |idx| idx + 1);
-                            let last_slice = trimmed[last_start_rel..]
-                                .strip_suffix(b"\r")
-                                .unwrap_or(&trimmed[last_start_rel..]);
-                            if let Ok(last) = serde_json::from_slice::<T>(last_slice) {
-                                if should_replace_last(&last) {
-                                    drop(f);
-                                    if let Ok(raw) = fs::read(&self.path) {
-                                        let r_clean =
-                                            raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
-                                        let r_trimmed =
-                                            r_clean.strip_suffix(b"\n").unwrap_or(r_clean);
-                                        let last_start = memchr::memchr_iter(b'\n', r_trimmed)
-                                            .next_back()
-                                            .map_or(0, |idx| idx + 1);
+            if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&self.path) {
+                if let Ok(meta) = f.metadata() {
+                    let len = meta.len();
+                    let mtime_ns = meta_mtime_ns(&meta);
+                    if len > 0 {
+                        // Inspect only the trailing 16 KiB to avoid full-file read when updating or skipping replacement.
+                        let tail_cap = len.min(16_384);
+                        let tail_off = len - tail_cap;
+                        if f.seek(SeekFrom::Start(tail_off)).is_ok() {
+                            let mut tail_buf = Vec::with_capacity(tail_cap as usize);
+                            if f.read_to_end(&mut tail_buf).is_ok() {
+                                let bom_off = usize::from(
+                                    tail_off == 0 && tail_buf.starts_with(b"\xEF\xBB\xBF"),
+                                );
+                                let clean = &tail_buf[bom_off..];
+                                let trimmed = clean.strip_suffix(b"\n").unwrap_or(clean);
+                                let last_start_rel = memchr::memchr_iter(b'\n', trimmed)
+                                    .next_back()
+                                    .map_or(0, |idx| idx + 1);
+                                let last_slice = trimmed[last_start_rel..]
+                                    .strip_suffix(b"\r")
+                                    .unwrap_or(&trimmed[last_start_rel..]);
+                                if let Ok(last) = serde_json::from_slice::<T>(last_slice) {
+                                    if should_replace_last(&last) {
                                         let line = serde_json::to_string(item)?;
-                                        let prefix = &r_trimmed[..last_start];
-                                        let mut out =
-                                            Vec::with_capacity(prefix.len() + line.len() + 2);
-                                        out.extend_from_slice(prefix);
-                                        if !out.is_empty() && !out.ends_with(b"\n") {
-                                            out.push(b'\n');
-                                        }
-                                        out.extend_from_slice(line.as_bytes());
-                                        out.push(b'\n');
-                                        let rows = memchr::memchr_iter(b'\n', &out).count();
-                                        write_atomic_bytes(&self.path, &out)?;
                                         let key = row_cache_key(&self.path);
-                                        if let Ok(meta) = fs::metadata(&self.path) {
-                                            store_row_count(
-                                                key,
-                                                meta.len(),
-                                                meta_mtime_ns(&meta),
-                                                rows,
-                                            );
-                                        } else {
-                                            invalidate_row_count(&key);
+                                        if tail_off == 0 || last_start_rel > 0 {
+                                            let abs_last_start =
+                                                tail_off + (bom_off + last_start_rel) as u64;
+                                            let cached = cached_row_count(&key, len, mtime_ns);
+                                            f.seek(SeekFrom::Start(abs_last_start))?;
+                                            f.write_all(line.as_bytes())?;
+                                            f.write_all(b"\n")?;
+                                            let new_len = abs_last_start + line.len() as u64 + 1;
+                                            f.set_len(new_len)?;
+                                            let rows = if let Some(c) = cached {
+                                                c.max(1)
+                                            } else if tail_off == 0 {
+                                                memchr::memchr_iter(
+                                                    b'\n',
+                                                    &trimmed[..last_start_rel],
+                                                )
+                                                .count()
+                                                    + 1
+                                            } else {
+                                                1
+                                            };
+                                            if cached.is_some() || tail_off == 0 {
+                                                if let Ok(after_meta) = f.metadata() {
+                                                    store_row_count(
+                                                        key,
+                                                        after_meta.len(),
+                                                        meta_mtime_ns(&after_meta),
+                                                        rows,
+                                                    );
+                                                } else {
+                                                    invalidate_row_count(&key);
+                                                }
+                                            } else {
+                                                invalidate_row_count(&key);
+                                            }
+                                            return Ok((rows, true));
                                         }
-                                        return Ok((rows, true));
+                                        drop(f);
+                                        if let Ok(raw) = fs::read(&self.path) {
+                                            let r_clean =
+                                                raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+                                            let r_trimmed =
+                                                r_clean.strip_suffix(b"\n").unwrap_or(r_clean);
+                                            let last_start = memchr::memchr_iter(b'\n', r_trimmed)
+                                                .next_back()
+                                                .map_or(0, |idx| idx + 1);
+                                            let prefix = &r_trimmed[..last_start];
+                                            let mut out =
+                                                Vec::with_capacity(prefix.len() + line.len() + 2);
+                                            out.extend_from_slice(prefix);
+                                            if !out.is_empty() && !out.ends_with(b"\n") {
+                                                out.push(b'\n');
+                                            }
+                                            out.extend_from_slice(line.as_bytes());
+                                            out.push(b'\n');
+                                            let rows = memchr::memchr_iter(b'\n', &out).count();
+                                            write_atomic_bytes(&self.path, &out)?;
+                                            if let Ok(meta) = fs::metadata(&self.path) {
+                                                store_row_count(
+                                                    key,
+                                                    meta.len(),
+                                                    meta_mtime_ns(&meta),
+                                                    rows,
+                                                );
+                                            } else {
+                                                invalidate_row_count(&key);
+                                            }
+                                            return Ok((rows, true));
+                                        }
                                     }
                                 }
                             }

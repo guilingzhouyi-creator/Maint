@@ -163,15 +163,18 @@ pub(super) fn probe_wof_and_sync_catalog(
             probe_paths.push(cp.clone());
         }
     }
-    let wof_probe_map: FastHashMap<String, (maint_win32::WofBackingState, bool)> = probe_paths
-        .into_par_iter()
-        .map(|p| {
-            let pp = Path::new(&p);
-            let wof = maint_win32::query_wof_backing_state(pp);
-            let active_sc = maint_win32::sqlite_has_active_sidecar(pp);
-            (p, (wof, active_sc))
-        })
-        .collect();
+    let wof_probe_map: FastHashMap<String, (maint_win32::WofBackingState, bool)> =
+        maint_sessions::pool::run_in_default_bounded_pool(|| {
+            probe_paths
+                .into_par_iter()
+                .map(|p| {
+                    let pp = Path::new(&p);
+                    let wof = maint_win32::query_wof_backing_state(pp);
+                    let active_sc = maint_win32::sqlite_has_active_sidecar(pp);
+                    (p, (wof, active_sc))
+                })
+                .collect()
+        });
 
     let mut extra_cat_meta: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
     let mut all_new_digests = Vec::new();

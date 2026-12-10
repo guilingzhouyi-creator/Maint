@@ -368,14 +368,33 @@ fn is_kondo_monorepo_frontend_src(dir: &Path) -> bool {
             .is_some_and(|p| p.join("package.json").is_file() || p.join("pyproject.toml").is_file())
 }
 
+fn file_prefix_contains(path: &Path, needle: &[u8], ascii_ci: bool) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 8192];
+    let mut n = 0usize;
+    while n < buf.len() {
+        match f.read(&mut buf[n..]) {
+            Ok(0) | Err(_) => break,
+            Ok(k) => n += k,
+        }
+    }
+    let slice = &buf[..n];
+    if ascii_ci {
+        slice
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    } else {
+        slice.windows(needle.len()).any(|w| w == needle)
+    }
+}
+
 fn dir_has_leaf_project_marker(dir: &Path) -> bool {
     // Allow workspace/solution/multi-module parent containers to keep descending for nested subprojects.
     let cargo = dir.join("Cargo.toml");
     if cargo.is_file() {
-        let is_ws = fs::read_to_string(&cargo)
-            .map(|s| s.contains("[workspace]"))
-            .unwrap_or(false);
-        return !is_ws;
+        return !file_prefix_contains(&cargo, b"[workspace]", false);
     }
     if dir.join("settings.gradle").is_file()
         || dir.join("settings.gradle.kts").is_file()
@@ -384,21 +403,13 @@ fn dir_has_leaf_project_marker(dir: &Path) -> bool {
     {
         return false;
     }
-    if let Some(pom) = dir.join("pom.xml").is_file().then(|| dir.join("pom.xml")) {
-        let is_parent = fs::read_to_string(&pom)
-            .map(|s| s.contains("<modules>"))
-            .unwrap_or(false);
-        return !is_parent;
+    let pom = dir.join("pom.xml");
+    if pom.is_file() {
+        return !file_prefix_contains(&pom, b"<modules>", false);
     }
-    if let Some(cmake) = dir
-        .join("CMakeLists.txt")
-        .is_file()
-        .then(|| dir.join("CMakeLists.txt"))
-    {
-        let has_subdirs = fs::read_to_string(&cmake)
-            .map(|s| s.to_ascii_lowercase().contains("add_subdirectory"))
-            .unwrap_or(false);
-        return !has_subdirs;
+    let cmake = dir.join("CMakeLists.txt");
+    if cmake.is_file() {
+        return !file_prefix_contains(&cmake, b"add_subdirectory", true);
     }
     PROJECT_MARKERS
         .iter()

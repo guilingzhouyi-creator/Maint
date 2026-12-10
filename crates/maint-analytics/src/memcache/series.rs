@@ -148,11 +148,9 @@ pub(super) fn build_series_and_drivers(
     for pt in win_trend {
         hourly_map.entry(pt.hour_key.clone()).or_default().push(pt);
     }
-    let hourly_keys: Vec<String> = hourly_map.keys().cloned().collect();
-    let skip_h = hourly_keys.len().saturating_sub(24);
+    let skip_h = hourly_map.len().saturating_sub(24);
     let mut hourly_series = Vec::new();
-    for hk in hourly_keys.into_iter().skip(skip_h) {
-        let grp = &hourly_map[&hk];
+    for (hk, grp) in hourly_map.into_iter().skip(skip_h) {
         #[inline]
         fn stats_avg(st: &maint_core::RunningStats, d: i32) -> Option<f64> {
             (st.count > 0).then(|| round_n(st.mean(), d))
@@ -180,7 +178,7 @@ pub(super) fn build_series_and_drivers(
         let mut reg_cnts: HashMap<&str, usize> = HashMap::new();
         let mut drv_cnts: HashMap<&str, usize> = HashMap::new();
 
-        for p in grp {
+        for p in &grp {
             if let Some(ch) = p.copy_hit_pct {
                 all_copy.record(ch);
                 if p.high_ops_copy {

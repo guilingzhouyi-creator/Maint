@@ -321,6 +321,41 @@ pub fn query_task(task_path: &str) -> Result<Option<ScheduledTaskInfo>> {
     }
 }
 
+/// Batch-query multiple scheduled tasks over ONE COM `ITaskService` session and folder cache.
+/// Pass `read_xml = false` from high-frequency watchers to skip per-task COM XML serialization.
+pub fn query_tasks_batch(
+    task_paths: &[&str],
+    read_xml: bool,
+) -> Result<Vec<Option<ScheduledTaskInfo>>> {
+    if task_paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (_guard, svc) = connect_task_service()?;
+    let mut folder_cache: std::collections::HashMap<String, Option<ITaskFolder>> =
+        std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(task_paths.len());
+    for &raw_path in task_paths {
+        let (dir, leaf) = split_task_path(raw_path);
+        let dir_key = dir.to_ascii_lowercase();
+        let folder_opt = folder_cache.entry(dir_key).or_insert_with(|| {
+            let b_dir = BSTR::from(dir);
+            // SAFETY: `b_dir` valid BSTR folder path (`\` or `\Sub`).
+            unsafe { svc.GetFolder(&b_dir) }.ok()
+        });
+        let Some(ref folder) = *folder_opt else {
+            out.push(None);
+            continue;
+        };
+        let b_leaf = BSTR::from(leaf);
+        // SAFETY: `b_leaf` is valid task leaf name within `folder`.
+        let info = unsafe { folder.GetTask(&b_leaf) }
+            .ok()
+            .and_then(|t| extract_registered_task_info(&t, read_xml));
+        out.push(info);
+    }
+    Ok(out)
+}
+
 /// Trigger execution of a registered scheduled task via COM (`IRegisteredTask::Run`).
 pub fn run_scheduled_task(task_path: &str) -> Result<()> {
     let (_guard, svc) = connect_task_service()?;

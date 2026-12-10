@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
 use crate::filesystem_ntfs::{
-    is_file_locked, is_ntfs_or_wof_compressed_with_attrs, is_refs_volume_path, to_extended_wide,
-    walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts, KernelEntryRef,
+    is_file_locked, is_refs_volume_path, to_extended_wide, walk_kernel_tree_with, DirVisitSink,
+    KernelDirScanOpts, KernelEntryRef,
 };
 use crate::os_env::{cached_system_root, to_wide_nul, OwnedWinHandle};
 use maint_core::error::{MaintError, Result};
@@ -11,10 +11,10 @@ use windows_sys::Win32::Foundation::{
     INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, GetVolumeInformationByHandleW, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_SEQUENTIAL_SCAN,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, GetVolumeInformationByHandleW, ReadFile, SetFilePointerEx,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_SEQUENTIAL_SCAN, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
     FILE_PROVIDER_CURRENT_VERSION, FILE_PROVIDER_EXTERNAL_INFO_V1, FSCTL_DELETE_EXTERNAL_BACKING,
@@ -278,6 +278,80 @@ pub fn sample_shannon_entropy_windows(path: &Path, len: u64) -> Option<(f64, f64
                 total += n3;
                 max_win = max_win.max(window_shannon_entropy(&buf[..n3]));
             }
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    let inv = 1.0 / (total as f64);
+    let mut entropy = 0.0f64;
+    for &cnt in &hist {
+        if cnt > 0 {
+            let p = (cnt as f64) * inv;
+            entropy -= p * p.log2();
+        }
+    }
+    Some((entropy, max_win))
+}
+
+fn sample_shannon_entropy_handle(
+    h: windows_sys::Win32::Foundation::HANDLE,
+    len: u64,
+) -> Option<(f64, f64)> {
+    if len == 0 {
+        return Some((0.0, 0.0));
+    }
+    let read_at = |offset: u64, buf: &mut [u8; 4096]| -> Option<usize> {
+        let off_i64 = i64::try_from(offset).ok()?;
+        // SAFETY: valid synchronous handle `h`; seeks cleanly before `ReadFile`.
+        let seek_ok =
+            unsafe { SetFilePointerEx(h, off_i64, std::ptr::null_mut(), FILE_BEGIN) != 0 };
+        if !seek_ok {
+            return None;
+        }
+        let mut nr = 0u32;
+        // SAFETY: `h` opened for read; stack `buf` valid for 4096 bytes.
+        let ok = unsafe {
+            ReadFile(
+                h,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &mut nr,
+                std::ptr::null_mut(),
+            ) != 0
+        };
+        ok.then_some(nr as usize)
+    };
+
+    let mut hist = [0u32; 256];
+    let mut buf = [0u8; 4096];
+    let mut total = 0usize;
+
+    let n1 = read_at(0, &mut buf)?;
+    for &b in &buf[..n1] {
+        hist[usize::from(b)] += 1;
+    }
+    total += n1;
+    let mut max_win = window_shannon_entropy(&buf[..n1]);
+
+    if len >= 16_384 {
+        let mid = (len / 2).saturating_sub(2048);
+        if let Some(n2) = read_at(mid, &mut buf) {
+            for &b in &buf[..n2] {
+                hist[usize::from(b)] += 1;
+            }
+            total += n2;
+            max_win = max_win.max(window_shannon_entropy(&buf[..n2]));
+        }
+    }
+    if len >= 32_768 {
+        let tail = len.saturating_sub(4096);
+        if let Some(n3) = read_at(tail, &mut buf) {
+            for &b in &buf[..n3] {
+                hist[usize::from(b)] += 1;
+            }
+            total += n3;
+            max_win = max_win.max(window_shannon_entropy(&buf[..n3]));
         }
     }
     if total == 0 {
@@ -734,6 +808,124 @@ pub fn compress_file_wof(
     })
 }
 
+fn compress_tree_file_wof(
+    path: &Path,
+    logical_eof: u64,
+    algo: WofAlgorithm,
+    prefilter_incompressible: bool,
+    entropy_threshold: Option<f64>,
+    min_savings_pct: Option<f64>,
+) -> Option<WofCompressOutcome> {
+    let mut wide = maint_core::global_u16_scratch_pool().acquire();
+    crate::filesystem_ntfs::to_extended_wide_into(path, &mut wide);
+    // SAFETY: single open with `FILE_GENERIC_READ | FILE_GENERIC_WRITE` + `FILE_SHARE_READ` rejects concurrent writers
+    // while performing WOF check, optional 3-window entropy sample, and `FSCTL_SET_EXTERNAL_BACKING` on one handle.
+    let h = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            FILE_SHARE_READ,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_SEQUENTIAL_SCAN,
+            std::ptr::null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return None;
+    }
+    let _guard = OwnedWinHandle(h);
+    let _ = crate::hw_guard::apply_handle_very_low_io_priority(h);
+    if is_handle_wof_backed(h) {
+        return Some(WofCompressOutcome::default());
+    }
+    if prefilter_incompressible && logical_eof >= 65_536 {
+        if let Some(th) = entropy_threshold {
+            if let Some((combined, max_win)) = sample_shannon_entropy_handle(h, logical_eof) {
+                let strict_tail = (th + 0.2).min(7.92);
+                if combined >= th || (max_win >= strict_tail && combined >= th - 0.8) {
+                    return Some(WofCompressOutcome::default());
+                }
+            }
+        }
+    }
+
+    let before_phys = crate::filesystem_ntfs::get_physical_file_size(path).unwrap_or(logical_eof);
+    let input = WofFileProviderInput {
+        wof: WOF_EXTERNAL_INFO {
+            Version: WOF_CURRENT_VERSION,
+            Provider: WOF_PROVIDER_FILE,
+        },
+        provider: FILE_PROVIDER_EXTERNAL_INFO_V1 {
+            Version: FILE_PROVIDER_CURRENT_VERSION,
+            Algorithm: algo.as_raw(),
+            Flags: 0,
+        },
+    };
+    let mut bytes_returned = 0u32;
+    // SAFETY: `input` is `#[repr(C)]` matching `WOF_EXTERNAL_INFO` + `FILE_PROVIDER_EXTERNAL_INFO_V1`.
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            FSCTL_SET_EXTERNAL_BACKING,
+            (&raw const input).cast(),
+            std::mem::size_of::<WofFileProviderInput>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut bytes_returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 {
+        let after_phys = compressed_file_size(path);
+        let saved_bytes = before_phys.saturating_sub(after_phys);
+        let savings_pct = if before_phys > 0 {
+            (saved_bytes as f64 / before_phys as f64) * 100.0
+        } else {
+            0.0
+        };
+        if let Some(min_pct) = min_savings_pct {
+            if before_phys > 0 && savings_pct < min_pct {
+                let mut del_ret = 0u32;
+                // SAFETY: `h` has RW access; removes newly attached low-gain external backing cleanly.
+                let _ = unsafe {
+                    DeviceIoControl(
+                        h,
+                        FSCTL_DELETE_EXTERNAL_BACKING,
+                        std::ptr::null(),
+                        0,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut del_ret,
+                        std::ptr::null_mut(),
+                    )
+                };
+                return Some(WofCompressOutcome {
+                    compressed: false,
+                    reverted_low_gain: true,
+                    before_phys,
+                    after_phys,
+                    saved_bytes: 0,
+                    savings_pct,
+                });
+            }
+        }
+        return Some(WofCompressOutcome {
+            compressed: true,
+            reverted_low_gain: false,
+            before_phys,
+            after_phys,
+            saved_bytes,
+            savings_pct,
+        });
+    }
+    Some(WofCompressOutcome {
+        before_phys,
+        after_phys: before_phys,
+        ..Default::default()
+    })
+}
+
 struct WofTreeSink {
     min_bytes: u64,
     max_write_ft_cutoff: Option<u64>,
@@ -758,30 +950,30 @@ impl DirVisitSink for WofTreeSink {
                 return;
             }
         }
-        let nm = crate::simd_utf16::utf16_decode_orig_lossy(entry.name_u16);
-        let p = entry.parent_dir.join(nm);
-        if entry.logical_eof < self.min_bytes
-            || (self.prefilter_incompressible
-                && should_skip_wof_file_with_entropy(
-                    &p,
-                    entry.logical_eof,
-                    entry.attributes,
-                    self.min_bytes,
-                    self.entropy_threshold,
-                ))
-            || is_ntfs_or_wof_compressed_with_attrs(&p, Some(entry.attributes))
+        let nm = crate::simd_utf16::utf16_decode_compact(entry.name_u16);
+        let p = entry.parent_dir.join(nm.as_str());
+        if should_skip_lzx_file(&p, entry.logical_eof, entry.attributes, self.min_bytes)
+            || sqlite_has_active_sidecar(&p)
         {
             local.files_skipped += 1;
             return;
         }
-        local.files_scanned += 1;
-        match compress_file_wof(&p, self.algo, self.min_savings_pct) {
-            Ok(out) if out.compressed => {
+        match compress_tree_file_wof(
+            &p,
+            entry.logical_eof,
+            self.algo,
+            self.prefilter_incompressible,
+            self.entropy_threshold,
+            self.min_savings_pct,
+        ) {
+            Some(out) if out.compressed => {
+                local.files_scanned += 1;
                 local.files_compressed += 1;
                 local.bytes_before = local.bytes_before.saturating_add(out.before_phys);
                 local.bytes_after = local.bytes_after.saturating_add(out.after_phys);
             }
-            Ok(out) => {
+            Some(out) if out.before_phys > 0 => {
+                local.files_scanned += 1;
                 local.files_skipped += 1;
                 local.bytes_before = local.bytes_before.saturating_add(out.before_phys);
                 local.bytes_after = local.bytes_after.saturating_add(out.before_phys);

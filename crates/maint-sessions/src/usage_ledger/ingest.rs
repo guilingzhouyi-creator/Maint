@@ -147,14 +147,12 @@ pub fn open_ledger(ledger_path: &Path) -> Result<Connection> {
     Ok(con)
 }
 
-/// Open existing `usage-ledger.sqlite` read-only with `busy_timeout`, skipping DDL/migrations for T0 telemetry queries.
+/// Open existing `usage-ledger.sqlite` read-only with `busy_timeout` and tuned read cache pragmas, skipping DDL/migrations.
 pub fn open_ledger_readonly(ledger_path: &Path) -> Result<Connection> {
-    let con = Connection::open_with_flags(
+    Ok(crate::sessions_core::open_readonly_sqlite(
         ledger_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    con.busy_timeout(Duration::from_millis(DEFAULT_SQLITE_BUSY_TIMEOUT_MS))?;
-    Ok(con)
+        DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
+    )?)
 }
 
 /// Aggregate old `api_calls` rows older than `retain_days` into `api_calls_rollups` cleanly,

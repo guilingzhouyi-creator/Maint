@@ -6,7 +6,8 @@ use maint_win32::os_env::{
     write_maint_event, write_maint_event_meta, write_third_party_component_log_file_only,
 };
 use maint_win32::win_tasks::{
-    query_task, resolve_catalog_templates, run_scheduled_task, ScheduledTaskInfo, TaskRunState,
+    query_tasks_batch, resolve_catalog_templates, run_scheduled_task, ScheduledTaskInfo,
+    TaskRunState,
 };
 use serde::Serialize;
 use std::path::Path;
@@ -353,13 +354,14 @@ pub(crate) fn tick_monitored_tasks(
         .collect();
     slots.retain(|k, _| active_keys.contains(k));
 
+    let path_refs: Vec<&str> = monitored.iter().map(|t| t.task_path.as_str()).collect();
+    let Ok(live_batch) = query_tasks_batch(&path_refs, false) else {
+        return;
+    };
     let mut next_snaps = Vec::with_capacity(monitored.len());
-    for tpl in &monitored {
+    for (tpl, live_opt) in monitored.iter().zip(live_batch) {
         let key = tpl.task_path.trim().to_ascii_lowercase();
         let slot = slots.entry(key).or_default();
-        let Ok(live_opt) = query_task(&tpl.task_path) else {
-            continue;
-        };
         let dec = evaluate_monitored_task_slot(slot, tpl, live_opt.as_ref(), now_utc, now_inst);
         if let Some((ev_name, lvl, msg)) = dec.event {
             emit_task_watch_log(ctx, tpl, lvl, ev_name, &msg, rotate_bytes, keep_files);

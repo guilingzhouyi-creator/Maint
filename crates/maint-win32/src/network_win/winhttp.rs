@@ -53,6 +53,7 @@ pub fn invalidate_winhttp_sessions() {
     if let Ok(mut g) = session_pool().lock() {
         g.clear();
     }
+    probe::invalidate_async_probe_sessions();
 }
 
 /// Adjust maximum cached WinHTTP session handles (clamped >= 1).

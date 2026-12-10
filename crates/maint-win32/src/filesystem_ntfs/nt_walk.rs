@@ -477,7 +477,7 @@ fn fallback_findfirst_into_sink<S: DirVisitSink>(
     vol_serial: u32,
     sink: &S,
     local_state: &mut S::Local,
-    push_child: &mut impl FnMut(Vec<u16>, usize),
+    push_child: &mut impl FnMut(Box<[u16]>, usize),
 ) {
     let mut fd = WIN32_FIND_DATAW::default();
     let mut pat = maint_core::global_u16_scratch_pool().acquire();
@@ -547,7 +547,7 @@ fn fallback_findfirst_into_sink<S: DirVisitSink>(
             if is_dir {
                 if can_descend && sink.should_enter_dir(local_state, &kentry) {
                     append_child_extended_wide(dir_wide, nm_slice, &mut child_wide);
-                    push_child(child_wide.clone(), depth + 1);
+                    push_child(child_wide.as_slice().into(), depth + 1);
                 }
             } else {
                 sink.on_file(local_state, &kentry);
@@ -597,7 +597,7 @@ impl Drop for SharedDirHandle {
 }
 
 type WalkWorkItem = (
-    Vec<u16>,
+    Box<[u16]>,
     usize,
     Option<(std::sync::Arc<SharedDirHandle>, u16)>,
 );
@@ -772,7 +772,7 @@ fn visit_dir_into_sink<S: DirVisitSink>(
                         .as_ref()
                         .map(|arc| (std::sync::Arc::clone(arc), nlen))
                 });
-                push_child((child_wide.clone(), depth + 1, rel));
+                push_child((child_wide.as_slice().into(), depth + 1, rel));
             }
         } else {
             sink.on_file(local_state, &kentry);
@@ -869,7 +869,7 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
         }
         let mut child_wide = maint_core::global_u16_scratch_pool().acquire();
         let mut stack: Vec<WalkWorkItem> = Vec::with_capacity(64);
-        stack.push((to_extended_wide(root), 0, None));
+        stack.push((to_extended_wide(root).into_boxed_slice(), 0, None));
         while let Some((dir_wide, depth, rel_open)) = stack.pop() {
             visit_dir_into_sink(
                 &dir_wide,
@@ -894,7 +894,7 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
 
     let injector: Injector<WalkWorkItem> = Injector::new();
     let pending = AtomicUsize::new(1);
-    injector.push((to_extended_wide(root), 0, None));
+    injector.push((to_extended_wide(root).into_boxed_slice(), 0, None));
 
     let mut local_queues: Vec<Worker<WalkWorkItem>> =
         (0..worker_cnt).map(|_| Worker::new_lifo()).collect();
@@ -922,13 +922,11 @@ pub fn walk_kernel_tree_with<S: DirVisitSink>(
 
                     loop {
                         let task = local_q.pop().or_else(|| {
+                            let peer_cnt = all_stealers.len();
                             std::iter::repeat_with(|| {
                                 inj.steal_batch_and_pop(&local_q).or_else(|| {
-                                    all_stealers
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(idx, _)| *idx != wid)
-                                        .map(|(_, s)| s.steal())
+                                    (1..peer_cnt)
+                                        .map(|off| all_stealers[(wid + off) % peer_cnt].steal())
                                         .collect()
                                 })
                             })
@@ -1031,6 +1029,7 @@ impl DirVisitSink for FileCollectSink<'_> {
 #[derive(Default)]
 struct ParallelStatsLocal {
     stats: DirStats,
+    seen_set: maint_core::FastHashSet<u128>,
     seen_ids: Vec<(u128, u64, u64)>,
 }
 
@@ -1055,8 +1054,16 @@ impl DirVisitSink for ParallelStatsSink {
         if self.dedup_hardlinks
             && entry.file_id_128 != 0
             && entry.file_id_128 != u128::from(u64::MAX)
-            && local.seen_ids.len() < self.max_tracked_file_ids
+            && local.seen_set.len() < self.max_tracked_file_ids
         {
+            if !local.seen_set.insert(entry.file_id_128) {
+                local.stats.hardlink_dedup_skipped += 1;
+                local.stats.hardlink_saved_bytes = local
+                    .stats
+                    .hardlink_saved_bytes
+                    .saturating_add(entry.logical_eof);
+                return;
+            }
             local
                 .seen_ids
                 .push((entry.file_id_128, entry.logical_eof, entry.physical_bytes));
@@ -1072,9 +1079,9 @@ impl DirVisitSink for ParallelStatsSink {
         }
     }
 
-    fn merge(&self, locals: Vec<Self::Local>) {
+    fn merge(&self, mut locals: Vec<Self::Local>) {
         let mut total = DirStats::default();
-        if locals.len() == 1 && !self.dedup_hardlinks {
+        if locals.len() == 1 {
             if let Some(only) = locals.first() {
                 total = only.stats;
                 if !self.compute_physical {
@@ -1087,37 +1094,41 @@ impl DirVisitSink for ParallelStatsSink {
             return;
         }
         if self.dedup_hardlinks {
-            let cap = locals
+            // Reuse the largest worker's hash set instead of rebuilding from scratch.
+            let max_idx = locals
                 .iter()
-                .map(|l| l.seen_ids.len())
-                .sum::<usize>()
-                .min(self.max_tracked_file_ids);
-            let mut seen = if cap > 0 {
-                Some(maint_core::FastHashSet::with_capacity_and_hasher(
-                    cap,
-                    Default::default(),
-                ))
+                .enumerate()
+                .max_by_key(|(_, l)| l.seen_set.len())
+                .map_or(0, |(idx, _)| idx);
+            let mut seen_set = if max_idx < locals.len() {
+                std::mem::take(&mut locals[max_idx].seen_set)
             } else {
-                None
+                maint_core::FastHashSet::default()
             };
-            for l in &locals {
+            for (idx, l) in locals.iter().enumerate() {
                 total.logical_bytes = total.logical_bytes.saturating_add(l.stats.logical_bytes);
                 total.physical_bytes = total.physical_bytes.saturating_add(l.stats.physical_bytes);
                 total.max_write_ft = total.max_write_ft.max(l.stats.max_write_ft);
                 total.file_count = total.file_count.saturating_add(l.stats.file_count);
-                if let Some(ref mut seen_set) = seen {
-                    for &(fid, sz, phys) in &l.seen_ids {
-                        if seen_set.len() >= self.max_tracked_file_ids {
-                            break;
-                        }
-                        if !seen_set.insert(fid) {
-                            total.hardlink_dedup_skipped += 1;
-                            total.hardlink_saved_bytes =
-                                total.hardlink_saved_bytes.saturating_add(sz);
-                            total.logical_bytes = total.logical_bytes.saturating_sub(sz);
-                            if self.compute_physical {
-                                total.physical_bytes = total.physical_bytes.saturating_sub(phys);
-                            }
+                total.hardlink_dedup_skipped = total
+                    .hardlink_dedup_skipped
+                    .saturating_add(l.stats.hardlink_dedup_skipped);
+                total.hardlink_saved_bytes = total
+                    .hardlink_saved_bytes
+                    .saturating_add(l.stats.hardlink_saved_bytes);
+                if idx == max_idx {
+                    continue;
+                }
+                for &(fid, sz, phys) in &l.seen_ids {
+                    if seen_set.len() >= self.max_tracked_file_ids {
+                        break;
+                    }
+                    if !seen_set.insert(fid) {
+                        total.hardlink_dedup_skipped += 1;
+                        total.hardlink_saved_bytes = total.hardlink_saved_bytes.saturating_add(sz);
+                        total.logical_bytes = total.logical_bytes.saturating_sub(sz);
+                        if self.compute_physical {
+                            total.physical_bytes = total.physical_bytes.saturating_sub(phys);
                         }
                     }
                 }
@@ -1321,8 +1332,8 @@ pub fn find_dangling_reparse_points(
                     .iter()
                     .position(|&c| c == 0)
                     .unwrap_or(MAX_PATH as usize);
-                let name = String::from_utf16_lossy(&fd.cFileName[..len]);
-                let child = dir.join(&name);
+                let name = crate::simd_utf16::utf16_decode_compact(&fd.cFileName[..len]);
+                let child = dir.join(name.as_str());
                 if want_reparse {
                     if let Ok(target) = std::fs::read_link(&child) {
                         let resolved = if target.is_absolute() {

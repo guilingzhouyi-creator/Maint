@@ -25,7 +25,7 @@ use maint_win32::daemon_rt::create_named_event_or_exit;
 use maint_win32::network_win::{
     append_user_log_for_home, invalidate_winhttp_sessions, IpInterfaceWatcher,
 };
-use maint_win32::sync::{NamedEvent, NamedMutex};
+use maint_win32::sync::{DirChangeWatcher, NamedEvent, NamedMutex};
 use maint_win32::sys_info::{
     enable_ctrl_c_handler, install_lifecycle_message_pump, mark_shutdown_flushed, request_stop,
     stop_requested, take_wake_requested,
@@ -99,6 +99,8 @@ fn main() {
     }
 
     let mut st = DaemonRuntimeState::init(boot, &args, main_dir, exe_p);
+    let mut dir_watch = DirChangeWatcher::start(&st.main_dir);
+    st.has_dir_watch = dir_watch.is_some();
     maint_win32::os_env::enable_daemon_async_logging();
     while !stop_requested() {
         let now_wall = Utc::now();
@@ -155,7 +157,14 @@ fn main() {
             &mut state_changed,
         );
         let _keep_eco_qos = &st.eco_qos;
-        match NamedEvent::wait_any(
+        let dir_handle_arr: [isize; 1] =
+            [dir_watch.as_ref().map_or(0, DirChangeWatcher::raw_handle)];
+        let extra = if dir_watch.is_some() {
+            &dir_handle_arr[..]
+        } else {
+            &[]
+        };
+        match NamedEvent::wait_any_with_extra(
             &[
                 &stop_ev,
                 &wake_ev,
@@ -163,6 +172,7 @@ fn main() {
                 &power_resumed_wake,
                 &net_change_wake,
             ],
+            extra,
             wait_ms,
         ) {
             Some(0) => {
@@ -172,6 +182,15 @@ fn main() {
             Some(1) => st.external_wake_requested = true,
             Some(2) => st.reload_requested = true,
             Some(4) => st.net_change_requested = true,
+            Some(5) => {
+                if let Some(w) = dir_watch.as_mut() {
+                    if !w.rearm() {
+                        dir_watch = None;
+                        st.has_dir_watch = false;
+                    }
+                }
+                st.reload_requested = true;
+            }
             _ => {}
         }
     }

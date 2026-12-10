@@ -125,12 +125,11 @@ pub fn parse_mp_preference_exclusion_items(items: &[String]) -> Option<usize> {
 
 fn get_prop_opt_i64(obj: &IWbemClassObject, name: &str) -> Option<i64> {
     let mut v = VARIANT::default();
-    let wname: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: `wname` is NUL-terminated; `VariantGuard` clears the returned COM `VARIANT`.
-    let ok = unsafe {
-        obj.Get(windows::core::PCWSTR(wname.as_ptr()), 0, &mut v, None, None)
+    // SAFETY: `with_wide_nul` supplies NUL-terminated UTF-16 property name; `VariantGuard` clears returned `VARIANT`.
+    let ok = crate::os_env::with_wide_nul(name, |wp| unsafe {
+        obj.Get(windows::core::PCWSTR(wp), 0, &mut v, None, None)
             .is_ok()
-    };
+    });
     if !ok {
         return None;
     }
@@ -179,12 +178,11 @@ fn get_prop_opt_i64(obj: &IWbemClassObject, name: &str) -> Option<i64> {
 
 fn read_prop_bstr_vec(obj: &IWbemClassObject, name: &str) -> Option<Vec<String>> {
     let mut v = VARIANT::default();
-    let wname: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    // SAFETY: `wname` is NUL-terminated; `VariantGuard` frees `SAFEARRAY`/`BSTR` on exit.
-    let ok = unsafe {
-        obj.Get(windows::core::PCWSTR(wname.as_ptr()), 0, &mut v, None, None)
+    // SAFETY: `with_wide_nul` supplies NUL-terminated UTF-16 property name; `VariantGuard` frees `SAFEARRAY`/`BSTR`.
+    let ok = crate::os_env::with_wide_nul(name, |wp| unsafe {
+        obj.Get(windows::core::PCWSTR(wp), 0, &mut v, None, None)
             .is_ok()
-    };
+    });
     if !ok {
         return None;
     }

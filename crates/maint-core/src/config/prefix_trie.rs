@@ -4,6 +4,15 @@ use crate::config::{expand_env_vars, normalize_win_path};
 use crate::FastHashMap;
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+fn prefix_trie_epoch_ms() -> u64 {
+    static BASE: OnceLock<Instant> = OnceLock::new();
+    let base = BASE.get_or_init(Instant::now);
+    base.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
 
 #[derive(Debug, Default, Clone)]
 struct TrieNode {
@@ -20,6 +29,7 @@ pub struct PathPrefixTrie {
     watched_env_keys: Vec<String>,
     raw_ptr: usize,
     raw_len: usize,
+    last_env_ok_ms: Arc<AtomicU64>,
 }
 
 fn fnv1a_extend(mut hash: u64, bytes: &[u8]) -> u64 {
@@ -110,16 +120,30 @@ impl PathPrefixTrie {
             watched_env_keys,
             raw_ptr: raw_prefixes.as_ptr() as usize,
             raw_len: raw_prefixes.len(),
+            last_env_ok_ms: Arc::new(AtomicU64::new(prefix_trie_epoch_ms())),
         }
     }
 
     #[must_use]
     pub fn matches_current(&self, raw_prefixes: &[String]) -> bool {
-        if self.watched_env_keys.is_empty()
-            && self.raw_ptr == raw_prefixes.as_ptr() as usize
-            && self.raw_len == raw_prefixes.len()
-        {
-            return true;
+        let same_slice =
+            self.raw_ptr == raw_prefixes.as_ptr() as usize && self.raw_len == raw_prefixes.len();
+        if same_slice {
+            if self.watched_env_keys.is_empty() {
+                return true;
+            }
+            let now_ms = prefix_trie_epoch_ms();
+            let last_ms = self.last_env_ok_ms.load(Ordering::Relaxed);
+            if now_ms.saturating_sub(last_ms) < 2_000 {
+                return true;
+            }
+            if compute_prefixes_fingerprint(raw_prefixes, &self.watched_env_keys)
+                == self.fingerprint
+            {
+                self.last_env_ok_ms.store(now_ms, Ordering::Relaxed);
+                return true;
+            }
+            return false;
         }
         compute_prefixes_fingerprint(raw_prefixes, &self.watched_env_keys) == self.fingerprint
     }

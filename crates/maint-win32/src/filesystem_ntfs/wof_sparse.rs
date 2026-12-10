@@ -112,8 +112,9 @@ fn query_vol_fs_is_refs(mount_wide_nul: &[u16]) -> bool {
 /// Probe whether the underlying physical drive for `path` reports a seek penalty (rotational HDD = `true`, SSD/NVMe = `false`).
 #[must_use]
 pub fn is_rotational_disk(path: &Path) -> Option<bool> {
-    static ROTATIONAL_CACHE: std::sync::OnceLock<std::sync::RwLock<[Option<Option<bool>>; 26]>> =
-        std::sync::OnceLock::new();
+    use std::sync::atomic::{AtomicU8, Ordering};
+    // 0 = uncached, 1 = Some(false), 2 = Some(true), 3 = None
+    static ROTATIONAL_CACHE: [AtomicU8; 26] = [const { AtomicU8::new(0) }; 26];
     let abs = std::path::absolute(path).ok()?;
     let s = abs.to_string_lossy();
     let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
@@ -123,11 +124,11 @@ pub fn is_rotational_disk(path: &Path) -> Option<bool> {
     }
     let drv_upper = (bytes[0] as char).to_ascii_uppercase();
     let slot = (drv_upper as u8 - b'A') as usize;
-    let cache = ROTATIONAL_CACHE.get_or_init(|| std::sync::RwLock::new([None; 26]));
-    if let Ok(guard) = cache.read() {
-        if let Some(cached) = guard.get(slot).copied().flatten() {
-            return cached;
-        }
+    match ROTATIONAL_CACHE[slot].load(Ordering::Relaxed) {
+        1 => return Some(false),
+        2 => return Some(true),
+        3 => return None,
+        _ => {}
     }
     let vol_path = format!(r"\\.\{drv_upper}:");
     let wide = to_wide_nul(Path::new(&vol_path));
@@ -192,11 +193,12 @@ pub fn is_rotational_disk(path: &Path) -> Option<bool> {
         let _ = CloseHandle(h);
     }
     let res = (ok != 0 && ret >= 9).then_some(desc.incurs_seek_penalty != 0);
-    if let Ok(mut guard) = cache.write() {
-        if let Some(entry) = guard.get_mut(slot) {
-            *entry = Some(res);
-        }
-    }
+    let encoded = match res {
+        Some(false) => 1,
+        Some(true) => 2,
+        None => 3,
+    };
+    ROTATIONAL_CACHE[slot].store(encoded, Ordering::Relaxed);
     res
 }
 
@@ -370,6 +372,28 @@ pub(crate) fn query_handle_extents_lcns(
     Some(out)
 }
 
+/// True when two open Win32 file handles map all physical clusters to identical allocated LCNs (already ReFS CoW cloned).
+#[must_use]
+pub(crate) fn handles_share_same_extents(
+    a: windows_sys::Win32::Foundation::HANDLE,
+    b: windows_sys::Win32::Foundation::HANDLE,
+) -> bool {
+    const EXTENT_COMPARE_CAP: usize = 1024;
+    let Some(ext_a) = query_handle_extents_lcns(a, EXTENT_COMPARE_CAP) else {
+        return false;
+    };
+    if ext_a.is_empty() || ext_a.len() >= EXTENT_COMPARE_CAP {
+        return false;
+    }
+    let Some(ext_b) = query_handle_extents_lcns(b, EXTENT_COMPARE_CAP) else {
+        return false;
+    };
+    if ext_a != ext_b {
+        return false;
+    }
+    ext_a.iter().any(|e| e.lcn >= 0)
+}
+
 /// True when two files (`a`, `b`) map all physical clusters to identical allocated LCNs (already ReFS CoW cloned).
 #[must_use]
 pub fn files_share_same_extents(a: &Path, b: &Path) -> bool {
@@ -469,8 +493,8 @@ pub fn query_file_allocated_ranges(path: &Path, total_len: u64) -> Option<Vec<(u
 /// Query volume cluster size (bytes per allocation unit) via `GetDiskFreeSpaceW`, defaulting to `4096`.
 #[must_use]
 pub fn query_volume_cluster_bytes(path: &Path) -> u64 {
-    static CLUSTER_CACHE: std::sync::OnceLock<std::sync::RwLock<[u64; 26]>> =
-        std::sync::OnceLock::new();
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static CLUSTER_CACHE: [AtomicU64; 26] = [const { AtomicU64::new(0) }; 26];
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let s = abs.to_string_lossy();
     let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
@@ -480,13 +504,9 @@ pub fn query_volume_cluster_bytes(path: &Path) -> u64 {
     }
     let drv_upper = (b[0] as char).to_ascii_uppercase();
     let slot = (drv_upper as u8 - b'A') as usize;
-    let cache = CLUSTER_CACHE.get_or_init(|| std::sync::RwLock::new([0; 26]));
-    if let Ok(guard) = cache.read() {
-        if let Some(&cached) = guard.get(slot) {
-            if cached > 0 {
-                return cached;
-            }
-        }
+    let cached = CLUSTER_CACHE[slot].load(Ordering::Relaxed);
+    if cached > 0 {
+        return cached;
     }
     let drv_root = format!("{drv_upper}:\\");
     let wide = to_wide_nul(&drv_root);
@@ -499,11 +519,7 @@ pub fn query_volume_cluster_bytes(path: &Path) -> u64 {
         unsafe { GetDiskFreeSpaceW(wide.as_ptr(), &mut spc, &mut bps, &mut free_c, &mut tot_c) };
     if ok != 0 && spc > 0 && bps > 0 {
         let val = u64::from(spc) * u64::from(bps);
-        if let Ok(mut guard) = cache.write() {
-            if let Some(entry) = guard.get_mut(slot) {
-                *entry = val;
-            }
-        }
+        CLUSTER_CACHE[slot].store(val, Ordering::Relaxed);
         val
     } else {
         4096
@@ -544,7 +560,36 @@ struct PageAlignedChunk {
     layout: std::alloc::Layout,
 }
 
+// SAFETY: `PageAlignedChunk` uniquely owns its 4 KiB-aligned 256 KiB heap buffer and has no thread affinity.
+unsafe impl Send for PageAlignedChunk {}
+
+static ALIGNED_CHUNK_POOL: std::sync::OnceLock<std::sync::Mutex<Vec<PageAlignedChunk>>> =
+    std::sync::OnceLock::new();
+
 impl PageAlignedChunk {
+    fn acquire() -> std::io::Result<Self> {
+        if let Ok(mut guard) = ALIGNED_CHUNK_POOL
+            .get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(8)))
+            .lock()
+        {
+            if let Some(chunk) = guard.pop() {
+                return Ok(chunk);
+            }
+        }
+        Self::new()
+    }
+
+    fn release(chunk: Self) {
+        if let Ok(mut guard) = ALIGNED_CHUNK_POOL
+            .get_or_init(|| std::sync::Mutex::new(Vec::with_capacity(8)))
+            .lock()
+        {
+            if guard.len() < 8 {
+                guard.push(chunk);
+            }
+        }
+    }
+
     fn new() -> std::io::Result<Self> {
         let layout =
             std::alloc::Layout::from_size_align(UNBUFFERED_CHUNK_BYTES, UNBUFFERED_ALIGN_BYTES)
@@ -583,13 +628,21 @@ impl Drop for PageAlignedChunk {
 }
 
 /// Cache-bypassing sequential Win32 reader (`FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN`)
-/// backed by a 4 KiB-aligned 256 KiB heap slab so bulk dedup hashing never evicts hot Standby pages.
+/// backed by a pooled 4 KiB-aligned 256 KiB heap slab so bulk dedup hashing never evicts hot Standby pages.
 pub struct UnbufferedSequentialReader {
     handle: OwnedWinHandle,
-    buf: PageAlignedChunk,
+    buf: Option<PageAlignedChunk>,
     valid: usize,
     pos: usize,
     eof: bool,
+}
+
+impl Drop for UnbufferedSequentialReader {
+    fn drop(&mut self) {
+        if let Some(chunk) = self.buf.take() {
+            PageAlignedChunk::release(chunk);
+        }
+    }
 }
 
 impl std::fmt::Debug for UnbufferedSequentialReader {
@@ -611,8 +664,11 @@ impl std::io::Read for UnbufferedSequentialReader {
             if self.eof {
                 return Ok(0);
             }
+            let Some(chunk) = self.buf.as_mut() else {
+                return Ok(0);
+            };
             let mut got = 0u32;
-            let raw_buf = self.buf.as_mut_slice();
+            let raw_buf = chunk.as_mut_slice();
             // SAFETY: `raw_buf` is 4 KiB aligned and `UNBUFFERED_CHUNK_BYTES` (256 KiB, multiple of 4 KiB),
             // satisfying `FILE_FLAG_NO_BUFFERING` sector alignment requirements.
             let ok = unsafe {
@@ -634,9 +690,12 @@ impl std::io::Read for UnbufferedSequentialReader {
             self.valid = (got as usize).min(raw_buf.len());
             self.pos = 0;
         }
+        let Some(chunk) = self.buf.as_ref() else {
+            return Ok(0);
+        };
         let avail = self.valid - self.pos;
         let n = avail.min(dst.len());
-        dst[..n].copy_from_slice(&self.buf.as_slice()[self.pos..self.pos + n]);
+        dst[..n].copy_from_slice(&chunk.as_slice()[self.pos..self.pos + n]);
         self.pos += n;
         Ok(n)
     }
@@ -648,7 +707,7 @@ pub fn open_unbuffered_sequential_reader(
     path: &Path,
 ) -> std::io::Result<UnbufferedSequentialReader> {
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_NO_BUFFERING;
-    let buf = PageAlignedChunk::new()?;
+    let buf = PageAlignedChunk::acquire()?;
     let wide = to_extended_wide(path);
     // SAFETY: `wide` is NUL-terminated extended UTF-16 path; opens read-only unbuffered stream.
     let h = unsafe {
@@ -663,13 +722,14 @@ pub fn open_unbuffered_sequential_reader(
         )
     };
     if h == INVALID_HANDLE_VALUE || h.is_null() {
+        PageAlignedChunk::release(buf);
         return Err(std::io::Error::last_os_error());
     }
     let handle = OwnedWinHandle(h);
     let _ = crate::hw_guard::apply_handle_very_low_io_priority(handle.0);
     Ok(UnbufferedSequentialReader {
         handle,
-        buf,
+        buf: Some(buf),
         valid: 0,
         pos: 0,
         eof: false,
@@ -771,6 +831,17 @@ pub fn is_ntfs_or_wof_compressed_with_attrs(path: &Path, known_attrs: Option<u32
 #[must_use]
 pub fn is_ntfs_or_wof_compressed(path: &Path) -> bool {
     is_ntfs_or_wof_compressed_with_attrs(path, None)
+}
+
+#[inline]
+fn slice_is_all_zero(bytes: &[u8]) -> bool {
+    let (chunks, rem) = bytes.as_chunks::<16>();
+    for &arr in chunks {
+        if u128::from_ne_bytes(arr) != 0 {
+            return false;
+        }
+    }
+    rem.iter().all(|&b| b == 0)
 }
 
 /// Convert zero-filled allocated byte runs `>= min_zero_run` inside an unlocked regular file into NTFS/ReFS
@@ -903,7 +974,7 @@ pub fn punch_zero_ranges_sparse(path: &Path, min_zero_run: u64) -> Result<u64> {
                 break;
             }
             let nr_usize = nr as usize;
-            let all_zero = chunk[..nr_usize].iter().all(|&b| b == 0);
+            let all_zero = slice_is_all_zero(&chunk[..nr_usize]);
             if all_zero {
                 if run_start.is_none() {
                     run_start = Some(cur_off);

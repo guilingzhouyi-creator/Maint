@@ -47,13 +47,16 @@ pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
     type FnClock = unsafe extern "C" fn(*mut std::ffi::c_void, c_uint, *mut c_uint) -> c_int;
     type FnPstate = unsafe extern "C" fn(*mut std::ffi::c_void, *mut c_int) -> c_int;
 
-    struct NvmlProcs {
+    struct NvmlDevice {
+        index: u32,
+        handle: *mut std::ffi::c_void,
+        name: String,
+    }
+
+    struct NvmlSession {
         _lib: Library,
-        init: FnInit,
         shutdown: FnShutdown,
-        get_cnt: FnCount,
-        get_handle: FnHandle,
-        get_name: Option<FnName>,
+        devices: Vec<NvmlDevice>,
         get_temp: Option<FnTemp>,
         get_util: Option<FnUtil>,
         get_mem: Option<FnMem>,
@@ -61,13 +64,22 @@ pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
         get_clk: Option<FnClock>,
         get_ps: Option<FnPstate>,
     }
-    // SAFETY: proc pointers belong to `_lib` held static in `OnceLock` for process lifetime; C functions are thread-safe.
-    unsafe impl Send for NvmlProcs {}
-    // SAFETY: proc pointers belong to `_lib` held static in `OnceLock`; NVML C queries are thread-safe.
-    unsafe impl Sync for NvmlProcs {}
+    // SAFETY: proc pointers and device handles belong to `_lib` kept resident for process lifetime.
+    unsafe impl Send for NvmlSession {}
+    // SAFETY: NVML queries operate read-only on persistent initialized library state.
+    unsafe impl Sync for NvmlSession {}
 
-    static NVML_PROCS: OnceLock<Option<NvmlProcs>> = OnceLock::new();
-    let procs = NVML_PROCS
+    impl Drop for NvmlSession {
+        fn drop(&mut self) {
+            // SAFETY: balances `nvmlInit_v2` executed once during `OnceLock` initialization.
+            unsafe {
+                let _ = (self.shutdown)();
+            }
+        }
+    }
+
+    static NVML_SESSION: OnceLock<Option<NvmlSession>> = OnceLock::new();
+    let session = NVML_SESSION
         .get_or_init(|| {
             let sys32_nvml = crate::os_env::cached_system_root().join(r"System32\nvml.dll");
             // SAFETY: loads vendor NVML strictly from System32 to avoid CWD/PATH DLL hijacking inside elevated workers.
@@ -104,13 +116,48 @@ pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
                     .get::<FnPstate>(b"nvmlDeviceGetPerformanceState\0")
                     .ok()
                     .map(|s| *s);
-                Some(NvmlProcs {
+                if init() != 0 {
+                    return None;
+                }
+                let mut count = 0u32;
+                if get_cnt(&mut count) != 0 || count == 0 {
+                    let _ = shutdown();
+                    return None;
+                }
+                let mut devices = Vec::with_capacity(count.min(16) as usize);
+                for idx in 0..count.min(16) {
+                    let mut dev: *mut std::ffi::c_void = std::ptr::null_mut();
+                    if get_handle(idx, &mut dev) != 0 || dev.is_null() {
+                        continue;
+                    }
+                    let mut name_buf = [0 as c_char; 96];
+                    let name = if let Some(gn) = get_name {
+                        if gn(dev, name_buf.as_mut_ptr(), name_buf.len() as c_uint) == 0 {
+                            name_buf[name_buf.len() - 1] = 0;
+                            CStr::from_ptr(name_buf.as_ptr())
+                                .to_string_lossy()
+                                .trim()
+                                .to_owned()
+                        } else {
+                            "NVIDIA GPU".to_owned()
+                        }
+                    } else {
+                        "NVIDIA GPU".to_owned()
+                    };
+                    devices.push(NvmlDevice {
+                        index: idx,
+                        handle: dev,
+                        name,
+                    });
+                }
+                if devices.is_empty() {
+                    let _ = shutdown();
+                    return None;
+                }
+                Some(NvmlSession {
                     _lib: lib,
-                    init,
                     shutdown,
-                    get_cnt,
-                    get_handle,
-                    get_name,
+                    devices,
                     get_temp,
                     get_util,
                     get_mem,
@@ -122,71 +169,34 @@ pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
         })
         .as_ref()?;
 
-    // SAFETY: cached NVML C ABI function pointers backed by static `_lib`; `nvmlShutdown` paired via RAII guard.
+    // SAFETY: cached NVML C ABI function pointers and persistent GPU device handles remain valid while `_lib` is held static.
     unsafe {
-        if (procs.init)() != 0 {
-            return None;
-        }
-        struct NvmlGuard(FnShutdown);
-        impl Drop for NvmlGuard {
-            fn drop(&mut self) {
-                // SAFETY: balances `nvmlInit_v2`.
-                unsafe {
-                    let _ = (self.0)();
-                }
-            }
-        }
-        let _guard = NvmlGuard(procs.shutdown);
-
-        let mut count = 0u32;
-        if (procs.get_cnt)(&mut count) != 0 || count == 0 {
-            return None;
-        }
-
         let mut best: Option<NvidiaTelemetry> = None;
-        for idx in 0..count.min(16) {
-            let mut dev: *mut std::ffi::c_void = std::ptr::null_mut();
-            if (procs.get_handle)(idx, &mut dev) != 0 || dev.is_null() {
-                continue;
-            }
-            let mut name_buf = [0 as c_char; 96];
-            let name = if let Some(gn) = procs.get_name {
-                if gn(dev, name_buf.as_mut_ptr(), name_buf.len() as c_uint) == 0 {
-                    name_buf[name_buf.len() - 1] = 0;
-                    CStr::from_ptr(name_buf.as_ptr())
-                        .to_string_lossy()
-                        .trim()
-                        .to_owned()
-                } else {
-                    "NVIDIA GPU".to_owned()
-                }
-            } else {
-                "NVIDIA GPU".to_owned()
-            };
-
+        for gpu in &session.devices {
+            let dev = gpu.handle;
             let mut temp_c = 0u32;
-            if let Some(gt) = procs.get_temp {
+            if let Some(gt) = session.get_temp {
                 let _ = gt(dev, 0, &mut temp_c);
             }
             let mut util = NvmlUtilization::default();
-            if let Some(gu) = procs.get_util {
+            if let Some(gu) = session.get_util {
                 let _ = gu(dev, &mut util);
             }
             let mut mem = NvmlMemory::default();
-            if let Some(gm) = procs.get_mem {
+            if let Some(gm) = session.get_mem {
                 let _ = gm(dev, &mut mem);
             }
             let mut power_mw = 0u32;
-            if let Some(gp) = procs.get_pwr {
+            if let Some(gp) = session.get_pwr {
                 let _ = gp(dev, &mut power_mw);
             }
             let mut sm_clk = 0u32;
-            if let Some(gc) = procs.get_clk {
+            if let Some(gc) = session.get_clk {
                 // NVML_CLOCK_SM = 1
                 let _ = gc(dev, 1, &mut sm_clk);
             }
             let mut pstate = String::from("P?");
-            if let Some(gps) = procs.get_ps {
+            if let Some(gps) = session.get_ps {
                 let mut ps_num = -1i32;
                 if gps(dev, &mut ps_num) == 0 && ps_num >= 0 {
                     pstate = format!("P{ps_num}");
@@ -202,8 +212,8 @@ pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
             };
 
             let candidate = NvidiaTelemetry {
-                index: idx,
-                name,
+                index: gpu.index,
+                name: gpu.name.clone(),
                 temp_c,
                 gpu_util_pct: util.gpu,
                 mem_ctrl_pct: util.memory,

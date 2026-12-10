@@ -9,9 +9,6 @@ use windows_sys::Wdk::System::Threading::{
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE, STILL_ACTIVE, UNICODE_STRING,
 };
-use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
-};
 use windows_sys::Win32::System::Threading::{
     GetExitCodeProcess, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
@@ -238,38 +235,43 @@ pub fn query_pid_exe_path(pid: u32) -> Option<String> {
     res
 }
 
-fn for_each_toolhelp_process(mut visitor: impl FnMut(u32, u32, &[u16]) -> bool) {
-    // SAFETY: read-only ToolHelp snapshot closed before return.
-    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-    if snap.is_null() || snap == (-1isize as HANDLE) {
-        return;
+fn acquire_nt_process_buf(u64_buf: &mut Vec<u64>) -> Option<usize> {
+    let init_u64s = NT_PROC_HIGH_WATER_U64S
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .clamp(32_768, 262_144);
+    if u64_buf.len() < init_u64s {
+        u64_buf.resize(init_u64s, 0);
     }
-    let mut pe = PROCESSENTRY32W {
-        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: `pe.dwSize` initialized; `snap` valid.
-    if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
-        loop {
-            let end = pe
-                .szExeFile
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(pe.szExeFile.len());
-            let keep_going = visitor(
-                pe.th32ProcessID,
-                pe.th32ParentProcessID,
-                &pe.szExeFile[..end],
-            );
-            // SAFETY: continues iteration on valid ToolHelp snapshot handle.
-            if !keep_going || unsafe { Process32NextW(snap, &mut pe) } == 0 {
-                break;
-            }
+    let mut ret_len = 0u32;
+    loop {
+        let cap_bytes = u64_buf.len() * std::mem::size_of::<u64>();
+        // SAFETY: `u64_buf` holds `cap_bytes` writable bytes; `SystemProcessInformation` writes linked records.
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SystemProcessInformation,
+                u64_buf.as_mut_ptr().cast(),
+                cap_bytes as u32,
+                &mut ret_len,
+            )
+        };
+        if status == crate::constants::NT_STATUS_SUCCESS {
+            let valid_bytes = if (ret_len as usize) > 0 {
+                (ret_len as usize).min(u64_buf.len() * std::mem::size_of::<u64>())
+            } else {
+                u64_buf.len() * std::mem::size_of::<u64>()
+            };
+            return Some(valid_bytes);
         }
-    }
-    // SAFETY: valid handle returned by `CreateToolhelp32Snapshot`.
-    unsafe {
-        let _ = CloseHandle(snap);
+        if status == crate::constants::NT_STATUS_INFO_LENGTH_MISMATCH
+            && (ret_len as usize) > cap_bytes
+        {
+            let need_u64 = ((ret_len as usize) + 65_536).div_ceil(std::mem::size_of::<u64>());
+            NT_PROC_HIGH_WATER_U64S
+                .store(need_u64.min(262_144), std::sync::atomic::Ordering::Relaxed);
+            u64_buf.resize(need_u64, 0);
+            continue;
+        }
+        return None;
     }
 }
 
@@ -300,22 +302,52 @@ fn exe_matches_ci(name_lower: &str, pats: &[String], exact_only: bool) -> bool {
     }
 }
 
-fn for_each_toolhelp_exe_lower(mut visitor: impl FnMut(u32, &str) -> bool) {
+fn for_each_nt_process_exe_lower(mut visitor: impl FnMut(u32, &str) -> bool) {
+    let mut u64_buf = maint_core::global_aligned_u64_pool().acquire();
+    let Some(valid_bytes) = acquire_nt_process_buf(&mut u64_buf) else {
+        return;
+    };
+    // SAFETY: `u64_buf` is initialized for at least `valid_bytes` bytes.
+    let buf = unsafe { std::slice::from_raw_parts(u64_buf.as_ptr().cast::<u8>(), valid_bytes) };
+    let base_ptr = buf.as_ptr() as usize;
     let mut raw_stack = [0u8; 260];
     let mut lower_stack = [0u8; 260];
-    for_each_toolhelp_process(|pid, _ppid, wslice| {
-        if let Some(n) =
-            crate::simd_utf16::utf16_ascii_lower_to_stack(wslice, &mut raw_stack, &mut lower_stack)
-        {
-            std::str::from_utf8(&lower_stack[..n]).map_or(true, |low| visitor(pid, low))
-        } else {
-            let low = crate::simd_utf16::utf16_decode_with_lower(wslice).1;
-            visitor(pid, &low)
+    let mut off = 0usize;
+    while off + std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>() <= buf.len() {
+        // SAFETY: alignment and bounds verified above.
+        let spi = unsafe {
+            std::ptr::read_unaligned(buf.as_ptr().add(off).cast::<SYSTEM_PROCESS_INFORMATION>())
+        };
+        let pid = spi.UniqueProcessId as usize as u32;
+        if !spi.ImageName.Buffer.is_null() && spi.ImageName.Length >= 2 {
+            let bptr = spi.ImageName.Buffer as usize;
+            let wchar_cnt = (spi.ImageName.Length as usize) / 2;
+            if bptr >= base_ptr && bptr + wchar_cnt * 2 <= base_ptr + buf.len() {
+                // SAFETY: `ImageName.Buffer` points inside live `buf` within checked bounds.
+                let wslice = unsafe { std::slice::from_raw_parts(spi.ImageName.Buffer, wchar_cnt) };
+                let keep_going = if let Some(n) = crate::simd_utf16::utf16_ascii_lower_to_stack(
+                    wslice,
+                    &mut raw_stack,
+                    &mut lower_stack,
+                ) {
+                    std::str::from_utf8(&lower_stack[..n]).map_or(true, |low| visitor(pid, low))
+                } else {
+                    let low = crate::simd_utf16::utf16_decode_with_lower(wslice).1;
+                    visitor(pid, &low)
+                };
+                if !keep_going {
+                    break;
+                }
+            }
         }
-    });
+        if spi.NextEntryOffset == 0 {
+            break;
+        }
+        off = off.saturating_add(spi.NextEntryOffset as usize);
+    }
 }
 
-/// Zero-heap-per-process ToolHelp matcher checking two process-name pattern groups in one OS snapshot.
+/// Zero-heap-per-process NT `SystemProcessInformation` matcher checking two process-name pattern groups in one pass.
 /// Returns `(any_first_matched, second_group_pids)`.
 #[must_use]
 pub fn match_process_names_dual_ci(
@@ -328,7 +360,7 @@ pub fn match_process_names_dual_ci(
     let (second_pats, second_exact) = compile_ascii_ci_patterns(second_cfg, second_exact_fallback);
     let mut first_hit = false;
     let mut second_pids = Vec::new();
-    for_each_toolhelp_exe_lower(|pid, low_str| {
+    for_each_nt_process_exe_lower(|pid, low_str| {
         if !first_hit && exe_matches_ci(low_str, &first_pats, first_exact) {
             first_hit = true;
         }
@@ -340,7 +372,7 @@ pub fn match_process_names_dual_ci(
     (first_hit, second_pids)
 }
 
-/// Zero-heap-per-process ToolHelp matcher returning PIDs whose executable matches `cfg_names` (or `exact_fallback`).
+/// Zero-heap-per-process NT `SystemProcessInformation` matcher returning PIDs whose executable matches `cfg_names` (or `exact_fallback`).
 #[must_use]
 pub fn find_matching_process_pids_ci(cfg_names: &[String], exact_fallback: &[&str]) -> Vec<u32> {
     let (pats, exact_only) = compile_ascii_ci_patterns(cfg_names, exact_fallback);
@@ -348,7 +380,7 @@ pub fn find_matching_process_pids_ci(cfg_names: &[String], exact_fallback: &[&st
         return Vec::new();
     }
     let mut pids = Vec::new();
-    for_each_toolhelp_exe_lower(|pid, low_str| {
+    for_each_nt_process_exe_lower(|pid, low_str| {
         if exe_matches_ci(low_str, &pats, exact_only) {
             pids.push(pid);
         }
@@ -396,7 +428,7 @@ pub fn any_process_matches_ci(cfg_names: &[String], exact_fallback: &[&str]) -> 
         return false;
     }
     let mut hit = false;
-    for_each_toolhelp_exe_lower(|_pid, low_str| {
+    for_each_nt_process_exe_lower(|_pid, low_str| {
         if exe_matches_ci(low_str, &pats, exact_only) {
             hit = true;
             return false;
@@ -453,49 +485,14 @@ fn decode_spi_names_compact(
 }
 
 static NT_PROC_HIGH_WATER_U64S: std::sync::atomic::AtomicUsize =
-    std::sync::atomic::AtomicUsize::new(131_072);
+    std::sync::atomic::AtomicUsize::new(65_536);
 
 fn for_each_nt_process_record(
     mut on_rec: impl FnMut(u32, u32, CompactName, CompactName, &SYSTEM_PROCESS_INFORMATION, u64, f64),
 ) {
     let mut u64_buf = maint_core::global_aligned_u64_pool().acquire();
-    let init_u64s = NT_PROC_HIGH_WATER_U64S
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .clamp(65_536, 262_144);
-    if u64_buf.len() < init_u64s {
-        u64_buf.resize(init_u64s, 0);
-    }
-    let mut ret_len = 0u32;
-    loop {
-        let cap_bytes = u64_buf.len() * std::mem::size_of::<u64>();
-        // SAFETY: `u64_buf` holds `cap_bytes` writable bytes; `SystemProcessInformation` writes linked records.
-        let status = unsafe {
-            NtQuerySystemInformation(
-                SystemProcessInformation,
-                u64_buf.as_mut_ptr().cast(),
-                cap_bytes as u32,
-                &mut ret_len,
-            )
-        };
-        if status == crate::constants::NT_STATUS_SUCCESS {
-            break;
-        }
-        if status == crate::constants::NT_STATUS_INFO_LENGTH_MISMATCH
-            && (ret_len as usize) > cap_bytes
-        {
-            let need_u64 = ((ret_len as usize) + 65_536).div_ceil(std::mem::size_of::<u64>());
-            NT_PROC_HIGH_WATER_U64S
-                .store(need_u64.min(262_144), std::sync::atomic::Ordering::Relaxed);
-            u64_buf.resize(need_u64, 0);
-            continue;
-        }
+    let Some(valid_bytes) = acquire_nt_process_buf(&mut u64_buf) else {
         return;
-    }
-
-    let valid_bytes = if (ret_len as usize) > 0 {
-        (ret_len as usize).min(u64_buf.len() * std::mem::size_of::<u64>())
-    } else {
-        u64_buf.len() * std::mem::size_of::<u64>()
     };
     // SAFETY: `u64_buf` is initialized for at least `valid_bytes` bytes.
     let buf = unsafe { std::slice::from_raw_parts(u64_buf.as_ptr().cast::<u8>(), valid_bytes) };

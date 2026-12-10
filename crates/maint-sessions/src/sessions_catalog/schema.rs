@@ -53,6 +53,8 @@ CREATE TABLE IF NOT EXISTS agent_sessions (
 CREATE INDEX IF NOT EXISTS idx_agent_sessions_ws ON agent_sessions(workspace);
 CREATE INDEX IF NOT EXISTS idx_agent_sessions_ts ON agent_sessions(last_modified_ts DESC);
 CREATE INDEX IF NOT EXISTS idx_agent_sessions_state ON agent_sessions(archive_state);
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_lower_agent_sid ON agent_sessions(LOWER(agent), LOWER(session_id));
+CREATE INDEX IF NOT EXISTS idx_agent_sessions_lower_sid ON agent_sessions(LOWER(session_id));
 
 CREATE VIEW IF NOT EXISTS v_normalized_sessions AS
 SELECT

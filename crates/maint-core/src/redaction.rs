@@ -320,80 +320,138 @@ pub fn redact_json_value(v: &mut Value) {
     }
 }
 
-/// Exact parity with `Get-MaintAnomalyDomain`.
+struct AnomalyDomainMatchers {
+    comp_ac: Option<AhoCorasick>,
+    msg_ac: Option<AhoCorasick>,
+}
+
+const COMP_DOMAIN_SPECS: &[(&str, u8)] = &[
+    ("distill", 0),
+    ("devmem", 0),
+    ("agent", 0),
+    ("dev-memory", 0),
+    ("mem", 1),
+    ("boot", 1),
+    ("cpu", 2),
+    ("gpu", 3),
+    ("disk", 4),
+    ("clean", 4),
+    ("gc", 4),
+    ("net", 5),
+    ("proxy", 5),
+    ("dns", 5),
+    ("clash", 5),
+    ("doh", 5),
+    ("tz", 5),
+    ("uac", 6),
+    ("elev", 6),
+    ("audit", 8),
+];
+
+const MSG_DOMAIN_SPECS: &[(&str, u8)] = &[
+    ("dev-memory", 0),
+    ("inference_server", 0),
+    ("CON-MEM", 1),
+    ("Ghost", 1),
+    ("NonPaged", 1),
+    ("coreBoot", 1),
+    ("DupSev", 1),
+    ("privMb", 1),
+    ("dPriv=", 1),
+    ("monotonic growth", 1),
+    ("standbyGb", 1),
+    ("msMpPrivMb", 1),
+    ("vramResMb", 1),
+    ("runtime_mem_spike", 1),
+    ("proc_leak_suspect", 1),
+    ("standby_cache_thrash", 1),
+    ("msmpeng_high_mem", 1),
+    ("CON-CPU", 2),
+    ("dpcStorm", 2),
+    ("throttled", 2),
+    ("CON-GPU", 3),
+    ("VRAM", 3),
+    ("SharedSpill", 3),
+    ("CON-DISK", 4),
+    ("vhdx", 4),
+    ("CON-PORT", 5),
+    ("WinDivert", 5),
+    ("ProxyBridge", 5),
+    ("CASCADE", 5),
+    ("curlrc", 5),
+    ("TZ_FLAP", 5),
+    ("TOOLCHAIN_TZ", 5),
+    ("SYS_TZ_SYNC", 5),
+    ("TZ_BASELINE", 5),
+    ("tz_", 5),
+    ("proxy_runtime", 5),
+    ("GeoIP", 5),
+    ("timezone", 5),
+    ("portproxy", 5),
+    ("CON-ELEV", 6),
+    ("UAC_", 6),
+    ("companion=", 7),
+    ("ext-task:", 7),
+    ("third_party", 7),
+];
+
+fn anomaly_matchers() -> &'static AnomalyDomainMatchers {
+    static MATCHERS: OnceLock<AnomalyDomainMatchers> = OnceLock::new();
+    MATCHERS.get_or_init(|| {
+        let comp_pats: Vec<&str> = COMP_DOMAIN_SPECS.iter().map(|&(p, _)| p).collect();
+        let msg_pats: Vec<&str> = MSG_DOMAIN_SPECS.iter().map(|&(p, _)| p).collect();
+        AnomalyDomainMatchers {
+            comp_ac: AhoCorasick::builder()
+                .ascii_case_insensitive(true)
+                .build(&comp_pats)
+                .ok(),
+            msg_ac: AhoCorasick::builder().build(&msg_pats).ok(),
+        }
+    })
+}
+
+/// Exact parity with `Get-MaintAnomalyDomain` using zero-allocation static Aho-Corasick bitmask scan.
 #[must_use]
 pub fn anomaly_domain(component: &str, message: &str) -> &'static str {
-    let c = component.to_ascii_lowercase();
-    if contains_any(&c, &["distill", "devmem", "agent", "dev-memory"])
-        || contains_any(message, &["dev-memory", "inference_server"])
-    {
+    let m = anomaly_matchers();
+    let mut comp_mask = 0u16;
+    if let Some(ref ac) = m.comp_ac {
+        for mat in ac.find_iter(component) {
+            comp_mask |= 1u16 << COMP_DOMAIN_SPECS[mat.pattern().as_usize()].1;
+        }
+    }
+    let mut msg_mask = 0u16;
+    if let Some(ref ac) = m.msg_ac {
+        for mat in ac.find_iter(message) {
+            msg_mask |= 1u16 << MSG_DOMAIN_SPECS[mat.pattern().as_usize()].1;
+        }
+    }
+    let combined = comp_mask | msg_mask;
+    if (combined & (1 << 0)) != 0 {
         return "AGENT";
     }
-    if contains_any(&c, &["mem", "boot"])
-        || contains_any(
-            message,
-            &[
-                "CON-MEM",
-                "Ghost",
-                "NonPaged",
-                "coreBoot",
-                "DupSev",
-                "privMb",
-                "dPriv=",
-                "monotonic growth",
-                "standbyGb",
-                "msMpPrivMb",
-                "vramResMb",
-                "runtime_mem_spike",
-                "proc_leak_suspect",
-                "standby_cache_thrash",
-                "msmpeng_high_mem",
-            ],
-        )
-    {
+    if (combined & (1 << 1)) != 0 {
         return "MEM";
     }
-    if c.contains("cpu") || contains_any(message, &["CON-CPU", "dpcStorm", "throttled"]) {
+    if (combined & (1 << 2)) != 0 {
         return "CPU";
     }
-    if c.contains("gpu") || contains_any(message, &["CON-GPU", "VRAM", "SharedSpill"]) {
+    if (combined & (1 << 3)) != 0 {
         return "GPU";
     }
-    if contains_any(&c, &["disk", "clean", "gc"]) || contains_any(message, &["CON-DISK", "vhdx"]) {
+    if (combined & (1 << 4)) != 0 {
         return "DISK";
     }
-    if contains_any(&c, &["net", "proxy", "dns", "clash", "doh", "tz"])
-        || contains_any(
-            message,
-            &[
-                "CON-PORT",
-                "WinDivert",
-                "ProxyBridge",
-                "CASCADE",
-                "curlrc",
-                "TZ_FLAP",
-                "TOOLCHAIN_TZ",
-                "SYS_TZ_SYNC",
-                "TZ_BASELINE",
-                "tz_",
-                "proxy_runtime",
-                "GeoIP",
-                "timezone",
-                "portproxy",
-            ],
-        )
-    {
+    if (combined & (1 << 5)) != 0 {
         return "NET";
     }
-    if contains_any(&c, &["uac", "elev"]) || contains_any(message, &["CON-ELEV", "UAC_"]) {
+    if (combined & (1 << 6)) != 0 {
         return "UAC";
     }
-    if crate::logging::is_third_party_component(&c)
-        || contains_any(message, &["companion=", "ext-task:", "third_party"])
-    {
+    if (combined & (1 << 7)) != 0 || crate::logging::is_third_party_component(component) {
         return "EXT";
     }
-    if c.contains("audit") {
+    if (combined & (1 << 8)) != 0 {
         return "AUDIT";
     }
     "OTHER"
@@ -608,8 +666,9 @@ fn normalize_signature_core(core: &str, allow_pid_ft_pair: bool) -> String {
     }
 }
 
+/// Compute raw RFC 3174 SHA-1 5-word `[u32; 5]` digest without allocating a hex `String`.
 #[must_use]
-fn sha1_hex_full(input: &str) -> String {
+pub fn sha1_words(input: &str) -> [u32; 5] {
     let bytes = input.as_bytes();
     let bit_len = (bytes.len() as u64).saturating_mul(8);
     let pad_chunks_len = (bytes.len() + 9).div_ceil(64) * 64;
@@ -665,6 +724,12 @@ fn sha1_hex_full(input: &str) -> String {
         h[3] = h[3].wrapping_add(d);
         h[4] = h[4].wrapping_add(e);
     }
+    h
+}
+
+#[must_use]
+fn sha1_hex_full(input: &str) -> String {
+    let h = sha1_words(input);
     let mut out = String::with_capacity(40);
     for word in h {
         let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{word:08x}"));
@@ -681,8 +746,7 @@ pub fn sha1_hex(input: &str) -> String {
 /// Minimal deterministic RFC 3174 SHA-1 8-char prefix matching `MaintenanceLogger.ps1` `sigId`.
 #[must_use]
 pub fn sha1_hex8(input: &str) -> String {
-    let full = sha1_hex_full(input);
-    full.chars().take(8).collect()
+    format!("{:08x}", sha1_words(input)[0])
 }
 
 #[cfg(test)]

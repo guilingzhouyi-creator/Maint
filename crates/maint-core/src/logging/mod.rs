@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
@@ -520,37 +520,30 @@ pub fn write_maint_event_meta_with_cfg(
     let jsonl_path = log_dir.join(&cfg.central_jsonl);
     let text_path = log_dir.join(&cfg.central_text);
 
-    match async_sink::try_enqueue(async_sink::AsyncLogItem::Central {
-        jsonl_path: jsonl_path.clone(),
-        text_path: text_path.clone(),
-        json_line: json_line.into_bytes(),
-        text_line: text_line.into_bytes(),
-        max_bytes: cfg.max_file_bytes,
-        keep_archives: cfg.keep_archives,
-    }) {
-        async_sink::EnqueueOutcome::Enqueued => return Ok(()),
-        async_sink::EnqueueOutcome::Full if !is_warn_plus => return Ok(()),
-        async_sink::EnqueueOutcome::NotEnabled | async_sink::EnqueueOutcome::Full => {
-            // Re-serialize synchronously when ring is disabled (CLI) or full on WARN+ critical events.
+    let (json_bytes, text_bytes) = if async_sink::is_enabled() {
+        match async_sink::try_enqueue(async_sink::AsyncLogItem::Central {
+            jsonl_path: jsonl_path.clone(),
+            text_path: text_path.clone(),
+            json_line: json_line.into_bytes(),
+            text_line: text_line.into_bytes(),
+            max_bytes: cfg.max_file_bytes,
+            keep_archives: cfg.keep_archives,
+        }) {
+            async_sink::EnqueueOutcome::Enqueued => return Ok(()),
+            async_sink::EnqueueOutcome::Full(_) if !is_warn_plus => return Ok(()),
+            async_sink::EnqueueOutcome::NotEnabled(item)
+            | async_sink::EnqueueOutcome::Full(item) => match item {
+                async_sink::AsyncLogItem::Central {
+                    json_line,
+                    text_line,
+                    ..
+                } => (json_line, text_line),
+                async_sink::AsyncLogItem::Component { .. }
+                | async_sink::AsyncLogItem::FlushFence(_) => return Ok(()),
+            },
         }
-    }
-
-    let mut json_sync = serde_json::to_string(&rec)?;
-    json_sync.push('\n');
-    let text_sync = if let Some(sup) = suppressed_count {
-        format!(
-            "{now_iso} [{:<5}] [{}] [{}] [suppressed={sup}] {clean_msg}\n",
-            ev.level.as_str(),
-            ev.component,
-            ev.op_id
-        )
     } else {
-        format!(
-            "{now_iso} [{:<5}] [{}] [{}] {clean_msg}\n",
-            ev.level.as_str(),
-            ev.component,
-            ev.op_id
-        )
+        (json_line.into_bytes(), text_line.into_bytes())
     };
     let mtx_name = named_mutex_key(catalog::IPC_MUTEX_CENTRAL_LOG);
 
@@ -565,8 +558,8 @@ pub fn write_maint_event_meta_with_cfg(
             rotate_log_file_defer_compress(&text_path, cfg.max_file_bytes, cfg.keep_archives)
                 .ok()
                 .flatten();
-        append_raw(&jsonl_path, json_sync.as_bytes())?;
-        append_raw(&text_path, text_sync.as_bytes())?;
+        append_raw(&jsonl_path, &json_bytes)?;
+        append_raw(&text_path, &text_bytes)?;
         Ok(())
     });
     if let Err(err) = lock_res {
@@ -801,15 +794,16 @@ fn append_component_lines_inner<'a, I>(
         return;
     }
 
-    let async_queued = matches!(
-        async_sink::try_enqueue(async_sink::AsyncLogItem::Component {
-            log_path: opts.log_path.to_path_buf(),
-            bytes: buf.as_bytes().to_vec(),
-            max_bytes,
-            keep_archives: keep,
-        }),
-        async_sink::EnqueueOutcome::Enqueued
-    );
+    let async_queued = async_sink::is_enabled()
+        && matches!(
+            async_sink::try_enqueue(async_sink::AsyncLogItem::Component {
+                log_path: opts.log_path.to_path_buf(),
+                bytes: buf.as_bytes().to_vec(),
+                max_bytes,
+                keep_archives: keep,
+            }),
+            async_sink::EnqueueOutcome::Enqueued
+        );
 
     if !async_queued {
         let leaf = opts
@@ -876,15 +870,17 @@ fn write_locked_component_buffer(
     keep_files: usize,
     lock: &dyn LockPort,
 ) {
-    if matches!(
-        async_sink::try_enqueue(async_sink::AsyncLogItem::Component {
-            log_path: log_path.to_path_buf(),
-            bytes: buf.to_vec(),
-            max_bytes: rotate_bytes,
-            keep_archives: keep_files,
-        }),
-        async_sink::EnqueueOutcome::Enqueued
-    ) {
+    if async_sink::is_enabled()
+        && matches!(
+            async_sink::try_enqueue(async_sink::AsyncLogItem::Component {
+                log_path: log_path.to_path_buf(),
+                bytes: buf.to_vec(),
+                max_bytes: rotate_bytes,
+                keep_archives: keep_files,
+            }),
+            async_sink::EnqueueOutcome::Enqueued
+        )
+    {
         return;
     }
 
@@ -1048,17 +1044,19 @@ fn compress_file_to_gz_dest(
     }
     let tmp_path = PathBuf::from(format!("{}.tmp", gz_path.display()));
     {
-        let mut src = File::open(path).map_err(|source| MaintError::IoPath {
+        let src = File::open(path).map_err(|source| MaintError::IoPath {
             path: path.to_path_buf(),
             source,
         })?;
+        let mut src_reader = BufReader::with_capacity(65_536, src);
         let out_file = File::create(&tmp_path).map_err(|source| MaintError::IoPath {
             path: tmp_path.clone(),
             source,
         })?;
-        let mut enc = GzEncoder::new(out_file, Compression::fast());
-        std::io::copy(&mut src, &mut enc)?;
-        let _out_file = enc.finish()?;
+        let out_writer = BufWriter::with_capacity(65_536, out_file);
+        let mut enc = GzEncoder::new(out_writer, Compression::fast());
+        std::io::copy(&mut src_reader, &mut enc)?;
+        let _out_writer = enc.finish()?;
     }
     let tmp_len = std::fs::metadata(&tmp_path).map(|m| m.len()).unwrap_or(0);
     if tmp_len == 0 {
@@ -1340,8 +1338,8 @@ pub fn read_any_log_lines(path: &Path) -> Result<Vec<String>> {
     })?;
     let mut lines = Vec::new();
     if path.extension().is_some_and(|e| e == "gz") {
-        let dec = GzDecoder::new(f);
-        let reader = BufReader::new(dec);
+        let dec = GzDecoder::new(BufReader::with_capacity(65_536, f));
+        let reader = BufReader::with_capacity(65_536, dec);
         for (idx, line_res) in reader.lines().enumerate() {
             let Ok(mut ln) = line_res else { continue };
             if idx == 0 {
@@ -1350,7 +1348,7 @@ pub fn read_any_log_lines(path: &Path) -> Result<Vec<String>> {
             lines.push(ln);
         }
     } else {
-        let reader = BufReader::new(f);
+        let reader = BufReader::with_capacity(65_536, f);
         for (idx, line_res) in reader.lines().enumerate() {
             let Ok(mut ln) = line_res else { continue };
             if idx == 0 {

@@ -441,8 +441,8 @@ pub struct TcpStatsSummary {
 #[must_use]
 pub fn query_tcp_table() -> (Vec<TcpRow>, TcpStatsSummary) {
     let mut rows = Vec::with_capacity(256);
-    query_tcp_v4(&mut rows);
-    query_tcp_v6(&mut rows);
+    query_tcp_v4_with_class(TCP_TABLE_OWNER_PID_ALL, &mut rows);
+    query_tcp_v6_with_class(TCP_TABLE_OWNER_PID_ALL, &mut rows);
     let mut stats = TcpStatsSummary {
         total: rows.len(),
         ..Default::default()
@@ -457,6 +457,15 @@ pub fn query_tcp_table() -> (Vec<TcpRow>, TcpStatsSummary) {
         }
     }
     (rows, stats)
+}
+
+/// Enumerate only IPv4 + IPv6 listening TCP sockets (`TCP_TABLE_OWNER_PID_LISTENER`), skipping active/TIME_WAIT churn.
+#[must_use]
+pub fn query_tcp_listener_rows() -> Vec<TcpRow> {
+    let mut rows = Vec::with_capacity(64);
+    query_tcp_v4_with_class(TCP_TABLE_OWNER_PID_LISTENER, &mut rows);
+    query_tcp_v6_with_class(TCP_TABLE_OWNER_PID_LISTENER, &mut rows);
+    rows
 }
 
 #[must_use]
@@ -528,7 +537,7 @@ pub fn query_listening_port_set() -> HashSet<u16> {
     ports
 }
 
-fn query_tcp_v4(out: &mut Vec<TcpRow>) {
+fn query_tcp_v4_with_class(table_class: i32, out: &mut Vec<TcpRow>) {
     let mut sz = 0u32;
     // SAFETY: first call determines required table buffer size.
     unsafe {
@@ -537,7 +546,7 @@ fn query_tcp_v4(out: &mut Vec<TcpRow>) {
             &mut sz,
             0,
             AF_INET as u32,
-            TCP_TABLE_OWNER_PID_ALL,
+            table_class,
             0,
         );
     }
@@ -550,14 +559,14 @@ fn query_tcp_v4(out: &mut Vec<TcpRow>) {
         buf.resize(need, 0);
     }
     let mut act_sz = buf.len() as u32;
-    // SAFETY: `buf` is generously sized for full IPv4 TCP owner table.
+    // SAFETY: `buf` is generously sized for requested IPv4 TCP owner table class.
     let rc = unsafe {
         GetExtendedTcpTable(
             buf.as_mut_ptr().cast(),
             &mut act_sz,
             0,
             AF_INET as u32,
-            TCP_TABLE_OWNER_PID_ALL,
+            table_class,
             0,
         )
     };
@@ -588,16 +597,16 @@ fn query_tcp_v4(out: &mut Vec<TcpRow>) {
     }
 }
 
-fn query_tcp_v6(out: &mut Vec<TcpRow>) {
+fn query_tcp_v6_with_class(table_class: i32, out: &mut Vec<TcpRow>) {
     let mut sz = 0u32;
-    // SAFETY: size probe for IPv6 TCP owner table.
+    // SAFETY: size probe for IPv6 TCP owner table class.
     unsafe {
         let _ = GetExtendedTcpTable(
             std::ptr::null_mut(),
             &mut sz,
             0,
             AF_INET6 as u32,
-            TCP_TABLE_OWNER_PID_ALL,
+            table_class,
             0,
         );
     }
@@ -610,14 +619,14 @@ fn query_tcp_v6(out: &mut Vec<TcpRow>) {
         buf.resize(need, 0);
     }
     let mut act_sz = buf.len() as u32;
-    // SAFETY: `buf` fits full table cleanly.
+    // SAFETY: `buf` fits requested table class cleanly.
     let rc = unsafe {
         GetExtendedTcpTable(
             buf.as_mut_ptr().cast(),
             &mut act_sz,
             0,
             AF_INET6 as u32,
-            TCP_TABLE_OWNER_PID_ALL,
+            table_class,
             0,
         )
     };

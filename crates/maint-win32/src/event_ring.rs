@@ -126,6 +126,20 @@ impl<T: Copy, const CAP: usize> LockFreeRing<T, CAP> {
         self.try_pop_inner()
     }
 
+    /// Drain up to `max_items` queued records without allocating a `Vec`, returning `(count, last)`.
+    pub fn drain_count_and_last(&mut self, max_items: usize) -> (usize, Option<T>) {
+        let mut n = 0usize;
+        let mut last = None;
+        while n < max_items {
+            let Some(v) = self.try_pop() else {
+                break;
+            };
+            last = Some(v);
+            n += 1;
+        }
+        (n, last)
+    }
+
     /// Drain up to `max_items` queued records into caller vector (`T: Copy`, no drop needed on overwrite).
     pub fn drain_batch(&mut self, out: &mut Vec<T>, max_items: usize) -> usize {
         let mut n = 0usize;

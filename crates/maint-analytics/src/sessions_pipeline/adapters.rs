@@ -140,20 +140,26 @@ pub(super) fn scan_agent_archive_dirs(
         Keep,
     }
     let total_files = candidate_files.len();
-    let per_file: Vec<(u64, RaFileClass)> = candidate_files
-        .into_par_iter()
-        .map(|(p, comp_days, prune_days)| {
-            let (l, p_sz, is_c, mt) = stat_file_ntfs(&p);
-            let age_d = ((now_ts - mt) / SECS_PER_DAY_F64).max(0.0);
-            if age_d >= prune_days {
-                (p_sz, RaFileClass::Prune(p.display().to_string(), p_sz))
-            } else if age_d >= comp_days && !is_c && l >= maint_win32::wof::DEFAULT_LZX_MIN_BYTES {
-                (p_sz, RaFileClass::Compact(p.display().to_string(), l))
-            } else {
-                (p_sz, RaFileClass::Keep)
-            }
-        })
-        .collect();
+    let per_file: Vec<(u64, RaFileClass)> =
+        maint_sessions::pool::run_in_default_bounded_pool(|| {
+            candidate_files
+                .into_par_iter()
+                .map(|(p, comp_days, prune_days)| {
+                    let (l, p_sz, is_c, mt) = stat_file_ntfs(&p);
+                    let age_d = ((now_ts - mt) / SECS_PER_DAY_F64).max(0.0);
+                    if age_d >= prune_days {
+                        (p_sz, RaFileClass::Prune(p.display().to_string(), p_sz))
+                    } else if age_d >= comp_days
+                        && !is_c
+                        && l >= maint_win32::wof::DEFAULT_LZX_MIN_BYTES
+                    {
+                        (p_sz, RaFileClass::Compact(p.display().to_string(), l))
+                    } else {
+                        (p_sz, RaFileClass::Keep)
+                    }
+                })
+                .collect()
+        });
 
     let mut comp_paths = Vec::new();
     let mut comp_logical = 0u64;

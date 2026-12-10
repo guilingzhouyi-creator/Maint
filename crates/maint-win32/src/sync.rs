@@ -10,7 +10,10 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-use windows_sys::Win32::Storage::FileSystem::{WriteFile, PIPE_ACCESS_OUTBOUND};
+use windows_sys::Win32::Storage::FileSystem::{
+    FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
+    WriteFile, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, PIPE_ACCESS_OUTBOUND,
+};
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_NOWAIT, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
@@ -274,6 +277,36 @@ impl NamedEvent {
             .map(|idx| idx as usize)
     }
 
+    /// Wait up to `timeout_ms` for any named event in `events` or any raw Win32 handle in `extra_handles`.
+    /// Returns the 0-based index (`0..events.len()` for events, `events.len()..` for extra handles).
+    #[must_use]
+    pub fn wait_any_with_extra(
+        events: &[&NamedEvent],
+        extra_handles: &[isize],
+        timeout_ms: u32,
+    ) -> Option<usize> {
+        const MAX_WAIT: usize = crate::constants::MAXIMUM_WAIT_OBJECTS_USIZE;
+        let total = events.len().saturating_add(extra_handles.len());
+        if total == 0 || total > MAX_WAIT {
+            return None;
+        }
+        let mut handles = [INVALID_HANDLE_VALUE; MAX_WAIT];
+        for (dst, ev) in handles[..events.len()].iter_mut().zip(events.iter()) {
+            *dst = ev.handle;
+        }
+        for (dst, &raw) in handles[events.len()..total]
+            .iter_mut()
+            .zip(extra_handles.iter())
+        {
+            *dst = raw as HANDLE;
+        }
+        // SAFETY: `handles[..total]` holds `1..=64` live Win32 waitable handles supplied by callers.
+        let rc = unsafe { WaitForMultipleObjects(total as u32, handles.as_ptr(), 0, timeout_ms) };
+        rc.checked_sub(WAIT_OBJECT_0)
+            .filter(|&idx| idx < total as u32)
+            .map(|idx| idx as usize)
+    }
+
     #[must_use]
     pub fn signal(&self) -> bool {
         // SAFETY: self.handle is valid while `&self` is alive.
@@ -304,6 +337,57 @@ where
         });
     };
     action()
+}
+
+/// Kernel-waitable directory change notification handle (`FindFirstChangeNotificationW`) for zero-poll config watching.
+pub struct DirChangeWatcher {
+    handle: HANDLE,
+}
+
+// SAFETY: Change notification handles returned by `FindFirstChangeNotificationW` are waitable/rearmable across threads by a single owner.
+unsafe impl Send for DirChangeWatcher {}
+
+impl DirChangeWatcher {
+    #[must_use]
+    pub fn start(dir: &std::path::Path) -> Option<Self> {
+        let dir_str = dir.to_string_lossy();
+        let h = with_wide_nul(&dir_str, |wp| {
+            // SAFETY: NUL-terminated UTF-16 directory path; monitors top-level config file renames/writes without polling.
+            unsafe {
+                FindFirstChangeNotificationW(
+                    wp,
+                    0,
+                    FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
+                )
+            }
+        });
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(Self { handle: h })
+        }
+    }
+
+    #[must_use]
+    pub fn raw_handle(&self) -> isize {
+        self.handle as isize
+    }
+
+    pub fn rearm(&mut self) -> bool {
+        // SAFETY: `self.handle` is a live notification handle returned by `FindFirstChangeNotificationW`.
+        unsafe { FindNextChangeNotification(self.handle) != 0 }
+    }
+}
+
+impl Drop for DirChangeWatcher {
+    fn drop(&mut self) {
+        if !self.handle.is_null() && self.handle != INVALID_HANDLE_VALUE {
+            // SAFETY: closes notification handle allocated by `FindFirstChangeNotificationW`.
+            unsafe {
+                let _ = FindCloseChangeNotification(self.handle);
+            }
+        }
+    }
 }
 
 /// Win32 [`LockPort`] backed by `NamedMutex`.

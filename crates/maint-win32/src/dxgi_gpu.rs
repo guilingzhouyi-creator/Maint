@@ -11,6 +11,16 @@ use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
 use winreg::RegKey;
 
 fn read_registry_gpu_drivers() -> BTreeMap<String, String> {
+    type DriverMapCache = std::sync::Mutex<Option<(std::time::Instant, BTreeMap<String, String>)>>;
+    static GPU_DRIVER_CACHE: std::sync::OnceLock<DriverMapCache> = std::sync::OnceLock::new();
+    let cache = GPU_DRIVER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref map)) = *guard {
+            if ts.elapsed() < std::time::Duration::from_secs(60) {
+                return map.clone();
+            }
+        }
+    }
     let mut drivers = BTreeMap::new();
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let Ok(cls) = hklm.open_subkey_with_flags(REG_DISPLAY_CLASS_SUBKEY, KEY_READ) else {
@@ -33,6 +43,9 @@ fn read_registry_gpu_drivers() -> BTreeMap<String, String> {
                 drivers.insert(clean_desc, clean_ver);
             }
         }
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), drivers.clone()));
     }
     drivers
 }

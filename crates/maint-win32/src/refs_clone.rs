@@ -1,5 +1,5 @@
 use crate::filesystem_ntfs::{
-    files_share_same_extents, is_refs_volume_path, normalized_drive_root_upper,
+    handles_share_same_extents, is_refs_volume_path, normalized_drive_root_upper,
     query_volume_cluster_bytes, to_extended_wide,
 };
 use crate::os_env::OwnedWinHandle as OwnedHandle;
@@ -76,11 +76,6 @@ pub fn clone_file_extents_refs(src: &Path, dst: &Path) -> Result<RefsCloneOutcom
             "size_mismatch_or_empty",
         ));
     }
-    if files_share_same_extents(src, dst) {
-        return Ok(RefsCloneOutcome::SkippedUnsupported(
-            "already_shared_extents",
-        ));
-    }
 
     let src_w = to_extended_wide(src);
     // SAFETY: `src_w` is NUL-terminated extended UTF-16 path; opens read-only denying concurrent writers during extent cloning.
@@ -145,6 +140,11 @@ pub fn clone_file_extents_refs(src: &Path, dst: &Path) -> Result<RefsCloneOutcom
     if src_h_len != len || dst_h_len != len {
         return Ok(RefsCloneOutcome::SkippedUnsupported(
             "concurrent_modification",
+        ));
+    }
+    if handles_share_same_extents(src_h.0, dst_h.0) {
+        return Ok(RefsCloneOutcome::SkippedUnsupported(
+            "already_shared_extents",
         ));
     }
 

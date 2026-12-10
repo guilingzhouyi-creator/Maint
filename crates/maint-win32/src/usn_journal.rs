@@ -29,29 +29,8 @@ pub struct UsnJournalHead {
 
 /// Query NTFS USN Journal header (`<0.1 ms`) via `\\.\X:` without scanning `$MFT`.
 /// Returns `None` gracefully on ReFS, unprivileged Medium-IL handles, or disabled USN journals.
-#[must_use]
-pub fn query_ntfs_usn_head(drive: &str) -> Option<UsnJournalHead> {
-    let bytes = drive.trim().as_bytes();
-    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
-        return None;
-    }
-    let vol_path = format!(r"\\.\{}:", (bytes[0] as char).to_ascii_uppercase());
-    let wide = to_wide_nul(std::path::Path::new(&vol_path));
-    // SAFETY: NUL-terminated volume device path opened read-only for metadata IOCTL.
-    let h = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            FILE_READ_ATTRIBUTES | windows_sys::Win32::Foundation::GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            0,
-            std::ptr::null_mut(),
-        )
-    };
-    if h == INVALID_HANDLE_VALUE || h.is_null() {
-        return None;
-    }
+/// Query NTFS USN Journal header (`<0.1 ms`) using an already-open volume handle.
+fn query_ntfs_usn_head_with_handle(h: HANDLE) -> Option<UsnJournalHead> {
     // SAFETY: `USN_JOURNAL_DATA_V0` POD struct zero-initialized before `DeviceIoControl`.
     let mut data: USN_JOURNAL_DATA_V0 = unsafe { std::mem::zeroed() };
     let mut returned = 0u32;
@@ -68,10 +47,6 @@ pub fn query_ntfs_usn_head(drive: &str) -> Option<UsnJournalHead> {
             std::ptr::null_mut(),
         )
     };
-    // SAFETY: closes valid handle opened above.
-    unsafe {
-        let _ = CloseHandle(h);
-    }
     if ok == 0 {
         return None;
     }
@@ -80,6 +55,19 @@ pub fn query_ntfs_usn_head(drive: &str) -> Option<UsnJournalHead> {
         next_usn: data.NextUsn,
         lowest_valid_usn: data.LowestValidUsn,
     })
+}
+
+/// Query NTFS USN Journal header (`<0.1 ms`) via `\\.\X:` without scanning `$MFT`.
+/// Returns `None` gracefully on ReFS, unprivileged Medium-IL handles, or disabled USN journals.
+#[must_use]
+pub fn query_ntfs_usn_head(drive: &str) -> Option<UsnJournalHead> {
+    let h = open_volume_handle(drive)?;
+    let head = query_ntfs_usn_head_with_handle(h);
+    // SAFETY: closes valid handle opened above.
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    head
 }
 
 /// Incremental dirty parent summary returned by [`read_usn_dirty_parents`].
@@ -161,21 +149,28 @@ fn resolve_dir_frn_path(
     if n == 0 || n >= wide_buf.len() {
         return None;
     }
-    let raw = String::from_utf16_lossy(&wide_buf[..n]);
-    Some(raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned())
+    const EXT_PREFIX_U16: [u16; 4] = [b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16];
+    let slice = if wide_buf.get(..4) == Some(&EXT_PREFIX_U16) {
+        &wide_buf[4..n]
+    } else {
+        &wide_buf[..n]
+    };
+    Some(crate::simd_utf16::utf16_decode_orig_lossy(slice))
 }
 
 /// High-IL incremental USN journal consumer (`FSCTL_READ_USN_JOURNAL`).
 /// Collects changed parent directory FRNs & resolved DOS paths since `since_usn`; gracefully returns
 /// `None` on unprivileged Medium-IL handles, ReFS, or wrapped journals.
 #[must_use]
-pub fn read_usn_dirty_parents(
-    drive: &str,
+fn read_usn_dirty_parents_on_handle(
+    h: HANDLE,
+    drive_slot: u8,
+    head: UsnJournalHead,
     since_usn: i64,
     journal_id: u64,
     max_records: usize,
+    mut frn_cache: Option<&mut FastHashMap<(u8, u64), String>>,
 ) -> Option<UsnDirtySummary> {
-    let head = query_ntfs_usn_head(drive)?;
     if head.journal_id != journal_id || since_usn < head.lowest_valid_usn {
         return Some(UsnDirtySummary {
             journal_id: head.journal_id,
@@ -188,7 +183,6 @@ pub fn read_usn_dirty_parents(
             dirty_paths: Vec::new(),
         });
     }
-    let h = open_volume_handle(drive)?;
     let mut query = READ_USN_JOURNAL_DATA_V0 {
         StartUsn: since_usn,
         ReasonMask: crate::constants::USN_REASON_DISK_MUTATION_MASK,
@@ -206,7 +200,7 @@ pub fn read_usn_dirty_parents(
 
     let mut cur_usn = since_usn;
     let mut records_read = 0usize;
-    let mut frns: BTreeSet<u64> = BTreeSet::new();
+    let mut frns: FastHashSet<u64> = FastHashSet::default();
     let rec_cap = max_records.clamp(16, 16_384);
 
     loop {
@@ -227,10 +221,6 @@ pub fn read_usn_dirty_parents(
         };
         if ok == 0 || (ret as usize) <= 8 {
             if records_read == 0 && ok == 0 {
-                // SAFETY: close volume handle on failure exit.
-                unsafe {
-                    let _ = CloseHandle(h);
-                }
                 return None;
             }
             break;
@@ -281,19 +271,30 @@ pub fn read_usn_dirty_parents(
     let mut wide_buf = maint_core::global_u16_scratch_pool().acquire();
     let mut dirty_set: BTreeSet<String> = BTreeSet::new();
     for &frn in frns.iter().take(256) {
-        if let Some(p) = resolve_dir_frn_path(h, frn, &mut wide_buf) {
+        let cached = frn_cache
+            .as_deref()
+            .and_then(|c| c.get(&(drive_slot, frn)).cloned());
+        let resolved = cached.or_else(|| {
+            let p = resolve_dir_frn_path(h, frn, &mut wide_buf)?;
+            if let Some(cache) = frn_cache.as_deref_mut() {
+                if cache.len() >= 2048 {
+                    cache.clear();
+                }
+                cache.insert((drive_slot, frn), p.clone());
+            }
+            Some(p)
+        });
+        if let Some(p) = resolved {
             dirty_set.insert(p);
             if dirty_set.len() >= 128 {
                 break;
             }
         }
     }
-    // SAFETY: closes valid volume handle.
-    unsafe {
-        let _ = CloseHandle(h);
-    }
 
     let incomplete = records_read >= rec_cap || frns.len() >= 1024;
+    let mut unique_parent_frns: Vec<u64> = frns.into_iter().collect();
+    unique_parent_frns.sort_unstable();
     Some(UsnDirtySummary {
         journal_id,
         next_usn: cur_usn,
@@ -301,9 +302,31 @@ pub fn read_usn_dirty_parents(
         records_read,
         incomplete,
         wrapped: false,
-        unique_parent_frns: frns.into_iter().collect(),
+        unique_parent_frns,
         dirty_paths: dirty_set.into_iter().collect(),
     })
+}
+
+pub fn read_usn_dirty_parents(
+    drive: &str,
+    since_usn: i64,
+    journal_id: u64,
+    max_records: usize,
+) -> Option<UsnDirtySummary> {
+    let h = open_volume_handle(drive)?;
+    let slot = drive
+        .trim()
+        .as_bytes()
+        .first()
+        .map_or(0, |b| b.to_ascii_uppercase());
+    let out = query_ntfs_usn_head_with_handle(h).and_then(|head| {
+        read_usn_dirty_parents_on_handle(h, slot, head, since_usn, journal_id, max_records, None)
+    });
+    // SAFETY: closes valid volume handle.
+    unsafe {
+        let _ = CloseHandle(h);
+    }
+    out
 }
 
 /// Traversal backend selector for volume/directory scanning (`Auto` uses MFT FRN on elevated NTFS volumes,
@@ -396,7 +419,7 @@ impl MftArenaIndex {
     }
 
     /// Return `None` when `root` is a drive root (all entries match), or `Some(allowed_dir_nodes)`
-    /// containing every [`maint_core::PathNodeId`] at or below `root` (case-insensitive).
+    /// containing every [`maint_core::PathNodeId`] at or below `root` (case-insensitive) via O(N) DP.
     #[must_use]
     pub fn matching_dir_nodes(
         &self,
@@ -406,15 +429,55 @@ impl MftArenaIndex {
         if root_norm_low.len() == 2 {
             return None;
         }
+        let segs: Vec<&str> = root_norm_low
+            .split(['\\', '/'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        let target_len = u16::try_from(segs.len()).ok()?;
         let n = self.arena.node_count();
+        const UNSET: u16 = u16::MAX - 1;
+        const DIVERGED: u16 = u16::MAX;
+        let mut states = vec![UNSET; n];
         let mut allowed = FastHashSet::default();
-        let mut path_buf = String::with_capacity(160);
-        let mut scratch = Vec::with_capacity(16);
+        let mut stack: Vec<usize> = Vec::with_capacity(24);
         for i in 0..n {
-            let id = maint_core::PathNodeId(i as u32);
-            self.arena.materialize_into(id, &mut path_buf, &mut scratch);
-            if path_eq_or_under_ignore_ascii_case(&path_buf, &root_norm_low) {
-                allowed.insert(id);
+            if states[i] == UNSET {
+                let mut cur = Some(maint_core::PathNodeId(i as u32));
+                while let Some(nid) = cur {
+                    let idx = nid.0 as usize;
+                    if states.get(idx).copied() != Some(UNSET) {
+                        break;
+                    }
+                    stack.push(idx);
+                    cur = self.arena.node_info(nid).and_then(|(p, _)| p);
+                }
+                while let Some(idx) = stack.pop() {
+                    let Some((parent, seg)) =
+                        self.arena.node_info(maint_core::PathNodeId(idx as u32))
+                    else {
+                        states[idx] = DIVERGED;
+                        continue;
+                    };
+                    let p_state = match parent {
+                        None => 0u16,
+                        Some(pid) => states.get(pid.0 as usize).copied().unwrap_or(DIVERGED),
+                    };
+                    let next_state = if p_state == target_len {
+                        target_len
+                    } else if p_state < target_len
+                        && segs
+                            .get(p_state as usize)
+                            .is_some_and(|want| seg.eq_ignore_ascii_case(want))
+                    {
+                        p_state + 1
+                    } else {
+                        DIVERGED
+                    };
+                    states[idx] = next_state;
+                }
+            }
+            if states[i] == target_len {
+                allowed.insert(maint_core::PathNodeId(i as u32));
             }
         }
         Some(allowed)
@@ -472,11 +535,8 @@ fn enum_ntfs_mft_drive_arena(drv_letter: char, opts: MftEnumOptions) -> Option<M
         LowUsn: 0,
         HighUsn: i64::MAX,
     };
-    let mut raw_buf = maint_core::global_aligned_u64_pool().acquire();
-    const SLAB_U64S: usize = crate::constants::KERNEL_DIR_INFO_SLAB_U64;
-    if raw_buf.len() < SLAB_U64S {
-        raw_buf.resize(SLAB_U64S, 0);
-    }
+    const MFT_SLAB_U64S: usize = 65_536; // 512 KiB batch buffer to minimize MFT IOCTL transitions
+    let mut raw_buf = vec![0u64; MFT_SLAB_U64S];
     let buf_bytes = raw_buf.len() * std::mem::size_of::<u64>();
 
     let mut dir_nodes: FastHashMap<u64, (u64, maint_core::CompactName)> =
@@ -678,6 +738,7 @@ type MftSnapshotCache = RwLock<FastHashMap<char, (Instant, usize, Arc<MftArenaIn
 static MFT_SNAPSHOT_CACHE: OnceLock<MftSnapshotCache> = OnceLock::new();
 
 #[inline]
+#[allow(dead_code)] // ALLOW_REASON: retained for helper/unit visibility alongside matching_dir_nodes DP path matcher.
 fn path_eq_or_under_ignore_ascii_case(dir_path: &str, prefix_low: &str) -> bool {
     let db = dir_path.as_bytes();
     let pb = prefix_low.as_bytes();
@@ -879,7 +940,7 @@ pub struct RefsDirWatcher {
     dir_handle: HANDLE,
     event_handle: HANDLE,
     overlapped: std::pin::Pin<Box<windows_sys::Win32::System::IO::OVERLAPPED>>,
-    buffer: std::pin::Pin<Box<[u32; 32_768]>>,
+    buffer: std::pin::Pin<Box<[u32; 8_192]>>,
     pending_read: bool,
     extended_mode: bool,
 }
@@ -963,7 +1024,7 @@ impl RefsDirWatcher {
             dir_handle,
             event_handle,
             overlapped,
-            buffer: Box::pin([0u32; 32_768]),
+            buffer: Box::pin([0u32; 8_192]),
             pending_read: false,
             extended_mode: resolve_read_dir_changes_ex().is_some(),
         };
@@ -976,6 +1037,12 @@ impl RefsDirWatcher {
     #[must_use]
     pub fn root(&self) -> &std::path::Path {
         &self.root
+    }
+
+    /// Raw Win32 manual-reset `OVERLAPPED` event handle (`HANDLE as isize`) for zero-poll waiting.
+    #[must_use]
+    pub fn event_handle_raw(&self) -> isize {
+        self.event_handle as isize
     }
 
     fn arm_read(&mut self) -> bool {
@@ -1253,9 +1320,27 @@ pub struct UsnTelemetryBatch {
     pub last_event_qpc: u64,
 }
 
+struct OwnedVolHandle(HANDLE);
+
+// SAFETY: Volume read-only handles in `UsnDirtyTracker` are owned exclusively (`&mut self`) and closed on drop.
+unsafe impl Send for OwnedVolHandle {}
+
+impl Drop for OwnedVolHandle {
+    fn drop(&mut self) {
+        if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() {
+            // SAFETY: closes valid volume handle owned by this wrapper.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 /// Stateful NTFS USN + ReFS `ReadDirectoryChangesW` sticky dirty-prefix tracker for system daemons and scans.
 pub struct UsnDirtyTracker {
     prev_heads: FastHashMap<String, UsnJournalHead>,
+    vol_handles: FastHashMap<String, OwnedVolHandle>,
+    frn_cache: FastHashMap<(u8, u64), String>,
     refs_watchers: Vec<(String, RefsDirWatcher)>,
     sticky_dirty_prefixes: std::collections::VecDeque<(String, u8)>,
     sticky_dirty_set: FastHashSet<String>,
@@ -1274,6 +1359,8 @@ impl UsnDirtyTracker {
     pub fn new() -> Self {
         Self {
             prev_heads: FastHashMap::default(),
+            vol_handles: FastHashMap::default(),
+            frn_cache: FastHashMap::default(),
             refs_watchers: Vec::new(),
             sticky_dirty_prefixes: std::collections::VecDeque::with_capacity(128),
             sticky_dirty_set: Default::default(),
@@ -1283,6 +1370,24 @@ impl UsnDirtyTracker {
                 .collect(),
             ring: crate::event_ring::LockFreeRing::new(),
         }
+    }
+
+    fn get_or_open_vol_handle(&mut self, drv: &str) -> Option<HANDLE> {
+        if let Some(h) = self.vol_handles.get(drv) {
+            return Some(h.0);
+        }
+        let h = open_volume_handle(drv)?;
+        self.vol_handles.insert(drv.to_owned(), OwnedVolHandle(h));
+        Some(h)
+    }
+
+    /// Snapshot first active `RefsDirWatcher` raw event handle (`isize`) for event-driven daemon sleep.
+    #[must_use]
+    pub fn refs_wait_handles(&self) -> Vec<isize> {
+        self.refs_watchers
+            .iter()
+            .map(|(_, w)| w.event_handle_raw())
+            .collect()
     }
 
     /// Replace transient USN dirty-prefix filter substrings (pre-lowercased tokens).
@@ -1359,9 +1464,7 @@ impl UsnDirtyTracker {
     }
 
     pub fn drain_telemetry(&mut self) -> (usize, Option<&'static str>, u64) {
-        let mut drained = Vec::new();
-        let n = self.ring.drain_batch(&mut drained, 64);
-        let last = drained.last().copied();
+        let (n, last) = self.ring.drain_count_and_last(64);
         let kind_str = last.map(|ev| match ev.kind {
             crate::event_ring::KernelEventKind::UsnDirtyTick => "UsnDirtyTick",
             crate::event_ring::KernelEventKind::ProcessSample => "ProcessSample",
@@ -1377,7 +1480,6 @@ impl UsnDirtyTracker {
     }
 
     pub fn collect_with_delta(&mut self, sys_drive: &str) -> (UsnTelemetryBatch, bool) {
-        let sys_head = query_ntfs_usn_head(sys_drive);
         let all_vols = crate::filesystem_ntfs::query_fixed_volumes();
         self.ensure_refs_watchers(&all_vols);
         let fixed_ntfs: Vec<String> = {
@@ -1393,23 +1495,45 @@ impl UsnDirtyTracker {
         };
         let mut newly_dirty: Vec<String> = Vec::new();
         let mut any_wrap_or_dirty = false;
+        let mut sys_head = None;
         for drv in fixed_ntfs {
-            let cur = if drv.eq_ignore_ascii_case(sys_drive) {
-                sys_head
-            } else {
-                query_ntfs_usn_head(&drv)
+            let Some(vol_h) = self.get_or_open_vol_handle(&drv) else {
+                continue;
+            };
+            let cur = match query_ntfs_usn_head_with_handle(vol_h) {
+                Some(h) => Some(h),
+                None => {
+                    self.vol_handles.remove(&drv);
+                    self.get_or_open_vol_handle(&drv)
+                        .and_then(query_ntfs_usn_head_with_handle)
+                }
             };
             let Some(mut now_h) = cur else {
                 continue;
             };
+            if drv.eq_ignore_ascii_case(sys_drive) {
+                sys_head = Some(now_h);
+            }
             if let Some(prev) = self.prev_heads.get(&drv).copied() {
                 if prev.journal_id != now_h.journal_id || now_h.lowest_valid_usn > prev.next_usn {
                     any_wrap_or_dirty = true;
                     newly_dirty.push(format!("{drv}\\"));
                 } else if now_h.next_usn > prev.next_usn {
-                    if let Some(summary) =
-                        read_usn_dirty_parents(&drv, prev.next_usn, now_h.journal_id, 4096)
-                    {
+                    let drv_slot = drv.as_bytes().first().map_or(0, |b| b.to_ascii_uppercase());
+                    let summary_opt = if let Some(vh) = self.vol_handles.get(&drv).map(|v| v.0) {
+                        read_usn_dirty_parents_on_handle(
+                            vh,
+                            drv_slot,
+                            now_h,
+                            prev.next_usn,
+                            now_h.journal_id,
+                            4096,
+                            Some(&mut self.frn_cache),
+                        )
+                    } else {
+                        None
+                    };
+                    if let Some(summary) = summary_opt {
                         now_h.next_usn = summary.next_usn.max(prev.next_usn);
                         if summary.wrapped || summary.incomplete {
                             any_wrap_or_dirty = true;

@@ -14,10 +14,10 @@ pub use redact::{
 
 #[cfg(feature = "sqlite-sessions")]
 pub const SQLITE_WAL_PRAGMAS: &str =
-    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY;";
+    "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;";
 
 #[cfg(feature = "sqlite-sessions")]
-/// Open an existing SQLite database in read-only, no-mutex mode with a bounded busy timeout.
+/// Open an existing SQLite database in read-only, no-mutex mode with a bounded busy timeout and read cache pragmas.
 pub fn open_readonly_sqlite(
     path: &std::path::Path,
     busy_timeout_ms: u64,
@@ -26,6 +26,8 @@ pub fn open_readonly_sqlite(
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let con = rusqlite::Connection::open_with_flags(path, flags)?;
     let _ = con.busy_timeout(std::time::Duration::from_millis(busy_timeout_ms));
+    let _ = con
+        .execute_batch("PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;");
     Ok(con)
 }
 

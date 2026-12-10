@@ -204,31 +204,39 @@ fn response_status(request: &WinHttpHandle) -> Result<u16> {
     Ok(status)
 }
 
-/// Probe an HTTPS URL through the specified loopback HTTP proxy. The request stops at response
-/// headers and uses a single eight-second deadline. HTTP 407 represents proxy authentication.
-pub fn probe_https_headers(proxy: &str, url: &str) -> Result<u16> {
-    let deadline = Instant::now() + TIMEOUT;
-    let proxy = to_wide_null(parse_proxy(proxy)?.to_string());
-    let (host, port, path) = parse_https_probe_target(url).ok_or_else(|| {
-        MaintError::InvalidConfig(
-            "expected an HTTPS target URL without credentials, query, or fragment".into(),
-        )
-    })?;
-    let host = to_wide_null(host);
-    let path = to_wide_null(path);
+static ASYNC_PROBE_POOL: std::sync::OnceLock<
+    Mutex<maint_core::pool::BoundedLruCache<String, std::sync::Arc<WinHttpHandle>>>,
+> = std::sync::OnceLock::new();
+
+fn async_probe_pool(
+) -> &'static Mutex<maint_core::pool::BoundedLruCache<String, std::sync::Arc<WinHttpHandle>>> {
+    ASYNC_PROBE_POOL.get_or_init(|| Mutex::new(maint_core::pool::BoundedLruCache::new(8)))
+}
+
+pub(super) fn invalidate_async_probe_sessions() {
+    if let Ok(mut g) = async_probe_pool().lock() {
+        g.clear();
+    }
+}
+
+fn acquire_async_probe_session(proxy_key: String) -> Result<std::sync::Arc<WinHttpHandle>> {
+    if let Ok(mut g) = async_probe_pool().lock() {
+        if let Some(hit) = g.get(&proxy_key) {
+            return Ok(hit);
+        }
+    }
+    let proxy_w = to_wide_null(&proxy_key);
     let agent = to_wide_null("Maint/https-probe");
-    let method = to_wide_null("HEAD");
-    let (context, receiver) = CallbackContext::register();
     // SAFETY: The NUL-terminated strings live through the call; a null bypass list is empty.
-    let session = WinHttpHandle(unsafe {
+    let session = std::sync::Arc::new(WinHttpHandle(unsafe {
         WinHttpOpen(
             agent.as_ptr(),
             WINHTTP_ACCESS_TYPE_NAMED_PROXY,
-            proxy.as_ptr(),
+            proxy_w.as_ptr(),
             null(),
             WINHTTP_FLAG_ASYNC,
         )
-    });
+    }));
     if session.0.is_null() {
         return Err(last_error("WinHttpOpen"));
     }
@@ -238,6 +246,27 @@ pub fn probe_https_headers(proxy: &str, url: &str) -> Result<u16> {
     {
         return Err(last_error("WinHttpSetTimeouts"));
     }
+    if let Ok(mut g) = async_probe_pool().lock() {
+        g.insert(proxy_key, std::sync::Arc::clone(&session));
+    }
+    Ok(session)
+}
+
+/// Probe an HTTPS URL through the specified loopback HTTP proxy. The request stops at response
+/// headers and uses a single eight-second deadline. HTTP 407 represents proxy authentication.
+pub fn probe_https_headers(proxy: &str, url: &str) -> Result<u16> {
+    let deadline = Instant::now() + TIMEOUT;
+    let proxy_key = parse_proxy(proxy)?.to_string();
+    let (host, port, path) = parse_https_probe_target(url).ok_or_else(|| {
+        MaintError::InvalidConfig(
+            "expected an HTTPS target URL without credentials, query, or fragment".into(),
+        )
+    })?;
+    let host = to_wide_null(host);
+    let path = to_wide_null(path);
+    let method = to_wide_null("HEAD");
+    let (context, receiver) = CallbackContext::register();
+    let session = acquire_async_probe_session(proxy_key)?;
     // SAFETY: WinHttpConnect stores the host for the request; neither call starts network I/O.
     let connection = WinHttpHandle(unsafe { WinHttpConnect(session.0, host.as_ptr(), port, 0) });
     if connection.0.is_null() {
