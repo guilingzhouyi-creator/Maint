@@ -1,63 +1,66 @@
-# 三层基准测试与防退化门禁指南
+# 三层基准测试与五级梯度防退化门禁指南
 
 > [English](benchmarking.md) · [简体中文](benchmarking.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 >
-> 最后验证：2026-12-09（`v1.0.0`）
+> 最后验证：2026-12-10（`v1.2.0`）
 >
-> **`Maint`**（仓库历史标识 `pc-maintenance-rs`）通过锚定于 [`benches/baseline.json`](../benches/baseline.json) 的三层基准体系守护性能与体积不退化。全部基准校验由开发端 **`maint-dev.exe`**（`--features dev-ops`）驱动，直接检验剥离态生产 `maint.exe`。
+> **`Maint`**（仓库历史标识 `pc-maintenance-rs`）通过锚定于 [`benches/baseline.json`](../benches/baseline.json) 的 **49 项指标三层五级梯度基准体系**守护性能与体积不退化。全部基准校验由开发端 **`maint-dev.exe`**（`--features dev-ops`）驱动，直接检验剥离态生产 `maint.exe`。
 
 ---
 
-## 1. 三层基准防御架构
+## 1. 三层基准防御与五级梯度模型
 
 | 层级 | 执行命令 | 核验内容 |
 | :--- | :--- | :--- |
-| **Layer 1 · 微基准热路径** | `cargo bench --workspace` | 覆盖 `maint-core`、`maint-win32`、`maint-analytics` 零框架 `harness = false` 套件：脱敏正则、千行异常归并、`RollingStore<T>`、策略叠加、NT 进程 SoA、PDH 采样、4-Zone 选择、SoA OLS `memcache` 与 SQLite WAL 读写。 |
-| **Layer 2 · 剥离 PE 与沙箱 CLI** | `maint-dev.exe bench --sandbox-only` | 原生检查 PE32+ 头（`DebugDirectory == 0`）、三件套产物体积上限、协议冷启动（`--help`、`capabilities`、`schema audit`、`mcp-serve`）以及纯隔离临时沙箱 CLI 端到端耗时。 |
-| **Layer 3 · 抗抖动与 LiveHost SLA** | `maint-dev.exe bench --include-live-host-readonly` | 同时核验 **硬性 SLA 上限**（`maxUs`/`maxMs`/`maxBytes`）与 **相对基线退化比例 + 亚毫秒噪声下限**（`microRegressionPct = 50% / minDeltaUs = 150`、`cliRegressionPct = 45% / minDeltaMs = 40`），对 1 次预热 + N 次采样取中位数（`p50`）；开启 LiveHost 时仅只读探测且全部落盘到 `$env:TEMP`。 |
+| **Layer 1 · 微基准热路径（31 项）** | `cargo bench --workspace` | 覆盖 `maint-core`、`maint-win32`、`maint-sessions` 与 `maint-analytics` 零框架 `harness = false` 套件：脱敏正则、前缀字典树与 Aho-Corasick 掩码、`RollingStore<T>`、SIMD UTF-16 小写化、NTFS 内核目录统计与硬链去重、NT 进程 SoA、PDH 采样、`memcache` 及 SQLite WAL 读写。 |
+| **Layer 2 · 剥离 PE 与沙箱 CLI（11 项）** | `maint-dev.exe bench --sandbox-only` | 原生检查 PE32+ 头（`DebugDirectory == 0`、无 DWARF/RSDS）、三件套产物体积梯度、协议冷启动（`--help`、`capabilities`、`schema audit`、`mcp-serve`）以及纯隔离临时沙箱 CLI 耗时。 |
+| **Layer 3 · 梯度 SLA 与 LiveHost（7 项）** | `maint-dev.exe bench --include-live-host-readonly` | 基于缩放噪声地板强制执行五级梯度状态机（`OPTIMIZED` / `NOMINAL` / `DRIFT` / `WARN` / `FAIL`）与 `p95` 尾部毛刺检测（`microDriftPct = 20% / microRegressionPct = 35%`、`cliDriftPct = 18% / cliRegressionPct = 30%`、`binaryDriftPct = 8% / binaryRegressionPct = 12%`）。 |
+
+### 五级梯度语义与门禁行为
+
+| 梯度等级 | 触发条件 | 门禁判定 |
+| :--- | :--- | :--- |
+| **`OPTIMIZED`** | 低于基线 `>= 15%` 且超过有效噪声地板 | `PASS`，同时写入 `ratchetCandidates` 供 `--ratchet` 自动收紧 |
+| **`NOMINAL`** | 处于 `baseline .. driftCeiling` 稳态区 | `PASS` |
+| **`DRIFT`** | 处于 `driftCeiling .. warnCeiling` 慢漂移预警区 | 默认 `PASS`（开启 `--strict-drift` 时升级为 `FAIL`） |
+| **`WARN`** | 处于 `warnCeiling .. maxSla` 退化警戒区 | 默认 `WARN`（开启 `--strict-baseline` 时升级为 `FAIL`） |
+| **`FAIL`** | 突破 `maxSla`（`maxBytes` / `maxUs` / `maxMs`）硬红线 | `FAIL`（阻断 CI 与发版） |
 
 ---
 
-## 2. 当前 `v1.0.0` 回归基线总览（`benches/baseline.json`）
+## 2. 当前 `v1.2.0` 梯度基线总览（`benches/baseline.json`）
 
-记录于 `2026-12-09T06:02:00Z`（剥离态 PE32+、`LTO = fat`、`opt-level = "z"`）：
+记录于 `2026-12-10T05:30:00Z`（剥离态 PE32+、`LTO = fat`、`opt-level = "z"`，schema `2`）：
 
-| 类别 | 指标名称 | `v1.0.0` 基线中位数 | 硬性 SLA 上限 |
-| :--- | :--- | ---: | ---: |
-| **产物体积** | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | `9,654,272` / `4,697,088` / `2,555,904` B | `10.5` / `6.5` / `3.5` MB |
-| **Layer 1** | `query_power_and_idle_status` / `scan_zone_select_interleaved` | `0.63` / `1.82` us | `250` / `25` us |
-| **Layer 1** | `redact_text_mixed_4_lines` / `query_os_memory_quick` | `3.51` / `24.18` us | `80` / `500` us |
-| **Layer 1** | `usage_ledger_idempotent_reingest_1k` / `mded05_edge_cache_lookup` | `188.55` / `797.84` us | `10,000` / `6,000` us |
-| **Layer 1** | `snapshot_processes_soa` / `memcache_3072_report_build` | `2.47` / `3.59` ms | `50` / `45` ms |
-| **Layer 1** | `boot_snapshot_envelope_merge` / `rolling_store_3072_append_capped` | `5.07` / `8.25` ms | `25` / `35` ms |
-| **CLI / MCP** | `cli_help` / `cli_schema_audit` / `mcp_serve_init_list` | `27.05` / `28.86` / `29.26` ms | `200` / `200` / `300` ms |
-| **沙箱 CLI** | `sandbox_memcache_3072_report` / `sandbox_plan_clean` / `sandbox_audit_quick` | `35.68` / `382.37` / `924.14` ms | `750` / `2,000` / `2,500` ms |
-| **LiveHost** | `live_audit_context` / `network` / `security` / `governor_dry` | `41.01` / `175.09` / `427.12` / `873.89` ms | `700` / `600` / `1,200` / `2,600` ms |
-| **LiveHost** | `live_audit_quick_interleaved` / `live_autogc_interleaved_dry` | `1,216.31` / `1,654.92` ms | `2,500` / `6,000` ms |
+| 类别 | 代表指标名称 | `v1.2.0` 基线中位数 | 梯度 `WarnSLA` | 硬性 `MaxSLA` |
+| :--- | :--- | ---: | ---: | ---: |
+| **产物体积** | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | `10.32` / `5.39` / `3.17` MB | `10.45` / `5.75` / `3.35` MB | `10.5` / `6.0` / `3.5` MB |
+| **Layer 1** | `query_power_and_idle_status` / `scan_zone_select_interleaved` | `0.62` / `2.10` us | `3.0` / `4.5` us | `25` / `15` us |
+| **Layer 1** | `redact_text_mixed_4_lines` / `usn_dirty_zone_mask_ac_100` | `5.03` / `10.04` us | `8.5` / `16.0` us | `30` / `60` us |
+| **Layer 1** | `prefix_trie_1k_probes` / `mded05_edge_cache_lookup` | `204.45` / `440.26` us | `300.0` / `650.0` us | `1,000` / `2,000` us |
+| **Layer 1** | `snapshot_processes_soa` / `memcache_3072_report_build` | `5.12` / `3.25` ms | `10.0` / `5.0` ms | `25` / `15` ms |
+| **Layer 1** | `rolling_store_3072_append_capped` / `dedup_120_files_blake3` | `8.41` / `10.88` ms | `12.5` / `18.0` ms | `25` / `45` ms |
+| **CLI / MCP** | `cli_help` / `cli_schema_audit` / `mcp_serve_init_list` | `26.59` / `25.31` / `28.67` ms | `45.0` / `45.0` / `50.0` ms | `150` / `150` / `200` ms |
+| **沙箱 CLI** | `sandbox_memcache_3072_report` / `sandbox_plan_clean` / `sandbox_audit_quick` | `31.52` / `270.94` / `855.31` ms | `60.0` / `420.0` / `1,200` ms | `250` / `1,200` / `2,000` ms |
+| **LiveHost** | `live_audit_context` / `security` / `governor_dry` | `65.53` / `194.56` / `801.96` ms | `120.0` / `320.0` / `1,200` ms | `400` / `800` / `2,200` ms |
 
 ---
 
-## 3. 本地执行与刷新命令
+## 3. 本地校验、自动棘轮收紧与防放宽门禁
 
 ```powershell
-# 1. 运行纯 Rust 微基准（支持 --json 输出机器可读 JSONL）
-cargo bench --workspace
-cargo bench --workspace -- --json
+# 1. 校验 baseline.json 梯度单调性并阻断相对 origin/main 的任何 SLA 放宽
+.\target\release-dev\maint-dev.exe bench --check-baseline --base origin/main
 
-# 2. 按包隔离构建剥离态生产二进制与开发端 maint-dev（防止特性图污染 maintd-user）
-cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
-cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
-cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
+# 2. CI / 无守护环境通用 3 层梯度门禁（微基准 + 体积 + 沙箱 CLI）
+.\target\release-dev\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
 
-# 3. CI / 无守护环境通用沙箱门禁
-.\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
+# 3. 本机全量校验（含只读 LiveHost 实测）
+.\target\release-dev\maint-dev.exe --home <MAINT_HOME> bench --include-live-host-readonly --exe-path .\target\release\maint.exe
 
-# 4. 本机全量校验（含只读 LiveHost 实测）
-.\target\release\maint-dev.exe --home <MAINT_HOME> bench --include-live-host-readonly --exe-path .\target\release\maint.exe
-
-# 5. 静默态刷新已录中位数（严禁为掩盖慢路径调大 maxUs/maxMs/maxBytes）
-.\target\release\maint-dev.exe --home <MAINT_HOME> bench --record --include-live-host-readonly --exe-path .\target\release\maint.exe --iterations 5
+# 4. 自动棘轮收紧（当性能提升 >=10% 时自动下调基线与预警线，永不放宽硬性天花板）
+.\target\release-dev\maint-dev.exe --home <MAINT_HOME> bench --ratchet --include-live-host-readonly --exe-path .\target\release\maint.exe --iterations 5
 ```
 
 > [!NOTE]
-> GitHub Actions（`windows-latest`）干净环境缺少宿主 Dev Drive 与常驻守护进程，固定跑 `--sandbox-only`；本地发版前建议在无重编译干扰下加跑 `--include-live-host-readonly` 守护全部真机指标。
+> `maint-dev bench --check-baseline --base origin/main` 已接入 `ci.yml`、`bench.yml`、`release.yml` 与 `maint-dev git preflight`，任何删除指标或调高硬性 SLA 上限的改动都会被门禁直接阻断。

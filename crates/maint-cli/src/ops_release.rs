@@ -635,6 +635,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         let bench_sw = Instant::now();
         let bench = run_bench_gate(&BenchGateOpts {
             record: false,
+            ratchet: false,
             exe_path: Some(release_bin_dir.join("maint.exe")),
             live_home: maint_core::discovery::resolve_maint_home(None, None).main_dir,
             baseline_path: None,
@@ -642,6 +643,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             include_live_host_readonly: false,
             skip_micro: false,
             strict_baseline: false,
+            strict_drift: false,
             iterations: 3,
             out_json: None,
             out_md: None,

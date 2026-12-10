@@ -1,4 +1,6 @@
-pub(crate) use crate::bench_baseline::{format_bench_table, BenchGateOpts};
+pub(crate) use crate::bench_baseline::{
+    check_baseline_contract, format_bench_table, BaselineCheckReport, BenchGateOpts,
+};
 use crate::bench_baseline::{
     measure_cmd_median_ms, measure_cmd_median_ms_with_env, resolve_cargo_toml_near,
     resolve_default_baseline, round2, BaselineDoc, BenchAccumulator, BenchGateReport, BenchRecord,
@@ -10,7 +12,88 @@ use maint_win32::hidden_command;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+
+/// Verify `benches/baseline.json` gradient invariants and block any SLA ceiling relaxation against `base_ref`.
+pub(crate) fn run_check_baseline_gate(
+    exe_path: Option<&Path>,
+    explicit_baseline: Option<&Path>,
+    base_ref: Option<&str>,
+) -> anyhow::Result<BaselineCheckReport> {
+    let exe_fallback = exe_path
+        .map(Path::to_path_buf)
+        .or_else(|| std::env::current_exe().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let baseline_path = resolve_default_baseline(&exe_fallback, explicit_baseline)
+        .ok_or_else(|| anyhow::anyhow!("missing benches/baseline.json; pass --baseline <PATH>"))?;
+    check_baseline_contract(&baseline_path, base_ref)
+}
+
+struct MetricUpdate<'a> {
+    base_key: &'a str,
+    warn_key: &'a str,
+    max_key: &'a str,
+    cur_val: f64,
+    old_base: f64,
+    reg_pct: f64,
+    record: bool,
+    ratchet: bool,
+    as_int: bool,
+}
+
+fn apply_record_or_ratchet(
+    spec: &mut serde_json::Map<String, Value>,
+    u: &MetricUpdate<'_>,
+) -> bool {
+    let new_val = if u.as_int {
+        serde_json::json!(u.cur_val.round() as u64)
+    } else {
+        serde_json::json!(round2(u.cur_val))
+    };
+    if u.record {
+        spec.insert(u.base_key.to_owned(), new_val);
+        if let Some(old_warn) = spec.get(u.warn_key).and_then(Value::as_f64) {
+            if old_warn < u.cur_val {
+                let max_cap = spec
+                    .get(u.max_key)
+                    .and_then(Value::as_f64)
+                    .unwrap_or(u.cur_val);
+                let bumped = (u.cur_val * (1.0 + u.reg_pct / 100.0)).min(max_cap);
+                let w_val = if u.as_int {
+                    serde_json::json!(bumped.round() as u64)
+                } else {
+                    serde_json::json!(round2(bumped))
+                };
+                spec.insert(u.warn_key.to_owned(), w_val);
+            }
+        }
+        return true;
+    }
+    if u.ratchet && u.old_base > 0.0 && u.cur_val < u.old_base * 0.90 {
+        spec.insert(u.base_key.to_owned(), new_val);
+        if let Some(old_warn) = spec.get(u.warn_key).and_then(Value::as_f64) {
+            let max_cap = spec
+                .get(u.max_key)
+                .and_then(Value::as_f64)
+                .unwrap_or(old_warn);
+            let tightened_warn = (u.cur_val * (1.0 + u.reg_pct / 100.0))
+                .max(u.cur_val)
+                .min(old_warn)
+                .min(max_cap);
+            if tightened_warn + 1e-6 < old_warn {
+                let w_val = if u.as_int {
+                    serde_json::json!(tightened_warn.round() as u64)
+                } else {
+                    serde_json::json!(round2(tightened_warn))
+                };
+                spec.insert(u.warn_key.to_owned(), w_val);
+            }
+        }
+        return true;
+    }
+    false
+}
 
 /// Native Rust replacement for `Invoke-BenchSuite.ps1`: validates stripped binary size, microbenchmarks, sandbox CLI latency, and optional read-only live host SLA.
 pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
@@ -29,7 +112,12 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
     let bin_dir = exe
         .parent()
         .ok_or_else(|| anyhow::anyhow!("missing binary parent directory"))?;
-    let mut acc = BenchAccumulator::new(opts.strict_baseline);
+    let mut acc = BenchAccumulator::new(
+        opts.strict_baseline,
+        opts.strict_drift,
+        base.tolerance.p95_ratio_warn,
+    );
+    let mut mutated_baseline = false;
 
     // 1. Binary Size & PE32+ zero-debug audit
     let bin_keys: Vec<String> = base.binaries.keys().cloned().collect();
@@ -50,6 +138,7 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
             .get("baselineBytes")
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
+        let warn_val = spec.get("warnBytes").and_then(Value::as_f64);
         let max_val = spec
             .get("maxBytes")
             .and_then(Value::as_f64)
@@ -60,12 +149,28 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
             unit: "B",
             current: info.bytes as f64,
             base_val: b_val,
+            explicit_warn: warn_val,
             max_sla: max_val,
-            reg_pct: 20.0,
-            min_delta: 524_288.0,
+            drift_pct: base.tolerance.binary_drift_pct,
+            reg_pct: base.tolerance.binary_regression_pct,
+            min_delta: base.tolerance.binary_min_delta_bytes,
+            p95: None,
         });
-        if opts.record {
-            spec.insert("baselineBytes".to_owned(), serde_json::json!(info.bytes));
+        if apply_record_or_ratchet(
+            spec,
+            &MetricUpdate {
+                base_key: "baselineBytes",
+                warn_key: "warnBytes",
+                max_key: "maxBytes",
+                cur_val: info.bytes as f64,
+                old_base: b_val,
+                reg_pct: base.tolerance.binary_regression_pct,
+                record: opts.record,
+                ratchet: opts.ratchet,
+                as_int: true,
+            },
+        ) {
+            mutated_baseline = true;
         }
     }
 
@@ -85,7 +190,7 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
                 );
             }
             let stdout_s = String::from_utf8_lossy(&out.stdout);
-            let mut micro_p50: HashMap<String, f64> = HashMap::new();
+            let mut micro_stats: HashMap<String, (f64, Option<f64>)> = HashMap::new();
             for line in stdout_s.lines() {
                 let t = line.trim();
                 if t.starts_with('{') && t.contains("\"v\":1") {
@@ -94,14 +199,15 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
                             v.get("name").and_then(Value::as_str),
                             v.get("p50Us").and_then(Value::as_f64),
                         ) {
-                            micro_p50.insert(nm.to_owned(), p50);
+                            let p95 = v.get("p95Us").and_then(Value::as_f64);
+                            micro_stats.insert(nm.to_owned(), (p50, p95));
                         }
                     }
                 }
             }
             let m_keys: Vec<String> = base.microbenchmarks.keys().cloned().collect();
             for m_name in m_keys {
-                let Some(&cur) = micro_p50.get(&m_name) else {
+                let Some(&(cur, cur_p95)) = micro_stats.get(&m_name) else {
                     anyhow::bail!("microbenchmark missing from cargo bench output: {m_name}");
                 };
                 let Some(spec) = base
@@ -115,6 +221,7 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
                     .get("baselineUs")
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0);
+                let warn_val = spec.get("warnUs").and_then(Value::as_f64);
                 let max_val = spec
                     .get("maxUs")
                     .and_then(Value::as_f64)
@@ -125,12 +232,28 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
                     unit: "us",
                     current: cur,
                     base_val: b_val,
+                    explicit_warn: warn_val,
                     max_sla: max_val,
+                    drift_pct: base.tolerance.micro_drift_pct,
                     reg_pct: base.tolerance.micro_regression_pct,
                     min_delta: base.tolerance.micro_min_delta_us,
+                    p95: cur_p95,
                 });
-                if opts.record {
-                    spec.insert("baselineUs".to_owned(), serde_json::json!(round2(cur)));
+                if apply_record_or_ratchet(
+                    spec,
+                    &MetricUpdate {
+                        base_key: "baselineUs",
+                        warn_key: "warnUs",
+                        max_key: "maxUs",
+                        cur_val: cur,
+                        old_base: b_val,
+                        reg_pct: base.tolerance.micro_regression_pct,
+                        record: opts.record,
+                        ratchet: opts.ratchet,
+                        as_int: false,
+                    },
+                ) {
+                    mutated_baseline = true;
                 }
             }
         }
@@ -336,6 +459,7 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
             .get("baselineMs")
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
+        let warn_val = spec.get("warnMs").and_then(Value::as_f64);
         let max_val = spec
             .get("maxMs")
             .and_then(Value::as_f64)
@@ -346,12 +470,28 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
             unit: "ms",
             current: cur_ms,
             base_val: b_val,
+            explicit_warn: warn_val,
             max_sla: max_val,
+            drift_pct: base.tolerance.cli_drift_pct,
             reg_pct: base.tolerance.cli_regression_pct,
             min_delta: base.tolerance.cli_min_delta_ms,
+            p95: None,
         });
-        if opts.record {
-            spec.insert("baselineMs".to_owned(), serde_json::json!(round2(cur_ms)));
+        if apply_record_or_ratchet(
+            spec,
+            &MetricUpdate {
+                base_key: "baselineMs",
+                warn_key: "warnMs",
+                max_key: "maxMs",
+                cur_val: cur_ms,
+                old_base: b_val,
+                reg_pct: base.tolerance.cli_regression_pct,
+                record: opts.record,
+                ratchet: opts.ratchet,
+                as_int: false,
+            },
+        ) {
+            mutated_baseline = true;
         }
     }
 
@@ -509,6 +649,7 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
                 .get("baselineMs")
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0);
+            let warn_val = spec.get("warnMs").and_then(Value::as_f64);
             let max_val = spec
                 .get("maxMs")
                 .and_then(Value::as_f64)
@@ -519,24 +660,46 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
                 unit: "ms",
                 current: cur_ms,
                 base_val: b_val,
+                explicit_warn: warn_val,
                 max_sla: max_val,
+                drift_pct: base.tolerance.cli_drift_pct,
                 reg_pct: base.tolerance.cli_regression_pct,
                 min_delta: base.tolerance.cli_min_delta_ms,
+                p95: None,
             });
-            if opts.record {
-                spec.insert("baselineMs".to_owned(), serde_json::json!(round2(cur_ms)));
+            if apply_record_or_ratchet(
+                spec,
+                &MetricUpdate {
+                    base_key: "baselineMs",
+                    warn_key: "warnMs",
+                    max_key: "maxMs",
+                    cur_val: cur_ms,
+                    old_base: b_val,
+                    reg_pct: base.tolerance.cli_regression_pct,
+                    record: opts.record,
+                    ratchet: opts.ratchet,
+                    as_int: false,
+                },
+            ) {
+                mutated_baseline = true;
             }
         }
     }
 
-    if opts.record {
+    if opts.record || (opts.ratchet && mutated_baseline) {
         base.updated_at_utc = maint_core::now_iso_utc();
         let mut pretty = serde_json::to_string_pretty(&base)?;
         pretty.push('\n');
         write_atomic_utf8(&baseline_path, &pretty)?;
     }
 
-    let mode_str = if opts.record { "Record" } else { "Verify" };
+    let mode_str = if opts.record {
+        "Record"
+    } else if opts.ratchet {
+        "Ratchet"
+    } else {
+        "Verify"
+    };
     let rep = BenchGateReport {
         ok: acc.fail_count == 0 || opts.record,
         schema: 1,
@@ -544,6 +707,10 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
         mode: mode_str.to_owned(),
         fail_count: acc.fail_count,
         warn_count: acc.warn_count,
+        drift_count: acc.drift_count,
+        optimized_count: acc.optimized_count,
+        tail_jitter_count: acc.tail_jitter_count,
+        ratchet_candidates: acc.ratchet_candidates,
         results: acc.rows,
     };
 
@@ -555,15 +722,21 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
         md.push(format!("## `Maint` Benchmark Report ({mode_str})"));
         md.push(String::new());
         md.push(format!(
-            "- Generated UTC: {} | Metrics: {} | Failures: {} | Warnings: {}",
+            "- Generated UTC: {} | Metrics: {} | Failures: {} | Warnings: {} | Drift: {} | Optimized: {} | Tail Jitter: {}",
             rep.generated_utc,
             rep.results.len(),
             rep.fail_count,
-            rep.warn_count
+            rep.warn_count,
+            rep.drift_count,
+            rep.optimized_count,
+            rep.tail_jitter_count
         ));
         md.push(String::new());
-        md.push("| Layer | Metric | Baseline | Current | Hard SLA | Delta | Status |".to_owned());
-        md.push("| :--- | :--- | ---: | ---: | ---: | ---: | :--- |".to_owned());
+        md.push(
+            "| Layer | Metric | Baseline | Current | Warn SLA | Hard SLA | Delta | Tier | Status |"
+                .to_owned(),
+        );
+        md.push("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- | :--- |".to_owned());
         for r in &rep.results {
             let d = if r.delta_pct >= 0.0 {
                 format!("+{}%", r.delta_pct)
@@ -571,16 +744,19 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
                 format!("{}%", r.delta_pct)
             };
             md.push(format!(
-                "| {} | `{}` | {} {} | {} {} | {} {} | {} | **{}** |",
+                "| {} | `{}` | {} {} | {} {} | {} {} | {} {} | {} | `{}` | **{}** |",
                 r.layer,
                 r.metric,
                 r.baseline,
                 r.unit,
                 r.current,
                 r.unit,
+                r.warn_sla,
+                r.unit,
                 r.max_sla,
                 r.unit,
                 d,
+                r.tier,
                 r.status
             ));
         }

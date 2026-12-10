@@ -456,6 +456,15 @@ pub(crate) enum Cmd {
     Bench {
         #[arg(long)]
         record: bool,
+        /// Automatically ratchet improved baselines downward when >=10% faster (never relaxes SLA ceilings)
+        #[arg(long)]
+        ratchet: bool,
+        /// Validate benches/baseline.json gradient invariants and fail on any SLA relaxation vs `--base`
+        #[arg(long)]
+        check_baseline: bool,
+        /// Optional Git ref to compare benches/baseline.json ceilings against when running `--check-baseline`
+        #[arg(long)]
+        base: Option<String>,
         #[arg(long)]
         exe_path: Option<PathBuf>,
         #[arg(long)]
@@ -468,6 +477,9 @@ pub(crate) enum Cmd {
         skip_micro: bool,
         #[arg(long)]
         strict_baseline: bool,
+        /// Treat gradient DRIFT tier metrics as hard FAIL instead of advisory PASS
+        #[arg(long)]
+        strict_drift: bool,
         #[arg(long, default_value_t = 3)]
         iterations: usize,
         #[arg(long)]

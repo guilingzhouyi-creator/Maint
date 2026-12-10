@@ -219,6 +219,7 @@ pub(super) fn maybe_run_predeploy_bench(
     }
     let rep = run_bench_gate(&BenchGateOpts {
         record: false,
+        ratchet: false,
         exe_path: Some(src_maint.to_path_buf()),
         live_home: opts.target_home.clone(),
         baseline_path: None,
@@ -226,6 +227,7 @@ pub(super) fn maybe_run_predeploy_bench(
         include_live_host_readonly: false,
         skip_micro: true,
         strict_baseline: false,
+        strict_drift: false,
         iterations: pol_cfg
             .deploy_pipeline
             .sandbox_verify_bench_iterations

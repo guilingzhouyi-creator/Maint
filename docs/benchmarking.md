@@ -1,63 +1,66 @@
-# Benchmarking & 3-Layer Regression Gate Guide
+# Benchmarking & 5-Tier Gradient SLA Gate Guide
 
 > [English](benchmarking.md) · [简体中文](benchmarking.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md)
 >
-> Last Verified: 2026-12-09 (`v1.0.0`)
+> Last Verified: 2026-12-10 (`v1.2.0`)
 >
-> **`Maint`** *(repository `pc-maintenance-rs`)* enforces a 3-layer benchmark and SLA suite anchored in [`benches/baseline.json`](../benches/baseline.json). All verification gates run via **`maint-dev.exe`** (`--features dev-ops`) against stripped production `maint.exe`.
+> **`Maint`** *(repository `pc-maintenance-rs`)* enforces a 49-metric, 3-layer benchmark and gradient SLA suite anchored in [`benches/baseline.json`](../benches/baseline.json). All verification gates run via **`maint-dev.exe`** (`--features dev-ops`) against stripped production `maint.exe`.
 
 ---
 
-## 1. The Three Benchmark Layers
+## 1. The Three Benchmark Layers & 5-Tier Gradient Model
 
 | Layer | Command | What It Verifies |
 | :--- | :--- | :--- |
-| **Layer 1 · Microbenchmarks** | `cargo bench --workspace` | Zero-framework `harness = false` suites in `maint-core`, `maint-win32`, and `maint-analytics`: redaction, log deduplication, `RollingStore<T>`, policy merge, NT memory/process SoA, PDH sampling, 4-zone selection, SoA OLS `memcache`, and SQLite WAL ingestion/queries. |
-| **Layer 2 · Stripped PE & Sandbox CLI** | `maint-dev.exe bench --sandbox-only` | Native PE32+ verification (`DebugDirectory == 0`), release byte caps (`maint.exe`, `maintd-user.exe`, `maintd-sys.exe`), cold-start protocol latency (`--help`, `capabilities`, `schema audit`, `mcp-serve`), and temp-sandbox CLI end-to-end runs. |
-| **Layer 3 · Anti-Flake & LiveHost SLA** | `maint-dev.exe bench --include-live-host-readonly` | Enforces both hard ceilings (`maxUs`/`maxMs`/`maxBytes`) and statistical median tolerances (`microRegressionPct = 50% / minDeltaUs = 150`, `cliRegressionPct = 45% / minDeltaMs = 40`) across 1 warmup + N measured iterations (`p50`), plus read-only host probes outputting strictly to `$env:TEMP`. |
+| **Layer 1 · Microbenchmarks (31 metrics)** | `cargo bench --workspace` | Zero-framework `harness = false` suites in `maint-core`, `maint-win32`, `maint-sessions`, and `maint-analytics`: redaction, Aho-Corasick trie/masking, `RollingStore<T>`, policy merge, SIMD UTF-16 case folding, NT memory/process SoA, NTFS kernel directory walk/dedup, PDH sampling, `memcache`, and SQLite WAL ingestion/queries. |
+| **Layer 2 · Stripped PE & Sandbox CLI (11 metrics)** | `maint-dev.exe bench --sandbox-only` | Native PE32+ verification (`DebugDirectory == 0`, zero DWARF/RSDS), release byte caps (`maint.exe`, `maintd-user.exe`, `maintd-sys.exe`), cold-start protocol latency (`--help`, `capabilities`, `schema audit`, `mcp-serve`), and isolated temp-sandbox CLI runs. |
+| **Layer 3 · Gradient SLA & LiveHost (7 metrics)** | `maint-dev.exe bench --include-live-host-readonly` | Enforces monotonic gradient ceilings across 5 tiers (`OPTIMIZED`, `NOMINAL`, `DRIFT`, `WARN`, `FAIL`) with scale-aware noise floors (`microDriftPct = 20% / microRegressionPct = 35%`, `cliDriftPct = 18% / cliRegressionPct = 30%`, `binaryDriftPct = 8% / binaryRegressionPct = 12%`) and `p95` tail-jitter checks. |
+
+### 5-Tier Gradient Status Semantics
+
+| Tier | Trigger Condition | Gate Behavior |
+| :--- | :--- | :--- |
+| **`OPTIMIZED`** | `<= -15%` below baseline (beyond noise floor) | `PASS`; queued into `ratchetCandidates` for `--ratchet` tightening |
+| **`NOMINAL`** | Within `baseline .. driftCeiling` | `PASS` |
+| **`DRIFT`** | Between `driftCeiling .. warnCeiling` | Advisory `PASS` (`FAIL` when `--strict-drift` is set) |
+| **`WARN`** | Between `warnCeiling .. maxSla` | `WARN` (`FAIL` when `--strict-baseline` is set) |
+| **`FAIL`** | Exceeds `maxSla` (`maxBytes` / `maxUs` / `maxMs`) | `FAIL` (blocks CI and release promotion) |
 
 ---
 
-## 2. Current `v1.0.0` Baseline Summary (`benches/baseline.json`)
+## 2. Current `v1.2.0` Gradient Summary (`benches/baseline.json`)
 
-Recorded at `2026-12-09T06:02:00Z` with stripped PE32+ artifacts (`LTO = fat`, `opt-level = "z"`):
+Recorded at `2026-12-10T05:30:00Z` with stripped PE32+ artifacts (`LTO = fat`, `opt-level = "z"`, schema `2`):
 
-| Category | Metric | `v1.0.0` Baseline | Hard SLA Ceiling |
-| :--- | :--- | ---: | ---: |
-| **Binaries** | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | `9,654,272` / `4,697,088` / `2,555,904` B | `10.5` / `6.5` / `3.5` MB |
-| **Micro** | `query_power_and_idle_status` / `scan_zone_select_interleaved` | `0.63` / `1.82` us | `250` / `25` us |
-| **Micro** | `redact_text_mixed_4_lines` / `query_os_memory_quick` | `3.51` / `24.18` us | `80` / `500` us |
-| **Micro** | `usage_ledger_idempotent_reingest_1k` / `mded05_edge_cache_lookup` | `188.55` / `797.84` us | `10,000` / `6,000` us |
-| **Micro** | `snapshot_processes_soa` / `memcache_3072_report_build` | `2.47` / `3.59` ms | `50` / `45` ms |
-| **Micro** | `boot_snapshot_envelope_merge` / `rolling_store_3072_append_capped` | `5.07` / `8.25` ms | `25` / `35` ms |
-| **CLI / MCP** | `cli_help` / `cli_schema_audit` / `mcp_serve_init_list` | `27.05` / `28.86` / `29.26` ms | `200` / `200` / `300` ms |
-| **Sandbox** | `sandbox_memcache_3072_report` / `sandbox_plan_clean` / `sandbox_audit_quick` | `35.68` / `382.37` / `924.14` ms | `750` / `2,000` / `2,500` ms |
-| **LiveHost** | `live_audit_context` / `network` / `security` / `governor_dry` | `41.01` / `175.09` / `427.12` / `873.89` ms | `700` / `600` / `1,200` / `2,600` ms |
-| **LiveHost** | `live_audit_quick_interleaved` / `live_autogc_interleaved_dry` | `1,216.31` / `1,654.92` ms | `2,500` / `6,000` ms |
+| Category | Representative Metrics | `v1.2.0` Baseline | Gradient `WarnSLA` | Hard `MaxSLA` |
+| :--- | :--- | ---: | ---: | ---: |
+| **Binaries** | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | `10.32` / `5.39` / `3.17` MB | `10.45` / `5.75` / `3.35` MB | `10.5` / `6.0` / `3.5` MB |
+| **Layer 1** | `query_power_and_idle_status` / `scan_zone_select_interleaved` | `0.62` / `2.10` us | `3.0` / `4.5` us | `25` / `15` us |
+| **Layer 1** | `redact_text_mixed_4_lines` / `usn_dirty_zone_mask_ac_100` | `5.03` / `10.04` us | `8.5` / `16.0` us | `30` / `60` us |
+| **Layer 1** | `prefix_trie_1k_probes` / `mded05_edge_cache_lookup` | `204.45` / `440.26` us | `300.0` / `650.0` us | `1,000` / `2,000` us |
+| **Layer 1** | `snapshot_processes_soa` / `memcache_3072_report_build` | `5.12` / `3.25` ms | `10.0` / `5.0` ms | `25` / `15` ms |
+| **Layer 1** | `rolling_store_3072_append_capped` / `dedup_120_files_blake3` | `8.41` / `10.88` ms | `12.5` / `18.0` ms | `25` / `45` ms |
+| **CLI / MCP** | `cli_help` / `cli_schema_audit` / `mcp_serve_init_list` | `26.59` / `25.31` / `28.67` ms | `45.0` / `45.0` / `50.0` ms | `150` / `150` / `200` ms |
+| **Sandbox** | `sandbox_memcache_3072_report` / `sandbox_plan_clean` / `sandbox_audit_quick` | `31.52` / `270.94` / `855.31` ms | `60.0` / `420.0` / `1,200` ms | `250` / `1,200` / `2,000` ms |
+| **LiveHost** | `live_audit_context` / `security` / `governor_dry` | `65.53` / `194.56` / `801.96` ms | `120.0` / `320.0` / `1,200` ms | `400` / `800` / `2,200` ms |
 
 ---
 
-## 3. Running & Updating Benchmarks Locally
+## 3. Running, Ratcheting & Anti-Relaxation Verification
 
 ```powershell
-# 1. Run pure-Rust microbenchmarks (human table or JSONL)
-cargo bench --workspace
-cargo bench --workspace -- --json
+# 1. Verify baseline.json gradient invariants and ensure zero SLA ceiling relaxation vs origin/main
+.\target\release-dev\maint-dev.exe bench --check-baseline --base origin/main
 
-# 2. Build isolated stripped production binaries + maint-dev (never merge feature graphs)
-cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
-cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
-cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
+# 2. CI-safe 3-layer micro + binary + sandbox gate against stripped maint.exe
+.\target\release-dev\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
 
-# 3. CI-safe sandbox benchmark gate against stripped maint.exe
-.\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
+# 3. Full local suite including read-only LiveHost probes
+.\target\release-dev\maint-dev.exe --home <MAINT_HOME> bench --include-live-host-readonly --exe-path .\target\release\maint.exe
 
-# 4. Full local suite including read-only LiveHost probes
-.\target\release\maint-dev.exe --home <MAINT_HOME> bench --include-live-host-readonly --exe-path .\target\release\maint.exe
-
-# 5. Refresh recorded medians on quiet hosts (never raise maxUs/maxMs/maxBytes to mask regressions)
-.\target\release\maint-dev.exe --home <MAINT_HOME> bench --record --include-live-host-readonly --exe-path .\target\release\maint.exe --iterations 5
+# 4. Automatically ratchet improved baselines downward (>=10% speedup; never relaxes maxUs/maxMs/maxBytes)
+.\target\release-dev\maint-dev.exe --home <MAINT_HOME> bench --ratchet --include-live-host-readonly --exe-path .\target\release\maint.exe --iterations 5
 ```
 
 > [!NOTE]
-> CI runners (`windows-latest`) always execute `--sandbox-only` because host-specific Dev Drives and resident daemons are absent. Run `--include-live-host-readonly` locally on quiet systems before cutting releases.
+> `maint-dev bench --check-baseline --base origin/main` runs automatically in `ci.yml`, `bench.yml`, `release.yml`, and `maint-dev git preflight` to prevent any commit from deleting metrics or raising hard SLA ceilings.

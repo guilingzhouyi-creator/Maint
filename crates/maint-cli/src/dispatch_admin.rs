@@ -2,7 +2,9 @@
 use crate::cli_args::{ChangelogCmd, CompatCmd, GitCmd};
 use crate::cli_args::{Cmd, ConfigCmd, DohCmd, ManualCmd, ReleasesCmd, TasksCmd};
 #[cfg(feature = "dev-ops")]
-use crate::ops_bench::{format_bench_table, run_bench_gate, BenchGateOpts};
+use crate::ops_bench::{
+    format_bench_table, run_bench_gate, run_check_baseline_gate, BenchGateOpts,
+};
 #[cfg(feature = "dev-ops")]
 use crate::ops_changelog::{
     run_changelog_lint, run_changelog_lint_commit, run_changelog_notes, run_changelog_preview,
@@ -729,18 +731,46 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
         #[cfg(feature = "dev-ops")]
         Cmd::Bench {
             record,
+            ratchet,
+            check_baseline,
+            base,
             exe_path,
             baseline,
             sandbox_only,
             include_live_host_readonly,
             skip_micro,
             strict_baseline,
+            strict_drift,
             iterations,
             out_json,
             out_md,
         } => {
+            if check_baseline {
+                let rep = run_check_baseline_gate(
+                    exe_path.as_deref(),
+                    baseline.as_deref(),
+                    base.as_deref(),
+                )?;
+                if g_fmt.is_some() || g_agent {
+                    print_value(&rep, out_fmt)?;
+                } else {
+                    println!(
+                        "BASELINE_CHECK_{} metrics={} tightened={} added={} violations={}",
+                        if rep.ok { "PASS" } else { "FAIL" },
+                        rep.total_metrics,
+                        rep.tightened_count,
+                        rep.added_count,
+                        rep.violations.len()
+                    );
+                    for v in &rep.violations {
+                        println!("  - {v}");
+                    }
+                }
+                return Ok(if rep.ok { 0 } else { 1 });
+            }
             let rep = run_bench_gate(&BenchGateOpts {
                 record,
+                ratchet,
                 exe_path,
                 live_home: main_dir.to_owned(),
                 baseline_path: baseline,
@@ -748,6 +778,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 include_live_host_readonly,
                 skip_micro,
                 strict_baseline,
+                strict_drift,
                 iterations,
                 out_json,
                 out_md,
