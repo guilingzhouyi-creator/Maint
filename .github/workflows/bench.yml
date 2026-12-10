@@ -45,6 +45,7 @@ jobs:
         run: |
           cargo bench -p maint-core
           cargo bench -p maint-win32
+          cargo bench -p maint-sessions
           cargo bench -p maint-analytics
 
       - name: Run sandboxed binary & CLI SLA gate

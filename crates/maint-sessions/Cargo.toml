@@ -33,3 +33,7 @@ zstd = { workspace = true, optional = true }
 [dev-dependencies]
 maint-core = { workspace = true, features = ["testing", "dev-ops"] }
 tempfile.workspace = true
+
+[[bench]]
+name = "sessions_hotpaths"
+harness = false

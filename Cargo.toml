@@ -107,6 +107,11 @@ overflow-checks = false
 strip = "symbols"
 panic = "abort"
 
+[profile.release.package.blake3]
+opt-level = 3
+[profile.release.package.zlib-rs]
+opt-level = 3
+
 [profile.release-dev]
 inherits = "release"
 lto = "thin"

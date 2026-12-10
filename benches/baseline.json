@@ -66,9 +66,21 @@
       "baselineUs": 1.82,
       "maxUs": 25.0
     },
+    "sessions_compact_dialogue_32turns": {
+      "baselineUs": 102.55,
+      "maxUs": 1500.0
+    },
+    "sessions_distilled_gz_roundtrip": {
+      "baselineUs": 1343.5,
+      "maxUs": 15000.0
+    },
     "sessions_extract_artifacts": {
       "baselineUs": 13.04,
       "maxUs": 250.0
+    },
+    "sessions_normalize_repo_root": {
+      "baselineUs": 1.07,
+      "maxUs": 25.0
     },
     "snapshot_processes_soa": {
       "baselineUs": 2466.85,
