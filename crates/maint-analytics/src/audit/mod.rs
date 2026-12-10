@@ -15,7 +15,9 @@ pub use net_sec::{
     ManagedTaskHealthItem, TaskCatalogHealthSummary, WslAuditSnapshot, SCHED_NON_FAILURE_CODES,
 };
 pub use rules::{ConstraintRegistry, ConstraintSpec, CONSTRAINT_SPECS};
-pub use runner::{run_audit, AuditConstraintRow, AuditOpts, AuditRunResult, AuditScope};
+pub use runner::{
+    run_audit, run_audit_with_sink, AuditConstraintRow, AuditOpts, AuditRunResult, AuditScope,
+};
 
 #[cfg(test)]
 mod tests {

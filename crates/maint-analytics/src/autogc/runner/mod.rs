@@ -11,6 +11,7 @@ use maint_core::config::{AutoGcCfg, Policy};
 use maint_core::error::{MaintError, Result};
 use maint_core::logging::new_op_id;
 use maint_core::sync::{named_mutex_key, read_json_no_bom, write_atomic_utf8};
+use maint_core::{emit_typed_frame, StreamFrameKind, StreamSink};
 use maint_win32::filesystem_ntfs::VolumeSpaceInfo;
 use maint_win32::sync::NamedMutex;
 use serde::{Deserialize, Serialize};
@@ -233,6 +234,14 @@ pub(super) fn dev_vol_free_from_list(vols: &[VolumeSpaceInfo], drv: &str) -> Opt
 
 /// Complete Rust equivalent of `actions\Invoke-AutoGc.ps1` (Schema 2.2 + sidecar + ledger).
 pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
+    run_auto_gc_with_sink(opts, None)
+}
+
+/// Execute AutoGC while emitting live `maint.stream.v1` frames into `sink`.
+pub fn run_auto_gc_with_sink(
+    opts: &AutoGcOpts<'_>,
+    mut sink: Option<&mut dyn StreamSink>,
+) -> Result<AutoGcReport> {
     let sw = Instant::now();
     let policy = maint_core::pool::global_policy_pool()
         .snapshot_for(opts.main_dir)?
@@ -259,11 +268,37 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
 
     let op_id = new_op_id("autogc");
     let mode_str = resolve_effective_mode_str(opts, &policy);
+    if let Some(s) = sink.as_deref_mut() {
+        let _ = s.emit_frame_value(
+            StreamFrameKind::Meta,
+            &json!({
+                "command": "autogc",
+                "mode": &mode_str,
+                "dryRun": opts.dry_run,
+                "opId": &op_id,
+            }),
+        );
+    }
 
     let _hw_threads =
         match check_boot_quiet_or_hw_guard(opts, &policy, &eff_autogc, &out_dir, &op_id, sw) {
             HwGuardOutcome::Proceed(threads) => threads,
-            HwGuardOutcome::Deferred(deferred_report) => return Ok(*deferred_report),
+            HwGuardOutcome::Deferred(deferred_report) => {
+                if let Some(s) = sink.as_deref_mut() {
+                    let _ = s.emit_frame_value(
+                        StreamFrameKind::Summary,
+                        &json!({
+                            "ok": true,
+                            "deferred": true,
+                            "mode": deferred_report.mode,
+                            "watermark": deferred_report.watermark,
+                            "summary": deferred_report.summary,
+                            "executedCount": deferred_report.executed.len(),
+                        }),
+                    );
+                }
+                return Ok(*deferred_report);
+            }
         };
 
     let lock_sw = Instant::now();
@@ -324,6 +359,21 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
     );
 
     let mut collected = collect_all_candidates(&ctx, opts, &policy, &eff_autogc, &out_dir);
+    if let Some(s) = sink.as_deref_mut() {
+        let _ = s.emit_frame_value(
+            StreamFrameKind::Progress,
+            &json!({
+                "phase": "candidates_collected",
+                "candidatesCount": collected.candidates.len(),
+            }),
+        );
+        if s.should_cancel() {
+            return Err(MaintError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "autogc cancelled after candidate collection",
+            )));
+        }
+    }
     let z_dur_ms = zone_sw.elapsed().as_millis() as u64;
     let now_zone_iso = maint_core::now_iso_utc();
     let exec_ctx = AutoGcExecCtx {
@@ -367,7 +417,7 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
         &mut acc,
     );
 
-    finalize_and_emit_report(AutoGcReportInput {
+    let rep = finalize_and_emit_report(AutoGcReportInput {
         ctx: &ctx,
         opts,
         policy: &policy,
@@ -383,5 +433,24 @@ pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
         sidecar: &collected.sidecar,
         candidates: collected.candidates,
         acc,
-    })
+    })?;
+    if let Some(s) = sink {
+        for item in &rep.executed {
+            if s.should_cancel() {
+                break;
+            }
+            let _ = emit_typed_frame(s, StreamFrameKind::Item, item);
+        }
+        let _ = s.emit_frame_value(
+            StreamFrameKind::Summary,
+            &json!({
+                "ok": true,
+                "mode": rep.mode,
+                "watermark": rep.watermark,
+                "summary": rep.summary,
+                "executedCount": rep.executed.len(),
+            }),
+        );
+    }
+    Ok(rep)
 }

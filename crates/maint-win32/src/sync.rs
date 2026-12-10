@@ -12,11 +12,12 @@ use windows_sys::Win32::Security::Authorization::{
 use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 use windows_sys::Win32::Storage::FileSystem::{
     FindCloseChangeNotification, FindFirstChangeNotificationW, FindNextChangeNotification,
-    WriteFile, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, PIPE_ACCESS_OUTBOUND,
+    ReadFile, WriteFile, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
+    PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_NOWAIT, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe, PIPE_NOWAIT,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, ReleaseMutex, SetEvent,
@@ -405,23 +406,25 @@ impl LockPort for Win32LockPort {
     }
 }
 
-/// Non-blocking outbound Windows Named Pipe host scoped to current user owner/Interactive clients (`PIPE_REJECT_REMOTE_CLIENTS`).
+/// Non-blocking duplex Windows Named Pipe host scoped to current user owner/Interactive clients (`PIPE_REJECT_REMOTE_CLIENTS`).
 pub struct TelemetryPipeListener {
     pipe_name: String,
     instance: HANDLE,
     connected: bool,
+    read_buf: String,
 }
 
 // SAFETY: `TelemetryPipeListener` exclusively owns `instance` Windows pipe HANDLE; methods take `&mut self` except read-only flag.
 unsafe impl Send for TelemetryPipeListener {}
 
 impl TelemetryPipeListener {
-    /// Bind a new outbound `PIPE_TYPE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS` named pipe instance.
+    /// Bind a new duplex `PIPE_TYPE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS` named pipe instance.
     pub fn bind(pipe_name: &str) -> Result<Self> {
         let mut h_out = Self {
             pipe_name: pipe_name.to_owned(),
             instance: INVALID_HANDLE_VALUE,
             connected: false,
+            read_buf: String::new(),
         };
         h_out.create_instance()?;
         Ok(h_out)
@@ -436,6 +439,7 @@ impl TelemetryPipeListener {
             self.instance = INVALID_HANDLE_VALUE;
         }
         self.connected = false;
+        self.read_buf.clear();
         // DACL: Grant Full Control only to Creator/Owner and System (`O:CO` / `D:(A;;GA;;;SY)(A;;GA;;;CO)` or interactive fallback via current token).
         let sddl_w = to_wide_null("D:(A;;GA;;;SY)(A;;GA;;;OW)(A;;GR;;;AU)");
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
@@ -458,11 +462,11 @@ impl TelemetryPipeListener {
         let h = unsafe {
             CreateNamedPipeW(
                 wide.as_ptr(),
-                PIPE_ACCESS_OUTBOUND,
+                PIPE_ACCESS_DUPLEX,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 64 * 1024,
-                0,
+                16 * 1024,
                 50,
                 if sd_ok {
                     &raw mut sa
@@ -557,8 +561,75 @@ impl TelemetryPipeListener {
                 let _ = DisconnectNamedPipe(self.instance);
             }
             self.connected = false;
+            self.read_buf.clear();
         }
         false
+    }
+
+    /// Non-blockingly drain any newline-delimited inbound control commands from a duplex pipe client.
+    pub fn poll_inbound_lines(&mut self) -> Vec<String> {
+        let mut lines = Vec::new();
+        if !self.poll_connected() {
+            return lines;
+        }
+        let mut chunk = [0u8; 4096];
+        for _ in 0..4 {
+            let mut avail = 0u32;
+            // SAFETY: `self.instance` is an active pipe HANDLE; `avail` receives pending byte count non-blockingly.
+            let peek_ok = unsafe {
+                PeekNamedPipe(
+                    self.instance,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut avail,
+                    std::ptr::null_mut(),
+                )
+            };
+            if peek_ok == 0 {
+                // SAFETY: inspect immediate Win32 status on broken/closed pipe.
+                let err = unsafe { GetLastError() };
+                if matches!(err, ERROR_BROKEN_PIPE | ERROR_NO_DATA) {
+                    // SAFETY: disconnect cleanly and re-arm for next client.
+                    unsafe {
+                        let _ = DisconnectNamedPipe(self.instance);
+                    }
+                    self.connected = false;
+                    self.read_buf.clear();
+                }
+                break;
+            }
+            if avail == 0 {
+                break;
+            }
+            let want = (avail as usize).min(chunk.len()) as u32;
+            let mut n_read = 0u32;
+            // SAFETY: `self.instance` is valid; `chunk` buffer has capacity `>= want`.
+            let read_ok = unsafe {
+                ReadFile(
+                    self.instance,
+                    chunk.as_mut_ptr(),
+                    want,
+                    &mut n_read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if read_ok == 0 || n_read == 0 {
+                break;
+            }
+            if self.read_buf.len() < 32 * 1024 {
+                self.read_buf
+                    .push_str(&String::from_utf8_lossy(&chunk[..n_read as usize]));
+            }
+        }
+        while let Some(nl) = self.read_buf.find('\n') {
+            let line = self.read_buf[..nl].trim().to_owned();
+            self.read_buf.drain(..=nl);
+            if !line.is_empty() {
+                lines.push(line);
+            }
+        }
+        lines
     }
 }
 
@@ -626,5 +697,20 @@ mod tests {
         let mut buf = [0u8; 32];
         let n = client.read(&mut buf).unwrap_or(0);
         assert!(String::from_utf8_lossy(&buf[..n]).contains(r#""seq":1"#));
+
+        let duplex_name = format!(r"\\.\pipe\MaintTelemetryDuplexTest_{}", std::process::id());
+        if let Ok(mut dsrv) = TelemetryPipeListener::bind(&duplex_name) {
+            if let Ok(mut dclient) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&duplex_name)
+            {
+                use std::io::Write;
+                assert!(dsrv.poll_connected());
+                assert!(dclient.write_all(b"{\"op\":\"ping\"}\n").is_ok());
+                let cmds = dsrv.poll_inbound_lines();
+                assert_eq!(cmds, vec![r#"{"op":"ping"}"#.to_owned()]);
+            }
+        }
     }
 }

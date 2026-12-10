@@ -3,8 +3,8 @@ use crate::cli_args::{Cli, CliNetworkInitMode, Cmd, DaemonCmd, ReportCmd};
 use crate::dispatch_admin::{dispatch_admin_cmd, AdminDispatchCtx};
 use crate::mcp_server::{run_mcp_serve, McpExposureProfile};
 use crate::protocol::{effective_output_format, print_value, CliOutputFormat};
-use maint_analytics::audit::{run_audit, AuditOpts};
-use maint_analytics::autogc::{run_auto_gc, AutoGcOpts};
+use maint_analytics::audit::{run_audit_with_sink, AuditOpts};
+use maint_analytics::autogc::{run_auto_gc_with_sink, AutoGcOpts};
 use maint_analytics::clean::{run_clean, CleanOpts};
 use maint_analytics::context_telemetry::invoke_context_audit;
 use maint_analytics::discovery::probe_capabilities;
@@ -257,7 +257,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             include_context,
             all_zones,
         } => {
-            let res = run_audit(&AuditOpts {
+            let audit_opts = AuditOpts {
                 main_dir,
                 out_dir_override: cli.out_dir.as_deref(),
                 scope: scope.into(),
@@ -266,23 +266,20 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 agent_summary: g_agent,
                 include_context,
                 all_zones,
-            })?;
-            if g_stream {
-                let items: Vec<Value> = res
-                    .report
-                    .get("constraints")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                crate::protocol::stream_ndjson_batch(
-                    "audit",
-                    &json!({ "command": "audit", "reportPath": res.report_md_path.display().to_string() }),
-                    &items,
-                    &serde_json::from_str::<Value>(&res.agent_summary_json).unwrap_or_else(
-                        |_| json!({ "ok": res.exit_code == 0, "exitCode": res.exit_code }),
-                    ),
-                )?;
-            } else if g_fmt == Some(CliOutputFormat::Md) {
+            };
+            let res = if g_stream {
+                let stdout = std::io::stdout();
+                let mut sink = maint_core::NdjsonWriterSink::new(
+                    stdout.lock(),
+                    maint_core::new_op_id("audit"),
+                );
+                let res = run_audit_with_sink(&audit_opts, Some(&mut sink))?;
+                let _ = sink.flush();
+                return Ok(res.exit_code);
+            } else {
+                run_audit_with_sink(&audit_opts, None)?
+            };
+            if g_fmt == Some(CliOutputFormat::Md) {
                 println!("{}", fs::read_to_string(&res.report_md_path)?);
             } else if g_fmt == Some(CliOutputFormat::Json) {
                 if g_agent {
@@ -383,33 +380,30 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             ag_opts.red_gb_override = red_gb;
             ag_opts.yellow_pct_override = yellow_pct;
             ag_opts.red_pct_override = red_pct;
-            let rep = run_auto_gc(&ag_opts)?;
-            if !g_quiet {
-                if g_stream {
-                    crate::protocol::stream_ndjson_batch(
-                        "autogc",
-                        &json!({ "command": "autogc", "mode": rep.mode, "watermark": rep.watermark }),
-                        &rep.executed,
-                        &json!({
-                            "ok": true,
+            if g_stream && !g_quiet {
+                let stdout = std::io::stdout();
+                let mut sink = maint_core::NdjsonWriterSink::new(
+                    stdout.lock(),
+                    maint_core::new_op_id("autogc"),
+                );
+                let _rep = run_auto_gc_with_sink(&ag_opts, Some(&mut sink))?;
+                let _ = sink.flush();
+            } else {
+                let rep = run_auto_gc_with_sink(&ag_opts, None)?;
+                if !g_quiet {
+                    if g_agent {
+                        let compact = json!({
                             "mode": rep.mode,
                             "watermark": rep.watermark,
+                            "drives": rep.drives,
                             "summary": rep.summary,
                             "executedCount": rep.executed.len(),
-                        }),
-                    )?;
-                } else if g_agent {
-                    let compact = json!({
-                        "mode": rep.mode,
-                        "watermark": rep.watermark,
-                        "drives": rep.drives,
-                        "summary": rep.summary,
-                        "executedCount": rep.executed.len(),
-                        "executed": rep.executed,
-                    });
-                    print_value(&compact, Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)))?;
-                } else {
-                    print_value(&rep, g_fmt)?;
+                            "executed": rep.executed,
+                        });
+                        print_value(&compact, Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)))?;
+                    } else {
+                        print_value(&rep, g_fmt)?;
+                    }
                 }
             }
             Ok(0)
@@ -786,6 +780,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 home_res: &home_res,
                 g_fmt,
                 g_agent,
+                g_stream,
                 g_dry,
                 g_approve,
                 g_quiet,

@@ -25,6 +25,47 @@ pub use http_router::{
 
 const MAX_HTTP_CONNS: usize = 32;
 
+fn handle_pipe_inbound_command(
+    raw_line: &str,
+    filter_types: &mut Vec<String>,
+    latest_seq: u64,
+) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw_line).ok()?;
+    let op = val.get("op").and_then(serde_json::Value::as_str)?;
+    match op {
+        "ping" => Some(
+            serde_json::json!({
+                "schema": "maint.pipe.ctrl.v1",
+                "op": "pong",
+                "latestSeq": latest_seq,
+                "ts": now_iso_utc(),
+            })
+            .to_string(),
+        ),
+        "subscribe" => {
+            filter_types.clear();
+            if let Some(arr) = val.get("types").and_then(serde_json::Value::as_array) {
+                for t in arr.iter().take(32) {
+                    if let Some(s) = t.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                        filter_types.push(s.to_owned());
+                    }
+                }
+            }
+            Some(
+                serde_json::json!({
+                    "schema": "maint.pipe.ctrl.v1",
+                    "op": "subscribed",
+                    "types": &*filter_types,
+                    "latestSeq": latest_seq,
+                    "ts": now_iso_utc(),
+                })
+                .to_string(),
+            )
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn try_acquire_slot(counter: &AtomicUsize, limit: usize) -> bool {
     let mut cur = counter.load(Ordering::Acquire);
     while cur < limit {
@@ -449,7 +490,21 @@ fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
 
     let mut pipe_last_seq = read_latest_push_seq(&shared.out_dir);
     let mut last_stream_sig = read_stream_file_sig(&shared.out_dir);
+    let mut pipe_filter_types: Vec<String> = Vec::new();
     while !stop.load(Ordering::Acquire) {
+        if let Some(ref mut ps) = pipe_srv {
+            for cmd_line in ps.poll_inbound_lines() {
+                let latest = shared.latest_seq.load(Ordering::Relaxed);
+                if let Some(reply) =
+                    handle_pipe_inbound_command(&cmd_line, &mut pipe_filter_types, latest)
+                {
+                    let _ = ps.try_push_line(&reply);
+                }
+            }
+            if !ps.is_client_connected() && !pipe_filter_types.is_empty() {
+                pipe_filter_types.clear();
+            }
+        }
         let cur_sig = read_stream_file_sig(&shared.out_dir);
         if cur_sig != last_stream_sig {
             last_stream_sig = cur_sig;
@@ -460,8 +515,12 @@ fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
                 if cur_seq > pipe_last_seq {
                     let missed = read_push_stream_since(&shared.out_dir, pipe_last_seq, 64);
                     for ev in missed {
-                        if let Ok(line) = serde_json::to_string(&ev) {
-                            let _ = ps.try_push_line(&line);
+                        if pipe_filter_types.is_empty()
+                            || pipe_filter_types.iter().any(|t| t == &ev.event_type)
+                        {
+                            if let Ok(line) = serde_json::to_string(&ev) {
+                                let _ = ps.try_push_line(&line);
+                            }
                         }
                         pipe_last_seq = pipe_last_seq.max(ev.maintseq);
                     }
@@ -891,5 +950,23 @@ mod tests {
             assert!(acc.contains("dev.maint.telemetry.audit.completed.v1"));
             assert!(!acc.contains("dev.maint.telemetry.digest.ready.v1"));
         }
+    }
+
+    #[test]
+    fn pipe_inbound_command_updates_filter_and_answers_ping() {
+        let mut filter = Vec::new();
+        let pong =
+            handle_pipe_inbound_command(r#"{"op":"ping"}"#, &mut filter, 42).unwrap_or_default();
+        assert!(pong.contains(r#""op":"pong""#));
+        assert!(pong.contains(r#""latestSeq":42"#));
+
+        let sub = handle_pipe_inbound_command(
+            r#"{"op":"subscribe","types":["dev.maint.telemetry.audit.completed.v1"]}"#,
+            &mut filter,
+            42,
+        )
+        .unwrap_or_default();
+        assert_eq!(filter, vec!["dev.maint.telemetry.audit.completed.v1"]);
+        assert!(sub.contains(r#""op":"subscribed""#));
     }
 }

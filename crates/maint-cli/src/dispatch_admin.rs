@@ -61,6 +61,7 @@ pub(crate) struct AdminDispatchCtx<'a> {
     pub home_res: &'a MaintHomeResolution,
     pub g_fmt: Option<CliOutputFormat>,
     pub g_agent: bool,
+    pub g_stream: bool,
     pub g_dry: bool,
     pub g_approve: bool,
     pub g_quiet: bool,
@@ -92,6 +93,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
         home_res,
         g_fmt,
         g_agent,
+        g_stream,
         g_dry,
         g_approve,
         g_quiet,
@@ -1034,25 +1036,37 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 "worksteal" | "walk" => maint_win32::VolumeScanBackend::WorkstealDirWalk,
                 _ => maint_win32::VolumeScanBackend::Auto,
             };
-            let rep = maint_analytics::dedup::run_dedup(
-                &pol,
-                &maint_analytics::dedup::DedupOpts {
-                    root: scan_root,
-                    min_kb,
-                    refs_clone: exec_mode == maint_analytics::dedup::DedupExecutionMode::RefsClone,
-                    execution_mode: if eff_dry {
-                        maint_analytics::dedup::DedupExecutionMode::DryRun
-                    } else {
-                        exec_mode
-                    },
-                    dry_run: eff_dry,
-                    ignore_hw_guard,
-                    cache_dir: Some(out_dir.join("state")),
-                    scan_backend: backend,
-                    max_groups_reported: 50,
+            let dedup_opts = maint_analytics::dedup::DedupOpts {
+                root: scan_root,
+                min_kb,
+                refs_clone: exec_mode == maint_analytics::dedup::DedupExecutionMode::RefsClone,
+                execution_mode: if eff_dry {
+                    maint_analytics::dedup::DedupExecutionMode::DryRun
+                } else {
+                    exec_mode
                 },
-            )?;
-            print_value(&rep, out_fmt)?;
+                dry_run: eff_dry,
+                ignore_hw_guard,
+                cache_dir: Some(out_dir.join("state")),
+                scan_backend: backend,
+                max_groups_reported: 50,
+            };
+            if g_stream && !g_quiet {
+                let stdout = std::io::stdout();
+                let mut sink = maint_core::NdjsonWriterSink::new(
+                    stdout.lock(),
+                    maint_core::new_op_id("dedup"),
+                );
+                let _rep = maint_analytics::dedup::run_dedup_with_sink(
+                    &pol,
+                    &dedup_opts,
+                    Some(&mut sink),
+                )?;
+                let _ = sink.flush();
+            } else {
+                let rep = maint_analytics::dedup::run_dedup_with_sink(&pol, &dedup_opts, None)?;
+                print_value(&rep, out_fmt)?;
+            }
             Ok(0)
         }
         #[cfg(feature = "dev-ops")]

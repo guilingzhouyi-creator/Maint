@@ -17,9 +17,10 @@ use crate::memcache::build_maint_mem_cache_report;
 use crate::shared::val_f64;
 use crate::shared::{probe_inference_health, resolve_inference_base_url};
 use chrono::Utc;
-use maint_core::error::Result;
+use maint_core::error::{MaintError, Result};
 use maint_core::logging::new_op_id;
 use maint_core::math::round_n;
+use maint_core::{emit_typed_frame, StreamFrameKind, StreamSink};
 use maint_win32::filesystem_ntfs::query_fixed_volumes;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -87,6 +88,24 @@ pub struct AuditRunResult {
 
 /// Complete Rust equivalent of `Invoke-Audit.ps1` across `Quick|Full|Security|Network|Context`.
 pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
+    run_audit_with_sink(opts, None)
+}
+
+fn check_audit_cancelled(sink: &Option<&mut dyn StreamSink>, stage: &str) -> Result<()> {
+    if sink.as_ref().is_some_and(|s| s.should_cancel()) {
+        return Err(MaintError::Io(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            format!("audit cancelled at `{stage}`"),
+        )));
+    }
+    Ok(())
+}
+
+/// Execute `Invoke-Audit` while streaming incremental `maint.stream.v1` frames into `sink`.
+pub fn run_audit_with_sink(
+    opts: &AuditOpts<'_>,
+    mut sink: Option<&mut dyn StreamSink>,
+) -> Result<AuditRunResult> {
     let sw = Instant::now();
     let policy_arc = maint_core::pool::global_policy_pool()
         .snapshot_for(opts.main_dir)?
@@ -153,6 +172,17 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
     fs::create_dir_all(&rep_dir)?;
 
     let op_id = new_op_id("audit");
+    if let Some(s) = sink.as_deref_mut() {
+        let _ = s.emit_frame_value(
+            StreamFrameKind::Meta,
+            &serde_json::json!({
+                "command": "audit",
+                "scope": format!("{:?}", opts.scope),
+                "opId": &op_id,
+            }),
+        );
+    }
+    check_audit_cancelled(&sink, "init")?;
     let now_utc = Utc::now();
     let now_iso = now_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
     let localapp = std::env::var("LOCALAPPDATA").unwrap_or_default();
@@ -278,6 +308,17 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         procs: &hw.procs_soa,
         is_focused_domain,
     });
+    if let Some(s) = sink.as_deref_mut() {
+        let _ = s.emit_frame_value(
+            StreamFrameKind::Progress,
+            &serde_json::json!({
+                "phase": "findings_ready",
+                "findingsCount": findings_sum.findings.len(),
+                "processes": hw.procs_soa.len(),
+            }),
+        );
+    }
+    check_audit_cancelled(&sink, "findings")?;
     let cleanable_gb = val_f64(&findings_sum.totals, "cleanableGb").unwrap_or(0.0);
     let cleanable_bytes = findings_sum
         .totals
@@ -379,6 +420,17 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
             ctx_val: ctx_val.as_ref(),
             log_an: &log_an,
         });
+    if let Some(s) = sink.as_deref_mut() {
+        for c in &constraints {
+            if s.should_cancel() {
+                return Err(MaintError::Io(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "audit cancelled while streaming constraints",
+                )));
+            }
+            let _ = emit_typed_frame(s, StreamFrameKind::Item, c);
+        }
+    }
 
     let central_jsonl_kb = round_n(
         outp.maint_events_jsonl()
@@ -432,7 +484,7 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
     let m6_val = build_m6_value(&hw, &pt, hw.procs_soa.len());
     let _ = (opts.quiet, opts.agent_summary);
 
-    super::report::finalize_and_write_audit_report(super::report::AuditReportInput {
+    let res = super::report::finalize_and_write_audit_report(super::report::AuditReportInput {
         opts,
         policy: &policy,
         sys_drv: &sys_drv,
@@ -499,5 +551,17 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
         gc_built: gc_built.as_ref(),
         mc_built: mc_built.as_ref(),
         constraints: &constraints,
-    })
+    })?;
+    if let Some(s) = sink {
+        let sum_val = serde_json::from_str::<Value>(&res.agent_summary_json).unwrap_or_else(|_| {
+            serde_json::json!({
+                "ok": res.exit_code == 0,
+                "exitCode": res.exit_code,
+                "verdict": res.verdict,
+                "reportMdPath": res.report_md_path.display().to_string(),
+            })
+        });
+        let _ = s.emit_frame_value(StreamFrameKind::Summary, &sum_val);
+    }
+    Ok(res)
 }

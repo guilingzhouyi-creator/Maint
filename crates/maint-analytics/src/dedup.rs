@@ -1,8 +1,8 @@
 use maint_core::config::Policy;
-use maint_core::error::Result;
+use maint_core::error::{MaintError, Result};
 use maint_core::{
-    group_sorted_collisions, partition_duplicates_by, FastHashMap, FastHashSet, GuardedTarget,
-    PathNodeId, PathTrieArena, SymId,
+    emit_typed_frame, group_sorted_collisions, partition_duplicates_by, FastHashMap, FastHashSet,
+    GuardedTarget, PathNodeId, PathTrieArena, StreamFrameKind, StreamSink, SymId,
 };
 use maint_win32::filesystem_ntfs::{
     files_share_same_extents, is_file_locked, is_refs_volume_path, is_rotational_disk,
@@ -496,6 +496,32 @@ fn is_excluded_dedup_dir(name: &str) -> bool {
 /// backed by work-stealing `FileIdBothDirectoryInfo` traversal, `PathTrieArena` prefix compression,
 /// sorted fixed-stride `MDED05` binary search index, optional HDD LBA ordering, and typestate ReFS/NTFS linking.
 pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
+    run_dedup_with_sink(policy, opts, None)
+}
+
+/// Execute 3-stage deduplication while streaming live `DedupGroup` items and progress to `sink`.
+pub fn run_dedup_with_sink(
+    policy: &Policy,
+    opts: &DedupOpts,
+    mut sink: Option<&mut dyn StreamSink>,
+) -> Result<DedupReport> {
+    if let Some(s) = sink.as_deref_mut() {
+        let _ = s.emit_frame_value(
+            StreamFrameKind::Meta,
+            &serde_json::json!({
+                "command": "dedup",
+                "root": opts.root.display().to_string(),
+                "minKb": opts.min_kb,
+                "dryRun": opts.dry_run,
+            }),
+        );
+        if s.should_cancel() {
+            return Err(MaintError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "dedup cancelled before scan",
+            )));
+        }
+    }
     let hw = crate::compute_guard::evaluate_hardware_guard(
         &policy.hardware_guard,
         opts.ignore_hw_guard,
@@ -1000,6 +1026,12 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
     let immutable_trie = maint_core::PathPrefixTrie::compile(&immutable_root_strs);
 
     for ((file_bytes, digest_raw), mut entries) in full_groups {
+        if sink.as_ref().is_some_and(|s| s.should_cancel()) {
+            return Err(MaintError::Io(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "dedup cancelled during group resolution",
+            )));
+        }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let (canonical_p, _, canonical_wft) = entries[0].clone();
         let mut unshared_dups: Vec<(PathBuf, u64, u64)> = Vec::with_capacity(entries.len() - 1);
@@ -1116,13 +1148,17 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
             group_paths.push(dp.display().to_string());
         }
         let hex_buf = hash32_to_hex(&digest_raw);
-        groups.push(DedupGroup {
+        let grp = DedupGroup {
             digest: hex_buf,
             digest_algo: "blake3".to_owned(),
             file_bytes,
             reclaimable_bytes: grp_recl,
             paths: group_paths,
-        });
+        };
+        if let Some(s) = sink.as_deref_mut() {
+            let _ = emit_typed_frame(s, StreamFrameKind::Item, &grp);
+        }
+        groups.push(grp);
     }
 
     let duplicate_groups = groups.len();
@@ -1135,7 +1171,7 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         b.reclaimable_bytes.cmp(&a.reclaimable_bytes)
     });
 
-    Ok(DedupReport {
+    let rep = DedupReport {
         ok: true,
         root: opts.root.display().to_string(),
         digest_algo: "blake3".to_owned(),
@@ -1164,7 +1200,20 @@ pub fn run_dedup(policy: &Policy, opts: &DedupOpts) -> Result<DedupReport> {
         execution_mode: effective_mode.as_str().to_owned(),
         skipped_reasons,
         groups,
-    })
+    };
+    if let Some(s) = sink {
+        let _ = s.emit_frame_value(
+            StreamFrameKind::Summary,
+            &serde_json::json!({
+                "ok": true,
+                "scannedFiles": rep.scanned_files,
+                "duplicateGroups": rep.duplicate_groups,
+                "duplicateFiles": rep.duplicate_files,
+                "reclaimableMb": rep.reclaimable_mb,
+            }),
+        );
+    }
+    Ok(rep)
 }
 
 #[cfg(test)]
@@ -1350,5 +1399,43 @@ mod tests {
         let idx = load_edge_cache(Some(td.path()));
         assert_eq!(idx.lookup(k1), Some((200, 20, [2u8; 32])));
         assert_eq!(idx.lookup(k3), Some((300, 30, [3u8; 32])));
+    }
+
+    #[test]
+    fn dedup_with_sink_streams_items_and_honors_cancel() {
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let payload = vec![b'X'; 4096];
+        assert!(std::fs::write(td.path().join("dup_a.bin"), &payload).is_ok());
+        assert!(std::fs::write(td.path().join("dup_b.bin"), &payload).is_ok());
+        let pol = Policy {
+            protected_prefixes: Vec::new(),
+            ..Default::default()
+        };
+        let opts = DedupOpts {
+            root: td.path().to_path_buf(),
+            min_kb: 1,
+            scan_backend: VolumeScanBackend::WorkstealDirWalk,
+            ..Default::default()
+        };
+        let mut sink = maint_core::VecStreamSink::new("dedup-test");
+        assert_eq!(
+            run_dedup_with_sink(&pol, &opts, Some(&mut sink))
+                .map(|r| r.duplicate_groups)
+                .ok(),
+            Some(1)
+        );
+        assert!(sink.frames.iter().any(|f| f.frame == StreamFrameKind::Meta));
+        assert!(sink.frames.iter().any(|f| f.frame == StreamFrameKind::Item));
+        assert!(sink
+            .frames
+            .iter()
+            .any(|f| f.frame == StreamFrameKind::Summary));
+
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut cancelled_sink =
+            maint_core::VecStreamSink::new("dedup-cancel").with_cancel_flag(cancel_flag);
+        assert!(run_dedup_with_sink(&pol, &opts, Some(&mut cancelled_sink)).is_err());
     }
 }

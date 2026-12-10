@@ -12,7 +12,10 @@ pub use ecosystem::{
 };
 pub use rules::{AutoGcRuleSpec, AUTOGC_RULES};
 
-pub use runner::{run_auto_gc, AutoGcCandidate, AutoGcExecutedEntry, AutoGcOpts, AutoGcReport};
+pub use runner::{
+    run_auto_gc, run_auto_gc_with_sink, AutoGcCandidate, AutoGcExecutedEntry, AutoGcOpts,
+    AutoGcReport,
+};
 pub use scanners::{
     collect_redundant_incremental_sessions, discover_cargo_registry_src_roots,
     evaluate_dev_watermark, evaluate_watched_data_drives,

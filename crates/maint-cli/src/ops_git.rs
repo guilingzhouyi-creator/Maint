@@ -1048,8 +1048,8 @@ pub(crate) fn run_git_preflight(
         checks.push(run_step_cmd(
             &root,
             "cargo-machete",
-            "cargo",
-            &["machete", "--skip-target-dir"],
+            "cargo-machete",
+            &["--skip-target-dir"],
         )?);
     }
 
