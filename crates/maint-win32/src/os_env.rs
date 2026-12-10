@@ -683,7 +683,7 @@ mod tests {
         );
         // Explicit code page decoding works identically on en-US and zh-CN Windows runners
         assert_eq!(
-            decode_win_cli_bytes_with_codepages(b"caf\xE9", 1252, 1252),
+            decode_win_cli_bytes_with_codepages(b"caf\xE9", 1252, 1252), // typos:ignore
             "café"
         );
         if try_decode_mbcs(&[0xD5, 0xE2], 936, MB_ERR_INVALID_CHARS).is_some() {

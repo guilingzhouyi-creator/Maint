@@ -420,7 +420,7 @@ pub(super) fn parse_agy_summaries(summaries_db: &Path) -> HashMap<String, AgySum
                     }
                 }
                 let st_str = status.unwrap_or_default();
-                let is_arch = st_str.to_ascii_lowercase().contains("archiv");
+                let is_arch = st_str.to_ascii_lowercase().contains("archiv"); // typos:ignore
                 let is_pinned = raw_blob.as_deref().is_some_and(check_pb_pinned);
                 let lmt_f = match lmt_v {
                     rusqlite::types::Value::Integer(i) => {

@@ -60,7 +60,7 @@ fn read_db_metrics(con: &Connection, db_path: &Path) -> Result<(u64, u64, f64)> 
     Ok((file_bytes, wal_bytes, pct))
 }
 
-/// Inspect SQLite freelist/WAL bloat (`OnyX` discipline) and run safe checkpoint + `VACUUM` only when unlocked and fragmented.
+/// Inspect SQLite freelist/WAL bloat (`OnyX` discipline) and run safe checkpoint + `VACUUM` only when unlocked and fragmented. // typos:ignore
 pub fn inspect_and_vacuum_sqlite(opts: &SqliteMaintOpts) -> Result<SqliteMaintReport> {
     if !opts.db_path.is_file() {
         return Ok(SqliteMaintReport {

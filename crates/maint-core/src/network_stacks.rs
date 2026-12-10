@@ -1031,7 +1031,7 @@ pub fn resolve_companion_network_env(
     })
 }
 
-/// Load `<main_dir>\config\network-stacks.json` overlayed with `network-stacks.local.json` (or default empty).
+/// Load `<main_dir>\config\network-stacks.json` overlaid with `network-stacks.local.json` (or default empty).
 #[must_use]
 pub fn load_admin_network_stacks(main_dir: &Path) -> NetworkStacksDoc {
     let hp = crate::config::HomePaths::new(main_dir);

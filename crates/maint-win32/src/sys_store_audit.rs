@@ -301,7 +301,7 @@ pub fn scan_orphaned_msi_packages(win_dir: &Path) -> MsiAuditReport {
     rep
 }
 
-/// Collect bound driver `InfPath` leaf names (`oem*.inf`) across all PnP class instances in HKLM Registry (`<3 ms`).
+/// Collect bound driver `InfPath` leaf names (`oem*.inf`) across all PnP class instances in HKLM Registry (`<3 ms`). // typos:ignore
 #[must_use]
 pub fn collect_active_class_inf_names() -> HashSet<String> {
     let mut active = HashSet::with_capacity(128);

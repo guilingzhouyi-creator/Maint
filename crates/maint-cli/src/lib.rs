@@ -236,7 +236,7 @@ mod tests {
             0xBE, 0xED,
         ];
         assert_eq!(
-            decode_win_cli_bytes_with_codepages(b"caf\xE9", 1252, 1252),
+            decode_win_cli_bytes_with_codepages(b"caf\xE9", 1252, 1252), // typos:ignore
             "café"
         );
         if decode_win_cli_bytes_with_codepages(&[0xD5, 0xE2], 936, 936) == "这" {
