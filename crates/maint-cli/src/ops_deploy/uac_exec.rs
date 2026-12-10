@@ -41,7 +41,7 @@ pub(super) fn execute_staged_uac_plan(
     let plan_path = std::env::temp_dir().join(format!("{plan_prefix}_{stamp}.json"));
     write_atomic_utf8(
         &plan_path,
-        &format!("{}\n", serde_json::to_string_pretty(plan)?),
+        &format!("{}\n", maint_core::to_pretty_json(plan)?),
     )?;
     let uac_res = if needs_uac {
         launch_uac_batch_with_worker(&plan_path, timeout_sec, shadow_hint)

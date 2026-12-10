@@ -1,5 +1,6 @@
 use clap::{CommandFactory, ValueEnum};
 use maint_core::error::{MaintError, MaintErrorEnvelope};
+use maint_core::StreamSink;
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -10,6 +11,22 @@ pub(crate) enum CliOutputFormat {
     Jsonl,
     Md,
     Human,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CliGlobalCtx {
+    pub dry_run: bool,
+    pub approve: bool,
+    pub format: Option<CliOutputFormat>,
+    pub agent_summary: bool,
+    pub quiet: bool,
+}
+
+impl CliGlobalCtx {
+    #[must_use]
+    pub(crate) fn output_format(self) -> Option<CliOutputFormat> {
+        effective_output_format(self.format, self.agent_summary)
+    }
 }
 
 pub(crate) fn effective_output_format(
@@ -26,7 +43,7 @@ pub(crate) fn render_value<T: Serialize + ?Sized>(
     match format {
         Some(CliOutputFormat::Jsonl) => Ok(serde_json::to_string(val)?),
         Some(CliOutputFormat::Json | CliOutputFormat::Md | CliOutputFormat::Human) | None => {
-            Ok(serde_json::to_string_pretty(val)?)
+            Ok(maint_core::to_pretty_json(val)?)
         }
     }
 }
@@ -39,12 +56,31 @@ pub(crate) fn print_value<T: Serialize + ?Sized>(
     Ok(())
 }
 
+/// Stream a slice of items as canonical `maint.stream.v1` NDJSON frames over locked `stdout`.
+pub(crate) fn stream_ndjson_batch<T: Serialize>(
+    op_prefix: &str,
+    meta: &Value,
+    items: &[T],
+    summary: &Value,
+) -> anyhow::Result<()> {
+    let stdout = std::io::stdout();
+    let mut sink =
+        maint_core::NdjsonWriterSink::new(stdout.lock(), maint_core::new_op_id(op_prefix));
+    sink.emit_frame_value(maint_core::StreamFrameKind::Meta, meta)?;
+    for item in items {
+        maint_core::emit_typed_frame(&mut sink, maint_core::StreamFrameKind::Item, item)?;
+    }
+    sink.emit_frame_value(maint_core::StreamFrameKind::Summary, summary)?;
+    sink.flush()?;
+    Ok(())
+}
+
 /// Detect before full `clap` parsing whether caller requested machine JSON output.
 #[must_use]
 pub(crate) fn args_want_json(args: &[String]) -> bool {
     let mut it = args.iter().peekable();
     while let Some(arg) = it.next() {
-        if arg == "--agent-summary" {
+        if arg == "--agent-summary" || arg == "--stream" {
             return true;
         }
         if arg == "--format" {
@@ -62,10 +98,10 @@ pub(crate) fn args_want_json(args: &[String]) -> bool {
     false
 }
 
-/// Emit a typed error (JSON envelope when machine mode requested, plain text otherwise) and return semantic exit code.
+/// Emit a typed redacted error (JSON envelope when machine mode requested, plain text otherwise) and return semantic exit code.
 #[must_use]
 pub(crate) fn emit_cli_error(err: &anyhow::Error, wants_json: bool) -> i32 {
-    let env: MaintErrorEnvelope = if let Some(me) = err.downcast_ref::<MaintError>() {
+    let raw_env: MaintErrorEnvelope = if let Some(me) = err.downcast_ref::<MaintError>() {
         me.to_envelope()
     } else {
         MaintErrorEnvelope {
@@ -77,6 +113,7 @@ pub(crate) fn emit_cli_error(err: &anyhow::Error, wants_json: bool) -> i32 {
             hint: "Inspect runtime logs via `maint report logs --hours 24`".to_owned(),
         }
     };
+    let env = maint_core::redact_error_envelope(raw_env);
     if wants_json {
         if let Ok(js) = serde_json::to_string(&env) {
             println!("{js}");

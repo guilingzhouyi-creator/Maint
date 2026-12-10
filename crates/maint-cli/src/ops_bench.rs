@@ -175,7 +175,7 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
     }
 
     // 2. Microbenchmarks (optional when Cargo.toml exists beside baseline.json)
-    if !opts.skip_micro {
+    if !opts.binaries_only && !opts.skip_micro {
         if let Some(cargo_toml) = resolve_cargo_toml_near(&baseline_path) {
             let out = hidden_command("cargo")
                 .args(["bench", "--manifest-path"])
@@ -259,388 +259,199 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
         }
     }
 
-    // 3. Isolated Sandbox CLI SLA suite
-    let td = TempSandboxDir::create("maint_bench_sbx")?;
-    let sbx = td.path();
-    let sbx_home = sbx.join("home");
-    let sbx_out = sbx.join("out");
-    let sbx_init_home = sbx.join("init_home");
-    let sbx_mc_out = sbx.join("mc_out");
-    let sbx_profile = sbx.join("profile");
-    let sbx_localapp = sbx_profile.join(r"AppData\Local");
-    let sbx_roaming = sbx_profile.join(r"AppData\Roaming");
-    let sbx_temp = sbx_localapp.join("Temp");
-    let plan_out = sbx.join("clean-plan.json");
-    fs::create_dir_all(&sbx_home)?;
-    fs::create_dir_all(&sbx_out)?;
-    fs::create_dir_all(sbx_mc_out.join("reports"))?;
-    fs::create_dir_all(sbx_mc_out.join("logs"))?;
-    fs::create_dir_all(&sbx_temp)?;
-    fs::create_dir_all(&sbx_roaming)?;
-    write_atomic_utf8(&sbx_temp.join("bench_sample.tmp"), "bench\n")?;
+    // 3. Isolated Sandbox CLI SLA suite & 4. Optional Read-Only Live Host SLA
+    if !opts.binaries_only {
+        let td = TempSandboxDir::create("maint_bench_sbx")?;
+        let sbx = td.path();
+        let sbx_home = sbx.join("home");
+        let sbx_out = sbx.join("out");
+        let sbx_init_home = sbx.join("init_home");
+        let sbx_mc_out = sbx.join("mc_out");
+        let sbx_profile = sbx.join("profile");
+        let sbx_localapp = sbx_profile.join(r"AppData\Local");
+        let sbx_roaming = sbx_profile.join(r"AppData\Roaming");
+        let sbx_temp = sbx_localapp.join("Temp");
+        let plan_out = sbx.join("clean-plan.json");
+        fs::create_dir_all(&sbx_home)?;
+        fs::create_dir_all(&sbx_out)?;
+        fs::create_dir_all(sbx_mc_out.join("reports"))?;
+        fs::create_dir_all(sbx_mc_out.join("logs"))?;
+        fs::create_dir_all(&sbx_temp)?;
+        fs::create_dir_all(&sbx_roaming)?;
+        write_atomic_utf8(&sbx_temp.join("bench_sample.tmp"), "bench\n")?;
 
-    let sbx_home_s = sbx_home.display().to_string();
-    let sbx_out_s = sbx_out.display().to_string();
-    let sbx_init_s = sbx_init_home.display().to_string();
-    let sbx_mc_s = sbx_mc_out.display().to_string();
-    let sbx_profile_s = sbx_profile.display().to_string();
-    let sbx_localapp_s = sbx_localapp.display().to_string();
-    let sbx_roaming_s = sbx_roaming.display().to_string();
-    let sbx_temp_s = sbx_temp.display().to_string();
-    let plan_s = plan_out.display().to_string();
+        let sbx_home_s = sbx_home.display().to_string();
+        let sbx_out_s = sbx_out.display().to_string();
+        let sbx_init_s = sbx_init_home.display().to_string();
+        let sbx_mc_s = sbx_mc_out.display().to_string();
+        let sbx_profile_s = sbx_profile.display().to_string();
+        let sbx_localapp_s = sbx_localapp.display().to_string();
+        let sbx_roaming_s = sbx_roaming.display().to_string();
+        let sbx_temp_s = sbx_temp.display().to_string();
+        let plan_s = plan_out.display().to_string();
 
-    let init_st = hidden_command(&exe)
-        .args([
-            "--home",
-            &sbx_home_s,
-            "--out-dir",
-            &sbx_out_s,
-            "init",
-            "--discover",
-            "--quiet",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()?;
-    if !init_st.success() {
-        anyhow::bail!("sandbox init --discover failed");
-    }
+        let init_st = hidden_command(&exe)
+            .args([
+                "--home",
+                &sbx_home_s,
+                "--out-dir",
+                &sbx_out_s,
+                "init",
+                "--discover",
+                "--quiet",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()?;
+        if !init_st.success() {
+            anyhow::bail!("sandbox init --discover failed");
+        }
 
-    let mut trend_buf = String::with_capacity(3072 * 250);
-    let t0 = Utc::now() - chrono::Duration::hours(256);
-    for i in 0..3072i64 {
-        let ts = format_utc_iso(t0 + chrono::Duration::minutes(i * 5));
-        let row = format!(
+        let mut trend_buf = String::with_capacity(3072 * 250);
+        let t0 = Utc::now() - chrono::Duration::hours(256);
+        for i in 0..3072i64 {
+            let ts = format_utc_iso(t0 + chrono::Duration::minutes(i * 5));
+            let row = format!(
             "{{\"ts\":\"{ts}\",\"reason\":\"scheduled\",\"usedGb\":15.4,\"freeGb\":16.0,\"commitPct\":38.2,\"standbyGb\":15.2,\"freeZeroGb\":1.1,\"compMb\":180,\"pagesInSec\":12.5,\"copyActive\":true,\"copyOpsSec\":48.0,\"copyHitPct\":98.4,\"copyHitDeltaPct\":98.4,\"copyBootPct\":97.5,\"softHitPct\":99.1,\"regime\":\"HEALTHY_WARM\",\"top3\":[\"Code#1:820M\"]}}\n"
         );
-        trend_buf.push_str(&row);
-    }
-    write_atomic_utf8(&sbx_mc_out.join(r"reports\runtime-trend.jsonl"), &trend_buf)?;
-
-    let mcp_payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
-    let clean_init_dir = || {
-        let _ = fs::remove_dir_all(&sbx_init_home);
-    };
-
-    let s_keys: Vec<String> = base.sandbox_cli.keys().cloned().collect();
-    for c_name in s_keys {
-        let cur_ms = match c_name.as_str() {
-            "cli_help" => {
-                measure_cmd_median_ms(&exe, &["--help"], None, &[0], opts.iterations, None)?
-            }
-            "cli_capabilities_jsonl" => measure_cmd_median_ms(
-                &exe,
-                &[
-                    "--home",
-                    &sbx_home_s,
-                    "--out-dir",
-                    &sbx_out_s,
-                    "--format",
-                    "jsonl",
-                    "capabilities",
-                ],
-                None,
-                &[0],
-                opts.iterations,
-                None,
-            )?,
-            "cli_schema_audit" => measure_cmd_median_ms(
-                &exe,
-                &["--format", "json", "schema", "audit"],
-                None,
-                &[0],
-                opts.iterations,
-                None,
-            )?,
-            "mcp_serve_init_list" => measure_cmd_median_ms(
-                &exe,
-                &["--home", &sbx_home_s, "--out-dir", &sbx_out_s, "mcp-serve"],
-                Some(mcp_payload),
-                &[0],
-                opts.iterations,
-                None,
-            )?,
-            "sandbox_init_discover" => measure_cmd_median_ms(
-                &exe,
-                &[
-                    "--home",
-                    &sbx_init_s,
-                    "--out-dir",
-                    &sbx_out_s,
-                    "init",
-                    "--discover",
-                    "--force",
-                    "--quiet",
-                ],
-                None,
-                &[0],
-                opts.iterations,
-                Some(&clean_init_dir),
-            )?,
-            "sandbox_audit_quick" => measure_cmd_median_ms_with_env(
-                &exe,
-                &[
-                    "--home",
-                    &sbx_home_s,
-                    "--out-dir",
-                    &sbx_out_s,
-                    "audit",
-                    "--scope",
-                    "Quick",
-                    "--no-wsl",
-                    "--format",
-                    "json",
-                ],
-                None,
-                &[0, 10],
-                opts.iterations,
-                None,
-                &[
-                    ("USERPROFILE", &sbx_profile_s),
-                    ("LOCALAPPDATA", &sbx_localapp_s),
-                    ("APPDATA", &sbx_roaming_s),
-                    ("TEMP", &sbx_temp_s),
-                    ("TMP", &sbx_temp_s),
-                ],
-            )?,
-            "sandbox_plan_clean" => measure_cmd_median_ms_with_env(
-                &exe,
-                &[
-                    "--home",
-                    &sbx_home_s,
-                    "--out-dir",
-                    &sbx_out_s,
-                    "plan",
-                    "--target",
-                    "clean",
-                    "--out",
-                    &plan_s,
-                ],
-                None,
-                &[0],
-                opts.iterations,
-                None,
-                &[
-                    ("USERPROFILE", &sbx_profile_s),
-                    ("LOCALAPPDATA", &sbx_localapp_s),
-                    ("APPDATA", &sbx_roaming_s),
-                    ("TEMP", &sbx_temp_s),
-                    ("TMP", &sbx_temp_s),
-                ],
-            )?,
-            "sandbox_memcache_3072_report" => measure_cmd_median_ms(
-                &exe,
-                &[
-                    "--home",
-                    &sbx_home_s,
-                    "--out-dir",
-                    &sbx_mc_s,
-                    "report",
-                    "memcache",
-                    "--hours",
-                    "48",
-                    "--agent-summary",
-                ],
-                None,
-                &[0],
-                opts.iterations,
-                None,
-            )?,
-            other => anyhow::bail!("unknown sandboxCli metric in baseline.json: {other}"),
-        };
-        let Some(spec) = base
-            .sandbox_cli
-            .get_mut(&c_name)
-            .and_then(Value::as_object_mut)
-        else {
-            continue;
-        };
-        let b_val = spec
-            .get("baselineMs")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let warn_val = spec.get("warnMs").and_then(Value::as_f64);
-        let max_val = spec
-            .get("maxMs")
-            .and_then(Value::as_f64)
-            .unwrap_or(f64::MAX);
-        acc.record_metric(BenchRecord {
-            layer: "SandboxCLI",
-            metric: &c_name,
-            unit: "ms",
-            current: cur_ms,
-            base_val: b_val,
-            explicit_warn: warn_val,
-            max_sla: max_val,
-            drift_pct: base.tolerance.cli_drift_pct,
-            reg_pct: base.tolerance.cli_regression_pct,
-            min_delta: base.tolerance.cli_min_delta_ms,
-            p95: None,
-        });
-        if apply_record_or_ratchet(
-            spec,
-            &MetricUpdate {
-                base_key: "baselineMs",
-                warn_key: "warnMs",
-                max_key: "maxMs",
-                cur_val: cur_ms,
-                old_base: b_val,
-                reg_pct: base.tolerance.cli_regression_pct,
-                record: opts.record,
-                ratchet: opts.ratchet,
-                as_int: false,
-            },
-        ) {
-            mutated_baseline = true;
+            trend_buf.push_str(&row);
         }
-    }
+        write_atomic_utf8(&sbx_mc_out.join(r"reports\runtime-trend.jsonl"), &trend_buf)?;
 
-    // 4. Optional Read-Only Live Host SLA
-    if !opts.sandbox_only && opts.include_live_host_readonly {
-        let pol_path = opts.live_home.join(r"config\policy.json");
-        if !pol_path.is_file() {
-            anyhow::bail!(
-                "missing live home policy for LiveHost benchmark: {} (pass `--home <MAINT_HOME>` or set `MAINT_HOME`)",
-                pol_path.display()
-            );
-        }
-        let live_out = sbx.join("live_out");
-        fs::create_dir_all(live_out.join("logs"))?;
-        fs::create_dir_all(live_out.join("reports"))?;
-        fs::create_dir_all(live_out.join("state"))?;
-        let lh_s = opts.live_home.display().to_string();
-        let lo_s = live_out.display().to_string();
+        let mcp_payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
+        let clean_init_dir = || {
+            let _ = fs::remove_dir_all(&sbx_init_home);
+        };
 
-        let l_keys: Vec<String> = base.live_host_read_only.keys().cloned().collect();
-        let live_runs = opts.iterations.min(3);
-        for l_name in l_keys {
-            let cur_ms = match l_name.as_str() {
-                "live_audit_network" => measure_cmd_median_ms(
+        let s_keys: Vec<String> = base.sandbox_cli.keys().cloned().collect();
+        for c_name in s_keys {
+            let cur_ms = match c_name.as_str() {
+                "cli_help" => {
+                    measure_cmd_median_ms(&exe, &["--help"], None, &[0], opts.iterations, None)?
+                }
+                "cli_capabilities_jsonl" => measure_cmd_median_ms(
                     &exe,
                     &[
                         "--home",
-                        &lh_s,
+                        &sbx_home_s,
                         "--out-dir",
-                        &lo_s,
-                        "audit",
-                        "--scope",
-                        "Network",
-                        "--no-wsl",
-                        "--agent-summary",
+                        &sbx_out_s,
+                        "--format",
+                        "jsonl",
+                        "capabilities",
                     ],
                     None,
-                    &[0, 10],
-                    live_runs,
+                    &[0],
+                    opts.iterations,
                     None,
                 )?,
-                "live_audit_context" => measure_cmd_median_ms(
+                "cli_schema_audit" => measure_cmd_median_ms(
+                    &exe,
+                    &["--format", "json", "schema", "audit"],
+                    None,
+                    &[0],
+                    opts.iterations,
+                    None,
+                )?,
+                "mcp_serve_init_list" => measure_cmd_median_ms(
+                    &exe,
+                    &["--home", &sbx_home_s, "--out-dir", &sbx_out_s, "mcp-serve"],
+                    Some(mcp_payload),
+                    &[0],
+                    opts.iterations,
+                    None,
+                )?,
+                "sandbox_init_discover" => measure_cmd_median_ms(
                     &exe,
                     &[
                         "--home",
-                        &lh_s,
+                        &sbx_init_s,
                         "--out-dir",
-                        &lo_s,
-                        "audit",
-                        "--scope",
-                        "Context",
-                        "--no-wsl",
-                        "--agent-summary",
+                        &sbx_out_s,
+                        "init",
+                        "--discover",
+                        "--force",
+                        "--quiet",
                     ],
                     None,
-                    &[0, 10],
-                    live_runs,
-                    None,
+                    &[0],
+                    opts.iterations,
+                    Some(&clean_init_dir),
                 )?,
-                "live_audit_security" => measure_cmd_median_ms(
+                "sandbox_audit_quick" => measure_cmd_median_ms_with_env(
                     &exe,
                     &[
                         "--home",
-                        &lh_s,
+                        &sbx_home_s,
                         "--out-dir",
-                        &lo_s,
-                        "audit",
-                        "--scope",
-                        "Security",
-                        "--no-wsl",
-                        "--agent-summary",
-                    ],
-                    None,
-                    &[0, 10],
-                    live_runs,
-                    None,
-                )?,
-                "live_audit_quick_interleaved" => measure_cmd_median_ms(
-                    &exe,
-                    &[
-                        "--home",
-                        &lh_s,
-                        "--out-dir",
-                        &lo_s,
+                        &sbx_out_s,
                         "audit",
                         "--scope",
                         "Quick",
                         "--no-wsl",
-                        "--agent-summary",
+                        "--format",
+                        "json",
                     ],
                     None,
                     &[0, 10],
-                    live_runs,
+                    opts.iterations,
                     None,
+                    &[
+                        ("USERPROFILE", &sbx_profile_s),
+                        ("LOCALAPPDATA", &sbx_localapp_s),
+                        ("APPDATA", &sbx_roaming_s),
+                        ("TEMP", &sbx_temp_s),
+                        ("TMP", &sbx_temp_s),
+                    ],
                 )?,
-                "live_autogc_interleaved_dry" => measure_cmd_median_ms(
+                "sandbox_plan_clean" => measure_cmd_median_ms_with_env(
                     &exe,
                     &[
                         "--home",
-                        &lh_s,
+                        &sbx_home_s,
                         "--out-dir",
-                        &lo_s,
-                        "autogc",
-                        "--dry-run",
-                        "--interleaved",
-                        "--skip-context-audit",
+                        &sbx_out_s,
+                        "plan",
+                        "--target",
+                        "clean",
+                        "--out",
+                        &plan_s,
                     ],
                     None,
                     &[0],
-                    live_runs,
+                    opts.iterations,
                     None,
-                )?,
-                "live_governor_dry" => measure_cmd_median_ms(
-                    &exe,
                     &[
-                        "--home",
-                        &lh_s,
-                        "--out-dir",
-                        &lo_s,
-                        "governor",
-                        "--once",
-                        "--dry-run",
-                        "--skip-wsl",
+                        ("USERPROFILE", &sbx_profile_s),
+                        ("LOCALAPPDATA", &sbx_localapp_s),
+                        ("APPDATA", &sbx_roaming_s),
+                        ("TEMP", &sbx_temp_s),
+                        ("TMP", &sbx_temp_s),
                     ],
-                    None,
-                    &[0],
-                    live_runs,
-                    None,
                 )?,
-                "live_context_summary" => measure_cmd_median_ms(
+                "sandbox_memcache_3072_report" => measure_cmd_median_ms(
                     &exe,
                     &[
                         "--home",
-                        &lh_s,
+                        &sbx_home_s,
                         "--out-dir",
-                        &lo_s,
-                        "context",
+                        &sbx_mc_s,
+                        "report",
+                        "memcache",
+                        "--hours",
+                        "48",
                         "--agent-summary",
                     ],
                     None,
                     &[0],
-                    live_runs,
+                    opts.iterations,
                     None,
                 )?,
-                other => anyhow::bail!("unknown liveHostReadOnly metric in baseline.json: {other}"),
+                other => anyhow::bail!("unknown sandboxCli metric in baseline.json: {other}"),
             };
             let Some(spec) = base
-                .live_host_read_only
-                .get_mut(&l_name)
+                .sandbox_cli
+                .get_mut(&c_name)
                 .and_then(Value::as_object_mut)
             else {
                 continue;
@@ -655,8 +466,8 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
                 .and_then(Value::as_f64)
                 .unwrap_or(f64::MAX);
             acc.record_metric(BenchRecord {
-                layer: "LiveHost",
-                metric: &l_name,
+                layer: "SandboxCLI",
+                metric: &c_name,
                 unit: "ms",
                 current: cur_ms,
                 base_val: b_val,
@@ -684,11 +495,204 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
                 mutated_baseline = true;
             }
         }
+
+        // 4. Optional Read-Only Live Host SLA
+        if !opts.sandbox_only && opts.include_live_host_readonly {
+            let pol_path = opts.live_home.join(r"config\policy.json");
+            if !pol_path.is_file() {
+                anyhow::bail!(
+                "missing live home policy for LiveHost benchmark: {} (pass `--home <MAINT_HOME>` or set `MAINT_HOME`)",
+                pol_path.display()
+            );
+            }
+            let live_out = sbx.join("live_out");
+            fs::create_dir_all(live_out.join("logs"))?;
+            fs::create_dir_all(live_out.join("reports"))?;
+            fs::create_dir_all(live_out.join("state"))?;
+            let lh_s = opts.live_home.display().to_string();
+            let lo_s = live_out.display().to_string();
+
+            let l_keys: Vec<String> = base.live_host_read_only.keys().cloned().collect();
+            let live_runs = opts.iterations.min(3);
+            for l_name in l_keys {
+                let cur_ms = match l_name.as_str() {
+                    "live_audit_network" => measure_cmd_median_ms(
+                        &exe,
+                        &[
+                            "--home",
+                            &lh_s,
+                            "--out-dir",
+                            &lo_s,
+                            "audit",
+                            "--scope",
+                            "Network",
+                            "--no-wsl",
+                            "--agent-summary",
+                        ],
+                        None,
+                        &[0, 10],
+                        live_runs,
+                        None,
+                    )?,
+                    "live_audit_context" => measure_cmd_median_ms(
+                        &exe,
+                        &[
+                            "--home",
+                            &lh_s,
+                            "--out-dir",
+                            &lo_s,
+                            "audit",
+                            "--scope",
+                            "Context",
+                            "--no-wsl",
+                            "--agent-summary",
+                        ],
+                        None,
+                        &[0, 10],
+                        live_runs,
+                        None,
+                    )?,
+                    "live_audit_security" => measure_cmd_median_ms(
+                        &exe,
+                        &[
+                            "--home",
+                            &lh_s,
+                            "--out-dir",
+                            &lo_s,
+                            "audit",
+                            "--scope",
+                            "Security",
+                            "--no-wsl",
+                            "--agent-summary",
+                        ],
+                        None,
+                        &[0, 10],
+                        live_runs,
+                        None,
+                    )?,
+                    "live_audit_quick_interleaved" => measure_cmd_median_ms(
+                        &exe,
+                        &[
+                            "--home",
+                            &lh_s,
+                            "--out-dir",
+                            &lo_s,
+                            "audit",
+                            "--scope",
+                            "Quick",
+                            "--no-wsl",
+                            "--agent-summary",
+                        ],
+                        None,
+                        &[0, 10],
+                        live_runs,
+                        None,
+                    )?,
+                    "live_autogc_interleaved_dry" => measure_cmd_median_ms(
+                        &exe,
+                        &[
+                            "--home",
+                            &lh_s,
+                            "--out-dir",
+                            &lo_s,
+                            "autogc",
+                            "--dry-run",
+                            "--interleaved",
+                            "--skip-context-audit",
+                        ],
+                        None,
+                        &[0],
+                        live_runs,
+                        None,
+                    )?,
+                    "live_governor_dry" => measure_cmd_median_ms(
+                        &exe,
+                        &[
+                            "--home",
+                            &lh_s,
+                            "--out-dir",
+                            &lo_s,
+                            "governor",
+                            "--once",
+                            "--dry-run",
+                            "--skip-wsl",
+                        ],
+                        None,
+                        &[0],
+                        live_runs,
+                        None,
+                    )?,
+                    "live_context_summary" => measure_cmd_median_ms(
+                        &exe,
+                        &[
+                            "--home",
+                            &lh_s,
+                            "--out-dir",
+                            &lo_s,
+                            "context",
+                            "--agent-summary",
+                        ],
+                        None,
+                        &[0],
+                        live_runs,
+                        None,
+                    )?,
+                    other => {
+                        anyhow::bail!("unknown liveHostReadOnly metric in baseline.json: {other}")
+                    }
+                };
+                let Some(spec) = base
+                    .live_host_read_only
+                    .get_mut(&l_name)
+                    .and_then(Value::as_object_mut)
+                else {
+                    continue;
+                };
+                let b_val = spec
+                    .get("baselineMs")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let warn_val = spec.get("warnMs").and_then(Value::as_f64);
+                let max_val = spec
+                    .get("maxMs")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(f64::MAX);
+                acc.record_metric(BenchRecord {
+                    layer: "LiveHost",
+                    metric: &l_name,
+                    unit: "ms",
+                    current: cur_ms,
+                    base_val: b_val,
+                    explicit_warn: warn_val,
+                    max_sla: max_val,
+                    drift_pct: base.tolerance.cli_drift_pct,
+                    reg_pct: base.tolerance.cli_regression_pct,
+                    min_delta: base.tolerance.cli_min_delta_ms,
+                    p95: None,
+                });
+                if apply_record_or_ratchet(
+                    spec,
+                    &MetricUpdate {
+                        base_key: "baselineMs",
+                        warn_key: "warnMs",
+                        max_key: "maxMs",
+                        cur_val: cur_ms,
+                        old_base: b_val,
+                        reg_pct: base.tolerance.cli_regression_pct,
+                        record: opts.record,
+                        ratchet: opts.ratchet,
+                        as_int: false,
+                    },
+                ) {
+                    mutated_baseline = true;
+                }
+            }
+        }
     }
 
     if opts.record || (opts.ratchet && mutated_baseline) {
         base.updated_at_utc = maint_core::now_iso_utc();
-        let mut pretty = serde_json::to_string_pretty(&base)?;
+        let mut pretty = maint_core::to_pretty_json(&base)?;
         pretty.push('\n');
         write_atomic_utf8(&baseline_path, &pretty)?;
     }
@@ -715,7 +719,7 @@ pub(crate) fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateRe
     };
 
     if let Some(ref jp) = opts.out_json {
-        write_atomic_utf8(jp, &format!("{}\n", serde_json::to_string_pretty(&rep)?))?;
+        write_atomic_utf8(jp, &format!("{}\n", maint_core::to_pretty_json(&rep)?))?;
     }
     if let Some(ref mp) = opts.out_md {
         let mut md = Vec::new();

@@ -110,6 +110,25 @@ pub(super) fn serve_sse_stream(
                 let frames = read_push_stream_since(&shared.out_dir, cursor, SSE_BATCH_LIMIT);
                 let count = frames.len();
                 let prev_cursor = cursor;
+                if let Some(first) = frames.first() {
+                    if prev_cursor > 0 && first.maintseq > prev_cursor.saturating_add(1) {
+                        let overrun = serde_json::to_string(&json!({
+                            "specversion": "1.0",
+                            "type": "dev.maint.telemetry.overrun.v1",
+                            "time": now_iso_utc(),
+                            "expectedSeq": prev_cursor.saturating_add(1),
+                            "observedSeq": first.maintseq,
+                        }))
+                        .unwrap_or_default();
+                        let overrun_frame =
+                            format!("event: dev.maint.telemetry.overrun.v1\ndata: {overrun}\n\n");
+                        if stream.write_all(overrun_frame.as_bytes()).is_err()
+                            || stream.flush().is_err()
+                        {
+                            return;
+                        }
+                    }
+                }
                 for ev in frames {
                     cursor = cursor.max(ev.maintseq);
                     if !sse_type_matches(type_filters, &ev.event_type) {

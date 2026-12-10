@@ -248,7 +248,7 @@ pub(super) fn apply_system_tuning(
     }
 
     if snap_touched {
-        if let Ok(mut s) = serde_json::to_string_pretty(&snap_obj) {
+        if let Ok(mut s) = maint_core::to_pretty_json(&snap_obj) {
             s.push('\n');
             let _ = write_atomic_utf8(&snap_path, &s);
         }

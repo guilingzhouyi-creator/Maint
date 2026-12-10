@@ -97,7 +97,7 @@ pub(crate) fn run_compat_audit_with_opts(
             fs::create_dir_all(parent)?;
         }
         let sarif = render_compat_sarif(&report);
-        fs::write(p, format!("{}\n", serde_json::to_string_pretty(&sarif)?))?;
+        fs::write(p, format!("{}\n", maint_core::to_pretty_json(&sarif)?))?;
     }
     if let Some(p) = markdown_out {
         if let Some(parent) = p.parent().filter(|d| !d.as_os_str().is_empty()) {

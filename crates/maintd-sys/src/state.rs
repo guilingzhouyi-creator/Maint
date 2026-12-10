@@ -146,6 +146,14 @@ pub(crate) struct SysWaitOutcome {
     pub usn_dirty: bool,
 }
 
+pub(crate) struct SysEventHandles<'a> {
+    pub stop_ev: &'a NamedEvent,
+    pub wake_ev: &'a NamedEvent,
+    pub reload_ev: &'a NamedEvent,
+    pub mem_rescue_ev: &'a NamedEvent,
+    pub tz_sync_ev: &'a NamedEvent,
+}
+
 #[cfg(test)]
 pub(crate) fn wait_sys_events(
     stop_ev: &NamedEvent,
@@ -157,24 +165,21 @@ pub(crate) fn wait_sys_events(
 ) -> SysWaitOutcome {
     let mut no_dir = None;
     wait_sys_events_with_watchers(
-        stop_ev,
-        wake_ev,
-        reload_ev,
-        mem_rescue_ev,
-        tz_sync_ev,
+        SysEventHandles {
+            stop_ev,
+            wake_ev,
+            reload_ev,
+            mem_rescue_ev,
+            tz_sync_ev,
+        },
         &mut no_dir,
         &[],
         timeout_ms,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn wait_sys_events_with_watchers(
-    stop_ev: &NamedEvent,
-    wake_ev: &NamedEvent,
-    reload_ev: &NamedEvent,
-    mem_rescue_ev: &NamedEvent,
-    tz_sync_ev: &NamedEvent,
+    events: SysEventHandles<'_>,
     dir_watch: &mut Option<DirChangeWatcher>,
     extra_usn_handles: &[isize],
     timeout_ms: u32,
@@ -188,7 +193,13 @@ pub(crate) fn wait_sys_events_with_watchers(
     extra.extend_from_slice(extra_usn_handles);
 
     match NamedEvent::wait_any_with_extra(
-        &[stop_ev, wake_ev, reload_ev, mem_rescue_ev, tz_sync_ev],
+        &[
+            events.stop_ev,
+            events.wake_ev,
+            events.reload_ev,
+            events.mem_rescue_ev,
+            events.tz_sync_ev,
+        ],
         &extra,
         timeout_ms,
     ) {

@@ -163,7 +163,16 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             Ok(if rep.failed_count == 0 { 0 } else { 10 })
         }
         Cmd::NetStacks { action } => crate::ops_net_stacks::cmd_net_stacks(
-            action, main_dir, &out_dir, g_dry, g_approve, g_fmt, g_agent, g_quiet,
+            action,
+            main_dir,
+            &out_dir,
+            crate::protocol::CliGlobalCtx {
+                dry_run: g_dry,
+                approve: g_approve,
+                format: g_fmt,
+                agent_summary: g_agent,
+                quiet: g_quiet,
+            },
         ),
         Cmd::TzProbe { deep, setup_dir } => {
             let has_override = setup_dir.is_some();
@@ -531,7 +540,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 let tmp_plan = std::env::temp_dir().join(format!("maint_uac_plan_{stamp}.json"));
                 write_atomic_utf8(
                     &tmp_plan,
-                    &format!("{}\n", serde_json::to_string_pretty(&built)?),
+                    &format!("{}\n", maint_core::to_pretty_json(&built)?),
                 )?;
                 let res = uac_worker::launch_uac_batch(&tmp_plan, timeout_sec);
                 let _ = fs::remove_file(&tmp_plan);
@@ -718,6 +727,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             exe_path,
             baseline,
             sandbox_only,
+            binaries_only,
             include_live_host_readonly,
             skip_micro,
             strict_baseline,
@@ -756,6 +766,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 live_home: main_dir.to_owned(),
                 baseline_path: baseline,
                 sandbox_only,
+                binaries_only,
                 include_live_host_readonly,
                 skip_micro,
                 strict_baseline,
@@ -900,16 +911,16 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 } => {
                     let parsed_val: Value = serde_json::from_str(&json_value)
                         .unwrap_or_else(|_| Value::String(json_value.clone()));
-                    let rep = config_patch_or_set(
+                    let rep = config_patch_or_set(crate::ops_config::ConfigPatchReq {
                         main_dir,
-                        target.as_deref(),
-                        domain.as_deref(),
-                        pointer.as_deref(),
-                        parsed_val,
-                        !replace_objects,
-                        g_dry,
-                        g_approve,
-                    )?;
+                        target_opt: target.as_deref(),
+                        domain_opt: domain.as_deref(),
+                        pointer_opt: pointer.as_deref(),
+                        value: parsed_val,
+                        merge_objects: !replace_objects,
+                        dry_run: g_dry,
+                        approve: g_approve,
+                    })?;
                     if rep
                         .get("persisted")
                         .and_then(Value::as_bool)
@@ -1117,8 +1128,12 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 print_value(&rep, out_fmt)?;
                 Ok(if rep.ok { 0 } else { 1 })
             }
-            GitCmd::Preflight { full } => {
-                let rep = run_git_preflight(main_dir, full)?;
+            GitCmd::Preflight {
+                full,
+                skip_tests,
+                check_release_size,
+            } => {
+                let rep = run_git_preflight(main_dir, full, skip_tests, check_release_size)?;
                 print_value(&rep, out_fmt)?;
                 Ok(if rep.ok { 0 } else { 1 })
             }

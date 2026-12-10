@@ -69,6 +69,9 @@ pub(crate) struct Cli {
     pub(crate) format: Option<CliOutputFormat>,
     #[arg(long, global = true)]
     pub(crate) agent_summary: bool,
+    /// Emit incremental `maint.stream.v1` NDJSON frames to stdout for supported commands
+    #[arg(long, global = true)]
+    pub(crate) stream: bool,
     #[arg(long, global = true)]
     pub(crate) dry_run: bool,
     #[arg(long, global = true)]
@@ -471,6 +474,9 @@ pub(crate) enum Cmd {
         baseline: Option<PathBuf>,
         #[arg(long)]
         sandbox_only: bool,
+        /// Only check PE32+ zero-debug cleanliness and binary size SLA bounds from baseline.json
+        #[arg(long)]
+        binaries_only: bool,
         #[arg(long)]
         include_live_host_readonly: bool,
         #[arg(long)]
@@ -797,6 +803,12 @@ pub(crate) enum GitCmd {
         /// Run extended multi-feature Clippy matrix checks in addition to default workspace checks
         #[arg(long)]
         full: bool,
+        /// Skip test suites (still runs fmt, Clippy, doc, compat, changelog, baseline, docs-verify, isolation, and hygiene)
+        #[arg(long)]
+        skip_tests: bool,
+        /// Verify stripped PE32+ release binaries in target/release against benches/baseline.json size SLAs
+        #[arg(long)]
+        check_release_size: bool,
     },
     /// Verify preflight gates and push branch + optional single release tag safely (avoids GitHub >3 tag throttling)
     Push {

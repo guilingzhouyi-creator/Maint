@@ -1,5 +1,5 @@
 use crate::cli_args::NetStacksCmd;
-use crate::protocol::{effective_output_format, print_value, CliOutputFormat};
+use crate::protocol::print_value;
 use anyhow::Result;
 use maint_core::config::{expand_env_vars, NetworkConfig, OutPaths, Policy};
 use maint_core::network_stacks::{
@@ -700,17 +700,14 @@ pub(crate) fn run_net_stacks_env(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_net_stacks(
     action: NetStacksCmd,
     main_dir: &Path,
     out_dir: &Path,
-    g_dry: bool,
-    g_approve: bool,
-    g_fmt: Option<CliOutputFormat>,
-    g_agent: bool,
-    g_quiet: bool,
+    ctx: crate::protocol::CliGlobalCtx,
 ) -> Result<i32> {
+    let g_dry = ctx.dry_run;
+    let g_approve = ctx.approve;
     let snap = maint_core::config_plane::global_config_plane_pool().snapshot_for(main_dir)?;
     let policy = &snap.policy;
     let net_cfg = &snap.network;
@@ -760,8 +757,8 @@ pub(crate) fn cmd_net_stacks(
         )?,
         NetStacksCmd::Env { id } => run_net_stacks_env(main_dir, out_dir, net_cfg, &id)?,
     };
-    if !g_quiet {
-        print_value(&rep, effective_output_format(g_fmt, g_agent))?;
+    if !ctx.quiet {
+        print_value(&rep, ctx.output_format())?;
     }
     Ok(if rep.ok { 0 } else { 10 })
 }
@@ -816,7 +813,7 @@ mod tests {
             }],
             ..Default::default()
         };
-        let Ok(base_str) = serde_json::to_string_pretty(&base_doc) else {
+        let Ok(base_str) = maint_core::to_pretty_json(&base_doc) else {
             return;
         };
         assert!(write_atomic_utf8(&base_pb, &base_str).is_ok());

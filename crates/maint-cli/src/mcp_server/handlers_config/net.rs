@@ -330,16 +330,16 @@ fn handle_mutate_net_config(
     let sdir = simulated_net.resolved_proxy_setup_dir_in(main_dir);
 
     if mutated {
-        persist_network_mutation(
+        persist_network_mutation(NetworkMutationSave {
             action,
             parsed,
-            &simulated_pol,
-            &simulated_net,
+            simulated_pol: &simulated_pol,
+            simulated_net: &simulated_net,
             main_dir,
-            &net_base_p,
+            net_base_p: &net_base_p,
             ports_changed,
             doh_changed,
-        )?;
+        })?;
         let _ = maint_core::config_plane::global_config_plane_pool().force_reload(main_dir);
     }
 
@@ -371,17 +371,28 @@ fn handle_mutate_net_config(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn persist_network_mutation(
-    action: &str,
-    parsed: &NetConfigArgs,
-    simulated_pol: &Policy,
-    simulated_net: &maint_core::config::NetworkConfig,
-    main_dir: &Path,
-    net_base_p: &Path,
+struct NetworkMutationSave<'a> {
+    action: &'a str,
+    parsed: &'a NetConfigArgs,
+    simulated_pol: &'a Policy,
+    simulated_net: &'a maint_core::config::NetworkConfig,
+    main_dir: &'a Path,
+    net_base_p: &'a Path,
     ports_changed: bool,
     doh_changed: bool,
-) -> std::result::Result<(), DispatchErr> {
+}
+
+fn persist_network_mutation(save: NetworkMutationSave<'_>) -> std::result::Result<(), DispatchErr> {
+    let NetworkMutationSave {
+        action,
+        parsed,
+        simulated_pol,
+        simulated_net,
+        main_dir,
+        net_base_p,
+        ports_changed,
+        doh_changed,
+    } = save;
     let mut net_patches: Vec<(String, Value)> = Vec::new();
     if let Value::Object(mut fields) =
         serde_json::to_value(&simulated_net.profile).map_err(MaintError::from)?

@@ -269,7 +269,7 @@ pub fn build_telemetry_digest_report(
             std::fs::create_dir_all(&rep_dir)?;
         }
         if obs.telemetry_digest.emit_snapshot_file {
-            write_atomic_utf8(&json_path, &serde_json::to_string_pretty(&digest)?)?;
+            write_atomic_utf8(&json_path, &maint_core::to_pretty_json(&digest)?)?;
             write_atomic_utf8(&md_path, &format!("{markdown}\n"))?;
         }
         if obs.telemetry_digest.openmetrics_enabled {
@@ -280,7 +280,7 @@ pub fn build_telemetry_digest_report(
             let otlp = build_otlp_metrics_json(&digest);
             write_atomic_utf8(
                 &paths.telemetry_otlp_latest_json(),
-                &serde_json::to_string_pretty(&otlp)?,
+                &maint_core::to_pretty_json(&otlp)?,
             )?;
         }
         let max_hist = obs.telemetry_digest.history_max_entries.max(8);

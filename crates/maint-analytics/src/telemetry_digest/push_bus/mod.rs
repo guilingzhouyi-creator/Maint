@@ -2,17 +2,17 @@
 
 use super::{
     build_telemetry_digest_report, emit_lifecycle_cloud_event, emit_telemetry_push_event,
-    read_latest_push_seq, read_push_stream_since, DigestWindowQuery,
+    read_latest_push_seq, read_push_stream_since, DigestWindowQuery, MaintTelemetryDigestV1,
 };
 use maint_core::config::TelemetryDigestCfg;
 use maint_core::sync::write_atomic_utf8;
-use maint_core::{now_iso_utc, OutPaths};
+use maint_core::{now_iso_utc, FastHashMap, OutPaths};
 use maint_win32::{fill_csprng_bytes, TelemetryPipeListener};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 mod http_router;
 mod mcp_http;
@@ -36,6 +36,13 @@ pub(super) fn try_acquire_slot(counter: &AtomicUsize, limit: usize) -> bool {
     false
 }
 
+pub(super) struct CachedOpenBusDigest {
+    pub seq: u64,
+    pub query_key: String,
+    pub built_at: Instant,
+    pub digest: Arc<MaintTelemetryDigestV1>,
+}
+
 pub struct PushRuntimeState {
     pub main_dir: PathBuf,
     pub out_dir: PathBuf,
@@ -46,8 +53,12 @@ pub struct PushRuntimeState {
     pub latest_seq: AtomicU64,
     pub active_sse_clients: AtomicUsize,
     pub active_http_conns: AtomicUsize,
+    pub http_requests_total: AtomicU64,
+    pub http_rejected_total: AtomicU64,
     pub digest_refresh_in_flight: AtomicBool,
     pub push_wake: (Mutex<u64>, Condvar),
+    pub(super) snapshot_cache: Mutex<Option<CachedOpenBusDigest>>,
+    pub(super) mcp_sessions: Mutex<FastHashMap<String, Instant>>,
 }
 
 pub(super) fn read_stream_file_sig(out_dir: &Path) -> Option<(u64, u128)> {
@@ -121,8 +132,12 @@ impl PushBusRuntime {
             latest_seq: AtomicU64::new(initial_seq),
             active_sse_clients: AtomicUsize::new(0),
             active_http_conns: AtomicUsize::new(0),
+            http_requests_total: AtomicU64::new(0),
+            http_rejected_total: AtomicU64::new(0),
             digest_refresh_in_flight: AtomicBool::new(false),
             push_wake: (Mutex::new(0), Condvar::new()),
+            snapshot_cache: Mutex::new(None),
+            mcp_sessions: Mutex::new(FastHashMap::default()),
         });
         let stop = Arc::new(AtomicBool::new(false));
 
@@ -620,7 +635,7 @@ mod tests {
         obs.telemetry_digest.push.sse_require_bearer = true;
         assert!(std::fs::write(
             cfg_dir.join("logging-policy.json"),
-            serde_json::to_string_pretty(&obs).unwrap_or_default()
+            maint_core::to_pretty_json(&obs).unwrap_or_default()
         )
         .is_ok());
 
@@ -731,7 +746,7 @@ mod tests {
         obs.telemetry_digest.push.sse_require_bearer = false;
         assert!(std::fs::write(
             cfg_dir.join("logging-policy.json"),
-            serde_json::to_string_pretty(&obs).unwrap_or_default()
+            maint_core::to_pretty_json(&obs).unwrap_or_default()
         )
         .is_ok());
         assert!(std::fs::write(
@@ -781,6 +796,8 @@ mod tests {
             ("/v1/otlp/logs?hours=24&limit=10", "resourceLogs"),
             ("/v1/telemetry/series?domain=disk_gc", "disk_gc"),
             ("/v1/telemetry/asyncapi", "/v1/runtime/daemons"),
+            ("/v1/telemetry/openapi.json", "\"openapi\":\"3.1.0\""),
+            ("/v1/streams/logs?hours=24&limit=10", "maint.stream.v1"),
         ] {
             if let Ok(mut sock) = TcpStream::connect(host_port) {
                 let req = format!("GET {route} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
@@ -790,6 +807,38 @@ mod tests {
                 assert!(resp.contains("200 OK"), "route {route} failed: {resp}");
                 assert!(resp.contains(needle), "route {route} missing {needle}");
             }
+        }
+
+        // Verify DNS-rebinding Host header guard rejects non-loopback Host
+        if let Ok(mut sock) = TcpStream::connect(host_port) {
+            let req = "GET /v1/telemetry/health HTTP/1.1\r\nHost: evil.attacker.local\r\n\r\n";
+            let _ = sock.write_all(req.as_bytes());
+            let mut resp = String::new();
+            let _ = sock.read_to_string(&mut resp);
+            assert!(
+                resp.contains("403 Forbidden"),
+                "expected 403 for non-loopback Host: {resp}"
+            );
+        }
+
+        // Verify POST /mcp prompts/list + Streamable HTTP Accept: text/event-stream
+        if let Ok(mut sock) = TcpStream::connect(host_port) {
+            let body = r#"{"jsonrpc":"2.0","id":3,"method":"prompts/list"}"#;
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(req.as_bytes());
+            let mut resp = String::new();
+            let _ = sock.read_to_string(&mut resp);
+            assert!(
+                resp.contains("text/event-stream"),
+                "expected SSE MCP stream: {resp}"
+            );
+            assert!(
+                resp.contains("telemetry_health_brief"),
+                "missing Open Bus prompt: {resp}"
+            );
         }
 
         // Verify MCP 2025-11-25 Streamable HTTP `/mcp` + non-loopback Origin 403 enforcement

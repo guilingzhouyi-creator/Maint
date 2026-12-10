@@ -9,11 +9,14 @@ use super::super::{build_telemetry_digest_report, DigestWindowQuery};
 use super::http_router::build_open_bus_discovery_payload;
 use maint_core::config::TelemetryDigestCfg;
 use maint_core::sync::read_json_no_bom;
-use maint_core::{mcp_ro_annotations as ro_annotations, now_iso_utc, rpc_err, rpc_ok, OutPaths};
+use maint_core::{
+    bound_mcp_response_payload, build_mcp_protocol_catalog_payload, canonical_tool_output_schema,
+    mcp_catalog_entry, mcp_ro_annotations as ro_annotations, now_iso_utc, redact_error_envelope,
+    redact_text_cow, rpc_err, rpc_ok, validate_reports_kind_section, MaintErrorEnvelope, OutPaths,
+    MAX_MCP_RESPONSE_BYTES, SUPPORTED_MCP_VERSIONS,
+};
 use serde_json::{json, Value};
 use std::path::Path;
-
-const SUPPORTED_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 pub(super) struct McpHttpOutcome {
     pub status: &'static str,
@@ -22,53 +25,16 @@ pub(super) struct McpHttpOutcome {
     pub is_notification: bool,
 }
 
-fn validate_kind_section(kind: &str, section: &str) -> Result<(), String> {
-    let valid: &[&str] = match kind {
-        "logs" => &["summary", "trace", "health", "recent", "all"],
-        "memcache" => &["summary", "kpis", "curves", "recent", "insights", "all"],
-        "gc" => &[
-            "summary",
-            "categories",
-            "daily",
-            "recent",
-            "insights",
-            "all",
-        ],
-        "sessions" => &[
-            "summary",
-            "agent",
-            "tiers",
-            "reclaim",
-            "subagents",
-            "search",
-            "archives",
-            "gateway",
-            "all",
-        ],
-        "digest" => &[
-            "summary",
-            "kpis",
-            "curves",
-            "domains",
-            "insights",
-            "openmetrics",
-            "otlp",
-            "schema",
-            "all",
-        ],
-        other => {
-            return Err(format!(
-            "unknown report kind `{other}`; expected one of: logs, memcache, gc, sessions, digest"
-        ))
-        }
-    };
-    if valid.contains(&section) {
-        Ok(())
+fn open_bus_tool_meta(name: &str) -> Value {
+    if let Some(entry) = mcp_catalog_entry(name) {
+        json!({
+            "cluster": entry.cluster.as_str(),
+            "tier": entry.tier,
+            "minProfile": entry.min_profile,
+            "transports": ["stdio", "http"],
+        })
     } else {
-        Err(format!(
-            "section `{section}` is invalid for kind `{kind}`; valid sections: {}",
-            valid.join(", ")
-        ))
+        json!({ "transports": ["http"] })
     }
 }
 
@@ -79,6 +45,7 @@ fn open_bus_tools_list() -> Value {
             "title": "Query Maint Headless Telemetry & Reports (Open Bus)",
             "description": "T0 read-only query across `digest`, `gc`, `memcache`, `logs`, and cached `sessions` reports, including OpenMetrics 1.0, OTLP JSON, and JSON Schema 2020-12.",
             "annotations": ro_annotations(),
+            "_meta": open_bus_tool_meta("maint_reports"),
             "inputSchema": {
                 "type": "object",
                 "required": ["kind"],
@@ -94,19 +61,14 @@ fn open_bus_tools_list() -> Value {
                     "compact": { "type": "boolean", "default": true }
                 }
             },
-            "outputSchema": {
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "type": "object",
-                "required": ["ok"],
-                "additionalProperties": true,
-                "properties": { "ok": { "type": "boolean" } }
-            }
+            "outputSchema": canonical_tool_output_schema("maint_reports")
         },
         {
             "name": "maint_inspect",
             "title": "Inspect Live Host Runtime & Token Analytics (Open Bus)",
             "description": "T0 read-only inspection of Open Bus discovery, Dual-IL daemon live state, host capabilities, logs health, and cached AI token ledger.",
             "annotations": ro_annotations(),
+            "_meta": open_bus_tool_meta("maint_inspect"),
             "inputSchema": {
                 "type": "object",
                 "required": ["target"],
@@ -117,38 +79,28 @@ fn open_bus_tools_list() -> Value {
                     }
                 }
             },
-            "outputSchema": {
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "type": "object",
-                "required": ["ok"],
-                "additionalProperties": true,
-                "properties": { "ok": { "type": "boolean" } }
-            }
+            "outputSchema": canonical_tool_output_schema("maint_inspect")
         },
         {
             "name": "maint_audit",
             "title": "Read or Execute Quick Host Audit (Open Bus)",
-            "description": "Read latest cached audit verdict or run a bounded Quick read-only audit.",
+            "description": "Read latest cached audit verdict (`cachedOnly=true`, T0 read-only).",
             "annotations": ro_annotations(),
+            "_meta": open_bus_tool_meta("maint_audit"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "cachedOnly": { "type": "boolean", "default": true }
                 }
             },
-            "outputSchema": {
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "type": "object",
-                "required": ["ok"],
-                "additionalProperties": true,
-                "properties": { "ok": { "type": "boolean" } }
-            }
+            "outputSchema": canonical_tool_output_schema("maint_audit")
         },
         {
             "name": "maint_config",
             "title": "Inspect Config Domains & Effective Slices (Open Bus T0)",
             "description": "T0 read-only inspection of Maint's consolidated config domains, physical ownership, IL boundary, and redacted effective settings (`domains` or `get`).",
             "annotations": ro_annotations(),
+            "_meta": open_bus_tool_meta("maint_config"),
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
@@ -158,23 +110,19 @@ fn open_bus_tools_list() -> Value {
                     "pointer": { "type": "string" }
                 }
             },
-            "outputSchema": {
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "type": "object",
-                "required": ["ok"],
-                "additionalProperties": true,
-                "properties": { "ok": { "type": "boolean" } }
-            }
+            "outputSchema": canonical_tool_output_schema("maint_config")
         }
     ])
 }
 
 fn open_bus_resources_list() -> Value {
     json!([
+        { "uri": "maint://protocol/catalog", "name": "protocol_catalog", "mimeType": "application/json" },
         { "uri": "maint://telemetry/discovery", "name": "telemetry_discovery", "mimeType": "application/json" },
         { "uri": "maint://telemetry/snapshot", "name": "telemetry_snapshot", "mimeType": "application/json" },
         { "uri": "maint://telemetry/openmetrics", "name": "telemetry_openmetrics", "mimeType": "application/openmetrics-text; version=1.0.0; charset=utf-8" },
         { "uri": "maint://telemetry/otlp-metrics", "name": "telemetry_otlp", "mimeType": "application/json" },
+        { "uri": "maint://telemetry/otlp-logs", "name": "telemetry_otlp_logs", "mimeType": "application/json" },
         { "uri": "maint://telemetry/schema", "name": "telemetry_schema", "mimeType": "application/schema+json" },
         { "uri": "maint://telemetry/asyncapi", "name": "telemetry_asyncapi", "mimeType": "application/yaml" },
         { "uri": "maint://runtime/daemons", "name": "runtime_daemons", "mimeType": "application/json" },
@@ -183,6 +131,70 @@ fn open_bus_resources_list() -> Value {
         { "uri": "maint://logs/health", "name": "logs_health", "mimeType": "application/json" },
         { "uri": "maint://reports/audit-latest", "name": "audit_latest", "mimeType": "application/json" }
     ])
+}
+
+fn open_bus_resource_templates_list() -> Value {
+    json!([
+        {
+            "uriTemplate": "maint://telemetry/snapshot{?window,bucket,hours}",
+            "name": "telemetry_snapshot_window",
+            "mimeType": "application/json"
+        },
+        {
+            "uriTemplate": "maint://reports/logs{?hours,level,component}",
+            "name": "reports_logs_filtered",
+            "mimeType": "application/json"
+        }
+    ])
+}
+
+fn open_bus_prompts_list() -> Value {
+    json!([
+        {
+            "name": "telemetry_health_brief",
+            "description": "Read-only T0 telemetry digest and log health assessment over Open Bus.",
+            "arguments": [
+                { "name": "window", "description": "Window preset (rolling_24h, rolling_7d)", "required": false }
+            ]
+        },
+        {
+            "name": "audit_triage_readonly",
+            "description": "Inspect latest cached audit verdict, runtime daemons, and warning clusters.",
+            "arguments": []
+        }
+    ])
+}
+
+fn open_bus_get_prompt(name: &str, args: &Value) -> Result<Value, (i64, String)> {
+    match name {
+        "telemetry_health_brief" => {
+            let win = args
+                .get("window")
+                .and_then(Value::as_str)
+                .unwrap_or("rolling_7d");
+            Ok(json!({
+                "description": "T0 telemetry brief prompt over Open Bus HTTP MCP",
+                "messages": [{
+                    "role": "user",
+                    "content": {
+                        "type": "text",
+                        "text": format!("Query maint_reports(kind='digest', section='summary', window='{win}') and maint_inspect(target='logs_health'), then summarize anomalies without proposing unapproved mutations.")
+                    }
+                }]
+            }))
+        }
+        "audit_triage_readonly" => Ok(json!({
+            "description": "T0 cached audit triage prompt over Open Bus HTTP MCP",
+            "messages": [{
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": "Call maint_audit(cachedOnly=true), maint_inspect(target='daemons'), and maint_reports(kind='logs', section='summary'), then report concrete constraint status and log clusters."
+                }
+            }]
+        })),
+        other => Err((-32602, format!("unknown prompt `{other}`"))),
+    }
 }
 
 fn call_tool(
@@ -249,7 +261,7 @@ fn call_tool(
                 .get("section")
                 .and_then(Value::as_str)
                 .unwrap_or("summary");
-            if let Err(msg) = validate_kind_section(kind, section) {
+            if let Err(msg) = validate_reports_kind_section(kind, section) {
                 return Err((-32602, msg));
             }
             match kind {
@@ -471,9 +483,14 @@ fn read_resource(
     live_pipe: Option<&str>,
 ) -> Result<(&'static str, String), (i64, String)> {
     match uri {
+        "maint://protocol/catalog" => Ok((
+            "application/json",
+            maint_core::to_pretty_json(&build_mcp_protocol_catalog_payload("open_bus_t0", false))
+                .unwrap_or_default(),
+        )),
         "maint://telemetry/discovery" => Ok((
             "application/json",
-            serde_json::to_string_pretty(&build_open_bus_discovery_payload(
+            maint_core::to_pretty_json(&build_open_bus_discovery_payload(
                 main_dir, out_dir, cfg, live_ep, live_pipe,
             ))
             .unwrap_or_default(),
@@ -489,7 +506,7 @@ fn read_resource(
             .map_err(|e| (-32000, e.to_string()))?;
             Ok((
                 "application/json",
-                serde_json::to_string_pretty(&built.digest).unwrap_or_default(),
+                maint_core::to_pretty_json(&built.digest).unwrap_or_default(),
             ))
         }
         "maint://telemetry/openmetrics" => {
@@ -517,26 +534,25 @@ fn read_resource(
             .map_err(|e| (-32000, e.to_string()))?;
             Ok((
                 "application/json",
-                serde_json::to_string_pretty(&build_otlp_metrics_json(&built.digest))
+                maint_core::to_pretty_json(&build_otlp_metrics_json(&built.digest))
                     .unwrap_or_default(),
             ))
         }
         "maint://telemetry/schema" => Ok((
             "application/schema+json",
-            serde_json::to_string_pretty(&build_telemetry_json_schema_2020_12())
-                .unwrap_or_default(),
+            maint_core::to_pretty_json(&build_telemetry_json_schema_2020_12()).unwrap_or_default(),
         )),
         "maint://telemetry/asyncapi" => Ok(("application/yaml", build_telemetry_asyncapi_3_0())),
         "maint://runtime/daemons" => Ok((
             "application/json",
-            serde_json::to_string_pretty(&maint_win32::build_daemon_status_payload(
+            maint_core::to_pretty_json(&maint_win32::build_daemon_status_payload(
                 main_dir, out_dir,
             ))
             .unwrap_or_default(),
         )),
         "maint://config/capabilities" => Ok((
             "application/json",
-            serde_json::to_string_pretty(&crate::discovery::probe_capabilities(
+            maint_core::to_pretty_json(&crate::discovery::probe_capabilities(
                 Some(main_dir),
                 Some(out_dir),
             ))
@@ -544,7 +560,7 @@ fn read_resource(
         )),
         "maint://config/domains" => Ok((
             "application/json",
-            serde_json::to_string_pretty(&json!({
+            maint_core::to_pretty_json(&json!({
                 "ok": true,
                 "domains": maint_core::build_domain_inventory(main_dir, Some(out_dir)),
             }))
@@ -552,7 +568,7 @@ fn read_resource(
         )),
         "maint://logs/health" => Ok((
             "application/json",
-            serde_json::to_string_pretty(&crate::logs::build_log_health_snapshot(
+            maint_core::to_pretty_json(&crate::logs::build_log_health_snapshot(
                 Some(out_dir),
                 main_dir,
             ))
@@ -566,7 +582,7 @@ fn read_resource(
         }
         "maint://telemetry/otlp-logs" => Ok((
             "application/json",
-            serde_json::to_string_pretty(&build_otlp_logs_json(out_dir, main_dir, 24, 100))
+            maint_core::to_pretty_json(&build_otlp_logs_json(out_dir, main_dir, 24, 100))
                 .unwrap_or_default(),
         )),
         _ => Err((-32002, format!("resource not found: {uri}"))),
@@ -614,11 +630,11 @@ pub(super) fn handle_mcp_http_post(
                 .pointer("/params/protocolVersion")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let negotiated = SUPPORTED_VERSIONS
+            let negotiated = SUPPORTED_MCP_VERSIONS
                 .iter()
                 .copied()
                 .find(|&v| v == requested)
-                .unwrap_or(SUPPORTED_VERSIONS[0]);
+                .unwrap_or(SUPPORTED_MCP_VERSIONS[0]);
             rpc_ok(
                 id,
                 json!({
@@ -638,6 +654,27 @@ pub(super) fn handle_mcp_http_post(
                 }),
             )
         }
+        "logging/setLevel" => {
+            let level = req
+                .pointer("/params/level")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if matches!(
+                level,
+                "debug"
+                    | "info"
+                    | "notice"
+                    | "warning"
+                    | "error"
+                    | "critical"
+                    | "alert"
+                    | "emergency"
+            ) {
+                rpc_ok(id, json!({}))
+            } else {
+                rpc_err(id, -32602, &format!("unsupported logging level `{level}`"))
+            }
+        }
         "tools/list" => rpc_ok(id, json!({ "tools": open_bus_tools_list() })),
         "tools/call" => {
             let params = req.get("params").unwrap_or(&Value::Null);
@@ -652,7 +689,9 @@ pub(super) fn handle_mcp_http_post(
             };
             let targs = params.get("arguments").unwrap_or(&Value::Null);
             match call_tool(tname, targs, main_dir, out_dir, cfg, live_ep, live_pipe) {
-                Ok((payload, link_uri)) => {
+                Ok((raw_payload, link_uri)) => {
+                    let (payload, _trunc) =
+                        bound_mcp_response_payload(raw_payload, MAX_MCP_RESPONSE_BYTES, link_uri);
                     let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
                     let mut content = vec![json!({ "type": "text", "text": text })];
                     if let Some(uri) = link_uri {
@@ -677,17 +716,55 @@ pub(super) fn handle_mcp_http_post(
                         }),
                     )
                 }
-                Err((code, msg)) => rpc_ok(
-                    id,
-                    json!({
-                        "content": [{ "type": "text", "text": msg }],
-                        "structuredContent": { "ok": false, "code": code, "error": msg },
-                        "isError": true
-                    }),
-                ),
+                Err((code, msg)) => {
+                    let env = redact_error_envelope(MaintErrorEnvelope {
+                        ok: false,
+                        exit_code: if code == -32602 { 30 } else { 1 },
+                        error_code: match code {
+                            -32602 => "E_INVALID_PARAMS".to_owned(),
+                            -32004 => "E_NOT_FOUND".to_owned(),
+                            -32601 => "E_NOT_EXPOSED".to_owned(),
+                            _ => "E_OPEN_BUS_MCP".to_owned(),
+                        },
+                        message: msg,
+                        retryable: false,
+                        hint: "Open Bus `/mcp` enforces T0 read-only access. Check args or use `maint mcp-serve` for T1 ops.".to_owned(),
+                    });
+                    let err_text = serde_json::to_string(&env).unwrap_or_else(|_| "{}".to_owned());
+                    rpc_ok(
+                        id,
+                        json!({
+                            "content": [{ "type": "text", "text": err_text }],
+                            "structuredContent": env,
+                            "isError": true
+                        }),
+                    )
+                }
             }
         }
         "resources/list" => rpc_ok(id, json!({ "resources": open_bus_resources_list() })),
+        "resources/templates/list" => rpc_ok(
+            id,
+            json!({ "resourceTemplates": open_bus_resource_templates_list() }),
+        ),
+        "prompts/list" => rpc_ok(id, json!({ "prompts": open_bus_prompts_list() })),
+        "prompts/get" => {
+            let params = req.get("params").unwrap_or(&Value::Null);
+            let Some(pname) = params.get("name").and_then(Value::as_str) else {
+                return McpHttpOutcome {
+                    status: "200 OK",
+                    body: serde_json::to_vec(&rpc_err(id, -32602, "missing params.name"))
+                        .unwrap_or_default(),
+                    session_id,
+                    is_notification: false,
+                };
+            };
+            let pargs = params.get("arguments").unwrap_or(&Value::Null);
+            match open_bus_get_prompt(pname, pargs) {
+                Ok(val) => rpc_ok(id, val),
+                Err((code, msg)) => rpc_err(id, code, redact_text_cow(&msg).as_ref()),
+            }
+        }
         "resources/read" => {
             let Some(uri) = req.pointer("/params/uri").and_then(Value::as_str) else {
                 let body = serde_json::to_vec(&rpc_err(id, -32602, "missing params.uri"))

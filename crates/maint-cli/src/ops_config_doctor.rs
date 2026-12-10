@@ -227,7 +227,7 @@ fn check_and_fix_dead_logging_fields(
             if let Ok(lp) = serde_json::from_value::<LoggingPolicy>(base) {
                 if lp.validate().is_ok() {
                     let _ = write_config_backup_in_out_dir(out_dir, &path);
-                    let pretty = serde_json::to_string_pretty(&val)?;
+                    let pretty = maint_core::to_pretty_json(&val)?;
                     pending.writes.push((path.clone(), format!("{pretty}\n")));
                     pending
                         .invalidate_targets
@@ -295,7 +295,7 @@ fn check_and_fix_redundant_overlays(
             if next_ov.as_object().is_some_and(Map::is_empty) {
                 pending.removals.push(local_p.clone());
             } else {
-                let pretty = serde_json::to_string_pretty(&next_ov)?;
+                let pretty = maint_core::to_pretty_json(&next_ov)?;
                 pending
                     .writes
                     .push((local_p.clone(), format!("{pretty}\n")));
@@ -572,12 +572,12 @@ mod tests {
         // Realistic v1.3 layout with 11 legacy files + custom host overrides in policy.local/ports.local/elevation-registry.local
         assert!(std::fs::write(
             cfg.join("policy.json"),
-            serde_json::to_string_pretty(&Policy::default()).unwrap_or_default()
+            maint_core::to_pretty_json(&Policy::default()).unwrap_or_default()
         )
         .is_ok());
         assert!(std::fs::write(
             cfg.join("policy.local.json"),
-            serde_json::to_string_pretty(&json!({
+            maint_core::to_pretty_json(&json!({
                 "dev_drive_root": r"R:\",
                 "network_profile": {
                     "enabled": true,
@@ -603,12 +603,12 @@ mod tests {
         );
         assert!(std::fs::write(
             cfg.join("ports.local.json"),
-            serde_json::to_string_pretty(&ports).unwrap_or_default()
+            maint_core::to_pretty_json(&ports).unwrap_or_default()
         )
         .is_ok());
         assert!(std::fs::write(
             cfg.join("dns-doh-config.json"),
-            serde_json::to_string_pretty(&DnsDohConfig {
+            maint_core::to_pretty_json(&DnsDohConfig {
                 server: "1.1.1.1".to_owned(),
                 template: "https://cloudflare-dns.com/dns-query".to_owned(),
                 ..Default::default()
@@ -618,7 +618,7 @@ mod tests {
         .is_ok());
         assert!(std::fs::write(
             cfg.join("elevation-registry.local.json"),
-            serde_json::to_string_pretty(&json!({
+            maint_core::to_pretty_json(&json!({
                 "adminScripts": [r"C:\Custom\admin.exe"],
                 "tiers": {
                     "tier1_scheduled_highest": [{
@@ -634,12 +634,12 @@ mod tests {
         .is_ok());
         assert!(std::fs::write(
             cfg.join("agent-catalog.json"),
-            serde_json::to_string_pretty(default_agent_catalog_doc()).unwrap_or_default()
+            maint_core::to_pretty_json(default_agent_catalog_doc()).unwrap_or_default()
         )
         .is_ok());
         assert!(std::fs::write(
             cfg.join("governance-matrix.json"),
-            serde_json::to_string_pretty(&GovernanceMatrix::default_baseline()).unwrap_or_default()
+            maint_core::to_pretty_json(&GovernanceMatrix::default_baseline()).unwrap_or_default()
         )
         .is_ok());
 

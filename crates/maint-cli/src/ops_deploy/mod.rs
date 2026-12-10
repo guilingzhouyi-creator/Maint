@@ -25,7 +25,7 @@ use stage::maybe_run_predeploy_bench;
 pub(crate) use stage::verify_clean_prod_binary_surface;
 use stage::{
     append_deploy_ledger_to_sync, resolve_deploy_source_bin_dir, stage_and_verify_binaries,
-    stage_docs_configs_and_ledger,
+    stage_docs_configs_and_ledger, DeployLedgerSyncInput, StageDocsConfigsInput,
 };
 use uac_exec::{
     execute_staged_uac_plan, is_dir_writable_probe, record_deploy_audit,
@@ -285,15 +285,17 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
 
     let repo_root = find_repo_root_near(&source_bin_dir);
     let (mut payloads, source_git_commit) = stage_docs_configs_and_ledger(
-        opts,
-        &source_bin_dir,
-        stage_dir,
-        repo_root.as_deref(),
-        maint_ver,
-        staged_bins,
-        &op_id,
-        prev_deployed_version.as_deref(),
-        v14_mig.migration_needed.then_some(&v14_mig),
+        StageDocsConfigsInput {
+            opts,
+            source_bin_dir: &source_bin_dir,
+            stage_dir,
+            repo_root: repo_root.as_deref(),
+            maint_ver,
+            staged_bins,
+            op_id: &op_id,
+            prev_deployed_version: prev_deployed_version.as_deref(),
+            v14_mig: v14_mig.migration_needed.then_some(&v14_mig),
+        },
         &mut deploy_warnings,
     )?;
 
@@ -324,14 +326,16 @@ pub(crate) fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     }
 
     append_deploy_ledger_to_sync(
-        opts,
-        &stage_releases,
-        &op_id,
-        prev_deployed_version.clone(),
-        maint_ver,
-        source_git_commit,
-        need_restart,
-        payloads.artifact_sha256s,
+        DeployLedgerSyncInput {
+            opts,
+            stage_releases: &stage_releases,
+            op_id: &op_id,
+            prev_deployed_version: prev_deployed_version.clone(),
+            maint_ver,
+            source_git_commit,
+            need_restart,
+            artifact_sha256s: payloads.artifact_sha256s,
+        },
         &mut payloads.sync_pairs,
     )?;
 

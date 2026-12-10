@@ -640,6 +640,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
             live_home: maint_core::discovery::resolve_maint_home(None, None).main_dir,
             baseline_path: None,
             sandbox_only: true,
+            binaries_only: false,
             include_live_host_readonly: false,
             skip_micro: false,
             strict_baseline: false,
@@ -808,7 +809,7 @@ pub(crate) fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     let manifest_val = build_manifest_value(next_ver, Some(&repo_root), manifest_files);
     write_atomic_utf8(
         &manifest_path,
-        &format!("{}\n", serde_json::to_string_pretty(&manifest_val)?),
+        &format!("{}\n", maint_core::to_pretty_json(&manifest_val)?),
     )?;
     let (mf_sha, _) = sha256_hex_file(&manifest_path)?;
     sha_lines.push(format!(

@@ -806,7 +806,7 @@ pub(super) fn quarantine_orphaned_msi_files(
             "opId": op_id,
             "items": receipt_items,
         });
-        if let Ok(mut raw_json) = serde_json::to_string_pretty(&payload) {
+        if let Ok(mut raw_json) = maint_core::to_pretty_json(&payload) {
             raw_json.push('\n');
             let _ = maint_core::sync::write_atomic_utf8(&rec_path, &raw_json);
         }

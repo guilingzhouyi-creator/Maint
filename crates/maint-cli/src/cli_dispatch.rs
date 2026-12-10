@@ -32,12 +32,10 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::PathBuf;
 
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn cmd_init(
-    main_dir: &std::path::Path,
-    out_dir: &std::path::Path,
-    home: &std::path::Path,
+struct InitCliOpts<'a> {
+    main_dir: &'a std::path::Path,
+    out_dir: &'a std::path::Path,
+    home: &'a std::path::Path,
     home_source: &'static str,
     discover: bool,
     force: bool,
@@ -45,9 +43,26 @@ fn cmd_init(
     network_preset: Option<String>,
     with_statistics: bool,
     without_statistics: bool,
-    g_fmt: Option<CliOutputFormat>,
-    g_agent: bool,
-) -> anyhow::Result<i32> {
+    ctx: crate::protocol::CliGlobalCtx,
+}
+
+#[inline(never)]
+fn cmd_init(opts: InitCliOpts<'_>) -> anyhow::Result<i32> {
+    let InitCliOpts {
+        main_dir,
+        out_dir,
+        home,
+        home_source,
+        discover,
+        force,
+        network_mode,
+        network_preset,
+        with_statistics,
+        without_statistics,
+        ctx,
+    } = opts;
+    let g_fmt = ctx.format;
+    let g_agent = ctx.agent_summary;
     let outp = maint_core::OutPaths::new(out_dir);
     fs::create_dir_all(outp.logs_dir())?;
     fs::create_dir_all(outp.reports_dir())?;
@@ -120,6 +135,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
     let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
     let g_fmt = cli.format;
     let g_agent = cli.agent_summary;
+    let g_stream = cli.stream;
     let out_fmt = effective_output_format(g_fmt, g_agent);
     let g_dry = cli.dry_run;
     let g_approve = cli.approve && !g_dry;
@@ -133,20 +149,25 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             network_preset,
             with_statistics,
             without_statistics,
-        } => cmd_init(
+        } => cmd_init(InitCliOpts {
             main_dir,
-            &out_dir,
-            &home,
-            home_res.source,
+            out_dir: &out_dir,
+            home: &home,
+            home_source: home_res.source,
             discover,
             force,
             network_mode,
             network_preset,
             with_statistics,
             without_statistics,
-            g_fmt,
-            g_agent,
-        ),
+            ctx: crate::protocol::CliGlobalCtx {
+                dry_run: g_dry,
+                approve: g_approve,
+                format: g_fmt,
+                agent_summary: g_agent,
+                quiet: g_quiet,
+            },
+        }),
         Cmd::Capabilities => cmd_capabilities(&home_res, &out_dir, g_fmt, g_agent),
         Cmd::Schema { command } => cmd_schema(command.as_deref(), g_fmt, g_agent),
         Cmd::Plan {
@@ -162,7 +183,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                     .plans_dir()
                     .join(format!("{}.json", plan.plan_id))
             });
-            let mut text = serde_json::to_string_pretty(&plan)?;
+            let mut text = maint_core::to_pretty_json(&plan)?;
             text.push('\n');
             write_atomic_utf8(&saved_path, &text)?;
             let out_val = json!({
@@ -170,7 +191,26 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 "planPath": saved_path.display().to_string(),
                 "plan": plan,
             });
-            print_value(&out_val, out_fmt)?;
+            if g_stream {
+                crate::protocol::stream_ndjson_batch(
+                    "plan",
+                    &json!({
+                        "command": "plan",
+                        "planId": plan.plan_id,
+                        "planPath": saved_path.display().to_string(),
+                        "stepCount": plan.steps.len(),
+                    }),
+                    &plan.steps,
+                    &json!({
+                        "ok": true,
+                        "planId": plan.plan_id,
+                        "planPath": saved_path.display().to_string(),
+                        "stepCount": plan.steps.len(),
+                    }),
+                )?;
+            } else {
+                print_value(&out_val, out_fmt)?;
+            }
             Ok(0)
         }
         Cmd::Apply { plan } => {
@@ -191,7 +231,16 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             crate::agent_ops::cmd_zones(action, main_dir, g_dry, g_approve, g_fmt, g_agent)
         }
         Cmd::Companion { action } => crate::ops_companion::cmd_companion(
-            action, main_dir, &out_dir, g_dry, g_approve, g_fmt, g_agent, g_quiet,
+            action,
+            main_dir,
+            &out_dir,
+            crate::protocol::CliGlobalCtx {
+                dry_run: g_dry,
+                approve: g_approve,
+                format: g_fmt,
+                agent_summary: g_agent,
+                quiet: g_quiet,
+            },
         ),
         Cmd::McpServe { profile } => run_mcp_serve(
             main_dir,
@@ -218,7 +267,22 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 include_context,
                 all_zones,
             })?;
-            if g_fmt == Some(CliOutputFormat::Md) {
+            if g_stream {
+                let items: Vec<Value> = res
+                    .report
+                    .get("constraints")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                crate::protocol::stream_ndjson_batch(
+                    "audit",
+                    &json!({ "command": "audit", "reportPath": res.report_md_path.display().to_string() }),
+                    &items,
+                    &serde_json::from_str::<Value>(&res.agent_summary_json).unwrap_or_else(
+                        |_| json!({ "ok": res.exit_code == 0, "exitCode": res.exit_code }),
+                    ),
+                )?;
+            } else if g_fmt == Some(CliOutputFormat::Md) {
                 println!("{}", fs::read_to_string(&res.report_md_path)?);
             } else if g_fmt == Some(CliOutputFormat::Json) {
                 if g_agent {
@@ -321,7 +385,20 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             ag_opts.red_pct_override = red_pct;
             let rep = run_auto_gc(&ag_opts)?;
             if !g_quiet {
-                if g_agent {
+                if g_stream {
+                    crate::protocol::stream_ndjson_batch(
+                        "autogc",
+                        &json!({ "command": "autogc", "mode": rep.mode, "watermark": rep.watermark }),
+                        &rep.executed,
+                        &json!({
+                            "ok": true,
+                            "mode": rep.mode,
+                            "watermark": rep.watermark,
+                            "summary": rep.summary,
+                            "executedCount": rep.executed.len(),
+                        }),
+                    )?;
+                } else if g_agent {
                     let compact = json!({
                         "mode": rep.mode,
                         "watermark": rep.watermark,
@@ -477,7 +554,24 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                     },
                 )?;
                 let op = op_id.as_deref().unwrap_or("");
-                if matches!(g_fmt, Some(CliOutputFormat::Json | CliOutputFormat::Jsonl)) {
+                if g_stream {
+                    crate::protocol::stream_ndjson_batch(
+                        "logs",
+                        &json!({
+                            "command": "report.logs",
+                            "hours": hours,
+                            "verdict": an.triage_verdict,
+                            "totalMatchedEvents": an.total_matched_events,
+                        }),
+                        &an.warn_error_clusters,
+                        &json!({
+                            "ok": true,
+                            "verdict": an.triage_verdict,
+                            "warnErrorCount": an.warn_error_count,
+                            "uniqueClustersCount": an.unique_clusters_count,
+                        }),
+                    )?;
+                } else if matches!(g_fmt, Some(CliOutputFormat::Json | CliOutputFormat::Jsonl)) {
                     print_value(&an, g_fmt)?;
                 } else if g_agent {
                     println!("{}", format_logs_agent_summary(&an, op));
@@ -495,21 +589,25 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 to,
                 bucket,
                 export_spec,
-            } => run_digest_cli(
+            } => run_digest_cli(DigestCliOpts {
                 main_dir,
-                &out_dir,
+                out_dir: &out_dir,
                 window,
                 days,
                 hours,
                 from,
                 to,
                 bucket,
-                &export_spec,
-                false,
-                g_fmt,
-                g_agent,
-                g_quiet,
-            ),
+                export_spec: &export_spec,
+                push: false,
+                ctx: crate::protocol::CliGlobalCtx {
+                    dry_run: g_dry,
+                    approve: g_approve,
+                    format: g_fmt,
+                    agent_summary: g_agent,
+                    quiet: g_quiet,
+                },
+            }),
         },
         #[cfg(feature = "telemetry-digest")]
         Cmd::Digest {
@@ -521,21 +619,25 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             bucket,
             export_spec,
             push,
-        } => run_digest_cli(
+        } => run_digest_cli(DigestCliOpts {
             main_dir,
-            &out_dir,
+            out_dir: &out_dir,
             window,
             days,
             hours,
             from,
             to,
             bucket,
-            &export_spec,
-            push && !g_dry,
-            g_fmt,
-            g_agent,
-            g_quiet,
-        ),
+            export_spec: &export_spec,
+            push: push && !g_dry,
+            ctx: crate::protocol::CliGlobalCtx {
+                dry_run: g_dry,
+                approve: g_approve,
+                format: g_fmt,
+                agent_summary: g_agent,
+                quiet: g_quiet,
+            },
+        }),
         Cmd::Distill {
             mode,
             lifecycle_auto,
@@ -693,22 +795,38 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
 }
 
 #[cfg(feature = "telemetry-digest")]
-#[allow(clippy::too_many_arguments)]
-fn run_digest_cli(
-    main_dir: &std::path::Path,
-    out_dir: &std::path::Path,
+struct DigestCliOpts<'a> {
+    main_dir: &'a std::path::Path,
+    out_dir: &'a std::path::Path,
     window: Option<String>,
     days: Option<f64>,
     hours: Option<i64>,
     from: Option<String>,
     to: Option<String>,
     bucket: Option<String>,
-    export_spec: &str,
+    export_spec: &'a str,
     push: bool,
-    g_fmt: Option<CliOutputFormat>,
-    g_agent: bool,
-    g_quiet: bool,
-) -> anyhow::Result<i32> {
+    ctx: crate::protocol::CliGlobalCtx,
+}
+
+#[cfg(feature = "telemetry-digest")]
+fn run_digest_cli(opts: DigestCliOpts<'_>) -> anyhow::Result<i32> {
+    let DigestCliOpts {
+        main_dir,
+        out_dir,
+        window,
+        days,
+        hours,
+        from,
+        to,
+        bucket,
+        export_spec,
+        push,
+        ctx,
+    } = opts;
+    let g_fmt = ctx.format;
+    let g_agent = ctx.agent_summary;
+    let g_quiet = ctx.quiet;
     use maint_analytics::telemetry_digest::{
         build_otlp_metrics_json, build_telemetry_digest_report, emit_telemetry_push_event,
         format_digest_agent_summary, render_openmetrics_1_0, DigestWindowQuery,

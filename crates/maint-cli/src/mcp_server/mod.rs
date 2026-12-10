@@ -316,7 +316,7 @@ fn annotations_mut(destructive: bool, idempotent: bool) -> Value {
 }
 
 fn map_error_envelope(err: anyhow::Error) -> MaintErrorEnvelope {
-    if let Some(me) = err.downcast_ref::<MaintError>() {
+    let raw = if let Some(me) = err.downcast_ref::<MaintError>() {
         me.to_envelope()
     } else {
         MaintErrorEnvelope {
@@ -327,7 +327,8 @@ fn map_error_envelope(err: anyhow::Error) -> MaintErrorEnvelope {
             retryable: false,
             hint: "Inspect logs via `maint_reports(kind='logs')` or verify arguments.".to_owned(),
         }
-    }
+    };
+    maint_core::redact_error_envelope(raw)
 }
 
 struct ToolRpcErr(MaintErrorEnvelope);
@@ -429,8 +430,8 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
         main_dir: PathBuf,
         profile_override: Option<McpExposureProfile>,
         ctx: McpExposureContext,
-        tools: Value,
-        resources: Value,
+        tools: Option<Value>,
+        resources: Option<Value>,
     }
     static SURFACE_CACHE: OnceLock<Mutex<Vec<CachedSurface>>> = OnceLock::new();
 
@@ -441,21 +442,29 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
         let ctx = get_ctx();
         let cell = SURFACE_CACHE.get_or_init(|| Mutex::new(Vec::new()));
         if let Ok(mut guard) = cell.lock() {
-            if let Some(hit) = guard.iter().find(|c| {
+            if let Some(hit) = guard.iter_mut().find(|c| {
                 c.main_dir == main_dir && c.profile_override == profile_override && &c.ctx == ctx
             }) {
-                return if need_tools {
-                    hit.tools.clone()
+                let slot = if need_tools {
+                    &mut hit.tools
                 } else {
-                    hit.resources.clone()
+                    &mut hit.resources
                 };
+                if let Some(existing) = slot {
+                    return existing.clone();
+                }
+                let built = if need_tools {
+                    tool_defs(ctx)
+                } else {
+                    resource_defs(ctx)
+                };
+                *slot = Some(built.clone());
+                return built;
             }
-            let tools = tool_defs(ctx);
-            let resources = resource_defs(ctx);
-            let out = if need_tools {
-                tools.clone()
+            let built = if need_tools {
+                tool_defs(ctx)
             } else {
-                resources.clone()
+                resource_defs(ctx)
             };
             guard.retain(|c| !(c.main_dir == main_dir && c.profile_override == profile_override));
             if guard.len() >= 8 {
@@ -465,10 +474,18 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
                 main_dir: main_dir.to_path_buf(),
                 profile_override,
                 ctx: ctx.clone(),
-                tools,
-                resources,
+                tools: if need_tools {
+                    Some(built.clone())
+                } else {
+                    None
+                },
+                resources: if need_tools {
+                    None
+                } else {
+                    Some(built.clone())
+                },
             });
-            return out;
+            return built;
         }
         if need_tools {
             tool_defs(ctx)
@@ -596,10 +613,16 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
             };
             let args = params.get("arguments").unwrap_or(&Value::Null);
             match dispatch_tool_call(name, args, main_dir, out_dir, get_ctx()) {
-                Ok(payload) => {
+                Ok(raw_payload) => {
+                    let link_info = tool_resource_link(name, args);
+                    let (payload, _trunc) = maint_core::bound_mcp_response_payload(
+                        raw_payload,
+                        maint_core::MAX_MCP_RESPONSE_BYTES,
+                        link_info.map(|(u, _)| u),
+                    );
                     let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
                     let mut content = vec![json!({ "type": "text", "text": text })];
-                    if let Some((uri, title)) = tool_resource_link(name, args) {
+                    if let Some((uri, title)) = link_info {
                         content.push(json!({
                             "type": "resource_link",
                             "uri": uri,
@@ -621,14 +644,18 @@ pub(crate) fn handle_jsonrpc_value_with_profile(
                         }),
                     )
                 }
-                Err(DispatchErr::Protocol(code, msg)) => rpc_err(id, code, &msg),
+                Err(DispatchErr::Protocol(code, msg)) => {
+                    rpc_err(id, code, maint_core::redact_text_cow(&msg).as_ref())
+                }
                 Err(DispatchErr::Tool(ToolRpcErr(env))) => {
-                    let text = serde_json::to_string(&env).unwrap_or_else(|_| "{}".to_owned());
+                    let clean_env = maint_core::redact_error_envelope(env);
+                    let text =
+                        serde_json::to_string(&clean_env).unwrap_or_else(|_| "{}".to_owned());
                     rpc_ok(
                         id,
                         json!({
                             "content": [{ "type": "text", "text": text }],
-                            "structuredContent": env,
+                            "structuredContent": clean_env,
                             "isError": true,
                         }),
                     )
@@ -892,6 +919,52 @@ pub(crate) fn process_mcp_request_with_subscriptions(
     (resp, notifs)
 }
 
+/// Read a UTF-8 newline-delimited JSON-RPC frame bounded by `max_bytes`.
+/// Returns `Ok(Some(true))` if line fit, `Ok(Some(false))` if line exceeded `max_bytes` (tail drained), or `Ok(None)` on EOF.
+fn read_bounded_stdio_line<R: BufRead>(
+    reader: &mut R,
+    buf: &mut String,
+    max_bytes: usize,
+) -> io::Result<Option<bool>> {
+    buf.clear();
+    let mut overflow = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            return Ok(if buf.is_empty() && !overflow {
+                None
+            } else {
+                Some(!overflow)
+            });
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            let chunk = &avail[..=nl];
+            if !overflow && buf.len().saturating_add(chunk.len()) <= max_bytes {
+                if let Ok(s) = std::str::from_utf8(chunk) {
+                    buf.push_str(s);
+                } else {
+                    buf.push_str(&String::from_utf8_lossy(chunk));
+                }
+            } else {
+                overflow = true;
+            }
+            reader.consume(nl + 1);
+            return Ok(Some(!overflow));
+        }
+        let n = avail.len();
+        if !overflow && buf.len().saturating_add(n) <= max_bytes {
+            if let Ok(s) = std::str::from_utf8(avail) {
+                buf.push_str(s);
+            } else {
+                buf.push_str(&String::from_utf8_lossy(avail));
+            }
+        } else {
+            overflow = true;
+        }
+        reader.consume(n);
+    }
+}
+
 /// Cold-start synchronous stdio JSON-RPC 2.0 MCP loop exiting cleanly on EOF.
 pub(crate) fn run_mcp_serve(
     main_dir: &Path,
@@ -900,6 +973,7 @@ pub(crate) fn run_mcp_serve(
 ) -> anyhow::Result<i32> {
     record_startup_exe_sig();
     let stdin = io::stdin();
+    let mut locked_in = io::BufReader::with_capacity(16 * 1024, stdin.lock());
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     let mut last_ctx = compute_exposure_context(main_dir, profile_override);
@@ -908,48 +982,118 @@ pub(crate) fn run_mcp_serve(
     let mut last_push_seq = read_latest_push_seq(out_dir);
     #[cfg(not(feature = "telemetry-digest"))]
     let mut last_push_seq = 0_u64;
-    for line in stdin.lock().lines() {
-        let ln = line?;
-        let trimmed = ln.trim();
+    let mut req_buf = String::new();
+    while let Some(within_cap) = read_bounded_stdio_line(
+        &mut locked_in,
+        &mut req_buf,
+        maint_core::MAX_MCP_STDIO_LINE_BYTES,
+    )? {
+        if !within_cap {
+            let err_val = rpc_err(
+                Value::Null,
+                -32600,
+                "JSON-RPC request line exceeds 1 MiB stdio ceiling",
+            );
+            serde_json::to_writer(&mut out, &err_val)?;
+            out.write_all(b"\n")?;
+            out.flush()?;
+            continue;
+        }
+        let trimmed = req_buf.trim();
         if trimmed.is_empty() {
             continue;
         }
+        let mut can_mutate_surface = false;
+        let mut progress_tok: Option<Value> = None;
+        let mut progress_tool: Option<String> = None;
         let (resp, resource_notifs) = match serde_json::from_str::<Value>(trimmed) {
-            Ok(req) => process_mcp_request_with_subscriptions(
-                &req,
-                main_dir,
-                out_dir,
-                profile_override,
-                &mut subscribed_uris,
-                &mut last_push_seq,
-            ),
+            Ok(req) => {
+                let is_call = req.get("method").and_then(Value::as_str) == Some("tools/call");
+                can_mutate_surface = is_call;
+                if is_call {
+                    if let Some(tok) = req.pointer("/params/_meta/progressToken").cloned() {
+                        progress_tok = Some(tok.clone());
+                        progress_tool = req
+                            .pointer("/params/name")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        let start_notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/progress",
+                            "params": {
+                                "progressToken": tok,
+                                "progress": 0,
+                                "total": 1,
+                                "message": format!(
+                                    "executing {}",
+                                    progress_tool.as_deref().unwrap_or("tool")
+                                ),
+                            }
+                        });
+                        serde_json::to_writer(&mut out, &start_notif)?;
+                        out.write_all(b"\n")?;
+                        out.flush()?;
+                    }
+                }
+                process_mcp_request_with_subscriptions(
+                    &req,
+                    main_dir,
+                    out_dir,
+                    profile_override,
+                    &mut subscribed_uris,
+                    &mut last_push_seq,
+                )
+            }
             Err(e) => (
                 Some(rpc_err(Value::Null, -32700, &format!("parse error: {e}"))),
                 Vec::new(),
             ),
         };
+        if let Some(tok) = progress_tok {
+            let done_notif = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": {
+                    "progressToken": tok,
+                    "progress": 1,
+                    "total": 1,
+                    "message": format!(
+                        "completed {}",
+                        progress_tool.as_deref().unwrap_or("tool")
+                    ),
+                }
+            });
+            serde_json::to_writer(&mut out, &done_notif)?;
+            out.write_all(b"\n")?;
+        }
         if let Some(val) = resp {
-            writeln!(out, "{}", serde_json::to_string(&val)?)?;
-            let cur_ctx = compute_exposure_context(main_dir, profile_override);
-            if cur_ctx != last_ctx {
-                let resources_changed =
-                    cur_ctx.resource_visibility_key() != last_ctx.resource_visibility_key();
-                last_ctx = cur_ctx;
-                let tool_notif = json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/tools/list_changed"
-                });
-                writeln!(out, "{}", serde_json::to_string(&tool_notif)?)?;
-                if resources_changed {
-                    let res_notif = json!({
+            serde_json::to_writer(&mut out, &val)?;
+            out.write_all(b"\n")?;
+            if can_mutate_surface {
+                let cur_ctx = compute_exposure_context(main_dir, profile_override);
+                if cur_ctx != last_ctx {
+                    let resources_changed =
+                        cur_ctx.resource_visibility_key() != last_ctx.resource_visibility_key();
+                    last_ctx = cur_ctx;
+                    let tool_notif = json!({
                         "jsonrpc": "2.0",
-                        "method": "notifications/resources/list_changed"
+                        "method": "notifications/tools/list_changed"
                     });
-                    writeln!(out, "{}", serde_json::to_string(&res_notif)?)?;
+                    serde_json::to_writer(&mut out, &tool_notif)?;
+                    out.write_all(b"\n")?;
+                    if resources_changed {
+                        let res_notif = json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/resources/list_changed"
+                        });
+                        serde_json::to_writer(&mut out, &res_notif)?;
+                        out.write_all(b"\n")?;
+                    }
                 }
             }
             for rn in resource_notifs {
-                writeln!(out, "{}", serde_json::to_string(&rn)?)?;
+                serde_json::to_writer(&mut out, &rn)?;
+                out.write_all(b"\n")?;
             }
             out.flush()?;
         }

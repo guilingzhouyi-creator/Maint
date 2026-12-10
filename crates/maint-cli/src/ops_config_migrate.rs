@@ -467,12 +467,12 @@ pub(crate) fn prepare_v14_migration(main_dir: &Path) -> Result<PreparedV14Migrat
     validated_pol.validate()?;
 
     if hp.policy().is_file() && next_pol_base != pol_base_raw {
-        let mut s = serde_json::to_string_pretty(&next_pol_base)?;
+        let mut s = maint_core::to_pretty_json(&next_pol_base)?;
         s.push('\n');
         writes.push((hp.policy(), s));
     }
     if next_pol_local != pol_local_raw && !next_pol_local.as_object().is_some_and(Map::is_empty) {
-        let mut s = serde_json::to_string_pretty(&next_pol_local)?;
+        let mut s = maint_core::to_pretty_json(&next_pol_local)?;
         s.push('\n');
         writes.push((hp.policy_local(), s));
     }
@@ -541,7 +541,7 @@ pub(crate) fn prepare_v14_migration(main_dir: &Path) -> Result<PreparedV14Migrat
     }
     let net_base_val = serde_json::to_value(&net_base)?;
     if !hp.network().is_file() {
-        let mut s = serde_json::to_string_pretty(&net_base)?;
+        let mut s = maint_core::to_pretty_json(&net_base)?;
         s.push('\n');
         writes.push((hp.network(), s));
     }
@@ -554,7 +554,7 @@ pub(crate) fn prepare_v14_migration(main_dir: &Path) -> Result<PreparedV14Migrat
     if !net_local_val.as_object().is_some_and(Map::is_empty) {
         let existing_net_local = read_json_obj_or_empty(&hp.network_local());
         if net_local_val != existing_net_local || !hp.network_local().is_file() {
-            let mut s = serde_json::to_string_pretty(&net_local_val)?;
+            let mut s = maint_core::to_pretty_json(&net_local_val)?;
             s.push('\n');
             writes.push((hp.network_local(), s));
         }
@@ -622,7 +622,7 @@ pub(crate) fn prepare_v14_migration(main_dir: &Path) -> Result<PreparedV14Migrat
                 .any(|k| cur_lp_base.get(*k).is_some())
             || !hp.logging_policy().is_file();
         if has_dead_or_old_schema {
-            let mut s = serde_json::to_string_pretty(&next_lp_base)?;
+            let mut s = maint_core::to_pretty_json(&next_lp_base)?;
             s.push('\n');
             writes.push((hp.logging_policy(), s));
         }
@@ -635,7 +635,7 @@ pub(crate) fn prepare_v14_migration(main_dir: &Path) -> Result<PreparedV14Migrat
     if !lp_local_val.as_object().is_some_and(Map::is_empty) {
         let cur_lp_local = read_json_obj_or_empty(&hp.logging_policy_local());
         if lp_local_val != cur_lp_local || !hp.logging_policy_local().is_file() {
-            let mut s = serde_json::to_string_pretty(&lp_local_val)?;
+            let mut s = maint_core::to_pretty_json(&lp_local_val)?;
             s.push('\n');
             writes.push((hp.logging_policy_local(), s));
         }
@@ -645,7 +645,7 @@ pub(crate) fn prepare_v14_migration(main_dir: &Path) -> Result<PreparedV14Migrat
     let cat_ov = synthesize_catalog_overrides(main_dir, net_eff.profile.enabled, &mut warnings);
     let catalog_overrides_populated = !cat_ov.is_empty();
     if catalog_overrides_populated {
-        let mut s = serde_json::to_string_pretty(&cat_ov)?;
+        let mut s = maint_core::to_pretty_json(&cat_ov)?;
         s.push('\n');
         writes.push((hp.catalog_overrides_local(), s));
     }

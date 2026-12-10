@@ -1108,7 +1108,7 @@ fn mcp_extensions_readonly_probe_and_resource_notifications_work() {
     pol.mcp.extensions_exposure = "full_only".to_owned();
     let _ = write_atomic_utf8(
         &home.join("config").join("policy.json"),
-        &serde_json::to_string_pretty(&pol).unwrap_or_default(),
+        &maint_core::to_pretty_json(&pol).unwrap_or_default(),
     );
     let _ = maint_core::pool::global_policy_pool().force_reload(&home);
     let tools = tool_defs(&compute_exposure_context(
@@ -1340,14 +1340,14 @@ fn mcp_v2025_protocol_negotiation_validation_and_parity_work() {
     pol.mcp.expose_mutation_tools = false;
     assert!(write_atomic_utf8(
         &home.join("config").join("policy.json"),
-        &serde_json::to_string_pretty(&pol).unwrap_or_default()
+        &maint_core::to_pretty_json(&pol).unwrap_or_default()
     )
     .is_ok());
     let mut lp = maint_core::config::LoggingPolicy::load_or_default(&home);
     lp.telemetry_digest.enabled = false;
     assert!(write_atomic_utf8(
         &home.join("config").join("logging-policy.json"),
-        &serde_json::to_string_pretty(&lp).unwrap_or_default()
+        &maint_core::to_pretty_json(&lp).unwrap_or_default()
     )
     .is_ok());
     let _ = std::fs::remove_file(home.join("config").join("logging-policy.local.json"));
@@ -1444,7 +1444,7 @@ fn mcp_session_lifecycle_customization_and_opt_in_roundtrip() {
     ];
     let _ = write_atomic_utf8(
         &home.join("config").join("policy.json"),
-        &serde_json::to_string_pretty(&base).unwrap_or_default(),
+        &maint_core::to_pretty_json(&base).unwrap_or_default(),
     );
     let _ = maint_core::pool::global_policy_pool().force_reload(&home);
 
@@ -2077,14 +2077,14 @@ fn mcp_all_tools_declare_output_schema_resource_links_and_kind_section_errors() 
     pol.mcp.expose_mutation_tools = true;
     assert!(write_atomic_utf8(
         &home.join("config").join("policy.json"),
-        &serde_json::to_string_pretty(&pol).unwrap_or_default()
+        &maint_core::to_pretty_json(&pol).unwrap_or_default()
     )
     .is_ok());
     let mut lp = maint_core::config::LoggingPolicy::default();
     lp.telemetry_digest.enabled = true;
     assert!(write_atomic_utf8(
         &home.join("config").join("logging-policy.json"),
-        &serde_json::to_string_pretty(&lp).unwrap_or_default()
+        &maint_core::to_pretty_json(&lp).unwrap_or_default()
     )
     .is_ok());
 
@@ -2180,4 +2180,102 @@ fn mcp_all_tools_declare_output_schema_resource_links_and_kind_section_errors() 
         |c| c.get("type").and_then(Value::as_str) == Some("resource_link")
             && c.get("uri").and_then(Value::as_str) == Some("maint://telemetry/snapshot")
     ));
+}
+
+#[test]
+fn mcp_cluster_ssot_parity_and_bounded_stdio_line() {
+    let Ok(dir) = tempfile::TempDir::new() else {
+        return;
+    };
+    let home = dir.path().join("home");
+    let out_dir = dir.path().join("out");
+    let _ = std::fs::create_dir_all(home.join("config"));
+    let _ = std::fs::create_dir_all(&out_dir);
+    let mut pol = Policy::default();
+    pol.mcp.expose_mutation_tools = true;
+    assert!(write_atomic_utf8(
+        &home.join("config").join("policy.json"),
+        &maint_core::to_pretty_json(&pol).unwrap_or_default()
+    )
+    .is_ok());
+
+    let list = handle_jsonrpc_value_with_profile(
+        &json!({ "jsonrpc": "2.0", "id": 100, "method": "tools/list" }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    let tools = list
+        .as_ref()
+        .and_then(|v| v.pointer("/result/tools"))
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(tools.len(), maint_core::MCP_TOOL_CATALOG.len());
+    for t in &tools {
+        let name = t.get("name").and_then(Value::as_str).unwrap_or("");
+        let expected_cluster = maint_core::mcp_tool_cluster(name).map(|c| c.as_str());
+        assert_eq!(
+            t.pointer("/_meta/cluster").and_then(Value::as_str),
+            expected_cluster,
+            "cluster mismatch for {name}"
+        );
+        assert_eq!(
+            t.get("outputSchema").cloned(),
+            Some(maint_core::canonical_tool_output_schema(name)),
+            "outputSchema mismatch for {name}"
+        );
+    }
+
+    let catalog = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "resources/read",
+            "params": { "uri": "maint://protocol/catalog" }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    let cat_txt = catalog
+        .as_ref()
+        .and_then(|v| v.pointer("/result/contents/0/text"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let cat_val: Value = serde_json::from_str(cat_txt).unwrap_or(Value::Null);
+    assert_eq!(
+        cat_val
+            .get("clusters")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(6)
+    );
+
+    let bad_zone = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": { "name": "maint_zones", "arguments": { "action": "unregister_rule" } }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    assert_eq!(
+        bad_zone
+            .as_ref()
+            .and_then(|v| v.pointer("/error/code"))
+            .and_then(Value::as_i64),
+        Some(-32602)
+    );
+
+    let mut cur = io::Cursor::new(b"0123456789abcdef\n{\"ok\":true}\n".as_slice());
+    let mut line_buf = String::new();
+    let first = read_bounded_stdio_line(&mut cur, &mut line_buf, 8).unwrap_or(None);
+    assert_eq!(first, Some(false));
+    let second = read_bounded_stdio_line(&mut cur, &mut line_buf, 64).unwrap_or(None);
+    assert_eq!(second, Some(true));
+    assert_eq!(line_buf.trim(), "{\"ok\":true}");
 }

@@ -579,7 +579,7 @@ pub(crate) fn commit_high_il_file_ops(
         notify_hot_reload,
         ..Default::default()
     };
-    write_atomic_utf8(&plan_path, &serde_json::to_string_pretty(&plan)?)?;
+    write_atomic_utf8(&plan_path, &maint_core::to_pretty_json(&plan)?)?;
     let uac_res = crate::uac_worker::launch_uac_batch(&plan_path, 120);
     let _ = std::fs::remove_dir_all(&stage_dir);
     let done = uac_res?;
@@ -628,8 +628,8 @@ pub fn config_split_local(main_dir: &Path, dry_run: bool, approve: bool) -> Resu
     let mut used_uac = false;
 
     if will_persist && base_changed {
-        let local_pretty = format!("{}\n", serde_json::to_string_pretty(&next_local_val)?);
-        let base_pretty = format!("{}\n", serde_json::to_string_pretty(&next_base_val)?);
+        let local_pretty = format!("{}\n", maint_core::to_pretty_json(&next_local_val)?);
+        let base_pretty = format!("{}\n", maint_core::to_pretty_json(&next_base_val)?);
         let mut ops: Vec<(PathBuf, String)> = Vec::new();
         if local_changed || !local_p.is_file() {
             ops.push((local_p.clone(), local_pretty));
@@ -863,17 +863,28 @@ pub(crate) fn record_config_mutation_event(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn config_patch_or_set(
-    main_dir: &Path,
-    target_opt: Option<&str>,
-    domain_opt: Option<&str>,
-    pointer_opt: Option<&str>,
-    value: Value,
-    merge_objects: bool,
-    dry_run: bool,
-    approve: bool,
-) -> Result<Value> {
+pub(crate) struct ConfigPatchReq<'a> {
+    pub main_dir: &'a Path,
+    pub target_opt: Option<&'a str>,
+    pub domain_opt: Option<&'a str>,
+    pub pointer_opt: Option<&'a str>,
+    pub value: Value,
+    pub merge_objects: bool,
+    pub dry_run: bool,
+    pub approve: bool,
+}
+
+pub(crate) fn config_patch_or_set(req: ConfigPatchReq<'_>) -> Result<Value> {
+    let ConfigPatchReq {
+        main_dir,
+        target_opt,
+        domain_opt,
+        pointer_opt,
+        value,
+        merge_objects,
+        dry_run,
+        approve,
+    } = req;
     let (target, domain_id, ptr) = resolve_target_and_domain(target_opt, domain_opt, pointer_opt)?;
     let out_dir = resolve_out_dir_from_home(main_dir, None);
     let (base_p, local_p) = resolve_target_paths_with_out(main_dir, &out_dir, target);
@@ -917,7 +928,7 @@ pub(crate) fn config_patch_or_set(
                         m.entry("updated")
                             .or_insert_with(|| json!(maint_core::now_iso_utc()));
                     }
-                    let pretty = format!("{}\n", serde_json::to_string_pretty(&next_ov)?);
+                    let pretty = format!("{}\n", maint_core::to_pretty_json(&next_ov)?);
                     let _ = commit_high_il_file_ops(
                         main_dir,
                         "cfgpatch",
@@ -935,7 +946,7 @@ pub(crate) fn config_patch_or_set(
                     source,
                 })?;
             }
-            let pretty = serde_json::to_string_pretty(&next_eff)?;
+            let pretty = maint_core::to_pretty_json(&next_eff)?;
             write_atomic_utf8(&base_p, &format!("{pretty}\n"))?;
         }
         invalidate_target_cache(main_dir, target, &base_p);
@@ -1022,7 +1033,7 @@ pub(crate) fn config_reset_overlay(
                                 true,
                             )?;
                         } else {
-                            let pretty = format!("{}\n", serde_json::to_string_pretty(&ov)?);
+                            let pretty = format!("{}\n", maint_core::to_pretty_json(&ov)?);
                             commit_high_il_file_ops(
                                 main_dir,
                                 "cfgreset",
@@ -1170,16 +1181,16 @@ mod tests {
         std::fs::write(dir.join("network.json"), serde_json::to_vec(&net)?)?;
         let pointer = Some("/profile/https_probe");
         let overlay = dir.join("network.local.json");
-        let result = config_patch_or_set(
-            home,
-            Some("network"),
-            None,
-            pointer,
-            json!({"enabled": true, "proxy": "192.0.2.1:8329"}),
-            true,
-            false,
-            true,
-        );
+        let result = config_patch_or_set(ConfigPatchReq {
+            main_dir: home,
+            target_opt: Some("network"),
+            domain_opt: None,
+            pointer_opt: pointer,
+            value: json!({"enabled": true, "proxy": "192.0.2.1:8329"}),
+            merge_objects: true,
+            dry_run: false,
+            approve: true,
+        });
         match result {
             Err(MaintError::InvalidConfig(message))
                 if message.contains("network_profile.https_probe.proxy") => {}
@@ -1201,31 +1212,31 @@ mod tests {
             "proxy": "127.0.0.1:8329",
             "targets": [{"id": "media", "url": "https://media.example.org/check"}]
         });
-        config_patch_or_set(
-            home,
-            Some("network"),
-            None,
-            pointer,
-            valid.clone(),
-            false,
-            true,
-            true,
-        )?;
+        config_patch_or_set(ConfigPatchReq {
+            main_dir: home,
+            target_opt: Some("network"),
+            domain_opt: None,
+            pointer_opt: pointer,
+            value: valid.clone(),
+            merge_objects: false,
+            dry_run: true,
+            approve: true,
+        })?;
         if overlay.exists() {
             return Err(MaintError::InvalidConfig(
                 "probe patch dry run wrote the overlay".to_owned(),
             ));
         }
-        config_patch_or_set(
-            home,
-            Some("network"),
-            None,
-            pointer,
-            valid,
-            true,
-            false,
-            true,
-        )?;
+        config_patch_or_set(ConfigPatchReq {
+            main_dir: home,
+            target_opt: Some("network"),
+            domain_opt: None,
+            pointer_opt: pointer,
+            value: valid,
+            merge_objects: true,
+            dry_run: false,
+            approve: true,
+        })?;
         if !NetworkConfig::load_from_main_dir(home)?
             .profile
             .https_probe
@@ -1259,19 +1270,19 @@ mod tests {
         };
         assert!(std::fs::write(
             cfg_dir.join("policy.json"),
-            serde_json::to_string_pretty(&pol).unwrap_or_default()
+            maint_core::to_pretty_json(&pol).unwrap_or_default()
         )
         .is_ok());
         let out_dir = resolve_out_dir_from_home(home, None);
         assert_eq!(out_dir, sandbox_out);
         assert!(std::fs::write(
             cfg_dir.join("network.json"),
-            serde_json::to_string_pretty(&NetworkConfig::default()).unwrap_or_default()
+            maint_core::to_pretty_json(&NetworkConfig::default()).unwrap_or_default()
         )
         .is_ok());
         assert!(std::fs::write(
             cfg_dir.join("logging-policy.json"),
-            serde_json::to_string_pretty(&LoggingPolicy::default()).unwrap_or_default()
+            maint_core::to_pretty_json(&LoggingPolicy::default()).unwrap_or_default()
         )
         .is_ok());
 
@@ -1292,29 +1303,29 @@ mod tests {
             Some(8)
         );
 
-        let patched = config_patch_or_set(
-            home,
-            None,
-            Some("observability_logs"),
-            Some("/telemetryDigest/default_window"),
-            json!("rolling_14d"),
-            true,
-            false,
-            true,
-        );
+        let patched = config_patch_or_set(ConfigPatchReq {
+            main_dir: home,
+            target_opt: None,
+            domain_opt: Some("observability_logs"),
+            pointer_opt: Some("/telemetryDigest/default_window"),
+            value: json!("rolling_14d"),
+            merge_objects: true,
+            dry_run: false,
+            approve: true,
+        });
         assert!(patched.is_ok(), "patch failed: {:?}", patched.err());
         assert!(!cfg_dir.join("logging-policy.local.json.bak").exists());
 
-        let ext_patched = config_patch_or_set(
-            home,
-            Some("third_party_extensions"),
-            None,
-            Some("/network_stacks"),
-            json!([]),
-            false,
-            false,
-            true,
-        );
+        let ext_patched = config_patch_or_set(ConfigPatchReq {
+            main_dir: home,
+            target_opt: Some("third_party_extensions"),
+            domain_opt: None,
+            pointer_opt: Some("/network_stacks"),
+            value: json!([]),
+            merge_objects: false,
+            dry_run: false,
+            approve: true,
+        });
         assert!(ext_patched.is_ok());
         assert!(!out_dir
             .join("config")
@@ -1334,16 +1345,16 @@ mod tests {
             Some(json!("rolling_14d"))
         );
 
-        let guard_err = config_patch_or_set(
-            home,
-            Some("policy"),
-            None,
-            Some("/protected_prefixes"),
-            json!([]),
-            false,
-            false,
-            true,
-        );
+        let guard_err = config_patch_or_set(ConfigPatchReq {
+            main_dir: home,
+            target_opt: Some("policy"),
+            domain_opt: None,
+            pointer_opt: Some("/protected_prefixes"),
+            value: json!([]),
+            merge_objects: false,
+            dry_run: false,
+            approve: true,
+        });
         assert!(guard_err.is_err());
 
         let reset = config_reset_overlay(
@@ -1377,7 +1388,7 @@ mod tests {
         polluted.autogc.watched_data_drives = vec!["Y:".to_owned()];
         assert!(std::fs::write(
             cfg_dir.join("policy.json"),
-            serde_json::to_string_pretty(&polluted).unwrap_or_default()
+            maint_core::to_pretty_json(&polluted).unwrap_or_default()
         )
         .is_ok());
         let dry_split = config_split_local(home, true, false);

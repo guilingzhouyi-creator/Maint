@@ -178,16 +178,16 @@ pub(super) fn handle_maint_config(
             } else {
                 merge_objects
             };
-            let mut res = config_patch_or_set(
+            let mut res = config_patch_or_set(crate::ops_config::ConfigPatchReq {
                 main_dir,
                 target_opt,
                 domain_opt,
                 pointer_opt,
-                val,
-                eff_merge,
-                eff_dry,
-                eff_approve,
-            )?;
+                value: val,
+                merge_objects: eff_merge,
+                dry_run: eff_dry,
+                approve: eff_approve,
+            })?;
             let persisted = res
                 .get("persisted")
                 .and_then(Value::as_bool)

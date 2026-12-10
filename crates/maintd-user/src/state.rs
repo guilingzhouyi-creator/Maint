@@ -1087,7 +1087,7 @@ impl DaemonRuntimeState {
                 let released =
                     maint_analytics::governor::release_all_eco_throttled_pids(&mut gov_st);
                 if released > 0 {
-                    if let Ok(mut s) = serde_json::to_string_pretty(&gov_st) {
+                    if let Ok(mut s) = serde_json::to_string(&gov_st) {
                         s.push('\n');
                         let _ = maint_core::sync::write_atomic_utf8(&gov_state_path, &s);
                     }

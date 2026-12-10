@@ -434,6 +434,22 @@ pub(super) fn dispatch_tool_call(
             format!("tool `{name}` is not exposed in active MCP profile/policy"),
         ));
     }
+    let default_action = match name {
+        "maint_config" => Some("inventory"),
+        "maint_zones" | "maint_extensions" => Some("list"),
+        "maint_net_config" => Some("get"),
+        "maint_tasks" => Some("status"),
+        _ => None,
+    };
+    if let Some(def_act) = default_action {
+        let act = args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or(def_act);
+        if let Err(msg) = maint_core::validate_clustered_action_args(name, act, args) {
+            return Err(DispatchErr::Protocol(-32602, msg));
+        }
+    }
     dispatch_tool_call_inner(name, args, main_dir, out_dir, ctx)
 }
 
@@ -515,7 +531,7 @@ fn dispatch_tool_call_inner(
             let saved = OutPaths::new(out_dir)
                 .plans_dir()
                 .join(format!("{}.json", plan.plan_id));
-            let text = serde_json::to_string_pretty(&plan)
+            let text = maint_core::to_pretty_json(&plan)
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))?;
             write_atomic_utf8(&saved, &format!("{text}\n"))?;
             let est_mb: f64 = plan.steps.iter().map(|s| s.estimated_mb).sum();

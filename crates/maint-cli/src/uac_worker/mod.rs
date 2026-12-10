@@ -268,11 +268,13 @@ pub(crate) fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> 
         &plan,
         &main_dir,
         out_override.as_deref(),
-        &mut policy,
-        &mut network,
-        &mut out_dir,
-        &mut executed,
-        &mut errors,
+        &mut SyncPlanState {
+            policy: &mut policy,
+            network: &mut network,
+            out_dir: &mut out_dir,
+            executed: &mut executed,
+            errors: &mut errors,
+        },
     );
 
     if !plan.remove_files.is_empty() || !plan.remove_dirs.is_empty() {
@@ -437,17 +439,27 @@ fn rotate_last_good_into_generations(
     archived
 }
 
-#[allow(clippy::too_many_arguments)]
+struct SyncPlanState<'a> {
+    policy: &'a mut Policy,
+    network: &'a mut NetworkConfig,
+    out_dir: &'a mut PathBuf,
+    executed: &'a mut Vec<String>,
+    errors: &'a mut Vec<String>,
+}
+
 fn sync_plan_files_and_reload(
     plan: &UacPlan,
     main_dir: &Path,
     out_override: Option<&Path>,
-    policy: &mut Policy,
-    network: &mut NetworkConfig,
-    out_dir: &mut PathBuf,
-    executed: &mut Vec<String>,
-    errors: &mut Vec<String>,
+    st: &mut SyncPlanState<'_>,
 ) {
+    let SyncPlanState {
+        policy,
+        network,
+        out_dir,
+        executed,
+        errors,
+    } = st;
     let purgatory_dir = main_dir.join(maint_core::config::catalog::REL_PURGATORY_BACKUP);
     let backup_root = plan
         .backup_dir
@@ -516,9 +528,9 @@ fn sync_plan_files_and_reload(
         if let Ok(reloaded) =
             maint_core::config_plane::global_config_plane_pool().force_reload(main_dir)
         {
-            *policy = (*reloaded.policy).clone();
-            *network = (*reloaded.network).clone();
-            *out_dir = out_override
+            **policy = (*reloaded.policy).clone();
+            **network = (*reloaded.network).clone();
+            **out_dir = out_override
                 .map(Path::to_path_buf)
                 .unwrap_or_else(|| policy.resolved_output_dir());
         }
@@ -706,7 +718,7 @@ fn record_uac_ledger_and_done(ctx: UacFinalizeCtx<'_>) -> Result<UacDoneReport> 
         finished_at: maint_core::now_iso_utc(),
     };
     let done_path = plan_path.with_extension("done");
-    write_atomic_utf8(&done_path, &serde_json::to_string_pretty(&done)?)?;
+    write_atomic_utf8(&done_path, &maint_core::to_pretty_json(&done)?)?;
     Ok(done)
 }
 

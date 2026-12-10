@@ -304,7 +304,7 @@ pub(crate) fn write_dossier_files(
     write_atomic_utf8(md_path, &markdown)?;
     write_atomic_utf8(
         json_path,
-        &format!("{}\n", serde_json::to_string_pretty(dossier)?),
+        &format!("{}\n", maint_core::to_pretty_json(dossier)?),
     )?;
     Ok(markdown)
 }

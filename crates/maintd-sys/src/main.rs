@@ -53,7 +53,7 @@ use state::wait_sys_events;
 use state::SysWaitOutcome;
 use state::{
     generic_upstream_fallbacks_cached, wait_sys_events_with_watchers, write_sys_state_snapshot,
-    SysStateSnap,
+    SysEventHandles, SysStateSnap,
 };
 use std::fs;
 #[cfg(feature = "testing")]
@@ -698,11 +698,13 @@ fn main() {
                 stable_poll_ms.min(idle_usn_sec.saturating_mul(1000).min(u32::MAX as u64) as u32);
             let refs_handles = usn_tracker.refs_wait_handles();
             let wait_out = wait_sys_events_with_watchers(
-                &stop_ev,
-                &wake_ev,
-                &reload_ev,
-                &mem_rescue_ev,
-                &tz_sync_ev,
+                SysEventHandles {
+                    stop_ev: &stop_ev,
+                    wake_ev: &wake_ev,
+                    reload_ev: &reload_ev,
+                    mem_rescue_ev: &mem_rescue_ev,
+                    tz_sync_ev: &tz_sync_ev,
+                },
                 &mut dir_watch,
                 &refs_handles,
                 idle_wait_ms,
@@ -800,11 +802,13 @@ fn main() {
                 last_hb = Instant::now();
             }
             let wait_out = wait_sys_events_with_watchers(
-                &stop_ev,
-                &wake_ev,
-                &reload_ev,
-                &mem_rescue_ev,
-                &tz_sync_ev,
+                SysEventHandles {
+                    stop_ev: &stop_ev,
+                    wake_ev: &wake_ev,
+                    reload_ev: &reload_ev,
+                    mem_rescue_ev: &mem_rescue_ev,
+                    tz_sync_ev: &tz_sync_ev,
+                },
                 &mut dir_watch,
                 &[],
                 stable_poll_ms.max(60_000),
@@ -1085,11 +1089,13 @@ fn main() {
 
         let refs_handles = usn_tracker.refs_wait_handles();
         let wait_out = wait_sys_events_with_watchers(
-            &stop_ev,
-            &wake_ev,
-            &reload_ev,
-            &mem_rescue_ev,
-            &tz_sync_ev,
+            SysEventHandles {
+                stop_ev: &stop_ev,
+                wake_ev: &wake_ev,
+                reload_ev: &reload_ev,
+                mem_rescue_ev: &mem_rescue_ev,
+                tz_sync_ev: &tz_sync_ev,
+            },
             &mut dir_watch,
             &refs_handles,
             next_wait_ms.min((USN_MICRO_POLL_SEC * 1000) as u32),

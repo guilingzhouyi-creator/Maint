@@ -260,8 +260,28 @@ pub(crate) fn run_git_install_hooks(
             available: tool_is_available("cargo", &["llvm-cov", "--version"]),
         },
         GitToolReadiness {
+            tool: "cargo-bloat".to_owned(),
+            available: tool_is_available("cargo", &["bloat", "--version"]),
+        },
+        GitToolReadiness {
+            tool: "cargo-hack".to_owned(),
+            available: tool_is_available("cargo", &["hack", "--version"]),
+        },
+        GitToolReadiness {
             tool: "typos".to_owned(),
             available: tool_is_available("typos", &["--version"]),
+        },
+        GitToolReadiness {
+            tool: "ast-grep".to_owned(),
+            available: tool_is_available("ast-grep", &["--version"]),
+        },
+        GitToolReadiness {
+            tool: "cargo-mutants".to_owned(),
+            available: tool_is_available("cargo", &["mutants", "--version"]),
+        },
+        GitToolReadiness {
+            tool: "actionlint".to_owned(),
+            available: tool_is_available("actionlint", &["--version"]),
         },
         GitToolReadiness {
             tool: "zizmor".to_owned(),
@@ -269,8 +289,31 @@ pub(crate) fn run_git_install_hooks(
         },
     ];
 
+    let mut hooks_lf_clean = true;
+    for h in &hook_files {
+        let p = hooks_dir.join(h);
+        if let Ok(bytes) = std::fs::read(&p) {
+            if bytes.starts_with(b"\xEF\xBB\xBF") || bytes.windows(2).any(|w| w == b"\r\n") {
+                if !eff_dry {
+                    let clean: Vec<u8> = bytes
+                        .strip_prefix(b"\xEF\xBB\xBF")
+                        .unwrap_or(&bytes)
+                        .iter()
+                        .copied()
+                        .filter(|&b| b != b'\r')
+                        .collect();
+                    let _ = std::fs::write(&p, clean);
+                } else {
+                    hooks_lf_clean = false;
+                }
+            }
+        }
+    }
+
     Ok(GitInstallHooksReport {
-        ok: missing_hooks.is_empty() && (eff_dry || configured_after == ".githooks"),
+        ok: missing_hooks.is_empty()
+            && hooks_lf_clean
+            && (eff_dry || configured_after == ".githooks"),
         dry_run: eff_dry,
         repo_root: root.display().to_string(),
         hooks_path: hooks_dir.display().to_string(),
@@ -282,7 +325,12 @@ pub(crate) fn run_git_install_hooks(
     })
 }
 
-pub(crate) fn run_git_preflight(main_dir: &Path, full: bool) -> anyhow::Result<GitPreflightReport> {
+pub(crate) fn run_git_preflight(
+    main_dir: &Path,
+    full: bool,
+    skip_tests: bool,
+    check_release_size: bool,
+) -> anyhow::Result<GitPreflightReport> {
     let root = resolve_repo_root()?;
     let mut checks = Vec::new();
     let mut warnings = Vec::new();
@@ -439,8 +487,15 @@ pub(crate) fn run_git_preflight(main_dir: &Path, full: bool) -> anyhow::Result<G
         });
     }
 
-    let has_nextest = tool_is_available("cargo-nextest", &["--version"]);
-    if has_nextest {
+    if skip_tests {
+        checks.push(GitGateCheck {
+            name: "workspace-tests".to_owned(),
+            ok: true,
+            skipped: true,
+            duration_ms: 0,
+            detail: "skipped via --skip-tests".to_owned(),
+        });
+    } else if tool_is_available("cargo-nextest", &["--version"]) {
         checks.push(run_step_cmd(
             &root,
             "cargo-nextest",
@@ -673,6 +728,31 @@ pub(crate) fn run_git_preflight(main_dir: &Path, full: bool) -> anyhow::Result<G
             &["windows ", "windows-sys ", "winreg "],
         ),
         (
+            "maintd-user(no-default-features)",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maintd-user",
+                "--no-default-features",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "maint-sessions ",
+                "rusqlite ",
+                "libsqlite3-sys ",
+                "zstd ",
+                "blake3 ",
+                "fastcdc ",
+                "parking_lot ",
+            ],
+        ),
+        (
             "maintd-user",
             &[
                 "tree",
@@ -689,6 +769,7 @@ pub(crate) fn run_git_preflight(main_dir: &Path, full: bool) -> anyhow::Result<G
                 "{p}",
             ],
             &[
+                "maint-sessions ",
                 "rusqlite ",
                 "libsqlite3-sys ",
                 "zstd ",
@@ -778,13 +859,116 @@ pub(crate) fn run_git_preflight(main_dir: &Path, full: bool) -> anyhow::Result<G
         },
     });
 
+    let sw_dup = Instant::now();
+    match hidden_command("cargo")
+        .current_dir(&root)
+        .args([
+            "tree", "-d", "--locked", "--edges", "normal", "--depth", "0", "--prefix", "none",
+            "--format", "{p}",
+        ])
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut unexpected = Vec::new();
+            for line in txt.lines() {
+                let Some(pkg) = line.split_whitespace().next() else {
+                    continue;
+                };
+                if !matches!(pkg, "cpufeatures" | "syn") && !unexpected.iter().any(|p| p == pkg) {
+                    unexpected.push(pkg.to_owned());
+                }
+            }
+            checks.push(GitGateCheck {
+                name: "duplicate-crates-audit".to_owned(),
+                ok: unexpected.is_empty(),
+                skipped: false,
+                duration_ms: sw_dup.elapsed().as_millis() as u64,
+                detail: if unexpected.is_empty() {
+                    "no unexpected duplicate crate versions in Cargo.lock".to_owned()
+                } else {
+                    format!("unexpected duplicate crates: {}", unexpected.join(", "))
+                },
+            });
+        }
+        Ok(out) => {
+            checks.push(GitGateCheck {
+                name: "duplicate-crates-audit".to_owned(),
+                ok: false,
+                skipped: false,
+                duration_ms: sw_dup.elapsed().as_millis() as u64,
+                detail: format!(
+                    "cargo tree -d failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            });
+        }
+        Err(err) => {
+            checks.push(GitGateCheck {
+                name: "duplicate-crates-audit".to_owned(),
+                ok: false,
+                skipped: false,
+                duration_ms: sw_dup.elapsed().as_millis() as u64,
+                detail: format!("cargo tree -d error: {err}"),
+            });
+        }
+    }
+
+    if check_release_size {
+        let sw_sz = Instant::now();
+        let rel_maint = root.join("target").join("release").join("maint.exe");
+        let sz_res = crate::ops_bench::run_bench_gate(&crate::bench_baseline::BenchGateOpts {
+            record: false,
+            ratchet: false,
+            exe_path: Some(rel_maint),
+            live_home: main_dir.to_owned(),
+            baseline_path: Some(baseline_file),
+            sandbox_only: true,
+            binaries_only: true,
+            include_live_host_readonly: false,
+            skip_micro: true,
+            strict_baseline: false,
+            strict_drift: false,
+            iterations: 1,
+            out_json: None,
+            out_md: None,
+        });
+        let (ok, detail) = match sz_res {
+            Ok(rep) => (
+                rep.ok,
+                format!(
+                    "binaries={}, failures={}, warnings={}",
+                    rep.results.len(),
+                    rep.fail_count,
+                    rep.warn_count
+                ),
+            ),
+            Err(err) => (false, format!("release binary check failed: {err}")),
+        };
+        checks.push(GitGateCheck {
+            name: "release-binary-size-sla".to_owned(),
+            ok,
+            skipped: false,
+            duration_ms: sw_sz.elapsed().as_millis() as u64,
+            detail,
+        });
+    }
+
     if root.join("deny.toml").is_file() && tool_is_available("cargo-deny", &["--version"]) {
         checks.push(run_step_cmd(
             &root,
             "cargo-deny",
             "cargo",
-            &["deny", "check"],
+            &["deny", "--locked", "check"],
         )?);
+        if full && tool_is_available("cargo-audit", &["--version"]) {
+            checks.push(run_step_cmd(
+                &root,
+                "cargo-audit",
+                "cargo",
+                &["audit", "--deny", "warnings"],
+            )?);
+        }
     } else if tool_is_available("cargo-audit", &["--version"]) {
         checks.push(run_step_cmd(
             &root,
@@ -799,6 +983,64 @@ pub(crate) fn run_git_preflight(main_dir: &Path, full: bool) -> anyhow::Result<G
             skipped: true,
             duration_ms: 0,
             detail: "neither cargo-deny nor cargo-audit found on PATH".to_owned(),
+        });
+    }
+
+    if root.join("sgconfig.yml").is_file() && tool_is_available("ast-grep", &["--version"]) {
+        checks.push(run_step_cmd(
+            &root,
+            "ast-grep-rules",
+            "ast-grep",
+            &["scan", "--error"],
+        )?);
+    }
+
+    if root.join(".github/workflows").is_dir() {
+        let sw_sha = Instant::now();
+        let mut unpinned = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(root.join(".github/workflows")) {
+            for ent in entries.flatten() {
+                let p = ent.path();
+                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                if !matches!(ext, "yml" | "yaml") {
+                    continue;
+                }
+                if let Ok(txt) = std::fs::read_to_string(&p) {
+                    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("workflow");
+                    for (idx, line) in txt.lines().enumerate() {
+                        let t = line.trim();
+                        let rest = t.strip_prefix("- ").unwrap_or(t).trim_start();
+                        let Some(after_uses) = rest.strip_prefix("uses:") else {
+                            continue;
+                        };
+                        let target = after_uses.split_whitespace().next().unwrap_or("");
+                        if target.is_empty()
+                            || target.starts_with("./")
+                            || target.starts_with("docker://")
+                        {
+                            continue;
+                        }
+                        let is_sha = target.split_once('@').is_some_and(|(_, rev)| {
+                            rev.len() == 40
+                                && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                        });
+                        if !is_sha {
+                            unpinned.push(format!("{fname}:{}:{target}", idx + 1));
+                        }
+                    }
+                }
+            }
+        }
+        checks.push(GitGateCheck {
+            name: "workflow-sha-pin".to_owned(),
+            ok: unpinned.is_empty(),
+            skipped: false,
+            duration_ms: sw_sha.elapsed().as_millis() as u64,
+            detail: if unpinned.is_empty() {
+                "all GitHub Actions uses are 40-char SHA pinned".to_owned()
+            } else {
+                format!("unpinned workflow actions: {}", unpinned.join(", "))
+            },
         });
     }
 
@@ -903,7 +1145,7 @@ pub(crate) fn run_git_push(opts: &GitPushOpts) -> anyhow::Result<GitPushReport> 
     let preflight = if opts.skip_preflight {
         None
     } else {
-        let pf = run_git_preflight(&opts.main_dir, opts.full_preflight)?;
+        let pf = run_git_preflight(&opts.main_dir, opts.full_preflight, false, false)?;
         let pf_ok = pf.ok;
         if !pf_ok {
             return Ok(GitPushReport {

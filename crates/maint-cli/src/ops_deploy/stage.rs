@@ -224,6 +224,7 @@ pub(super) fn maybe_run_predeploy_bench(
         live_home: opts.target_home.clone(),
         baseline_path: None,
         sandbox_only: true,
+        binaries_only: false,
         include_live_host_readonly: false,
         skip_micro: true,
         strict_baseline: false,
@@ -253,19 +254,33 @@ pub(super) struct StagedPayloads {
     pub remove_files: Vec<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct StageDocsConfigsInput<'a> {
+    pub opts: &'a DeployOpts,
+    pub source_bin_dir: &'a Path,
+    pub stage_dir: &'a Path,
+    pub repo_root: Option<&'a Path>,
+    pub maint_ver: SemVer3,
+    pub staged_bins: Vec<StagedBinaryArtifact<'a>>,
+    pub op_id: &'a str,
+    pub prev_deployed_version: Option<&'a str>,
+    pub v14_mig: Option<&'a crate::ops_config_migrate::PreparedV14Migration>,
+}
+
 pub(super) fn stage_docs_configs_and_ledger(
-    opts: &DeployOpts,
-    source_bin_dir: &Path,
-    stage_dir: &Path,
-    repo_root: Option<&Path>,
-    maint_ver: SemVer3,
-    staged_bins: Vec<StagedBinaryArtifact<'_>>,
-    op_id: &str,
-    prev_deployed_version: Option<&str>,
-    v14_mig: Option<&crate::ops_config_migrate::PreparedV14Migration>,
+    input: StageDocsConfigsInput<'_>,
     deploy_warnings: &mut Vec<String>,
 ) -> anyhow::Result<(StagedPayloads, String)> {
+    let StageDocsConfigsInput {
+        opts,
+        source_bin_dir,
+        stage_dir,
+        repo_root,
+        maint_ver,
+        staged_bins,
+        op_id,
+        prev_deployed_version,
+        v14_mig,
+    } = input;
     let stage_bin = stage_dir.join(catalog::REL_BIN_DIR);
     let stage_cfg = stage_dir.join(catalog::REL_CONFIG_DIR);
     let stage_doc = stage_dir.join(catalog::REL_DOCS_DIR);
@@ -296,7 +311,7 @@ pub(super) fn stage_docs_configs_and_ledger(
     let manifest_stage = stage_bin.join("maint-build-manifest.json");
     write_atomic_utf8(
         &manifest_stage,
-        &format!("{}\n", serde_json::to_string_pretty(&manifest_val)?),
+        &format!("{}\n", maint_core::to_pretty_json(&manifest_val)?),
     )?;
     sync_pairs.push(SyncPair {
         src: manifest_stage.display().to_string(),
@@ -452,7 +467,7 @@ pub(super) fn stage_docs_configs_and_ledger(
     } else {
         write_atomic_utf8(
             &stage_dossier_json,
-            &format!("{}\n", serde_json::to_string_pretty(&manifest_val)?),
+            &format!("{}\n", maint_core::to_pretty_json(&manifest_val)?),
         )?;
     }
     sync_pairs.push(SyncPair {
@@ -647,7 +662,7 @@ fn stage_configs_and_overlays(
         fs::create_dir_all(stage_cfg)?;
         write_atomic_utf8(
             &stage_local,
-            &format!("{}\n", serde_json::to_string_pretty(&base_ov)?),
+            &format!("{}\n", maint_core::to_pretty_json(&base_ov)?),
         )?;
         let dst_local = target_local.display().to_string();
         if !sync_pairs
@@ -663,18 +678,31 @@ fn stage_configs_and_overlays(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct DeployLedgerSyncInput<'a> {
+    pub opts: &'a DeployOpts,
+    pub stage_releases: &'a Path,
+    pub op_id: &'a str,
+    pub prev_deployed_version: Option<String>,
+    pub maint_ver: SemVer3,
+    pub source_git_commit: String,
+    pub need_restart: bool,
+    pub artifact_sha256s: BTreeMap<String, String>,
+}
+
 pub(super) fn append_deploy_ledger_to_sync(
-    opts: &DeployOpts,
-    stage_releases: &Path,
-    op_id: &str,
-    prev_deployed_version: Option<String>,
-    maint_ver: SemVer3,
-    source_git_commit: String,
-    need_restart: bool,
-    artifact_sha256s: BTreeMap<String, String>,
+    input: DeployLedgerSyncInput<'_>,
     sync_pairs: &mut Vec<SyncPair>,
 ) -> anyhow::Result<()> {
+    let DeployLedgerSyncInput {
+        opts,
+        stage_releases,
+        op_id,
+        prev_deployed_version,
+        maint_ver,
+        source_git_commit,
+        need_restart,
+        artifact_sha256s,
+    } = input;
     let ledger_entry = DeploymentLedgerEntry {
         schema: 1,
         deployed_at_utc: maint_core::now_iso_utc(),

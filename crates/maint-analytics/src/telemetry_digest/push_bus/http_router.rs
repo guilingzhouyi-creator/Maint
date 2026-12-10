@@ -1,22 +1,25 @@
 use super::ct_eq_bytes;
 use super::sse::serve_sse_stream;
-use super::PushRuntimeState;
+use super::{CachedOpenBusDigest, PushRuntimeState};
 use crate::telemetry_digest::{
     build_otlp_metrics_json, build_telemetry_asyncapi_3_0_with, build_telemetry_digest_report,
     build_telemetry_json_schema_2020_12, read_latest_push_seq, render_openmetrics_1_0,
-    wire_standards, DigestWindowQuery, QuantitativeCurve,
+    wire_standards, DigestWindowQuery, MaintTelemetryDigestV1, QuantitativeCurve,
 };
 use maint_core::config::TelemetryDigestCfg;
 use maint_core::store::RollingStore;
 use maint_core::sync::read_json_no_bom;
-use maint_core::{HomePaths, OutPaths};
+use maint_core::{
+    new_op_id, now_iso_utc, redact_text_cow, HomePaths, NdjsonFrameV1, OutPaths, StreamFrameKind,
+    STREAM_SCHEMA_V1,
+};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_HTTP_HDR_BYTES: usize = 16 * 1024;
 
@@ -66,51 +69,9 @@ pub fn filter_curves_by_domain(
         .collect()
 }
 
-const OPEN_BUS_DISCOVERY_TEMPLATE: &str = r#"{
-  "ok": true,
-  "schemaVersion": "1.0",
-  "protocols": [
-    "cloudevents/1.0",
-    "openmetrics/1.0",
-    "otlp-http-json/1.0",
-    "json-schema/2020-12",
-    "asyncapi/3.0",
-    "mcp/2025-11-25"
-  ],
-  "mcpResources": [
-    "maint://runtime/daemons",
-    "maint://config/capabilities",
-    "maint://config/domains",
-    "maint://config/catalog",
-    "maint://extensions/topology",
-    "maint://reports/audit-latest",
-    "maint://reports/autogc-latest",
-    "maint://reports/memcache",
-    "maint://reports/gc-trend",
-    "maint://reports/audit-history",
-    "maint://reports/logs",
-    "maint://logs/health",
-    "maint://telemetry/endpoints",
-    "maint://telemetry/snapshot",
-    "maint://telemetry/series",
-    "maint://telemetry/openmetrics",
-    "maint://telemetry/otlp-metrics",
-    "maint://telemetry/push-stream",
-    "maint://telemetry/schema",
-    "maint://telemetry/asyncapi"
-  ],
-  "cloudEventTypes": [
-    "dev.maint.telemetry.connected.v1",
-    "dev.maint.telemetry.digest.ready.v1",
-    "dev.maint.telemetry.audit.completed.v1",
-    "dev.maint.telemetry.gc.completed.v1",
-    "dev.maint.telemetry.config.reloaded.v1",
-    "dev.maint.telemetry.log.alert.v1"
-  ],
-  "enableHint": "maint config patch --target logging_policy --pointer /telemetryDigest/push/sse_enabled --json-value true --approve"
-}"#;
+const OPEN_BUS_DISCOVERY_TEMPLATE: &str = r#"{"ok":true,"schemaVersion":"1.0","protocols":["cloudevents/1.0","openmetrics/1.0","otlp-http-json/1.0","json-schema/2020-12","asyncapi/3.0","mcp/2025-11-25"],"mcpResources":["maint://runtime/daemons","maint://config/capabilities","maint://config/domains","maint://config/catalog","maint://extensions/topology","maint://reports/audit-latest","maint://reports/autogc-latest","maint://reports/memcache","maint://reports/gc-trend","maint://reports/audit-history","maint://reports/logs","maint://logs/health","maint://telemetry/endpoints","maint://telemetry/snapshot","maint://telemetry/series","maint://telemetry/openmetrics","maint://telemetry/otlp-metrics","maint://telemetry/push-stream","maint://telemetry/schema","maint://telemetry/asyncapi"],"cloudEventTypes":["dev.maint.telemetry.connected.v1","dev.maint.telemetry.digest.ready.v1","dev.maint.telemetry.audit.completed.v1","dev.maint.telemetry.gc.completed.v1","dev.maint.telemetry.config.reloaded.v1","dev.maint.telemetry.log.alert.v1"],"enableHint":"maint config patch --target logging_policy --pointer /telemetryDigest/push/sse_enabled --json-value true --approve"}"#;
 
-const OPEN_BUS_ROUTES: [(&str, &str); 22] = [
+const OPEN_BUS_ROUTES: [(&str, &str); 25] = [
     ("health", "/v1/telemetry/health"),
     ("discovery", "/v1/telemetry/discovery"),
     ("mcp", "/mcp"),
@@ -124,6 +85,7 @@ const OPEN_BUS_ROUTES: [(&str, &str); 22] = [
         "/v1/telemetry/stream{?lastEventId,types,includeSnapshot}",
     ),
     ("schema", "/v1/telemetry/schema"),
+    ("openapi", "/v1/telemetry/openapi.json"),
     ("asyncapi", "/v1/telemetry/asyncapi"),
     ("openmetrics", "/metrics"),
     ("otlpMetrics", "/v1/otlp/metrics"),
@@ -137,6 +99,14 @@ const OPEN_BUS_ROUTES: [(&str, &str); 22] = [
     (
         "reportsLogs",
         "/v1/reports/logs{?hours,domain,level,component,opId,traceId,compact}",
+    ),
+    (
+        "streamsLogs",
+        "/v1/streams/logs{?hours,level,domain,component,limit,cursor}",
+    ),
+    (
+        "streamsAuditHistory",
+        "/v1/streams/audit-history{?afterSeq,limit}",
     ),
     ("logsHealth", "/v1/logs/health"),
     ("otlpLogs", "/v1/otlp/logs{?hours,limit}"),
@@ -237,12 +207,12 @@ pub fn parse_digest_window_query(target: &str) -> DigestWindowQuery {
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>, bool)> {
-    let mut acc = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 1024];
+    let mut acc = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 4096];
     let mut header_end = None;
     loop {
         match stream.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) | Err(_) => break,
             Ok(n) => {
                 let take = n.min(MAX_HTTP_HDR_BYTES.saturating_sub(acc.len()));
                 acc.extend_from_slice(&chunk[..take]);
@@ -258,8 +228,6 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>, bool)> 
                     break;
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(_) => break,
         }
     }
     if acc.is_empty() {
@@ -290,10 +258,8 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, Vec<u8>, bool)> 
     while body.len() < content_len {
         let want = (content_len - body.len()).min(chunk.len());
         match stream.read(&mut chunk[..want]) {
-            Ok(0) => break,
+            Ok(0) | Err(_) => break,
             Ok(n) => body.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(_) => break,
         }
     }
     Some((head_txt, body, false))
@@ -304,6 +270,159 @@ fn is_loopback_origin(origin: &str) -> bool {
     low.starts_with("http://127.0.0.1")
         || low.starts_with("http://localhost")
         || low.starts_with("http://[::1]")
+}
+
+fn is_loopback_host_header(host: &str) -> bool {
+    let low = host.trim().to_ascii_lowercase();
+    if low == "127.0.0.1"
+        || low.starts_with("127.0.0.1:")
+        || low == "localhost"
+        || low.starts_with("localhost:")
+        || low == "[::1]"
+        || low.starts_with("[::1]:")
+    {
+        return true;
+    }
+    false
+}
+
+fn write_http_err_json(
+    stream: &mut TcpStream,
+    status: &str,
+    error_code: &str,
+    message: &str,
+    cors_origin: Option<&str>,
+) {
+    let clean = redact_text_cow(message);
+    let payload = json!({
+        "ok": false,
+        "errorCode": error_code,
+        "error": clean.as_ref(),
+        "message": clean.as_ref(),
+        "retryable": false,
+    });
+    write_json_response(stream, status, &payload, cors_origin);
+}
+
+fn get_or_build_cached_digest(
+    shared: &PushRuntimeState,
+    q: &DigestWindowQuery,
+    query_key: &str,
+) -> maint_core::error::Result<Arc<MaintTelemetryDigestV1>> {
+    let seq = shared.latest_seq.load(Ordering::Relaxed);
+    if let Ok(guard) = shared.snapshot_cache.lock() {
+        if let Some(ref c) = *guard {
+            if c.seq == seq
+                && c.query_key == query_key
+                && c.built_at.elapsed() < Duration::from_secs(2)
+            {
+                return Ok(Arc::clone(&c.digest));
+            }
+        }
+    }
+    let built = build_telemetry_digest_report(&shared.out_dir, &shared.main_dir, q, None, false)?;
+    let arc = Arc::new(built.digest);
+    if let Ok(mut guard) = shared.snapshot_cache.lock() {
+        *guard = Some(CachedOpenBusDigest {
+            seq,
+            query_key: query_key.to_owned(),
+            built_at: Instant::now(),
+            digest: Arc::clone(&arc),
+        });
+    }
+    Ok(arc)
+}
+
+fn build_open_bus_openapi_3_1(base_ep: &str) -> Value {
+    let mut paths = serde_json::Map::with_capacity(OPEN_BUS_ROUTES.len());
+    for &(name, raw_tmpl) in &OPEN_BUS_ROUTES {
+        let p = raw_tmpl.split('{').next().unwrap_or(raw_tmpl);
+        if p == "/mcp" {
+            paths.insert(
+                p.to_owned(),
+                json!({
+                    "post": {
+                        "operationId": "mcpPost",
+                        "summary": "MCP 2025-11-25 Streamable HTTP JSON-RPC endpoint (T0 read-only)",
+                        "responses": { "200": { "description": "JSON-RPC response or SSE stream" } }
+                    },
+                    "delete": {
+                        "operationId": "mcpSessionDelete",
+                        "summary": "Terminate active Mcp-Session-Id",
+                        "responses": { "204": { "description": "Session terminated" } }
+                    }
+                }),
+            );
+        } else {
+            paths.insert(
+                p.to_owned(),
+                json!({
+                    "get": {
+                        "operationId": name,
+                        "summary": format!("Open Bus GET `{name}` endpoint"),
+                        "responses": { "200": { "description": "OK" } }
+                    }
+                }),
+            );
+        }
+    }
+    json!({
+        "openapi": "3.1.0",
+        "info": {
+            "title": "Maint Open Telemetry Bus",
+            "version": env!("CARGO_PKG_VERSION"),
+            "description": "Headless loopback HTTP/1.1 + SSE + Streamable MCP observability and streaming API."
+        },
+        "servers": [{ "url": base_ep }],
+        "paths": Value::Object(paths)
+    })
+}
+
+fn write_chunked_ndjson_head(stream: &mut TcpStream, cors_origin: Option<&str>) -> bool {
+    let mut hdr = String::from(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson; charset=utf-8\r\nTransfer-Encoding: chunked\r\nCache-Control: no-cache\r\nConnection: close\r\n",
+    );
+    if let Some(org) = cors_origin {
+        hdr.push_str(&format!(
+            "Access-Control-Allow-Origin: {org}\r\nVary: Origin\r\n"
+        ));
+    }
+    hdr.push_str("\r\n");
+    stream.write_all(hdr.as_bytes()).is_ok()
+}
+
+fn write_http_chunk(stream: &mut TcpStream, data: &[u8]) -> bool {
+    if data.is_empty() {
+        return true;
+    }
+    let prefix = format!("{:x}\r\n", data.len());
+    stream.write_all(prefix.as_bytes()).is_ok()
+        && stream.write_all(data).is_ok()
+        && stream.write_all(b"\r\n").is_ok()
+}
+
+fn write_ndjson_frame_chunk<T: serde::Serialize>(
+    stream: &mut TcpStream,
+    op_id: &str,
+    seq: &mut u64,
+    kind: StreamFrameKind,
+    payload: &T,
+) -> bool {
+    *seq = seq.saturating_add(1);
+    let ts = now_iso_utc();
+    let frame = NdjsonFrameV1 {
+        schema: STREAM_SCHEMA_V1,
+        frame: kind,
+        seq: *seq,
+        ts: &ts,
+        op_id,
+        payload,
+    };
+    let Ok(mut line) = serde_json::to_vec(&frame) else {
+        return false;
+    };
+    line.push(b'\n');
+    write_http_chunk(stream, &line)
 }
 
 pub(super) fn handle_http_conn(
@@ -331,9 +450,12 @@ pub(super) fn handle_http_conn(
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("/");
 
+    shared.http_requests_total.fetch_add(1, Ordering::Relaxed);
     let mut auth_header: Option<String> = None;
     let mut last_event_id: Option<u64> = None;
     let mut origin_header: Option<String> = None;
+    let mut host_header: Option<String> = None;
+    let mut accept_header: Option<String> = None;
     let mut mcp_session_header: Option<String> = None;
     for ln in lines {
         if ln.trim().is_empty() {
@@ -346,18 +468,36 @@ pub(super) fn handle_http_conn(
                 last_event_id = v.trim().parse::<u64>().ok();
             } else if k.eq_ignore_ascii_case("origin") {
                 origin_header = Some(v.trim().to_owned());
+            } else if k.eq_ignore_ascii_case("host") {
+                host_header = Some(v.trim().to_owned());
+            } else if k.eq_ignore_ascii_case("accept") {
+                accept_header = Some(v.trim().to_owned());
             } else if k.eq_ignore_ascii_case("mcp-session-id") {
                 mcp_session_header = Some(v.trim().to_owned());
             }
         }
     }
-    if let Some(ref org) = origin_header {
-        if !org.is_empty() && !is_loopback_origin(org) {
-            write_http_response(
+    if let Some(ref host) = host_header {
+        if !host.is_empty() && !is_loopback_host_header(host) {
+            shared.http_rejected_total.fetch_add(1, Ordering::Relaxed);
+            write_http_err_json(
                 &mut stream,
                 "403 Forbidden",
-                "application/json; charset=utf-8",
-                br#"{"ok":false,"error":"forbidden_origin"}"#,
+                "E_FORBIDDEN_HOST",
+                "forbidden_host_dns_rebinding",
+                None,
+            );
+            return;
+        }
+    }
+    if let Some(ref org) = origin_header {
+        if !org.is_empty() && !is_loopback_origin(org) {
+            shared.http_rejected_total.fetch_add(1, Ordering::Relaxed);
+            write_http_err_json(
+                &mut stream,
+                "403 Forbidden",
+                "E_FORBIDDEN_ORIGIN",
+                "forbidden_origin",
                 None,
             );
             return;
@@ -377,11 +517,12 @@ pub(super) fn handle_http_conn(
     }
     let path = target.split('?').next().unwrap_or("/");
     if payload_too_large {
-        write_http_response(
+        shared.http_rejected_total.fetch_add(1, Ordering::Relaxed);
+        write_http_err_json(
             &mut stream,
             "413 Payload Too Large",
-            "application/json; charset=utf-8",
-            br#"{"ok":false,"error":"payload_too_large"}"#,
+            "E_PAYLOAD_TOO_LARGE",
+            "payload_too_large",
             cors_origin,
         );
         return;
@@ -391,11 +532,12 @@ pub(super) fn handle_http_conn(
         _ => method == "GET",
     };
     if !method_allowed {
-        write_http_response(
+        shared.http_rejected_total.fetch_add(1, Ordering::Relaxed);
+        write_http_err_json(
             &mut stream,
             "405 Method Not Allowed",
-            "application/json",
-            br#"{"ok":false,"error":"method_not_allowed"}"#,
+            "E_METHOD_NOT_ALLOWED",
+            "method_not_allowed",
             cors_origin,
         );
         return;
@@ -412,11 +554,12 @@ pub(super) fn handle_http_conn(
             .as_deref()
             .is_some_and(|hdr| ct_eq_bytes(hdr.as_bytes(), expected.as_bytes()));
         if !authorized {
-            write_http_response(
+            shared.http_rejected_total.fetch_add(1, Ordering::Relaxed);
+            write_http_err_json(
                 &mut stream,
                 "401 Unauthorized",
-                "application/json",
-                br#"{"ok":false,"error":"unauthorized"}"#,
+                "E_UNAUTHORIZED",
+                "unauthorized",
                 cors_origin,
             );
             return;
@@ -424,11 +567,11 @@ pub(super) fn handle_http_conn(
     }
 
     if !cfg_snap.enabled && path != "/v1/telemetry/health" && path != "/mcp" {
-        write_http_response(
+        write_http_err_json(
             &mut stream,
             "503 Service Unavailable",
-            "application/json; charset=utf-8",
-            br#"{"ok":false,"error":"telemetry_digest_disabled"}"#,
+            "E_SERVICE_DISABLED",
+            "telemetry_digest_disabled",
             cors_origin,
         );
         return;
@@ -436,6 +579,11 @@ pub(super) fn handle_http_conn(
 
     if path == "/mcp" {
         if method == "DELETE" {
+            if let Some(ref sid) = mcp_session_header {
+                if let Ok(mut map) = shared.mcp_sessions.lock() {
+                    map.remove(sid);
+                }
+            }
             write_http_response(
                 &mut stream,
                 "204 No Content",
@@ -456,6 +604,43 @@ pub(super) fn handle_http_conn(
             ep.as_deref(),
             pipe.as_deref(),
         );
+        if let Ok(mut map) = shared.mcp_sessions.lock() {
+            let now = Instant::now();
+            if map.len() >= 64 {
+                map.retain(|_, t| now.duration_since(*t) < Duration::from_secs(1800));
+                if map.len() >= 64 {
+                    if let Some(oldest_k) =
+                        map.iter().min_by_key(|(_, t)| **t).map(|(k, _)| k.clone())
+                    {
+                        map.remove(&oldest_k);
+                    }
+                }
+            }
+            map.insert(out.session_id.clone(), now);
+        }
+        let wants_sse = accept_header
+            .as_deref()
+            .is_some_and(|a| a.to_ascii_lowercase().contains("text/event-stream"));
+        if wants_sse && !out.is_notification && out.status == "200 OK" {
+            let mut sse_body = String::from("event: message\ndata: ");
+            sse_body.push_str(&String::from_utf8_lossy(&out.body));
+            sse_body.push_str("\n\n");
+            let mut hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nMcp-Session-Id: {}\r\nMcp-Protocol-Version: 2025-11-25\r\nConnection: close\r\n",
+                sse_body.len(),
+                out.session_id
+            );
+            if let Some(org) = cors_origin {
+                hdr.push_str(&format!(
+                    "Access-Control-Allow-Origin: {org}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID\r\nVary: Origin\r\n"
+                ));
+            }
+            hdr.push_str("\r\n");
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(sse_body.as_bytes());
+            let _ = stream.flush();
+            return;
+        }
         let mut hdr = format!(
             "HTTP/1.1 {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nMcp-Session-Id: {}\r\nMcp-Protocol-Version: 2025-11-25\r\nConnection: close\r\n",
             out.status,
@@ -498,7 +683,14 @@ pub(super) fn handle_http_conn(
                 "sseRequireBearer": cfg_snap.push.sse_require_bearer,
                 "tokenFile": outp.telemetry_push_token_file().display().to_string(),
                 "discoveryPath": "/v1/telemetry/discovery",
+                "openapiPath": "/v1/telemetry/openapi.json",
                 "runtimeStatusPath": "/v1/runtime/daemons",
+                "metrics": {
+                    "httpRequestsTotal": shared.http_requests_total.load(Ordering::Relaxed),
+                    "httpRejectedTotal": shared.http_rejected_total.load(Ordering::Relaxed),
+                    "activeSseClients": shared.active_sse_clients.load(Ordering::Relaxed),
+                    "activeHttpConns": shared.active_http_conns.load(Ordering::Relaxed),
+                }
             });
             write_json_response(&mut stream, "200 OK", &payload, cors_origin);
         }
@@ -516,63 +708,80 @@ pub(super) fn handle_http_conn(
         }
         "/metrics" => {
             if !cfg_snap.openmetrics_enabled {
-                write_http_response(
+                write_http_err_json(
                     &mut stream,
                     "404 Not Found",
-                    "application/json",
-                    br#"{"ok":false,"error":"openmetrics_disabled"}"#,
+                    "E_FEATURE_DISABLED",
+                    "openmetrics_disabled",
                     cors_origin,
                 );
                 return;
             }
             let q = parse_digest_window_query(target);
-            match build_telemetry_digest_report(&shared.out_dir, &shared.main_dir, &q, None, false)
-            {
-                Ok(built) => {
-                    let body = render_openmetrics_1_0(&built.digest).into_bytes();
+            match get_or_build_cached_digest(&shared, &q, target) {
+                Ok(digest) => {
+                    let mut body = render_openmetrics_1_0(&digest);
+                    let extra = format!(
+                        "# TYPE maint_openbus_http_requests_total counter\nmaint_openbus_http_requests_total {}\n# TYPE maint_openbus_http_rejected_total counter\nmaint_openbus_http_rejected_total {}\n# TYPE maint_openbus_active_sse_clients gauge\nmaint_openbus_active_sse_clients {}\n",
+                        shared.http_requests_total.load(Ordering::Relaxed),
+                        shared.http_rejected_total.load(Ordering::Relaxed),
+                        shared.active_sse_clients.load(Ordering::Relaxed),
+                    );
+                    body.push_str(&extra);
                     write_http_response(
                         &mut stream,
                         "200 OK",
                         "application/openmetrics-text; version=1.0.0; charset=utf-8",
-                        &body,
+                        body.as_bytes(),
                         cors_origin,
                     );
                 }
-                Err(e) => write_json_response(
+                Err(e) => write_http_err_json(
                     &mut stream,
                     "400 Bad Request",
-                    &json!({ "ok": false, "error": e.to_string() }),
+                    "E_DIGEST_QUERY",
+                    &e.to_string(),
                     cors_origin,
                 ),
             }
         }
         "/v1/otlp/metrics" => {
             if !cfg_snap.otlp_http_json_enabled {
-                write_http_response(
+                write_http_err_json(
                     &mut stream,
                     "404 Not Found",
-                    "application/json",
-                    br#"{"ok":false,"error":"otlp_disabled"}"#,
+                    "E_FEATURE_DISABLED",
+                    "otlp_disabled",
                     cors_origin,
                 );
                 return;
             }
             let q = parse_digest_window_query(target);
-            match build_telemetry_digest_report(&shared.out_dir, &shared.main_dir, &q, None, false)
-            {
-                Ok(built) => write_json_response(
+            match get_or_build_cached_digest(&shared, &q, target) {
+                Ok(digest) => write_json_response(
                     &mut stream,
                     "200 OK",
-                    &build_otlp_metrics_json(&built.digest),
+                    &build_otlp_metrics_json(&digest),
                     cors_origin,
                 ),
-                Err(e) => write_json_response(
+                Err(e) => write_http_err_json(
                     &mut stream,
                     "400 Bad Request",
-                    &json!({ "ok": false, "error": e.to_string() }),
+                    "E_DIGEST_QUERY",
+                    &e.to_string(),
                     cors_origin,
                 ),
             }
+        }
+        "/v1/telemetry/openapi.json" => {
+            let ep = shared.live_endpoint.read().ok().and_then(|g| g.clone());
+            let fallback_ep = format!(
+                "http://{}:{}",
+                cfg_snap.push.resolved_bind_addr(),
+                cfg_snap.push.sse_port
+            );
+            let spec = build_open_bus_openapi_3_1(ep.as_deref().unwrap_or(&fallback_ep));
+            write_json_response(&mut stream, "200 OK", &spec, cors_origin);
         }
         "/v1/telemetry/schema" => {
             if !cfg_snap.schema_discovery_enabled {
@@ -630,34 +839,34 @@ pub(super) fn handle_http_conn(
         "/v1/telemetry/snapshot" | "/v1/telemetry/series" => {
             let q = parse_digest_window_query(target);
             let domain_filter = parse_query_param(target, "domain");
-            match build_telemetry_digest_report(&shared.out_dir, &shared.main_dir, &q, None, false)
-            {
-                Ok(built) => {
+            match get_or_build_cached_digest(&shared, &q, target) {
+                Ok(digest) => {
                     if path == "/v1/telemetry/series" {
                         let filtered =
-                            filter_curves_by_domain(&built.digest.curves, domain_filter.as_deref());
+                            filter_curves_by_domain(&digest.curves, domain_filter.as_deref());
                         write_json_response(
                             &mut stream,
                             "200 OK",
                             &json!({
                                 "ok": true,
-                                "schemaVersion": built.digest.schema_version,
-                                "generatedAtUtc": built.digest.generated_at_utc,
+                                "schemaVersion": digest.schema_version,
+                                "generatedAtUtc": digest.generated_at_utc,
                                 "domainFilter": domain_filter,
-                                "window": built.digest.window,
-                                "kpis": built.digest.kpis,
+                                "window": digest.window,
+                                "kpis": digest.kpis,
                                 "series": filtered,
                             }),
                             cors_origin,
                         );
                     } else {
-                        write_json_response(&mut stream, "200 OK", &built.digest, cors_origin);
+                        write_json_response(&mut stream, "200 OK", digest.as_ref(), cors_origin);
                     }
                 }
-                Err(e) => write_json_response(
+                Err(e) => write_http_err_json(
                     &mut stream,
                     "400 Bad Request",
-                    &json!({ "ok": false, "error": e.to_string() }),
+                    "E_DIGEST_QUERY",
+                    &e.to_string(),
                     cors_origin,
                 ),
             }
@@ -963,6 +1172,185 @@ pub(super) fn handle_http_conn(
                 limit,
             );
             write_json_response(&mut stream, "200 OK", &payload, cors_origin);
+        }
+        "/v1/streams/logs" => {
+            let hours = parse_query_param(target, "hours")
+                .and_then(|s| s.trim().parse::<i64>().ok())
+                .unwrap_or(24)
+                .clamp(1, 24 * 30);
+            let limit = parse_query_param(target, "limit")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(100)
+                .clamp(1, 500);
+            let cursor_idx = parse_query_param(target, "cursor")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let wants_json = accept_header.as_deref().is_some_and(|a| {
+                let l = a.to_ascii_lowercase();
+                l.contains("application/json") && !l.contains("ndjson")
+            }) && parse_query_param(target, "format").as_deref() != Some("ndjson");
+            let opts = crate::logs::LogFilterOpts {
+                hours,
+                levels: parse_query_param(target, "level").into_iter().collect(),
+                components: parse_query_param(target, "component").into_iter().collect(),
+                domains: parse_query_param(target, "domain").into_iter().collect(),
+                include_external: parse_query_bool(target, "includeExternal").unwrap_or(false),
+                source_scope: parse_query_param(target, "scope"),
+                ..Default::default()
+            };
+            match crate::logs::get_maint_log_analytics(
+                Some(&shared.out_dir),
+                &shared.main_dir,
+                &opts,
+            ) {
+                Ok(an) => {
+                    let total = an.recent_warn_errors.len();
+                    let start = cursor_idx.min(total);
+                    let end = start.saturating_add(limit).min(total);
+                    let slice = &an.recent_warn_errors[start..end];
+                    let next_cursor = (end < total).then(|| end.to_string());
+                    if wants_json {
+                        write_json_response(
+                            &mut stream,
+                            "200 OK",
+                            &json!({
+                                "ok": true,
+                                "verdict": an.triage_verdict,
+                                "count": slice.len(),
+                                "total": total,
+                                "limit": limit,
+                                "hasMore": next_cursor.is_some(),
+                                "nextCursor": next_cursor,
+                                "items": slice,
+                            }),
+                            cors_origin,
+                        );
+                    } else if write_chunked_ndjson_head(&mut stream, cors_origin) {
+                        let op_id = new_op_id("buslog");
+                        let mut seq = 0u64;
+                        let _ = write_ndjson_frame_chunk(
+                            &mut stream,
+                            &op_id,
+                            &mut seq,
+                            StreamFrameKind::Meta,
+                            &json!({
+                                "route": "/v1/streams/logs",
+                                "verdict": an.triage_verdict,
+                                "total": total,
+                                "cursor": start,
+                                "limit": limit,
+                            }),
+                        );
+                        for item in slice {
+                            if !write_ndjson_frame_chunk(
+                                &mut stream,
+                                &op_id,
+                                &mut seq,
+                                StreamFrameKind::Item,
+                                item,
+                            ) {
+                                return;
+                            }
+                        }
+                        let _ = write_ndjson_frame_chunk(
+                            &mut stream,
+                            &op_id,
+                            &mut seq,
+                            StreamFrameKind::Summary,
+                            &json!({
+                                "ok": true,
+                                "emitted": slice.len(),
+                                "hasMore": next_cursor.is_some(),
+                                "nextCursor": next_cursor,
+                            }),
+                        );
+                        let _ = stream.write_all(b"0\r\n\r\n");
+                        let _ = stream.flush();
+                    }
+                }
+                Err(e) => write_http_err_json(
+                    &mut stream,
+                    "500 Internal Server Error",
+                    "E_LOGS_STREAM",
+                    &e.to_string(),
+                    cors_origin,
+                ),
+            }
+        }
+        "/v1/streams/audit-history" => {
+            let limit = parse_query_param(target, "limit")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(100)
+                .clamp(1, 500);
+            let after_seq = parse_query_param(target, "afterSeq")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let wants_json = accept_header.as_deref().is_some_and(|a| {
+                let l = a.to_ascii_lowercase();
+                l.contains("application/json") && !l.contains("ndjson")
+            }) && parse_query_param(target, "format").as_deref() != Some("ndjson");
+            let hist_p = OutPaths::new(&shared.out_dir).history_metrics();
+            let all_rows = if hist_p.is_file() {
+                RollingStore::<Value>::new(&hist_p, 0).read_tail(500)
+            } else {
+                Vec::new()
+            };
+            let total = all_rows.len();
+            let start = after_seq.min(total);
+            let end = start.saturating_add(limit).min(total);
+            let slice = &all_rows[start..end];
+            let next_cursor = (end < total).then(|| end.to_string());
+            if wants_json {
+                write_json_response(
+                    &mut stream,
+                    "200 OK",
+                    &json!({
+                        "ok": true,
+                        "count": slice.len(),
+                        "total": total,
+                        "limit": limit,
+                        "hasMore": next_cursor.is_some(),
+                        "nextCursor": next_cursor,
+                        "items": slice,
+                    }),
+                    cors_origin,
+                );
+            } else if write_chunked_ndjson_head(&mut stream, cors_origin) {
+                let op_id = new_op_id("bushist");
+                let mut seq = 0u64;
+                let _ = write_ndjson_frame_chunk(
+                    &mut stream,
+                    &op_id,
+                    &mut seq,
+                    StreamFrameKind::Meta,
+                    &json!({ "route": "/v1/streams/audit-history", "total": total, "afterSeq": start }),
+                );
+                for item in slice {
+                    if !write_ndjson_frame_chunk(
+                        &mut stream,
+                        &op_id,
+                        &mut seq,
+                        StreamFrameKind::Item,
+                        item,
+                    ) {
+                        return;
+                    }
+                }
+                let _ = write_ndjson_frame_chunk(
+                    &mut stream,
+                    &op_id,
+                    &mut seq,
+                    StreamFrameKind::Summary,
+                    &json!({
+                        "ok": true,
+                        "emitted": slice.len(),
+                        "hasMore": next_cursor.is_some(),
+                        "nextCursor": next_cursor,
+                    }),
+                );
+                let _ = stream.write_all(b"0\r\n\r\n");
+                let _ = stream.flush();
+            }
         }
         "/v1/telemetry/stream" => {
             let type_filters = parse_sse_type_filters(target);

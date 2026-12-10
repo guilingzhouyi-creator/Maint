@@ -1,6 +1,6 @@
 use crate::cli_args::CompanionCmd;
 use crate::ops_net_stacks::{load_merged_network_stacks, resolve_policy_upstream_port};
-use crate::protocol::{effective_output_format, print_value, CliOutputFormat};
+use crate::protocol::print_value;
 use maint_core::config::{CompanionSupervisorSpec, OutPaths, Policy};
 use maint_core::network_stacks::{resolve_companion_network_env, NetworkStacksDoc};
 use maint_core::third_party::{
@@ -1241,24 +1241,20 @@ pub(crate) fn execute_companion_report(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_companion(
     action: CompanionCmd,
     main_dir: &Path,
     out_dir: &Path,
-    g_dry: bool,
-    g_approve: bool,
-    g_fmt: Option<CliOutputFormat>,
-    g_agent: bool,
-    g_quiet: bool,
+    ctx: crate::protocol::CliGlobalCtx,
 ) -> anyhow::Result<i32> {
     let policy = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)?
         .policy;
-    let report = execute_companion_report(action, main_dir, out_dir, &policy, g_dry, g_approve)?;
+    let report =
+        execute_companion_report(action, main_dir, out_dir, &policy, ctx.dry_run, ctx.approve)?;
 
-    if !g_quiet {
-        print_value(&report, effective_output_format(g_fmt, g_agent))?;
+    if !ctx.quiet {
+        print_value(&report, ctx.output_format())?;
     }
     Ok(if report.ok { 0 } else { 1 })
 }

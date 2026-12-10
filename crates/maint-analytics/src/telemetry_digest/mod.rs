@@ -53,7 +53,7 @@ mod tests {
         obs.telemetry_digest.timezone_mode = "utc".to_owned();
         assert!(fs::write(
             cfg_dir.join("logging-policy.json"),
-            serde_json::to_string_pretty(&obs).unwrap_or_default()
+            maint_core::to_pretty_json(&obs).unwrap_or_default()
         )
         .is_ok());
 
@@ -211,7 +211,7 @@ mod tests {
         obs.telemetry_digest.compare_previous_period = false;
         assert!(fs::write(
             cfg_dir_no_prev.join("logging-policy.json"),
-            serde_json::to_string_pretty(&obs).unwrap_or_default()
+            maint_core::to_pretty_json(&obs).unwrap_or_default()
         )
         .is_ok());
         let no_prev = compute_telemetry_digest(

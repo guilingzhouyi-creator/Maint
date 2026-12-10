@@ -4,7 +4,7 @@ fn json_pretty<T: Serialize>(
     label: &str,
     value: &T,
 ) -> std::result::Result<(String, String), (i64, String)> {
-    let txt = serde_json::to_string_pretty(value)
+    let txt = maint_core::to_pretty_json(value)
         .map_err(|e| (-32603, format!("serialize {label} error: {e}")))?;
     Ok(("application/json".to_owned(), txt))
 }
@@ -84,6 +84,20 @@ pub(super) fn read_mcp_resource(
         .map(|s| std::sync::Arc::clone(&s.observability))
         .unwrap_or_else(|| std::sync::Arc::new(maint_core::config::LoggingPolicy::default()));
     match uri {
+        "maint://protocol/catalog" => {
+            let prof_lbl = match pol.mcp.profile.trim() {
+                "core" => "core",
+                "full" => "full",
+                _ => "standard",
+            };
+            json_pretty(
+                "protocol catalog",
+                &maint_core::build_mcp_protocol_catalog_payload(
+                    prof_lbl,
+                    pol.mcp.expose_mutation_tools,
+                ),
+            )
+        }
         "maint://config/capabilities" => json_pretty(
             "capabilities",
             &build_capabilities_payload(main_dir, out_dir),
@@ -542,7 +556,7 @@ fn read_telemetry_resource(
                     "telemetry schema discovery is disabled in logging-policy".to_owned(),
                 ));
             }
-            let txt = serde_json::to_string_pretty(&build_telemetry_json_schema_2020_12())
+            let txt = maint_core::to_pretty_json(&build_telemetry_json_schema_2020_12())
                 .map_err(|e| (-32603, format!("serialize schema error: {e}")))?;
             Ok(("application/schema+json".to_owned(), txt))
         }

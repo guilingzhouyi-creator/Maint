@@ -73,7 +73,7 @@ fn write_or_uac_sync_pairs(
         sync_pairs,
         ..Default::default()
     };
-    write_atomic_utf8(&plan_path, &serde_json::to_string_pretty(&plan)?)?;
+    write_atomic_utf8(&plan_path, &maint_core::to_pretty_json(&plan)?)?;
     let uac_res = launch_uac_batch(&plan_path, 120)?;
     let _ = fs::remove_dir_all(&stage_dir);
     if !uac_res.ok {

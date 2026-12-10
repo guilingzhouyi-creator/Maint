@@ -140,6 +140,7 @@ pub(crate) struct BenchGateOpts {
     pub live_home: PathBuf,
     pub baseline_path: Option<PathBuf>,
     pub sandbox_only: bool,
+    pub binaries_only: bool,
     pub include_live_host_readonly: bool,
     pub skip_micro: bool,
     pub strict_baseline: bool,
