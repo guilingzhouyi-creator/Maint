@@ -66,6 +66,84 @@ pub fn filter_curves_by_domain(
         .collect()
 }
 
+const OPEN_BUS_DISCOVERY_TEMPLATE: &str = r#"{
+  "ok": true,
+  "schemaVersion": "1.0",
+  "protocols": [
+    "cloudevents/1.0",
+    "openmetrics/1.0",
+    "otlp-http-json/1.0",
+    "json-schema/2020-12",
+    "asyncapi/3.0",
+    "mcp/2025-11-25"
+  ],
+  "mcpResources": [
+    "maint://runtime/daemons",
+    "maint://config/capabilities",
+    "maint://config/domains",
+    "maint://config/catalog",
+    "maint://extensions/topology",
+    "maint://reports/audit-latest",
+    "maint://reports/autogc-latest",
+    "maint://reports/memcache",
+    "maint://reports/gc-trend",
+    "maint://reports/audit-history",
+    "maint://reports/logs",
+    "maint://logs/health",
+    "maint://telemetry/endpoints",
+    "maint://telemetry/snapshot",
+    "maint://telemetry/series",
+    "maint://telemetry/openmetrics",
+    "maint://telemetry/otlp-metrics",
+    "maint://telemetry/push-stream",
+    "maint://telemetry/schema",
+    "maint://telemetry/asyncapi"
+  ],
+  "cloudEventTypes": [
+    "dev.maint.telemetry.connected.v1",
+    "dev.maint.telemetry.digest.ready.v1",
+    "dev.maint.telemetry.audit.completed.v1",
+    "dev.maint.telemetry.gc.completed.v1",
+    "dev.maint.telemetry.config.reloaded.v1",
+    "dev.maint.telemetry.log.alert.v1"
+  ],
+  "enableHint": "maint config patch --target logging_policy --pointer /telemetryDigest/push/sse_enabled --json-value true --approve"
+}"#;
+
+const OPEN_BUS_ROUTES: [(&str, &str); 22] = [
+    ("health", "/v1/telemetry/health"),
+    ("discovery", "/v1/telemetry/discovery"),
+    ("mcp", "/mcp"),
+    (
+        "snapshot",
+        "/v1/telemetry/snapshot{?window,bucket,days,hours}",
+    ),
+    ("series", "/v1/telemetry/series{?window,bucket,domain}"),
+    (
+        "streamSse",
+        "/v1/telemetry/stream{?lastEventId,types,includeSnapshot}",
+    ),
+    ("schema", "/v1/telemetry/schema"),
+    ("asyncapi", "/v1/telemetry/asyncapi"),
+    ("openmetrics", "/metrics"),
+    ("otlpMetrics", "/v1/otlp/metrics"),
+    ("runtimeDaemons", "/v1/runtime/daemons"),
+    ("runtimeCapabilities", "/v1/runtime/capabilities"),
+    ("configDomains", "/v1/config/domains"),
+    ("reportsAuditLatest", "/v1/reports/audit-latest"),
+    ("reportsMemcache", "/v1/reports/memcache{?hours}"),
+    ("reportsGcTrend", "/v1/reports/gc-trend"),
+    ("reportsAuditHistory", "/v1/reports/audit-history{?limit}"),
+    (
+        "reportsLogs",
+        "/v1/reports/logs{?hours,domain,level,component,opId,traceId,compact}",
+    ),
+    ("logsHealth", "/v1/logs/health"),
+    ("otlpLogs", "/v1/otlp/logs{?hours,limit}"),
+    ("extensionsTopology", "/v1/extensions/topology"),
+    ("networkCompiled", "/v1/network/compiled"),
+];
+
 /// Build the canonical headless Open Bus discovery payload (`OpenBusDiscoveryV1`) without exposing raw Bearer secrets.
 #[must_use]
 pub fn build_open_bus_discovery_payload(
@@ -81,94 +159,66 @@ pub fn build_open_bus_discovery_payload(
         cfg.push.resolved_bind_addr(),
         cfg.push.sse_port
     );
-    let configured_pipe = cfg.push.resolved_pipe_name().to_owned();
     let seq = read_latest_push_seq(out_dir);
     let token_p = outp.telemetry_push_token_file();
     let base_url = live_endpoint.unwrap_or(&configured_ep);
-    json!({
-        "ok": true,
-        "schemaVersion": "1.0",
-        "maintHome": main_dir.display().to_string(),
-        "outDir": out_dir.display().to_string(),
-        "enabled": cfg.enabled,
-        "sseEnabled": cfg.enabled && cfg.push.enabled && cfg.push.sse_enabled,
-        "namedPipeEnabled": cfg.enabled && cfg.push.enabled && cfg.push.named_pipe_enabled,
-        "endpoint": live_endpoint,
-        "configuredEndpoint": configured_ep,
-        "pipeName": live_pipe,
-        "configuredPipeName": configured_pipe,
-        "latestSeq": seq,
-        "protocols": [
-            "cloudevents/1.0",
-            "openmetrics/1.0",
-            "otlp-http-json/1.0",
-            "json-schema/2020-12",
-            "asyncapi/3.0",
-            "mcp/2025-11-25"
-        ],
-        "auth": {
+
+    let mut routes = serde_json::Map::with_capacity(OPEN_BUS_ROUTES.len());
+    for (key, suffix) in OPEN_BUS_ROUTES {
+        let mut full = String::with_capacity(base_url.len() + suffix.len());
+        full.push_str(base_url);
+        full.push_str(suffix);
+        routes.insert(key.to_owned(), Value::String(full));
+    }
+
+    let mut root: serde_json::Map<String, Value> =
+        serde_json::from_str(OPEN_BUS_DISCOVERY_TEMPLATE).unwrap_or_default();
+    root.insert(
+        "maintHome".to_owned(),
+        Value::String(main_dir.display().to_string()),
+    );
+    root.insert(
+        "outDir".to_owned(),
+        Value::String(out_dir.display().to_string()),
+    );
+    root.insert("enabled".to_owned(), Value::Bool(cfg.enabled));
+    root.insert(
+        "sseEnabled".to_owned(),
+        Value::Bool(cfg.enabled && cfg.push.enabled && cfg.push.sse_enabled),
+    );
+    root.insert(
+        "namedPipeEnabled".to_owned(),
+        Value::Bool(cfg.enabled && cfg.push.enabled && cfg.push.named_pipe_enabled),
+    );
+    root.insert(
+        "endpoint".to_owned(),
+        live_endpoint.map_or(Value::Null, |s| Value::String(s.to_owned())),
+    );
+    root.insert(
+        "configuredEndpoint".to_owned(),
+        Value::String(configured_ep),
+    );
+    root.insert(
+        "pipeName".to_owned(),
+        live_pipe.map_or(Value::Null, |s| Value::String(s.to_owned())),
+    );
+    root.insert(
+        "configuredPipeName".to_owned(),
+        Value::String(cfg.push.resolved_pipe_name().to_owned()),
+    );
+    root.insert("latestSeq".to_owned(), Value::from(seq));
+    root.insert(
+        "auth".to_owned(),
+        json!({
             "bearerRequired": cfg.push.sse_require_bearer,
             "tokenFile": token_p.display().to_string(),
             "tokenFileExists": token_p.is_file(),
             "loopbackCorsOnly": true,
             "methods": ["GET", "POST", "DELETE", "OPTIONS"]
-        },
-        "routes": {
-            "health": format!("{base_url}/v1/telemetry/health"),
-            "discovery": format!("{base_url}/v1/telemetry/discovery"),
-            "mcp": format!("{base_url}/mcp"),
-            "snapshot": format!("{base_url}/v1/telemetry/snapshot{{?window,bucket,days,hours}}"),
-            "series": format!("{base_url}/v1/telemetry/series{{?window,bucket,domain}}"),
-            "streamSse": format!("{base_url}/v1/telemetry/stream{{?lastEventId,types,includeSnapshot}}"),
-            "schema": format!("{base_url}/v1/telemetry/schema"),
-            "asyncapi": format!("{base_url}/v1/telemetry/asyncapi"),
-            "openmetrics": format!("{base_url}/metrics"),
-            "otlpMetrics": format!("{base_url}/v1/otlp/metrics"),
-            "runtimeDaemons": format!("{base_url}/v1/runtime/daemons"),
-            "runtimeCapabilities": format!("{base_url}/v1/runtime/capabilities"),
-            "configDomains": format!("{base_url}/v1/config/domains"),
-            "reportsAuditLatest": format!("{base_url}/v1/reports/audit-latest"),
-            "reportsMemcache": format!("{base_url}/v1/reports/memcache{{?hours}}"),
-            "reportsGcTrend": format!("{base_url}/v1/reports/gc-trend"),
-            "reportsAuditHistory": format!("{base_url}/v1/reports/audit-history{{?limit}}"),
-            "reportsLogs": format!("{base_url}/v1/reports/logs{{?hours,domain,level,component,opId,traceId,compact}}"),
-            "logsHealth": format!("{base_url}/v1/logs/health"),
-            "otlpLogs": format!("{base_url}/v1/otlp/logs{{?hours,limit}}"),
-            "extensionsTopology": format!("{base_url}/v1/extensions/topology"),
-            "networkCompiled": format!("{base_url}/v1/network/compiled")
-        },
-        "mcpResources": [
-            "maint://runtime/daemons",
-            "maint://config/capabilities",
-            "maint://config/domains",
-            "maint://config/catalog",
-            "maint://extensions/topology",
-            "maint://reports/audit-latest",
-            "maint://reports/autogc-latest",
-            "maint://reports/memcache",
-            "maint://reports/gc-trend",
-            "maint://reports/audit-history",
-            "maint://reports/logs",
-            "maint://logs/health",
-            "maint://telemetry/endpoints",
-            "maint://telemetry/snapshot",
-            "maint://telemetry/series",
-            "maint://telemetry/openmetrics",
-            "maint://telemetry/otlp-metrics",
-            "maint://telemetry/push-stream",
-            "maint://telemetry/schema",
-            "maint://telemetry/asyncapi"
-        ],
-        "cloudEventTypes": [
-            "dev.maint.telemetry.connected.v1",
-            "dev.maint.telemetry.digest.ready.v1",
-            "dev.maint.telemetry.audit.completed.v1",
-            "dev.maint.telemetry.gc.completed.v1",
-            "dev.maint.telemetry.config.reloaded.v1",
-            "dev.maint.telemetry.log.alert.v1"
-        ],
-        "enableHint": "maint config patch --target logging_policy --pointer /telemetryDigest/push/sse_enabled --json-value true --approve"
-    })
+        }),
+    );
+    root.insert("routes".to_owned(), Value::Object(routes));
+    Value::Object(root)
 }
 
 #[must_use]

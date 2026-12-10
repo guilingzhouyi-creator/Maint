@@ -1,10 +1,12 @@
 use serde_json::{json, Value};
 
-fn base_output_schema(extra_props: Value) -> Value {
-    let mut props = serde_json::Map::new();
+fn base_output_schema(fields: &[(&str, &str)]) -> Value {
+    let mut props = serde_json::Map::with_capacity(fields.len() + 1);
     props.insert("ok".to_owned(), json!({ "type": "boolean" }));
-    if let Value::Object(m) = extra_props {
-        props.extend(m);
+    for &(name, ty) in fields {
+        let mut entry = serde_json::Map::with_capacity(1);
+        entry.insert("type".to_owned(), Value::String(ty.to_owned()));
+        props.insert(name.to_owned(), Value::Object(entry));
     }
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -16,81 +18,81 @@ fn base_output_schema(extra_props: Value) -> Value {
 }
 
 pub(super) fn out_schema_maintain() -> Value {
-    base_output_schema(json!({
-        "action": { "type": "string" },
-        "dryRun": { "type": "boolean" },
-        "reclaimableGb": { "type": "number" },
-        "reclaimedMb": { "type": "number" },
-        "watermark": { "type": "string" },
-        "verdict": { "type": "string" }
-    }))
+    base_output_schema(&[
+        ("action", "string"),
+        ("dryRun", "boolean"),
+        ("reclaimableGb", "number"),
+        ("reclaimedMb", "number"),
+        ("watermark", "string"),
+        ("verdict", "string"),
+    ])
 }
 
 pub(super) fn out_schema_zones() -> Value {
-    base_output_schema(json!({
-        "action": { "type": "string" },
-        "dryRun": { "type": "boolean" },
-        "persisted": { "type": "boolean" },
-        "zones": { "type": "array" },
-        "rules": { "type": "array" },
-        "candidates": { "type": "array" }
-    }))
+    base_output_schema(&[
+        ("action", "string"),
+        ("dryRun", "boolean"),
+        ("persisted", "boolean"),
+        ("zones", "array"),
+        ("rules", "array"),
+        ("candidates", "array"),
+    ])
 }
 
 pub(super) fn out_schema_apply_plan() -> Value {
-    base_output_schema(json!({
-        "dryRun": { "type": "boolean" },
-        "appliedCount": { "type": "integer" },
-        "skippedCount": { "type": "integer" },
-        "reclaimedMb": { "type": "number" },
-        "rollbackManifestPath": { "type": "string" }
-    }))
+    base_output_schema(&[
+        ("dryRun", "boolean"),
+        ("appliedCount", "integer"),
+        ("skippedCount", "integer"),
+        ("reclaimedMb", "number"),
+        ("rollbackManifestPath", "string"),
+    ])
 }
 
 pub(super) fn out_schema_rollback_plan() -> Value {
-    base_output_schema(json!({
-        "dryRun": { "type": "boolean" },
-        "restoredCount": { "type": "integer" },
-        "failedCount": { "type": "integer" }
-    }))
+    base_output_schema(&[
+        ("dryRun", "boolean"),
+        ("restoredCount", "integer"),
+        ("failedCount", "integer"),
+    ])
 }
 
 pub(super) fn out_schema_net_config() -> Value {
-    base_output_schema(json!({
-        "action": { "type": "string" },
-        "dryRun": { "type": "boolean" },
-        "persisted": { "type": "boolean" },
-        "preset": { "type": "string" },
-        "hotReloadSignaled": { "type": "object" }
-    }))
+    base_output_schema(&[
+        ("action", "string"),
+        ("dryRun", "boolean"),
+        ("persisted", "boolean"),
+        ("preset", "string"),
+        ("hotReloadSignaled", "object"),
+    ])
 }
 
 pub(super) fn out_schema_inspect() -> Value {
-    base_output_schema(json!({
-        "target": { "type": "string" },
-        "version": { "type": "string" },
-        "binaryStale": { "type": "boolean" },
-        "exists": { "type": "boolean" },
-        "collisionCount": { "type": "integer" },
-        "report": { "type": "object" }
-    }))
+    base_output_schema(&[
+        ("target", "string"),
+        ("version", "string"),
+        ("binaryStale", "boolean"),
+        ("exists", "boolean"),
+        ("collisionCount", "integer"),
+        ("report", "object"),
+    ])
 }
 
 pub(super) fn out_schema_tasks() -> Value {
-    base_output_schema(json!({
-        "action": { "type": "string" },
-        "dryRun": { "type": "boolean" },
-        "tasks": { "type": "array" },
-        "healthyCount": { "type": "integer" }
-    }))
+    base_output_schema(&[
+        ("action", "string"),
+        ("dryRun", "boolean"),
+        ("tasks", "array"),
+        ("healthyCount", "integer"),
+    ])
 }
 
 pub(super) fn out_schema_extensions() -> Value {
-    base_output_schema(json!({
-        "action": { "type": "string" },
-        "dryRun": { "type": "boolean" },
-        "persisted": { "type": "boolean" },
-        "adapters": { "type": "array" },
-        "companions": { "type": "array" }
-    }))
+    base_output_schema(&[
+        ("action", "string"),
+        ("dryRun", "boolean"),
+        ("persisted", "boolean"),
+        ("adapters", "array"),
+        ("companions", "array"),
+    ])
 }
