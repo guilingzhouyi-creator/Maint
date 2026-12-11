@@ -6,19 +6,30 @@
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-11
+
 ### 新增能力（Added）
 - **门禁与 Hooks 对齐升级（`maint-dev`、`.githooks/`、`.ast-grep/rules/`、`justfile`）**：
   - 在 `maint-dev` 新增 `docs-verify` 子命令与 `check_workspace_crate_area_parity` 工作区覆盖校验，补充 `maint-analytics --no-default-features` 依赖隔离检查，并在变更日志/发行区域分类器补全 `maint-sessions`、`maint-ops` 与 `maint-dev`。
   - 新增 3 条 `severity: error` 结构化 AST 规则（`no-unscoped-adapter-none`、`no-value-rolling-store`、`no-hardcoded-log-rotation`），在 `ssot_drift` 增补 `safe_clean_categories_ssot_stays_consistent_with_cleanup_rules`，并同步加固 `.githooks/{commit-msg,pre-commit}` 与 `justfile` `contracts` / `isolation-audit`。
 
-### 架构与变更（Changed）
-- **配置链路闭环与 SSOT 收口泛化（全工作区）**：
-  - 贯通 `Policy`、`NetworkConfig`、`CatalogOverridesDoc`、`LoggingPolicy`、`RuntimePoolsCfg`、`DeployPipelineCfg`、`HttpClientPolicyCfg`、`AutoGcCfg`、`WslGovCfg`、`ProtobufWireMapSpec` 与 `ManagedResourceSpec::circuit_policy()` 的执行透传，修复 `HOST_LOCAL_POLICY_POINTERS` 指针列表与守护进程 `tz_log` 路径解析，消除无作用域 `resolve_effective_adapters_for_home(..., None)` 旁路。
-  - 将 `DEFAULT_BUILD_TOOL_NAMES`、`DEFAULT_WSL_COMPUTE_WORKER_COMMS`、`DEFAULT_LZX_EST_SAVINGS_RATIO`（`0.65`）、`DEFAULT_SAFE_PROGRAM_CACHE_SUBDIRS`、`is_safe_cache_leaf_segment`、`DEFAULT_SQLITE_READONLY_TIMEOUT_MS` 与 `all_t1_safe_clean_categories` 统一收敛至核心 SSOT，清除残留代理名/内存硬编码字面量，并对齐 `README*.md` 与 `CONTRIBUTING*.md` 工具链说明。
+- **workspace**: close config wiring, harden gates, optimize DOD & align Rust 1.100.1 (`7afa794`)
+  - Upgrade .githooks, justfile, maint-dev docs-verify/compat, and 3 error-level ast-grep rules
+  - Close Policy/NetworkConfig/LoggingPolicy/CatalogOverridesDoc/ProtobufWireMapSpec execution paths and consolidate SSOT tables
+  - Cache static MCP/OTLP schemas, replace untyped RollingStore<Value>, batch SQLite writes & reuse MFT_ENUM_SLAB
+  - Validate under rustc 1.100.1, bump sha2 0.11 + rusqlite 0.44, drop duplicate cpufeatures v0.2.17, and sync README/CONTRIBUTING/CHANGELOG
 
 ### 性能优化（Performance）
 - **热路径 DOD、零分配与批量化（`maint-core`、`maint-win32`、`maint-sessions`、`maint-analytics`、`maint-ops`）**：
   - 采用 `OnceLock` 缓存 MCP 与遥测静态 Schema，以零分配 `JsonByteCounter` 计算载荷长度；全面替换 `RollingStore<Value>` 为强类型 `PrevHistoryRow` / `DigestHistoryEntry`；消除 `subagent_gc` O(N^2) 查找、重复目录扫描与重复网关探针；启用时间窗截断趋势读取、SQLite 事务批写（`record_wof_skips_batch`、`archive.rs`）、缓冲 JSONL 导出与线程局部 `MFT_ENUM_SLAB` 复用。
+
+- **analytics**: hoist env prefix lookup out of build_usn_dirty_zone_mask hot loop (`877ef5c`)
+  - Resolve TOOLCHAIN_CACHE_ENV_KEYS lazily at most once per call and short-circuit once ZONE_BIT_DEV_DRIVE is set
+
+### 架构与变更（Changed）
+- **配置链路闭环与 SSOT 收口泛化（全工作区）**：
+  - 贯通 `Policy`、`NetworkConfig`、`CatalogOverridesDoc`、`LoggingPolicy`、`RuntimePoolsCfg`、`DeployPipelineCfg`、`HttpClientPolicyCfg`、`AutoGcCfg`、`WslGovCfg`、`ProtobufWireMapSpec` 与 `ManagedResourceSpec::circuit_policy()` 的执行透传，修复 `HOST_LOCAL_POLICY_POINTERS` 指针列表与守护进程 `tz_log` 路径解析，消除无作用域 `resolve_effective_adapters_for_home(..., None)` 旁路。
+  - 将 `DEFAULT_BUILD_TOOL_NAMES`、`DEFAULT_WSL_COMPUTE_WORKER_COMMS`、`DEFAULT_LZX_EST_SAVINGS_RATIO`（`0.65`）、`DEFAULT_SAFE_PROGRAM_CACHE_SUBDIRS`、`is_safe_cache_leaf_segment`、`DEFAULT_SQLITE_READONLY_TIMEOUT_MS` 与 `all_t1_safe_clean_categories` 统一收敛至核心 SSOT，清除残留代理名/内存硬编码字面量，并对齐 `README*.md` 与 `CONTRIBUTING*.md` 工具链说明。
 
 ### 工程与流水线（CI & Build）
 - **工具链与依赖供应链对齐（`rustc 1.100.1`、`sha2 0.11`、`rusqlite 0.44`）**：
