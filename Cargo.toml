@@ -91,7 +91,7 @@ sha2 = "0.10"
 tempfile = "3.27"
 thiserror = "2.0"
 windows = "0.62"
-windows-sys = "0.61"
+windows-sys = "0.101"
 winreg = "0.56"
 ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 
