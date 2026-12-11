@@ -186,7 +186,10 @@ pub(super) fn scan_agent_archive_dirs(
         total_physical_mb: mb_f(total_physical),
         compact_count: comp_paths.len(),
         compact_target_logical_mb: cl_mb,
-        compact_est_saved_mb: round_n(cl_mb * 0.75, 1),
+        compact_est_saved_mb: round_n(
+            cl_mb * maint_core::config::catalog::DEFAULT_LZX_EST_SAVINGS_RATIO,
+            1,
+        ),
         compact_paths: comp_paths,
         prune_files_count: prune_files.len(),
         prune_physical_mb: mb_f(prune_physical),
@@ -319,6 +322,7 @@ pub(super) fn collect_by_adapter_specs(
 
         match driver.as_str() {
             "antigravity" | "protobuf_plus_jsonl" => {
+                let wire_map = spec.parser.as_ref().and_then(|p| p.pb_spec.as_ref());
                 let mut ctx = AntigravityCollectCtx {
                     agent_name: &spec.id,
                     base_dir: &base_dir,
@@ -334,6 +338,7 @@ pub(super) fn collect_by_adapter_specs(
                     active_conv: args.active_conv,
                     ledger_sess_map: args.ledger_sess_map,
                     workspace_norm: args.workspace_norm,
+                    wire_map,
                 };
                 let (r, s) = collect_antigravity_family(&mut ctx);
                 all_rows.extend(r);

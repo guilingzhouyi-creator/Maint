@@ -391,6 +391,9 @@ fn evaluate_compat_workspace_with_spec(
     }
 
     check_global_budget_ceilings(&metrics, &budget, &mut violations);
+    if filter_paths.is_none() {
+        check_workspace_crate_area_parity(repo_root, &mut metrics, &mut violations);
+    }
 
     let ok = violations.is_empty() && budget.satisfied_by(&metrics);
 
@@ -406,6 +409,61 @@ fn evaluate_compat_workspace_with_spec(
         documented_suppressions,
         violations,
     })
+}
+
+fn check_workspace_crate_area_parity(
+    repo_root: &Path,
+    metrics: &mut CompatDimensionMetrics,
+    violations: &mut Vec<CompatViolation>,
+) {
+    let cargo_p = repo_root.join("Cargo.toml");
+    let rr_p = repo_root
+        .join("crates")
+        .join("maint-dev")
+        .join("src")
+        .join("release_report.rs");
+    if !cargo_p.is_file() || !rr_p.is_file() {
+        return;
+    }
+    let Ok(cargo_txt) = fs::read_to_string(&cargo_p) else {
+        return;
+    };
+    let mut in_members = false;
+    for (idx, line) in cargo_txt.lines().enumerate() {
+        let t = line.trim();
+        if t.starts_with("members") && t.contains('[') {
+            in_members = !t.contains(']');
+        } else if in_members && t.contains(']') {
+            in_members = false;
+        }
+        if !in_members && !t.starts_with("members") {
+            continue;
+        }
+        for tok in t.split('"') {
+            let clean = tok.trim().replace('\\', "/");
+            if let Some(crate_dir) = clean.strip_prefix("crates/") {
+                if crate_dir.is_empty() || crate_dir.contains('/') {
+                    continue;
+                }
+                let probe = format!("crates/{crate_dir}/src/lib.rs");
+                if crate::release_report::classify_repo_area(&probe) == "ci-and-config" {
+                    metrics.architecture_isolation_violations += 1;
+                    violations.push(CompatViolation {
+                        code: "UNCLASSIFIED_WORKSPACE_CRATE",
+                        dimension: "ArchitectureIsolation",
+                        file: "crates/maint-dev/src/release_report.rs".to_owned(),
+                        line: idx + 1,
+                        pattern: clean.clone(),
+                        message: format!(
+                            "Workspace member `{clean}` falls through to `ci-and-config` in `classify_repo_area`."
+                        ),
+                        remediation: "Register crate prefix in `release_report::classify_repo_area` (and `CORE_RUNTIME_CRATES` if runtime)."
+                            .to_owned(),
+                    });
+                }
+            }
+        }
+    }
 }
 
 /// Render human-readable Markdown governance report suitable for PR comments and CI job summaries.

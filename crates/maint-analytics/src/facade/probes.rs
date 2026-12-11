@@ -11,10 +11,16 @@ pub fn sample_live_memcache_value(main_dir: &Path, reason: &str) -> Result<Value
 /// Inspect toolchain & OS timezone baseline, exit proxy route, and WSL sync state.
 #[must_use]
 pub fn probe_tz_status(setup_dir: &Path, main_dir: &Path, out_dir: &Path, deep: bool) -> Value {
-    let net_cfg = maint_core::config_plane::global_config_plane_pool()
+    let plane_opt = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)
+        .ok();
+    let net_cfg = plane_opt
+        .as_ref()
         .map(|s| (*s.network).clone())
         .unwrap_or_default();
+    let catalog_ov = plane_opt
+        .as_ref()
+        .map(|s| std::sync::Arc::clone(&s.catalog_overrides));
     let baseline_p = out_dir.join(catalog::REL_ENV_TZ_BASELINE);
     let baseline = maint_win32::read_env_tz_baseline(&baseline_p);
     let expected_exit_iana = baseline
@@ -27,13 +33,17 @@ pub fn probe_tz_status(setup_dir: &Path, main_dir: &Path, out_dir: &Path, deep: 
     let ports_cfg_opt = net_cfg
         .is_ports_configured()
         .then_some(net_cfg.ports.clone());
-    let runtime =
-        maint_win32::discover_active_proxy_runtime(&net_cfg.profile, ports_cfg_opt.as_ref());
-    let probe = maint_win32::probe_toolchain_timezone_with_runtimes(
+    let runtime = maint_win32::discover_active_proxy_runtime_with_overrides(
+        &net_cfg.profile,
+        ports_cfg_opt.as_ref(),
+        catalog_ov.as_deref().and_then(|c| c.proxy_stacks.as_ref()),
+    );
+    let probe = maint_win32::tz_lookup::probe_toolchain_timezone_with_specs(
         expected_exit_iana,
         Some(&baseline_p),
         Some(&wsl_file),
         deep,
+        catalog_ov.as_deref().map_or(&[], |c| &c.toolchain_probes),
     );
     let conflict = probe.conflict_detected;
     json!({

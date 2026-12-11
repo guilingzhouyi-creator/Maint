@@ -13,7 +13,7 @@ Read-only by default, reversible on disk, and native to any MCP 2.0 coding agent
 
 **[Docs](docs/README.md)** &nbsp;·&nbsp; **[Quick start](#quick-start)** &nbsp;·&nbsp; **[Changelog](CHANGELOG.md)** &nbsp;·&nbsp; **[For AI Agents](AGENTS.md)** &nbsp;·&nbsp; **[Security](SECURITY.md)** &nbsp;·&nbsp; **English** · [简体中文](README.zh-CN.md)
 
-<sub>Last Verified: 2026-12-10 (`v1.4.0`) · Release: [`v1.4.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v1.4.0) · [Download `maint-v1.4.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.4.0/maint-v1.4.0-win64.zip) · [SHA256SUMS](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.4.0/SHA256SUMS-v1.4.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.4.0/maint-v1.4.0-sbom.cdx.json)</sub>
+<sub>Last Verified: 2026-12-11 (`v2.3.0`) · Release: [`v2.3.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v2.3.0) · [Download `maint-v2.3.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/maint-v2.3.0-win64.zip) · [SHA256SUMS](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/SHA256SUMS-v2.3.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/maint-v2.3.0-sbom.cdx.json)</sub>
 
 </div>
 
@@ -23,7 +23,7 @@ Read-only by default, reversible on disk, and native to any MCP 2.0 coding agent
 
 Running dozens of dev toolchains, local proxy bridges, background services, and AI coding agents on Windows leaves behind `1–2s` PowerShell cold starts, mixed elevated side effects, silent SSD wear, timezone drift, and noisy logs agents cannot parse.
 
-**Maint** replaces that pile with a **7-crate Pure-Rust kernel** built around practical guarantees:
+**Maint** replaces that pile with a **9-crate Pure-Rust kernel** built around practical guarantees:
 
 - **Dry-run by default, reversible on disk**: Every cleanup builds a 30-minute SHA-256 plan (`plan -> apply --approve -> rollback`) backed by quarantine manifests and a fail-closed `PathPrefixTrie` safelist.
 - **Zero-wear storage optimization**: 4-zone interleaved AutoGC scheduling and `< 0.1 ms` NTFS USN Change Journal cursors skip clean volumes, while `ComputeGuard` yields to batteries, fullscreen apps, and warm NVMe drives.
@@ -37,9 +37,9 @@ If you run a single stock Windows VM with no background agents, heavy build cach
 
 ## Quick start
 
-**1 · Download** [`maint-v1.4.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.4.0/maint-v1.4.0-win64.zip) and [`SHA256SUMS-v1.4.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.4.0/SHA256SUMS-v1.4.0.txt) from [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases), and extract into a dedicated home folder such as `C:\Maintenance`.
+**1 · Download** [`maint-v2.3.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/maint-v2.3.0-win64.zip) and [`SHA256SUMS-v2.3.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/SHA256SUMS-v2.3.0.txt) from [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases), and extract into a dedicated home folder such as `C:\Maintenance`.
 
-<sub>Verify SLSA provenance with `gh attestation verify maint-v1.4.0-win64.zip -R guilingzhouyi-creator/Maint`. Maint keeps networking neutral (`enabled = false`) and all paths machine-agnostic out of the box—your host overrides live strictly in `<MAINT_HOME>\config\*.local.json` and survive upgrades untouched.</sub>
+<sub>Verify SLSA provenance with `gh attestation verify maint-v2.3.0-win64.zip -R guilingzhouyi-creator/Maint`. Maint keeps networking neutral (`enabled = false`) and all paths machine-agnostic out of the box—your host overrides live strictly in `<MAINT_HOME>\config\*.local.json` and survive upgrades untouched.</sub>
 
 **2 · Discover your workstation** cleanly (read-only; modifies nothing outside `<MAINT_HOME>`):
 
@@ -79,23 +79,22 @@ Copy [`.mcp.json.example`](.mcp.json.example) to `.mcp.json` (gitignored) and po
 <br>
 
 ```powershell
-# Format, zero-panic Clippy gate, and full workspace tests
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --features "maint-core/testing,dev-ops" -- -D warnings
-cargo test --workspace --features "maint-core/testing,dev-ops"
+# Format, zero-panic 7-matrix Clippy gate, and full workspace tests
+just fmt
+just clippy
+just test
 
-# Build isolated stripped production binaries + dev-only maint-dev
+# Build isolated stripped production binaries + standalone maint-dev crate
 # Always build per package so maintd-user stays excluded from dedup/sqlite-sessions bloat
-cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
-cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
-cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
+just build-prod
+cargo build --profile release-dev --locked -p maint-dev --bin maint-dev --features mimalloc-alloc
 
 # Run preflight, compat gate, sandbox benchmarks & atomic deployment
-.\target\release\maint-dev.exe git install-hooks --approve
-.\target\release\maint-dev.exe git preflight --full
-.\target\release\maint-dev.exe compat gate --format json
-.\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
-.\target\release\maint.exe deploy --source-bin-dir dist\maint-v1.4.0-win64\bin --home C:\Maintenance --force-restart-daemons --approve
+.\target\release-dev\maint-dev.exe git install-hooks --approve
+.\target\release-dev\maint-dev.exe git preflight --full
+.\target\release-dev\maint-dev.exe compat gate --format json
+.\target\release-dev\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
+.\target\release\maint.exe deploy --source-bin-dir dist\maint-v2.3.0-win64\bin --home C:\Maintenance --force-restart-daemons --approve
 ```
 
 </details>
@@ -109,15 +108,20 @@ Maint enforces a strict **Dual-IL privilege wall** and an **OS-agnostic core (`m
 ```mermaid
 flowchart LR
     Agent["User / Coding Agent / IDE"] -->|"JSON / JSONL / Exit Codes / stdio MCP 2.0"| CLI["maint.exe (maint-cli)"]
-    Dev["Maintainer / CI"] -->|"release / bench / changelog / compat / git"| DevCLI["maint-dev.exe (dev-ops)"]
-    subgraph Kernel["7-Crate Pure-Rust Workspace"]
-        CLI --> Analytics["maint-analytics<br/>Scoped Audit · 4-Zone AutoGC · Governor · Dedup · Open Bus"]
+    Dev["Maintainer / CI"] -->|"release / bench / changelog / compat / git"| DevCLI["maint-dev.exe (maint-dev)"]
+    subgraph Kernel["9-Crate Pure-Rust Workspace"]
+        CLI --> Ops["maint-ops<br/>Config · Deploy · UAC · Tasks · MCP Dispatch"]
+        Ops --> Analytics["maint-analytics<br/>Scoped Audit · 4-Zone AutoGC · Governor · Dedup · Open Bus"]
+        CLI --> Analytics
         CLI --> Sessions["maint-sessions<br/>Redaction · Distillation · Usage Ledger · .maintpack Vault"]
         Analytics --> Sessions
+        Ops --> Sessions
         Analytics --> Win32["maint-win32<br/>NT · MFT · USN · DXGI · PDH · COM · WOF · RM · VHDX · NVML"]
         Sessions --> Win32
+        Ops --> Win32
         Sessions --> Core
         Analytics --> Core["maint-core<br/>SSOT Overlays · ProbeIR · PrefixTrie · NetworkStacks · PAL"]
+        Ops --> Core
         Win32 --> Core
     end
     subgraph Daemons["Windowless Dual-IL Daemons"]
@@ -133,7 +137,7 @@ flowchart LR
 | **`maint.exe`** | Default (`sqlite-sessions`) | Medium (or elevated `uac-batch`) | Primary CLI, `mcp-serve`, `deploy`, `verify-prod`, `tasks`, `companion`, `net-stacks` |
 | **`maintd-user.exe`** | Minimal (`default-features = false`) | **Medium IL** (windowless) | Resident guardian, `RuntimeGovernor`, user-scope companions, `EXT` logs, Open Bus |
 | **`maintd-sys.exe`** | Minimal Win32 + Core | **High IL** (windowless) | Optional network/DoH guard, `.pbprofile` SHA-256 watcher, Low-Prio Standby rescue |
-| **`maint-dev.exe`** | `--features dev-ops` | Developer workstation / CI | `compat`, `bench`, `release`, `changelog`, `git` (never deployed to `<MAINT_HOME>`) |
+| **`maint-dev.exe`** | Standalone `crates/maint-dev` | Developer workstation / CI | `compat`, `bench`, `release`, `changelog`, `git`, `docs-verify` (never deployed to `<MAINT_HOME>`) |
 
 ---
 

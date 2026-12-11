@@ -200,10 +200,14 @@ pub(crate) fn tick_probes_and_telemetry(
     let probe_cfg = &st.network.profile.https_probe;
     let enabled_probe =
         (!st.dry_run && st.network.profile.enabled && probe_cfg.enabled).then_some(probe_cfg);
-    *state_changed |= st.https_probe.tick(
+    let probe_timeout_ms = st.network.profile.resolved_probe_timeout_ms().max(8_000);
+    let ua = st.network.profile.http_client.user_agent.as_str();
+    *state_changed |= st.https_probe.tick_with_http_policy(
         enabled_probe,
         cfg_generation,
         power_resumed,
+        probe_timeout_ms,
+        ua,
         |transitions, target| {
             let rotate_bytes = st.observability.resolved_daemon_log_rotate_bytes();
             let keep_files = st.observability.resolved_daemon_log_keep_files();

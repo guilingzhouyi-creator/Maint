@@ -7,7 +7,7 @@ use super::types::{
 use super::window::{resolve_digest_window, ComputedWindowBounds};
 use crate::gc::analytics::get_maint_gc_analytics;
 use crate::gc::ledger_io::{gc_drive_key, gc_ledger_path, read_maint_gc_ledger};
-use crate::memcache::trend_io::read_trend_pts_fast;
+use crate::memcache::trend_io::read_trend_pts_windowed;
 use crate::memcache::types::McThresholds;
 use chrono::{DateTime, Utc};
 use maint_core::config::Policy;
@@ -201,7 +201,8 @@ pub fn compute_telemetry_digest(
         obs.telemetry_digest.compare_previous_period,
         &win,
     );
-    let (audit_health, audit_curves) = aggregate_audit_history(out_dir, &win, &mut disk_curves);
+    let (audit_health, audit_curves) =
+        aggregate_audit_history(out_dir, &pol, &win, &mut disk_curves);
     let (ai_sessions, ai_curves) =
         aggregate_ai_domain(out_dir, &win, obs.telemetry_digest.compare_previous_period);
 
@@ -553,7 +554,12 @@ fn aggregate_memory_and_cache(
 ) -> (DigestMemCacheDomain, Vec<QuantitativeCurve>) {
     let trend_path = OutPaths::new(out_dir).runtime_trend();
     let cfg = McThresholds::from_policy(pol);
-    let pts = read_trend_pts_fast(&trend_path, &cfg);
+    let cutoff = if compare_prev {
+        win.prev_from_utc
+    } else {
+        win.from_utc
+    };
+    let pts = read_trend_pts_windowed(&trend_path, &cfg, Some(cutoff));
 
     let bucket_index = DenseBucketIndex::from_window(win);
     let mut cur_buckets = McBucketsSoA::with_len(win.resolved.bucket_keys.len());
@@ -763,6 +769,7 @@ fn aggregate_memory_and_cache(
 
 fn aggregate_audit_history(
     out_dir: &Path,
+    policy: &Policy,
     win: &ComputedWindowBounds,
     disk_curves: &mut Vec<QuantitativeCurve>,
 ) -> (DigestAuditDomain, Vec<QuantitativeCurve>) {
@@ -876,6 +883,7 @@ fn aggregate_audit_history(
 
     if sys_free_pts.iter().any(|p| p.value.is_some()) {
         let stats = summarize_series(&sys_free_pts, false, None, None);
+        let m1_healthy = policy.thresholds.resolved_m1_healthy_gb();
         disk_curves.push(QuantitativeCurve {
             id: "volume_headroom_system_gb".to_owned(),
             title: "System Drive Free Headroom".to_owned(),
@@ -885,8 +893,8 @@ fn aggregate_audit_history(
             unit: "GB".to_owned(),
             secondary_unit: None,
             thresholds: vec![CurveThreshold {
-                label: "HEALTHY_100G".to_owned(),
-                value: 100.0,
+                label: format!("HEALTHY_{m1_healthy:.0}G"),
+                value: m1_healthy,
                 severity: "green".to_owned(),
             }],
             points: sys_free_pts,
@@ -895,6 +903,7 @@ fn aggregate_audit_history(
     }
     if dev_free_pts.iter().any(|p| p.value.is_some()) {
         let stats = summarize_series(&dev_free_pts, false, None, None);
+        let yellow_gb = policy.autogc.resolved_watermark_yellow_gb();
         disk_curves.push(QuantitativeCurve {
             id: "volume_headroom_dev_gb".to_owned(),
             title: "Dev Drive Free Headroom".to_owned(),
@@ -904,8 +913,8 @@ fn aggregate_audit_history(
             unit: "GB".to_owned(),
             secondary_unit: None,
             thresholds: vec![CurveThreshold {
-                label: "YELLOW_35G".to_owned(),
-                value: 35.0,
+                label: format!("YELLOW_{yellow_gb:.0}G"),
+                value: yellow_gb,
                 severity: "yellow".to_owned(),
             }],
             points: dev_free_pts,

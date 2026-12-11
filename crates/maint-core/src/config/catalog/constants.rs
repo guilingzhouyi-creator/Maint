@@ -422,6 +422,90 @@ pub const DEFAULT_WS_TRIM_PROTECTED_NAMES: &[&str] = &[
     "maintd-sys",
 ];
 
+/// Canonical Windows compiler, linker, and bundler process stems treated as active build workloads.
+pub const DEFAULT_BUILD_TOOL_NAMES: &[&str] = &[
+    "cargo",
+    "rustc",
+    "cargo-clippy",
+    "clippy-driver",
+    "cl",
+    "link",
+    "lld-link",
+    "msbuild",
+    "ninja",
+    "vite",
+    "tsc",
+    "webpack",
+    "go",
+    "dotnet",
+    "cmake",
+    "clang",
+    "clang++",
+    "bun",
+    "gradle",
+    "make",
+    "zig",
+    "maturin",
+];
+
+/// Canonical WSL active build / language runtime / debugger command names.
+pub const DEFAULT_WSL_COMPUTE_WORKER_COMMS: &[&str] = &[
+    "cargo", "rustc", "cc1", "cc1plus", "clang", "clang++", "lld", "ld", "cmake", "ninja", "make",
+    "node", "python", "python3", "bun", "deno", "go", "java", "gradle", "vim", "nvim", "tmux",
+    "screen", "gdb", "lldb",
+];
+
+/// Canonical conservative WOF LZX compression savings ratio used across reporting & plan estimates.
+pub const DEFAULT_LZX_EST_SAVINGS_RATIO: f64 = 0.65;
+
+/// Canonical cache-leaf relative subdirectories probed inside dormant application trees.
+pub const DEFAULT_SAFE_PROGRAM_CACHE_SUBDIRS: &[&str] = &[
+    r"Cache\Cache_Data",
+    "Code Cache",
+    "GPUCache",
+    "DawnGraphiteCache",
+    "CachedData",
+    "cache",
+    "logs",
+    r"Crashpad\reports",
+];
+
+/// Return `true` when the leaf directory segment is a known safe/regenerable cache or derived artifact leaf.
+#[must_use]
+pub fn is_safe_cache_leaf_segment(rel_path: &str) -> bool {
+    let leaf = rel_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(rel_path)
+        .to_ascii_lowercase();
+    matches!(
+        leaf.as_str(),
+        "cache"
+            | "caches"
+            | "cache_data"
+            | "code cache"
+            | "gpucache"
+            | "dawngraphitecache"
+            | "dawnwebgpucache"
+            | "shadercache"
+            | "cacheddata"
+            | "cachedextensionvsixs"
+            | "service worker"
+            | "indexeddb"
+            | "crashpad"
+            | "reports"
+            | "logs"
+            | "tmp"
+            | "temp"
+            | "node_modules"
+            | "target"
+            | ".venv"
+            | "venv"
+            | ".git"
+            | "deriveddatacache"
+    )
+}
+
 pub const DEFAULT_ELEVATED_TEMP_PATHS: &[&str] = &[
     r"%SystemRoot%\Temp",
     r"%SystemRoot%\Minidump",

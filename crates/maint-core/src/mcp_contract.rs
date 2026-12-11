@@ -347,6 +347,32 @@ fn patch_schema_prop(tool: &mut Value, prop: &str, key: &str, val: Value) {
     }
 }
 
+fn cached_base_tool_schema(raw: &str) -> Value {
+    use std::sync::OnceLock;
+    static OBSERVE: OnceLock<Value> = OnceLock::new();
+    static TELEMETRY: OnceLock<Value> = OnceLock::new();
+    static REMEDIATE: OnceLock<Value> = OnceLock::new();
+    static STORAGE_POLICY: OnceLock<Value> = OnceLock::new();
+    static CONTROL_PLANE: OnceLock<Value> = OnceLock::new();
+    static EXTENSIONS: OnceLock<Value> = OnceLock::new();
+    let parse = || serde_json::from_str(raw).unwrap_or(Value::Null);
+    if std::ptr::eq(raw, SSOT_TOOL_MAINT_OBSERVE) {
+        OBSERVE.get_or_init(parse).clone()
+    } else if std::ptr::eq(raw, SSOT_TOOL_MAINT_TELEMETRY) {
+        TELEMETRY.get_or_init(parse).clone()
+    } else if std::ptr::eq(raw, SSOT_TOOL_MAINT_REMEDIATE) {
+        REMEDIATE.get_or_init(parse).clone()
+    } else if std::ptr::eq(raw, SSOT_TOOL_MAINT_STORAGE_POLICY) {
+        STORAGE_POLICY.get_or_init(parse).clone()
+    } else if std::ptr::eq(raw, SSOT_TOOL_MAINT_CONTROL_PLANE) {
+        CONTROL_PLANE.get_or_init(parse).clone()
+    } else if std::ptr::eq(raw, SSOT_TOOL_MAINT_EXTENSIONS) {
+        EXTENSIONS.get_or_init(parse).clone()
+    } else {
+        parse()
+    }
+}
+
 fn build_projected_tool(
     raw: &str,
     mut_ann: Option<(bool, bool)>,
@@ -354,7 +380,7 @@ fn build_projected_tool(
     action_subgroups_override: Option<&[&str]>,
     transports_override: Option<&[&str]>,
 ) -> Value {
-    let mut tool: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    let mut tool: Value = cached_base_tool_schema(raw);
     if let Some(obj) = tool.as_object_mut() {
         let ann = match mut_ann {
             Some((destructive, idempotent)) => mcp_mut_annotations(destructive, idempotent),
@@ -1168,6 +1194,27 @@ pub fn build_mcp_protocol_catalog_payload(exposure_profile: &str, expose_mutatio
     })
 }
 
+struct JsonByteCounter(usize);
+
+impl std::io::Write for JsonByteCounter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[inline]
+fn serialized_json_len<T: Serialize + ?Sized>(val: &T) -> Option<usize> {
+    let mut cw = JsonByteCounter(0);
+    serde_json::to_writer(&mut cw, val).ok().map(|()| cw.0)
+}
+
 /// Bound oversized MCP `structuredContent` responses cleanly without blowing stdout/HTTP buffers.
 /// When serialized length exceeds `max_bytes`, shrinks large array properties inside the top-level object
 /// (or nested `"report"`/`"analytics"`/`"plan"` maps) and stamps `truncated = true` + `truncateReason`.
@@ -1177,7 +1224,7 @@ pub fn bound_mcp_response_payload(
     max_bytes: usize,
     overflow_resource_uri: Option<&str>,
 ) -> (Value, bool) {
-    let cur_len = serde_json::to_string(&payload).map_or(0, |s| s.len());
+    let cur_len = serialized_json_len(&payload).unwrap_or(0);
     if cur_len <= max_bytes {
         return (payload, false);
     }
@@ -1206,7 +1253,7 @@ pub fn bound_mcp_response_payload(
     if let Some(obj) = payload.as_object_mut() {
         for cap in [200usize, 50, 15, 3] {
             shrink_arrays(obj, cap, &mut truncated);
-            if serde_json::to_string(&obj).map_or(0, |s| s.len()) <= max_bytes {
+            if serialized_json_len(&obj).unwrap_or(0) <= max_bytes {
                 break;
             }
         }
@@ -1225,7 +1272,7 @@ pub fn bound_mcp_response_payload(
         truncated = true;
     }
 
-    if serde_json::to_string(&payload).map_or(usize::MAX, |s| s.len()) > max_bytes {
+    if serialized_json_len(&payload).unwrap_or(usize::MAX) > max_bytes {
         let fallback = json!({
             "ok": payload.get("ok").and_then(Value::as_bool).unwrap_or(true),
             "truncated": true,

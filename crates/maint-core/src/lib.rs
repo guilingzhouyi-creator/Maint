@@ -217,8 +217,8 @@ pub use third_party::{
     build_extension_topology, clear_companion_pause_flag, is_reserved_core_task_path,
     load_third_party_extensions, merge_user_extensions_into_policy, save_third_party_extensions,
     validate_third_party_doc, validate_third_party_safe_companion, validate_third_party_safe_task,
-    write_companion_pause_flag, CompanionPauseState, ThirdPartyExtensionsDoc,
-    THIRD_PARTY_EXTENSIONS_SCHEMA,
+    validate_third_party_safe_task_with_policy, write_companion_pause_flag, CompanionPauseState,
+    ThirdPartyExtensionsDoc, THIRD_PARTY_EXTENSIONS_SCHEMA,
 };
 pub use tz_state::{
     dedup_semicolon_list, parse_geoip_json, ExitInfo, TzSwitchDecision, TzSwitchStabilizer,

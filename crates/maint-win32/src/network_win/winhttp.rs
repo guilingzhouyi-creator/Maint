@@ -1,5 +1,5 @@
 mod probe;
-pub use probe::probe_https_headers;
+pub use probe::{probe_https_headers, probe_https_headers_with_cfg};
 
 use super::probe_tables::{base64url_no_pad, build_dns_a_query};
 use crate::os_env::to_wide_nul as to_wide_null;

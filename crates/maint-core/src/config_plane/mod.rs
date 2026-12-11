@@ -20,7 +20,7 @@ use crate::config::policy::{
     SystemTuningCfg, TasksCatalogCfg, ThresholdsCfg, WorkspaceAliasCfg, WslCleanCfg, WslGovCfg,
 };
 use crate::config::session_cfg::{AgentCatalogDoc, SessionGovernanceCfg};
-use crate::config::{local_overlay_path, HomePaths, OutPaths};
+use crate::config::{HomePaths, OutPaths};
 use crate::error::{MaintError, Result};
 use crate::pool::{ConfigSnapshotCache, PoolStats};
 use crate::rules::{AutoGcPathRuleSpec, RecognitionZoneSpec, RegisteredRuleSpec};
@@ -703,7 +703,6 @@ pub fn build_domain_inventory(
             "catalog_overrides" => gens.catalog_overrides,
             _ => 0,
         };
-        let _ = local_overlay_path(&base_p);
         rows.push(ConfigDomainStatusRow {
             id: spec.id,
             title: spec.title,

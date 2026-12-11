@@ -271,16 +271,12 @@ fn is_loopback_origin(origin: &str) -> bool {
 
 fn is_loopback_host_header(host: &str) -> bool {
     let low = host.trim().to_ascii_lowercase();
-    if low == "127.0.0.1"
+    low == "127.0.0.1"
         || low.starts_with("127.0.0.1:")
         || low == "localhost"
         || low.starts_with("localhost:")
         || low == "[::1]"
         || low.starts_with("[::1]:")
-    {
-        return true;
-    }
-    false
 }
 
 pub(super) fn write_http_err_json(

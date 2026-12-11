@@ -750,6 +750,32 @@ pub fn run_git_preflight(
             &["windows ", "windows-sys ", "winreg "],
         ),
         (
+            "maint-analytics(no-default-features)",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maint-analytics",
+                "--no-default-features",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "maint-sessions ",
+                "rusqlite ",
+                "libsqlite3-sys ",
+                "zstd ",
+                "ruzstd ",
+                "blake3 ",
+                "fastcdc ",
+                "regex ",
+            ],
+        ),
+        (
             "maintd-user(no-default-features)",
             &[
                 "tree",

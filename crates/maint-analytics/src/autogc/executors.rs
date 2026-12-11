@@ -19,7 +19,8 @@ use maint_win32::os_env::run_command_in_bounded;
 use maint_win32::refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 use maint_win32::sys_info::find_path_executables;
 use maint_win32::wof::{
-    compress_file_wof, compress_tree_wof, WofAlgorithm, WofCompressOpts, DEFAULT_LZX_MIN_BYTES,
+    compress_file_wof, compress_tree_wof_with_skip_extensions, should_skip_wof_file_with_entropy,
+    WofAlgorithm, WofCompressOpts, DEFAULT_LZX_MIN_BYTES,
 };
 use rayon::prelude::*;
 #[cfg(feature = "sqlite-sessions")]
@@ -164,9 +165,12 @@ impl<'a> LzxPolicyMatcher<'a> {
                 .filter(|s| !s.is_empty())
                 .map(|s| (s, ())),
         );
-        let agent_dot_dirs = maint_core::config::catalog::collect_agent_dot_dirs(
-            maint_core::config::session_cfg::default_agent_catalog_doc(),
-        );
+        let cat_doc = maint_core::cached_agent_catalog(main_dir)
+            .map(|a| (*a).clone())
+            .unwrap_or_else(|_| {
+                maint_core::config::session_cfg::default_agent_catalog_doc().clone()
+            });
+        let agent_dot_dirs = maint_core::config::catalog::collect_agent_dot_dirs(&cat_doc);
         let agent_sub_ac = maint_core::AcPatternMatcher::build_ascii_ci(
             agent_dot_dirs.iter().map(|s| (s.as_str(), ())),
         );
@@ -181,7 +185,7 @@ impl<'a> LzxPolicyMatcher<'a> {
                 Some(policy),
                 home,
                 &roam_dir,
-                None,
+                Some(main_dir),
             )
         };
         for ad in &effective_adapters {
@@ -320,7 +324,8 @@ pub(crate) fn compact_paths_lzx_detailed(
         *stats.by_source.entry(src.clone()).or_insert(0) += 1;
     }
     #[cfg(feature = "sqlite-sessions")]
-    let skip_db = out_dir.and_then(|od| maint_sessions::catalog::open_sessions_catalog(od).ok());
+    let mut skip_db =
+        out_dir.and_then(|od| maint_sessions::catalog::open_sessions_catalog(od).ok());
     #[cfg(feature = "sqlite-sessions")]
     let skip_known: Vec<bool> = paths
         .iter()
@@ -425,7 +430,7 @@ pub(crate) fn compact_paths_lzx_detailed(
                 let (mut compressed, mut skipped, mut log_line, mut record_skip) =
                     (0u64, 0u64, None, None);
                 if p.is_dir() {
-                    let sum = compress_tree_wof(
+                    let sum = compress_tree_wof_with_skip_extensions(
                         p,
                         &WofCompressOpts {
                             algo,
@@ -435,6 +440,7 @@ pub(crate) fn compact_paths_lzx_detailed(
                             entropy_threshold: Some(entropy_th),
                             min_savings_pct: Some(policy.autogc.resolved_wof_min_savings_pct()),
                         },
+                        &policy.autogc.wof_skip_extensions_extra,
                     );
                     compressed = sum.files_compressed;
                     skipped = sum.files_skipped;
@@ -462,8 +468,15 @@ pub(crate) fn compact_paths_lzx_detailed(
                             0u32
                         }
                     };
+                    let extra_skip = p.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
+                        policy.autogc.wof_skip_extensions_extra.iter().any(|w| {
+                            let t = w.trim().trim_start_matches('.');
+                            !t.is_empty() && ext.eq_ignore_ascii_case(t)
+                        })
+                    });
                     if len >= DEFAULT_LZX_MIN_BYTES
-                        && !maint_win32::should_skip_wof_file_with_entropy(
+                        && !extra_skip
+                        && !should_skip_wof_file_with_entropy(
                             p,
                             len,
                             attrs,
@@ -525,6 +538,8 @@ pub(crate) fn compact_paths_lzx_detailed(
             .collect()
     });
 
+    #[cfg(feature = "sqlite-sessions")]
+    let mut pending_skips: Vec<(String, i64, i64, &'static str)> = Vec::new();
     for r in per_path {
         stats.compressed_files += r.compressed;
         stats.skipped_files += r.skipped;
@@ -535,8 +550,18 @@ pub(crate) fn compact_paths_lzx_detailed(
             append_gc_log(log_path, &ln);
         }
         #[cfg(feature = "sqlite-sessions")]
-        if let (Some(ref con), Some((sp, mt_ns, sz, rsn))) = (&skip_db, r.record_skip) {
-            maint_sessions::catalog::record_wof_skip(con, Path::new(&sp), mt_ns, sz, rsn);
+        if let Some(skip_item) = r.record_skip {
+            pending_skips.push(skip_item);
+        }
+    }
+    #[cfg(feature = "sqlite-sessions")]
+    if let Some(ref mut con) = skip_db {
+        if !pending_skips.is_empty() {
+            let batch: Vec<(&Path, i64, i64, &str)> = pending_skips
+                .iter()
+                .map(|(sp, mt_ns, sz, rsn)| (Path::new(sp.as_str()), *mt_ns, *sz, *rsn))
+                .collect();
+            maint_sessions::catalog::record_wof_skips_batch(con, &batch);
         }
     }
     stats.saved_bytes = stats.bytes_before.saturating_sub(stats.bytes_after);

@@ -621,6 +621,17 @@ pub fn build_live_normalized_port_map(
     procs: Option<&ProcessTableSoA>,
     tcp_rows: Option<&[maint_win32::network_win::TcpRow]>,
 ) -> maint_core::NormalizedPortMap {
+    build_live_normalized_port_map_with_overrides(ports_cfg, procs, tcp_rows, None)
+}
+
+/// Build an internal O(1) [`maint_core::NormalizedPortMap`] honoring `CatalogOverridesDoc`.
+#[must_use]
+pub fn build_live_normalized_port_map_with_overrides(
+    ports_cfg: Option<&maint_core::PortsConfig>,
+    procs: Option<&ProcessTableSoA>,
+    tcp_rows: Option<&[maint_win32::network_win::TcpRow]>,
+    overrides: Option<&maint_core::config::CatalogOverridesDoc>,
+) -> maint_core::NormalizedPortMap {
     let owned_tcp;
     let tcp_ref = match tcp_rows {
         Some(t) => t,
@@ -638,7 +649,9 @@ pub fn build_live_normalized_port_map(
         }
     };
     let observed = collect_observed_listeners(soa_ref, tcp_ref);
-    maint_core::NormalizedPortMap::from_ports_and_observed(ports_cfg, &observed)
+    maint_core::NormalizedPortMap::from_ports_and_observed_with_overrides(
+        ports_cfg, &observed, overrides,
+    )
 }
 
 fn known_discoverable_adapters(main_dir: &Path) -> Vec<AgentAdapterSpec> {

@@ -11,6 +11,7 @@ use maint_core::network_stacks::{
 use maint_core::third_party::{
     clear_companion_pause_flag, consume_circuit_reset_flag, write_companion_pause_flag,
 };
+use maint_core::ManagedResourceSpec;
 use maint_win32::os_env::{write_maint_event_meta, write_third_party_component_log_file_only};
 use maint_win32::sync::NamedMutex;
 use maint_win32::{
@@ -1066,11 +1067,8 @@ pub(crate) fn tick_companions(
                     }
                 }
                 if let (false, Some(chk)) = (ctx.dry_run, trigger_chk) {
-                    if slot
-                        .managed
-                        .circuit
-                        .allow_attempt(&spec.circuit_breaker, now_sec)
-                    {
+                    let circuit_pol = spec.circuit_policy();
+                    if slot.managed.circuit.allow_attempt(&circuit_pol, now_sec) {
                         if let Some(cs) = slot.liveness.get_mut(&chk.id) {
                             cs.last_recovery_at = Some(now);
                         }

@@ -1,4 +1,4 @@
-use maint_core::config::{Policy, WslCleanCfg};
+use maint_core::config::{Policy, WslCleanCfg, WslGovCfg};
 use maint_core::error::Result;
 use maint_core::math::round_n;
 use maint_win32::os_env::{decode_win_cli_bytes, hidden_command};
@@ -42,11 +42,44 @@ fn running_wsl_distros_set() -> Vec<String> {
     crate::discovery::parse_wsl_distro_list(&stdout)
 }
 
-fn build_wsl_clean_script(cfg: &WslCleanCfg, dry_run: bool) -> String {
+fn build_wsl_clean_script(cfg: &WslCleanCfg, gov: &WslGovCfg, dry_run: bool) -> String {
     let keep_vsc = cfg.keep_vsc_versions.max(1);
     let dry_flag = if dry_run { "1" } else { "0" };
     let clean_wt = if cfg.clean_merged_worktrees { "1" } else { "0" };
     let clean_oc = if cfg.clean_opencode_events { "1" } else { "0" };
+    let sanitize_sh = |raw: &str| -> String {
+        raw.trim()
+            .chars()
+            .filter(|&c| {
+                c.is_ascii_alphanumeric() || matches!(c, '/' | '_' | '-' | '.' | '$' | '~' | '*')
+            })
+            .collect()
+    };
+    let default_branch = {
+        let b = sanitize_sh(&gov.default_branch);
+        if b.is_empty() {
+            "main".to_owned()
+        } else {
+            b
+        }
+    };
+    let oc_db_expr = gov
+        .agent_db_probes
+        .iter()
+        .map(|s| sanitize_sh(s))
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| "$HOME/.local/share/opencode/opencode.db".to_owned());
+    let ws_roots_sh = if gov.workspace_roots.is_empty() {
+        "\"$HOME/dev\"".to_owned()
+    } else {
+        gov.workspace_roots
+            .iter()
+            .map(|r| sanitize_sh(r))
+            .filter(|r| !r.is_empty())
+            .map(|r| format!("\"{}\"", r.trim_end_matches('/')))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
     format!(
         r#"#!/bin/bash
 set -u
@@ -54,6 +87,7 @@ DRY={dry_flag}
 CLEAN_WT={clean_wt}
 CLEAN_OC={clean_oc}
 KEEP_VSC={keep_vsc}
+DEF_BRANCH='{default_branch}'
 
 dir_bytes() {{
   [ -e "$1" ] || {{ echo 0; return; }}
@@ -107,8 +141,8 @@ for sub in "$HOME/.vscode-server/bin" "$HOME/.vscode-server/cli/servers"; do
   fi
 done
 
-# A5/B4 WSL opencode.db event-only prune (never touch session/message/part per R6)
-OC="$HOME/.local/share/opencode/opencode.db"
+# A5/B4 WSL agent sqlite event-only prune (never touch session/message/part per R6)
+OC="{oc_db_expr}"
 if [ "$CLEAN_OC" = "1" ] && [ -f "$OC" ] && ! pgrep -x opencode >/dev/null 2>&1; then
   out=$(OC_PATH="$OC" DRY_FLAG="$DRY" python3 - <<'PY' 2>/dev/null || true
 import os, sqlite3
@@ -145,29 +179,32 @@ PY
 fi
 
 # B1 merged+clean worktrees only (never remove dirty or unmerged worktrees)
-if [ "$CLEAN_WT" = "1" ] && [ -d "$HOME/dev" ]; then
-  for d in "$HOME"/dev/*/; do
-    [ -f "${{d}}.git" ] || continue
-    cd "$d" || continue
-    dirty=$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')
-    [ "${{dirty:-1}}" -eq 0 ] || continue
-    merged=no
-    if git rev-parse --verify origin/main >/dev/null 2>&1; then
-      git merge-base --is-ancestor HEAD origin/main 2>/dev/null && merged=yes
-    elif git rev-parse --verify main >/dev/null 2>&1; then
-      git merge-base --is-ancestor HEAD main 2>/dev/null && merged=yes
-    fi
-    [ "$merged" = "yes" ] || continue
-    common=$(git rev-parse --git-common-dir 2>/dev/null || echo "")
-    main_repo=$(cd "$(dirname "$common")" 2>/dev/null && pwd || echo "")
-    [ -n "$main_repo" ] || continue
-    b=$(dir_bytes "$d")
-    if [ "$DRY" = "1" ]; then
-      echo "ACT|B1|$d|$b|DRYRUN|clean merged worktree"
-    else
-      git -C "$main_repo" worktree remove "$d" 2>/dev/null && git -C "$main_repo" worktree prune >/dev/null 2>&1 && \
-        echo "ACT|B1|$d|$b|CLEANED|merged worktree removed"
-    fi
+if [ "$CLEAN_WT" = "1" ]; then
+  for ws_root in {ws_roots_sh}; do
+    [ -d "$ws_root" ] || continue
+    for d in "$ws_root"/*/; do
+      [ -f "${{d}}.git" ] || continue
+      cd "$d" || continue
+      dirty=$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+      [ "${{dirty:-1}}" -eq 0 ] || continue
+      merged=no
+      if git rev-parse --verify "origin/$DEF_BRANCH" >/dev/null 2>&1; then
+        git merge-base --is-ancestor HEAD "origin/$DEF_BRANCH" 2>/dev/null && merged=yes
+      elif git rev-parse --verify "$DEF_BRANCH" >/dev/null 2>&1; then
+        git merge-base --is-ancestor HEAD "$DEF_BRANCH" 2>/dev/null && merged=yes
+      fi
+      [ "$merged" = "yes" ] || continue
+      common=$(git rev-parse --git-common-dir 2>/dev/null || echo "")
+      main_repo=$(cd "$(dirname "$common")" 2>/dev/null && pwd || echo "")
+      [ -n "$main_repo" ] || continue
+      b=$(dir_bytes "$d")
+      if [ "$DRY" = "1" ]; then
+        echo "ACT|B1|$d|$b|DRYRUN|clean merged worktree"
+      else
+        git -C "$main_repo" worktree remove "$d" 2>/dev/null && git -C "$main_repo" worktree prune >/dev/null 2>&1 && \
+          echo "ACT|B1|$d|$b|CLEANED|merged worktree removed"
+      fi
+    done
   done
 fi
 "#
@@ -215,7 +252,7 @@ fn run_wsl_safe_clean_single(
     let script_dir = out_dir.join("tmp");
     fs::create_dir_all(&script_dir)?;
     let script_path = script_dir.join(format!("wsl-clean-{}.sh", std::process::id()));
-    let body = build_wsl_clean_script(&policy.wsl_clean, dry_run);
+    let body = build_wsl_clean_script(&policy.wsl_clean, &policy.wsl_governor, dry_run);
     fs::write(&script_path, body.as_bytes())?;
 
     let wsl_path = script_path.to_string_lossy().replace('\\', "/");

@@ -221,7 +221,11 @@ impl DaemonBootstrapConfig {
             network.resolved_proxy_setup_dir_in(main_dir)
         };
         let archive_dir = setup_dir.join(DIR_ARCHIVE);
-        let tz_log = proxy_paths.timezone_cascade_log();
+        let tz_log = if root_dir_override {
+            proxy_paths.timezone_cascade_log()
+        } else {
+            ProxySetupPaths::new(&setup_dir).timezone_cascade_log()
+        };
         let aux_sig = maint_core::aux_configs_sig(main_dir);
         let (upstream_port, bridge_port) = if network.is_ports_configured() {
             network

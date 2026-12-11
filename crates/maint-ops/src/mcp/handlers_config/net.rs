@@ -282,11 +282,7 @@ fn handle_mutate_net_config(
     } else {
         if let Some(np_val) = parsed.network_profile.as_ref() {
             let merged_np = if let Ok(mut cur_v) = serde_json::to_value(&simulated_net.profile) {
-                if let (Some(dst), Some(src)) = (cur_v.as_object_mut(), np_val.as_object()) {
-                    for (k, v) in src {
-                        dst.insert(k.clone(), v.clone());
-                    }
-                }
+                maint_core::config::merge_json_overlay(&mut cur_v, np_val.clone());
                 cur_v
             } else {
                 np_val.clone()

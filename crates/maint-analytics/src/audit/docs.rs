@@ -446,7 +446,7 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
                 }
                 if !missing_h.is_empty() {
                     checks.push(DocCheckItem {
-                        file: rel.clone(),
+                        file: rel,
                         check: "history_anchors".to_owned(),
                         ok: false,
                         detail: format!("unknown §H anchor(s): {}", missing_h.join(", ")),

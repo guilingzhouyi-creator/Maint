@@ -8,10 +8,10 @@ use maint_core::logging::LogLevel;
 use maint_core::TzSwitchDecision;
 use maint_win32::network_win::{
     append_user_log_cfg, apply_exit_timezone_and_toolchain, apply_user_proxy_state_with_opts,
-    discover_active_proxy_runtime, emit_user_transition_event, invalidate_winhttp_sessions,
-    probe_exit_geoip, reconcile_toolchain_tz_conflicts, restore_cascade_env_and_tz,
-    tcp_connect_probe, teardown_stale_upstream_port, ActiveProxyRuntime, ExitTzApplyCtx,
-    ProxyStateCtx, RestoreEnvTzCtx, TzConflictReconcileCtx,
+    discover_active_proxy_runtime_with_overrides, emit_user_transition_event,
+    invalidate_winhttp_sessions, probe_exit_geoip, reconcile_toolchain_tz_conflicts,
+    restore_cascade_env_and_tz, tcp_connect_probe, teardown_stale_upstream_port,
+    ActiveProxyRuntime, ExitTzApplyCtx, ProxyStateCtx, RestoreEnvTzCtx, TzConflictReconcileCtx,
 };
 use maint_win32::sync::NamedMutex;
 use maint_win32::tasks::run_scheduled_task;
@@ -32,7 +32,15 @@ pub(crate) fn tick_proxy_and_tz(
         .network
         .is_ports_configured()
         .then_some(&st.network.ports);
-    let active_rt = discover_active_proxy_runtime(&st.network.profile, ports_opt);
+    let proxy_overrides = maint_core::config_plane::global_config_plane_pool()
+        .snapshot_for(&st.main_dir)
+        .ok()
+        .and_then(|s| s.catalog_overrides.proxy_stacks.clone());
+    let active_rt = discover_active_proxy_runtime_with_overrides(
+        &st.network.profile,
+        ports_opt,
+        proxy_overrides.as_ref(),
+    );
     let proxy_proc_alive = active_rt.process_name.is_some();
     let alive_now = active_rt.detected;
     if alive_now && st.last_runtime_transport != active_rt.transport {

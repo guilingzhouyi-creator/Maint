@@ -11,13 +11,13 @@ pub use schema::{
 use crate::antigravity::protobuf_db::SessionIndexRow;
 use crate::core::{read_distilled_gz, DistilledDigest};
 use crate::usage_ledger::now_unix_secs;
-use maint_core::error::Result;
-use maint_core::sync::write_atomic_utf8;
+use maint_core::error::{MaintError, Result};
 use maint_core::FastHashMap;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::io::{BufWriter, Write as _};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -294,6 +294,30 @@ pub fn record_wof_skip(
          VALUES (?1, ?2, ?3, ?4, ?5)",
         params![key, mtime_ns, size_bytes, reason, now],
     );
+}
+
+/// Batch-record skipped WOF paths inside a single SQLite transaction.
+pub fn record_wof_skips_batch(con: &mut Connection, entries: &[(&Path, i64, i64, &str)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let now = now_unix_secs();
+    let Ok(tx) = con.unchecked_transaction() else {
+        for &(path, mt, sz, reason) in entries {
+            record_wof_skip(con, path, mt, sz, reason);
+        }
+        return;
+    };
+    if let Ok(mut stmt) = tx.prepare_cached(
+        "INSERT OR REPLACE INTO wof_skip_cache(path_key, mtime_ns, size_bytes, reason, checked_epoch)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+    ) {
+        for &(path, mt, sz, reason) in entries {
+            let key = path.display().to_string().to_ascii_lowercase();
+            let _ = stmt.execute(params![key, mt, sz, reason, now]);
+        }
+    }
+    let _ = tx.commit();
 }
 
 /// True when `path` was previously recorded as skipped at the exact same `(mtime_ns, size_bytes)`.
@@ -737,7 +761,20 @@ pub fn export_normalized_ir_jsonl(con: &Connection, dest: &Path) -> Result<usize
          FROM v_normalized_sessions
          ORDER BY last_modified_ts DESC",
     )?;
-    let mut out = String::with_capacity(64 * 1024);
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|source| MaintError::IoPath {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+    }
+    let tmp = dest.with_extension("jsonl.tmp");
+    let file = std::fs::File::create(&tmp).map_err(|source| MaintError::IoPath {
+        path: tmp.clone(),
+        source,
+    })?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, file);
     let mut count = 0usize;
     let rows = stmt.query_map([], |r| {
         Ok(NormalizedSessionIrRow {
@@ -768,13 +805,19 @@ pub fn export_normalized_ir_jsonl(con: &Connection, dest: &Path) -> Result<usize
         })
     })?;
     for row in rows.flatten() {
-        if let Ok(line) = serde_json::to_string(&row) {
-            out.push_str(&line);
-            out.push('\n');
+        if serde_json::to_writer(&mut writer, &row).is_ok() && writer.write_all(b"\n").is_ok() {
             count += 1;
         }
     }
-    write_atomic_utf8(dest, &out)?;
+    writer.flush().map_err(|source| MaintError::IoPath {
+        path: tmp.clone(),
+        source,
+    })?;
+    drop(writer);
+    std::fs::rename(&tmp, dest).map_err(|source| MaintError::IoPath {
+        path: dest.to_path_buf(),
+        source,
+    })?;
     Ok(count)
 }
 

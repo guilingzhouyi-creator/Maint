@@ -2,8 +2,7 @@ use super::{
     dev_vol_free_from_list, dev_vol_size_from_list, AutoGcCandidate, AutoGcOpts, AutoGcReport,
 };
 use crate::autogc::scanners::{
-    discover_dev_projects_kondo, evaluate_dev_watermark, evaluate_watched_data_drives,
-    DiscoveredProject,
+    evaluate_dev_watermark, evaluate_watched_data_drives, DiscoveredProject,
 };
 use crate::scan_zones::{
     build_usn_dirty_zone_mask, normalize_volume_usn_key, resolve_system_usn_dirty_prefixes,
@@ -203,12 +202,7 @@ pub(super) fn prepare_scan_context(
     let dev_tag = dev_drv_opt.as_deref().unwrap_or("DevDrive").to_owned();
 
     let procs = snapshot_processes_soa();
-    let cargo_busy = procs.any_name_lower(|nl| {
-        matches!(
-            nl.trim_end_matches(".exe"),
-            "cargo" | "rustc" | "cargo-clippy" | "clippy-driver"
-        )
-    });
+    let cargo_busy = procs.any_name_lower(crate::compute_guard::is_rust_compiler_or_cargo);
     let ra_busy = procs.any_name_lower(|nl| nl.contains("rust-analyzer"));
 
     let vols = query_fixed_volumes();
@@ -323,12 +317,13 @@ pub(super) fn prepare_scan_context(
         || eff_autogc.dormant_include_nested_artifacts
         || (want_git && eff_autogc.git_gc.scan_linked_worktree_artifacts)
         || has_safe_custom_markers;
-    let shared_kondo_projects =
-        if active_zone_ids.contains(maint_core::rules::ZONE_DEV_DRIVE) || want_eco {
-            discover_dev_projects_kondo(policy, &home)
-        } else {
-            Vec::new()
-        };
+    let shared_kondo_projects = if active_zone_ids.contains(maint_core::rules::ZONE_DEV_DRIVE)
+        || want_eco
+    {
+        crate::autogc::scanners::discover_dev_projects_kondo_in(policy, &home, Some(opts.main_dir))
+    } else {
+        Vec::new()
+    };
     let prev_dev_zone = zone_store
         .autogc
         .get(maint_core::rules::ZONE_DEV_DRIVE)

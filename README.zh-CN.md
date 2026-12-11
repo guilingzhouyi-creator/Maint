@@ -13,7 +13,7 @@
 
 **[文档中心](docs/README.zh-CN.md)** &nbsp;·&nbsp; **[快速开始](#快速开始)** &nbsp;·&nbsp; **[更新日志](CHANGELOG.zh-CN.md)** &nbsp;·&nbsp; **[Agent 导读](docs/agent-guide.zh-CN.md)** &nbsp;·&nbsp; **[安全策略](SECURITY.zh-CN.md)** &nbsp;·&nbsp; [English](README.md) · **简体中文**
 
-<sub>最后验证：2026-12-10（`v1.4.0`）· 最新发布：[`v1.4.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v1.4.0) · [下载 `maint-v1.4.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.4.0/maint-v1.4.0-win64.zip) · [SHA256 校验](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.4.0/SHA256SUMS-v1.4.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.4.0/maint-v1.4.0-sbom.cdx.json)</sub>
+<sub>最后验证：2026-12-11（`v2.3.0`）· 最新发布：[`v2.3.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v2.3.0) · [下载 `maint-v2.3.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/maint-v2.3.0-win64.zip) · [SHA256 校验](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/SHA256SUMS-v2.3.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/maint-v2.3.0-sbom.cdx.json)</sub>
 
 </div>
 
@@ -23,7 +23,7 @@
 
 在 Windows 上同时跑多套开发工具链、本地代理、常驻后台服务和一堆 AI Coding Agent，很快就会碰上老毛病：PowerShell 每次冷启动卡 `1–2 秒`、管理员脚本和用户态清理混在一起无法回滚、高频扫盘加速 SSD 磨损、代理切换时时区漂移、日志杂乱到 AI 根本没法消费。
 
-**Maint** 用一个 **7-Crate 纯 Rust 内核**把整套维护流收归同一套确定性控制面：
+**Maint** 用一个 **9-Crate 纯 Rust 内核**把整套维护流收归同一套确定性控制面：
 
 - **默认只读，动手必可回滚**：所有清理先出带 SHA-256 校验的 30 分钟计划（`plan -> apply --approve -> rollback`），目标先迁入隔离箱而非直接物理抹除，配合 `PathPrefixTrie` 严防误删。
 - **不伤盘、不抢算力的自动回收**：4-Zone 轮巡 AutoGC + `< 0.1 ms` NTFS USN 脏游标直接跳过干净分区；电池供电、全屏前台运行或 NVMe 偏热时由 `ComputeGuard` 自动让路。
@@ -37,9 +37,9 @@
 
 ## 快速开始
 
-**1 · 下载**：前往 [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases) 下载 [`maint-v1.4.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.4.0/maint-v1.4.0-win64.zip) 与 [`SHA256SUMS-v1.4.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v1.4.0/SHA256SUMS-v1.4.0.txt)，解压到独立主目录（如 `C:\Maintenance`）。
+**1 · 下载**：前往 [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases) 下载 [`maint-v2.3.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/maint-v2.3.0-win64.zip) 与 [`SHA256SUMS-v2.3.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/SHA256SUMS-v2.3.0.txt)，解压到独立主目录（如 `C:\Maintenance`）。
 
-<sub>可用 `gh attestation verify maint-v1.4.0-win64.zip -R guilingzhouyi-creator/Maint` 核验 SLSA 构建溯源。Maint 出厂保持网络中立（`enabled = false`）且零私有路径硬编码；本机差异统一落在 `<MAINT_HOME>\config\*.local.json`，升级永不覆盖。</sub>
+<sub>可用 `gh attestation verify maint-v2.3.0-win64.zip -R guilingzhouyi-creator/Maint` 核验 SLSA 构建溯源。Maint 出厂保持网络中立（`enabled = false`）且零私有路径硬编码；本机差异统一落在 `<MAINT_HOME>\config\*.local.json`，升级永不覆盖。</sub>
 
 **2 · 探测本机画像**（纯只读，不会改动 `<MAINT_HOME>` 之外的任何系统设置）：
 
@@ -79,23 +79,22 @@ maint --home C:\Maintenance mcp-serve --profile standard
 <br>
 
 ```powershell
-# 代码格式、零 Panic Clippy 门禁与全工作区测试
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --features "maint-core/testing,dev-ops" -- -D warnings
-cargo test --workspace --features "maint-core/testing,dev-ops"
+# 代码格式、零 Panic 7 矩阵 Clippy 门禁与全工作区测试
+just fmt
+just clippy
+just test
 
-# 按包分别编译剥离态生产二进制与 dev-ops 开发工具
+# 按包分别编译剥离态生产二进制与独立 maint-dev 开发工具
 # 务必分包构建，避免 sqlite-sessions / dedup 特性合并污染 maintd-user 体积
-cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
-cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc
-cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
+just build-prod
+cargo build --profile release-dev --locked -p maint-dev --bin maint-dev --features mimalloc-alloc
 
 # 执行推前预检、纯净契约兼容门禁、沙箱基准与现网热部署
-.\target\release\maint-dev.exe git install-hooks --approve
-.\target\release\maint-dev.exe git preflight --full
-.\target\release\maint-dev.exe compat gate --format json
-.\target\release\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
-.\target\release\maint.exe deploy --source-bin-dir dist\maint-v1.4.0-win64\bin --home C:\Maintenance --force-restart-daemons --approve
+.\target\release-dev\maint-dev.exe git install-hooks --approve
+.\target\release-dev\maint-dev.exe git preflight --full
+.\target\release-dev\maint-dev.exe compat gate --format json
+.\target\release-dev\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe
+.\target\release\maint.exe deploy --source-bin-dir dist\maint-v2.3.0-win64\bin --home C:\Maintenance --force-restart-daemons --approve
 ```
 
 </details>
@@ -109,15 +108,20 @@ Maint 在代码边界上强制实施 **Dual-IL 权限隔离**，并将全部 Win
 ```mermaid
 flowchart LR
     Agent["人工 / Coding Agent / IDE"] -->|"JSON / JSONL / 语义退出码 / stdio MCP 2.0"| CLI["maint.exe (maint-cli)"]
-    Dev["维护者 / CI"] -->|"release / bench / changelog / compat / git"| DevCLI["maint-dev.exe (dev-ops)"]
-    subgraph Kernel["7-Crate 纯 Rust 工作区"]
-        CLI --> Analytics["maint-analytics<br/>窄域审计 · 4-Zone AutoGC · Governor · 去重 · 开放总线"]
+    Dev["维护者 / CI"] -->|"release / bench / changelog / compat / git"| DevCLI["maint-dev.exe (maint-dev)"]
+    subgraph Kernel["9-Crate 纯 Rust 工作区"]
+        CLI --> Ops["maint-ops<br/>配置 · 部署 · UAC · 计划任务 · MCP 分发"]
+        Ops --> Analytics["maint-analytics<br/>窄域审计 · 4-Zone AutoGC · Governor · 去重 · 开放总线"]
+        CLI --> Analytics
         CLI --> Sessions["maint-sessions<br/>会话脱敏 · 蒸馏 · Usage 台账 · .maintpack 金库"]
         Analytics --> Sessions
+        Ops --> Sessions
         Analytics --> Win32["maint-win32<br/>NT · MFT · USN · DXGI · PDH · COM · WOF · RM · VHDX · NVML"]
         Sessions --> Win32
+        Ops --> Win32
         Sessions --> Core
         Analytics --> Core["maint-core<br/>SSOT 覆盖层 · ProbeIR · PrefixTrie · NetworkStacks · PAL"]
+        Ops --> Core
         Win32 --> Core
     end
     subgraph Daemons["双权限无窗口守护进程"]
@@ -133,7 +137,7 @@ flowchart LR
 | **`maint.exe`** | 默认（`sqlite-sessions`） | Medium（或受控提权 `uac-batch`） | 日常命令行、`mcp-serve`、`deploy`、`verify-prod`、`tasks`、`companion`、`net-stacks` |
 | **`maintd-user.exe`** | 最小集（`default-features = false`） | **Medium IL**（无窗口） | 常驻看护、`RuntimeGovernor`、用户态伴生托管、`EXT` 日志、开放总线 |
 | **`maintd-sys.exe`** | 最小 Win32 + Core | **High IL**（无窗口） | 可选代理/DoH 守卫、`.pbprofile` SHA-256 热感知、低优 Standby 救援 |
-| **`maint-dev.exe`** | `--features dev-ops` | 仅开发环境与 CI | `compat`、`bench`、`release`、`changelog`、`git`（严禁进驻生产主目录） |
+| **`maint-dev.exe`** | 独立 Crate `crates/maint-dev` | 仅开发环境与 CI | `compat`、`bench`、`release`、`changelog`、`git`、`docs-verify`（严禁进驻生产主目录） |
 
 ---
 

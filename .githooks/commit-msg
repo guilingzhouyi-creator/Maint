@@ -14,7 +14,9 @@ if [ -z "$MSG_FILE" ] || [ ! -f "$MSG_FILE" ]; then
 fi
 
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-if [ -x "$REPO_ROOT/target/release/maint-dev.exe" ]; then
+if [ -x "$REPO_ROOT/target/release-dev/maint-dev.exe" ]; then
+    exec "$REPO_ROOT/target/release-dev/maint-dev.exe" changelog lint-commit --file "$MSG_FILE"
+elif [ -x "$REPO_ROOT/target/release/maint-dev.exe" ]; then
     exec "$REPO_ROOT/target/release/maint-dev.exe" changelog lint-commit --file "$MSG_FILE"
 elif [ -x "$REPO_ROOT/target/debug/maint-dev.exe" ]; then
     exec "$REPO_ROOT/target/debug/maint-dev.exe" changelog lint-commit --file "$MSG_FILE"

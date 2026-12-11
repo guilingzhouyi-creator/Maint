@@ -187,6 +187,7 @@ fn collect_candidate_ports_from_processes(
     procs: &ProcessTableSoA,
     tcp_rows: &[TcpRow],
     configured_names: &[String],
+    proxy_overrides: Option<&maint_core::config::ProxyStackCatalogOverrideCfg>,
 ) -> Vec<(u16, String, String, String)> {
     let mut proxy_pids: HashMap<u32, (String, String)> = HashMap::new();
     for ((&pid, name), name_low) in procs
@@ -195,8 +196,12 @@ fn collect_candidate_ports_from_processes(
         .zip(procs.names.iter())
         .zip(procs.names_lower.iter())
     {
-        if let Some(stack_id) = is_known_proxy_process_lower(name_low.as_str(), configured_names) {
-            proxy_pids.insert(pid, (stack_id.to_owned(), name.to_string()));
+        if let Some(stack_id) = is_known_proxy_process_lower_with_overrides(
+            name_low.as_str(),
+            configured_names,
+            proxy_overrides,
+        ) {
+            proxy_pids.insert(pid, (stack_id, name.to_string()));
         }
     }
     let mut seen_ports: HashSet<u16> = HashSet::new();
@@ -230,14 +235,22 @@ fn collect_candidate_ports_from_processes(
     candidates
 }
 
-fn detect_active_tunnel_adapter() -> Option<String> {
+fn detect_active_tunnel_adapter(
+    extra_tun_keywords: &[String],
+    exclude_keywords: &[String],
+) -> Option<String> {
     let adapters = query_active_adapters();
     let best_idx = query_best_ipv4_interface_index();
     let routes = query_default_routes();
 
     if let Some(idx) = best_idx {
         if let Some(ad) = adapters.iter().find(|a| a.if_index == idx) {
-            if classify_tun_adapter_name(&ad.name, ad.if_type) {
+            if classify_tun_adapter_name_with(
+                &ad.name,
+                ad.if_type,
+                extra_tun_keywords,
+                exclude_keywords,
+            ) {
                 return Some(ad.name.clone());
             }
         }
@@ -246,10 +259,14 @@ fn detect_active_tunnel_adapter() -> Option<String> {
     let mut best_tun: Option<(u32, String)> = None;
     for route in routes {
         if let Some(ad) = adapters.iter().find(|a| a.if_index == route.if_index) {
-            if classify_tun_adapter_name(&ad.name, ad.if_type)
-                && best_tun
-                    .as_ref()
-                    .is_none_or(|(cur_m, _)| route.metric < *cur_m)
+            if classify_tun_adapter_name_with(
+                &ad.name,
+                ad.if_type,
+                extra_tun_keywords,
+                exclude_keywords,
+            ) && best_tun
+                .as_ref()
+                .is_none_or(|(cur_m, _)| route.metric < *cur_m)
             {
                 best_tun = Some((route.metric, ad.name.clone()));
             }
@@ -266,6 +283,16 @@ fn detect_active_tunnel_adapter() -> Option<String> {
 pub fn discover_active_proxy_runtime(
     net_cfg: &NetworkProfileCfg,
     ports_cfg: Option<&PortsConfig>,
+) -> ActiveProxyRuntime {
+    discover_active_proxy_runtime_with_overrides(net_cfg, ports_cfg, None)
+}
+
+/// Discover active proxy runtime while honoring `CatalogOverridesDoc.proxy_stacks`.
+#[must_use]
+pub fn discover_active_proxy_runtime_with_overrides(
+    net_cfg: &NetworkProfileCfg,
+    ports_cfg: Option<&PortsConfig>,
+    proxy_overrides: Option<&maint_core::config::ProxyStackCatalogOverrideCfg>,
 ) -> ActiveProxyRuntime {
     let probe_ms = net_cfg.resolved_probe_timeout_ms();
     let (cfg_up, cfg_br) = ports_cfg.map_or((0, 0), |c| {
@@ -304,8 +331,12 @@ pub fn discover_active_proxy_runtime(
     }
 
     let procs = snapshot_processes_soa();
-    let candidates =
-        collect_candidate_ports_from_processes(&procs, &tcp_rows, &net_cfg.upstream_process_names);
+    let candidates = collect_candidate_ports_from_processes(
+        &procs,
+        &tcp_rows,
+        &net_cfg.upstream_process_names,
+        proxy_overrides,
+    );
 
     for (port, bind_host, stack_id, pname) in candidates {
         if let Some(kind) = probe_proxy_port_protocol(&bind_host, port, probe_ms) {
@@ -337,7 +368,10 @@ pub fn discover_active_proxy_runtime(
         };
     }
 
-    if let Some(tun_name) = detect_active_tunnel_adapter() {
+    if let Some(tun_name) = detect_active_tunnel_adapter(
+        &net_cfg.extra_tun_adapter_keywords,
+        &net_cfg.adapter_exclude_keywords,
+    ) {
         return ActiveProxyRuntime {
             detected: true,
             source: "tun_adapter".to_owned(),
@@ -443,7 +477,7 @@ mod tests {
                 pid: 101,
             },
         ];
-        let cands = collect_candidate_ports_from_processes(&procs, &rows, &[]);
+        let cands = collect_candidate_ports_from_processes(&procs, &rows, &[], None);
         assert_eq!(cands.len(), 2);
         assert_eq!(cands[0].0, 10808);
         assert_eq!(cands[0].1, "127.0.0.1");

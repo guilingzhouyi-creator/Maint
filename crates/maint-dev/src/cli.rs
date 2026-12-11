@@ -71,11 +71,12 @@ fn help_text() -> &'static str {
        -h, --help             Print help\n\
        -V, --version          Print version\n\n\
      SUBCOMMANDS:\n\
-       compat     [inventory | audit | diff | gate]\n\
-       changelog  [preview | sync | lint | lint-commit | notes | report]\n\
-       bench      [--record | --ratchet | --check-baseline] ...\n\
-       git        [install-hooks | preflight | push]\n\
-       release    [--bump-patch | --bump-minor | --bump-major | --set-version X.Y.Z | --keep-version]\n"
+       compat       [inventory | audit | diff | gate]\n\
+       changelog    [preview | sync | lint | lint-commit | notes | report]\n\
+       bench        [--record | --ratchet | --check-baseline] ...\n\
+       docs-verify  [--setup-dir <DIR>]\n\
+       git          [install-hooks | preflight | push]\n\
+       release      [--bump-patch | --bump-minor | --bump-major | --set-version X.Y.Z | --keep-version]\n"
 }
 
 pub fn run_dev_cli_entrypoint() -> i32 {
@@ -170,6 +171,7 @@ fn run_inner() -> anyhow::Result<i32> {
         "changelog" => run_changelog_cmd(tail, fmt_opt, out_fmt, dry_run, approve, quiet),
         "bench" => run_bench_cmd(tail, &main_dir, fmt_opt.is_some() || agent, out_fmt),
         "git" => run_git_cmd(tail, &main_dir, dry_run, approve, out_fmt),
+        "docs-verify" => run_docs_verify_cmd(tail, &main_dir, out_fmt),
         "release" => run_release_cmd(tail, dry_run, fmt_opt.is_some() || agent, out_fmt),
         other => anyhow::bail!("unknown maint-dev subcommand `{other}` (run `--help`)"),
     }
@@ -563,4 +565,33 @@ fn run_release_cmd(
         );
     }
     Ok(if rep.ok { 0 } else { 1 })
+}
+
+fn run_docs_verify_cmd(
+    args: &[String],
+    main_dir: &std::path::Path,
+    out_fmt: DevOutFormat,
+) -> anyhow::Result<i32> {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!("USAGE: maint-dev docs-verify [--setup-dir <DIR>]");
+        return Ok(0);
+    }
+    let mut setup_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--setup-dir" => {
+                setup_dir = Some(PathBuf::from(take_val(args, &mut i, "--setup-dir")?))
+            }
+            other => anyhow::bail!("unknown `docs-verify` arg `{other}`"),
+        }
+        i += 1;
+    }
+    let target_dir = match setup_dir {
+        Some(p) => p,
+        None => resolve_repo_root()?,
+    };
+    let rep = maint_analytics::audit::verify_docs_contract(&target_dir, Some(main_dir))?;
+    print_val(&rep, out_fmt)?;
+    Ok(if rep.failed_count == 0 { 0 } else { 1 })
 }

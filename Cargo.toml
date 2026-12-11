@@ -20,7 +20,6 @@ rust-version = "1.89"
 authors = ["guiling"]
 license = "MIT"
 repository = "https://github.com/guilingzhouyi-creator/Maint"
-homepage = "https://github.com/guilingzhouyi-creator/Maint"
 description = "Config-driven, zero-panic Rust Windows maintenance kernel, dual-IL telemetry daemons, and MCP agent backend"
 readme = "README.md"
 keywords = ["windows", "telemetry", "maintenance", "mcp", "daemon"]
@@ -87,10 +86,10 @@ mimalloc = { version = "0.1", default-features = false }
 parking_lot = "0.12"
 rayon = "1.12"
 regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode-perl"] }
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha2 = "0.10"
+sha2 = "0.11"
 tempfile = "3.27"
 thiserror = "2.0"
 windows = "0.62"

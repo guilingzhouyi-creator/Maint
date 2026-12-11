@@ -338,19 +338,56 @@ const TELEMETRY_RESOURCES_JSON: &str = r#"[{"uri":"maint://telemetry/snapshot","
 const TELEMETRY_DISCOVERY_RESOURCES_JSON: &str = r#"[{"uri":"maint://telemetry/schema","name":"telemetry_schema","title":"Telemetry JSON Schema Draft 2020-12 Contract","mimeType":"application/schema+json"},{"uri":"maint://telemetry/asyncapi","name":"telemetry_asyncapi","title":"Maint Open Telemetry Bus AsyncAPI 3.0 Spec","mimeType":"application/yaml"}]"#;
 
 pub(crate) fn resource_defs(ctx: &McpExposureContext) -> Value {
-    let mut res = parse_array(BASE_RESOURCES_JSON);
+    use std::sync::OnceLock;
+    static BASE_RES: OnceLock<Vec<Value>> = OnceLock::new();
+    #[cfg(feature = "telemetry-digest")]
+    static TEL_RES: OnceLock<Vec<Value>> = OnceLock::new();
+    #[cfg(feature = "telemetry-digest")]
+    static TEL_DISC_RES: OnceLock<Vec<Value>> = OnceLock::new();
+    static DEPLOY_RES: OnceLock<Value> = OnceLock::new();
+    static MANUAL_RES: OnceLock<Value> = OnceLock::new();
+
+    let mut res = BASE_RES
+        .get_or_init(|| parse_array(BASE_RESOURCES_JSON))
+        .clone();
     #[cfg(feature = "telemetry-digest")]
     if ctx.telemetry_enabled {
-        res.extend(parse_array(TELEMETRY_RESOURCES_JSON));
+        res.extend(
+            TEL_RES
+                .get_or_init(|| parse_array(TELEMETRY_RESOURCES_JSON))
+                .iter()
+                .cloned(),
+        );
         if ctx.schema_discovery_enabled {
-            res.extend(parse_array(TELEMETRY_DISCOVERY_RESOURCES_JSON));
+            res.extend(
+                TEL_DISC_RES
+                    .get_or_init(|| parse_array(TELEMETRY_DISCOVERY_RESOURCES_JSON))
+                    .iter()
+                    .cloned(),
+            );
         }
     }
     if ctx.prod_initialized {
-        res.push(parse_val(r#"{"uri":"maint://releases/deployments","name":"deployments_ledger","title":"Production Deployments Ledger (last 20)","mimeType":"application/json"}"#));
+        res.push(
+            DEPLOY_RES
+                .get_or_init(|| {
+                    parse_val(
+                        r#"{"uri":"maint://releases/deployments","name":"deployments_ledger","title":"Production Deployments Ledger (last 20)","mimeType":"application/json"}"#,
+                    )
+                })
+                .clone(),
+        );
     }
     if ctx.manual_present {
-        res.push(parse_val(r#"{"uri":"maint://manual/guide","name":"host_manual","title":"Host Maintenance Manual Anchor","mimeType":"text/markdown"}"#));
+        res.push(
+            MANUAL_RES
+                .get_or_init(|| {
+                    parse_val(
+                        r#"{"uri":"maint://manual/guide","name":"host_manual","title":"Host Maintenance Manual Anchor","mimeType":"text/markdown"}"#,
+                    )
+                })
+                .clone(),
+        );
     }
     Value::Array(res)
 }
@@ -361,18 +398,32 @@ const BASE_TEMPLATES_JSON: &str = r#"[{"uriTemplate":"maint://config/target/{tar
 const TELEMETRY_TEMPLATES_JSON: &str = r#"[{"uriTemplate":"maint://telemetry/snapshot{?window,bucket}","name":"windowed_telemetry_snapshot","title":"Windowed Telemetry Snapshot","description":"Query headless Maint telemetry snapshot over a preset or custom window and bucket granularity.","mimeType":"application/json"},{"uriTemplate":"maint://telemetry/series{?window,bucket,domain}","name":"filtered_telemetry_series","title":"Domain-Filtered Telemetry Quantitative Series","description":"Query normalized quantitative KPI curves optionally filtered by window, bucket granularity, and domain.","mimeType":"application/json"}]"#;
 
 pub(crate) fn resource_template_defs(ctx: &McpExposureContext) -> Value {
+    use std::sync::OnceLock;
+    static BASE_TMPLS: OnceLock<Vec<Value>> = OnceLock::new();
+    #[cfg(feature = "telemetry-digest")]
+    static TEL_TMPLS: OnceLock<Vec<Value>> = OnceLock::new();
+
     #[cfg(feature = "telemetry-digest")]
     let templates = {
-        let mut t = parse_array(BASE_TEMPLATES_JSON);
+        let mut t = BASE_TMPLS
+            .get_or_init(|| parse_array(BASE_TEMPLATES_JSON))
+            .clone();
         if ctx.telemetry_enabled {
-            t.extend(parse_array(TELEMETRY_TEMPLATES_JSON));
+            t.extend(
+                TEL_TMPLS
+                    .get_or_init(|| parse_array(TELEMETRY_TEMPLATES_JSON))
+                    .iter()
+                    .cloned(),
+            );
         }
         t
     };
     #[cfg(not(feature = "telemetry-digest"))]
     let templates = {
         let _ = ctx;
-        parse_array(BASE_TEMPLATES_JSON)
+        BASE_TMPLS
+            .get_or_init(|| parse_array(BASE_TEMPLATES_JSON))
+            .clone()
     };
     Value::Array(templates)
 }
@@ -380,7 +431,8 @@ pub(crate) fn resource_template_defs(ctx: &McpExposureContext) -> Value {
 const PROMPTS_JSON: &str = r#"[{"name":"maint_routine_checkup","title":"Routine Host Health Checkup","description":"Guided safe checkup workflow matching the host maintenance manual.","arguments":[{"name":"scope","description":"Audit scope (Quick | Full | Security | Network | Context)","required":false}]},{"name":"maint_disk_triage","title":"Disk & Dev Drive Pressure Triage","description":"Investigate Dev Drive / system drive pressure and stage reversible cleanup plans.","arguments":[]}]"#;
 
 pub(crate) fn prompt_defs() -> Value {
-    parse_val(PROMPTS_JSON)
+    static PROMPTS: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    PROMPTS.get_or_init(|| parse_val(PROMPTS_JSON)).clone()
 }
 
 fn map_error_envelope(err: anyhow::Error) -> MaintErrorEnvelope {

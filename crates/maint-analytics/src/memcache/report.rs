@@ -166,8 +166,17 @@ pub fn build_maint_mem_cache_report(
 
     let hs = &analytics.hourly_series;
     if !hs.is_empty() {
+        let peak_hdr = maint_win32::memory_pdh::query_os_memory_quick()
+            .ok()
+            .filter(|m| m.total_gb > 0.0)
+            .map_or_else(
+                || "物理内存峰值 (80%预警线)".to_owned(),
+                |m| format!("物理内存峰值 (80%线 {:.1}G)", m.total_gb * 0.80),
+            );
         md.push("## 2. 近 24h 缓存命中与内存压力趋势表 (Hourly Cache & Pressure Trend)".to_owned());
-        md.push("| 时段 | CopyHit均值 (预警<70%) | Standby最低 (挤压<4G) | 物理内存峰值 (80%线 25.6G) | 硬缺页峰值/s | 主导驱动 |".to_owned());
+        md.push(format!(
+            "| 时段 | CopyHit均值 (预警<70%) | Standby最低 (挤压<4G) | {peak_hdr} | 硬缺页峰值/s | 主导驱动 |"
+        ));
         md.push("|---|---:|---:|---:|---:|---|".to_owned());
         for hr in hs {
             let c_txt = hr

@@ -937,45 +937,14 @@ fn sanitize_id_slug(raw: &str) -> String {
     out
 }
 
-const SAFE_PROGRAM_CACHE_SUBDIRS: &[&str] = &[
-    r"Cache\Cache_Data",
-    "Code Cache",
-    "GPUCache",
-    "DawnGraphiteCache",
-    "CachedData",
-    "cache",
-    "logs",
-    r"Crashpad\reports",
-];
-
 fn is_safe_cache_leaf_name(rel_path: &str) -> bool {
-    let low = rel_path
-        .rsplit('\\')
-        .next()
-        .unwrap_or(rel_path)
-        .to_ascii_lowercase();
-    matches!(
-        low.as_str(),
-        "cache"
-            | "caches"
-            | "cache_data"
-            | "code cache"
-            | "gpucache"
-            | "dawngraphitecache"
-            | "dawnwebgpucache"
-            | "cacheddata"
-            | "logs"
-            | "tmp"
-            | "temp"
-            | "reports"
-            | "shadercache"
-    )
+    maint_core::config::catalog::is_safe_cache_leaf_segment(rel_path)
 }
 
 fn find_safe_program_cache_subdir(root: &Path, policy: &Policy) -> Option<(PathBuf, u64)> {
     const MIN_CACHE_BYTES: u64 = 32 * 1_048_576;
     let mut best_cache: Option<(PathBuf, u64)> = None;
-    for sub in SAFE_PROGRAM_CACHE_SUBDIRS {
+    for sub in maint_core::config::catalog::DEFAULT_SAFE_PROGRAM_CACHE_SUBDIRS {
         let cand = root.join(sub);
         if cand.is_dir() && !policy.is_protected_path(&cand) {
             let b = get_dir_stats_kernel(&cand, HostRuleEvaluator::default().kernel_opts())

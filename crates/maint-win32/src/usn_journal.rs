@@ -583,7 +583,32 @@ fn enum_ntfs_mft_drive_arena(drv_letter: char, opts: MftEnumOptions) -> Option<M
         HighUsn: i64::MAX,
     };
     const MFT_SLAB_U64S: usize = 65_536; // 512 KiB batch buffer to minimize MFT IOCTL transitions
-    let mut raw_buf = vec![0u64; MFT_SLAB_U64S];
+    thread_local! {
+        // ALLOW_REASON: clippy false-positive on `thread_local!` `const { ... }` initializer.
+        #[allow(clippy::missing_const_for_thread_local)]
+        static MFT_ENUM_SLAB: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let raw_buf = MFT_ENUM_SLAB.with(|cell| {
+        let mut v = cell.borrow_mut().split_off(0);
+        if v.len() < MFT_SLAB_U64S {
+            v.resize(MFT_SLAB_U64S, 0);
+        }
+        v
+    });
+    struct SlabGuard(Vec<u64>);
+    impl Drop for SlabGuard {
+        fn drop(&mut self) {
+            let mut v = std::mem::take(&mut self.0);
+            MFT_ENUM_SLAB.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_empty() {
+                    *slot = std::mem::take(&mut v);
+                }
+            });
+        }
+    }
+    let mut slab_guard = SlabGuard(raw_buf);
+    let raw_buf = &mut slab_guard.0;
     let buf_bytes = raw_buf.len() * std::mem::size_of::<u64>();
 
     let mut dir_nodes: FastHashMap<u64, (u64, maint_core::CompactName)> =

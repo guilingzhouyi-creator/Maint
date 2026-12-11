@@ -93,6 +93,24 @@ pub fn effective_registered_rules(policy: &Policy) -> Vec<RegisteredRuleSpec> {
     merge_rule_specs(builtin_registered_rules(), &policy.registered_rules)
 }
 
+/// Complete ordered list of `T1_USER_AUTO_SAFE` cleanup categories combining imperative [`crate::clean::CLEANUP_RULES`] and declarative catalog rules.
+#[must_use]
+pub fn all_t1_safe_clean_categories(policy: &Policy) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    #[cfg(feature = "full-scanners")]
+    for rule in crate::clean::CLEANUP_RULES {
+        if rule.action_tier == "T1_USER_AUTO_SAFE" && !ids.iter().any(|x| x == rule.id) {
+            ids.push(rule.id.to_owned());
+        }
+    }
+    for id in default_safe_clean_categories(policy) {
+        if !ids.iter().any(|x| x == &id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
 /// Default safe auto-clean categories (`T1_USER_AUTO_SAFE`, `cleanable = true`) resolved from [`effective_registered_rules`].
 #[must_use]
 pub fn default_safe_clean_categories(policy: &Policy) -> Vec<String> {

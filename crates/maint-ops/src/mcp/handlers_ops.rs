@@ -225,16 +225,19 @@ pub(super) fn handle_remediate_action(
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "clean" => {
+            let pol_cur = maint_core::config_plane::global_config_plane_pool()
+                .snapshot_for(main_dir)?
+                .policy;
             let raw_cats = parsed.categories.unwrap_or_default();
             let categories = if raw_cats.is_empty() {
-                let pol_cur = maint_core::config_plane::global_config_plane_pool()
-                    .snapshot_for(main_dir)?
-                    .policy;
                 maint_analytics::clean_catalog::default_safe_clean_categories(&pol_cur)
             } else {
                 raw_cats
             };
-            let max_temp_days = parsed.max_temp_days.unwrap_or(7).max(0);
+            let max_temp_days = parsed
+                .max_temp_days
+                .unwrap_or_else(|| pol_cur.thresholds.resolved_a1_days())
+                .max(0);
             let rep = run_clean(CleanOpts {
                 main_dir,
                 out_dir_override: Some(out_dir),

@@ -10,7 +10,7 @@ pub mod services;
 pub mod supervisor_ops;
 pub mod winhttp;
 
-pub use winhttp::probe_https_headers;
+pub use winhttp::{probe_https_headers, probe_https_headers_with_cfg};
 
 pub use adapters_routes::{
     query_active_adapters, query_best_ipv4_interface_index, query_best_ipv4_interface_index_for,
@@ -39,7 +39,8 @@ pub use probe_tables::{
 };
 pub use proxy_discovery::{
     classify_tun_adapter_name, classify_tun_adapter_name_with, discover_active_proxy_runtime,
-    is_known_proxy_process_lower, is_known_proxy_process_lower_with_overrides, ActiveProxyRuntime,
+    discover_active_proxy_runtime_with_overrides, is_known_proxy_process_lower,
+    is_known_proxy_process_lower_with_overrides, ActiveProxyRuntime,
 };
 pub use proxy_hygiene::{
     cleanup_cascade_proxy_artifacts, cleanup_dead_wininet_entries, evaluate_proxy_hygiene,

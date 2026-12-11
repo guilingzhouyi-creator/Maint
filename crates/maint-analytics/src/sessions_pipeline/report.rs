@@ -262,7 +262,8 @@ pub(super) fn build_unified_reports_and_summary(
 
     let compact_logical_mb = mb_f(gm_c.compact_logical);
     let other_compact_mb = mb_f(other_compact_logical);
-    let other_est_save = round_n(other_compact_mb * 0.65, 1);
+    let est_ratio = maint_core::config::catalog::DEFAULT_LZX_EST_SAVINGS_RATIO;
+    let other_est_save = round_n(other_compact_mb * est_ratio, 1);
     let zcode_tot_mb = mb_f(zc_cache_bytes + zc_roll_bytes);
     let gem_safe_bytes = gm_c.old_bin_bytes
         + gm_c.scratch_bytes
@@ -281,7 +282,7 @@ pub(super) fn build_unified_reports_and_summary(
         2,
     );
     let lzx_est_saved_mb = round_n(
-        compact_logical_mb * 0.65 + other_est_save + inp.ra_cands.compact_est_saved_mb,
+        compact_logical_mb * est_ratio + other_est_save + inp.ra_cands.compact_est_saved_mb,
         1,
     );
     let mut lzx_seen: HashSet<String> = HashSet::new();
@@ -370,7 +371,7 @@ pub(super) fn build_unified_reports_and_summary(
                 "logsChunksGt3d": {"count": gm_c.logs_chunks_dirs.len(), "reclaimableMb": mb_f(gm_c.logs_chunks_bytes), "dirs": gm_c.logs_chunks_dirs},
                 "brainMediaGt7d": {"count": gm_c.brain_media_files.len(), "reclaimableMb": mb_f(gm_c.brain_media_bytes), "files": gm_c.brain_media_files},
                 "sysgenShardsGt14d": {"count": gm_c.shard_dirs.len(), "reclaimableMb": mb_f(gm_c.shard_bytes), "dirs": gm_c.shard_dirs},
-                "ntfsCompactColdGt3d": {"count": gm_c.compact_paths.len(), "targetLogicalMb": compact_logical_mb, "estSavedMb": round_n(compact_logical_mb * 0.65, 1), "paths": gm_c.compact_paths},
+                "ntfsCompactColdGt3d": {"count": gm_c.compact_paths.len(), "targetLogicalMb": compact_logical_mb, "estSavedMb": round_n(compact_logical_mb * est_ratio, 1), "paths": gm_c.compact_paths},
                 "subagentOrArchivedGt7d": {"count": gm_c.sub_arch_paths.len(), "physicalMb": mb_f(gm_c.sub_arch_bytes), "paths": gm_c.sub_arch_paths},
             },
             "otherAgentsNtfsCompactGt3d": {

@@ -203,6 +203,25 @@ impl HttpsProbeRuntime {
         cfg: Option<&HttpsProbeCfg>,
         generation: u64,
         resumed: bool,
+        on_sample: impl FnMut([Option<HttpsProbeTransition>; 2], &HttpsProbeTargetState),
+    ) -> bool {
+        self.tick_with_http_policy(
+            cfg,
+            generation,
+            resumed,
+            8_000,
+            "Maint/https-probe",
+            on_sample,
+        )
+    }
+
+    pub fn tick_with_http_policy(
+        &mut self,
+        cfg: Option<&HttpsProbeCfg>,
+        generation: u64,
+        resumed: bool,
+        probe_timeout_ms: u64,
+        user_agent: &str,
         mut on_sample: impl FnMut([Option<HttpsProbeTransition>; 2], &HttpsProbeTargetState),
     ) -> bool {
         let now = Instant::now();
@@ -247,6 +266,12 @@ impl HttpsProbeRuntime {
                 return changed;
             }
             let worker_cfg = cfg.clone();
+            let timeout_ms = probe_timeout_ms.max(500);
+            let ua = if user_agent.trim().is_empty() {
+                "Maint/https-probe".to_owned()
+            } else {
+                user_agent.trim().to_owned()
+            };
             let cancelled = Arc::new(AtomicBool::new(false));
             let worker_cancelled = Arc::clone(&cancelled);
             let handle = thread::Builder::new()
@@ -258,8 +283,12 @@ impl HttpsProbeRuntime {
                             break;
                         }
                         let start = Instant::now();
-                        let result =
-                            crate::network_win::probe_https_headers(&worker_cfg.proxy, &target.url);
+                        let result = crate::network_win::probe_https_headers_with_cfg(
+                            &worker_cfg.proxy,
+                            &target.url,
+                            timeout_ms,
+                            &ua,
+                        );
                         samples.push(Sample::from_result(start.elapsed().as_millis(), result));
                     }
                     samples

@@ -40,8 +40,6 @@ wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
 skip = [
-    # sha2 0.10 pulls cpufeatures 0.2 while blake3 1.8 pulls cpufeatures 0.3
-    { crate = "cpufeatures", version = "=0.2.17", reason = "Required by sha2 0.10 while blake3 1.8 uses cpufeatures 0.3" },
     # windows-core 0.62 proc-macros pull syn 2.0 while serde/thiserror use syn 3.0
     { crate = "syn", version = "=2.0.119", reason = "Required by windows-core 0.62 proc-macros while serde/thiserror use syn 3.0" },
 ]

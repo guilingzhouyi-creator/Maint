@@ -187,30 +187,15 @@ pub fn evaluate_hardware_guard_with_mode(
 
 #[inline]
 fn is_build_tool_name(name_lower: &str) -> bool {
+    let stem = name_lower.trim_end_matches(".exe");
+    maint_core::config::catalog::DEFAULT_BUILD_TOOL_NAMES.contains(&stem)
+}
+
+#[inline]
+pub(crate) fn is_rust_compiler_or_cargo(name_lower: &str) -> bool {
     matches!(
         name_lower.trim_end_matches(".exe"),
-        "cargo"
-            | "rustc"
-            | "cargo-clippy"
-            | "clippy-driver"
-            | "cl"
-            | "link"
-            | "lld-link"
-            | "msbuild"
-            | "ninja"
-            | "vite"
-            | "tsc"
-            | "webpack"
-            | "go"
-            | "dotnet"
-            | "cmake"
-            | "clang"
-            | "clang++"
-            | "bun"
-            | "gradle"
-            | "make"
-            | "zig"
-            | "maturin"
+        "cargo" | "rustc" | "cargo-clippy" | "clippy-driver"
     )
 }
 

@@ -226,15 +226,7 @@ pub fn build_plan_from_scan_opts(opts: &PlanBuildOpts<'_>) -> Result<MaintPlan> 
 
     if matches!(target, PlanTarget::Clean | PlanTarget::All) {
         let cats = if categories.is_empty() {
-            vec![
-                "A1".to_owned(),
-                "A3".to_owned(),
-                "A4".to_owned(),
-                "A8".to_owned(),
-                "A12".to_owned(),
-                "A13".to_owned(),
-                "A15".to_owned(),
-            ]
+            crate::clean_catalog::all_t1_safe_clean_categories(&policy)
         } else {
             categories.to_vec()
         };

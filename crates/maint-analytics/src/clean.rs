@@ -206,6 +206,7 @@ struct CleanRunCtx<'a> {
     temp_dir: &'a Path,
     env: &'a maint_core::HostPathEnv,
     reg_rules: &'a [maint_core::RegisteredRuleSpec],
+    effective_adapters: &'a [maint_core::config::AgentAdapterSpec],
     procs: &'a ProcessTableSoA,
     running_lower: &'a FastHashSet<String>,
     sys_drv: &'a str,
@@ -552,13 +553,7 @@ fn clean_a3_vscode(ctx: &mut CleanRunCtx<'_>) {
     ] {
         clean_single_chromium_ide_store(ctx, app_dir, ext_dir, locks, ctx.procs, false);
     }
-    let effective_adapters = crate::discovery::resolve_effective_adapters_for_home(
-        Some(ctx.policy),
-        Path::new(ctx.home),
-        Path::new(ctx.appdata),
-        None,
-    );
-    for ad in &effective_adapters {
+    for ad in ctx.effective_adapters {
         if !ad.enabled || !ad.kind.eq_ignore_ascii_case("antigravity") {
             continue;
         }
@@ -633,13 +628,7 @@ fn expand_clean_adapter_path(raw: &str, home: &str) -> PathBuf {
 }
 
 fn clean_a5_agent_sqlite_events(ctx: &mut CleanRunCtx<'_>) {
-    let effective_adapters = crate::discovery::resolve_effective_adapters_for_home(
-        Some(ctx.policy),
-        Path::new(ctx.home),
-        Path::new(ctx.appdata),
-        None,
-    );
-    for ad in &effective_adapters {
+    for ad in ctx.effective_adapters {
         if !ad.enabled || ad.db_rel.trim().is_empty() {
             continue;
         }
@@ -990,13 +979,7 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
         Path::new(ctx.appdata).join(r"Cursor\Crashpad\reports"),
         Path::new(ctx.appdata).join(r"Windsurf\Crashpad\reports"),
     ];
-    let effective_adapters = crate::discovery::resolve_effective_adapters_for_home(
-        Some(ctx.policy),
-        Path::new(ctx.home),
-        Path::new(ctx.appdata),
-        None,
-    );
-    for ad in &effective_adapters {
+    for ad in ctx.effective_adapters {
         if !ad.enabled {
             continue;
         }
@@ -1066,13 +1049,7 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
         }
     }
     let cut30 = Utc::now() - Duration::minutes(30);
-    let effective_adapters = crate::discovery::resolve_effective_adapters_for_home(
-        Some(ctx.policy),
-        Path::new(ctx.home),
-        Path::new(ctx.appdata),
-        None,
-    );
-    for ad in &effective_adapters {
+    for ad in ctx.effective_adapters {
         if !ad.enabled {
             continue;
         }
@@ -1240,7 +1217,8 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
 
     let op_id = new_op_id("clean");
     let log_file = log_dir.join(FILE_CLEAN_ROTATING_LOG);
-    let _ = rotate_log_file(&log_file, 2 * 1024 * 1024, 10, false);
+    let lp = maint_core::cached_logging_policy(opts.main_dir);
+    let _ = rotate_log_file(&log_file, lp.max_file_bytes, lp.keep_archives, false);
 
     let dry_run = !opts.approve;
     if !dry_run {
@@ -1272,6 +1250,12 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
 
     let env = build_host_path_env(&policy);
     let reg_rules = effective_registered_rules(&policy);
+    let effective_adapters = crate::discovery::resolve_effective_adapters_for_home(
+        Some(&policy),
+        Path::new(&home),
+        Path::new(&appdata),
+        Some(opts.main_dir),
+    );
     let mut ctx = CleanRunCtx {
         policy: &policy,
         protected_trie: policy.compiled_protected_trie(),
@@ -1285,6 +1269,7 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
         temp_dir: &temp_dir,
         env: &env,
         reg_rules: &reg_rules,
+        effective_adapters: &effective_adapters,
         procs: &procs,
         running_lower: &running_lower,
         sys_drv: &sys_drv,
@@ -1340,7 +1325,7 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
                     ctx.log_line(&format!("RESULT_RECYCLE {drv} {b_mb:.1} -> {a_mb:.1} MB"));
                     if freed_mb > 0.0 {
                         ctx.tot_mb += freed_mb;
-                        *ctx.by_drive.entry(drv.clone()).or_insert(0.0) += freed_mb;
+                        *ctx.by_drive.entry(drv).or_insert(0.0) += freed_mb;
                         *ctx.by_cat.entry("Recycle Bin".to_owned()).or_insert(0.0) += freed_mb;
                     }
                     ctx.actions.push(CleanActionResult {

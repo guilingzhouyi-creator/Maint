@@ -92,17 +92,28 @@ PY
 fi
 
 MD_FILES="$(printf '%s\n' "$STAGED" | grep -E '\.md$' || true)"
-if [ -n "$MD_FILES" ] && [ -x "$REPO_ROOT/target/release/maint.exe" ]; then
-    "$REPO_ROOT/target/release/maint.exe" docs-verify --setup-dir "$REPO_ROOT" >/dev/null
+if [ -n "$MD_FILES" ]; then
+    if [ -x "$REPO_ROOT/target/release-dev/maint-dev.exe" ]; then
+        "$REPO_ROOT/target/release-dev/maint-dev.exe" docs-verify --setup-dir "$REPO_ROOT" >/dev/null
+    elif [ -x "$REPO_ROOT/target/release/maint.exe" ]; then
+        "$REPO_ROOT/target/release/maint.exe" docs-verify --setup-dir "$REPO_ROOT" >/dev/null
+    elif [ -x "$REPO_ROOT/target/debug/maint-dev.exe" ]; then
+        "$REPO_ROOT/target/debug/maint-dev.exe" docs-verify --setup-dir "$REPO_ROOT" >/dev/null
+    fi
 fi
 
 # 3. Fast format check & structural AST lint on staged Rust files
 RS_FILES="$(printf '%s\n' "$STAGED" | grep -E '\.rs$' || true)"
+AST_RULES_TOUCHED="$(printf '%s\n' "$STAGED" | grep -E '^(sgconfig\.yml$|\.ast-grep/)' || true)"
 if [ -n "$RS_FILES" ] && command -v rustfmt >/dev/null 2>&1; then
     printf '%s\n' "$RS_FILES" | xargs rustfmt --edition 2021 --check
 fi
-if [ -n "$RS_FILES" ] && [ -f "$REPO_ROOT/sgconfig.yml" ] && command -v ast-grep >/dev/null 2>&1; then
-    printf '%s\n' "$RS_FILES" | xargs ast-grep scan --error
+if [ -f "$REPO_ROOT/sgconfig.yml" ] && command -v ast-grep >/dev/null 2>&1; then
+    if [ -n "$AST_RULES_TOUCHED" ]; then
+        ast-grep scan --error
+    elif [ -n "$RS_FILES" ]; then
+        printf '%s\n' "$RS_FILES" | xargs ast-grep scan --error
+    fi
 fi
 
 # 4. Incremental typo check on staged files when typos is installed
@@ -120,7 +131,7 @@ if [ -n "$CARGO_TOUCHED" ]; then
 fi
 
 # 6. Incremental compat, isolation & baseline-lock gate (never silently skip when code/policy/baseline changed)
-CODE_OR_POLICY="$(printf '%s\n' "$STAGED" | grep -E '^(crates/|Cargo\.toml$|deny\.toml$|[Jj]ustfile$|\.github/|\.githooks/)' || true)"
+CODE_OR_POLICY="$(printf '%s\n' "$STAGED" | grep -E '^(crates/|Cargo\.toml$|deny\.toml$|[Jj]ustfile$|\.github/|\.githooks/|\.ast-grep/|sgconfig\.yml$)' || true)"
 BASELINE_STAGED="$(printf '%s\n' "$STAGED" | grep -E '^benches/baseline\.json$' || true)"
 if [ -n "$CODE_OR_POLICY" ] || [ -n "$BASELINE_STAGED" ]; then
     MAINT_DEV_BIN=""
@@ -145,8 +156,9 @@ if [ -n "$CODE_OR_POLICY" ] || [ -n "$BASELINE_STAGED" ]; then
     fi
 fi
 
-# 7. Fast SSOT drift check when CON-* rules or config schemas are staged
-SSOT_TOUCHED="$(printf '%s\n' "$STAGED" | grep -E '^(crates/maint-analytics/src/audit/rules\.rs$|crates/maint-core/src/config/)' || true)"
+# 7. Fast SSOT drift & config-pointer contract check when rules, schemas, clean catalog, or policy pointers are staged
+SSOT_TOUCHED="$(printf '%s\n' "$STAGED" | grep -E '^(crates/maint-analytics/src/audit/rules\.rs$|crates/maint-analytics/src/clean_catalog/|crates/maint-analytics/tests/ssot_drift\.rs$|crates/maint-core/src/config/|crates/maint-ops/src/config\.rs$|crates/maint-dev/src/compat/)' || true)"
 if [ -n "$SSOT_TOUCHED" ]; then
     cargo test -p maint-analytics --test ssot_drift --quiet
+    cargo test -p maint-ops --lib config::tests --quiet
 fi

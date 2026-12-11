@@ -626,7 +626,104 @@ impl NormalizedPortMap {
         cfg: Option<&PortsConfig>,
         observed: &[(u16, String, String)],
     ) -> Self {
+        Self::from_ports_and_observed_with_overrides(cfg, observed, None)
+    }
+
+    /// Normalize configured roles, bands, custom `app_rules`/`listener_protocols`, `CatalogOverridesDoc`, and live listeners.
+    #[must_use]
+    pub fn from_ports_and_observed_with_overrides(
+        cfg: Option<&PortsConfig>,
+        observed: &[(u16, String, String)],
+        overrides: Option<&super::CatalogOverridesDoc>,
+    ) -> Self {
         let mut by_port: BTreeMap<u16, NormalizedPortEntry> = BTreeMap::new();
+        let proto_override = |port: u16, fallback: &str| -> String {
+            cfg.and_then(|c| c.listener_protocols.get(&port))
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback)
+                .to_owned()
+        };
+        let match_override_rule = |proc_name: &str| -> Option<(PortAppCategory, String, String)> {
+            let low = proc_name.trim().to_ascii_lowercase();
+            if low.is_empty() {
+                return None;
+            }
+            let extra_iter = cfg
+                .into_iter()
+                .flat_map(|c| c.app_rules.iter())
+                .chain(overrides.into_iter().flat_map(|o| o.port_app_rules.iter()));
+            for rule in extra_iter {
+                let sub = rule.process_substr.trim().to_ascii_lowercase();
+                if !sub.is_empty() && low.contains(&sub) {
+                    let cat = PortAppCategory::from_label(&rule.category_id);
+                    let band = if rule.band_id.trim().is_empty() {
+                        cat.band_id().to_owned()
+                    } else {
+                        rule.band_id.trim().to_owned()
+                    };
+                    let proto = if rule.protocol.trim().is_empty() {
+                        "tcp".to_owned()
+                    } else {
+                        rule.protocol.trim().to_owned()
+                    };
+                    return Some((cat, band, proto));
+                }
+            }
+            None
+        };
+        let match_proxy_stack = |proc_name: &str| -> Option<(String, String, String, bool)> {
+            let low = proc_name.trim().to_ascii_lowercase();
+            if low.is_empty() {
+                return None;
+            }
+            if let Some(ps) = overrides.and_then(|o| o.proxy_stacks.as_ref()) {
+                for st in &ps.stacks {
+                    if st.process_names.iter().any(|p| {
+                        let pl = p.trim().to_ascii_lowercase();
+                        !pl.is_empty() && low.contains(&pl)
+                    }) {
+                        return Some((
+                            st.id.clone(),
+                            if st.label.is_empty() {
+                                st.id.clone()
+                            } else {
+                                st.label.clone()
+                            },
+                            if st.default_protocol.is_empty() {
+                                "mixed".to_owned()
+                            } else {
+                                st.default_protocol.clone()
+                            },
+                            st.is_bridge,
+                        ));
+                    }
+                }
+                if let Some(spec) = detect_proxy_stack_for_process(proc_name) {
+                    if !ps
+                        .disable_ids
+                        .iter()
+                        .any(|d| d.eq_ignore_ascii_case(spec.id))
+                    {
+                        return Some((
+                            spec.id.to_owned(),
+                            spec.label.to_owned(),
+                            spec.default_protocol.to_owned(),
+                            spec.is_bridge,
+                        ));
+                    }
+                }
+                return None;
+            }
+            detect_proxy_stack_for_process(proc_name).map(|spec| {
+                (
+                    spec.id.to_owned(),
+                    spec.label.to_owned(),
+                    spec.default_protocol.to_owned(),
+                    spec.is_bridge,
+                )
+            })
+        };
 
         if let Some(pc) = cfg {
             for (role_name, rv) in &pc.roles {
@@ -648,7 +745,7 @@ impl NormalizedPortMap {
                     PortAppCategory::from_label(&rv.band)
                 };
                 let protocol = if rv.protocol.trim().is_empty() {
-                    cls.protocol.to_owned()
+                    proto_override(rv.port, cls.protocol)
                 } else {
                     rv.protocol.trim().to_owned()
                 };
@@ -687,7 +784,7 @@ impl NormalizedPortMap {
                             PortAppCategory::from_label(band_name)
                         };
                         let protocol = if svc.protocol.trim().is_empty() {
-                            cls.protocol.to_owned()
+                            proto_override(sp, cls.protocol)
                         } else {
                             svc.protocol.trim().to_owned()
                         };
@@ -720,20 +817,57 @@ impl NormalizedPortMap {
                     existing.process = proc_name.clone();
                 }
                 if existing.proxy_stack_id.is_none() {
-                    existing.proxy_stack_id =
-                        detect_proxy_stack_for_process(proc_name).map(|s| s.id.to_owned());
+                    existing.proxy_stack_id = match_proxy_stack(proc_name).map(|(id, ..)| id);
                 }
                 continue;
             }
-            let cls = classify_observed_listener(*port, proc_name, exp);
-            by_port.insert(
-                *port,
+            let entry = if let Some((sid, _, proto, is_bridge)) = match_proxy_stack(proc_name) {
+                let cat = if is_bridge {
+                    PortAppCategory::ProxyRelay
+                } else {
+                    PortAppCategory::ProxyUpstream
+                };
+                NormalizedPortEntry {
+                    port: *port,
+                    process: proc_name.clone(),
+                    category: cat,
+                    band: cat.band_id().to_owned(),
+                    protocol: proto_override(*port, &proto),
+                    exposure_policy: if exp.is_empty() {
+                        "LoopbackOnly".to_owned()
+                    } else {
+                        exp.clone()
+                    },
+                    role: None,
+                    managed: false,
+                    proxy_stack_id: Some(sid),
+                    note: String::new(),
+                }
+            } else if let Some((cat, band, proto)) = match_override_rule(proc_name) {
+                NormalizedPortEntry {
+                    port: *port,
+                    process: proc_name.clone(),
+                    category: cat,
+                    band,
+                    protocol: proto_override(*port, &proto),
+                    exposure_policy: if exp.is_empty() {
+                        "LoopbackOnly".to_owned()
+                    } else {
+                        exp.clone()
+                    },
+                    role: None,
+                    managed: false,
+                    proxy_stack_id: None,
+                    note: String::new(),
+                }
+            } else {
+                let cls = classify_observed_listener(*port, proc_name, exp);
                 NormalizedPortEntry {
                     port: *port,
                     process: proc_name.clone(),
                     category: cls.category,
                     band: cls.band_id.to_owned(),
-                    protocol: cls.protocol.to_owned(),
+                    protocol: proto_override(*port, cls.protocol),
                     exposure_policy: if exp.is_empty() {
                         "LoopbackOnly".to_owned()
                     } else {
@@ -743,8 +877,9 @@ impl NormalizedPortMap {
                     managed: false,
                     proxy_stack_id: cls.proxy_stack_id.map(str::to_owned),
                     note: String::new(),
-                },
-            );
+                }
+            };
+            by_port.insert(*port, entry);
         }
 
         let mut entries: Vec<NormalizedPortEntry> = by_port.into_values().collect();
@@ -764,14 +899,14 @@ impl NormalizedPortMap {
                 slots[usize::from(entry.port)] = Some(idx_u16);
                 by_category.entry(entry.category).or_default().push(idx_u16);
             }
-            if let Some(spec) = detect_proxy_stack_for_process(&entry.process) {
+            if let Some((id, label, _, is_bridge)) = match_proxy_stack(&entry.process) {
                 detected_proxies.push(DetectedProxyEndpoint {
-                    stack_id: spec.id.to_owned(),
-                    label: spec.label.to_owned(),
+                    stack_id: id,
+                    label,
                     process: entry.process.clone(),
                     port: entry.port,
                     protocol: entry.protocol.clone(),
-                    is_bridge: spec.is_bridge,
+                    is_bridge,
                     managed: entry.managed,
                 });
             }

@@ -574,10 +574,20 @@ fn file_age_days(p: &Path) -> f64 {
 /// Declarative `tbillington/kondo`-inspired project discovery with kernel `DirVisitSink` prune-on-match.
 #[must_use]
 pub fn discover_dev_projects_kondo(policy: &Policy, home: &Path) -> Vec<DiscoveredProject> {
+    discover_dev_projects_kondo_in(policy, home, None)
+}
+
+#[must_use]
+pub(crate) fn discover_dev_projects_kondo_in(
+    policy: &Policy,
+    home: &Path,
+    main_dir: Option<&Path>,
+) -> Vec<DiscoveredProject> {
     discover_dev_projects_kondo_with_opts(
         policy,
         home,
         policy.autogc.dormant_include_nested_artifacts,
+        main_dir,
     )
 }
 
@@ -586,6 +596,7 @@ pub(super) fn discover_dev_projects_kondo_with_opts(
     policy: &Policy,
     home: &Path,
     include_nested_artifacts: bool,
+    main_dir: Option<&Path>,
 ) -> Vec<DiscoveredProject> {
     let mut scan_roots: Vec<PathBuf> = policy
         .code_roots
@@ -595,8 +606,12 @@ pub(super) fn discover_dev_projects_kondo_with_opts(
     let roam_app = std::env::var("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| home.join("AppData").join("Roaming"));
-    let adapters =
-        crate::discovery::resolve_effective_adapters_for_home(Some(policy), home, &roam_app, None);
+    let adapters = crate::discovery::resolve_effective_adapters_for_home(
+        Some(policy),
+        home,
+        &roam_app,
+        main_dir,
+    );
     for ad in &adapters {
         if !ad.enabled {
             continue;

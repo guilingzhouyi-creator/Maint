@@ -3,11 +3,7 @@ use maint_core::config::DEFAULT_TRIAGE_CLEANABLE_TRIGGER_MB;
 use serde_json::{json, Value};
 
 fn safe_cleanup_categories_csv() -> String {
-    crate::clean::CLEANUP_RULES
-        .iter()
-        .filter(|r| r.action_tier == "T1_USER_AUTO_SAFE")
-        .map(|r| r.id)
-        .collect::<Vec<_>>()
+    crate::clean_catalog::all_t1_safe_clean_categories(&maint_core::config::Policy::default())
         .join(",")
 }
 

@@ -363,30 +363,7 @@ fn is_blindspot_container_node(rel_path: &str, l1_low: &str) -> bool {
 }
 
 fn is_blindspot_atomic_leaf(rel_path: &str) -> bool {
-    let leaf = rel_path.rsplit('\\').next().unwrap_or(rel_path);
-    let low = leaf.to_ascii_lowercase();
-    matches!(
-        low.as_str(),
-        "cache"
-            | "cache_data"
-            | "code cache"
-            | "gpucache"
-            | "dawngraphitecache"
-            | "dawnwebgpucache"
-            | "shadercache"
-            | "service worker"
-            | "indexeddb"
-            | "crashpad"
-            | "logs"
-            | "cacheddata"
-            | "cachedextensionvsixs"
-            | "node_modules"
-            | "target"
-            | ".venv"
-            | "venv"
-            | ".git"
-            | "deriveddatacache"
-    )
+    maint_core::config::catalog::is_safe_cache_leaf_segment(rel_path)
 }
 
 fn scan_blind_spot_dirs(
@@ -395,6 +372,7 @@ fn scan_blind_spot_dirs(
     localapp: &str,
     appdata: &str,
     known_skip: &FastHashSet<&str>,
+    main_dir: Option<&Path>,
 ) -> Vec<AuditFinding> {
     let min_bytes: u64 = policy
         .thresholds
@@ -466,8 +444,12 @@ fn scan_blind_spot_dirs(
     } else {
         home.join("AppData").join("Roaming")
     };
-    let effective_adapters =
-        crate::discovery::resolve_effective_adapters_for_home(Some(policy), home, &roam_app, None);
+    let effective_adapters = crate::discovery::resolve_effective_adapters_for_home(
+        Some(policy),
+        home,
+        &roam_app,
+        main_dir,
+    );
     let list_all: Vec<AuditFinding> = crate::pool::run_in_bounded_pool(
         crate::compute_guard::evaluate_hardware_guard_with_mode(
             &policy.hardware_guard,
@@ -792,6 +774,17 @@ pub fn scan_audit_findings_dynamic(
     full_scan: bool,
     active_zone_ids: Option<&HashSet<String>>,
 ) -> (FindingsSummary, BTreeMap<String, Vec<AuditFinding>>) {
+    scan_audit_findings_dynamic_in(policy, procs, full_scan, active_zone_ids, None)
+}
+
+/// Dynamic string-zoned findings scanner honoring `catalog-overrides.local.json` under `main_dir`.
+pub fn scan_audit_findings_dynamic_in(
+    policy: &Policy,
+    procs: &ProcessTableSoA,
+    full_scan: bool,
+    active_zone_ids: Option<&HashSet<String>>,
+    main_dir: Option<&Path>,
+) -> (FindingsSummary, BTreeMap<String, Vec<AuditFinding>>) {
     let _dir_cache_guard = DirStatsSessionGuard::enter();
     let want_zone = |zid: &str| active_zone_ids.is_none_or(|s| s.contains(zid));
     let env = build_host_path_env(policy);
@@ -948,7 +941,7 @@ pub fn scan_audit_findings_dynamic(
             Some(policy),
             &env.home,
             &roam_app,
-            None,
+            main_dir,
         );
         for ad in &effective_adapters {
             if !ad.enabled || ad.db_rel.trim().is_empty() {
@@ -993,6 +986,7 @@ pub fn scan_audit_findings_dynamic(
             &env.local_app.to_string_lossy(),
             &env.app_data.to_string_lossy(),
             &skip_refs,
+            main_dir,
         );
         by_zone.extend(ZONE_CACHES_BLINDSPOT, blind.clone());
         items.extend(blind);
@@ -1598,6 +1592,7 @@ Component Store Cleanup Recommended : Yes
             &localapp.display().to_string(),
             &td.path().join("Roaming").display().to_string(),
             &skip,
+            None,
         );
         assert!(
             !findings.is_empty(),

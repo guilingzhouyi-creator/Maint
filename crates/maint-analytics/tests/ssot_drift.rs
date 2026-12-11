@@ -281,3 +281,38 @@ fn agent_catalog_ssot_and_session_governance_stay_declarative_and_generic() {
     assert!(!digest_src.contains("超星"));
     assert!(!digest_src.contains("学习通"));
 }
+
+#[test]
+fn safe_clean_categories_ssot_stays_consistent_with_cleanup_rules() {
+    use maint_analytics::clean_catalog::{
+        default_safe_clean_categories, effective_registered_rules,
+    };
+    use maint_core::config::Policy;
+
+    let pol = Policy::default();
+    let safe_ids: BTreeSet<String> = default_safe_clean_categories(&pol).into_iter().collect();
+    let declarative_safe_ids: BTreeSet<String> = effective_registered_rules(&pol)
+        .into_iter()
+        .filter(|r| r.cleanable && r.action_tier == "T1_USER_AUTO_SAFE")
+        .map(|r| r.id)
+        .collect();
+    assert_eq!(
+        safe_ids, declarative_safe_ids,
+        "default_safe_clean_categories drifted from cleanable T1_USER_AUTO_SAFE rules"
+    );
+    let known_rule_ids: BTreeSet<String> = effective_registered_rules(&pol)
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+    for rule in maint_analytics::clean::CLEANUP_RULES {
+        assert_eq!(rule.action_tier, "T1_USER_AUTO_SAFE");
+        // `A5` (dynamic adapter SQLite pruning) and `A15` (glob `scoped_dir*` cleanup) are imperative rules.
+        if !matches!(rule.id, "A5" | "A15") {
+            assert!(
+                known_rule_ids.contains(rule.id),
+                "CLEANUP_RULES category `{}` missing from clean_catalog::effective_registered_rules",
+                rule.id
+            );
+        }
+    }
+}

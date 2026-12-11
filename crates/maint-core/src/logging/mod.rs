@@ -2,8 +2,9 @@ use crate::config::catalog;
 use crate::error::{MaintError, Result};
 use crate::pal::LockPort;
 use crate::redaction::{
-    anomaly_domain, domain_hint_cmd, event_sig_id, event_signature, redact_json_value,
-    redact_text_cow, redact_user_paths_cow, sha1_hex8,
+    anomaly_domain, anomaly_domain_with_rules, domain_hint_cmd, event_sig_id, event_signature,
+    redact_json_value, redact_secrets_with_custom, redact_text_cow, redact_user_paths_cow,
+    sha1_hex8,
 };
 use crate::sync::named_mutex_key;
 use chrono::{DateTime, Utc};
@@ -347,7 +348,19 @@ pub struct MaintEventMeta<'a> {
 }
 
 pub fn clean_log_message<'a>(raw: &'a str, redact_user_paths: bool) -> Cow<'a, str> {
-    let red = redact_text_cow(raw);
+    clean_log_message_with_custom(raw, redact_user_paths, &[])
+}
+
+pub fn clean_log_message_with_custom<'a>(
+    raw: &'a str,
+    redact_user_paths: bool,
+    custom_prefixes: &[String],
+) -> Cow<'a, str> {
+    let red = if custom_prefixes.is_empty() {
+        redact_text_cow(raw)
+    } else {
+        redact_secrets_with_custom(raw, custom_prefixes)
+    };
     if matches!(&red, Cow::Owned(_)) {
         LOG_REDACTED_HITS.fetch_add(1, Ordering::Relaxed);
     }
@@ -403,7 +416,11 @@ pub fn write_maint_event_meta_with_cfg(
         }
     };
 
-    let clean_msg = clean_log_message(ev.message, cfg.redact_user_paths);
+    let clean_msg = clean_log_message_with_custom(
+        ev.message,
+        cfg.redact_user_paths,
+        &cfg.custom_secret_prefixes,
+    );
     let clean_data = ev.data.cloned().map(|mut val| {
         redact_json_value(&mut val);
         val
@@ -424,11 +441,21 @@ pub fn write_maint_event_meta_with_cfg(
         .or(active_ctx.parent_op_id)
         .filter(|p| p != ev.op_id);
 
-    let dom = meta
-        .domain
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| anomaly_domain(ev.component, clean_msg.as_ref()));
+    let dom_owned: String;
+    let dom = match meta.domain.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(d) => d,
+        None if cfg.domain_classifier_overrides.is_empty() => {
+            anomaly_domain(ev.component, clean_msg.as_ref())
+        }
+        None => {
+            dom_owned = anomaly_domain_with_rules(
+                ev.component,
+                clean_msg.as_ref(),
+                &cfg.domain_classifier_overrides,
+            );
+            dom_owned.as_str()
+        }
+    };
     let is_warn_plus = ev.level.rank() >= LogLevel::Warn.rank();
     let sig_id_opt = if is_warn_plus {
         Some(event_sig_id(
@@ -542,7 +569,8 @@ pub fn write_maint_event_meta_with_cfg(
 
     let mut pending_jsonl: Option<PathBuf> = None;
     let mut pending_text: Option<PathBuf> = None;
-    let lock_res = lock.with_lock(&mtx_name, 1500, &mut || {
+    let lock_wait_ms = u32::try_from(cfg.resolved_lock_wait_ms()).unwrap_or(u32::MAX);
+    let lock_res = lock.with_lock(&mtx_name, lock_wait_ms, &mut || {
         pending_jsonl =
             rotate_log_file_defer_compress(&jsonl_path, cfg.max_file_bytes, cfg.keep_archives)
                 .ok()
@@ -747,7 +775,8 @@ fn append_component_lines_inner<'a, I>(
     let mut cleaned_msgs: Vec<String> = Vec::new();
     for raw in opts.msgs {
         let cleaned = if redact_lines {
-            clean_log_message(raw, redact_user_paths).into_owned()
+            clean_log_message_with_custom(raw, redact_user_paths, &cfg.custom_secret_prefixes)
+                .into_owned()
         } else {
             raw.to_owned()
         };
@@ -788,7 +817,8 @@ fn append_component_lines_inner<'a, I>(
             sha1_hex8(leaf)
         ));
         let mut pending: Option<PathBuf> = None;
-        let lock_res = lock.with_lock(&mtx_name, 1000, &mut || {
+        let lock_wait_ms = u32::try_from(cfg.resolved_lock_wait_ms()).unwrap_or(u32::MAX);
+        let lock_res = lock.with_lock(&mtx_name, lock_wait_ms, &mut || {
             pending = rotate_log_file_defer_compress(opts.log_path, max_bytes, keep)
                 .ok()
                 .flatten();

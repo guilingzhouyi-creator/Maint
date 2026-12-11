@@ -216,8 +216,12 @@ pub fn build_context_analytics_for_main_dir(
     let roam_app = std::env::var("APPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| home.join("AppData").join("Roaming"));
-    let effective_adapters =
-        crate::discovery::resolve_effective_adapters_for_home(Some(policy), home, &roam_app, None);
+    let effective_adapters = crate::discovery::resolve_effective_adapters_for_home(
+        Some(policy),
+        home,
+        &roam_app,
+        main_dir,
+    );
     let (glob_ctx, magpie_ctx) =
         audit_global_and_magpie_single_pass(home, main_dir, cg, &effective_adapters);
     let ws_ctx = audit_workspace_context(&ws_root);

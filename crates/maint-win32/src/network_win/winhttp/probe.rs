@@ -219,14 +219,25 @@ pub(super) fn invalidate_async_probe_sessions() {
     }
 }
 
-fn acquire_async_probe_session(proxy_key: String) -> Result<std::sync::Arc<WinHttpHandle>> {
+fn acquire_async_probe_session(
+    proxy_key: &str,
+    timeout_ms: u64,
+    user_agent: &str,
+) -> Result<std::sync::Arc<WinHttpHandle>> {
+    let ua = if user_agent.trim().is_empty() {
+        "Maint/https-probe"
+    } else {
+        user_agent.trim()
+    };
+    let clamped_ms = timeout_ms.clamp(500, 60_000);
+    let cache_key = format!("{proxy_key}|{clamped_ms}|{ua}");
     if let Ok(mut g) = async_probe_pool().lock() {
-        if let Some(hit) = g.get(&proxy_key) {
+        if let Some(hit) = g.get(&cache_key) {
             return Ok(hit);
         }
     }
-    let proxy_w = to_wide_null(&proxy_key);
-    let agent = to_wide_null("Maint/https-probe");
+    let proxy_w = to_wide_null(proxy_key);
+    let agent = to_wide_null(ua);
     // SAFETY: The NUL-terminated strings live through the call; a null bypass list is empty.
     let session = std::sync::Arc::new(WinHttpHandle(unsafe {
         WinHttpOpen(
@@ -240,14 +251,22 @@ fn acquire_async_probe_session(proxy_key: String) -> Result<std::sync::Arc<WinHt
     if session.0.is_null() {
         return Err(last_error("WinHttpOpen"));
     }
-    let timeout_ms = TIMEOUT.as_millis() as i32;
+    let timeout_i32 = clamped_ms as i32;
     // SAFETY: The session is valid, and timeout values are representable positive milliseconds.
-    if unsafe { WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms) } == 0
+    if unsafe {
+        WinHttpSetTimeouts(
+            session.0,
+            timeout_i32,
+            timeout_i32,
+            timeout_i32,
+            timeout_i32,
+        )
+    } == 0
     {
         return Err(last_error("WinHttpSetTimeouts"));
     }
     if let Ok(mut g) = async_probe_pool().lock() {
-        g.insert(proxy_key, std::sync::Arc::clone(&session));
+        g.insert(cache_key, std::sync::Arc::clone(&session));
     }
     Ok(session)
 }
@@ -255,7 +274,18 @@ fn acquire_async_probe_session(proxy_key: String) -> Result<std::sync::Arc<WinHt
 /// Probe an HTTPS URL through the specified loopback HTTP proxy. The request stops at response
 /// headers and uses a single eight-second deadline. HTTP 407 represents proxy authentication.
 pub fn probe_https_headers(proxy: &str, url: &str) -> Result<u16> {
-    let deadline = Instant::now() + TIMEOUT;
+    probe_https_headers_with_cfg(proxy, url, TIMEOUT.as_millis() as u64, "Maint/https-probe")
+}
+
+/// Probe an HTTPS URL using configured timeout (`ms`) and HTTP `User-Agent`.
+pub fn probe_https_headers_with_cfg(
+    proxy: &str,
+    url: &str,
+    timeout_ms: u64,
+    user_agent: &str,
+) -> Result<u16> {
+    let clamped_ms = timeout_ms.clamp(500, 60_000);
+    let deadline = Instant::now() + Duration::from_millis(clamped_ms);
     let proxy_key = parse_proxy(proxy)?.to_string();
     let (host, port, path) = parse_https_probe_target(url).ok_or_else(|| {
         MaintError::InvalidConfig(
@@ -266,7 +296,7 @@ pub fn probe_https_headers(proxy: &str, url: &str) -> Result<u16> {
     let path = to_wide_null(path);
     let method = to_wide_null("HEAD");
     let (context, receiver) = CallbackContext::register();
-    let session = acquire_async_probe_session(proxy_key)?;
+    let session = acquire_async_probe_session(&proxy_key, clamped_ms, user_agent)?;
     // SAFETY: WinHttpConnect stores the host for the request; neither call starts network I/O.
     let connection = WinHttpHandle(unsafe { WinHttpConnect(session.0, host.as_ptr(), port, 0) });
     if connection.0.is_null() {

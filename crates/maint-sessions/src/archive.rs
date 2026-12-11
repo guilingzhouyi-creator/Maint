@@ -377,7 +377,8 @@ where
 
     let con = open_sessions_catalog(out_dir)?;
     let man_json = serde_json::to_string(&manifest)?;
-    con.execute(
+    let tx = con.unchecked_transaction()?;
+    tx.execute(
         "INSERT OR REPLACE INTO cold_archives(
             archive_id, agent, session_id, pack_path, manifest_json,
             file_count, raw_bytes, packed_bytes, dedup_saved_bytes, created_utc, state
@@ -429,13 +430,14 @@ where
                 }
             }
         }
-        con.execute(
+        tx.execute(
             "UPDATE agent_sessions SET archive_state = 'sealed', archive_id = ?1
              WHERE agent = ?2 AND session_id = ?3",
             params![archive_id, agent, session_id],
         )?;
         removed_originals = true;
     }
+    tx.commit()?;
 
     Ok(SealedArchiveReceipt {
         archive_id,

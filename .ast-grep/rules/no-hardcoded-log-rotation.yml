@@ -1,0 +1,23 @@
+id: no-hardcoded-log-rotation
+language: Rust
+severity: error
+message: "Hardcoded byte expression in `rotate_log_file` bypasses `LoggingPolicy` rotation settings."
+note: "Read rotation bytes & keep count from `LoggingPolicy`."
+files:
+  - "crates/*/src/**/*.rs"
+ignores:
+  - "crates/maint-core/src/logging/**/*.rs"
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  any:
+    - pattern: rotate_log_file($P, $A * $B, $$$)
+    - pattern: rotate_log_file($P, 1048576, $$$)
+    - pattern: rotate_log_file($P, 2097152, $$$)
+  not:
+    inside:
+      kind: mod_item
+      has:
+        kind: attribute_item
+        regex: "cfg\\(\\s*test\\s*\\)"
+      stopBy: end

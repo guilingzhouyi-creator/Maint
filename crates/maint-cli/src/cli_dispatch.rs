@@ -175,8 +175,14 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             out,
             max_temp_days,
         } => {
+            let resolved_temp_days = match max_temp_days {
+                Some(d) => d.max(0),
+                None => maint_core::config_plane::global_config_plane_pool()
+                    .snapshot_for(main_dir)
+                    .map_or(7, |s| s.policy.thresholds.resolved_a1_days()),
+            };
             let plan =
-                build_plan_from_scan(main_dir, &out_dir, target, &categories, max_temp_days)?;
+                build_plan_from_scan(main_dir, &out_dir, target, &categories, resolved_temp_days)?;
             let saved_path = out.unwrap_or_else(|| {
                 OutPaths::new(&out_dir)
                     .plans_dir()
@@ -468,21 +474,24 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             max_temp_days,
             wsl,
         } => {
+            let pol_cur = maint_core::config_plane::global_config_plane_pool()
+                .snapshot_for(main_dir)?
+                .policy;
             let resolved_cats = if categories.is_empty() && paths.is_empty() {
-                let pol_cur = maint_core::config_plane::global_config_plane_pool()
-                    .snapshot_for(main_dir)?
-                    .policy;
                 maint_analytics::clean_catalog::default_safe_clean_categories(&pol_cur)
             } else {
                 categories
             };
+            let resolved_temp_days = max_temp_days
+                .unwrap_or_else(|| pol_cur.thresholds.resolved_a1_days())
+                .max(0);
             let rep = run_clean(CleanOpts {
                 main_dir,
                 out_dir_override: cli.out_dir.as_deref(),
                 categories: resolved_cats,
                 paths,
                 approve: g_approve,
-                max_temp_days,
+                max_temp_days: resolved_temp_days,
                 include_wsl: wsl,
             })?;
             if !g_quiet {

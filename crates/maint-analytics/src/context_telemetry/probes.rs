@@ -714,13 +714,6 @@ fn audit_magpie_and_mcp_with_scan(
             }
         }
     }
-    for gw in &catalog.gateways {
-        if active_mcp.contains(&gw.id) {
-            for bundled in &gw.bundled_mcp_servers {
-                active_mcp.insert(bundled.clone());
-            }
-        }
-    }
     for pm in plugin_mcp_servers {
         active_mcp.insert(pm.clone());
     }

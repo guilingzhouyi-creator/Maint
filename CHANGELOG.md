@@ -7,6 +7,24 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Gate & Hook Parity (`maint-dev`, `.githooks/`, `.ast-grep/rules/`, `justfile`)**:
+  - Added `maint-dev docs-verify` CLI command, `check_workspace_crate_area_parity` in `maint-dev compat`, `maint-analytics --no-default-features` transitive isolation checks, and registered `maint-sessions`, `maint-ops`, and `maint-dev` in changelog/release area classifiers.
+  - Added 3 error-level structural Rust AST rules (`no-unscoped-adapter-none`, `no-value-rolling-store`, `no-hardcoded-log-rotation`), added `safe_clean_categories_ssot_stays_consistent_with_cleanup_rules` to `ssot_drift`, and updated `.githooks/{commit-msg,pre-commit}` and `justfile` `contracts` / `isolation-audit`.
+
+### Changed
+- **Config-to-Execution Closure & SSOT Consolidation (`maint-core`, `maint-win32`, `maint-sessions`, `maint-analytics`, `maint-ops`, `maint-cli`, `maintd-user`)**:
+  - Closed remaining config bypasses across `Policy`, `NetworkConfig`, `CatalogOverridesDoc`, `LoggingPolicy`, `RuntimePoolsCfg`, `DeployPipelineCfg`, `HttpClientPolicyCfg`, `AutoGcCfg`, `WslGovCfg`, `ProtobufWireMapSpec`, and `ManagedResourceSpec::circuit_policy()`, fixed `HOST_LOCAL_POLICY_POINTERS` and daemon `tz_log` path resolution, and eliminated unscoped `resolve_effective_adapters_for_home(..., None)` calls outside fallback helpers.
+  - Consolidated `DEFAULT_BUILD_TOOL_NAMES`, `DEFAULT_WSL_COMPUTE_WORKER_COMMS`, `DEFAULT_LZX_EST_SAVINGS_RATIO` (`0.65`), `DEFAULT_SAFE_PROGRAM_CACHE_SUBDIRS`, `is_safe_cache_leaf_segment`, `DEFAULT_SQLITE_READONLY_TIMEOUT_MS`, and `all_t1_safe_clean_categories`, while removing remaining agent/RAM literals and stale README/CONTRIBUTING references.
+
+### Performance
+- **Hot-Path DOD, Zero-Alloc & Batching (`maint-core`, `maint-win32`, `maint-sessions`, `maint-analytics`, `maint-ops`)**:
+  - Cached static MCP and OpenTelemetry schemas with `OnceLock`, replaced JSON payload sizing with zero-alloc `JsonByteCounter`, eliminated untyped `RollingStore<Value>` in favor of `PrevHistoryRow` / `DigestHistoryEntry`, removed O(N^2) subagent lookup and duplicate directory/gateway scans, bounded telemetry trend windows, batched SQLite writes (`record_wof_skips_batch`, `archive.rs` transactions, buffered IR JSONL export), and reused thread-local `MFT_ENUM_SLAB`.
+
+### CI & Build
+- **Toolchain & Supply-Chain Alignment (`rustc 1.100.1`, `sha2 0.11`, `rusqlite 0.44`)**:
+  - Validated and fixed workspace lints/metadata under Rust `1.100.1` (`clippy::redundant_clone`, inherited `repository.workspace = true` for `env!("CARGO_PKG_REPOSITORY")`), upgraded `sha2` to `0.11` and `rusqlite` to `0.44` while preserving MSRV `1.89`, refreshed `Cargo.lock`, and eliminated duplicate `cpufeatures v0.2.17` from the dependency graph (`deny.toml`, `.github/workflows/ci.yml`).
+
 ## [2.2.1] - 2026-12-11
 
 ### Fixed

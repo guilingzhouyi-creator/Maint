@@ -1,7 +1,8 @@
-use super::brain::{agy_brain_walk, parse_agy_summaries, BrainWalkResult};
+use super::brain::{agy_brain_walk, parse_agy_summaries_with_spec, BrainWalkResult};
 use super::protobuf_db::{
-    cached_dir_stats, dir_stats_full, inspect_agy_db, is_uuid_name, magpie_gob_matches_any, mb_f,
-    stat_file_ntfs, AgentCandidates, AgentStats, AgyDbMetrics, SessionIndexRow, STATIC_ASSET_DIRS,
+    cached_dir_stats, dir_stats_full, inspect_agy_db_with_spec, is_uuid_name,
+    magpie_gob_matches_any, mb_f, stat_file_ntfs, AgentCandidates, AgentStats, AgyDbMetrics,
+    SessionIndexRow, STATIC_ASSET_DIRS,
 };
 use super::transcript_distill::{
     distill_antigravity_db_fallback, distill_antigravity_transcript, TranscriptDistillInput,
@@ -34,6 +35,7 @@ pub struct AntigravityCollectCtx<'a> {
     pub active_conv: &'a str,
     pub ledger_sess_map: &'a FastHashMap<String, LedgerSessionTokens>,
     pub workspace_norm: &'a WorkspaceNormCfg,
+    pub wire_map: Option<&'a maint_core::config::session_cfg::ProtobufWireMapSpec>,
 }
 
 /// Parallel NTFS + SQLite collector & Dialogue-V3 distiller for Antigravity / IDE / CLI stores.
@@ -75,7 +77,10 @@ pub fn collect_antigravity_family(
 
     let brain_dir = ctx.base_dir.join("brain");
     let conv_dir = ctx.base_dir.join("conversations");
-    let summaries = parse_agy_summaries(&ctx.base_dir.join("conversation_summaries.db"));
+    let summaries = parse_agy_summaries_with_spec(
+        &ctx.base_dir.join("conversation_summaries.db"),
+        ctx.wire_map,
+    );
 
     let (mut other_l, mut other_p, mut other_f, mut other_c) = (0u64, 0u64, 0u64, 0u64);
     if let Ok(rd) = std::fs::read_dir(ctx.base_dir) {
@@ -299,7 +304,7 @@ pub fn collect_antigravity_family(
             match cached {
                 Some(m) => m,
                 None => {
-                    let m = inspect_agy_db(dp, *mns, db_l);
+                    let m = inspect_agy_db_with_spec(dp, *mns, db_l, ctx.wire_map);
                     new_db_cache = Some((ck, DbCacheEntry::AgyDb(m.clone())));
                     m
                 }
@@ -487,6 +492,7 @@ pub fn collect_antigravity_family(
                     noise_keywords: ctx.noise_keywords,
                     workspace_norm: ctx.workspace_norm,
                     subagent_meta: eff_sub_meta.as_ref(),
+                    wire_map: ctx.wire_map,
                 })
             } else if let Some(ref dbp) = sc.db_path {
                 distill_antigravity_db_fallback(
@@ -510,6 +516,7 @@ pub fn collect_antigravity_family(
                         noise_keywords: ctx.noise_keywords,
                         workspace_norm: ctx.workspace_norm,
                         subagent_meta: eff_sub_meta.as_ref(),
+                        wire_map: ctx.wire_map,
                     },
                 )
             } else {

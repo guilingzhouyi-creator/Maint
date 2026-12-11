@@ -221,6 +221,9 @@ fn load_effective_target_json(
             "agentCatalog": ov_doc.apply_to_agent_catalog(),
             "governanceMatrix": ov_doc.apply_to_governance_matrix(),
             "elevationRegistry": ov_doc.apply_to_elevation_registry(net_enabled, main_dir),
+            "proxyStacks": ov_doc.proxy_stacks,
+            "portAppRules": ov_doc.port_app_rules,
+            "toolchainProbes": ov_doc.toolchain_probes,
         }));
     }
     let mut eff = load_base_json(main_dir, target, base_p)?;
@@ -407,8 +410,9 @@ pub fn write_config_backup_in_out_dir(out_dir: &Path, src_file: &Path) -> Option
 }
 
 pub const HOST_LOCAL_POLICY_POINTERS: &[&str] = &[
+    "/system_drive",
     "/dev_drive_root",
-    "/extra_data_drives",
+    "/output_dir",
     "/code_roots",
     "/extra_workspace_roots",
     "/workspace_aliases",
@@ -416,6 +420,14 @@ pub const HOST_LOCAL_POLICY_POINTERS: &[&str] = &[
     "/manual_path",
     "/agent_adapters",
     "/companion_supervisors",
+    "/tasks_catalog",
+    "/registered_zones",
+    "/registered_rules",
+    "/registered_autogc_paths",
+    "/custom_measures",
+    "/custom_project_markers",
+    "/custom_ledger_category_rules",
+    "/process_families",
     "/session_governance/gateway_interop",
     "/autogc/watched_data_drives",
     "/memory_bridge/projects_dir",
@@ -586,7 +598,10 @@ pub fn commit_high_il_file_ops(
         ..Default::default()
     };
     write_atomic_utf8(&plan_path, &maint_core::to_pretty_json(&plan)?)?;
-    let uac_res = crate::uac_worker::launch_uac_batch(&plan_path, 120);
+    let uac_timeout_sec = global_config_plane_pool()
+        .snapshot_for(main_dir)
+        .map_or(240, |s| s.policy.deploy_pipeline.resolved_uac_timeout_sec());
+    let uac_res = crate::uac_worker::launch_uac_batch(&plan_path, uac_timeout_sec);
     let _ = std::fs::remove_dir_all(&stage_dir);
     let done = uac_res?;
     if !done.ok {
@@ -773,6 +788,9 @@ pub fn config_get(
                     "agentCatalog": default_agent_catalog_doc(),
                     "governanceMatrix": GovernanceMatrix::default_baseline(),
                     "elevationRegistry": ElevationRegistry::default_for_capabilities(net_enabled, main_dir),
+                    "proxyStacks": Value::Null,
+                    "portAppRules": Vec::<Value>::new(),
+                    "toolchainProbes": Vec::<Value>::new(),
                 })
             } else {
                 load_base_json(main_dir, target, &base_p)?
@@ -1438,5 +1456,17 @@ mod tests {
             base_after.pointer("/autogc/watched_data_drives"),
             Some(&json!([]))
         );
+    }
+
+    #[test]
+    fn host_local_policy_pointers_all_resolve_on_default_policy() {
+        let def_val = serde_json::to_value(Policy::default()).unwrap_or(Value::Null);
+        assert!(def_val.is_object());
+        for &ptr in HOST_LOCAL_POLICY_POINTERS {
+            assert!(
+                def_val.pointer(ptr).is_some(),
+                "HOST_LOCAL_POLICY_POINTERS entry `{ptr}` does not resolve on Policy::default()"
+            );
+        }
     }
 }

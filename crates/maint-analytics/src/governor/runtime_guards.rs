@@ -726,16 +726,18 @@ pub(super) fn reclaim_idle_working_sets(
     if ctx.suppress_ws_trim && ctx.commit_pct < 92.0 {
         return (0, 0.0, Vec::new());
     }
-    let live_keys: HashSet<String> = (0..procs.len())
-        .map(|i| format!("{}|{}", procs.pids[i], procs.create_filetime_100ns[i]))
-        .collect();
-    if !state.ws_trim_cooldowns.is_empty() {
-        state.ws_trim_cooldowns.retain(|k, _| live_keys.contains(k));
-    }
-    if !state.ws_trim_idle_streaks.is_empty() {
-        state
-            .ws_trim_idle_streaks
-            .retain(|k, _| live_keys.contains(k));
+    if !state.ws_trim_cooldowns.is_empty() || !state.ws_trim_idle_streaks.is_empty() {
+        let live_keys: HashSet<String> = (0..procs.len())
+            .map(|i| format!("{}|{}", procs.pids[i], procs.create_filetime_100ns[i]))
+            .collect();
+        if !state.ws_trim_cooldowns.is_empty() {
+            state.ws_trim_cooldowns.retain(|k, _| live_keys.contains(k));
+        }
+        if !state.ws_trim_idle_streaks.is_empty() {
+            state
+                .ws_trim_idle_streaks
+                .retain(|k, _| live_keys.contains(k));
+        }
     }
     let visible_pids = ctx.visible_pids;
     let raw_cands = select_ws_trim_candidates(
@@ -1247,34 +1249,7 @@ const WSL_PROBE_CMD: &str = r#"printf 'LOAD:' && cat /proc/loadavg && printf 'ME
 const WSL_DROP_CACHES_CMD: &str = r#"sync && echo 3 > /proc/sys/vm/drop_caches && awk '/^(Buffers|Cached|SReclaimable):/{s+=$2} END{printf "%.1f\n", s/1024}' /proc/meminfo"#;
 
 fn is_wsl_compute_worker_comm(comm_lower: &str) -> bool {
-    matches!(
-        comm_lower,
-        "cargo"
-            | "rustc"
-            | "cc1"
-            | "cc1plus"
-            | "clang"
-            | "clang++"
-            | "lld"
-            | "ld"
-            | "cmake"
-            | "ninja"
-            | "make"
-            | "node"
-            | "python"
-            | "python3"
-            | "bun"
-            | "deno"
-            | "go"
-            | "java"
-            | "gradle"
-            | "vim"
-            | "nvim"
-            | "tmux"
-            | "screen"
-            | "gdb"
-            | "lldb"
-    )
+    maint_core::config::catalog::DEFAULT_WSL_COMPUTE_WORKER_COMMS.contains(&comm_lower)
 }
 
 fn is_wsl_probe_or_kernel_noise(comm_lower: &str, args_lower: &str) -> bool {

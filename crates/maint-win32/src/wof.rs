@@ -956,6 +956,7 @@ struct WofTreeSink {
     prefilter_incompressible: bool,
     entropy_threshold: Option<f64>,
     min_savings_pct: Option<f64>,
+    extra_skip_extensions: Vec<String>,
     out: std::sync::Mutex<LzxCompressSummary>,
 }
 
@@ -975,8 +976,13 @@ impl DirVisitSink for WofTreeSink {
         }
         let nm = crate::simd_utf16::utf16_decode_compact(entry.name_u16);
         let p = entry.parent_dir.join(nm.as_str());
-        if should_skip_lzx_file(&p, entry.logical_eof, entry.attributes, self.min_bytes)
-            || sqlite_has_active_sidecar(&p)
+        if should_skip_lzx_file_with_extra(
+            &p,
+            entry.logical_eof,
+            entry.attributes,
+            self.min_bytes,
+            &self.extra_skip_extensions,
+        ) || sqlite_has_active_sidecar(&p)
         {
             local.files_skipped += 1;
             return;
@@ -1025,6 +1031,16 @@ impl DirVisitSink for WofTreeSink {
 /// Parallel work-stealing [`WofAlgorithm`] tree compressor configured via [`WofCompressOpts`].
 #[must_use]
 pub fn compress_tree_wof(root: &Path, opts: &WofCompressOpts) -> LzxCompressSummary {
+    compress_tree_wof_with_skip_extensions(root, opts, &[])
+}
+
+/// Parallel work-stealing [`WofAlgorithm`] tree compressor honoring `AutoGcCfg.wof_skip_extensions_extra`.
+#[must_use]
+pub fn compress_tree_wof_with_skip_extensions(
+    root: &Path,
+    opts: &WofCompressOpts,
+    extra_skip_extensions: &[String],
+) -> LzxCompressSummary {
     if !root.exists() || is_refs_volume_path(root) {
         return LzxCompressSummary::default();
     }
@@ -1051,6 +1067,7 @@ pub fn compress_tree_wof(root: &Path, opts: &WofCompressOpts) -> LzxCompressSumm
         prefilter_incompressible: opts.prefilter_incompressible,
         entropy_threshold: opts.entropy_threshold,
         min_savings_pct: opts.min_savings_pct,
+        extra_skip_extensions: extra_skip_extensions.to_vec(),
         out: std::sync::Mutex::new(LzxCompressSummary::default()),
     };
     walk_kernel_tree_with(

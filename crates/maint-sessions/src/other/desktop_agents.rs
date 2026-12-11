@@ -211,7 +211,10 @@ pub fn collect_workbuddy_or_dsh(
     let mut wb_meta: HashMap<String, (String, String, f64)> = HashMap::new();
     if ctx.agent_name == "workbuddy" {
         for wdb in wb_dbs {
-            if let Ok(con) = crate::core::open_readonly_sqlite(&wdb, 500) {
+            if let Ok(con) = crate::core::open_readonly_sqlite(
+                &wdb,
+                maint_core::config::catalog::DEFAULT_SQLITE_READONLY_TIMEOUT_MS,
+            ) {
                 if let Ok(mut st) = con.prepare(
                     "SELECT id, cwd, COALESCE(custom_title, title, ''), updated_at FROM sessions",
                 ) {
@@ -334,7 +337,7 @@ pub fn collect_workbuddy_or_dsh(
             let mut exp_cwds = if sm_cwd.is_empty() {
                 Vec::new()
             } else {
-                vec![sm_cwd.clone()]
+                vec![sm_cwd]
             };
             let mut title_found = sm_title.clone();
             let mut steps_n = 0usize;
@@ -698,7 +701,7 @@ pub fn collect_workbuddy_or_dsh(
             let exp = if sm_cwd.is_empty() {
                 Vec::new()
             } else {
-                vec![sm_cwd.clone()]
+                vec![sm_cwd]
             };
             infer_workspace_from_texts_with(&[], &exp, ctx.workspace_norm).0
         };

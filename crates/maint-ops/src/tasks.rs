@@ -7,7 +7,7 @@ use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::error::MaintError;
 use maint_core::third_party::{
     load_third_party_extensions, merge_user_extensions_into_policy, save_third_party_extensions,
-    validate_third_party_safe_task, ThirdPartyExtensionsDoc,
+    ThirdPartyExtensionsDoc,
 };
 use maint_win32::os_env::is_current_process_admin;
 use maint_win32::tasks::{
@@ -576,7 +576,7 @@ pub fn run_task_register_scoped(
             )
             .into());
         }
-        validate_third_party_safe_task(&spec)?;
+        maint_core::validate_third_party_safe_task_with_policy(&spec, Some(policy), None)?;
     }
 
     let out_dir = resolve_out_dir_from_home(main_dir, out_dir_override);

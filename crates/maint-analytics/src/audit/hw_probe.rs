@@ -10,7 +10,7 @@ use maint_win32::memory_pdh::{
     query_system_memory_lists, snapshot_processes_soa, CpuHwInfo, MemCacheDelta, OsMemoryQuick,
     PdhSampler, PerfSnapshot, ProcessTableSoA, SystemMemoryListStats,
 };
-use maint_win32::nvml::{query_nvidia_nvml, NvidiaTelemetry};
+use maint_win32::nvml::NvidiaTelemetry;
 use maint_win32::query_video_adapters_fast;
 use maint_win32::sys_info::{
     query_hiberboot_enabled, query_os_boot_and_uptime, query_pagefile_usage, query_sysmain_state,
@@ -175,7 +175,11 @@ pub(super) fn collect_hardware_telemetry(
             mem_lists: None,
         }
     } else {
-        sample_full_or_quick_parallel(scope == AuditScope::Full)
+        sample_full_or_quick_parallel(
+            scope == AuditScope::Full,
+            policy.thresholds.resolved_m8_temp_warn_c().max(1.0) as u32,
+            policy.thresholds.resolved_m8_vram_warn_pct(),
+        )
     };
 
     let os_mem = query_os_memory_quick()?;
@@ -229,7 +233,11 @@ pub(super) fn collect_hardware_telemetry(
     })
 }
 
-fn sample_full_or_quick_parallel(is_full: bool) -> RawProbeBundle {
+fn sample_full_or_quick_parallel(
+    is_full: bool,
+    nvml_warn_temp_c: u32,
+    nvml_warn_vram_pct: f64,
+) -> RawProbeBundle {
     let sample_ms = if is_full { 2000 } else { 500 };
     let sys_dir = std::env::var_os("SystemRoot")
         .map(std::path::PathBuf::from)
@@ -245,7 +253,12 @@ fn sample_full_or_quick_parallel(is_full: bool) -> RawProbeBundle {
         let h_cpu = scope.spawn(query_cpu_hardware_info);
         let h_vid = scope.spawn(query_video_adapters_fast);
         let h_disk = scope.spawn(query_physical_disks_health);
-        let h_nv = scope.spawn(query_nvidia_nvml);
+        let h_nv = scope.spawn(move || {
+            maint_win32::nvml::query_nvidia_nvml_with_thresholds(
+                nvml_warn_temp_c,
+                nvml_warn_vram_pct,
+            )
+        });
         let h_lists = scope.spawn(query_system_memory_lists);
         (
             h_procs.join().unwrap_or_default(),

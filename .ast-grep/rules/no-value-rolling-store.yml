@@ -1,0 +1,20 @@
+id: no-value-rolling-store
+language: Rust
+severity: error
+message: "`RollingStore<Value>` forces redundant serde_json DOM serialization per read/write."
+note: "Use a strongly typed struct for `RollingStore<T>`."
+files:
+  - "crates/*/src/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  kind: generic_type
+  regex: "^RollingStore<\\s*(serde_json::)?Value\\s*>$"
+  not:
+    inside:
+      kind: mod_item
+      has:
+        kind: attribute_item
+        regex: "cfg\\(\\s*test\\s*\\)"
+      stopBy: end

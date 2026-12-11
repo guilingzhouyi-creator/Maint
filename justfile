@@ -34,12 +34,14 @@ test:
     cargo test -p maint-ops --quiet
     cargo test -p maint-dev --quiet
 
-# Enforce compatibility sunset gate, changelog, baseline-lock, and docs contracts
+# Enforce compatibility sunset gate, changelog, baseline-lock, SSOT drift, and docs contracts
 contracts:
     cargo run -p maint-dev --bin maint-dev -- compat gate --format json
     cargo run -p maint-dev --bin maint-dev -- changelog lint --strict-version --format json
     cargo run -p maint-dev --bin maint-dev -- bench --check-baseline --format json
-    cargo run -p maint-cli --bin maint -- docs-verify --setup-dir . --format json
+    cargo run -p maint-dev --bin maint-dev -- docs-verify --setup-dir . --format json
+    cargo test -p maint-analytics --test ssot_drift --quiet
+    cargo test -p maint-ops --lib config::tests --quiet
 
 # Validate benchmark gradient invariants and guard against SLA relaxation
 bench-check base="origin/main":
@@ -59,6 +61,7 @@ isolation-audit:
     cargo metadata --format-version 1 --locked --no-deps | Out-Null
     cargo test -p maint-dev compat --quiet
     cargo tree --locked -p maint-core --all-features --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(windows|windows-sys|winreg) ' | ForEach-Object { throw "maint-core leaked OS dep: $_" }
+    cargo tree --locked -p maint-analytics --no-default-features --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|regex) ' | ForEach-Object { throw "maint-analytics(minimal) leaked dep: $_" }
     cargo tree --locked -p maintd-user --no-default-features --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|parking_lot) ' | ForEach-Object { throw "maintd-user(minimal) leaked dep: $_" }
     cargo tree --locked -p maintd-user --features mimalloc-alloc --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|parking_lot) ' | ForEach-Object { throw "maintd-user leaked dep: $_" }
     cargo tree --locked -p maintd-sys --all-features --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-analytics|maint-sessions|rusqlite|rayon|zstd|ruzstd|blake3) ' | ForEach-Object { throw "maintd-sys leaked dep: $_" }

@@ -147,10 +147,16 @@ pub fn classify_repo_area(rel_path: &str) -> &'static str {
         "maint-core"
     } else if norm.starts_with("crates/maint-win32/") {
         "maint-win32"
+    } else if norm.starts_with("crates/maint-sessions/") {
+        "maint-sessions"
     } else if norm.starts_with("crates/maint-analytics/") {
         "maint-analytics"
+    } else if norm.starts_with("crates/maint-ops/") {
+        "maint-ops"
     } else if norm.starts_with("crates/maint-cli/") {
         "maint-cli"
+    } else if norm.starts_with("crates/maint-dev/") {
+        "maint-dev"
     } else if norm.starts_with("crates/maintd-sys/") {
         "maintd-sys"
     } else if norm.starts_with("crates/maintd-user/") {

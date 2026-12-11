@@ -134,7 +134,10 @@ pub fn collect_sqlite_opencode_or_zcode(
             cands.compact_paths.push(db_path.display().to_string());
             cands.compact_logical += dl;
         }
-        if let Ok(con) = crate::core::open_readonly_sqlite(&db_path, 800) {
+        if let Ok(con) = crate::core::open_readonly_sqlite(
+            &db_path,
+            maint_core::config::catalog::DEFAULT_SQLITE_READONLY_TIMEOUT_MS,
+        ) {
             let mut cols: HashSet<String> = HashSet::new();
             if let Ok(mut st) = con.prepare("PRAGMA table_info('session')") {
                 if let Ok(iter) = st.query_map([], |r| r.get::<_, String>(1)) {
@@ -358,7 +361,7 @@ pub fn collect_sqlite_opencode_or_zcode(
                     let exp = if dir_str.is_empty() {
                         Vec::new()
                     } else {
-                        vec![dir_str.clone()]
+                        vec![dir_str]
                     };
                     let (ws_inf, rp_extra) =
                         infer_workspace_from_texts_with(&txts, &exp, ctx.workspace_norm);
@@ -437,7 +440,7 @@ pub fn collect_sqlite_opencode_or_zcode(
                     let exp = if dir_str.is_empty() {
                         Vec::new()
                     } else {
-                        vec![dir_str.clone()]
+                        vec![dir_str]
                     };
                     infer_workspace_from_texts_with(&[], &exp, ctx.workspace_norm).0
                 };

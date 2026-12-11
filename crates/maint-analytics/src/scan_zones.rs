@@ -518,18 +518,8 @@ pub fn build_usn_dirty_zone_mask(
         if let Some(ac) = matcher {
             mask = ac.fold_overlapping(p_norm.as_bytes(), mask, |acc, bit| acc | bit);
         }
-        for env_key in [
-            "CARGO_TARGET_DIR",
-            "CARGO_HOME",
-            "RUSTUP_HOME",
-            "SCCACHE_DIR",
-            "NUGET_PACKAGES",
-            "GRADLE_USER_HOME",
-            "UV_CACHE_DIR",
-            "NPM_CONFIG_CACHE",
-            "PIP_CACHE_DIR",
-        ] {
-            if let Ok(val) = std::env::var(env_key) {
+        for spec in maint_core::config::catalog::TOOLCHAIN_CACHE_ENV_KEYS {
+            if let Ok(val) = std::env::var(spec.env_var) {
                 let norm_env = val.trim().replace('/', "\\");
                 if !norm_env.is_empty()
                     && p_norm.len() >= norm_env.len()

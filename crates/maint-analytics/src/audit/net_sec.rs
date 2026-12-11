@@ -1,4 +1,3 @@
-use crate::discovery::build_live_normalized_port_map;
 use maint_core::config::{
     expand_env_vars, DnsHealthState, NetworkConfig, NormalizedPortSummary, Policy,
     ScheduledTaskTemplateSpec,
@@ -9,9 +8,9 @@ use maint_core::FastHashSet;
 use maint_win32::doh::{verify_ports_contract_for_cfg_with_tcp, PortsVerifyReport};
 use maint_win32::memory_pdh::ProcessTableSoA;
 use maint_win32::network_win::{
-    discover_active_proxy_runtime, probe_proxy_hygiene, query_active_adapters, query_service_state,
-    query_tcp_table, read_cascade_proxy_state, ActiveProxyRuntime, ProxyHygieneReport,
-    WinServiceState,
+    discover_active_proxy_runtime_with_overrides, probe_proxy_hygiene, query_active_adapters,
+    query_service_state, query_tcp_table, read_cascade_proxy_state, ActiveProxyRuntime,
+    ProxyHygieneReport, WinServiceState,
 };
 use maint_win32::os_env::{decode_win_cli_bytes, run_command_capture_bounded};
 use maint_win32::sync::NamedMutex;
@@ -19,9 +18,7 @@ use maint_win32::sys_info::query_defender_telemetry;
 use maint_win32::tasks::{
     query_user_and_custom_tasks, resolve_catalog_templates, ScheduledTaskInfo, TaskRunState,
 };
-use maint_win32::tz_lookup::{
-    probe_toolchain_timezone, read_env_tz_baseline, ToolchainTzProbeReport,
-};
+use maint_win32::tz_lookup::{read_env_tz_baseline, ToolchainTzProbeReport};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -213,7 +210,11 @@ pub(super) fn run_wsl_audit_script(
     parse_wsl_audit_output(&out_s)
 }
 
-pub(super) fn build_quick_network_section(net_cfg: &NetworkConfig, out_dir: &Path) -> Value {
+pub(super) fn build_quick_network_section(
+    net_cfg: &NetworkConfig,
+    main_dir: &Path,
+    out_dir: &Path,
+) -> Value {
     let cascade_marker_active = read_cascade_proxy_state(
         &out_dir.join(maint_core::config::catalog::REL_CASCADE_PROXY_STATE),
     )
@@ -233,10 +234,15 @@ pub(super) fn build_quick_network_section(net_cfg: &NetworkConfig, out_dir: &Pat
         .resolved_proxy_setup_dir()
         .join(maint_core::config::catalog::DIR_ARCHIVE)
         .join(maint_core::config::catalog::FILE_CURRENT_TZ_IANA);
-    let tz_probe = probe_toolchain_timezone(
+    let tz_probe = maint_win32::tz_lookup::probe_toolchain_timezone_with_specs(
         expected_exit_iana.as_deref(),
         Some(&baseline_p),
         Some(&wsl_tz_file),
+        false,
+        &maint_core::config_plane::global_config_plane_pool()
+            .snapshot_for(main_dir)
+            .map(|s| s.catalog_overrides.toolchain_probes.clone())
+            .unwrap_or_default(),
     );
     json!({
         "skipped": true,
@@ -268,9 +274,22 @@ pub(super) fn build_network_section(
         .collect();
     let ports_configured = net_cfg.is_ports_configured();
     let ports_cfg_opt = ports_configured.then_some(&net_cfg.ports);
-    let normalized_ports =
-        build_live_normalized_port_map(ports_cfg_opt, Some(procs), Some(&tcp_rows)).summary();
-    let active_proxy_runtime = discover_active_proxy_runtime(&net_cfg.profile, ports_cfg_opt);
+    let catalog_ov = maint_core::config_plane::global_config_plane_pool()
+        .snapshot_for(main_dir)
+        .ok()
+        .map(|s| std::sync::Arc::clone(&s.catalog_overrides));
+    let normalized_ports = crate::discovery::build_live_normalized_port_map_with_overrides(
+        ports_cfg_opt,
+        Some(procs),
+        Some(&tcp_rows),
+        catalog_ov.as_deref(),
+    )
+    .summary();
+    let active_proxy_runtime = discover_active_proxy_runtime_with_overrides(
+        &net_cfg.profile,
+        ports_cfg_opt,
+        catalog_ov.as_deref().and_then(|c| c.proxy_stacks.as_ref()),
+    );
     let baseline_p = out_dir.join(maint_core::config::catalog::REL_ENV_TZ_BASELINE);
     let expected_exit_iana = read_env_tz_baseline(&baseline_p)
         .filter(|b| b.override_active)
@@ -278,10 +297,12 @@ pub(super) fn build_network_section(
     let wsl_tz_file = proxy_dir
         .join(maint_core::config::catalog::DIR_ARCHIVE)
         .join(maint_core::config::catalog::FILE_CURRENT_TZ_IANA);
-    let toolchain_tz_probe = probe_toolchain_timezone(
+    let toolchain_tz_probe = maint_win32::tz_lookup::probe_toolchain_timezone_with_specs(
         expected_exit_iana.as_deref(),
         Some(&baseline_p),
         Some(&wsl_tz_file),
+        false,
+        catalog_ov.as_deref().map_or(&[], |c| &c.toolchain_probes),
     );
     let proxy_bridge_expected = ports_cfg_opt.is_some_and(|c| {
         c.resolve_proxy_ports(&net_cfg.profile.upstream_role, &net_cfg.profile.bridge_role)

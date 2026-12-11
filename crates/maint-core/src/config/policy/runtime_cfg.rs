@@ -667,6 +667,35 @@ impl Default for RuntimePoolsCfg {
     }
 }
 
+impl RuntimePoolsCfg {
+    #[must_use]
+    pub fn resolved_regex_pool_max_entries(&self) -> usize {
+        if self.regex_pool_max_entries > 0 {
+            self.regex_pool_max_entries.clamp(16, 4096)
+        } else {
+            128
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_io_buffer_size_bytes(&self) -> usize {
+        if self.io_buffer_size_bytes > 0 {
+            self.io_buffer_size_bytes.clamp(4096, 1_048_576)
+        } else {
+            65_536
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_deploy_hash_threads(&self) -> usize {
+        if self.deploy_hash_threads > 0 {
+            self.deploy_hash_threads.clamp(1, 16)
+        } else {
+            4
+        }
+    }
+}
+
 /// Hardware-safety guardrails controlling bounded scan concurrency, background I/O priority, NVMe thermals, and SIMD mode.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]

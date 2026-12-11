@@ -261,8 +261,9 @@ pub fn run_audit_with_sink(
         let h_mc = (!is_focused_domain).then(|| {
             scope.spawn(|| build_maint_mem_cache_report(&out_dir, opts.main_dir, 48, None).ok())
         });
-        let h_qnet = (opts.scope == AuditScope::Quick)
-            .then(|| scope.spawn(|| build_quick_network_section(&net_cfg, &out_dir)));
+        let h_qnet = (opts.scope == AuditScope::Quick).then(|| {
+            scope.spawn(|| build_quick_network_section(&net_cfg, opts.main_dir, &out_dir))
+        });
         let hw = collect_hardware_telemetry(opts.scope, is_focused_domain, &policy);
         let (vhdx_footprints, m2_info) = h_vhdx.join().unwrap_or((Vec::new(), None));
         (
@@ -295,7 +296,7 @@ pub fn run_audit_with_sink(
     let m4_dev = wsl_snap.as_ref().map(|w| w.dev_gb);
     let m5_wsl_mb = wsl_snap.as_ref().and_then(|w| w.oc_mb);
     let m5_wsl_events = wsl_snap.as_ref().and_then(|w| w.oc_events);
-    let oc_mb = measure_agent_sqlite_db_mb(&policy, &home, is_focused_domain);
+    let oc_mb = measure_agent_sqlite_db_mb(&policy, opts.main_dir, &home, is_focused_domain);
 
     let findings_sum = resolve_findings_summary(&ResolveFindingsInput {
         opts,

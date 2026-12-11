@@ -450,13 +450,21 @@ pub struct AgyDbMetrics {
     pub cmds: Vec<String>,
 }
 
-pub(super) fn inspect_agy_db(db_path: &Path, mtime_ns: u64, logical_sz: u64) -> AgyDbMetrics {
+pub(super) fn inspect_agy_db_with_spec(
+    db_path: &Path,
+    mtime_ns: u64,
+    logical_sz: u64,
+    wire_spec: Option<&maint_core::config::session_cfg::ProtobufWireMapSpec>,
+) -> AgyDbMetrics {
     let mut info = AgyDbMetrics {
         mtime_ns,
         size: logical_sz,
         ..Default::default()
     };
-    let Ok(con) = crate::core::open_readonly_sqlite(db_path, 400) else {
+    let Ok(con) = crate::core::open_readonly_sqlite(
+        db_path,
+        maint_core::config::catalog::DEFAULT_SQLITE_READONLY_TIMEOUT_MS,
+    ) else {
         return info;
     };
     let mut tools: maint_core::FastHashMap<String, usize> = Default::default();
@@ -467,7 +475,10 @@ pub(super) fn inspect_agy_db(db_path: &Path, mtime_ns: u64, logical_sz: u64) -> 
                 info.steps += 1;
                 if let Ok(meta_ref) = r.get_ref(0) {
                     if let Ok(meta) = meta_ref.as_blob() {
-                        let (i_t, o_t, c_t, tool, cmd) = parse_agy_step_pb(meta, cmds.len() < 24);
+                        let (i_t, o_t, c_t, tool, cmd) = match wire_spec {
+                            Some(spec) => parse_agy_step_pb_with_spec(meta, cmds.len() < 24, spec),
+                            None => parse_agy_step_pb(meta, cmds.len() < 24),
+                        };
                         info.in_tokens += i_t;
                         info.out_tokens += o_t;
                         info.cache_tokens += c_t;

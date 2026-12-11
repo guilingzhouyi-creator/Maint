@@ -247,8 +247,12 @@ pub fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     fs::create_dir_all(&stage_doc)?;
     fs::create_dir_all(&stage_releases)?;
 
-    let (maint_ver, staged_bins) =
-        stage_and_verify_binaries(&source_bin_dir, &stage_bin, catalog::CORE_BINARIES)?;
+    let (maint_ver, staged_bins) = stage_and_verify_binaries(
+        &source_bin_dir,
+        &stage_bin,
+        catalog::CORE_BINARIES,
+        pol_cfg.runtime_pools.resolved_deploy_hash_threads(),
+    )?;
     if let Some(hook) = opts.predeploy_hook {
         hook(opts, &src_maint, &pol_cfg)?;
     }

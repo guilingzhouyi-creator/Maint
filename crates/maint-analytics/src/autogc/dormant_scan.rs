@@ -229,17 +229,18 @@ pub(crate) fn scan_dormant_tools(
                 || (scope != "DevDrive" && skip_appdata.contains(low.as_str()))
             {
                 // Vendor/container wrappers may still house dormant tool/cache subdirectories at deeper levels.
+                let extra_container = policy
+                    .autogc
+                    .blindspot_container_dirs
+                    .iter()
+                    .any(|d| d.trim().eq_ignore_ascii_case(low.as_str()));
                 let is_container = (scope == "AppData"
-                    && matches!(
-                        low.as_str(),
-                        "microsoft" | "google" | "adobe" | "jetbrains" | "tencent"
-                    ))
-                    || (scope == "DevDrive"
-                        && policy
-                            .autogc
-                            .blindspot_container_dirs
-                            .iter()
-                            .any(|d| d.trim().eq_ignore_ascii_case(low.as_str())));
+                    && (extra_container
+                        || matches!(
+                            low.as_str(),
+                            "microsoft" | "google" | "adobe" | "jetbrains" | "tencent"
+                        )))
+                    || (scope == "DevDrive" && extra_container);
                 if is_container {
                     for sub in list_top_level_entries_win32(&p) {
                         if !sub.is_dir {

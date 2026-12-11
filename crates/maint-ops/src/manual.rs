@@ -74,7 +74,10 @@ fn write_or_uac_sync_pairs(
         ..Default::default()
     };
     write_atomic_utf8(&plan_path, &maint_core::to_pretty_json(&plan)?)?;
-    let uac_res = launch_uac_batch(&plan_path, 120)?;
+    let uac_timeout_sec = maint_core::config_plane::global_config_plane_pool()
+        .snapshot_for(main_dir)
+        .map_or(240, |s| s.policy.deploy_pipeline.resolved_uac_timeout_sec());
+    let uac_res = launch_uac_batch(&plan_path, uac_timeout_sec)?;
     let _ = fs::remove_dir_all(&stage_dir);
     if !uac_res.ok {
         return Err(maint_core::MaintError::ExternalCommand {

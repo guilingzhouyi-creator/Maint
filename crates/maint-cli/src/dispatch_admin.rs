@@ -202,15 +202,21 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             let ports_cfg_opt = net_cfg
                 .is_ports_configured()
                 .then_some(net_cfg.ports.clone());
-            let runtime = maint_win32::discover_active_proxy_runtime(
+            let catalog_ov = maint_core::config_plane::global_config_plane_pool()
+                .snapshot_for(main_dir)
+                .ok()
+                .map(|s| std::sync::Arc::clone(&s.catalog_overrides));
+            let runtime = maint_win32::discover_active_proxy_runtime_with_overrides(
                 &net_cfg.profile,
                 ports_cfg_opt.as_ref(),
+                catalog_ov.as_deref().and_then(|c| c.proxy_stacks.as_ref()),
             );
-            let probe = maint_win32::probe_toolchain_timezone_with_runtimes(
+            let probe = maint_win32::tz_lookup::probe_toolchain_timezone_with_specs(
                 expected_exit_iana,
                 Some(&baseline_p),
                 Some(&wsl_file),
                 deep,
+                catalog_ov.as_deref().map_or(&[], |c| &c.toolchain_probes),
             );
             let conflict = probe.conflict_detected;
             print_value(
@@ -482,13 +488,18 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             git_commit_msg,
             manual_log_note,
         } => {
+            let resolved_timeout = timeout_sec.unwrap_or_else(|| {
+                maint_core::config_plane::global_config_plane_pool()
+                    .snapshot_for(main_dir)
+                    .map_or(240, |s| s.policy.deploy_pipeline.resolved_uac_timeout_sec())
+            });
             if let Some(plan_path) = plan {
                 if g_dry {
                     let val: Value = maint_core::sync::read_json_no_bom(&plan_path)?;
                     print_value(&val, out_fmt)?;
                     return Ok(0);
                 }
-                let done = uac_worker::launch_uac_batch(&plan_path, timeout_sec)?;
+                let done = uac_worker::launch_uac_batch(&plan_path, resolved_timeout)?;
                 print_value(&done, out_fmt)?;
                 Ok(if done.ok { 0 } else { 1 })
             } else {
@@ -531,7 +542,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                     &tmp_plan,
                     &format!("{}\n", maint_core::to_pretty_json(&built)?),
                 )?;
-                let res = uac_worker::launch_uac_batch(&tmp_plan, timeout_sec);
+                let res = uac_worker::launch_uac_batch(&tmp_plan, resolved_timeout);
                 let _ = fs::remove_file(&tmp_plan);
                 let _ = fs::remove_file(tmp_plan.with_extension("done"));
                 let done = res?;
@@ -955,10 +966,17 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 reclaim,
                 note,
             } => {
+                let eff_agent = agent.unwrap_or_else(|| {
+                    maint_core::cached_agent_catalog(main_dir)
+                        .ok()
+                        .and_then(|cat| cat.adapters.first().map(|a| a.label.clone()))
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "Agent".to_owned())
+                });
                 let val = run_manual_log(
                     main_dir,
                     &out_dir,
-                    &agent,
+                    &eff_agent,
                     &sections,
                     &reclaim,
                     &note,

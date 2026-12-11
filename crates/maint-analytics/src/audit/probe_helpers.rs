@@ -1,7 +1,7 @@
 use super::hw_probe::{HardwareSample, ProcessTelemetrySummary};
 use super::runner::{AuditConstraintRow, AuditOpts, AuditScope};
 use crate::audit_findings::{
-    scan_audit_findings_dynamic, summarize_audit_findings, AuditFinding, FindingsSummary,
+    scan_audit_findings_dynamic_in, summarize_audit_findings, AuditFinding, FindingsSummary,
 };
 use crate::clean_catalog::effective_recognition_zones;
 use crate::logs::save_maint_boot_snapshot_entry;
@@ -11,7 +11,6 @@ use crate::scan_zones::{
 };
 #[cfg(feature = "sqlite-sessions")]
 use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
-use crate::shared::{val_f64, val_str};
 use chrono::{DateTime, Utc};
 use maint_core::config::Policy;
 use maint_core::logging::parse_utc_datetime as parse_utc_flex;
@@ -70,6 +69,7 @@ fn expand_adapter_store_path(raw: &str, home: &Path) -> PathBuf {
 
 pub(super) fn measure_agent_sqlite_db_mb(
     policy: &Policy,
+    main_dir: &Path,
     home: &Path,
     is_focused_domain: bool,
 ) -> f64 {
@@ -79,8 +79,12 @@ pub(super) fn measure_agent_sqlite_db_mb(
     let roam_app = std::env::var("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| home.join("AppData").join("Roaming"));
-    let adapters =
-        crate::discovery::resolve_effective_adapters_for_home(Some(policy), home, &roam_app, None);
+    let adapters = crate::discovery::resolve_effective_adapters_for_home(
+        Some(policy),
+        home,
+        &roam_app,
+        Some(main_dir),
+    );
     let mut total_bytes = 0u64;
     for ad in &adapters {
         if !ad.enabled || ad.db_rel.trim().is_empty() {
@@ -283,11 +287,12 @@ pub(super) fn resolve_findings_summary(input: &ResolveFindingsInput<'_>) -> Find
             BTreeMap::new(),
         )
     } else {
-        scan_audit_findings_dynamic(
+        scan_audit_findings_dynamic_in(
             policy,
             procs,
             opts.scope == AuditScope::Full,
             Some(&active_set),
+            Some(opts.main_dir),
         )
     };
     let z_dur_ms = zone_sw.elapsed().as_millis() as u64;
@@ -384,10 +389,25 @@ pub(super) fn record_audit_history(input: &AuditHistoryInput<'_>) -> Option<Valu
         warn_error_count,
         is_focused_domain,
     } = *input;
+    #[derive(Default, Serialize, serde::Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    struct PrevHistoryRow {
+        ts: String,
+        verdict: String,
+        system_free_gb: Option<f64>,
+        dev_free_gb: Option<f64>,
+        wsl_gb: Option<f64>,
+        m5_mb: Option<f64>,
+        cleanable_gb: Option<f64>,
+        mem_used_gb: Option<f64>,
+        commit_pct: Option<f64>,
+        non_paged_gb: Option<f64>,
+    }
+
     let lp = maint_core::cached_logging_policy(main_dir);
-    let hist_store: RollingStore<Value> =
+    let hist_store: RollingStore<PrevHistoryRow> =
         RollingStore::new(hist_path, lp.history_metrics_max_rows.max(1));
-    let prev_hist: Option<Value> = hist_store.read_tail(1).pop();
+    let prev_hist: Option<PrevHistoryRow> = hist_store.read_tail(1).pop();
     #[derive(Serialize)]
     struct HistoryMetricDelta {
         #[serde(rename = "previousAt")]
@@ -452,22 +472,22 @@ pub(super) fn record_audit_history(input: &AuditHistoryInput<'_>) -> Option<Valu
     }
 
     let delta_since = prev_hist.as_ref().and_then(|p| {
-        let prev_at = val_str(p, "ts").unwrap_or_default();
-        let hrs = parse_utc_flex(&prev_at)
+        let hrs = parse_utc_flex(&p.ts)
             .map(|dt| round_n((now_utc - dt).num_seconds() as f64 / 3600.0, 1))
             .unwrap_or(0.0);
         let delta = HistoryMetricDelta {
-            previous_at: prev_at,
+            previous_at: p.ts.clone(),
             hours_elapsed: hrs,
-            previous_verdict: val_str(p, "verdict").unwrap_or_default(),
-            m1_delta_gb: val_f64(p, "systemFreeGb").map(|v| round_n(c_free - v, 2)),
-            dev_free_delta_gb: val_f64(p, "devFreeGb").map(|v| round_n(r_free - v, 2)),
-            m3_delta_gb: m3_used.and_then(|m3| val_f64(p, "wslGb").map(|v| round_n(m3 - v, 2))),
-            m5_delta_mb: val_f64(p, "m5Mb").map(|v| round_n(oc_mb - v, 1)),
-            cleanable_delta_gb: val_f64(p, "cleanableGb").map(|v| round_n(cleanable_gb - v, 2)),
-            mem_used_delta_gb: val_f64(p, "memUsedGb").map(|v| round_n(hw.os_mem.used_gb - v, 2)),
-            commit_delta_pct: val_f64(p, "commitPct").map(|v| round_n(hw.os_mem.commit_pct - v, 1)),
-            non_paged_delta_gb: val_f64(p, "nonPagedGb")
+            previous_verdict: p.verdict.clone(),
+            m1_delta_gb: p.system_free_gb.map(|v| round_n(c_free - v, 2)),
+            dev_free_delta_gb: p.dev_free_gb.map(|v| round_n(r_free - v, 2)),
+            m3_delta_gb: m3_used.and_then(|m3| p.wsl_gb.map(|v| round_n(m3 - v, 2))),
+            m5_delta_mb: p.m5_mb.map(|v| round_n(oc_mb - v, 1)),
+            cleanable_delta_gb: p.cleanable_gb.map(|v| round_n(cleanable_gb - v, 2)),
+            mem_used_delta_gb: p.mem_used_gb.map(|v| round_n(hw.os_mem.used_gb - v, 2)),
+            commit_delta_pct: p.commit_pct.map(|v| round_n(hw.os_mem.commit_pct - v, 1)),
+            non_paged_delta_gb: p
+                .non_paged_gb
                 .map(|v| round_n(hw.os_mem.non_paged_gb - v, 2)),
         };
         serde_json::to_value(delta).ok()

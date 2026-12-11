@@ -173,11 +173,12 @@ pub(super) fn execute_subagent_gc_items(
         &to_quarantine,
     );
 
+    let exec_paths: FastHashSet<&str> = exec_items.iter().map(|e| e.path.as_str()).collect();
     let mut reclaimed_pairs: Vec<(String, String)> = Vec::new();
     for item in &to_quarantine {
         if is_subagent_primary_rule(item)
             && !item.session_id.is_empty()
-            && exec_items.iter().any(|e| e.path == item.path)
+            && exec_paths.contains(item.path.as_str())
         {
             reclaimed_pairs.push((item.agent.clone(), item.session_id.clone()));
         }

@@ -314,12 +314,18 @@ pub fn check_pb_pinned_with_spec(
     })
 }
 
-pub(super) fn parse_agy_summaries(summaries_db: &Path) -> HashMap<String, AgySummaryMeta> {
+pub(super) fn parse_agy_summaries_with_spec(
+    summaries_db: &Path,
+    wire_spec: Option<&maint_core::config::session_cfg::ProtobufWireMapSpec>,
+) -> HashMap<String, AgySummaryMeta> {
     let mut res = HashMap::new();
     if !summaries_db.is_file() {
         return res;
     }
-    let Ok(con) = crate::core::open_readonly_sqlite(summaries_db, 1500) else {
+    let Ok(con) = crate::core::open_readonly_sqlite(
+        summaries_db,
+        maint_core::config::catalog::DEFAULT_SQLITE_READONLY_TIMEOUT_MS,
+    ) else {
         return res;
     };
 
@@ -423,7 +429,10 @@ pub(super) fn parse_agy_summaries(summaries_db: &Path) -> HashMap<String, AgySum
                 }
                 let st_str = status.unwrap_or_default();
                 let is_arch = st_str.to_ascii_lowercase().contains("archiv"); // typos:ignore
-                let is_pinned = raw_blob.as_deref().is_some_and(check_pb_pinned);
+                let is_pinned = raw_blob.as_deref().is_some_and(|blob| match wire_spec {
+                    Some(spec) => check_pb_pinned_with_spec(blob, spec),
+                    None => check_pb_pinned(blob),
+                });
                 let lmt_f = match lmt_v {
                     rusqlite::types::Value::Integer(i) => parse_ts_i64(i),
                     rusqlite::types::Value::Real(f) => {

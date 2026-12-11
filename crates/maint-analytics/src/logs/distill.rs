@@ -587,8 +587,9 @@ pub fn invoke_maint_log_distill(
         }
 
         // Enforce maxBundleCount cap (sort primarily by incident YYYY-MM-DD day descending, then mtime)
+        let mut live_bundle_names: HashSet<String> = HashSet::new();
         if let Ok(rd) = std::fs::read_dir(&inc_dir) {
-            let mut bundles: Vec<(String, std::time::SystemTime, PathBuf)> = rd
+            let mut bundles: Vec<(String, std::time::SystemTime, PathBuf, String)> = rd
                 .flatten()
                 .filter_map(|e| {
                     let p = e.path();
@@ -604,32 +605,21 @@ pub fn invoke_maint_log_distill(
                             .ok()
                             .and_then(|m| m.modified().ok())
                             .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                        Some((day_key, mt, p))
+                        Some((day_key, mt, p, name.to_ascii_lowercase()))
                     } else {
                         None
                     }
                 })
                 .collect();
             bundles.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-            for (_, _, old_p) in bundles.into_iter().skip(cfg.distill.max_bundle_count) {
-                let _ = std::fs::remove_file(old_p);
+            for (idx, (_, _, p, low_name)) in bundles.into_iter().enumerate() {
+                if idx < cfg.distill.max_bundle_count
+                    || (std::fs::remove_file(&p).is_err() && p.is_file())
+                {
+                    live_bundle_names.insert(low_name);
+                }
             }
         }
-
-        let live_bundle_names: HashSet<String> = std::fs::read_dir(&inc_dir)
-            .ok()
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if e.path().is_file() && name.starts_with("incident-") && name.ends_with(".md") {
-                    Some(name.to_ascii_lowercase())
-                } else {
-                    None
-                }
-            })
-            .collect();
 
         let mut live_meta: Vec<IncidentMeta> = inc_meta_map
             .into_values()

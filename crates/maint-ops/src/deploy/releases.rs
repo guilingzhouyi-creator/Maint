@@ -113,13 +113,22 @@ pub(super) fn prepare_release_source_dir(
             (up > 0).then(|| format!("127.0.0.1:{up}"))
         })
         .flatten();
-    let hdrs = "Accept: application/vnd.github+json\r\nUser-Agent: Maint-Updater/1.0";
+    let ua = {
+        let trimmed = net_cfg.profile.http_client.user_agent.trim();
+        if trimmed.is_empty() {
+            "Maint-Updater/1.0"
+        } else {
+            trimmed
+        }
+    };
+    let api_timeout_ms = 15_000_i32.max(net_cfg.profile.resolved_probe_timeout_ms() as i32);
+    let hdrs = format!("Accept: application/vnd.github+json\r\nUser-Agent: {ua}");
     let resp = winhttp_request_with_policy(
         "GET",
         &api_url,
         proxy.as_deref(),
-        Some(hdrs),
-        15_000,
+        Some(&hdrs),
+        api_timeout_ms,
         &net_cfg.profile.http_client,
     )?;
     if !(200..300).contains(&resp.status) {
@@ -157,13 +166,13 @@ pub(super) fn prepare_release_source_dir(
         .ok_or_else(|| MaintError::InvalidConfig("ZIP asset missing download URL".to_owned()))?;
 
     let zip_path = stage_parent.join(zip_name);
-    let dl_hdr = "User-Agent: Maint-Updater/1.0\r\nAccept: application/octet-stream";
+    let dl_hdr = format!("User-Agent: {ua}\r\nAccept: application/octet-stream");
     let (_, actual_sha) = winhttp_download_to_file(
         zip_url,
         &zip_path,
         proxy.as_deref(),
-        Some(dl_hdr),
-        60_000,
+        Some(&dl_hdr),
+        60_000_i32.max(api_timeout_ms),
         64 * 1024 * 1024,
         &net_cfg.profile.http_client,
     )?;
@@ -187,12 +196,13 @@ pub(super) fn prepare_release_source_dir(
             MaintError::InvalidConfig("checksum asset missing download URL".to_owned())
         })?;
     let sha_path = stage_parent.join(format!("{zip_name}.sha256"));
+    let sha_hdr = format!("User-Agent: {ua}");
     let _ = winhttp_download_to_file(
         sha_url,
         &sha_path,
         proxy.as_deref(),
-        Some("User-Agent: Maint-Updater/1.0"),
-        15_000,
+        Some(&sha_hdr),
+        api_timeout_ms,
         16 * 1024,
         &net_cfg.profile.http_client,
     )?;

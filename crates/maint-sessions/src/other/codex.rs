@@ -259,7 +259,10 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
     let mut state_meta: HashMap<String, CodexStateMeta> = HashMap::new();
     let s5 = ctx.base_dir.join("state_5.sqlite");
     if s5.is_file() {
-        if let Ok(con) = crate::core::open_readonly_sqlite(&s5, 600) {
+        if let Ok(con) = crate::core::open_readonly_sqlite(
+            &s5,
+            maint_core::config::catalog::DEFAULT_SQLITE_READONLY_TIMEOUT_MS,
+        ) {
             let mut cols: HashSet<String> = HashSet::new();
             if let Ok(mut pst) = con.prepare("PRAGMA table_info('threads')") {
                 if let Ok(c_iter) = pst.query_map([], |r| r.get::<_, String>(1)) {
@@ -325,7 +328,10 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
     let mut th_meta: HashMap<String, (f64, usize)> = HashMap::new();
     let th = ctx.base_dir.join("thread_history_1.sqlite");
     if th.is_file() {
-        if let Ok(con) = crate::core::open_readonly_sqlite(&th, 800) {
+        if let Ok(con) = crate::core::open_readonly_sqlite(
+            &th,
+            maint_core::config::catalog::DEFAULT_SQLITE_READONLY_TIMEOUT_MS,
+        ) {
             if let Ok(mut st) = con.prepare(
                 "SELECT lower(thread_id), COALESCE(MAX(created_at_ms), 0), COUNT(*) FROM thread_items GROUP BY thread_id",
             ) {
@@ -472,7 +478,10 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
     if !need_th_ids.is_empty() && th.is_file() {
         need_th_ids.sort();
         need_th_ids.dedup();
-        if let Ok(con) = crate::core::open_readonly_sqlite(&th, 800) {
+        if let Ok(con) = crate::core::open_readonly_sqlite(
+            &th,
+            maint_core::config::catalog::DEFAULT_SQLITE_READONLY_TIMEOUT_MS,
+        ) {
             for batch in need_th_ids.chunks(400) {
                 let ph = vec!["?"; batch.len()].join(",");
                 let q = format!(

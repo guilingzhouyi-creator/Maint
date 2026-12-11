@@ -53,7 +53,7 @@ fn digest_cache_key(out_dir: &Path, main_dir: &Path, q: &DigestWindowQuery) -> S
     )
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, serde::Deserialize)]
 struct DigestHistoryEntry {
     ts: String,
     window_kind: String,
@@ -284,7 +284,7 @@ pub fn build_telemetry_digest_report(
             )?;
         }
         let max_hist = obs.telemetry_digest.history_max_entries.max(8);
-        let hist: RollingStore<Value> =
+        let hist: RollingStore<DigestHistoryEntry> =
             RollingStore::new(paths.telemetry_digest_history_jsonl(), max_hist)
                 .with_compaction_slack((max_hist / 8).clamp(8, 128));
         let entry = DigestHistoryEntry {

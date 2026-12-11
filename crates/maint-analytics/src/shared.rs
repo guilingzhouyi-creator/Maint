@@ -369,9 +369,7 @@ pub(crate) fn build_boot_snapshot_payload(inp: &BootSnapshotInput<'_>) -> Value 
                 early_priv += priv_mb;
                 &mut early_fams
             };
-            let ent = target_map
-                .entry(fam.clone())
-                .or_insert((0, 0.0, 0.0, off_min, 0));
+            let ent = target_map.entry(fam).or_insert((0, 0.0, 0.0, off_min, 0));
             ent.0 += 1;
             ent.1 += priv_mb;
             ent.2 += ws_mb;

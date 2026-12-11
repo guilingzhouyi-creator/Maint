@@ -2,7 +2,7 @@
 
 > [English](CONTRIBUTING.md) · [简体中文](CONTRIBUTING.zh-CN.md) · [AI Agent Guide](AGENTS.md) · [Docs Hub](docs/README.md) · [Security](SECURITY.md)
 >
-> Last Verified: 2026-12-09 (`v1.2.0`)
+> Last Verified: 2026-12-11 (`v2.3.0`)
 
 Thank you for contributing to **`Maint`** *(formerly `pc-maintenance-rs`)*. Because this project operates as a dual-privilege Windows maintenance kernel, storage governor, and AI agent telemetry backend, every change is held to strict reliability, safety, and zero-regression standards.
 
@@ -40,7 +40,7 @@ just install-hooks
 # Or directly via git:
 git config core.hooksPath .githooks
 
-# 1. Formatting, 5-matrix Clippy, strict Rustdoc, and workspace unit + isolation tests
+# 1. Formatting, 7-matrix Clippy, strict Rustdoc, and workspace unit + isolation tests
 just fmt
 just clippy
 just doc

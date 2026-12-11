@@ -550,12 +550,15 @@ fn dispatch_tool_call_inner(
                     .map(|s| PathBuf::from(expand_env_vars(s)));
                 let summary_only = a.summary_only.unwrap_or(ctx.summary_only_plans);
                 let max_steps = a.max_steps.unwrap_or(25) as usize;
+                let default_temp_days = maint_core::config_plane::global_config_plane_pool()
+                    .snapshot_for(main_dir)
+                    .map_or(7, |s| s.policy.thresholds.resolved_a1_days());
                 let plan = build_plan_from_scan_opts(&PlanBuildOpts {
                     main_dir,
                     out_dir,
                     target: tgt,
                     categories: &cats,
-                    max_temp_days: 7,
+                    max_temp_days: default_temp_days,
                     include_cold_seal: a.include_cold_seal,
                     reclaim_categories: &reclaim_cats,
                     dedup_root: dedup_root_buf.as_deref(),

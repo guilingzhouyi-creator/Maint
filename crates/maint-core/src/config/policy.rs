@@ -167,6 +167,11 @@ impl ThresholdsCfg {
     }
 
     #[must_use]
+    pub fn resolved_a1_days(&self) -> i64 {
+        i64::from(or_pos_u32(self.a1_days, 7))
+    }
+
+    #[must_use]
     pub fn resolved_m1_healthy_gb(&self) -> f64 {
         or_pos_f64(self.m1_healthy_gb, DEFAULT_M1_HEALTHY_GB)
     }

@@ -962,7 +962,7 @@ fn build_cmd(root: &str, sub: Option<&str>, a: &ParsedArgs) -> Result<Cmd, CliPa
             target: a.enum_or("target", PlanTarget::Clean, parse_plan_target)?,
             categories: a.vec("categories"),
             out: a.opt_path("out"),
-            max_temp_days: a.parse_or("max-temp-days", 7)?,
+            max_temp_days: a.opt_parse("max-temp-days")?,
         }),
         ("apply", None) => Ok(Cmd::Apply {
             plan: a.req_path("plan")?,
@@ -1022,7 +1022,7 @@ fn build_cmd(root: &str, sub: Option<&str>, a: &ParsedArgs) -> Result<Cmd, CliPa
         ("clean", None) => Ok(Cmd::Clean {
             categories: a.vec("categories"),
             paths: a.vec("paths"),
-            max_temp_days: a.parse_or("max-temp-days", 7)?,
+            max_temp_days: a.opt_parse("max-temp-days")?,
             wsl: a.flag("wsl"),
         }),
         ("report", Some("memcache")) => Ok(Cmd::Report {
@@ -1181,7 +1181,7 @@ fn build_cmd(root: &str, sub: Option<&str>, a: &ParsedArgs) -> Result<Cmd, CliPa
         }),
         ("uac-batch", None) => Ok(Cmd::UacBatch {
             plan: a.opt_path("plan"),
-            timeout_sec: a.parse_or("timeout-sec", 180)?,
+            timeout_sec: a.opt_parse("timeout-sec")?,
             sys_temp: a.flag("sys-temp"),
             win_update: a.flag("win-update"),
             nvidia_cache: a.flag("nvidia-cache"),
@@ -1350,7 +1350,7 @@ fn build_cmd(root: &str, sub: Option<&str>, a: &ParsedArgs) -> Result<Cmd, CliPa
         }),
         ("manual", Some("log")) => Ok(Cmd::Manual {
             kind: ManualCmd::Log {
-                agent: a.str_or("agent", "Antigravity"),
+                agent: a.opt_str("agent"),
                 sections: a.str_or("sections", ""),
                 reclaim: a.str_or("reclaim", ""),
                 note: a.req_str("note")?,
@@ -1479,7 +1479,7 @@ pub(crate) enum Cmd {
         target: PlanTarget,
         categories: Vec<String>,
         out: Option<PathBuf>,
-        max_temp_days: i64,
+        max_temp_days: Option<i64>,
     },
     Apply {
         plan: PathBuf,
@@ -1536,7 +1536,7 @@ pub(crate) enum Cmd {
     Clean {
         categories: Vec<String>,
         paths: Vec<String>,
-        max_temp_days: i64,
+        max_temp_days: Option<i64>,
         wsl: bool,
     },
     Report {
@@ -1597,7 +1597,7 @@ pub(crate) enum Cmd {
     },
     UacBatch {
         plan: Option<PathBuf>,
-        timeout_sec: u32,
+        timeout_sec: Option<u32>,
         sys_temp: bool,
         win_update: bool,
         nvidia_cache: bool,
@@ -1886,7 +1886,7 @@ pub(crate) enum DohCmd {
 #[derive(Debug)]
 pub(crate) enum ManualCmd {
     Log {
-        agent: String,
+        agent: Option<String>,
         sections: String,
         reclaim: String,
         note: String,

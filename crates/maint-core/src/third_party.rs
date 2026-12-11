@@ -139,6 +139,15 @@ fn validate_no_shell_injection(context: &str, cmd: &str, args: &str, work_dir: &
 
 /// Fail-closed validation for user-registered optional third-party scheduled tasks.
 pub fn validate_third_party_safe_task(spec: &ScheduledTaskTemplateSpec) -> Result<()> {
+    validate_third_party_safe_task_with_policy(spec, None, None)
+}
+
+/// Fail-closed validation checking built-in, catalog, and policy-configured core task paths.
+pub fn validate_third_party_safe_task_with_policy(
+    spec: &ScheduledTaskTemplateSpec,
+    policy: Option<&Policy>,
+    net: Option<&NetworkConfig>,
+) -> Result<()> {
     spec.validate(false)?;
     if spec.highest_run_level {
         return Err(MaintError::InvalidConfig(format!(
@@ -146,7 +155,11 @@ pub fn validate_third_party_safe_task(spec: &ScheduledTaskTemplateSpec) -> Resul
             spec.id
         )));
     }
-    if is_reserved_core_task_path(&spec.task_path) {
+    let reserved = match policy {
+        Some(pol) => is_reserved_core_task_path_with_policy(&spec.task_path, pol, net),
+        None => is_reserved_core_task_path(&spec.task_path),
+    };
+    if reserved {
         return Err(MaintError::InvalidConfig(format!(
             "third-party task `{}` cannot overwrite core Maint task path `{}`",
             spec.id, spec.task_path

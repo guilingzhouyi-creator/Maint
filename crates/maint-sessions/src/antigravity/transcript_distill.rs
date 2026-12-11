@@ -1,4 +1,6 @@
-use super::protobuf_db::{parse_agy_step_pb, AgyDbMetrics, PbFieldIter, PbWireValue};
+use super::protobuf_db::{
+    parse_agy_step_pb, parse_agy_step_pb_with_spec, AgyDbMetrics, PbFieldIter, PbWireValue,
+};
 use crate::core::{
     compact_dialogue_turns, extract_engineering_artifacts, infer_workspace_from_texts_with,
     open_readonly_sqlite, redact_secret_text, strip_boilerplate, strip_media_bloat,
@@ -129,6 +131,7 @@ pub(super) struct TranscriptDistillInput<'a> {
     pub noise_keywords: &'a [String],
     pub workspace_norm: &'a WorkspaceNormCfg,
     pub subagent_meta: Option<&'a SubagentDescriptorMeta>,
+    pub wire_map: Option<&'a maint_core::config::session_cfg::ProtobufWireMapSpec>,
 }
 
 pub(super) struct TranscriptDistillResult {
@@ -383,7 +386,11 @@ pub(super) fn distill_antigravity_db_fallback(
     db_path: &Path,
     inp: TranscriptDistillInput<'_>,
 ) -> Option<TranscriptDistillResult> {
-    let con = open_readonly_sqlite(db_path, 500).ok()?;
+    let con = open_readonly_sqlite(
+        db_path,
+        maint_core::config::catalog::DEFAULT_SQLITE_READONLY_TIMEOUT_MS,
+    )
+    .ok()?;
     let mut user_msgs = Vec::new();
     let mut assistant_msgs = Vec::new();
     let mut errors = Vec::new();
@@ -421,7 +428,10 @@ pub(super) fn distill_antigravity_db_fallback(
 
         let mut t_sums = Vec::new();
         if let Some(mb) = meta_blob {
-            let (_it, _ot, _ct, tool_name, cmd_str) = parse_agy_step_pb(mb, true);
+            let (_it, _ot, _ct, tool_name, cmd_str) = match inp.wire_map {
+                Some(spec) => parse_agy_step_pb_with_spec(mb, true, spec),
+                None => parse_agy_step_pb(mb, true),
+            };
             if !cmd_str.is_empty() {
                 if cmd_str.contains('\\') || cmd_str.contains('/') {
                     tool_paths.push(cmd_str.clone());
@@ -769,6 +779,7 @@ mod tests {
                 noise_keywords: &[],
                 workspace_norm: &ws_norm,
                 subagent_meta: Some(&sub_meta),
+                wire_map: None,
             },
         );
         assert!(res.is_some());

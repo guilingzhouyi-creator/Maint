@@ -552,7 +552,12 @@ pub const TELEMETRY_JSON_SCHEMA_2020_12_STR: &str = r##"{"$schema":"https://json
 /// Emit a JSON Schema Draft 2020-12 contract describing `MaintTelemetryDigestV1` and CloudEvents v1.0 push frames.
 #[must_use]
 pub fn build_telemetry_json_schema_2020_12() -> Value {
-    serde_json::from_str(TELEMETRY_JSON_SCHEMA_2020_12_STR).unwrap_or(Value::Null)
+    static SCHEMA_VAL: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    SCHEMA_VAL
+        .get_or_init(|| {
+            serde_json::from_str(TELEMETRY_JSON_SCHEMA_2020_12_STR).unwrap_or(Value::Null)
+        })
+        .clone()
 }
 
 /// Emit an AsyncAPI 3.0 contract describing all push/streaming/pull channels exposed by Maint kernel with explicit host/pipe bindings.

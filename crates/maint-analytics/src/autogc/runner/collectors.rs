@@ -403,6 +403,7 @@ fn collect_cold_wof_and_sparse(
         root_is_refs: bool,
         max_cold_depth: usize,
         sparse_exts: &'a [String],
+        wof_skip_exts: &'a [String],
         out: std::sync::Mutex<ColdAssetLocal>,
     }
     impl maint_win32::DirVisitSink for ColdAssetSink<'_> {
@@ -450,11 +451,12 @@ fn collect_cold_wof_and_sparse(
                         self.sparse_exts.iter().any(|w| ext.eq_ignore_ascii_case(w))
                     });
             let wof_candidate = maybe_wof
-                && !maint_win32::wof::should_skip_lzx_file(
+                && !maint_win32::wof::should_skip_lzx_file_with_extra(
                     Path::new(nm),
                     len,
                     entry.attributes,
                     maint_win32::wof::DEFAULT_LZX_MIN_BYTES,
+                    self.wof_skip_exts,
                 );
             if !sparse_ext && !wof_candidate {
                 return;
@@ -519,6 +521,7 @@ fn collect_cold_wof_and_sparse(
             root_is_refs: maint_win32::filesystem_ntfs::is_refs_volume_path(&root_p),
             max_cold_depth,
             sparse_exts: &sparse_exts,
+            wof_skip_exts: &eff_autogc.wof_skip_extensions_extra,
             out: std::sync::Mutex::new(ColdAssetLocal::default()),
         };
         maint_win32::walk_kernel_tree_with(

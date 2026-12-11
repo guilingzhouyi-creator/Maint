@@ -146,48 +146,52 @@ pub(super) fn stage_and_verify_binaries<'a>(
     source_bin_dir: &Path,
     stage_bin: &Path,
     bins: &'a [&'a str],
+    max_threads: usize,
 ) -> anyhow::Result<(SemVer3, Vec<StagedBinaryArtifact<'a>>)> {
-    // Parallel PE32+ verification, version probing, staging copy, and SHA-256 computation.
-    let bin_results: Vec<anyhow::Result<StagedBinaryArtifact<'_>>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = bins
-            .iter()
-            .map(|&b| {
-                scope.spawn(move || -> anyhow::Result<StagedBinaryArtifact<'_>> {
-                    let bp = source_bin_dir.join(b);
-                    if !bp.is_file() {
-                        return Err(MaintError::InvalidConfig(format!(
-                            "missing release binary: {}",
-                            bp.display()
-                        ))
-                        .into());
-                    }
-                    let _ = maint_win32::verify_stripped_pe32_plus(&bp)?;
-                    let ver = maint_win32::probe_binary_version(&bp)?;
-                    let dst_stage = stage_bin.join(b);
-                    fs::copy(&bp, &dst_stage)?;
-                    let (sha256, bytes) = sha256_hex_file(&dst_stage)?;
-                    Ok(StagedBinaryArtifact {
-                        name: b,
-                        ver,
-                        sha256,
-                        bytes,
-                        stage_path: dst_stage,
-                    })
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|h| {
-                h.join()
-                    .map_err(|_| anyhow::anyhow!("binary staging worker panicked"))?
-            })
-            .collect()
-    });
-
+    // Bounded parallel PE32+ verification, version probing, staging copy, and SHA-256 computation.
+    let worker_cap = max_threads.max(1);
     let mut staged_bins = Vec::with_capacity(bins.len());
-    for res in bin_results {
-        staged_bins.push(res?);
+    for chunk in bins.chunks(worker_cap) {
+        let bin_results: Vec<anyhow::Result<StagedBinaryArtifact<'_>>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|&b| {
+                        scope.spawn(move || -> anyhow::Result<StagedBinaryArtifact<'_>> {
+                            let bp = source_bin_dir.join(b);
+                            if !bp.is_file() {
+                                return Err(MaintError::InvalidConfig(format!(
+                                    "missing release binary: {}",
+                                    bp.display()
+                                ))
+                                .into());
+                            }
+                            let _ = maint_win32::verify_stripped_pe32_plus(&bp)?;
+                            let ver = maint_win32::probe_binary_version(&bp)?;
+                            let dst_stage = stage_bin.join(b);
+                            fs::copy(&bp, &dst_stage)?;
+                            let (sha256, bytes) = sha256_hex_file(&dst_stage)?;
+                            Ok(StagedBinaryArtifact {
+                                name: b,
+                                ver,
+                                sha256,
+                                bytes,
+                                stage_path: dst_stage,
+                            })
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join()
+                            .map_err(|_| anyhow::anyhow!("binary staging worker panicked"))?
+                    })
+                    .collect()
+            });
+        for res in bin_results {
+            staged_bins.push(res?);
+        }
     }
     let maint_ver = staged_bins
         .first()

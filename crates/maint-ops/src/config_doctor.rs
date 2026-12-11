@@ -253,7 +253,7 @@ fn check_and_fix_redundant_overlays(
                     .writes
                     .push((local_p.clone(), format!("{pretty}\n")));
             }
-            pending.invalidate_targets.push((target, base_p.clone()));
+            pending.invalidate_targets.push((target, base_p));
             scheduled = true;
         }
         issues.push(DoctorIssue {

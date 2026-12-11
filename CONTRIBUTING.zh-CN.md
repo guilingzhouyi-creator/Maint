@@ -2,7 +2,7 @@
 
 > [English](CONTRIBUTING.md) · [简体中文](CONTRIBUTING.zh-CN.md) · [AI Agent 总纲](AGENTS.md) · [文档中心](docs/README.zh-CN.md) · [安全策略](SECURITY.zh-CN.md)
 >
-> 最后验证：2026-12-09（`v1.2.0`）
+> 最后验证：2026-12-11（`v2.3.0`）
 
 感谢关注并参与 **`Maint`** *(前身标识 `pc-maintenance-rs`)*。由于本项目作为 Windows 双完整性级别系统维护内核、存储调优器与 Agent 遥测后端运行，所有改动均须遵循以下工程红线与零退化门禁。
 
@@ -39,7 +39,7 @@ just install-hooks
 # 或手动执行：
 git config core.hooksPath .githooks
 
-# 1. 代码格式化、5 矩阵 Clippy、严格 Rustdoc 与全量单元/隔离测试
+# 1. 代码格式化、7 矩阵 Clippy、严格 Rustdoc 与全量单元/隔离测试
 just fmt
 just clippy
 just doc
