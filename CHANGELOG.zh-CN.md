@@ -6,10 +6,24 @@
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-11
+
+### 破坏性变更（Breaking Changes）
+- **workspace**: strip legacy v1.3 compat, replace clap/zstd-sys/daemon regex, expand DOD, and converge MCP to 6 clusters (`1a7d785`)
+
 ### 新增能力（Added）
 - **统一 NDJSON 逐帧流式输出（`--stream` / `maint.stream.v1`）与 Open Bus 标准 API（`maint-core`、`maint-win32`、`maint-analytics`、`maint-cli`）**：
   - 在 `maint_core::stream` 提取 OS 无关流式契约（`NdjsonFrameV1`、`StreamFrameKind`、`StreamSink`、带节流刷写/取消检测/自动脱敏的 `NdjsonWriterSink`、`NoopStreamSink` 与 `VecStreamSink`），并在扫描核内部落地实时逐帧下沉（`run_audit_with_sink`、`run_auto_gc_with_sink`、`run_dedup_with_sink`），全面接入 CLI 全局 `--stream`（`audit`、`plan`、`autogc`、`dedup` 与 `report logs`）。
   - 升级 Open Telemetry 总线（`push_bus/http_router.rs`、`sse.rs`、`mod.rs`）与 `TelemetryPipeListener`（`maint-win32::sync`）：新增 `GET /v1/telemetry/openapi.json`（OpenAPI 3.1.0）、分块 NDJSON 与游标分页路由 `GET /v1/streams/logs` 与 `GET /v1/streams/audit-history`、2 秒 TTL 单飞合并缓存（`snapshot_cache`）、OpenMetrics 总线计数、回环 `Host` DNS 重绑定防御（`403 Forbidden`）、非阻塞双工 Named Pipe 控制命令通道（`maint.pipe.ctrl.v1` `ping`/`subscribe` 订阅过滤且向下兼容只读客户端）、统一 `MaintErrorEnvelope` 脱敏错误信封，以及 SSE 序列断裂显式告警事件 `dev.maint.telemetry.overrun.v1`。
+
+- **win32,analytics,cli**: stream live scanner frames & duplex pipe (`ce169b2`)
+- **analytics,cli,daemons**: add --stream, Open Bus & MCP 6-cluster (`2c93dc2`)
+- **core**: add stream NDJSON contract & 6-cluster MCP SSOT (`eb659e2`)
+
+### 性能优化（Performance）
+- **core,win32,sessions,analytics,cli,daemons**：为 `maint-analytics` 拆分 `full-scanners` 默认特性（使 `maintd-user.exe` 编译期剥离 `audit`/`audit_findings`/`clean`）；消除工作区 `serde_json::to_vec`/`to_writer(&mut Vec<u8>)`/`PrettyFormatter` 与配置 `from_value` 重复泛型单态化；Open Bus `/v1/telemetry/{discovery,openapi.json,schema}` 改用零中间 `Value` 直出；并发化 `probe_capabilities`；拓展 DOD 与单遍强类型反序列化至关键热路径（`nt_walk` `HotspotSoA`、`context_telemetry`、`maint-sessions` 零分配 borrow 结构体 + `ExtractedText` Visitor + 合并扫盘、`telemetry_digest/aggregator` 单遍标量统计与 `[f64; 26]` 定长盘符数组、`audit_findings` FNV-1a 64-bit 缓存键与 `ZoneBuckets`、`logs/` 倒序字节扫描 `read_tail_lines` + `partition_point` 尖峰关联 + 单遍 `distill.rs`、`RollingStore` 与 `benches/baseline.json` 棘轮收紧）。
+- **analytics,core,sessions,cli**: split full-scanners & trim serde bloat (`2f2bfb3`)
+- **win32,sessions,analytics**: expand DOD UTF-16, arena & SoA paths (`273f539`)
 
 ### 架构与加固（Changed & Hardened）
 - **ci,hooks,compat,toolchain**：修复 `release.yml` SBOM Python 脚本语法错误；补齐 CI `cargo tree -d --depth 0` 重复 crate、40 位 Action SHA 固定校验、`fuzz/Cargo.toml` 编译检查与 LF 行尾校验；将 `deny.toml` 升级为 `multiple-versions = "deny"` 并为 `dependabot.yml` 增加 7 天供应链冷却期；新增 `sgconfig.yml` + `.ast-grep/rules/` Rust 结构化 AST 规则、`.config/mutants.toml` 变异测试配置、确定性 fuzz 种子回放单元测试（`maint-core`、`maint-sessions`）、7 项严格 Clippy 工作区门禁、fail-closed `.githooks/pre-commit`，并在宿主机与 `maint-dev git preflight` 打通 `actionlint` / `zizmor` / `ast-grep` / `cargo-audit` 1:1 校验。
@@ -20,8 +34,15 @@
   - 永久移除 v1.3 迁移引擎（`ops_config_migrate.rs`、`maint config migrate`、部署自动迁移钩子、独立 `ports.json`/`dns-doh-config.json` 兼容分支、死配置缓存 `GLOBAL_*_CACHE` 与旧 `HomePaths` 辅助），并将双套 `companion` 状态机收敛至 `LifecycleReconciler`（`ManagedSlotState::evaluate_step`）。
   - 以零依赖表驱动状态机（`cli_parser.rs`）彻底替换 `clap`/`clap_derive`，以纯 Rust `flate2`/`zlib-rs`（`MAINTPK2`）+ `ruzstd`（只读兼容 v1 Zstd 包与 `.jsonl.zst`）彻底移除 C 依赖 `zstd-sys`；引入 `regex-rules` 特性开关将 `regex` 从 `maintd-user.exe` 与 `maintd-sys.exe` 彻底剥离并重写静态字节/`AhoCorasick` 扫描器，同时剔除 `regex/unicode-case`。
 
-### 性能优化（Performance）
-- **core,win32,sessions,analytics,cli,daemons**：为 `maint-analytics` 拆分 `full-scanners` 默认特性（使 `maintd-user.exe` 编译期剥离 `audit`/`audit_findings`/`clean`）；消除工作区 `serde_json::to_vec`/`to_writer(&mut Vec<u8>)`/`PrettyFormatter` 与配置 `from_value` 重复泛型单态化；Open Bus `/v1/telemetry/{discovery,openapi.json,schema}` 改用零中间 `Value` 直出；并发化 `probe_capabilities`；拓展 DOD 与单遍强类型反序列化至关键热路径（`nt_walk` `HotspotSoA`、`context_telemetry`、`maint-sessions` 零分配 borrow 结构体 + `ExtractedText` Visitor + 合并扫盘、`telemetry_digest/aggregator` 单遍标量统计与 `[f64; 26]` 定长盘符数组、`audit_findings` FNV-1a 64-bit 缓存键与 `ZoneBuckets`、`logs/` 倒序字节扫描 `read_tail_lines` + `partition_point` 尖峰关联 + 单遍 `distill.rs`、`RollingStore` 与 `benches/baseline.json` 棘轮收紧）。
+- **core,analytics,cli**: unify MCP 6-cluster engine & progressive list (`96553c9`)
+
+### 文档完善（Documentation）
+- sync 6-cluster MCP contracts, v2.0 config architecture, and Unreleased changelog (`970ed96`)
+- **changelog,contracts**: sync streaming, duplex pipe & MCP docs (`e019774`)
+- **changelog,contracts**: sync Unreleased notes & telemetry docs (`8ec182a`)
+
+### 工程与流水线（CI & Build）
+- **gates,ci,hooks**: enforce deny, AST rules, mutants & preflight (`2b43f9f`)
 
 ## [1.4.0] - 2026-12-10
 

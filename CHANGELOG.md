@@ -7,10 +7,24 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-11
+
+### Breaking Changes
+- **workspace**: strip legacy v1.3 compat, replace clap/zstd-sys/daemon regex, expand DOD, and converge MCP to 6 clusters (`1a7d785`)
+
 ### Added
 - **Unified NDJSON Streaming (`--stream` / `maint.stream.v1`) & Open Bus Standard APIs (`maint-core`, `maint-win32`, `maint-analytics`, `maint-cli`)**:
   - Added OS-agnostic `maint_core::stream` (`NdjsonFrameV1`, `StreamFrameKind`, `StreamSink`, `NdjsonWriterSink` with throttled flush, cooperative cancellation checks, and secret redaction) and true live in-scanner `StreamSink` execution (`run_audit_with_sink`, `run_auto_gc_with_sink`, `run_dedup_with_sink`) wired to CLI global `--stream` (`audit`, `plan`, `autogc`, `dedup`, `report logs`).
   - Expanded Open Telemetry Bus (`push_bus/http_router.rs`, `sse.rs`, `mod.rs`) and `TelemetryPipeListener` (`maint-win32::sync`): added `GET /v1/telemetry/openapi.json` (OpenAPI 3.1.0), chunked NDJSON / cursor-paginated `GET /v1/streams/logs` and `GET /v1/streams/audit-history`, single-flight 2s snapshot coalescing (`snapshot_cache`), OpenMetrics bus counters, loopback `Host` DNS-rebinding rejection (`403 Forbidden`), non-blocking duplex Named Pipe control commands (`maint.pipe.ctrl.v1` `ping` / `subscribe` type filters while preserving read-only subscribers), unified `MaintErrorEnvelope` HTTP error formatting, and explicit `dev.maint.telemetry.overrun.v1` SSE sequence-gap signaling.
+
+- **win32,analytics,cli**: stream live scanner frames & duplex pipe (`ce169b2`)
+- **analytics,cli,daemons**: add --stream, Open Bus & MCP 6-cluster (`2c93dc2`)
+- **core**: add stream NDJSON contract & 6-cluster MCP SSOT (`eb659e2`)
+
+### Performance
+- **core,win32,sessions,analytics,cli,daemons**: Split `maint-analytics` `full-scanners` default feature (isolating `audit`, `audit_findings`, and `clean` from `maintd-user.exe`), eliminated workspace-wide `serde_json::to_vec` / `to_writer(&mut Vec<u8>)` / `PrettyFormatter` / config `from_value` duplicate serde monomorphizations via `parse_json_value` and `maint_core::to_pretty_json`, converted Open Bus `/v1/telemetry/discovery`, `/v1/telemetry/openapi.json`, and `/v1/telemetry/schema` (`TELEMETRY_JSON_SCHEMA_2020_12_STR`) to direct string emission, parallelized `probe_capabilities` via `std::thread::scope`, and expanded DOD / single-pass typed deserialization across hot paths (`nt_walk` `HotspotSoA`, `context_telemetry`, `maint-sessions` typed borrow structs & `ExtractedText` Visitor & fused root/cache scans, `telemetry_digest/aggregator` scalar single-pass + `[f64; 26]` drive array, `audit_findings` FNV-1a 64-bit path cache keys + `ZoneBuckets`, `logs/` reverse byte-scan `read_tail_lines` + `partition_point` spike correlation + single-pass `distill.rs`, `RollingStore`, and `benches/baseline.json` ratchet).
+- **analytics,core,sessions,cli**: split full-scanners & trim serde bloat (`2f2bfb3`)
+- **win32,sessions,analytics**: expand DOD UTF-16, arena & SoA paths (`273f539`)
 
 ### Changed & Hardened
 - **ci,hooks,compat,toolchain**: Fix `release.yml` SBOM Python syntax bug, add `cargo tree -d --depth 0` duplicate-crate & `.gitattributes` LF CI checks, enforce `multiple-versions = "deny"` in `deny.toml` + `dependabot.yml` 7-day supply-chain cooldown, add `fuzz/Cargo.toml` CI compile check, 40-char Action SHA-pin verification, `sgconfig.yml` + `.ast-grep/rules/` structural Rust AST rules, `.config/mutants.toml` mutation profile, deterministic fuzz seed replay unit tests (`maint-core`, `maint-sessions`), 7 stricter workspace Clippy lints, fail-closed `.githooks/pre-commit`, and full local parity (`actionlint`, `zizmor`, `ast-grep`, `cargo-audit`) in `maint-dev git preflight`.
@@ -21,8 +35,15 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Removed v1.3 legacy migration engine (`ops_config_migrate.rs`, `maint config migrate`, deploy migration hooks, standalone `ports.json`/`dns-doh-config.json` shims, dead `GLOBAL_*_CACHE` config pools, legacy `HomePaths` accessors) and unified dual `companion` state machines onto `LifecycleReconciler` (`ManagedSlotState::evaluate_step`).
   - Eliminated `clap`/`clap_derive` (`cli_parser.rs` zero-dep table-driven parser), eliminated `zstd-sys` C dependency (`MAINTPK2` pure-Rust `flate2`/`zlib-rs` sealing + `ruzstd` legacy Zstd read), gated `regex` out of `maintd-user.exe` and `maintd-sys.exe` behind `regex-rules` via deterministic pure-byte/`AhoCorasick` scanners (`redaction.rs`, `logging/mod.rs`, `changelog.rs`, `pool.rs`, `probe_ir.rs`, `audit_findings.rs`, `clean.rs`), and stripped `unicode-case` from workspace `regex`.
 
-### Performance
-- **core,win32,sessions,analytics,cli,daemons**: Split `maint-analytics` `full-scanners` default feature (isolating `audit`, `audit_findings`, and `clean` from `maintd-user.exe`), eliminated workspace-wide `serde_json::to_vec` / `to_writer(&mut Vec<u8>)` / `PrettyFormatter` / config `from_value` duplicate serde monomorphizations via `parse_json_value` and `maint_core::to_pretty_json`, converted Open Bus `/v1/telemetry/discovery`, `/v1/telemetry/openapi.json`, and `/v1/telemetry/schema` (`TELEMETRY_JSON_SCHEMA_2020_12_STR`) to direct string emission, parallelized `probe_capabilities` via `std::thread::scope`, and expanded DOD / single-pass typed deserialization across hot paths (`nt_walk` `HotspotSoA`, `context_telemetry`, `maint-sessions` typed borrow structs & `ExtractedText` Visitor & fused root/cache scans, `telemetry_digest/aggregator` scalar single-pass + `[f64; 26]` drive array, `audit_findings` FNV-1a 64-bit path cache keys + `ZoneBuckets`, `logs/` reverse byte-scan `read_tail_lines` + `partition_point` spike correlation + single-pass `distill.rs`, `RollingStore`, and `benches/baseline.json` ratchet).
+- **core,analytics,cli**: unify MCP 6-cluster engine & progressive list (`96553c9`)
+
+### Documentation
+- sync 6-cluster MCP contracts, v2.0 config architecture, and Unreleased changelog (`970ed96`)
+- **changelog,contracts**: sync streaming, duplex pipe & MCP docs (`e019774`)
+- **changelog,contracts**: sync Unreleased notes & telemetry docs (`8ec182a`)
+
+### CI & Build
+- **gates,ci,hooks**: enforce deny, AST rules, mutants & preflight (`2b43f9f`)
 
 ## [1.4.0] - 2026-12-10
 
