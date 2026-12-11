@@ -6,14 +6,24 @@
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-11
+
 ### 新增能力（Added）
 - **统一运行上下文、协作式取消与跨协议真源互通（`maint-core`、`maint-win32`、`maint-sessions`、`maint-analytics`、`maint-ops`、`maint-cli`）**：
   - 引入 OS 无关 `ExecutionContext`、`MaintError::Cancelled` 与单一真源路由/事件/工具表（`OPEN_BUS_ROUTES`、`OPEN_BUS_CLOUD_EVENT_TYPES`、`project_mcp_tools`），全面贯通 CLI、Open Bus HTTP/SSE/Named Pipe 与 Stdio MCP 2.0。
   - 落地 Stdio MCP 读写并发分离（支持 `notifications/cancelled` 取消信号与实时 `notifications/progress` 推送）、Open Bus `/mcp` 安全与脱敏流式帧修复、`traceparent`/`X-Trace-Id` -> `TraceScope` 链路传播、8 槽并发 Named Pipe 监听池、守护进程目录监听修复、只读 `maint-analytics::facade` 及 `protocol_interop_e2e`/`compat_gate` 集成测试。
 
+- **workspace,core,win32,sessions,analytics,ops,cli,dev**: decouple 9-crate DAG, unify ExecutionContext & normalize layout (`21d466f`)
+  - Extract crates/maint-ops and standalone dev tooling crate crates/maint-dev (strip dev-ops from maint-core/maint-cli)
+  - Introduce OS-agnostic ExecutionContext, MaintError::Cancelled, OPEN_BUS_ROUTES/OPEN_BUS_CLOUD_EVENT_TYPES SSOT, concurrent Stdio MCP cancel+progress, 8-slot Named Pipe pool, and protocol_interop_e2e
+  - Relocate build/winres_embed.rs, archive docs/releases/v{0,1,2}.x/, deduplicate round_n to maint_core::math, strip redundant win_/sessions_ prefixes, split oversized logging/policy/autogc modules, and sync .ast-grep, compat, hooks, justfile, and CI
+
 ### 架构与变更（Changed）
 - **9-Crate 严格有向无环分层解耦（`maint-ops` 与 `maint-dev`）**：抽离变更、部署、UAC 与 MCP 控制台后端至独立库 crate `crates/maint-ops`，并将非生产发版/基准/兼容门禁工具链从 `maint-core`/`maint-cli` 彻底剥离至独立二进制 crate `crates/maint-dev`（`maint-dev.exe`）。
 - **目录结构、前缀与巨石文件归一化**：归位 `build/winres_embed.rs`、按主版本归档 `docs/releases/v{0,1,2}.x/`、收敛 `round_n` 至 `maint_core::math`、去除冗余 `win_`（`tasks.rs`）与 `sessions_`（`antigravity`、`archive.rs`、`catalog`、`core`、`other`）前缀，并拆分 `logging`（`rotation.rs`/`reader.rs`）、`policy`（`task_catalog_cfg.rs`/`companion_cfg.rs`）及 `autogc`（`dormant_scan.rs`）大文件。
+
+### 文档完善（Documentation）
+- **changelog**: update Unreleased notes for 9-crate interop release (`715785b`)
 
 ### 工程与流水线（CI & Build）
 - **9-Crate 门禁、AST 规则、Hooks 与 CI 对齐**：同步 `compat` 隔离门禁（`T11b`/`T12` 与 `Cargo.toml` 依赖矩阵）、`.ast-grep/rules/`、`.githooks/{pre-commit,pre-push}`、`justfile`、`.github/workflows/`、`AGENTS.md` 与 `CONTRIBUTING*.md`（`compat gate` 351 文件 `0` 违规）。
