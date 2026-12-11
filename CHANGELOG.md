@@ -7,9 +7,14 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.4.2] - 2026-12-11
+
 ### Fixed
 - **UAC Plan Execution Without WSL (`maint-ops`)**:
   - Guarded `uac_worker::sys_ops::compact_plan_vhdx` to return early when `plan.vhdx_paths` is empty before resolving a WSL distribution, preventing clean Windows hosts without WSL from failing `uac-batch` / `deploy` / CI tests (`execute_uac_plan_inner_handles_missing_initial_policy_and_syncs_pairs`).
+- **ops**: skip WSL resolution in compact_plan_vhdx when vhdx_paths is empty (`f0de8f9`)
+  - Guard compact_plan_vhdx in uac_worker/sys_ops.rs to return early on empty vhdx_paths before calling resolve_wsl_distro
+  - Add unit regression test compact_plan_vhdx_skips_wsl_resolution_when_vhdx_paths_empty and update CHANGELOG/README links for v2.4.2
 
 ## [2.4.1] - 2026-12-11
 

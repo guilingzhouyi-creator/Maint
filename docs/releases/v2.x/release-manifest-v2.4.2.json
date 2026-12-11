@@ -1,0 +1,301 @@
+{
+  "schema": 1,
+  "version": "2.4.2",
+  "previousVersion": "2.4.1",
+  "releaseDate": "2026-12-11",
+  "generatedAtUtc": "2026-12-11T16:49:27Z",
+  "sourceRange": "v2.4.1..HEAD",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "### Fixed\n- **UAC Plan Execution Without WSL (`maint-ops`)**:\n  - Guarded `uac_worker::sys_ops::compact_plan_vhdx` to return early when `plan.vhdx_paths` is empty before resolving a WSL distribution, preventing clean Windows hosts without WSL from failing `uac-batch` / `deploy` / CI tests (`execute_uac_plan_inner_handles_missing_initial_policy_and_syncs_pairs`).",
+  "commits": [
+    {
+      "shortHash": "f0de8f9",
+      "kind": "fix",
+      "scope": "ops",
+      "description": "skip WSL resolution in compact_plan_vhdx when vhdx_paths is empty",
+      "details": [
+        "Guard compact_plan_vhdx in uac_worker/sys_ops.rs to return early on empty vhdx_paths before calling resolve_wsl_distro",
+        "Add unit regression test compact_plan_vhdx_skips_wsl_resolution_when_vhdx_paths_empty and update CHANGELOG/README links for v2.4.2"
+      ],
+      "breaking": false,
+      "section": "### Fixed"
+    }
+  ],
+  "changes": {
+    "sinceTag": "v2.4.1",
+    "toRef": "HEAD",
+    "commitCount": 1,
+    "filesChanged": 6,
+    "insertions": 52,
+    "deletions": 6,
+    "areas": [
+      {
+        "area": "maint-ops",
+        "files": 2,
+        "insertions": 38,
+        "deletions": 0,
+        "samplePaths": [
+          "crates/maint-ops/src/uac_worker/sys_ops.rs",
+          "crates/maint-ops/src/uac_worker/tests.rs"
+        ],
+        "allPaths": [
+          "crates/maint-ops/src/uac_worker/sys_ops.rs",
+          "crates/maint-ops/src/uac_worker/tests.rs"
+        ]
+      },
+      {
+        "area": "docs",
+        "files": 4,
+        "insertions": 14,
+        "deletions": 6,
+        "samplePaths": [
+          "CHANGELOG.md",
+          "CHANGELOG.zh-CN.md",
+          "README.md",
+          "README.zh-CN.md"
+        ],
+        "allPaths": [
+          "CHANGELOG.md",
+          "CHANGELOG.zh-CN.md",
+          "README.md",
+          "README.zh-CN.md"
+        ]
+      }
+    ]
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 9525248,
+      "sha256": "4e433e14803a55fae9a178520d0876a4d3ad707134f3f5a2753c131034d17441",
+      "prevBytes": 9525760,
+      "prevSource": "v2.4.1",
+      "deltaBytes": -512,
+      "deltaPct": -0.01
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 2429440,
+      "sha256": "46b0982e844432670b437f99cc6d8dcd57ecc75fec92d3358097091ef5294642",
+      "prevBytes": 2429440,
+      "prevSource": "v2.4.1",
+      "deltaBytes": 0,
+      "deltaPct": 0.0
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 5057024,
+      "sha256": "9ff36cd03d86aba4f0435e10f7546faecbc65db354abe17f7c7f71fd4883a299",
+      "prevBytes": 5056512,
+      "prevSource": "v2.4.1",
+      "deltaBytes": 512,
+      "deltaPct": 0.01
+    }
+  ],
+  "benchmarks": {
+    "executed": true,
+    "ok": true,
+    "failCount": 0,
+    "warnCount": 3,
+    "note": "mode=Verify, totalMetrics=42",
+    "highlights": [
+      {
+        "layer": "Binary",
+        "metric": "maint.exe",
+        "unit": "B",
+        "baseline": 10250752.0,
+        "current": 9525248.0,
+        "maxSla": 10440000.0,
+        "deltaPct": -7.1,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-sys.exe",
+        "unit": "B",
+        "baseline": 2294784.0,
+        "current": 2429440.0,
+        "maxSla": 3480000.0,
+        "deltaPct": 5.9,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-user.exe",
+        "unit": "B",
+        "baseline": 4737024.0,
+        "current": 5057024.0,
+        "maxSla": 5950000.0,
+        "deltaPct": 6.8,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "kernel_walk_dir_visit_sink",
+        "unit": "us",
+        "baseline": 576.15,
+        "current": 1150.6,
+        "maxSla": 3000.0,
+        "deltaPct": 99.7,
+        "status": "WARN"
+      },
+      {
+        "layer": "Micro",
+        "metric": "scan_zone_select_interleaved",
+        "unit": "us",
+        "baseline": 2.1,
+        "current": 4.64,
+        "maxSla": 15.0,
+        "deltaPct": 121.0,
+        "status": "WARN"
+      },
+      {
+        "layer": "Micro",
+        "metric": "simd_utf16_ascii_lower_1k",
+        "unit": "us",
+        "baseline": 80.4,
+        "current": 69.6,
+        "maxSla": 400.0,
+        "deltaPct": -13.4,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "simd_utf16_stack_lower_1k",
+        "unit": "us",
+        "baseline": 3.0,
+        "current": 2.7,
+        "maxSla": 25.0,
+        "deltaPct": -10.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "snapshot_processes_soa",
+        "unit": "us",
+        "baseline": 1940.15,
+        "current": 5175.55,
+        "maxSla": 25000.0,
+        "deltaPct": 166.8,
+        "status": "WARN"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_capabilities_jsonl",
+        "unit": "ms",
+        "baseline": 82.26,
+        "current": 77.42,
+        "maxSla": 240.0,
+        "deltaPct": -5.9,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_help",
+        "unit": "ms",
+        "baseline": 26.59,
+        "current": 21.76,
+        "maxSla": 150.0,
+        "deltaPct": -18.2,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_schema_audit",
+        "unit": "ms",
+        "baseline": 25.31,
+        "current": 20.35,
+        "maxSla": 150.0,
+        "deltaPct": -19.6,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_audit_quick",
+        "unit": "ms",
+        "baseline": 855.31,
+        "current": 795.37,
+        "maxSla": 2000.0,
+        "deltaPct": -7.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_init_discover",
+        "unit": "ms",
+        "baseline": 95.12,
+        "current": 109.76,
+        "maxSla": 900.0,
+        "deltaPct": 15.4,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_plan_clean",
+        "unit": "ms",
+        "baseline": 270.94,
+        "current": 233.8,
+        "maxSla": 1200.0,
+        "deltaPct": -13.7,
+        "status": "PASS"
+      }
+    ]
+  },
+  "gates": [
+    {
+      "name": "cargo fmt",
+      "command": "cargo fmt --all -- --check",
+      "status": "PASS",
+      "summary": "formatting check passed with zero diffs",
+      "durationMs": 1950
+    },
+    {
+      "name": "cargo clippy (default)",
+      "command": "cargo clippy --workspace --all-targets -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings in production profile",
+      "durationMs": 25811
+    },
+    {
+      "name": "cargo clippy (testing)",
+      "command": "cargo clippy --workspace --all-targets --features maint-core/testing -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings with testing feature enabled",
+      "durationMs": 232
+    },
+    {
+      "name": "cargo test",
+      "command": "cargo test --workspace --features maint-core/testing",
+      "status": "PASS",
+      "summary": "397 passed, 0 failed, 0 ignored across 14 active suites (24 total test targets)",
+      "durationMs": 97428
+    },
+    {
+      "name": "compat gate",
+      "command": "maint-dev compat gate --format json",
+      "status": "PASS",
+      "summary": "353 files scanned, 0 violations"
+    },
+    {
+      "name": "release binary build",
+      "command": "cargo build --release --locked (-p maint-cli, -p maintd-user, -p maintd-sys)",
+      "status": "PASS",
+      "summary": "built stripped PE32+ release binaries with isolated feature graphs (`--locked`)",
+      "durationMs": 265571
+    },
+    {
+      "name": "PE32+ zero-debug & zero-test",
+      "command": "verify_stripped_pe32_plus + probe_binary_version + verify_clean_prod_binary_surface",
+      "status": "PASS",
+      "summary": "all 3 binaries clean PE32+ with version `2.4.2`, proper UAC manifests, and zero test/dev-ops surface"
+    },
+    {
+      "name": "maint bench (sandbox-only)",
+      "command": "maint bench --sandbox-only",
+      "status": "PASS",
+      "summary": "42 metrics checked (failCount=0, warnCount=3)",
+      "durationMs": 66737
+    }
+  ]
+}

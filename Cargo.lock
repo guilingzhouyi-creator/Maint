@@ -405,7 +405,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "maint-analytics"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "blake3",
  "chrono",
@@ -423,7 +423,7 @@ dependencies = [
 
 [[package]]
 name = "maint-cli"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -440,7 +440,7 @@ dependencies = [
 
 [[package]]
 name = "maint-core"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "aho-corasick",
  "chrono",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "maint-dev"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "maint-ops"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "anyhow",
  "chrono",
@@ -491,7 +491,7 @@ dependencies = [
 
 [[package]]
 name = "maint-sessions"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "chrono",
  "fastcdc",
@@ -508,7 +508,7 @@ dependencies = [
 
 [[package]]
 name = "maint-win32"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "chrono",
  "crossbeam-deque",
@@ -524,7 +524,7 @@ dependencies = [
 
 [[package]]
 name = "maintd-sys"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "maint-core",
  "maint-win32",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "maintd-user"
-version = "2.4.1"
+version = "2.4.2"
 dependencies = [
  "chrono",
  "maint-analytics",
