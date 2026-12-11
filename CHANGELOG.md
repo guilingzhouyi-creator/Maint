@@ -7,8 +7,16 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-11
+
 ### Breaking Changes
 - **Neutral CLI Gateway Flag (`maint-cli`)**: Replaced `--skip-magpie` directly with `--skip-gateway` (`Cmd::Distill`) and removed `"magpie"` / `"magpie.com"` hardcoded fallbacks in `maint token-ledger` so gateway pulls resolve strictly from active `session_governance.gateway_interop` (`GatewayInteropProfileCfg`) or `--csv`.
+
+### Added
+- **workspace**: generalize defaults, locale-independent Win32 probes & HOST_PERSONAL_LEAK gate (`879fcc6`)
+  - Fix dev_drive_root fallback, opt-in lfsvc TZ lookup, main_dir plumbing, nvme_temp_defer_c clamp, and resolve_wsl_distro relocation
+  - Strip personal/vendor literals and duplicate catalogs across core/sessions/analytics/ops/cli/daemons; add native DriverDatabase, SetupAPI disk, ICU TZ, GeoID, and Lxss VHDX probes
+  - Hard-switch --skip-magpie to --skip-gateway, enforce HOST_PERSONAL_LEAK in compat gate, and update [Unreleased] changelogs
 
 ### Fixed
 - **Strict Capabilities & Opt-In Policy Wiring (`maint-core`, `maint-win32`, `maint-analytics`, `maint-ops`)**:

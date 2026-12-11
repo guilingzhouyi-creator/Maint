@@ -6,8 +6,16 @@
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-11
+
 ### 破坏性变更（Breaking Changes）
 - **通用 CLI 网关开关切换（`maint-cli`）**：将 `--skip-magpie` 直接切换为 `--skip-gateway`（`Cmd::Distill`），并在 `maint token-ledger` 中移除 `"magpie"` / `"magpie.com"` 硬编码回退，严格从 `session_governance.gateway_interop` 激活项（`GatewayInteropProfileCfg`）或 `--csv` 解析执行入口与参数。
+
+### 新增能力（Added）
+- **workspace**: generalize defaults, locale-independent Win32 probes & HOST_PERSONAL_LEAK gate (`879fcc6`)
+  - Fix dev_drive_root fallback, opt-in lfsvc TZ lookup, main_dir plumbing, nvme_temp_defer_c clamp, and resolve_wsl_distro relocation
+  - Strip personal/vendor literals and duplicate catalogs across core/sessions/analytics/ops/cli/daemons; add native DriverDatabase, SetupAPI disk, ICU TZ, GeoID, and Lxss VHDX probes
+  - Hard-switch --skip-magpie to --skip-gateway, enforce HOST_PERSONAL_LEAK in compat gate, and update [Unreleased] changelogs
 
 ### 问题修复（Fixed）
 - **能力探测边界与配置生效链路修复（`maint-core`、`maint-win32`、`maint-analytics`、`maint-ops`）**：
