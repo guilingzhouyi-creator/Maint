@@ -2,9 +2,9 @@
 
 > [English](benchmarking.md) · [简体中文](benchmarking.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 >
-> 最后验证：2026-12-10（`v1.2.0`）
+> 最后验证：2026-12-12（`v2.4.0`）
 >
-> **`Maint`**（仓库历史标识 `pc-maintenance-rs`）通过锚定于 [`benches/baseline.json`](../benches/baseline.json) 的 **49 项指标三层五级梯度基准体系**守护性能与体积不退化。全部基准校验由开发端 **`maint-dev.exe`**（`--features dev-ops`）驱动，直接检验剥离态生产 `maint.exe`。
+> **`Maint`**（仓库历史标识 `pc-maintenance-rs`）通过锚定于 [`benches/baseline.json`](../benches/baseline.json) 的 **49 项指标三层五级梯度基准体系**守护性能与体积不退化。全部基准校验由独立开发端 **`maint-dev.exe`**（`crates/maint-dev`）驱动，直接检验剥离态生产 `maint.exe`。
 
 ---
 
@@ -28,18 +28,18 @@
 
 ---
 
-## 2. 当前 `v1.2.0` 梯度基线总览（`benches/baseline.json`）
+## 2. 当前 `v2.4.0` 梯度基线总览（`benches/baseline.json`）
 
-记录于 `2026-12-10T05:30:00Z`（剥离态 PE32+、`LTO = fat`、`opt-level = "z"`，schema `2`）：
+记录于 `2026-12-11T03:44:42Z`（剥离态 PE32+、`LTO = fat`、`opt-level = "z"`，schema `2`）：
 
-| 类别 | 代表指标名称 | `v1.2.0` 基线中位数 | 梯度 `WarnSLA` | 硬性 `MaxSLA` |
+| 类别 | 代表指标名称 | 基线中位数 | 梯度 `WarnSLA` | 硬性 `MaxSLA` |
 | :--- | :--- | ---: | ---: | ---: |
-| **产物体积** | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | `10.32` / `5.39` / `3.17` MB | `10.45` / `5.75` / `3.35` MB | `10.5` / `6.0` / `3.5` MB |
+| **产物体积** | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | `10.25` / `4.74` / `2.29` MB | `10.37` / `5.31` / `2.57` MB | `10.44` / `5.95` / `3.48` MB |
 | **Layer 1** | `query_power_and_idle_status` / `scan_zone_select_interleaved` | `0.62` / `2.10` us | `3.0` / `4.5` us | `25` / `15` us |
-| **Layer 1** | `redact_text_mixed_4_lines` / `usn_dirty_zone_mask_ac_100` | `5.03` / `10.04` us | `8.5` / `16.0` us | `30` / `60` us |
+| **Layer 1** | `redact_text_mixed_4_lines` / `usn_dirty_zone_mask_ac_100` | `2.32` / `10.04` us | `3.13` / `16.0` us | `30` / `60` us |
 | **Layer 1** | `prefix_trie_1k_probes` / `mded05_edge_cache_lookup` | `204.45` / `440.26` us | `300.0` / `650.0` us | `1,000` / `2,000` us |
-| **Layer 1** | `snapshot_processes_soa` / `memcache_3072_report_build` | `5.12` / `3.25` ms | `10.0` / `5.0` ms | `25` / `15` ms |
-| **Layer 1** | `rolling_store_3072_append_capped` / `dedup_120_files_blake3` | `8.41` / `10.88` ms | `12.5` / `18.0` ms | `25` / `45` ms |
+| **Layer 1** | `snapshot_processes_soa` / `memcache_3072_report_build` | `1.94` / `3.25` ms | `2.62` / `5.0` ms | `25` / `15` ms |
+| **Layer 1** | `rolling_store_3072_append_capped` / `dedup_120_files_blake3` | `6.81` / `8.97` ms | `9.19` / `12.11` ms | `25` / `45` ms |
 | **CLI / MCP** | `cli_help` / `cli_schema_audit` / `mcp_serve_init_list` | `26.59` / `25.31` / `28.67` ms | `45.0` / `45.0` / `50.0` ms | `150` / `150` / `200` ms |
 | **沙箱 CLI** | `sandbox_memcache_3072_report` / `sandbox_plan_clean` / `sandbox_audit_quick` | `31.52` / `270.94` / `855.31` ms | `60.0` / `420.0` / `1,200` ms | `250` / `1,200` / `2,000` ms |
 | **LiveHost** | `live_audit_context` / `security` / `governor_dry` | `65.53` / `194.56` / `801.96` ms | `120.0` / `320.0` / `1,200` ms | `400` / `800` / `2,200` ms |
@@ -60,7 +60,10 @@
 
 # 4. 自动棘轮收紧（当性能提升 >=10% 时自动下调基线与预警线，永不放宽硬性天花板）
 .\target\release-dev\maint-dev.exe --home <MAINT_HOME> bench --ratchet --include-live-host-readonly --exe-path .\target\release\maint.exe --iterations 5
+
+# 5. 查询跨版本累计量化台账、棘轮收紧候选与 sccache 缓存趋势
+.\target\release-dev\maint-dev.exe stats --format md
 ```
 
 > [!NOTE]
-> `maint-dev bench --check-baseline --base origin/main` 已接入 `ci.yml`、`bench.yml`、`release.yml` 与 `maint-dev git preflight`，任何删除指标或调高硬性 SLA 上限的改动都会被门禁直接阻断。
+> `maint-dev bench --check-baseline --base origin/main` 已接入 `ci.yml`、`bench.yml`、`release.yml`、`maint-dev review` 与 `maint-dev git preflight`，任何删除指标或调高硬性 SLA 上限的改动都会被门禁直接阻断。

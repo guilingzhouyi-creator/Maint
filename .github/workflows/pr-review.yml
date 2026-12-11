@@ -120,10 +120,11 @@ jobs:
         with:
           key: pr-review-compat
 
-      - name: Run Maint compat & isolation gate with SARIF annotations
+      - name: Run Maint compat, AST & diff review gate with SARIF annotations
         shell: pwsh
         env:
           REVIEWDOG_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           $ErrorActionPreference = 'Stop'
           cargo build --locked -p maint-dev --bin maint-dev
@@ -132,14 +133,27 @@ jobs:
           $ErrorActionPreference = 'Continue'
           .\target\debug\maint-dev.exe compat gate --sarif compat-results.sarif --markdown-out compat-summary.md --format json | Out-Null
           $gateRc = $LASTEXITCODE
+          $revRc = 0
+          if (-not [string]::IsNullOrWhiteSpace($env:BASE_REF)) {
+            git fetch origin $env:BASE_REF --depth=1 | Out-Null
+            .\target\debug\maint-dev.exe review --base "origin/$($env:BASE_REF)" --sarif review-results.sarif --md review-summary.md --format json | Out-Null
+            $revRc = $LASTEXITCODE
+          }
           $ErrorActionPreference = $prev
           if ((Test-Path env:GITHUB_STEP_SUMMARY) -and (Test-Path -LiteralPath compat-summary.md)) {
             Get-Content -LiteralPath compat-summary.md -Raw | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           }
+          if ((Test-Path env:GITHUB_STEP_SUMMARY) -and (Test-Path -LiteralPath review-summary.md)) {
+            Get-Content -LiteralPath review-summary.md -Raw | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
           if (Test-Path -LiteralPath compat-results.sarif) {
             cmd /c "reviewdog -f=sarif -name=maint-compat -reporter=github-pr-review -filter-mode=added -fail-level=error < compat-results.sarif"
           }
-          exit $gateRc
+          if (Test-Path -LiteralPath review-results.sarif) {
+            cmd /c "reviewdog -f=sarif -name=maint-review -reporter=github-pr-review -filter-mode=added -fail-level=error < review-results.sarif"
+          }
+          if ($gateRc -ne 0) { exit $gateRc }
+          exit $revRc
 
   pr-governance-summary:
     name: Contracts, Bilingual Parity & Risk Labels
@@ -296,7 +310,7 @@ jobs:
               '',
               ...(warnings.length ? ['#### Action Needed', ...warnings.map(w => `- :warning: ${w}`), ''] : ['#### Contract Checks', '- :white_check_mark: No bilingual doc or policy drift warnings detected.', '']),
               ...(notes.length ? ['#### Reviewer Notes', ...notes.map(n => `- :information_source: ${n}`), ''] : []),
-              '> Local pre-push verification: `just preflight` or `maint-dev git preflight --full` (`fmt`, 5-matrix `clippy`, `doc`, `nextest`, `cargo-deny`, `compat gate`, `changelog lint`, and `docs-verify`).'
+              '> Local pre-push verification: `just preflight` or `maint-dev git preflight --full` (`fmt`, 6-matrix `clippy`, `doc`, `nextest`, `cargo-deny`, `compat gate`, `changelog lint`, and `docs-verify`).'
             ].join('\n');
 
             try {

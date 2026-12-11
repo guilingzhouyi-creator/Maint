@@ -2,9 +2,9 @@
 
 > [English](compat-policy.md) · [简体中文](compat-policy.zh-CN.md) · [文档中心](README.zh-CN.md) · [参与贡献](../CONTRIBUTING.zh-CN.md)
 >
-> 最后验证：2026-12-09（`v1.2.0`）
+> 最后验证：2026-12-12（`v2.4.0`）
 >
-> 历史别名、双读兼容壳、无理由 lint 抑制、热路径重复编译正则与 Crate 依赖越界会持续制造架构熵增。**`Maint`** 通过 `crates/maint-core/src/compat/mod.rs`（`scanners.rs`）、`maint-dev compat`、`cargo test`、`.githooks` 与 CI 强制实施只降不升的 **`v1.2.0-strict-governance`** 门禁。
+> 历史别名、双读兼容壳、无理由 lint 抑制、热路径重复编译正则与 Crate 依赖越界会持续制造架构熵增。**`Maint`** 通过 `crates/maint-dev/src/compat/mod.rs`（`scanners.rs`）、`.ast-grep/rules/`、`maint-dev compat`、`maint-dev review`、`cargo test`、`.githooks` 与 CI 强制实施只降不升的 **`v1.2.0-strict-governance`** 门禁。
 
 ---
 
@@ -40,7 +40,7 @@
 ## 3. 四步强制迁删流程
 
 1. **剥离内部兼容壳**：内部契约不再保留 JSON/SQLite 双读退化，直接更新规范结构体与 `.local.json` 覆盖层。
-2. **统一切换规范命名**：对齐 CLI 标志、根目录 `.mcp.json*` 服务名（`"maint"`）、规则 ID（`session.*` / `gateway.*`）与分包构建档案。
+2. **统一切换规范命名**：对齐 CLI 标志、根目录 `.mcp.json*` 服务名（`"maint"`）、规则 ID（`session.*` / `gateway.*`）与分包构建档案至现行 `v2.x` 契约。
 3. **跨层等价校验**：运行 `ssot_drift`、`cargo test --workspace`、`maint-dev bench --sandbox-only` 与 `maint docs-verify`。
 4. **物理清理与锁死**：删除过时路径，并确认 `maint-dev compat gate --format json` 返回 `ok: true` 且违例数为 `0`。
 
@@ -57,4 +57,7 @@
 
 # 仅针对相对 origin/main 的增量修改执行兼容与架构隔离审查
 .\target\release-dev\maint-dev.exe compat diff --base origin/main --format md
+
+# 运行自动化 Diff 风险分级、AST 规则与基线审查（支持输出 SARIF 2.1.0）
+.\target\release-dev\maint-dev.exe review --base origin/main --sarif target/review.sarif --format md
 ```

@@ -6,6 +6,22 @@
 
 ## [Unreleased]
 
+### 新增能力（Added）
+- **自动化 Diff 审查与累计量化台账（`maint-dev`、`.githooks/`、`.github/workflows/pr-review.yml`、`justfile`）**：
+  - 新增 `maint-dev review`（`review.rs`），支持变更风险分级、逐行 `unsafe`/`#[allow]`/`.unwrap()` 扫描、`ast-grep` 结构化检查、`compat diff`、可选变异/覆盖率联动、SARIF 2.1.0 + Markdown 报告输出及台账落盘。
+  - 新增 `maint-dev stats`（`audit_ledger.rs`），汇总 `docs/releases/` 全量归档清单、`<out_dir>/dev/audit-ledger.jsonl`（`RollingStore`）历史记录、实时 `sccache` 统计、退化告警与基线自动收紧候选指标。
+  - 新增 `maint-dev git preflight --verify-stamp` 与 `.git/maint-preflight-stamp.json`，使 `.githooks/pre-push` 可复用近期完整预检戳记；并在 `.githooks/pre-commit` 增加暂存区 `unsafe` / `// SAFETY:` 同步核验。
+
+### 性能优化（Performance）
+- **编译速度与预检流程提速（`Cargo.toml`、`justfile`、`.github/workflows/ci.yml`、`crates/maint-dev/src/git.rs`）**：
+  - 将 `[profile.dev.package.*]` `opt-level = 2` 扩展至哈希、JSON 与并发热点依赖（`sha2`、`digest`、`fastcdc`、`serde`、`serde_json`、`rayon`、`crossbeam-*`、`hashbrown`、`chrono`、`itoa`、`zmij`）。
+  - 将 `just clippy` 与 CI 精简为无冗余 `6` 矩阵校验，合并重复的 workspace `nextest` 套件；在 `maint-dev git preflight` 中统一注入 `CARGO_INCREMENTAL=0` 以最大化 `sccache` 命中率，并通过 `std::thread::scope` 并发执行 11 项非 Cargo 静态门禁。
+  - 新增 `just test-fast`、`just review`、`just stats` 与 `just timings` 任务入口。
+
+### 文档完善（Documentation）
+- **中英双语文档中心全面对齐同步（`AGENTS.md`、`README*.md`、`CONTRIBUTING*.md`、`docs/*.md`）**：
+  - 全面刷新 9-Crate 依赖拓扑（含 `maint-ops` 与独立 `maint-dev`）、CLI/MCP 六聚类总表、49 项 `benches/baseline.json` 基线指标、Win32 `DriverDatabase` / `MFT_ENUM_SLAB` 原语说明、`v1.2.0-strict-governance` 兼容门禁与 `v0.1.0 -> v2.4.0` 架构演进编年史。
+
 ## [2.3.0] - 2026-12-11
 
 ### 新增能力（Added）

@@ -7,6 +7,22 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Automated Diff Review & Cumulative Audit Ledger (`maint-dev`, `.githooks/`, `.github/workflows/pr-review.yml`, `justfile`)**:
+  - Added `maint-dev review` (`review.rs`) for automated PR/diff risk classification, line-level `unsafe` / `#[allow]` / `.unwrap()` inspection, `ast-grep` structural checks, `compat diff`, optional mutation/coverage verification, SARIF 2.1.0 + Markdown reporting, and audit ledger appending.
+  - Added `maint-dev stats` (`audit_ledger.rs`) aggregating all archived release dossiers under `docs/releases/` alongside `<out_dir>/dev/audit-ledger.jsonl` (`RollingStore`), live `sccache` statistics, alerts, and cumulative benchmark ratchet candidates.
+  - Added `maint-dev git preflight --verify-stamp` backed by `.git/maint-preflight-stamp.json` so `.githooks/pre-push` honors recent preflight runs, plus staged `unsafe` / `// SAFETY:` verification in `.githooks/pre-commit`.
+
+### Performance
+- **Compile & Preflight Acceleration (`Cargo.toml`, `justfile`, `.github/workflows/ci.yml`, `crates/maint-dev/src/git.rs`)**:
+  - Extended `[profile.dev.package.*]` `opt-level = 2` to compute, JSON, and parallel dependencies (`sha2`, `digest`, `fastcdc`, `serde`, `serde_json`, `rayon`, `crossbeam-*`, `hashbrown`, `chrono`, `itoa`, `zmij`).
+  - Consolidated `just clippy` and CI to a zero-duplicate `6-matrix` run, unified workspace `nextest` suites (removing duplicate `maint-ops` / `maint-dev` / `dedup` re-runs), injected `CARGO_INCREMENTAL=0` for `sccache`, and parallelized 11 non-Cargo static checks in `maint-dev git preflight` using `std::thread::scope`.
+  - Added `just test-fast`, `just review`, `just stats`, and `just timings` recipes.
+
+### Documentation
+- **Bilingual Documentation Hub Synchronization (`AGENTS.md`, `README*.md`, `CONTRIBUTING*.md`, `docs/*.md`)**:
+  - Updated all architecture guides, crate topology diagrams (9-crate DAG with `maint-ops` and `maint-dev`), CLI/MCP protocol matrices, 49-metric `benches/baseline.json` tables, Win32 `DriverDatabase` / `MFT_ENUM_SLAB` internals, `v1.2.0-strict-governance` compat policy references, and evolution chronicles (`v0.1.0 -> v2.4.0`) across EN and `zh-CN` pairs.
+
 ## [2.3.0] - 2026-12-11
 
 ### Added

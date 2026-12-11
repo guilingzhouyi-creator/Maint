@@ -1,0 +1,740 @@
+//! Diff-Aware Automated Code & PR Review Engine (`maint-dev review`).
+
+use crate::audit_ledger::{
+    git_head_and_branch, record_ledger_entry_best_effort, AuditLedgerEntryV1,
+};
+use crate::bench_baseline::check_baseline_contract;
+use crate::compat::evaluate_compat_workspace_for_paths;
+use crate::release_report::classify_repo_area;
+use crate::version_bump::read_workspace_version;
+use maint_core::config::RepoPaths;
+use maint_core::error::MaintError;
+use maint_core::sync::write_atomic_utf8;
+use maint_core::TempSandboxDir;
+use maint_win32::hidden_command;
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashSet};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Debug, Clone)]
+pub struct ReviewOpts {
+    pub repo_root: PathBuf,
+    pub out_dir: PathBuf,
+    pub base_ref: String,
+    pub staged: bool,
+    pub with_mutants: bool,
+    pub with_coverage: bool,
+    pub sarif_out: Option<PathBuf>,
+    pub md_out: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewFinding {
+    pub rule_id: String,
+    pub level: String,
+    pub file: String,
+    pub line: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReviewReport {
+    pub ok: bool,
+    pub generated_utc: String,
+    pub repo_root: String,
+    pub base_ref: String,
+    pub staged: bool,
+    pub duration_ms: u64,
+    pub files_changed: usize,
+    pub insertions: usize,
+    pub deletions: usize,
+    pub churn_lines: usize,
+    pub size_label: String,
+    pub touched_crates: Vec<String>,
+    pub added_unsafe: usize,
+    pub added_allows: usize,
+    pub security_boundary_hit: bool,
+    pub ssot_touched: bool,
+    pub compat_violations: usize,
+    pub baseline_violations: usize,
+    pub ast_ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mutants_ok: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub coverage_lines_pct: Option<f64>,
+    pub bilingual_warnings: Vec<String>,
+    pub notes: Vec<String>,
+    pub findings: Vec<ReviewFinding>,
+}
+
+fn is_safe_git_ref(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b'^')
+        })
+}
+
+fn resolve_effective_base_ref(repo_root: &Path, requested: &str) -> anyhow::Result<String> {
+    if !is_safe_git_ref(requested) {
+        return Err(MaintError::InvalidConfig(format!("unsafe git base ref `{requested}`")).into());
+    }
+    for cand in [requested, "HEAD~1", "HEAD"] {
+        if hidden_command("git.exe")
+            .current_dir(repo_root)
+            .args(["rev-parse", "--verify", "--quiet", cand])
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return Ok(cand.to_owned());
+        }
+    }
+    Ok("HEAD".to_owned())
+}
+
+fn size_bucket_label(churn: usize) -> &'static str {
+    if churn <= 20 {
+        "size/XS"
+    } else if churn <= 100 {
+        "size/S"
+    } else if churn <= 350 {
+        "size/M"
+    } else if churn <= 1000 {
+        "size/L"
+    } else {
+        "size/XL"
+    }
+}
+
+fn is_test_like_path(rel: &str) -> bool {
+    let low = rel.to_ascii_lowercase();
+    low.ends_with("/tests.rs")
+        || low.contains("/tests/")
+        || low.contains("/benches/")
+        || low.starts_with("fuzz/")
+}
+
+fn contains_word_unsafe(line: &str) -> bool {
+    for (idx, _) in line.match_indices("unsafe") {
+        let before_ok = idx == 0
+            || !line.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                && line.as_bytes()[idx - 1] != b'_';
+        let after = idx + "unsafe".len();
+        let after_ok = after == line.len()
+            || (!line.as_bytes()[after].is_ascii_alphanumeric() && line.as_bytes()[after] != b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inspect unified diff hunks (`git diff -U3`) for newly added `unsafe`, `#[allow]`, or panic calls.
+pub fn scan_unified_diff_text(diff_text: &str) -> (usize, usize, Vec<ReviewFinding>) {
+    let mut findings = Vec::new();
+    let mut added_unsafe = 0usize;
+    let mut added_allows = 0usize;
+    let mut cur_file = String::new();
+    let mut new_line = 0usize;
+    let mut in_test_mod = false;
+    let mut prev_context: Vec<String> = Vec::with_capacity(4);
+
+    for raw_line in diff_text.lines() {
+        if let Some(rest) = raw_line.strip_prefix("+++ b/") {
+            cur_file = rest.trim().replace('\\', "/");
+            in_test_mod = is_test_like_path(&cur_file);
+            prev_context.clear();
+            continue;
+        }
+        if raw_line.starts_with("+++ /dev/null") {
+            cur_file.clear();
+            prev_context.clear();
+            continue;
+        }
+        if let Some(hunk) = raw_line.strip_prefix("@@ ") {
+            if let Some(plus_part) = hunk.split(" +").nth(1) {
+                let num_str = plus_part.split([',', ' ']).next().unwrap_or("1");
+                new_line = num_str.parse::<usize>().unwrap_or(1);
+            }
+            prev_context.clear();
+            continue;
+        }
+        if cur_file.is_empty() || !cur_file.ends_with(".rs") {
+            continue;
+        }
+        if raw_line.starts_with('-') && !raw_line.starts_with("---") {
+            continue;
+        }
+
+        let is_added = raw_line.starts_with('+') && !raw_line.starts_with("+++");
+        let content = raw_line
+            .strip_prefix('+')
+            .or_else(|| raw_line.strip_prefix(' '))
+            .unwrap_or(raw_line);
+        let trimmed = content.trim();
+
+        if trimmed.starts_with("#[cfg(test)]") {
+            in_test_mod = true;
+        }
+
+        if is_added && !trimmed.starts_with("//") {
+            if contains_word_unsafe(trimmed) {
+                added_unsafe = added_unsafe.saturating_add(1);
+                let has_safety = trimmed.contains("SAFETY:")
+                    || prev_context.iter().any(|l| l.contains("SAFETY:"));
+                if !has_safety && !trimmed.starts_with("unsafe trait") {
+                    findings.push(ReviewFinding {
+                        rule_id: "REV001_UNSAFE_SAFETY".to_owned(),
+                        level: "error".to_owned(),
+                        file: cur_file.clone(),
+                        line: new_line,
+                        message: "Added `unsafe` without adjacent `// SAFETY:` justification."
+                            .to_owned(),
+                    });
+                }
+            }
+            if trimmed.starts_with("#[allow(") || trimmed.starts_with("#![allow(") {
+                added_allows = added_allows.saturating_add(1);
+                let has_reason = prev_context.iter().any(|l| l.contains("ALLOW_REASON:"));
+                if !has_reason && !in_test_mod {
+                    findings.push(ReviewFinding {
+                        rule_id: "REV002_ALLOW_REASON".to_owned(),
+                        level: "warning".to_owned(),
+                        file: cur_file.clone(),
+                        line: new_line,
+                        message: "Added `#[allow(...)]` outside tests without `// ALLOW_REASON:`."
+                            .to_owned(),
+                    });
+                }
+            }
+            if !in_test_mod
+                && (trimmed.contains(".unwrap()")
+                    || trimmed.contains(".expect(")
+                    || trimmed.contains("panic!("))
+            {
+                findings.push(ReviewFinding {
+                    rule_id: "REV003_PANIC_API".to_owned(),
+                    level: "warning".to_owned(),
+                    file: cur_file.clone(),
+                    line: new_line,
+                    message: "Added `.unwrap()` / `.expect()` / `panic!()` in non-test code."
+                        .to_owned(),
+                });
+            }
+        }
+
+        if prev_context.len() >= 3 {
+            prev_context.remove(0);
+        }
+        prev_context.push(content.to_owned());
+        new_line = new_line.saturating_add(1);
+    }
+
+    (added_unsafe, added_allows, findings)
+}
+
+fn check_bilingual_doc_pairs(files: &[String]) -> Vec<String> {
+    let set: HashSet<&str> = files.iter().map(String::as_str).collect();
+    let mut warnings = Vec::new();
+    let doc_roots = [
+        "README.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "CODE_OF_CONDUCT.md",
+        "SUPPORT.md",
+        "CHANGELOG.md",
+    ];
+    for f in files {
+        let is_root_doc = doc_roots
+            .iter()
+            .any(|r| f == r || f.replace(".zh-CN.md", ".md") == *r);
+        let is_docs_md =
+            f.starts_with("docs/") && !f.starts_with("docs/releases/") && f.ends_with(".md");
+        if !(is_root_doc || is_docs_md) {
+            continue;
+        }
+        if let Some(stem) = f.strip_suffix(".zh-CN.md") {
+            let en = format!("{stem}.md");
+            if !set.contains(en.as_str()) {
+                warnings.push(format!("Updated `{f}` without matching `{en}`."));
+            }
+        } else if let Some(stem) = f.strip_suffix(".md") {
+            let zh = format!("{stem}.zh-CN.md");
+            if !set.contains(zh.as_str()) {
+                warnings.push(format!("Updated `{f}` without matching `{zh}`."));
+            }
+        }
+    }
+    warnings
+}
+
+fn parse_cov_summary_lines_pct(raw: &str) -> Option<f64> {
+    if let Ok(val) = serde_json::from_str::<Value>(raw) {
+        if let Some(pct) = val
+            .pointer("/data/0/totals/lines/percent")
+            .and_then(Value::as_f64)
+        {
+            return Some((pct * 100.0).round() / 100.0);
+        }
+    }
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("TOTAL") {
+            if let Some(last_pct) = trimmed
+                .split_whitespace()
+                .rev()
+                .find(|tok| tok.ends_with('%'))
+            {
+                if let Ok(v) = last_pct.trim_end_matches('%').parse::<f64>() {
+                    return Some((v * 100.0).round() / 100.0);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn run_review(opts: &ReviewOpts) -> anyhow::Result<ReviewReport> {
+    let sw = Instant::now();
+    let root = &opts.repo_root;
+    let eff_base = if opts.staged {
+        "HEAD".to_owned()
+    } else {
+        resolve_effective_base_ref(root, &opts.base_ref)?
+    };
+
+    let numstat_args: Vec<&str> = if opts.staged {
+        vec!["diff", "--cached", "--numstat"]
+    } else {
+        vec!["diff", "--numstat", &eff_base]
+    };
+    let numstat_out = hidden_command("git.exe")
+        .current_dir(root)
+        .args(&numstat_args)
+        .output()?;
+    let mut insertions = 0usize;
+    let mut deletions = 0usize;
+    let mut touched_files: Vec<String> = Vec::new();
+    let mut touched_crates_set: BTreeSet<String> = BTreeSet::new();
+
+    if numstat_out.status.success() {
+        for line in String::from_utf8_lossy(&numstat_out.stdout).lines() {
+            let mut parts = line.split('\t');
+            let ins_s = parts.next().unwrap_or("0");
+            let del_s = parts.next().unwrap_or("0");
+            let path_s = parts.next().unwrap_or("").trim().replace('\\', "/");
+            if path_s.is_empty() {
+                continue;
+            }
+            insertions = insertions.saturating_add(ins_s.parse::<usize>().unwrap_or(0));
+            deletions = deletions.saturating_add(del_s.parse::<usize>().unwrap_or(0));
+            touched_crates_set.insert(classify_repo_area(&path_s).to_owned());
+            touched_files.push(path_s);
+        }
+    }
+
+    let diff_args: Vec<&str> = if opts.staged {
+        vec!["diff", "--cached", "-U3"]
+    } else {
+        vec!["diff", "-U3", &eff_base]
+    };
+    let diff_out = hidden_command("git.exe")
+        .current_dir(root)
+        .args(&diff_args)
+        .output()?;
+    let diff_text = String::from_utf8_lossy(&diff_out.stdout);
+    let (added_unsafe, added_allows, mut findings) = scan_unified_diff_text(&diff_text);
+
+    let security_boundary_hit = touched_files.iter().any(|f| {
+        f.starts_with("crates/maint-win32/")
+            || f.contains("uac_worker")
+            || f.ends_with("rules.rs")
+            || f.ends_with("prefix_trie.rs")
+            || f.contains("/deploy/")
+    });
+    let ssot_touched = touched_files.iter().any(|f| {
+        f.ends_with("audit/rules.rs")
+            || f.contains("clean_catalog/")
+            || f.contains("crates/maint-core/src/config/")
+            || f.contains("HOST_LOCAL_POLICY_POINTERS")
+            || f == "crates/maint-ops/src/config.rs"
+    });
+    let benches_touched = touched_files.iter().any(|f| f.starts_with("benches/"));
+    let churn_lines = insertions.saturating_add(deletions);
+    let size_label = size_bucket_label(churn_lines).to_owned();
+    let bilingual_warnings = check_bilingual_doc_pairs(&touched_files);
+
+    let mut notes = Vec::new();
+    if ssot_touched {
+        notes.push(
+            "SSOT / policy pointers touched: verify `ssot_drift` and `maint-ops config::tests`."
+                .to_owned(),
+        );
+    }
+    if security_boundary_hit {
+        notes.push("Security / Win32 / UAC boundary touched: inspect unsafe invariants and privilege separation.".to_owned());
+    }
+    if benches_touched {
+        notes.push("`benches/` touched: SLA thresholds must never be relaxed.".to_owned());
+    }
+    if touched_files.iter().any(|f| f.starts_with("crates/"))
+        && (!touched_files.iter().any(|f| f == "CHANGELOG.md")
+            || !touched_files.iter().any(|f| f == "CHANGELOG.zh-CN.md"))
+    {
+        notes.push("Crate sources modified without both `CHANGELOG.md` and `CHANGELOG.zh-CN.md` `[Unreleased]` updates.".to_owned());
+    }
+
+    // AST-Grep check on changed .rs files (or full repo when .ast-grep rules changed).
+    let mut ast_ok = true;
+    let ast_rules_touched = touched_files
+        .iter()
+        .any(|f| f == "sgconfig.yml" || f.starts_with(".ast-grep/"));
+    let rs_files: Vec<&str> = touched_files
+        .iter()
+        .map(String::as_str)
+        .filter(|f| f.ends_with(".rs") && root.join(f).is_file())
+        .collect();
+    if root.join("sgconfig.yml").is_file() && (ast_rules_touched || !rs_files.is_empty()) {
+        let mut cmd = hidden_command("ast-grep");
+        cmd.current_dir(root).args(["scan", "--error"]);
+        if !ast_rules_touched {
+            cmd.args(&rs_files);
+        }
+        if let Ok(out) = cmd.output() {
+            if !out.status.success() {
+                ast_ok = false;
+                let detail = String::from_utf8_lossy(&out.stderr)
+                    .lines()
+                    .chain(String::from_utf8_lossy(&out.stdout).lines())
+                    .filter(|l| !l.trim().is_empty())
+                    .take(5)
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                findings.push(ReviewFinding {
+                    rule_id: "AST_GREP_SCAN".to_owned(),
+                    level: "error".to_owned(),
+                    file: rs_files
+                        .first()
+                        .copied()
+                        .unwrap_or("sgconfig.yml")
+                        .to_owned(),
+                    line: 1,
+                    message: if detail.is_empty() {
+                        "ast-grep scan reported structural violations.".to_owned()
+                    } else {
+                        detail
+                    },
+                });
+            }
+        }
+    }
+
+    // Incremental compat & architecture isolation diff check.
+    let ver = read_workspace_version(&RepoPaths::new(root).cargo_toml())?;
+    let path_set: BTreeSet<String> = touched_files.iter().cloned().collect();
+    let compat_rep = evaluate_compat_workspace_for_paths(root, ver, Some(&path_set))?;
+    let compat_violations = compat_rep.violations.len();
+    for v in &compat_rep.violations {
+        findings.push(ReviewFinding {
+            rule_id: v.code.to_owned(),
+            level: "error".to_owned(),
+            file: v.file.clone(),
+            line: v.line.max(1),
+            message: v.message.clone(),
+        });
+    }
+
+    // Baseline anti-relaxation check when benches/baseline.json changed.
+    let mut baseline_violations = 0usize;
+    let baseline_file = root.join("benches").join("baseline.json");
+    if benches_touched && baseline_file.is_file() {
+        let bl = check_baseline_contract(&baseline_file, Some(&eff_base))?;
+        baseline_violations = bl.violations.len();
+        for msg in bl.violations {
+            findings.push(ReviewFinding {
+                rule_id: "BASELINE_SLA_RELAXED".to_owned(),
+                level: "error".to_owned(),
+                file: "benches/baseline.json".to_owned(),
+                line: 1,
+                message: msg,
+            });
+        }
+    }
+
+    let mut mutants_ok = None;
+    if opts.with_mutants && root.join(".config").join("mutants.toml").is_file() {
+        if let Ok(td) = TempSandboxDir::create("maint_review_diff") {
+            let diff_p = td.path().join("review.diff");
+            if write_atomic_utf8(&diff_p, &diff_text).is_ok() {
+                if let Ok(out) = hidden_command("cargo")
+                    .current_dir(root)
+                    .args(["mutants", "--config", ".config/mutants.toml", "--in-diff"])
+                    .arg(&diff_p)
+                    .args(["--baseline", "skip"])
+                    .output()
+                {
+                    let passed = out.status.success();
+                    mutants_ok = Some(passed);
+                    if !passed {
+                        findings.push(ReviewFinding {
+                            rule_id: "CARGO_MUTANTS_SURVIVED".to_owned(),
+                            level: "error".to_owned(),
+                            file: ".config/mutants.toml".to_owned(),
+                            line: 1,
+                            message: "Targeted `cargo mutants --in-diff` reported missed/failing mutants.".to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut coverage_lines_pct = None;
+    if opts.with_coverage {
+        if let Ok(out) = hidden_command("cargo")
+            .current_dir(root)
+            .args([
+                "llvm-cov",
+                "nextest",
+                "--workspace",
+                "--features",
+                "maint-core/testing",
+                "--summary-only",
+                "--json",
+            ])
+            .output()
+        {
+            if out.status.success() {
+                coverage_lines_pct =
+                    parse_cov_summary_lines_pct(&String::from_utf8_lossy(&out.stdout));
+            }
+        }
+    }
+
+    let has_errors = !ast_ok
+        || compat_violations > 0
+        || baseline_violations > 0
+        || mutants_ok == Some(false)
+        || findings.iter().any(|f| f.level == "error");
+    let duration_ms = sw.elapsed().as_millis() as u64;
+
+    let rep = ReviewReport {
+        ok: !has_errors,
+        generated_utc: maint_core::now_iso_utc(),
+        repo_root: root.display().to_string(),
+        base_ref: eff_base,
+        staged: opts.staged,
+        duration_ms,
+        files_changed: touched_files.len(),
+        insertions,
+        deletions,
+        churn_lines,
+        size_label,
+        touched_crates: touched_crates_set.into_iter().collect(),
+        added_unsafe,
+        added_allows,
+        security_boundary_hit,
+        ssot_touched,
+        compat_violations,
+        baseline_violations,
+        ast_ok,
+        mutants_ok,
+        coverage_lines_pct,
+        bilingual_warnings,
+        notes,
+        findings,
+    };
+
+    if let Some(ref sp) = opts.sarif_out {
+        write_atomic_utf8(
+            sp,
+            &format!(
+                "{}\n",
+                maint_core::to_pretty_json(&render_review_sarif(&rep))?
+            ),
+        )?;
+    }
+    if let Some(ref mp) = opts.md_out {
+        write_atomic_utf8(mp, &render_review_markdown(&rep))?;
+    }
+
+    let (head, branch) = git_head_and_branch(root);
+    record_ledger_entry_best_effort(
+        &opts.out_dir,
+        &AuditLedgerEntryV1 {
+            schema: 1,
+            ts_utc: rep.generated_utc.clone(),
+            git_head: head,
+            branch,
+            kind: "review".to_owned(),
+            ok: rep.ok,
+            total_duration_ms: duration_ms,
+            compat_violations: Some(rep.compat_violations),
+            review_churn_lines: Some(rep.churn_lines),
+            review_added_unsafe: Some(rep.added_unsafe),
+            review_added_allows: Some(rep.added_allows),
+            coverage_lines_pct: rep.coverage_lines_pct,
+            note: format!("base={} files={}", rep.base_ref, rep.files_changed),
+            ..Default::default()
+        },
+    );
+
+    Ok(rep)
+}
+
+#[must_use]
+pub fn render_review_sarif(rep: &ReviewReport) -> Value {
+    let results: Vec<Value> = rep
+        .findings
+        .iter()
+        .map(|f| {
+            json!({
+                "ruleId": f.rule_id,
+                "level": if f.level == "error" { "error" } else { "warning" },
+                "message": { "text": f.message },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": f.file },
+                        "region": { "startLine": f.line.max(1) }
+                    }
+                }]
+            })
+        })
+        .collect();
+    json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "maint-dev-review",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "informationUri": env!("CARGO_PKG_REPOSITORY"),
+                }
+            },
+            "results": results
+        }]
+    })
+}
+
+#[must_use]
+pub fn render_review_markdown(rep: &ReviewReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "## `Maint` Automated Diff Review");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "- Verdict: **{}** | Scope: `{}` (`{}`) | Duration: `{} ms`",
+        if rep.ok { "PASS" } else { "FAIL" },
+        if rep.staged {
+            "staged"
+        } else {
+            rep.base_ref.as_str()
+        },
+        rep.size_label,
+        rep.duration_ms
+    );
+    let _ = writeln!(
+        out,
+        "- Churn: **{}** files (`+{}` / `-{}` = `{}` lines) | Crates: {}",
+        rep.files_changed,
+        rep.insertions,
+        rep.deletions,
+        rep.churn_lines,
+        if rep.touched_crates.is_empty() {
+            "none".to_owned()
+        } else {
+            rep.touched_crates.join(", ")
+        }
+    );
+    let _ = writeln!(
+        out,
+        "- Signals: `unsafe+`={} | `allow+`={} | `security_boundary`={} | `ssot`={} | `compat_violations`={} | `ast_ok`={}",
+        rep.added_unsafe,
+        rep.added_allows,
+        rep.security_boundary_hit,
+        rep.ssot_touched,
+        rep.compat_violations,
+        rep.ast_ok
+    );
+    if let Some(cov) = rep.coverage_lines_pct {
+        let _ = writeln!(out, "- LLVM Line Coverage: **{cov:.2}%**");
+    }
+
+    if !rep.bilingual_warnings.is_empty() {
+        let _ = writeln!(out, "\n### Bilingual Warnings");
+        for w in &rep.bilingual_warnings {
+            let _ = writeln!(out, "- {w}");
+        }
+    }
+    if !rep.notes.is_empty() {
+        let _ = writeln!(out, "\n### Governance Notes");
+        for n in &rep.notes {
+            let _ = writeln!(out, "- {n}");
+        }
+    }
+    if !rep.findings.is_empty() {
+        let _ = writeln!(out, "\n### Findings ({})", rep.findings.len());
+        let _ = writeln!(out, "| Level | Rule | Location | Message |");
+        let _ = writeln!(out, "| :--- | :--- | :--- | :--- |");
+        for f in &rep.findings {
+            let _ = writeln!(
+                out,
+                "| **{}** | `{}` | `{}:{}` | {} |",
+                f.level.to_ascii_uppercase(),
+                f.rule_id,
+                f.file,
+                f.line,
+                f.message
+            );
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_unified_diff_detects_missing_safety_and_allow_reason() {
+        let diff = "\
+diff --git a/crates/maint-win32/src/demo.rs b/crates/maint-win32/src/demo.rs\n\
+index 1111111..2222222 100644\n\
+--- a/crates/maint-win32/src/demo.rs\n\
++++ b/crates/maint-win32/src/demo.rs\n\
+@@ -10,0 +11,4 @@ fn probe() {\n\
++    unsafe { raw_call(); }\n\
++    #[allow(clippy::cast_possible_truncation)]\n\
++    let x = 1u64 as u32;\n\
++    let y = Some(1).unwrap();\n";
+        let (u, a, findings) = scan_unified_diff_text(diff);
+        assert_eq!(u, 1);
+        assert_eq!(a, 1);
+        assert!(findings.iter().any(|f| f.rule_id == "REV001_UNSAFE_SAFETY"));
+        assert!(findings.iter().any(|f| f.rule_id == "REV002_ALLOW_REASON"));
+        assert!(findings.iter().any(|f| f.rule_id == "REV003_PANIC_API"));
+    }
+
+    #[test]
+    fn scan_unified_diff_accepts_adjacent_safety_and_allow_reason() {
+        let diff = "\
++++ b/crates/maint-win32/src/demo.rs\n\
+@@ -1,0 +2,4 @@ fn probe() {\n\
++    // SAFETY: pointer validated non-null above.\n\
++    unsafe { raw_call(); }\n\
++    // ALLOW_REASON: intentional truncation for low 32-bit mask.\n\
++    #[allow(clippy::cast_possible_truncation)]\n\
++    let x = 1u64 as u32;\n";
+        let (u, a, findings) = scan_unified_diff_text(diff);
+        assert_eq!(u, 1);
+        assert_eq!(a, 1);
+        assert!(findings.is_empty());
+    }
+}

@@ -1,3 +1,7 @@
+use crate::audit_ledger::{
+    git_head_and_branch, record_ledger_entry_best_effort, render_stats_markdown, run_stats_report,
+    AuditLedgerEntryV1, StatsOpts,
+};
 use crate::bench::{format_bench_table, run_bench_gate, run_check_baseline_gate, BenchGateOpts};
 use crate::changelog::{
     run_changelog_lint, run_changelog_lint_commit, run_changelog_notes, run_changelog_preview,
@@ -5,8 +9,11 @@ use crate::changelog::{
 };
 use crate::compat::render_compat_markdown;
 use crate::compat_ops::run_compat_audit_with_opts;
-use crate::git::{run_git_install_hooks, run_git_preflight, run_git_push, GitPushOpts};
+use crate::git::{
+    run_git_install_hooks, run_git_preflight, run_git_push, verify_preflight_stamp, GitPushOpts,
+};
 use crate::release::{run_release, ReleaseOpts};
+use crate::review::{render_review_markdown, run_review, ReviewOpts};
 use maint_core::discovery::resolve_maint_home;
 use maint_core::error::MaintError;
 use maint_ops::deploy::resolve_repo_root;
@@ -74,6 +81,8 @@ fn help_text() -> &'static str {
        compat       [inventory | audit | diff | gate]\n\
        changelog    [preview | sync | lint | lint-commit | notes | report]\n\
        bench        [--record | --ratchet | --check-baseline] ...\n\
+       review       [--base <REF>] [--staged] [--with-mutants] [--with-coverage] [--sarif <FILE>] [--md <FILE>]\n\
+       stats        [--limit <N>] [--since-ver <X.Y.Z>] [--out-md <FILE>]\n\
        docs-verify  [--setup-dir <DIR>]\n\
        git          [install-hooks | preflight | push]\n\
        release      [--bump-patch | --bump-minor | --bump-major | --set-version X.Y.Z | --keep-version]\n"
@@ -157,7 +166,7 @@ fn run_inner() -> anyhow::Result<i32> {
     let exe = std::env::current_exe().ok();
     let home = resolve_maint_home(main_dir_opt.as_deref(), exe.as_deref());
     let main_dir = home.main_dir.clone();
-    let _out_dir = out_dir_opt.unwrap_or_else(|| home.out_dir.clone());
+    let out_dir = out_dir_opt.unwrap_or_else(|| home.out_dir.clone());
     let out_fmt = fmt_opt.unwrap_or(if agent {
         DevOutFormat::Jsonl
     } else {
@@ -167,10 +176,18 @@ fn run_inner() -> anyhow::Result<i32> {
     let sub = rest[0].as_str();
     let tail = &rest[1..];
     match sub {
-        "compat" => run_compat_cmd(tail, fmt_opt, quiet),
+        "compat" => run_compat_cmd(tail, &out_dir, fmt_opt, quiet),
         "changelog" => run_changelog_cmd(tail, fmt_opt, out_fmt, dry_run, approve, quiet),
-        "bench" => run_bench_cmd(tail, &main_dir, fmt_opt.is_some() || agent, out_fmt),
-        "git" => run_git_cmd(tail, &main_dir, dry_run, approve, out_fmt),
+        "bench" => run_bench_cmd(
+            tail,
+            &main_dir,
+            &out_dir,
+            fmt_opt.is_some() || agent,
+            out_fmt,
+        ),
+        "review" => run_review_cmd(tail, &out_dir, out_fmt),
+        "stats" | "audit-ledger" => run_stats_cmd(tail, &out_dir, out_fmt),
+        "git" => run_git_cmd(tail, &main_dir, &out_dir, dry_run, approve, out_fmt),
         "docs-verify" => run_docs_verify_cmd(tail, &main_dir, out_fmt),
         "release" => run_release_cmd(tail, dry_run, fmt_opt.is_some() || agent, out_fmt),
         other => anyhow::bail!("unknown maint-dev subcommand `{other}` (run `--help`)"),
@@ -179,6 +196,7 @@ fn run_inner() -> anyhow::Result<i32> {
 
 fn run_compat_cmd(
     args: &[String],
+    out_dir: &std::path::Path,
     fmt_opt: Option<DevOutFormat>,
     quiet: bool,
 ) -> anyhow::Result<i32> {
@@ -221,6 +239,25 @@ fn run_compat_cmd(
         sarif.as_deref(),
         md_out.as_deref(),
     )?;
+    if action == "gate" {
+        if let Ok(root) = resolve_repo_root() {
+            let (head, branch) = git_head_and_branch(&root);
+            record_ledger_entry_best_effort(
+                out_dir,
+                &AuditLedgerEntryV1 {
+                    schema: 1,
+                    ts_utc: maint_core::now_iso_utc(),
+                    git_head: head,
+                    branch,
+                    kind: "compat".to_owned(),
+                    ok: rep.ok,
+                    compat_violations: Some(rep.violations.len()),
+                    compat_interop_boundaries: Some(rep.interop_boundaries.len()),
+                    ..Default::default()
+                },
+            );
+        }
+    }
     if !quiet {
         if matches!(fmt_opt, Some(DevOutFormat::Md | DevOutFormat::Human)) {
             println!("{}", render_compat_markdown(&rep));
@@ -333,6 +370,7 @@ fn run_changelog_cmd(
 fn run_bench_cmd(
     args: &[String],
     main_dir: &std::path::Path,
+    out_dir: &std::path::Path,
     machine_fmt: bool,
     out_fmt: DevOutFormat,
 ) -> anyhow::Result<i32> {
@@ -415,6 +453,25 @@ fn run_bench_cmd(
         out_json,
         out_md,
     })?;
+    if let Ok(root) = resolve_repo_root() {
+        let (head, branch) = git_head_and_branch(&root);
+        record_ledger_entry_best_effort(
+            out_dir,
+            &AuditLedgerEntryV1 {
+                schema: 1,
+                ts_utc: rep.generated_utc.clone(),
+                git_head: head,
+                branch,
+                kind: "bench".to_owned(),
+                ok: rep.ok,
+                bench_fail_count: Some(rep.fail_count),
+                bench_warn_count: Some(rep.warn_count),
+                bench_ratchet_candidates: rep.ratchet_candidates.clone(),
+                note: format!("mode={}", rep.mode),
+                ..Default::default()
+            },
+        );
+    }
     if machine_fmt {
         print_val(&rep, out_fmt)?;
     } else {
@@ -426,6 +483,7 @@ fn run_bench_cmd(
 fn run_git_cmd(
     args: &[String],
     main_dir: &std::path::Path,
+    out_dir: &std::path::Path,
     dry_run: bool,
     approve: bool,
     out_fmt: DevOutFormat,
@@ -438,6 +496,8 @@ fn run_git_cmd(
     let mut full = false;
     let mut skip_tests = false;
     let mut check_release_size = false;
+    let mut verify_stamp = false;
+    let mut max_age_sec = 900u64;
     let mut remote = "origin".to_owned();
     let mut branch: Option<String> = None;
     let mut tag: Option<String> = None;
@@ -449,6 +509,10 @@ fn run_git_cmd(
             "--full" => full = true,
             "--skip-tests" => skip_tests = true,
             "--check-release-size" => check_release_size = true,
+            "--verify-stamp" => verify_stamp = true,
+            "--max-age-sec" => {
+                max_age_sec = take_val(args, &mut i, "--max-age-sec")?.parse()?;
+            }
             "--remote" => remote = take_val(args, &mut i, "--remote")?,
             "--branch" => branch = Some(take_val(args, &mut i, "--branch")?),
             "--tag" => tag = Some(take_val(args, &mut i, "--tag")?),
@@ -465,7 +529,13 @@ fn run_git_cmd(
             Ok(if rep.ok { 0 } else { 1 })
         }
         "preflight" => {
-            let rep = run_git_preflight(main_dir, full, skip_tests, check_release_size)?;
+            if verify_stamp {
+                let rep =
+                    verify_preflight_stamp(max_age_sec, full, !skip_tests, check_release_size)?;
+                print_val(&rep, out_fmt)?;
+                return Ok(if rep.ok { 0 } else { 1 });
+            }
+            let rep = run_git_preflight(main_dir, out_dir, full, skip_tests, check_release_size)?;
             print_val(&rep, out_fmt)?;
             Ok(if rep.ok { 0 } else { 1 })
         }
@@ -480,12 +550,98 @@ fn run_git_cmd(
                 dry_run,
                 approve,
                 main_dir: main_dir.to_owned(),
+                out_dir: out_dir.to_owned(),
             })?;
             print_val(&rep, out_fmt)?;
             Ok(if rep.ok { 0 } else { 1 })
         }
         other => anyhow::bail!("unknown `git` subcommand `{other}`"),
     }
+}
+
+fn run_review_cmd(
+    args: &[String],
+    out_dir: &std::path::Path,
+    out_fmt: DevOutFormat,
+) -> anyhow::Result<i32> {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!("USAGE: maint-dev review [--base <REF>] [--staged] [--with-mutants] [--with-coverage] [--sarif <FILE>] [--md <FILE>]");
+        return Ok(0);
+    }
+    let mut base_ref = "origin/main".to_owned();
+    let mut staged = false;
+    let mut with_mutants = false;
+    let mut with_coverage = false;
+    let mut sarif_out: Option<PathBuf> = None;
+    let mut md_out: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--base" => base_ref = take_val(args, &mut i, "--base")?,
+            "--staged" => staged = true,
+            "--with-mutants" => with_mutants = true,
+            "--with-coverage" => with_coverage = true,
+            "--sarif" => sarif_out = Some(PathBuf::from(take_val(args, &mut i, "--sarif")?)),
+            "--md" => md_out = Some(PathBuf::from(take_val(args, &mut i, "--md")?)),
+            other => anyhow::bail!("unknown `review` arg `{other}`"),
+        }
+        i += 1;
+    }
+    let repo_root = resolve_repo_root()?;
+    let rep = run_review(&ReviewOpts {
+        repo_root,
+        out_dir: out_dir.to_owned(),
+        base_ref,
+        staged,
+        with_mutants,
+        with_coverage,
+        sarif_out,
+        md_out,
+    })?;
+    if matches!(out_fmt, DevOutFormat::Md | DevOutFormat::Human) {
+        print!("{}", render_review_markdown(&rep));
+    } else {
+        print_val(&rep, out_fmt)?;
+    }
+    Ok(if rep.ok { 0 } else { 1 })
+}
+
+fn run_stats_cmd(
+    args: &[String],
+    out_dir: &std::path::Path,
+    out_fmt: DevOutFormat,
+) -> anyhow::Result<i32> {
+    if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        println!("USAGE: maint-dev stats [--limit <N>] [--since-ver <X.Y.Z>] [--out-md <FILE>]");
+        return Ok(0);
+    }
+    let mut limit = 100usize;
+    let mut since_ver: Option<String> = None;
+    let mut out_md: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--limit" => limit = take_val(args, &mut i, "--limit")?.parse()?,
+            "--since-ver" => since_ver = Some(take_val(args, &mut i, "--since-ver")?),
+            "--out-md" => out_md = Some(PathBuf::from(take_val(args, &mut i, "--out-md")?)),
+            other => anyhow::bail!("unknown `stats` arg `{other}`"),
+        }
+        i += 1;
+    }
+    let repo_root = resolve_repo_root()?;
+    let rep = run_stats_report(&StatsOpts {
+        repo_root,
+        out_dir: out_dir.to_owned(),
+        limit,
+        since_ver,
+        out_md,
+    })?;
+    if matches!(out_fmt, DevOutFormat::Md | DevOutFormat::Human) {
+        print!("{}", render_stats_markdown(&rep));
+    } else {
+        print_val(&rep, out_fmt)?;
+    }
+    Ok(if rep.ok { 0 } else { 1 })
 }
 
 fn run_release_cmd(

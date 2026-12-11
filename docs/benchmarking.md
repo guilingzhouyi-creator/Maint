@@ -2,9 +2,9 @@
 
 > [English](benchmarking.md) · [简体中文](benchmarking.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md)
 >
-> Last Verified: 2026-12-10 (`v1.2.0`)
+> Last Verified: 2026-12-12 (`v2.4.0`)
 >
-> **`Maint`** *(repository `pc-maintenance-rs`)* enforces a 49-metric, 3-layer benchmark and gradient SLA suite anchored in [`benches/baseline.json`](../benches/baseline.json). All verification gates run via **`maint-dev.exe`** (`--features dev-ops`) against stripped production `maint.exe`.
+> **`Maint`** *(repository `pc-maintenance-rs`)* enforces a 49-metric, 3-layer benchmark and gradient SLA suite anchored in [`benches/baseline.json`](../benches/baseline.json). All verification gates run via standalone **`maint-dev.exe`** (`crates/maint-dev`) against stripped production `maint.exe`.
 
 ---
 
@@ -28,18 +28,18 @@
 
 ---
 
-## 2. Current `v1.2.0` Gradient Summary (`benches/baseline.json`)
+## 2. Current `v2.4.0` Gradient Summary (`benches/baseline.json`)
 
-Recorded at `2026-12-10T05:30:00Z` with stripped PE32+ artifacts (`LTO = fat`, `opt-level = "z"`, schema `2`):
+Recorded at `2026-12-11T03:44:42Z` with stripped PE32+ artifacts (`LTO = fat`, `opt-level = "z"`, schema `2`):
 
-| Category | Representative Metrics | `v1.2.0` Baseline | Gradient `WarnSLA` | Hard `MaxSLA` |
+| Category | Representative Metrics | `benches/baseline.json` | Gradient `WarnSLA` | Hard `MaxSLA` |
 | :--- | :--- | ---: | ---: | ---: |
-| **Binaries** | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | `10.32` / `5.39` / `3.17` MB | `10.45` / `5.75` / `3.35` MB | `10.5` / `6.0` / `3.5` MB |
+| **Binaries** | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | `10.25` / `4.74` / `2.29` MB | `10.37` / `5.31` / `2.57` MB | `10.44` / `5.95` / `3.48` MB |
 | **Layer 1** | `query_power_and_idle_status` / `scan_zone_select_interleaved` | `0.62` / `2.10` us | `3.0` / `4.5` us | `25` / `15` us |
-| **Layer 1** | `redact_text_mixed_4_lines` / `usn_dirty_zone_mask_ac_100` | `5.03` / `10.04` us | `8.5` / `16.0` us | `30` / `60` us |
+| **Layer 1** | `redact_text_mixed_4_lines` / `usn_dirty_zone_mask_ac_100` | `2.32` / `10.04` us | `3.13` / `16.0` us | `30` / `60` us |
 | **Layer 1** | `prefix_trie_1k_probes` / `mded05_edge_cache_lookup` | `204.45` / `440.26` us | `300.0` / `650.0` us | `1,000` / `2,000` us |
-| **Layer 1** | `snapshot_processes_soa` / `memcache_3072_report_build` | `5.12` / `3.25` ms | `10.0` / `5.0` ms | `25` / `15` ms |
-| **Layer 1** | `rolling_store_3072_append_capped` / `dedup_120_files_blake3` | `8.41` / `10.88` ms | `12.5` / `18.0` ms | `25` / `45` ms |
+| **Layer 1** | `snapshot_processes_soa` / `memcache_3072_report_build` | `1.94` / `3.25` ms | `2.62` / `5.0` ms | `25` / `15` ms |
+| **Layer 1** | `rolling_store_3072_append_capped` / `dedup_120_files_blake3` | `6.81` / `8.97` ms | `9.19` / `12.11` ms | `25` / `45` ms |
 | **CLI / MCP** | `cli_help` / `cli_schema_audit` / `mcp_serve_init_list` | `26.59` / `25.31` / `28.67` ms | `45.0` / `45.0` / `50.0` ms | `150` / `150` / `200` ms |
 | **Sandbox** | `sandbox_memcache_3072_report` / `sandbox_plan_clean` / `sandbox_audit_quick` | `31.52` / `270.94` / `855.31` ms | `60.0` / `420.0` / `1,200` ms | `250` / `1,200` / `2,000` ms |
 | **LiveHost** | `live_audit_context` / `security` / `governor_dry` | `65.53` / `194.56` / `801.96` ms | `120.0` / `320.0` / `1,200` ms | `400` / `800` / `2,200` ms |
@@ -60,7 +60,10 @@ Recorded at `2026-12-10T05:30:00Z` with stripped PE32+ artifacts (`LTO = fat`, `
 
 # 4. Automatically ratchet improved baselines downward (>=10% speedup; never relaxes maxUs/maxMs/maxBytes)
 .\target\release-dev\maint-dev.exe --home <MAINT_HOME> bench --ratchet --include-live-host-readonly --exe-path .\target\release\maint.exe --iterations 5
+
+# 5. Inspect cumulative release dossier trajectories, ratchet streaks & sccache telemetry
+.\target\release-dev\maint-dev.exe stats --format md
 ```
 
 > [!NOTE]
-> `maint-dev bench --check-baseline --base origin/main` runs automatically in `ci.yml`, `bench.yml`, `release.yml`, and `maint-dev git preflight` to prevent any commit from deleting metrics or raising hard SLA ceilings.
+> `maint-dev bench --check-baseline --base origin/main` runs automatically in `ci.yml`, `bench.yml`, `release.yml`, `maint-dev review`, and `maint-dev git preflight` to prevent any commit from deleting metrics or raising hard SLA ceilings.

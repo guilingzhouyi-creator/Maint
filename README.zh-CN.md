@@ -13,7 +13,7 @@
 
 **[文档中心](docs/README.zh-CN.md)** &nbsp;·&nbsp; **[快速开始](#快速开始)** &nbsp;·&nbsp; **[更新日志](CHANGELOG.zh-CN.md)** &nbsp;·&nbsp; **[Agent 导读](docs/agent-guide.zh-CN.md)** &nbsp;·&nbsp; **[安全策略](SECURITY.zh-CN.md)** &nbsp;·&nbsp; [English](README.md) · **简体中文**
 
-<sub>最后验证：2026-12-11（`v2.3.0`）· 最新发布：[`v2.3.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v2.3.0) · [下载 `maint-v2.3.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/maint-v2.3.0-win64.zip) · [SHA256 校验](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/SHA256SUMS-v2.3.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/maint-v2.3.0-sbom.cdx.json)</sub>
+<sub>最后验证：2026-12-12（`v2.4.0`）· 最新发布：[`v2.4.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v2.4.0) · [下载 `maint-v2.4.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.4.0/maint-v2.4.0-win64.zip) · [SHA256 校验](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.4.0/SHA256SUMS-v2.4.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.4.0/maint-v2.4.0-sbom.cdx.json)</sub>
 
 </div>
 
@@ -29,7 +29,7 @@
 - **不伤盘、不抢算力的自动回收**：4-Zone 轮巡 AutoGC + `< 0.1 ms` NTFS USN 脏游标直接跳过干净分区；电池供电、全屏前台运行或 NVMe 偏热时由 `ComputeGuard` 自动让路。
 - **静默双权限后台守护**：无控制台窗口的 Medium-IL `maintd-user.exe` 与可选 High-IL `maintd-sys.exe` 严守权限边界，彻底告别定时任务弹窗与频繁 UAC 打断。
 - **第三方伴生托管与声明式网络栈**：在 `third-party-extensions.json` 安全托管用户态伴生服务，自带 HTTP/JSON 语义探针、防抖热重载、TTL 暂停标记与独立 `EXT` 日志；支持按进程别名隔离并编排 `.pbprofile` 网络策略。
-- **Agent 原生 MCP 2.0 与无头遥测总线**：内置冷启动 stdio `maint mcp-serve`（`Core` / `Standard` / `Full`）、5 目标 / 8 域 JSON-Pointer 覆盖面与 `config doctor`、SQLite FTS5 + `.maintpack` 无损会话金库，以及标准 CloudEvents / OpenMetrics / OTLP / SSE 数据流。
+- **Agent 原生 MCP 2.0 与无头遥测总线**：内置冷启动 stdio `maint mcp-serve`（`Core` / `Standard` / `Full`）、4+1 目标 / 8 域 JSON-Pointer 覆盖面与 `config doctor`、SQLite FTS5 + `.maintpack` 无损会话金库，以及标准 CloudEvents / OpenMetrics / OTLP / SSE 数据流。
 
 如果你只用一台轻度办公、不跑构建缓存也不开 AI Agent 的原生 Windows 虚拟机，系统自带的存储感知就已经够用。如果你把 Windows 当作主力开发机与本地 AI 工作站，Maint 会让这台机器长期保持干净、可控、可被 Agent 安全协同。
 
@@ -37,9 +37,9 @@
 
 ## 快速开始
 
-**1 · 下载**：前往 [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases) 下载 [`maint-v2.3.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/maint-v2.3.0-win64.zip) 与 [`SHA256SUMS-v2.3.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/SHA256SUMS-v2.3.0.txt)，解压到独立主目录（如 `C:\Maintenance`）。
+**1 · 下载**：前往 [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases) 下载 [`maint-v2.4.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.4.0/maint-v2.4.0-win64.zip) 与 [`SHA256SUMS-v2.4.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.4.0/SHA256SUMS-v2.4.0.txt)，解压到独立主目录（如 `C:\Maintenance`）。
 
-<sub>可用 `gh attestation verify maint-v2.3.0-win64.zip -R guilingzhouyi-creator/Maint` 核验 SLSA 构建溯源。Maint 出厂保持网络中立（`enabled = false`）且零私有路径硬编码；本机差异统一落在 `<MAINT_HOME>\config\*.local.json`，升级永不覆盖。</sub>
+<sub>可用 `gh attestation verify maint-v2.4.0-win64.zip -R guilingzhouyi-creator/Maint` 核验 SLSA 构建溯源。Maint 出厂保持网络中立（`enabled = false`）且零私有路径硬编码；本机差异统一落在 `<MAINT_HOME>\config\*.local.json`，升级永不覆盖。</sub>
 
 **2 · 探测本机画像**（纯只读，不会改动 `<MAINT_HOME>` 之外的任何系统设置）：
 
@@ -79,7 +79,7 @@ maint --home C:\Maintenance mcp-serve --profile standard
 <br>
 
 ```powershell
-# 代码格式、零 Panic 7 矩阵 Clippy 门禁与全工作区测试
+# 代码格式、零 Panic 6 矩阵 Clippy 门禁与全工作区测试
 just fmt
 just clippy
 just test
@@ -194,30 +194,30 @@ Maint 默认严守中立（`network_profile.enabled = false`），绝不擅自�
 面向自动化与多客户端协作设计，内核严格保持零 UI / 零 SVG 渲染：
 
 - **动态裁剪 stdio MCP 2.0（`maint mcp-serve`）**：支持 `2025-11-25` 协议与 `core`/`standard`/`full` 档案，声明强类型 `outputSchema`、`structuredContent` 与 `resources/subscribe`；所有变更默认 `dryRun: true` 且须同时开启 `expose_mutation_tools = true` 与 `approve: true`。
-- **9 配置覆盖控制面（`maint config` / `maint_config`）**：通过 RFC 6901 JSON Pointer 统一管理 `policy`、`logging_policy`、`ports`、`dns_doh`、`network_stacks`、`agent_catalog`、`governance_matrix`、`elevation_registry` 与用户态 `third_party_extensions`，回滚备份隔离存于 `<out_dir>\backups\config\`，配套 `config doctor` 自检与 17 项嵌套 `split-local` 抽离，保护前缀与安全下限始终锁定不可削弱。
+- **4+1 配置覆盖控制面（`maint config` / `maint_control_plane`）**：通过 RFC 6901 JSON Pointer 统一管理 `policy`、`network`、`logging_policy`、`catalog_overrides` 与用户态 `third_party_extensions`（映射 8 个逻辑配置域），回滚备份隔离存于 `<out_dir>\backups\config\`，配套 `config doctor` 自检与 `split-local` 深度主机项抽离，保护前缀与安全下限始终锁定不可削弱。
 - **无头开放数据总线**：按需提供回环 HTTP/1.1（`/v1/telemetry/*`、`/metrics`、`/v1/otlp/*`、`/v1/logs/health`、`/v1/reports/*`）、WHATWG SSE（支持 `?types=`、`Last-Event-ID` 与每启动轮换 Bearer Token）及 SDDL 命名管道 `\\.\pipe\MaintTelemetryV1`。
 - **四级无损 AI 会话金库（`maint-sessions`）**：自动脱敏凭证、写入 SQLite WAL + FTS5 台账（`usage-ledger.sqlite` + 无损 `api_calls_rollups`），并将冷会话归档为 FastCDC + 训练 Zstd 字典的 `.maintpack` 金库（支持 SHA-256 一键还原）。
 
 ---
 
-## `v1.0.0` 纯净契约与三层回归基准
+## 严格治理契约与三层回归基准
 
-`v1.0.0` 正式清空全部历史兼容债务（`CURRENT_COMPAT_BUDGET.milestone = "v1.0.0-clean-contract"` 通过 `maint-dev compat gate` 强制锁定 **`0`** Serde 别名、**`0`** CLI 别名、**`0`** JSON 双读回退与 **`0`** 品牌/盘符/厂商耦合），并在 [`benches/baseline.json`](benches/baseline.json)（`2026-12-09T06:02:00Z`，`LTO = fat`、`opt-level = "z"`、剥离态 PE32+）中刷新全量回归基准：
+`CURRENT_COMPAT_BUDGET`（`v1.2.0-strict-governance`）通过 `maint-dev compat gate` 强制锁定 **`0`** Serde 别名、**`0`** CLI 别名、**`0`** 无注解 JSON 双读回退与 **`0`** 主机/代理耦合，配合自动差分审查（`maint-dev review`）与累计量化统计（`maint-dev stats`）持续守门。[`benches/baseline.json`](benches/baseline.json)（`2026-12-11T03:44:42Z`，`LTO = fat`、`opt-level = "z"`、剥离态 PE32+）锚定全量 49 项三层回归基准：
 
-| 层级 | 制品 / 指标 | `v1.0.0` 基线 | 硬性 SLA 上限 | 保护关键路径 |
+| 层级 | 制品 / 指标 | 基线中位数 | 硬性 SLA 上限 | 保护关键路径 |
 | :--- | :--- | ---: | ---: | :--- |
-| Binary | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **9.21 / 4.48 / 2.44 MiB** | 10.5 / 6.5 / 3.5 MB | 独立分包剥离 PE32+（`9,654,272` / `4,697,088` / `2,555,904` B） |
-| Micro | `query_power_and_idle_status` | **0.63 us** | 250 us | 电源/全屏判定与 `KUSER_SHARED_DATA` 时钟 |
-| Micro | `scan_zone_select_interleaved` | **1.82 us** | 25 us | 4-Zone TTL 与缓存 `Aho-Corasick` USN 脏掩码 |
-| Micro | `query_os_memory_quick` | **24.18 us** | 500 us | 系统句柄、线程、提交峰值与内存缓存 |
-| Micro | `mded05_edge_cache_lookup` | **797.84 us** | 6,000 us | 64B 缓存行对齐有序 BLAKE3 `EdgeCacheIndex` $O(\log N)$ 二分 |
-| Micro | `snapshot_processes_soa` | **2.47 ms** | 50 ms | 池化单遍 `NtQuerySystemInformation` 纯列式 `ProcessTableSoA` |
-| Micro | `memcache_3072_report_build` | **3.59 ms** | 45 ms | 零分配 `FlexOptF64Visitor` + `memchr` SoA OLS |
-| Micro | `usage_ledger_idempotent_reingest_1k` | **188.55 us** | 10,000 us | SQLite WAL `prepare_cached` 幂等会话入库 |
-| CLI / MCP | `--help` / `schema audit` / `mcp-serve` | **27.05 / 28.86 / 29.26 ms** | 200 / 200 / 300 ms | 冷启动 CLI 与 JSON-RPC 2.0 `initialize` + `tools/list` |
-| Sandbox / Live | `plan --target clean` / `governor --once --dry-run` / `audit --scope Quick` | **382.37 / 873.89 / 924.14 ms** | 2,000 / 2,600 / 2,500 ms | 原生 UTF-16 `NtQueryDirectoryFileEx` + 500 ms PDH 并发 |
+| Binary | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **10.25 / 4.74 / 2.29 MB** | 10.44 / 5.95 / 3.48 MB | 独立分包剥离 PE32+（`10,250,752` / `4,737,024` / `2,294,784` B） |
+| Micro | `query_power_and_idle_status` | **0.62 us** | 25 us | 电源/全屏判定与 `KUSER_SHARED_DATA` 时钟 |
+| Micro | `scan_zone_select_interleaved` | **2.10 us** | 15 us | 4-Zone TTL 与缓存 `Aho-Corasick` USN 脏掩码 |
+| Micro | `query_os_memory_quick` | **24.45 us** | 150 us | 系统句柄、线程、提交峰值与内存缓存 |
+| Micro | `mded05_edge_cache_lookup` | **440.26 us** | 2,000 us | 64B 缓存行对齐有序 BLAKE3 `EdgeCacheIndex` $O(\log N)$ 二分 |
+| Micro | `snapshot_processes_soa` | **1.94 ms** | 25 ms | 池化单遍 `NtQuerySystemInformation` 纯列式 `ProcessTableSoA` |
+| Micro | `memcache_3072_report_build` | **3.25 ms** | 15 ms | 零分配 `FlexOptF64Visitor` + `memchr` SoA OLS |
+| Micro | `usage_ledger_idempotent_reingest_1k` | **170.20 us** | 2,500 us | SQLite WAL `prepare_cached` 幂等会话入库 |
+| CLI / MCP | `--help` / `schema audit` / `mcp-serve` | **26.59 / 25.31 / 28.67 ms** | 150 / 150 / 200 ms | 冷启动 CLI 与 JSON-RPC 2.0 `initialize` + `tools/list` |
+| Sandbox / Live | `plan --target clean` / `governor --once --dry-run` / `audit --scope Quick` | **270.94 / 801.96 / 855.31 ms** | 1,200 / 2,200 / 2,000 ms | 原生 UTF-16 `NtQueryDirectoryFileEx` + 500 ms PDH 并发 |
 
-完整 33 项基准与统计抗抖动规则见 [`docs/benchmarking.zh-CN.md`](docs/benchmarking.zh-CN.md)。
+完整 49 项基准、累计棘轮台账（`maint-dev stats`）与统计抗抖动规则见 [`docs/benchmarking.zh-CN.md`](docs/benchmarking.zh-CN.md)。
 
 ---
 
@@ -228,7 +228,7 @@ Maint 默认严守中立（`network_profile.enabled = false`），绝不擅自�
 | **`winutil`** / **`Win11Debloat`** | 交互式 PowerShell 系统调优/精简 | 全局提权脚本；依赖系统还原点 | 面向人类界面；无常驻守护、无 MCP |
 | **`BleachBit`** / **`CompactGUI`** / **`Czkawka`** / **`kondo`** | 缓存清理、WOF 压缩、重复文件、构建产物清理 | 独立桌面端或前台 CLI | 单一工具各自孤立；缺少 PDH 遥测、任务监管与统一策略层 |
 | **`windows_exporter`** / **`bottom`** | 主机指标导出 / 终端资源查看 | 纯只读监控 | 面向监控后端或人工终端；不提供清理、自愈与会话账本 |
-| **`Maint`** | **端侧系统治理、伴生托管、网络栈编排与 AI 遥测统一内核** | **Dual-IL 分权 + 默认 Dry-Run + `PathPrefixTrie` + 30m 隔离区回滚** | **冷启动 stdio MCP 2.0、开放遥测总线、`v1.0.0-clean-contract`、SQLite FTS5 与 `.maintpack` 金库** |
+| **`Maint`** | **端侧系统治理、伴生托管、网络栈编排与 AI 遥测统一内核** | **Dual-IL 分权 + 默认 Dry-Run + `PathPrefixTrie` + 30m 隔离区回滚** | **冷启动 stdio MCP 2.0、开放遥测总线、`v1.2.0-strict-governance`、SQLite FTS5 与 `.maintpack` 金库** |
 
 ---
 
@@ -241,7 +241,7 @@ Maint 默认严守中立（`network_profile.enabled = false`），绝不擅自�
 | [`docs/config-driven-architecture.zh-CN.md`](docs/config-driven-architecture.zh-CN.md) | **中立默认、`.local.json` 覆盖层、网络栈与泛型内核池**（[English](docs/config-driven-architecture.md)） |
 | [`docs/win32-kernel-internals.zh-CN.md`](docs/win32-kernel-internals.zh-CN.md) | **Dual-IL、NT/MFT/USN、WOF、VHDX、`icu.dll` 与 SIMD 内核细节**（[English](docs/win32-kernel-internals.md)） |
 | [`docs/agent-telemetry-contract.zh-CN.md`](docs/agent-telemetry-contract.zh-CN.md) | **CLI 全表、开放总线、MCP 2.0 与 22 条 `CON-*` 治理规则**（[English](docs/agent-telemetry-contract.md)） |
-| [`docs/compat-policy.zh-CN.md`](docs/compat-policy.zh-CN.md) · [`docs/benchmarking.zh-CN.md`](docs/benchmarking.zh-CN.md) | **`v1.0.0` 兼容性棘轮门禁与三层 SLA 基准体系**（[Compat](docs/compat-policy.md) · [Benchmark](docs/benchmarking.md)） |
-| [`docs/evolution-and-architecture.zh-CN.md`](docs/evolution-and-architecture.zh-CN.md) | **完整架构演进编年史（`v0.1.0 – v1.1.0`）**（[English](docs/evolution-and-architecture.md)） |
+| [`docs/compat-policy.zh-CN.md`](docs/compat-policy.zh-CN.md) · [`docs/benchmarking.zh-CN.md`](docs/benchmarking.zh-CN.md) | **严格兼容门禁、差分审查与 49 项三层基准**（[Compat](docs/compat-policy.md) · [Benchmark](docs/benchmarking.md)） |
+| [`docs/evolution-and-architecture.zh-CN.md`](docs/evolution-and-architecture.zh-CN.md) | **完整架构演进编年史（`v0.1.0 – v2.4.0`）**（[English](docs/evolution-and-architecture.md)） |
 | [`CHANGELOG.zh-CN.md`](CHANGELOG.zh-CN.md) · [`CHANGELOG.md`](CHANGELOG.md) | **中英双语发版日志与变更记录** |
 | [`CONTRIBUTING.zh-CN.md`](CONTRIBUTING.zh-CN.md) · [`SECURITY.zh-CN.md`](SECURITY.zh-CN.md) · [`SUPPORT.zh-CN.md`](SUPPORT.zh-CN.md) · [`CODE_OF_CONDUCT.zh-CN.md`](CODE_OF_CONDUCT.zh-CN.md) | **贡献红线、安全边界、社区支持与行为准则**（[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Support](SUPPORT.md)） |

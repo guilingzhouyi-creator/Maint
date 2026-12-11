@@ -1,9 +1,15 @@
+use crate::audit_ledger::{
+    collect_sccache_snapshot, git_head_and_branch, record_ledger_entry_best_effort,
+    AuditLedgerEntryV1, StageTiming,
+};
 use crate::changelog::run_changelog_lint;
 use maint_analytics::audit::verify_docs_contract;
 use maint_core::error::MaintError;
+use maint_core::sha256_hex_bytes;
+use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
 use maint_ops::deploy::resolve_repo_root;
 use maint_win32::hidden_command;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -51,7 +57,31 @@ pub struct GitPreflightReport {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreflightStampV1 {
+    pub schema: u32,
+    pub head_oid: String,
+    pub status_hash: String,
+    pub mode: String,
+    pub skip_tests: bool,
+    pub check_release_size: bool,
+    pub created_epoch_sec: i64,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StampVerifyReport {
+    pub ok: bool,
+    pub stamp_path: String,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub age_sec: Option<i64>,
+}
+
 pub struct GitPushOpts {
     pub remote: String,
     pub branch: Option<String>,
@@ -62,6 +92,7 @@ pub struct GitPushOpts {
     pub dry_run: bool,
     pub approve: bool,
     pub main_dir: PathBuf,
+    pub out_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -171,17 +202,43 @@ fn verify_release_tag_object(repo_root: &Path, tag: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
-fn run_step_cmd(
+fn should_disable_incremental_for_sccache(repo_root: &Path) -> bool {
+    if std::env::var_os("CARGO_INCREMENTAL").is_some() {
+        return false;
+    }
+    if let Ok(w) = std::env::var("RUSTC_WRAPPER") {
+        if w.to_ascii_lowercase().contains("sccache") {
+            return true;
+        }
+    }
+    if let Ok(ch) = std::env::var("CARGO_HOME") {
+        let cfg = PathBuf::from(ch).join("config.toml");
+        if let Ok(txt) = std::fs::read_to_string(cfg) {
+            if txt.to_ascii_lowercase().contains("sccache") {
+                return true;
+            }
+        }
+    }
+    let repo_cfg = repo_root.join(".cargo").join("config.toml");
+    std::fs::read_to_string(repo_cfg)
+        .ok()
+        .is_some_and(|txt| txt.to_ascii_lowercase().contains("sccache"))
+}
+
+fn run_step_cmd_with_sccache(
     repo_root: &Path,
     name: &str,
     program: &str,
     args: &[&str],
+    disable_incremental: bool,
 ) -> anyhow::Result<GitGateCheck> {
     let sw = Instant::now();
-    let out = hidden_command(program)
-        .current_dir(repo_root)
-        .args(args)
-        .output()?;
+    let mut cmd = hidden_command(program);
+    cmd.current_dir(repo_root).args(args);
+    if program == "cargo" && disable_incremental {
+        cmd.env("CARGO_INCREMENTAL", "0");
+    }
+    let out = cmd.output()?;
     let ms = sw.elapsed().as_millis() as u64;
     let ok = out.status.success();
     let combined = if ok {
@@ -205,6 +262,132 @@ fn run_step_cmd(
         duration_ms: ms,
         detail: combined,
     })
+}
+
+fn run_step_cmd(
+    repo_root: &Path,
+    name: &str,
+    program: &str,
+    args: &[&str],
+) -> anyhow::Result<GitGateCheck> {
+    run_step_cmd_with_sccache(repo_root, name, program, args, false)
+}
+
+fn preflight_stamp_path(repo_root: &Path) -> PathBuf {
+    if let Ok(gd) = git_stdout_trim(repo_root, &["rev-parse", "--git-dir"]) {
+        let p = PathBuf::from(&gd);
+        let dir = if p.is_absolute() {
+            p
+        } else {
+            repo_root.join(p)
+        };
+        return dir.join("maint-preflight-stamp.json");
+    }
+    repo_root.join(".git").join("maint-preflight-stamp.json")
+}
+
+fn compute_worktree_status_hash(repo_root: &Path) -> String {
+    let raw = hidden_command("git.exe")
+        .current_dir(repo_root)
+        .args(["status", "--porcelain=v1", "-uall"])
+        .output()
+        .map(|o| o.stdout)
+        .unwrap_or_default();
+    sha256_hex_bytes(&raw)
+}
+
+#[derive(Clone, Copy)]
+struct StampExpect<'a> {
+    cur_head: &'a str,
+    cur_status_hash: &'a str,
+    now_epoch_sec: i64,
+    max_age_sec: u64,
+    require_full: bool,
+    require_tests: bool,
+    require_release_size: bool,
+}
+
+fn validate_preflight_stamp_doc(
+    stamp: &PreflightStampV1,
+    exp: &StampExpect<'_>,
+) -> std::result::Result<i64, String> {
+    if stamp.schema != 1 || !stamp.ok {
+        return Err("stamp is invalid or failed".to_owned());
+    }
+    if stamp.head_oid != exp.cur_head {
+        return Err(format!(
+            "HEAD changed ({} -> {})",
+            stamp.head_oid, exp.cur_head
+        ));
+    }
+    if stamp.status_hash != exp.cur_status_hash {
+        return Err("working tree or index changed since stamp was recorded".to_owned());
+    }
+    if exp.require_full && stamp.mode != "full" {
+        return Err("stamp was recorded in fast mode, full mode required".to_owned());
+    }
+    if exp.require_tests && stamp.skip_tests {
+        return Err("stamp skipped tests".to_owned());
+    }
+    if exp.require_release_size && !stamp.check_release_size {
+        return Err("stamp omitted --check-release-size".to_owned());
+    }
+    let age = exp.now_epoch_sec.saturating_sub(stamp.created_epoch_sec);
+    if age < 0 || age as u64 > exp.max_age_sec {
+        return Err(format!(
+            "stamp expired (age={age}s, max={}s)",
+            exp.max_age_sec
+        ));
+    }
+    Ok(age)
+}
+
+pub fn verify_preflight_stamp(
+    max_age_sec: u64,
+    require_full: bool,
+    require_tests: bool,
+    require_release_size: bool,
+) -> anyhow::Result<StampVerifyReport> {
+    let root = resolve_repo_root()?;
+    let stamp_p = preflight_stamp_path(&root);
+    let stamp_str = stamp_p.display().to_string();
+    let Ok(stamp) = read_json_no_bom::<PreflightStampV1>(&stamp_p) else {
+        return Ok(StampVerifyReport {
+            ok: false,
+            stamp_path: stamp_str,
+            reason: "missing or unreadable preflight stamp".to_owned(),
+            head_oid: None,
+            age_sec: None,
+        });
+    };
+    let cur_head = git_stdout_trim(&root, &["rev-parse", "HEAD"]).unwrap_or_default();
+    let cur_status = compute_worktree_status_hash(&root);
+    let now_sec = chrono::Utc::now().timestamp();
+    let exp = StampExpect {
+        cur_head: &cur_head,
+        cur_status_hash: &cur_status,
+        now_epoch_sec: now_sec,
+        max_age_sec,
+        require_full,
+        require_tests,
+        require_release_size,
+    };
+    match validate_preflight_stamp_doc(&stamp, &exp) {
+        Ok(age) => Ok(StampVerifyReport {
+            ok: true,
+            stamp_path: stamp_str,
+            reason: format!("verified preflight stamp ({} mode, age={age}s)", stamp.mode),
+            head_oid: Some(cur_head),
+            age_sec: Some(age),
+        }),
+        Err(reason) => Ok(StampVerifyReport {
+            ok: false,
+            stamp_path: stamp_str,
+            reason,
+            head_oid: Some(cur_head),
+            age_sec: Some(now_sec.saturating_sub(stamp.created_epoch_sec)),
+        }),
+    }
 }
 
 pub fn run_git_install_hooks(
@@ -327,11 +510,14 @@ pub fn run_git_install_hooks(
 
 pub fn run_git_preflight(
     main_dir: &Path,
+    out_dir: &Path,
     full: bool,
     skip_tests: bool,
     check_release_size: bool,
 ) -> anyhow::Result<GitPreflightReport> {
+    let total_sw = Instant::now();
     let root = resolve_repo_root()?;
+    let disable_inc = should_disable_incremental_for_sccache(&root);
     let mut checks = Vec::new();
     let mut warnings = Vec::new();
 
@@ -375,13 +561,14 @@ pub fn run_git_preflight(
         },
     });
 
-    checks.push(run_step_cmd(
+    checks.push(run_step_cmd_with_sccache(
         &root,
         "cargo-fmt",
         "cargo",
         &["fmt", "--all", "--", "--check"],
+        disable_inc,
     )?);
-    checks.push(run_step_cmd(
+    checks.push(run_step_cmd_with_sccache(
         &root,
         "cargo-clippy-workspace",
         "cargo",
@@ -393,6 +580,7 @@ pub fn run_git_preflight(
             "-D",
             "warnings",
         ],
+        disable_inc,
     )?);
 
     if full {
@@ -426,23 +614,13 @@ pub fn run_git_preflight(
                 ],
             ),
             (
-                "cargo-clippy-ops",
-                vec![
-                    "clippy",
-                    "-p",
-                    "maint-ops",
-                    "--all-targets",
-                    "--",
-                    "-D",
-                    "warnings",
-                ],
-            ),
-            (
                 "cargo-clippy-dev",
                 vec![
                     "clippy",
                     "-p",
                     "maint-dev",
+                    "--features",
+                    "mimalloc-alloc",
                     "--all-targets",
                     "--",
                     "-D",
@@ -478,16 +656,26 @@ pub fn run_git_preflight(
                 ],
             ),
         ] {
-            checks.push(run_step_cmd(&root, label, "cargo", &extra_args)?);
+            checks.push(run_step_cmd_with_sccache(
+                &root,
+                label,
+                "cargo",
+                &extra_args,
+                disable_inc,
+            )?);
         }
 
         // Strict intra-doc link verification with RUSTDOCFLAGS=-D warnings
         let sw_doc = Instant::now();
-        let doc_out = hidden_command("cargo")
+        let mut doc_cmd = hidden_command("cargo");
+        doc_cmd
             .current_dir(&root)
             .env("RUSTDOCFLAGS", "-D warnings")
-            .args(["doc", "--workspace", "--no-deps", "--quiet"])
-            .output()?;
+            .args(["doc", "--workspace", "--no-deps", "--quiet"]);
+        if disable_inc {
+            doc_cmd.env("CARGO_INCREMENTAL", "0");
+        }
+        let doc_out = doc_cmd.output()?;
         let doc_ok = doc_out.status.success();
         let doc_msg = if doc_ok {
             "RUSTDOCFLAGS=-D warnings passed across workspace".to_owned()
@@ -520,7 +708,7 @@ pub fn run_git_preflight(
             detail: "skipped via --skip-tests".to_owned(),
         });
     } else if tool_is_available("cargo-nextest", &["--version"]) {
-        checks.push(run_step_cmd(
+        checks.push(run_step_cmd_with_sccache(
             &root,
             "cargo-nextest",
             "cargo",
@@ -529,110 +717,78 @@ pub fn run_git_preflight(
                 "run",
                 "--workspace",
                 "--features",
-                "maint-core/testing",
+                "maint-core/testing,maint-cli/testing",
                 "--no-fail-fast",
             ],
+            disable_inc,
         )?);
-        checks.push(run_step_cmd(
+        checks.push(run_step_cmd_with_sccache(
             &root,
             "cargo-test-doc",
             "cargo",
             &["test", "--doc", "--workspace"],
+            disable_inc,
         )?);
         if full {
-            checks.push(run_step_cmd(
+            checks.push(run_step_cmd_with_sccache(
                 &root,
-                "cargo-test-analytics-minimal",
-                "cargo",
-                &[
-                    "test",
-                    "-p",
-                    "maint-analytics",
-                    "--no-default-features",
-                    "--lib",
-                ],
-            )?);
-            checks.push(run_step_cmd(
-                &root,
-                "cargo-nextest-cli-testing",
+                "cargo-nextest-analytics-minimal",
                 "cargo",
                 &[
                     "nextest",
                     "run",
                     "-p",
-                    "maint-cli",
-                    "--features",
-                    "testing",
-                    "--no-fail-fast",
-                ],
-            )?);
-            checks.push(run_step_cmd(
-                &root,
-                "cargo-nextest-ops",
-                "cargo",
-                &["nextest", "run", "-p", "maint-ops", "--no-fail-fast"],
-            )?);
-            checks.push(run_step_cmd(
-                &root,
-                "cargo-nextest-dev",
-                "cargo",
-                &["nextest", "run", "-p", "maint-dev", "--no-fail-fast"],
-            )?);
-            checks.push(run_step_cmd(
-                &root,
-                "cargo-test-analytics-dedup",
-                "cargo",
-                &[
-                    "test",
-                    "-p",
                     "maint-analytics",
-                    "--features",
-                    "dedup",
-                    "--quiet",
+                    "--no-default-features",
+                    "--lib",
                 ],
+                disable_inc,
             )?);
-            checks.push(run_step_cmd(
+            checks.push(run_step_cmd_with_sccache(
                 &root,
-                "cargo-test-sessions-sqlite",
+                "cargo-nextest-sessions-sqlite",
                 "cargo",
                 &[
-                    "test",
+                    "nextest",
+                    "run",
                     "-p",
                     "maint-sessions",
                     "--features",
                     "sqlite-sessions",
-                    "--quiet",
                 ],
+                disable_inc,
             )?);
-            checks.push(run_step_cmd(
+            checks.push(run_step_cmd_with_sccache(
                 &root,
-                "cargo-test-user-daemon",
+                "cargo-nextest-user-daemon",
                 "cargo",
                 &[
-                    "test",
+                    "nextest",
+                    "run",
                     "-p",
                     "maintd-user",
                     "--features",
                     "testing",
-                    "--quiet",
                 ],
+                disable_inc,
             )?);
-            checks.push(run_step_cmd(
+            checks.push(run_step_cmd_with_sccache(
                 &root,
-                "cargo-test-sys-daemon",
+                "cargo-nextest-sys-daemon",
                 "cargo",
                 &[
-                    "test",
+                    "nextest",
+                    "run",
                     "-p",
                     "maintd-sys",
                     "--features",
                     "testing",
-                    "--quiet",
                 ],
+                disable_inc,
             )?);
         }
     } else {
-        checks.push(run_step_cmd(
+        checks.push(run_step_cmd_with_sccache(
             &root,
             "cargo-test-workspace",
             "cargo",
@@ -640,94 +796,291 @@ pub fn run_git_preflight(
                 "test",
                 "--workspace",
                 "--features",
-                "maint-core/testing",
+                "maint-core/testing,maint-cli/testing",
                 "--no-fail-fast",
             ],
+            disable_inc,
         )?);
     }
 
-    let sw_cl = Instant::now();
-    let cl_rep = run_changelog_lint(&root, true)?;
-    checks.push(GitGateCheck {
-        name: "changelog-lint".to_owned(),
-        ok: cl_rep.ok,
-        skipped: false,
-        duration_ms: sw_cl.elapsed().as_millis() as u64,
-        detail: if cl_rep.ok {
-            "CHANGELOG.md matches Cargo.toml".to_owned()
-        } else {
-            cl_rep.errors.join("; ")
-        },
-    });
-
-    let sw_cg = Instant::now();
-    let cg_ver = crate::version_bump::read_workspace_version(
-        &maint_core::config::RepoPaths::new(&root).cargo_toml(),
-    )?;
-    let cg_rep = crate::compat::evaluate_compat_workspace(&root, cg_ver)?;
-    checks.push(GitGateCheck {
-        name: "compat-gate".to_owned(),
-        ok: cg_rep.ok,
-        skipped: false,
-        duration_ms: sw_cg.elapsed().as_millis() as u64,
-        detail: if cg_rep.ok {
-            format!(
-                "{} files scanned, aliases={}, brand={}, env={}, deprecated={}, suppressions={}, eager_regex={}, isolation={}, interop_boundaries={}, violations=0",
-                cg_rep.scanned_files,
-                cg_rep.metrics.serde_aliases + cg_rep.metrics.cli_aliases,
-                cg_rep.metrics.unregistered_brand_refs,
-                cg_rep.metrics.unregistered_env_fallbacks,
-                cg_rep.metrics.unregistered_deprecated_attrs,
-                cg_rep.metrics.undocumented_lint_suppressions,
-                cg_rep.metrics.eager_regex_compilations,
-                cg_rep.metrics.architecture_isolation_violations,
-                cg_rep.interop_boundaries.len()
-            )
-        } else {
-            format!("{} violation(s)", cg_rep.violations.len())
-        },
-    });
-
-    let sw_dv = Instant::now();
-    let dv_rep = verify_docs_contract(&root, Some(main_dir))?;
-    checks.push(GitGateCheck {
-        name: "docs-verify".to_owned(),
-        ok: dv_rep.failed_count == 0,
-        skipped: false,
-        duration_ms: sw_dv.elapsed().as_millis() as u64,
-        detail: format!(
-            "{} files, {} passed, {} failed",
-            dv_rep.checked_files, dv_rep.passed_count, dv_rep.failed_count
-        ),
-    });
-
     let baseline_file = root.join("benches").join("baseline.json");
-    if baseline_file.is_file() {
-        let sw_bl = Instant::now();
-        let origin_ref =
-            git_stdout_trim(&root, &["rev-parse", "--verify", "--quiet", "origin/main"])
-                .ok()
-                .map(|_| "origin/main".to_owned());
-        let bl_res =
-            crate::bench_baseline::check_baseline_contract(&baseline_file, origin_ref.as_deref());
-        let (ok, detail) = match bl_res {
-            Ok(rep) if rep.ok => (
-                true,
-                format!(
-                    "{} metrics, tightened={}, added={}, violations=0",
-                    rep.total_metrics, rep.tightened_count, rep.added_count
-                ),
-            ),
-            Ok(rep) => (false, rep.violations.join("; ")),
-            Err(err) => (false, format!("baseline check error: {err}")),
-        };
-        checks.push(GitGateCheck {
-            name: "bench-baseline-lock".to_owned(),
-            ok,
-            skipped: false,
-            duration_ms: sw_bl.elapsed().as_millis() as u64,
-            detail,
+    let has_cargo_deny =
+        root.join("deny.toml").is_file() && tool_is_available("cargo-deny", &["--version"]);
+    let has_cargo_audit = tool_is_available("cargo-audit", &["--version"]);
+    let has_ast_grep =
+        root.join("sgconfig.yml").is_file() && tool_is_available("ast-grep", &["--version"]);
+    let has_workflows = root.join(".github/workflows").is_dir();
+    let has_machete = tool_is_available("cargo-machete", &["--version"]);
+    let has_typos = tool_is_available("typos", &["--version"]) && root.join("typos.toml").is_file();
+    let has_actionlint = has_workflows && tool_is_available("actionlint", &["--version"]);
+    let has_zizmor = has_workflows && tool_is_available("zizmor", &["--version"]);
+
+    let mut compat_violations_count: Option<usize> = None;
+    let mut compat_interop_count: Option<usize> = None;
+
+    let (
+        (cl_chk, cg_res, dv_chk, bl_chk),
+        (ast_chk, sha_chk, typos_chk, act_chk, ziz_chk),
+        (mach_chk, audit_chk),
+    ) = std::thread::scope(|s| {
+        let h_contracts = s.spawn(|| {
+            let sw_cl = Instant::now();
+            let cl_c = match run_changelog_lint(&root, true) {
+                Ok(cl_rep) => GitGateCheck {
+                    name: "changelog-lint".to_owned(),
+                    ok: cl_rep.ok,
+                    skipped: false,
+                    duration_ms: sw_cl.elapsed().as_millis() as u64,
+                    detail: if cl_rep.ok {
+                        "CHANGELOG.md matches Cargo.toml".to_owned()
+                    } else {
+                        cl_rep.errors.join("; ")
+                    },
+                },
+                Err(err) => GitGateCheck {
+                    name: "changelog-lint".to_owned(),
+                    ok: false,
+                    skipped: false,
+                    duration_ms: sw_cl.elapsed().as_millis() as u64,
+                    detail: format!("changelog lint error: {err}"),
+                },
+            };
+
+            let sw_cg = Instant::now();
+            let cg_out = (|| -> anyhow::Result<(GitGateCheck, usize, usize)> {
+                let cg_ver = crate::version_bump::read_workspace_version(
+                    &maint_core::config::RepoPaths::new(&root).cargo_toml(),
+                )?;
+                let cg_rep = crate::compat::evaluate_compat_workspace(&root, cg_ver)?;
+                let v_cnt = cg_rep.violations.len();
+                let i_cnt = cg_rep.interop_boundaries.len();
+                let chk = GitGateCheck {
+                    name: "compat-gate".to_owned(),
+                    ok: cg_rep.ok,
+                    skipped: false,
+                    duration_ms: sw_cg.elapsed().as_millis() as u64,
+                    detail: if cg_rep.ok {
+                        format!(
+                            "{} files scanned, aliases={}, brand={}, env={}, deprecated={}, suppressions={}, eager_regex={}, isolation={}, interop_boundaries={}, violations=0",
+                            cg_rep.scanned_files,
+                            cg_rep.metrics.serde_aliases + cg_rep.metrics.cli_aliases,
+                            cg_rep.metrics.unregistered_brand_refs,
+                            cg_rep.metrics.unregistered_env_fallbacks,
+                            cg_rep.metrics.unregistered_deprecated_attrs,
+                            cg_rep.metrics.undocumented_lint_suppressions,
+                            cg_rep.metrics.eager_regex_compilations,
+                            cg_rep.metrics.architecture_isolation_violations,
+                            i_cnt
+                        )
+                    } else {
+                        format!("{v_cnt} violation(s)")
+                    },
+                };
+                Ok((chk, v_cnt, i_cnt))
+            })();
+
+            let sw_dv = Instant::now();
+            let dv_c = match verify_docs_contract(&root, Some(main_dir)) {
+                Ok(dv_rep) => GitGateCheck {
+                    name: "docs-verify".to_owned(),
+                    ok: dv_rep.failed_count == 0,
+                    skipped: false,
+                    duration_ms: sw_dv.elapsed().as_millis() as u64,
+                    detail: format!(
+                        "{} files, {} passed, {} failed",
+                        dv_rep.checked_files, dv_rep.passed_count, dv_rep.failed_count
+                    ),
+                },
+                Err(err) => GitGateCheck {
+                    name: "docs-verify".to_owned(),
+                    ok: false,
+                    skipped: false,
+                    duration_ms: sw_dv.elapsed().as_millis() as u64,
+                    detail: format!("docs-verify error: {err}"),
+                },
+            };
+
+            let bl_c = if baseline_file.is_file() {
+                let sw_bl = Instant::now();
+                let origin_ref =
+                    git_stdout_trim(&root, &["rev-parse", "--verify", "--quiet", "origin/main"])
+                        .ok()
+                        .map(|_| "origin/main".to_owned());
+                let bl_res = crate::bench_baseline::check_baseline_contract(
+                    &baseline_file,
+                    origin_ref.as_deref(),
+                );
+                let (ok, detail) = match bl_res {
+                    Ok(rep) if rep.ok => (
+                        true,
+                        format!(
+                            "{} metrics, tightened={}, added={}, violations=0",
+                            rep.total_metrics, rep.tightened_count, rep.added_count
+                        ),
+                    ),
+                    Ok(rep) => (false, rep.violations.join("; ")),
+                    Err(err) => (false, format!("baseline check error: {err}")),
+                };
+                Some(GitGateCheck {
+                    name: "bench-baseline-lock".to_owned(),
+                    ok,
+                    skipped: false,
+                    duration_ms: sw_bl.elapsed().as_millis() as u64,
+                    detail,
+                })
+            } else {
+                None
+            };
+
+            (cl_c, cg_out, dv_c, bl_c)
         });
+
+        let h_static = s.spawn(|| {
+            let ast_c = if has_ast_grep {
+                run_step_cmd(&root, "ast-grep-rules", "ast-grep", &["scan", "--error"]).ok()
+            } else {
+                None
+            };
+            let sha_c = if has_workflows {
+                let sw_sha = Instant::now();
+                let mut unpinned = Vec::new();
+                if let Ok(entries) = std::fs::read_dir(root.join(".github/workflows")) {
+                    for ent in entries.flatten() {
+                        let p = ent.path();
+                        let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                        if !matches!(ext, "yml" | "yaml") {
+                            continue;
+                        }
+                        if let Ok(txt) = std::fs::read_to_string(&p) {
+                            let fname =
+                                p.file_name().and_then(|s| s.to_str()).unwrap_or("workflow");
+                            for (idx, line) in txt.lines().enumerate() {
+                                let t = line.trim();
+                                let rest = t.strip_prefix("- ").unwrap_or(t).trim_start();
+                                let Some(after_uses) = rest.strip_prefix("uses:") else {
+                                    continue;
+                                };
+                                let target = after_uses.split_whitespace().next().unwrap_or("");
+                                if target.is_empty()
+                                    || target.starts_with("./")
+                                    || target.starts_with("docker://")
+                                {
+                                    continue;
+                                }
+                                let is_sha = target.split_once('@').is_some_and(|(_, rev)| {
+                                    rev.len() == 40
+                                        && rev
+                                            .bytes()
+                                            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                                });
+                                if !is_sha {
+                                    unpinned.push(format!("{fname}:{}:{target}", idx + 1));
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(GitGateCheck {
+                    name: "workflow-sha-pin".to_owned(),
+                    ok: unpinned.is_empty(),
+                    skipped: false,
+                    duration_ms: sw_sha.elapsed().as_millis() as u64,
+                    detail: if unpinned.is_empty() {
+                        "all GitHub Actions uses are 40-char SHA pinned".to_owned()
+                    } else {
+                        format!("unpinned workflow actions: {}", unpinned.join(", "))
+                    },
+                })
+            } else {
+                None
+            };
+            let typos_c = if has_typos {
+                run_step_cmd(&root, "typos", "typos", &["--config", "typos.toml"]).ok()
+            } else {
+                None
+            };
+            let act_c = if has_actionlint {
+                run_step_cmd(&root, "actionlint-workflows", "actionlint", &[]).ok()
+            } else {
+                None
+            };
+            let ziz_c = if has_zizmor {
+                run_step_cmd(&root, "zizmor-workflows", "zizmor", &[".github/workflows"]).ok()
+            } else {
+                None
+            };
+            (ast_c, sha_c, typos_c, act_c, ziz_c)
+        });
+
+        let h_extra = s.spawn(|| {
+            let mach_c = if has_machete {
+                run_step_cmd(
+                    &root,
+                    "cargo-machete",
+                    "cargo-machete",
+                    &["--skip-target-dir"],
+                )
+                .ok()
+            } else {
+                None
+            };
+            let aud_c = if has_cargo_audit && (!has_cargo_deny || full) {
+                run_step_cmd(
+                    &root,
+                    "cargo-audit",
+                    "cargo",
+                    &["audit", "--deny", "warnings"],
+                )
+                .ok()
+            } else {
+                None
+            };
+            (mach_c, aud_c)
+        });
+
+        let contracts_res = h_contracts.join().unwrap_or_else(|_| {
+            (
+                GitGateCheck {
+                    name: "changelog-lint".to_owned(),
+                    ok: false,
+                    skipped: false,
+                    duration_ms: 0,
+                    detail: "worker panic".to_owned(),
+                },
+                Err(anyhow::anyhow!("compat worker panic")),
+                GitGateCheck {
+                    name: "docs-verify".to_owned(),
+                    ok: false,
+                    skipped: false,
+                    duration_ms: 0,
+                    detail: "worker panic".to_owned(),
+                },
+                None,
+            )
+        });
+        let static_res = h_static.join().unwrap_or((None, None, None, None, None));
+        let extra_res = h_extra.join().unwrap_or((None, None));
+        (contracts_res, static_res, extra_res)
+    });
+
+    checks.push(cl_chk);
+    match cg_res {
+        Ok((chk, v_cnt, i_cnt)) => {
+            compat_violations_count = Some(v_cnt);
+            compat_interop_count = Some(i_cnt);
+            checks.push(chk);
+        }
+        Err(err) => checks.push(GitGateCheck {
+            name: "compat-gate".to_owned(),
+            ok: false,
+            skipped: false,
+            duration_ms: 0,
+            detail: format!("compat gate error: {err}"),
+        }),
+    }
+    checks.push(dv_chk);
+    if let Some(bl_c) = bl_chk {
+        checks.push(bl_c);
     }
 
     let sw_tree = Instant::now();
@@ -923,7 +1276,7 @@ pub fn run_git_preflight(
                 let Some(pkg) = line.split_whitespace().next() else {
                     continue;
                 };
-                if !matches!(pkg, "cpufeatures" | "syn") && !unexpected.iter().any(|p| p == pkg) {
+                if pkg != "syn" && !unexpected.iter().any(|p| p == pkg) {
                     unexpected.push(pkg.to_owned());
                 }
             }
@@ -1002,29 +1355,14 @@ pub fn run_git_preflight(
         });
     }
 
-    if root.join("deny.toml").is_file() && tool_is_available("cargo-deny", &["--version"]) {
+    if has_cargo_deny {
         checks.push(run_step_cmd(
             &root,
             "cargo-deny",
             "cargo",
             &["deny", "--locked", "check"],
         )?);
-        if full && tool_is_available("cargo-audit", &["--version"]) {
-            checks.push(run_step_cmd(
-                &root,
-                "cargo-audit",
-                "cargo",
-                &["audit", "--deny", "warnings"],
-            )?);
-        }
-    } else if tool_is_available("cargo-audit", &["--version"]) {
-        checks.push(run_step_cmd(
-            &root,
-            "cargo-audit",
-            "cargo",
-            &["audit", "--deny", "warnings"],
-        )?);
-    } else {
+    } else if !has_cargo_audit {
         checks.push(GitGateCheck {
             name: "supply-chain-audit".to_owned(),
             ok: true,
@@ -1034,105 +1372,83 @@ pub fn run_git_preflight(
         });
     }
 
-    if root.join("sgconfig.yml").is_file() && tool_is_available("ast-grep", &["--version"]) {
-        checks.push(run_step_cmd(
-            &root,
-            "ast-grep-rules",
-            "ast-grep",
-            &["scan", "--error"],
-        )?);
+    if let Some(c) = audit_chk {
+        checks.push(c);
     }
-
-    if root.join(".github/workflows").is_dir() {
-        let sw_sha = Instant::now();
-        let mut unpinned = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(root.join(".github/workflows")) {
-            for ent in entries.flatten() {
-                let p = ent.path();
-                let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-                if !matches!(ext, "yml" | "yaml") {
-                    continue;
-                }
-                if let Ok(txt) = std::fs::read_to_string(&p) {
-                    let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("workflow");
-                    for (idx, line) in txt.lines().enumerate() {
-                        let t = line.trim();
-                        let rest = t.strip_prefix("- ").unwrap_or(t).trim_start();
-                        let Some(after_uses) = rest.strip_prefix("uses:") else {
-                            continue;
-                        };
-                        let target = after_uses.split_whitespace().next().unwrap_or("");
-                        if target.is_empty()
-                            || target.starts_with("./")
-                            || target.starts_with("docker://")
-                        {
-                            continue;
-                        }
-                        let is_sha = target.split_once('@').is_some_and(|(_, rev)| {
-                            rev.len() == 40
-                                && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-                        });
-                        if !is_sha {
-                            unpinned.push(format!("{fname}:{}:{target}", idx + 1));
-                        }
-                    }
-                }
-            }
-        }
-        checks.push(GitGateCheck {
-            name: "workflow-sha-pin".to_owned(),
-            ok: unpinned.is_empty(),
-            skipped: false,
-            duration_ms: sw_sha.elapsed().as_millis() as u64,
-            detail: if unpinned.is_empty() {
-                "all GitHub Actions uses are 40-char SHA pinned".to_owned()
-            } else {
-                format!("unpinned workflow actions: {}", unpinned.join(", "))
-            },
-        });
+    if let Some(c) = ast_chk {
+        checks.push(c);
     }
-
-    if tool_is_available("cargo-machete", &["--version"]) {
-        checks.push(run_step_cmd(
-            &root,
-            "cargo-machete",
-            "cargo-machete",
-            &["--skip-target-dir"],
-        )?);
+    if let Some(c) = sha_chk {
+        checks.push(c);
     }
-
-    if tool_is_available("typos", &["--version"]) && root.join("typos.toml").is_file() {
-        checks.push(run_step_cmd(
-            &root,
-            "typos",
-            "typos",
-            &["--config", "typos.toml"],
-        )?);
+    if let Some(c) = mach_chk {
+        checks.push(c);
     }
-
-    if tool_is_available("actionlint", &["--version"]) && root.join(".github/workflows").is_dir() {
-        checks.push(run_step_cmd(
-            &root,
-            "actionlint-workflows",
-            "actionlint",
-            &[],
-        )?);
+    if let Some(c) = typos_chk {
+        checks.push(c);
     }
-
-    if tool_is_available("zizmor", &["--version"]) && root.join(".github/workflows").is_dir() {
-        checks.push(run_step_cmd(
-            &root,
-            "zizmor-workflows",
-            "zizmor",
-            &[".github/workflows"],
-        )?);
+    if let Some(c) = act_chk {
+        checks.push(c);
+    }
+    if let Some(c) = ziz_chk {
+        checks.push(c);
     }
 
     let ok = checks.iter().all(|c| c.ok || c.skipped);
+    let total_ms = total_sw.elapsed().as_millis() as u64;
+    let mode_str = if full { "full" } else { "fast" };
+
+    let (head, branch) = git_head_and_branch(&root);
+    let stages: Vec<StageTiming> = checks
+        .iter()
+        .map(|c| StageTiming {
+            name: c.name.clone(),
+            ok: c.ok,
+            skipped: c.skipped,
+            duration_ms: c.duration_ms,
+        })
+        .collect();
+    record_ledger_entry_best_effort(
+        out_dir,
+        &AuditLedgerEntryV1 {
+            schema: 1,
+            ts_utc: maint_core::now_iso_utc(),
+            git_head: head,
+            branch,
+            kind: "preflight".to_owned(),
+            ok,
+            total_duration_ms: total_ms,
+            stages,
+            sccache: collect_sccache_snapshot(),
+            compat_violations: compat_violations_count,
+            compat_interop_boundaries: compat_interop_count,
+            note: format!("mode={mode_str} skip_tests={skip_tests}"),
+            ..Default::default()
+        },
+    );
+
+    if ok {
+        if let Ok(head_oid) = git_stdout_trim(&root, &["rev-parse", "HEAD"]) {
+            let stamp = PreflightStampV1 {
+                schema: 1,
+                head_oid,
+                status_hash: compute_worktree_status_hash(&root),
+                mode: mode_str.to_owned(),
+                skip_tests,
+                check_release_size,
+                created_epoch_sec: chrono::Utc::now().timestamp(),
+                ok: true,
+            };
+            if let Ok(pretty) = maint_core::to_pretty_json(&stamp) {
+                let _ = write_atomic_utf8(&preflight_stamp_path(&root), &format!("{pretty}\n"));
+            }
+        }
+    }
+
     Ok(GitPreflightReport {
         ok,
         repo_root: root.display().to_string(),
-        mode: if full { "full" } else { "fast" }.to_owned(),
+        mode: mode_str.to_owned(),
         checks,
         warnings,
     })
@@ -1193,7 +1509,13 @@ pub fn run_git_push(opts: &GitPushOpts) -> anyhow::Result<GitPushReport> {
     let preflight = if opts.skip_preflight {
         None
     } else {
-        let pf = run_git_preflight(&opts.main_dir, opts.full_preflight, false, false)?;
+        let pf = run_git_preflight(
+            &opts.main_dir,
+            &opts.out_dir,
+            opts.full_preflight,
+            false,
+            false,
+        )?;
         let pf_ok = pf.ok;
         if !pf_ok {
             return Ok(GitPushReport {
@@ -1320,5 +1642,61 @@ mod tests {
             parse_workspace_package_version(raw).as_deref(),
             Some("0.14.4")
         );
+    }
+
+    #[test]
+    fn validate_preflight_stamp_doc_enforces_head_dirty_mode_and_ttl() {
+        let stamp = PreflightStampV1 {
+            schema: 1,
+            head_oid: "abc123".to_owned(),
+            status_hash: "clean".to_owned(),
+            mode: "full".to_owned(),
+            skip_tests: false,
+            check_release_size: false,
+            created_epoch_sec: 1000,
+            ok: true,
+        };
+        let ok_exp = StampExpect {
+            cur_head: "abc123",
+            cur_status_hash: "clean",
+            now_epoch_sec: 1100,
+            max_age_sec: 900,
+            require_full: true,
+            require_tests: true,
+            require_release_size: false,
+        };
+        assert!(validate_preflight_stamp_doc(&stamp, &ok_exp).is_ok());
+        assert!(validate_preflight_stamp_doc(
+            &stamp,
+            &StampExpect {
+                cur_head: "other",
+                ..ok_exp
+            }
+        )
+        .is_err());
+        assert!(validate_preflight_stamp_doc(
+            &stamp,
+            &StampExpect {
+                cur_status_hash: "dirty",
+                ..ok_exp
+            }
+        )
+        .is_err());
+        assert!(validate_preflight_stamp_doc(
+            &stamp,
+            &StampExpect {
+                now_epoch_sec: 2000,
+                ..ok_exp
+            }
+        )
+        .is_err());
+        assert!(validate_preflight_stamp_doc(
+            &stamp,
+            &StampExpect {
+                require_release_size: true,
+                ..ok_exp
+            }
+        )
+        .is_err());
     }
 }

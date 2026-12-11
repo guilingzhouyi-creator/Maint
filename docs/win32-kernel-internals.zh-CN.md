@@ -2,7 +2,7 @@
 
 > [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [演进编年史](evolution-and-architecture.zh-CN.md)
 >
-> 最后验证：2026-12-09（`v1.0.0`）
+> 最后验证：2026-12-12（`v2.4.0`）
 >
 > **`Maint`**（前身仓库标识 `pc-maintenance-rs`）的全部平台相关系统调用严格收敛于 `crates/maint-win32`，保证 `crates/maint-core` 纯 OS 无关，并直连 NT Native API、PDH、DXGI、COM、NVML、WOF、Restart Manager、VirtDisk、`icu.dll`、IP Helper 与 AVX2/SSE2 内联指令。
 
@@ -41,7 +41,7 @@
 
 - **顶层快速枚举（`list_top_level_entries_win32`）**：单遍 `FindFirstFileExW(LARGE_FETCH)` 一次获取文件名、属性、体积与 `FILETIME`（`%TEMP%` 提速 **18.9 倍**：`2005 ms -> 106 ms`）。
 - **统一原生 `NtQueryDirectoryFileEx` 工作窃取（`walk_kernel_tree_with`、`get_dir_stats_kernel`、`probe_dir_hotspot_tree`）**：直连 `ntdll!NtQueryDirectoryFileEx` 与纯 UTF-16 `\\?\` `crossbeam_deque` 队列，零分配透传 `KernelEntryRef::depth`，并在 `ops.rs`、`find_dangling_reparse_points` 与 `ProbeIR` 中用 `symlink_metadata_long_safe` + 显式迭代栈（512 层防环上限）安全覆盖 `>260` 字符超长路径；不看父路径时通过 `NEEDS_PARENT_DIR = false` 跳过 `PathBuf` 解码，内置云盘存根守卫、`VOLUME_SERIAL_CACHE` 以及 64 分片硬链接去重的单遍多层级热点钻取引擎（`probe_dir_hotspot_tree` / `select_adaptive_hotspot_nodes`）。
-- **MFT FRN Arena 与粘性 USN 游标**：高权限 NTFS 卷通过 `MFT_ENUM_DATA_V0` 构建前缀压缩 `MftArenaIndex`（`stat_mft_parent_dirs_batch` 及跨任意深度 $O(N)$ `find_paths_by_leaf_names` 叶名定位）；`< 0.1 ms` `FSCTL_QUERY_USN_JOURNAL` 游标追踪脏分区，ReFS 卷使用异步 `RefsDirWatcher`（`ReadDirectoryChangesW` + `OVERLAPPED` + `CancelIoEx`）。
+- **MFT FRN Arena 与粘性 USN 游标**：高权限 NTFS 卷通过 `MFT_ENUM_DATA_V0` 配合线程局部 `MFT_ENUM_SLAB` 复用构建前缀压缩 `MftArenaIndex`（`stat_mft_parent_dirs_batch` 及跨任意深度 $O(N)$ `find_paths_by_leaf_names` 叶名定位）；`< 0.1 ms` `FSCTL_QUERY_USN_JOURNAL` 游标追踪脏分区，ReFS 卷使用异步 `RefsDirWatcher`（`ReadDirectoryChangesW` + `OVERLAPPED` + `CancelIoEx`）。
 
 ### 无损压缩、稀疏打孔、CoW 去重与离线 VHDX
 
@@ -56,7 +56,7 @@
 
 - **Restart Manager 锁源定位（`lock_probe.rs`）**：调用 `rstrtmgr.dll`（`RmStartSession` / `RmGetList`）精确返回占用文件的 `PID` 与应用类型。
 - **服务暂停轮询与计划任务 COM 剪枝（`services.rs`、`win_tasks.rs`）**：`ScopedServicePauseGuard` 轮询 `QueryServiceStatusEx`；`query_user_and_custom_tasks` 遍历计划任务时直接裁剪 `\Microsoft\*` 系统目录，显著压低非系统任务巡检耗时。
-- **DriverStore 与 MSI 孤立包审计（`sys_store_audit.rs`）**：联合核对 `msi.dll`（`MsiEnumProductsExW`）、`%WINDIR%\Installer` 与 `%WINDIR%\INF\oem*.inf`（`SetupGetInfDriverStoreLocationW`，主路径零 `pnputil.exe` 子进程），支撑 `A16`/`A17` 只读发现与白名单 `maint uac-batch` 隔离。
+- **DriverStore 与 MSI 孤立包审计（`sys_store_audit.rs`）**：联合核对 `msi.dll`（`MsiEnumProductsExW`）、`%WINDIR%\Installer` 与原生 `DriverDatabase\DeviceIds` 注册表 + `%WINDIR%\INF\oem*.inf` 解析（零 `pnputil.exe` 子进程、免受系统语言本地化文本影响），支撑 `A16`/`A17` 只读发现与白名单 `maint uac-batch` 隔离。
 - **伴生环境注入与 SHA-256 进程别名（`companion.rs`）**：`exec_companion_command_with_env` 以 `CREATE_NO_WINDOW` 注入 `CompanionSpawnEnv`，`ensure_process_aliases` 优先用 NTFS 硬链接、跨卷回退原子复制同步 `source_exe -> alias_exe` 并校验内容 SHA-256。
 
 ---
@@ -82,7 +82,7 @@
 | `refs_clone.rs` | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | 零拷贝 ReFS CoW 去重 | 边缘 + 全量哈希 + `PathPrefixTrie` 防线 |
 | `vhd_compact.rs` | `OpenVirtualDisk`、`CompactVirtualDisk` (`virtdisk.dll`) | 离线 VHDX 紧缩 | 零 `diskpart.exe` 脚本 |
 | `lock_probe.rs` | `RmStartSession`、`RmRegisterResources`、`RmGetList` | 文件锁源进程归因 | 精确回报占用 PID 与应用名 |
-| `sys_store_audit.rs` | `MsiEnumProductsExW`、`SetupGetInfDriverStoreLocationW` | T3 MSI 与 `oem*.inf` 孤立审计 | 主路径零 `pnputil.exe` 子进程 |
+| `sys_store_audit.rs` | `MsiEnumProductsExW`、注册表 `DriverDatabase` + `oem*.inf` | 语言无关 T3 MSI 与驱动仓库审计 | 主路径零 `pnputil.exe` 子进程 |
 | `companion.rs` | `CreateProcessW`（`CREATE_NO_WINDOW`）、`CreateHardLinkW` | `CompanionSpawnEnv` + SHA-256 `ensure_process_aliases` | 硬链接优先 + 跨卷原子复制 |
 | `win_tasks.rs` | Task Scheduler COM（`ITaskService`、`ITaskFolder`） | `query_user_and_custom_tasks`、生命周期与健康 | 早期裁剪 `\Microsoft\*` 系统子树 |
 | `simd_utf16.rs` | `AVX2`（`ymm`）/ `SSE2`（`xmm`）内联指令 | 高速 ASCII 校验与 UTF-16 折算 | 封顶 `AVX2` |

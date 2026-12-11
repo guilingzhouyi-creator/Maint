@@ -2,7 +2,7 @@
 
 > [English](win32-kernel-internals.md) · [简体中文](win32-kernel-internals.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Evolution Chronicle](evolution-and-architecture.md)
 >
-> Last Verified: 2026-12-09 (`v1.0.0`)
+> Last Verified: 2026-12-12 (`v2.4.0`)
 >
 > All Windows-specific syscalls in **`Maint`** *(formerly `pc-maintenance-rs`)* live inside `crates/maint-win32`, keeping `crates/maint-core` OS-agnostic while binding directly to NT Native APIs, PDH, DXGI, COM, NVML, WOF, Restart Manager, VirtDisk, `icu.dll`, IP Helper, and AVX2/SSE2 intrinsics.
 
@@ -41,7 +41,7 @@
 
 - **Top-level fast enumeration (`list_top_level_entries_win32`)**: Single-pass `FindFirstFileExW(LARGE_FETCH)` collects names, dirs, sizes, and `FILETIME` (`18.9x` faster on `%TEMP%`: `2005 ms -> 106 ms`).
 - **Unified `NtQueryDirectoryFileEx` work-stealing walk (`walk_kernel_tree_with`, `get_dir_stats_kernel`, `probe_dir_hotspot_tree`)**: Calls native `ntdll!NtQueryDirectoryFileEx` over pure UTF-16 `\\?\` `crossbeam_deque` queues, passes zero-alloc `KernelEntryRef::depth` directly to sinks, enforces `symlink_metadata_long_safe` + explicit iterative stacks (512-depth guard) across `ops.rs` / `find_dangling_reparse_points` / `ProbeIR` for `>260`-character paths, skips UTF-16→`PathBuf` decoding when `DirVisitSink::NEEDS_PARENT_DIR = false`, guards cloud placeholders (`FILE_ATTR_CLOUD_PLACEHOLDER_MASK`), caches volume serials lock-free in `VOLUME_SERIAL_CACHE`, and powers single-pass 64-shard hardlink-deduped multi-level drill-down (`probe_dir_hotspot_tree` / `select_adaptive_hotspot_nodes`).
-- **MFT FRN arena & sticky USN cursors**: Elevated NTFS volumes enumerate `MFT_ENUM_DATA_V0` into `MftArenaIndex` (`stat_mft_parent_dirs_batch` + O(N) `find_paths_by_leaf_names` arbitrary-depth lookup); `< 0.1 ms` `FSCTL_QUERY_USN_JOURNAL` cursors track per-volume dirty zones while ReFS Dev Drives use async `RefsDirWatcher` (`ReadDirectoryChangesW` + `OVERLAPPED` + `CancelIoEx`).
+- **MFT FRN arena & sticky USN cursors**: Elevated NTFS volumes enumerate `MFT_ENUM_DATA_V0` using thread-local `MFT_ENUM_SLAB` reuse into `MftArenaIndex` (`stat_mft_parent_dirs_batch` + O(N) `find_paths_by_leaf_names` arbitrary-depth lookup); `< 0.1 ms` `FSCTL_QUERY_USN_JOURNAL` cursors track per-volume dirty zones while ReFS Dev Drives use async `RefsDirWatcher` (`ReadDirectoryChangesW` + `OVERLAPPED` + `CancelIoEx`).
 
 ### Compression, Sparse Hole Punching, CoW Dedup & VHDX
 
@@ -56,7 +56,7 @@
 
 - **Restart Manager (`lock_probe.rs`)**: Uses `rstrtmgr.dll` (`RmStartSession` / `RmGetList`) to attribute exact locking PIDs and app types when `clean` hits active handles.
 - **Scoped service pause & Task Scheduler COM pruning (`services.rs`, `win_tasks.rs`)**: `ScopedServicePauseGuard` polls `QueryServiceStatusEx`; `query_user_and_custom_tasks` prunes `\Microsoft\*` subtrees early during COM enumeration so non-system task inspection avoids system-task overhead.
-- **DriverStore & MSI orphan audits (`sys_store_audit.rs`)**: Cross-checks `msi.dll` (`MsiEnumProductsExW`) against `%WINDIR%\Installer` and `%WINDIR%\INF\oem*.inf` (`SetupGetInfDriverStoreLocationW`, no `pnputil.exe` subprocesses on primary path) for `A16`/`A17` findings and allowlisted `maint uac-batch` quarantine.
+- **DriverStore & MSI orphan audits (`sys_store_audit.rs`)**: Cross-checks `msi.dll` (`MsiEnumProductsExW`) against `%WINDIR%\Installer` and enumerates published `%WINDIR%\INF\oem*.inf` entries natively via Registry `DriverDatabase\DeviceIds` + INF parsing (no `pnputil.exe` subprocesses or OS-locale text scraping) for `A16`/`A17` findings and allowlisted `maint uac-batch` quarantine.
 - **Companion env & SHA-256 process aliases (`companion.rs`)**: `exec_companion_command_with_env` injects `CompanionSpawnEnv` (`CREATE_NO_WINDOW`), while `ensure_process_aliases` keeps isolated `alias_exe` binaries SHA-256 synchronized to `source_exe` via NTFS hardlinks or atomic cross-volume copy.
 
 ---
@@ -82,7 +82,7 @@
 | `refs_clone.rs` | `FSCTL_DUPLICATE_EXTENTS_TO_FILE` | Zero-copy ReFS CoW deduplication | Edge + full hash + `PathPrefixTrie` guard |
 | `vhd_compact.rs` | `OpenVirtualDisk`, `CompactVirtualDisk` (`virtdisk.dll`) | Offline VHDX compaction | Zero `diskpart.exe` scripts |
 | `lock_probe.rs` | `RmStartSession`, `RmRegisterResources`, `RmGetList` | File-lock PID attribution | Actionable blocker telemetry |
-| `sys_store_audit.rs` | `MsiEnumProductsExW`, `SetupGetInfDriverStoreLocationW` | T3 MSI & `oem*.inf` orphan audits | Zero `pnputil.exe` subprocesses |
+| `sys_store_audit.rs` | `MsiEnumProductsExW`, Registry `DriverDatabase` + `oem*.inf` | Locale-independent T3 MSI & DriverStore audits | Zero `pnputil.exe` subprocesses |
 | `companion.rs` | `CreateProcessW` (`CREATE_NO_WINDOW`), `CreateHardLinkW` | `CompanionSpawnEnv` + SHA-256 `ensure_process_aliases` | Hardlink first + atomic cross-volume copy |
 | `win_tasks.rs` | Task Scheduler COM (`ITaskService`, `ITaskFolder`) | `query_user_and_custom_tasks`, lifecycle & health | Early `\Microsoft\*` subtree pruning |
 | `simd_utf16.rs` | `AVX2` (`ymm`) / `SSE2` (`xmm`) intrinsics | Fast ASCII check & UTF-16 case folding | Capped at `AVX2` |

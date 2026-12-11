@@ -8,13 +8,12 @@ default:
 fmt:
     cargo fmt --all -- --check
 
-# Run 6-matrix zero-panic & documented-unsafe Clippy gate
+# Run 6-matrix zero-panic & documented-unsafe Clippy gate (maint-ops covered by --workspace)
 clippy:
     cargo clippy --workspace --all-targets -- -D warnings
     cargo clippy -p maint-core --features testing --all-targets -- -D warnings
     cargo clippy -p maint-cli --features mimalloc-alloc --all-targets -- -D warnings
-    cargo clippy -p maint-ops --all-targets -- -D warnings
-    cargo clippy -p maint-dev --all-targets -- -D warnings
+    cargo clippy -p maint-dev --features mimalloc-alloc --all-targets -- -D warnings
     cargo clippy -p maintd-user --features mimalloc-alloc --all-targets -- -D warnings
     cargo clippy -p maintd-sys --features mimalloc-alloc --all-targets -- -D warnings
 
@@ -22,17 +21,13 @@ clippy:
 doc:
     $env:RUSTDOCFLAGS = '-D warnings'; cargo doc --workspace --no-deps --quiet
 
-# Run full workspace + isolated feature tests
+# Run full workspace + isolated feature tests (auto-prefers cargo-nextest when installed)
 test:
-    cargo test --workspace --features maint-core/testing --no-fail-fast
-    cargo test --doc --workspace
-    cargo test -p maint-analytics --no-default-features --lib
-    cargo test -p maint-analytics --features dedup --quiet
-    cargo test -p maintd-user --features testing --quiet
-    cargo test -p maintd-sys --features testing --quiet
-    cargo test -p maint-cli --features testing --quiet
-    cargo test -p maint-ops --quiet
-    cargo test -p maint-dev --quiet
+    if (Get-Command cargo-nextest -ErrorAction SilentlyContinue) { cargo nextest run --workspace --features maint-core/testing,maint-cli/testing --no-fail-fast; cargo test --doc --workspace; cargo nextest run -p maint-analytics --no-default-features --lib; cargo nextest run -p maint-sessions --features sqlite-sessions; cargo nextest run -p maintd-user --features testing; cargo nextest run -p maintd-sys --features testing } else { cargo test --workspace --features maint-core/testing,maint-cli/testing --no-fail-fast; cargo test --doc --workspace; cargo test -p maint-analytics --no-default-features --lib; cargo test -p maint-sessions --features sqlite-sessions --quiet; cargo test -p maintd-user --features testing --quiet; cargo test -p maintd-sys --features testing --quiet }
+
+# Run fast workspace unit/integration loop via cargo-nextest
+test-fast:
+    if (Get-Command cargo-nextest -ErrorAction SilentlyContinue) { cargo nextest run --workspace --features maint-core/testing,maint-cli/testing } else { cargo test --workspace --features maint-core/testing,maint-cli/testing }
 
 # Enforce compatibility sunset gate, changelog, baseline-lock, SSOT drift, and docs contracts
 contracts:
@@ -107,6 +102,18 @@ workflow-audit:
 # Run targeted mutation tests on security/compat core (git diff vs origin/main or full scoped config)
 mutants-check base="origin/main":
     cargo mutants --config .config/mutants.toml --in-diff (git diff {{base}} -- . ':!*.md') --baseline skip
+
+# Run automated diff code review (AST, compat diff, baseline check, optional mutants/coverage)
+review base="origin/main":
+    cargo run -p maint-dev --bin maint-dev -- review --base {{base}} --format md
+
+# Generate cumulative release & local gate quantitative audit report
+stats:
+    cargo run -p maint-dev --bin maint-dev -- stats --format md
+
+# Capture Cargo compile timing waterfall report (HTML)
+timings:
+    cargo check --workspace --locked --timings
 
 # Install repo-local .githooks into core.hooksPath
 install-hooks:

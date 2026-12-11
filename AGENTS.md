@@ -1,6 +1,6 @@
 # AI Agent Repository Guide — `Maint` (`AGENTS.md`)
 
-[Docs Hub](docs/README.md) · [Agent Guide (EN)](docs/agent-guide.md) · [导读 (zh-CN)](docs/agent-guide.zh-CN.md) · [Telemetry & MCP Contract](docs/agent-telemetry-contract.md) · Last Verified: 2026-12-11 (`v2.0.0`)
+[Docs Hub](docs/README.md) · [Agent Guide (EN)](docs/agent-guide.md) · [导读 (zh-CN)](docs/agent-guide.zh-CN.md) · [Telemetry & MCP Contract](docs/agent-telemetry-contract.md) · Last Verified: 2026-12-12 (`v2.4.0`)
 
 `Maint` is a Windows 10/11 x64 Pure-Rust host maintenance, storage optimization, telemetry, network/timezone orchestration, and local governance suite with an AI-agent CLI and cold-start stdio MCP 2.0 server (`policy.json` / `network.json` / `logging-policy.json` default neutral; host overrides belong in `<MAINT_HOME>\config\*.local.json` including `catalog-overrides.local.json`, with `.bak` snapshots isolated in `<out_dir>\backups\config\`).
 
@@ -11,7 +11,7 @@
 | `maint.exe` | Default (`sqlite-sessions`) | CLI, `mcp-serve`, `deploy`, `verify-prod`, `uac-batch`, `tasks`, `companion` | **Yes** (`<MAINT_HOME>\bin\maint.exe`) |
 | `maintd-user.exe` | Minimal (`default-features = false` on `maint-analytics`) | Windowless Medium-IL daemon + `--bg-exec` | **Yes** |
 | `maintd-sys.exe` | Minimal Win32/Core only | Windowless High-IL supervisor + `--bg-doh-nudge` | **Yes** |
-| `maint-dev.exe` / Tests | Separate `maint-dev` crate / `--features testing` | Dev tooling (`release`, `bench`, `changelog`, `git`) / `self-test` & mocks | **No** (`verify-prod` rejects test routes) |
+| `maint-dev.exe` / Tests | Separate `maint-dev` crate / `--features testing` | Dev tooling (`review`, `stats`, `docs-verify`, `release`, `bench`, `compat`, `changelog`, `git`) / `self-test` & mocks | **No** (`verify-prod` rejects test routes) |
 
 - Never run `cargo build --workspace --release --bins` as one unified build for prod — build `maint`, `maintd-user`, and `maintd-sys` per package to keep `maintd-user.exe` feature-isolated.
 
@@ -23,9 +23,9 @@
 - `crates/maint-analytics`: Scoped 4-zone audit, AutoGC, Governor, `blake3`/ReFS dedup (`dedup` feature), compact logs, T0 `facade/`, and headless CloudEvents/OpenMetrics/OTLP/SSE telemetry (callers depend directly on `maint-sessions`).
 - `crates/maint-ops`: Mutating operations facade (`agent_ops`, `companion`, `config`, `config_doctor`, `deploy`, `manual`, `net_stacks`, `tasks`, `uac_worker`, `verify`, `mcp/` backend engine).
 - `crates/maint-cli`: Thin CLI frontend (`maint.exe`, zero-dep `cli_parser` + streaming + concurrent stdio MCP 2.0 runtime).
-- `crates/maint-dev`: Non-production developer tooling crate (`maint-dev.exe`, `compat/`, `bench`, `changelog`, `git`, `release`).
+- `crates/maint-dev`: Non-production developer tooling crate (`maint-dev.exe`, `compat/`, `bench`, `review`, `audit_ledger`/`stats`, `changelog`, `git`, `release`).
 - `crates/maintd-user` & `crates/maintd-sys`: Windowless Dual-IL background daemons (`maintd-user` split across `cli`/`state`/`governor_tick`/`tz_proxy_tick`/`task_watch`/`companion_loop`, `maintd-sys` split across `cli`/`state`/`rescue`/`main`).
-- `benches/baseline.json` (33-metric 3-layer baseline) · `docs/` ([evolution](docs/evolution-and-architecture.md), [config](docs/config-driven-architecture.md), [win32](docs/win32-kernel-internals.md), [benchmarking](docs/benchmarking.md), `releases/`) · `.github/workflows/`.
+- `benches/baseline.json` (49-metric 3-layer baseline) · `docs/` ([evolution](docs/evolution-and-architecture.md), [config](docs/config-driven-architecture.md), [win32](docs/win32-kernel-internals.md), [benchmarking](docs/benchmarking.md), `releases/`) · `.github/workflows/`.
 
 ## 3. Non-Negotiable Engineering Invariants
 

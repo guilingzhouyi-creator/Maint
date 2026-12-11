@@ -42,7 +42,7 @@ if [ "$TAG_COUNT" -gt 3 ]; then
     exit 1
 fi
 
-# 2. Delegate unified SSOT preflight to maint-dev (fmt, 5-matrix clippy, rustdoc, compat, changelog, baseline-lock, docs-verify, tests, isolation, dup-deps, deny, machete, typos)
+# 2. Verify fresh preflight stamp first (eliminates double-run after `maint-dev git push`), else delegate full SSOT preflight
 PREFLIGHT_ARGS="git preflight"
 if [ "${PRE_PUSH_MODE:-full}" != "fast" ]; then
     PREFLIGHT_ARGS="$PREFLIGHT_ARGS --full"
@@ -55,15 +55,26 @@ if [ "${CHECK_RELEASE_SIZE:-0}" = "1" ]; then
     PREFLIGHT_ARGS="$PREFLIGHT_ARGS --check-release-size"
 fi
 
+MAINT_DEV_EXE=""
+if [ -x "$REPO_ROOT/target/release-dev/maint-dev.exe" ]; then
+    MAINT_DEV_EXE="$REPO_ROOT/target/release-dev/maint-dev.exe"
+elif [ -x "$REPO_ROOT/target/debug/maint-dev.exe" ]; then
+    MAINT_DEV_EXE="$REPO_ROOT/target/debug/maint-dev.exe"
+fi
+
+if [ "${PRE_PUSH_FORCE_RUN:-0}" != "1" ] && [ -n "$MAINT_DEV_EXE" ]; then
+    if "$MAINT_DEV_EXE" $PREFLIGHT_ARGS --verify-stamp --max-age-sec 900 >/dev/null 2>&1; then
+        echo "pre-push: verified fresh preflight stamp for current HEAD; skipping duplicate run." >&2
+        exit 0
+    fi
+fi
+
 REPORT_TMP="$(mktemp 2>/dev/null || printf '%s/.git/pre-push-report.json' "$REPO_ROOT")"
 trap 'rm -f "$REPORT_TMP"' EXIT INT TERM
 
 set +e
-if [ -x "$REPO_ROOT/target/release-dev/maint-dev.exe" ]; then
-    "$REPO_ROOT/target/release-dev/maint-dev.exe" $PREFLIGHT_ARGS --format json >"$REPORT_TMP"
-    RC=$?
-elif [ -x "$REPO_ROOT/target/debug/maint-dev.exe" ]; then
-    "$REPO_ROOT/target/debug/maint-dev.exe" $PREFLIGHT_ARGS --format json >"$REPORT_TMP"
+if [ -n "$MAINT_DEV_EXE" ]; then
+    "$MAINT_DEV_EXE" $PREFLIGHT_ARGS --format json >"$REPORT_TMP"
     RC=$?
 else
     cargo run --locked -p maint-dev --bin maint-dev -- $PREFLIGHT_ARGS --format json >"$REPORT_TMP"

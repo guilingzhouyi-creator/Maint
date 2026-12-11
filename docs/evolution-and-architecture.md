@@ -1,8 +1,8 @@
-# Architecture & Engineering Evolution Chronicle (`v0.1.0 → v1.4.0+`)
+# Architecture & Engineering Evolution Chronicle (`v0.1.0 → v2.4.0`)
 
 > [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Config-Driven Architecture](config-driven-architecture.md) · [Win32 Kernel Internals](win32-kernel-internals.md)
 >
-> Last Verified: 2026-12-10 (`v1.4.0` + `Unreleased`)
+> Last Verified: 2026-12-12 (`v2.4.0`)
 >
 > How `Maint` *(formerly `pc-maintenance-rs`)* evolved from fragmented `PowerShell` host scripts into a zero-shim, Dual-IL, machine-agnostic Windows maintenance kernel, silent AutoGC engine, hosted companion & network stack orchestrator, and `v1.0.0-clean-contract` baseline.
 
@@ -24,20 +24,23 @@ flowchart TB
     P49["10 · Hosted Lifecycle, Network Stacks & 1.0.0 Contract (v0.29.0 – v1.0.0)<br/>maint-sessions Crate Extraction + Medium-IL Companions + EXT Logs<br/>NetworkStacks & Process Aliases + maintd-sys Split + v1.0.0-clean-contract"]
     P50["11 · Unified 9-Config Control Plane & SSOT Hardening (v1.1.0)<br/>9-Target maint_config + Single-Path DoH/Ports SSOT + ports.local Hot-Reload<br/>config doctor Self-Healing + Deep split-local + Isolated Backup Dir"]
 
-    P51["12 · Strict Governance, Lifecycle DAG, DOD & Streaming Bus (v1.2.0 – v1.4.0+)<br/>14-Dim CompatGate + MFT Deep Hotspot Probes + 4+1 Control Plane<br/>Job Containment + LKG Ring + DOD SoA + maint.stream.v1 + 6-Cluster MCP"]
+    P51["12 · Strict Governance, Lifecycle DAG, DOD & Streaming Bus (v1.2.0 – v1.4.0)<br/>14-Dim CompatGate + MFT Deep Hotspot Probes + 4+1 Control Plane<br/>Job Containment + LKG Ring + DOD SoA + maint.stream.v1 + 6-Cluster MCP"]
+    P52["13 · 9-Crate Decoupling, Generalized Config & Automated Review (v2.0.0 – v2.4.0)<br/>maint-ops + Standalone maint-dev + ExecutionContext Cancellation<br/>Zero-Alloc DOD Caches + Typed RollingStore + sccache Preflight & Stats Ledger"]
 
-    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43 --> P48 --> P49 --> P50 --> P51
+    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43 --> P48 --> P49 --> P50 --> P51 --> P52
 ```
 
-### 7-Crate Workspace Boundary
+### 9-Crate Workspace Boundary
 
 | Crate | Layer Role | Dependencies |
 | :--- | :--- | :--- |
-| `maint-core` | OS-agnostic SSOT schemas, `Policy`, `PathPrefixTrie`, `ObjectPool`, `network_stacks`, `third_party` | Pure Rust std |
+| `maint-core` | OS-agnostic SSOT schemas, `Policy`, `PathPrefixTrie`, `ObjectPool`, `ExecutionContext`, `mcp_contract` | Pure Rust std |
 | `maint-win32` | Native Win32/NT/DXGI/IOCTL/WOF/USN/MFT/PDH/SIMD FFI, `companion`, `daemon_rt` | `maint-core` |
 | `maint-sessions` | Session redaction/distillation, `usage-ledger`, multi-agent adapters, `.maintpack` vault | `maint-core`, `maint-win32` |
 | `maint-analytics` | Rule engines, `22` `CON-*`, AutoGC, `dedup`, `discovery`, `docs-verify`, Open Bus | `maint-core`, `maint-win32`, `maint-sessions` |
-| `maint-cli` | Production `maint.exe` + MCP server (`--features dev-ops` builds `maint-dev.exe`) | `maint-core`, `maint-win32`, `maint-sessions`, `maint-analytics` |
+| `maint-ops` | Mutating operations facade, `net_stacks`, `uac_worker`, `deploy`, `verify-prod`, `mcp/` engine | `maint-core`, `maint-win32`, `maint-sessions`, `maint-analytics` |
+| `maint-cli` | Thin `maint.exe` CLI (`cli_parser`), NDJSON streaming & concurrent stdio MCP 2.0 | `maint-core`, `maint-win32`, `maint-sessions`, `maint-analytics`, `maint-ops` |
+| `maint-dev` | Non-production dev CLI (`maint-dev.exe`: `compat`, `bench`, `review`, `stats`, `changelog`, `git`, `release`) | `maint-core`, `maint-win32`, `maint-sessions`, `maint-analytics` |
 | `maintd-user` / `maintd-sys` | Windowless Medium-IL & High-IL background daemons (`cli`/`state`/`rescue`/`main`) | `maint-core` / `maint-win32` / `maint-analytics` (`default-features = false`) |
 
 ---
@@ -202,7 +205,8 @@ flowchart TB
 | 9 · Pure Arch & Open Bus | `v0.21.0–v0.28.0` | Generic COM tasks, anti-flap companions, `api_calls_rollups`, Open Bus HTTP/SSE, `LoggingPolicy` v4, `ProcessTableSoA`, `MDED05`, consolidated `maint_inspect`, zero compat shims, Win32 `offset_of!` route guard | `snapshot_processes_soa` `-50.4%` (`2.47 ms`); `maint.exe` `-6.5%`; `323+` workspace tests + SLSA release |
 | 10 · Clean `1.0.0` Contract | `v0.29.0–v1.0.0` | `maint-sessions` split, Medium-IL companions + `EXT` logs, `network_stacks` + SHA-256 aliases, `maintd-sys` split, streaming logs/SoA, `v1.0.0-clean-contract` (`0` aliases/dual-reads) | `memcache_3072_report_build` `3.59 ms`; `usage_ledger_idempotent_reingest_1k` `188.55 us`; `maintd-sys` `2.44 MiB`; `337` workspace tests |
 | 11 · 9-Config Governance | `v1.1.0` | `9`-target `maint_config`, single-path `ports` / `dns-doh` SSOT + `ports.local` hot-reload, shadow field cleanup, off-dir backups, 17-pointer `split-local` & `config doctor` | Zero scattered config drift; `config doctor` self-healing with High-IL UAC fallback; `340+` workspace checks |
-| 12 · DAG, DOD & Streaming MCP | `v1.2.0–v1.4.0+` | 14-dim `CompatGate` (`AST`/`cargo-machete`/`deny`), adaptive MFT deep probes, 4+1 config plane + 8 domains, `CircuitBreaker`/`DependencyDag`/Win32 Job + `NativeDirWatcher`, `LkgCompileRing`, DOD UTF-16/`StringInterner`/`DenseBucketIndex`, `maint.stream.v1` NDJSON/OpenAPI 3.1, and 6-cluster `mcp_contract` SSOT | `maint.exe` `10.30 MB` SLA; single-pass zero-alloc Kondo scans; Open Bus HTTP/MCP parity + DNS-rebinding & `1 MiB` stdio guards |
+| 12 · DAG, DOD & Streaming MCP | `v1.2.0–v1.4.0` | 14-dim `CompatGate` (`AST`/`cargo-machete`/`deny`), adaptive MFT deep probes, 4+1 config plane + 8 domains, `CircuitBreaker`/`DependencyDag`/Win32 Job + `NativeDirWatcher`, `LkgCompileRing`, DOD UTF-16/`StringInterner`/`DenseBucketIndex`, `maint.stream.v1` NDJSON/OpenAPI 3.1, and 6-cluster `mcp_contract` SSOT | `maint.exe` `10.30 MB` SLA; single-pass zero-alloc Kondo scans; Open Bus HTTP/MCP parity + DNS-rebinding & `1 MiB` stdio guards |
+| 13 · 9-Crate Split, Config & Auto-Review | `v2.0.0–v2.4.0` | Extracted `maint-ops` & standalone `crates/maint-dev`, added `ExecutionContext` cancellation, full `Policy`/`NetworkConfig`/`LoggingPolicy` wiring, native `DriverDatabase`+`Lxss` probes, typed `RollingStore<T>`, `OnceLock` schemas, `MFT_ENUM_SLAB`, Rust 1.100.1 alignment, `maint-dev review` SARIF + `maint-dev stats` ledger + parallelized `git preflight` | `maint.exe` `9.53 MB` / `maintd-sys` `2.43 MB`; 6-matrix Clippy & `sccache` dev-opt speedup; zero-duplicate preflight stamp + 59-release cumulative ledger |
 
 ## Core Design Invariants (Do Not Regress)
 

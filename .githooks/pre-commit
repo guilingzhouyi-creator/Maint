@@ -102,9 +102,36 @@ if [ -n "$MD_FILES" ]; then
     fi
 fi
 
-# 3. Fast format check & structural AST lint on staged Rust files
+# 3. Fast format check, staged diff safety check & structural AST lint on staged Rust files
 RS_FILES="$(printf '%s\n' "$STAGED" | grep -E '\.rs$' || true)"
 AST_RULES_TOUCHED="$(printf '%s\n' "$STAGED" | grep -E '^(sgconfig\.yml$|\.ast-grep/)' || true)"
+if [ -n "$RS_FILES" ] && command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
+    git diff --cached -U2 -- $(printf '%s' "$RS_FILES" | tr '\n' ' ') | python3 - <<'PY'
+import re, sys
+unsafe_re = re.compile(r'\bunsafe\b')
+cur = ''
+ctx = []
+bad = []
+for ln in sys.stdin:
+    if ln.startswith('+++ b/'):
+        cur = ln[6:].strip()
+        ctx.clear()
+        continue
+    if ln.startswith('@@ '):
+        ctx.clear()
+        continue
+    if ln.startswith('+') and not ln.startswith('+++'):
+        code = ln[1:].strip()
+        if not code.startswith('//') and unsafe_re.search(code) and not code.startswith('unsafe trait'):
+            if 'SAFETY:' not in code and not any('SAFETY:' in c for c in ctx):
+                bad.append(f'{cur}: added `unsafe` without adjacent `// SAFETY:` comment')
+    if not ln.startswith('-'):
+        ctx = (ctx + [ln[1:] if ln.startswith(('+', ' ')) else ln])[-3:]
+if bad:
+    print('\n'.join(bad), file=sys.stderr)
+    sys.exit(1)
+PY
+fi
 if [ -n "$RS_FILES" ] && command -v rustfmt >/dev/null 2>&1; then
     printf '%s\n' "$RS_FILES" | xargs rustfmt --edition 2021 --check
 fi

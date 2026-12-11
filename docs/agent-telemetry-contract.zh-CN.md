@@ -2,9 +2,9 @@
 
 [English](agent-telemetry-contract.md) · [简体中文](agent-telemetry-contract.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [Agent 导读](agent-guide.zh-CN.md)
 
-本契约定义 **`Maint`**（`v1.0.0`，仓库 `Maint` *前身 `pc-maintenance-rs`*）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
+本契约定义 **`Maint`**（`v2.4.0`，仓库 `Maint` *前身 `pc-maintenance-rs`*）的命令行、MCP 接口、错误口径、治理规则与落盘格式。
 
-> 最后验证：2026-12-10（`v1.4.0`）
+> 最后验证：2026-12-12（`v2.4.0`）
 
 ---
 
@@ -46,15 +46,18 @@
 | **巡检与报告** | `audit [--scope Quick\|Full\|Security\|Network\|Context] [--no-wsl] [--include-context] [--all-zones]`、`report <memcache\|gc\|logs>`、`digest [--export-spec <json\|openmetrics\|otlp-json>]`、`context` | 亚秒级窄域与区域化体检、无头结构化 Markdown 表报与多卷开放趋势摘要（`byVolumeGb`）；高权限 `Full` 覆盖 `A16`/`A17`；`defenderExclusionPathsCount` 遵循 `Option<usize>` 可空约定 |
 | **计划与隔离回滚** | `plan [--target clean\|autogc\|dedup\|all] [--categories ...] [--out <FILE>] [--max-temp-days N]`、`apply --plan <FILE> [--approve]`、`rollback --plan <FILE>` | 30 分钟 TTL SHA-256 指纹可逆隔离（`<out_dir>\quarantine\<planId>\rollback.json`） |
 | **清理、压缩与去重** | `clean`、`autogc [--include-git] [--include-dormant-scan] [--interleaved] [--all-zones] [--auto-compact-cold] [--ignore-hw-guard] [--watermark-mode gb\|pct]`、`dedup [--path <DIR>] [--min-kb 64] [--scan-backend auto\|mft\|worksteal] [--refs-clone]`、`governor` | 4-Zone 护盘清理（含可选 `.git` 仓与嵌套/子缓存精准探针）、原生 Cargo 指纹图精剪、多卷 NTFS USN 与桶级缓存失效、WOF 香农熵/冷龄/实测回缩压缩、ReFS 共享区段校验与 NTFS 硬链接去重（`MftArenaIndex` + `stat_mft_parent_dirs_batch`、`MDED05` 64B 有序边缓存索引 + 稀疏区间 BLAKE3 流式哈希）、Docker/WSL2 `VhdxCompact` 观测 |
-| **配置、扩展与守护** | `config <list\|get\|schema\|set\|patch\|reset-overlay>`、`zones <list\|probe\|discover-autogc\|register-autogc\|unregister-autogc>`、`daemon <status\|reload>`、`tasks <status\|install\|uninstall\|register\|unregister\|run\|stop\|enable\|disable>`（`--user-scope --optional --owner --log-component`）、`companion <status\|register\|remove\|pause\|resume\|logs\|sync\|stop>`（`--user-scope --cluster-errors --prune-app-logs`） | 7 大配置统一 `.local.json` 控制面 + Medium-IL `third-party-extensions.json`、动态 Zone/规则、热更新、单任务 COM 全生命周期（支持 `Interval`/`Boot`/`Idle`/`RestartOnFailure`）与语义化伴生服务监管（`liveness_checks`、`watch_reload`、TTL 暂停、日志聚类与保留） |
-| **网络、运维与 MCP** | `net-verify`、`net-stacks <status\|register\|remove\|sync\|env>`、`tz-probe [--deep]`、`docs-verify`、`doh <check\|ensure\|apply\|restore\|nudge\|status>`、`harden`、`uac-batch <--plan <FILE> \| flags>`、`deploy [--with-statistics \| --without-statistics]`、`verify-prod`、`releases <list\|show>`、`distill`、`token-ledger`、`manual`、`sync-devmem`、`mcp-serve [--profile core\|standard\|full]` | 泛化代理/时区冲突探针、声明式网络栈与 `.pbprofile` / SHA-256 进程别名同步、可选 DoH 守卫、白名单提权批处理、现网原子部署台账、同步 stdio MCP 2.0 |
+| **配置、扩展与守护** | `config <domains\|inventory\|get\|schema\|doctor\|set\|patch\|reset-overlay\|split-local>`、`zones <list\|probe\|discover-autogc\|register-autogc\|unregister-autogc>`、`daemon <status\|reload>`、`tasks <status\|install\|uninstall\|register\|unregister\|run\|stop\|enable\|disable>`（`--user-scope --optional --owner --log-component`）、`companion <status\|register\|remove\|pause\|resume\|logs\|sync\|stop>`（`--user-scope --cluster-errors --prune-app-logs`） | `4+1` 统一 `.local.json` 控制面（8 逻辑配置域）+ Medium-IL `third-party-extensions.json`、动态 Zone/规则、热更新、单任务 COM 全生命周期（支持 `Interval`/`Boot`/`Idle`/`RestartOnFailure`）与语义化伴生服务监管（`liveness_checks`、`watch_reload`、TTL 暂停、日志聚类与保留） |
+| **网络、运维与 MCP** | `net-verify`、`net-stacks <status\|register\|remove\|sync\|diff\|rollback\|env>`、`tz-probe [--deep]`、`docs-verify`、`doh <check\|ensure\|apply\|restore\|nudge\|status>`、`harden`、`uac-batch <--plan <FILE> \| flags>`、`deploy [--with-statistics \| --without-statistics]`、`verify-prod`、`releases <list\|show>`、`distill`、`token-ledger`、`manual`、`sync-devmem`、`mcp-serve [--profile core\|standard\|full]` | 泛化代理/时区冲突探针、声明式网络栈与 `.pbprofile` / `LkgCompileRing` / SHA-256 进程别名同步、可选 DoH 守卫、白名单提权批处理、现网原子部署台账、并发读写分离 stdio MCP 2.0 |
 
-### 开发与发版域 CLI（`maint-dev.exe`，需 `--features dev-ops`）
-- `compat <inventory \| audit \| gate>`（在工作区、目录清单与根目录 `.mcp.json*` 强制执行 `COMPAT_REGISTRY` 到期与 `v1.0.0-clean-contract` 全零清理门禁）
-- `bench [--record] [--exe-path <BIN>] [--sandbox-only \| --include-live-host-readonly] [--skip-micro] [--iterations N]`
-- `release [--bump-patch \| --bump-minor \| --bump-major --confirm-major \| --set-version X.Y.Z \| --keep-version] [--reuse-prebuilt-bins] [--follow-commits] [--run-bench] [--git-commit] [--git-tag]`（默认保守递进 **`PATCH`** `0.x.Y -> 0.x.Y+1`；基于 Diff 文件集输出 `bumpClassification` 区分 `small` / `medium` / `large` 改动层级）
-- `changelog <preview \| sync \| lint \| lint-commit \| notes \| report>`（自动识别 `Added`/`Security`/`Fixed`/`Performance`/`Changed`/`Documentation`/`CI & Build` 分类、生成 `Scope & Changed Modules` Diff 摘要、合并去重小节，并校验 `CHANGELOG.md` 与 `CHANGELOG.zh-CN.md` 双语一致性）
-- `git <install-hooks \| preflight [--full] \| push [--tag vX.Y.Z] [--approve] \| status \| sync-labels \| triage>`（校验 Annotated Tag 与 `Cargo.toml` 版本一致性并确保 Webhook 安全的单标签推送）
+### 开发与发版域 CLI（`maint-dev.exe`，独立 Crate `crates/maint-dev`）
+- `compat <inventory | audit | diff | gate>`（在工作区、目录清单与根目录配置中强制执行 `COMPAT_REGISTRY` 到期与 `v1.2.0-strict-governance` 全零清理门禁）
+- `bench [--record] [--ratchet] [--check-baseline] [--exe-path <BIN>] [--sandbox-only | --include-live-host-readonly] [--skip-micro] [--iterations N]`
+- `review [--base <REF>] [--staged] [--with-mutants] [--with-coverage] [--sarif <FILE>] [--md <FILE>]`（自动 Diff 风险分级、`unsafe`/`#[allow]`/`.unwrap()` 审查、`ast-grep`、`compat diff`、可选变异/覆盖率门禁与 SARIF 2.1.0 / Markdown 输出）
+- `stats [--limit <N>] [--since-ver <X.Y.Z>] [--out-md <FILE>]`（聚合全量发版档案与 `audit-ledger.jsonl` 累计统计、`sccache` 命中率与待收紧指标追踪）
+- `docs-verify [--setup-dir <DIR>]`（校验全库 Markdown 无 BOM UTF-8、相对链接、零 `file:///` URI、双语一致性及表格/散文比例）
+- `release [--bump-patch | --bump-minor | --bump-major --confirm-major | --set-version X.Y.Z | --keep-version] [--reuse-prebuilt-bins] [--follow-commits] [--run-bench] [--git-commit] [--git-tag]`（默认保守递进 **`PATCH`** `0.x.Y -> 0.x.Y+1`；基于 Diff 文件集输出 `bumpClassification` 区分 `small` / `medium` / `large` 改动层级）
+- `changelog <preview | sync | lint | lint-commit | notes | report>`（自动识别 `Added`/`Security`/`Fixed`/`Performance`/`Changed`/`Documentation`/`CI & Build` 分类、生成 `Scope & Changed Modules` Diff 摘要、合并去重小节，并校验 `CHANGELOG.md` 与 `CHANGELOG.zh-CN.md` 双语一致性）
+- `git <install-hooks | preflight [--full] [--verify-stamp] | push [--full] [--tag vX.Y.Z] [--approve]>`（校验 Annotated Tag 与 `Cargo.toml` 版本一致性、读写 `.git/maint-preflight-stamp.json` 并确保 Webhook 安全的单标签推送）
 
 ### 保守 SemVer 大小改分级判定矩阵（`release` 与 `changelog preview`）
 
@@ -77,7 +80,7 @@
 
 ### 各 Profile 暴露工具列表（6 大正交聚类）
 - **核心只读集（`Core`，始终暴露）**：
-  - `maint_observe`（`Core` 暴露 `action='audit'`，`Standard`/`Full` 解锁 `action='inspect'`）：执行指定 scope 体检并随宿主能力动态开放 `inspect` 目标（`capabilities`、`daemons`、`tasks`、`context`、`dedup`、`path_collisions`、`eventlog`、`extensions`、`tz_probe`、`docs_verify`、`token_ledger` 与 `probe_candidate` / `autogc_paths`；启用网络时附加 `net` / `doh_status`；已部署时附加 `verify_prod` / `releases`；开发构建附加 `changelog`）。
+  - `maint_observe`（`Core` 暴露 `action='audit'`，`Standard`/`Full` 解锁 `action='inspect'`）：执行指定 scope 体检并随宿主能力动态开放 `inspect` 目标（`capabilities`、`daemons`、`tasks`、`context`、`dedup`、`path_collisions`、`eventlog`、`extensions`、`tz_probe`、`docs_verify`、`token_ledger` 与 `probe_candidate` / `autogc_paths`；启用网络时附加 `net` / `doh_status`；已部署时附加 `verify_prod` / `releases`）。
   - `maint_telemetry`：面向 Agent 的高精简（`compact=true` 默认）日志、缓存、清理、会话与无渲染纯数据遥测摘要查询（支持 `logs|memcache|gc|sessions|digest` 及全量 `sections` 含 `subagents`/`health`，严格遵守 `telemetryDigest.enabled = false` 关闭门禁与零 SVG/UI 原则）。
   - `maint_remediate`：统一执行闭环。`action='plan'` 在任意模式下始终可用（生成 30m TTL SHA-256 计划，支持 `clean|autogc|dedup|sessions|all`）；开启 `expose_mutation_tools = true` 后（默认 `dryRun=true`，需显式 `dryRun=false, approve=true`）解锁 `apply_plan`、`rollback_plan`、`autogc`、`clean`、`dedup`、`governor` 与 `distill`。
 - **政策与控制面聚类**：

@@ -2,7 +2,7 @@
 
 > [English](config-driven-architecture.md) · [简体中文](config-driven-architecture.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 >
-> 最后验证：2026-12-10（`v1.4.0`）
+> 最后验证：2026-12-12（`v2.4.0`）
 >
 > **Maint**（前身仓库标识 `pc-maintenance-rs`）无需重编译即可在便携笔记本、CI Runner、单盘虚拟机与 ReFS Dev Drive 工作站之间迁移运行。本文说明其分层覆盖配置、网络中立默认、声明式网络栈与泛型内核原语。
 
@@ -100,7 +100,7 @@ flowchart LR
 用户与 Agent 均可通过覆盖层安全扩展规则、任务、伴生服务与网络栈：
 
 - **动态 Zone、规则与自定义度量（`maint zones`、`maint_storage_policy`、`maint_extensions`）**：向 `policy.local.json` 注册 `RecognitionZoneSpec`、`AutoGcPathRuleSpec`、`agent_adapters` 与只读 `custom_measures`；静态拦截 `cmd`/`powershell`/`pwsh` 与非 `SELECT` SQL。
-- **5 文件 / 8 域统一配置平面（`maint config` / `maint_control_plane`）**：基于 RFC 6901 JSON Pointer 读取、体检和修补全部 5 类物理目标（`policy`、`network`、`logging_policy`、`catalog_overrides`、`third_party_extensions`）或直接按 `--domain` 逻辑域（`core_host`..`user_extensions`）路由；覆写仅写入 `.local.json`（或用户态 `third-party-extensions.json`），回滚备份隔离存放于 `<out_dir>\backups\config`，写入 `reload-trace.json` 关联事件，锁定 `protected_prefixes` 并经 `signal_daemons_reload` 触发守护热刷新。
+- **4+1 物理目标 / 8 逻辑域统一配置平面（`maint config` / `maint_control_plane`）**：基于 RFC 6901 JSON Pointer 读取、体检和修补全部 4+1 类物理目标（`policy`、`network`、`logging_policy`、`catalog_overrides`、`third_party_extensions`）或直接按 `--domain` 逻辑域（`core_host`..`user_extensions`）路由；覆写仅写入 `.local.json`（或用户态 `third-party-extensions.json`），回滚备份隔离存放于 `<out_dir>\backups\config`，写入 `reload-trace.json` 关联事件，锁定 `protected_prefixes` 并经 `signal_daemons_reload` 触发守护热刷新。
 - **可选 `.git` 仓、深层递归探针与 WSL 回收覆盖**：`autogc.git_gc.enabled`（默认 `false`）免子进程执行 `NtQueryDirectoryFileEx` `.git` 体检（严禁 `--prune=now` 或删除 LFS 对象）；同时可通过 `autogc.project_discovery_max_depth`、`autogc.git_gc.max_discovery_depth`、`autogc.git_gc.scan_nested_repos`、`autogc.cold_asset_max_depth` 与 `autogc.hotspot_drilldown_depth` 调控深层工程/Git/冷资产/盲区多层下钻深度，并在 `HostRuleEvaluator` 中对 `AgedLogsAndBackups` / `GlobFiles` 启用内核并发快路径。`wsl_governor` 与 `runtime_monitoring` 深度干预默认保持关闭按需开启。
 - **计划任务与伴生服务生命周期（`lifecycle` + Win32 Job 运行时）**：`ManagedResourceSpec` 统一抽象 `ScheduledTaskTemplateSpec` 与 `CompanionSupervisorSpec`，提供 `depends_on` DAG 依赖拓扑检查（`maint companion topology`）、多阶段探针（`startup_probe`/`readiness_probes`/`liveness_checks`）、统一 `CircuitBreaker` 熔断器（`maint companion circuit-reset`）、事件驱动 `NativeDirWatcher` 源码监听、有界并发池、`ProcessIsolationCfg` Win32 Job Object（默认 `kill_on_daemon_exit = false` 确保热部署不断流）、`CompanionSpawnEnv` 预编译缓存与 `EXT` 隔离日志。
 - **四级无损 AI 会话金库与无头开放总线**：内建 `AgentCatalog` 基线与 `catalog-overrides.local.json` 统一治理 L1 WAL 安全 WOF 压缩、L2 `QuarantineClean`、L3 `sessions-catalog.sqlite` FTS5 + `sessions-ir.jsonl` 及 L4 FastCDC + `flate2`/`zlib-rs` `.maintpack` 金库（`ruzstd` 向下兼容 v1 Zstd 金库读取）；`logging-policy(.local).json` 中的 `telemetryDigest` 与 `LoggingPolicy` v4 支撑全无头 CloudEvents、OpenMetrics、OTLP、SSE 与命名管道输出。

@@ -113,6 +113,40 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.memchr]
 opt-level = 2
+[profile.dev.package.sha2]
+opt-level = 2
+[profile.dev.package.digest]
+opt-level = 2
+[profile.dev.package.crypto-common]
+opt-level = 2
+[profile.dev.package.block-buffer]
+opt-level = 2
+[profile.dev.package.fastcdc]
+opt-level = 2
+[profile.dev.package.serde]
+opt-level = 2
+[profile.dev.package.serde_json]
+opt-level = 2
+[profile.dev.package.rayon]
+opt-level = 2
+[profile.dev.package.rayon-core]
+opt-level = 2
+[profile.dev.package.crossbeam-deque]
+opt-level = 2
+[profile.dev.package.crossbeam-epoch]
+opt-level = 2
+[profile.dev.package.crossbeam-utils]
+opt-level = 2
+[profile.dev.package.hashbrown]
+opt-level = 2
+[profile.dev.package.foldhash]
+opt-level = 2
+[profile.dev.package.chrono]
+opt-level = 2
+[profile.dev.package.itoa]
+opt-level = 2
+[profile.dev.package.zmij]
+opt-level = 2
 
 [profile.release]
 opt-level = "z"

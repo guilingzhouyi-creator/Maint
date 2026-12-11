@@ -1,8 +1,8 @@
-# 架构与工程演进编年史（`v0.1.0 → v1.4.0+`）
+# 架构与工程演进编年史（`v0.1.0 → v2.4.0`）
 
 > [English](evolution-and-architecture.md) · [简体中文](evolution-and-architecture.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [配置驱动与泛化架构](config-driven-architecture.zh-CN.md) · [Win32 内核原语详解](win32-kernel-internals.zh-CN.md)
 >
-> 最后验证：2026-12-10（`v1.4.0` + `Unreleased`）
+> 最后验证：2026-12-12（`v2.4.0`）
 >
 > 记录 `Maint`（前身历史标识 `pc-maintenance-rs`）如何从早期散落的 PowerShell 维护脚本，演进为零兼容壳、Dual-IL 双权限隔离、第三方伴生托管与声明式网络栈、`v1.0.0-clean-contract` 纯净契约系统内核。
 
@@ -24,20 +24,23 @@ flowchart TB
     P49["10 · 伴生托管、网络栈与 1.0.0 纯净契约 (v0.29.0 – v1.0.0)<br/>独立 maint-sessions + Medium-IL 伴生与 EXT 日志隔离<br/>声明式网络栈与进程别名 + maintd-sys 拆分 + v1.0.0-clean-contract"]
     P50["11 · 九配置统一控制面与自愈配置治理 (v1.1.0)<br/>9 目标 maint_config + DoH/Ports 单一真源 + ports.local 热重载<br/>config doctor 自检修复 + 17 项深度 split-local + 独立配置备份区"]
 
-    P51["12 · 严苛门禁、DAG 生命周期、DOD 与流式总线 (v1.2.0 – v1.4.0+)<br/>14 维 CompatGate + 自适应 MFT 下钻 + 4+1 控制面与 8 域<br/>Job 隔离 + LKG 环 + DOD 列存 + maint.stream.v1 + 6 聚类 MCP"]
+    P51["12 · 严苛门禁、DAG 生命周期、DOD 与流式总线 (v1.2.0 – v1.4.0)<br/>14 维 CompatGate + 自适应 MFT 下钻 + 4+1 控制面与 8 域<br/>Job 隔离 + LKG 环 + DOD 列存 + maint.stream.v1 + 6 聚类 MCP"]
+    P52["13 · 9-Crate 解耦、泛化自洽与自动化审查 (v2.0.0 – v2.4.0)<br/>maint-ops + 独立 maint-dev + ExecutionContext 并发取消<br/>零分配 DOD 缓存 + 强类型 RollingStore + 加速预检与累计量化台账"]
 
-    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43 --> P48 --> P49 --> P50 --> P51
+    P0 --> P3 --> P14 --> P20 --> P26 --> P36 --> P40 --> P43 --> P48 --> P49 --> P50 --> P51 --> P52
 ```
 
-### 七大 Workspace Crate 边界分层
+### Workspace 9-Crate 边界分层
 
 | Crate | 职责分层 | 依赖方向 |
 | :--- | :--- | :--- |
-| `maint-core` | 跨平台 SSOT 配置模型、`Policy`、`PathPrefixTrie`、`ObjectPool`、`network_stacks`、`third_party` | 纯 Rust std |
+| `maint-core` | 跨平台 SSOT 模型、`Policy`、`PathPrefixTrie`、`ObjectPool`、`ExecutionContext`、`mcp_contract` | 纯 Rust std |
 | `maint-win32` | 原生 Win32/NT/DXGI/IOCTL/WOF/USN/MFT/PDH/SIMD FFI、`companion`、`daemon_rt` | `maint-core` |
 | `maint-sessions` | AI 会话脱敏/蒸馏、`usage-ledger`、多助手适配器与 `.maintpack` 金库 | `maint-core`、`maint-win32` |
 | `maint-analytics` | 规则引擎、`22` 条 `CON-*`、AutoGC、`dedup`、`discovery`、`docs-verify`、开放总线 | `maint-core`、`maint-win32`、`maint-sessions` |
-| `maint-cli` | 生产 `maint.exe` 与 MCP 服务端（`--features dev-ops` 编译 `maint-dev.exe`） | `maint-core`、`maint-win32`、`maint-sessions`、`maint-analytics` |
+| `maint-ops` | 变更门面、`net_stacks`、`uac_worker`、`deploy`、`verify-prod`、`mcp/` 后端引擎 | `maint-core`、`maint-win32`、`maint-sessions`、`maint-analytics` |
+| `maint-cli` | 瘦 CLI 前端（`cli_parser`）、NDJSON 流式输出与并发读写分离 stdio MCP 2.0 | `maint-core`、`maint-win32`、`maint-sessions`、`maint-analytics`、`maint-ops` |
+| `maint-dev` | 非生产开发工具（`maint-dev.exe`：`compat`、`bench`、`review`、`stats`、`changelog`、`git`、`release`） | `maint-core`、`maint-win32`、`maint-sessions`、`maint-analytics` |
 | `maintd-user` / `maintd-sys` | 无窗口 Medium-IL / High-IL 常驻守护（`cli`/`state`/`rescue`/`main`） | `maint-core` / `maint-win32` / `maint-analytics`（`default-features = false`） |
 
 ---
@@ -203,7 +206,8 @@ flowchart TB
 | 9 · 纯净化与开放总线 | `v0.21.0–v0.28.0` | COM 任务生命周期、伴生防抖、`api_calls_rollups`、Open Bus HTTP/SSE、`LoggingPolicy` v4、`ProcessTableSoA`、`MDED05`、聚合 `maint_inspect`、零兼容壳（`T1–T4=0`）、Win32 `offset_of!` 守卫 | `snapshot_processes_soa` `-50.4%`（`2.47 ms`）；`maint.exe` `-6.5%`；323+ 工作区测试 + SLSA 发版 |
 | 10 · 纯净 `1.0.0` 契约 | `v0.29.0–v1.0.0` | `maint-sessions` 独立、Medium-IL 伴生 + `EXT` 日志、`network_stacks` + SHA-256 别名、`maintd-sys` 拆分、流式日志与 `v1.0.0-clean-contract`（全零别名/双读） | `memcache_3072_report_build` `3.59 ms`；`usage_ledger_idempotent_reingest_1k` `188.55 us`；`maintd-sys` `2.44 MiB`；337 项工作区测试 |
 | 11 · 九配置统一治理 | `v1.1.0` | `9` 目标 `maint_config`、`ports`/`dns-doh` 单路径 SSOT 与 `ports.local` 热重载、影子字段清理、独立配置备份区、17 项嵌套 `split-local` 与 `config doctor` 自检 | 消除配置多目录分叉与孤立 `.bak`；`config doctor` 支持 High-IL UAC 自愈；340+ 项工作区校验全绿 |
-| 12 · 生命周期 DAG、DOD 与流式 MCP | `v1.2.0–v1.4.0+` | 14 维 `CompatGate`（`AST`/`machete`/`deny`）、自适应 MFT 热点下钻、4+1 配置与 8 域控制面、`CircuitBreaker`/`DependencyDag`/Win32 Job + `NativeDirWatcher`、`LkgCompileRing`、DOD UTF-16/`StringInterner`/`DenseBucketIndex`、`maint.stream.v1` NDJSON/OpenAPI 3.1 与 6 聚类 `mcp_contract` SSOT | `maint.exe` 严守 `10.30 MB` 基线；Kondo 零分配遍历；Open Bus 与 stdio MCP 全对齐并加固 DNS 重绑定与 `1 MiB` 行长封顶 |
+| 12 · 生命周期 DAG、DOD 与流式 MCP | `v1.2.0–v1.4.0` | 14 维 `CompatGate`（`AST`/`machete`/`deny`）、自适应 MFT 热点下钻、4+1 配置与 8 域控制面、`CircuitBreaker`/`DependencyDag`/Win32 Job + `NativeDirWatcher`、`LkgCompileRing`、DOD UTF-16/`StringInterner`/`DenseBucketIndex`、`maint.stream.v1` NDJSON/OpenAPI 3.1 与 6 聚类 `mcp_contract` SSOT | `maint.exe` 严守 `10.30 MB` 基线；Kondo 零分配遍历；Open Bus 与 stdio MCP 全对齐并加固 DNS 重绑定与 `1 MiB` 行长封顶 |
+| 13 · 9-Crate 解耦、全量泛化与自动化审查 | `v2.0.0–v2.4.0` | 拆分 `maint-ops` 与独立 `crates/maint-dev`，落地 `ExecutionContext` 并发取消、配置链路彻底闭合、`DriverDatabase`+`Lxss` 原生探测、强类型 `RollingStore<T>`、`OnceLock` Schema 缓存、`MFT_ENUM_SLAB` 复用、Rust 1.100.1 对齐、`maint-dev review` SARIF + `maint-dev stats` 累计台账与并发预检戳 | `maint.exe` `9.53 MB` / `maintd-sys` `2.43 MB`；6 矩阵 Clippy 与 `sccache` 提速；预检无重复戳记 + 59 版本累计量化台账 |
 
 ## 不可退化的五大核心架构不变式
 

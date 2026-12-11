@@ -13,7 +13,7 @@ Read-only by default, reversible on disk, and native to any MCP 2.0 coding agent
 
 **[Docs](docs/README.md)** &nbsp;·&nbsp; **[Quick start](#quick-start)** &nbsp;·&nbsp; **[Changelog](CHANGELOG.md)** &nbsp;·&nbsp; **[For AI Agents](AGENTS.md)** &nbsp;·&nbsp; **[Security](SECURITY.md)** &nbsp;·&nbsp; **English** · [简体中文](README.zh-CN.md)
 
-<sub>Last Verified: 2026-12-11 (`v2.3.0`) · Release: [`v2.3.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v2.3.0) · [Download `maint-v2.3.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/maint-v2.3.0-win64.zip) · [SHA256SUMS](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/SHA256SUMS-v2.3.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/maint-v2.3.0-sbom.cdx.json)</sub>
+<sub>Last Verified: 2026-12-12 (`v2.4.0`) · Release: [`v2.4.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v2.4.0) · [Download `maint-v2.4.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.4.0/maint-v2.4.0-win64.zip) · [SHA256SUMS](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.4.0/SHA256SUMS-v2.4.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.4.0/maint-v2.4.0-sbom.cdx.json)</sub>
 
 </div>
 
@@ -29,7 +29,7 @@ Running dozens of dev toolchains, local proxy bridges, background services, and 
 - **Zero-wear storage optimization**: 4-zone interleaved AutoGC scheduling and `< 0.1 ms` NTFS USN Change Journal cursors skip clean volumes, while `ComputeGuard` yields to batteries, fullscreen apps, and warm NVMe drives.
 - **Silent Dual-IL background daemons**: Windowless Medium-IL `maintd-user.exe` and optional High-IL `maintd-sys.exe` replace flashing console windows and ad-hoc UAC prompts.
 - **Supervised companions & declarative network stacks**: Host user-scope services in `third-party-extensions.json` with HTTP/JSON liveness probes, debounced hot-reload, TTL pauses, isolated `EXT` logs, and compiled `.pbprofile` routing with process aliases.
-- **AI-native MCP 2.0 & Open Telemetry Bus**: Cold-start stdio `maint mcp-serve` (`Core` / `Standard` / `Full`), a 5-target / 8-domain JSON-Pointer overlay plane with `config doctor`, lossless SQLite FTS5 + `.maintpack` session vaults, and headless CloudEvents / OpenMetrics / OTLP / SSE streams.
+- **AI-native MCP 2.0 & Open Telemetry Bus**: Cold-start stdio `maint mcp-serve` (`Core` / `Standard` / `Full`), a 4+1-target / 8-domain JSON-Pointer overlay plane with `config doctor`, lossless SQLite FTS5 + `.maintpack` session vaults, and headless CloudEvents / OpenMetrics / OTLP / SSE streams.
 
 If you run a single stock Windows VM with no background agents, heavy build caches, or proxy routing, Windows built-in maintenance is plenty. If your workstation runs AI agents and dev toolchains all day, Maint keeps the host fast, observable, and safe to automate.
 
@@ -37,9 +37,9 @@ If you run a single stock Windows VM with no background agents, heavy build cach
 
 ## Quick start
 
-**1 · Download** [`maint-v2.3.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/maint-v2.3.0-win64.zip) and [`SHA256SUMS-v2.3.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.3.0/SHA256SUMS-v2.3.0.txt) from [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases), and extract into a dedicated home folder such as `C:\Maintenance`.
+**1 · Download** [`maint-v2.4.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.4.0/maint-v2.4.0-win64.zip) and [`SHA256SUMS-v2.4.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.4.0/SHA256SUMS-v2.4.0.txt) from [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases), and extract into a dedicated home folder such as `C:\Maintenance`.
 
-<sub>Verify SLSA provenance with `gh attestation verify maint-v2.3.0-win64.zip -R guilingzhouyi-creator/Maint`. Maint keeps networking neutral (`enabled = false`) and all paths machine-agnostic out of the box—your host overrides live strictly in `<MAINT_HOME>\config\*.local.json` and survive upgrades untouched.</sub>
+<sub>Verify SLSA provenance with `gh attestation verify maint-v2.4.0-win64.zip -R guilingzhouyi-creator/Maint`. Maint keeps networking neutral (`enabled = false`) and all paths machine-agnostic out of the box—your host overrides live strictly in `<MAINT_HOME>\config\*.local.json` and survive upgrades untouched.</sub>
 
 **2 · Discover your workstation** cleanly (read-only; modifies nothing outside `<MAINT_HOME>`):
 
@@ -79,7 +79,7 @@ Copy [`.mcp.json.example`](.mcp.json.example) to `.mcp.json` (gitignored) and po
 <br>
 
 ```powershell
-# Format, zero-panic 7-matrix Clippy gate, and full workspace tests
+# Format, zero-panic 6-matrix Clippy gate, and full workspace tests
 just fmt
 just clippy
 just test
@@ -194,30 +194,30 @@ Maint ships with `network_profile.enabled = false` (`neutral`) and never hijacks
 Every capability is exposed with strict JSON schemas, token-compact reporting, and zero in-kernel UI rendering.
 
 - **Dynamic stdio MCP 2.0 (`maint mcp-serve`)**: Negotiates protocol `2025-11-25` across `core`, `standard`, and `full` profiles with `outputSchema`, `structuredContent`, and `resources/subscribe`. All mutations require `expose_mutation_tools = true`, default to `dryRun: true`, and demand `approve: true`.
-- **9-config overlay control plane (`maint config` / `maint_config`)**: Patches `policy`, `logging_policy`, `ports`, `dns_doh`, `network_stacks`, `agent_catalog`, `governance_matrix`, `elevation_registry`, and Medium-IL `third_party_extensions` via RFC 6901 JSON Pointers, isolates `.bak` snapshots in `<out_dir>\backups\config\`, audits/heals config clutter via `config doctor`, extracts 17 deep host pointers via `split-local`, and locks `protected_prefixes` and safety ceilings.
+- **4+1 config overlay control plane (`maint config` / `maint_control_plane`)**: Patches `policy`, `network`, `logging_policy`, `catalog_overrides`, and Medium-IL `third_party_extensions` across 8 logical domains via RFC 6901 JSON Pointers, isolates `.bak` snapshots in `<out_dir>\backups\config\`, audits/heals config clutter via `config doctor`, extracts nested host pointers via `split-local`, and locks `protected_prefixes` and safety ceilings.
 - **Headless Open Bus**: Exposes optional loopback HTTP/1.1 (`/v1/telemetry/*`, `/metrics`, `/v1/otlp/*`, `/v1/logs/health`, `/v1/reports/*`), WHATWG SSE (`?types=`, `Last-Event-ID`, per-boot Bearer token), and SDDL Named Pipe (`\\.\pipe\MaintTelemetryV1`) backed by CloudEvents v1.0 and `LoggingPolicy` v4.
 - **4-tier AI session vault (`maint-sessions`)**: Redacts credentials, indexes transcripts in SQLite FTS5 (`usage-ledger.sqlite` + `api_calls_rollups`), and seals cold archives into FastCDC + trained Zstd `.maintpack` vaults with SHA-256 rollback.
 
 ---
 
-## `v1.0.0` clean contract & 3-layer benchmarks
+## Strict governance contract & 3-layer benchmarks
 
-`v1.0.0` retires every legacy compatibility shim (`CURRENT_COMPAT_BUDGET.milestone = "v1.0.0-clean-contract"` enforces **`0`** Serde aliases, **`0`** CLI aliases, **`0`** dual-read fallbacks, and **`0`** brand/drive/proxy coupling via `maint-dev compat gate`) and re-anchors [`benches/baseline.json`](benches/baseline.json) (`2026-12-09T06:02:00Z`, `LTO = fat`, `opt-level = "z"`, stripped PE32+):
+`CURRENT_COMPAT_BUDGET` (`v1.2.0-strict-governance`) enforces **`0`** Serde aliases, **`0`** CLI aliases, **`0`** unannotated dual-read fallbacks, and **`0`** machine/proxy coupling via `maint-dev compat gate`, backed by automated diff review (`maint-dev review`) and cumulative quantitative tracking (`maint-dev stats`). [`benches/baseline.json`](benches/baseline.json) (`2026-12-11T03:44:42Z`, `LTO = fat`, `opt-level = "z"`, stripped PE32+) anchors 49 3-layer metrics:
 
-| Layer | Target / Metric | `v1.0.0` Baseline | Hard SLA Ceiling | Protected Critical Path |
+| Layer | Target / Metric | Baseline | Hard SLA Ceiling | Protected Critical Path |
 | :--- | :--- | ---: | ---: | :--- |
-| Binary | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **9.21 / 4.48 / 2.44 MiB** | 10.5 / 6.5 / 3.5 MB | Isolated stripped PE32+ (`9,654,272` / `4,697,088` / `2,555,904` B) |
-| Micro | `query_power_and_idle_status` | **0.63 us** | 250 us | AC/battery, fullscreen & `KUSER_SHARED_DATA` clock |
-| Micro | `scan_zone_select_interleaved` | **1.82 us** | 25 us | 4-zone TTL + cached `Aho-Corasick` USN dirty mask |
-| Micro | `query_os_memory_quick` | **24.18 us** | 500 us | Handles, threads, commit peak & system cache |
-| Micro | `mded05_edge_cache_lookup` | **797.84 us** | 6,000 us | Sorted 64B cache-line BLAKE3 `EdgeCacheIndex` $O(\log N)$ lookup |
-| Micro | `snapshot_processes_soa` | **2.47 ms** | 50 ms | Pooled single-pass `NtQuerySystemInformation` pure `ProcessTableSoA` |
-| Micro | `memcache_3072_report_build` | **3.59 ms** | 45 ms | Zero-alloc `FlexOptF64Visitor` + `memchr` SoA OLS |
-| Micro | `usage_ledger_idempotent_reingest_1k` | **188.55 us** | 10,000 us | SQLite WAL `prepare_cached` idempotent session ingestion |
-| CLI / MCP | `--help` / `schema audit` / `mcp-serve` | **27.05 / 28.86 / 29.26 ms** | 200 / 200 / 300 ms | Cold-start CLI & JSON-RPC 2.0 `initialize` + `tools/list` |
-| Sandbox / Live | `plan --target clean` / `governor --once --dry-run` / `audit --scope Quick` | **382.37 / 873.89 / 924.14 ms** | 2,000 / 2,600 / 2,500 ms | Native UTF-16 `NtQueryDirectoryFileEx` + 500 ms PDH overlap |
+| Binary | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **10.25 / 4.74 / 2.29 MB** | 10.44 / 5.95 / 3.48 MB | Isolated stripped PE32+ (`10,250,752` / `4,737,024` / `2,294,784` B) |
+| Micro | `query_power_and_idle_status` | **0.62 us** | 25 us | AC/battery, fullscreen & `KUSER_SHARED_DATA` clock |
+| Micro | `scan_zone_select_interleaved` | **2.10 us** | 15 us | 4-zone TTL + cached `Aho-Corasick` USN dirty mask |
+| Micro | `query_os_memory_quick` | **24.45 us** | 150 us | Handles, threads, commit peak & system cache |
+| Micro | `mded05_edge_cache_lookup` | **440.26 us** | 2,000 us | Sorted 64B cache-line BLAKE3 `EdgeCacheIndex` $O(\log N)$ lookup |
+| Micro | `snapshot_processes_soa` | **1.94 ms** | 25 ms | Pooled single-pass `NtQuerySystemInformation` pure `ProcessTableSoA` |
+| Micro | `memcache_3072_report_build` | **3.25 ms** | 15 ms | Zero-alloc `FlexOptF64Visitor` + `memchr` SoA OLS |
+| Micro | `usage_ledger_idempotent_reingest_1k` | **170.20 us** | 2,500 us | SQLite WAL `prepare_cached` idempotent session ingestion |
+| CLI / MCP | `--help` / `schema audit` / `mcp-serve` | **26.59 / 25.31 / 28.67 ms** | 150 / 150 / 200 ms | Cold-start CLI & JSON-RPC 2.0 `initialize` + `tools/list` |
+| Sandbox / Live | `plan --target clean` / `governor --once --dry-run` / `audit --scope Quick` | **270.94 / 801.96 / 855.31 ms** | 1,200 / 2,200 / 2,000 ms | Native UTF-16 `NtQueryDirectoryFileEx` + 500 ms PDH overlap |
 
-See [`docs/benchmarking.md`](docs/benchmarking.md) for all 33 metrics and statistical anti-flake tolerances.
+See [`docs/benchmarking.md`](docs/benchmarking.md) for all 49 metrics, cumulative ratchet ledgers (`maint-dev stats`), and anti-flake tolerances.
 
 ---
 
@@ -228,7 +228,7 @@ See [`docs/benchmarking.md`](docs/benchmarking.md) for all 33 metrics and statis
 | **`winutil`** / **`Win11Debloat`** | Interactive PowerShell tweaking & debloating | Elevated script execution; system restore undo | Human interactive UI/CLI; no resident daemon or MCP |
 | **`BleachBit`** / **`CompactGUI`** / **`Czkawka`** / **`kondo`** | Cache cleanup, WOF compression, dedup, build pruning | Foreground user/admin GUI or CLI tools | Single-purpose tools; no PDH telemetry, tasks, or policy overlays |
 | **`windows_exporter`** / **`bottom`** | Host metrics export / terminal resource viewer | Read-only telemetry | Prometheus endpoint or TUI; no remediation or session ledger |
-| **`Maint`** | **End-to-end Windows host governance, companions, network stacks & AI telemetry** | **Dual-IL split, dry-run default, `PathPrefixTrie`, 30m SHA-256 quarantine + `rollback`** | **Cold-start stdio MCP 2.0, Open Telemetry Bus, `v1.0.0-clean-contract`, SQLite FTS5 & `.maintpack` vault** |
+| **`Maint`** | **End-to-end Windows host governance, companions, network stacks & AI telemetry** | **Dual-IL split, dry-run default, `PathPrefixTrie`, 30m SHA-256 quarantine + `rollback`** | **Cold-start stdio MCP 2.0, Open Telemetry Bus, `v1.2.0-strict-governance`, SQLite FTS5 & `.maintpack` vault** |
 
 ---
 
@@ -241,7 +241,7 @@ See [`docs/benchmarking.md`](docs/benchmarking.md) for all 33 metrics and statis
 | [`docs/config-driven-architecture.md`](docs/config-driven-architecture.md) | **Neutral Defaults, Overlays, Network Stacks & Kernel Pools** ([中文版](docs/config-driven-architecture.zh-CN.md)) |
 | [`docs/win32-kernel-internals.md`](docs/win32-kernel-internals.md) | **Dual-IL, NT/MFT/USN, WOF, VHDX, `icu.dll` & SIMD Internals** ([中文版](docs/win32-kernel-internals.zh-CN.md)) |
 | [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) | **CLI, Open Bus, MCP 2.0 Schemas & 22 `CON-*` Constraints** ([中文版](docs/agent-telemetry-contract.zh-CN.md)) |
-| [`docs/compat-policy.md`](docs/compat-policy.md) · [`docs/benchmarking.md`](docs/benchmarking.md) | **`v1.0.0` CompatGate Ratchet & 3-Layer SLA Benchmarking** ([兼容性](docs/compat-policy.zh-CN.md) · [基准指南](docs/benchmarking.zh-CN.md)) |
-| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | **Architecture Evolution Chronicle (`v0.1.0 – v1.1.0`)** ([中文版](docs/evolution-and-architecture.zh-CN.md)) |
+| [`docs/compat-policy.md`](docs/compat-policy.md) · [`docs/benchmarking.md`](docs/benchmarking.md) | **Strict CompatGate Ratchet, Diff Review & 49-Metric Benchmarking** ([兼容性](docs/compat-policy.zh-CN.md) · [基准指南](docs/benchmarking.zh-CN.md)) |
+| [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | **Architecture Evolution Chronicle (`v0.1.0 – v2.4.0`)** ([中文版](docs/evolution-and-architecture.zh-CN.md)) |
 | [`CHANGELOG.md`](CHANGELOG.md) · [`CHANGELOG.zh-CN.md`](CHANGELOG.zh-CN.md) | **Bilingual Release Notes & History** |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`SUPPORT.md`](SUPPORT.md) · [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | **Contributor Gates, Security Boundaries & Community Support** ([贡献指南](CONTRIBUTING.zh-CN.md) · [安全策略](SECURITY.zh-CN.md) · [支持与交流](SUPPORT.zh-CN.md)) |

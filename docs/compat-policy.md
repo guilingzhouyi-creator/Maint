@@ -2,9 +2,9 @@
 
 > [English](compat-policy.md) · [简体中文](compat-policy.zh-CN.md) · [Docs Hub](README.md) · [Contributing](../CONTRIBUTING.md)
 >
-> Last Verified: 2026-12-09 (`v1.2.0`)
+> Last Verified: 2026-12-12 (`v2.4.0`)
 >
-> Legacy aliases, dual-read fallbacks, undocumented lint suppressions, eager hot-path regexes, and crate boundary leaks accumulate asymmetric complexity over time. **`Maint`** enforces a fail-closed, monotonically ratcheted **`v1.2.0-strict-governance`** gate via `crates/maint-core/src/compat/mod.rs` (`scanners.rs`), `maint-dev compat`, `cargo test`, `.githooks`, and CI.
+> Legacy aliases, dual-read fallbacks, undocumented lint suppressions, eager hot-path regexes, and crate boundary leaks accumulate asymmetric complexity over time. **`Maint`** enforces a fail-closed, monotonically ratcheted **`v1.2.0-strict-governance`** gate via `crates/maint-dev/src/compat/mod.rs` (`scanners.rs`), `.ast-grep/rules/`, `maint-dev compat`, `maint-dev review`, `cargo test`, `.githooks`, and CI.
 
 ---
 
@@ -40,7 +40,7 @@
 ## 3. Mandatory 4-Step Cleanup Protocol
 
 1. **Remove Runtime Shims**: Avoid dual-read JSON/SQLite fallbacks in internal schemas; update canonical structs and overlays directly.
-2. **Adopt Canonical Contracts**: Align CLI flags, `.mcp.json*` server names (`"maint"`), catalog IDs (`session.*`, `gateway.*`), and binary profiles (`maint` / `maintd-user` / `maintd-sys`) directly to `v1.0.0` schemas.
+2. **Adopt Canonical Contracts**: Align CLI flags, `.mcp.json*` server names (`"maint"`), catalog IDs (`session.*`, `gateway.*`), and binary profiles (`maint` / `maintd-user` / `maintd-sys`) directly to canonical `v2.x` schemas.
 3. **Verify Parity Across Layers**: Run `ssot_drift`, `cargo test --workspace`, `maint-dev bench --sandbox-only`, and `maint docs-verify`.
 4. **Delete & Ratchet**: Remove retired bridges physically and confirm `maint-dev compat gate --format json` reports `ok: true` with zero violations.
 
@@ -57,4 +57,7 @@
 
 # Inspect compatibility drift only across changed files vs origin/main
 .\target\release-dev\maint-dev.exe compat diff --base origin/main --format md
+
+# Run full automated diff risk classification, AST hygiene & baseline checks (with SARIF 2.1.0 output)
+.\target\release-dev\maint-dev.exe review --base origin/main --sarif target/review.sarif --format md
 ```
