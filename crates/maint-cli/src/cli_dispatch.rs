@@ -128,6 +128,7 @@ fn cmd_init(opts: InitCliOpts<'_>) -> anyhow::Result<i32> {
 }
 
 pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
+    let _trace_scope = maint_core::TraceScope::enter(maint_core::new_op_id("cli"), None);
     let exe_p = std::env::current_exe().ok();
     let home_res = resolve_maint_home(cli.main_dir.as_deref(), exe_p.as_deref());
     let main_dir = &home_res.main_dir;
@@ -161,8 +162,6 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             with_statistics,
             without_statistics,
             ctx: crate::protocol::CliGlobalCtx {
-                dry_run: g_dry,
-                approve: g_approve,
                 format: g_fmt,
                 agent_summary: g_agent,
                 quiet: g_quiet,
@@ -230,18 +229,73 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
         Cmd::Zones { action } => {
             crate::agent_ops::cmd_zones(action, main_dir, g_dry, g_approve, g_fmt, g_agent)
         }
-        Cmd::Companion { action } => crate::ops_companion::cmd_companion(
-            action,
-            main_dir,
-            &out_dir,
-            crate::protocol::CliGlobalCtx {
-                dry_run: g_dry,
-                approve: g_approve,
-                format: g_fmt,
-                agent_summary: g_agent,
-                quiet: g_quiet,
-            },
-        ),
+        Cmd::Companion { action } => {
+            use crate::cli_args::CompanionCmd;
+            use maint_ops::companion::{execute_companion_report, CompanionOp};
+            let op = match action {
+                CompanionCmd::Status { id, no_liveness } => CompanionOp::Status { id, no_liveness },
+                CompanionCmd::Register {
+                    spec_json,
+                    spec_file,
+                    user_scope,
+                    optional,
+                    owner,
+                    log_component,
+                } => CompanionOp::Register {
+                    spec_json,
+                    spec_file,
+                    user_scope,
+                    optional,
+                    owner,
+                    log_component,
+                },
+                CompanionCmd::Remove { id, user_scope } => CompanionOp::Remove { id, user_scope },
+                CompanionCmd::Logs {
+                    id,
+                    lines,
+                    include_app_logs,
+                    cluster_errors,
+                    prune_app_logs,
+                } => CompanionOp::Logs {
+                    id,
+                    lines,
+                    include_app_logs,
+                    cluster_errors,
+                    prune_app_logs,
+                },
+                CompanionCmd::Pause {
+                    id,
+                    ttl_sec,
+                    reason,
+                } => CompanionOp::Pause {
+                    id,
+                    ttl_sec,
+                    reason,
+                },
+                CompanionCmd::Resume { id } => CompanionOp::Resume { id },
+                CompanionCmd::Sync {
+                    id,
+                    wait_sec,
+                    stop_if_dep_down,
+                } => CompanionOp::Sync {
+                    id,
+                    wait_sec,
+                    stop_if_dep_down,
+                },
+                CompanionCmd::Stop { id } => CompanionOp::Stop { id },
+                CompanionCmd::Topology => CompanionOp::Topology,
+                CompanionCmd::CircuitReset { id } => CompanionOp::CircuitReset { id },
+            };
+            let policy = maint_core::config_plane::global_config_plane_pool()
+                .snapshot_for(main_dir)?
+                .policy;
+            let report =
+                execute_companion_report(op, main_dir, &out_dir, &policy, g_dry, g_approve)?;
+            if !g_quiet {
+                print_value(&report, out_fmt)?;
+            }
+            Ok(if report.ok { 0 } else { 1 })
+        }
         Cmd::McpServe { profile } => run_mcp_serve(
             main_dir,
             &out_dir,
@@ -595,8 +649,6 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 export_spec: &export_spec,
                 push: false,
                 ctx: crate::protocol::CliGlobalCtx {
-                    dry_run: g_dry,
-                    approve: g_approve,
                     format: g_fmt,
                     agent_summary: g_agent,
                     quiet: g_quiet,
@@ -625,8 +677,6 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             export_spec: &export_spec,
             push: push && !g_dry,
             ctx: crate::protocol::CliGlobalCtx {
-                dry_run: g_dry,
-                approve: g_approve,
                 format: g_fmt,
                 agent_summary: g_agent,
                 quiet: g_quiet,

@@ -10,6 +10,7 @@ use maint_core::config::catalog::{
     ACTION_KIND_GIT_MAINTAIN, ACTION_KIND_NONE, ACTION_KIND_REMOVE_PATHS_SIDECAR,
 };
 use maint_core::config::{expand_env_vars, normalize_win_path, Policy};
+use maint_core::math::round_n;
 use maint_core::FastHashSet;
 use maint_win32::filesystem_ntfs::{
     get_dir_stats_kernel_simple, walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts,
@@ -19,7 +20,6 @@ use maint_win32::git_probe::{
     current_windows_filetime, filetime_age_hours, has_active_git_process_for_repo,
     probe_git_dir_kernel, GitDirKernelStats,
 };
-use maint_win32::memory_pdh::round_n;
 use rayon::prelude::*;
 use serde_json::json;
 use std::collections::BTreeMap;

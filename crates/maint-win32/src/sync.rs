@@ -17,7 +17,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PeekNamedPipe, PIPE_NOWAIT,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, ReleaseMutex, SetEvent,
@@ -351,13 +351,18 @@ unsafe impl Send for DirChangeWatcher {}
 impl DirChangeWatcher {
     #[must_use]
     pub fn start(dir: &std::path::Path) -> Option<Self> {
+        Self::start_with_subtree(dir, false)
+    }
+
+    #[must_use]
+    pub fn start_with_subtree(dir: &std::path::Path, watch_subtree: bool) -> Option<Self> {
         let dir_str = dir.to_string_lossy();
         let h = with_wide_nul(&dir_str, |wp| {
-            // SAFETY: NUL-terminated UTF-16 directory path; monitors top-level config file renames/writes without polling.
+            // SAFETY: NUL-terminated UTF-16 directory path; monitors config file renames/writes without polling.
             unsafe {
                 FindFirstChangeNotificationW(
                     wp,
-                    0,
+                    i32::from(watch_subtree),
                     FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_LAST_WRITE,
                 )
             }
@@ -406,42 +411,58 @@ impl LockPort for Win32LockPort {
     }
 }
 
-/// Non-blocking duplex Windows Named Pipe host scoped to current user owner/Interactive clients (`PIPE_REJECT_REMOTE_CLIENTS`).
-pub struct TelemetryPipeListener {
-    pipe_name: String,
-    instance: HANDLE,
+const MAX_PIPE_CLIENTS: usize = 8;
+
+struct PipeClientSlot {
+    id: u64,
+    handle: HANDLE,
     connected: bool,
     read_buf: String,
 }
 
-// SAFETY: `TelemetryPipeListener` exclusively owns `instance` Windows pipe HANDLE; methods take `&mut self` except read-only flag.
-unsafe impl Send for TelemetryPipeListener {}
-
-impl TelemetryPipeListener {
-    /// Bind a new duplex `PIPE_TYPE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS` named pipe instance.
-    pub fn bind(pipe_name: &str) -> Result<Self> {
-        let mut h_out = Self {
-            pipe_name: pipe_name.to_owned(),
-            instance: INVALID_HANDLE_VALUE,
-            connected: false,
-            read_buf: String::new(),
-        };
-        h_out.create_instance()?;
-        Ok(h_out)
-    }
-
-    fn create_instance(&mut self) -> Result<()> {
-        if self.instance != INVALID_HANDLE_VALUE && !self.instance.is_null() {
-            // SAFETY: closes prior disconnected pipe instance before creating replacement.
+impl PipeClientSlot {
+    fn close_handle(&mut self) {
+        if self.handle != INVALID_HANDLE_VALUE && !self.handle.is_null() {
+            // SAFETY: valid named pipe handle exclusively owned by this slot.
             unsafe {
-                let _ = CloseHandle(self.instance);
+                let _ = DisconnectNamedPipe(self.handle);
+                let _ = CloseHandle(self.handle);
             }
-            self.instance = INVALID_HANDLE_VALUE;
+            self.handle = INVALID_HANDLE_VALUE;
         }
         self.connected = false;
         self.read_buf.clear();
-        // DACL: Grant Full Control only to Creator/Owner and System (`O:CO` / `D:(A;;GA;;;SY)(A;;GA;;;CO)` or interactive fallback via current token).
-        let sddl_w = to_wide_null("D:(A;;GA;;;SY)(A;;GA;;;OW)(A;;GR;;;AU)");
+    }
+}
+
+/// Multi-client non-blocking duplex Windows Named Pipe host scoped to local interactive/authenticated
+/// clients (`PIPE_REJECT_REMOTE_CLIENTS`). Keeps a listening instance armed alongside connected slots
+/// so concurrent local clients never hit `ERROR_PIPE_BUSY`.
+pub struct TelemetryPipeListener {
+    pipe_name: String,
+    slots: Vec<PipeClientSlot>,
+    next_client_id: u64,
+}
+
+// SAFETY: `TelemetryPipeListener` exclusively owns all slot Windows pipe HANDLEs; methods take `&mut self`.
+unsafe impl Send for TelemetryPipeListener {}
+
+impl TelemetryPipeListener {
+    /// Bind a new duplex `PIPE_TYPE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS` named pipe host.
+    pub fn bind(pipe_name: &str) -> Result<Self> {
+        let mut srv = Self {
+            pipe_name: pipe_name.to_owned(),
+            slots: Vec::with_capacity(MAX_PIPE_CLIENTS),
+            next_client_id: 1,
+        };
+        let slot = srv.alloc_listening_slot()?;
+        srv.slots.push(slot);
+        Ok(srv)
+    }
+
+    fn alloc_listening_slot(&mut self) -> Result<PipeClientSlot> {
+        // DACL: Local System + Owner Rights Full Control, Authenticated Users read+write (PIPE_REJECT_REMOTE_CLIENTS blocks network clients).
+        let sddl_w = to_wide_null("D:(A;;GA;;;SY)(A;;GA;;;OW)(A;;GRGW;;;AU)");
         let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: `sddl_w` is NUL-terminated; `sd` receives heap SD freed via `LocalFree`.
         let sd_ok = unsafe {
@@ -464,7 +485,7 @@ impl TelemetryPipeListener {
                 wide.as_ptr(),
                 PIPE_ACCESS_DUPLEX,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
+                MAX_PIPE_CLIENTS as u32,
                 64 * 1024,
                 16 * 1024,
                 50,
@@ -494,28 +515,42 @@ impl TelemetryPipeListener {
                 detail: self.pipe_name.clone(),
             });
         }
-        self.instance = h;
-        Ok(())
+        let id = self.next_client_id;
+        self.next_client_id = self.next_client_id.saturating_add(1);
+        Ok(PipeClientSlot {
+            id,
+            handle: h,
+            connected: false,
+            read_buf: String::new(),
+        })
     }
 
-    /// Poll non-blockingly for an attached reader; returns `true` when a client is connected.
-    pub fn poll_connected(&mut self) -> bool {
-        if self.connected {
+    fn ensure_listening_slot(&mut self) {
+        let has_waiting = self.slots.iter().any(|s| !s.connected);
+        if !has_waiting && self.slots.len() < MAX_PIPE_CLIENTS {
+            if let Ok(slot) = self.alloc_listening_slot() {
+                self.slots.push(slot);
+            }
+        }
+    }
+
+    fn poll_slot_connected(slot: &mut PipeClientSlot) -> bool {
+        if slot.connected {
             return true;
         }
-        if self.instance == INVALID_HANDLE_VALUE || self.instance.is_null() {
-            let _ = self.create_instance();
+        if slot.handle == INVALID_HANDLE_VALUE || slot.handle.is_null() {
+            return false;
         }
         // SAFETY: `PIPE_NOWAIT` pipe returns immediately (connected or pending/listening).
-        let ok = unsafe { ConnectNamedPipe(self.instance, std::ptr::null_mut()) };
+        let ok = unsafe { ConnectNamedPipe(slot.handle, std::ptr::null_mut()) };
         if ok != 0 {
-            self.connected = true;
+            slot.connected = true;
             return true;
         }
         // SAFETY: read immediate Win32 status.
         let code = unsafe { GetLastError() };
         if code == ERROR_PIPE_CONNECTED {
-            self.connected = true;
+            slot.connected = true;
             true
         } else {
             let _ = (code, ERROR_IO_PENDING, ERROR_PIPE_LISTENING);
@@ -523,13 +558,116 @@ impl TelemetryPipeListener {
         }
     }
 
-    /// True when a Named Pipe reader is currently attached.
-    #[must_use]
-    pub const fn is_client_connected(&self) -> bool {
-        self.connected
+    fn disconnect_and_drop_dead_slots(&mut self, dead_ids: &[u64]) {
+        if dead_ids.is_empty() {
+            return;
+        }
+        let mut idx = 0;
+        while idx < self.slots.len() {
+            if dead_ids.contains(&self.slots[idx].id) {
+                self.slots[idx].close_handle();
+                self.slots.swap_remove(idx);
+            } else {
+                idx += 1;
+            }
+        }
+        self.ensure_listening_slot();
     }
 
-    /// Broadcast an NDJSON line (`payload_line` without or with `\n`) to a connected pipe client (re-arms on disconnect).
+    /// Accept any newly connected local pipe clients and pre-arm another listening slot if below cap.
+    /// Returns the newly connected `client_id` values.
+    pub fn poll_accept_all(&mut self) -> Vec<u64> {
+        let mut newly_connected = Vec::new();
+        for slot in &mut self.slots {
+            if !slot.connected && Self::poll_slot_connected(slot) {
+                newly_connected.push(slot.id);
+            }
+        }
+        if !newly_connected.is_empty() {
+            self.ensure_listening_slot();
+        }
+        newly_connected
+    }
+
+    /// Poll non-blockingly for attached readers; returns `true` when at least one client is connected.
+    pub fn poll_connected(&mut self) -> bool {
+        let _ = self.poll_accept_all();
+        self.is_client_connected()
+    }
+
+    /// Number of currently connected concurrent Named Pipe clients.
+    #[must_use]
+    pub fn connected_count(&self) -> usize {
+        self.slots.iter().filter(|s| s.connected).count()
+    }
+
+    /// Active connected client session identifiers.
+    #[must_use]
+    pub fn client_ids(&self) -> Vec<u64> {
+        self.slots
+            .iter()
+            .filter(|s| s.connected)
+            .map(|s| s.id)
+            .collect()
+    }
+
+    /// True when at least one Named Pipe reader is currently attached.
+    #[must_use]
+    pub fn is_client_connected(&self) -> bool {
+        self.slots.iter().any(|s| s.connected)
+    }
+
+    fn write_slot_line(slot: &mut PipeClientSlot, bytes: &[u8]) -> std::result::Result<(), bool> {
+        let mut written = 0u32;
+        // SAFETY: `slot.handle` valid outbound handle, `bytes` live across synchronous `WriteFile`.
+        let ok = unsafe {
+            WriteFile(
+                slot.handle,
+                bytes.as_ptr(),
+                bytes.len().min(u32::MAX as usize) as u32,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        // SAFETY: read immediate write error.
+        let err = unsafe { GetLastError() };
+        let broken = matches!(err, ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_BUSY);
+        Err(broken)
+    }
+
+    /// Push a line to a single connected client session by `client_id`.
+    pub fn try_push_to_client(&mut self, client_id: u64, payload_line: &str) -> bool {
+        let _ = self.poll_accept_all();
+        let mut bytes = Vec::with_capacity(payload_line.len() + 1);
+        bytes.extend_from_slice(payload_line.as_bytes());
+        if !bytes.ends_with(b"\n") {
+            bytes.push(b'\n');
+        }
+        let mut drop_id = None;
+        let mut pushed = false;
+        for slot in &mut self.slots {
+            if slot.id == client_id && slot.connected {
+                match Self::write_slot_line(slot, &bytes) {
+                    Ok(()) => pushed = true,
+                    Err(broken) => {
+                        if broken {
+                            drop_id = Some(slot.id);
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        if let Some(id) = drop_id {
+            self.disconnect_and_drop_dead_slots(&[id]);
+        }
+        pushed
+    }
+
+    /// Broadcast an NDJSON line (`payload_line` without or with `\n`) to all connected pipe clients.
     pub fn try_push_line(&mut self, payload_line: &str) -> bool {
         if !self.poll_connected() {
             return false;
@@ -539,110 +677,108 @@ impl TelemetryPipeListener {
         if !bytes.ends_with(b"\n") {
             bytes.push(b'\n');
         }
-        let mut written = 0u32;
-        // SAFETY: `self.instance` valid outbound handle, `bytes` live across synchronous `WriteFile`.
-        let ok = unsafe {
-            WriteFile(
-                self.instance,
-                bytes.as_ptr(),
-                bytes.len().min(u32::MAX as usize) as u32,
-                &mut written,
-                std::ptr::null_mut(),
-            )
-        };
-        if ok != 0 {
-            return true;
-        }
-        // SAFETY: read immediate write error.
-        let err = unsafe { GetLastError() };
-        if matches!(err, ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_BUSY) {
-            // SAFETY: disconnect cleanly and re-arm listener for next subscriber.
-            unsafe {
-                let _ = DisconnectNamedPipe(self.instance);
+        let mut any_ok = false;
+        let mut dead = Vec::new();
+        for slot in &mut self.slots {
+            if !slot.connected {
+                continue;
             }
-            self.connected = false;
-            self.read_buf.clear();
+            match Self::write_slot_line(slot, &bytes) {
+                Ok(()) => any_ok = true,
+                Err(broken) => {
+                    if broken {
+                        dead.push(slot.id);
+                    }
+                }
+            }
         }
-        false
+        self.disconnect_and_drop_dead_slots(&dead);
+        any_ok
     }
 
-    /// Non-blockingly drain any newline-delimited inbound control commands from a duplex pipe client.
-    pub fn poll_inbound_lines(&mut self) -> Vec<String> {
-        let mut lines = Vec::new();
+    /// Non-blockingly drain newline-delimited inbound control commands tagged by `client_id`.
+    pub fn poll_inbound_client_lines(&mut self) -> Vec<(u64, String)> {
+        let mut out = Vec::new();
         if !self.poll_connected() {
-            return lines;
+            return out;
         }
         let mut chunk = [0u8; 4096];
-        for _ in 0..4 {
-            let mut avail = 0u32;
-            // SAFETY: `self.instance` is an active pipe HANDLE; `avail` receives pending byte count non-blockingly.
-            let peek_ok = unsafe {
-                PeekNamedPipe(
-                    self.instance,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null_mut(),
-                    &mut avail,
-                    std::ptr::null_mut(),
-                )
-            };
-            if peek_ok == 0 {
-                // SAFETY: inspect immediate Win32 status on broken/closed pipe.
-                let err = unsafe { GetLastError() };
-                if matches!(err, ERROR_BROKEN_PIPE | ERROR_NO_DATA) {
-                    // SAFETY: disconnect cleanly and re-arm for next client.
-                    unsafe {
-                        let _ = DisconnectNamedPipe(self.instance);
+        let mut dead = Vec::new();
+        for slot in &mut self.slots {
+            if !slot.connected {
+                continue;
+            }
+            for _ in 0..4 {
+                let mut avail = 0u32;
+                // SAFETY: `slot.handle` is an active pipe HANDLE; `avail` receives pending byte count non-blockingly.
+                let peek_ok = unsafe {
+                    PeekNamedPipe(
+                        slot.handle,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                        &mut avail,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if peek_ok == 0 {
+                    // SAFETY: inspect immediate Win32 status on broken/closed pipe.
+                    let err = unsafe { GetLastError() };
+                    if matches!(err, ERROR_BROKEN_PIPE | ERROR_NO_DATA) {
+                        dead.push(slot.id);
                     }
-                    self.connected = false;
-                    self.read_buf.clear();
+                    break;
                 }
-                break;
+                if avail == 0 {
+                    break;
+                }
+                let want = (avail as usize).min(chunk.len()) as u32;
+                let mut n_read = 0u32;
+                // SAFETY: `slot.handle` is valid; `chunk` buffer has capacity `>= want`.
+                let read_ok = unsafe {
+                    ReadFile(
+                        slot.handle,
+                        chunk.as_mut_ptr(),
+                        want,
+                        &mut n_read,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if read_ok == 0 || n_read == 0 {
+                    break;
+                }
+                if slot.read_buf.len() < 32 * 1024 {
+                    slot.read_buf
+                        .push_str(&String::from_utf8_lossy(&chunk[..n_read as usize]));
+                }
             }
-            if avail == 0 {
-                break;
-            }
-            let want = (avail as usize).min(chunk.len()) as u32;
-            let mut n_read = 0u32;
-            // SAFETY: `self.instance` is valid; `chunk` buffer has capacity `>= want`.
-            let read_ok = unsafe {
-                ReadFile(
-                    self.instance,
-                    chunk.as_mut_ptr(),
-                    want,
-                    &mut n_read,
-                    std::ptr::null_mut(),
-                )
-            };
-            if read_ok == 0 || n_read == 0 {
-                break;
-            }
-            if self.read_buf.len() < 32 * 1024 {
-                self.read_buf
-                    .push_str(&String::from_utf8_lossy(&chunk[..n_read as usize]));
+            while let Some(nl) = slot.read_buf.find('\n') {
+                let line = slot.read_buf[..nl].trim().to_owned();
+                slot.read_buf.drain(..=nl);
+                if !line.is_empty() {
+                    out.push((slot.id, line));
+                }
             }
         }
-        while let Some(nl) = self.read_buf.find('\n') {
-            let line = self.read_buf[..nl].trim().to_owned();
-            self.read_buf.drain(..=nl);
-            if !line.is_empty() {
-                lines.push(line);
-            }
-        }
-        lines
+        self.disconnect_and_drop_dead_slots(&dead);
+        out
+    }
+
+    /// Non-blockingly drain all newline-delimited inbound control commands across attached clients.
+    pub fn poll_inbound_lines(&mut self) -> Vec<String> {
+        self.poll_inbound_client_lines()
+            .into_iter()
+            .map(|(_, line)| line)
+            .collect()
     }
 }
 
 impl Drop for TelemetryPipeListener {
     fn drop(&mut self) {
-        if self.instance != INVALID_HANDLE_VALUE && !self.instance.is_null() {
-            // SAFETY: valid named pipe handle closed once on drop.
-            unsafe {
-                let _ = DisconnectNamedPipe(self.instance);
-                let _ = CloseHandle(self.instance);
-            }
-            self.instance = INVALID_HANDLE_VALUE;
+        for slot in &mut self.slots {
+            slot.close_handle();
         }
+        self.slots.clear();
     }
 }
 
@@ -710,6 +846,20 @@ mod tests {
                 assert!(dclient.write_all(b"{\"op\":\"ping\"}\n").is_ok());
                 let cmds = dsrv.poll_inbound_lines();
                 assert_eq!(cmds, vec![r#"{"op":"ping"}"#.to_owned()]);
+
+                if let Ok(mut dclient2) = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&duplex_name)
+                {
+                    let accepted = dsrv.poll_accept_all();
+                    assert!(!accepted.is_empty());
+                    assert!(dsrv.connected_count() >= 2);
+                    assert!(dclient2.write_all(b"{\"op\":\"subscribe\"}\n").is_ok());
+                    let tagged = dsrv.poll_inbound_client_lines();
+                    assert_eq!(tagged.len(), 1);
+                    assert!(tagged[0].1.contains("subscribe"));
+                }
             }
         }
     }

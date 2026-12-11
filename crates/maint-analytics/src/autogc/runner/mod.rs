@@ -278,6 +278,12 @@ pub fn run_auto_gc_with_sink(
                 "opId": &op_id,
             }),
         );
+        if s.should_cancel() {
+            return Err(MaintError::Cancelled {
+                op_id: s.op_id().to_owned(),
+                reason: "autogc cancelled before hardware guard".to_owned(),
+            });
+        }
     }
 
     let _hw_threads =
@@ -368,10 +374,10 @@ pub fn run_auto_gc_with_sink(
             }),
         );
         if s.should_cancel() {
-            return Err(MaintError::Io(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "autogc cancelled after candidate collection",
-            )));
+            return Err(MaintError::Cancelled {
+                op_id: s.op_id().to_owned(),
+                reason: "autogc cancelled after candidate collection".to_owned(),
+            });
         }
     }
     let z_dur_ms = zone_sw.elapsed().as_millis() as u64;

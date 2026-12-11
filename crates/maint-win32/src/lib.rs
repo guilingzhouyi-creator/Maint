@@ -15,6 +15,7 @@ pub mod network_win;
 pub mod ntfs_dedup;
 pub mod nvml;
 pub mod os_env;
+pub mod pal_ports;
 pub mod pe_audit;
 pub mod refs_clone;
 pub mod reg_helpers;
@@ -22,11 +23,11 @@ pub mod simd_utf16;
 pub mod sync;
 pub mod sys_info;
 pub mod sys_store_audit;
+pub mod tasks;
 pub mod tz_lookup;
 pub mod usn_journal;
 pub mod vhd_compact;
 pub mod win_event_log;
-pub mod win_tasks;
 pub mod wmi_storage;
 pub mod wof;
 
@@ -91,7 +92,7 @@ pub use memory_pdh::{
     purge_low_priority_standby_list, query_cpu_hardware_info, query_cpu_perf_nt,
     query_os_memory_quick, query_pid_exe_path, query_power_and_idle_status,
     query_process_command_line, query_system_memory_lists, query_visible_window_pids,
-    read_kuser_interrupt_time_ms, round_n, snapshot_proc_perf_baseline, snapshot_process_io_bytes,
+    read_kuser_interrupt_time_ms, snapshot_proc_perf_baseline, snapshot_process_io_bytes,
     snapshot_processes_soa, terminate_process_pid, trim_process_working_set,
     trim_process_working_set_measured, CpuHwInfo, DiskRawSample, MemCacheDelta, NtCpuPerfTotals,
     OsMemoryQuick, PdhSampler, PerfSnapshot, PowerAndIdleStatus, ProcActivity, ProcPerfBaseline,
@@ -129,6 +130,7 @@ pub use os_env::{
     write_maint_event_meta, write_third_party_component_log_file_only, Win32PrivilegePort,
     WinKnownFolder, CREATE_NO_WINDOW_FLAG,
 };
+pub use pal_ports::{init_win32_pal_ports, Win32KernelProbePort, WIN32_KERNEL_PROBE_PORT};
 pub use pe_audit::{
     inspect_pe_bytes, read_pe_file_version, verify_pe_execution_level, verify_stripped_pe32_plus,
     PeAuditInfo,
@@ -166,6 +168,13 @@ pub use sys_store_audit::{
     scan_orphaned_msi_packages, scan_stale_driver_packages, DriverStoreAuditReport, MsiAuditReport,
     OrphanedMsiItem, StaleDriverPkg,
 };
+pub use tasks::{
+    build_default_task_specs, build_task_specs_with_digest, build_task_xml, delete_scheduled_task,
+    ole_date_to_rfc3339, query_all_tasks, query_task, query_tasks_batch,
+    query_user_and_custom_tasks, register_task_xml, resolve_catalog_templates, run_scheduled_task,
+    set_scheduled_task_enabled, stop_scheduled_task, template_to_task_spec, MaintTaskSpec,
+    MaintTaskTrigger, ScheduledTaskInfo, TaskRunState,
+};
 pub use tz_lookup::{
     apply_hkcu_env_tz, apply_locale_and_geo, country_code_to_region_info, evaluate_tz_conflicts,
     iana_to_windows_tz, probe_toolchain_timezone, probe_toolchain_timezone_with_runtimes,
@@ -182,13 +191,6 @@ pub use usn_journal::{
     UsnTelemetryBatch, VolumeScanBackend,
 };
 pub use vhd_compact::{compact_vhdx_native, VhdCompactResult};
-pub use win_tasks::{
-    build_default_task_specs, build_task_specs_with_digest, build_task_xml, delete_scheduled_task,
-    ole_date_to_rfc3339, query_all_tasks, query_task, query_tasks_batch,
-    query_user_and_custom_tasks, register_task_xml, resolve_catalog_templates, run_scheduled_task,
-    set_scheduled_task_enabled, stop_scheduled_task, template_to_task_spec, MaintTaskSpec,
-    MaintTaskTrigger, ScheduledTaskInfo, TaskRunState,
-};
 pub use wmi_storage::{
     configure_defender_exclusions_and_cpu, query_mmagent_status, query_physical_disks_health,
     query_video_controllers, query_volumes_devdrive_info, MmAgentStatus, PhysicalDiskHealth,

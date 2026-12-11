@@ -16,11 +16,11 @@ use maint_win32::network_win::{
 use maint_win32::os_env::{decode_win_cli_bytes, run_command_capture_bounded};
 use maint_win32::sync::NamedMutex;
 use maint_win32::sys_info::query_defender_telemetry;
+use maint_win32::tasks::{
+    query_user_and_custom_tasks, resolve_catalog_templates, ScheduledTaskInfo, TaskRunState,
+};
 use maint_win32::tz_lookup::{
     probe_toolchain_timezone, read_env_tz_baseline, ToolchainTzProbeReport,
-};
-use maint_win32::win_tasks::{
-    query_user_and_custom_tasks, resolve_catalog_templates, ScheduledTaskInfo, TaskRunState,
 };
 use serde::Serialize;
 use serde_json::{json, Value};

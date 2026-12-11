@@ -208,6 +208,232 @@ impl ClockPort for SystemClockPort {
     }
 }
 
+/// Metadata entry yielded by [`KernelPathProbePort::walk_tree`].
+#[derive(Debug, Clone, Copy)]
+pub struct KernelEntryInfo<'a> {
+    pub path: &'a Path,
+    pub name: &'a str,
+    pub is_dir: bool,
+    pub is_compressed: bool,
+    pub size_bytes: u64,
+    pub physical_bytes: u64,
+    pub modified_utc: Option<DateTime<Utc>>,
+}
+
+/// Directory footprint summary returned by [`KernelPathProbePort::get_dir_stats`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KernelDirStats {
+    pub file_count: u64,
+    pub logical_bytes: u64,
+    pub physical_bytes: u64,
+    pub max_write_ft: u64,
+}
+
+/// Physical file footprint summary returned by [`KernelPathProbePort::stat_file_physical`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KernelFileStat {
+    pub logical: u64,
+    pub physical: u64,
+    pub is_compressed: bool,
+    pub mtime_secs: f64,
+}
+
+/// Platform-injected kernel filesystem/process helpers decoupling `maint-sessions` from OS-specific crates.
+pub trait KernelPathProbePort: Send + Sync {
+    fn is_file_locked(&self, path: &Path) -> bool;
+    fn sqlite_has_active_sidecar(&self, db_path: &Path) -> bool;
+    fn stat_file_physical(&self, path: &Path) -> KernelFileStat;
+    fn get_dir_stats(&self, root: &Path, compute_physical: bool) -> KernelDirStats;
+    fn filetime_to_utc(&self, filetime: u64) -> Option<DateTime<Utc>>;
+    fn decode_cli_bytes(&self, bytes: &[u8]) -> String;
+    fn run_command_capture_bounded(
+        &self,
+        program: &str,
+        args: &[&str],
+        timeout_ms: u32,
+        max_bytes: usize,
+    ) -> Option<(bool, Vec<u8>)>;
+    fn walk_tree(
+        &self,
+        root: &Path,
+        include_files: bool,
+        max_depth: Option<u32>,
+        visitor: &mut dyn FnMut(&KernelEntryInfo<'_>),
+    );
+}
+
+/// Portable std-only fallback [`KernelPathProbePort`] (active on Linux/tests when no Win32 port is registered).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StdKernelPathProbePort;
+
+impl KernelPathProbePort for StdKernelPathProbePort {
+    fn is_file_locked(&self, _path: &Path) -> bool {
+        false
+    }
+
+    fn sqlite_has_active_sidecar(&self, db_path: &Path) -> bool {
+        let is_db = db_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("db")
+                    || ext.eq_ignore_ascii_case("sqlite")
+                    || ext.eq_ignore_ascii_case("sqlite3")
+            });
+        if !is_db {
+            return false;
+        }
+        let Some(fname) = db_path.file_name().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        let parent = db_path.parent().unwrap_or_else(|| Path::new("."));
+        ["-wal", "-shm", "-journal"].iter().any(|suffix| {
+            let p = parent.join(format!("{fname}{suffix}"));
+            std::fs::metadata(p).is_ok_and(|m| m.len() > 0)
+        })
+    }
+
+    fn stat_file_physical(&self, path: &Path) -> KernelFileStat {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return KernelFileStat::default();
+        };
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0.0, |d| d.as_secs_f64());
+        KernelFileStat {
+            logical: meta.len(),
+            physical: meta.len(),
+            is_compressed: false,
+            mtime_secs,
+        }
+    }
+
+    fn get_dir_stats(&self, root: &Path, _compute_physical: bool) -> KernelDirStats {
+        let mut out = KernelDirStats::default();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                if meta.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.file_count = out.file_count.saturating_add(1);
+                    out.logical_bytes = out.logical_bytes.saturating_add(meta.len());
+                    out.physical_bytes = out.physical_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+        out
+    }
+
+    fn filetime_to_utc(&self, filetime: u64) -> Option<DateTime<Utc>> {
+        const TICKS_PER_SEC: i64 = 10_000_000;
+        const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
+        if filetime == 0 {
+            return None;
+        }
+        let ticks = i64::try_from(filetime).ok()?;
+        let secs = ticks / TICKS_PER_SEC - EPOCH_DIFF_SECS;
+        let nanos = u32::try_from((ticks % TICKS_PER_SEC) * 100).unwrap_or(0);
+        DateTime::<Utc>::from_timestamp(secs, nanos)
+    }
+
+    fn decode_cli_bytes(&self, bytes: &[u8]) -> String {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    fn run_command_capture_bounded(
+        &self,
+        _program: &str,
+        _args: &[&str],
+        _timeout_ms: u32,
+        _max_bytes: usize,
+    ) -> Option<(bool, Vec<u8>)> {
+        None
+    }
+
+    fn walk_tree(
+        &self,
+        root: &Path,
+        include_files: bool,
+        max_depth: Option<u32>,
+        visitor: &mut dyn FnMut(&KernelEntryInfo<'_>),
+    ) {
+        let mut stack = vec![(root.to_path_buf(), 0_u32)];
+        while let Some((dir, depth)) = stack.pop() {
+            if max_depth.is_some_and(|lim| depth >= lim) {
+                continue;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let name = ent.file_name().to_string_lossy().into_owned();
+                let is_dir = meta.is_dir();
+                let mtime = meta.modified().ok().map(DateTime::<Utc>::from);
+                if is_dir {
+                    visitor(&KernelEntryInfo {
+                        path: &p,
+                        name: &name,
+                        is_dir: true,
+                        is_compressed: false,
+                        size_bytes: 0,
+                        physical_bytes: 0,
+                        modified_utc: mtime,
+                    });
+                    stack.push((p, depth.saturating_add(1)));
+                } else if include_files {
+                    visitor(&KernelEntryInfo {
+                        path: &p,
+                        name: &name,
+                        is_dir: false,
+                        is_compressed: false,
+                        size_bytes: meta.len(),
+                        physical_bytes: meta.len(),
+                        modified_utc: mtime,
+                    });
+                }
+            }
+        }
+    }
+}
+
+static KERNEL_PROBE_PORT: std::sync::OnceLock<&'static dyn KernelPathProbePort> =
+    std::sync::OnceLock::new();
+static STD_KERNEL_PROBE_PORT: StdKernelPathProbePort = StdKernelPathProbePort;
+
+/// Register a platform-native [`KernelPathProbePort`] (e.g. `maint_win32::Win32KernelProbePort`) once at startup.
+pub fn register_kernel_probe_port(port: &'static dyn KernelPathProbePort) {
+    let _ = KERNEL_PROBE_PORT.set(port);
+}
+
+/// Access the active [`KernelPathProbePort`] (falls back cleanly to [`StdKernelPathProbePort`]).
+#[must_use]
+pub fn kernel_probe_port() -> &'static dyn KernelPathProbePort {
+    KERNEL_PROBE_PORT
+        .get()
+        .copied()
+        .unwrap_or(&STD_KERNEL_PROBE_PORT)
+}
+
 /// Reusable deterministic test doubles available across workspace crates.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {

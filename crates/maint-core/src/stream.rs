@@ -94,6 +94,39 @@ pub fn emit_stream_envelope<S: StreamSink + ?Sized>(
     emit_typed_frame(sink, StreamFrameKind::Error, &env)
 }
 
+/// Format a [`StreamFrameKind`] + JSON payload into a single redacted `maint.stream.v1` NDJSON line (trailing `\n`).
+pub fn format_ndjson_frame_redacted(
+    kind: StreamFrameKind,
+    seq: u64,
+    op_id: &str,
+    payload: &Value,
+    redact: bool,
+) -> Result<String> {
+    let ts = now_iso_utc();
+    let owned_redacted;
+    let payload_ref = if redact || kind == StreamFrameKind::Error {
+        owned_redacted = {
+            let mut v = payload.clone();
+            redact_json_value(&mut v);
+            v
+        };
+        &owned_redacted
+    } else {
+        payload
+    };
+    let frame = NdjsonFrameV1 {
+        schema: STREAM_SCHEMA_V1,
+        frame: kind,
+        seq,
+        ts: &ts,
+        op_id,
+        payload: payload_ref,
+    };
+    let mut line = serde_json::to_string(&frame)?;
+    line.push('\n');
+    Ok(line)
+}
+
 /// Streaming NDJSON writer backed by a [`BufWriter`] with throttled flush and optional secret redaction.
 pub struct NdjsonWriterSink<W: Write> {
     writer: BufWriter<W>,
@@ -172,28 +205,8 @@ impl<W: Write> StreamSink for NdjsonWriterSink<W> {
 
     fn emit_frame_value(&mut self, kind: StreamFrameKind, payload: &Value) -> Result<()> {
         let seq = self.next_seq();
-        let ts = now_iso_utc();
-        let owned_redacted;
-        let payload_ref = if self.redact_payloads || kind == StreamFrameKind::Error {
-            owned_redacted = {
-                let mut v = payload.clone();
-                redact_json_value(&mut v);
-                v
-            };
-            &owned_redacted
-        } else {
-            payload
-        };
-        let frame = NdjsonFrameV1 {
-            schema: STREAM_SCHEMA_V1,
-            frame: kind,
-            seq,
-            ts: &ts,
-            op_id: &self.op_id,
-            payload: payload_ref,
-        };
-        let mut line = serde_json::to_string(&frame)?;
-        line.push('\n');
+        let line =
+            format_ndjson_frame_redacted(kind, seq, &self.op_id, payload, self.redact_payloads)?;
         self.writer.write_all(line.as_bytes())?;
         if matches!(
             kind,

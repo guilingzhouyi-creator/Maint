@@ -19,14 +19,14 @@ Thank you for contributing to **`Maint`** *(formerly `pc-maintenance-rs`)*. Beca
 4. **Native Win32 / NT / COM & Crate Layering**:
    Keep `crates/maint-core` OS-agnostic (`pal::testing` mocks). Keep all `windows` / `windows-sys` / `winreg` FFI and `CREATE_NO_WINDOW` helpers isolated inside `crates/maint-win32`. Never spawn interactive `powershell.exe` or `cmd.exe` wrappers on hot paths. Callers requiring session analytics must depend explicitly on `maint-sessions` (no wildcard facade re-exports).
 5. **Production vs. Developer Domain Separation & SemVer Discipline**:
-   - Production `maint.exe` builds without `dev-ops` or `testing`; `release`, `bench`, `compat`, and `changelog` live on **`maint-dev.exe`** (`--features dev-ops`).
+   - Production `maint.exe` builds strictly without dev tooling or `testing`; `release`, `bench`, `compat`, and `changelog` live in the standalone non-prod crate **`crates/maint-dev`** (`maint-dev.exe`).
    - Test helpers and `self-test` routes must stay gated behind `#[cfg(feature = "testing")]` so production PE32+ binaries remain stripped (`DebugDirectory == 0`, zero `.pdb`).
    - Always build `maint`, `maintd-user`, and `maintd-sys` per package so `maintd-user.exe` stays isolated from `dedup` / `sqlite-sessions` features.
    - Follow conservative SemVer (`PATCH` by default; `MINOR` via `--follow-commits` / `--bump-minor` for multi-crate `feat` contracts; `MAJOR` strictly via `--bump-major --confirm-major`).
 6. **Documentation Contract Compliance**:
    Keep all Markdown files UTF-8 without BOM, free of `TODO`/`TBD`/`FIXME` placeholders, internal phase jargon, and `file:///` URIs, and update matching `*.md` / `*.zh-CN.md` pairs when changing public behavior, CLI flags, or MCP tools.
 7. **`v1.2.0-strict-governance` Compatibility & Isolation Gate**:
-   Never add unregistered `#[serde(alias)]`, `cfg_attr(..., serde(alias))`, Clap CLI aliases, env var `.or_else()` fallbacks, `#[deprecated]` shims, undocumented `#[allow(...)]` suppressions (`// ALLOW_REASON:` required), eager production `Regex::new(...)` calls outside `OnceLock`/`static_regex!`, unannotated JSON dual-read fallbacks (`// INTEROP_EXTERNAL:` >= 12 chars with concrete vendor rationale only), crate feature isolation leaks, retired `PC-Maintenance`/`PCMaint` refs, or drive/proxy-coupled keys (`cFreeGb`/`rFreeGb`/`clashOnline`) outside `COMPAT_REGISTRY` (`crates/maint-core/src/compat/mod.rs`). Breaching ceilings fails `cargo test`, `maint-dev compat gate`, `maint-dev compat diff`, `maint-dev git preflight`, and CI. See [`docs/compat-policy.md`](docs/compat-policy.md).
+   Never add unregistered `#[serde(alias)]`, `cfg_attr(..., serde(alias))`, Clap CLI aliases, env var `.or_else()` fallbacks, `#[deprecated]` shims, undocumented `#[allow(...)]` suppressions (`// ALLOW_REASON:` required), eager production `Regex::new(...)` calls outside `OnceLock`/`static_regex!`, unannotated JSON dual-read fallbacks (`// INTEROP_EXTERNAL:` >= 12 chars with concrete vendor rationale only), crate feature isolation leaks, retired `PC-Maintenance`/`PCMaint` refs, or drive/proxy-coupled keys (`cFreeGb`/`rFreeGb`/`clashOnline`) outside `COMPAT_REGISTRY` (`crates/maint-dev/src/compat/mod.rs`). Breaching ceilings fails `cargo test`, `maint-dev compat gate`, `maint-dev compat diff`, `maint-dev git preflight`, and CI. See [`docs/compat-policy.md`](docs/compat-policy.md).
 
 ---
 
@@ -51,7 +51,7 @@ cargo deny check
 
 # 3. Build stripped production binaries + isolated dev-ops CLI (per package)
 just build-prod
-cargo build --profile release-dev --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
+cargo build --profile release-dev --locked -p maint-dev --bin maint-dev --features mimalloc-alloc
 
 # 4. Run full pre-push verification gate, compat gate/diff & sandbox benchmark check
 .\target\release-dev\maint-dev.exe git preflight --full
@@ -64,7 +64,7 @@ cargo build --profile release-dev --locked -p maint-cli --bin maint-dev --featur
 .\target\release\maint.exe --home <MAINT_HOME> verify-prod --expect-daemons
 ```
 
-For non-trivial commits, include concise factual bullet points in the commit message body so `maint-dev changelog` and `docs/releases/vX.Y.Z.md` preserve verifiable change provenance automatically.
+For non-trivial commits, include concise factual bullet points in the commit message body so `maint-dev changelog` and `docs/releases/v{major}.x/vX.Y.Z.md` preserve verifiable change provenance automatically.
 
 ---
 

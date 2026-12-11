@@ -9,8 +9,8 @@ use maint_core::config::catalog::{
 use maint_core::config::{OutPaths, Policy, SubAgentGcCfg};
 use maint_core::math::round_n;
 use maint_core::FastHashSet;
-use maint_sessions::sessions_archive::seal_cold_session;
-use maint_sessions::sessions_catalog::{mark_sessions_reclaimed, open_sessions_catalog};
+use maint_sessions::archive::seal_cold_session;
+use maint_sessions::catalog::{mark_sessions_reclaimed, open_sessions_catalog};
 use std::path::{Path, PathBuf};
 
 pub(crate) fn resolve_effective_subagent_gc_mode<'a>(

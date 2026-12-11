@@ -1,5 +1,6 @@
 use maint_core::config::Policy;
 use maint_core::error::{MaintError, Result};
+use maint_core::math::round_n;
 use maint_core::{
     emit_typed_frame, group_sorted_collisions, partition_duplicates_by, FastHashMap, FastHashSet,
     GuardedTarget, PathNodeId, PathTrieArena, StreamFrameKind, StreamSink, SymId,
@@ -10,7 +11,6 @@ use maint_win32::filesystem_ntfs::{
     query_file_first_lcn, query_volume_serial, walk_kernel_tree_with, DirVisitSink,
     KernelDirScanOpts, KernelEntryRef,
 };
-use maint_win32::memory_pdh::round_n;
 use maint_win32::ntfs_dedup::{
     link_immutable_duplicate_ntfs, link_immutable_duplicate_ntfs_preverified,
     NtfsImmutableLinkOutcome,
@@ -516,10 +516,10 @@ pub fn run_dedup_with_sink(
             }),
         );
         if s.should_cancel() {
-            return Err(MaintError::Io(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "dedup cancelled before scan",
-            )));
+            return Err(MaintError::Cancelled {
+                op_id: s.op_id().to_owned(),
+                reason: "dedup cancelled before scan".to_owned(),
+            });
         }
     }
     let hw = crate::compute_guard::evaluate_hardware_guard(
@@ -1026,11 +1026,13 @@ pub fn run_dedup_with_sink(
     let immutable_trie = maint_core::PathPrefixTrie::compile(&immutable_root_strs);
 
     for ((file_bytes, digest_raw), mut entries) in full_groups {
-        if sink.as_ref().is_some_and(|s| s.should_cancel()) {
-            return Err(MaintError::Io(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "dedup cancelled during group resolution",
-            )));
+        if let Some(s) = sink.as_deref() {
+            if s.should_cancel() {
+                return Err(MaintError::Cancelled {
+                    op_id: s.op_id().to_owned(),
+                    reason: "dedup cancelled during group resolution".to_owned(),
+                });
+            }
         }
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         let (canonical_p, _, canonical_wft) = entries[0].clone();

@@ -1,22 +1,14 @@
 use maint_win32::BackgroundThreadPriorityGuard;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-
-static ACTIVE_SCAN_THREADS: AtomicUsize = AtomicUsize::new(4);
-static ACTIVE_BG_PRIORITY: AtomicBool = AtomicBool::new(true);
 
 /// Update the active scan thread and background-priority hints used by [`run_in_default_bounded_pool`].
 pub fn set_guard_pool_hints(threads: usize, bg_priority: bool) {
-    ACTIVE_SCAN_THREADS.store(threads.max(1), Ordering::Relaxed);
-    ACTIVE_BG_PRIORITY.store(bg_priority, Ordering::Relaxed);
+    maint_core::set_guard_pool_hints(threads, bg_priority);
 }
 
 #[must_use]
 pub fn active_guard_pool_hints() -> (usize, bool) {
-    (
-        ACTIVE_SCAN_THREADS.load(Ordering::Relaxed).max(1),
-        ACTIVE_BG_PRIORITY.load(Ordering::Relaxed),
-    )
+    maint_core::active_guard_pool_hints()
 }
 
 type PoolCacheMap = Mutex<maint_core::FastHashMap<(usize, bool), Arc<rayon::ThreadPool>>>;

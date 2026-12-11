@@ -274,7 +274,7 @@ pub fn evaluate_ecosystem_artifacts_with_projects(
             }
             let age_days = if stats.max_write_ft > 0 {
                 let dt = maint_win32::filetime_to_datetime_utc(stats.max_write_ft);
-                maint_win32::round_n(
+                maint_core::math::round_n(
                     ((chrono::Utc::now() - dt).num_seconds().max(0) as f64) / 86_400.0,
                     1,
                 )

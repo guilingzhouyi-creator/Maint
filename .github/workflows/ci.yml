@@ -65,7 +65,7 @@ jobs:
           cargo tree --locked -p maintd-user --no-default-features | (! grep -E -q '(^| )(maint-sessions|rusqlite|libsqlite3-sys|zstd|blake3|fastcdc) ')
           cargo tree --locked -p maintd-user --features mimalloc-alloc | (! grep -E -q '(^| )(maint-sessions|rusqlite|libsqlite3-sys|zstd|blake3|fastcdc) ')
           cargo tree --locked -p maintd-sys --all-features | (! grep -E -q '(^| )(maint-analytics|maint-sessions|rusqlite|rayon|zstd|blake3) ')
-          cargo tree --locked -p maint-cli --features mimalloc-alloc --edges normal | (! grep -E -q '(^| )(parking_lot) ')
+          cargo tree --locked -p maint-cli --features mimalloc-alloc --edges normal | (! grep -E -q '(^| )(maint-dev|parking_lot) ')
           dup_crates="$(cargo tree -d --locked --edges normal --depth 0 --prefix none --format '{p}' | awk '{print $1}' | sort -u | grep -Ev '^(cpufeatures|syn)$' || true)"
           if [ -n "$dup_crates" ]; then
             echo "::error::Unexpected duplicate crate versions in Cargo.lock: $dup_crates"
@@ -132,10 +132,11 @@ jobs:
         with:
           toolchain: ${{ steps.msrv.outputs.msrv }}
 
-      - name: Run cargo check under MSRV (default + dev-ops + mimalloc-alloc)
+      - name: Run cargo check under MSRV (default + mimalloc-alloc + dev)
         run: |
           cargo check --workspace --locked --all-targets
-          cargo check -p maint-cli --features dev-ops,mimalloc-alloc --locked --all-targets
+          cargo check -p maint-cli --features mimalloc-alloc --locked --all-targets
+          cargo check -p maint-dev --features mimalloc-alloc --locked --all-targets
           cargo check -p maintd-user -p maintd-sys --features mimalloc-alloc --locked --all-targets
 
       - name: Install Rust stable + cargo-hack for feature powerset
@@ -153,7 +154,7 @@ jobs:
 
       - name: Verify feature powerset permutations (cargo-hack)
         run: |
-          cargo hack check --locked -p maint-core -p maint-win32 -p maint-sessions -p maint-analytics -p maintd-user -p maintd-sys --feature-powerset --depth 2
+          cargo hack check --locked -p maint-core -p maint-win32 -p maint-sessions -p maint-analytics -p maint-ops -p maint-dev -p maintd-user -p maintd-sys --feature-powerset --depth 2
           cargo hack check --locked -p maint-cli --each-feature
 
   lint-and-test:
@@ -195,7 +196,9 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p maint-core --features testing --all-targets -- -D warnings
-          cargo clippy -p maint-cli --features dev-ops,mimalloc-alloc --all-targets -- -D warnings
+          cargo clippy -p maint-cli --features mimalloc-alloc --all-targets -- -D warnings
+          cargo clippy -p maint-ops --all-targets -- -D warnings
+          cargo clippy -p maint-dev --features mimalloc-alloc --all-targets -- -D warnings
           cargo clippy -p maintd-user --features mimalloc-alloc --all-targets -- -D warnings
           cargo clippy -p maintd-sys --features mimalloc-alloc --all-targets -- -D warnings
 
@@ -247,7 +250,8 @@ jobs:
           Invoke-CargoTest 'maintd-user (testing)' @('test', '-p', 'maintd-user', '--features', 'testing', '--quiet')
           Invoke-CargoTest 'maintd-sys (testing)' @('test', '-p', 'maintd-sys', '--features', 'testing', '--quiet')
           Invoke-CargoTest 'maint-cli (testing)' @('nextest', 'run', '--profile', 'ci', '-p', 'maint-cli', '--features', 'testing')
-          Invoke-CargoTest 'maint-cli (dev-ops)' @('nextest', 'run', '--profile', 'ci', '-p', 'maint-cli', '--features', 'dev-ops')
+          Invoke-CargoTest 'maint-ops' @('nextest', 'run', '--profile', 'ci', '-p', 'maint-ops')
+          Invoke-CargoTest 'maint-dev' @('nextest', 'run', '--profile', 'ci', '-p', 'maint-dev')
 
       - name: Generate LLVM source coverage summary & enforce baseline floor
         shell: pwsh
@@ -300,7 +304,7 @@ jobs:
           cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
           cargo build --release --locked -p maintd-user --bin maintd-user --features mimalloc-alloc
           cargo build --release --locked -p maintd-sys --bin maintd-sys --features mimalloc-alloc
-          cargo build --profile release-dev --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
+          cargo build --profile release-dev --locked -p maint-dev --bin maint-dev --features mimalloc-alloc
 
       - name: Compile workspace microbenchmarks
         run: cargo bench --workspace --no-run

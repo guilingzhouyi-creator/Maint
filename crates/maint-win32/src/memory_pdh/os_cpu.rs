@@ -1,5 +1,5 @@
 use maint_core::error::{MaintError, Result};
-pub use maint_core::math::round_n;
+use maint_core::math::round_n;
 use std::sync::OnceLock;
 use windows_sys::Wdk::System::SystemInformation::NtQuerySystemInformation;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, LUID, RECT};

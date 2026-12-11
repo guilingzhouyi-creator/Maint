@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::fs;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::UNIX_EPOCH;
 
@@ -1244,6 +1244,60 @@ impl<K: Eq + std::hash::Hash + Clone, V: Clone> BoundedLruCache<K, V> {
             }
         }
     }
+}
+
+static ACTIVE_SCAN_THREADS: AtomicUsize = AtomicUsize::new(4);
+static ACTIVE_BG_PRIORITY: AtomicBool = AtomicBool::new(true);
+
+/// Update the single workspace-wide hardware-guard scan thread count and background I/O priority hints.
+pub fn set_guard_pool_hints(threads: usize, bg_priority: bool) {
+    ACTIVE_SCAN_THREADS.store(threads.clamp(1, 8), Ordering::Relaxed);
+    ACTIVE_BG_PRIORITY.store(bg_priority, Ordering::Relaxed);
+}
+
+/// Read the active `(threads, bg_priority)` hardware-guard pool limits (`4`, `true` by default).
+#[must_use]
+pub fn active_guard_pool_hints() -> (usize, bool) {
+    (
+        ACTIVE_SCAN_THREADS.load(Ordering::Relaxed).clamp(1, 8),
+        ACTIVE_BG_PRIORITY.load(Ordering::Relaxed),
+    )
+}
+
+/// Execute parallel work over `items` with bounded std-thread workers (`1..=8`) without requiring Rayon.
+pub fn scope_map_bounded<T: Sync, R: Send>(items: &[T], f: &(dyn Fn(&T) -> R + Sync)) -> Vec<R> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let (hint_threads, _) = active_guard_pool_hints();
+    let workers = hint_threads.clamp(1, 8).min(items.len());
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let cursor = AtomicUsize::new(0);
+    let results: Mutex<Vec<(usize, R)>> = Mutex::new(Vec::with_capacity(items.len()));
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let idx = cursor.fetch_add(1, Ordering::Relaxed);
+                    if idx >= items.len() {
+                        break;
+                    }
+                    local.push((idx, f(&items[idx])));
+                }
+                if !local.is_empty() {
+                    if let Ok(mut guard) = results.lock() {
+                        guard.extend(local);
+                    }
+                }
+            });
+        }
+    });
+    let mut collected = results.into_inner().unwrap_or_default();
+    collected.sort_unstable_by_key(|(idx, _)| *idx);
+    collected.into_iter().map(|(_, val)| val).collect()
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]

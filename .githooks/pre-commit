@@ -130,7 +130,7 @@ if [ -n "$CODE_OR_POLICY" ] || [ -n "$BASELINE_STAGED" ]; then
         MAINT_DEV_BIN="$REPO_ROOT/target/debug/maint-dev.exe"
     elif [ "${MAINT_HOOK_AUTOBUILD:-1}" = "1" ]; then
         echo "pre-commit: building maint-dev.exe for incremental compat/baseline gate..." >&2
-        cargo build --locked -p maint-cli --bin maint-dev --features dev-ops
+        cargo build --locked -p maint-dev --bin maint-dev
         MAINT_DEV_BIN="$REPO_ROOT/target/debug/maint-dev.exe"
     else
         echo "pre-commit: maint-dev.exe missing and MAINT_HOOK_AUTOBUILD=0; run 'just build-dev' first." >&2

@@ -12,12 +12,13 @@ use chrono::{DateTime, Utc};
 use maint_core::config::{or_pos_f64, or_pos_u32, or_pos_u64};
 use maint_core::error::Result;
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
+use maint_core::math::round_n;
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_win32::filesystem_ntfs::query_drive_free_gb;
 use maint_win32::memory_pdh::query_visible_window_pids;
 use maint_win32::memory_pdh::{
     compute_mem_cache_delta, compute_proc_perf_deltas_soa, evaluate_low_priority_standby_rescue,
-    query_os_memory_quick, query_power_and_idle_status, query_system_memory_lists, round_n,
+    query_os_memory_quick, query_power_and_idle_status, query_system_memory_lists,
     snapshot_proc_perf_baseline, snapshot_processes_soa, PdhSampler,
 };
 use maint_win32::os_env::{is_current_process_admin, write_maint_event};

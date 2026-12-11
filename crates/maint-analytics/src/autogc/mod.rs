@@ -1,5 +1,6 @@
 pub mod cargo_buckets;
 pub mod cargo_pruner;
+mod dormant_scan;
 pub mod ecosystem;
 pub mod executors;
 pub mod git_probe;

@@ -103,7 +103,7 @@ jobs:
           $env:RUSTDOCFLAGS = '-D warnings'
           cargo doc --workspace --no-deps --quiet
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --profile release-dev --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
+          cargo build --profile release-dev --locked -p maint-dev --bin maint-dev --features mimalloc-alloc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $runnerExe = Join-Path $env:RUNNER_TEMP 'maint-dev-releaser.exe'
           Copy-Item -LiteralPath '.\target\release-dev\maint-dev.exe' -Destination $runnerExe -Force

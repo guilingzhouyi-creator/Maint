@@ -510,36 +510,39 @@ mod tests {
             assert!(d.curves.iter().any(|c| c.id == "ai_cost_and_cache_hit"));
         }
 
-        // Now initialize real usage-ledger.sqlite at out_dir and verify sqlite_usage_ledger path works
-        let db_p = maint_sessions::usage_ledger::usage_ledger_db_path(out_dir.path());
-        let Ok(con) = maint_sessions::usage_ledger::open_ledger(&db_p) else {
-            return;
-        };
-        let now_s = chrono::Utc::now().timestamp() as f64;
-        let _ = con.execute(
-            "INSERT INTO api_calls (call_key, ts, epoch, day, month, source, agent, model, provider, session, input_tokens, output_tokens, cache_read_tokens, cost_usd, status, is_error)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'magpie', 'codex', 'gpt-6', 'openai', 'sess-1', 1000, 200, 9000, 1.25, '200', 0)",
-            rusqlite::params![
-                "k-1",
-                chrono::Utc::now().to_rfc3339(),
-                now_s,
-                today,
-                &today[..7]
-            ],
-        );
-        drop(con);
+        #[cfg(feature = "sqlite-sessions")]
+        {
+            // Now initialize real usage-ledger.sqlite at out_dir and verify sqlite_usage_ledger path works
+            let db_p = maint_sessions::usage_ledger::usage_ledger_db_path(out_dir.path());
+            let Ok(con) = maint_sessions::usage_ledger::open_ledger(&db_p) else {
+                return;
+            };
+            let now_s = chrono::Utc::now().timestamp() as f64;
+            let _ = con.execute(
+                "INSERT INTO api_calls (call_key, ts, epoch, day, month, source, agent, model, provider, session, input_tokens, output_tokens, cache_read_tokens, cost_usd, status, is_error)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'magpie', 'codex', 'gpt-6', 'openai', 'sess-1', 1000, 200, 9000, 1.25, '200', 0)",
+                rusqlite::params![
+                    "k-1",
+                    chrono::Utc::now().to_rfc3339(),
+                    now_s,
+                    today,
+                    &today[..7]
+                ],
+            );
+            drop(con);
 
-        let d_sql = compute_telemetry_digest(
-            out_dir.path(),
-            main_dir.path(),
-            &DigestWindowQuery::default(),
-            None,
-        );
-        assert!(d_sql.is_ok());
-        if let Ok(d) = d_sql {
-            assert_eq!(d.domains.ai_sessions.data_source, "sqlite_usage_ledger");
-            assert_eq!(d.kpis.ai_requests, 1);
-            assert!((d.kpis.ai_cost_usd - 1.25).abs() < 1e-4);
+            let d_sql = compute_telemetry_digest(
+                out_dir.path(),
+                main_dir.path(),
+                &DigestWindowQuery::default(),
+                None,
+            );
+            assert!(d_sql.is_ok());
+            if let Ok(d) = d_sql {
+                assert_eq!(d.domains.ai_sessions.data_source, "sqlite_usage_ledger");
+                assert_eq!(d.kpis.ai_requests, 1);
+                assert!((d.kpis.ai_cost_usd - 1.25).abs() < 1e-4);
+            }
         }
     }
 }

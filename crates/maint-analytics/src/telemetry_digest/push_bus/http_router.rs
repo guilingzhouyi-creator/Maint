@@ -10,8 +10,9 @@ use maint_core::config::TelemetryDigestCfg;
 use maint_core::store::RollingStore;
 use maint_core::sync::read_json_no_bom;
 use maint_core::{
-    new_op_id, now_iso_utc, redact_text_cow, HomePaths, NdjsonFrameV1, OutPaths, StreamFrameKind,
-    STREAM_SCHEMA_V1,
+    current_trace_context, format_ndjson_frame_redacted, new_op_id, redact_text_cow, OutPaths,
+    StreamFrameKind, TraceScope, OPEN_BUS_CLOUD_EVENT_TYPES, OPEN_BUS_DISCOVERY_MCP_RESOURCES,
+    OPEN_BUS_DISCOVERY_SCHEMA_VERSION, OPEN_BUS_PROTOCOLS, OPEN_BUS_ROUTES,
 };
 use serde_json::{json, Value};
 use std::io::{Read, Write};
@@ -69,51 +70,6 @@ pub fn filter_curves_by_domain(
         .collect()
 }
 
-const OPEN_BUS_DISCOVERY_STATIC_PREFIX: &str = r#"{"ok":true,"schemaVersion":"1.0","protocols":["cloudevents/1.0","openmetrics/1.0","otlp-http-json/1.0","json-schema/2020-12","asyncapi/3.0","mcp/2025-11-25"],"mcpResources":["maint://runtime/daemons","maint://config/capabilities","maint://config/domains","maint://config/catalog","maint://extensions/topology","maint://reports/audit-latest","maint://reports/autogc-latest","maint://reports/memcache","maint://reports/gc-trend","maint://reports/audit-history","maint://reports/logs","maint://logs/health","maint://telemetry/endpoints","maint://telemetry/snapshot","maint://telemetry/series","maint://telemetry/openmetrics","maint://telemetry/otlp-metrics","maint://telemetry/push-stream","maint://telemetry/schema","maint://telemetry/asyncapi"],"cloudEventTypes":["dev.maint.telemetry.connected.v1","dev.maint.telemetry.digest.ready.v1","dev.maint.telemetry.audit.completed.v1","dev.maint.telemetry.gc.completed.v1","dev.maint.telemetry.config.reloaded.v1","dev.maint.telemetry.log.alert.v1"],"enableHint":"maint config patch --target logging_policy --pointer /telemetryDigest/push/sse_enabled --json-value true --approve","#;
-
-const OPEN_BUS_ROUTES: [(&str, &str); 25] = [
-    ("health", "/v1/telemetry/health"),
-    ("discovery", "/v1/telemetry/discovery"),
-    ("mcp", "/mcp"),
-    (
-        "snapshot",
-        "/v1/telemetry/snapshot{?window,bucket,days,hours}",
-    ),
-    ("series", "/v1/telemetry/series{?window,bucket,domain}"),
-    (
-        "streamSse",
-        "/v1/telemetry/stream{?lastEventId,types,includeSnapshot}",
-    ),
-    ("schema", "/v1/telemetry/schema"),
-    ("openapi", "/v1/telemetry/openapi.json"),
-    ("asyncapi", "/v1/telemetry/asyncapi"),
-    ("openmetrics", "/metrics"),
-    ("otlpMetrics", "/v1/otlp/metrics"),
-    ("runtimeDaemons", "/v1/runtime/daemons"),
-    ("runtimeCapabilities", "/v1/runtime/capabilities"),
-    ("configDomains", "/v1/config/domains"),
-    ("reportsAuditLatest", "/v1/reports/audit-latest"),
-    ("reportsMemcache", "/v1/reports/memcache{?hours}"),
-    ("reportsGcTrend", "/v1/reports/gc-trend"),
-    ("reportsAuditHistory", "/v1/reports/audit-history{?limit}"),
-    (
-        "reportsLogs",
-        "/v1/reports/logs{?hours,domain,level,component,opId,traceId,compact}",
-    ),
-    (
-        "streamsLogs",
-        "/v1/streams/logs{?hours,level,domain,component,limit,cursor}",
-    ),
-    (
-        "streamsAuditHistory",
-        "/v1/streams/audit-history{?afterSeq,limit}",
-    ),
-    ("logsHealth", "/v1/logs/health"),
-    ("otlpLogs", "/v1/otlp/logs{?hours,limit}"),
-    ("extensionsTopology", "/v1/extensions/topology"),
-    ("networkCompiled", "/v1/network/compiled"),
-];
-
 fn push_json_str(out: &mut String, s: &str) {
     if let Ok(q) = serde_json::to_string(s) {
         out.push_str(&q);
@@ -152,8 +108,31 @@ pub(super) fn build_open_bus_discovery_json(
     let sse_on = cfg.enabled && cfg.push.enabled && cfg.push.sse_enabled;
     let pipe_on = cfg.enabled && cfg.push.enabled && cfg.push.named_pipe_enabled;
 
-    let mut out = String::with_capacity(2800);
-    out.push_str(OPEN_BUS_DISCOVERY_STATIC_PREFIX);
+    let mut out = String::with_capacity(3200);
+    out.push_str(r#"{"ok":true,"schemaVersion":"#);
+    push_json_str(&mut out, OPEN_BUS_DISCOVERY_SCHEMA_VERSION);
+    out.push_str(r#","protocols":["#);
+    for (idx, proto) in OPEN_BUS_PROTOCOLS.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, proto);
+    }
+    out.push_str(r#"],"mcpResources":["#);
+    for (idx, uri) in OPEN_BUS_DISCOVERY_MCP_RESOURCES.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, uri);
+    }
+    out.push_str(r#"],"cloudEventTypes":["#);
+    for (idx, ev) in OPEN_BUS_CLOUD_EVENT_TYPES.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_json_str(&mut out, ev);
+    }
+    out.push_str(r#"],"enableHint":"maint config patch --target logging_policy --pointer /telemetryDigest/push/sse_enabled --json-value true --approve","#);
     out.push_str("\"maintHome\":");
     push_json_str(&mut out, &main_dir.display().to_string());
     out.push_str(",\"outDir\":");
@@ -181,15 +160,15 @@ pub(super) fn build_open_bus_discovery_json(
         ",\"tokenFileExists\":{},\"loopbackCorsOnly\":true,\"methods\":[\"GET\",\"POST\",\"DELETE\",\"OPTIONS\"]}},\"routes\":{{",
         token_p.is_file()
     );
-    for (idx, &(key, suffix)) in OPEN_BUS_ROUTES.iter().enumerate() {
+    for (idx, spec) in OPEN_BUS_ROUTES.iter().enumerate() {
         if idx > 0 {
             out.push(',');
         }
-        push_json_str(&mut out, key);
+        push_json_str(&mut out, spec.key);
         out.push(':');
-        let mut full = String::with_capacity(base_url.len() + suffix.len());
+        let mut full = String::with_capacity(base_url.len() + spec.template.len());
         full.push_str(base_url);
-        full.push_str(suffix);
+        full.push_str(spec.template);
         push_json_str(&mut out, &full);
     }
     out.push_str("}}");
@@ -304,7 +283,7 @@ fn is_loopback_host_header(host: &str) -> bool {
     false
 }
 
-fn write_http_err_json(
+pub(super) fn write_http_err_json(
     stream: &mut TcpStream,
     status: &str,
     error_code: &str,
@@ -312,17 +291,29 @@ fn write_http_err_json(
     cors_origin: Option<&str>,
 ) {
     let clean = redact_text_cow(message);
+    let exit_code = if status.starts_with("400") || status.starts_with("404") {
+        30
+    } else if status.starts_with("401") || status.starts_with("403") {
+        20
+    } else {
+        1
+    };
+    let retryable = status.starts_with("503") || error_code == "E_CANCELLED";
+    let hint =
+        "Inspect Open Bus status via `/v1/telemetry/health` or `maint report logs --hours 24`";
     let payload = json!({
         "ok": false,
+        "exitCode": exit_code,
         "errorCode": error_code,
         "error": clean.as_ref(),
         "message": clean.as_ref(),
-        "retryable": false,
+        "retryable": retryable,
+        "hint": hint,
     });
     write_json_response(stream, status, &payload, cors_origin);
 }
 
-fn get_or_build_cached_digest(
+pub(super) fn get_or_build_cached_digest(
     shared: &PushRuntimeState,
     q: &DigestWindowQuery,
     query_key: &str,
@@ -362,8 +353,9 @@ fn build_open_bus_openapi_3_1_json(base_ep: &str) -> String {
         env!("CARGO_PKG_VERSION")
     );
     let mut first = true;
-    for &(name, raw_tmpl) in &OPEN_BUS_ROUTES {
-        let p = raw_tmpl.split('{').next().unwrap_or(raw_tmpl);
+    for spec in &OPEN_BUS_ROUTES {
+        let p = spec.path;
+        let name = spec.key;
         if !first {
             out.push(',');
         }
@@ -372,12 +364,14 @@ fn build_open_bus_openapi_3_1_json(base_ep: &str) -> String {
         if p == "/mcp" {
             let _ = write!(
                 out,
-                r#"{path_json}:{{"post":{{"operationId":"mcpPost","summary":"MCP 2025-11-25 Streamable HTTP JSON-RPC endpoint (T0 read-only)","responses":{{"200":{{"description":"JSON-RPC response or SSE stream"}}}}}},"delete":{{"operationId":"mcpSessionDelete","summary":"Terminate active Mcp-Session-Id","responses":{{"204":{{"description":"Session terminated"}}}}}}}}"#
+                r#"{path_json}:{{"post":{{"operationId":"mcpPost","summary":"{}","responses":{{"200":{{"description":"JSON-RPC response or SSE stream"}}}}}},"delete":{{"operationId":"mcpSessionDelete","summary":"Terminate active Mcp-Session-Id","responses":{{"204":{{"description":"Session terminated"}}}}}}}}"#,
+                spec.summary
             );
         } else {
             let _ = write!(
                 out,
-                r#"{path_json}:{{"get":{{"operationId":"{name}","summary":"Open Bus GET `{name}` endpoint","responses":{{"200":{{"description":"OK"}}}}}}}}"#
+                r#"{path_json}:{{"get":{{"operationId":"{name}","summary":"{}","responses":{{"200":{{"description":"OK"}}}}}}}}"#,
+                spec.summary
             );
         }
     }
@@ -416,19 +410,12 @@ fn write_ndjson_frame_chunk<T: serde::Serialize>(
     payload: &T,
 ) -> bool {
     *seq = seq.saturating_add(1);
-    let ts = now_iso_utc();
-    let frame = NdjsonFrameV1 {
-        schema: STREAM_SCHEMA_V1,
-        frame: kind,
-        seq: *seq,
-        ts: &ts,
-        op_id,
-        payload,
-    };
-    let Ok(mut line) = serde_json::to_string(&frame) else {
+    let Ok(val) = serde_json::to_value(payload) else {
         return false;
     };
-    line.push('\n');
+    let Ok(line) = format_ndjson_frame_redacted(kind, *seq, op_id, &val, true) else {
+        return false;
+    };
     write_http_chunk(stream, line.as_bytes())
 }
 
@@ -464,6 +451,8 @@ pub(super) fn handle_http_conn(
     let mut host_header: Option<String> = None;
     let mut accept_header: Option<String> = None;
     let mut mcp_session_header: Option<String> = None;
+    let mut trace_header: Option<String> = None;
+    let mut op_header: Option<String> = None;
     for ln in lines {
         if ln.trim().is_empty() {
             break;
@@ -481,9 +470,28 @@ pub(super) fn handle_http_conn(
                 accept_header = Some(v.trim().to_owned());
             } else if k.eq_ignore_ascii_case("mcp-session-id") {
                 mcp_session_header = Some(v.trim().to_owned());
+            } else if k.eq_ignore_ascii_case("x-trace-id") {
+                let s = v.trim();
+                if !s.is_empty() {
+                    trace_header = Some(s.to_owned());
+                }
+            } else if k.eq_ignore_ascii_case("traceparent") && trace_header.is_none() {
+                if let Some(tid) = v.trim().split('-').nth(1) {
+                    if !tid.is_empty() {
+                        trace_header = Some(tid.to_owned());
+                    }
+                }
+            } else if k.eq_ignore_ascii_case("x-request-id") || k.eq_ignore_ascii_case("x-op-id") {
+                let s = v.trim();
+                if !s.is_empty() {
+                    op_header = Some(s.to_owned());
+                }
             }
         }
     }
+    let http_op_id = op_header.unwrap_or_else(|| new_op_id("http"));
+    let http_trace_id = trace_header.unwrap_or_else(|| http_op_id.clone());
+    let _trace_guard = TraceScope::enter(&http_trace_id, Some(&http_op_id));
     if let Some(ref host) = host_header {
         if !host.is_empty() && !is_loopback_host_header(host) {
             shared.http_rejected_total.fetch_add(1, Ordering::Relaxed);
@@ -573,7 +581,7 @@ pub(super) fn handle_http_conn(
         }
     }
 
-    if !cfg_snap.enabled && path != "/v1/telemetry/health" && path != "/mcp" {
+    if !cfg_snap.enabled && path != "/v1/telemetry/health" {
         write_http_err_json(
             &mut stream,
             "503 Service Unavailable",
@@ -602,14 +610,17 @@ pub(super) fn handle_http_conn(
         }
         let ep = shared.live_endpoint.read().ok().and_then(|g| g.clone());
         let pipe = shared.live_pipe.read().ok().and_then(|g| g.clone());
+        let wants_sse = accept_header
+            .as_deref()
+            .is_some_and(|a| a.to_ascii_lowercase().contains("text/event-stream"));
         let out = super::mcp_http::handle_mcp_http_post(
             &req_body,
             mcp_session_header.as_deref(),
-            &shared.main_dir,
-            &shared.out_dir,
+            &shared,
             &cfg_snap,
             ep.as_deref(),
             pipe.as_deref(),
+            Arc::clone(&stop),
         );
         if let Ok(mut map) = shared.mcp_sessions.lock() {
             let now = Instant::now();
@@ -625,21 +636,24 @@ pub(super) fn handle_http_conn(
             }
             map.insert(out.session_id.clone(), now);
         }
-        let wants_sse = accept_header
-            .as_deref()
-            .is_some_and(|a| a.to_ascii_lowercase().contains("text/event-stream"));
         if wants_sse && !out.is_notification && out.status == "200 OK" {
-            let mut sse_body = String::from("event: message\ndata: ");
+            let mut sse_body = String::new();
+            for prog in &out.progress_events {
+                sse_body.push_str("event: progress\ndata: ");
+                sse_body.push_str(prog);
+                sse_body.push_str("\n\n");
+            }
+            sse_body.push_str("event: message\ndata: ");
             sse_body.push_str(&String::from_utf8_lossy(&out.body));
             sse_body.push_str("\n\n");
             let mut hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nMcp-Session-Id: {}\r\nMcp-Protocol-Version: 2025-11-25\r\nConnection: close\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nMcp-Session-Id: {}\r\nMcp-Protocol-Version: 2025-11-25\r\nX-Trace-Id: {http_trace_id}\r\nX-Op-Id: {http_op_id}\r\nConnection: close\r\n",
                 sse_body.len(),
                 out.session_id
             );
             if let Some(org) = cors_origin {
                 hdr.push_str(&format!(
-                    "Access-Control-Allow-Origin: {org}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID\r\nVary: Origin\r\n"
+                    "Access-Control-Allow-Origin: {org}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID, X-Trace-Id, Traceparent\r\nVary: Origin\r\n"
                 ));
             }
             hdr.push_str("\r\n");
@@ -677,13 +691,7 @@ pub(super) fn handle_http_conn(
                 "ok": true,
                 "enabled": cfg_snap.enabled,
                 "schema": "maint.telemetry.open_bus.v1",
-                "protocols": [
-                    "cloudevents/1.0",
-                    "openmetrics/1.0",
-                    "otlp-http-json/1.0",
-                    "json-schema/2020-12",
-                    "asyncapi/3.0"
-                ],
+                "protocols": OPEN_BUS_PROTOCOLS,
                 "seq": shared.latest_seq.load(Ordering::Relaxed),
                 "endpoint": ep,
                 "pipeName": pipe,
@@ -804,11 +812,11 @@ pub(super) fn handle_http_conn(
         }
         "/v1/telemetry/schema" => {
             if !cfg_snap.schema_discovery_enabled {
-                write_http_response(
+                write_http_err_json(
                     &mut stream,
                     "404 Not Found",
-                    "application/json",
-                    br#"{"ok":false,"error":"schema_discovery_disabled"}"#,
+                    "E_SCHEMA_DISCOVERY_DISABLED",
+                    "schema_discovery_disabled",
                     cors_origin,
                 );
                 return;
@@ -823,11 +831,11 @@ pub(super) fn handle_http_conn(
         }
         "/v1/telemetry/asyncapi" => {
             if !cfg_snap.schema_discovery_enabled {
-                write_http_response(
+                write_http_err_json(
                     &mut stream,
                     "404 Not Found",
-                    "application/json",
-                    br#"{"ok":false,"error":"schema_discovery_disabled"}"#,
+                    "E_SCHEMA_DISCOVERY_DISABLED",
+                    "schema_discovery_disabled",
                     cors_origin,
                 );
                 return;
@@ -889,30 +897,8 @@ pub(super) fn handle_http_conn(
             }
         }
         "/v1/config/domains" => {
-            let domains =
-                maint_core::build_domain_inventory(&shared.main_dir, Some(&shared.out_dir));
-            let plane_meta = maint_core::global_config_plane_pool()
-                .snapshot_for(&shared.main_dir)
-                .ok();
-            let daemons =
-                maint_win32::build_daemon_status_payload(&shared.main_dir, &shared.out_dir);
-            let payload = json!({
-                "ok": true,
-                "schemaVersion": "1.0",
-                "maintHome": shared.main_dir.display().to_string(),
-                "outDir": shared.out_dir.display().to_string(),
-                "generations": plane_meta.as_ref().map(|s| s.generations),
-                "loadedFromLkg": plane_meta.as_ref().is_some_and(|s| s.loaded_from_lkg),
-                "lastError": plane_meta.as_ref().and_then(|s| s.last_error.clone()),
-                "domainsCount": domains.len(),
-                "domains": domains,
-                "daemons": {
-                    "sysConfigGeneration": daemons.pointer("/sysDaemon/snapshot/configGeneration").cloned().unwrap_or(Value::Null),
-                    "userConfigGeneration": daemons.pointer("/userDaemon/snapshot/configGeneration").cloned().unwrap_or(Value::Null),
-                    "sysHotReloadLkg": daemons.pointer("/sysDaemon/snapshot/hotReloadLkg").cloned().unwrap_or(Value::Null),
-                    "userHotReloadLkg": daemons.pointer("/userDaemon/snapshot/hotReloadLkg").cloned().unwrap_or(Value::Null),
-                }
-            });
+            let payload =
+                crate::facade::build_config_domains_payload(&shared.main_dir, &shared.out_dir);
             write_json_response(&mut stream, "200 OK", &payload, cors_origin);
         }
         "/v1/runtime/daemons" => {
@@ -921,112 +907,38 @@ pub(super) fn handle_http_conn(
             write_json_response(&mut stream, "200 OK", &payload, cors_origin);
         }
         "/v1/extensions/topology" => {
-            let snap_opt = maint_core::config_plane::global_config_plane_pool()
-                .snapshot_for(&shared.main_dir)
-                .ok();
-            let mut eff_pol = snap_opt
-                .as_ref()
-                .map(|s| (*s.policy).clone())
-                .unwrap_or_default();
-            let admin_stacks = snap_opt
-                .as_ref()
-                .map(|s| s.network.stacks.clone())
-                .unwrap_or_default();
-            let ext_doc = maint_core::third_party::load_third_party_extensions(&shared.out_dir);
-            let _ =
-                maint_core::third_party::merge_user_extensions_into_policy(&mut eff_pol, &ext_doc);
-            let (merged_stacks, merge_warnings) =
-                maint_core::merge_network_stacks(&admin_stacks, &ext_doc.network_stacks);
-            let dag =
-                maint_core::third_party::build_extension_topology(&eff_pol, &merged_stacks).ok();
-            let user_st: Value =
-                read_json_no_bom(&OutPaths::new(&shared.out_dir).daemon_user_state())
-                    .unwrap_or(Value::Null);
-            let payload = json!({
-                "ok": true,
-                "dag": dag,
-                "mergeWarnings": merge_warnings,
-                "liveCompanions": user_st.get("companions").cloned().unwrap_or_else(|| json!([])),
-                "liveTasks": user_st.get("monitoredTasks").cloned().unwrap_or_else(|| json!([])),
-            });
+            let payload =
+                crate::facade::build_extensions_topology_payload(&shared.main_dir, &shared.out_dir);
             write_json_response(&mut stream, "200 OK", &payload, cors_origin);
         }
         "/v1/network/compiled" => {
-            let snap_opt = maint_core::config_plane::global_config_plane_pool()
-                .snapshot_for(&shared.main_dir)
-                .ok();
-            let net_cfg = snap_opt
-                .as_ref()
-                .map(|s| (*s.network).clone())
-                .unwrap_or_default();
-            let ext_doc = maint_core::third_party::load_third_party_extensions(&shared.out_dir);
-            let (merged_stacks, merge_warnings) =
-                maint_core::merge_network_stacks(&net_cfg.stacks, &ext_doc.network_stacks);
-            let upstream_port = net_cfg.resolve_proxy_ports().0;
-            let resolved_envs =
-                maint_core::resolve_all_companion_network_envs(upstream_port, &merged_stacks);
-            let ring_dir = OutPaths::new(&shared.out_dir).network_lkg_ring_dir();
-            let lkg_history = maint_core::LkgCompileRing::list_entries(&ring_dir);
-            let latest_snapshot = maint_core::LkgCompileRing::load_generation(&ring_dir, None)
-                .ok()
-                .map(|s| {
-                    json!({
-                        "generation": s.generation,
-                        "compiledAtUtc": s.compiled_at_utc,
-                        "profileSha256": s.profile_sha256,
-                        "sourceSha256": s.source_sha256,
-                        "conflicts": s.conflicts,
-                        "provenance": s.provenance,
-                        "mergedStackIds": s.merged_stack_ids,
-                    })
-                });
-            let payload = json!({
-                "ok": true,
-                "upstreamPort": upstream_port,
-                "stackCount": merged_stacks.stacks.len(),
-                "mergeWarnings": merge_warnings,
-                "resolvedEnvs": resolved_envs,
-                "lkgHistory": lkg_history,
-                "latestSnapshot": latest_snapshot,
-            });
+            let payload =
+                crate::facade::build_network_compiled_payload(&shared.main_dir, &shared.out_dir);
             write_json_response(&mut stream, "200 OK", &payload, cors_origin);
         }
         "/v1/runtime/capabilities" => {
-            let cap =
-                crate::discovery::probe_capabilities(Some(&shared.main_dir), Some(&shared.out_dir));
-            let hp = HomePaths::new(&shared.main_dir);
-            let payload = json!({
-                "ok": true,
-                "version": env!("CARGO_PKG_VERSION"),
-                "maintHome": shared.main_dir.display().to_string(),
-                "outDir": shared.out_dir.display().to_string(),
-                "capabilities": cap,
-                "configsPresent": {
-                    "policy": hp.policy().is_file(),
-                    "policyLocal": hp.policy_local().is_file(),
-                    "network": hp.network().is_file(),
-                    "networkLocal": hp.network_local().is_file(),
-                    "loggingPolicy": hp.logging_policy().is_file(),
-                    "loggingPolicyLocal": hp.logging_policy_local().is_file(),
-                    "catalogOverridesLocal": hp.catalog_overrides_local().is_file(),
-                    "thirdPartyExtensions": OutPaths::new(&shared.out_dir).third_party_extensions().is_file(),
-                }
-            });
+            let payload =
+                crate::facade::build_capabilities_payload(&crate::facade::CapabilitiesInput {
+                    main_dir: &shared.main_dir,
+                    out_dir: &shared.out_dir,
+                    home_source: "open_bus",
+                    initialized: true,
+                    include_open_bus: false,
+                    include_mcp_snippet: false,
+                });
             write_json_response(&mut stream, "200 OK", &payload, cors_origin);
         }
         "/v1/reports/audit-latest" => {
             let audit_p = OutPaths::new(&shared.out_dir).audit_latest_json();
             match read_json_no_bom::<Value>(&audit_p) {
                 Ok(v) => write_json_response(&mut stream, "200 OK", &v, cors_origin),
-                Err(_) => {
-                    write_http_response(
-                        &mut stream,
-                        "404 Not Found",
-                        "application/json; charset=utf-8",
-                        br#"{"ok":false,"error":"audit_latest_not_found"}"#,
-                        cors_origin,
-                    );
-                }
+                Err(_) => write_http_err_json(
+                    &mut stream,
+                    "404 Not Found",
+                    "E_NOT_FOUND",
+                    "audit_latest_not_found",
+                    cors_origin,
+                ),
             }
         }
         "/v1/reports/memcache" => {
@@ -1057,10 +969,11 @@ pub(super) fn handle_http_conn(
                     }),
                     cors_origin,
                 ),
-                Err(e) => write_json_response(
+                Err(e) => write_http_err_json(
                     &mut stream,
                     "500 Internal Server Error",
-                    &json!({ "ok": false, "error": e.to_string() }),
+                    e.error_code(),
+                    &e.to_string(),
                     cors_origin,
                 ),
             }
@@ -1076,10 +989,11 @@ pub(super) fn handle_http_conn(
                     }),
                     cors_origin,
                 ),
-                Err(e) => write_json_response(
+                Err(e) => write_http_err_json(
                     &mut stream,
                     "500 Internal Server Error",
-                    &json!({ "ok": false, "error": e.to_string() }),
+                    e.error_code(),
+                    &e.to_string(),
                     cors_origin,
                 ),
             }
@@ -1151,10 +1065,11 @@ pub(super) fn handle_http_conn(
                     };
                     write_json_response(&mut stream, "200 OK", &payload, cors_origin);
                 }
-                Err(e) => write_json_response(
+                Err(e) => write_http_err_json(
                     &mut stream,
                     "500 Internal Server Error",
-                    &json!({ "ok": false, "error": e.to_string() }),
+                    e.error_code(),
+                    &e.to_string(),
                     cors_origin,
                 ),
             }
@@ -1382,15 +1297,13 @@ pub(super) fn handle_http_conn(
                 include_snapshot,
             );
         }
-        _ => {
-            write_http_response(
-                &mut stream,
-                "404 Not Found",
-                "application/json",
-                br#"{"ok":false,"error":"not_found"}"#,
-                cors_origin,
-            );
-        }
+        _ => write_http_err_json(
+            &mut stream,
+            "404 Not Found",
+            "E_NOT_FOUND",
+            "not_found",
+            cors_origin,
+        ),
     }
 }
 fn write_json_response<T: serde::Serialize>(
@@ -1416,13 +1329,20 @@ pub(super) fn write_http_response(
     body: &[u8],
     cors_origin: Option<&str>,
 ) {
+    let tc = current_trace_context();
     let mut hdr = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
     );
+    if let Some(ref tid) = tc.trace_id {
+        hdr.push_str(&format!("X-Trace-Id: {tid}\r\n"));
+    }
+    if let Some(ref oid) = tc.parent_op_id {
+        hdr.push_str(&format!("X-Op-Id: {oid}\r\n"));
+    }
     if let Some(org) = cors_origin {
         hdr.push_str(&format!(
-            "Access-Control-Allow-Origin: {org}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID\r\nVary: Origin\r\n"
+            "Access-Control-Allow-Origin: {org}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID, X-Trace-Id, Traceparent\r\nVary: Origin\r\n"
         ));
     }
     hdr.push_str("\r\n");

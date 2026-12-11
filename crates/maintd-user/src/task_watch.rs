@@ -10,7 +10,7 @@ use maint_win32::network_win::append_user_log_cfg;
 use maint_win32::os_env::{
     write_maint_event, write_maint_event_meta, write_third_party_component_log_file_only,
 };
-use maint_win32::win_tasks::{
+use maint_win32::tasks::{
     query_tasks_batch, resolve_catalog_templates, run_scheduled_task, ScheduledTaskInfo,
     TaskRunState,
 };

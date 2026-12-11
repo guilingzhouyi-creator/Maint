@@ -27,18 +27,9 @@ impl CliOutputFormat {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CliGlobalCtx {
-    pub dry_run: bool,
-    pub approve: bool,
     pub format: Option<CliOutputFormat>,
     pub agent_summary: bool,
     pub quiet: bool,
-}
-
-impl CliGlobalCtx {
-    #[must_use]
-    pub(crate) fn output_format(self) -> Option<CliOutputFormat> {
-        effective_output_format(self.format, self.agent_summary)
-    }
 }
 
 pub(crate) fn effective_output_format(
@@ -87,7 +78,12 @@ pub(crate) fn stream_ndjson_batch<T: Serialize>(
     Ok(())
 }
 
-/// Detect before full `clap` parsing whether caller requested machine JSON output.
+#[must_use]
+pub(crate) fn args_want_stream(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--stream")
+}
+
+/// Detect before full CLI parsing whether caller requested machine JSON output.
 #[must_use]
 pub(crate) fn args_want_json(args: &[String]) -> bool {
     let mut it = args.iter().peekable();
@@ -108,6 +104,31 @@ pub(crate) fn args_want_json(args: &[String]) -> bool {
         }
     }
     false
+}
+
+/// Emit a typed redacted error (`maint.stream.v1` error frame when `--stream` is active, JSON envelope when machine mode requested, plain text otherwise).
+#[must_use]
+pub(crate) fn emit_cli_error_with_stream(
+    err: &anyhow::Error,
+    wants_json: bool,
+    wants_stream: bool,
+) -> i32 {
+    if wants_stream {
+        let me_owned;
+        let me_ref = if let Some(me) = err.downcast_ref::<MaintError>() {
+            me
+        } else {
+            me_owned = MaintError::InvalidConfig(err.to_string());
+            &me_owned
+        };
+        let stdout = std::io::stdout();
+        let mut sink =
+            maint_core::NdjsonWriterSink::new(stdout.lock(), maint_core::new_op_id("err"));
+        if maint_core::emit_stream_error(&mut sink, me_ref).is_ok() && sink.flush().is_ok() {
+            return me_ref.exit_code();
+        }
+    }
+    emit_cli_error(err, wants_json)
 }
 
 /// Emit a typed redacted error (JSON envelope when machine mode requested, plain text otherwise) and return semantic exit code.
@@ -162,15 +183,13 @@ pub(crate) fn emit_parse_error(msg: &str, wants_json: bool) -> i32 {
 fn command_tier(name: &str) -> &'static str {
     match name {
         "audit" | "capabilities" | "schema" | "plan" | "report" | "context" | "net-verify"
-        | "docs-verify" | "releases" | "verify-prod" | "digest" => "T0_READONLY",
-        "apply" | "clean" | "governor" | "autogc" | "init" | "manual" | "rollback" | "zones"
-        | "distill" | "dedup" | "sync-devmem" | "token-ledger" | "mcp-serve" => "T1_USER_AUTO_SAFE",
-        #[cfg(feature = "dev-ops")]
-        "bench" | "changelog" => "T1_USER_AUTO_SAFE",
-        "daemon" | "tasks" | "config" => "T1_MIXED_SUBCOMMAND",
+        | "tz-probe" | "docs-verify" | "releases" | "verify-prod" | "digest" => "T0_READONLY",
+        "apply" | "clean" | "governor" | "autogc" | "init" | "manual" | "rollback" | "distill"
+        | "dedup" | "sync-devmem" | "token-ledger" | "mcp-serve" => "T1_USER_AUTO_SAFE",
+        "daemon" | "tasks" | "config" | "zones" | "companion" | "net-stacks" => {
+            "T1_MIXED_SUBCOMMAND"
+        }
         "deploy" | "uac-batch" | "uac-worker" | "doh" | "harden" => "T3_ELEVATED_BATCH",
-        #[cfg(feature = "dev-ops")]
-        "release" | "git" | "compat" => "T3_ELEVATED_BATCH",
         #[cfg(feature = "testing")]
         "self-test" => "T0_READONLY",
         _ => "T2_UNKNOWN_VERIFY",
@@ -181,26 +200,28 @@ pub(crate) fn subcommand_tier(parent: &str, sub: &str) -> &'static str {
     match (parent, sub) {
         ("daemon", "status")
         | ("tasks", "status")
-        | ("config", "inventory" | "domains" | "get" | "schema")
+        | ("config", "inventory" | "domains" | "get" | "schema" | "doctor")
         | ("zones", "list" | "probe" | "discover-autogc")
+        | ("companion", "status" | "logs" | "topology")
+        | ("net-stacks", "status" | "diff" | "env")
         | ("report", _)
         | ("doh", "check" | "status")
         | ("releases", _) => "T0_READONLY",
         #[cfg(feature = "testing")]
         ("doh", "selftest") => "T0_READONLY",
-        #[cfg(feature = "dev-ops")]
-        ("changelog", "preview" | "lint" | "lint-commit" | "notes" | "report")
-        | ("git", "preflight") => "T0_READONLY",
-        ("config", "split-local") | ("tasks", "register" | "unregister") => {
-            "T2_USER_APPROVAL_GATED"
-        }
+        ("config", "split-local")
+        | ("tasks", "register" | "unregister")
+        | ("net-stacks", "register" | "remove" | "rollback") => "T2_USER_APPROVAL_GATED",
         ("daemon", "reload")
         | ("config", "patch" | "reset-overlay")
         | ("zones", "register-autogc" | "unregister-autogc")
+        | (
+            "companion",
+            "register" | "remove" | "pause" | "resume" | "sync" | "stop" | "circuit-reset",
+        )
+        | ("net-stacks", "sync")
         | ("tasks", "run" | "stop" | "enable" | "disable")
         | ("manual", _) => "T1_USER_AUTO_SAFE",
-        #[cfg(feature = "dev-ops")]
-        ("changelog", "sync") | ("git", "install-hooks" | "push") => "T1_USER_AUTO_SAFE",
         ("tasks", "install" | "uninstall") | ("doh", "ensure" | "apply" | "restore" | "nudge") => {
             "T3_ELEVATED_BATCH"
         }
@@ -277,38 +298,13 @@ pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
         "hint": "string"
     });
 
+    let open_bus_routes: Vec<&'static str> =
+        maint_core::OPEN_BUS_ROUTES.iter().map(|r| r.path).collect();
     let open_bus = json!({
         "schema": "maint.telemetry.open_bus.v1",
-        "httpRoutes": [
-            "/v1/telemetry/discovery",
-            "/v1/telemetry/health",
-            "/v1/telemetry/snapshot",
-            "/v1/telemetry/series",
-            "/v1/telemetry/openmetrics",
-            "/v1/telemetry/otlp-metrics",
-            "/v1/telemetry/schema",
-            "/v1/telemetry/asyncapi",
-            "/v1/telemetry/stream",
-            "/v1/runtime/daemons",
-            "/v1/runtime/capabilities",
-            "/v1/config/domains",
-            "/v1/reports/audit-latest",
-            "/v1/reports/memcache",
-            "/v1/reports/gc-trend",
-            "/v1/reports/audit-history",
-            "/v1/reports/logs",
-            "/v1/logs/health",
-            "/v1/otlp/logs"
-        ],
+        "httpRoutes": open_bus_routes,
         "namedPipe": maint_core::config::DEFAULT_DIGEST_PIPE_NAME,
-        "cloudEventTypes": [
-            "dev.maint.telemetry.connected.v1",
-            "dev.maint.telemetry.digest.ready.v1",
-            "dev.maint.telemetry.audit.completed.v1",
-            "dev.maint.telemetry.gc.completed.v1",
-            "dev.maint.telemetry.config.reloaded.v1",
-            "dev.maint.telemetry.log.alert.v1"
-        ]
+        "cloudEventTypes": maint_core::OPEN_BUS_CLOUD_EVENT_TYPES,
     });
     if let Some(needle) = cmd_filter.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = needle.to_ascii_lowercase();

@@ -50,7 +50,7 @@
 
 - name: "area: cli"
   color: "1d76db"
-  description: "CLI binaries maint / maint-dev, MCP server, and ops modules (crates/maint-cli)"
+  description: "CLI binaries maint / maint-dev, MCP server, and ops modules (crates/maint-ops, maint-cli, maint-dev)"
 
 - name: "area: daemons"
   color: "c5def5"

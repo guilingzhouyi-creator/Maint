@@ -19,8 +19,8 @@ use maint_core::config::catalog::{
     ACTION_KIND_REMOVE_DIR,
 };
 use maint_core::config::{or_pos_usize, AutoGcCfg, Policy};
+use maint_core::math::round_n;
 use maint_win32::filesystem_ntfs::get_dir_stats_kernel_simple;
-use maint_win32::memory_pdh::round_n;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

@@ -16,7 +16,6 @@ workspace = true
 sqlite = ["dep:rusqlite"]
 regex-rules = ["dep:regex"]
 testing = ["dep:parking_lot", "regex-rules"]
-dev-ops = ["regex-rules"]
 
 [dependencies]
 aho-corasick.workspace = true

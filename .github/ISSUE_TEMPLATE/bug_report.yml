@@ -15,7 +15,7 @@ body:
         - maint-core (Config / Policy / SSOT / ProbeIR)
         - maint-win32 (Native Win32 / NT / COM / WMI / Defender)
         - maint-analytics (Audit / AutoGC / Clean / Governor / Dedup)
-        - maint-cli (maint CLI / MCP / release / git / deploy)
+        - maint-ops / maint-cli / maint-dev (maint CLI / MCP / release / git / deploy)
         - maintd-sys / maintd-user (Background Daemons & Tasks)
         - CI / Docs / Unknown
     validations:
@@ -67,8 +67,8 @@ body:
       description: Output of `rustc --version`, Windows build, and `maint.exe --version`.
       value: |
         - OS: Windows 11 x64
-        - Rust: 
-        - maint --version: 
+        - Rust:
+        - maint --version:
   - type: textarea
     id: output
     attributes:

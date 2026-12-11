@@ -5,6 +5,7 @@ use crate::gc::{gc_drive_key, GcLedgerItem};
 #[cfg(feature = "sqlite-sessions")]
 use crate::sessions_pipeline::{run_unified_pipeline_filtered, UnifiedPipelineOpts};
 use maint_core::config::Policy;
+use maint_core::math::round_n;
 use maint_core::math::{bytes_to_mb, BYTES_PER_MIB, BYTES_PER_MIB_U64};
 #[cfg(feature = "sqlite-sessions")]
 use maint_core::sync::read_json_no_bom;
@@ -13,7 +14,6 @@ use maint_win32::filesystem_ntfs::{
     get_dir_stats_kernel_simple, punch_zero_ranges_sparse, remove_tree_safe,
 };
 use maint_win32::git_probe::has_active_git_process_for_repo;
-use maint_win32::memory_pdh::round_n;
 use maint_win32::ntfs_dedup::{link_immutable_duplicate_ntfs, NtfsImmutableLinkOutcome};
 use maint_win32::os_env::run_command_in_bounded;
 use maint_win32::refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
@@ -315,8 +315,7 @@ pub(crate) fn compact_paths_lzx_detailed(
         *stats.by_source.entry(src.clone()).or_insert(0) += 1;
     }
     #[cfg(feature = "sqlite-sessions")]
-    let skip_db =
-        out_dir.and_then(|od| maint_sessions::sessions_catalog::open_sessions_catalog(od).ok());
+    let skip_db = out_dir.and_then(|od| maint_sessions::catalog::open_sessions_catalog(od).ok());
     #[cfg(feature = "sqlite-sessions")]
     let skip_known: Vec<bool> = paths
         .iter()
@@ -338,7 +337,7 @@ pub(crate) fn compact_paths_lzx_detailed(
                 .and_then(|d| i64::try_from(d.as_nanos()).ok())
                 .unwrap_or(0);
             let sz = i64::try_from(meta.len()).unwrap_or(0);
-            mt_ns > 0 && maint_sessions::sessions_catalog::is_wof_skip_cached(con, p, mt_ns, sz)
+            mt_ns > 0 && maint_sessions::catalog::is_wof_skip_cached(con, p, mt_ns, sz)
         })
         .collect();
     #[cfg(not(feature = "sqlite-sessions"))]
@@ -532,7 +531,7 @@ pub(crate) fn compact_paths_lzx_detailed(
         }
         #[cfg(feature = "sqlite-sessions")]
         if let (Some(ref con), Some((sp, mt_ns, sz, rsn))) = (&skip_db, r.record_skip) {
-            maint_sessions::sessions_catalog::record_wof_skip(con, Path::new(&sp), mt_ns, sz, rsn);
+            maint_sessions::catalog::record_wof_skip(con, Path::new(&sp), mt_ns, sz, rsn);
         }
     }
     stats.saved_bytes = stats.bytes_before.saturating_sub(stats.bytes_after);

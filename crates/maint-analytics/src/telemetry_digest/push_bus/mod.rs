@@ -23,46 +23,250 @@ pub use http_router::{
     build_open_bus_discovery_payload, filter_curves_by_domain, parse_digest_window_query,
 };
 
+/// Execute a single Open Bus HTTP `POST /mcp` JSON-RPC request in-process without binding sockets.
+pub fn dispatch_open_bus_mcp_in_dirs(
+    main_dir: PathBuf,
+    out_dir: PathBuf,
+    cfg: &TelemetryDigestCfg,
+    req: &serde_json::Value,
+    cancel_flag: Arc<AtomicBool>,
+) -> (&'static str, serde_json::Value, Vec<String>) {
+    let shared = PushRuntimeState {
+        main_dir,
+        out_dir,
+        cfg: RwLock::new(cfg.clone()),
+        bearer_token: String::new(),
+        live_endpoint: RwLock::new(None),
+        live_pipe: RwLock::new(None),
+        latest_seq: AtomicU64::new(0),
+        active_sse_clients: AtomicUsize::new(0),
+        active_http_conns: AtomicUsize::new(0),
+        http_requests_total: AtomicU64::new(0),
+        http_rejected_total: AtomicU64::new(0),
+        digest_refresh_in_flight: AtomicBool::new(false),
+        push_wake: (Mutex::new(0), Condvar::new()),
+        snapshot_cache: Mutex::new(None),
+        mcp_sessions: Mutex::new(FastHashMap::default()),
+    };
+    let bytes = serde_json::to_vec(req).unwrap_or_default();
+    let outcome =
+        mcp_http::handle_mcp_http_post(&bytes, None, &shared, cfg, None, None, cancel_flag);
+    let parsed = serde_json::from_slice(&outcome.body).unwrap_or(serde_json::Value::Null);
+    (outcome.status, parsed, outcome.progress_events)
+}
+
 const MAX_HTTP_CONNS: usize = 32;
+
+struct PipeClientSession {
+    filter_types: Vec<String>,
+    last_seq: u64,
+}
+
+fn pipe_error_frame(code: &str, msg: &str) -> String {
+    let clean = maint_core::redact_text_cow(msg);
+    serde_json::json!({
+        "schema": "maint.pipe.ctrl.v1",
+        "op": "error",
+        "ok": false,
+        "errorCode": code,
+        "message": clean.as_ref(),
+        "ts": now_iso_utc(),
+    })
+    .to_string()
+}
 
 fn handle_pipe_inbound_command(
     raw_line: &str,
-    filter_types: &mut Vec<String>,
+    sess: &mut PipeClientSession,
+    shared_dirs: Option<(&Path, &Path)>,
     latest_seq: u64,
-) -> Option<String> {
-    let val: serde_json::Value = serde_json::from_str(raw_line).ok()?;
-    let op = val.get("op").and_then(serde_json::Value::as_str)?;
+) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_line) else {
+        return vec![pipe_error_frame(
+            "E_INVALID_JSON",
+            "invalid pipe control JSON",
+        )];
+    };
+    let Some(op) = val.get("op").and_then(serde_json::Value::as_str) else {
+        return vec![pipe_error_frame(
+            "E_MISSING_OP",
+            "missing `op` in pipe control frame",
+        )];
+    };
+    let trace_id = val
+        .get("traceId")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| maint_core::new_op_id("pipe"));
+    let _scope = maint_core::TraceScope::enter(&trace_id, None);
     match op {
-        "ping" => Some(
-            serde_json::json!({
-                "schema": "maint.pipe.ctrl.v1",
-                "op": "pong",
-                "latestSeq": latest_seq,
-                "ts": now_iso_utc(),
-            })
-            .to_string(),
-        ),
+        "ping" => vec![serde_json::json!({
+            "schema": "maint.pipe.ctrl.v1",
+            "op": "pong",
+            "ok": true,
+            "traceId": trace_id,
+            "latestSeq": latest_seq,
+            "ts": now_iso_utc(),
+        })
+        .to_string()],
         "subscribe" => {
-            filter_types.clear();
+            sess.filter_types.clear();
             if let Some(arr) = val.get("types").and_then(serde_json::Value::as_array) {
                 for t in arr.iter().take(32) {
                     if let Some(s) = t.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                        filter_types.push(s.to_owned());
+                        sess.filter_types.push(s.to_owned());
                     }
                 }
             }
-            Some(
+            if let Some(since) = val.get("since").and_then(serde_json::Value::as_u64) {
+                sess.last_seq = since.min(latest_seq);
+            }
+            vec![serde_json::json!({
+                "schema": "maint.pipe.ctrl.v1",
+                "op": "subscribed",
+                "ok": true,
+                "traceId": trace_id,
+                "types": &sess.filter_types,
+                "since": sess.last_seq,
+                "latestSeq": latest_seq,
+                "ts": now_iso_utc(),
+            })
+            .to_string()]
+        }
+        "replay" => {
+            let Some((_, out_dir)) = shared_dirs else {
+                return vec![pipe_error_frame("E_UNAVAILABLE", "replay dirs unavailable")];
+            };
+            let since = val
+                .get("since")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(sess.last_seq);
+            let limit = val
+                .get("limit")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(64)
+                .clamp(1, 256) as usize;
+            let events = read_push_stream_since(out_dir, since, limit);
+            let mut out = Vec::with_capacity(events.len() + 1);
+            for ev in events {
+                if sess.filter_types.is_empty()
+                    || sess.filter_types.iter().any(|t| t == &ev.event_type)
+                {
+                    if let Ok(line) = serde_json::to_string(&ev) {
+                        out.push(line);
+                    }
+                }
+                sess.last_seq = sess.last_seq.max(ev.maintseq);
+            }
+            out.push(
                 serde_json::json!({
                     "schema": "maint.pipe.ctrl.v1",
-                    "op": "subscribed",
-                    "types": &*filter_types,
+                    "op": "replayed",
+                    "ok": true,
+                    "traceId": trace_id,
+                    "lastSeq": sess.last_seq,
                     "latestSeq": latest_seq,
                     "ts": now_iso_utc(),
                 })
                 .to_string(),
-            )
+            );
+            out
         }
-        _ => None,
+        "query" => {
+            let Some((main_dir, out_dir)) = shared_dirs else {
+                return vec![pipe_error_frame("E_UNAVAILABLE", "query dirs unavailable")];
+            };
+            let target = val
+                .get("target")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let result_val = match target {
+                "daemons" => maint_win32::build_daemon_status_payload(main_dir, out_dir),
+                "capabilities" => {
+                    crate::facade::build_capabilities_payload(&crate::facade::CapabilitiesInput {
+                        main_dir,
+                        out_dir,
+                        home_source: "named_pipe",
+                        initialized: true,
+                        include_open_bus: false,
+                        include_mcp_snippet: false,
+                    })
+                }
+                "config.domains" => crate::facade::build_config_domains_payload(main_dir, out_dir),
+                "config.get" => {
+                    let dom = val.get("domain").and_then(serde_json::Value::as_str);
+                    let cfg_target = val.get("configTarget").and_then(serde_json::Value::as_str);
+                    let ptr = val.get("pointer").and_then(serde_json::Value::as_str);
+                    match crate::facade::read_config_slice_payload(
+                        main_dir,
+                        out_dir,
+                        cfg_target,
+                        dom.or(Some("observability_logs")),
+                        ptr,
+                        crate::facade::ConfigReadView::Effective,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return vec![pipe_error_frame(e.error_code(), &e.to_string())];
+                        }
+                    }
+                }
+                "telemetry" => {
+                    let kind = val
+                        .get("kind")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("digest");
+                    let section = val
+                        .get("section")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("summary");
+                    let req = crate::facade::TelemetryQueryReq {
+                        kind,
+                        section,
+                        hours: val
+                            .get("hours")
+                            .and_then(serde_json::Value::as_i64)
+                            .unwrap_or(24),
+                        limit: val
+                            .get("limit")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(20) as usize,
+                        compact: true,
+                        ..Default::default()
+                    };
+                    let ledger = crate::facade::CachedJsonSessionProvider;
+                    match crate::facade::query_telemetry_report(
+                        main_dir, out_dir, &req, None, &ledger,
+                    ) {
+                        Ok((v, _)) => v,
+                        Err(e) => {
+                            return vec![pipe_error_frame(e.error_code(), &e.to_string())];
+                        }
+                    }
+                }
+                other => {
+                    return vec![pipe_error_frame(
+                        "E_UNKNOWN_QUERY_TARGET",
+                        &format!("unsupported pipe T0 query target `{other}`"),
+                    )];
+                }
+            };
+            vec![serde_json::json!({
+                "schema": "maint.pipe.ctrl.v1",
+                "op": "queryResult",
+                "ok": true,
+                "target": target,
+                "traceId": trace_id,
+                "result": result_val,
+                "ts": now_iso_utc(),
+            })
+            .to_string()]
+        }
+        other => vec![pipe_error_frame(
+            "E_UNKNOWN_PIPE_OP",
+            &format!("unknown pipe control op `{other}`"),
+        )],
     }
 }
 
@@ -488,22 +692,40 @@ fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
         None
     };
 
-    let mut pipe_last_seq = read_latest_push_seq(&shared.out_dir);
+    let initial_seq = read_latest_push_seq(&shared.out_dir);
     let mut last_stream_sig = read_stream_file_sig(&shared.out_dir);
-    let mut pipe_filter_types: Vec<String> = Vec::new();
+    let mut pipe_sessions: FastHashMap<u64, PipeClientSession> = FastHashMap::default();
     while !stop.load(Ordering::Acquire) {
         if let Some(ref mut ps) = pipe_srv {
-            for cmd_line in ps.poll_inbound_lines() {
-                let latest = shared.latest_seq.load(Ordering::Relaxed);
-                if let Some(reply) =
-                    handle_pipe_inbound_command(&cmd_line, &mut pipe_filter_types, latest)
-                {
-                    let _ = ps.try_push_line(&reply);
+            let latest = shared.latest_seq.load(Ordering::Relaxed).max(initial_seq);
+            for cid in ps.poll_accept_all() {
+                pipe_sessions.insert(
+                    cid,
+                    PipeClientSession {
+                        filter_types: Vec::new(),
+                        last_seq: latest,
+                    },
+                );
+            }
+            for (cid, cmd_line) in ps.poll_inbound_client_lines() {
+                let sess = pipe_sessions
+                    .entry(cid)
+                    .or_insert_with(|| PipeClientSession {
+                        filter_types: Vec::new(),
+                        last_seq: latest,
+                    });
+                let replies = handle_pipe_inbound_command(
+                    &cmd_line,
+                    sess,
+                    Some((&shared.main_dir, &shared.out_dir)),
+                    latest,
+                );
+                for rep in replies {
+                    let _ = ps.try_push_to_client(cid, &rep);
                 }
             }
-            if !ps.is_client_connected() && !pipe_filter_types.is_empty() {
-                pipe_filter_types.clear();
-            }
+            let live_ids = ps.client_ids();
+            pipe_sessions.retain(|cid, _| live_ids.contains(cid));
         }
         let cur_sig = read_stream_file_sig(&shared.out_dir);
         if cur_sig != last_stream_sig {
@@ -511,18 +733,37 @@ fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
             let cur_seq = read_latest_push_seq(&shared.out_dir);
             shared.latest_seq.store(cur_seq, Ordering::Relaxed);
             if let Some(ref mut ps) = pipe_srv {
-                let _ = ps.poll_connected();
-                if cur_seq > pipe_last_seq {
-                    let missed = read_push_stream_since(&shared.out_dir, pipe_last_seq, 64);
-                    for ev in missed {
-                        if pipe_filter_types.is_empty()
-                            || pipe_filter_types.iter().any(|t| t == &ev.event_type)
-                        {
-                            if let Ok(line) = serde_json::to_string(&ev) {
-                                let _ = ps.try_push_line(&line);
+                let _ = ps.poll_accept_all();
+                let cids = ps.client_ids();
+                for cid in cids {
+                    let Some(sess) = pipe_sessions.get_mut(&cid) else {
+                        continue;
+                    };
+                    if cur_seq > sess.last_seq {
+                        let missed = read_push_stream_since(&shared.out_dir, sess.last_seq, 64);
+                        if let Some(first_ev) = missed.first() {
+                            if first_ev.maintseq > sess.last_seq + 1 {
+                                let overrun_line = serde_json::json!({
+                                    "specversion": "1.0",
+                                    "type": "dev.maint.telemetry.overrun.v1",
+                                    "expectedNextSeq": sess.last_seq + 1,
+                                    "actualSeq": first_ev.maintseq,
+                                    "ts": now_iso_utc(),
+                                })
+                                .to_string();
+                                let _ = ps.try_push_to_client(cid, &overrun_line);
                             }
                         }
-                        pipe_last_seq = pipe_last_seq.max(ev.maintseq);
+                        for ev in missed {
+                            if sess.filter_types.is_empty()
+                                || sess.filter_types.iter().any(|t| t == &ev.event_type)
+                            {
+                                if let Ok(line) = serde_json::to_string(&ev) {
+                                    let _ = ps.try_push_to_client(cid, &line);
+                                }
+                            }
+                            sess.last_seq = sess.last_seq.max(ev.maintseq);
+                        }
                     }
                 }
             }
@@ -531,7 +772,16 @@ fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
                 shared.push_wake.1.notify_all();
             }
         } else if let Some(ref mut ps) = pipe_srv {
-            let _ = ps.poll_connected();
+            for cid in ps.poll_accept_all() {
+                let latest = shared.latest_seq.load(Ordering::Relaxed);
+                pipe_sessions.insert(
+                    cid,
+                    PipeClientSession {
+                        filter_types: Vec::new(),
+                        last_seq: latest,
+                    },
+                );
+            }
         }
         let has_sse = shared.active_sse_clients.load(Ordering::Relaxed) > 0;
         let has_pipe_client = pipe_srv
@@ -954,19 +1204,31 @@ mod tests {
 
     #[test]
     fn pipe_inbound_command_updates_filter_and_answers_ping() {
-        let mut filter = Vec::new();
-        let pong =
-            handle_pipe_inbound_command(r#"{"op":"ping"}"#, &mut filter, 42).unwrap_or_default();
-        assert!(pong.contains(r#""op":"pong""#));
-        assert!(pong.contains(r#""latestSeq":42"#));
+        let mut sess = PipeClientSession {
+            filter_types: Vec::new(),
+            last_seq: 0,
+        };
+        let pong = handle_pipe_inbound_command(r#"{"op":"ping"}"#, &mut sess, None, 42);
+        assert_eq!(pong.len(), 1);
+        assert!(pong[0].contains(r#""op":"pong""#));
+        assert!(pong[0].contains(r#""latestSeq":42"#));
 
         let sub = handle_pipe_inbound_command(
             r#"{"op":"subscribe","types":["dev.maint.telemetry.audit.completed.v1"]}"#,
-            &mut filter,
+            &mut sess,
+            None,
             42,
-        )
-        .unwrap_or_default();
-        assert_eq!(filter, vec!["dev.maint.telemetry.audit.completed.v1"]);
-        assert!(sub.contains(r#""op":"subscribed""#));
+        );
+        assert_eq!(
+            sess.filter_types,
+            vec!["dev.maint.telemetry.audit.completed.v1"]
+        );
+        assert_eq!(sub.len(), 1);
+        assert!(sub[0].contains(r#""op":"subscribed""#));
+
+        let bad = handle_pipe_inbound_command("not json", &mut sess, None, 42);
+        assert_eq!(bad.len(), 1);
+        assert!(bad[0].contains(r#""op":"error""#));
+        assert!(bad[0].contains("E_INVALID_JSON"));
     }
 }

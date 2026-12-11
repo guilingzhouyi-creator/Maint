@@ -4,11 +4,11 @@ use crate::constants::{
     REG_FILESYSTEM_SUBKEY, REG_POWER_SCHEMES_SUBKEY, REG_SESSION_MANAGER_SUBKEY,
     REG_SESSION_POWER_SUBKEY, REG_SYSMAIN_SERVICE_SUBKEY, REG_WU_REBOOT_REQUIRED_SUBKEY,
 };
-use crate::memory_pdh::round_n;
 use crate::network_win::{query_service_state, WinServiceState};
 use crate::sync::NamedEvent;
 use chrono::{DateTime, Duration, Utc};
 use maint_core::error::{MaintError, Result};
+use maint_core::math::round_n;
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;

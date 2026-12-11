@@ -1,4 +1,4 @@
-use super::http_router::write_http_response;
+use super::http_router::write_http_err_json;
 use super::{read_stream_file_sig, try_acquire_slot, PushRuntimeState};
 use crate::telemetry_digest::{read_push_stream_since, MaintTelemetryDigestV1};
 use maint_core::sync::read_json_no_bom;
@@ -39,11 +39,11 @@ pub(super) fn serve_sse_stream(
         }
     }
     if !try_acquire_slot(&shared.active_sse_clients, MAX_SSE_CLIENTS) {
-        write_http_response(
+        write_http_err_json(
             &mut stream,
             "503 Service Unavailable",
-            "application/json",
-            br#"{"ok":false,"error":"too_many_sse_clients"}"#,
+            "E_TOO_MANY_SSE_CLIENTS",
+            "too_many_sse_clients",
             cors_origin,
         );
         return;

@@ -159,6 +159,7 @@ fn main() {
         return;
     };
 
+    maint_win32::init_win32_pal_ports();
     enable_ctrl_c_handler();
     let _mem_prio = maint_win32::ProcessMemoryPriorityGuard::enter(true);
     let stop_ev = create_named_event_or_exit(
@@ -348,7 +349,7 @@ fn main() {
     let mut last_wake_utc: Option<String> = None;
     let mut usn_tracker = UsnDirtyTracker::new();
     usn_tracker.set_noise_substrings(policy.scan_zones.resolved_usn_noise_substrings());
-    let mut dir_watch = DirChangeWatcher::start(&main_dir);
+    let mut dir_watch = DirChangeWatcher::start(&main_dir.join("config"));
     let mut usn_wake_requested = false;
     let mut ports_generation: u64 = generations.network.max(1);
     let mut aux_sig = maint_core::aux_configs_sig(&main_dir);
@@ -396,11 +397,7 @@ fn main() {
     while !stop_requested() {
         let mut state_changed = false;
         let explicit_reload = std::mem::take(&mut reload_requested);
-        let reload_iv = if dir_watch.is_some() {
-            policy.hot_reload.resolved_check_interval_sec().max(60)
-        } else {
-            policy.hot_reload.resolved_check_interval_sec()
-        };
+        let reload_iv = policy.hot_reload.resolved_check_interval_sec();
         if explicit_reload
             || (policy.hot_reload.enabled && last_cfg_poll.elapsed().as_secs() >= reload_iv)
         {

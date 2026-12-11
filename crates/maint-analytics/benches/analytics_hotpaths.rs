@@ -11,7 +11,7 @@ use maint_analytics::scan_zones::{
     ZoneProbeInput,
 };
 use maint_core::config::{ScanZoneCfg, WorkspaceAliasCfg};
-use maint_sessions::sessions_core::{
+use maint_sessions::core::{
     extract_engineering_artifacts, redact_secret_text, strip_boilerplate, ExtractArtifactsInput,
     WorkspaceNormCfg,
 };

@@ -10,13 +10,13 @@ use maint_core::config::catalog::{
 use maint_core::config::{ActionTier, AgentAdapterSpec, AgentStorageGovCfg, Policy};
 use maint_core::math::{round_n, SECS_PER_DAY_F64};
 use maint_core::{glob_match_relpath_ci, FastHashMap, FastHashSet};
-use maint_sessions::sessions_antigravity::{
+use maint_sessions::antigravity::{
     collect_antigravity_family, join_native_rel, mb_f, stat_file_ntfs, AgentStats,
     AntigravityCollectCtx, SessionIndexRow,
 };
-use maint_sessions::sessions_catalog::DbCacheEntry;
-use maint_sessions::sessions_core::WorkspaceNormCfg;
-use maint_sessions::sessions_other::{
+use maint_sessions::catalog::DbCacheEntry;
+use maint_sessions::core::WorkspaceNormCfg;
+use maint_sessions::other::{
     collect_codex_family, collect_misc_light_agent, collect_sqlite_opencode_or_zcode,
     collect_workbuddy_or_dsh, CodexCollectCtx, SqliteAgentCtx,
 };
@@ -473,9 +473,7 @@ fn infer_session_id_from_path(raw: &str) -> String {
         }
     }
     if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-        if let Some(uid) =
-            maint_sessions::sessions_other::helpers::extract_uuid_from_filename(fname)
-        {
+        if let Some(uid) = maint_sessions::other::helpers::extract_uuid_from_filename(fname) {
             return uid;
         }
         let clean = fname

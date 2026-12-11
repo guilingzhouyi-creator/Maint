@@ -98,9 +98,11 @@ fn main() {
         return;
     }
 
+    maint_win32::init_win32_pal_ports();
     let mut st = DaemonRuntimeState::init(boot, &args, main_dir, exe_p);
-    let mut dir_watch = DirChangeWatcher::start(&st.main_dir);
-    st.has_dir_watch = dir_watch.is_some();
+    let mut main_cfg_watch = DirChangeWatcher::start(&st.main_dir.join("config"));
+    let mut ext_cfg_watch = DirChangeWatcher::start(&st.out_dir.join("config"));
+    st.has_dir_watch = main_cfg_watch.is_some();
     maint_win32::os_env::enable_daemon_async_logging();
     while !stop_requested() {
         let now_wall = Utc::now();
@@ -157,13 +159,17 @@ fn main() {
             &mut state_changed,
         );
         let _keep_eco_qos = &st.eco_qos;
-        let dir_handle_arr: [isize; 1] =
-            [dir_watch.as_ref().map_or(0, DirChangeWatcher::raw_handle)];
-        let extra = if dir_watch.is_some() {
-            &dir_handle_arr[..]
-        } else {
-            &[]
-        };
+        let mut extra_handles = Vec::with_capacity(2);
+        let main_watch_idx = main_cfg_watch.as_ref().map(|w| {
+            let idx = 5 + extra_handles.len();
+            extra_handles.push(w.raw_handle());
+            idx
+        });
+        let ext_watch_idx = ext_cfg_watch.as_ref().map(|w| {
+            let idx = 5 + extra_handles.len();
+            extra_handles.push(w.raw_handle());
+            idx
+        });
         match NamedEvent::wait_any_with_extra(
             &[
                 &stop_ev,
@@ -172,7 +178,7 @@ fn main() {
                 &power_resumed_wake,
                 &net_change_wake,
             ],
-            extra,
+            &extra_handles,
             wait_ms,
         ) {
             Some(0) => {
@@ -182,11 +188,19 @@ fn main() {
             Some(1) => st.external_wake_requested = true,
             Some(2) => st.reload_requested = true,
             Some(4) => st.net_change_requested = true,
-            Some(5) => {
-                if let Some(w) = dir_watch.as_mut() {
+            Some(idx) if main_watch_idx == Some(idx) => {
+                if let Some(w) = main_cfg_watch.as_mut() {
                     if !w.rearm() {
-                        dir_watch = None;
+                        main_cfg_watch = None;
                         st.has_dir_watch = false;
+                    }
+                }
+                st.reload_requested = true;
+            }
+            Some(idx) if ext_watch_idx == Some(idx) => {
+                if let Some(w) = ext_cfg_watch.as_mut() {
+                    if !w.rearm() {
+                        ext_cfg_watch = None;
                     }
                 }
                 st.reload_requested = true;

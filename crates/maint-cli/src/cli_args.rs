@@ -538,61 +538,11 @@ pub(crate) static ROOT_SUBCOMMANDS: &[CmdSpec] = &[
             ArgSpec::flag("include-elevated-tasks"),
             ArgSpec::flag("with-statistics"),
             ArgSpec::flag("without-statistics"),
-            #[cfg(feature = "dev-ops")]
-            ArgSpec::flag("run-bench"),
             ArgSpec::flag("rollback"),
             ArgSpec::val("rollback-gen", "ROLLBACK_GEN"),
             ArgSpec::flag("force-restart-daemons"),
             ArgSpec::flag("no-auto-rollback"),
             ArgSpec::flag("ignore-pending-reboot"),
-        ],
-        subcommands: &[],
-    },
-    #[cfg(feature = "dev-ops")]
-    CmdSpec {
-        name: "release",
-        about: "Increment three-part SemVer (auto PATCH or explicit MINOR/MAJOR), verify, build stripped PE32+ bins, and package ZIP + SHA256SUMS",
-        args: &[
-            ArgSpec::flag("bump-patch"),
-            ArgSpec::flag("bump-minor"),
-            ArgSpec::flag("bump-major"),
-            ArgSpec::val("set-major", "SET_MAJOR"),
-            ArgSpec::val("set-minor", "SET_MINOR"),
-            ArgSpec::val("set-version", "SET_VERSION"),
-            ArgSpec::flag("keep-version"),
-            ArgSpec::flag("confirm-major"),
-            ArgSpec::flag("follow-commits"),
-            ArgSpec::flag("allow-empty-changelog"),
-            ArgSpec::flag("reuse-prebuilt-bins"),
-            ArgSpec::flag("skip-checks"),
-            ArgSpec::flag("run-bench"),
-            ArgSpec::val("dist-dir", "DIST_DIR"),
-            ArgSpec::val("deploy-target", "DEPLOY_TARGET"),
-            ArgSpec::flag("git-commit"),
-            ArgSpec::flag("git-tag"),
-        ],
-        subcommands: &[],
-    },
-    #[cfg(feature = "dev-ops")]
-    CmdSpec {
-        name: "bench",
-        about: "Run 3-layer zero-regression benchmark and SLA verification gate",
-        args: &[
-            ArgSpec::flag("record"),
-            ArgSpec::flag("ratchet"),
-            ArgSpec::flag("check-baseline"),
-            ArgSpec::val("base", "BASE"),
-            ArgSpec::val("exe-path", "EXE_PATH"),
-            ArgSpec::val("baseline", "BASELINE"),
-            ArgSpec::flag("sandbox-only"),
-            ArgSpec::flag("binaries-only"),
-            ArgSpec::flag("include-live-host-readonly"),
-            ArgSpec::flag("skip-micro"),
-            ArgSpec::flag("strict-baseline"),
-            ArgSpec::flag("strict-drift"),
-            ArgSpec::val("iterations", "ITERATIONS"),
-            ArgSpec::val("out-json", "OUT_JSON"),
-            ArgSpec::val("out-md", "OUT_MD"),
         ],
         subcommands: &[],
     },
@@ -779,92 +729,6 @@ pub(crate) static ROOT_SUBCOMMANDS: &[CmdSpec] = &[
             },
         ],
     },
-    #[cfg(feature = "dev-ops")]
-    CmdSpec {
-        name: "changelog",
-        about: "Conventional-Commit changelog preview, Unreleased sync, format/version lint, and release dossier report",
-        args: &[],
-        subcommands: &[
-            CmdSpec {
-                name: "preview",
-                about: "Preview categorized changelog notes and recommended SemVer bump since previous tag (T0 read-only)",
-                args: &[ArgSpec::val("since", "SINCE"), ArgSpec::val("to", "TO")],
-                subcommands: &[],
-            },
-            CmdSpec {
-                name: "sync",
-                about: "Sync uncommitted commits since previous tag into `## [Unreleased]` (requires --approve to write)",
-                args: &[ArgSpec::val("since", "SINCE")],
-                subcommands: &[],
-            },
-            CmdSpec {
-                name: "lint",
-                about: "Validate CHANGELOG.md sections, SemVer order, placeholder ban, and optional Cargo.toml parity",
-                args: &[ArgSpec::flag("strict-version")],
-                subcommands: &[],
-            },
-            CmdSpec {
-                name: "lint-commit",
-                about: "Validate a git commit message file against Conventional Commits rules",
-                args: &[ArgSpec::val("file", "FILE")],
-                subcommands: &[],
-            },
-            CmdSpec {
-                name: "notes",
-                about: "Extract a version's release notes section from CHANGELOG.md",
-                args: &[ArgSpec::val("version", "VERSION"), ArgSpec::val("out", "OUT")],
-                subcommands: &[],
-            },
-            CmdSpec {
-                name: "report",
-                about: "Synthesize objective human-readable change & optimization dossier from git diff and release manifest",
-                args: &[
-                    ArgSpec::val("version", "VERSION"),
-                    ArgSpec::val("since", "SINCE"),
-                    ArgSpec::val("to", "TO"),
-                    ArgSpec::flag("write"),
-                ],
-                subcommands: &[],
-            },
-        ],
-    },
-    #[cfg(feature = "dev-ops")]
-    CmdSpec {
-        name: "git",
-        about: "Webhook-safe Git push, hook installation, and pre-push workspace verification gates",
-        args: &[],
-        subcommands: &[
-            CmdSpec {
-                name: "install-hooks",
-                about: "Activate repository `.githooks` path locally and report dev tool readiness",
-                args: &[],
-                subcommands: &[],
-            },
-            CmdSpec {
-                name: "preflight",
-                about: "Run shift-left fmt, Clippy, tests, changelog lint, docs-verify, and supply-chain checks",
-                args: &[
-                    ArgSpec::flag("full"),
-                    ArgSpec::flag("skip-tests"),
-                    ArgSpec::flag("check-release-size"),
-                ],
-                subcommands: &[],
-            },
-            CmdSpec {
-                name: "push",
-                about: "Verify preflight gates and push branch + optional single release tag safely (avoids GitHub >3 tag throttling)",
-                args: &[
-                    ArgSpec::val("remote", "REMOTE"),
-                    ArgSpec::val("branch", "BRANCH"),
-                    ArgSpec::val("tag", "TAG"),
-                    ArgSpec::flag("follow-latest-tag"),
-                    ArgSpec::flag("skip-preflight"),
-                    ArgSpec::flag("full"),
-                ],
-                subcommands: &[],
-            },
-        ],
-    },
     CmdSpec {
         name: "releases",
         about: "Inspect deployed production releases, rollout history ledger, and optimization reports (T0 read-only)",
@@ -1039,51 +903,6 @@ pub(crate) static ROOT_SUBCOMMANDS: &[CmdSpec] = &[
                 name: "circuit-reset",
                 about: "Reset an open circuit breaker for a companion supervisor or monitored task (use `--approve`)",
                 args: &[ArgSpec::val("id", "ID")],
-                subcommands: &[],
-            },
-        ],
-    },
-    #[cfg(feature = "dev-ops")]
-    CmdSpec {
-        name: "compat",
-        about: "Enforce Compatibility Sunset Gate ceilings, TTL expirations, and unregistered drift audit",
-        args: &[],
-        subcommands: &[
-            CmdSpec {
-                name: "inventory",
-                about: "Emit all registered compatibility entries, TTL expirations, and current budget metrics (exit 0)",
-                args: &[],
-                subcommands: &[],
-            },
-            CmdSpec {
-                name: "audit",
-                about: "Audit compatibility & architecture drift without failing exit code",
-                args: &[
-                    ArgSpec::val("base", "BASE"),
-                    ArgSpec::val("sarif", "SARIF"),
-                    ArgSpec::val("markdown-out", "MARKDOWN_OUT"),
-                ],
-                subcommands: &[],
-            },
-            CmdSpec {
-                name: "diff",
-                about: "Compare compatibility & architecture drift across files modified since `<BASE_REF>`",
-                args: &[
-                    ArgSpec::val("base", "BASE"),
-                    ArgSpec::val("sarif", "SARIF"),
-                    ArgSpec::val("markdown-out", "MARKDOWN_OUT"),
-                    ArgSpec::flag("advisory"),
-                ],
-                subcommands: &[],
-            },
-            CmdSpec {
-                name: "gate",
-                about: "Fail-closed enforcement gate: exits non-zero if unregistered drift, over-budget, or expired entries exist",
-                args: &[
-                    ArgSpec::val("base", "BASE"),
-                    ArgSpec::val("sarif", "SARIF"),
-                    ArgSpec::val("markdown-out", "MARKDOWN_OUT"),
-                ],
                 subcommands: &[],
             },
         ],
@@ -1396,51 +1215,11 @@ fn build_cmd(root: &str, sub: Option<&str>, a: &ParsedArgs) -> Result<Cmd, CliPa
             include_elevated_tasks: a.flag("include-elevated-tasks"),
             with_statistics: a.flag("with-statistics"),
             without_statistics: a.flag("without-statistics"),
-            #[cfg(feature = "dev-ops")]
-            run_bench: a.flag("run-bench"),
             rollback: a.flag("rollback"),
             rollback_gen: a.opt_str("rollback-gen"),
             force_restart_daemons: a.flag("force-restart-daemons"),
             no_auto_rollback: a.flag("no-auto-rollback"),
             ignore_pending_reboot: a.flag("ignore-pending-reboot"),
-        }),
-        #[cfg(feature = "dev-ops")]
-        ("release", None) => Ok(Cmd::Release {
-            bump_patch: a.flag("bump-patch"),
-            bump_minor: a.flag("bump-minor"),
-            bump_major: a.flag("bump-major"),
-            set_major: a.opt_parse("set-major")?,
-            set_minor: a.opt_parse("set-minor")?,
-            set_version: a.opt_str("set-version"),
-            keep_version: a.flag("keep-version"),
-            confirm_major: a.flag("confirm-major"),
-            follow_commits: a.flag("follow-commits"),
-            allow_empty_changelog: a.flag("allow-empty-changelog"),
-            reuse_prebuilt_bins: a.flag("reuse-prebuilt-bins"),
-            skip_checks: a.flag("skip-checks"),
-            run_bench: a.flag("run-bench"),
-            dist_dir: a.opt_path("dist-dir"),
-            deploy_target: a.opt_path("deploy-target"),
-            git_commit: a.flag("git-commit"),
-            git_tag: a.flag("git-tag"),
-        }),
-        #[cfg(feature = "dev-ops")]
-        ("bench", None) => Ok(Cmd::Bench {
-            record: a.flag("record"),
-            ratchet: a.flag("ratchet"),
-            check_baseline: a.flag("check-baseline"),
-            base: a.opt_str("base"),
-            exe_path: a.opt_path("exe-path"),
-            baseline: a.opt_path("baseline"),
-            sandbox_only: a.flag("sandbox-only"),
-            binaries_only: a.flag("binaries-only"),
-            include_live_host_readonly: a.flag("include-live-host-readonly"),
-            skip_micro: a.flag("skip-micro"),
-            strict_baseline: a.flag("strict-baseline"),
-            strict_drift: a.flag("strict-drift"),
-            iterations: a.parse_or("iterations", 3)?,
-            out_json: a.opt_path("out-json"),
-            out_md: a.opt_path("out-md"),
         }),
         ("tasks", Some("status")) => Ok(Cmd::Tasks {
             action: TasksCmd::Status {
@@ -1561,70 +1340,6 @@ fn build_cmd(root: &str, sub: Option<&str>, a: &ParsedArgs) -> Result<Cmd, CliPa
         ("config", Some("doctor")) => Ok(Cmd::Config {
             action: ConfigCmd::Doctor { fix: a.flag("fix") },
         }),
-        #[cfg(feature = "dev-ops")]
-        ("changelog", Some("preview")) => Ok(Cmd::Changelog {
-            action: ChangelogCmd::Preview {
-                since: a.opt_str("since"),
-                to: a.str_or("to", "HEAD"),
-            },
-        }),
-        #[cfg(feature = "dev-ops")]
-        ("changelog", Some("sync")) => Ok(Cmd::Changelog {
-            action: ChangelogCmd::Sync {
-                since: a.opt_str("since"),
-            },
-        }),
-        #[cfg(feature = "dev-ops")]
-        ("changelog", Some("lint")) => Ok(Cmd::Changelog {
-            action: ChangelogCmd::Lint {
-                strict_version: a.flag("strict-version"),
-            },
-        }),
-        #[cfg(feature = "dev-ops")]
-        ("changelog", Some("lint-commit")) => Ok(Cmd::Changelog {
-            action: ChangelogCmd::LintCommit {
-                file: a.req_path("file")?,
-            },
-        }),
-        #[cfg(feature = "dev-ops")]
-        ("changelog", Some("notes")) => Ok(Cmd::Changelog {
-            action: ChangelogCmd::Notes {
-                version: a.opt_str("version"),
-                out: a.opt_path("out"),
-            },
-        }),
-        #[cfg(feature = "dev-ops")]
-        ("changelog", Some("report")) => Ok(Cmd::Changelog {
-            action: ChangelogCmd::Report {
-                version: a.opt_str("version"),
-                since: a.opt_str("since"),
-                to: a.opt_str("to"),
-                write: a.flag("write"),
-            },
-        }),
-        #[cfg(feature = "dev-ops")]
-        ("git", Some("install-hooks")) => Ok(Cmd::Git {
-            action: GitCmd::InstallHooks,
-        }),
-        #[cfg(feature = "dev-ops")]
-        ("git", Some("preflight")) => Ok(Cmd::Git {
-            action: GitCmd::Preflight {
-                full: a.flag("full"),
-                skip_tests: a.flag("skip-tests"),
-                check_release_size: a.flag("check-release-size"),
-            },
-        }),
-        #[cfg(feature = "dev-ops")]
-        ("git", Some("push")) => Ok(Cmd::Git {
-            action: GitCmd::Push {
-                remote: a.str_or("remote", "origin"),
-                branch: a.opt_str("branch"),
-                tag: a.opt_str("tag"),
-                follow_latest_tag: a.flag("follow-latest-tag"),
-                skip_preflight: a.flag("skip-preflight"),
-                full: a.flag("full"),
-            },
-        }),
         ("releases", Some("list")) => Ok(Cmd::Releases {
             action: ReleasesCmd::List,
         }),
@@ -1735,35 +1450,6 @@ fn build_cmd(root: &str, sub: Option<&str>, a: &ParsedArgs) -> Result<Cmd, CliPa
         ("companion", Some("circuit-reset")) => Ok(Cmd::Companion {
             action: CompanionCmd::CircuitReset {
                 id: a.req_str("id")?,
-            },
-        }),
-        #[cfg(feature = "dev-ops")]
-        ("compat", Some("inventory")) => Ok(Cmd::Compat {
-            action: CompatCmd::Inventory,
-        }),
-        #[cfg(feature = "dev-ops")]
-        ("compat", Some("audit")) => Ok(Cmd::Compat {
-            action: CompatCmd::Audit {
-                base: a.opt_str("base"),
-                sarif: a.opt_path("sarif"),
-                markdown_out: a.opt_path("markdown-out"),
-            },
-        }),
-        #[cfg(feature = "dev-ops")]
-        ("compat", Some("diff")) => Ok(Cmd::Compat {
-            action: CompatCmd::Diff {
-                base: a.str_or("base", "origin/main"),
-                sarif: a.opt_path("sarif"),
-                markdown_out: a.opt_path("markdown-out"),
-                advisory: a.flag("advisory"),
-            },
-        }),
-        #[cfg(feature = "dev-ops")]
-        ("compat", Some("gate")) => Ok(Cmd::Compat {
-            action: CompatCmd::Gate {
-                base: a.opt_str("base"),
-                sarif: a.opt_path("sarif"),
-                markdown_out: a.opt_path("markdown-out"),
             },
         }),
         #[cfg(feature = "testing")]
@@ -1945,51 +1631,11 @@ pub(crate) enum Cmd {
         include_elevated_tasks: bool,
         with_statistics: bool,
         without_statistics: bool,
-        #[cfg(feature = "dev-ops")]
-        run_bench: bool,
         rollback: bool,
         rollback_gen: Option<String>,
         force_restart_daemons: bool,
         no_auto_rollback: bool,
         ignore_pending_reboot: bool,
-    },
-    #[cfg(feature = "dev-ops")]
-    Release {
-        bump_patch: bool,
-        bump_minor: bool,
-        bump_major: bool,
-        set_major: Option<u64>,
-        set_minor: Option<u64>,
-        set_version: Option<String>,
-        keep_version: bool,
-        confirm_major: bool,
-        follow_commits: bool,
-        allow_empty_changelog: bool,
-        reuse_prebuilt_bins: bool,
-        skip_checks: bool,
-        run_bench: bool,
-        dist_dir: Option<PathBuf>,
-        deploy_target: Option<PathBuf>,
-        git_commit: bool,
-        git_tag: bool,
-    },
-    #[cfg(feature = "dev-ops")]
-    Bench {
-        record: bool,
-        ratchet: bool,
-        check_baseline: bool,
-        base: Option<String>,
-        exe_path: Option<PathBuf>,
-        baseline: Option<PathBuf>,
-        sandbox_only: bool,
-        binaries_only: bool,
-        include_live_host_readonly: bool,
-        skip_micro: bool,
-        strict_baseline: bool,
-        strict_drift: bool,
-        iterations: usize,
-        out_json: Option<PathBuf>,
-        out_md: Option<PathBuf>,
     },
     Tasks {
         action: TasksCmd,
@@ -2017,14 +1663,6 @@ pub(crate) enum Cmd {
     Config {
         action: ConfigCmd,
     },
-    #[cfg(feature = "dev-ops")]
-    Changelog {
-        action: ChangelogCmd,
-    },
-    #[cfg(feature = "dev-ops")]
-    Git {
-        action: GitCmd,
-    },
     Releases {
         action: ReleasesCmd,
     },
@@ -2036,10 +1674,6 @@ pub(crate) enum Cmd {
     },
     Companion {
         action: CompanionCmd,
-    },
-    #[cfg(feature = "dev-ops")]
-    Compat {
-        action: CompatCmd,
     },
     #[cfg(feature = "testing")]
     SelfTest,
@@ -2120,75 +1754,6 @@ pub(crate) enum CompanionCmd {
 pub(crate) enum ReleasesCmd {
     List,
     Show { version: Option<String> },
-}
-
-#[cfg(feature = "dev-ops")]
-#[derive(Debug)]
-pub(crate) enum ChangelogCmd {
-    Preview {
-        since: Option<String>,
-        to: String,
-    },
-    Sync {
-        since: Option<String>,
-    },
-    Lint {
-        strict_version: bool,
-    },
-    LintCommit {
-        file: PathBuf,
-    },
-    Notes {
-        version: Option<String>,
-        out: Option<PathBuf>,
-    },
-    Report {
-        version: Option<String>,
-        since: Option<String>,
-        to: Option<String>,
-        write: bool,
-    },
-}
-
-#[cfg(feature = "dev-ops")]
-#[derive(Debug)]
-pub(crate) enum GitCmd {
-    InstallHooks,
-    Preflight {
-        full: bool,
-        skip_tests: bool,
-        check_release_size: bool,
-    },
-    Push {
-        remote: String,
-        branch: Option<String>,
-        tag: Option<String>,
-        follow_latest_tag: bool,
-        skip_preflight: bool,
-        full: bool,
-    },
-}
-
-#[cfg(feature = "dev-ops")]
-#[derive(Debug)]
-pub(crate) enum CompatCmd {
-    Inventory,
-    Audit {
-        base: Option<String>,
-        sarif: Option<PathBuf>,
-        markdown_out: Option<PathBuf>,
-    },
-    Diff {
-        base: String,
-        sarif: Option<PathBuf>,
-        markdown_out: Option<PathBuf>,
-        advisory: bool,
-    },
-    Gate {
-        base: Option<String>,
-        sarif: Option<PathBuf>,
-        markdown_out: Option<PathBuf>,
-    },
 }
 
 #[derive(Debug)]

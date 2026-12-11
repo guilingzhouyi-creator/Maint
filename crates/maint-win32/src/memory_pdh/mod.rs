@@ -2,7 +2,6 @@ pub mod os_cpu;
 pub mod pdh_sampler;
 pub mod processes;
 
-pub use maint_core::math::round_n;
 pub use os_cpu::{
     combine_physical_memory_pages, evaluate_low_priority_standby_rescue,
     purge_low_priority_standby_list, query_cpu_hardware_info, query_cpu_perf_nt,

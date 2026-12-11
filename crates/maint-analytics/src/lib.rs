@@ -12,6 +12,7 @@ pub mod context_telemetry;
 #[cfg(feature = "dedup")]
 pub mod dedup;
 pub mod discovery;
+pub mod facade;
 pub mod gc;
 pub mod governor;
 pub mod logs;
@@ -35,7 +36,7 @@ mod tests {
     use super::memcache::save_maint_runtime_trend_entry;
     use maint_core::config::WorkspaceAliasCfg;
     use maint_core::math::quantile;
-    use maint_sessions::sessions_core::{
+    use maint_sessions::core::{
         extract_engineering_artifacts, normalize_to_repo_root_with, redact_secret_text,
         strip_boilerplate, ExtractArtifactsInput, WorkspaceNormCfg,
     };

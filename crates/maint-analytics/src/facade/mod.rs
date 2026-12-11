@@ -1,0 +1,28 @@
+//! Shared T0 read-only service facade consumed uniformly by CLI, Stdio MCP, Open Bus HTTP/MCP, and Named Pipe.
+//! Must compile cleanly under `--no-default-features --features telemetry-digest` (`maintd-user.exe`) with zero SQLite coupling.
+
+pub mod capabilities;
+pub mod config_read;
+pub mod net_compiled;
+pub mod probes;
+pub mod telemetry_query;
+pub mod topology;
+
+pub use capabilities::{
+    build_capabilities_payload, read_live_telemetry_binding, CapabilitiesInput,
+};
+pub use config_read::{
+    build_config_domains_payload, load_base_json, load_default_json, load_overlay_json,
+    read_config_slice_payload, resolve_target_and_domain, resolve_target_paths_with_out,
+    ConfigReadView, ConfigTargetKind,
+};
+pub use net_compiled::build_network_compiled_payload;
+pub use probes::{
+    probe_doh_status, probe_net_verify, probe_tz_status, read_cached_token_analytics,
+    sample_live_memcache_value,
+};
+pub use telemetry_query::{
+    query_telemetry_report, read_bounded_json_text, CachedJsonSessionProvider, DigestCacheFn,
+    SessionLedgerProvider, SessionSectionQuery, TelemetryQueryReq,
+};
+pub use topology::build_extensions_topology_payload;

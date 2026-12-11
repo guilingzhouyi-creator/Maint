@@ -61,7 +61,7 @@ mod tests {
     #[test]
     fn evaluate_catalog_tasks_health_flags_failed_stuck_and_overdue_tasks() {
         use maint_core::config::{ScheduledTaskTemplateSpec, TaskHealthPolicyCfg};
-        use maint_win32::win_tasks::{ScheduledTaskInfo, TaskRunState};
+        use maint_win32::tasks::{ScheduledTaskInfo, TaskRunState};
         let now = chrono::DateTime::parse_from_rfc3339("2026-12-08T12:00:00Z")
             .map(|d| d.with_timezone(&chrono::Utc))
             .unwrap_or_else(|_| chrono::Utc::now());

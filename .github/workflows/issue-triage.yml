@@ -86,7 +86,7 @@ jobs:
             if (/\b(maint-win32|msft_mppreference|win32|ioctl|usn_journal|mft|wmi|pdh|wof|defender)\b/.test(lowText)) toAdd.add('area: win32');
             if (/\b(maint-analytics|autogc|kondo|lzx|dedup|governor|clean_catalog|dev drive)\b/.test(lowText)) toAdd.add('area: analytics');
             if (/\b(maint-core|pathprefixtrie|probeir|ssot|policy\.json|configsnapshotcache)\b/.test(lowText)) toAdd.add('area: core');
-            if (/\b(maint-cli|maint-dev|mcp_server|ops_release|ops_git|ops_changelog|uac-batch)\b/.test(lowText)) toAdd.add('area: cli');
+            if (/\b(maint-ops|maint-cli|maint-dev|mcp_server|uac-batch)\b/.test(lowText)) toAdd.add('area: cli');
             if (/\b(maintd-sys|maintd-user|schtasks|scheduled task)\b/.test(lowText)) toAdd.add('area: daemons');
             if (/\b(zizmor|scorecard|workflow|release\.yml|ci\.yml|dependabot|actions\/)\b/.test(lowText)) toAdd.add('area: ci');
             if (/\b(open-bus|push_bus|cloudevents|openmetrics|otlp|asyncapi|sse|named pipe)\b/.test(lowText)) toAdd.add('domain: open-bus');

@@ -11,5 +11,6 @@
 /crates/maint-core/src/rules.rs   @guilingzhouyi-creator
 /crates/maint-core/src/config/    @guilingzhouyi-creator
 /crates/maint-win32/src/          @guilingzhouyi-creator
-/crates/maint-cli/src/uac_worker/ @guilingzhouyi-creator
+/crates/maint-ops/src/uac_worker/ @guilingzhouyi-creator
+/crates/maint-dev/src/compat/     @guilingzhouyi-creator
 /benches/baseline.json            @guilingzhouyi-creator

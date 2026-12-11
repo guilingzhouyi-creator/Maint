@@ -1,43 +1,25 @@
 mod agent_ops;
-#[cfg(feature = "dev-ops")]
-mod bench_baseline;
 mod cli_args;
 mod cli_dispatch;
 mod cli_parser;
 mod dispatch_admin;
 mod mcp_server;
-#[cfg(feature = "dev-ops")]
-mod ops_bench;
-#[cfg(feature = "dev-ops")]
-mod ops_changelog;
-mod ops_companion;
-#[cfg(feature = "dev-ops")]
-mod ops_compat;
-mod ops_config;
-mod ops_config_doctor;
-mod ops_deploy;
-#[cfg(feature = "dev-ops")]
-mod ops_git;
-mod ops_manual;
-mod ops_net_stacks;
-#[cfg(feature = "dev-ops")]
-mod ops_release;
-mod ops_tasks;
-mod ops_verify;
 mod protocol;
-mod uac_worker;
-#[cfg(feature = "dev-ops")]
-mod zip_bundle;
 
 use cli_args::{Cli, Cmd};
 use cli_dispatch::run_cli;
 use maint_win32::os_env::enable_utf8_console;
-use protocol::{args_want_json, emit_cli_error, emit_parse_error, CliOutputFormat};
+use maint_win32::sys_info::enable_ctrl_c_handler;
+use protocol::{
+    args_want_json, args_want_stream, emit_cli_error_with_stream, emit_parse_error, CliOutputFormat,
+};
 
 pub fn run_cli_entrypoint() -> i32 {
     enable_utf8_console();
+    enable_ctrl_c_handler();
     let raw_args: Vec<String> = std::env::args().collect();
     let pre_wants_json = args_want_json(&raw_args);
+    let pre_wants_stream = args_want_stream(&raw_args);
     let cli = Box::new(match Cli::try_parse_from(&raw_args) {
         Ok(c) => c,
         Err(err) => {
@@ -65,9 +47,10 @@ pub fn run_cli_entrypoint() -> i32 {
             cli.format,
             Some(CliOutputFormat::Json | CliOutputFormat::Jsonl)
         );
+    let wants_stream = pre_wants_stream || cli.stream;
     match run_cli(cli) {
         Ok(c) => c,
-        Err(e) => emit_cli_error(&e, wants_json),
+        Err(e) => emit_cli_error_with_stream(&e, wants_json, wants_stream),
     }
 }
 
@@ -135,28 +118,6 @@ mod tests {
         assert!(
             Cli::try_parse_from(["maint", "deploy", "--target", r"D:\Maint", "--dry-run"]).is_ok()
         );
-        #[cfg(feature = "dev-ops")]
-        {
-            assert!(Cli::try_parse_from(["maint", "release", "--dry-run"]).is_ok());
-            assert!(Cli::try_parse_from([
-                "maint",
-                "release",
-                "--bump-major",
-                "--confirm-major",
-                "--dry-run"
-            ])
-            .is_ok());
-            assert!(Cli::try_parse_from([
-                "maint",
-                "release",
-                "--set-minor",
-                "2",
-                "--skip-checks",
-                "--dry-run"
-            ])
-            .is_ok());
-            assert!(Cli::try_parse_from(["maint", "bench", "--sandbox-only"]).is_ok());
-        }
         assert!(Cli::try_parse_from(["maint", "tasks", "install", "--dry-run"]).is_ok());
         assert!(Cli::try_parse_from(["maint", "uac-batch", "--sys-temp", "--vss-check"]).is_ok());
 
@@ -176,37 +137,13 @@ mod tests {
             "128"
         ])
         .is_ok());
-        #[cfg(feature = "dev-ops")]
-        {
-            assert!(
-                Cli::try_parse_from(["maint", "changelog", "preview", "--since", "v0.2.0"]).is_ok()
-            );
-            assert!(
-                Cli::try_parse_from(["maint", "changelog", "lint", "--strict-version"]).is_ok()
-            );
-            assert!(Cli::try_parse_from([
-                "maint",
-                "changelog",
-                "report",
-                "--version",
-                "0.2.4",
-                "--format",
-                "md"
-            ])
-            .is_ok());
-            assert!(
-                Cli::try_parse_from(["maint", "release", "--follow-commits", "--dry-run"]).is_ok()
-            );
-            assert!(Cli::try_parse_from(["maint", "bench", "--sandbox-only"]).is_ok());
-        }
-        #[cfg(not(feature = "dev-ops"))]
-        {
-            assert!(Cli::try_parse_from(["maint", "changelog", "preview"]).is_err());
-            assert!(
-                Cli::try_parse_from(["maint", "release", "--follow-commits", "--dry-run"]).is_err()
-            );
-            assert!(Cli::try_parse_from(["maint", "bench", "--sandbox-only"]).is_err());
-        }
+        assert!(Cli::try_parse_from(["maint", "changelog", "preview"]).is_err());
+        assert!(
+            Cli::try_parse_from(["maint", "release", "--follow-commits", "--dry-run"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["maint", "bench", "--sandbox-only"]).is_err());
+        assert!(Cli::try_parse_from(["maint", "compat", "gate"]).is_err());
+        assert!(Cli::try_parse_from(["maint", "git", "preflight"]).is_err());
         assert!(Cli::try_parse_from(["maint", "releases", "list"]).is_ok());
         assert!(Cli::try_parse_from(["maint", "releases", "show", "--version", "0.2.4"]).is_ok());
         assert!(Cli::try_parse_from(["maint", "clean", "--include-protected-exceptions"]).is_err());

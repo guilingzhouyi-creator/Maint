@@ -21,10 +21,10 @@ use maint_core::config::catalog::EXE_MAGPIE;
 use maint_core::config::{AgentStorageGovCfg, OutPaths, Policy};
 use maint_core::error::Result;
 use maint_core::FastHashMap;
-use maint_sessions::sessions_catalog::{
+use maint_sessions::catalog::{
     load_parse_cache_lru, open_sessions_catalog, save_parse_cache_diff_lru, DbCacheEntry,
 };
-use maint_sessions::sessions_core::WorkspaceNormCfg;
+use maint_sessions::core::WorkspaceNormCfg;
 use maint_sessions::usage_ledger::{
     build_token_analytics, compact_api_calls_before_days, get_session_token_map, ingest_magpie_csv,
     now_unix_secs, open_ledger, upsert_session_rollups, usage_ledger_db_path, IngestStats,

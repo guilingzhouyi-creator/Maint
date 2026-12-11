@@ -16,12 +16,6 @@ name = "maint"
 path = "src/main.rs"
 bench = false
 
-[[bin]]
-name = "maint-dev"
-path = "src/bin/maint_dev.rs"
-required-features = ["dev-ops"]
-bench = false
-
 [[test]]
 name = "standalone_init"
 bench = false
@@ -31,9 +25,8 @@ workspace = true
 
 [features]
 default = ["telemetry-digest"]
-telemetry-digest = ["maint-analytics/telemetry-digest"]
+telemetry-digest = ["maint-analytics/telemetry-digest", "maint-ops/telemetry-digest"]
 testing = ["maint-core/testing"]
-dev-ops = ["maint-core/dev-ops", "dep:flate2"]
 mimalloc-alloc = ["dep:mimalloc"]
 
 [dependencies]
@@ -41,9 +34,9 @@ maint-core = { workspace = true, features = ["regex-rules"] }
 maint-win32.workspace = true
 maint-sessions = { workspace = true, features = ["sqlite-sessions"] }
 maint-analytics = { workspace = true, features = ["sqlite-sessions", "dedup", "full-scanners"] }
+maint-ops.workspace = true
 anyhow.workspace = true
 chrono.workspace = true
-flate2 = { workspace = true, optional = true }
 mimalloc = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

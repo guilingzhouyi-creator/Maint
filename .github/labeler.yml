@@ -20,7 +20,9 @@
 "area: cli":
   - changed-files:
       - any-glob-to-any-file:
+          - "crates/maint-ops/**"
           - "crates/maint-cli/**"
+          - "crates/maint-dev/**"
 
 "area: daemons":
   - changed-files:
@@ -73,6 +75,8 @@
 "domain: mcp":
   - changed-files:
       - any-glob-to-any-file:
+          - "crates/maint-core/src/mcp_contract.rs"
+          - "crates/maint-ops/src/mcp/**"
           - "crates/maint-cli/src/mcp_server.rs"
           - "crates/maint-cli/src/mcp_server/**"
           - "crates/maint-cli/src/protocol.rs"
@@ -99,7 +103,7 @@
 "domain: governance":
   - changed-files:
       - any-glob-to-any-file:
-          - "crates/maint-core/src/compat/**"
+          - "crates/maint-dev/src/compat/**"
           - "crates/maint-analytics/src/audit/rules.rs"
           - "crates/maint-analytics/tests/ssot_drift.rs"
           - "clippy.toml"

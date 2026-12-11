@@ -19,13 +19,13 @@
 4. **OS 无关层、Win32 FFI 与显式 Crate 边界**：
    保持 `crates/maint-core` 纯 OS 无关（依赖 `pal::testing` 替身做单测）；所有 `windows` / `windows-sys` / `winreg` 与 `CREATE_NO_WINDOW` 原语集中在 `crates/maint-win32`；禁止在热路径拉起交互式 `powershell.exe` / `cmd.exe`；需要会话能力的上游 Crate 须显式依赖 `maint-sessions`（不再通过 `maint-analytics` 通配重导出）。
 5. **生产域与开发域隔离及分包构建规范**：
-   - 生产 `maint.exe` 绝不携带 `dev-ops` 或 `testing` 路由；`release`、`bench`、`compat`、`changelog` 独占于 **`maint-dev.exe`**（`--features dev-ops`），测试辅助逻辑锁定在 `#[cfg(feature = "testing")]`（保证 `DebugDirectory == 0` 且零 `.pdb`）。
+   - 生产 `maint.exe` 绝不携带开发工具路由或 `testing`；`release`、`bench`、`compat`、`changelog` 独占于独立非生产 Crate **`crates/maint-dev`**（**`maint-dev.exe`**），测试辅助逻辑锁定在 `#[cfg(feature = "testing")]`（保证 `DebugDirectory == 0` 且零 `.pdb`）。
    - 务必按包分别构建 `maint`、`maintd-user` 与 `maintd-sys`，防止特性合并把 `dedup`/`sqlite-sessions` 带入 `maintd-user.exe`。
    - 严格保持保守 SemVer（默认 `PATCH`；跨 Crate 公共契约 `feat` 可通过 `--follow-commits`/`--bump-minor` 升 `MINOR`；破坏性移除必须显式 `--bump-major --confirm-major`）。
 6. **文档卫生与双语同步**：
    全部 Markdown 须保持无 BOM UTF-8、零占位词（禁止 `TODO`/`TBD`/`FIXME`/`待补`）、零内部开发阶段措辞与零 `file:///` URI；改动 CLI/MCP/规则契约时请同步更新对应 `*.md` 与 `*.zh-CN.md`。
 7. **`v1.2.0-strict-governance` 兼容性与架构隔离清理门禁**：
-   严禁在 `COMPAT_REGISTRY`（`crates/maint-core/src/compat/mod.rs`）之外引入未登记的 `#[serde(alias)]`、`cfg_attr(..., serde(alias))`、Clap CLI 别名、环境变量 `.or_else()` 回退、`#[deprecated]` 残留、无 `// ALLOW_REASON:` 的危险 `#[allow(...)]`、热路径裸字面量 `Regex::new(...)`、敷衍/无注解 JSON 双读回退（外部解析仅限 `>=12` 字符实证 `// INTEROP_EXTERNAL:`）、Crate 特性隔离泄漏、遗留品牌引用或盘符/代理强耦合字段（`cFreeGb`/`rFreeGb`/`clashOnline`）。超限立即阻断 `cargo test`、`maint-dev compat gate`、`maint-dev compat diff`、`maint-dev git preflight` 与 CI。详见 [`docs/compat-policy.zh-CN.md`](docs/compat-policy.zh-CN.md)。
+   严禁在 `COMPAT_REGISTRY`（`crates/maint-dev/src/compat/mod.rs`）之外引入未登记的 `#[serde(alias)]`、`cfg_attr(..., serde(alias))`、Clap CLI 别名、环境变量 `.or_else()` 回退、`#[deprecated]` 残留、无 `// ALLOW_REASON:` 的危险 `#[allow(...)]`、热路径裸字面量 `Regex::new(...)`、敷衍/无注解 JSON 双读回退（外部解析仅限 `>=12` 字符实证 `// INTEROP_EXTERNAL:`）、Crate 特性隔离泄漏、遗留品牌引用或盘符/代理强耦合字段（`cFreeGb`/`rFreeGb`/`clashOnline`）。超限立即阻断 `cargo test`、`maint-dev compat gate`、`maint-dev compat diff`、`maint-dev git preflight` 与 CI。详见 [`docs/compat-policy.zh-CN.md`](docs/compat-policy.zh-CN.md)。
 
 ---
 
@@ -50,7 +50,7 @@ cargo deny check
 
 # 3. 分别编译无调试生产二进制与开发版 maint-dev（按包隔离构建）
 just build-prod
-cargo build --profile release-dev --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
+cargo build --profile release-dev --locked -p maint-dev --bin maint-dev --features mimalloc-alloc
 
 # 4. 推前全套门禁预检、兼容性/隔离全量与增量检查及基准校验
 .\target\release-dev\maint-dev.exe git preflight --full
@@ -63,7 +63,7 @@ cargo build --profile release-dev --locked -p maint-cli --bin maint-dev --featur
 .\target\release\maint.exe --home <MAINT_HOME> verify-prod --expect-daemons
 ```
 
-若改动涉及多个模块或性能优化，请在 Git Commit 正文中列出简洁真实的要点列表，以便 `maint-dev changelog` 与 `docs/releases/vX.Y.Z.md` 自动生成可溯源的发布档案。
+若改动涉及多个模块或性能优化，请在 Git Commit 正文中列出简洁真实的要点列表，以便 `maint-dev changelog` 与 `docs/releases/v{major}.x/vX.Y.Z.md` 自动生成可溯源的发布档案。
 
 ---
 

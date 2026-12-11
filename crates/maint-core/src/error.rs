@@ -49,6 +49,9 @@ pub enum MaintError {
 
     #[error("Timed out acquiring mutex `{name}` after {timeout_ms}ms")]
     LockTimeout { name: String, timeout_ms: u32 },
+
+    #[error("Operation `{op_id}` cancelled: {reason}")]
+    Cancelled { op_id: String, reason: String },
 }
 
 #[cfg(feature = "sqlite")]
@@ -80,6 +83,7 @@ impl MaintError {
         match self {
             Self::RequiresAdmin { .. } | Self::ProtectedPath { .. } => 20,
             Self::InvalidConfig(_) => 30,
+            Self::Cancelled { .. } => 130,
             _ => 1,
         }
     }
@@ -99,6 +103,7 @@ impl MaintError {
             Self::ExternalCommand { .. } => "E_EXTERNAL_CMD",
             Self::Database(_) => "E_DATABASE",
             Self::LockTimeout { .. } => "E_LOCK_TIMEOUT",
+            Self::Cancelled { .. } => "E_CANCELLED",
         }
     }
 
@@ -118,6 +123,9 @@ impl MaintError {
             Self::LockTimeout { .. } => {
                 "Another maintenance worker holds the named mutex; retry cleanly"
             }
+            Self::Cancelled { .. } => {
+                "Operation was cancelled cooperatively; re-run or resume when ready"
+            }
             _ => "Inspect runtime logs via `maint report logs --hours 24`",
         };
         MaintErrorEnvelope {
@@ -125,7 +133,7 @@ impl MaintError {
             exit_code: self.exit_code(),
             error_code: self.error_code().to_owned(),
             message: self.to_string(),
-            retryable: matches!(self, Self::LockTimeout { .. }),
+            retryable: matches!(self, Self::LockTimeout { .. } | Self::Cancelled { .. }),
             hint: hint.to_owned(),
         }
     }

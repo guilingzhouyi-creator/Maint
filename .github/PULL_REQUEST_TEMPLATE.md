@@ -7,7 +7,7 @@ Describe what changed and why. Link related issues (e.g., `Fixes #123` or `Close
 - [ ] `maint-core` / SSOT config, `Policy`, `ProbeIR`, & protocol (`area: core`)
 - [ ] `maint-win32` / Native Win32 / NT / COM / WMI PAL probes (`area: win32`)
 - [ ] `maint-analytics` / Audit, AutoGC, Governor, Sessions, Dedup, Ledger (`area: analytics`)
-- [ ] `maint-cli` / `maintd-sys` / `maintd-user` (`area: cli`, `area: daemons`)
+- [ ] `maint-ops` / `maint-cli` / `maint-dev` / `maintd-sys` / `maintd-user` (`area: cli`, `area: daemons`)
 - [ ] Benchmarks / Bilingual Docs / CI & Labels (`area: bench`, `area: docs`, `area: ci`)
 
 ## Safety & Contracts
@@ -20,6 +20,6 @@ Describe what changed and why. Link related issues (e.g., `Fixes #123` or `Close
 
 ## Verification Gate
 
-- [ ] `.\target\release\maint-dev.exe git preflight --full` (`fmt`, 5-matrix `clippy`, `nextest`, `doc` tests, `cargo deny check`, `changelog lint`, `docs-verify`)
-- [ ] `cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc && cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc && cargo build --release --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc`
+- [ ] `.\target\release\maint-dev.exe git preflight --full` (`fmt`, multi-matrix `clippy`, `nextest`, `doc` tests, `cargo deny check`, `changelog lint`, `docs-verify`)
+- [ ] `cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc && cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc && cargo build --profile release-dev --locked -p maint-dev --bin maint-dev --features mimalloc-alloc`
 - [ ] `.\target\release\maint-dev.exe bench --sandbox-only --skip-micro --exe-path .\target\release\maint.exe`

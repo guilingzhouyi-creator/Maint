@@ -1,14 +1,12 @@
 use super::adapters::MagpieRequestArchiveCands;
 use maint_core::config::OutPaths;
 use maint_core::{FastHashMap, FastHashSet};
-use maint_sessions::sessions_antigravity::{AgentStats, SessionIndexRow};
-use maint_sessions::sessions_catalog::{
+use maint_sessions::antigravity::{AgentStats, SessionIndexRow};
+use maint_sessions::catalog::{
     backfill_missing_fts_from_distilled, export_normalized_ir_jsonl, fts_coverage_stats,
     list_cold_archives, upsert_digests_fts_batch, upsert_session_catalog_rows,
 };
-use maint_sessions::sessions_core::{
-    read_distilled_gz, write_distilled_gz, ChildSubagentRollupItem,
-};
+use maint_sessions::core::{read_distilled_gz, write_distilled_gz, ChildSubagentRollupItem};
 use maint_sessions::usage_ledger::SessionRollupInput;
 use rayon::prelude::*;
 use std::collections::BTreeMap;

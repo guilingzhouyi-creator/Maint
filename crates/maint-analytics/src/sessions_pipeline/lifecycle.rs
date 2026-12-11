@@ -23,7 +23,7 @@ use maint_core::error::Result;
 use maint_core::math::round_n;
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_core::FastHashSet;
-use maint_sessions::sessions_archive::seal_cold_session;
+use maint_sessions::archive::seal_cold_session;
 use maint_sessions::usage_ledger::usage_ledger_db_path;
 use serde::Serialize;
 use std::collections::BTreeMap;

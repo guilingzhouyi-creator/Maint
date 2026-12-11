@@ -430,9 +430,9 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "chrono",
- "flate2",
  "maint-analytics",
  "maint-core",
+ "maint-ops",
  "maint-sessions",
  "maint-win32",
  "mimalloc",
@@ -461,6 +461,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "maint-dev"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "flate2",
+ "maint-analytics",
+ "maint-core",
+ "maint-ops",
+ "maint-win32",
+ "mimalloc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "maint-ops"
+version = "2.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "maint-analytics",
+ "maint-core",
+ "maint-sessions",
+ "maint-win32",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "maint-sessions"
 version = "2.0.0"
 dependencies = [
@@ -468,9 +500,7 @@ dependencies = [
  "fastcdc",
  "flate2",
  "maint-core",
- "maint-win32",
  "memchr",
- "rayon",
  "regex",
  "rusqlite",
  "ruzstd",

@@ -3,12 +3,13 @@ use chrono::{Duration, Utc};
 use maint_core::config::catalog::DEFAULT_WS_TRIM_PROTECTED_NAMES;
 use maint_core::config::{expand_env_vars, Policy, WslGovCfg};
 use maint_core::logging::parse_utc_datetime as parse_utc_flex;
+use maint_core::math::round_n;
 use maint_win32::filesystem_ntfs::{
     filetime_to_datetime_utc, is_file_locked, list_top_level_entries_win32, remove_tree_safe,
 };
 use maint_win32::hw_guard::set_process_eco_qos_and_mem_priority;
 use maint_win32::memory_pdh::{
-    query_process_command_line, round_n, terminate_process_pid, trim_process_working_set_measured,
+    query_process_command_line, terminate_process_pid, trim_process_working_set_measured,
     MemCacheDelta, OsMemoryQuick, ProcActivity, ProcessTableSoA,
 };
 use maint_win32::network_win::winhttp_request;

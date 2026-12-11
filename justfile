@@ -8,11 +8,13 @@ default:
 fmt:
     cargo fmt --all -- --check
 
-# Run 5-matrix zero-panic & documented-unsafe Clippy gate
+# Run 6-matrix zero-panic & documented-unsafe Clippy gate
 clippy:
     cargo clippy --workspace --all-targets -- -D warnings
     cargo clippy -p maint-core --features testing --all-targets -- -D warnings
-    cargo clippy -p maint-cli --features dev-ops,mimalloc-alloc --all-targets -- -D warnings
+    cargo clippy -p maint-cli --features mimalloc-alloc --all-targets -- -D warnings
+    cargo clippy -p maint-ops --all-targets -- -D warnings
+    cargo clippy -p maint-dev --all-targets -- -D warnings
     cargo clippy -p maintd-user --features mimalloc-alloc --all-targets -- -D warnings
     cargo clippy -p maintd-sys --features mimalloc-alloc --all-targets -- -D warnings
 
@@ -28,18 +30,20 @@ test:
     cargo test -p maint-analytics --features dedup --quiet
     cargo test -p maintd-user --features testing --quiet
     cargo test -p maintd-sys --features testing --quiet
-    cargo test -p maint-cli --features "testing,dev-ops" --quiet
+    cargo test -p maint-cli --features testing --quiet
+    cargo test -p maint-ops --quiet
+    cargo test -p maint-dev --quiet
 
 # Enforce compatibility sunset gate, changelog, baseline-lock, and docs contracts
 contracts:
-    cargo run --bin maint-dev --features dev-ops -- compat gate --format json
-    cargo run --bin maint-dev --features dev-ops -- changelog lint --strict-version --format json
-    cargo run --bin maint-dev --features dev-ops -- bench --check-baseline --format json
-    cargo run --bin maint -- docs-verify --setup-dir . --format json
+    cargo run -p maint-dev --bin maint-dev -- compat gate --format json
+    cargo run -p maint-dev --bin maint-dev -- changelog lint --strict-version --format json
+    cargo run -p maint-dev --bin maint-dev -- bench --check-baseline --format json
+    cargo run -p maint-cli --bin maint -- docs-verify --setup-dir . --format json
 
 # Validate benchmark gradient invariants and guard against SLA relaxation
 bench-check base="origin/main":
-    cargo run --bin maint-dev --features dev-ops -- bench --check-baseline --base {{base}} --format json
+    cargo run -p maint-dev --bin maint-dev -- bench --check-baseline --base {{base}} --format json
 
 # Run typos & supply-chain checks when host tools are installed
 hygiene:
@@ -48,27 +52,27 @@ hygiene:
 
 # Compare compatibility layer governance against git base ref
 compat-diff base="origin/main":
-    cargo run --bin maint-dev --features dev-ops -- compat diff --base {{base}} --format md
+    cargo run -p maint-dev --bin maint-dev -- compat diff --base {{base}} --format md
 
 # Verify Cargo.toml / workspace dependency isolation, duplicate versions, and unused deps
 isolation-audit:
     cargo metadata --format-version 1 --locked --no-deps | Out-Null
-    cargo test -p maint-core --lib compat --quiet
+    cargo test -p maint-dev compat --quiet
     cargo tree --locked -p maint-core --all-features --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(windows|windows-sys|winreg) ' | ForEach-Object { throw "maint-core leaked OS dep: $_" }
     cargo tree --locked -p maintd-user --no-default-features --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|parking_lot) ' | ForEach-Object { throw "maintd-user(minimal) leaked dep: $_" }
     cargo tree --locked -p maintd-user --features mimalloc-alloc --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|parking_lot) ' | ForEach-Object { throw "maintd-user leaked dep: $_" }
     cargo tree --locked -p maintd-sys --all-features --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-analytics|maint-sessions|rusqlite|rayon|zstd|ruzstd|blake3) ' | ForEach-Object { throw "maintd-sys leaked dep: $_" }
-    cargo tree --locked -p maint-cli --features mimalloc-alloc --edges normal --prefix none --format "{p}" | Select-String -Pattern '^parking_lot ' | ForEach-Object { throw "maint-cli leaked dep: $_" }
+    cargo tree --locked -p maint-cli --features mimalloc-alloc --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-dev|parking_lot) ' | ForEach-Object { throw "maint-cli leaked dep: $_" }
     if (Get-Command cargo-machete -ErrorAction SilentlyContinue) { cargo machete --skip-target-dir }
     if ((Test-Path sgconfig.yml) -and (Get-Command ast-grep -ErrorAction SilentlyContinue)) { ast-grep scan --error }
 
 # Prebuild maint-dev (release-dev) for instant pre-commit/pre-push hook execution
 build-dev:
-    cargo build --profile release-dev --locked -p maint-cli --bin maint-dev --features dev-ops,mimalloc-alloc
+    cargo build --profile release-dev --locked -p maint-dev --bin maint-dev --features mimalloc-alloc
 
 # Run full preflight gate via maint-dev
 preflight:
-    cargo run --bin maint-dev --features dev-ops -- git preflight --full --format json
+    cargo run -p maint-dev --bin maint-dev -- git preflight --full --format json
 
 # Build production Release binaries per-package (preserving maintd-user feature isolation)
 build-prod:
@@ -78,7 +82,7 @@ build-prod:
 
 # Build production Release binaries and enforce PE32+ + benches/baseline.json size SLAs
 size-gate: build-prod
-    cargo run --bin maint-dev --features dev-ops -- bench --binaries-only --exe-path target/release/maint.exe
+    cargo run -p maint-dev --bin maint-dev -- bench --binaries-only --exe-path target/release/maint.exe
 
 # Inspect duplicate crate versions in Cargo.lock
 dup-deps:

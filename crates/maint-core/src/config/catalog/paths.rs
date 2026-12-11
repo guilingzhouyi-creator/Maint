@@ -621,13 +621,18 @@ impl<'a> RepoPaths<'a> {
     }
 
     #[must_use]
+    pub fn release_dossier_bucket(self, ver: SemVer3) -> PathBuf {
+        self.releases_docs_dir().join(format!("v{}.x", ver.major))
+    }
+
+    #[must_use]
     pub fn release_dossier_md(self, ver: SemVer3) -> PathBuf {
-        self.releases_docs_dir().join(format!("v{ver}.md"))
+        self.release_dossier_bucket(ver).join(format!("v{ver}.md"))
     }
 
     #[must_use]
     pub fn release_dossier_manifest(self, ver: SemVer3) -> PathBuf {
-        self.releases_docs_dir()
+        self.release_dossier_bucket(ver)
             .join(format!("release-manifest-v{ver}.json"))
     }
 
@@ -783,7 +788,10 @@ mod tests {
         );
         assert_eq!(
             rp.release_dossier_md(v),
-            repo.join("docs").join("releases").join("v0.13.1.md")
+            repo.join("docs")
+                .join("releases")
+                .join("v0.x")
+                .join("v0.13.1.md")
         );
     }
 }

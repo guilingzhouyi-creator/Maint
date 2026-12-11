@@ -10,10 +10,8 @@ use maint_core::config::Policy;
 use maint_core::error::{MaintError, Result};
 use maint_core::sync::write_atomic_utf8;
 use maint_core::{is_safe_op_id, lexically_normalize_abs, sha256_hex_bytes, OutPaths};
-use maint_sessions::sessions_archive::{
-    restore_cold_session, seal_cold_session, SealedArchiveReceipt,
-};
-use maint_sessions::sessions_catalog::{
+use maint_sessions::archive::{restore_cold_session, seal_cold_session, SealedArchiveReceipt};
+use maint_sessions::catalog::{
     export_normalized_ir_jsonl, list_active_cold_candidates, open_sessions_catalog_readonly,
     resolve_session_source_paths, search_sessions_fts,
 };

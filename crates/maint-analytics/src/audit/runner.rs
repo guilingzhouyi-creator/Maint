@@ -92,11 +92,13 @@ pub fn run_audit(opts: &AuditOpts<'_>) -> Result<AuditRunResult> {
 }
 
 fn check_audit_cancelled(sink: &Option<&mut dyn StreamSink>, stage: &str) -> Result<()> {
-    if sink.as_ref().is_some_and(|s| s.should_cancel()) {
-        return Err(MaintError::Io(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            format!("audit cancelled at `{stage}`"),
-        )));
+    if let Some(s) = sink.as_deref() {
+        if s.should_cancel() {
+            return Err(MaintError::Cancelled {
+                op_id: s.op_id().to_owned(),
+                reason: format!("audit cancelled at `{stage}`"),
+            });
+        }
     }
     Ok(())
 }
@@ -423,10 +425,10 @@ pub fn run_audit_with_sink(
     if let Some(s) = sink.as_deref_mut() {
         for c in &constraints {
             if s.should_cancel() {
-                return Err(MaintError::Io(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "audit cancelled while streaming constraints",
-                )));
+                return Err(MaintError::Cancelled {
+                    op_id: s.op_id().to_owned(),
+                    reason: "audit cancelled while streaming constraints".to_owned(),
+                });
             }
             let _ = emit_typed_frame(s, StreamFrameKind::Item, c);
         }

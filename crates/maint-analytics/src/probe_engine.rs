@@ -11,6 +11,7 @@ use maint_core::config::catalog::{
 };
 use maint_core::config::Policy;
 use maint_core::error::{MaintError, Result};
+use maint_core::math::round_n;
 use maint_core::rules::resolve_origin_path;
 use maint_core::{
     evaluate_rule_matcher_pure_with_opts, AutoGcPathRuleSpec, HostPathEnv, MatchedLeaf,
@@ -22,7 +23,6 @@ use maint_win32::filesystem_ntfs::{
     query_recycle_bin_bytes, select_adaptive_hotspot_nodes, walk_kernel_tree_with, DirVisitSink,
     HotspotScanOpts, KernelDirScanOpts, KernelEntryRef, Win32KernelFsPort,
 };
-use maint_win32::memory_pdh::round_n;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -87,13 +87,13 @@ impl HostRuleEvaluator {
             return eval;
         }
         let matched = if let Some(sql_txt) = count_sql.filter(|s| !s.trim().is_empty()) {
-            maint_sessions::sessions_core::open_readonly_sqlite(resolved, 400)
+            maint_sessions::core::open_readonly_sqlite(resolved, 400)
                 .ok()
                 .and_then(|con| con.query_row(sql_txt, [], |r| r.get::<_, i64>(0)).ok())
                 .unwrap_or(0)
                 > 0
         } else if let Some(tbl) = table.filter(|s| !s.trim().is_empty()) {
-            maint_sessions::sessions_core::open_readonly_sqlite(resolved, 400)
+            maint_sessions::core::open_readonly_sqlite(resolved, 400)
                 .ok()
                 .and_then(|con| {
                     con.query_row(&format!("SELECT COUNT(*) FROM \"{tbl}\""), [], |r| {

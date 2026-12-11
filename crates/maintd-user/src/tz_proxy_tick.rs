@@ -14,8 +14,8 @@ use maint_win32::network_win::{
     ProxyStateCtx, RestoreEnvTzCtx, TzConflictReconcileCtx,
 };
 use maint_win32::sync::NamedMutex;
+use maint_win32::tasks::run_scheduled_task;
 use maint_win32::tz_lookup::{query_current_windows_tz, resolve_iana_to_windows_tz};
-use maint_win32::win_tasks::run_scheduled_task;
 use std::time::Instant;
 
 pub(crate) fn tick_proxy_and_tz(

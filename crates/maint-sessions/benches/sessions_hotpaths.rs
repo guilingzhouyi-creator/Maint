@@ -4,7 +4,7 @@ mod common;
 
 use common::BenchRunner;
 use maint_core::config::WorkspaceAliasCfg;
-use maint_sessions::sessions_core::{
+use maint_sessions::core::{
     compact_dialogue_turns, normalize_to_repo_root_with, read_distilled_gz, write_distilled_gz,
     CompactTurn, DistilledDigest, DistilledTokens, RawTurn, ToolCallSummary, WorkspaceNormCfg,
 };
@@ -42,7 +42,7 @@ fn main() {
             )
         } else {
             format!(
-                "Step {idx}: inspected crates/maint-sessions/src/sessions_core/digest.rs and benchmarked sqlite WAL cache behavior; secret token sk-test-1234567890abcdef123456 redacted cleanly."
+                "Step {idx}: inspected crates/maint-sessions/src/core/digest.rs and benchmarked sqlite WAL cache behavior; secret token sk-test-1234567890abcdef123456 redacted cleanly."
             )
         };
         raw_turns.push(RawTurn {
@@ -56,7 +56,7 @@ fn main() {
             text,
             tools: vec![ToolCallSummary {
                 tool: "read_file".to_owned(),
-                target: Some("crates/maint-sessions/src/sessions_core/digest.rs".to_owned()),
+                target: Some("crates/maint-sessions/src/core/digest.rs".to_owned()),
                 status: Some("ok".to_owned()),
                 err: None,
             }],
@@ -96,7 +96,7 @@ fn main() {
         headings: vec!["Architecture".to_owned(), "Verification".to_owned()],
         file_paths: vec![
             "crates/maint-core/src/store.rs".to_owned(),
-            "crates/maint-sessions/src/sessions_core/digest.rs".to_owned(),
+            "crates/maint-sessions/src/core/digest.rs".to_owned(),
         ],
         symbols: vec![
             "write_distilled_gz".to_owned(),

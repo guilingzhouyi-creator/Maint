@@ -573,12 +573,38 @@ pub fn build_telemetry_asyncapi_3_0_with(http_host: &str, pipe_name: &str) -> St
     } else {
         clean_pipe
     };
+    let mut channels_yaml = String::with_capacity(2048);
+    for route in &maint_core::OPEN_BUS_ROUTES {
+        let msg_ref = match route.key {
+            "snapshot" => {
+                "        $ref: '#/components/messages/MaintTelemetrySnapshotV1'".to_owned()
+            }
+            "streamSse" => {
+                "        $ref: '#/components/messages/TelemetryCloudEventSseV1'".to_owned()
+            }
+            _ => format!("        contentType: {}", route.content_type),
+        };
+        let _ = writeln!(
+            channels_yaml,
+            "  {}:\n    address: {}\n    messages:\n      {}:\n{msg_ref}",
+            route.key, route.path, route.key
+        );
+    }
+    let _ = writeln!(
+        channels_yaml,
+        "  namedPipeStream:\n    address: '{eff_pipe}'\n    servers:\n      - $ref: '#/servers/namedPipe'\n    messages:\n      cloudEventNdjson:\n        $ref: '#/components/messages/TelemetryCloudEventV1'\n      pipeControlV1:\n        $ref: '#/components/messages/NamedPipeControlV1'\n      telemetryOverrunV1:\n        $ref: '#/components/messages/TelemetryCloudEventV1'"
+    );
+    let event_types_yaml: String = maint_core::OPEN_BUS_CLOUD_EVENT_TYPES
+        .iter()
+        .map(|ev| format!("        - {ev}"))
+        .collect::<Vec<_>>()
+        .join("\n");
     format!(
         "asyncapi: '3.0.0'\n\
 info:\n\
   title: Maint Headless Telemetry Open Bus\n\
   version: '{}'\n\
-  description: Zero-rendering Windows host telemetry kernel exposing CloudEvents v1.0, OpenMetrics 1.0, OTLP/HTTP JSON, runtime status, and historical curve routes.\n\
+  description: Zero-rendering Windows host telemetry kernel exposing CloudEvents v1.0, OpenMetrics 1.0, OTLP/HTTP JSON, Streamable MCP, NDJSON streams, and Named Pipe control channels.\n\
 servers:\n\
   loopbackHttp:\n\
     host: {eff_host}\n\
@@ -589,108 +615,12 @@ servers:\n\
     host: '{eff_pipe}'\n\
     protocol: windows-named-pipe\n\
 channels:\n\
-  telemetryHealth:\n\
-    address: /v1/telemetry/health\n\
-    messages:\n\
-      health:\n\
-        contentType: application/json\n\
-  telemetryDiscovery:\n\
-    address: /v1/telemetry/discovery\n\
-    messages:\n\
-      discovery:\n\
-        contentType: application/json\n\
-  telemetrySnapshot:\n\
-    address: /v1/telemetry/snapshot\n\
-    messages:\n\
-      snapshot:\n\
-        $ref: '#/components/messages/MaintTelemetrySnapshotV1'\n\
-  telemetrySeries:\n\
-    address: /v1/telemetry/series\n\
-    messages:\n\
-      series:\n\
-        contentType: application/json\n\
-  runtimeDaemons:\n\
-    address: /v1/runtime/daemons\n\
-    messages:\n\
-      daemons:\n\
-        contentType: application/json\n\
-  runtimeCapabilities:\n\
-    address: /v1/runtime/capabilities\n\
-    messages:\n\
-      capabilities:\n\
-        contentType: application/json\n\
-  reportsAuditLatest:\n\
-    address: /v1/reports/audit-latest\n\
-    messages:\n\
-      auditLatest:\n\
-        contentType: application/json\n\
-  reportsMemcache:\n\
-    address: /v1/reports/memcache\n\
-    messages:\n\
-      memcache:\n\
-        contentType: application/json\n\
-  reportsGcTrend:\n\
-    address: /v1/reports/gc-trend\n\
-    messages:\n\
-      gcTrend:\n\
-        contentType: application/json\n\
-  reportsAuditHistory:\n\
-    address: /v1/reports/audit-history\n\
-    messages:\n\
-      auditHistory:\n\
-        contentType: application/json\n\
-  reportsLogs:\n\
-    address: /v1/reports/logs\n\
-    messages:\n\
-      logReport:\n\
-        contentType: application/json\n\
-  logsHealth:\n\
-    address: /v1/logs/health\n\
-    messages:\n\
-      logHealth:\n\
-        contentType: application/json\n\
-  otlpLogs:\n\
-    address: /v1/otlp/logs\n\
-    messages:\n\
-      otlpLogsJson:\n\
-        contentType: application/json\n\
-  telemetrySchema:\n\
-    address: /v1/telemetry/schema\n\
-    messages:\n\
-      jsonSchema:\n\
-        contentType: application/schema+json\n\
-  telemetryAsyncApi:\n\
-    address: /v1/telemetry/asyncapi\n\
-    messages:\n\
-      asyncApiYaml:\n\
-        contentType: application/yaml\n\
-  telemetryStream:\n\
-    address: /v1/telemetry/stream\n\
-    messages:\n\
-      cloudEventSse:\n\
-        $ref: '#/components/messages/TelemetryCloudEventSseV1'\n\
-  namedPipeStream:\n\
-    address: '{eff_pipe}'\n\
-    servers:\n\
-      - $ref: '#/servers/namedPipe'\n\
-    messages:\n\
-      cloudEventNdjson:\n\
-        $ref: '#/components/messages/TelemetryCloudEventV1'\n\
-  openmetricsScrape:\n\
-    address: /metrics\n\
-    messages:\n\
-      openmetrics:\n\
-        contentType: application/openmetrics-text; version=1.0.0; charset=utf-8\n\
-  otlpMetrics:\n\
-    address: /v1/otlp/metrics\n\
-    messages:\n\
-      otlpJson:\n\
-        contentType: application/json\n\
+{channels_yaml}\
 operations:\n\
   receiveTelemetryStream:\n\
     action: receive\n\
     channel:\n\
-      $ref: '#/channels/telemetryStream'\n\
+      $ref: '#/channels/streamSse'\n\
   receiveNamedPipeStream:\n\
     action: receive\n\
     channel:\n\
@@ -698,7 +628,7 @@ operations:\n\
   queryTelemetrySnapshot:\n\
     action: receive\n\
     channel:\n\
-      $ref: '#/channels/telemetrySnapshot'\n\
+      $ref: '#/channels/snapshot'\n\
   queryRuntimeDaemons:\n\
     action: receive\n\
     channel:\n\
@@ -706,11 +636,15 @@ operations:\n\
   scrapeOpenMetrics:\n\
     action: receive\n\
     channel:\n\
-      $ref: '#/channels/openmetricsScrape'\n\
+      $ref: '#/channels/openmetrics'\n\
   scrapeOtlpMetrics:\n\
     action: receive\n\
     channel:\n\
       $ref: '#/channels/otlpMetrics'\n\
+  invokeOpenBusMcp:\n\
+    action: receive\n\
+    channel:\n\
+      $ref: '#/channels/mcp'\n\
 components:\n\
   securitySchemes:\n\
     bearerAuth:\n\
@@ -724,12 +658,17 @@ components:\n\
         $ref: '/v1/telemetry/schema#/$defs/MaintTelemetrySnapshotV1'\n\
     TelemetryCloudEventV1:\n\
       contentType: application/cloudevents+json\n\
+      x-cloudEventTypes:\n\
+{event_types_yaml}\n\
       payload:\n\
         $ref: '/v1/telemetry/schema#/$defs/TelemetryCloudEventV1'\n\
     TelemetryCloudEventSseV1:\n\
       contentType: text/event-stream\n\
       payload:\n\
-        $ref: '/v1/telemetry/schema#/$defs/TelemetryCloudEventV1'\n",
+        $ref: '/v1/telemetry/schema#/$defs/TelemetryCloudEventV1'\n\
+    NamedPipeControlV1:\n\
+      contentType: application/x-ndjson\n\
+      description: Duplex pipe control frames (maint.pipe.ctrl.v1: ping, subscribe, replay, query, error)\n",
         env!("CARGO_PKG_VERSION")
     )
 }

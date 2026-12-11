@@ -1,4 +1,4 @@
-#[path = "../build-support/winres_embed.rs"]
+#[path = "../../build/winres_embed.rs"]
 mod winres_embed;
 
 fn main() {

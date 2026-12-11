@@ -1,7 +1,7 @@
 use crate::os_env::with_wide_nul;
 use maint_core::config::RuntimeMonCfg;
 use maint_core::error::{MaintError, Result};
-pub use maint_core::math::round_n;
+use maint_core::math::round_n;
 use maint_core::FastHashMap;
 use windows_sys::Win32::System::Performance::{
     PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetRawCounterArrayW,

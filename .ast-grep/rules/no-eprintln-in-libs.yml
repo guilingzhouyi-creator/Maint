@@ -8,6 +8,7 @@ files:
   - "crates/maint-win32/src/**/*.rs"
   - "crates/maint-sessions/src/**/*.rs"
   - "crates/maint-analytics/src/**/*.rs"
+  - "crates/maint-ops/src/**/*.rs"
 ignores:
   - "**/tests.rs"
   - "**/tests/**/*.rs"

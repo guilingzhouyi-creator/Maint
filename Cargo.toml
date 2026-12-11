@@ -5,7 +5,9 @@ members = [
     "crates/maint-win32",
     "crates/maint-sessions",
     "crates/maint-analytics",
+    "crates/maint-ops",
     "crates/maint-cli",
+    "crates/maint-dev",
     "crates/maintd-user",
     "crates/maintd-sys",
 ]
@@ -69,6 +71,7 @@ maint-core = { path = "crates/maint-core" }
 maint-win32 = { path = "crates/maint-win32" }
 maint-sessions = { path = "crates/maint-sessions", default-features = false }
 maint-analytics = { path = "crates/maint-analytics", default-features = false }
+maint-ops = { path = "crates/maint-ops" }
 
 anyhow = "1.0"
 aho-corasick = "1.1"

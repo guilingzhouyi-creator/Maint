@@ -18,12 +18,10 @@ sqlite-sessions = ["maint-core/sqlite", "dep:rusqlite", "dep:ruzstd", "dep:fastc
 
 [dependencies]
 maint-core.workspace = true
-maint-win32.workspace = true
 chrono.workspace = true
 fastcdc = { workspace = true, optional = true }
 flate2.workspace = true
 memchr.workspace = true
-rayon.workspace = true
 regex.workspace = true
 rusqlite = { workspace = true, optional = true }
 serde.workspace = true
@@ -31,7 +29,7 @@ serde_json.workspace = true
 ruzstd = { workspace = true, optional = true }
 
 [dev-dependencies]
-maint-core = { workspace = true, features = ["testing", "dev-ops"] }
+maint-core = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
 
 [[bench]]

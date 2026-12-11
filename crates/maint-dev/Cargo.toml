@@ -1,0 +1,41 @@
+[package]
+name = "maint-dev"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+name = "maint_dev"
+path = "src/lib.rs"
+bench = false
+
+[[bin]]
+name = "maint-dev"
+path = "src/bin/maint_dev.rs"
+bench = false
+
+[lints]
+workspace = true
+
+[features]
+default = []
+testing = ["maint-core/testing"]
+mimalloc-alloc = ["dep:mimalloc"]
+
+[dependencies]
+maint-core = { workspace = true, features = ["regex-rules"] }
+maint-win32.workspace = true
+maint-analytics = { workspace = true, features = ["sqlite-sessions", "dedup", "full-scanners", "telemetry-digest"] }
+maint-ops.workspace = true
+anyhow.workspace = true
+chrono.workspace = true
+flate2.workspace = true
+mimalloc = { version = "0.1", default-features = false, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+maint-core = { workspace = true, features = ["testing"] }
+tempfile.workspace = true

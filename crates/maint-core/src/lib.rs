@@ -24,12 +24,11 @@ macro_rules! static_regex {
 }
 pub mod capabilities;
 pub mod changelog;
-#[cfg(any(feature = "dev-ops", test))]
-pub mod compat;
 pub mod config;
 pub mod config_plane;
 pub mod discovery;
 pub mod error;
+pub mod exec_ctx;
 pub mod json_val;
 pub mod lifecycle;
 pub mod logging;
@@ -37,6 +36,7 @@ pub mod manual;
 pub mod math;
 pub mod mcp_contract;
 pub mod network_stacks;
+pub mod open_bus_contract;
 pub mod pal;
 pub mod pool;
 pub mod probe_ir;
@@ -60,31 +60,10 @@ pub use capabilities::{
     init_maint_home_with_network, CapabilityRegistry, InitReport, NetworkInitMode,
     NetworkManagementDisclosure, ProbeSnapshot, UpgradeSsotPlan,
 };
-#[cfg(any(test, feature = "dev-ops"))]
-pub use changelog::lint_bilingual_changelogs;
-#[cfg(feature = "dev-ops")]
 pub use changelog::{
-    classify_bump_from_commits_and_diff, compose_release_body, compose_release_body_with_diff,
-    compose_release_body_with_diff_localized, extract_commit_details, extract_unreleased_body,
-    format_change_scope_note, merge_markdown_sections, parse_commits_for_changelog,
-    parse_conventional_commit, parse_git_log_records, recommend_bump_from_commits,
-    render_commits_markdown, render_commits_markdown_localized, summarize_commit_categories,
-    sync_unreleased_section, sync_unreleased_section_with_diff,
-    sync_unreleased_section_with_diff_localized, validate_commit_message, BumpClassificationReport,
-    ChangeImpactTier, ChangelogCategoryBreakdown, ChangelogSection, GitCommitInput, ParsedCommit,
-    RecommendedBump,
-};
-pub use changelog::{
-    extract_version_section, lint_changelog_text, normalize_subsection_key,
-    rewrite_unresolvable_doc_links_for_doc, rewrite_unresolvable_doc_links_for_prod,
-    ChangelogLintReport,
-};
-#[cfg(any(feature = "dev-ops", test))]
-pub use compat::{
-    evaluate_compat_workspace, evaluate_compat_workspace_for_paths, render_compat_markdown,
-    render_compat_sarif, AllowSuppressionEntry, CompatAuditReport, CompatBudgetCeiling,
-    CompatCategory, CompatDimensionMetrics, CompatEntry, CompatEntryStatus, CompatViolation,
-    InteropBoundaryEntry, COMPAT_REGISTRY, CURRENT_COMPAT_BUDGET, MAX_COMPAT_TTL_MINORS,
+    extract_version_section, lint_bilingual_changelogs, lint_changelog_text,
+    normalize_subsection_key, rewrite_unresolvable_doc_links_for_doc,
+    rewrite_unresolvable_doc_links_for_prod, ChangelogLintReport,
 };
 pub use config::{
     catalog, classify_observed_listener, detect_proxy_stack_for_process, expand_env_vars,
@@ -112,6 +91,7 @@ pub use discovery::{
     maint_exe_display, resolve_maint_home, resolve_out_dir_from_home, MaintHomeResolution,
 };
 pub use error::{MaintError, MaintErrorEnvelope, Result};
+pub use exec_ctx::{ExecutionContext, ExposurePolicy, ExposureTier};
 pub use json_val::{
     mcp_ro_annotations, rpc_err, rpc_ok, to_pretty_json, val_bool, val_f64, val_i64, val_str,
     val_str_arr,
@@ -147,13 +127,15 @@ pub use math::{
 };
 pub use mcp_contract::{
     bound_mcp_response_payload, build_mcp_protocol_catalog_payload, build_output_schema,
-    canonical_tool_output_schema, dispatch_mcp_jsonrpc, filter_mcp_tools,
-    format_mcp_resource_read_ok, format_mcp_tool_call_err, format_mcp_tool_call_ok,
-    mcp_catalog_entry, mcp_tool_cluster, negotiate_mcp_protocol_version, redact_error_envelope,
+    canonical_open_bus_resource_templates, canonical_open_bus_resources,
+    canonical_tool_output_schema, dispatch_mcp_jsonrpc, dispatch_mcp_jsonrpc_with_ctx,
+    filter_mcp_tools, format_mcp_resource_read_ok, format_mcp_tool_call_err,
+    format_mcp_tool_call_ok, mcp_catalog_entry, mcp_tool_cluster, negotiate_mcp_protocol_version,
+    parse_maint_resource_uri, project_mcp_tools, redact_error_envelope,
     validate_clustered_action_args, validate_reports_kind_section, McpBackendEngine,
-    McpToolCallErr, McpToolCallResult, McpToolCatalogEntry, McpToolCluster, ALL_MCP_CLUSTERS,
-    MAX_MCP_RESPONSE_BYTES, MAX_MCP_STDIO_LINE_BYTES, MCP_TOOL_CATALOG, SUPPORTED_MCP_LOG_LEVELS,
-    SUPPORTED_MCP_VERSIONS,
+    McpToolCallErr, McpToolCallResult, McpToolCatalogEntry, McpToolCluster, McpToolProjection,
+    ParsedMaintResourceUri, ALL_MCP_CLUSTERS, MAX_MCP_RESPONSE_BYTES, MAX_MCP_STDIO_LINE_BYTES,
+    MCP_TOOL_CATALOG, SUPPORTED_MCP_LOG_LEVELS, SUPPORTED_MCP_VERSIONS,
 };
 pub use network_stacks::{
     analyze_compiled_rule_shadows, compile_network_snapshot, compile_network_stacks,
@@ -168,17 +150,24 @@ pub use network_stacks::{
     ProxyBridgeProfileDoc, ResolvedCompanionNetwork, DEFAULT_NETWORK_LKG_KEEP,
     NETWORK_STACKS_SCHEMA,
 };
+pub use open_bus_contract::{
+    OpenBusRouteSpec, CLOUD_EVENT_TYPES, OPEN_BUS_CLOUD_EVENT_TYPES,
+    OPEN_BUS_DISCOVERY_MCP_RESOURCES, OPEN_BUS_DISCOVERY_SCHEMA_VERSION, OPEN_BUS_PROTOCOLS,
+    OPEN_BUS_ROUTES,
+};
 pub use pal::{
-    ClockPort, CommandOutput, DirEntryMeta, FileSystemPort, HttpPort, LockPort, NoopLockPort,
-    PalHttpResponse, PrivilegePort, ProcessPort, StdFileSystemPort, SystemClockPort,
-    UnprivilegedPort,
+    kernel_probe_port, register_kernel_probe_port, ClockPort, CommandOutput, DirEntryMeta,
+    FileSystemPort, HttpPort, KernelDirStats, KernelEntryInfo, KernelFileStat, KernelPathProbePort,
+    LockPort, NoopLockPort, PalHttpResponse, PrivilegePort, ProcessPort, StdFileSystemPort,
+    StdKernelPathProbePort, SystemClockPort, UnprivilegedPort,
 };
 pub use pool::{
-    all_core_pool_stats, apply_json_pointer_value, aux_configs_sig, cached_agent_catalog,
-    cached_logging_policy, global_agent_catalog_cache, global_aligned_u64_pool,
-    global_io_buffer_pool, global_logging_policy_cache, global_path_vec_pool, global_policy_pool,
-    global_regex_pool, global_u16_scratch_pool, invalidate_aux_config_caches,
-    read_json_pointer_value, remove_json_pointer_value, reset_config_local_overlay,
+    active_guard_pool_hints, all_core_pool_stats, apply_json_pointer_value, aux_configs_sig,
+    cached_agent_catalog, cached_logging_policy, global_agent_catalog_cache,
+    global_aligned_u64_pool, global_io_buffer_pool, global_logging_policy_cache,
+    global_path_vec_pool, global_policy_pool, global_regex_pool, global_u16_scratch_pool,
+    invalidate_aux_config_caches, read_json_pointer_value, remove_json_pointer_value,
+    reset_config_local_overlay, scope_map_bounded, set_guard_pool_hints,
     update_config_local_overlay, update_policy_local_overlay, AlignedU64Pool, BoundedLruCache,
     ByteBufferPool, CachedSnapshot, CompiledRegex, ConfigSnapshotCache, ConfigSnapshotPool,
     CorePoolsSummary, ObjectPool, PathVecPool, PolicySnapshot, PoolStats, PooledByteBuf,
@@ -196,12 +185,6 @@ pub use release_report::{
     append_deployment_ledger_jsonl, parse_deployment_ledger, render_deployments_index_markdown,
     DeploymentLedgerEntry,
 };
-#[cfg(feature = "dev-ops")]
-pub use release_report::{
-    classify_repo_area, compute_artifact_delta, parse_cargo_test_summary, parse_git_numstat,
-    render_release_dossier_markdown, AreaChangeStat, ArtifactDelta, BenchDeltaHighlight,
-    CheckStatus, ReleaseBenchSummary, ReleaseChangeSummary, ReleaseDossier, VerificationGateEntry,
-};
 pub use rules::{
     builtin_recognition_zones, capability_satisfied, eval_aged_entries, eval_keep_newest_subdirs,
     eval_versioned_subdirs, eval_zombie_empty_dirs, glob_match_ci, glob_match_relpath_ci,
@@ -214,9 +197,9 @@ pub use rules::{
 };
 pub use store::{read_tail_lines, write_capped_lines, RollingStore};
 pub use stream::{
-    emit_stream_envelope, emit_stream_error, emit_typed_frame, NdjsonFrameV1, NdjsonWriterSink,
-    NoopStreamSink, OwnedNdjsonFrameV1, StreamFrameKind, StreamSink, VecStreamSink,
-    STREAM_SCHEMA_V1,
+    emit_stream_envelope, emit_stream_error, emit_typed_frame, format_ndjson_frame_redacted,
+    NdjsonFrameV1, NdjsonWriterSink, NoopStreamSink, OwnedNdjsonFrameV1, StreamFrameKind,
+    StreamSink, VecStreamSink, STREAM_SCHEMA_V1,
 };
 pub use sync::{
     camel_to_snake_key, contains_ignore_ascii_case, contains_local_file_uri,
@@ -238,11 +221,6 @@ pub use tz_state::{
     dedup_semicolon_list, parse_geoip_json, ExitInfo, TzSwitchDecision, TzSwitchStabilizer,
 };
 pub use version::SemVer3;
-#[cfg(feature = "dev-ops")]
-pub use version::{
-    compute_next_version, read_workspace_version, stamp_changelog_release,
-    stamp_changelog_with_notes, write_workspace_version_atomic, BumpIntent,
-};
 
 #[cfg(test)]
 mod tests {

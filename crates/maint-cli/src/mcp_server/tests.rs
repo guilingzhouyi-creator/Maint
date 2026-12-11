@@ -1933,7 +1933,7 @@ fn mcp_v2_ui_resources_templates_and_discovery_work() {
             .all(|c| c.get("domain").and_then(Value::as_str) == Some("disk_gc")));
     }
 
-    let cap = crate::agent_ops::build_capabilities_payload(&home, &out_dir);
+    let cap = maint_ops::agent_ops::build_capabilities_payload(&home, &out_dir);
     assert!(cap.get("openBus").is_some());
     let schema = crate::protocol::build_cli_schema(Some("config"));
     assert!(schema.get("openBus").is_some());

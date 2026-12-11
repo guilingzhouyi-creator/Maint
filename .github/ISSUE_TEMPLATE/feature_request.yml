@@ -12,7 +12,7 @@ body:
         - maint-core (Config / Policy / SSOT / ProbeIR)
         - maint-win32 (Native Win32 / NT / COM / WMI / Defender)
         - maint-analytics (Audit / AutoGC / Clean / Governor / Dedup)
-        - maint-cli (maint CLI / MCP / release / git / deploy)
+        - maint-ops / maint-cli / maint-dev (maint CLI / MCP / release / git / deploy)
         - maintd-sys / maintd-user (Background Daemons & Tasks)
         - CI / Docs / Benchmarks
     validations:
@@ -28,7 +28,7 @@ body:
     id: proposal
     attributes:
       label: Proposed Design
-      description: Which crate (`maint-core`, `maint-win32`, `maint-analytics`, `maint-cli`, `maintd-*`), `CON-*` rule, or config key should host it?
+      description: Which crate (`maint-core`, `maint-win32`, `maint-analytics`, `maint-ops`, `maint-cli`, `maint-dev`, `maintd-*`), `CON-*` rule, or config key should host it?
     validations:
       required: true
   - type: checkboxes

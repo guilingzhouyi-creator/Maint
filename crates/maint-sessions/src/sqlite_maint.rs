@@ -1,6 +1,5 @@
 use maint_core::error::Result;
-use maint_win32::filesystem_ntfs::is_file_locked;
-use maint_win32::memory_pdh::round_n;
+use maint_core::math::round_n;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -75,7 +74,7 @@ pub fn inspect_and_vacuum_sqlite(opts: &SqliteMaintOpts) -> Result<SqliteMaintRe
             skipped_reason: Some("missing".to_owned()),
         });
     }
-    if is_file_locked(&opts.db_path) {
+    if maint_core::kernel_probe_port().is_file_locked(&opts.db_path) {
         let sz = opts.db_path.metadata().map(|m| m.len()).unwrap_or(0);
         return Ok(SqliteMaintReport {
             path: opts.db_path.display().to_string(),

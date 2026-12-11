@@ -717,11 +717,7 @@ impl DaemonRuntimeState {
 
     pub fn check_hot_reload(&mut self, state_changed: &mut bool) {
         let explicit_reload = std::mem::take(&mut self.reload_requested);
-        let reload_iv = if self.has_dir_watch {
-            self.policy.hot_reload.resolved_check_interval_sec().max(60)
-        } else {
-            self.policy.hot_reload.resolved_check_interval_sec()
-        };
+        let reload_iv = self.policy.hot_reload.resolved_check_interval_sec();
         if !explicit_reload
             && (!self.policy.hot_reload.enabled
                 || self.last_cfg_poll.elapsed().as_secs() < reload_iv)

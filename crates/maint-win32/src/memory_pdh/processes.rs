@@ -1,4 +1,4 @@
-pub use maint_core::math::round_n;
+use maint_core::math::round_n;
 pub use maint_core::{BoundedTopK, CompactName, FastHashMap, FastHashSet};
 use windows_sys::Wdk::System::SystemInformation::{
     NtQuerySystemInformation, SystemProcessInformation,

@@ -14,10 +14,11 @@ use crate::scan_zones::{
 use chrono::Utc;
 use maint_core::config::{or_pos_f64, AutoGcCfg, Policy};
 use maint_core::logging::{LogLevel, MaintEvent};
+use maint_core::math::round_n;
 use maint_core::FastHashSet;
 use maint_win32::filesystem_ntfs::{query_drive_free_gb, query_fixed_volumes, VolumeSpaceInfo};
 use maint_win32::memory_pdh::{
-    query_power_and_idle_status, round_n, snapshot_processes_soa, ProcessTableSoA,
+    query_power_and_idle_status, snapshot_processes_soa, ProcessTableSoA,
 };
 use maint_win32::os_env::write_maint_event;
 use maint_win32::usn_journal::UsnJournalHead;

@@ -1,10 +1,11 @@
-use crate::sessions_core::open_wal_sqlite;
+use crate::core::open_wal_sqlite;
 use chrono::Datelike;
 use maint_core::config::catalog::DEFAULT_SQLITE_BUSY_TIMEOUT_MS;
-use maint_core::error::Result;
+use maint_core::error::{MaintError, Result};
 use maint_core::logging::parse_utc_datetime as parse_utc_flex;
-use maint_core::{sha256_parts_hex_buf, StreamFrameKind, StreamSink, StringInterner};
-use maint_win32::os_env::{decode_win_cli_bytes, run_command_capture_bounded};
+use maint_core::{
+    sha256_parts_hex_buf, ExecutionContext, StreamFrameKind, StreamSink, StringInterner,
+};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -149,7 +150,7 @@ pub fn open_ledger(ledger_path: &Path) -> Result<Connection> {
 
 /// Open existing `usage-ledger.sqlite` read-only with `busy_timeout` and tuned read cache pragmas, skipping DDL/migrations.
 pub fn open_ledger_readonly(ledger_path: &Path) -> Result<Connection> {
-    Ok(crate::sessions_core::open_readonly_sqlite(
+    Ok(crate::core::open_readonly_sqlite(
         ledger_path,
         DEFAULT_SQLITE_BUSY_TIMEOUT_MS,
     )?)
@@ -248,18 +249,17 @@ pub fn pull_usage_csv_with_args(
     } else {
         args.push(window);
     }
-    let Some((exited_ok, bytes)) = run_command_capture_bounded(
-        magpie_bin,
-        &args,
-        None,
-        Duration::from_secs_f64(timeout_sec.max(1.0)),
-    ) else {
+    let port = maint_core::kernel_probe_port();
+    let timeout_ms = (timeout_sec.max(1.0) * 1000.0).min(f64::from(u32::MAX)) as u32;
+    let Some((exited_ok, bytes)) =
+        port.run_command_capture_bounded(magpie_bin, &args, timeout_ms, 16 * 1024 * 1024)
+    else {
         return String::new();
     };
     if !exited_ok {
         return String::new();
     }
-    let text = decode_win_cli_bytes(&bytes);
+    let text = port.decode_cli_bytes(&bytes);
     let head: String = text.chars().take(500).collect();
     if head.contains("input_tokens") {
         text
@@ -656,6 +656,20 @@ pub fn ingest_magpie_csv(con: &Connection, csv_text: &str) -> Result<IngestStats
     ingest_magpie_csv_with_sink(con, csv_text, None)
 }
 
+/// Ingest Magpie usage CSV rows bound to an [`ExecutionContext`], guaranteeing cooperative cancellation rollback.
+pub fn ingest_magpie_csv_with_ctx(
+    con: &Connection,
+    csv_text: &str,
+    ctx: &mut ExecutionContext<'_>,
+) -> Result<IngestStats> {
+    ctx.check_cancelled("pre-ingest")?;
+    let res = ingest_magpie_csv_with_sink(con, csv_text, ctx.sink_mut());
+    if res.is_ok() {
+        ctx.check_cancelled("post-ingest")?;
+    }
+    res
+}
+
 /// Ingest Magpie usage CSV rows using batch-local string interning and optional incremental progress streaming.
 pub fn ingest_magpie_csv_with_sink(
     con: &Connection,
@@ -703,6 +717,7 @@ pub fn ingest_magpie_csv_with_sink(
     let mut dim_interner = StringInterner::with_capacity(64, 2048);
 
     let tx = con.unchecked_transaction()?;
+    let mut cancelled_op: Option<String> = None;
     {
         let mut stmt = tx.prepare_cached(
             "INSERT OR IGNORE INTO api_calls (\
@@ -714,6 +729,10 @@ pub fn ingest_magpie_csv_with_sink(
 
         while next_csv_record(stripped, &mut pos, &mut row, &mut quote_buf) {
             if sink.as_deref().is_some_and(StreamSink::should_cancel) {
+                cancelled_op = Some(sink.as_deref().map_or_else(
+                    || "usage-ledger-ingest".to_owned(),
+                    |s| s.op_id().to_owned(),
+                ));
                 break;
             }
             let t_raw = col_slice(&row, cols.time);
@@ -808,6 +827,13 @@ pub fn ingest_magpie_csv_with_sink(
                 }
             }
         }
+    }
+    if let Some(op_id) = cancelled_op {
+        tx.rollback()?;
+        return Err(MaintError::Cancelled {
+            op_id,
+            reason: "cancelled during Magpie CSV usage ingestion".to_owned(),
+        });
     }
     tx.commit()?;
 
