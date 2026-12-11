@@ -7,6 +7,18 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Unified `ExecutionContext`, Cooperative Cancellation & Cross-Protocol Parity (`maint-core`, `maint-win32`, `maint-sessions`, `maint-analytics`, `maint-ops`, `maint-cli`)**:
+  - Introduced OS-agnostic `ExecutionContext`, `MaintError::Cancelled`, and SSOT protocol tables (`OPEN_BUS_ROUTES`, `OPEN_BUS_CLOUD_EVENT_TYPES`, `project_mcp_tools`) shared across CLI, Open Bus HTTP/SSE/Named Pipe, and Stdio MCP 2.0.
+  - Added concurrent stdio MCP reader/worker separation (`notifications/cancelled` + live `notifications/progress`), Open Bus `/mcp` access/payload hardening, `traceparent` / `X-Trace-Id` -> `TraceScope` propagation, 8-slot multi-client Named Pipe pooling, daemon config-dir file-watch fixes, read-only `maint-analytics::facade`, and `protocol_interop_e2e` / `compat_gate` integration suites.
+
+### Changed
+- **9-Crate DAG Decoupling (`maint-ops` & `maint-dev`)**: Extracted operation/deploy/UAC/MCP control handlers into `crates/maint-ops` and stripped non-production `dev-ops` tooling (`compat/`, `bench`, `changelog`, `git`, `release`) into standalone `crates/maint-dev` (`maint-dev.exe`), slimming `maint-core` and `maint-cli`.
+- **Directory, Prefix & Monolith Normalization**: Relocated `build/winres_embed.rs`, archived `docs/releases/v{0,1,2}.x/`, deduplicated `round_n` to `maint_core::math`, stripped redundant `win_` (`tasks.rs`) and `sessions_` (`antigravity`, `archive.rs`, `catalog`, `core`, `other`) module prefixes, and split oversized logging (`rotation.rs`, `reader.rs`), policy (`task_catalog_cfg.rs`, `companion_cfg.rs`), and AutoGC (`dormant_scan.rs`) files.
+
+### CI & Build
+- **9-Crate Governance, AST Rules, Hooks & CI Parity**: Synchronized `compat` isolation rules (`T11b`/`T12` + `Cargo.toml` dependency matrix), `.ast-grep/rules/`, `.githooks/{pre-commit,pre-push}`, `justfile`, `.github/workflows/`, `AGENTS.md`, and `CONTRIBUTING*.md` with standalone `maint-ops` and `maint-dev` crates (`compat gate` 351 files, `0` violations).
+
 ## [2.0.0] - 2026-12-11
 
 ### Breaking Changes
