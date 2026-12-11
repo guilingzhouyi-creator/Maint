@@ -7,10 +7,16 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.4.1] - 2026-12-11
+
 ### Fixed
 - **CI Fuzz & Release Workflow (`fuzz/Cargo.toml`, `fuzz/Cargo.lock`, `.github/workflows/release.yml`, `justfile`)**:
   - Enabled `maint-sessions` `sqlite-sessions` feature and added `serde_json` dependency in `fuzz/Cargo.toml` (plus synced `fuzz/Cargo.lock`) so `cargo check --manifest-path fuzz/Cargo.toml --bins` compiles cleanly in Linux CI.
   - Fixed the missing outer parentheses around the PowerShell `if (...)` condition in `.github/workflows/release.yml` and added `pwsh` AST syntax validation to `just workflow-audit`.
+- **ci,release**: fix fuzz crate deps and PowerShell syntax in release.yml (`af269cf`)
+  - Enable maint-sessions sqlite-sessions feature and add serde_json in fuzz/Cargo.toml (+ sync fuzz/Cargo.lock)
+  - Fix missing outer parentheses in release.yml PowerShell if condition and add pwsh AST check to just workflow-audit
+  - Update CHANGELOG*.md [Unreleased] and README*.md v2.4.1 download links
 
 ## [2.4.0] - 2026-12-11
 

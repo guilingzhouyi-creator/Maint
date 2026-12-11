@@ -1,0 +1,336 @@
+{
+  "schema": 1,
+  "version": "2.4.1",
+  "previousVersion": "2.4.0",
+  "releaseDate": "2026-12-11",
+  "generatedAtUtc": "2026-12-11T16:15:42Z",
+  "sourceRange": "v2.4.0..HEAD",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "### Fixed\n- **CI Fuzz & Release Workflow (`fuzz/Cargo.toml`, `fuzz/Cargo.lock`, `.github/workflows/release.yml`, `justfile`)**:\n  - Enabled `maint-sessions` `sqlite-sessions` feature and added `serde_json` dependency in `fuzz/Cargo.toml` (plus synced `fuzz/Cargo.lock`) so `cargo check --manifest-path fuzz/Cargo.toml --bins` compiles cleanly in Linux CI.\n  - Fixed the missing outer parentheses around the PowerShell `if (...)` condition in `.github/workflows/release.yml` and added `pwsh` AST syntax validation to `just workflow-audit`.",
+  "commits": [
+    {
+      "shortHash": "af269cf",
+      "kind": "fix",
+      "scope": "ci,release",
+      "description": "fix fuzz crate deps and PowerShell syntax in release.yml",
+      "details": [
+        "Enable maint-sessions sqlite-sessions feature and add serde_json in fuzz/Cargo.toml (+ sync fuzz/Cargo.lock)",
+        "Fix missing outer parentheses in release.yml PowerShell if condition and add pwsh AST check to just workflow-audit",
+        "Update CHANGELOG*.md [Unreleased] and README*.md v2.4.1 download links"
+      ],
+      "breaking": false,
+      "section": "### Fixed"
+    }
+  ],
+  "changes": {
+    "sinceTag": "v2.4.0",
+    "toRef": "HEAD",
+    "commitCount": 1,
+    "filesChanged": 8,
+    "insertions": 145,
+    "deletions": 11,
+    "areas": [
+      {
+        "area": "ci-and-config",
+        "files": 4,
+        "insertions": 129,
+        "deletions": 5,
+        "samplePaths": [
+          ".github/workflows/release.yml",
+          "fuzz/Cargo.lock",
+          "fuzz/Cargo.toml",
+          "justfile"
+        ],
+        "allPaths": [
+          ".github/workflows/release.yml",
+          "fuzz/Cargo.lock",
+          "fuzz/Cargo.toml",
+          "justfile"
+        ]
+      },
+      {
+        "area": "docs",
+        "files": 4,
+        "insertions": 16,
+        "deletions": 6,
+        "samplePaths": [
+          "CHANGELOG.md",
+          "CHANGELOG.zh-CN.md",
+          "README.md",
+          "README.zh-CN.md"
+        ],
+        "allPaths": [
+          "CHANGELOG.md",
+          "CHANGELOG.zh-CN.md",
+          "README.md",
+          "README.zh-CN.md"
+        ]
+      }
+    ]
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 9525760,
+      "sha256": "e21ed5bd6ceefcd22ce7e0d84a986c879990647f44e9a227d2c218d87eec39b4",
+      "prevBytes": 9525760,
+      "prevSource": "v2.4.0",
+      "deltaBytes": 0,
+      "deltaPct": 0.0
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 2429440,
+      "sha256": "11ec896ffcab300e49499b49bf4823189504e90dcc504bd4b80d01fc82b39610",
+      "prevBytes": 2429440,
+      "prevSource": "v2.4.0",
+      "deltaBytes": 0,
+      "deltaPct": 0.0
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 5056512,
+      "sha256": "3af513a0e8f9fe4c85dc90f5c835aec4defecdfa908d74a7c7c97e1859d0a676",
+      "prevBytes": 5056512,
+      "prevSource": "v2.4.0",
+      "deltaBytes": 0,
+      "deltaPct": 0.0
+    }
+  ],
+  "benchmarks": {
+    "executed": true,
+    "ok": true,
+    "failCount": 0,
+    "warnCount": 3,
+    "note": "mode=Verify, totalMetrics=42",
+    "highlights": [
+      {
+        "layer": "Binary",
+        "metric": "maint.exe",
+        "unit": "B",
+        "baseline": 10250752.0,
+        "current": 9525760.0,
+        "maxSla": 10440000.0,
+        "deltaPct": -7.1,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-sys.exe",
+        "unit": "B",
+        "baseline": 2294784.0,
+        "current": 2429440.0,
+        "maxSla": 3480000.0,
+        "deltaPct": 5.9,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-user.exe",
+        "unit": "B",
+        "baseline": 4737024.0,
+        "current": 5056512.0,
+        "maxSla": 5950000.0,
+        "deltaPct": 6.7,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "dedup_120_files_blake3",
+        "unit": "us",
+        "baseline": 8968.35,
+        "current": 8069.75,
+        "maxSla": 45000.0,
+        "deltaPct": -10.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "kernel_dir_stats_200_files_dedup",
+        "unit": "us",
+        "baseline": 476.6,
+        "current": 423.5,
+        "maxSla": 2500.0,
+        "deltaPct": -11.1,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "kernel_walk_dir_visit_sink",
+        "unit": "us",
+        "baseline": 576.15,
+        "current": 1286.7,
+        "maxSla": 3000.0,
+        "deltaPct": 123.3,
+        "status": "WARN"
+      },
+      {
+        "layer": "Micro",
+        "metric": "pdh_sampler_collect_once",
+        "unit": "us",
+        "baseline": 5123.65,
+        "current": 2534.6,
+        "maxSla": 20000.0,
+        "deltaPct": -50.5,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "scan_zone_select_interleaved",
+        "unit": "us",
+        "baseline": 2.1,
+        "current": 4.91,
+        "maxSla": 15.0,
+        "deltaPct": 133.8,
+        "status": "WARN"
+      },
+      {
+        "layer": "Micro",
+        "metric": "simd_utf16_ascii_lower_1k",
+        "unit": "us",
+        "baseline": 80.4,
+        "current": 70.55,
+        "maxSla": 400.0,
+        "deltaPct": -12.3,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "snapshot_processes_soa",
+        "unit": "us",
+        "baseline": 1940.15,
+        "current": 4475.65,
+        "maxSla": 25000.0,
+        "deltaPct": 130.7,
+        "status": "WARN"
+      },
+      {
+        "layer": "Micro",
+        "metric": "worksteal_dir_stats_deep_tree",
+        "unit": "us",
+        "baseline": 1312.85,
+        "current": 1149.4,
+        "maxSla": 6000.0,
+        "deltaPct": -12.5,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_capabilities_jsonl",
+        "unit": "ms",
+        "baseline": 82.26,
+        "current": 76.79,
+        "maxSla": 240.0,
+        "deltaPct": -6.6,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_help",
+        "unit": "ms",
+        "baseline": 26.59,
+        "current": 21.92,
+        "maxSla": 150.0,
+        "deltaPct": -17.6,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_schema_audit",
+        "unit": "ms",
+        "baseline": 25.31,
+        "current": 21.69,
+        "maxSla": 150.0,
+        "deltaPct": -14.3,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_audit_quick",
+        "unit": "ms",
+        "baseline": 855.31,
+        "current": 796.18,
+        "maxSla": 2000.0,
+        "deltaPct": -6.9,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_init_discover",
+        "unit": "ms",
+        "baseline": 95.12,
+        "current": 105.55,
+        "maxSla": 900.0,
+        "deltaPct": 11.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_plan_clean",
+        "unit": "ms",
+        "baseline": 270.94,
+        "current": 236.04,
+        "maxSla": 1200.0,
+        "deltaPct": -12.9,
+        "status": "PASS"
+      }
+    ]
+  },
+  "gates": [
+    {
+      "name": "cargo fmt",
+      "command": "cargo fmt --all -- --check",
+      "status": "PASS",
+      "summary": "formatting check passed with zero diffs",
+      "durationMs": 1865
+    },
+    {
+      "name": "cargo clippy (default)",
+      "command": "cargo clippy --workspace --all-targets -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings in production profile",
+      "durationMs": 26247
+    },
+    {
+      "name": "cargo clippy (testing)",
+      "command": "cargo clippy --workspace --all-targets --features maint-core/testing -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings with testing feature enabled",
+      "durationMs": 213
+    },
+    {
+      "name": "cargo test",
+      "command": "cargo test --workspace --features maint-core/testing",
+      "status": "PASS",
+      "summary": "396 passed, 0 failed, 0 ignored across 14 active suites (24 total test targets)",
+      "durationMs": 97383
+    },
+    {
+      "name": "compat gate",
+      "command": "maint-dev compat gate --format json",
+      "status": "PASS",
+      "summary": "353 files scanned, 0 violations"
+    },
+    {
+      "name": "release binary build",
+      "command": "cargo build --release --locked (-p maint-cli, -p maintd-user, -p maintd-sys)",
+      "status": "PASS",
+      "summary": "built stripped PE32+ release binaries with isolated feature graphs (`--locked`)",
+      "durationMs": 246033
+    },
+    {
+      "name": "PE32+ zero-debug & zero-test",
+      "command": "verify_stripped_pe32_plus + probe_binary_version + verify_clean_prod_binary_surface",
+      "status": "PASS",
+      "summary": "all 3 binaries clean PE32+ with version `2.4.1`, proper UAC manifests, and zero test/dev-ops surface"
+    },
+    {
+      "name": "maint bench (sandbox-only)",
+      "command": "maint bench --sandbox-only",
+      "status": "PASS",
+      "summary": "42 metrics checked (failCount=0, warnCount=3)",
+      "durationMs": 60842
+    }
+  ]
+}
