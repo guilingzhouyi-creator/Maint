@@ -94,10 +94,11 @@ bloat-audit:
 ast-audit:
     ast-grep scan --error
 
-# Validate GitHub Actions workflows locally (syntax + security)
+# Validate GitHub Actions workflows locally (syntax + security + pwsh AST)
 workflow-audit:
     actionlint
     zizmor --no-progress .github/workflows/
+    python -c 'import os, pathlib, re, subprocess, sys, yaml; gha = re.compile(r"\$\x7b\x7b.*?\x7d\x7d", re.S); ps = "$e=$null;$t=$null;[void][System.Management.Automation.Language.Parser]::ParseInput($env:C,[ref]$t,[ref]$e);if($e){$e|ForEach-Object{Write-Error $_};exit 1}"; bad = [(str(wf), j, s.get("name", i), r.stderr.strip()) for wf in sorted(pathlib.Path(".github/workflows").glob("*.y*ml")) for j, job in (yaml.safe_load(wf.read_text(encoding="utf-8")).get("jobs") or {}).items() for i, s in enumerate(job.get("steps") or []) if s.get("shell") == "pwsh" and "run" in s for r in [subprocess.run(["pwsh", "-NoProfile", "-Command", ps], capture_output=True, text=True, errors="replace", env=dict(os.environ, C=gha.sub("__GHA__", s["run"])))] if r.returncode != 0]; sys.exit(print(bad, file=sys.stderr) or 1) if bad else print("pwsh AST check passed across all workflows")'
 
 # Run targeted mutation tests on security/compat core (git diff vs origin/main or full scoped config)
 mutants-check base="origin/main":

@@ -6,6 +6,11 @@
 
 ## [Unreleased]
 
+### 问题修复（Fixed）
+- **CI Fuzz 编译与发版工作流语法修复（`fuzz/Cargo.toml`、`fuzz/Cargo.lock`、`.github/workflows/release.yml`、`justfile`）**：
+  - 在 `fuzz/Cargo.toml` 为 `maint-sessions` 启用 `sqlite-sessions` 特性并补齐 `serde_json` 依赖（同步更新 `fuzz/Cargo.lock`），修复 Linux CI 中 `cargo check --manifest-path fuzz/Cargo.toml --bins` 缺符号/缺依赖报错。
+  - 修复 `.github/workflows/release.yml` 中 PowerShell `if (...)` 条件缺失外层括号导致的 `ParserError`，并在 `just workflow-audit` 增加全量工作流 `pwsh` 语法解析校验。
+
 ## [2.4.0] - 2026-12-11
 
 ### 新增能力（Added）

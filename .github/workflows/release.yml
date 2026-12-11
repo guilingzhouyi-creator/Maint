@@ -139,7 +139,7 @@ jobs:
               $bumpArgs += '--confirm-major'
             }
           }
-          if (($env:EVENT_NAME -eq 'push') -and ($env:INPUT_RUN_BENCH -ne 'false')) -or ($env:INPUT_RUN_BENCH -eq 'true') {
+          if ((($env:EVENT_NAME -eq 'push') -and ($env:INPUT_RUN_BENCH -ne 'false')) -or ($env:INPUT_RUN_BENCH -eq 'true')) {
             $bumpArgs += '--run-bench'
           }
           & $runnerExe release @bumpArgs --format json
