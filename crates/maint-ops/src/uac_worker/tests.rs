@@ -452,3 +452,38 @@ fn uac_backup_cleans_stale_files_rotates_generations_and_skips_append_only_ledge
         .join("deployments.jsonl")
         .exists());
 }
+
+#[test]
+fn compact_plan_vhdx_skips_wsl_resolution_when_vhdx_paths_empty() {
+    let Ok(td) = tempfile::tempdir() else {
+        return;
+    };
+    let plan = UacPlan::default();
+    let mut policy = Policy::default();
+    policy.wsl_governor.distro = "definitely-nonexistent-wsl-distro-sentinel".to_owned();
+    let mut tot_mb = 0.0_f64;
+    let mut by_drive = BTreeMap::new();
+    let mut by_cat = BTreeMap::new();
+    let mut items = Vec::new();
+    let mut reclaim = ReclaimAccumulator {
+        sys_key: "C",
+        tot_mb: &mut tot_mb,
+        by_drive: &mut by_drive,
+        by_cat: &mut by_cat,
+        items: &mut items,
+    };
+    let mut executed = Vec::new();
+    let mut errors = Vec::new();
+
+    sys_ops::compact_plan_vhdx(
+        &plan,
+        &policy,
+        td.path(),
+        &mut reclaim,
+        &mut executed,
+        &mut errors,
+    );
+
+    assert!(errors.is_empty(), "unexpected WSL error: {errors:?}");
+    assert!(executed.is_empty());
+}

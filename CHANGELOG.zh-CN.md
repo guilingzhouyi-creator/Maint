@@ -6,6 +6,10 @@
 
 ## [Unreleased]
 
+### 问题修复（Fixed）
+- **无 WSL 宿主下的 UAC 计划执行修复（`maint-ops`）**：
+  - 在 `uac_worker::sys_ops::compact_plan_vhdx` 解析 WSL 发行版前增加 `plan.vhdx_paths.is_empty()` 早退守卫，避免无 WSL 环境的纯净 Windows 宿主及 CI  runner 在执行无 VHDX 的 `uac-batch` / `deploy` / 单元测试时报错。
+
 ## [2.4.1] - 2026-12-11
 
 ### 问题修复（Fixed）

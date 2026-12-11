@@ -263,6 +263,9 @@ pub(super) fn compact_plan_vhdx(
     executed: &mut Vec<String>,
     errors: &mut Vec<String>,
 ) {
+    if plan.vhdx_paths.is_empty() {
+        return;
+    }
     let Some(distro) = maint_win32::sys_info::resolve_wsl_distro(&policy.wsl_governor.distro)
     else {
         errors.push("wsl distro resolve failed: no installed WSL distribution found".to_owned());
