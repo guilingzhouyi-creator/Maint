@@ -1,0 +1,148 @@
+{
+  "schema": 1,
+  "version": "2.2.1",
+  "previousVersion": "2.2.0",
+  "releaseDate": "2026-12-11",
+  "generatedAtUtc": "2026-12-11T11:38:46Z",
+  "sourceRange": "v2.2.0..HEAD",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "### Fixed\n- **Deploy Release Doc Verification (`maint-ops`)**: Separated `contains_dev_path_leak` (dev workspace paths and `file:///` URIs) for deployed release dossiers from `contains_dev_leak` host/vendor literal checks on `config/*.json` so historical migration notes in `releases/v*.md` pass `maint verify-prod` cleanly.",
+  "commits": [
+    {
+      "shortHash": "2e2364f",
+      "kind": "fix",
+      "scope": "ops",
+      "description": "separate dev-path check from config host-literal check in verify-prod",
+      "breaking": false,
+      "section": "### Fixed"
+    }
+  ],
+  "changes": {
+    "sinceTag": "v2.2.0",
+    "toRef": "HEAD",
+    "commitCount": 1,
+    "filesChanged": 3,
+    "insertions": 13,
+    "deletions": 2,
+    "areas": [
+      {
+        "area": "ci-and-config",
+        "files": 1,
+        "insertions": 7,
+        "deletions": 2,
+        "samplePaths": [
+          "crates/maint-ops/src/verify.rs"
+        ],
+        "allPaths": [
+          "crates/maint-ops/src/verify.rs"
+        ]
+      },
+      {
+        "area": "docs",
+        "files": 2,
+        "insertions": 6,
+        "deletions": 0,
+        "samplePaths": [
+          "CHANGELOG.md",
+          "CHANGELOG.zh-CN.md"
+        ],
+        "allPaths": [
+          "CHANGELOG.md",
+          "CHANGELOG.zh-CN.md"
+        ]
+      }
+    ]
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 9516544,
+      "sha256": "f741f56f2608e894ee13f7ae2498736875cc8f68eb74055a3ce19d906058aabb",
+      "prevBytes": 9516032,
+      "prevSource": "v2.2.0",
+      "deltaBytes": 512,
+      "deltaPct": 0.01
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 2418176,
+      "sha256": "4ea571350689abf33fd67149dc4f5bcb94e55ee08e3377b10ad327791ca74350",
+      "prevBytes": 2418176,
+      "prevSource": "v2.2.0",
+      "deltaBytes": 0,
+      "deltaPct": 0.0
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 5053440,
+      "sha256": "1cd5c70e0ba05ccdb8519951ab538fdd375077b8e653127d7af7018e1512e305",
+      "prevBytes": 5053952,
+      "prevSource": "v2.2.0",
+      "deltaBytes": -512,
+      "deltaPct": -0.01
+    }
+  ],
+  "benchmarks": {
+    "executed": false,
+    "failCount": 0,
+    "warnCount": 0,
+    "note": "--run-bench omitted",
+    "highlights": []
+  },
+  "gates": [
+    {
+      "name": "cargo fmt",
+      "command": "cargo fmt --all -- --check",
+      "status": "PASS",
+      "summary": "formatting check passed with zero diffs",
+      "durationMs": 1880
+    },
+    {
+      "name": "cargo clippy (default)",
+      "command": "cargo clippy --workspace --all-targets -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings in production profile",
+      "durationMs": 31683
+    },
+    {
+      "name": "cargo clippy (testing)",
+      "command": "cargo clippy --workspace --all-targets --features maint-core/testing -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings with testing feature enabled",
+      "durationMs": 233
+    },
+    {
+      "name": "cargo test",
+      "command": "cargo test --workspace --features maint-core/testing",
+      "status": "PASS",
+      "summary": "388 passed, 0 failed, 0 ignored across 14 active suites (24 total test targets)",
+      "durationMs": 99194
+    },
+    {
+      "name": "compat gate",
+      "command": "maint-dev compat gate --format json",
+      "status": "PASS",
+      "summary": "351 files scanned, 0 violations"
+    },
+    {
+      "name": "release binary build",
+      "command": "cargo build --release --locked (-p maint-cli, -p maintd-user, -p maintd-sys)",
+      "status": "PASS",
+      "summary": "built stripped PE32+ release binaries with isolated feature graphs (`--locked`)",
+      "durationMs": 285963
+    },
+    {
+      "name": "PE32+ zero-debug & zero-test",
+      "command": "verify_stripped_pe32_plus + probe_binary_version + verify_clean_prod_binary_surface",
+      "status": "PASS",
+      "summary": "all 3 binaries clean PE32+ with version `2.2.1`, proper UAC manifests, and zero test/dev-ops surface"
+    },
+    {
+      "name": "maint bench (sandbox-only)",
+      "command": "maint bench --sandbox-only",
+      "status": "NOT_RUN",
+      "summary": "--run-bench omitted"
+    }
+  ]
+}

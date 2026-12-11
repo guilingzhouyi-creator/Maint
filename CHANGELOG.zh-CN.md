@@ -6,8 +6,11 @@
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-12-11
+
 ### 问题修复（Fixed）
 - **生产部署发版报告校验分离（`maint-ops`）**：在 `verify-prod` 中将发版报告路径泄露检查（`contains_dev_path_leak`）与配置文件宿主机字面量检查（`contains_dev_leak`）分离，避免 `releases/v*.md` 中描述历史兼容移除的文档触发误报回滚。
+- **ops**: separate dev-path check from config host-literal check in verify-prod (`2e2364f`)
 
 ## [2.2.0] - 2026-12-11
 

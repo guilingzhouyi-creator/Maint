@@ -7,8 +7,11 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.2.1] - 2026-12-11
+
 ### Fixed
 - **Deploy Release Doc Verification (`maint-ops`)**: Separated `contains_dev_path_leak` (dev workspace paths and `file:///` URIs) for deployed release dossiers from `contains_dev_leak` host/vendor literal checks on `config/*.json` so historical migration notes in `releases/v*.md` pass `maint verify-prod` cleanly.
+- **ops**: separate dev-path check from config host-literal check in verify-prod (`2e2364f`)
 
 ## [2.2.0] - 2026-12-11
 
