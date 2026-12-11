@@ -29,7 +29,7 @@ pub struct VerifyProdReport {
     pub errors: Vec<String>,
 }
 
-fn contains_dev_leak(raw: &str) -> bool {
+fn contains_dev_path_leak(raw: &str) -> bool {
     let low = raw.to_ascii_lowercase();
     low.contains(r"\target\release\")
         || low.contains("/target/release/")
@@ -39,6 +39,11 @@ fn contains_dev_leak(raw: &str) -> bool {
         || low.contains("r:/")
         || low.contains(r"c:\code")
         || low.contains("c:/code")
+}
+
+fn contains_dev_leak(raw: &str) -> bool {
+    let low = raw.to_ascii_lowercase();
+    contains_dev_path_leak(raw)
         || low.contains("dev-memory")
         || low.contains("agy-fast")
         || low.contains("magpie.com")
@@ -511,7 +516,7 @@ pub fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyProdReport
                 if rel_doc.is_file() {
                     let raw = fs::read_to_string(&rel_doc).unwrap_or_default();
                     check(
-                        !contains_dev_leak(&raw) && !maint_core::contains_local_file_uri(&raw),
+                        !contains_dev_path_leak(&raw) && !maint_core::contains_local_file_uri(&raw),
                         format!(
                             "Deployed release doc {} leaked dev paths or file:/// URIs",
                             rel_doc.display()
