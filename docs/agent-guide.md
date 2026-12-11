@@ -50,12 +50,12 @@ maint-core  <──  maint-win32  <──  maint-sessions  <──┐
 
 1. Inspect capabilities first: `maint --home <MAINT_HOME> capabilities --format json` (or read MCP `maint://config/capabilities`).
 2. Run a sub-second quick audit: `maint --home <MAINT_HOME> audit --scope Quick --no-wsl --agent-summary` (or focused `Network` / `Security` / `Context`).
-3. Query `memcache`, `gc`, `logs` (`--scope core|third_party`), or telemetry digests via `maint report <kind>`, `maint digest`, or MCP `maint_reports` without re-walking disks.
-4. Read or patch any of the 5 consolidated config targets (8 logical domains) via `maint config <domains|inventory|get|schema|doctor|patch|reset-overlay|split-local|migrate>` or MCP `maint_config` (protected prefixes and safety ceilings stay locked; `.bak` snapshots stay isolated in `<out_dir>\backups\config`).
+3. Query `memcache`, `gc`, `logs` (`--scope core|third_party`), or telemetry digests via `maint report <kind>`, `maint digest`, or MCP `maint_telemetry` without re-walking disks.
+4. Read or patch any of the 5 consolidated config targets (8 logical domains) via `maint config <domains|inventory|get|schema|doctor|patch|reset-overlay|split-local>` or MCP `maint_control_plane` (protected prefixes and safety ceilings stay locked; `.bak` snapshots stay isolated in `<out_dir>\backups\config`).
 
 ### Step B — Respect Network Neutrality & Dual-IL Boundaries
 
-- Fresh setups keep `network.profile.enabled = false` (`neutral`) in `config\network(.local).json` and emit `networkDisclosure` listing detected sockets. Never force-enable presets without user consent; configure via `init --network-mode`, `maint_net_config`, `maint net-stacks`, or `maint tz-probe [--deep]`.
+- Fresh setups keep `network.profile.enabled = false` (`neutral`) in `config\network(.local).json` and emit `networkDisclosure` listing detected sockets. Never force-enable presets without user consent; configure via `init --network-mode`, `maint_control_plane(action='net.*')`, `maint net-stacks`, or `maint tz-probe [--deep]`.
 - User-scope companions and network stack overrides in `<out_dir>\config\third-party-extensions.json` run strictly at Medium IL without shell wrappers or core `\Maint-*` target overrides; `maintd-sys.exe` **never reads user-writable files** and only consumes admin-compiled `.pbprofile` artifacts.
 
 ### Step C — Remediate Through Guarded Plans (`T1 -> T3`)

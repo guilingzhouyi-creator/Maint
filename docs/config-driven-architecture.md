@@ -38,7 +38,7 @@ Subsystems resolve slices from `ConfigPlanePool` (`DomainGenerationSet`); CLI, M
 ### Key Generalization Rules
 
 - **Machine-agnostic core (`Policy::default()` & `NetworkConfig::default()`)**: Ships with empty host-specific paths (`dev_drive_root: ""`, `manual_path: ""`) and `network.profile.enabled = false`.
-- **Lossless v1.3 -> v1.4 consolidation (`maint config migrate`)**: Older 9-file layouts automatically snapshot pre-v1.4 files under `<out_dir>\backups\config\pre-v1.4\` and consolidate cleanly into the 4+1 files via `maint config migrate [--approve]` or `maint config doctor --fix --approve`.
+- **4+1 Config Consolidation (`config\*.local.json`)**: All host overrides live cleanly inside the 4 admin config files (`policy(.local).json`, `network(.local).json`, `logging-policy(.local).json`, `catalog-overrides.local.json`) plus Medium-IL `third-party-extensions.json`, with legacy migration shims retired (`CURRENT_COMPAT_BUDGET = 0`).
 - **Upgrades preserve user state**: `maint deploy` never overwrites existing `policy.json`, `policy.local.json`, `network.local.json`, `logging-policy.local.json`, or `catalog-overrides.local.json`.
 - **Fail-closed path guard (`PathPrefixTrie`)**: Mutations require non-empty `protected_prefixes` and pass $O(\text{depth})$ case-insensitive prefix matching in `PathPrefixTrie` before any delete or clone.
 - **Unified expansion & clean contracts**: Paths resolve through `expand_home_and_env`, `PathOriginSpec::LocalAppDataLow`, and `TOOLCHAIN_PROBES`, with zero serde/CLI fallback aliases enforced by `maint-dev compat gate`.
@@ -47,7 +47,7 @@ Subsystems resolve slices from `ConfigPlanePool` (`DomainGenerationSet`); CLI, M
 
 ## 2. Neutral Networking, Disclosure & Declarative Network Stacks
 
-`Maint` leaves host networking neutral by default (`network.profile.enabled = false` in `config\network(.local).json`); opt-in via `init`, `maint_net_config`, or `maint net-stacks`:
+`Maint` leaves host networking neutral by default (`network.profile.enabled = false` in `config\network(.local).json`); opt-in via `init`, `maint_control_plane(action='net.*')`, or `maint net-stacks`:
 
 ```mermaid
 flowchart LR
@@ -57,7 +57,7 @@ flowchart LR
     Disclose -->|"--network-mode managed / local_ports"| LocalPorts["local_ports preset<br/>Generic loopbacks + DoH policy"]
     Disclose -->|"--network-preset auto_proxy"| AutoProxy["auto_proxy preset<br/>Vendor-agnostic proxy/TUN + ICU TZ"]
     Disclose -->|"--network-preset proxypair_doh"| ProxyPair["proxypair_doh preset<br/>Bridge + Upstream + WinDivert + DoH"]
-    Neutral -.->|"Runtime Stacks & Aliases"| NetStacks["maint net-stacks / maint_net_config<br/>Compiles .pbprofile + CompanionSpawnEnv"]
+    Neutral -.->|"Runtime Stacks & Aliases"| NetStacks["maint net-stacks / maint_control_plane<br/>Compiles .pbprofile + CompanionSpawnEnv"]
 ```
 
 - **First-install port disclosure & `auto_proxy`**: `init --discover` maps listening TCP sockets into a `65,536`-slot O(1) `NormalizedPortMap`. Opting into `auto_proxy` enables dynamic HTTP, SOCKS5 (RFC 1928), Mixed, WinINET/PAC, and TUN detection paired with Windows `icu.dll` timezone cascade (`TzSwitchStabilizer`) and lossless `state\env-tz-baseline.json` exit restoration.
@@ -100,8 +100,8 @@ flowchart LR
 
 Hosts and coding agents extend Maint cleanly via overlays—no Rust rebuild required:
 
-- **Dynamic zones, rules & measures (`maint zones`, `maint_zones`, `maint_extensions`)**: Register custom `RecognitionZoneSpec`, `AutoGcPathRuleSpec`, `agent_adapters`, and read-only `custom_measures` into `policy.local.json`. Shell trampolines (`cmd`, `powershell`, `pwsh`) and mutating SQL are rejected statically.
-- **5-target / 8-domain Config Plane (`maint config` / `maint_config`)**: RFC 6901 JSON Pointer reads/patches (`domains`, `inventory`, `get`, `schema`, `doctor`, `set`, `patch`, `reset_overlay`, `split-local`, `migrate`) targeting either physical targets (`policy`, `network`, `logging_policy`, `catalog_overrides`, `third_party_extensions`) or logical `--domain` IDs (`core_host`..`user_extensions`), with `<out_dir>\backups\config` isolated backups, immutable `protected_prefixes`, `reload-trace.json` correlation, and `signal_daemons_reload`.
+- **Dynamic zones, rules & measures (`maint zones`, `maint_storage_policy`, `maint_extensions`)**: Register custom `RecognitionZoneSpec`, `AutoGcPathRuleSpec`, `agent_adapters`, and read-only `custom_measures` into `policy.local.json`. Shell trampolines (`cmd`, `powershell`, `pwsh`) and mutating SQL are rejected statically.
+- **5-target / 8-domain Config Plane (`maint config` / `maint_control_plane`)**: RFC 6901 JSON Pointer reads/patches (`domains`, `inventory`, `get`, `schema`, `doctor`, `set`, `patch`, `reset_overlay`, `split-local`) targeting either physical targets (`policy`, `network`, `logging_policy`, `catalog_overrides`, `third_party_extensions`) or logical `--domain` IDs (`core_host`..`user_extensions`), with `<out_dir>\backups\config` isolated backups, immutable `protected_prefixes`, `reload-trace.json` correlation, and `signal_daemons_reload`.
 - **Opt-in Git, deep probes & WSL reclamation overlays**: `autogc.git_gc.enabled` (`false` by default) runs non-blocking `NtQueryDirectoryFileEx` `.git` hygiene (never running `--prune=now` or touching LFS objects), while configurable depth bounds (`autogc.project_discovery_max_depth`, `autogc.git_gc.max_discovery_depth`, `autogc.git_gc.scan_nested_repos`, `autogc.cold_asset_max_depth`, `autogc.hotspot_drilldown_depth`) govern deep recursive project/Git/cold-asset/blindspot drill-down alongside kernel-accelerated `HostRuleEvaluator` matching (`AgedLogsAndBackups`, `GlobFiles`). `wsl_governor` / `runtime_monitoring` flags stay neutral unless opted in.
 - **Scheduled task & companion supervision (`lifecycle` + Win32 Job runtime)**: `ManagedResourceSpec` unifies `ScheduledTaskTemplateSpec` (`logon|daily|weekly|interval|boot|idle`, protecting `\Microsoft\*`) and `CompanionSupervisorSpec` (`depends_on` DAG checked via `maint companion topology`, `startup_probe`/`readiness_probes`/`liveness_checks`, unified `CircuitBreaker` + `maint companion circuit-reset`, event-driven `NativeDirWatcher`, TTL `pause_flags`, `ProcessIsolationCfg` Win32 Job Object execution timeout without killing decoupled `qq-agent-stack` across `maint deploy`, `network_stack_id` `CompanionSpawnEnv` cache, and `EXT` companion logs).
-- **4-tier AI session vault & Open Telemetry Bus**: `agent_catalog.default.json` governs L1 WAL-safe WOF, L2 `QuarantineClean`, L3 `sessions-catalog.sqlite` FTS5 + `sessions-ir.jsonl`, and L4 FastCDC/Zstd `.maintpack` cold archives; `telemetry_digest` (`--with-statistics`) and `LoggingPolicy` v4 power strictly headless CloudEvents, OpenMetrics, OTLP, SSE, and Named Pipe streams.
+- **4-tier AI session vault & Open Telemetry Bus**: `agent_catalog.default.json` governs L1 WAL-safe WOF, L2 `QuarantineClean`, L3 `sessions-catalog.sqlite` FTS5 + `sessions-ir.jsonl`, and L4 FastCDC + `flate2`/`zlib-rs` `.maintpack` cold archives (`ruzstd` read-compatible with v1 Zstd packs); `telemetry_digest` (`--with-statistics`) and `LoggingPolicy` v4 power strictly headless CloudEvents, OpenMetrics, OTLP, SSE, and Named Pipe streams.
