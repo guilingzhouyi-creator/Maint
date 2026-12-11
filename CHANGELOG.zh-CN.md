@@ -6,11 +6,19 @@
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-11
+
 ### 新增能力（Added）
 - **自动化 Diff 审查与累计量化台账（`maint-dev`、`.githooks/`、`.github/workflows/pr-review.yml`、`justfile`）**：
   - 新增 `maint-dev review`（`review.rs`），支持变更风险分级、逐行 `unsafe`/`#[allow]`/`.unwrap()` 扫描、`ast-grep` 结构化检查、`compat diff`、可选变异/覆盖率联动、SARIF 2.1.0 + Markdown 报告输出及台账落盘。
   - 新增 `maint-dev stats`（`audit_ledger.rs`），汇总 `docs/releases/` 全量归档清单、`<out_dir>/dev/audit-ledger.jsonl`（`RollingStore`）历史记录、实时 `sccache` 统计、退化告警与基线自动收紧候选指标。
   - 新增 `maint-dev git preflight --verify-stamp` 与 `.git/maint-preflight-stamp.json`，使 `.githooks/pre-push` 可复用近期完整预检戳记；并在 `.githooks/pre-commit` 增加暂存区 `unsafe` / `// SAFETY:` 同步核验。
+
+- **dev,docs**: accelerate compile/preflight, add review & stats ledger, and sync v2.4.0 docs (`6b957fe`)
+  - Extend [profile.dev.package.*] opt-level=2 and consolidate 6-matrix clippy/nextest across justfile and CI
+  - Add maint-dev review (risk classification, unsafe/allow audit, ast-grep, compat diff, SARIF 2.1.0) and maint-dev stats cumulative audit ledger
+  - Parallelize non-Cargo preflight checks, inject CARGO_INCREMENTAL=0 for sccache, and add .git/maint-preflight-stamp.json (--verify-stamp) + pre-commit unsafe check
+  - Synchronize AGENTS.md, README*.md, CONTRIBUTING*.md, CHANGELOG*.md, and all docs/*.md pairs to 9-crate v2.4.0 topology and 49-metric baseline
 
 ### 性能优化（Performance）
 - **编译速度与预检流程提速（`Cargo.toml`、`justfile`、`.github/workflows/ci.yml`、`crates/maint-dev/src/git.rs`）**：

@@ -7,11 +7,19 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-11
+
 ### Added
 - **Automated Diff Review & Cumulative Audit Ledger (`maint-dev`, `.githooks/`, `.github/workflows/pr-review.yml`, `justfile`)**:
   - Added `maint-dev review` (`review.rs`) for automated PR/diff risk classification, line-level `unsafe` / `#[allow]` / `.unwrap()` inspection, `ast-grep` structural checks, `compat diff`, optional mutation/coverage verification, SARIF 2.1.0 + Markdown reporting, and audit ledger appending.
   - Added `maint-dev stats` (`audit_ledger.rs`) aggregating all archived release dossiers under `docs/releases/` alongside `<out_dir>/dev/audit-ledger.jsonl` (`RollingStore`), live `sccache` statistics, alerts, and cumulative benchmark ratchet candidates.
   - Added `maint-dev git preflight --verify-stamp` backed by `.git/maint-preflight-stamp.json` so `.githooks/pre-push` honors recent preflight runs, plus staged `unsafe` / `// SAFETY:` verification in `.githooks/pre-commit`.
+
+- **dev,docs**: accelerate compile/preflight, add review & stats ledger, and sync v2.4.0 docs (`6b957fe`)
+  - Extend [profile.dev.package.*] opt-level=2 and consolidate 6-matrix clippy/nextest across justfile and CI
+  - Add maint-dev review (risk classification, unsafe/allow audit, ast-grep, compat diff, SARIF 2.1.0) and maint-dev stats cumulative audit ledger
+  - Parallelize non-Cargo preflight checks, inject CARGO_INCREMENTAL=0 for sccache, and add .git/maint-preflight-stamp.json (--verify-stamp) + pre-commit unsafe check
+  - Synchronize AGENTS.md, README*.md, CONTRIBUTING*.md, CHANGELOG*.md, and all docs/*.md pairs to 9-crate v2.4.0 topology and 49-metric baseline
 
 ### Performance
 - **Compile & Preflight Acceleration (`Cargo.toml`, `justfile`, `.github/workflows/ci.yml`, `crates/maint-dev/src/git.rs`)**:
