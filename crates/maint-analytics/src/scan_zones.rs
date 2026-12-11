@@ -491,10 +491,15 @@ pub fn build_usn_dirty_zone_mask(
     if dirty_prefixes.is_empty() {
         return 0;
     }
-    let dev_prefix_low = policy
-        .resolved_dev_drive_prefix()
-        .map(|s| s.replace('/', "\\").to_ascii_lowercase());
+    let dev_prefix: Option<String> = policy.resolved_dev_drive_prefix().map(|s| {
+        if s.contains('/') {
+            s.replace('/', "\\")
+        } else {
+            s
+        }
+    });
     let matcher = usn_dirty_zone_matcher();
+    let mut env_prefixes: Option<Vec<String>> = None;
     let mut mask = 0u32;
     for raw in dirty_prefixes {
         let trimmed = raw.trim();
@@ -506,28 +511,46 @@ pub fn build_usn_dirty_zone_mask(
         } else {
             std::borrow::Cow::Borrowed(trimmed)
         };
-        if let Some(dp) = dev_prefix_low.as_deref() {
-            if !dp.is_empty()
-                && p_norm
-                    .get(..dp.len())
-                    .is_some_and(|head| head.eq_ignore_ascii_case(dp))
-            {
-                mask |= ZONE_BIT_DEV_DRIVE;
+        if (mask & ZONE_BIT_DEV_DRIVE) == 0 {
+            if let Some(dp) = dev_prefix.as_deref() {
+                if !dp.is_empty()
+                    && p_norm
+                        .get(..dp.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(dp))
+                {
+                    mask |= ZONE_BIT_DEV_DRIVE;
+                }
             }
         }
         if let Some(ac) = matcher {
             mask = ac.fold_overlapping(p_norm.as_bytes(), mask, |acc, bit| acc | bit);
         }
-        for spec in maint_core::config::catalog::TOOLCHAIN_CACHE_ENV_KEYS {
-            if let Ok(val) = std::env::var(spec.env_var) {
-                let norm_env = val.trim().replace('/', "\\");
-                if !norm_env.is_empty()
-                    && p_norm.len() >= norm_env.len()
+        if (mask & ZONE_BIT_DEV_DRIVE) == 0 {
+            let prefixes = env_prefixes.get_or_insert_with(|| {
+                maint_core::config::catalog::TOOLCHAIN_CACHE_ENV_KEYS
+                    .iter()
+                    .filter_map(|spec| {
+                        let val = std::env::var(spec.env_var).ok()?;
+                        let t = val.trim();
+                        if t.is_empty() {
+                            return None;
+                        }
+                        Some(if t.contains('/') {
+                            t.replace('/', "\\")
+                        } else {
+                            t.to_owned()
+                        })
+                    })
+                    .collect()
+            });
+            for norm_env in prefixes.iter() {
+                if p_norm.len() >= norm_env.len()
                     && p_norm
                         .get(..norm_env.len())
-                        .is_some_and(|h| h.eq_ignore_ascii_case(&norm_env))
+                        .is_some_and(|h| h.eq_ignore_ascii_case(norm_env))
                 {
                     mask |= ZONE_BIT_DEV_DRIVE;
+                    break;
                 }
             }
         }
