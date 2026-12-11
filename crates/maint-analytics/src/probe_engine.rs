@@ -463,7 +463,7 @@ impl HostRuleEvaluator {
             exts_clean: &'a [String],
             min_size_bytes: u64,
             cutoff_ft: u64,
-            exclude_rx: Option<&'a regex::Regex>,
+            exclude_rx: Option<&'a maint_core::CompiledRegex>,
             out: std::sync::Mutex<AgedLogsLocal>,
         }
         impl DirVisitSink for AgedLogsSink<'_> {
@@ -510,7 +510,7 @@ impl HostRuleEvaluator {
             exts_clean: &exts_clean,
             min_size_bytes,
             cutoff_ft,
-            exclude_rx: rx_opt.as_deref(),
+            exclude_rx: rx_opt.as_ref(),
             out: std::sync::Mutex::new(AgedLogsLocal::default()),
         };
         walk_kernel_tree_with(

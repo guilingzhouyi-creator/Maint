@@ -6,12 +6,109 @@ use crate::sessions_core::{
     ExtractArtifactsInput, RawTurn, SubagentDescriptorMeta, WorkspaceNormCfg,
     DISTILL_SCHEMA_VERSION,
 };
-use maint_core::val_str;
 use maint_core::FastHashMap;
+use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
 use serde_json::Value;
+use std::borrow::Cow;
+use std::fmt;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
+
+#[derive(Default)]
+struct NonEmptyJsonField(bool);
+
+impl<'de> Deserialize<'de> for NonEmptyJsonField {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct NonEmptyVisitor;
+        impl<'de> Visitor<'de> for NonEmptyVisitor {
+            type Value = NonEmptyJsonField;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<NonEmptyJsonField, E> {
+                Ok(NonEmptyJsonField(false))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<NonEmptyJsonField, E> {
+                Ok(NonEmptyJsonField(false))
+            }
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                d: D2,
+            ) -> Result<NonEmptyJsonField, D2::Error> {
+                d.deserialize_any(self)
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<NonEmptyJsonField, E> {
+                Ok(NonEmptyJsonField(!v.is_empty()))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<NonEmptyJsonField, A::Error> {
+                let first = seq.next_element::<IgnoredAny>()?.is_some();
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(NonEmptyJsonField(first))
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<NonEmptyJsonField, A::Error> {
+                let first = map.next_key::<IgnoredAny>()?.is_some();
+                if first {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                    while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                }
+                Ok(NonEmptyJsonField(first))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<NonEmptyJsonField, E> {
+                Ok(NonEmptyJsonField(true))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<NonEmptyJsonField, E> {
+                Ok(NonEmptyJsonField(true))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<NonEmptyJsonField, E> {
+                Ok(NonEmptyJsonField(true))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<NonEmptyJsonField, E> {
+                Ok(NonEmptyJsonField(true))
+            }
+        }
+        deserializer.deserialize_any(NonEmptyVisitor)
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct AgToolCall<'a> {
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+    args: Option<Value>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct AgTranscriptLine<'a> {
+    #[serde(borrow, rename = "type")]
+    rec_type: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    content: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    created_at: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    status: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    model: Option<Cow<'a, str>>,
+    error_details: NonEmptyJsonField,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read_tokens: i64,
+    #[serde(borrow)]
+    tool_calls: Option<Vec<Option<AgToolCall<'a>>>>,
+}
 
 pub(super) struct TranscriptDistillInput<'a> {
     pub agent_name: &'a str,
@@ -57,68 +154,69 @@ pub(super) fn distill_antigravity_transcript(
     let mut lines_cnt = 0usize;
 
     if let Ok(f) = File::open(inp.tr_path) {
-        for line_res in BufReader::new(f).lines() {
-            let Ok(ln) = line_res else { continue };
+        let mut rdr = BufReader::with_capacity(64 * 1024, f);
+        let mut ln = String::with_capacity(4096);
+        loop {
+            ln.clear();
+            let Ok(n) = rdr.read_line(&mut ln) else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
             let t_ln = ln.trim();
             if t_ln.is_empty() {
                 continue;
             }
             lines_cnt += 1;
-            let Ok(rec) = serde_json::from_str::<Value>(t_ln) else {
+            let Ok(rec) = serde_json::from_str::<AgTranscriptLine<'_>>(t_ln) else {
                 continue;
             };
-            let rt = val_str(&rec, "type").unwrap_or_default();
-            let c = val_str(&rec, "content").unwrap_or_default();
-            let ts_r = val_str(&rec, "created_at").unwrap_or_default();
-            let is_err = val_str(&rec, "status").is_some_and(|s| s.eq_ignore_ascii_case("ERROR"))
-                || rec.get("error_details").is_some_and(|v| match v {
-                    Value::Null => false,
-                    Value::String(s) => !s.is_empty(),
-                    Value::Array(a) => !a.is_empty(),
-                    Value::Object(o) => !o.is_empty(),
-                    _ => true,
-                });
+            let rt = rec.rec_type.as_deref().unwrap_or("");
+            let c = rec.content.as_deref().unwrap_or("");
+            let ts_r = rec.created_at.as_deref().unwrap_or("");
+            let is_err = rec
+                .status
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("ERROR"))
+                || rec.error_details.0;
             if rt == "USER_INPUT" {
-                let cl = strip_boilerplate(&c);
+                let cl = strip_boilerplate(c);
                 if !cl.is_empty() {
                     user_msgs.push(redact_secret_text(&cl, 450, true));
                     raw_turns.push(RawTurn {
                         role: "user".to_owned(),
-                        ts: ts_r,
+                        ts: ts_r.to_owned(),
                         text: cl,
                         ..Default::default()
                     });
                 }
             } else if rt == "PLANNER_RESPONSE" {
                 req_cnt += 1;
-                let mod_r = val_str(&rec, "model").unwrap_or_default();
+                let mod_r = rec.model.as_deref().unwrap_or("");
                 if !mod_r.is_empty() {
-                    *models_cnt.entry(mod_r.clone()).or_insert(0) += 1;
+                    if let Some(cnt) = models_cnt.get_mut(mod_r) {
+                        *cnt += 1;
+                    } else {
+                        models_cnt.insert(mod_r.to_owned(), 1);
+                    }
                 }
-                tr_in += rec.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
-                tr_out += rec
-                    .get("output_tokens")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                tr_cache += rec
-                    .get("cache_read_tokens")
-                    .and_then(Value::as_i64)
-                    .unwrap_or(0);
-                let cl = strip_boilerplate(&c);
+                tr_in += rec.input_tokens;
+                tr_out += rec.output_tokens;
+                tr_cache += rec.cache_read_tokens;
+                let cl = strip_boilerplate(c);
                 let mut t_sums = Vec::new();
-                if let Some(tcs) = rec.get("tool_calls").and_then(Value::as_array) {
-                    for tc in tcs {
-                        if tc.is_object() {
-                            let tc_name = val_str(tc, "name").unwrap_or_default();
-                            let tc_args = tc.get("args");
-                            extract_tool_call_artifacts(
-                                &tc_name,
-                                tc_args,
-                                &mut tool_paths,
-                                &mut tool_cmds,
-                            );
-                            t_sums.push(summarize_tool_call(&tc_name, tc_args, "", ""));
-                        }
+                if let Some(tcs) = rec.tool_calls {
+                    for tc in tcs.into_iter().flatten() {
+                        let tc_name = tc.name.as_deref().unwrap_or("");
+                        let tc_args = tc.args.as_ref();
+                        extract_tool_call_artifacts(
+                            tc_name,
+                            tc_args,
+                            &mut tool_paths,
+                            &mut tool_cmds,
+                        );
+                        t_sums.push(summarize_tool_call(tc_name, tc_args, "", ""));
                     }
                 }
                 if !cl.is_empty() {
@@ -127,15 +225,15 @@ pub(super) fn distill_antigravity_transcript(
                 if !cl.is_empty() || !t_sums.is_empty() {
                     raw_turns.push(RawTurn {
                         role: "agent".to_owned(),
-                        ts: ts_r,
-                        model: mod_r,
+                        ts: ts_r.to_owned(),
+                        model: mod_r.to_owned(),
                         text: cl,
                         tools: t_sums,
                         has_error: is_err,
                     });
                 }
             } else if is_err {
-                errors.push(strip_media_bloat(&c));
+                errors.push(strip_media_bloat(c));
                 if let Some(last) = raw_turns.last_mut() {
                     last.has_error = true;
                 }

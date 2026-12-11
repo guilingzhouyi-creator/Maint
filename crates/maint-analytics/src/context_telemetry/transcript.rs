@@ -1,11 +1,15 @@
-use super::probes::ctx_rxs;
-use crate::shared::{val_i64, val_str};
-use maint_core::config::Policy;
+use super::probes::extract_ws_skill_name;
+use maint_core::config::AgentAdapterSpec;
 use maint_core::sync::write_atomic_utf8;
+use maint_core::FastHashMap;
 use maint_sessions::usage_ledger::now_unix_secs;
-use serde::{Deserialize, Serialize};
+use serde::de::{self, IgnoredAny, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+#[cfg(test)]
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::File;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -37,60 +41,451 @@ pub(super) struct TranscriptCacheEntry {
     pub mcp_calls: BTreeMap<String, usize>,
 }
 
-fn count_agy_fast_logical_ops(tool_name: &str, args: &Value) -> usize {
-    let parsed_storage: Option<Value> = match args {
-        Value::String(s) => serde_json::from_str::<Value>(s).ok(),
-        _ => None,
-    };
-    let effective = parsed_storage.as_ref().unwrap_or(args);
-    if tool_name.ends_with("batch_search") || tool_name == "batch_search" {
-        return effective
-            .get("queries")
-            .and_then(Value::as_array)
-            .map_or(1, Vec::len)
-            .max(1);
-    }
-    if tool_name.ends_with("apply_edits") || tool_name == "apply_edits" {
-        if let Some(arr) = effective.get("edits").and_then(Value::as_array) {
-            return arr.len().max(1);
-        }
-        if let Some(edits_str) = effective.get("edits").and_then(Value::as_str) {
-            if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(edits_str) {
-                return arr.len().max(1);
+#[derive(Default, Clone, Copy)]
+struct SeqCount(usize);
+
+impl<'de> Deserialize<'de> for SeqCount {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SeqCountVisitor;
+        impl<'de> Visitor<'de> for SeqCountVisitor {
+            type Value = SeqCount;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a sequence or non-sequence")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<SeqCount, A::Error> {
+                let mut n = 0usize;
+                while seq.next_element::<IgnoredAny>()?.is_some() {
+                    n += 1;
+                }
+                Ok(SeqCount(n))
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<SeqCount, E> {
+                if let Ok(sc) = serde_json::from_str::<SeqCount>(s) {
+                    Ok(sc)
+                } else {
+                    Ok(SeqCount(0))
+                }
+            }
+            fn visit_none<E: de::Error>(self) -> Result<SeqCount, E> {
+                Ok(SeqCount(0))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<SeqCount, E> {
+                Ok(SeqCount(0))
+            }
+            fn visit_map<M: de::MapAccess<'de>>(self, mut m: M) -> Result<SeqCount, M::Error> {
+                while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(SeqCount(0))
             }
         }
-        return 1;
+        deserializer.deserialize_any(SeqCountVisitor)
     }
-    if tool_name.ends_with("run_checks") || tool_name == "run_checks" {
-        return effective
-            .get("commands")
-            .and_then(Value::as_array)
-            .map_or(1, Vec::len)
-            .max(1);
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct AgyFastArgsHint {
+    queries: Option<SeqCount>,
+    edits: Option<SeqCount>,
+    commands: Option<SeqCount>,
+    paths: Option<SeqCount>,
+    outlines: Option<SeqCount>,
+    slices: Option<SeqCount>,
+    line_ranges: Option<SeqCount>,
+}
+
+impl AgyFastArgsHint {
+    fn count_ops(&self, tool_name: &str) -> usize {
+        if tool_name.ends_with("batch_search") || tool_name == "batch_search" {
+            return self.queries.map_or(1, |c| c.0).max(1);
+        }
+        if tool_name.ends_with("apply_edits") || tool_name == "apply_edits" {
+            return self.edits.map_or(1, |c| c.0).max(1);
+        }
+        if tool_name.ends_with("run_checks") || tool_name == "run_checks" {
+            return self.commands.map_or(1, |c| c.0).max(1);
+        }
+        if tool_name.ends_with("quick_outline") || tool_name == "quick_outline" {
+            return self.paths.map_or(1, |c| c.0).max(1);
+        }
+        if tool_name.ends_with("read_slices") || tool_name == "read_slices" {
+            let o = self.outlines.map_or(0, |c| c.0);
+            let s = self.slices.map_or(0, |c| c.0);
+            let lr = self.line_ranges.map_or(0, |c| c.0);
+            return (o + s + lr).max(1);
+        }
+        1
     }
-    if tool_name.ends_with("quick_outline") || tool_name == "quick_outline" {
-        return effective
-            .get("paths")
-            .and_then(Value::as_array)
-            .map_or(1, Vec::len)
-            .max(1);
+}
+
+#[derive(Default)]
+struct ArgumentsHint(AgyFastArgsHint);
+
+impl<'de> Deserialize<'de> for ArgumentsHint {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ArgumentsHint;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("object or json string")
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<ArgumentsHint, E> {
+                Ok(ArgumentsHint(
+                    serde_json::from_str::<AgyFastArgsHint>(s).unwrap_or_default(),
+                ))
+            }
+            fn visit_map<M: de::MapAccess<'de>>(self, map: M) -> Result<ArgumentsHint, M::Error> {
+                let hint =
+                    AgyFastArgsHint::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(ArgumentsHint(hint))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<ArgumentsHint, E> {
+                Ok(ArgumentsHint::default())
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<ArgumentsHint, E> {
+                Ok(ArgumentsHint::default())
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ArgumentsHint, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(ArgumentsHint::default())
+            }
+        }
+        deserializer.deserialize_any(V)
     }
-    if tool_name.ends_with("read_slices") || tool_name == "read_slices" {
-        let o = effective
-            .get("outlines")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        let s = effective
-            .get("slices")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        let lr = effective
-            .get("lineRanges")
-            .and_then(Value::as_array)
-            .map_or(0, Vec::len);
-        return (o + s + lr).max(1);
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ToolArgsRef<'a> {
+    // INTEROP_EXTERNAL: support both `Path` and `AbsolutePath` across agent tool logs.
+    #[serde(borrow, rename = "Path")]
+    path: Option<Cow<'a, str>>,
+    #[serde(borrow, rename = "AbsolutePath")]
+    abs_path: Option<Cow<'a, str>>,
+    #[serde(borrow, rename = "TypeName")]
+    type_name: Option<Cow<'a, str>>,
+    #[serde(borrow, rename = "ServerName")]
+    server_name: Option<Cow<'a, str>>,
+    #[serde(borrow, rename = "ToolName")]
+    tool_name: Option<Cow<'a, str>>,
+    #[serde(rename = "Arguments")]
+    arguments: Option<ArgumentsHint>,
+    #[serde(borrow, rename = "CommandLine")]
+    command_line: Option<Cow<'a, str>>,
+    queries: Option<SeqCount>,
+    edits: Option<SeqCount>,
+    commands: Option<SeqCount>,
+    paths: Option<SeqCount>,
+    outlines: Option<SeqCount>,
+    slices: Option<SeqCount>,
+    #[serde(rename = "lineRanges")]
+    line_ranges: Option<SeqCount>,
+}
+
+impl ToolArgsRef<'_> {
+    fn count_direct_ops(&self, tool_name: &str) -> usize {
+        if tool_name.ends_with("batch_search") || tool_name == "batch_search" {
+            return self.queries.map_or(1, |c| c.0).max(1);
+        }
+        if tool_name.ends_with("apply_edits") || tool_name == "apply_edits" {
+            return self.edits.map_or(1, |c| c.0).max(1);
+        }
+        if tool_name.ends_with("run_checks") || tool_name == "run_checks" {
+            return self.commands.map_or(1, |c| c.0).max(1);
+        }
+        if tool_name.ends_with("quick_outline") || tool_name == "quick_outline" {
+            return self.paths.map_or(1, |c| c.0).max(1);
+        }
+        if tool_name.ends_with("read_slices") || tool_name == "read_slices" {
+            let o = self.outlines.map_or(0, |c| c.0);
+            let s = self.slices.map_or(0, |c| c.0);
+            let lr = self.line_ranges.map_or(0, |c| c.0);
+            return (o + s + lr).max(1);
+        }
+        1
     }
-    1
+}
+
+#[derive(Default)]
+struct OptToolArgs<'a>(Option<ToolArgsRef<'a>>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for OptToolArgs<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OptToolArgs<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("object or ignored")
+            }
+            fn visit_map<M: de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<OptToolArgs<'de>, M::Error> {
+                let inner = ToolArgsRef::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(OptToolArgs(Some(inner)))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<OptToolArgs<'de>, E> {
+                Ok(OptToolArgs(None))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<OptToolArgs<'de>, E> {
+                Ok(OptToolArgs(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<OptToolArgs<'de>, E> {
+                Ok(OptToolArgs(None))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<OptToolArgs<'de>, E> {
+                Ok(OptToolArgs(None))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<OptToolArgs<'de>, E> {
+                Ok(OptToolArgs(None))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<OptToolArgs<'de>, E> {
+                Ok(OptToolArgs(None))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<OptToolArgs<'de>, E> {
+                Ok(OptToolArgs(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<OptToolArgs<'de>, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptToolArgs(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ToolCallRef<'a> {
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    args: OptToolArgs<'a>,
+}
+
+fn process_tool_calls_into(tcs: &[ToolCallRef<'_>], rec: &mut TranscriptCacheEntry) {
+    for tc in tcs {
+        let Some(name) = tc.name.as_deref() else {
+            continue;
+        };
+        let Some(ref args) = tc.args.0 else { continue };
+        match name {
+            "read_file" | "view_file" => {
+                let raw_p = args.path.as_deref().or(args.abs_path.as_deref());
+                if let Some(rp) = raw_p {
+                    let cleaned = rp.trim().trim_matches('"');
+                    if let Some(sk) = extract_ws_skill_name(cleaned) {
+                        *rec.skill_reads.entry(sk.to_owned()).or_insert(0) += 1;
+                    }
+                }
+            }
+            "invoke_subagent" => {
+                let tn = args
+                    .type_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('"');
+                if !tn.is_empty() && tn.len() < 60 {
+                    *rec.subagent_calls.entry(tn.to_owned()).or_insert(0) += 1;
+                }
+            }
+            "call_mcp_tool" => {
+                let sn = args
+                    .server_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .trim()
+                    .trim_matches('"');
+                if !sn.is_empty() {
+                    *rec.mcp_calls.entry(sn.to_owned()).or_insert(0) += 1;
+                }
+                if sn == "agy-fast_fast" {
+                    rec.agy_fast_calls += 1;
+                    let tn = args.tool_name.as_deref().unwrap_or("");
+                    let ops = args.arguments.as_ref().map_or(1, |h| h.0.count_ops(tn));
+                    rec.agy_fast_logical_ops += ops;
+                }
+            }
+            "run_command" => {
+                let cmd = args.command_line.as_deref().unwrap_or("");
+                if cmd.contains("mcp-server.mjs") && cmd.contains("--cli") {
+                    rec.agy_fast_cli_calls += 1;
+                }
+            }
+            other if other.starts_with("mcp_") => {
+                let mut it = other.split('_');
+                let _ = it.next();
+                if let Some(srv) = it.next() {
+                    if !srv.is_empty() {
+                        *rec.mcp_calls.entry(srv.to_owned()).or_insert(0) += 1;
+                    }
+                }
+                if other.starts_with("mcp_agy-fast_fast_") {
+                    rec.agy_fast_calls += 1;
+                    rec.agy_fast_logical_ops += args.count_direct_ops(other);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct ToolCallsField<'a>(Vec<ToolCallRef<'a>>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for ToolCallsField<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = ToolCallsField<'de>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("array or json string")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<ToolCallsField<'de>, A::Error> {
+                let mut out = Vec::new();
+                while let Some(item) = seq.next_element::<ToolCallRef<'de>>()? {
+                    out.push(item);
+                }
+                Ok(ToolCallsField(out))
+            }
+            fn visit_str<E: de::Error>(self, s: &str) -> Result<ToolCallsField<'de>, E> {
+                if s.is_empty() || s == "[]" {
+                    return Ok(ToolCallsField(Vec::new()));
+                }
+                // Deserialize owned JSON strings cleanly when agent logs stringify `tool_calls`.
+                let parsed: Vec<ToolCallRefOwned> = serde_json::from_str(s).unwrap_or_default();
+                Ok(ToolCallsField(
+                    parsed.into_iter().map(ToolCallRef::from).collect(),
+                ))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<ToolCallsField<'de>, E> {
+                Ok(ToolCallsField(Vec::new()))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<ToolCallsField<'de>, E> {
+                Ok(ToolCallsField(Vec::new()))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ToolCallRefOwned {
+    name: Option<String>,
+    args: OptToolArgsOwned,
+}
+
+#[derive(Default)]
+struct OptToolArgsOwned(Option<ToolArgsOwned>);
+
+impl<'de> Deserialize<'de> for OptToolArgsOwned {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = OptToolArgsOwned;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("object or ignored")
+            }
+            fn visit_map<M: de::MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> Result<OptToolArgsOwned, M::Error> {
+                Ok(OptToolArgsOwned(Some(ToolArgsOwned::deserialize(
+                    de::value::MapAccessDeserializer::new(map),
+                )?)))
+            }
+            fn visit_none<E: de::Error>(self) -> Result<OptToolArgsOwned, E> {
+                Ok(OptToolArgsOwned(None))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<OptToolArgsOwned, E> {
+                Ok(OptToolArgsOwned(None))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<OptToolArgsOwned, E> {
+                Ok(OptToolArgsOwned(None))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<OptToolArgsOwned, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptToolArgsOwned(None))
+            }
+        }
+        deserializer.deserialize_any(V)
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ToolArgsOwned {
+    #[serde(rename = "Path")]
+    path: Option<String>,
+    #[serde(rename = "AbsolutePath")]
+    abs_path: Option<String>,
+    #[serde(rename = "TypeName")]
+    type_name: Option<String>,
+    #[serde(rename = "ServerName")]
+    server_name: Option<String>,
+    #[serde(rename = "ToolName")]
+    tool_name: Option<String>,
+    #[serde(rename = "Arguments")]
+    arguments: Option<ArgumentsHint>,
+    #[serde(rename = "CommandLine")]
+    command_line: Option<String>,
+    queries: Option<SeqCount>,
+    edits: Option<SeqCount>,
+    commands: Option<SeqCount>,
+    paths: Option<SeqCount>,
+    outlines: Option<SeqCount>,
+    slices: Option<SeqCount>,
+    #[serde(rename = "lineRanges")]
+    line_ranges: Option<SeqCount>,
+}
+
+impl<'a> From<ToolCallRefOwned> for ToolCallRef<'a> {
+    fn from(o: ToolCallRefOwned) -> Self {
+        Self {
+            name: o.name.map(Cow::Owned),
+            args: OptToolArgs(o.args.0.map(|a| ToolArgsRef {
+                path: a.path.map(Cow::Owned),
+                abs_path: a.abs_path.map(Cow::Owned),
+                type_name: a.type_name.map(Cow::Owned),
+                server_name: a.server_name.map(Cow::Owned),
+                tool_name: a.tool_name.map(Cow::Owned),
+                arguments: a.arguments,
+                command_line: a.command_line.map(Cow::Owned),
+                queries: a.queries,
+                edits: a.edits,
+                commands: a.commands,
+                paths: a.paths,
+                outlines: a.outlines,
+                slices: a.slices,
+                line_ranges: a.line_ranges,
+            })),
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct PlannerLine<'a> {
+    input_tokens: i64,
+    cache_read_tokens: i64,
+    #[serde(borrow)]
+    tool_calls: ToolCallsField<'a>,
+}
+
+#[cfg(test)]
+fn count_agy_fast_logical_ops(tool_name: &str, args: &Value) -> usize {
+    let parsed: ArgumentsHint = serde_json::from_value(args.clone()).unwrap_or_default();
+    parsed.0.count_ops(tool_name)
 }
 
 fn planner_finder() -> &'static memchr::memmem::Finder<'static> {
@@ -105,95 +500,66 @@ pub(super) fn parse_one_transcript(tpath: &Path, size: u64, mtime: f64) -> Trans
         mtime,
         ..Default::default()
     };
-    let rx = ctx_rxs();
     let finder = planner_finder();
     let Ok(f) = File::open(tpath) else { return rec };
     let _ = maint_core::for_each_line_memchr(f, |_, line_bytes| {
         if finder.find(line_bytes).is_none() {
             return;
         }
-        let Ok(obj) = serde_json::from_slice::<Value>(line_bytes) else {
+        let Ok(pl) = serde_json::from_slice::<PlannerLine<'_>>(line_bytes) else {
             return;
         };
         rec.steps += 1;
-        rec.sum_in += val_i64(&obj, "input_tokens").unwrap_or(0);
-        rec.sum_cache += val_i64(&obj, "cache_read_tokens").unwrap_or(0);
-
-        let tc_parsed: Option<Vec<Value>> = match obj.get("tool_calls") {
-            Some(Value::Array(arr)) => Some(arr.clone()),
-            Some(Value::String(s)) if !s.is_empty() && s != "[]" => {
-                serde_json::from_str::<Vec<Value>>(s).ok()
-            }
-            _ => None,
-        };
-        let Some(tcs) = tc_parsed else { return };
-        for tc in tcs {
-            let Some(name) = val_str(&tc, "name") else {
-                continue;
-            };
-            let Some(args) = tc.get("args") else { continue };
-            if !args.is_object() {
-                continue;
-            }
-            match name.as_str() {
-                "read_file" | "view_file" => {
-                    // INTEROP_EXTERNAL: support both `Path` and `AbsolutePath` across agent tool logs.
-                    let raw_p = val_str(args, "Path")
-                        .or_else(|| val_str(args, "AbsolutePath"))
-                        .unwrap_or_default();
-                    let cleaned_p = raw_p.trim().trim_matches('"').replace(r"\\", r"\");
-                    if let Some(c) = rx.ws_skill.captures(&cleaned_p) {
-                        *rec.skill_reads.entry(c[1].to_owned()).or_insert(0) += 1;
-                    }
-                }
-                "invoke_subagent" => {
-                    let tn = val_str(args, "TypeName")
-                        .unwrap_or_default()
-                        .trim_matches('"')
-                        .to_owned();
-                    if !tn.is_empty() && tn.len() < 60 {
-                        *rec.subagent_calls.entry(tn).or_insert(0) += 1;
-                    }
-                }
-                "call_mcp_tool" => {
-                    let sn = val_str(args, "ServerName")
-                        .unwrap_or_default()
-                        .trim_matches('"')
-                        .to_owned();
-                    if !sn.is_empty() {
-                        *rec.mcp_calls.entry(sn.clone()).or_insert(0) += 1;
-                    }
-                    if sn == "agy-fast_fast" {
-                        rec.agy_fast_calls += 1;
-                        let tn = val_str(args, "ToolName").unwrap_or_default();
-                        let a_val = args.get("Arguments").unwrap_or(&Value::Null);
-                        rec.agy_fast_logical_ops += count_agy_fast_logical_ops(&tn, a_val);
-                    }
-                }
-                "run_command" => {
-                    let cmd = val_str(args, "CommandLine").unwrap_or_default();
-                    if cmd.contains("mcp-server.mjs") && cmd.contains("--cli") {
-                        rec.agy_fast_cli_calls += 1;
-                    }
-                }
-                other if other.starts_with("mcp_") => {
-                    let mut it = other.split('_');
-                    let _ = it.next();
-                    if let Some(srv) = it.next() {
-                        if !srv.is_empty() {
-                            *rec.mcp_calls.entry(srv.to_owned()).or_insert(0) += 1;
-                        }
-                    }
-                    if other.starts_with("mcp_agy-fast_fast_") {
-                        rec.agy_fast_calls += 1;
-                        rec.agy_fast_logical_ops += count_agy_fast_logical_ops(other, args);
-                    }
-                }
-                _ => {}
-            }
-        }
+        rec.sum_in += pl.input_tokens;
+        rec.sum_cache += pl.cache_read_tokens;
+        process_tool_calls_into(&pl.tool_calls.0, &mut rec);
     });
     rec
+}
+
+#[derive(Default)]
+struct StringInterner {
+    map: FastHashMap<String, usize>,
+    names: Vec<String>,
+}
+
+impl StringInterner {
+    fn intern(&mut self, s: &str) -> usize {
+        if let Some(&id) = self.map.get(s) {
+            id
+        } else {
+            let id = self.names.len();
+            self.names.push(s.to_owned());
+            self.map.insert(s.to_owned(), id);
+            id
+        }
+    }
+
+    #[inline]
+    fn get_id(&self, s: &str) -> Option<usize> {
+        self.map.get(s).copied()
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct SkillAggRow {
+    pub(super) all: usize,
+    pub(super) r30d: usize,
+    pub(super) r14d: usize,
+    pub(super) sessions: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct SubAggRow {
+    pub(super) all: usize,
+    pub(super) r30d: usize,
+    pub(super) sessions: usize,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct McpAggRow {
+    pub(super) all: usize,
+    pub(super) r30d: usize,
 }
 
 pub(super) struct TranscriptAgg {
@@ -205,20 +571,64 @@ pub(super) struct TranscriptAgg {
     pub(super) agy_fast_calls_30d: usize,
     pub(super) agy_fast_ops_30d: usize,
     pub(super) agy_fast_cli_30d: usize,
-    pub(super) skill_all: HashMap<String, usize>,
-    pub(super) skill_30d: HashMap<String, usize>,
-    pub(super) skill_14d: HashMap<String, usize>,
-    pub(super) skill_sessions: HashMap<String, usize>,
-    pub(super) sub_all: HashMap<String, usize>,
-    pub(super) sub_30d: HashMap<String, usize>,
-    pub(super) sub_sessions: HashMap<String, usize>,
-    pub(super) mcp_all: HashMap<String, usize>,
-    pub(super) mcp_30d: HashMap<String, usize>,
+    skill_interner: StringInterner,
+    skill_rows: Vec<SkillAggRow>,
+    sub_interner: StringInterner,
+    sub_rows: Vec<SubAggRow>,
+    mcp_interner: StringInterner,
+    mcp_rows: Vec<McpAggRow>,
+}
+
+impl TranscriptAgg {
+    fn new() -> Self {
+        Self {
+            sessions_total: 0,
+            sessions_30d: 0,
+            steps_30d: 0,
+            sum_in_30d: 0,
+            sum_cache_30d: 0,
+            agy_fast_calls_30d: 0,
+            agy_fast_ops_30d: 0,
+            agy_fast_cli_30d: 0,
+            skill_interner: StringInterner::default(),
+            skill_rows: Vec::new(),
+            sub_interner: StringInterner::default(),
+            sub_rows: Vec::new(),
+            mcp_interner: StringInterner::default(),
+            mcp_rows: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn skill_stats(&self, name: &str) -> SkillAggRow {
+        self.skill_interner
+            .get_id(name)
+            .map_or_else(SkillAggRow::default, |id| self.skill_rows[id])
+    }
+
+    #[inline]
+    pub(super) fn sub_stats(&self, preset: &str) -> SubAggRow {
+        self.sub_interner
+            .get_id(preset)
+            .map_or_else(SubAggRow::default, |id| self.sub_rows[id])
+    }
+
+    pub(super) fn sum_mcp_matching(&self, needle_lower: &str) -> (usize, usize) {
+        let mut c30 = 0usize;
+        let mut call = 0usize;
+        for (idx, name) in self.mcp_interner.names.iter().enumerate() {
+            if name.to_ascii_lowercase().contains(needle_lower) {
+                c30 += self.mcp_rows[idx].r30d;
+                call += self.mcp_rows[idx].all;
+            }
+        }
+        (c30, call)
+    }
 }
 
 pub(super) fn collect_transcript_telemetry(
     home: &Path,
-    policy: &Policy,
+    adapters: &[AgentAdapterSpec],
     cache_path: &Path,
     rolling_days: i64,
     recent_days: i64,
@@ -226,10 +636,8 @@ pub(super) fn collect_transcript_telemetry(
     let roam_app = std::env::var("APPDATA")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| home.join("AppData").join("Roaming"));
-    let adapters =
-        crate::discovery::resolve_effective_adapters_for_home(Some(policy), home, &roam_app, None);
     let mut brain_dirs: Vec<std::path::PathBuf> = Vec::new();
-    for ad in &adapters {
+    for ad in adapters {
         if !ad.enabled || !ad.kind.eq_ignore_ascii_case("antigravity") {
             continue;
         }
@@ -240,33 +648,15 @@ pub(super) fn collect_transcript_telemetry(
             }
         }
     }
-    let cache: HashMap<String, TranscriptCacheEntry> = if brain_dirs.is_empty() {
-        HashMap::new()
+    let cache: FastHashMap<String, TranscriptCacheEntry> = if brain_dirs.is_empty() {
+        FastHashMap::default()
     } else {
         maint_core::sync::read_json_no_bom(cache_path).unwrap_or_default()
     };
 
     let now = now_unix_secs();
     let mut new_cache: BTreeMap<String, TranscriptCacheEntry> = BTreeMap::new();
-    let mut agg = TranscriptAgg {
-        sessions_total: 0,
-        sessions_30d: 0,
-        steps_30d: 0,
-        sum_in_30d: 0,
-        sum_cache_30d: 0,
-        agy_fast_calls_30d: 0,
-        agy_fast_ops_30d: 0,
-        agy_fast_cli_30d: 0,
-        skill_all: HashMap::new(),
-        skill_30d: HashMap::new(),
-        skill_14d: HashMap::new(),
-        skill_sessions: HashMap::new(),
-        sub_all: HashMap::new(),
-        sub_30d: HashMap::new(),
-        sub_sessions: HashMap::new(),
-        mcp_all: HashMap::new(),
-        mcp_30d: HashMap::new(),
-    };
+    let mut agg = TranscriptAgg::new();
     if brain_dirs.is_empty() {
         return (agg, 0);
     }
@@ -346,26 +736,41 @@ pub(super) fn collect_transcript_telemetry(
             agg.agy_fast_cli_30d += rec.agy_fast_cli_calls;
         }
         for (sk, cnt) in &rec.skill_reads {
-            *agg.skill_all.entry(sk.clone()).or_insert(0) += *cnt;
-            *agg.skill_sessions.entry(sk.clone()).or_insert(0) += 1;
+            let id = agg.skill_interner.intern(sk);
+            if id >= agg.skill_rows.len() {
+                agg.skill_rows.resize_with(id + 1, SkillAggRow::default);
+            }
+            let row = &mut agg.skill_rows[id];
+            row.all += *cnt;
+            row.sessions += 1;
             if in_roll {
-                *agg.skill_30d.entry(sk.clone()).or_insert(0) += *cnt;
+                row.r30d += *cnt;
             }
             if in_recent {
-                *agg.skill_14d.entry(sk.clone()).or_insert(0) += *cnt;
+                row.r14d += *cnt;
             }
         }
         for (sb, cnt) in &rec.subagent_calls {
-            *agg.sub_all.entry(sb.clone()).or_insert(0) += *cnt;
-            *agg.sub_sessions.entry(sb.clone()).or_insert(0) += 1;
+            let id = agg.sub_interner.intern(sb);
+            if id >= agg.sub_rows.len() {
+                agg.sub_rows.resize_with(id + 1, SubAggRow::default);
+            }
+            let row = &mut agg.sub_rows[id];
+            row.all += *cnt;
+            row.sessions += 1;
             if in_roll {
-                *agg.sub_30d.entry(sb.clone()).or_insert(0) += *cnt;
+                row.r30d += *cnt;
             }
         }
         for (mc, cnt) in &rec.mcp_calls {
-            *agg.mcp_all.entry(mc.clone()).or_insert(0) += *cnt;
+            let id = agg.mcp_interner.intern(mc);
+            if id >= agg.mcp_rows.len() {
+                agg.mcp_rows.resize_with(id + 1, McpAggRow::default);
+            }
+            let row = &mut agg.mcp_rows[id];
+            row.all += *cnt;
             if in_roll {
-                *agg.mcp_30d.entry(mc.clone()).or_insert(0) += *cnt;
+                row.r30d += *cnt;
             }
         }
     }

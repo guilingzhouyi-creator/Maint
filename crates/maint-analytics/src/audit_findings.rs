@@ -33,8 +33,18 @@ pub struct FindingsSummary {
 #[derive(Default)]
 struct DirStatsSessionState {
     depth: usize,
-    entries: FastHashMap<String, u64>,
-    scratch_key: String,
+    entries: FastHashMap<(u64, bool), u64>,
+}
+
+#[inline]
+fn path_hash_icase(p: &Path) -> u64 {
+    let bytes = p.as_os_str().as_encoded_bytes();
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b.to_ascii_lowercase());
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h ^ ((bytes.len() as u64) << 40)
 }
 
 static DIR_STATS_SESSION_CACHE: std::sync::OnceLock<std::sync::Mutex<DirStatsSessionState>> =
@@ -63,10 +73,6 @@ impl Drop for DirStatsSessionGuard {
                     if g.entries.capacity() > 1024 {
                         g.entries.shrink_to(256);
                     }
-                    g.scratch_key.clear();
-                    if g.scratch_key.capacity() > 1024 {
-                        g.scratch_key.shrink_to(256);
-                    }
                 }
             }
         }
@@ -75,16 +81,12 @@ impl Drop for DirStatsSessionGuard {
 
 fn dir_stats_session_cached(p: &Path, use_phys: bool, compute: impl FnOnce() -> u64) -> u64 {
     if let Some(lock) = DIR_STATS_SESSION_CACHE.get() {
+        let key = (path_hash_icase(p), use_phys);
         let mut cache_active = false;
-        if let Ok(mut g) = lock.lock() {
+        if let Ok(g) = lock.lock() {
             if g.depth > 0 {
                 cache_active = true;
-                g.scratch_key.clear();
-                g.scratch_key.push_str(if use_phys { "P:" } else { "L:" });
-                let raw = p.to_string_lossy();
-                g.scratch_key.push_str(&raw);
-                g.scratch_key[2..].make_ascii_lowercase();
-                if let Some(&cached) = g.entries.get(g.scratch_key.as_str()) {
+                if let Some(&cached) = g.entries.get(&key) {
                     return cached;
                 }
             }
@@ -95,12 +97,7 @@ fn dir_stats_session_cached(p: &Path, use_phys: bool, compute: impl FnOnce() -> 
         let val = compute();
         if let Ok(mut g) = lock.lock() {
             if g.depth > 0 {
-                g.scratch_key.clear();
-                g.scratch_key.push_str(if use_phys { "P:" } else { "L:" });
-                g.scratch_key.push_str(&p.to_string_lossy());
-                g.scratch_key[2..].make_ascii_lowercase();
-                let owned = g.scratch_key.clone();
-                g.entries.insert(owned, val);
+                g.entries.insert(key, val);
             }
         }
         return val;
@@ -604,11 +601,62 @@ fn scan_blind_spot_dirs(
     maint_core::select_top_k_unstable_by(list_all, 20, |a, b| b.bytes.cmp(&a.bytes))
 }
 
-fn collect_os_temp_zone(
-    policy: &Policy,
-    by_zone: &mut BTreeMap<String, Vec<AuditFinding>>,
-    items: &mut Vec<AuditFinding>,
-) {
+#[derive(Default)]
+struct ZoneBuckets {
+    builtin: [Vec<AuditFinding>; 4],
+    extra: BTreeMap<String, Vec<AuditFinding>>,
+}
+
+impl ZoneBuckets {
+    #[inline]
+    fn builtin_slot(zone_id: &str) -> Option<usize> {
+        match zone_id {
+            ZONE_OS_TEMP => Some(0),
+            ZONE_DEV_DRIVE => Some(1),
+            ZONE_AI_AGENTS => Some(2),
+            ZONE_CACHES_BLINDSPOT => Some(3),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, zone_id: &str, f: AuditFinding) {
+        if let Some(slot) = Self::builtin_slot(zone_id) {
+            self.builtin[slot].push(f);
+        } else {
+            self.extra.entry(zone_id.to_owned()).or_default().push(f);
+        }
+    }
+
+    fn extend(&mut self, zone_id: &str, items: impl IntoIterator<Item = AuditFinding>) {
+        if let Some(slot) = Self::builtin_slot(zone_id) {
+            self.builtin[slot].extend(items);
+        } else {
+            self.extra
+                .entry(zone_id.to_owned())
+                .or_default()
+                .extend(items);
+        }
+    }
+
+    fn into_btree(mut self) -> BTreeMap<String, Vec<AuditFinding>> {
+        let slots = [
+            ZONE_OS_TEMP,
+            ZONE_DEV_DRIVE,
+            ZONE_AI_AGENTS,
+            ZONE_CACHES_BLINDSPOT,
+        ];
+        for (idx, &zid) in slots.iter().enumerate() {
+            let bucket = std::mem::take(&mut self.builtin[idx]);
+            if !bucket.is_empty() {
+                self.extra.insert(zid.to_owned(), bucket);
+            }
+        }
+        self.extra
+    }
+}
+
+fn collect_os_temp_zone(policy: &Policy, by_zone: &mut ZoneBuckets, items: &mut Vec<AuditFinding>) {
     let temp_dir = std::env::temp_dir();
     let a1_days = or_pos_u32(policy.thresholds.a1_days, 7);
     let (temp_tot, old_cnt, old_b) = scan_aged_temp_snapshot(&temp_dir, i64::from(a1_days));
@@ -638,15 +686,12 @@ fn collect_os_temp_zone(
         }),
     ];
     items.extend(os_list.clone());
-    by_zone
-        .entry(ZONE_OS_TEMP.to_owned())
-        .or_default()
-        .extend(os_list);
+    by_zone.extend(ZONE_OS_TEMP, os_list);
 }
 
 fn collect_dev_drive_cargo_zone(
     dev_root_opt: Option<&Path>,
-    by_zone: &mut BTreeMap<String, Vec<AuditFinding>>,
+    by_zone: &mut ZoneBuckets,
     items: &mut Vec<AuditFinding>,
 ) {
     // Cargo buckets B2 on configured DevDrive\cargo-build\*\* and optional CARGO_TARGET_DIR
@@ -694,10 +739,7 @@ fn collect_dev_drive_cargo_zone(
                 })
                 .collect()
         });
-        by_zone
-            .entry(ZONE_DEV_DRIVE.to_owned())
-            .or_default()
-            .extend(b2_items.clone());
+        by_zone.extend(ZONE_DEV_DRIVE, b2_items.clone());
         items.extend(b2_items);
     }
     if let Ok(ctd) = std::env::var("CARGO_TARGET_DIR") {
@@ -724,10 +766,7 @@ fn collect_dev_drive_cargo_zone(
                         running_lock: locked,
                         note: "[CARGO_TARGET_DIR] 可用 cargo sweep 或 AutoGc 裁剪",
                     });
-                    by_zone
-                        .entry(ZONE_DEV_DRIVE.to_owned())
-                        .or_default()
-                        .push(f.clone());
+                    by_zone.push(ZONE_DEV_DRIVE, f.clone());
                     items.push(f);
                 }
             }
@@ -783,7 +822,7 @@ pub fn scan_audit_findings_dynamic(
     });
 
     let running = procs.collect_running_names_lower();
-    let mut by_zone: BTreeMap<String, Vec<AuditFinding>> = BTreeMap::new();
+    let mut by_zone = ZoneBuckets::default();
     let mut items: Vec<AuditFinding> = Vec::new();
 
     if want_zone(ZONE_OS_TEMP) {
@@ -837,7 +876,7 @@ pub fn scan_audit_findings_dynamic(
             .collect()
     });
     for (zid, f) in probed {
-        by_zone.entry(zid).or_default().push(f.clone());
+        by_zone.push(&zid, f.clone());
         items.push(f);
     }
 
@@ -845,20 +884,14 @@ pub fn scan_audit_findings_dynamic(
         collect_dev_drive_cargo_zone(env.dev_root.as_deref(), &mut by_zone, &mut items);
         if full_scan {
             let venv_issues = collect_dev_stale_venvs(policy);
-            by_zone
-                .entry(ZONE_DEV_DRIVE.to_owned())
-                .or_default()
-                .extend(venv_issues.clone());
+            by_zone.extend(ZONE_DEV_DRIVE, venv_issues.clone());
             items.extend(venv_issues);
         }
     }
 
     if full_scan && want_zone(ZONE_CACHES_BLINDSPOT) {
         let a6 = collect_a6_multi_version_dirs(policy);
-        by_zone
-            .entry(ZONE_CACHES_BLINDSPOT.to_owned())
-            .or_default()
-            .extend(a6.clone());
+        by_zone.extend(ZONE_CACHES_BLINDSPOT, a6.clone());
         items.extend(a6);
 
         // Probe additional Edge/Chrome User Data `Profile *` & IDE Chromium surgical sub-caches cleanly.
@@ -899,10 +932,7 @@ pub fn scan_audit_findings_dynamic(
                         running_lock: running.contains(lock_stem),
                         note: "多配置浏览器 Profile 磁盘与着色器缓存（T2 确认可清）",
                     });
-                    by_zone
-                        .entry(ZONE_CACHES_BLINDSPOT.to_owned())
-                        .or_default()
-                        .push(f.clone());
+                    by_zone.push(ZONE_CACHES_BLINDSPOT, f.clone());
                     items.push(f);
                 }
             }
@@ -945,10 +975,7 @@ pub fn scan_audit_findings_dynamic(
                             running_lock: false,
                             note: "受保护聊天记录 (A5 仅清理 event 表)",
                         });
-                        by_zone
-                            .entry(ZONE_AI_AGENTS.to_owned())
-                            .or_default()
-                            .push(f.clone());
+                        by_zone.push(ZONE_AI_AGENTS, f.clone());
                         items.push(f);
                     }
                 }
@@ -966,10 +993,7 @@ pub fn scan_audit_findings_dynamic(
             &env.app_data.to_string_lossy(),
             &skip_refs,
         );
-        by_zone
-            .entry(ZONE_CACHES_BLINDSPOT.to_owned())
-            .or_default()
-            .extend(blind.clone());
+        by_zone.extend(ZONE_CACHES_BLINDSPOT, blind.clone());
         items.extend(blind);
 
         let mut dangling_hits = Vec::new();
@@ -1002,34 +1026,22 @@ pub fn scan_audit_findings_dynamic(
                 running_lock: false,
                 note: &note,
             });
-            by_zone
-                .entry(ZONE_CACHES_BLINDSPOT.to_owned())
-                .or_default()
-                .push(f.clone());
+            by_zone.push(ZONE_CACHES_BLINDSPOT, f.clone());
             items.push(f);
         }
     }
 
     if full_scan && want_zone(ZONE_OS_TEMP) && maint_win32::is_current_process_admin() {
         if let Some(f) = probe_winsxs_dism_reclaimable(&env.sys_root) {
-            by_zone
-                .entry(ZONE_OS_TEMP.to_owned())
-                .or_default()
-                .push(f.clone());
+            by_zone.push(ZONE_OS_TEMP, f.clone());
             items.push(f);
         }
         if let Some(f) = probe_driver_store_stale(&env.sys_root) {
-            by_zone
-                .entry(ZONE_OS_TEMP.to_owned())
-                .or_default()
-                .push(f.clone());
+            by_zone.push(ZONE_OS_TEMP, f.clone());
             items.push(f);
         }
         if let Some(f) = probe_installer_orphans(&env.sys_root) {
-            by_zone
-                .entry(ZONE_OS_TEMP.to_owned())
-                .or_default()
-                .push(f.clone());
+            by_zone.push(ZONE_OS_TEMP, f.clone());
             items.push(f);
         }
     }
@@ -1057,15 +1069,18 @@ pub fn scan_audit_findings_dynamic(
             note: &note,
         });
         let zkey = if cm.zone_id.is_empty() {
-            ZONE_CACHES_BLINDSPOT.to_owned()
+            ZONE_CACHES_BLINDSPOT
         } else {
-            cm.zone_id
+            cm.zone_id.as_str()
         };
-        by_zone.entry(zkey).or_default().push(f.clone());
+        by_zone.push(zkey, f.clone());
         items.push(f);
     }
 
-    (summarize_audit_findings(policy, items), by_zone)
+    (
+        summarize_audit_findings(policy, items),
+        by_zone.into_btree(),
+    )
 }
 
 fn parse_dism_component_store_recommendation(stdout: &str) -> (bool, Option<String>) {
@@ -1209,12 +1224,25 @@ fn probe_installer_orphans(sys_root: &Path) -> Option<AuditFinding> {
     }))
 }
 
+fn is_dotted_numeric_version(name: &str) -> bool {
+    let mut dot_count = 0usize;
+    let mut seg_has_digit = false;
+    for b in name.bytes() {
+        if b.is_ascii_digit() {
+            seg_has_digit = true;
+        } else if b == b'.' && seg_has_digit {
+            dot_count += 1;
+            seg_has_digit = false;
+        } else {
+            return false;
+        }
+    }
+    dot_count >= 1 && seg_has_digit
+}
+
 #[must_use]
 fn collect_a6_multi_version_dirs(policy: &Policy) -> Vec<AuditFinding> {
     let rx_pool = maint_core::global_regex_pool();
-    let Ok(ver_rx) = rx_pool.get_or_compile(r"^\d+(?:\.\d+)+$") else {
-        return Vec::new();
-    };
     let excl_rx = (!policy.a6_exclude_dir_regex.trim().is_empty())
         .then(|| rx_pool.get_or_compile(&policy.a6_exclude_dir_regex).ok())
         .flatten();
@@ -1244,7 +1272,7 @@ fn collect_a6_multi_version_dirs(policy: &Policy) -> Vec<AuditFinding> {
         }
         let mut vers: Vec<(u64, PathBuf)> = Vec::new();
         for ch in list_top_level_entries_win32(app_dir) {
-            if ch.is_dir && ver_rx.is_match(&ch.name) {
+            if ch.is_dir && is_dotted_numeric_version(&ch.name) {
                 vers.push((ch.write_ft, app_dir.join(&ch.name)));
             }
         }
@@ -1290,7 +1318,7 @@ fn collect_a6_multi_version_dirs(policy: &Policy) -> Vec<AuditFinding> {
                 continue;
             }
             for ent in list_top_level_entries_win32(&cur) {
-                if ent.is_dir && !ver_rx.is_match(&ent.name) {
+                if ent.is_dir && !is_dotted_numeric_version(&ent.name) {
                     let next = cur.join(&ent.name);
                     let next_low = next.to_string_lossy().to_ascii_lowercase();
                     if !next_low.contains("windowsapps") && !next_low.contains("winsxs") {

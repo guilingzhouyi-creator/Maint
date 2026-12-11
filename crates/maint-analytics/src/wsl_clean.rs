@@ -184,21 +184,23 @@ pub fn parse_wsl_clean_stdout(distro: &str, stdout: &str) -> WslCleanReport {
         let Some(rest) = line.trim().strip_prefix("ACT|") else {
             continue;
         };
-        let parts: Vec<&str> = rest.splitn(5, '|').collect();
-        if parts.len() < 5 {
+        let mut it = rest.splitn(5, '|');
+        let (Some(id), Some(target), Some(bytes_s), Some(status), Some(note)) =
+            (it.next(), it.next(), it.next(), it.next(), it.next())
+        else {
             continue;
-        }
-        let freed_bytes = parts[2].parse::<u64>().unwrap_or(0);
+        };
+        let freed_bytes = bytes_s.parse::<u64>().unwrap_or(0);
         let freed_mb = round_n(freed_bytes as f64 / 1_048_576.0, 2);
-        if parts[3] == "CLEANED" {
+        if status == "CLEANED" {
             rep.total_freed_mb = round_n(rep.total_freed_mb + freed_mb, 2);
         }
         rep.actions.push(WslCleanAction {
-            id: parts[0].to_owned(),
-            target: parts[1].to_owned(),
+            id: id.to_owned(),
+            target: target.to_owned(),
             freed_mb,
-            status: parts[3].to_owned(),
-            note: parts[4].to_owned(),
+            status: status.to_owned(),
+            note: note.to_owned(),
         });
     }
     rep

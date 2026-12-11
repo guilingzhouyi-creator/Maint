@@ -5,15 +5,14 @@ mod net;
 mod zones;
 
 pub(crate) use extensions::handle_maint_extensions;
-pub(crate) use net::handle_maint_net_config;
+pub(crate) use net::handle_net_control_action;
 pub(crate) use zones::{
-    execute_autogc_paths_args, execute_probe_candidate_args, handle_maint_zones,
+    execute_autogc_paths_args, execute_probe_candidate_args, handle_maint_storage_policy,
 };
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct ConfigArgs {
-    action: Option<String>,
     target: Option<String>,
     domain: Option<String>,
     pointer: Option<String>,
@@ -101,13 +100,13 @@ pub(crate) fn commit_overlay_with_reload(
     Ok((mutated, hot_reload))
 }
 
-pub(super) fn handle_maint_config(
+pub(super) fn handle_config_control_action(
+    action: &str,
     args: &Value,
     main_dir: &Path,
     default_dry_run: bool,
 ) -> std::result::Result<Value, DispatchErr> {
     let parsed: ConfigArgs = parse_typed_args(args)?;
-    let action = parsed.action.as_deref().unwrap_or("inventory");
     let target_opt = parsed
         .target
         .as_deref()
@@ -225,7 +224,7 @@ pub(super) fn handle_maint_config(
         }
         other => Err(DispatchErr::Protocol(
             -32602,
-            format!("unknown maint_config action `{other}`"),
+            format!("unknown config control-plane action `{other}`"),
         )),
     }
 }

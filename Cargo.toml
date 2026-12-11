@@ -74,7 +74,6 @@ anyhow = "1.0"
 aho-corasick = "1.1"
 blake3 = "1.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
-clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 crossbeam-deque = "0.8"
 fastcdc = "5.0"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
@@ -84,7 +83,7 @@ memchr = "2.8"
 mimalloc = { version = "0.1", default-features = false }
 parking_lot = "0.12"
 rayon = "1.12"
-regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+regex = { version = "1.13", default-features = false, features = ["std", "perf", "unicode-perl"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -94,7 +93,7 @@ thiserror = "2.0"
 windows = "0.62"
 windows-sys = "0.61"
 winreg = "0.56"
-zstd = { version = "0.14", default-features = false, features = ["arrays"] }
+ruzstd = { version = "0.9", default-features = false, features = ["std"] }
 
 [profile.dev.package.libsqlite3-sys]
 opt-level = 2
@@ -106,7 +105,7 @@ opt-level = 2
 opt-level = 2
 [profile.dev.package.blake3]
 opt-level = 2
-[profile.dev.package.zstd]
+[profile.dev.package.ruzstd]
 opt-level = 2
 [profile.dev.package.aho-corasick]
 opt-level = 2

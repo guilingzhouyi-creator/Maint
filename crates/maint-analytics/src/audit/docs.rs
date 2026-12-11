@@ -1,6 +1,5 @@
-use maint_core::config::DocsContractCfg;
+use maint_core::config::{DocsContractCfg, NetworkConfig};
 use maint_core::error::Result;
-use maint_core::pool::cached_ports_config;
 use maint_core::FastHashSet;
 use maint_win32::filesystem_ntfs::{
     walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts, KernelEntryRef,
@@ -118,10 +117,10 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
                 .map(|s| s.network.ports.retired.iter().map(|r| r.port).collect())
         })
         .unwrap_or_else(|| {
-            let ports_path = setup_dir.join(maint_core::config::catalog::FILE_PORTS_JSON);
-            if ports_path.is_file() {
-                cached_ports_config(&ports_path)
-                    .map(|p| p.retired.iter().map(|r| r.port).collect())
+            let net_path = setup_dir.join(maint_core::config::catalog::REL_NETWORK_JSON);
+            if net_path.is_file() {
+                NetworkConfig::load(&net_path)
+                    .map(|nc| nc.ports.retired.iter().map(|r| r.port).collect())
                     .unwrap_or_default()
             } else {
                 Vec::new()

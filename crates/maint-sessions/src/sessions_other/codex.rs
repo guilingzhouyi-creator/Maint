@@ -1,10 +1,11 @@
 use super::helpers::{
-    extract_content_text, extract_uuid_from_filename, for_each_session_line, sql_val_to_f64,
+    extract_uuid_from_filename, for_each_session_line, sql_val_to_f64, ExtractedText,
 };
 use crate::sessions_antigravity::{
     dir_stats_full, magpie_gob_matches_any, mb_f, stat_file_ntfs, AgentCandidates, AgentStats,
     SessionIndexRow,
 };
+use crate::sessions_catalog::{CodexTokenCacheEntry, DbCacheEntry, DistillCacheEntry};
 use crate::sessions_core::{
     compact_dialogue_turns, extract_engineering_artifacts, infer_workspace_from_texts_with,
     redact_secret_text, sha1_hex, strip_boilerplate, summarize_tool_call, write_distilled_gz,
@@ -15,8 +16,9 @@ use crate::usage_ledger::{now_unix_secs, LedgerSessionTokens};
 use chrono::{DateTime, Utc};
 use maint_core::math::round_n;
 use maint_core::FastHashMap;
-use maint_core::{val_f64, val_str};
-use serde_json::{json, Value};
+use serde::Deserialize;
+use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -32,6 +34,101 @@ struct CodexStateMeta {
     is_sub: bool,
     parent_id: String,
     subagent_meta: Option<SubagentDescriptorMeta>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CodexThreadSpawn<'a> {
+    #[serde(borrow)]
+    parent_thread_id: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    agent_role: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CodexSubagentObj<'a> {
+    #[serde(borrow)]
+    thread_spawn: Option<CodexThreadSpawn<'a>>,
+    #[serde(borrow)]
+    other: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CodexSubagentField<'a> {
+    Obj(#[serde(borrow)] CodexSubagentObj<'a>),
+    Str(#[serde(borrow)] Cow<'a, str>),
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CodexSourceField<'a> {
+    #[serde(borrow)]
+    subagent: Option<CodexSubagentField<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CodexChangeItem<'a> {
+    #[serde(borrow)]
+    path: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CodexThreadItemJson<'a> {
+    content: Option<ExtractedText>,
+    #[serde(borrow)]
+    text: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    command: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    changes: Option<Vec<CodexChangeItem<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CodexTokenUsage {
+    input_tokens: i64,
+    cached_input_tokens: i64,
+    output_tokens: i64,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CodexInfo {
+    total_token_usage: Option<CodexTokenUsage>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CodexPayload<'a> {
+    #[serde(borrow, rename = "type")]
+    ptype: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    cwd: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    role: Option<Cow<'a, str>>,
+    content: Option<ExtractedText>,
+    #[serde(borrow)]
+    arguments: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    input: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+    info: Option<CodexInfo>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CodexLine<'a> {
+    #[serde(borrow, rename = "type")]
+    rtype: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    timestamp: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    payload: Option<CodexPayload<'a>>,
 }
 
 fn parse_codex_subagent_source(
@@ -51,34 +148,39 @@ fn parse_codex_subagent_source(
     }
     if let Some(src) = source_raw.map(str::trim).filter(|s| !s.is_empty()) {
         if src.starts_with('{') {
-            if let Ok(v) = serde_json::from_str::<Value>(src) {
-                if let Some(sa) = v.get("subagent") {
+            if let Ok(v) = serde_json::from_str::<CodexSourceField<'_>>(src) {
+                if let Some(sa) = v.subagent {
                     is_sub = true;
                     type_name = "subagent".to_owned();
-                    if let Some(ts_obj) = sa.get("thread_spawn") {
-                        if parent.is_empty() {
-                            parent = ts_obj
-                                .get("parent_thread_id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .trim()
-                                .to_ascii_lowercase();
+                    match sa {
+                        CodexSubagentField::Obj(obj) => {
+                            if let Some(ts_obj) = obj.thread_spawn {
+                                if parent.is_empty() {
+                                    parent = ts_obj
+                                        .parent_thread_id
+                                        .as_deref()
+                                        .unwrap_or("")
+                                        .trim()
+                                        .to_ascii_lowercase();
+                                }
+                                if role_label.is_empty() {
+                                    role_label = ts_obj
+                                        .agent_role
+                                        .as_deref()
+                                        .unwrap_or("thread_spawn")
+                                        .trim()
+                                        .to_owned();
+                                }
+                            } else if let Some(oth) = obj.other {
+                                if role_label.is_empty() {
+                                    role_label = oth.trim().to_owned();
+                                }
+                            }
                         }
-                        if role_label.is_empty() {
-                            role_label = ts_obj
-                                .get("agent_role")
-                                .and_then(Value::as_str)
-                                .unwrap_or("thread_spawn")
-                                .trim()
-                                .to_owned();
-                        }
-                    } else if let Some(oth) = sa.get("other").and_then(Value::as_str) {
-                        if role_label.is_empty() {
-                            role_label = oth.trim().to_owned();
-                        }
-                    } else if let Some(s) = sa.as_str() {
-                        if role_label.is_empty() {
-                            role_label = s.trim().to_owned();
+                        CodexSubagentField::Str(s) => {
+                            if role_label.is_empty() {
+                                role_label = s.trim().to_owned();
+                            }
                         }
                     }
                 }
@@ -121,7 +223,7 @@ pub struct CodexCollectCtx<'a> {
     pub gob_stems: &'a HashSet<String>,
     pub mp_distill_ids: &'a HashSet<String>,
     pub distilled_root: &'a Path,
-    pub db_cache: &'a mut HashMap<String, Value>,
+    pub db_cache: &'a mut FastHashMap<String, DbCacheEntry>,
     pub ledger_sess_map: &'a FastHashMap<String, LedgerSessionTokens>,
     pub workspace_norm: &'a WorkspaceNormCfg,
 }
@@ -286,7 +388,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
         eff_ts: f64,
         distill_gz: PathBuf,
         ck: String,
-        cd: Option<Value>,
+        cd: Option<DistillCacheEntry>,
         need_extract: bool,
     }
 
@@ -330,15 +432,18 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
             .join(&month_tag)
             .join(format!("{sid}.json.gz"));
         let ck = format!("dist2:{}:{sid}", ctx.agent_name);
-        let cd = ctx.db_cache.get(&ck).cloned();
+        let cd = ctx
+            .db_cache
+            .get(&ck)
+            .and_then(DbCacheEntry::as_distill)
+            .cloned();
         let eff_r = round_n(eff_ts, 1);
         let need_extract = ctx.mode == "distill"
             && !is_hot
             && (!distill_gz.is_file()
-                || cd.as_ref().is_none_or(|c| {
-                    c.get("ver").and_then(Value::as_u64) != Some(u64::from(DISTILL_SCHEMA_VERSION))
-                        || val_f64(c, "effTs") != Some(eff_r)
-                }));
+                || cd
+                    .as_ref()
+                    .is_none_or(|c| c.ver != DISTILL_SCHEMA_VERSION || c.eff_ts != eff_r));
         let need_fallback = !need_extract && cd.is_none() && sm.cwd.is_empty() && th_steps > 0;
         if (need_extract || need_fallback) && th_meta.contains_key(&sid) {
             need_th_ids.push(sid.clone());
@@ -388,18 +493,18 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                         for (t_s, itype, ijson, cts_ms, ord) in iter.flatten() {
                             let ent = th_items.entry(t_s).or_default();
                             ent.steps += 1;
-                            let obj: Value = ijson
+                            let obj: CodexThreadItemJson<'_> = ijson
                                 .as_deref()
                                 .and_then(|s| serde_json::from_str(s).ok())
-                                .unwrap_or(Value::Null);
+                                .unwrap_or_default();
                             let ts_iso = DateTime::<Utc>::from_timestamp_millis(cts_ms)
                                 .map(|d| d.to_rfc3339())
                                 .unwrap_or_default();
                             match itype.as_str() {
                                 "userMessage" => {
-                                    let txt = strip_boilerplate(&extract_content_text(
-                                        obj.get("content"),
-                                    ));
+                                    let txt = strip_boilerplate(
+                                        obj.content.as_ref().map_or("", |c| c.0.as_str()),
+                                    );
                                     if !txt.is_empty() {
                                         ent.u.push(redact_secret_text(&txt, 450, true));
                                         ent.ordered_turns.push((
@@ -415,10 +520,12 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                                     }
                                 }
                                 "agentMessage" => {
-                                    let raw_a = val_str(&obj, "text").unwrap_or_else(|| {
-                                        extract_content_text(obj.get("content"))
-                                    });
-                                    let txt = strip_boilerplate(&raw_a);
+                                    let raw_a = obj
+                                        .text
+                                        .as_deref()
+                                        .or_else(|| obj.content.as_ref().map(|c| c.0.as_str()))
+                                        .unwrap_or("");
+                                    let txt = strip_boilerplate(raw_a);
                                     if !txt.is_empty() {
                                         ent.a.push(txt.clone());
                                         ent.ordered_turns.push((
@@ -434,38 +541,34 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                                     }
                                 }
                                 "commandExecution" => {
-                                    if let Some(cmd) = val_str(&obj, "command") {
-                                        if !cmd.is_empty() {
-                                            if ent.c.len() < 15 {
-                                                ent.c.push(cmd.clone());
-                                            }
-                                            let tsum = summarize_tool_call(
-                                                "commandExecution",
-                                                Some(&Value::String(cmd)),
-                                                "",
-                                                "",
-                                            );
-                                            ent.ordered_turns.push((
-                                                cts_ms,
-                                                ord,
-                                                RawTurn {
-                                                    role: "agent".to_owned(),
-                                                    ts: ts_iso,
-                                                    tools: vec![tsum],
-                                                    ..Default::default()
-                                                },
-                                            ));
+                                    if let Some(cmd) = obj.command.filter(|c| !c.is_empty()) {
+                                        let cmd_s = cmd.into_owned();
+                                        if ent.c.len() < 15 {
+                                            ent.c.push(cmd_s.clone());
                                         }
+                                        let tsum = summarize_tool_call(
+                                            "commandExecution",
+                                            Some(&Value::String(cmd_s)),
+                                            "",
+                                            "",
+                                        );
+                                        ent.ordered_turns.push((
+                                            cts_ms,
+                                            ord,
+                                            RawTurn {
+                                                role: "agent".to_owned(),
+                                                ts: ts_iso,
+                                                tools: vec![tsum],
+                                                ..Default::default()
+                                            },
+                                        ));
                                     }
                                 }
                                 "fileChange" => {
-                                    if let Some(chs) = obj.get("changes").and_then(Value::as_array)
-                                    {
+                                    if let Some(chs) = obj.changes {
                                         for ch in chs {
-                                            if let Some(cp) = val_str(ch, "path") {
-                                                if !cp.is_empty() {
-                                                    ent.paths.push(cp);
-                                                }
+                                            if let Some(cp) = ch.path.filter(|p| !p.is_empty()) {
+                                                ent.paths.push(cp.into_owned());
                                             }
                                         }
                                     }
@@ -492,17 +595,13 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
 
         let tok_ck = format!("ctok:{}:{}", ctx.agent_name, it.sid);
         let mt_round = round_n(it.mt, 2);
-        let tok_cache_hit = match ctx.db_cache.get(&tok_ck) {
-            Some(c)
-                if c.get("size").and_then(Value::as_u64) == Some(it.l)
-                    && val_f64(c, "mtimeSec") == Some(mt_round) =>
-            {
-                Some((
-                    c.get("in").and_then(Value::as_i64).unwrap_or(0),
-                    c.get("out").and_then(Value::as_i64).unwrap_or(0),
-                    c.get("cache").and_then(Value::as_i64).unwrap_or(0),
-                    c.get("reqs").and_then(Value::as_i64).unwrap_or(0),
-                ))
+        let tok_cache_hit = match ctx
+            .db_cache
+            .get(&tok_ck)
+            .and_then(DbCacheEntry::as_codex_tokens)
+        {
+            Some(c) if c.size == it.l && c.mtime_sec == mt_round => {
+                Some((c.in_tok, c.out, c.cache, c.reqs))
             }
             _ => None,
         };
@@ -532,23 +631,24 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                         return;
                     }
                     steps_eff += 1;
-                    let Ok(rec) = serde_json::from_str::<Value>(t) else {
+                    let Ok(rec) = serde_json::from_str::<CodexLine<'_>>(t) else {
                         return;
                     };
-                    let rt = val_str(&rec, "type").unwrap_or_default();
-                    let pl = rec.get("payload").unwrap_or(&Value::Null);
-                    let ts_r = val_str(&rec, "timestamp").unwrap_or_default();
+                    let rt = rec.rtype.as_deref().unwrap_or("");
+                    let Some(pl) = rec.payload else {
+                        return;
+                    };
+                    let ts_r = rec.timestamp.as_deref().unwrap_or("");
                     if rt == "session_meta" {
-                        if let Some(c) = val_str(pl, "cwd") {
-                            if !c.is_empty() {
-                                exp_cwds.push(c);
-                            }
+                        if let Some(c) = pl.cwd.filter(|s| !s.is_empty()) {
+                            exp_cwds.push(c.into_owned());
                         }
                     } else if rt == "response_item" {
-                        let pt = val_str(pl, "type").unwrap_or_default();
+                        let pt = pl.ptype.as_deref().unwrap_or("");
                         if pt == "message" {
-                            let role = val_str(pl, "role").unwrap_or_default();
-                            let txt = strip_boilerplate(&extract_content_text(pl.get("content")));
+                            let role = pl.role.as_deref().unwrap_or("");
+                            let txt =
+                                strip_boilerplate(pl.content.as_ref().map_or("", |c| c.0.as_str()));
                             if txt.is_empty() {
                                 return;
                             }
@@ -556,7 +656,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                                 u_msgs.push(redact_secret_text(&txt, 450, true));
                                 raw_turns.push(RawTurn {
                                     role: "user".to_owned(),
-                                    ts: ts_r,
+                                    ts: ts_r.to_owned(),
                                     text: txt,
                                     ..Default::default()
                                 });
@@ -564,22 +664,24 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                                 a_msgs.push(txt.clone());
                                 raw_turns.push(RawTurn {
                                     role: "agent".to_owned(),
-                                    ts: ts_r,
+                                    ts: ts_r.to_owned(),
                                     text: txt,
                                     ..Default::default()
                                 });
                             }
-                        } else if matches!(pt.as_str(), "function_call" | "custom_tool_call") {
+                        } else if matches!(pt, "function_call" | "custom_tool_call") {
                             // INTEROP_EXTERNAL: Codex rollout JSON uses `arguments` or `input`.
-                            let raw_arg = val_str(pl, "arguments")
-                                .or_else(|| val_str(pl, "input"))
-                                .unwrap_or_default();
+                            let raw_arg = pl
+                                .arguments
+                                .as_deref()
+                                .or(pl.input.as_deref())
+                                .unwrap_or("");
                             let ts_cmd: String = raw_arg.chars().take(200).collect();
                             if cmds.len() < 20 && !ts_cmd.is_empty() {
                                 cmds.push(ts_cmd.clone());
                             }
                             let tsum = summarize_tool_call(
-                                &val_str(pl, "name").unwrap_or_else(|| pt.clone()),
+                                pl.name.as_deref().unwrap_or(pt),
                                 Some(&Value::String(ts_cmd)),
                                 "",
                                 "",
@@ -591,7 +693,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                             } else {
                                 raw_turns.push(RawTurn {
                                     role: "agent".to_owned(),
-                                    ts: ts_r,
+                                    ts: ts_r.to_owned(),
                                     tools: vec![tsum],
                                     ..Default::default()
                                 });
@@ -615,47 +717,43 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                 if !want_turns && !t.contains("\"token_count\"") && !t.contains("\"assistant\"") {
                     return;
                 }
-                let Ok(rec) = serde_json::from_str::<Value>(t) else {
+                let Ok(rec) = serde_json::from_str::<CodexLine<'_>>(t) else {
                     return;
                 };
-                let rt = val_str(&rec, "type").unwrap_or_default();
-                let Some(pl) = rec.get("payload") else {
+                let rt = rec.rtype.as_deref().unwrap_or("");
+                let Some(pl) = rec.payload else {
                     return;
                 };
-                if rt == "event_msg" && val_str(pl, "type").as_deref() == Some("token_count") {
-                    if let Some(u) = pl.get("info").and_then(|i| i.get("total_token_usage")) {
-                        let raw_i = u.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
-                        let c_i = u
-                            .get("cached_input_tokens")
-                            .and_then(Value::as_i64)
-                            .unwrap_or(0);
-                        let o_t = u.get("output_tokens").and_then(Value::as_i64).unwrap_or(0);
+                if rt == "event_msg" && pl.ptype.as_deref() == Some("token_count") {
+                    if let Some(u) = pl.info.and_then(|i| i.total_token_usage) {
+                        let raw_i = u.input_tokens;
+                        let c_i = u.cached_input_tokens;
+                        let o_t = u.output_tokens;
                         t_in = t_in.max((raw_i - c_i).max(0));
                         t_cache = t_cache.max(c_i);
                         t_out = t_out.max(o_t);
                     }
                 } else if rt == "session_meta" && want_turns {
-                    if let Some(c) = val_str(pl, "cwd") {
-                        if !c.is_empty() {
-                            exp_cwds.push(c);
-                        }
+                    if let Some(c) = pl.cwd.filter(|s| !s.is_empty()) {
+                        exp_cwds.push(c.into_owned());
                     }
                 } else if rt == "response_item" {
-                    let pt = val_str(pl, "type").unwrap_or_default();
-                    let ts_r = val_str(&rec, "timestamp").unwrap_or_default();
+                    let pt = pl.ptype.as_deref().unwrap_or("");
+                    let ts_r = rec.timestamp.as_deref().unwrap_or("");
                     if pt == "message" {
-                        let role = val_str(pl, "role").unwrap_or_default();
+                        let role = pl.role.as_deref().unwrap_or("");
                         if role == "assistant" {
                             reqs += 1;
                         }
                         if want_turns {
-                            let txt = strip_boilerplate(&extract_content_text(pl.get("content")));
+                            let txt =
+                                strip_boilerplate(pl.content.as_ref().map_or("", |c| c.0.as_str()));
                             if !txt.is_empty() {
                                 if role == "user" {
                                     u_msgs.push(redact_secret_text(&txt, 450, true));
                                     raw_turns.push(RawTurn {
                                         role: "user".to_owned(),
-                                        ts: ts_r,
+                                        ts: ts_r.to_owned(),
                                         text: txt,
                                         ..Default::default()
                                     });
@@ -663,26 +761,26 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                                     a_msgs.push(txt.clone());
                                     raw_turns.push(RawTurn {
                                         role: "agent".to_owned(),
-                                        ts: ts_r,
+                                        ts: ts_r.to_owned(),
                                         text: txt,
                                         ..Default::default()
                                     });
                                 }
                             }
                         }
-                    } else if want_turns
-                        && matches!(pt.as_str(), "function_call" | "custom_tool_call")
-                    {
+                    } else if want_turns && matches!(pt, "function_call" | "custom_tool_call") {
                         // INTEROP_EXTERNAL: Codex rollout JSON uses `arguments` or `input`.
-                        let raw_arg = val_str(pl, "arguments")
-                            .or_else(|| val_str(pl, "input"))
-                            .unwrap_or_default();
+                        let raw_arg = pl
+                            .arguments
+                            .as_deref()
+                            .or(pl.input.as_deref())
+                            .unwrap_or("");
                         let ts_cmd: String = raw_arg.chars().take(200).collect();
                         if cmds.len() < 20 && !ts_cmd.is_empty() {
                             cmds.push(ts_cmd.clone());
                         }
                         let tsum = summarize_tool_call(
-                            &val_str(pl, "name").unwrap_or_else(|| pt.clone()),
+                            pl.name.as_deref().unwrap_or(pt),
                             Some(&Value::String(ts_cmd)),
                             "",
                             "",
@@ -694,7 +792,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                         } else {
                             raw_turns.push(RawTurn {
                                 role: "agent".to_owned(),
-                                ts: ts_r,
+                                ts: ts_r.to_owned(),
                                 tools: vec![tsum],
                                 ..Default::default()
                             });
@@ -704,9 +802,13 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
             });
             ctx.db_cache.insert(
                 tok_ck,
-                json!({
-                    "size": it.l, "mtimeSec": mt_round,
-                    "in": t_in, "out": t_out, "cache": t_cache, "reqs": reqs
+                DbCacheEntry::CodexTokens(CodexTokenCacheEntry {
+                    size: it.l,
+                    mtime_sec: mt_round,
+                    in_tok: t_in,
+                    out: t_out,
+                    cache: t_cache,
+                    reqs,
                 }),
             );
             (t_in, t_out, t_cache, reqs)
@@ -737,13 +839,11 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
         let mut eff_sub_meta = it.sm.subagent_meta.clone();
         if !eff_is_sub {
             if let Some(cd_v) = it.cd.as_ref() {
-                if cd_v.get("isSub").and_then(Value::as_bool) == Some(true) {
+                if cd_v.is_sub == Some(true) {
                     eff_is_sub = true;
-                    eff_parent_id = val_str(cd_v, "parentId").unwrap_or_default();
+                    eff_parent_id = cd_v.parent_id.clone().unwrap_or_default();
                     if eff_sub_meta.is_none() {
-                        eff_sub_meta = cd_v
-                            .get("subagentMeta")
-                            .and_then(|v| serde_json::from_value(v.clone()).ok());
+                        eff_sub_meta = cd_v.subagent_meta.clone();
                     }
                 }
             }
@@ -817,22 +917,28 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                 new_digests.push(digest);
                 ctx.db_cache.insert(
                     it.ck.clone(),
-                    json!({
-                        "ver": DISTILL_SCHEMA_VERSION,
-                        "effTs": round_n(it.eff_ts, 1),
-                        "signalScore": art.signal_score,
-                        "kindHint": art.kind_hint,
-                        "workspace": ws_inferred,
-                        "isSub": eff_is_sub,
-                        "parentId": eff_parent_id,
-                        "subagentMeta": eff_sub_meta,
+                    DbCacheEntry::Distill(DistillCacheEntry {
+                        ver: DISTILL_SCHEMA_VERSION,
+                        eff_ts: round_n(it.eff_ts, 1),
+                        signal_score: art.signal_score,
+                        kind_hint: art.kind_hint,
+                        workspace: ws_inferred.clone(),
+                        is_sub: Some(eff_is_sub),
+                        parent_id: Some(eff_parent_id.clone()),
+                        subagent_meta: eff_sub_meta.clone(),
+                        steps: None,
+                        title: None,
                     }),
                 );
                 newly_distilled += 1;
             }
             ws_can = ws_inferred;
         } else if let Some(ref c) = it.cd {
-            ws_can = val_str(c, "workspace").unwrap_or_else(|| "(no-workspace)".to_owned());
+            ws_can = if c.workspace.is_empty() {
+                "(no-workspace)".to_owned()
+            } else {
+                c.workspace.clone()
+            };
         } else {
             let exp = if it.sm.cwd.is_empty() {
                 Vec::new()
@@ -850,7 +956,7 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
             sub_arch_paths.push(it.sf.display().to_string());
             sub_arch_bytes += it.p_sz;
         }
-        let cd_now = ctx.db_cache.get(&it.ck);
+        let cd_now = ctx.db_cache.get(&it.ck).and_then(DbCacheEntry::as_distill);
         let title_row = if !it.sm.title.is_empty() {
             it.sm.title.as_str()
         } else {
@@ -882,12 +988,10 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
             in_tokens: eff_in,
             out_tokens: eff_out,
             cache_tokens: eff_cache,
-            signal_score: cd_now
-                .and_then(|c| c.get("signalScore").and_then(Value::as_u64))
-                .unwrap_or(0) as u32,
+            signal_score: cd_now.map_or(0, |c| c.signal_score),
             kind_hint: cd_now
-                .and_then(|c| val_str(c, "kindHint"))
-                .unwrap_or_else(|| "note".to_owned()),
+                .filter(|c| !c.kind_hint.is_empty())
+                .map_or_else(|| "note".to_owned(), |c| c.kind_hint.clone()),
             magpie_gob: it.has_gob,
             magpie_distilled: has_mp_dist,
             distilled_path: if has_dist {

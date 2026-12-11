@@ -19,7 +19,7 @@ use maint_win32::wmi_storage::{
     query_physical_disks_health, PhysicalDiskHealth, VideoAdapterStatus,
 };
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::time::{Duration, Instant};
 
 /// Raw + sampled hardware and PDH counter snapshot collected concurrently.
@@ -101,6 +101,26 @@ pub(super) struct HeavyWorkerDetailRow {
     pub cmd_summary: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GhostCommitRow {
+    pub pid: u32,
+    pub ppid: u32,
+    pub parent_name: Option<String>,
+    pub root_host: Option<String>,
+    pub name: String,
+    pub priv_mb: f64,
+    pub ratio: f64,
+    pub cmd_summary: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HandleLeakRow {
+    pub pid: u32,
+    pub name: String,
+    pub handles: u32,
+}
+
 /// Boot-window attribution, memory anomalies, and process-family rollup across live processes.
 pub(super) struct ProcessTelemetrySummary {
     pub core_boot_gb: f64,
@@ -110,8 +130,8 @@ pub(super) struct ProcessTelemetrySummary {
     pub proc_priv_sum: f64,
     pub proc_ws_sum: f64,
     pub comp_mb: f64,
-    pub ghost_commits: Vec<Value>,
-    pub handle_leaks: Vec<Value>,
+    pub ghost_commits: Vec<GhostCommitRow>,
+    pub handle_leaks: Vec<HandleLeakRow>,
     pub rt_families: Vec<RuntimeFamilyRow>,
     pub heavy_worker_families: Vec<HeavyWorkerFamilyRow>,
     pub heavy_worker_details: Vec<HeavyWorkerDetailRow>,
@@ -382,8 +402,8 @@ pub(super) fn summarize_process_telemetry(
     let mut proc_priv_sum = 0.0_f64;
     let mut proc_ws_sum = 0.0_f64;
     let mut comp_mb = 0.0_f64;
-    let mut ghost_commits: Vec<Value> = Vec::new();
-    let mut handle_leaks: Vec<Value> = Vec::new();
+    let mut ghost_commits: Vec<GhostCommitRow> = Vec::new();
+    let mut handle_leaks: Vec<HandleLeakRow> = Vec::new();
     let mut fam_priv: FastHashMap<String, (usize, f64, f64, f64, u32)> = FastHashMap::default();
     let pid_index = soa.build_pid_index();
     let summarize_proc_attr = |idx: usize| -> (Option<String>, Option<String>, Option<String>) {
@@ -493,16 +513,16 @@ pub(super) fn summarize_process_telemetry(
             && ratio >= policy.thresholds.resolved_m6_ghost_commit_ratio()
         {
             let (parent_name, root_host, cmd_sum) = summarize_proc_attr(i);
-            ghost_commits.push(json!({
-                "pid": pid,
-                "ppid": ppid,
-                "parentName": parent_name,
-                "rootHost": root_host,
-                "name": name,
-                "privMb": round_n(private_mb, 1),
-                "ratio": round_n(ratio, 2),
-                "cmdSummary": cmd_sum,
-            }));
+            ghost_commits.push(GhostCommitRow {
+                pid,
+                ppid,
+                parent_name,
+                root_host,
+                name: name.to_owned(),
+                priv_mb: round_n(private_mb, 1),
+                ratio: round_n(ratio, 2),
+                cmd_summary: cmd_sum,
+            });
         }
         if private_mb >= 200.0
             && (name_lower.contains("msedgewebview2")
@@ -521,7 +541,11 @@ pub(super) fn summarize_process_telemetry(
             policy.thresholds.resolved_m6_handle_warn_user()
         };
         if handle_count >= h_lim {
-            handle_leaks.push(json!({ "pid": pid, "name": name, "handles": handle_count }));
+            handle_leaks.push(HandleLeakRow {
+                pid,
+                name: name.to_owned(),
+                handles: handle_count,
+            });
         }
         if name_lower.contains("vmmem") {
             vmmem_running = true;
@@ -709,9 +733,9 @@ struct M6AuditTelemetry<'a> {
     #[serde(rename = "heavyWorkerDetails")]
     heavy_worker_details: &'a [HeavyWorkerDetailRow],
     #[serde(rename = "ghostCommits")]
-    ghost_commits: &'a [Value],
+    ghost_commits: &'a [GhostCommitRow],
     #[serde(rename = "handleLeaks")]
-    handle_leaks: &'a [Value],
+    handle_leaks: &'a [HandleLeakRow],
     healthy: bool,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     standby_lists: Option<M6StandbyLists>,

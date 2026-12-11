@@ -25,26 +25,20 @@ use maint_win32::filesystem_ntfs::{
 use maint_win32::memory_pdh::{snapshot_processes_soa, ProcessTableSoA};
 use maint_win32::os_env::{run_command_bounded, write_maint_event};
 use maint_win32::query_locking_processes;
-use regex::Regex;
 use serde::Serialize;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration as StdDuration;
 
-fn compile_cached_regex(pat: &str) -> Option<Arc<Regex>> {
+fn compile_cached_regex(pat: &str) -> Option<maint_core::CompiledRegex> {
     let clean = pat.trim();
     if clean.is_empty() {
         return None;
     }
     maint_core::global_regex_pool().get_or_compile(clean).ok()
-}
-
-fn numeric_tail_rx() -> &'static Regex {
-    maint_core::static_regex!(r"^(.*)-(\d+)$")
 }
 
 /// Decode a local VS Code `file:///` URI (`file:///c%3A/...`) into a Windows `PathBuf`, ignoring remote/virtual URIs.
@@ -1127,12 +1121,13 @@ fn clean_a13_rustup_pnpm(ctx: &mut CleanRunCtx<'_>) {
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(ctx.localapp).join("ms-playwright"));
     if pw_root.is_dir() {
-        let rx = numeric_tail_rx();
-        let stale = eval_versioned_subdirs(&StdFileSystemPort, &pw_root, rx, 2, true);
-        for ent in stale {
-            let target = pw_root.join(&ent.name);
-            if target.is_dir() && !is_dir_locked(&target) {
-                ctx.remove_safe("A13", &target, false);
+        if let Some(rx) = compile_cached_regex(r"^(.*)-(\d+)$") {
+            let stale = eval_versioned_subdirs(&StdFileSystemPort, &pw_root, &rx, 2, true);
+            for ent in stale {
+                let target = pw_root.join(&ent.name);
+                if target.is_dir() && !is_dir_locked(&target) {
+                    ctx.remove_safe("A13", &target, false);
+                }
             }
         }
     }

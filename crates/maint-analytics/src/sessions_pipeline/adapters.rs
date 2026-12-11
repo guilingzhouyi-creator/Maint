@@ -14,6 +14,7 @@ use maint_sessions::sessions_antigravity::{
     collect_antigravity_family, join_native_rel, mb_f, stat_file_ntfs, AgentStats,
     AntigravityCollectCtx, SessionIndexRow,
 };
+use maint_sessions::sessions_catalog::DbCacheEntry;
 use maint_sessions::sessions_core::WorkspaceNormCfg;
 use maint_sessions::sessions_other::{
     collect_codex_family, collect_misc_light_agent, collect_sqlite_opencode_or_zcode,
@@ -26,7 +27,7 @@ use maint_win32::filesystem_ntfs::{
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
@@ -312,7 +313,7 @@ pub(super) struct AdapterCollectArgs<'a> {
     pub gob_stems: &'a HashSet<String>,
     pub mp_distill_ids: &'a HashSet<String>,
     pub distilled_root: &'a Path,
-    pub db_cache: &'a mut HashMap<String, Value>,
+    pub db_cache: &'a mut FastHashMap<String, DbCacheEntry>,
     pub active_conv: &'a str,
     pub ledger_sess_map: &'a FastHashMap<String, LedgerSessionTokens>,
     pub workspace_norm: &'a WorkspaceNormCfg,
@@ -1018,7 +1019,7 @@ mod tests {
         assert_eq!(effective.len(), 1);
         assert_eq!(effective[0].id, "my-agent");
 
-        let mut db_cache = HashMap::new();
+        let mut db_cache = FastHashMap::default();
         let gob_stems = HashSet::new();
         let mp_ids = HashSet::new();
         let ledger_map = FastHashMap::default();

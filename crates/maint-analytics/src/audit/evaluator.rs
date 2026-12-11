@@ -1,3 +1,4 @@
+use super::hw_probe::{GhostCommitRow, HandleLeakRow};
 use super::rules::{severity_rank, ConstraintRegistry};
 use super::runner::{AuditConstraintRow, AuditScope};
 use crate::logs::LogAnalyticsReport;
@@ -47,8 +48,8 @@ pub(super) struct AuditEvalInput<'a> {
     pub hiberboot: u32,
     pub core_boot_gb: f64,
     pub early_app_gb: f64,
-    pub ghost_commits: &'a [Value],
-    pub handle_leaks: &'a [Value],
+    pub ghost_commits: &'a [GhostCommitRow],
+    pub handle_leaks: &'a [HandleLeakRow],
     pub mc_delta: &'a MemCacheDelta,
     pub proc_priv_sum: f64,
     pub mc_built: Option<&'a BuiltMemCacheReport>,
@@ -366,36 +367,25 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
             format!("CoreBoot(<={core_win}m)={core_boot_gb}GB, EarlyApp={early_app_gb}GB"),
         );
 
-        let format_ghosts = |items: &[Value]| -> String {
+        let format_ghosts = |items: &[GhostCommitRow]| -> String {
             if items.is_empty() {
                 return String::new();
             }
             let top: Vec<String> = items
                 .iter()
                 .take(2)
-                .map(|g| {
-                    let name = g.get("name").and_then(Value::as_str).unwrap_or("?");
-                    let pid = g.get("pid").and_then(Value::as_u64).unwrap_or(0);
-                    let mb = g.get("privMb").and_then(Value::as_f64).unwrap_or(0.0);
-                    let ratio = g.get("ratio").and_then(Value::as_f64).unwrap_or(0.0);
-                    format!("{name}({pid}:{mb:.1}MB/{ratio:.2}x)")
-                })
+                .map(|g| format!("{}({}:{:.1}MB/{:.2}x)", g.name, g.pid, g.priv_mb, g.ratio))
                 .collect();
             format!("[{}]", top.join(", "))
         };
-        let format_leaks = |items: &[Value]| -> String {
+        let format_leaks = |items: &[HandleLeakRow]| -> String {
             if items.is_empty() {
                 return String::new();
             }
             let top: Vec<String> = items
                 .iter()
                 .take(2)
-                .map(|h| {
-                    let name = h.get("name").and_then(Value::as_str).unwrap_or("?");
-                    let pid = h.get("pid").and_then(Value::as_u64).unwrap_or(0);
-                    let handles = h.get("handles").and_then(Value::as_u64).unwrap_or(0);
-                    format!("{name}({pid}:{handles})")
-                })
+                .map(|h| format!("{}({}:{})", h.name, h.pid, h.handles))
                 .collect();
             format!("[{}]", top.join(", "))
         };

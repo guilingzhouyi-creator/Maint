@@ -4,7 +4,6 @@ use super::types::{
     LastByComponentEntry, LogAnalyticsReport, LogCluster, LogFilterOpts, LogHealthSnapshot,
     OpTraceEntry, RecentWarnErr,
 };
-use crate::shared::{val_f64, val_str_arr};
 use chrono::{DateTime, Duration, Utc};
 use maint_core::config::expand_env_vars;
 use maint_core::error::Result;
@@ -17,7 +16,7 @@ use maint_core::redaction::{
 };
 use maint_core::{FastHashMap, StringInterner, SymId};
 use serde::Deserialize;
-use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -172,54 +171,45 @@ pub fn get_maint_log_analytics(
         .and_then(|s| s.to_str())
         .map(|s| format!(".{s}"))
         .unwrap_or_default();
-    let rot_rx_str = format!(
-        r"^{}(?:\.\d{{8}}[-T]\d{{6}}(?:-\d+)?Z?{}|-\d{{8}}[-T]\d{{6}}(?:-\d+)?Z?(?:\.log|{}))\.gz$",
-        regex::escape(j_base),
-        regex::escape(&j_ext),
-        regex::escape(&j_ext),
-    );
     let mut sources: Vec<PathBuf> = Vec::new();
-    if let Ok(rot_rx) = maint_core::global_regex_pool().get_or_compile(&rot_rx_str) {
-        let mut arch_hits: Vec<(DateTime<Utc>, PathBuf)> = Vec::new();
-        for scan_dir in [
-            &log_dir,
-            &log_dir.join(maint_core::config::catalog::DIR_ARCHIVE),
-        ] {
-            let Ok(rd) = std::fs::read_dir(scan_dir) else {
+    let mut arch_hits: Vec<(DateTime<Utc>, PathBuf)> = Vec::new();
+    for scan_dir in [
+        &log_dir,
+        &log_dir.join(maint_core::config::catalog::DIR_ARCHIVE),
+    ] {
+        let Ok(rd) = std::fs::read_dir(scan_dir) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(nm) = p.file_name().map(|s| s.to_string_lossy()) else {
                 continue;
             };
-            for e in rd.flatten() {
-                let p = e.path();
-                if !p.is_file() {
-                    continue;
-                }
-                let Some(nm) = p.file_name().map(|s| s.to_string_lossy().into_owned()) else {
-                    continue;
-                };
-                if !rot_rx.is_match(&nm) {
-                    continue;
-                }
-                let mt = e
-                    .metadata()
-                    .ok()
-                    .and_then(|m| m.modified().ok())
-                    .map(DateTime::<Utc>::from)
-                    .unwrap_or_else(Utc::now);
-                if !opts.op_id.is_empty() || !opts.trace_id.is_empty() || mt >= cutoff_utc {
-                    arch_hits.push((mt, p));
-                }
+            if !maint_core::logging::matches_rotated_archive_name(&nm, j_base, &j_ext, false) {
+                continue;
+            }
+            let mt = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(DateTime::<Utc>::from)
+                .unwrap_or_else(Utc::now);
+            if !opts.op_id.is_empty() || !opts.trace_id.is_empty() || mt >= cutoff_utc {
+                arch_hits.push((mt, p));
             }
         }
-        let max_arch = if opts.op_id.is_empty() && opts.trace_id.is_empty() {
-            6
-        } else {
-            16
-        };
-        let mut arch =
-            maint_core::select_top_k_unstable_by(arch_hits, max_arch, |a, b| b.0.cmp(&a.0));
-        arch.sort_by_key(|a| a.0);
-        sources.extend(arch.into_iter().map(|(_, p)| p));
     }
+    let max_arch = if opts.op_id.is_empty() && opts.trace_id.is_empty() {
+        6
+    } else {
+        16
+    };
+    let mut arch = maint_core::select_top_k_unstable_by(arch_hits, max_arch, |a, b| b.0.cmp(&a.0));
+    arch.sort_by_key(|a| a.0);
+    sources.extend(arch.into_iter().map(|(_, p)| p));
     if jsonl_path.is_file() {
         sources.push(jsonl_path);
     }
@@ -513,7 +503,7 @@ pub fn get_maint_log_analytics(
         .into_iter()
         .filter(|sp| sp.utc >= cutoff_utc)
         .filter_map(|sp| {
-            let trigs = val_str_arr(&sp.obj, "triggers");
+            let trigs = sp.data.triggers;
             if !dm_filters.is_empty()
                 && !trigs
                     .iter()
@@ -521,20 +511,20 @@ pub fn get_maint_log_analytics(
             {
                 return None;
             }
-            let mem = sp.obj.get("mem");
-            let cpu = sp.obj.get("cpu");
-            let gpu = sp.obj.get("gpu");
-            let disk = sp.obj.get("disk");
+            let mem = sp.data.mem.as_ref();
+            let cpu = sp.data.cpu.as_ref();
+            let gpu = sp.data.gpu.as_ref();
+            let disk = sp.data.disk.as_ref();
             Some(CorrelatedSpikeSummary {
-                ts: sp.utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                ts: sp.ts_iso,
                 triggers: trigs,
-                mem_used_gb: mem.and_then(|m| val_f64(m, "usedGb")),
-                commit_pct: mem.and_then(|m| val_f64(m, "commitPct")),
-                standby_gb: mem.and_then(|m| val_f64(m, "standbyGb")),
-                rt_ok: mem.and_then(|m| m.get("rtOk").and_then(Value::as_bool)),
-                cpu_pct: cpu.and_then(|c| val_f64(c, "loadPct")),
-                gpu_temp_c: gpu.and_then(|g| val_f64(g, "tempC")),
-                disk_lat_ms: disk.and_then(|d| val_f64(d, "maxLatMs")),
+                mem_used_gb: mem.map(|m| m.used_gb),
+                commit_pct: mem.map(|m| m.commit_pct),
+                standby_gb: mem.map(|m| m.standby_gb),
+                rt_ok: mem.and_then(|m| m.rt_ok),
+                cpu_pct: cpu.map(|c| c.load_pct),
+                gpu_temp_c: gpu.map(|g| g.temp_c),
+                disk_lat_ms: disk.map(|d| d.max_lat_ms),
             })
         })
         .collect();
@@ -605,9 +595,14 @@ pub fn get_maint_log_analytics(
                     let eu_iso = eu.format("%Y-%m-%dT%H:%M:%SZ").to_string();
                     let mut sample_raw = el.clone();
                     if el.trim_start().starts_with('{') {
-                        if let Ok(je) = serde_json::from_str::<Value>(el.trim_start()) {
-                            if let Some(m) = je.get("message").and_then(Value::as_str) {
-                                sample_raw = m.to_owned();
+                        #[derive(Deserialize)]
+                        struct ExtMsg<'a> {
+                            #[serde(borrow)]
+                            message: Option<Cow<'a, str>>,
+                        }
+                        if let Ok(je) = serde_json::from_str::<ExtMsg<'_>>(el.trim_start()) {
+                            if let Some(m) = je.message {
+                                sample_raw = m.into_owned();
                             }
                         }
                     }

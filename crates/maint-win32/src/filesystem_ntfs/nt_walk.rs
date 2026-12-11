@@ -1561,9 +1561,11 @@ pub fn probe_dir_hotspot_tree(root: &Path, opts: HotspotScanOpts) -> Vec<DirHots
 
     #[derive(Default)]
     struct HotspotLocal {
-        buckets: maint_core::FastHashMap<String, HotspotDirectAgg>,
+        buckets: Vec<HotspotDirectAgg>,
+        keys: Vec<String>,
+        key_to_idx: maint_core::FastHashMap<String, usize>,
         last_parent_wide: Vec<u16>,
-        last_rel_key: String,
+        last_bucket_idx: Option<usize>,
     }
     struct HotspotSink<'a> {
         root_prefix_len: usize,
@@ -1575,21 +1577,30 @@ pub fn probe_dir_hotspot_tree(root: &Path, opts: HotspotScanOpts) -> Vec<DirHots
     }
     impl HotspotSink<'_> {
         #[inline]
-        fn resolve_bucket_key<'a>(
-            &self,
-            local: &'a mut HotspotLocal,
-            parent_wide: &[u16],
-        ) -> &'a str {
-            if local.last_parent_wide.as_slice() != parent_wide {
-                local.last_parent_wide.clear();
-                local.last_parent_wide.extend_from_slice(parent_wide);
-                local.last_rel_key = rel_bucket_from_parent_wide(
-                    parent_wide,
-                    self.root_prefix_len,
-                    self.max_hotspot_depth,
-                );
+        fn resolve_bucket_idx(&self, local: &mut HotspotLocal, parent_wide: &[u16]) -> usize {
+            if let Some(idx) = local.last_bucket_idx {
+                if local.last_parent_wide.as_slice() == parent_wide {
+                    return idx;
+                }
             }
-            &local.last_rel_key
+            local.last_parent_wide.clear();
+            local.last_parent_wide.extend_from_slice(parent_wide);
+            let key = rel_bucket_from_parent_wide(
+                parent_wide,
+                self.root_prefix_len,
+                self.max_hotspot_depth,
+            );
+            let idx = if let Some(&existing) = local.key_to_idx.get(&key) {
+                existing
+            } else {
+                let new_idx = local.buckets.len();
+                local.buckets.push(HotspotDirectAgg::default());
+                local.keys.push(key.clone());
+                local.key_to_idx.insert(key, new_idx);
+                new_idx
+            };
+            local.last_bucket_idx = Some(idx);
+            idx
         }
     }
     impl DirVisitSink for HotspotSink<'_> {
@@ -1601,9 +1612,8 @@ pub fn probe_dir_hotspot_tree(root: &Path, opts: HotspotScanOpts) -> Vec<DirHots
                 return false;
             }
             if entry.depth < self.max_hotspot_depth {
-                let key = self.resolve_bucket_key(local, entry.parent_wide).to_owned();
-                let agg = local.buckets.entry(key).or_default();
-                agg.has_child_dirs = true;
+                let idx = self.resolve_bucket_idx(local, entry.parent_wide);
+                local.buckets[idx].has_child_dirs = true;
             }
             true
         }
@@ -1621,8 +1631,8 @@ pub fn probe_dir_hotspot_tree(root: &Path, opts: HotspotScanOpts) -> Vec<DirHots
                     }
                 }
             }
-            let key = self.resolve_bucket_key(local, entry.parent_wide).to_owned();
-            let agg = local.buckets.entry(key).or_default();
+            let idx = self.resolve_bucket_idx(local, entry.parent_wide);
+            let agg = &mut local.buckets[idx];
             agg.logical_bytes = agg.logical_bytes.saturating_add(entry.logical_eof);
             agg.physical_bytes = agg.physical_bytes.saturating_add(entry.physical_bytes);
             agg.file_count = agg.file_count.saturating_add(1);
@@ -1632,7 +1642,7 @@ pub fn probe_dir_hotspot_tree(root: &Path, opts: HotspotScanOpts) -> Vec<DirHots
         fn merge(&self, locals: Vec<Self::Local>) {
             if let Ok(mut g) = self.out.lock() {
                 for l in locals {
-                    for (k, v) in l.buckets {
+                    for (k, v) in l.keys.into_iter().zip(l.buckets) {
                         let dst = g.entry(k).or_default();
                         dst.logical_bytes = dst.logical_bytes.saturating_add(v.logical_bytes);
                         dst.physical_bytes = dst.physical_bytes.saturating_add(v.physical_bytes);

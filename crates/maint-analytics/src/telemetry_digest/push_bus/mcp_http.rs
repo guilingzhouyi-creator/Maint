@@ -42,11 +42,11 @@ fn open_bus_tool_meta(name: &str) -> Value {
 fn open_bus_tools_list() -> Value {
     json!([
         {
-            "name": "maint_reports",
+            "name": "maint_telemetry",
             "title": "Query Maint Headless Telemetry & Reports (Open Bus)",
             "description": "T0 read-only query across `digest`, `gc`, `memcache`, `logs`, and cached `sessions` reports, including OpenMetrics 1.0, OTLP JSON, and JSON Schema 2020-12.",
             "annotations": ro_annotations(),
-            "_meta": open_bus_tool_meta("maint_reports"),
+            "_meta": open_bus_tool_meta("maint_telemetry"),
             "inputSchema": {
                 "type": "object",
                 "required": ["kind"],
@@ -62,56 +62,43 @@ fn open_bus_tools_list() -> Value {
                     "compact": { "type": "boolean", "default": true }
                 }
             },
-            "outputSchema": canonical_tool_output_schema("maint_reports")
+            "outputSchema": canonical_tool_output_schema("maint_telemetry")
         },
         {
-            "name": "maint_inspect",
-            "title": "Inspect Live Host Runtime & Token Analytics (Open Bus)",
-            "description": "T0 read-only inspection of Open Bus discovery, Dual-IL daemon live state, host capabilities, logs health, and cached AI token ledger.",
+            "name": "maint_observe",
+            "title": "Read Cached Audit & Inspect Live Host Runtime (Open Bus)",
+            "description": "T0 read-only host governance observation (`action='audit'` reads cached verdict; `action='inspect'` inspects discovery, daemons, capabilities, logs health, and cached AI token ledger).",
             "annotations": ro_annotations(),
-            "_meta": open_bus_tool_meta("maint_inspect"),
+            "_meta": open_bus_tool_meta("maint_observe"),
             "inputSchema": {
                 "type": "object",
-                "required": ["target"],
                 "properties": {
+                    "action": { "type": "string", "enum": ["audit", "inspect"], "default": "audit" },
+                    "cachedOnly": { "type": "boolean", "default": true },
                     "target": {
                         "type": "string",
                         "enum": ["telemetry_discovery", "daemons", "capabilities", "logs_health", "token_ledger"]
                     }
                 }
             },
-            "outputSchema": canonical_tool_output_schema("maint_inspect")
+            "outputSchema": canonical_tool_output_schema("maint_observe")
         },
         {
-            "name": "maint_audit",
-            "title": "Read or Execute Quick Host Audit (Open Bus)",
-            "description": "Read latest cached audit verdict (`cachedOnly=true`, T0 read-only).",
-            "annotations": ro_annotations(),
-            "_meta": open_bus_tool_meta("maint_audit"),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "cachedOnly": { "type": "boolean", "default": true }
-                }
-            },
-            "outputSchema": canonical_tool_output_schema("maint_audit")
-        },
-        {
-            "name": "maint_config",
+            "name": "maint_control_plane",
             "title": "Inspect Config Domains & Effective Slices (Open Bus T0)",
-            "description": "T0 read-only inspection of Maint's consolidated config domains, physical ownership, IL boundary, and redacted effective settings (`domains` or `get`).",
+            "description": "T0 read-only inspection of Maint's consolidated config domains, physical ownership, IL boundary, and redacted effective settings (`config.domains` or `config.get`).",
             "annotations": ro_annotations(),
-            "_meta": open_bus_tool_meta("maint_config"),
+            "_meta": open_bus_tool_meta("maint_control_plane"),
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": { "type": "string", "enum": ["domains", "get"] },
+                    "action": { "type": "string", "enum": ["config.domains", "config.get"] },
                     "domain": { "type": "string" },
                     "pointer": { "type": "string" }
                 }
             },
-            "outputSchema": canonical_tool_output_schema("maint_config")
+            "outputSchema": canonical_tool_output_schema("maint_control_plane")
         }
     ])
 }
@@ -179,7 +166,7 @@ fn open_bus_get_prompt(name: &str, args: &Value) -> Result<Value, (i64, String)>
                     "role": "user",
                     "content": {
                         "type": "text",
-                        "text": format!("Query maint_reports(kind='digest', section='summary', window='{win}') and maint_inspect(target='logs_health'), then summarize anomalies without proposing unapproved mutations.")
+                        "text": format!("Query maint_telemetry(kind='digest', section='summary', window='{win}') and maint_observe(action='inspect', target='logs_health'), then summarize anomalies without proposing unapproved mutations.")
                     }
                 }]
             }))
@@ -190,7 +177,7 @@ fn open_bus_get_prompt(name: &str, args: &Value) -> Result<Value, (i64, String)>
                 "role": "user",
                 "content": {
                     "type": "text",
-                    "text": "Call maint_audit(cachedOnly=true), maint_inspect(target='daemons'), and maint_reports(kind='logs', section='summary'), then report concrete constraint status and log clusters."
+                    "text": "Call maint_observe(action='audit', cachedOnly=true), maint_observe(action='inspect', target='daemons'), and maint_telemetry(kind='logs', section='summary'), then report concrete constraint status and log clusters."
                 }
             }]
         })),
@@ -208,7 +195,26 @@ fn call_tool(
     live_pipe: Option<&str>,
 ) -> Result<(Value, Option<&'static str>), (i64, String)> {
     match name {
-        "maint_inspect" => {
+        "maint_observe" => {
+            let act = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| {
+                    if args.get("target").and_then(Value::as_str).is_some() {
+                        "inspect"
+                    } else {
+                        "audit"
+                    }
+                });
+            if act == "audit" {
+                let p = OutPaths::new(out_dir).audit_latest_json();
+                let v = read_json_no_bom::<Value>(&p)
+                    .map_err(|e| (-32004, format!("cached audit-latest unavailable: {e}")))?;
+                return Ok((v, Some("maint://reports/audit-latest")));
+            }
+            if act != "inspect" {
+                return Err((-32602, format!("unsupported maint_observe action `{act}`")));
+            }
             let target = args
                 .get("target")
                 .and_then(Value::as_str)
@@ -253,7 +259,7 @@ fn call_tool(
             };
             Ok((payload, None))
         }
-        "maint_reports" => {
+        "maint_telemetry" => {
             let kind = args
                 .get("kind")
                 .and_then(Value::as_str)
@@ -390,19 +396,13 @@ fn call_tool(
                 other => Err((-32602, format!("unsupported kind `{other}`"))),
             }
         }
-        "maint_audit" => {
-            let p = OutPaths::new(out_dir).audit_latest_json();
-            let v = read_json_no_bom::<Value>(&p)
-                .map_err(|e| (-32004, format!("cached audit-latest unavailable: {e}")))?;
-            Ok((v, Some("maint://reports/audit-latest")))
-        }
-        "maint_config" => {
+        "maint_control_plane" => {
             let act = args
                 .get("action")
                 .and_then(Value::as_str)
-                .unwrap_or("domains");
+                .unwrap_or("config.domains");
             match act {
-                "domains" => {
+                "config.domains" => {
                     let domains = maint_core::build_domain_inventory(main_dir, Some(out_dir));
                     let gens = maint_core::global_config_plane_pool()
                         .snapshot_for(main_dir)
@@ -417,7 +417,7 @@ fn call_tool(
                         Some("maint://config/domains"),
                     ))
                 }
-                "get" => {
+                "config.get" => {
                     let dom_raw = args
                         .get("domain")
                         .and_then(Value::as_str)
@@ -467,7 +467,7 @@ fn call_tool(
                 }
                 other => Err((
                     -32602,
-                    format!("Open Bus `maint_config` only allows T0 read-only `domains` or `get` (got `{other}`)"),
+                    format!("Open Bus `maint_control_plane` only allows T0 read-only `config.domains` or `config.get` (got `{other}`)"),
                 )),
             }
         }

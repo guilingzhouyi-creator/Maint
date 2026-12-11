@@ -29,7 +29,7 @@ pub const SUPPORTED_MCP_LOG_LEVELS: [&str; 8] = [
     "emergency",
 ];
 
-/// Canonical orthogonal capability clusters governing all `maint_*` MCP tools (transition baseline for v1.14.x).
+/// Canonical orthogonal capability clusters governing all 6 physical `maint_*` MCP tools (v1.14.2 converged matrix).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpToolCluster {
@@ -100,44 +100,19 @@ pub struct McpToolCatalogEntry {
     pub action_subgroups: &'static [&'static str],
 }
 
-/// Single Source of Truth registry for all 13 `maint_*` MCP tools.
-pub const MCP_TOOL_CATALOG: [McpToolCatalogEntry; 13] = [
+/// Single Source of Truth registry for all 6 orthogonal `maint_*` MCP cluster tools.
+pub const MCP_TOOL_CATALOG: [McpToolCatalogEntry; 6] = [
     McpToolCatalogEntry {
-        name: "maint_audit",
+        name: "maint_observe",
         cluster: McpToolCluster::Observe,
         tier: "T0_RO",
         min_profile: "core",
         http_open_bus: true,
-        title: "Run Host Governance Audit",
-        action_subgroups: &["Quick", "Full", "Security", "Network", "Context"],
+        title: "Host Governance Audit & Subsystem Inspector",
+        action_subgroups: &["audit", "inspect"],
     },
     McpToolCatalogEntry {
-        name: "maint_inspect",
-        cluster: McpToolCluster::Observe,
-        tier: "T0_RO",
-        min_profile: "standard",
-        http_open_bus: true,
-        title: "Consolidated Subsystem Inspector",
-        action_subgroups: &[
-            "capabilities",
-            "daemons",
-            "tasks",
-            "context",
-            "dedup",
-            "path_collisions",
-            "eventlog",
-            "extensions",
-            "tz_probe",
-            "docs_verify",
-            "token_ledger",
-            "telemetry_discovery",
-            "logs_health",
-            "probe_candidate",
-            "autogc_paths",
-        ],
-    },
-    McpToolCatalogEntry {
-        name: "maint_reports",
+        name: "maint_telemetry",
         cluster: McpToolCluster::Telemetry,
         tier: "T0_RO",
         min_profile: "core",
@@ -146,85 +121,91 @@ pub const MCP_TOOL_CATALOG: [McpToolCatalogEntry; 13] = [
         action_subgroups: &["logs", "memcache", "gc", "sessions", "digest"],
     },
     McpToolCatalogEntry {
-        name: "maint_plan",
-        cluster: McpToolCluster::Remediate,
-        tier: "T0_RO",
-        min_profile: "core",
-        http_open_bus: false,
-        title: "Build Reversible Remediation Plan",
-        action_subgroups: &["clean", "autogc", "dedup", "sessions", "all"],
-    },
-    McpToolCatalogEntry {
-        name: "maint_apply_plan",
+        name: "maint_remediate",
         cluster: McpToolCluster::Remediate,
         tier: "T1_REVERSIBLE",
         min_profile: "core",
         http_open_bus: false,
-        title: "Apply Fingerprinted Remediation Plan",
-        action_subgroups: &["apply"],
+        title: "Plan, Apply, Rollback & Execute Maintenance",
+        action_subgroups: &[
+            "plan",
+            "apply_plan",
+            "rollback_plan",
+            "autogc",
+            "clean",
+            "dedup",
+            "governor",
+            "distill",
+        ],
     },
     McpToolCatalogEntry {
-        name: "maint_rollback_plan",
-        cluster: McpToolCluster::Remediate,
-        tier: "T1_REVERSIBLE",
-        min_profile: "core",
-        http_open_bus: false,
-        title: "Rollback Applied Plan",
-        action_subgroups: &["rollback"],
-    },
-    McpToolCatalogEntry {
-        name: "maint_maintain",
-        cluster: McpToolCluster::Remediate,
-        tier: "T1_REVERSIBLE",
-        min_profile: "core",
-        http_open_bus: false,
-        title: "Execute Maintenance Action",
-        action_subgroups: &["autogc", "clean", "dedup", "governor", "distill"],
-    },
-    McpToolCatalogEntry {
-        name: "maint_zones",
+        name: "maint_storage_policy",
         cluster: McpToolCluster::StoragePolicy,
         tier: "T1_REVERSIBLE",
         min_profile: "core",
         http_open_bus: false,
         title: "Manage Recognition Zones & Disk Governance",
-        action_subgroups: &["read_validate", "registry_mutate", "policy_presets"],
+        action_subgroups: &[
+            "list",
+            "validate",
+            "register_zone",
+            "unregister_zone",
+            "register_rule",
+            "unregister_rule",
+            "register_autogc_path",
+            "unregister_autogc_path",
+            "get_wsl_policy",
+            "set_wsl_policy",
+            "get_autogc_policy",
+            "set_autogc_policy",
+            "list_presets",
+            "apply_disk_preset",
+            "get_governance_policy",
+            "set_governance_policy",
+        ],
     },
     McpToolCatalogEntry {
-        name: "maint_config",
-        cluster: McpToolCluster::ControlPlane,
-        tier: "T1_REVERSIBLE",
-        min_profile: "standard",
-        http_open_bus: true,
-        title: "Inspect & Patch Maint Configuration",
-        action_subgroups: &["read_validate", "overlay_mutate"],
-    },
-    McpToolCatalogEntry {
-        name: "maint_net_config",
-        cluster: McpToolCluster::ControlPlane,
-        tier: "T1_REVERSIBLE",
-        min_profile: "standard",
-        http_open_bus: false,
-        title: "Configure Network, Ports & DoH Policy",
-        action_subgroups: &["read_probe", "preset_config", "stack_lkg"],
-    },
-    McpToolCatalogEntry {
-        name: "maint_daemon_reload",
-        cluster: McpToolCluster::ControlPlane,
-        tier: "T1_REVERSIBLE",
-        min_profile: "standard",
-        http_open_bus: false,
-        title: "Hot-Reload Resident Daemons",
-        action_subgroups: &["reload"],
-    },
-    McpToolCatalogEntry {
-        name: "maint_tasks",
+        name: "maint_control_plane",
         cluster: McpToolCluster::ControlPlane,
         tier: "T2_ELEVATED",
         min_profile: "standard",
-        http_open_bus: false,
-        title: "Manage Scheduled Task Lifecycle",
-        action_subgroups: &["status", "single_task_ops", "catalog_batch"],
+        http_open_bus: true,
+        title: "Unified Config, Network, Daemon & Tasks Control Plane",
+        action_subgroups: &[
+            "config.inventory",
+            "config.domains",
+            "config.get",
+            "config.validate",
+            "config.schema",
+            "config.doctor",
+            "config.set",
+            "config.patch",
+            "config.reset_overlay",
+            "net.get",
+            "net.list_presets",
+            "net.apply_preset",
+            "net.set_config",
+            "net.get_stacks",
+            "net.sync_stacks",
+            "net.register_stack",
+            "net.remove_stack",
+            "net.rollback_stacks",
+            "net.compile_diagnostics",
+            "net.lkg_history",
+            "net.diff_stacks",
+            "net.rollback_lkg_gen",
+            "daemon.status",
+            "daemon.reload",
+            "tasks.status",
+            "tasks.register",
+            "tasks.unregister",
+            "tasks.run",
+            "tasks.stop",
+            "tasks.enable",
+            "tasks.disable",
+            "tasks.install_all",
+            "tasks.uninstall_all",
+        ],
     },
     McpToolCatalogEntry {
         name: "maint_extensions",
@@ -254,7 +235,7 @@ pub fn mcp_tool_cluster(name: &str) -> Option<McpToolCluster> {
     mcp_catalog_entry(name).map(|e| e.cluster)
 }
 
-/// Canonical SSOT validation for `maint_reports(kind, section)` across stdio MCP and Open Bus HTTP.
+/// Canonical SSOT validation for `maint_telemetry(kind, section)` across stdio MCP and Open Bus HTTP.
 pub fn validate_reports_kind_section(kind: &str, section: &str) -> std::result::Result<(), String> {
     let valid: &[&str] = match kind {
         "logs" => &[
@@ -335,35 +316,28 @@ struct ActionReqRule {
 
 const ACTION_REQ_RULES: &[ActionReqRule] = &[
     ActionReqRule {
-        tool: "maint_config",
-        actions: &["set"],
-        req_strs: &["pointer"],
-        req_objs: &[],
-        req_value: true,
-    },
-    ActionReqRule {
-        tool: "maint_config",
-        actions: &["patch"],
-        req_strs: &[],
-        req_objs: &[],
-        req_value: true,
-    },
-    ActionReqRule {
-        tool: "maint_config",
-        actions: &["reset_overlay"],
-        req_strs: &[],
+        tool: "maint_observe",
+        actions: &["inspect"],
+        req_strs: &["target"],
         req_objs: &[],
         req_value: false,
     },
     ActionReqRule {
-        tool: "maint_zones",
+        tool: "maint_remediate",
+        actions: &["apply_plan", "rollback_plan"],
+        req_strs: &["planPath"],
+        req_objs: &[],
+        req_value: false,
+    },
+    ActionReqRule {
+        tool: "maint_storage_policy",
         actions: &["register_zone"],
         req_strs: &[],
         req_objs: &["zone"],
         req_value: false,
     },
     ActionReqRule {
-        tool: "maint_zones",
+        tool: "maint_storage_policy",
         actions: &[
             "unregister_zone",
             "unregister_rule",
@@ -374,78 +348,105 @@ const ACTION_REQ_RULES: &[ActionReqRule] = &[
         req_value: false,
     },
     ActionReqRule {
-        tool: "maint_zones",
+        tool: "maint_storage_policy",
         actions: &["register_rule"],
         req_strs: &[],
         req_objs: &["rule"],
         req_value: false,
     },
     ActionReqRule {
-        tool: "maint_zones",
+        tool: "maint_storage_policy",
         actions: &["register_autogc_path"],
         req_strs: &[],
         req_objs: &["autogcRule"],
         req_value: false,
     },
     ActionReqRule {
-        tool: "maint_zones",
+        tool: "maint_storage_policy",
         actions: &["set_wsl_policy"],
         req_strs: &[],
         req_objs: &["wslPolicy"],
         req_value: false,
     },
     ActionReqRule {
-        tool: "maint_zones",
+        tool: "maint_storage_policy",
         actions: &["set_autogc_policy"],
         req_strs: &[],
         req_objs: &["autogcPolicy"],
         req_value: false,
     },
     ActionReqRule {
-        tool: "maint_zones",
+        tool: "maint_storage_policy",
         actions: &["apply_disk_preset"],
         req_strs: &["preset"],
         req_objs: &[],
         req_value: false,
     },
     ActionReqRule {
-        tool: "maint_zones",
+        tool: "maint_storage_policy",
         actions: &["set_governance_policy"],
         req_strs: &[],
         req_objs: &["governancePolicy"],
         req_value: false,
     },
     ActionReqRule {
-        tool: "maint_net_config",
-        actions: &["apply_preset"],
+        tool: "maint_control_plane",
+        actions: &["config.set"],
+        req_strs: &["pointer"],
+        req_objs: &[],
+        req_value: true,
+    },
+    ActionReqRule {
+        tool: "maint_control_plane",
+        actions: &["config.patch"],
+        req_strs: &[],
+        req_objs: &[],
+        req_value: true,
+    },
+    ActionReqRule {
+        tool: "maint_control_plane",
+        actions: &["config.reset_overlay"],
+        req_strs: &[],
+        req_objs: &[],
+        req_value: false,
+    },
+    ActionReqRule {
+        tool: "maint_control_plane",
+        actions: &["net.apply_preset"],
         req_strs: &["preset"],
         req_objs: &[],
         req_value: false,
     },
     ActionReqRule {
-        tool: "maint_net_config",
-        actions: &["register_stack"],
+        tool: "maint_control_plane",
+        actions: &["net.register_stack"],
         req_strs: &[],
         req_objs: &["networkStack"],
         req_value: false,
     },
     ActionReqRule {
-        tool: "maint_net_config",
-        actions: &["remove_stack"],
+        tool: "maint_control_plane",
+        actions: &["net.remove_stack"],
         req_strs: &["stackId"],
         req_objs: &[],
         req_value: false,
     },
     ActionReqRule {
-        tool: "maint_tasks",
-        actions: &["register"],
+        tool: "maint_control_plane",
+        actions: &["tasks.register"],
         req_strs: &[],
         req_objs: &["task"],
         req_value: false,
     },
     ActionReqRule {
-        tool: "maint_tasks",
-        actions: &["unregister", "run", "stop", "enable", "disable"],
+        tool: "maint_control_plane",
+        actions: &[
+            "tasks.unregister",
+            "tasks.run",
+            "tasks.stop",
+            "tasks.enable",
+            "tasks.disable",
+        ],
         req_strs: &["target"],
         req_objs: &[],
         req_value: false,
@@ -500,31 +501,35 @@ const ACTION_REQ_RULES: &[ActionReqRule] = &[
     },
 ];
 
-/// Action-scoped required-field pre-validation for overloaded `action` tools before executing handler logic.
-/// Preserves existing tool names while tightening contract errors cleanly with `-32602`-compatible messages.
+/// Action-scoped required-field pre-validation for all 6 orthogonal cluster tools before handler dispatch.
 pub fn validate_clustered_action_args(
     tool_name: &str,
     action: &str,
     args: &Value,
 ) -> std::result::Result<(), String> {
-    if tool_name == "maint_config"
-        && matches!(action, "set" | "patch" | "reset_overlay")
+    if tool_name == "maint_control_plane"
+        && matches!(
+            action,
+            "config.set" | "config.patch" | "config.reset_overlay"
+        )
         && !has_non_empty_str(args, "target")
         && !has_non_empty_str(args, "domain")
     {
         return Err(format!(
-            "maint_config action `{action}` requires non-empty `target` or `domain`"
+            "maint_control_plane action `{action}` requires non-empty `target` or `domain`"
         ));
     }
-    if ((tool_name == "maint_zones" && action == "probe_candidate")
-        || (tool_name == "maint_inspect" && action == "probe_candidate"))
+    if tool_name == "maint_observe"
+        && action == "inspect"
+        && args.get("target").and_then(Value::as_str) == Some("probe_candidate")
         && !has_non_empty_str(args, "path")
         && !has_object(args, "autogcRule")
         && !has_object(args, "rule")
     {
-        return Err(format!(
-            "{tool_name} `probe_candidate` requires one of: path, autogcRule, rule"
-        ));
+        return Err(
+            "maint_observe(inspect, target=probe_candidate) requires one of: path, autogcRule, rule"
+                .to_owned(),
+        );
     }
     for rule in ACTION_REQ_RULES {
         if rule.tool == tool_name && rule.actions.contains(&action) {
@@ -578,21 +583,27 @@ pub fn build_output_schema(fields: &[(&str, &str)], required: &[&str]) -> Value 
     })
 }
 
-/// Canonical shared `outputSchema` for any of the 13 `maint_*` tools (used by both stdio & HTTP `/mcp`).
+/// Canonical shared `outputSchema` for any of the 6 physical cluster `maint_*` tools (used by both stdio & HTTP `/mcp`).
 #[must_use]
 pub fn canonical_tool_output_schema(name: &str) -> Value {
     match name {
-        "maint_audit" => build_output_schema(
+        "maint_observe" => build_output_schema(
             &[
                 ("verdict", "string"),
                 ("scope", "string"),
                 ("constraints", "object"),
                 ("triage", "object"),
                 ("summary", "object"),
+                ("target", "string"),
+                ("version", "string"),
+                ("binaryStale", "boolean"),
+                ("exists", "boolean"),
+                ("collisionCount", "integer"),
+                ("report", "object"),
             ],
-            &[],
+            &["ok"],
         ),
-        "maint_reports" => build_output_schema(
+        "maint_telemetry" => build_output_schema(
             &[
                 ("enabled", "boolean"),
                 ("skipped", "boolean"),
@@ -613,20 +624,20 @@ pub fn canonical_tool_output_schema(name: &str) -> Value {
             ],
             &["ok"],
         ),
-        "maint_plan" => build_output_schema(
+        "maint_remediate" => build_output_schema(
             &[
+                ("action", "string"),
+                ("dryRun", "boolean"),
                 ("planPath", "string"),
                 ("planId", "string"),
                 ("stepCount", "integer"),
                 ("estimatedMb", "number"),
                 ("plan", "object"),
-            ],
-            &["ok", "planPath"],
-        ),
-        "maint_maintain" => build_output_schema(
-            &[
-                ("action", "string"),
-                ("dryRun", "boolean"),
+                ("appliedCount", "integer"),
+                ("skippedCount", "integer"),
+                ("restoredCount", "integer"),
+                ("failedCount", "integer"),
+                ("rollbackManifestPath", "string"),
                 ("reclaimableGb", "number"),
                 ("reclaimedMb", "number"),
                 ("watermark", "string"),
@@ -634,7 +645,7 @@ pub fn canonical_tool_output_schema(name: &str) -> Value {
             ],
             &["ok"],
         ),
-        "maint_zones" => build_output_schema(
+        "maint_storage_policy" => build_output_schema(
             &[
                 ("action", "string"),
                 ("dryRun", "boolean"),
@@ -645,25 +656,7 @@ pub fn canonical_tool_output_schema(name: &str) -> Value {
             ],
             &["ok"],
         ),
-        "maint_apply_plan" => build_output_schema(
-            &[
-                ("dryRun", "boolean"),
-                ("appliedCount", "integer"),
-                ("skippedCount", "integer"),
-                ("reclaimedMb", "number"),
-                ("rollbackManifestPath", "string"),
-            ],
-            &["ok"],
-        ),
-        "maint_rollback_plan" => build_output_schema(
-            &[
-                ("dryRun", "boolean"),
-                ("restoredCount", "integer"),
-                ("failedCount", "integer"),
-            ],
-            &["ok"],
-        ),
-        "maint_config" => build_output_schema(
+        "maint_control_plane" => build_output_schema(
             &[
                 ("action", "string"),
                 ("target", "string"),
@@ -673,38 +666,9 @@ pub fn canonical_tool_output_schema(name: &str) -> Value {
                 ("dryRun", "boolean"),
                 ("persisted", "boolean"),
                 ("diffs", "array"),
-                ("hotReloadSignaled", "object"),
-            ],
-            &["ok"],
-        ),
-        "maint_net_config" => build_output_schema(
-            &[
-                ("action", "string"),
-                ("dryRun", "boolean"),
-                ("persisted", "boolean"),
                 ("preset", "string"),
                 ("hotReloadSignaled", "object"),
-            ],
-            &["ok"],
-        ),
-        "maint_daemon_reload" => {
-            build_output_schema(&[("dryRun", "boolean"), ("signaled", "object")], &["ok"])
-        }
-        "maint_inspect" => build_output_schema(
-            &[
-                ("target", "string"),
-                ("version", "string"),
-                ("binaryStale", "boolean"),
-                ("exists", "boolean"),
-                ("collisionCount", "integer"),
-                ("report", "object"),
-            ],
-            &["ok"],
-        ),
-        "maint_tasks" => build_output_schema(
-            &[
-                ("action", "string"),
-                ("dryRun", "boolean"),
+                ("signaled", "object"),
                 ("tasks", "array"),
                 ("healthyCount", "integer"),
             ],
@@ -1110,13 +1074,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mcp_catalog_covers_all_13_tools_across_6_clusters() {
-        assert_eq!(MCP_TOOL_CATALOG.len(), 13);
+    fn mcp_catalog_covers_all_6_cluster_tools() {
+        assert_eq!(MCP_TOOL_CATALOG.len(), 6);
         let mut seen = std::collections::BTreeSet::new();
         for c in ALL_MCP_CLUSTERS {
-            assert!(
-                MCP_TOOL_CATALOG.iter().any(|e| e.cluster == c),
-                "cluster `{}` has no tools",
+            assert_eq!(
+                MCP_TOOL_CATALOG.iter().filter(|e| e.cluster == c).count(),
+                1,
+                "cluster `{}` must map to 1 canonical tool",
                 c.as_str()
             );
         }
@@ -1144,17 +1109,24 @@ mod tests {
 
     #[test]
     fn action_validation_guards_missing_required_fields() {
-        assert!(validate_clustered_action_args("maint_config", "set", &json!({})).is_err());
+        assert!(
+            validate_clustered_action_args("maint_control_plane", "config.set", &json!({}))
+                .is_err()
+        );
         assert!(validate_clustered_action_args(
-            "maint_config",
-            "set",
+            "maint_control_plane",
+            "config.set",
             &json!({"target":"policy","pointer":"/a","value":1})
         )
         .is_ok());
-        assert!(validate_clustered_action_args("maint_zones", "list", &json!({})).is_ok());
-        assert!(
-            validate_clustered_action_args("maint_zones", "unregister_rule", &json!({})).is_err()
-        );
+        assert!(validate_clustered_action_args("maint_storage_policy", "list", &json!({})).is_ok());
+        assert!(validate_clustered_action_args(
+            "maint_storage_policy",
+            "unregister_rule",
+            &json!({})
+        )
+        .is_err());
+        assert!(validate_clustered_action_args("maint_observe", "inspect", &json!({})).is_err());
     }
 
     #[test]
@@ -1176,13 +1148,13 @@ mod tests {
     fn filter_mcp_tools_supports_cluster_and_compact_disclosure() {
         let tools = json!([
             {
-                "name": "maint_audit",
+                "name": "maint_observe",
                 "_meta": { "cluster": "observe" },
                 "inputSchema": { "type": "object" },
                 "outputSchema": { "type": "object" }
             },
             {
-                "name": "maint_reports",
+                "name": "maint_telemetry",
                 "_meta": { "cluster": "telemetry" },
                 "inputSchema": { "type": "object" },
                 "outputSchema": { "type": "object" }
@@ -1193,7 +1165,7 @@ mod tests {
         assert_eq!(arr.len(), 1);
         assert_eq!(
             arr[0].get("name").and_then(Value::as_str),
-            Some("maint_audit")
+            Some("maint_observe")
         );
         assert!(arr[0].get("inputSchema").is_none());
         assert!(filter_mcp_tools(tools, Some("nonexistent"), false).is_err());

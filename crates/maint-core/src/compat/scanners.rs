@@ -1146,7 +1146,7 @@ fn audit_crate_manifest_isolation(rel: &str, lines: &[&str], acc: &mut ScanAccum
             if !in_deps {
                 continue;
             }
-            for dep in ["rusqlite", "blake3", "zstd", "fastcdc"] {
+            for dep in ["rusqlite", "blake3", "zstd", "ruzstd", "fastcdc"] {
                 let is_decl = trimmed.starts_with(&format!("{dep} "))
                     || trimmed.starts_with(&format!("{dep}."))
                     || trimmed.starts_with(&format!("{dep}="));

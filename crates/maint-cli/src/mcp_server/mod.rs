@@ -69,7 +69,6 @@ use maint_sessions::sessions_catalog::{
 use maint_sessions::usage_ledger::{
     build_token_analytics, open_ledger_readonly, usage_ledger_db_path, IngestStats,
 };
-use maint_win32::doh::verify_ports_contract;
 use maint_win32::{trigger_daemon_reload_and_verify, NamedMutex};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -84,15 +83,15 @@ mod handlers_config;
 mod handlers_ops;
 mod resources;
 mod schemas;
-mod schemas_output;
 #[cfg(test)]
 mod tests;
 
-use dispatch::{dispatch_tool_call, exec_tz_probe, TzProbeArgs};
+use dispatch::dispatch_tool_call;
 use handlers_config::{
-    handle_maint_config, handle_maint_extensions, handle_maint_net_config, handle_maint_zones,
+    handle_config_control_action, handle_maint_extensions, handle_maint_storage_policy,
+    handle_net_control_action,
 };
-use handlers_ops::{handle_maint_maintain, handle_maint_reports};
+use handlers_ops::{handle_maint_reports, handle_remediate_action};
 use resources::{get_mcp_prompt, is_known_resource_uri, read_mcp_resource};
 use schemas::{
     dynamic_inspect_targets, prompt_defs, resource_defs, resource_template_defs, tool_defs,
@@ -128,18 +127,23 @@ pub(super) fn detect_running_binary_stale() -> bool {
 
 fn tool_resource_link(name: &str, args: &Value) -> Option<(&'static str, &'static str)> {
     match name {
-        "maint_audit" => Some(("maint://reports/audit-latest", "Latest Audit Report")),
-        "maint_reports" => match args.get("kind").and_then(Value::as_str) {
+        "maint_observe" => {
+            if let Some(t) = args.get("target").and_then(Value::as_str) {
+                match t {
+                    "capabilities" => Some(("maint://config/capabilities", "Host Capabilities")),
+                    "daemons" => Some(("maint://runtime/daemons", "Dual-IL Daemon State")),
+                    "context" => Some(("maint://config/extensions", "Context Governance")),
+                    _ => None,
+                }
+            } else {
+                Some(("maint://reports/audit-latest", "Latest Audit Report"))
+            }
+        }
+        "maint_telemetry" => match args.get("kind").and_then(Value::as_str) {
             Some("digest") => Some(("maint://telemetry/snapshot", "Telemetry Snapshot V1")),
             Some("gc") => Some(("maint://reports/gc-trend", "GC Trend Report")),
             Some("memcache") => Some(("maint://reports/memcache", "MemCache Report")),
             Some("logs") => Some(("maint://logs/health", "Log Health Snapshot")),
-            _ => None,
-        },
-        "maint_inspect" => match args.get("target").and_then(Value::as_str) {
-            Some("capabilities") => Some(("maint://config/capabilities", "Host Capabilities")),
-            Some("daemons") => Some(("maint://runtime/daemons", "Dual-IL Daemon State")),
-            Some("context") => Some(("maint://config/extensions", "Context Governance")),
             _ => None,
         },
         _ => None,
@@ -315,7 +319,7 @@ fn map_error_envelope(err: anyhow::Error) -> MaintErrorEnvelope {
             error_code: "E_RUNTIME".to_owned(),
             message: err.to_string(),
             retryable: false,
-            hint: "Inspect logs via `maint_reports(kind='logs')` or verify arguments.".to_owned(),
+            hint: "Inspect logs via `maint_telemetry(kind='logs')` or verify arguments.".to_owned(),
         }
     };
     maint_core::redact_error_envelope(raw)
@@ -638,40 +642,56 @@ fn collect_updated_resource_notifications(
                 || sc.and_then(|v| v.get("mode")).and_then(Value::as_str) == Some("distill"));
         if persisted {
             match name {
-                "maint_config" => {
-                    let tgt = resolve_target_and_domain(
-                        req.pointer("/params/arguments/target")
-                            .and_then(Value::as_str),
-                        req.pointer("/params/arguments/domain")
-                            .and_then(Value::as_str),
-                        None,
-                    )
-                    .ok()
-                    .map(|(t, _, _)| t);
-                    for u in ["maint://config/catalog", "maint://config/domains"] {
-                        if subscribed_uris.contains(u) {
-                            notify_uris.insert(u.to_owned());
-                        }
-                    }
-                    if let Some(t) = tgt {
-                        let uri = format!("maint://config/target/{}", t.id());
-                        if subscribed_uris.contains(&uri) {
-                            notify_uris.insert(uri);
-                        }
-                        if t == ConfigTargetKind::Policy {
-                            for u in [
-                                "maint://config/zones",
-                                "maint://config/rules",
-                                "maint://config/gateway-interop",
-                            ] {
-                                if subscribed_uris.contains(u) {
-                                    notify_uris.insert(u.to_owned());
-                                }
+                "maint_control_plane" => {
+                    let act = req
+                        .pointer("/params/arguments/action")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if act.starts_with("net.") {
+                        for u in [
+                            "maint://config/target/network",
+                            "maint://config/target/policy",
+                            "maint://config/domains",
+                        ] {
+                            if subscribed_uris.contains(u) {
+                                notify_uris.insert(u.to_owned());
                             }
-                        } else if t == ConfigTargetKind::Network
-                            && subscribed_uris.contains("maint://runtime/daemons")
-                        {
-                            notify_uris.insert("maint://runtime/daemons".to_owned());
+                        }
+                    } else {
+                        let tgt = resolve_target_and_domain(
+                            req.pointer("/params/arguments/target")
+                                .and_then(Value::as_str),
+                            req.pointer("/params/arguments/domain")
+                                .and_then(Value::as_str),
+                            None,
+                        )
+                        .ok()
+                        .map(|(t, _, _)| t);
+                        for u in ["maint://config/catalog", "maint://config/domains"] {
+                            if subscribed_uris.contains(u) {
+                                notify_uris.insert(u.to_owned());
+                            }
+                        }
+                        if let Some(t) = tgt {
+                            let uri = format!("maint://config/target/{}", t.id());
+                            if subscribed_uris.contains(&uri) {
+                                notify_uris.insert(uri);
+                            }
+                            if t == ConfigTargetKind::Policy {
+                                for u in [
+                                    "maint://config/zones",
+                                    "maint://config/rules",
+                                    "maint://config/gateway-interop",
+                                ] {
+                                    if subscribed_uris.contains(u) {
+                                        notify_uris.insert(u.to_owned());
+                                    }
+                                }
+                            } else if t == ConfigTargetKind::Network
+                                && subscribed_uris.contains("maint://runtime/daemons")
+                            {
+                                notify_uris.insert("maint://runtime/daemons".to_owned());
+                            }
                         }
                     }
                     if subscribed_uris.contains("maint://config/extensions") {
@@ -690,7 +710,7 @@ fn collect_updated_resource_notifications(
                         }
                     }
                 }
-                "maint_zones" => {
+                "maint_storage_policy" => {
                     for u in [
                         "maint://config/zones",
                         "maint://config/rules",
@@ -702,21 +722,18 @@ fn collect_updated_resource_notifications(
                         }
                     }
                 }
-                "maint_net_config" => {
-                    for u in [
-                        "maint://config/target/network",
-                        "maint://config/target/policy",
-                        "maint://config/domains",
-                    ] {
-                        if subscribed_uris.contains(u) {
-                            notify_uris.insert(u.to_owned());
-                        }
-                    }
-                }
                 _ => {}
             }
         }
-        if tool_ok && name == "maint_audit" {
+        let call_action = req
+            .pointer("/params/arguments/action")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if tool_ok
+            && name == "maint_observe"
+            && (call_action == "audit"
+                || (call_action.is_empty() && req.pointer("/params/arguments/target").is_none()))
+        {
             for u in [
                 "maint://reports/audit-latest",
                 "maint://reports/audit-history",
@@ -727,24 +744,19 @@ fn collect_updated_resource_notifications(
                     notify_uris.insert(u.to_owned());
                 }
             }
-        } else if tool_ok && name == "maint_daemon_reload" {
+        } else if tool_ok && name == "maint_control_plane" && call_action == "daemon.reload" {
             for u in ["maint://runtime/daemons", "maint://telemetry/endpoints"] {
                 if subscribed_uris.contains(u) {
                     notify_uris.insert(u.to_owned());
                 }
             }
-        } else if mutating_completed
-            && matches!(
-                name,
-                "maint_maintain" | "maint_apply_plan" | "maint_rollback_plan"
-            )
-        {
+        } else if mutating_completed && name == "maint_remediate" && call_action != "plan" {
             for u in subscribed_uris {
                 if u.starts_with("maint://reports/") || u.starts_with("maint://analytics/") {
                     notify_uris.insert(u.clone());
                 }
             }
-        } else if tool_ok && name == "maint_reports" {
+        } else if tool_ok && name == "maint_telemetry" {
             let kind = req
                 .pointer("/params/arguments/kind")
                 .and_then(Value::as_str)

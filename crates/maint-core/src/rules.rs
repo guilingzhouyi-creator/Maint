@@ -2,8 +2,8 @@ use crate::capabilities::CapabilityRegistry;
 use crate::config::ScanZoneCfg;
 use crate::error::{MaintError, Result};
 use crate::pal::{ClockPort, DirEntryMeta, FileSystemPort};
+use crate::pool::{global_regex_pool, CompiledRegex};
 use chrono::Duration;
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -347,8 +347,10 @@ pub struct AcPatternMatcher<T: Copy> {
 }
 
 impl<T: Copy> AcPatternMatcher<T> {
-    /// Build an ASCII case-insensitive automaton pairing each needle with its metadata tag.
-    pub fn build_ascii_ci<'a>(items: impl IntoIterator<Item = (&'a str, T)>) -> Option<Self> {
+    fn build_with<'a>(
+        items: impl IntoIterator<Item = (&'a str, T)>,
+        ascii_ci: bool,
+    ) -> Option<Self> {
         let mut patterns = Vec::new();
         let mut tags = Vec::new();
         for (pat, tag) in items {
@@ -358,10 +360,20 @@ impl<T: Copy> AcPatternMatcher<T> {
             }
         }
         let ac = aho_corasick::AhoCorasickBuilder::new()
-            .ascii_case_insensitive(true)
+            .ascii_case_insensitive(ascii_ci)
             .build(patterns)
             .ok()?;
         Some(Self { ac, tags })
+    }
+
+    /// Build a case-sensitive exact automaton pairing each needle with its metadata tag.
+    pub fn build_exact<'a>(items: impl IntoIterator<Item = (&'a str, T)>) -> Option<Self> {
+        Self::build_with(items, false)
+    }
+
+    /// Build an ASCII case-insensitive automaton pairing each needle with its metadata tag.
+    pub fn build_ascii_ci<'a>(items: impl IntoIterator<Item = (&'a str, T)>) -> Option<Self> {
+        Self::build_with(items, true)
     }
 
     /// Return `true` when any compiled pattern matches inside `haystack`.
@@ -790,14 +802,15 @@ pub fn is_valid_registry_id(raw: &str) -> bool {
 pub fn validate_matcher_spec(matcher: &RuleMatcherSpec, label: &str) -> Result<()> {
     match matcher {
         RuleMatcherSpec::AgedEntries { exclude_regex, .. }
-            if !exclude_regex.trim().is_empty() && Regex::new(exclude_regex).is_err() =>
+            if !exclude_regex.trim().is_empty()
+                && global_regex_pool().get_or_compile(exclude_regex).is_err() =>
         {
             return Err(MaintError::InvalidConfig(format!(
                 "invalid excludeRegex in {label}: {exclude_regex}"
             )));
         }
         RuleMatcherSpec::VersionedSubdirs { regex, .. }
-            if !regex.trim().is_empty() && Regex::new(regex).is_err() =>
+            if !regex.trim().is_empty() && global_regex_pool().get_or_compile(regex).is_err() =>
         {
             return Err(MaintError::InvalidConfig(format!(
                 "invalid version regex in {label}: {regex}"
@@ -813,7 +826,11 @@ pub fn validate_matcher_spec(matcher: &RuleMatcherSpec, label: &str) -> Result<(
                     "AgedLogsAndBackups in {label} requires non-empty extensions"
                 )));
             }
-            if !exclude_path_regex.trim().is_empty() && Regex::new(exclude_path_regex).is_err() {
+            if !exclude_path_regex.trim().is_empty()
+                && global_regex_pool()
+                    .get_or_compile(exclude_path_regex)
+                    .is_err()
+            {
                 return Err(MaintError::InvalidConfig(format!(
                     "invalid excludePathRegex in {label}: {exclude_path_regex}"
                 )));
@@ -1138,7 +1155,7 @@ pub fn eval_aged_entries(
     clock: &dyn ClockPort,
     dir: &Path,
     min_age_days: u32,
-    exclude_rx: Option<&Regex>,
+    exclude_rx: Option<&CompiledRegex>,
 ) -> Vec<DirEntryMeta> {
     let Ok(entries) = fs.read_dir_entries(dir) else {
         return Vec::new();
@@ -1171,7 +1188,7 @@ pub fn eval_keep_newest_subdirs(
 pub fn eval_versioned_subdirs(
     fs: &dyn FileSystemPort,
     dir: &Path,
-    name_rx: &Regex,
+    name_rx: &CompiledRegex,
     min_count: usize,
     numeric_tail: bool,
 ) -> Vec<DirEntryMeta> {
@@ -1180,11 +1197,19 @@ pub fn eval_versioned_subdirs(
     };
     let mut groups: HashMap<String, Vec<(Vec<u64>, DirEntryMeta)>> = HashMap::new();
     for ent in entries.into_iter().filter(|e| e.is_dir) {
-        if let Some(caps) = name_rx.captures(&ent.name) {
+        #[cfg(feature = "regex-rules")]
+        let cap_opt: Option<(String, &str)> = name_rx.captures(&ent.name).map(|caps| {
             let key = caps
                 .get(1)
                 .map_or_else(|| ent.name.clone(), |m| m.as_str().to_ascii_lowercase());
             let ver_s = caps.get(2).map_or("", |m| m.as_str());
+            (key, ver_s)
+        });
+        #[cfg(not(feature = "regex-rules"))]
+        let cap_opt: Option<(String, &str)> = name_rx
+            .versioned_captures(&ent.name)
+            .map(|(pre, ver_s)| (pre.to_ascii_lowercase(), ver_s));
+        if let Some((key, ver_s)) = cap_opt {
             let ver_vec: Vec<u64> = if numeric_tail {
                 ver_s.parse::<u64>().map(|n| vec![n]).unwrap_or_default()
             } else {
@@ -1220,7 +1245,7 @@ pub fn eval_zombie_empty_dirs(
     clock: &dyn ClockPort,
     dir: &Path,
     min_age_hours: u32,
-    exclude_rx: Option<&Regex>,
+    exclude_rx: Option<&CompiledRegex>,
 ) -> Vec<DirEntryMeta> {
     let Ok(entries) = fs.read_dir_entries(dir) else {
         return Vec::new();
@@ -1323,7 +1348,9 @@ mod tests {
         fs.insert_dir_entry(r"Z:\Temp", "fresh_dir", true, 0, now - Duration::days(2));
         fs.insert_dir_entry(r"Z:\Temp", "dsh-agent", true, 0, now - Duration::days(30));
 
-        let rx = Regex::new(r"^(dsh-|commandcode)").ok();
+        let rx = global_regex_pool()
+            .get_or_compile(r"^(dsh-|commandcode)")
+            .ok();
         let aged = eval_aged_entries(&fs, &clock, Path::new(r"Z:\Temp"), 7, rx.as_ref());
         assert_eq!(aged.len(), 1);
         assert_eq!(aged[0].name, "old_dir");
@@ -1331,7 +1358,7 @@ mod tests {
         fs.insert_dir_entry(r"Z:\pw", "chromium-1140", true, 10, now - Duration::days(5));
         fs.insert_dir_entry(r"Z:\pw", "chromium-1155", true, 10, now - Duration::days(1));
         fs.insert_dir_entry(r"Z:\pw", "ffmpeg-1010", true, 10, now - Duration::days(3));
-        let Ok(pw_rx) = Regex::new(r"^(.*)-(\d+)$") else {
+        let Ok(pw_rx) = global_regex_pool().get_or_compile(r"^(.*)-(\d+)$") else {
             return;
         };
         let stale_pw = eval_versioned_subdirs(&fs, Path::new(r"Z:\pw"), &pw_rx, 2, true);

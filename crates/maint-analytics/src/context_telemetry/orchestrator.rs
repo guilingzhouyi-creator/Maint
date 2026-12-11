@@ -1,6 +1,6 @@
 use super::probes::{
-    audit_global_context_with_cfg, audit_magpie_and_mcp_with_cfg, audit_system_and_gc_state,
-    audit_workspace_context, expand_home_path, GlobalContextAudit, MagpieMcpAudit, SystemSyncAudit,
+    audit_global_and_magpie_single_pass, audit_system_and_gc_state, audit_workspace_context,
+    expand_home_path, DupPluginEntry, GlobalContextAudit, MagpieMcpAudit, SystemSyncAudit,
     CONTEXT_SCHEMA_VERSION,
 };
 use super::rtk::{audit_rtk_leaks_with_cfg, RtkLeaksAudit};
@@ -9,11 +9,11 @@ use maint_core::config::Policy;
 use maint_core::error::Result;
 use maint_core::math::round_n;
 use maint_core::sync::write_atomic_utf8;
-use serde::Serialize;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct SkillUsageRow {
     pub name: String,
     #[serde(rename = "mdBytes")]
@@ -27,7 +27,8 @@ pub struct SkillUsageRow {
     pub sessions: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct SubagentUsageRow {
     pub preset: String,
     pub calls30d: usize,
@@ -36,7 +37,8 @@ pub struct SubagentUsageRow {
     pub sessions: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ColdMcpRow {
     pub server: String,
     pub calls30d: usize,
@@ -44,7 +46,7 @@ pub struct ColdMcpRow {
     pub calls_all: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextConstraint {
     pub id: String,
     pub pass: bool,
@@ -53,7 +55,82 @@ pub struct ContextConstraint {
     pub detail: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct WorkspaceSummary {
+    pub exists: bool,
+    pub path: String,
+    #[serde(rename = "agentsMdBytes")]
+    pub agents_md_bytes: u64,
+    #[serde(rename = "agentsMdKb")]
+    pub agents_md_kb: f64,
+    #[serde(rename = "skillsCount")]
+    pub skills_count: usize,
+    #[serde(rename = "skillsMdBytes")]
+    pub skills_md_bytes: u64,
+    #[serde(rename = "skillsFrontmatterChars")]
+    pub skills_frontmatter_chars: usize,
+    #[serde(rename = "subagentPresetsCount")]
+    pub subagent_presets_count: usize,
+    #[serde(rename = "subagentPresets")]
+    pub subagent_presets: Vec<String>,
+    #[serde(rename = "subagentMdBytes")]
+    pub subagent_md_bytes: u64,
+    #[serde(rename = "duplicateRuntimePlugins")]
+    pub duplicate_runtime_plugins: Vec<DupPluginEntry>,
+    #[serde(rename = "mcpServers")]
+    pub mcp_servers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ContextTotals {
+    #[serde(rename = "alwaysOnRulesBytes")]
+    pub always_on_rules_bytes: u64,
+    #[serde(rename = "alwaysOnRulesKb")]
+    pub always_on_rules_kb: f64,
+    #[serde(rename = "duplicateRuntimePluginsCount")]
+    pub duplicate_runtime_plugins_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct TelemetryMetrics {
+    #[serde(rename = "sessionsTotal")]
+    pub sessions_total: usize,
+    #[serde(rename = "sessions30d")]
+    pub sessions_30d: usize,
+    #[serde(rename = "steps30d")]
+    pub steps_30d: usize,
+    #[serde(rename = "avgInputTokens30d")]
+    pub avg_input_tokens_30d: i64,
+    #[serde(rename = "avgCacheReadTokens30d")]
+    pub avg_cache_read_tokens_30d: i64,
+    #[serde(rename = "cacheHitRatioPct30d")]
+    pub cache_hit_ratio_pct_30d: f64,
+    #[serde(rename = "agyFastCalls30d")]
+    pub agy_fast_calls_30d: usize,
+    #[serde(rename = "agyFastLogicalOps30d")]
+    pub agy_fast_logical_ops_30d: usize,
+    #[serde(rename = "agyFastCliCalls30d")]
+    pub agy_fast_cli_calls_30d: usize,
+    #[serde(rename = "agyFastAvgPack30d")]
+    pub agy_fast_avg_pack_30d: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ContextCandidates {
+    #[serde(rename = "coldSkills")]
+    pub cold_skills: Vec<SkillUsageRow>,
+    #[serde(rename = "coldSubagents")]
+    pub cold_subagents: Vec<SubagentUsageRow>,
+    #[serde(rename = "coldMcpServers")]
+    pub cold_mcp_servers: Vec<ColdMcpRow>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct ContextTelemetryReport {
     #[serde(rename = "schemaVersion")]
     pub schema_version: u32,
@@ -70,14 +147,14 @@ pub struct ContextTelemetryReport {
     pub magpie: MagpieMcpAudit,
     #[serde(rename = "systemSync")]
     pub system_sync: SystemSyncAudit,
-    pub workspace: Value,
-    pub totals: Value,
-    pub telemetry: Value,
+    pub workspace: WorkspaceSummary,
+    pub totals: ContextTotals,
+    pub telemetry: TelemetryMetrics,
     #[serde(rename = "skillUsage")]
     pub skill_usage: Vec<SkillUsageRow>,
     #[serde(rename = "subagentUsage")]
     pub subagent_usage: Vec<SubagentUsageRow>,
-    pub candidates: Value,
+    pub candidates: ContextCandidates,
     #[serde(rename = "rulesHealthy")]
     pub rules_healthy: bool,
     pub recommendations: Vec<String>,
@@ -131,16 +208,20 @@ pub fn build_context_analytics(
         .unwrap_or_else(|_| home.join("AppData").join("Roaming"));
     let effective_adapters =
         crate::discovery::resolve_effective_adapters_for_home(Some(policy), home, &roam_app, None);
-    let glob_ctx = audit_global_context_with_cfg(home, cg);
+    let (glob_ctx, magpie_ctx) = audit_global_and_magpie_single_pass(home, cg, &effective_adapters);
     let ws_ctx = audit_workspace_context(&ws_root);
     let rtk_ctx = audit_rtk_leaks_with_cfg(rolling_days, cg);
-    let magpie_ctx = audit_magpie_and_mcp_with_cfg(home, cg, &effective_adapters);
     let sys_ctx = audit_system_and_gc_state(out_dir);
 
     let op = maint_core::OutPaths::new(out_dir);
     let cache_path = op.context_cache();
-    let (agg, parsed_fresh) =
-        collect_transcript_telemetry(home, policy, &cache_path, rolling_days, recent_days);
+    let (agg, parsed_fresh) = collect_transcript_telemetry(
+        home,
+        &effective_adapters,
+        &cache_path,
+        rolling_days,
+        recent_days,
+    );
 
     let steps30 = agg.steps_30d as i64;
     let avg_in = if steps30 > 0 {
@@ -175,19 +256,17 @@ pub fn build_context_analytics(
     let mut skill_usage = Vec::new();
     let mut cold_skills = Vec::new();
     for sk in &ws_ctx.skills {
-        let r30 = *agg.skill_30d.get(&sk.name).unwrap_or(&0);
-        let r14 = *agg.skill_14d.get(&sk.name).unwrap_or(&0);
-        let rall = *agg.skill_all.get(&sk.name).unwrap_or(&0);
+        let st = agg.skill_stats(&sk.name);
         let row = SkillUsageRow {
             name: sk.name.clone(),
             md_bytes: sk.md_bytes,
             desc_chars: sk.desc_chars,
-            reads30d: r30,
-            reads14d: r14,
-            reads_all: rall,
-            sessions: *agg.skill_sessions.get(&sk.name).unwrap_or(&0),
+            reads30d: st.r30d,
+            reads14d: st.r14d,
+            reads_all: st.all,
+            sessions: st.sessions,
         };
-        if r30 <= max_cold_sk && sk.md_bytes >= cold_sk_min_bytes {
+        if st.r30d <= max_cold_sk && sk.md_bytes >= cold_sk_min_bytes {
             cold_skills.push(row.clone());
         }
         skill_usage.push(row);
@@ -202,15 +281,14 @@ pub fn build_context_analytics(
     let mut sub_usage = Vec::new();
     let mut cold_subagents = Vec::new();
     for p in &ws_ctx.subagent_presets {
-        let c30 = *agg.sub_30d.get(p).unwrap_or(&0);
-        let call = *agg.sub_all.get(p).unwrap_or(&0);
+        let st = agg.sub_stats(p);
         let row = SubagentUsageRow {
             preset: p.clone(),
-            calls30d: c30,
-            calls_all: call,
-            sessions: *agg.sub_sessions.get(p).unwrap_or(&0),
+            calls30d: st.r30d,
+            calls_all: st.all,
+            sessions: st.sessions,
         };
-        if c30 <= cold_sub_max && call <= cold_sub_max {
+        if st.r30d <= cold_sub_max && st.all <= cold_sub_max {
             cold_subagents.push(row.clone());
         }
         sub_usage.push(row);
@@ -225,18 +303,7 @@ pub fn build_context_analytics(
     let mut cold_mcps = Vec::new();
     for m in &ws_ctx.mcp_servers {
         let ml = m.to_ascii_lowercase();
-        let c30: usize = agg
-            .mcp_30d
-            .iter()
-            .filter(|(k, _)| k.to_ascii_lowercase().contains(&ml))
-            .map(|(_, v)| *v)
-            .sum();
-        let call: usize = agg
-            .mcp_all
-            .iter()
-            .filter(|(k, _)| k.to_ascii_lowercase().contains(&ml))
-            .map(|(_, v)| *v)
-            .sum();
+        let (c30, call) = agg.sum_mcp_matching(&ml);
         if c30 <= cold_mcp_max {
             cold_mcps.push(ColdMcpRow {
                 server: m.clone(),
@@ -355,20 +422,28 @@ pub fn build_context_analytics(
         }
     }
 
-    let ws_val = json!({
-        "exists": ws_ctx.exists,
-        "path": ws_ctx.path,
-        "agentsMdBytes": ws_ctx.agents_md_bytes,
-        "agentsMdKb": ws_ctx.agents_md_kb,
-        "skillsCount": ws_ctx.skills_count,
-        "skillsMdBytes": ws_ctx.skills_md_bytes,
-        "skillsFrontmatterChars": ws_ctx.skills_frontmatter_chars,
-        "subagentPresetsCount": ws_ctx.subagent_presets_count,
-        "subagentPresets": ws_ctx.subagent_presets,
-        "subagentMdBytes": ws_ctx.subagent_md_bytes,
-        "duplicateRuntimePlugins": ws_ctx.duplicate_runtime_plugins,
-        "mcpServers": ws_ctx.mcp_servers,
-    });
+    let agy_fast_avg_pack_30d = if agg.agy_fast_calls_30d > 0 {
+        round_n(
+            agg.agy_fast_ops_30d as f64 / agg.agy_fast_calls_30d as f64,
+            2,
+        )
+    } else {
+        0.0
+    };
+    let workspace = WorkspaceSummary {
+        exists: ws_ctx.exists,
+        path: ws_ctx.path,
+        agents_md_bytes: ws_ctx.agents_md_bytes,
+        agents_md_kb: ws_ctx.agents_md_kb,
+        skills_count: ws_ctx.skills_count,
+        skills_md_bytes: ws_ctx.skills_md_bytes,
+        skills_frontmatter_chars: ws_ctx.skills_frontmatter_chars,
+        subagent_presets_count: ws_ctx.subagent_presets_count,
+        subagent_presets: ws_ctx.subagent_presets,
+        subagent_md_bytes: ws_ctx.subagent_md_bytes,
+        duplicate_runtime_plugins: ws_ctx.duplicate_runtime_plugins,
+        mcp_servers: ws_ctx.mcp_servers,
+    };
 
     let report = ContextTelemetryReport {
         schema_version: CONTEXT_SCHEMA_VERSION,
@@ -380,35 +455,31 @@ pub fn build_context_analytics(
         rtk: rtk_ctx,
         magpie: magpie_ctx,
         system_sync: sys_ctx,
-        workspace: ws_val,
-        totals: json!({
-            "alwaysOnRulesBytes": total_rules_bytes,
-            "alwaysOnRulesKb": total_rules_kb,
-            "duplicateRuntimePluginsCount": dup_count,
-        }),
-        telemetry: json!({
-            "sessionsTotal": agg.sessions_total,
-            "sessions30d": agg.sessions_30d,
-            "steps30d": agg.steps_30d,
-            "avgInputTokens30d": avg_in,
-            "avgCacheReadTokens30d": avg_cache,
-            "cacheHitRatioPct30d": hit_pct,
-            "agyFastCalls30d": agg.agy_fast_calls_30d,
-            "agyFastLogicalOps30d": agg.agy_fast_ops_30d,
-            "agyFastCliCalls30d": agg.agy_fast_cli_30d,
-            "agyFastAvgPack30d": if agg.agy_fast_calls_30d > 0 {
-                round_n(agg.agy_fast_ops_30d as f64 / agg.agy_fast_calls_30d as f64, 2)
-            } else {
-                0.0
-            },
-        }),
+        workspace,
+        totals: ContextTotals {
+            always_on_rules_bytes: total_rules_bytes,
+            always_on_rules_kb: total_rules_kb,
+            duplicate_runtime_plugins_count: dup_count,
+        },
+        telemetry: TelemetryMetrics {
+            sessions_total: agg.sessions_total,
+            sessions_30d: agg.sessions_30d,
+            steps_30d: agg.steps_30d,
+            avg_input_tokens_30d: avg_in,
+            avg_cache_read_tokens_30d: avg_cache,
+            cache_hit_ratio_pct_30d: hit_pct,
+            agy_fast_calls_30d: agg.agy_fast_calls_30d,
+            agy_fast_logical_ops_30d: agg.agy_fast_ops_30d,
+            agy_fast_cli_calls_30d: agg.agy_fast_cli_30d,
+            agy_fast_avg_pack_30d,
+        },
         skill_usage,
         subagent_usage: sub_usage,
-        candidates: json!({
-            "coldSkills": cold_skills,
-            "coldSubagents": cold_subagents,
-            "coldMcpServers": cold_mcps,
-        }),
+        candidates: ContextCandidates {
+            cold_skills,
+            cold_subagents,
+            cold_mcp_servers: cold_mcps,
+        },
         rules_healthy,
         recommendations: recs,
     };

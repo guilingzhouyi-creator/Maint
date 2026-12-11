@@ -3,6 +3,7 @@ mod agent_ops;
 mod bench_baseline;
 mod cli_args;
 mod cli_dispatch;
+mod cli_parser;
 mod dispatch_admin;
 mod mcp_server;
 #[cfg(feature = "dev-ops")]
@@ -14,7 +15,6 @@ mod ops_companion;
 mod ops_compat;
 mod ops_config;
 mod ops_config_doctor;
-mod ops_config_migrate;
 mod ops_deploy;
 #[cfg(feature = "dev-ops")]
 mod ops_git;
@@ -29,7 +29,6 @@ mod uac_worker;
 #[cfg(feature = "dev-ops")]
 mod zip_bundle;
 
-use clap::Parser;
 use cli_args::{Cli, Cmd};
 use cli_dispatch::run_cli;
 use maint_win32::os_env::enable_utf8_console;
@@ -43,13 +42,13 @@ pub fn run_cli_entrypoint() -> i32 {
         Ok(c) => c,
         Err(err) => {
             if !err.use_stderr() {
-                let _ = err.print();
+                err.print();
                 return 0;
             }
             return if pre_wants_json {
                 emit_parse_error(&err.to_string(), true)
             } else {
-                let _ = err.print();
+                err.print();
                 30
             };
         }
@@ -75,7 +74,6 @@ pub fn run_cli_entrypoint() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::cli_args::Cli;
-    use clap::Parser;
     use maint_win32::os_env::decode_win_cli_bytes_with_codepages;
 
     #[test]

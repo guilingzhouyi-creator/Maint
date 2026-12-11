@@ -169,11 +169,15 @@ mod tests {
         let td = tempfile::tempdir().ok();
         assert!(td.is_some());
         if let Some(dir) = td {
-            let ports_json = json!({
-                "schema": 3,
-                "retired": [{ "port": 34011, "was": "old proxy" }]
+            let net_json = json!({
+                "schema": 1,
+                "ports": {
+                    "retired": [{ "port": 34011, "was": "old proxy" }]
+                }
             });
-            let _ = write_atomic_utf8(&dir.path().join("ports.json"), &ports_json.to_string());
+            let cfg_dir = dir.path().join("config");
+            let _ = std::fs::create_dir_all(&cfg_dir);
+            let _ = write_atomic_utf8(&cfg_dir.join("network.json"), &net_json.to_string());
             let _ = write_atomic_utf8(
                 &dir.path().join("AGENTS.md"),
                 "# Bad\n> 最后验证：2026-11-30\nListening on 127.0.0.1:34011 and file:///C:/bad TODO [broken](docs/missing.md) §H999\n",

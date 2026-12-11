@@ -14,8 +14,7 @@ workspace = true
 
 [features]
 default = []
-sqlite-sessions = ["maint-core/sqlite", "dep:rusqlite", "dep:zstd", "dep:fastcdc"]
-zstd-dict-train = ["zstd/zdict_builder"]
+sqlite-sessions = ["maint-core/sqlite", "dep:rusqlite", "dep:ruzstd", "dep:fastcdc"]
 
 [dependencies]
 maint-core.workspace = true
@@ -29,7 +28,7 @@ regex.workspace = true
 rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-zstd = { workspace = true, optional = true }
+ruzstd = { workspace = true, optional = true }
 
 [dev-dependencies]
 maint-core = { workspace = true, features = ["testing", "dev-ops"] }

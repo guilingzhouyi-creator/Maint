@@ -1,19 +1,20 @@
 use super::protobuf_db::stat_file_ntfs;
-use crate::sessions_core::{decode_uri_or_path, parse_ts_flex, SubagentDescriptorMeta};
+use crate::sessions_core::{
+    decode_uri_or_path, parse_ts_i64, parse_ts_str, SubagentDescriptorMeta,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub(super) struct BrainSubagentDescriptor {
+pub struct BrainSubagentDescriptor {
     pub conversation_id: String,
     pub meta: SubagentDescriptorMeta,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(super) struct BrainWalkResult {
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BrainWalkResult {
     pub logical: u64,
     pub physical: u64,
     pub files: u64,
@@ -39,47 +40,37 @@ pub(super) struct BrainWalkResult {
     pub subagent_descriptors: Vec<BrainSubagentDescriptor>,
 }
 
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct RawSubagentDescInner {
+    type_name: String,
+    role: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct RawSubagentDescFile {
+    conversation_id: String,
+    subagent_descriptor: Option<RawSubagentDescInner>,
+    state: String,
+    spawn_step_index: usize,
+}
+
 fn parse_subagent_descriptor_json(path: &Path) -> Option<BrainSubagentDescriptor> {
     let raw = std::fs::read(path).ok()?;
-    let val: Value = serde_json::from_slice(&raw).ok()?;
-    let cid = val
-        .get("conversationId")
-        .and_then(Value::as_str)?
-        .trim()
-        .to_ascii_lowercase();
+    let parsed: RawSubagentDescFile = serde_json::from_slice(&raw).ok()?;
+    let cid = parsed.conversation_id.trim().to_ascii_lowercase();
     if cid.is_empty() {
         return None;
     }
-    let desc = val.get("subagentDescriptor");
-    let type_name = desc
-        .and_then(|d| d.get("typeName"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    let role_label = desc
-        .and_then(|d| d.get("role"))
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    let state = val
-        .get("state")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    let spawn_step_index = val
-        .get("spawnStepIndex")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as usize;
+    let desc = parsed.subagent_descriptor.unwrap_or_default();
     Some(BrainSubagentDescriptor {
         conversation_id: cid,
         meta: SubagentDescriptorMeta {
-            type_name,
-            role_label,
-            state,
-            spawn_step_index,
+            type_name: desc.type_name.trim().to_owned(),
+            role_label: desc.role.trim().to_owned(),
+            state: parsed.state.trim().to_owned(),
+            spawn_step_index: parsed.spawn_step_index,
         },
     })
 }
@@ -399,13 +390,11 @@ pub(super) fn parse_agy_summaries(summaries_db: &Path) -> HashMap<String, AgySum
                 let cid_s = cid.to_ascii_lowercase();
                 let mut uris = Vec::new();
                 if let Some(wr) = w_raw.filter(|s| !s.trim().is_empty()) {
-                    if let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&wr) {
-                        for x in arr {
-                            if let Some(xs) = x.as_str() {
-                                let dec = decode_uri_or_path(xs);
-                                if !dec.is_empty() {
-                                    uris.push(dec);
-                                }
+                    if let Ok(arr) = serde_json::from_str::<Vec<String>>(&wr) {
+                        for xs in &arr {
+                            let dec = decode_uri_or_path(xs);
+                            if !dec.is_empty() {
+                                uris.push(dec);
                             }
                         }
                     } else {
@@ -423,9 +412,7 @@ pub(super) fn parse_agy_summaries(summaries_db: &Path) -> HashMap<String, AgySum
                 let is_arch = st_str.to_ascii_lowercase().contains("archiv"); // typos:ignore
                 let is_pinned = raw_blob.as_deref().is_some_and(check_pb_pinned);
                 let lmt_f = match lmt_v {
-                    rusqlite::types::Value::Integer(i) => {
-                        parse_ts_flex(Some(&Value::Number(i.into())))
-                    }
+                    rusqlite::types::Value::Integer(i) => parse_ts_i64(i),
                     rusqlite::types::Value::Real(f) => {
                         if f > 1e12 {
                             f / 1000.0
@@ -433,7 +420,7 @@ pub(super) fn parse_agy_summaries(summaries_db: &Path) -> HashMap<String, AgySum
                             f
                         }
                     }
-                    rusqlite::types::Value::Text(s) => parse_ts_flex(Some(&Value::String(s))),
+                    rusqlite::types::Value::Text(s) => parse_ts_str(&s),
                     _ => 0.0,
                 };
                 let pid_clean = pid.unwrap_or_default().to_ascii_lowercase();

@@ -468,7 +468,7 @@ pub(crate) fn tick_monitored_tasks(
         for c in &ctx.policy.companion_supervisors {
             if c.enabled
                 && ctx.companion_slots.get(&c.id).is_some_and(|sl| {
-                    sl.eval.managed_running
+                    sl.managed.phase == LifecyclePhase::Healthy
                         && !sl.last_paused
                         && sl.managed.circuit.state != CircuitStateKind::Open
                 })

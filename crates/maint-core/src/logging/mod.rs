@@ -1099,34 +1099,27 @@ pub fn rotate_log_file_defer_compress(
     }
     LOG_ROTATIONS.fetch_add(1, Ordering::Relaxed);
 
-    let arch_rx_str = format!(
-        r"^{}\.\d{{8}}[-T]\d{{6}}(?:-\d+)?Z?{}(?:\.gz|\.pending)?$",
-        regex::escape(&stem),
-        regex::escape(&ext)
-    );
-    if let Ok(rx) = crate::global_regex_pool().get_or_compile(&arch_rx_str) {
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            let mut matched: Vec<(std::time::SystemTime, PathBuf)> = entries
-                .filter_map(|e| e.ok())
-                .filter_map(|e| {
-                    let p = e.path();
-                    let name = p.file_name()?.to_string_lossy().into_owned();
-                    if rx.is_match(&name) {
-                        let m = e
-                            .metadata()
-                            .ok()
-                            .and_then(|md| md.modified().ok())
-                            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                        Some((m, p))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            matched.sort_by_key(|a| std::cmp::Reverse(a.0));
-            for (_, p) in matched.into_iter().skip(keep_archives) {
-                let _ = std::fs::remove_file(p);
-            }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        let mut matched: Vec<(std::time::SystemTime, PathBuf)> = entries
+            .filter_map(|e| e.ok())
+            .filter_map(|e| {
+                let p = e.path();
+                let name = p.file_name()?.to_string_lossy();
+                if matches_rotated_archive_name(&name, &stem, &ext, true) {
+                    let m = e
+                        .metadata()
+                        .ok()
+                        .and_then(|md| md.modified().ok())
+                        .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    Some((m, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        matched.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, p) in matched.into_iter().skip(keep_archives) {
+            let _ = std::fs::remove_file(p);
         }
     }
     Ok(Some(dest))
@@ -1306,12 +1299,130 @@ pub fn read_any_log_lines(path: &Path) -> Result<Vec<String>> {
     Ok(lines)
 }
 
+/// Match rotated shard filenames (`<stem>.YYYYMMDD[-T]HHMMSS(-N)?Z?<ext>(.gz|.pending)?` or `-stamp` form).
+#[must_use]
+pub fn matches_rotated_archive_name(
+    name: &str,
+    stem: &str,
+    ext: &str,
+    allow_pending: bool,
+) -> bool {
+    let Some(mut rest) = name.strip_prefix(stem) else {
+        return false;
+    };
+    let dash_mode = if let Some(r) = rest.strip_prefix('.') {
+        rest = r;
+        false
+    } else if !allow_pending && rest.starts_with('-') {
+        rest = &rest[1..];
+        true
+    } else {
+        return false;
+    };
+    let rb = rest.as_bytes();
+    if rb.len() < 15
+        || !rb[..8].iter().all(u8::is_ascii_digit)
+        || !matches!(rb[8], b'-' | b'T')
+        || !rb[9..15].iter().all(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    let mut i = 15;
+    if rb.get(i) == Some(&b'-') {
+        let j = i + 1;
+        let mut k = j;
+        while k < rb.len() && rb[k].is_ascii_digit() {
+            k += 1;
+        }
+        if k == j {
+            return false;
+        }
+        i = k;
+    }
+    if rb.get(i) == Some(&b'Z') {
+        i += 1;
+    }
+    let tail = &rest[i..];
+    let after_ext = if dash_mode {
+        tail.strip_prefix(".log").or_else(|| tail.strip_prefix(ext))
+    } else {
+        tail.strip_prefix(ext)
+    };
+    let Some(suffix) = after_ext else {
+        return false;
+    };
+    if allow_pending {
+        suffix.is_empty() || suffix == ".gz" || suffix == ".pending"
+    } else {
+        suffix == ".gz"
+    }
+}
+
+/// Parse UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SS(.frac)?Z`) fast in pure bytes without chrono format strings.
+#[must_use]
+pub fn parse_iso_utc_z_fast(s: &str) -> Option<DateTime<Utc>> {
+    let bs = s.trim().as_bytes();
+    if bs.len() < 19
+        || !bs[..4].iter().all(u8::is_ascii_digit)
+        || bs[4] != b'-'
+        || !bs[5..7].iter().all(u8::is_ascii_digit)
+        || bs[7] != b'-'
+        || !bs[8..10].iter().all(u8::is_ascii_digit)
+        || !matches!(bs[10], b'T' | b' ')
+        || !bs[11..13].iter().all(u8::is_ascii_digit)
+        || bs[13] != b':'
+        || !bs[14..16].iter().all(u8::is_ascii_digit)
+        || bs[16] != b':'
+        || !bs[17..19].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let d2 = |off: usize| -> Option<u32> {
+        Some(u32::from(bs[off] - b'0') * 10 + u32::from(bs[off + 1] - b'0'))
+    };
+    let y: i32 = std::str::from_utf8(&bs[..4]).ok()?.parse().ok()?;
+    let m = d2(5)?;
+    let d = d2(8)?;
+    let hh = d2(11)?;
+    let mm = d2(14)?;
+    let ss = d2(17)?;
+    let mut p = 19;
+    let mut nanos = 0u32;
+    if bs.get(p) == Some(&b'.') {
+        p += 1;
+        let fstart = p;
+        let mut pow = 100_000_000u32;
+        while p < bs.len() && bs[p].is_ascii_digit() {
+            if pow > 0 {
+                nanos += u32::from(bs[p] - b'0') * pow;
+                pow /= 10;
+            }
+            p += 1;
+        }
+        if p == fstart {
+            return None;
+        }
+    }
+    if p < bs.len() {
+        if bs[p] == b'Z' && p + 1 == bs.len() {
+            // UTC Z
+        } else {
+            return None;
+        }
+    }
+    let naive = chrono::NaiveDate::from_ymd_opt(y, m, d)?.and_hms_nano_opt(hh, mm, ss, nanos)?;
+    Some(Utc.from_utc_datetime(&naive))
+}
+
 /// Parse UTC ISO-8601 or `YYYY-MM-DD HH:MM:SS` timestamps strictly to `DateTime<Utc>`.
 #[must_use]
 pub fn parse_utc_datetime(raw: &str) -> Option<DateTime<Utc>> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
+    }
+    if let Some(dt) = parse_iso_utc_z_fast(s) {
+        return Some(dt);
     }
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return Some(dt.with_timezone(&Utc));
@@ -1328,45 +1439,76 @@ pub fn parse_utc_datetime(raw: &str) -> Option<DateTime<Utc>> {
             return Some(Utc.from_utc_datetime(&naive));
         }
     }
-    // Support `.NET DateTime` strings whose fractional second tail exceeds 9 digits before `Z`.
-    if let Some(stripped) = s.strip_suffix('Z') {
-        if let Some((head, frac)) = stripped.split_once('.') {
-            let truncated: String = frac.chars().take(9).collect();
-            let cand = format!("{head}.{truncated}");
-            if let Ok(naive) = NaiveDateTime::parse_from_str(&cand, "%Y-%m-%dT%H:%M:%S%.f") {
-                return Some(Utc.from_utc_datetime(&naive));
-            }
-        }
-    }
     None
 }
 
 /// Extract UTC timestamp from JSON/text log line, falling back to `fallback`.
 #[must_use]
 pub fn get_line_utc(line: &str, fallback: DateTime<Utc>) -> DateTime<Utc> {
-    let json_ts = crate::static_regex!(
-        r#""ts"\s*:\s*"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}))""#
-    );
-    let any_ts = crate::static_regex!(
-        r"(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?)(Z|[+-]\d{2}:\d{2})?"
-    );
-    if let Some(caps) = json_ts.captures(line) {
-        if let Some(m) = caps.get(1) {
-            if let Some(dt) = parse_utc_datetime(m.as_str()) {
-                return dt;
+    let bs = line.as_bytes();
+    if let Some(ts_idx) = bs.windows(4).position(|w| w == br#""ts""#) {
+        let mut p = ts_idx + 4;
+        while p < bs.len() && bs[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if bs.get(p) == Some(&b':') {
+            p += 1;
+            while p < bs.len() && bs[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if bs.get(p) == Some(&b'"') {
+                let s_start = p + 1;
+                if let Some(end_rel) = bs[s_start..].iter().position(|&b| b == b'"') {
+                    if let Some(dt) = parse_utc_datetime(&line[s_start..s_start + end_rel]) {
+                        return dt;
+                    }
+                }
             }
         }
     }
-    if let Some(caps) = any_ts.captures(line) {
-        if let Some(base) = caps.get(1) {
-            let candidate = match caps.get(2) {
-                Some(tz) => format!("{}{}", base.as_str(), tz.as_str()),
-                None => base.as_str().to_owned(),
-            };
-            if let Some(dt) = parse_utc_datetime(&candidate) {
+    let mut i = 0usize;
+    while i + 19 <= bs.len() {
+        if bs[i].is_ascii_digit()
+            && bs[i..i + 4].iter().all(u8::is_ascii_digit)
+            && bs[i + 4] == b'-'
+            && bs[i + 5..i + 7].iter().all(u8::is_ascii_digit)
+            && bs[i + 7] == b'-'
+            && bs[i + 8..i + 10].iter().all(u8::is_ascii_digit)
+            && matches!(bs[i + 10], b'T' | b' ')
+            && bs[i + 11..i + 13].iter().all(u8::is_ascii_digit)
+            && bs[i + 13] == b':'
+            && bs[i + 14..i + 16].iter().all(u8::is_ascii_digit)
+            && bs[i + 16] == b':'
+            && bs[i + 17..i + 19].iter().all(u8::is_ascii_digit)
+        {
+            let mut end = i + 19;
+            if bs.get(end) == Some(&b'.') {
+                let mut f = end + 1;
+                while f < bs.len() && bs[f].is_ascii_digit() {
+                    f += 1;
+                }
+                if f > end + 1 {
+                    end = f;
+                }
+            }
+            if bs.get(end) == Some(&b'Z') {
+                end += 1;
+            } else if matches!(bs.get(end), Some(b'+' | b'-'))
+                && bs
+                    .get(end + 1..end + 3)
+                    .is_some_and(|d| d.iter().all(u8::is_ascii_digit))
+                && bs.get(end + 3) == Some(&b':')
+                && bs
+                    .get(end + 4..end + 6)
+                    .is_some_and(|d| d.iter().all(u8::is_ascii_digit))
+            {
+                end += 6;
+            }
+            if let Some(dt) = parse_utc_datetime(&line[i..end]) {
                 return dt;
             }
         }
+        i += 1;
     }
     fallback
 }

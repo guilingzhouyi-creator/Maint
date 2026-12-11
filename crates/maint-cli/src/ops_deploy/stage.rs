@@ -263,7 +263,6 @@ pub(super) struct StageDocsConfigsInput<'a> {
     pub staged_bins: Vec<StagedBinaryArtifact<'a>>,
     pub op_id: &'a str,
     pub prev_deployed_version: Option<&'a str>,
-    pub v14_mig: Option<&'a crate::ops_config_migrate::PreparedV14Migration>,
 }
 
 pub(super) fn stage_docs_configs_and_ledger(
@@ -279,7 +278,6 @@ pub(super) fn stage_docs_configs_and_ledger(
         staged_bins,
         op_id,
         prev_deployed_version,
-        v14_mig,
     } = input;
     let stage_bin = stage_dir.join(catalog::REL_BIN_DIR);
     let stage_cfg = stage_dir.join(catalog::REL_CONFIG_DIR);
@@ -505,9 +503,7 @@ pub(super) fn stage_docs_configs_and_ledger(
         opts,
         stage_dir,
         &stage_cfg,
-        v14_mig,
         &mut sync_pairs,
-        &mut remove_files,
         deploy_warnings,
     )?;
 
@@ -542,9 +538,7 @@ fn stage_configs_and_overlays(
     opts: &DeployOpts,
     stage_dir: &Path,
     stage_cfg: &Path,
-    v14_mig: Option<&crate::ops_config_migrate::PreparedV14Migration>,
     sync_pairs: &mut Vec<SyncPair>,
-    remove_files: &mut Vec<String>,
     deploy_warnings: &mut Vec<String>,
 ) -> anyhow::Result<()> {
     let mut cap = probe_capabilities(Some(stage_dir), opts.out_dir_override.as_deref());
@@ -582,31 +576,6 @@ fn stage_configs_and_overlays(
                     .to_string(),
             });
         }
-    } else if let Some(mig) = v14_mig.filter(|m| m.migration_needed) {
-        fs::create_dir_all(stage_cfg)?;
-        for (dst_abs, body) in &mig.writes {
-            if let Some(name) = dst_abs.file_name() {
-                let staged = stage_cfg.join(name);
-                write_atomic_utf8(&staged, body)?;
-                sync_pairs.push(SyncPair {
-                    src: staged.display().to_string(),
-                    dst: dst_abs.display().to_string(),
-                });
-            }
-        }
-        for rem in &mig.removals {
-            if let Ok(rel) = rem.strip_prefix(&opts.target_home) {
-                remove_files.push(rel.display().to_string());
-            } else if let Some(name) = rem.file_name().and_then(|s| s.to_str()) {
-                remove_files.push(format!("{}\\{name}", catalog::REL_CONFIG_DIR));
-            }
-        }
-        deploy_warnings.push(format!(
-            "Atomic v1.3 -> v1.4 config consolidation staged (writes={}, removals={})",
-            mig.writes.len(),
-            mig.removals.len()
-        ));
-        deploy_warnings.extend(mig.warnings.iter().cloned());
     } else {
         let ssot_plan = build_upgrade_ssot_files(stage_dir, &opts.target_home, &cap)?;
         for (rel_dst, staged_src) in ssot_plan.staged_files {

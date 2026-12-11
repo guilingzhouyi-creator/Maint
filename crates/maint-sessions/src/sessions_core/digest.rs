@@ -263,13 +263,19 @@ impl WorkspaceNormCfg {
     }
 }
 
+#[inline]
 #[must_use]
-pub fn parse_ts_flex(raw_opt: Option<&Value>) -> f64 {
-    let Some(v) = raw_opt else { return 0.0 };
-    if let Some(n) = v.as_f64() {
-        return if n > 1e12 { n / 1000.0 } else { n };
+pub fn parse_ts_i64(n: i64) -> f64 {
+    let f = n as f64;
+    if f > 1e12 {
+        f / 1000.0
+    } else {
+        f
     }
-    let Some(s) = v.as_str() else { return 0.0 };
+}
+
+#[must_use]
+pub fn parse_ts_str(s: &str) -> f64 {
     let st = s.trim();
     if st.is_empty() || st.starts_with("0001-01-01") {
         return 0.0;
@@ -280,6 +286,16 @@ pub fn parse_ts_flex(raw_opt: Option<&Value>) -> f64 {
     parse_utc_flex(st)
         .map(|d| d.timestamp() as f64 + (d.timestamp_subsec_nanos() as f64 / 1e9))
         .unwrap_or(0.0)
+}
+
+#[must_use]
+pub fn parse_ts_flex(raw_opt: Option<&Value>) -> f64 {
+    let Some(v) = raw_opt else { return 0.0 };
+    if let Some(n) = v.as_f64() {
+        return if n > 1e12 { n / 1000.0 } else { n };
+    }
+    let Some(s) = v.as_str() else { return 0.0 };
+    parse_ts_str(s)
 }
 
 #[must_use]
@@ -383,19 +399,15 @@ pub fn infer_workspace_from_texts_with(
         }
     }
     let rx = rxs();
-    let joined = texts
-        .iter()
-        .take(40)
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n");
-    for cap in rx.ws_path.captures_iter(&joined) {
-        let cand = decode_uri_or_path(&cap[1]);
-        let low = cand.replace('\\', "/").to_ascii_lowercase();
-        if cfg.is_candidate_path(&low) {
-            let r = normalize_to_repo_root_with(&cand, cfg);
-            if !r.is_empty() {
-                *counts.entry(r).or_insert(0) += 1;
+    for text in texts.iter().take(40) {
+        for cap in rx.ws_path.captures_iter(text) {
+            let cand = decode_uri_or_path(&cap[1]);
+            let low = cand.replace('\\', "/").to_ascii_lowercase();
+            if cfg.is_candidate_path(&low) {
+                let r = normalize_to_repo_root_with(&cand, cfg);
+                if !r.is_empty() {
+                    *counts.entry(r).or_insert(0) += 1;
+                }
             }
         }
     }
@@ -459,7 +471,6 @@ pub fn extract_engineering_artifacts(inp: &ExtractArtifactsInput<'_>) -> Enginee
     for c in commands {
         all_parts.push(c);
     }
-    let all_text = all_parts.join("\n");
     let rx = rxs();
 
     // Headings
@@ -523,10 +534,12 @@ pub fn extract_engineering_artifacts(inp: &ExtractArtifactsInput<'_>) -> Enginee
             *fp_counts.entry(n).or_insert(0) += 1;
         }
     }
-    for cap in rx.rel_file.captures_iter(&all_text) {
-        let fp = &cap[1];
-        if !fp.starts_with("http") && !fp.to_ascii_lowercase().contains("brain/") {
-            *fp_counts.entry(fp.to_owned()).or_insert(0) += 1;
+    for part in &all_parts {
+        for cap in rx.rel_file.captures_iter(part) {
+            let fp = &cap[1];
+            if !fp.starts_with("http") && !fp.to_ascii_lowercase().contains("brain/") {
+                *fp_counts.entry(fp.to_owned()).or_insert(0) += 1;
+            }
         }
     }
     let file_paths: Vec<String> = maint_core::select_top_k_unstable_by(fp_counts, 12, |a, b| {
@@ -538,8 +551,10 @@ pub fn extract_engineering_artifacts(inp: &ExtractArtifactsInput<'_>) -> Enginee
 
     // Symbols
     let mut sym_counts: HashMap<String, usize> = HashMap::new();
-    for m in rx.symbol_err.find_iter(&all_text) {
-        *sym_counts.entry(m.as_str().to_owned()).or_insert(0) += 1;
+    for part in &all_parts {
+        for m in rx.symbol_err.find_iter(part) {
+            *sym_counts.entry(m.as_str().to_owned()).or_insert(0) += 1;
+        }
     }
     let symbols: Vec<String> = maint_core::select_top_k_unstable_by(sym_counts, 12, |a, b| {
         b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
@@ -548,13 +563,15 @@ pub fn extract_engineering_artifacts(inp: &ExtractArtifactsInput<'_>) -> Enginee
     .map(|(k, _)| k)
     .collect();
 
-    // Kind classification (single-pass Aho-Corasick over UTF-8/ASCII-folded needles without allocating `low_blob`)
-    let mut hdr_parts = vec![title.to_owned()];
-    hdr_parts.extend(headings.iter().take(6).cloned());
-    hdr_parts.extend(user_msgs.iter().take(2).cloned());
-    let header_blob = hdr_parts.join("\n").to_ascii_lowercase();
-    let kind_mask =
-        kind_header_ac().fold_overlapping(header_blob.as_bytes(), 0u8, |acc, bit| acc | bit);
+    // Kind classification (single-pass ASCII-CI Aho-Corasick without allocating joined blobs)
+    let hdr_ac = kind_header_ac();
+    let mut kind_mask = hdr_ac.fold_overlapping(title.as_bytes(), 0u8, |acc, bit| acc | bit);
+    for h in headings.iter().take(6) {
+        kind_mask = hdr_ac.fold_overlapping(h.as_bytes(), kind_mask, |acc, bit| acc | bit);
+    }
+    for u in user_msgs.iter().take(2) {
+        kind_mask = hdr_ac.fold_overlapping(u.as_bytes(), kind_mask, |acc, bit| acc | bit);
+    }
     let kind_hint = if (kind_mask & (1 << 0)) != 0 {
         "architecture"
     } else if (kind_mask & (1 << 1)) != 0 {
@@ -566,8 +583,10 @@ pub fn extract_engineering_artifacts(inp: &ExtractArtifactsInput<'_>) -> Enginee
     } else if (kind_mask & (1 << 4)) != 0 {
         "decision"
     } else {
-        let body_mask =
-            kind_body_ac().fold_overlapping(all_text.as_bytes(), 0u8, |acc, bit| acc | bit);
+        let b_ac = kind_body_ac();
+        let body_mask = all_parts.iter().fold(0u8, |acc, part| {
+            b_ac.fold_overlapping(part.as_bytes(), acc, |m, bit| m | bit)
+        });
         if (body_mask & 0b11) == 0b11 {
             "build_fix"
         } else {
@@ -653,7 +672,7 @@ pub fn extract_engineering_artifacts(inp: &ExtractArtifactsInput<'_>) -> Enginee
                 }
             })
             .as_ref()
-            .is_some_and(|ac| ac.is_match(all_text.as_bytes()))
+            .is_some_and(|ac| all_parts.iter().any(|p| ac.is_match(p.as_bytes())))
     } else {
         let kws: Vec<&str> = noise_keywords
             .iter()
@@ -662,7 +681,7 @@ pub fn extract_engineering_artifacts(inp: &ExtractArtifactsInput<'_>) -> Enginee
             .collect();
         !kws.is_empty()
             && maint_core::AcPatternMatcher::build_ascii_ci(kws.into_iter().map(|k| (k, ())))
-                .is_some_and(|ac| ac.is_match(all_text.as_bytes()))
+                .is_some_and(|ac| all_parts.iter().any(|p| ac.is_match(p.as_bytes())))
     };
     if hit_noise {
         score = (score - 60).max(0);
@@ -799,8 +818,7 @@ pub fn write_distilled_gz(digest: &DistilledDigest, out_gz: &Path) -> Result<()>
         let f = File::create(&tmp_path)?;
         let bw = BufWriter::with_capacity(65_536, f);
         let mut gz = GzEncoder::new(bw, Compression::new(6));
-        let raw = serde_json::to_string(digest)?;
-        gz.write_all(raw.as_bytes())?;
+        serde_json::to_writer(&mut gz, digest)?;
         gz.flush()?;
         let bw = gz.finish()?;
         let f = bw

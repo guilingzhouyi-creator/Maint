@@ -4,9 +4,6 @@ use super::signal_hot_reload;
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct NetConfigArgs {
-    action: Option<String>,
-    deep: Option<bool>,
-    setup_dir: Option<String>,
     dry_run: Option<bool>,
     approve: Option<bool>,
     preset: Option<String>,
@@ -20,14 +17,14 @@ struct NetConfigArgs {
     user_scope: Option<bool>,
 }
 
-pub(crate) fn handle_maint_net_config(
+pub(crate) fn handle_net_control_action(
+    action: &str,
     args: &Value,
     main_dir: &Path,
     out_dir: &Path,
     default_dry_run: bool,
 ) -> std::result::Result<Value, DispatchErr> {
     let parsed: NetConfigArgs = parse_typed_args(args)?;
-    let action = parsed.action.as_deref().unwrap_or("get");
     let cfg_snap = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)
         .ok();
@@ -66,14 +63,6 @@ pub(crate) fn handle_maint_net_config(
                 }
             ]
         })),
-        "tz_probe" => exec_tz_probe(
-            TzProbeArgs {
-                setup_dir: parsed.setup_dir,
-                deep: parsed.deep.unwrap_or(false),
-            },
-            main_dir,
-            out_dir,
-        ),
         "get" => {
             let cap = probe_capabilities(Some(main_dir), Some(out_dir));
             let sdir = current_network.resolved_proxy_setup_dir_in(main_dir);
@@ -229,7 +218,7 @@ pub(crate) fn handle_maint_net_config(
         }
         _ => Err(DispatchErr::Protocol(
             -32602,
-            format!("unknown maint_net_config action `{action}`"),
+            format!("unknown net control-plane action `{action}`"),
         )),
     }
 }
@@ -324,7 +313,6 @@ fn handle_mutate_net_config(
 
     simulated_net.validate()?;
     simulated_pol.validate()?;
-    let sdir = simulated_net.resolved_proxy_setup_dir_in(main_dir);
 
     if mutated {
         persist_network_mutation(NetworkMutationSave {
@@ -342,7 +330,7 @@ fn handle_mutate_net_config(
 
     let (proxy_cleanup_val, port_proxy_cleanup_val, tz_baseline_restored) =
         if mutated && !simulated_net.profile.enabled {
-            cleanup_disabled_network_artifacts(&simulated_net, out_dir, &sdir)
+            cleanup_disabled_network_artifacts(&simulated_net, out_dir)
         } else {
             (Value::Null, Value::Null, false)
         };
@@ -442,7 +430,6 @@ fn persist_network_mutation(save: NetworkMutationSave<'_>) -> std::result::Resul
 fn cleanup_disabled_network_artifacts(
     simulated: &maint_core::config::NetworkConfig,
     out_dir: &Path,
-    sdir: &Path,
 ) -> (Value, Value, bool) {
     let mut proxy_cleanup_val = Value::Null;
     let mut port_proxy_cleanup_val = Value::Null;
@@ -486,7 +473,6 @@ fn cleanup_disabled_network_artifacts(
         .as_ref()
         .map(|w| w.port)
         .filter(|&p| p > 0)
-        .or_else(|| maint_win32::resolve_wsl_portproxy_listen_port(sdir))
     {
         let admin = maint_win32::os_env::is_current_process_admin();
         if admin {

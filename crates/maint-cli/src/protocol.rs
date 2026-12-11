@@ -1,16 +1,28 @@
-use clap::{CommandFactory, ValueEnum};
 use maint_core::error::{MaintError, MaintErrorEnvelope};
 use maint_core::StreamSink;
 use serde::Serialize;
 use serde_json::{json, Value};
 
 /// Unified machine/human output selector accepted globally via `--format`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CliOutputFormat {
     Json,
     Jsonl,
     Md,
     Human,
+}
+
+impl CliOutputFormat {
+    #[must_use]
+    pub(crate) fn parse_cli_str(raw: &str) -> Option<Self> {
+        match raw.to_ascii_lowercase().as_str() {
+            "json" => Some(Self::Json),
+            "jsonl" => Some(Self::Jsonl),
+            "md" => Some(Self::Md),
+            "human" => Some(Self::Human),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -179,7 +191,7 @@ pub(crate) fn subcommand_tier(parent: &str, sub: &str) -> &'static str {
         #[cfg(feature = "dev-ops")]
         ("changelog", "preview" | "lint" | "lint-commit" | "notes" | "report")
         | ("git", "preflight") => "T0_READONLY",
-        ("config", "split-local" | "migrate") | ("tasks", "register" | "unregister") => {
+        ("config", "split-local") | ("tasks", "register" | "unregister") => {
             "T2_USER_APPROVAL_GATED"
         }
         ("daemon", "reload")
@@ -196,45 +208,7 @@ pub(crate) fn subcommand_tier(parent: &str, sub: &str) -> &'static str {
     }
 }
 
-fn format_clap_arg_spec(arg: &clap::Arg) -> Option<String> {
-    if arg.get_id().as_str() == "help" || arg.get_id().as_str() == "version" {
-        return None;
-    }
-    if let Some(long) = arg.get_long() {
-        let pvals: Vec<String> = arg
-            .get_possible_values()
-            .into_iter()
-            .map(|p| p.get_name().to_owned())
-            .collect();
-        if !pvals.is_empty() {
-            return Some(format!("--{long} <{}>", pvals.join("|")));
-        }
-        if arg.get_action().takes_values() {
-            let vhint = arg
-                .get_value_names()
-                .and_then(|v| v.first())
-                .map(|s| s.as_str())
-                .unwrap_or("VAL");
-            return Some(format!("--{long} <{vhint}>"));
-        }
-        return Some(format!("--{long}"));
-    }
-    if arg.is_positional() {
-        let nm = arg
-            .get_value_names()
-            .and_then(|v| v.first())
-            .map(|s| s.as_str())
-            .unwrap_or_else(|| arg.get_id().as_str());
-        return Some(if arg.is_required_set() {
-            format!("<{nm}>")
-        } else {
-            format!("[{nm}]")
-        });
-    }
-    None
-}
-
-/// Return machine-readable schema metadata derived directly from `clap::CommandFactory` (zero drift).
+/// Return machine-readable schema metadata derived directly from static `CmdSpec` tables (zero drift).
 #[must_use]
 pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
     let exit_codes = json!({
@@ -244,31 +218,28 @@ pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
         "20": "Missing Administrator privilege or protected path blocked (`E_REQUIRES_ADMIN` / `E_PROTECTED_PATH`)",
         "30": "Invalid CLI argument, expired/tampered plan, or config schema violation (`E_INVALID_CONFIG`)"
     });
-    let root = crate::cli_args::Cli::command();
-    let global_flags: Vec<String> = root
-        .get_arguments()
-        .filter(|a| a.is_global_set())
-        .filter_map(format_clap_arg_spec)
+    let global_flags: Vec<String> = crate::cli_args::GLOBAL_ARGS
+        .iter()
+        .map(crate::cli_parser::ArgSpec::schema_spec)
         .collect();
-    let all_commands: Vec<Value> = root
-        .get_subcommands()
-        .filter(|sc| !sc.is_hide_set() && sc.get_name() != "help")
+    let all_commands: Vec<Value> = crate::cli_args::ROOT_SUBCOMMANDS
+        .iter()
         .map(|sc| {
             let mut args = Vec::new();
             let sub_details: Vec<Value> = sc
-                .get_subcommands()
-                .filter(|c| !c.is_hide_set() && c.get_name() != "help")
+                .subcommands
+                .iter()
                 .map(|sub| {
                     let sub_args: Vec<String> = sub
-                        .get_arguments()
-                        .filter(|a| !a.is_global_set())
-                        .filter_map(format_clap_arg_spec)
+                        .args
+                        .iter()
+                        .map(crate::cli_parser::ArgSpec::schema_spec)
                         .collect();
                     json!({
-                        "name": sub.get_name(),
-                        "tier": subcommand_tier(sc.get_name(), sub.get_name()),
+                        "name": sub.name,
+                        "tier": subcommand_tier(sc.name, sub.name),
                         "args": sub_args,
-                        "summary": sub.get_about().map(|s| s.to_string()).unwrap_or_default(),
+                        "summary": sub.about,
                     })
                 })
                 .collect();
@@ -279,17 +250,14 @@ pub(crate) fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
             if !sub_names.is_empty() {
                 args.push(format!("<{}>", sub_names.join("|")));
             }
-            for a in sc.get_arguments().filter(|a| !a.is_global_set()) {
-                if let Some(spec) = format_clap_arg_spec(a) {
-                    args.push(spec);
-                }
+            for a in sc.args {
+                args.push(a.schema_spec());
             }
-            let summary = sc.get_about().map(|s| s.to_string()).unwrap_or_default();
             let mut obj = json!({
-                "name": sc.get_name(),
-                "tier": command_tier(sc.get_name()),
+                "name": sc.name,
+                "tier": command_tier(sc.name),
                 "args": args,
-                "summary": summary,
+                "summary": sc.about,
             });
             if !sub_details.is_empty() {
                 if let Some(m) = obj.as_object_mut() {

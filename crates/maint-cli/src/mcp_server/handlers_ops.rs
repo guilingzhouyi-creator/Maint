@@ -93,17 +93,14 @@ struct ReportsArgs {
     push: Option<bool>,
 }
 
-pub(super) fn handle_maint_maintain(
+pub(super) fn handle_remediate_action(
+    action: &str,
     args: &Value,
     main_dir: &Path,
     out_dir: &Path,
     default_dry_run: bool,
 ) -> std::result::Result<Value, DispatchErr> {
     let parsed: MaintainArgs = parse_typed_args(args)?;
-    let action = parsed
-        .action
-        .as_deref()
-        .ok_or_else(|| DispatchErr::Protocol(-32602, "missing action".to_owned()))?;
     let dry_run = parsed.dry_run.unwrap_or(default_dry_run);
     let approve = parsed.approve.unwrap_or(false);
     let allow_mut = !dry_run && approve;
@@ -833,7 +830,7 @@ pub(super) fn handle_maint_reports(
                 if push_requested && !ctx.expose_mutations {
                     return Err(DispatchErr::Protocol(
                         -32601,
-                        "maint_reports(digest, push=true) is disabled when expose_mutation_tools=false"
+                        "maint_telemetry(digest, push=true) is disabled when expose_mutation_tools=false"
                             .to_owned(),
                     ));
                 }

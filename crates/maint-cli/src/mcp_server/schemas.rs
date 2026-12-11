@@ -58,7 +58,6 @@ fn patch_tool_prop(tool: &mut Value, prop: &str, key: &str, val: Value) {
 fn make_tool(
     raw: &str,
     mut_ann: Option<(bool, bool)>,
-    out_schema: Option<Value>,
     default_override: Option<(&str, bool)>,
 ) -> Value {
     let mut tool = parse_val(raw);
@@ -90,8 +89,10 @@ fn make_tool(
                 }),
             );
         }
-        let schema = out_schema.unwrap_or_else(|| maint_core::canonical_tool_output_schema(&tname));
-        obj.insert("outputSchema".to_owned(), schema);
+        obj.insert(
+            "outputSchema".to_owned(),
+            maint_core::canonical_tool_output_schema(&tname),
+        );
     }
     if let Some((prop, val)) = default_override {
         patch_tool_prop(&mut tool, prop, "default", Value::Bool(val));
@@ -99,138 +100,119 @@ fn make_tool(
     tool
 }
 
-const TOOL_MAINT_AUDIT: &str = r#"{"name":"maint_audit","title":"Run Host Governance Audit","description":"Run hardware/OS/network/security/agent audit and return verdict + triage.nextActions (T0 read-only).","inputSchema":{"type":"object","properties":{"scope":{"type":"string","enum":["Quick","Full","Security","Network","Context"],"default":"Quick"},"noWsl":{"type":"boolean","default":true},"includeContext":{"type":"boolean","default":false},"allZones":{"type":"boolean","default":false}}},"outputSchema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","additionalProperties":true,"properties":{"verdict":{"type":"string"},"scope":{"type":"string"},"constraints":{"type":"object"},"triage":{"type":"object"}}}}"#;
+const TOOL_MAINT_OBSERVE: &str = r#"{"name":"maint_observe","title":"Host Governance Audit & Subsystem Inspector","description":"Consolidated T0 read-only host audit (`action='audit'`) and dynamic subsystem inspector (`action='inspect'`, including `probe_candidate`, `autogc_paths`, `tz_probe`, `daemons`, `capabilities`).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["audit"],"default":"audit"},"scope":{"type":"string","enum":["Quick","Full","Security","Network","Context"],"default":"Quick"},"noWsl":{"type":"boolean","default":true},"includeContext":{"type":"boolean","default":false},"allZones":{"type":"boolean","default":false},"target":{"type":"string","enum":[]},"path":{"type":"string"},"mode":{"type":"string","enum":["audit","autogc"],"default":"audit"},"rule":{"type":"object"},"autogcRule":{"type":"object"},"matcher":{"type":"object"},"minKb":{"type":"integer","default":64},"limit":{"type":"integer","default":100},"maxGroups":{"type":"integer","default":20},"hours":{"type":"integer","default":168},"forceRefresh":{"type":"boolean","default":false},"inspectAction":{"type":"string","enum":["list","show","discover_optional"],"default":"list"},"version":{"type":"string"},"since":{"type":"string"},"to":{"type":"string"},"setupDir":{"type":"string"},"deep":{"type":"boolean","default":false},"expectDaemons":{"type":"boolean","default":false},"expectNetworkProxy":{"type":"boolean","default":false}}}}"#;
 
-const TOOL_MAINT_REPORTS: &str = r#"{"name":"maint_reports","title":"Inspect Headless Telemetry & Analytics Reports","description":"Inspect structured headless reports (`gc`, `memcache`, `logs`, `sessions`, `digest`) including FTS5 session search, normalized telemetry series, OpenMetrics 1.0, OTLP/HTTP JSON, and JSON Schema 2020-12 (zero UI/SVG rendering; T0 read-only unless refresh/push is requested).","outputSchema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["ok"],"additionalProperties":true,"properties":{"ok":{"type":"boolean"},"enabled":{"type":"boolean"},"skipped":{"type":"boolean"},"schemaVersion":{"type":"string"},"generatedAtUtc":{"type":"string"},"window":{"type":"object"},"kpis":{"type":"object"},"curves":{"type":"array"},"domains":{"type":"object"},"summary":{"type":"object"},"insights":{"type":"array"},"openmetrics":{"type":"string"},"otlp":{"type":"object"},"schema":{"type":"object"},"artifacts":{"type":"object"},"pushOutcome":{"type":"object"}}},"inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":["logs","memcache","gc","sessions","digest"]},"section":{"type":"string","enum":["summary","agent","trace","categories","daily","recent","insights","kpis","curves","domains","openmetrics","otlp","schema","all","tiers","reclaim","subagents","search","archives","gateway","health"],"default":"summary"},"domain":{"type":"string"},"level":{"type":"string"},"component":{"type":"string"},"opId":{"type":"string"},"traceId":{"type":"string"},"scope":{"type":"string","enum":["all","core","third_party"],"default":"all"},"compact":{"type":"boolean","default":true},"includeExternal":{"type":"boolean","default":false},"includeLive":{"type":"boolean","default":false},"syncHistory":{"type":"boolean","default":false},"query":{"type":"string"},"agent":{"type":"string"},"limit":{"type":"integer","default":20},"hours":{"type":"integer","default":24},"window":{"type":"string","enum":["rolling_7d","calendar_week","rolling_24h","24h","rolling_14d","14d","rolling_30d","30d","custom","custom_days"]},"days":{"type":"number"},"fromUtc":{"type":"string"},"toUtc":{"type":"string"},"bucket":{"type":"string","enum":["auto","hour","day"]},"tzOffsetMinutes":{"type":"integer"},"refresh":{"type":"boolean","default":false},"push":{"type":"boolean","default":false}},"required":["kind"]}}"#;
+const TOOL_MAINT_TELEMETRY: &str = r#"{"name":"maint_telemetry","title":"Inspect Headless Telemetry & Analytics Reports","description":"Inspect structured headless reports (`gc`, `memcache`, `logs`, `sessions`, `digest`) including FTS5 session search, normalized telemetry series, OpenMetrics 1.0, OTLP/HTTP JSON, and JSON Schema 2020-12 (zero UI/SVG rendering; T0 read-only unless refresh/push is requested).","inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":["logs","memcache","gc","sessions","digest"]},"section":{"type":"string","enum":["summary","agent","trace","categories","daily","recent","insights","kpis","curves","domains","openmetrics","otlp","schema","all","tiers","reclaim","subagents","search","archives","gateway","health"],"default":"summary"},"domain":{"type":"string"},"level":{"type":"string"},"component":{"type":"string"},"opId":{"type":"string"},"traceId":{"type":"string"},"scope":{"type":"string","enum":["all","core","third_party"],"default":"all"},"compact":{"type":"boolean","default":true},"includeExternal":{"type":"boolean","default":false},"includeLive":{"type":"boolean","default":false},"syncHistory":{"type":"boolean","default":false},"query":{"type":"string"},"agent":{"type":"string"},"limit":{"type":"integer","default":20},"hours":{"type":"integer","default":24},"window":{"type":"string","enum":["rolling_7d","calendar_week","rolling_24h","24h","rolling_14d","14d","rolling_30d","30d","custom","custom_days"]},"days":{"type":"number"},"fromUtc":{"type":"string"},"toUtc":{"type":"string"},"bucket":{"type":"string","enum":["auto","hour","day"]},"tzOffsetMinutes":{"type":"integer"},"refresh":{"type":"boolean","default":false},"push":{"type":"boolean","default":false}},"required":["kind"]}}"#;
 
-const TOOL_MAINT_PLAN: &str = r#"{"name":"maint_plan","title":"Build Reversible Remediation Plan","description":"Build and save a fingerprinted, 30m-TTL remediation plan JSON file from dry-run scans including L1-L4 session governance steps (`sessions` target) (T0 dry-run scan; writes plan manifest under out_dir/plans).","inputSchema":{"type":"object","properties":{"target":{"type":"string","enum":["clean","autogc","dedup","sessions","all"],"default":"clean"},"categories":{"type":"array","items":{"type":"string"}},"reclaimCategories":{"type":"array","items":{"type":"string"}},"includeColdSeal":{"type":"boolean"},"dedupRoot":{"type":"string"},"dedupMinKb":{"type":"integer","default":256},"dedupMode":{"type":"string","enum":["auto","refs_clone","ntfs_immutable_hardlink","dry_run"]},"summaryOnly":{"type":"boolean","default":false},"maxSteps":{"type":"integer","default":25}}},"outputSchema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["ok","planPath"],"additionalProperties":true,"properties":{"ok":{"type":"boolean"},"planPath":{"type":"string"},"planId":{"type":"string"},"stepCount":{"type":"integer"},"estimatedMb":{"type":"number"},"plan":{"type":"object"}}}}"#;
+const TOOL_MAINT_REMEDIATE: &str = r#"{"name":"maint_remediate","title":"Plan, Apply, Rollback & Execute Maintenance","description":"Unified remediation cluster (`plan` T0 scan; `apply_plan`, `rollback_plan`, `autogc`, `clean`, `dedup`, `governor`, `distill` T1 reversible). Mutating actions default to dryRun=true and require dryRun=false + approve=true.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["plan"],"default":"plan"},"target":{"type":"string","enum":["clean","autogc","dedup","sessions","all"],"default":"clean"},"planPath":{"type":"string"},"dryRun":{"type":"boolean","default":true},"approve":{"type":"boolean","default":false},"summaryOnly":{"type":"boolean","default":false},"maxSteps":{"type":"integer","default":25},"includeColdSeal":{"type":"boolean"},"dedupRoot":{"type":"string"},"dedupMinKb":{"type":"integer","default":256},"dedupMode":{"type":"string","enum":["auto","refs_clone","ntfs_immutable_hardlink","dry_run"]},"categories":{"type":"array","items":{"type":"string"}},"onlyZones":{"type":"array","items":{"type":"string"}},"allZones":{"type":"boolean","default":false},"allSafe":{"type":"boolean","default":true},"autoCompactCold":{"type":"boolean","default":false},"includeDormantScan":{"type":"boolean","default":false},"includeGit":{"type":"boolean","default":false},"forceCargoSweep":{"type":"boolean","default":false},"compactOnly":{"type":"boolean","default":false},"ignoreBootQuiet":{"type":"boolean","default":false},"ignoreHwGuard":{"type":"boolean","default":false},"includeWsl":{"type":"boolean","default":false},"maxTempDays":{"type":"integer","default":7},"path":{"type":"string"},"minKb":{"type":"integer","default":64},"scanBackend":{"type":"string","enum":["auto","mft","worksteal"],"default":"auto"},"maxGroupsReported":{"type":"integer","default":50},"watermarkMode":{"type":"string","enum":["gb","pct"]},"yellowGb":{"type":"number"},"redGb":{"type":"number"},"yellowPct":{"type":"number"},"redPct":{"type":"number"},"forceMemcacheReport":{"type":"boolean","default":false},"forceLogDistill":{"type":"boolean","default":false},"skipWsl":{"type":"boolean","default":false},"wslOnly":{"type":"boolean","default":false},"inferenceOnly":{"type":"boolean","default":false},"immediateIfIdle":{"type":"boolean","default":false},"skipMagpie":{"type":"boolean","default":false},"fullLedgerSync":{"type":"boolean","default":false},"mode":{"type":"string","enum":["audit","distill","clean","export-ir","seal","restore","auto_by_volume","auto","refs_clone","ntfs_immutable_hardlink","dry_run"],"default":"audit"},"agent":{"type":"string"},"sessionId":{"type":"string"},"archiveId":{"type":"string"},"query":{"type":"string"},"sources":{"type":"array","items":{"type":"string"}},"lifecycleAuto":{"type":"boolean","default":false},"forceInterval":{"type":"boolean","default":false},"agents":{"type":"array","items":{"type":"string"}},"reclaimCategories":{"type":"array","items":{"type":"string"}},"includeL1Compact":{"type":"boolean"},"includeL4Seal":{"type":"boolean"},"syncDevmem":{"type":"boolean"},"subagentGcMode":{"type":"string","enum":["off","trim_artifacts","quarantine_after_distill","seal_cold_vault"]},"subagentMinAgeDays":{"type":"integer","minimum":1},"backfillFtsLimit":{"type":"integer","minimum":0},"reason":{"type":"string","default":"mcp"}},"required":["action"]}}"#;
 
-const TOOL_MAINT_MAINTAIN: &str = r#"{"name":"maint_maintain","title":"Execute Maintenance Action","description":"Unified maintenance executor (`autogc`, `clean`, `dedup`, `governor`, `distill`). Defaults to dryRun=true; requires dryRun=false + approve=true to mutate.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["autogc","clean","dedup","governor","distill"]},"dryRun":{"type":"boolean","default":true},"approve":{"type":"boolean","default":false},"categories":{"type":"array","items":{"type":"string"}},"onlyZones":{"type":"array","items":{"type":"string"}},"allZones":{"type":"boolean","default":false},"allSafe":{"type":"boolean","default":true},"autoCompactCold":{"type":"boolean","default":false},"includeDormantScan":{"type":"boolean","default":false},"includeGit":{"type":"boolean","default":false},"forceCargoSweep":{"type":"boolean","default":false},"compactOnly":{"type":"boolean","default":false},"ignoreBootQuiet":{"type":"boolean","default":false},"ignoreHwGuard":{"type":"boolean","default":false},"includeWsl":{"type":"boolean","default":false},"maxTempDays":{"type":"integer","default":7},"path":{"type":"string"},"minKb":{"type":"integer","default":64},"scanBackend":{"type":"string","enum":["auto","mft","worksteal"],"default":"auto"},"maxGroupsReported":{"type":"integer","default":50},"watermarkMode":{"type":"string","enum":["gb","pct"]},"yellowGb":{"type":"number"},"redGb":{"type":"number"},"yellowPct":{"type":"number"},"redPct":{"type":"number"},"forceMemcacheReport":{"type":"boolean","default":false},"forceLogDistill":{"type":"boolean","default":false},"skipWsl":{"type":"boolean","default":false},"wslOnly":{"type":"boolean","default":false},"inferenceOnly":{"type":"boolean","default":false},"immediateIfIdle":{"type":"boolean","default":false},"skipMagpie":{"type":"boolean","default":false},"fullLedgerSync":{"type":"boolean","default":false},"mode":{"type":"string","enum":["audit","distill","clean","export-ir","seal","restore","auto_by_volume","auto","refs_clone","ntfs_immutable_hardlink","dry_run"],"default":"audit"},"agent":{"type":"string"},"sessionId":{"type":"string"},"archiveId":{"type":"string"},"query":{"type":"string"},"sources":{"type":"array","items":{"type":"string"}},"lifecycleAuto":{"type":"boolean","default":false},"forceInterval":{"type":"boolean","default":false},"agents":{"type":"array","items":{"type":"string"}},"reclaimCategories":{"type":"array","items":{"type":"string"}},"includeL1Compact":{"type":"boolean"},"includeL4Seal":{"type":"boolean"},"syncDevmem":{"type":"boolean"},"subagentGcMode":{"type":"string","enum":["off","trim_artifacts","quarantine_after_distill","seal_cold_vault"]},"subagentMinAgeDays":{"type":"integer","minimum":1},"backfillFtsLimit":{"type":"integer","minimum":0},"reason":{"type":"string","default":"mcp"}},"required":["action"]}}"#;
+const TOOL_MAINT_STORAGE_POLICY: &str = r#"{"name":"maint_storage_policy","title":"Manage Recognition Zones & Disk Governance","description":"List, validate, register/unregister custom recognition zones, cleanup rules, AutoGC paths, disk presets, or customize wsl_clean / autogc / host governance settings in policy.local.json (probes live exclusively on maint_observe).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","validate","register_zone","unregister_zone","register_rule","unregister_rule","register_autogc_path","unregister_autogc_path","get_wsl_policy","set_wsl_policy","get_autogc_policy","set_autogc_policy","list_presets","apply_disk_preset","get_governance_policy","set_governance_policy"],"default":"list"},"dryRun":{"type":"boolean","default":true},"approve":{"type":"boolean","default":false},"zone":{"type":"object"},"rule":{"type":"object"},"autogcRule":{"type":"object"},"wslPolicy":{"type":"object"},"autogcPolicy":{"type":"object"},"preset":{"type":"string","enum":["read_only","silent_hygiene","dev_aggressive"]},"governancePolicy":{"type":"object"},"id":{"type":"string"},"name":{"type":"string"}}}}"#;
 
-const TOOL_MAINT_ZONES: &str = r#"{"name":"maint_zones","title":"Manage Recognition Zones & Disk Governance","description":"Inspect, validate, probe candidates, discover AutoGC paths, register/unregister zones/rules/custom AutoGC paths, apply disk presets, or customize wsl_clean / autogc / host governance settings (code_roots, hardware_guard, scan_zones, thresholds, daemon_schedule) in policy.local.json.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","validate","probe_candidate","discover_autogc_paths","register_zone","unregister_zone","register_rule","unregister_rule","register_autogc_path","unregister_autogc_path","get_wsl_policy","set_wsl_policy","get_autogc_policy","set_autogc_policy","list_presets","apply_disk_preset","get_governance_policy","set_governance_policy"],"default":"list"},"dryRun":{"type":"boolean","default":true},"approve":{"type":"boolean","default":false},"zone":{"type":"object"},"rule":{"type":"object"},"autogcRule":{"type":"object"},"path":{"type":"string"},"matcher":{"type":"object"},"mode":{"type":"string","enum":["audit","autogc"],"default":"audit"},"limit":{"type":"integer","default":15},"wslPolicy":{"type":"object"},"autogcPolicy":{"type":"object"},"preset":{"type":"string","enum":["read_only","silent_hygiene","dev_aggressive"]},"governancePolicy":{"type":"object"},"id":{"type":"string"},"name":{"type":"string"}}}}"#;
+const TOOL_MAINT_CONTROL_PLANE: &str = r#"{"name":"maint_control_plane","title":"Unified Config, Network, Daemon & Tasks Control Plane","description":"Unified host control plane spanning 8 config domains (`config.*`), network/ports/DoH/LKG stacks (`net.*`), dual-IL daemon status/reload (`daemon.*`), and scheduled task COM lifecycle (`tasks.*`). Mutating actions require dryRun=false + approve=true.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["config.inventory","config.domains","config.get","config.validate","config.schema","config.doctor","net.get","net.list_presets","net.get_stacks","net.compile_diagnostics","net.lkg_history","net.diff_stacks","daemon.status","tasks.status"],"default":"config.inventory"},"target":{"type":"string"},"domain":{"type":"string","enum":["core_host","storage_gc","network","observability_logs","daemon_runtime","sessions_memory","governance_ssot","user_extensions"]},"pointer":{"type":"string"},"view":{"type":"string","enum":["effective","base","local_overlay"],"default":"effective"},"value":{},"fix":{"type":"boolean","default":false},"mergeObjects":{"type":"boolean","default":true},"preset":{"type":"string","enum":["neutral","auto_proxy","local_ports","proxypair_doh"]},"networkProfile":{"type":"object"},"portsConfig":{"type":"object"},"dnsDohConfig":{"type":"object"},"processFamilies":{"type":"object"},"networkStack":{"type":"object"},"stackId":{"type":"string"},"generation":{"type":"integer","minimum":1},"task":{"type":"object"},"registerElevation":{"type":"boolean","default":false},"removeConfig":{"type":"boolean","default":true},"userScope":{"type":"boolean","default":false},"optional":{"type":"boolean","default":false},"owner":{"type":"string"},"logComponent":{"type":"string"},"includeElevated":{"type":"boolean","default":false},"includeDigestTask":{"type":"boolean","default":false},"dryRun":{"type":"boolean","default":true},"approve":{"type":"boolean","default":false}}}}"#;
 
-const TOOL_MAINT_APPLY_PLAN: &str = r#"{"name":"maint_apply_plan","title":"Apply Fingerprinted Remediation Plan","description":"Apply a validated plan via quarantine, LZX/Xpress4k compression, dedup, or cold session seal (T1 safe, requires approve=true and dryRun=false to mutate).","inputSchema":{"type":"object","properties":{"planPath":{"type":"string"},"approve":{"type":"boolean","default":false},"dryRun":{"type":"boolean","default":true}},"required":["planPath"]}}"#;
-
-const TOOL_MAINT_ROLLBACK_PLAN: &str = r#"{"name":"maint_rollback_plan","title":"Rollback Applied Plan","description":"Restore items from a plan's rollback manifest losslessly (T1 safe).","inputSchema":{"type":"object","properties":{"planPath":{"type":"string"},"dryRun":{"type":"boolean","default":false}},"required":["planPath"]}}"#;
-
-const TOOL_MAINT_CONFIG: &str = r#"{"name":"maint_config","title":"Inspect & Patch Maint Configuration","description":"Unified 8-domain / 5-target configuration control plane across Maint's consolidated config layout (`policy`, `network`, `logging_policy`, `catalog_overrides`, `third_party_extensions`). Supports `inventory`, `domains`, `get`, `validate`, `schema`, `doctor`, and (when `expose_mutation_tools=true` + `dryRun=false, approve=true`) `.local.json` `patch`/`set`/`reset_overlay`/`doctor(fix=true)` with immutable protected-prefix guards and daemon hot-reload.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["inventory","domains","get","validate","schema","doctor"],"default":"inventory"},"target":{"type":"string","enum":["policy","network","logging_policy","catalog_overrides","third_party_extensions"]},"domain":{"type":"string","enum":["core_host","storage_gc","network","observability_logs","daemon_runtime","sessions_memory","governance_ssot","user_extensions"]},"pointer":{"type":"string"},"view":{"type":"string","enum":["effective","base","local_overlay"],"default":"effective"},"value":{},"fix":{"type":"boolean","default":false},"mergeObjects":{"type":"boolean","default":true},"dryRun":{"type":"boolean","default":true},"approve":{"type":"boolean","default":false}}},"outputSchema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["ok"],"additionalProperties":true,"properties":{"ok":{"type":"boolean"},"target":{"type":"string"},"domain":{"type":"string"},"targets":{"type":"array"},"domains":{"type":"array"},"dryRun":{"type":"boolean"},"persisted":{"type":"boolean"},"diffs":{"type":"array"},"hotReloadSignaled":{"type":"object"}}}}"#;
-
-const TOOL_MAINT_NET_CONFIG: &str = r#"{"name":"maint_net_config","title":"Configure Network, Ports & DoH Policy","description":"Inspect, normalize, preset-switch, or customize consolidated network control-plane configuration (`config\\network(.local).json`: profile, ports, DoH, WinHTTP, and network stacks) with dry-run validation and daemon hot-reload.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["get","list_presets","apply_preset","set_config","tz_probe","get_stacks","sync_stacks","register_stack","remove_stack","rollback_stacks","compile_diagnostics","lkg_history","diff_stacks","rollback_lkg_gen"],"default":"get"},"preset":{"type":"string","enum":["neutral","auto_proxy","local_ports","proxypair_doh"]},"deep":{"type":"boolean","default":false},"networkProfile":{"type":"object"},"portsConfig":{"type":"object"},"dnsDohConfig":{"type":"object"},"processFamilies":{"type":"object"},"networkStack":{"type":"object"},"stackId":{"type":"string"},"generation":{"type":"integer","minimum":1},"userScope":{"type":"boolean","default":false},"approve":{"type":"boolean","default":false},"dryRun":{"type":"boolean","default":true}}}}"#;
-
-const TOOL_MAINT_DAEMON_RELOAD: &str = r#"{"name":"maint_daemon_reload","title":"Hot-Reload Resident Daemons","description":"Signal resident High/Medium Maint daemons to reload config overlays and verify updated generation/hash (T1 safe; requires dryRun=false + approve=true to signal).","inputSchema":{"type":"object","properties":{"dryRun":{"type":"boolean","default":true},"approve":{"type":"boolean","default":false}}},"outputSchema":{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object","required":["ok"],"additionalProperties":true,"properties":{"ok":{"type":"boolean"},"dryRun":{"type":"boolean"},"signaled":{"type":"object"}}}}"#;
-
-const TOOL_MAINT_INSPECT: &str = r#"{"name":"maint_inspect","title":"Consolidated Subsystem Inspector","description":"Consolidated host/subsystem inspector dynamically scoped to active host capabilities (T0 read-only). Includes canonical `probe_candidate` & `autogc_paths` probes.","inputSchema":{"type":"object","properties":{"target":{"type":"string","enum":[]},"path":{"type":"string"},"mode":{"type":"string","enum":["audit","autogc"],"default":"audit"},"rule":{"type":"object"},"autogcRule":{"type":"object"},"matcher":{"type":"object"},"minKb":{"type":"integer","default":64},"limit":{"type":"integer","default":100},"maxGroups":{"type":"integer","default":20},"hours":{"type":"integer","default":168},"forceRefresh":{"type":"boolean","default":false},"action":{"type":"string","enum":["list","show","discover_optional"],"default":"list"},"version":{"type":"string"},"since":{"type":"string"},"to":{"type":"string"},"setupDir":{"type":"string"},"deep":{"type":"boolean","default":false},"expectDaemons":{"type":"boolean","default":false},"expectNetworkProxy":{"type":"boolean","default":false}},"required":["target"]}}"#;
-
-const TOOL_MAINT_TASKS: &str = r#"{"name":"maint_tasks","title":"Manage Scheduled Task Lifecycle","description":"Register/unregister single custom tasks into Task Scheduler COM + policy.local.json, run/stop/enable/disable individual tasks, or batch install/uninstall catalog tasks (dryRun=true default, approve=true required for mutations).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["status","register","unregister","run","stop","enable","disable","install_all","uninstall_all"],"default":"status"},"target":{"type":"string"},"task":{"type":"object"},"registerElevation":{"type":"boolean","default":false},"removeConfig":{"type":"boolean","default":true},"userScope":{"type":"boolean","default":false},"optional":{"type":"boolean","default":false},"owner":{"type":"string"},"logComponent":{"type":"string"},"includeElevated":{"type":"boolean","default":false},"includeDigestTask":{"type":"boolean","default":false},"dryRun":{"type":"boolean","default":true},"approve":{"type":"boolean","default":false}}}}"#;
-
-const TOOL_MAINT_EXTENSIONS: &str = r#"{"name":"maint_extensions","title":"Manage Agent Adapters & Optional Extensions","description":"Dynamically discover, inspect, add/toggle agent_adapters, optional component policies (memory_bridge, context_governance, inference_governance, session_governance, session_auto_lifecycle, subagent_gc, agent_storage_governance, telemetry_digest), SubAgent GC customization (get_subagent_gc, set_subagent_gc, preview_subagent_gc), per-adapter reclaim/compression rules, session lifecycle presets, companion pause/logs/supervision, and custom command measures in policy.local.json or third-party-extensions.json (dryRun=true default, approve=true to write, shell wrappers rejected).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","show","discover_optional","probe_custom_markers","list_companions","topology","companion_logs","get_session_lifecycle","list_session_presets","preview_session_lifecycle","get_subagent_gc","preview_subagent_gc"],"default":"list"},"id":{"type":"string"},"enabled":{"type":"boolean"},"force":{"type":"boolean","default":false},"mergeObjects":{"type":"boolean","default":true},"adapter":{"type":"object"},"measure":{"type":"object"},"customMarker":{"type":"object"},"companion":{"type":"object"},"userScope":{"type":"boolean","default":false},"waitSec":{"type":"integer","minimum":0},"stopIfDepDown":{"type":"boolean","default":false},"ttlSec":{"type":"integer","minimum":0},"reason":{"type":"string"},"includeAppLogs":{"type":"boolean","default":false},"clusterErrors":{"type":"boolean","default":false},"lines":{"type":"integer","minimum":1,"maximum":500},"component":{"type":"string","enum":["memory_bridge","context_governance","inference_governance","session_governance","session_auto_lifecycle","subagent_gc","agent_storage_governance","telemetry_digest","extras"]},"config":{"type":"object"},"sessionPolicy":{"type":"object"},"subagentGcPolicy":{"type":"object"},"subagentGcMode":{"type":"string","enum":["off","trim_artifacts","quarantine_after_distill","seal_cold_vault"]},"subagentMinAgeDays":{"type":"integer","minimum":1},"preset":{"type":"string","enum":["disabled_readonly","distill_and_lzx","balanced_hygiene","full_lifecycle_vault"]},"adapterId":{"type":"string"},"ruleId":{"type":"string"},"adapterOverride":{"type":"object"},"ruleOverride":{"type":"object"},"extraRule":{"type":"object"},"agents":{"type":"array","items":{"type":"string"}},"reclaimCategories":{"type":"array","items":{"type":"string"}},"includeL1Compact":{"type":"boolean"},"includeL4Seal":{"type":"boolean"},"syncDevmem":{"type":"boolean"},"dryRun":{"type":"boolean","default":true},"approve":{"type":"boolean","default":false}}}}"#;
+const TOOL_MAINT_EXTENSIONS: &str = r#"{"name":"maint_extensions","title":"Manage Agent Adapters & Optional Extensions","description":"Dynamically discover, inspect, add/toggle agent_adapters, optional component policies (memory_bridge, context_governance, inference_governance, session_governance, session_auto_lifecycle, subagent_gc, agent_storage_governance, telemetry_digest), SubAgent GC customization, per-adapter rules, session lifecycle presets, companion supervision, and custom command measures (dryRun=true default, approve=true to write, shell wrappers rejected).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["list","show","discover_optional","probe_custom_markers","list_companions","topology","companion_logs","get_session_lifecycle","list_session_presets","preview_session_lifecycle","get_subagent_gc","preview_subagent_gc"],"default":"list"},"id":{"type":"string"},"enabled":{"type":"boolean"},"force":{"type":"boolean","default":false},"mergeObjects":{"type":"boolean","default":true},"adapter":{"type":"object"},"measure":{"type":"object"},"customMarker":{"type":"object"},"companion":{"type":"object"},"userScope":{"type":"boolean","default":false},"waitSec":{"type":"integer","minimum":0},"stopIfDepDown":{"type":"boolean","default":false},"ttlSec":{"type":"integer","minimum":0},"reason":{"type":"string"},"includeAppLogs":{"type":"boolean","default":false},"clusterErrors":{"type":"boolean","default":false},"lines":{"type":"integer","minimum":1,"maximum":500},"component":{"type":"string","enum":["memory_bridge","context_governance","inference_governance","session_governance","session_auto_lifecycle","subagent_gc","agent_storage_governance","telemetry_digest","extras"]},"config":{"type":"object"},"sessionPolicy":{"type":"object"},"subagentGcPolicy":{"type":"object"},"subagentGcMode":{"type":"string","enum":["off","trim_artifacts","quarantine_after_distill","seal_cold_vault"]},"subagentMinAgeDays":{"type":"integer","minimum":1},"preset":{"type":"string","enum":["disabled_readonly","distill_and_lzx","balanced_hygiene","full_lifecycle_vault"]},"adapterId":{"type":"string"},"ruleId":{"type":"string"},"adapterOverride":{"type":"object"},"ruleOverride":{"type":"object"},"extraRule":{"type":"object"},"agents":{"type":"array","items":{"type":"string"}},"reclaimCategories":{"type":"array","items":{"type":"string"}},"includeL1Compact":{"type":"boolean"},"includeL4Seal":{"type":"boolean"},"syncDevmem":{"type":"boolean"},"dryRun":{"type":"boolean","default":true},"approve":{"type":"boolean","default":false}}}}"#;
 
 pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
-    let mut tools = vec![
-        make_tool(TOOL_MAINT_AUDIT, None, None, None),
-        make_tool(TOOL_MAINT_REPORTS, None, None, None),
-        make_tool(
-            TOOL_MAINT_PLAN,
-            Some((false, true)),
-            None,
-            Some(("summaryOnly", ctx.summary_only_plans)),
-        ),
-    ];
+    let mut observe = make_tool(TOOL_MAINT_OBSERVE, None, None);
+    let targets = dynamic_inspect_targets(ctx);
+    patch_tool_prop(&mut observe, "target", "enum", json!(targets));
+    if ctx.profile != McpExposureProfile::Core {
+        patch_tool_prop(&mut observe, "action", "enum", json!(["audit", "inspect"]));
+    }
+
+    let telemetry = make_tool(TOOL_MAINT_TELEMETRY, None, None);
+
+    let mut remediate = make_tool(
+        TOOL_MAINT_REMEDIATE,
+        Some((ctx.expose_mutations, !ctx.expose_mutations)),
+        Some(if ctx.expose_mutations {
+            ("dryRun", ctx.default_dry_run)
+        } else {
+            ("summaryOnly", ctx.summary_only_plans)
+        }),
+    );
+    if ctx.expose_mutations {
+        patch_tool_prop(
+            &mut remediate,
+            "action",
+            "enum",
+            json!([
+                "plan",
+                "apply_plan",
+                "rollback_plan",
+                "autogc",
+                "clean",
+                "dedup",
+                "governor",
+                "distill"
+            ]),
+        );
+    }
+
+    let mut tools = vec![observe, telemetry, remediate];
 
     if ctx.expose_mutations {
-        tools.extend([
-            make_tool(
-                TOOL_MAINT_MAINTAIN,
-                Some((true, false)),
-                Some(schemas_output::out_schema_maintain()),
-                Some(("dryRun", ctx.default_dry_run)),
-            ),
-            make_tool(
-                TOOL_MAINT_ZONES,
-                Some((false, true)),
-                Some(schemas_output::out_schema_zones()),
-                Some(("dryRun", ctx.default_dry_run)),
-            ),
-            make_tool(
-                TOOL_MAINT_APPLY_PLAN,
-                Some((true, false)),
-                Some(schemas_output::out_schema_apply_plan()),
-                Some(("dryRun", ctx.default_dry_run)),
-            ),
-            make_tool(
-                TOOL_MAINT_ROLLBACK_PLAN,
-                Some((false, true)),
-                Some(schemas_output::out_schema_rollback_plan()),
-                None,
-            ),
-        ]);
+        tools.push(make_tool(
+            TOOL_MAINT_STORAGE_POLICY,
+            Some((false, true)),
+            Some(("dryRun", ctx.default_dry_run)),
+        ));
     }
 
     if ctx.profile != McpExposureProfile::Core {
-        let config_ann = if ctx.expose_mutations {
+        let cp_ann = if ctx.expose_mutations {
             Some((false, true))
         } else {
             None
         };
-        let mut config_tool = make_tool(
-            TOOL_MAINT_CONFIG,
-            config_ann,
-            None,
+        let mut cp = make_tool(
+            TOOL_MAINT_CONTROL_PLANE,
+            cp_ann,
             Some(("dryRun", ctx.default_dry_run)),
         );
         if ctx.expose_mutations {
             patch_tool_prop(
-                &mut config_tool,
+                &mut cp,
                 "action",
                 "enum",
                 json!([
-                    "inventory",
-                    "domains",
-                    "get",
-                    "validate",
-                    "schema",
-                    "doctor",
-                    "set",
-                    "patch",
-                    "reset_overlay"
+                    "config.inventory",
+                    "config.domains",
+                    "config.get",
+                    "config.validate",
+                    "config.schema",
+                    "config.doctor",
+                    "config.set",
+                    "config.patch",
+                    "config.reset_overlay",
+                    "net.get",
+                    "net.list_presets",
+                    "net.apply_preset",
+                    "net.set_config",
+                    "net.get_stacks",
+                    "net.sync_stacks",
+                    "net.register_stack",
+                    "net.remove_stack",
+                    "net.rollback_stacks",
+                    "net.compile_diagnostics",
+                    "net.lkg_history",
+                    "net.diff_stacks",
+                    "net.rollback_lkg_gen",
+                    "daemon.status",
+                    "daemon.reload",
+                    "tasks.status",
+                    "tasks.register",
+                    "tasks.unregister",
+                    "tasks.run",
+                    "tasks.stop",
+                    "tasks.enable",
+                    "tasks.disable",
+                    "tasks.install_all",
+                    "tasks.uninstall_all"
                 ]),
             );
         }
-        tools.push(config_tool);
-
-        if ctx.expose_mutations {
-            tools.push(make_tool(
-                TOOL_MAINT_NET_CONFIG,
-                Some((false, true)),
-                Some(schemas_output::out_schema_net_config()),
-                Some(("dryRun", ctx.default_dry_run)),
-            ));
-            tools.push(make_tool(
-                TOOL_MAINT_DAEMON_RELOAD,
-                Some((false, true)),
-                None,
-                Some(("dryRun", ctx.default_dry_run)),
-            ));
-        }
-
-        let targets = dynamic_inspect_targets(ctx);
-        let mut inspect_tool = make_tool(
-            TOOL_MAINT_INSPECT,
-            None,
-            Some(schemas_output::out_schema_inspect()),
-            None,
-        );
-        patch_tool_prop(&mut inspect_tool, "target", "enum", json!(targets));
-        tools.push(inspect_tool);
-
-        if ctx.expose_mutations {
-            tools.push(make_tool(
-                TOOL_MAINT_TASKS,
-                Some((false, true)),
-                Some(schemas_output::out_schema_tasks()),
-                Some(("dryRun", ctx.default_dry_run)),
-            ));
-        }
+        tools.push(cp);
 
         if ctx.should_expose_extensions() {
             let ext_ann = if ctx.expose_mutations {
@@ -241,7 +223,6 @@ pub(super) fn tool_defs(ctx: &McpExposureContext) -> Value {
             let mut ext_tool = make_tool(
                 TOOL_MAINT_EXTENSIONS,
                 ext_ann,
-                Some(schemas_output::out_schema_extensions()),
                 Some(("dryRun", ctx.default_dry_run)),
             );
             if ctx.expose_mutations {

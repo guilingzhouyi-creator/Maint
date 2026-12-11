@@ -1,12 +1,12 @@
 //! Bounded kernel object, regex, buffer, and hot-reload configuration snapshot pools.
 
 use crate::config::{
-    load_agent_catalog_doc, local_overlay_path, AgentCatalogDoc, DnsDohConfig, ElevationRegistry,
-    GovernanceMatrix, LoggingPolicy, Policy, PortsConfig,
+    load_agent_catalog_doc, local_overlay_path, AgentCatalogDoc, LoggingPolicy, Policy,
 };
 use crate::error::{MaintError, Result};
 use crate::sync::sha256_hex_file;
 use crate::FastHashMap;
+#[cfg(feature = "regex-rules")]
 use regex::Regex;
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -26,9 +26,188 @@ pub struct PoolStats {
     pub entries: usize,
 }
 
+#[cfg(feature = "regex-rules")]
+pub type CompiledRegex = Arc<Regex>;
+
+/// Lightweight zero-dep fallback matcher when building daemon targets without the `regex` crate.
+#[cfg(not(feature = "regex-rules"))]
+#[derive(Debug, Clone)]
+pub struct CompiledRegex(String);
+
+#[cfg(not(feature = "regex-rules"))]
+impl CompiledRegex {
+    fn compile(pattern: &str) -> Result<Self> {
+        let mut depth = 0i32;
+        let mut in_bracket = false;
+        let mut escaped = false;
+        for b in pattern.bytes() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if b == b'\\' {
+                escaped = true;
+                continue;
+            }
+            match b {
+                b'[' if !in_bracket => in_bracket = true,
+                b']' if in_bracket => in_bracket = false,
+                b'(' if !in_bracket => depth += 1,
+                b')' if !in_bracket => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return Err(MaintError::InvalidConfig(format!(
+                            "invalid pattern `{pattern}`: unmatched `)`"
+                        )));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if escaped || in_bracket || depth != 0 {
+            return Err(MaintError::InvalidConfig(format!(
+                "invalid pattern `{pattern}`: unclosed group/class"
+            )));
+        }
+        Ok(Self(pattern.to_owned()))
+    }
+
+    #[must_use]
+    pub fn is_match(&self, text: &str) -> bool {
+        fn unescape_simple(p: &str) -> String {
+            let mut out = String::with_capacity(p.len());
+            let mut it = p.chars();
+            while let Some(c) = it.next() {
+                if c == '\\' {
+                    if let Some(n) = it.next() {
+                        out.push(n);
+                    }
+                } else {
+                    out.push(c);
+                }
+            }
+            out
+        }
+        fn match_branch(pat: &str, text: &str, ci: bool) -> bool {
+            let mut p = pat.trim();
+            if p.is_empty() {
+                return true;
+            }
+            // Strip optional `(?:\.gz)?` / `(?i)` / non-capturing wrappers best-effort.
+            let anch_start = if let Some(rest) = p.strip_prefix('^') {
+                p = rest;
+                true
+            } else {
+                false
+            };
+            let anch_end = if let Some(rest) = p.strip_suffix('$') {
+                p = rest;
+                true
+            } else {
+                false
+            };
+            let p_clean = p.replace(r"(?:\.gz)?", "");
+            if let Some((pre, suf)) = p_clean.split_once(".*") {
+                let pre_u = unescape_simple(pre);
+                let suf_u = unescape_simple(suf);
+                if ci {
+                    let tl = text.to_ascii_lowercase();
+                    let pl = pre_u.to_ascii_lowercase();
+                    let sl = suf_u.to_ascii_lowercase();
+                    return tl.starts_with(&pl) && (sl.is_empty() || tl[pl.len()..].contains(&sl));
+                }
+                if anch_start && anch_end {
+                    return text.starts_with(&pre_u)
+                        && (text.ends_with(&suf_u)
+                            || (p.contains(r"(?:\.gz)?")
+                                && text.ends_with(&format!("{suf_u}.gz"))));
+                }
+                return text.contains(&pre_u) && text.contains(&suf_u);
+            }
+            let lit = unescape_simple(&p_clean);
+            if ci {
+                let tl = text.to_ascii_lowercase();
+                let ll = lit.to_ascii_lowercase();
+                if anch_start && anch_end {
+                    tl == ll
+                } else if anch_start {
+                    tl.starts_with(&ll)
+                } else if anch_end {
+                    tl.ends_with(&ll)
+                } else {
+                    tl.contains(&ll)
+                }
+            } else if anch_start && anch_end {
+                text == lit
+            } else if anch_start {
+                text.starts_with(&lit)
+            } else if anch_end {
+                text.ends_with(&lit)
+            } else {
+                text.contains(&lit)
+            }
+        }
+        let mut pat = self.0.as_str().trim();
+        let ci = if let Some(rest) = pat.strip_prefix("(?i)") {
+            pat = rest.trim();
+            true
+        } else {
+            false
+        };
+        let (anch_start, core0) = match pat.strip_prefix('^') {
+            Some(r) => (true, r),
+            None => (false, pat),
+        };
+        let (anch_end, core1) = match core0.strip_suffix('$') {
+            Some(r) => (true, r),
+            None => (false, core0),
+        };
+        let inner = core1
+            .strip_prefix("(?:")
+            .or_else(|| core1.strip_prefix('('))
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or(core1);
+        inner.split('|').any(|br| {
+            let mut b = br.trim().to_owned();
+            if anch_start && !b.starts_with('^') {
+                b.insert(0, '^');
+            }
+            if anch_end && !b.ends_with('$') {
+                b.push('$');
+            }
+            match_branch(&b, text, ci)
+        })
+    }
+
+    #[must_use]
+    pub fn versioned_captures<'a>(&self, name: &'a str) -> Option<(&'a str, &'a str)> {
+        let _ = self;
+        let (pre, ver) = name.rsplit_once('-')?;
+        if !ver.is_empty() && ver.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            Some((pre, ver))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(feature = "regex-rules")]
+fn compile_regex_compat(pattern: &str) -> Result<Regex> {
+    if let Ok(re) = Regex::new(pattern) {
+        return Ok(re);
+    }
+    // `regex` is built without `unicode-case` to save binary size; fall back to ASCII `-u`
+    // flag scoping when user/legacy patterns specify `(?i)` without `(?-u)`.
+    let normalized = pattern
+        .replace("(?is)", "(?is-u)")
+        .replace("(?im)", "(?im-u)")
+        .replace("(?i)", "(?i-u)");
+    Ok(Regex::new(&normalized)?)
+}
+
 /// Thread-safe bounded cache of compiled `Regex` instances keyed by raw pattern.
 pub struct RegexPool {
-    cache: RwLock<FastHashMap<String, Arc<Regex>>>,
+    cache: RwLock<FastHashMap<String, CompiledRegex>>,
     max_entries: AtomicUsize,
     hits: AtomicU64,
     misses: AtomicU64,
@@ -51,19 +230,22 @@ impl RegexPool {
         self.max_entries.store(cap.max(8), Ordering::Relaxed);
     }
 
-    pub fn get_or_compile(&self, pattern: &str) -> Result<Arc<Regex>> {
+    pub fn get_or_compile(&self, pattern: &str) -> Result<CompiledRegex> {
         if let Ok(guard) = self.cache.read() {
             if let Some(hit) = guard.get(pattern) {
                 self.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(Arc::clone(hit));
+                return Ok(hit.clone());
             }
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let compiled = Arc::new(Regex::new(pattern)?);
+        #[cfg(feature = "regex-rules")]
+        let compiled = Arc::new(compile_regex_compat(pattern)?);
+        #[cfg(not(feature = "regex-rules"))]
+        let compiled = CompiledRegex::compile(pattern)?;
         let cap = self.max_entries.load(Ordering::Relaxed);
         if let Ok(mut guard) = self.cache.write() {
             if let Some(existing) = guard.get(pattern) {
-                return Ok(Arc::clone(existing));
+                return Ok(existing.clone());
             }
             if guard.len() >= cap {
                 let drop_n = (cap / 2).max(1);
@@ -74,7 +256,7 @@ impl RegexPool {
                 }
                 self.evictions.fetch_add(removed, Ordering::Relaxed);
             }
-            guard.insert(pattern.to_owned(), Arc::clone(&compiled));
+            guard.insert(pattern.to_owned(), compiled.clone());
         }
         Ok(compiled)
     }
@@ -693,32 +875,12 @@ impl Default for ConfigSnapshotPool {
 }
 
 static GLOBAL_POLICY_POOL: OnceLock<ConfigSnapshotPool> = OnceLock::new();
-static GLOBAL_PORTS_CACHE: OnceLock<ConfigSnapshotCache<PortsConfig>> = OnceLock::new();
-static GLOBAL_DOH_CACHE: OnceLock<ConfigSnapshotCache<DnsDohConfig>> = OnceLock::new();
-static GLOBAL_GOVERNANCE_CACHE: OnceLock<ConfigSnapshotCache<GovernanceMatrix>> = OnceLock::new();
 static GLOBAL_LOGGING_POLICY_CACHE: OnceLock<ConfigSnapshotCache<LoggingPolicy>> = OnceLock::new();
 static GLOBAL_AGENT_CATALOG_CACHE: OnceLock<ConfigSnapshotCache<AgentCatalogDoc>> = OnceLock::new();
-static GLOBAL_ELEVATION_REGISTRY_CACHE: OnceLock<ConfigSnapshotCache<ElevationRegistry>> =
-    OnceLock::new();
 
 #[must_use]
 pub fn global_policy_pool() -> &'static ConfigSnapshotPool {
     GLOBAL_POLICY_POOL.get_or_init(ConfigSnapshotPool::new)
-}
-
-#[must_use]
-pub fn global_ports_cache() -> &'static ConfigSnapshotCache<PortsConfig> {
-    GLOBAL_PORTS_CACHE.get_or_init(|| ConfigSnapshotCache::new(8))
-}
-
-#[must_use]
-pub fn global_doh_cache() -> &'static ConfigSnapshotCache<DnsDohConfig> {
-    GLOBAL_DOH_CACHE.get_or_init(|| ConfigSnapshotCache::new(8))
-}
-
-#[must_use]
-pub fn global_governance_cache() -> &'static ConfigSnapshotCache<GovernanceMatrix> {
-    GLOBAL_GOVERNANCE_CACHE.get_or_init(|| ConfigSnapshotCache::new(8))
 }
 
 #[must_use]
@@ -729,11 +891,6 @@ pub fn global_logging_policy_cache() -> &'static ConfigSnapshotCache<LoggingPoli
 #[must_use]
 pub fn global_agent_catalog_cache() -> &'static ConfigSnapshotCache<AgentCatalogDoc> {
     GLOBAL_AGENT_CATALOG_CACHE.get_or_init(|| ConfigSnapshotCache::new(8))
-}
-
-#[must_use]
-pub fn global_elevation_registry_cache() -> &'static ConfigSnapshotCache<ElevationRegistry> {
-    GLOBAL_ELEVATION_REGISTRY_CACHE.get_or_init(|| ConfigSnapshotCache::new(8))
 }
 
 /// Stat+SHA256 cached loader for [`LoggingPolicy`], invalidating on `logging-policy(.local).json` changes.
@@ -759,66 +916,6 @@ pub fn cached_logging_policy(main_dir: &Path) -> Arc<LoggingPolicy> {
         .unwrap_or_else(|_| Arc::new(LoggingPolicy::default()))
 }
 
-/// Compute a lightweight combined modification signature `(nanos)` for `ports.json` and `ports.local.json`.
-#[must_use]
-pub fn ports_file_sig(ports_path_or_dir: &Path) -> u128 {
-    let base_p = if ports_path_or_dir
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-        || ports_path_or_dir.is_file()
-    {
-        ports_path_or_dir.to_path_buf()
-    } else {
-        ports_path_or_dir.join(crate::config::catalog::FILE_PORTS_JSON)
-    };
-    if let Some(local_p) = local_overlay_path(&base_p) {
-        files_stat_sig(&[base_p.as_path(), local_p.as_path()])
-    } else {
-        files_stat_sig(&[base_p.as_path()])
-    }
-}
-
-fn cached_overlay_file<T: Clone + Send + Sync + 'static>(
-    cache: &ConfigSnapshotCache<T>,
-    base_path: &Path,
-    loader: impl FnOnce(&Path) -> Result<T>,
-) -> Result<Arc<T>> {
-    let local_p = local_overlay_path(base_path);
-    if let Some(ref lp) = local_p {
-        cache
-            .get_or_load_with(base_path, &[base_path, lp.as_path()], false, || {
-                loader(base_path)
-            })
-            .map(|s| s.value)
-    } else {
-        cache
-            .get_or_load_with(base_path, &[base_path], false, || loader(base_path))
-            .map(|s| s.value)
-    }
-}
-
-/// Thin non-generic convenience loader for `ports(.local).json` using [`global_ports_cache`].
-#[inline(never)]
-pub fn cached_ports_config(ports_path: &Path) -> Result<Arc<PortsConfig>> {
-    cached_overlay_file(global_ports_cache(), ports_path, PortsConfig::load)
-}
-
-/// Thin non-generic convenience loader for `dns-doh-config(.local).json` using [`global_doh_cache`].
-#[inline(never)]
-pub fn cached_doh_config(doh_path: &Path) -> Result<Arc<DnsDohConfig>> {
-    cached_overlay_file(global_doh_cache(), doh_path, DnsDohConfig::load)
-}
-
-/// Thin non-generic convenience loader for `governance-matrix(.local).json` using [`global_governance_cache`].
-#[inline(never)]
-pub fn cached_governance_matrix(matrix_path: &Path) -> Result<Arc<GovernanceMatrix>> {
-    cached_overlay_file(
-        global_governance_cache(),
-        matrix_path,
-        GovernanceMatrix::load,
-    )
-}
-
 /// Stat+SHA256 cached loader for [`AgentCatalogDoc`], invalidating on `catalog-overrides.local.json` changes.
 #[inline(never)]
 pub fn cached_agent_catalog(main_dir: &Path) -> Result<Arc<AgentCatalogDoc>> {
@@ -830,27 +927,16 @@ pub fn cached_agent_catalog(main_dir: &Path) -> Result<Arc<AgentCatalogDoc>> {
         .map(|s| s.value)
 }
 
-/// Thin non-generic convenience loader for `elevation-registry(.local).json` using [`global_elevation_registry_cache`].
-#[inline(never)]
-pub fn cached_elevation_registry(reg_path: &Path) -> Result<Arc<ElevationRegistry>> {
-    cached_overlay_file(
-        global_elevation_registry_cache(),
-        reg_path,
-        ElevationRegistry::load,
-    )
-}
-
 /// Compute a lightweight combined stat signature for consolidated domain files watched by daemons.
 #[must_use]
 #[inline(never)]
-pub fn aux_configs_sig(main_dir: &Path, setup_dir: &Path, archive_dir: &Path) -> u128 {
+pub fn aux_configs_sig(main_dir: &Path) -> u128 {
     let cfg_dir = main_dir.join(crate::config::catalog::DIR_CONFIG);
     let net_base = cfg_dir.join(crate::config::catalog::FILE_NETWORK_JSON);
     let net_local = cfg_dir.join(crate::config::catalog::FILE_NETWORK_LOCAL_JSON);
     let lp_base = cfg_dir.join(crate::config::catalog::FILE_LOGGING_POLICY_JSON);
     let lp_local = cfg_dir.join(crate::config::catalog::FILE_LOGGING_POLICY_LOCAL_JSON);
     let cat_ov = cfg_dir.join(crate::config::catalog::FILE_CATALOG_OVERRIDES_LOCAL_JSON);
-    let _ = (setup_dir, archive_dir);
     files_stat_sig(&[
         net_base.as_path(),
         net_local.as_path(),
@@ -861,32 +947,10 @@ pub fn aux_configs_sig(main_dir: &Path, setup_dir: &Path, archive_dir: &Path) ->
 }
 
 /// Invalidate auxiliary cached configuration snapshot pools without resetting `global_policy_pool()` generation.
-pub fn invalidate_aux_config_caches(main_dir: &Path, setup_or_ports: &Path, archive_dir: &Path) {
+pub fn invalidate_aux_config_caches(main_dir: &Path) {
     crate::config_plane::global_config_plane_pool().invalidate(main_dir);
     global_logging_policy_cache().invalidate(main_dir);
     global_agent_catalog_cache().invalidate(main_dir);
-    global_governance_cache()
-        .invalidate(&main_dir.join(crate::config::catalog::REL_GOVERNANCE_MATRIX_JSON));
-    global_elevation_registry_cache()
-        .invalidate(&main_dir.join(crate::config::catalog::REL_ELEVATION_REGISTRY_JSON));
-    if setup_or_ports
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-        || setup_or_ports.is_file()
-    {
-        global_ports_cache().invalidate(setup_or_ports);
-    } else {
-        global_ports_cache()
-            .invalidate(&setup_or_ports.join(crate::config::catalog::FILE_PORTS_JSON));
-    }
-    global_ports_cache().invalidate(&main_dir.join(crate::config::catalog::REL_PORTS_JSON));
-    global_doh_cache()
-        .invalidate(&archive_dir.join(crate::config::catalog::FILE_DNS_DOH_CONFIG_JSON));
-    global_doh_cache().invalidate(
-        &main_dir
-            .join(crate::config::catalog::DIR_CONFIG)
-            .join(crate::config::catalog::FILE_DNS_DOH_CONFIG_JSON),
-    );
 }
 
 fn decode_pointer_tokens(pointer: &str) -> Result<Vec<String>> {
@@ -1191,12 +1255,8 @@ pub struct CorePoolsSummary {
     pub aligned_u64: PoolStats,
     pub u16_scratch: PoolStats,
     pub policy: PoolStats,
-    pub ports: PoolStats,
-    pub doh: PoolStats,
-    pub governance: PoolStats,
     pub logging_policy: PoolStats,
     pub agent_catalog: PoolStats,
-    pub elevation_registry: PoolStats,
 }
 
 #[must_use]
@@ -1208,12 +1268,8 @@ pub fn all_core_pool_stats() -> CorePoolsSummary {
         aligned_u64: global_aligned_u64_pool().stats(),
         u16_scratch: global_u16_scratch_pool().stats(),
         policy: global_policy_pool().stats(),
-        ports: global_ports_cache().stats(),
-        doh: global_doh_cache().stats(),
-        governance: global_governance_cache().stats(),
         logging_policy: global_logging_policy_cache().stats(),
         agent_catalog: global_agent_catalog_cache().stats(),
-        elevation_registry: global_elevation_registry_cache().stats(),
     }
 }
 
@@ -1290,17 +1346,7 @@ mod tests {
     }
 
     #[test]
-    fn generic_ports_cache_and_u64_scratch_pools_work() {
-        let Ok(td) = tempfile::tempdir() else { return };
-        let ports_p = td.path().join("ports.json");
-        let cfg = PortsConfig::preset_proxypair();
-        assert!(fs::write(&ports_p, crate::to_pretty_json(&cfg).unwrap_or_default()).is_ok());
-
-        let c1 = cached_ports_config(&ports_p);
-        let c2 = cached_ports_config(&ports_p);
-        assert!(c1.is_ok() && c2.is_ok());
-        assert!(global_ports_cache().stats().hits >= 1);
-
+    fn scratch_pools_work() {
         {
             let slab = global_aligned_u64_pool().acquire();
             assert!(slab.len() >= 8192);
@@ -1314,34 +1360,34 @@ mod tests {
     }
 
     #[test]
-    fn json_pointer_overlay_and_reset_work_for_all_config_targets() {
+    fn json_pointer_overlay_and_reset_work_for_network_target() {
         let Ok(td) = tempfile::tempdir() else { return };
         let cfg_dir = td.path().join("config");
         assert!(fs::create_dir_all(&cfg_dir).is_ok());
-        let ports_p = cfg_dir.join("ports.json");
-        let cfg = PortsConfig::preset_proxypair();
-        assert!(fs::write(&ports_p, crate::to_pretty_json(&cfg).unwrap_or_default()).is_ok());
+        let net_p = cfg_dir.join("network.json");
+        let cfg = crate::config::NetworkConfig::default();
+        assert!(fs::write(&net_p, crate::to_pretty_json(&cfg).unwrap_or_default()).is_ok());
 
         let local_p = update_config_local_overlay(
-            &ports_p,
-            &[("/block", serde_json::json!("127.0.0.1:custom"))],
+            &net_p,
+            &[("/updated", serde_json::json!("2026-12-31"))],
             true,
         )
         .unwrap_or_default();
         assert!(local_p.is_file());
-        let loaded = PortsConfig::load(&ports_p);
+        let loaded = crate::config::NetworkConfig::load(&net_p);
         assert!(loaded.is_ok());
-        if let Ok(pc) = loaded {
-            assert_eq!(pc.block, "127.0.0.1:custom");
+        if let Ok(nc) = loaded {
+            assert_eq!(nc.updated, "2026-12-31");
         }
 
         let (_, changed) =
-            reset_config_local_overlay(&ports_p, &["/block"]).unwrap_or((local_p.clone(), false));
+            reset_config_local_overlay(&net_p, &["/updated"]).unwrap_or((local_p.clone(), false));
         assert!(changed);
         assert!(!local_p.is_file());
-        let reloaded = PortsConfig::load(&ports_p);
-        if let Ok(pc) = reloaded {
-            assert_eq!(pc.block, cfg.block);
+        let reloaded = crate::config::NetworkConfig::load(&net_p);
+        if let Ok(nc) = reloaded {
+            assert_eq!(nc.updated, cfg.updated);
         }
     }
 
@@ -1355,23 +1401,9 @@ mod tests {
         assert_eq!(s1.as_ref().map_or(0, |s| s.generation), 1);
         let s2 = global_policy_pool().force_reload(td.path());
         assert_eq!(s2.as_ref().map_or(0, |s| s.generation), 2);
-        invalidate_aux_config_caches(td.path(), &cfg_dir, &cfg_dir);
+        invalidate_aux_config_caches(td.path());
         let s3 = global_policy_pool().snapshot_for(td.path());
         assert_eq!(s3.as_ref().map_or(0, |s| s.generation), 2);
         global_policy_pool().invalidate(td.path());
-    }
-
-    #[test]
-    fn ports_file_sig_tracks_ports_local_overlay_changes() {
-        let Ok(td) = tempfile::tempdir() else { return };
-        let cfg_dir = td.path().join("config");
-        assert!(fs::create_dir_all(&cfg_dir).is_ok());
-        let ports_p = cfg_dir.join("ports.json");
-        let ports_local = cfg_dir.join("ports.local.json");
-        assert!(fs::write(&ports_p, "{}").is_ok());
-        let sig0 = ports_file_sig(&ports_p);
-        assert!(fs::write(&ports_local, "{\"block\":\"local\"}").is_ok());
-        let sig1 = ports_file_sig(&ports_p);
-        assert_ne!(sig0, sig1);
     }
 }

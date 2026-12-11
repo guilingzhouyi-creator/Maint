@@ -92,7 +92,7 @@ struct AgedLogsEvalCtx<'a> {
     extensions: &'a [String],
     min_size_bytes: u64,
     min_age_days: u32,
-    exclude_rx: Option<&'a regex::Regex>,
+    exclude_rx: Option<&'a crate::pool::CompiledRegex>,
     is_protected: &'a dyn Fn(&Path) -> bool,
 }
 
@@ -341,7 +341,7 @@ pub fn evaluate_rule_matcher_pure_with_opts(
             } else {
                 Some(global_regex_pool().get_or_compile(exclude_regex)?)
             };
-            let hits = eval_aged_entries(fs, clock, &resolved, *min_age_days, rx_opt.as_deref());
+            let hits = eval_aged_entries(fs, clock, &resolved, *min_age_days, rx_opt.as_ref());
             if opts.compute_total_bytes {
                 eval.total_bytes = dir_logical_size_pal(fs, &resolved);
             }
@@ -501,7 +501,7 @@ pub fn evaluate_rule_matcher_pure_with_opts(
                     extensions,
                     min_size_bytes: *min_size_bytes,
                     min_age_days: *min_age_days,
-                    exclude_rx: rx_opt.as_deref(),
+                    exclude_rx: rx_opt.as_ref(),
                     is_protected,
                 },
                 &mut eval,

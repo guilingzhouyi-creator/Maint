@@ -147,11 +147,6 @@ pub struct PortsConfig {
 }
 
 impl PortsConfig {
-    pub fn load(path: &Path) -> Result<Self> {
-        let val = super::load_json_with_local_overlay(path)?;
-        super::parse_json_value(&val)
-    }
-
     /// Build a neutral, machine-agnostic managed `ports.json` template from observed listening services `(port, proc_name, exposure)`.
     ///
     /// Preserves the user's actual scattered numeric port assignments while organizing them into canonical category bands
@@ -415,13 +410,6 @@ pub struct DnsDohConfig {
     #[serde(rename = "ipv6Template")]
     pub ipv6_template: String,
     pub rotation: DohRotationCfg,
-}
-
-impl DnsDohConfig {
-    pub fn load(path: &Path) -> Result<Self> {
-        let val = super::load_json_with_local_overlay(path)?;
-        super::parse_json_value(&val)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

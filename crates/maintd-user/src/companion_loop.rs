@@ -14,9 +14,8 @@ use maint_core::third_party::{
 use maint_win32::os_env::{write_maint_event_meta, write_third_party_component_log_file_only};
 use maint_win32::sync::NamedMutex;
 use maint_win32::{
-    ensure_process_aliases, evaluate_companion_transition, exec_companion_command_isolated,
-    probe_companion_health_in, probe_companion_liveness_check, snapshot_watch_tree,
-    validate_json_watch_files, CompanionAction, CompanionEvalInput, CompanionEvalState,
+    ensure_process_aliases, exec_companion_command_isolated, probe_companion_health_in,
+    probe_companion_liveness_check, snapshot_watch_tree, validate_json_watch_files,
     CompanionExecOpts, CompanionProbeContext, CompanionSpawnEnv, CompanionWorkerPool,
     NativeDirWatcher, Win32ProbeRunner,
 };
@@ -70,13 +69,13 @@ pub(crate) struct CompanionWatchSlot {
 
 #[derive(Debug, Clone)]
 pub(crate) enum PendingCompanionOp {
-    Lifecycle(CompanionAction),
+    LifecycleStart,
+    LifecycleStop,
     LivenessRecover { check_id: String },
     WatchReload,
 }
 
 pub(crate) struct CompanionSlot {
-    pub eval: CompanionEvalState,
     pub managed: ManagedSlotState,
     pub startup_probe_done: bool,
     pub readiness_probes: ProbePipelineState,
@@ -93,7 +92,6 @@ pub(crate) struct CompanionSlot {
 impl Default for CompanionSlot {
     fn default() -> Self {
         Self {
-            eval: CompanionEvalState::default(),
             managed: ManagedSlotState::new("", ManagedResourceKind::Companion, 0),
             startup_probe_done: false,
             readiness_probes: ProbePipelineState::default(),
@@ -123,13 +121,20 @@ pub(crate) fn collect_companion_snaps(
                 sl.is_some_and(|st| st.liveness.values().any(|c| c.last_healthy == Some(false)));
             CompanionWatchSnap {
                 id: s.id.clone(),
-                running: sl.is_some_and(|st| st.eval.managed_running),
+                running: sl.is_some_and(|st| {
+                    matches!(
+                        st.managed.phase,
+                        LifecyclePhase::Healthy
+                            | LifecyclePhase::Degraded
+                            | LifecyclePhase::Recovering
+                    )
+                }),
                 paused: sl.is_some_and(|st| st.last_paused),
-                unhealthy_streak: sl.map_or(0, |st| st.eval.unhealthy_streak),
+                unhealthy_streak: sl.map_or(0, |st| st.managed.unhealthy_streak),
                 liveness_unhealthy: liv_bad,
                 watch_pending: sl.is_some_and(|st| st.watch.pending_dirty),
                 watch_auto_paused: sl.is_some_and(|st| st.watch.auto_paused),
-                in_flight: sl.is_some_and(|st| st.eval.in_flight),
+                in_flight: sl.is_some_and(|st| st.managed.in_flight),
                 phase: sl.map_or(LifecyclePhase::Pending, |st| st.managed.phase),
                 spec_generation: sl.map_or(1, |st| st.managed.spec_generation),
                 observed_generation: sl.map_or(0, |st| st.managed.observed_generation),
@@ -281,7 +286,7 @@ fn spawn_liveness_recover_worker(
         return;
     }
 
-    slot.eval.in_flight = true;
+    slot.managed.in_flight = true;
     slot.pending_op = Some(PendingCompanionOp::LivenessRecover {
         check_id: chk.id.clone(),
     });
@@ -370,7 +375,7 @@ fn spawn_liveness_recover_worker(
     if !spawn_ok {
         slot.in_flight
             .store(false, std::sync::atomic::Ordering::Release);
-        slot.eval.in_flight = false;
+        slot.managed.in_flight = false;
         slot.pending_op = None;
     }
 }
@@ -395,7 +400,7 @@ fn spawn_watch_reload_worker(
     {
         return;
     }
-    slot.eval.in_flight = true;
+    slot.managed.in_flight = true;
     slot.pending_op = Some(PendingCompanionOp::WatchReload);
     let flag = Arc::clone(&slot.in_flight);
     let res_out = Arc::clone(&slot.result_code);
@@ -494,7 +499,7 @@ fn spawn_watch_reload_worker(
     if !spawn_ok {
         slot.in_flight
             .store(false, std::sync::atomic::Ordering::Release);
-        slot.eval.in_flight = false;
+        slot.managed.in_flight = false;
         slot.pending_op = None;
     }
 }
@@ -630,7 +635,7 @@ fn tick_watch_reload(
         return;
     }
 
-    if !slot.watch.pending_dirty || slot.eval.in_flight {
+    if !slot.watch.pending_dirty || slot.managed.in_flight {
         return;
     }
     let quiet_ok = slot.watch.last_change_at.is_some_and(|t| {
@@ -701,7 +706,7 @@ pub(crate) fn tick_companions(
         for s in specs {
             if s.enabled
                 && slots.get(&s.id).is_some_and(|sl| {
-                    sl.eval.managed_running
+                    sl.managed.phase == LifecyclePhase::Healthy
                         && !sl.last_paused
                         && sl.managed.circuit.state != CircuitStateKind::Open
                         && sl.liveness.values().all(|c| c.last_healthy != Some(false))
@@ -727,7 +732,7 @@ pub(crate) fn tick_companions(
         s.enabled
             && slots.get(&s.id).is_none_or(|sl| {
                 sl.last_pending_down
-                    || sl.eval.unhealthy_streak > 0
+                    || sl.managed.unhealthy_streak > 0
                     || sl.last_probe_at.is_none_or(|t| {
                         now.saturating_duration_since(t)
                             >= Duration::from_secs(s.resolved_probe_interval_sec())
@@ -760,7 +765,6 @@ pub(crate) fn tick_companions(
             slot.managed.circuit.reset();
             slot.managed.last_error = None;
             slot.managed.phase = LifecyclePhase::Pending;
-            slot.eval.consecutive_failures = 0;
             emit_companion_log(
                 ctx,
                 spec,
@@ -775,14 +779,10 @@ pub(crate) fn tick_companions(
             .result_code
             .swap(i32::MIN, std::sync::atomic::Ordering::AcqRel);
         if rc != i32::MIN {
-            slot.eval.in_flight = false;
             slot.managed.in_flight = false;
             let seed = now_sec ^ (spec_fp & 0xFFFF_FFFF);
             let pending = slot.pending_op.take();
-            if matches!(
-                pending,
-                Some(PendingCompanionOp::Lifecycle(CompanionAction::Stop))
-            ) {
+            if matches!(pending, Some(PendingCompanionOp::LifecycleStop)) {
                 slot.managed.last_error = (rc != 0).then(|| format!("stop_rc={rc}"));
                 if rc == 0 {
                     slot.managed.phase = LifecyclePhase::WaitingDeps;
@@ -812,7 +812,6 @@ pub(crate) fn tick_companions(
                         slot.watch.pending_dirty = false;
                         slot.watch.auto_paused = false;
                         slot.last_paused = false;
-                        slot.eval.consecutive_failures = 0;
                         slot.last_probe_at = None;
                         slot.startup_probe_done = false;
                         emit_companion_log(
@@ -856,19 +855,10 @@ pub(crate) fn tick_companions(
                 }
                 pending => {
                     let op_label = match pending {
-                        Some(PendingCompanionOp::Lifecycle(CompanionAction::Start)) => "start",
-                        Some(PendingCompanionOp::Lifecycle(CompanionAction::Stop)) => "stop",
+                        Some(PendingCompanionOp::LifecycleStart) => "start",
+                        Some(PendingCompanionOp::LifecycleStop) => "stop",
                         _ => "cmd",
                     };
-                    if rc == 0 {
-                        slot.eval.consecutive_failures = 0;
-                        if op_label == "start" {
-                            slot.eval.managed_running = true;
-                        }
-                    } else {
-                        slot.eval.consecutive_failures =
-                            slot.eval.consecutive_failures.saturating_add(1);
-                    }
                     let ev_name = match (op_label, rc) {
                         ("start", 0) => "companion_started",
                         ("stop", 0) => "companion_stopped",
@@ -888,7 +878,6 @@ pub(crate) fn tick_companions(
             *state_changed = true;
         }
         let in_flight_now = slot.in_flight.load(std::sync::atomic::Ordering::Acquire);
-        slot.eval.in_flight = in_flight_now;
         slot.managed.in_flight = in_flight_now;
 
         if !spec.enabled {
@@ -897,7 +886,7 @@ pub(crate) fn tick_companions(
         }
 
         let probe_due = slot.last_pending_down
-            || slot.eval.unhealthy_streak > 0
+            || slot.managed.unhealthy_streak > 0
             || slot.last_probe_at.is_none_or(|t| {
                 now.saturating_duration_since(t)
                     >= Duration::from_secs(spec.resolved_probe_interval_sec())
@@ -992,47 +981,7 @@ pub(crate) fn tick_companions(
             *state_changed = true;
         }
 
-        let legacy_dep_alive = live.dependency_up && upstream_blockers.is_empty();
-        let legacy_action = evaluate_companion_transition(
-            &mut slot.eval,
-            CompanionEvalInput {
-                enabled: spec.enabled,
-                keep_alive: spec.keep_alive,
-                stop_on_dependency_down: spec.stop_on_dependency_down,
-                dep_alive: legacy_dep_alive,
-                all_companions_up: all_ready,
-                any_companion_up: live.any_companion_up,
-                paused: live.paused,
-                has_stop_cmd: !spec.stop_command.trim().is_empty(),
-                startup_grace_sec: spec.startup_grace_sec,
-                down_grace_sec: spec.down_grace_sec,
-                restart_cooldown_sec: spec.restart_cooldown_sec,
-                unhealthy_threshold: spec.resolved_unhealthy_threshold(),
-                now,
-            },
-        );
-        let action = match (legacy_action, reconcile_act) {
-            (CompanionAction::Start, _) | (_, ReconcileAction::Start) => {
-                if slot
-                    .managed
-                    .circuit
-                    .allow_attempt(&spec.circuit_breaker, now_sec)
-                    && upstream_blockers.is_empty()
-                {
-                    CompanionAction::Start
-                } else {
-                    if !upstream_blockers.is_empty() {
-                        slot.managed.phase = LifecyclePhase::WaitingDeps;
-                    } else {
-                        slot.managed.phase = LifecyclePhase::CircuitOpen;
-                    }
-                    CompanionAction::None
-                }
-            }
-            (CompanionAction::Stop, _) | (_, ReconcileAction::Stop) => CompanionAction::Stop,
-            _ => CompanionAction::None,
-        };
-        let is_down_grace = slot.eval.dep_down_since.is_some()
+        let is_down_grace = slot.managed.dep_down_since_sec.is_some()
             && live.any_companion_up
             && spec.stop_on_dependency_down;
         slot.last_pending_down = is_down_grace;
@@ -1040,13 +989,13 @@ pub(crate) fn tick_companions(
             *pending_down_grace = true;
         }
 
-        if action == CompanionAction::None {
+        if matches!(reconcile_act, ReconcileAction::None) {
             if !spec.liveness_checks.is_empty()
                 && live.dependency_up
                 && upstream_blockers.is_empty()
                 && all_ready
                 && !live.paused
-                && !slot.eval.in_flight
+                && !slot.managed.in_flight
             {
                 let mut trigger_chk: Option<&CompanionLivenessProbeSpec> = None;
                 for chk in &spec.liveness_checks {
@@ -1139,10 +1088,29 @@ pub(crate) fn tick_companions(
             continue;
         }
 
-        let (cmd_s, args_s, label) = match action {
-            CompanionAction::Start => (&spec.start_command, &spec.start_arguments, "start"),
-            CompanionAction::Stop => (&spec.stop_command, &spec.stop_arguments, "stop"),
-            CompanionAction::None => continue,
+        let is_start = match reconcile_act {
+            ReconcileAction::Start | ReconcileAction::Restart => true,
+            ReconcileAction::Stop => false,
+            ReconcileAction::None | ReconcileAction::Recover { .. } => continue,
+        };
+        let (cmd_s, args_s, label, pending_op, reason_str, next_phase) = if is_start {
+            (
+                &spec.start_command,
+                &spec.start_arguments,
+                "start",
+                PendingCompanionOp::LifecycleStart,
+                "dependency_up",
+                LifecyclePhase::Starting,
+            )
+        } else {
+            (
+                &spec.stop_command,
+                &spec.stop_arguments,
+                "stop",
+                PendingCompanionOp::LifecycleStop,
+                "dependency_down",
+                LifecyclePhase::Stopping,
+            )
         };
         if cmd_s.trim().is_empty() {
             continue;
@@ -1157,14 +1125,9 @@ pub(crate) fn tick_companions(
             )
             .is_ok()
         {
-            slot.eval.in_flight = true;
             slot.managed.in_flight = true;
-            slot.managed.phase = if action == CompanionAction::Start {
-                LifecyclePhase::Starting
-            } else {
-                LifecyclePhase::Stopping
-            };
-            slot.pending_op = Some(PendingCompanionOp::Lifecycle(action));
+            slot.managed.phase = next_phase;
+            slot.pending_op = Some(pending_op);
             let flag = Arc::clone(&slot.in_flight);
             let res_out = Arc::clone(&slot.result_code);
             let cmd_owned = cmd_s.clone();
@@ -1181,13 +1144,7 @@ pub(crate) fn tick_companions(
                 "companion_spawn",
                 &format!(
                     "companion={} op={} reason={} (spawning windowless worker)",
-                    spec.id,
-                    label,
-                    if action == CompanionAction::Start {
-                        "dependency_up"
-                    } else {
-                        "dependency_down"
-                    }
+                    spec.id, label, reason_str
                 ),
             );
             let spawn_ok =
@@ -1195,7 +1152,7 @@ pub(crate) fn tick_companions(
                     .try_spawn(&format!("companion-{}", spec.id), move || {
                         let lock_name = format!(r"Local\MaintCompanionSync_{id_owned}");
                         let _guard = NamedMutex::acquire(&lock_name, 15_000).ok().flatten();
-                        if action == CompanionAction::Start && !aliases.is_empty() {
+                        if is_start && !aliases.is_empty() {
                             let _ = ensure_process_aliases(&aliases, false);
                         }
                         let code = exec_companion_command_isolated(&CompanionExecOpts {
@@ -1215,7 +1172,6 @@ pub(crate) fn tick_companions(
             if !spawn_ok {
                 slot.in_flight
                     .store(false, std::sync::atomic::Ordering::Release);
-                slot.eval.in_flight = false;
                 slot.managed.in_flight = false;
                 slot.pending_op = None;
             }

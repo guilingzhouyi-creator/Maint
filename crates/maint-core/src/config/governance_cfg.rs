@@ -194,12 +194,6 @@ impl ElevationRegistry {
         }
     }
 
-    /// Load schema v2 `elevation-registry.json` (`tiers.*`), merging optional `.local.json` overlay.
-    pub fn load(path: &Path) -> Result<Self> {
-        let val = super::load_json_with_local_overlay(path)?;
-        super::parse_json_value(&val)
-    }
-
     /// Return lowercase normalized names of all registered Highest + Limited scheduled tasks.
     #[must_use]
     pub fn registered_task_names_lower(&self) -> HashSet<String> {
@@ -390,11 +384,6 @@ impl GovernanceMatrix {
             constraints,
             ..Default::default()
         }
-    }
-
-    pub fn load(path: &Path) -> Result<Self> {
-        let val = super::load_json_with_local_overlay(path)?;
-        super::parse_json_value(&val)
     }
 }
 

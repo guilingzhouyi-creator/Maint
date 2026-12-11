@@ -3,6 +3,7 @@ use crate::sessions_antigravity::{
     dir_stats_full, join_native_rel, magpie_gob_matches_sqlite_session, mb_f, stat_file_ntfs,
     AgentCandidates, AgentStats, SessionIndexRow,
 };
+use crate::sessions_catalog::{DbCacheEntry, DistillCacheEntry};
 use crate::sessions_core::{
     compact_dialogue_turns, extract_engineering_artifacts, infer_workspace_from_texts_with,
     redact_secret_text, strip_boilerplate, summarize_tool_call, write_distilled_gz,
@@ -13,10 +14,44 @@ use crate::usage_ledger::{now_unix_secs, LedgerSessionTokens};
 use chrono::{DateTime, Utc};
 use maint_core::math::round_n;
 use maint_core::FastHashMap;
-use maint_core::{val_f64, val_str};
-use serde_json::{json, Value};
+use maint_win32::filesystem_ntfs::{
+    walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts, KernelEntryRef,
+};
+use serde::Deserialize;
+use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SqliteMsgRole<'a> {
+    #[serde(borrow)]
+    role: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SqliteToolState<'a> {
+    input: Option<Value>,
+    #[serde(borrow)]
+    status: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    error: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SqlitePartData<'a> {
+    #[serde(borrow, rename = "type")]
+    ptype: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    text: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    tool: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    state: Option<SqliteToolState<'a>>,
+}
 
 pub struct SqliteAgentCtx<'a> {
     pub agent_name: &'a str,
@@ -31,7 +66,7 @@ pub struct SqliteAgentCtx<'a> {
     pub gob_stems: &'a HashSet<String>,
     pub mp_distill_ids: &'a HashSet<String>,
     pub distilled_root: &'a Path,
-    pub db_cache: &'a mut HashMap<String, Value>,
+    pub db_cache: &'a mut FastHashMap<String, DbCacheEntry>,
     pub ledger_sess_map: &'a FastHashMap<String, LedgerSessionTokens>,
     pub workspace_norm: &'a WorkspaceNormCfg,
 }
@@ -48,35 +83,71 @@ pub fn collect_sqlite_opencode_or_zcode(
     let (mut gob_matched, mut distilled_cnt, mut newly_distilled) = (0usize, 0usize, 0usize);
 
     let mut tot_st = dir_stats_full(ctx.base_dir, false);
+    #[derive(Default)]
+    struct CacheWalkLocal {
+        logical: u64,
+        physical: u64,
+        files: u64,
+        compressed: u64,
+        cache_phys: FastHashMap<PathBuf, u64>,
+    }
+    type CacheWalkTotals = (u64, u64, u64, u64, FastHashMap<PathBuf, u64>);
+    struct CacheWalkSink<'a> {
+        root: &'a Path,
+        totals: std::sync::Mutex<CacheWalkTotals>,
+    }
+    impl DirVisitSink for CacheWalkSink<'_> {
+        type Local = CacheWalkLocal;
+        fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
+            local.logical += entry.logical_eof;
+            local.physical += entry.physical_bytes;
+            local.files += 1;
+            local.compressed += u64::from((entry.attributes & 0x800) != 0);
+            if let Ok(rel) = entry.parent_dir.strip_prefix(self.root) {
+                let mut acc = self.root.to_path_buf();
+                for comp in rel.components() {
+                    if let Component::Normal(seg) = comp {
+                        acc.push(seg);
+                        if seg.to_str().is_some_and(|nm| {
+                            matches!(nm, "Cache" | "Code Cache" | "GPUCache" | "GrShaderCache")
+                        }) {
+                            *local.cache_phys.entry(acc).or_insert(0) += entry.physical_bytes;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        fn merge(&self, locals: Vec<Self::Local>) {
+            if let Ok(mut g) = self.totals.lock() {
+                for l in locals {
+                    g.0 += l.logical;
+                    g.1 += l.physical;
+                    g.2 += l.files;
+                    g.3 += l.compressed;
+                    for (k, v) in l.cache_phys {
+                        *g.4.entry(k).or_insert(0) += v;
+                    }
+                }
+            }
+        }
+    }
     for cd in ctx.extra_cache_dirs {
         if cd.is_dir() {
-            let cst = dir_stats_full(cd, false);
-            tot_st.logical += cst.logical;
-            tot_st.physical += cst.physical;
-            tot_st.files += cst.files;
-            tot_st.compressed_files += cst.compressed_files;
-            let mut stack = vec![cd.clone()];
-            while let Some(cur) = stack.pop() {
-                let Ok(rd) = std::fs::read_dir(&cur) else {
-                    continue;
-                };
-                for ent in rd.flatten() {
-                    let p = ent.path();
-                    if !p.is_dir() {
-                        continue;
-                    }
-                    let nm = ent.file_name().to_string_lossy().into_owned();
-                    if matches!(
-                        nm.as_str(),
-                        "Cache" | "Code Cache" | "GPUCache" | "GrShaderCache"
-                    ) {
-                        let hs = dir_stats_full(&p, false);
-                        if hs.physical > 1_048_576 {
-                            cands.zcode_cache_dirs.push(p.display().to_string());
-                            cands.zcode_cache_bytes += hs.physical;
-                        }
-                    } else {
-                        stack.push(p);
+            let sink = CacheWalkSink {
+                root: cd,
+                totals: std::sync::Mutex::new((0, 0, 0, 0, FastHashMap::default())),
+            };
+            walk_kernel_tree_with(cd, KernelDirScanOpts::default(), 1, true, &sink);
+            if let Ok((cl, cp, cf, cc, cache_dirs)) = sink.totals.into_inner() {
+                tot_st.logical += cl;
+                tot_st.physical += cp;
+                tot_st.files += cf;
+                tot_st.compressed_files += cc;
+                for (p, phys) in cache_dirs {
+                    if phys > 1_048_576 {
+                        cands.zcode_cache_dirs.push(p.display().to_string());
+                        cands.zcode_cache_bytes += phys;
                     }
                 }
             }
@@ -189,7 +260,11 @@ pub fn collect_sqlite_opencode_or_zcode(
                     .join(&month_tag)
                     .join(format!("{}.json.gz", safe_session_filename(&sid_s)));
                 let ck = format!("dist2:{}:{sid_s}", ctx.agent_name);
-                let cd_entry = ctx.db_cache.get(&ck).cloned();
+                let cd_entry = ctx
+                    .db_cache
+                    .get(&ck)
+                    .and_then(DbCacheEntry::as_distill)
+                    .cloned();
                 let led_tok = ctx.ledger_sess_map.get(&sid_s.to_ascii_lowercase());
                 let eff_in = t_in
                     .filter(|&v| v > 0)
@@ -204,11 +279,9 @@ pub fn collect_sqlite_opencode_or_zcode(
                 let need_extract = ctx.mode == "distill"
                     && !is_hot
                     && (!distill_gz.is_file()
-                        || cd_entry.as_ref().is_none_or(|c| {
-                            c.get("ver").and_then(Value::as_u64)
-                                != Some(u64::from(DISTILL_SCHEMA_VERSION))
-                                || val_f64(c, "effTs") != Some(eff_r)
-                        }));
+                        || cd_entry
+                            .as_ref()
+                            .is_none_or(|c| c.ver != DISTILL_SCHEMA_VERSION || c.eff_ts != eff_r));
                 let title_str = title_opt.unwrap_or_default();
                 let dir_str = dir_opt.unwrap_or_default();
 
@@ -227,9 +300,10 @@ pub fn collect_sqlite_opencode_or_zcode(
                             for (mid, mdata) in miter.flatten() {
                                 if let Some(mo) = mdata
                                     .as_deref()
-                                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                                    .and_then(|s| serde_json::from_str::<SqliteMsgRole<'_>>(s).ok())
                                 {
-                                    msg_roles.insert(mid, val_str(&mo, "role").unwrap_or_default());
+                                    msg_roles
+                                        .insert(mid, mo.role.as_deref().unwrap_or("").to_owned());
                                 }
                             }
                         }
@@ -243,15 +317,15 @@ pub fn collect_sqlite_opencode_or_zcode(
                             for (mid, pdata) in piter.flatten() {
                                 let Some(po) = pdata
                                     .as_deref()
-                                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                                    .and_then(|s| serde_json::from_str::<SqlitePartData<'_>>(s).ok())
                                 else {
                                     continue;
                                 };
-                                let pt = val_str(&po, "type").unwrap_or_default();
+                                let pt = po.ptype.as_deref().unwrap_or("");
                                 let role = msg_roles.get(&mid).map(String::as_str).unwrap_or("");
                                 if pt == "text" {
-                                    if let Some(raw_t) = val_str(&po, "text") {
-                                        let txt = strip_boilerplate(&raw_t);
+                                    if let Some(raw_t) = po.text.as_deref() {
+                                        let txt = strip_boilerplate(raw_t);
                                         if txt.is_empty() {
                                             continue;
                                         }
@@ -272,19 +346,23 @@ pub fn collect_sqlite_opencode_or_zcode(
                                         }
                                     }
                                 } else if pt == "tool" {
-                                    let st_obj = po.get("state").unwrap_or(&Value::Null);
-                                    let tname = val_str(&po, "tool").unwrap_or_default();
+                                    let st_obj = po.state;
+                                    let tname = po.tool.as_deref().unwrap_or("");
+                                    let tin = st_obj.as_ref().and_then(|s| s.input.as_ref());
                                     let tsum = summarize_tool_call(
-                                        &tname,
-                                        st_obj.get("input"),
-                                        &val_str(st_obj, "status").unwrap_or_default(),
-                                        &val_str(st_obj, "error").unwrap_or_default(),
+                                        tname,
+                                        tin,
+                                        st_obj
+                                            .as_ref()
+                                            .and_then(|s| s.status.as_deref())
+                                            .unwrap_or(""),
+                                        st_obj
+                                            .as_ref()
+                                            .and_then(|s| s.error.as_deref())
+                                            .unwrap_or(""),
                                     );
                                     if cmds.len() < 20 {
-                                        let inp_s = st_obj
-                                            .get("input")
-                                            .map(|v| v.to_string())
-                                            .unwrap_or_default();
+                                        let inp_s = tin.map(|v| v.to_string()).unwrap_or_default();
                                         let tail: String = inp_s.chars().take(180).collect();
                                         cmds.push(format!("{tname} {tail}"));
                                     }
@@ -364,20 +442,28 @@ pub fn collect_sqlite_opencode_or_zcode(
                         new_digests.push(digest);
                         ctx.db_cache.insert(
                             ck.clone(),
-                            json!({
-                                "ver": DISTILL_SCHEMA_VERSION,
-                                "effTs": eff_r,
-                                "signalScore": art.signal_score,
-                                "kindHint": art.kind_hint,
-                                "workspace": ws_inf,
-                                "steps": m_len,
+                            DbCacheEntry::Distill(DistillCacheEntry {
+                                ver: DISTILL_SCHEMA_VERSION,
+                                eff_ts: eff_r,
+                                signal_score: art.signal_score,
+                                kind_hint: art.kind_hint,
+                                workspace: ws_inf.clone(),
+                                is_sub: None,
+                                parent_id: None,
+                                subagent_meta: None,
+                                steps: Some(m_len),
+                                title: None,
                             }),
                         );
                         newly_distilled += 1;
                     }
                     ws_inf
                 } else if let Some(ref c) = cd_entry {
-                    val_str(c, "workspace").unwrap_or_else(|| "(no-workspace)".to_owned())
+                    if c.workspace.is_empty() {
+                        "(no-workspace)".to_owned()
+                    } else {
+                        c.workspace.clone()
+                    }
                 } else {
                     let exp = if dir_str.is_empty() {
                         Vec::new()
@@ -391,16 +477,14 @@ pub fn collect_sqlite_opencode_or_zcode(
                 if has_dist {
                     distilled_cnt += 1;
                 }
-                let cd_now = ctx.db_cache.get(&ck);
+                let cd_now = ctx.db_cache.get(&ck).and_then(DbCacheEntry::as_distill);
                 let has_gob = magpie_gob_matches_sqlite_session(ctx.gob_stems, &db_path, &sid_s);
                 if has_gob {
                     gob_matched += 1;
                 }
                 let has_mp_dist = ctx.mp_distill_ids.contains(&sid_s);
                 let is_archived = !matches!(t_arch, rusqlite::types::Value::Null);
-                let steps_val = cd_now
-                    .and_then(|c| c.get("steps").and_then(Value::as_u64))
-                    .unwrap_or(0) as usize;
+                let steps_val = cd_now.and_then(|c| c.steps).unwrap_or(0);
                 // Shared multi-session SQLite DBs must never be registered as individually removable per-session paths.
                 let _shared_db_ref = &db_path;
                 rows.push(SessionIndexRow {
@@ -427,12 +511,10 @@ pub fn collect_sqlite_opencode_or_zcode(
                     in_tokens: eff_in,
                     out_tokens: eff_out,
                     cache_tokens: eff_cache,
-                    signal_score: cd_now
-                        .and_then(|c| c.get("signalScore").and_then(Value::as_u64))
-                        .unwrap_or(0) as u32,
+                    signal_score: cd_now.map_or(0, |c| c.signal_score),
                     kind_hint: cd_now
-                        .and_then(|c| val_str(c, "kindHint"))
-                        .unwrap_or_else(|| "note".to_owned()),
+                        .filter(|c| !c.kind_hint.is_empty())
+                        .map_or_else(|| "note".to_owned(), |c| c.kind_hint.clone()),
                     magpie_gob: has_gob,
                     magpie_distilled: has_mp_dist,
                     distilled_path: if has_dist {
@@ -517,7 +599,7 @@ mod tests {
         let mut mp_ids = HashSet::new();
         mp_ids.insert("ses_hit".to_owned());
 
-        let mut db_cache = HashMap::new();
+        let mut db_cache = FastHashMap::default();
         let ledger = FastHashMap::default();
         let ws_norm = WorkspaceNormCfg::default();
         let dist = td.path().join("distilled");

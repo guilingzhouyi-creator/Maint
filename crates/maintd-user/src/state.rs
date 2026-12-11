@@ -6,19 +6,18 @@ use maint_analytics::discovery::resolve_wsl_distro;
 #[cfg(feature = "telemetry-digest")]
 use maint_analytics::telemetry_digest::PushBusRuntime;
 use maint_core::config::catalog::{
-    DIR_ARCHIVE, FILE_PORTS_JSON, REL_AUTOGC_ACTIVE_LOCK, REL_CASCADE_PROXY_STATE,
-    REL_DAEMON_USER_STATE,
+    DIR_ARCHIVE, REL_AUTOGC_ACTIVE_LOCK, REL_CASCADE_PROXY_STATE, REL_DAEMON_USER_STATE,
 };
 use maint_core::config::{
-    expand_env_vars, or_pos_u64, LoggingPolicy, NetworkConfig, Policy, PortsConfig,
-    ProxySetupPaths, ProxyTransportKind,
+    expand_env_vars, or_pos_u64, LoggingPolicy, NetworkConfig, Policy, ProxySetupPaths,
+    ProxyTransportKind,
 };
 use maint_core::config_plane::{
     global_config_plane_pool, ConfigPlaneSnapshot, DomainGenerationSet,
 };
 use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
-use maint_core::{now_iso_utc, ports_file_sig, TzSwitchStabilizer};
+use maint_core::{now_iso_utc, TzSwitchStabilizer};
 use maint_win32::daemon_rt::{read_prev_daemon_meta, write_daemon_state_json};
 use maint_win32::is_pid_alive_fast;
 use maint_win32::network_win::{
@@ -174,12 +173,9 @@ pub(crate) struct DaemonBootstrapConfig {
     pub cfg_generation: u64,
     pub setup_dir: PathBuf,
     pub archive_dir: PathBuf,
-    pub ports_path: PathBuf,
     pub root_dir_override: bool,
     pub tz_log: PathBuf,
-    pub ports_sig: u128,
     pub aux_sig: u128,
-    pub ports_cfg_opt: Option<Arc<PortsConfig>>,
     pub upstream_port: u16,
     pub bridge_port: u16,
     pub sup_mutex_name: String,
@@ -225,28 +221,15 @@ impl DaemonBootstrapConfig {
             network.resolved_proxy_setup_dir_in(main_dir)
         };
         let archive_dir = setup_dir.join(DIR_ARCHIVE);
-        let ports_path = if root_dir_override {
-            setup_dir.join(FILE_PORTS_JSON)
-        } else {
-            maint_core::HomePaths::new(main_dir).network()
-        };
         let tz_log = proxy_paths.timezone_cascade_log();
-        let ports_sig = if root_dir_override {
-            ports_file_sig(&ports_path)
-        } else {
-            u128::from(generations.network)
-        };
-        let aux_sig = maint_core::aux_configs_sig(main_dir, &setup_dir, &archive_dir);
-        let ports_cfg_opt = if root_dir_override && ports_path.is_file() {
-            maint_core::cached_ports_config(&ports_path).ok()
-        } else {
+        let aux_sig = maint_core::aux_configs_sig(main_dir);
+        let (upstream_port, bridge_port) = if network.is_ports_configured() {
             network
-                .is_ports_configured()
-                .then(|| Arc::new(network.ports.clone()))
+                .ports
+                .resolve_proxy_ports(&network.profile.upstream_role, &network.profile.bridge_role)
+        } else {
+            (0, 0)
         };
-        let (upstream_port, bridge_port) = ports_cfg_opt.as_ref().map_or((0, 0), |c| {
-            c.resolve_proxy_ports(&network.profile.upstream_role, &network.profile.bridge_role)
-        });
         let sup_mutex_name = network.profile.resolved_supervisor_mutex().to_owned();
         let tz_mutex_name = network.profile.resolved_tz_mutex().to_owned();
         let user_mutex_name = network.profile.resolved_user_daemon_mutex().to_owned();
@@ -265,12 +248,9 @@ impl DaemonBootstrapConfig {
             cfg_generation,
             setup_dir,
             archive_dir,
-            ports_path,
             root_dir_override,
             tz_log,
-            ports_sig,
             aux_sig,
-            ports_cfg_opt,
             upstream_port,
             bridge_port,
             sup_mutex_name,
@@ -293,7 +273,6 @@ pub(crate) struct DaemonRuntimeState {
     pub out_dir: PathBuf,
     pub setup_dir: PathBuf,
     pub archive_dir: PathBuf,
-    pub ports_path: PathBuf,
     pub root_dir_override: bool,
     pub tz_log: PathBuf,
     pub state_path: PathBuf,
@@ -310,9 +289,7 @@ pub(crate) struct DaemonRuntimeState {
     pub aux_generation: u64,
     pub hot_reload_lkg: bool,
     pub last_reload_err: Option<String>,
-    pub ports_sig: u128,
     pub aux_sig: u128,
-    pub ports_cfg_opt: Option<Arc<PortsConfig>>,
     pub upstream_port: u16,
     pub bridge_port: u16,
     pub proxy_active: bool,
@@ -584,7 +561,6 @@ impl DaemonRuntimeState {
             out_dir,
             setup_dir: boot.setup_dir,
             archive_dir: boot.archive_dir,
-            ports_path: boot.ports_path,
             root_dir_override: boot.root_dir_override,
             tz_log: boot.tz_log,
             state_path,
@@ -605,9 +581,7 @@ impl DaemonRuntimeState {
                 .max(1),
             hot_reload_lkg: false,
             last_reload_err: None,
-            ports_sig: boot.ports_sig,
             aux_sig: boot.aux_sig,
-            ports_cfg_opt: boot.ports_cfg_opt,
             upstream_port: boot.upstream_port,
             bridge_port: boot.bridge_port,
             proxy_active,
@@ -760,14 +734,9 @@ impl DaemonRuntimeState {
         } else {
             global_config_plane_pool().snapshot_for(&self.main_dir)
         };
-        let cur_ports_sig = if self.root_dir_override && self.policy.hot_reload.watch_ports_json {
-            ports_file_sig(&self.ports_path)
-        } else {
-            self.ports_sig
-        };
         let cur_aux_sig = if explicit_reload || self.last_aux_poll.elapsed().as_secs() >= 30 {
             self.last_aux_poll = Instant::now();
-            maint_core::aux_configs_sig(&self.main_dir, &self.setup_dir, &self.archive_dir)
+            maint_core::aux_configs_sig(&self.main_dir)
         } else {
             self.aux_sig
         };
@@ -794,7 +763,6 @@ impl DaemonRuntimeState {
             self.last_reload_err = None;
         }
         if snap.generations == self.generations
-            && cur_ports_sig == self.ports_sig
             && cur_aux_sig == self.aux_sig
             && cur_ext_sig == self.third_party_sig
             && !explicit_reload
@@ -837,11 +805,7 @@ impl DaemonRuntimeState {
             || self.generations.catalog_overrides != prev_cat_gen
             || explicit_reload
         {
-            maint_core::invalidate_aux_config_caches(
-                &self.main_dir,
-                &self.ports_path,
-                &self.archive_dir,
-            );
+            maint_core::invalidate_aux_config_caches(&self.main_dir);
             self.aux_sig = cur_aux_sig;
             self.aux_generation = self
                 .generations
@@ -849,30 +813,17 @@ impl DaemonRuntimeState {
                 .saturating_add(self.generations.catalog_overrides)
                 .max(self.aux_generation.saturating_add(1));
         }
-        if cur_ports_sig != self.ports_sig
-            || self.generations.network != prev_net_gen
-            || explicit_reload
-        {
-            self.ports_cfg_opt = if self.root_dir_override && self.ports_path.is_file() {
-                maint_core::cached_ports_config(&self.ports_path).ok()
-            } else {
-                self.network
-                    .is_ports_configured()
-                    .then(|| Arc::new(self.network.ports.clone()))
-            };
-            self.ports_sig = cur_ports_sig;
-            self.ports_generation = if self.root_dir_override {
-                self.ports_generation.saturating_add(1)
-            } else {
-                self.generations.network.max(self.ports_generation)
-            };
+        if self.generations.network != prev_net_gen || explicit_reload {
+            self.ports_generation = self.generations.network.max(self.ports_generation);
         }
-        (self.upstream_port, self.bridge_port) = self.ports_cfg_opt.as_ref().map_or((0, 0), |c| {
-            c.resolve_proxy_ports(
+        (self.upstream_port, self.bridge_port) = if self.network.is_ports_configured() {
+            self.network.ports.resolve_proxy_ports(
                 &self.network.profile.upstream_role,
                 &self.network.profile.bridge_role,
             )
-        });
+        } else {
+            (0, 0)
+        };
         self.pre_resolved_envs = Arc::new(maint_core::resolve_all_companion_network_envs(
             self.upstream_port,
             &self.network_stacks,

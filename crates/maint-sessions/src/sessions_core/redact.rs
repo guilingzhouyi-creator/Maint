@@ -27,24 +27,24 @@ pub(super) fn rxs() -> &'static ExtractRegexes {
     // ALLOW_REASON: static session redaction regex table initialized once in `OnceLock`.
     #[allow(clippy::expect_used)]
     RX.get_or_init(|| ExtractRegexes {
-        query_secret: Regex::new(r#"(?i)([?&](?:token|key|secret|auth|sig|password)=)[^&\s'"]+"#)
+        query_secret: Regex::new(r#"([?&](?i-u:token|key|secret|auth|sig|password)=)[^&\s'"]+"#)
             .expect("static regex"),
         ws: Regex::new(r"\s+").expect("static regex"),
-        data_img: Regex::new(r"(?i)!\[[^\]]*\]\(data:image/[^)]+\)").expect("static regex"),
+        data_img: Regex::new(r"!\[[^\]]*\]\((?i-u:data:image/)[^)]+\)").expect("static regex"),
         data_uri: Regex::new(
-            r"(?i)data:(?:image|video|audio|application/octet-stream)/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]{32,}",
+            r"(?i-u:data:(?:image|video|audio|application/octet-stream)/)[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]{32,}",
         )
         .expect("static regex"),
         media_tag: Regex::new(
-            r"(?is)<(?:image|img|thumbnail|attachment_image|inline_media)\b[^>]*>.*?</(?:image|img|thumbnail|attachment_image|inline_media)>",
+            r"(?s)<(?i-u:image|img|thumbnail|attachment_image|inline_media)\b[^>]*>.*?</(?i-u:image|img|thumbnail|attachment_image|inline_media)>",
         )
         .expect("static regex"),
-        img_self: Regex::new(r"(?is)<img\b[^>]*>").expect("static regex"),
+        img_self: Regex::new(r"(?s)<(?i-u:img)\b[^>]*>").expect("static regex"),
         user_req: Regex::new(r"(?s)<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>").expect("static regex"),
         xml_block: Regex::new(r"(?s)<[A-Za-z0-9_.-]{1,48}>.*?</[A-Za-z0-9_.-]{1,48}>")
             .expect("static regex"),
         blank_runs: Regex::new(r"\n{3,}").expect("static regex"),
-        ws_path: Regex::new(r#"(?i)(?:file:///)?([A-Za-z]:[/\\][^\s"'<>|`\]\)]+)"#)
+        ws_path: Regex::new(r#"(?:(?i-u:file:///))?([A-Za-z]:[/\\][^\s"'<>|`\]\)]+)"#)
             .expect("static regex"),
         rel_file: Regex::new(
             r"\b([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.(?:rs|ts|tsx|js|jsx|py|ps1|psm1|sh|gd|json|toml|md|yml|yaml|cmd|vbs))\b",

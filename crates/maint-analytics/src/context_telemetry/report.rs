@@ -1,5 +1,9 @@
-use super::orchestrator::{build_context_analytics, ContextConstraint};
-use crate::shared::{val_bool, val_f64, val_i64, val_str, val_str_arr};
+use super::orchestrator::{
+    build_context_analytics, ContextCandidates, ContextConstraint, ContextTelemetryReport,
+    ContextTotals, SkillUsageRow, SubagentUsageRow, TelemetryMetrics, WorkspaceSummary,
+};
+use super::probes::{GlobalContextAudit, MagpieMcpAudit, SystemSyncAudit};
+use super::rtk::RtkLeaksAudit;
 use chrono::{DateTime, Utc};
 use maint_core::config::Policy;
 use maint_core::error::Result;
@@ -8,7 +12,7 @@ use maint_core::math::round_n;
 use maint_core::sync::write_atomic_utf8;
 use maint_win32::os_env::write_maint_event;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ContextHistoryRow {
@@ -41,6 +45,30 @@ pub struct BuiltContextAudit {
     pub md_text: String,
 }
 
+#[derive(Serialize)]
+struct ContextAuditCompact<'a> {
+    #[serde(rename = "schemaVersion")]
+    schema_version: u32,
+    #[serde(rename = "generatedAt")]
+    generated_at: &'a str,
+    verdict: &'a str,
+    constraints: [&'a ContextConstraint; 4],
+    totals: &'a ContextTotals,
+    global: &'a GlobalContextAudit,
+    rtk: &'a RtkLeaksAudit,
+    magpie: &'a MagpieMcpAudit,
+    #[serde(rename = "systemSync")]
+    system_sync: &'a SystemSyncAudit,
+    workspace: &'a WorkspaceSummary,
+    telemetry: &'a TelemetryMetrics,
+    candidates: &'a ContextCandidates,
+    #[serde(rename = "topSkills30d")]
+    top_skills_30d: &'a [SkillUsageRow],
+    #[serde(rename = "subagentUsage")]
+    subagent_usage: &'a [SubagentUsageRow],
+    recommendations: &'a [String],
+}
+
 /// Run T0 read-only context audit and produce `reports\context-audit-latest.{json,md}` (`Invoke-ContextAudit.ps1`).
 pub fn invoke_context_audit(
     home: &Path,
@@ -63,40 +91,27 @@ pub fn invoke_context_audit(
             need_run = true;
         }
     }
-    if need_run {
-        let _ = build_context_analytics(home, out_dir, policy)?;
-    }
+    let mut rep: ContextTelemetryReport = if need_run {
+        build_context_analytics(home, out_dir, policy)?
+    } else {
+        maint_core::read_json_no_bom(&ctx_json_path)?
+    };
 
-    let rep: Value = maint_core::read_json_no_bom(&ctx_json_path)?;
+    let t = &rep.totals;
+    let g = &rep.global;
+    let w = &rep.workspace;
+    let tel = &rep.telemetry;
+    let cand = &rep.candidates;
+    let rtk = &rep.rtk;
+    let mag = &rep.magpie;
+    let sys = &rep.system_sync;
+    let stale_mcp_count = mag.stale_mcp_dirs.len();
 
-    let t = &rep["totals"];
-    let g = &rep["global"];
-    let w = &rep["workspace"];
-    let tel = &rep["telemetry"];
-    let cand = &rep["candidates"];
-    let rtk = &rep["rtk"];
-    let mag = &rep["magpie"];
-    let sys = &rep["systemSync"];
-    let recs: Vec<String> = rep["recommendations"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str().map(ToOwned::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let empty_vec = Vec::new();
-    let cold_sk = cand["coldSkills"].as_array().unwrap_or(&empty_vec);
-    let cold_sb = cand["coldSubagents"].as_array().unwrap_or(&empty_vec);
-    let cold_mc = cand["coldMcpServers"].as_array().unwrap_or(&empty_vec);
-    let stale_mcp_count = mag["staleMcpDirs"].as_array().map_or(0, Vec::len);
-
-    let rules_ok = val_bool(&rep, "rulesHealthy").unwrap_or(false);
-    let rules_kb = val_f64(t, "alwaysOnRulesKb").unwrap_or(0.0);
-    let glob_kb = val_f64(g, "geminiMdKb").unwrap_or(0.0);
-    let dup_rt = val_i64(t, "duplicateRuntimePluginsCount").unwrap_or(0);
-    let sup_en = val_bool(g, "superpowersEnabled").unwrap_or(false);
+    let rules_ok = rep.rules_healthy;
+    let rules_kb = t.always_on_rules_kb;
+    let glob_kb = g.gemini_md_kb;
+    let dup_rt = t.duplicate_runtime_plugins_count;
+    let sup_en = g.superpowers_enabled;
 
     let con01 = ContextConstraint {
         id: "CON-CTX-01".to_owned(),
@@ -106,9 +121,11 @@ pub fn invoke_context_audit(
         detail: format!("alwaysOnRules={rules_kb}KB (globalGemini={glob_kb}KB), dupRuntime={dup_rt}, superpowers={sup_en}"),
     };
 
-    let con02_pass = cold_sk.is_empty() && cold_sb.is_empty() && cold_mc.is_empty();
-    let steps_30d = val_i64(tel, "steps30d").unwrap_or(0);
-    let hit_pct = val_f64(tel, "cacheHitRatioPct30d").unwrap_or(0.0);
+    let con02_pass = cand.cold_skills.is_empty()
+        && cand.cold_subagents.is_empty()
+        && cand.cold_mcp_servers.is_empty();
+    let steps_30d = tel.steps_30d;
+    let hit_pct = tel.cache_hit_ratio_pct_30d;
     let con02 = ContextConstraint {
         id: "CON-CTX-02".to_owned(),
         pass: con02_pass,
@@ -116,31 +133,28 @@ pub fn invoke_context_audit(
         tier: "T0_READONLY".to_owned(),
         detail: format!(
             "steps30d={steps_30d}, cacheHit={hit_pct}%, coldSkills={}, coldSubagents={}, coldMcp={}",
-            cold_sk.len(),
-            cold_sb.len(),
-            cold_mc.len()
+            cand.cold_skills.len(),
+            cand.cold_subagents.len(),
+            cand.cold_mcp_servers.len()
         ),
     };
 
-    let drift = &g["agyFastDrift"];
-    let agy_installed = drift["version"].as_str().is_some();
-    let devmem_installed = val_i64(drift, "devmemRuleBytes").unwrap_or(0) > 0
-        || drift["devmemEagerTools"]
-            .as_array()
-            .is_some_and(|a| !a.is_empty());
+    let drift = &g.agy_fast_drift;
+    let agy_installed = drift.version.is_some();
+    let devmem_installed = drift.devmem_rule_bytes > 0 || !drift.devmem_eager_tools.is_empty();
     let drifted = if agy_installed || devmem_installed {
-        val_bool(drift, "drifted").unwrap_or(false)
+        drift.drifted
     } else {
         false
     };
     let rtk_enabled = policy.context_governance.rtk_audit_enabled;
-    let rtk_cfg_ok = val_bool(rtk, "configExists").unwrap_or(false);
-    let rtk_flt = val_i64(rtk, "activeFilters").unwrap_or(0);
-    let rtk_trusted = val_bool(rtk, "filtersTrusted").unwrap_or(false);
-    let rtk_all_pct = val_f64(rtk, "allTimeSavedPct").unwrap_or(0.0);
-    let rtk_30_pct = val_f64(rtk, "savedPct30d").unwrap_or(0.0);
-    let rtk_7_pct = val_f64(rtk, "savedPct7d");
-    let rtk_ok = !rtk_enabled || (rtk.is_object() && rtk_cfg_ok && rtk_flt > 0 && rtk_trusted);
+    let rtk_cfg_ok = rtk.config_exists;
+    let rtk_flt = rtk.active_filters;
+    let rtk_trusted = rtk.filters_trusted;
+    let rtk_all_pct = rtk.all_time_saved_pct;
+    let rtk_30_pct = rtk.saved_pct_30d;
+    let rtk_7_pct = rtk.saved_pct_7d;
+    let rtk_ok = !rtk_enabled || (rtk_cfg_ok && rtk_flt > 0 && rtk_trusted);
     let con03_pass = !drifted && stale_mcp_count == 0 && rtk_ok;
     let con03 = ContextConstraint {
         id: "CON-CTX-03".to_owned(),
@@ -150,37 +164,36 @@ pub fn invoke_context_audit(
         detail: if rtk_enabled {
             format!(
                 "drifted={drifted} (agyB={},dmB={}), staleMcp={stale_mcp_count}, rtkCfg={rtk_cfg_ok}, rtkFlt={rtk_flt} (trusted={rtk_trusted}), rtkAllSaved={rtk_all_pct}% (30d={rtk_30_pct}%,7d={})",
-                val_i64(drift, "ruleBytes").unwrap_or(0),
-                val_i64(drift, "devmemRuleBytes").unwrap_or(0),
+                drift.rule_bytes,
+                drift.devmem_rule_bytes,
                 rtk_7_pct.map_or_else(|| "null".to_owned(), |v| v.to_string())
             )
         } else {
             format!(
                 "drifted={drifted} (agyB={},dmB={}), staleMcp={stale_mcp_count}, rtkAudit=disabled",
-                val_i64(drift, "ruleBytes").unwrap_or(0),
-                val_i64(drift, "devmemRuleBytes").unwrap_or(0),
+                drift.rule_bytes, drift.devmem_rule_bytes,
             )
         },
     };
 
-    let ag_present = val_bool(sys, "autogcPresent").unwrap_or(false);
-    let wm_str = val_str(sys, "watermark");
-    let warn_err_24h = val_i64(sys, "auditWarnErr24h").unwrap_or(0);
-    let wm_ok = !sys.is_object() || !ag_present || wm_str.as_deref() == Some("GREEN");
-    let sys_ok = wm_ok && (!sys.is_object() || warn_err_24h == 0);
+    let ag_present = sys.autogc_present;
+    let wm_str = sys.watermark.as_deref();
+    let warn_err_24h = sys.audit_warn_err_24h.unwrap_or(0);
+    let wm_ok = !ag_present || wm_str == Some("GREEN");
+    let sys_ok = wm_ok && warn_err_24h == 0;
     let con04 = ContextConstraint {
         id: "CON-CTX-04".to_owned(),
         pass: sys_ok,
         sev: if sys_ok { "S0_INFO" } else { "S1_LOW" }.to_owned(),
         tier: "T0_READONLY".to_owned(),
-        detail: if sys.is_object() && ag_present {
+        detail: if ag_present {
             format!(
                 "wm={}, Sys={}GB, Dev={}GB, safeGC={}GB, audit={}, warnErr24h={warn_err_24h}",
-                wm_str.as_deref().unwrap_or("UNKNOWN"),
-                val_f64(sys, "systemFreeGb").unwrap_or(0.0),
-                val_f64(sys, "devFreeGb").unwrap_or(0.0),
-                val_f64(sys, "safeNowGb").unwrap_or(0.0),
-                val_str(sys, "auditVerdict").as_deref().unwrap_or("UNKNOWN")
+                wm_str.unwrap_or("UNKNOWN"),
+                sys.system_free_gb.unwrap_or(0.0),
+                sys.dev_free_gb.unwrap_or(0.0),
+                sys.safe_now_gb.unwrap_or(0.0),
+                sys.audit_verdict.as_deref().unwrap_or("UNKNOWN")
             )
         } else {
             "systemSync=unavailable".to_owned()
@@ -196,29 +209,29 @@ pub fn invoke_context_audit(
     }
     .to_owned();
 
-    let gen_at = val_str(&rep, "generatedAt").unwrap_or_else(maint_core::now_iso_utc);
-    let top_skills_30d: Vec<Value> = rep["skillUsage"]
-        .as_array()
-        .map(|a| a.iter().take(8).cloned().collect())
-        .unwrap_or_default();
-
-    let compact = json!({
-        "schemaVersion": super::probes::CONTEXT_SCHEMA_VERSION,
-        "generatedAt": gen_at,
-        "verdict": verdict,
-        "constraints": [con01, con02, con03, con04],
-        "totals": t,
-        "global": g,
-        "rtk": rtk,
-        "magpie": mag,
-        "systemSync": sys,
-        "workspace": w,
-        "telemetry": tel,
-        "candidates": cand,
-        "topSkills30d": top_skills_30d,
-        "subagentUsage": rep["subagentUsage"],
-        "recommendations": recs,
-    });
+    let gen_at = if rep.generated_at.trim().is_empty() {
+        maint_core::now_iso_utc()
+    } else {
+        rep.generated_at.clone()
+    };
+    let top_n = rep.skill_usage.len().min(8);
+    let compact = ContextAuditCompact {
+        schema_version: super::probes::CONTEXT_SCHEMA_VERSION,
+        generated_at: &gen_at,
+        verdict: &verdict,
+        constraints: [&con01, &con02, &con03, &con04],
+        totals: t,
+        global: g,
+        rtk,
+        magpie: mag,
+        system_sync: sys,
+        workspace: w,
+        telemetry: tel,
+        candidates: cand,
+        top_skills_30d: &rep.skill_usage[..top_n],
+        subagent_usage: &rep.subagent_usage,
+        recommendations: &rep.recommendations,
+    };
 
     let rep_dir = op.reports_dir();
     if !rep_dir.exists() {
@@ -228,7 +241,6 @@ pub fn invoke_context_audit(
     let latest_md_path = op.context_audit_latest_md();
     write_atomic_utf8(&latest_json_path, &serde_json::to_string(&compact)?)?;
 
-    // Bounded 90-row trend history via RollingStore slack compaction
     let ctx_hist_path = op.context_history();
     let hist_entry = ContextHistoryRow {
         ts: gen_at.clone(),
@@ -238,9 +250,9 @@ pub fn invoke_context_audit(
         rtk_all_saved_pct: rtk_all_pct,
         rtk_saved_pct_30d: rtk_30_pct,
         stale_mcp: stale_mcp_count,
-        system_free_gb: val_f64(sys, "systemFreeGb"),
-        dev_free_gb: val_f64(sys, "devFreeGb"),
-        safe_gc_gb: val_f64(sys, "safeNowGb"),
+        system_free_gb: sys.system_free_gb,
+        dev_free_gb: sys.dev_free_gb,
+        safe_gc_gb: sys.safe_now_gb,
     };
     let gen_dt = parse_utc_flex(&gen_at);
     let _ = maint_core::RollingStore::<ContextHistoryRow>::new(&ctx_hist_path, 90)
@@ -249,140 +261,113 @@ pub fn invoke_context_audit(
             last.verdict == verdict
                 && gen_dt
                     .zip(parse_utc_flex(&last.ts))
-                    .is_some_and(|(g, l)| (g - l).num_seconds() < 600)
+                    .is_some_and(|(g_dt, l_dt)| (g_dt - l_dt).num_seconds() < 600)
         });
 
     let mut md = vec![
         "# 上下文占用、命中率与冷门淘汰巡检报告 (T0 只读 · UTC)".to_owned(),
         format!(
             "- 生成时间：{gen_at} ｜ 状态：**{verdict}** ｜ 新增解析转录：{} 份（全量 {} 份）",
-            val_i64(&rep, "parsedFreshTranscripts").unwrap_or(0),
-            val_i64(tel, "sessionsTotal").unwrap_or(0)
+            rep.parsed_fresh_transcripts,
+            tel.sessions_total
         ),
         format!(
             "- **常驻规则基线 (`CON-CTX-01`: {})**：合计 **{} KB**（全局 `GEMINI.md`={} KB, 工作区 `AGENTS.md`={} KB）｜ 运行时重复插件={} ｜ `superpowers`={}",
-            con01.pass, rules_kb, glob_kb, val_f64(w, "agentsMdKb").unwrap_or(0.0), dup_rt, sup_en
+            con01.pass, rules_kb, glob_kb, w.agents_md_kb, dup_rt, sup_en
         ),
         format!(
             "- **工作区资产规模**：Skills=**{}**（索引 ~{} chars, 正文 {} KB）｜ SubAgents=**{}**（{} KB）｜ 活跃插件 MCP={}",
-            val_i64(w, "skillsCount").unwrap_or(0),
-            val_i64(w, "skillsFrontmatterChars").unwrap_or(0),
-            round_n(val_f64(w, "skillsMdBytes").unwrap_or(0.0) / 1024.0, 1),
-            val_i64(w, "subagentPresetsCount").unwrap_or(0),
-            round_n(val_f64(w, "subagentMdBytes").unwrap_or(0.0) / 1024.0, 1),
-            w["mcpServers"].as_array().map_or(0, Vec::len)
+            w.skills_count,
+            w.skills_frontmatter_chars,
+            round_n(w.skills_md_bytes as f64 / 1024.0, 1),
+            w.subagent_presets_count,
+            round_n(w.subagent_md_bytes as f64 / 1024.0, 1),
+            w.mcp_servers.len()
         ),
         format!(
             "- **30 天推理缓存与命中 (`CON-CTX-02`)**：推理步={} ｜ 均 `input={}` ｜ 均 `cache_read={}`（命中率 **{}%**）",
             steps_30d,
-            val_i64(tel, "avgInputTokens30d").unwrap_or(0),
-            val_i64(tel, "avgCacheReadTokens30d").unwrap_or(0),
+            tel.avg_input_tokens_30d,
+            tel.avg_cache_read_tokens_30d,
             hit_pct
         ),
     ];
-    if rtk.is_object() {
-        let bili_folds = mag
-            .get("biliSaved")
-            .and_then(|b| val_i64(b, "folds"))
-            .unwrap_or(0);
+    {
+        let bili_folds = mag.bili_saved.folds.unwrap_or(0);
         let bili_txt = if bili_folds > 0 {
             format!(" ｜ Magpie Bili folds={bili_folds}")
         } else {
             String::new()
         };
-        let af_ver = val_str(drift, "version").unwrap_or_else(|| "unknown".to_owned());
-        let af_upd = val_str(drift, "autoUpdate").unwrap_or_else(|| "unknown".to_owned());
-        let af_spills = val_i64(drift, "spillsCount").unwrap_or(0);
-        let af_spill_mb = round_n(
-            val_i64(drift, "spillsBytes").unwrap_or(0) as f64 / 1_048_576.0,
-            2,
-        );
-        let af_calls = val_i64(tel, "agyFastCalls30d").unwrap_or(0);
-        let af_ops = val_i64(tel, "agyFastLogicalOps30d").unwrap_or(0);
-        let af_cli = val_i64(tel, "agyFastCliCalls30d").unwrap_or(0);
-        let af_pack = val_f64(tel, "agyFastAvgPack30d").unwrap_or(0.0);
+        let af_ver = drift.version.as_deref().unwrap_or("unknown");
+        let af_upd = drift.auto_update.as_deref().unwrap_or("unknown");
+        let af_spills = drift.spills_count;
+        let af_spill_mb = round_n(drift.spills_bytes as f64 / 1_048_576.0, 2);
+        let af_calls = tel.agy_fast_calls_30d;
+        let af_ops = tel.agy_fast_logical_ops_30d;
+        let af_cli = tel.agy_fast_cli_calls_30d;
+        let af_pack = tel.agy_fast_avg_pack_30d;
         md.push(format!(
             "- **插件与 RTK/Magpie 联动 (`CON-CTX-03`: {})**：`agy-fast` v{af_ver} ({}B, autoUpdate={af_upd}, 30d={af_calls}次/{af_ops}ops={af_pack}x, cli={af_cli}, spills={af_spills}/{af_spill_mb}MB) / `dev-memory`={}B ｜ 废弃 MCP={stale_mcp_count} ｜ `rtk` 全量省 **{}** tok (**{rtk_all_pct}%**, oversized={}), 30d=**{rtk_30_pct}%**, 7d=**{}%**, trusted={rtk_trusted}, recall={}%{bili_txt}",
             con03.pass,
-            val_i64(drift, "ruleBytes").unwrap_or(0),
-            val_i64(drift, "devmemRuleBytes").unwrap_or(0),
-            val_i64(rtk, "allTimeSavedTokens").unwrap_or(0),
-            val_i64(rtk, "oversizedExcluded").unwrap_or(0),
+            drift.rule_bytes,
+            drift.devmem_rule_bytes,
+            rtk.all_time_saved_tokens,
+            rtk.oversized_excluded,
             rtk_7_pct.map_or_else(|| "n/a".to_owned(), |v| v.to_string()),
-            val_f64(rtk, "recallRatePct").unwrap_or(0.0)
+            rtk.recall_rate_pct
         ));
     }
-    if sys.is_object() && (ag_present || val_bool(sys, "auditPresent").unwrap_or(false)) {
-        let safe_ids = val_str_arr(sys, "safeNowIds").join(",");
+    if ag_present || sys.audit_present {
+        let safe_ids = sys.safe_now_ids.join(",");
         md.push(format!(
             "- **系统与磁盘 GC 协同 (`CON-CTX-04`: {})**：水位=**{}** (Sys可用={}GB, Dev可用={}GB) ｜ 可直清GC=**{} GB** [{safe_ids}] ｜ 系统巡检={} ({}), 24h WARN/ERR={warn_err_24h}",
             con04.pass,
-            wm_str.as_deref().unwrap_or("UNKNOWN"),
-            val_f64(sys, "systemFreeGb").unwrap_or(0.0),
-            val_f64(sys, "devFreeGb").unwrap_or(0.0),
-            val_f64(sys, "safeNowGb").unwrap_or(0.0),
-            val_str(sys, "auditVerdict").as_deref().unwrap_or("UNKNOWN"),
-            val_str(sys, "auditScope").as_deref().unwrap_or("")
+            wm_str.unwrap_or("UNKNOWN"),
+            sys.system_free_gb.unwrap_or(0.0),
+            sys.dev_free_gb.unwrap_or(0.0),
+            sys.safe_now_gb.unwrap_or(0.0),
+            sys.audit_verdict.as_deref().unwrap_or("UNKNOWN"),
+            sys.audit_scope.as_deref().unwrap_or("")
         ));
     }
-    if !recs.is_empty() {
+    if !rep.recommendations.is_empty() {
         md.push(String::new());
         md.push("## 自动识别的优化与淘汰候选".to_owned());
-        for r in &recs {
+        for r in &rep.recommendations {
             md.push(format!("- {r}"));
         }
     }
     md.push(String::new());
     md.push("## 工作区技能近 30 天真实读取排行 (Top 8 & Bottom 5)".to_owned());
-    let sk_arr = rep["skillUsage"].as_array().cloned().unwrap_or_default();
-    for sk in sk_arr.iter().take(8) {
+    for sk in rep.skill_usage.iter().take(8) {
         md.push(format!(
             "- `{}`: 30d={}, all={}, sessions={}, size={}B",
-            val_str(sk, "name").unwrap_or_default(),
-            val_i64(sk, "reads30d").unwrap_or(0),
-            val_i64(sk, "readsAll").unwrap_or(0),
-            val_i64(sk, "sessions").unwrap_or(0),
-            val_i64(sk, "mdBytes").unwrap_or(0)
+            sk.name, sk.reads30d, sk.reads_all, sk.sessions, sk.md_bytes
         ));
     }
-    let mut bot_sk = sk_arr;
-    bot_sk.sort_by(|a, b| {
-        val_i64(a, "reads30d")
-            .unwrap_or(0)
-            .cmp(&val_i64(b, "reads30d").unwrap_or(0))
-            .then_with(|| {
-                val_i64(a, "readsAll")
-                    .unwrap_or(0)
-                    .cmp(&val_i64(b, "readsAll").unwrap_or(0))
-            })
-            .then_with(|| val_str(a, "name").cmp(&val_str(b, "name")))
-    });
-    if !bot_sk.is_empty() {
-        let b_txt: Vec<String> = bot_sk
+    if !rep.skill_usage.is_empty() {
+        rep.skill_usage.sort_by(|a, b| {
+            a.reads30d
+                .cmp(&b.reads30d)
+                .then_with(|| a.reads_all.cmp(&b.reads_all))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        let b_txt: Vec<String> = rep
+            .skill_usage
             .iter()
             .take(5)
-            .map(|s| {
-                format!(
-                    "`{}`({})",
-                    val_str(s, "name").unwrap_or_default(),
-                    val_i64(s, "reads30d").unwrap_or(0)
-                )
-            })
+            .map(|s| format!("`{}`({})", s.name, s.reads30d))
             .collect();
         md.push(format!("- **最低频 5 项**: {}", b_txt.join(", ")));
     }
     md.push(String::new());
     md.push("## SubAgent 预置真实分派统计".to_owned());
-    if let Some(subs) = rep["subagentUsage"].as_array() {
-        for sb in subs {
-            md.push(format!(
-                "- `{}`: 30d={}, all={}, sessions={}",
-                val_str(sb, "preset").unwrap_or_default(),
-                val_i64(sb, "calls30d").unwrap_or(0),
-                val_i64(sb, "callsAll").unwrap_or(0),
-                val_i64(sb, "sessions").unwrap_or(0)
-            ));
-        }
+    for sb in &rep.subagent_usage {
+        md.push(format!(
+            "- `{}`: 30d={}, all={}, sessions={}",
+            sb.preset, sb.calls30d, sb.calls_all, sb.sessions
+        ));
     }
     let md_text = format!("{}\n", md.join("\n"));
     write_atomic_utf8(&latest_md_path, &md_text)?;
@@ -396,7 +381,7 @@ pub fn invoke_context_audit(
     let evt_data = json!({
         "verdict": verdict, "rulesKb": rules_kb, "cacheHitPct30d": hit_pct,
         "staleMcpCount": stale_mcp_count, "rtkSavedPct30d": rtk_30_pct,
-        "rtkAllSavedPct": rtk_all_pct, "rtkAllSavedTok": val_i64(rtk, "allTimeSavedTokens").unwrap_or(0),
+        "rtkAllSavedPct": rtk_all_pct, "rtkAllSavedTok": rtk.all_time_saved_tokens,
     });
     let _ = write_maint_event(MaintEvent {
         out_dir: Some(out_dir),
@@ -409,14 +394,16 @@ pub fn invoke_context_audit(
         data: Some(&evt_data),
     });
 
-    let cold_sk_names: Vec<String> = cold_sk.iter().filter_map(|s| val_str(s, "name")).collect();
-    let cold_sb_names: Vec<String> = cold_sb
+    let cold_sk_names: Vec<&str> = cand.cold_skills.iter().map(|s| s.name.as_str()).collect();
+    let cold_sb_names: Vec<&str> = cand
+        .cold_subagents
         .iter()
-        .filter_map(|s| val_str(s, "preset"))
+        .map(|s| s.preset.as_str())
         .collect();
-    let cold_mc_names: Vec<String> = cold_mc
+    let cold_mc_names: Vec<&str> = cand
+        .cold_mcp_servers
         .iter()
-        .filter_map(|s| val_str(s, "server"))
+        .map(|s| s.server.as_str())
         .collect();
     let agent_summary_json = serde_json::to_string(&json!({
         "verdict": verdict,
@@ -426,21 +413,21 @@ pub fn invoke_context_audit(
         "constraints": [con01, con02, con03, con04],
         "alwaysOnRulesKb": rules_kb,
         "dupRuntime": dup_rt,
-        "skillsCount": val_i64(w, "skillsCount").unwrap_or(0),
-        "frontmatterChars": val_i64(w, "skillsFrontmatterChars").unwrap_or(0),
-        "subagentPresets": val_i64(w, "subagentPresetsCount").unwrap_or(0),
+        "skillsCount": w.skills_count,
+        "frontmatterChars": w.skills_frontmatter_chars,
+        "subagentPresets": w.subagent_presets_count,
         "cacheHitPct30d": hit_pct,
         "staleMcpCount": stale_mcp_count,
         "rtkAllSavedPct": rtk_all_pct,
         "rtkSavedPct30d": rtk_30_pct,
         "watermark": wm_str,
-        "systemFreeGb": val_f64(sys, "systemFreeGb"),
-        "devFreeGb": val_f64(sys, "devFreeGb"),
-        "safeGcGb": val_f64(sys, "safeNowGb"),
+        "systemFreeGb": sys.system_free_gb,
+        "devFreeGb": sys.dev_free_gb,
+        "safeGcGb": sys.safe_now_gb,
         "coldSkills": cold_sk_names,
         "coldSubagents": cold_sb_names,
         "coldMcpServers": cold_mc_names,
-        "recommendations": recs,
+        "recommendations": rep.recommendations,
         "reportMd": latest_md_path.display().to_string(),
     }))?;
 

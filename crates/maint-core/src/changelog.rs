@@ -24,15 +24,129 @@ pub struct JargonViolation {
 /// internal phase/stage labels or colloquial development jargon.
 #[must_use]
 pub fn scan_internal_jargon_violations(text: &str) -> Vec<JargonViolation> {
-    let phase_en_rx = crate::static_regex!(
-        r"(?i)\b(?:Phase|Stage|Stages|Era|Milestone|Sprint|Wave)[\s-]+(?:#?\d+[A-Za-z]?(?:\s*[–—-]\s*#?\d+[A-Za-z]?)?|Zero|One|Two|Three|Four|Five)\b",
-    );
-    let phase_zh_rx = crate::static_regex!(
-        r"(?:第\s*[0-9一二三四五六七八九十百]+\s*(?:阶段|期|步|轮)|阶段\s*[0-9一二三四五六七八九十]+)",
-    );
-    let slang_rx = crate::static_regex!(
-        r"零外挂|黑窗|闪窗|黑话|土办法|野生脚本|野路子|开机尖峰|devMemory|McBootBaseline",
-    );
+    use aho_corasick::AhoCorasick;
+    use std::sync::OnceLock;
+
+    fn is_wb(bs: &[u8], s: usize, e: usize) -> bool {
+        let l = s == 0 || !(bs[s - 1].is_ascii_alphanumeric() || bs[s - 1] == b'_');
+        let r = e >= bs.len() || !(bs[e].is_ascii_alphanumeric() || bs[e] == b'_');
+        l && r
+    }
+    fn slang_ac() -> &'static AhoCorasick {
+        static AC: OnceLock<AhoCorasick> = OnceLock::new();
+        // ALLOW_REASON: static slang jargon AC table initialized once in `OnceLock`.
+        #[allow(clippy::expect_used)]
+        AC.get_or_init(|| {
+            AhoCorasick::new([
+                "零外挂",
+                "黑窗",
+                "闪窗",
+                "黑话",
+                "土办法",
+                "野生脚本",
+                "野路子",
+                "开机尖峰",
+                "devMemory",
+                "McBootBaseline",
+            ])
+            .expect("static slang AC")
+        })
+    }
+    fn en_kw_ac() -> &'static AhoCorasick {
+        static AC: OnceLock<AhoCorasick> = OnceLock::new();
+        // ALLOW_REASON: static phase keyword AC table initialized once in `OnceLock`.
+        #[allow(clippy::expect_used)]
+        AC.get_or_init(|| {
+            AhoCorasick::builder()
+                .ascii_case_insensitive(true)
+                .match_kind(aho_corasick::MatchKind::LeftmostLongest)
+                .build([
+                    "stages",
+                    "stage",
+                    "phase",
+                    "milestone",
+                    "sprint",
+                    "wave",
+                    "era",
+                ])
+                .expect("static en phase AC")
+        })
+    }
+    fn zh_num_char(c: char) -> bool {
+        matches!(
+            c,
+            '0'..='9' | '一' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百'
+        )
+    }
+    fn scan_en_tail(bs: &[u8], i: usize) -> Option<usize> {
+        let mut p = i;
+        while p < bs.len() && (bs[p].is_ascii_whitespace() || bs[p] == b'-') {
+            p += 1;
+        }
+        if p == i {
+            return None;
+        }
+        for w in ["zero", "one", "two", "three", "four", "five"] {
+            if bs
+                .get(p..p + w.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(w.as_bytes()))
+                && (p + w.len() >= bs.len()
+                    || !(bs[p + w.len()].is_ascii_alphanumeric() || bs[p + w.len()] == b'_'))
+            {
+                return Some(p + w.len());
+            }
+        }
+        let scan_num_tok = |mut q: usize| -> Option<usize> {
+            if bs.get(q) == Some(&b'#') {
+                q += 1;
+            }
+            let d0 = q;
+            while q < bs.len() && bs[q].is_ascii_digit() {
+                q += 1;
+            }
+            if q == d0 {
+                return None;
+            }
+            if bs.get(q).is_some_and(u8::is_ascii_alphabetic) {
+                q += 1;
+            }
+            Some(q)
+        };
+        let end1 = scan_num_tok(p)?;
+        let mut cur_end = end1;
+        // Optional range: `\s*[–—-]\s*#?\d+[A-Za-z]?`
+        if let Some(after_s) = bs[end1..]
+            .iter()
+            .position(|&b| !b.is_ascii_whitespace())
+            .map(|r| end1 + r)
+        {
+            let rest_str = std::str::from_utf8(&bs[after_s..]).ok()?;
+            let dash_bytes = if rest_str.starts_with('–') || rest_str.starts_with('—') {
+                3
+            } else if rest_str.starts_with('-') {
+                1
+            } else {
+                0
+            };
+            if dash_bytes > 0 {
+                let q2 = after_s
+                    + dash_bytes
+                    + bs[after_s + dash_bytes..]
+                        .iter()
+                        .position(|&b| !b.is_ascii_whitespace())
+                        .unwrap_or(0);
+                if let Some(end2) = scan_num_tok(q2) {
+                    cur_end = end2;
+                }
+            }
+        }
+        if cur_end >= bs.len() || !(bs[cur_end].is_ascii_alphanumeric() || bs[cur_end] == b'_') {
+            Some(cur_end)
+        } else {
+            None
+        }
+    }
+
     let mut out = Vec::new();
     let mut in_fence = false;
     for (idx, raw) in text.lines().enumerate() {
@@ -44,18 +158,76 @@ pub fn scan_internal_jargon_violations(text: &str) -> Vec<JargonViolation> {
         if in_fence || tr.is_empty() {
             continue;
         }
-        for (rx, rule) in [
-            (phase_en_rx, "internal_phase_label"),
-            (phase_zh_rx, "internal_phase_label_zh"),
-            (slang_rx, "internal_slang_jargon"),
-        ] {
-            for m in rx.find_iter(raw) {
-                out.push(JargonViolation {
-                    line: idx + 1,
-                    matched: m.as_str().to_owned(),
-                    rule,
-                });
+        let bs = raw.as_bytes();
+        for mat in en_kw_ac().find_iter(bs) {
+            if is_wb(bs, mat.start(), mat.end()) {
+                if let Some(end) = scan_en_tail(bs, mat.end()) {
+                    out.push(JargonViolation {
+                        line: idx + 1,
+                        matched: raw[mat.start()..end].to_owned(),
+                        rule: "internal_phase_label",
+                    });
+                }
             }
+        }
+        for (start_byte, pfx, ends) in [
+            ("第", "第", &["阶段", "期", "步", "轮"][..]),
+            ("阶段", "阶段", &["阶段"][..]),
+        ] {
+            let mut search_from = 0usize;
+            while let Some(rel) = raw[search_from..].find(start_byte) {
+                let s = search_from + rel;
+                let after = s + pfx.len();
+                let mut cur = after;
+                for c in raw[after..].chars() {
+                    if c.is_ascii_whitespace() {
+                        cur += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let n0 = cur;
+                for c in raw[n0..].chars() {
+                    if zh_num_char(c) {
+                        cur += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                if cur > n0 {
+                    if pfx == "阶段" {
+                        out.push(JargonViolation {
+                            line: idx + 1,
+                            matched: raw[s..cur].to_owned(),
+                            rule: "internal_phase_label_zh",
+                        });
+                    } else {
+                        let mut c2 = cur;
+                        for c in raw[cur..].chars() {
+                            if c.is_ascii_whitespace() {
+                                c2 += c.len_utf8();
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Some(unit) = ends.iter().find(|&&u| raw[c2..].starts_with(u)) {
+                            out.push(JargonViolation {
+                                line: idx + 1,
+                                matched: raw[s..c2 + unit.len()].to_owned(),
+                                rule: "internal_phase_label_zh",
+                            });
+                        }
+                    }
+                }
+                search_from = after;
+            }
+        }
+        for mat in slang_ac().find_iter(raw) {
+            out.push(JargonViolation {
+                line: idx + 1,
+                matched: raw[mat.start()..mat.end()].to_owned(),
+                rule: "internal_slang_jargon",
+            });
         }
     }
     out

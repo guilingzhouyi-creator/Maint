@@ -767,7 +767,6 @@ pub(crate) fn cmd_net_stacks(
 mod tests {
     use super::*;
     use crate::cli_args::Cli;
-    use clap::Parser;
     use maint_core::network_stacks::{
         NetworkEnvPolicySpec, NetworkNoProxyMode, NetworkRouteMode, PbProxyConfig, PbProxyRule,
     };

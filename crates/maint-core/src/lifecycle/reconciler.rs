@@ -183,8 +183,12 @@ impl ManagedSlotState {
                 return (ReconcileAction::None, None);
             }
 
+            let eff_cooldown = inp.restart_cooldown_sec.saturating_mul(
+                1u64.checked_shl(self.circuit.consecutive_failures.min(3))
+                    .unwrap_or(8),
+            );
             if let Some(prev) = self.last_action_at_sec {
-                if inp.now_sec.saturating_sub(prev) < inp.restart_cooldown_sec {
+                if inp.now_sec.saturating_sub(prev) < eff_cooldown {
                     self.phase = LifecyclePhase::Degraded;
                     return (ReconcileAction::None, None);
                 }
@@ -338,5 +342,124 @@ mod tests {
         });
         assert_eq!(act3, ReconcileAction::None);
         assert_eq!(slot.phase, LifecyclePhase::CircuitOpen);
+    }
+
+    #[test]
+    fn reconciler_covers_boot_pause_flap_and_dep_exit() {
+        let mut st = ManagedSlotState::new("demo", ManagedResourceKind::Companion, 1);
+        let cb = CircuitBreakerPolicyCfg {
+            failure_threshold: 5,
+            cooldown_base_sec: 30,
+            cooldown_max_sec: 120,
+            jitter_pct: 0,
+            ..Default::default()
+        };
+        let base = ReconcileStepInput {
+            enabled: true,
+            keep_alive: true,
+            stop_on_deps_down: true,
+            deps_satisfied: true,
+            upstream_blockers: &[],
+            all_up: false,
+            any_up: false,
+            liveness_ok: true,
+            failing_liveness_id: None,
+            paused: false,
+            has_stop_cmd: true,
+            startup_grace_sec: 2,
+            down_grace_sec: 15,
+            restart_cooldown_sec: 60,
+            unhealthy_threshold: 1,
+            circuit_policy: cb,
+            now_sec: 100,
+        };
+        assert_eq!(st.evaluate_step(base.clone()).0, ReconcileAction::None);
+        assert_eq!(
+            st.evaluate_step(ReconcileStepInput {
+                paused: true,
+                now_sec: 103,
+                ..base.clone()
+            })
+            .0,
+            ReconcileAction::None
+        );
+        assert_eq!(
+            st.evaluate_step(ReconcileStepInput {
+                paused: false,
+                now_sec: 104,
+                ..base.clone()
+            })
+            .0,
+            ReconcileAction::Start
+        );
+
+        let mut st_flap = ManagedSlotState::new("flap", ManagedResourceKind::Companion, 2);
+        let flap = ReconcileStepInput {
+            unhealthy_threshold: 3,
+            now_sec: 105,
+            ..base.clone()
+        };
+        assert_eq!(st_flap.evaluate_step(flap.clone()).0, ReconcileAction::None);
+        assert_eq!(
+            st_flap
+                .evaluate_step(ReconcileStepInput {
+                    now_sec: 120,
+                    ..flap.clone()
+                })
+                .0,
+            ReconcileAction::None
+        );
+        assert_eq!(
+            st_flap
+                .evaluate_step(ReconcileStepInput {
+                    now_sec: 135,
+                    ..flap.clone()
+                })
+                .0,
+            ReconcileAction::None
+        );
+        assert_eq!(
+            st_flap
+                .evaluate_step(ReconcileStepInput {
+                    now_sec: 150,
+                    ..flap
+                })
+                .0,
+            ReconcileAction::Start
+        );
+
+        assert_eq!(
+            st.evaluate_step(ReconcileStepInput {
+                deps_satisfied: false,
+                all_up: true,
+                any_up: true,
+                now_sec: 110,
+                ..base.clone()
+            })
+            .0,
+            ReconcileAction::None
+        );
+        assert_eq!(
+            st.evaluate_step(ReconcileStepInput {
+                deps_satisfied: false,
+                all_up: true,
+                any_up: true,
+                now_sec: 120,
+                ..base.clone()
+            })
+            .0,
+            ReconcileAction::None
+        );
+        assert_eq!(
+            st.evaluate_step(ReconcileStepInput {
+                deps_satisfied: false,
+                all_up: true,
+                any_up: true,
+                now_sec: 126,
+                ..base
+            })
+            .0,
+            ReconcileAction::Stop
+        );
     }
 }

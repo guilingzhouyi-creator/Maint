@@ -1,5 +1,5 @@
 use super::common::query_portproxy_target;
-use crate::network_win::{query_tcp_table, TcpRow};
+use crate::network_win::TcpRow;
 use crate::os_env::decode_win_cli_bytes;
 use maint_core::config::{expand_env_vars, ClientBindingFormat, ClientPortBinding, PortRole};
 use maint_core::error::Result;
@@ -107,21 +107,6 @@ fn verify_client_binding(
         ok: got == expected,
         detail: format!("got {got}, want {expected}"),
     })
-}
-
-/// Config-driven port-band & external client binding governance (`verify_ports_contract`).
-pub fn verify_ports_contract(setup_dir: &Path) -> Result<PortsVerifyReport> {
-    let (tcp_rows, _) = query_tcp_table();
-    verify_ports_contract_with_tcp(setup_dir, &tcp_rows)
-}
-
-/// Config-driven port-band & external client binding verification reusing pre-fetched `tcp_rows`.
-pub fn verify_ports_contract_with_tcp(
-    setup_dir: &Path,
-    tcp_rows: &[TcpRow],
-) -> Result<PortsVerifyReport> {
-    let cfg = maint_core::cached_ports_config(&super::common::resolve_ports_file_path(setup_dir))?;
-    verify_ports_contract_for_cfg_with_tcp(setup_dir, &cfg, tcp_rows)
 }
 
 /// Config-driven port-band & external client binding verification against an in-memory [`maint_core::PortsConfig`].

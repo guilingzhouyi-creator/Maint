@@ -4,11 +4,12 @@ use maint_core::config::{expand_env_vars, ContextGovCfg};
 use maint_core::math::round_n;
 use maint_core::sha256_hex_bytes;
 use maint_win32::run_command_capture_bounded;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct RtkLeakItem {
     pub family: String,
     pub calls: i64,
@@ -18,7 +19,8 @@ pub struct RtkLeakItem {
     pub saved_pct: f64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct RtkLeaksAudit {
     pub exists: bool,
     #[serde(rename = "configExists")]

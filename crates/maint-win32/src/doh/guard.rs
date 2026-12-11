@@ -33,25 +33,6 @@ pub fn ensure_doh_tick_for_network(
     )
 }
 
-/// Periodic / event-driven guard driven by [`NetworkProfileCfg`].
-pub fn ensure_doh_tick_with(
-    paths: &DohPaths<'_>,
-    net_cfg: &NetworkProfileCfg,
-    quiet: bool,
-    enforce_policies: bool,
-) -> Result<DohGuardReport> {
-    let ports_arc = maint_core::cached_ports_config(paths.ports_path).ok();
-    let doh_arc = maint_core::cached_doh_config(paths.config_file).ok();
-    ensure_doh_tick_inner(
-        paths,
-        net_cfg,
-        ports_arc.as_deref(),
-        doh_arc.as_deref(),
-        quiet,
-        enforce_policies,
-    )
-}
-
 fn ensure_doh_tick_inner(
     paths: &DohPaths<'_>,
     net_cfg: &NetworkProfileCfg,

@@ -1750,9 +1750,17 @@ impl CompanionSupervisorSpec {
                 self.id
             )));
         }
-        if self.dep_port == 0 && self.dep_process_name.trim().is_empty() {
+        if self.dep_port == 0
+            && self.dep_process_name.trim().is_empty()
+            && self.depends_on.is_empty()
+            && self
+                .network_stack_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty)
+        {
             return Err(MaintError::InvalidConfig(format!(
-                "companion_supervisors[`{}`] requires dep_port > 0 or non-empty dep_process_name",
+                "companion_supervisors[`{}`] requires dep_port > 0, dep_process_name, depends_on, or network_stack_id",
                 self.id
             )));
         }

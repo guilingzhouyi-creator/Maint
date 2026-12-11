@@ -251,10 +251,7 @@ pub fn trigger_daemon_reload_and_verify(main_dir: &Path, out_dir: &Path) -> Resu
     let net = &plane.network;
     pol.validate()?;
     net.validate()?;
-    let setup_dir = net.resolved_proxy_setup_dir_in(main_dir);
-    let ports_path = maint_core::HomePaths::new(main_dir).network();
-    let archive_dir = setup_dir.join(maint_core::config::catalog::DIR_ARCHIVE);
-    maint_core::invalidate_aux_config_caches(main_dir, &ports_path, &archive_dir);
+    maint_core::invalidate_aux_config_caches(main_dir);
 
     let outp = maint_core::OutPaths::new(out_dir);
     let sys_state_path = outp.daemon_sys_state();

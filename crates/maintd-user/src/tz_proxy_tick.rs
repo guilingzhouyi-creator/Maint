@@ -28,7 +28,11 @@ pub(crate) fn tick_proxy_and_tz(
     if !st.proxy_active {
         return false;
     }
-    let active_rt = discover_active_proxy_runtime(&st.network.profile, st.ports_cfg_opt.as_deref());
+    let ports_opt = st
+        .network
+        .is_ports_configured()
+        .then_some(&st.network.ports);
+    let active_rt = discover_active_proxy_runtime(&st.network.profile, ports_opt);
     let proxy_proc_alive = active_rt.process_name.is_some();
     let alive_now = active_rt.detected;
     if alive_now && st.last_runtime_transport != active_rt.transport {

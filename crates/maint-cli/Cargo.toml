@@ -37,13 +37,12 @@ dev-ops = ["maint-core/dev-ops", "dep:flate2"]
 mimalloc-alloc = ["dep:mimalloc"]
 
 [dependencies]
-maint-core.workspace = true
+maint-core = { workspace = true, features = ["regex-rules"] }
 maint-win32.workspace = true
 maint-sessions = { workspace = true, features = ["sqlite-sessions"] }
 maint-analytics = { workspace = true, features = ["sqlite-sessions", "dedup", "full-scanners"] }
 anyhow.workspace = true
 chrono.workspace = true
-clap.workspace = true
 flate2 = { workspace = true, optional = true }
 mimalloc = { workspace = true, optional = true }
 serde.workspace = true

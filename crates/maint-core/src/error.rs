@@ -17,6 +17,7 @@ pub enum MaintError {
     #[error("JSON parse/serialize error: {0}")]
     Json(#[from] serde_json::Error),
 
+    #[cfg(feature = "regex-rules")]
     #[error("Regex compile error: {0}")]
     Regex(#[from] regex::Error),
 
@@ -89,6 +90,7 @@ impl MaintError {
         match self {
             Self::IoPath { .. } | Self::Io(_) => "E_IO",
             Self::Json(_) => "E_JSON",
+            #[cfg(feature = "regex-rules")]
             Self::Regex(_) => "E_REGEX",
             Self::Win32 { .. } => "E_WIN32",
             Self::RequiresAdmin { .. } => "E_REQUIRES_ADMIN",

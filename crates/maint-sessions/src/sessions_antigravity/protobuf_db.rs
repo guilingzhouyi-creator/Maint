@@ -1,11 +1,11 @@
+use crate::sessions_catalog::{DbCacheEntry, StaticDirCacheEntry};
 use maint_core::math::{bytes_to_gb, bytes_to_mb, round_n};
 use maint_core::sha256_hex_bytes;
-use maint_core::val_f64;
+use maint_core::FastHashMap;
 use maint_win32::filesystem_ntfs::{
     filetime_to_datetime_utc as filetime_to_utc, get_dir_stats_kernel_simple, stat_file_physical,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -83,7 +83,7 @@ pub fn join_native_rel(base: &Path, rel: &str) -> PathBuf {
         .fold(base.to_path_buf(), |acc, seg| acc.join(seg))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct CachedDirStats {
     #[serde(default)]
     pub logical: u64,
@@ -127,7 +127,7 @@ pub fn stat_file_ntfs(path: &Path) -> (u64, u64, bool, f64) {
 #[must_use]
 pub fn cached_dir_stats(
     path_obj: &Path,
-    cache_map: &mut HashMap<String, Value>,
+    cache_map: &mut FastHashMap<String, DbCacheEntry>,
     cache_key: &str,
     now_ts: f64,
     fast_logical_only: bool,
@@ -141,31 +141,20 @@ pub fn cached_dir_stats(
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    if let Some(c) = cache_map.get(cache_key) {
-        let same_m = c
-            .get("mtimeNs")
-            .and_then(Value::as_u64)
-            .is_some_and(|m| u128::from(m) == mtime_ns);
-        let ts_c = val_f64(c, "ts").unwrap_or(0.0);
-        if same_m && (now_ts - ts_c) < 3600.0 {
-            if let Some(st_val) = c.get("stats") {
-                if let Ok(st) = serde_json::from_value::<CachedDirStats>(st_val.clone()) {
-                    return st;
-                }
-            }
+    if let Some(DbCacheEntry::StaticDir(entry)) = cache_map.get(cache_key) {
+        if u128::from(entry.mtime_ns) == mtime_ns && (now_ts - entry.ts) < 3600.0 {
+            return entry.stats.clone();
         }
     }
     let st = dir_stats_full(path_obj, fast_logical_only);
-    if let Ok(st_val) = serde_json::to_value(&st) {
-        cache_map.insert(
-            cache_key.to_owned(),
-            serde_json::json!({
-                "mtimeNs": mtime_ns as u64,
-                "ts": round_n(now_ts, 1),
-                "stats": st_val,
-            }),
-        );
-    }
+    cache_map.insert(
+        cache_key.to_owned(),
+        DbCacheEntry::StaticDir(StaticDirCacheEntry {
+            mtime_ns: mtime_ns as u64,
+            ts: round_n(now_ts, 1),
+            stats: st.clone(),
+        }),
+    );
     st
 }
 
@@ -427,8 +416,8 @@ pub fn parse_agy_step_pb(meta: &[u8], need_cmd: bool) -> (i64, i64, i64, String,
     (in_tok, out_tok, cache_tok, tool, cmd)
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub(super) struct AgyDbMetrics {
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgyDbMetrics {
     #[serde(rename = "mtimeNs")]
     pub mtime_ns: u64,
     pub size: u64,

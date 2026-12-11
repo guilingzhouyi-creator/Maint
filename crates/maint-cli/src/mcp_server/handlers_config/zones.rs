@@ -22,7 +22,7 @@ struct ZonesArgs {
     name: Option<String>,
 }
 
-pub(crate) fn handle_maint_zones(
+pub(crate) fn handle_maint_storage_policy(
     args: &Value,
     main_dir: &Path,
     default_dry_run: bool,
@@ -52,8 +52,6 @@ pub(crate) fn handle_maint_zones(
                 "effectiveZoneIds": zones.iter().map(|z| z.id.as_str()).collect::<Vec<_>>(),
             }))
         }
-        "probe_candidate" => handle_probe_candidate(&parsed, &current_pol),
-        "discover_autogc_paths" => execute_autogc_paths_parsed(parsed.limit, &current_pol),
         "get_wsl_policy" => Ok(json!({
             "ok": true,
             "wslClean": current_pol.wsl_clean,
@@ -159,15 +157,16 @@ pub(crate) fn handle_maint_zones(
         ),
         _ => Err(DispatchErr::Protocol(
             -32602,
-            format!("unknown maint_zones action `{action}`"),
+            format!("unknown maint_storage_policy action `{action}`"),
         )),
     }
 }
 
-fn handle_probe_candidate(
-    parsed: &ZonesArgs,
+pub(crate) fn execute_probe_candidate_args(
+    args: &Value,
     current_pol: &Policy,
 ) -> std::result::Result<Value, DispatchErr> {
+    let parsed: ZonesArgs = parse_typed_args(args)?;
     let mode = parsed.mode.as_deref().unwrap_or("audit");
     let rule_opt: Option<RegisteredRuleSpec> = match &parsed.rule {
         Some(v) if !v.is_null() => Some(maint_core::config::parse_json_value(v)?),
@@ -192,33 +191,18 @@ fn handle_probe_candidate(
     Ok(serde_json::to_value(prev).map_err(MaintError::from)?)
 }
 
-fn execute_autogc_paths_parsed(
-    limit: Option<u64>,
+pub(crate) fn execute_autogc_paths_args(
+    args: &Value,
     current_pol: &Policy,
 ) -> std::result::Result<Value, DispatchErr> {
-    let limit = limit.map_or(15, |n| n as usize);
+    let parsed: ZonesArgs = parse_typed_args(args)?;
+    let limit = parsed.limit.map_or(15, |n| n as usize);
     let suggestions = discover_autogc_candidate_paths(current_pol, limit);
     Ok(json!({
         "ok": true,
         "count": suggestions.len(),
         "suggestions": suggestions,
     }))
-}
-
-pub(crate) fn execute_probe_candidate_args(
-    args: &Value,
-    current_pol: &Policy,
-) -> std::result::Result<Value, DispatchErr> {
-    let parsed: ZonesArgs = parse_typed_args(args)?;
-    handle_probe_candidate(&parsed, current_pol)
-}
-
-pub(crate) fn execute_autogc_paths_args(
-    args: &Value,
-    current_pol: &Policy,
-) -> std::result::Result<Value, DispatchErr> {
-    let parsed: ZonesArgs = parse_typed_args(args)?;
-    execute_autogc_paths_parsed(parsed.limit, current_pol)
 }
 
 fn handle_set_autogc_policy(

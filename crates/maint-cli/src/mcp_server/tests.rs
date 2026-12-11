@@ -34,7 +34,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
     );
     assert!(notif.is_none());
 
-    // Standard profile dynamically exposes 12-tool surface (including maint_net_config, maint_config, maint_daemon_reload, and maint_tasks).
+    // Standard profile dynamically exposes 5-cluster surface (including maint_control_plane, before extensions configured).
     let list_std = handle_jsonrpc_value(
         &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
         &home,
@@ -44,23 +44,23 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
         .as_ref()
         .and_then(|v| v.pointer("/result/tools"))
         .and_then(Value::as_array);
-    assert_eq!(tools_std.map_or(0, Vec::len), 12);
+    assert_eq!(tools_std.map_or(0, Vec::len), 5);
     assert!(tools_std.is_some_and(|arr| {
         arr.iter()
-            .any(|t| t.get("name").and_then(Value::as_str) == Some("maint_tasks"))
+            .any(|t| t.get("name").and_then(Value::as_str) == Some("maint_control_plane"))
     }));
     assert!(tools_std.is_some_and(|arr| {
         arr.iter()
             .all(|t| t.pointer("/annotations/readOnlyHint").is_some())
     }));
 
-    // MCP maint_net_config supports preset listing and custom/normalized local_ports persistence.
+    // MCP maint_control_plane supports net.list_presets and custom/normalized local_ports persistence.
     let net_presets = handle_jsonrpc_value(
         &json!({
             "jsonrpc": "2.0",
             "id": 22,
             "method": "tools/call",
-            "params": { "name": "maint_net_config", "arguments": { "action": "list_presets" } }
+            "params": { "name": "maint_control_plane", "arguments": { "action": "net.list_presets" } }
         }),
         &home,
         &out_dir,
@@ -90,9 +90,9 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 23,
             "method": "tools/call",
             "params": {
-                "name": "maint_net_config",
+                "name": "maint_control_plane",
                 "arguments": {
-                    "action": "apply_preset",
+                    "action": "net.apply_preset",
                     "preset": "local_ports",
                     "dryRun": false,
                     "approve": true
@@ -120,7 +120,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
     let effective = maint_core::config::NetworkConfig::load_from_main_dir(&home).ok();
     assert!(effective.is_some_and(|net| net.profile.https_probe.enabled));
 
-    // Core profile exposes 7 tools (including symmetric maint_rollback_plan alongside maint_apply_plan).
+    // Core profile exposes 4 cluster tools (maint_observe, maint_telemetry, maint_remediate, maint_storage_policy).
     let list_core = handle_jsonrpc_value_with_profile(
         &json!({"jsonrpc":"2.0","id":21,"method":"tools/list"}),
         &home,
@@ -133,7 +133,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             .and_then(|v| v.pointer("/result/tools"))
             .and_then(Value::as_array)
             .map_or(0, Vec::len),
-        7
+        4
     );
 
     // Resources & Prompts work offline.
@@ -159,13 +159,13 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
         .and_then(Value::as_str)
         .is_some_and(|s| s.contains("Full")));
 
-    // Legacy tool names still dispatch seamlessly via consolidated handler or direct match.
+    // Observe cluster inspects capabilities seamlessly in Standard profile.
     let call_r = handle_jsonrpc_value(
         &json!({
             "jsonrpc": "2.0",
             "id": 5,
             "method": "tools/call",
-            "params": { "name": "maint_inspect", "arguments": { "target": "capabilities" } }
+            "params": { "name": "maint_observe", "arguments": { "action": "inspect", "target": "capabilities" } }
         }),
         &home,
         &out_dir,
@@ -185,7 +185,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 6,
             "method": "tools/call",
             "params": {
-                "name": "maint_zones",
+                "name": "maint_storage_policy",
                 "arguments": {
                     "action": "register_zone",
                     "dryRun": false,
@@ -211,7 +211,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 9,
             "method": "tools/call",
             "params": {
-                "name": "maint_zones",
+                "name": "maint_storage_policy",
                 "arguments": {
                     "action": "set_wsl_policy",
                     "dryRun": false,
@@ -243,7 +243,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "jsonrpc": "2.0",
             "id": 10,
             "method": "tools/call",
-            "params": { "name": "maint_zones", "arguments": { "action": "get_autogc_policy" } }
+            "params": { "name": "maint_storage_policy", "arguments": { "action": "get_autogc_policy" } }
         }),
         &home,
         &out_dir,
@@ -262,7 +262,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 11,
             "method": "tools/call",
             "params": {
-                "name": "maint_zones",
+                "name": "maint_storage_policy",
                 "arguments": {
                     "action": "set_autogc_policy",
                     "dryRun": false,
@@ -288,7 +288,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 12,
             "method": "tools/call",
             "params": {
-                "name": "maint_zones",
+                "name": "maint_storage_policy",
                 "arguments": {
                     "action": "set_autogc_policy",
                     "dryRun": false,
@@ -320,7 +320,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
         .and_then(Value::as_bool)
         .is_some());
 
-    // Probe arbitrary directory & register/unregister custom AutoGC path via maint_zones.
+    // Probe arbitrary directory via maint_observe(inspect, probe_candidate) & register via maint_storage_policy.
     let sample_cache = dir.path().join("custom_sdk_cache");
     assert!(std::fs::create_dir_all(&sample_cache).is_ok());
     assert!(std::fs::write(sample_cache.join("blob.bin"), vec![0xABu8; 8192]).is_ok());
@@ -330,9 +330,10 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 13,
             "method": "tools/call",
             "params": {
-                "name": "maint_zones",
+                "name": "maint_observe",
                 "arguments": {
-                    "action": "probe_candidate",
+                    "action": "inspect",
+                    "target": "probe_candidate",
                     "mode": "autogc",
                     "autogcRule": {
                         "id": "ag_custom_sdk",
@@ -364,7 +365,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 14,
             "method": "tools/call",
             "params": {
-                "name": "maint_zones",
+                "name": "maint_storage_policy",
                 "arguments": {
                     "action": "register_autogc_path",
                     "dryRun": false,
@@ -399,7 +400,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 15,
             "method": "tools/call",
             "params": {
-                "name": "maint_zones",
+                "name": "maint_storage_policy",
                 "arguments": {
                     "action": "register_autogc_path",
                     "dryRun": false,
@@ -429,8 +430,8 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 16,
             "method": "tools/call",
             "params": {
-                "name": "maint_zones",
-                "arguments": { "action": "discover_autogc_paths", "limit": 5 }
+                "name": "maint_observe",
+                "arguments": { "action": "inspect", "target": "autogc_paths", "limit": 5 }
             }
         }),
         &home,
@@ -450,7 +451,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "jsonrpc": "2.0",
             "id": 7,
             "method": "tools/call",
-            "params": { "name": "maint_apply_plan", "arguments": { "planPath": "Z:\\missing\\plan.json" } }
+            "params": { "name": "maint_remediate", "arguments": { "action": "apply_plan", "planPath": "Z:\\missing\\plan.json" } }
         }),
         &home,
         &out_dir,
@@ -546,7 +547,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
         Some(true)
     );
 
-    // Once extensions are configured, Standard profile dynamically exposes maint_extensions (12 -> 13 tools).
+    // Once extensions are configured, Standard profile dynamically exposes maint_extensions (5 -> 6 tools).
     let list_dyn = handle_jsonrpc_value(
         &json!({"jsonrpc":"2.0","id":32,"method":"tools/list"}),
         &home,
@@ -556,20 +557,20 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
         .as_ref()
         .and_then(|v| v.pointer("/result/tools"))
         .and_then(Value::as_array);
-    assert_eq!(tools_dyn.map_or(0, Vec::len), 13);
+    assert_eq!(tools_dyn.map_or(0, Vec::len), 6);
     assert!(tools_dyn.is_some_and(|arr| {
         arr.iter()
             .any(|t| t.get("name").and_then(Value::as_str) == Some("maint_extensions"))
     }));
 
     // Explicit dispatch gates: Core rejects Standard/Full-only tools, read-only policy blocks mutations,
-    // and maint_maintain(distill, mode="clean") refuses mutation without dryRun=false + approve=true.
+    // and maint_remediate(distill, mode="clean") refuses mutation without dryRun=false + approve=true.
     let core_net = handle_jsonrpc_value_with_profile(
         &json!({
             "jsonrpc": "2.0",
             "id": 40,
             "method": "tools/call",
-            "params": { "name": "maint_net_config", "arguments": { "action": "get" } }
+            "params": { "name": "maint_control_plane", "arguments": { "action": "net.get" } }
         }),
         &home,
         &out_dir,
@@ -588,7 +589,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 41,
             "method": "tools/call",
             "params": {
-                "name": "maint_maintain",
+                "name": "maint_remediate",
                 "arguments": { "action": "autogc", "onlyZones": ["Z99_BOGUS"] }
             }
         }),
@@ -660,7 +661,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 51,
             "method": "tools/call",
             "params": {
-                "name": "maint_maintain",
+                "name": "maint_remediate",
                 "arguments": {
                     "action": "distill",
                     "mode": "seal",
@@ -688,7 +689,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 52,
             "method": "tools/call",
             "params": {
-                "name": "maint_maintain",
+                "name": "maint_remediate",
                 "arguments": {
                     "action": "distill",
                     "mode": "seal",
@@ -718,7 +719,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 53,
             "method": "tools/call",
             "params": {
-                "name": "maint_reports",
+                "name": "maint_telemetry",
                 "arguments": { "kind": "sessions", "section": "archives", "limit": 10 }
             }
         }),
@@ -739,7 +740,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 54,
             "method": "tools/call",
             "params": {
-                "name": "maint_maintain",
+                "name": "maint_remediate",
                 "arguments": {
                     "action": "distill",
                     "mode": "restore",
@@ -779,7 +780,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 55,
             "method": "tools/call",
             "params": {
-                "name": "maint_reports",
+                "name": "maint_telemetry",
                 "arguments": { "kind": "logs", "section": "agent", "domain": "NET" }
             }
         }),
@@ -812,7 +813,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 56,
             "method": "tools/call",
             "params": {
-                "name": "maint_zones",
+                "name": "maint_storage_policy",
                 "arguments": { "action": "apply_disk_preset", "preset": "silent_hygiene", "dryRun": false, "approve": true }
             }
         }),
@@ -833,7 +834,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 57,
             "method": "tools/call",
             "params": {
-                "name": "maint_zones",
+                "name": "maint_storage_policy",
                 "arguments": {
                     "action": "set_governance_policy",
                     "dryRun": false,
@@ -865,7 +866,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 58,
             "method": "tools/call",
             "params": {
-                "name": "maint_maintain",
+                "name": "maint_remediate",
                 "arguments": {
                     "action": "dedup",
                     "path": dedup_dir.display().to_string(),
@@ -893,7 +894,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "jsonrpc": "2.0",
             "id": 59,
             "method": "tools/call",
-            "params": { "name": "maint_config", "arguments": { "action": "inventory" } }
+            "params": { "name": "maint_control_plane", "arguments": { "action": "config.inventory" } }
         }),
         &home,
         &out_dir,
@@ -912,7 +913,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "jsonrpc": "2.0",
             "id": 591,
             "method": "tools/call",
-            "params": { "name": "maint_config", "arguments": { "action": "domains" } }
+            "params": { "name": "maint_control_plane", "arguments": { "action": "config.domains" } }
         }),
         &home,
         &out_dir,
@@ -949,9 +950,9 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
             "id": 61,
             "method": "tools/call",
             "params": {
-                "name": "maint_config",
+                "name": "maint_control_plane",
                 "arguments": {
-                    "action": "patch",
+                    "action": "config.patch",
                     "domain": "observability_logs",
                     "pointer": "/telemetryDigest/default_window",
                     "value": "rolling_14d",
@@ -987,7 +988,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
                 "id": 62,
                 "method": "tools/call",
                 "params": {
-                    "name": "maint_reports",
+                    "name": "maint_telemetry",
                     "arguments": { "kind": "digest", "section": "openmetrics", "window": "rolling_7d", "refresh": true }
                 }
             }),
@@ -1006,7 +1007,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
                 "id": 63,
                 "method": "tools/call",
                 "params": {
-                    "name": "maint_reports",
+                    "name": "maint_telemetry",
                     "arguments": { "kind": "digest", "section": "otlp", "window": "rolling_7d" }
                 }
             }),
@@ -1084,7 +1085,7 @@ fn mcp_extensions_readonly_probe_and_resource_notifications_work() {
         "jsonrpc": "2.0",
         "id": 91,
         "method": "tools/call",
-        "params": { "name": "maint_maintain", "arguments": { "action": "autogc", "dryRun": false } }
+        "params": { "name": "maint_remediate", "arguments": { "action": "autogc", "dryRun": false } }
     });
     let resp_mut = json!({
         "jsonrpc": "2.0",
@@ -1250,7 +1251,7 @@ fn mcp_v2025_protocol_negotiation_validation_and_parity_work() {
 
     // Typed -32602 validation rejects wrong parameter types
     let bad_type = handle_jsonrpc_value(
-        &json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"maint_audit","arguments":{"noWsl":"yes"}}}),
+        &json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"maint_observe","arguments":{"action":"audit","noWsl":"yes"}}}),
         &home,
         &out_dir,
     );
@@ -1275,9 +1276,9 @@ fn mcp_v2025_protocol_negotiation_validation_and_parity_work() {
         Some(-32602)
     );
 
-    // maint_reports(section="all") always contains ok=true matching outputSchema
+    // maint_telemetry(section="all") always contains ok=true matching outputSchema
     let rep_all = handle_jsonrpc_value(
-        &json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"maint_reports","arguments":{"kind":"logs","section":"all"}}}),
+        &json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"maint_telemetry","arguments":{"kind":"logs","section":"all"}}}),
         &home,
         &out_dir,
     );
@@ -1289,7 +1290,7 @@ fn mcp_v2025_protocol_negotiation_validation_and_parity_work() {
         Some(true)
     );
 
-    // Core profile includes symmetric maint_rollback_plan alongside maint_apply_plan
+    // Core profile includes maint_remediate with symmetric plan / rollback_plan actions
     let core_tools = handle_jsonrpc_value_with_profile(
         &json!({"jsonrpc":"2.0","id":11,"method":"tools/list"}),
         &home,
@@ -1302,15 +1303,18 @@ fn mcp_v2025_protocol_negotiation_validation_and_parity_work() {
         .and_then(Value::as_array)
         .is_some_and(|arr| {
             arr.iter()
-                .any(|t| t.get("name").and_then(Value::as_str) == Some("maint_rollback_plan"))
+                .find(|t| t.get("name").and_then(Value::as_str) == Some("maint_remediate"))
+                .and_then(|t| t.pointer("/inputSchema/properties/action/enum"))
+                .and_then(Value::as_array)
+                .is_some_and(|e| e.iter().any(|v| v.as_str() == Some("rollback_plan")))
                 && arr
                     .iter()
                     .all(|t| t.get("title").and_then(Value::as_str).is_some())
         }));
 
-    // CLI-parity tools: maint_daemon_reload (dryRun), maint_inspect(token_ledger), maint_inspect(extensions, show)
+    // CLI-parity tools: maint_control_plane(daemon.reload), maint_observe(inspect, token_ledger)
     let reload_dry = handle_jsonrpc_value(
-        &json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"maint_daemon_reload","arguments":{}}}),
+        &json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"maint_control_plane","arguments":{"action":"daemon.reload"}}}),
         &home,
         &out_dir,
     );
@@ -1322,7 +1326,7 @@ fn mcp_v2025_protocol_negotiation_validation_and_parity_work() {
         Some(true)
     );
     let ledger_res = handle_jsonrpc_value_with_profile(
-        &json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"maint_inspect","arguments":{"target":"token_ledger"}}}),
+        &json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"maint_observe","arguments":{"action":"inspect","target":"token_ledger"}}}),
         &home,
         &out_dir,
         Some(McpExposureProfile::Full),
@@ -1365,7 +1369,7 @@ fn mcp_v2025_protocol_negotiation_validation_and_parity_work() {
         .and_then(Value::as_array)
         .and_then(|arr| {
             arr.iter()
-                .find(|t| t.get("name").and_then(Value::as_str) == Some("maint_config"))
+                .find(|t| t.get("name").and_then(Value::as_str) == Some("maint_control_plane"))
         });
     assert_eq!(
         cfg_tool
@@ -1376,7 +1380,7 @@ fn mcp_v2025_protocol_negotiation_validation_and_parity_work() {
     assert!(cfg_tool
         .and_then(|t| t.pointer("/inputSchema/properties/action/enum"))
         .and_then(Value::as_array)
-        .is_some_and(|e| !e.iter().any(|v| v.as_str() == Some("patch"))));
+        .is_some_and(|e| !e.iter().any(|v| v.as_str() == Some("config.patch"))));
 
     let res_list = handle_jsonrpc_value(
         &json!({"jsonrpc":"2.0","id":15,"method":"resources/list"}),
@@ -1394,7 +1398,7 @@ fn mcp_v2025_protocol_negotiation_validation_and_parity_work() {
         })));
 
     let digest_disabled = handle_jsonrpc_value(
-        &json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"maint_reports","arguments":{"kind":"digest"}}}),
+        &json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"maint_telemetry","arguments":{"kind":"digest"}}}),
         &home,
         &out_dir,
     );
@@ -1481,7 +1485,7 @@ fn mcp_session_lifecycle_customization_and_opt_in_roundtrip() {
             "id": 102,
             "method": "tools/call",
             "params": {
-                "name": "maint_maintain",
+                "name": "maint_remediate",
                 "arguments": {
                     "action": "distill",
                     "lifecycleAuto": true,
@@ -1963,8 +1967,8 @@ fn mcp_v2_ui_resources_templates_and_discovery_work() {
         })
         .unwrap_or_default();
     assert!(!tool_names.contains(&"maint_tasks_status"));
-    assert!(tool_names.contains(&"maint_inspect"));
-    assert!(tool_names.contains(&"maint_tasks"));
+    assert!(tool_names.contains(&"maint_observe"));
+    assert!(tool_names.contains(&"maint_control_plane"));
 
     let dry_reg = handle_jsonrpc_value_with_profile(
         &json!({
@@ -1972,9 +1976,9 @@ fn mcp_v2_ui_resources_templates_and_discovery_work() {
             "id": 302,
             "method": "tools/call",
             "params": {
-                "name": "maint_tasks",
+                "name": "maint_control_plane",
                 "arguments": {
-                    "action": "register",
+                    "action": "tasks.register",
                     "dryRun": true,
                     "task": {
                         "id": "unit_probe",
@@ -2044,7 +2048,7 @@ fn mcp_v2_ui_resources_templates_and_discovery_work() {
             "id": 312,
             "method": "tools/call",
             "params": {
-                "name": "maint_reports",
+                "name": "maint_telemetry",
                 "arguments": { "kind": "logs", "section": "health" }
             }
         }),
@@ -2118,7 +2122,7 @@ fn mcp_all_tools_declare_output_schema_resource_links_and_kind_section_errors() 
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 6);
     for t in &tools {
         let name = t.get("name").and_then(Value::as_str).unwrap_or("?");
         assert!(
@@ -2135,7 +2139,7 @@ fn mcp_all_tools_declare_output_schema_resource_links_and_kind_section_errors() 
             "id": 3,
             "method": "tools/call",
             "params": {
-                "name": "maint_reports",
+                "name": "maint_telemetry",
                 "arguments": { "kind": "sessions", "section": "kpis" }
             }
         }),
@@ -2162,7 +2166,7 @@ fn mcp_all_tools_declare_output_schema_resource_links_and_kind_section_errors() 
             "id": 4,
             "method": "tools/call",
             "params": {
-                "name": "maint_reports",
+                "name": "maint_telemetry",
                 "arguments": { "kind": "digest", "section": "insights" }
             }
         }),
@@ -2257,7 +2261,7 @@ fn mcp_cluster_ssot_parity_and_bounded_stdio_line() {
             "jsonrpc": "2.0",
             "id": 102,
             "method": "tools/call",
-            "params": { "name": "maint_zones", "arguments": { "action": "unregister_rule" } }
+            "params": { "name": "maint_storage_policy", "arguments": { "action": "unregister_rule" } }
         }),
         &home,
         &out_dir,
@@ -2265,6 +2269,44 @@ fn mcp_cluster_ssot_parity_and_bounded_stdio_line() {
     );
     assert_eq!(
         bad_zone
+            .as_ref()
+            .and_then(|v| v.pointer("/error/code"))
+            .and_then(Value::as_i64),
+        Some(-32602)
+    );
+
+    // Stripped legacy probe_candidate / net.tz_probe on non-Observe clusters reject cleanly with -32602
+    let bad_storage_probe = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 112,
+            "method": "tools/call",
+            "params": { "name": "maint_storage_policy", "arguments": { "action": "probe_candidate", "path": home.display().to_string() } }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    assert_eq!(
+        bad_storage_probe
+            .as_ref()
+            .and_then(|v| v.pointer("/error/code"))
+            .and_then(Value::as_i64),
+        Some(-32602)
+    );
+    let bad_net_probe = handle_jsonrpc_value_with_profile(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 113,
+            "method": "tools/call",
+            "params": { "name": "maint_control_plane", "arguments": { "action": "net.tz_probe" } }
+        }),
+        &home,
+        &out_dir,
+        Some(McpExposureProfile::Full),
+    );
+    assert_eq!(
+        bad_net_probe
             .as_ref()
             .and_then(|v| v.pointer("/error/code"))
             .and_then(Value::as_i64),
@@ -2279,7 +2321,7 @@ fn mcp_cluster_ssot_parity_and_bounded_stdio_line() {
     assert_eq!(second, Some(true));
     assert_eq!(line_buf.trim(), "{\"ok\":true}");
 
-    // v1.14.2 progressive disclosure (`cluster` + `compact`) & orthogonal `Observe` routes on `maint_inspect`
+    // v1.14.2 progressive disclosure (`cluster` + `compact`) & orthogonal `Observe` routes on `maint_observe`
     let obs_compact = handle_jsonrpc_value_with_profile(
         &json!({
             "jsonrpc": "2.0",
@@ -2297,7 +2339,7 @@ fn mcp_cluster_ssot_parity_and_bounded_stdio_line() {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    assert_eq!(obs_tools.len(), 2);
+    assert_eq!(obs_tools.len(), 1);
     assert!(obs_tools.iter().all(|t| t.get("inputSchema").is_none()));
 
     let probe_obs = handle_jsonrpc_value_with_profile(
@@ -2306,8 +2348,8 @@ fn mcp_cluster_ssot_parity_and_bounded_stdio_line() {
             "id": 104,
             "method": "tools/call",
             "params": {
-                "name": "maint_inspect",
-                "arguments": { "target": "probe_candidate", "path": home.display().to_string() }
+                "name": "maint_observe",
+                "arguments": { "action": "inspect", "target": "probe_candidate", "path": home.display().to_string() }
             }
         }),
         &home,
@@ -2328,8 +2370,8 @@ fn mcp_cluster_ssot_parity_and_bounded_stdio_line() {
             "id": 105,
             "method": "tools/call",
             "params": {
-                "name": "maint_inspect",
-                "arguments": { "target": "autogc_paths", "limit": 3 }
+                "name": "maint_observe",
+                "arguments": { "action": "inspect", "target": "autogc_paths", "limit": 3 }
             }
         }),
         &home,

@@ -1,8 +1,7 @@
 use crate::shared::{val_f64, val_i64, val_str, val_str_arr};
 use maint_core::config::{AgentAdapterSpec, ContextGovCfg};
 use maint_core::math::round_n;
-use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -14,60 +13,148 @@ pub(super) fn expand_home_path(raw: &str, home: &Path) -> PathBuf {
     maint_core::expand_home_and_env(raw, home)
 }
 
-pub(super) struct CtxRegexes {
-    pub(super) ws_skill: &'static Regex,
-    pub(super) frontmatter: &'static Regex,
-    pub(super) yaml_key: &'static Regex,
+#[inline]
+fn is_path_sep(b: u8) -> bool {
+    b == b'/' || b == b'\\'
 }
 
-pub(super) fn ctx_rxs() -> CtxRegexes {
-    CtxRegexes {
-        ws_skill: maint_core::static_regex!(
-            r"(?i)\.agents[/\\]+skills[/\\]+([a-z0-9_-]+)[/\\]+SKILL\.md"
-        ),
-        frontmatter: maint_core::static_regex!(r"(?s)^---\r?\n(.*?)\r?\n---"),
-        yaml_key: maint_core::static_regex!(r"^[A-Za-z_][\w-]*:"),
+#[inline]
+fn skip_path_seps(bytes: &[u8], mut idx: usize) -> Option<usize> {
+    let start = idx;
+    while idx < bytes.len() && is_path_sep(bytes[idx]) {
+        idx += 1;
     }
+    (idx > start).then_some(idx)
+}
+
+#[inline]
+pub(super) fn extract_ws_skill_name(raw_path: &str) -> Option<&str> {
+    let bytes = raw_path.as_bytes();
+    const PAT_AGENTS: &[u8] = b".agents";
+    const PAT_SKILLS: &[u8] = b"skills";
+    const PAT_SKILL_MD: &[u8] = b"skill.md";
+    if bytes.len() < PAT_AGENTS.len() + PAT_SKILLS.len() + PAT_SKILL_MD.len() + 4 {
+        return None;
+    }
+    let mut i = 0usize;
+    while i + PAT_AGENTS.len() + 3 <= bytes.len() {
+        if bytes[i..i + PAT_AGENTS.len()].eq_ignore_ascii_case(PAT_AGENTS) {
+            if let Some(after_agents) = skip_path_seps(bytes, i + PAT_AGENTS.len()) {
+                if after_agents + PAT_SKILLS.len() <= bytes.len()
+                    && bytes[after_agents..after_agents + PAT_SKILLS.len()]
+                        .eq_ignore_ascii_case(PAT_SKILLS)
+                {
+                    if let Some(name_start) = skip_path_seps(bytes, after_agents + PAT_SKILLS.len())
+                    {
+                        let mut name_end = name_start;
+                        while name_end < bytes.len()
+                            && (bytes[name_end].is_ascii_alphanumeric()
+                                || bytes[name_end] == b'_'
+                                || bytes[name_end] == b'-')
+                        {
+                            name_end += 1;
+                        }
+                        if name_end > name_start {
+                            if let Some(md_start) = skip_path_seps(bytes, name_end) {
+                                if md_start + PAT_SKILL_MD.len() <= bytes.len()
+                                    && bytes[md_start..md_start + PAT_SKILL_MD.len()]
+                                        .eq_ignore_ascii_case(PAT_SKILL_MD)
+                                {
+                                    return Some(&raw_path[name_start..name_end]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn is_yaml_key_line(ln: &str) -> bool {
+    let bytes = ln.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return false;
+    }
+    let mut idx = 1usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b':' {
+            return true;
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return false;
+        }
+        idx += 1;
+    }
+    false
 }
 
 pub(super) fn extract_frontmatter_desc_len(skill_md: &Path) -> usize {
     let Ok(raw) = std::fs::read_to_string(skill_md) else {
         return 0;
     };
-    let rx = ctx_rxs();
-    let Some(caps) = rx.frontmatter.captures(&raw) else {
-        return 0;
-    };
-    let lines: Vec<&str> = caps[1].lines().collect();
-    let Some(start) = lines.iter().position(|ln| ln.starts_with("description:")) else {
-        return 0;
-    };
-    let first = lines[start]["description:".len()..].trim();
-    let mut parts: Vec<&str> = if first.is_empty() || matches!(first, ">-" | ">" | "|-" | "|") {
-        Vec::new()
+    let rest = if let Some(s) = raw.strip_prefix("---\r\n") {
+        s
+    } else if let Some(s) = raw.strip_prefix("---\n") {
+        s
     } else {
-        vec![first]
+        return 0;
     };
-    for &ln in &lines[start + 1..] {
-        if rx.yaml_key.is_match(ln) {
+    let Some(end_off) = rest.find("\n---").map(|p| {
+        if rest.as_bytes().get(p.saturating_sub(1)) == Some(&b'\r') {
+            p - 1
+        } else {
+            p
+        }
+    }) else {
+        return 0;
+    };
+    let fm = &rest[..end_off];
+    let mut in_desc = false;
+    let mut desc_chars = 0usize;
+    let mut has_part = false;
+    for ln in fm.lines() {
+        if !in_desc {
+            if let Some(after) = ln.strip_prefix("description:") {
+                in_desc = true;
+                let first = after.trim();
+                if !first.is_empty() && !matches!(first, ">-" | ">" | "|-" | "|") {
+                    desc_chars += first.chars().count();
+                    has_part = true;
+                }
+            }
+            continue;
+        }
+        if is_yaml_key_line(ln) {
             break;
         }
-        parts.push(ln.trim());
+        let t = ln.trim();
+        if has_part {
+            desc_chars += 1;
+        }
+        desc_chars += t.chars().count();
+        has_part = true;
     }
-    parts.join(" ").trim().chars().count()
+    desc_chars
 }
 
 pub(super) fn dir_files_size(root: &Path) -> u64 {
     maint_win32::filesystem_ntfs::get_dir_stats_kernel_simple(root, false).logical_bytes
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct PluginRuleSize {
     pub plugin: String,
     pub bytes: u64,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct AgyFastDrift {
     #[serde(rename = "version", skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -88,7 +175,8 @@ pub struct AgyFastDrift {
     pub drifted: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct GlobalContextAudit {
     #[serde(rename = "geminiMdBytes")]
     pub gemini_md_bytes: u64,
@@ -297,6 +385,138 @@ pub fn audit_global_context(home: &Path) -> GlobalContextAudit {
     audit_global_context_with_cfg(home, &ContextGovCfg::default())
 }
 
+#[derive(Default)]
+struct PluginCatalogScan {
+    disabled_plugins: BTreeSet<String>,
+    plugin_rules: Vec<PluginRuleSize>,
+    plugin_mcp_servers: Vec<String>,
+    superpowers_enabled: bool,
+}
+
+fn scan_global_plugin_catalog(cfg_dir: &Path) -> PluginCatalogScan {
+    let mut scan = PluginCatalogScan::default();
+    if let Ok(data) = maint_core::sync::read_json_no_bom::<Value>(&cfg_dir.join("config.json")) {
+        if let Some(plugins) = data.get("plugins").and_then(Value::as_object) {
+            for (name, meta) in plugins {
+                if meta.get("enabled").and_then(Value::as_bool) == Some(false) {
+                    scan.disabled_plugins.insert(name.clone());
+                }
+            }
+        }
+    }
+    let plugins_dir = cfg_dir.join("plugins");
+    if let Ok(rd) = std::fs::read_dir(&plugins_dir) {
+        let mut pdirs: Vec<(String, PathBuf)> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                p.is_dir().then(|| {
+                    let pname = e.file_name().to_string_lossy().into_owned();
+                    (pname, p)
+                })
+            })
+            .collect();
+        pdirs.sort_by(|a, b| a.1.cmp(&b.1));
+        for (pname, pdir) in pdirs {
+            if scan.disabled_plugins.contains(&pname) {
+                continue;
+            }
+            if pname == "superpowers" {
+                scan.superpowers_enabled = true;
+            }
+            let mut rb = 0u64;
+            for cand in [
+                pdir.join("rules").join("AGENTS.md"),
+                pdir.join("AGENTS.md"),
+                pdir.join("GEMINI.md"),
+            ] {
+                if let Ok(meta) = std::fs::metadata(&cand) {
+                    if meta.is_file() {
+                        rb = rb.saturating_add(meta.len());
+                    }
+                }
+            }
+            if rb > 0 {
+                scan.plugin_rules.push(PluginRuleSize {
+                    plugin: pname.clone(),
+                    bytes: rb,
+                });
+            }
+            if let Ok(v) =
+                maint_core::sync::read_json_no_bom::<Value>(&pdir.join("mcp_config.json"))
+            {
+                if let Some(srvs) = v.get("mcpServers").and_then(Value::as_object) {
+                    for sk in srvs.keys() {
+                        scan.plugin_mcp_servers.push(format!("{pname}_{sk}"));
+                    }
+                }
+            }
+        }
+    }
+    scan
+}
+
+/// Fused single-pass global plugin + Magpie/MCP audit used by `build_context_analytics`.
+pub(super) fn audit_global_and_magpie_single_pass(
+    home: &Path,
+    cg: &ContextGovCfg,
+    adapters: &[AgentAdapterSpec],
+) -> (GlobalContextAudit, MagpieMcpAudit) {
+    let active_cfg = cg
+        .enabled
+        .unwrap_or(!cg.config_dir.trim().is_empty() || !cg.expected_mcp_servers.is_empty());
+    let cfg_dir =
+        (!cg.config_dir.trim().is_empty()).then(|| expand_home_path(cg.config_dir.trim(), home));
+    let scan = cfg_dir
+        .as_deref()
+        .map(scan_global_plugin_catalog)
+        .unwrap_or_default();
+
+    let glob = if !cg
+        .enabled
+        .unwrap_or(!cg.config_dir.trim().is_empty() || !cg.monitored_plugins.is_empty())
+        || cfg_dir.is_none()
+    {
+        GlobalContextAudit {
+            gemini_md_bytes: 0,
+            gemini_md_kb: 0.0,
+            plugin_rules: Vec::new(),
+            total_global_rule_bytes: 0,
+            total_global_rule_kb: 0.0,
+            disabled_plugins: Vec::new(),
+            superpowers_enabled: false,
+            agy_fast_drift: check_monitored_plugins_drift(home, cg),
+        }
+    } else if let Some(ref cdir) = cfg_dir {
+        let gemini_bytes = std::fs::metadata(cdir.join("GEMINI.md"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let total_bytes = gemini_bytes + scan.plugin_rules.iter().map(|r| r.bytes).sum::<u64>();
+        GlobalContextAudit {
+            gemini_md_bytes: gemini_bytes,
+            gemini_md_kb: round_n(gemini_bytes as f64 / 1024.0, 2),
+            plugin_rules: scan.plugin_rules.clone(),
+            total_global_rule_bytes: total_bytes,
+            total_global_rule_kb: round_n(total_bytes as f64 / 1024.0, 2),
+            disabled_plugins: scan.disabled_plugins.iter().cloned().collect(),
+            superpowers_enabled: scan.superpowers_enabled,
+            agy_fast_drift: check_monitored_plugins_drift(home, cg),
+        }
+    } else {
+        GlobalContextAudit::default()
+    };
+
+    let mag = audit_magpie_and_mcp_with_scan(
+        home,
+        cg,
+        adapters,
+        active_cfg,
+        cfg_dir.as_deref(),
+        &scan.plugin_mcp_servers,
+    );
+    (glob, mag)
+}
+
 #[must_use]
 pub fn audit_global_context_with_cfg(home: &Path, cg: &ContextGovCfg) -> GlobalContextAudit {
     let active = cg
@@ -315,75 +535,26 @@ pub fn audit_global_context_with_cfg(home: &Path, cg: &ContextGovCfg) -> GlobalC
         };
     }
     let cfg_dir = expand_home_path(cg.config_dir.trim(), home);
-    let gemini_md = cfg_dir.join("GEMINI.md");
-    let gemini_bytes = std::fs::metadata(&gemini_md).map(|m| m.len()).unwrap_or(0);
-
-    let mut disabled_set: BTreeSet<String> = BTreeSet::new();
-    let cfg_json = cfg_dir.join("config.json");
-    if let Ok(data) = maint_core::sync::read_json_no_bom::<Value>(&cfg_json) {
-        if let Some(plugins) = data.get("plugins").and_then(Value::as_object) {
-            for (name, meta) in plugins {
-                if meta.get("enabled").and_then(Value::as_bool) == Some(false) {
-                    disabled_set.insert(name.clone());
-                }
-            }
-        }
-    }
-
-    let mut plugin_rules = Vec::new();
-    let plugins_dir = cfg_dir.join("plugins");
-    if let Ok(rd) = std::fs::read_dir(&plugins_dir) {
-        let mut pdirs: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        pdirs.sort();
-        for pdir in pdirs {
-            let pname = pdir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_owned();
-            if disabled_set.contains(&pname) {
-                continue;
-            }
-            let mut rb = 0u64;
-            for cand in [
-                pdir.join("rules").join("AGENTS.md"),
-                pdir.join("AGENTS.md"),
-                pdir.join("GEMINI.md"),
-            ] {
-                if cand.is_file() {
-                    rb = rb.saturating_add(std::fs::metadata(&cand).map(|m| m.len()).unwrap_or(0));
-                }
-            }
-            if rb > 0 {
-                plugin_rules.push(PluginRuleSize {
-                    plugin: pname,
-                    bytes: rb,
-                });
-            }
-        }
-    }
-
-    let total_bytes = gemini_bytes + plugin_rules.iter().map(|r| r.bytes).sum::<u64>();
-    let superpowers_enabled =
-        !disabled_set.contains("superpowers") && plugins_dir.join("superpowers").is_dir();
+    let gemini_bytes = std::fs::metadata(cfg_dir.join("GEMINI.md"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let scan = scan_global_plugin_catalog(&cfg_dir);
+    let total_bytes = gemini_bytes + scan.plugin_rules.iter().map(|r| r.bytes).sum::<u64>();
 
     GlobalContextAudit {
         gemini_md_bytes: gemini_bytes,
         gemini_md_kb: round_n(gemini_bytes as f64 / 1024.0, 2),
-        plugin_rules,
+        plugin_rules: scan.plugin_rules,
         total_global_rule_bytes: total_bytes,
         total_global_rule_kb: round_n(total_bytes as f64 / 1024.0, 2),
-        disabled_plugins: disabled_set.into_iter().collect(),
-        superpowers_enabled,
+        disabled_plugins: scan.disabled_plugins.into_iter().collect(),
+        superpowers_enabled: scan.superpowers_enabled,
         agy_fast_drift: check_monitored_plugins_drift(home, cg),
     }
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct BiliSavedStats {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folds: Option<i64>,
@@ -395,7 +566,8 @@ pub struct BiliSavedStats {
     pub usd: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct MagpieMcpAudit {
     #[serde(rename = "biliSaved")]
     pub bili_saved: BiliSavedStats,
@@ -418,6 +590,33 @@ pub fn audit_magpie_and_mcp_with_cfg(
     cg: &ContextGovCfg,
     adapters: &[AgentAdapterSpec],
 ) -> MagpieMcpAudit {
+    let active_cfg = cg
+        .enabled
+        .unwrap_or(!cg.config_dir.trim().is_empty() || !cg.expected_mcp_servers.is_empty());
+    let cfg_dir =
+        (!cg.config_dir.trim().is_empty()).then(|| expand_home_path(cg.config_dir.trim(), home));
+    let scan = cfg_dir
+        .as_deref()
+        .map(scan_global_plugin_catalog)
+        .unwrap_or_default();
+    audit_magpie_and_mcp_with_scan(
+        home,
+        cg,
+        adapters,
+        active_cfg,
+        cfg_dir.as_deref(),
+        &scan.plugin_mcp_servers,
+    )
+}
+
+fn audit_magpie_and_mcp_with_scan(
+    home: &Path,
+    cg: &ContextGovCfg,
+    adapters: &[AgentAdapterSpec],
+    active_cfg: bool,
+    cfg_dir: Option<&Path>,
+    plugin_mcp_servers: &[String],
+) -> MagpieMcpAudit {
     let mut bili_saved = BiliSavedStats::default();
     if !cg.mcp_registry_dir.trim().is_empty() {
         let bili_p = expand_home_path(cg.mcp_registry_dir.trim(), home).join("bili-saved.json");
@@ -433,9 +632,6 @@ pub fn audit_magpie_and_mcp_with_cfg(
         }
     }
 
-    let active_cfg = cg
-        .enabled
-        .unwrap_or(!cg.config_dir.trim().is_empty() || !cg.expected_mcp_servers.is_empty());
     if !active_cfg {
         return MagpieMcpAudit {
             bili_saved,
@@ -451,19 +647,7 @@ pub fn audit_magpie_and_mcp_with_cfg(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .collect();
-    let cfg_dir =
-        (!cg.config_dir.trim().is_empty()).then(|| expand_home_path(cg.config_dir.trim(), home));
-    let mut disabled_plugins: BTreeSet<String> = BTreeSet::new();
-    if let Some(ref cdir) = cfg_dir {
-        if let Ok(v) = maint_core::sync::read_json_no_bom::<Value>(&cdir.join("config.json")) {
-            if let Some(pls) = v.get("plugins").and_then(Value::as_object) {
-                for (pname, meta) in pls {
-                    if meta.get("enabled").and_then(Value::as_bool) == Some(false) {
-                        disabled_plugins.insert(pname.clone());
-                    }
-                }
-            }
-        }
+    if let Some(cdir) = cfg_dir {
         if let Ok(v) = maint_core::sync::read_json_no_bom::<Value>(&cdir.join("mcp_config.json")) {
             if let Some(srvs) = v.get("mcpServers").and_then(Value::as_object) {
                 for k in srvs.keys() {
@@ -479,28 +663,8 @@ pub fn audit_magpie_and_mcp_with_cfg(
             }
         }
     }
-    if let Some(ref cdir) = cfg_dir {
-        if let Ok(rd) = std::fs::read_dir(cdir.join("plugins")) {
-            for ent in rd.flatten() {
-                let pdir = ent.path();
-                if !pdir.is_dir() {
-                    continue;
-                }
-                let pname = ent.file_name().to_string_lossy().into_owned();
-                if disabled_plugins.contains(&pname) {
-                    continue;
-                }
-                if let Ok(v) =
-                    maint_core::sync::read_json_no_bom::<Value>(&pdir.join("mcp_config.json"))
-                {
-                    if let Some(srvs) = v.get("mcpServers").and_then(Value::as_object) {
-                        for sk in srvs.keys() {
-                            active_mcp.insert(format!("{pname}_{sk}"));
-                        }
-                    }
-                }
-            }
-        }
+    for pm in plugin_mcp_servers {
+        active_mcp.insert(pm.clone());
     }
 
     let mut stale_dirs = Vec::new();
@@ -542,7 +706,8 @@ pub fn audit_magpie_and_mcp_with_cfg(
     }
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct SystemSyncAudit {
     #[serde(rename = "autogcPresent")]
     pub autogc_present: bool,
@@ -637,7 +802,8 @@ pub struct WorkspaceSkillItem {
     pub desc_chars: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct DupPluginEntry {
     pub plugin: String,
     #[serde(rename = "dupRules")]
@@ -698,19 +864,21 @@ pub fn audit_workspace_context(ws_root: &Path) -> WorkspaceContextFull {
         sdirs.sort();
         for sdir in sdirs {
             let sk_md = sdir.join("SKILL.md");
-            if sk_md.is_file() {
-                let name = sdir
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_owned();
-                let md_bytes = std::fs::metadata(&sk_md).map(|m| m.len()).unwrap_or(0);
-                let desc_chars = extract_frontmatter_desc_len(&sk_md);
-                skills.push(WorkspaceSkillItem {
-                    name,
-                    md_bytes,
-                    desc_chars,
-                });
+            if let Ok(meta) = std::fs::metadata(&sk_md) {
+                if meta.is_file() {
+                    let name = sdir
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_owned();
+                    let md_bytes = meta.len();
+                    let desc_chars = extract_frontmatter_desc_len(&sk_md);
+                    skills.push(WorkspaceSkillItem {
+                        name,
+                        md_bytes,
+                        desc_chars,
+                    });
+                }
             }
         }
     }

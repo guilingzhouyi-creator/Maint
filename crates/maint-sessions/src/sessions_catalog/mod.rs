@@ -13,11 +13,112 @@ use crate::sessions_core::{read_distilled_gz, DistilledDigest};
 use crate::usage_ledger::now_unix_secs;
 use maint_core::error::Result;
 use maint_core::sync::write_atomic_utf8;
+use maint_core::FastHashMap;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DistillCacheEntry {
+    pub ver: u32,
+    #[serde(default)]
+    pub eff_ts: f64,
+    #[serde(default)]
+    pub signal_score: u32,
+    #[serde(default)]
+    pub kind_hint: String,
+    #[serde(default)]
+    pub workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_sub: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_meta: Option<crate::sessions_core::SubagentDescriptorMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CodexTokenCacheEntry {
+    pub size: u64,
+    #[serde(rename = "mtimeSec")]
+    pub mtime_sec: f64,
+    #[serde(rename = "in")]
+    pub in_tok: i64,
+    pub out: i64,
+    pub cache: i64,
+    pub reqs: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StaticDirCacheEntry {
+    #[serde(rename = "mtimeNs")]
+    pub mtime_ns: u64,
+    pub ts: f64,
+    pub stats: crate::sessions_antigravity::CachedDirStats,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrainWalkCacheEntry {
+    pub sig: String,
+    pub ts: f64,
+    pub st: crate::sessions_antigravity::brain::BrainWalkResult,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DbCacheEntry {
+    Distill(DistillCacheEntry),
+    CodexTokens(CodexTokenCacheEntry),
+    StaticDir(StaticDirCacheEntry),
+    BrainWalk(BrainWalkCacheEntry),
+    AgyDb(crate::sessions_antigravity::protobuf_db::AgyDbMetrics),
+    Other(Value),
+}
+
+impl DbCacheEntry {
+    #[inline]
+    #[must_use]
+    pub fn as_distill(&self) -> Option<&DistillCacheEntry> {
+        match self {
+            Self::Distill(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_codex_tokens(&self) -> Option<&CodexTokenCacheEntry> {
+        match self {
+            Self::CodexTokens(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_brain_walk(&self) -> Option<&BrainWalkCacheEntry> {
+        match self {
+            Self::BrainWalk(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_agy_db(&self) -> Option<&crate::sessions_antigravity::protobuf_db::AgyDbMetrics> {
+        match self {
+            Self::AgyDb(a) => Some(a),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -84,8 +185,8 @@ pub struct NormalizedSessionIrRow {
 pub fn load_parse_cache_lru(
     con: &Connection,
     max_entries: usize,
-) -> Result<HashMap<String, Value>> {
-    let mut map = HashMap::new();
+) -> Result<FastHashMap<String, DbCacheEntry>> {
+    let mut map = FastHashMap::default();
     let limit = max_entries.clamp(512, 100_000) as i64;
     let mut stmt = con.prepare(
         "SELECT cache_key, payload_json FROM session_parse_cache ORDER BY last_access_epoch DESC LIMIT ?1",
@@ -94,7 +195,7 @@ pub fn load_parse_cache_lru(
         Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
     })?;
     for row in rows.flatten() {
-        if let Ok(val) = serde_json::from_str::<Value>(&row.1) {
+        if let Ok(val) = serde_json::from_str::<DbCacheEntry>(&row.1) {
             map.insert(row.0, val);
         }
     }
@@ -104,13 +205,13 @@ pub fn load_parse_cache_lru(
 /// Persist only keys modified since `baseline` (if supplied), avoiding full-table re-reads/serialization.
 pub fn save_parse_cache_diff_lru(
     con: &mut Connection,
-    baseline: Option<&HashMap<String, Value>>,
-    cache: &HashMap<String, Value>,
+    baseline: Option<&FastHashMap<String, DbCacheEntry>>,
+    cache: &FastHashMap<String, DbCacheEntry>,
     max_entries: usize,
 ) -> Result<usize> {
     let now = now_unix_secs();
-    let existing: Option<HashMap<String, String>> = if baseline.is_none() {
-        let mut ex = HashMap::with_capacity(cache.len());
+    let existing: Option<FastHashMap<String, String>> = if baseline.is_none() {
+        let mut ex = FastHashMap::with_capacity_and_hasher(cache.len(), Default::default());
         let mut q = con.prepare("SELECT cache_key, payload_json FROM session_parse_cache")?;
         let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for row in rows.flatten() {
@@ -172,7 +273,7 @@ pub fn save_parse_cache_diff_lru(
 /// Persist only changed parse cache entries atomically in SQLite, preserving real access epochs for LRU eviction.
 pub fn save_parse_cache_lru(
     con: &mut Connection,
-    cache: &HashMap<String, Value>,
+    cache: &FastHashMap<String, DbCacheEntry>,
     max_entries: usize,
 ) -> Result<usize> {
     save_parse_cache_diff_lru(con, None, cache, max_entries)
@@ -761,16 +862,44 @@ mod tests {
         let Ok(mut con) = open_sessions_catalog(out) else {
             return;
         };
-        let mut seed_cache = HashMap::new();
+        let mut seed_cache = FastHashMap::default();
         for k in ["k1", "k2", "k3"] {
-            seed_cache.insert(k.to_owned(), serde_json::json!({"ver": 3}));
+            seed_cache.insert(
+                k.to_owned(),
+                DbCacheEntry::Distill(DistillCacheEntry {
+                    ver: 3,
+                    eff_ts: 0.0,
+                    signal_score: 0,
+                    kind_hint: String::new(),
+                    workspace: String::new(),
+                    is_sub: None,
+                    parent_id: None,
+                    subagent_meta: None,
+                    steps: None,
+                    title: None,
+                }),
+            );
         }
         assert!(save_parse_cache_lru(&mut con, &seed_cache, 600).is_ok());
         let Ok(mut cache) = load_parse_cache_lru(&con, 100) else {
             return;
         };
         assert_eq!(cache.len(), 3);
-        cache.insert("k4".to_owned(), serde_json::json!({"ver": 3}));
+        cache.insert(
+            "k4".to_owned(),
+            DbCacheEntry::Distill(DistillCacheEntry {
+                ver: 3,
+                eff_ts: 0.0,
+                signal_score: 0,
+                kind_hint: String::new(),
+                workspace: String::new(),
+                is_sub: None,
+                parent_id: None,
+                subagent_meta: None,
+                steps: None,
+                title: None,
+            }),
+        );
         assert!(save_parse_cache_lru(&mut con, &cache, 600).is_ok());
 
         let row = SessionIndexRow {

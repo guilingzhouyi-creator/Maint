@@ -1,11 +1,10 @@
 use super::codex::CodexCollectCtx;
-use super::helpers::{
-    extract_content_text, for_each_session_line, safe_session_filename, sql_val_to_f64,
-};
+use super::helpers::{for_each_session_line, safe_session_filename, sql_val_to_f64, ExtractedText};
 use crate::sessions_antigravity::{
     cached_dir_stats, dir_stats_full, magpie_gob_matches_any, mb_f, stat_file_ntfs,
     AgentCandidates, AgentStats, SessionIndexRow, STATIC_ASSET_DIRS,
 };
+use crate::sessions_catalog::{DbCacheEntry, DistillCacheEntry};
 use crate::sessions_core::{
     compact_dialogue_turns, extract_engineering_artifacts, infer_workspace_from_texts_with,
     redact_secret_text, strip_boilerplate, summarize_tool_call, write_distilled_gz,
@@ -15,10 +14,96 @@ use crate::sessions_core::{
 use crate::usage_ledger::now_unix_secs;
 use chrono::{DateTime, Utc};
 use maint_core::math::round_n;
-use maint_core::{val_f64, val_str};
-use serde_json::{json, Value};
+use serde::Deserialize;
+use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CopilotReqMsg<'a> {
+    #[serde(borrow)]
+    text: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CopilotRespPart<'a> {
+    #[serde(borrow)]
+    value: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CopilotReq<'a> {
+    #[serde(borrow)]
+    message: Option<CopilotReqMsg<'a>>,
+    #[serde(borrow)]
+    response: Option<Vec<CopilotRespPart<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct GeminiMsg<'a> {
+    #[serde(borrow, rename = "type")]
+    mtype: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    role: Option<Cow<'a, str>>,
+    content: Option<ExtractedText>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, rename_all = "camelCase")]
+struct DesktopWholeDoc<'a> {
+    #[serde(borrow)]
+    custom_title: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    title: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    requests: Option<Vec<CopilotReq<'a>>>,
+    #[serde(borrow)]
+    messages: Option<Vec<GeminiMsg<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DesktopMsgData<'a> {
+    #[serde(borrow)]
+    title: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+    arguments: Option<Value>,
+    content: Option<Value>,
+    text: Option<ExtractedText>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DesktopLine<'a> {
+    #[serde(borrow)]
+    cwd: Option<Cow<'a, str>>,
+    #[serde(borrow, rename = "parentUuid")]
+    parent_uuid: Option<Cow<'a, str>>,
+    #[serde(borrow, rename = "parentSession")]
+    parent_session: Option<Cow<'a, str>>,
+    #[serde(borrow, rename = "type")]
+    rtype: Option<Cow<'a, str>>,
+    #[serde(borrow, rename = "aiTitle")]
+    ai_title: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    role: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    arguments: Option<Cow<'a, str>>,
+    content: Option<Value>,
+    text: Option<ExtractedText>,
+    #[serde(borrow)]
+    message: Option<DesktopMsgData<'a>>,
+    #[serde(borrow)]
+    data: Option<DesktopMsgData<'a>>,
+}
 
 /// Collector for `workbuddy` (~/.workbuddy) and `dsh` (~/.dsh `.jsonl.zstd`).
 pub fn collect_workbuddy_or_dsh(
@@ -219,7 +304,11 @@ pub fn collect_workbuddy_or_dsh(
             .join(&month_tag)
             .join(format!("{}.json.gz", safe_session_filename(&sid)));
         let ck = format!("dist2:{}:{sid}", ctx.agent_name);
-        let cd = ctx.db_cache.get(&ck).cloned();
+        let cd = ctx
+            .db_cache
+            .get(&ck)
+            .and_then(DbCacheEntry::as_distill)
+            .cloned();
 
         let led_tok = ctx.ledger_sess_map.get(&sid);
         let eff_in = led_tok.map_or(0, |t| t.in_tokens);
@@ -231,10 +320,9 @@ pub fn collect_workbuddy_or_dsh(
         let need_extract = ctx.mode == "distill"
             && !is_hot
             && (!distill_gz.is_file()
-                || cd.as_ref().is_none_or(|c| {
-                    c.get("ver").and_then(Value::as_u64) != Some(u64::from(DISTILL_SCHEMA_VERSION))
-                        || val_f64(c, "effTs") != Some(eff_r)
-                }));
+                || cd
+                    .as_ref()
+                    .is_none_or(|c| c.ver != DISTILL_SCHEMA_VERSION || c.eff_ts != eff_r));
 
         let mut extracted_meta: Option<(usize, String, String)> = None;
         let ws_can = if need_extract {
@@ -252,80 +340,81 @@ pub fn collect_workbuddy_or_dsh(
             let mut steps_n = 0usize;
             let mut parent_id = String::new();
             if is_whole_json {
-                if let Ok(doc) = std::fs::read(&sf)
-                    .ok()
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
-                    .ok_or(())
-                {
-                    // INTEROP_EXTERNAL: external session JSON uses `customTitle` or `title`.
-                    if let Some(t) = val_str(&doc, "customTitle").or_else(|| val_str(&doc, "title"))
-                    {
-                        if !t.is_empty() {
-                            title_found = t;
-                        }
-                    }
-                    // VS Code Copilot Chat schema (`{"requests": [{"message":{"text"}, "response":[...]}]}`)
-                    if let Some(reqs) = doc.get("requests").and_then(Value::as_array) {
-                        for req in reqs {
-                            steps_n += 1;
-                            let u_txt = req
-                                .pointer("/message/text")
-                                .and_then(Value::as_str)
-                                .map(strip_boilerplate)
-                                .unwrap_or_default();
-                            if !u_txt.is_empty() {
-                                u_msgs.push(redact_secret_text(&u_txt, 450, true));
-                                raw_turns.push(RawTurn {
-                                    role: "user".to_owned(),
-                                    text: u_txt,
-                                    ..Default::default()
-                                });
-                            }
-                            let a_txt = req
-                                .get("response")
-                                .and_then(Value::as_array)
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|p| p.get("value").and_then(Value::as_str))
-                                        .collect::<Vec<_>>()
-                                        .join("")
-                                })
-                                .map(|s| strip_boilerplate(&s))
-                                .unwrap_or_default();
-                            if !a_txt.is_empty() {
-                                a_msgs.push(a_txt.clone());
-                                raw_turns.push(RawTurn {
-                                    role: "agent".to_owned(),
-                                    text: a_txt,
-                                    ..Default::default()
-                                });
+                if let Ok(bytes) = std::fs::read(&sf) {
+                    if let Ok(doc) = serde_json::from_slice::<DesktopWholeDoc<'_>>(&bytes) {
+                        // INTEROP_EXTERNAL: external session JSON uses `customTitle` or `title`.
+                        if let Some(t) = doc.custom_title.as_deref().or(doc.title.as_deref()) {
+                            if !t.is_empty() {
+                                title_found = t.to_owned();
                             }
                         }
-                    }
-                    // Gemini CLI schema (`{"messages": [{"type":"user"|"gemini", "content":...}]}`)
-                    if let Some(msgs) = doc.get("messages").and_then(Value::as_array) {
-                        for m in msgs {
-                            steps_n += 1;
-                            // INTEROP_EXTERNAL: external session messages use `type` or `role`.
-                            let role_raw = val_str(m, "type")
-                                .or_else(|| val_str(m, "role"))
-                                .unwrap_or_default();
-                            let txt = strip_boilerplate(&extract_content_text(m.get("content")));
-                            if !txt.is_empty() {
-                                if role_raw == "user" {
-                                    u_msgs.push(redact_secret_text(&txt, 450, true));
+                        // VS Code Copilot Chat schema (`{"requests": [{"message":{"text"}, "response":[...]}]}`)
+                        if let Some(reqs) = doc.requests {
+                            for req in reqs {
+                                steps_n += 1;
+                                let u_txt = req
+                                    .message
+                                    .as_ref()
+                                    .and_then(|m| m.text.as_deref())
+                                    .map(strip_boilerplate)
+                                    .unwrap_or_default();
+                                if !u_txt.is_empty() {
+                                    u_msgs.push(redact_secret_text(&u_txt, 450, true));
                                     raw_turns.push(RawTurn {
                                         role: "user".to_owned(),
-                                        text: txt,
+                                        text: u_txt,
                                         ..Default::default()
                                     });
-                                } else {
-                                    a_msgs.push(txt.clone());
+                                }
+                                let a_txt = req
+                                    .response
+                                    .as_ref()
+                                    .map(|arr| {
+                                        let mut s = String::new();
+                                        for p in arr {
+                                            if let Some(v) = p.value.as_deref() {
+                                                s.push_str(v);
+                                            }
+                                        }
+                                        strip_boilerplate(&s)
+                                    })
+                                    .unwrap_or_default();
+                                if !a_txt.is_empty() {
+                                    a_msgs.push(a_txt.clone());
                                     raw_turns.push(RawTurn {
                                         role: "agent".to_owned(),
-                                        text: txt,
+                                        text: a_txt,
                                         ..Default::default()
                                     });
+                                }
+                            }
+                        }
+                        // Gemini CLI schema (`{"messages": [{"type":"user"|"gemini", "content":...}]}`)
+                        if let Some(msgs) = doc.messages {
+                            for m in msgs {
+                                steps_n += 1;
+                                // INTEROP_EXTERNAL: external session messages use `type` or `role`.
+                                let role_raw =
+                                    m.mtype.as_deref().or(m.role.as_deref()).unwrap_or("");
+                                let txt = strip_boilerplate(
+                                    m.content.as_ref().map_or("", |c| c.0.as_str()),
+                                );
+                                if !txt.is_empty() {
+                                    if role_raw == "user" {
+                                        u_msgs.push(redact_secret_text(&txt, 450, true));
+                                        raw_turns.push(RawTurn {
+                                            role: "user".to_owned(),
+                                            text: txt,
+                                            ..Default::default()
+                                        });
+                                    } else {
+                                        a_msgs.push(txt.clone());
+                                        raw_turns.push(RawTurn {
+                                            role: "agent".to_owned(),
+                                            text: txt,
+                                            ..Default::default()
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -339,33 +428,34 @@ pub fn collect_workbuddy_or_dsh(
                         return;
                     }
                     steps_n += 1;
-                    let Ok(rec) = serde_json::from_str::<Value>(t) else {
+                    let Ok(rec) = serde_json::from_str::<DesktopLine<'_>>(t) else {
                         return;
                     };
-                    if let Some(c) = val_str(&rec, "cwd") {
-                        if !c.is_empty() {
-                            exp_cwds.push(c);
-                        }
+                    if let Some(c) = rec.cwd.as_deref().filter(|s| !s.is_empty()) {
+                        exp_cwds.push(c.to_owned());
                     }
                     // INTEROP_EXTERNAL: external session records link via `parentUuid` or `parentSession`.
-                    if let Some(p_uuid) =
-                        val_str(&rec, "parentUuid").or_else(|| val_str(&rec, "parentSession"))
+                    if let Some(p_uuid) = rec
+                        .parent_uuid
+                        .as_deref()
+                        .or(rec.parent_session.as_deref())
+                        .filter(|s| !s.is_empty())
                     {
-                        if !p_uuid.is_empty() && parent_id.is_empty() {
-                            parent_id = p_uuid;
+                        if parent_id.is_empty() {
+                            parent_id = p_uuid.to_owned();
                             is_sub = true;
                         }
                     }
-                    let rt = val_str(&rec, "type").unwrap_or_default();
+                    let rt = rec.rtype.as_deref().unwrap_or("");
                     if rt == "ai-title" {
-                        if let Some(at) = val_str(&rec, "aiTitle") {
-                            if !at.is_empty() {
-                                title_found = at;
-                            }
+                        if let Some(at) = rec.ai_title.as_deref().filter(|s| !s.is_empty()) {
+                            title_found = at.to_owned();
                         }
                     } else if rt == "message" {
-                        let role = val_str(&rec, "role").unwrap_or_default();
-                        let txt = strip_boilerplate(&extract_content_text(rec.get("content")));
+                        let role = rec.role.as_deref().unwrap_or("");
+                        let txt = strip_boilerplate(&super::helpers::extract_content_text(
+                            rec.content.as_ref(),
+                        ));
                         if !txt.is_empty() {
                             if role == "user" {
                                 u_msgs.push(redact_secret_text(&txt, 450, true));
@@ -384,13 +474,13 @@ pub fn collect_workbuddy_or_dsh(
                             }
                         }
                     } else if rt == "function_call" {
-                        let nm = val_str(&rec, "name").unwrap_or_default();
-                        let arg_s = val_str(&rec, "arguments").unwrap_or_default();
+                        let nm = rec.name.as_deref().unwrap_or("");
+                        let arg_s = rec.arguments.as_deref().unwrap_or("").to_owned();
                         if cmds.len() < 20 {
                             let tail: String = arg_s.chars().take(180).collect();
                             cmds.push(format!("{nm} {tail}"));
                         }
-                        let tsum = summarize_tool_call(&nm, Some(&Value::String(arg_s)), "", "");
+                        let tsum = summarize_tool_call(nm, Some(&Value::String(arg_s)), "", "");
                         if raw_turns.last().is_some_and(|l| l.role == "agent") {
                             if let Some(last) = raw_turns.last_mut() {
                                 last.tools.push(tsum);
@@ -405,24 +495,32 @@ pub fn collect_workbuddy_or_dsh(
                     } else if rt == "session" {
                         // cwd & parentSession handled above
                     } else if rt == "session/title" {
-                        if let Some(t_val) = rec.get("data").and_then(|d| val_str(d, "title")) {
-                            if !t_val.is_empty() {
-                                title_found = t_val;
-                            }
+                        if let Some(t_val) = rec
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.title.as_deref())
+                            .filter(|s| !s.is_empty())
+                        {
+                            title_found = t_val.to_owned();
                         }
                     } else if matches!(
-                        rt.as_str(),
+                        rt,
                         "user" | "assistant" | "user/message" | "assistant/message"
                     ) {
                         // INTEROP_EXTERNAL: external turn envelopes nest payload in `message` or `data`.
-                        let msg = rec
-                            .get("message")
-                            .or_else(|| rec.get("data"))
-                            .unwrap_or(&rec);
-                        let txt = strip_boilerplate(&extract_content_text(
-                            // INTEROP_EXTERNAL: external turn messages store body in `content` or `text`.
-                            msg.get("content").or_else(|| msg.get("text")),
-                        ));
+                        let msg_opt = rec.message.as_ref().or(rec.data.as_ref());
+                        let content_val = msg_opt
+                            .and_then(|m| m.content.as_ref())
+                            .or(rec.content.as_ref());
+                        let raw_txt = if let Some(cv) = content_val {
+                            super::helpers::extract_content_text(Some(cv))
+                        } else {
+                            msg_opt
+                                .and_then(|m| m.text.as_ref())
+                                .or(rec.text.as_ref())
+                                .map_or_else(String::new, |t| t.0.clone())
+                        };
+                        let txt = strip_boilerplate(&raw_txt);
                         if !txt.is_empty() {
                             if rt.starts_with("user") {
                                 u_msgs.push(redact_secret_text(&txt, 450, true));
@@ -441,7 +539,7 @@ pub fn collect_workbuddy_or_dsh(
                             }
                         }
                         if !rt.starts_with("user") {
-                            if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+                            if let Some(arr) = content_val.and_then(Value::as_array) {
                                 for blk in arr {
                                     if blk.get("type").and_then(Value::as_str) == Some("tool_use") {
                                         let tname =
@@ -466,15 +564,18 @@ pub fn collect_workbuddy_or_dsh(
                             }
                         }
                     } else if rt == "tool/call" {
-                        let d = rec.get("data").unwrap_or(&Value::Null);
-                        let nm = val_str(d, "name").unwrap_or_default();
-                        let arg_v = d.get("arguments");
+                        let nm = rec
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.name.as_deref())
+                            .unwrap_or("");
+                        let arg_v = rec.data.as_ref().and_then(|d| d.arguments.as_ref());
                         if cmds.len() < 20 {
                             let a_s = arg_v.map(|v| v.to_string()).unwrap_or_default();
                             let tail: String = a_s.chars().take(180).collect();
                             cmds.push(format!("{nm} {tail}"));
                         }
-                        let tsum = summarize_tool_call(&nm, arg_v, "", "");
+                        let tsum = summarize_tool_call(nm, arg_v, "", "");
                         if raw_turns.last().is_some_and(|l| l.role == "agent") {
                             if let Some(last) = raw_turns.last_mut() {
                                 last.tools.push(tsum);
@@ -571,21 +672,28 @@ pub fn collect_workbuddy_or_dsh(
                 new_digests.push(digest);
                 ctx.db_cache.insert(
                     ck.clone(),
-                    json!({
-                        "ver": DISTILL_SCHEMA_VERSION,
-                        "effTs": eff_r,
-                        "signalScore": art.signal_score,
-                        "kindHint": art.kind_hint,
-                        "workspace": ws_inf,
-                        "steps": steps_n,
-                        "title": title_eff,
+                    DbCacheEntry::Distill(DistillCacheEntry {
+                        ver: DISTILL_SCHEMA_VERSION,
+                        eff_ts: eff_r,
+                        signal_score: art.signal_score,
+                        kind_hint: art.kind_hint,
+                        workspace: ws_inf.clone(),
+                        is_sub: None,
+                        parent_id: None,
+                        subagent_meta: None,
+                        steps: Some(steps_n),
+                        title: Some(title_eff),
                     }),
                 );
                 newly_distilled += 1;
             }
             ws_inf
         } else if let Some(ref c) = cd {
-            val_str(c, "workspace").unwrap_or_else(|| "(no-workspace)".to_owned())
+            if c.workspace.is_empty() {
+                "(no-workspace)".to_owned()
+            } else {
+                c.workspace.clone()
+            }
         } else {
             let exp = if sm_cwd.is_empty() {
                 Vec::new()
@@ -599,16 +707,14 @@ pub fn collect_workbuddy_or_dsh(
         if has_dist {
             distilled_cnt += 1;
         }
-        let cd_now = ctx.db_cache.get(&ck);
+        let cd_now = ctx.db_cache.get(&ck).and_then(DbCacheEntry::as_distill);
         let has_mp_dist = ctx.mp_distill_ids.contains(&sid);
         let (steps_out, parent_out_raw, title_out) = extracted_meta.unwrap_or_else(|| {
             (
-                cd_now
-                    .and_then(|c| c.get("steps").and_then(Value::as_u64))
-                    .unwrap_or(0) as usize,
+                cd_now.and_then(|c| c.steps).unwrap_or(0),
                 path_parent_hint.clone(),
                 cd_now
-                    .and_then(|c| val_str(c, "title"))
+                    .and_then(|c| c.title.clone())
                     .unwrap_or_else(|| sm_title.clone()),
             )
         });
@@ -646,12 +752,10 @@ pub fn collect_workbuddy_or_dsh(
             in_tokens: eff_in,
             out_tokens: eff_out,
             cache_tokens: eff_cache,
-            signal_score: cd_now
-                .and_then(|c| c.get("signalScore").and_then(Value::as_u64))
-                .unwrap_or(0) as u32,
+            signal_score: cd_now.map_or(0, |c| c.signal_score),
             kind_hint: cd_now
-                .and_then(|c| val_str(c, "kindHint"))
-                .unwrap_or_else(|| "note".to_owned()),
+                .filter(|c| !c.kind_hint.is_empty())
+                .map_or_else(|| "note".to_owned(), |c| c.kind_hint.clone()),
             magpie_gob: has_gob,
             magpie_distilled: has_mp_dist,
             distilled_path: if has_dist {
@@ -694,11 +798,18 @@ pub fn collect_workbuddy_or_dsh(
     )
 }
 
-fn count_misc_magpie_gob_hits(base_dir: &Path, gob_stems: &HashSet<String>) -> usize {
-    if gob_stems.is_empty() || !base_dir.is_dir() {
-        return 0;
-    }
+fn scan_misc_root_and_subtrees(
+    base_dir: &Path,
+    gob_stems: &HashSet<String>,
+    now_ts: f64,
+    comp_days: i64,
+) -> (usize, Vec<String>, u64) {
     let mut hits = 0usize;
+    let mut compact_paths = Vec::new();
+    let mut compact_logical = 0u64;
+    if !base_dir.is_dir() {
+        return (0, compact_paths, compact_logical);
+    }
     let is_session_file = |p: &Path| -> bool {
         let low = p
             .file_name()
@@ -711,41 +822,62 @@ fn count_misc_magpie_gob_hits(base_dir: &Path, gob_stems: &HashSet<String>) -> u
             || low.ends_with(".db")
             || low.ends_with(".sqlite")
     };
+    let check_gob = !gob_stems.is_empty();
     if let Ok(rd) = std::fs::read_dir(base_dir) {
         for ent in rd.flatten() {
             let p = ent.path();
-            if p.is_file() && is_session_file(&p) {
+            if !p.is_file() {
+                continue;
+            }
+            if check_gob && is_session_file(&p) {
                 let k = p.display().to_string();
                 if magpie_gob_matches_any(gob_stems, [k.as_str()]) {
                     hits += 1;
                 }
             }
+            let ext_ok = p
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("db") || e.eq_ignore_ascii_case("sqlite"));
+            if ext_ok {
+                let (l, _, c, mt) = stat_file_ntfs(&p);
+                if l >= 1_048_576
+                    && !c
+                    && ((now_ts - mt) / 86_400.0) >= comp_days as f64
+                    && !maint_win32::sqlite_has_active_sidecar(&p)
+                {
+                    compact_paths.push(p.display().to_string());
+                    compact_logical += l;
+                }
+            }
         }
     }
-    for sub in ["projects", "session-state", "sessions"] {
-        let sdir = base_dir.join(sub);
-        if !sdir.is_dir() {
-            continue;
-        }
-        let mut stack = vec![sdir];
-        while let Some(cur) = stack.pop() {
-            let Ok(rd) = std::fs::read_dir(&cur) else {
+    if check_gob {
+        for sub in ["projects", "session-state", "sessions"] {
+            let sdir = base_dir.join(sub);
+            if !sdir.is_dir() {
                 continue;
-            };
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if p.is_dir() {
-                    stack.push(p);
-                } else if p.is_file() && is_session_file(&p) {
-                    let k = p.display().to_string();
-                    if magpie_gob_matches_any(gob_stems, [k.as_str()]) {
-                        hits += 1;
+            }
+            let mut stack = vec![sdir];
+            while let Some(cur) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&cur) else {
+                    continue;
+                };
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                    } else if p.is_file() && is_session_file(&p) {
+                        let k = p.display().to_string();
+                        if magpie_gob_matches_any(gob_stems, [k.as_str()]) {
+                            hits += 1;
+                        }
                     }
                 }
             }
         }
     }
-    hits
+    (hits, compact_paths, compact_logical)
 }
 
 /// Lightweight auxiliary store collector (`pi`, `copilot-cli`, `claude`, `cc-switch`).
@@ -757,33 +889,8 @@ pub fn collect_misc_light_agent(
 ) -> (Vec<SessionIndexRow>, AgentStats) {
     let now_ts = now_unix_secs();
     let tot_st = dir_stats_full(base_dir, false);
-    let gob_matched = count_misc_magpie_gob_hits(base_dir, gob_stems);
-    let mut compact_paths = Vec::new();
-    let mut compact_logical = 0u64;
-    if let Ok(rd) = std::fs::read_dir(base_dir) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if !p.is_file() {
-                continue;
-            }
-            let ext_ok = p
-                .extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("db") || e.eq_ignore_ascii_case("sqlite"));
-            if !ext_ok {
-                continue;
-            }
-            let (l, _, c, mt) = stat_file_ntfs(&p);
-            if l >= 1_048_576
-                && !c
-                && ((now_ts - mt) / 86_400.0) >= comp_days as f64
-                && !maint_win32::sqlite_has_active_sidecar(&p)
-            {
-                compact_paths.push(p.display().to_string());
-                compact_logical += l;
-            }
-        }
-    }
+    let (gob_matched, compact_paths, compact_logical) =
+        scan_misc_root_and_subtrees(base_dir, gob_stems, now_ts, comp_days);
     let mut rows = Vec::new();
     if tot_st.logical > 0 {
         let latest = if tot_st.latest_mtime > 0.0 {

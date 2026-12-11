@@ -4,6 +4,9 @@
 use crate::sessions_catalog::open_sessions_catalog;
 use chrono::Utc;
 use fastcdc::v2020::FastCDC;
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use maint_core::config::{ArchiveVaultCfg, OutPaths};
 use maint_core::error::{MaintError, Result};
 use maint_core::sync::{sha256_bytes_raw, write_atomic_bytes};
@@ -17,7 +20,14 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-const PACK_MAGIC: &[u8; 8] = b"MAINTPK1";
+const PACK_MAGIC_V1_ZSTD: &[u8; 8] = b"MAINTPK1";
+const PACK_MAGIC: &[u8; 8] = b"MAINTPK2";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackCodec {
+    ZstdV1,
+    ZlibV2,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -151,62 +161,37 @@ fn collect_source_files(sources: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
     Ok(out)
 }
 
-fn ensure_session_zstd_dict(
-    dict_path: &Path,
-    samples: &[&[u8]],
-    dict_kb: usize,
-) -> Option<Vec<u8>> {
-    if dict_path.is_file() {
-        if let Ok(bytes) = fs::read(dict_path) {
-            if !bytes.is_empty() {
-                return Some(bytes);
-            }
-        }
-    }
-    #[cfg(feature = "zstd-dict-train")]
-    {
-        let total_bytes: usize = samples.iter().map(|s| s.len()).sum();
-        if total_bytes < 16 * 1024 || samples.len() < 4 {
-            return None;
-        }
-        let max_size = (dict_kb.clamp(16, 256)) * 1024;
-        if let Ok(dict) = zstd::dict::from_samples(samples, max_size) {
-            if !dict.is_empty() {
-                let _ = write_atomic_bytes(dict_path, &dict);
-                return Some(dict);
-            }
-        }
-    }
-    #[cfg(not(feature = "zstd-dict-train"))]
-    let _ = (samples, dict_kb);
-    None
-}
-
-fn compress_payload_zstd(payload: &[u8], level: i32, dict: Option<&[u8]>) -> Result<Vec<u8>> {
+fn compress_payload_zlib(payload: &[u8], level: i32) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity((payload.len() / 3).max(256));
-    let lvl = level.clamp(1, 19);
-    if let Some(d) = dict {
-        let mut enc = zstd::stream::write::Encoder::with_dictionary(&mut out, lvl, d)
-            .map_err(MaintError::Io)?;
-        enc.write_all(payload).map_err(MaintError::Io)?;
-        enc.finish().map_err(MaintError::Io)?;
-    } else {
-        let mut enc = zstd::stream::write::Encoder::new(&mut out, lvl).map_err(MaintError::Io)?;
-        enc.write_all(payload).map_err(MaintError::Io)?;
-        enc.finish().map_err(MaintError::Io)?;
-    }
+    let lvl = u32::try_from(level.clamp(1, 9)).unwrap_or(6);
+    let mut enc = ZlibEncoder::new(&mut out, Compression::new(lvl));
+    enc.write_all(payload).map_err(MaintError::Io)?;
+    enc.finish().map_err(MaintError::Io)?;
     Ok(out)
 }
 
-fn decompress_payload_zstd(compressed: &[u8], dict: Option<&[u8]>) -> Result<Vec<u8>> {
+fn decompress_pack_payload(
+    codec: PackCodec,
+    compressed: &[u8],
+    dict: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    if let Some(d) = dict {
-        let mut dec =
-            zstd::stream::read::Decoder::with_dictionary(compressed, d).map_err(MaintError::Io)?;
-        dec.read_to_end(&mut out).map_err(MaintError::Io)?;
-    } else {
-        let mut dec = zstd::stream::read::Decoder::new(compressed).map_err(MaintError::Io)?;
-        dec.read_to_end(&mut out).map_err(MaintError::Io)?;
+    match codec {
+        PackCodec::ZlibV2 => {
+            let mut dec = ZlibDecoder::new(compressed);
+            dec.read_to_end(&mut out).map_err(MaintError::Io)?;
+        }
+        PackCodec::ZstdV1 => {
+            if dict.is_some() {
+                return Err(MaintError::InvalidConfig(
+                    "legacy MAINTPK1 dictionary-trained zstd archive cannot be decoded without zstd-sys; re-seal archive with MAINTPK2".to_owned(),
+                ));
+            }
+            let mut dec = ruzstd::decoding::StreamingDecoder::new(compressed).map_err(|e| {
+                MaintError::InvalidConfig(format!("failed to init ruzstd decoder: {e}"))
+            })?;
+            dec.read_to_end(&mut out).map_err(MaintError::Io)?;
+        }
     }
     Ok(out)
 }
@@ -224,12 +209,21 @@ fn encode_pack_bytes(manifest: &ColdPackManifest, compressed: &[u8]) -> Result<V
     Ok(blob)
 }
 
-fn decode_pack_bytes(blob: &[u8]) -> Result<(ColdPackManifest, &[u8])> {
-    if blob.len() < PACK_MAGIC.len() + 4 || &blob[..PACK_MAGIC.len()] != PACK_MAGIC {
+fn decode_pack_bytes(blob: &[u8]) -> Result<(ColdPackManifest, PackCodec, &[u8])> {
+    if blob.len() < PACK_MAGIC.len() + 4 {
         return Err(MaintError::InvalidConfig(
             "invalid .maintpack header magic".to_owned(),
         ));
     }
+    let codec = if &blob[..PACK_MAGIC.len()] == PACK_MAGIC {
+        PackCodec::ZlibV2
+    } else if &blob[..PACK_MAGIC_V1_ZSTD.len()] == PACK_MAGIC_V1_ZSTD {
+        PackCodec::ZstdV1
+    } else {
+        return Err(MaintError::InvalidConfig(
+            "invalid .maintpack header magic".to_owned(),
+        ));
+    };
     let len_bytes: [u8; 4] = blob[PACK_MAGIC.len()..PACK_MAGIC.len() + 4]
         .try_into()
         .map_err(|_| MaintError::InvalidConfig("truncated .maintpack header".to_owned()))?;
@@ -240,7 +234,7 @@ fn decode_pack_bytes(blob: &[u8]) -> Result<(ColdPackManifest, &[u8])> {
         .filter(|&end| end <= blob.len())
         .ok_or_else(|| MaintError::InvalidConfig("corrupted .maintpack manifest len".to_owned()))?;
     let manifest: ColdPackManifest = serde_json::from_slice(&blob[man_start..man_end])?;
-    Ok((manifest, &blob[man_end..]))
+    Ok((manifest, codec, &blob[man_end..]))
 }
 
 /// Seal `sources` for `(agent, session_id)` into a FastCDC-deduplicated + Zstd-dictionary `.maintpack` archive,
@@ -302,41 +296,9 @@ where
         raw_blobs.push(data);
     }
 
-    // Build dictionary samples from small chunks/lines of source payloads when dictionary not yet trained.
-    let mut chunk_slices: Vec<&[u8]> = Vec::new();
-    for blob in &raw_blobs {
-        if blob.len() >= 1024 {
-            let cut = blob.len().min(64 * 1024);
-            for win in blob[..cut].chunks(4096) {
-                chunk_slices.push(win);
-                if chunk_slices.len() >= 32 {
-                    break;
-                }
-            }
-        }
-        if chunk_slices.len() >= 32 {
-            break;
-        }
-    }
-
     let op = OutPaths::new(out_dir);
-    let dict_path = op.session_zstd_dict();
-    let dict_opt = ensure_session_zstd_dict(&dict_path, &chunk_slices, cfg.zstd_dict_kb);
-    let dict_sha256_hex = dict_opt
-        .as_deref()
-        .map(sha256_hex_bytes)
-        .unwrap_or_default();
-    if let Some(ref d_bytes) = dict_opt {
-        if let Some(parent) = dict_path.parent() {
-            let ver_dict = parent.join("dicts").join(format!(
-                "{}.zdict",
-                &dict_sha256_hex[..16.min(dict_sha256_hex.len())]
-            ));
-            if !ver_dict.is_file() {
-                let _ = write_atomic_bytes(&ver_dict, d_bytes);
-            }
-        }
-    }
+    let _ = cfg.zstd_dict_kb;
+    let dict_sha256_hex = String::new();
 
     let mut chunk_index_by_hash: FastHashMap<[u8; 32], usize> = FastHashMap::default();
     let mut unique_chunks: Vec<u8> = Vec::new();
@@ -413,7 +375,7 @@ where
         now.format("%Y%m%d%H%M%S")
     );
     let manifest = ColdPackManifest {
-        schema_version: 1,
+        schema_version: 2,
         archive_id: archive_id.clone(),
         agent: agent.to_owned(),
         session_id: session_id.to_owned(),
@@ -426,11 +388,11 @@ where
         files: packed_entries,
     };
 
-    let compressed = compress_payload_zstd(&unique_chunks, cfg.zstd_level, dict_opt.as_deref())?;
+    let compressed = compress_payload_zlib(&unique_chunks, cfg.zstd_level)?;
     let pack_blob = encode_pack_bytes(&manifest, &compressed)?;
 
     // Self-check round-trip integrity in memory before persisting/removing originals.
-    verify_pack_blob_roundtrip(&pack_blob, dict_opt.as_deref())?;
+    verify_pack_blob_roundtrip(&pack_blob, None)?;
 
     let pack_dir = op
         .session_archives_dir()
@@ -527,7 +489,7 @@ where
         raw_bytes,
         packed_bytes: pack_blob.len() as u64,
         dedup_saved_bytes,
-        used_dictionary: dict_opt.is_some(),
+        used_dictionary: false,
         removed_originals,
     })
 }
@@ -554,8 +516,8 @@ fn reconstruct_chunk_offsets(
 }
 
 fn verify_pack_blob_roundtrip(blob: &[u8], dict: Option<&[u8]>) -> Result<()> {
-    let (manifest, comp) = decode_pack_bytes(blob)?;
-    let unique_buf = decompress_payload_zstd(comp, dict)?;
+    let (manifest, codec, comp) = decode_pack_bytes(blob)?;
+    let unique_buf = decompress_pack_payload(codec, comp, dict)?;
     let offsets = reconstruct_chunk_offsets(&manifest, &unique_buf)?;
     for entry in &manifest.files {
         let mut reconstructed = Vec::with_capacity(entry.size_bytes as usize);
@@ -597,7 +559,7 @@ where
         path: pack_path.clone(),
         source,
     })?;
-    let (manifest, comp) = decode_pack_bytes(&blob)?;
+    let (manifest, codec, comp) = decode_pack_bytes(&blob)?;
     let dict_opt = if manifest.dict_sha256_hex.is_empty() {
         None
     } else {
@@ -620,7 +582,7 @@ where
         }
         Some(bytes)
     };
-    let unique_buf = decompress_payload_zstd(comp, dict_opt.as_deref())?;
+    let unique_buf = decompress_pack_payload(codec, comp, dict_opt.as_deref())?;
     let offsets = reconstruct_chunk_offsets(&manifest, &unique_buf)?;
 
     let mut restored_paths = Vec::with_capacity(manifest.files.len());

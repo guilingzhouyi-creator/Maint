@@ -90,66 +90,6 @@ impl<'a> HomePaths<'a> {
     }
 
     #[must_use]
-    pub fn governance_matrix(self) -> PathBuf {
-        self.config_dir().join(FILE_GOVERNANCE_MATRIX_JSON)
-    }
-
-    #[must_use]
-    pub fn governance_matrix_local(self) -> PathBuf {
-        self.config_dir().join(FILE_GOVERNANCE_MATRIX_LOCAL_JSON)
-    }
-
-    #[must_use]
-    pub fn elevation_registry(self) -> PathBuf {
-        self.config_dir().join(FILE_ELEVATION_REGISTRY_JSON)
-    }
-
-    #[must_use]
-    pub fn elevation_registry_local(self) -> PathBuf {
-        self.config_dir().join(FILE_ELEVATION_REGISTRY_LOCAL_JSON)
-    }
-
-    #[must_use]
-    pub fn network_stacks(self) -> PathBuf {
-        self.config_dir().join(FILE_NETWORK_STACKS_JSON)
-    }
-
-    #[must_use]
-    pub fn network_stacks_local(self) -> PathBuf {
-        self.config_dir().join(FILE_NETWORK_STACKS_LOCAL_JSON)
-    }
-
-    #[must_use]
-    pub fn agent_catalog(self) -> PathBuf {
-        self.config_dir().join(FILE_AGENT_CATALOG_JSON)
-    }
-
-    #[must_use]
-    pub fn agent_catalog_local(self) -> PathBuf {
-        self.config_dir().join(FILE_AGENT_CATALOG_LOCAL_JSON)
-    }
-
-    #[must_use]
-    pub fn ports_config(self) -> PathBuf {
-        self.config_dir().join(FILE_PORTS_JSON)
-    }
-
-    #[must_use]
-    pub fn ports_config_local(self) -> PathBuf {
-        self.config_dir().join(FILE_PORTS_LOCAL_JSON)
-    }
-
-    #[must_use]
-    pub fn dns_doh_config(self) -> PathBuf {
-        self.config_dir().join(FILE_DNS_DOH_CONFIG_JSON)
-    }
-
-    #[must_use]
-    pub fn dns_doh_config_local(self) -> PathBuf {
-        self.config_dir().join(FILE_DNS_DOH_CONFIG_LOCAL_JSON)
-    }
-
-    #[must_use]
     pub fn docs_contract(self) -> PathBuf {
         self.config_dir().join(FILE_DOCS_CONTRACT_JSON)
     }
@@ -722,11 +662,6 @@ impl<'a> ProxySetupPaths<'a> {
     #[must_use]
     pub fn archive_dir(self) -> PathBuf {
         self.root.join(DIR_ARCHIVE)
-    }
-
-    #[must_use]
-    pub fn ports_json(self) -> PathBuf {
-        self.setup_dir().join(FILE_PORTS_JSON)
     }
 
     #[must_use]

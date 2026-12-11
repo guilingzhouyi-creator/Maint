@@ -1,10 +1,12 @@
 pub mod arena;
+#[cfg(feature = "regex-rules")]
 #[doc(hidden)]
 pub mod __macro_support {
     pub use regex::Regex;
 }
 
 /// Lazily compile and cache a static regular expression validated at development/CI time.
+#[cfg(feature = "regex-rules")]
 #[macro_export]
 macro_rules! static_regex {
     ($pattern:expr $(,)?) => {{
@@ -173,16 +175,14 @@ pub use pal::{
 };
 pub use pool::{
     all_core_pool_stats, apply_json_pointer_value, aux_configs_sig, cached_agent_catalog,
-    cached_doh_config, cached_elevation_registry, cached_governance_matrix, cached_logging_policy,
-    cached_ports_config, global_agent_catalog_cache, global_aligned_u64_pool, global_doh_cache,
-    global_elevation_registry_cache, global_governance_cache, global_io_buffer_pool,
-    global_logging_policy_cache, global_path_vec_pool, global_policy_pool, global_ports_cache,
-    global_regex_pool, global_u16_scratch_pool, invalidate_aux_config_caches, ports_file_sig,
+    cached_logging_policy, global_agent_catalog_cache, global_aligned_u64_pool,
+    global_io_buffer_pool, global_logging_policy_cache, global_path_vec_pool, global_policy_pool,
+    global_regex_pool, global_u16_scratch_pool, invalidate_aux_config_caches,
     read_json_pointer_value, remove_json_pointer_value, reset_config_local_overlay,
     update_config_local_overlay, update_policy_local_overlay, AlignedU64Pool, BoundedLruCache,
-    ByteBufferPool, CachedSnapshot, ConfigSnapshotCache, ConfigSnapshotPool, CorePoolsSummary,
-    ObjectPool, PathVecPool, PolicySnapshot, PoolStats, PooledByteBuf, PooledGuard, RegexPool,
-    U16ScratchPool,
+    ByteBufferPool, CachedSnapshot, CompiledRegex, ConfigSnapshotCache, ConfigSnapshotPool,
+    CorePoolsSummary, ObjectPool, PathVecPool, PolicySnapshot, PoolStats, PooledByteBuf,
+    PooledGuard, RegexPool, U16ScratchPool,
 };
 pub use probe_ir::{
     evaluate_rule_matcher_pure, evaluate_rule_matcher_pure_with_opts, MatchedLeaf, ProbeEvaluation,

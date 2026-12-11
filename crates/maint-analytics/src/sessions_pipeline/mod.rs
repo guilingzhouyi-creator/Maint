@@ -20,8 +20,9 @@ use report::{build_unified_reports_and_summary, ReportBuildInput};
 use maint_core::config::catalog::EXE_MAGPIE;
 use maint_core::config::{AgentStorageGovCfg, OutPaths, Policy};
 use maint_core::error::Result;
+use maint_core::FastHashMap;
 use maint_sessions::sessions_catalog::{
-    load_parse_cache_lru, open_sessions_catalog, save_parse_cache_diff_lru,
+    load_parse_cache_lru, open_sessions_catalog, save_parse_cache_diff_lru, DbCacheEntry,
 };
 use maint_sessions::sessions_core::WorkspaceNormCfg;
 use maint_sessions::usage_ledger::{
@@ -29,8 +30,6 @@ use maint_sessions::usage_ledger::{
     now_unix_secs, open_ledger, upsert_session_rollups, usage_ledger_db_path, IngestStats,
 };
 use serde::Serialize;
-use serde_json::Value;
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize)]
@@ -245,7 +244,7 @@ pub(crate) fn run_unified_pipeline_with_backfill(
     let parse_cache_cap = opts
         .policy
         .map_or(16_384, |p| p.session_governance.parse_cache_max_entries);
-    let mut db_cache: HashMap<String, Value> =
+    let mut db_cache: FastHashMap<String, DbCacheEntry> =
         load_parse_cache_lru(&cat_con, parse_cache_cap).unwrap_or_default();
     let db_cache_baseline = db_cache.clone();
 

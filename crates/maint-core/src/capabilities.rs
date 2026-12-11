@@ -501,21 +501,6 @@ pub fn build_upgrade_ssot_files(
         plan.updated_keys.push("logging_policy".to_owned());
     }
 
-    for legacy_file in [
-        crate::config::catalog::FILE_PORTS_JSON,
-        crate::config::catalog::FILE_DNS_DOH_CONFIG_JSON,
-        crate::config::catalog::FILE_NETWORK_STACKS_JSON,
-        crate::config::catalog::FILE_GOVERNANCE_MATRIX_JSON,
-        crate::config::catalog::FILE_ELEVATION_REGISTRY_JSON,
-        crate::config::catalog::FILE_AGENT_CATALOG_JSON,
-    ] {
-        if target_hp.config_dir().join(legacy_file).is_file() {
-            plan.warnings.push(format!(
-                "legacy config file `config\\{legacy_file}` detected; run `maint config migrate --approve` to consolidate cleanly"
-            ));
-        }
-    }
-
     if let Ok(raw_pol) = crate::sync::read_json_no_bom::<serde_json::Value>(&target_hp.policy()) {
         if raw_pol
             .get("dev_drive_root")

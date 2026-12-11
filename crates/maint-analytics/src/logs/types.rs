@@ -1,6 +1,5 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,9 +98,50 @@ pub(super) struct DayOriginGroup {
     pub(super) raw_hits: usize,
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct SpikeMemData {
+    pub(super) used_gb: f64,
+    pub(super) commit_pct: f64,
+    pub(super) standby_gb: f64,
+    pub(super) rt_ok: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct SpikeCpuData {
+    pub(super) load_pct: f64,
+    pub(super) queue: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct SpikeGpuData {
+    pub(super) temp_c: f64,
+    pub(super) vram_pct: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(super) struct SpikeDiskData {
+    pub(super) max_lat_ms: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub(super) struct SpikePayload {
+    pub(super) ts: String,
+    pub(super) triggers: Vec<String>,
+    pub(super) mem: Option<SpikeMemData>,
+    pub(super) cpu: Option<SpikeCpuData>,
+    pub(super) gpu: Option<SpikeGpuData>,
+    pub(super) disk: Option<SpikeDiskData>,
+}
+
 pub(super) struct SpikeRow {
     pub(super) utc: DateTime<Utc>,
-    pub(super) obj: Value,
+    pub(super) ts_iso: String,
+    pub(super) data: SpikePayload,
 }
 
 pub(super) struct ClusterAccum {

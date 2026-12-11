@@ -917,7 +917,7 @@ mod tests {
             );
         }
         if let Ok(mut sock) = TcpStream::connect(host_port) {
-            let body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"maint_reports","arguments":{"kind":"sessions","section":"kpis"}}}"#;
+            let body = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"maint_telemetry","arguments":{"kind":"sessions","section":"kpis"}}}"#;
             let req = format!(
                 "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                 body.len()

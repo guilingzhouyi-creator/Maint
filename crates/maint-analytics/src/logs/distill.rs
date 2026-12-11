@@ -6,7 +6,6 @@ use super::types::{
     DayOriginGroup, DistillFileCursor, DistillIndex, DistillStatsEntry, DistillSummary,
     IncidentMeta, IncidentsIndex, SigAgg, SpikeRow,
 };
-use crate::shared::val_str_arr;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use maint_core::config::expand_env_vars;
 use maint_core::error::Result;
@@ -15,10 +14,20 @@ use maint_core::redaction::{anomaly_domain, anomaly_signature, redact_text};
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_core::truncate_chars_ellipsis;
 use maint_win32::sync::with_named_mutex;
-use serde_json::Value;
+use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct DistillLogLine<'a> {
+    #[serde(borrow)]
+    component: Option<Cow<'a, str>>,
+    #[serde(borrow, rename = "opId")]
+    op_id: Option<Cow<'a, str>>,
+}
 
 /// Deduplicated ±N-day anomaly distill engine matching `Invoke-MaintLogDistill` (v4).
 pub fn invoke_maint_log_distill(
@@ -85,6 +94,7 @@ pub fn invoke_maint_log_distill(
         }
 
         let mut scan_files: Vec<(PathBuf, String)> = Vec::new();
+        let mut root_log_entries: Vec<(DateTime<Utc>, PathBuf, String)> = Vec::new();
         let has_central_jsonl = log_dir.join(&cfg.central_jsonl).is_file();
         if let Ok(rd) = std::fs::read_dir(&log_dir) {
             for ent in rd.flatten() {
@@ -93,10 +103,28 @@ pub fn invoke_maint_log_distill(
                     continue;
                 }
                 let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if matches!(ext, "log" | "jsonl" | "gz")
+                    && !name.starts_with("boot-opt-backup-")
+                    && !matches!(
+                        name,
+                        "maintenance.log"
+                            | "audit.log"
+                            | "boot-snapshots.jsonl"
+                            | "resource-spikes.jsonl"
+                    )
+                {
+                    if let Ok(mt) = ent.metadata().and_then(|m| m.modified()) {
+                        root_log_entries.push((
+                            DateTime::<Utc>::from(mt),
+                            p.clone(),
+                            name.to_owned(),
+                        ));
+                    }
+                }
                 if !matches!(ext, "log" | "jsonl") {
                     continue;
                 }
-                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 if name == "boot-snapshots.jsonl" || name == "resource-spikes.jsonl" {
                     continue;
                 }
@@ -200,17 +228,15 @@ pub fn invoke_maint_log_distill(
                 let mut op_id_val = String::new();
                 let trimmed = ln.trim_start();
                 let parsed_json = if trimmed.starts_with('{') {
-                    serde_json::from_str::<Value>(trimmed).ok()
+                    serde_json::from_str::<DistillLogLine<'_>>(trimmed).ok()
                 } else {
                     None
                 };
                 if let Some(ref jo) = parsed_json {
-                    if let Some(c) = jo.get("component").and_then(Value::as_str) {
-                        if !c.is_empty() {
-                            comp = c;
-                        }
+                    if let Some(c) = jo.component.as_deref().filter(|s| !s.is_empty()) {
+                        comp = c;
                     }
-                    if let Some(oid) = jo.get("opId").and_then(Value::as_str) {
+                    if let Some(oid) = jo.op_id.as_deref() {
                         op_id_val = oid.to_owned();
                     }
                 }
@@ -253,22 +279,22 @@ pub fn invoke_maint_log_distill(
         let spike_rows = if anoms_by_day.is_empty() {
             Vec::new()
         } else {
-            load_spike_rows(&log_dir)
+            let mut rows = load_spike_rows(&log_dir);
+            rows.sort_by_key(|sp| sp.utc);
+            rows
         };
 
         let max_files = cfg.distill.max_context_files.max(1);
         let tail_lines = cfg.distill.context_tail_lines.max(1);
         let noise_rx = noise_context_rx();
 
-        // Pre-scan log directory (plus logs/archive), latest reports, and external sources once.
-        let mut win_log_candidates: Vec<(DateTime<Utc>, PathBuf)> = Vec::new();
-        for scan_dir in [
-            &log_dir,
-            &log_dir.join(maint_core::config::catalog::DIR_ARCHIVE),
-        ] {
-            let Ok(rd) = std::fs::read_dir(scan_dir) else {
-                continue;
-            };
+        // Reuse already-scanned root `log_dir` entries plus `logs/archive`, reports, and external sources once.
+        let mut win_log_candidates: Vec<(DateTime<Utc>, PathBuf)> = root_log_entries
+            .into_iter()
+            .map(|(mt, p, _)| (mt, p))
+            .collect();
+        let arch_dir = log_dir.join(maint_core::config::catalog::DIR_ARCHIVE);
+        if let Ok(rd) = std::fs::read_dir(&arch_dir) {
             for ent in rd.flatten() {
                 let p = ent.path();
                 if !p.is_file() {
@@ -400,65 +426,74 @@ pub fn invoke_maint_log_distill(
             }
             sb.push_str("```\n");
 
+            let mut matched_idx = Vec::new();
+            if !spike_rows.is_empty() {
+                let win15 = Duration::minutes(15);
+                let mut mark = vec![false; spike_rows.len()];
+                for sg in &sorted_sigs {
+                    for center in [sg.first_utc, sg.last_utc] {
+                        let lo = center - win15;
+                        let hi = center + win15;
+                        let start = spike_rows.partition_point(|sp| sp.utc < lo);
+                        for (idx, sp) in spike_rows[start..].iter().enumerate() {
+                            if sp.utc > hi {
+                                break;
+                            }
+                            mark[start + idx] = true;
+                        }
+                    }
+                }
+                for (i, is_hit) in mark.into_iter().enumerate() {
+                    if is_hit {
+                        matched_idx.push(i);
+                    }
+                }
+            }
             let corr_spikes: Vec<&SpikeRow> = maint_core::select_top_k_unstable_by(
-                spike_rows.iter().filter(|sp| {
-                    sorted_sigs.iter().any(|sg| {
-                        (sp.utc - sg.last_utc).num_minutes().abs() <= 15
-                            || (sp.utc - sg.first_utc).num_minutes().abs() <= 15
-                    })
-                }),
+                matched_idx.into_iter().map(|i| &spike_rows[i]),
                 5,
                 |a, b| b.utc.cmp(&a.utc),
             );
             if !corr_spikes.is_empty() {
                 sb.push_str("\n## 关联硬件突刺现场 (±15 分钟)\n```text\n");
                 for cs in corr_spikes {
-                    let ts_s = cs.obj.get("ts").and_then(Value::as_str).unwrap_or("");
-                    let trig_s = val_str_arr(&cs.obj, "triggers").join(",");
+                    let ts_s = if cs.ts_iso.is_empty() {
+                        cs.data.ts.as_str()
+                    } else {
+                        cs.ts_iso.as_str()
+                    };
+                    let trig_s = cs.data.triggers.join(",");
                     let m_part = cs
-                        .obj
-                        .get("mem")
+                        .data
+                        .mem
+                        .as_ref()
                         .map(|m| {
                             format!(
                                 "MEM={}GB(Commit={}%,Standby={}GB,rtOk={})",
-                                m.get("usedGb").and_then(Value::as_f64).unwrap_or(0.0),
-                                m.get("commitPct").and_then(Value::as_f64).unwrap_or(0.0),
-                                m.get("standbyGb").and_then(Value::as_f64).unwrap_or(0.0),
-                                m.get("rtOk").and_then(Value::as_bool).unwrap_or(false)
+                                m.used_gb,
+                                m.commit_pct,
+                                m.standby_gb,
+                                m.rt_ok.unwrap_or(false)
                             )
                         })
                         .unwrap_or_default();
                     let c_part = cs
-                        .obj
-                        .get("cpu")
-                        .map(|c| {
-                            format!(
-                                "CPU={}% (Q={})",
-                                c.get("loadPct").and_then(Value::as_f64).unwrap_or(0.0),
-                                c.get("queue").and_then(Value::as_i64).unwrap_or(0)
-                            )
-                        })
+                        .data
+                        .cpu
+                        .as_ref()
+                        .map(|c| format!("CPU={}% (Q={})", c.load_pct, c.queue))
                         .unwrap_or_default();
                     let g_part = cs
-                        .obj
-                        .get("gpu")
-                        .map(|g| {
-                            format!(
-                                "GPU={}C/{}%",
-                                g.get("tempC").and_then(Value::as_f64).unwrap_or(0.0),
-                                g.get("vramPct").and_then(Value::as_f64).unwrap_or(0.0)
-                            )
-                        })
+                        .data
+                        .gpu
+                        .as_ref()
+                        .map(|g| format!("GPU={}C/{}%", g.temp_c, g.vram_pct))
                         .unwrap_or_default();
                     let d_part = cs
-                        .obj
-                        .get("disk")
-                        .map(|d| {
-                            format!(
-                                "DiskLat={}ms",
-                                d.get("maxLatMs").and_then(Value::as_f64).unwrap_or(0.0)
-                            )
-                        })
+                        .data
+                        .disk
+                        .as_ref()
+                        .map(|d| format!("DiskLat={}ms", d.max_lat_ms))
                         .unwrap_or_default();
                     sb.push_str(&format!(
                         "[{ts_s} | {trig_s}] {m_part} {c_part} {g_part} {d_part}\n"
@@ -498,7 +533,7 @@ pub fn invoke_maint_log_distill(
                     .into_iter()
                     .filter(|l| {
                         !l.is_empty()
-                            && !noise_rx.is_match(l)
+                            && !noise_rx.is_match(l.as_bytes())
                             && ext_noise_rx.as_ref().is_none_or(|rx| !rx.is_match(l))
                     })
                     .collect();

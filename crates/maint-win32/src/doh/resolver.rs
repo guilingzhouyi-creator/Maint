@@ -1,7 +1,6 @@
 use super::common::{
     append_dns_log, delete_doh_well_known_server, ensure_doh_template, find_primary_adapter,
-    remove_wsl_portproxy_with, resolve_wsl_portproxy_listen_port, test_dns_resolve_udp_or_os,
-    DnsAppliedState, DnsBaseline, DohPaths,
+    remove_wsl_portproxy_with, test_dns_resolve_udp_or_os, DnsAppliedState, DnsBaseline, DohPaths,
 };
 use crate::constants::{REG_TCPIP6_INTERFACES_PREFIX, REG_TCPIP_INTERFACES_PREFIX};
 use crate::network_win::{
@@ -229,21 +228,9 @@ pub fn set_doh_resolver_with(
         let _ = write_atomic_utf8(&applied_file, &format!("{js}\n"));
     }
 
-    let prev_rot = if config_file
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|n| {
-            n.eq_ignore_ascii_case(maint_core::config::catalog::FILE_NETWORK_JSON)
-                || n.eq_ignore_ascii_case(maint_core::config::catalog::FILE_NETWORK_LOCAL_JSON)
-        }) {
-        maint_core::config::NetworkConfig::load(config_file)
-            .ok()
-            .map(|nc| nc.doh.rotation)
-    } else {
-        maint_core::cached_doh_config(config_file)
-            .ok()
-            .map(|s| s.rotation.clone())
-    };
+    let prev_rot = maint_core::config::NetworkConfig::load(config_file)
+        .ok()
+        .map(|nc| nc.doh.rotation);
     let new_cfg = DnsDohConfig {
         schema: 1,
         server: opts.server.clone(),
@@ -254,24 +241,9 @@ pub fn set_doh_resolver_with(
         ipv6_template: opts.ipv6_template.clone(),
         rotation: prev_rot.unwrap_or_default(),
     };
-    let is_unified_network = config_file
-        .file_name()
-        .and_then(|s| s.to_str())
-        .is_some_and(|n| {
-            n.eq_ignore_ascii_case(maint_core::config::catalog::FILE_NETWORK_JSON)
-                || n.eq_ignore_ascii_case(maint_core::config::catalog::FILE_NETWORK_LOCAL_JSON)
-        });
-    if is_unified_network {
-        let base_net_p = config_file.with_file_name(maint_core::config::catalog::FILE_NETWORK_JSON);
-        if let Ok(doh_val) = serde_json::to_value(&new_cfg) {
-            let _ =
-                maint_core::update_config_local_overlay(&base_net_p, &[("/doh", doh_val)], false);
-        }
-    } else if let Ok(js) = maint_core::to_pretty_json(&new_cfg) {
-        if let Some(parent) = config_file.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let _ = write_atomic_utf8(config_file, &format!("{js}\n"));
+    let base_net_p = config_file.with_file_name(maint_core::config::catalog::FILE_NETWORK_JSON);
+    if let Ok(doh_val) = serde_json::to_value(&new_cfg) {
+        let _ = maint_core::update_config_local_overlay(&base_net_p, &[("/doh", doh_val)], false);
     }
     let _ = fs::remove_file(&flag_file);
 
@@ -331,7 +303,7 @@ pub fn restore_dns_baseline_with(
     opts: DohRestoreOpts,
     net_cfg: &NetworkProfileCfg,
 ) -> Result<i32> {
-    let setup_dir = paths.setup_dir;
+    let _setup_dir = paths.setup_dir;
     let archive_dir = paths.archive_dir;
     let baseline_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_BASELINE_JSON);
     let applied_file = archive_dir.join(maint_core::config::catalog::FILE_DNS_APPLIED_JSON);
@@ -407,14 +379,14 @@ pub fn restore_dns_baseline_with(
             }
         }
     }
-    if let Ok(cfg) = maint_core::cached_doh_config(config_file) {
-        for s in &cfg.rotation.sets {
+    if let Ok(nc) = maint_core::config::NetworkConfig::load(config_file) {
+        for s in &nc.doh.rotation.sets {
             if !s.server.is_empty() {
                 servers.insert(s.server.clone());
             }
         }
-        if !cfg.ipv6.is_empty() {
-            servers.insert(cfg.ipv6.clone());
+        if !nc.doh.ipv6.is_empty() {
+            servers.insert(nc.doh.ipv6);
         }
     }
     if servers.is_empty() {
@@ -438,13 +410,11 @@ pub fn restore_dns_baseline_with(
             true,
             false,
         );
-        if let Some(wsl_port) = resolve_wsl_portproxy_listen_port(paths.ports_path).or_else(|| {
-            resolve_wsl_portproxy_listen_port(setup_dir).or_else(|| {
-                archive_dir
-                    .parent()
-                    .and_then(resolve_wsl_portproxy_listen_port)
-            })
-        }) {
+        if let Some(wsl_port) = maint_core::config::NetworkConfig::load(paths.ports_path)
+            .ok()
+            .and_then(|nc| nc.ports.bridges.wsl_port_proxy.map(|w| w.port))
+            .filter(|&p| p > 0)
+        {
             let _ = remove_wsl_portproxy_with(wsl_port, &net_cfg.supervisor_policy);
         }
         let stamp = format!(

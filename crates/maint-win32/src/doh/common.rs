@@ -15,7 +15,7 @@ use maint_core::logging::{append_rotating_component_lines_locked, rotate_log_fil
 use maint_core::sync::write_atomic_utf8;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
 
@@ -360,30 +360,6 @@ impl<'a> DohPaths<'a> {
             config_file,
         }
     }
-}
-
-/// Accept either a `ports.json` file path or a directory containing `ports.json`.
-#[must_use]
-pub fn resolve_ports_file_path(ports_path_or_dir: &Path) -> PathBuf {
-    if ports_path_or_dir
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-        || ports_path_or_dir.is_file()
-    {
-        ports_path_or_dir.to_path_buf()
-    } else {
-        ports_path_or_dir.join(maint_core::config::catalog::FILE_PORTS_JSON)
-    }
-}
-
-/// Resolve configured WSL PortProxy listen port from `ports.json` (accepting file or dir), if present.
-#[must_use]
-pub fn resolve_wsl_portproxy_listen_port(ports_path_or_dir: &Path) -> Option<u16> {
-    let ports_path = resolve_ports_file_path(ports_path_or_dir);
-    maint_core::cached_ports_config(&ports_path)
-        .ok()
-        .and_then(|pc| pc.bridges.wsl_port_proxy.as_ref().map(|w| w.port))
-        .filter(|&p| p > 0)
 }
 
 /// Remove Maint-managed High-IL WSL2 `0.0.0.0:<wsl_port>` `PortProxy` listener and firewall rule.

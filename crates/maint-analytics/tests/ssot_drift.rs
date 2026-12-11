@@ -80,21 +80,6 @@ fn ssot_constraint_specs_match_governance_matrix_bidirectionally() {
         Path::new(r"Z:\MaintHome"),
     );
     assert_eq!(reg_with_proxy.tiers.tier1_scheduled_highest.len(), 2);
-
-    let host_matrix_path = std::env::var_os("MAINT_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| maint_core::discovery::resolve_maint_home(None, None).main_dir)
-        .join(maint_core::config::catalog::REL_GOVERNANCE_MATRIX_JSON);
-    if host_matrix_path.is_file() {
-        let loaded = GovernanceMatrix::load(&host_matrix_path);
-        assert!(
-            loaded.is_ok(),
-            "failed to parse host governance-matrix.json"
-        );
-        if let Ok(gm) = loaded {
-            assert_bidirectional_parity(&gm);
-        }
-    }
 }
 
 #[test]

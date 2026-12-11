@@ -6,6 +6,7 @@ use super::protobuf_db::{
 use super::transcript_distill::{
     distill_antigravity_db_fallback, distill_antigravity_transcript, TranscriptDistillInput,
 };
+use crate::sessions_catalog::{BrainWalkCacheEntry, DbCacheEntry, DistillCacheEntry};
 use crate::sessions_core::{
     infer_workspace_from_texts_with, redact_secret_text, SubagentDescriptorMeta, WorkspaceNormCfg,
     DISTILL_SCHEMA_VERSION,
@@ -15,9 +16,7 @@ use chrono::{DateTime, Utc};
 use maint_core::config::AgentStorageGovCfg;
 use maint_core::math::round_n;
 use maint_core::FastHashMap;
-use maint_core::{val_f64, val_str};
 use rayon::prelude::*;
-use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -32,7 +31,7 @@ pub struct AntigravityCollectCtx<'a> {
     pub gob_stems: &'a HashSet<String>,
     pub mp_distill_ids: &'a HashSet<String>,
     pub distilled_root: &'a Path,
-    pub db_cache: &'a mut HashMap<String, Value>,
+    pub db_cache: &'a mut FastHashMap<String, DbCacheEntry>,
     pub active_conv: &'a str,
     pub ledger_sess_map: &'a FastHashMap<String, LedgerSessionTokens>,
     pub workspace_norm: &'a WorkspaceNormCfg,
@@ -214,8 +213,8 @@ pub fn collect_antigravity_family(
         db_mt: f64,
         wal_l: u64,
         db_m: AgyDbMetrics,
-        new_bw_cache: Option<(String, Value)>,
-        new_db_cache: Option<(String, Value)>,
+        new_bw_cache: Option<(String, DbCacheEntry)>,
+        new_db_cache: Option<(String, DbCacheEntry)>,
     }
 
     let cache_snapshot = &*ctx.db_cache;
@@ -252,28 +251,24 @@ pub fn collect_antigravity_family(
         let bw_ck = format!("bw:{agent_name_s}:{uid}");
         let mut new_bw_cache = None;
         let b_stat = if let Some(ref bp) = b_path {
-            let hit = cache_snapshot.get(&bw_ck).and_then(|cb| {
-                if !b_sig.is_empty()
-                    && val_str(cb, "sig").as_deref() == Some(b_sig.as_str())
-                    && (now_ts - val_f64(cb, "ts").unwrap_or(0.0)) < 21_600.0
-                {
-                    cb.get("st")
-                        .and_then(|s| serde_json::from_value::<BrainWalkResult>(s.clone()).ok())
-                } else {
-                    None
-                }
-            });
+            let hit = cache_snapshot
+                .get(&bw_ck)
+                .and_then(DbCacheEntry::as_brain_walk)
+                .filter(|cb| !b_sig.is_empty() && cb.sig == b_sig && (now_ts - cb.ts) < 21_600.0)
+                .map(|cb| cb.st.clone());
             match hit {
                 Some(h) => h,
                 None => {
                     let bw = agy_brain_walk(bp, is_main_agy);
                     if !b_sig.is_empty() {
-                        if let Ok(v) = serde_json::to_value(&bw) {
-                            new_bw_cache = Some((
-                                bw_ck,
-                                serde_json::json!({ "sig": b_sig, "ts": round_n(now_ts, 1), "st": v }),
-                            ));
-                        }
+                        new_bw_cache = Some((
+                            bw_ck,
+                            DbCacheEntry::BrainWalk(BrainWalkCacheEntry {
+                                sig: b_sig,
+                                ts: round_n(now_ts, 1),
+                                st: bw.clone(),
+                            }),
+                        ));
                     }
                     bw
                 }
@@ -297,15 +292,14 @@ pub fn collect_antigravity_family(
             let ck = format!("{agent_name_s}:{stem_low}");
             let cached = cache_snapshot
                 .get(&ck)
-                .and_then(|v| serde_json::from_value::<AgyDbMetrics>(v.clone()).ok())
-                .filter(|m| m.mtime_ns == *mns && m.size == db_l);
+                .and_then(DbCacheEntry::as_agy_db)
+                .filter(|m| m.mtime_ns == *mns && m.size == db_l)
+                .cloned();
             match cached {
                 Some(m) => m,
                 None => {
                     let m = inspect_agy_db(dp, *mns, db_l);
-                    if let Ok(v) = serde_json::to_value(&m) {
-                        new_db_cache = Some((ck, v));
-                    }
+                    new_db_cache = Some((ck, DbCacheEntry::AgyDb(m.clone())));
                     m
                 }
             }
@@ -343,11 +337,6 @@ pub fn collect_antigravity_family(
                 .or_insert_with(|| (sc.uid.clone(), desc.meta.clone()));
         }
     }
-    let mut sub_meta_out = Vec::new();
-    for (k, (_, m)) in &subagent_desc_map {
-        sub_meta_out.push((k.clone(), m.clone()));
-    }
-    let _ = sub_meta_out.len();
 
     if let Some(bd) = ctx.bin_dir {
         if let Ok(rd) = std::fs::read_dir(bd) {
@@ -429,29 +418,28 @@ pub fn collect_antigravity_family(
             .join(format!("{}.json.gz", sc.uid));
         let mut has_distill = distill_gz.is_file();
         let sig_key = format!("dist2:{}:{}", ctx.agent_name, sc.uid);
-        let cached_d = ctx.db_cache.get(&sig_key).cloned();
+        let cached_d = ctx
+            .db_cache
+            .get(&sig_key)
+            .and_then(DbCacheEntry::as_distill)
+            .cloned();
         let eff_ts_round = round_n(eff_ts, 1);
 
         let need_extract = ctx.mode == "distill"
             && !is_hot
             && (!has_distill
                 || cached_d.as_ref().is_none_or(|cd| {
-                    cd.get("ver").and_then(Value::as_u64) != Some(u64::from(DISTILL_SCHEMA_VERSION))
-                        || val_f64(cd, "effTs") != Some(eff_ts_round)
+                    cd.ver != DISTILL_SCHEMA_VERSION || cd.eff_ts != eff_ts_round
                 }));
 
-        let mut signal_score = cached_d
-            .as_ref()
-            .and_then(|c| c.get("signalScore").and_then(Value::as_u64))
-            .unwrap_or(0) as u32;
+        let mut signal_score = cached_d.as_ref().map_or(0, |c| c.signal_score);
         let mut kind_hint = cached_d
             .as_ref()
-            .and_then(|c| val_str(c, "kindHint"))
-            .unwrap_or_else(|| "note".to_owned());
+            .filter(|c| !c.kind_hint.is_empty())
+            .map_or_else(|| "note".to_owned(), |c| c.kind_hint.clone());
         let mut ws_canonical = cached_d
             .as_ref()
-            .and_then(|c| val_str(c, "workspace"))
-            .unwrap_or_default();
+            .map_or_else(String::new, |c| c.workspace.clone());
 
         let led_tok = ctx.ledger_sess_map.get(&sc.uid);
         let eff_in_tok = if sc.db_m.in_tokens > 0 {
@@ -534,12 +522,17 @@ pub fn collect_antigravity_family(
                 new_digests.push(d_out.digest);
                 ctx.db_cache.insert(
                     sig_key,
-                    serde_json::json!({
-                        "ver": DISTILL_SCHEMA_VERSION,
-                        "effTs": eff_ts_round,
-                        "signalScore": signal_score,
-                        "kindHint": kind_hint,
-                        "workspace": ws_canonical,
+                    DbCacheEntry::Distill(DistillCacheEntry {
+                        ver: DISTILL_SCHEMA_VERSION,
+                        eff_ts: eff_ts_round,
+                        signal_score,
+                        kind_hint: kind_hint.clone(),
+                        workspace: ws_canonical.clone(),
+                        is_sub: None,
+                        parent_id: None,
+                        subagent_meta: None,
+                        steps: None,
+                        title: None,
                     }),
                 );
                 newly_distilled += 1;

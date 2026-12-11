@@ -1,7 +1,7 @@
 use maint_core::config::Policy;
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::now_iso_utc;
-use maint_win32::doh::{remove_wsl_portproxy_with, resolve_wsl_portproxy_listen_port};
+use maint_win32::doh::remove_wsl_portproxy_with;
 use maint_win32::network_win::append_svc_log;
 use maint_win32::os_env::write_maint_event;
 use maint_win32::sys_info::query_power_transition;
@@ -136,11 +136,18 @@ pub(crate) fn maybe_handle_standby_rescue(
 }
 
 pub(crate) fn cleanup_wsl_portproxy_for_setup(
-    setup_dir: &Path,
+    network: &maint_core::config::NetworkConfig,
     sup: &maint_core::config::SupervisorPolicyCfg,
     svc_log: &Path,
 ) {
-    let Some(wsl_port) = resolve_wsl_portproxy_listen_port(setup_dir) else {
+    let Some(wsl_port) = network
+        .ports
+        .bridges
+        .wsl_port_proxy
+        .as_ref()
+        .map(|w| w.port)
+        .filter(|&p| p > 0)
+    else {
         return;
     };
     let (ok, changed) = remove_wsl_portproxy_with(wsl_port, sup);

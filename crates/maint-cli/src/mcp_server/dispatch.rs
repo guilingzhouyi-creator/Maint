@@ -112,15 +112,10 @@ struct DryApproveArgs {
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
-struct ActionPrecheckArgs {
-    action: Option<String>,
-}
-
-#[derive(Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
 struct InspectArgs {
     target: Option<String>,
     action: Option<String>,
+    inspect_action: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -223,18 +218,14 @@ fn exec_net_verify(
     main_dir: &Path,
     _out_dir: &Path,
 ) -> std::result::Result<Value, DispatchErr> {
-    let net_opt = maint_core::config_plane::global_config_plane_pool()
+    let net_cfg = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)
-        .ok()
-        .map(|s| s.network);
-    let rep = if let Some(sd) = a.setup_dir.map(PathBuf::from) {
-        verify_ports_contract(&sd.join(maint_core::config::catalog::FILE_PORTS_JSON))?
-    } else {
-        let net_cfg = net_opt.as_deref().cloned().unwrap_or_default();
-        let sdir = net_cfg.resolved_proxy_setup_dir_in(main_dir);
-        let tcp_rows = maint_win32::network_win::query_tcp_listener_rows();
-        maint_win32::verify_ports_contract_for_cfg_with_tcp(&sdir, &net_cfg.ports, &tcp_rows)?
-    };
+        .map(|s| (*s.network).clone())
+        .unwrap_or_default();
+    let sdir = resolve_setup_dir(a.setup_dir.map(PathBuf::from), Some(&net_cfg), main_dir);
+    let tcp_rows = maint_win32::network_win::query_tcp_listener_rows();
+    let rep =
+        maint_win32::verify_ports_contract_for_cfg_with_tcp(&sdir, &net_cfg.ports, &tcp_rows)?;
     serialize_tool_result(rep)
 }
 
@@ -247,7 +238,6 @@ pub(super) fn exec_tz_probe(
         .snapshot_for(main_dir)
         .map(|s| (*s.network).clone())
         .unwrap_or_default();
-    let has_override = a.setup_dir.is_some();
     let sdir = resolve_setup_dir(a.setup_dir.map(PathBuf::from), Some(&net_cfg), main_dir);
     let baseline_p = out_dir.join(maint_core::config::catalog::REL_ENV_TZ_BASELINE);
     let baseline = maint_win32::read_env_tz_baseline(&baseline_p);
@@ -256,15 +246,9 @@ pub(super) fn exec_tz_probe(
         .filter(|b| b.override_active)
         .and_then(|b| b.managed_exit_iana.as_deref());
     let wsl_file = sdir.join("archive").join("current-tz.iana");
-    let ports_cfg_opt = if has_override {
-        maint_core::cached_ports_config(&sdir.join(maint_core::config::catalog::FILE_PORTS_JSON))
-            .ok()
-            .map(|a| (*a).clone())
-    } else {
-        net_cfg
-            .is_ports_configured()
-            .then_some(net_cfg.ports.clone())
-    };
+    let ports_cfg_opt = net_cfg
+        .is_ports_configured()
+        .then_some(net_cfg.ports.clone());
     let runtime =
         maint_win32::discover_active_proxy_runtime(&net_cfg.profile, ports_cfg_opt.as_ref());
     let probe = maint_win32::probe_toolchain_timezone_with_runtimes(
@@ -296,13 +280,13 @@ fn exec_tasks_status(
     )?)
 }
 
-fn handle_maint_tasks(
+fn handle_tasks_control_action(
+    action: &str,
     args: &Value,
     main_dir: &Path,
     default_dry_run: bool,
 ) -> std::result::Result<Value, DispatchErr> {
     let a: TasksManageArgs = parse_typed_args(args)?;
-    let action = a.action.as_deref().unwrap_or("status");
     let pol = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)
         .map(|s| s.policy)
@@ -380,7 +364,7 @@ fn handle_maint_tasks(
         )?),
         other => Err(DispatchErr::Protocol(
             -32602,
-            format!("unknown maint_tasks action `{other}`"),
+            format!("unknown tasks control-plane action `{other}`"),
         )),
     }
 }
@@ -400,14 +384,9 @@ fn exec_verify_prod(
 
 fn is_tool_exposed(name: &str, ctx: &McpExposureContext) -> bool {
     match name {
-        "maint_audit" | "maint_reports" | "maint_plan" => true,
-        "maint_maintain" | "maint_zones" | "maint_apply_plan" | "maint_rollback_plan" => {
-            ctx.expose_mutations
-        }
-        "maint_net_config" | "maint_daemon_reload" | "maint_tasks" => {
-            ctx.profile != McpExposureProfile::Core && ctx.expose_mutations
-        }
-        "maint_inspect" | "maint_config" => ctx.profile != McpExposureProfile::Core,
+        "maint_observe" | "maint_telemetry" | "maint_remediate" => true,
+        "maint_storage_policy" => ctx.expose_mutations,
+        "maint_control_plane" => ctx.profile != McpExposureProfile::Core,
         "maint_extensions" => {
             if ctx.profile == McpExposureProfile::Core || ctx.extensions_exposure == "off" {
                 return false;
@@ -418,6 +397,30 @@ fn is_tool_exposed(name: &str, ctx: &McpExposureContext) -> bool {
             ctx.expose_mutations || ctx.should_expose_extensions()
         }
         _ => false,
+    }
+}
+
+fn resolve_tool_action<'a>(name: &str, args: &'a Value) -> &'a str {
+    match name {
+        "maint_observe" => args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| {
+                if args.get("target").and_then(Value::as_str).is_some() {
+                    "inspect"
+                } else {
+                    "audit"
+                }
+            }),
+        "maint_remediate" => args.get("action").and_then(Value::as_str).unwrap_or("plan"),
+        "maint_storage_policy" | "maint_extensions" => {
+            args.get("action").and_then(Value::as_str).unwrap_or("list")
+        }
+        "maint_control_plane" => args
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("config.inventory"),
+        _ => "",
     }
 }
 
@@ -434,169 +437,322 @@ pub(super) fn dispatch_tool_call(
             format!("tool `{name}` is not exposed in active MCP profile/policy"),
         ));
     }
-    let default_action = match name {
-        "maint_config" => Some("inventory"),
-        "maint_zones" | "maint_extensions" => Some("list"),
-        "maint_net_config" => Some("get"),
-        "maint_tasks" => Some("status"),
-        _ => None,
-    };
-    if let Some(def_act) = default_action {
-        let act = args
-            .get("action")
-            .and_then(Value::as_str)
-            .unwrap_or(def_act);
+    let act = resolve_tool_action(name, args);
+    if !act.is_empty() {
         if let Err(msg) = maint_core::validate_clustered_action_args(name, act, args) {
             return Err(DispatchErr::Protocol(-32602, msg));
         }
     }
-    dispatch_tool_call_inner(name, args, main_dir, out_dir, ctx)
+    dispatch_tool_call_inner(name, act, args, main_dir, out_dir, ctx)
 }
 
 fn dispatch_tool_call_inner(
     name: &str,
+    action: &str,
     args: &Value,
     main_dir: &Path,
     out_dir: &Path,
     ctx: &McpExposureContext,
 ) -> std::result::Result<Value, DispatchErr> {
     match name {
-        "maint_audit" => {
-            let a: AuditArgs = parse_typed_args(args)?;
-            let scope_raw = a.scope.as_deref().unwrap_or("Quick");
-            let scope = match scope_raw {
-                "Quick" => AuditScope::Quick,
-                "Full" => AuditScope::Full,
-                "Security" => AuditScope::Security,
-                "Network" => AuditScope::Network,
-                "Context" => AuditScope::Context,
-                other => {
+        "maint_observe" => match action {
+            "audit" => {
+                let a: AuditArgs = parse_typed_args(args)?;
+                let scope_raw = a.scope.as_deref().unwrap_or("Quick");
+                let scope = match scope_raw {
+                    "Quick" => AuditScope::Quick,
+                    "Full" => AuditScope::Full,
+                    "Security" => AuditScope::Security,
+                    "Network" => AuditScope::Network,
+                    "Context" => AuditScope::Context,
+                    other => {
+                        return Err(DispatchErr::Protocol(
+                            -32602,
+                            format!("unknown maint_observe(audit) scope `{other}`"),
+                        ));
+                    }
+                };
+                let res = run_audit(&AuditOpts {
+                    main_dir,
+                    out_dir_override: Some(out_dir),
+                    scope,
+                    no_wsl: a.no_wsl.unwrap_or(true),
+                    quiet: true,
+                    agent_summary: true,
+                    include_context: a.include_context.unwrap_or(false),
+                    all_zones: a.all_zones.unwrap_or(false),
+                })?;
+                serde_json::from_str::<Value>(&res.agent_summary_json)
+                    .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
+            }
+            "inspect" => {
+                if ctx.profile == McpExposureProfile::Core {
                     return Err(DispatchErr::Protocol(
-                        -32602,
-                        format!("unknown maint_audit scope `{other}`"),
+                        -32601,
+                        "maint_observe action `inspect` requires standard or full MCP profile"
+                            .to_owned(),
                     ));
                 }
-            };
-            let res = run_audit(&AuditOpts {
-                main_dir,
-                out_dir_override: Some(out_dir),
-                scope,
-                no_wsl: a.no_wsl.unwrap_or(true),
-                quiet: true,
-                agent_summary: true,
-                include_context: a.include_context.unwrap_or(false),
-                all_zones: a.all_zones.unwrap_or(false),
-            })?;
-            serde_json::from_str::<Value>(&res.agent_summary_json)
-                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
-        }
-        "maint_plan" => {
-            let a: PlanArgs = parse_typed_args(args)?;
-            let tgt_raw = a.target.as_deref().unwrap_or("clean");
-            let tgt = match tgt_raw {
-                "clean" => PlanTarget::Clean,
-                "autogc" => PlanTarget::Autogc,
-                "dedup" => PlanTarget::Dedup,
-                "sessions" => PlanTarget::Sessions,
-                "all" => PlanTarget::All,
-                other => {
+                let a: InspectArgs = parse_typed_args(args)?;
+                let target = a
+                    .target
+                    .as_deref()
+                    .ok_or_else(|| DispatchErr::Protocol(-32602, "missing target".to_owned()))?;
+                if !dynamic_inspect_targets(ctx).contains(&target) {
                     return Err(DispatchErr::Protocol(
                         -32602,
-                        format!("unknown maint_plan target `{other}`"),
+                        format!("inspect target `{target}` is unavailable in current host context"),
                     ));
                 }
-            };
-            let cats = a.categories.unwrap_or_default();
-            let reclaim_cats = a.reclaim_categories.unwrap_or_default();
-            let dedup_root_buf = a
-                .dedup_root
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| PathBuf::from(expand_env_vars(s)));
-            let summary_only = a.summary_only.unwrap_or(ctx.summary_only_plans);
-            let max_steps = a.max_steps.unwrap_or(25) as usize;
-            let plan = build_plan_from_scan_opts(&PlanBuildOpts {
-                main_dir,
-                out_dir,
-                target: tgt,
-                categories: &cats,
-                max_temp_days: 7,
-                include_cold_seal: a.include_cold_seal,
-                reclaim_categories: &reclaim_cats,
-                dedup_root: dedup_root_buf.as_deref(),
-                dedup_min_kb: a.dedup_min_kb,
-                dedup_mode: a.dedup_mode.as_deref(),
-            })?;
-            let saved = OutPaths::new(out_dir)
-                .plans_dir()
-                .join(format!("{}.json", plan.plan_id));
-            let text = maint_core::to_pretty_json(&plan)
-                .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))?;
-            write_atomic_utf8(&saved, &format!("{text}\n"))?;
-            let est_mb: f64 = plan.steps.iter().map(|s| s.estimated_mb).sum();
-            if summary_only {
-                Ok(json!({
-                    "ok": true,
-                    "planPath": saved.display().to_string(),
-                    "planId": plan.plan_id,
-                    "expiresAtUtc": plan.expires_at_utc,
-                    "stepCount": plan.steps.len(),
-                    "estimatedMb": (est_mb * 100.0).round() / 100.0,
-                    "previewSteps": plan.steps.iter().take(max_steps).collect::<Vec<_>>(),
-                }))
-            } else {
-                Ok(json!({ "ok": true, "planPath": saved.display().to_string(), "plan": plan }))
+                if target == "probe_candidate" {
+                    let pol = maint_core::config_plane::global_config_plane_pool()
+                        .snapshot_for(main_dir)?
+                        .policy;
+                    return super::handlers_config::execute_probe_candidate_args(args, &pol);
+                }
+                if target == "autogc_paths" {
+                    let pol = maint_core::config_plane::global_config_plane_pool()
+                        .snapshot_for(main_dir)?
+                        .policy;
+                    return super::handlers_config::execute_autogc_paths_args(args, &pol);
+                }
+                if target == "extensions" {
+                    let act_raw = a
+                        .inspect_action
+                        .as_deref()
+                        .or_else(|| {
+                            a.action
+                                .as_deref()
+                                .filter(|x| *x != "inspect" && *x != "audit")
+                        })
+                        .unwrap_or("list");
+                    let act = match act_raw {
+                        "discover_optional" | "list" | "show" => act_raw,
+                        other => {
+                            return Err(DispatchErr::Protocol(
+                                -32602,
+                                format!("unknown maint_observe(inspect, target=extensions) inspectAction `{other}`"),
+                            ));
+                        }
+                    };
+                    return handle_maint_extensions(
+                        &json!({ "action": act }),
+                        main_dir,
+                        out_dir,
+                        true,
+                    );
+                }
+                dispatch_inspect_target(target, args, main_dir, out_dir)
             }
-        }
-        "maint_apply_plan" => {
-            let a: PlanPathActionArgs = parse_typed_args(args)?;
-            let plan_path = a
-                .plan_path
-                .as_deref()
-                .ok_or_else(|| DispatchErr::Protocol(-32602, "missing planPath".to_owned()))?;
-            let approve = a.approve.unwrap_or(false);
-            let dry_run = a.dry_run.unwrap_or(!approve || ctx.default_dry_run);
-            Ok(apply_plan_file(
-                Path::new(plan_path),
-                out_dir,
-                dry_run,
-                approve,
-            )?)
-        }
-        "maint_rollback_plan" => {
-            let a: PlanPathActionArgs = parse_typed_args(args)?;
-            let plan_path = a
-                .plan_path
-                .as_deref()
-                .ok_or_else(|| DispatchErr::Protocol(-32602, "missing planPath".to_owned()))?;
-            let dry_run = a.dry_run.unwrap_or(false);
-            Ok(rollback_plan_file(Path::new(plan_path), out_dir, dry_run)?)
-        }
-        "maint_daemon_reload" => {
-            let a: DryApproveArgs = parse_typed_args(args)?;
-            let dry_run = a.dry_run.unwrap_or(ctx.default_dry_run);
-            let approve = a.approve.unwrap_or(false);
-            if dry_run || !approve {
-                return Ok(json!({
-                    "ok": true,
-                    "dryRun": true,
-                    "status": "REQUIRES_APPROVE_AND_NO_DRYRUN",
-                    "daemons": build_daemon_status_payload(main_dir, out_dir),
-                }));
+            other => Err(DispatchErr::Protocol(
+                -32602,
+                format!("unknown maint_observe action `{other}`"),
+            )),
+        },
+        "maint_telemetry" => handle_maint_reports(args, main_dir, out_dir, ctx),
+        "maint_remediate" => match action {
+            "plan" => {
+                let a: PlanArgs = parse_typed_args(args)?;
+                let tgt_raw = a.target.as_deref().unwrap_or("clean");
+                let tgt = match tgt_raw {
+                    "clean" => PlanTarget::Clean,
+                    "autogc" => PlanTarget::Autogc,
+                    "dedup" => PlanTarget::Dedup,
+                    "sessions" => PlanTarget::Sessions,
+                    "all" => PlanTarget::All,
+                    other => {
+                        return Err(DispatchErr::Protocol(
+                            -32602,
+                            format!("unknown maint_remediate(plan) target `{other}`"),
+                        ));
+                    }
+                };
+                let cats = a.categories.unwrap_or_default();
+                let reclaim_cats = a.reclaim_categories.unwrap_or_default();
+                let dedup_root_buf = a
+                    .dedup_root
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| PathBuf::from(expand_env_vars(s)));
+                let summary_only = a.summary_only.unwrap_or(ctx.summary_only_plans);
+                let max_steps = a.max_steps.unwrap_or(25) as usize;
+                let plan = build_plan_from_scan_opts(&PlanBuildOpts {
+                    main_dir,
+                    out_dir,
+                    target: tgt,
+                    categories: &cats,
+                    max_temp_days: 7,
+                    include_cold_seal: a.include_cold_seal,
+                    reclaim_categories: &reclaim_cats,
+                    dedup_root: dedup_root_buf.as_deref(),
+                    dedup_min_kb: a.dedup_min_kb,
+                    dedup_mode: a.dedup_mode.as_deref(),
+                })?;
+                let saved = OutPaths::new(out_dir)
+                    .plans_dir()
+                    .join(format!("{}.json", plan.plan_id));
+                let text = maint_core::to_pretty_json(&plan)
+                    .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))?;
+                write_atomic_utf8(&saved, &format!("{text}\n"))?;
+                let est_mb: f64 = plan.steps.iter().map(|s| s.estimated_mb).sum();
+                if summary_only {
+                    Ok(json!({
+                        "ok": true,
+                        "planPath": saved.display().to_string(),
+                        "planId": plan.plan_id,
+                        "expiresAtUtc": plan.expires_at_utc,
+                        "stepCount": plan.steps.len(),
+                        "estimatedMb": (est_mb * 100.0).round() / 100.0,
+                        "previewSteps": plan.steps.iter().take(max_steps).collect::<Vec<_>>(),
+                    }))
+                } else {
+                    Ok(json!({ "ok": true, "planPath": saved.display().to_string(), "plan": plan }))
+                }
             }
-            let val = trigger_daemon_reload_and_verify(main_dir, out_dir)?;
-            Ok(val)
+            "apply_plan" => {
+                if !ctx.expose_mutations {
+                    return Err(DispatchErr::Protocol(
+                        -32601,
+                        "mutating `maint_remediate(apply_plan)` is disabled (expose_mutation_tools=false)"
+                            .to_owned(),
+                    ));
+                }
+                let a: PlanPathActionArgs = parse_typed_args(args)?;
+                let plan_path = a
+                    .plan_path
+                    .as_deref()
+                    .ok_or_else(|| DispatchErr::Protocol(-32602, "missing planPath".to_owned()))?;
+                let approve = a.approve.unwrap_or(false);
+                let dry_run = a.dry_run.unwrap_or(!approve || ctx.default_dry_run);
+                Ok(apply_plan_file(
+                    Path::new(plan_path),
+                    out_dir,
+                    dry_run,
+                    approve,
+                )?)
+            }
+            "rollback_plan" => {
+                if !ctx.expose_mutations {
+                    return Err(DispatchErr::Protocol(
+                        -32601,
+                        "mutating `maint_remediate(rollback_plan)` is disabled (expose_mutation_tools=false)"
+                            .to_owned(),
+                    ));
+                }
+                let a: PlanPathActionArgs = parse_typed_args(args)?;
+                let plan_path = a
+                    .plan_path
+                    .as_deref()
+                    .ok_or_else(|| DispatchErr::Protocol(-32602, "missing planPath".to_owned()))?;
+                let dry_run = a.dry_run.unwrap_or(false);
+                Ok(rollback_plan_file(Path::new(plan_path), out_dir, dry_run)?)
+            }
+            "autogc" | "clean" | "dedup" | "governor" | "distill" => {
+                if !ctx.expose_mutations {
+                    return Err(DispatchErr::Protocol(
+                        -32601,
+                        format!(
+                            "mutating `maint_remediate({action})` is disabled (expose_mutation_tools=false)"
+                        ),
+                    ));
+                }
+                handle_remediate_action(action, args, main_dir, out_dir, ctx.default_dry_run)
+            }
+            other => Err(DispatchErr::Protocol(
+                -32602,
+                format!("unknown maint_remediate action `{other}`"),
+            )),
+        },
+        "maint_storage_policy" => handle_maint_storage_policy(args, main_dir, ctx.default_dry_run),
+        "maint_control_plane" => {
+            if let Some(sub) = action.strip_prefix("config.") {
+                if !ctx.expose_mutations && matches!(sub, "set" | "patch" | "reset_overlay") {
+                    return Err(DispatchErr::Protocol(
+                        -32601,
+                        "mutating `maint_control_plane(config.*)` actions are disabled (expose_mutation_tools=false)"
+                            .to_owned(),
+                    ));
+                }
+                return handle_config_control_action(sub, args, main_dir, ctx.default_dry_run);
+            }
+            if let Some(sub) = action.strip_prefix("net.") {
+                if !ctx.expose_mutations
+                    && !matches!(
+                        sub,
+                        "get"
+                            | "list_presets"
+                            | "get_stacks"
+                            | "compile_diagnostics"
+                            | "lkg_history"
+                            | "diff_stacks"
+                    )
+                {
+                    return Err(DispatchErr::Protocol(
+                        -32601,
+                        "mutating `maint_control_plane(net.*)` actions are disabled (expose_mutation_tools=false)"
+                            .to_owned(),
+                    ));
+                }
+                return handle_net_control_action(
+                    sub,
+                    args,
+                    main_dir,
+                    out_dir,
+                    ctx.default_dry_run,
+                );
+            }
+            if action == "daemon.status" {
+                let mut val = build_daemon_status_payload(main_dir, out_dir);
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("ok".to_owned(), json!(true));
+                    obj.insert(
+                        "binaryStale".to_owned(),
+                        json!(super::detect_running_binary_stale()),
+                    );
+                }
+                return Ok(val);
+            }
+            if action == "daemon.reload" {
+                if !ctx.expose_mutations {
+                    return Err(DispatchErr::Protocol(
+                        -32601,
+                        "mutating `maint_control_plane(daemon.reload)` is disabled (expose_mutation_tools=false)"
+                            .to_owned(),
+                    ));
+                }
+                let a: DryApproveArgs = parse_typed_args(args)?;
+                let dry_run = a.dry_run.unwrap_or(ctx.default_dry_run);
+                let approve = a.approve.unwrap_or(false);
+                if dry_run || !approve {
+                    return Ok(json!({
+                        "ok": true,
+                        "dryRun": true,
+                        "status": "REQUIRES_APPROVE_AND_NO_DRYRUN",
+                        "daemons": build_daemon_status_payload(main_dir, out_dir),
+                    }));
+                }
+                return Ok(trigger_daemon_reload_and_verify(main_dir, out_dir)?);
+            }
+            if let Some(sub) = action.strip_prefix("tasks.") {
+                if !ctx.expose_mutations && sub != "status" {
+                    return Err(DispatchErr::Protocol(
+                        -32601,
+                        "mutating `maint_control_plane(tasks.*)` actions are disabled (expose_mutation_tools=false)"
+                            .to_owned(),
+                    ));
+                }
+                return handle_tasks_control_action(sub, args, main_dir, ctx.default_dry_run);
+            }
+            Err(DispatchErr::Protocol(
+                -32602,
+                format!("unknown maint_control_plane action `{action}`"),
+            ))
         }
-        "maint_reports" => handle_maint_reports(args, main_dir, out_dir, ctx),
-        "maint_maintain" => handle_maint_maintain(args, main_dir, out_dir, ctx.default_dry_run),
-        "maint_zones" => handle_maint_zones(args, main_dir, ctx.default_dry_run),
         "maint_extensions" => {
-            let a: ActionPrecheckArgs = parse_typed_args(args)?;
-            let act = a.action.as_deref().unwrap_or("list");
             if !ctx.expose_mutations
                 && !matches!(
-                    act,
+                    action,
                     "list"
                         | "show"
                         | "discover_optional"
@@ -618,66 +774,6 @@ fn dispatch_tool_call_inner(
             }
             handle_maint_extensions(args, main_dir, out_dir, ctx.default_dry_run)
         }
-        "maint_config" => {
-            let a: ActionPrecheckArgs = parse_typed_args(args)?;
-            let act = a.action.as_deref().unwrap_or("inventory");
-            if !ctx.expose_mutations && matches!(act, "set" | "patch" | "reset_overlay") {
-                return Err(DispatchErr::Protocol(
-                    -32601,
-                    "mutating `maint_config` actions are disabled (expose_mutation_tools=false)"
-                        .to_owned(),
-                ));
-            }
-            handle_maint_config(args, main_dir, ctx.default_dry_run)
-        }
-        "maint_net_config" => handle_maint_net_config(args, main_dir, out_dir, ctx.default_dry_run),
-        "maint_inspect" => {
-            let a: InspectArgs = parse_typed_args(args)?;
-            let target = a
-                .target
-                .as_deref()
-                .ok_or_else(|| DispatchErr::Protocol(-32602, "missing target".to_owned()))?;
-            if !dynamic_inspect_targets(ctx).contains(&target) {
-                return Err(DispatchErr::Protocol(
-                    -32602,
-                    format!("inspect target `{target}` is unavailable in current host context"),
-                ));
-            }
-            if target == "probe_candidate" {
-                if let Err(msg) = maint_core::validate_clustered_action_args(
-                    "maint_inspect",
-                    "probe_candidate",
-                    args,
-                ) {
-                    return Err(DispatchErr::Protocol(-32602, msg));
-                }
-                let pol = maint_core::config_plane::global_config_plane_pool()
-                    .snapshot_for(main_dir)?
-                    .policy;
-                return super::handlers_config::execute_probe_candidate_args(args, &pol);
-            }
-            if target == "autogc_paths" {
-                let pol = maint_core::config_plane::global_config_plane_pool()
-                    .snapshot_for(main_dir)?
-                    .policy;
-                return super::handlers_config::execute_autogc_paths_args(args, &pol);
-            }
-            if target == "extensions" {
-                let act_raw = a.action.as_deref().unwrap_or("list");
-                let act = match act_raw {
-                    "discover_optional" | "list" | "show" => act_raw,
-                    other => {
-                        return Err(DispatchErr::Protocol(
-                            -32602,
-                            format!("unknown maint_inspect(extensions) action `{other}`"),
-                        ));
-                    }
-                };
-                return handle_maint_extensions(&json!({ "action": act }), main_dir, out_dir, true);
-            }
-            dispatch_inspect_target(target, args, main_dir, out_dir)
-        }
-        "maint_tasks" => handle_maint_tasks(args, main_dir, ctx.default_dry_run),
         _ => Err(DispatchErr::Protocol(
             -32601,
             format!("unknown tool `{name}`"),

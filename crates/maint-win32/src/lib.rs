@@ -31,12 +31,12 @@ pub mod wmi_storage;
 pub mod wof;
 
 pub use companion::{
-    ensure_process_aliases, evaluate_companion_transition, evaluate_liveness_response,
-    exec_companion_command, exec_companion_command_with_env, probe_companion_health_in,
+    ensure_process_aliases, evaluate_liveness_response, exec_companion_command,
+    exec_companion_command_with_env, probe_companion_health_in,
     probe_companion_health_with_liveness_in, probe_companion_liveness_check, snapshot_watch_tree,
-    split_cli_args, validate_json_watch_files, CompanionAction, CompanionEvalInput,
-    CompanionEvalState, CompanionLiveProbe, CompanionLivenessLive, CompanionProbeContext,
-    CompanionSpawnEnv, ProcessAliasSyncItem, WatchTreeSnapshot, Win32ProbeRunner,
+    split_cli_args, validate_json_watch_files, CompanionLiveProbe, CompanionLivenessLive,
+    CompanionProbeContext, CompanionSpawnEnv, ProcessAliasSyncItem, WatchTreeSnapshot,
+    Win32ProbeRunner,
 };
 pub use daemon_rt::{
     build_daemon_status_payload, canonical_daemon_bin_name, create_named_event_or_exit,
@@ -45,10 +45,9 @@ pub use daemon_rt::{
 };
 pub use doh::{
     apply_proxy_hardening, apply_proxy_hardening_with, apply_reg_policy_batch, doh_guard_decision,
-    ensure_doh_tick_for_network, ensure_doh_tick_with, remove_wsl_portproxy_with,
-    resolve_ports_file_path, resolve_wsl_portproxy_listen_port, restore_dns_baseline_with,
-    set_doh_resolver_with, verify_ports_contract, verify_ports_contract_for_cfg_with_tcp,
-    DohApplyOpts, DohGuardReport, DohPaths, DohRestoreOpts, PortsVerifyReport, RegPolicyVal,
+    ensure_doh_tick_for_network, remove_wsl_portproxy_with, restore_dns_baseline_with,
+    set_doh_resolver_with, verify_ports_contract_for_cfg_with_tcp, DohApplyOpts, DohGuardReport,
+    DohPaths, DohRestoreOpts, PortsVerifyReport, RegPolicyVal,
 };
 pub use dxgi_gpu::query_video_adapters_fast;
 pub use event_ring::{

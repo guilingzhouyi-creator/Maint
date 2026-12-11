@@ -18,11 +18,12 @@ required-features = ["full-scanners"]
 workspace = true
 
 [features]
-default = ["sqlite-sessions", "telemetry-digest", "dedup", "full-scanners"]
+default = ["sqlite-sessions", "telemetry-digest", "dedup", "full-scanners", "regex-rules"]
 sqlite-sessions = ["maint-core/sqlite", "dep:maint-sessions", "maint-sessions/sqlite-sessions", "dep:rusqlite"]
 telemetry-digest = []
 dedup = ["dep:blake3"]
-full-scanners = []
+full-scanners = ["maint-core/regex-rules", "dep:regex"]
+regex-rules = ["maint-core/regex-rules", "dep:regex"]
 
 [dependencies]
 maint-core.workspace = true
@@ -32,7 +33,7 @@ blake3 = { workspace = true, optional = true }
 chrono.workspace = true
 memchr.workspace = true
 rayon.workspace = true
-regex.workspace = true
+regex = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
