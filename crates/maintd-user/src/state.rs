@@ -416,7 +416,9 @@ impl DaemonRuntimeState {
             boot.upstream_port,
             &network_stacks,
         ));
-        let companion_pool = maint_win32::CompanionWorkerPool::new(4);
+        let companion_pool = maint_win32::CompanionWorkerPool::new(
+            policy.runtime_pools.companion_worker_pool_size.max(1),
+        );
         let third_party_sig = third_party_extensions_sig(&out_dir_early);
         let op_id = new_op_id("usrd");
         let _ = write_maint_event(MaintEvent {

@@ -263,11 +263,12 @@ pub(super) fn compact_plan_vhdx(
     executed: &mut Vec<String>,
     errors: &mut Vec<String>,
 ) {
-    let distro = if policy.wsl_governor.distro.trim().is_empty() {
-        "Ubuntu"
-    } else {
-        policy.wsl_governor.distro.trim()
+    let Some(distro) = maint_win32::sys_info::resolve_wsl_distro(&policy.wsl_governor.distro)
+    else {
+        errors.push("wsl distro resolve failed: no installed WSL distribution found".to_owned());
+        return;
     };
+    let distro = distro.as_str();
     for raw_v in &plan.vhdx_paths {
         let vp = PathBuf::from(expand_env_vars(raw_v));
         if vp.is_file()

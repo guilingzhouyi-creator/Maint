@@ -103,7 +103,7 @@ fn main() {
     let mut main_cfg_watch = DirChangeWatcher::start(&st.main_dir.join("config"));
     let mut ext_cfg_watch = DirChangeWatcher::start(&st.out_dir.join("config"));
     st.has_dir_watch = main_cfg_watch.is_some();
-    maint_win32::os_env::enable_daemon_async_logging();
+    maint_win32::os_env::enable_daemon_async_logging_with(&st.observability);
     while !stop_requested() {
         let now_wall = Utc::now();
         let wall_jump_sec = (now_wall - st.last_loop_wall).num_seconds();

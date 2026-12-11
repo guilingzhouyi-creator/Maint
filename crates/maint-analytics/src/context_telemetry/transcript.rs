@@ -14,7 +14,7 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::OnceLock;
 
-const TRANSCRIPT_CACHE_VER: u32 = 2;
+const TRANSCRIPT_CACHE_VER: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub(super) struct TranscriptCacheEntry {
@@ -27,12 +27,12 @@ pub(super) struct TranscriptCacheEntry {
     pub sum_in: i64,
     #[serde(rename = "sumCache")]
     pub sum_cache: i64,
-    #[serde(rename = "agyFastCalls", default)]
-    pub agy_fast_calls: usize,
-    #[serde(rename = "agyFastLogicalOps", default)]
-    pub agy_fast_logical_ops: usize,
-    #[serde(rename = "agyFastCliCalls", default)]
-    pub agy_fast_cli_calls: usize,
+    #[serde(rename = "batchToolCalls", default)]
+    pub batch_tool_calls: usize,
+    #[serde(rename = "batchToolLogicalOps", default)]
+    pub batch_tool_logical_ops: usize,
+    #[serde(rename = "batchToolCliCalls", default)]
+    pub batch_tool_cli_calls: usize,
     #[serde(rename = "skillReads")]
     pub skill_reads: BTreeMap<String, usize>,
     #[serde(rename = "subagentCalls")]
@@ -265,7 +265,18 @@ struct ToolCallRef<'a> {
     args: OptToolArgs<'a>,
 }
 
-fn process_tool_calls_into(tcs: &[ToolCallRef<'_>], rec: &mut TranscriptCacheEntry) {
+fn matches_tracked_batch_server(name: &str, tracked_batch_tools: &[String]) -> bool {
+    tracked_batch_tools.iter().any(|t| {
+        let tr = t.trim();
+        !tr.is_empty() && (name == tr || name.starts_with(tr))
+    })
+}
+
+fn process_tool_calls_into(
+    tcs: &[ToolCallRef<'_>],
+    tracked_batch_tools: &[String],
+    rec: &mut TranscriptCacheEntry,
+) {
     for tc in tcs {
         let Some(name) = tc.name.as_deref() else {
             continue;
@@ -302,17 +313,21 @@ fn process_tool_calls_into(tcs: &[ToolCallRef<'_>], rec: &mut TranscriptCacheEnt
                 if !sn.is_empty() {
                     *rec.mcp_calls.entry(sn.to_owned()).or_insert(0) += 1;
                 }
-                if sn == "agy-fast_fast" {
-                    rec.agy_fast_calls += 1;
+                if matches_tracked_batch_server(sn, tracked_batch_tools) {
+                    rec.batch_tool_calls += 1;
                     let tn = args.tool_name.as_deref().unwrap_or("");
                     let ops = args.arguments.as_ref().map_or(1, |h| h.0.count_ops(tn));
-                    rec.agy_fast_logical_ops += ops;
+                    rec.batch_tool_logical_ops += ops;
                 }
             }
             "run_command" => {
                 let cmd = args.command_line.as_deref().unwrap_or("");
-                if cmd.contains("mcp-server.mjs") && cmd.contains("--cli") {
-                    rec.agy_fast_cli_calls += 1;
+                if cmd.contains("--cli")
+                    && tracked_batch_tools
+                        .iter()
+                        .any(|t| !t.trim().is_empty() && cmd.contains(t.trim()))
+                {
+                    rec.batch_tool_cli_calls += 1;
                 }
             }
             other if other.starts_with("mcp_") => {
@@ -323,9 +338,10 @@ fn process_tool_calls_into(tcs: &[ToolCallRef<'_>], rec: &mut TranscriptCacheEnt
                         *rec.mcp_calls.entry(srv.to_owned()).or_insert(0) += 1;
                     }
                 }
-                if other.starts_with("mcp_agy-fast_fast_") {
-                    rec.agy_fast_calls += 1;
-                    rec.agy_fast_logical_ops += args.count_direct_ops(other);
+                let trimmed = other.trim_start_matches("mcp_");
+                if matches_tracked_batch_server(trimmed, tracked_batch_tools) {
+                    rec.batch_tool_calls += 1;
+                    rec.batch_tool_logical_ops += args.count_direct_ops(other);
                 }
             }
             _ => {}
@@ -493,7 +509,12 @@ fn planner_finder() -> &'static memchr::memmem::Finder<'static> {
     F.get_or_init(|| memchr::memmem::Finder::new(b"\"PLANNER_RESPONSE\""))
 }
 
-pub(super) fn parse_one_transcript(tpath: &Path, size: u64, mtime: f64) -> TranscriptCacheEntry {
+pub(super) fn parse_one_transcript(
+    tpath: &Path,
+    size: u64,
+    mtime: f64,
+    tracked_batch_tools: &[String],
+) -> TranscriptCacheEntry {
     let mut rec = TranscriptCacheEntry {
         schema: TRANSCRIPT_CACHE_VER,
         size,
@@ -512,7 +533,7 @@ pub(super) fn parse_one_transcript(tpath: &Path, size: u64, mtime: f64) -> Trans
         rec.steps += 1;
         rec.sum_in += pl.input_tokens;
         rec.sum_cache += pl.cache_read_tokens;
-        process_tool_calls_into(&pl.tool_calls.0, &mut rec);
+        process_tool_calls_into(&pl.tool_calls.0, tracked_batch_tools, &mut rec);
     });
     rec
 }
@@ -568,9 +589,9 @@ pub(super) struct TranscriptAgg {
     pub(super) steps_30d: usize,
     pub(super) sum_in_30d: i64,
     pub(super) sum_cache_30d: i64,
-    pub(super) agy_fast_calls_30d: usize,
-    pub(super) agy_fast_ops_30d: usize,
-    pub(super) agy_fast_cli_30d: usize,
+    pub(super) batch_tool_calls_30d: usize,
+    pub(super) batch_tool_ops_30d: usize,
+    pub(super) batch_tool_cli_30d: usize,
     skill_interner: StringInterner,
     skill_rows: Vec<SkillAggRow>,
     sub_interner: StringInterner,
@@ -587,9 +608,9 @@ impl TranscriptAgg {
             steps_30d: 0,
             sum_in_30d: 0,
             sum_cache_30d: 0,
-            agy_fast_calls_30d: 0,
-            agy_fast_ops_30d: 0,
-            agy_fast_cli_30d: 0,
+            batch_tool_calls_30d: 0,
+            batch_tool_ops_30d: 0,
+            batch_tool_cli_30d: 0,
             skill_interner: StringInterner::default(),
             skill_rows: Vec::new(),
             sub_interner: StringInterner::default(),
@@ -632,6 +653,7 @@ pub(super) fn collect_transcript_telemetry(
     cache_path: &Path,
     rolling_days: i64,
     recent_days: i64,
+    tracked_batch_tools: &[String],
 ) -> (TranscriptAgg, usize) {
     let roam_app = std::env::var("APPDATA")
         .map(std::path::PathBuf::from)
@@ -711,7 +733,7 @@ pub(super) fn collect_transcript_telemetry(
                         }
                         _ => {
                             fresh_counter.fetch_add(1, Ordering::Relaxed);
-                            parse_one_transcript(&tpath, sz, mt)
+                            parse_one_transcript(&tpath, sz, mt, tracked_batch_tools)
                         }
                     };
                     (cid, mt, rec)
@@ -731,9 +753,9 @@ pub(super) fn collect_transcript_telemetry(
             agg.steps_30d += rec.steps;
             agg.sum_in_30d += rec.sum_in;
             agg.sum_cache_30d += rec.sum_cache;
-            agg.agy_fast_calls_30d += rec.agy_fast_calls;
-            agg.agy_fast_ops_30d += rec.agy_fast_logical_ops;
-            agg.agy_fast_cli_30d += rec.agy_fast_cli_calls;
+            agg.batch_tool_calls_30d += rec.batch_tool_calls;
+            agg.batch_tool_ops_30d += rec.batch_tool_logical_ops;
+            agg.batch_tool_cli_30d += rec.batch_tool_cli_calls;
         }
         for (sk, cnt) in &rec.skill_reads {
             let id = agg.skill_interner.intern(sk);

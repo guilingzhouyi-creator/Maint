@@ -139,6 +139,13 @@ pub fn is_valid_iso8601_duration(raw: &str, allow_zero: bool) -> bool {
     saw_unit && (allow_zero || nonzero)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct TaskEventTriggerSpec {
+    pub subscription_xml: String,
+    pub delay_iso: Option<String>,
+}
+
 /// Declarative template for a windowless Windows Scheduled Task managed by `maint tasks`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -162,6 +169,10 @@ pub struct ScheduledTaskTemplateSpec {
     pub start_when_available: Option<bool>,
     pub disallow_start_if_on_batteries: Option<bool>,
     pub include_network_profile_event: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_subscription: Option<TaskEventTriggerSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u8>,
     pub enabled: bool,
     pub health_check: TaskHealthPolicyCfg,
     /// Optional third-party task flag (`true` prevents missing/disabled optional tasks from degrading host audit).
@@ -203,6 +214,8 @@ impl Default for ScheduledTaskTemplateSpec {
             start_when_available: None,
             disallow_start_if_on_batteries: None,
             include_network_profile_event: false,
+            event_subscription: None,
+            priority: None,
             enabled: true,
             health_check: TaskHealthPolicyCfg::default(),
             optional: false,
@@ -537,9 +550,8 @@ impl Default for TasksCatalogCfg {
                 },
                 ScheduledTaskTemplateSpec {
                     id: "proxy_supervisor".to_owned(),
-                    task_path: r"\ProxyBridge-Supervisor".to_owned(),
-                    description: "Windowless High-IL ProxyBridge/WinDivert & DoH supervisor daemon"
-                        .to_owned(),
+                    task_path: crate::config::catalog::TASK_PATH_PROXY_SUPERVISOR.to_owned(),
+                    description: "Windowless High-IL network supervisor & DoH daemon".to_owned(),
                     target_binary: BIN_MAINTD_SYS_EXE.to_owned(),
                     arguments: String::new(),
                     highest_run_level: true,

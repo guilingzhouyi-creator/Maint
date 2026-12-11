@@ -602,9 +602,14 @@ pub fn write_maint_event_meta(ev: MaintEvent<'_>, meta: MaintEventMeta<'_>) -> R
     Ok(())
 }
 
-/// Enable non-blocking bounded async ring log sink for resident daemon processes.
+/// Enable non-blocking bounded async ring log sink for resident daemon processes using default policy.
 pub fn enable_daemon_async_logging() {
     maint_core::enable_async_log_sink(std::sync::Arc::new(Win32LockPort));
+}
+
+/// Enable non-blocking bounded async ring log sink using host [`maint_core::LoggingPolicy`].
+pub fn enable_daemon_async_logging_with(policy: &maint_core::LoggingPolicy) {
+    maint_core::enable_async_log_sink_with_policy(std::sync::Arc::new(Win32LockPort), policy);
 }
 
 /// Flush and stop the background daemon log writer thread prior to clean shutdown.

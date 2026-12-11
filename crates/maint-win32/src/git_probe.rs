@@ -395,6 +395,22 @@ fn inspect_worktree_entry(git_dir: &Path, name: &str) -> GitWorktreeEntry {
 /// Probe a `.git` metadata directory using single-pass `NtQueryDirectoryFileEx` traversal without spawning `git.exe`.
 #[must_use]
 pub fn probe_git_dir_kernel(repo_root: &Path, git_dir: &Path, now_ft: u64) -> GitDirKernelStats {
+    probe_git_dir_kernel_with_depth(
+        repo_root,
+        git_dir,
+        now_ft,
+        maint_core::config::policy::DEFAULT_GIT_DISCOVERY_MAX_DEPTH,
+    )
+}
+
+/// Probe a `.git` metadata directory with caller-supplied traversal depth (`GitGcCfg.resolved_max_discovery_depth()`).
+#[must_use]
+pub fn probe_git_dir_kernel_with_depth(
+    repo_root: &Path,
+    git_dir: &Path,
+    now_ft: u64,
+    max_depth: usize,
+) -> GitDirKernelStats {
     if !git_dir.is_dir() {
         return GitDirKernelStats {
             repo_root: repo_root.to_path_buf(),
@@ -425,7 +441,7 @@ pub fn probe_git_dir_kernel(repo_root: &Path, git_dir: &Path, now_ft: u64) -> Gi
             probe_wof_physical: false,
             dedup_hardlinks: true,
             max_tracked_file_ids: 250_000,
-            max_depth: Some(12),
+            max_depth: Some(max_depth.clamp(1, 64)),
         },
         1,
         true,

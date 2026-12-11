@@ -542,7 +542,7 @@ pub fn get_maint_log_analytics(
             let ext_tail = cfg.distill.external_tail_lines.max(1);
             let mut ext_map: maint_core::FastHashMap<String, ExtAnomaly> = Default::default();
             for ext_raw in &cfg.distill.external_read_only_sources {
-                let ep = PathBuf::from(expand_env_vars(ext_raw));
+                let ep = PathBuf::from(expand_env_vars(ext_raw.path()));
                 let Ok(meta) = std::fs::metadata(&ep) else {
                     continue;
                 };
@@ -556,15 +556,13 @@ pub fn get_maint_log_analytics(
                 if mt_utc < cutoff_utc {
                     continue;
                 }
-                let mut orig = ep
-                    .parent()
-                    .and_then(|d| d.file_name())
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("external")
-                    .to_owned();
-                if orig == "runtime" {
-                    orig = "dev-memory".to_owned();
-                }
+                let orig = ext_raw.origin().map(str::to_owned).unwrap_or_else(|| {
+                    ep.parent()
+                        .and_then(|d| d.file_name())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("external")
+                        .to_owned()
+                });
                 let ef_name = ep
                     .file_name()
                     .and_then(|s| s.to_str())

@@ -279,10 +279,15 @@ pub(super) fn govern_inference_daemon(
                 return pid == rpid;
             }
             let name_lower = procs.names_lower[i].as_str();
-            if name_lower.contains("llama")
-                || name_lower.contains("devmem")
+            let cfg_match = ig.process_names.iter().any(|p| {
+                let pl = p.trim().to_ascii_lowercase();
+                !pl.is_empty() && name_lower.contains(&pl)
+            });
+            if cfg_match
+                || name_lower.contains("llama")
                 || name_lower.contains("embedding")
-                || name_lower.contains("pf-serve")
+                || name_lower.contains("vllm")
+                || name_lower.contains("ollama")
             {
                 return true;
             }
@@ -291,10 +296,13 @@ pub(super) fn govern_inference_daemon(
                 return query_process_command_line(pid).is_some_and(|cmd| {
                     let cl = cmd.to_ascii_lowercase();
                     cl.contains("inference")
-                        || cl.contains("devmem")
                         || cl.contains("embedding")
                         || cl.contains("llama")
                         || cl.contains("uvicorn")
+                        || ig.mcp_process_tokens.iter().any(|t| {
+                            let tl = t.trim().to_ascii_lowercase();
+                            !tl.is_empty() && cl.contains(&tl)
+                        })
                         || ep_port.is_some_and(|p| {
                             cl.contains(&format!(":{p}")) || cl.contains(&p.to_string())
                         })
@@ -332,8 +340,6 @@ fn is_mcp_worker_python(pid: u32, extra_tokens: &[String]) -> bool {
     const BUILTIN_TOKENS: &[&str] = &[
         "mcp",
         "fastmcp",
-        "devmem",
-        "dev-memory",
         "stdio",
         "antigravity",
         "codex",
@@ -352,14 +358,13 @@ struct ProtectedProcSet {
 }
 
 impl ProtectedProcSet {
-    fn new(policy: &Policy) -> Self {
+    fn new(policy: &Policy, main_dir: &Path) -> Self {
         let mut stems = maint_core::FastHashSet::default();
         for &p in DEFAULT_WS_TRIM_PROTECTED_NAMES {
             Self::insert_raw(&mut stems, p);
         }
-        let home = maint_core::resolve_maint_home(None, None).main_dir;
         let net_cfg = maint_core::global_config_plane_pool()
-            .snapshot_for(&home)
+            .snapshot_for(main_dir)
             .map(|s| s.network)
             .unwrap_or_default();
         for p in policy
@@ -470,22 +475,36 @@ impl CompiledOrphanRule {
     }
 }
 
+pub(super) struct GovRuntimeEnv<'a> {
+    pub(super) policy: &'a Policy,
+    pub(super) main_dir: &'a Path,
+    pub(super) procs: &'a ProcessTableSoA,
+    pub(super) proc_activity: &'a maint_core::FastHashMap<u32, ProcActivity>,
+    pub(super) foreground_pid: Option<u32>,
+    pub(super) visible_pids: &'a maint_core::FastHashSet<u32>,
+    pub(super) dry_run: bool,
+}
+
 pub(super) fn prune_orphans_and_idle_daemons(
-    policy: &Policy,
-    procs: &ProcessTableSoA,
-    proc_activity: &maint_core::FastHashMap<u32, ProcActivity>,
-    foreground_pid: Option<u32>,
-    visible_pids: &maint_core::FastHashSet<u32>,
+    env: &GovRuntimeEnv<'_>,
     suppress_kills: bool,
-    dry_run: bool,
 ) -> (usize, f64, Vec<String>) {
+    let GovRuntimeEnv {
+        policy,
+        main_dir,
+        procs,
+        proc_activity,
+        foreground_pid,
+        visible_pids,
+        dry_run,
+    } = *env;
     if suppress_kills {
         return (0, 0.0, Vec::new());
     }
     let live_birth_by_pid: maint_core::FastHashMap<u32, u64> = (0..procs.len())
         .map(|i| (procs.pids[i], procs.create_filetime_100ns[i]))
         .collect();
-    let protected = ProtectedProcSet::new(policy);
+    let protected = ProtectedProcSet::new(policy, main_dir);
     let extra_rules: Vec<CompiledOrphanRule> = policy
         .runtime_monitoring
         .extra_orphan_rules
@@ -621,13 +640,14 @@ pub(super) struct WsTrimCandidate {
 
 pub(super) fn select_ws_trim_candidates(
     policy: &Policy,
+    main_dir: &Path,
     procs: &ProcessTableSoA,
     proc_activity: &maint_core::FastHashMap<u32, ProcActivity>,
     foreground_pid: Option<u32>,
     state: &GovernorState,
 ) -> Vec<WsTrimCandidate> {
     let self_pid = std::process::id();
-    let protected = ProtectedProcSet::new(policy);
+    let protected = ProtectedProcSet::new(policy, main_dir);
     let min_age_m = policy
         .runtime_monitoring
         .resolved_ws_trim_min_idle_minutes();
@@ -683,6 +703,7 @@ pub(super) fn select_ws_trim_candidates(
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct WsTrimExecCtx<'a> {
+    pub main_dir: &'a Path,
     pub foreground_pid: Option<u32>,
     pub visible_pids: &'a maint_core::FastHashSet<u32>,
     pub now_iso: &'a str,
@@ -717,8 +738,14 @@ pub(super) fn reclaim_idle_working_sets(
             .retain(|k, _| live_keys.contains(k));
     }
     let visible_pids = ctx.visible_pids;
-    let raw_cands =
-        select_ws_trim_candidates(policy, procs, proc_activity, ctx.foreground_pid, state);
+    let raw_cands = select_ws_trim_candidates(
+        policy,
+        ctx.main_dir,
+        procs,
+        proc_activity,
+        ctx.foreground_pid,
+        state,
+    );
     // Exclude multi-monitor visible windows and direct children of visible/foreground hosts.
     let mut ppid_by_pid =
         maint_core::FastHashMap::with_capacity_and_hasher(procs.len(), Default::default());
@@ -784,14 +811,18 @@ fn parse_pid_key(k: &str) -> Option<(u32, u64)> {
 /// restores any tracked PID that exited, resumed CPU/IO activity, became visible/foreground, or
 /// when `enable_idle_eco_qos` is disabled; only applies EcoQoS to conservative idle candidates.
 pub(super) fn govern_idle_eco_qos(
-    policy: &Policy,
-    procs: &ProcessTableSoA,
-    proc_activity: &maint_core::FastHashMap<u32, ProcActivity>,
+    env: &GovRuntimeEnv<'_>,
     state: &mut GovernorState,
-    foreground_pid: Option<u32>,
-    visible_pids: &maint_core::FastHashSet<u32>,
-    dry_run: bool,
 ) -> (usize, usize) {
+    let GovRuntimeEnv {
+        policy,
+        main_dir,
+        procs,
+        proc_activity,
+        foreground_pid,
+        visible_pids,
+        dry_run,
+    } = *env;
     let mut row_by_pid: maint_core::FastHashMap<u32, usize> =
         maint_core::FastHashMap::with_capacity_and_hasher(procs.len(), Default::default());
     let mut ppid_by_pid: maint_core::FastHashMap<u32, u32> =
@@ -850,7 +881,7 @@ pub(super) fn govern_idle_eco_qos(
         .filter(|s| !s.is_empty())
         .collect();
     let self_pid = std::process::id();
-    let protected = ProtectedProcSet::new(policy);
+    let protected = ProtectedProcSet::new(policy, main_dir);
     let min_age_m = policy
         .runtime_monitoring
         .resolved_ws_trim_min_idle_minutes();
@@ -1226,10 +1257,6 @@ fn is_wsl_compute_worker_comm(comm_lower: &str) -> bool {
             | "clang++"
             | "lld"
             | "ld"
-            | "cbmc"
-            | "cadical"
-            | "z3"
-            | "kani"
             | "cmake"
             | "ninja"
             | "make"

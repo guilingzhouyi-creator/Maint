@@ -126,7 +126,13 @@ pub fn resolve_git_short_rev(repo_root: Option<&Path>) -> String {
 }
 
 pub fn detect_target_toolchain() -> &'static str {
-    if cfg!(target_env = "msvc") {
+    if cfg!(target_arch = "aarch64") {
+        if cfg!(target_env = "msvc") {
+            "stable-aarch64-pc-windows-msvc"
+        } else {
+            "stable-aarch64-pc-windows-gnu"
+        }
+    } else if cfg!(target_env = "msvc") {
         "stable-x86_64-pc-windows-msvc"
     } else {
         "stable-x86_64-pc-windows-gnu"

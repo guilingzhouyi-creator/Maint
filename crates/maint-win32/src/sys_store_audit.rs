@@ -3,7 +3,7 @@
 
 use crate::constants::{REG_PNP_CLASSES_SUBKEY, WIN_REL_INF_DIR, WIN_REL_INSTALLER_DIR};
 use crate::filesystem_ntfs::{get_dir_stats_kernel_simple, list_top_level_entries_win32};
-use crate::os_env::{decode_win_cli_bytes, run_command_capture_bounded, to_wide_nul};
+use crate::os_env::{decode_win_cli_bytes, to_wide_nul};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -374,55 +374,66 @@ fn parse_oem_num(pub_inf: &str) -> u32 {
         .unwrap_or(0)
 }
 
-/// Pure parser & stale filter over `pnputil /enum-drivers` output (`DriverStoreExplorer` model):
-/// keeps the newest package per `(original_name, provider)` AND preserves any INF still bound in `active_infs_low`.
-#[must_use]
-pub fn parse_pnputil_enum_drivers_and_find_stale(
-    stdout: &str,
-    active_infs_low: &HashSet<String>,
-) -> (usize, Vec<StaleDriverPkg>) {
-    let mut all: Vec<ParsedPnpDriver> = Vec::new();
-    let mut cur = ParsedPnpDriver::default();
+fn parse_driver_db_original_inf(subkey_name: &str) -> Option<String> {
+    let low = subkey_name.trim().to_ascii_lowercase();
+    if let Some(pos) = low.find(".inf_") {
+        return Some(subkey_name[..pos + 4].to_owned());
+    }
+    if low.ends_with(".inf") {
+        return Some(subkey_name.trim().to_owned());
+    }
+    None
+}
 
-    let flush_cur = |item: &mut ParsedPnpDriver, out: &mut Vec<ParsedPnpDriver>| {
-        if !item.published_name.is_empty() && !item.original_name.is_empty() {
-            out.push(std::mem::take(item));
-        } else {
-            *item = ParsedPnpDriver::default();
-        }
+/// Locale-independent registry fallback enumerating `HKLM\SYSTEM\DriverDatabase\DriverPackages`
+/// + `%WINDIR%\INF\oem*.inf` `[Version]` extraction (zero `pnputil.exe` subprocess text scraping).
+fn enum_driver_database_packages(sys_root: &Path) -> Vec<(ParsedPnpDriver, Option<PathBuf>)> {
+    use winreg::enums::KEY_READ;
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let Ok(pkgs) = hklm.open_subkey_with_flags(r"SYSTEM\DriverDatabase\DriverPackages", KEY_READ)
+    else {
+        return Vec::new();
     };
-
-    for raw_line in stdout.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            flush_cur(&mut cur, &mut all);
-            continue;
-        }
-        let Some((lhs, rhs)) = line.split_once(':') else {
+    let inf_dir = sys_root.join(WIN_REL_INF_DIR);
+    let mut out = Vec::new();
+    for subkey_name in pkgs.enum_keys().flatten() {
+        let Some(orig_inf) = parse_driver_db_original_inf(&subkey_name) else {
             continue;
         };
-        let key = lhs.trim().to_ascii_lowercase();
-        let val = rhs.trim();
-        if val.is_empty() {
+        let Ok(sub) = pkgs.open_subkey_with_flags(&subkey_name, KEY_READ) else {
+            continue;
+        };
+        let pub_name = sub
+            .get_value::<String, _>("InfName")
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if parse_oem_num(&pub_name) == 0 {
             continue;
         }
-        if key == "published name" || key.contains("发布名称") {
-            if !cur.published_name.is_empty() {
-                flush_cur(&mut cur, &mut all);
-            }
-            cur.published_name = val.to_owned();
-        } else if key == "original name" || key.contains("原始名称") {
-            cur.original_name = val.to_owned();
-        } else if key == "provider name" || key.contains("提供程序名称") {
-            cur.provider = val.to_owned();
-        } else if key == "driver version" || key.contains("驱动程序版本") {
-            cur.version_str = val.to_owned();
-        }
+        let inf_path = inf_dir.join(&pub_name);
+        let (inf_provider, version_str) = std::fs::read(&inf_path)
+            .map(|raw| parse_oem_inf_metadata(&decode_inf_bytes(&raw)))
+            .unwrap_or_default();
+        let provider = sub
+            .get_value::<String, _>("Provider")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(inf_provider);
+        let pkg_dir = query_inf_store_location_only(&inf_path)
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        out.push((
+            ParsedPnpDriver {
+                published_name: pub_name,
+                original_name: orig_inf,
+                provider,
+                version_str,
+            },
+            pkg_dir,
+        ));
     }
-    flush_cur(&mut cur, &mut all);
-
-    let total = all.len();
-    (total, find_stale_from_parsed_drivers(all, active_infs_low))
+    out
 }
 
 fn find_stale_from_parsed_drivers(
@@ -641,7 +652,7 @@ pub fn query_driver_store_pkg_folder(published_inf_name: &str) -> Option<(PathBu
 }
 
 /// Read-only audit of redundant old third-party DriverStore packages (`oem*.inf`),
-/// using native SetupAPI + INF parsing directly (no `pnputil.exe` subprocess overhead on modern Windows).
+/// using locale-independent Win32 SetupAPI + `DriverDatabase` registry enumeration (zero `pnputil.exe` subprocesses).
 #[must_use]
 pub fn scan_stale_driver_packages() -> DriverStoreAuditReport {
     let active = collect_active_class_inf_names();
@@ -649,63 +660,43 @@ pub fn scan_stale_driver_packages() -> DriverStoreAuditReport {
         active_inf_count: active.len(),
         ..Default::default()
     };
-    let native_rows = scan_oem_infs_native(crate::os_env::cached_system_root());
-    if !native_rows.is_empty() {
-        rep.enumerated_drivers = native_rows.len();
-        let mut dir_by_pub: BTreeMap<String, PathBuf> = BTreeMap::new();
-        let mut parsed = Vec::with_capacity(native_rows.len());
-        for (drv, dir_opt) in native_rows {
-            if let Some(d) = dir_opt {
-                dir_by_pub.insert(drv.published_name.to_ascii_lowercase(), d);
-            }
-            parsed.push(drv);
+    let sys_root = crate::os_env::cached_system_root();
+    let mut rows = scan_oem_infs_native(sys_root);
+    if rows.is_empty() {
+        rows = enum_driver_database_packages(sys_root);
+    }
+    if rows.is_empty() {
+        return rep;
+    }
+    rep.enumerated_drivers = rows.len();
+    let mut dir_by_pub: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut parsed = Vec::with_capacity(rows.len());
+    for (drv, dir_opt) in rows {
+        if let Some(d) = dir_opt {
+            dir_by_pub.insert(drv.published_name.to_ascii_lowercase(), d);
         }
-        let mut stale = find_stale_from_parsed_drivers(parsed, &active);
-        let worker_n = 4usize.min(stale.len().max(1));
-        let chunk_sz = stale.len().div_ceil(worker_n).max(1);
-        std::thread::scope(|scope| {
-            for chunk in stale.chunks_mut(chunk_sz) {
-                let dir_ref = &dir_by_pub;
-                scope.spawn(move || {
-                    for item in chunk {
-                        if let Some(dir) = dir_ref.get(&item.published_name.to_ascii_lowercase()) {
-                            if dir.is_dir() {
-                                item.estimated_bytes =
-                                    get_dir_stats_kernel_simple(dir, false).logical_bytes;
-                                item.driver_store_dir = Some(dir.clone());
-                            }
+        parsed.push(drv);
+    }
+    let mut stale = find_stale_from_parsed_drivers(parsed, &active);
+    let worker_n = 4usize.min(stale.len().max(1));
+    let chunk_sz = stale.len().div_ceil(worker_n).max(1);
+    std::thread::scope(|scope| {
+        for chunk in stale.chunks_mut(chunk_sz) {
+            let dir_ref = &dir_by_pub;
+            scope.spawn(move || {
+                for item in chunk {
+                    if let Some(dir) = dir_ref.get(&item.published_name.to_ascii_lowercase()) {
+                        if dir.is_dir() {
+                            item.estimated_bytes =
+                                get_dir_stats_kernel_simple(dir, false).logical_bytes;
+                            item.driver_store_dir = Some(dir.clone());
                         }
                     }
-                });
-            }
-        });
-        rep.total_stale_bytes = stale.iter().map(|s| s.estimated_bytes).sum();
-        stale.sort_by_key(|s| std::cmp::Reverse(s.estimated_bytes));
-        rep.stale_packages = stale;
-        return rep;
-    }
-
-    let Some((ok, raw)) = run_command_capture_bounded(
-        "pnputil.exe",
-        &["/enum-drivers"],
-        None,
-        std::time::Duration::from_millis(5_000),
-    ) else {
-        return rep;
-    };
-    if !ok {
-        return rep;
-    }
-    let stdout = decode_win_cli_bytes(&raw);
-    let (total, mut stale) = parse_pnputil_enum_drivers_and_find_stale(&stdout, &active);
-    rep.enumerated_drivers = total;
-    for item in &mut stale {
-        if let Some((dir, sz)) = query_driver_store_pkg_folder(&item.published_name) {
-            item.driver_store_dir = Some(dir);
-            item.estimated_bytes = sz;
-            rep.total_stale_bytes = rep.total_stale_bytes.saturating_add(sz);
+                }
+            });
         }
-    }
+    });
+    rep.total_stale_bytes = stale.iter().map(|s| s.estimated_bytes).sum();
     stale.sort_by_key(|s| std::cmp::Reverse(s.estimated_bytes));
     rep.stale_packages = stale;
     rep
@@ -737,32 +728,40 @@ mod tests {
     }
 
     #[test]
-    fn pnputil_parser_retains_newest_and_active_infs_and_flags_older_duplicates() {
-        let sample = "\
-Published Name:     oem57.inf
-Original Name:      acpivpc.inf
-Provider Name:      Lenovo
-Driver Version:     05/19/2026 15.11.30.14
-
-Published Name:     oem54.inf
-Original Name:      acpivpc.inf
-Provider Name:      Lenovo
-Driver Version:     08/14/2025 15.11.30.11
-
-Published Name:     oem12.inf
-Original Name:      nv_dispig.inf
-Provider Name:      NVIDIA
-Driver Version:     01/10/2025 32.0.15.6636
-
-Published Name:     oem19.inf
-Original Name:      nv_dispig.inf
-Provider Name:      NVIDIA
-Driver Version:     03/01/2026 32.0.15.7216
-";
+    fn driver_db_subkey_and_stale_filter_retains_newest_and_active_infs() {
+        assert_eq!(
+            parse_driver_db_original_inf("nv_dispig.inf_amd64_8b9f12a34c5d"),
+            Some("nv_dispig.inf".to_owned())
+        );
+        let sample = vec![
+            ParsedPnpDriver {
+                published_name: "oem57.inf".to_owned(),
+                original_name: "acpivpc.inf".to_owned(),
+                provider: "Lenovo".to_owned(),
+                version_str: "05/19/2026 15.11.30.14".to_owned(),
+            },
+            ParsedPnpDriver {
+                published_name: "oem54.inf".to_owned(),
+                original_name: "acpivpc.inf".to_owned(),
+                provider: "Lenovo".to_owned(),
+                version_str: "08/14/2025 15.11.30.11".to_owned(),
+            },
+            ParsedPnpDriver {
+                published_name: "oem12.inf".to_owned(),
+                original_name: "nv_dispig.inf".to_owned(),
+                provider: "NVIDIA".to_owned(),
+                version_str: "01/10/2025 32.0.15.6636".to_owned(),
+            },
+            ParsedPnpDriver {
+                published_name: "oem19.inf".to_owned(),
+                original_name: "nv_dispig.inf".to_owned(),
+                provider: "NVIDIA".to_owned(),
+                version_str: "03/01/2026 32.0.15.7216".to_owned(),
+            },
+        ];
         let mut active = HashSet::new();
         active.insert("oem12.inf".to_owned()); // Active bound older NV driver must NEVER be flagged.
-        let (total, stale) = parse_pnputil_enum_drivers_and_find_stale(sample, &active);
-        assert_eq!(total, 4);
+        let stale = find_stale_from_parsed_drivers(sample, &active);
         assert_eq!(stale.len(), 1);
         assert_eq!(stale[0].published_name, "oem54.inf");
     }

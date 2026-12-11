@@ -112,6 +112,143 @@ pub struct PdhSampler {
     native_disks: Vec<(u32, crate::os_env::OwnedWinHandle)>,
 }
 
+/// Discover present online `PhysicalDriveN` indices via SetupAPI (`GUID_DEVINTERFACE_DISK` + `IOCTL_STORAGE_GET_DEVICE_NUMBER`).
+#[must_use]
+pub fn discover_physical_drive_indices() -> Vec<u32> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+        SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
+        SetupDiGetDeviceInterfaceDetailW, DIGCF_DEVICEINTERFACE, DIGCF_PRESENT,
+        SP_DEVICE_INTERFACE_DATA, SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+    };
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Ioctl::{
+        GUID_DEVINTERFACE_DISK, IOCTL_STORAGE_GET_DEVICE_NUMBER, STORAGE_DEVICE_NUMBER,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    // SAFETY: `SetupDiGetClassDevsW` enumerates active disk device interfaces into an HDEVINFO list.
+    let h_dev = unsafe {
+        SetupDiGetClassDevsW(
+            &GUID_DEVINTERFACE_DISK,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+        )
+    };
+    if h_dev == -1 || h_dev == 0 {
+        return (0..16).collect();
+    }
+    struct DevInfoGuard(windows_sys::Win32::Devices::DeviceAndDriverInstallation::HDEVINFO);
+    impl Drop for DevInfoGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was returned valid by `SetupDiGetClassDevsW`.
+            unsafe {
+                let _ = SetupDiDestroyDeviceInfoList(self.0);
+            }
+        }
+    }
+    let _guard = DevInfoGuard(h_dev);
+
+    let mut out = Vec::new();
+    let mut idx = 0u32;
+    let mut detail_buf = vec![0u8; 1024];
+    loop {
+        let mut if_data = SP_DEVICE_INTERFACE_DATA {
+            cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `h_dev` valid, `if_data.cbSize` initialized.
+        let ok = unsafe {
+            SetupDiEnumDeviceInterfaces(
+                h_dev,
+                std::ptr::null(),
+                &GUID_DEVINTERFACE_DISK,
+                idx,
+                &mut if_data,
+            )
+        };
+        if ok == 0 {
+            break;
+        }
+        idx = idx.saturating_add(1);
+        let mut req_bytes = 0u32;
+        // SAFETY: probe required buffer size for detail data.
+        unsafe {
+            SetupDiGetDeviceInterfaceDetailW(
+                h_dev,
+                &if_data,
+                std::ptr::null_mut(),
+                0,
+                &mut req_bytes,
+                std::ptr::null_mut(),
+            );
+        }
+        let need = req_bytes as usize;
+        if need < std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() || need > 16_384 {
+            continue;
+        }
+        if detail_buf.len() < need {
+            detail_buf.resize(need, 0);
+        }
+        detail_buf[..need].fill(0);
+        // SAFETY: `detail_buf` is large enough for `SP_DEVICE_INTERFACE_DETAIL_DATA_W` and aligned as header writes `cbSize`.
+        unsafe {
+            let ptr = detail_buf
+                .as_mut_ptr()
+                .cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+            (*ptr).cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+            if SetupDiGetDeviceInterfaceDetailW(
+                h_dev,
+                &if_data,
+                ptr,
+                req_bytes,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                continue;
+            }
+            let path_ptr = (&raw const (*ptr).DevicePath).cast::<u16>();
+            let h = CreateFileW(
+                path_ptr,
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            if h != INVALID_HANDLE_VALUE && !h.is_null() {
+                let mut dev_num = STORAGE_DEVICE_NUMBER::default();
+                let mut ret = 0u32;
+                let got = DeviceIoControl(
+                    h,
+                    IOCTL_STORAGE_GET_DEVICE_NUMBER,
+                    std::ptr::null(),
+                    0,
+                    (&raw mut dev_num).cast(),
+                    std::mem::size_of::<STORAGE_DEVICE_NUMBER>() as u32,
+                    &mut ret,
+                    std::ptr::null_mut(),
+                );
+                let _ = windows_sys::Win32::Foundation::CloseHandle(h);
+                if got != 0 && !out.contains(&dev_num.DeviceNumber) {
+                    out.push(dev_num.DeviceNumber);
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    if out.is_empty() {
+        (0..16).collect()
+    } else {
+        out
+    }
+}
+
 fn open_physical_drive_handles(indices: &[u32]) -> Vec<(u32, crate::os_env::OwnedWinHandle)> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -275,7 +412,8 @@ impl PdhSampler {
         }
         let native_cpu = super::os_cpu::query_cpu_perf_nt().is_some();
         let native_disks_vec = if include_cpu_and_disk {
-            open_physical_drive_handles(&[0, 1, 2, 3, 4, 5, 6, 7])
+            let indices = discover_physical_drive_indices();
+            open_physical_drive_handles(&indices)
         } else {
             Vec::new()
         };

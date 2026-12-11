@@ -7,6 +7,21 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Breaking Changes
+- **Neutral CLI Gateway Flag (`maint-cli`)**: Replaced `--skip-magpie` directly with `--skip-gateway` (`Cmd::Distill`) and removed `"magpie"` / `"magpie.com"` hardcoded fallbacks in `maint token-ledger` so gateway pulls resolve strictly from active `session_governance.gateway_interop` (`GatewayInteropProfileCfg`) or `--csv`.
+
+### Fixed
+- **Strict Capabilities & Opt-In Policy Wiring (`maint-core`, `maint-win32`, `maint-analytics`, `maint-ops`)**:
+  - Removed the `!is_system` volume fallback for `dev_drive_root` in `maint capabilities` (`v.is_dev_drive` only).
+  - Added opt-in `network.profile.enable_location_service_for_tz` (default `false`) gating Windows `lfsvc` / `LocationConsent` lookups.
+  - Propagated explicit `main_dir` through AutoGC (`LzxPolicyMatcher`, `scan_dormant_tools`), Runtime Governor (`ProtectedProcSet`, `ws_trim`, `EcoQoS`), and Context Telemetry (`cached_agent_catalog`), wired `SCCACHE_DIR`/`GRADLE_USER_HOME` + `sparse_punch_extensions`, removed `nvme_temp_defer_c.max(65)` clamp, and moved `resolve_wsl_distro` cleanly into `maint-win32` (fixing `compact_plan_vhdx`).
+
+### Changed
+- **Full-Repository Neutralization & Locale-Independent Win32 Probes (`maint-core`, `maint-win32`, `maint-sessions`, `maint-analytics`, `maintd-user`, `maintd-sys`, `maint-ops`, `maint-dev`)**:
+  - Stripped personal/host paths, third-party vendor literals, solver/game allowlists, and duplicate static catalogs from production Rust defaults, replacing them with data-driven config policies (`ContextGovCfg`, `InferenceGovCfg`, `WslGovCfg`, `AutoGcCfg`, `CleanBehaviorCfg`, `CatalogOverridesDoc`, `ExternalReadOnlySourceSpec`, `DISALLOWED_SHELL_EXECUTABLES`, `default_safe_clean_categories`) and extensible `PluginDriftItem`/`MonitoredPluginsDrift` telemetry.
+  - Replaced `pnputil.exe` EN/zh-CN CLI scraping in `sys_store_audit.rs` with native `HKLM\SYSTEM\DriverDatabase\DriverPackages` + `oem*.inf` parsing, dynamic SetupAPI disk discovery (`discover_physical_drive_indices`), `icu.dll` IANA->Windows TZ priority, `EnumSystemGeoID`/`GetGeoInfoW` Win32 country lookup, and HKCU `Lxss\*\BasePath` custom WSL2 VHDX discovery.
+  - Parameterized `wsl_audit.sh` via safe `MAINT_WSL_*` env injection, expanded `HOST_LOCAL_POLICY_POINTERS`, wired `RuntimePoolsCfg::companion_worker_pool_size` + `LoggingPolicy` async sink bounds + `cascade_node_options`/`cascade_curlrc_files` in daemons, and added the `HOST_PERSONAL_LEAK` anti-regression rule to `maint-dev compat gate`.
+
 ## [2.1.0] - 2026-12-11
 
 ### Added

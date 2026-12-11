@@ -265,8 +265,41 @@ pub fn spawn_proxybridge(
     bridge_log: &Path,
     bridge_err: &Path,
 ) -> Option<Child> {
-    let _ = rotate_log_file(bridge_log, 8 * 1024 * 1024, 10, true);
-    let _ = rotate_log_file(bridge_err, 1024 * 1024, 4, true);
+    spawn_bridge_with_spec(
+        exe_path,
+        profile_path,
+        work_dir,
+        bridge_log,
+        bridge_err,
+        &SupervisorPolicyCfg::default(),
+    )
+}
+
+/// Spawn a configured proxy relay/bridge binary using `SupervisorPolicyCfg.bridge_cli_args` and configured log rotations.
+pub fn spawn_bridge_with_spec(
+    exe_path: &Path,
+    profile_path: &Path,
+    work_dir: &Path,
+    bridge_log: &Path,
+    bridge_err: &Path,
+    sup: &SupervisorPolicyCfg,
+) -> Option<Child> {
+    let (out_max, out_keep) = sup
+        .log_rotations
+        .iter()
+        .find(|r| r.file_name.eq_ignore_ascii_case("bridge.log"))
+        .map_or((8 * 1024 * 1024, 10), |r| {
+            (r.max_bytes.max(65_536), r.keep_files.max(1))
+        });
+    let (err_max, err_keep) = sup
+        .log_rotations
+        .iter()
+        .find(|r| r.file_name.eq_ignore_ascii_case("bridge-error.log"))
+        .map_or((1024 * 1024, 4), |r| {
+            (r.max_bytes.max(65_536), r.keep_files.max(1))
+        });
+    let _ = rotate_log_file(bridge_log, out_max, out_keep, true);
+    let _ = rotate_log_file(bridge_err, err_max, err_keep, true);
     let stdout_f = OpenOptions::new()
         .create(true)
         .append(true)
@@ -278,10 +311,23 @@ pub fn spawn_proxybridge(
         .open(bridge_err)
         .ok()?;
     let profile_str = profile_path.to_string_lossy().into_owned();
+    let args: Vec<String> = if sup.bridge_cli_args.is_empty() {
+        vec![
+            "--profile".to_owned(),
+            profile_str,
+            "--verbose".to_owned(),
+            "1".to_owned(),
+        ]
+    } else {
+        sup.bridge_cli_args
+            .iter()
+            .map(|a| a.replace("{profile}", &profile_str))
+            .collect()
+    };
 
     let mut cmd = crate::os_env::hidden_command(exe_path);
     cmd.current_dir(work_dir)
-        .args(["--profile", &profile_str, "--verbose", "1"])
+        .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::from(stdout_f))
         .stderr(Stdio::from(stderr_f));
@@ -366,9 +412,18 @@ pub fn forward_engine_errors_for_home(
     }
 }
 
+/// Detect whether any caller-configured security/AV process names are active (`SupervisorPolicyCfg.conflict_av_processes`).
 #[must_use]
-pub fn detect_huorong_active() -> bool {
-    any_process_matches_ci(&[String::from("hipsmain"), String::from("sysdiag")], &[])
+pub fn detect_conflict_av_processes(av_names: &[String]) -> bool {
+    let needles: Vec<String> = av_names
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if needles.is_empty() {
+        return false;
+    }
+    any_process_matches_ci(&needles, &[])
 }
 
 pub fn spawn_doh_guard_thread(

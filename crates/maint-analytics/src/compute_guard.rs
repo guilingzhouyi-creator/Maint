@@ -201,6 +201,16 @@ fn is_build_tool_name(name_lower: &str) -> bool {
             | "vite"
             | "tsc"
             | "webpack"
+            | "go"
+            | "dotnet"
+            | "cmake"
+            | "clang"
+            | "clang++"
+            | "bun"
+            | "gradle"
+            | "make"
+            | "zig"
+            | "maturin"
     )
 }
 

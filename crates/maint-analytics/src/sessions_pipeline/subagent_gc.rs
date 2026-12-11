@@ -86,7 +86,9 @@ pub(crate) fn select_bounded_subagent_gc_candidates<'a>(
         if !mode_match {
             continue;
         }
-        if item.agent == "opencode" && item.path.to_ascii_lowercase().ends_with("opencode.db") {
+        if !item.rule_id.ends_with(".sqlite_prune")
+            && item.path.to_ascii_lowercase().ends_with(".db")
+        {
             continue;
         }
         if item.age_days < min_age {

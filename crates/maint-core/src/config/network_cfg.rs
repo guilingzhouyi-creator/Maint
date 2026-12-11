@@ -144,6 +144,14 @@ pub struct PortsConfig {
     pub retired: Vec<RetiredPort>,
     #[serde(rename = "clientBindings")]
     pub client_bindings: Vec<ClientPortBinding>,
+    #[serde(rename = "appRules", default, skip_serializing_if = "Vec::is_empty")]
+    pub app_rules: Vec<super::PortAppRuleOverrideSpec>,
+    #[serde(
+        rename = "listenerProtocols",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub listener_protocols: BTreeMap<u16, String>,
 }
 
 impl PortsConfig {
@@ -227,7 +235,7 @@ impl PortsConfig {
             updated: crate::math::now_iso_utc()
                 .split('T')
                 .next()
-                .unwrap_or("2026-12-02")
+                .unwrap_or_default()
                 .to_owned(),
             roles,
             band_plan: vec![BandPlanEntry {
@@ -283,70 +291,9 @@ impl PortsConfig {
             updated: crate::math::now_iso_utc()
                 .split('T')
                 .next()
-                .unwrap_or("2026-12-02")
+                .unwrap_or_default()
                 .to_owned(),
             roles,
-            client_bindings: vec![
-                ClientPortBinding {
-                    label: "Clash verge_mixed_port == upstream".to_owned(),
-                    path: r"%APPDATA%\io.github.clash-verge-rev.clash-verge-rev\verge.yaml"
-                        .to_owned(),
-                    format: ClientBindingFormat::YamlPrefix,
-                    query: "verge_mixed_port:".to_owned(),
-                    expected_role: "upstream".to_owned(),
-                    alt_query: String::new(),
-                },
-                ClientPortBinding {
-                    label: "Clash template config.yaml mixed-port == upstream".to_owned(),
-                    path: r"%APPDATA%\io.github.clash-verge-rev.clash-verge-rev\config.yaml"
-                        .to_owned(),
-                    format: ClientBindingFormat::YamlPrefix,
-                    query: "mixed-port:".to_owned(),
-                    expected_role: "upstream".to_owned(),
-                    alt_query: String::new(),
-                },
-                ClientPortBinding {
-                    label: "generated runtime config mixed-port == upstream".to_owned(),
-                    path: r"%APPDATA%\io.github.clash-verge-rev.clash-verge-rev\clash-verge.yaml"
-                        .to_owned(),
-                    format: ClientBindingFormat::YamlPrefix,
-                    query: "mixed-port:".to_owned(),
-                    expected_role: "upstream".to_owned(),
-                    alt_query: String::new(),
-                },
-                ClientPortBinding {
-                    label: "Studio proxy_port == relay".to_owned(),
-                    path: r"%APPDATA%\Antigravity Studio\config.v2.json".to_owned(),
-                    format: ClientBindingFormat::JsonPointer,
-                    query: "/proxy_port".to_owned(),
-                    expected_role: "relay".to_owned(),
-                    alt_query: String::new(),
-                },
-                ClientPortBinding {
-                    label: "Studio outbound port == upstream".to_owned(),
-                    path: r"%APPDATA%\Antigravity Studio\config.v2.json".to_owned(),
-                    format: ClientBindingFormat::JsonPointer,
-                    query: "/outbound_proxy/port".to_owned(),
-                    expected_role: "upstream".to_owned(),
-                    alt_query: String::new(),
-                },
-                ClientPortBinding {
-                    label: "bridge profile upstream port (setup)".to_owned(),
-                    path: r"%PROXY_SETUP%\antigravity.pbprofile".to_owned(),
-                    format: ClientBindingFormat::JsonPointer,
-                    query: "/ProxyConfigs/0/Port".to_owned(),
-                    expected_role: "upstream".to_owned(),
-                    alt_query: String::new(),
-                },
-                ClientPortBinding {
-                    label: "bridge profile upstream port (ProxyBridge)".to_owned(),
-                    path: r"%LOCALAPPDATA%\ProxyBridge\antigravity.pbprofile".to_owned(),
-                    format: ClientBindingFormat::JsonPointer,
-                    query: "/ProxyConfigs/0/Port".to_owned(),
-                    expected_role: "upstream".to_owned(),
-                    alt_query: String::new(),
-                },
-            ],
             ..Default::default()
         }
     }
@@ -962,7 +909,8 @@ impl NetworkConfig {
         if !root_raw.is_empty() {
             return std::path::PathBuf::from(super::expand_env_vars(root_raw)).join("setup");
         }
-        std::path::PathBuf::from(super::expand_env_vars(super::DEFAULT_PROXYPAIR_DIR)).join("setup")
+        std::path::PathBuf::from(super::expand_env_vars(super::catalog::DEFAULT_NETWORK_ROOT))
+            .join("setup")
     }
 
     /// Resolve runtime proxy setup workspace relative to `main_dir`.

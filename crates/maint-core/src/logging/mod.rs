@@ -26,7 +26,10 @@ pub use reader::*;
 use rotation::compress_pending_shard_best_effort;
 pub use rotation::*;
 
-pub use async_sink::{enable_async_log_sink, flush_async_log_sink, shutdown_async_log_sink};
+pub use async_sink::{
+    enable_async_log_sink, enable_async_log_sink_with_policy, flush_async_log_sink,
+    shutdown_async_log_sink,
+};
 
 /// Canonical filename-safe UTC ISO-8601 basic timestamp (`YYYYMMDDTHHMMSSZ`), immune to local timezone/DST shifts.
 pub const UTC_COMPACT_ISO_FMT: &str = "%Y%m%dT%H%M%SZ";

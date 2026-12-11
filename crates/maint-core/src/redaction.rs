@@ -519,6 +519,45 @@ pub fn redact_text_cow(input: &str) -> Cow<'_, str> {
     cur
 }
 
+/// Redact built-in secrets plus caller-supplied custom token prefixes (`LoggingPolicy.custom_secret_prefixes`).
+#[must_use]
+pub fn redact_secrets_with_custom<'a>(input: &'a str, custom_prefixes: &[String]) -> Cow<'a, str> {
+    let mut cur = redact_text_cow(input);
+    for raw_pref in custom_prefixes {
+        let pref = raw_pref.trim();
+        if pref.is_empty() || !cur.contains(pref) {
+            continue;
+        }
+        let s = cur.as_ref();
+        let bs = s.as_bytes();
+        let mut out = String::with_capacity(s.len());
+        let mut pos = 0usize;
+        let mut changed = false;
+        while let Some(rel) = s[pos..].find(pref) {
+            let start = pos + rel;
+            let mut end = start + pref.len();
+            while end < bs.len() && is_tok_ch(bs[end]) {
+                end += 1;
+            }
+            if end > start + pref.len() && left_wb(bs, start) && right_wb(bs, end) {
+                out.push_str(&s[pos..start]);
+                out.push_str(pref);
+                out.push_str("***");
+                pos = end;
+                changed = true;
+            } else {
+                out.push_str(&s[pos..start + pref.len()]);
+                pos = start + pref.len();
+            }
+        }
+        if changed {
+            out.push_str(&s[pos..]);
+            cur = Cow::Owned(out);
+        }
+    }
+    cur
+}
+
 /// Mask Windows local user profile segments (`C:\Users\<name>\` -> `C:\Users\***\`) when exporting diagnostics.
 #[must_use]
 pub fn redact_user_paths_cow(input: &str) -> Cow<'_, str> {
@@ -633,9 +672,7 @@ struct AnomalyDomainMatchers {
 
 const COMP_DOMAIN_SPECS: &[(&str, u8)] = &[
     ("distill", 0),
-    ("devmem", 0),
     ("agent", 0),
-    ("dev-memory", 0),
     ("mem", 1),
     ("boot", 1),
     ("cpu", 2),
@@ -646,7 +683,6 @@ const COMP_DOMAIN_SPECS: &[(&str, u8)] = &[
     ("net", 5),
     ("proxy", 5),
     ("dns", 5),
-    ("clash", 5),
     ("doh", 5),
     ("tz", 5),
     ("uac", 6),
@@ -655,7 +691,6 @@ const COMP_DOMAIN_SPECS: &[(&str, u8)] = &[
 ];
 
 const MSG_DOMAIN_SPECS: &[(&str, u8)] = &[
-    ("dev-memory", 0),
     ("inference_server", 0),
     ("CON-MEM", 1),
     ("Ghost", 1),
@@ -681,8 +716,6 @@ const MSG_DOMAIN_SPECS: &[(&str, u8)] = &[
     ("CON-DISK", 4),
     ("vhdx", 4),
     ("CON-PORT", 5),
-    ("WinDivert", 5),
-    ("ProxyBridge", 5),
     ("CASCADE", 5),
     ("curlrc", 5),
     ("TZ_FLAP", 5),
@@ -761,6 +794,33 @@ pub fn anomaly_domain(component: &str, message: &str) -> &'static str {
         return "AUDIT";
     }
     "OTHER"
+}
+
+/// Classify anomaly domain while checking policy-configured `domain_classifier_overrides` first.
+#[must_use]
+pub fn anomaly_domain_with_rules(
+    component: &str,
+    message: &str,
+    overrides: &[crate::config::DomainClassifierRuleSpec],
+) -> String {
+    let comp_low = component.to_ascii_lowercase();
+    let msg_low = message.to_ascii_lowercase();
+    for rule in overrides {
+        let pat = rule.pattern.trim().to_ascii_lowercase();
+        let dom = rule.domain.trim();
+        if pat.is_empty() || dom.is_empty() {
+            continue;
+        }
+        let matched = match rule.scope.trim().to_ascii_lowercase().as_str() {
+            "component" => comp_low.contains(&pat),
+            "message" => msg_low.contains(&pat),
+            _ => comp_low.contains(&pat) || msg_low.contains(&pat),
+        };
+        if matched {
+            return dom.to_ascii_uppercase();
+        }
+    }
+    anomaly_domain(component, message).to_owned()
 }
 
 #[inline]

@@ -195,7 +195,7 @@ pub(super) fn scan_agent_archive_dirs(
 }
 
 pub(super) fn load_gateway_tracking(
-    adapters: &[AgentAdapterSpec],
+    _adapters: &[AgentAdapterSpec],
     home: &Path,
     roam_app: &Path,
     policy: Option<&Policy>,
@@ -243,39 +243,7 @@ pub(super) fn load_gateway_tracking(
         }
     }
 
-    if !loaded_from_cfg {
-        if let Some(mp) = adapters
-            .iter()
-            .find(|a| a.enabled && a.id.eq_ignore_ascii_case("magpie"))
-        {
-            for raw in &mp.store_paths {
-                let base = expand_adapter_path(raw, home, roam_app);
-                let dp = base.join("distill.json");
-                if let Ok(obj) = maint_core::sync::read_json_no_bom::<Value>(&dp) {
-                    if let Some(done) = obj.get("done").and_then(Value::as_object) {
-                        for k in done.keys() {
-                            if let Some((_, tail)) = k.split_once('/') {
-                                distill_ids.insert(tail.to_owned());
-                            }
-                        }
-                    }
-                }
-            }
-            for raw in &mp.extra_cache_dirs {
-                let c15 = expand_adapter_path(raw, home, roam_app).join("calls-v15");
-                if let Ok(rd) = std::fs::read_dir(&c15) {
-                    for ent in rd.flatten() {
-                        let p = ent.path();
-                        if p.extension().and_then(|s| s.to_str()) == Some("gob") {
-                            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                                gob_stems.insert(stem.to_owned());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let _ = loaded_from_cfg;
     (distill_ids, gob_stems)
 }
 
@@ -798,7 +766,7 @@ pub(super) fn collect_reclaim_candidates(
     for p in &ra_cands.prune_files {
         push_item(
             RULE_GATEWAY_REQUEST_ARCHIVE_PRUNE,
-            "magpie",
+            "gateway",
             "Aged gateway request-archive payloads",
             p.clone(),
             0,

@@ -20,6 +20,7 @@ fn main() {
         }],
         code_roots: vec![r"R:\CODE".to_owned(), r"C:\CODE_dev".to_owned()],
         extra_roots: vec![r"C:\Maintenance".to_owned()],
+        ..Default::default()
     };
     runner.run_batched("sessions_normalize_repo_root", 10, 50, 200, || {
         let a = normalize_to_repo_root_with(

@@ -68,6 +68,7 @@ mod tests {
             }],
             code_roots: vec![r"R:\Workspaces".to_owned()],
             extra_roots: Vec::new(),
+            ..Default::default()
         };
         assert_eq!(
             normalize_to_repo_root_with(r"C:\legacy_ws\extensions\WebGames\src", &norm_cfg),

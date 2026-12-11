@@ -426,7 +426,7 @@ pub(super) fn distill_antigravity_db_fallback(
                 if cmd_str.contains('\\') || cmd_str.contains('/') {
                     tool_paths.push(cmd_str.clone());
                 } else {
-                    tool_cmds.push(strip_rtk_wrapper(&cmd_str));
+                    tool_cmds.push(strip_cli_wrapper_prefixes(&cmd_str, &[]));
                 }
             }
             if !tool_name.is_empty() {
@@ -551,9 +551,15 @@ pub(super) fn distill_antigravity_db_fallback(
     })
 }
 
-fn strip_rtk_wrapper(cmd: &str) -> String {
+fn strip_cli_wrapper_prefixes(cmd: &str, prefixes: &[&str]) -> String {
     let t = cmd.trim();
-    for pfx in ["rtk err ", "rtk test ", "rtk bypass ", "rtk "] {
+    let defaults = ["rtk err ", "rtk test ", "rtk bypass ", "rtk "];
+    let list = if prefixes.is_empty() {
+        &defaults[..]
+    } else {
+        prefixes
+    };
+    for pfx in list {
         if let Some(rest) = t.strip_prefix(pfx) {
             return rest.trim().to_owned();
         }
@@ -577,7 +583,7 @@ fn extract_tool_call_artifacts(
         }
     };
     let push_cmd = |raw: &str, out: &mut Vec<String>| {
-        let clean = strip_rtk_wrapper(raw);
+        let clean = strip_cli_wrapper_prefixes(raw, &[]);
         if !clean.is_empty() && out.len() < 60 {
             out.push(clean);
         }

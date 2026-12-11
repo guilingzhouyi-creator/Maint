@@ -466,10 +466,13 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
             "otherLlmCount": llm_cnt,
             "vmmemRunning": vmmem_running,
             "vmmemPrivMb": round_n(vmmem_priv_mb, 1),
-            "devMemoryWarnErrors24h": log_an
+            "memoryBridgeWarnErrors24h": log_an
                 .external_anomalies
                 .iter()
-                .filter(|a| a.origin.eq_ignore_ascii_case("dev-memory"))
+                .filter(|a| {
+                    let bridge_origin = policy.memory_bridge.kind.trim();
+                    !bridge_origin.is_empty() && a.origin.eq_ignore_ascii_case(bridge_origin)
+                })
                 .map(|a| a.count)
                 .sum::<usize>()
                 + log_an
@@ -477,7 +480,9 @@ pub(super) fn finalize_and_write_audit_report(inp: AuditReportInput<'_>) -> Resu
                     .iter()
                     .filter(|c| {
                         let low = c.component.to_ascii_lowercase();
-                        low.contains("dev-memory") || low.contains("devmem")
+                        let bridge_kind = policy.memory_bridge.kind.trim().to_ascii_lowercase();
+                        (!bridge_kind.is_empty() && low.contains(&bridge_kind))
+                            || low.contains("memory_bridge")
                     })
                     .map(|c| c.count)
                     .sum::<usize>(),

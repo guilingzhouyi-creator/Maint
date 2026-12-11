@@ -290,7 +290,7 @@ pub fn run_audit_with_sink(
     let wsl_snap = (!opts.no_wsl && opts.scope == AuditScope::Full && pt.vmmem_running)
         .then(|| crate::discovery::resolve_wsl_distro(&policy.wsl_governor.distro))
         .flatten()
-        .and_then(|d| run_wsl_audit_script(&d));
+        .and_then(|d| run_wsl_audit_script(&d, &policy.wsl_governor));
     let m3_used = wsl_snap.as_ref().map(|w| w.used_gb);
     let m4_dev = wsl_snap.as_ref().map(|w| w.dev_gb);
     let m5_wsl_mb = wsl_snap.as_ref().and_then(|w| w.oc_mb);

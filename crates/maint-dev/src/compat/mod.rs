@@ -571,7 +571,7 @@ pub fn render_compat_sarif(report: &CompatAuditReport) -> serde_json::Value {
                 "driver": {
                     "name": "maint-compat-gate",
                     "version": report.current_version,
-                    "informationUri": "https://github.com/guilingzhouyi-creator/Maint",
+                    "informationUri": env!("CARGO_PKG_REPOSITORY"),
                     "rules": rules
                 }
             },

@@ -1,6 +1,7 @@
 use super::orchestrator::{
-    build_context_analytics, ContextCandidates, ContextConstraint, ContextTelemetryReport,
-    ContextTotals, SkillUsageRow, SubagentUsageRow, TelemetryMetrics, WorkspaceSummary,
+    build_context_analytics_for_main_dir, ContextCandidates, ContextConstraint,
+    ContextTelemetryReport, ContextTotals, SkillUsageRow, SubagentUsageRow, TelemetryMetrics,
+    WorkspaceSummary,
 };
 use super::probes::{GlobalContextAudit, MagpieMcpAudit, SystemSyncAudit};
 use super::rtk::RtkLeaksAudit;
@@ -92,7 +93,7 @@ pub fn invoke_context_audit(
         }
     }
     let mut rep: ContextTelemetryReport = if need_run {
-        build_context_analytics(home, out_dir, policy)?
+        build_context_analytics_for_main_dir(home, out_dir, Some(main_dir), policy)?
     } else {
         maint_core::read_json_no_bom(&ctx_json_path)?
     };
@@ -109,16 +110,16 @@ pub fn invoke_context_audit(
 
     let rules_ok = rep.rules_healthy;
     let rules_kb = t.always_on_rules_kb;
-    let glob_kb = g.gemini_md_kb;
+    let glob_kb = g.global_rules_kb;
     let dup_rt = t.duplicate_runtime_plugins_count;
-    let sup_en = g.superpowers_enabled;
+    let forb_cnt = g.forbidden_plugins_enabled.len();
 
     let con01 = ContextConstraint {
         id: "CON-CTX-01".to_owned(),
         pass: rules_ok,
         sev: if rules_ok { "S0_INFO" } else { "S2_MEDIUM" }.to_owned(),
         tier: "T0_READONLY".to_owned(),
-        detail: format!("alwaysOnRules={rules_kb}KB (globalGemini={glob_kb}KB), dupRuntime={dup_rt}, superpowers={sup_en}"),
+        detail: format!("alwaysOnRules={rules_kb}KB (globalRules={glob_kb}KB), dupRuntime={dup_rt}, forbiddenPlugins={forb_cnt}"),
     };
 
     let con02_pass = cand.cold_skills.is_empty()
@@ -139,14 +140,14 @@ pub fn invoke_context_audit(
         ),
     };
 
-    let drift = &g.agy_fast_drift;
-    let agy_installed = drift.version.is_some();
-    let devmem_installed = drift.devmem_rule_bytes > 0 || !drift.devmem_eager_tools.is_empty();
-    let drifted = if agy_installed || devmem_installed {
+    let drift = &g.plugin_drift;
+    let monitored_installed = !drift.plugins.is_empty();
+    let drifted = if monitored_installed {
         drift.drifted
     } else {
         false
     };
+    let monitored_rule_bytes: u64 = drift.plugins.iter().map(|p| p.rule_bytes).sum();
     let rtk_enabled = policy.context_governance.rtk_audit_enabled;
     let rtk_cfg_ok = rtk.config_exists;
     let rtk_flt = rtk.active_filters;
@@ -163,15 +164,14 @@ pub fn invoke_context_audit(
         tier: "T0_READONLY".to_owned(),
         detail: if rtk_enabled {
             format!(
-                "drifted={drifted} (agyB={},dmB={}), staleMcp={stale_mcp_count}, rtkCfg={rtk_cfg_ok}, rtkFlt={rtk_flt} (trusted={rtk_trusted}), rtkAllSaved={rtk_all_pct}% (30d={rtk_30_pct}%,7d={})",
-                drift.rule_bytes,
-                drift.devmem_rule_bytes,
+                "drifted={drifted} (monitoredB={monitored_rule_bytes}, plugins={}), staleMcp={stale_mcp_count}, rtkCfg={rtk_cfg_ok}, rtkFlt={rtk_flt} (trusted={rtk_trusted}), rtkAllSaved={rtk_all_pct}% (30d={rtk_30_pct}%,7d={})",
+                drift.plugins.len(),
                 rtk_7_pct.map_or_else(|| "null".to_owned(), |v| v.to_string())
             )
         } else {
             format!(
-                "drifted={drifted} (agyB={},dmB={}), staleMcp={stale_mcp_count}, rtkAudit=disabled",
-                drift.rule_bytes, drift.devmem_rule_bytes,
+                "drifted={drifted} (monitoredB={monitored_rule_bytes}, plugins={}), staleMcp={stale_mcp_count}, rtkAudit=disabled",
+                drift.plugins.len(),
             )
         },
     };
@@ -272,8 +272,8 @@ pub fn invoke_context_audit(
             tel.sessions_total
         ),
         format!(
-            "- **常驻规则基线 (`CON-CTX-01`: {})**：合计 **{} KB**（全局 `GEMINI.md`={} KB, 工作区 `AGENTS.md`={} KB）｜ 运行时重复插件={} ｜ `superpowers`={}",
-            con01.pass, rules_kb, glob_kb, w.agents_md_kb, dup_rt, sup_en
+            "- **常驻规则基线 (`CON-CTX-01`: {})**：合计 **{} KB**（全局规则={} KB, 工作区 `AGENTS.md`={} KB）｜ 运行时重复插件={} ｜ 禁用插件启用数={}",
+            con01.pass, rules_kb, glob_kb, w.agents_md_kb, dup_rt, forb_cnt
         ),
         format!(
             "- **工作区资产规模**：Skills=**{}**（索引 ~{} chars, 正文 {} KB）｜ SubAgents=**{}**（{} KB）｜ 活跃插件 MCP={}",
@@ -293,25 +293,30 @@ pub fn invoke_context_audit(
         ),
     ];
     {
-        let bili_folds = mag.bili_saved.folds.unwrap_or(0);
-        let bili_txt = if bili_folds > 0 {
-            format!(" ｜ Magpie Bili folds={bili_folds}")
+        let gw_folds = mag.bili_saved.folds.unwrap_or(0);
+        let gw_txt = if gw_folds > 0 {
+            format!(" ｜ Gateway folds={gw_folds}")
         } else {
             String::new()
         };
-        let af_ver = drift.version.as_deref().unwrap_or("unknown");
-        let af_upd = drift.auto_update.as_deref().unwrap_or("unknown");
-        let af_spills = drift.spills_count;
-        let af_spill_mb = round_n(drift.spills_bytes as f64 / 1_048_576.0, 2);
-        let af_calls = tel.agy_fast_calls_30d;
-        let af_ops = tel.agy_fast_logical_ops_30d;
-        let af_cli = tel.agy_fast_cli_calls_30d;
-        let af_pack = tel.agy_fast_avg_pack_30d;
+        let bt_calls = tel.batch_tool_calls_30d;
+        let bt_ops = tel.batch_tool_logical_ops_30d;
+        let bt_cli = tel.batch_tool_cli_calls_30d;
+        let bt_pack = tel.batch_tool_avg_pack_30d;
+        let primary_pl = drift.plugins.first();
+        let p_ver = primary_pl
+            .and_then(|p| p.version.as_deref())
+            .unwrap_or("none");
+        let p_upd = primary_pl
+            .and_then(|p| p.auto_update.as_deref())
+            .unwrap_or("unknown");
+        let p_spills: usize = drift.plugins.iter().map(|p| p.spills_count).sum();
+        let p_spill_bytes: u64 = drift.plugins.iter().map(|p| p.spills_bytes).sum();
+        let p_spill_mb = round_n(p_spill_bytes as f64 / 1_048_576.0, 2);
         md.push(format!(
-            "- **插件与 RTK/Magpie 联动 (`CON-CTX-03`: {})**：`agy-fast` v{af_ver} ({}B, autoUpdate={af_upd}, 30d={af_calls}次/{af_ops}ops={af_pack}x, cli={af_cli}, spills={af_spills}/{af_spill_mb}MB) / `dev-memory`={}B ｜ 废弃 MCP={stale_mcp_count} ｜ `rtk` 全量省 **{}** tok (**{rtk_all_pct}%**, oversized={}), 30d=**{rtk_30_pct}%**, 7d=**{}%**, trusted={rtk_trusted}, recall={}%{bili_txt}",
+            "- **插件与 RTK/网关联动 (`CON-CTX-03`: {})**：监控插件={} (primary v{p_ver}, autoUpdate={p_upd}, totalRules={monitored_rule_bytes}B, 30d={bt_calls}次/{bt_ops}ops={bt_pack}x, cli={bt_cli}, spills={p_spills}/{p_spill_mb}MB) ｜ 废弃 MCP={stale_mcp_count} ｜ `rtk` 全量省 **{}** tok (**{rtk_all_pct}%**, oversized={}), 30d=**{rtk_30_pct}%**, 7d=**{}%**, trusted={rtk_trusted}, recall={}%{gw_txt}",
             con03.pass,
-            drift.rule_bytes,
-            drift.devmem_rule_bytes,
+            drift.plugins.len(),
             rtk.all_time_saved_tokens,
             rtk.oversized_excluded,
             rtk_7_pct.map_or_else(|| "n/a".to_owned(), |v| v.to_string()),

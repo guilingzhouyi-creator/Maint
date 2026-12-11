@@ -1029,7 +1029,9 @@ pub fn discover_autogc_candidate_paths(
     }
     let localapp = env.local_app.to_string_lossy().into_owned();
     let appdata = env.app_data.to_string_lossy().into_owned();
+    let dormant_main_dir = maint_core::resolve_maint_home(None, None).main_dir;
     let dormant = scan_dormant_tools(
+        &dormant_main_dir,
         &env.home,
         &localapp,
         &appdata,

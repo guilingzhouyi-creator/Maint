@@ -103,18 +103,22 @@ fn describe_trigger(t: &MaintTaskTrigger) -> String {
         MaintTaskTrigger::Logon {
             delay_iso: None,
             include_network_profile_event: false,
+            ..
         } => "Logon".to_owned(),
         MaintTaskTrigger::Logon {
             delay_iso: Some(d),
             include_network_profile_event: false,
+            ..
         } => format!("Logon+{d}"),
         MaintTaskTrigger::Logon {
             delay_iso: None,
             include_network_profile_event: true,
+            ..
         } => "Logon+NetEvent".to_owned(),
         MaintTaskTrigger::Logon {
             delay_iso: Some(d),
             include_network_profile_event: true,
+            ..
         } => format!("Logon+{d}+NetEvent"),
         MaintTaskTrigger::Daily {
             time_hms,

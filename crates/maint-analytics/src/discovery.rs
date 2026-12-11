@@ -74,58 +74,7 @@ pub fn probe_tool_cache_paths() -> BTreeMap<String, String> {
     tool_cache_paths
 }
 
-/// Parse UTF-16LE (default `wsl.exe --list --quiet`) or UTF-8 stdout into clean distro names.
-#[must_use]
-pub fn parse_wsl_distro_list(raw: &[u8]) -> Vec<String> {
-    let text = if raw.len() >= 2 && ((raw[0] == 0xFF && raw[1] == 0xFE) || raw.contains(&0)) {
-        let slice = if raw.starts_with(&[0xFF, 0xFE]) {
-            &raw[2..]
-        } else {
-            raw
-        };
-        let u16s: Vec<u16> = slice
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        String::from_utf16_lossy(&u16s)
-    } else {
-        decode_win_cli_bytes(raw)
-    };
-    text.lines()
-        .map(|l| maint_core::strip_utf8_bom(l.trim()))
-        .filter(|l| !l.is_empty() && !l.contains("has no installed distributions"))
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
-/// Probe installed WSL distributions on this machine without hardcoding `"Ubuntu"`.
-#[must_use]
-pub fn discover_wsl_distros() -> Vec<String> {
-    let Ok(out) = run_hidden_capture(
-        maint_core::config::catalog::EXE_WSL,
-        &["--list", "--quiet"],
-        None,
-    ) else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    parse_wsl_distro_list(&out.stdout)
-}
-
-/// Resolve `"auto"` or empty WSL distro name against discovered installations.
-#[must_use]
-pub fn resolve_wsl_distro(configured: &str) -> Option<String> {
-    let trimmed = configured.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
-        discover_wsl_distros().into_iter().next()
-    } else {
-        Some(trimmed.to_owned())
-    }
-}
+pub use maint_win32::sys_info::{discover_wsl_distros, parse_wsl_distro_list, resolve_wsl_distro};
 
 /// Probe host capabilities (volumes, GPU, WSL, proxy stack, AI agent stores, memory bridge) cleanly.
 #[must_use]
@@ -615,7 +564,7 @@ pub struct ExtensionDiscoveryReport {
     pub rtk_detected: bool,
     pub rtk_config_dir: Option<String>,
     pub memory_bridge_script: Option<String>,
-    pub dev_memory_projects_dir: Option<String>,
+    pub memory_projects_dir: Option<String>,
     pub inference_cache_db: Option<String>,
     pub process_families: BTreeMap<String, String>,
     pub wsl_ignored_daemon_args: Vec<String>,
@@ -718,6 +667,9 @@ pub fn discover_suggested_extensions(
         .map(PathBuf::from)
         .unwrap_or_else(|_| home.join(r"AppData\Roaming"));
 
+    let loaded_pol = maint_core::config::Policy::load_from_main_dir(main_dir).ok();
+    let cfg_cg = loaded_pol.as_ref().map(|p| &p.context_governance);
+
     for ad in known_discoverable_adapters(main_dir) {
         let present = ad
             .store_paths
@@ -725,80 +677,75 @@ pub fn discover_suggested_extensions(
             .chain(ad.archive_dirs.iter())
             .any(|raw| expand_home_rel_probe(raw, home).exists());
         if present {
-            if ad.id == "antigravity" {
-                rep.process_families
-                    .insert("antigravity".to_owned(), "Antigravity".to_owned());
-                rep.process_families
-                    .insert("language_server".to_owned(), "Antigravity".to_owned());
-            } else if ad.id == "magpie" {
-                rep.process_families
-                    .insert("magpie".to_owned(), "magpie".to_owned());
-                rep.process_families
-                    .insert("magpie-bun".to_owned(), "magpie".to_owned());
-                rep.process_families
-                    .insert("pf-serve-vulkan".to_owned(), "magpie".to_owned());
+            for fam in &ad.process_families {
+                let k = fam.trim().to_ascii_lowercase();
+                if !k.is_empty() {
+                    let v = if ad.label.trim().is_empty() {
+                        ad.id.clone()
+                    } else {
+                        ad.label.clone()
+                    };
+                    rep.process_families.insert(k, v);
+                }
             }
             rep.discovered_adapters.push(ad);
         }
     }
 
-    let gemini_cfg = home.join(r".gemini\config");
-    if gemini_cfg.is_dir() {
-        rep.context_config_dir = Some(r"%USERPROFILE%\.gemini\config".to_owned());
-        struct BuiltinPluginProbe {
-            id: &'static str,
-            rel_dir: &'static str,
-            dir_env: &'static str,
-            server_key: &'static str,
-            max_rule_bytes: u64,
-            forbidden_eager_tools: &'static [&'static str],
-            expected_server: &'static str,
-        }
-        const BUILTIN_PLUGINS: &[BuiltinPluginProbe] = &[
-            BuiltinPluginProbe {
-                id: "agy-fast",
-                rel_dir: r"plugins\agy-fast",
-                dir_env: r"%USERPROFILE%\.gemini\config\plugins\agy-fast",
-                server_key: "fast",
-                max_rule_bytes: 6500,
-                forbidden_eager_tools: &[],
-                expected_server: "agy-fast_fast",
-            },
-            BuiltinPluginProbe {
-                id: "dev-memory",
-                rel_dir: r"plugins\dev-memory",
-                dir_env: r"%USERPROFILE%\.gemini\config\plugins\dev-memory",
-                server_key: "devmem",
-                max_rule_bytes: 1600,
-                forbidden_eager_tools: &["devmem_supersede", "devmem_stats"],
-                expected_server: "dev-memory_devmem",
-            },
-        ];
-        for p in BUILTIN_PLUGINS {
-            if gemini_cfg.join(p.rel_dir).is_dir() {
-                rep.discovered_monitored_plugins.push(MonitoredPluginSpec {
-                    id: p.id.to_owned(),
-                    kind: "mcp_plugin".to_owned(),
-                    dir: p.dir_env.to_owned(),
-                    mcp_config_rel: "mcp_config.json".to_owned(),
-                    server_key: p.server_key.to_owned(),
-                    rules_rel: r"rules\AGENTS.md".to_owned(),
-                    max_rule_bytes: p.max_rule_bytes,
-                    forbidden_eager_tools: p
-                        .forbidden_eager_tools
-                        .iter()
-                        .map(|s| (*s).to_owned())
-                        .collect(),
-                    enabled: true,
-                });
-                rep.expected_mcp_servers.push(p.expected_server.to_owned());
+    let cfg_dir_raw = cfg_cg
+        .map(|c| c.config_dir.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let context_cfg = if cfg_dir_raw.is_empty() {
+        home.join(r".gemini\config")
+    } else {
+        expand_home_rel_probe(cfg_dir_raw, home)
+    };
+    if context_cfg.is_dir() {
+        rep.context_config_dir = Some(if cfg_dir_raw.is_empty() {
+            r"%USERPROFILE%\.gemini\config".to_owned()
+        } else {
+            cfg_dir_raw.to_owned()
+        });
+        if let Some(cg) = cfg_cg {
+            for probe in &cg.plugin_probes {
+                let rel = probe.rel_path.trim();
+                if rel.is_empty() {
+                    continue;
+                }
+                if context_cfg.join(rel).is_dir() {
+                    let rule_rel = probe
+                        .rule_files
+                        .first()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| r"rules\AGENTS.md".to_owned());
+                    let dir_str = if cfg_dir_raw.is_empty() {
+                        format!(r"%USERPROFILE%\.gemini\config\{rel}")
+                    } else {
+                        format!(r"{cfg_dir_raw}\{rel}")
+                    };
+                    rep.discovered_monitored_plugins.push(MonitoredPluginSpec {
+                        id: probe.id.clone(),
+                        kind: "mcp_plugin".to_owned(),
+                        dir: dir_str,
+                        mcp_config_rel: "mcp_config.json".to_owned(),
+                        server_key: probe.id.clone(),
+                        rules_rel: rule_rel,
+                        max_rule_bytes: probe.max_bytes,
+                        forbidden_eager_tools: Vec::new(),
+                        enabled: true,
+                    });
+                    rep.expected_mcp_servers.push(probe.id.clone());
+                }
             }
         }
     }
-    let magpie_cfg = home.join(r".config\magpie");
-    if magpie_cfg.is_dir() {
-        rep.mcp_registry_dir = Some(r"%USERPROFILE%\.config\magpie".to_owned());
-        rep.expected_mcp_servers.push("magpie".to_owned());
+    if let Some(cg) = cfg_cg {
+        let reg_raw = cg.mcp_registry_dir.trim();
+        if !reg_raw.is_empty() && expand_home_rel_probe(reg_raw, home).is_dir() {
+            rep.mcp_registry_dir = Some(reg_raw.to_owned());
+        }
     }
     rep.expected_mcp_servers.push("maint".to_owned());
 
@@ -809,23 +756,31 @@ pub fn discover_suggested_extensions(
         rep.rtk_config_dir = Some(r"%APPDATA%\rtk".to_owned());
     }
 
-    let bridge_rel = maint_core::config::catalog::REL_DEVMEM_BRIDGE;
-    if main_dir.join(bridge_rel).is_file() {
-        rep.memory_bridge_script = Some(bridge_rel.to_owned());
+    if let Some(bridge_script) = loaded_pol
+        .as_ref()
+        .and_then(|p| p.resolved_memory_bridge_script(main_dir))
+    {
+        rep.memory_bridge_script = Some(bridge_script.display().to_string());
     }
-    if let Some(drv) = dev_drive_root {
-        let proj = drv.join(r"dev-memory\projects");
-        if proj.is_dir() {
-            rep.dev_memory_projects_dir = Some(proj.display().to_string());
+    if let Some(ref pol) = loaded_pol {
+        let pdir_raw = pol.memory_bridge.projects_dir.trim();
+        if !pdir_raw.is_empty() {
+            let pdir = expand_home_rel_probe(pdir_raw, home);
+            if pdir.is_dir() {
+                rep.memory_projects_dir = Some(pdir.display().to_string());
+            }
         }
-        for rel in [
-            r"dev-memory\runtime\inference_cache.db",
-            r"dev-memory\cache.db",
-        ] {
-            let dbp = drv.join(rel);
-            if dbp.is_file() {
-                rep.inference_cache_db = Some(dbp.display().to_string());
-                break;
+        if let Some(drv) = dev_drive_root {
+            for rel in &pol.inference_governance.cache_db_fallback_paths {
+                let rel_tr = rel.trim();
+                if rel_tr.is_empty() {
+                    continue;
+                }
+                let dbp = drv.join(rel_tr);
+                if dbp.is_file() {
+                    rep.inference_cache_db = Some(dbp.display().to_string());
+                    break;
+                }
             }
         }
     }
@@ -838,15 +793,20 @@ pub fn discover_suggested_extensions(
             ) {
                 if out.status.success() {
                     let ps_txt = decode_win_cli_bytes(&out.stdout).to_ascii_lowercase();
-                    for marker in [
-                        "/root/wsl-relay.mjs",
-                        "/root/docker-shim.mjs",
-                        "unattended-upgrade-shutdown",
-                    ] {
-                        if ps_txt.contains(marker)
-                            && !rep.wsl_ignored_daemon_args.iter().any(|x| x == marker)
+                    let mut markers: Vec<String> = vec!["unattended-upgrade-shutdown".to_owned()];
+                    if let Some(ref pol) = loaded_pol {
+                        for m in &pol.wsl_governor.custom_shim_markers {
+                            let ml = m.trim().to_ascii_lowercase();
+                            if !ml.is_empty() && !markers.contains(&ml) {
+                                markers.push(ml);
+                            }
+                        }
+                    }
+                    for marker in markers {
+                        if ps_txt.contains(&marker)
+                            && !rep.wsl_ignored_daemon_args.iter().any(|x| x == &marker)
                         {
-                            rep.wsl_ignored_daemon_args.push(marker.to_owned());
+                            rep.wsl_ignored_daemon_args.push(marker);
                         }
                     }
                 }
@@ -965,7 +925,7 @@ pub fn apply_discovered_extensions_to_local_overlay(
         }
     }
 
-    if rep.memory_bridge_script.is_some() || rep.dev_memory_projects_dir.is_some() {
+    if rep.memory_bridge_script.is_some() || rep.memory_projects_dir.is_some() {
         let mut mb: MemoryBridgeCfg = root_obj
             .get("memory_bridge")
             .and_then(|v| maint_core::config::parse_json_value(v).ok())
@@ -978,7 +938,7 @@ pub fn apply_discovered_extensions_to_local_overlay(
                 mb_changed = true;
             }
         }
-        if let Some(ref pdir) = rep.dev_memory_projects_dir {
+        if let Some(ref pdir) = rep.memory_projects_dir {
             if force || mb.projects_dir.trim().is_empty() {
                 mb.projects_dir = pdir.clone();
                 mb_changed = true;
@@ -986,7 +946,7 @@ pub fn apply_discovered_extensions_to_local_overlay(
         }
         if mb_changed {
             if mb.kind.trim().is_empty() {
-                mb.kind = "dev-memory".to_owned();
+                mb.kind = "generic".to_owned();
             }
             root_obj.insert("memory_bridge".to_owned(), serde_json::to_value(mb)?);
             changed = true;

@@ -31,6 +31,8 @@ pub struct RecognitionZoneSpec {
     pub requires_capabilities: Vec<String>,
     #[serde(rename = "blindspotSkipNames")]
     pub blindspot_skip_names: Vec<String>,
+    #[serde(rename = "replaceBlindspotSkipNames", default)]
+    pub replace_blindspot_skip_names: bool,
     #[serde(rename = "usnWatchPrefixes")]
     pub usn_watch_prefixes: Vec<String>,
     pub enabled: bool,
@@ -46,6 +48,7 @@ impl Default for RecognitionZoneSpec {
             uses_dev_drive: false,
             requires_capabilities: Vec::new(),
             blindspot_skip_names: Vec::new(),
+            replace_blindspot_skip_names: false,
             usn_watch_prefixes: Vec::new(),
             enabled: true,
         }
@@ -668,7 +671,42 @@ pub fn capability_satisfied(req: &str, caps: &CapabilityRegistry) -> bool {
 /// Default built-in recognition zones compatible with legacy `ScanZone` IDs.
 #[must_use]
 pub fn builtin_recognition_zones(cfg: &ScanZoneCfg) -> Vec<RecognitionZoneSpec> {
+    builtin_recognition_zones_with_catalog(
+        cfg,
+        crate::config::session_cfg::default_agent_catalog_doc(),
+    )
+}
+
+/// Built-in recognition zones deriving `ZONE_AI_AGENTS` skip names from the active [`crate::config::AgentCatalogDoc`].
+#[must_use]
+pub fn builtin_recognition_zones_with_catalog(
+    cfg: &ScanZoneCfg,
+    catalog: &crate::config::session_cfg::AgentCatalogDoc,
+) -> Vec<RecognitionZoneSpec> {
     let ttl_or = |v: f64, def: f64| if v > 0.0 { v } else { def };
+    let mut ai_skip_names: Vec<String> = Vec::new();
+    for ad in &catalog.adapters {
+        if !ad.enabled {
+            continue;
+        }
+        for name in &ad.vendor_safelist_names {
+            let clean = name.trim().to_ascii_lowercase();
+            if !clean.is_empty() && !ai_skip_names.contains(&clean) {
+                ai_skip_names.push(clean);
+            }
+        }
+        for raw in &ad.store_paths {
+            let trimmed = raw.trim().replace('/', "\\");
+            if let Some(rest) = trimmed.strip_prefix("~\\") {
+                if let Some(seg) = rest.split('\\').next() {
+                    let seg_low = seg.to_ascii_lowercase();
+                    if !seg_low.is_empty() && !ai_skip_names.contains(&seg_low) {
+                        ai_skip_names.push(seg_low);
+                    }
+                }
+            }
+        }
+    }
     vec![
         RecognitionZoneSpec {
             id: ZONE_OS_TEMP.to_owned(),
@@ -678,6 +716,7 @@ pub fn builtin_recognition_zones(cfg: &ScanZoneCfg) -> Vec<RecognitionZoneSpec> 
             uses_dev_drive: false,
             requires_capabilities: Vec::new(),
             blindspot_skip_names: vec!["temp".to_owned(), "crashdumps".to_owned()],
+            replace_blindspot_skip_names: false,
             usn_watch_prefixes: Vec::new(),
             enabled: true,
         },
@@ -689,6 +728,7 @@ pub fn builtin_recognition_zones(cfg: &ScanZoneCfg) -> Vec<RecognitionZoneSpec> 
             uses_dev_drive: true,
             requires_capabilities: vec!["dev_drive".to_owned()],
             blindspot_skip_names: Vec::new(),
+            replace_blindspot_skip_names: false,
             usn_watch_prefixes: Vec::new(),
             enabled: true,
         },
@@ -699,13 +739,8 @@ pub fn builtin_recognition_zones(cfg: &ScanZoneCfg) -> Vec<RecognitionZoneSpec> 
             heavy: false,
             uses_dev_drive: false,
             requires_capabilities: Vec::new(),
-            blindspot_skip_names: vec![
-                ".gemini".to_owned(),
-                ".codex".to_owned(),
-                ".claude".to_owned(),
-                ".config".to_owned(),
-                "antigravity".to_owned(),
-            ],
+            blindspot_skip_names: ai_skip_names,
+            replace_blindspot_skip_names: false,
             usn_watch_prefixes: Vec::new(),
             enabled: true,
         },
@@ -724,13 +759,13 @@ pub fn builtin_recognition_zones(cfg: &ScanZoneCfg) -> Vec<RecognitionZoneSpec> 
                 "nvidia".to_owned(),
                 "nvidia corporation".to_owned(),
                 "d3dscache".to_owned(),
-                "antigravityproxypair".to_owned(),
                 "maint".to_owned(),
                 "wsl".to_owned(),
                 "code".to_owned(),
                 ".cargo".to_owned(),
                 ".rustup".to_owned(),
             ],
+            replace_blindspot_skip_names: false,
             usn_watch_prefixes: Vec::new(),
             enabled: true,
         },
@@ -743,7 +778,21 @@ pub fn merge_zone_specs(
     cfg: &ScanZoneCfg,
     custom: &[RecognitionZoneSpec],
 ) -> Vec<RecognitionZoneSpec> {
-    let mut out = builtin_recognition_zones(cfg);
+    merge_zone_specs_with_catalog(
+        cfg,
+        custom,
+        crate::config::session_cfg::default_agent_catalog_doc(),
+    )
+}
+
+/// Merge built-in recognition zones (derived from `catalog`) with user-registered zones.
+#[must_use]
+pub fn merge_zone_specs_with_catalog(
+    cfg: &ScanZoneCfg,
+    custom: &[RecognitionZoneSpec],
+    catalog: &crate::config::session_cfg::AgentCatalogDoc,
+) -> Vec<RecognitionZoneSpec> {
+    let mut out = builtin_recognition_zones_with_catalog(cfg, catalog);
     for cz in custom {
         let id_clean = cz.id.trim();
         if id_clean.is_empty() {
@@ -751,7 +800,19 @@ pub fn merge_zone_specs(
         }
         if let Some(pos) = out.iter().position(|z| z.id.eq_ignore_ascii_case(id_clean)) {
             if cz.enabled {
-                out[pos] = cz.clone();
+                if cz.replace_blindspot_skip_names {
+                    out[pos] = cz.clone();
+                } else {
+                    let mut merged = cz.clone();
+                    let mut combined = out[pos].blindspot_skip_names.clone();
+                    for name in &cz.blindspot_skip_names {
+                        if !combined.iter().any(|x| x.eq_ignore_ascii_case(name)) {
+                            combined.push(name.clone());
+                        }
+                    }
+                    merged.blindspot_skip_names = combined;
+                    out[pos] = merged;
+                }
             } else {
                 out.remove(pos);
             }
@@ -1279,6 +1340,7 @@ mod tests {
             uses_dev_drive: false,
             requires_capabilities: vec![],
             blindspot_skip_names: vec!["unity".to_owned()],
+            replace_blindspot_skip_names: false,
             usn_watch_prefixes: Vec::new(),
             enabled: true,
         }];

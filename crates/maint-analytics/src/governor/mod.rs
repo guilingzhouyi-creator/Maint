@@ -129,8 +129,8 @@ mod tests {
             min_consecutive_idle_probes: 3,
             enable_gentle_drop_caches: true,
             ignored_daemon_args_patterns: vec![
-                "/root/wsl-relay.mjs".to_owned(),
-                "/root/docker-shim.mjs".to_owned(),
+                "/opt/custom-relay.mjs".to_owned(),
+                "/opt/container-shim.mjs".to_owned(),
                 "unattended-upgrade-shutdown".to_owned(),
             ],
             ..Default::default()
@@ -144,8 +144,8 @@ PROCS_BEGIN
  0.0 /sbin/init
  0.0 /usr/bin/dockerd -H fd://
  0.0 /usr/bin/python3 /usr/share/unattended-upgrades/unattended-upgrade-shutdown --wait-for-signal
- 0.0 /usr/local/bin/node /root/docker-shim.mjs
- 0.0 /usr/local/bin/node /root/wsl-relay.mjs
+ 0.0 /usr/local/bin/node /opt/container-shim.mjs
+ 0.0 /usr/local/bin/node /opt/custom-relay.mjs
  0.0 -zsh
 ";
         let sample = super::runtime_guards::parse_wsl_telemetry_output(idle_raw, &cfg);
@@ -204,7 +204,7 @@ PROCS_BEGIN
             }
         );
 
-        let busy_raw = format!("{idle_raw} 92.4 /home/guiling/.cargo/bin/cbmc prove_flat.out\n");
+        let busy_raw = format!("{idle_raw} 92.4 /home/user/.cargo/bin/cargo build --release\n");
         let busy_sample = super::runtime_guards::parse_wsl_telemetry_output(&busy_raw, &cfg);
         assert_eq!(
             busy_sample.as_ref().map(|s| s.activity),
@@ -278,8 +278,14 @@ PROCS_BEGIN
         let mut st = super::GovernorState::default();
         st.ws_trim_cooldowns
             .insert(format!("5000|{old_ft}"), chrono::Utc::now().to_rfc3339());
-        let cands =
-            super::runtime_guards::select_ws_trim_candidates(&pol, &soa, &act, Some(3000), &st);
+        let cands = super::runtime_guards::select_ws_trim_candidates(
+            &pol,
+            std::path::Path::new("."),
+            &soa,
+            &act,
+            Some(3000),
+            &st,
+        );
         assert_eq!(cands.len(), 1);
         assert_eq!(cands[0].pid, 6000);
     }
@@ -310,8 +316,16 @@ PROCS_BEGIN
         st.eco_throttled_pids.push("7777|999".to_owned());
         st.eco_throttled_pids
             .push("7777|130000000000000001".to_owned());
-        let (th, res) =
-            super::runtime_guards::govern_idle_eco_qos(&pol, &soa, &act, &mut st, None, &vis, true);
+        let gov_env = super::runtime_guards::GovRuntimeEnv {
+            policy: &pol,
+            main_dir: std::path::Path::new("."),
+            procs: &soa,
+            proc_activity: &act,
+            foreground_pid: None,
+            visible_pids: &vis,
+            dry_run: true,
+        };
+        let (th, res) = super::runtime_guards::govern_idle_eco_qos(&gov_env, &mut st);
         assert_eq!(th, 0);
         assert_eq!(res, 1);
         assert!(st.eco_throttled_pids.is_empty());

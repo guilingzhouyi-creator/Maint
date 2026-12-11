@@ -295,6 +295,10 @@ pub struct AgentAdapterSpec {
     pub vendor_safelist_names: Vec<String>,
     pub lzx_compress_enabled: bool,
     pub rollout_rel: String,
+    pub process_families: Vec<String>,
+    pub static_asset_dirs: Vec<String>,
+    pub temp_prefixes: Vec<String>,
+    pub mcp_schema_subdir: String,
     pub enabled: bool,
     pub parser: Option<crate::config::session_cfg::AgentParserSpec>,
     pub compression: Option<crate::config::session_cfg::AgentTierPolicySpec>,
@@ -371,6 +375,18 @@ impl Default for McpProfileCfg {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WslCleanRuleSpec {
+    pub id: String,
+    /// Rule kind: `"keep_newest_dirs"` | `"delete_glob"` | `"sqlite_event_trim"`.
+    pub kind: String,
+    pub rel_path: String,
+    pub keep_count: usize,
+    pub max_age_days: u32,
+    pub enabled: bool,
+}
+
 /// Customizable opt-in WSL safe-cleanup configuration (off by default to protect CON-WSL-01 sleep invariants).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -389,6 +405,8 @@ pub struct WslCleanCfg {
     pub clean_opencode_events: bool,
     #[serde(rename = "protectedPrefixes")]
     pub protected_prefixes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rules: Vec<WslCleanRuleSpec>,
 }
 
 impl Default for WslCleanCfg {
@@ -401,6 +419,7 @@ impl Default for WslCleanCfg {
             keep_nvm_versions: 2,
             clean_opencode_events: false,
             protected_prefixes: vec![".ssh".to_owned(), ".gnupg".to_owned()],
+            rules: Vec::new(),
         }
     }
 }
@@ -632,6 +651,7 @@ pub struct RuntimePoolsCfg {
     pub io_buffer_pool_max_slots: usize,
     pub http_session_pool_max_entries: usize,
     pub deploy_hash_threads: usize,
+    pub companion_worker_pool_size: usize,
 }
 
 impl Default for RuntimePoolsCfg {
@@ -642,6 +662,7 @@ impl Default for RuntimePoolsCfg {
             io_buffer_pool_max_slots: 16,
             http_session_pool_max_entries: 8,
             deploy_hash_threads: 4,
+            companion_worker_pool_size: 4,
         }
     }
 }

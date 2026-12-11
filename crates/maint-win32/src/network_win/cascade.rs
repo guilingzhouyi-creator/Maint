@@ -9,12 +9,11 @@ use crate::os_env::write_maint_event;
 use crate::reg_helpers::reg_set_str_if_diff;
 use crate::sync::NamedEvent;
 use crate::tz_lookup::{
-    apply_hkcu_env_tz, apply_locale_and_geo, country_code_to_region_info,
-    evaluate_tz_conflicts_for_mode, probe_toolchain_timezone, query_current_windows_tz,
-    read_env_tz_baseline, read_tz_sync_request, resolve_iana_to_windows_tz,
-    restore_env_tz_from_baseline, set_windows_tz, snapshot_current_env_tz_baseline,
-    windows_tz_to_iana, write_env_tz_baseline, write_tz_sync_request, TzConflictInput,
-    TzSyncRequest,
+    apply_hkcu_env_tz, apply_locale_and_geo, evaluate_tz_conflicts_for_mode,
+    probe_toolchain_timezone, query_current_windows_tz, read_env_tz_baseline, read_tz_sync_request,
+    resolve_country_region_info, resolve_iana_to_windows_tz, restore_env_tz_from_baseline,
+    set_windows_tz, snapshot_current_env_tz_baseline, windows_tz_to_iana, write_env_tz_baseline,
+    write_tz_sync_request, TzConflictInput, TzSyncRequest,
 };
 use maint_core::config::catalog::{FILE_CURRENT_TZ_IANA, REL_ENV_TZ_BASELINE, REL_TZ_SYNC_REQUEST};
 use maint_core::config::{LocaleTriplet, ProxyTransportKind};
@@ -199,6 +198,15 @@ pub struct ProxyStateCtx<'a> {
 
 /// Apply or tear down loopback proxy cascade environment variables, `.curlrc`/`_curlrc`, and state marker.
 pub fn apply_user_proxy_state(ctx: ProxyStateCtx<'_>) {
+    apply_user_proxy_state_with_opts(ctx, "--use-env-proxy", &[".curlrc", "_curlrc"]);
+}
+
+/// Apply or tear down loopback proxy cascade with configured `NODE_OPTIONS` and curlrc target names.
+pub fn apply_user_proxy_state_with_opts(
+    ctx: ProxyStateCtx<'_>,
+    node_options_val: &str,
+    curlrc_files: &[&str],
+) {
     let enable = ctx.enable && ctx.upstream_port > 0;
     let upstream_port = ctx.upstream_port;
     let wsl_proxy_script = ctx.wsl_proxy_script;
@@ -211,13 +219,18 @@ pub fn apply_user_proxy_state(ctx: ProxyStateCtx<'_>) {
     let mut cleanup_inet_broadcasted = false;
 
     if enable {
+        let node_opts = if node_options_val.trim().is_empty() {
+            "--use-env-proxy"
+        } else {
+            node_options_val.trim()
+        };
         if let Ok((env_k, _)) = hkcu.create_subkey_with_flags("Environment", KEY_READ | KEY_WRITE) {
             for (k, v) in [
                 ("HTTP_PROXY", proxy_url.as_str()),
                 ("HTTPS_PROXY", proxy_url.as_str()),
                 ("ALL_PROXY", proxy_url.as_str()),
                 ("NO_PROXY", ctx.no_proxy),
-                ("NODE_OPTIONS", "--use-env-proxy"),
+                ("NODE_OPTIONS", node_opts),
                 ("BASH_ENV", wsl_proxy_script),
             ] {
                 if reg_set_str_if_diff(&env_k, k, v) {
@@ -249,7 +262,12 @@ pub fn apply_user_proxy_state(ctx: ProxyStateCtx<'_>) {
         if let Ok(home) = std::env::var("USERPROFILE") {
             let home_p = PathBuf::from(home);
             let want = format!("proxy = \"{proxy_url}\"\n");
-            for fname in [".curlrc", "_curlrc"] {
+            let rc_targets: &[&str] = if curlrc_files.is_empty() {
+                &[".curlrc", "_curlrc"]
+            } else {
+                curlrc_files
+            };
+            for fname in rc_targets {
                 let p = home_p.join(fname);
                 let existing = fs::read_to_string(&p).ok();
                 let (should_write, preserved) = plan_curlrc_write(existing.as_deref(), &want);
@@ -450,21 +468,22 @@ pub fn apply_exit_timezone_and_toolchain(ctx: ExitTzApplyCtx<'_>) {
     }
 
     let cc = ctx.exit.country_code.as_deref().unwrap_or("");
-    let reg_spec = country_code_to_region_info(cc);
+    let reg_spec = resolve_country_region_info(cc);
     let target_locale = if ctx.dynamic_locale_from_exit {
         reg_spec
+            .as_ref()
             .map(|r| LocaleTriplet {
-                locale_name: r.locale_name.to_owned(),
-                s_language: r.s_language.to_owned(),
-                locale_hex: r.locale_hex.to_owned(),
+                locale_name: r.locale_name.clone(),
+                s_language: r.s_language.clone(),
+                locale_hex: r.locale_hex.clone(),
             })
             .unwrap_or_else(|| ctx.locale_up.clone())
     } else {
         ctx.locale_up.clone()
     };
     if !ctx.dry_run {
-        let geo_id_str = reg_spec.map(|r| r.geo_nation_id.to_string());
-        let s_country = reg_spec.map(|r| r.country_name);
+        let geo_id_str = reg_spec.as_ref().map(|r| r.geo_nation_id.to_string());
+        let s_country = reg_spec.as_ref().map(|r| r.country_name.as_str());
         let _ = apply_locale_and_geo(&target_locale, s_country, geo_id_str.as_deref());
     }
 

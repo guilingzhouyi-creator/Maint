@@ -173,8 +173,7 @@ impl ElevationRegistry {
                     trigger: "Logon+PT20S (windowless resident daemon)".to_owned(),
                     binary: sys_daemon,
                     script: String::new(),
-                    purpose: "High-IL windowless ProxyBridge/WinDivert + DoH Guard daemon"
-                        .to_owned(),
+                    purpose: "High-IL windowless network supervision + DoH Guard daemon".to_owned(),
                 },
             ]
         } else {
@@ -255,9 +254,31 @@ pub struct GovernanceMatrix {
 }
 
 impl GovernanceMatrix {
-    /// Generate a complete 22-constraint machine-agnostic baseline matrix aligned with `CONSTRAINT_SPECS`.
+    /// Generate a complete 22-constraint machine-agnostic baseline matrix using default `Policy` thresholds.
     #[must_use]
     pub fn default_baseline() -> Self {
+        Self::default_baseline_for_policy(&super::Policy::default())
+    }
+
+    /// Generate a complete 22-constraint baseline matrix parameterizing descriptions from `policy` thresholds.
+    #[must_use]
+    pub fn default_baseline_for_policy(policy: &super::Policy) -> Self {
+        let t = &policy.thresholds;
+        let q_mult = super::or_pos_f64(
+            t.m7_queue_per_core_warn,
+            super::policy::DEFAULT_M7_QUEUE_PER_CORE_WARN,
+        );
+        let dpc_pct = super::or_pos_f64(t.m7_dpc_warn_pct, super::policy::DEFAULT_M7_DPC_WARN_PCT);
+        let boot_gb = super::or_pos_f64(
+            t.m6_core_boot_priv_healthy_gb,
+            super::policy::DEFAULT_M6_CORE_BOOT_PRIV_HEALTHY_GB,
+        );
+        let cpu_rule = format!(
+            "CPU queue < {q_mult:.1}x logical cores, DPC+interrupt < {dpc_pct:.0}%, no thermal throttle"
+        );
+        let mem2_rule = format!(
+            "Boot core baseline <= {boot_gb:.1}GB with cold-boot attribution snapshot persisted"
+        );
         let rows: [(&str, &str, &str); 22] = [
             (
                 "CON-DISK-01",
@@ -274,11 +295,7 @@ impl GovernanceMatrix {
                 "S2_MEDIUM",
                 "Physical disk health=Healthy, fixed volume headroom, queue & latency healthy",
             ),
-            (
-                "CON-CPU-01",
-                "S2_MEDIUM",
-                "CPU queue < 2x logical cores, DPC+interrupt < 15%, no thermal throttle",
-            ),
+            ("CON-CPU-01", "S2_MEDIUM", &cpu_rule),
             (
                 "CON-GPU-01",
                 "S2_MEDIUM",
@@ -289,11 +306,7 @@ impl GovernanceMatrix {
                 "S2_MEDIUM",
                 "NonPagedPool, commit % and Fast Startup (HiberbootEnabled=0) within limits",
             ),
-            (
-                "CON-MEM-02",
-                "S2_MEDIUM",
-                "Boot core baseline <= 6.5GB with cold-boot attribution snapshot persisted",
-            ),
+            ("CON-MEM-02", "S2_MEDIUM", &mem2_rule),
             (
                 "CON-MEM-03",
                 "S2_MEDIUM",

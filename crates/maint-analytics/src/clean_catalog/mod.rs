@@ -93,6 +93,26 @@ pub fn effective_registered_rules(policy: &Policy) -> Vec<RegisteredRuleSpec> {
     merge_rule_specs(builtin_registered_rules(), &policy.registered_rules)
 }
 
+/// Default safe auto-clean categories (`T1_USER_AUTO_SAFE`, `cleanable = true`) resolved from [`effective_registered_rules`].
+#[must_use]
+pub fn default_safe_clean_categories(policy: &Policy) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for rule in effective_registered_rules(policy) {
+        if rule.cleanable
+            && rule.action_tier == "T1_USER_AUTO_SAFE"
+            && !rule.id.trim().is_empty()
+            && !ids.iter().any(|x| x == &rule.id)
+        {
+            ids.push(rule.id);
+        }
+    }
+    if ids.is_empty() {
+        vec!["A1".to_owned(), "A3".to_owned()]
+    } else {
+        ids
+    }
+}
+
 #[inline]
 #[must_use]
 pub fn resolve_rule_origin_opt(ori: &PathOriginSpec, env: &HostPathEnv) -> Option<PathBuf> {

@@ -251,11 +251,15 @@ fn collect_sccache_candidate(
     eff_autogc: &AutoGcCfg,
     state: &mut CollectedCandidates,
 ) {
-    let sccache_dir_opt = std::env::var("SCCACHE_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| ctx.dev_root_opt.as_ref().map(|d| d.join("sccache")));
+    let sccache_dir_opt = std::env::var_os("SCCACHE_DIR")
+        .and_then(|s| (!s.is_empty()).then(|| PathBuf::from(s)))
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            ctx.dev_root_opt
+                .as_ref()
+                .map(|d| d.join("sccache"))
+                .filter(|p| p.is_dir())
+        });
     let sccache_cap = sccache_cap_for_watermark(&ctx.watermark, eff_autogc);
     let min_age_h = eff_autogc.resolved_sccache_min_age_hours();
     let Some(sccache_dir) = sccache_dir_opt.filter(|p| p.is_dir()) else {
@@ -334,12 +338,20 @@ fn collect_blindspot_candidates(
     out_dir: &Path,
     state: &mut CollectedCandidates,
 ) {
-    if let Some(gradle_dists) = ctx
-        .dev_root_opt
-        .as_ref()
-        .map(|d| d.join(r"gradle\wrapper\dists"))
+    let gradle_home_opt = std::env::var_os("GRADLE_USER_HOME")
+        .and_then(|s| (!s.is_empty()).then(|| PathBuf::from(s).join("wrapper").join("dists")))
         .filter(|p| p.is_dir())
-    {
+        .or_else(|| {
+            let user_gradle = ctx.home.join(".gradle").join("wrapper").join("dists");
+            user_gradle.is_dir().then_some(user_gradle)
+        })
+        .or_else(|| {
+            ctx.dev_root_opt
+                .as_ref()
+                .map(|d| d.join(r"gradle\wrapper\dists"))
+                .filter(|p| p.is_dir())
+        });
+    if let Some(gradle_dists) = gradle_home_opt {
         let keep_gradle = or_pos_usize(policy.autogc.gradle_keep_versions, 2);
         let (gr_recl, gr_victims) = prune_gradle_old_versions(&gradle_dists, keep_gradle);
         if gr_recl > 32 * 1024 * 1024 {
@@ -382,6 +394,7 @@ fn collect_cold_wof_and_sparse(
         sparse_files: Vec<(PathBuf, u64)>,
         total_cold_bytes: u64,
     }
+    let sparse_exts = eff_autogc.resolved_sparse_punch_extensions();
     struct ColdAssetSink<'a> {
         protected_trie: &'a maint_core::PathPrefixTrie,
         cutoff_ft: u64,
@@ -389,6 +402,7 @@ fn collect_cold_wof_and_sparse(
         auto_sparse: bool,
         root_is_refs: bool,
         max_cold_depth: usize,
+        sparse_exts: &'a [String],
         out: std::sync::Mutex<ColdAssetLocal>,
     }
     impl maint_win32::DirVisitSink for ColdAssetSink<'_> {
@@ -433,9 +447,7 @@ fn collect_cold_wof_and_sparse(
                     .extension()
                     .and_then(|s| s.to_str())
                     .is_some_and(|ext| {
-                        ["vhdx", "img", "log", "raw", "bak"]
-                            .iter()
-                            .any(|w| ext.eq_ignore_ascii_case(w))
+                        self.sparse_exts.iter().any(|w| ext.eq_ignore_ascii_case(w))
                     });
             let wof_candidate = maybe_wof
                 && !maint_win32::wof::should_skip_lzx_file(
@@ -506,6 +518,7 @@ fn collect_cold_wof_and_sparse(
             auto_sparse: eff_autogc.auto_sparse_punch_cold,
             root_is_refs: maint_win32::filesystem_ntfs::is_refs_volume_path(&root_p),
             max_cold_depth,
+            sparse_exts: &sparse_exts,
             out: std::sync::Mutex::new(ColdAssetLocal::default()),
         };
         maint_win32::walk_kernel_tree_with(
@@ -869,6 +882,7 @@ fn collect_dormant_and_ecosystem_candidates(
 ) {
     if opts.include_dormant_scan {
         for d in scan_dormant_tools(
+            &ctx.main_dir,
             &ctx.home,
             &ctx.localapp,
             &std::env::var("APPDATA").unwrap_or_default(),

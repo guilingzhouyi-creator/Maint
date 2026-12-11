@@ -108,6 +108,14 @@ pub struct NetworkEnvPolicySpec {
     pub env_case_mode: NetworkEnvCaseMode,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProfileTargetKind {
+    #[default]
+    GenericJson,
+    PbProfile,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct NetworkStackSpec {
@@ -115,9 +123,11 @@ pub struct NetworkStackSpec {
     pub owner: String,
     pub enabled: bool,
     pub optional: bool,
-    /// Lower priority values emit rules earlier (higher precedence in top-down `.pbprofile` evaluation).
+    /// Lower priority values emit rules earlier (higher precedence in top-down profile evaluation).
     pub priority: i32,
     pub mode: NetworkRouteMode,
+    pub profile_format: ProfileTargetKind,
+    pub default_ports: Vec<u16>,
     pub process_names: Vec<String>,
     pub process_aliases: Vec<NetworkProcessAliasSpec>,
     pub direct_hosts: Vec<String>,
@@ -140,6 +150,8 @@ impl Default for NetworkStackSpec {
             optional: true,
             priority: 50,
             mode: NetworkRouteMode::DirectFirst,
+            profile_format: ProfileTargetKind::GenericJson,
+            default_ports: Vec::new(),
             process_names: Vec::new(),
             process_aliases: Vec::new(),
             direct_hosts: Vec::new(),

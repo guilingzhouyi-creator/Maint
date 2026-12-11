@@ -227,7 +227,10 @@ pub(super) fn handle_remediate_action(
         "clean" => {
             let raw_cats = parsed.categories.unwrap_or_default();
             let categories = if raw_cats.is_empty() {
-                vec!["A1".to_owned(), "A3".to_owned()]
+                let pol_cur = maint_core::config_plane::global_config_plane_pool()
+                    .snapshot_for(main_dir)?
+                    .policy;
+                maint_analytics::clean_catalog::default_safe_clean_categories(&pol_cur)
             } else {
                 raw_cats
             };

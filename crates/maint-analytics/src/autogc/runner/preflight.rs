@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 pub(super) struct AutoGcScanCtx {
+    pub main_dir: PathBuf,
     pub home: PathBuf,
     pub localapp: String,
     pub sys_drv: String,
@@ -338,6 +339,7 @@ pub(super) fn prepare_scan_context(
         .unwrap_or_default();
 
     AutoGcScanCtx {
+        main_dir: opts.main_dir.to_path_buf(),
         home,
         localapp,
         sys_drv,

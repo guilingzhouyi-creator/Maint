@@ -506,7 +506,6 @@ pub(super) fn summarize_process_telemetry(
         let base_lower = name_lower.trim_end_matches(".exe");
         let is_static = static_names.contains(base_lower)
             || static_names.contains(name_lower)
-            || base_lower.contains("pf-serve")
             || base_lower.contains("dwm");
         if !is_static
             && private_mb >= policy.thresholds.resolved_m6_ghost_commit_min_mb()

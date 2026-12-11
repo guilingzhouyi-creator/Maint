@@ -101,27 +101,29 @@ pub use memory_pdh::{
 };
 pub use network_win::{
     adapter_dns_by_family, base64url_no_pad, broadcast_setting_change, build_dns_a_query,
-    classify_tun_adapter_name, cleanup_cascade_proxy_artifacts, cleanup_dead_wininet_entries,
-    discover_active_proxy_runtime, evaluate_proxy_hygiene, flush_dns_resolver_cache,
-    invalidate_winhttp_sessions, is_http_proxy_connect_response, is_known_proxy_process_lower,
+    classify_tun_adapter_name, classify_tun_adapter_name_with, cleanup_cascade_proxy_artifacts,
+    cleanup_dead_wininet_entries, discover_active_proxy_runtime, evaluate_proxy_hygiene,
+    flush_dns_resolver_cache, invalidate_winhttp_sessions, is_http_proxy_connect_response,
+    is_known_proxy_process_lower, is_known_proxy_process_lower_with_overrides,
     is_loopback_http_reachable, notify_wininet_proxy_changed, parse_curlrc_loopback_proxy,
     parse_loopback_http_port, parse_loopback_proxy_port, probe_dns_udp_server, probe_proxy_hygiene,
     probe_proxy_port_protocol, query_active_adapters, query_best_ipv4_interface_index,
-    query_default_routes, query_listening_port_set, query_service_state, query_tcp_listener_rows,
-    query_tcp_table, query_udp_v4_table, read_cascade_proxy_state, set_interface_dns_servers,
-    set_service_demand_start, set_winhttp_session_pool_max_entries, socks5_http_get,
-    start_service_by_name, tcp_connect_probe, test_doh_template_endpoint_for,
-    test_http_proxy_connect, test_socks5_upstream, winhttp_download_to_file, winhttp_post_json,
-    winhttp_request, write_cascade_proxy_state, ActiveProxyRuntime, CascadeCleanupReport,
-    CascadeProxyState, DefaultRouteRow, HttpResponse, IpInterfaceWatcher, NetworkAdapterInfo,
-    ProxyHygieneReport, ProxyHygieneSnapshot, ScopedServicePauseGuard, TcpRow, TcpStatsSummary,
-    UdpEndpointRow, WinServiceState,
+    query_best_ipv4_interface_index_for, query_default_routes, query_listening_port_set,
+    query_service_state, query_tcp_listener_rows, query_tcp_table, query_udp_v4_table,
+    read_cascade_proxy_state, set_interface_dns_servers, set_service_demand_start,
+    set_winhttp_session_pool_max_entries, socks5_http_get, start_service_by_name,
+    tcp_connect_probe, test_doh_template_endpoint_for, test_http_proxy_connect,
+    test_socks5_upstream, winhttp_download_to_file, winhttp_post_json, winhttp_request,
+    write_cascade_proxy_state, ActiveProxyRuntime, CascadeCleanupReport, CascadeProxyState,
+    DefaultRouteRow, HttpResponse, IpInterfaceWatcher, NetworkAdapterInfo, ProxyHygieneReport,
+    ProxyHygieneSnapshot, ScopedServicePauseGuard, TcpRow, TcpStatsSummary, UdpEndpointRow,
+    WinServiceState,
 };
 pub use ntfs_dedup::{
     link_immutable_duplicate_ntfs, link_immutable_duplicate_ntfs_preverified,
     NtfsImmutableLinkOutcome,
 };
-pub use nvml::{query_nvidia_nvml, NvidiaTelemetry};
+pub use nvml::{query_nvidia_nvml, query_nvidia_nvml_with_thresholds, NvidiaTelemetry};
 pub use os_env::{
     decode_win_cli_bytes, decode_win_cli_bytes_with_codepages, enable_utf8_console,
     fill_csprng_bytes, hidden_command, is_current_process_admin, metadata_is_reparse_or_symlink,
@@ -153,20 +155,20 @@ pub use sync::{
     Win32LockPort,
 };
 pub use sys_info::{
-    canonical_power_scheme_label, enable_ctrl_c_handler, find_path_executables,
-    install_shutdown_event, query_active_power_scheme_name, query_defender_telemetry,
+    canonical_power_scheme_label, discover_wsl_distros, enable_ctrl_c_handler,
+    find_path_executables, install_shutdown_event, list_wsl_distro_vhdx_paths,
+    parse_wsl_distro_list, query_active_power_scheme_name, query_defender_telemetry,
     query_hiberboot_enabled, query_os_boot_and_uptime, query_os_readiness_telemetry,
     query_pagefile_usage, query_recent_system_events, query_sysmain_state,
-    query_system_events_with, request_stop, scan_path_executable_collisions,
+    query_system_events_with, request_stop, resolve_wsl_distro, scan_path_executable_collisions,
     scan_path_executable_collisions_with, shell_execute_elevated, stop_requested,
     DefenderTelemetry, EventChannelQuerySpec, EventLogSample, OsReadinessTelemetry,
     PathCollisionGroup, PathShadowAudit, ReliabilityEventSummary,
 };
 pub use sys_store_audit::{
     collect_active_class_inf_names, collect_registered_msi_packages, diff_orphaned_msi_files,
-    parse_pnputil_enum_drivers_and_find_stale, query_driver_store_pkg_folder,
-    scan_orphaned_msi_packages, scan_stale_driver_packages, DriverStoreAuditReport, MsiAuditReport,
-    OrphanedMsiItem, StaleDriverPkg,
+    query_driver_store_pkg_folder, scan_orphaned_msi_packages, scan_stale_driver_packages,
+    DriverStoreAuditReport, MsiAuditReport, OrphanedMsiItem, StaleDriverPkg,
 };
 pub use tasks::{
     build_default_task_specs, build_task_specs_with_digest, build_task_xml, delete_scheduled_task,
@@ -178,11 +180,12 @@ pub use tasks::{
 pub use tz_lookup::{
     apply_hkcu_env_tz, apply_locale_and_geo, country_code_to_region_info, evaluate_tz_conflicts,
     iana_to_windows_tz, probe_toolchain_timezone, probe_toolchain_timezone_with_runtimes,
-    query_current_tz_utc_bias_minutes, query_current_windows_tz, read_env_tz_baseline,
-    read_hkcu_env_tz, read_tz_sync_request, resolve_iana_to_windows_tz,
+    probe_toolchain_timezone_with_specs, query_current_tz_utc_bias_minutes,
+    query_current_windows_tz, read_env_tz_baseline, read_hkcu_env_tz, read_tz_sync_request,
+    resolve_country_geo_id_win32, resolve_country_region_info, resolve_iana_to_windows_tz,
     restore_env_tz_from_baseline, set_windows_tz, snapshot_current_env_tz_baseline,
-    windows_tz_to_iana, write_env_tz_baseline, write_tz_sync_request, CountryRegionSpec,
-    EnvTzBaseline, RuntimeTzCheckItem, ToolchainTzProbeReport, TzSyncRequest,
+    windows_tz_to_iana, write_env_tz_baseline, write_tz_sync_request, CountryRegionInfo,
+    CountryRegionSpec, EnvTzBaseline, RuntimeTzCheckItem, ToolchainTzProbeReport, TzSyncRequest,
 };
 pub use usn_journal::{
     enum_ntfs_mft_arena_with_opts, peek_cached_ntfs_mft_arena, query_dir_children_meta_batch,

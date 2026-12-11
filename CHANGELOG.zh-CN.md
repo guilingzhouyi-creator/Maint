@@ -6,6 +6,21 @@
 
 ## [Unreleased]
 
+### 破坏性变更（Breaking Changes）
+- **通用 CLI 网关开关切换（`maint-cli`）**：将 `--skip-magpie` 直接切换为 `--skip-gateway`（`Cmd::Distill`），并在 `maint token-ledger` 中移除 `"magpie"` / `"magpie.com"` 硬编码回退，严格从 `session_governance.gateway_interop` 激活项（`GatewayInteropProfileCfg`）或 `--csv` 解析执行入口与参数。
+
+### 问题修复（Fixed）
+- **能力探测边界与配置生效链路修复（`maint-core`、`maint-win32`、`maint-analytics`、`maint-ops`）**：
+  - 移除 `maint capabilities` 中将非系统盘静默回退为 `dev_drive_root` 的逻辑（仅采纳 `v.is_dev_drive == true` 卷）。
+  - 新增显式开关 `network.profile.enable_location_service_for_tz`（默认 `false`），按需控制是否启用定位服务 `lfsvc` / `LocationConsent`。
+  - 贯通 `main_dir` 至 AutoGC（`LzxPolicyMatcher`、`scan_dormant_tools`）、Runtime Governor（`ProtectedProcSet`、`ws_trim`、`EcoQoS`）与 Context Telemetry，接入 `SCCACHE_DIR`/`GRADLE_USER_HOME` 与 `sparse_punch_extensions`，取消 NVMe 温度阈值 `max(65)` 硬夹持，并将 `resolve_wsl_distro` 下沉至 `maint-win32` 修复 VHDX `auto` 发行版解析。
+
+### 架构与变更（Changed）
+- **全仓库去硬编码泛化与多语言无关 Win32 探测（全 9 Crate）**：
+  - 清除生产源码与默认配置中的个人宿主机路径、私有插件/工具字面量、游戏/求解器白名单与冗余静态表，统一收敛至配置驱动策略（`ContextGovCfg`、`InferenceGovCfg`、`WslGovCfg`、`AutoGcCfg`、`CleanBehaviorCfg`、`CatalogOverridesDoc`、`ExternalReadOnlySourceSpec`、`DISALLOWED_SHELL_EXECUTABLES`、`default_safe_clean_categories`）及通用 `PluginDriftItem`/`MonitoredPluginsDrift` 上下文遥测模型。
+  - 将 `sys_store_audit.rs` 的 `pnputil.exe` 中英文文本抓取替换为原生 `DriverDatabase` 注册表 + `oem*.inf` 解析，落地 SetupAPI 动态物理盘枚举（`discover_physical_drive_indices`）、`icu.dll` 优先时区映射、`EnumSystemGeoID`/`GetGeoInfoW` 国家/地区查询及 HKCU `Lxss\*\BasePath` 自定义 WSL2 VHDX 发现。
+  - 将 `wsl_audit.sh` 改造为 `MAINT_WSL_*` 参数注入，补全 `HOST_LOCAL_POLICY_POINTERS`，接通守护进程 `companion_worker_pool_size`、`LoggingPolicy` 异步日志环参数与 `cascade_node_options`/`cascade_curlrc_files`，并在 `maint-dev compat gate` 新增 `HOST_PERSONAL_LEAK` 防退化扫描规则。
+
 ## [2.1.0] - 2026-12-11
 
 ### 新增能力（Added）

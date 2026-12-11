@@ -376,6 +376,7 @@ mod tests {
         let matcher = executors::LzxPolicyMatcher::new_with_env(
             &pol,
             &home,
+            &home,
             Some(&dev),
             Some(&custom_cargo),
             Some(&custom_rustup),

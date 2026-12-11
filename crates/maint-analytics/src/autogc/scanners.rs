@@ -188,10 +188,17 @@ pub fn discover_dev_hotspots(
                 .unwrap_or(&n.rel_path)
                 .to_ascii_lowercase();
             n.depth <= 1
-                || matches!(
-                    low.as_str(),
-                    "code" | "devtools" | "tools" | "cargo-build" | "vscode-extensions"
-                )
+                || policy
+                    .autogc
+                    .atomic_cache_leaf_dirs
+                    .iter()
+                    .any(|d| d.trim().eq_ignore_ascii_case(&low))
+                || policy.code_roots.iter().any(|r| {
+                    std::path::Path::new(r.trim())
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|leaf| leaf.eq_ignore_ascii_case(&low))
+                })
         },
         |n| {
             let low = n
@@ -401,7 +408,6 @@ fn is_kondo_skip_dir_entry(entry: &maint_win32::filesystem_ntfs::KernelEntryRef<
         ".rustup",
         ".nuget",
         "site-packages",
-        "fuzz",
     ]
     .iter()
     .any(|d| u16_eq_ascii_exact(entry.name_u16, d))
@@ -441,7 +447,7 @@ fn is_kondo_skip_dir(name: &str) -> bool {
     }
     matches!(
         name,
-        ".git" | ".idea" | ".vs" | ".cargo" | ".rustup" | ".nuget" | "site-packages" | "fuzz"
+        ".git" | ".idea" | ".vs" | ".cargo" | ".rustup" | ".nuget" | "site-packages"
     )
 }
 

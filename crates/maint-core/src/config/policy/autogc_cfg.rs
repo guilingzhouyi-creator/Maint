@@ -162,6 +162,7 @@ pub struct CleanBehaviorCfg {
     pub delay_delete_on_reboot: bool,
     pub empty_recycle_bin_min_mb: u64,
     pub coordinate_update_services: bool,
+    pub skip_dirs: Vec<String>,
 }
 
 impl Default for CleanBehaviorCfg {
@@ -171,6 +172,7 @@ impl Default for CleanBehaviorCfg {
             delay_delete_on_reboot: false,
             empty_recycle_bin_min_mb: 1024,
             coordinate_update_services: true,
+            skip_dirs: Vec::new(),
         }
     }
 }
@@ -218,6 +220,7 @@ pub struct AutoGcCfg {
     pub data_drive_red_gb: f64,
     pub wof_algorithm: String,
     pub wof_entropy_skip_threshold: f64,
+    pub wof_skip_extensions_extra: Vec<String>,
     pub compact_vhdx_native: bool,
     pub auto_clean_dormant_artifacts: bool,
     pub auto_dedup_refs_clone: bool,
@@ -225,9 +228,13 @@ pub struct AutoGcCfg {
     pub immutable_dedup_roots: Vec<String>,
     pub auto_sparse_punch_cold: bool,
     pub sparse_punch_min_mb: u64,
+    pub sparse_punch_extensions: Vec<String>,
     pub wof_cold_compress_roots: Vec<String>,
     pub wof_cold_min_age_days: f64,
     pub wof_min_savings_pct: f64,
+    pub blindspot_vendor_safelist_replace: bool,
+    pub blindspot_container_dirs: Vec<String>,
+    pub atomic_cache_leaf_dirs: Vec<String>,
     /// `"native"` (in-process `.fingerprint` graph pruner, default) or `"external_sweep"`.
     pub cargo_pruner_mode: String,
     /// When `true` (default), include in-repo `<code_root>\target` directories in surgical incremental/cap pruning.
@@ -294,6 +301,7 @@ impl Default for AutoGcCfg {
             data_drive_red_gb: 25.0,
             wof_algorithm: "adaptive".to_owned(),
             wof_entropy_skip_threshold: 7.6,
+            wof_skip_extensions_extra: Vec::new(),
             compact_vhdx_native: true,
             auto_clean_dormant_artifacts: false,
             auto_dedup_refs_clone: false,
@@ -301,9 +309,19 @@ impl Default for AutoGcCfg {
             immutable_dedup_roots: Vec::new(),
             auto_sparse_punch_cold: false,
             sparse_punch_min_mb: 64,
+            sparse_punch_extensions: vec![
+                "vhdx".to_owned(),
+                "img".to_owned(),
+                "log".to_owned(),
+                "raw".to_owned(),
+                "bak".to_owned(),
+            ],
             wof_cold_compress_roots: Vec::new(),
             wof_cold_min_age_days: 3.0,
             wof_min_savings_pct: 10.0,
+            blindspot_vendor_safelist_replace: false,
+            blindspot_container_dirs: Vec::new(),
+            atomic_cache_leaf_dirs: Vec::new(),
             cargo_pruner_mode: "native".to_owned(),
             prune_in_repo_targets: true,
             preserve_cargo_binaries: true,
@@ -722,5 +740,25 @@ impl AutoGcCfg {
             DEFAULT_HOTSPOT_DRILLDOWN_DEPTH,
         )
         .min(32)
+    }
+
+    #[must_use]
+    pub fn resolved_sparse_punch_extensions(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .sparse_punch_extensions
+            .iter()
+            .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if out.is_empty() {
+            out = vec![
+                "vhdx".to_owned(),
+                "img".to_owned(),
+                "log".to_owned(),
+                "raw".to_owned(),
+                "bak".to_owned(),
+            ];
+        }
+        out
     }
 }

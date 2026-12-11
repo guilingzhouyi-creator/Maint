@@ -208,7 +208,6 @@ pub fn audit_rtk_leaks_with_cfg(rolling_days: i64, cg: &ContextGovCfg) -> RtkLea
             "SELECT \
                CASE \
                  WHEN original_cmd LIKE 'npm run %' THEN substr(original_cmd, 1, 32) \
-                 WHEN original_cmd LIKE 'godot %' THEN 'godot' \
                  WHEN original_cmd LIKE 'python %' OR original_cmd LIKE 'python3 %' THEN 'python' \
                  WHEN original_cmd LIKE 'pwsh %' THEN 'pwsh' \
                  WHEN original_cmd LIKE 'git status%' THEN 'git status' \
@@ -226,8 +225,19 @@ pub fn audit_rtk_leaks_with_cfg(rolling_days: i64, cg: &ContextGovCfg) -> RtkLea
                 let inp: i64 = r.get(2)?;
                 let outp: i64 = r.get(3)?;
                 let sav: i64 = r.get(4)?;
+                let matched_fam = cg
+                    .cli_leak_categories
+                    .iter()
+                    .find(|rule| {
+                        let cmd_lc = fam.trim().to_ascii_lowercase();
+                        rule.patterns
+                            .iter()
+                            .any(|pat| !pat.trim().is_empty() && cmd_lc.starts_with(&pat.trim().to_ascii_lowercase()))
+                    })
+                    .map(|r| r.category.clone())
+                    .unwrap_or_else(|| fam.trim().to_owned());
                 Ok(RtkLeakItem {
-                    family: fam.trim().to_owned(),
+                    family: matched_fam,
                     calls: n,
                     output_tokens: outp,
                     saved_pct: round_n(sav as f64 * 100.0 / inp.max(1) as f64, 2),

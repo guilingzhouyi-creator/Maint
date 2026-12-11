@@ -437,18 +437,17 @@ pub(super) fn stage_docs_configs_and_ledger(
     });
 
     if let Some(root) = repo_root {
-        let target_has_bridge = opts.target_home.join(catalog::REL_DEVMEM_BRIDGE).is_file();
-        if opts.include_devmem_bridge || target_has_bridge {
-            let bridge_src = root.join(catalog::REL_OPTIONAL_DEVMEM_BRIDGE);
+        if opts.include_devmem_bridge {
+            let bridge_src = root.join(r"scripts\optional\devmem_bridge.py");
             if bridge_src.is_file() {
                 fs::create_dir_all(&stage_lib)?;
-                let bridge_stage = stage_lib.join(catalog::FILE_DEVMEM_BRIDGE_PY);
+                let bridge_stage = stage_lib.join("devmem_bridge.py");
                 fs::copy(&bridge_src, &bridge_stage)?;
                 sync_pairs.push(SyncPair {
                     src: bridge_stage.display().to_string(),
                     dst: opts
                         .target_home
-                        .join(catalog::REL_DEVMEM_BRIDGE)
+                        .join(r"lib\devmem_bridge.py")
                         .display()
                         .to_string(),
                 });

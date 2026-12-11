@@ -606,22 +606,14 @@ pub(super) fn build_unified_reports_and_summary(
 }
 
 fn collect_gateway_memory_counts(home: &Path, policy: Option<&Policy>) -> (usize, usize, usize) {
-    let mem_rel = policy
+    let Some(mem_rel) = policy
         .and_then(|p| p.session_governance.active_gateway())
         .map(|g| g.memory_index_json.as_str())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("~/.config/magpie/memory/index.json");
+    else {
+        return (0, 0, 0);
+    };
     let idx_p = maint_core::expand_home_and_env(mem_rel, home);
-    collect_memory_index_file_counts(&idx_p)
-}
-
-#[cfg(test)]
-fn collect_magpie_memory_counts(home: &Path) -> (usize, usize, usize) {
-    let idx_p = home
-        .join(".config")
-        .join("magpie")
-        .join("memory")
-        .join("index.json");
     collect_memory_index_file_counts(&idx_p)
 }
 
@@ -659,9 +651,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn collect_magpie_memory_counts_aggregates_only_without_exposing_text() {
+    fn collect_gateway_memory_counts_aggregates_only_without_exposing_text() {
         let Ok(td) = tempfile::tempdir() else { return };
-        let mdir = td.path().join(".config").join("magpie").join("memory");
+        let mdir = td.path().join(".config").join("gateway").join("memory");
         assert!(std::fs::create_dir_all(&mdir).is_ok());
         let idx = serde_json::json!({
             "version": 1,
@@ -671,6 +663,18 @@ mod tests {
             }
         });
         assert!(std::fs::write(mdir.join("index.json"), idx.to_string()).is_ok());
-        assert_eq!(collect_magpie_memory_counts(td.path()), (2, 1, 1));
+        let mut pol = Policy::default();
+        pol.session_governance.gateway_interop.push(
+            maint_core::config::session_cfg::GatewayInteropProfileCfg {
+                id: "gateway".to_owned(),
+                enabled: true,
+                memory_index_json: "~/.config/gateway/memory/index.json".to_owned(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            collect_gateway_memory_counts(td.path(), Some(&pol)),
+            (2, 1, 1)
+        );
     }
 }

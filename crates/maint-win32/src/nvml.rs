@@ -35,6 +35,15 @@ pub struct NvidiaTelemetry {
 /// Dynamically probe NVIDIA GPU via `nvml.dll` without spawning `nvidia-smi.exe`.
 #[must_use]
 pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
+    query_nvidia_nvml_with_thresholds(80, 90.0)
+}
+
+/// Dynamically probe NVIDIA GPU via `nvml.dll`, ranking devices against `HardwareGuardCfg` thermal/VRAM thresholds.
+#[must_use]
+pub fn query_nvidia_nvml_with_thresholds(
+    warn_temp_c: u32,
+    warn_vram_pct: f64,
+) -> Option<NvidiaTelemetry> {
     type FnInit = unsafe extern "C" fn() -> c_int;
     type FnShutdown = unsafe extern "C" fn() -> c_int;
     type FnCount = unsafe extern "C" fn(*mut c_uint) -> c_int;
@@ -226,15 +235,15 @@ pub fn query_nvidia_nvml() -> Option<NvidiaTelemetry> {
             };
             let take_candidate = best.as_ref().is_none_or(|cur| {
                 (
-                    candidate.temp_c >= 80,
-                    candidate.vram_used_pct >= 90.0,
+                    candidate.temp_c >= warn_temp_c,
+                    candidate.vram_used_pct >= warn_vram_pct,
                     candidate.gpu_util_pct,
                     candidate.vram_used_mb,
                     candidate.temp_c,
                     candidate.vram_total_mb,
                 ) > (
-                    cur.temp_c >= 80,
-                    cur.vram_used_pct >= 90.0,
+                    cur.temp_c >= warn_temp_c,
+                    cur.vram_used_pct >= warn_vram_pct,
                     cur.gpu_util_pct,
                     cur.vram_used_mb,
                     cur.temp_c,

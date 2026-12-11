@@ -261,7 +261,6 @@ fn is_orphan_app_candidate_with_ft(
         "openai",
         "cursor",
         "code",
-        "clash",
         "git",
         "rust",
         "cargo",
@@ -287,7 +286,9 @@ fn is_orphan_app_candidate_with_ft(
         "local",
         "cache",
     ];
-    if VENDOR_SAFELIST.iter().any(|s| leaf_lower.contains(s)) {
+    if !policy.autogc.blindspot_vendor_safelist_replace
+        && VENDOR_SAFELIST.iter().any(|s| leaf_lower.contains(s))
+    {
         return false;
     }
     if policy
@@ -1430,7 +1431,7 @@ fn collect_dev_stale_venvs(policy: &Policy) -> Vec<AuditFinding> {
                                 elevate: false,
                                 cleanable: false,
                                 running_lock: false,
-                                note: "pyvenv.cfg 指向不存在 Python；建议 uv venv --python 重建",
+                                note: "pyvenv.cfg 指向不存在 Python 解释器；建议重建虚拟环境",
                             }));
                         }
                         break;

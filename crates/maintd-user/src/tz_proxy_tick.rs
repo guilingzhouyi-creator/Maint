@@ -7,7 +7,7 @@ use maint_core::config::catalog::{
 use maint_core::logging::LogLevel;
 use maint_core::TzSwitchDecision;
 use maint_win32::network_win::{
-    append_user_log_cfg, apply_exit_timezone_and_toolchain, apply_user_proxy_state,
+    append_user_log_cfg, apply_exit_timezone_and_toolchain, apply_user_proxy_state_with_opts,
     discover_active_proxy_runtime, emit_user_transition_event, invalidate_winhttp_sessions,
     probe_exit_geoip, reconcile_toolchain_tz_conflicts, restore_cascade_env_and_tz,
     tcp_connect_probe, teardown_stale_upstream_port, ActiveProxyRuntime, ExitTzApplyCtx,
@@ -75,7 +75,14 @@ pub(crate) fn tick_proxy_and_tz(
             st.started_at.elapsed().as_secs(),
             st.last_sup_poke.map_or(u64::MAX, |t| t.elapsed().as_secs()),
             st.dry_run,
-            || tcp_connect_probe("127.0.0.1", st.bridge_port, 400).0,
+            || {
+                tcp_connect_probe(
+                    "127.0.0.1",
+                    st.bridge_port,
+                    st.network.profile.resolved_probe_timeout_ms(),
+                )
+                .0
+            },
             || NamedMutex::is_existing(&st.sup_mutex_name),
         )
     {
@@ -103,6 +110,28 @@ pub(crate) fn tick_proxy_and_tz(
     alive_now
 }
 
+fn apply_cascade_state(st: &DaemonRuntimeState, enable: bool, upstream_port: u16) {
+    let curlrc_refs: Vec<&str> = st
+        .network
+        .profile
+        .cascade_curlrc_files
+        .iter()
+        .map(String::as_str)
+        .collect();
+    apply_user_proxy_state_with_opts(
+        ProxyStateCtx {
+            enable,
+            upstream_port,
+            wsl_proxy_script: &st.wsl_proxy_script,
+            no_proxy: st.network.profile.http_client.resolved_no_proxy(),
+            log_path: &st.tz_log,
+            cascade_state_path: &st.cascade_state_path,
+        },
+        &st.network.profile.cascade_node_options,
+        &curlrc_refs,
+    );
+}
+
 fn handle_proxy_up_down_transition(
     st: &mut DaemonRuntimeState,
     now_wall: DateTime<Utc>,
@@ -115,14 +144,7 @@ fn handle_proxy_up_down_transition(
         *state_changed = true;
         if up_now {
             if st.env_cascade_enabled && active_rt.port > 0 && !st.dry_run {
-                apply_user_proxy_state(ProxyStateCtx {
-                    enable: true,
-                    upstream_port: active_rt.port,
-                    wsl_proxy_script: &st.wsl_proxy_script,
-                    no_proxy: st.network.profile.http_client.resolved_no_proxy(),
-                    log_path: &st.tz_log,
-                    cascade_state_path: &st.cascade_state_path,
-                });
+                apply_cascade_state(st, true, active_rt.port);
                 st.active_cascade_port = active_rt.port;
             }
             st.tz_stabilizer.reset();
@@ -166,14 +188,7 @@ fn handle_proxy_up_down_transition(
         } else {
             if !st.dry_run {
                 if st.env_cascade_enabled || st.active_cascade_port > 0 {
-                    apply_user_proxy_state(ProxyStateCtx {
-                        enable: false,
-                        upstream_port: st.active_cascade_port.max(st.upstream_port),
-                        wsl_proxy_script: &st.wsl_proxy_script,
-                        no_proxy: st.network.profile.http_client.resolved_no_proxy(),
-                        log_path: &st.tz_log,
-                        cascade_state_path: &st.cascade_state_path,
-                    });
+                    apply_cascade_state(st, false, st.active_cascade_port.max(st.upstream_port));
                 }
                 let _ = restore_cascade_env_and_tz(RestoreEnvTzCtx {
                     fallback_iana_tz: st.network.profile.fallback_iana_tz.as_deref(),
@@ -218,14 +233,7 @@ fn handle_proxy_up_down_transition(
                 false,
             );
         }
-        apply_user_proxy_state(ProxyStateCtx {
-            enable: true,
-            upstream_port: active_rt.port,
-            wsl_proxy_script: &st.wsl_proxy_script,
-            no_proxy: st.network.profile.http_client.resolved_no_proxy(),
-            log_path: &st.tz_log,
-            cascade_state_path: &st.cascade_state_path,
-        });
+        apply_cascade_state(st, true, active_rt.port);
         st.active_cascade_port = active_rt.port;
         st.last_geo = None;
         st.last_geo_wall = now_wall - chrono::Duration::seconds((st.geo_poll_sec * 2) as i64);

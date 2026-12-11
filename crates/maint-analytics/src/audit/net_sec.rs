@@ -161,11 +161,52 @@ pub fn parse_wsl_audit_output(out_s: &str) -> Option<WslAuditSnapshot> {
     })
 }
 
-pub(super) fn run_wsl_audit_script(distro: &str) -> Option<WslAuditSnapshot> {
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+pub(super) fn run_wsl_audit_script(
+    distro: &str,
+    wg: &maint_core::config::WslGovCfg,
+) -> Option<WslAuditSnapshot> {
+    let ws_joined = wg
+        .workspace_roots
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(":");
+    let db_joined = wg
+        .agent_db_probes
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(":");
+    let tmp_joined = wg
+        .temp_patterns
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(":");
+    let def_branch = if wg.default_branch.trim().is_empty() {
+        "main"
+    } else {
+        wg.default_branch.trim()
+    };
+    let mut script = format!(
+        "export MAINT_WSL_WORKSPACES={}\nexport MAINT_WSL_DB_PROBES={}\nexport MAINT_WSL_TEMP_PATTERNS={}\nexport MAINT_WSL_DEFAULT_BRANCH={}\n",
+        shell_single_quote(&ws_joined),
+        shell_single_quote(&db_joined),
+        shell_single_quote(&tmp_joined),
+        shell_single_quote(def_branch),
+    );
+    script.push_str(WSL_AUDIT_SH);
     let (_, raw_buf) = run_command_capture_bounded(
         "wsl.exe",
         &["-d", distro, "--", "sh", "-s"],
-        Some(WSL_AUDIT_SH.as_bytes()),
+        Some(script.as_bytes()),
         std::time::Duration::from_secs(20),
     )?;
     let out_s = decode_win_cli_bytes(&raw_buf);
@@ -661,12 +702,9 @@ pub(super) fn build_security_section(
             }
         }
     }
-    // C3: metadata-only credential inventory across built-in & registered adapter stores (never read secret values per R6).
+    // C3: metadata-only credential inventory across configured policy entries & registered adapter stores (never read secret values per R6).
     let home_dir = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
-    let mut cred_candidates: Vec<PathBuf> = [r".claude\settings.json", r".codex\auth.json"]
-        .iter()
-        .map(|r| home_dir.join(r))
-        .collect();
+    let mut cred_candidates: Vec<PathBuf> = Vec::new();
     for raw_cf in &policy.context_governance.auth_credential_files {
         let trimmed = raw_cf.trim();
         if trimmed.is_empty() {

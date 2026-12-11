@@ -35,18 +35,39 @@ pub struct ActiveProxyRuntime {
 /// Check if an interface appears to be a virtual TUN/TAP/VPN/accelerator network adapter.
 #[must_use]
 pub fn classify_tun_adapter_name(name: &str, if_type: u32) -> bool {
-    // IF_TYPE_PROP_VIRTUAL = 53, IF_TYPE_TUNNEL = 131
-    if if_type == 53 || if_type == 131 {
-        let low = name.to_ascii_lowercase();
-        if !low.contains("hyper-v") && !low.contains("vethernet") && !low.contains("bluetooth") {
-            return true;
-        }
-    }
+    classify_tun_adapter_name_with(name, if_type, &[], &[])
+}
+
+/// Parameterized TUN/TAP/VPN adapter matcher merging policy `extra_tun_adapter_keywords` and `adapter_exclude_keywords`.
+#[must_use]
+pub fn classify_tun_adapter_name_with(
+    name: &str,
+    if_type: u32,
+    extra_tun_keywords: &[String],
+    exclude_keywords: &[String],
+) -> bool {
     let low = name.trim().to_ascii_lowercase();
-    if low.is_empty() || low.contains("vethernet") || low.contains("bluetooth") {
+    if low.is_empty() {
         return false;
     }
+    let is_excluded = low.contains("vethernet")
+        || low.contains("bluetooth")
+        || exclude_keywords.iter().any(|kw| {
+            let k = kw.trim().to_ascii_lowercase();
+            !k.is_empty() && low.contains(&k)
+        });
+    if is_excluded {
+        return false;
+    }
+    // IF_TYPE_PROP_VIRTUAL = 53, IF_TYPE_TUNNEL = 131
+    if if_type == 53 || if_type == 131 {
+        return !low.contains("hyper-v");
+    }
     TUN_ADAPTER_KEYWORDS.iter().any(|kw| low.contains(kw))
+        || extra_tun_keywords.iter().any(|kw| {
+            let k = kw.trim().to_ascii_lowercase();
+            !k.is_empty() && low.contains(&k)
+        })
 }
 
 /// Match a lowercase process name against configured upstream names and `KNOWN_PROXY_STACK_SPECS`.
@@ -71,6 +92,51 @@ pub fn is_known_proxy_process_lower(
         return Some("configured");
     }
     None
+}
+
+/// Match a lowercase process name against configured names, [`maint_core::config::ProxyStackCatalogOverrideCfg`], and `KNOWN_PROXY_STACK_SPECS`.
+#[must_use]
+pub fn is_known_proxy_process_lower_with_overrides(
+    name_lower: &str,
+    configured_names: &[String],
+    overrides: Option<&maint_core::config::ProxyStackCatalogOverrideCfg>,
+) -> Option<String> {
+    let trimmed = name_lower.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(ov) = overrides {
+        for spec in &ov.stacks {
+            if !spec.is_bridge
+                && spec.process_names.iter().any(|p| {
+                    let pl = p.trim().to_ascii_lowercase();
+                    !pl.is_empty() && trimmed.contains(&pl)
+                })
+            {
+                return Some(spec.id.clone());
+            }
+        }
+        for spec in KNOWN_PROXY_STACK_SPECS.iter().filter(|s| !s.is_bridge) {
+            if ov
+                .disable_ids
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(spec.id))
+            {
+                continue;
+            }
+            if spec.process_names.iter().any(|p| trimmed.contains(p)) {
+                return Some(spec.id.to_owned());
+            }
+        }
+        if configured_names.iter().any(|c| {
+            let cl = c.trim().to_ascii_lowercase();
+            !cl.is_empty() && trimmed.contains(&cl)
+        }) {
+            return Some("configured".to_owned());
+        }
+        return None;
+    }
+    is_known_proxy_process_lower(name_lower, configured_names).map(str::to_owned)
 }
 
 fn read_live_wininet_or_env_proxy(

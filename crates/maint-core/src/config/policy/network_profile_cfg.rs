@@ -194,9 +194,11 @@ impl DohGuardPolicyCfg {
 pub struct SupervisorPolicyCfg {
     pub bridge_exe_candidates: Vec<String>,
     pub bridge_profile_candidates: Vec<String>,
+    pub bridge_cli_args: Vec<String>,
     pub bridge_hash_rel_path: String,
     pub packet_driver_service: String,
     pub packet_driver_sys_file: String,
+    pub conflict_av_processes: Vec<String>,
     pub portproxy_fw_rule_prefix: String,
     pub portproxy_remote_cidrs: String,
     pub cleanup_firewall_rules: Vec<String>,
@@ -213,9 +215,11 @@ impl Default for SupervisorPolicyCfg {
         Self {
             bridge_exe_candidates: Vec::new(),
             bridge_profile_candidates: Vec::new(),
+            bridge_cli_args: Vec::new(),
             bridge_hash_rel_path: String::new(),
             packet_driver_service: String::new(),
             packet_driver_sys_file: String::new(),
+            conflict_av_processes: Vec::new(),
             portproxy_fw_rule_prefix: "Maint WSL proxy".to_owned(),
             portproxy_remote_cidrs: "172.16.0.0/12,192.168.0.0/16,127.0.0.1".to_owned(),
             cleanup_firewall_rules: Vec::new(),
@@ -242,9 +246,15 @@ impl SupervisorPolicyCfg {
                 r"%LOCALAPPDATA%\ProxyBridge\antigravity.pbprofile".to_owned(),
                 r"%PROXY_SETUP%\antigravity.pbprofile".to_owned(),
             ],
+            bridge_cli_args: vec![
+                "--config".to_owned(),
+                "{profile}".to_owned(),
+                "--silent".to_owned(),
+            ],
             bridge_hash_rel_path: r"archive\proxybridge-cli.sha256".to_owned(),
             packet_driver_service: "WinDivert".to_owned(),
             packet_driver_sys_file: "WinDivert64.sys".to_owned(),
+            conflict_av_processes: Vec::new(),
             portproxy_fw_rule_prefix: "CCSwitch WSL proxy".to_owned(),
             portproxy_remote_cidrs: "172.16.0.0/12,192.168.0.0/16,127.0.0.1".to_owned(),
             cleanup_firewall_rules: vec![
@@ -371,6 +381,13 @@ pub struct NetworkProfileCfg {
     pub geoip_endpoints: Vec<String>,
     pub geoip_timeout_ms: i32,
     pub probe_timeout_ms: u64,
+    /// Explicit opt-in before modifying Windows Geolocation (`lfsvc`) or Location Consent.
+    pub enable_location_service_for_tz: bool,
+    pub extra_tun_adapter_keywords: Vec<String>,
+    pub adapter_exclude_keywords: Vec<String>,
+    pub route_probe_ipv4: String,
+    pub cascade_node_options: String,
+    pub cascade_curlrc_files: Vec<String>,
     pub locale_up: LocaleTriplet,
     pub locale_down: LocaleTriplet,
     pub doh_defaults: DohDefaultsCfg,
@@ -418,6 +435,19 @@ impl Default for NetworkProfileCfg {
             geoip_endpoints: Vec::new(),
             geoip_timeout_ms: 3500,
             probe_timeout_ms: 900,
+            enable_location_service_for_tz: false,
+            extra_tun_adapter_keywords: Vec::new(),
+            adapter_exclude_keywords: vec![
+                "-filter".to_owned(),
+                "-qos".to_owned(),
+                "-npcap".to_owned(),
+                "vswitch ".to_owned(),
+                "hyper-v".to_owned(),
+                "bluetooth".to_owned(),
+            ],
+            route_probe_ipv4: "1.1.1.1".to_owned(),
+            cascade_node_options: String::new(),
+            cascade_curlrc_files: vec![".curlrc".to_owned(), "_curlrc".to_owned()],
             locale_up: LocaleTriplet::default(),
             locale_down: LocaleTriplet::default(),
             doh_defaults: DohDefaultsCfg::default(),
@@ -479,19 +509,19 @@ impl NetworkProfileCfg {
             timezone_cascade: true,
             toolchain_tz_override: true,
             dynamic_locale_from_exit: false,
-            proxy_root: DEFAULT_PROXYPAIR_DIR.to_owned(),
+            proxy_root: crate::config::catalog::DEFAULT_NETWORK_ROOT.to_owned(),
             upstream_role: "upstream".to_owned(),
             bridge_role: "bridge".to_owned(),
             upstream_process_names: vec!["verge-mihomo".to_owned(), "clash-verge".to_owned()],
             bridge_process_names: vec!["proxybridge_cli".to_owned()],
-            supervisor_mutex: r"Global\AntigravityProxyPairSupervisor".to_owned(),
+            supervisor_mutex: crate::config::catalog::DEFAULT_SUPERVISOR_MUTEX.to_owned(),
             user_daemon_mutex: crate::config::catalog::DEFAULT_USER_DAEMON_MUTEX.to_owned(),
-            tz_mutex: r"Local\AntigravityTimezoneCascadeWatcher".to_owned(),
+            tz_mutex: crate::config::catalog::DEFAULT_TZ_MUTEX.to_owned(),
             user_wake_event: crate::config::catalog::DEFAULT_USER_WAKE_EVENT.to_owned(),
             user_stop_event: crate::config::catalog::DEFAULT_USER_STOP_EVENT.to_owned(),
             sys_wake_event: crate::config::catalog::DEFAULT_SYS_WAKE_EVENT.to_owned(),
             sys_stop_event: crate::config::catalog::DEFAULT_SYS_STOP_EVENT.to_owned(),
-            supervisor_task_name: r"\ProxyBridge-Supervisor".to_owned(),
+            supervisor_task_name: crate::config::catalog::TASK_PATH_PROXY_SUPERVISOR.to_owned(),
             wsl_proxy_script: DEFAULT_WSL_PROXY_SCRIPT.to_owned(),
             fallback_iana_tz: None,
             geoip_endpoints: vec![
@@ -670,6 +700,11 @@ impl NetworkProfileCfg {
     #[must_use]
     pub fn resolved_probe_timeout_ms(&self) -> u64 {
         or_pos_u64(self.probe_timeout_ms, 900)
+    }
+
+    #[must_use]
+    pub fn resolved_route_probe_ipv4(&self) -> &str {
+        non_empty_trimmed(&self.route_probe_ipv4, "1.1.1.1")
     }
 }
 

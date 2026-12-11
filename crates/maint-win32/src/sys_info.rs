@@ -999,6 +999,86 @@ pub fn scan_path_executable_collisions_with(
     }
 }
 
+/// Parse UTF-16LE (default `wsl.exe --list --quiet`) or UTF-8 stdout into clean distro names.
+#[must_use]
+pub fn parse_wsl_distro_list(raw: &[u8]) -> Vec<String> {
+    let text = if raw.len() >= 2 && ((raw[0] == 0xFF && raw[1] == 0xFE) || raw.contains(&0)) {
+        let slice = if raw.starts_with(&[0xFF, 0xFE]) {
+            &raw[2..]
+        } else {
+            raw
+        };
+        let u16s: Vec<u16> = slice
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        crate::os_env::decode_win_cli_bytes(raw)
+    };
+    text.lines()
+        .map(|l| maint_core::strip_utf8_bom(l.trim()))
+        .filter(|l| !l.is_empty() && !l.contains("has no installed distributions"))
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+/// Probe installed WSL distributions on this machine without hardcoding a default vendor name.
+#[must_use]
+pub fn discover_wsl_distros() -> Vec<String> {
+    let Ok(out) = crate::os_env::run_hidden_capture(
+        maint_core::config::catalog::EXE_WSL,
+        &["--list", "--quiet"],
+        None,
+    ) else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_wsl_distro_list(&out.stdout)
+}
+
+/// Enumerate custom WSL2 distribution install paths (`ext4.vhdx`) via `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss\*`.
+#[must_use]
+pub fn list_wsl_distro_vhdx_paths() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    let Ok(lxss) = hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Lxss") else {
+        return out;
+    };
+    for sub in lxss.enum_keys().flatten() {
+        let Ok(sk) = lxss.open_subkey(&sub) else {
+            continue;
+        };
+        let Ok(base) = sk.get_value::<String, _>("BasePath") else {
+            continue;
+        };
+        let tr = base.trim().trim_start_matches(r"\\?\");
+        if tr.is_empty() {
+            continue;
+        }
+        let p = std::path::PathBuf::from(tr).join("ext4.vhdx");
+        if p.is_file() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Resolve `"auto"` or empty WSL distro name against discovered installations.
+#[must_use]
+pub fn resolve_wsl_distro(configured: &str) -> Option<String> {
+    let trimmed = configured.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        discover_wsl_distros().into_iter().next()
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

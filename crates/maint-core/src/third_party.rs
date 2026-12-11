@@ -5,10 +5,13 @@
 //! Only Medium-IL user runtimes (`maint.exe`, `maintd-user.exe`) merge validated entries from it.
 
 use crate::config::catalog::{
-    TASK_PATH_BOOT_MEM_PROBE, TASK_PATH_DOH_GUARD, TASK_PATH_JUNK_SCAN, TASK_PATH_RUNTIME_GOVERNOR,
+    DISALLOWED_SHELL_EXECUTABLES, TASK_PATH_BOOT_MEM_PROBE, TASK_PATH_DOH_GUARD,
+    TASK_PATH_JUNK_SCAN, TASK_PATH_PROXY_SUPERVISOR, TASK_PATH_RUNTIME_GOVERNOR,
     TASK_PATH_RUST_WORKER_GC, TASK_PATH_WEEKLY_DIGEST,
 };
-use crate::config::{CompanionSupervisorSpec, OutPaths, Policy, ScheduledTaskTemplateSpec};
+use crate::config::{
+    CompanionSupervisorSpec, NetworkConfig, OutPaths, Policy, ScheduledTaskTemplateSpec,
+};
 use crate::error::{MaintError, Result};
 use crate::lifecycle::{
     DagNodeInput, DependencyDag, DependencyKind, ManagedUnitKind, ProbeSpec, ProbeTargetKind,
@@ -21,31 +24,14 @@ use std::path::{Path, PathBuf};
 
 pub const THIRD_PARTY_EXTENSIONS_SCHEMA: u32 = 1;
 
-const RESERVED_CORE_TASK_PATHS: &[&str] = &[
+const BUILTIN_CORE_TASK_PATHS: &[&str] = &[
     TASK_PATH_RUNTIME_GOVERNOR,
     TASK_PATH_BOOT_MEM_PROBE,
     TASK_PATH_RUST_WORKER_GC,
     TASK_PATH_JUNK_SCAN,
     TASK_PATH_DOH_GUARD,
+    TASK_PATH_PROXY_SUPERVISOR,
     TASK_PATH_WEEKLY_DIGEST,
-    r"\ProxyBridge-Supervisor",
-];
-
-const BLOCKED_THIRD_PARTY_SHELLS: &[&str] = &[
-    "cmd.exe",
-    "cmd",
-    "powershell.exe",
-    "powershell",
-    "wscript.exe",
-    "wscript",
-    "cscript.exe",
-    "cscript",
-    "mshta.exe",
-    "mshta",
-    "rundll32.exe",
-    "rundll32",
-    "regsvr32.exe",
-    "regsvr32",
 ];
 
 /// Medium-IL user-scoped registry for optional third-party tasks and companion supervisors.
@@ -79,8 +65,30 @@ pub fn is_reserved_core_task_path(task_path: &str) -> bool {
     } else {
         format!(r"\{norm}")
     };
-    RESERVED_CORE_TASK_PATHS
+    BUILTIN_CORE_TASK_PATHS
         .iter()
+        .any(|r| r.to_ascii_lowercase() == with_slash)
+}
+
+/// Return `true` if `task_path` collides with any built-in, catalog-defined, or network-profile core task path.
+#[must_use]
+pub fn is_reserved_core_task_path_with_policy(
+    task_path: &str,
+    policy: &Policy,
+    net: Option<&NetworkConfig>,
+) -> bool {
+    if is_reserved_core_task_path(task_path) {
+        return true;
+    }
+    let norm = task_path.trim().to_ascii_lowercase();
+    let with_slash = if norm.starts_with('\\') {
+        norm
+    } else {
+        format!(r"\{norm}")
+    };
+    policy
+        .reserved_core_task_paths(net)
+        .into_iter()
         .any(|r| r.to_ascii_lowercase() == with_slash)
 }
 
@@ -114,7 +122,7 @@ fn validate_no_shell_injection(context: &str, cmd: &str, args: &str, work_dir: &
         )));
     }
     let leaf = binary_leaf_lower(clean_cmd);
-    if BLOCKED_THIRD_PARTY_SHELLS.contains(&leaf.as_str()) {
+    if DISALLOWED_SHELL_EXECUTABLES.contains(&leaf.as_str()) {
         return Err(MaintError::InvalidConfig(format!(
             "{context}: blocked unverified shell trampoline `{leaf}` in third-party registration"
         )));

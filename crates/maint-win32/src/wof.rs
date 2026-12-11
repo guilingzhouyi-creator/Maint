@@ -182,6 +182,29 @@ const LZX_SKIP_EXTENSIONS: &[&str] = &[
     "db-shm",
 ];
 
+/// CompactGUI-aligned prefilter with caller-supplied extra skip extensions (`AutoGcCfg.wof_skip_extensions_extra`).
+#[must_use]
+pub fn should_skip_lzx_file_with_extra(
+    path: &Path,
+    len: u64,
+    file_attrs: u32,
+    min_bytes: u64,
+    extra_skip_extensions: &[String],
+) -> bool {
+    if should_skip_lzx_file(path, len, file_attrs, min_bytes) {
+        return true;
+    }
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        if extra_skip_extensions.iter().any(|s| {
+            let trimmed = s.trim().trim_start_matches('.');
+            !trimmed.is_empty() && ext.eq_ignore_ascii_case(trimmed)
+        }) {
+            return true;
+        }
+    }
+    false
+}
+
 /// CompactGUI-aligned prefilter: skip `< min_bytes`, compressed/sparse/reparse/encrypted/cloud files, and high-entropy extensions.
 #[must_use]
 pub fn should_skip_lzx_file(path: &Path, len: u64, file_attrs: u32, min_bytes: u64) -> bool {

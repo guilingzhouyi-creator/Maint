@@ -23,9 +23,10 @@ use maint_ops::tasks::{
 };
 use maint_ops::uac_worker::{self, GitCommitSpec, UacPlan};
 use maint_ops::verify::{run_verify_prod, VerifyProdOpts};
+use maint_sessions::usage_ledger::ingest::pull_magpie_usage_incremental_with_args;
 use maint_sessions::usage_ledger::{
-    build_token_analytics, ingest_magpie_csv_with_ctx, open_ledger, pull_magpie_usage_incremental,
-    usage_ledger_db_path, IngestStats,
+    build_token_analytics, ingest_magpie_csv_with_ctx, open_ledger, usage_ledger_db_path,
+    IngestStats,
 };
 #[cfg(feature = "testing")]
 use maint_win32::doh::doh_guard_decision;
@@ -400,13 +401,42 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             let csv_str = if let Some(p) = csv {
                 fs::read_to_string(p).unwrap_or_default()
             } else {
-                let bins = find_path_executables(&["magpie"]);
-                let magpie = bins
-                    .get("magpie")
-                    .and_then(|v| v.first())
-                    .map(String::as_str)
-                    .unwrap_or("magpie.com");
-                let (c, _) = pull_magpie_usage_incremental(&con, magpie, full_sync);
+                let policy = maint_core::config_plane::global_config_plane_pool()
+                    .snapshot_for(main_dir)?
+                    .policy;
+                let Some(gw) = policy.session_governance.active_gateway() else {
+                    return Err(maint_core::MaintError::InvalidConfig(
+                        "no enabled gateway profile configured for token-ledger CLI pull; pass `--csv <path>` or configure `session_governance.gateway_interop`"
+                            .to_owned(),
+                    )
+                    .into());
+                };
+                let mut candidates: Vec<&str> = Vec::new();
+                if !gw.executable.trim().is_empty() {
+                    candidates.push(gw.executable.trim());
+                }
+                for fb in &gw.fallback_executables {
+                    if !fb.trim().is_empty() {
+                        candidates.push(fb.trim());
+                    }
+                }
+                let bins = find_path_executables(&candidates);
+                let gw_bin = candidates
+                    .iter()
+                    .find_map(|c| bins.get(*c).and_then(|v| v.first()).map(String::as_str))
+                    .or_else(|| candidates.first().copied())
+                    .ok_or_else(|| {
+                        maint_core::MaintError::InvalidConfig(format!(
+                            "gateway `{}` has no `executable` configured; pass `--csv <path>`",
+                            gw.id
+                        ))
+                    })?;
+                let (c, _) = pull_magpie_usage_incremental_with_args(
+                    &con,
+                    gw_bin,
+                    &gw.usage_csv_args,
+                    full_sync,
+                );
                 c
             };
             if !csv_str.is_empty() {

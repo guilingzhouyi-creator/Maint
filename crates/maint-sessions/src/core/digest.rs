@@ -87,11 +87,25 @@ fn kind_body_ac() -> &'static maint_core::AcPatternMatcher<u8> {
     })
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct WorkspaceNormCfg {
     pub aliases: Vec<WorkspaceAliasCfg>,
     pub code_roots: Vec<String>,
     pub extra_roots: Vec<String>,
+    pub worktree_prefixes: Vec<String>,
+    pub code_root_depth: usize,
+}
+
+impl Default for WorkspaceNormCfg {
+    fn default() -> Self {
+        Self {
+            aliases: Vec::new(),
+            code_roots: Vec::new(),
+            extra_roots: Vec::new(),
+            worktree_prefixes: Vec::new(),
+            code_root_depth: 2,
+        }
+    }
 }
 
 struct PreparedNormCfg {
@@ -229,6 +243,26 @@ impl WorkspaceNormCfg {
             })
             .collect();
         aliases.sort_by_key(|a| std::cmp::Reverse(a.from.len()));
+        let mut worktree_prefixes: Vec<String> = Vec::new();
+        if let Ok(cat) = maint_core::cached_agent_catalog(main_dir) {
+            for ad in &cat.adapters {
+                for wt in &ad.worktree_dirs {
+                    let norm = expand_env_vars(wt)
+                        .trim()
+                        .trim_start_matches("~/")
+                        .trim_start_matches("~\\")
+                        .replace('\\', "/")
+                        .trim_matches('/')
+                        .to_ascii_lowercase();
+                    if !norm.is_empty() {
+                        let needle = format!("/{norm}/");
+                        if !worktree_prefixes.contains(&needle) {
+                            worktree_prefixes.push(needle);
+                        }
+                    }
+                }
+            }
+        }
         Self {
             aliases,
             code_roots: policy
@@ -238,6 +272,8 @@ impl WorkspaceNormCfg {
                 .filter(|s| !s.trim().is_empty())
                 .collect(),
             extra_roots,
+            worktree_prefixes,
+            code_root_depth: 2,
         }
     }
 
@@ -329,25 +365,50 @@ pub fn normalize_to_repo_root_with(path_str: &str, cfg: &WorkspaceNormCfg) -> St
     }
     let p_slash = p.replace('\\', "/");
     let low = p_slash.to_ascii_lowercase();
-    if let Some((_, tail)) = low
-        .split_once("/.gemini/antigravity/worktrees/")
-        .or_else(|| low.split_once("/workbuddy/worktrees/"))
-        .or_else(|| low.split_once("/.workbuddy/worktrees/"))
-    {
+    let worktree_tail = if cfg.worktree_prefixes.is_empty() {
+        low.split_once("/.gemini/antigravity/worktrees/")
+            .or_else(|| low.split_once("/workbuddy/worktrees/"))
+            .or_else(|| low.split_once("/.workbuddy/worktrees/"))
+            .map(|(_, t)| t)
+    } else {
+        cfg.worktree_prefixes
+            .iter()
+            .find_map(|pfx| low.split_once(pfx.as_str()).map(|(_, t)| t))
+            .or_else(|| low.split_once("/worktrees/").map(|(_, t)| t))
+    };
+    if let Some(tail) = worktree_tail {
         let seg = tail.trim_start_matches('/').split('/').next().unwrap_or("");
         if !seg.is_empty() {
+            let max_depth = cfg.code_root_depth.clamp(1, 4);
             for cr in &cfg.code_roots {
-                let cand = Path::new(cr).join(seg);
+                let base = Path::new(cr);
+                let cand = base.join(seg);
                 if cand.is_dir() {
                     return cand.display().to_string();
                 }
-                // Check one level deeper (e.g. R:\CODE\vscode-extensions\WebGames)
-                if let Ok(rd) = std::fs::read_dir(cr) {
-                    for ent in rd.flatten() {
-                        let sub = ent.path().join(seg);
-                        if sub.is_dir() {
-                            return sub.display().to_string();
+                if max_depth > 1 {
+                    let mut frontier = vec![base.to_path_buf()];
+                    for _ in 1..max_depth {
+                        let mut next_frontier = Vec::new();
+                        for dir in &frontier {
+                            if let Ok(rd) = std::fs::read_dir(dir) {
+                                for ent in rd.flatten() {
+                                    let p = ent.path();
+                                    if !p.is_dir() {
+                                        continue;
+                                    }
+                                    let sub = p.join(seg);
+                                    if sub.is_dir() {
+                                        return sub.display().to_string();
+                                    }
+                                    next_frontier.push(p);
+                                }
+                            }
                         }
+                        if next_frontier.is_empty() {
+                            break;
+                        }
+                        frontier = next_frontier;
                     }
                 }
             }

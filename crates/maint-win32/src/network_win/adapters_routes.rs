@@ -187,13 +187,24 @@ fn collect_dns(
     raw
 }
 
-/// Find active IPv4 default gateway interface index via `GetBestInterfaceEx` (`8.8.8.8` route lookup, zero packet sent).
+/// Find active IPv4 default gateway interface index via `GetBestInterfaceEx` (`1.1.1.1` fallback route lookup, zero packet sent).
 #[must_use]
 pub fn query_best_ipv4_interface_index() -> Option<u32> {
-    // SAFETY: zeroed `SOCKADDR_IN` representing public non-local IPv4 `1.1.1.1` only for routing table lookup.
+    query_best_ipv4_interface_index_for("1.1.1.1")
+}
+
+/// Find active IPv4 default gateway interface index via `GetBestInterfaceEx` for `probe_ipv4` (default `1.1.1.1`).
+#[must_use]
+pub fn query_best_ipv4_interface_index_for(probe_ipv4: &str) -> Option<u32> {
+    let octets = probe_ipv4
+        .trim()
+        .parse::<Ipv4Addr>()
+        .unwrap_or(Ipv4Addr::new(1, 1, 1, 1))
+        .octets();
+    // SAFETY: zeroed `SOCKADDR_IN` representing caller-configured public non-local IPv4 only for routing table lookup.
     let mut addr: SOCKADDR_IN = unsafe { std::mem::zeroed() };
     addr.sin_family = AF_INET;
-    addr.sin_addr.S_un.S_addr = u32::from_ne_bytes([1, 1, 1, 1]);
+    addr.sin_addr.S_un.S_addr = u32::from_ne_bytes(octets);
     let mut idx = 0u32;
     // SAFETY: stack `SOCKADDR_IN` and stack `u32` index output.
     let rc = unsafe { GetBestInterfaceEx((&addr as *const SOCKADDR_IN).cast(), &mut idx) };

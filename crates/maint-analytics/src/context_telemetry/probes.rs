@@ -155,7 +155,8 @@ pub struct PluginRuleSize {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
-pub struct AgyFastDrift {
+pub struct PluginDriftItem {
+    pub id: String,
     #[serde(rename = "version", skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(rename = "autoUpdate", skip_serializing_if = "Option::is_none")]
@@ -168,20 +169,23 @@ pub struct AgyFastDrift {
     pub eager_tools: Vec<String>,
     #[serde(rename = "ruleBytes")]
     pub rule_bytes: u64,
-    #[serde(rename = "devmemEagerTools")]
-    pub devmem_eager_tools: Vec<String>,
-    #[serde(rename = "devmemRuleBytes")]
-    pub devmem_rule_bytes: u64,
+    pub drifted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct MonitoredPluginsDrift {
+    pub plugins: Vec<PluginDriftItem>,
     pub drifted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct GlobalContextAudit {
-    #[serde(rename = "geminiMdBytes")]
-    pub gemini_md_bytes: u64,
-    #[serde(rename = "geminiMdKb")]
-    pub gemini_md_kb: f64,
+    #[serde(rename = "globalRulesBytes")]
+    pub global_rules_bytes: u64,
+    #[serde(rename = "globalRulesKb")]
+    pub global_rules_kb: f64,
     #[serde(rename = "pluginRules")]
     pub plugin_rules: Vec<PluginRuleSize>,
     #[serde(rename = "totalGlobalRuleBytes")]
@@ -190,13 +194,16 @@ pub struct GlobalContextAudit {
     pub total_global_rule_kb: f64,
     #[serde(rename = "disabledPlugins")]
     pub disabled_plugins: Vec<String>,
-    #[serde(rename = "superpowersEnabled")]
-    pub superpowers_enabled: bool,
-    #[serde(rename = "agyFastDrift")]
-    pub agy_fast_drift: AgyFastDrift,
+    #[serde(rename = "forbiddenPluginsEnabled")]
+    pub forbidden_plugins_enabled: Vec<String>,
+    #[serde(rename = "pluginDrift")]
+    pub plugin_drift: MonitoredPluginsDrift,
 }
 
-pub(super) fn check_monitored_plugins_drift(home: &Path, cg: &ContextGovCfg) -> AgyFastDrift {
+pub(super) fn check_monitored_plugins_drift(
+    home: &Path,
+    cg: &ContextGovCfg,
+) -> MonitoredPluginsDrift {
     let read_eager = |mcp_path: &Path, server_key: &str| -> Vec<String> {
         let mut out = Vec::new();
         if let Ok(val) = maint_core::sync::read_json_no_bom::<Value>(mcp_path) {
@@ -222,15 +229,8 @@ pub(super) fn check_monitored_plugins_drift(home: &Path, cg: &ContextGovCfg) -> 
         out
     };
 
-    let mut version = None;
-    let mut auto_update = None;
-    let mut spills_count = 0usize;
-    let mut spills_bytes = 0u64;
-    let mut eager_tools = Vec::new();
-    let mut rule_bytes = 0u64;
-    let mut devmem_eager_tools = Vec::new();
-    let mut devmem_rule_bytes = 0u64;
-    let mut drifted = false;
+    let mut plugins = Vec::new();
+    let mut any_drifted = false;
 
     for pl in &cg.monitored_plugins {
         if !pl.enabled || pl.dir.trim().is_empty() {
@@ -249,6 +249,7 @@ pub(super) fn check_monitored_plugins_drift(home: &Path, cg: &ContextGovCfg) -> 
                 .map(|m| m.len())
                 .unwrap_or(0)
         };
+        let mut drifted = false;
         if pl.max_rule_bytes > 0 && rb > pl.max_rule_bytes {
             drifted = true;
         }
@@ -259,51 +260,49 @@ pub(super) fn check_monitored_plugins_drift(home: &Path, cg: &ContextGovCfg) -> 
         {
             drifted = true;
         }
-        let id_low = pl.id.trim().to_ascii_lowercase();
-        let is_devmem = id_low == "dev-memory" || id_low == "devmem";
-        if is_devmem {
-            devmem_eager_tools = eager;
-            devmem_rule_bytes = rb;
-        } else if version.is_none() || id_low == "agy-fast" {
-            version = maint_core::sync::read_json_no_bom::<Value>(&pdir.join("plugin.json"))
-                .ok()
-                .and_then(|v| val_str(&v, "version"));
-            if let Some(cache_root) = pdir
-                .parent()
-                .and_then(Path::parent)
-                .and_then(Path::parent)
-                .map(|root| root.join("cache").join(pl.id.trim()))
-            {
-                auto_update =
-                    maint_core::sync::read_json_no_bom::<Value>(&cache_root.join("config.json"))
-                        .ok()
-                        .and_then(|v| val_str(&v, "autoUpdate"));
-                if let Ok(rd) = std::fs::read_dir(cache_root.join("spills")) {
-                    for ent in rd.flatten() {
-                        let p = ent.path();
-                        if p.is_file() {
-                            spills_count += 1;
-                            spills_bytes = spills_bytes
-                                .saturating_add(ent.metadata().map(|m| m.len()).unwrap_or(0));
-                        }
+        let version = maint_core::sync::read_json_no_bom::<Value>(&pdir.join("plugin.json"))
+            .ok()
+            .and_then(|v| val_str(&v, "version"));
+        let mut auto_update = None;
+        let mut spills_count = 0usize;
+        let mut spills_bytes = 0u64;
+        if let Some(cache_root) = pdir
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .map(|root| root.join("cache").join(pl.id.trim()))
+        {
+            auto_update =
+                maint_core::sync::read_json_no_bom::<Value>(&cache_root.join("config.json"))
+                    .ok()
+                    .and_then(|v| val_str(&v, "autoUpdate"));
+            if let Ok(rd) = std::fs::read_dir(cache_root.join("spills")) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_file() {
+                        spills_count += 1;
+                        spills_bytes = spills_bytes
+                            .saturating_add(ent.metadata().map(|m| m.len()).unwrap_or(0));
                     }
                 }
             }
-            eager_tools = eager;
-            rule_bytes = rb;
         }
+        any_drifted |= drifted;
+        plugins.push(PluginDriftItem {
+            id: pl.id.clone(),
+            version,
+            auto_update,
+            spills_count,
+            spills_bytes,
+            eager_tools: eager,
+            rule_bytes: rb,
+            drifted,
+        });
     }
 
-    AgyFastDrift {
-        version,
-        auto_update,
-        spills_count,
-        spills_bytes,
-        eager_tools,
-        rule_bytes,
-        devmem_eager_tools,
-        devmem_rule_bytes,
-        drifted,
+    MonitoredPluginsDrift {
+        plugins,
+        drifted: any_drifted,
     }
 }
 
@@ -375,8 +374,9 @@ mod tests {
         };
         let res = check_monitored_plugins_drift(cfg, &cg);
         assert!(!res.drifted);
-        assert_eq!(res.version.as_deref(), Some("0.3.3"));
-        assert_eq!(res.rule_bytes, 6236);
+        assert_eq!(res.plugins.len(), 2);
+        assert_eq!(res.plugins[0].version.as_deref(), Some("0.3.3"));
+        assert_eq!(res.plugins[0].rule_bytes, 6236);
     }
 }
 
@@ -390,10 +390,24 @@ struct PluginCatalogScan {
     disabled_plugins: BTreeSet<String>,
     plugin_rules: Vec<PluginRuleSize>,
     plugin_mcp_servers: Vec<String>,
-    superpowers_enabled: bool,
+    forbidden_plugins_enabled: Vec<String>,
 }
 
-fn scan_global_plugin_catalog(cfg_dir: &Path) -> PluginCatalogScan {
+fn effective_global_rule_names(cg: &ContextGovCfg) -> Vec<&str> {
+    let custom: Vec<&str> = cg
+        .global_rule_files
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if custom.is_empty() {
+        vec!["AGENTS.md"]
+    } else {
+        custom
+    }
+}
+
+fn scan_global_plugin_catalog(cfg_dir: &Path, cg: &ContextGovCfg) -> PluginCatalogScan {
     let mut scan = PluginCatalogScan::default();
     if let Ok(data) = maint_core::sync::read_json_no_bom::<Value>(&cfg_dir.join("config.json")) {
         if let Some(plugins) = data.get("plugins").and_then(Value::as_object) {
@@ -417,22 +431,25 @@ fn scan_global_plugin_catalog(cfg_dir: &Path) -> PluginCatalogScan {
             })
             .collect();
         pdirs.sort_by(|a, b| a.1.cmp(&b.1));
+        let rule_names = effective_global_rule_names(cg);
         for (pname, pdir) in pdirs {
             if scan.disabled_plugins.contains(&pname) {
                 continue;
             }
-            if pname == "superpowers" {
-                scan.superpowers_enabled = true;
+            if cg
+                .forbidden_plugins
+                .iter()
+                .any(|f| !f.trim().is_empty() && f.trim().eq_ignore_ascii_case(&pname))
+            {
+                scan.forbidden_plugins_enabled.push(pname.clone());
             }
             let mut rb = 0u64;
-            for cand in [
-                pdir.join("rules").join("AGENTS.md"),
-                pdir.join("AGENTS.md"),
-                pdir.join("GEMINI.md"),
-            ] {
-                if let Ok(meta) = std::fs::metadata(&cand) {
-                    if meta.is_file() {
-                        rb = rb.saturating_add(meta.len());
+            for rname in &rule_names {
+                for cand in [pdir.join("rules").join(rname), pdir.join(rname)] {
+                    if let Ok(meta) = std::fs::metadata(&cand) {
+                        if meta.is_file() {
+                            rb = rb.saturating_add(meta.len());
+                        }
                     }
                 }
             }
@@ -456,9 +473,22 @@ fn scan_global_plugin_catalog(cfg_dir: &Path) -> PluginCatalogScan {
     scan
 }
 
-/// Fused single-pass global plugin + Magpie/MCP audit used by `build_context_analytics`.
+fn measure_global_rule_files(cfg_dir: &Path, cg: &ContextGovCfg) -> u64 {
+    let mut sum = 0u64;
+    for name in effective_global_rule_names(cg) {
+        if let Ok(meta) = std::fs::metadata(cfg_dir.join(name)) {
+            if meta.is_file() {
+                sum = sum.saturating_add(meta.len());
+            }
+        }
+    }
+    sum
+}
+
+/// Fused single-pass global plugin + gateway/MCP audit used by `build_context_analytics`.
 pub(super) fn audit_global_and_magpie_single_pass(
     home: &Path,
+    main_dir: Option<&Path>,
     cg: &ContextGovCfg,
     adapters: &[AgentAdapterSpec],
 ) -> (GlobalContextAudit, MagpieMcpAudit) {
@@ -469,7 +499,7 @@ pub(super) fn audit_global_and_magpie_single_pass(
         (!cg.config_dir.trim().is_empty()).then(|| expand_home_path(cg.config_dir.trim(), home));
     let scan = cfg_dir
         .as_deref()
-        .map(scan_global_plugin_catalog)
+        .map(|cd| scan_global_plugin_catalog(cd, cg))
         .unwrap_or_default();
 
     let glob = if !cg
@@ -478,29 +508,27 @@ pub(super) fn audit_global_and_magpie_single_pass(
         || cfg_dir.is_none()
     {
         GlobalContextAudit {
-            gemini_md_bytes: 0,
-            gemini_md_kb: 0.0,
+            global_rules_bytes: 0,
+            global_rules_kb: 0.0,
             plugin_rules: Vec::new(),
             total_global_rule_bytes: 0,
             total_global_rule_kb: 0.0,
             disabled_plugins: Vec::new(),
-            superpowers_enabled: false,
-            agy_fast_drift: check_monitored_plugins_drift(home, cg),
+            forbidden_plugins_enabled: Vec::new(),
+            plugin_drift: check_monitored_plugins_drift(home, cg),
         }
     } else if let Some(ref cdir) = cfg_dir {
-        let gemini_bytes = std::fs::metadata(cdir.join("GEMINI.md"))
-            .map(|m| m.len())
-            .unwrap_or(0);
-        let total_bytes = gemini_bytes + scan.plugin_rules.iter().map(|r| r.bytes).sum::<u64>();
+        let glob_rule_bytes = measure_global_rule_files(cdir, cg);
+        let total_bytes = glob_rule_bytes + scan.plugin_rules.iter().map(|r| r.bytes).sum::<u64>();
         GlobalContextAudit {
-            gemini_md_bytes: gemini_bytes,
-            gemini_md_kb: round_n(gemini_bytes as f64 / 1024.0, 2),
+            global_rules_bytes: glob_rule_bytes,
+            global_rules_kb: round_n(glob_rule_bytes as f64 / 1024.0, 2),
             plugin_rules: scan.plugin_rules.clone(),
             total_global_rule_bytes: total_bytes,
             total_global_rule_kb: round_n(total_bytes as f64 / 1024.0, 2),
             disabled_plugins: scan.disabled_plugins.iter().cloned().collect(),
-            superpowers_enabled: scan.superpowers_enabled,
-            agy_fast_drift: check_monitored_plugins_drift(home, cg),
+            forbidden_plugins_enabled: scan.forbidden_plugins_enabled.clone(),
+            plugin_drift: check_monitored_plugins_drift(home, cg),
         }
     } else {
         GlobalContextAudit::default()
@@ -508,6 +536,7 @@ pub(super) fn audit_global_and_magpie_single_pass(
 
     let mag = audit_magpie_and_mcp_with_scan(
         home,
+        main_dir,
         cg,
         adapters,
         active_cfg,
@@ -524,32 +553,30 @@ pub fn audit_global_context_with_cfg(home: &Path, cg: &ContextGovCfg) -> GlobalC
         .unwrap_or(!cg.config_dir.trim().is_empty() || !cg.monitored_plugins.is_empty());
     if !active || cg.config_dir.trim().is_empty() {
         return GlobalContextAudit {
-            gemini_md_bytes: 0,
-            gemini_md_kb: 0.0,
+            global_rules_bytes: 0,
+            global_rules_kb: 0.0,
             plugin_rules: Vec::new(),
             total_global_rule_bytes: 0,
             total_global_rule_kb: 0.0,
             disabled_plugins: Vec::new(),
-            superpowers_enabled: false,
-            agy_fast_drift: check_monitored_plugins_drift(home, cg),
+            forbidden_plugins_enabled: Vec::new(),
+            plugin_drift: check_monitored_plugins_drift(home, cg),
         };
     }
     let cfg_dir = expand_home_path(cg.config_dir.trim(), home);
-    let gemini_bytes = std::fs::metadata(cfg_dir.join("GEMINI.md"))
-        .map(|m| m.len())
-        .unwrap_or(0);
-    let scan = scan_global_plugin_catalog(&cfg_dir);
-    let total_bytes = gemini_bytes + scan.plugin_rules.iter().map(|r| r.bytes).sum::<u64>();
+    let glob_rule_bytes = measure_global_rule_files(&cfg_dir, cg);
+    let scan = scan_global_plugin_catalog(&cfg_dir, cg);
+    let total_bytes = glob_rule_bytes + scan.plugin_rules.iter().map(|r| r.bytes).sum::<u64>();
 
     GlobalContextAudit {
-        gemini_md_bytes: gemini_bytes,
-        gemini_md_kb: round_n(gemini_bytes as f64 / 1024.0, 2),
+        global_rules_bytes: glob_rule_bytes,
+        global_rules_kb: round_n(glob_rule_bytes as f64 / 1024.0, 2),
         plugin_rules: scan.plugin_rules,
         total_global_rule_bytes: total_bytes,
         total_global_rule_kb: round_n(total_bytes as f64 / 1024.0, 2),
         disabled_plugins: scan.disabled_plugins.into_iter().collect(),
-        superpowers_enabled: scan.superpowers_enabled,
-        agy_fast_drift: check_monitored_plugins_drift(home, cg),
+        forbidden_plugins_enabled: scan.forbidden_plugins_enabled,
+        plugin_drift: check_monitored_plugins_drift(home, cg),
     }
 }
 
@@ -590,6 +617,16 @@ pub fn audit_magpie_and_mcp_with_cfg(
     cg: &ContextGovCfg,
     adapters: &[AgentAdapterSpec],
 ) -> MagpieMcpAudit {
+    audit_magpie_and_mcp_for_main_dir(home, None, cg, adapters)
+}
+
+#[must_use]
+pub fn audit_magpie_and_mcp_for_main_dir(
+    home: &Path,
+    main_dir: Option<&Path>,
+    cg: &ContextGovCfg,
+    adapters: &[AgentAdapterSpec],
+) -> MagpieMcpAudit {
     let active_cfg = cg
         .enabled
         .unwrap_or(!cg.config_dir.trim().is_empty() || !cg.expected_mcp_servers.is_empty());
@@ -597,10 +634,11 @@ pub fn audit_magpie_and_mcp_with_cfg(
         (!cg.config_dir.trim().is_empty()).then(|| expand_home_path(cg.config_dir.trim(), home));
     let scan = cfg_dir
         .as_deref()
-        .map(scan_global_plugin_catalog)
+        .map(|cd| scan_global_plugin_catalog(cd, cg))
         .unwrap_or_default();
     audit_magpie_and_mcp_with_scan(
         home,
+        main_dir,
         cg,
         adapters,
         active_cfg,
@@ -611,24 +649,37 @@ pub fn audit_magpie_and_mcp_with_cfg(
 
 fn audit_magpie_and_mcp_with_scan(
     home: &Path,
+    main_dir: Option<&Path>,
     cg: &ContextGovCfg,
     adapters: &[AgentAdapterSpec],
     active_cfg: bool,
     cfg_dir: Option<&Path>,
     plugin_mcp_servers: &[String],
 ) -> MagpieMcpAudit {
+    let catalog = main_dir
+        .and_then(|md| maint_core::cached_agent_catalog(md).ok())
+        .map(|arc| (*arc).clone())
+        .unwrap_or_else(|| maint_core::config::default_agent_catalog_doc().clone());
     let mut bili_saved = BiliSavedStats::default();
     if !cg.mcp_registry_dir.trim().is_empty() {
-        let bili_p = expand_home_path(cg.mcp_registry_dir.trim(), home).join("bili-saved.json");
-        if let Ok(b) = maint_core::sync::read_json_no_bom::<Value>(&bili_p) {
-            let gross = val_i64(&b, "gross").unwrap_or(0);
-            let net = val_i64(&b, "net").unwrap_or(0);
-            bili_saved = BiliSavedStats {
-                folds: Some(val_i64(&b, "folds").unwrap_or(0)),
-                requests: Some(val_i64(&b, "requests").unwrap_or(0)),
-                saved_chars: Some((gross - net).max(0)),
-                usd: Some(val_f64(&b, "usd").unwrap_or(0.0)),
-            };
+        let reg_dir = expand_home_path(cg.mcp_registry_dir.trim(), home);
+        for gw in &catalog.gateways {
+            let stats_rel = gw.bili_stats_rel.trim();
+            if stats_rel.is_empty() {
+                continue;
+            }
+            let bili_p = reg_dir.join(stats_rel);
+            if let Ok(b) = maint_core::sync::read_json_no_bom::<Value>(&bili_p) {
+                let gross = val_i64(&b, "gross").unwrap_or(0);
+                let net = val_i64(&b, "net").unwrap_or(0);
+                bili_saved = BiliSavedStats {
+                    folds: Some(val_i64(&b, "folds").unwrap_or(0)),
+                    requests: Some(val_i64(&b, "requests").unwrap_or(0)),
+                    saved_chars: Some((gross - net).max(0)),
+                    usd: Some(val_f64(&b, "usd").unwrap_or(0.0)),
+                };
+                break;
+            }
         }
     }
 
@@ -656,7 +707,14 @@ fn audit_magpie_and_mcp_with_scan(
             }
         }
     }
-    for gw in &maint_core::config::default_agent_catalog_doc().gateways {
+    for gw in &catalog.gateways {
+        if active_mcp.contains(&gw.id) {
+            for bundled in &gw.bundled_mcp_servers {
+                active_mcp.insert(bundled.clone());
+            }
+        }
+    }
+    for gw in &catalog.gateways {
         if active_mcp.contains(&gw.id) {
             for bundled in &gw.bundled_mcp_servers {
                 active_mcp.insert(bundled.clone());
@@ -674,8 +732,13 @@ fn audit_magpie_and_mcp_with_scan(
         if !ad.enabled || !ad.kind.eq_ignore_ascii_case("antigravity") {
             continue;
         }
+        let schema_sub = if ad.mcp_schema_subdir.trim().is_empty() {
+            "mcp"
+        } else {
+            ad.mcp_schema_subdir.trim()
+        };
         for raw_sp in &ad.store_paths {
-            let mcp_dir = expand_home_path(raw_sp.trim(), home).join("mcp");
+            let mcp_dir = expand_home_path(raw_sp.trim(), home).join(schema_sub);
             if let Ok(rd) = std::fs::read_dir(&mcp_dir) {
                 let mut dirs: Vec<PathBuf> = rd
                     .flatten()
@@ -968,21 +1031,29 @@ mod mcp_audit_tests {
     use super::*;
 
     #[test]
-    fn audit_magpie_and_mcp_allows_bundled_namespaces_and_flags_stale_dirs() {
+    fn audit_gateway_and_mcp_allows_bundled_namespaces_and_flags_stale_dirs() {
         let Ok(td) = tempfile::tempdir() else { return };
         let home = td.path();
+        let main_dir = home.join("maint-home");
+        let cfg_sub = main_dir.join("config");
+        assert!(std::fs::create_dir_all(&cfg_sub).is_ok());
+        assert!(std::fs::write(
+            cfg_sub.join("catalog-overrides.local.json"),
+            r#"{"agentCatalog":{"gateways":[{"id":"gateway","executable":"gateway-bin","bundled_mcp_servers":["gateway-artifacts","gateway-memory","fetch","time"]}]}}"#,
+        )
+        .is_ok());
         let mcp_root = home.join(".my-agy").join("mcp");
         let cfg_dir = home.join(".my-cfg");
         assert!(std::fs::create_dir_all(cfg_dir.join("plugins")).is_ok());
         assert!(std::fs::write(
             cfg_dir.join("mcp_config.json"),
-            r#"{"mcpServers":{"magpie":{}}}"#,
+            r#"{"mcpServers":{"gateway":{}}}"#,
         )
         .is_ok());
         for d in [
-            "magpie",
-            "magpie-artifacts",
-            "magpie-memory",
+            "gateway",
+            "gateway-artifacts",
+            "gateway-memory",
             "fetch",
             "time",
             "reverse-kit_rev",
@@ -992,7 +1063,7 @@ mod mcp_audit_tests {
         let cg = ContextGovCfg {
             enabled: Some(true),
             config_dir: cfg_dir.display().to_string(),
-            expected_mcp_servers: vec!["magpie".to_owned()],
+            expected_mcp_servers: vec!["gateway".to_owned()],
             ..Default::default()
         };
         let adapters = vec![AgentAdapterSpec {
@@ -1002,7 +1073,7 @@ mod mcp_audit_tests {
             enabled: true,
             ..Default::default()
         }];
-        let res = audit_magpie_and_mcp_with_cfg(home, &cg, &adapters);
+        let res = audit_magpie_and_mcp_for_main_dir(home, Some(&main_dir), &cg, &adapters);
         assert_eq!(res.mcp_schema_dir_count, 6);
         assert_eq!(res.stale_mcp_dirs, vec!["reverse-kit_rev".to_owned()]);
     }

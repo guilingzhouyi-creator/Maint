@@ -19,6 +19,7 @@ pub(crate) struct DormantToolEntry {
 }
 
 pub(crate) fn scan_dormant_tools(
+    main_dir: &Path,
     home: &Path,
     localapp: &str,
     appdata: &str,
@@ -68,10 +69,7 @@ pub(crate) fn scan_dormant_tools(
     .map(str::to_owned)
     .collect();
     let mut skip_r: FastHashSet<String> = [
-        "code",
         "cargo",
-        "cargo-build",
-        "cargo-build-nightly",
         "rustup",
         "nuget",
         "sccache",
@@ -88,6 +86,17 @@ pub(crate) fn scan_dormant_tools(
     )
     .map(str::to_owned)
     .collect();
+    for cr in &policy.code_roots {
+        if let Some(leaf) = std::path::Path::new(cr.trim())
+            .file_name()
+            .and_then(|s| s.to_str())
+        {
+            let low = leaf.trim().to_ascii_lowercase();
+            if !low.is_empty() {
+                skip_r.insert(low);
+            }
+        }
+    }
     let cargo_env = std::env::var_os("CARGO_HOME").map(PathBuf::from);
     let rustup_env = std::env::var_os("RUSTUP_HOME").map(PathBuf::from);
     let nuget_env = std::env::var_os("NUGET_PACKAGES").map(PathBuf::from);
@@ -111,7 +120,7 @@ pub(crate) fn scan_dormant_tools(
         }
     }
     if let Some(leaf) = maint_core::global_config_plane_pool()
-        .snapshot_for(&maint_core::resolve_maint_home(None, None).main_dir)
+        .snapshot_for(main_dir)
         .ok()
         .and_then(|s| {
             PathBuf::from(expand_env_vars(&s.network.profile.proxy_root))
@@ -225,7 +234,12 @@ pub(crate) fn scan_dormant_tools(
                         low.as_str(),
                         "microsoft" | "google" | "adobe" | "jetbrains" | "tencent"
                     ))
-                    || (scope == "DevDrive" && matches!(low.as_str(), "devtools" | "tools"));
+                    || (scope == "DevDrive"
+                        && policy
+                            .autogc
+                            .blindspot_container_dirs
+                            .iter()
+                            .any(|d| d.trim().eq_ignore_ascii_case(low.as_str())));
                 if is_container {
                     for sub in list_top_level_entries_win32(&p) {
                         if !sub.is_dir {

@@ -17,7 +17,6 @@ use backfill::{build_session_rollup_inputs, probe_wof_and_sync_catalog};
 use quarantine::quarantine_safe_reclaim_candidates;
 use report::{build_unified_reports_and_summary, ReportBuildInput};
 
-use maint_core::config::catalog::EXE_MAGPIE;
 use maint_core::config::{AgentStorageGovCfg, OutPaths, Policy};
 use maint_core::error::Result;
 use maint_core::FastHashMap;
@@ -223,17 +222,19 @@ pub(crate) fn run_unified_pipeline_with_backfill(
     } else if !opts.skip_magpie && has_magpie_adapter {
         let gw_exe = active_gw
             .map(|g| g.executable.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(EXE_MAGPIE);
-        let gw_args: &[String] = active_gw.map_or(&[], |g| g.usage_csv_args.as_slice());
-        let (ct, w) = maint_sessions::usage_ledger::ingest::pull_magpie_usage_incremental_with_args(
-            &ledger_con,
-            gw_exe,
-            gw_args,
-            opts.full_ledger_sync,
-        );
-        csv_text = ct;
-        sync_win = w;
+            .filter(|s| !s.trim().is_empty());
+        if let Some(gw_exe) = gw_exe {
+            let gw_args: &[String] = active_gw.map_or(&[], |g| g.usage_csv_args.as_slice());
+            let (ct, w) =
+                maint_sessions::usage_ledger::ingest::pull_magpie_usage_incremental_with_args(
+                    &ledger_con,
+                    gw_exe,
+                    gw_args,
+                    opts.full_ledger_sync,
+                );
+            csv_text = ct;
+            sync_win = w;
+        }
     }
     if !csv_text.is_empty() {
         ingest_stats = ingest_magpie_csv(&ledger_con, &csv_text)?;

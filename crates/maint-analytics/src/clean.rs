@@ -1030,10 +1030,12 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if matches!(
-                    nm_low.as_str(),
-                    "temp" | "packages" | "winget" | "maint" | ".minecraft" | "saved games"
-                ) || nm_low.contains("terraria")
+                let cfg_skip = ctx.policy.clean_behavior.skip_dirs.iter().any(|d| {
+                    let dl = d.trim().to_ascii_lowercase();
+                    !dl.is_empty() && nm_low == dl
+                });
+                if matches!(nm_low.as_str(), "temp" | "packages" | "winget" | "maint")
+                    || cfg_skip
                     || ctx.policy.is_protected_path(&vp)
                 {
                     continue;
@@ -1074,13 +1076,21 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
         if !ad.enabled {
             continue;
         }
+        if ad.temp_prefixes.is_empty() {
+            continue;
+        }
         for raw_bin in &ad.bin_paths {
             let bin_dir = expand_clean_adapter_path(raw_bin, ctx.home);
             if let Ok(entries) = fs::read_dir(&bin_dir) {
                 for ent in entries.flatten() {
                     let p = ent.path();
                     let nm = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    if nm.starts_with("agy.tmp.") && p.is_file() {
+                    if p.is_file()
+                        && ad
+                            .temp_prefixes
+                            .iter()
+                            .any(|pfx| !pfx.is_empty() && nm.starts_with(pfx.as_str()))
+                    {
                         let mt = ent
                             .metadata()
                             .ok()

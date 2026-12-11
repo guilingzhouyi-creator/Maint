@@ -40,6 +40,10 @@ fn contains_dev_leak(raw: &str) -> bool {
         || low.contains(r"c:\code")
         || low.contains("c:/code")
         || low.contains("dev-memory")
+        || low.contains("agy-fast")
+        || low.contains("magpie.com")
+        || low.contains("/root/wsl-relay.mjs")
+        || low.contains("/root/docker-shim.mjs")
 }
 
 fn collect_ps1_files_recursive(dir: &Path, hits: &mut Vec<String>) {
@@ -319,7 +323,9 @@ pub fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyProdReport
         let raw = fs::read_to_string(home.join(core_rel)).unwrap_or_default();
         check(
             !contains_dev_leak(&raw),
-            format!("{core_rel} must stay machine-agnostic (no R:\\, C:\\CODE, or dev-memory)"),
+            format!(
+                "{core_rel} must stay machine-agnostic (no host paths or personal/vendor literals)"
+            ),
         );
     }
     let mut manifest_version: Option<maint_core::SemVer3> = None;

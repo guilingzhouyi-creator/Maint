@@ -247,7 +247,7 @@ pub fn apply_proxy_hardening_with(net_cfg: &NetworkProfileCfg) -> Result<Vec<Str
     notes.push(format!("Browser policies updated: {n_pol}"));
 
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    if !net_cfg.doh_policy.browser_registry_keys.is_empty() {
+    if net_cfg.enable_location_service_for_tz {
         if let Ok(cap) = hklm.open_subkey_with_flags(REG_LOCATION_CONSENT_SUBKEY, KEY_WRITE) {
             let _ = cap.set_value("Value", &"Allow");
             notes.push("Location Consent set to Allow".to_owned());

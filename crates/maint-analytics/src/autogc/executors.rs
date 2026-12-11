@@ -93,13 +93,14 @@ fn collect_blocked_toolchain_prefixes_with_env(
 }
 
 impl<'a> LzxPolicyMatcher<'a> {
-    fn new(policy: &'a Policy, home: &Path) -> Self {
+    fn new(policy: &'a Policy, main_dir: &Path, home: &Path) -> Self {
         let dev_root = policy.resolved_dev_drive();
         let cargo_env = std::env::var_os("CARGO_HOME").map(std::path::PathBuf::from);
         let rustup_env = std::env::var_os("RUSTUP_HOME").map(std::path::PathBuf::from);
         let nuget_env = std::env::var_os("NUGET_PACKAGES").map(std::path::PathBuf::from);
         Self::new_with_env(
             policy,
+            main_dir,
             home,
             dev_root.as_deref(),
             cargo_env.as_deref(),
@@ -110,6 +111,7 @@ impl<'a> LzxPolicyMatcher<'a> {
 
     pub(crate) fn new_with_env(
         policy: &'a Policy,
+        main_dir: &Path,
         home: &Path,
         dev_root: Option<&Path>,
         cargo_home: Option<&Path>,
@@ -124,7 +126,7 @@ impl<'a> LzxPolicyMatcher<'a> {
             rustup_home,
             nuget_packages,
         );
-        if let Ok(plane) = maint_core::global_config_plane_pool().snapshot_for(home) {
+        if let Ok(plane) = maint_core::global_config_plane_pool().snapshot_for(main_dir) {
             if plane.network.profile.enabled {
                 let ps = maint_core::config::normalize_win_path(
                     &plane.network.resolved_proxy_setup_dir(),
@@ -162,7 +164,9 @@ impl<'a> LzxPolicyMatcher<'a> {
                 .filter(|s| !s.is_empty())
                 .map(|s| (s, ())),
         );
-        let agent_dot_dirs = maint_core::config::catalog::default_agent_dot_dirs();
+        let agent_dot_dirs = maint_core::config::catalog::collect_agent_dot_dirs(
+            maint_core::config::session_cfg::default_agent_catalog_doc(),
+        );
         let agent_sub_ac = maint_core::AcPatternMatcher::build_ascii_ci(
             agent_dot_dirs.iter().map(|s| (s.as_str(), ())),
         );
@@ -265,7 +269,7 @@ impl<'a> LzxPolicyMatcher<'a> {
 
 #[cfg(test)]
 pub(super) fn is_system_blocked_for_lzx(policy: &Policy, home: &Path, path: &Path) -> bool {
-    LzxPolicyMatcher::new(policy, home).is_blocked(path)
+    LzxPolicyMatcher::new(policy, home, home).is_blocked(path)
 }
 
 #[derive(Debug, Default)]
@@ -292,11 +296,12 @@ pub(super) fn classify_lzx_source(raw: &str) -> &'static str {
 
 #[cfg(test)]
 pub(super) fn classify_lzx_source_with_policy(policy: &Policy, home: &Path, raw: &str) -> String {
-    LzxPolicyMatcher::new(policy, home).classify_source(raw)
+    LzxPolicyMatcher::new(policy, home, home).classify_source(raw)
 }
 
 pub(crate) fn compact_paths_lzx_detailed(
     policy: &Policy,
+    main_dir: &Path,
     home: &Path,
     out_dir: Option<&Path>,
     paths: &[String],
@@ -306,7 +311,7 @@ pub(crate) fn compact_paths_lzx_detailed(
     if paths.is_empty() {
         return stats;
     }
-    let matcher = LzxPolicyMatcher::new(policy, home);
+    let matcher = LzxPolicyMatcher::new(policy, main_dir, home);
     let sources: Vec<String> = paths
         .iter()
         .map(|raw| matcher.classify_source(raw))
@@ -737,8 +742,14 @@ pub(super) fn execute_candidates_and_lzx(
                     .cloned()
                     .filter(|v| !v.is_empty())
                     .unwrap_or_else(|| vec![cand.path.clone()]);
-                let stats =
-                    compact_paths_lzx_detailed(policy, home, Some(out_dir), &target_list, log_file);
+                let stats = compact_paths_lzx_detailed(
+                    policy,
+                    opts.main_dir,
+                    home,
+                    Some(out_dir),
+                    &target_list,
+                    log_file,
+                );
                 bytes_to_mb(stats.bytes_before.saturating_sub(stats.bytes_after), 1)
             }
             AutoGcAction::RefsBlockClone => {
@@ -1156,8 +1167,14 @@ pub(super) fn execute_candidates_and_lzx(
                 let mut lzx_stats = LzxCompactStats::default();
                 if allow_l1_exec {
                     let lzx_sw = std::time::Instant::now();
-                    lzx_stats =
-                        compact_paths_lzx_detailed(policy, home, Some(out_dir), &paths, log_file);
+                    lzx_stats = compact_paths_lzx_detailed(
+                        policy,
+                        opts.main_dir,
+                        home,
+                        Some(out_dir),
+                        &paths,
+                        log_file,
+                    );
                     lzx_exec_ms = lzx_sw.elapsed().as_millis() as u64;
                     saved_mb = round_n(lzx_stats.saved_bytes as f64 / BYTES_PER_MIB, 1);
                     ex = true;
@@ -1191,7 +1208,7 @@ pub(super) fn execute_candidates_and_lzx(
                         });
                     }
                 } else {
-                    let matcher = LzxPolicyMatcher::new(policy, home);
+                    let matcher = LzxPolicyMatcher::new(policy, opts.main_dir, home);
                     for p_raw in &paths {
                         *lzx_stats
                             .by_source

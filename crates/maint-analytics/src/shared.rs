@@ -118,6 +118,9 @@ pub(crate) fn discover_host_vhdx_and_largest_wsl(
     ] {
         inspect_file(kind, base.join(rel), false);
     }
+    for vhdx in maint_win32::list_wsl_distro_vhdx_paths() {
+        inspect_file("wsl_lxss", vhdx, true);
+    }
     for (kind, sub, depth, track_best) in [
         ("wsl2", "wsl", 3usize, true),
         ("wsl_store_pkg", "Packages", 3usize, true),

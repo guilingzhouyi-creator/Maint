@@ -468,14 +468,18 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             max_temp_days,
             wsl,
         } => {
+            let resolved_cats = if categories.is_empty() && paths.is_empty() {
+                let pol_cur = maint_core::config_plane::global_config_plane_pool()
+                    .snapshot_for(main_dir)?
+                    .policy;
+                maint_analytics::clean_catalog::default_safe_clean_categories(&pol_cur)
+            } else {
+                categories
+            };
             let rep = run_clean(CleanOpts {
                 main_dir,
                 out_dir_override: cli.out_dir.as_deref(),
-                categories: if categories.is_empty() && paths.is_empty() {
-                    vec!["A1".to_owned(), "A3".to_owned()]
-                } else {
-                    categories
-                },
+                categories: resolved_cats,
                 paths,
                 approve: g_approve,
                 max_temp_days,
@@ -693,7 +697,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             subagent_gc_mode,
             subagent_min_age_days,
             backfill_fts_limit,
-            skip_magpie,
+            skip_gateway,
             full_ledger_sync,
             agent,
             search,
@@ -756,7 +760,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                     approve: g_approve,
                     lifecycle_auto,
                     force_interval,
-                    skip_magpie,
+                    skip_magpie: skip_gateway,
                     full_ledger_sync,
                     skip_ledger_write: false,
                     mode_override: (!lifecycle_auto).then_some(eff_mode),
@@ -785,7 +789,7 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                     policy_cfg: &policy.agent_storage_governance,
                     main_dir: Some(main_dir),
                     policy: Some(&policy),
-                    skip_magpie,
+                    skip_magpie: skip_gateway,
                     magpie_csv_file: None,
                     full_ledger_sync,
                 })

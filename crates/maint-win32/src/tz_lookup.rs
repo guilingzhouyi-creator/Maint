@@ -397,10 +397,10 @@ fn icu_windows_tz_to_iana(win_tz: &str) -> Option<String> {
 /// against the local machine's dynamic registry table, falling back cleanly to the static CLDR list.
 #[must_use]
 pub fn resolve_iana_to_windows_tz(iana: &str) -> Option<String> {
-    if let Some(static_hit) = iana_to_windows_tz(iana) {
-        return Some(static_hit.to_owned());
+    if let Some(icu_hit) = icu_iana_to_windows_tz(iana) {
+        return Some(icu_hit);
     }
-    icu_iana_to_windows_tz(iana)
+    iana_to_windows_tz(iana).map(str::to_owned)
 }
 
 /// Reverse-map a Windows TimeZone ID (e.g. `"China Standard Time"`) back to its canonical IANA ID.
@@ -571,6 +571,128 @@ const KNOWN_COUNTRY_REGIONS: &[CountryRegionSpec] = &[
         locale_hex: "00000416",
     },
 ];
+
+/// Owned country/region metadata resolved from Win32 Globalization (`EnumSystemGeoID` + `GetGeoInfoW`)
+/// and supplemented by built-in `KNOWN_COUNTRY_REGIONS` locale triplets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountryRegionInfo {
+    pub country_code: String,
+    pub geo_nation_id: u32,
+    pub country_name: String,
+    pub locale_name: String,
+    pub s_language: String,
+    pub locale_hex: String,
+}
+
+fn query_geo_str(geoid: i32, geo_type: i32) -> Option<String> {
+    use windows_sys::Win32::Globalization::GetGeoInfoW;
+    let mut buf = [0u16; 128];
+    // SAFETY: valid writable UTF-16 buffer for Win32 `GetGeoInfoW`.
+    let n = unsafe { GetGeoInfoW(geoid, geo_type, buf.as_mut_ptr(), buf.len() as i32, 0) };
+    if n <= 0 {
+        return None;
+    }
+    let len = (n as usize).min(buf.len());
+    let s = String::from_utf16_lossy(&buf[..len])
+        .trim_end_matches('\0')
+        .trim()
+        .to_owned();
+    (!s.is_empty()).then_some(s)
+}
+
+fn cached_win32_geo_table() -> &'static Vec<(String, u32, String)> {
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::Globalization::{
+        EnumSystemGeoID, GEOCLASS_NATION, GEO_FRIENDLYNAME, GEO_ISO2,
+    };
+
+    static COLLECTOR: Mutex<Vec<(String, u32, String)>> = Mutex::new(Vec::new());
+    static TABLE: OnceLock<Vec<(String, u32, String)>> = OnceLock::new();
+
+    unsafe extern "system" fn geo_enum_cb(geoid: i32) -> i32 {
+        if geoid > 0 {
+            if let Some(iso2) = query_geo_str(geoid, GEO_ISO2) {
+                let name = query_geo_str(geoid, GEO_FRIENDLYNAME).unwrap_or_else(|| iso2.clone());
+                if let Ok(mut guard) = COLLECTOR.lock() {
+                    guard.push((iso2.to_ascii_uppercase(), geoid as u32, name));
+                }
+            }
+        }
+        1
+    }
+
+    TABLE.get_or_init(|| {
+        if let Ok(mut guard) = COLLECTOR.lock() {
+            guard.clear();
+        }
+        // SAFETY: enumerates national GeoIDs via synchronous callback on current thread.
+        unsafe {
+            let _ = EnumSystemGeoID(GEOCLASS_NATION as u32, 0, Some(geo_enum_cb));
+        }
+        COLLECTOR
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    })
+}
+
+/// Resolve any ISO-3166 alpha-2 country code (`US`, `JP`, `SG`, ...) to its Windows `GeoID` via Win32 Globalization APIs.
+#[must_use]
+pub fn resolve_country_geo_id_win32(cc: &str) -> Option<u32> {
+    let clean = cc.trim().to_ascii_uppercase();
+    if clean.is_empty() {
+        return None;
+    }
+    cached_win32_geo_table()
+        .iter()
+        .find(|(code, _, _)| code == &clean)
+        .map(|(_, id, _)| *id)
+        .or_else(|| country_code_to_region_info(&clean).map(|r| r.geo_nation_id))
+}
+
+/// Resolve region metadata dynamically across all ISO-3166 countries using Win32 `EnumSystemGeoID` + locale fallback.
+#[must_use]
+pub fn resolve_country_region_info(cc: &str) -> Option<CountryRegionInfo> {
+    let clean = cc.trim().to_ascii_uppercase();
+    if clean.is_empty() {
+        return None;
+    }
+    let static_hit = country_code_to_region_info(&clean);
+    let win32_hit = cached_win32_geo_table()
+        .iter()
+        .find(|(code, _, _)| code == &clean);
+    match (win32_hit, static_hit) {
+        (Some((_, gid, cname)), Some(st)) => Some(CountryRegionInfo {
+            country_code: clean,
+            geo_nation_id: *gid,
+            country_name: if cname.is_empty() {
+                st.country_name.to_owned()
+            } else {
+                cname.clone()
+            },
+            locale_name: st.locale_name.to_owned(),
+            s_language: st.s_language.to_owned(),
+            locale_hex: st.locale_hex.to_owned(),
+        }),
+        (Some((_, gid, cname)), None) => Some(CountryRegionInfo {
+            country_code: clean,
+            geo_nation_id: *gid,
+            country_name: cname.clone(),
+            locale_name: "en-US".to_owned(),
+            s_language: "ENU".to_owned(),
+            locale_hex: "00000409".to_owned(),
+        }),
+        (None, Some(st)) => Some(CountryRegionInfo {
+            country_code: st.country_code.to_owned(),
+            geo_nation_id: st.geo_nation_id,
+            country_name: st.country_name.to_owned(),
+            locale_name: st.locale_name.to_owned(),
+            s_language: st.s_language.to_owned(),
+            locale_hex: st.locale_hex.to_owned(),
+        }),
+        (None, None) => None,
+    }
+}
 
 /// Map an ISO-3166 alpha-2 country code (`US`, `JP`, `GB`, ...) to Windows GeoID & Locale metadata.
 #[must_use]
@@ -1053,13 +1175,31 @@ pub fn probe_toolchain_timezone(
     }
 }
 
-/// Tier-2 deep probe (used on explicit `maint tz-probe --deep`): additionally inspects external CLI runtimes (`node` / `python` / `powershell`).
+/// Tier-2 deep probe (used on explicit `maint tz-probe --deep`): additionally inspects external CLI runtimes (`node` / `python` / configured probes).
 #[must_use]
 pub fn probe_toolchain_timezone_with_runtimes(
     expected_exit_iana: Option<&str>,
     baseline_path: Option<&std::path::Path>,
     wsl_tz_file_path: Option<&std::path::Path>,
     deep: bool,
+) -> ToolchainTzProbeReport {
+    probe_toolchain_timezone_with_specs(
+        expected_exit_iana,
+        baseline_path,
+        wsl_tz_file_path,
+        deep,
+        &[],
+    )
+}
+
+/// Tier-2 deep probe accepting custom [`maint_core::config::ToolchainProbeSpec`] commands alongside built-in runtimes.
+#[must_use]
+pub fn probe_toolchain_timezone_with_specs(
+    expected_exit_iana: Option<&str>,
+    baseline_path: Option<&std::path::Path>,
+    wsl_tz_file_path: Option<&std::path::Path>,
+    deep: bool,
+    custom_probes: &[maint_core::config::ToolchainProbeSpec],
 ) -> ToolchainTzProbeReport {
     let mut rep = probe_toolchain_timezone(expected_exit_iana, baseline_path, wsl_tz_file_path);
     if !deep {
@@ -1134,6 +1274,32 @@ pub fn probe_toolchain_timezone_with_runtimes(
             ok,
             observed: py_tz,
         });
+    }
+    for spec in custom_probes {
+        let exe = spec.executable.trim();
+        let id = spec.id.trim();
+        if exe.is_empty() || id.is_empty() {
+            continue;
+        }
+        let arg_refs: Vec<&str> = spec.tz_args.iter().map(String::as_str).collect();
+        if let Some(obs) = run_probe(exe, &arg_refs) {
+            let ok = rep
+                .expected_exit_iana
+                .as_deref()
+                .or(rep.os_inferred_iana.as_deref())
+                .is_none_or(|exp| obs.eq_ignore_ascii_case(exp));
+            if !ok {
+                rep.conflict_detected = true;
+                rep.ok = false;
+                rep.conflict_reasons
+                    .push(format!("{id}_tz_conflict({obs})"));
+            }
+            rep.runtime_checks.push(RuntimeTzCheckItem {
+                runtime: id.to_owned(),
+                ok,
+                observed: obs,
+            });
+        }
     }
     rep
 }

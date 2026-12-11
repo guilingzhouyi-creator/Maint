@@ -423,7 +423,6 @@ const USN_DIRTY_NEEDLE_RULES: &[(&str, u32)] = &[
     (r"\.cargo", ZONE_BIT_DEV_DRIVE),
     (r"\sccache", ZONE_BIT_DEV_DRIVE),
     (r"\cargo_target", ZONE_BIT_DEV_DRIVE),
-    (r"\cargo-build", ZONE_BIT_DEV_DRIVE),
     (r"\target", ZONE_BIT_DEV_DRIVE),
     (r"\node_modules", ZONE_BIT_DEV_DRIVE),
     (r"\.turbo", ZONE_BIT_DEV_DRIVE),
@@ -518,6 +517,29 @@ pub fn build_usn_dirty_zone_mask(
         }
         if let Some(ac) = matcher {
             mask = ac.fold_overlapping(p_norm.as_bytes(), mask, |acc, bit| acc | bit);
+        }
+        for env_key in [
+            "CARGO_TARGET_DIR",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "SCCACHE_DIR",
+            "NUGET_PACKAGES",
+            "GRADLE_USER_HOME",
+            "UV_CACHE_DIR",
+            "NPM_CONFIG_CACHE",
+            "PIP_CACHE_DIR",
+        ] {
+            if let Ok(val) = std::env::var(env_key) {
+                let norm_env = val.trim().replace('/', "\\");
+                if !norm_env.is_empty()
+                    && p_norm.len() >= norm_env.len()
+                    && p_norm
+                        .get(..norm_env.len())
+                        .is_some_and(|h| h.eq_ignore_ascii_case(&norm_env))
+                {
+                    mask |= ZONE_BIT_DEV_DRIVE;
+                }
+            }
         }
     }
     mask

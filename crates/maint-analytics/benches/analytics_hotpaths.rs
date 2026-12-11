@@ -70,6 +70,7 @@ fn main() {
         }],
         code_roots: vec![r"R:\CODE".to_owned()],
         extra_roots: Vec::new(),
+        ..Default::default()
     };
     runner.run_batched("sessions_extract_artifacts", 5, 30, 10, || {
         let cleaned = strip_boilerplate(dirty_msg);

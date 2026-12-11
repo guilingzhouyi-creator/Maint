@@ -12,6 +12,25 @@ const ALLOWED_PROXYPAIR_PRESET_FILES: &[&str] = &[
     "crates/maint-core/src/config/policy/network_profile_cfg.rs",
 ];
 
+const HOST_PERSONAL_LEAK_NEEDLES: &[&str] = &[
+    "guiling",
+    "agy-fast",
+    "magpie.com",
+    "pf-serve",
+    "superpowers",
+    "terraria",
+    ".minecraft",
+    "\"cbmc\"",
+    "\"cadical\"",
+    "\"z3\"",
+    "\"kani\"",
+    "hipsmain",
+    "sysdiag",
+    "/root/wsl-relay.mjs",
+    "/root/docker-shim.mjs",
+    "bili-saved.json",
+];
+
 const EXTRA_SCAN_EXTENSIONS: &[&str] = &["rs", "yml", "yaml", "toml", "py", "ps1", "sh"];
 
 const ROOT_CONFIG_FILES: &[&str] = &[
@@ -892,6 +911,43 @@ pub(super) fn scan_file_contents(
                         ),
                         remediation:
                             "Replace with unified `Maint` identifier/path or register a time-boxed migration rule."
+                                .to_owned(),
+                    });
+                    break;
+                }
+            }
+        }
+
+        // T3b: Guard against host-personal, game, solver, or third-party vendor literals in production code/scripts.
+        let is_script_sh_ps1 = rel.ends_with(".sh") || rel.ends_with(".ps1");
+        let is_shell_comment = is_script_sh_ps1 && trimmed.starts_with('#');
+        if !in_test_scope
+            && !is_comment
+            && !is_shell_comment
+            && (is_rs || is_script_sh_ps1)
+            && !rel.starts_with("crates/maint-dev/")
+            && rel != "crates/maint-ops/src/verify.rs"
+        {
+            let target_str = if is_rs {
+                strip_line_comment_outside_strings(trimmed)
+            } else {
+                trimmed
+            };
+            let low = target_str.to_ascii_lowercase();
+            for needle in HOST_PERSONAL_LEAK_NEEDLES {
+                if low.contains(needle) {
+                    acc.metrics.unregistered_brand_refs += 1;
+                    acc.violations.push(CompatViolation {
+                        code: "HOST_PERSONAL_LEAK",
+                        dimension: "HostNeutrality",
+                        file: rel.to_owned(),
+                        line: line_no,
+                        pattern: (*needle).to_owned(),
+                        message: format!(
+                            "Host-specific or vendor literal `{needle}` detected in production source `{rel}`."
+                        ),
+                        remediation:
+                            "Externalize host/tool defaults into `config/*.local.json`, `catalog-overrides.local.json`, or `NetworkPreset`."
                                 .to_owned(),
                     });
                     break;

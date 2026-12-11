@@ -3,6 +3,47 @@ use crate::error::{MaintError, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum ExternalReadOnlySourceSpec {
+    Path(String),
+    Tagged {
+        #[serde(default)]
+        origin: String,
+        path: String,
+    },
+}
+
+impl ExternalReadOnlySourceSpec {
+    #[must_use]
+    pub fn path(&self) -> &str {
+        match self {
+            Self::Path(p) => p.as_str(),
+            Self::Tagged { path, .. } => path.as_str(),
+        }
+    }
+
+    #[must_use]
+    pub fn origin(&self) -> Option<&str> {
+        match self {
+            Self::Path(_) => None,
+            Self::Tagged { origin, .. } => {
+                let t = origin.trim();
+                (!t.is_empty()).then_some(t)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DomainClassifierRuleSpec {
+    pub pattern: String,
+    pub domain: String,
+    /// `"component"` | `"message"` | `"any"`
+    pub scope: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DistillCfg {
@@ -20,7 +61,7 @@ pub struct DistillCfg {
     #[serde(rename = "ignoreLineRegex")]
     pub ignore_line_regex: String,
     #[serde(rename = "externalReadOnlySources")]
-    pub external_read_only_sources: Vec<String>,
+    pub external_read_only_sources: Vec<ExternalReadOnlySourceSpec>,
     #[serde(rename = "maxContextFiles")]
     pub max_context_files: usize,
     #[serde(rename = "contextTailLines")]
@@ -246,6 +287,18 @@ pub struct LoggingPolicy {
     pub daemon_log_rotate_bytes: u64,
     #[serde(rename = "daemonLogKeepFiles")]
     pub daemon_log_keep_files: usize,
+    #[serde(rename = "asyncRingCapacity")]
+    pub async_ring_capacity: usize,
+    #[serde(rename = "asyncBatchLimit")]
+    pub async_batch_limit: usize,
+    #[serde(rename = "asyncLingerMs")]
+    pub async_linger_ms: u64,
+    #[serde(rename = "lockWaitMs")]
+    pub lock_wait_ms: u64,
+    #[serde(rename = "domainClassifierOverrides")]
+    pub domain_classifier_overrides: Vec<DomainClassifierRuleSpec>,
+    #[serde(rename = "customSecretPrefixes")]
+    pub custom_secret_prefixes: Vec<String>,
     #[serde(rename = "trendMaxRows")]
     pub trend_max_rows: usize,
     #[serde(rename = "trendMinIntervalSec")]
@@ -286,6 +339,12 @@ impl Default for LoggingPolicy {
             rollback_backup_keep_days: 30,
             daemon_log_rotate_bytes: 512 * 1024,
             daemon_log_keep_files: 5,
+            async_ring_capacity: 512,
+            async_batch_limit: 64,
+            async_linger_ms: 150,
+            lock_wait_ms: 2_000,
+            domain_classifier_overrides: Vec::new(),
+            custom_secret_prefixes: Vec::new(),
             trend_max_rows: super::policy::DEFAULT_TREND_MAX_ROWS,
             trend_min_interval_sec: super::policy::DEFAULT_TREND_MIN_INTERVAL_SEC,
             app_log_retention: super::policy::AppLogRetentionCfg::default(),
@@ -307,6 +366,26 @@ impl LoggingPolicy {
     #[must_use]
     pub fn resolved_daemon_log_keep_files(&self) -> usize {
         super::or_pos_usize(self.daemon_log_keep_files, 5)
+    }
+
+    #[must_use]
+    pub fn resolved_async_ring_capacity(&self) -> usize {
+        super::or_pos_usize(self.async_ring_capacity, 512)
+    }
+
+    #[must_use]
+    pub fn resolved_async_batch_limit(&self) -> usize {
+        super::or_pos_usize(self.async_batch_limit, 64)
+    }
+
+    #[must_use]
+    pub fn resolved_async_linger_ms(&self) -> u64 {
+        super::or_pos_u64(self.async_linger_ms, 150)
+    }
+
+    #[must_use]
+    pub fn resolved_lock_wait_ms(&self) -> u64 {
+        super::or_pos_u64(self.lock_wait_ms, 2_000)
     }
 
     /// Resolve runtime trend retention row limit (`trendMaxRows`, default `DEFAULT_TREND_MAX_ROWS`).

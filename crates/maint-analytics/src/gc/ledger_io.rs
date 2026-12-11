@@ -95,12 +95,6 @@ pub fn gc_category_from_title_with_rules(
     if title.contains("Gemini 孤儿临时文件") {
         return "GeminiTmpOrphans".to_owned();
     }
-    if title.contains("OpenViking") {
-        return "OpenVikingPending".to_owned();
-    }
-    if title.contains("ZCode") {
-        return "ZCodeCacheAndRollout".to_owned();
-    }
     if (title.contains("sccache") && title.contains("裁枝")) || title.contains("SccacheTrim") {
         return "SccacheTrim".to_owned();
     }
@@ -113,7 +107,7 @@ pub fn gc_category_from_title_with_rules(
     if title.contains("VS Code") {
         return "ToolExt".to_owned();
     }
-    if contains_any(&[".workbuddy", "Antigravity 旧运行日志"]) {
+    if contains_any(&["旧运行日志", "Agent运行日志"]) {
         return "ToolLogs".to_owned();
     }
     if contains_any(&["Temp", "swap残留", "CrashDumps", "空壳"]) {
@@ -143,13 +137,7 @@ pub fn gc_clean_category_name_with_rules(
     if low.contains("proc-macro-srv") {
         return "ProcMacroSrv".to_owned();
     }
-    if low.contains(r"\cargo-build\")
-        || low.ends_with(r"\cargo-build")
-        || low.contains(r"\cargo-build-nightly\")
-        || low.ends_with(r"\cargo-build-nightly")
-        || low.contains(r"\target\")
-        || low.ends_with(r"\target")
-    {
+    if low.contains(r"\target\") || low.ends_with(r"\target") {
         return "CargoBuildTarget".to_owned();
     }
     match cat_code.to_ascii_uppercase().as_str() {

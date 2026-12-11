@@ -211,6 +211,7 @@ pub(super) fn select_bounded_l4_seal_candidates<'a>(
 
 fn compact_idle_maint_analytics_dbs(
     policy: &Policy,
+    main_dir: &Path,
     home: &Path,
     out_dir: &Path,
     log_file: &Path,
@@ -233,7 +234,7 @@ fn compact_idle_maint_analytics_dbs(
         return LzxCompactStats::default();
     }
     // Pass `None` for out_dir so `compact_paths_lzx_detailed` does not hold `sessions-catalog.sqlite` open.
-    compact_paths_lzx_detailed(policy, home, None, &targets, log_file)
+    compact_paths_lzx_detailed(policy, main_dir, home, None, &targets, log_file)
 }
 
 fn execute_l4_seals(
@@ -608,6 +609,7 @@ pub fn run_session_lifecycle_tick(
         let mut l1_stats = if want_l1 && !l1_paths.is_empty() {
             compact_paths_lzx_detailed(
                 opts.policy,
+                opts.main_dir,
                 opts.home,
                 Some(opts.out_dir),
                 &l1_paths,
@@ -652,8 +654,13 @@ pub fn run_session_lifecycle_tick(
 
         let mut db_compact_saved_mb = 0.0_f64;
         if sg.compact_maint_analytics_dbs {
-            let db_stats =
-                compact_idle_maint_analytics_dbs(opts.policy, opts.home, opts.out_dir, &log_file);
+            let db_stats = compact_idle_maint_analytics_dbs(
+                opts.policy,
+                opts.main_dir,
+                opts.home,
+                opts.out_dir,
+                &log_file,
+            );
             db_compact_saved_mb = round_n(db_stats.saved_bytes as f64 / 1_048_576.0, 2);
             l1_stats.compressed_files += db_stats.compressed_files;
         }

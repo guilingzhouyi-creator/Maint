@@ -140,17 +140,15 @@ pub fn invoke_maint_log_distill(
 
         if !skip_external {
             for ext_raw in &cfg.distill.external_read_only_sources {
-                let ep = PathBuf::from(expand_env_vars(ext_raw));
+                let ep = PathBuf::from(expand_env_vars(ext_raw.path()));
                 if ep.is_file() {
-                    let mut orig = ep
-                        .parent()
-                        .and_then(|d| d.file_name())
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("external")
-                        .to_owned();
-                    if orig == "runtime" {
-                        orig = "dev-memory".to_owned();
-                    }
+                    let orig = ext_raw.origin().map(str::to_owned).unwrap_or_else(|| {
+                        ep.parent()
+                            .and_then(|d| d.file_name())
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("external")
+                            .to_owned()
+                    });
                     scan_files.push((ep, orig));
                 }
             }
@@ -329,7 +327,7 @@ pub fn invoke_maint_log_distill(
         }
         if !skip_external {
             for ext_raw in &cfg.distill.external_read_only_sources {
-                let ep = PathBuf::from(expand_env_vars(ext_raw));
+                let ep = PathBuf::from(expand_env_vars(ext_raw.path()));
                 if let Ok(mt) = std::fs::metadata(&ep).and_then(|m| m.modified()) {
                     win_extra_candidates.push((DateTime::<Utc>::from(mt), ep));
                 }

@@ -16,9 +16,46 @@ pub const CATALOG_OVERRIDES_SCHEMA: u32 = 1;
 pub struct AgentCatalogOverrideCfg {
     pub adapters: Vec<AgentAdapterSpec>,
     pub gateways: Vec<GatewayInteropProfileCfg>,
+    pub disable_adapters: Vec<String>,
+    pub disable_gateways: Vec<String>,
     pub default_noise_keywords: Vec<String>,
     pub default_boilerplate_markers: Vec<String>,
     pub default_artifact_prefixes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct ProxyStackOverrideSpec {
+    pub id: String,
+    pub label: String,
+    pub process_names: Vec<String>,
+    pub default_ports: Vec<u16>,
+    pub default_protocol: String,
+    pub is_bridge: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct ProxyStackCatalogOverrideCfg {
+    pub disable_ids: Vec<String>,
+    pub stacks: Vec<ProxyStackOverrideSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct PortAppRuleOverrideSpec {
+    pub process_substr: String,
+    pub category_id: String,
+    pub band_id: String,
+    pub protocol: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct ToolchainProbeSpec {
+    pub id: String,
+    pub executable: String,
+    pub tz_args: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -50,6 +87,20 @@ pub struct CatalogOverridesDoc {
     pub governance_matrix: Option<GovernanceMatrixOverrideCfg>,
     #[serde(rename = "elevationRegistry", skip_serializing_if = "Option::is_none")]
     pub elevation_registry: Option<ElevationRegistryOverrideCfg>,
+    #[serde(rename = "proxyStacks", skip_serializing_if = "Option::is_none")]
+    pub proxy_stacks: Option<ProxyStackCatalogOverrideCfg>,
+    #[serde(
+        rename = "portAppRules",
+        skip_serializing_if = "Vec::is_empty",
+        default
+    )]
+    pub port_app_rules: Vec<PortAppRuleOverrideSpec>,
+    #[serde(
+        rename = "toolchainProbes",
+        skip_serializing_if = "Vec::is_empty",
+        default
+    )]
+    pub toolchain_probes: Vec<ToolchainProbeSpec>,
 }
 
 impl Default for CatalogOverridesDoc {
@@ -60,6 +111,9 @@ impl Default for CatalogOverridesDoc {
             agent_catalog: None,
             governance_matrix: None,
             elevation_registry: None,
+            proxy_stacks: None,
+            port_app_rules: Vec::new(),
+            toolchain_probes: Vec::new(),
         }
     }
 }
@@ -75,12 +129,15 @@ impl CatalogOverridesDoc {
         }
     }
 
-    /// Return `true` when all three override sections are unset/empty.
+    /// Return `true` when all override sections are unset/empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.agent_catalog.is_none()
             && self.governance_matrix.is_none()
             && self.elevation_registry.is_none()
+            && self.proxy_stacks.is_none()
+            && self.port_app_rules.is_empty()
+            && self.toolchain_probes.is_empty()
     }
 
     /// Materialize the effective [`AgentCatalogDoc`] by overlaying sparse host overrides onto the compiled-in catalog.
@@ -88,6 +145,14 @@ impl CatalogOverridesDoc {
     pub fn apply_to_agent_catalog(&self) -> AgentCatalogDoc {
         let mut doc = default_agent_catalog_doc().clone();
         if let Some(ref ov) = self.agent_catalog {
+            for ad_id in &ov.disable_adapters {
+                doc.adapters
+                    .retain(|a| !a.id.eq_ignore_ascii_case(ad_id.trim()));
+            }
+            for gw_id in &ov.disable_gateways {
+                doc.gateways
+                    .retain(|g| !g.id.eq_ignore_ascii_case(gw_id.trim()));
+            }
             for ad in &ov.adapters {
                 if let Some(slot) = doc
                     .adapters

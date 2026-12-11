@@ -188,9 +188,10 @@ fn fake_pal_doubles_simulate_isolated_ci_probes_without_os_side_effects() {
 fn ssot_toolchain_env_keys_agent_specs_and_ac_dirty_matcher_stay_in_sync() {
     use maint_analytics::scan_zones::build_usn_dirty_zone_mask;
     use maint_core::config::catalog::{
-        DEFAULT_PATH_FOCUS_CMDS, KNOWN_AGENT_STORE_SPECS, SYSTEM_VOLUME_RESERVED_DIRS,
-        TOOLCHAIN_CACHE_ENV_KEYS, TOOLCHAIN_PROBES,
+        DEFAULT_PATH_FOCUS_CMDS, SYSTEM_VOLUME_RESERVED_DIRS, TOOLCHAIN_CACHE_ENV_KEYS,
+        TOOLCHAIN_PROBES,
     };
+    use maint_core::config::session_cfg::default_agent_catalog_doc;
     use maint_core::config::Policy;
 
     let mut env_names = BTreeSet::new();
@@ -210,13 +211,13 @@ fn ssot_toolchain_env_keys_agent_specs_and_ac_dirty_matcher_stay_in_sync() {
     assert!(DEFAULT_PATH_FOCUS_CMDS.contains(&"maint"));
 
     let mut agent_ids = BTreeSet::new();
-    for ad in KNOWN_AGENT_STORE_SPECS {
+    for ad in &default_agent_catalog_doc().adapters {
         assert!(!ad.id.is_empty());
         assert!(!ad.store_paths.is_empty());
-        assert!(agent_ids.insert(ad.id));
+        assert!(agent_ids.insert(ad.id.as_str()));
     }
     assert!(agent_ids.contains("antigravity"));
-    assert!(agent_ids.contains("magpie"));
+    assert!(agent_ids.contains("codex"));
 
     assert!(SYSTEM_VOLUME_RESERVED_DIRS.contains(&"$recycle.bin"));
     assert!(SYSTEM_VOLUME_RESERVED_DIRS.contains(&"system volume information"));

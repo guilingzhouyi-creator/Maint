@@ -108,14 +108,14 @@ pub struct TelemetryMetrics {
     pub avg_cache_read_tokens_30d: i64,
     #[serde(rename = "cacheHitRatioPct30d")]
     pub cache_hit_ratio_pct_30d: f64,
-    #[serde(rename = "agyFastCalls30d")]
-    pub agy_fast_calls_30d: usize,
-    #[serde(rename = "agyFastLogicalOps30d")]
-    pub agy_fast_logical_ops_30d: usize,
-    #[serde(rename = "agyFastCliCalls30d")]
-    pub agy_fast_cli_calls_30d: usize,
-    #[serde(rename = "agyFastAvgPack30d")]
-    pub agy_fast_avg_pack_30d: f64,
+    #[serde(rename = "batchToolCalls30d")]
+    pub batch_tool_calls_30d: usize,
+    #[serde(rename = "batchToolLogicalOps30d")]
+    pub batch_tool_logical_ops_30d: usize,
+    #[serde(rename = "batchToolCliCalls30d")]
+    pub batch_tool_cli_calls_30d: usize,
+    #[serde(rename = "batchToolAvgPack30d")]
+    pub batch_tool_avg_pack_30d: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -166,6 +166,16 @@ pub fn build_context_analytics(
     out_dir: &Path,
     policy: &Policy,
 ) -> Result<ContextTelemetryReport> {
+    build_context_analytics_for_main_dir(home, out_dir, None, policy)
+}
+
+/// Generate `analytics\context\context-analytics-latest.json` using explicit `main_dir` for catalog overlays.
+pub fn build_context_analytics_for_main_dir(
+    home: &Path,
+    out_dir: &Path,
+    main_dir: Option<&Path>,
+    policy: &Policy,
+) -> Result<ContextTelemetryReport> {
     let cg = &policy.context_governance;
     let rolling_days = if cg.rolling_days > 0 {
         cg.rolling_days as i64
@@ -208,7 +218,8 @@ pub fn build_context_analytics(
         .unwrap_or_else(|_| home.join("AppData").join("Roaming"));
     let effective_adapters =
         crate::discovery::resolve_effective_adapters_for_home(Some(policy), home, &roam_app, None);
-    let (glob_ctx, magpie_ctx) = audit_global_and_magpie_single_pass(home, cg, &effective_adapters);
+    let (glob_ctx, magpie_ctx) =
+        audit_global_and_magpie_single_pass(home, main_dir, cg, &effective_adapters);
     let ws_ctx = audit_workspace_context(&ws_root);
     let rtk_ctx = audit_rtk_leaks_with_cfg(rolling_days, cg);
     let sys_ctx = audit_system_and_gc_state(out_dir);
@@ -221,6 +232,7 @@ pub fn build_context_analytics(
         &cache_path,
         rolling_days,
         recent_days,
+        &cg.tracked_batch_tools,
     );
 
     let steps30 = agg.steps_30d as i64;
@@ -317,9 +329,9 @@ pub fn build_context_analytics(
     let total_rules_kb = round_n(total_rules_bytes as f64 / 1024.0, 2);
     let dup_count = ws_ctx.duplicate_runtime_plugins.len();
     let rules_healthy = dup_count == 0
-        && glob_ctx.gemini_md_kb <= max_glob_kb
+        && glob_ctx.global_rules_kb <= max_glob_kb
         && total_rules_kb <= max_tot_rules_kb
-        && !glob_ctx.superpowers_enabled;
+        && glob_ctx.forbidden_plugins_enabled.is_empty();
 
     let mut recs = Vec::new();
     if dup_count > 0 {
@@ -327,17 +339,17 @@ pub fn build_context_analytics(
             "Detected {dup_count} workspace runtime plugin(s) duplicating rules/skills; prune runtime bundle."
         ));
     }
-    if glob_ctx.gemini_md_kb > max_glob_kb {
+    if glob_ctx.global_rules_kb > max_glob_kb {
         recs.push(format!(
-            "Global GEMINI.md ({}KB) exceeds {max_glob_kb}KB budget.",
-            glob_ctx.gemini_md_kb
+            "Global context rules ({}KB) exceeds {max_glob_kb}KB budget.",
+            glob_ctx.global_rules_kb
         ));
     }
-    if glob_ctx.superpowers_enabled {
-        recs.push(
-            "superpowers plugin still enabled globally (overlapping skills + SessionStart hook)."
-                .to_owned(),
-        );
+    if !glob_ctx.forbidden_plugins_enabled.is_empty() {
+        recs.push(format!(
+            "Forbidden plugin(s) still enabled globally: {}.",
+            glob_ctx.forbidden_plugins_enabled.join(", ")
+        ));
     }
     if !cold_skills.is_empty() {
         let names: Vec<&str> = cold_skills
@@ -362,9 +374,9 @@ pub fn build_context_analytics(
         let names: Vec<&str> = cold_mcps.iter().map(|s| s.server.as_str()).collect();
         recs.push(format!("Idle workspace MCP servers: {}", names.join(", ")));
     }
-    if glob_ctx.agy_fast_drift.drifted {
+    if glob_ctx.plugin_drift.drifted {
         recs.push(
-            "Plugin baseline drifted (agy-fast or dev-memory eager/rules exceeded target); restore slim profile."
+            "Monitored plugin baseline drifted (eager tools or rule bytes exceeded target); restore slim profile."
                 .to_owned(),
         );
     }
@@ -422,9 +434,9 @@ pub fn build_context_analytics(
         }
     }
 
-    let agy_fast_avg_pack_30d = if agg.agy_fast_calls_30d > 0 {
+    let batch_tool_avg_pack_30d = if agg.batch_tool_calls_30d > 0 {
         round_n(
-            agg.agy_fast_ops_30d as f64 / agg.agy_fast_calls_30d as f64,
+            agg.batch_tool_ops_30d as f64 / agg.batch_tool_calls_30d as f64,
             2,
         )
     } else {
@@ -468,10 +480,10 @@ pub fn build_context_analytics(
             avg_input_tokens_30d: avg_in,
             avg_cache_read_tokens_30d: avg_cache,
             cache_hit_ratio_pct_30d: hit_pct,
-            agy_fast_calls_30d: agg.agy_fast_calls_30d,
-            agy_fast_logical_ops_30d: agg.agy_fast_ops_30d,
-            agy_fast_cli_calls_30d: agg.agy_fast_cli_30d,
-            agy_fast_avg_pack_30d,
+            batch_tool_calls_30d: agg.batch_tool_calls_30d,
+            batch_tool_logical_ops_30d: agg.batch_tool_ops_30d,
+            batch_tool_cli_calls_30d: agg.batch_tool_cli_30d,
+            batch_tool_avg_pack_30d,
         },
         skill_usage,
         subagent_usage: sub_usage,

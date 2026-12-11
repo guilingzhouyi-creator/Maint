@@ -8,12 +8,11 @@ pub mod prefix_trie;
 pub mod session_cfg;
 pub mod telemetry_cfg;
 
-pub use catalog::{
-    HomePaths, OutPaths, ProxySetupPaths, RepoPaths, DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
-};
+pub use catalog::{HomePaths, OutPaths, ProxySetupPaths, RepoPaths, DEFAULT_OUT_DIR};
 pub use catalog_overrides::{
     AgentCatalogOverrideCfg, CatalogOverridesDoc, ElevationRegistryOverrideCfg,
-    GovernanceMatrixOverrideCfg, CATALOG_OVERRIDES_SCHEMA,
+    GovernanceMatrixOverrideCfg, PortAppRuleOverrideSpec, ProxyStackCatalogOverrideCfg,
+    ProxyStackOverrideSpec, ToolchainProbeSpec, CATALOG_OVERRIDES_SCHEMA,
 };
 
 use crate::error::Result;
@@ -25,8 +24,8 @@ pub use governance_cfg::{
     GovernanceConstraintSpec, GovernanceMatrix,
 };
 pub use logging_cfg::{
-    ComponentRotationCfg, DistillCfg, LifecycleCfg, LoggingPolicy, ObservabilityConfig,
-    ThirdPartyLogCfg, WinEventLogCfg,
+    ComponentRotationCfg, DistillCfg, DomainClassifierRuleSpec, ExternalReadOnlySourceSpec,
+    LifecycleCfg, LoggingPolicy, ObservabilityConfig, ThirdPartyLogCfg, WinEventLogCfg,
 };
 pub use network_cfg::{
     classify_observed_listener, detect_proxy_stack_for_process, BandInfo, BandPlanEntry,
@@ -38,14 +37,15 @@ pub use network_cfg::{
 };
 pub use policy::{
     parse_https_probe_target, AgentAdapterSpec, AgentStorageGovCfg, AppLogRetentionCfg, AutoGcCfg,
-    CleanBehaviorCfg, CompanionLivenessProbeSpec, CompanionSupervisorSpec, CompanionWatchReloadCfg,
-    ContextGovCfg, CustomCommandMeasureSpec, CustomProjectMarkerSpec, DaemonScheduleCfg,
-    DeployPipelineCfg, DohDefaultsCfg, DohGuardPolicyCfg, HardwareGuardCfg, HotReloadCfg,
-    HttpClientPolicyCfg, HttpsProbeCfg, HttpsProbeTarget, InferenceGovCfg, LedgerCategoryRuleSpec,
-    LocaleTriplet, McpProfileCfg, MemoryBridgeCfg, MonitoredPluginSpec, NetworkLogRotationCfg,
-    NetworkProfileCfg, OrphanPruneRuleSpec, Policy, ProcessIsolationCfg, RuntimeMonCfg,
-    RuntimePoolsCfg, ScanZoneCfg, ScheduledTaskTemplateSpec, SupervisorPolicyCfg, SystemTuningCfg,
-    TaskHealthPolicyCfg, TasksCatalogCfg, ThresholdsCfg, WorkspaceAliasCfg, WslCleanCfg, WslGovCfg,
+    CleanBehaviorCfg, CliLeakCategoryRule, CompanionLivenessProbeSpec, CompanionSupervisorSpec,
+    CompanionWatchReloadCfg, ContextGovCfg, CustomCommandMeasureSpec, CustomProjectMarkerSpec,
+    DaemonScheduleCfg, DeployPipelineCfg, DohDefaultsCfg, DohGuardPolicyCfg, HardwareGuardCfg,
+    HotReloadCfg, HttpClientPolicyCfg, HttpsProbeCfg, HttpsProbeTarget, InferenceGovCfg,
+    LedgerCategoryRuleSpec, LocaleTriplet, McpProfileCfg, MemoryBridgeCfg, MonitoredPluginSpec,
+    NetworkLogRotationCfg, NetworkProfileCfg, OrphanPruneRuleSpec, PluginProbeSpec, Policy,
+    ProcessIsolationCfg, RuntimeMonCfg, RuntimePoolsCfg, ScanZoneCfg, ScheduledTaskTemplateSpec,
+    SupervisorPolicyCfg, SystemTuningCfg, TaskEventTriggerSpec, TaskHealthPolicyCfg,
+    TasksCatalogCfg, ThresholdsCfg, WorkspaceAliasCfg, WslCleanCfg, WslCleanRuleSpec, WslGovCfg,
     DEFAULT_A1_DAYS, DEFAULT_A6_MIN_REPORT_MB, DEFAULT_AGENT_HEALTHY_ALL_DISK_GB,
     DEFAULT_AGENT_HEALTHY_RECLAIMABLE_SAFE_MB, DEFAULT_AGENT_HEALTHY_UNCOMPRESSED_COLD_MB,
     DEFAULT_CARGO_BUCKET_MIN_REPORT_MB, DEFAULT_CARGO_CAP_GREEN_MB, DEFAULT_CARGO_CAP_RED_MB,
@@ -272,7 +272,7 @@ pub fn load_json_with_local_overlay(base_path: &Path) -> Result<Value> {
 
 #[cfg(test)]
 mod overlay_tests {
-    use crate::config::{LoggingPolicy, Policy};
+    use crate::config::{ExternalReadOnlySourceSpec, LoggingPolicy, Policy};
 
     #[test]
     fn policy_and_logging_load_merge_site_local_overlays_recursively() {
@@ -335,7 +335,9 @@ mod overlay_tests {
         assert_eq!(lp.distill.adjacent_days, 3);
         assert_eq!(
             lp.distill.external_read_only_sources,
-            vec![r"D:\site\extra.log".to_owned()]
+            vec![ExternalReadOnlySourceSpec::Path(
+                r"D:\site\extra.log".to_owned()
+            )]
         );
     }
 }

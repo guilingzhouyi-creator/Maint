@@ -129,185 +129,38 @@ pub const CHROMIUM_SURGICAL_CACHE_SUBDIRS: &[&str] = &[
     r"Crashpad\reports",
 ];
 
-/// Declarative built-in AI/IDE agent store metadata (SSOT for capability discovery, telemetry, and cleanup).
-#[derive(Debug, Clone, Copy)]
-pub struct KnownAgentStoreSpec {
-    pub id: &'static str,
-    pub kind: &'static str,
-    pub label: &'static str,
-    pub store_paths: &'static [&'static str],
-    pub bin_paths: &'static [&'static str],
-    pub extra_cache_dirs: &'static [&'static str],
-    pub worktree_dirs: &'static [&'static str],
-    pub archive_dirs: &'static [&'static str],
-    pub log_dirs: &'static [&'static str],
-    pub auth_rel_paths: &'static [&'static str],
-    pub vendor_safelist_names: &'static [&'static str],
-    pub db_rel: &'static str,
-    pub rollout_rel: &'static str,
-    pub db_warn_mb: f64,
-    pub log_prune_days: u32,
-    pub archive_compact_days: u32,
-    pub archive_prune_days: u32,
-    pub lzx_compress_enabled: bool,
-}
-
-impl KnownAgentStoreSpec {
-    const fn light(
-        id: &'static str,
-        label: &'static str,
-        store_paths: &'static [&'static str],
-    ) -> Self {
-        Self {
-            id,
-            kind: "light",
-            label,
-            store_paths,
-            bin_paths: &[],
-            extra_cache_dirs: &[],
-            worktree_dirs: &[],
-            archive_dirs: &[],
-            log_dirs: &[],
-            auth_rel_paths: &[],
-            vendor_safelist_names: &[],
-            db_rel: "",
-            rollout_rel: "",
-            db_warn_mb: 0.0,
-            log_prune_days: 0,
-            archive_compact_days: 0,
-            archive_prune_days: 0,
-            lzx_compress_enabled: false,
+/// Collect home-relative dot-directories (e.g. `\.gemini\`, `\.codex\`) from an [`crate::config::AgentAdapterSpec`] slice.
+#[must_use]
+pub fn collect_agent_dot_dirs_from_adapters(
+    adapters: &[crate::config::policy::AgentAdapterSpec],
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for spec in adapters {
+        if !spec.enabled {
+            continue;
+        }
+        for raw in &spec.store_paths {
+            let trimmed = raw.trim().replace('/', "\\");
+            if let Some(rest) = trimmed.strip_prefix("~\\") {
+                if let Some(seg) = rest.split('\\').next() {
+                    if seg.starts_with('.') {
+                        let needle = format!("\\{}\\", seg.to_ascii_lowercase());
+                        if !out.contains(&needle) {
+                            out.push(needle);
+                        }
+                    }
+                }
+            }
         }
     }
+    out
 }
 
-/// Canonical built-in agent adapter descriptors shared by capability probe and adapter suggestion discovery.
-pub const KNOWN_AGENT_STORE_SPECS: &[KnownAgentStoreSpec] = &[
-    KnownAgentStoreSpec {
-        id: "antigravity",
-        kind: "antigravity",
-        label: "Antigravity",
-        store_paths: &["~/.gemini/antigravity"],
-        bin_paths: &["~/.gemini/bin"],
-        extra_cache_dirs: &[r"%APPDATA%\Antigravity"],
-        worktree_dirs: &["~/.gemini/antigravity/worktrees"],
-        vendor_safelist_names: &["antigravity"],
-        lzx_compress_enabled: true,
-        ..KnownAgentStoreSpec::light("antigravity", "Antigravity", &[])
-    },
-    KnownAgentStoreSpec {
-        id: "antigravity-ide",
-        kind: "antigravity",
-        label: "Antigravity IDE",
-        store_paths: &["~/.gemini/antigravity-ide"],
-        vendor_safelist_names: &["antigravity"],
-        lzx_compress_enabled: true,
-        ..KnownAgentStoreSpec::light("antigravity-ide", "Antigravity IDE", &[])
-    },
-    KnownAgentStoreSpec {
-        id: "antigravity-cli",
-        kind: "antigravity",
-        label: "Antigravity CLI",
-        store_paths: &["~/.gemini/antigravity-cli"],
-        vendor_safelist_names: &["antigravity"],
-        lzx_compress_enabled: true,
-        ..KnownAgentStoreSpec::light("antigravity-cli", "Antigravity CLI", &[])
-    },
-    KnownAgentStoreSpec {
-        id: "codex",
-        kind: "codex",
-        label: "Codex",
-        store_paths: &["~/.codex"],
-        auth_rel_paths: &["auth.json"],
-        ..KnownAgentStoreSpec::light("codex", "Codex", &[])
-    },
-    KnownAgentStoreSpec {
-        id: "codex-vscode",
-        kind: "codex",
-        label: "Codex VS Code",
-        store_paths: &["~/.codex-vscode"],
-        ..KnownAgentStoreSpec::light("codex-vscode", "Codex VS Code", &[])
-    },
-    KnownAgentStoreSpec {
-        id: "opencode",
-        kind: "sqlite",
-        label: "OpenCode",
-        store_paths: &["~/.local/share/opencode"],
-        db_rel: "opencode.db",
-        db_warn_mb: 256.0,
-        auth_rel_paths: &["auth.json"],
-        lzx_compress_enabled: true,
-        ..KnownAgentStoreSpec::light("opencode", "OpenCode", &[])
-    },
-    KnownAgentStoreSpec {
-        id: "zcode",
-        kind: "sqlite",
-        label: "ZCode",
-        store_paths: &["~/.zcode"],
-        db_rel: "cli/db/db.sqlite|v2/db/db.sqlite",
-        extra_cache_dirs: &[r"%APPDATA%\ZCode"],
-        rollout_rel: "cli/rollout",
-        ..KnownAgentStoreSpec::light("zcode", "ZCode", &[])
-    },
-    KnownAgentStoreSpec {
-        id: "workbuddy",
-        kind: "workbuddy",
-        label: "WorkBuddy",
-        store_paths: &["~/.workbuddy"],
-        log_dirs: &["~/.workbuddy/logs"],
-        log_prune_days: 14,
-        lzx_compress_enabled: true,
-        ..KnownAgentStoreSpec::light("workbuddy", "WorkBuddy", &[])
-    },
-    KnownAgentStoreSpec {
-        id: "dsh",
-        kind: "workbuddy",
-        label: "DSH",
-        store_paths: &["~/.dsh"],
-        ..KnownAgentStoreSpec::light("dsh", "DSH", &[])
-    },
-    KnownAgentStoreSpec::light("pi", "Pi", &["~/.pi"]),
-    KnownAgentStoreSpec::light("copilot-cli", "GitHub Copilot CLI", &["~/.copilot"]),
-    KnownAgentStoreSpec {
-        id: "claude",
-        kind: "light",
-        label: "Claude Code",
-        store_paths: &["~/.claude"],
-        auth_rel_paths: &["settings.json"],
-        ..KnownAgentStoreSpec::light("claude", "Claude Code", &[])
-    },
-    KnownAgentStoreSpec::light("cc-switch", "CC Switch", &["~/.cc-switch"]),
-    KnownAgentStoreSpec {
-        id: "magpie",
-        kind: "light",
-        label: "Magpie",
-        store_paths: &["~/.config/magpie"],
-        extra_cache_dirs: &["~/.cache/magpie"],
-        archive_dirs: &["~/.config/magpie/request-archive"],
-        archive_compact_days: 3,
-        archive_prune_days: 30,
-        auth_rel_paths: &["logins.json"],
-        vendor_safelist_names: &["magpie"],
-        lzx_compress_enabled: true,
-        ..KnownAgentStoreSpec::light("magpie", "Magpie", &[])
-    },
-    KnownAgentStoreSpec {
-        id: "cursor",
-        kind: "light",
-        label: "Cursor",
-        store_paths: &["~/.cursor"],
-        extra_cache_dirs: &[r"%APPDATA%\Cursor"],
-        ..KnownAgentStoreSpec::light("cursor", "Cursor", &[])
-    },
-    KnownAgentStoreSpec {
-        id: "windsurf",
-        kind: "light",
-        label: "Windsurf",
-        store_paths: &["~/.windsurf"],
-        extra_cache_dirs: &[r"%APPDATA%\Windsurf"],
-        ..KnownAgentStoreSpec::light("windsurf", "Windsurf", &[])
-    },
-];
+/// Collect home-relative dot-directories (e.g. `\.gemini\`, `\.codex\`) from an [`crate::config::AgentCatalogDoc`].
+#[must_use]
+pub fn collect_agent_dot_dirs(doc: &crate::config::session_cfg::AgentCatalogDoc) -> Vec<String> {
+    collect_agent_dot_dirs_from_adapters(&doc.adapters)
+}
 
 /// Declarative desktop proxy client / relay metadata shared across discovery and normalization.
 #[derive(Debug, Clone, Copy)]
@@ -396,38 +249,6 @@ pub fn default_bridge_process_names() -> Vec<&'static str> {
         .filter(|s| s.is_bridge)
         .flat_map(|s| s.process_names.iter().copied())
         .collect()
-}
-
-/// Return Clash-family GUI/core process names derived from [`KNOWN_PROXY_STACK_SPECS`].
-#[cfg(test)]
-#[must_use]
-pub fn known_clash_gui_names() -> &'static [&'static str] {
-    KNOWN_PROXY_STACK_SPECS
-        .iter()
-        .find(|s| s.id == "clash-verge")
-        .map_or(&[], |s| s.process_names)
-}
-
-/// Return home-relative dot-directories (e.g. `\.gemini\`, `\.codex\`) derived from [`KNOWN_AGENT_STORE_SPECS`].
-#[must_use]
-pub fn default_agent_dot_dirs() -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for spec in KNOWN_AGENT_STORE_SPECS {
-        for raw in spec.store_paths {
-            let trimmed = raw.trim().replace('/', "\\");
-            if let Some(rest) = trimmed.strip_prefix("~\\") {
-                if let Some(seg) = rest.split('\\').next() {
-                    if seg.starts_with('.') {
-                        let needle = format!("\\{}\\", seg.to_ascii_lowercase());
-                        if !out.contains(&needle) {
-                            out.push(needle);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    out
 }
 
 /// Declarative process-to-domain classification rule for scattered listening ports.

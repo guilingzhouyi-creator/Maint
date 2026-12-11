@@ -206,7 +206,6 @@ pub fn build_capability_registry(snap: ProbeSnapshot) -> CapabilityRegistry {
         .volumes
         .iter()
         .find(|v| !v.is_system && v.is_dev_drive)
-        .or_else(|| snap.volumes.iter().find(|v| !v.is_system))
         .map(|v| {
             format!(
                 "{}{}",

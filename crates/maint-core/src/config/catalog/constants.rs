@@ -195,11 +195,8 @@ pub const REL_ELEVATION_REGISTRY_JSON: &str = r"config\elevation-registry.json";
 pub const REL_NETWORK_STACKS_JSON: &str = r"config\network-stacks.json";
 pub const REL_NETWORK_STACKS_LOCAL_JSON: &str = r"config\network-stacks.local.json";
 pub const REL_CONTRACT_DOC: &str = r"docs\agent-telemetry-contract.md";
-pub const FILE_DEVMEM_BRIDGE_PY: &str = "devmem_bridge.py";
-pub const REL_DEVMEM_BRIDGE: &str = r"lib\devmem_bridge.py";
-pub const REL_OPTIONAL_DEVMEM_BRIDGE: &str = r"scripts\optional\devmem_bridge.py";
-pub const REL_DEVMEM_SYNC_LAST_LOG: &str = r"logs\devmem-sync-last.log";
-pub const REL_DEVMEM_SYNC_LATEST_JSON: &str = r"analytics\sessions\devmem-sync-latest.json";
+pub const REL_BRIDGE_SYNC_LAST_LOG: &str = r"logs\memory-bridge-sync-last.log";
+pub const REL_BRIDGE_SYNC_LATEST_JSON: &str = r"analytics\sessions\memory-bridge-sync-latest.json";
 pub const REL_PORTS_JSON: &str = r"config\ports.json";
 pub const REL_ARCHIVE_DNS_DOH_CONFIG: &str = r"archive\dns-doh-config.json";
 pub const REL_ARCHIVE_DNS_HEALTH: &str = r"archive\dns-health.json";
@@ -208,8 +205,32 @@ pub const EXE_WSL: &str = "wsl.exe";
 pub const EXE_REG: &str = "reg.exe";
 pub const EXE_NETSH: &str = "netsh.exe";
 pub const EXE_SCHTASKS: &str = "schtasks.exe";
-pub const EXE_MAGPIE: &str = "magpie.com";
 pub const EXE_RUST_ANALYZER_PROC_MACRO_SRV: &str = "rust-analyzer-proc-macro-srv.exe";
+/// Disallowed shell/scripting hosts blocked in custom measure specs & third-party task/companion registrations (SSOT).
+pub const DISALLOWED_SHELL_EXECUTABLES: &[&str] = &[
+    "cmd",
+    "cmd.exe",
+    "powershell",
+    "powershell.exe",
+    "pwsh",
+    "pwsh.exe",
+    "wscript",
+    "wscript.exe",
+    "cscript",
+    "cscript.exe",
+    "mshta",
+    "mshta.exe",
+    "rundll32",
+    "rundll32.exe",
+    "regsvr32",
+    "regsvr32.exe",
+    "bash",
+    "bash.exe",
+    "sh",
+    "sh.exe",
+    "wsl",
+    "wsl.exe",
+];
 pub const LOOPBACK_IPV4: &str = "127.0.0.1";
 pub const LOCALHOST_BYPASS_DEFAULT: &str = "localhost,127.0.0.1";
 pub const DEFAULT_HTTP_USER_AGENT: &str = "Maint/1.0";
@@ -242,7 +263,6 @@ pub const TASK_PATH_WEEKLY_DIGEST: &str = r"\Maint-WeeklyDigest";
 
 pub const DEFAULT_OUT_DIR: &str = r"%LOCALAPPDATA%\Maint";
 pub const DEFAULT_NETWORK_ROOT: &str = r"%LOCALAPPDATA%\Maint\network";
-pub const DEFAULT_PROXYPAIR_DIR: &str = r"%LOCALAPPDATA%\AntigravityProxyPair";
 pub const DEFAULT_DIGEST_PIPE_NAME: &str = r"\\.\pipe\MaintTelemetryV1";
 pub const DEFAULT_DIGEST_SSE_BIND: &str = "127.0.0.1";
 pub const DEFAULT_DIGEST_SSE_PORT: u16 = 34020;

@@ -416,6 +416,7 @@ pub enum MaintTaskTrigger {
     Logon {
         delay_iso: Option<String>,
         include_network_profile_event: bool,
+        event_subscription: Option<maint_core::config::TaskEventTriggerSpec>,
     },
     Daily {
         time_hms: String,
@@ -452,6 +453,7 @@ pub struct MaintTaskSpec {
     pub restart_on_failure_interval_iso: Option<String>,
     pub start_when_available: bool,
     pub disallow_start_if_on_batteries: bool,
+    pub priority: u8,
     pub trigger: MaintTaskTrigger,
 }
 
@@ -471,9 +473,11 @@ impl Default for MaintTaskSpec {
             restart_on_failure_interval_iso: None,
             start_when_available: true,
             disallow_start_if_on_batteries: false,
+            priority: 7,
             trigger: MaintTaskTrigger::Logon {
                 delay_iso: None,
                 include_network_profile_event: false,
+                event_subscription: None,
             },
         }
     }
@@ -510,6 +514,7 @@ pub fn build_task_xml(spec: &MaintTaskSpec) -> String {
         MaintTaskTrigger::Logon {
             delay_iso,
             include_network_profile_event,
+            event_subscription,
         } => {
             let delay = delay_iso
                 .as_deref()
@@ -520,7 +525,22 @@ pub fn build_task_xml(spec: &MaintTaskSpec) -> String {
             trig_xml.push_str(&format!(
                 "<LogonTrigger><Enabled>true</Enabled>{delay}</LogonTrigger>"
             ));
-            if *include_network_profile_event {
+            if let Some(ev) = event_subscription {
+                let sub = ev.subscription_xml.trim();
+                if !sub.is_empty() {
+                    let ev_delay = ev
+                        .delay_iso
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|d| format!("<Delay>{}</Delay>", xml_escape(d)))
+                        .unwrap_or_default();
+                    trig_xml.push_str(&format!(
+                        "<EventTrigger><Enabled>true</Enabled>{ev_delay}<Subscription>{}</Subscription></EventTrigger>",
+                        xml_escape(sub)
+                    ));
+                }
+            } else if *include_network_profile_event {
                 trig_xml.push_str(
                     "<EventTrigger><Enabled>true</Enabled><Delay>PT8S</Delay><Subscription>&lt;QueryList&gt;&lt;Query Id=\"0\" Path=\"Microsoft-Windows-NetworkProfile/Operational\"&gt;&lt;Select Path=\"Microsoft-Windows-NetworkProfile/Operational\"&gt;*[System[(EventID=10000 or EventID=10001)]]&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription></EventTrigger>",
                 );
@@ -666,7 +686,7 @@ pub fn build_task_xml(spec: &MaintTaskSpec) -> String {
     <Enabled>true</Enabled>
     <Hidden>{hidden_str}</Hidden>
     <ExecutionTimeLimit>{limit}</ExecutionTimeLimit>
-    <Priority>7</Priority>{restart_tag}
+    <Priority>{prio}</Priority>{restart_tag}
   </Settings>
   <Actions Context="Author">
     <Exec>
@@ -677,6 +697,7 @@ pub fn build_task_xml(spec: &MaintTaskSpec) -> String {
   </Actions>
 </Task>"#,
         desc = xml_escape(&spec.description),
+        prio = spec.priority.min(10),
         limit = xml_escape(time_limit),
         cmd = xml_escape(&spec.command),
     )
@@ -875,6 +896,7 @@ pub fn template_to_task_spec(
         _ => MaintTaskTrigger::Logon {
             delay_iso: tpl.delay_iso.clone(),
             include_network_profile_event: tpl.include_network_profile_event,
+            event_subscription: tpl.event_subscription.clone(),
         },
     };
     Some(MaintTaskSpec {
@@ -894,6 +916,7 @@ pub fn template_to_task_spec(
         restart_on_failure_interval_iso: tpl.restart_on_failure_interval_iso.clone(),
         start_when_available: tpl.start_when_available.unwrap_or(true),
         disallow_start_if_on_batteries: tpl.disallow_start_if_on_batteries.unwrap_or(false),
+        priority: tpl.priority.unwrap_or(7).min(10),
         trigger,
     })
 }
@@ -972,6 +995,7 @@ mod tests {
             trigger: MaintTaskTrigger::Logon {
                 delay_iso: Some("PT3M".to_owned()),
                 include_network_profile_event: false,
+                event_subscription: None,
             },
             ..Default::default()
         };

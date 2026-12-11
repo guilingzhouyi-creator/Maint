@@ -65,7 +65,7 @@ pub(super) fn append_app_rules(rules: &mut Vec<RegisteredRuleSpec>) {
         RegisteredRuleSpec {
             id: "A7".to_owned(),
             zone_id: ZONE_OS_TEMP.to_owned(),
-            name: "系统回收站 (C:\\$Recycle.Bin)".to_owned(),
+            name: "系统回收站 ($Recycle.Bin)".to_owned(),
             origin: None,
             matcher: RuleMatcherSpec::RecycleBinQuery,
             approval: "是".to_owned(),

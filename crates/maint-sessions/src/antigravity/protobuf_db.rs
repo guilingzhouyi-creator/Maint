@@ -349,20 +349,35 @@ pub(super) fn read_varint(buf: &[u8], mut idx: usize) -> (u64, usize) {
 }
 
 pub fn parse_agy_step_pb(meta: &[u8], need_cmd: bool) -> (i64, i64, i64, String, String) {
+    parse_agy_step_pb_with_spec(
+        meta,
+        need_cmd,
+        &maint_core::config::session_cfg::ProtobufWireMapSpec::antigravity_default(),
+    )
+}
+
+/// Parse Antigravity protobuf step metadata using configurable [`maint_core::config::session_cfg::ProtobufWireMapSpec`].
+pub fn parse_agy_step_pb_with_spec(
+    meta: &[u8],
+    need_cmd: bool,
+    spec: &maint_core::config::session_cfg::ProtobufWireMapSpec,
+) -> (i64, i64, i64, String, String) {
     let (mut in_tok, mut out_tok, mut cache_tok) = (0i64, 0i64, 0i64);
     let (mut tool, mut cmd) = (String::new(), String::new());
+    let tool_sf = spec.step_kind_subfields.first().copied().unwrap_or(2);
+    let args_sf = spec.step_kind_subfields.get(1).copied().unwrap_or(3);
     for (fnum, val) in PbFieldIter::new(meta) {
         let PbWireValue::Bytes(sub) = val else {
             continue;
         };
-        if fnum == 4 {
+        if fnum == u64::from(spec.step_outer_field) {
             for (sf, sval) in PbFieldIter::new(sub) {
                 let PbWireValue::Bytes(sb) = sval else {
                     continue;
                 };
-                if sf == 2 {
+                if sf == u64::from(tool_sf) {
                     tool = String::from_utf8_lossy(sb).into_owned();
-                } else if sf == 3 && need_cmd && cmd.is_empty() {
+                } else if sf == u64::from(args_sf) && need_cmd && cmd.is_empty() {
                     #[derive(Deserialize, Default)]
                     #[serde(default)]
                     struct ToolArgsPreview<'a> {
@@ -399,14 +414,15 @@ pub fn parse_agy_step_pb(meta: &[u8], need_cmd: bool) -> (i64, i64, i64, String,
                     }
                 }
             }
-        } else if fnum == 9 {
+        } else if fnum == u64::from(spec.meta_outer_field) {
             for (sf, sval) in PbFieldIter::new(sub) {
                 if let PbWireValue::Varint(sv) = sval {
-                    match sf {
-                        2 => in_tok = sv as i64,
-                        3 => out_tok = sv as i64,
-                        5 => cache_tok = sv as i64,
-                        _ => {}
+                    if sf == u64::from(spec.meta_type_subfield) {
+                        in_tok = sv as i64;
+                    } else if sf == u64::from(spec.meta_cmd_subfield) {
+                        out_tok = sv as i64;
+                    } else if sf == u64::from(spec.meta_path_subfield) {
+                        cache_tok = sv as i64;
                     }
                 }
             }

@@ -504,7 +504,7 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
                     || d.read_errors_uncorrected.is_some_and(|e| e > 0)
             })
             .count();
-        let disk_hot_c = policy.hardware_guard.nvme_temp_defer_c.max(65);
+        let disk_hot_c = policy.hardware_guard.nvme_temp_defer_c;
         let max_disk_c = phys_disks.iter().filter_map(|d| d.temperature_c).max();
         let disk_thermal_bad = max_disk_c.is_some_and(|t| t >= disk_hot_c);
         let disk3_ok = bad_disks == 0
@@ -576,7 +576,7 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
             "CON-AGENT-02",
             ag2_ok,
             None,
-            format!("distilled={dist_tot}/{sess_tot}, highSigRoots={hs_roots}, devMemActive={dm_act}(dbs={dm_dbs})"),
+            format!("distilled={dist_tot}/{sess_tot}, highSigRoots={hs_roots}, memoryBridgeActive={dm_act}(dbs={dm_dbs})"),
         );
         let inf_pid_file = if policy.inference_governance.pid_file.trim().is_empty() {
             None

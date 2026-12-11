@@ -1,8 +1,8 @@
 use super::runtime_guards::{
     build_governor_spike_record, govern_idle_eco_qos, govern_inference_daemon, govern_wsl_idle,
     hours_since, load_state, minutes_since, process_age_minutes, prune_orphans_and_idle_daemons,
-    reclaim_idle_working_sets, run_temp_micro_hygiene, update_pid_trackers, GovernorOpts,
-    GovernorSpikeInput, GovernorTickReport, WsTrimExecCtx, WslHostContext,
+    reclaim_idle_working_sets, run_temp_micro_hygiene, update_pid_trackers, GovRuntimeEnv,
+    GovernorOpts, GovernorSpikeInput, GovernorTickReport, WsTrimExecCtx, WslHostContext,
 };
 use crate::autogc::{run_auto_gc, AutoGcOpts};
 use crate::gc::{write_maint_gc_event, GcLedgerEvent};
@@ -219,15 +219,17 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             opts.dry_run,
         );
         let visible_pids = query_visible_window_pids();
-        let (orphans_pruned, mem_recl_mb, orphan_labels) = prune_orphans_and_idle_daemons(
-            &policy,
-            &procs_soa,
-            &perf_rates.activity_by_pid,
-            pwr_idle.foreground_pid,
-            &visible_pids,
-            suppress_heavy,
-            opts.dry_run,
-        );
+        let gov_env = GovRuntimeEnv {
+            policy: &policy,
+            main_dir: opts.main_dir,
+            procs: &procs_soa,
+            proc_activity: &perf_rates.activity_by_pid,
+            foreground_pid: pwr_idle.foreground_pid,
+            visible_pids: &visible_pids,
+            dry_run: opts.dry_run,
+        };
+        let (orphans_pruned, mem_recl_mb, orphan_labels) =
+            prune_orphans_and_idle_daemons(&gov_env, suppress_heavy);
         if !opts.dry_run && orphans_pruned > 0 {
             let msg = format!(
                 "pruned={} freedMb={} targets=[{}]",
@@ -256,6 +258,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             &perf_rates.activity_by_pid,
             &mut state,
             WsTrimExecCtx {
+                main_dir: opts.main_dir,
                 foreground_pid: pwr_idle.foreground_pid,
                 visible_pids: &visible_pids,
                 now_iso: &now_iso,
@@ -283,15 +286,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                 data: None,
             });
         }
-        let (eco_throttled_count, eco_restored_count) = govern_idle_eco_qos(
-            &policy,
-            &procs_soa,
-            &perf_rates.activity_by_pid,
-            &mut state,
-            pwr_idle.foreground_pid,
-            &visible_pids,
-            opts.dry_run,
-        );
+        let (eco_throttled_count, eco_restored_count) = govern_idle_eco_qos(&gov_env, &mut state);
         let temp_hyg_mb = run_temp_micro_hygiene(&policy, &procs_soa, &mut state, opts.dry_run);
         let leak_alerts = update_pid_trackers(&policy, &procs_soa, &mut state, &now_iso);
         let (wsl_action, wsl_reclaimed_mb) = if opts.skip_wsl {

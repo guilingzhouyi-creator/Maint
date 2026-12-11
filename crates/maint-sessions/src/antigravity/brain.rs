@@ -294,8 +294,23 @@ pub(super) struct AgySummaryMeta {
 }
 
 pub fn check_pb_pinned(raw_blob: &[u8]) -> bool {
+    check_pb_pinned_with_spec(
+        raw_blob,
+        &maint_core::config::session_cfg::ProtobufWireMapSpec::antigravity_default(),
+    )
+}
+
+/// Check pinned status in a protobuf summary blob using [`maint_core::config::session_cfg::ProtobufWireMapSpec::pinned_field_tags`].
+#[must_use]
+pub fn check_pb_pinned_with_spec(
+    raw_blob: &[u8],
+    spec: &maint_core::config::session_cfg::ProtobufWireMapSpec,
+) -> bool {
     super::protobuf_db::PbFieldIter::new(raw_blob).any(|(fnum, val)| {
-        matches!(val, super::protobuf_db::PbWireValue::Varint(1)) && matches!(fnum, 21 | 30)
+        matches!(val, super::protobuf_db::PbWireValue::Varint(1))
+            && u32::try_from(fnum)
+                .ok()
+                .is_some_and(|tag| spec.pinned_field_tags.contains(&tag))
     })
 }
 

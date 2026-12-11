@@ -11,9 +11,10 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-const ASYNC_RING_CAPACITY: usize = 512;
-const ASYNC_BATCH_LIMIT: usize = 64;
-const ASYNC_LINGER_MS: u64 = 150;
+const DEFAULT_ASYNC_RING_CAPACITY: usize = 512;
+const DEFAULT_ASYNC_BATCH_LIMIT: usize = 64;
+const DEFAULT_ASYNC_LINGER_MS: u64 = 150;
+const DEFAULT_ASYNC_LOCK_WAIT_MS: u64 = 1500;
 
 pub(super) enum AsyncLogItem {
     Central {
@@ -38,6 +39,10 @@ struct RingQueueState {
     stopped: bool,
     worker_started: bool,
     lock: Option<Arc<dyn LockPort + Send + Sync>>,
+    ring_capacity: usize,
+    batch_limit: usize,
+    linger_ms: u64,
+    lock_wait_ms: u64,
 }
 
 struct AsyncRingHandle {
@@ -51,23 +56,61 @@ static ASYNC_SINK: OnceLock<AsyncRingHandle> = OnceLock::new();
 fn ring_handle() -> &'static AsyncRingHandle {
     ASYNC_SINK.get_or_init(|| AsyncRingHandle {
         state: Mutex::new(RingQueueState {
-            queue: VecDeque::with_capacity(ASYNC_RING_CAPACITY),
+            queue: VecDeque::with_capacity(DEFAULT_ASYNC_RING_CAPACITY),
             stopped: false,
             worker_started: false,
             lock: None,
+            ring_capacity: DEFAULT_ASYNC_RING_CAPACITY,
+            batch_limit: DEFAULT_ASYNC_BATCH_LIMIT,
+            linger_ms: DEFAULT_ASYNC_LINGER_MS,
+            lock_wait_ms: DEFAULT_ASYNC_LOCK_WAIT_MS,
         }),
         cvar: Condvar::new(),
         worker: Mutex::new(None),
     })
 }
 
-/// Enable the non-blocking bounded ring sink & background writer/compressor thread for resident daemons.
+/// Enable the non-blocking bounded ring sink & background writer/compressor thread using default policy bounds.
 pub fn enable_async_log_sink(lock: Arc<dyn LockPort + Send + Sync>) {
+    enable_async_log_sink_with_bounds(
+        lock,
+        DEFAULT_ASYNC_RING_CAPACITY,
+        DEFAULT_ASYNC_BATCH_LIMIT,
+        DEFAULT_ASYNC_LINGER_MS,
+        DEFAULT_ASYNC_LOCK_WAIT_MS,
+    );
+}
+
+/// Enable the non-blocking bounded ring sink configured by [`crate::config::LoggingPolicy`].
+pub fn enable_async_log_sink_with_policy(
+    lock: Arc<dyn LockPort + Send + Sync>,
+    policy: &crate::config::LoggingPolicy,
+) {
+    enable_async_log_sink_with_bounds(
+        lock,
+        policy.resolved_async_ring_capacity(),
+        policy.resolved_async_batch_limit(),
+        policy.resolved_async_linger_ms(),
+        policy.resolved_lock_wait_ms(),
+    );
+}
+
+fn enable_async_log_sink_with_bounds(
+    lock: Arc<dyn LockPort + Send + Sync>,
+    ring_capacity: usize,
+    batch_limit: usize,
+    linger_ms: u64,
+    lock_wait_ms: u64,
+) {
     let h = ring_handle();
     let should_spawn = {
         let mut guard = h.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.lock = Some(lock);
         guard.stopped = false;
+        guard.ring_capacity = ring_capacity.max(32);
+        guard.batch_limit = batch_limit.max(4);
+        guard.linger_ms = linger_ms.max(10);
+        guard.lock_wait_ms = lock_wait_ms.max(100);
         if guard.worker_started {
             false
         } else {
@@ -167,7 +210,7 @@ pub(super) fn try_enqueue(item: AsyncLogItem) -> EnqueueOutcome {
     if !guard.worker_started || guard.stopped {
         return EnqueueOutcome::NotEnabled(item);
     }
-    if guard.queue.len() >= ASYNC_RING_CAPACITY {
+    if guard.queue.len() >= guard.ring_capacity {
         super::LOG_ASYNC_RING_DROPPED.fetch_add(1, Ordering::Relaxed);
         return EnqueueOutcome::Full(item);
     }
@@ -178,29 +221,35 @@ pub(super) fn try_enqueue(item: AsyncLogItem) -> EnqueueOutcome {
 
 fn run_async_sink_loop() {
     let h = ring_handle();
-    let mut batch: Vec<AsyncLogItem> = Vec::with_capacity(ASYNC_BATCH_LIMIT);
+    let mut batch: Vec<AsyncLogItem> = Vec::with_capacity(DEFAULT_ASYNC_BATCH_LIMIT);
     loop {
-        let (lock_opt, stop_after) = {
+        let (lock_opt, lock_wait_ms, stop_after) = {
             let mut guard = h.state.lock().unwrap_or_else(|e| e.into_inner());
+            let linger = guard.linger_ms.max(10);
+            let limit = guard.batch_limit.max(4);
             while guard.queue.is_empty() && !guard.stopped {
                 let (next, _) = h
                     .cvar
-                    .wait_timeout(guard, Duration::from_millis(ASYNC_LINGER_MS))
+                    .wait_timeout(guard, Duration::from_millis(linger))
                     .unwrap_or_else(|e| e.into_inner());
                 guard = next;
             }
-            for _ in 0..ASYNC_BATCH_LIMIT {
+            for _ in 0..limit {
                 let Some(it) = guard.queue.pop_front() else {
                     break;
                 };
                 batch.push(it);
             }
-            (guard.lock.clone(), guard.stopped && guard.queue.is_empty())
+            (
+                guard.lock.clone(),
+                guard.lock_wait_ms.max(100),
+                guard.stopped && guard.queue.is_empty(),
+            )
         };
 
         if !batch.is_empty() {
             if let Some(lock) = lock_opt.as_deref() {
-                drain_batch(&mut batch, lock);
+                drain_batch(&mut batch, lock, lock_wait_ms);
             } else {
                 for it in batch.drain(..) {
                     if let AsyncLogItem::FlushFence(f) = it {
@@ -232,7 +281,7 @@ fn record_write_error(err: &MaintError) {
     }
 }
 
-fn drain_batch(batch: &mut Vec<AsyncLogItem>, lock: &dyn LockPort) {
+fn drain_batch(batch: &mut Vec<AsyncLogItem>, lock: &dyn LockPort, lock_wait_ms: u64) {
     struct CentralAcc {
         jsonl_path: PathBuf,
         text_path: PathBuf,
@@ -307,7 +356,8 @@ fn drain_batch(batch: &mut Vec<AsyncLogItem>, lock: &dyn LockPort) {
     for (_, acc) in central_groups {
         let mut pending_jsonl = None;
         let mut pending_text = None;
-        let res = lock.with_lock(&central_mtx, 1500, &mut || {
+        let lock_wait_u32 = u32::try_from(lock_wait_ms).unwrap_or(u32::MAX);
+        let res = lock.with_lock(&central_mtx, lock_wait_u32, &mut || {
             pending_jsonl = super::rotate_log_file_defer_compress(
                 &acc.jsonl_path,
                 acc.max_bytes,
@@ -352,7 +402,8 @@ fn drain_batch(batch: &mut Vec<AsyncLogItem>, lock: &dyn LockPort) {
             sha1_hex8(leaf)
         ));
         let mut pending = None;
-        let res = lock.with_lock(&mtx_name, 1000, &mut || {
+        let lock_wait_u32 = u32::try_from(lock_wait_ms.min(1000)).unwrap_or(1000);
+        let res = lock.with_lock(&mtx_name, lock_wait_u32, &mut || {
             pending = super::rotate_log_file_defer_compress(
                 &acc.log_path,
                 acc.max_bytes,

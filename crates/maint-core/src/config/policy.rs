@@ -1,7 +1,7 @@
 use crate::config::prefix_trie::PathPrefixTrie;
 use crate::config::{
     expand_env_vars, normalize_win_path, or_pos_f64, or_pos_u32, or_pos_u64, or_pos_usize,
-    DEFAULT_OUT_DIR, DEFAULT_PROXYPAIR_DIR,
+    DEFAULT_OUT_DIR,
 };
 use crate::error::{MaintError, Result};
 use crate::rules::{
@@ -382,6 +382,22 @@ impl Default for MonitoredPluginSpec {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct CliLeakCategoryRule {
+    pub category: String,
+    pub patterns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct PluginProbeSpec {
+    pub id: String,
+    pub rel_path: String,
+    pub max_bytes: u64,
+    pub rule_files: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ContextGovCfg {
@@ -396,6 +412,11 @@ pub struct ContextGovCfg {
     pub rtk_audit_enabled: bool,
     pub rtk_config_dir: String,
     pub auth_credential_files: Vec<String>,
+    pub forbidden_plugins: Vec<String>,
+    pub global_rule_files: Vec<String>,
+    pub tracked_batch_tools: Vec<String>,
+    pub cli_leak_categories: Vec<CliLeakCategoryRule>,
+    pub plugin_probes: Vec<PluginProbeSpec>,
     pub max_global_gemini_kb: f64,
     pub max_total_rules_kb: f64,
     pub max_skills_frontmatter_chars: usize,
@@ -413,6 +434,8 @@ pub struct InferenceGovCfg {
     pub pid_file: String,
     pub cache_db_path: String,
     pub cache_db_fallback_paths: Vec<String>,
+    pub process_names: Vec<String>,
+    pub mcp_process_tokens: Vec<String>,
     pub max_idle_unload_sec: f64,
     pub auto_unload_on_idle_sec: f64,
     pub unloaded_bloat_exit_priv_mb: f64,
@@ -441,6 +464,11 @@ pub struct WslGovCfg {
     pub min_consecutive_idle_probes: u32,
     pub audit_restore_if_was_stopped: bool,
     pub ignored_daemon_args_patterns: Vec<String>,
+    pub custom_shim_markers: Vec<String>,
+    pub workspace_roots: Vec<String>,
+    pub agent_db_probes: Vec<String>,
+    pub temp_patterns: Vec<String>,
+    pub default_branch: String,
     pub busy_load_1m_threshold: f64,
     pub busy_proc_cpu_pct: f64,
     pub enable_gentle_drop_caches: bool,
@@ -1097,6 +1125,29 @@ impl Policy {
         }
     }
 
+    /// Collect all core scheduled task paths reserved by `Policy` and optional `NetworkConfig`.
+    #[must_use]
+    pub fn reserved_core_task_paths(&self, net: Option<&super::NetworkConfig>) -> Vec<String> {
+        let mut out = Vec::new();
+        for spec in &self.tasks_catalog.specs {
+            let p = spec.task_path.trim();
+            if !p.is_empty() && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(p)) {
+                out.push(p.to_owned());
+            }
+        }
+        let user_t = self.daemon_schedule.user_daemon_task_name.trim();
+        if !user_t.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(user_t)) {
+            out.push(user_t.to_owned());
+        }
+        if let Some(n) = net {
+            let sup = n.profile.resolved_supervisor_task_name();
+            if !sup.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(sup)) {
+                out.push(sup.to_owned());
+            }
+        }
+        out
+    }
+
     /// Whether the memory bridge hook is active (`memory_bridge.enabled`).
     #[must_use]
     pub fn memory_bridge_active(&self) -> bool {
@@ -1206,24 +1257,6 @@ where
     F: Fn(&Path) -> bool,
 {
     const SHELL_METACHARS: &[char] = &[';', '&', '|', '>', '<', '`', '$', '\r', '\n', '\0', '"'];
-    const DISALLOWED_SHELLS: &[&str] = &[
-        "cmd",
-        "cmd.exe",
-        "powershell",
-        "powershell.exe",
-        "pwsh",
-        "pwsh.exe",
-        "wscript",
-        "wscript.exe",
-        "cscript",
-        "cscript.exe",
-        "mshta",
-        "mshta.exe",
-        "bash",
-        "bash.exe",
-        "sh",
-        "sh.exe",
-    ];
     let mut seen = BTreeSet::new();
     for m in specs {
         if !is_valid_registry_id(&m.id) {
@@ -1275,7 +1308,7 @@ where
             .and_then(|s| s.to_str())
             .unwrap_or(exe_trimmed)
             .to_ascii_lowercase();
-        if DISALLOWED_SHELLS.contains(&base_exe.as_str()) {
+        if super::catalog::DISALLOWED_SHELL_EXECUTABLES.contains(&base_exe.as_str()) {
             return Err(MaintError::InvalidConfig(format!(
                 "custom_measures[{}].executable `{}` is a blocked shell wrapper; specify the target binary directly",
                 m.id, exe_trimmed

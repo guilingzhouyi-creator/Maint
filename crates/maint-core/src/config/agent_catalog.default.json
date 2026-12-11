@@ -10,6 +10,7 @@
       "extra_cache_dirs": ["%APPDATA%\\Antigravity"],
       "worktree_dirs": ["~/.gemini/antigravity/worktrees"],
       "vendor_safelist_names": ["antigravity"],
+      "process_families": ["antigravity", "language_server_windows_x64"],
       "lzx_compress_enabled": true,
       "enabled": true,
       "parser": {
@@ -438,23 +439,16 @@
       "id": "magpie",
       "label": "Magpie AI Gateway",
       "enabled": false,
-      "executable": "magpie.com",
-      "fallback_executables": ["magpie"],
+      "executable": "",
+      "fallback_executables": [],
       "usage_csv_args": ["usage", "--csv"],
       "tracking_distill_json": "~/.config/magpie/distill.json",
       "calls_cache_dir": "~/.cache/magpie/calls-v15",
       "calls_cache_ext": ".gob",
       "memory_index_json": "~/.config/magpie/memory/index.json",
-      "bili_stats_rel": "bili-saved.json",
+      "bili_stats_rel": "",
       "request_archive_dir": "~/.config/magpie/request-archive",
-      "bundled_mcp_servers": [
-        "fetch",
-        "magpie-artifacts",
-        "magpie-memory",
-        "magpie-plugin",
-        "sequential-thinking",
-        "time"
-      ],
+      "bundled_mcp_servers": [],
       "export_ir_enabled": true,
       "export_ir_format": "jsonl"
     }

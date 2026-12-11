@@ -28,9 +28,9 @@ use maint_win32::network_win::query_service_state;
 use maint_win32::network_win::resolve_bridge_exe;
 use maint_win32::network_win::{
     append_svc_log, append_svc_log_for_home, compute_bridge_profile_sha256_validated,
-    detect_huorong_active, ensure_packet_driver_running, forward_engine_errors_for_home,
+    detect_conflict_av_processes, ensure_packet_driver_running, forward_engine_errors_for_home,
     optimize_tcp_stack_once, resolve_bridge_profile, set_winhttp_session_pool_max_entries,
-    spawn_doh_guard_thread, spawn_proxybridge, stop_all_bridges, tcp_connect_probe,
+    spawn_bridge_with_spec, spawn_doh_guard_thread, stop_all_bridges, tcp_connect_probe,
     test_socks5_upstream, verify_bridge_integrity,
 };
 use maint_win32::os_env::{is_current_process_admin, write_maint_event};
@@ -67,16 +67,25 @@ fn main() {
     let args = Args::parse_cli();
     let main_dir = resolve_main_dir(args.main_dir);
     let initial_snap = global_config_plane_pool().snapshot_for(&main_dir).ok();
-    let (mut policy, mut network, mut generations) = initial_snap.as_ref().map_or_else(
-        || {
-            (
-                Arc::new(Policy::default()),
-                Arc::new(NetworkConfig::default()),
-                DomainGenerationSet::default(),
-            )
-        },
-        |s| (Arc::clone(&s.policy), Arc::clone(&s.network), s.generations),
-    );
+    let (mut policy, mut network, observability, mut generations) =
+        initial_snap.as_ref().map_or_else(
+            || {
+                (
+                    Arc::new(Policy::default()),
+                    Arc::new(NetworkConfig::default()),
+                    Arc::new(maint_core::LoggingPolicy::default()),
+                    DomainGenerationSet::default(),
+                )
+            },
+            |s| {
+                (
+                    Arc::clone(&s.policy),
+                    Arc::clone(&s.network),
+                    Arc::clone(&s.observability),
+                    s.generations,
+                )
+            },
+        );
     let mut cfg_generation = generations.core;
     let mut hot_reload_lkg = false;
     let root = resolve_proxy_root(args.root_dir.clone(), &network);
@@ -219,7 +228,7 @@ fn main() {
     }
 
     install_lifecycle_message_pump(Arc::clone(&stop_ev), Some(Arc::clone(&wake_ev)));
-    maint_win32::os_env::enable_daemon_async_logging();
+    maint_win32::os_env::enable_daemon_async_logging_with(&observability);
 
     if network.profile.enabled {
         let _ = apply_proxy_hardening_with(&network.profile);
@@ -901,7 +910,14 @@ fn main() {
                         err_offset = 0;
                         let start_ts = Instant::now();
                         last_profile_sha256 = compute_bridge_profile_sha256_validated(&prof);
-                        child = spawn_proxybridge(&exe, &prof, &root, &bridge_log, &bridge_err);
+                        child = spawn_bridge_with_spec(
+                            &exe,
+                            &prof,
+                            &root,
+                            &bridge_log,
+                            &bridge_err,
+                            &network.profile.supervisor_policy,
+                        );
                         let mut bound = false;
                         if child.is_some() {
                             let bind_attempts =
@@ -919,7 +935,8 @@ fn main() {
                             &svc_log,
                             if bound { "INFO" } else { "WARN" },
                             &format!(
-                                "ProxyBridge_CLI start profile={} port={bridge_port} upstream={upstream_port} bound={bound} elapsed_ms={}",
+                                "bridge start exe={} profile={} port={bridge_port} upstream={upstream_port} bound={bound} elapsed_ms={}",
+                                exe.file_name().and_then(|s| s.to_str()).unwrap_or("bridge"),
                                 prof.display(),
                                 start_ts.elapsed().as_millis()
                             ),
@@ -951,12 +968,20 @@ fn main() {
                                 && !fault_notified
                             {
                                 fault_notified = true;
-                                let hr = detect_huorong_active();
+                                let av_conflict = detect_conflict_av_processes(
+                                    &network.profile.supervisor_policy.conflict_av_processes,
+                                );
+                                let drv_label = network
+                                    .profile
+                                    .supervisor_policy
+                                    .packet_driver_sys_file
+                                    .trim();
                                 append_svc_log(
                                     &svc_log,
                                     "WARN",
                                     &format!(
-                                        "Circuit-break after {rapid_fails} failures (huorong={hr}). Check WFP driver exception: WinDivert64.sys"
+                                        "Circuit-break after {rapid_fails} failures (av_conflict={av_conflict}). Check packet driver: {}",
+                                        if drv_label.is_empty() { "configured_driver" } else { drv_label }
                                     ),
                                 );
                             }
