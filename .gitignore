@@ -1,5 +1,6 @@
-# Build, Packaging & Fuzzing
+# Build, Packaging, Coverage, Timing & Fuzzing
 target/
+target-*/
 dist/
 fuzz/target/
 fuzz/corpus/
@@ -10,31 +11,56 @@ fuzz/artifacts/
 *.dll
 *.lib
 *.exp
+*.ilk
 *.profraw
 *.profdata
 lcov.info
+*.lcov
 coverage/
+.coverage/
+llvm-cov-target/
+cobertura.xml
 mutants.out*/
+cargo-timing*.html
+cargo-timing/
 Cargo.toml.orig
 
-# Local Overlays, Secrets & Runtime State
+# Gate Reports, Local Overlays, Secrets & Runtime State
 *.local.json
 .mcp.json
 .env
 .env.*
 !.env.example
+*.pem
+*.key
 *.log
 logs/
 reports/
 quarantine/
 parity-tmp/
+.sandbox/
+test-sandbox/
+compat-results.sarif
+compat-summary.md
+*.sarif
 bench-report*.json
 bench-report*.md
+junit.xml
 *.tmp-sync
 *.old-sync
 *.bak
+*.orig
+*.rej
+*.tmp
+*.temp
+*.maintpack
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db-wal
+*.db-shm
 
-# IDEs, Editors & Assistant Tooling
+# IDEs, Editors & AI Agent Tooling
 .vscode/
 .idea/
 .vs/
@@ -45,7 +71,12 @@ bench-report*.md
 .agents/
 .antigravity/
 .claude/
+.codex/
 .cursor/
+.gemini/
+.kiro/
+.opencode/
+.trae/
 .windsurf/
 
 # OS Metadata

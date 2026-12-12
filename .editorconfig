@@ -8,7 +8,7 @@ trim_trailing_whitespace = true
 indent_style = space
 indent_size = 4
 
-[*.{md,yml,yaml,toml,json,ps1,bat,cmd}]
+[*.{md,yml,yaml,toml,json,sarif,ps1,bat,cmd}]
 indent_size = 2
 
 [*.{ps1,bat,cmd}]

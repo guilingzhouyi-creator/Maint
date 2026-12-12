@@ -2,9 +2,9 @@
 
 > [English](benchmarking.md) · [简体中文](benchmarking.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 >
-> 最后验证：2026-12-12（`v2.4.0`）
+> 最后验证：2026-12-12（`v2.5.0`）
 >
-> **`Maint`**（仓库历史标识 `pc-maintenance-rs`）通过锚定于 [`benches/baseline.json`](../benches/baseline.json) 的 **49 项指标三层五级梯度基准体系**守护性能与体积不退化。全部基准校验由独立开发端 **`maint-dev.exe`**（`crates/maint-dev`）驱动，直接检验剥离态生产 `maint.exe`。
+> **`Maint`**（仓库历史标识 `pc-maintenance-rs`）通过锚定于 [`benches/baseline.json`](../benches/baseline.json) 的 **74 项指标三层五级梯度基准体系**守护性能与体积不退化。全部基准校验由独立开发端 **`maint-dev.exe`**（`crates/maint-dev`）驱动，直接检验剥离态生产 `maint.exe`。
 
 ---
 
@@ -12,8 +12,8 @@
 
 | 层级 | 执行命令 | 核验内容 |
 | :--- | :--- | :--- |
-| **Layer 1 · 微基准热路径（31 项）** | `cargo bench --workspace` | 覆盖 `maint-core`、`maint-win32`、`maint-sessions` 与 `maint-analytics` 零框架 `harness = false` 套件：脱敏正则、前缀字典树与 Aho-Corasick 掩码、`RollingStore<T>`、SIMD UTF-16 小写化、NTFS 内核目录统计与硬链去重、NT 进程 SoA、PDH 采样、`memcache` 及 SQLite WAL 读写。 |
-| **Layer 2 · 剥离 PE 与沙箱 CLI（11 项）** | `maint-dev.exe bench --sandbox-only` | 原生检查 PE32+ 头（`DebugDirectory == 0`、无 DWARF/RSDS）、三件套产物体积梯度、协议冷启动（`--help`、`capabilities`、`schema audit`、`mcp-serve`）以及纯隔离临时沙箱 CLI 耗时。 |
+| **Layer 1 · 微基准热路径（50 项）** | `cargo bench --workspace` | 覆盖 `maint-core`、`maint-win32`、`maint-sessions`、`maint-analytics` 与 `maint-ops` 零框架 `harness = false` 套件：脱敏正则、前缀字典树与 Aho-Corasick 掩码、`RollingStore<T>`、URL/MCP/NDJSON 契约、`ConfigPlanePool`、SIMD UTF-16 小写化、NTFS 内核目录遍历与硬链去重、NT 进程 SoA、PDH 采样、`memcache` 及 SQLite WAL/FTS5 读写。 |
+| **Layer 2 · 剥离 PE 与沙箱 CLI（17 项）** | `maint-dev.exe bench --sandbox-only` | 原生检查 PE32+ 头（`DebugDirectory == 0`、无 DWARF/RSDS）、三件套产物体积梯度、协议冷启动（`--help`、`capabilities`、`schema audit`、`mcp-serve`）以及纯隔离临时沙箱 CLI/NDJSON 流式耗时。 |
 | **Layer 3 · 梯度 SLA 与 LiveHost（7 项）** | `maint-dev.exe bench --include-live-host-readonly` | 基于缩放噪声地板强制执行五级梯度状态机（`OPTIMIZED` / `NOMINAL` / `DRIFT` / `WARN` / `FAIL`）与 `p95` 尾部毛刺检测（`microDriftPct = 20% / microRegressionPct = 35%`、`cliDriftPct = 18% / cliRegressionPct = 30%`、`binaryDriftPct = 8% / binaryRegressionPct = 12%`）。 |
 
 ### 五级梯度语义与门禁行为
@@ -28,13 +28,13 @@
 
 ---
 
-## 2. 当前 `v2.4.0` 梯度基线总览（`benches/baseline.json`）
+## 2. 当前 `v2.5.0` 梯度基线总览（`benches/baseline.json`）
 
-记录于 `2026-12-11T03:44:42Z`（剥离态 PE32+、`LTO = fat`、`opt-level = "z"`，schema `2`）：
+记录于 `2026-12-12T04:55:00Z`（剥离态 PE32+、`LTO = fat`、`opt-level = "z"`，schema `2`）：
 
 | 类别 | 代表指标名称 | 基线中位数 | 梯度 `WarnSLA` | 硬性 `MaxSLA` |
 | :--- | :--- | ---: | ---: | ---: |
-| **产物体积** | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | `10.25` / `4.74` / `2.29` MB | `10.37` / `5.31` / `2.57` MB | `10.44` / `5.95` / `3.48` MB |
+| **产物体积** | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | `9.40` / `4.29` / `2.29` MB | `9.90` / `4.80` / `2.57` MB | `10.44` / `5.60` / `3.48` MB |
 | **Layer 1** | `query_power_and_idle_status` / `scan_zone_select_interleaved` | `0.62` / `2.10` us | `3.0` / `4.5` us | `25` / `15` us |
 | **Layer 1** | `redact_text_mixed_4_lines` / `usn_dirty_zone_mask_ac_100` | `2.32` / `10.04` us | `3.13` / `16.0` us | `30` / `60` us |
 | **Layer 1** | `prefix_trie_1k_probes` / `mded05_edge_cache_lookup` | `204.45` / `440.26` us | `300.0` / `650.0` us | `1,000` / `2,000` us |

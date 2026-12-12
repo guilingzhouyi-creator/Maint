@@ -1,12 +1,40 @@
 * text=auto eol=lf
+
+# Windows native scripts
 *.ps1 text eol=crlf
 *.bat text eol=crlf
 *.cmd text eol=crlf
+
+# POSIX scripts, hooks & repository metadata (strict LF)
 *.sh text eol=lf
 .githooks/* text eol=lf
+justfile text eol=lf
+.editorconfig text eol=lf
+.gitattributes text eol=lf
+.gitignore text eol=lf
+.antigravityignore text eol=lf
+
+# Source, config & documentation (strict LF)
 *.rs text eol=lf
 *.toml text eol=lf
 *.md text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
 *.json text eol=lf
+*.sarif text eol=lf
+*.svg text eol=lf
+Cargo.lock text eol=lf
+
+# Binary artifacts
+*.png binary
+*.jpg binary
+*.ico binary
+*.exe binary
+*.dll binary
+*.pdb binary
+*.lib binary
+*.exp binary
+*.zst binary
+*.maintpack binary
+*.sqlite binary
+*.db binary

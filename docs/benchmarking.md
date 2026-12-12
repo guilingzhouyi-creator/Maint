@@ -2,9 +2,9 @@
 
 > [English](benchmarking.md) · [简体中文](benchmarking.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md)
 >
-> Last Verified: 2026-12-12 (`v2.4.0`)
+> Last Verified: 2026-12-12 (`v2.5.0`)
 >
-> **`Maint`** *(repository `pc-maintenance-rs`)* enforces a 49-metric, 3-layer benchmark and gradient SLA suite anchored in [`benches/baseline.json`](../benches/baseline.json). All verification gates run via standalone **`maint-dev.exe`** (`crates/maint-dev`) against stripped production `maint.exe`.
+> **`Maint`** *(repository `pc-maintenance-rs`)* enforces a 74-metric, 3-layer benchmark and gradient SLA suite anchored in [`benches/baseline.json`](../benches/baseline.json). All verification gates run via standalone **`maint-dev.exe`** (`crates/maint-dev`) against stripped production `maint.exe`.
 
 ---
 
@@ -12,8 +12,8 @@
 
 | Layer | Command | What It Verifies |
 | :--- | :--- | :--- |
-| **Layer 1 · Microbenchmarks (31 metrics)** | `cargo bench --workspace` | Zero-framework `harness = false` suites in `maint-core`, `maint-win32`, `maint-sessions`, and `maint-analytics`: redaction, Aho-Corasick trie/masking, `RollingStore<T>`, policy merge, SIMD UTF-16 case folding, NT memory/process SoA, NTFS kernel directory walk/dedup, PDH sampling, `memcache`, and SQLite WAL ingestion/queries. |
-| **Layer 2 · Stripped PE & Sandbox CLI (11 metrics)** | `maint-dev.exe bench --sandbox-only` | Native PE32+ verification (`DebugDirectory == 0`, zero DWARF/RSDS), release byte caps (`maint.exe`, `maintd-user.exe`, `maintd-sys.exe`), cold-start protocol latency (`--help`, `capabilities`, `schema audit`, `mcp-serve`), and isolated temp-sandbox CLI runs. |
+| **Layer 1 · Microbenchmarks (50 metrics)** | `cargo bench --workspace` | Zero-framework `harness = false` suites in `maint-core`, `maint-win32`, `maint-sessions`, `maint-analytics`, and `maint-ops`: redaction, Aho-Corasick trie/masking, `RollingStore<T>`, URL/MCP/NDJSON contracts, `ConfigPlanePool`, policy merge, SIMD UTF-16 case folding, NT memory/process SoA, NTFS kernel directory walk/dedup, PDH sampling, `memcache`, and SQLite WAL/FTS5 ingestion & queries. |
+| **Layer 2 · Stripped PE & Sandbox CLI (17 metrics)** | `maint-dev.exe bench --sandbox-only` | Native PE32+ verification (`DebugDirectory == 0`, zero DWARF/RSDS), release byte caps (`maint.exe`, `maintd-user.exe`, `maintd-sys.exe`), cold-start protocol latency (`--help`, `capabilities`, `schema audit`, `mcp-serve`), and isolated temp-sandbox CLI/NDJSON runs. |
 | **Layer 3 · Gradient SLA & LiveHost (7 metrics)** | `maint-dev.exe bench --include-live-host-readonly` | Enforces monotonic gradient ceilings across 5 tiers (`OPTIMIZED`, `NOMINAL`, `DRIFT`, `WARN`, `FAIL`) with scale-aware noise floors (`microDriftPct = 20% / microRegressionPct = 35%`, `cliDriftPct = 18% / cliRegressionPct = 30%`, `binaryDriftPct = 8% / binaryRegressionPct = 12%`) and `p95` tail-jitter checks. |
 
 ### 5-Tier Gradient Status Semantics
@@ -28,13 +28,13 @@
 
 ---
 
-## 2. Current `v2.4.0` Gradient Summary (`benches/baseline.json`)
+## 2. Current `v2.5.0` Gradient Summary (`benches/baseline.json`)
 
-Recorded at `2026-12-11T03:44:42Z` with stripped PE32+ artifacts (`LTO = fat`, `opt-level = "z"`, schema `2`):
+Recorded at `2026-12-12T04:55:00Z` with stripped PE32+ artifacts (`LTO = fat`, `opt-level = "z"`, schema `2`):
 
 | Category | Representative Metrics | `benches/baseline.json` | Gradient `WarnSLA` | Hard `MaxSLA` |
 | :--- | :--- | ---: | ---: | ---: |
-| **Binaries** | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | `10.25` / `4.74` / `2.29` MB | `10.37` / `5.31` / `2.57` MB | `10.44` / `5.95` / `3.48` MB |
+| **Binaries** | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | `9.40` / `4.29` / `2.29` MB | `9.90` / `4.80` / `2.57` MB | `10.44` / `5.60` / `3.48` MB |
 | **Layer 1** | `query_power_and_idle_status` / `scan_zone_select_interleaved` | `0.62` / `2.10` us | `3.0` / `4.5` us | `25` / `15` us |
 | **Layer 1** | `redact_text_mixed_4_lines` / `usn_dirty_zone_mask_ac_100` | `2.32` / `10.04` us | `3.13` / `16.0` us | `30` / `60` us |
 | **Layer 1** | `prefix_trie_1k_probes` / `mded05_edge_cache_lookup` | `204.45` / `440.26` us | `300.0` / `650.0` us | `1,000` / `2,000` us |

@@ -6,11 +6,34 @@
 
 ## [Unreleased]
 
+### 新增能力（Added）
+- **74 项基准体系与 Ops/MCP 微基准套件（`benches/baseline.json`、`maint-ops`、`maint-core`、`maint-win32`、`maint-sessions`、`maint-analytics`、`maint-dev`）**：
+  - 新增 `crates/maint-ops/benches/ops_mcp_hotpaths.rs`（`5` 项 MCP/配置热路径基准），并将跨工作区三层基线从 `49` 项扩展至 `74` 项（`3` 项体积 SLA、`50` 项微基准、`14` 项沙箱/CLI、`7` 项只读 LiveHost）。
+  - 在 `maint-dev bench` 强制校验全部 `cargo bench` 指标已登记，将 `just clippy` 与 CI 升级为 `8` 矩阵全特性检查，将 `.ast-grep/rules/no-value-rolling-store.yml` 覆盖扩展至 `benches/**`，新增 `.ast-grep/rules/no-shell-interpreter-spawn.yml`，并收紧 `cargo tree --locked` 依赖隔离断言（`regex`、`ruzstd`、`maint-ops`）。
+- **仓库与门禁忽略目录配置全面收敛（`.gitignore`、`.antigravityignore`、`.gitattributes`、`.editorconfig`、`typos.toml`、`.githooks/pre-commit`、`.github/workflows/ci.yml`、`maint-dev`）**：
+  - 统一规范 Git、IDE 索引、拼写检查、Pre-commit Hook、CI 行尾脚本与 `maint-dev compat` 扫描器对覆盖率、SARIF、Cargo 计时、fuzz 产物及多端 Agent 目录的忽略策略，同时精确保留 `build/winres_embed.rs` 与 `.env.example` 等白名单路径。
+
+### 性能优化（Performance）
+- **去单态化、零分配优化与 Crate 特性精准隔离（`maint-core`、`maint-win32`、`maint-sessions`、`maint-analytics`、`maintd-user`、`maintd-sys`）**：
+  - 对 `RollingStore`（`RollingStoreOps`）、`logging::reader` 与 `walk_kernel_tree_dyn` 完成去单态化瘦身；将常量与路径模板集中收口至 `maint_core::config::catalog`，抽离共享原语 `net_url`、`NdjsonWriterSink`、`DaemonStateHeader` 与 `wait_sys_cycle`，将 `maint.exe` 与 `maintd-user.exe` 体积分别收敛至 `9.40 MB` 与 `4.29 MB`。
+  - 为 `maint-win32`（`win32-admin-com`/`win32-tasks`/`win32-firewall`）、`maint-analytics`（`full-scanners`）与 `maint-sessions`（`legacy-v1-zstd`）建立独立按需特性边界。
+
 ### 架构与变更（Changed）
-- **PR 规范性、Dependabot 与 CI 门禁治理升级（`.github/`、`justfile`）**：
+- **PR 规范性、Dependabot 与 CI 门禁治理升级（`.github/`、`justfile`、`maint-dev`）**：
   - 修复 `.github/labeler.yml` 中 `area: docs` 反向通配误触发问题（`!CHANGELOG.md` 导致 `Cargo.toml` 等 PR 误标 `area: docs`），清理重复 `SECURITY*.md` 规则并补齐 `fuzz/**` 与 `config/governance.rs` 映射。
   - 更新 `.github/PULL_REQUEST_TEMPLATE.md`、`.github/CODEOWNERS` 与 `.github/copilot-instructions.md` 至现行 `target/release-dev`、分包构建（`just build-prod`）、`just review`/`stats` 与 `GovernanceMatrix::default_baseline()` 规范口径。
   - 加固 `.github/workflows/pr-review.yml`（补充 `fetch-depth: 0`、切换 `release-dev` 构建、内置纯 Python Clippy→SARIF 2.1.0 转换以根治 Windows `clippy-sarif` 缺 `unzip` 报错、`unsafe-review` 自动标签与 Dependabot 免噪音提醒），在 `.github/dependabot.yml` 将 `windows*` 归组并暂忽略 `>= 0.100.0` 断代升级，并在 `.github/workflows/ci.yml` 与 `just workflow-audit` 加入零依赖 `pwsh` 脚本 AST 校验及覆盖率特性对齐。
+  - 抽取 `maint-dev` 共享 `sarif.rs` 与 `git_util.rs` 模块消除重复实现。
+
+### 问题修复（Fixed）
+- **CI 特性幂集组合与 Fuzz 锁文件修复（`maint-analytics`、`fuzz/Cargo.lock`、`maint-dev`）**：
+  - 在 `crates/maint-analytics/src/lib.rs` 为 `sessions_pipeline`（`sqlite-sessions + full-scanners`）与 `plan_engine`（`sqlite-sessions + dedup + full-scanners`）补齐联合特性门控，修复 `cargo hack check --feature-powerset --depth 2` 在部分特征组合下的编译失败。
+  - 同步刷新 `fuzz/Cargo.lock`（移除过期 `ruzstd` 关联）并在 `maint-dev release` 流程接入 `fuzz/Cargo.lock` 自动离线同步。
+  - 补充 `maint-dev` 中 `sarif.rs`、`git_util.rs` 与 `compat/scanners.rs` 忽略目录的单测覆盖，保障 CI 覆盖率稳定高于 52% 红线。
+
+### 文档完善（Documentation）
+- **双语版本与 74 项基准说明同步（`AGENTS.md`、`README*.md`、`docs/README*.md`、`docs/benchmarking*.md`）**：
+  - 同步更新中英双语发行下载链接、`benches/baseline.json` `74` 项分层指标与最新剥离态 PE32+ 二进制体积基线。
 
 ## [2.4.2] - 2026-12-11
 

@@ -13,7 +13,7 @@ Read-only by default, reversible on disk, and native to any MCP 2.0 coding agent
 
 **[Docs](docs/README.md)** &nbsp;·&nbsp; **[Quick start](#quick-start)** &nbsp;·&nbsp; **[Changelog](CHANGELOG.md)** &nbsp;·&nbsp; **[For AI Agents](AGENTS.md)** &nbsp;·&nbsp; **[Security](SECURITY.md)** &nbsp;·&nbsp; **English** · [简体中文](README.zh-CN.md)
 
-<sub>Last Verified: 2026-12-12 (`v2.4.2`) · Release: [`v2.4.2`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v2.4.2) · [Download `maint-v2.4.2-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.4.2/maint-v2.4.2-win64.zip) · [SHA256SUMS](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.4.2/SHA256SUMS-v2.4.2.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.4.2/maint-v2.4.2-sbom.cdx.json)</sub>
+<sub>Last Verified: 2026-12-12 (`v2.5.0`) · Release: [`v2.5.0`](https://github.com/guilingzhouyi-creator/Maint/releases/tag/v2.5.0) · [Download `maint-v2.5.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.5.0/maint-v2.5.0-win64.zip) · [SHA256SUMS](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.5.0/SHA256SUMS-v2.5.0.txt) · [CycloneDX SBOM](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.5.0/maint-v2.5.0-sbom.cdx.json)</sub>
 
 </div>
 
@@ -37,9 +37,9 @@ If you run a single stock Windows VM with no background agents, heavy build cach
 
 ## Quick start
 
-**1 · Download** [`maint-v2.4.2-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.4.2/maint-v2.4.2-win64.zip) and [`SHA256SUMS-v2.4.2.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.4.2/SHA256SUMS-v2.4.2.txt) from [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases), and extract into a dedicated home folder such as `C:\Maintenance`.
+**1 · Download** [`maint-v2.5.0-win64.zip`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.5.0/maint-v2.5.0-win64.zip) and [`SHA256SUMS-v2.5.0.txt`](https://github.com/guilingzhouyi-creator/Maint/releases/download/v2.5.0/SHA256SUMS-v2.5.0.txt) from [GitHub Releases](https://github.com/guilingzhouyi-creator/Maint/releases), and extract into a dedicated home folder such as `C:\Maintenance`.
 
-<sub>Verify SLSA provenance with `gh attestation verify maint-v2.4.2-win64.zip -R guilingzhouyi-creator/Maint`. Maint keeps networking neutral (`enabled = false`) and all paths machine-agnostic out of the box—your host overrides live strictly in `<MAINT_HOME>\config\*.local.json` and survive upgrades untouched.</sub>
+<sub>Verify SLSA provenance with `gh attestation verify maint-v2.5.0-win64.zip -R guilingzhouyi-creator/Maint`. Maint keeps networking neutral (`enabled = false`) and all paths machine-agnostic out of the box—your host overrides live strictly in `<MAINT_HOME>\config\*.local.json` and survive upgrades untouched.</sub>
 
 **2 · Discover your workstation** cleanly (read-only; modifies nothing outside `<MAINT_HOME>`):
 
@@ -202,11 +202,11 @@ Every capability is exposed with strict JSON schemas, token-compact reporting, a
 
 ## Strict governance contract & 3-layer benchmarks
 
-`CURRENT_COMPAT_BUDGET` (`v1.2.0-strict-governance`) enforces **`0`** Serde aliases, **`0`** CLI aliases, **`0`** unannotated dual-read fallbacks, and **`0`** machine/proxy coupling via `maint-dev compat gate`, backed by automated diff review (`maint-dev review`) and cumulative quantitative tracking (`maint-dev stats`). [`benches/baseline.json`](benches/baseline.json) (`2026-12-11T03:44:42Z`, `LTO = fat`, `opt-level = "z"`, stripped PE32+) anchors 49 3-layer metrics:
+`CURRENT_COMPAT_BUDGET` (`v1.2.0-strict-governance`) enforces **`0`** Serde aliases, **`0`** CLI aliases, **`0`** unannotated dual-read fallbacks, and **`0`** machine/proxy coupling via `maint-dev compat gate`, backed by automated diff review (`maint-dev review`) and cumulative quantitative tracking (`maint-dev stats`). [`benches/baseline.json`](benches/baseline.json) (`2026-12-12T04:55:00Z`, `LTO = fat`, `opt-level = "z"`, stripped PE32+) anchors 74 3-layer metrics:
 
 | Layer | Target / Metric | Baseline | Hard SLA Ceiling | Protected Critical Path |
 | :--- | :--- | ---: | ---: | :--- |
-| Binary | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **10.25 / 4.74 / 2.29 MB** | 10.44 / 5.95 / 3.48 MB | Isolated stripped PE32+ (`10,250,752` / `4,737,024` / `2,294,784` B) |
+| Binary | `maint.exe` / `maintd-user.exe` / `maintd-sys.exe` | **9.40 / 4.29 / 2.29 MB** | 10.44 / 5.60 / 3.48 MB | Isolated stripped PE32+ (`9,398,272` / `4,290,560` / `2,294,784` B) |
 | Micro | `query_power_and_idle_status` | **0.62 us** | 25 us | AC/battery, fullscreen & `KUSER_SHARED_DATA` clock |
 | Micro | `scan_zone_select_interleaved` | **2.10 us** | 15 us | 4-zone TTL + cached `Aho-Corasick` USN dirty mask |
 | Micro | `query_os_memory_quick` | **24.45 us** | 150 us | Handles, threads, commit peak & system cache |
@@ -217,7 +217,7 @@ Every capability is exposed with strict JSON schemas, token-compact reporting, a
 | CLI / MCP | `--help` / `schema audit` / `mcp-serve` | **26.59 / 25.31 / 28.67 ms** | 150 / 150 / 200 ms | Cold-start CLI & JSON-RPC 2.0 `initialize` + `tools/list` |
 | Sandbox / Live | `plan --target clean` / `governor --once --dry-run` / `audit --scope Quick` | **270.94 / 801.96 / 855.31 ms** | 1,200 / 2,200 / 2,000 ms | Native UTF-16 `NtQueryDirectoryFileEx` + 500 ms PDH overlap |
 
-See [`docs/benchmarking.md`](docs/benchmarking.md) for all 49 metrics, cumulative ratchet ledgers (`maint-dev stats`), and anti-flake tolerances.
+See [`docs/benchmarking.md`](docs/benchmarking.md) for all 74 metrics, cumulative ratchet ledgers (`maint-dev stats`), and anti-flake tolerances.
 
 ---
 
@@ -241,7 +241,7 @@ See [`docs/benchmarking.md`](docs/benchmarking.md) for all 49 metrics, cumulativ
 | [`docs/config-driven-architecture.md`](docs/config-driven-architecture.md) | **Neutral Defaults, Overlays, Network Stacks & Kernel Pools** ([中文版](docs/config-driven-architecture.zh-CN.md)) |
 | [`docs/win32-kernel-internals.md`](docs/win32-kernel-internals.md) | **Dual-IL, NT/MFT/USN, WOF, VHDX, `icu.dll` & SIMD Internals** ([中文版](docs/win32-kernel-internals.zh-CN.md)) |
 | [`docs/agent-telemetry-contract.md`](docs/agent-telemetry-contract.md) | **CLI, Open Bus, MCP 2.0 Schemas & 22 `CON-*` Constraints** ([中文版](docs/agent-telemetry-contract.zh-CN.md)) |
-| [`docs/compat-policy.md`](docs/compat-policy.md) · [`docs/benchmarking.md`](docs/benchmarking.md) | **Strict CompatGate Ratchet, Diff Review & 49-Metric Benchmarking** ([兼容性](docs/compat-policy.zh-CN.md) · [基准指南](docs/benchmarking.zh-CN.md)) |
+| [`docs/compat-policy.md`](docs/compat-policy.md) · [`docs/benchmarking.md`](docs/benchmarking.md) | **Strict CompatGate Ratchet, Diff Review & 74-Metric Benchmarking** ([兼容性](docs/compat-policy.zh-CN.md) · [基准指南](docs/benchmarking.zh-CN.md)) |
 | [`docs/evolution-and-architecture.md`](docs/evolution-and-architecture.md) | **Architecture Evolution Chronicle (`v0.1.0 – v2.4.0`)** ([中文版](docs/evolution-and-architecture.zh-CN.md)) |
 | [`CHANGELOG.md`](CHANGELOG.md) · [`CHANGELOG.zh-CN.md`](CHANGELOG.zh-CN.md) | **Bilingual Release Notes & History** |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SECURITY.md`](SECURITY.md) · [`SUPPORT.md`](SUPPORT.md) · [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md) | **Contributor Gates, Security Boundaries & Community Support** ([贡献指南](CONTRIBUTING.zh-CN.md) · [安全策略](SECURITY.zh-CN.md) · [支持与交流](SUPPORT.zh-CN.md)) |

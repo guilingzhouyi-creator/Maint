@@ -62,10 +62,13 @@ jobs:
           actionlint
           cargo check --manifest-path fuzz/Cargo.toml --bins
           cargo tree --locked -p maint-core --all-features | (! grep -E -q '(^| )(windows|windows-sys|winreg) ')
-          cargo tree --locked -p maintd-user --no-default-features | (! grep -E -q '(^| )(maint-sessions|rusqlite|libsqlite3-sys|zstd|blake3|fastcdc) ')
-          cargo tree --locked -p maintd-user --features mimalloc-alloc | (! grep -E -q '(^| )(maint-sessions|rusqlite|libsqlite3-sys|zstd|blake3|fastcdc) ')
-          cargo tree --locked -p maintd-sys --all-features | (! grep -E -q '(^| )(maint-analytics|maint-sessions|rusqlite|rayon|zstd|blake3) ')
-          cargo tree --locked -p maint-cli --features mimalloc-alloc --edges normal | (! grep -E -q '(^| )(maint-dev|parking_lot) ')
+          cargo tree --locked -p maint-analytics --no-default-features | (! grep -E -q '(^| )(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|regex) ')
+          cargo tree --locked -p maintd-user --no-default-features | (! grep -E -q '(^| )(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|parking_lot|regex) ')
+          cargo tree --locked -p maintd-user --features mimalloc-alloc | (! grep -E -q '(^| )(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|parking_lot|regex) ')
+          cargo tree --locked -p maintd-sys --all-features | (! grep -E -q '(^| )(maint-analytics|maint-sessions|rusqlite|rayon|zstd|ruzstd|blake3) ')
+          cargo tree --locked -p maintd-sys --features mimalloc-alloc | (! grep -E -q '(^| )(maint-analytics|maint-sessions|rusqlite|rayon|zstd|ruzstd|blake3|regex) ')
+          cargo tree --locked -p maint-ops --edges normal | (! grep -E -q '(^| )(maint-cli|maint-dev|ruzstd) ')
+          cargo tree --locked -p maint-cli --features mimalloc-alloc --edges normal | (! grep -E -q '(^| )(maint-dev|parking_lot|ruzstd) ')
           dup_crates="$(cargo tree -d --locked --edges normal --depth 0 --prefix none --format '{p}' | awk '{print $1}' | sort -u | grep -Ev '^syn$' || true)"
           if [ -n "$dup_crates" ]; then
             echo "::error::Unexpected duplicate crate versions in Cargo.lock: $dup_crates"
@@ -73,7 +76,14 @@ jobs:
           fi
           python3 - <<'PY'
           import pathlib, re, sys
-          lf_exts = {'.rs', '.toml', '.yml', '.yaml', '.md', '.json', '.sh'}
+          lf_exts = {'.rs', '.toml', '.yml', '.yaml', '.md', '.json', '.sarif', '.sh'}
+          ignore_parts = {
+              '.git', 'target', 'dist', 'coverage', '.coverage', 'llvm-cov-target',
+              'logs', 'reports', 'quarantine', 'parity-tmp', '.sandbox', 'test-sandbox',
+              '.vscode', '.idea', '.vs', '.agents', '.antigravity', '.claude',
+              '.codex', '.cursor', '.gemini', '.kiro', '.opencode', '.trae', '.windsurf',
+              'corpus', 'artifacts',
+          }
           sha_pin_re = re.compile(r'^\s*(?:-\s*)?uses:\s*([^\s#]+)')
           pinned_re = re.compile(r'^[^@]+@[0-9a-f]{40}$')
           bad = []
@@ -90,10 +100,12 @@ jobs:
           for p in pathlib.Path('.').rglob('*'):
               if not p.is_file():
                   continue
-              if any(part in {'.git', 'target', 'dist'} for part in p.parts):
+              if any(part in ignore_parts or part.startswith(('mutants.out', 'target-')) for part in p.parts):
+                  continue
+              if len(p.parts) >= 2 and p.parts[0] == 'fuzz' and p.parts[1] == 'target':
                   continue
               is_hook = len(p.parts) >= 2 and p.parts[0] == '.githooks'
-              if is_hook or p.suffix.lower() in lf_exts or p.name in {'justfile', '.editorconfig', '.gitattributes'}:
+              if is_hook or p.suffix.lower() in lf_exts or p.name in {'justfile', '.editorconfig', '.gitattributes', '.gitignore', '.antigravityignore'}:
                   if b'\r\n' in p.read_bytes():
                       bad.append(f'{p}: CRLF line endings violate .gitattributes LF policy')
           if bad:
@@ -218,10 +230,12 @@ jobs:
           if ($bad.Count -gt 0) { throw ($bad -join "`n") }
           Write-Output 'pwsh AST check passed across all workflows'
 
-      - name: Run 6-matrix zero-panic Clippy gate
+      - name: Run 8-matrix zero-panic Clippy gate
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p maint-core --features testing --all-targets -- -D warnings
+          cargo clippy -p maint-sessions --no-default-features --features sqlite-sessions --all-targets -- -D warnings
+          cargo clippy -p maint-analytics --no-default-features --features telemetry-digest --all-targets -- -D warnings
           cargo clippy -p maint-cli --features mimalloc-alloc --all-targets -- -D warnings
           cargo clippy -p maint-dev --features mimalloc-alloc --all-targets -- -D warnings
           cargo clippy -p maintd-user --features mimalloc-alloc --all-targets -- -D warnings

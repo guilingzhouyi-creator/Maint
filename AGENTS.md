@@ -1,6 +1,6 @@
 # AI Agent Repository Guide — `Maint` (`AGENTS.md`)
 
-[Docs Hub](docs/README.md) · [Agent Guide (EN)](docs/agent-guide.md) · [导读 (zh-CN)](docs/agent-guide.zh-CN.md) · [Telemetry & MCP Contract](docs/agent-telemetry-contract.md) · Last Verified: 2026-12-12 (`v2.4.0`)
+[Docs Hub](docs/README.md) · [Agent Guide (EN)](docs/agent-guide.md) · [导读 (zh-CN)](docs/agent-guide.zh-CN.md) · [Telemetry & MCP Contract](docs/agent-telemetry-contract.md) · Last Verified: 2026-12-12 (`v2.5.0`)
 
 `Maint` is a Windows 10/11 x64 Pure-Rust host maintenance, storage optimization, telemetry, network/timezone orchestration, and local governance suite with an AI-agent CLI and cold-start stdio MCP 2.0 server (`policy.json` / `network.json` / `logging-policy.json` default neutral; host overrides belong in `<MAINT_HOME>\config\*.local.json` including `catalog-overrides.local.json`, with `.bak` snapshots isolated in `<out_dir>\backups\config\`).
 
@@ -25,7 +25,7 @@
 - `crates/maint-cli`: Thin CLI frontend (`maint.exe`, zero-dep `cli_parser` + streaming + concurrent stdio MCP 2.0 runtime).
 - `crates/maint-dev`: Non-production developer tooling crate (`maint-dev.exe`, `compat/`, `bench`, `review`, `audit_ledger`/`stats`, `changelog`, `git`, `release`).
 - `crates/maintd-user` & `crates/maintd-sys`: Windowless Dual-IL background daemons (`maintd-user` split across `cli`/`state`/`governor_tick`/`tz_proxy_tick`/`task_watch`/`companion_loop`, `maintd-sys` split across `cli`/`state`/`rescue`/`main`).
-- `benches/baseline.json` (49-metric 3-layer baseline) · `docs/` ([evolution](docs/evolution-and-architecture.md), [config](docs/config-driven-architecture.md), [win32](docs/win32-kernel-internals.md), [benchmarking](docs/benchmarking.md), `releases/`) · `.github/workflows/`.
+- `benches/baseline.json` (74-metric 3-layer baseline) · `docs/` ([evolution](docs/evolution-and-architecture.md), [config](docs/config-driven-architecture.md), [win32](docs/win32-kernel-internals.md), [benchmarking](docs/benchmarking.md), `releases/`) · `.github/workflows/`.
 
 ## 3. Non-Negotiable Engineering Invariants
 

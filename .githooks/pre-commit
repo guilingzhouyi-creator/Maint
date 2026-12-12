@@ -16,8 +16,8 @@ if [ -z "$STAGED" ]; then
     exit 0
 fi
 
-# 1. Block binaries, PDBs, build directories, backup/tmp residue, and host-local overlays
-FORBIDDEN="$(printf '%s\n' "$STAGED" | grep -E -i '(\.(exe|pdb|dll|bak|tmp-sync|old-sync)$|\.local\.json$|^target/|^dist/)' || true)"
+# 1. Block binaries, PDBs, build/coverage/report directories, backup/tmp residue, and host-local overlays
+FORBIDDEN="$(printf '%s\n' "$STAGED" | grep -Ev '^\.env\.example$' | grep -E -i '(\.(exe|pdb|dll|lib|exp|ilk|bak|tmp-sync|old-sync|profraw|profdata|sarif|lcov|maintpack|sqlite|sqlite-wal|sqlite-shm)$|\.local\.json$|^(\.mcp\.json$|\.env($|\.)|lcov\.info$|compat-summary\.md$|bench-report|cargo-timing|target/|target-.*/|dist/|fuzz/(target|corpus|artifacts)/|mutants\.out|coverage/|\.coverage/|llvm-cov-target/|logs/|reports/|quarantine/|parity-tmp/|\.sandbox/|test-sandbox/|\.vscode/|\.idea/|\.vs/|\.agents/|\.antigravity/|\.claude/|\.codex/|\.cursor/|\.gemini/|\.kiro/|\.opencode/|\.trae/|\.windsurf/))' || true)"
 if [ -n "$FORBIDDEN" ]; then
     echo "pre-commit: forbidden artifact or host-local overlay staged:" >&2
     echo "$FORBIDDEN" >&2
@@ -30,7 +30,7 @@ if command -v python3 >/dev/null 2>&1 && python3 --version >/dev/null 2>&1; then
 import os, pathlib, re, sys
 
 uri_re = re.compile(r'\]\(file:///|file:///(?:[A-Za-z]:[/\\]|Users/|home/|root/|mnt/|wsl)')
-lf_exts = {'.rs', '.toml', '.yml', '.yaml', '.md', '.json', '.sh'}
+lf_exts = {'.rs', '.toml', '.yml', '.yaml', '.md', '.json', '.sarif', '.sh'}
 uri_exts = {'.md', '.yml', '.yaml', '.toml', '.ps1', '.sh', '.py'}
 ws_exts = {'.rs', '.toml', '.yml', '.yaml', '.json', '.ps1', '.sh'}
 bilingual_roots = {'README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'CODE_OF_CONDUCT.md', 'SUPPORT.md', 'CHANGELOG.md'}
@@ -57,7 +57,7 @@ for rel in staged:
 
     ext = p.suffix.lower()
     is_hook = rel.startswith('.githooks/')
-    if is_hook or ext in lf_exts or p.name in {'justfile', '.editorconfig', '.gitattributes'}:
+    if is_hook or ext in lf_exts or p.name in {'justfile', '.editorconfig', '.gitattributes', '.gitignore', '.antigravityignore'}:
         if b'\r\n' in raw:
             bad.append(f'{rel}: CRLF line endings violate .gitattributes LF policy')
     if ext in uri_exts and uri_re.search(txt):
