@@ -20,6 +20,6 @@ Describe what changed and why. Link related issues (e.g., `Fixes #123` or `Close
 
 ## Verification Gate
 
-- [ ] `.\target\release\maint-dev.exe git preflight --full` (`fmt`, multi-matrix `clippy`, `nextest`, `doc` tests, `cargo deny check`, `changelog lint`, `docs-verify`)
-- [ ] `cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc && cargo build --release --locked -p maintd-user --bin maintd-user -p maintd-sys --bin maintd-sys --features mimalloc-alloc && cargo build --profile release-dev --locked -p maint-dev --bin maint-dev --features mimalloc-alloc`
-- [ ] `.\target\release\maint-dev.exe bench --sandbox-only --skip-micro --exe-path .\target\release\maint.exe`
+- [ ] `.\target\release-dev\maint-dev.exe git preflight --full` (or `just preflight`: `fmt`, 6-matrix `clippy`, `doc`, `nextest`, `cargo-deny`, `compat gate`, `changelog lint`, `docs-verify`, `ast-audit`, `workflow-audit`)
+- [ ] `just build-prod && just build-dev` (strict per-package isolated builds; never merge `maintd-user` features)
+- [ ] `.\target\release-dev\maint-dev.exe review --base origin/main --format md` (`just review`) and `.\target\release-dev\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe` (`just stats` for trajectory tracking)

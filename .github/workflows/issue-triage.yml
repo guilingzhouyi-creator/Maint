@@ -73,8 +73,8 @@ jobs:
 
             if (compRaw.includes('maint-core')) toAdd.add('area: core');
             if (compRaw.includes('maint-win32') || compRaw.includes('defender') || compRaw.includes('wmi')) toAdd.add('area: win32');
-            if (compRaw.includes('maint-analytics') || compRaw.includes('autogc') || compRaw.includes('audit')) toAdd.add('area: analytics');
-            if (compRaw.includes('maint-cli') || compRaw.includes('mcp')) toAdd.add('area: cli');
+            if (compRaw.includes('maint-analytics') || compRaw.includes('maint-sessions') || compRaw.includes('autogc') || compRaw.includes('audit')) toAdd.add('area: analytics');
+            if (compRaw.includes('maint-ops') || compRaw.includes('maint-cli') || compRaw.includes('maint-dev') || compRaw.includes('mcp')) toAdd.add('area: cli');
             if (compRaw.includes('maintd-') || compRaw.includes('daemon')) toAdd.add('area: daemons');
             if (compRaw.includes('bench') || compRaw.includes('binary size') || compRaw.includes('microbenchmark') || compRaw.includes('sandboxcli') || compRaw.includes('livehost')) {
               toAdd.add('area: bench');

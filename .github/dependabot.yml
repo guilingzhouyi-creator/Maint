@@ -7,8 +7,22 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 10
+    commit-message:
+      prefix: "build(deps)"
+    ignore:
+      # `winreg 0.56` and `tempfile 3.27` still depend on `windows-sys ^0.61`;
+      # jumping `windows`/`windows-sys` to >=0.100 triggers duplicate-crate bans and breaking BSTR API shifts.
+      - dependency-name: "windows"
+        versions: [">= 0.100.0"]
+      - dependency-name: "windows-sys"
+        versions: [">= 0.100.0"]
     groups:
+      windows-rs:
+        patterns:
+          - "windows*"
       cargo-minor-patch:
+        exclude-patterns:
+          - "windows*"
         update-types:
           - "minor"
           - "patch"
@@ -22,6 +36,8 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    commit-message:
+      prefix: "build(deps)"
     labels:
       - "dependencies"
       - "ci"

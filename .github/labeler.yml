@@ -40,8 +40,12 @@
   - changed-files:
       - any-glob-to-any-file:
           - "docs/**"
-          - "*.md"
-          - "!CHANGELOG.md"
+          - "README*.md"
+          - "AGENTS.md"
+          - "CONTRIBUTING*.md"
+          - "SECURITY*.md"
+          - "SUPPORT*.md"
+          - "CODE_OF_CONDUCT*.md"
 
 "area: ci":
   - changed-files:
@@ -49,6 +53,7 @@
           - ".github/**"
           - ".githooks/**"
           - ".config/**"
+          - "fuzz/**"
           - ".editorconfig"
           - "cliff.toml"
           - "clippy.toml"
@@ -106,10 +111,10 @@
           - "crates/maint-dev/src/compat/**"
           - "crates/maint-analytics/src/audit/rules.rs"
           - "crates/maint-analytics/tests/ssot_drift.rs"
+          - "crates/maint-core/src/config/governance.rs"
           - "clippy.toml"
           - "osv-scanner.toml"
           - "deny.toml"
-          - "SECURITY*.md"
           - "SECURITY*.md"
 
 "dependencies":

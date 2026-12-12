@@ -58,6 +58,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install Rust stable toolchain
@@ -86,7 +87,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $prev = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
-          cargo clippy --workspace --all-targets --features "maint-core/testing,maint-cli/mimalloc-alloc,maint-dev/mimalloc-alloc" --message-format=json > clippy.json
+          cargo clippy --workspace --all-targets --features "maint-core/testing,maint-cli/testing,maint-cli/mimalloc-alloc,maint-dev/mimalloc-alloc,maintd-user/mimalloc-alloc,maintd-sys/mimalloc-alloc" --message-format=json > clippy.json
           $clippyRc = $LASTEXITCODE
           $ErrorActionPreference = $prev
           cmd /c "clippy-sarif < clippy.json > clippy-results.sarif"
@@ -107,6 +108,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install Rust stable toolchain
@@ -127,16 +129,16 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo build --locked -p maint-dev --bin maint-dev
+          cargo build --profile release-dev --locked -p maint-dev --bin maint-dev --features mimalloc-alloc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $prev = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
-          .\target\debug\maint-dev.exe compat gate --sarif compat-results.sarif --markdown-out compat-summary.md --format json | Out-Null
+          .\target\release-dev\maint-dev.exe compat gate --sarif compat-results.sarif --markdown-out compat-summary.md --format json | Out-Null
           $gateRc = $LASTEXITCODE
           $revRc = 0
           if (-not [string]::IsNullOrWhiteSpace($env:BASE_REF)) {
             git fetch origin $env:BASE_REF --depth=1 | Out-Null
-            .\target\debug\maint-dev.exe review --base "origin/$($env:BASE_REF)" --sarif review-results.sarif --md review-summary.md --format json | Out-Null
+            .\target\release-dev\maint-dev.exe review --base "origin/$($env:BASE_REF)" --sarif review-results.sarif --md review-summary.md --format json | Out-Null
             $revRc = $LASTEXITCODE
           }
           $ErrorActionPreference = $prev
@@ -199,8 +201,8 @@ jobs:
             }
 
             // 2. Governance SSOT parity & benchmark reminders
-            if (names.some(f => f.includes('audit/rules.rs') || f.includes('governance-matrix.json'))) {
-              notes.push('Detected `CON-*` rule / `governance-matrix.json` change: `ssot_drift` gate must pass.');
+            if (names.some(f => f.includes('audit/rules.rs') || f.includes('config/governance.rs'))) {
+              notes.push('Detected `CON-*` rule / `GovernanceMatrix` SSOT change: `ssot_drift` gate must pass.');
             }
             if (names.some(f => f.includes('benches/'))) {
               labelsToAdd.add('benchmark');
@@ -208,7 +210,8 @@ jobs:
             }
 
             // 3. Bilingual Changelog & security-boundary labeling
-            if (names.some(f => f.startsWith('crates/'))) {
+            const isDependabot = (pr.user && pr.user.login === 'dependabot[bot]') || String(pr.title || '').startsWith('build(deps)');
+            if (!isDependabot && names.some(f => f.startsWith('crates/'))) {
               if (!nameSet.has('CHANGELOG.md')) {
                 notes.push('Code under `crates/` changed without editing `CHANGELOG.md` `[Unreleased]` (add user-visible Added/Fixed/Performance/Changed bullets or run `maint-dev changelog sync --approve`).');
               }
@@ -275,6 +278,7 @@ jobs:
             }
             if (addedUnsafe > 0) {
               labelsToAdd.add('security-boundary');
+              labelsToAdd.add('unsafe-review');
               notes.push(`PR adds **${addedUnsafe}** line(s) containing \`unsafe\` — compiler enforces \`// SAFETY:\` comments (\`undocumented_unsafe_blocks = deny\`).`);
             }
             if (addedAllow > 0) {

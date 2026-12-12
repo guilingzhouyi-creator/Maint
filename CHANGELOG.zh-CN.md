@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 架构与变更（Changed）
+- **PR 规范性、Dependabot 与 CI 门禁治理升级（`.github/`、`justfile`）**：
+  - 修复 `.github/labeler.yml` 中 `area: docs` 反向通配误触发问题（`!CHANGELOG.md` 导致 `Cargo.toml` 等 PR 误标 `area: docs`），清理重复 `SECURITY*.md` 规则并补齐 `fuzz/**` 与 `config/governance.rs` 映射。
+  - 更新 `.github/PULL_REQUEST_TEMPLATE.md`、`.github/CODEOWNERS` 与 `.github/copilot-instructions.md` 至现行 `target/release-dev`、分包构建（`just build-prod`）、`just review`/`stats` 与 `GovernanceMatrix::default_baseline()` 规范口径。
+  - 加固 `.github/workflows/pr-review.yml`（补充 `fetch-depth: 0`、切换 `release-dev` 构建、`unsafe-review` 自动标签与 Dependabot 免噪音提醒），在 `.github/dependabot.yml` 将 `windows*` 归组并暂忽略与 `winreg`/`tempfile` 冲突的 `>= 0.100.0` 断代升级，并在 `.github/workflows/ci.yml` 与 `just workflow-audit` 加入零依赖 `pwsh` 脚本 AST 校验。
+
 ## [2.4.2] - 2026-12-11
 
 ### 问题修复（Fixed）
