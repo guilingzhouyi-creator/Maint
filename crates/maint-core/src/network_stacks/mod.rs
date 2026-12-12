@@ -377,21 +377,15 @@ fn validate_loopback_proxy_url_if_set(ctx: &str, raw: &str) -> Result<()> {
         return Ok(());
     }
     validate_no_ctrl_or_traversal(ctx, trimmed, false)?;
-    let lower = trimmed.to_ascii_lowercase();
-    if !(lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("socks5://"))
-    {
+    let has_scheme = (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"))
+        || (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://"))
+        || (trimmed.len() >= 9 && trimmed[..9].eq_ignore_ascii_case("socks5://"));
+    if !has_scheme {
         return Err(MaintError::InvalidConfig(format!(
             "{ctx}: proxy URL `{trimmed}` must start with http://, https://, socks5://, or be auto_upstream"
         )));
     }
-    let after_scheme = lower.split_once("://").map(|(_, rest)| rest).unwrap_or("");
-    let host_port = after_scheme.split('/').next().unwrap_or("");
-    let is_loopback = host_port.starts_with("127.0.0.1")
-        || host_port.starts_with("localhost")
-        || host_port.starts_with("[::1]");
-    if !is_loopback {
+    if !crate::net_url::is_loopback_url(trimmed, true) {
         return Err(MaintError::InvalidConfig(format!(
             "{ctx}: Medium-IL third-party proxy URL `{trimmed}` must target loopback (127.0.0.1/localhost/[::1])"
         )));
@@ -437,8 +431,10 @@ pub fn validate_network_stack_spec(
         validate_no_ctrl_or_traversal(&format!("{actx}.alias_exe"), &alias.alias_exe, true)?;
         let src_leaf = binary_leaf_raw(&alias.source_exe);
         let dst_leaf = binary_leaf_raw(&alias.alias_exe);
-        if !src_leaf.to_ascii_lowercase().ends_with(".exe")
-            || !dst_leaf.to_ascii_lowercase().ends_with(".exe")
+        if src_leaf.len() < 4
+            || !src_leaf.as_bytes()[src_leaf.len() - 4..].eq_ignore_ascii_case(b".exe")
+            || dst_leaf.len() < 4
+            || !dst_leaf.as_bytes()[dst_leaf.len() - 4..].eq_ignore_ascii_case(b".exe")
         {
             return Err(MaintError::InvalidConfig(format!(
                 "{actx}: source_exe and alias_exe must target .exe executables"

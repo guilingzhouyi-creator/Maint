@@ -1,7 +1,20 @@
 use maint_core::error::{MaintError, Result};
 use maint_core::sync::read_json_no_bom;
 use maint_core::{truncate_chars_ellipsis, validate_reports_kind_section, OutPaths};
+use serde::Serialize;
 use serde_json::{json, Value};
+
+#[derive(Serialize)]
+struct OkEnvelope<'a, T: ?Sized + Serialize> {
+    ok: bool,
+    #[serde(flatten)]
+    body: &'a T,
+}
+
+#[inline]
+fn serialize_ok_envelope<T: ?Sized + Serialize>(body: &T) -> Result<Value> {
+    Ok(serde_json::to_value(OkEnvelope { ok: true, body })?)
+}
 use std::io::Read as _;
 use std::path::Path;
 #[cfg(feature = "telemetry-digest")]
@@ -180,13 +193,7 @@ fn query_gc_section(main_dir: &Path, out_dir: &Path, req: &TelemetryQueryReq<'_>
             "insights": an.insights,
             "summary": an.summary,
         }),
-        "all" => {
-            let mut val = serde_json::to_value(an)?;
-            if let Some(m) = val.as_object_mut() {
-                m.insert("ok".to_owned(), Value::Bool(true));
-            }
-            val
-        }
+        "all" => serialize_ok_envelope(&an)?,
         _ => json!({ "ok": true, "summary": an.summary, "insights": an.insights }),
     };
     Ok(v)
@@ -239,13 +246,7 @@ fn query_memcache_section(
             "insights": an.insights,
             "nextActions": an.next_actions,
         }),
-        "all" => {
-            let mut val = serde_json::to_value(an)?;
-            if let Some(m) = val.as_object_mut() {
-                m.insert("ok".to_owned(), Value::Bool(true));
-            }
-            val
-        }
+        "all" => serialize_ok_envelope(&an)?,
         _ => json!({
             "ok": true,
             "hours": hours,
@@ -491,13 +492,7 @@ pub fn query_telemetry_report(
                     "ok": true,
                     "schema": wire_standards::build_telemetry_json_schema_2020_12(),
                 }),
-                "all" => {
-                    let mut val = serde_json::to_value(d.as_ref())?;
-                    if let Some(m) = val.as_object_mut() {
-                        m.insert("ok".to_owned(), Value::Bool(true));
-                    }
-                    val
-                }
+                "all" => serialize_ok_envelope(d.as_ref())?,
                 _ => json!({
                     "ok": true,
                     "generatedAtUtc": d.generated_at_utc,

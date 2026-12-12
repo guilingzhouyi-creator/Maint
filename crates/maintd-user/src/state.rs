@@ -19,7 +19,6 @@ use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::{now_iso_utc, TzSwitchStabilizer};
 use maint_win32::daemon_rt::{read_prev_daemon_meta, write_daemon_state_json};
-use maint_win32::is_pid_alive_fast;
 use maint_win32::network_win::{
     append_user_log_cfg, append_user_log_for_home, invalidate_winhttp_sessions,
     reconcile_inactive_cascade_state, restore_cascade_env_and_tz,
@@ -29,18 +28,12 @@ use maint_win32::network_win::{
 use maint_win32::os_env::write_maint_event;
 use maint_win32::sys_info::query_os_boot_and_uptime;
 use maint_win32::tz_lookup::query_current_windows_tz;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct AutoGcActiveLockMeta {
-    pid: u32,
-}
 
 struct UserStateSnap<'a> {
     uptime_sec: u64,
@@ -74,15 +67,8 @@ fn slice_is_empty<T>(s: &[T]) -> bool {
 
 #[derive(Serialize)]
 struct UserStateRecord<'a> {
-    schema: u8,
-    daemon: &'static str,
-    version: &'static str,
-    il: &'static str,
-    pid: u32,
-    ts: String,
-    #[serde(rename = "uptimeSec")]
-    uptime_sec: u64,
-    status: &'a str,
+    #[serde(flatten)]
+    header: maint_win32::daemon_rt::DaemonStateHeader<'a>,
     #[serde(rename = "proxyActive")]
     proxy_active: bool,
     #[serde(rename = "proxyOnline")]
@@ -93,26 +79,8 @@ struct UserStateRecord<'a> {
     target_win_tz: Option<&'a str>,
     #[serde(rename = "currentWinTz")]
     current_win_tz: String,
-    #[serde(rename = "bootTimeUtc")]
-    boot_time_utc: &'a str,
-    #[serde(rename = "cleanShutdown")]
-    clean_shutdown: bool,
-    #[serde(rename = "lastCleanShutdownUtc")]
-    last_clean_shutdown_utc: Option<&'a str>,
-    #[serde(rename = "lastWakeUtc")]
-    last_wake_utc: Option<&'a str>,
     #[serde(rename = "uncleanRestartDetected")]
     unclean_restart_detected: bool,
-    #[serde(rename = "configGeneration")]
-    config_generation: u64,
-    #[serde(rename = "portsGeneration")]
-    ports_generation: u64,
-    #[serde(rename = "auxGeneration")]
-    aux_generation: u64,
-    #[serde(rename = "hotReloadLkg")]
-    hot_reload_lkg: bool,
-    #[serde(rename = "lastReloadError", skip_serializing_if = "Option::is_none")]
-    last_reload_error: Option<&'a str>,
     #[serde(rename = "telemetryDigestEnabled")]
     telemetry_digest_enabled: bool,
     #[serde(rename = "telemetryPushSeq")]
@@ -131,29 +99,31 @@ struct UserStateRecord<'a> {
 
 fn write_user_state_snapshot(path: &Path, snap: &UserStateSnap<'_>) {
     let rec = UserStateRecord {
-        schema: 2,
-        daemon: "maintd-user",
-        version: env!("CARGO_PKG_VERSION"),
-        il: "Medium",
-        pid: std::process::id(),
-        ts: now_iso_utc(),
-        uptime_sec: snap.uptime_sec,
-        status: snap.status,
+        header: maint_win32::daemon_rt::DaemonStateHeader {
+            schema: 2,
+            daemon: "maintd-user",
+            version: env!("CARGO_PKG_VERSION"),
+            il: "Medium",
+            pid: std::process::id(),
+            ts: now_iso_utc(),
+            uptime_sec: snap.uptime_sec,
+            status: snap.status,
+            boot_time_utc: snap.boot_time_utc,
+            clean_shutdown: snap.clean_shutdown,
+            last_clean_shutdown_utc: snap.last_clean_shutdown_utc,
+            last_wake_utc: snap.last_wake_utc,
+            config_generation: snap.config_generation,
+            ports_generation: snap.ports_generation,
+            aux_generation: snap.aux_generation,
+            hot_reload_lkg: snap.hot_reload_lkg,
+            last_reload_error: snap.last_reload_error,
+        },
         proxy_active: snap.proxy_active,
         proxy_online: snap.proxy_online,
         last_exit_ip: snap.last_exit_ip,
         target_win_tz: snap.target_win_tz,
         current_win_tz: query_current_windows_tz(),
-        boot_time_utc: snap.boot_time_utc,
-        clean_shutdown: snap.clean_shutdown,
-        last_clean_shutdown_utc: snap.last_clean_shutdown_utc,
-        last_wake_utc: snap.last_wake_utc,
         unclean_restart_detected: snap.unclean_restart_detected,
-        config_generation: snap.config_generation,
-        ports_generation: snap.ports_generation,
-        aux_generation: snap.aux_generation,
-        hot_reload_lkg: snap.hot_reload_lkg,
-        last_reload_error: snap.last_reload_error,
         telemetry_digest_enabled: snap.telemetry_digest_enabled,
         telemetry_push_seq: snap.telemetry_push_seq,
         telemetry_push_endpoint: snap.telemetry_push_endpoint,
@@ -455,15 +425,12 @@ impl DaemonRuntimeState {
         let prev_state = read_prev_daemon_meta(&state_path);
         let unclean_restart_detected = prev_state.clean_shutdown == Some(false);
         let last_clean_shutdown_utc = prev_state.last_clean_shutdown_utc;
+        if unclean_restart_detected
+            && !maint_win32::daemon_rt::is_autogc_active_lock_alive(&out_dir)
+        {
+            let _ = std::fs::remove_file(out_dir.join(REL_AUTOGC_ACTIVE_LOCK));
+        }
         if unclean_restart_detected {
-            let active_gc_lock = out_dir.join(REL_AUTOGC_ACTIVE_LOCK);
-            if active_gc_lock.is_file() {
-                let lock_meta: AutoGcActiveLockMeta =
-                    maint_core::sync::read_json_no_bom(&active_gc_lock).unwrap_or_default();
-                if !(lock_meta.pid > 4 && is_pid_alive_fast(lock_meta.pid)) {
-                    let _ = std::fs::remove_file(&active_gc_lock);
-                }
-            }
             let msg = format!(
                 "previous daemon exit was ungraceful (prevBoot={} prevTs={} curBoot={boot_time_utc})",
                 prev_state.boot_time_utc, prev_state.ts
@@ -965,7 +932,7 @@ impl DaemonRuntimeState {
         *state_changed = true;
         #[cfg(feature = "telemetry-digest")]
         self.push_bus.emit_lifecycle_event(
-            "dev.maint.telemetry.config.reloaded.v1",
+            maint_core::CLOUD_EVENT_CONFIG_RELOADED,
             "maintd-user",
             vec![
                 format!("configGeneration={}", self.cfg_generation),

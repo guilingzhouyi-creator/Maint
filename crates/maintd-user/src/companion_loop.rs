@@ -702,7 +702,8 @@ pub(crate) fn tick_companions(
     let active_ids: HashSet<&str> = specs.iter().map(|s| s.id.as_str()).collect();
     slots.retain(|id, _| active_ids.contains(id.as_str()));
 
-    let healthy_nodes: HashSet<String> = {
+    let need_deps = specs.iter().any(|s| s.enabled && !s.depends_on.is_empty());
+    let healthy_nodes: HashSet<String> = if need_deps {
         let mut set = HashSet::new();
         for s in specs {
             if s.enabled
@@ -727,6 +728,8 @@ pub(crate) fn tick_companions(
             }
         }
         set
+    } else {
+        HashSet::new()
     };
 
     let any_probe_due = specs.iter().any(|s| {

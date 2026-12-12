@@ -24,7 +24,7 @@ use windows_sys::Win32::System::IO::DeviceIoControl;
 
 pub(crate) const WOF_PROVIDER_FILE: u32 = 2;
 const FILE_PROVIDER_COMPRESSION_XPRESS4K: u32 = 0;
-const FILE_PROVIDER_COMPRESSION_LZX: u32 = 1;
+const FILE_PROVIDER_COMPRESSION_LZX: u32 = crate::constants::WOF_COMPRESSION_LZX_U32;
 const FILE_PROVIDER_COMPRESSION_XPRESS8K: u32 = 2;
 const FILE_PROVIDER_COMPRESSION_XPRESS16K: u32 = 3;
 /// CompactGUI-aligned default cluster-worthwhile minimum (32 KiB) for WOF compression.
@@ -426,7 +426,7 @@ pub fn query_compact_os_status() -> Option<bool> {
             return Some(v != 0);
         }
     }
-    let probe_bin = cached_system_root().join(r"System32\notepad.exe");
+    let probe_bin = cached_system_root().join(crate::constants::EXE_SYSTEM32_NOTEPAD);
     probe_bin
         .exists()
         .then(|| crate::filesystem_ntfs::is_ntfs_or_wof_compressed(&probe_bin))

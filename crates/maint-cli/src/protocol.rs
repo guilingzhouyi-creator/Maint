@@ -134,19 +134,11 @@ pub(crate) fn emit_cli_error_with_stream(
 /// Emit a typed redacted error (JSON envelope when machine mode requested, plain text otherwise) and return semantic exit code.
 #[must_use]
 pub(crate) fn emit_cli_error(err: &anyhow::Error, wants_json: bool) -> i32 {
-    let raw_env: MaintErrorEnvelope = if let Some(me) = err.downcast_ref::<MaintError>() {
-        me.to_envelope()
-    } else {
-        MaintErrorEnvelope {
-            ok: false,
-            exit_code: 1,
-            error_code: "E_RUNTIME".to_owned(),
-            message: err.to_string(),
-            retryable: false,
-            hint: "Inspect runtime logs via `maint report logs --hours 24`".to_owned(),
-        }
-    };
-    let env = maint_core::redact_error_envelope(raw_env);
+    let env = maint_core::build_redacted_error_envelope(
+        err.downcast_ref::<MaintError>(),
+        || err.to_string(),
+        "Inspect runtime logs via `maint report logs --hours 24`",
+    );
     if wants_json {
         if let Ok(js) = serde_json::to_string(&env) {
             println!("{js}");

@@ -127,9 +127,7 @@ pub fn set_doh_resolver_with(
             ipv4: v4,
             ipv6: v6,
         };
-        if let Ok(js) = maint_core::to_pretty_json(&bl) {
-            let _ = write_atomic_utf8(&baseline_file, &format!("{js}\n"));
-        }
+        let _ = maint_core::write_json_atomic(&baseline_file, &bl);
         append_dns_log(
             &log_file,
             "DNS",
@@ -224,9 +222,7 @@ pub fn set_doh_resolver_with(
         template: opts.template.clone(),
         ipv6_template: opts.ipv6_template.clone(),
     };
-    if let Ok(js) = maint_core::to_pretty_json(&applied) {
-        let _ = write_atomic_utf8(&applied_file, &format!("{js}\n"));
-    }
+    let _ = maint_core::write_json_atomic(&applied_file, &applied);
 
     let prev_rot = maint_core::config::NetworkConfig::load(config_file)
         .ok()

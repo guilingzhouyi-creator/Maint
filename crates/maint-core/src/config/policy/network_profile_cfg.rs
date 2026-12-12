@@ -96,6 +96,8 @@ pub struct DohGuardPolicyCfg {
     pub browser_preferred_languages: String,
     pub disable_quic: bool,
     pub disable_non_proxied_udp: bool,
+    pub enforce_privacy_policies: bool,
+    pub location_service_name: String,
     pub stale_servers_to_purge: Vec<String>,
     pub probe_domains: Vec<String>,
     pub probe_timeout_sec: u64,
@@ -112,6 +114,8 @@ impl Default for DohGuardPolicyCfg {
             browser_preferred_languages: String::new(),
             disable_quic: false,
             disable_non_proxied_udp: false,
+            enforce_privacy_policies: true,
+            location_service_name: "lfsvc".to_owned(),
             stale_servers_to_purge: Vec::new(),
             probe_domains: vec!["example.com".to_owned()],
             probe_timeout_sec: 12,
@@ -139,6 +143,8 @@ impl DohGuardPolicyCfg {
             browser_preferred_languages: "en-US,en".to_owned(),
             disable_quic: true,
             disable_non_proxied_udp: true,
+            enforce_privacy_policies: true,
+            location_service_name: "lfsvc".to_owned(),
             stale_servers_to_purge: vec![
                 "120.53.53.53".to_owned(),
                 "223.5.5.5".to_owned(),
@@ -187,6 +193,16 @@ impl DohGuardPolicyCfg {
             30
         }
     }
+
+    #[must_use]
+    pub fn resolved_location_service_name(&self) -> &str {
+        let s = self.location_service_name.trim();
+        if s.is_empty() {
+            "lfsvc"
+        } else {
+            s
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -220,8 +236,10 @@ impl Default for SupervisorPolicyCfg {
             packet_driver_service: String::new(),
             packet_driver_sys_file: String::new(),
             conflict_av_processes: Vec::new(),
-            portproxy_fw_rule_prefix: "Maint WSL proxy".to_owned(),
-            portproxy_remote_cidrs: "172.16.0.0/12,192.168.0.0/16,127.0.0.1".to_owned(),
+            portproxy_fw_rule_prefix: crate::config::catalog::DEFAULT_PORTPROXY_FW_RULE_PREFIX
+                .to_owned(),
+            portproxy_remote_cidrs: crate::config::catalog::DEFAULT_PORTPROXY_REMOTE_CIDRS
+                .to_owned(),
             cleanup_firewall_rules: Vec::new(),
             tcpip6_disabled_components: None,
             tcp_fin_wait2_delay: None,
@@ -234,6 +252,40 @@ impl Default for SupervisorPolicyCfg {
 }
 
 impl SupervisorPolicyCfg {
+    #[must_use]
+    pub fn resolved_portproxy_fw_rule_prefix(&self) -> &str {
+        let s = self.portproxy_fw_rule_prefix.trim();
+        if s.is_empty() {
+            crate::config::catalog::DEFAULT_PORTPROXY_FW_RULE_PREFIX
+        } else {
+            s
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_portproxy_remote_cidrs(&self) -> &str {
+        let s = self.portproxy_remote_cidrs.trim();
+        if s.is_empty() {
+            crate::config::catalog::DEFAULT_PORTPROXY_REMOTE_CIDRS
+        } else {
+            s
+        }
+    }
+
+    #[must_use]
+    pub fn resolved_bridge_label(&self) -> &str {
+        if let Some(first) = self.bridge_exe_candidates.first() {
+            let trimmed = first.trim();
+            if !trimmed.is_empty() {
+                let leaf = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed);
+                let stem = crate::math::strip_exe_suffix(leaf);
+                if !stem.is_empty() {
+                    return stem;
+                }
+            }
+        }
+        "bridge"
+    }
     #[must_use]
     pub fn preset_proxypair() -> Self {
         Self {

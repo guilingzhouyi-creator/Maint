@@ -470,7 +470,8 @@ pub fn classify_bump_from_commits_and_diff(
         } {
             let norm = path.replace('\\', "/");
             if norm.ends_with("src/cli_args.rs")
-                || norm.ends_with("src/mcp_server.rs")
+                || norm.ends_with("src/mcp_server/mod.rs")
+                || norm.ends_with("src/mcp/mod.rs")
                 || norm.ends_with("src/config/policy.rs")
                 || norm.ends_with("src/audit/rules.rs")
                 || norm.ends_with("Cargo.toml")

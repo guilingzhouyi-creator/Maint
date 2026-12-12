@@ -119,41 +119,61 @@ fn dir_or_file_bytes(p: &Path) -> u64 {
     .logical_bytes
 }
 
+struct LockedFileProbeSink {
+    filter_probe_exts: bool,
+    capture_path: bool,
+    found: std::sync::atomic::AtomicBool,
+    hit: std::sync::Mutex<Option<PathBuf>>,
+}
+
+impl DirVisitSink for LockedFileProbeSink {
+    type Local = Option<PathBuf>;
+    fn should_enter_dir(&self, _local: &mut Self::Local, _entry: &KernelEntryRef<'_>) -> bool {
+        !self.found.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
+        if self.found.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if self.filter_probe_exts && !has_lock_probe_ext_u16(entry.name_u16) {
+            return;
+        }
+        use std::os::windows::ffi::OsStringExt;
+        let p = entry
+            .parent_dir
+            .join(std::ffi::OsString::from_wide(entry.name_u16));
+        if is_file_locked(&p) {
+            if self.capture_path {
+                *local = Some(p);
+            }
+            self.found.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    fn merge(&self, locals: Vec<Self::Local>) {
+        if !self.capture_path {
+            return;
+        }
+        if let Ok(mut g) = self.hit.lock() {
+            if g.is_none() {
+                *g = locals.into_iter().flatten().next();
+            }
+        }
+    }
+}
+
 fn is_dir_locked(dir: &Path) -> bool {
     if !dir.is_dir() {
         return false;
     }
-    let pm_exe = dir.join("rust-analyzer-proc-macro-srv.exe");
+    let pm_exe = dir.join(maint_core::config::catalog::EXE_RUST_ANALYZER_PROC_MACRO_SRV);
     if pm_exe.is_file() && is_file_locked(&pm_exe) {
         return true;
     }
-    struct LockedSink {
-        found: std::sync::atomic::AtomicBool,
-    }
-    impl DirVisitSink for LockedSink {
-        type Local = ();
-        fn should_enter_dir(&self, _local: &mut Self::Local, _entry: &KernelEntryRef<'_>) -> bool {
-            !self.found.load(std::sync::atomic::Ordering::Relaxed)
-        }
-        fn on_file(&self, _local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
-            if self.found.load(std::sync::atomic::Ordering::Relaxed) {
-                return;
-            }
-            if !has_lock_probe_ext_u16(entry.name_u16) {
-                return;
-            }
-            use std::os::windows::ffi::OsStringExt;
-            let p = entry
-                .parent_dir
-                .join(std::ffi::OsString::from_wide(entry.name_u16));
-            if is_file_locked(&p) {
-                self.found.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        fn merge(&self, _locals: Vec<Self::Local>) {}
-    }
-    let sink = LockedSink {
+    let sink = LockedFileProbeSink {
+        filter_probe_exts: true,
+        capture_path: false,
         found: std::sync::atomic::AtomicBool::new(false),
+        hit: std::sync::Mutex::new(None),
     };
     walk_kernel_tree_with(
         dir,
@@ -281,41 +301,9 @@ impl<'a> CleanRunCtx<'a> {
             let lock_probe_target = if target.is_file() {
                 Some(target.to_path_buf())
             } else if target.is_dir() {
-                struct FirstLockedFileSink {
-                    found: std::sync::atomic::AtomicBool,
-                    hit: std::sync::Mutex<Option<PathBuf>>,
-                }
-                impl DirVisitSink for FirstLockedFileSink {
-                    type Local = Option<PathBuf>;
-                    fn should_enter_dir(
-                        &self,
-                        _local: &mut Self::Local,
-                        _entry: &KernelEntryRef<'_>,
-                    ) -> bool {
-                        !self.found.load(std::sync::atomic::Ordering::Relaxed)
-                    }
-                    fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
-                        if self.found.load(std::sync::atomic::Ordering::Relaxed) {
-                            return;
-                        }
-                        use std::os::windows::ffi::OsStringExt;
-                        let p = entry
-                            .parent_dir
-                            .join(std::ffi::OsString::from_wide(entry.name_u16));
-                        if is_file_locked(&p) {
-                            *local = Some(p);
-                            self.found.store(true, std::sync::atomic::Ordering::Relaxed);
-                        }
-                    }
-                    fn merge(&self, locals: Vec<Self::Local>) {
-                        if let Ok(mut g) = self.hit.lock() {
-                            if g.is_none() {
-                                *g = locals.into_iter().flatten().next();
-                            }
-                        }
-                    }
-                }
-                let sink = FirstLockedFileSink {
+                let sink = LockedFileProbeSink {
+                    filter_probe_exts: false,
+                    capture_path: true,
                     found: std::sync::atomic::AtomicBool::new(false),
                     hit: std::sync::Mutex::new(None),
                 };
@@ -753,7 +741,8 @@ fn clean_a4_pkg_caches(ctx: &mut CleanRunCtx<'_>) {
         ctx.remove_safe("A4", Path::new(&npm_cache), true);
         ctx.remove_safe("A4", Path::new(&uv_cache), true);
     } else {
-        let cmd_timeout = StdDuration::from_secs(25);
+        let cmd_timeout =
+            StdDuration::from_secs(maint_core::config::catalog::DEFAULT_CLEAN_PRUNE_TIMEOUT_SEC);
         let _ = run_command_bounded("npm", &["cache", "verify"], cmd_timeout);
         ctx.remove_safe("A4", &Path::new(&npm_cache).join("_npx"), true);
         let _ = run_command_bounded("uv", &["cache", "prune"], cmd_timeout);

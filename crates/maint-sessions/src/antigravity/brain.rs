@@ -1,7 +1,7 @@
 use super::protobuf_db::stat_file_ntfs;
 use crate::core::{decode_uri_or_path, parse_ts_i64, parse_ts_str, SubagentDescriptorMeta};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,10 +74,13 @@ fn parse_subagent_descriptor_json(path: &Path) -> Option<BrainSubagentDescriptor
 }
 
 pub(super) fn is_media_ext(ext: &str) -> bool {
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "webp" | "gif" | "mp4" | "mov"
-    )
+    ext.eq_ignore_ascii_case("png")
+        || ext.eq_ignore_ascii_case("jpg")
+        || ext.eq_ignore_ascii_case("jpeg")
+        || ext.eq_ignore_ascii_case("webp")
+        || ext.eq_ignore_ascii_case("gif")
+        || ext.eq_ignore_ascii_case("mp4")
+        || ext.eq_ignore_ascii_case("mov")
 }
 
 pub(super) fn agy_brain_walk(b_path: &Path, collect_subtrees: bool) -> BrainWalkResult {
@@ -329,14 +332,7 @@ pub(super) fn parse_agy_summaries_with_spec(
         return res;
     };
 
-    let mut cols: HashSet<String> = HashSet::new();
-    if let Ok(mut st) = con.prepare("PRAGMA table_info('conversation_summaries')") {
-        if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(1)) {
-            for c in rows.flatten() {
-                cols.insert(c);
-            }
-        }
-    }
+    let cols = crate::core::sqlite_table_columns(&con, "conversation_summaries");
     let mut parent_map: HashMap<String, String> = HashMap::new();
     if let Ok(mut st) =
         con.prepare("SELECT conversation_id, parent_conversation_id FROM conversation_parents")
@@ -356,41 +352,13 @@ pub(super) fn parse_agy_summaries_with_spec(
 
     let sel = format!(
         "SELECT conversation_id, title, {}, {}, {}, {}, {}, {}, {} FROM conversation_summaries",
-        if cols.contains("step_count") {
-            "step_count"
-        } else {
-            "0"
-        },
-        if cols.contains("last_modified_time") {
-            "last_modified_time"
-        } else {
-            "0"
-        },
-        if cols.contains("workspace_uris") {
-            "workspace_uris"
-        } else {
-            "''"
-        },
-        if cols.contains("status") {
-            "status"
-        } else {
-            "''"
-        },
-        if cols.contains("parent_conversation_id") {
-            "parent_conversation_id"
-        } else {
-            "''"
-        },
-        if cols.contains("killed") {
-            "killed"
-        } else {
-            "0"
-        },
-        if cols.contains("raw_summary") {
-            "raw_summary"
-        } else {
-            "NULL"
-        },
+        crate::core::col_or(&cols, "step_count", "0"),
+        crate::core::col_or(&cols, "last_modified_time", "0"),
+        crate::core::col_or(&cols, "workspace_uris", "''"),
+        crate::core::col_or(&cols, "status", "''"),
+        crate::core::col_or(&cols, "parent_conversation_id", "''"),
+        crate::core::col_or(&cols, "killed", "0"),
+        crate::core::col_or(&cols, "raw_summary", "NULL"),
     );
 
     if let Ok(mut st) = con.prepare(&sel) {

@@ -1,18 +1,19 @@
-use super::helpers::{safe_session_filename, sql_val_to_f64};
+use super::helpers::sql_val_to_f64;
 use crate::antigravity::{
     dir_stats_full, join_native_rel, magpie_gob_matches_sqlite_session, mb_f, stat_file_ntfs,
     AgentCandidates, AgentStats, SessionIndexRow,
 };
 use crate::catalog::{DbCacheEntry, DistillCacheEntry};
 use crate::core::{
-    compact_dialogue_turns, extract_engineering_artifacts, infer_workspace_from_texts_with,
-    redact_secret_text, strip_boilerplate, summarize_tool_call, write_distilled_gz,
-    DistilledDigest, DistilledTokens, ExtractArtifactsInput, RawTurn, WorkspaceNormCfg,
-    DISTILL_SCHEMA_VERSION,
+    compact_dialogue_turns, extract_engineering_artifacts, infer_workspace_from_text_slices_with,
+    infer_workspace_from_texts_with, redact_secret_text, strip_boilerplate, summarize_tool_call,
+    write_distilled_gz, DistilledDigest, DistilledTokens, ExtractArtifactsInput, RawTurn,
+    WorkspaceNormCfg, DISTILL_SCHEMA_VERSION,
 };
 use crate::usage_ledger::{now_unix_secs, LedgerSessionTokens};
 use chrono::{DateTime, Utc};
 use maint_core::math::round_n;
+use maint_core::net_url::sanitize_path_component;
 use maint_core::FastHashMap;
 use serde::Deserialize;
 use serde_json::Value;
@@ -96,17 +97,30 @@ pub fn collect_sqlite_opencode_or_zcode(
                 cf = cf.saturating_add(1);
                 cc = cc.saturating_add(u64::from(entry.is_compressed));
                 if let Ok(rel) = entry.path.parent().unwrap_or(cd).strip_prefix(cd) {
-                    let mut acc = cd.clone();
-                    for comp in rel.components() {
-                        if let Component::Normal(seg) = comp {
-                            acc.push(seg);
-                            if seg.to_str().is_some_and(|nm| {
-                                matches!(nm, "Cache" | "Code Cache" | "GPUCache" | "GrShaderCache")
-                            }) {
-                                *cache_dirs.entry(acc).or_insert(0) += entry.physical_bytes;
-                                break;
+                    let matched_depth =
+                        rel.components()
+                            .enumerate()
+                            .find_map(|(idx, comp)| match comp {
+                                Component::Normal(seg)
+                                    if seg.to_str().is_some_and(|nm| {
+                                        matches!(
+                                            nm,
+                                            "Cache" | "Code Cache" | "GPUCache" | "GrShaderCache"
+                                        )
+                                    }) =>
+                                {
+                                    Some(idx)
+                                }
+                                _ => None,
+                            });
+                    if let Some(depth) = matched_depth {
+                        let mut acc = cd.clone();
+                        for comp in rel.components().take(depth + 1) {
+                            if let Component::Normal(seg) = comp {
+                                acc.push(seg);
                             }
                         }
+                        *cache_dirs.entry(acc).or_insert(0) += entry.physical_bytes;
                     }
                 }
             });
@@ -138,51 +152,16 @@ pub fn collect_sqlite_opencode_or_zcode(
             &db_path,
             maint_core::config::catalog::DEFAULT_SQLITE_READONLY_TIMEOUT_MS,
         ) {
-            let mut cols: HashSet<String> = HashSet::new();
-            if let Ok(mut st) = con.prepare("PRAGMA table_info('session')") {
-                if let Ok(iter) = st.query_map([], |r| r.get::<_, String>(1)) {
-                    for c in iter.flatten() {
-                        cols.insert(c);
-                    }
-                }
-            }
+            let cols = crate::core::sqlite_table_columns(&con, "session");
             let sel = format!(
                 "SELECT id, {}, {}, {}, {}, {}, {}, {} FROM session",
-                if cols.contains("directory") {
-                    "directory"
-                } else {
-                    "''"
-                },
-                if cols.contains("title") {
-                    "title"
-                } else {
-                    "''"
-                },
-                if cols.contains("parent_id") {
-                    "parent_id"
-                } else {
-                    "''"
-                },
-                if cols.contains("time_updated") {
-                    "time_updated"
-                } else {
-                    "0"
-                },
-                if cols.contains("tokens_input") {
-                    "tokens_input"
-                } else {
-                    "0"
-                },
-                if cols.contains("tokens_output") {
-                    "tokens_output"
-                } else {
-                    "0"
-                },
-                if cols.contains("time_archived") {
-                    "time_archived"
-                } else {
-                    "NULL"
-                },
+                crate::core::col_or(&cols, "directory", "''"),
+                crate::core::col_or(&cols, "title", "''"),
+                crate::core::col_or(&cols, "parent_id", "''"),
+                crate::core::col_or(&cols, "time_updated", "0"),
+                crate::core::col_or(&cols, "tokens_input", "0"),
+                crate::core::col_or(&cols, "tokens_output", "0"),
+                crate::core::col_or(&cols, "time_archived", "NULL"),
             );
             type SRow = (
                 String,
@@ -230,7 +209,7 @@ pub fn collect_sqlite_opencode_or_zcode(
                     .distilled_root
                     .join(ctx.agent_name)
                     .join(&month_tag)
-                    .join(format!("{}.json.gz", safe_session_filename(&sid_s)));
+                    .join(format!("{}.json.gz", sanitize_path_component(&sid_s)));
                 let ck = format!("dist2:{}:{sid_s}", ctx.agent_name);
                 let cd_entry = ctx
                     .db_cache
@@ -354,17 +333,17 @@ pub fn collect_sqlite_opencode_or_zcode(
                         }
                     }
 
-                    let mut txts = u_msgs.clone();
                     let a_t = a_msgs.len().saturating_sub(6);
-                    txts.extend(a_msgs[a_t..].iter().cloned());
-                    txts.extend(cmds.iter().cloned());
                     let exp = if dir_str.is_empty() {
                         Vec::new()
                     } else {
                         vec![dir_str]
                     };
-                    let (ws_inf, rp_extra) =
-                        infer_workspace_from_texts_with(&txts, &exp, ctx.workspace_norm);
+                    let (ws_inf, rp_extra) = infer_workspace_from_text_slices_with(
+                        &[u_msgs.as_slice(), &a_msgs[a_t..], cmds.as_slice()],
+                        &exp,
+                        ctx.workspace_norm,
+                    );
                     let art = extract_engineering_artifacts(&ExtractArtifactsInput {
                         aliases: &ctx.workspace_norm.aliases,
                         user_msgs: &u_msgs,

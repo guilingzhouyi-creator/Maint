@@ -833,7 +833,7 @@ pub(crate) fn resolve_live_watermark_with_size(
     if live_r.is_some() {
         let default_cfg = AutoGcCfg::default();
         let cfg = autogc_cfg.unwrap_or(&default_cfg);
-        return crate::autogc::evaluate_dev_watermark(live_r, live_r_size, cfg).to_owned();
+        return crate::shared::evaluate_dev_watermark(live_r, live_r_size, cfg).to_owned();
     }
     if cached_watermark.trim().is_empty() {
         "UNKNOWN".to_owned()

@@ -148,10 +148,9 @@ pub fn resolve_target_paths_with_out(
         ConfigTargetKind::Policy => (hp.policy(), hp.policy_local()),
         ConfigTargetKind::Network => (hp.network(), hp.network_local()),
         ConfigTargetKind::LoggingPolicy => (hp.logging_policy(), hp.logging_policy_local()),
-        ConfigTargetKind::CatalogOverrides => (
-            hp.config_dir().join("catalog-overrides.json"),
-            hp.catalog_overrides_local(),
-        ),
+        ConfigTargetKind::CatalogOverrides => {
+            (hp.catalog_overrides(), hp.catalog_overrides_local())
+        }
         ConfigTargetKind::ThirdPartyExtensions => {
             let p = OutPaths::new(out_dir).third_party_extensions();
             (p.clone(), p)
@@ -515,8 +514,27 @@ pub fn find_host_local_leaks_in_base(main_dir: &Path) -> Result<Vec<String>> {
     Ok(leaks)
 }
 
+/// Force-reload in-memory config plane and signal both resident daemons (`{ "user": bool, "sys": bool }`).
+#[must_use]
+pub fn signal_daemons_reload_json(main_dir: &Path, policy: &Policy) -> Value {
+    let _ = global_config_plane_pool().force_reload(main_dir);
+    let (user, sys) = maint_win32::daemon_rt::signal_daemons_reload(policy);
+    serde_json::json!({ "user": user, "sys": sys })
+}
+
 pub fn commit_high_il_file_ops(
     main_dir: &Path,
+    op_tag: &str,
+    writes: &[(PathBuf, String)],
+    removals: &[PathBuf],
+    notify_hot_reload: bool,
+) -> Result<bool> {
+    commit_high_il_file_ops_with_out(main_dir, None, op_tag, writes, removals, notify_hot_reload)
+}
+
+pub fn commit_high_il_file_ops_with_out(
+    main_dir: &Path,
+    out_dir_override: Option<&Path>,
     op_tag: &str,
     writes: &[(PathBuf, String)],
     removals: &[PathBuf],
@@ -592,6 +610,7 @@ pub fn commit_high_il_file_ops(
         schema: 2,
         op_id,
         main_dir: main_dir.display().to_string(),
+        out_dir_override: out_dir_override.map(|p| p.display().to_string()),
         sync_pairs,
         remove_files,
         notify_hot_reload,
@@ -600,7 +619,13 @@ pub fn commit_high_il_file_ops(
     write_atomic_utf8(&plan_path, &maint_core::to_pretty_json(&plan)?)?;
     let uac_timeout_sec = global_config_plane_pool()
         .snapshot_for(main_dir)
-        .map_or(240, |s| s.policy.deploy_pipeline.resolved_uac_timeout_sec());
+        .map_or_else(
+            |_| {
+                u32::try_from(maint_core::config::catalog::DEFAULT_UAC_BATCH_TIMEOUT_SEC)
+                    .unwrap_or(60)
+            },
+            |s| s.policy.deploy_pipeline.resolved_uac_timeout_sec(),
+        );
     let uac_res = crate::uac_worker::launch_uac_batch(&plan_path, uac_timeout_sec);
     let _ = std::fs::remove_dir_all(&stage_dir);
     let done = uac_res?;

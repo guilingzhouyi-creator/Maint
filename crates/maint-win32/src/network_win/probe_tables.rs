@@ -12,43 +12,14 @@ use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 #[inline]
 #[must_use]
 pub fn is_loopback_ip(ip: &str) -> bool {
-    ip == "127.0.0.1" || ip == "::1" || ip.starts_with("127.")
+    maint_core::net_url::is_loopback_host(ip)
 }
 
 /// Extract port from a local loopback HTTP(S) URL (`127.0.0.1`, `localhost`, `[::1]`). Returns `None` for non-loopback hosts.
+#[inline]
 #[must_use]
 pub fn parse_loopback_http_port(url: &str) -> Option<u16> {
-    let trimmed = url.trim();
-    let rest = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))?;
-    let host_port = rest.split('/').next().unwrap_or("");
-    if let Some(after_v6) = host_port.strip_prefix("[::1]:") {
-        return after_v6.parse::<u16>().ok().filter(|&p| p > 0);
-    }
-    if host_port.eq_ignore_ascii_case("[::1]") {
-        return Some(if trimmed.starts_with("https://") {
-            443
-        } else {
-            80
-        });
-    }
-    let (host, port_str) = match host_port.rsplit_once(':') {
-        Some((h, p)) => (h, Some(p)),
-        None => (host_port, None),
-    };
-    if !(host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost") || host.starts_with("127."))
-    {
-        return None;
-    }
-    match port_str {
-        Some(ps) => ps.parse::<u16>().ok().filter(|&p| p > 0),
-        None => Some(if trimmed.starts_with("https://") {
-            443
-        } else {
-            80
-        }),
-    }
+    maint_core::net_url::parse_loopback_http_port(url)
 }
 
 /// Fast `<0.5ms` kernel TCP listener pre-check for loopback HTTP URLs to avoid ~2s Windows TCP SYN timeouts when idle.
@@ -165,30 +136,8 @@ pub fn probe_proxy_port_protocol(
 
 /// Parse an unauthenticated plain `http://` URL into `(target_host, target_port, path)`, supporting bracketed IPv6 literals.
 fn parse_http_url_parts(url: &str) -> Option<(&str, u16, &str)> {
-    let rest = url.trim().strip_prefix("http://")?;
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let (target_host, target_port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
-        let end = after_bracket.find(']')?;
-        let ip = &after_bracket[..end];
-        let rem = &after_bracket[end + 1..];
-        if rem.is_empty() {
-            (ip, 80u16)
-        } else {
-            let p_str = rem.strip_prefix(':')?;
-            (ip, p_str.parse::<u16>().ok().filter(|&p| p > 0)?)
-        }
-    } else if let Some((h, p)) = host_port.rsplit_once(':') {
-        (h, p.parse::<u16>().ok().filter(|&p| p > 0)?)
-    } else {
-        (host_port, 80u16)
-    };
-    if target_host.is_empty() || target_host.len() > 250 {
-        return None;
-    }
-    Some((target_host, target_port, path))
+    let parts = maint_core::net_url::parse_http_url(url, true, false).ok()?;
+    (parts.host.len() <= 250).then_some((parts.host, parts.port, parts.path))
 }
 
 /// Decode an HTTP `Transfer-Encoding: chunked` body cleanly.

@@ -95,7 +95,13 @@ pub fn sha256_parts_hex_buf<'a>(parts: &[&[u8]], hex_out: &'a mut [u8; 64]) -> &
 }
 
 /// Stream-hash an arbitrary reader directly into the pooled I/O buffer, returning `(raw_32B_sha256, byte_len)`.
+#[inline]
 pub fn sha256_reader_raw<R: Read>(mut reader: R) -> std::io::Result<([u8; 32], u64)> {
+    sha256_reader_raw_dyn(&mut reader)
+}
+
+#[inline(never)]
+fn sha256_reader_raw_dyn(reader: &mut dyn Read) -> std::io::Result<([u8; 32], u64)> {
     let mut hasher = Sha256::new();
     let mut buf = crate::pool::global_io_buffer_pool().acquire();
     let mut total = 0u64;
@@ -178,7 +184,13 @@ pub fn read_json_no_bom<T: DeserializeOwned>(path: &Path) -> Result<T> {
 #[must_use]
 pub fn path_mutex_name(key: &str) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(key.to_ascii_lowercase().as_bytes());
+    let mut lower_buf = [0u8; 128];
+    for chunk in key.as_bytes().chunks(lower_buf.len()) {
+        for (dst, &b) in lower_buf.iter_mut().zip(chunk.iter()) {
+            *dst = b.to_ascii_lowercase();
+        }
+        hasher.update(&lower_buf[..chunk.len()]);
+    }
     let digest = hasher.finalize();
     let hex_full = hex::encode_upper(digest);
     format!(
@@ -254,6 +266,21 @@ pub fn write_atomic_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Atomic UTF-8 (no BOM, LF) file write via [`write_atomic_bytes`].
 pub fn write_atomic_utf8(path: &Path, content: &str) -> Result<()> {
     write_atomic_bytes(path, content.as_bytes())
+}
+
+/// Atomic pretty-printed JSON write (trailing LF) without `serde_json::PrettyFormatter` monomorphization bloat.
+pub fn write_json_atomic<T: serde::Serialize + ?Sized>(path: &Path, val: &T) -> Result<()> {
+    let compact = serde_json::to_string(val)?;
+    write_pretty_json_str_atomic(path, &compact)
+}
+
+#[inline(never)]
+fn write_pretty_json_str_atomic(path: &Path, compact: &str) -> Result<()> {
+    let mut pretty = crate::json_val::pretty_indent_json(compact);
+    if !pretty.ends_with('\n') {
+        pretty.push('\n');
+    }
+    write_atomic_bytes(path, pretty.as_bytes())
 }
 
 /// Best-effort cleanup of stale sync staging artifacts in `dir`:

@@ -337,16 +337,13 @@ fn sync_one(spec: &CompanionSupervisorSpec, opts: &SyncOneOpts<'_>) -> Companion
 }
 
 fn signal_companion_reload(main_dir: &Path, policy: &Policy) -> Value {
-    let (user_ok, sys_ok) = maint_win32::daemon_rt::signal_daemons_reload(policy);
-    let _ = maint_core::config_plane::global_config_plane_pool().force_reload(main_dir);
-    json!({ "user": user_ok, "sys": sys_ok })
+    crate::config::signal_daemons_reload_json(main_dir, policy)
 }
 
 fn effective_companions(out_dir: &Path, policy: &Policy) -> Vec<CompanionSupervisorSpec> {
-    let mut eff = policy.clone();
-    let doc = load_third_party_extensions(out_dir);
-    let _ = merge_user_extensions_into_policy(&mut eff, &doc);
-    eff.companion_supervisors
+    maint_core::effective_policy_with_user_extensions(out_dir, policy)
+        .0
+        .companion_supervisors
 }
 
 fn glob_name_matches(pattern: &str, name: &str) -> bool {

@@ -1,7 +1,6 @@
 use crate::protocol::{build_cli_schema, effective_output_format, print_value, CliOutputFormat};
 use maint_core::discovery::MaintHomeResolution;
-use maint_core::Policy;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::path::Path;
 
 pub(crate) use maint_ops::agent_ops::{
@@ -79,8 +78,6 @@ pub(crate) fn cmd_zones(
         ZonesCmd::UnregisterAutogc { id } => ZonesOp::UnregisterAutogc { id },
     };
     let out: Value = execute_zones_op(op, main_dir, dry_run, approve)?;
-    let _ = json!(null);
-    let _ = std::marker::PhantomData::<Policy>;
     print_value(&out, effective_output_format(format, agent_summary))?;
     Ok(0)
 }

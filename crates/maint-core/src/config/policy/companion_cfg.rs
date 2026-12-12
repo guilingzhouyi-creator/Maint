@@ -89,17 +89,7 @@ impl CompanionLivenessProbeSpec {
 
     #[must_use]
     pub fn is_loopback_url(raw_url: &str) -> bool {
-        let lower = raw_url.trim().to_ascii_lowercase();
-        let after_scheme = lower
-            .strip_prefix("http://")
-            .or_else(|| lower.strip_prefix("https://"))
-            .unwrap_or("");
-        let host_port = after_scheme.split('/').next().unwrap_or("");
-        if host_port.starts_with("[::1]") {
-            return true;
-        }
-        let host = host_port.split(':').next().unwrap_or("");
-        host == "127.0.0.1" || host == "localhost"
+        crate::net_url::is_loopback_url(raw_url, false)
     }
 
     pub fn validate(&self, comp_id: &str) -> Result<()> {
@@ -110,8 +100,9 @@ impl CompanionLivenessProbeSpec {
             )));
         }
         let u = self.url.trim();
-        let u_low = u.to_ascii_lowercase();
-        if !(u_low.starts_with("http://") || u_low.starts_with("https://")) {
+        let starts_http = (u.len() >= 7 && u[..7].eq_ignore_ascii_case("http://"))
+            || (u.len() >= 8 && u[..8].eq_ignore_ascii_case("https://"));
+        if !starts_http {
             return Err(MaintError::InvalidConfig(format!(
                 "companion_supervisors[`{comp_id}`].liveness_checks[`{}`].url must start with http:// or https://",
                 self.id

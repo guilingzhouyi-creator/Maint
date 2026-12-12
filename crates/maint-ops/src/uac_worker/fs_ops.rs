@@ -201,18 +201,7 @@ pub(super) fn sync_file_pair_with_purgatory(
 }
 
 fn autogc_lock_is_alive(out_dir: &Path) -> bool {
-    let p = out_dir.join(maint_core::config::catalog::REL_AUTOGC_ACTIVE_LOCK);
-    if !p.is_file() {
-        return false;
-    }
-    let Ok(val) = maint_core::sync::read_json_no_bom::<serde_json::Value>(&p) else {
-        return false;
-    };
-    let pid = val
-        .get("pid")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0) as u32;
-    pid > 4 && snapshot_processes_soa().contains_pid(pid)
+    maint_win32::daemon_rt::is_autogc_active_lock_alive(out_dir)
 }
 
 /// Gracefully signal stop events, respect active AutoGC lock within budget, stop tasks, and sweep leftovers.

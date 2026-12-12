@@ -2,10 +2,11 @@ pub mod digest;
 pub mod redact;
 
 pub use digest::{
-    decode_uri_or_path, extract_engineering_artifacts, infer_workspace_from_texts_with,
-    normalize_to_repo_root_with, parse_ts_flex, parse_ts_i64, parse_ts_str, read_distilled_gz,
-    sha1_hex, write_distilled_gz, ChildSubagentRollupItem, DistilledDigest, DistilledTokens,
-    EngineeringArtifacts, ExtractArtifactsInput, SubagentDescriptorMeta, WorkspaceNormCfg,
+    decode_uri_or_path, extract_engineering_artifacts, infer_workspace_from_text_slices_with,
+    infer_workspace_from_texts_with, normalize_to_repo_root_with, parse_ts_flex, parse_ts_i64,
+    parse_ts_str, read_distilled_gz, sha1_hex, write_distilled_gz, ChildSubagentRollupItem,
+    DistilledDigest, DistilledTokens, EngineeringArtifacts, ExtractArtifactsInput,
+    SubagentDescriptorMeta, WorkspaceNormCfg,
 };
 pub use redact::{
     compact_dialogue_turns, redact_secret_text, strip_boilerplate, strip_media_bloat,
@@ -29,6 +30,39 @@ pub fn open_readonly_sqlite(
     let _ = con
         .execute_batch("PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16384;");
     Ok(con)
+}
+
+#[cfg(feature = "sqlite-sessions")]
+/// Query column names for a SQLite table via `PRAGMA table_info(...)` without panicking on missing/corrupt schemas.
+pub fn sqlite_table_columns(
+    con: &rusqlite::Connection,
+    table: &str,
+) -> maint_core::FastHashSet<String> {
+    let mut cols = maint_core::FastHashSet::default();
+    if let Ok(mut st) = con.prepare(&format!("PRAGMA table_info('{table}')")) {
+        if let Ok(rows) = st.query_map([], |r| r.get::<_, String>(1)) {
+            for c in rows.flatten() {
+                cols.insert(c);
+            }
+        }
+    }
+    cols
+}
+
+#[cfg(feature = "sqlite-sessions")]
+/// Return `col` when present in `cols` or `fallback` literal for safe backward-compatible SQLite `SELECT` queries.
+#[inline]
+#[must_use]
+pub fn col_or<'a>(
+    cols: &maint_core::FastHashSet<String>,
+    col: &'a str,
+    fallback: &'a str,
+) -> &'a str {
+    if cols.contains(col) {
+        col
+    } else {
+        fallback
+    }
 }
 
 #[cfg(feature = "sqlite-sessions")]

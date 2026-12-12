@@ -205,7 +205,63 @@ pub const EXE_WSL: &str = "wsl.exe";
 pub const EXE_REG: &str = "reg.exe";
 pub const EXE_NETSH: &str = "netsh.exe";
 pub const EXE_SCHTASKS: &str = "schtasks.exe";
+pub const EXE_DISM: &str = "dism.exe";
+pub const EXE_MSIEXEC: &str = "msiexec.exe";
+pub const EXE_VSSADMIN: &str = "vssadmin.exe";
+pub const EXE_PNPUTIL: &str = "pnputil.exe";
+pub const EXE_NODE: &str = "node.exe";
+pub const EXE_PYTHON: &str = "python.exe";
+pub const EXE_RTK: &str = "rtk";
 pub const EXE_RUST_ANALYZER_PROC_MACRO_SRV: &str = "rust-analyzer-proc-macro-srv.exe";
+
+pub const ENV_MAINT_HOME: &str = "MAINT_HOME";
+pub const REL_CATALOG_OVERRIDES_JSON: &str = r"config\catalog-overrides.json";
+pub const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com/repos";
+pub const DEFAULT_RELEASE_UPDATER_UA: &str = "Maint-Updater/1.0";
+pub const DEFAULT_PORTPROXY_FW_RULE_PREFIX: &str = "Maint WSL proxy";
+pub const DEFAULT_PORTPROXY_REMOTE_CIDRS: &str = "172.16.0.0/12,192.168.0.0/16,127.0.0.1";
+pub const DEFAULT_HTTPS_PROBE_UA: &str = "Maint/https-probe";
+pub const DEFAULT_IO_BUF_BYTES: usize = 65_536;
+pub const DEFAULT_HTTPS_PROBE_TIMEOUT_MS: u64 = 8_000;
+pub const DEFAULT_RTK_SUBPROCESS_TIMEOUT_SEC: u64 = 5;
+pub const DEFAULT_RTK_SQLITE_TIMEOUT_MS: u64 = 400;
+pub const DEFAULT_PDH_SAMPLE_WINDOW_MS: u64 = 2_000;
+pub const DEFAULT_PDH_FAST_SAMPLE_WINDOW_MS: u64 = 500;
+pub const DEFAULT_CLEAN_PRUNE_TIMEOUT_SEC: u64 = 25;
+pub const DEFAULT_WSL_NET_AUDIT_TIMEOUT_SEC: u64 = 20;
+pub const DEFAULT_USER_DAEMON_BOOT_GRACE_SEC: u64 = 30;
+pub const DEFAULT_USER_GOV_MIN_INTERVAL_SEC: u64 = 30;
+pub const DEFAULT_USER_SESSION_LC_CHECK_INTERVAL_SEC: u64 = 60;
+pub const DEFAULT_USER_AUX_POLL_INTERVAL_SEC: u64 = 30;
+pub const DEFAULT_IDLE_POLL_FLOOR_MS: u64 = 60_000;
+pub const DEFAULT_SYS_USN_MICRO_POLL_SEC: u64 = 20;
+pub const DEFAULT_UAC_BATCH_TIMEOUT_SEC: u64 = 240;
+pub const DEFAULT_RELEASE_HTTP_CONNECT_MS: i32 = 15_000;
+pub const DEFAULT_RELEASE_HTTP_DOWNLOAD_MS: i32 = 60_000;
+pub const MAX_RELEASE_ZIP_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_RELEASE_SHA_BYTES: usize = 16 * 1024;
+pub const MAX_MCP_RESOURCE_BYTES: usize = 2 * 1024 * 1024;
+pub const DEFAULT_WSL_CLEAN_MIN_BYTES: u64 = 1_048_576;
+pub const DEFAULT_CARGO_INC_PRUNE_MIN_BYTES: u64 = 64 * 1024 * 1024;
+pub const DEFAULT_CARGO_CLEAN_BUCKET_REUSE_HOURS: i64 = 12;
+pub const DEFAULT_USN_QUIET_DELTA: i64 = 4_096;
+pub const DEFAULT_USN_SYSTEM_CHURN_BYTES: i64 = 32 * 1024 * 1024;
+pub const DEFAULT_USN_DEV_CHURN_BYTES: i64 = 64 * 1024 * 1024;
+pub const DEFAULT_ZONE_TTL_HOURS: f64 = 12.0;
+pub const DEFAULT_EMERGENCY_CACHE_FLOOR_H: f64 = 120.0 / 3600.0;
+/// Generic cross-ecosystem path substrings never targeted by WOF LZX bulk compression.
+pub const DEFAULT_AUTOGC_LZX_BLOCKED_SUBSTRS: &[&str] = &[
+    r":\windows\",
+    r":\programdata\package cache",
+    r":\program files",
+    r"\appdata\local\packages\",
+    r"\node_modules\",
+    r"\.git\",
+    r"\.cargo\bin\",
+    r"\cargo\bin\",
+    r"\.rustup\toolchains\",
+    r"\rustup\toolchains\",
+];
 /// Disallowed shell/scripting hosts blocked in custom measure specs & third-party task/companion registrations (SSOT).
 pub const DISALLOWED_SHELL_EXECUTABLES: &[&str] = &[
     "cmd",
@@ -473,37 +529,33 @@ pub const DEFAULT_SAFE_PROGRAM_CACHE_SUBDIRS: &[&str] = &[
 /// Return `true` when the leaf directory segment is a known safe/regenerable cache or derived artifact leaf.
 #[must_use]
 pub fn is_safe_cache_leaf_segment(rel_path: &str) -> bool {
-    let leaf = rel_path
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(rel_path)
-        .to_ascii_lowercase();
-    matches!(
-        leaf.as_str(),
-        "cache"
-            | "caches"
-            | "cache_data"
-            | "code cache"
-            | "gpucache"
-            | "dawngraphitecache"
-            | "dawnwebgpucache"
-            | "shadercache"
-            | "cacheddata"
-            | "cachedextensionvsixs"
-            | "service worker"
-            | "indexeddb"
-            | "crashpad"
-            | "reports"
-            | "logs"
-            | "tmp"
-            | "temp"
-            | "node_modules"
-            | "target"
-            | ".venv"
-            | "venv"
-            | ".git"
-            | "deriveddatacache"
-    )
+    let leaf = rel_path.rsplit(['\\', '/']).next().unwrap_or(rel_path);
+    const SAFE_LEAVES: &[&str] = &[
+        "cache",
+        "caches",
+        "cache_data",
+        "code cache",
+        "gpucache",
+        "dawngraphitecache",
+        "dawnwebgpucache",
+        "shadercache",
+        "cacheddata",
+        "cachedextensionvsixs",
+        "service worker",
+        "indexeddb",
+        "crashpad",
+        "reports",
+        "logs",
+        "tmp",
+        "temp",
+        "node_modules",
+        "target",
+        ".venv",
+        "venv",
+        ".git",
+        "deriveddatacache",
+    ];
+    SAFE_LEAVES.iter().any(|s| leaf.eq_ignore_ascii_case(s))
 }
 
 pub const DEFAULT_ELEVATED_TEMP_PATHS: &[&str] = &[

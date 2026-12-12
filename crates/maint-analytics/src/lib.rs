@@ -2,9 +2,11 @@
 pub mod audit;
 #[cfg(feature = "full-scanners")]
 pub mod audit_findings;
+#[cfg(feature = "full-scanners")]
 pub mod autogc;
 #[cfg(feature = "full-scanners")]
 pub mod clean;
+#[cfg(feature = "full-scanners")]
 pub mod clean_catalog;
 pub mod compute_guard;
 #[cfg(feature = "sqlite-sessions")]
@@ -17,17 +19,24 @@ pub mod gc;
 pub mod governor;
 pub mod logs;
 pub mod memcache;
-#[cfg(all(feature = "sqlite-sessions", feature = "dedup"))]
+#[cfg(all(
+    feature = "sqlite-sessions",
+    feature = "dedup",
+    feature = "full-scanners"
+))]
 pub mod plan_engine;
 pub mod pool;
+#[cfg(feature = "full-scanners")]
 pub mod probe_engine;
+#[cfg(feature = "full-scanners")]
 pub mod scan_zones;
 pub mod session_lifecycle;
-#[cfg(feature = "sqlite-sessions")]
+#[cfg(all(feature = "sqlite-sessions", feature = "full-scanners"))]
 pub mod sessions_pipeline;
 pub mod shared;
 #[cfg(feature = "telemetry-digest")]
 pub mod telemetry_digest;
+#[cfg(feature = "full-scanners")]
 pub mod wsl_clean;
 
 #[cfg(all(test, feature = "sqlite-sessions", feature = "full-scanners"))]

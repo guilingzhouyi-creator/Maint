@@ -6,8 +6,7 @@ use maint_core::config::{
 use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::error::MaintError;
 use maint_core::third_party::{
-    load_third_party_extensions, merge_user_extensions_into_policy, save_third_party_extensions,
-    ThirdPartyExtensionsDoc,
+    load_third_party_extensions, save_third_party_extensions, ThirdPartyExtensionsDoc,
 };
 use maint_win32::os_env::is_current_process_admin;
 use maint_win32::tasks::{
@@ -225,16 +224,12 @@ fn effective_policy_with_user_extensions(
     policy: &Policy,
 ) -> (PathBuf, Policy, ThirdPartyExtensionsDoc) {
     let out_dir = resolve_out_dir_from_home(main_dir, out_dir_override);
-    let doc = load_third_party_extensions(&out_dir);
-    let mut eff = policy.clone();
-    let _ = merge_user_extensions_into_policy(&mut eff, &doc);
+    let (eff, doc) = maint_core::effective_policy_with_user_extensions(&out_dir, policy);
     (out_dir, eff, doc)
 }
 
 fn signal_task_hot_reload(main_dir: &Path, policy: &Policy) -> Value {
-    let (user_ok, sys_ok) = maint_win32::daemon_rt::signal_daemons_reload(policy);
-    let _ = maint_core::config_plane::global_config_plane_pool().force_reload(main_dir);
-    json!({ "user": user_ok, "sys": sys_ok })
+    crate::config::signal_daemons_reload_json(main_dir, policy)
 }
 
 pub fn run_tasks_status_filtered(

@@ -5,9 +5,9 @@ use crate::config::{
     ConfigTargetKind,
 };
 use maint_core::config::catalog::{
-    FILE_CATALOG_OVERRIDES_LOCAL_JSON, FILE_DNS_DOH_CONFIG_JSON, FILE_LOGGING_POLICY_JSON,
-    FILE_LOGGING_POLICY_LOCAL_JSON, FILE_NETWORK_JSON, FILE_NETWORK_LOCAL_JSON, FILE_POLICY_JSON,
-    FILE_POLICY_LOCAL_JSON,
+    FILE_CATALOG_OVERRIDES_LOCAL_JSON, FILE_DNS_DOH_CONFIG_JSON, FILE_DOCS_CONTRACT_JSON,
+    FILE_LOGGING_POLICY_JSON, FILE_LOGGING_POLICY_LOCAL_JSON, FILE_NETWORK_JSON,
+    FILE_NETWORK_LOCAL_JSON, FILE_POLICY_JSON, FILE_POLICY_LOCAL_JSON,
 };
 use maint_core::config::{merge_json_overlay, LoggingPolicy};
 use maint_core::config_plane::global_config_plane_pool;
@@ -42,7 +42,7 @@ fn canonical_config_filenames() -> BTreeSet<&'static str> {
         FILE_LOGGING_POLICY_JSON,
         FILE_LOGGING_POLICY_LOCAL_JSON,
         FILE_CATALOG_OVERRIDES_LOCAL_JSON,
-        "docs-contract.json",
+        FILE_DOCS_CONTRACT_JSON,
     ])
 }
 

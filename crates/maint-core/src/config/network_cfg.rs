@@ -171,7 +171,7 @@ impl PortsConfig {
                 continue;
             }
             let cls = classify_observed_listener(*port, proc_name, exp);
-            let clean_name = proc_name.trim_end_matches(".exe");
+            let clean_name = crate::math::strip_exe_suffix(proc_name);
             let label = if clean_name.is_empty() {
                 format!("svc-{port}")
             } else {
@@ -500,29 +500,26 @@ pub fn detect_proxy_stack_for_process(
         .find(|spec| spec.process_names.iter().any(|p| low.contains(p)))
 }
 
-/// Classify an observed host listener into a normalized domain category, band, and protocol.
-#[must_use]
-pub fn classify_observed_listener(
+fn classify_port_app_rules_and_fallback(
+    overrides: Option<&crate::config::CatalogOverridesDoc>,
     port: u16,
-    proc_name: &str,
-    _exposure: &str,
+    low: &str,
 ) -> PortClassification {
-    if let Some(spec) = detect_proxy_stack_for_process(proc_name) {
-        let cat = if spec.is_bridge {
-            PortAppCategory::ProxyRelay
-        } else {
-            PortAppCategory::ProxyUpstream
-        };
-        return PortClassification {
-            category: cat,
-            band_id: cat.band_id(),
-            protocol: spec.default_protocol,
-            proxy_stack_id: Some(spec.id),
-            proxy_stack_label: Some(spec.label),
-        };
+    if let Some(ov) = overrides {
+        for rule in &ov.port_app_rules {
+            if !rule.process_substr.trim().is_empty()
+                && low.contains(&rule.process_substr.trim().to_ascii_lowercase())
+            {
+                return PortClassification {
+                    category: PortAppCategory::from_label(&rule.category_id),
+                    band_id: "localServices",
+                    protocol: "tcp",
+                    proxy_stack_id: None,
+                    proxy_stack_label: None,
+                };
+            }
+        }
     }
-
-    let low = proc_name.trim().to_ascii_lowercase();
     for rule in crate::config::catalog::KNOWN_PORT_APP_RULES {
         if low.contains(rule.process_substr) {
             return PortClassification {
@@ -561,6 +558,121 @@ pub fn classify_observed_listener(
         proxy_stack_id: None,
         proxy_stack_label: None,
     }
+}
+
+/// Match a process name against custom proxy/relay overrides and compiled-in specs, returning `(id, label, is_bridge, protocol)`.
+#[must_use]
+pub fn detect_proxy_stack_for_process_with_overrides<'a>(
+    overrides: &'a crate::config::CatalogOverridesDoc,
+    proc_name: &str,
+) -> Option<(&'a str, &'a str, bool, &'a str)> {
+    let trimmed = proc_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if let Some(ref ps) = overrides.proxy_stacks {
+        for spec in &ps.stacks {
+            let disabled = ps
+                .disable_ids
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(spec.id.trim()));
+            if !disabled
+                && spec
+                    .process_names
+                    .iter()
+                    .any(|p| !p.trim().is_empty() && low.contains(&p.trim().to_ascii_lowercase()))
+            {
+                let proto = if spec.default_protocol.trim().is_empty() {
+                    "tcp"
+                } else {
+                    spec.default_protocol.trim()
+                };
+                return Some((spec.id.as_str(), spec.label.as_str(), spec.is_bridge, proto));
+            }
+        }
+    }
+    for spec in crate::config::catalog::KNOWN_PROXY_STACK_SPECS {
+        if let Some(ref ps) = overrides.proxy_stacks {
+            if ps
+                .disable_ids
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case(spec.id))
+            {
+                continue;
+            }
+        }
+        if spec.process_names.iter().any(|p| low.contains(p)) {
+            return Some((spec.id, spec.label, spec.is_bridge, spec.default_protocol));
+        }
+    }
+    None
+}
+
+/// Classify an observed host listener with optional `CatalogOverridesDoc` overrides.
+#[must_use]
+pub fn classify_observed_listener_with_overrides(
+    overrides: &crate::config::CatalogOverridesDoc,
+    port: u16,
+    proc_name: &str,
+    _exposure: &str,
+) -> PortClassification {
+    if let Some((_id, _label, is_bridge, proto)) =
+        detect_proxy_stack_for_process_with_overrides(overrides, proc_name)
+    {
+        let cat = if is_bridge {
+            PortAppCategory::ProxyRelay
+        } else {
+            PortAppCategory::ProxyUpstream
+        };
+        return PortClassification {
+            category: cat,
+            band_id: cat.band_id(),
+            protocol: if proto.eq_ignore_ascii_case("socks5") {
+                "socks5"
+            } else if proto.eq_ignore_ascii_case("http") {
+                "http"
+            } else if proto.eq_ignore_ascii_case("mixed") {
+                "mixed"
+            } else {
+                "tcp"
+            },
+            proxy_stack_id: None,
+            proxy_stack_label: None,
+        };
+    }
+    let low = proc_name.trim().to_ascii_lowercase();
+    classify_port_app_rules_and_fallback(Some(overrides), port, &low)
+}
+
+/// Classify an observed host listener into a normalized domain category, band, and protocol.
+#[must_use]
+pub fn classify_observed_listener(
+    port: u16,
+    proc_name: &str,
+    _exposure: &str,
+) -> PortClassification {
+    let low = proc_name.trim().to_ascii_lowercase();
+    if !low.is_empty() {
+        if let Some(spec) = crate::config::catalog::KNOWN_PROXY_STACK_SPECS
+            .iter()
+            .find(|spec| spec.process_names.iter().any(|p| low.contains(p)))
+        {
+            let cat = if spec.is_bridge {
+                PortAppCategory::ProxyRelay
+            } else {
+                PortAppCategory::ProxyUpstream
+            };
+            return PortClassification {
+                category: cat,
+                band_id: cat.band_id(),
+                protocol: spec.default_protocol,
+                proxy_stack_id: Some(spec.id),
+                proxy_stack_label: Some(spec.label),
+            };
+        }
+    }
+    classify_port_app_rules_and_fallback(None, port, &low)
 }
 
 /// Canonical entry inside [`NormalizedPortMap`].

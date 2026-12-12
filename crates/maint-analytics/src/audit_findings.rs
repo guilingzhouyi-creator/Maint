@@ -247,15 +247,17 @@ fn is_orphan_app_candidate_with_ft(
     if policy.is_protected_path(dir) || leaf_lower.len() < 3 {
         return false;
     }
-    const VENDOR_SAFELIST: &[&str] = &[
+    const COMMON_VENDOR_SAFELIST: &[&str] = &[
         "microsoft",
         "windows",
         "packages",
         "programs",
         "nvidia",
+        "nvidia corporation",
         "intel",
         "amd",
         "google",
+        "bravesoftware",
         "mozilla",
         "anthropic",
         "openai",
@@ -269,11 +271,6 @@ fn is_orphan_app_candidate_with_ft(
         "pnpm",
         "python",
         "jetbrains",
-        "tencent",
-        "qq",
-        "wechat",
-        "bilibili",
-        "steam",
         "adobe",
         "realtek",
         "temp",
@@ -287,7 +284,9 @@ fn is_orphan_app_candidate_with_ft(
         "cache",
     ];
     if !policy.autogc.blindspot_vendor_safelist_replace
-        && VENDOR_SAFELIST.iter().any(|s| leaf_lower.contains(s))
+        && COMMON_VENDOR_SAFELIST
+            .iter()
+            .any(|s| leaf_lower.contains(s))
     {
         return false;
     }
@@ -333,11 +332,8 @@ fn is_blindspot_container_segment(seg_low: &str) -> bool {
             | "mozilla"
             | "jetbrains"
             | "adobe"
-            | "tencent"
-            | "bilibili"
             | "anthropic"
             | "openai"
-            | "steam"
             | "nvidia"
             | "nvidia corporation"
             | "intel"
@@ -824,6 +820,7 @@ pub fn scan_audit_findings_dynamic_in(
     }
 
     let sys_drv = env.sys_drive.clone();
+    let fallback_recycle_root = format!("{sys_drv}\\$Recycle.Bin");
     let rule_default_min_bytes = policy.thresholds.resolved_rule_default_min_mb() * 1_048_576;
     let probed: Vec<(String, AuditFinding)> = crate::pool::run_in_default_bounded_pool(|| {
         rules
@@ -846,10 +843,13 @@ pub fn scan_audit_findings_dynamic_in(
                         }
                     }
                 }
-                let locked = r
-                    .lock_procs
-                    .iter()
-                    .any(|lp| running.contains(lp.to_ascii_lowercase().as_str()));
+                let locked = r.lock_procs.iter().any(|lp| {
+                    if lp.bytes().any(|c| c.is_ascii_uppercase()) {
+                        running.contains(lp.to_ascii_lowercase().as_str())
+                    } else {
+                        running.contains(lp.as_str())
+                    }
+                });
                 let cleanable_eff = r.cleanable
                     && b > 0
                     && !ev.is_protected
@@ -862,7 +862,7 @@ pub fn scan_audit_findings_dynamic_in(
                         &AuditFindingProjCtx {
                             cleanable_eff,
                             running_lock: locked,
-                            fallback_recycle_root: format!("{sys_drv}\\$Recycle.Bin"),
+                            fallback_recycle_root: fallback_recycle_root.clone(),
                         },
                     ),
                 ))

@@ -57,7 +57,7 @@ use maint_core::rules::{
     validate_zones_rules_and_autogc, AutoGcPathRuleSpec, RecognitionZoneSpec, RegisteredRuleSpec,
     RuleMatcherSpec,
 };
-use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
+use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
 use maint_core::{
     dispatch_mcp_jsonrpc_with_ctx, project_mcp_tools, ExecutionContext, McpBackendEngine,
     McpToolCallErr, McpToolCallResult, McpToolProjection, SUPPORTED_MCP_LOG_LEVELS,
@@ -240,11 +240,8 @@ pub fn compute_exposure_context(
     let profile = profile_override
         .unwrap_or_else(|| McpExposureProfile::from_str_opt(Some(&pol.mcp.profile)));
     let proxy_configured = net.profile.enabled && net.is_ports_configured();
-    let prod_initialized = main_dir.join("config").join("policy.json").is_file()
-        || main_dir
-            .join("releases")
-            .join("deployments.jsonl")
-            .is_file();
+    let hp = maint_core::HomePaths::new(main_dir);
+    let prod_initialized = hp.policy().is_file() || hp.deployments_ledger().is_file();
     let manual_raw = pol.manual_path.trim();
     let manual_present =
         !manual_raw.is_empty() && Path::new(&expand_env_vars(manual_raw)).is_file();
@@ -436,19 +433,11 @@ pub(crate) fn prompt_defs() -> Value {
 }
 
 fn map_error_envelope(err: anyhow::Error) -> MaintErrorEnvelope {
-    let raw = if let Some(me) = err.downcast_ref::<MaintError>() {
-        me.to_envelope()
-    } else {
-        MaintErrorEnvelope {
-            ok: false,
-            exit_code: 1,
-            error_code: "E_RUNTIME".to_owned(),
-            message: err.to_string(),
-            retryable: false,
-            hint: "Inspect logs via `maint_telemetry(kind='logs')` or verify arguments.".to_owned(),
-        }
-    };
-    maint_core::redact_error_envelope(raw)
+    maint_core::build_redacted_error_envelope(
+        err.downcast_ref::<MaintError>(),
+        || err.to_string(),
+        "Inspect logs via `maint_telemetry(kind='logs')` or verify arguments.",
+    )
 }
 
 struct ToolRpcErr(MaintErrorEnvelope);

@@ -3,11 +3,51 @@ use crate::sync::{NamedEvent, NamedMutex};
 use maint_core::config::catalog;
 use maint_core::config::Policy;
 use maint_core::error::Result;
-use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
+use maint_core::sync::read_json_no_bom;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
+
+/// Shared header fields across `maintd-user` and `maintd-sys` state JSON snapshots.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonStateHeader<'a> {
+    pub schema: u8,
+    pub daemon: &'static str,
+    pub version: &'static str,
+    pub il: &'static str,
+    pub pid: u32,
+    pub ts: String,
+    pub uptime_sec: u64,
+    pub status: &'a str,
+    pub boot_time_utc: &'a str,
+    pub clean_shutdown: bool,
+    pub last_clean_shutdown_utc: Option<&'a str>,
+    pub last_wake_utc: Option<&'a str>,
+    pub config_generation: u64,
+    pub ports_generation: u64,
+    pub aux_generation: u64,
+    pub hot_reload_lkg: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_reload_error: Option<&'a str>,
+}
+
+/// Lightweight PID check for `logs\autogc-active.json` using zero-table `is_pid_alive_fast`.
+#[must_use]
+pub fn is_autogc_active_lock_alive(out_dir: &Path) -> bool {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct LockPid {
+        pid: u32,
+    }
+    let p = out_dir.join(catalog::REL_AUTOGC_ACTIVE_LOCK);
+    if !p.is_file() {
+        return false;
+    }
+    read_json_no_bom::<LockPid>(&p)
+        .is_ok_and(|meta| meta.pid > 4 && crate::memory_pdh::is_pid_alive_fast(meta.pid))
+}
 
 /// Persisted shutdown/boot markers loaded from a daemon state file at startup.
 #[derive(Debug, Default, Deserialize)]
@@ -30,10 +70,7 @@ pub fn read_prev_daemon_meta(state_path: &Path) -> PrevDaemonStateMeta {
 
 /// Serialize a typed daemon state snapshot atomically without intermediate `serde_json::Value` trees.
 pub fn write_daemon_state_json<T: Serialize>(path: &Path, snap: &T) {
-    if let Ok(mut js) = maint_core::to_pretty_json(snap) {
-        js.push('\n');
-        let _ = write_atomic_utf8(path, &js);
-    }
+    let _ = maint_core::write_json_atomic(path, snap);
 }
 
 /// Signal both `maintd-user` and `maintd-sys` hot-reload named events (`(user_ok, sys_ok)`).

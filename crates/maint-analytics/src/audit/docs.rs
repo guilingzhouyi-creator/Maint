@@ -1,9 +1,7 @@
 use maint_core::config::{DocsContractCfg, NetworkConfig};
 use maint_core::error::Result;
 use maint_core::FastHashSet;
-use maint_win32::filesystem_ntfs::{
-    walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts, KernelEntryRef,
-};
+use maint_win32::filesystem_ntfs::{walk_kernel_tree_dyn, KernelDirScanOpts};
 use regex::Regex;
 use serde::Serialize;
 use std::fs;
@@ -172,32 +170,8 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
         }
         let docs_dir = root_dir.join(maint_core::config::catalog::DIR_DOCS);
         if docs_dir.is_dir() {
-            struct DocsWalkSink {
-                out: std::sync::Mutex<Vec<PathBuf>>,
-            }
-            impl DirVisitSink for DocsWalkSink {
-                type Local = Vec<PathBuf>;
-                fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
-                    use std::os::windows::ffi::OsStringExt;
-                    let p = entry
-                        .parent_dir
-                        .join(std::ffi::OsString::from_wide(entry.name_u16));
-                    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
-                        local.push(p);
-                    }
-                }
-                fn merge(&self, locals: Vec<Self::Local>) {
-                    if let Ok(mut g) = self.out.lock() {
-                        for l in locals {
-                            g.extend(l);
-                        }
-                    }
-                }
-            }
-            let sink = DocsWalkSink {
-                out: std::sync::Mutex::new(Vec::new()),
-            };
-            walk_kernel_tree_with(
+            let out_files = std::sync::Mutex::new(Vec::new());
+            walk_kernel_tree_dyn(
                 &docs_dir,
                 KernelDirScanOpts {
                     max_depth: Some(4),
@@ -205,9 +179,20 @@ pub fn verify_docs_contract(setup_dir: &Path, main_dir: Option<&Path>) -> Result
                 },
                 1,
                 false,
-                &sink,
+                &|_| true,
+                &|entry| {
+                    use std::os::windows::ffi::OsStringExt;
+                    let p = entry
+                        .parent_dir
+                        .join(std::ffi::OsString::from_wide(entry.name_u16));
+                    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
+                        if let Ok(mut g) = out_files.lock() {
+                            g.push(p);
+                        }
+                    }
+                },
             );
-            if let Ok(files) = sink.out.into_inner() {
+            if let Ok(files) = out_files.into_inner() {
                 for p in files {
                     let rel = p
                         .strip_prefix(root_dir)

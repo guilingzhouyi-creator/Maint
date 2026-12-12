@@ -390,7 +390,8 @@ fn parse_driver_db_original_inf(subkey_name: &str) -> Option<String> {
 fn enum_driver_database_packages(sys_root: &Path) -> Vec<(ParsedPnpDriver, Option<PathBuf>)> {
     use winreg::enums::KEY_READ;
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let Ok(pkgs) = hklm.open_subkey_with_flags(r"SYSTEM\DriverDatabase\DriverPackages", KEY_READ)
+    let Ok(pkgs) =
+        hklm.open_subkey_with_flags(crate::constants::REG_DRIVER_PACKAGES_SUBKEY, KEY_READ)
     else {
         return Vec::new();
     };

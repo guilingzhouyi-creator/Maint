@@ -35,7 +35,7 @@ pub fn compact_vhdx_native(vhdx_path: &Path) -> Result<VhdCompactResult> {
     if is_file_locked(vhdx_path) {
         return Err(MaintError::Win32 {
             api: "compact_vhdx_native(locked)",
-            code: 32, // ERROR_SHARING_VIOLATION
+            code: crate::constants::ERROR_SHARING_VIOLATION_U32,
             detail: vhdx_path.display().to_string(),
         });
     }

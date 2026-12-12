@@ -7,7 +7,6 @@ static REFS_DRIVE_CACHE: [std::sync::atomic::AtomicU8; 26] =
 /// resolving mounted folder Dev Drives (`GetVolumePathNameW`) cleanly as well as drive letters.
 #[must_use]
 pub fn is_refs_volume_path(path: &Path) -> bool {
-    use std::sync::atomic::Ordering;
     if let Some(s) = path.as_os_str().to_str() {
         let clean = s.strip_prefix(NT_EXTENDED_PREFIX).unwrap_or(s);
         let b = clean.as_bytes();
@@ -15,17 +14,7 @@ pub fn is_refs_volume_path(path: &Path) -> bool {
             && b[0].is_ascii_alphabetic()
             && b[1] == b':';
         if is_plain_root {
-            let drv_upper = b[0].to_ascii_uppercase();
-            let idx = (drv_upper - b'A') as usize;
-            match REFS_DRIVE_CACHE[idx].load(Ordering::Relaxed) {
-                1 => return false,
-                2 => return true,
-                _ => {}
-            }
-            let root_w = [u16::from(drv_upper), u16::from(b':'), u16::from(b'\\'), 0];
-            let is_refs = query_vol_fs_is_refs(&root_w);
-            REFS_DRIVE_CACHE[idx].store(if is_refs { 2 } else { 1 }, Ordering::Relaxed);
-            return is_refs;
+            return cached_drive_is_refs(&REFS_DRIVE_CACHE, b[0]);
         }
     }
 
@@ -49,22 +38,10 @@ pub fn is_refs_volume_path(path: &Path) -> bool {
             && (vol_buf[0] as u8).is_ascii_alphabetic()
             && vol_buf[1] == b':' as u16
             && vol_buf[2] == b'\\' as u16;
-        let slot = if is_plain_drive {
-            let idx = ((vol_buf[0] as u8).to_ascii_uppercase() - b'A') as usize;
-            match REFS_DRIVE_CACHE[idx].load(Ordering::Relaxed) {
-                1 => return false,
-                2 => return true,
-                _ => {}
-            }
-            Some(idx)
-        } else {
-            None
-        };
-        let is_refs = query_vol_fs_is_refs(&vol_buf[..=vol_end]);
-        if let Some(slot_idx) = slot {
-            REFS_DRIVE_CACHE[slot_idx].store(if is_refs { 2 } else { 1 }, Ordering::Relaxed);
+        if is_plain_drive {
+            return cached_drive_is_refs(&REFS_DRIVE_CACHE, vol_buf[0] as u8);
         }
-        return is_refs;
+        return query_vol_fs_is_refs(&vol_buf[..=vol_end]);
     }
 
     let s = abs.to_string_lossy();
@@ -73,16 +50,22 @@ pub fn is_refs_volume_path(path: &Path) -> bool {
     if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
         return false;
     }
-    let drv_upper = b[0].to_ascii_uppercase();
+    cached_drive_is_refs(&REFS_DRIVE_CACHE, b[0])
+}
+
+#[inline]
+fn cached_drive_is_refs(cache: &[std::sync::atomic::AtomicU8; 26], drv_ascii: u8) -> bool {
+    use std::sync::atomic::Ordering;
+    let drv_upper = drv_ascii.to_ascii_uppercase();
     let slot_idx = (drv_upper - b'A') as usize;
-    match REFS_DRIVE_CACHE[slot_idx].load(Ordering::Relaxed) {
+    match cache[slot_idx].load(Ordering::Relaxed) {
         1 => return false,
         2 => return true,
         _ => {}
     }
     let root_w = [u16::from(drv_upper), u16::from(b':'), u16::from(b'\\'), 0];
     let is_refs = query_vol_fs_is_refs(&root_w);
-    REFS_DRIVE_CACHE[slot_idx].store(if is_refs { 2 } else { 1 }, Ordering::Relaxed);
+    cache[slot_idx].store(if is_refs { 2 } else { 1 }, Ordering::Relaxed);
     is_refs
 }
 
@@ -117,7 +100,9 @@ pub fn is_rotational_disk(path: &Path) -> Option<bool> {
     static ROTATIONAL_CACHE: [AtomicU8; 26] = [const { AtomicU8::new(0) }; 26];
     let abs = std::path::absolute(path).ok()?;
     let s = abs.to_string_lossy();
-    let clean = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let clean = s
+        .strip_prefix(crate::constants::NT_EXTENDED_PREFIX)
+        .unwrap_or(&s);
     let bytes = clean.as_bytes();
     if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
         return None;
@@ -130,8 +115,15 @@ pub fn is_rotational_disk(path: &Path) -> Option<bool> {
         3 => return None,
         _ => {}
     }
-    let vol_path = format!(r"\\.\{drv_upper}:");
-    let wide = to_wide_nul(Path::new(&vol_path));
+    let wide = [
+        b'\\' as u16,
+        b'\\' as u16,
+        b'.' as u16,
+        b'\\' as u16,
+        u16::from(drv_upper as u8),
+        b':' as u16,
+        0,
+    ];
     // SAFETY: NUL-terminated volume device path opened with 0 access for read-only storage property IOCTL.
     let h = unsafe {
         CreateFileW(

@@ -11,13 +11,15 @@ pub(crate) use maint_ops::mcp::{
 pub(crate) use maint_ops::mcp::{
     compute_exposure_context, record_startup_exe_sig, McpExposureContext, McpExposureProfile,
 };
+#[cfg(test)]
+pub(crate) use serde_json::json;
 
 use maint_core::{
     rpc_err, ExecutionContext, ExposurePolicy, ExposureTier, MaintError, StreamFrameKind,
     StreamSink, MAX_MCP_STDIO_LINE_BYTES,
 };
 use maint_ops::mcp::{process_mcp_request_with_subscriptions_and_ctx, McpRequestSession};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, BufRead, BufWriter, Stdout, Write};
 use std::path::Path;
@@ -33,13 +35,23 @@ fn exe_visibility_key(ctx: &McpExposureContext) -> (bool, bool, bool, bool) {
     )
 }
 
-fn write_stdio_json_line(out: &Arc<Mutex<BufWriter<Stdout>>>, val: &Value) -> io::Result<()> {
-    let raw = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_owned());
+fn write_stdio_json_line<T: serde::Serialize>(
+    out: &Arc<Mutex<BufWriter<Stdout>>>,
+    val: &T,
+) -> io::Result<()> {
     let mut guard = out
         .lock()
         .map_err(|_| io::Error::other("stdout lock poisoned"))?;
-    guard.write_all(raw.as_bytes())?;
+    serde_json::to_writer(&mut *guard, val).map_err(io::Error::other)?;
     guard.write_all(b"\n")?;
+    Ok(())
+}
+
+fn write_stdio_raw_line(out: &Arc<Mutex<BufWriter<Stdout>>>, line: &[u8]) -> io::Result<()> {
+    let mut guard = out
+        .lock()
+        .map_err(|_| io::Error::other("stdout lock poisoned"))?;
+    guard.write_all(line)?;
     Ok(())
 }
 
@@ -50,7 +62,43 @@ fn flush_stdio(out: &Arc<Mutex<BufWriter<Stdout>>>) -> io::Result<()> {
     guard.flush()
 }
 
-/// Canonical JSON-RPC `requestId` lookup key shared between reader cancel notifications and worker cancellation.
+fn write_progress_notif(
+    out: &Arc<Mutex<BufWriter<Stdout>>>,
+    token: &Value,
+    progress: u64,
+    total: Option<u64>,
+    message: &str,
+) -> io::Result<()> {
+    #[derive(serde::Serialize)]
+    struct Params<'a> {
+        #[serde(rename = "progressToken")]
+        progress_token: &'a Value,
+        progress: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        total: Option<u64>,
+        message: &'a str,
+    }
+    #[derive(serde::Serialize)]
+    struct Envelope<'a> {
+        jsonrpc: &'static str,
+        method: &'static str,
+        params: Params<'a>,
+    }
+    write_stdio_json_line(
+        out,
+        &Envelope {
+            jsonrpc: "2.0",
+            method: "notifications/progress",
+            params: Params {
+                progress_token: token,
+                progress,
+                total,
+                message,
+            },
+        },
+    )
+}
+
 fn jsonrpc_id_key(id: &Value) -> Option<String> {
     match id {
         Value::String(s) => Some(format!("s:{s}")),
@@ -114,27 +162,23 @@ impl StreamSink for McpStdioProgressSink {
         let Some(ref tok) = self.progress_token else {
             return Ok(());
         };
-        let msg = payload
-            .get("message")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| format!("{kind:?} trace={}", self.trace_id));
+        let msg_borrowed = payload.get("message").and_then(Value::as_str);
+        let msg_owned;
+        let msg = if let Some(m) = msg_borrowed {
+            m
+        } else {
+            msg_owned = format!("{kind:?} trace={}", self.trace_id);
+            &msg_owned
+        };
         let prog = payload
             .get("progress")
             .and_then(Value::as_u64)
             .unwrap_or(seq);
-        let notif = json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/progress",
-            "params": {
-                "progressToken": tok,
-                "progress": prog,
-                "message": msg,
+        write_progress_notif(&self.out, tok, prog, None, msg).map_err(|source| {
+            MaintError::IoPath {
+                path: std::path::PathBuf::from("stdout"),
+                source,
             }
-        });
-        write_stdio_json_line(&self.out, &notif).map_err(|source| MaintError::IoPath {
-            path: std::path::PathBuf::from("stdout"),
-            source,
         })?;
         let _ = flush_stdio(&self.out);
         Ok(())
@@ -311,20 +355,8 @@ pub(crate) fn run_mcp_serve(
                     })
                     .flatten();
                 if let Some(ref tok) = progress_tok {
-                    let start_notif = json!({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/progress",
-                        "params": {
-                            "progressToken": tok,
-                            "progress": 0,
-                            "total": 1,
-                            "message": format!(
-                                "executing {}",
-                                progress_tool.as_deref().unwrap_or("tool")
-                            ),
-                        }
-                    });
-                    write_stdio_json_line(&out, &start_notif)?;
+                    let msg = format!("executing {}", progress_tool.as_deref().unwrap_or("tool"));
+                    write_progress_notif(&out, tok, 0, Some(1), &msg)?;
                     flush_stdio(&out)?;
                 }
 
@@ -369,20 +401,8 @@ pub(crate) fn run_mcp_serve(
                 }
 
                 if let Some(tok) = progress_tok {
-                    let done_notif = json!({
-                        "jsonrpc": "2.0",
-                        "method": "notifications/progress",
-                        "params": {
-                            "progressToken": tok,
-                            "progress": 1,
-                            "total": 1,
-                            "message": format!(
-                                "completed {}",
-                                progress_tool.as_deref().unwrap_or("tool")
-                            ),
-                        }
-                    });
-                    write_stdio_json_line(&out, &done_notif)?;
+                    let msg = format!("completed {}", progress_tool.as_deref().unwrap_or("tool"));
+                    write_progress_notif(&out, &tok, 1, Some(1), &msg)?;
                 }
                 if let Some(val) = resp {
                     write_stdio_json_line(&out, &val)?;
@@ -392,17 +412,15 @@ pub(crate) fn run_mcp_serve(
                             let resources_changed =
                                 exe_visibility_key(&cur_ctx) != exe_visibility_key(&last_ctx);
                             last_ctx = cur_ctx;
-                            let tool_notif = json!({
-                                "jsonrpc": "2.0",
-                                "method": "notifications/tools/list_changed"
-                            });
-                            write_stdio_json_line(&out, &tool_notif)?;
+                            write_stdio_raw_line(
+                                &out,
+                                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n",
+                            )?;
                             if resources_changed {
-                                let res_notif = json!({
-                                    "jsonrpc": "2.0",
-                                    "method": "notifications/resources/list_changed"
-                                });
-                                write_stdio_json_line(&out, &res_notif)?;
+                                write_stdio_raw_line(
+                                    &out,
+                                    b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/list_changed\"}\n",
+                                )?;
                             }
                         }
                     }

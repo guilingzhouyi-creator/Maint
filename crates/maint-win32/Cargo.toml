@@ -12,6 +12,30 @@ bench = false
 [lints]
 workspace = true
 
+[features]
+default = ["win32-admin-com", "win32-tasks", "win32-firewall"]
+win32-admin-com = [
+    "dep:windows",
+    "windows/Win32_Graphics_Dxgi",
+    "windows/Win32_System_Wmi",
+    "windows/Win32_System_Ole",
+    "windows/Win32_System_Variant",
+    "windows/Win32_System_Com",
+]
+win32-tasks = [
+    "dep:windows",
+    "windows/Win32_System_TaskScheduler",
+    "windows/Win32_System_Ole",
+    "windows/Win32_System_Variant",
+    "windows/Win32_System_Com",
+    "windows/Win32_Foundation",
+]
+win32-firewall = [
+    "dep:windows",
+    "windows/Win32_NetworkManagement_WindowsFirewall",
+    "windows/Win32_System_Com",
+]
+
 [dependencies]
 maint-core.workspace = true
 chrono.workspace = true
@@ -20,16 +44,7 @@ libloading.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 winreg.workspace = true
-windows = { workspace = true, features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Dxgi",
-    "Win32_NetworkManagement_WindowsFirewall",
-    "Win32_System_Com",
-    "Win32_System_Ole",
-    "Win32_System_TaskScheduler",
-    "Win32_System_Variant",
-    "Win32_System_Wmi",
-] }
+windows = { workspace = true, optional = true }
 windows-sys = { workspace = true, features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",

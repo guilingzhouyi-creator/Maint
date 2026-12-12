@@ -641,7 +641,7 @@ pub fn select_dynamic_zones_with_dirty_prefixes_and_volumes<T: ZoneMetaView>(
         let ttl = if zone.ttl_hours > 0.0 {
             zone.ttl_hours
         } else {
-            12.0
+            maint_core::config::catalog::DEFAULT_ZONE_TTL_HOURS
         };
         let entry = cache.get(&zone.id);
 
@@ -690,8 +690,11 @@ pub fn select_dynamic_zones_with_dirty_prefixes_and_volumes<T: ZoneMetaView>(
                             let delta = cur.next_usn.saturating_sub(pnext);
                             (
                                 delta > 0,
-                                !zone_dirty_hit && delta < 4096,
-                                zone.id == ZONE_OS_TEMP && delta >= 32 * 1024 * 1024,
+                                !zone_dirty_hit
+                                    && delta < maint_core::config::catalog::DEFAULT_USN_QUIET_DELTA,
+                                zone.id == ZONE_OS_TEMP
+                                    && delta
+                                        >= maint_core::config::catalog::DEFAULT_USN_SYSTEM_CHURN_BYTES,
                             )
                         }
                         // Journal ID rotated or USN history wrapped below previous cursor -> invalidate & reprobe.
@@ -723,11 +726,12 @@ pub fn select_dynamic_zones_with_dirty_prefixes_and_volumes<T: ZoneMetaView>(
                                 churn = true;
                             } else {
                                 let delta = cur_head.next_usn.saturating_sub(prev_head.next_usn);
-                                if delta >= 4096 {
+                                if delta >= maint_core::config::catalog::DEFAULT_USN_QUIET_DELTA {
                                     adv = true;
                                     all_quiet = false;
                                 }
-                                if delta >= 64 * 1024 * 1024 {
+                                if delta >= maint_core::config::catalog::DEFAULT_USN_DEV_CHURN_BYTES
+                                {
                                     churn = true;
                                 }
                             }

@@ -268,7 +268,7 @@ pub(super) fn stage_docs_configs_and_ledger(
     }
 
     let manifest_val = build_manifest_value(maint_ver, repo_root, manifest_files);
-    let manifest_stage = stage_bin.join("maint-build-manifest.json");
+    let manifest_stage = stage_bin.join(catalog::FILE_BUILD_MANIFEST_JSON);
     write_atomic_utf8(
         &manifest_stage,
         &format!("{}\n", maint_core::to_pretty_json(&manifest_val)?),
@@ -283,22 +283,26 @@ pub(super) fn stage_docs_configs_and_ledger(
     });
 
     if let Some(root) = repo_root {
-        let doc_src = root.join(r"docs\agent-telemetry-contract.md");
+        let doc_src = root.join(catalog::REL_CONTRACT_DOC);
         if doc_src.is_file() {
-            let doc_stage = stage_doc.join("agent-telemetry-contract.md");
+            let doc_stage = stage_doc.join(catalog::FILE_CONTRACT_DOC);
             let raw_doc = read_utf8_no_bom(&doc_src)?;
             let target_doc_dir = opts.target_home.join(catalog::DIR_DOCS);
             let sanitized_doc = rewrite_unresolvable_doc_links_for_doc(
                 &raw_doc,
                 &[&stage_doc, stage_dir, &target_doc_dir, &opts.target_home],
-                &[catalog::FILE_CONTRACT_DOC, "README.md", "AGENTS.md"],
+                &[
+                    catalog::FILE_CONTRACT_DOC,
+                    catalog::FILE_README_MD,
+                    catalog::FILE_AGENTS_MD,
+                ],
             );
             write_atomic_utf8(&doc_stage, &sanitized_doc)?;
             sync_pairs.push(SyncPair {
                 src: doc_stage.display().to_string(),
                 dst: opts
                     .target_home
-                    .join(r"docs\agent-telemetry-contract.md")
+                    .join(catalog::REL_CONTRACT_DOC)
                     .display()
                     .to_string(),
             });
@@ -306,10 +310,10 @@ pub(super) fn stage_docs_configs_and_ledger(
         let overlay_has_readme = opts
             .site_overlay_dir
             .as_ref()
-            .is_some_and(|d| d.join("README.md").is_file());
+            .is_some_and(|d| d.join(catalog::FILE_README_MD).is_file());
         if !overlay_has_readme {
-            let readme_stage = stage_dir.join("README.md");
-            let src_readme = root.join("README.md");
+            let readme_stage = stage_dir.join(catalog::FILE_README_MD);
+            let src_readme = root.join(catalog::FILE_README_MD);
             if src_readme.is_file() {
                 let raw_readme = read_utf8_no_bom(&src_readme)?;
                 let sanitized_readme = rewrite_unresolvable_doc_links_for_doc(
@@ -317,21 +321,29 @@ pub(super) fn stage_docs_configs_and_ledger(
                     &[stage_dir, &opts.target_home],
                     &[
                         "docs/agent-telemetry-contract.md",
-                        "CHANGELOG.md",
-                        "AGENTS.md",
+                        catalog::FILE_CHANGELOG_MD,
+                        catalog::FILE_AGENTS_MD,
                     ],
                 );
                 write_atomic_utf8(&readme_stage, &sanitized_readme)?;
                 sync_pairs.push(SyncPair {
                     src: readme_stage.display().to_string(),
-                    dst: opts.target_home.join("README.md").display().to_string(),
+                    dst: opts
+                        .target_home
+                        .join(catalog::FILE_README_MD)
+                        .display()
+                        .to_string(),
                 });
-            } else if !opts.target_home.join("README.md").is_file() {
-                let stub_readme = "# Maint Runtime Home\n\n> Last Verified: 2026-12-10\n\nManaged by `bin\\maint.exe`, `bin\\maintd-user.exe`, and `bin\\maintd-sys.exe`.\n\n- Telemetry & schema contract: [docs/agent-telemetry-contract.md](docs/agent-telemetry-contract.md)\n- Configuration: `config\\policy.json` (machine-agnostic) + `config\\policy.local.json` (site overrides)\n";
+            } else if !opts.target_home.join(catalog::FILE_README_MD).is_file() {
+                let stub_readme = "# Maint Runtime Home\n\nManaged by `bin\\maint.exe`, `bin\\maintd-user.exe`, and `bin\\maintd-sys.exe`.\n\n- Telemetry & schema contract: [docs/agent-telemetry-contract.md](docs/agent-telemetry-contract.md)\n- Configuration: `config\\policy.json` (machine-agnostic) + `config\\policy.local.json` (site overrides)\n";
                 write_atomic_utf8(&readme_stage, stub_readme)?;
                 sync_pairs.push(SyncPair {
                     src: readme_stage.display().to_string(),
-                    dst: opts.target_home.join("README.md").display().to_string(),
+                    dst: opts
+                        .target_home
+                        .join(catalog::FILE_README_MD)
+                        .display()
+                        .to_string(),
                 });
             }
         }
@@ -415,7 +427,7 @@ pub(super) fn stage_docs_configs_and_ledger(
         src: stage_dossier_md.display().to_string(),
         dst: opts
             .target_home
-            .join("releases")
+            .join(catalog::REL_RELEASES_DIR)
             .join(&dossier_rel_name)
             .display()
             .to_string(),
@@ -434,7 +446,7 @@ pub(super) fn stage_docs_configs_and_ledger(
         src: stage_dossier_json.display().to_string(),
         dst: opts
             .target_home
-            .join("releases")
+            .join(catalog::REL_RELEASES_DIR)
             .join(&dossier_manifest_name)
             .display()
             .to_string(),

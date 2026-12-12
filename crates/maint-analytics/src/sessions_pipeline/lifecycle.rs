@@ -24,7 +24,7 @@ use maint_core::math::round_n;
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_core::FastHashSet;
 use maint_sessions::archive::seal_cold_session;
-use maint_sessions::usage_ledger::usage_ledger_db_path;
+use maint_sessions::usage_ledger::{checkpoint_sqlite_wal_file, usage_ledger_db_path};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -225,9 +225,7 @@ fn compact_idle_maint_analytics_dbs(
         if !p.is_file() {
             continue;
         }
-        if let Ok(con) = rusqlite::Connection::open(&p) {
-            let _ = con.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-        }
+        let _ = checkpoint_sqlite_wal_file(&p);
         targets.push(p.display().to_string());
     }
     if targets.is_empty() {

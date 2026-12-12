@@ -139,20 +139,8 @@ impl<'a> LzxPolicyMatcher<'a> {
         }
         let blocked_trie = maint_core::PathPrefixTrie::compile(&blocked_prefixes_raw);
 
-        const BLOCKED_SYS: [&str; 10] = [
-            r":\windows\",
-            r":\programdata\package cache",
-            r":\program files",
-            r"\appdata\local\packages\",
-            r"\node_modules\",
-            r"\.git\",
-            r"\.cargo\bin\",
-            r"\cargo\bin\",
-            r"\.rustup\toolchains\",
-            r"\rustup\toolchains\",
-        ];
         let blocked_sub_ac = maint_core::AcPatternMatcher::build_ascii_ci(
-            BLOCKED_SYS
+            maint_core::config::catalog::DEFAULT_AUTOGC_LZX_BLOCKED_SUBSTRS
                 .iter()
                 .copied()
                 .chain(

@@ -332,7 +332,7 @@ pub fn collect_release_corpus_summary(
         Some(raw) => Some(SemVer3::parse_cli(raw)?),
         None => None,
     };
-    let releases_root = repo_root.join("docs").join("releases");
+    let releases_root = maint_core::RepoPaths::new(repo_root).releases_docs_dir();
     let mut manifest_paths = Vec::new();
     if releases_root.is_dir() {
         collect_manifest_files_recursive(&releases_root, &mut manifest_paths);
@@ -393,9 +393,9 @@ pub fn collect_release_corpus_summary(
         };
         for art in &d.artifacts {
             match art.name.as_str() {
-                "maint.exe" => pt.maint_bytes = Some(art.bytes),
-                "maintd-user.exe" => pt.user_bytes = Some(art.bytes),
-                "maintd-sys.exe" => pt.sys_bytes = Some(art.bytes),
+                maint_core::config::catalog::BIN_MAINT_EXE => pt.maint_bytes = Some(art.bytes),
+                maint_core::config::catalog::BIN_MAINTD_USER_EXE => pt.user_bytes = Some(art.bytes),
+                maint_core::config::catalog::BIN_MAINTD_SYS_EXE => pt.sys_bytes = Some(art.bytes),
                 _ => {}
             }
         }
@@ -460,48 +460,48 @@ pub fn collect_release_corpus_summary(
     });
 
     let latest_pt = binary_trajectory.last();
-    let binary_headroom: Vec<BinarySlaHeadroom> =
-        ["maint.exe", "maintd-user.exe", "maintd-sys.exe"]
-            .into_iter()
-            .map(|bin_name| {
-                let latest_bytes = latest_pt.and_then(|pt| match bin_name {
-                    "maint.exe" => pt.maint_bytes,
-                    "maintd-user.exe" => pt.user_bytes,
-                    "maintd-sys.exe" => pt.sys_bytes,
-                    _ => None,
+    let binary_headroom: Vec<BinarySlaHeadroom> = maint_core::config::catalog::CORE_BINARIES
+        .iter()
+        .copied()
+        .map(|bin_name| {
+            let latest_bytes = latest_pt.and_then(|pt| match bin_name {
+                maint_core::config::catalog::BIN_MAINT_EXE => pt.maint_bytes,
+                maint_core::config::catalog::BIN_MAINTD_USER_EXE => pt.user_bytes,
+                maint_core::config::catalog::BIN_MAINTD_SYS_EXE => pt.sys_bytes,
+                _ => None,
+            });
+            let (warn_bytes, max_bytes) = baseline
+                .and_then(|b| b.binaries.get(bin_name))
+                .and_then(Value::as_object)
+                .map_or((None, None), |obj| {
+                    (
+                        obj.get("warnBytes").and_then(Value::as_u64),
+                        obj.get("maxBytes").and_then(Value::as_u64),
+                    )
                 });
-                let (warn_bytes, max_bytes) = baseline
-                    .and_then(|b| b.binaries.get(bin_name))
-                    .and_then(Value::as_object)
-                    .map_or((None, None), |obj| {
-                        (
-                            obj.get("warnBytes").and_then(Value::as_u64),
-                            obj.get("maxBytes").and_then(Value::as_u64),
-                        )
-                    });
-                let warn_headroom_pct = match (latest_bytes, warn_bytes) {
-                    (Some(cur), Some(w)) if w > 0 => {
-                        Some(round_n((w as f64 - cur as f64) * 100.0 / w as f64, 1))
-                    }
-                    _ => None,
-                };
-                let max_headroom_pct = match (latest_bytes, max_bytes) {
-                    (Some(cur), Some(m)) if m > 0 => {
-                        Some(round_n((m as f64 - cur as f64) * 100.0 / m as f64, 1))
-                    }
-                    _ => None,
-                };
-                BinarySlaHeadroom {
-                    binary: bin_name.to_owned(),
-                    latest_version: latest_pt.map(|p| p.version.clone()),
-                    latest_bytes,
-                    warn_bytes,
-                    max_bytes,
-                    warn_headroom_pct,
-                    max_headroom_pct,
+            let warn_headroom_pct = match (latest_bytes, warn_bytes) {
+                (Some(cur), Some(w)) if w > 0 => {
+                    Some(round_n((w as f64 - cur as f64) * 100.0 / w as f64, 1))
                 }
-            })
-            .collect();
+                _ => None,
+            };
+            let max_headroom_pct = match (latest_bytes, max_bytes) {
+                (Some(cur), Some(m)) if m > 0 => {
+                    Some(round_n((m as f64 - cur as f64) * 100.0 / m as f64, 1))
+                }
+                _ => None,
+            };
+            BinarySlaHeadroom {
+                binary: bin_name.to_owned(),
+                latest_version: latest_pt.map(|p| p.version.clone()),
+                latest_bytes,
+                warn_bytes,
+                max_bytes,
+                warn_headroom_pct,
+                max_headroom_pct,
+            }
+        })
+        .collect();
 
     let mut ratchet_streaks: Vec<RatchetStreakStat> = streak_acc
         .into_iter()
@@ -602,7 +602,7 @@ pub fn run_stats_report(opts: &StatsOpts) -> anyhow::Result<CumulativeAuditRepor
         .unwrap_or_else(|| opts.repo_root.clone());
     let baseline = resolve_default_baseline(&exe_fallback, None)
         .or_else(|| {
-            let p = opts.repo_root.join("benches").join("baseline.json");
+            let p = maint_core::RepoPaths::new(&opts.repo_root).baseline_json();
             p.is_file().then_some(p)
         })
         .and_then(|p| read_json_no_bom::<BaselineDoc>(&p).ok());

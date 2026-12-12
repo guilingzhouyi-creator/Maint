@@ -1,0 +1,21 @@
+id: no-raw-daemon-bin-literals
+language: Rust
+severity: error
+message: "Hardcoded Maint binary filename literal detected; use `maint_core::config::catalog::BIN_MAINT*_EXE` or `HomePaths`."
+note: "Import `BIN_MAINT_EXE`, `BIN_MAINTD_USER_EXE`, `BIN_MAINTD_SYS_EXE` from `maint_core::config::catalog`."
+files:
+  - "crates/*/src/**/*.rs"
+ignores:
+  - "crates/maint-core/src/config/catalog/**/*.rs"
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  kind: string_literal
+  regex: "\"maint(d-user|d-sys)?\\.exe\""
+  not:
+    inside:
+      kind: mod_item
+      has:
+        field: name
+        regex: "^tests$"
+      stopBy: end

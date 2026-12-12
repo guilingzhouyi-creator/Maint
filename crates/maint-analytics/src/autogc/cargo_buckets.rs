@@ -128,7 +128,8 @@ pub(super) fn scan_cargo_buckets_into(
         && cached_dev_zone.is_some_and(|ent| {
             !ent.cargo_bucket_bytes.is_empty()
                 && chrono::DateTime::parse_from_rfc3339(&ent.scanned_utc).is_ok_and(|dt| {
-                    (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_hours() < 12
+                    (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_hours()
+                        < maint_core::config::catalog::DEFAULT_CARGO_CLEAN_BUCKET_REUSE_HOURS
                 })
         });
     let reuse_soft_cap_bytes = base_cap_mb
@@ -412,7 +413,9 @@ fn push_incremental_prune_candidate(
         inc_window_h,
     } = spec;
     let (inc_recl, inc_victims) = inc_res;
-    if inc_recl < 64 * 1024 * 1024 || inc_victims.is_empty() {
+    if inc_recl < maint_core::config::catalog::DEFAULT_CARGO_INC_PRUNE_MIN_BYTES
+        || inc_victims.is_empty()
+    {
         return;
     }
     let id = alloc_id();

@@ -145,6 +145,296 @@ pub fn read_tail_lines(path: &Path, limit: usize) -> Vec<String> {
     lines
 }
 
+fn for_each_nonempty_jsonl_line(path: &Path, cb: &mut dyn FnMut(&[u8])) {
+    let Ok(raw) = fs::read(path) else {
+        return;
+    };
+    let clean = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
+    let mut start = 0usize;
+    for nl in memchr::memchr_iter(b'\n', clean) {
+        let line = clean[start..nl]
+            .strip_suffix(b"\r")
+            .unwrap_or(&clean[start..nl]);
+        if !line.iter().all(|b| b.is_ascii_whitespace()) {
+            cb(line);
+        }
+        start = nl + 1;
+    }
+    if start < clean.len() {
+        let line = clean[start..]
+            .strip_suffix(b"\r")
+            .unwrap_or(&clean[start..]);
+        if !line.iter().all(|b| b.is_ascii_whitespace()) {
+            cb(line);
+        }
+    }
+}
+
+fn scan_tail_jsonl_bytes_rev(path: &Path, on_line: &mut dyn FnMut(&[u8]) -> bool) {
+    let Ok(mut file) = File::open(path) else {
+        return;
+    };
+    let Ok(file_len) = file.metadata().map(|m| m.len()) else {
+        return;
+    };
+    if file_len == 0 {
+        return;
+    }
+
+    const CHUNK_BYTES: u64 = 64 * 1024;
+    let mut pos = file_len;
+    let mut carry: Vec<u8> = Vec::new();
+    let mut chunk_buf = Vec::with_capacity(CHUNK_BYTES as usize);
+    let mut join_buf = Vec::new();
+
+    'chunks: while pos > 0 {
+        let start = pos.saturating_sub(CHUNK_BYTES);
+        let len = (pos - start) as usize;
+        chunk_buf.resize(len, 0);
+        if file.seek(SeekFrom::Start(start)).is_err() || file.read_exact(&mut chunk_buf).is_err() {
+            break;
+        }
+        pos = start;
+
+        let use_joined = !carry.is_empty();
+        if use_joined {
+            join_buf.clear();
+            join_buf.reserve(len + carry.len());
+            join_buf.extend_from_slice(&chunk_buf);
+            join_buf.extend_from_slice(&carry);
+            carry.clear();
+        }
+        let segment: &[u8] = if use_joined { &join_buf } else { &chunk_buf };
+
+        let search_from = if pos > 0 {
+            match memchr::memchr(b'\n', segment) {
+                Some(nl_idx) => {
+                    carry.extend_from_slice(&segment[..nl_idx]);
+                    nl_idx + 1
+                }
+                None => {
+                    carry.extend_from_slice(segment);
+                    continue;
+                }
+            }
+        } else {
+            0
+        };
+
+        let slice = &segment[search_from..];
+        let mut end = slice.len();
+        for nl in memchr::memchr_iter(b'\n', slice).rev() {
+            let raw = &slice[nl + 1..end];
+            end = nl;
+            let mut trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+            if pos == 0 && nl == 0 {
+                trimmed = trimmed.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(trimmed);
+            }
+            if !trimmed.iter().all(|b| b.is_ascii_whitespace()) && on_line(trimmed) {
+                break 'chunks;
+            }
+        }
+        if end > 0 {
+            let raw = &slice[..end];
+            let mut trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
+            if pos == 0 {
+                trimmed = trimmed.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(trimmed);
+            }
+            if !trimmed.iter().all(|b| b.is_ascii_whitespace()) && on_line(trimmed) {
+                break 'chunks;
+            }
+        }
+    }
+
+    if !carry.is_empty() {
+        let mut trimmed = carry.as_slice().strip_suffix(b"\r").unwrap_or(&carry);
+        trimmed = trimmed.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(trimmed);
+        if !trimmed.iter().all(|b| b.is_ascii_whitespace()) {
+            let _ = on_line(trimmed);
+        }
+    }
+}
+
+fn write_raw_lines_buf(path: &Path, buf: &[u8], row_count: usize) -> Result<usize> {
+    write_atomic_bytes(path, buf)?;
+    let key = row_cache_key(path);
+    if let Ok(meta) = fs::metadata(path) {
+        store_row_count(key, meta.len(), meta_mtime_ns(&meta), row_count);
+    } else {
+        invalidate_row_count(&key);
+    }
+    Ok(row_count)
+}
+
+/// Non-generic core backing [`RollingStore::append_raw_line_capped`] (avoids monomorphizing file/memchr logic per `T`).
+pub fn append_raw_line_capped_inner(
+    path: &Path,
+    max_rows: usize,
+    compaction_slack: usize,
+    line: &str,
+) -> Result<usize> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !parent.exists() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    if !path.is_file() {
+        let mut single = String::with_capacity(line.len() + 1);
+        single.push_str(line);
+        single.push('\n');
+        write_atomic_utf8(path, &single)?;
+        return Ok(1);
+    }
+    let append_cap = if max_rows == 0 {
+        0
+    } else {
+        max_rows.saturating_add(compaction_slack)
+    };
+    let cache_key = row_cache_key(path);
+    let mut raw_bytes: Option<Vec<u8>> = None;
+    if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(path) {
+        if let Ok(meta) = f.metadata() {
+            let len = meta.len();
+            let mtime_ns = meta_mtime_ns(&meta);
+            if len > 0 {
+                // Zero-scan O(1) append when in-process stat+mtime+row-count cache matches & tail ends with LF.
+                if let Some(cached_rows) = cached_row_count(&cache_key, len, mtime_ns) {
+                    if cached_rows > 0 && (append_cap == 0 || cached_rows < append_cap) {
+                        let mut last_byte = [0u8; 1];
+                        let ends_lf = f.seek(SeekFrom::End(-1)).is_ok()
+                            && f.read_exact(&mut last_byte).is_ok()
+                            && last_byte[0] == b'\n';
+                        if ends_lf {
+                            f.seek(SeekFrom::End(0))?;
+                            f.write_all(line.as_bytes())?;
+                            f.write_all(b"\n")?;
+                            let new_rows = cached_rows + 1;
+                            if let Ok(after_meta) = f.metadata() {
+                                store_row_count(
+                                    cache_key,
+                                    after_meta.len(),
+                                    meta_mtime_ns(&after_meta),
+                                    new_rows,
+                                );
+                            } else {
+                                invalidate_row_count(&cache_key);
+                            }
+                            return Ok(new_rows);
+                        }
+                    }
+                }
+
+                // Cold start or external file modification: single-read count + populate cache.
+                if len <= 4 * 1024 * 1024 {
+                    let mut content = Vec::with_capacity(len as usize + 1);
+                    if f.read_to_end(&mut content).is_ok() {
+                        let ends_lf = content.last().copied() == Some(b'\n');
+                        if ends_lf {
+                            let lf_count = memchr::memchr_iter(b'\n', &content).count();
+                            if lf_count > 0 && (append_cap == 0 || lf_count < append_cap) {
+                                f.seek(SeekFrom::End(0))?;
+                                f.write_all(line.as_bytes())?;
+                                f.write_all(b"\n")?;
+                                let new_rows = lf_count + 1;
+                                if let Ok(after_meta) = f.metadata() {
+                                    store_row_count(
+                                        cache_key,
+                                        after_meta.len(),
+                                        meta_mtime_ns(&after_meta),
+                                        new_rows,
+                                    );
+                                }
+                                return Ok(new_rows);
+                            }
+                        }
+                        raw_bytes = Some(content);
+                    }
+                } else {
+                    let mut last_byte = [0u8; 1];
+                    let ends_lf = f.seek(SeekFrom::End(-1)).is_ok()
+                        && f.read_exact(&mut last_byte).is_ok()
+                        && last_byte[0] == b'\n';
+                    if ends_lf && f.seek(SeekFrom::Start(0)).is_ok() {
+                        let mut lf_count = 0usize;
+                        let mut buf = crate::pool::global_io_buffer_pool().acquire();
+                        while let Ok(n) = f.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            lf_count += memchr::memchr_iter(b'\n', &buf[..n]).count();
+                            if append_cap > 0 && lf_count >= append_cap {
+                                break;
+                            }
+                        }
+                        if lf_count > 0 && (append_cap == 0 || lf_count < append_cap) {
+                            f.seek(SeekFrom::End(0))?;
+                            f.write_all(line.as_bytes())?;
+                            f.write_all(b"\n")?;
+                            let new_rows = lf_count + 1;
+                            if let Ok(after_meta) = f.metadata() {
+                                store_row_count(
+                                    cache_key,
+                                    after_meta.len(),
+                                    meta_mtime_ns(&after_meta),
+                                    new_rows,
+                                );
+                            }
+                            return Ok(new_rows);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Single-allocation raw compaction using `memchr` reverse newline scan (no `Vec<String>` + lossy UTF-8 roundtrip).
+    let raw_bytes = raw_bytes.unwrap_or_else(|| fs::read(path).unwrap_or_default());
+    let clean_bytes = raw_bytes
+        .strip_prefix(b"\xEF\xBB\xBF")
+        .unwrap_or(&raw_bytes);
+    let trimmed_bytes = if clean_bytes.ends_with(b"\n") {
+        &clean_bytes[..clean_bytes.len() - 1]
+    } else {
+        clean_bytes
+    };
+    let mut keep_start = 0usize;
+    let mut existing_rows = 0usize;
+    if !trimmed_bytes.is_empty() {
+        if max_rows <= 1 {
+            keep_start = trimmed_bytes.len();
+        } else {
+            let keep_prev = max_rows - 1;
+            let mut seen = 0usize;
+            for idx in memchr::memchr_iter(b'\n', trimmed_bytes).rev() {
+                seen += 1;
+                if seen == keep_prev {
+                    keep_start = idx + 1;
+                    break;
+                }
+            }
+            existing_rows = seen.min(keep_prev) + usize::from(keep_start == 0);
+        }
+    }
+    let tail_slice = &trimmed_bytes[keep_start..];
+    let cap_bytes = tail_slice.len() + 2 + line.len();
+    let mut out = Vec::with_capacity(cap_bytes);
+    if !tail_slice.is_empty() {
+        out.extend_from_slice(tail_slice);
+        if !out.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+    }
+    out.extend_from_slice(line.as_bytes());
+    out.push(b'\n');
+    write_atomic_bytes(path, &out)?;
+    let out_rows = existing_rows.saturating_add(1).min(max_rows.max(1));
+    if let Ok(meta) = fs::metadata(path) {
+        store_row_count(cache_key, meta.len(), meta_mtime_ns(&meta), out_rows);
+    } else {
+        invalidate_row_count(&cache_key);
+    }
+    Ok(out_rows)
+}
+
 /// Thread/process-safe bounded JSONL rolling store supporting O(1) appends and high-watermark slack compaction.
 #[derive(Debug, Clone)]
 pub struct RollingStore<T> {
@@ -191,109 +481,19 @@ where
     /// Parse all valid JSONL entries in order, tolerating UTF-8 BOM and blank/corrupt lines.
     #[must_use]
     pub fn read_all(&self) -> Vec<T> {
-        let Ok(raw) = fs::read(&self.path) else {
-            return Vec::new();
-        };
-        let clean = raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&raw);
-        let mut out = Vec::with_capacity((clean.len() / 160).clamp(16, 4096));
-        let mut start = 0usize;
-        for nl in memchr::memchr_iter(b'\n', clean) {
-            let line = clean[start..nl]
-                .strip_suffix(b"\r")
-                .unwrap_or(&clean[start..nl]);
-            if !line.iter().all(|b| b.is_ascii_whitespace()) {
-                if let Ok(item) = serde_json::from_slice::<T>(line) {
-                    out.push(item);
-                }
+        let mut out = Vec::new();
+        for_each_nonempty_jsonl_line(&self.path, &mut |line| {
+            if let Ok(item) = serde_json::from_slice::<T>(line) {
+                out.push(item);
             }
-            start = nl + 1;
-        }
-        if start < clean.len() {
-            let line = clean[start..]
-                .strip_suffix(b"\r")
-                .unwrap_or(&clean[start..]);
-            if !line.iter().all(|b| b.is_ascii_whitespace()) {
-                if let Ok(item) = serde_json::from_slice::<T>(line) {
-                    out.push(item);
-                }
-            }
-        }
+        });
         out
     }
 
     /// Read up to the most recent `limit` parsed entries, reverse-seeking from EOF on large files.
     #[must_use]
     pub fn read_tail(&self, limit: usize) -> Vec<T> {
-        if limit == 0 {
-            return Vec::new();
-        }
-        let Ok(mut f) = File::open(&self.path) else {
-            return Vec::new();
-        };
-        let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
-        if file_len == 0 {
-            return Vec::new();
-        }
-        if file_len <= 65_536 {
-            let mut raw = String::with_capacity(file_len as usize);
-            if f.read_to_string(&mut raw).is_err() {
-                return Vec::new();
-            }
-            let mut all: Vec<T> = crate::sync::strip_utf8_bom(&raw)
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .filter_map(|l| serde_json::from_str::<T>(l).ok())
-                .collect();
-            if all.len() > limit {
-                all = all.split_off(all.len() - limit);
-            }
-            return all;
-        }
-        // Scan backwards in 64 KiB pooled chunks to find at least `limit + 1` newlines so we avoid parsing old rows.
-        const CHUNK_SZ: u64 = 65_536;
-        let mut pos = file_len;
-        let mut target_start = 0u64;
-        let mut seen_lf = 0usize;
-        let mut buf = crate::pool::global_io_buffer_pool().acquire();
-        let mut skip_trailing_lf = true;
-        'scan: while pos > 0 {
-            let read_len = pos.min(CHUNK_SZ) as usize;
-            let chunk_start = pos - read_len as u64;
-            if f.seek(SeekFrom::Start(chunk_start)).is_err()
-                || f.read_exact(&mut buf[..read_len]).is_err()
-            {
-                break;
-            }
-            for idx in memchr::memchr_iter(b'\n', &buf[..read_len]).rev() {
-                if skip_trailing_lf && chunk_start + (idx as u64) + 1 == file_len {
-                    skip_trailing_lf = false;
-                    continue;
-                }
-                skip_trailing_lf = false;
-                seen_lf += 1;
-                if seen_lf >= limit {
-                    target_start = chunk_start + (idx as u64) + 1;
-                    break 'scan;
-                }
-            }
-            pos = chunk_start;
-        }
-        if f.seek(SeekFrom::Start(target_start)).is_err() {
-            return Vec::new();
-        }
-        let mut tail_raw = String::new();
-        if f.read_to_string(&mut tail_raw).is_err() {
-            return Vec::new();
-        }
-        let mut parsed: Vec<T> = crate::sync::strip_utf8_bom(&tail_raw)
-            .lines()
-            .filter(|l| !l.trim().is_empty())
-            .filter_map(|l| serde_json::from_str::<T>(l).ok())
-            .collect();
-        if parsed.len() > limit {
-            parsed = parsed.split_off(parsed.len() - limit);
-        }
-        parsed
+        self.read_tail_until(limit, |_| false)
     }
 
     /// Scan backwards from EOF in bounded 64 KiB chunks, parsing JSONL rows until `should_stop(&item)` returns `true` or `limit` is reached.
@@ -305,109 +505,19 @@ where
         if limit == 0 {
             return Vec::new();
         }
-        let Ok(mut file) = File::open(&self.path) else {
-            return Vec::new();
-        };
-        let Ok(file_len) = file.metadata().map(|m| m.len()) else {
-            return Vec::new();
-        };
-        if file_len == 0 {
-            return Vec::new();
-        }
-
-        const CHUNK_BYTES: u64 = 64 * 1024;
-        let mut pos = file_len;
-        let mut carry: Vec<u8> = Vec::new();
         let mut rev_items: Vec<T> = Vec::new();
-        let mut chunk_buf = Vec::with_capacity(CHUNK_BYTES as usize);
-        let mut join_buf = Vec::new();
-
-        'chunks: while pos > 0 {
-            let start = pos.saturating_sub(CHUNK_BYTES);
-            let len = (pos - start) as usize;
-            chunk_buf.resize(len, 0);
-            if file.seek(SeekFrom::Start(start)).is_err()
-                || file.read_exact(&mut chunk_buf).is_err()
-            {
-                break;
-            }
-            pos = start;
-
-            let use_joined = !carry.is_empty();
-            if use_joined {
-                join_buf.clear();
-                join_buf.reserve(len + carry.len());
-                join_buf.extend_from_slice(&chunk_buf);
-                join_buf.extend_from_slice(&carry);
-                carry.clear();
-            }
-            let segment: &[u8] = if use_joined { &join_buf } else { &chunk_buf };
-
-            let search_from = if pos > 0 {
-                match memchr::memchr(b'\n', segment) {
-                    Some(nl_idx) => {
-                        carry.extend_from_slice(&segment[..nl_idx]);
-                        nl_idx + 1
-                    }
-                    None => {
-                        carry.extend_from_slice(segment);
-                        continue;
-                    }
+        scan_tail_jsonl_bytes_rev(&self.path, &mut |trimmed| {
+            if let Ok(item) = serde_json::from_slice::<T>(trimmed) {
+                if should_stop(&item) {
+                    return true;
                 }
-            } else {
-                0
-            };
-
-            let slice = &segment[search_from..];
-            let mut end = slice.len();
-            for nl in memchr::memchr_iter(b'\n', slice).rev() {
-                let raw = &slice[nl + 1..end];
-                end = nl;
-                let mut trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
-                if pos == 0 && nl == 0 {
-                    trimmed = trimmed.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(trimmed);
-                }
-                if !trimmed.iter().all(|b| b.is_ascii_whitespace()) {
-                    if let Ok(item) = serde_json::from_slice::<T>(trimmed) {
-                        if should_stop(&item) {
-                            break 'chunks;
-                        }
-                        rev_items.push(item);
-                        if rev_items.len() >= limit {
-                            break 'chunks;
-                        }
-                    }
+                rev_items.push(item);
+                if rev_items.len() >= limit {
+                    return true;
                 }
             }
-            if rev_items.len() < limit && end > 0 {
-                let raw = &slice[..end];
-                let mut trimmed = raw.strip_suffix(b"\r").unwrap_or(raw);
-                if pos == 0 {
-                    trimmed = trimmed.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(trimmed);
-                }
-                if !trimmed.iter().all(|b| b.is_ascii_whitespace()) {
-                    if let Ok(item) = serde_json::from_slice::<T>(trimmed) {
-                        if should_stop(&item) {
-                            break 'chunks;
-                        }
-                        rev_items.push(item);
-                    }
-                }
-            }
-        }
-
-        if !carry.is_empty() && rev_items.len() < limit {
-            let mut trimmed = carry.as_slice().strip_suffix(b"\r").unwrap_or(&carry);
-            trimmed = trimmed.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(trimmed);
-            if !trimmed.iter().all(|b| b.is_ascii_whitespace()) {
-                if let Ok(item) = serde_json::from_slice::<T>(trimmed) {
-                    if !should_stop(&item) {
-                        rev_items.push(item);
-                    }
-                }
-            }
-        }
-
+            false
+        });
         rev_items.reverse();
         rev_items.truncate(limit);
         rev_items
@@ -426,14 +536,7 @@ where
             buf.extend_from_slice(line.as_bytes());
             buf.push(b'\n');
         }
-        write_atomic_bytes(&self.path, &buf)?;
-        let key = row_cache_key(&self.path);
-        if let Ok(meta) = fs::metadata(&self.path) {
-            store_row_count(key, meta.len(), meta_mtime_ns(&meta), slice.len());
-        } else {
-            invalidate_row_count(&key);
-        }
-        Ok(slice.len())
+        write_raw_lines_buf(&self.path, &buf, slice.len())
     }
 
     /// Append a serializable item directly to the JSONL store without building an intermediate `serde_json::Value`.
@@ -450,166 +553,7 @@ where
 
     /// Append a pre-serialized JSON line using O(1) append below watermark or zero-copy `memchr` tail-slicing on compaction.
     pub fn append_raw_line_capped(&self, line: &str) -> Result<usize> {
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        if !self.path.is_file() {
-            let mut single = String::with_capacity(line.len() + 1);
-            single.push_str(line);
-            single.push('\n');
-            write_atomic_utf8(&self.path, &single)?;
-            return Ok(1);
-        }
-        let append_cap = if self.max_rows == 0 {
-            0
-        } else {
-            self.max_rows.saturating_add(self.compaction_slack)
-        };
-        let cache_key = row_cache_key(&self.path);
-        let mut raw_bytes: Option<Vec<u8>> = None;
-        if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(&self.path) {
-            if let Ok(meta) = f.metadata() {
-                let len = meta.len();
-                let mtime_ns = meta_mtime_ns(&meta);
-                if len > 0 {
-                    // Zero-scan O(1) append when in-process stat+mtime+row-count cache matches & tail ends with LF.
-                    if let Some(cached_rows) = cached_row_count(&cache_key, len, mtime_ns) {
-                        if cached_rows > 0 && (append_cap == 0 || cached_rows < append_cap) {
-                            let mut last_byte = [0u8; 1];
-                            let ends_lf = f.seek(SeekFrom::End(-1)).is_ok()
-                                && f.read_exact(&mut last_byte).is_ok()
-                                && last_byte[0] == b'\n';
-                            if ends_lf {
-                                f.seek(SeekFrom::End(0))?;
-                                f.write_all(line.as_bytes())?;
-                                f.write_all(b"\n")?;
-                                let new_rows = cached_rows + 1;
-                                if let Ok(after_meta) = f.metadata() {
-                                    store_row_count(
-                                        cache_key,
-                                        after_meta.len(),
-                                        meta_mtime_ns(&after_meta),
-                                        new_rows,
-                                    );
-                                } else {
-                                    invalidate_row_count(&cache_key);
-                                }
-                                return Ok(new_rows);
-                            }
-                        }
-                    }
-
-                    // Cold start or external file modification: single-read count + populate cache.
-                    if len <= 4 * 1024 * 1024 {
-                        let mut content = Vec::with_capacity(len as usize + 1);
-                        if f.read_to_end(&mut content).is_ok() {
-                            let ends_lf = content.last().copied() == Some(b'\n');
-                            if ends_lf {
-                                let lf_count = memchr::memchr_iter(b'\n', &content).count();
-                                if lf_count > 0 && (append_cap == 0 || lf_count < append_cap) {
-                                    f.seek(SeekFrom::End(0))?;
-                                    f.write_all(line.as_bytes())?;
-                                    f.write_all(b"\n")?;
-                                    let new_rows = lf_count + 1;
-                                    if let Ok(after_meta) = f.metadata() {
-                                        store_row_count(
-                                            cache_key,
-                                            after_meta.len(),
-                                            meta_mtime_ns(&after_meta),
-                                            new_rows,
-                                        );
-                                    }
-                                    return Ok(new_rows);
-                                }
-                            }
-                            raw_bytes = Some(content);
-                        }
-                    } else {
-                        let mut last_byte = [0u8; 1];
-                        let ends_lf = f.seek(SeekFrom::End(-1)).is_ok()
-                            && f.read_exact(&mut last_byte).is_ok()
-                            && last_byte[0] == b'\n';
-                        if ends_lf && f.seek(SeekFrom::Start(0)).is_ok() {
-                            let mut lf_count = 0usize;
-                            let mut buf = crate::pool::global_io_buffer_pool().acquire();
-                            while let Ok(n) = f.read(&mut buf) {
-                                if n == 0 {
-                                    break;
-                                }
-                                lf_count += memchr::memchr_iter(b'\n', &buf[..n]).count();
-                                if append_cap > 0 && lf_count >= append_cap {
-                                    break;
-                                }
-                            }
-                            if lf_count > 0 && (append_cap == 0 || lf_count < append_cap) {
-                                f.seek(SeekFrom::End(0))?;
-                                f.write_all(line.as_bytes())?;
-                                f.write_all(b"\n")?;
-                                let new_rows = lf_count + 1;
-                                if let Ok(after_meta) = f.metadata() {
-                                    store_row_count(
-                                        cache_key,
-                                        after_meta.len(),
-                                        meta_mtime_ns(&after_meta),
-                                        new_rows,
-                                    );
-                                }
-                                return Ok(new_rows);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        // Single-allocation raw compaction using `memchr` reverse newline scan (no `Vec<String>` + lossy UTF-8 roundtrip).
-        let raw_bytes = raw_bytes.unwrap_or_else(|| fs::read(&self.path).unwrap_or_default());
-        let clean_bytes = raw_bytes
-            .strip_prefix(b"\xEF\xBB\xBF")
-            .unwrap_or(&raw_bytes);
-        let trimmed_bytes = if clean_bytes.ends_with(b"\n") {
-            &clean_bytes[..clean_bytes.len() - 1]
-        } else {
-            clean_bytes
-        };
-        let mut keep_start = 0usize;
-        let mut existing_rows = 0usize;
-        if !trimmed_bytes.is_empty() {
-            if self.max_rows <= 1 {
-                keep_start = trimmed_bytes.len();
-            } else {
-                let keep_prev = self.max_rows - 1;
-                let mut seen = 0usize;
-                for idx in memchr::memchr_iter(b'\n', trimmed_bytes).rev() {
-                    seen += 1;
-                    if seen == keep_prev {
-                        keep_start = idx + 1;
-                        break;
-                    }
-                }
-                existing_rows = seen.min(keep_prev) + usize::from(keep_start == 0);
-            }
-        }
-        let tail_slice = &trimmed_bytes[keep_start..];
-        let cap_bytes = tail_slice.len() + 2 + line.len();
-        let mut out = Vec::with_capacity(cap_bytes);
-        if !tail_slice.is_empty() {
-            out.extend_from_slice(tail_slice);
-            if !out.ends_with(b"\n") {
-                out.push(b'\n');
-            }
-        }
-        out.extend_from_slice(line.as_bytes());
-        out.push(b'\n');
-        write_atomic_bytes(&self.path, &out)?;
-        let out_rows = existing_rows.saturating_add(1).min(self.max_rows.max(1));
-        if let Ok(meta) = fs::metadata(&self.path) {
-            store_row_count(cache_key, meta.len(), meta_mtime_ns(&meta), out_rows);
-        } else {
-            invalidate_row_count(&cache_key);
-        }
-        Ok(out_rows)
+        append_raw_line_capped_inner(&self.path, self.max_rows, self.compaction_slack, line)
     }
 
     /// Update the trailing entry in-place when `should_replace_last(&last)` is true, otherwise append via `append_raw_line_capped`.

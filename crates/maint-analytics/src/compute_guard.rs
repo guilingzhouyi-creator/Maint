@@ -192,6 +192,7 @@ fn is_build_tool_name(name_lower: &str) -> bool {
 }
 
 #[inline]
+#[cfg(feature = "full-scanners")]
 pub(crate) fn is_rust_compiler_or_cargo(name_lower: &str) -> bool {
     matches!(
         name_lower.trim_end_matches(".exe"),

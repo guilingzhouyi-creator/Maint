@@ -4,6 +4,7 @@ use super::runtime_guards::{
     reclaim_idle_working_sets, run_temp_micro_hygiene, update_pid_trackers, GovRuntimeEnv,
     GovernorOpts, GovernorSpikeInput, GovernorTickReport, WsTrimExecCtx, WslHostContext,
 };
+#[cfg(feature = "full-scanners")]
 use crate::autogc::{run_auto_gc, AutoGcOpts};
 use crate::gc::{write_maint_gc_event, GcLedgerEvent};
 use crate::logs::{invoke_maint_log_retention, save_maint_boot_snapshot_entry};
@@ -439,7 +440,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         let c_free = query_drive_free_gb(&sys_drv);
         let r_free = dev_drv_opt.as_deref().and_then(query_drive_free_gb);
         let (data_free_gb, data_watermark) =
-            crate::autogc::evaluate_watched_data_drives(&fixed_vols, &policy.autogc);
+            crate::shared::evaluate_watched_data_drives(&fixed_vols, &policy.autogc);
         let mut comp_mb = 0.0_f64;
         let mut msmp_priv_mb = 0.0_f64;
         let mut static_cnt = 0usize;
@@ -696,7 +697,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             dev_free_gb: r_free,
             data_drive_free_gb: data_free_gb,
             data_watermark,
-            disk_watermark: crate::autogc::evaluate_dev_watermark(r_free, None, &policy.autogc),
+            disk_watermark: crate::shared::evaluate_dev_watermark(r_free, None, &policy.autogc),
             top3: &top3,
             top_fam3: &top_fam3,
             top_io3: &top_io3,
@@ -945,7 +946,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             };
             let r_yellow_lim = or_pos_f64(policy.autogc.auto_prune_dev_drive_below_gb, r_yellow_gb);
             let r_below_yellow =
-                crate::autogc::evaluate_dev_watermark(r_free, r_size_opt, &policy.autogc)
+                crate::shared::evaluate_dev_watermark(r_free, r_size_opt, &policy.autogc)
                     != "GREEN"
                     || r_free.is_some_and(|r| r < r_yellow_lim);
             let r_burn_projected = match (r_free, r_burn_gb_day) {
@@ -967,7 +968,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                 c_free_val < policy.thresholds.resolved_m1_healthy_gb() || c_burn_projected;
             let data_trig = data_watermark != "GREEN";
             let is_red_emergency =
-                crate::autogc::evaluate_dev_watermark(r_free, r_size_opt, &policy.autogc) == "RED"
+                crate::shared::evaluate_dev_watermark(r_free, r_size_opt, &policy.autogc) == "RED"
                     || c_free_val < policy.thresholds.resolved_m1_full_gb()
                     || data_watermark == "RED";
             let cool_h = if r_trig || data_trig {
@@ -981,17 +982,57 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                 let proactive_dev_only =
                     r_burn_projected && !r_below_yellow && !c_trig && !data_trig;
                 let data_only = data_trig && !r_trig && !c_trig;
-                let mut ag_opts = AutoGcOpts::new(opts.main_dir);
-                ag_opts.out_dir_override = Some(&out_dir);
-                ag_opts.auto_safe_tier1 = true;
-                ag_opts.auto_compact_cold = !proactive_dev_only;
-                ag_opts.interleaved = !r_below_yellow && !proactive_dev_only && !data_only;
-                if proactive_dev_only {
-                    ag_opts.only_zones = vec![crate::scan_zones::ScanZone::DevDrive];
-                } else if data_only {
-                    ag_opts.only_zones = vec![crate::scan_zones::ScanZone::CachesBlindspot];
+                #[cfg(feature = "full-scanners")]
+                {
+                    let mut ag_opts = AutoGcOpts::new(opts.main_dir);
+                    ag_opts.out_dir_override = Some(&out_dir);
+                    ag_opts.auto_safe_tier1 = true;
+                    ag_opts.auto_compact_cold = !proactive_dev_only;
+                    ag_opts.interleaved = !r_below_yellow && !proactive_dev_only && !data_only;
+                    if proactive_dev_only {
+                        ag_opts.only_zones = vec![crate::scan_zones::ScanZone::DevDrive];
+                    } else if data_only {
+                        ag_opts.only_zones = vec![crate::scan_zones::ScanZone::CachesBlindspot];
+                    }
+                    let _ = run_auto_gc(&ag_opts);
                 }
-                let _ = run_auto_gc(&ag_opts);
+                #[cfg(not(feature = "full-scanners"))]
+                {
+                    if let Some(maint_exe) = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| {
+                            p.parent()
+                                .map(|d| d.join(maint_core::config::catalog::BIN_MAINT_EXE))
+                        })
+                        .filter(|p| p.is_file())
+                    {
+                        let mut cmd = maint_win32::os_env::hidden_command(&maint_exe);
+                        cmd.arg("--home")
+                            .arg(opts.main_dir)
+                            .arg("--out")
+                            .arg(&out_dir)
+                            .arg("--approve")
+                            .arg("autogc")
+                            .arg("--auto-safe-tier1")
+                            .arg("--quiet");
+                        if !proactive_dev_only {
+                            cmd.arg("--auto-compact-cold");
+                        }
+                        if !r_below_yellow && !proactive_dev_only && !data_only {
+                            cmd.arg("--interleaved");
+                        }
+                        if proactive_dev_only {
+                            cmd.args(["--only-zones", maint_core::rules::ZONE_DEV_DRIVE]);
+                        } else if data_only {
+                            cmd.args(["--only-zones", maint_core::rules::ZONE_CACHES_BLINDSPOT]);
+                        }
+                        let _ = cmd
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                    }
+                }
                 state.last_auto_gc_utc = Some(now_iso.clone());
                 auto_gc_triggered = true;
             }

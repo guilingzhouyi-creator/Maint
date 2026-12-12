@@ -201,10 +201,12 @@ pub(super) fn run_wsl_audit_script(
     );
     script.push_str(WSL_AUDIT_SH);
     let (_, raw_buf) = run_command_capture_bounded(
-        "wsl.exe",
+        maint_core::config::catalog::EXE_WSL,
         &["-d", distro, "--", "sh", "-s"],
         Some(script.as_bytes()),
-        std::time::Duration::from_secs(20),
+        std::time::Duration::from_secs(
+            maint_core::config::catalog::DEFAULT_WSL_NET_AUDIT_TIMEOUT_SEC,
+        ),
     )?;
     let out_s = decode_win_cli_bytes(&raw_buf);
     parse_wsl_audit_output(&out_s)

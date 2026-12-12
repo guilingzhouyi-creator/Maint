@@ -312,4 +312,72 @@ fn main() {
                 .unwrap_or(0)
         });
     }
+
+    if let Ok(td) = tempfile::tempdir() {
+        let out_dir = td.path().join("out");
+        let main_dir = td.path().join("home");
+        let _ = std::fs::create_dir_all(main_dir.join("config"));
+        let _ = std::fs::create_dir_all(out_dir.join("reports"));
+        let _ = std::fs::create_dir_all(out_dir.join("logs"));
+        let _ = std::fs::create_dir_all(out_dir.join("state"));
+        let _ = std::fs::write(main_dir.join("config").join("policy.json"), "{}\n");
+        let q = maint_analytics::telemetry_digest::DigestWindowQuery::default();
+        runner.run("telemetry_digest_report_and_wire_std", 2, 15, || {
+            maint_analytics::telemetry_digest::build_telemetry_digest_report(
+                &out_dir, &main_dir, &q, None, false,
+            )
+            .map(|b| {
+                let om = maint_analytics::telemetry_digest::render_openmetrics_1_0(&b.digest);
+                let otlp = maint_analytics::telemetry_digest::build_otlp_metrics_json(&b.digest);
+                om.len() + otlp.to_string().len()
+            })
+            .unwrap_or(0)
+        });
+
+        let td_cfg = maint_core::config::TelemetryDigestCfg::default();
+        let mcp_ro_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        });
+        runner.run("open_bus_discovery_and_mcp_ro", 3, 20, || {
+            let disc = maint_analytics::telemetry_digest::build_open_bus_discovery_payload(
+                &main_dir,
+                &out_dir,
+                &td_cfg,
+                Some("http://127.0.0.1:0"),
+                None,
+            );
+            let (_st, resp, _) =
+                maint_analytics::telemetry_digest::push_bus::dispatch_open_bus_mcp_in_dirs(
+                    main_dir.clone(),
+                    out_dir.clone(),
+                    &td_cfg,
+                    &mcp_ro_req,
+                    std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                );
+            disc.to_string().len() + resp.to_string().len()
+        });
+    }
+
+    let sample_findings: Vec<maint_analytics::shared::AuditFinding> = (0..512usize)
+        .map(|i| maint_analytics::shared::AuditFinding {
+            id: format!("C{i:03}"),
+            name: format!("Item {i}"),
+            path: format!(r"C:\Temp\item_{i}"),
+            bytes: (i as u64 + 1) * 4096,
+            gb: 0.0,
+            mb: 0.01,
+            approval: "是".to_owned(),
+            elevate: i % 5 == 0,
+            cleanable: i % 2 == 0,
+            running_lock: i % 7 == 0,
+            note: String::new(),
+        })
+        .collect();
+    runner.run_batched("audit_finding_soa_projection_512", 5, 30, 20, || {
+        let soa = maint_analytics::shared::AuditFindingTableSoA::from_findings(&sample_findings);
+        soa.sum_cleanable_bytes() as usize
+    });
 }

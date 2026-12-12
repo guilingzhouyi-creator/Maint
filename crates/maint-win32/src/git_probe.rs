@@ -96,7 +96,7 @@ fn is_two_hex_dir(name: &str) -> bool {
 fn is_git_lock_indicator(name: &str) -> Option<&'static str> {
     if name.eq_ignore_ascii_case("index.lock") {
         Some("index.lock")
-    } else if name.to_ascii_lowercase().ends_with(".lock") {
+    } else if name.len() >= 5 && name.as_bytes()[name.len() - 5..].eq_ignore_ascii_case(b".lock") {
         Some("git_lock_file")
     } else if name.eq_ignore_ascii_case("MERGE_HEAD") {
         Some("MERGE_HEAD")
@@ -263,7 +263,9 @@ impl DirVisitSink for GitDirSink<'_> {
                             age_hours: filetime_age_hours(self.now_ft, entry.last_write_ft),
                         });
                     } else {
-                        if name.to_ascii_lowercase().ends_with(".pack") {
+                        if name.len() >= 5
+                            && name.as_bytes()[name.len() - 5..].eq_ignore_ascii_case(b".pack")
+                        {
                             local.pack_files = local.pack_files.saturating_add(1);
                         }
                         local.pack_bytes = local.pack_bytes.saturating_add(phys);
@@ -482,8 +484,14 @@ pub fn has_active_git_process_for_repo(repo_root: &Path) -> bool {
         return false;
     }
     let slash_norm = norm.replace('\\', "/");
-    let pids =
-        find_matching_process_pids_ci(&[], &["git.exe", "git-lfs.exe", "git-remote-https.exe"]);
+    let pids = find_matching_process_pids_ci(
+        &[],
+        &[
+            maint_core::config::catalog::EXE_GIT,
+            "git-lfs.exe",
+            "git-remote-https.exe",
+        ],
+    );
     for pid in pids {
         if let Some(cmd) = query_process_command_line(pid) {
             let cmd_low = cmd.to_ascii_lowercase();

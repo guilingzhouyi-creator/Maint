@@ -20,7 +20,7 @@ mimalloc-alloc = ["dep:mimalloc"]
 
 [dependencies]
 maint-core.workspace = true
-maint-win32.workspace = true
+maint-win32 = { workspace = true, default-features = false, features = ["win32-firewall"] }
 mimalloc = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

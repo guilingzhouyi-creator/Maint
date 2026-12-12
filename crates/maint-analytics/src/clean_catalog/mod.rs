@@ -72,13 +72,24 @@ pub(crate) use resolvers::{
     resolve_toolchain_store_dirs_with_env, resolve_toolchain_store_roots_with_env,
 };
 
+/// Borrow the cached built-in declarative rule specs (`OnceLock`-backed; zero repeated heap allocations).
+#[must_use]
+pub fn builtin_registered_rules_slice() -> &'static [RegisteredRuleSpec] {
+    static BUILTIN_RULES: std::sync::OnceLock<Vec<RegisteredRuleSpec>> = std::sync::OnceLock::new();
+    BUILTIN_RULES
+        .get_or_init(|| {
+            let mut rules = rules_core::core_registered_rules();
+            rules_apps::append_app_rules(&mut rules);
+            rules_system::append_extended_rules(&mut rules);
+            rules
+        })
+        .as_slice()
+}
+
 /// Unified built-in declarative rule specs (`CleanerML`-inspired SSOT covering OS temp, Dev Drive, and blindspots).
 #[must_use]
 pub fn builtin_registered_rules() -> Vec<RegisteredRuleSpec> {
-    let mut rules = rules_core::core_registered_rules();
-    rules_apps::append_app_rules(&mut rules);
-    rules_system::append_extended_rules(&mut rules);
-    rules
+    builtin_registered_rules_slice().to_vec()
 }
 
 /// Effective recognition zones merging built-in defaults with `policy.registered_zones`.

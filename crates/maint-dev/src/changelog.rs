@@ -206,18 +206,17 @@ pub fn read_manifest_file_stats(manifest_path: &Path) -> BTreeMap<String, (u64, 
 }
 
 pub fn resolve_prev_binary_refs(
-    dist_root: &Path,
+    _dist_root: &Path,
     repo_root: &Path,
     prev_ver: Option<&str>,
 ) -> BTreeMap<String, (u64, String)> {
     let mut refs: BTreeMap<String, (u64, String)> = BTreeMap::new();
-    if let Some(pv) = prev_ver {
-        let prev_manifest = dist_root
-            .join(format!("maint-v{pv}-win64"))
-            .join("bin")
-            .join("maint-build-manifest.json");
+    if let Some(sv) = prev_ver.and_then(|pv| maint_core::SemVer3::parse_cli(pv).ok()) {
+        let prev_manifest = maint_core::RepoPaths::new(repo_root)
+            .dist_bundle_dir(sv)
+            .join(maint_core::config::catalog::REL_BUILD_MANIFEST);
         if prev_manifest.is_file() {
-            let label = format!("v{pv}");
+            let label = format!("v{sv}");
             for (name, (bytes, _)) in read_manifest_file_stats(&prev_manifest) {
                 refs.insert(name, (bytes, label.clone()));
             }
@@ -336,7 +335,7 @@ pub fn run_changelog_report(
 ) -> anyhow::Result<ChangelogDossierReport> {
     let target_ver = match version_opt.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => SemVer3::parse_cli(s)?,
-        None => read_workspace_version(&repo_root.join("Cargo.toml"))?,
+        None => read_workspace_version(&maint_core::RepoPaths::new(repo_root).cargo_toml())?,
     };
     let (since_tag, to_ref) =
         resolve_tag_window_for_version(repo_root, target_ver, since_opt, to_opt);
@@ -634,7 +633,7 @@ pub fn run_changelog_notes(
 ) -> anyhow::Result<ChangelogNotesReport> {
     let ver = match ver_opt.map(str::trim).filter(|s| !s.is_empty()) {
         Some(s) => SemVer3::parse_cli(s)?,
-        None => read_workspace_version(&repo_root.join("Cargo.toml"))?,
+        None => read_workspace_version(&maint_core::RepoPaths::new(repo_root).cargo_toml())?,
     };
     let text = read_utf8_no_bom(&repo_root.join("CHANGELOG.md"))?;
     let notes = extract_version_section(&text, ver).ok_or_else(|| {

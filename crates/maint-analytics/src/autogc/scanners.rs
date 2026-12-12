@@ -1,94 +1,20 @@
 use crate::clean_catalog::resolve_toolchain_store_dirs_with_env;
 pub(crate) use crate::clean_catalog::resolve_toolchain_store_roots_with_env;
+pub use crate::shared::{evaluate_dev_watermark, evaluate_watched_data_drives};
 use chrono::{DateTime, Duration, Utc};
 use maint_core::config::{expand_env_vars, AutoGcCfg, Policy};
 use maint_core::math::round_n;
 use maint_core::FastHashSet;
 use maint_win32::filesystem_ntfs::{
     filetime_to_datetime_utc, get_dir_stats_kernel, get_dir_stats_kernel_simple, is_file_locked,
-    list_top_level_entries_win32, walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts,
-    KernelEntryRef,
+    list_top_level_entries_win32, walk_kernel_tree_dyn, walk_kernel_tree_with, DirVisitSink,
+    KernelDirScanOpts, KernelEntryRef,
 };
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-
-/// Evaluate Dev Drive watermark level against configured `gb` or volume-`pct` thresholds.
-#[must_use]
-pub fn evaluate_dev_watermark(
-    dev_free_gb: Option<f64>,
-    dev_size_gb: Option<f64>,
-    cfg: &AutoGcCfg,
-) -> &'static str {
-    let Some(free_gb) = dev_free_gb else {
-        return "GREEN";
-    };
-    if cfg.normalized_watermark_mode() == "pct" {
-        if let Some(size_gb) = dev_size_gb.filter(|&s| s > 0.0) {
-            let free_pct = (free_gb / size_gb) * 100.0;
-            let red_pct = cfg.resolved_watermark_red_pct();
-            let yellow_pct = cfg.resolved_watermark_yellow_pct().max(red_pct);
-            return if free_pct < red_pct {
-                "RED"
-            } else if free_pct < yellow_pct {
-                "YELLOW"
-            } else {
-                "GREEN"
-            };
-        }
-    }
-    let red = cfg.resolved_watermark_red_gb();
-    let yellow = cfg.resolved_watermark_yellow_gb().max(red);
-    if free_gb < red {
-        "RED"
-    } else if free_gb < yellow {
-        "YELLOW"
-    } else {
-        "GREEN"
-    }
-}
-
-/// Evaluate watched non-system data drives (`watched_data_drives`, e.g. `D:`) returning `(min_free_gb, watermark)`.
-#[must_use]
-pub fn evaluate_watched_data_drives(
-    vols: &[maint_win32::filesystem_ntfs::VolumeSpaceInfo],
-    cfg: &AutoGcCfg,
-) -> (Option<f64>, &'static str) {
-    let drives = cfg.resolved_watched_data_drives();
-    if drives.is_empty() {
-        return (None, "GREEN");
-    }
-    let mut min_free: Option<f64> = None;
-    for drv in drives {
-        let free_opt = vols
-            .iter()
-            .find(|v| {
-                v.drive
-                    .trim_end_matches(['\\', '/'])
-                    .eq_ignore_ascii_case(&drv)
-            })
-            .map(|v| v.free_gb)
-            .or_else(|| maint_win32::filesystem_ntfs::query_drive_free_gb(&drv));
-        if let Some(fg) = free_opt {
-            min_free = Some(min_free.map_or(fg, |cur| cur.min(fg)));
-        }
-    }
-    let Some(min_gb) = min_free else {
-        return (None, "GREEN");
-    };
-    let red = cfg.resolved_data_drive_red_gb();
-    let yellow = cfg.resolved_data_drive_yellow_gb().max(red);
-    let wm = if min_gb < red {
-        "RED"
-    } else if min_gb < yellow {
-        "YELLOW"
-    } else {
-        "GREEN"
-    };
-    (Some(round_n(min_gb, 2)), wm)
-}
 
 pub(super) fn sccache_cap_for_watermark(watermark: &str, cfg: &AutoGcCfg) -> f64 {
     cfg.resolved_sccache_cap_gb(watermark)
@@ -386,6 +312,16 @@ fn u16_eq_ascii_exact(slice: &[u16], ascii: &str) -> bool {
             .all(|(&w, &b)| w == u16::from(b))
 }
 
+const KONDO_STATIC_SKIP_DIRS: &[&str] = &[
+    ".git",
+    ".idea",
+    ".vs",
+    ".cargo",
+    ".rustup",
+    ".nuget",
+    "site-packages",
+];
+
 fn is_kondo_skip_dir_entry(entry: &maint_win32::filesystem_ntfs::KernelEntryRef<'_>) -> bool {
     if PROJECT_MARKERS.iter().any(|spec| {
         spec.artifact_dirs
@@ -400,17 +336,9 @@ fn is_kondo_skip_dir_entry(entry: &maint_win32::filesystem_ntfs::KernelEntryRef<
     {
         return true;
     }
-    [
-        ".git",
-        ".idea",
-        ".vs",
-        ".cargo",
-        ".rustup",
-        ".nuget",
-        "site-packages",
-    ]
-    .iter()
-    .any(|d| u16_eq_ascii_exact(entry.name_u16, d))
+    KONDO_STATIC_SKIP_DIRS
+        .iter()
+        .any(|d| u16_eq_ascii_exact(entry.name_u16, d))
 }
 
 fn ecosystem_for_nested_safe_cache_entry(
@@ -445,10 +373,7 @@ fn is_kondo_skip_dir(name: &str) -> bool {
     {
         return true;
     }
-    matches!(
-        name,
-        ".git" | ".idea" | ".vs" | ".cargo" | ".rustup" | ".nuget" | "site-packages"
-    )
+    KONDO_STATIC_SKIP_DIRS.contains(&name)
 }
 
 pub(super) fn is_toolchain_store_root(path: &Path, toolchain_roots: &FastHashSet<String>) -> bool {
@@ -1298,32 +1223,8 @@ pub(super) fn latest_write_age_days(dir: &Path, max_depth: usize) -> (f64, DateT
         .and_then(|m| m.modified().ok())
         .map(DateTime::<Utc>::from);
     if max_depth > 0 {
-        struct MaxWriteSink {
-            max_ft: std::sync::atomic::AtomicU64,
-        }
-        impl DirVisitSink for MaxWriteSink {
-            type Local = u64;
-            fn should_enter_dir(
-                &self,
-                local: &mut Self::Local,
-                entry: &KernelEntryRef<'_>,
-            ) -> bool {
-                *local = (*local).max(entry.last_write_ft);
-                true
-            }
-            fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
-                *local = (*local).max(entry.last_write_ft);
-            }
-            fn merge(&self, locals: Vec<Self::Local>) {
-                let best = locals.into_iter().max().unwrap_or(0);
-                self.max_ft
-                    .fetch_max(best, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        let sink = MaxWriteSink {
-            max_ft: std::sync::atomic::AtomicU64::new(0),
-        };
-        walk_kernel_tree_with(
+        let max_ft = std::sync::atomic::AtomicU64::new(0);
+        walk_kernel_tree_dyn(
             dir,
             KernelDirScanOpts {
                 max_depth: Some(max_depth.saturating_sub(1)),
@@ -1331,9 +1232,15 @@ pub(super) fn latest_write_age_days(dir: &Path, max_depth: usize) -> (f64, DateT
             },
             1,
             true,
-            &sink,
+            &|entry| {
+                max_ft.fetch_max(entry.last_write_ft, std::sync::atomic::Ordering::Relaxed);
+                true
+            },
+            &|entry| {
+                max_ft.fetch_max(entry.last_write_ft, std::sync::atomic::Ordering::Relaxed);
+            },
         );
-        let best_ft = sink.max_ft.load(std::sync::atomic::Ordering::Relaxed);
+        let best_ft = max_ft.load(std::sync::atomic::Ordering::Relaxed);
         if best_ft > 0 {
             let ft_dt = filetime_to_datetime_utc(best_ft);
             if newest.is_none_or(|prev| ft_dt > prev) {
@@ -1513,43 +1420,37 @@ pub(super) fn collect_sccache_lru_candidates(
     }
 
     type SccacheShardScan = (u64, Vec<(i64, u64, PathBuf)>);
-    struct SccacheWalkSink {
-        cutoff_ft: u64,
-        out: std::sync::Mutex<SccacheShardScan>,
-    }
-    impl DirVisitSink for SccacheWalkSink {
-        type Local = SccacheShardScan;
-        fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
-            use std::os::windows::ffi::OsStringExt;
-            let len = entry.logical_eof;
-            local.0 = local.0.saturating_add(len);
-            if entry.last_write_ft > 0 && entry.last_write_ft < self.cutoff_ft {
-                let dt = filetime_to_datetime_utc(entry.last_write_ft);
-                let p = entry
-                    .parent_dir
-                    .join(std::ffi::OsString::from_wide(entry.name_u16));
-                local.1.push((dt.timestamp(), len, p));
-            }
-        }
-        fn merge(&self, locals: Vec<Self::Local>) {
-            if let Ok(mut g) = self.out.lock() {
-                for (tot, cold) in locals {
-                    g.0 = g.0.saturating_add(tot);
-                    g.1.extend(cold);
-                }
-            }
-        }
-    }
     let shard_results: Vec<SccacheShardScan> = crate::pool::run_in_default_bounded_pool(|| {
         subdirs
             .into_par_iter()
             .map(|sub| {
-                let sink = SccacheWalkSink {
-                    cutoff_ft,
-                    out: std::sync::Mutex::new((0, Vec::new())),
-                };
-                walk_kernel_tree_with(&sub, KernelDirScanOpts::default(), 1, true, &sink);
-                sink.out.into_inner().unwrap_or_default()
+                let out = std::sync::Mutex::new((0u64, Vec::new()));
+                walk_kernel_tree_dyn(
+                    &sub,
+                    KernelDirScanOpts::default(),
+                    1,
+                    true,
+                    &|_| true,
+                    &|entry| {
+                        use std::os::windows::ffi::OsStringExt;
+                        let len = entry.logical_eof;
+                        let cold_hit = (entry.last_write_ft > 0 && entry.last_write_ft < cutoff_ft)
+                            .then(|| {
+                                let dt = filetime_to_datetime_utc(entry.last_write_ft);
+                                let p = entry
+                                    .parent_dir
+                                    .join(std::ffi::OsString::from_wide(entry.name_u16));
+                                (dt.timestamp(), len, p)
+                            });
+                        if let Ok(mut g) = out.lock() {
+                            g.0 = g.0.saturating_add(len);
+                            if let Some(hit) = cold_hit {
+                                g.1.push(hit);
+                            }
+                        }
+                    },
+                );
+                out.into_inner().unwrap_or_default()
             })
             .collect()
     });

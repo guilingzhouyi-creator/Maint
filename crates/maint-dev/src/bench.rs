@@ -205,6 +205,18 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                     }
                 }
             }
+            let mut unregistered: Vec<String> = micro_stats
+                .keys()
+                .filter(|k| !opts.record && !base.microbenchmarks.contains_key(k.as_str()))
+                .cloned()
+                .collect();
+            unregistered.sort();
+            if !unregistered.is_empty() {
+                anyhow::bail!(
+                    "unregistered microbenchmark(s) missing from baseline.json: {}",
+                    unregistered.join(", ")
+                );
+            }
             let m_keys: Vec<String> = base.microbenchmarks.keys().cloned().collect();
             for m_name in m_keys {
                 let Some(&(cur, cur_p95)) = micro_stats.get(&m_name) else {
@@ -319,6 +331,8 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
         write_atomic_utf8(&sbx_mc_out.join(r"reports\runtime-trend.jsonl"), &trend_buf)?;
 
         let mcp_payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n";
+        let mcp_roundtrip_payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/list\"}\n{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"maint_observe\",\"arguments\":{\"action\":\"inspect\",\"target\":\"capabilities\"}}}\n";
+        let user_daemon_exe = bin_dir.join(maint_core::config::catalog::BIN_MAINTD_USER_EXE);
         let clean_init_dir = || {
             let _ = fs::remove_dir_all(&sbx_init_home);
         };
@@ -447,6 +461,110 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
                     opts.iterations,
                     None,
                 )?,
+                "cli_audit_stream_ndjson" => measure_cmd_median_ms_with_env(
+                    &exe,
+                    &[
+                        "--home",
+                        &sbx_home_s,
+                        "--out-dir",
+                        &sbx_out_s,
+                        "--stream",
+                        "--format",
+                        "jsonl",
+                        "audit",
+                        "--scope",
+                        "Quick",
+                        "--no-wsl",
+                    ],
+                    None,
+                    &[0, 10],
+                    opts.iterations,
+                    None,
+                    &[
+                        ("USERPROFILE", &sbx_profile_s),
+                        ("LOCALAPPDATA", &sbx_localapp_s),
+                        ("APPDATA", &sbx_roaming_s),
+                        ("TEMP", &sbx_temp_s),
+                        ("TMP", &sbx_temp_s),
+                    ],
+                )?,
+                "cli_config_doctor" => measure_cmd_median_ms(
+                    &exe,
+                    &[
+                        "--home",
+                        &sbx_home_s,
+                        "--out-dir",
+                        &sbx_out_s,
+                        "--format",
+                        "json",
+                        "config",
+                        "doctor",
+                    ],
+                    None,
+                    &[0],
+                    opts.iterations,
+                    None,
+                )?,
+                "cli_report_digest" => measure_cmd_median_ms(
+                    &exe,
+                    &[
+                        "--home",
+                        &sbx_home_s,
+                        "--out-dir",
+                        &sbx_mc_s,
+                        "--format",
+                        "json",
+                        "report",
+                        "digest",
+                        "--window",
+                        "24h",
+                    ],
+                    None,
+                    &[0],
+                    opts.iterations,
+                    None,
+                )?,
+                "mcp_serve_tool_roundtrip" => measure_cmd_median_ms(
+                    &exe,
+                    &["--home", &sbx_home_s, "--out-dir", &sbx_out_s, "mcp-serve"],
+                    Some(mcp_roundtrip_payload),
+                    &[0],
+                    opts.iterations,
+                    None,
+                )?,
+                "cli_config_domains" => measure_cmd_median_ms(
+                    &exe,
+                    &[
+                        "--home",
+                        &sbx_home_s,
+                        "--out-dir",
+                        &sbx_out_s,
+                        "--format",
+                        "json",
+                        "config",
+                        "domains",
+                    ],
+                    None,
+                    &[0],
+                    opts.iterations,
+                    None,
+                )?,
+                "daemon_user_help_startup" => {
+                    if !user_daemon_exe.is_file() {
+                        anyhow::bail!(
+                            "missing sibling daemon binary for benchmark: {}",
+                            user_daemon_exe.display()
+                        );
+                    }
+                    measure_cmd_median_ms(
+                        &user_daemon_exe,
+                        &["--help"],
+                        None,
+                        &[0],
+                        opts.iterations,
+                        None,
+                    )?
+                }
                 other => anyhow::bail!("unknown sandboxCli metric in baseline.json: {other}"),
             };
             let Some(spec) = base

@@ -27,7 +27,7 @@ mimalloc-alloc = ["dep:mimalloc"]
 
 [dependencies]
 maint-core = { workspace = true, features = ["regex-rules"] }
-maint-win32.workspace = true
+maint-win32 = { workspace = true, features = ["win32-admin-com", "win32-tasks", "win32-firewall"] }
 maint-analytics = { workspace = true, features = ["sqlite-sessions", "dedup", "full-scanners", "telemetry-digest"] }
 maint-ops.workspace = true
 anyhow.workspace = true

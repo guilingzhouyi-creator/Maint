@@ -9,7 +9,10 @@ files:
   - "crates/maint-sessions/src/**/*.rs"
   - "crates/maint-analytics/src/**/*.rs"
   - "crates/maint-ops/src/**/*.rs"
+  - "crates/maintd-user/src/**/*.rs"
+  - "crates/maintd-sys/src/**/*.rs"
 ignores:
+  - "**/cli.rs"
   - "**/tests.rs"
   - "**/tests/**/*.rs"
 rule:

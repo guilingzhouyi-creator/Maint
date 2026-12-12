@@ -469,25 +469,26 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             print_value(&done, Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)))?;
             Ok(if done.ok { 0 } else { 1 })
         }
-        Cmd::UacBatch {
-            plan,
-            timeout_sec,
-            sys_temp,
-            win_update,
-            nvidia_cache,
-            vss_check,
-            vhdx_path,
-            remove_tasks,
-            uninstall_msi_codes,
-            prune_dead_hklm,
-            optimize_dev_drive_defender,
-            tune_memory_agent,
-            system_hygiene,
-            proxy_hardening,
-            enable_long_paths,
-            git_commit_msg,
-            manual_log_note,
-        } => {
+        Cmd::UacBatch(args) => {
+            let crate::cli_args::UacBatchCliArgs {
+                plan,
+                timeout_sec,
+                sys_temp,
+                win_update,
+                nvidia_cache,
+                vss_check,
+                vhdx_path,
+                remove_tasks,
+                uninstall_msi_codes,
+                prune_dead_hklm,
+                optimize_dev_drive_defender,
+                tune_memory_agent,
+                system_hygiene,
+                proxy_hardening,
+                enable_long_paths,
+                git_commit_msg,
+                manual_log_note,
+            } = *args;
             let resolved_timeout = timeout_sec.unwrap_or_else(|| {
                 maint_core::config_plane::global_config_plane_pool()
                     .snapshot_for(main_dir)

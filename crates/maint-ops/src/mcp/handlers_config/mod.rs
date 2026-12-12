@@ -74,11 +74,7 @@ pub(crate) fn canonical_autogc_key(raw: &str) -> String {
 
 pub(crate) fn signal_hot_reload(main_dir: &Path) -> Value {
     let pol = cached_policy_or_default(main_dir);
-    let (user, sys) = maint_win32::daemon_rt::signal_daemons_reload(&pol);
-    json!({
-        "user": user,
-        "sys": sys,
-    })
+    crate::config::signal_daemons_reload_json(main_dir, &pol)
 }
 
 pub(crate) fn commit_overlay_with_reload(

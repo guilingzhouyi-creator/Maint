@@ -416,7 +416,7 @@ fn check_workspace_crate_area_parity(
     metrics: &mut CompatDimensionMetrics,
     violations: &mut Vec<CompatViolation>,
 ) {
-    let cargo_p = repo_root.join("Cargo.toml");
+    let cargo_p = maint_core::RepoPaths::new(repo_root).cargo_toml();
     let rr_p = repo_root
         .join("crates")
         .join("maint-dev")
@@ -589,53 +589,31 @@ pub fn render_compat_markdown(report: &CompatAuditReport) -> String {
 /// Emit SARIF 2.1.0 diagnostics so reviewdog and GitHub Code Scanning annotate exact PR lines.
 #[must_use]
 pub fn render_compat_sarif(report: &CompatAuditReport) -> serde_json::Value {
-    let mut rules_seen = BTreeSet::new();
-    let mut rules = Vec::new();
-    let mut results = Vec::new();
-
+    let mut msg_bufs: Vec<String> = Vec::with_capacity(report.violations.len());
+    let mut descs: Vec<String> = Vec::with_capacity(report.violations.len());
     for v in &report.violations {
-        if rules_seen.insert(v.code) {
-            rules.push(serde_json::json!({
-                "id": v.code,
-                "name": v.dimension,
-                "shortDescription": { "text": format!("Compat / Governance violation: {}", v.code) },
-                "help": { "text": v.remediation },
-                "defaultConfiguration": { "level": "error" }
-            }));
-        }
-        results.push(serde_json::json!({
-            "ruleId": v.code,
-            "level": "error",
-            "message": { "text": format!("{} Remediation: {}", v.message, v.remediation) },
-            "locations": [{
-                "physicalLocation": {
-                    "artifactLocation": {
-                        "uri": v.file,
-                        "uriBaseId": "%SRCROOT%"
-                    },
-                    "region": {
-                        "startLine": v.line.max(1)
-                    }
-                }
-            }]
-        }));
+        msg_bufs.push(format!("{} Remediation: {}", v.message, v.remediation));
+        descs.push(format!("Compat / Governance violation: {}", v.code));
     }
-
-    serde_json::json!({
-        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-        "version": "2.1.0",
-        "runs": [{
-            "tool": {
-                "driver": {
-                    "name": "maint-compat-gate",
-                    "version": report.current_version,
-                    "informationUri": env!("CARGO_PKG_REPOSITORY"),
-                    "rules": rules
-                }
-            },
-            "results": results
-        }]
-    })
+    let items: Vec<crate::sarif::SarifResultItem<'_>> = report
+        .violations
+        .iter()
+        .enumerate()
+        .map(|(idx, v)| crate::sarif::SarifResultItem {
+            rule_id: v.code,
+            level: "error",
+            message: &msg_bufs[idx],
+            file: &v.file,
+            line: v.line,
+            rule_meta: Some(crate::sarif::SarifRuleMeta {
+                id: v.code,
+                name: v.dimension,
+                short_description: &descs[idx],
+                help_text: &v.remediation,
+            }),
+        })
+        .collect();
+    crate::sarif::build_sarif_2_1_0("maint-compat-gate", &report.current_version, &items)
 }
 
 #[cfg(test)]
@@ -888,5 +866,33 @@ const OLD_DIR: &str = r"%LOCALAPPDATA%\PC-Maintenance";
             assert_eq!(r.metrics.undocumented_lint_suppressions, 0);
             assert_eq!(r.metrics.invalid_interop_annotations, 0);
         }
+    }
+
+    #[test]
+    fn collect_repo_scan_files_skips_ignored_artifact_dirs() {
+        let sb = TempSandboxDir::create("maint_compat_skip_dirs").ok();
+        let Some(sb) = sb else {
+            return;
+        };
+        let keep = sb.path().join("crates").join("maint-x").join("src");
+        let skip_cov = sb.path().join("crates").join("maint-x").join("coverage");
+        let skip_mut = sb.path().join("scripts").join("mutants.out.tmp");
+        assert!(fs::create_dir_all(&keep).is_ok());
+        assert!(fs::create_dir_all(&skip_cov).is_ok());
+        assert!(fs::create_dir_all(&skip_mut).is_ok());
+        assert!(fs::write(keep.join("lib.rs"), "pub fn ok() {}\n").is_ok());
+        assert!(fs::write(skip_cov.join("bad.rs"), "pub fn bad() {}\n").is_ok());
+        assert!(fs::write(skip_mut.join("bad.ps1"), "Write-Output 1\n").is_ok());
+        assert!(fs::write(sb.path().join(".gitignore"), "target/\n").is_ok());
+
+        let files = collect_repo_scan_files(sb.path(), None);
+        let rels: Vec<String> = files
+            .iter()
+            .map(|p| normalize_rel_path(sb.path(), p))
+            .collect();
+        assert!(rels.iter().any(|r| r == "crates/maint-x/src/lib.rs"));
+        assert!(rels.iter().any(|r| r == ".gitignore"));
+        assert!(!rels.iter().any(|r| r.contains("coverage")));
+        assert!(!rels.iter().any(|r| r.contains("mutants.out")));
     }
 }

@@ -1,10 +1,14 @@
 use chrono::{DateTime, Utc};
-use maint_core::config::{expand_env_vars, or_pos_f64, Policy};
+use maint_core::config::{expand_env_vars, or_pos_f64, AutoGcCfg, Policy};
 use maint_core::math::round_n;
-use maint_core::{FastHashMap, FastHashSet};
+use maint_core::FastHashMap;
+#[cfg(feature = "full-scanners")]
+use maint_core::FastHashSet;
+#[cfg(not(feature = "full-scanners"))]
+use maint_win32::filesystem_ntfs::filetime_to_datetime_utc;
+#[cfg(feature = "full-scanners")]
 use maint_win32::filesystem_ntfs::{
-    filetime_to_datetime_utc, get_physical_file_size, walk_kernel_tree_with, DirVisitSink,
-    KernelDirScanOpts, KernelEntryRef,
+    filetime_to_datetime_utc, get_physical_file_size, walk_kernel_tree_dyn, KernelDirScanOpts,
 };
 use maint_win32::memory_pdh::{MemCacheDelta, OsMemoryQuick, ProcessTableSoA};
 use maint_win32::network_win::{is_loopback_http_reachable, winhttp_request};
@@ -12,7 +16,9 @@ use maint_win32::os_env::run_command_capture_in_cwd_bounded;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+#[cfg(feature = "full-scanners")]
+use std::path::Path;
+use std::path::PathBuf;
 
 pub use maint_core::{val_bool, val_f64, val_i64, val_str, val_str_arr};
 
@@ -78,6 +84,7 @@ impl AuditFindingTableSoA {
 }
 
 /// Discover Docker Desktop and WSL2 `.vhdx` virtual disks plus the largest WSL2 store candidate.
+#[cfg(feature = "full-scanners")]
 pub(crate) fn discover_host_vhdx_and_largest_wsl(
     localapp: &str,
 ) -> (Vec<Value>, Option<(PathBuf, f64, f64)>) {
@@ -127,30 +134,8 @@ pub(crate) fn discover_host_vhdx_and_largest_wsl(
     ] {
         let root = base.join(sub);
         if root.is_dir() {
-            struct VhdxWalkSink {
-                out: std::sync::Mutex<Vec<PathBuf>>,
-            }
-            impl DirVisitSink for VhdxWalkSink {
-                type Local = Vec<PathBuf>;
-                fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
-                    if entry.name_eq_ascii_icase("ext4.vhdx") {
-                        use std::os::windows::ffi::OsStringExt;
-                        let nm = std::ffi::OsString::from_wide(entry.name_u16);
-                        local.push(entry.parent_dir.join(nm));
-                    }
-                }
-                fn merge(&self, locals: Vec<Self::Local>) {
-                    if let Ok(mut g) = self.out.lock() {
-                        for l in locals {
-                            g.extend(l);
-                        }
-                    }
-                }
-            }
-            let sink = VhdxWalkSink {
-                out: std::sync::Mutex::new(Vec::new()),
-            };
-            walk_kernel_tree_with(
+            let out_files = std::sync::Mutex::new(Vec::new());
+            walk_kernel_tree_dyn(
                 &root,
                 KernelDirScanOpts {
                     max_depth: Some(depth.saturating_sub(1)),
@@ -158,9 +143,18 @@ pub(crate) fn discover_host_vhdx_and_largest_wsl(
                 },
                 1,
                 false,
-                &sink,
+                &|_| true,
+                &|entry| {
+                    if entry.name_eq_ascii_icase("ext4.vhdx") {
+                        use std::os::windows::ffi::OsStringExt;
+                        let nm = std::ffi::OsString::from_wide(entry.name_u16);
+                        if let Ok(mut g) = out_files.lock() {
+                            g.push(entry.parent_dir.join(nm));
+                        }
+                    }
+                },
             );
-            if let Ok(files) = sink.out.into_inner() {
+            if let Ok(files) = out_files.into_inner() {
                 for p in files {
                     inspect_file(kind, p, track_best);
                 }
@@ -585,6 +579,81 @@ pub fn execute_custom_measures_for_phase(
         }
     }
     out
+}
+
+/// Evaluate Dev Drive watermark level against configured `gb` or volume-`pct` thresholds.
+#[must_use]
+pub fn evaluate_dev_watermark(
+    dev_free_gb: Option<f64>,
+    dev_size_gb: Option<f64>,
+    cfg: &AutoGcCfg,
+) -> &'static str {
+    let Some(free_gb) = dev_free_gb else {
+        return "GREEN";
+    };
+    if cfg.normalized_watermark_mode() == "pct" {
+        if let Some(size_gb) = dev_size_gb.filter(|&s| s > 0.0) {
+            let free_pct = (free_gb / size_gb) * 100.0;
+            let red_pct = cfg.resolved_watermark_red_pct();
+            let yellow_pct = cfg.resolved_watermark_yellow_pct().max(red_pct);
+            return if free_pct < red_pct {
+                "RED"
+            } else if free_pct < yellow_pct {
+                "YELLOW"
+            } else {
+                "GREEN"
+            };
+        }
+    }
+    let red = cfg.resolved_watermark_red_gb();
+    let yellow = cfg.resolved_watermark_yellow_gb().max(red);
+    if free_gb < red {
+        "RED"
+    } else if free_gb < yellow {
+        "YELLOW"
+    } else {
+        "GREEN"
+    }
+}
+
+/// Evaluate watched non-system data drives (`watched_data_drives`, e.g. `D:`) returning `(min_free_gb, watermark)`.
+#[must_use]
+pub fn evaluate_watched_data_drives(
+    vols: &[maint_win32::filesystem_ntfs::VolumeSpaceInfo],
+    cfg: &AutoGcCfg,
+) -> (Option<f64>, &'static str) {
+    let drives = cfg.resolved_watched_data_drives();
+    if drives.is_empty() {
+        return (None, "GREEN");
+    }
+    let mut min_free: Option<f64> = None;
+    for drv in drives {
+        let free_opt = vols
+            .iter()
+            .find(|v| {
+                v.drive
+                    .trim_end_matches(['\\', '/'])
+                    .eq_ignore_ascii_case(&drv)
+            })
+            .map(|v| v.free_gb)
+            .or_else(|| maint_win32::filesystem_ntfs::query_drive_free_gb(&drv));
+        if let Some(fg) = free_opt {
+            min_free = Some(min_free.map_or(fg, |cur| cur.min(fg)));
+        }
+    }
+    let Some(min_gb) = min_free else {
+        return (None, "GREEN");
+    };
+    let red = cfg.resolved_data_drive_red_gb();
+    let yellow = cfg.resolved_data_drive_yellow_gb().max(red);
+    let wm = if min_gb < red {
+        "RED"
+    } else if min_gb < yellow {
+        "YELLOW"
+    } else {
+        "GREEN"
+    };
+    (Some(round_n(min_gb, 2)), wm)
 }
 
 #[cfg(test)]

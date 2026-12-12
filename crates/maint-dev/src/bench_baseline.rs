@@ -150,25 +150,19 @@ pub struct BenchGateOpts {
     pub out_md: Option<PathBuf>,
 }
 
+#[inline]
 pub fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
+    maint_core::math::round_n(v, 2)
 }
 
+#[inline]
 fn round1(v: f64) -> f64 {
-    (v * 10.0).round() / 10.0
+    maint_core::math::round_n(v, 1)
 }
 
-fn median(values: &mut [f64]) -> f64 {
-    if values.is_empty() {
-        return 0.0;
-    }
-    values.sort_by(f64::total_cmp);
-    let mid = values.len() / 2;
-    if values.len() % 2 == 1 {
-        values[mid]
-    } else {
-        (values[mid - 1] + values[mid]) / 2.0
-    }
+#[inline]
+fn median(values: &[f64]) -> f64 {
+    maint_core::math::quantile(values, 0.5).unwrap_or(0.0)
 }
 
 pub fn measure_cmd_median_ms(
@@ -250,7 +244,7 @@ pub fn measure_cmd_median_ms_with_env(
     for _ in 0..eff_runs {
         samples.push(run_once()?);
     }
-    Ok(median(&mut samples))
+    Ok(median(&samples))
 }
 
 pub fn resolve_default_baseline(exe: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
@@ -258,13 +252,13 @@ pub fn resolve_default_baseline(exe: &Path, explicit: Option<&Path>) -> Option<P
         return Some(p.to_path_buf());
     }
     if let Ok(cwd) = std::env::current_dir() {
-        let p = cwd.join("benches").join("baseline.json");
+        let p = maint_core::RepoPaths::new(&cwd).baseline_json();
         if p.is_file() {
             return Some(p);
         }
     }
     for anc in exe.ancestors() {
-        let cand = anc.join("benches").join("baseline.json");
+        let cand = maint_core::RepoPaths::new(anc).baseline_json();
         if cand.is_file() {
             return Some(cand);
         }
@@ -276,7 +270,7 @@ pub fn resolve_cargo_toml_near(baseline: &Path) -> Option<PathBuf> {
     baseline
         .parent()
         .and_then(Path::parent)
-        .map(|p| p.join("Cargo.toml"))
+        .map(|p| maint_core::RepoPaths::new(p).cargo_toml())
         .filter(|p| p.is_file())
 }
 

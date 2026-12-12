@@ -202,12 +202,6 @@ pub fn probe_companion_liveness_check(probe: &CompanionLivenessProbeSpec) -> Com
     }
 }
 
-#[inline]
-fn is_loopback_host(host: &str) -> bool {
-    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
-    trimmed == "127.0.0.1" || trimmed == "::1" || trimmed.eq_ignore_ascii_case("localhost")
-}
-
 /// Single-pass OS snapshot reused across multiple companion probes in one daemon/CLI tick.
 #[derive(Debug, Default)]
 pub struct CompanionProbeContext {
@@ -239,15 +233,10 @@ impl CompanionProbeContext {
         if target.is_empty() {
             return Some(false);
         }
-        let target_stem =
-            if target.len() > 4 && target[target.len() - 4..].eq_ignore_ascii_case(".exe") {
-                &target[..target.len() - 4]
-            } else {
-                target
-            };
+        let target_stem = maint_core::strip_exe_suffix(target);
         Some(procs.names_lower.iter().any(|cn| {
             let n = cn.as_str();
-            let n_stem = n.strip_suffix(".exe").unwrap_or(n);
+            let n_stem = maint_core::strip_exe_suffix(n);
             n.eq_ignore_ascii_case(target) || n_stem.eq_ignore_ascii_case(target_stem)
         }))
     }
@@ -387,7 +376,7 @@ pub fn probe_companion_health_in(
 
     let dep_port_ok = if spec.dep_port > 0 {
         if let Some(set) = listen_ports {
-            if probe_mode == "listen_socket" || is_loopback_host(host) {
+            if probe_mode == "listen_socket" || maint_core::net_url::is_loopback_host(host) {
                 set.contains(&spec.dep_port)
             } else {
                 tcp_connect_probe(host, spec.dep_port, timeout_ms).0

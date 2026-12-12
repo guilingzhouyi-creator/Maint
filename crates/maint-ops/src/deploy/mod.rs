@@ -113,7 +113,7 @@ pub fn resolve_git_short_rev(repo_root: Option<&Path>) -> String {
     let Some(root) = repo_root else {
         return "standalone".to_owned();
     };
-    hidden_command("git.exe")
+    hidden_command(catalog::EXE_GIT)
         .args(["-C"])
         .arg(root)
         .args(["rev-parse", "--short", "HEAD"])
@@ -406,7 +406,7 @@ pub fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
             .target_home
             .join(catalog::REL_LAST_GOOD_BACKUP)
             .join(catalog::REL_BIN_DIR)
-            .join("maint.exe")
+            .join(catalog::BIN_MAINT_EXE)
             .is_file();
 
     let uac = match uac_res {
@@ -457,7 +457,7 @@ pub fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     let deployed_maint = opts
         .target_home
         .join(catalog::REL_BIN_DIR)
-        .join("maint.exe");
+        .join(catalog::BIN_MAINT_EXE);
     match hidden_command(&deployed_maint)
         .args(["--home"])
         .arg(&opts.target_home)
@@ -522,7 +522,7 @@ pub fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
             .target_home
             .join(catalog::REL_LAST_GOOD_BACKUP)
             .join(catalog::REL_BIN_DIR)
-            .join("maint.exe")
+            .join(catalog::BIN_MAINT_EXE)
             .is_file()
         && run_deploy_rollback(
             &opts.target_home,

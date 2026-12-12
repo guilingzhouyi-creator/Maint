@@ -148,6 +148,21 @@ pub fn sync_wsl_timezone(
 ///
 /// Returns `(should_write, custom_user_file_preserved)`. Multi-line or user-customized files are never overwritten.
 #[must_use]
+pub fn dedup_ie_proxy_override(hkcu: &RegKey) -> bool {
+    if let Ok(ie) = hkcu.open_subkey_with_flags(
+        crate::constants::REG_INTERNET_SETTINGS_SUBKEY,
+        KEY_READ | KEY_WRITE,
+    ) {
+        if let Ok(po) = ie.get_value::<String, _>("ProxyOverride") {
+            let dedup = dedup_semicolon_list(&po);
+            if !dedup.is_empty() && dedup != po && ie.set_value("ProxyOverride", &dedup).is_ok() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn plan_curlrc_write(existing: Option<&str>, want: &str) -> (bool, bool) {
     let Some(raw) = existing else {
         return (true, false);
@@ -224,7 +239,10 @@ pub fn apply_user_proxy_state_with_opts(
         } else {
             node_options_val.trim()
         };
-        if let Ok((env_k, _)) = hkcu.create_subkey_with_flags("Environment", KEY_READ | KEY_WRITE) {
+        if let Ok((env_k, _)) = hkcu.create_subkey_with_flags(
+            crate::constants::REG_HKCU_ENVIRONMENT_SUBKEY,
+            KEY_READ | KEY_WRITE,
+        ) {
             for (k, v) in [
                 ("HTTP_PROXY", proxy_url.as_str()),
                 ("HTTPS_PROXY", proxy_url.as_str()),
@@ -247,18 +265,7 @@ pub fn apply_user_proxy_state_with_opts(
                 }
             }
         }
-        if let Ok(ie) = hkcu.open_subkey_with_flags(
-            crate::constants::REG_INTERNET_SETTINGS_SUBKEY,
-            KEY_READ | KEY_WRITE,
-        ) {
-            if let Ok(po) = ie.get_value::<String, _>("ProxyOverride") {
-                let dedup = dedup_semicolon_list(&po);
-                if !dedup.is_empty() && dedup != po && ie.set_value("ProxyOverride", &dedup).is_ok()
-                {
-                    inet_changed = true;
-                }
-            }
-        }
+        inet_changed |= dedup_ie_proxy_override(&hkcu);
         if let Ok(home) = std::env::var("USERPROFILE") {
             let home_p = PathBuf::from(home);
             let want = format!("proxy = \"{proxy_url}\"\n");
@@ -285,19 +292,7 @@ pub fn apply_user_proxy_state_with_opts(
             }
         }
     } else {
-        let mut override_changed = false;
-        if let Ok(ie) = hkcu.open_subkey_with_flags(
-            crate::constants::REG_INTERNET_SETTINGS_SUBKEY,
-            KEY_READ | KEY_WRITE,
-        ) {
-            if let Ok(po) = ie.get_value::<String, _>("ProxyOverride") {
-                let dedup = dedup_semicolon_list(&po);
-                if !dedup.is_empty() && dedup != po && ie.set_value("ProxyOverride", &dedup).is_ok()
-                {
-                    override_changed = true;
-                }
-            }
-        }
+        let override_changed = dedup_ie_proxy_override(&hkcu);
         let recorded_port = read_cascade_proxy_state(ctx.cascade_state_path)
             .filter(|s| s.cascade_owned && s.upstream_port > 0)
             .map(|s| s.upstream_port);

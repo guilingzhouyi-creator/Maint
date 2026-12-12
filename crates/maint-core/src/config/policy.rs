@@ -733,6 +733,8 @@ pub struct Policy {
     pub custom_ledger_category_rules: Vec<LedgerCategoryRuleSpec>,
     pub blindspot_vendor_safelist_extra: Vec<String>,
     pub dev_drive_skip_dirs_extra: Vec<String>,
+    /// Optional additional case-insensitive substrings treated as site/dev path leaks during `verify-prod`.
+    pub release_leak_substrings: Vec<String>,
     pub registered_zones: Vec<RecognitionZoneSpec>,
     pub registered_rules: Vec<RegisteredRuleSpec>,
     pub registered_autogc_paths: Vec<AutoGcPathRuleSpec>,
@@ -757,7 +759,7 @@ fn validate_non_neg(name: &str, v: f64) -> Result<()> {
 impl Policy {
     /// Load and validate policy JSON from `<main_dir>\config\policy.json` (merging optional `policy.local.json`).
     pub fn load_from_main_dir(main_dir: &Path) -> Result<Self> {
-        let p = main_dir.join("config").join("policy.json");
+        let p = super::HomePaths::new(main_dir).policy();
         let parsed: Self = if super::local_overlay_path(&p).is_some_and(|lp| lp.is_file()) {
             let merged = super::load_json_with_local_overlay(&p)?;
             super::parse_json_value(&merged)?

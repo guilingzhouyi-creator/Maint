@@ -181,7 +181,9 @@ pub fn run_deploy_rollback(
     dry_run: bool,
 ) -> anyhow::Result<DeployReport> {
     let last_good_dir = resolve_rollback_snapshot_dir(target_home, gen_opt)?;
-    let backup_maint = last_good_dir.join(catalog::REL_BIN_DIR).join("maint.exe");
+    let backup_maint = last_good_dir
+        .join(catalog::REL_BIN_DIR)
+        .join(catalog::BIN_MAINT_EXE);
     if !backup_maint.is_file() {
         return Err(MaintError::InvalidConfig(format!(
             "no rollback snapshot found under {}",
@@ -279,7 +281,7 @@ pub fn run_deploy_rollback(
         .into());
     }
 
-    let deployed_maint = target_home.join(catalog::REL_BIN_DIR).join("maint.exe");
+    let deployed_maint = maint_core::HomePaths::new(target_home).maint_exe();
     let net_after = maint_core::config_plane::global_config_plane_pool()
         .force_reload(target_home)
         .map(|s| s.network)

@@ -181,27 +181,33 @@ impl ParsedArgs {
     }
 
     #[must_use]
-    pub(crate) fn opt_str(&self, name: &str) -> Option<String> {
+    pub(crate) fn opt_str_ref(&self, name: &str) -> Option<&str> {
         self.values
             .iter()
             .rev()
             .find(|(k, _)| *k == name)
-            .map(|(_, v)| v.clone())
+            .map(|(_, v)| v.as_str())
+    }
+
+    #[must_use]
+    pub(crate) fn opt_str(&self, name: &str) -> Option<String> {
+        self.opt_str_ref(name).map(ToOwned::to_owned)
     }
 
     pub(crate) fn req_str(&self, name: &str) -> Result<String, CliParseError> {
-        self.opt_str(name)
+        self.opt_str_ref(name)
+            .map(ToOwned::to_owned)
             .ok_or_else(|| CliParseError::error(format!("missing required argument '--{name}'")))
     }
 
     #[must_use]
     pub(crate) fn str_or(&self, name: &str, default: &str) -> String {
-        self.opt_str(name).unwrap_or_else(|| default.to_owned())
+        self.opt_str_ref(name).unwrap_or(default).to_owned()
     }
 
     #[must_use]
     pub(crate) fn opt_path(&self, name: &str) -> Option<PathBuf> {
-        self.opt_str(name).map(PathBuf::from)
+        self.opt_str_ref(name).map(PathBuf::from)
     }
 
     pub(crate) fn req_path(&self, name: &str) -> Result<PathBuf, CliParseError> {
@@ -231,7 +237,7 @@ impl ParsedArgs {
     where
         T::Err: fmt::Display,
     {
-        match self.opt_str(name) {
+        match self.opt_str_ref(name) {
             Some(raw) => raw.parse::<T>().map(Some).map_err(|e| {
                 CliParseError::error(format!("invalid value '{raw}' for '--{name}': {e}"))
             }),
@@ -251,8 +257,8 @@ impl ParsedArgs {
         name: &str,
         parse_fn: fn(&str) -> Option<T>,
     ) -> Result<Option<T>, CliParseError> {
-        match self.opt_str(name) {
-            Some(raw) => parse_fn(&raw).map(Some).ok_or_else(|| {
+        match self.opt_str_ref(name) {
+            Some(raw) => parse_fn(raw).map(Some).ok_or_else(|| {
                 CliParseError::error(format!("invalid value '{raw}' for '--{name}'"))
             }),
             None => Ok(None),

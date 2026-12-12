@@ -486,6 +486,7 @@ pub fn query_defender_telemetry() -> DefenderTelemetry {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => registry_denied = true,
         Err(_) => {}
     }
+    #[cfg(feature = "win32-admin-com")]
     if registry_denied {
         if let Some(wmi) = crate::wmi_storage::query_defender_preference_wmi() {
             if out.rtp_enabled.is_none() {
@@ -505,6 +506,8 @@ pub fn query_defender_telemetry() -> DefenderTelemetry {
             }
         }
     }
+    #[cfg(not(feature = "win32-admin-com"))]
+    let _ = registry_denied;
     out
 }
 
@@ -831,7 +834,11 @@ pub fn query_system_events_with(
     };
 
     for spec in specs {
-        let xmls = query_channel_events_xml(spec.channel, &spec.query_xpath, 24);
+        let xmls = query_channel_events_xml(
+            spec.channel,
+            &spec.query_xpath,
+            crate::constants::EVENTLOG_PER_CHANNEL_LIMIT,
+        );
         for xml in xmls {
             let ev_id = xml_attr_or_tag(&xml, "EventID").parse::<u32>().unwrap_or(0);
             let lvl = xml_attr_or_tag(&xml, "Level").parse::<u32>().unwrap_or(0);
@@ -1020,7 +1027,7 @@ pub fn parse_wsl_distro_list(raw: &[u8]) -> Vec<String> {
     };
     text.lines()
         .map(|l| maint_core::strip_utf8_bom(l.trim()))
-        .filter(|l| !l.is_empty() && !l.contains("has no installed distributions"))
+        .filter(|l| !l.is_empty() && !l.contains(char::is_whitespace) && !l.contains(':'))
         .map(ToOwned::to_owned)
         .collect()
 }
@@ -1046,7 +1053,7 @@ pub fn discover_wsl_distros() -> Vec<String> {
 pub fn list_wsl_distro_vhdx_paths() -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-    let Ok(lxss) = hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Lxss") else {
+    let Ok(lxss) = hkcu.open_subkey(crate::constants::REG_LXSS_SUBKEY) else {
         return out;
     };
     for sub in lxss.enum_keys().flatten() {
@@ -1056,11 +1063,13 @@ pub fn list_wsl_distro_vhdx_paths() -> Vec<std::path::PathBuf> {
         let Ok(base) = sk.get_value::<String, _>("BasePath") else {
             continue;
         };
-        let tr = base.trim().trim_start_matches(r"\\?\");
+        let tr = base
+            .trim()
+            .trim_start_matches(crate::constants::NT_EXTENDED_PREFIX);
         if tr.is_empty() {
             continue;
         }
-        let p = std::path::PathBuf::from(tr).join("ext4.vhdx");
+        let p = std::path::PathBuf::from(tr).join(crate::constants::FILE_WSL_EXT4_VHDX);
         if p.is_file() && !out.contains(&p) {
             out.push(p);
         }

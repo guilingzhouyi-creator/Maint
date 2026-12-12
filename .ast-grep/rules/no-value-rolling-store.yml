@@ -5,6 +5,7 @@ message: "`RollingStore<Value>` forces redundant serde_json DOM serialization pe
 note: "Use a strongly typed struct for `RollingStore<T>`."
 files:
   - "crates/*/src/**/*.rs"
+  - "crates/*/benches/**/*.rs"
 ignores:
   - "**/tests.rs"
   - "**/tests/**/*.rs"

@@ -42,6 +42,9 @@ const ROOT_CONFIG_FILES: &[&str] = &[
     "typos.toml",
     "justfile",
     ".editorconfig",
+    ".gitattributes",
+    ".gitignore",
+    ".antigravityignore",
     "README.md",
     "README.zh-CN.md",
     "AGENTS.md",
@@ -166,7 +169,27 @@ pub(super) fn collect_repo_scan_files(
             let p = ent.path();
             if p.is_dir() {
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if !matches!(name, "target" | ".git" | "corpus" | "artifacts") {
+                let skip = matches!(
+                    name,
+                    "target"
+                        | ".git"
+                        | "dist"
+                        | "corpus"
+                        | "artifacts"
+                        | "coverage"
+                        | ".coverage"
+                        | "llvm-cov-target"
+                        | "node_modules"
+                        | ".venv"
+                        | "venv"
+                        | "__pycache__"
+                        | "logs"
+                        | "reports"
+                        | "quarantine"
+                        | "parity-tmp"
+                ) || name.starts_with("mutants.out")
+                    || name.starts_with("target-");
+                if !skip {
                     stack.push(p);
                 }
             } else if let Some(ext) = p.extension().and_then(|s| s.to_str()) {
@@ -824,6 +847,10 @@ pub(super) fn scan_file_contents(
                     || rel.starts_with("crates/maint-sessions/src/")
                     || rel.starts_with("crates/maint-analytics/src/")
                     || rel.starts_with("crates/maint-ops/src/")
+                    || (rel.starts_with("crates/maintd-user/src/")
+                        && rel != "crates/maintd-user/src/cli.rs")
+                    || (rel.starts_with("crates/maintd-sys/src/")
+                        && rel != "crates/maintd-sys/src/cli.rs")
                     || (rel.starts_with("crates/maint-dev/src/")
                         && !rel.starts_with("crates/maint-dev/src/bin/")
                         && rel != "crates/maint-dev/src/cli.rs"))
@@ -925,8 +952,7 @@ pub(super) fn scan_file_contents(
             && !is_comment
             && !is_shell_comment
             && (is_rs || is_script_sh_ps1)
-            && !rel.starts_with("crates/maint-dev/")
-            && rel != "crates/maint-ops/src/verify.rs"
+            && rel != "crates/maint-dev/src/compat/scanners.rs"
         {
             let target_str = if is_rs {
                 strip_line_comment_outside_strings(trimmed)
@@ -1042,9 +1068,10 @@ fn audit_crate_manifest_isolation(rel: &str, lines: &[&str], acc: &mut ScanAccum
             }
             match cur_sec {
                 "[workspace.dependencies]" => {
-                    for dep in ["maint-sessions", "maint-analytics"] {
-                        if (trimmed.starts_with(&format!("{dep} "))
-                            || trimmed.starts_with(&format!("{dep}=")))
+                    for dep in ["maint-sessions", "maint-analytics", "maint-win32"] {
+                        if trimmed
+                            .strip_prefix(dep)
+                            .is_some_and(|rest| rest.starts_with([' ', '=']))
                             && !trimmed.contains("default-features = false")
                         {
                             acc.metrics.architecture_isolation_violations += 1;
@@ -1192,7 +1219,9 @@ fn audit_crate_manifest_isolation(rel: &str, lines: &[&str], acc: &mut ScanAccum
     // Prevent transitive optional dependency promotion into lightweight daemon binaries.
     if matches!(
         rel,
-        "crates/maint-analytics/Cargo.toml" | "crates/maint-sessions/Cargo.toml"
+        "crates/maint-analytics/Cargo.toml"
+            | "crates/maint-sessions/Cargo.toml"
+            | "crates/maint-win32/Cargo.toml"
     ) {
         let mut in_deps = false;
         for (idx, line) in lines.iter().enumerate() {
@@ -1207,10 +1236,10 @@ fn audit_crate_manifest_isolation(rel: &str, lines: &[&str], acc: &mut ScanAccum
             if !in_deps {
                 continue;
             }
-            for dep in ["rusqlite", "blake3", "zstd", "ruzstd", "fastcdc"] {
-                let is_decl = trimmed.starts_with(&format!("{dep} "))
-                    || trimmed.starts_with(&format!("{dep}."))
-                    || trimmed.starts_with(&format!("{dep}="));
+            for dep in ["rusqlite", "blake3", "zstd", "ruzstd", "fastcdc", "windows"] {
+                let is_decl = trimmed
+                    .strip_prefix(dep)
+                    .is_some_and(|rest| rest.starts_with([' ', '.', '=']));
                 if is_decl && !trimmed.contains("optional = true") {
                     acc.metrics.architecture_isolation_violations += 1;
                     acc.violations.push(CompatViolation {
@@ -1257,10 +1286,24 @@ fn audit_crate_manifest_isolation(rel: &str, lines: &[&str], acc: &mut ScanAccum
             ("maint-cli", "DEV_BOUNDARY_LEAK", "maint-dev must depend on libraries (maint-core/win32/sessions/analytics/ops), not maint-cli binary crate."),
             ("clap", "DEV_BOUNDARY_LEAK", "maint-dev keeps its zero-dependency CLI parser (no clap)."),
         ],
+        "crates/maint-win32/Cargo.toml" => &[
+            ("maint-sessions", "WIN32_BOUNDARY_LEAK", "maint-win32 must not depend on maint-sessions."),
+            ("maint-analytics", "WIN32_BOUNDARY_LEAK", "maint-win32 must not depend on maint-analytics."),
+            ("rusqlite", "WIN32_BOUNDARY_LEAK", "maint-win32 must remain isolated from rusqlite."),
+            ("rayon", "WIN32_BOUNDARY_LEAK", "maint-win32 must remain lightweight without rayon."),
+            ("blake3", "WIN32_BOUNDARY_LEAK", "maint-win32 must not link blake3."),
+            ("zstd", "WIN32_BOUNDARY_LEAK", "maint-win32 must not link zstd."),
+            ("ruzstd", "WIN32_BOUNDARY_LEAK", "maint-win32 must not link ruzstd."),
+            ("clap", "WIN32_BOUNDARY_LEAK", "maint-win32 must remain CLI-parser-agnostic."),
+            ("parking_lot", "WIN32_BOUNDARY_LEAK", "maint-win32 must not link parking_lot."),
+        ],
         "crates/maintd-user/Cargo.toml" => &[
             ("maint-sessions", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain isolated from maint-sessions/SQLite."),
             ("rusqlite", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain isolated from rusqlite."),
             ("sqlite-sessions", "USER_DAEMON_FEATURE_LEAK", "maintd-user must keep default-features = false on maint-analytics (no sqlite-sessions)."),
+            ("full-scanners", "USER_DAEMON_FEATURE_LEAK", "maintd-user must keep minimal maint-analytics without full-scanners."),
+            ("win32-admin-com", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain isolated from heavy WMI/DXGI COM (win32-admin-com)."),
+            ("win32-firewall", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain isolated from elevated firewall COM (win32-firewall)."),
             ("zstd", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain compact without zstd dependency."),
             ("blake3", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain compact without blake3 dedup dependency."),
             ("fastcdc", "USER_DAEMON_FEATURE_LEAK", "maintd-user must remain compact without fastcdc dedup dependency."),
@@ -1271,6 +1314,8 @@ fn audit_crate_manifest_isolation(rel: &str, lines: &[&str], acc: &mut ScanAccum
         "crates/maintd-sys/Cargo.toml" => &[
             ("maint-analytics", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must remain minimal without maint-analytics."),
             ("maint-sessions", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must remain minimal without maint-sessions."),
+            ("win32-admin-com", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must remain isolated from WMI/DXGI COM (win32-admin-com)."),
+            ("win32-tasks", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must remain isolated from TaskScheduler COM (win32-tasks)."),
             ("rusqlite", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must not link rusqlite."),
             ("rayon", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must not link rayon thread pool."),
             ("zstd", "SYS_DAEMON_FEATURE_LEAK", "maintd-sys must not link zstd."),

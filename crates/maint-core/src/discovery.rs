@@ -1,4 +1,4 @@
-use crate::config::expand_env_vars;
+use crate::config::{catalog, expand_env_vars, HomePaths};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -10,7 +10,7 @@ pub struct MaintHomeResolution {
 }
 
 fn has_policy_cfg(dir: &Path) -> bool {
-    dir.join("config").join("policy.json").is_file()
+    HomePaths::new(dir).policy().is_file()
 }
 
 /// Resolve the active maintenance home directory cleanly in priority order:
@@ -36,7 +36,7 @@ pub fn resolve_maint_home(
         }
     }
 
-    if let Ok(env_home) = std::env::var("MAINT_HOME") {
+    if let Ok(env_home) = std::env::var(catalog::ENV_MAINT_HOME) {
         let trimmed = env_home.trim();
         if !trimmed.is_empty() {
             let expanded = PathBuf::from(expand_env_vars(trimmed));
@@ -128,5 +128,5 @@ pub fn resolve_out_dir_from_home(main_dir: &Path, override_out: Option<&Path>) -
 pub fn maint_exe_display() -> String {
     std::env::current_exe()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|_| "maint.exe".to_owned())
+        .unwrap_or_else(|_| catalog::BIN_MAINT_EXE.to_owned())
 }

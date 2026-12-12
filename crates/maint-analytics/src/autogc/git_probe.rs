@@ -23,8 +23,6 @@ use maint_win32::git_probe::{
 use rayon::prelude::*;
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -44,10 +42,13 @@ impl DirVisitSink for GitRepoDiscoverySink<'_> {
     type Local = GitRepoDiscoveryLocal;
 
     fn should_enter_dir(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) -> bool {
-        let name_os = OsString::from_wide(entry.name_u16);
-        let nm = name_os.to_string_lossy();
-        if self.vcs_dirs.iter().any(|v| nm.eq_ignore_ascii_case(v)) {
-            let vcs_dir = entry.parent_dir.join(&name_os);
+        let nm = maint_win32::simd_utf16::utf16_decode_compact(entry.name_u16);
+        if self
+            .vcs_dirs
+            .iter()
+            .any(|v| nm.as_str().eq_ignore_ascii_case(v))
+        {
+            let vcs_dir = entry.parent_dir.join(nm.as_str());
             if !self.scan_nested_repos {
                 local.repo_parents.insert(entry.parent_dir.to_path_buf());
             }
@@ -57,7 +58,7 @@ impl DirVisitSink for GitRepoDiscoverySink<'_> {
         if !self.scan_nested_repos && local.repo_parents.contains(entry.parent_dir) {
             return false;
         }
-        !is_kondo_skip_dir_public(&nm)
+        !is_kondo_skip_dir_public(nm.as_str())
     }
 
     fn on_file(&self, _local: &mut Self::Local, _entry: &KernelEntryRef<'_>) {}

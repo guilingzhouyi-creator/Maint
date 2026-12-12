@@ -433,12 +433,30 @@ pub fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
                 Some(&composed_notes_zh),
             )?;
         }
-        // Refresh workspace package version entries inside Cargo.lock offline before --locked builds.
+        // Refresh workspace package version entries inside Cargo.lock (and fuzz/Cargo.lock) offline before --locked builds.
         let _ = run_cargo_captured(
             &repo_root,
             &["update", "--workspace", "--offline"],
             "sync Cargo.lock",
         )?;
+        let fuzz_manifest = repo_root.join("fuzz").join("Cargo.toml");
+        if fuzz_manifest.is_file() {
+            let fuzz_manifest_str = fuzz_manifest.to_string_lossy().into_owned();
+            let _ = run_cargo_captured(
+                &repo_root,
+                &[
+                    "update",
+                    "--manifest-path",
+                    &fuzz_manifest_str,
+                    "--offline",
+                    "-p",
+                    "maint-core",
+                    "-p",
+                    "maint-sessions",
+                ],
+                "sync fuzz/Cargo.lock",
+            )?;
+        }
     }
 
     let mut gates: Vec<VerificationGateEntry> = Vec::new();
@@ -642,7 +660,7 @@ pub fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         let bench = run_bench_gate(&BenchGateOpts {
             record: false,
             ratchet: false,
-            exe_path: Some(release_bin_dir.join("maint.exe")),
+            exe_path: Some(release_bin_dir.join(maint_core::config::catalog::BIN_MAINT_EXE)),
             live_home: maint_core::discovery::resolve_maint_home(None, None).main_dir,
             baseline_path: None,
             sandbox_only: true,
@@ -780,18 +798,21 @@ pub fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         if changelog_zh.is_file() {
             git_add_args.push("CHANGELOG.zh-CN.md".to_owned());
         }
-        let st_add = hidden_command("git.exe")
+        if repo_root.join("fuzz").join("Cargo.lock").is_file() {
+            git_add_args.push("fuzz/Cargo.lock".to_owned());
+        }
+        let st_add = hidden_command(maint_core::config::catalog::EXE_GIT)
             .current_dir(&repo_root)
             .args(&git_add_args)
             .status()?;
         if st_add.success() {
-            let diff_chk = hidden_command("git.exe")
+            let diff_chk = hidden_command(maint_core::config::catalog::EXE_GIT)
                 .current_dir(&repo_root)
                 .args(["diff", "--cached", "--quiet"])
                 .status()?;
             if !diff_chk.success() {
                 let commit_msg = format!("chore(release): v{next_ver}");
-                let st_commit = hidden_command("git.exe")
+                let st_commit = hidden_command(maint_core::config::catalog::EXE_GIT)
                     .current_dir(&repo_root)
                     .args(["commit", "-m", &commit_msg])
                     .status()?;
@@ -820,9 +841,10 @@ pub fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
         &manifest_path,
         &format!("{}\n", maint_core::to_pretty_json(&manifest_val)?),
     )?;
-    let (mf_sha, _) = sha256_hex_file(&manifest_path)?;
+    let mf_sha = sha256_hex_file(&manifest_path)?.0;
     sha_lines.push(format!(
-        "{mf_sha}  {bundle_name}/bin/maint-build-manifest.json"
+        "{mf_sha}  {bundle_name}/bin/{}",
+        maint_core::config::catalog::FILE_BUILD_MANIFEST_JSON
     ));
 
     for root_doc in maint_core::config::catalog::RELEASE_ROOT_DOCS {
@@ -863,7 +885,7 @@ pub fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     if opts.git_tag {
         let tag_name = format!("v{next_ver}");
         let tag_msg = format!("Release {tag_name}");
-        let has_signing_key = hidden_command("git.exe")
+        let has_signing_key = hidden_command(maint_core::config::catalog::EXE_GIT)
             .current_dir(&repo_root)
             .args(["config", "--get", "user.signingkey"])
             .output()
@@ -871,7 +893,7 @@ pub fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
                 o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty()
             });
         let tag_flag = if has_signing_key { "-s" } else { "-a" };
-        let st_tag = hidden_command("git.exe")
+        let st_tag = hidden_command(maint_core::config::catalog::EXE_GIT)
             .current_dir(&repo_root)
             .args(["tag", tag_flag, &tag_name, "-m", &tag_msg])
             .status()?;

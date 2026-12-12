@@ -203,6 +203,7 @@ pub fn export_hklm_subkey_backup(subkey: &str, out_reg_path: &Path) -> std::io::
     }
 }
 
+#[cfg(feature = "win32-tasks")]
 fn extract_script_path_tokens(args: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = args.trim();
@@ -285,6 +286,7 @@ pub fn scan_orphan_registry_and_path(max_samples: usize) -> OrphanAuditSummary {
 }
 
 /// Scan pre-fetched scheduled task actions/scripts for dead local targets without repeating Task Scheduler COM enumeration.
+#[cfg(feature = "win32-tasks")]
 pub fn scan_task_script_orphans(
     tasks: &[crate::tasks::ScheduledTaskInfo],
     max_samples: usize,
@@ -331,6 +333,7 @@ pub fn scan_task_script_orphans(
 }
 
 /// Complete A14/C2 audit including Task Scheduler COM script deadlink verification (`Security`/`Full` security section).
+#[cfg(feature = "win32-tasks")]
 #[must_use]
 pub fn scan_orphan_registry_tasks_and_path(max_samples: usize) -> OrphanAuditSummary {
     scan_orphan_registry_inner(max_samples, true)
@@ -481,11 +484,14 @@ fn scan_orphan_registry_inner(max_samples: usize, include_tasks: bool) -> Orphan
         }
     }
 
+    #[cfg(feature = "win32-tasks")]
     if include_tasks {
         if let Ok(tasks) = crate::tasks::query_user_and_custom_tasks(&[]) {
             scan_task_script_orphans(&tasks, max_samples, &mut sum);
         }
     }
+    #[cfg(not(feature = "win32-tasks"))]
+    let _ = include_tasks;
 
     sum
 }

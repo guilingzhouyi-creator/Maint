@@ -1,0 +1,31 @@
+id: no-shell-interpreter-spawn
+language: Rust
+severity: error
+message: "Spawning `powershell`/`cmd` shells in runtime paths violates native Win32 kernel boundaries."
+note: "Invoke Win32 APIs in `maint-win32` or spawn target executables directly via `hidden_command`."
+files:
+  - "crates/maint-core/src/**/*.rs"
+  - "crates/maint-win32/src/**/*.rs"
+  - "crates/maint-sessions/src/**/*.rs"
+  - "crates/maint-analytics/src/**/*.rs"
+  - "crates/maint-ops/src/**/*.rs"
+  - "crates/maintd-user/src/**/*.rs"
+  - "crates/maintd-sys/src/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  any:
+    - pattern: hidden_command($BIN)
+    - pattern: Command::new($BIN)
+    - pattern: std::process::Command::new($BIN)
+  not:
+    inside:
+      kind: mod_item
+      has:
+        field: name
+        regex: "^tests$"
+      stopBy: end
+constraints:
+  BIN:
+    regex: "(?i)\"(powershell|pwsh|cmd)(\\.exe)?\""

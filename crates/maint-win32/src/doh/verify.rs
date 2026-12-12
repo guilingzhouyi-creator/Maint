@@ -30,7 +30,7 @@ pub struct PortsVerifyReport {
 /// (backing `\Device\Nsi` state has no documented Win32 API).
 fn parse_excluded_port_ranges(proto: &str) -> Vec<(u16, u16)> {
     let Some((_ok, stdout)) = crate::os_env::run_command_capture_bounded(
-        "netsh",
+        maint_core::config::catalog::EXE_NETSH,
         &[
             "int",
             "ipv4",
@@ -39,7 +39,7 @@ fn parse_excluded_port_ranges(proto: &str) -> Vec<(u16, u16)> {
             &format!("protocol={proto}"),
         ],
         None,
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(maint_core::config::catalog::DEFAULT_NETSH_TIMEOUT_SEC),
     ) else {
         return Vec::new();
     };
@@ -177,13 +177,16 @@ pub fn verify_ports_contract_for_cfg_with_tcp(
     // 3. Windows TCP/UDP exclusions & LoopbackOnly listener verification
     let excl_tcp = parse_excluded_port_ranges("tcp");
     let excl_udp = parse_excluded_port_ranges("udp");
-    let listeners: Vec<&TcpRow> = tcp_rows.iter().filter(|r| r.state == 2).collect();
+    let listeners: Vec<&TcpRow> = tcp_rows
+        .iter()
+        .filter(|r| r.state == crate::constants::TCP_STATE_LISTEN)
+        .collect();
     let mut exp_violations = Vec::new();
 
     let mut non_loopback_by_port: std::collections::HashMap<u16, Vec<&str>> =
         std::collections::HashMap::new();
     for c in &listeners {
-        if c.local_addr != "127.0.0.1" && c.local_addr != "::1" {
+        if !maint_core::net_url::is_loopback_host(&c.local_addr) {
             non_loopback_by_port
                 .entry(c.local_port)
                 .or_default()

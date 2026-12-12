@@ -1,6 +1,7 @@
 //! Hardware-safety OS primitives: background I/O thread throttling and TTL-cached NVMe temperature probe.
 
 use crate::os_env::to_wide_nul;
+#[cfg(feature = "win32-admin-com")]
 use crate::wmi_storage::query_physical_disks_health;
 use std::os::windows::io::AsRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -509,10 +510,13 @@ pub fn query_max_nvme_temp_c_cached(ttl_sec: f64) -> Option<i64> {
             }
         }
     }
+    #[cfg(feature = "win32-admin-com")]
     let max_t = probe_nvme_temp_ioctl().or_else(|| {
         let disks = query_physical_disks_health();
         disks.iter().filter_map(|d| d.temperature_c).max()
     });
+    #[cfg(not(feature = "win32-admin-com"))]
+    let max_t = probe_nvme_temp_ioctl();
     if let Ok(mut guard) = cache.write() {
         *guard = Some((Instant::now(), max_t));
     }

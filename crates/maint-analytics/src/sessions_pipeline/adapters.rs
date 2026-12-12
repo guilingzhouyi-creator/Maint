@@ -21,9 +21,7 @@ use maint_sessions::other::{
     collect_workbuddy_or_dsh, CodexCollectCtx, SqliteAgentCtx,
 };
 use maint_sessions::usage_ledger::LedgerSessionTokens;
-use maint_win32::filesystem_ntfs::{
-    walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts, KernelEntryRef,
-};
+use maint_win32::filesystem_ntfs::{walk_kernel_tree_dyn, KernelDirScanOpts};
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::Value;
@@ -828,99 +826,34 @@ pub(super) fn collect_reclaim_candidates(
                 if !root.is_dir() {
                     continue;
                 }
-                struct ReclaimWalkSink<'a> {
-                    root: &'a Path,
-                    rel_globs: &'a [String],
-                    exclude_globs: &'a [String],
-                    now_ts: f64,
-                    min_age_days: f64,
-                    min_bytes: u64,
-                    out: std::sync::Mutex<Vec<(String, u64)>>,
-                }
-                impl DirVisitSink for ReclaimWalkSink<'_> {
-                    type Local = Vec<(String, u64)>;
-
-                    fn should_enter_dir(
-                        &self,
-                        local: &mut Self::Local,
-                        entry: &KernelEntryRef<'_>,
-                    ) -> bool {
-                        use std::os::windows::ffi::OsStringExt;
-                        let p = entry
-                            .parent_dir
-                            .join(std::ffi::OsString::from_wide(entry.name_u16));
-                        let Ok(rel) = p.strip_prefix(self.root) else {
-                            return false;
-                        };
-                        let rel_s = rel.to_string_lossy().replace('\\', "/");
-                        if self
-                            .rel_globs
+                let hits_out = std::sync::Mutex::new(Vec::<(String, u64)>::new());
+                let check_hit = |p: &Path, check_lock: bool| -> Option<(String, u64)> {
+                    let rel = p.strip_prefix(&root).ok()?;
+                    let rel_s = rel.to_string_lossy().replace('\\', "/");
+                    if !rule
+                        .rel_globs
+                        .iter()
+                        .any(|g| glob_match_relpath_ci(g, &rel_s))
+                        || rule
+                            .exclude_globs
                             .iter()
                             .any(|g| glob_match_relpath_ci(g, &rel_s))
-                            && !self
-                                .exclude_globs
-                                .iter()
-                                .any(|g| glob_match_relpath_ci(g, &rel_s))
-                        {
-                            let (l, p_sz, _c, mt) = stat_file_ntfs(&p);
-                            let age_d = ((self.now_ts - mt) / 86_400.0).max(0.0);
-                            let sz = p_sz.max(l);
-                            if age_d >= self.min_age_days && sz >= self.min_bytes {
-                                local.push((p.display().to_string(), sz));
-                            }
-                        }
-                        rel.components().count() < 4
+                    {
+                        return None;
                     }
-
-                    fn on_file(&self, local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
-                        use std::os::windows::ffi::OsStringExt;
-                        let p = entry
-                            .parent_dir
-                            .join(std::ffi::OsString::from_wide(entry.name_u16));
-                        let Ok(rel) = p.strip_prefix(self.root) else {
-                            return;
-                        };
-                        let rel_s = rel.to_string_lossy().replace('\\', "/");
-                        if !self
-                            .rel_globs
-                            .iter()
-                            .any(|g| glob_match_relpath_ci(g, &rel_s))
-                            || self
-                                .exclude_globs
-                                .iter()
-                                .any(|g| glob_match_relpath_ci(g, &rel_s))
-                        {
-                            return;
-                        }
-                        let (l, p_sz, _c, mt) = stat_file_ntfs(&p);
-                        let age_d = ((self.now_ts - mt) / 86_400.0).max(0.0);
-                        let sz = p_sz.max(l);
-                        if age_d >= self.min_age_days
-                            && sz >= self.min_bytes
-                            && !maint_win32::is_file_locked(&p)
-                        {
-                            local.push((p.display().to_string(), sz));
-                        }
+                    let (l, p_sz, _c, mt) = stat_file_ntfs(p);
+                    let age_d = ((now_ts - mt) / 86_400.0).max(0.0);
+                    let sz = p_sz.max(l);
+                    if age_d >= f64::from(rule.min_age_days)
+                        && sz >= rule.min_bytes
+                        && (!check_lock || !maint_win32::is_file_locked(p))
+                    {
+                        Some((p.display().to_string(), sz))
+                    } else {
+                        None
                     }
-
-                    fn merge(&self, locals: Vec<Self::Local>) {
-                        if let Ok(mut g) = self.out.lock() {
-                            for l in locals {
-                                g.extend(l);
-                            }
-                        }
-                    }
-                }
-                let sink = ReclaimWalkSink {
-                    root: &root,
-                    rel_globs: &rule.rel_globs,
-                    exclude_globs: &rule.exclude_globs,
-                    now_ts,
-                    min_age_days: f64::from(rule.min_age_days),
-                    min_bytes: rule.min_bytes,
-                    out: std::sync::Mutex::new(Vec::new()),
                 };
-                walk_kernel_tree_with(
+                walk_kernel_tree_dyn(
                     &root,
                     KernelDirScanOpts {
                         max_depth: Some(4),
@@ -928,9 +861,32 @@ pub(super) fn collect_reclaim_candidates(
                     },
                     1,
                     false,
-                    &sink,
+                    &|entry| {
+                        use std::os::windows::ffi::OsStringExt;
+                        let p = entry
+                            .parent_dir
+                            .join(std::ffi::OsString::from_wide(entry.name_u16));
+                        if let Some(hit) = check_hit(&p, false) {
+                            if let Ok(mut g) = hits_out.lock() {
+                                g.push(hit);
+                            }
+                        }
+                        p.strip_prefix(&root)
+                            .is_ok_and(|rel| rel.components().count() < 4)
+                    },
+                    &|entry| {
+                        use std::os::windows::ffi::OsStringExt;
+                        let p = entry
+                            .parent_dir
+                            .join(std::ffi::OsString::from_wide(entry.name_u16));
+                        if let Some(hit) = check_hit(&p, true) {
+                            if let Ok(mut g) = hits_out.lock() {
+                                g.push(hit);
+                            }
+                        }
+                    },
                 );
-                if let Ok(hits) = sink.out.into_inner() {
+                if let Ok(hits) = hits_out.into_inner() {
                     for (path_str, sz) in hits {
                         push_item(
                             &rule.id,

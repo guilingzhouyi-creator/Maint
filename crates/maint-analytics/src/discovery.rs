@@ -1,21 +1,29 @@
+#[cfg(feature = "full-scanners")]
 use maint_core::capabilities::{
     build_capability_registry, parse_wslconfig_settings, CapabilityRegistry, DiscoveredAgentStore,
     DiscoveredVolume, GpuCapability, NetworkManagementDisclosure, ProbeSnapshot, ProxyCapability,
     WindowsOptimizationCapability,
 };
+#[cfg(feature = "full-scanners")]
+use maint_core::config::expand_env_vars;
 use maint_core::config::{
-    default_agent_catalog_doc, expand_env_vars, AdapterOverrideSpec, AgentAdapterSpec,
-    ContextGovCfg, InferenceGovCfg, MemoryBridgeCfg, MonitoredPluginSpec, Policy, WslGovCfg,
+    default_agent_catalog_doc, AdapterOverrideSpec, AgentAdapterSpec, ContextGovCfg,
+    InferenceGovCfg, MemoryBridgeCfg, MonitoredPluginSpec, Policy, WslGovCfg,
 };
+#[cfg(feature = "full-scanners")]
 use maint_core::discovery::{resolve_maint_home, resolve_out_dir_from_home};
 use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
 use maint_core::FastHashMap;
+#[cfg(feature = "full-scanners")]
 use maint_win32::dxgi_gpu::query_video_adapters_fast;
+#[cfg(feature = "full-scanners")]
 use maint_win32::filesystem_ntfs::query_fixed_volumes;
 use maint_win32::memory_pdh::{any_process_matches_ci, snapshot_processes_soa, ProcessTableSoA};
 use maint_win32::network_win::query_tcp_table;
+#[cfg(feature = "full-scanners")]
 use maint_win32::nvml::query_nvidia_nvml;
 use maint_win32::os_env::{decode_win_cli_bytes, run_hidden_capture};
+#[cfg(feature = "full-scanners")]
 use maint_win32::sys_info::{
     find_path_executables, query_active_power_scheme_name, query_defender_telemetry,
     query_os_readiness_telemetry,
@@ -78,6 +86,7 @@ pub use maint_win32::sys_info::{discover_wsl_distros, parse_wsl_distro_list, res
 
 /// Probe host capabilities (volumes, GPU, WSL, proxy stack, AI agent stores, memory bridge) cleanly.
 #[must_use]
+#[cfg(feature = "full-scanners")]
 pub fn probe_capabilities(
     explicit_home: Option<&Path>,
     explicit_out_dir: Option<&Path>,

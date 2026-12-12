@@ -119,18 +119,6 @@ pub(super) fn compile_opt_regex(raw: &str) -> Option<maint_core::CompiledRegex> 
     }
 }
 
-pub(super) fn sanitize_origin(raw: &str) -> String {
-    raw.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
 pub(super) fn load_spike_rows(log_dir: &Path) -> Vec<SpikeRow> {
     let sp_path = log_dir.join(maint_core::config::catalog::FILE_RESOURCE_SPIKES_JSONL);
     let Ok(lines) = read_any_log_lines(&sp_path) else {

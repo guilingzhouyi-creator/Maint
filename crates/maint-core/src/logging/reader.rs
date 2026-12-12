@@ -5,11 +5,11 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
-/// Stream lines using `memchr::memchr` over a reusable scratch buffer with zero per-line `String` allocation.
-pub fn for_each_line_memchr<R: Read, F>(mut reader: R, mut cb: F) -> Result<()>
-where
-    F: FnMut(usize, &[u8]),
-{
+/// Non-generic core backing [`for_each_line_memchr`] to prevent per-caller monomorphization bloat.
+pub fn for_each_line_memchr_dyn(
+    reader: &mut dyn Read,
+    cb: &mut dyn FnMut(usize, &[u8]),
+) -> Result<()> {
     let mut chunk = crate::pool::global_io_buffer_pool().acquire();
     let mut carry: Vec<u8> = Vec::with_capacity(4096);
     let mut line_idx = 0usize;
@@ -65,20 +65,41 @@ where
     Ok(())
 }
 
-/// Stream lines pre-filtered with `memchr::memmem::Finder` so non-matching lines bypass downstream decoding.
-pub fn for_each_matching_line_memchr<R: Read, F>(reader: R, needle: &[u8], mut cb: F) -> Result<()>
+/// Stream lines using `memchr::memchr` over a reusable scratch buffer with zero per-line `String` allocation.
+pub fn for_each_line_memchr<R: Read, F>(mut reader: R, mut cb: F) -> Result<()>
 where
     F: FnMut(usize, &[u8]),
 {
+    for_each_line_memchr_dyn(&mut reader, &mut cb)
+}
+
+/// Non-generic core backing [`for_each_matching_line_memchr`].
+pub fn for_each_matching_line_memchr_dyn(
+    reader: &mut dyn Read,
+    needle: &[u8],
+    cb: &mut dyn FnMut(usize, &[u8]),
+) -> Result<()> {
     if needle.is_empty() {
-        return for_each_line_memchr(reader, cb);
+        return for_each_line_memchr_dyn(reader, cb);
     }
     let finder = memchr::memmem::Finder::new(needle);
-    for_each_line_memchr(reader, |idx, line| {
+    for_each_line_memchr_dyn(reader, &mut |idx, line| {
         if finder.find(line).is_some() {
             cb(idx, line);
         }
     })
+}
+
+/// Stream lines pre-filtered with `memchr::memmem::Finder` so non-matching lines bypass downstream decoding.
+pub fn for_each_matching_line_memchr<R: Read, F>(
+    mut reader: R,
+    needle: &[u8],
+    mut cb: F,
+) -> Result<()>
+where
+    F: FnMut(usize, &[u8]),
+{
+    for_each_matching_line_memchr_dyn(&mut reader, needle, &mut cb)
 }
 
 /// Stream lines transparently from plain UTF-8 or `.gz` file using a reusable 64 KiB buffer (zero `Vec<String>`).
@@ -131,34 +152,8 @@ where
 
 /// Read lines transparently from plain UTF-8 or `.gz` file, stripping optional UTF-8 BOM on line 1.
 pub fn read_any_log_lines(path: &Path) -> Result<Vec<String>> {
-    if !path.is_file() {
-        return Ok(Vec::new());
-    }
-    let f = File::open(path).map_err(|source| MaintError::IoPath {
-        path: path.to_path_buf(),
-        source,
-    })?;
     let mut lines = Vec::new();
-    if path.extension().is_some_and(|e| e == "gz") {
-        let dec = GzDecoder::new(BufReader::with_capacity(65_536, f));
-        let reader = BufReader::with_capacity(65_536, dec);
-        for (idx, line_res) in reader.lines().enumerate() {
-            let Ok(mut ln) = line_res else { continue };
-            if idx == 0 {
-                ln = crate::sync::strip_utf8_bom(&ln).to_owned();
-            }
-            lines.push(ln);
-        }
-    } else {
-        let reader = BufReader::with_capacity(65_536, f);
-        for (idx, line_res) in reader.lines().enumerate() {
-            let Ok(mut ln) = line_res else { continue };
-            if idx == 0 {
-                ln = crate::sync::strip_utf8_bom(&ln).to_owned();
-            }
-            lines.push(ln);
-        }
-    }
+    for_each_any_log_line(path, |ln| lines.push(ln.to_owned()))?;
     Ok(lines)
 }
 

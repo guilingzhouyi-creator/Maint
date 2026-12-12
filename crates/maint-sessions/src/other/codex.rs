@@ -263,20 +263,13 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
             &s5,
             maint_core::config::catalog::DEFAULT_SQLITE_READONLY_TIMEOUT_MS,
         ) {
-            let mut cols: HashSet<String> = HashSet::new();
-            if let Ok(mut pst) = con.prepare("PRAGMA table_info('threads')") {
-                if let Ok(c_iter) = pst.query_map([], |r| r.get::<_, String>(1)) {
-                    for cname in c_iter.flatten() {
-                        cols.insert(cname);
-                    }
-                }
-            }
+            let cols = crate::core::sqlite_table_columns(&con, "threads");
             let sel = format!(
                 "SELECT id, cwd, title, updated_at, tokens_used, archived, is_pinned, first_user_message, {}, {}, {}, {} FROM threads",
-                if cols.contains("source") { "source" } else { "''" },
-                if cols.contains("agent_role") { "agent_role" } else { "''" },
-                if cols.contains("agent_nickname") { "agent_nickname" } else { "''" },
-                if cols.contains("attached_thread_parent_id") { "attached_thread_parent_id" } else { "''" },
+                crate::core::col_or(&cols, "source", "''"),
+                crate::core::col_or(&cols, "agent_role", "''"),
+                crate::core::col_or(&cols, "agent_nickname", "''"),
+                crate::core::col_or(&cols, "attached_thread_parent_id", "''"),
             );
             if let Ok(mut st) = con.prepare(&sel) {
                 if let Ok(iter) = st.query_map([], |r| {

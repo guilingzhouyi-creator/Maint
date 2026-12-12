@@ -35,6 +35,7 @@ pub mod logging;
 pub mod manual;
 pub mod math;
 pub mod mcp_contract;
+pub mod net_url;
 pub mod network_stacks;
 pub mod open_bus_contract;
 pub mod pal;
@@ -130,15 +131,15 @@ pub use math::{
 };
 pub use mcp_contract::{
     bound_mcp_response_payload, build_mcp_protocol_catalog_payload, build_output_schema,
-    canonical_open_bus_resource_templates, canonical_open_bus_resources,
-    canonical_tool_output_schema, dispatch_mcp_jsonrpc, dispatch_mcp_jsonrpc_with_ctx,
-    filter_mcp_tools, format_mcp_resource_read_ok, format_mcp_tool_call_err,
-    format_mcp_tool_call_ok, mcp_catalog_entry, mcp_tool_cluster, negotiate_mcp_protocol_version,
-    parse_maint_resource_uri, project_mcp_tools, redact_error_envelope,
-    validate_clustered_action_args, validate_reports_kind_section, McpBackendEngine,
-    McpToolCallErr, McpToolCallResult, McpToolCatalogEntry, McpToolCluster, McpToolProjection,
-    ParsedMaintResourceUri, ALL_MCP_CLUSTERS, MAX_MCP_RESPONSE_BYTES, MAX_MCP_STDIO_LINE_BYTES,
-    MCP_TOOL_CATALOG, SUPPORTED_MCP_LOG_LEVELS, SUPPORTED_MCP_VERSIONS,
+    build_redacted_error_envelope, canonical_open_bus_resource_templates,
+    canonical_open_bus_resources, canonical_tool_output_schema, dispatch_mcp_jsonrpc,
+    dispatch_mcp_jsonrpc_with_ctx, filter_mcp_tools, format_mcp_resource_read_ok,
+    format_mcp_tool_call_err, format_mcp_tool_call_ok, mcp_catalog_entry, mcp_tool_cluster,
+    negotiate_mcp_protocol_version, parse_maint_resource_uri, project_mcp_tools,
+    redact_error_envelope, validate_clustered_action_args, validate_reports_kind_section,
+    McpBackendEngine, McpToolCallErr, McpToolCallResult, McpToolCatalogEntry, McpToolCluster,
+    McpToolProjection, ParsedMaintResourceUri, ALL_MCP_CLUSTERS, MAX_MCP_RESPONSE_BYTES,
+    MAX_MCP_STDIO_LINE_BYTES, MCP_TOOL_CATALOG, SUPPORTED_MCP_LOG_LEVELS, SUPPORTED_MCP_VERSIONS,
 };
 pub use network_stacks::{
     analyze_compiled_rule_shadows, compile_network_snapshot, compile_network_stacks,
@@ -154,7 +155,9 @@ pub use network_stacks::{
     NETWORK_STACKS_SCHEMA,
 };
 pub use open_bus_contract::{
-    OpenBusRouteSpec, CLOUD_EVENT_TYPES, OPEN_BUS_CLOUD_EVENT_TYPES,
+    OpenBusRouteSpec, CLOUD_EVENT_AUDIT_COMPLETED, CLOUD_EVENT_CONFIG_RELOADED,
+    CLOUD_EVENT_CONNECTED, CLOUD_EVENT_DIGEST_READY, CLOUD_EVENT_GC_COMPLETED,
+    CLOUD_EVENT_LOG_ALERT, CLOUD_EVENT_OVERRUN, CLOUD_EVENT_TYPES, OPEN_BUS_CLOUD_EVENT_TYPES,
     OPEN_BUS_DISCOVERY_MCP_RESOURCES, OPEN_BUS_DISCOVERY_SCHEMA_VERSION, OPEN_BUS_PROTOCOLS,
     OPEN_BUS_ROUTES,
 };
@@ -210,9 +213,10 @@ pub use sync::{
     named_mutex_key, path_mutex_name, read_json_no_bom, read_utf8_no_bom, sha256_bytes_raw,
     sha256_file_raw, sha256_hex_bytes, sha256_hex_file, sha256_parts_hex_buf, sha256_reader_raw,
     starts_with_ignore_ascii_case, strip_utf8_bom, sweep_stale_sync_artifacts,
-    sweep_stale_sync_artifacts_in, truncate_chars_ellipsis, write_atomic_utf8, TempSandboxDir,
-    ZipExtractLimits,
+    sweep_stale_sync_artifacts_in, truncate_chars_ellipsis, write_atomic_utf8, write_json_atomic,
+    TempSandboxDir, ZipExtractLimits,
 };
+pub use third_party::effective_policy_with_user_extensions;
 pub use third_party::{
     build_extension_topology, clear_companion_pause_flag, is_reserved_core_task_path,
     load_third_party_extensions, merge_user_extensions_into_policy, save_third_party_extensions,

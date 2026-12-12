@@ -5,7 +5,7 @@ mod common;
 use common::BenchRunner;
 use maint_win32::filesystem_ntfs::{
     get_dir_stats_kernel, get_dir_stats_kernel_simple, get_dir_stats_parallel,
-    walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts, KernelEntryRef,
+    walk_kernel_tree_dyn, walk_kernel_tree_with, DirVisitSink, KernelDirScanOpts, KernelEntryRef,
 };
 use maint_win32::memory_pdh::{
     query_os_memory_quick, query_power_and_idle_status, query_system_memory_lists,
@@ -110,6 +110,26 @@ fn main() {
             );
             sink.0.load(std::sync::atomic::Ordering::Relaxed)
         });
+        runner.run("kernel_walk_dir_visit_dyn", 3, 20, || {
+            let total = std::sync::atomic::AtomicU64::new(0);
+            walk_kernel_tree_dyn(
+                td.path(),
+                KernelDirScanOpts {
+                    compute_physical: true,
+                    probe_wof_physical: false,
+                    dedup_hardlinks: true,
+                    max_tracked_file_ids: 1024,
+                    max_depth: None,
+                },
+                0,
+                false,
+                &|_| true,
+                &|entry| {
+                    total.fetch_add(entry.physical_bytes, std::sync::atomic::Ordering::Relaxed);
+                },
+            );
+            total.load(std::sync::atomic::Ordering::Relaxed)
+        });
     }
 
     let wide_names: Vec<Vec<u16>> = (0..1000usize)
@@ -146,5 +166,38 @@ fn main() {
 
     runner.run("query_system_memory_lists", 3, 20, || {
         query_system_memory_lists().map_or(0, |s| (s.standby_total_gb * 1000.0) as u64)
+    });
+
+    let adapter_samples = [
+        ("WireGuard Tunnel", 131u32),
+        ("vEthernet (WSL (Hyper-V firewall))", 53u32),
+        ("Mihomo TUN Adapter", 53u32),
+        ("Intel(R) Wi-Fi 6 AX201", 71u32),
+        ("Bluetooth Device (Personal Area Network)", 6u32),
+    ];
+    let proxy_samples = [
+        "http://127.0.0.1:7890",
+        "127.0.0.1:10808",
+        "socks5://[::1]:1080",
+        "proxy=http://localhost:3435",
+        "https://example.com:443",
+    ];
+    runner.run_batched("net_proxy_tun_classify_1k", 5, 30, 200, || {
+        let mut hits = 0usize;
+        for (name, if_type) in &adapter_samples {
+            if maint_win32::classify_tun_adapter_name(name, *if_type) {
+                hits += 1;
+            }
+        }
+        for p in &proxy_samples {
+            if maint_win32::parse_loopback_proxy_port(p).is_some() {
+                hits += 1;
+            }
+        }
+        hits
+    });
+
+    runner.run("query_tcp_listening_ports", 3, 20, || {
+        maint_win32::query_listening_port_set().len()
     });
 }

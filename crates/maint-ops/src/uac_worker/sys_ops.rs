@@ -77,7 +77,7 @@ pub(super) fn apply_task_and_msi_actions(
     }
     for code in &plan.uninstall_msi_codes {
         if is_valid_msi_guid(code) {
-            let ok = hidden_command("msiexec.exe")
+            let ok = hidden_command(maint_core::config::catalog::EXE_MSIEXEC)
                 .args(["/x", code.trim(), "/qn", "/norestart"])
                 .status()
                 .is_ok_and(|s| s.success());
@@ -96,7 +96,7 @@ pub(super) fn apply_task_and_msi_actions(
         }
     }
     if plan.vss_check {
-        let ok = hidden_command("vssadmin.exe")
+        let ok = hidden_command(maint_core::config::catalog::EXE_VSSADMIN)
             .args(["list", "shadowstorage"])
             .status()
             .is_ok_and(|s| s.success());
@@ -107,7 +107,7 @@ pub(super) fn apply_task_and_msi_actions(
         }
     }
     if plan.dism_component_cleanup {
-        let ok = hidden_command("dism.exe")
+        let ok = hidden_command(maint_core::config::catalog::EXE_DISM)
             .args(["/Online", "/Cleanup-Image", "/StartComponentCleanup"])
             .status()
             .is_ok_and(|s| s.success());
@@ -129,7 +129,7 @@ pub(super) fn apply_task_and_msi_actions(
                 errors.push(format!("Refused active bound driver INF: {oem_clean}"));
                 continue;
             }
-            let ok = hidden_command("pnputil.exe")
+            let ok = hidden_command(maint_core::config::catalog::EXE_PNPUTIL)
                 .args(["/delete-driver", oem_clean])
                 .status()
                 .is_ok_and(|s| s.success());

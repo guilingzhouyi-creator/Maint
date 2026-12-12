@@ -10,9 +10,11 @@ pub mod cli;
 pub mod compat;
 pub mod compat_ops;
 pub mod git;
+pub mod git_util;
 pub mod release;
 pub mod release_report;
 pub mod review;
+pub mod sarif;
 pub mod version_bump;
 pub mod zip_bundle;
 

@@ -31,10 +31,17 @@ where
         return;
     };
     if is_zst {
-        let Ok(dec) = ruzstd::decoding::StreamingDecoder::new(f) else {
-            return;
-        };
-        read_lines_buffered(dec, &mut on_line);
+        #[cfg(feature = "legacy-v1-zstd")]
+        {
+            let Ok(dec) = ruzstd::decoding::StreamingDecoder::new(f) else {
+                return;
+            };
+            read_lines_buffered(dec, &mut on_line);
+        }
+        #[cfg(not(feature = "legacy-v1-zstd"))]
+        {
+            let _ = f;
+        }
     } else {
         read_lines_buffered(f, &mut on_line);
     }
@@ -263,18 +270,6 @@ pub(super) fn sql_val_to_f64(v: &rusqlite::types::Value) -> f64 {
         rusqlite::types::Value::Text(s) => parse_ts_str(s),
         _ => 0.0,
     }
-}
-
-pub(super) fn safe_session_filename(sid: &str) -> String {
-    sid.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
 }
 
 pub fn extract_uuid_from_filename(name: &str) -> Option<String> {

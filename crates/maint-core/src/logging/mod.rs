@@ -249,14 +249,21 @@ impl LogLevel {
 
     #[must_use]
     pub fn parse_strict(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_uppercase().as_str() {
-            "TRACE" => Some(Self::Trace),
-            "DEBUG" => Some(Self::Debug),
-            "INFO" => Some(Self::Info),
-            "WARN" | "WARNING" => Some(Self::Warn),
-            "ERROR" | "ERR" => Some(Self::Error),
-            "FATAL" | "CRITICAL" => Some(Self::Fatal),
-            _ => None,
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("TRACE") {
+            Some(Self::Trace)
+        } else if t.eq_ignore_ascii_case("DEBUG") {
+            Some(Self::Debug)
+        } else if t.eq_ignore_ascii_case("INFO") {
+            Some(Self::Info)
+        } else if t.eq_ignore_ascii_case("WARN") || t.eq_ignore_ascii_case("WARNING") {
+            Some(Self::Warn)
+        } else if t.eq_ignore_ascii_case("ERROR") || t.eq_ignore_ascii_case("ERR") {
+            Some(Self::Error)
+        } else if t.eq_ignore_ascii_case("FATAL") || t.eq_ignore_ascii_case("CRITICAL") {
+            Some(Self::Fatal)
+        } else {
+            None
         }
     }
 
@@ -771,23 +778,24 @@ fn append_component_lines_inner<'a, I>(
     use std::fmt::Write;
     let ts = Utc::now().format("%Y-%m-%d %H:%M:%SZ");
     let pid = std::process::id();
+    let mirror_needed = mirror_warn_err && parsed_lvl.rank() >= LogLevel::Warn.rank();
     let mut buf = String::new();
     let mut cleaned_msgs: Vec<String> = Vec::new();
     for raw in opts.msgs {
         let cleaned = if redact_lines {
             clean_log_message_with_custom(raw, redact_user_paths, &cfg.custom_secret_prefixes)
-                .into_owned()
         } else {
-            raw.to_owned()
+            std::borrow::Cow::Borrowed(raw)
         };
         let _ = writeln!(
             buf,
-            "{ts} [{:<5}] [{}] [{pid}] {cleaned}",
+            "{ts} [{:<5}] [{}] [{pid}] {}",
             parsed_lvl.as_str(),
-            opts.component
+            opts.component,
+            cleaned.as_ref()
         );
-        if mirror_warn_err && parsed_lvl.rank() >= LogLevel::Warn.rank() {
-            cleaned_msgs.push(cleaned);
+        if mirror_needed {
+            cleaned_msgs.push(cleaned.into_owned());
         }
     }
     if buf.is_empty() {

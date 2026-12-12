@@ -1,16 +1,12 @@
-use crate::uac_worker::{launch_uac_batch, SyncPair, UacPlan};
 use chrono::Local;
 use maint_core::config::expand_env_vars;
-use maint_core::error::MaintError;
-use maint_core::logging::new_op_id;
 use maint_core::manual::{
     append_manual_history_line, archive_excess_history_entries, update_manual_snapshot_line,
     validate_utf8_no_bom_nl,
 };
 use maint_core::math::round_n;
-use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
+use maint_core::sync::read_json_no_bom;
 use maint_win32::filesystem_ntfs::query_drive_free_gb;
-use maint_win32::os_env::is_current_process_admin;
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,62 +28,14 @@ fn write_or_uac_sync_pairs(
     out_dir: &Path,
     pairs: Vec<(PathBuf, String)>,
 ) -> anyhow::Result<bool> {
-    let mut need_uac = Vec::new();
-    for (dst, content) in pairs {
-        if let Some(par) = dst.parent() {
-            let _ = fs::create_dir_all(par);
-        }
-        match write_atomic_utf8(&dst, &content) {
-            Ok(()) => {}
-            Err(MaintError::IoPath { ref source, .. })
-                if source.kind() == std::io::ErrorKind::PermissionDenied
-                    && !is_current_process_admin() =>
-            {
-                need_uac.push((dst, content));
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    if need_uac.is_empty() {
-        return Ok(false);
-    }
-
-    let op_id = new_op_id("manual");
-    let stage_dir = std::env::temp_dir().join(format!("maint_manual_{op_id}"));
-    fs::create_dir_all(&stage_dir)?;
-    let mut sync_pairs = Vec::new();
-    for (idx, (dst, content)) in need_uac.into_iter().enumerate() {
-        let src = stage_dir.join(format!("part_{idx}.md"));
-        write_atomic_utf8(&src, &content)?;
-        sync_pairs.push(SyncPair {
-            src: src.display().to_string(),
-            dst: dst.display().to_string(),
-        });
-    }
-    let plan_path = stage_dir.join("uac-plan.json");
-    let plan = UacPlan {
-        schema: 2,
-        op_id,
-        main_dir: main_dir.display().to_string(),
-        out_dir_override: Some(out_dir.display().to_string()),
-        sync_pairs,
-        ..Default::default()
-    };
-    write_atomic_utf8(&plan_path, &maint_core::to_pretty_json(&plan)?)?;
-    let uac_timeout_sec = maint_core::config_plane::global_config_plane_pool()
-        .snapshot_for(main_dir)
-        .map_or(240, |s| s.policy.deploy_pipeline.resolved_uac_timeout_sec());
-    let uac_res = launch_uac_batch(&plan_path, uac_timeout_sec)?;
-    let _ = fs::remove_dir_all(&stage_dir);
-    if !uac_res.ok {
-        return Err(maint_core::MaintError::ExternalCommand {
-            cmd: "uac-batch(manual-sync)".to_owned(),
-            exit_code: 1,
-            stderr: uac_res.errors.join("; "),
-        }
-        .into());
-    }
-    Ok(true)
+    Ok(crate::config::commit_high_il_file_ops_with_out(
+        main_dir,
+        Some(out_dir),
+        "manual-sync",
+        &pairs,
+        &[],
+        false,
+    )?)
 }
 
 pub fn run_manual_log(

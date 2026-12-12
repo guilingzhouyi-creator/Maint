@@ -146,49 +146,9 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
-fn split_http_url(url: &str) -> Result<(bool, String, u16, String)> {
-    let (https, rest) = if let Some(r) = url.strip_prefix("https://") {
-        (true, r)
-    } else if let Some(r) = url.strip_prefix("http://") {
-        (false, r)
-    } else {
-        return Err(MaintError::InvalidConfig(format!(
-            "Unsupported URL scheme: {url}"
-        )));
-    };
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let (host, port) = if let Some(after_open) = host_port.strip_prefix('[') {
-        let Some((ip6_host, suffix)) = after_open.split_once(']') else {
-            return Err(MaintError::InvalidConfig(format!(
-                "Invalid IPv6 host in URL: {url}"
-            )));
-        };
-        if let Some(p_str) = suffix.strip_prefix(':') {
-            let port = p_str
-                .parse::<u16>()
-                .map_err(|_| MaintError::InvalidConfig(format!("Invalid port in URL: {url}")))?;
-            (ip6_host, port)
-        } else if suffix.is_empty() {
-            (ip6_host, if https { 443 } else { 80 })
-        } else {
-            return Err(MaintError::InvalidConfig(format!(
-                "Invalid host suffix in URL: {url}"
-            )));
-        }
-    } else if let Some(colon) = host_port.rfind(':') {
-        let p_str = &host_port[colon + 1..];
-        if let Ok(p) = p_str.parse::<u16>() {
-            (&host_port[..colon], p)
-        } else {
-            (host_port, if https { 443 } else { 80 })
-        }
-    } else {
-        (host_port, if https { 443 } else { 80 })
-    };
-    Ok((https, host.to_owned(), port, path.to_owned()))
+#[inline]
+fn split_http_url(url: &str) -> Result<maint_core::net_url::HttpUrlParts<'_>> {
+    maint_core::net_url::parse_http_url(url, true, true)
 }
 
 /// Zero-dependency Windows native HTTP(S) client via `winhttp.dll`.
@@ -242,7 +202,7 @@ pub fn winhttp_post_json(
 ) -> Result<HttpResponse> {
     let hdr = match extra_headers {
         Some(h) if !h.trim().is_empty() => {
-            if h.to_ascii_lowercase().contains("content-type:") {
+            if maint_core::contains_ignore_ascii_case(h, "content-type:") {
                 h.to_owned()
             } else {
                 format!("Content-Type: application/json\r\n{h}")
@@ -273,7 +233,8 @@ fn send_winhttp_get_and_receive(
     if policy.session_pool_max > 0 {
         set_winhttp_session_pool_max_entries(policy.session_pool_max);
     }
-    let (https, host, port, path) = split_http_url(url)?;
+    let parts = split_http_url(url)?;
+    let (https, host, port, path) = (parts.https, parts.host, parts.port, parts.path);
     let session = acquire_pooled_winhttp_session(
         url,
         proxy_host_port,
@@ -281,7 +242,7 @@ fn send_winhttp_get_and_receive(
         &policy.proxy_bypass,
     )?;
 
-    let host_w = to_wide_null(&host);
+    let host_w = to_wide_null(host);
     // SAFETY: `session.0` valid; `host_w` NUL-terminated.
     let conn = WinHttpHandle(unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) });
     if conn.0.is_null() {
@@ -290,12 +251,12 @@ fn send_winhttp_get_and_receive(
         return Err(MaintError::Win32 {
             api: "WinHttpConnect",
             code,
-            detail: host,
+            detail: host.to_owned(),
         });
     }
 
     let verb_w = to_wide_null(method);
-    let path_w = to_wide_null(&path);
+    let path_w = to_wide_null(path);
     let flags = if https { WINHTTP_FLAG_SECURE } else { 0 };
     // SAFETY: `conn.0` valid; `verb_w` and `path_w` NUL-terminated.
     let req = WinHttpHandle(unsafe {
@@ -315,7 +276,7 @@ fn send_winhttp_get_and_receive(
         return Err(MaintError::Win32 {
             api: "WinHttpOpenRequest",
             code,
-            detail: path,
+            detail: path.to_owned(),
         });
     }
 
@@ -478,7 +439,7 @@ pub fn winhttp_download_to_file(
     policy: &HttpClientPolicyCfg,
 ) -> Result<(u32, String)> {
     use std::io::Write as _;
-    if !url.trim().to_ascii_lowercase().starts_with("https://") {
+    if !maint_core::starts_with_ignore_ascii_case(url.trim(), "https://") {
         return Err(MaintError::InvalidConfig(format!(
             "refusing non-HTTPS release download URL: {url}"
         )));
@@ -606,22 +567,20 @@ mod tests {
 
     #[test]
     fn split_http_url_handles_ipv6_literals_and_ports() {
+        let p1 = split_http_url("https://[::1]:8443/v1/test").ok();
         assert_eq!(
-            split_http_url("https://[::1]:8443/v1/test").ok(),
-            Some((true, "::1".to_owned(), 8443, "/v1/test".to_owned()))
+            p1.map(|p| (p.https, p.host, p.port, p.path)),
+            Some((true, "::1", 8443, "/v1/test"))
         );
+        let p2 = split_http_url("https://[2001:4860:4860::8888]/dns-query").ok();
         assert_eq!(
-            split_http_url("https://[2001:4860:4860::8888]/dns-query").ok(),
-            Some((
-                true,
-                "2001:4860:4860::8888".to_owned(),
-                443,
-                "/dns-query".to_owned()
-            ))
+            p2.map(|p| (p.https, p.host, p.port, p.path)),
+            Some((true, "2001:4860:4860::8888", 443, "/dns-query"))
         );
+        let p3 = split_http_url("http://127.0.0.1:8329/metrics").ok();
         assert_eq!(
-            split_http_url("http://127.0.0.1:8329/metrics").ok(),
-            Some((false, "127.0.0.1".to_owned(), 8329, "/metrics".to_owned()))
+            p3.map(|p| (p.https, p.host, p.port, p.path)),
+            Some((false, "127.0.0.1", 8329, "/metrics"))
         );
     }
 }

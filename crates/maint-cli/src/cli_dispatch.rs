@@ -391,30 +391,31 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
             }
             Ok(0)
         }
-        Cmd::Autogc {
-            all_safe,
-            auto_safe_tier1,
-            include_dormant_scan,
-            include_git,
-            force_cargo_sweep,
-            auto_compact_cold,
-            compact_only,
-            include_soft_locked,
-            interleaved,
-            all_zones,
-            ignore_boot_quiet,
-            ignore_hw_guard,
-            include_wsl,
-            skip_context_audit,
-            ids,
-            categories,
-            only_zones,
-            watermark_mode,
-            yellow_gb,
-            red_gb,
-            yellow_pct,
-            red_pct,
-        } => {
+        Cmd::Autogc(args) => {
+            let crate::cli_args::AutogcCliArgs {
+                all_safe,
+                auto_safe_tier1,
+                include_dormant_scan,
+                include_git,
+                force_cargo_sweep,
+                auto_compact_cold,
+                compact_only,
+                include_soft_locked,
+                interleaved,
+                all_zones,
+                ignore_boot_quiet,
+                ignore_hw_guard,
+                include_wsl,
+                skip_context_audit,
+                ids,
+                categories,
+                only_zones,
+                watermark_mode,
+                yellow_gb,
+                red_gb,
+                yellow_pct,
+                red_pct,
+            } = *args;
             let mut ag_opts = AutoGcOpts::new(main_dir);
             ag_opts.out_dir_override = cli.out_dir.as_deref();
             ag_opts.approve = g_approve;
@@ -695,26 +696,27 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                 quiet: g_quiet,
             },
         }),
-        Cmd::Distill {
-            mode,
-            lifecycle_auto,
-            force_interval,
-            reclaim_categories,
-            include_l1_compact,
-            include_l4_seal,
-            sync_devmem,
-            subagent_gc_mode,
-            subagent_min_age_days,
-            backfill_fts_limit,
-            skip_gateway,
-            full_ledger_sync,
-            agent,
-            search,
-            export_ir,
-            seal_session,
-            restore_archive,
-            sources,
-        } => {
+        Cmd::Distill(args) => {
+            let crate::cli_args::DistillCliArgs {
+                mode,
+                lifecycle_auto,
+                force_interval,
+                reclaim_categories,
+                include_l1_compact,
+                include_l4_seal,
+                sync_devmem,
+                subagent_gc_mode,
+                subagent_min_age_days,
+                backfill_fts_limit,
+                skip_gateway,
+                full_ledger_sync,
+                agent,
+                search,
+                export_ir,
+                seal_session,
+                restore_archive,
+                sources,
+            } = *args;
             let policy = maint_core::config_plane::global_config_plane_pool()
                 .snapshot_for(main_dir)?
                 .policy;
@@ -935,7 +937,7 @@ fn run_digest_cli(opts: DigestCliOpts<'_>) -> anyhow::Result<i32> {
         Some(emit_telemetry_push_event(
             out_dir,
             main_dir,
-            "dev.maint.telemetry.digest.ready.v1",
+            maint_core::CLOUD_EVENT_DIGEST_READY,
             &built.digest,
             &td_cfg,
         )?)

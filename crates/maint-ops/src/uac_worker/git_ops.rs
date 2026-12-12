@@ -63,7 +63,7 @@ pub(super) fn execute_git_commit(
         return Ok(None);
     }
     if gc.add_all {
-        match hidden_command("git.exe")
+        match hidden_command(maint_core::config::catalog::EXE_GIT)
             .args(["-C", &repo_str, "add", "-A"])
             .env("LC_ALL", "C")
             .output()
@@ -78,7 +78,7 @@ pub(super) fn execute_git_commit(
             Err(e) => return Err(format!("GitAdd {repo_str}: {e}")),
         }
     }
-    if let Ok(st) = hidden_command("git.exe")
+    if let Ok(st) = hidden_command(maint_core::config::catalog::EXE_GIT)
         .args(["-C", &repo_str, "status", "--porcelain"])
         .env("LC_ALL", "C")
         .output()
@@ -87,7 +87,7 @@ pub(super) fn execute_git_commit(
             return Ok(Some(format!("GitCommit:{repo_str}=clean")));
         }
     }
-    let out = hidden_command("git.exe")
+    let out = hidden_command(maint_core::config::catalog::EXE_GIT)
         .args(["-C", &repo_str, "commit", "-m", &gc.message])
         .env("LC_ALL", "C")
         .output();

@@ -67,7 +67,7 @@ mutex_atomic = "deny"
 
 [workspace.dependencies]
 maint-core = { path = "crates/maint-core" }
-maint-win32 = { path = "crates/maint-win32" }
+maint-win32 = { path = "crates/maint-win32", default-features = false }
 maint-sessions = { path = "crates/maint-sessions", default-features = false }
 maint-analytics = { path = "crates/maint-analytics", default-features = false }
 maint-ops = { path = "crates/maint-ops" }

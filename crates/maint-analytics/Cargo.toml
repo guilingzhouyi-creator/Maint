@@ -22,12 +22,12 @@ default = ["sqlite-sessions", "telemetry-digest", "dedup", "full-scanners", "reg
 sqlite-sessions = ["maint-core/sqlite", "dep:maint-sessions", "maint-sessions/sqlite-sessions", "dep:rusqlite"]
 telemetry-digest = []
 dedup = ["dep:blake3"]
-full-scanners = ["maint-core/regex-rules", "dep:regex"]
+full-scanners = ["maint-core/regex-rules", "dep:regex", "maint-win32/win32-admin-com", "maint-win32/win32-tasks", "maint-win32/win32-firewall"]
 regex-rules = ["maint-core/regex-rules", "dep:regex"]
 
 [dependencies]
 maint-core.workspace = true
-maint-win32.workspace = true
+maint-win32 = { workspace = true, default-features = false }
 maint-sessions = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
 chrono.workspace = true
@@ -45,4 +45,4 @@ tempfile.workspace = true
 [[bench]]
 name = "analytics_hotpaths"
 harness = false
-required-features = ["sqlite-sessions", "dedup"]
+required-features = ["sqlite-sessions", "dedup", "full-scanners", "telemetry-digest"]

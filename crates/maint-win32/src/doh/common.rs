@@ -1,10 +1,24 @@
 use crate::constants::{
     REG_LFSVC_SERVICE_SUBKEY, REG_LOCATION_CONSENT_SUBKEY, REG_TCPIP6_PARAMS_SUBKEY,
 };
+#[cfg(feature = "win32-firewall")]
+use crate::network_win::{delete_firewall_rule, set_firewall_rule_remote_addresses};
 use crate::network_win::{
-    delete_firewall_rule, probe_dns_udp_server, query_active_adapters,
-    query_best_ipv4_interface_index, set_firewall_rule_remote_addresses, NetworkAdapterInfo,
+    probe_dns_udp_server, query_active_adapters, query_best_ipv4_interface_index,
+    NetworkAdapterInfo,
 };
+
+#[cfg(not(feature = "win32-firewall"))]
+#[inline]
+fn delete_firewall_rule(_rule_name: &str) -> bool {
+    false
+}
+
+#[cfg(not(feature = "win32-firewall"))]
+#[inline]
+fn set_firewall_rule_remote_addresses(_rule_name: &str, _remote_addrs: &str) -> bool {
+    false
+}
 use crate::os_env::is_current_process_admin;
 use crate::reg_helpers::{reg_set_str_if_diff, reg_set_u32_if_diff, reg_set_u64_if_diff};
 use maint_core::config::{
@@ -208,7 +222,9 @@ pub fn enforce_browser_policies_with(
         if cfg.disable_quic {
             entries.push(("QuicAllowed", RegPolicyVal::Dword(0), true));
         }
-        entries.push(("DefaultGeolocationSetting", RegPolicyVal::Dword(2), false));
+        if cfg.enforce_privacy_policies {
+            entries.push(("DefaultGeolocationSetting", RegPolicyVal::Dword(2), false));
+        }
         if !cfg.browser_preferred_languages.trim().is_empty() {
             entries.push((
                 "DefinePreferredLanguages",
@@ -216,14 +232,16 @@ pub fn enforce_browser_policies_with(
                 false,
             ));
         }
-        entries.push(("NetworkPredictionOptions", RegPolicyVal::Dword(2), false));
-        entries.push(("MetricsReportingEnabled", RegPolicyVal::Dword(0), false));
-        entries.push((
-            "UrlKeyedAnonymizedDataCollectionEnabled",
-            RegPolicyVal::Dword(0),
-            false,
-        ));
-        entries.push(("AlternateErrorPagesEnabled", RegPolicyVal::Dword(0), false));
+        if cfg.enforce_privacy_policies {
+            entries.push(("NetworkPredictionOptions", RegPolicyVal::Dword(2), false));
+            entries.push(("MetricsReportingEnabled", RegPolicyVal::Dword(0), false));
+            entries.push((
+                "UrlKeyedAnonymizedDataCollectionEnabled",
+                RegPolicyVal::Dword(0),
+                false,
+            ));
+            entries.push(("AlternateErrorPagesEnabled", RegPolicyVal::Dword(0), false));
+        }
         updates += apply_reg_policy_batch(&key, leaf, &entries, log_cb);
     }
     updates
@@ -252,11 +270,14 @@ pub fn apply_proxy_hardening_with(net_cfg: &NetworkProfileCfg) -> Result<Vec<Str
             let _ = cap.set_value("Value", &"Allow");
             notes.push("Location Consent set to Allow".to_owned());
         }
-        let _ = crate::network_win::set_service_demand_start("lfsvc");
-        if let Ok(lf) = hklm.open_subkey_with_flags(REG_LFSVC_SERVICE_SUBKEY, KEY_WRITE) {
-            let _ = lf.set_value("Start", &3u32);
+        let loc_svc = net_cfg.doh_policy.resolved_location_service_name();
+        let _ = crate::network_win::set_service_demand_start(loc_svc);
+        if loc_svc.eq_ignore_ascii_case("lfsvc") {
+            if let Ok(lf) = hklm.open_subkey_with_flags(REG_LFSVC_SERVICE_SUBKEY, KEY_WRITE) {
+                let _ = lf.set_value("Start", &3u32);
+            }
         }
-        let _ = crate::network_win::start_service_by_name("lfsvc");
+        let _ = crate::network_win::start_service_by_name(loc_svc);
     }
     if let Some(disabled_components) = net_cfg.supervisor_policy.tcpip6_disabled_components {
         if let Ok((t6, _)) = hklm.create_subkey(REG_TCPIP6_PARAMS_SUBKEY) {
@@ -305,7 +326,7 @@ pub fn ensure_wsl_portproxy_with(
     // forwarding after persisting `HKLM\...\PortProxy\v4tov4\tcp`; Registry check above avoids spawning
     // `netsh.exe` whenever the desired mapping is already active.
     let ok = crate::os_env::run_command_capture_bounded(
-        "netsh.exe",
+        maint_core::config::catalog::EXE_NETSH,
         &[
             "interface",
             "portproxy",
@@ -317,20 +338,12 @@ pub fn ensure_wsl_portproxy_with(
             "connectaddress=127.0.0.1",
         ],
         None,
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(maint_core::config::catalog::DEFAULT_NETSH_TIMEOUT_SEC),
     )
     .is_some_and(|(ok, _)| ok);
     if ok {
-        let prefix = if sup.portproxy_fw_rule_prefix.trim().is_empty() {
-            "Maint WSL proxy"
-        } else {
-            sup.portproxy_fw_rule_prefix.trim()
-        };
-        let cidrs = if sup.portproxy_remote_cidrs.trim().is_empty() {
-            "172.16.0.0/12,192.168.0.0/16,127.0.0.1"
-        } else {
-            sup.portproxy_remote_cidrs.trim()
-        };
+        let prefix = sup.resolved_portproxy_fw_rule_prefix();
+        let cidrs = sup.resolved_portproxy_remote_cidrs();
         let _ = set_firewall_rule_remote_addresses(&format!("{prefix} {wsl_port}"), cidrs);
     }
     (ok, ok)
@@ -377,7 +390,7 @@ pub fn remove_wsl_portproxy_with(wsl_port: u16, sup: &SupervisorPolicyCfg) -> (b
     let mut pp_ok = true;
     if has_portproxy {
         pp_ok = crate::os_env::run_command_capture_bounded(
-            "netsh.exe",
+            maint_core::config::catalog::EXE_NETSH,
             &[
                 "interface",
                 "portproxy",
@@ -387,18 +400,14 @@ pub fn remove_wsl_portproxy_with(wsl_port: u16, sup: &SupervisorPolicyCfg) -> (b
                 "listenaddress=0.0.0.0",
             ],
             None,
-            std::time::Duration::from_secs(5),
+            std::time::Duration::from_secs(maint_core::config::catalog::DEFAULT_NETSH_TIMEOUT_SEC),
         )
         .is_some_and(|(ok, _)| ok);
         if pp_ok {
             changed = true;
         }
     }
-    let prefix = if sup.portproxy_fw_rule_prefix.trim().is_empty() {
-        "Maint WSL proxy"
-    } else {
-        sup.portproxy_fw_rule_prefix.trim()
-    };
+    let prefix = sup.resolved_portproxy_fw_rule_prefix();
     if delete_firewall_rule(&format!("{prefix} {wsl_port}")) {
         changed = true;
     }

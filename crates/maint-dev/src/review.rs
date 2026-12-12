@@ -13,7 +13,7 @@ use maint_core::sync::write_atomic_utf8;
 use maint_core::TempSandboxDir;
 use maint_win32::hidden_command;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -72,14 +72,7 @@ pub struct ReviewReport {
     pub findings: Vec<ReviewFinding>,
 }
 
-fn is_safe_git_ref(raw: &str) -> bool {
-    let s = raw.trim();
-    !s.is_empty()
-        && !s.starts_with('-')
-        && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b'^')
-        })
-}
+use crate::git_util::is_safe_git_ref;
 
 fn resolve_effective_base_ref(repo_root: &Path, requested: &str) -> anyhow::Result<String> {
     if !is_safe_git_ref(requested) {
@@ -143,7 +136,8 @@ pub fn scan_unified_diff_text(diff_text: &str) -> (usize, usize, Vec<ReviewFindi
     let mut cur_file = String::new();
     let mut new_line = 0usize;
     let mut in_test_mod = false;
-    let mut prev_context: Vec<String> = Vec::with_capacity(4);
+    let mut prev_context: std::collections::VecDeque<String> =
+        std::collections::VecDeque::with_capacity(4);
 
     for raw_line in diff_text.lines() {
         if let Some(rest) = raw_line.strip_prefix("+++ b/") {
@@ -230,9 +224,9 @@ pub fn scan_unified_diff_text(diff_text: &str) -> (usize, usize, Vec<ReviewFindi
         }
 
         if prev_context.len() >= 3 {
-            prev_context.remove(0);
+            prev_context.pop_front();
         }
-        prev_context.push(content.to_owned());
+        prev_context.push_back(content.to_owned());
         new_line = new_line.saturating_add(1);
     }
 
@@ -362,7 +356,6 @@ pub fn run_review(opts: &ReviewOpts) -> anyhow::Result<ReviewReport> {
         f.ends_with("audit/rules.rs")
             || f.contains("clean_catalog/")
             || f.contains("crates/maint-core/src/config/")
-            || f.contains("HOST_LOCAL_POLICY_POINTERS")
             || f == "crates/maint-ops/src/config.rs"
     });
     let benches_touched = touched_files.iter().any(|f| f.starts_with("benches/"));
@@ -452,7 +445,7 @@ pub fn run_review(opts: &ReviewOpts) -> anyhow::Result<ReviewReport> {
 
     // Baseline anti-relaxation check when benches/baseline.json changed.
     let mut baseline_violations = 0usize;
-    let baseline_file = root.join("benches").join("baseline.json");
+    let baseline_file = maint_core::RepoPaths::new(root).baseline_json();
     if benches_touched && baseline_file.is_file() {
         let bl = check_baseline_contract(&baseline_file, Some(&eff_base))?;
         baseline_violations = bl.violations.len();
@@ -590,37 +583,23 @@ pub fn run_review(opts: &ReviewOpts) -> anyhow::Result<ReviewReport> {
 
 #[must_use]
 pub fn render_review_sarif(rep: &ReviewReport) -> Value {
-    let results: Vec<Value> = rep
+    let items: Vec<crate::sarif::SarifResultItem<'_>> = rep
         .findings
         .iter()
-        .map(|f| {
-            json!({
-                "ruleId": f.rule_id,
-                "level": if f.level == "error" { "error" } else { "warning" },
-                "message": { "text": f.message },
-                "locations": [{
-                    "physicalLocation": {
-                        "artifactLocation": { "uri": f.file },
-                        "region": { "startLine": f.line.max(1) }
-                    }
-                }]
-            })
+        .map(|f| crate::sarif::SarifResultItem {
+            rule_id: &f.rule_id,
+            level: if f.level == "error" {
+                "error"
+            } else {
+                "warning"
+            },
+            message: &f.message,
+            file: &f.file,
+            line: f.line,
+            rule_meta: None,
         })
         .collect();
-    json!({
-        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-        "version": "2.1.0",
-        "runs": [{
-            "tool": {
-                "driver": {
-                    "name": "maint-dev-review",
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "informationUri": env!("CARGO_PKG_REPOSITORY"),
-                }
-            },
-            "results": results
-        }]
-    })
+    crate::sarif::build_sarif_2_1_0("maint-dev-review", env!("CARGO_PKG_VERSION"), &items)
 }
 
 #[must_use]
@@ -745,7 +724,7 @@ index 1111111..2222222 100644\n\
         let rep = ReviewReport {
             ok: false,
             generated_utc: "2026-12-12T00:00:00Z".to_owned(),
-            repo_root: "R:\\CODE\\pc-maintenance-rs".to_owned(),
+            repo_root: r"C:\Work\Maint".to_owned(),
             base_ref: "origin/main".to_owned(),
             staged: false,
             duration_ms: 42,

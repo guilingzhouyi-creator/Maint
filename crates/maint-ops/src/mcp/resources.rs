@@ -13,31 +13,46 @@ pub(super) fn read_mcp_resource_bounded(
     path: &Path,
     mime: &str,
 ) -> maint_core::error::Result<String> {
-    const MAX_MCP_RESOURCE_BYTES: usize = 2 * 1024 * 1024;
-    let txt = read_utf8_no_bom(path)?;
-    if txt.len() <= MAX_MCP_RESOURCE_BYTES {
-        return Ok(txt);
+    use std::io::Read;
+    let max_bytes = maint_core::config::catalog::MAX_MCP_RESOURCE_BYTES;
+    let file = std::fs::File::open(path).map_err(|source| MaintError::IoPath {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let total_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut raw = Vec::new();
+    file.take((max_bytes + 4) as u64)
+        .read_to_end(&mut raw)
+        .map_err(|source| MaintError::IoPath {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let body = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&raw);
+    if body.len() <= max_bytes {
+        return String::from_utf8(body.to_vec()).map_err(|_| {
+            MaintError::InvalidConfig(format!("Resource `{}` is not valid UTF-8", path.display()))
+        });
     }
     if mime == "application/json" || mime == "application/schema+json" {
         return Err(MaintError::InvalidConfig(format!(
             "JSON resource `{}` exceeds 2 MiB MCP guard ({} bytes); query via `maint_telemetry` with section/limit filters instead",
             path.display(),
-            txt.len()
+            total_len.max(body.len() as u64)
         )));
     }
-    let mut cut = MAX_MCP_RESOURCE_BYTES;
-    while cut > 0 && !txt.is_char_boundary(cut) {
+    let mut cut = max_bytes.min(body.len());
+    while cut > 0 && (body[cut] & 0xC0) == 0x80 {
         cut -= 1;
     }
+    let slice = std::str::from_utf8(&body[..cut]).map_err(|_| {
+        MaintError::InvalidConfig(format!("Resource `{}` is not valid UTF-8", path.display()))
+    })?;
     if mime == "application/x-ndjson" {
-        let slice = &txt[..cut];
         let last_nl = slice.rfind('\n').unwrap_or(0);
         return Ok(slice[..last_nl].to_owned());
     }
     Ok(format!(
-        "{}\n\n[... truncated at {} bytes by MCP resource guard; inspect full file at {}]",
-        &txt[..cut],
-        cut,
+        "{slice}\n\n[... truncated at {cut} bytes by MCP resource guard; inspect full file at {}]",
         path.display()
     ))
 }

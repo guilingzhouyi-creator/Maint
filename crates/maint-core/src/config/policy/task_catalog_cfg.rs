@@ -241,11 +241,12 @@ impl ScheduledTaskTemplateSpec {
     /// Resolve whether this template targets an internal `maint*` core binary vs a third-party executable.
     #[must_use]
     pub fn is_third_party_task(&self) -> bool {
-        let tb = self.target_binary.trim().to_ascii_lowercase();
+        let tb = self.target_binary.trim();
+        let tail = tb.rsplit(['\\', '/']).next().unwrap_or(tb);
         let core_bin = tb.is_empty()
-            || tb.ends_with("maint.exe")
-            || tb.ends_with("maintd-user.exe")
-            || tb.ends_with("maintd-sys.exe");
+            || crate::config::catalog::CORE_BINARIES
+                .iter()
+                .any(|b| tail.eq_ignore_ascii_case(b));
         !core_bin || !self.owner.trim().is_empty() || !self.log_component.trim().is_empty()
     }
 

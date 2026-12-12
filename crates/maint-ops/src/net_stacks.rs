@@ -11,7 +11,7 @@ use maint_core::sync::{read_json_no_bom, sha256_hex_file, write_atomic_utf8};
 use maint_core::third_party::{load_third_party_extensions, save_third_party_extensions};
 use maint_win32::{ensure_process_aliases, ProcessAliasSyncItem};
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -195,9 +195,8 @@ fn build_stack_rows(
     rows
 }
 
-fn signal_daemons_reload(policy: &Policy) -> Value {
-    let (user, sys) = maint_win32::daemon_rt::signal_daemons_reload(policy);
-    json!({ "user": user, "sys": sys })
+fn signal_daemons_reload(main_dir: &Path, policy: &Policy) -> Value {
+    crate::config::signal_daemons_reload_json(main_dir, policy)
 }
 
 pub fn run_net_stacks_status(
@@ -302,7 +301,7 @@ pub fn run_net_stacks_sync(
         let mut hot_reload = None;
         if !effective_dry_run && changed {
             write_atomic_utf8(&active_p, &lkg_raw)?;
-            hot_reload = Some(signal_daemons_reload(policy));
+            hot_reload = Some(signal_daemons_reload(main_dir, policy));
         }
         return Ok(NetStacksReport {
             ok: true,
@@ -386,7 +385,7 @@ pub fn run_net_stacks_sync(
                 compiled_generation = Some(entry.generation);
             }
         }
-        hot_reload = Some(signal_daemons_reload(policy));
+        hot_reload = Some(signal_daemons_reload(main_dir, policy));
     } else if !effective_dry_run && LkgCompileRing::list_entries(&ring_dir).is_empty() {
         // Seed generation #1 in the LKG ring when active .pbprofile is already in sync so
         // `lkg_history` and `/v1/network/compiled` have a baseline without touching active proxy files.
@@ -548,7 +547,7 @@ pub fn run_net_stacks_rollback_gen(
     let mut hot_reload = None;
     if !effective_dry_run && changed {
         write_atomic_utf8(&active_p, &snap.rendered_json)?;
-        hot_reload = Some(signal_daemons_reload(policy));
+        hot_reload = Some(signal_daemons_reload(main_dir, policy));
     }
     Ok(NetStacksReport {
         ok: true,
@@ -610,7 +609,7 @@ pub fn upsert_network_stack_spec(
         }
         (p, !dry_run)
     };
-    let hot_reload = (!dry_run).then(|| signal_daemons_reload(policy));
+    let hot_reload = (!dry_run).then(|| signal_daemons_reload(main_dir, policy));
     let mut rep = run_net_stacks_status(main_dir, out_dir, net_cfg)?;
     rep.action = "register".to_owned();
     rep.dry_run = dry_run;
@@ -652,7 +651,7 @@ pub fn remove_network_stack_spec(
         }
         (p, changed, changed && !dry_run)
     };
-    let hot_reload = persisted.then(|| signal_daemons_reload(policy));
+    let hot_reload = persisted.then(|| signal_daemons_reload(main_dir, policy));
     let mut rep = run_net_stacks_status(main_dir, out_dir, net_cfg)?;
     rep.ok = existed;
     rep.action = "remove".to_owned();

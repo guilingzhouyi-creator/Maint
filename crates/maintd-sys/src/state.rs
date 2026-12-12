@@ -31,15 +31,8 @@ pub(crate) struct SysStateSnap<'a> {
 
 #[derive(Serialize)]
 struct SysStateRecord<'a> {
-    schema: u8,
-    daemon: &'static str,
-    version: &'static str,
-    il: &'static str,
-    pid: u32,
-    ts: String,
-    #[serde(rename = "uptimeSec")]
-    uptime_sec: u64,
-    status: &'a str,
+    #[serde(flatten)]
+    header: maint_win32::daemon_rt::DaemonStateHeader<'a>,
     #[serde(rename = "bridgeEnabled")]
     bridge_enabled: bool,
     #[serde(rename = "bridgePort")]
@@ -52,28 +45,10 @@ struct SysStateRecord<'a> {
     rapid_fails: u32,
     #[serde(rename = "faultNotified")]
     fault_notified: bool,
-    #[serde(rename = "bootTimeUtc")]
-    boot_time_utc: &'a str,
-    #[serde(rename = "cleanShutdown")]
-    clean_shutdown: bool,
-    #[serde(rename = "lastCleanShutdownUtc")]
-    last_clean_shutdown_utc: Option<&'a str>,
-    #[serde(rename = "lastWakeUtc")]
-    last_wake_utc: Option<&'a str>,
     #[serde(rename = "lastMemRescueUtc")]
     last_mem_rescue_utc: Option<&'a str>,
     #[serde(rename = "memRescueCount")]
     mem_rescue_count: u32,
-    #[serde(rename = "configGeneration")]
-    config_generation: u64,
-    #[serde(rename = "portsGeneration")]
-    ports_generation: u64,
-    #[serde(rename = "auxGeneration")]
-    aux_generation: u64,
-    #[serde(rename = "hotReloadLkg")]
-    hot_reload_lkg: bool,
-    #[serde(rename = "lastReloadError", skip_serializing_if = "Option::is_none")]
-    last_reload_error: Option<&'a str>,
     #[serde(rename = "circuitState")]
     circuit_state: maint_core::CircuitStateKind,
     #[serde(
@@ -99,31 +74,33 @@ struct SysStateRecord<'a> {
 
 pub(crate) fn write_sys_state_snapshot(path: &Path, snap: &SysStateSnap<'_>) {
     let rec = SysStateRecord {
-        schema: 2,
-        daemon: "maintd-sys",
-        version: env!("CARGO_PKG_VERSION"),
-        il: "High",
-        pid: std::process::id(),
-        ts: maint_core::now_iso_utc(),
-        uptime_sec: snap.uptime_sec,
-        status: snap.status,
+        header: maint_win32::daemon_rt::DaemonStateHeader {
+            schema: 2,
+            daemon: "maintd-sys",
+            version: env!("CARGO_PKG_VERSION"),
+            il: "High",
+            pid: std::process::id(),
+            ts: maint_core::now_iso_utc(),
+            uptime_sec: snap.uptime_sec,
+            status: snap.status,
+            boot_time_utc: snap.boot_time_utc,
+            clean_shutdown: snap.clean_shutdown,
+            last_clean_shutdown_utc: snap.last_clean_shutdown_utc,
+            last_wake_utc: snap.last_wake_utc,
+            config_generation: snap.config_generation,
+            ports_generation: snap.ports_generation,
+            aux_generation: snap.aux_generation,
+            hot_reload_lkg: snap.hot_reload_lkg,
+            last_reload_error: snap.last_reload_error,
+        },
         bridge_enabled: snap.bridge_enabled,
         bridge_port: snap.bridge_port,
         upstream_port: snap.upstream_port,
         port_ready: snap.port_ready,
         rapid_fails: snap.rapid_fails,
         fault_notified: snap.fault_notified,
-        boot_time_utc: snap.boot_time_utc,
-        clean_shutdown: snap.clean_shutdown,
-        last_clean_shutdown_utc: snap.last_clean_shutdown_utc,
-        last_wake_utc: snap.last_wake_utc,
         last_mem_rescue_utc: snap.last_mem_rescue_utc,
         mem_rescue_count: snap.mem_rescue_count,
-        config_generation: snap.config_generation,
-        ports_generation: snap.ports_generation,
-        aux_generation: snap.aux_generation,
-        hot_reload_lkg: snap.hot_reload_lkg,
-        last_reload_error: snap.last_reload_error,
         circuit_state: snap.circuit_state,
         observed_profile_sha256: snap.observed_profile_sha256,
         system_usn_journal_id: snap.telemetry.usn_journal.map(|u| u.journal_id),
@@ -184,13 +161,27 @@ pub(crate) fn wait_sys_events_with_watchers(
     extra_usn_handles: &[isize],
     timeout_ms: u32,
 ) -> SysWaitOutcome {
-    let mut extra = Vec::with_capacity(1 + extra_usn_handles.len());
-    let dir_idx = dir_watch.as_ref().map(|w| {
-        extra.push(w.raw_handle());
-        5usize
-    });
-    let usn_start_idx = 5 + extra.len();
-    extra.extend_from_slice(extra_usn_handles);
+    let mut extra_stack = [0isize; 16];
+    let mut extra_heap: Vec<isize> = Vec::new();
+    let extra_needed = usize::from(dir_watch.is_some()) + extra_usn_handles.len();
+    let dir_idx = dir_watch.as_ref().map(|_| 5usize);
+    let usn_start_idx = 5 + usize::from(dir_watch.is_some());
+    let extra: &[isize] = if extra_needed <= extra_stack.len() {
+        let mut len = 0usize;
+        if let Some(w) = dir_watch.as_ref() {
+            extra_stack[len] = w.raw_handle();
+            len += 1;
+        }
+        extra_stack[len..len + extra_usn_handles.len()].copy_from_slice(extra_usn_handles);
+        &extra_stack[..len + extra_usn_handles.len()]
+    } else {
+        extra_heap.reserve_exact(extra_needed);
+        if let Some(w) = dir_watch.as_ref() {
+            extra_heap.push(w.raw_handle());
+        }
+        extra_heap.extend_from_slice(extra_usn_handles);
+        &extra_heap
+    };
 
     match NamedEvent::wait_any_with_extra(
         &[
@@ -200,7 +191,7 @@ pub(crate) fn wait_sys_events_with_watchers(
             events.mem_rescue_ev,
             events.tz_sync_ev,
         ],
-        &extra,
+        extra,
         timeout_ms,
     ) {
         Some(0) => SysWaitOutcome {

@@ -1,7 +1,6 @@
 use crate::constants::{REG_HKCU_ENVIRONMENT_SUBKEY, REG_INTERNET_SETTINGS_SUBKEY};
 use crate::network_win::{
-    broadcast_setting_change, notify_wininet_proxy_changed, parse_loopback_http_port,
-    query_listening_port_set,
+    broadcast_setting_change, notify_wininet_proxy_changed, query_listening_port_set,
 };
 use crate::reg_helpers::reg_del_if_present;
 use serde::{Deserialize, Serialize};
@@ -93,23 +92,15 @@ pub fn parse_loopback_proxy_port(raw: &str) -> Option<u16> {
             .split_once('=')
             .map_or(trimmed, |(_, rhs)| rhs.trim());
         let val = val.trim_matches(|c| matches!(c, '"' | '\''));
-        if val.contains("://") {
-            let normalized = if let Some(rest) = val.split_once("://").map(|(_, r)| r) {
-                format!("http://{rest}")
-            } else {
-                continue;
-            };
-            if let Some(p) = parse_loopback_http_port(&normalized) {
+        if let Some((_, rest)) = val.split_once("://") {
+            let host_port = rest.split('/').next().unwrap_or("");
+            if let Some((_, p)) =
+                maint_core::net_url::parse_loopback_host_port_str(host_port, Some(80))
+            {
                 return Some(p);
             }
-        } else {
-            let candidate = format!("http://{val}");
-            if let Some(p) = parse_loopback_http_port(&candidate) {
-                // Only treat bare `host:port` as explicit proxy port when `:port` was actually present.
-                if val.contains(':') {
-                    return Some(p);
-                }
-            }
+        } else if let Some((_, p)) = maint_core::net_url::parse_loopback_host_port_str(val, None) {
+            return Some(p);
         }
     }
     None
@@ -127,8 +118,7 @@ pub fn parse_curlrc_loopback_proxy(content: &str) -> (Option<u16>, bool) {
     let mut found_port: Option<u16> = None;
     let mut single_managed = false;
     for line in &lines {
-        let lower = line.to_ascii_lowercase();
-        let rhs_opt = if lower.starts_with("proxy") {
+        let rhs_opt = if line.len() >= 5 && line[..5].eq_ignore_ascii_case("proxy") {
             let after_kw = line[5..].trim_start();
             if let Some(eq_rhs) = after_kw.strip_prefix('=') {
                 Some(eq_rhs.trim())
@@ -525,8 +515,7 @@ pub fn write_cascade_proxy_state(path: &Path, state: &CascadeProxyState) -> main
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let body = maint_core::to_pretty_json(state)?;
-    maint_core::sync::write_atomic_utf8(path, &body)
+    maint_core::write_json_atomic(path, state)
 }
 
 #[cfg(test)]

@@ -81,11 +81,41 @@ pub fn strip_media_bloat(s: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
+    let bytes = s.as_bytes();
+    let has_data = memchr::memmem::find(bytes, b"data:").is_some();
+    let has_lt = memchr::memchr(b'<', bytes).is_some();
+    if !has_data && !has_lt {
+        return s.to_owned();
+    }
     let rx = rxs();
-    let s1 = rx.data_img.replace_all(s, "[image-omitted]");
-    let s2 = rx.data_uri.replace_all(&s1, "[base64-media-omitted]");
-    let s3 = rx.media_tag.replace_all(&s2, "[image-omitted]");
-    rx.img_self.replace_all(&s3, "[image-omitted]").into_owned()
+    let mut cur = std::borrow::Cow::Borrowed(s);
+    if has_data {
+        cur = std::borrow::Cow::Owned(
+            rx.data_img
+                .replace_all(&cur, "[image-omitted]")
+                .into_owned(),
+        );
+        if memchr::memmem::find(cur.as_bytes(), b"data:").is_some() {
+            cur = std::borrow::Cow::Owned(
+                rx.data_uri
+                    .replace_all(&cur, "[base64-media-omitted]")
+                    .into_owned(),
+            );
+        }
+    }
+    if has_lt {
+        cur = std::borrow::Cow::Owned(
+            rx.media_tag
+                .replace_all(&cur, "[image-omitted]")
+                .into_owned(),
+        );
+        cur = std::borrow::Cow::Owned(
+            rx.img_self
+                .replace_all(&cur, "[image-omitted]")
+                .into_owned(),
+        );
+    }
+    cur.into_owned()
 }
 
 const BOILERPLATE_TAGS: &[&str] = &[

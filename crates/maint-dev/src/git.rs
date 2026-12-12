@@ -143,18 +143,7 @@ fn is_forbidden_tracked_relpath(rel: &str) -> bool {
         || low.starts_with("dist/")
 }
 
-fn is_safe_git_ref_name(name: &str) -> bool {
-    let t = name.trim();
-    !t.is_empty()
-        && !t.starts_with('-')
-        && !t.contains("..")
-        && !t.contains('*')
-        && !t.contains('?')
-        && !t.contains(':')
-        && !t.contains(' ')
-        && t.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
-}
+use crate::git_util::is_safe_git_ref_name;
 
 fn parse_workspace_package_version(cargo_toml: &str) -> Option<String> {
     let mut in_ws_pkg = false;
@@ -1317,7 +1306,10 @@ pub fn run_git_preflight(
 
     if check_release_size {
         let sw_sz = Instant::now();
-        let rel_maint = root.join("target").join("release").join("maint.exe");
+        let rel_maint = root
+            .join("target")
+            .join("release")
+            .join(maint_core::config::catalog::BIN_MAINT_EXE);
         let sz_res = crate::bench::run_bench_gate(&crate::bench_baseline::BenchGateOpts {
             record: false,
             ratchet: false,

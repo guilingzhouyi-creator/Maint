@@ -580,7 +580,7 @@ test result: ok. 21 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; fin
             source_git_commit: "deadbee".to_owned(),
             git_tag: "v0.2.5".to_owned(),
             toolchain: "stable-x86_64-pc-windows-gnu".to_owned(),
-            target_home: r"C:\Maintenance".to_owned(),
+            target_home: r"C:\ProgramData\Maint".to_owned(),
             restart_daemons: true,
             artifact_sha256s: shas,
             dossier_file: "v0.2.5.md".to_owned(),

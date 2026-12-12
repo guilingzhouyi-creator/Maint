@@ -243,14 +243,19 @@ pub(crate) fn tick_probes_and_telemetry(
     if *state_changed || st.last_snap.elapsed().as_secs() >= st.snap_interval_sec {
         #[cfg(feature = "telemetry-digest")]
         st.push_bus
-            .maybe_refresh_digest_async("dev.maint.telemetry.digest.ready.v1");
+            .maybe_refresh_digest_async(maint_core::CLOUD_EVENT_DIGEST_READY);
         st.emit_snapshot("online", st.last_proxy_state, false, None);
         st.last_snap = Instant::now();
     }
 
     if st.last_hb.elapsed().as_secs() >= st.hb_interval_sec {
         let bridge_ok = st.bridge_port > 0
-            && maint_win32::network_win::tcp_connect_probe("127.0.0.1", st.bridge_port, 300).0;
+            && maint_win32::network_win::tcp_connect_probe(
+                maint_core::config::catalog::LOOPBACK_IPV4,
+                st.bridge_port,
+                300,
+            )
+            .0;
         append_user_log_cfg(
             &st.tz_log,
             "INFO",
@@ -274,7 +279,8 @@ pub(crate) fn tick_probes_and_telemetry(
         st.steady_polls = st.steady_polls.saturating_add(1);
     }
     let mut wait_ms = if !st.proxy_active {
-        st.stable_poll_ms.max(60_000)
+        st.stable_poll_ms
+            .max(maint_core::config::catalog::DEFAULT_IDLE_POLL_FLOOR_MS as u32)
     } else if st.steady_polls >= st.stable_req {
         st.stable_poll_ms
     } else {

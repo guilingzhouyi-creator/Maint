@@ -87,21 +87,27 @@ impl HostRuleEvaluator {
             return eval;
         }
         let matched = if let Some(sql_txt) = count_sql.filter(|s| !s.trim().is_empty()) {
-            maint_sessions::core::open_readonly_sqlite(resolved, 400)
-                .ok()
-                .and_then(|con| con.query_row(sql_txt, [], |r| r.get::<_, i64>(0)).ok())
-                .unwrap_or(0)
+            maint_sessions::core::open_readonly_sqlite(
+                resolved,
+                maint_core::config::catalog::DEFAULT_SQLITE_READONLY_TIMEOUT_MS,
+            )
+            .ok()
+            .and_then(|con| con.query_row(sql_txt, [], |r| r.get::<_, i64>(0)).ok())
+            .unwrap_or(0)
                 > 0
         } else if let Some(tbl) = table.filter(|s| !s.trim().is_empty()) {
-            maint_sessions::core::open_readonly_sqlite(resolved, 400)
-                .ok()
-                .and_then(|con| {
-                    con.query_row(&format!("SELECT COUNT(*) FROM \"{tbl}\""), [], |r| {
-                        r.get::<_, i64>(0)
-                    })
-                    .ok()
+            maint_sessions::core::open_readonly_sqlite(
+                resolved,
+                maint_core::config::catalog::DEFAULT_SQLITE_READONLY_TIMEOUT_MS,
+            )
+            .ok()
+            .and_then(|con| {
+                con.query_row(&format!("SELECT COUNT(*) FROM \"{tbl}\""), [], |r| {
+                    r.get::<_, i64>(0)
                 })
-                .unwrap_or(0)
+                .ok()
+            })
+            .unwrap_or(0)
                 > 0
         } else {
             true

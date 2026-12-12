@@ -5,8 +5,9 @@ mod common;
 use common::BenchRunner;
 use maint_core::config::WorkspaceAliasCfg;
 use maint_sessions::core::{
-    compact_dialogue_turns, normalize_to_repo_root_with, read_distilled_gz, write_distilled_gz,
-    CompactTurn, DistilledDigest, DistilledTokens, RawTurn, ToolCallSummary, WorkspaceNormCfg,
+    compact_dialogue_turns, infer_workspace_from_text_slices_with, normalize_to_repo_root_with,
+    read_distilled_gz, strip_media_bloat, write_distilled_gz, CompactTurn, DistilledDigest,
+    DistilledTokens, RawTurn, ToolCallSummary, WorkspaceNormCfg,
 };
 use std::collections::BTreeMap;
 
@@ -122,4 +123,51 @@ fn main() {
             0
         }
     });
+
+    let clean_media_sample =
+        "Verified crates/maint-core/src/store.rs RollingStore tail read and zero-alloc loop.";
+    let bloat_media_sample = "Attached snapshot <img src=\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==\"/> and follow-up text.";
+    runner.run_batched("sessions_strip_media_fast_vs_bloat", 5, 30, 50, || {
+        strip_media_bloat(clean_media_sample).len() + strip_media_bloat(bloat_media_sample).len()
+    });
+
+    let u_msgs = vec![
+        r"Inspect R:\CODE\pc-maintenance-rs\crates\maint-ops\src\mcp\mod.rs".to_owned(),
+        "Please validate contract rules".to_owned(),
+    ];
+    let a_msgs = vec![r"Checked R:\CODE\pc-maintenance-rs\Cargo.toml and b.rs".to_owned()];
+    let cmds = vec![r"cargo test --manifest-path R:\CODE\pc-maintenance-rs\Cargo.toml".to_owned()];
+    runner.run_batched("sessions_infer_ws_text_slices", 5, 30, 20, || {
+        let (ws, _) = infer_workspace_from_text_slices_with(
+            &[u_msgs.as_slice(), a_msgs.as_slice(), cmds.as_slice()],
+            &[],
+            &norm_cfg,
+        );
+        ws.len()
+    });
+
+    #[cfg(feature = "sqlite-sessions")]
+    {
+        if let Ok(con) = maint_sessions::catalog::open_sessions_catalog(tmp.path()) {
+            let mut batch = Vec::with_capacity(200);
+            for i in 0..200usize {
+                let mut d = digest.clone();
+                d.id = format!("bench-fts-{i:04}");
+                d.title = format!("Audit RollingStore and OpenMetrics gate #{i}");
+                batch.push(d);
+            }
+            let mut con_mut = con;
+            let _ = maint_sessions::catalog::upsert_digests_fts_batch(&mut con_mut, &batch);
+            runner.run("usage_ledger_fts_search_1k", 3, 20, || {
+                maint_sessions::catalog::search_sessions_fts(
+                    &con_mut,
+                    "RollingStore OpenMetrics",
+                    None,
+                    20,
+                )
+                .map(|rows| rows.len())
+                .unwrap_or(0)
+            });
+        }
+    }
 }

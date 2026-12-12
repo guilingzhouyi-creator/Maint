@@ -1,5 +1,8 @@
+#[cfg(feature = "full-scanners")]
 use crate::clean_catalog::{effective_recognition_zones, effective_registered_rules};
-use crate::discovery::{probe_capabilities, resolve_effective_adapters_for_home};
+#[cfg(feature = "full-scanners")]
+use crate::discovery::probe_capabilities;
+use crate::discovery::resolve_effective_adapters_for_home;
 use maint_core::sync::read_json_no_bom;
 use maint_core::{HomePaths, OutPaths};
 use maint_win32::is_current_process_admin;
@@ -40,7 +43,17 @@ pub fn read_live_telemetry_binding(out_dir: &Path) -> (Option<String>, Option<St
 pub fn build_capabilities_payload(input: &CapabilitiesInput<'_>) -> Value {
     let main_dir = input.main_dir;
     let out_dir = input.out_dir;
+    #[cfg(feature = "full-scanners")]
     let mut cap = probe_capabilities(Some(main_dir), Some(out_dir));
+    #[cfg(not(feature = "full-scanners"))]
+    let mut cap = maint_core::capabilities::build_capability_registry(
+        maint_core::capabilities::ProbeSnapshot {
+            maint_home: main_dir.to_path_buf(),
+            out_dir: out_dir.to_path_buf(),
+            home_source: input.home_source.to_owned(),
+            ..Default::default()
+        },
+    );
     cap.home_source = input.home_source.to_owned();
     let cfg_snap = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(main_dir)
@@ -63,14 +76,24 @@ pub fn build_capabilities_payload(input: &CapabilitiesInput<'_>) -> Value {
         Some(main_dir),
     )
     .len();
-    let effective_zones = policy_opt
-        .as_deref()
-        .map(effective_recognition_zones)
-        .unwrap_or_else(|| maint_core::rules::builtin_recognition_zones(&Default::default()));
-    let effective_rules = policy_opt
-        .as_deref()
-        .map(effective_registered_rules)
-        .unwrap_or_else(crate::clean_catalog::builtin_registered_rules);
+    #[cfg(feature = "full-scanners")]
+    let (effective_zones, effective_rules, autogc_rule_count) = (
+        policy_opt
+            .as_deref()
+            .map(effective_recognition_zones)
+            .unwrap_or_else(|| maint_core::rules::builtin_recognition_zones(&Default::default())),
+        policy_opt
+            .as_deref()
+            .map(effective_registered_rules)
+            .unwrap_or_else(crate::clean_catalog::builtin_registered_rules),
+        crate::autogc::AUTOGC_RULES.len(),
+    );
+    #[cfg(not(feature = "full-scanners"))]
+    let (effective_zones, effective_rules, autogc_rule_count) = (
+        maint_core::rules::builtin_recognition_zones(&Default::default()),
+        Vec::<maint_core::rules::RegisteredRuleSpec>::new(),
+        0usize,
+    );
     let exe_str = std::env::current_exe()
         .ok()
         .map(|p| p.display().to_string())
@@ -151,7 +174,7 @@ pub fn build_capabilities_payload(input: &CapabilitiesInput<'_>) -> Value {
         "catalogs": {
             "constraintCount": constraint_count,
             "cleanupRuleCount": cleanup_rule_count,
-            "autogcRuleCount": crate::autogc::AUTOGC_RULES.len(),
+            "autogcRuleCount": autogc_rule_count,
             "activeAgentAdapters": adapter_count,
             "recognitionZoneCount": effective_zones.len(),
             "registeredRuleCount": effective_rules.len(),

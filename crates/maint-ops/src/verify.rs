@@ -29,26 +29,20 @@ pub struct VerifyProdReport {
     pub errors: Vec<String>,
 }
 
-fn contains_dev_path_leak(raw: &str) -> bool {
+fn contains_dev_path_leak(raw: &str, extra_substrings: &[String]) -> bool {
     let low = raw.to_ascii_lowercase();
     low.contains(r"\target\release\")
         || low.contains("/target/release/")
         || low.contains(r"\.cargo\registry\")
         || low.contains("/.cargo/registry/")
-        || low.contains(r"r:\")
-        || low.contains("r:/")
-        || low.contains(r"c:\code")
-        || low.contains("c:/code")
+        || extra_substrings.iter().any(|s| {
+            let k = s.trim().to_ascii_lowercase();
+            !k.is_empty() && low.contains(&k)
+        })
 }
 
-fn contains_dev_leak(raw: &str) -> bool {
-    let low = raw.to_ascii_lowercase();
-    contains_dev_path_leak(raw)
-        || low.contains("dev-memory")
-        || low.contains("agy-fast")
-        || low.contains("magpie.com")
-        || low.contains("/root/wsl-relay.mjs")
-        || low.contains("/root/docker-shim.mjs")
+fn contains_dev_leak(raw: &str, extra_substrings: &[String]) -> bool {
+    contains_dev_path_leak(raw, extra_substrings)
 }
 
 fn collect_ps1_files_recursive(dir: &Path, hits: &mut Vec<String>) {
@@ -320,6 +314,9 @@ pub fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyProdReport
         );
     }
 
+    let leak_extra = maint_core::config::Policy::load_from_main_dir(home)
+        .map(|p| p.release_leak_substrings)
+        .unwrap_or_default();
     for core_rel in [
         catalog::REL_POLICY_JSON,
         catalog::REL_NETWORK_JSON,
@@ -327,7 +324,7 @@ pub fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyProdReport
     ] {
         let raw = fs::read_to_string(home.join(core_rel)).unwrap_or_default();
         check(
-            !contains_dev_leak(&raw),
+            !contains_dev_leak(&raw, &leak_extra),
             format!(
                 "{core_rel} must stay machine-agnostic (no host paths or personal/vendor literals)"
             ),
@@ -460,8 +457,9 @@ pub fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyProdReport
             }
         }
 
-        let rel_dir = home.join("releases");
-        let ledger_p = rel_dir.join("deployments.jsonl");
+        let hp = maint_core::HomePaths::new(home);
+        let rel_dir = hp.releases_dir();
+        let ledger_p = hp.deployments_ledger();
         if ledger_p.is_file() {
             let parsed_ledger = maint_core::sync::read_utf8_no_bom(&ledger_p)
                 .map_err(|e| e.to_string())
@@ -516,7 +514,8 @@ pub fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyProdReport
                 if rel_doc.is_file() {
                     let raw = fs::read_to_string(&rel_doc).unwrap_or_default();
                     check(
-                        !contains_dev_path_leak(&raw) && !maint_core::contains_local_file_uri(&raw),
+                        !contains_dev_path_leak(&raw, &leak_extra)
+                            && !maint_core::contains_local_file_uri(&raw),
                         format!(
                             "Deployed release doc {} leaked dev paths or file:/// URIs",
                             rel_doc.display()

@@ -11,21 +11,14 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
-fn is_safe_git_ref(raw: &str) -> bool {
-    let s = raw.trim();
-    !s.is_empty()
-        && !s.starts_with('-')
-        && s.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b'^')
-        })
-}
+use crate::git_util::is_safe_git_ref;
 
 fn collect_changed_paths(repo_root: &Path, base_ref: &str) -> anyhow::Result<BTreeSet<String>> {
     if !is_safe_git_ref(base_ref) {
         return Err(MaintError::InvalidConfig(format!("unsafe git base ref `{base_ref}`")).into());
     }
     let mut paths = BTreeSet::new();
-    let has_base = hidden_command("git")
+    let has_base = hidden_command(maint_core::config::catalog::EXE_GIT)
         .current_dir(repo_root)
         .args(["rev-parse", "--verify", "--quiet", base_ref])
         .output()
@@ -39,7 +32,7 @@ fn collect_changed_paths(repo_root: &Path, base_ref: &str) -> anyhow::Result<BTr
     }
 
     let range = format!("{base_ref}...HEAD");
-    let out = hidden_command("git")
+    let out = hidden_command(maint_core::config::catalog::EXE_GIT)
         .current_dir(repo_root)
         .args(["diff", "--name-only", &range])
         .output()?;
@@ -53,7 +46,7 @@ fn collect_changed_paths(repo_root: &Path, base_ref: &str) -> anyhow::Result<BTr
     }
 
     // Include staged and unstaged working-tree edits for local preflight / PR checks.
-    if let Ok(st) = hidden_command("git")
+    if let Ok(st) = hidden_command(maint_core::config::catalog::EXE_GIT)
         .current_dir(repo_root)
         .args(["status", "--porcelain=v1", "-uall"])
         .output()

@@ -995,7 +995,7 @@ fn build_cmd(root: &str, sub: Option<&str>, a: &ParsedArgs) -> Result<Cmd, CliPa
             inference_only: a.flag("inference-only"),
             immediate_if_idle: a.flag("immediate-if-idle"),
         }),
-        ("autogc", None) => Ok(Cmd::Autogc {
+        ("autogc", None) => Ok(Cmd::Autogc(Box::new(AutogcCliArgs {
             all_safe: a.flag("all-safe"),
             auto_safe_tier1: a.flag("auto-safe-tier1"),
             include_dormant_scan: a.flag("include-dormant-scan"),
@@ -1018,7 +1018,7 @@ fn build_cmd(root: &str, sub: Option<&str>, a: &ParsedArgs) -> Result<Cmd, CliPa
             red_gb: a.opt_parse("red-gb")?,
             yellow_pct: a.opt_parse("yellow-pct")?,
             red_pct: a.opt_parse("red-pct")?,
-        }),
+        }))),
         ("clean", None) => Ok(Cmd::Clean {
             categories: a.vec("categories"),
             paths: a.vec("paths"),
@@ -1060,7 +1060,7 @@ fn build_cmd(root: &str, sub: Option<&str>, a: &ParsedArgs) -> Result<Cmd, CliPa
                 export_spec: a.str_or("export-spec", "json"),
             },
         }),
-        ("distill", None) => Ok(Cmd::Distill {
+        ("distill", None) => Ok(Cmd::Distill(Box::new(DistillCliArgs {
             mode: a.str_or("mode", "clean"),
             lifecycle_auto: a.flag("lifecycle-auto"),
             force_interval: a.flag("force-interval"),
@@ -1079,7 +1079,7 @@ fn build_cmd(root: &str, sub: Option<&str>, a: &ParsedArgs) -> Result<Cmd, CliPa
             seal_session: a.opt_str("seal-session"),
             restore_archive: a.opt_str("restore-archive"),
             sources: a.vec_paths("sources"),
-        }),
+        }))),
         ("context", None) => Ok(Cmd::Context {
             force_refresh: a.flag("force-refresh"),
         }),
@@ -1179,7 +1179,7 @@ fn build_cmd(root: &str, sub: Option<&str>, a: &ParsedArgs) -> Result<Cmd, CliPa
         ("uac-worker", None) => Ok(Cmd::UacWorker {
             plan: a.req_path("plan")?,
         }),
-        ("uac-batch", None) => Ok(Cmd::UacBatch {
+        ("uac-batch", None) => Ok(Cmd::UacBatch(Box::new(UacBatchCliArgs {
             plan: a.opt_path("plan"),
             timeout_sec: a.opt_parse("timeout-sec")?,
             sys_temp: a.flag("sys-temp"),
@@ -1197,7 +1197,7 @@ fn build_cmd(root: &str, sub: Option<&str>, a: &ParsedArgs) -> Result<Cmd, CliPa
             enable_long_paths: a.flag("enable-long-paths"),
             git_commit_msg: a.opt_str("git-commit-msg"),
             manual_log_note: a.opt_str("manual-log-note"),
-        }),
+        }))),
         ("verify-prod", None) => Ok(Cmd::VerifyProd {
             expect_daemons: a.flag("expect-daemons"),
             expect_network_proxy: a.flag("expect-network-proxy"),
@@ -1462,6 +1462,75 @@ fn build_cmd(root: &str, sub: Option<&str>, a: &ParsedArgs) -> Result<Cmd, CliPa
 }
 
 #[derive(Debug)]
+pub(crate) struct AutogcCliArgs {
+    pub(crate) all_safe: bool,
+    pub(crate) auto_safe_tier1: bool,
+    pub(crate) include_dormant_scan: bool,
+    pub(crate) include_git: bool,
+    pub(crate) force_cargo_sweep: bool,
+    pub(crate) auto_compact_cold: bool,
+    pub(crate) compact_only: bool,
+    pub(crate) include_soft_locked: bool,
+    pub(crate) interleaved: bool,
+    pub(crate) all_zones: bool,
+    pub(crate) ignore_boot_quiet: bool,
+    pub(crate) ignore_hw_guard: bool,
+    pub(crate) include_wsl: bool,
+    pub(crate) skip_context_audit: bool,
+    pub(crate) ids: Vec<String>,
+    pub(crate) categories: Vec<String>,
+    pub(crate) only_zones: Vec<String>,
+    pub(crate) watermark_mode: Option<String>,
+    pub(crate) yellow_gb: Option<f64>,
+    pub(crate) red_gb: Option<f64>,
+    pub(crate) yellow_pct: Option<f64>,
+    pub(crate) red_pct: Option<f64>,
+}
+
+#[derive(Debug)]
+pub(crate) struct DistillCliArgs {
+    pub(crate) mode: String,
+    pub(crate) lifecycle_auto: bool,
+    pub(crate) force_interval: bool,
+    pub(crate) reclaim_categories: Vec<String>,
+    pub(crate) include_l1_compact: Option<bool>,
+    pub(crate) include_l4_seal: Option<bool>,
+    pub(crate) sync_devmem: Option<bool>,
+    pub(crate) subagent_gc_mode: Option<String>,
+    pub(crate) subagent_min_age_days: Option<u32>,
+    pub(crate) backfill_fts_limit: Option<usize>,
+    pub(crate) skip_gateway: bool,
+    pub(crate) full_ledger_sync: bool,
+    pub(crate) agent: Option<String>,
+    pub(crate) search: Option<String>,
+    pub(crate) export_ir: bool,
+    pub(crate) seal_session: Option<String>,
+    pub(crate) restore_archive: Option<String>,
+    pub(crate) sources: Vec<PathBuf>,
+}
+
+#[derive(Debug)]
+pub(crate) struct UacBatchCliArgs {
+    pub(crate) plan: Option<PathBuf>,
+    pub(crate) timeout_sec: Option<u32>,
+    pub(crate) sys_temp: bool,
+    pub(crate) win_update: bool,
+    pub(crate) nvidia_cache: bool,
+    pub(crate) vss_check: bool,
+    pub(crate) vhdx_path: Vec<String>,
+    pub(crate) remove_tasks: Vec<String>,
+    pub(crate) uninstall_msi_codes: Vec<String>,
+    pub(crate) prune_dead_hklm: Vec<String>,
+    pub(crate) optimize_dev_drive_defender: bool,
+    pub(crate) tune_memory_agent: bool,
+    pub(crate) system_hygiene: bool,
+    pub(crate) proxy_hardening: bool,
+    pub(crate) enable_long_paths: bool,
+    pub(crate) git_commit_msg: Option<String>,
+    pub(crate) manual_log_note: Option<String>,
+}
+
+#[derive(Debug)]
 pub(crate) enum Cmd {
     Init {
         discover: bool,
@@ -1509,30 +1578,7 @@ pub(crate) enum Cmd {
         inference_only: bool,
         immediate_if_idle: bool,
     },
-    Autogc {
-        all_safe: bool,
-        auto_safe_tier1: bool,
-        include_dormant_scan: bool,
-        include_git: bool,
-        force_cargo_sweep: bool,
-        auto_compact_cold: bool,
-        compact_only: bool,
-        include_soft_locked: bool,
-        interleaved: bool,
-        all_zones: bool,
-        ignore_boot_quiet: bool,
-        ignore_hw_guard: bool,
-        include_wsl: bool,
-        skip_context_audit: bool,
-        ids: Vec<String>,
-        categories: Vec<String>,
-        only_zones: Vec<String>,
-        watermark_mode: Option<String>,
-        yellow_gb: Option<f64>,
-        red_gb: Option<f64>,
-        yellow_pct: Option<f64>,
-        red_pct: Option<f64>,
-    },
+    Autogc(Box<AutogcCliArgs>),
     Clean {
         categories: Vec<String>,
         paths: Vec<String>,
@@ -1542,26 +1588,7 @@ pub(crate) enum Cmd {
     Report {
         kind: ReportCmd,
     },
-    Distill {
-        mode: String,
-        lifecycle_auto: bool,
-        force_interval: bool,
-        reclaim_categories: Vec<String>,
-        include_l1_compact: Option<bool>,
-        include_l4_seal: Option<bool>,
-        sync_devmem: Option<bool>,
-        subagent_gc_mode: Option<String>,
-        subagent_min_age_days: Option<u32>,
-        backfill_fts_limit: Option<usize>,
-        skip_gateway: bool,
-        full_ledger_sync: bool,
-        agent: Option<String>,
-        search: Option<String>,
-        export_ir: bool,
-        seal_session: Option<String>,
-        restore_archive: Option<String>,
-        sources: Vec<PathBuf>,
-    },
+    Distill(Box<DistillCliArgs>),
     Context {
         force_refresh: bool,
     },
@@ -1595,25 +1622,7 @@ pub(crate) enum Cmd {
     UacWorker {
         plan: PathBuf,
     },
-    UacBatch {
-        plan: Option<PathBuf>,
-        timeout_sec: Option<u32>,
-        sys_temp: bool,
-        win_update: bool,
-        nvidia_cache: bool,
-        vss_check: bool,
-        vhdx_path: Vec<String>,
-        remove_tasks: Vec<String>,
-        uninstall_msi_codes: Vec<String>,
-        prune_dead_hklm: Vec<String>,
-        optimize_dev_drive_defender: bool,
-        tune_memory_agent: bool,
-        system_hygiene: bool,
-        proxy_hardening: bool,
-        enable_long_paths: bool,
-        git_commit_msg: Option<String>,
-        manual_log_note: Option<String>,
-    },
+    UacBatch(Box<UacBatchCliArgs>),
     VerifyProd {
         expect_daemons: bool,
         expect_network_proxy: bool,

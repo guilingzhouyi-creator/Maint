@@ -447,6 +447,15 @@ pub fn infer_workspace_from_texts_with(
     explicit: &[String],
     cfg: &WorkspaceNormCfg,
 ) -> (String, Vec<String>) {
+    infer_workspace_from_text_slices_with(&[texts], explicit, cfg)
+}
+
+#[must_use]
+pub fn infer_workspace_from_text_slices_with(
+    groups: &[&[String]],
+    explicit: &[String],
+    cfg: &WorkspaceNormCfg,
+) -> (String, Vec<String>) {
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut all_raw: Vec<String> = Vec::new();
     for e in explicit {
@@ -460,7 +469,7 @@ pub fn infer_workspace_from_texts_with(
         }
     }
     let rx = rxs();
-    for text in texts.iter().take(40) {
+    for text in groups.iter().flat_map(|g| g.iter()).take(40) {
         for cap in rx.ws_path.captures_iter(text) {
             let cand = decode_uri_or_path(&cap[1]);
             let low = cand.replace('\\', "/").to_ascii_lowercase();
@@ -735,14 +744,14 @@ pub fn extract_engineering_artifacts(inp: &ExtractArtifactsInput<'_>) -> Enginee
             .as_ref()
             .is_some_and(|ac| all_parts.iter().any(|p| ac.is_match(p.as_bytes())))
     } else {
-        let kws: Vec<&str> = noise_keywords
-            .iter()
-            .map(|k| k.trim())
-            .filter(|k| !k.is_empty())
-            .collect();
-        !kws.is_empty()
-            && maint_core::AcPatternMatcher::build_ascii_ci(kws.into_iter().map(|k| (k, ())))
-                .is_some_and(|ac| all_parts.iter().any(|p| ac.is_match(p.as_bytes())))
+        maint_core::AcPatternMatcher::build_ascii_ci(
+            noise_keywords
+                .iter()
+                .map(|k| k.trim())
+                .filter(|k| !k.is_empty())
+                .map(|k| (k, ())),
+        )
+        .is_some_and(|ac| all_parts.iter().any(|p| ac.is_match(p.as_bytes())))
     };
     if hit_noise {
         score = (score - 60).max(0);

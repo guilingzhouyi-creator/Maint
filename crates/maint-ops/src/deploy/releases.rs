@@ -92,14 +92,20 @@ pub(super) fn prepare_release_source_dir(
     })?;
     let tag_clean = tag_or_latest.trim();
     let api_url = if tag_clean.eq_ignore_ascii_case("latest") {
-        format!("https://api.github.com/repos/{owner}/{repo}/releases/latest")
+        format!(
+            "{}/{owner}/{repo}/releases/latest",
+            catalog::DEFAULT_GITHUB_API_BASE
+        )
     } else {
         let norm_tag = if tag_clean.starts_with('v') {
             tag_clean.to_owned()
         } else {
             format!("v{tag_clean}")
         };
-        format!("https://api.github.com/repos/{owner}/{repo}/releases/tags/{norm_tag}")
+        format!(
+            "{}/{owner}/{repo}/releases/tags/{norm_tag}",
+            catalog::DEFAULT_GITHUB_API_BASE
+        )
     };
     let net_cfg = maint_core::config_plane::global_config_plane_pool()
         .snapshot_for(target_home)
@@ -110,18 +116,19 @@ pub(super) fn prepare_release_source_dir(
         .enabled
         .then(|| {
             let up = net_cfg.resolve_proxy_ports().0;
-            (up > 0).then(|| format!("127.0.0.1:{up}"))
+            (up > 0).then(|| format!("{}:{up}", catalog::LOOPBACK_IPV4))
         })
         .flatten();
     let ua = {
         let trimmed = net_cfg.profile.http_client.user_agent.trim();
         if trimmed.is_empty() {
-            "Maint-Updater/1.0"
+            catalog::DEFAULT_RELEASE_UPDATER_UA
         } else {
             trimmed
         }
     };
-    let api_timeout_ms = 15_000_i32.max(net_cfg.profile.resolved_probe_timeout_ms() as i32);
+    let api_timeout_ms = catalog::DEFAULT_RELEASE_HTTP_CONNECT_MS
+        .max(net_cfg.profile.resolved_probe_timeout_ms() as i32);
     let hdrs = format!("Accept: application/vnd.github+json\r\nUser-Agent: {ua}");
     let resp = winhttp_request_with_policy(
         "GET",
@@ -172,8 +179,8 @@ pub(super) fn prepare_release_source_dir(
         &zip_path,
         proxy.as_deref(),
         Some(&dl_hdr),
-        60_000_i32.max(api_timeout_ms),
-        64 * 1024 * 1024,
+        catalog::DEFAULT_RELEASE_HTTP_DOWNLOAD_MS.max(api_timeout_ms),
+        catalog::MAX_RELEASE_ZIP_BYTES,
         &net_cfg.profile.http_client,
     )?;
 
@@ -203,7 +210,7 @@ pub(super) fn prepare_release_source_dir(
         proxy.as_deref(),
         Some(&sha_hdr),
         api_timeout_ms,
-        16 * 1024,
+        catalog::MAX_RELEASE_SHA_BYTES,
         &net_cfg.profile.http_client,
     )?;
     verify_archive_sha256_sidecar(&zip_path)?;

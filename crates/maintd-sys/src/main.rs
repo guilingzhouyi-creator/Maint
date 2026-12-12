@@ -62,6 +62,41 @@ use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 use std::time::{Duration, Instant};
 
+fn wait_sys_cycle(
+    handles: SysEventHandles<'_>,
+    dir_watch: &mut Option<DirChangeWatcher>,
+    refs_handles: &[isize],
+    wait_ms: u32,
+    out_flags: (&mut bool, &mut bool, &mut bool, &mut bool),
+) -> bool {
+    let wait_out = wait_sys_events_with_watchers(handles, dir_watch, refs_handles, wait_ms);
+    if wait_out.stop {
+        request_stop();
+        return true;
+    }
+    *out_flags.0 = wait_out.reload;
+    *out_flags.1 = wait_out.mem_rescue;
+    *out_flags.2 = wait_out.tz_sync;
+    *out_flags.3 = wait_out.usn_dirty;
+    false
+}
+
+fn epoch_sec() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn record_sys_failure(
+    cb: &mut maint_core::CircuitBreaker,
+    pol: &maint_core::CircuitBreakerPolicyCfg,
+    bridge_port: u16,
+) -> u32 {
+    let now_sec = epoch_sec();
+    let _ = cb.record_failure(pol, now_sec, now_sec ^ u64::from(bridge_port));
+    cb.consecutive_failures
+}
+
 fn main() {
     let _ = maint_core::sync::sweep_stale_sync_artifacts();
     let args = Args::parse_cli();
@@ -297,11 +332,6 @@ fn main() {
             jitter_pct: 10,
         }
     }
-    fn epoch_sec() -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
-    }
     let mut backoff_sched: Vec<u64> = policy.daemon_schedule.resolved_backoff_schedule();
     let mut stable_req = policy.daemon_schedule.resolved_stable_polls_after_start();
     let mut cb_after = policy.daemon_schedule.resolved_circuit_break_after();
@@ -358,7 +388,8 @@ fn main() {
     let mut last_wake_utc: Option<String> = None;
     let mut usn_tracker = UsnDirtyTracker::new();
     usn_tracker.set_noise_substrings(policy.scan_zones.resolved_usn_noise_substrings());
-    let mut dir_watch = DirChangeWatcher::start(&main_dir.join("config"));
+    let mut dir_watch =
+        DirChangeWatcher::start(&maint_core::HomePaths::new(&main_dir).config_dir());
     let mut usn_wake_requested = false;
     let mut ports_generation: u64 = generations.network.max(1);
     let mut aux_sig = maint_core::aux_configs_sig(&main_dir);
@@ -368,7 +399,7 @@ fn main() {
         .max(1);
     let mut last_aux_poll = Instant::now();
     let mut last_usn_micro = Instant::now();
-    const USN_MICRO_POLL_SEC: u64 = 20;
+    const USN_MICRO_POLL_SEC: u64 = maint_core::config::catalog::DEFAULT_SYS_USN_MICRO_POLL_SEC;
     let init_telem = usn_tracker.collect(&policy.resolved_system_drive());
 
     write_sys_state_snapshot(
@@ -649,7 +680,7 @@ fn main() {
             let idle_wait_ms =
                 stable_poll_ms.min(idle_usn_sec.saturating_mul(1000).min(u32::MAX as u64) as u32);
             let refs_handles = usn_tracker.refs_wait_handles();
-            let wait_out = wait_sys_events_with_watchers(
+            if wait_sys_cycle(
                 SysEventHandles {
                     stop_ev: &stop_ev,
                     wake_ev: &wake_ev,
@@ -660,15 +691,15 @@ fn main() {
                 &mut dir_watch,
                 &refs_handles,
                 idle_wait_ms,
-            );
-            if wait_out.stop {
-                request_stop();
+                (
+                    &mut reload_requested,
+                    &mut mem_rescue_requested,
+                    &mut tz_sync_requested,
+                    &mut usn_wake_requested,
+                ),
+            ) {
                 break;
             }
-            reload_requested = wait_out.reload;
-            mem_rescue_requested = wait_out.mem_rescue;
-            tz_sync_requested = wait_out.tz_sync;
-            usn_wake_requested = wait_out.usn_dirty;
             continue;
         }
         let generic_upstream_fallbacks = generic_upstream_fallbacks_cached();
@@ -753,7 +784,8 @@ fn main() {
                 );
                 last_hb = Instant::now();
             }
-            let wait_out = wait_sys_events_with_watchers(
+            let refs_handles = usn_tracker.refs_wait_handles();
+            if wait_sys_cycle(
                 SysEventHandles {
                     stop_ev: &stop_ev,
                     wake_ev: &wake_ev,
@@ -762,16 +794,17 @@ fn main() {
                     tz_sync_ev: &tz_sync_ev,
                 },
                 &mut dir_watch,
-                &[],
-                stable_poll_ms.max(60_000),
-            );
-            if wait_out.stop {
-                request_stop();
+                &refs_handles,
+                stable_poll_ms.max(maint_core::config::catalog::DEFAULT_IDLE_POLL_FLOOR_MS as u32),
+                (
+                    &mut reload_requested,
+                    &mut mem_rescue_requested,
+                    &mut tz_sync_requested,
+                    &mut usn_wake_requested,
+                ),
+            ) {
                 break;
             }
-            reload_requested = wait_out.reload;
-            mem_rescue_requested = wait_out.mem_rescue;
-            tz_sync_requested = wait_out.tz_sync;
             continue;
         }
 
@@ -781,19 +814,15 @@ fn main() {
                     let c_disp = st
                         .code()
                         .map_or_else(|| "none".to_owned(), |c| c.to_string());
+                    let bridge_label = network.profile.supervisor_policy.resolved_bridge_label();
                     append_svc_log(
                         &svc_log,
                         "WARN",
-                        &format!("ProxyBridge_CLI exited code={c_disp}"),
+                        &format!("{bridge_label} exited code={c_disp}"),
                     );
                     child = None;
-                    let now_sec = epoch_sec();
-                    let _ = bridge_cb.record_failure(
-                        &bridge_cb_policy,
-                        now_sec,
-                        now_sec ^ u64::from(bridge_port),
-                    );
-                    rapid_fails = bridge_cb.consecutive_failures;
+                    rapid_fails =
+                        record_sys_failure(&mut bridge_cb, &bridge_cb_policy, bridge_port);
                 }
                 Ok(None) => {}
                 Err(_) => {
@@ -811,7 +840,11 @@ fn main() {
             policy.daemon_schedule.resolved_engine_error_chunk_bytes(),
         );
         let probe_timeout = network.profile.resolved_probe_timeout_ms();
-        let (port_ready, probe_ms) = tcp_connect_probe("127.0.0.1", bridge_port, probe_timeout);
+        let (port_ready, probe_ms) = maint_win32::network_win::tcp_connect_probe(
+            maint_core::config::catalog::LOOPBACK_IPV4,
+            bridge_port,
+            probe_timeout,
+        );
         if last_port_ready != Some(port_ready) {
             append_svc_log(
                 &svc_log,
@@ -836,10 +869,11 @@ fn main() {
             bridge_retry_not_before = None;
             stable_hits = stable_hits.saturating_add(1);
             if stable_hits >= stable_req && (rapid_fails > 0 || fault_notified) {
+                let bridge_label = network.profile.supervisor_policy.resolved_bridge_label();
                 append_svc_log(
                     &svc_log,
                     "INFO",
-                    &format!("ProxyBridge stabilized after {stable_hits} polls; reset backoff"),
+                    &format!("{bridge_label} stabilized after {stable_hits} polls; reset backoff"),
                 );
                 let now_sec = epoch_sec();
                 let _ = bridge_cb.record_success(&bridge_cb_policy, now_sec);
@@ -860,10 +894,11 @@ fn main() {
                         let _ = terminate_process_pid(pid);
                     }
                 }
+                let bridge_label = network.profile.supervisor_policy.resolved_bridge_label();
                 append_svc_log(
                     &svc_log,
                     "WARN",
-                    &format!("Terminated extra ProxyBridge_CLI instances; kept pid={keep_pid}"),
+                    &format!("Terminated extra {bridge_label} instances; kept pid={keep_pid}"),
                 );
             }
         } else {
@@ -873,20 +908,20 @@ fn main() {
                 || port_down_streak >= policy.daemon_schedule.resolved_port_down_grace_polls()
             {
                 if !bridge_pids.is_empty() {
-                    let now_sec = epoch_sec();
-                    let _ = bridge_cb.record_failure(
-                        &bridge_cb_policy,
-                        now_sec,
-                        now_sec ^ u64::from(bridge_port),
-                    );
-                    rapid_fails = bridge_cb.consecutive_failures;
+                    rapid_fails =
+                        record_sys_failure(&mut bridge_cb, &bridge_cb_policy, bridge_port);
                     stop_all_bridges(&mut child, &bridge_pids);
                     std::thread::sleep(Duration::from_millis(
                         maint_core::config::catalog::DEFAULT_SYS_CHILD_POLL_MS,
                     ));
                 }
                 let backoff_ready = bridge_retry_not_before.is_none_or(|t| Instant::now() >= t);
-                if backoff_ready && test_socks5_upstream("127.0.0.1", upstream_port, probe_timeout)
+                if backoff_ready
+                    && test_socks5_upstream(
+                        maint_core::config::catalog::LOOPBACK_IPV4,
+                        upstream_port,
+                        probe_timeout,
+                    )
                 {
                     if let (Some(exe), Some(prof)) = (
                         verify_bridge_integrity(
@@ -925,7 +960,13 @@ fn main() {
                             let bind_ms = policy.daemon_schedule.resolved_bridge_bind_probe_ms();
                             for _ in 0..bind_attempts {
                                 std::thread::sleep(Duration::from_millis(bind_ms));
-                                if tcp_connect_probe("127.0.0.1", bridge_port, 400).0 {
+                                if tcp_connect_probe(
+                                    maint_core::config::catalog::LOOPBACK_IPV4,
+                                    bridge_port,
+                                    400,
+                                )
+                                .0
+                                {
                                     bound = true;
                                     break;
                                 }
@@ -952,12 +993,8 @@ fn main() {
                             );
                         } else {
                             let now_sec = epoch_sec();
-                            let _ = bridge_cb.record_failure(
-                                &bridge_cb_policy,
-                                now_sec,
-                                now_sec ^ u64::from(bridge_port),
-                            );
-                            rapid_fails = bridge_cb.consecutive_failures;
+                            rapid_fails =
+                                record_sys_failure(&mut bridge_cb, &bridge_cb_policy, bridge_port);
                             let idx = (rapid_fails.saturating_sub(1) as usize)
                                 .min(backoff_sched.len() - 1);
                             let wait_sec = bridge_cb
@@ -990,10 +1027,14 @@ fn main() {
                                 Some(Instant::now() + Duration::from_secs(wait_sec));
                         }
                     } else {
+                        let bridge_label =
+                            network.profile.supervisor_policy.resolved_bridge_label();
                         append_svc_log(
                             &svc_log,
                             "ERROR",
-                            "Missing ProxyBridge_CLI.exe or antigravity.pbprofile",
+                            &format!(
+                                "Missing configured bridge executable ({bridge_label}) or profile"
+                            ),
                         );
                         let retry_sec = maint_core::config::catalog::DEFAULT_SYS_BRIDGE_RETRY_SEC;
                         next_wait_ms = (retry_sec * 1000) as u32;
@@ -1056,7 +1097,7 @@ fn main() {
         }
 
         let refs_handles = usn_tracker.refs_wait_handles();
-        let wait_out = wait_sys_events_with_watchers(
+        if wait_sys_cycle(
             SysEventHandles {
                 stop_ev: &stop_ev,
                 wake_ev: &wake_ev,
@@ -1067,15 +1108,15 @@ fn main() {
             &mut dir_watch,
             &refs_handles,
             next_wait_ms.min((USN_MICRO_POLL_SEC * 1000) as u32),
-        );
-        if wait_out.stop {
-            request_stop();
+            (
+                &mut reload_requested,
+                &mut mem_rescue_requested,
+                &mut tz_sync_requested,
+                &mut usn_wake_requested,
+            ),
+        ) {
             break;
         }
-        reload_requested = wait_out.reload;
-        mem_rescue_requested = wait_out.mem_rescue;
-        tz_sync_requested = wait_out.tz_sync;
-        usn_wake_requested = wait_out.usn_dirty;
     }
 
     let _ = doh_wake_ev.signal();

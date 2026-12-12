@@ -68,7 +68,7 @@ pub(crate) fn scan_dormant_tools(
     .into_iter()
     .map(str::to_owned)
     .collect();
-    let mut skip_r: FastHashSet<String> = [
+    let mut skip_dev_drive_dirs: FastHashSet<String> = [
         "cargo",
         "rustup",
         "nuget",
@@ -93,7 +93,7 @@ pub(crate) fn scan_dormant_tools(
         {
             let low = leaf.trim().to_ascii_lowercase();
             if !low.is_empty() {
-                skip_r.insert(low);
+                skip_dev_drive_dirs.insert(low);
             }
         }
     }
@@ -115,7 +115,7 @@ pub(crate) fn scan_dormant_tools(
                     skip_dot.insert(low.clone());
                 }
                 skip_appdata.insert(low.clone());
-                skip_r.insert(low);
+                skip_dev_drive_dirs.insert(low);
             }
         }
     }
@@ -134,17 +134,13 @@ pub(crate) fn scan_dormant_tools(
             skip_appdata.insert(low);
         }
     }
-    let home_dir = std::env::var("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_default();
-    let roam_app = std::env::var("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| home_dir.join("AppData").join("Roaming"));
+    let home_dir = home;
+    let roam_app = Path::new(appdata);
     let adapters = crate::discovery::resolve_effective_adapters_for_home(
         Some(policy),
-        &home_dir,
-        &roam_app,
-        None,
+        home_dir,
+        roam_app,
+        Some(main_dir),
     );
     for ad in &adapters {
         if !ad.enabled {
@@ -163,7 +159,7 @@ pub(crate) fn scan_dormant_tools(
                 }
                 if !low.is_empty() {
                     skip_appdata.insert(low.clone());
-                    skip_r.insert(low);
+                    skip_dev_drive_dirs.insert(low);
                 }
             }
         }
@@ -181,7 +177,7 @@ pub(crate) fn scan_dormant_tools(
             skip_dot.insert(low.clone());
         }
         skip_appdata.insert(low.clone());
-        skip_r.insert(low);
+        skip_dev_drive_dirs.insert(low);
     }
 
     let mut check_dirs: Vec<(String, PathBuf, &'static str)> = Vec::new();
@@ -225,7 +221,7 @@ pub(crate) fn scan_dormant_tools(
             if is_toolchain_store_root(&p, &toolchain_roots) {
                 continue;
             }
-            if (scope == "DevDrive" && skip_r.contains(low.as_str()))
+            if (scope == "DevDrive" && skip_dev_drive_dirs.contains(low.as_str()))
                 || (scope != "DevDrive" && skip_appdata.contains(low.as_str()))
             {
                 // Vendor/container wrappers may still house dormant tool/cache subdirectories at deeper levels.
@@ -236,10 +232,7 @@ pub(crate) fn scan_dormant_tools(
                     .any(|d| d.trim().eq_ignore_ascii_case(low.as_str()));
                 let is_container = (scope == "AppData"
                     && (extra_container
-                        || matches!(
-                            low.as_str(),
-                            "microsoft" | "google" | "adobe" | "jetbrains" | "tencent"
-                        )))
+                        || matches!(low.as_str(), "microsoft" | "google" | "adobe" | "jetbrains")))
                     || (scope == "DevDrive" && extra_container);
                 if is_container {
                     for sub in list_top_level_entries_win32(&p) {
@@ -248,7 +241,7 @@ pub(crate) fn scan_dormant_tools(
                         }
                         let sub_low = sub.name.to_ascii_lowercase();
                         if skip_appdata.contains(sub_low.as_str())
-                            || skip_r.contains(sub_low.as_str())
+                            || skip_dev_drive_dirs.contains(sub_low.as_str())
                         {
                             continue;
                         }

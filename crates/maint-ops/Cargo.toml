@@ -18,7 +18,7 @@ telemetry-digest = ["maint-analytics/telemetry-digest"]
 
 [dependencies]
 maint-core = { workspace = true, features = ["regex-rules"] }
-maint-win32.workspace = true
+maint-win32 = { workspace = true, features = ["win32-admin-com", "win32-tasks", "win32-firewall"] }
 maint-sessions = { workspace = true, features = ["sqlite-sessions"] }
 maint-analytics = { workspace = true, features = ["sqlite-sessions", "dedup", "full-scanners"] }
 anyhow.workspace = true
@@ -29,3 +29,8 @@ serde_json.workspace = true
 [dev-dependencies]
 maint-core = { workspace = true, features = ["testing"] }
 tempfile.workspace = true
+
+[[bench]]
+name = "ops_mcp_hotpaths"
+harness = false
+required-features = ["telemetry-digest"]

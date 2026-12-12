@@ -238,11 +238,17 @@ fn sample_full_or_quick_parallel(
     nvml_warn_temp_c: u32,
     nvml_warn_vram_pct: f64,
 ) -> RawProbeBundle {
-    let sample_ms = if is_full { 2000 } else { 500 };
+    let sample_ms = if is_full {
+        maint_core::config::catalog::DEFAULT_PDH_SAMPLE_WINDOW_MS
+    } else {
+        maint_core::config::catalog::DEFAULT_PDH_FAST_SAMPLE_WINDOW_MS
+    };
     let sys_dir = std::env::var_os("SystemRoot")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from(maint_win32::constants::DEFAULT_SYSTEM_ROOT));
-    let nvml_present = sys_dir.join(r"System32\nvml.dll").is_file();
+    let nvml_present = sys_dir
+        .join(maint_win32::constants::DLL_SYSTEM32_NVML)
+        .is_file();
     let sampler = PdhSampler::open_system_monitor_with_opts(true, is_full || !nvml_present).ok();
     let t0 = sampler.as_ref().and_then(|s| s.collect().ok());
     let window_start = Instant::now();

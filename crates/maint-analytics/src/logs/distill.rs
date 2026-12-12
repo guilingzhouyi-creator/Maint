@@ -1,6 +1,6 @@
 use super::helpers::{
     compile_opt_regex, load_spike_rows, noise_context_rx, read_first_lines, read_tail_lines,
-    resolve_log_dirs, sanitize_origin,
+    resolve_log_dirs,
 };
 use super::types::{
     DayOriginGroup, DistillFileCursor, DistillIndex, DistillStatsEntry, DistillSummary,
@@ -10,6 +10,7 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 use maint_core::config::expand_env_vars;
 use maint_core::error::Result;
 use maint_core::logging::get_line_utc;
+use maint_core::net_url::sanitize_path_component;
 use maint_core::redaction::{anomaly_domain, anomaly_signature, redact_text};
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_core::truncate_chars_ellipsis;
@@ -336,7 +337,7 @@ pub fn invoke_maint_log_distill(
 
         for (dk, grp) in &anoms_by_day {
             let dk_low = dk.to_ascii_lowercase();
-            let safe_origin = sanitize_origin(&grp.origin);
+            let safe_origin = sanitize_path_component(&grp.origin);
             let bundle_name = format!("incident-{}-{safe_origin}.md", grp.day_str);
             let bundle_path = inc_dir.join(&bundle_name);
 

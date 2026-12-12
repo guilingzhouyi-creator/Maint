@@ -90,7 +90,8 @@ pub fn query_nvidia_nvml_with_thresholds(
     static NVML_SESSION: OnceLock<Option<NvmlSession>> = OnceLock::new();
     let session = NVML_SESSION
         .get_or_init(|| {
-            let sys32_nvml = crate::os_env::cached_system_root().join(r"System32\nvml.dll");
+            let sys32_nvml =
+                crate::os_env::cached_system_root().join(crate::constants::DLL_SYSTEM32_NVML);
             // SAFETY: loads vendor NVML strictly from System32 to avoid CWD/PATH DLL hijacking inside elevated workers.
             unsafe {
                 let lib = Library::new(sys32_nvml).ok()?;
@@ -133,8 +134,9 @@ pub fn query_nvidia_nvml_with_thresholds(
                     let _ = shutdown();
                     return None;
                 }
-                let mut devices = Vec::with_capacity(count.min(16) as usize);
-                for idx in 0..count.min(16) {
+                let mut devices =
+                    Vec::with_capacity(count.min(crate::constants::NVML_MAX_GPUS) as usize);
+                for idx in 0..count.min(crate::constants::NVML_MAX_GPUS) {
                     let mut dev: *mut std::ffi::c_void = std::ptr::null_mut();
                     if get_handle(idx, &mut dev) != 0 || dev.is_null() {
                         continue;

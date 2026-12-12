@@ -1162,6 +1162,42 @@ pub fn redact_error_envelope(mut env: MaintErrorEnvelope) -> MaintErrorEnvelope 
     env
 }
 
+/// Build and redact a [`MaintErrorEnvelope`] from an optional downcast [`crate::error::MaintError`],
+/// falling back cleanly for untyped errors without duplicating boilerplate across frontends.
+#[must_use]
+pub fn build_redacted_error_envelope(
+    me_opt: Option<&crate::error::MaintError>,
+    fallback_msg: impl FnOnce() -> String,
+    fallback_hint: &str,
+) -> MaintErrorEnvelope {
+    let mut slot = Some(fallback_msg);
+    build_redacted_error_envelope_dyn(
+        me_opt,
+        &mut || slot.take().map_or_else(String::new, |f| f()),
+        fallback_hint,
+    )
+}
+
+#[inline(never)]
+fn build_redacted_error_envelope_dyn(
+    me_opt: Option<&crate::error::MaintError>,
+    fallback_msg: &mut dyn FnMut() -> String,
+    fallback_hint: &str,
+) -> MaintErrorEnvelope {
+    let raw = match me_opt {
+        Some(me) => me.to_envelope(),
+        None => MaintErrorEnvelope {
+            ok: false,
+            exit_code: 1,
+            error_code: "E_RUNTIME".to_owned(),
+            message: fallback_msg(),
+            retryable: false,
+            hint: fallback_hint.to_owned(),
+        },
+    };
+    redact_error_envelope(raw)
+}
+
 /// Construct the canonical `maint://protocol/catalog` payload describing the 6 MCP clusters & profile matrix.
 #[must_use]
 pub fn build_mcp_protocol_catalog_payload(exposure_profile: &str, expose_mutations: bool) -> Value {

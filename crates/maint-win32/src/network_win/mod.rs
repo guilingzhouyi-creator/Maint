@@ -1,6 +1,7 @@
 pub mod adapters_routes;
 pub mod cascade;
 pub mod dns_config;
+#[cfg(feature = "win32-firewall")]
 pub mod firewall;
 pub mod https_probe;
 pub mod probe_tables;
@@ -28,6 +29,7 @@ pub use dns_config::{
     adapter_dns_by_family, flush_dns_resolver_cache, parse_guid, set_interface_dns_servers,
     set_service_demand_start,
 };
+#[cfg(feature = "win32-firewall")]
 pub use firewall::{delete_firewall_rule, set_firewall_rule_remote_addresses};
 pub use https_probe::{HttpsProbeRuntime, HttpsProbeTargetState, HttpsProbeTransition};
 pub use probe_tables::{

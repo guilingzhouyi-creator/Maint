@@ -96,18 +96,12 @@ impl HttpsProbeCfg {
 // The host alphabet also rules out userinfo, bracketed IPs and ambiguous WinHTTP separators.
 #[must_use]
 pub fn parse_https_probe_target(url: &str) -> Option<(String, u16, &str)> {
-    let rest = url.strip_prefix("https://")?;
-    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    let (host, port) = match authority.split_once(':') {
-        Some((host, port)) => {
-            if !port.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            (host, port.parse::<u16>().ok().filter(|port| *port != 0)?)
-        }
-        None => (authority, 443),
-    };
-    let host = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    let parts = crate::net_url::parse_http_url(url.trim(), false, true).ok()?;
+    let host = parts
+        .host
+        .strip_suffix('.')
+        .unwrap_or(parts.host)
+        .to_ascii_lowercase();
     let (_, tld) = host.rsplit_once('.')?;
     if host.len() > 253
         || !tld.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
@@ -126,7 +120,7 @@ pub fn parse_https_probe_target(url: &str) -> Option<(String, u16, &str)> {
         return None;
     }
     // URI path characters, with complete percent escapes. Query, fragment, and backslash are excluded.
-    let mut bytes = path.bytes();
+    let mut bytes = parts.path.bytes();
     while let Some(b) = bytes.next() {
         if b == b'%' {
             if !bytes.next().is_some_and(|b| b.is_ascii_hexdigit())
@@ -138,7 +132,7 @@ pub fn parse_https_probe_target(url: &str) -> Option<(String, u16, &str)> {
             return None;
         }
     }
-    Some((host, port, if path.is_empty() { "/" } else { path }))
+    Some((host, parts.port, parts.path))
 }
 
 #[cfg(test)]

@@ -779,6 +779,36 @@ fn visit_dir_into_sink<S: DirVisitSink>(
     }
 }
 
+/// Non-generic dynamic dispatch wrapper around [`walk_kernel_tree_with`] for lightweight/cold walkers.
+pub fn walk_kernel_tree_dyn(
+    root: &Path,
+    opts: KernelDirScanOpts,
+    workers: usize,
+    bg_priority: bool,
+    should_enter_dir: &(dyn Fn(&KernelEntryRef<'_>) -> bool + Sync),
+    on_file: &(dyn Fn(&KernelEntryRef<'_>) + Sync),
+) {
+    struct ClosureWalkSink<'a> {
+        should_enter_dir: &'a (dyn Fn(&KernelEntryRef<'_>) -> bool + Sync),
+        on_file: &'a (dyn Fn(&KernelEntryRef<'_>) + Sync),
+    }
+    impl DirVisitSink for ClosureWalkSink<'_> {
+        type Local = ();
+        fn should_enter_dir(&self, _local: &mut Self::Local, entry: &KernelEntryRef<'_>) -> bool {
+            (self.should_enter_dir)(entry)
+        }
+        fn on_file(&self, _local: &mut Self::Local, entry: &KernelEntryRef<'_>) {
+            (self.on_file)(entry);
+        }
+        fn merge(&self, _locals: Vec<Self::Local>) {}
+    }
+    let sink = ClosureWalkSink {
+        should_enter_dir,
+        on_file,
+    };
+    walk_kernel_tree_with(root, opts, workers, bg_priority, &sink);
+}
+
 /// Parallel work-stealing kernel directory traversal backed by `NtQueryDirectoryFileEx`
 /// (`FileIdExtdDirectoryInformation` 128-bit IDs -> `FileIdFullDirectoryInformation` -> `FindFirstFileExW`)
 /// and monomorphized over a zero-allocation [`DirVisitSink`].
@@ -1792,21 +1822,23 @@ pub fn select_adaptive_hotspot_nodes(
             selected.push(node.clone());
             continue;
         }
-        let qual_children: Vec<usize> = children[idx]
-            .iter()
-            .copied()
-            .filter(|&c_idx| nodes[c_idx].physical_bytes >= min_bytes)
-            .collect();
+        let child_slice = &children[idx];
+        let qual_end =
+            child_slice.partition_point(|&c_idx| nodes[c_idx].physical_bytes >= min_bytes);
+        let qual_children = &child_slice[..qual_end];
         let child_sum: u64 = qual_children
             .iter()
             .map(|&c_idx| nodes[c_idx].physical_bytes)
             .fold(0u64, u64::saturating_add);
         let dominant_children = node.physical_bytes > 0
-            && child_sum.saturating_mul(100) >= node.physical_bytes.saturating_mul(55);
+            && child_sum.saturating_mul(100)
+                >= node
+                    .physical_bytes
+                    .saturating_mul(crate::constants::ADAPTIVE_HOTSPOT_DOMINANCE_PCT);
         let should_drill = !qual_children.is_empty()
             && (node.depth == 0 || is_drill_container(node) || dominant_children);
         if should_drill {
-            for c_idx in qual_children.into_iter().rev() {
+            for &c_idx in qual_children.iter().rev() {
                 queue.push(c_idx);
             }
         } else if node.depth > 0 {

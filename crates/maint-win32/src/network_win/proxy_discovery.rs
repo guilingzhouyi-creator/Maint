@@ -46,27 +46,29 @@ pub fn classify_tun_adapter_name_with(
     extra_tun_keywords: &[String],
     exclude_keywords: &[String],
 ) -> bool {
-    let low = name.trim().to_ascii_lowercase();
-    if low.is_empty() {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
         return false;
     }
-    let is_excluded = low.contains("vethernet")
-        || low.contains("bluetooth")
+    let is_excluded = maint_core::contains_ignore_ascii_case(trimmed, "vethernet")
+        || maint_core::contains_ignore_ascii_case(trimmed, "bluetooth")
         || exclude_keywords.iter().any(|kw| {
-            let k = kw.trim().to_ascii_lowercase();
-            !k.is_empty() && low.contains(&k)
+            let k = kw.trim();
+            !k.is_empty() && maint_core::contains_ignore_ascii_case(trimmed, k)
         });
     if is_excluded {
         return false;
     }
     // IF_TYPE_PROP_VIRTUAL = 53, IF_TYPE_TUNNEL = 131
     if if_type == 53 || if_type == 131 {
-        return !low.contains("hyper-v");
+        return !maint_core::contains_ignore_ascii_case(trimmed, "hyper-v");
     }
-    TUN_ADAPTER_KEYWORDS.iter().any(|kw| low.contains(kw))
+    TUN_ADAPTER_KEYWORDS
+        .iter()
+        .any(|kw| maint_core::contains_ignore_ascii_case(trimmed, kw))
         || extra_tun_keywords.iter().any(|kw| {
-            let k = kw.trim().to_ascii_lowercase();
-            !k.is_empty() && low.contains(&k)
+            let k = kw.trim();
+            !k.is_empty() && maint_core::contains_ignore_ascii_case(trimmed, k)
         })
 }
 

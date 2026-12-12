@@ -100,8 +100,10 @@ fn main() {
 
     maint_win32::init_win32_pal_ports();
     let mut st = DaemonRuntimeState::init(boot, &args, main_dir, exe_p);
-    let mut main_cfg_watch = DirChangeWatcher::start(&st.main_dir.join("config"));
-    let mut ext_cfg_watch = DirChangeWatcher::start(&st.out_dir.join("config"));
+    let mut main_cfg_watch =
+        DirChangeWatcher::start(&maint_core::HomePaths::new(&st.main_dir).config_dir());
+    let mut ext_cfg_watch =
+        DirChangeWatcher::start(&maint_core::OutPaths::new(&st.out_dir).config_dir());
     st.has_dir_watch = main_cfg_watch.is_some();
     maint_win32::os_env::enable_daemon_async_logging_with(&st.observability);
     while !stop_requested() {
@@ -159,15 +161,18 @@ fn main() {
             &mut state_changed,
         );
         let _keep_eco_qos = &st.eco_qos;
-        let mut extra_handles = Vec::with_capacity(2);
+        let mut extra_handles = [0isize; 2];
+        let mut extra_len = 0usize;
         let main_watch_idx = main_cfg_watch.as_ref().map(|w| {
-            let idx = 5 + extra_handles.len();
-            extra_handles.push(w.raw_handle());
+            let idx = 5 + extra_len;
+            extra_handles[extra_len] = w.raw_handle();
+            extra_len += 1;
             idx
         });
         let ext_watch_idx = ext_cfg_watch.as_ref().map(|w| {
-            let idx = 5 + extra_handles.len();
-            extra_handles.push(w.raw_handle());
+            let idx = 5 + extra_len;
+            extra_handles[extra_len] = w.raw_handle();
+            extra_len += 1;
             idx
         });
         match NamedEvent::wait_any_with_extra(
@@ -178,7 +183,7 @@ fn main() {
                 &power_resumed_wake,
                 &net_change_wake,
             ],
-            &extra_handles,
+            &extra_handles[..extra_len],
             wait_ms,
         ) {
             Some(0) => {
@@ -227,8 +232,8 @@ where
     FMutex: FnOnce() -> bool,
 {
     proxy_proc
-        && started_elapsed_sec >= 30
-        && last_poke_elapsed_sec >= 30
+        && started_elapsed_sec >= maint_core::config::catalog::DEFAULT_USER_DAEMON_BOOT_GRACE_SEC
+        && last_poke_elapsed_sec >= maint_core::config::catalog::DEFAULT_USER_DAEMON_BOOT_GRACE_SEC
         && !dry_run
         && !bridge_reachable()
         && !sup_mutex_alive()

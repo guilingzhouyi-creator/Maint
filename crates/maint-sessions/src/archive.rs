@@ -87,17 +87,7 @@ pub struct RestoredArchiveReceipt {
     pub restored_paths: Vec<String>,
 }
 
-fn sanitize_path_component(raw: &str) -> String {
-    raw.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
+use maint_core::net_url::sanitize_path_component;
 
 fn collect_source_files(sources: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
     let mut out = Vec::new();
@@ -160,10 +150,21 @@ fn decompress_pack_payload(
                     "legacy MAINTPK1 dictionary-trained zstd archive cannot be decoded without zstd-sys; re-seal archive with MAINTPK2".to_owned(),
                 ));
             }
-            let mut dec = ruzstd::decoding::StreamingDecoder::new(compressed).map_err(|e| {
-                MaintError::InvalidConfig(format!("failed to init ruzstd decoder: {e}"))
-            })?;
-            dec.read_to_end(&mut out).map_err(MaintError::Io)?;
+            #[cfg(feature = "legacy-v1-zstd")]
+            {
+                let mut dec = ruzstd::decoding::StreamingDecoder::new(compressed).map_err(|e| {
+                    MaintError::InvalidConfig(format!("failed to init ruzstd decoder: {e}"))
+                })?;
+                dec.read_to_end(&mut out).map_err(MaintError::Io)?;
+            }
+            #[cfg(not(feature = "legacy-v1-zstd"))]
+            {
+                let _ = compressed;
+                return Err(MaintError::InvalidConfig(
+                    "legacy MAINTPK1 zstd decode requires rebuilding with feature `maint-sessions/legacy-v1-zstd`"
+                        .to_owned(),
+                ));
+            }
         }
     }
     Ok(out)
@@ -270,7 +271,6 @@ where
     }
 
     let op = OutPaths::new(out_dir);
-    let _ = cfg.zstd_dict_kb;
     let dict_sha256_hex = String::new();
 
     let mut chunk_index_by_hash: FastHashMap<[u8; 32], usize> = FastHashMap::default();

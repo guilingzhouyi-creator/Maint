@@ -2,6 +2,7 @@ pub mod companion;
 pub mod constants;
 pub mod daemon_rt;
 pub mod doh;
+#[cfg(feature = "win32-admin-com")]
 pub mod dxgi_gpu;
 pub mod event_ring;
 pub mod filesystem_ntfs;
@@ -23,11 +24,13 @@ pub mod simd_utf16;
 pub mod sync;
 pub mod sys_info;
 pub mod sys_store_audit;
+#[cfg(feature = "win32-tasks")]
 pub mod tasks;
 pub mod tz_lookup;
 pub mod usn_journal;
 pub mod vhd_compact;
 pub mod win_event_log;
+#[cfg(feature = "win32-admin-com")]
 pub mod wmi_storage;
 pub mod wof;
 
@@ -50,6 +53,7 @@ pub use doh::{
     set_doh_resolver_with, verify_ports_contract_for_cfg_with_tcp, DohApplyOpts, DohGuardReport,
     DohPaths, DohRestoreOpts, PortsVerifyReport, RegPolicyVal,
 };
+#[cfg(feature = "win32-admin-com")]
 pub use dxgi_gpu::query_video_adapters_fast;
 pub use event_ring::{
     query_qpc_ticks, KernelEventKind, KernelEventSample, LockFreeRing, RingConsumer, RingProducer,
@@ -67,11 +71,11 @@ pub use filesystem_ntfs::{
     query_file_first_lcn, query_file_sparse_flag, query_fixed_volumes, query_recycle_bin_bytes,
     query_volume_cluster_bytes, query_volume_serial, remove_tree_safe, rename_posix_or_std,
     sample_dir_hardlink_sharing, schedule_delete_on_reboot, select_adaptive_hotspot_nodes,
-    stat_file_physical, trim_file_allocated_ranges, walk_files_worksteal, walk_kernel_tree_with,
-    CasLinkSample, DirFilterPredicate, DirHotspotNode, DirStats, DirVisitSink, FileExtentSlice,
-    HotspotScanOpts, KernelDirScanOpts, KernelEntryRef, PhysicalFileStat, QuarantineLockedItem,
-    QuarantineTransferReport, UnbufferedSequentialReader, VolumeSpaceInfo, WalkFileMeta,
-    Win32KernelFsPort,
+    stat_file_physical, trim_file_allocated_ranges, walk_files_worksteal, walk_kernel_tree_dyn,
+    walk_kernel_tree_with, CasLinkSample, DirFilterPredicate, DirHotspotNode, DirStats,
+    DirVisitSink, FileExtentSlice, HotspotScanOpts, KernelDirScanOpts, KernelEntryRef,
+    PhysicalFileStat, QuarantineLockedItem, QuarantineTransferReport, UnbufferedSequentialReader,
+    VolumeSpaceInfo, WalkFileMeta, Win32KernelFsPort,
 };
 pub use fs_watch::{NativeDirWatcher, NativeWatchPollResult};
 pub use hw_guard::{
@@ -143,9 +147,10 @@ pub use reg_helpers::{
     apply_memory_mgmt_and_hiberboot_tuning, enable_win32_long_paths, export_hklm_subkey_backup,
     list_installed_app_footprints, list_installed_display_names, prune_dead_hklm_uninstall_subkey,
     reg_del_if_present, reg_set_str_if_diff, reg_set_u32_if_diff, reg_set_u64_if_diff,
-    scan_orphan_registry_and_path, scan_orphan_registry_tasks_and_path, scan_task_script_orphans,
-    OrphanAuditSummary, OrphanSystemEntry,
+    scan_orphan_registry_and_path, OrphanAuditSummary, OrphanSystemEntry,
 };
+#[cfg(feature = "win32-tasks")]
+pub use reg_helpers::{scan_orphan_registry_tasks_and_path, scan_task_script_orphans};
 pub use simd_utf16::{
     active_simd_isa, current_simd_mode, set_global_simd_mode, utf16_ascii_lower_to_stack,
     utf16_decode_with_lower, utf16_ends_with_ascii_lower, utf16_eq_ignore_ascii_case,
@@ -171,6 +176,7 @@ pub use sys_store_audit::{
     query_driver_store_pkg_folder, scan_orphaned_msi_packages, scan_stale_driver_packages,
     DriverStoreAuditReport, MsiAuditReport, OrphanedMsiItem, StaleDriverPkg,
 };
+#[cfg(feature = "win32-tasks")]
 pub use tasks::{
     build_default_task_specs, build_task_specs_with_digest, build_task_xml, delete_scheduled_task,
     ole_date_to_rfc3339, query_all_tasks, query_task, query_tasks_batch,
@@ -195,6 +201,7 @@ pub use usn_journal::{
     UsnTelemetryBatch, VolumeScanBackend,
 };
 pub use vhd_compact::{compact_vhdx_native, VhdCompactResult};
+#[cfg(feature = "win32-admin-com")]
 pub use wmi_storage::{
     configure_defender_exclusions_and_cpu, query_mmagent_status, query_physical_disks_health,
     query_video_controllers, query_volumes_devdrive_info, MmAgentStatus, PhysicalDiskHealth,

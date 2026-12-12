@@ -197,5 +197,14 @@ pub const REG_WU_REBOOT_REQUIRED_SUBKEY: &str =
 pub const REG_SESSION_MANAGER_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager";
 pub const REG_POWER_SCHEMES_SUBKEY: &str =
     r"SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes";
+pub const REG_LXSS_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Lxss";
+pub const REG_DRIVER_PACKAGES_SUBKEY: &str = r"SYSTEM\DriverDatabase\DriverPackages";
+pub const FILE_WSL_EXT4_VHDX: &str = "ext4.vhdx";
+pub const DLL_SYSTEM32_ICU: &str = r"System32\icu.dll";
+pub const DLL_SYSTEM32_NVML: &str = r"System32\nvml.dll";
+pub const EXE_SYSTEM32_NOTEPAD: &str = r"System32\notepad.exe";
+pub const NVML_MAX_GPUS: u32 = 16;
+pub const ADAPTIVE_HOTSPOT_DOMINANCE_PCT: u64 = 55;
+pub const EVENTLOG_PER_CHANNEL_LIMIT: usize = 24;
 /// Neutral past calendar anchor date used in Task Scheduler `<StartBoundary>` triggers.
 pub const DEFAULT_TASK_START_DATE: &str = "2025-01-01";

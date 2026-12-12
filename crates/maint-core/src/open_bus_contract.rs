@@ -15,15 +15,23 @@ pub const OPEN_BUS_PROTOCOLS: [&str; 6] = [
     "mcp/2025-11-25",
 ];
 
+pub const CLOUD_EVENT_CONNECTED: &str = "dev.maint.telemetry.connected.v1";
+pub const CLOUD_EVENT_DIGEST_READY: &str = "dev.maint.telemetry.digest.ready.v1";
+pub const CLOUD_EVENT_AUDIT_COMPLETED: &str = "dev.maint.telemetry.audit.completed.v1";
+pub const CLOUD_EVENT_GC_COMPLETED: &str = "dev.maint.telemetry.gc.completed.v1";
+pub const CLOUD_EVENT_CONFIG_RELOADED: &str = "dev.maint.telemetry.config.reloaded.v1";
+pub const CLOUD_EVENT_LOG_ALERT: &str = "dev.maint.telemetry.log.alert.v1";
+pub const CLOUD_EVENT_OVERRUN: &str = "dev.maint.telemetry.overrun.v1";
+
 /// Canonical CloudEvents v1.0 type identifiers emitted on SSE (`sse.rs`) and Named Pipe (`maint.pipe.ctrl.v1`).
 pub const OPEN_BUS_CLOUD_EVENT_TYPES: [&str; 7] = [
-    "dev.maint.telemetry.connected.v1",
-    "dev.maint.telemetry.digest.ready.v1",
-    "dev.maint.telemetry.audit.completed.v1",
-    "dev.maint.telemetry.gc.completed.v1",
-    "dev.maint.telemetry.config.reloaded.v1",
-    "dev.maint.telemetry.log.alert.v1",
-    "dev.maint.telemetry.overrun.v1",
+    CLOUD_EVENT_CONNECTED,
+    CLOUD_EVENT_DIGEST_READY,
+    CLOUD_EVENT_AUDIT_COMPLETED,
+    CLOUD_EVENT_GC_COMPLETED,
+    CLOUD_EVENT_CONFIG_RELOADED,
+    CLOUD_EVENT_LOG_ALERT,
+    CLOUD_EVENT_OVERRUN,
 ];
 
 /// Alias for consumers expecting `CLOUD_EVENT_TYPES`.

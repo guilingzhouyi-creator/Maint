@@ -209,8 +209,8 @@ impl HttpsProbeRuntime {
             cfg,
             generation,
             resumed,
-            8_000,
-            "Maint/https-probe",
+            maint_core::config::catalog::DEFAULT_HTTPS_PROBE_TIMEOUT_MS,
+            maint_core::config::catalog::DEFAULT_HTTPS_PROBE_UA,
             on_sample,
         )
     }
@@ -268,7 +268,7 @@ impl HttpsProbeRuntime {
             let worker_cfg = cfg.clone();
             let timeout_ms = probe_timeout_ms.max(500);
             let ua = if user_agent.trim().is_empty() {
-                "Maint/https-probe".to_owned()
+                maint_core::config::catalog::DEFAULT_HTTPS_PROBE_UA.to_owned()
             } else {
                 user_agent.trim().to_owned()
             };

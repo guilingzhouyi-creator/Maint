@@ -297,7 +297,8 @@ fn icu_procs() -> Option<&'static IcuTzProcs> {
     static ICU_PROCS: std::sync::OnceLock<Option<IcuTzProcs>> = std::sync::OnceLock::new();
     ICU_PROCS
         .get_or_init(|| {
-            let icu_path = crate::os_env::cached_system_root().join(r"System32\icu.dll");
+            let icu_path =
+                crate::os_env::cached_system_root().join(crate::constants::DLL_SYSTEM32_ICU);
             // SAFETY: loads Windows built-in System32 ICU DLL read-only and resolves timezone conversion symbols once.
             unsafe {
                 let lib = libloading::Library::new(icu_path).ok()?;
@@ -1207,25 +1208,27 @@ pub fn probe_toolchain_timezone_with_specs(
     }
     let env_tz = rep.hkcu_env_tz.clone();
     let run_probe = |prog: &str, args: &[&str]| -> Option<String> {
-        let mut cmd = crate::os_env::hidden_command(prog);
-        cmd.args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
-        if let Some(ref tz) = env_tz {
-            cmd.env("TZ", tz);
-        }
-        let out = cmd.output().ok()?;
-        if !out.status.success() {
+        let env_pair = env_tz.as_deref().map(|tz| [("TZ", tz)]);
+        let (ok, stdout) = crate::os_env::run_command_capture_with_env_bounded(
+            prog,
+            args,
+            env_pair.as_ref().map(|a| &a[..]),
+            None,
+            None,
+            std::time::Duration::from_secs(
+                maint_core::config::catalog::DEFAULT_SUBPROCESS_TIMEOUT_SEC,
+            ),
+        )?;
+        if !ok {
             return None;
         }
-        let s = crate::os_env::decode_win_cli_bytes(&out.stdout)
+        let s = crate::os_env::decode_win_cli_bytes(&stdout)
             .trim()
             .to_owned();
         (!s.is_empty()).then_some(s)
     };
     if let Some(node_tz) = run_probe(
-        "node.exe",
+        maint_core::config::catalog::EXE_NODE,
         &[
             "-e",
             "console.log(Intl.DateTimeFormat().resolvedOptions().timeZone)",
@@ -1249,7 +1252,7 @@ pub fn probe_toolchain_timezone_with_specs(
         });
     }
     if let Some(py_tz) = run_probe(
-        "python.exe",
+        maint_core::config::catalog::EXE_PYTHON,
         &[
             "-c",
             "import datetime; dt=datetime.datetime.now().astimezone(); print(f'{dt.tzname()}|{int(dt.utcoffset().total_seconds()//60)}')",

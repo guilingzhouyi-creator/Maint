@@ -98,8 +98,18 @@ impl Drop for ScHandleGuard {
 }
 
 /// Multithreaded COM apartment RAII guard calling `CoUninitialize` only when initialized by this guard.
+#[cfg(any(
+    feature = "win32-admin-com",
+    feature = "win32-tasks",
+    feature = "win32-firewall"
+))]
 pub(crate) struct ComGuard(pub(crate) bool);
 
+#[cfg(any(
+    feature = "win32-admin-com",
+    feature = "win32-tasks",
+    feature = "win32-firewall"
+))]
 impl ComGuard {
     pub(crate) fn init_multithreaded() -> windows::core::Result<Self> {
         use windows::core::HRESULT;
@@ -114,6 +124,11 @@ impl ComGuard {
     }
 }
 
+#[cfg(any(
+    feature = "win32-admin-com",
+    feature = "win32-tasks",
+    feature = "win32-firewall"
+))]
 impl Drop for ComGuard {
     fn drop(&mut self) {
         if self.0 {
@@ -137,6 +152,7 @@ pub(crate) fn cached_system_root() -> &'static Path {
 
 /// Decode a NUL-terminated UTF-16 slice (trimmed) into an owned `String`.
 #[inline]
+#[cfg(feature = "win32-admin-com")]
 pub(crate) fn wide_slice_to_string(slice: &[u16]) -> String {
     let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
     String::from_utf16_lossy(&slice[..end]).trim().to_owned()
@@ -164,9 +180,15 @@ pub(crate) unsafe fn wide_ptr_to_string(ptr: *const u16, max_wchars: usize) -> S
 }
 
 /// Encode any OS string as NUL-terminated UTF-16LE for Win32 `*W` APIs.
+#[inline]
 #[must_use]
 pub fn to_wide_nul(s: impl AsRef<OsStr>) -> Vec<u16> {
-    s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
+    to_wide_nul_os(s.as_ref())
+}
+
+#[inline(never)]
+fn to_wide_nul_os(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// Zero-allocation stack-first UTF-16LE encoder (`[u16; 260]` inline, falling back to `global_u16_scratch_pool()`).
@@ -175,9 +197,7 @@ pub fn with_wide_nul<R>(s: &str, f: impl FnOnce(*const u16) -> R) -> R {
     let mut n = 0usize;
     for unit in s.encode_utf16() {
         if n + 1 >= stack.len() {
-            let mut pooled = maint_core::global_u16_scratch_pool().acquire();
-            pooled.extend(s.encode_utf16());
-            pooled.push(0);
+            let pooled = encode_wide_nul_pooled(s);
             return f(pooled.as_ptr());
         }
         stack[n] = unit;
@@ -187,9 +207,23 @@ pub fn with_wide_nul<R>(s: &str, f: impl FnOnce(*const u16) -> R) -> R {
     f(stack.as_ptr())
 }
 
+#[inline(never)]
+fn encode_wide_nul_pooled(s: &str) -> maint_core::PooledGuard<'static, Vec<u16>, fn() -> Vec<u16>> {
+    let mut pooled = maint_core::global_u16_scratch_pool().acquire();
+    pooled.extend(s.encode_utf16());
+    pooled.push(0);
+    pooled
+}
+
 /// Construct a `std::process::Command` pre-configured with `CREATE_NO_WINDOW` (`0x0800_0000`) and causal trace propagation.
+#[inline]
 #[must_use]
 pub fn hidden_command(program: impl AsRef<OsStr>) -> Command {
+    hidden_command_os(program.as_ref())
+}
+
+#[inline(never)]
+fn hidden_command_os(program: &OsStr) -> Command {
     let mut cmd = Command::new(program);
     cmd.creation_flags(CREATE_NO_WINDOW_FLAG);
     let trace_ctx = current_trace_context();
@@ -203,12 +237,22 @@ pub fn hidden_command(program: impl AsRef<OsStr>) -> Command {
 }
 
 /// Run a non-windowed command and capture its decoded output with bounded waiting.
+#[inline]
 pub fn run_hidden_capture(
     program: impl AsRef<OsStr>,
     args: &[&str],
     cwd: Option<&Path>,
 ) -> std::io::Result<Output> {
-    let mut cmd = hidden_command(program);
+    run_hidden_capture_os(program.as_ref(), args, cwd)
+}
+
+#[inline(never)]
+fn run_hidden_capture_os(
+    program: &OsStr,
+    args: &[&str],
+    cwd: Option<&Path>,
+) -> std::io::Result<Output> {
+    let mut cmd = hidden_command_os(program);
     cmd.args(args).stdin(Stdio::null());
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -251,18 +295,17 @@ fn wait_child_bounded(child: &mut Child, timeout: Duration) -> bool {
     false
 }
 
-/// Run a non-windowed external command with optional `cwd`, stdin bytes, and bounded wall-clock timeout,
-/// capturing stdout cleanly without deadlocks or orphaned child processes.
-#[must_use]
-pub fn run_command_capture_in_cwd_bounded(
-    program: impl AsRef<OsStr>,
+#[inline(never)]
+fn run_command_capture_inner(
+    program: &OsStr,
     args: &[&str],
+    extra_env: Option<&[(&str, &str)]>,
     cwd: Option<&Path>,
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
 ) -> Option<(bool, Vec<u8>)> {
     use std::io::{Read, Write};
-    let mut cmd = hidden_command(program);
+    let mut cmd = hidden_command_os(program);
     cmd.args(args)
         .stdin(if stdin_bytes.is_some() {
             Stdio::piped()
@@ -271,6 +314,11 @@ pub fn run_command_capture_in_cwd_bounded(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if let Some(envs) = extra_env {
+        for &(k, v) in envs {
+            cmd.env(k, v);
+        }
+    }
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -293,8 +341,37 @@ pub fn run_command_capture_in_cwd_bounded(
     Some((ok, buf))
 }
 
+/// Run a non-windowed external command with optional `extra_env`, `cwd`, stdin bytes, and bounded wall-clock timeout.
+#[inline]
+#[must_use]
+pub fn run_command_capture_with_env_bounded(
+    program: impl AsRef<OsStr>,
+    args: &[&str],
+    extra_env: Option<&[(&str, &str)]>,
+    cwd: Option<&Path>,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Option<(bool, Vec<u8>)> {
+    run_command_capture_inner(program.as_ref(), args, extra_env, cwd, stdin_bytes, timeout)
+}
+
+/// Run a non-windowed external command with optional `cwd`, stdin bytes, and bounded wall-clock timeout,
+/// capturing stdout cleanly without deadlocks or orphaned child processes.
+#[inline]
+#[must_use]
+pub fn run_command_capture_in_cwd_bounded(
+    program: impl AsRef<OsStr>,
+    args: &[&str],
+    cwd: Option<&Path>,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> Option<(bool, Vec<u8>)> {
+    run_command_capture_inner(program.as_ref(), args, None, cwd, stdin_bytes, timeout)
+}
+
 /// Run a non-windowed external command with optional stdin bytes and bounded wall-clock timeout,
 /// capturing stdout cleanly without deadlocks or orphaned child processes.
+#[inline]
 #[must_use]
 pub fn run_command_capture_bounded(
     program: impl AsRef<OsStr>,
@@ -302,7 +379,7 @@ pub fn run_command_capture_bounded(
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
 ) -> Option<(bool, Vec<u8>)> {
-    run_command_capture_in_cwd_bounded(program, args, None, stdin_bytes, timeout)
+    run_command_capture_inner(program.as_ref(), args, None, None, stdin_bytes, timeout)
 }
 
 /// Spawn a non-windowed external command with bounded wall-clock timeout (kills runaway/stalled child processes).

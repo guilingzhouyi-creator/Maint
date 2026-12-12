@@ -1,5 +1,5 @@
 use super::codex::CodexCollectCtx;
-use super::helpers::{for_each_session_line, safe_session_filename, sql_val_to_f64, ExtractedText};
+use super::helpers::{for_each_session_line, sql_val_to_f64, ExtractedText};
 use crate::antigravity::{
     cached_dir_stats, dir_stats_full, magpie_gob_matches_any, mb_f, stat_file_ntfs,
     AgentCandidates, AgentStats, SessionIndexRow, STATIC_ASSET_DIRS,
@@ -14,6 +14,7 @@ use crate::core::{
 use crate::usage_ledger::now_unix_secs;
 use chrono::{DateTime, Utc};
 use maint_core::math::round_n;
+use maint_core::net_url::sanitize_path_component;
 use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -305,7 +306,7 @@ pub fn collect_workbuddy_or_dsh(
             .distilled_root
             .join(ctx.agent_name)
             .join(&month_tag)
-            .join(format!("{}.json.gz", safe_session_filename(&sid)));
+            .join(format!("{}.json.gz", sanitize_path_component(&sid)));
         let ck = format!("dist2:{}:{sid}", ctx.agent_name);
         let cd = ctx
             .db_cache

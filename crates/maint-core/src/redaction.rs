@@ -35,11 +35,9 @@ fn scan_digits_end(bs: &[u8], mut i: usize) -> usize {
     i
 }
 
+#[inline]
 fn find_bytes_from(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    hay.get(from..)?
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|p| from + p)
+    memchr::memmem::find(hay.get(from..)?, needle).map(|p| from + p)
 }
 
 fn replace_with<'a>(
@@ -803,18 +801,25 @@ pub fn anomaly_domain_with_rules(
     message: &str,
     overrides: &[crate::config::DomainClassifierRuleSpec],
 ) -> String {
+    if overrides.is_empty() {
+        return anomaly_domain(component, message).to_owned();
+    }
     let comp_low = component.to_ascii_lowercase();
     let msg_low = message.to_ascii_lowercase();
     for rule in overrides {
-        let pat = rule.pattern.trim().to_ascii_lowercase();
+        let pat_raw = rule.pattern.trim();
         let dom = rule.domain.trim();
-        if pat.is_empty() || dom.is_empty() {
+        if pat_raw.is_empty() || dom.is_empty() {
             continue;
         }
-        let matched = match rule.scope.trim().to_ascii_lowercase().as_str() {
-            "component" => comp_low.contains(&pat),
-            "message" => msg_low.contains(&pat),
-            _ => comp_low.contains(&pat) || msg_low.contains(&pat),
+        let pat = pat_raw.to_ascii_lowercase();
+        let scope = rule.scope.trim();
+        let matched = if scope.eq_ignore_ascii_case("component") {
+            comp_low.contains(&pat)
+        } else if scope.eq_ignore_ascii_case("message") {
+            msg_low.contains(&pat)
+        } else {
+            comp_low.contains(&pat) || msg_low.contains(&pat)
         };
         if matched {
             return dom.to_ascii_uppercase();

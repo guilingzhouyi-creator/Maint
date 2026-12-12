@@ -520,6 +520,18 @@ pub fn merge_user_extensions_into_policy(
     warnings
 }
 
+/// Load `third-party-extensions.json` from `out_dir` and clone/merge them into a fresh effective [`Policy`].
+#[must_use]
+pub fn effective_policy_with_user_extensions(
+    out_dir: &Path,
+    policy: &Policy,
+) -> (Policy, ThirdPartyExtensionsDoc) {
+    let doc = load_third_party_extensions(out_dir);
+    let mut eff = policy.clone();
+    let _ = merge_user_extensions_into_policy(&mut eff, &doc);
+    (eff, doc)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

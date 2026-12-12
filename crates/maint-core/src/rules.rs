@@ -685,6 +685,12 @@ pub fn builtin_recognition_zones_with_catalog(
 ) -> Vec<RecognitionZoneSpec> {
     let ttl_or = |v: f64, def: f64| if v > 0.0 { v } else { def };
     let mut ai_skip_names: Vec<String> = Vec::new();
+    for dot_dir in crate::config::catalog::collect_agent_dot_dirs(catalog) {
+        let clean = dot_dir.trim_matches('\\').to_owned();
+        if !clean.is_empty() && !ai_skip_names.contains(&clean) {
+            ai_skip_names.push(clean);
+        }
+    }
     for ad in &catalog.adapters {
         if !ad.enabled {
             continue;
@@ -693,17 +699,6 @@ pub fn builtin_recognition_zones_with_catalog(
             let clean = name.trim().to_ascii_lowercase();
             if !clean.is_empty() && !ai_skip_names.contains(&clean) {
                 ai_skip_names.push(clean);
-            }
-        }
-        for raw in &ad.store_paths {
-            let trimmed = raw.trim().replace('/', "\\");
-            if let Some(rest) = trimmed.strip_prefix("~\\") {
-                if let Some(seg) = rest.split('\\').next() {
-                    let seg_low = seg.to_ascii_lowercase();
-                    if !seg_low.is_empty() && !ai_skip_names.contains(&seg_low) {
-                        ai_skip_names.push(seg_low);
-                    }
-                }
             }
         }
     }
