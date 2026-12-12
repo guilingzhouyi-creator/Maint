@@ -214,7 +214,7 @@ dependencies = [
 
 [[package]]
 name = "maint-core"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "aho-corasick",
  "flate2",
@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "maint-sessions"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "fastcdc",
  "flate2",

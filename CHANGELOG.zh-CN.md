@@ -6,12 +6,16 @@
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-12
+
 ### 新增能力（Added）
 - **零依赖纯 Rust 时间引擎与 Fuzz 目标（`maint-core`、`fuzz/`）**：
   - 新增零外部依赖的 UTC 与公历时间模块 `maint_core::utc_time`（`UtcTimestamp`、`TimeDelta`、`CivilDate`、`CivilDateTime`、`OffsetDateTime`、`Weekday`、`parse_rfc3339`、`format_local_rfc3339_from_civil`），并在 `fuzz/Cargo.toml` 注册 `fuzz_utc_time` 目标。
 - **静态 PE 测试残留扫描与 SSOT/AST 门禁（`maint-win32`、`maint-ops`、`maint-dev`、`.ast-grep/rules/`）**：
   - 在 `pe_audit.rs` 新增静态 PE 拆分字节扫描 `inspect_prod_pe_markers` / `verify_prod_pe_hygiene` 并接入 `maint deploy` 与 `maint verify-prod`，阻断测试/沙盒/Mock 符号渗入生产制品。
   - 新增 5 条 `.ast-grep/rules/*.yml` 架构规则与 `compat` `T13`（`SSOT_CONSTANT_BYPASS`）门禁，禁止绕过 `maint_core::config::catalog` 与 `maint_win32::constants`。
+
+- **workspace,mcp,security**: separate prod/test boundaries, replace chrono with utc_time, and align Open Bus SSE (`7c3fbfd`)
 
 ### 安全与协议加固（Security）
 - **全工作区清零 `chrono` / `parking_lot` 并清除 `RUSTSEC-2026-0543` 忽略（`Cargo.toml`、`Cargo.lock`、`deny.toml`、`.cargo/audit.toml`、`osv-scanner.toml`、`.github/workflows/ci.yml`、`justfile`）**：
@@ -22,6 +26,9 @@
   - 将 Open Bus `POST /mcp`（`Accept: text/event-stream`）升级为真正的 `Transfer-Encoding: chunked` SSE 流式响应（`event: progress` + `event: message`）。
   - 修复 `maint_extensions("companion_logs")` 只读白名单缺失，对齐 Stdio 与 Open Bus 的 `maint_observe(action="audit")` `cachedOnly` 语义，补齐 `McpStdioProgressSink` 的 `total` 进度字段与 `ExecutionContext` 取消检测，并新增 `maint://telemetry/otlp-logs` 处理。
 
+- **win32**: XOR-encode PE test markers to prevent LTO string-fusion self-match (`ac8d55b`)
+- **ci**: pass --edges normal to cargo tree isolation checks (`03dc863`)
+
 ### 架构与变更（Changed）
 - **生产域与测试/沙盒边界彻底解耦及遥测查询去重（`maint-core`、`maint-analytics`、`maint-ops`、`maint-cli`、`maint-dev`、`maintd-user`）**：
   - 将发布暂存重命名为 `TempStageDir`，12 处单测迁移至 `tempfile::tempdir()`，将源码内巨石单测拆离至 `crates/maint-cli/tests/mcp_server_tests.rs` 与 `maint-analytics/src/{audit,autogc,governor}/tests.rs`，清理死 PAL/流包装并收口 `VecStreamSink` 至 `testing` 特性。
@@ -30,6 +37,10 @@
   - 将 `ConfigDomainSpec`、`HomePaths::catalog_overrides` 与 `config_doctor` 中的残留配置路径/文件名字符串统一收敛至 `maint_core::config::catalog` 常量（`FILE_CATALOG_OVERRIDES_JSON`、`REL_*`、`FILE_THIRD_PARTY_EXTENSIONS_JSON`）。
   - 将 `maint-dev git preflight` 与 `justfile` / `.github/workflows/ci.yml` 彻底对齐：升级至 `8` 矩阵 Clippy 与 `8` 条 `cargo tree --locked --edges normal` 依赖隔离校验，抽出共享 `should_skip_repo_scan_dir` 目录过滤表，并新增三端安全公告忽略一致性检查（`advisory-ignore-parity`）与原生 `lf-line-endings` 校验。
   - 在 `maintd-user`（`cli`、`state`、`governor_tick`、`tz_proxy_tick`）、`maintd-sys`（`cli`、`state`、`rescue`）、`maint-win32`（`pal_ports`、`services`）、`maint-core`（`config_plane`）与 `maint-dev`（`git`）补充纯沙箱单元测试。
+- **workspace,dev**: unify config SSOT, align preflight gates, and boost unit coverage (`ec628ba`)
+
+### 工程与流水线（CI & Build）
+- **daemons**: expand deterministic sandbox tests for maintd-user and maintd-sys (`89c9348`)
 
 ## [2.5.0] - 2026-12-12
 
