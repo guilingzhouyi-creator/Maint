@@ -241,3 +241,72 @@ pub(crate) fn generic_upstream_fallbacks_cached() -> &'static [&'static str] {
         })
         .as_slice()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sys_state_snapshot_event_wait_and_upstream_fallbacks_work() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            return;
+        };
+        let p = tmp.path().join("daemon-sys-state.json");
+        let telem = UsnTelemetryBatch::default();
+        let snap = SysStateSnap {
+            uptime_sec: 42,
+            status: "online",
+            bridge_enabled: false,
+            bridge_port: 0,
+            upstream_port: 7890,
+            port_ready: Some(false),
+            rapid_fails: 0,
+            fault_notified: false,
+            boot_time_utc: "2026-12-12T00:00:00Z",
+            clean_shutdown: false,
+            last_clean_shutdown_utc: None,
+            last_wake_utc: None,
+            last_mem_rescue_utc: None,
+            mem_rescue_count: 1,
+            config_generation: 2,
+            ports_generation: 3,
+            aux_generation: 4,
+            hot_reload_lkg: true,
+            last_reload_error: None,
+            circuit_state: maint_core::CircuitStateKind::Closed,
+            observed_profile_sha256: Some("abc"),
+            telemetry: &telem,
+        };
+        write_sys_state_snapshot(&p, &snap);
+        let raw = std::fs::read_to_string(&p).unwrap_or_default();
+        assert!(raw.contains("\"daemon\": \"maintd-sys\""));
+        assert!(raw.contains("\"memRescueCount\": 1"));
+
+        let base = format!("Local\\MaintSysTest_{}", std::process::id());
+        if let (Ok(stop_ev), Ok(wake_ev), Ok(reload_ev), Ok(mem_ev), Ok(tz_ev)) = (
+            NamedEvent::create_auto_reset(&format!("{base}_stop")),
+            NamedEvent::create_auto_reset(&format!("{base}_wake")),
+            NamedEvent::create_auto_reset(&format!("{base}_reload")),
+            NamedEvent::create_auto_reset(&format!("{base}_mem")),
+            NamedEvent::create_auto_reset(&format!("{base}_tz")),
+        ) {
+            assert_eq!(
+                wait_sys_events(&stop_ev, &wake_ev, &reload_ev, &mem_ev, &tz_ev, 5),
+                SysWaitOutcome::default()
+            );
+            let _ = reload_ev.signal();
+            assert!(wait_sys_events(&stop_ev, &wake_ev, &reload_ev, &mem_ev, &tz_ev, 50).reload);
+            let _ = mem_ev.signal();
+            assert!(
+                wait_sys_events(&stop_ev, &wake_ev, &reload_ev, &mem_ev, &tz_ev, 50).mem_rescue
+            );
+            let _ = tz_ev.signal();
+            assert!(wait_sys_events(&stop_ev, &wake_ev, &reload_ev, &mem_ev, &tz_ev, 50).tz_sync);
+            let _ = stop_ev.signal();
+            assert!(wait_sys_events(&stop_ev, &wake_ev, &reload_ev, &mem_ev, &tz_ev, 50).stop);
+        }
+
+        let fallbacks = generic_upstream_fallbacks_cached();
+        assert!(!fallbacks.is_empty());
+    }
+}

@@ -1082,6 +1082,43 @@ impl DaemonRuntimeState {
 }
 
 #[cfg(test)]
+pub(crate) fn init_sandbox_state_for_test(root: &Path) -> DaemonRuntimeState {
+    let cfg_dir = root.join("config");
+    let out_dir = root.join("out");
+    let _ = std::fs::create_dir_all(&cfg_dir);
+    let _ = std::fs::create_dir_all(&out_dir);
+    let pol = Policy {
+        output_dir: out_dir.display().to_string(),
+        ..Default::default()
+    };
+    let _ = std::fs::write(
+        cfg_dir.join(maint_core::config::catalog::FILE_POLICY_JSON),
+        serde_json::to_string(&pol).unwrap_or_default(),
+    );
+    let mut net = NetworkConfig::default();
+    net.profile.enabled = false;
+    let _ = std::fs::write(
+        cfg_dir.join(maint_core::config::catalog::FILE_NETWORK_JSON),
+        serde_json::to_string(&net).unwrap_or_default(),
+    );
+    let mut lp = LoggingPolicy::default();
+    lp.telemetry_digest.enabled = false;
+    let _ = std::fs::write(
+        cfg_dir.join(maint_core::config::catalog::FILE_LOGGING_POLICY_JSON),
+        serde_json::to_string(&lp).unwrap_or_default(),
+    );
+    let args = Args {
+        once: true,
+        dry_run: true,
+        skip_governor: true,
+        main_dir: Some(root.to_path_buf()),
+        ..Default::default()
+    };
+    let boot = DaemonBootstrapConfig::load(&args, root);
+    DaemonRuntimeState::init(boot, &args, root.to_path_buf(), None)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use maint_core::TempSandboxDir;
@@ -1127,5 +1164,10 @@ mod tests {
         assert!(!boot.sup_mutex_name.is_empty());
         assert!(!boot.user_mutex_name.is_empty());
         assert!(!boot.wake_ev_name.is_empty());
+
+        let mut rt = init_sandbox_state_for_test(sb.path());
+        rt.emit_snapshot("online", Some(false), false, None);
+        assert!(rt.state_path.is_file());
+        rt.shutdown();
     }
 }

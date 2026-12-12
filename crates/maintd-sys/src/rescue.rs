@@ -159,3 +159,38 @@ pub(crate) fn cleanup_wsl_portproxy_for_setup(
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sys_tz_sync_and_portproxy_cleanup_skip_when_absent_or_already_applied() {
+        let Ok(tmp) = tempfile::tempdir() else {
+            return;
+        };
+        let svc_log = tmp.path().join("service.log");
+        assert!(!maybe_handle_sys_tz_sync(tmp.path(), tmp.path(), &svc_log));
+
+        let req_p = tmp
+            .path()
+            .join(maint_core::config::catalog::REL_TZ_SYNC_REQUEST);
+        if let Some(parent) = req_p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(
+            &req_p,
+            r#"{"targetWinTz":"Tokyo Standard Time","targetIana":"Asia/Tokyo","reason":"test","appliedUtc":"2026-12-12T00:00:00Z"}"#,
+        );
+        assert!(!maybe_handle_sys_tz_sync(tmp.path(), tmp.path(), &svc_log));
+
+        let mut net = maint_core::config::NetworkConfig::default();
+        net.ports.bridges.wsl_port_proxy = None;
+        cleanup_wsl_portproxy_for_setup(
+            &net,
+            &maint_core::config::SupervisorPolicyCfg::default(),
+            &svc_log,
+        );
+        assert!(!svc_log.exists());
+    }
+}

@@ -440,3 +440,35 @@ fn handle_exit_geoip_observation(st: &mut DaemonRuntimeState, exit_info: maint_c
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maint_core::TempSandboxDir;
+
+    #[test]
+    fn tick_proxy_and_tz_returns_early_when_inactive_and_handles_dry_transition() {
+        let Ok(sb) = TempSandboxDir::create("maintd_user_tz_tick") else {
+            return;
+        };
+        let mut st = crate::state::init_sandbox_state_for_test(sb.path());
+        let mut changed = false;
+        st.proxy_active = false;
+        assert!(!tick_proxy_and_tz(
+            &mut st,
+            Utc::now(),
+            false,
+            false,
+            &mut changed
+        ));
+        assert!(!changed);
+
+        st.env_cascade_enabled = false;
+        let rt = ActiveProxyRuntime::default();
+        handle_proxy_up_down_transition(&mut st, Utc::now(), true, &rt, &mut changed);
+        assert!(changed);
+        assert_eq!(st.last_proxy_state, Some(true));
+        handle_proxy_up_down_transition(&mut st, Utc::now(), false, &rt, &mut changed);
+        assert_eq!(st.last_proxy_state, Some(false));
+    }
+}

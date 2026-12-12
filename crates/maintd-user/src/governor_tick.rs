@@ -311,3 +311,37 @@ pub(crate) fn tick_probes_and_telemetry(
         wait_ms
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maint_core::TempSandboxDir;
+
+    #[test]
+    fn governor_tick_and_probe_wait_clamping_respect_dry_run_and_idle_floor() {
+        let Ok(sb) = TempSandboxDir::create("maintd_user_gov_tick") else {
+            return;
+        };
+        let mut st = crate::state::init_sandbox_state_for_test(sb.path());
+        let mut changed = false;
+        st.next_task_watch_at = Instant::now() + std::time::Duration::from_secs(600);
+        tick_background_workers(&mut st, false, &mut changed);
+        assert!(!changed);
+
+        st.proxy_active = false;
+        st.steady_polls = 2;
+        let wait_ms = tick_probes_and_telemetry(&mut st, 1, false, false, &mut changed);
+        assert!(
+            wait_ms >= maint_core::config::catalog::DEFAULT_IDLE_POLL_FLOOR_MS as u32,
+            "idle wait_ms={wait_ms} should honor idle floor"
+        );
+        assert_eq!(st.steady_polls, 0);
+
+        let _ = tick_probes_and_telemetry(&mut st, 1, false, true, &mut changed);
+        assert_eq!(st.steady_polls, 1);
+
+        st.pending_companion_down = true;
+        let fast_wait = tick_probes_and_telemetry(&mut st, 1, false, false, &mut changed);
+        assert!(fast_wait <= 2500);
+    }
+}
