@@ -278,7 +278,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          cargo llvm-cov nextest --profile ci --workspace --features maint-core/testing --lcov --output-path lcov.info
+          cargo llvm-cov nextest --profile ci --workspace --features maint-core/testing,maint-cli/testing --lcov --output-path lcov.info
           $covTxt = cargo llvm-cov report --summary-only --fail-under-lines 52
           Write-Output $covTxt
           if (Test-Path env:GITHUB_STEP_SUMMARY) {

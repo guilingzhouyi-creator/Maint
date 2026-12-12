@@ -897,4 +897,30 @@ Cache hits rate                     80.00 %\n";
             assert!(summary.to_version.is_some());
         }
     }
+
+    #[test]
+    fn run_stats_renders_markdown_to_temp_output() {
+        let Ok(root) = maint_ops::deploy::resolve_repo_root() else {
+            return;
+        };
+        let Ok(td) = tempfile::tempdir() else {
+            return;
+        };
+        let out_md = td.path().join("stats.md");
+        let rep = run_stats_report(&StatsOpts {
+            repo_root: root,
+            out_dir: td.path().to_path_buf(),
+            limit: 5,
+            since_ver: None,
+            out_md: Some(out_md.clone()),
+        });
+        assert!(rep.is_ok(), "run_stats failed: {rep:?}");
+        if let Ok(stats) = rep {
+            assert!(stats.ok);
+            assert!(out_md.is_file());
+            let md = fs::read_to_string(&out_md).unwrap_or_default();
+            assert!(md.contains("Cumulative Quantitative Audit Report"));
+            assert!(md.contains("Latest Release Binary SLA Headroom"));
+        }
+    }
 }

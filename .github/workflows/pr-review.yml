@@ -66,11 +66,6 @@ jobs:
         with:
           components: clippy
 
-      - name: Install clippy-sarif
-        uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2
-        with:
-          tool: clippy-sarif
-
       - name: Setup reviewdog
         uses: reviewdog/action-setup@d8a7baabd7f3e8544ee4dbde3ee41d0011c3a93f # v1
 
@@ -90,7 +85,52 @@ jobs:
           cargo clippy --workspace --all-targets --features "maint-core/testing,maint-cli/testing,maint-cli/mimalloc-alloc,maint-dev/mimalloc-alloc,maintd-user/mimalloc-alloc,maintd-sys/mimalloc-alloc" --message-format=json > clippy.json
           $clippyRc = $LASTEXITCODE
           $ErrorActionPreference = $prev
-          cmd /c "clippy-sarif < clippy.json > clippy-results.sarif"
+          $py = @'
+          import json, pathlib
+          results = []
+          for line in pathlib.Path('clippy.json').read_text(encoding='utf-8', errors='replace').splitlines():
+              line = line.strip()
+              if not line.startswith('{'):
+                  continue
+              try:
+                  obj = json.loads(line)
+              except Exception:
+                  continue
+              if obj.get('reason') != 'compiler-message':
+                  continue
+              msg = obj.get('message') or {}
+              spans = msg.get('spans') or []
+              prim = next((s for s in spans if s.get('is_primary')), spans[0] if spans else None)
+              if not prim or not prim.get('file_name'):
+                  continue
+              lvl = msg.get('level') or 'warning'
+              sarif_lvl = 'error' if lvl in ('error', 'failure-note') else ('warning' if lvl == 'warning' else 'note')
+              code = (msg.get('code') or {}).get('code') or 'rustc'
+              results.append({
+                  'ruleId': code,
+                  'level': sarif_lvl,
+                  'message': {'text': msg.get('rendered') or msg.get('message') or code},
+                  'locations': [{
+                      'physicalLocation': {
+                          'artifactLocation': {'uri': prim['file_name'].replace('\\', '/')},
+                          'region': {
+                              'startLine': max(1, int(prim.get('line_start') or 1)),
+                              'startColumn': max(1, int(prim.get('column_start') or 1)),
+                              'endLine': max(1, int(prim.get('line_end') or prim.get('line_start') or 1)),
+                              'endColumn': max(1, int(prim.get('column_end') or prim.get('column_start') or 1)),
+                          },
+                      }
+                  }],
+              })
+          sarif = {
+              '$schema': 'https://json.schemastore.org/sarif-2.1.0.json',
+              'version': '2.1.0',
+              'runs': [{'tool': {'driver': {'name': 'cargo-clippy'}}, 'results': results}],
+          }
+          pathlib.Path('clippy-results.sarif').write_text(json.dumps(sarif, indent=2) + '\n', encoding='utf-8')
+          '@
+          python -c $py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if (Test-Path -LiteralPath clippy-results.sarif) {
             cmd /c "reviewdog -f=sarif -name=cargo-clippy -reporter=github-pr-review -filter-mode=added -fail-level=error < clippy-results.sarif"
           }

@@ -737,4 +737,51 @@ index 1111111..2222222 100644\n\
         assert_eq!(a, 1);
         assert!(findings.is_empty());
     }
+
+    #[test]
+    fn render_review_outputs_and_helpers_cover_sarif_markdown_and_stats() {
+        assert!(is_safe_git_ref("origin/main"));
+        assert!(!is_safe_git_ref("--exec=bad"));
+        let rep = ReviewReport {
+            ok: false,
+            generated_utc: "2026-12-12T00:00:00Z".to_owned(),
+            repo_root: "R:\\CODE\\pc-maintenance-rs".to_owned(),
+            base_ref: "origin/main".to_owned(),
+            staged: false,
+            duration_ms: 42,
+            files_changed: 2,
+            insertions: 10,
+            deletions: 3,
+            churn_lines: 13,
+            size_label: "size/XS".to_owned(),
+            touched_crates: vec!["maint-dev".to_owned()],
+            added_unsafe: 1,
+            added_allows: 1,
+            security_boundary_hit: true,
+            ssot_touched: true,
+            compat_violations: 0,
+            baseline_violations: 0,
+            ast_ok: true,
+            mutants_ok: Some(true),
+            coverage_lines_pct: Some(53.2),
+            bilingual_warnings: vec!["Updated README.md without README.zh-CN.md".to_owned()],
+            notes: vec!["Verify ssot_drift".to_owned()],
+            findings: vec![ReviewFinding {
+                rule_id: "REV001_UNSAFE_SAFETY".to_owned(),
+                level: "error".to_owned(),
+                file: "crates/maint-win32/src/demo.rs".to_owned(),
+                line: 12,
+                message: "Missing SAFETY comment".to_owned(),
+            }],
+        };
+        let sarif = render_review_sarif(&rep);
+        assert_eq!(sarif["version"], "2.1.0");
+        assert_eq!(sarif["runs"][0]["results"][0]["level"], "error");
+        let md = render_review_markdown(&rep);
+        assert!(md.contains("Verdict: **FAIL**"));
+        assert!(md.contains("LLVM Line Coverage: **53.20%**"));
+        assert!(md.contains("Bilingual Warnings"));
+        assert!(md.contains("Governance Notes"));
+        assert!(md.contains("REV001_UNSAFE_SAFETY"));
+    }
 }

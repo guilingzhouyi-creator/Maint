@@ -11,7 +11,7 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **PR Governance, Dependabot & CI Guardrails (`.github/`, `justfile`)**:
   - Fixed `.github/labeler.yml` `area: docs` negated glob (`!CHANGELOG.md` matching non-doc files), deduplicated `SECURITY*.md`, and mapped `fuzz/**` and `config/governance.rs`.
   - Updated `.github/PULL_REQUEST_TEMPLATE.md`, `.github/CODEOWNERS`, and `.github/copilot-instructions.md` to current `target/release-dev`, per-package `just build-prod`, `just review`/`stats`, and `GovernanceMatrix::default_baseline()` SSOT references.
-  - Upgraded `.github/workflows/pr-review.yml` (`fetch-depth: 0`, `release-dev` `maint-dev` build, `unsafe-review` auto-labeling, and Dependabot `CHANGELOG` noise exemption), grouped/ignored breaking `windows* >= 0.100.0` bumps in `.github/dependabot.yml`, and added zero-dep `pwsh` workflow AST validation to `.github/workflows/ci.yml` and `just workflow-audit`.
+  - Upgraded `.github/workflows/pr-review.yml` (`fetch-depth: 0`, `release-dev` `maint-dev` build, pure-Python Clippy-to-SARIF 2.1.0 emitter eliminating Windows `clippy-sarif` `unzip` fallback failure, `unsafe-review` auto-labeling, and Dependabot `CHANGELOG` noise exemption), grouped/ignored breaking `windows* >= 0.100.0` bumps in `.github/dependabot.yml`, aligned `ci.yml` `llvm-cov` features, and added zero-dep `pwsh` workflow AST validation to `.github/workflows/ci.yml` and `just workflow-audit`.
 
 ## [2.4.2] - 2026-12-11
 
