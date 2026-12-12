@@ -183,7 +183,7 @@ pub fn evaluate_ecosystem_artifacts_with_projects(
                 }
                 let age_days = if stats.max_write_ft > 0 {
                     let dt = maint_win32::filetime_to_datetime_utc(stats.max_write_ft);
-                    ((chrono::Utc::now() - dt).num_seconds().max(0) as f64) / 86_400.0
+                    ((maint_core::UtcTimestamp::now() - dt).num_seconds().max(0) as f64) / 86_400.0
                 } else {
                     latest_write_age_days(dir, 2).0
                 };
@@ -275,7 +275,7 @@ pub fn evaluate_ecosystem_artifacts_with_projects(
             let age_days = if stats.max_write_ft > 0 {
                 let dt = maint_win32::filetime_to_datetime_utc(stats.max_write_ft);
                 maint_core::math::round_n(
-                    ((chrono::Utc::now() - dt).num_seconds().max(0) as f64) / 86_400.0,
+                    ((maint_core::UtcTimestamp::now() - dt).num_seconds().max(0) as f64) / 86_400.0,
                     1,
                 )
             } else {
@@ -412,7 +412,7 @@ fn collect_installed_rustc_versions(home: &Path, dev_root: Option<&Path>) -> BTr
         }
     }
     // Always include active workspace `rustc` binary version string if reachable via PATH/rustup env.
-    if let Ok(out) = maint_win32::hidden_command("rustc.exe")
+    if let Ok(out) = maint_win32::hidden_command(maint_core::config::catalog::EXE_RUSTC)
         .arg("--version")
         .output()
     {

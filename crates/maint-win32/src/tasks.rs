@@ -53,8 +53,6 @@ fn map_task_state(st: TASK_STATE) -> TaskRunState {
 /// "never ran" sentinel dates (`<= 1900-01-01` and COM variant zero-epoch sentinel `1999-11-30`).
 #[must_use]
 pub fn ole_date_to_rfc3339(ole_days: f64) -> Option<String> {
-    use chrono::{Local, NaiveDate, TimeZone};
-
     if !ole_days.is_finite() || ole_days <= 2.0 {
         return None;
     }
@@ -64,21 +62,16 @@ pub fn ole_date_to_rfc3339(ole_days: f64) -> Option<String> {
     if ok == 0 || st.wYear <= 1900 || (st.wYear == 1999 && st.wMonth == 11 && st.wDay == 30) {
         return None;
     }
-    let date = NaiveDate::from_ymd_opt(
+    let bias_min = crate::tz_lookup::query_current_tz_utc_bias_minutes().unwrap_or(0);
+    maint_core::format_local_rfc3339_from_civil(
         i32::from(st.wYear),
         u32::from(st.wMonth),
         u32::from(st.wDay),
-    )?;
-    let naive = date.and_hms_opt(
         u32::from(st.wHour),
         u32::from(st.wMinute),
         u32::from(st.wSecond),
-    )?;
-    Local
-        .from_local_datetime(&naive)
-        .single()
-        .or_else(|| Local.from_local_datetime(&naive).earliest())
-        .map(|dt| dt.to_rfc3339())
+        bias_min,
+    )
 }
 
 fn extract_xml_tag_value(xml: &str, tag: &str) -> Option<String> {
@@ -1056,7 +1049,7 @@ mod tests {
         let formatted = ole_date_to_rfc3339(46000.5);
         assert!(formatted.is_some());
         if let Some(s) = formatted {
-            assert!(chrono::DateTime::parse_from_rfc3339(&s).is_ok());
+            assert!(maint_core::parse_rfc3339(&s).is_some());
         }
     }
 

@@ -1334,8 +1334,6 @@ pub fn find_dangling_reparse_points(
     max_depth: usize,
     max_hits: usize,
 ) -> Vec<PathBuf> {
-    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
-    const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
     const HARD_MAX_DEPTH: usize = 512;
 
     let mut hits = Vec::new();
@@ -1389,7 +1387,8 @@ pub fn find_dangling_reparse_points(
                 let want_reparse = is_reparse
                     && matches!(
                         parsed.reparse_tag,
-                        IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+                        crate::constants::IO_REPARSE_TAG_SYMLINK_U32
+                            | crate::constants::IO_REPARSE_TAG_MOUNT_POINT_U32
                     );
                 let want_dir = is_dir && !is_reparse && depth < eff_max_depth;
                 if want_reparse || want_dir {
@@ -1428,7 +1427,8 @@ pub fn find_dangling_reparse_points(
             let want_reparse = is_reparse
                 && matches!(
                     fd.dwReserved0,
-                    IO_REPARSE_TAG_SYMLINK | IO_REPARSE_TAG_MOUNT_POINT
+                    crate::constants::IO_REPARSE_TAG_SYMLINK_U32
+                        | crate::constants::IO_REPARSE_TAG_MOUNT_POINT_U32
                 );
             let want_dir = is_dir && !is_reparse && depth < eff_max_depth;
             if (want_reparse || want_dir)

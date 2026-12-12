@@ -391,6 +391,7 @@ fn read_logs_report_resource(
     let mut hours = 24_i64;
     let mut domain: Option<String> = None;
     let mut level: Option<String> = None;
+    let mut component: Option<String> = None;
     let mut op_id = String::new();
     let mut trace_id = String::new();
     let mut source_scope = "all".to_owned();
@@ -408,6 +409,7 @@ fn read_logs_report_resource(
             }
             "domain" => domain = Some(v.to_owned()),
             "level" => level = Some(v.to_owned()),
+            "component" => component = Some(v.to_owned()),
             "opId" => op_id = v.to_owned(),
             "traceId" => trace_id = v.to_owned(),
             "scope" => source_scope = v.to_owned(),
@@ -420,7 +422,7 @@ fn read_logs_report_resource(
         &LogFilterOpts {
             hours,
             levels: level.into_iter().collect(),
-            components: Vec::new(),
+            components: component.into_iter().collect(),
             domains: domain.into_iter().collect(),
             op_id: op_id.clone(),
             trace_id,
@@ -571,6 +573,10 @@ fn read_telemetry_resource(
                 json_pretty("otlp", &build_otlp_metrics_json(&built.digest))
             }
         }
+        "maint://telemetry/otlp-logs" => json_pretty(
+            "otlp_logs",
+            &maint_analytics::telemetry_digest::build_otlp_logs_json(out_dir, main_dir, 24, 100),
+        ),
         "maint://telemetry/schema" => {
             if !obs.telemetry_digest.schema_discovery_enabled {
                 return Err((

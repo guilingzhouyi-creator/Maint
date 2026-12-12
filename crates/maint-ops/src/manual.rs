@@ -1,4 +1,3 @@
-use chrono::Local;
 use maint_core::config::expand_env_vars;
 use maint_core::manual::{
     append_manual_history_line, archive_excess_history_entries, update_manual_snapshot_line,
@@ -6,6 +5,7 @@ use maint_core::manual::{
 };
 use maint_core::math::round_n;
 use maint_core::sync::read_json_no_bom;
+use maint_core::UtcTimestamp;
 use maint_win32::filesystem_ntfs::query_drive_free_gb;
 use serde_json::{json, Value};
 use std::fs;
@@ -54,7 +54,10 @@ pub fn run_manual_log(
     let raw = fs::read(&man_path)?;
     let (doc, _) = validate_utf8_no_bom_nl(&raw)?;
     let ver = extract_manual_version(doc);
-    let ts = Local::now().format("%Y-%m-%d %H:%M").to_string();
+    let local_bias = maint_win32::query_current_tz_utc_bias_minutes().unwrap_or(0);
+    let ts = UtcTimestamp::now()
+        .with_offset_minutes(local_bias)
+        .map_or_else(|| UtcTimestamp::now().to_space_hm(), |o| o.to_space_hm());
     let trimmed = note.trim();
     let entry = if trimmed.starts_with("[v") || trimmed.starts_with("[maint|") {
         trimmed.to_owned()
@@ -128,7 +131,10 @@ pub fn run_manual_snapshot(
         .pointer("/baseline/m6/commitPct")
         .and_then(Value::as_f64)
         .unwrap_or(0.0);
-    let today = Local::now().format("%Y-%m-%d").to_string();
+    let local_bias = maint_win32::query_current_tz_utc_bias_minutes().unwrap_or(0);
+    let today = UtcTimestamp::now()
+        .with_offset_minutes(local_bias)
+        .map_or_else(|| UtcTimestamp::now().to_ymd(), |o| o.to_ymd());
     let ver = env!("CARGO_PKG_VERSION");
     let mver = extract_manual_version(doc);
     let snap_line = format!(

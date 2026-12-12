@@ -10,11 +10,7 @@ all-features = true
 [advisories]
 version = 2
 yanked = "deny"
-ignore = [
-    # chrono 0.4 carries an informational unmaintained notice without a security vulnerability;
-    # tracked for eventual migration to `time` / `jiff`.
-    "RUSTSEC-2026-0543",
-]
+ignore = []
 
 [licenses]
 version = 2

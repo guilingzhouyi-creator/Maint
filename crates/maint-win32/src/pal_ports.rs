@@ -6,8 +6,9 @@ use crate::filesystem_ntfs::{
 };
 use crate::os_env::{decode_win_cli_bytes, run_command_capture_bounded};
 use crate::wof::sqlite_has_active_sidecar;
-use chrono::{DateTime, Utc};
-use maint_core::{KernelDirStats, KernelEntryInfo, KernelFileStat, KernelPathProbePort};
+use maint_core::{
+    KernelDirStats, KernelEntryInfo, KernelFileStat, KernelPathProbePort, UtcTimestamp,
+};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -31,7 +32,7 @@ struct OwnedWalkEntry {
     is_compressed: bool,
     size_bytes: u64,
     physical_bytes: u64,
-    modified_utc: Option<DateTime<Utc>>,
+    modified_utc: Option<UtcTimestamp>,
 }
 
 struct CollectTreeSink {
@@ -116,7 +117,7 @@ impl KernelPathProbePort for Win32KernelProbePort {
         }
     }
 
-    fn filetime_to_utc(&self, filetime: u64) -> Option<DateTime<Utc>> {
+    fn filetime_to_utc(&self, filetime: u64) -> Option<UtcTimestamp> {
         (filetime != 0).then(|| filetime_to_datetime_utc(filetime))
     }
 

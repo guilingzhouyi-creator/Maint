@@ -1,6 +1,5 @@
 use super::adapters::{MagpieRequestArchiveCands, ReclaimCandidateItem};
 use super::UnifiedCliSummary;
-use chrono::{DateTime, Utc};
 use maint_core::config::catalog::{
     RULE_SESSION_SUBAGENT_ARTIFACTS, RULE_SESSION_SUBAGENT_COLD, SESSION_ROLE_ROOT,
     SESSION_ROLE_SUBAGENT,
@@ -10,6 +9,7 @@ use maint_core::error::Result;
 use maint_core::math::{fmt_commas_u64, fmt_commas_usd, round_n};
 use maint_core::sync::write_atomic_utf8;
 use maint_core::FastHashMap;
+use maint_core::UtcTimestamp;
 use maint_sessions::antigravity::{gb_f, mb_f, AgentStats, SessionIndexRow};
 use maint_sessions::core::DISTILL_SCHEMA_VERSION;
 use maint_sessions::usage_ledger::BuiltTokenAnalytics;
@@ -62,32 +62,34 @@ struct DevMemSummary {
 }
 
 fn collect_devmem_summary(policy: Option<&Policy>) -> DevMemSummary {
-    let devmem_dir_opt: Option<PathBuf> = std::env::var("DEV_MEMORY_PROJECTS_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            policy.and_then(|p| {
-                if !p.memory_bridge_active() {
-                    return None;
-                }
-                let cfg_dir = p.memory_bridge.projects_dir.trim();
-                if cfg_dir.is_empty() {
-                    return None;
-                }
-                let expanded = maint_core::config::expand_env_vars(cfg_dir);
-                (!expanded.trim().is_empty()).then(|| PathBuf::from(expanded))
-            })
-        });
+    let devmem_dir_opt: Option<PathBuf> =
+        std::env::var(maint_core::config::catalog::ENV_DEV_MEMORY_PROJECTS_DIR)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                policy.and_then(|p| {
+                    if !p.memory_bridge_active() {
+                        return None;
+                    }
+                    let cfg_dir = p.memory_bridge.projects_dir.trim();
+                    if cfg_dir.is_empty() {
+                        return None;
+                    }
+                    let expanded = maint_core::config::expand_env_vars(cfg_dir);
+                    (!expanded.trim().is_empty()).then(|| PathBuf::from(expanded))
+                })
+            });
     let mut devmem_dbs = Vec::new();
     let mut devmem_total_active = 0i64;
     let mut devmem_total_vec = 0i64;
     if let Some(devmem_dir) = devmem_dir_opt.filter(|d| d.is_dir()) {
-        let reg_map: HashMap<String, Value> =
-            std::fs::read_to_string(devmem_dir.join("registry.json"))
-                .ok()
-                .and_then(|s| serde_json::from_str(maint_core::strip_utf8_bom(&s)).ok())
-                .unwrap_or_default();
+        let reg_map: HashMap<String, Value> = std::fs::read_to_string(
+            devmem_dir.join(maint_core::config::catalog::FILE_DEVMEM_REGISTRY_JSON),
+        )
+        .ok()
+        .and_then(|s| serde_json::from_str(maint_core::strip_utf8_bom(&s)).ok())
+        .unwrap_or_default();
         if let Ok(rd) = std::fs::read_dir(devmem_dir) {
             let mut db_files: Vec<PathBuf> = rd
                 .flatten()
@@ -237,8 +239,8 @@ pub(super) fn build_unified_reports_and_summary(
         .filter(|r| r.role == SESSION_ROLE_ROOT && r.signal_score >= 70)
         .count();
 
-    let gen_at = DateTime::<Utc>::from_timestamp(inp.now_ts as i64, 0)
-        .unwrap_or_else(Utc::now)
+    let gen_at = UtcTimestamp::from_timestamp(inp.now_ts as i64, 0)
+        .unwrap_or_else(UtcTimestamp::now)
         .to_rfc3339();
     let agents_json: Vec<Value> = inp
         .agent_stats

@@ -3,7 +3,7 @@ use crate::config::ScanZoneCfg;
 use crate::error::{MaintError, Result};
 use crate::pal::{ClockPort, DirEntryMeta, FileSystemPort};
 use crate::pool::{global_regex_pool, CompiledRegex};
-use chrono::Duration;
+use crate::utc_time::TimeDelta;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1216,7 +1216,7 @@ pub fn eval_aged_entries(
     let Ok(entries) = fs.read_dir_entries(dir) else {
         return Vec::new();
     };
-    let cutoff = clock.now_utc() - Duration::days(i64::from(min_age_days.max(1)));
+    let cutoff = clock.now_utc() - TimeDelta::days(i64::from(min_age_days.max(1)));
     entries
         .into_iter()
         .filter(|e| exclude_rx.is_none_or(|rx| !rx.is_match(&e.name)))
@@ -1306,7 +1306,7 @@ pub fn eval_zombie_empty_dirs(
     let Ok(entries) = fs.read_dir_entries(dir) else {
         return Vec::new();
     };
-    let cutoff = clock.now_utc() - Duration::hours(i64::from(min_age_hours.max(1)));
+    let cutoff = clock.now_utc() - TimeDelta::hours(i64::from(min_age_hours.max(1)));
     entries
         .into_iter()
         .filter(|e| e.is_dir && e.modified_utc < cutoff)
@@ -1322,7 +1322,7 @@ pub fn eval_zombie_empty_dirs(
 mod tests {
     use super::*;
     use crate::pal::testing::{FakeFileSystem, FixedClockPort};
-    use chrono::{TimeZone, Utc};
+    use crate::utc_time::{CivilDate, UtcTimestamp};
 
     #[test]
     fn zone_and_rule_merge_and_origin_resolution_are_pure() {
@@ -1395,15 +1395,14 @@ mod tests {
 
     #[test]
     fn offline_pal_matchers_evaluate_aged_newest_and_versioned_dirs() {
-        let now = Utc
-            .with_ymd_and_hms(2026, 12, 2, 12, 0, 0)
-            .single()
-            .unwrap_or_else(Utc::now);
+        let now = CivilDate::from_ymd_opt(2026, 12, 2)
+            .and_then(|d| d.and_hms_utc(12, 0, 0, 0))
+            .unwrap_or_else(UtcTimestamp::now);
         let clock = FixedClockPort::new(now);
         let fs = FakeFileSystem::new();
-        fs.insert_dir_entry(r"Z:\Temp", "old_dir", true, 0, now - Duration::days(10));
-        fs.insert_dir_entry(r"Z:\Temp", "fresh_dir", true, 0, now - Duration::days(2));
-        fs.insert_dir_entry(r"Z:\Temp", "dsh-agent", true, 0, now - Duration::days(30));
+        fs.insert_dir_entry(r"Z:\Temp", "old_dir", true, 0, now - TimeDelta::days(10));
+        fs.insert_dir_entry(r"Z:\Temp", "fresh_dir", true, 0, now - TimeDelta::days(2));
+        fs.insert_dir_entry(r"Z:\Temp", "dsh-agent", true, 0, now - TimeDelta::days(30));
 
         let rx = global_regex_pool()
             .get_or_compile(r"^(dsh-|commandcode)")
@@ -1412,9 +1411,21 @@ mod tests {
         assert_eq!(aged.len(), 1);
         assert_eq!(aged[0].name, "old_dir");
 
-        fs.insert_dir_entry(r"Z:\pw", "chromium-1140", true, 10, now - Duration::days(5));
-        fs.insert_dir_entry(r"Z:\pw", "chromium-1155", true, 10, now - Duration::days(1));
-        fs.insert_dir_entry(r"Z:\pw", "ffmpeg-1010", true, 10, now - Duration::days(3));
+        fs.insert_dir_entry(
+            r"Z:\pw",
+            "chromium-1140",
+            true,
+            10,
+            now - TimeDelta::days(5),
+        );
+        fs.insert_dir_entry(
+            r"Z:\pw",
+            "chromium-1155",
+            true,
+            10,
+            now - TimeDelta::days(1),
+        );
+        fs.insert_dir_entry(r"Z:\pw", "ffmpeg-1010", true, 10, now - TimeDelta::days(3));
         let Ok(pw_rx) = global_regex_pool().get_or_compile(r"^(.*)-(\d+)$") else {
             return;
         };
@@ -1422,22 +1433,34 @@ mod tests {
         assert_eq!(stale_pw.len(), 1);
         assert_eq!(stale_pw[0].name, "chromium-1140");
 
-        fs.insert_dir_entry(r"Z:\Zombies", "empty_old", true, 0, now - Duration::days(3));
+        fs.insert_dir_entry(
+            r"Z:\Zombies",
+            "empty_old",
+            true,
+            0,
+            now - TimeDelta::days(3),
+        );
         fs.insert_dir_entry(
             r"Z:\Zombies",
             "fresh_empty",
             true,
             0,
-            now - Duration::hours(2),
+            now - TimeDelta::hours(2),
         );
-        fs.insert_dir_entry(r"Z:\Zombies", "dsh-skip", true, 0, now - Duration::days(5));
-        fs.insert_dir_entry(r"Z:\Zombies", "non_empty", true, 0, now - Duration::days(5));
+        fs.insert_dir_entry(r"Z:\Zombies", "dsh-skip", true, 0, now - TimeDelta::days(5));
+        fs.insert_dir_entry(
+            r"Z:\Zombies",
+            "non_empty",
+            true,
+            0,
+            now - TimeDelta::days(5),
+        );
         fs.insert_dir_entry(
             r"Z:\Zombies\non_empty",
             "keep.txt",
             false,
             12,
-            now - Duration::days(5),
+            now - TimeDelta::days(5),
         );
         let zombies =
             eval_zombie_empty_dirs(&fs, &clock, Path::new(r"Z:\Zombies"), 24, rx.as_ref());

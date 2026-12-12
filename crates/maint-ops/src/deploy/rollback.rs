@@ -8,7 +8,7 @@ use maint_core::config::catalog;
 use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
 use maint_core::{
     append_deployment_ledger_jsonl, parse_deployment_ledger, render_deployments_index_markdown,
-    DeploymentLedgerEntry, MaintError, TempSandboxDir,
+    DeploymentLedgerEntry, MaintError, TempStageDir,
 };
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -101,7 +101,7 @@ fn stage_rollback_ledger_update(
     op_id: &str,
     has_resident_daemons: bool,
     sync_pairs: &mut Vec<SyncPair>,
-) -> Option<TempSandboxDir> {
+) -> Option<TempStageDir> {
     let cur_ver = read_json_no_bom::<Value>(&target_home.join(catalog::REL_BUILD_MANIFEST))
         .ok()
         .and_then(|v| {
@@ -142,14 +142,14 @@ fn stage_rollback_ledger_update(
         artifact_sha256s: artifact_shas,
         dossier_file: format!("v{ver}.md"),
     };
-    let td = TempSandboxDir::create("maint_rb_ledger").ok()?;
+    let td = TempStageDir::create("maint_rb_ledger").ok()?;
     let existing =
         read_utf8_no_bom(&target_home.join(catalog::REL_DEPLOYMENT_LEDGER)).unwrap_or_default();
     if let Ok(next_ledger) = append_deployment_ledger_jsonl(&existing, &entry) {
         if let Ok(parsed) = parse_deployment_ledger(&next_ledger) {
             let idx_md = render_deployments_index_markdown(&parsed);
-            let sl = td.path().join("deployments.jsonl");
-            let si = td.path().join("README.md");
+            let sl = td.path().join(catalog::FILE_DEPLOYMENTS_JSONL);
+            let si = td.path().join(catalog::FILE_DEPLOYMENTS_README);
             if write_atomic_utf8(&sl, &next_ledger).is_ok()
                 && write_atomic_utf8(&si, &idx_md).is_ok()
             {

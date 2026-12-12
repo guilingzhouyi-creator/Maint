@@ -1,11 +1,11 @@
 use super::should_nudge_supervisor_on_boot;
 use super::state::DaemonRuntimeState;
-use chrono::{DateTime, Utc};
 use maint_core::config::catalog::{
     DEFAULT_USER_PROXY_WARMUP_SEC, DEFAULT_USER_TZ_RECONCILE_INTERVAL_SEC,
 };
 use maint_core::logging::LogLevel;
 use maint_core::TzSwitchDecision;
+use maint_core::{TimeDelta, UtcTimestamp};
 use maint_win32::network_win::{
     append_user_log_cfg, apply_exit_timezone_and_toolchain, apply_user_proxy_state_with_opts,
     discover_active_proxy_runtime_with_overrides, emit_user_transition_event,
@@ -20,7 +20,7 @@ use std::time::Instant;
 
 pub(crate) fn tick_proxy_and_tz(
     st: &mut DaemonRuntimeState,
-    now_wall: DateTime<Utc>,
+    now_wall: UtcTimestamp,
     power_resumed: bool,
     net_changed: bool,
     state_changed: &mut bool,
@@ -85,7 +85,7 @@ pub(crate) fn tick_proxy_and_tz(
             st.dry_run,
             || {
                 tcp_connect_probe(
-                    "127.0.0.1",
+                    maint_core::config::catalog::LOOPBACK_IPV4,
                     st.bridge_port,
                     st.network.profile.resolved_probe_timeout_ms(),
                 )
@@ -142,7 +142,7 @@ fn apply_cascade_state(st: &DaemonRuntimeState, enable: bool, upstream_port: u16
 
 fn handle_proxy_up_down_transition(
     st: &mut DaemonRuntimeState,
-    now_wall: DateTime<Utc>,
+    now_wall: UtcTimestamp,
     up_now: bool,
     active_rt: &ActiveProxyRuntime,
     state_changed: &mut bool,
@@ -159,7 +159,7 @@ fn handle_proxy_up_down_transition(
             st.pending_tz_stabilizing = false;
             st.last_stabilize_log = None;
             st.last_geo = None;
-            st.last_geo_wall = now_wall - chrono::Duration::seconds((st.geo_poll_sec * 2) as i64);
+            st.last_geo_wall = now_wall - TimeDelta::seconds((st.geo_poll_sec * 2) as i64);
             let msg = format!(
                 "proxy_runtime_up source={} stack={:?} proc={:?} transport={} port={} tun={:?}",
                 active_rt.source,
@@ -244,13 +244,13 @@ fn handle_proxy_up_down_transition(
         apply_cascade_state(st, true, active_rt.port);
         st.active_cascade_port = active_rt.port;
         st.last_geo = None;
-        st.last_geo_wall = now_wall - chrono::Duration::seconds((st.geo_poll_sec * 2) as i64);
+        st.last_geo_wall = now_wall - TimeDelta::seconds((st.geo_poll_sec * 2) as i64);
     }
 }
 
 fn tick_active_tz_cascade(
     st: &mut DaemonRuntimeState,
-    now_wall: DateTime<Utc>,
+    now_wall: UtcTimestamp,
     active_rt: &ActiveProxyRuntime,
     power_resumed: bool,
     net_changed: bool,
@@ -288,7 +288,7 @@ fn tick_active_tz_cascade(
             handle_exit_geoip_observation(st, exit_info);
         }
         st.last_geo = Some(Instant::now());
-        st.last_geo_wall = Utc::now();
+        st.last_geo_wall = UtcTimestamp::now();
     }
 
     let confirm_iv = st.network.profile.resolved_tz_confirm_interval_sec();
@@ -345,7 +345,7 @@ fn tick_active_tz_cascade(
 }
 
 fn handle_exit_geoip_observation(st: &mut DaemonRuntimeState, exit_info: maint_core::ExitInfo) {
-    let now_epoch = u64::try_from(Utc::now().timestamp()).unwrap_or(0);
+    let now_epoch = u64::try_from(UtcTimestamp::now().timestamp()).unwrap_or(0);
     match st.tz_stabilizer.observe(now_epoch, &exit_info) {
         TzSwitchDecision::Commit(exit) => {
             st.pending_tz_stabilizing = false;
@@ -444,11 +444,10 @@ fn handle_exit_geoip_observation(st: &mut DaemonRuntimeState, exit_info: maint_c
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maint_core::TempSandboxDir;
 
     #[test]
     fn tick_proxy_and_tz_returns_early_when_inactive_and_handles_dry_transition() {
-        let Ok(sb) = TempSandboxDir::create("maintd_user_tz_tick") else {
+        let Ok(sb) = tempfile::tempdir() else {
             return;
         };
         let mut st = crate::state::init_sandbox_state_for_test(sb.path());
@@ -456,7 +455,7 @@ mod tests {
         st.proxy_active = false;
         assert!(!tick_proxy_and_tz(
             &mut st,
-            Utc::now(),
+            UtcTimestamp::now(),
             false,
             false,
             &mut changed
@@ -465,10 +464,10 @@ mod tests {
 
         st.env_cascade_enabled = false;
         let rt = ActiveProxyRuntime::default();
-        handle_proxy_up_down_transition(&mut st, Utc::now(), true, &rt, &mut changed);
+        handle_proxy_up_down_transition(&mut st, UtcTimestamp::now(), true, &rt, &mut changed);
         assert!(changed);
         assert_eq!(st.last_proxy_state, Some(true));
-        handle_proxy_up_down_transition(&mut st, Utc::now(), false, &rt, &mut changed);
+        handle_proxy_up_down_transition(&mut st, UtcTimestamp::now(), false, &rt, &mut changed);
         assert_eq!(st.last_proxy_state, Some(false));
     }
 }

@@ -1,7 +1,6 @@
 use super::distill::invoke_maint_log_distill;
 use super::helpers::resolve_log_dirs;
 use super::types::{BootSnapshotSaveResult, RetentionSummary};
-use chrono::{DateTime, Duration, NaiveDate, Utc};
 use maint_core::error::Result;
 use maint_core::logging::{
     compress_file_to_gz, for_each_any_log_line, get_line_utc, parse_utc_datetime as parse_utc_flex,
@@ -9,6 +8,7 @@ use maint_core::logging::{
 };
 use maint_core::math::round_n;
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
+use maint_core::{CivilDate, TimeDelta, UtcTimestamp};
 use maint_win32::sync::with_named_mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -73,13 +73,13 @@ struct BootSnapshotRow {
     extra: BTreeMap<String, Value>,
 }
 
-pub(super) fn parse_boot_dt_iso(raw: &str) -> Option<(DateTime<Utc>, String)> {
+pub(super) fn parse_boot_dt_iso(raw: &str) -> Option<(UtcTimestamp, String)> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
     }
     let dt = parse_utc_flex(s)?;
-    Some((dt, dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()))
+    Some((dt, dt.to_iso_z()))
 }
 
 pub(super) fn format_boot_iso(raw: &str) -> String {
@@ -273,9 +273,7 @@ pub fn save_maint_boot_snapshot_entry(
 
         let mut ordered: Vec<(String, BootSnapshotRow)> = by_boot.into_values().collect();
         if keep_days > 0 && ordered.len() > max_rows {
-            let cut_iso = (Utc::now() - Duration::days(keep_days))
-                .format("%Y-%m-%dT%H:%M:%SZ")
-                .to_string();
+            let cut_iso = (UtcTimestamp::now() - TimeDelta::days(keep_days)).to_iso_z();
             ordered.retain(|(b, _)| b.as_str() >= cut_iso.as_str());
         }
         if max_rows > 0 && ordered.len() > max_rows {
@@ -310,9 +308,9 @@ pub(super) fn trim_stream_older_than_days(
     }
     let fallback_utc = meta
         .modified()
-        .map(DateTime::<Utc>::from)
-        .unwrap_or_else(|_| Utc::now());
-    let cutoff = Utc::now() - Duration::days(days);
+        .map(UtcTimestamp::from)
+        .unwrap_or_else(|_| UtcTimestamp::now());
+    let cutoff = UtcTimestamp::now() - TimeDelta::days(days);
     let mut old_lines = Vec::new();
     let mut keep_lines = Vec::new();
     let mut total_lines = 0usize;
@@ -392,7 +390,7 @@ pub fn invoke_maint_log_retention(
         let rec_plain_secs = lc.reclaim_stale_plain_logs_after_days * 86_400;
         let large_bytes = lc.compress_large_closed_logs_bytes.max(1024);
         let large_secs = lc.compress_large_closed_logs_after_hours * 3600;
-        let now_utc = Utc::now();
+        let now_utc = UtcTimestamp::now();
 
         let never_set: HashSet<String> = lc
             .never_delete
@@ -427,7 +425,7 @@ pub fn invoke_maint_log_retention(
 
         let rb_keep_secs = cfg.rollback_backup_keep_days * 86_400;
         let hot_gz_secs = 86_400i64;
-        let mut loose_root_gzs: Vec<(PathBuf, String, u64, DateTime<Utc>)> = Vec::new();
+        let mut loose_root_gzs: Vec<(PathBuf, String, u64, UtcTimestamp)> = Vec::new();
         for (dir_idx, dir_path) in [&log_dir, &rep_dir].into_iter().enumerate() {
             let is_root_log = dir_idx == 0;
             let Ok(rd) = std::fs::read_dir(dir_path) else {
@@ -441,10 +439,7 @@ pub fn invoke_maint_log_retention(
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
                 let Ok(meta) = ent.metadata() else { continue };
-                let mt_utc = meta
-                    .modified()
-                    .map(DateTime::<Utc>::from)
-                    .unwrap_or(now_utc);
+                let mt_utc = meta.modified().map(UtcTimestamp::from).unwrap_or(now_utc);
                 let age_secs = (now_utc - mt_utc).num_seconds();
                 let f_len = meta.len();
 
@@ -522,7 +517,7 @@ pub fn invoke_maint_log_retention(
                     let dest_mt = dest_meta
                         .as_ref()
                         .and_then(|m| m.modified().ok())
-                        .map(DateTime::<Utc>::from);
+                        .map(UtcTimestamp::from);
                     let dest_nonempty = dest_meta.as_ref().is_some_and(|m| m.len() > 0);
                     if dest_nonempty && dest_mt.is_none_or(|d| d >= mt_utc) {
                         if std::fs::remove_file(&p).is_ok() {
@@ -562,7 +557,7 @@ pub fn invoke_maint_log_retention(
                 let is_gz = p.extension().and_then(|s| s.to_str()) == Some("gz");
                 if is_gz && !is_prot(name) {
                     let mt = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                    let mt_utc = DateTime::<Utc>::from(mt);
+                    let mt_utc = UtcTimestamp::from(mt);
                     let file_day = parse_log_utc_date(&p, mt_utc);
                     let sealed = is_date_sealed_by_anomaly(file_day, &seal_windows);
                     if !name.starts_with("boot-opt-backup-") {
@@ -611,7 +606,7 @@ pub fn invoke_maint_log_retention(
                     let sz = meta.len();
                     let expired = meta
                         .modified()
-                        .map(|t| (now_utc - DateTime::<Utc>::from(t)).num_seconds() > 30 * 86_400)
+                        .map(|t| (now_utc - UtcTimestamp::from(t)).num_seconds() > 30 * 86_400)
                         .unwrap_or(false);
                     if (expired || sz > MAX_DEDUP_CACHE_BIN_BYTES)
                         && std::fs::remove_file(&bp).is_ok()
@@ -637,14 +632,14 @@ pub fn invoke_maint_log_retention(
 pub(super) fn collect_anomaly_seal_windows(
     inc_dir: &Path,
     adjacent_days: i64,
-) -> Vec<(NaiveDate, NaiveDate)> {
-    let mut days: HashSet<NaiveDate> = HashSet::new();
+) -> Vec<(CivilDate, CivilDate)> {
+    let mut days: HashSet<CivilDate> = HashSet::new();
     let idx_path = inc_dir.join(maint_core::config::catalog::FILE_INCIDENTS_INDEX_JSON);
     if let Ok(val) = maint_core::sync::read_json_no_bom::<Value>(&idx_path) {
         if let Some(arr) = val.get("incidents").and_then(Value::as_array) {
             for item in arr {
                 if let Some(d_str) = item.get("day").and_then(Value::as_str) {
-                    if let Ok(d) = NaiveDate::parse_from_str(d_str, "%Y-%m-%d") {
+                    if let Some(d) = CivilDate::parse_ymd(d_str) {
                         days.insert(d);
                     }
                 }
@@ -660,7 +655,7 @@ pub(super) fn collect_anomaly_seal_windows(
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if name.starts_with("incident-") && name.ends_with(".md") {
                 if let Some(day_slice) = name.get(9..19) {
-                    if let Ok(d) = NaiveDate::parse_from_str(day_slice, "%Y-%m-%d") {
+                    if let Some(d) = CivilDate::parse_ymd(day_slice) {
                         days.insert(d);
                     }
                 }
@@ -669,11 +664,11 @@ pub(super) fn collect_anomaly_seal_windows(
     }
     let adj = adjacent_days.max(0);
     days.into_iter()
-        .map(|d| (d - Duration::days(adj), d + Duration::days(adj)))
+        .map(|d| (d.sub_days(adj), d.add_days(adj)))
         .collect()
 }
 
-pub(super) fn parse_log_utc_date(path: &Path, mtime_utc: DateTime<Utc>) -> NaiveDate {
+pub(super) fn parse_log_utc_date(path: &Path, mtime_utc: UtcTimestamp) -> CivilDate {
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
     let bs = name.as_bytes();
     for i in 0..bs.len().saturating_sub(7) {
@@ -699,19 +694,19 @@ pub(super) fn parse_log_utc_date(path: &Path, mtime_utc: DateTime<Utc>) -> Naive
                     name[i + 4..i + 6].parse::<u32>(),
                     name[i + 6..i + 8].parse::<u32>(),
                 ) {
-                    if let Some(nd) = NaiveDate::from_ymd_opt(y, m, d) {
+                    if let Some(nd) = CivilDate::from_ymd_opt(y, m, d) {
                         return nd;
                     }
                 }
             }
         }
     }
-    mtime_utc.date_naive()
+    mtime_utc.date_utc()
 }
 
 pub(super) fn is_date_sealed_by_anomaly(
-    day: NaiveDate,
-    seal_windows: &[(NaiveDate, NaiveDate)],
+    day: CivilDate,
+    seal_windows: &[(CivilDate, CivilDate)],
 ) -> bool {
     seal_windows
         .iter()
@@ -788,7 +783,7 @@ mod tests {
         });
         let _ = std::fs::write(inc_dir.join("incidents-index.json"), idx.to_string());
         let windows = collect_anomaly_seal_windows(&inc_dir, 3);
-        let fallback = Utc::now();
+        let fallback = UtcTimestamp::now();
 
         let inside_before =
             parse_log_utc_date(Path::new("auto-gc-20261207T010203Z.log.gz"), fallback);
@@ -809,10 +804,8 @@ mod tests {
         let Ok(td) = tempfile::tempdir() else { return };
         let stream = td.path().join("maintenance.jsonl");
         let arch = td.path().join("archive");
-        let old_ts = (Utc::now() - Duration::days(10))
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string();
-        let new_ts = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let old_ts = (UtcTimestamp::now() - TimeDelta::days(10)).to_iso_z();
+        let new_ts = UtcTimestamp::now().to_iso_z();
         let mut lines = Vec::new();
         for i in 0..30 {
             lines.push(format!(
@@ -854,10 +847,10 @@ mod tests {
         let _ = std::fs::create_dir_all(&inc_dir);
         let _ = std::fs::create_dir_all(&main_dir);
 
-        let now = Utc::now();
-        let day_10_ago = now - Duration::days(10);
-        let day_10_str = day_10_ago.format("%Y%m%d").to_string();
-        let inc_day_str = (now - Duration::days(10)).format("%Y-%m-%d").to_string();
+        let now = UtcTimestamp::now();
+        let day_10_ago = now - TimeDelta::days(10);
+        let day_10_str = day_10_ago.to_compact_ymd();
+        let inc_day_str = (now - TimeDelta::days(10)).to_ymd();
         // Record incident 10 days ago so logs around day_10_ago are sealed (+-3d)
         let _ = std::fs::write(
             inc_dir.join(format!("incident-{inc_day_str}-maint.md")),
@@ -870,10 +863,10 @@ mod tests {
         // Loose 2d old gz in root -> should be consolidated to archive/ and kept
         let loose_2d = log_dir.join(format!(
             "auto-gc-{}T000000Z.log.gz",
-            (now - Duration::days(2)).format("%Y%m%d")
+            (now - TimeDelta::days(2)).to_compact_ymd()
         ));
         let _ = std::fs::write(&loose_2d, b"gz-2d");
-        let ft_2d = std::time::SystemTime::from(now - Duration::days(2));
+        let ft_2d = std::time::SystemTime::from(now - TimeDelta::days(2));
         if let Ok(f) = std::fs::File::options().write(true).open(&loose_2d) {
             let _ = f.set_modified(ft_2d);
         }
@@ -885,10 +878,10 @@ mod tests {
             let _ = f.set_modified(ft_10d);
         }
         // Normal 10d old gz (different day far outside +-3d) -> should be evicted (>7d unsealed)
-        let normal_20d_ago = now - Duration::days(20);
+        let normal_20d_ago = now - TimeDelta::days(20);
         let unsealed_20d = log_dir.join(format!(
             "clean-{}T000000Z.log.gz",
-            normal_20d_ago.format("%Y%m%d")
+            normal_20d_ago.to_compact_ymd()
         ));
         let _ = std::fs::write(&unsealed_20d, b"gz-old-normal");
         let ft_20d = std::time::SystemTime::from(normal_20d_ago);

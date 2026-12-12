@@ -886,7 +886,7 @@ pub fn write_distilled_gz(digest: &DistilledDigest, out_gz: &Path) -> Result<()>
     let tmp_path = out_gz.with_extension("tmp");
     {
         let f = File::create(&tmp_path)?;
-        let bw = BufWriter::with_capacity(65_536, f);
+        let bw = BufWriter::with_capacity(maint_core::config::catalog::DEFAULT_IO_BUF_BYTES, f);
         let mut gz = GzEncoder::new(bw, Compression::new(6));
         serde_json::to_writer(&mut gz, digest)?;
         gz.flush()?;
@@ -903,8 +903,11 @@ pub fn write_distilled_gz(digest: &DistilledDigest, out_gz: &Path) -> Result<()>
 /// Read and decode a distilled `.json.gz` capsule back into `DistilledDigest`.
 pub fn read_distilled_gz(in_gz: &Path) -> Result<DistilledDigest> {
     let f = File::open(in_gz)?;
-    let dec = GzDecoder::new(BufReader::with_capacity(65_536, f));
-    let reader = BufReader::with_capacity(65_536, dec);
+    let dec = GzDecoder::new(BufReader::with_capacity(
+        maint_core::config::catalog::DEFAULT_IO_BUF_BYTES,
+        f,
+    ));
+    let reader = BufReader::with_capacity(maint_core::config::catalog::DEFAULT_IO_BUF_BYTES, dec);
     let parsed: DistilledDigest = serde_json::from_reader(reader)?;
     Ok(parsed)
 }

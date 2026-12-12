@@ -5,12 +5,12 @@ use super::orchestrator::{
 };
 use super::probes::{GlobalContextAudit, MagpieMcpAudit, SystemSyncAudit};
 use super::rtk::RtkLeaksAudit;
-use chrono::{DateTime, Utc};
 use maint_core::config::Policy;
 use maint_core::error::Result;
 use maint_core::logging::{parse_utc_datetime as parse_utc_flex, LogLevel, MaintEvent};
 use maint_core::math::round_n;
 use maint_core::sync::write_atomic_utf8;
+use maint_core::UtcTimestamp;
 use maint_win32::os_env::write_maint_event;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -84,7 +84,8 @@ pub fn invoke_context_audit(
     let mut need_run = force_refresh || !ctx_json_path.is_file();
     if !need_run {
         if let Ok(mt) = std::fs::metadata(&ctx_json_path).and_then(|m| m.modified()) {
-            let age_min = (Utc::now() - DateTime::<Utc>::from(mt)).num_seconds() as f64 / 60.0;
+            let age_min =
+                (UtcTimestamp::now() - UtcTimestamp::from(mt)).num_seconds() as f64 / 60.0;
             if age_min > 15.0 {
                 need_run = true;
             }

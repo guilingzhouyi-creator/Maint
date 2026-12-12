@@ -19,7 +19,7 @@ pub struct PeAuditInfo {
 impl PeAuditInfo {
     #[cfg(test)]
     #[must_use]
-    pub const fn is_clean_stripped(&self) -> bool {
+    const fn is_clean_stripped(&self) -> bool {
         self.is_pe32_plus
             && self.pointer_to_symbol_table == 0
             && self.number_of_symbols == 0
@@ -293,6 +293,76 @@ pub fn verify_stripped_pe32_plus(path: &Path) -> Result<PeAuditInfo> {
     Ok(info)
 }
 
+fn contains_split_marker(bytes: &[u8], prefix: &[u8], suffix: &[u8]) -> bool {
+    let Some(&first) = prefix.first() else {
+        return false;
+    };
+    let total = prefix.len() + suffix.len();
+    if bytes.len() < total {
+        return false;
+    }
+    let mut i = 0;
+    let max_start = bytes.len() - total;
+    while i <= max_start {
+        let Some(rel) = bytes[i..=max_start].iter().position(|&b| b == first) else {
+            break;
+        };
+        let pos = i + rel;
+        if bytes[pos..pos + prefix.len()] == *prefix
+            && bytes[pos + prefix.len()..pos + total] == *suffix
+        {
+            return true;
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+/// Inspect raw PE bytes and reject leaked `testing` harness/mock/self-test markers.
+/// Needles are split across `(prefix, suffix)` pairs so this scanner does not embed contiguous marker literals in `.rdata`.
+pub fn inspect_prod_pe_markers(bytes: &[u8], label: &str, is_daemon: bool) -> Result<()> {
+    const COMMON_MARKERS: &[(&[u8], &[u8])] = &[
+        (b"pal::", b"testing"),
+        (b"Fake", b"FileSystem"),
+        (b"Fake", b"Registry"),
+        (b"Fixed", b"ClockPort"),
+        (b"Vec", b"StreamSink"),
+    ];
+    const DAEMON_MARKERS: &[(&[u8], &[u8])] = &[(b"--self", b"-test"), (b"mock_", b"state")];
+
+    for &(pre, suf) in COMMON_MARKERS {
+        if contains_split_marker(bytes, pre, suf) {
+            return Err(MaintError::InvalidConfig(format!(
+                "Production PE `{label}` leaked test/mock marker `{}{}`",
+                String::from_utf8_lossy(pre),
+                String::from_utf8_lossy(suf),
+            )));
+        }
+    }
+    if is_daemon {
+        for &(pre, suf) in DAEMON_MARKERS {
+            if contains_split_marker(bytes, pre, suf) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "Production daemon PE `{label}` leaked test marker `{}{}`",
+                    String::from_utf8_lossy(pre),
+                    String::from_utf8_lossy(suf),
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read an executable from disk and verify zero leaked `testing`/mock/daemon self-test markers without executing it.
+pub fn verify_prod_pe_hygiene(path: &Path, is_daemon: bool) -> Result<()> {
+    let bytes = fs::read(path).map_err(|source| MaintError::IoPath {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let label = path.display().to_string();
+    inspect_prod_pe_markers(&bytes, &label, is_daemon)
+}
+
 fn query_ver_string(buf: &[u32], sub_block: &str) -> Option<String> {
     let query_w = to_wide_nul(sub_block);
     let mut ptr: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -440,5 +510,23 @@ mod tests {
             let ver = read_pe_file_version(cmd_exe);
             assert!(ver.is_some(), "expected FileVersion on cmd.exe");
         }
+    }
+
+    #[test]
+    fn prod_pe_marker_scan_detects_leaked_testing_and_daemon_flags() {
+        let mut clean = synthetic_clean_pe32_plus();
+        assert!(inspect_prod_pe_markers(&clean, "maint.exe", false).is_ok());
+        assert!(inspect_prod_pe_markers(&clean, "maintd-sys.exe", true).is_ok());
+
+        clean.extend_from_slice(b"pal::");
+        clean.extend_from_slice(b"testing");
+        assert!(inspect_prod_pe_markers(&clean, "maint.exe", false).is_err());
+
+        let mut daemon_pe = synthetic_clean_pe32_plus();
+        daemon_pe.extend_from_slice(b"--self");
+        daemon_pe.extend_from_slice(b"-test");
+        // Allowed inside `maint.exe` (probe strings), strictly banned inside daemons.
+        assert!(inspect_prod_pe_markers(&daemon_pe, "maint.exe", false).is_ok());
+        assert!(inspect_prod_pe_markers(&daemon_pe, "maintd-sys.exe", true).is_err());
     }
 }

@@ -446,7 +446,7 @@ impl HostRuleEvaluator {
         } else {
             Some(maint_core::global_regex_pool().get_or_compile(exclude_path_regex)?)
         };
-        let now = chrono::Utc::now();
+        let now = maint_core::UtcTimestamp::now();
         let cutoff_unix = now
             .timestamp()
             .saturating_sub(i64::from(min_age_days) * 86_400)
@@ -577,7 +577,7 @@ impl HostRuleEvaluator {
         if !ev.exists || !ev.is_dir {
             return ev;
         }
-        let now = chrono::Utc::now();
+        let now = maint_core::UtcTimestamp::now();
         let cutoff_ft = if min_age_days > 0 {
             let cutoff_unix = now
                 .timestamp()
@@ -948,7 +948,7 @@ fn is_safe_cache_leaf_name(rel_path: &str) -> bool {
 }
 
 fn find_safe_program_cache_subdir(root: &Path, policy: &Policy) -> Option<(PathBuf, u64)> {
-    const MIN_CACHE_BYTES: u64 = 32 * 1_048_576;
+    const MIN_CACHE_BYTES: u64 = maint_core::config::catalog::DEFAULT_DORMANT_CACHE_MIN_BYTES;
     let mut best_cache: Option<(PathBuf, u64)> = None;
     for sub in maint_core::config::catalog::DEFAULT_SAFE_PROGRAM_CACHE_SUBDIRS {
         let cand = root.join(sub);

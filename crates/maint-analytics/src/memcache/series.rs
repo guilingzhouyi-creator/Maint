@@ -332,9 +332,7 @@ pub(super) fn build_series_and_drivers(
         let Some(hdt) = val_str(hm, "ts").and_then(|s| parse_utc_flex(&s)) else {
             continue;
         };
-        let dm = day_map
-            .entry(hdt.format("%Y-%m-%d").to_string())
-            .or_default();
+        let dm = day_map.entry(hdt.to_ymd()).or_default();
         dm.hist_cnt += 1;
         let h_used = val_f64(hm, "memUsedGb");
         if let Some(mu) = h_used {

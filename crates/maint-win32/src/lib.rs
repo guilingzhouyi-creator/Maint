@@ -134,13 +134,13 @@ pub use os_env::{
     fill_csprng_bytes, hidden_command, is_current_process_admin, metadata_is_reparse_or_symlink,
     resolve_known_folder_path, run_command_bounded, run_command_capture_bounded,
     run_command_in_bounded, run_hidden_capture, set_dir_modified, to_wide_nul, write_maint_event,
-    write_maint_event_meta, write_third_party_component_log_file_only, Win32PrivilegePort,
-    WinKnownFolder, CREATE_NO_WINDOW_FLAG,
+    write_maint_event_meta, write_third_party_component_log_file_only, WinKnownFolder,
+    CREATE_NO_WINDOW_FLAG,
 };
 pub use pal_ports::{init_win32_pal_ports, Win32KernelProbePort, WIN32_KERNEL_PROBE_PORT};
 pub use pe_audit::{
-    inspect_pe_bytes, read_pe_file_version, verify_pe_execution_level, verify_stripped_pe32_plus,
-    PeAuditInfo,
+    inspect_pe_bytes, inspect_prod_pe_markers, read_pe_file_version, verify_pe_execution_level,
+    verify_prod_pe_hygiene, verify_stripped_pe32_plus, PeAuditInfo,
 };
 pub use refs_clone::{clone_file_extents_refs, RefsCloneOutcome};
 pub use reg_helpers::{

@@ -1,5 +1,60 @@
-use super::*;
 use maint_core::capabilities::{build_capability_registry, init_maint_home, ProbeSnapshot};
+use maint_core::{sync::write_atomic_utf8, ExecutionContext, OutPaths, Policy};
+use maint_ops::mcp::{
+    collect_updated_resource_notifications, compute_exposure_context,
+    handle_jsonrpc_value_with_ctx, process_mcp_request_with_subscriptions_and_ctx, tool_defs,
+    McpExposureProfile, McpRequestSession,
+};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::path::Path;
+
+fn handle_jsonrpc_value_with_profile(
+    req: &Value,
+    main_dir: &Path,
+    out_dir: &Path,
+    profile_override: Option<McpExposureProfile>,
+) -> Option<Value> {
+    let mut exec_ctx = ExecutionContext::batch_readonly(
+        req.pointer("/params/_meta/traceId").and_then(Value::as_str),
+        None,
+    );
+    handle_jsonrpc_value_with_ctx(
+        req,
+        main_dir,
+        out_dir,
+        profile_override,
+        None,
+        &mut exec_ctx,
+    )
+}
+
+fn handle_jsonrpc_value(req: &Value, main_dir: &Path, out_dir: &Path) -> Option<Value> {
+    handle_jsonrpc_value_with_profile(req, main_dir, out_dir, None)
+}
+
+fn process_mcp_request_with_subscriptions(
+    req: &Value,
+    main_dir: &Path,
+    out_dir: &Path,
+    profile_override: Option<McpExposureProfile>,
+    subscribed_uris: &mut BTreeSet<String>,
+    last_push_seq: &mut u64,
+) -> (Option<Value>, Vec<Value>) {
+    let mut exec_ctx = ExecutionContext::batch_readonly(
+        req.pointer("/params/_meta/traceId").and_then(Value::as_str),
+        None,
+    );
+    let mut sess = McpRequestSession {
+        main_dir,
+        out_dir,
+        profile_override,
+        cli_schema_fn: None,
+        subscribed_uris,
+        last_push_seq,
+    };
+    process_mcp_request_with_subscriptions_and_ctx(req, &mut sess, &mut exec_ctx)
+}
 
 #[test]
 fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
@@ -1935,20 +1990,6 @@ fn mcp_v2_ui_resources_templates_and_discovery_work() {
 
     let cap = maint_ops::agent_ops::build_capabilities_payload(&home, &out_dir);
     assert!(cap.get("openBus").is_some());
-    let schema = crate::protocol::build_cli_schema(Some("config"));
-    assert!(schema.get("openBus").is_some());
-    assert_eq!(
-        crate::protocol::subcommand_tier("config", "split-local"),
-        "T2_USER_APPROVAL_GATED"
-    );
-    assert_eq!(
-        crate::protocol::subcommand_tier("tasks", "register"),
-        "T2_USER_APPROVAL_GATED"
-    );
-    assert_eq!(
-        crate::protocol::subcommand_tier("tasks", "run"),
-        "T1_USER_AUTO_SAFE"
-    );
 
     let list_mut = handle_jsonrpc_value_with_profile(
         &json!({ "jsonrpc": "2.0", "id": 301, "method": "tools/list" }),
@@ -2013,7 +2054,7 @@ fn mcp_v2_ui_resources_templates_and_discovery_work() {
 
     let log_dir = OutPaths::new(&out_dir).logs_dir();
     let _ = std::fs::create_dir_all(&log_dir);
-    let log_ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let log_ts = maint_core::UtcTimestamp::now().to_iso_z();
     let _ = std::fs::write(
         log_dir.join("maintenance.jsonl"),
         format!(
@@ -2312,14 +2353,6 @@ fn mcp_cluster_ssot_parity_and_bounded_stdio_line() {
             .and_then(Value::as_i64),
         Some(-32602)
     );
-
-    let mut cur = io::Cursor::new(b"0123456789abcdef\n{\"ok\":true}\n".as_slice());
-    let mut line_buf = String::new();
-    let first = read_bounded_stdio_line(&mut cur, &mut line_buf, 8).unwrap_or(None);
-    assert_eq!(first, Some(false));
-    let second = read_bounded_stdio_line(&mut cur, &mut line_buf, 64).unwrap_or(None);
-    assert_eq!(second, Some(true));
-    assert_eq!(line_buf.trim(), "{\"ok\":true}");
 
     // v1.14.2 progressive disclosure (`cluster` + `compact`) & orthogonal `Observe` routes on `maint_observe`
     let obs_compact = handle_jsonrpc_value_with_profile(

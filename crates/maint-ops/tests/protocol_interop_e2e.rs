@@ -12,11 +12,20 @@ use maint_core::{
     ExposurePolicy, ExposureTier, MaintError, McpBackendEngine, McpToolProjection, Policy,
     StreamFrameKind, VecStreamSink, MCP_TOOL_CATALOG, OPEN_BUS_CLOUD_EVENT_TYPES, OPEN_BUS_ROUTES,
 };
-use maint_ops::mcp::{handle_jsonrpc_value, McpControlBackend};
+use maint_ops::mcp::{handle_jsonrpc_value_with_ctx, McpControlBackend};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+
+fn handle_jsonrpc_value(req: &Value, main_dir: &Path, out_dir: &Path) -> Option<Value> {
+    let mut exec_ctx = ExecutionContext::batch_readonly(
+        req.pointer("/params/_meta/traceId").and_then(Value::as_str),
+        None,
+    );
+    handle_jsonrpc_value_with_ctx(req, main_dir, out_dir, None, None, &mut exec_ctx)
+}
 
 #[test]
 fn protocol_ssot_parity() {

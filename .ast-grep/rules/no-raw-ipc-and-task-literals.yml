@@ -1,0 +1,22 @@
+id: no-raw-ipc-and-task-literals
+language: Rust
+severity: error
+message: "Hardcoded Maint named-pipe or Scheduled Task path literal; use `maint_core::config::catalog::{DEFAULT_DIGEST_PIPE_NAME, TASK_PATH_*}`."
+note: "Centralize named pipes and Scheduled Task paths in `maint_core::config::catalog`."
+files:
+  - "crates/*/src/**/*.rs"
+ignores:
+  - "crates/maint-core/src/config/catalog/**/*.rs"
+  - "crates/maint-dev/**/*.rs"
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  kind: string_literal
+  regex: "^r?\"(\\\\\\\\\\.\\\\pipe\\\\Maint|\\\\Maint-[A-Z]|(Local|Global)\\\\Maint-)"
+  not:
+    inside:
+      kind: mod_item
+      has:
+        field: name
+        regex: "^tests$"
+      stopBy: end

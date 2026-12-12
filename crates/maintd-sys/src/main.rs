@@ -372,7 +372,7 @@ fn main() {
     let started_at = Instant::now();
     let state_path = out_dir.join(maint_core::config::catalog::REL_DAEMON_SYS_STATE);
     let (boot_dt, _, _) = query_os_boot_and_uptime();
-    let boot_time_utc = boot_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let boot_time_utc = boot_dt.to_iso_z();
     let prev_sys = read_prev_daemon_meta(&state_path);
     let last_clean_shutdown_utc = prev_sys.last_clean_shutdown_utc;
     if prev_sys.clean_shutdown == Some(false) {
@@ -1083,7 +1083,11 @@ fn main() {
             }
         }
         if last_hb.elapsed().as_secs() >= hb_sec {
-            let up_ok = test_socks5_upstream("127.0.0.1", upstream_port, 400);
+            let up_ok = test_socks5_upstream(
+                maint_core::config::catalog::LOOPBACK_IPV4,
+                upstream_port,
+                probe_timeout,
+            );
             append_svc_log(
                 &svc_log,
                 "INFO",

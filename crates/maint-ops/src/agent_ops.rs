@@ -10,8 +10,6 @@ use maint_core::sync::read_json_no_bom;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-#[cfg(test)]
-pub use maint_win32::canonical_daemon_bin_name;
 pub use maint_win32::{
     build_daemon_status_payload, discover_resident_daemons, trigger_daemon_reload_and_verify,
 };

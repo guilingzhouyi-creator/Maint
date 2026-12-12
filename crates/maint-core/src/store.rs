@@ -1,7 +1,7 @@
 use crate::arena::FastHashMap;
 use crate::error::Result;
 use crate::sync::{path_mutex_name, write_atomic_bytes, write_atomic_utf8};
-use chrono::{DateTime, Utc};
+use crate::utc_time::UtcTimestamp;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::fs::{self, File, OpenOptions};
@@ -674,9 +674,9 @@ where
     }
 
     /// Drop items older than `cutoff_utc` (returning count removed) and rewrite atomically if changed.
-    pub fn prune_by_age<F>(&self, cutoff_utc: DateTime<Utc>, extract_ts: F) -> Result<usize>
+    pub fn prune_by_age<F>(&self, cutoff_utc: UtcTimestamp, extract_ts: F) -> Result<usize>
     where
-        F: Fn(&T) -> Option<DateTime<Utc>>,
+        F: Fn(&T) -> Option<UtcTimestamp>,
     {
         if !self.path.is_file() {
             return Ok(0);
@@ -698,13 +698,13 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use crate::utc_time::TimeDelta;
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     struct SampleRow {
         id: u32,
-        ts: DateTime<Utc>,
+        ts: UtcTimestamp,
     }
 
     #[test]
@@ -714,11 +714,11 @@ mod tests {
         let Some(td) = dir else { return };
         let path = td.path().join("rolling.jsonl");
         let store = RollingStore::<SampleRow>::new(&path, 3);
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
 
         for id in 1..=5 {
             let ts = if id <= 2 {
-                now - Duration::days(10)
+                now - TimeDelta::days(10)
             } else {
                 now
             };
@@ -736,12 +736,12 @@ mod tests {
             .write_capped(&[
                 SampleRow {
                     id: 1,
-                    ts: now - Duration::days(5)
+                    ts: now - TimeDelta::days(5)
                 },
                 SampleRow { id: 2, ts: now },
             ])
             .is_ok());
-        let removed = store2.prune_by_age(now - Duration::days(1), |r| Some(r.ts));
+        let removed = store2.prune_by_age(now - TimeDelta::days(1), |r| Some(r.ts));
         assert_eq!(removed.ok(), Some(1));
         assert_eq!(
             store2.read_all().iter().map(|r| r.id).collect::<Vec<_>>(),

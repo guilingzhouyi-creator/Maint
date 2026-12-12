@@ -7,7 +7,7 @@ use crate::rules::{
     eval_aged_entries, eval_keep_newest_subdirs, eval_versioned_subdirs, eval_zombie_empty_dirs,
     glob_match_ci, resolve_origin_path, HostPathEnv, PathOriginSpec, RuleMatcherSpec,
 };
-use chrono::{DateTime, Duration, Utc};
+use crate::utc_time::{TimeDelta, UtcTimestamp};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -80,14 +80,14 @@ fn dir_logical_size_pal(fs: &dyn FileSystemPort, dir: &Path) -> u64 {
     tot
 }
 
-fn entry_age_days(now: DateTime<Utc>, modified: DateTime<Utc>) -> f64 {
+fn entry_age_days(now: UtcTimestamp, modified: UtcTimestamp) -> f64 {
     let secs = (now - modified).num_seconds().max(0) as f64;
     (secs / 86_400.0 * 10.0).round() / 10.0
 }
 
 struct AgedLogsEvalCtx<'a> {
     fs: &'a dyn FileSystemPort,
-    now: DateTime<Utc>,
+    now: UtcTimestamp,
     dir: &'a Path,
     extensions: &'a [String],
     min_size_bytes: u64,
@@ -107,7 +107,7 @@ fn eval_aged_logs_and_backups_pal(ctx: AgedLogsEvalCtx<'_>, out: &mut ProbeEvalu
         exclude_rx,
         is_protected,
     } = ctx;
-    let cutoff = now - Duration::days(i64::from(min_age_days));
+    let cutoff = now - TimeDelta::days(i64::from(min_age_days));
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
         let Ok(entries) = fs.read_dir_entries(&cur) else {
@@ -162,7 +162,7 @@ fn eval_aged_logs_and_backups_pal(ctx: AgedLogsEvalCtx<'_>, out: &mut ProbeEvalu
 
 struct GlobFilesEvalCtx<'a> {
     fs: &'a dyn FileSystemPort,
-    now: DateTime<Utc>,
+    now: UtcTimestamp,
     dir: &'a Path,
     patterns: &'a [String],
     exclude_patterns: &'a [String],
@@ -182,7 +182,7 @@ fn eval_glob_files_pal(ctx: GlobFilesEvalCtx<'_>, out: &mut ProbeEvaluation) {
         recursive,
         is_protected,
     } = ctx;
-    let cutoff = now - Duration::days(i64::from(min_age_days));
+    let cutoff = now - TimeDelta::days(i64::from(min_age_days));
     let mut stack = vec![dir.to_path_buf()];
     while let Some(cur) = stack.pop() {
         let Ok(entries) = fs.read_dir_entries(&cur) else {
@@ -538,11 +538,11 @@ pub fn evaluate_rule_matcher_pure_with_opts(
 mod tests {
     use super::*;
     use crate::pal::testing::{FakeFileSystem, FixedClockPort};
-    use chrono::TimeZone;
+    use crate::utc_time::CivilDate;
 
     #[test]
     fn aged_logs_and_backups_measures_only_matching_aged_extensions() {
-        let now = Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).single();
+        let now = CivilDate::from_ymd_opt(2026, 12, 2).and_then(|d| d.and_hms_utc(12, 0, 0, 0));
         let Some(now_dt) = now else { return };
         let fs = FakeFileSystem::new();
         fs.insert_dir_entry(
@@ -550,21 +550,21 @@ mod tests {
             "old.log",
             false,
             4096,
-            now_dt - Duration::days(10),
+            now_dt - TimeDelta::days(10),
         );
         fs.insert_dir_entry(
             Path::new(r"C:\TempLogs"),
             "fresh.log",
             false,
             10_000,
-            now_dt - Duration::days(1),
+            now_dt - TimeDelta::days(1),
         );
         fs.insert_dir_entry(
             Path::new(r"C:\TempLogs"),
             "keep.dat",
             false,
             20_000,
-            now_dt - Duration::days(20),
+            now_dt - TimeDelta::days(20),
         );
         let clock = FixedClockPort::new(now_dt);
         let env = HostPathEnv::default();
@@ -591,21 +591,21 @@ mod tests {
             "sub",
             true,
             0,
-            now_dt - Duration::days(10),
+            now_dt - TimeDelta::days(10),
         );
         fs.insert_dir_entry(
             Path::new(r"C:\TempLogs\sub"),
             "dump_01.dmp",
             false,
             8192,
-            now_dt - Duration::days(10),
+            now_dt - TimeDelta::days(10),
         );
         fs.insert_dir_entry(
             Path::new(r"C:\TempLogs"),
             "keep_active.log",
             false,
             2048,
-            now_dt - Duration::days(10),
+            now_dt - TimeDelta::days(10),
         );
         let glob_matcher = RuleMatcherSpec::GlobFiles {
             patterns: vec!["*.log".to_owned(), "*.dmp".to_owned()],

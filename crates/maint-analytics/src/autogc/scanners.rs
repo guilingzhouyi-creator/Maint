@@ -1,10 +1,9 @@
 use crate::clean_catalog::resolve_toolchain_store_dirs_with_env;
 pub(crate) use crate::clean_catalog::resolve_toolchain_store_roots_with_env;
 pub use crate::shared::{evaluate_dev_watermark, evaluate_watched_data_drives};
-use chrono::{DateTime, Duration, Utc};
 use maint_core::config::{expand_env_vars, AutoGcCfg, Policy};
 use maint_core::math::round_n;
-use maint_core::FastHashSet;
+use maint_core::{FastHashSet, TimeDelta, UtcTimestamp};
 use maint_win32::filesystem_ntfs::{
     filetime_to_datetime_utc, get_dir_stats_kernel, get_dir_stats_kernel_simple, is_file_locked,
     list_top_level_entries_win32, walk_kernel_tree_dyn, walk_kernel_tree_with, DirVisitSink,
@@ -488,10 +487,10 @@ fn file_age_days(p: &Path) -> f64 {
         .metadata()
         .ok()
         .and_then(|m| m.modified().ok())
-        .map(DateTime::<Utc>::from)
-        .unwrap_or_else(Utc::now);
+        .map(UtcTimestamp::from)
+        .unwrap_or_else(UtcTimestamp::now);
     round_n(
-        ((Utc::now() - dt).num_seconds().max(0) as f64) / 86_400.0,
+        ((UtcTimestamp::now() - dt).num_seconds().max(0) as f64) / 86_400.0,
         1,
     )
 }
@@ -1216,12 +1215,12 @@ pub(super) fn resolve_bucket_workspace_hint(
     resolve_bucket_workspace_hint_with_crates(bucket, projects, dev_drive_low).0
 }
 
-pub(super) fn latest_write_age_days(dir: &Path, max_depth: usize) -> (f64, DateTime<Utc>) {
-    let mut newest: Option<DateTime<Utc>> = dir
+pub(super) fn latest_write_age_days(dir: &Path, max_depth: usize) -> (f64, UtcTimestamp) {
+    let mut newest: Option<UtcTimestamp> = dir
         .symlink_metadata()
         .ok()
         .and_then(|m| m.modified().ok())
-        .map(DateTime::<Utc>::from);
+        .map(UtcTimestamp::from);
     if max_depth > 0 {
         let max_ft = std::sync::atomic::AtomicU64::new(0);
         walk_kernel_tree_dyn(
@@ -1248,8 +1247,8 @@ pub(super) fn latest_write_age_days(dir: &Path, max_depth: usize) -> (f64, DateT
             }
         }
     }
-    let dt = newest.unwrap_or_else(Utc::now);
-    let age_days = ((Utc::now() - dt).num_seconds().max(0) as f64) / 86_400.0;
+    let dt = newest.unwrap_or_else(UtcTimestamp::now);
+    let age_days = ((UtcTimestamp::now() - dt).num_seconds().max(0) as f64) / 86_400.0;
     (round_n(age_days, 1), dt)
 }
 
@@ -1261,7 +1260,9 @@ pub(super) fn is_bucket_locked(dir: &Path, cargo_busy: bool) -> bool {
     if lock_f.is_file() && is_file_locked(&lock_f) {
         return true;
     }
-    let pm = dir.join("debug").join("rust-analyzer-proc-macro-srv.exe");
+    let pm = dir
+        .join("debug")
+        .join(maint_core::config::catalog::EXE_RUST_ANALYZER_PROC_MACRO_SRV);
     if pm.is_file() && is_file_locked(&pm) {
         return true;
     }
@@ -1277,19 +1278,19 @@ pub fn collect_redundant_incremental_sessions(
 ) -> (u64, Vec<PathBuf>) {
     let mut victims: Vec<PathBuf> = Vec::new();
     let keep_n = keep_per_crate.max(1);
-    let cutoff = Utc::now() - Duration::seconds((min_age_hours.max(0.0) * 3600.0) as i64);
-    let tmp_cutoff = Utc::now() - Duration::hours(24);
+    let cutoff = UtcTimestamp::now() - TimeDelta::seconds((min_age_hours.max(0.0) * 3600.0) as i64);
+    let tmp_cutoff = UtcTimestamp::now() - TimeDelta::hours(24);
 
     fn collect_incremental_from_dir(
         incr_dir: &Path,
-        cutoff: DateTime<Utc>,
+        cutoff: UtcTimestamp,
         keep_n: usize,
         victims: &mut Vec<PathBuf>,
     ) {
         if !incr_dir.is_dir() {
             return;
         }
-        let mut by_crate: BTreeMap<String, Vec<(DateTime<Utc>, PathBuf)>> = BTreeMap::new();
+        let mut by_crate: BTreeMap<String, Vec<(UtcTimestamp, PathBuf)>> = BTreeMap::new();
         if let Ok(rd_sess) = fs::read_dir(incr_dir) {
             for ent in rd_sess.flatten() {
                 if ent
@@ -1308,8 +1309,8 @@ pub fn collect_redundant_incremental_sessions(
                     .metadata()
                     .ok()
                     .and_then(|m| m.modified().ok())
-                    .map(DateTime::<Utc>::from)
-                    .unwrap_or_else(Utc::now);
+                    .map(UtcTimestamp::from)
+                    .unwrap_or_else(UtcTimestamp::now);
                 by_crate.entry(stem).or_default().push((dt, sp));
             }
         }
@@ -1339,8 +1340,8 @@ pub fn collect_redundant_incremental_sessions(
                     .metadata()
                     .ok()
                     .and_then(|m| m.modified().ok())
-                    .map(DateTime::<Utc>::from)
-                    .unwrap_or_else(Utc::now);
+                    .map(UtcTimestamp::from)
+                    .unwrap_or_else(UtcTimestamp::now);
                 if dt < tmp_cutoff {
                     victims.push(ent.path());
                 }
@@ -1388,7 +1389,7 @@ pub(super) fn collect_sccache_lru_candidates(
     if !root.is_dir() {
         return (0, 0, Vec::new());
     }
-    let cutoff = Utc::now() - Duration::seconds((min_age_hours * 3600.0) as i64);
+    let cutoff = UtcTimestamp::now() - TimeDelta::seconds((min_age_hours * 3600.0) as i64);
     let cutoff_ft = maint_core::unix_secs_to_filetime_100ns(cutoff.timestamp().max(0));
     let mut total_bytes = 0u64;
     let mut top_cold: Vec<(i64, u64, PathBuf)> = Vec::new();
@@ -1409,7 +1410,7 @@ pub(super) fn collect_sccache_lru_candidates(
                     let len = meta.len();
                     total_bytes = total_bytes.saturating_add(len);
                     if let Ok(mt) = meta.modified() {
-                        let dt: DateTime<Utc> = mt.into();
+                        let dt: UtcTimestamp = mt.into();
                         if dt < cutoff {
                             top_cold.push((dt.timestamp(), len, p));
                         }

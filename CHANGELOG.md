@@ -7,7 +7,26 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- **Zero-Dependency `maint_core::utc_time` & Fuzz Target (`maint-core`, `fuzz/`)**:
+  - Added Pure-Rust zero-dependency UTC/civil date-time engine (`UtcTimestamp`, `TimeDelta`, `CivilDate`, `CivilDateTime`, `OffsetDateTime`, `Weekday`, `parse_rfc3339`, `format_local_rfc3339_from_civil`) and registered `fuzz_utc_time` in `fuzz/Cargo.toml`.
+- **Static PE Test-Marker Hygiene & SSOT/AST Enforcement (`maint-win32`, `maint-ops`, `maint-dev`, `.ast-grep/rules/`)**:
+  - Added static PE `.rdata`/byte-marker hygiene auditing (`inspect_prod_pe_markers`, `verify_prod_pe_hygiene`) blocking test/sandbox/mock symbols inside production binaries and wired it into `maint deploy` staging and `maint verify-prod`.
+  - Added 5 `.ast-grep/rules/*.yml` structural rules (`no-raw-catalog-filenames`, `no-raw-system-exe-literals`, `no-raw-ipc-and-task-literals`, `no-raw-io-buf-64k`, `no-raw-registry-subkeys`) and compat rule `T13` (`SSOT_CONSTANT_BYPASS`).
+
+### Security
+- **Complete `chrono` & `parking_lot` Removal (`Cargo.toml`, `Cargo.lock`, `deny.toml`, `.cargo/audit.toml`, `osv-scanner.toml`, `.github/workflows/ci.yml`, `justfile`)**:
+  - Migrated all 9 workspace crates off `chrono 0.4` and `parking_lot`, shrinking `Cargo.lock` to `93` dependencies, removing all `"RUSTSEC-2026-0543"` advisory ignores, and adding transitive `chrono`/`parking_lot`/`tempfile` isolation gates in CI, `justfile`, and `maint-dev git`.
+
+### Fixed
+- **MCP & Open Bus Protocol Alignment & Streaming (`maint-analytics`, `maint-ops`, `maint-cli`, `maint-core`)**:
+  - Upgraded Open Bus `POST /mcp` (`Accept: text/event-stream`) to true `Transfer-Encoding: chunked` SSE streaming (`event: progress` + `event: message` via `McpHttpPostCtx`).
+  - Added `"companion_logs"` to the `maint_extensions` read-only allowlist, aligned `maint_observe(action="audit")` `cachedOnly` semantics across Stdio and Open Bus, forwarded `total` in `McpStdioProgressSink`, wired `ExecutionContext` cancellation/progress across long-running MCP tools, and added `maint://telemetry/otlp-logs`.
+
 ### Changed
+- **Production vs Test Boundary Separation & Telemetry Facade Deduplication (`maint-core`, `maint-analytics`, `maint-ops`, `maint-cli`, `maint-dev`, `maintd-user`)**:
+  - Renamed `TempSandboxDir` -> `TempStageDir` for release/deploy staging, migrated 12 test suites to `tempfile::tempdir()`, extracted monolithic inline test suites into `crates/maint-cli/tests/mcp_server_tests.rs` and `maint-analytics/src/{audit,autogc,governor}/tests.rs`, removed dead PAL/stream/MCP wrappers, and gated `VecStreamSink` under `testing`.
+  - Generated Stdio MCP resources/templates from `mcp_contract::canonical_open_bus_resources*` SSOT and deduplicated `handle_maint_reports` onto `facade::query_telemetry_report` via `SqlSessionLedgerProvider`.
 - **Unified Config SSOT, Preflight Gate Parity & Daemon/Win32 Test Coverage (`maint-core`, `maint-ops`, `maint-dev`, `maintd-user`, `maintd-sys`, `maint-win32`)**:
   - Replaced remaining literal config relative paths across `ConfigDomainSpec`, `HomePaths::catalog_overrides`, and `config_doctor` with `maint_core::config::catalog` constants (`FILE_CATALOG_OVERRIDES_JSON`, `REL_*`, `FILE_THIRD_PARTY_EXTENSIONS_JSON`).
   - Aligned `maint-dev git preflight` with `justfile` and `.github/workflows/ci.yml` across 8-matrix Clippy, all 8 `cargo tree --locked --edges normal` isolation assertions, shared repo scan/LF helpers (`should_skip_repo_scan_dir`), `advisory-ignore-parity` (`deny.toml` / `.cargo/audit.toml` / `osv-scanner.toml`), and native Rust `lf-line-endings` validation.

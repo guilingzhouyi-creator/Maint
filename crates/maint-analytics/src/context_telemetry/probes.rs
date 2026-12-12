@@ -809,9 +809,9 @@ pub struct SystemSyncAudit {
 
 #[must_use]
 pub fn audit_system_and_gc_state(out_dir: &Path) -> SystemSyncAudit {
-    let rep_dir = out_dir.join("reports");
-    let ag_p = rep_dir.join("autogc-latest.json");
-    let au_p = rep_dir.join("audit-latest.json");
+    let op = maint_core::OutPaths::new(out_dir);
+    let ag_p = op.autogc_latest_json();
+    let au_p = op.audit_latest_json();
     let mut info = SystemSyncAudit {
         autogc_present: ag_p.is_file(),
         audit_present: au_p.is_file(),

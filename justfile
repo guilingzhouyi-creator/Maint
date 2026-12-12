@@ -57,14 +57,14 @@ compat-diff base="origin/main":
 isolation-audit:
     cargo metadata --format-version 1 --locked --no-deps | Out-Null
     cargo test -p maint-dev compat --quiet
-    cargo tree --locked -p maint-core --all-features --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(windows|windows-sys|winreg) ' | ForEach-Object { throw "maint-core leaked OS dep: $_" }
-    cargo tree --locked -p maint-analytics --no-default-features --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|regex) ' | ForEach-Object { throw "maint-analytics(minimal) leaked dep: $_" }
-    cargo tree --locked -p maintd-user --no-default-features --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|parking_lot|regex) ' | ForEach-Object { throw "maintd-user(minimal) leaked dep: $_" }
-    cargo tree --locked -p maintd-user --features mimalloc-alloc --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|parking_lot|regex) ' | ForEach-Object { throw "maintd-user leaked dep: $_" }
-    cargo tree --locked -p maintd-sys --all-features --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-analytics|maint-sessions|rusqlite|rayon|zstd|ruzstd|blake3) ' | ForEach-Object { throw "maintd-sys leaked dep: $_" }
-    cargo tree --locked -p maintd-sys --features mimalloc-alloc --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-analytics|maint-sessions|rusqlite|rayon|zstd|ruzstd|blake3|regex) ' | ForEach-Object { throw "maintd-sys(prod) leaked dep: $_" }
-    cargo tree --locked -p maint-ops --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-cli|maint-dev|ruzstd) ' | ForEach-Object { throw "maint-ops leaked dep: $_" }
-    cargo tree --locked -p maint-cli --features mimalloc-alloc --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-dev|parking_lot|ruzstd) ' | ForEach-Object { throw "maint-cli leaked dep: $_" }
+    cargo tree --locked -p maint-core --all-features --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(windows|windows-sys|winreg|parking_lot|tempfile|chrono) ' | ForEach-Object { throw "maint-core leaked OS dep: $_" }
+    cargo tree --locked -p maint-analytics --no-default-features --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|parking_lot|regex|tempfile|chrono) ' | ForEach-Object { throw "maint-analytics(minimal) leaked dep: $_" }
+    cargo tree --locked -p maintd-user --no-default-features --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|parking_lot|regex|tempfile|chrono) ' | ForEach-Object { throw "maintd-user(minimal) leaked dep: $_" }
+    cargo tree --locked -p maintd-user --features mimalloc-alloc --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|parking_lot|regex|tempfile|chrono) ' | ForEach-Object { throw "maintd-user leaked dep: $_" }
+    cargo tree --locked -p maintd-sys --all-features --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-analytics|maint-sessions|rusqlite|rayon|zstd|ruzstd|blake3|parking_lot|tempfile|chrono) ' | ForEach-Object { throw "maintd-sys leaked dep: $_" }
+    cargo tree --locked -p maintd-sys --features mimalloc-alloc --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-analytics|maint-sessions|rusqlite|rayon|zstd|ruzstd|blake3|regex|parking_lot|tempfile|chrono) ' | ForEach-Object { throw "maintd-sys(prod) leaked dep: $_" }
+    cargo tree --locked -p maint-ops --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-cli|maint-dev|parking_lot|ruzstd|tempfile|chrono) ' | ForEach-Object { throw "maint-ops leaked dep: $_" }
+    cargo tree --locked -p maint-cli --features mimalloc-alloc --edges normal --prefix none --format "{p}" | Select-String -Pattern '^(maint-dev|parking_lot|ruzstd|tempfile|chrono) ' | ForEach-Object { throw "maint-cli leaked dep: $_" }
     if (Get-Command cargo-machete -ErrorAction SilentlyContinue) { cargo machete --skip-target-dir }
     if ((Test-Path sgconfig.yml) -and (Get-Command ast-grep -ErrorAction SilentlyContinue)) { ast-grep scan --error }
 

@@ -13,13 +13,13 @@ use crate::autogc::scanners::{
     collect_sccache_lru_candidates, discover_cargo_registry_src_roots, prune_gradle_old_versions,
     scan_dormant_tools, scan_r_drive_breakdown_skip, sccache_cap_for_watermark, DiscoveredProject,
 };
-use chrono::Utc;
 use maint_core::config::catalog::{
     ACTION_KIND_CARGO_SWEEP, ACTION_KIND_COMPACT_NTFS_PATHS, ACTION_KIND_NONE,
     ACTION_KIND_REMOVE_DIR,
 };
 use maint_core::config::{or_pos_usize, AutoGcCfg, Policy};
 use maint_core::math::round_n;
+use maint_core::UtcTimestamp;
 use maint_win32::filesystem_ntfs::get_dir_stats_kernel_simple;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -498,8 +498,8 @@ fn collect_cold_wof_and_sparse(
     let cutoff_ft = if min_cold_age_days <= 0.0 {
         u64::MAX
     } else {
-        let cutoff_unix =
-            Utc::now().timestamp() - (min_cold_age_days * 86_400.0).round().max(0.0) as i64;
+        let cutoff_unix = UtcTimestamp::now().timestamp()
+            - (min_cold_age_days * 86_400.0).round().max(0.0) as i64;
         (cutoff_unix.max(0) as u64)
             .saturating_add(11_644_473_600)
             .saturating_mul(10_000_000)
@@ -638,7 +638,7 @@ fn collect_dedup_candidates(
                     root: target_root,
                     min_kb: 256,
                     dry_run: true,
-                    cache_dir: Some(out_dir.join("state")),
+                    cache_dir: Some(maint_core::OutPaths::new(out_dir).state_dir()),
                     ..Default::default()
                 },
             ) {
@@ -846,10 +846,10 @@ fn collect_ai_agent_log_candidates(
             let b = st.logical_bytes;
             let (age, dt) = if st.max_write_ft > 0 {
                 let dt = maint_win32::filetime_to_datetime_utc(st.max_write_ft);
-                let age = ((Utc::now() - dt).num_seconds().max(0) as f64) / 86_400.0;
+                let age = ((UtcTimestamp::now() - dt).num_seconds().max(0) as f64) / 86_400.0;
                 (age, dt)
             } else {
-                (0.0, Utc::now())
+                (0.0, UtcTimestamp::now())
             };
             if age >= min_days && b > 5 * 1024 * 1024 {
                 let id = state.alloc_id();
@@ -867,7 +867,7 @@ fn collect_ai_agent_log_candidates(
                     reclaimable_bytes: b,
                     safe_auto: true,
                     locked: false,
-                    reason: format!("已停用工具日志(最近写入: {})", dt.format("%Y-%m-%dZ")),
+                    reason: format!("已停用工具日志(最近写入: {})", dt.to_date_z()),
                     action_kind: "RemoveDir",
                     action_meta: json!({ "targetDir": log_dir.display().to_string() }),
                 }));
@@ -905,7 +905,7 @@ fn collect_dormant_and_ecosystem_candidates(
                 reason: format!(
                     "只报不自动删; 已闲置 {} 天(最近写入: {})",
                     d.age_days,
-                    d.dt.format("%Y-%m-%dZ")
+                    d.dt.to_date_z()
                 ),
                 action_kind: "None",
                 action_meta: json!({ "scope": d.scope, "ageDays": d.age_days }),

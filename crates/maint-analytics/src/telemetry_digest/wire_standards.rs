@@ -298,15 +298,15 @@ fn curve_to_otlp_metric(
 /// Build an OpenTelemetry OTLP/HTTP JSON (`v1` `ExportMetricsServiceRequest`) payload cleanly without heavy proto crates.
 #[must_use]
 pub fn build_otlp_metrics_json(d: &MaintTelemetryDigestV1) -> Value {
-    let start_time_nano = chrono::DateTime::parse_from_rfc3339(&d.window.from_utc)
-        .ok()
-        .and_then(|dt| dt.timestamp_nanos_opt())
-        .unwrap_or(0)
+    let start_time_nano = parse_utc_datetime(&d.window.from_utc)
+        .map_or(0i128, |dt| {
+            i128::from(dt.timestamp()) * 1_000_000_000 + i128::from(dt.timestamp_subsec_nanos())
+        })
         .to_string();
-    let time_nano = chrono::DateTime::parse_from_rfc3339(&d.generated_at_utc)
-        .ok()
-        .and_then(|dt| dt.timestamp_nanos_opt())
-        .unwrap_or(0)
+    let time_nano = parse_utc_datetime(&d.generated_at_utc)
+        .map_or(0i128, |dt| {
+            i128::from(dt.timestamp()) * 1_000_000_000 + i128::from(dt.timestamp_subsec_nanos())
+        })
         .to_string();
     let wk = &d.window.kind;
     let mut metrics: Vec<Value> = vec![
@@ -445,7 +445,8 @@ fn collect_otlp_log_records(
     if lines.is_empty() {
         return Vec::new();
     }
-    let cutoff = chrono::Utc::now() - chrono::Duration::hours(hours.clamp(1, 24 * 30));
+    let cutoff =
+        maint_core::UtcTimestamp::now() - maint_core::TimeDelta::hours(hours.clamp(1, 24 * 30));
     let mut records = Vec::new();
     for raw in lines.into_iter().rev() {
         if raw.trim().is_empty() {
@@ -494,7 +495,9 @@ fn collect_otlp_log_records(
             attrs.push(otlp_attr("maint.parent_op_id", pid));
         }
 
-        let time_nano = dt.timestamp_nanos_opt().unwrap_or(0).to_string();
+        let time_nano = (i128::from(dt.timestamp()) * 1_000_000_000
+            + i128::from(dt.timestamp_subsec_nanos()))
+        .to_string();
         let mut rec = serde_json::Map::new();
         rec.insert("timeUnixNano".to_owned(), json!(time_nano));
         rec.insert("severityNumber".to_owned(), json!(sev_num));
@@ -567,14 +570,20 @@ pub fn build_telemetry_asyncapi_3_0_with(http_host: &str, pipe_name: &str) -> St
         .trim()
         .trim_start_matches("http://")
         .trim_start_matches("https://");
+    let eff_host_owned;
     let eff_host = if clean_host.is_empty() {
-        "127.0.0.1:34020"
+        eff_host_owned = format!(
+            "{}:{}",
+            maint_core::config::DEFAULT_DIGEST_SSE_BIND,
+            maint_core::config::DEFAULT_DIGEST_SSE_PORT
+        );
+        eff_host_owned.as_str()
     } else {
         clean_host
     };
     let clean_pipe = pipe_name.trim();
     let eff_pipe = if clean_pipe.is_empty() {
-        r"\\.\pipe\MaintTelemetryV1"
+        maint_core::config::DEFAULT_DIGEST_PIPE_NAME
     } else {
         clean_pipe
     };
@@ -681,8 +690,10 @@ components:\n\
 /// Emit an AsyncAPI 3.0 contract describing all push/streaming/pull channels exposed by Maint kernel.
 #[must_use]
 pub fn build_telemetry_asyncapi_3_0() -> String {
-    build_telemetry_asyncapi_3_0_with(
-        "127.0.0.1:34020",
-        maint_core::config::DEFAULT_DIGEST_PIPE_NAME,
-    )
+    let default_host = format!(
+        "{}:{}",
+        maint_core::config::DEFAULT_DIGEST_SSE_BIND,
+        maint_core::config::DEFAULT_DIGEST_SSE_PORT
+    );
+    build_telemetry_asyncapi_3_0_with(&default_host, maint_core::config::DEFAULT_DIGEST_PIPE_NAME)
 }

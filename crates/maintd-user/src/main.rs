@@ -11,7 +11,6 @@ mod state;
 mod task_watch;
 mod tz_proxy_tick;
 
-use chrono::Utc;
 use cli::{run_windowless_maint_exec, Args};
 use governor_tick::{tick_background_workers, tick_probes_and_telemetry};
 use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
@@ -21,6 +20,7 @@ use maint_core::config::catalog::{
 };
 use maint_core::discovery::resolve_maint_home;
 use maint_core::now_iso_utc;
+use maint_core::{TimeDelta, UtcTimestamp};
 use maint_win32::daemon_rt::create_named_event_or_exit;
 use maint_win32::network_win::{
     append_user_log_for_home, invalidate_winhttp_sessions, IpInterfaceWatcher,
@@ -107,7 +107,7 @@ fn main() {
     st.has_dir_watch = main_cfg_watch.is_some();
     maint_win32::os_env::enable_daemon_async_logging_with(&st.observability);
     while !stop_requested() {
-        let now_wall = Utc::now();
+        let now_wall = UtcTimestamp::now();
         let wall_jump_sec = (now_wall - st.last_loop_wall).num_seconds();
         st.last_loop_wall = now_wall;
         let wall_wake = wall_jump_sec
@@ -133,9 +133,9 @@ fn main() {
                 "INFO",
                 &format!("power_resume reconciled jump_sec={wall_jump_sec} wake_ts={w_iso}"),
             );
-            st.last_geo_wall = now_wall - chrono::Duration::seconds(st.geo_poll_sec as i64 + 1);
+            st.last_geo_wall = now_wall - TimeDelta::seconds(st.geo_poll_sec as i64 + 1);
             st.wall_next_gov_at =
-                now_wall + chrono::Duration::seconds(DEFAULT_USER_BOOT_GOV_DELAY_SEC as i64);
+                now_wall + TimeDelta::seconds(DEFAULT_USER_BOOT_GOV_DELAY_SEC as i64);
             st.next_gov_at =
                 Instant::now() + std::time::Duration::from_secs(DEFAULT_USER_BOOT_GOV_DELAY_SEC);
         }

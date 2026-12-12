@@ -1,0 +1,33 @@
+id: no-raw-system-exe-literals
+language: Rust
+severity: error
+message: "Hardcoded system executable literal in command wrapper; use `maint_core::config::catalog::EXE_*`."
+note: "Use `EXE_WSL`, `EXE_DISM`, `EXE_DISKPART`, `EXE_GIT`, `EXE_NETSH`, `EXE_REG`, `EXE_SCHTASKS`, `EXE_PYTHON`, `EXE_RUSTC`, etc."
+files:
+  - "crates/*/src/**/*.rs"
+ignores:
+  - "crates/maint-core/src/config/catalog/**/*.rs"
+  - "crates/maint-dev/**/*.rs"
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  any:
+    - pattern: hidden_command($BIN)
+    - pattern: run_command_bounded($BIN, $$$)
+    - pattern: run_command_capture_bounded($BIN, $$$)
+    - pattern: maint_win32::hidden_command($BIN)
+    - pattern: maint_win32::run_command_bounded($BIN, $$$)
+    - pattern: maint_win32::run_command_capture_bounded($BIN, $$$)
+    - pattern: maint_win32::os_env::run_command_bounded($BIN, $$$)
+    - pattern: maint_win32::os_env::run_command_capture_bounded($BIN, $$$)
+  not:
+    inside:
+      kind: mod_item
+      has:
+        field: name
+        regex: "^tests$"
+      stopBy: end
+constraints:
+  BIN:
+    kind: string_literal
+    regex: "(?i)\\.exe\"$"

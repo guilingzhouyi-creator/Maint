@@ -13,10 +13,10 @@ use crate::core::{
     DISTILL_SCHEMA_VERSION,
 };
 use crate::usage_ledger::{now_unix_secs, LedgerSessionTokens};
-use chrono::{DateTime, Utc};
 use maint_core::config::AgentStorageGovCfg;
 use maint_core::math::round_n;
 use maint_core::FastHashMap;
+use maint_core::UtcTimestamp;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -413,10 +413,9 @@ pub fn collect_antigravity_family(
         }
         exec_meta_tot += sc.db_m.exec_meta_bytes;
 
-        let month_tag = DateTime::<Utc>::from_timestamp(eff_ts as i64, 0)
-            .unwrap_or_else(Utc::now)
-            .format("%Y-%m")
-            .to_string();
+        let month_tag = UtcTimestamp::from_timestamp(eff_ts as i64, 0)
+            .unwrap_or_else(UtcTimestamp::now)
+            .to_ym();
         let distill_gz = ctx
             .distilled_root
             .join(ctx.agent_name)

@@ -42,7 +42,6 @@ maint-sessions = { workspace = true, features = ["sqlite-sessions"] }
 maint-analytics = { workspace = true, features = ["sqlite-sessions", "dedup", "full-scanners"] }
 maint-ops.workspace = true
 anyhow.workspace = true
-chrono.workspace = true
 mimalloc = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

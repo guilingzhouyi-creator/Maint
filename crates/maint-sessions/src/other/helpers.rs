@@ -10,7 +10,8 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 fn read_lines_buffered<R: Read, F: FnMut(&str)>(reader: R, on_line: &mut F) {
-    let mut rdr = BufReader::with_capacity(64 * 1024, reader);
+    let mut rdr =
+        BufReader::with_capacity(maint_core::config::catalog::DEFAULT_IO_BUF_BYTES, reader);
     let mut buf = Vec::with_capacity(4096);
     while let Ok(n) = rdr.read_until(b'\n', &mut buf) {
         if n == 0 {

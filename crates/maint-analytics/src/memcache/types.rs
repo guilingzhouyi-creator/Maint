@@ -1,5 +1,5 @@
-use chrono::{DateTime, Utc};
 use maint_core::config::Policy;
+use maint_core::UtcTimestamp;
 use serde::Serialize;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ pub struct TrendSaveResult {
 #[derive(Debug, Clone)]
 pub(crate) struct TrendPt {
     pub(crate) ts: String,
-    pub(crate) dt: DateTime<Utc>,
+    pub(crate) dt: UtcTimestamp,
     pub(crate) used_gb: f64,
     pub(crate) commit_pct: f64,
     pub(crate) standby_gb: Option<f64>,
@@ -193,7 +193,7 @@ pub struct McDriver {
 pub struct McSpikeRecord {
     pub ts: String,
     #[serde(skip_serializing)]
-    pub dt: DateTime<Utc>,
+    pub dt: UtcTimestamp,
     pub day: String,
     #[serde(rename = "hourKey")]
     pub hour_key: String,

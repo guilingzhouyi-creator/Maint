@@ -1,7 +1,7 @@
 use super::types::{SpikePayload, SpikeRow};
-use chrono::Utc;
 use maint_core::config::{expand_env_vars, LoggingPolicy};
 use maint_core::logging::{get_line_utc, parse_utc_datetime as parse_utc_flex, read_any_log_lines};
+use maint_core::UtcTimestamp;
 use maint_win32::os_env::decode_win_cli_bytes;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
@@ -137,9 +137,9 @@ pub(super) fn load_spike_rows(log_dir: &Path) -> Vec<SpikeRow> {
         }
         let su = parse_utc_flex(&payload.ts).unwrap_or_else(|| {
             let probe = format!(r#""ts":"{}""#, payload.ts);
-            get_line_utc(&probe, Utc::now())
+            get_line_utc(&probe, UtcTimestamp::now())
         });
-        let ts_iso = su.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let ts_iso = su.to_iso_z();
         out.push(SpikeRow {
             utc: su,
             ts_iso,

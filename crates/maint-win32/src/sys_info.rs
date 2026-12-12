@@ -6,9 +6,9 @@ use crate::constants::{
 };
 use crate::network_win::{query_service_state, WinServiceState};
 use crate::sync::NamedEvent;
-use chrono::{DateTime, Duration, Utc};
 use maint_core::error::{MaintError, Result};
 use maint_core::math::round_n;
+use maint_core::{TimeDelta, UtcTimestamp};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -37,7 +37,7 @@ use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
 use winreg::RegKey;
 
 const SYSTEM_PAGEFILE_INFORMATION_CLASS: SYSTEM_INFORMATION_CLASS = 18;
-const STATUS_INFO_LENGTH_MISMATCH: i32 = -1073741820; // 0xC0000004
+const STATUS_INFO_LENGTH_MISMATCH: i32 = crate::constants::NT_STATUS_INFO_LENGTH_MISMATCH;
 const PBT_APMSUSPEND_ID: u32 = 0x0004;
 const PBT_APMRESUMESUSPEND_ID: u32 = 0x0007;
 const PBT_APMRESUMEAUTOMATIC_ID: u32 = 0x0012;
@@ -98,7 +98,7 @@ pub fn take_wake_requested() -> bool {
 
 /// Record a resume/wake timestamp (e.g. Modern Standby wall-clock jump) for the post-wake 90s guard.
 pub fn record_power_wake_now() {
-    LAST_WAKE_EPOCH_MS.store(Utc::now().timestamp_millis(), Ordering::SeqCst);
+    LAST_WAKE_EPOCH_MS.store(UtcTimestamp::now().timestamp_millis(), Ordering::SeqCst);
 }
 
 pub fn mark_shutdown_flushed() {
@@ -110,7 +110,10 @@ pub fn query_power_transition() -> PowerTransitionMeta {
     let susp = LAST_SUSPEND_EPOCH_MS.load(Ordering::Relaxed);
     let wake = LAST_WAKE_EPOCH_MS.load(Ordering::Relaxed);
     let since_wake_sec = if wake > 0 {
-        let delta_ms = Utc::now().timestamp_millis().saturating_sub(wake).max(0);
+        let delta_ms = UtcTimestamp::now()
+            .timestamp_millis()
+            .saturating_sub(wake)
+            .max(0);
         Some(round_n(delta_ms as f64 / 1000.0, 1))
     } else {
         None
@@ -156,9 +159,10 @@ unsafe extern "system" fn lifecycle_wnd_proc(
         WM_POWERBROADCAST => {
             let ev_id = wparam as u32;
             if ev_id == PBT_APMSUSPEND_ID {
-                LAST_SUSPEND_EPOCH_MS.store(Utc::now().timestamp_millis(), Ordering::SeqCst);
+                LAST_SUSPEND_EPOCH_MS
+                    .store(UtcTimestamp::now().timestamp_millis(), Ordering::SeqCst);
             } else if ev_id == PBT_APMRESUMEAUTOMATIC_ID || ev_id == PBT_APMRESUMESUSPEND_ID {
-                LAST_WAKE_EPOCH_MS.store(Utc::now().timestamp_millis(), Ordering::SeqCst);
+                LAST_WAKE_EPOCH_MS.store(UtcTimestamp::now().timestamp_millis(), Ordering::SeqCst);
                 WAKE_FLAG.store(true, Ordering::SeqCst);
                 if let Some(ev) = WAKE_EVENT.get() {
                     let _ = ev.signal();
@@ -252,11 +256,11 @@ pub fn enable_ctrl_c_handler() {
 
 /// Query boot UTC timestamp and system uptime via `GetTickCount64` (zero WMI overhead).
 #[must_use]
-pub fn query_os_boot_and_uptime() -> (DateTime<Utc>, f64, f64) {
+pub fn query_os_boot_and_uptime() -> (UtcTimestamp, f64, f64) {
     // SAFETY: `GetTickCount64` has no pointer preconditions.
     let ms = unsafe { GetTickCount64() };
-    let now = Utc::now();
-    let boot = now - Duration::milliseconds(ms as i64);
+    let now = UtcTimestamp::now();
+    let boot = now - TimeDelta::milliseconds(ms as i64);
     let up_min = round_n(ms as f64 / 60_000.0, 1);
     let up_hr = round_n(ms as f64 / 3_600_000.0, 2);
     (boot, up_min, up_hr)
@@ -1095,7 +1099,7 @@ mod tests {
     #[test]
     fn power_transition_and_boot_uptime_helpers_return_valid_values() {
         let (boot_utc, up_min, up_hr) = query_os_boot_and_uptime();
-        assert!(boot_utc <= Utc::now() + Duration::seconds(2));
+        assert!(boot_utc <= UtcTimestamp::now() + TimeDelta::seconds(2));
         assert!(up_min >= 0.0 && up_hr >= 0.0);
         let pwr = query_power_transition();
         assert!(pwr.last_suspend_epoch_ms >= 0);

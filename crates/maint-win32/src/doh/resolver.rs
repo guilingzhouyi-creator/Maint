@@ -9,10 +9,10 @@ use crate::network_win::{
     set_interface_dns_servers, test_doh_template_endpoint_for,
 };
 use crate::os_env::is_current_process_admin;
-use chrono::Utc;
 use maint_core::config::{DnsDohConfig, NetworkProfileCfg};
 use maint_core::error::Result;
 use maint_core::sync::write_atomic_utf8;
+use maint_core::UtcTimestamp;
 use std::collections::HashSet;
 use std::fs;
 use winreg::enums::HKEY_LOCAL_MACHINE;
@@ -114,7 +114,7 @@ pub fn set_doh_resolver_with(
         let (v4, v6) = adapter_dns_by_family(&adapter.dns_servers);
         let bl = DnsBaseline {
             schema: 2,
-            captured_at: format!("{}Z", Utc::now().format("%Y-%m-%d %H:%M:%S")),
+            captured_at: UtcTimestamp::now().to_space_hms_z(),
             interface_index: adapter.if_index,
             interface_alias: adapter.name.clone(),
             interface_guid: adapter.guid.clone(),
@@ -215,7 +215,7 @@ pub fn set_doh_resolver_with(
 
     let applied = DnsAppliedState {
         schema: 1,
-        applied_at: format!("{}Z", Utc::now().format("%Y-%m-%d %H:%M:%S")),
+        applied_at: UtcTimestamp::now().to_space_hms_z(),
         interface_index: adapter.if_index,
         ipv4: vec![opts.server.clone(), opts.secondary.clone()],
         ipv6: v6_applied,
@@ -413,10 +413,7 @@ pub fn restore_dns_baseline_with(
         {
             let _ = remove_wsl_portproxy_with(wsl_port, &net_cfg.supervisor_policy);
         }
-        let stamp = format!(
-            "{}Z user rollback\n",
-            Utc::now().format("%Y-%m-%d %H:%M:%S")
-        );
+        let stamp = format!("{}Z user rollback\n", UtcTimestamp::now().to_space_hms());
         let _ = write_atomic_utf8(&wsl_flag_file, &stamp);
         if let Some(fb_iana) = opts
             .fallback_iana_tz
@@ -432,10 +429,7 @@ pub fn restore_dns_baseline_with(
         let _ = cleanup_dead_wininet_entries(None, false);
     }
 
-    let stamp = format!(
-        "{}Z user rollback\n",
-        Utc::now().format("%Y-%m-%d %H:%M:%S")
-    );
+    let stamp = format!("{}Z user rollback\n", UtcTimestamp::now().to_space_hms());
     let _ = write_atomic_utf8(&flag_file, &stamp);
     let _ = flush_dns_resolver_cache();
 

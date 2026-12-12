@@ -41,7 +41,7 @@ impl Default for HttpClientPolicyCfg {
         Self {
             user_agent: crate::config::catalog::DEFAULT_HTTP_USER_AGENT.to_owned(),
             proxy_bypass: "<local>".to_owned(),
-            no_proxy: "localhost,127.0.0.1".to_owned(),
+            no_proxy: crate::config::catalog::LOCALHOST_BYPASS_DEFAULT.to_owned(),
             session_pool_max: 8,
             max_response_bytes: 2 * 1024 * 1024,
         }
@@ -64,7 +64,10 @@ impl HttpClientPolicyCfg {
 
     #[must_use]
     pub fn resolved_no_proxy(&self) -> &str {
-        non_empty_trimmed(&self.no_proxy, "localhost,127.0.0.1")
+        non_empty_trimmed(
+            &self.no_proxy,
+            crate::config::catalog::LOCALHOST_BYPASS_DEFAULT,
+        )
     }
 
     #[must_use]
@@ -308,7 +311,8 @@ impl SupervisorPolicyCfg {
             packet_driver_sys_file: "WinDivert64.sys".to_owned(),
             conflict_av_processes: Vec::new(),
             portproxy_fw_rule_prefix: "CCSwitch WSL proxy".to_owned(),
-            portproxy_remote_cidrs: "172.16.0.0/12,192.168.0.0/16,127.0.0.1".to_owned(),
+            portproxy_remote_cidrs: crate::config::catalog::DEFAULT_PORTPROXY_REMOTE_CIDRS
+                .to_owned(),
             cleanup_firewall_rules: vec![
                 "AntigravityProxyPair-Block-Direct-IPv6-Outbound".to_owned(),
                 "AntigravityProxyPair-Allow-Mihomo-IPv6-Outbound".to_owned(),
@@ -317,11 +321,11 @@ impl SupervisorPolicyCfg {
             tcp_fin_wait2_delay: Some(30),
             tcp_timed_wait_delay: Some(30),
             tcp_max_user_port: Some(65534),
-            wsl_proxy_disable_flag: "wsl-proxy-disabled.flag".to_owned(),
+            wsl_proxy_disable_flag: crate::config::catalog::FILE_WSL_PROXY_DISABLED_FLAG.to_owned(),
             log_rotations: vec![
                 NetworkLogRotationCfg {
                     scope: "root".to_owned(),
-                    file_name: "service.log".to_owned(),
+                    file_name: crate::config::catalog::FILE_SERVICE_LOG.to_owned(),
                     max_bytes: 2 * 1024 * 1024,
                     keep_files: 6,
                 },

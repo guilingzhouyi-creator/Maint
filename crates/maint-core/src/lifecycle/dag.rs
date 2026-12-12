@@ -57,7 +57,7 @@ impl Default for DependencySpec {
     fn default() -> Self {
         Self {
             target: DependencyKind::TcpPortOpen {
-                host: "127.0.0.1".to_owned(),
+                host: crate::config::catalog::LOOPBACK_IPV4.to_owned(),
                 port: 0,
             },
             required: true,

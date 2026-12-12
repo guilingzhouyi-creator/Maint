@@ -5,12 +5,12 @@ mod report;
 use super::executors::{execute_candidates_and_lzx, AutoGcExecCtx};
 use super::scanners::append_gc_log;
 use crate::scan_zones::ScanZone;
-use chrono::Utc;
 use maint_core::config::catalog::{FILE_AUTOGC_ROTATING_LOG, IPC_MUTEX_AUTOGC};
 use maint_core::config::{AutoGcCfg, Policy};
 use maint_core::error::{MaintError, Result};
 use maint_core::logging::new_op_id;
 use maint_core::sync::{named_mutex_key, read_json_no_bom, write_atomic_utf8};
+use maint_core::UtcTimestamp;
 use maint_core::{emit_typed_frame, StreamFrameKind, StreamSink};
 use maint_win32::filesystem_ntfs::VolumeSpaceInfo;
 use maint_win32::sync::NamedMutex;
@@ -325,13 +325,17 @@ pub fn run_auto_gc_with_sink(
                 &log_file,
                 &format!(
                     "[{}] [maint autogc] waiting on busy mutex held by pid={pid} mode={h_mode} opId={h_op} started={started}",
-                    Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
+                    UtcTimestamp::now().to_iso_z(),
                 ),
             );
         }
-        NamedMutex::acquire(&mtx, 117_500)?.ok_or_else(|| MaintError::LockTimeout {
+        maint_win32::sync::NamedMutex::acquire(
+            &mtx,
+            maint_core::config::catalog::DEFAULT_AUTOGC_LOCK_TIMEOUT_MS,
+        )?
+        .ok_or_else(|| MaintError::LockTimeout {
             name: mtx.clone(),
-            timeout_ms: 120_000,
+            timeout_ms: maint_core::config::catalog::DEFAULT_AUTOGC_LOCK_ERR_TIMEOUT_MS,
         })?
     };
     let lock_wait_ms = lock_sw.elapsed().as_millis() as u64;
@@ -355,7 +359,7 @@ pub fn run_auto_gc_with_sink(
         &log_file,
         &format!(
             "[{}] Auto-GC START mode={mode_str} watermark={} C_Free={:.2} GB, R_Free={:.2} GB zonesScanned={:?} zonesCached={:?}",
-            Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
+            UtcTimestamp::now().to_iso_z(),
             ctx.watermark,
             ctx.c_free,
             ctx.r_free.unwrap_or(0.0),

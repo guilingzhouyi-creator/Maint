@@ -76,7 +76,7 @@ fn check_pause_flag_active_at(path: &Path, now_unix: i64) -> bool {
             .or_else(|| v.get("expires_at_utc"))
             .and_then(Value::as_str)
         {
-            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(iso.trim()) {
+            if let Some(dt) = maint_core::parse_rfc3339(iso.trim()) {
                 if now_unix >= dt.timestamp() {
                     return false;
                 }
@@ -88,7 +88,7 @@ fn check_pause_flag_active_at(path: &Path, now_unix: i64) -> bool {
 }
 
 fn check_pause_flag_active(path: &Path) -> bool {
-    check_pause_flag_active_at(path, chrono::Utc::now().timestamp())
+    check_pause_flag_active_at(path, maint_core::UtcTimestamp::now().timestamp())
 }
 
 fn resolve_bearer_token(env_key: &str, env_file: &str) -> Option<String> {
@@ -255,7 +255,7 @@ impl ProbeRunner for Win32ProbeRunner<'_> {
                 let open = if let Some(set) = self.ctx.and_then(|c| c.listen_ports.as_ref()) {
                     set.contains(port)
                 } else {
-                    tcp_connect_probe("127.0.0.1", *port, 250).0
+                    tcp_connect_probe(maint_core::config::catalog::LOOPBACK_IPV4, *port, 250).0
                 };
                 (
                     open,
@@ -405,7 +405,7 @@ pub fn probe_companion_health_in(
         }
         let open = match listen_ports {
             Some(set) => set.contains(&p),
-            None => tcp_connect_probe("127.0.0.1", p, 250).0,
+            None => tcp_connect_probe(maint_core::config::catalog::LOOPBACK_IPV4, p, 250).0,
         };
         if open {
             listening_ports.push(p);

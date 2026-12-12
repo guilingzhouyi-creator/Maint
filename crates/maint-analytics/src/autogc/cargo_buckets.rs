@@ -127,8 +127,8 @@ pub(super) fn scan_cargo_buckets_into(
         && usn_covers_root
         && cached_dev_zone.is_some_and(|ent| {
             !ent.cargo_bucket_bytes.is_empty()
-                && chrono::DateTime::parse_from_rfc3339(&ent.scanned_utc).is_ok_and(|dt| {
-                    (chrono::Utc::now() - dt.with_timezone(&chrono::Utc)).num_hours()
+                && maint_core::parse_rfc3339(&ent.scanned_utc).is_some_and(|dt| {
+                    (maint_core::UtcTimestamp::now() - dt).num_hours()
                         < maint_core::config::catalog::DEFAULT_CARGO_CLEAN_BUCKET_REUSE_HOURS
                 })
         });
@@ -219,7 +219,7 @@ pub(super) fn scan_cargo_buckets_into(
                     let age_days = if b_stats.max_write_ft > 0 {
                         let dt = maint_win32::filetime_to_datetime_utc(b_stats.max_write_ft);
                         round_n(
-                            ((chrono::Utc::now() - dt).num_seconds().max(0) as f64)
+                            ((maint_core::UtcTimestamp::now() - dt).num_seconds().max(0) as f64)
                                 / SECS_PER_DAY_F64,
                             1,
                         )

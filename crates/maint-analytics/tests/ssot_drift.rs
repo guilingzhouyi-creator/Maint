@@ -1,12 +1,8 @@
-use chrono::Utc;
 use maint_analytics::audit::rules::{ConstraintRegistry, CONSTRAINT_SPECS};
 use maint_core::config::GovernanceMatrix;
-use maint_core::pal::testing::{
-    FakeFileSystem, FakeHttpPort, FakePrivilegePort, FakeProcessPort, FakeRegistry, FixedClockPort,
-};
-use maint_core::pal::{
-    ClockPort, CommandOutput, FileSystemPort, HttpPort, PalHttpResponse, PrivilegePort, ProcessPort,
-};
+use maint_core::pal::testing::{FakeFileSystem, FakeRegistry, FixedClockPort};
+use maint_core::pal::{ClockPort, FileSystemPort};
+use maint_core::UtcTimestamp;
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -153,34 +149,7 @@ fn fake_pal_doubles_simulate_isolated_ci_probes_without_os_side_effects() {
     reg.set_u64(r"HKLM\Dnscache\Doh\1.1.1.1", "Flags", 8);
     assert_eq!(reg.get_u64(r"HKLM\Dnscache\Doh\1.1.1.1", "Flags"), Some(8));
 
-    let procs = FakeProcessPort::new();
-    procs.push_response(
-        "wsl.exe",
-        CommandOutput {
-            status_code: 0,
-            success: true,
-            stdout: "Debian\n".to_owned(),
-            stderr: String::new(),
-        },
-    );
-    let out = procs.run_capture("wsl.exe", &["-l", "--quiet"]);
-    assert_eq!(out.ok().map(|o| o.stdout), Some("Debian\n".to_owned()));
-
-    let http = FakeHttpPort::new();
-    http.insert_response(
-        "GET",
-        "http://127.0.0.1:3435/health",
-        PalHttpResponse {
-            status: 200,
-            body: br#"{"embed_ready":true}"#.to_vec(),
-        },
-    );
-    let h = http.request("GET", "http://127.0.0.1:3435/health", None, None, 200);
-    assert_eq!(h.ok().map(|r| r.status), Some(200));
-
-    let priv_port = FakePrivilegePort::new(false);
-    assert!(!priv_port.is_elevated());
-    let clk = FixedClockPort::new(Utc::now());
+    let clk = FixedClockPort::new(UtcTimestamp::now());
     assert!(clk.now_utc().timestamp() > 0);
 }
 

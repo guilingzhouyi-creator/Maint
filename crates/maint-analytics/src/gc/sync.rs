@@ -212,9 +212,9 @@ pub fn sync_maint_gc_history(
             let oid = val_str(&jo, "opId").unwrap_or_default();
             let d_obj = jo.get("data");
             let rel_log = format!(r"logs\{fname}");
-            let eid = format!("backfill|gov|{}|{oid}|{ev}", u_ts.format("%Y%m%d%H%M%S"));
-            let ts_s = u_ts.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-            let day_s = u_ts.format("%Y-%m-%d").to_string();
+            let eid = format!("backfill|gov|{}|{oid}|{ev}", u_ts.to_compact_14());
+            let ts_s = u_ts.to_iso_z();
+            let day_s = u_ts.to_ymd();
 
             match ev.as_str() {
                 "temp_micro_hygiene" => {

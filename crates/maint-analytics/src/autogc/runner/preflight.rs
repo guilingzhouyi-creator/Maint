@@ -10,11 +10,11 @@ use crate::scan_zones::{
     select_dynamic_zones_with_dirty_prefixes_and_volumes, ScanZoneCacheStore, ZoneAutoGcCacheEntry,
     ZoneProbeInput,
 };
-use chrono::Utc;
 use maint_core::config::{or_pos_f64, AutoGcCfg, Policy};
 use maint_core::logging::{LogLevel, MaintEvent};
 use maint_core::math::round_n;
 use maint_core::FastHashSet;
+use maint_core::UtcTimestamp;
 use maint_win32::filesystem_ntfs::{query_drive_free_gb, query_fixed_volumes, VolumeSpaceInfo};
 use maint_win32::memory_pdh::{
     query_power_and_idle_status, snapshot_processes_soa, ProcessTableSoA,
@@ -88,7 +88,7 @@ pub(super) fn check_boot_quiet_or_hw_guard(
         let (_, up_min, _) = if !opts.ignore_boot_quiet && quiet_min > 0.0 {
             maint_win32::sys_info::query_os_boot_and_uptime()
         } else {
-            (Utc::now(), quiet_min + 1.0, 0.0)
+            (UtcTimestamp::now(), quiet_min + 1.0, 0.0)
         };
         let in_boot_quiet = !opts.ignore_boot_quiet && quiet_min > 0.0 && up_min < quiet_min;
         let want_hw_defer = !opts.ignore_hw_guard && hw_eval.defer_autogc;
@@ -248,7 +248,7 @@ pub(super) fn prepare_scan_context(
         None,
         &ZoneProbeInput {
             cfg: &policy.scan_zones,
-            now_utc: Utc::now(),
+            now_utc: UtcTimestamp::now(),
             system_free_gb: c_free,
             dev_free_gb: r_free,
             force_all: !use_interleaved,

@@ -1,5 +1,5 @@
 use crate::error::{MaintError, Result};
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use crate::utc_time::{parse_rfc3339, CivilDate, CivilDateTime, UtcTimestamp};
 use flate2::read::GzDecoder;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
@@ -141,10 +141,13 @@ where
         }
     }
     if path.extension().is_some_and(|e| e == "gz") {
-        let reader = BufReader::with_capacity(65_536, GzDecoder::new(f));
+        let reader = BufReader::with_capacity(
+            crate::config::catalog::DEFAULT_IO_BUF_BYTES,
+            GzDecoder::new(f),
+        );
         stream_buf(reader, &mut cb);
     } else {
-        let reader = BufReader::with_capacity(65_536, f);
+        let reader = BufReader::with_capacity(crate::config::catalog::DEFAULT_IO_BUF_BYTES, f);
         stream_buf(reader, &mut cb);
     }
     Ok(())
@@ -216,9 +219,9 @@ pub fn matches_rotated_archive_name(
     }
 }
 
-/// Parse UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SS(.frac)?Z`) fast in pure bytes without chrono format strings.
+/// Parse UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SS(.frac)?Z`) fast in pure bytes without format-string overhead.
 #[must_use]
-pub fn parse_iso_utc_z_fast(s: &str) -> Option<DateTime<Utc>> {
+pub fn parse_iso_utc_z_fast(s: &str) -> Option<UtcTimestamp> {
     let bs = s.trim().as_bytes();
     if bs.len() < 19
         || !bs[..4].iter().all(u8::is_ascii_digit)
@@ -268,13 +271,12 @@ pub fn parse_iso_utc_z_fast(s: &str) -> Option<DateTime<Utc>> {
             return None;
         }
     }
-    let naive = chrono::NaiveDate::from_ymd_opt(y, m, d)?.and_hms_nano_opt(hh, mm, ss, nanos)?;
-    Some(Utc.from_utc_datetime(&naive))
+    CivilDate::from_ymd_opt(y, m, d)?.and_hms_utc(hh, mm, ss, nanos)
 }
 
-/// Parse UTC ISO-8601 or `YYYY-MM-DD HH:MM:SS` timestamps strictly to `DateTime<Utc>`.
+/// Parse UTC ISO-8601 or `YYYY-MM-DD HH:MM:SS` timestamps strictly to [`UtcTimestamp`].
 #[must_use]
-pub fn parse_utc_datetime(raw: &str) -> Option<DateTime<Utc>> {
+pub fn parse_utc_datetime(raw: &str) -> Option<UtcTimestamp> {
     let s = raw.trim();
     if s.is_empty() {
         return None;
@@ -282,27 +284,15 @@ pub fn parse_utc_datetime(raw: &str) -> Option<DateTime<Utc>> {
     if let Some(dt) = parse_iso_utc_z_fast(s) {
         return Some(dt);
     }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Some(dt.with_timezone(&Utc));
+    if let Some(dt) = parse_rfc3339(s) {
+        return Some(dt);
     }
-    for fmt in [
-        "%Y-%m-%d %H:%M:%S%.fZ",
-        "%Y-%m-%d %H:%M:%SZ",
-        "%Y-%m-%dT%H:%M:%S%.f",
-        "%Y-%m-%dT%H:%M:%S",
-        "%Y-%m-%d %H:%M:%S%.f",
-        "%Y-%m-%d %H:%M:%S",
-    ] {
-        if let Ok(naive) = NaiveDateTime::parse_from_str(s, fmt) {
-            return Some(Utc.from_utc_datetime(&naive));
-        }
-    }
-    None
+    CivilDateTime::parse_space_hms(s).map(CivilDateTime::to_utc)
 }
 
 /// Extract UTC timestamp from JSON/text log line, falling back to `fallback`.
 #[must_use]
-pub fn get_line_utc(line: &str, fallback: DateTime<Utc>) -> DateTime<Utc> {
+pub fn get_line_utc(line: &str, fallback: UtcTimestamp) -> UtcTimestamp {
     let bs = line.as_bytes();
     if let Some(ts_idx) = bs.windows(4).position(|w| w == br#""ts""#) {
         let mut p = ts_idx + 4;

@@ -1,5 +1,10 @@
 use crate::arena::FastHashMap;
-use crate::config::catalog;
+use crate::config::catalog::{
+    self, DEFAULT_ASYNC_LOG_BATCH_LIMIT as DEFAULT_ASYNC_BATCH_LIMIT,
+    DEFAULT_ASYNC_LOG_FLUSH_TIMEOUT_SEC, DEFAULT_ASYNC_LOG_LINGER_MS as DEFAULT_ASYNC_LINGER_MS,
+    DEFAULT_ASYNC_LOG_LOCK_WAIT_MS as DEFAULT_ASYNC_LOCK_WAIT_MS,
+    DEFAULT_ASYNC_LOG_RING_CAPACITY as DEFAULT_ASYNC_RING_CAPACITY,
+};
 use crate::error::MaintError;
 use crate::pal::LockPort;
 use crate::redaction::sha1_hex8;
@@ -10,11 +15,6 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
-
-const DEFAULT_ASYNC_RING_CAPACITY: usize = 512;
-const DEFAULT_ASYNC_BATCH_LIMIT: usize = 64;
-const DEFAULT_ASYNC_LINGER_MS: u64 = 150;
-const DEFAULT_ASYNC_LOCK_WAIT_MS: u64 = 1500;
 
 pub(super) enum AsyncLogItem {
     Central {
@@ -153,7 +153,8 @@ pub fn flush_async_log_sink() {
     if pushed {
         let (done_mtx, done_cv) = &*fence;
         let mut done = done_mtx.lock().unwrap_or_else(|e| e.into_inner());
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let deadline =
+            std::time::Instant::now() + Duration::from_secs(DEFAULT_ASYNC_LOG_FLUSH_TIMEOUT_SEC);
         while !*done {
             let rem = deadline.saturating_duration_since(std::time::Instant::now());
             if rem.is_zero() {

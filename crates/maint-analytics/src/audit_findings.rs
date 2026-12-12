@@ -162,7 +162,7 @@ fn make_finding(f: FindingInput<'_>) -> AuditFinding {
 }
 
 fn scan_aged_temp_snapshot(temp_dir: &Path, days: i64) -> (u64, usize, u64) {
-    let cut = chrono::Utc::now() - chrono::Duration::days(days.max(1));
+    let cut = maint_core::UtcTimestamp::now() - maint_core::TimeDelta::days(days.max(1));
     let cut_ft = maint_core::unix_secs_to_filetime_100ns(cut.timestamp());
     let entries = list_top_level_entries_win32(temp_dir);
     let mut tot = 0u64;
@@ -1140,10 +1140,12 @@ fn parse_human_size_bytes(raw: &str) -> u64 {
 
 fn probe_winsxs_dism_reclaimable(sys_root: &Path) -> Option<AuditFinding> {
     let (ok, raw) = maint_win32::run_command_capture_bounded(
-        "dism.exe",
+        maint_core::config::catalog::EXE_DISM,
         &["/Online", "/Cleanup-Image", "/AnalyzeComponentStore"],
         None,
-        std::time::Duration::from_millis(20_000),
+        std::time::Duration::from_millis(
+            maint_core::config::catalog::DEFAULT_DISM_ANALYZE_TIMEOUT_MS,
+        ),
     )?;
     if !ok {
         return None;
@@ -1242,9 +1244,10 @@ fn collect_a6_multi_version_dirs(policy: &Policy) -> Vec<AuditFinding> {
         .then(|| rx_pool.get_or_compile(&policy.a6_exclude_dir_regex).ok())
         .flatten();
     let localapp = std::env::var("LOCALAPPDATA").unwrap_or_default();
-    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_owned());
-    let pf86 =
-        std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".to_owned());
+    let pf = std::env::var("ProgramFiles")
+        .unwrap_or_else(|_| maint_win32::constants::DEFAULT_PROGRAM_FILES.to_owned());
+    let pf86 = std::env::var("ProgramFiles(x86)")
+        .unwrap_or_else(|_| maint_win32::constants::DEFAULT_PROGRAM_FILES_X86.to_owned());
 
     let mut roots: Vec<(PathBuf, usize)> = vec![(PathBuf::from(pf), 4), (PathBuf::from(pf86), 4)];
     if !localapp.is_empty() {

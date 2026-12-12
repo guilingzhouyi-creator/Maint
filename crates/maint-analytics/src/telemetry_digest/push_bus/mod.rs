@@ -49,8 +49,18 @@ pub fn dispatch_open_bus_mcp_in_dirs(
         mcp_sessions: Mutex::new(FastHashMap::default()),
     };
     let bytes = serde_json::to_vec(req).unwrap_or_default();
-    let outcome =
-        mcp_http::handle_mcp_http_post(&bytes, None, &shared, cfg, None, None, cancel_flag);
+    let outcome = mcp_http::handle_mcp_http_post(
+        &bytes,
+        mcp_http::McpHttpPostCtx {
+            session_id: maint_core::new_op_id("mcp"),
+            shared: &shared,
+            cfg,
+            live_ep: None,
+            live_pipe: None,
+            cancel_flag,
+            sse_writer: None,
+        },
+    );
     let parsed = serde_json::from_slice(&outcome.body).unwrap_or(serde_json::Value::Null);
     (outcome.status, parsed, outcome.progress_events)
 }
@@ -811,7 +821,6 @@ fn run_push_bus_loop(shared: Arc<PushRuntimeState>, stop: Arc<AtomicBool>) {
 mod tests {
     use super::*;
     use crate::telemetry_digest::types::{TelemetryCloudEventDataV1, TelemetryCloudEventV1};
-    use maint_core::TempSandboxDir;
     use std::io::{Read, Write};
 
     #[test]
@@ -827,10 +836,10 @@ mod tests {
 
     #[test]
     fn sse_stream_drains_backlog_beyond_64_events_and_skips_token_when_disabled() {
-        let Ok(main_dir) = TempSandboxDir::create("sse_backlog_main") else {
+        let Ok(main_dir) = tempfile::tempdir() else {
             return;
         };
-        let Ok(out_dir) = TempSandboxDir::create("sse_backlog_out") else {
+        let Ok(out_dir) = tempfile::tempdir() else {
             return;
         };
         // Disabled config must not write token file.
@@ -928,10 +937,10 @@ mod tests {
 
     #[test]
     fn sse_http_endpoint_enforces_bearer_auth_and_streams_events() {
-        let Ok(main_dir) = TempSandboxDir::create("sse_main") else {
+        let Ok(main_dir) = tempfile::tempdir() else {
             return;
         };
-        let Ok(out_dir) = TempSandboxDir::create("sse_out") else {
+        let Ok(out_dir) = tempfile::tempdir() else {
             return;
         };
         let cfg_dir = main_dir.path().join("config");
@@ -1037,10 +1046,10 @@ mod tests {
 
     #[test]
     fn http_bus_exposes_discovery_runtime_and_reports_routes_and_sse_filters() {
-        let Ok(main_dir) = TempSandboxDir::create("bus_ext_main") else {
+        let Ok(main_dir) = tempfile::tempdir() else {
             return;
         };
-        let Ok(out_dir) = TempSandboxDir::create("bus_ext_out") else {
+        let Ok(out_dir) = tempfile::tempdir() else {
             return;
         };
         let cfg_dir = main_dir.path().join("config");
@@ -1145,8 +1154,43 @@ mod tests {
                 "expected SSE MCP stream: {resp}"
             );
             assert!(
+                resp.contains("Transfer-Encoding: chunked"),
+                "expected chunked SSE framing: {resp}"
+            );
+            assert!(
+                resp.contains("event: message\n"),
+                "expected SSE message event: {resp}"
+            );
+            assert!(
                 resp.contains("telemetry_health_brief"),
                 "missing Open Bus prompt: {resp}"
+            );
+        }
+        if let Ok(mut sock) = TcpStream::connect(host_port) {
+            let body = r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"_meta":{"progressToken":"p1"},"name":"maint_telemetry","arguments":{"kind":"logs","section":"health"}}}"#;
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAccept: text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(req.as_bytes());
+            let mut resp = String::new();
+            let _ = sock.read_to_string(&mut resp);
+            assert!(resp.contains("Transfer-Encoding: chunked"));
+            assert!(resp.contains("event: progress\n"));
+            assert!(resp.contains("event: message\n"));
+        }
+        if let Ok(mut sock) = TcpStream::connect(host_port) {
+            let body = r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"maint_observe","arguments":{"action":"audit","cachedOnly":false}}}"#;
+            let req = format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(req.as_bytes());
+            let mut resp = String::new();
+            let _ = sock.read_to_string(&mut resp);
+            assert!(
+                resp.contains("-32602"),
+                "expected cachedOnly=false rejection: {resp}"
             );
         }
 

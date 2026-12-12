@@ -344,7 +344,7 @@ pub fn write_companion_pause_flag(
     reason: &str,
 ) -> Result<(PathBuf, CompanionPauseState)> {
     let path = OutPaths::new(out_dir).companion_pause_file(id);
-    let now = chrono::Utc::now();
+    let now = crate::utc_time::UtcTimestamp::now();
     let expires_at = (ttl_sec > 0).then(|| {
         now.timestamp()
             .saturating_add(i64::try_from(ttl_sec.min(30 * 86_400)).unwrap_or(86_400))
@@ -357,7 +357,7 @@ pub fn write_companion_pause_flag(
             reason.trim().to_owned()
         },
         expires_at,
-        created_at_utc: now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        created_at_utc: now.to_iso_z(),
     };
     let mut json = crate::to_pretty_json(&st)?;
     json.push('\n');

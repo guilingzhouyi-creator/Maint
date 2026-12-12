@@ -145,7 +145,7 @@ pub(super) fn quarantine_selected_items(
                 );
             }
         }
-        let rp = q_root.join("rollback.json");
+        let rp = q_root.join(maint_core::config::catalog::FILE_ROLLBACK_JSON);
         if let Ok(raw) = maint_core::to_pretty_json(&receipt) {
             let _ = write_atomic_utf8(&rp, &raw);
         }

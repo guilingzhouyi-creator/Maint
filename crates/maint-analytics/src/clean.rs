@@ -6,7 +6,6 @@ use crate::gc::{
     GcLedgerEvent, GcLedgerItem,
 };
 use crate::logs::invoke_maint_log_retention;
-use chrono::{Duration, Utc};
 use maint_core::config::catalog::FILE_CLEAN_ROTATING_LOG;
 use maint_core::config::{expand_env_vars, Policy};
 use maint_core::error::Result;
@@ -17,6 +16,7 @@ use maint_core::rules::{
     eval_versioned_subdirs, resolve_origin_path, HostPathEnv, RegisteredRuleSpec, RuleMatcherSpec,
 };
 use maint_core::FastHashSet;
+use maint_core::{TimeDelta, UtcTimestamp};
 use maint_win32::filesystem_ntfs::{
     empty_recycle_bin_safe, get_dir_stats_kernel, is_file_locked, query_drive_free_gb,
     query_recycle_bin_bytes, remove_tree_safe, walk_kernel_tree_with, DirVisitSink,
@@ -189,7 +189,7 @@ fn is_dir_locked(dir: &Path) -> bool {
 }
 
 fn append_line(log_file: &Path, line: &str) {
-    let ts = Utc::now().format("%H:%M:%S").to_string();
+    let ts = UtcTimestamp::now().to_hms();
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_file) {
         let _ = writeln!(f, "[{ts}] {line}");
     }
@@ -242,7 +242,7 @@ struct CleanRunCtx<'a> {
 impl<'a> CleanRunCtx<'a> {
     fn log_line(&mut self, line: &str) {
         use std::fmt::Write as _;
-        let ts = Utc::now().format("%H:%M:%S");
+        let ts = UtcTimestamp::now().to_hms();
         let _ = writeln!(self.log_buf, "[{ts}] {line}");
     }
 
@@ -908,7 +908,7 @@ fn clean_crashpad_reports_dir(ctx: &mut CleanRunCtx<'_>, cp_rep: &Path) {
 fn clean_aged_large_logs_flat_dir(
     ctx: &mut CleanRunCtx<'_>,
     dir: &Path,
-    cut_utc: chrono::DateTime<Utc>,
+    cut_utc: UtcTimestamp,
     min_bytes: u64,
 ) {
     let Ok(entries) = fs::read_dir(dir) else {
@@ -938,8 +938,8 @@ fn clean_aged_large_logs_flat_dir(
         let mt = meta
             .modified()
             .ok()
-            .map(chrono::DateTime::<Utc>::from)
-            .unwrap_or_else(Utc::now);
+            .map(UtcTimestamp::from)
+            .unwrap_or_else(UtcTimestamp::now);
         if mt < cut_utc && !is_file_locked(&p) {
             ctx.remove_safe("A12", &p, false);
         }
@@ -984,7 +984,7 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
     for cp in crashpad_rels {
         clean_crashpad_reports_dir(ctx, &cp);
     }
-    let cut_7d = Utc::now() - Duration::days(7);
+    let cut_7d = UtcTimestamp::now() - TimeDelta::days(7);
     let min_log_b = 5 * 1024 * 1024;
     for base in [Path::new(ctx.localapp), Path::new(ctx.appdata)] {
         let mut stack: Vec<(PathBuf, usize)> = vec![(base.to_path_buf(), 0)];
@@ -1029,15 +1029,15 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
                     .metadata()
                     .ok()
                     .and_then(|m| m.modified().ok())
-                    .map(chrono::DateTime::<Utc>::from)
-                    .unwrap_or_else(Utc::now);
+                    .map(UtcTimestamp::from)
+                    .unwrap_or_else(UtcTimestamp::now);
                 if mt < cut_7d && !is_file_locked(&p) {
                     ctx.remove_safe("A12", &p, false);
                 }
             }
         }
     }
-    let cut30 = Utc::now() - Duration::minutes(30);
+    let cut30 = UtcTimestamp::now() - TimeDelta::minutes(30);
     for ad in ctx.effective_adapters {
         if !ad.enabled {
             continue;
@@ -1061,8 +1061,8 @@ fn clean_a12_dumps_and_agy(ctx: &mut CleanRunCtx<'_>) {
                             .metadata()
                             .ok()
                             .and_then(|m| m.modified().ok())
-                            .map(chrono::DateTime::<Utc>::from)
-                            .unwrap_or_else(Utc::now);
+                            .map(UtcTimestamp::from)
+                            .unwrap_or_else(UtcTimestamp::now);
                         if mt < cut30 {
                             ctx.remove_safe("A12", &p, false);
                         }
@@ -1108,7 +1108,11 @@ fn clean_a13_rustup_pnpm(ctx: &mut CleanRunCtx<'_>) {
         }
     }
     if !ctx.dry_run {
-        let _ = run_command_bounded("pnpm", &["store", "prune"], StdDuration::from_secs(25));
+        let _ = run_command_bounded(
+            "pnpm",
+            &["store", "prune"],
+            StdDuration::from_secs(maint_core::config::catalog::DEFAULT_CLEAN_PRUNE_TIMEOUT_SEC),
+        );
     }
 }
 
@@ -1201,7 +1205,7 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
         .out_dir_override
         .map(PathBuf::from)
         .unwrap_or_else(|| policy.resolved_output_dir());
-    let log_dir = out_dir.join("logs");
+    let log_dir = maint_core::OutPaths::new(&out_dir).logs_dir();
     fs::create_dir_all(&log_dir)?;
 
     let op_id = new_op_id("clean");
@@ -1471,7 +1475,7 @@ pub fn run_clean(opts: CleanOpts<'_>) -> Result<CleanReport> {
                 schema: 1,
                 event_id: format!("clean|{op_id}"),
                 ts: maint_core::now_iso_utc(),
-                day: Utc::now().format("%Y-%m-%d").to_string(),
+                day: UtcTimestamp::now().to_ymd(),
                 source: "clean".to_owned(),
                 mode: "EXECUTE".to_owned(),
                 op_id: op_id.clone(),

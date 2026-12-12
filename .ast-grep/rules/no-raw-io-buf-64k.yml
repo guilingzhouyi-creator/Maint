@@ -1,0 +1,24 @@
+id: no-raw-io-buf-64k
+language: Rust
+severity: error
+message: "Hardcoded 64 KiB I/O buffer size in `BufReader`/`BufWriter`; use `maint_core::config::catalog::DEFAULT_IO_BUF_BYTES`."
+note: "Replace `65_536` / `64 * 1024` with `maint_core::config::catalog::DEFAULT_IO_BUF_BYTES`."
+files:
+  - "crates/*/src/**/*.rs"
+ignores:
+  - "crates/maint-core/src/config/catalog/**/*.rs"
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  any:
+    - pattern: BufReader::with_capacity(65_536, $$$)
+    - pattern: BufReader::with_capacity(64 * 1024, $$$)
+    - pattern: BufWriter::with_capacity(65_536, $$$)
+    - pattern: BufWriter::with_capacity(64 * 1024, $$$)
+  not:
+    inside:
+      kind: mod_item
+      has:
+        field: name
+        regex: "^tests$"
+      stopBy: end

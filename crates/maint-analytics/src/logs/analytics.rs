@@ -4,7 +4,6 @@ use super::types::{
     LastByComponentEntry, LogAnalyticsReport, LogCluster, LogFilterOpts, LogHealthSnapshot,
     OpTraceEntry, RecentWarnErr,
 };
-use chrono::{DateTime, Duration, Utc};
 use maint_core::config::expand_env_vars;
 use maint_core::error::Result;
 use maint_core::logging::{
@@ -14,7 +13,7 @@ use maint_core::math::round_n;
 use maint_core::redaction::{
     anomaly_domain, anomaly_signature, domain_hint_cmd, event_signature, redact_text_cow, sha1_hex8,
 };
-use maint_core::{FastHashMap, StringInterner, SymId};
+use maint_core::{FastHashMap, StringInterner, SymId, TimeDelta, UtcTimestamp};
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -128,7 +127,7 @@ pub fn get_maint_log_analytics(
     let s_idx_path = inc_dir.join(maint_core::config::catalog::FILE_INCIDENTS_INDEX_JSON);
 
     let hours = if opts.hours <= 0 { 24 } else { opts.hours };
-    let cutoff_utc = Utc::now() - Duration::hours(hours);
+    let cutoff_utc = UtcTimestamp::now() - TimeDelta::hours(hours);
 
     let mut arena = StringInterner::with_capacity(64, 4096);
     let mut by_level_id: FastHashMap<SymId, usize> = FastHashMap::default();
@@ -172,7 +171,7 @@ pub fn get_maint_log_analytics(
         .map(|s| format!(".{s}"))
         .unwrap_or_default();
     let mut sources: Vec<PathBuf> = Vec::new();
-    let mut arch_hits: Vec<(DateTime<Utc>, PathBuf)> = Vec::new();
+    let mut arch_hits: Vec<(UtcTimestamp, PathBuf)> = Vec::new();
     for scan_dir in [
         &log_dir,
         &log_dir.join(maint_core::config::catalog::DIR_ARCHIVE),
@@ -195,8 +194,8 @@ pub fn get_maint_log_analytics(
                 .metadata()
                 .ok()
                 .and_then(|m| m.modified().ok())
-                .map(DateTime::<Utc>::from)
-                .unwrap_or_else(Utc::now);
+                .map(UtcTimestamp::from)
+                .unwrap_or_else(UtcTimestamp::now);
             if !opts.op_id.is_empty() || !opts.trace_id.is_empty() || mt >= cutoff_utc {
                 arch_hits.push((mt, p));
             }
@@ -247,7 +246,7 @@ pub fn get_maint_log_analytics(
             let lu = row
                 .ts
                 .and_then(parse_utc_flex)
-                .unwrap_or_else(|| get_line_utc(ln, Utc::now()));
+                .unwrap_or_else(|| get_line_utc(ln, UtcTimestamp::now()));
             let explicit_corr = (!opts.op_id.is_empty() && oid == opts.op_id)
                 || (!opts.trace_id.is_empty() && tid == opts.trace_id);
             if lu < cutoff_utc && !explicit_corr {
@@ -327,7 +326,7 @@ pub fn get_maint_log_analytics(
             }
 
             let lu_iso = if need_trace || need_warn {
-                lu.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+                lu.to_iso_millis_z()
             } else {
                 String::new()
             };
@@ -444,8 +443,8 @@ pub fn get_maint_log_analytics(
     let last_by_comp: BTreeMap<String, LastByComponentEntry> = last_by_comp_id
         .into_iter()
         .map(|(id, s)| {
-            let ts = DateTime::<Utc>::from_timestamp_millis(s.ts_ms)
-                .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+            let ts = UtcTimestamp::from_timestamp_millis(s.ts_ms)
+                .map(|dt| dt.to_iso_millis_z())
                 .unwrap_or_default();
             (
                 arena.resolve(id).to_owned(),
@@ -551,8 +550,8 @@ pub fn get_maint_log_analytics(
                 }
                 let mt_utc = meta
                     .modified()
-                    .map(DateTime::<Utc>::from)
-                    .unwrap_or_else(|_| Utc::now());
+                    .map(UtcTimestamp::from)
+                    .unwrap_or_else(|_| UtcTimestamp::now());
                 if mt_utc < cutoff_utc {
                     continue;
                 }
@@ -590,7 +589,7 @@ pub fn get_maint_log_analytics(
                         continue;
                     }
                     let sig_e = format!("{orig}|{}", anomaly_signature(&el));
-                    let eu_iso = eu.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+                    let eu_iso = eu.to_iso_z();
                     let mut sample_raw = el.clone();
                     if el.trim_start().starts_with('{') {
                         #[derive(Deserialize)]
@@ -758,7 +757,7 @@ mod tests {
         let main_dir = td.path().join("main");
         let _ = std::fs::create_dir_all(&comp_dir);
         let _ = std::fs::create_dir_all(&main_dir);
-        let now_ts = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let now_ts = UtcTimestamp::now().to_iso_z();
         let core_row = format!(
             r#"{{"ts":"{now_ts}","opId":"op-core","level":"INFO","component":"maintd-user","event":"gov_tick","domain":"NET","message":"core ok"}}"#
         );

@@ -619,11 +619,10 @@ pub fn render_compat_sarif(report: &CompatAuditReport) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maint_core::TempSandboxDir;
 
     #[test]
     fn compat_gate_rejects_unregistered_aliases_suppressions_regexes_and_isolation_breaches() {
-        let sb = TempSandboxDir::create("maint_compat_neg").ok();
+        let sb = tempfile::tempdir().ok();
         assert!(sb.is_some());
         let Some(sb) = sb else {
             return;
@@ -771,7 +770,7 @@ const OLD_DIR: &str = r"%LOCALAPPDATA%\PC-Maintenance";
 
     #[test]
     fn compat_gate_enforces_ttl_cap_stale_and_dangling_registry_entries() {
-        let sb = TempSandboxDir::create("maint_compat_exp").ok();
+        let sb = tempfile::tempdir().ok();
         assert!(sb.is_some());
         let Some(sb) = sb else {
             return;
@@ -870,7 +869,7 @@ const OLD_DIR: &str = r"%LOCALAPPDATA%\PC-Maintenance";
 
     #[test]
     fn collect_repo_scan_files_skips_ignored_artifact_dirs() {
-        let sb = TempSandboxDir::create("maint_compat_skip_dirs").ok();
+        let sb = tempfile::tempdir().ok();
         let Some(sb) = sb else {
             return;
         };

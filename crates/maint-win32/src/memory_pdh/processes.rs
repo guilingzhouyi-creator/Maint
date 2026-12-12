@@ -614,12 +614,12 @@ pub fn query_process_command_line(pid: u32) -> Option<String> {
             &mut ret_len,
         )
     };
-    const STATUS_INFO_LENGTH_MISMATCH_I32: i32 = 0xC000_0004_u32 as i32;
-    const STATUS_BUFFER_OVERFLOW_I32: i32 = 0x8000_0005_u32 as i32;
     const STATUS_BUFFER_TOO_SMALL_I32: i32 = 0xC000_0023_u32 as i32;
     if matches!(
         status,
-        STATUS_INFO_LENGTH_MISMATCH_I32 | STATUS_BUFFER_OVERFLOW_I32 | STATUS_BUFFER_TOO_SMALL_I32
+        crate::constants::NT_STATUS_INFO_LENGTH_MISMATCH
+            | crate::constants::NT_STATUS_BUFFER_OVERFLOW
+            | STATUS_BUFFER_TOO_SMALL_I32
     ) && (ret_len as usize) > aligned.len() * 8
         && ret_len <= 131_072
     {

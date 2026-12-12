@@ -1,6 +1,5 @@
 use crate::autogc::AutoGcCandidate;
 use crate::shared::AuditFinding;
-use chrono::{DateTime, Utc};
 use maint_core::capabilities::CapabilityRegistry;
 use maint_core::config::ScanZoneCfg;
 use maint_core::error::Result;
@@ -9,6 +8,7 @@ use maint_core::rules::{
     ZONE_CACHES_BLINDSPOT, ZONE_DEV_DRIVE, ZONE_OS_TEMP,
 };
 use maint_core::sync::write_atomic_utf8;
+use maint_core::UtcTimestamp;
 use maint_win32::usn_journal::{query_ntfs_usn_head, UsnJournalHead};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -220,7 +220,7 @@ impl DynamicZoneSelection {
 #[derive(Debug, Clone, Copy)]
 pub struct ZoneProbeInput<'a> {
     pub cfg: &'a ScanZoneCfg,
-    pub now_utc: DateTime<Utc>,
+    pub now_utc: UtcTimestamp,
     pub system_free_gb: f64,
     pub dev_free_gb: Option<f64>,
     pub force_all: bool,
@@ -627,7 +627,8 @@ pub fn select_dynamic_zones_with_dirty_prefixes_and_volumes<T: ZoneMetaView>(
         input.cfg.interleaved_max_zones_per_run.max(1)
     };
     // Prevent rapid back-to-back Quick audits or daemons from re-walking all zones within 120s unless volume changed or USN churned.
-    const EMERGENCY_CACHE_FLOOR_H: f64 = 120.0 / 3600.0;
+    const EMERGENCY_CACHE_FLOOR_H: f64 =
+        maint_core::config::catalog::DEFAULT_EMERGENCY_CACHE_FLOOR_H;
     let start = *cursor % len;
 
     let mut scan_zone_ids = Vec::new();
@@ -647,10 +648,8 @@ pub fn select_dynamic_zones_with_dirty_prefixes_and_volumes<T: ZoneMetaView>(
 
         let (age_h, vol_changed, usn_quiet, usn_churned) = match entry {
             Some(ent) => {
-                let elapsed = DateTime::parse_from_rfc3339(ent.scanned_utc())
-                    .map(|dt| {
-                        (input.now_utc - dt.with_timezone(&Utc)).num_seconds() as f64 / 3600.0
-                    })
+                let elapsed = maint_core::parse_rfc3339(ent.scanned_utc())
+                    .map(|dt| (input.now_utc - dt).num_seconds() as f64 / 3600.0)
                     .unwrap_or(ttl + 1.0);
                 let prev_vol = if zone.uses_dev_drive {
                     ent.prev_dev_free()
@@ -846,18 +845,18 @@ pub fn select_interleaved_zones_with_dirty<T: ZoneMetaView>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use maint_core::TimeDelta;
 
     #[test]
     fn interleaved_zones_rotate_fairly_and_reuse_fresh_cache() {
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
         let cfg = ScanZoneCfg::default();
         let mut cache: BTreeMap<String, ZoneAuditCacheEntry> = BTreeMap::new();
         for z in ScanZone::all() {
             cache.insert(
                 z.as_str().to_owned(),
                 ZoneAuditCacheEntry {
-                    scanned_utc: (now - Duration::hours(25)).to_rfc3339(),
+                    scanned_utc: (now - TimeDelta::hours(25)).to_rfc3339(),
                     duration_ms: 50,
                     system_free_gb: Some(160.0),
                     dev_free_gb: Some(40.0),
@@ -915,7 +914,7 @@ mod tests {
             }
         }
         if let Some(e) = cache.get_mut(ScanZone::CachesBlindspot.as_str()) {
-            e.scanned_utc = (now - Duration::hours(26)).to_rfc3339();
+            e.scanned_utc = (now - TimeDelta::hours(26)).to_rfc3339();
         }
         cursor = 3;
         let deferred = select_interleaved_zones(
@@ -939,14 +938,14 @@ mod tests {
 
     #[test]
     fn emergency_or_volume_delta_overrides_cache_appropriately() {
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
         let cfg = ScanZoneCfg::default();
         let mut cache: BTreeMap<String, ZoneAuditCacheEntry> = BTreeMap::new();
         for z in ScanZone::all() {
             cache.insert(
                 z.as_str().to_owned(),
                 ZoneAuditCacheEntry {
-                    scanned_utc: (now - Duration::minutes(10)).to_rfc3339(),
+                    scanned_utc: (now - TimeDelta::minutes(10)).to_rfc3339(),
                     duration_ms: 50,
                     system_free_gb: Some(160.0),
                     dev_free_gb: Some(40.0),
@@ -993,7 +992,7 @@ mod tests {
 
         // Emergency with sub-120s fresh cache and unchanged volumes reuses cache instead of thrashing.
         for ent in cache.values_mut() {
-            ent.scanned_utc = (now - Duration::seconds(20)).to_rfc3339();
+            ent.scanned_utc = (now - TimeDelta::seconds(20)).to_rfc3339();
             ent.dev_free_gb = Some(18.0);
         }
         let emerg_fresh = select_interleaved_zones(
@@ -1017,7 +1016,7 @@ mod tests {
 
     #[test]
     fn usn_journal_cursor_suppresses_idle_reprobe_and_triggers_on_churn() {
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
         let cfg = ScanZoneCfg::default();
         let mut cache: BTreeMap<String, ZoneAuditCacheEntry> = BTreeMap::new();
         for z in ScanZone::all() {
@@ -1025,7 +1024,7 @@ mod tests {
             cache.insert(
                 z.as_str().to_owned(),
                 ZoneAuditCacheEntry {
-                    scanned_utc: (now - Duration::hours(age_h)).to_rfc3339(),
+                    scanned_utc: (now - TimeDelta::hours(age_h)).to_rfc3339(),
                     duration_ms: 40,
                     system_free_gb: Some(160.0),
                     dev_free_gb: Some(40.0),
@@ -1064,7 +1063,7 @@ mod tests {
 
         // Large USN churn (>= 32 MiB) forces immediate OsTemp re-probe despite fresh timestamp.
         if let Some(e) = cache.get_mut(ScanZone::OsTemp.as_str()) {
-            e.scanned_utc = (now - Duration::minutes(5)).to_rfc3339();
+            e.scanned_utc = (now - TimeDelta::minutes(5)).to_rfc3339();
         }
         let churned = select_interleaved_zones(
             &cache,
@@ -1090,7 +1089,7 @@ mod tests {
 
     #[test]
     fn usn_dirty_prefixes_target_touched_zones_and_keep_others_quiet() {
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
         let cfg = ScanZoneCfg::default();
         let policy = maint_core::config::Policy::default();
         let mut cache: BTreeMap<String, ZoneAuditCacheEntry> = BTreeMap::new();
@@ -1098,7 +1097,7 @@ mod tests {
             cache.insert(
                 z.as_str().to_owned(),
                 ZoneAuditCacheEntry {
-                    scanned_utc: (now - Duration::minutes(10)).to_rfc3339(),
+                    scanned_utc: (now - TimeDelta::minutes(10)).to_rfc3339(),
                     duration_ms: 25,
                     system_free_gb: Some(160.0),
                     dev_free_gb: Some(40.0),
@@ -1139,7 +1138,7 @@ mod tests {
 
     #[test]
     fn per_volume_usn_detects_non_system_volume_rotation_and_bucket_dirtiness() {
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
         let cfg = ScanZoneCfg::default();
         let mut cache: BTreeMap<String, ZoneAutoGcCacheEntry> = BTreeMap::new();
         let mut prev_vols = BTreeMap::new();
@@ -1155,7 +1154,7 @@ mod tests {
             cache.insert(
                 z.as_str().to_owned(),
                 ZoneAutoGcCacheEntry {
-                    scanned_utc: (now - Duration::minutes(10)).to_rfc3339(),
+                    scanned_utc: (now - TimeDelta::minutes(10)).to_rfc3339(),
                     system_free_gb: Some(150.0),
                     dev_free_gb: Some(80.0),
                     volume_usn_heads: prev_vols.clone(),
@@ -1213,7 +1212,7 @@ mod tests {
 
     #[test]
     fn refs_dev_drive_without_non_sys_usn_does_not_double_ttl_at_13h() {
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
         let cfg = ScanZoneCfg::default();
         let mut prev_vols = BTreeMap::new();
         prev_vols.insert(
@@ -1228,9 +1227,9 @@ mod tests {
         for z in ScanZone::all() {
             let age = if z == ScanZone::DevDrive {
                 // 13h exceeds default 12h TTL; only doubled 24h TTL would wrongly skip DevDrive.
-                Duration::hours(13)
+                TimeDelta::hours(13)
             } else {
-                Duration::minutes(5)
+                TimeDelta::minutes(5)
             };
             cache.insert(
                 z.as_str().to_owned(),

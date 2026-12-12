@@ -1,9 +1,9 @@
 use crate::shared::{probe_inference_health, resolve_inference_base_url, InferenceProbeError};
-use chrono::{Duration, Utc};
 use maint_core::config::catalog::DEFAULT_WS_TRIM_PROTECTED_NAMES;
 use maint_core::config::{expand_env_vars, Policy, WslGovCfg};
 use maint_core::logging::parse_utc_datetime as parse_utc_flex;
 use maint_core::math::round_n;
+use maint_core::{TimeDelta, UtcTimestamp};
 use maint_win32::filesystem_ntfs::{
     filetime_to_datetime_utc, is_file_locked, list_top_level_entries_win32, remove_tree_safe,
 };
@@ -167,12 +167,12 @@ pub(super) fn load_state(path: &Path) -> GovernorState {
 
 pub(super) fn hours_since(iso: Option<&str>) -> Option<f64> {
     iso.and_then(parse_utc_flex)
-        .map(|dt| (Utc::now() - dt).num_seconds() as f64 / 3600.0)
+        .map(|dt| (UtcTimestamp::now() - dt).num_seconds() as f64 / 3600.0)
 }
 
 pub(super) fn minutes_since(iso: Option<&str>) -> Option<f64> {
     iso.and_then(parse_utc_flex)
-        .map(|dt| (Utc::now() - dt).num_seconds() as f64 / 60.0)
+        .map(|dt| (UtcTimestamp::now() - dt).num_seconds() as f64 / 60.0)
 }
 
 pub(super) fn process_age_minutes(create_ft: u64) -> f64 {
@@ -180,7 +180,7 @@ pub(super) fn process_age_minutes(create_ft: u64) -> f64 {
         return 0.0;
     }
     let dt = filetime_to_datetime_utc(create_ft);
-    ((Utc::now() - dt).num_seconds().max(0) as f64) / 60.0
+    ((UtcTimestamp::now() - dt).num_seconds().max(0) as f64) / 60.0
 }
 
 pub(super) fn govern_inference_daemon(
@@ -558,7 +558,9 @@ pub(super) fn prune_orphans_and_idle_daemons(
         let is_idle_now = proc_activity
             .get(&pid)
             .is_some_and(|a| a.cpu_pct < 0.2 && a.io_mb_sec < 0.05);
-        let is_py = name_lower == "python" || name_lower == "python.exe";
+        let is_py = name_lower
+            == maint_core::strip_exe_suffix(maint_core::config::catalog::EXE_PYTHON)
+            || name_lower == maint_core::config::catalog::EXE_PYTHON;
         if is_py
             && orphan_parent
             && is_idle_now
@@ -580,8 +582,10 @@ pub(super) fn prune_orphans_and_idle_daemons(
             }
             continue;
         }
-        let is_gradle_daemon = (name_lower == "java" || name_lower == "java.exe")
-            && private_mb >= 350.0
+        let is_gradle_daemon = (name_lower
+            == maint_core::strip_exe_suffix(maint_core::config::catalog::EXE_JAVA)
+            || name_lower == maint_core::config::catalog::EXE_JAVA)
+            && private_mb >= maint_core::config::catalog::DEFAULT_GRADLE_IDLE_MIN_PRIV_MB
             && age >= gradle_age_m
             && is_idle_now
             && query_process_command_line(pid).is_some_and(|cmd| {
@@ -973,7 +977,7 @@ pub(super) fn run_temp_micro_hygiene(
     } else {
         120.0
     };
-    let cut = Utc::now() - Duration::minutes(min_age_m as i64);
+    let cut = UtcTimestamp::now() - TimeDelta::minutes(min_age_m as i64);
     let cut_ft = maint_core::unix_secs_to_filetime_100ns(cut.timestamp());
     let temp = std::env::temp_dir();
     let mut freed_bytes = 0u64;
@@ -1438,10 +1442,12 @@ pub(super) fn govern_wsl_idle(
     };
 
     let sample = maint_win32::os_env::run_command_capture_bounded(
-        "wsl.exe",
+        maint_core::config::catalog::EXE_WSL,
         &["-d", &distro, "--", "sh", "-c", WSL_PROBE_CMD],
         None,
-        std::time::Duration::from_secs(8),
+        std::time::Duration::from_secs(
+            maint_core::config::catalog::DEFAULT_WSL_SUBPROCESS_TIMEOUT_SEC,
+        ),
     )
     .filter(|(ok, _)| *ok)
     .and_then(|(_, stdout)| {
@@ -1490,7 +1496,7 @@ pub(super) fn govern_wsl_idle(
                 );
             }
             let drop_res = maint_win32::os_env::run_command_capture_bounded(
-                "wsl.exe",
+                maint_core::config::catalog::EXE_WSL,
                 &[
                     "-d",
                     &distro,
@@ -1502,7 +1508,9 @@ pub(super) fn govern_wsl_idle(
                     WSL_DROP_CACHES_CMD,
                 ],
                 None,
-                std::time::Duration::from_secs(8),
+                std::time::Duration::from_secs(
+                    maint_core::config::catalog::DEFAULT_WSL_SUBPROCESS_TIMEOUT_SEC,
+                ),
             );
             let Some((true, stdout_bytes)) = drop_res else {
                 return ("drop_caches_timeout_or_failed".to_owned(), 0.0);
@@ -1525,7 +1533,7 @@ pub(super) fn govern_wsl_idle(
         WslActionDecision::ShutdownIdle => {
             // Do not blindly issue global `wsl --shutdown` when other unprobed distros are also running.
             let running_cnt = maint_win32::os_env::run_command_capture_bounded(
-                "wsl.exe",
+                maint_core::config::catalog::EXE_WSL,
                 &["-l", "-q", "--running"],
                 None,
                 std::time::Duration::from_secs(4),
@@ -1550,7 +1558,7 @@ pub(super) fn govern_wsl_idle(
                 );
             }
             let _ = maint_win32::os_env::run_command_bounded(
-                "wsl.exe",
+                maint_core::config::catalog::EXE_WSL,
                 &["--shutdown"],
                 std::time::Duration::from_secs(10),
             );

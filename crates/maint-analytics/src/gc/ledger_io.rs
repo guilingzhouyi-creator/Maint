@@ -1,9 +1,9 @@
 use super::types::GcLedgerEvent;
-use chrono::Utc;
 use maint_core::error::Result;
 use maint_core::logging::{parse_utc_datetime as parse_utc_flex, read_any_log_lines};
 use maint_core::math::round_n;
 use maint_core::sync::named_mutex_key;
+use maint_core::UtcTimestamp;
 use maint_win32::sync::with_named_mutex;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -185,10 +185,10 @@ pub fn write_maint_gc_event(
     mut ev: GcLedgerEvent,
 ) -> Result<bool> {
     let lp = gc_ledger_path(out_dir);
-    let dt = parse_utc_flex(&ev.ts).unwrap_or_else(Utc::now);
+    let dt = parse_utc_flex(&ev.ts).unwrap_or_else(UtcTimestamp::now);
     ev.schema = 1;
-    ev.ts = dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    ev.day = dt.format("%Y-%m-%d").to_string();
+    ev.ts = dt.to_iso_z();
+    ev.day = dt.to_ymd();
     ev.disk_reclaimed_mb = round_n(ev.disk_reclaimed_mb.max(0.0), 2);
     ev.mem_reclaimed_mb = round_n(ev.mem_reclaimed_mb.max(0.0), 2);
     ev.vram_reclaimed_mb = round_n(ev.vram_reclaimed_mb.max(0.0), 2);

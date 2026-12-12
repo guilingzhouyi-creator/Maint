@@ -1,18 +1,6 @@
-#[cfg(test)]
-mod tests;
-
-#[cfg(test)]
-pub(crate) use maint_core::{sync::write_atomic_utf8, OutPaths, Policy};
-#[cfg(test)]
-pub(crate) use maint_ops::mcp::{
-    collect_updated_resource_notifications, handle_jsonrpc_value,
-    handle_jsonrpc_value_with_profile, process_mcp_request_with_subscriptions, tool_defs,
-};
 pub(crate) use maint_ops::mcp::{
     compute_exposure_context, record_startup_exe_sig, McpExposureContext, McpExposureProfile,
 };
-#[cfg(test)]
-pub(crate) use serde_json::json;
 
 use maint_core::{
     rpc_err, ExecutionContext, ExposurePolicy, ExposureTier, MaintError, StreamFrameKind,
@@ -174,7 +162,8 @@ impl StreamSink for McpStdioProgressSink {
             .get("progress")
             .and_then(Value::as_u64)
             .unwrap_or(seq);
-        write_progress_notif(&self.out, tok, prog, None, msg).map_err(|source| {
+        let total = payload.get("total").and_then(Value::as_u64);
+        write_progress_notif(&self.out, tok, prog, total, msg).map_err(|source| {
             MaintError::IoPath {
                 path: std::path::PathBuf::from("stdout"),
                 source,
@@ -257,7 +246,10 @@ pub(crate) fn run_mcp_serve(
         .name("maint-mcp-stdin-reader".to_owned())
         .spawn(move || {
             let stdin = io::stdin();
-            let mut locked_in = io::BufReader::with_capacity(16 * 1024, stdin.lock());
+            let mut locked_in = io::BufReader::with_capacity(
+                maint_core::config::catalog::DEFAULT_STREAM_BUF_BYTES,
+                stdin.lock(),
+            );
             let mut req_buf = String::new();
             while let Ok(Some(within_cap)) =
                 read_bounded_stdio_line(&mut locked_in, &mut req_buf, MAX_MCP_STDIO_LINE_BYTES)
@@ -434,4 +426,20 @@ pub(crate) fn run_mcp_serve(
     }
     let _ = reader_handle.join();
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_bounded_stdio_line;
+
+    #[test]
+    fn read_bounded_stdio_line_rejects_oversized_frame_without_truncation() {
+        let mut cur = std::io::Cursor::new(b"0123456789abcdef\n{\"ok\":true}\n".as_slice());
+        let mut line_buf = String::new();
+        let first = read_bounded_stdio_line(&mut cur, &mut line_buf, 8).unwrap_or(None);
+        assert_eq!(first, Some(false));
+        let second = read_bounded_stdio_line(&mut cur, &mut line_buf, 64).unwrap_or(None);
+        assert_eq!(second, Some(true));
+        assert_eq!(line_buf.trim(), "{\"ok\":true}");
+    }
 }

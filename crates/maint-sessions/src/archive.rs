@@ -2,7 +2,6 @@
 //! using FastCDC content-defined chunk deduplication and trained Zstd dictionary compression.
 
 use crate::catalog::open_sessions_catalog;
-use chrono::Utc;
 use fastcdc::v2020::FastCDC;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
@@ -10,7 +9,7 @@ use flate2::Compression;
 use maint_core::config::{ArchiveVaultCfg, OutPaths};
 use maint_core::error::{MaintError, Result};
 use maint_core::sync::{sha256_bytes_raw, write_atomic_bytes};
-use maint_core::{sha256_hex_bytes, FastHashMap};
+use maint_core::{sha256_hex_bytes, FastHashMap, UtcTimestamp};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -339,13 +338,13 @@ where
     }
 
     let dedup_saved_bytes = raw_bytes.saturating_sub(unique_bytes);
-    let now = Utc::now();
-    let ym = now.format("%Y-%m").to_string();
+    let now = UtcTimestamp::now();
+    let ym = now.to_ym();
     let archive_id = format!(
         "arch-{}-{}-{}",
         sanitize_path_component(agent),
         sanitize_path_component(session_id),
-        now.format("%Y%m%d%H%M%S")
+        now.to_compact_14()
     );
     let manifest = ColdPackManifest {
         schema_version: 2,
@@ -582,7 +581,7 @@ where
     }
 
     if !dry_run {
-        let now_utc = Utc::now().to_rfc3339();
+        let now_utc = UtcTimestamp::now().to_rfc3339();
         let _ = con.execute(
             "UPDATE cold_archives SET state = 'restored', restored_utc = ?1 WHERE archive_id = ?2",
             params![now_utc, archive_id],

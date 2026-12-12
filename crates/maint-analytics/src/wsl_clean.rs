@@ -32,7 +32,7 @@ fn running_wsl_distros_set() -> Vec<String> {
         maint_core::config::catalog::EXE_WSL,
         &["--list", "--running", "--quiet"],
         None,
-        Duration::from_secs(5),
+        Duration::from_secs(maint_core::config::catalog::DEFAULT_WSL_TZ_TIMEOUT_SEC),
     ) else {
         return Vec::new();
     };
@@ -80,6 +80,7 @@ fn build_wsl_clean_script(cfg: &WslCleanCfg, gov: &WslGovCfg, dry_run: bool) -> 
             .collect::<Vec<_>>()
             .join(" ")
     };
+    let min_cache_bytes = maint_core::config::catalog::DEFAULT_WSL_CLEAN_MIN_BYTES;
     format!(
         r#"#!/bin/bash
 set -u
@@ -98,7 +99,7 @@ dir_bytes() {{
 for d in "$HOME/.cache/pre-commit" "$HOME/.cache/go-build" "$HOME/.cache/pip" "$HOME/.cache/node-gyp" "$HOME/.npm/_npx"; do
   [ -d "$d" ] || continue
   b=$(dir_bytes "$d")
-  if [ "$b" -gt 1048576 ]; then
+  if [ "$b" -gt {min_cache_bytes} ]; then
     if [ "$DRY" = "1" ]; then
       echo "ACT|B3|$d|$b|DRYRUN|safe cache candidate"
     else
@@ -249,7 +250,7 @@ fn run_wsl_safe_clean_single(
     distro: &str,
     dry_run: bool,
 ) -> Result<WslCleanReport> {
-    let script_dir = out_dir.join("tmp");
+    let script_dir = maint_core::OutPaths::new(out_dir).tmp_dir();
     fs::create_dir_all(&script_dir)?;
     let script_path = script_dir.join(format!("wsl-clean-{}.sh", std::process::id()));
     let body = build_wsl_clean_script(&policy.wsl_clean, &policy.wsl_governor, dry_run);
@@ -286,7 +287,8 @@ fn run_wsl_safe_clean_single(
             });
         }
     };
-    let timeout = Duration::from_secs(45);
+    let timeout_sec = maint_core::config::catalog::DEFAULT_WSL_CLEAN_TIMEOUT_SEC;
+    let timeout = Duration::from_secs(timeout_sec);
     loop {
         match child.try_wait() {
             Ok(Some(_)) | Err(_) => break,
@@ -296,7 +298,7 @@ fn run_wsl_safe_clean_single(
                 let _ = fs::remove_file(&script_path);
                 return Ok(WslCleanReport {
                     skipped: true,
-                    skip_reason: "wsl_clean_timeout_45s".to_owned(),
+                    skip_reason: format!("wsl_clean_timeout_{timeout_sec}s"),
                     distro: distro.to_owned(),
                     ..Default::default()
                 });

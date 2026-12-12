@@ -1,5 +1,4 @@
 use crate::core::open_wal_sqlite;
-use chrono::Datelike;
 use maint_core::config::catalog::DEFAULT_SQLITE_BUSY_TIMEOUT_MS;
 use maint_core::error::{MaintError, Result};
 use maint_core::logging::parse_utc_datetime as parse_utc_flex;

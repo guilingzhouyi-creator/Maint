@@ -605,7 +605,7 @@ pub fn commit_high_il_file_ops_with_out(
         .into_iter()
         .map(|p| p.display().to_string())
         .collect();
-    let plan_path = stage_dir.join("uac-plan.json");
+    let plan_path = stage_dir.join(maint_core::config::catalog::FILE_UAC_PLAN_JSON);
     let plan = crate::uac_worker::UacPlan {
         schema: 2,
         op_id,
@@ -875,7 +875,7 @@ pub fn record_config_mutation_event(
     let op_id = new_op_id("cfg");
     let trace_id = new_op_id("trcfg");
     let _scope = TraceScope::enter(trace_id.clone(), Some(&op_id));
-    let state_p = OutPaths::new(out_dir).state_dir().join("reload-trace.json");
+    let state_p = OutPaths::new(out_dir).reload_trace_json();
     let _ = write_atomic_utf8(
         &state_p,
         &format!(
@@ -1213,11 +1213,10 @@ pub fn config_schema_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maint_core::TempSandboxDir;
 
     #[test]
     fn config_patch_validates_https_probe_before_persisting() -> Result<()> {
-        let sandbox = TempSandboxDir::create("maint_https_probe_config")?;
+        let sandbox = tempfile::tempdir()?;
         let home = sandbox.path();
         let dir = home.join("config");
         std::fs::create_dir(&dir)?;
@@ -1300,7 +1299,7 @@ mod tests {
 
     #[test]
     fn universal_config_inventory_patch_guard_and_reset_work() {
-        let sb = TempSandboxDir::create("maint_ops_config").ok();
+        let sb = tempfile::tempdir().ok();
         let Some(sb) = sb else {
             return;
         };

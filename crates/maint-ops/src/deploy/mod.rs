@@ -9,7 +9,7 @@ use crate::verify::VerifyProdReport;
 use maint_core::config::catalog;
 use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::sync::read_json_no_bom;
-use maint_core::{find_repo_root_near, sha256_hex_file, MaintError, SemVer3, TempSandboxDir};
+use maint_core::{find_repo_root_near, sha256_hex_file, MaintError, SemVer3, TempStageDir};
 use maint_win32::hidden_command;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -29,8 +29,6 @@ use uac_exec::{
     run_verify_prod_out_of_process,
 };
 
-pub type PredeployHook = fn(&DeployOpts, &Path, &maint_core::Policy) -> anyhow::Result<()>;
-
 #[derive(Debug, Clone, Default)]
 pub struct DeployOpts {
     pub source_bin_dir: Option<PathBuf>,
@@ -46,7 +44,6 @@ pub struct DeployOpts {
     pub include_elevated_tasks: bool,
     pub with_statistics: bool,
     pub without_statistics: bool,
-    pub predeploy_hook: Option<PredeployHook>,
     pub rollback: bool,
     pub rollback_gen: Option<String>,
     pub force_restart_daemons: bool,
@@ -236,7 +233,7 @@ pub fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
     let (source_bin_dir, _archive_stage_td) = resolve_deploy_source_bin_dir(opts, &pol_cfg)?;
     let src_maint = source_bin_dir.join(catalog::BIN_MAINT_EXE);
 
-    let stage_td = TempSandboxDir::create(catalog::TEMP_STAGE_PREFIX)?;
+    let stage_td = TempStageDir::create(catalog::TEMP_STAGE_PREFIX)?;
     let stage_dir = stage_td.path();
     let stage_bin = stage_dir.join(catalog::REL_BIN_DIR);
     let stage_cfg = stage_dir.join(catalog::REL_CONFIG_DIR);
@@ -253,9 +250,6 @@ pub fn run_deploy(opts: &DeployOpts) -> anyhow::Result<DeployReport> {
         catalog::CORE_BINARIES,
         pol_cfg.runtime_pools.resolved_deploy_hash_threads(),
     )?;
-    if let Some(hook) = opts.predeploy_hook {
-        hook(opts, &src_maint, &pol_cfg)?;
-    }
 
     let stamp = maint_core::utc_compact_iso_stamp();
     let op_id = format!("deploy-{stamp}");
@@ -593,7 +587,7 @@ mod tests {
 
     #[test]
     fn binaries_differ_detects_matching_and_changed_files() -> anyhow::Result<()> {
-        let td = TempSandboxDir::create("deploy_sha_diff")?;
+        let td = tempfile::tempdir()?;
         let bin_dir = td.path().join(catalog::REL_BIN_DIR);
         fs::create_dir_all(&bin_dir)?;
         let mut shas = BTreeMap::new();
@@ -611,7 +605,7 @@ mod tests {
 
     #[test]
     fn collect_backup_sync_pairs_maps_relative_files() -> anyhow::Result<()> {
-        let td = TempSandboxDir::create("deploy_backup_pairs")?;
+        let td = tempfile::tempdir()?;
         let home = td.path().join("home");
         let last_good = home.join(catalog::REL_LAST_GOOD_BACKUP);
         fs::create_dir_all(last_good.join("bin"))?;
@@ -635,7 +629,7 @@ mod tests {
 
     #[test]
     fn check_no_pdbs_ignores_cargo_build_scratch_and_blocks_stage_pdbs() -> anyhow::Result<()> {
-        let td = TempSandboxDir::create("deploy_pdb_guard")?;
+        let td = tempfile::tempdir()?;
         let cargo_rel = td.path().join("target_release");
         fs::create_dir_all(cargo_rel.join("deps"))?;
         fs::create_dir_all(cargo_rel.join(r"build\anyhow\out"))?;
@@ -658,21 +652,18 @@ mod tests {
     #[test]
     fn canonical_daemon_bin_name_handles_hot_swap_old_sync_suffix() {
         assert_eq!(
-            crate::agent_ops::canonical_daemon_bin_name("maintd-sys.exe"),
+            maint_win32::canonical_daemon_bin_name("maintd-sys.exe"),
             Some("maintd-sys.exe")
         );
         assert_eq!(
-            crate::agent_ops::canonical_daemon_bin_name("maintd-user.exe.38804.old-sync"),
+            maint_win32::canonical_daemon_bin_name("maintd-user.exe.38804.old-sync"),
             Some("maintd-user.exe")
         );
         assert_eq!(
-            crate::agent_ops::canonical_daemon_bin_name("maintd-sys.exe.38804.old-sync"),
+            maint_win32::canonical_daemon_bin_name("maintd-sys.exe.38804.old-sync"),
             Some("maintd-sys.exe")
         );
-        assert_eq!(
-            crate::agent_ops::canonical_daemon_bin_name("maint.exe"),
-            None
-        );
+        assert_eq!(maint_win32::canonical_daemon_bin_name("maint.exe"), None);
     }
 
     #[test]

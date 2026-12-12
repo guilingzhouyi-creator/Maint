@@ -2,7 +2,7 @@
 
 > [English](README.md) · [简体中文](README.zh-CN.md) · [Project Root](../README.md) · [Changelog](../CHANGELOG.md)
 >
-> Last Verified: 2026-12-12 (`v2.5.0`)
+> Last Verified: 2026-12-12 (`v2.6.0`)
 >
 > Unified map for **Maint** *(formerly `pc-maintenance-rs`)*: a Pure-Rust Windows 10/11 workstation kernel, silent Dual-IL daemon suite, hosted companion & network stack orchestrator, and AI-native MCP 2.0 control plane.
 
@@ -33,9 +33,9 @@
 
 ```text
 Maint/
-├── README.{md,zh-CN.md}                     # Product overview, quick start, comparison & v2.5.0 benchmarks
+├── README.{md,zh-CN.md}                     # Product overview, quick start, comparison & v2.6.0 benchmarks
 ├── AGENTS.md                                # Root agent guide, 9-crate split & non-negotiable invariants
-├── CHANGELOG.{md,zh-CN.md}                  # Bilingual release notes (v0.1.0 .. v2.5.0)
+├── CHANGELOG.{md,zh-CN.md}                  # Bilingual release notes (v0.1.0 .. v2.6.0)
 ├── CONTRIBUTING.{md,zh-CN.md}               # Zero-panic, Rustdoc, isolation & SemVer workflows
 ├── justfile · clippy.toml · rustfmt.toml    # Unified task runner & Magpie+ strict toolchain gates
 ├── deny.toml · cliff.toml · .editorconfig   # Supply-chain confidence, changelog & LF hygiene

@@ -30,7 +30,6 @@ maint-core.workspace = true
 maint-win32 = { workspace = true, default-features = false }
 maint-sessions = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
-chrono.workspace = true
 memchr.workspace = true
 rayon.workspace = true
 regex = { workspace = true, optional = true }

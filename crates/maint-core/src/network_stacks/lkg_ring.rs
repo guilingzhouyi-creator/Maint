@@ -268,11 +268,10 @@ impl LkgCompileRing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TempSandboxDir;
 
     #[test]
     fn lkg_ring_records_evicts_and_verifies_generations() {
-        let Ok(sb) = TempSandboxDir::create("maint_lkg_ring") else {
+        let Ok(sb) = tempfile::tempdir() else {
             return;
         };
         let ring_dir = sb.path().join("ring");

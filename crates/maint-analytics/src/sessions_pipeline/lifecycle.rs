@@ -293,7 +293,7 @@ fn execute_l4_seals(
         let rp = outp
             .quarantine_dir()
             .join(&seal_run_id)
-            .join("rollback.json");
+            .join(maint_core::config::catalog::FILE_ROLLBACK_JSON);
         let receipt_doc = serde_json::json!({
             "schemaVersion": 1,
             "planId": seal_run_id,
@@ -363,7 +363,7 @@ fn record_lifecycle_gc_ledger(
             schema: 1,
             event_id: format!("distill|{op_id}"),
             ts: maint_core::now_iso_utc(),
-            day: chrono::Utc::now().format("%Y-%m-%d").to_string(),
+            day: maint_core::UtcTimestamp::now().to_ymd(),
             source: "distill".to_owned(),
             mode: eff_mode.to_owned(),
             op_id,
@@ -719,8 +719,8 @@ pub fn run_session_lifecycle_tick(
         }
 
         let iv_secs = (lc.resolved_interval_hours() * 3600.0).round() as i64;
-        let next_eligible = (chrono::Utc::now() + chrono::Duration::seconds(iv_secs))
-            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let next_eligible =
+            (maint_core::UtcTimestamp::now() + maint_core::TimeDelta::seconds(iv_secs)).to_iso_z();
         let next_state = SessionLifecycleState {
             schema: 1,
             last_run_utc: Some(maint_core::now_iso_utc()),

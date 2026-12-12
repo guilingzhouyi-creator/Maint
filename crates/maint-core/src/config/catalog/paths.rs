@@ -151,7 +151,7 @@ impl<'a> HomePaths<'a> {
 
     #[must_use]
     pub fn last_good_backup(self) -> PathBuf {
-        self.root.join(DIR_BACKUP).join("last-good")
+        self.root.join(DIR_BACKUP).join(DIR_LAST_GOOD)
     }
 
     #[must_use]
@@ -234,7 +234,17 @@ impl<'a> OutPaths<'a> {
 
     #[must_use]
     pub fn network_lkg_ring_dir(self) -> PathBuf {
-        self.state_dir().join("network-lkg-ring")
+        self.state_dir().join(DIR_NETWORK_LKG_RING)
+    }
+
+    #[must_use]
+    pub fn tmp_dir(self) -> PathBuf {
+        self.root.join(DIR_TMP)
+    }
+
+    #[must_use]
+    pub fn reload_trace_json(self) -> PathBuf {
+        self.state_dir().join(FILE_RELOAD_TRACE_JSON)
     }
 
     #[must_use]

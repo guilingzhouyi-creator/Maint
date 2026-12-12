@@ -169,10 +169,9 @@ pub fn resolve_target_paths_with_out(
         ConfigTargetKind::Policy => (hp.policy(), hp.policy_local()),
         ConfigTargetKind::Network => (hp.network(), hp.network_local()),
         ConfigTargetKind::LoggingPolicy => (hp.logging_policy(), hp.logging_policy_local()),
-        ConfigTargetKind::CatalogOverrides => (
-            hp.config_dir().join("catalog-overrides.json"),
-            hp.catalog_overrides_local(),
-        ),
+        ConfigTargetKind::CatalogOverrides => {
+            (hp.catalog_overrides(), hp.catalog_overrides_local())
+        }
         ConfigTargetKind::ThirdPartyExtensions => {
             let p = OutPaths::new(out_dir).third_party_extensions();
             (p.clone(), p)

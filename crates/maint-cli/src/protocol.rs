@@ -368,4 +368,19 @@ mod tests {
             "md".into()
         ]));
     }
+
+    #[test]
+    fn protocol_build_cli_schema_and_tier_contract() {
+        let schema = build_cli_schema(Some("config"));
+        assert!(schema.get("openBus").is_some());
+        assert_eq!(
+            subcommand_tier("config", "split-local"),
+            "T2_USER_APPROVAL_GATED"
+        );
+        assert_eq!(
+            subcommand_tier("tasks", "register"),
+            "T2_USER_APPROVAL_GATED"
+        );
+        assert_eq!(subcommand_tier("tasks", "run"), "T1_USER_AUTO_SAFE");
+    }
 }

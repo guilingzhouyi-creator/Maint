@@ -1471,20 +1471,6 @@ pub trait McpBackendEngine {
     }
 }
 
-/// Unified JSON-RPC 2.0 frame dispatcher shared by stdio `maint mcp-serve` and Open Bus `POST /mcp`.
-/// Returns `None` for notifications (requests without `"id"`).
-pub fn dispatch_mcp_jsonrpc(
-    req: &Value,
-    backend: &mut dyn McpBackendEngine,
-    timestamp_iso: &str,
-) -> Option<Value> {
-    let mut ctx = ExecutionContext::batch_readonly(
-        req.pointer("/params/_meta/traceId").and_then(Value::as_str),
-        None,
-    );
-    dispatch_mcp_jsonrpc_with_ctx(req, backend, &mut ctx, timestamp_iso)
-}
-
 /// Transport-neutral JSON-RPC 2.0 frame dispatcher bound to an explicit [`ExecutionContext`].
 /// Carries cooperative cancellation, causal `traceId`/`opId`, and real-time `StreamSink` progress.
 pub fn dispatch_mcp_jsonrpc_with_ctx(

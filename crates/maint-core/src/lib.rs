@@ -49,6 +49,7 @@ pub mod stream;
 pub mod sync;
 pub mod third_party;
 pub mod tz_state;
+pub mod utc_time;
 pub mod version;
 
 pub use arena::{
@@ -132,14 +133,14 @@ pub use math::{
 pub use mcp_contract::{
     bound_mcp_response_payload, build_mcp_protocol_catalog_payload, build_output_schema,
     build_redacted_error_envelope, canonical_open_bus_resource_templates,
-    canonical_open_bus_resources, canonical_tool_output_schema, dispatch_mcp_jsonrpc,
-    dispatch_mcp_jsonrpc_with_ctx, filter_mcp_tools, format_mcp_resource_read_ok,
-    format_mcp_tool_call_err, format_mcp_tool_call_ok, mcp_catalog_entry, mcp_tool_cluster,
-    negotiate_mcp_protocol_version, parse_maint_resource_uri, project_mcp_tools,
-    redact_error_envelope, validate_clustered_action_args, validate_reports_kind_section,
-    McpBackendEngine, McpToolCallErr, McpToolCallResult, McpToolCatalogEntry, McpToolCluster,
-    McpToolProjection, ParsedMaintResourceUri, ALL_MCP_CLUSTERS, MAX_MCP_RESPONSE_BYTES,
-    MAX_MCP_STDIO_LINE_BYTES, MCP_TOOL_CATALOG, SUPPORTED_MCP_LOG_LEVELS, SUPPORTED_MCP_VERSIONS,
+    canonical_open_bus_resources, canonical_tool_output_schema, dispatch_mcp_jsonrpc_with_ctx,
+    filter_mcp_tools, format_mcp_resource_read_ok, format_mcp_tool_call_err,
+    format_mcp_tool_call_ok, mcp_catalog_entry, mcp_tool_cluster, negotiate_mcp_protocol_version,
+    parse_maint_resource_uri, project_mcp_tools, redact_error_envelope,
+    validate_clustered_action_args, validate_reports_kind_section, McpBackendEngine,
+    McpToolCallErr, McpToolCallResult, McpToolCatalogEntry, McpToolCluster, McpToolProjection,
+    ParsedMaintResourceUri, ALL_MCP_CLUSTERS, MAX_MCP_RESPONSE_BYTES, MAX_MCP_STDIO_LINE_BYTES,
+    MCP_TOOL_CATALOG, SUPPORTED_MCP_LOG_LEVELS, SUPPORTED_MCP_VERSIONS,
 };
 pub use network_stacks::{
     analyze_compiled_rule_shadows, compile_network_snapshot, compile_network_stacks,
@@ -162,10 +163,9 @@ pub use open_bus_contract::{
     OPEN_BUS_ROUTES,
 };
 pub use pal::{
-    kernel_probe_port, register_kernel_probe_port, ClockPort, CommandOutput, DirEntryMeta,
-    FileSystemPort, HttpPort, KernelDirStats, KernelEntryInfo, KernelFileStat, KernelPathProbePort,
-    LockPort, NoopLockPort, PalHttpResponse, PrivilegePort, ProcessPort, StdFileSystemPort,
-    StdKernelPathProbePort, SystemClockPort, UnprivilegedPort,
+    kernel_probe_port, register_kernel_probe_port, ClockPort, DirEntryMeta, FileSystemPort,
+    KernelDirStats, KernelEntryInfo, KernelFileStat, KernelPathProbePort, LockPort, NoopLockPort,
+    StdFileSystemPort, StdKernelPathProbePort, SystemClockPort,
 };
 pub use pool::{
     active_guard_pool_hints, all_core_pool_stats, apply_json_pointer_value, aux_configs_sig,
@@ -202,10 +202,12 @@ pub use rules::{
     ZONE_DEV_DRIVE, ZONE_OS_TEMP,
 };
 pub use store::{read_tail_lines, write_capped_lines, RollingStore};
+#[cfg(any(test, feature = "testing"))]
+pub use stream::VecStreamSink;
 pub use stream::{
     emit_stream_envelope, emit_stream_error, emit_typed_frame, format_ndjson_frame_redacted,
-    NdjsonFrameV1, NdjsonWriterSink, NoopStreamSink, OwnedNdjsonFrameV1, StreamFrameKind,
-    StreamSink, VecStreamSink, STREAM_SCHEMA_V1,
+    NdjsonFrameV1, NdjsonWriterSink, OwnedNdjsonFrameV1, StreamFrameKind, StreamSink,
+    STREAM_SCHEMA_V1,
 };
 pub use sync::{
     camel_to_snake_key, contains_ignore_ascii_case, contains_local_file_uri,
@@ -214,7 +216,7 @@ pub use sync::{
     sha256_file_raw, sha256_hex_bytes, sha256_hex_file, sha256_parts_hex_buf, sha256_reader_raw,
     starts_with_ignore_ascii_case, strip_utf8_bom, sweep_stale_sync_artifacts,
     sweep_stale_sync_artifacts_in, truncate_chars_ellipsis, write_atomic_utf8, write_json_atomic,
-    TempSandboxDir, ZipExtractLimits,
+    TempStageDir, ZipExtractLimits,
 };
 pub use third_party::effective_policy_with_user_extensions;
 pub use third_party::{
@@ -226,6 +228,10 @@ pub use third_party::{
 };
 pub use tz_state::{
     dedup_semicolon_list, parse_geoip_json, ExitInfo, TzSwitchDecision, TzSwitchStabilizer,
+};
+pub use utc_time::{
+    format_local_rfc3339_from_civil, parse_rfc3339, CivilDate, CivilDateTime, OffsetDateTime,
+    TimeDelta, UtcTimestamp, Weekday,
 };
 pub use version::SemVer3;
 

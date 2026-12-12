@@ -314,19 +314,22 @@ pub(super) fn ensure_start_resident_daemons(
     sup_task: Option<&str>,
 ) {
     let dp = &policy.deploy_pipeline;
-    let retries = dp.resolved_daemon_start_retries().max(5);
+    let retries = dp.resolved_daemon_start_retries();
     let probe_attempts = dp.resolved_daemon_start_probe_attempts();
     let probe_ms = dp.resolved_daemon_start_probe_ms();
 
     let mut tasks = Vec::new();
     if is_safe_task_name(user_task) {
-        tasks.push((user_task.trim(), "maintd-user"));
+        tasks.push((
+            user_task.trim(),
+            maint_core::config::catalog::STEM_MAINTD_USER,
+        ));
     }
     if let Some(st) = sup_task
         .map(str::trim)
         .filter(|s| !s.is_empty() && is_safe_task_name(s))
     {
-        tasks.insert(0, (st, "maintd-sys"));
+        tasks.insert(0, (st, maint_core::config::catalog::STEM_MAINTD_SYS));
     }
     for (tn, stem) in tasks {
         let mut alive = false;
@@ -729,16 +732,19 @@ pub(super) fn quarantine_orphaned_msi_files(
     if plan.quarantine_orphan_msi.is_empty() {
         return;
     }
-    let sys_root = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| {
-        let drv = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_owned());
-        format!(r"{}\Windows", drv.trim_end_matches(['\\', '/']))
-    }));
+    let sys_root = PathBuf::from(
+        std::env::var("SystemRoot")
+            .unwrap_or_else(|_| maint_win32::constants::DEFAULT_SYSTEM_ROOT.to_owned()),
+    );
     let registered = maint_win32::collect_registered_msi_packages();
     if registered.is_empty() {
         errors.push("QuarantineOrphanMsi refused: empty active MSI registry".to_owned());
         return;
     }
-    let q_dir = out_dir.join("quarantine").join(op_id).join("msi");
+    let q_dir = maint_core::OutPaths::new(out_dir)
+        .quarantine_dir()
+        .join(op_id)
+        .join("msi");
     if let Err(e) = fs::create_dir_all(&q_dir) {
         errors.push(format!("Create MSI quarantine dir failed: {e}"));
         return;
@@ -792,7 +798,7 @@ pub(super) fn quarantine_orphaned_msi_files(
         }
     }
     if !receipt_items.is_empty() {
-        let rec_path = q_dir.join("quarantine-msi-receipt.json");
+        let rec_path = q_dir.join(maint_core::config::catalog::FILE_QUARANTINE_MSI_RECEIPT_JSON);
         let payload = serde_json::json!({
             "schema": 1,
             "opId": op_id,

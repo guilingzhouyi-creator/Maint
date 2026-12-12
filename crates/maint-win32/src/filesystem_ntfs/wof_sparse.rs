@@ -934,7 +934,7 @@ pub fn punch_zero_ranges_sparse(path: &Path, min_zero_run: u64) -> Result<u64> {
     }
 
     let mut zero_holes: Vec<(u64, u64)> = Vec::new();
-    let mut chunk = [0u8; 65_536];
+    let mut chunk = [0u8; maint_core::config::catalog::DEFAULT_IO_BUF_BYTES];
     for (start, len) in ranges_owned {
         if len < min_run || start >= total_len {
             continue;

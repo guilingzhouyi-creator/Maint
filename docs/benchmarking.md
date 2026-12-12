@@ -2,7 +2,7 @@
 
 > [English](benchmarking.md) · [简体中文](benchmarking.zh-CN.md) · [Docs Hub](README.md) · [README](../README.md) · [Telemetry & MCP Contract](agent-telemetry-contract.md)
 >
-> Last Verified: 2026-12-12 (`v2.5.0`)
+> Last Verified: 2026-12-12 (`v2.6.0`)
 >
 > **`Maint`** *(repository `pc-maintenance-rs`)* enforces a 74-metric, 3-layer benchmark and gradient SLA suite anchored in [`benches/baseline.json`](../benches/baseline.json). All verification gates run via standalone **`maint-dev.exe`** (`crates/maint-dev`) against stripped production `maint.exe`.
 
@@ -28,7 +28,7 @@
 
 ---
 
-## 2. Current `v2.5.0` Gradient Summary (`benches/baseline.json`)
+## 2. Current `v2.6.0` Gradient Summary (`benches/baseline.json`)
 
 Recorded at `2026-12-12T04:55:00Z` with stripped PE32+ artifacts (`LTO = fat`, `opt-level = "z"`, schema `2`):
 

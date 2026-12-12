@@ -9,12 +9,12 @@ use crate::autogc::{run_auto_gc, AutoGcOpts};
 use crate::gc::{write_maint_gc_event, GcLedgerEvent};
 use crate::logs::{invoke_maint_log_retention, save_maint_boot_snapshot_entry};
 use crate::memcache::{build_maint_mem_cache_report, save_maint_runtime_trend_entry};
-use chrono::{DateTime, Utc};
 use maint_core::config::{or_pos_f64, or_pos_u32, or_pos_u64};
 use maint_core::error::Result;
 use maint_core::logging::{new_op_id, LogLevel, MaintEvent};
 use maint_core::math::round_n;
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
+use maint_core::UtcTimestamp;
 use maint_win32::filesystem_ntfs::query_drive_free_gb;
 use maint_win32::memory_pdh::query_visible_window_pids;
 use maint_win32::memory_pdh::{
@@ -151,16 +151,18 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
         let (pf_used_mb, pf_peak_mb) = query_pagefile_usage();
         let post_wake = maint_win32::sys_info::query_power_transition()
             .since_wake_sec
-            .is_some_and(|sec| sec < 90.0);
+            .is_some_and(|sec| sec < maint_core::config::catalog::DEFAULT_GOVERNOR_WAKE_GUARD_SEC);
         let perf_pre = snapshot_proc_perf_baseline();
         let os_mem = query_os_memory_quick()?;
         let hw_eval = crate::compute_guard::evaluate_hardware_guard(
             &policy.hardware_guard,
             false,
-            os_mem.commit_pct >= 90.0,
+            os_mem.commit_pct >= maint_core::config::catalog::DEFAULT_GOVERNOR_COMMIT_GUARD_PCT,
         );
         if t0.is_some() {
-            let target = std::time::Duration::from_millis(500);
+            let target = std::time::Duration::from_millis(
+                maint_core::config::catalog::DEFAULT_PDH_FAST_SAMPLE_WINDOW_MS,
+            );
             let elapsed = win_start.elapsed();
             if elapsed < target {
                 std::thread::sleep(target - elapsed);
@@ -704,7 +706,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             top_cpu3: &perf_rates.top_cpu3,
             top_faults3: &perf_rates.top_faults3,
             top_gui3: &perf_rates.top_gui3,
-            boot_time_utc: boot_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            boot_time_utc: boot_utc.to_iso_z(),
             uptime_hours: up_hr,
         })?;
 
@@ -785,11 +787,11 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
                     schema: 1,
                     event_id: format!("governor|{op_id}"),
                     ts: now_iso.clone(),
-                    day: Utc::now().format("%Y-%m-%d").to_string(),
+                    day: UtcTimestamp::now().to_ymd(),
                     source: "governor".to_owned(),
                     mode: "AUTO".to_owned(),
                     op_id: op_id.clone(),
-                    log_ref: r"logs\maintenance.jsonl".to_owned(),
+                    log_ref: maint_core::config::catalog::REL_MAINT_EVENTS_JSONL.to_owned(),
                     realm: if temp_hyg_mb >= 0.1 && total_mem_recl_mb == 0.0 {
                         "DISK".to_owned()
                     } else {
@@ -816,7 +818,7 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             || fs::metadata(&mc_path)
                 .and_then(|m| m.modified())
                 .is_ok_and(|mt| {
-                    (Utc::now() - DateTime::<Utc>::from(mt)).num_minutes() as f64 >= mc_iv_m
+                    (UtcTimestamp::now() - UtcTimestamp::from(mt)).num_minutes() as f64 >= mc_iv_m
                 });
         let memcache_rebuilt = if !opts.dry_run && need_mc {
             build_maint_mem_cache_report(&out_dir, opts.main_dir, 48, Some(&trend_entry)).is_ok()
@@ -835,7 +837,8 @@ pub fn run_runtime_governor(opts: &GovernorOpts<'_>) -> Result<GovernorTickRepor
             || fs::metadata(&inc_idx)
                 .and_then(|m| m.modified())
                 .is_ok_and(|mt| {
-                    (Utc::now() - DateTime::<Utc>::from(mt)).num_minutes() as f64 >= ld_iv_h * 60.0
+                    (UtcTimestamp::now() - UtcTimestamp::from(mt)).num_minutes() as f64
+                        >= ld_iv_h * 60.0
                 });
         let log_distill_ran = if !opts.dry_run && need_ld {
             let _ = invoke_maint_log_retention(Some(&out_dir), opts.main_dir, false);

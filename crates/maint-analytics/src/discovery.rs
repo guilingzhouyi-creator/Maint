@@ -336,7 +336,7 @@ pub fn probe_capabilities(
             "udp".to_owned(),
         ],
         prompt_summary: format!(
-            "First-install notice / 首次安装公示: detected {listener_cnt} active listening port(s) and normalized them internally. Default remains neutral (zero Clash/third-party assumptions; inactive probe still builds the internal O(1) NormalizedPortMap); choose generic auto-detect+TZ sync or custom bands via `maint init --network-mode managed|skip|preset` (--network-preset auto_proxy|local_ports|proxypair_doh) or MCP `maint_net_config`."
+            "First-install notice / 首次安装公示: detected {listener_cnt} active listening port(s) and normalized them internally. Default remains neutral (zero Clash/third-party assumptions; inactive probe still builds the internal O(1) NormalizedPortMap); choose generic auto-detect+TZ sync or custom bands via `maint init --network-mode managed|skip|preset` (--network-preset auto_proxy|local_ports|proxypair_doh) or MCP `maint_control_plane(action='net.set_profile')`."
         ),
         discovered_listeners,
     };
@@ -588,7 +588,10 @@ fn collect_observed_listeners_pairs<'a>(
     let proc_by_pid: FastHashMap<u32, &'a str> = procs.collect();
     let mut seen: std::collections::BTreeSet<(u16, String)> = std::collections::BTreeSet::new();
     let mut out = Vec::new();
-    for r in tcp_rows.iter().filter(|r| r.state == 2 && r.local_port > 0) {
+    for r in tcp_rows
+        .iter()
+        .filter(|r| r.state == maint_win32::constants::TCP_STATE_LISTEN && r.local_port > 0)
+    {
         let pname = proc_by_pid
             .get(&r.pid)
             .copied()
@@ -597,7 +600,9 @@ fn collect_observed_listeners_pairs<'a>(
         if !seen.insert((r.local_port, pname.clone())) {
             continue;
         }
-        let exposure = if r.local_addr == "127.0.0.1" || r.local_addr == "::1" {
+        let exposure = if r.local_addr == maint_core::config::catalog::LOOPBACK_IPV4
+            || r.local_addr == "::1"
+        {
             "LoopbackOnly".to_owned()
         } else {
             "LocalOrLan".to_owned()

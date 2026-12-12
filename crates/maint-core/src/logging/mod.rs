@@ -7,7 +7,7 @@ use crate::redaction::{
     sha1_hex8,
 };
 use crate::sync::named_mutex_key;
-use chrono::{DateTime, Utc};
+use crate::utc_time::UtcTimestamp;
 use serde::Serialize;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -90,22 +90,22 @@ pub fn record_win_event_write() {
     LOG_WIN_EVENT_WRITES.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Format an explicit UTC `DateTime` in canonical compact ISO-8601 filename form (`YYYYMMDDTHHMMSSZ`).
+/// Format an explicit UTC timestamp in canonical compact ISO-8601 filename form (`YYYYMMDDTHHMMSSZ`).
 #[must_use]
-pub fn format_utc_compact_iso(dt: DateTime<Utc>) -> String {
-    dt.format(UTC_COMPACT_ISO_FMT).to_string()
+pub fn format_utc_compact_iso(dt: UtcTimestamp) -> String {
+    dt.to_compact_iso()
 }
 
 /// Return current UTC timestamp in canonical compact ISO-8601 filename form (`YYYYMMDDTHHMMSSZ`).
 #[must_use]
 pub fn utc_compact_iso_stamp() -> String {
-    format_utc_compact_iso(Utc::now())
+    UtcTimestamp::now().to_compact_iso()
 }
 
 /// Generate a monotonic-stamped operation identifier (`<prefix>-YYYYMMDDTHHMMSSZ-<4hex>`).
 #[must_use]
 pub fn new_op_id(prefix: &str) -> String {
-    let now = Utc::now();
+    let now = UtcTimestamp::now();
     let nanos = now.timestamp_subsec_nanos();
     let pid = std::process::id();
     let mix = ((nanos >> 4) ^ (pid.wrapping_mul(2654435761))) & 0xFFFF;
@@ -504,7 +504,7 @@ pub fn write_maint_event_meta_with_cfg(
         None
     };
 
-    let now_iso = Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let now_iso = UtcTimestamp::now().to_iso_millis_z();
     let rec = MaintEventRecord {
         ts: &now_iso,
         level: ev.level.as_str(),
@@ -776,7 +776,7 @@ fn append_component_lines_inner<'a, I>(
         redact_user_paths,
     } = policy;
     use std::fmt::Write;
-    let ts = Utc::now().format("%Y-%m-%d %H:%M:%SZ");
+    let ts = UtcTimestamp::now().to_space_hms_z();
     let pid = std::process::id();
     let mirror_needed = mirror_warn_err && parsed_lvl.rank() >= LogLevel::Warn.rank();
     let mut buf = String::new();
@@ -936,7 +936,7 @@ pub fn append_rotating_component_lines_locked<'a, I>(
     I: IntoIterator<Item = &'a str>,
 {
     use std::fmt::Write;
-    let ts = Utc::now().format("%Y-%m-%d %H:%M:%SZ");
+    let ts = UtcTimestamp::now().to_space_hms_z();
     let pid = std::process::id();
     let mut buf = String::new();
     for raw in msgs {

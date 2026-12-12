@@ -5,9 +5,8 @@ use crate::bench_baseline::{
     measure_cmd_median_ms, measure_cmd_median_ms_with_env, resolve_cargo_toml_near,
     resolve_default_baseline, round2, BaselineDoc, BenchAccumulator, BenchGateReport, BenchRecord,
 };
-use chrono::Utc;
 use maint_core::sync::write_atomic_utf8;
-use maint_core::{format_utc_iso, TempSandboxDir};
+use maint_core::{format_utc_iso, TempStageDir, TimeDelta, UtcTimestamp};
 use maint_win32::hidden_command;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -273,7 +272,7 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
 
     // 3. Isolated Sandbox CLI SLA suite & 4. Optional Read-Only Live Host SLA
     if !opts.binaries_only {
-        let td = TempSandboxDir::create("maint_bench_sbx")?;
+        let td = TempStageDir::create("maint_bench_sbx")?;
         let sbx = td.path();
         let sbx_home = sbx.join("home");
         let sbx_out = sbx.join("out");
@@ -320,9 +319,9 @@ pub fn run_bench_gate(opts: &BenchGateOpts) -> anyhow::Result<BenchGateReport> {
         }
 
         let mut trend_buf = String::with_capacity(3072 * 250);
-        let t0 = Utc::now() - chrono::Duration::hours(256);
+        let t0 = UtcTimestamp::now() - TimeDelta::hours(256);
         for i in 0..3072i64 {
-            let ts = format_utc_iso(t0 + chrono::Duration::minutes(i * 5));
+            let ts = format_utc_iso(t0 + TimeDelta::minutes(i * 5));
             let row = format!(
             "{{\"ts\":\"{ts}\",\"reason\":\"scheduled\",\"usedGb\":15.4,\"freeGb\":16.0,\"commitPct\":38.2,\"standbyGb\":15.2,\"freeZeroGb\":1.1,\"compMb\":180,\"pagesInSec\":12.5,\"copyActive\":true,\"copyOpsSec\":48.0,\"copyHitPct\":98.4,\"copyHitDeltaPct\":98.4,\"copyBootPct\":97.5,\"softHitPct\":99.1,\"regime\":\"HEALTHY_WARM\",\"top3\":[\"Code#1:820M\"]}}\n"
         );

@@ -1,7 +1,6 @@
 use super::companion_loop::{collect_companion_snaps, CompanionSlot, CompanionWatchSnap};
 use super::task_watch::{MonitoredTaskSlot, MonitoredTaskWatchSnap};
 use crate::Args;
-use chrono::{DateTime, Utc};
 use maint_analytics::discovery::resolve_wsl_distro;
 #[cfg(feature = "telemetry-digest")]
 use maint_analytics::telemetry_digest::PushBusRuntime;
@@ -292,13 +291,13 @@ pub(crate) struct DaemonRuntimeState {
     pub net_change_requested: bool,
     pub tz_stabilizer: TzSwitchStabilizer,
     pub last_geo: Option<Instant>,
-    pub last_geo_wall: DateTime<Utc>,
+    pub last_geo_wall: maint_core::UtcTimestamp,
     pub last_sup_poke: Option<Instant>,
     pub last_tz_reconcile: Option<Instant>,
     pub last_tz_reconcile_iana: Option<String>,
     pub next_gov_at: Instant,
-    pub wall_next_gov_at: DateTime<Utc>,
-    pub last_loop_wall: DateTime<Utc>,
+    pub wall_next_gov_at: maint_core::UtcTimestamp,
+    pub last_loop_wall: maint_core::UtcTimestamp,
     pub active_gov_iv_sec: u64,
     pub last_hb: Instant,
     pub last_snap: Instant,
@@ -421,7 +420,7 @@ impl DaemonRuntimeState {
         let state_path = out_dir.join(REL_DAEMON_USER_STATE);
         let cascade_state_path = out_dir.join(REL_CASCADE_PROXY_STATE);
         let (boot_dt, _, _) = query_os_boot_and_uptime();
-        let boot_time_utc = boot_dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        let boot_time_utc = boot_dt.to_iso_z();
         let prev_state = read_prev_daemon_meta(&state_path);
         let unclean_restart_detected = prev_state.clean_shutdown == Some(false);
         let last_clean_shutdown_utc = prev_state.last_clean_shutdown_utc;
@@ -583,13 +582,13 @@ impl DaemonRuntimeState {
             net_change_requested: false,
             tz_stabilizer,
             last_geo: None,
-            last_geo_wall: Utc::now() - chrono::Duration::seconds(180),
+            last_geo_wall: maint_core::UtcTimestamp::now() - maint_core::TimeDelta::seconds(180),
             last_sup_poke: None,
             last_tz_reconcile: None,
             last_tz_reconcile_iana: None,
             next_gov_at: Instant::now(),
-            wall_next_gov_at: Utc::now(),
-            last_loop_wall: Utc::now(),
+            wall_next_gov_at: maint_core::UtcTimestamp::now(),
+            last_loop_wall: maint_core::UtcTimestamp::now(),
             active_gov_iv_sec: gov_interval_sec,
             last_hb: Instant::now(),
             last_snap: Instant::now(),
@@ -1121,11 +1120,10 @@ pub(crate) fn init_sandbox_state_for_test(root: &Path) -> DaemonRuntimeState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maint_core::TempSandboxDir;
 
     #[test]
     fn write_user_state_snapshot_and_bootstrap_load_work_in_sandbox() {
-        let Ok(sb) = TempSandboxDir::create("maintd_user_state_test") else {
+        let Ok(sb) = tempfile::tempdir() else {
             return;
         };
         let state_p = sb.path().join("daemon-user-state.json");

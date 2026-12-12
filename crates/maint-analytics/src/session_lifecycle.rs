@@ -131,7 +131,7 @@ pub fn save_session_lifecycle_state(out_dir: &Path, state: &SessionLifecycleStat
     Ok(())
 }
 
-fn hours_since_iso(ts: Option<&str>, now: chrono::DateTime<chrono::Utc>) -> Option<f64> {
+fn hours_since_iso(ts: Option<&str>, now: maint_core::UtcTimestamp) -> Option<f64> {
     let raw = ts?.trim();
     if raw.is_empty() {
         return None;
@@ -154,7 +154,7 @@ pub fn evaluate_session_lifecycle_due(
     let dev_iv_h = lc.resolved_devmem_sync_interval_hours();
     let state_path = OutPaths::new(out_dir).session_lifecycle_state();
     let state = load_session_lifecycle_state(out_dir);
-    let now = chrono::Utc::now();
+    let now = maint_core::UtcTimestamp::now();
     let hours_since = hours_since_iso(state.last_run_utc.as_deref(), now);
     let due = any_enabled && hours_since.is_none_or(|h| h >= iv_h);
     let hours_until = if !any_enabled {
@@ -177,10 +177,10 @@ pub fn evaluate_session_lifecycle_due(
             .last_run_utc
             .as_deref()
             .and_then(parse_utc_flex)
-            .map(|dt| dt + chrono::Duration::seconds((iv_h * 3600.0).round() as i64))
+            .map(|dt| dt + maint_core::TimeDelta::seconds((iv_h * 3600.0).round() as i64))
         {
-            Some(t) => Some(t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
-            None => Some(now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            Some(t) => Some(t.to_iso_z()),
+            None => Some(now.to_iso_z()),
         }
     };
     let preset = if policy.session_governance.auto_lifecycle.enabled {

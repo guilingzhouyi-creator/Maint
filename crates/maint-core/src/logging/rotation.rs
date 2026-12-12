@@ -3,7 +3,7 @@ use super::{
     LOG_COMPRESSION_ERRORS, LOG_ROTATIONS,
 };
 use crate::error::{MaintError, Result};
-use chrono::{DateTime, Utc};
+use crate::utc_time::UtcTimestamp;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use std::fs::{File, OpenOptions};
@@ -32,8 +32,11 @@ fn compress_file_to_gz_dest(
     let base_for_name = explicit_stem_path.unwrap_or(path);
     let mut gz_path = PathBuf::from(format!("{}.gz", base_for_name.display()));
     if gz_path.exists() {
-        let stamp =
-            format_utc_compact_iso(mtime.map(DateTime::<Utc>::from).unwrap_or_else(Utc::now));
+        let stamp = format_utc_compact_iso(
+            mtime
+                .map(UtcTimestamp::from)
+                .unwrap_or_else(UtcTimestamp::now),
+        );
         gz_path = PathBuf::from(format!("{}.{stamp}.gz", base_for_name.display()));
     }
     let tmp_path = PathBuf::from(format!("{}.tmp", gz_path.display()));
@@ -42,12 +45,14 @@ fn compress_file_to_gz_dest(
             path: path.to_path_buf(),
             source,
         })?;
-        let mut src_reader = BufReader::with_capacity(65_536, src);
+        let mut src_reader =
+            BufReader::with_capacity(crate::config::catalog::DEFAULT_IO_BUF_BYTES, src);
         let out_file = File::create(&tmp_path).map_err(|source| MaintError::IoPath {
             path: tmp_path.clone(),
             source,
         })?;
-        let out_writer = BufWriter::with_capacity(65_536, out_file);
+        let out_writer =
+            BufWriter::with_capacity(crate::config::catalog::DEFAULT_IO_BUF_BYTES, out_file);
         let mut enc = GzEncoder::new(out_writer, Compression::fast());
         std::io::copy(&mut src_reader, &mut enc)?;
         let _out_writer = enc.finish()?;

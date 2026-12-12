@@ -1,8 +1,8 @@
 use crate::shared::{val_f64, val_i64};
-use chrono::{Duration, Utc};
 use maint_core::config::{expand_env_vars, ContextGovCfg};
 use maint_core::math::round_n;
 use maint_core::sha256_hex_bytes;
+use maint_core::{TimeDelta, UtcTimestamp};
 use maint_win32::run_command_capture_bounded;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -184,9 +184,7 @@ pub fn audit_rtk_leaks_with_cfg(rolling_days: i64, cg: &ContextGovCfg) -> RtkLea
         };
     }
 
-    let cutoff = (Utc::now() - Duration::days(rolling_days))
-        .format("%Y-%m-%dT%H:%M:%S")
-        .to_string();
+    let cutoff = (UtcTimestamp::now() - TimeDelta::days(rolling_days)).to_iso_no_z();
     let (mut tot_cmd, mut tot_in, mut tot_out, mut tot_sav, mut parse_fail_30d) =
         (0i64, 0i64, 0i64, 0i64, 0i64);
     let mut leaks = Vec::new();

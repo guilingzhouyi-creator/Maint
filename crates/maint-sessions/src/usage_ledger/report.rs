@@ -3,10 +3,10 @@ use super::queries::{
     cache_hit_pct, query_all_window_stats, AgentTokenRow, BuiltTokenAnalytics, DailyTokenRow,
     FallbackUnindexed, ModelTokenRow, MonthlyTokenRow, TokenAnalyticsReport, WorkspaceTokenRow,
 };
-use chrono::{DateTime, Utc};
 use maint_core::error::Result;
 use maint_core::math::{fmt_commas_u64, fmt_commas_usd, round_n};
 use maint_core::sync::write_atomic_utf8;
+use maint_core::UtcTimestamp;
 use maint_core::{FastHashMap, FastHashSet};
 use rusqlite::Connection;
 use std::path::Path;
@@ -259,8 +259,8 @@ pub fn build_token_analytics(
     });
     by_workspace.truncate(15);
 
-    let gen_at = DateTime::<Utc>::from_timestamp(now_epoch as i64, 0)
-        .unwrap_or_else(Utc::now)
+    let gen_at = UtcTimestamp::from_timestamp(now_epoch as i64, 0)
+        .unwrap_or_else(UtcTimestamp::now)
         .to_rfc3339();
     let report = TokenAnalyticsReport {
         schema_version: 1,

@@ -9,9 +9,9 @@ use crate::network_win::{
     adapter_dns_by_family, flush_dns_resolver_cache, set_interface_dns_servers,
 };
 use crate::os_env::is_current_process_admin;
-use chrono::{Datelike, Duration, NaiveDateTime, Utc};
 use maint_core::config::{DnsDohConfig, NetworkConfig, NetworkProfileCfg, PortsConfig};
 use maint_core::error::Result;
+use maint_core::{CivilDateTime, TimeDelta, UtcTimestamp};
 use std::fs;
 
 /// Periodic / event-driven guard driven directly by consolidated [`NetworkConfig`].
@@ -153,7 +153,7 @@ fn ensure_doh_tick_inner(
 
     let (set_idx, exp_srv, exp_sec, exp_tpl) =
         if cfg.rotation.enabled && !cfg.rotation.sets.is_empty() {
-            let idx = ((Utc::now().ordinal0() + 1) as usize) % cfg.rotation.sets.len();
+            let idx = ((UtcTimestamp::now().ordinal0() + 1) as usize) % cfg.rotation.sets.len();
             let s = &cfg.rotation.sets[idx];
             (
                 idx as i32,
@@ -218,14 +218,12 @@ fn ensure_doh_tick_inner(
     }
 
     let mut h = read_doh_health(&health_file);
-    let now_utc = Utc::now();
-    let now_iso = now_utc.format("%Y-%m-%d %H:%M:%S").to_string();
+    let now_utc = UtcTimestamp::now();
+    let now_iso = now_utc.to_space_hms();
     let mut cooling = false;
     if !h.cooldown_until.is_empty() {
-        if let Ok(until) =
-            NaiveDateTime::parse_from_str(h.cooldown_until.trim(), "%Y-%m-%d %H:%M:%S")
-        {
-            cooling = now_utc.naive_utc() < until;
+        if let Some(until) = CivilDateTime::parse_space_hms(h.cooldown_until.trim()) {
+            cooling = now_utc.civil_utc() < until;
         }
         if !cooling {
             h.cooldown_until.clear();
@@ -306,9 +304,7 @@ fn ensure_doh_tick_inner(
         std::thread::sleep(std::time::Duration::from_secs(2));
         let recovered = test_dns_resolve_udp_or_os(&[], probe_domain);
         let cd_mins = doh_pol.resolved_failopen_cooldown_minutes();
-        h.cooldown_until = (now_utc + Duration::minutes(cd_mins))
-            .format("%Y-%m-%d %H:%M:%S")
-            .to_string();
+        h.cooldown_until = (now_utc + TimeDelta::minutes(cd_mins)).to_space_hms();
         h.failures = 0;
         h.first_fail_at.clear();
         save_doh_health(&health_file, &h);

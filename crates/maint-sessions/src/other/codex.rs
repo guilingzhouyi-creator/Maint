@@ -13,9 +13,9 @@ use crate::core::{
     WorkspaceNormCfg, DISTILL_SCHEMA_VERSION,
 };
 use crate::usage_ledger::{now_unix_secs, LedgerSessionTokens};
-use chrono::{DateTime, Utc};
 use maint_core::math::round_n;
 use maint_core::FastHashMap;
+use maint_core::UtcTimestamp;
 use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -421,10 +421,9 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
         let sm = state_meta.get(&sid).cloned().unwrap_or_default();
         let (th_ts, th_steps) = th_meta.get(&sid).copied().unwrap_or((0.0, 0));
         let eff_ts = sm.ts.max(th_ts).max(mt);
-        let month_tag = DateTime::<Utc>::from_timestamp(eff_ts as i64, 0)
-            .unwrap_or_else(Utc::now)
-            .format("%Y-%m")
-            .to_string();
+        let month_tag = UtcTimestamp::from_timestamp(eff_ts as i64, 0)
+            .unwrap_or_else(UtcTimestamp::now)
+            .to_ym();
         let distill_gz = ctx
             .distilled_root
             .join(ctx.agent_name)
@@ -499,8 +498,8 @@ pub fn collect_codex_family(ctx: &mut CodexCollectCtx<'_>) -> (Vec<SessionIndexR
                                 .as_deref()
                                 .and_then(|s| serde_json::from_str(s).ok())
                                 .unwrap_or_default();
-                            let ts_iso = DateTime::<Utc>::from_timestamp_millis(cts_ms)
-                                .map(|d| d.to_rfc3339())
+                            let ts_iso = UtcTimestamp::from_timestamp_millis(cts_ms)
+                                .map(UtcTimestamp::to_rfc3339)
                                 .unwrap_or_default();
                             match itype.as_str() {
                                 "userMessage" => {

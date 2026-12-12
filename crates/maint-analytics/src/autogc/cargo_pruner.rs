@@ -5,10 +5,9 @@
 //! `doc/`, `examples/`) sorted oldest-first across both root profiles and `<target-triple>/<profile>`
 //! layouts without spawning external processes.
 
-use chrono::{DateTime, Utc};
 use maint_core::config::Policy;
 use maint_core::error::Result;
-use maint_core::{FastHashMap, FastHashSet};
+use maint_core::{FastHashMap, FastHashSet, UtcTimestamp};
 use maint_win32::filesystem_ntfs::{get_dir_stats_kernel_simple, remove_tree_safe};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -176,7 +175,7 @@ pub fn prune_cargo_target_native(
         return Ok(rep);
     }
 
-    let now_secs = Utc::now().timestamp();
+    let now_secs = UtcTimestamp::now().timestamp();
     let cutoff_secs = now_secs.saturating_sub((opts.max_age_days.max(1) as i64) * 86_400);
     let active_window_secs = 2 * 86_400; // keep all hashes touched in last 48h as warm
 
@@ -368,7 +367,7 @@ pub fn prune_cargo_target_native(
             }
         }
     }
-    let _ = DateTime::<Utc>::UNIX_EPOCH;
+    let _ = UtcTimestamp::UNIX_EPOCH;
     Ok(rep)
 }
 

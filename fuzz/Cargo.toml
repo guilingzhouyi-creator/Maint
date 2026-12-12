@@ -40,3 +40,10 @@ path = "fuzz_targets/fuzz_redact_text.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_utc_time"
+path = "fuzz_targets/fuzz_utc_time.rs"
+test = false
+doc = false
+bench = false

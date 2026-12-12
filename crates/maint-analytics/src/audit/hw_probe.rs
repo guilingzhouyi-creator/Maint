@@ -1,9 +1,9 @@
 use super::runner::AuditScope;
-use chrono::{DateTime, Utc};
 use maint_core::config::{or_pos_f64, Policy};
 use maint_core::math::round_n;
 use maint_core::FastHashMap;
 use maint_core::FastHashSet;
+use maint_core::UtcTimestamp;
 use maint_win32::filesystem_ntfs::filetime_to_datetime_utc;
 use maint_win32::memory_pdh::{
     compute_mem_cache_delta, query_cpu_hardware_info, query_os_memory_quick,
@@ -32,7 +32,7 @@ pub(super) struct HardwareSample {
     pub metrics: CpuDiskMetrics,
     pub os_mem: OsMemoryQuick,
     pub mem_lists: Option<SystemMemoryListStats>,
-    pub boot_utc: DateTime<Utc>,
+    pub boot_utc: UtcTimestamp,
     pub up_hr: f64,
     pub pf_used_mb: u64,
     pub pf_peak_mb: u64,
@@ -409,7 +409,7 @@ fn compute_cpu_disk_metrics(
 /// Attribute live processes to boot phases, ghost commits, handle leaks, and runtime families directly over SoA columns.
 pub(super) fn summarize_process_telemetry(
     soa: &ProcessTableSoA,
-    boot_utc: DateTime<Utc>,
+    boot_utc: UtcTimestamp,
     policy: &Policy,
 ) -> ProcessTelemetrySummary {
     let core_win = or_pos_f64(policy.thresholds.m6_core_window_minutes, 1.5);
@@ -569,7 +569,9 @@ pub(super) fn summarize_process_telemetry(
             vmmem_running = true;
             vmmem_priv_mb += private_mb;
         }
-        if name_lower == "python" || name_lower == "python.exe" {
+        if name_lower == maint_core::strip_exe_suffix(maint_core::config::catalog::EXE_PYTHON)
+            || name_lower == maint_core::config::catalog::EXE_PYTHON
+        {
             mcp_cnt += 1;
         }
         if name_lower.contains("ollama") || name_lower.contains("llama-server") {
@@ -766,7 +768,7 @@ pub(super) fn build_m6_value(
     total_procs: usize,
 ) -> Value {
     let m6 = M6AuditTelemetry {
-        boot_time_utc: hw.boot_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        boot_time_utc: hw.boot_utc.to_iso_z(),
         uptime_hours: hw.up_hr,
         total_gb: hw.os_mem.total_gb,
         used_gb: hw.os_mem.used_gb,

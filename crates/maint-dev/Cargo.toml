@@ -31,9 +31,8 @@ maint-win32 = { workspace = true, features = ["win32-admin-com", "win32-tasks", 
 maint-analytics = { workspace = true, features = ["sqlite-sessions", "dedup", "full-scanners", "telemetry-digest"] }
 maint-ops.workspace = true
 anyhow.workspace = true
-chrono.workspace = true
 flate2.workspace = true
-mimalloc = { version = "0.1", default-features = false, optional = true }
+mimalloc = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 

@@ -1,0 +1,23 @@
+id: no-raw-registry-subkeys
+language: Rust
+severity: error
+message: "Hardcoded Windows Registry subkey path outside `maint_win32::constants` / `catalog`; define `REG_*` SSOT constant."
+note: "Consolidate registry subkeys under `crates/maint-win32/src/constants.rs` or `crates/maint-core/src/config/catalog/constants.rs`."
+files:
+  - "crates/*/src/**/*.rs"
+ignores:
+  - "crates/maint-win32/src/constants.rs"
+  - "crates/maint-core/src/config/catalog/**/*.rs"
+  - "crates/maint-dev/**/*.rs"
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  kind: string_literal
+  regex: "(?i)^r?#*\"(SOFTWARE|SYSTEM)\\\\(Microsoft|Policies|CurrentControlSet|WOW6432Node)\\\\"
+  not:
+    inside:
+      kind: mod_item
+      has:
+        field: name
+        regex: "^tests$"
+      stopBy: end

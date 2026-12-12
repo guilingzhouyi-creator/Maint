@@ -172,7 +172,10 @@ impl DaemonScheduleCfg {
 
     #[must_use]
     pub fn resolved_user_daemon_task_name(&self) -> &str {
-        non_empty_trimmed(&self.user_daemon_task_name, r"\Maint-RuntimeGovernor")
+        non_empty_trimmed(
+            &self.user_daemon_task_name,
+            crate::config::catalog::TASK_PATH_RUNTIME_GOVERNOR,
+        )
     }
 
     #[must_use]
@@ -453,7 +456,7 @@ pub struct DeployPipelineCfg {
 impl Default for DeployPipelineCfg {
     fn default() -> Self {
         Self {
-            uac_timeout_sec: 240,
+            uac_timeout_sec: crate::config::catalog::DEFAULT_UAC_BATCH_TIMEOUT_SEC as u32,
             use_shadow_uac_worker: true,
             auto_rollback_on_verify_fail: true,
             rollback_keep_generations: 2,
@@ -480,7 +483,10 @@ impl Default for DeployPipelineCfg {
 impl DeployPipelineCfg {
     #[must_use]
     pub fn resolved_uac_timeout_sec(&self) -> u32 {
-        or_pos_u32(self.uac_timeout_sec, 240)
+        or_pos_u32(
+            self.uac_timeout_sec,
+            crate::config::catalog::DEFAULT_UAC_BATCH_TIMEOUT_SEC as u32,
+        )
     }
 
     #[must_use]

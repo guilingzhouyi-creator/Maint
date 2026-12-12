@@ -237,7 +237,7 @@ pub fn build_capability_registry(snap: ProbeSnapshot) -> CapabilityRegistry {
     if !snap.proxy_stack.configured {
         skipped.push(SkippedCapability {
             id: "network_stack".to_owned(),
-            reason: "network_profile neutral/disabled by default; opt in via `maint init --network-mode managed|preset` or MCP `maint_net_config`".to_owned(),
+            reason: "network_profile neutral/disabled by default; opt in via `maint init --network-mode managed|preset` or MCP `maint_control_plane(action='net.set_profile')`".to_owned(),
         });
     }
     if !snap.memory_bridge_available {

@@ -16,7 +16,7 @@ use maint_core::{
     append_deployment_ledger_jsonl, extract_version_section, parse_deployment_ledger,
     render_deployments_index_markdown, rewrite_unresolvable_doc_links_for_doc,
     rewrite_unresolvable_doc_links_for_prod, sha256_hex_file, DeploymentLedgerEntry, MaintError,
-    Policy, SemVer3, TempSandboxDir,
+    Policy, SemVer3, TempStageDir,
 };
 use maint_win32::hidden_command;
 use serde_json::{json, Value};
@@ -35,10 +35,10 @@ pub(super) struct StagedBinaryArtifact<'a> {
 pub(super) fn resolve_deploy_source_bin_dir(
     opts: &DeployOpts,
     pol_cfg: &Policy,
-) -> anyhow::Result<(PathBuf, Option<TempSandboxDir>)> {
+) -> anyhow::Result<(PathBuf, Option<TempStageDir>)> {
     let cur_exe = std::env::current_exe()?;
     let (source_bin_dir, archive_stage_td) = if let Some(ref tag_or_latest) = opts.from_release {
-        let td = TempSandboxDir::create("maint_release_dl")?;
+        let td = TempStageDir::create("maint_release_dl")?;
         let zip_p =
             prepare_release_source_dir(tag_or_latest, &opts.target_home, pol_cfg, td.path())?;
         let unpack_dir = td.path().join("unpacked");
@@ -47,7 +47,7 @@ pub(super) fn resolve_deploy_source_bin_dir(
         (bin_dir, Some(td))
     } else if let Some(ref archive_path) = opts.from_archive {
         verify_archive_sha256_sidecar(archive_path)?;
-        let td = TempSandboxDir::create("maint_archive_unpack")?;
+        let td = TempStageDir::create("maint_archive_unpack")?;
         let unpack_dir = td.path().join("unpacked");
         let _ = extract_zip_archive_safe(archive_path, &unpack_dir, ZipExtractLimits::default())?;
         let bin_dir = locate_extracted_bin_dir(&unpack_dir)?;
@@ -115,6 +115,7 @@ pub fn verify_clean_prod_binary_surface(bin_dir: &Path) -> anyhow::Result<()> {
     let user_exe = bin_dir.join(catalog::BIN_MAINTD_USER_EXE);
     if user_exe.is_file() {
         maint_win32::verify_pe_execution_level(&user_exe, "asInvoker")?;
+        maint_win32::verify_prod_pe_hygiene(&user_exe, true)?;
         let st_out = hidden_command(&user_exe).arg("--self-test").output()?;
         if st_out.status.code() != Some(2) {
             return Err(MaintError::InvalidConfig(format!(
@@ -127,7 +128,18 @@ pub fn verify_clean_prod_binary_surface(bin_dir: &Path) -> anyhow::Result<()> {
     let sys_exe = bin_dir.join(catalog::BIN_MAINTD_SYS_EXE);
     if sys_exe.is_file() {
         maint_win32::verify_pe_execution_level(&sys_exe, "requireAdministrator")?;
+        maint_win32::verify_prod_pe_hygiene(&sys_exe, true)?;
         if maint_win32::is_current_process_admin() {
+            let sys_help = hidden_command(&sys_exe).arg("--help").output()?;
+            if !sys_help.status.success()
+                || contains_self_test(&String::from_utf8_lossy(&sys_help.stdout))
+            {
+                return Err(MaintError::InvalidConfig(
+                    "refusing release maintd-sys.exe exposing --self-test or failing --help"
+                        .to_owned(),
+                )
+                .into());
+            }
             let st_out = hidden_command(&sys_exe).arg("--self-test").output()?;
             if st_out.status.code() != Some(2) {
                 return Err(MaintError::InvalidConfig(format!(
@@ -139,6 +151,7 @@ pub fn verify_clean_prod_binary_surface(bin_dir: &Path) -> anyhow::Result<()> {
         }
     }
     maint_win32::verify_pe_execution_level(&src_maint, "asInvoker")?;
+    maint_win32::verify_prod_pe_hygiene(&src_maint, false)?;
     Ok(())
 }
 
@@ -167,6 +180,7 @@ pub(super) fn stage_and_verify_binaries<'a>(
                                 .into());
                             }
                             let _ = maint_win32::verify_stripped_pe32_plus(&bp)?;
+                            maint_win32::verify_prod_pe_hygiene(&bp, b != catalog::BIN_MAINT_EXE)?;
                             let ver = maint_win32::probe_binary_version(&bp)?;
                             let dst_stage = stage_bin.join(b);
                             fs::copy(&bp, &dst_stage)?;
@@ -665,8 +679,8 @@ pub(super) fn append_deploy_ledger_to_sync(
     let parsed_entries = parse_deployment_ledger(&next_ledger)?;
     let index_md = render_deployments_index_markdown(&parsed_entries);
 
-    let stage_ledger = stage_releases.join("deployments.jsonl");
-    let stage_index = stage_releases.join("README.md");
+    let stage_ledger = stage_releases.join(catalog::FILE_DEPLOYMENTS_JSONL);
+    let stage_index = stage_releases.join(catalog::FILE_DEPLOYMENTS_README);
     write_atomic_utf8(&stage_ledger, &next_ledger)?;
     write_atomic_utf8(&stage_index, &index_md)?;
     sync_pairs.push(SyncPair {

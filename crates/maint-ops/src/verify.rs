@@ -1,6 +1,6 @@
 use maint_core::config::catalog;
 use maint_core::error::MaintError;
-use maint_core::TempSandboxDir;
+use maint_core::TempStageDir;
 use maint_win32::hidden_command;
 use maint_win32::network_win::query_best_ipv4_interface_index;
 use serde::{Deserialize, Serialize};
@@ -198,6 +198,15 @@ pub fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyProdReport
                 format!("PE verification failed for {}: {e}", bin.display()),
             ),
         }
+        if bin.is_file() {
+            match maint_win32::verify_prod_pe_hygiene(bin, *bin != maint_exe) {
+                Ok(()) => check(
+                    true,
+                    format!("PE test-marker hygiene clean: {}", bin.display()),
+                ),
+                Err(e) => check(false, e.to_string()),
+            }
+        }
     }
 
     if maint_exe.is_file() {
@@ -274,6 +283,13 @@ pub fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyProdReport
         );
     }
     if sys_exe.is_file() && maint_win32::is_current_process_admin() {
+        let shelp = run_cmd_capture(&sys_exe, &["--help"]);
+        check(
+            shelp
+                .as_ref()
+                .is_ok_and(|(c, t)| *c == 0 && !contains_self_test(t)),
+            "Production maintd-sys --help leaked --self-test flag".to_owned(),
+        );
         let sst = run_cmd_capture(&sys_exe, &["--self-test"]);
         check(
             sst.as_ref().is_ok_and(|(c, _)| *c == 2),
@@ -582,7 +598,7 @@ pub fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyProdReport
     check(dv_ok, "maint docs-verify failed".to_owned());
 
     // 5. Isolated sandbox runtime checks
-    if let Ok(td) = TempSandboxDir::create("pc_maint_prod_chk") {
+    if let Ok(td) = TempStageDir::create("pc_maint_prod_chk") {
         let tmp_root = td.path();
         let _ = fs::create_dir_all(tmp_root.join("logs"));
         let _ = fs::create_dir_all(tmp_root.join("reports"));
@@ -676,16 +692,16 @@ pub fn run_verify_prod(opts: &VerifyProdOpts) -> anyhow::Result<VerifyProdReport
         });
         check(ap_ok, "maint apply --dry-run failed".to_owned());
 
-        let now = chrono::Utc::now();
+        let now = maint_core::UtcTimestamp::now();
         let r1 = json!({
-            "ts": (now - chrono::Duration::minutes(60)).format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "ts": (now - maint_core::TimeDelta::minutes(60)).to_iso_z(),
             "reason": "scheduled", "usedGb": 18.0, "freeGb": 13.8, "commitPct": 55.0,
             "standbyGb": 12.0, "freeZeroGb": 1.0, "compMb": 200, "pagesInSec": 10.0,
             "copyActive": true, "copyOpsSec": 60.0, "copyHitPct": 99.0, "copyHitDeltaPct": 99.0,
             "copyBootPct": 96.0, "softHitPct": 99.0, "regime": "HEALTHY_WARM", "top3": ["Code#1:800M"]
         });
         let r2 = json!({
-            "ts": (now - chrono::Duration::minutes(10)).format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "ts": (now - maint_core::TimeDelta::minutes(10)).to_iso_z(),
             "reason": "scheduled", "usedGb": 19.0, "freeGb": 12.8, "commitPct": 58.0,
             "standbyGb": 11.2, "freeZeroGb": 0.8, "compMb": 250, "pagesInSec": 25.0,
             "copyActive": true, "copyOpsSec": 90.0, "copyHitPct": 95.0, "copyHitDeltaPct": 95.0,

@@ -35,8 +35,7 @@ pub use wire_standards::{
 mod tests {
     use super::*;
     use crate::gc::{write_maint_gc_event, GcLedgerEvent};
-    use chrono::TimeZone;
-    use maint_core::OutPaths;
+    use maint_core::{CivilDate, OutPaths, UtcTimestamp};
     use serde_json::json;
     use std::collections::BTreeMap;
     use std::fs;
@@ -57,7 +56,7 @@ mod tests {
         )
         .is_ok());
 
-        let now = chrono::Utc.with_ymd_and_hms(2026, 12, 5, 10, 0, 0).single();
+        let now = CivilDate::from_ymd_opt(2026, 12, 5).and_then(|d| d.and_hms_utc(10, 0, 0, 0));
         assert!(now.is_some());
         let Some(now_dt) = now else { return };
 
@@ -238,7 +237,7 @@ mod tests {
         let logs_dir = OutPaths::new(&out_dir).logs_dir();
         let _ = std::fs::create_dir_all(&logs_dir);
         let _ = std::fs::create_dir_all(&main_dir);
-        let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let ts = UtcTimestamp::now().to_iso_z();
         let line = json!({
             "ts": ts,
             "level": "WARN",
@@ -455,10 +454,10 @@ mod tests {
         let sess_dir = OutPaths::new(out_dir.path()).analytics_sessions_dir();
         assert!(fs::create_dir_all(&sess_dir).is_ok());
 
-        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let today = UtcTimestamp::now().to_ymd();
         let tok_json = serde_json::json!({
             "schemaVersion": 1,
-            "generatedAt": chrono::Utc::now().to_rfc3339(),
+            "generatedAt": UtcTimestamp::now().to_rfc3339(),
             "last7d": {
                 "requests": 120,
                 "errorRequests": 2,
@@ -517,13 +516,13 @@ mod tests {
             let Ok(con) = maint_sessions::usage_ledger::open_ledger(&db_p) else {
                 return;
             };
-            let now_s = chrono::Utc::now().timestamp() as f64;
+            let now_s = UtcTimestamp::now().timestamp() as f64;
             let _ = con.execute(
                 "INSERT INTO api_calls (call_key, ts, epoch, day, month, source, agent, model, provider, session, input_tokens, output_tokens, cache_read_tokens, cost_usd, status, is_error)
                  VALUES (?1, ?2, ?3, ?4, ?5, 'magpie', 'codex', 'gpt-6', 'openai', 'sess-1', 1000, 200, 9000, 1.25, '200', 0)",
                 rusqlite::params![
                     "k-1",
-                    chrono::Utc::now().to_rfc3339(),
+                    UtcTimestamp::now().to_rfc3339(),
                     now_s,
                     today,
                     &today[..7]

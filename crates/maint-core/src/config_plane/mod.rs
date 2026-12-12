@@ -735,7 +735,6 @@ pub fn build_domain_inventory(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::TempSandboxDir;
 
     #[test]
     fn config_domain_specs_cover_all_ids_with_canonical_paths() {
@@ -750,7 +749,7 @@ mod tests {
                 spec.id
             );
         }
-        let Ok(sb) = TempSandboxDir::create("maint_cfg_plane_inv") else {
+        let Ok(sb) = tempfile::tempdir() else {
             return;
         };
         let rows = build_domain_inventory(sb.path(), Some(sb.path()));

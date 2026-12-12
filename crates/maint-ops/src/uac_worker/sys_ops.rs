@@ -280,10 +280,13 @@ pub(super) fn compact_plan_vhdx(
                 .is_some_and(|e| e.eq_ignore_ascii_case("vhdx"))
         {
             let was_sparse = query_file_sparse_flag(&vp).unwrap_or(false);
-            let _ = hidden_command("wsl.exe")
+            let _ = hidden_command(maint_core::config::catalog::EXE_WSL)
                 .args(["-d", distro, "-u", "root", "--", "fstrim", "-v", "/"])
                 .output();
-            match hidden_command("wsl.exe").arg("--shutdown").output() {
+            match hidden_command(maint_core::config::catalog::EXE_WSL)
+                .arg("--shutdown")
+                .output()
+            {
                 Ok(o) if o.status.success() => {}
                 Ok(o) => errors.push(format!(
                     "wsl --shutdown failed: {}",
@@ -292,7 +295,7 @@ pub(super) fn compact_plan_vhdx(
                 Err(e) => errors.push(format!("wsl --shutdown spawn failed: {e}")),
             }
             if was_sparse {
-                match hidden_command("wsl.exe")
+                match hidden_command(maint_core::config::catalog::EXE_WSL)
                     .args([
                         "--manage",
                         distro,
@@ -328,11 +331,13 @@ pub(super) fn compact_plan_vhdx(
                     "select vdisk file=\"{}\"\nattach vdisk readonly\ncompact vdisk\ndetach vdisk\n",
                     vp.display()
                 );
-                let tmp_s = out_dir.join("logs").join("diskpart-compact.txt");
+                let tmp_s = maint_core::OutPaths::new(out_dir)
+                    .logs_dir()
+                    .join(maint_core::config::catalog::FILE_DISKPART_COMPACT_TXT);
                 if let Err(e) = write_atomic_utf8(&tmp_s, &script) {
                     errors.push(format!("Write diskpart script failed: {e}"));
                 } else {
-                    match hidden_command("diskpart.exe")
+                    match hidden_command(maint_core::config::catalog::EXE_DISKPART)
                         .args(["/s", &tmp_s.to_string_lossy()])
                         .output()
                     {
@@ -348,7 +353,7 @@ pub(super) fn compact_plan_vhdx(
             }
             let after_b = get_physical_file_size(&vp).unwrap_or(before_b);
             if was_sparse {
-                match hidden_command("wsl.exe")
+                match hidden_command(maint_core::config::catalog::EXE_WSL)
                     .args(["--manage", distro, "--set-sparse", "true", "--allow-unsafe"])
                     .output()
                 {

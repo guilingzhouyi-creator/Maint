@@ -251,7 +251,7 @@ pub fn verify_ports_contract_for_cfg_with_tcp(
         };
         let up_port = cfg.roles.get(role_key).map(|r| r.port).unwrap_or(0);
         if up_port > 0 {
-            let want = format!("127.0.0.1/{up_port}");
+            let want = format!("{}/{up_port}", maint_core::config::catalog::LOOPBACK_IPV4);
             let got = query_portproxy_target(wpp.port);
             push(
                 &format!("WSL PortProxy target == {role_key}"),

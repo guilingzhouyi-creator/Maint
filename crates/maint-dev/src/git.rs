@@ -351,7 +351,7 @@ pub fn verify_preflight_stamp(
     };
     let cur_head = git_stdout_trim(&root, &["rev-parse", "HEAD"]).unwrap_or_default();
     let cur_status = compute_worktree_status_hash(&root);
-    let now_sec = chrono::Utc::now().timestamp();
+    let now_sec = maint_core::UtcTimestamp::now().timestamp();
     let exp = StampExpect {
         cur_head: &cur_head,
         cur_status_hash: &cur_status,
@@ -1119,7 +1119,14 @@ pub fn run_git_preflight(
                 "--format",
                 "{p}",
             ],
-            &["windows ", "windows-sys ", "winreg "],
+            &[
+                "windows ",
+                "windows-sys ",
+                "winreg ",
+                "parking_lot ",
+                "tempfile ",
+                "chrono ",
+            ],
         ),
         (
             "maint-analytics(no-default-features)",
@@ -1144,7 +1151,10 @@ pub fn run_git_preflight(
                 "ruzstd ",
                 "blake3 ",
                 "fastcdc ",
+                "parking_lot ",
                 "regex ",
+                "tempfile ",
+                "chrono ",
             ],
         ),
         (
@@ -1172,6 +1182,8 @@ pub fn run_git_preflight(
                 "fastcdc ",
                 "parking_lot ",
                 "regex ",
+                "tempfile ",
+                "chrono ",
             ],
         ),
         (
@@ -1200,6 +1212,8 @@ pub fn run_git_preflight(
                 "fastcdc ",
                 "parking_lot ",
                 "regex ",
+                "tempfile ",
+                "chrono ",
             ],
         ),
         (
@@ -1225,6 +1239,9 @@ pub fn run_git_preflight(
                 "zstd ",
                 "ruzstd ",
                 "blake3 ",
+                "parking_lot ",
+                "tempfile ",
+                "chrono ",
             ],
         ),
         (
@@ -1252,6 +1269,9 @@ pub fn run_git_preflight(
                 "ruzstd ",
                 "blake3 ",
                 "regex ",
+                "parking_lot ",
+                "tempfile ",
+                "chrono ",
             ],
         ),
         (
@@ -1268,7 +1288,14 @@ pub fn run_git_preflight(
                 "--format",
                 "{p}",
             ],
-            &["maint-cli ", "maint-dev ", "ruzstd "],
+            &[
+                "maint-cli ",
+                "maint-dev ",
+                "parking_lot ",
+                "ruzstd ",
+                "tempfile ",
+                "chrono ",
+            ],
         ),
         (
             "maint-cli",
@@ -1286,7 +1313,13 @@ pub fn run_git_preflight(
                 "--format",
                 "{p}",
             ],
-            &["maint-dev ", "parking_lot ", "ruzstd "],
+            &[
+                "maint-dev ",
+                "parking_lot ",
+                "ruzstd ",
+                "tempfile ",
+                "chrono ",
+            ],
         ),
     ];
     let mut tree_violations = Vec::new();
@@ -1510,7 +1543,7 @@ pub fn run_git_preflight(
                 mode: mode_str.to_owned(),
                 skip_tests,
                 check_release_size,
-                created_epoch_sec: chrono::Utc::now().timestamp(),
+                created_epoch_sec: maint_core::UtcTimestamp::now().timestamp(),
                 ok: true,
             };
             if let Ok(pretty) = maint_core::to_pretty_json(&stamp) {
@@ -1903,7 +1936,7 @@ mod tests {
 
     #[test]
     fn advisory_parity_and_lf_checks_enforce_unified_configs() {
-        let Ok(sb) = maint_core::TempSandboxDir::create("maint_git_parity_lf") else {
+        let Ok(sb) = tempfile::tempdir() else {
             return;
         };
         let r = sb.path();

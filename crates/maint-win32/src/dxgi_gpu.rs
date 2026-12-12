@@ -16,7 +16,9 @@ fn read_registry_gpu_drivers() -> BTreeMap<String, String> {
     let cache = GPU_DRIVER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
     if let Ok(guard) = cache.lock() {
         if let Some((ts, ref map)) = *guard {
-            if ts.elapsed() < std::time::Duration::from_secs(60) {
+            if ts.elapsed()
+                < std::time::Duration::from_secs(crate::constants::DEFAULT_GPU_DRIVER_CACHE_TTL_SEC)
+            {
                 return map.clone();
             }
         }

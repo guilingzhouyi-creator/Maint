@@ -239,7 +239,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
         Cmd::Doh { action } => match action {
             DohCmd::Check { setup_dir } => {
                 let sdir = resolve_setup_dir(setup_dir, net_opt.as_deref(), main_dir);
-                let arch = sdir.join("archive");
+                let arch = maint_core::config::catalog::ProxySetupPaths::new(&sdir).archive_dir();
                 let net_cfg = net_opt.as_deref().cloned().unwrap_or_default();
                 let net_p = maint_core::HomePaths::new(main_dir).network();
                 let paths = DohPaths::with_files(&sdir, &arch, &net_p, &net_p);
@@ -249,7 +249,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             }
             DohCmd::Ensure { setup_dir } => {
                 let sdir = resolve_setup_dir(setup_dir, net_opt.as_deref(), main_dir);
-                let arch = sdir.join("archive");
+                let arch = maint_core::config::catalog::ProxySetupPaths::new(&sdir).archive_dir();
                 let net_cfg = net_opt.as_deref().cloned().unwrap_or_default();
                 let net_p = maint_core::HomePaths::new(main_dir).network();
                 let paths = DohPaths::with_files(&sdir, &arch, &net_p, &net_p);
@@ -266,7 +266,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 setup_dir,
             } => {
                 let sdir = resolve_setup_dir(setup_dir, net_opt.as_deref(), main_dir);
-                let arch = sdir.join("archive");
+                let arch = maint_core::config::catalog::ProxySetupPaths::new(&sdir).archive_dir();
                 let net_cfg = net_opt.as_deref().cloned().unwrap_or_default();
                 let net_p = maint_core::HomePaths::new(main_dir).network();
                 let dd = net_cfg.profile.doh_defaults.clone();
@@ -298,7 +298,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             }
             DohCmd::Restore { full, setup_dir } => {
                 let sdir = resolve_setup_dir(setup_dir, net_opt.as_deref(), main_dir);
-                let arch = sdir.join("archive");
+                let arch = maint_core::config::catalog::ProxySetupPaths::new(&sdir).archive_dir();
                 let net_cfg = net_opt.as_deref().cloned().unwrap_or_default();
                 let net_p = maint_core::HomePaths::new(main_dir).network();
                 let paths = DohPaths::with_files(&sdir, &arch, &net_p, &net_p);
@@ -341,7 +341,8 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 let mut fallback_ran = false;
                 if !signaled && admin {
                     let sdir = resolve_setup_dir(setup_dir, net_opt.as_deref(), main_dir);
-                    let arch = sdir.join("archive");
+                    let arch =
+                        maint_core::config::catalog::ProxySetupPaths::new(&sdir).archive_dir();
                     let net_p = maint_core::HomePaths::new(main_dir).network();
                     let paths = DohPaths::with_files(&sdir, &arch, &net_p, &net_p);
                     fallback_ran =
@@ -492,7 +493,10 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
             let resolved_timeout = timeout_sec.unwrap_or_else(|| {
                 maint_core::config_plane::global_config_plane_pool()
                     .snapshot_for(main_dir)
-                    .map_or(240, |s| s.policy.deploy_pipeline.resolved_uac_timeout_sec())
+                    .map_or(
+                        maint_core::config::catalog::DEFAULT_UAC_BATCH_TIMEOUT_SEC as u32,
+                        |s| s.policy.deploy_pipeline.resolved_uac_timeout_sec(),
+                    )
             });
             if let Some(plan_path) = plan {
                 if g_dry {
@@ -614,7 +618,6 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 include_elevated_tasks,
                 with_statistics,
                 without_statistics,
-                predeploy_hook: None,
                 rollback,
                 rollback_gen,
                 force_restart_daemons,
@@ -906,7 +909,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 },
                 dry_run: eff_dry,
                 ignore_hw_guard,
-                cache_dir: Some(out_dir.join("state")),
+                cache_dir: Some(maint_core::OutPaths::new(&out_dir).state_dir()),
                 scan_backend: backend,
                 max_groups_reported: 50,
             };

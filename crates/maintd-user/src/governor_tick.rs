@@ -3,10 +3,10 @@ use super::companion_loop::{tick_companions, CompanionTickCtx};
 use super::compute_boot_adaptive_interval_sec;
 use super::state::DaemonRuntimeState;
 use super::task_watch::{tick_monitored_tasks, TaskWatchCtx};
-use chrono::Utc;
 use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
 use maint_core::config::catalog::DEFAULT_USER_SESSION_LC_DEBOUNCE_SEC;
 use maint_core::logging::MaintEvent;
+use maint_core::{TimeDelta, UtcTimestamp};
 use maint_win32::network_win::append_user_log_cfg;
 use maint_win32::os_env::write_maint_event;
 use std::sync::atomic::Ordering;
@@ -35,13 +35,13 @@ pub(crate) fn tick_background_workers(
         } else {
             st.next_gov_at + step
         };
-        st.wall_next_gov_at = Utc::now() + chrono::Duration::seconds(st.active_gov_iv_sec as i64);
+        st.wall_next_gov_at = UtcTimestamp::now() + TimeDelta::seconds(st.active_gov_iv_sec as i64);
         *state_changed = true;
     }
 
     let wake_triggered = std::mem::take(&mut st.external_wake_requested) && !power_resumed;
     let now_tick = Instant::now();
-    let now_gov_wall = Utc::now();
+    let now_gov_wall = UtcTimestamp::now();
     if !st.skip_governor
         && !st.gov_in_flight.load(Ordering::Acquire)
         && (wake_triggered || now_tick >= st.next_gov_at || now_gov_wall >= st.wall_next_gov_at)
@@ -90,7 +90,7 @@ pub(crate) fn tick_background_workers(
             let step = std::time::Duration::from_secs(st.active_gov_iv_sec);
             st.next_gov_at = Instant::now() + step;
             st.wall_next_gov_at =
-                Utc::now() + chrono::Duration::seconds(st.active_gov_iv_sec as i64);
+                UtcTimestamp::now() + TimeDelta::seconds(st.active_gov_iv_sec as i64);
         }
     }
 
@@ -253,7 +253,7 @@ pub(crate) fn tick_probes_and_telemetry(
             && maint_win32::network_win::tcp_connect_probe(
                 maint_core::config::catalog::LOOPBACK_IPV4,
                 st.bridge_port,
-                300,
+                st.network.profile.resolved_probe_timeout_ms(),
             )
             .0;
         append_user_log_cfg(
@@ -315,11 +315,10 @@ pub(crate) fn tick_probes_and_telemetry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maint_core::TempSandboxDir;
 
     #[test]
     fn governor_tick_and_probe_wait_clamping_respect_dry_run_and_idle_floor() {
-        let Ok(sb) = TempSandboxDir::create("maintd_user_gov_tick") else {
+        let Ok(sb) = tempfile::tempdir() else {
             return;
         };
         let mut st = crate::state::init_sandbox_state_for_test(sb.path());

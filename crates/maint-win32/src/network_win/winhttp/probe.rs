@@ -25,7 +25,6 @@ use windows_sys::Win32::Networking::WinHttp::{
 };
 use windows_sys::Win32::Security::Cryptography::{CertFreeCertificateContext, CERT_CONTEXT};
 
-const TIMEOUT: Duration = Duration::from_secs(8);
 const PROXY_AUTH_REQUIRED: u16 = 407;
 
 #[derive(Clone, Copy)]
@@ -225,7 +224,7 @@ fn acquire_async_probe_session(
     user_agent: &str,
 ) -> Result<std::sync::Arc<WinHttpHandle>> {
     let ua = if user_agent.trim().is_empty() {
-        "Maint/https-probe"
+        maint_core::config::catalog::DEFAULT_HTTPS_PROBE_UA
     } else {
         user_agent.trim()
     };
@@ -274,7 +273,12 @@ fn acquire_async_probe_session(
 /// Probe an HTTPS URL through the specified loopback HTTP proxy. The request stops at response
 /// headers and uses a single eight-second deadline. HTTP 407 represents proxy authentication.
 pub fn probe_https_headers(proxy: &str, url: &str) -> Result<u16> {
-    probe_https_headers_with_cfg(proxy, url, TIMEOUT.as_millis() as u64, "Maint/https-probe")
+    probe_https_headers_with_cfg(
+        proxy,
+        url,
+        maint_core::config::catalog::DEFAULT_HTTPS_PROBE_TIMEOUT_MS,
+        maint_core::config::catalog::DEFAULT_HTTPS_PROBE_UA,
+    )
 }
 
 /// Probe an HTTPS URL using configured timeout (`ms`) and HTTP `User-Agent`.

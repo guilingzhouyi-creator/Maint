@@ -144,7 +144,10 @@ impl<W: Write> NdjsonWriterSink<W> {
     #[must_use]
     pub fn new(inner: W, op_id: impl Into<String>) -> Self {
         Self {
-            writer: BufWriter::with_capacity(16 * 1024, inner),
+            writer: BufWriter::with_capacity(
+                crate::config::catalog::DEFAULT_STREAM_BUF_BYTES,
+                inner,
+            ),
             op_id: op_id.into(),
             seq: 0,
             flush_every_n: 8,
@@ -226,40 +229,8 @@ impl<W: Write> StreamSink for NdjsonWriterSink<W> {
     }
 }
 
-/// No-op stream sink for non-streaming batch execution paths.
-#[derive(Debug, Default)]
-pub struct NoopStreamSink {
-    op_id: String,
-    seq: u64,
-}
-
-impl NoopStreamSink {
-    #[must_use]
-    pub fn new(op_id: impl Into<String>) -> Self {
-        Self {
-            op_id: op_id.into(),
-            seq: 0,
-        }
-    }
-}
-
-impl StreamSink for NoopStreamSink {
-    fn op_id(&self) -> &str {
-        &self.op_id
-    }
-
-    fn next_seq(&mut self) -> u64 {
-        self.seq = self.seq.saturating_add(1);
-        self.seq
-    }
-
-    fn emit_frame_value(&mut self, _kind: StreamFrameKind, _payload: &Value) -> Result<()> {
-        let _ = self.next_seq();
-        Ok(())
-    }
-}
-
-/// In-memory frame collector for unit tests and HTTP/MCP progress bridging.
+/// In-memory frame collector for unit tests and `testing` feature harnesses.
+#[cfg(any(test, feature = "testing"))]
 #[derive(Debug, Default)]
 pub struct VecStreamSink {
     pub frames: Vec<OwnedNdjsonFrameV1>,
@@ -268,6 +239,7 @@ pub struct VecStreamSink {
     cancel_flag: Option<Arc<AtomicBool>>,
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl VecStreamSink {
     #[must_use]
     pub fn new(op_id: impl Into<String>) -> Self {
@@ -286,6 +258,7 @@ impl VecStreamSink {
     }
 }
 
+#[cfg(any(test, feature = "testing"))]
 impl StreamSink for VecStreamSink {
     fn op_id(&self) -> &str {
         &self.op_id

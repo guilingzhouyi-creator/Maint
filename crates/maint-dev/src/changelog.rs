@@ -12,7 +12,6 @@ use crate::release_report::{
     VerificationGateEntry,
 };
 use crate::version_bump::read_workspace_version;
-use chrono::Utc;
 use maint_core::error::MaintError;
 use maint_core::sync::{read_json_no_bom, read_utf8_no_bom, write_atomic_utf8};
 use maint_core::{
@@ -362,7 +361,7 @@ pub fn run_changelog_report(
         .unwrap_or_else(|| extract_unreleased_body(&cl_text));
 
     let release_date = extract_heading_date(&cl_text, target_ver)
-        .unwrap_or_else(|| Utc::now().format("%Y-%m-%d").to_string());
+        .unwrap_or_else(|| maint_core::UtcTimestamp::now().to_ymd());
     let prev_ver_str = since_tag.as_deref().map_or_else(
         || "initial".to_owned(),
         |t| t.trim_start_matches('v').to_owned(),

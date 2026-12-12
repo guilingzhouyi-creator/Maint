@@ -686,7 +686,9 @@ pub(super) fn execute_candidates_and_lzx(
                                 &arg_refs,
                                 (!mf_dir.is_empty()).then_some(Path::new(&mf_dir)),
                                 &[("CARGO_TARGET_DIR", bkt)],
-                                StdDuration::from_secs(90),
+                                StdDuration::from_secs(
+                                    maint_core::config::catalog::DEFAULT_CARGO_SWEEP_TIMEOUT_SEC,
+                                ),
                             );
                             ran_external = true;
                         }
@@ -819,7 +821,10 @@ pub(super) fn execute_candidates_and_lzx(
                 for raw in target_list {
                     let p = Path::new(&raw);
                     if policy.ensure_unprotected(p).is_ok() && p.is_file() {
-                        if let Ok(freed) = punch_zero_ranges_sparse(p, 1024 * 1024) {
+                        if let Ok(freed) = punch_zero_ranges_sparse(
+                            p,
+                            maint_core::config::catalog::DEFAULT_SPARSE_PUNCH_MIN_ZERO_RUN_BYTES,
+                        ) {
                             saved = saved.saturating_add(freed);
                         }
                     }
@@ -832,7 +837,10 @@ pub(super) fn execute_candidates_and_lzx(
                     && p.is_file()
                     && !maint_win32::filesystem_ntfs::is_file_locked(p)
                 {
-                    let Ok(freed) = punch_zero_ranges_sparse(p, 1024 * 1024) else {
+                    let Ok(freed) = punch_zero_ranges_sparse(
+                        p,
+                        maint_core::config::catalog::DEFAULT_SPARSE_PUNCH_MIN_ZERO_RUN_BYTES,
+                    ) else {
                         continue;
                     };
                     bytes_to_mb(freed, 1)
@@ -904,7 +912,9 @@ pub(super) fn execute_candidates_and_lzx(
                         ],
                         Some(&repo_dir),
                         &[],
-                        StdDuration::from_secs(120),
+                        StdDuration::from_secs(
+                            maint_core::config::catalog::DEFAULT_GIT_MAINT_TIMEOUT_SEC,
+                        ),
                     );
                     if m_res == Some(true) {
                         m_res
@@ -914,7 +924,9 @@ pub(super) fn execute_candidates_and_lzx(
                             &["repack", "-d", "-l"],
                             Some(&repo_dir),
                             &[],
-                            StdDuration::from_secs(120),
+                            StdDuration::from_secs(
+                                maint_core::config::catalog::DEFAULT_GIT_MAINT_TIMEOUT_SEC,
+                            ),
                         )
                     }
                 } else {

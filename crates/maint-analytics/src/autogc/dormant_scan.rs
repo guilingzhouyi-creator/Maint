@@ -1,8 +1,7 @@
 use super::scanners::{is_toolchain_store_root, latest_write_age_days};
 use crate::clean_catalog::resolve_toolchain_store_roots_with_env;
-use chrono::{DateTime, Utc};
 use maint_core::config::{expand_env_vars, Policy};
-use maint_core::FastHashSet;
+use maint_core::{FastHashSet, UtcTimestamp};
 use maint_win32::filesystem_ntfs::{
     get_dir_stats_kernel, list_top_level_entries_win32, KernelDirScanOpts,
 };
@@ -14,7 +13,7 @@ pub(crate) struct DormantToolEntry {
     pub(crate) path: PathBuf,
     pub(crate) logical_bytes: u64,
     pub(crate) age_days: f64,
-    pub(crate) dt: DateTime<Utc>,
+    pub(crate) dt: UtcTimestamp,
     pub(crate) scope: &'static str,
 }
 
@@ -283,7 +282,7 @@ pub(crate) fn scan_dormant_tools(
                     latest_write_age_days(&p, 3).1
                 };
                 let age_days = maint_core::math::round_n(
-                    ((Utc::now() - dt).num_seconds().max(0) as f64) / 86_400.0,
+                    ((UtcTimestamp::now() - dt).num_seconds().max(0) as f64) / 86_400.0,
                     1,
                 );
                 if age_days < min_age_days {

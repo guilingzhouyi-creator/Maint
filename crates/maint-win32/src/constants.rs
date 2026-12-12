@@ -136,6 +136,8 @@ pub const WMI_NEXT_TIMEOUT_MS: i32 = 5_000;
 pub const EXT_PATH_WIDE_CAP: usize = 512;
 
 pub const DEFAULT_SYSTEM_ROOT: &str = r"C:\Windows";
+pub const DEFAULT_PROGRAM_FILES: &str = r"C:\Program Files";
+pub const DEFAULT_PROGRAM_FILES_X86: &str = r"C:\Program Files (x86)";
 pub const WIN_REL_INF_DIR: &str = "INF";
 pub const WIN_REL_INSTALLER_DIR: &str = "Installer";
 pub const DRIVER_STORE_REPO_SUFFIX: &str = r"System32\DriverStore\FileRepository";
@@ -208,3 +210,4 @@ pub const ADAPTIVE_HOTSPOT_DOMINANCE_PCT: u64 = 55;
 pub const EVENTLOG_PER_CHANNEL_LIMIT: usize = 24;
 /// Neutral past calendar anchor date used in Task Scheduler `<StartBoundary>` triggers.
 pub const DEFAULT_TASK_START_DATE: &str = "2025-01-01";
+pub const DEFAULT_GPU_DRIVER_CACHE_TTL_SEC: u64 = 60;

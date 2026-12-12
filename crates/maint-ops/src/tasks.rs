@@ -285,7 +285,7 @@ pub fn run_tasks_status_filtered(
         query_user_and_custom_tasks(&extra_ms)?
     };
 
-    let health = evaluate_catalog_tasks_health(&templates, &live, chrono::Utc::now());
+    let health = evaluate_catalog_tasks_health(&templates, &live, maint_core::UtcTimestamp::now());
     let issue_by_uri: HashMap<String, String> = health
         .items
         .into_iter()
@@ -532,25 +532,6 @@ pub fn run_tasks_uninstall_with_opts(
     })
 }
 
-#[cfg(test)]
-pub fn run_task_register(
-    main_dir: &Path,
-    policy: &Policy,
-    spec: ScheduledTaskTemplateSpec,
-    register_elevation: bool,
-    dry_run: bool,
-) -> anyhow::Result<MaintTasksReport> {
-    run_task_register_scoped(
-        main_dir,
-        None,
-        policy,
-        spec,
-        register_elevation,
-        false,
-        dry_run,
-    )
-}
-
 /// Register a single validated scheduled task template in Task Scheduler COM and either
 /// Medium-IL `third-party-extensions.json` (`user_scope = true`) or `policy.local.json`.
 pub fn run_task_register_scoped(
@@ -699,9 +680,7 @@ pub fn run_task_register_scoped(
                 purpose: spec.description.clone(),
             });
         let val = serde_json::to_value(&elev_ov.tiers.tier1_scheduled_highest)?;
-        let virt_base = maint_core::HomePaths::new(main_dir)
-            .config_dir()
-            .join("catalog-overrides.json");
+        let virt_base = maint_core::HomePaths::new(main_dir).catalog_overrides();
         let _ = maint_core::pool::update_config_local_overlay(
             &virt_base,
             &[("/elevationRegistry/tiers/tier1_scheduled_highest", val)],
@@ -996,6 +975,24 @@ pub fn run_task_control(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_task_register(
+        main_dir: &Path,
+        policy: &Policy,
+        spec: ScheduledTaskTemplateSpec,
+        register_elevation: bool,
+        dry_run: bool,
+    ) -> anyhow::Result<MaintTasksReport> {
+        run_task_register_scoped(
+            main_dir,
+            None,
+            policy,
+            spec,
+            register_elevation,
+            false,
+            dry_run,
+        )
+    }
 
     #[test]
     fn default_task_specs_use_windowless_daemons_not_console_maint() {

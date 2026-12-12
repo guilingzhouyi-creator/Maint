@@ -152,7 +152,11 @@ fn read_live_wininet_or_env_proxy(
             let srv = ie.get_value::<String, _>("ProxyServer").unwrap_or_default();
             if let Some(p) = parse_loopback_proxy_port(&srv) {
                 if listening_ports.contains(&p) {
-                    if let Some(kind) = probe_proxy_port_protocol("127.0.0.1", p, probe_ms) {
+                    if let Some(kind) = probe_proxy_port_protocol(
+                        maint_core::config::catalog::LOOPBACK_IPV4,
+                        p,
+                        probe_ms,
+                    ) {
                         return Some(("wininet".to_owned(), p, kind));
                     }
                 }
@@ -163,7 +167,11 @@ fn read_live_wininet_or_env_proxy(
             .unwrap_or_default();
         if let Some(p) = parse_loopback_proxy_port(&pac) {
             if listening_ports.contains(&p) {
-                if let Some(kind) = probe_proxy_port_protocol("127.0.0.1", p, probe_ms) {
+                if let Some(kind) = probe_proxy_port_protocol(
+                    maint_core::config::catalog::LOOPBACK_IPV4,
+                    p,
+                    probe_ms,
+                ) {
                     return Some(("wininet_pac".to_owned(), p, kind));
                 }
             }
@@ -174,7 +182,11 @@ fn read_live_wininet_or_env_proxy(
             if let Ok(val) = env_k.get_value::<String, _>(var) {
                 if let Some(p) = parse_loopback_proxy_port(&val) {
                     if listening_ports.contains(&p) {
-                        if let Some(kind) = probe_proxy_port_protocol("127.0.0.1", p, probe_ms) {
+                        if let Some(kind) = probe_proxy_port_protocol(
+                            maint_core::config::catalog::LOOPBACK_IPV4,
+                            p,
+                            probe_ms,
+                        ) {
                             return Some(("env_proxy".to_owned(), p, kind));
                         }
                     }
@@ -213,13 +225,13 @@ fn collect_candidate_ports_from_processes(
 
     let mut candidates = Vec::new();
     for r in rows_sorted {
-        if r.state != 2 || r.local_port == 0 {
+        if r.state != crate::constants::TCP_STATE_LISTEN || r.local_port == 0 {
             continue;
         }
         let bind_host = if r.local_addr == "::1" || r.local_addr == "::" {
             "::1"
         } else if is_loopback_ip(&r.local_addr) || r.local_addr == "0.0.0.0" {
-            "127.0.0.1"
+            maint_core::config::catalog::LOOPBACK_IPV4
         } else {
             continue;
         };
@@ -304,19 +316,21 @@ pub fn discover_active_proxy_runtime_with_overrides(
     let tcp_rows = query_tcp_listener_rows();
     let listening_ports: HashSet<u16> = tcp_rows
         .iter()
-        .filter(|r| r.state == 2 && r.local_port > 0)
+        .filter(|r| r.state == crate::constants::TCP_STATE_LISTEN && r.local_port > 0)
         .map(|r| r.local_port)
         .collect();
 
     if cfg_up > 0 && listening_ports.contains(&cfg_up) {
-        if let Some(kind) = probe_proxy_port_protocol("127.0.0.1", cfg_up, probe_ms) {
+        if let Some(kind) =
+            probe_proxy_port_protocol(maint_core::config::catalog::LOOPBACK_IPV4, cfg_up, probe_ms)
+        {
             return ActiveProxyRuntime {
                 detected: true,
                 source: "config_ports".to_owned(),
                 stack_id: Some("configured".to_owned()),
                 process_name: None,
                 transport: kind,
-                host: "127.0.0.1".to_owned(),
+                host: maint_core::config::catalog::LOOPBACK_IPV4.to_owned(),
                 port: cfg_up,
                 bridge_port: cfg_br,
                 tunnel_adapter: None,
@@ -363,7 +377,7 @@ pub fn discover_active_proxy_runtime_with_overrides(
             stack_id: None,
             process_name: None,
             transport: kind,
-            host: "127.0.0.1".to_owned(),
+            host: maint_core::config::catalog::LOOPBACK_IPV4.to_owned(),
             port,
             bridge_port: cfg_br,
             tunnel_adapter: None,

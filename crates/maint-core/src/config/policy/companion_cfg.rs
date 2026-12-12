@@ -406,7 +406,7 @@ impl Default for CompanionSupervisorSpec {
         Self {
             id: String::new(),
             enabled: true,
-            dep_host: "127.0.0.1".to_owned(),
+            dep_host: crate::config::catalog::LOOPBACK_IPV4.to_owned(),
             dep_port: 0,
             dep_process_name: String::new(),
             dep_probe_timeout_ms: 400,
@@ -470,7 +470,7 @@ impl CompanionSupervisorSpec {
     }
     #[must_use]
     pub fn resolved_dep_host(&self) -> &str {
-        non_empty_trimmed(&self.dep_host, "127.0.0.1")
+        non_empty_trimmed(&self.dep_host, crate::config::catalog::LOOPBACK_IPV4)
     }
 
     #[must_use]

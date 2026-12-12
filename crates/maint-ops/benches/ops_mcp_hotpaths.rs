@@ -3,9 +3,31 @@
 mod common;
 
 use common::BenchRunner;
+use maint_core::ExecutionContext;
 use maint_ops::config_doctor::config_doctor;
-use maint_ops::mcp::{handle_jsonrpc_value_with_profile, McpExposureProfile};
+use maint_ops::mcp::{handle_jsonrpc_value_with_ctx, McpExposureProfile};
 use serde_json::{json, Value};
+use std::path::Path;
+
+fn handle_jsonrpc_value_with_profile(
+    req: &Value,
+    main_dir: &Path,
+    out_dir: &Path,
+    profile_override: Option<McpExposureProfile>,
+) -> Option<Value> {
+    let mut exec_ctx = ExecutionContext::batch_readonly(
+        req.pointer("/params/_meta/traceId").and_then(Value::as_str),
+        None,
+    );
+    handle_jsonrpc_value_with_ctx(
+        req,
+        main_dir,
+        out_dir,
+        profile_override,
+        None,
+        &mut exec_ctx,
+    )
+}
 
 fn main() {
     let mut runner = BenchRunner::new("maint-ops");

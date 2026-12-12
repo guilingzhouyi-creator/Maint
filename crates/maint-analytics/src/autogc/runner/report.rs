@@ -9,7 +9,6 @@ use crate::autogc::scanners::{append_gc_log, evaluate_dev_watermark};
 #[cfg(feature = "sqlite-sessions")]
 use crate::context_telemetry::invoke_context_audit;
 use crate::gc::{build_maint_gc_trend_report, write_maint_gc_event, GcLedgerEvent, GcLedgerItem};
-use chrono::Utc;
 use maint_core::config::catalog::FILE_AUTOGC_PATHS_JSON;
 use maint_core::config::{AutoGcCfg, Policy};
 use maint_core::error::Result;
@@ -17,6 +16,7 @@ use maint_core::logging::{LogLevel, MaintEvent, MaintEventMeta};
 use maint_core::math::round_n;
 use maint_core::sync::write_atomic_utf8;
 use maint_core::OutPaths;
+use maint_core::UtcTimestamp;
 use maint_win32::filesystem_ntfs::{query_drive_free_gb, query_fixed_volumes};
 use maint_win32::os_env::write_maint_event_meta;
 use serde_json::{json, Value};
@@ -425,7 +425,7 @@ fn emit_markdown_and_ledger(input: AutoGcLedgerEmitInput<'_>) -> Result<()> {
                 schema: 1,
                 event_id: format!("autogc|{op_id}"),
                 ts: report.generated_at.clone(),
-                day: Utc::now().format("%Y-%m-%d").to_string(),
+                day: UtcTimestamp::now().to_ymd(),
                 source: "autogc".to_owned(),
                 mode: mode_str.to_owned(),
                 op_id: op_id.to_owned(),
@@ -466,7 +466,7 @@ fn emit_markdown_and_ledger(input: AutoGcLedgerEmitInput<'_>) -> Result<()> {
         log_file,
         &format!(
             "[{}] Auto-GC DONE (Mode={mode_str}, Watermark={watermark_after}, WatermarkBefore={}, Reclaimed={total_reclaimed_mb:.1}MB, Duration={:.1}s)",
-            Utc::now().format("%Y-%m-%dT%H:%M:%SZ"),
+            UtcTimestamp::now().to_iso_z(),
             ctx.watermark,
             report.duration_sec
         ),

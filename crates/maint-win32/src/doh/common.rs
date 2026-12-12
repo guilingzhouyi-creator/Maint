@@ -315,7 +315,10 @@ pub fn ensure_wsl_portproxy_with(
     upstream_port: u16,
     sup: &SupervisorPolicyCfg,
 ) -> (bool, bool) {
-    let want = format!("127.0.0.1/{upstream_port}");
+    let want = format!(
+        "{}/{upstream_port}",
+        maint_core::config::catalog::LOOPBACK_IPV4
+    );
     if query_portproxy_target(wsl_port).as_deref() == Some(want.as_str()) {
         return (true, false);
     }
@@ -325,6 +328,10 @@ pub fn ensure_wsl_portproxy_with(
     // Windows PortProxy (`iphlpsvc`) requires `netsh interface portproxy` to register live socket
     // forwarding after persisting `HKLM\...\PortProxy\v4tov4\tcp`; Registry check above avoids spawning
     // `netsh.exe` whenever the desired mapping is already active.
+    let connect_arg = format!(
+        "connectaddress={}",
+        maint_core::config::catalog::LOOPBACK_IPV4
+    );
     let ok = crate::os_env::run_command_capture_bounded(
         maint_core::config::catalog::EXE_NETSH,
         &[
@@ -335,7 +342,7 @@ pub fn ensure_wsl_portproxy_with(
             &format!("listenport={wsl_port}"),
             "listenaddress=0.0.0.0",
             &format!("connectport={upstream_port}"),
-            "connectaddress=127.0.0.1",
+            &connect_arg,
         ],
         None,
         std::time::Duration::from_secs(maint_core::config::catalog::DEFAULT_NETSH_TIMEOUT_SEC),

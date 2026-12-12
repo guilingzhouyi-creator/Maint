@@ -147,12 +147,12 @@ pub fn find_repo_root_near(hint: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Self-cleaning staging/sandbox directory using deterministic unique op-ID suffix.
-pub struct TempSandboxDir {
+/// Self-cleaning staging directory using deterministic unique op-ID suffix.
+pub struct TempStageDir {
     path: PathBuf,
 }
 
-impl TempSandboxDir {
+impl TempStageDir {
     pub fn create(prefix: &str) -> Result<Self> {
         let p = std::env::temp_dir().join(format!("{prefix}_{}", crate::logging::new_op_id("tmp")));
         std::fs::create_dir_all(&p).map_err(|source| MaintError::IoPath {
@@ -168,7 +168,7 @@ impl TempSandboxDir {
     }
 }
 
-impl Drop for TempSandboxDir {
+impl Drop for TempStageDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.path);
     }

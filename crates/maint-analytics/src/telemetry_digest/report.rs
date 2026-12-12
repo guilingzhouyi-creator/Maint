@@ -1,11 +1,10 @@
 use super::aggregator::compute_telemetry_digest;
 use super::types::{BuiltTelemetryDigest, DigestWindowQuery, MaintTelemetryDigestV1};
 use super::wire_standards::{build_otlp_metrics_json, render_openmetrics_1_0};
-use chrono::{DateTime, Utc};
 use maint_core::error::Result;
 use maint_core::store::RollingStore;
 use maint_core::sync::write_atomic_utf8;
-use maint_core::{FastHashMap, OutPaths};
+use maint_core::{FastHashMap, OutPaths, UtcTimestamp};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -239,7 +238,7 @@ pub fn build_telemetry_digest_report(
     out_dir: &Path,
     main_dir: &Path,
     query: &DigestWindowQuery,
-    now_override: Option<DateTime<Utc>>,
+    now_override: Option<UtcTimestamp>,
     write_artifacts: bool,
 ) -> Result<BuiltTelemetryDigest> {
     let stat_sig = digest_inputs_stat_sig(out_dir, main_dir);

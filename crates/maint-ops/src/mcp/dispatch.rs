@@ -75,6 +75,7 @@ struct TasksManageArgs {
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct AuditArgs {
+    cached_only: Option<bool>,
     scope: Option<String>,
     no_wsl: Option<bool>,
     include_context: Option<bool>,
@@ -148,14 +149,16 @@ fn exec_dedup(
     a: DedupArgs,
     main_dir: &Path,
     out_dir: &Path,
+    exec_ctx: &mut ExecutionContext<'_>,
 ) -> std::result::Result<Value, DispatchErr> {
+    exec_ctx.check_cancelled("maint_observe:dedup")?;
     let raw_path = a
         .path
         .as_deref()
         .filter(|s| !s.is_empty())
         .ok_or_else(|| DispatchErr::Protocol(-32602, "missing path".to_owned()))?;
     let pol = cached_policy_or_default(main_dir);
-    let mut val = serialize_tool_result(maint_analytics::dedup::run_dedup(
+    let mut val = serialize_tool_result(maint_analytics::dedup::run_dedup_with_sink(
         &pol,
         &maint_analytics::dedup::DedupOpts {
             root: PathBuf::from(raw_path),
@@ -163,9 +166,10 @@ fn exec_dedup(
             refs_clone: false,
             dry_run: true,
             ignore_hw_guard: false,
-            cache_dir: Some(out_dir.join("state")),
+            cache_dir: Some(maint_core::OutPaths::new(out_dir).state_dir()),
             ..Default::default()
         },
+        exec_ctx.sink_mut(),
     )?)?;
     let limit = a.limit.unwrap_or(100);
     if let Some(obj) = val.as_object_mut() {
@@ -424,10 +428,20 @@ fn dispatch_tool_call_inner(
     ctx: &McpExposureContext,
     exec_ctx: &mut ExecutionContext<'_>,
 ) -> std::result::Result<Value, DispatchErr> {
+    exec_ctx.check_cancelled(name)?;
     match name {
         "maint_observe" => match action {
             "audit" => {
                 let a: AuditArgs = parse_typed_args(args)?;
+                if a.cached_only.unwrap_or(false) {
+                    let p = OutPaths::new(out_dir).audit_latest_json();
+                    let raw = super::resources::read_mcp_resource_bounded(&p, "application/json")
+                        .map_err(|e| {
+                        DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into())))
+                    })?;
+                    return serde_json::from_str::<Value>(&raw)
+                        .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))));
+                }
                 let scope_raw = a.scope.as_deref().unwrap_or("Quick");
                 let scope = match scope_raw {
                     "Quick" => AuditScope::Quick,
@@ -442,6 +456,7 @@ fn dispatch_tool_call_inner(
                         ));
                     }
                 };
+                let _ = exec_ctx.emit_progress(0, 1, "starting host audit");
                 let res = run_audit_with_sink(
                     &AuditOpts {
                         main_dir,
@@ -455,6 +470,7 @@ fn dispatch_tool_call_inner(
                     },
                     exec_ctx.sink_mut(),
                 )?;
+                let _ = exec_ctx.emit_progress(1, 1, "completed host audit");
                 serde_json::from_str::<Value>(&res.agent_summary_json)
                     .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
             }
@@ -515,7 +531,7 @@ fn dispatch_tool_call_inner(
                         true,
                     );
                 }
-                dispatch_inspect_target(target, args, main_dir, out_dir)
+                dispatch_inspect_target(target, args, main_dir, out_dir, exec_ctx)
             }
             other => Err(DispatchErr::Protocol(
                 -32602,
@@ -553,6 +569,8 @@ fn dispatch_tool_call_inner(
                 let default_temp_days = maint_core::config_plane::global_config_plane_pool()
                     .snapshot_for(main_dir)
                     .map_or(7, |s| s.policy.thresholds.resolved_a1_days());
+                exec_ctx.check_cancelled("maint_remediate:plan")?;
+                let _ = exec_ctx.emit_progress(0, 2, "scanning remediation targets");
                 let plan = build_plan_from_scan_opts(&PlanBuildOpts {
                     main_dir,
                     out_dir,
@@ -565,6 +583,7 @@ fn dispatch_tool_call_inner(
                     dedup_min_kb: a.dedup_min_kb,
                     dedup_mode: a.dedup_mode.as_deref(),
                 })?;
+                let _ = exec_ctx.emit_progress(2, 2, "remediation plan prepared");
                 let saved = OutPaths::new(out_dir)
                     .plans_dir()
                     .join(format!("{}.json", plan.plan_id));
@@ -741,6 +760,7 @@ fn dispatch_tool_call_inner(
                         | "discover_optional"
                         | "probe_custom_markers"
                         | "list_companions"
+                        | "companion_logs"
                         | "topology"
                         | "get_session_lifecycle"
                         | "list_session_presets"
@@ -769,7 +789,9 @@ fn dispatch_inspect_target(
     args: &Value,
     main_dir: &Path,
     out_dir: &Path,
+    exec_ctx: &mut ExecutionContext<'_>,
 ) -> std::result::Result<Value, DispatchErr> {
+    exec_ctx.check_cancelled("maint_observe:inspect")?;
     match target {
         "capabilities" => Ok(build_capabilities_payload(main_dir, out_dir)),
         "daemons" => {
@@ -785,7 +807,10 @@ fn dispatch_inspect_target(
         }
         "tasks" => invoke_typed_ctx(args, main_dir, out_dir, exec_tasks_status),
         "context" => invoke_typed_ctx(args, main_dir, out_dir, exec_context),
-        "dedup" => invoke_typed_ctx(args, main_dir, out_dir, exec_dedup),
+        "dedup" => {
+            let a: DedupArgs = parse_typed_args(args)?;
+            exec_dedup(a, main_dir, out_dir, exec_ctx)
+        }
         "path_collisions" => invoke_typed(args, exec_path_collisions),
         "eventlog" => invoke_typed(args, exec_eventlog),
         "docs_verify" => {
@@ -862,7 +887,7 @@ fn dispatch_inspect_target(
         }
         _ => Err(DispatchErr::Protocol(
             -32602,
-            format!("unknown maint_inspect target `{target}`"),
+            format!("unknown maint_observe(inspect) target `{target}`"),
         )),
     }
 }

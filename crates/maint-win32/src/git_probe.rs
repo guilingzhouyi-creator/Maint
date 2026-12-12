@@ -331,8 +331,7 @@ impl DirVisitSink for GitDirSink<'_> {
 
 #[inline]
 fn metadata_reparse_entry(entry: &KernelEntryRef<'_>) -> bool {
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    (entry.attributes & crate::constants::FILE_ATTR_REPARSE_POINT_U32) != 0
 }
 
 fn inspect_worktree_entry(git_dir: &Path, name: &str) -> GitWorktreeEntry {
@@ -488,8 +487,8 @@ pub fn has_active_git_process_for_repo(repo_root: &Path) -> bool {
         &[],
         &[
             maint_core::config::catalog::EXE_GIT,
-            "git-lfs.exe",
-            "git-remote-https.exe",
+            maint_core::config::catalog::EXE_GIT_LFS,
+            maint_core::config::catalog::EXE_GIT_REMOTE_HTTPS,
         ],
     );
     for pid in pids {

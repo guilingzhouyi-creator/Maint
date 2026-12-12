@@ -2,7 +2,6 @@
 #[path = "../../maint-core/benches/support/common.rs"]
 mod common;
 
-use chrono::{Duration, Utc};
 use common::BenchRunner;
 use maint_analytics::logs::save_maint_boot_snapshot_entry;
 use maint_analytics::memcache::build_maint_mem_cache_report;
@@ -11,6 +10,7 @@ use maint_analytics::scan_zones::{
     ZoneProbeInput,
 };
 use maint_core::config::{ScanZoneCfg, WorkspaceAliasCfg};
+use maint_core::{TimeDelta, UtcTimestamp};
 use maint_sessions::core::{
     extract_engineering_artifacts, redact_secret_text, strip_boilerplate, ExtractArtifactsInput,
     WorkspaceNormCfg,
@@ -25,7 +25,7 @@ use std::fmt::Write as _;
 fn main() {
     let mut runner = BenchRunner::new("maint-analytics");
 
-    let now = Utc::now();
+    let now = UtcTimestamp::now();
     let zone_cfg = ScanZoneCfg::default();
     let mut zone_cache: BTreeMap<String, ZoneAuditCacheEntry> = BTreeMap::new();
     for (i, z) in ScanZone::all().into_iter().enumerate() {
@@ -33,7 +33,7 @@ fn main() {
         zone_cache.insert(
             z.as_str().to_owned(),
             ZoneAuditCacheEntry {
-                scanned_utc: (now - Duration::hours(age_h)).to_rfc3339(),
+                scanned_utc: (now - TimeDelta::hours(age_h)).to_rfc3339(),
                 duration_ms: 420,
                 system_free_gb: Some(120.0),
                 dev_free_gb: Some(300.0),
@@ -103,11 +103,11 @@ fn main() {
         let _ = std::fs::write(cfg_dir.join("policy.json"), "{}\n");
 
         let mut trend_buf = String::with_capacity(3072 * 240);
-        let base_dt = now - Duration::hours(256);
+        let base_dt = now - TimeDelta::hours(256);
         for i in 0..3072usize {
-            let ts = (base_dt + Duration::minutes((i as i64) * 5)).format("%Y-%m-%dT%H:%M:%SZ");
+            let ts = (base_dt + TimeDelta::minutes((i as i64) * 5)).to_iso_z();
             let line = json!({
-                "ts": ts.to_string(),
+                "ts": ts,
                 "reason": "scheduled",
                 "usedGb": 15.0 + ((i % 20) as f64) * 0.1,
                 "freeGb": 16.0,
@@ -138,10 +138,10 @@ fn main() {
         let boot_path = log_dir.join("boot-snapshots.jsonl");
         let mut seed_boots = String::new();
         for d in 0..20i64 {
-            let boot_ts = (now - Duration::days(d)).format("%Y-%m-%dT%H:%M:%SZ");
+            let boot_ts = (now - TimeDelta::days(d)).to_iso_z();
             let row = json!({
-                "bootTimeUtc": boot_ts.to_string(),
-                "capturedAt": boot_ts.to_string(),
+                "bootTimeUtc": boot_ts,
+                "capturedAt": boot_ts,
                 "uptimeHours": 0.08,
                 "usedGb": 15.1,
                 "commitPct": 37.5,
@@ -155,8 +155,8 @@ fn main() {
         }
         let _ = std::fs::write(&boot_path, seed_boots);
         let merge_entry = json!({
-            "bootTimeUtc": now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            "capturedAt": (now + Duration::minutes(4)).format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            "bootTimeUtc": now.to_iso_z(),
+            "capturedAt": (now + TimeDelta::minutes(4)).to_iso_z(),
             "uptimeHours": 0.09,
             "usedGb": 15.8,
             "commitPct": 39.2,

@@ -167,7 +167,7 @@ pub(crate) fn run_unified_pipeline_with_backfill(
         14.0
     };
     // INTEROP_EXTERNAL: external Antigravity IDE host exports active conversation id via ANTIGRAVITY_CONVERSATION_ID.
-    let active_conv = std::env::var("MAINT_ACTIVE_CONVERSATION_ID")
+    let active_conv = std::env::var(maint_core::config::catalog::ENV_MAINT_ACTIVE_CONVERSATION_ID)
         .or_else(|_| std::env::var("ANTIGRAVITY_CONVERSATION_ID"))
         .unwrap_or_default()
         .trim()

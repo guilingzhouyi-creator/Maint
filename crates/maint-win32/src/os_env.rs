@@ -6,7 +6,6 @@ use crate::sync::Win32LockPort;
 use maint_core::config::catalog;
 use maint_core::error::Result;
 use maint_core::logging::{current_trace_context, MaintEvent, MaintEventMeta};
-use maint_core::pal::PrivilegePort;
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
@@ -616,16 +615,6 @@ pub fn is_current_process_admin() -> bool {
             ok && is_member != 0
         }
     })
-}
-
-/// Win32 [`PrivilegePort`] checking Administrators SID membership.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Win32PrivilegePort;
-
-impl PrivilegePort for Win32PrivilegePort {
-    fn is_elevated(&self) -> bool {
-        is_current_process_admin()
-    }
 }
 
 /// Append a redacted JSONL + aligned text event guarded by Win32 `CentralLog` named mutex.

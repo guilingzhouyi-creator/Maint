@@ -2,7 +2,7 @@
 
 > [English](README.md) · [简体中文](README.zh-CN.md) · [项目主页 README](../README.zh-CN.md) · [更新日志](../CHANGELOG.zh-CN.md)
 >
-> 最后验证：2026-12-12（`v2.5.0`）
+> 最后验证：2026-12-12（`v2.6.0`）
 >
 > **Maint**（前身仓库标识 `pc-maintenance-rs`）全量技术文档导航：涵盖产品定位、Dual-IL 权限隔离、配置驱动中立设计、Win32/NT 内核原语、Agent MCP 2.0 协议契约与历代版本档案。
 
@@ -33,9 +33,9 @@
 
 ```text
 Maint/
-├── README.{md,zh-CN.md}                       # 项目概览、快速开始、同类对比与 v2.5.0 基准
+├── README.{md,zh-CN.md}                       # 项目概览、快速开始、同类对比与 v2.6.0 基准
 ├── AGENTS.md                                  # AI Agent 根目录总纲、9 Crate 分域与工程红线
-├── CHANGELOG.{md,zh-CN.md}                    # 中英双语完整发版日志（v0.1.0 .. v2.5.0）
+├── CHANGELOG.{md,zh-CN.md}                    # 中英双语完整发版日志（v0.1.0 .. v2.6.0）
 ├── CONTRIBUTING.{md,zh-CN.md}                 # 零 Panic、Rustdoc、架构隔离与 SemVer 规范
 ├── justfile · clippy.toml · rustfmt.toml      # 统一任务入口与超 Magpie 严格工具链门禁
 ├── deny.toml · cliff.toml · .editorconfig     # 供应链置信度、变更日志与换行卫生配置

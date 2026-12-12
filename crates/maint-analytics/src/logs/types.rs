@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use maint_core::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -83,14 +83,14 @@ pub(super) struct SigAgg {
     pub(super) signature: String,
     pub(super) domain: String,
     pub(super) count: usize,
-    pub(super) first_utc: DateTime<Utc>,
-    pub(super) last_utc: DateTime<Utc>,
+    pub(super) first_utc: UtcTimestamp,
+    pub(super) last_utc: UtcTimestamp,
     pub(super) op_ids: BTreeSet<String>,
     pub(super) sample: String,
 }
 
 pub(super) struct DayOriginGroup {
-    pub(super) day_utc: DateTime<Utc>,
+    pub(super) day_utc: UtcTimestamp,
     pub(super) day_str: String,
     pub(super) origin: String,
     pub(super) sig_map: HashMap<String, SigAgg>,
@@ -139,7 +139,7 @@ pub(super) struct SpikePayload {
 }
 
 pub(super) struct SpikeRow {
-    pub(super) utc: DateTime<Utc>,
+    pub(super) utc: UtcTimestamp,
     pub(super) ts_iso: String,
     pub(super) data: SpikePayload,
 }

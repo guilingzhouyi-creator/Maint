@@ -609,14 +609,36 @@ pub(super) fn handle_http_conn(
         let wants_sse = accept_header
             .as_deref()
             .is_some_and(|a| a.to_ascii_lowercase().contains("text/event-stream"));
+        let session_id = mcp_session_header
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| maint_core::new_op_id("mcp"), ToOwned::to_owned);
+        let sse_writer = if wants_sse {
+            let mut hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nMcp-Session-Id: {session_id}\r\nMcp-Protocol-Version: 2025-11-25\r\nX-Trace-Id: {http_trace_id}\r\nX-Op-Id: {http_op_id}\r\nConnection: close\r\n"
+            );
+            if let Some(org) = cors_origin {
+                hdr.push_str(&format!(
+                    "Access-Control-Allow-Origin: {org}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID, X-Trace-Id, Traceparent\r\nVary: Origin\r\n"
+                ));
+            }
+            hdr.push_str("\r\n");
+            Some((&mut stream, hdr))
+        } else {
+            None
+        };
         let out = super::mcp_http::handle_mcp_http_post(
             &req_body,
-            mcp_session_header.as_deref(),
-            &shared,
-            &cfg_snap,
-            ep.as_deref(),
-            pipe.as_deref(),
-            Arc::clone(&stop),
+            super::mcp_http::McpHttpPostCtx {
+                session_id,
+                shared: &shared,
+                cfg: &cfg_snap,
+                live_ep: ep.as_deref(),
+                live_pipe: pipe.as_deref(),
+                cancel_flag: Arc::clone(&stop),
+                sse_writer,
+            },
         );
         if let Ok(mut map) = shared.mcp_sessions.lock() {
             let now = Instant::now();
@@ -632,30 +654,7 @@ pub(super) fn handle_http_conn(
             }
             map.insert(out.session_id.clone(), now);
         }
-        if wants_sse && !out.is_notification && out.status == "200 OK" {
-            let mut sse_body = String::new();
-            for prog in &out.progress_events {
-                sse_body.push_str("event: progress\ndata: ");
-                sse_body.push_str(prog);
-                sse_body.push_str("\n\n");
-            }
-            sse_body.push_str("event: message\ndata: ");
-            sse_body.push_str(&String::from_utf8_lossy(&out.body));
-            sse_body.push_str("\n\n");
-            let mut hdr = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nMcp-Session-Id: {}\r\nMcp-Protocol-Version: 2025-11-25\r\nX-Trace-Id: {http_trace_id}\r\nX-Op-Id: {http_op_id}\r\nConnection: close\r\n",
-                sse_body.len(),
-                out.session_id
-            );
-            if let Some(org) = cors_origin {
-                hdr.push_str(&format!(
-                    "Access-Control-Allow-Origin: {org}\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Last-Event-ID, X-Trace-Id, Traceparent\r\nVary: Origin\r\n"
-                ));
-            }
-            hdr.push_str("\r\n");
-            let _ = stream.write_all(hdr.as_bytes());
-            let _ = stream.write_all(sse_body.as_bytes());
-            let _ = stream.flush();
+        if out.streamed_sse {
             return;
         }
         let mut hdr = format!(

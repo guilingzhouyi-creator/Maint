@@ -271,7 +271,7 @@ pub(super) fn build_network_section(
     let (tcp_rows, tcp_stats) = query_tcp_table();
     let listening_ports: std::collections::HashSet<u16> = tcp_rows
         .iter()
-        .filter(|r| r.state == 2 && r.local_port > 0)
+        .filter(|r| r.state == maint_win32::constants::TCP_STATE_LISTEN && r.local_port > 0)
         .map(|r| r.local_port)
         .collect();
     let ports_configured = net_cfg.is_ports_configured();
@@ -380,7 +380,7 @@ pub(super) fn build_network_section(
         .map(|r| r.port)
         .collect();
     for r in &tcp_rows {
-        if r.state == 2
+        if r.state == maint_win32::constants::TCP_STATE_LISTEN
             && (r.local_addr == "0.0.0.0" || r.local_addr == "::")
             && loopback_only_ports.contains(&r.local_port)
             && !wildcard_ports.contains(&r.local_port)
@@ -495,7 +495,7 @@ pub struct TaskCatalogHealthSummary {
 pub fn evaluate_catalog_tasks_health(
     templates: &[ScheduledTaskTemplateSpec],
     live_tasks: &[ScheduledTaskInfo],
-    now: chrono::DateTime<chrono::Utc>,
+    now: maint_core::UtcTimestamp,
 ) -> TaskCatalogHealthSummary {
     use std::collections::HashMap;
 
@@ -542,10 +542,8 @@ pub fn evaluate_catalog_tasks_health(
                         && tpl.health_check.max_running_sec > 0
                     {
                         if let Some(ref lr) = live.last_run_time {
-                            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(lr) {
-                                let elapsed = now
-                                    .signed_duration_since(dt.with_timezone(&chrono::Utc))
-                                    .num_seconds();
+                            if let Some(dt) = maint_core::parse_rfc3339(lr) {
+                                let elapsed = now.signed_duration_since(dt).num_seconds();
                                 if elapsed
                                     > i64::try_from(tpl.health_check.max_running_sec)
                                         .unwrap_or(i64::MAX)
@@ -566,10 +564,8 @@ pub fn evaluate_catalog_tasks_health(
 
                     if issue.is_none() && tpl.health_check.expected_max_interval_sec > 0 {
                         if let Some(ref lr) = live.last_run_time {
-                            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(lr) {
-                                let age = now
-                                    .signed_duration_since(dt.with_timezone(&chrono::Utc))
-                                    .num_seconds();
+                            if let Some(dt) = maint_core::parse_rfc3339(lr) {
+                                let age = now.signed_duration_since(dt).num_seconds();
                                 if age
                                     > i64::try_from(tpl.health_check.expected_max_interval_sec)
                                         .unwrap_or(i64::MAX)
@@ -662,7 +658,7 @@ pub(super) fn build_security_section(
         Some(evaluate_catalog_tasks_health(
             &tpl_list,
             tasks,
-            chrono::Utc::now(),
+            maint_core::UtcTimestamp::now(),
         ))
     } else {
         None

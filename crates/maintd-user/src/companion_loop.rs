@@ -322,6 +322,7 @@ fn spawn_liveness_recover_worker(
 
     let isolation_cfg = spec.isolation.clone();
     let stop_on_exit = spec.stop_on_daemon_exit;
+    let restart_grace_sec = spec.startup_grace_sec;
     let spawn_ok = ctx.worker_pool.try_spawn(
         &format!("companion-recover-{}-{}", spec.id, chk.id),
         move || {
@@ -354,7 +355,9 @@ fn spawn_liveness_recover_worker(
                         job_name: None,
                         cancel_flag: None,
                     });
-                    std::thread::sleep(Duration::from_secs(2));
+                    if restart_grace_sec > 0 {
+                        std::thread::sleep(Duration::from_secs(restart_grace_sec));
+                    }
                 }
                 exec_companion_command_isolated(&CompanionExecOpts {
                     raw_cmd: &start_cmd,
@@ -428,6 +431,7 @@ fn spawn_watch_reload_worker(
 
     let isolation_cfg = spec.isolation.clone();
     let stop_on_exit = spec.stop_on_daemon_exit;
+    let restart_grace_sec = spec.startup_grace_sec;
     let spawn_ok = ctx
         .worker_pool
         .try_spawn(&format!("companion-watch-{}", spec.id), move || {
@@ -475,7 +479,9 @@ fn spawn_watch_reload_worker(
                             job_name: None,
                             cancel_flag: None,
                         });
-                        std::thread::sleep(Duration::from_secs(2));
+                        if restart_grace_sec > 0 {
+                            std::thread::sleep(Duration::from_secs(restart_grace_sec));
+                        }
                     }
                     final_code = exec_companion_command_isolated(&CompanionExecOpts {
                         raw_cmd: &start_cmd,
@@ -693,7 +699,7 @@ pub(crate) fn tick_companions(
 ) {
     let specs = &ctx.policy.companion_supervisors;
     let now = Instant::now();
-    let now_sec = u64::try_from(chrono::Utc::now().timestamp().max(0)).unwrap_or(0);
+    let now_sec = u64::try_from(maint_core::UtcTimestamp::now().timestamp().max(0)).unwrap_or(0);
     *pending_down_grace = false;
     if specs.is_empty() {
         slots.clear();

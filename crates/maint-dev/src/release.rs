@@ -18,7 +18,6 @@ use crate::version_bump::{
     write_workspace_version_atomic, BumpIntent,
 };
 use crate::zip_bundle::write_directory_zip;
-use chrono::Utc;
 use maint_core::error::MaintError;
 use maint_core::sync::{read_utf8_no_bom, write_atomic_utf8};
 use maint_core::{extract_version_section, sha256_hex_file, SemVer3};
@@ -415,7 +414,7 @@ pub fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
     }
     file_guard.track_create_or_backup(&dossier_md_path)?;
     file_guard.track_create_or_backup(&dossier_manifest_path)?;
-    let release_date_iso = Utc::now().format("%Y-%m-%d").to_string();
+    let release_date_iso = maint_core::UtcTimestamp::now().to_ymd();
     let mut changelog_updated = false;
     if next_ver != prev_ver {
         write_workspace_version_atomic(&cargo_toml, next_ver)?;

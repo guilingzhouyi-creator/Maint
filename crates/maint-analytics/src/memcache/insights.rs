@@ -1,11 +1,11 @@
 use super::types::{McDriver, McInsight, McNextAction, McSpikeRecord, McThresholds, TrendPt};
 use crate::shared::val_bool;
-use chrono::{DateTime, Utc};
 use maint_core::math::round_n;
+use maint_core::UtcTimestamp;
 use serde_json::Value;
 
 pub(super) struct InsightsInput<'a> {
-    pub now_utc: DateTime<Utc>,
+    pub now_utc: UtcTimestamp,
     pub all_trend: &'a [TrendPt],
     pub elev_snap: Option<&'a Value>,
     pub cache_miss_win: &'a [&'a McSpikeRecord],

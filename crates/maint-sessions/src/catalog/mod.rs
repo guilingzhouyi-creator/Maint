@@ -774,7 +774,8 @@ pub fn export_normalized_ir_jsonl(con: &Connection, dest: &Path) -> Result<usize
         path: tmp.clone(),
         source,
     })?;
-    let mut writer = BufWriter::with_capacity(64 * 1024, file);
+    let mut writer =
+        BufWriter::with_capacity(maint_core::config::catalog::DEFAULT_IO_BUF_BYTES, file);
     let mut count = 0usize;
     let rows = stmt.query_map([], |r| {
         Ok(NormalizedSessionIrRow {

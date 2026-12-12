@@ -16,10 +16,10 @@ use crate::logs::{get_maint_log_analytics, LogFilterOpts};
 use crate::memcache::build_maint_mem_cache_report;
 use crate::shared::val_f64;
 use crate::shared::{probe_inference_health, resolve_inference_base_url};
-use chrono::Utc;
 use maint_core::error::{MaintError, Result};
 use maint_core::logging::new_op_id;
 use maint_core::math::round_n;
+use maint_core::UtcTimestamp;
 use maint_core::{emit_typed_frame, StreamFrameKind, StreamSink};
 use maint_win32::filesystem_ntfs::query_fixed_volumes;
 use serde::{Deserialize, Serialize};
@@ -185,8 +185,8 @@ pub fn run_audit_with_sink(
         );
     }
     check_audit_cancelled(&sink, "init")?;
-    let now_utc = Utc::now();
-    let now_iso = now_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let now_utc = UtcTimestamp::now();
+    let now_iso = now_utc.to_iso_z();
     let localapp = std::env::var("LOCALAPPDATA").unwrap_or_default();
     let home = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
     let is_focused_domain = matches!(

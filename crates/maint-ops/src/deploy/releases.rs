@@ -13,7 +13,7 @@ fn parse_github_owner_repo(repo_url: &str) -> Option<(String, String)> {
         .trim()
         .trim_end_matches('/')
         .trim_end_matches(".git");
-    let rest = clean.strip_prefix("https://github.com/")?;
+    let rest = clean.strip_prefix(catalog::DEFAULT_GITHUB_WEB_BASE)?;
     let mut parts = rest.split('/');
     let owner = parts.next()?.trim();
     let repo = parts.next()?.trim();
@@ -304,10 +304,9 @@ pub fn run_releases_show(main_dir: &Path, version_opt: Option<&str>) -> anyhow::
         }
     };
 
-    let prod_md = main_dir.join("releases").join(format!("v{ver}.md"));
-    let prod_js = main_dir
-        .join("releases")
-        .join(format!("v{ver}.manifest.json"));
+    let hp_rel = maint_core::HomePaths::new(main_dir).releases_dir();
+    let prod_md = hp_rel.join(format!("v{ver}.md"));
+    let prod_js = hp_rel.join(format!("v{ver}.manifest.json"));
     if prod_md.is_file() {
         let md = read_utf8_no_bom(&prod_md)?;
         let mf = read_json_no_bom::<Value>(&prod_js).ok();
@@ -365,15 +364,15 @@ pub fn find_dossier_sources(
     let js_name = format!("release-manifest-v{ver}.json");
     let mut candidates = Vec::new();
     if let Some(root) = repo_root {
-        let rel_dir = root.join("docs").join("releases");
+        let rel_dir = maint_core::config::catalog::RepoPaths::new(root).releases_docs_dir();
         candidates.push(rel_dir.join(&bucket));
         candidates.push(rel_dir);
     }
     if let Some(parent) = source_bin_dir.parent() {
-        let rel_dir = parent.join("docs").join("releases");
+        let rel_dir = maint_core::config::catalog::RepoPaths::new(parent).releases_docs_dir();
         candidates.push(rel_dir.join(&bucket));
         candidates.push(rel_dir);
-        candidates.push(parent.join("releases"));
+        candidates.push(maint_core::HomePaths::new(parent).releases_dir());
     }
     for dir in candidates {
         let md_p = dir.join(&md_name);

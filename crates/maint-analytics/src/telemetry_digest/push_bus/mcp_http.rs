@@ -25,25 +25,92 @@ use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-const MAX_BOUNDED_MCP_RESOURCE_BYTES: usize = 2 * 1024 * 1024;
+use std::io::Write;
+use std::net::TcpStream;
+
+const MAX_BOUNDED_MCP_RESOURCE_BYTES: usize = maint_core::config::catalog::MAX_MCP_RESOURCE_BYTES;
 
 pub(super) struct McpHttpOutcome {
     pub status: &'static str,
     pub body: Vec<u8>,
     pub session_id: String,
     pub is_notification: bool,
+    pub streamed_sse: bool,
     pub progress_events: Vec<String>,
 }
 
-struct SseProgressCollectorSink {
+fn write_http_chunk(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    write!(stream, "{:x}\r\n", data.len())?;
+    stream.write_all(data)?;
+    stream.write_all(b"\r\n")?;
+    stream.flush()
+}
+
+struct ChunkedSseStreamSink<'a> {
     op_id: String,
     seq: u64,
     cancel: Arc<AtomicBool>,
     progress_token: Option<Value>,
-    events: Vec<String>,
+    sse_writer: Option<(&'a mut TcpStream, String)>,
+    headers_written: bool,
+    io_failed: bool,
+    collected_events: Vec<String>,
 }
 
-impl StreamSink for SseProgressCollectorSink {
+impl<'a> ChunkedSseStreamSink<'a> {
+    fn ensure_headers(&mut self) -> std::io::Result<()> {
+        let Some((ref mut stream, ref hdr)) = self.sse_writer else {
+            return Ok(());
+        };
+        if !self.headers_written {
+            stream.write_all(hdr.as_bytes())?;
+            stream.flush()?;
+            self.headers_written = true;
+        }
+        Ok(())
+    }
+
+    fn write_sse_frame(&mut self, event_name: &str, data_json: &str) {
+        if self.io_failed {
+            return;
+        }
+        if self.ensure_headers().is_err() {
+            self.io_failed = true;
+            self.cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+            return;
+        }
+        let Some((ref mut stream, _)) = self.sse_writer else {
+            return;
+        };
+        let frame = format!("event: {event_name}\ndata: {data_json}\n\n");
+        if write_http_chunk(stream, frame.as_bytes()).is_err() {
+            self.io_failed = true;
+            self.cancel
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn finish_with_response(&mut self, resp_json: &str) -> bool {
+        if self.sse_writer.is_none() || self.io_failed {
+            return false;
+        }
+        self.write_sse_frame("message", resp_json);
+        if self.io_failed {
+            return true;
+        }
+        if let Some((ref mut stream, _)) = self.sse_writer {
+            let _ = stream.write_all(b"0\r\n\r\n");
+            let _ = stream.flush();
+        }
+        true
+    }
+}
+
+impl StreamSink for ChunkedSseStreamSink<'_> {
     fn op_id(&self) -> &str {
         &self.op_id
     }
@@ -58,7 +125,9 @@ impl StreamSink for SseProgressCollectorSink {
         kind: StreamFrameKind,
         payload: &Value,
     ) -> maint_core::Result<()> {
-        if kind == StreamFrameKind::Progress {
+        if kind == StreamFrameKind::Progress
+            && (self.sse_writer.is_some() || self.progress_token.is_some())
+        {
             let mut clean = payload.clone();
             maint_core::redact_json_value(&mut clean);
             let mut params = json!({
@@ -77,14 +146,18 @@ impl StreamSink for SseProgressCollectorSink {
                 "params": params,
             });
             if let Ok(line) = serde_json::to_string(&notif) {
-                self.events.push(line);
+                if self.sse_writer.is_some() {
+                    self.write_sse_frame("progress", &line);
+                } else {
+                    self.collected_events.push(line);
+                }
             }
         }
         Ok(())
     }
 
     fn should_cancel(&self) -> bool {
-        self.cancel.load(std::sync::atomic::Ordering::Acquire)
+        self.io_failed || self.cancel.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -171,6 +244,12 @@ fn call_tool(
                     }
                 });
             if act == "audit" {
+                if args.get("cachedOnly").and_then(Value::as_bool) == Some(false) {
+                    return Err(McpToolCallErr::Protocol(
+                        -32602,
+                        "Open Bus `maint_observe(audit)` is strictly T0 cached read-only (`cachedOnly=false` forbidden)".to_owned(),
+                    ));
+                }
                 let p = OutPaths::new(out_dir).audit_latest_json();
                 let raw = read_bounded_json_text(&p, MAX_BOUNDED_MCP_RESOURCE_BYTES)
                     .map_err(|e| McpToolCallErr::Envelope(e.to_envelope()))?;
@@ -576,7 +655,7 @@ impl McpBackendEngine for OpenBusMcpBackend<'_> {
                 "logging": {}
             },
             "serverInfo": {
-                "name": "Maint-OpenBus",
+                "name": maint_core::config::catalog::OPEN_BUS_SERVER_NAME,
                 "title": "Maint Open Telemetry Bus (Streamable HTTP MCP)",
                 "version": env!("CARGO_PKG_VERSION")
             },
@@ -632,20 +711,29 @@ impl McpBackendEngine for OpenBusMcpBackend<'_> {
     }
 }
 
+pub(super) struct McpHttpPostCtx<'a> {
+    pub session_id: String,
+    pub shared: &'a PushRuntimeState,
+    pub cfg: &'a TelemetryDigestCfg,
+    pub live_ep: Option<&'a str>,
+    pub live_pipe: Option<&'a str>,
+    pub cancel_flag: Arc<AtomicBool>,
+    pub sse_writer: Option<(&'a mut TcpStream, String)>,
+}
+
 pub(super) fn handle_mcp_http_post(
     body_bytes: &[u8],
-    session_hdr: Option<&str>,
-    shared: &PushRuntimeState,
-    cfg: &TelemetryDigestCfg,
-    live_ep: Option<&str>,
-    live_pipe: Option<&str>,
-    cancel_flag: Arc<AtomicBool>,
+    post_ctx: McpHttpPostCtx<'_>,
 ) -> McpHttpOutcome {
-    let session_id = session_hdr
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| maint_core::new_op_id("mcp"), ToOwned::to_owned);
-
+    let McpHttpPostCtx {
+        session_id,
+        shared,
+        cfg,
+        live_ep,
+        live_pipe,
+        cancel_flag,
+        sse_writer,
+    } = post_ctx;
     let Ok(req) = serde_json::from_slice::<Value>(body_bytes) else {
         let body = serde_json::to_string(&rpc_err(Value::Null, -32700, "invalid JSON-RPC payload"))
             .unwrap_or_default()
@@ -655,6 +743,7 @@ pub(super) fn handle_mcp_http_post(
             body,
             session_id,
             is_notification: false,
+            streamed_sse: false,
             progress_events: Vec::new(),
         };
     };
@@ -665,12 +754,15 @@ pub(super) fn handle_mcp_http_post(
         .map(ToOwned::to_owned)
         .or_else(|| current_trace_context().trace_id);
     let progress_token = req.pointer("/params/_meta/progressToken").cloned();
-    let mut progress_sink = SseProgressCollectorSink {
+    let mut progress_sink = ChunkedSseStreamSink {
         op_id: session_id.clone(),
         seq: 0,
         cancel: Arc::clone(&cancel_flag),
         progress_token,
-        events: Vec::new(),
+        sse_writer,
+        headers_written: false,
+        io_failed: false,
+        collected_events: Vec::new(),
     };
     let policy = ExposurePolicy {
         tier: ExposureTier::T0ReadOnly,
@@ -692,25 +784,32 @@ pub(super) fn handle_mcp_http_post(
         live_ep,
         live_pipe,
     };
-    let Some(resp) = dispatch_mcp_jsonrpc_with_ctx(&req, &mut backend, &mut ctx, &now_iso_utc())
-    else {
+    let resp_opt = dispatch_mcp_jsonrpc_with_ctx(&req, &mut backend, &mut ctx, &now_iso_utc());
+    drop(ctx);
+
+    let Some(resp) = resp_opt else {
         return McpHttpOutcome {
             status: "202 Accepted",
             body: Vec::new(),
             session_id,
             is_notification: true,
+            streamed_sse: false,
             progress_events: Vec::new(),
         };
     };
-    drop(ctx);
 
+    let resp_str = serde_json::to_string(&resp).unwrap_or_default();
+    let streamed_sse = progress_sink.finish_with_response(&resp_str);
     McpHttpOutcome {
         status: "200 OK",
-        body: serde_json::to_string(&resp)
-            .unwrap_or_default()
-            .into_bytes(),
+        body: if streamed_sse {
+            Vec::new()
+        } else {
+            resp_str.into_bytes()
+        },
         session_id,
         is_notification: false,
-        progress_events: progress_sink.events,
+        streamed_sse,
+        progress_events: progress_sink.collected_events,
     }
 }

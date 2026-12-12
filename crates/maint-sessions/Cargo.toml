@@ -19,7 +19,6 @@ legacy-v1-zstd = ["dep:ruzstd"]
 
 [dependencies]
 maint-core.workspace = true
-chrono.workspace = true
 fastcdc = { workspace = true, optional = true }
 flate2.workspace = true
 memchr.workspace = true

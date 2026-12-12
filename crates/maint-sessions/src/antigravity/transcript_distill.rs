@@ -157,7 +157,8 @@ pub(super) fn distill_antigravity_transcript(
     let mut lines_cnt = 0usize;
 
     if let Ok(f) = File::open(inp.tr_path) {
-        let mut rdr = BufReader::with_capacity(64 * 1024, f);
+        let mut rdr =
+            BufReader::with_capacity(maint_core::config::catalog::DEFAULT_IO_BUF_BYTES, f);
         let mut ln = String::with_capacity(4096);
         loop {
             ln.clear();

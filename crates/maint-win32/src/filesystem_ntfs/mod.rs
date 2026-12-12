@@ -279,20 +279,20 @@ pub struct PhysicalFileStat {
     pub mtime_secs: f64,
 }
 
-/// Convert a Win32 `FILETIME` (100ns ticks since 1601-01-01) to `chrono::DateTime<Utc>`.
+/// Convert a Win32 `FILETIME` (100ns ticks since 1601-01-01) to [`maint_core::UtcTimestamp`].
 #[inline]
 #[must_use]
-pub fn filetime_to_datetime_utc(ft: u64) -> chrono::DateTime<chrono::Utc> {
+pub fn filetime_to_datetime_utc(ft: u64) -> maint_core::UtcTimestamp {
     const TICKS_PER_SEC: i64 = 10_000_000;
     const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
     if ft == 0 {
-        return chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+        return maint_core::UtcTimestamp::UNIX_EPOCH;
     }
     let total_ticks = i64::try_from(ft).unwrap_or(i64::MAX);
     let secs = total_ticks / TICKS_PER_SEC - EPOCH_DIFF_SECS;
     let nanos = ((total_ticks % TICKS_PER_SEC) * 100) as u32;
-    chrono::DateTime::<chrono::Utc>::from_timestamp(secs, nanos)
-        .unwrap_or(chrono::DateTime::<chrono::Utc>::UNIX_EPOCH)
+    maint_core::UtcTimestamp::from_timestamp(secs, nanos)
+        .unwrap_or(maint_core::UtcTimestamp::UNIX_EPOCH)
 }
 
 /// Canonical uppercase drive prefix (`"C:"`) for local paths without duplicating drive parsing across modules.

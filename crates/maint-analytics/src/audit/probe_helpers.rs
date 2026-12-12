@@ -11,12 +11,12 @@ use crate::scan_zones::{
 };
 #[cfg(feature = "sqlite-sessions")]
 use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
-use chrono::{DateTime, Utc};
 use maint_core::config::Policy;
 use maint_core::logging::parse_utc_datetime as parse_utc_flex;
 use maint_core::math::round_n;
 use maint_core::store::RollingStore;
 use maint_core::sync::read_json_no_bom;
+use maint_core::UtcTimestamp;
 use maint_win32::filesystem_ntfs::{query_drive_free_gb, VolumeSpaceInfo};
 use maint_win32::memory_pdh::{query_power_and_idle_status, ProcessTableSoA};
 use maint_win32::sync::with_named_mutex;
@@ -175,7 +175,7 @@ pub(super) struct ResolveFindingsInput<'a> {
     pub opts: &'a AuditOpts<'a>,
     pub policy: &'a Policy,
     pub out_dir: &'a Path,
-    pub now_utc: DateTime<Utc>,
+    pub now_utc: UtcTimestamp,
     pub now_iso: &'a str,
     pub c_free: f64,
     pub r_free: f64,
@@ -351,7 +351,7 @@ pub(super) struct AuditHistoryInput<'a> {
     pub policy: &'a Policy,
     pub hw: &'a HardwareSample,
     pub pt: &'a ProcessTelemetrySummary,
-    pub now_utc: DateTime<Utc>,
+    pub now_utc: UtcTimestamp,
     pub now_iso: &'a str,
     pub verdict: &'a str,
     pub c_free: f64,

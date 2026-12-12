@@ -4,12 +4,13 @@ use crate::autogc::{run_auto_gc, AutoGcOpts};
 use crate::clean::{run_clean, CleanOpts};
 use crate::dedup::{run_dedup, DedupExecutionMode, DedupOpts};
 use crate::sessions_pipeline::{run_unified_pipeline, UnifiedPipelineOpts};
-use chrono::{DateTime, Duration, Utc};
 use maint_core::config::catalog::{self, FILE_ROLLBACK_JSON};
 use maint_core::config::Policy;
 use maint_core::error::{MaintError, Result};
 use maint_core::sync::write_atomic_utf8;
-use maint_core::{is_safe_op_id, lexically_normalize_abs, sha256_hex_bytes, OutPaths};
+use maint_core::{
+    is_safe_op_id, lexically_normalize_abs, sha256_hex_bytes, OutPaths, TimeDelta, UtcTimestamp,
+};
 use maint_sessions::archive::{restore_cold_session, seal_cold_session, SealedArchiveReceipt};
 use maint_sessions::catalog::{
     export_normalized_ir_jsonl, list_active_cold_candidates, open_sessions_catalog_readonly,
@@ -215,12 +216,8 @@ pub fn build_plan_from_scan_opts(opts: &PlanBuildOpts<'_>) -> Result<MaintPlan> 
     let policy = maint_core::global_policy_pool()
         .snapshot_for(main_dir)?
         .policy;
-    let now = Utc::now();
-    let plan_id = format!(
-        "plan-{}-{}",
-        now.format("%Y%m%dT%H%M%SZ"),
-        std::process::id()
-    );
+    let now = UtcTimestamp::now();
+    let plan_id = format!("plan-{}-{}", now.to_compact_iso(), std::process::id());
     let mut steps = Vec::new();
     let mut next_idx = 1usize;
 
@@ -375,7 +372,7 @@ pub fn build_plan_from_scan_opts(opts: &PlanBuildOpts<'_>) -> Result<MaintPlan> 
     }
 
     let created_at_utc = now.to_rfc3339();
-    let expires_at_utc = (now + Duration::minutes(DEFAULT_TTL_MINUTES)).to_rfc3339();
+    let expires_at_utc = (now + TimeDelta::minutes(DEFAULT_TTL_MINUTES)).to_rfc3339();
     let maint_home_str = main_dir.display().to_string();
     let out_dir_str = out_dir.display().to_string();
     let target_str = target.as_str().to_owned();
@@ -435,10 +432,10 @@ pub fn load_and_validate_plan(plan_path: &Path) -> Result<(MaintPlan, Policy)> {
             "plan fingerprint mismatch (plan modified)".to_owned(),
         ));
     }
-    let exp_dt = DateTime::parse_from_rfc3339(&plan.expires_at_utc)
-        .map_err(|e| MaintError::InvalidConfig(format!("invalid expiresAtUtc: {e}")))?
-        .with_timezone(&Utc);
-    if Utc::now() > exp_dt {
+    let exp_dt = maint_core::parse_rfc3339(&plan.expires_at_utc).ok_or_else(|| {
+        MaintError::InvalidConfig(format!("invalid expiresAtUtc `{}`", plan.expires_at_utc))
+    })?;
+    if UtcTimestamp::now() > exp_dt {
         return Err(MaintError::InvalidConfig(format!(
             "plan `{}` expired at {}",
             plan.plan_id, plan.expires_at_utc
@@ -717,7 +714,7 @@ pub fn apply_plan_file(
         let receipt = RollbackReceipt {
             schema_version: PLAN_SCHEMA_VERSION,
             plan_id: plan.plan_id.clone(),
-            applied_at_utc: Utc::now().to_rfc3339(),
+            applied_at_utc: UtcTimestamp::now().to_rfc3339(),
             items: rollback_items,
         };
         let mut s = maint_core::to_pretty_json(&receipt)?;
@@ -1041,7 +1038,9 @@ fn append_session_plan_steps(
     if include_cold_seal.unwrap_or(policy.session_governance.archive_vault.enabled) {
         let min_cold_secs =
             i64::from(policy.session_governance.archive_vault.min_cold_days.max(7)) * 86_400;
-        let cutoff_ts = Utc::now().timestamp().saturating_sub(min_cold_secs);
+        let cutoff_ts = UtcTimestamp::now()
+            .timestamp()
+            .saturating_sub(min_cold_secs);
         if let Ok(con) = open_sessions_catalog_readonly(out_dir) {
             if let Ok(rows) = list_active_cold_candidates(&con, 64) {
                 for row in rows {
@@ -1055,8 +1054,7 @@ fn append_session_plan_steps(
                         .filter(|v| v.is_finite() && *v > 0.0)
                         .map(|v| v.round() as i64)
                         .or_else(|| {
-                            DateTime::parse_from_rfc3339(&row.last_modified_ts)
-                                .ok()
+                            maint_core::parse_rfc3339(&row.last_modified_ts)
                                 .map(|dt| dt.timestamp())
                         })
                         .unwrap_or(i64::MAX);
@@ -1198,7 +1196,7 @@ mod tests {
         });
         assert!(init_maint_home(&home, &reg, true).is_ok());
 
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
         let steps = vec![PlanStep {
             step_id: "S001".to_owned(),
             kind: PLAN_KIND_NTFS_HARDLINK_DEDUP.to_owned(),
@@ -1209,7 +1207,7 @@ mod tests {
             safe_auto: false,
         }];
         let created = now.to_rfc3339();
-        let expires = (now + Duration::minutes(30)).to_rfc3339();
+        let expires = (now + TimeDelta::minutes(30)).to_rfc3339();
         let home_s = home.display().to_string();
         let out_s = out_dir.display().to_string();
         let fp = compute_plan_fingerprint_sha256(&PlanFingerprintPayload {
@@ -1273,7 +1271,7 @@ mod tests {
             return;
         };
 
-        let now = Utc::now();
+        let now = UtcTimestamp::now();
         let steps = vec![PlanStep {
             step_id: "S001".to_owned(),
             kind: PLAN_KIND_QUARANTINE_CLEAN.to_owned(),
@@ -1284,7 +1282,7 @@ mod tests {
             safe_auto: true,
         }];
         let created = now.to_rfc3339();
-        let expires = (now + Duration::minutes(30)).to_rfc3339();
+        let expires = (now + TimeDelta::minutes(30)).to_rfc3339();
         let home_s = home.display().to_string();
         let out_s = out_dir.display().to_string();
         let fp = compute_plan_fingerprint_sha256(&PlanFingerprintPayload {

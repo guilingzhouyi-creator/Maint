@@ -1,0 +1,24 @@
+id: no-raw-catalog-filenames
+language: Rust
+severity: error
+message: "Hardcoded managed catalog filename passed to `.join(...)`; use `HomePaths`, `OutPaths`, or `maint_core::config::catalog::FILE_*`."
+note: "Import `HomePaths`/`OutPaths` or `FILE_*` from `maint_core::config::catalog`."
+files:
+  - "crates/*/src/**/*.rs"
+ignores:
+  - "crates/maint-core/src/config/catalog/**/*.rs"
+  - "crates/maint-dev/**/*.rs"
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  pattern: $P.join($LIT)
+  not:
+    inside:
+      kind: mod_item
+      has:
+        field: name
+        regex: "^tests$"
+      stopBy: end
+constraints:
+  LIT:
+    regex: "^\"((policy|network|logging-policy|catalog-overrides|agent-catalog|governance-matrix|elevation-registry|network-stacks|third-party-extensions|ports)(\\.local)?\\.json|(audit|autogc|gc-trend|telemetry-digest|token-analytics|sessions-analytics)-latest\\.(json|md)|(rollback|daemon-user-state|daemon-sys-state|maint-build-manifest|uac-plan|reload-trace|quarantine-msi-receipt)\\.json|(deployments|maintenance|gc-ledger)\\.jsonl|service\\.log)\"$"

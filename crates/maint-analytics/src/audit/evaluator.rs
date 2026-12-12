@@ -3,9 +3,9 @@ use super::rules::{severity_rank, ConstraintRegistry};
 use super::runner::{AuditConstraintRow, AuditScope};
 use crate::logs::LogAnalyticsReport;
 use crate::memcache::BuiltMemCacheReport;
-use chrono::{DateTime, Utc};
 use maint_core::config::{expand_env_vars, or_pos_u32, LoggingPolicy, Policy};
 use maint_core::math::round_n;
+use maint_core::{TimeDelta, UtcTimestamp};
 use maint_win32::filesystem_ntfs::VolumeSpaceInfo;
 use maint_win32::memory_pdh::{CpuHwInfo, MemCacheDelta, OsMemoryQuick, ProcessTableSoA};
 use maint_win32::nvml::NvidiaTelemetry;
@@ -38,7 +38,7 @@ pub(super) struct AuditEvalInput<'a> {
     pub main_dir: &'a Path,
     pub log_dir: &'a Path,
     pub rep_dir: &'a Path,
-    pub now_utc: DateTime<Utc>,
+    pub now_utc: UtcTimestamp,
     pub sys_drv: &'a str,
     pub c_free: f64,
     pub m2_info: Option<&'a (PathBuf, f64, f64)>,
@@ -672,7 +672,7 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
         };
         let warn_days =
             LoggingPolicy::load_or_default(main_dir).resolved_uncompressed_log_warn_days();
-        let cut_warn = now_utc - chrono::Duration::days(warn_days);
+        let cut_warn = now_utc - TimeDelta::days(warn_days);
         let stale_unc: usize = [log_dir, rep_dir]
             .into_iter()
             .flat_map(|d| fs::read_dir(d).into_iter().flatten().flatten())
@@ -692,7 +692,7 @@ pub(super) fn evaluate_audit_constraints(input: &AuditEvalInput<'_>) -> Vec<Audi
                     })
                     && e.metadata()
                         .and_then(|m| m.modified())
-                        .is_ok_and(|t| DateTime::<Utc>::from(t) < cut_warn)
+                        .is_ok_and(|t| UtcTimestamp::from(t) < cut_warn)
             })
             .count();
         emit(

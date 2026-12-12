@@ -82,7 +82,7 @@ pub(crate) fn evaluate_monitored_task_slot(
     slot: &mut MonitoredTaskSlot,
     tpl: &ScheduledTaskTemplateSpec,
     live: Option<&ScheduledTaskInfo>,
-    now_utc: chrono::DateTime<chrono::Utc>,
+    now_utc: maint_core::UtcTimestamp,
     now_inst: Instant,
 ) -> MonitoredTaskDecision {
     evaluate_monitored_task_slot_with_deps(slot, tpl, live, now_utc, now_inst, &[])
@@ -92,7 +92,7 @@ pub(crate) fn evaluate_monitored_task_slot_with_deps(
     slot: &mut MonitoredTaskSlot,
     tpl: &ScheduledTaskTemplateSpec,
     live: Option<&ScheduledTaskInfo>,
-    now_utc: chrono::DateTime<chrono::Utc>,
+    now_utc: maint_core::UtcTimestamp,
     now_inst: Instant,
     upstream_blockers: &[String],
 ) -> MonitoredTaskDecision {
@@ -153,10 +153,8 @@ pub(crate) fn evaluate_monitored_task_slot_with_deps(
             } else if info.state == TaskRunState::Running {
                 if tpl.health_check.max_running_sec > 0 {
                     if let Some(ref lr) = info.last_run_time {
-                        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(lr) {
-                            let elapsed = now_utc
-                                .signed_duration_since(dt.with_timezone(&chrono::Utc))
-                                .num_seconds();
+                        if let Some(dt) = maint_core::parse_rfc3339(lr) {
+                            let elapsed = now_utc.signed_duration_since(dt).num_seconds();
                             if elapsed
                                 > i64::try_from(tpl.health_check.max_running_sec)
                                     .unwrap_or(i64::MAX)
@@ -274,10 +272,8 @@ pub(crate) fn evaluate_monitored_task_slot_with_deps(
 
             if issue.is_none() && tpl.health_check.expected_max_interval_sec > 0 {
                 if let Some(ref lr) = info.last_run_time {
-                    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(lr) {
-                        let age = now_utc
-                            .signed_duration_since(dt.with_timezone(&chrono::Utc))
-                            .num_seconds();
+                    if let Some(dt) = maint_core::parse_rfc3339(lr) {
+                        let age = now_utc.signed_duration_since(dt).num_seconds();
                         if age
                             > i64::try_from(tpl.health_check.expected_max_interval_sec)
                                 .unwrap_or(i64::MAX)
@@ -451,7 +447,7 @@ pub(crate) fn tick_monitored_tasks(
 
     let rotate_bytes = ctx.observability.resolved_daemon_log_rotate_bytes();
     let keep_files = ctx.observability.resolved_daemon_log_keep_files();
-    let now_utc = chrono::Utc::now();
+    let now_utc = maint_core::UtcTimestamp::now();
     let now_inst = Instant::now();
     let active_keys: std::collections::HashSet<String> = monitored
         .iter()
@@ -563,9 +559,8 @@ mod tests {
 
     #[test]
     fn monitored_task_slot_tracks_failure_recovery_and_circuit_breaker() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-12-08T12:00:00Z")
-            .map(|d| d.with_timezone(&chrono::Utc))
-            .unwrap_or_else(|_| chrono::Utc::now());
+        let now = maint_core::parse_rfc3339("2026-12-08T12:00:00Z")
+            .unwrap_or_else(maint_core::UtcTimestamp::now);
         let t0 = Instant::now();
         let tpl = ScheduledTaskTemplateSpec {
             id: "demo_job".to_owned(),
@@ -616,7 +611,7 @@ mod tests {
 
     #[test]
     fn optional_third_party_task_suppresses_missing_and_disabled_warnings_but_tracks_failures() {
-        let now = chrono::Utc::now();
+        let now = maint_core::UtcTimestamp::now();
         let t0 = Instant::now();
         let tpl = ScheduledTaskTemplateSpec {
             id: "qq_liveness".to_owned(),

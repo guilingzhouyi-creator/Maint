@@ -9,14 +9,13 @@ use crate::gc::analytics::get_maint_gc_analytics;
 use crate::gc::ledger_io::{gc_drive_key, gc_ledger_path, read_maint_gc_ledger};
 use crate::memcache::trend_io::read_trend_pts_windowed;
 use crate::memcache::types::McThresholds;
-use chrono::{DateTime, Utc};
 use maint_core::config::Policy;
 use maint_core::error::Result;
 use maint_core::logging::parse_utc_datetime as parse_utc_flex;
 use maint_core::math::{quantile, round_n};
 use maint_core::store::RollingStore;
 use maint_core::sync::read_json_no_bom;
-use maint_core::{now_iso_utc, OutPaths};
+use maint_core::{now_iso_utc, OutPaths, UtcTimestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -161,7 +160,7 @@ impl DenseBucketIndex {
     }
 
     #[inline]
-    fn index_of(&self, dt: DateTime<Utc>) -> Option<usize> {
+    fn index_of(&self, dt: UtcTimestamp) -> Option<usize> {
         let unit = (dt.timestamp() + self.tz_secs).div_euclid(self.step_secs);
         let rel = unit - self.first_unit;
         if rel < 0 {
@@ -177,14 +176,14 @@ pub fn compute_telemetry_digest(
     out_dir: &Path,
     main_dir: &Path,
     query: &DigestWindowQuery,
-    now_override: Option<DateTime<Utc>>,
+    now_override: Option<UtcTimestamp>,
 ) -> Result<MaintTelemetryDigestV1> {
     let pol = maint_core::global_policy_pool()
         .snapshot_for(main_dir)
         .map(|s| s.policy)
         .unwrap_or_else(|_| std::sync::Arc::new(Policy::default()));
     let obs = maint_core::cached_logging_policy(main_dir);
-    let now_utc = now_override.unwrap_or_else(Utc::now);
+    let now_utc = now_override.unwrap_or_else(UtcTimestamp::now);
     let win = resolve_digest_window(query, &obs.telemetry_digest, now_utc)?;
     let paths = OutPaths::new(out_dir);
 
@@ -1379,7 +1378,7 @@ fn synthesize_insights(
 mod tests {
     use super::super::window::bucket_key_for_dt;
     use super::*;
-    use chrono::TimeZone;
+    use maint_core::{CivilDate, TimeDelta};
 
     #[test]
     fn dense_bucket_index_matches_bucket_key_for_dt() {
@@ -1397,10 +1396,9 @@ mod tests {
                 tz_offset_minutes: Some(tz_min),
                 ..Default::default()
             };
-            let now = Utc
-                .with_ymd_and_hms(2026, 12, 10, 14, 30, 0)
-                .single()
-                .unwrap_or_else(Utc::now);
+            let now = CivilDate::from_ymd_opt(2026, 12, 10)
+                .and_then(|d| d.and_hms_utc(14, 30, 0, 0))
+                .unwrap_or_else(UtcTimestamp::now);
             let Ok(win) = resolve_digest_window(&q, &cfg, now) else {
                 continue;
             };
@@ -1414,7 +1412,7 @@ mod tests {
                     expected,
                     "mismatch for preset={preset} tz={tz_min} probe={probe} bk={bk}"
                 );
-                probe += chrono::Duration::minutes(35);
+                probe = probe + TimeDelta::minutes(35);
             }
         }
     }

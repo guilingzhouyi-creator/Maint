@@ -238,6 +238,8 @@ pub(super) fn handle_remediate_action(
                 .max_temp_days
                 .unwrap_or_else(|| pol_cur.thresholds.resolved_a1_days())
                 .max(0);
+            exec_ctx.check_cancelled("maint_remediate:clean")?;
+            let _ = exec_ctx.emit_progress(0, 1, "running clean action");
             let rep = run_clean(CleanOpts {
                 main_dir,
                 out_dir_override: Some(out_dir),
@@ -247,10 +249,13 @@ pub(super) fn handle_remediate_action(
                 max_temp_days,
                 include_wsl: parsed.include_wsl.unwrap_or(false),
             })?;
+            let _ = exec_ctx.emit_progress(1, 1, "completed clean action");
             serde_json::to_value(rep)
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
         "governor" => {
+            exec_ctx.check_cancelled("maint_remediate:governor")?;
+            let _ = exec_ctx.emit_progress(0, 1, "running runtime governor tick");
             let reason = parsed.reason.as_deref().unwrap_or("mcp");
             let rep = run_runtime_governor(&GovernorOpts {
                 main_dir,
@@ -264,6 +269,7 @@ pub(super) fn handle_remediate_action(
                 inference_only: parsed.inference_only.unwrap_or(false),
                 immediate_if_idle: parsed.immediate_if_idle.unwrap_or(false),
             })?;
+            let _ = exec_ctx.emit_progress(1, 1, "completed runtime governor tick");
             serde_json::to_value(rep)
                 .map_err(|e| DispatchErr::Tool(ToolRpcErr(map_error_envelope(e.into()))))
         }
@@ -362,7 +368,7 @@ pub(super) fn handle_remediate_action(
                 other => {
                     return Err(DispatchErr::Protocol(
                         -32602,
-                        format!("unknown maint_maintain distill mode `{other}`"),
+                        format!("unknown maint_remediate(distill) mode `{other}`"),
                     ));
                 }
             };
@@ -395,8 +401,173 @@ pub(super) fn handle_remediate_action(
         }
         _ => Err(DispatchErr::Protocol(
             -32602,
-            format!("unknown maint_maintain action `{action}`"),
+            format!("unknown maint_remediate action `{action}`"),
         )),
+    }
+}
+
+struct SqlSessionLedgerProvider;
+
+impl maint_analytics::facade::SessionLedgerProvider for SqlSessionLedgerProvider {
+    fn query_sessions(
+        &self,
+        main_dir: &Path,
+        out_dir: &Path,
+        q: &maint_analytics::facade::SessionSectionQuery<'_>,
+    ) -> maint_core::Result<Value> {
+        let limit = q.limit.clamp(1, 500);
+        let query = q.query.unwrap_or("");
+        let agent_filter = q.agent.map(str::trim).filter(|s| !s.is_empty());
+        match q.section {
+            "search" => {
+                let con = open_sessions_catalog_readonly(out_dir)?;
+                let hits = search_sessions_fts(&con, query, agent_filter, limit.max(1))?;
+                Ok(json!({
+                    "ok": true,
+                    "query": query,
+                    "agent": agent_filter,
+                    "count": hits.len(),
+                    "hits": hits,
+                }))
+            }
+            "archives" => {
+                let con = open_sessions_catalog_readonly(out_dir)?;
+                let archives = list_cold_archives(&con, limit.max(1))?;
+                Ok(json!({
+                    "ok": true,
+                    "count": archives.len(),
+                    "archives": archives,
+                }))
+            }
+            "gateway" => {
+                let pol = cached_policy_or_default(main_dir);
+                let paths = OutPaths::new(out_dir);
+                let ir_path = paths.sessions_ir_jsonl();
+                Ok(json!({
+                    "ok": true,
+                    "activeGateway": pol.session_governance.active_gateway(),
+                    "gateways": pol.session_governance.gateway_interop,
+                    "sessionsCatalogPath": paths.sessions_catalog_sqlite().display().to_string(),
+                    "sessionsIrPath": ir_path.display().to_string(),
+                    "sessionsIrExists": ir_path.is_file(),
+                }))
+            }
+            "tiers" | "reclaim" => {
+                let pol = cached_policy_or_default(main_dir);
+                let lifecycle_status = evaluate_session_lifecycle_due(out_dir, &pol);
+                let p = OutPaths::new(out_dir).sessions_analytics_latest();
+                let v: Value = read_json_no_bom(&p)?;
+                let cands: Vec<Value> = v
+                    .get("reclaimCandidates")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|item| {
+                                agent_filter.is_none_or(|af| {
+                                    item.get("agent")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|a| a.eq_ignore_ascii_case(af))
+                                })
+                            })
+                            .take(limit)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(json!({
+                    "ok": true,
+                    "generatedAt": v.get("generatedAt"),
+                    "tiers": v.get("tiers"),
+                    "lifecycleStatus": lifecycle_status,
+                    "reclaimSummary": v.get("reclaimSummary"),
+                    "reclaimCandidates": cands,
+                }))
+            }
+            "subagents" => {
+                let pol = cached_policy_or_default(main_dir);
+                let p = OutPaths::new(out_dir).sessions_analytics_latest();
+                let v: Value = read_json_no_bom(&p)?;
+                let cands: Vec<Value> = v
+                    .get("reclaimCandidates")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|item| {
+                                let is_sub = item
+                                    .get("isSubagent")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false)
+                                    || item
+                                        .get("ruleId")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|r| r.contains("subagent"));
+                                is_sub
+                                    && agent_filter.is_none_or(|af| {
+                                        item.get("agent")
+                                            .and_then(Value::as_str)
+                                            .is_some_and(|a| a.eq_ignore_ascii_case(af))
+                                    })
+                            })
+                            .take(limit)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let recent_sub_rows = open_sessions_catalog_readonly(out_dir)
+                    .ok()
+                    .and_then(|con| query_recent_subagent_sessions(&con, agent_filter, limit).ok())
+                    .unwrap_or_default();
+                Ok(json!({
+                    "ok": true,
+                    "generatedAt": v.get("generatedAt"),
+                    "subagentGcConfig": pol.session_governance.subagent_gc,
+                    "subagentSummary": v.get("subagentSummary"),
+                    "tiers": v.get("tiers"),
+                    "subagentCandidates": cands,
+                    "recentSubagents": recent_sub_rows,
+                }))
+            }
+            _ => {
+                let pol = cached_policy_or_default(main_dir);
+                let lifecycle_status = evaluate_session_lifecycle_due(out_dir, &pol);
+                let p = OutPaths::new(out_dir).sessions_analytics_latest();
+                let v: Value = read_json_no_bom(&p)?;
+                if q.section == "all" {
+                    let mut doc = ensure_ok_true(v);
+                    if let Some(obj) = doc.as_object_mut() {
+                        obj.insert(
+                            "lifecycleStatus".to_owned(),
+                            serde_json::to_value(&lifecycle_status).unwrap_or(Value::Null),
+                        );
+                    }
+                    return Ok(doc);
+                }
+                let agents = v.get("agents").and_then(Value::as_array).map(|arr| {
+                    Value::Array(
+                        arr.iter()
+                            .filter(|item| {
+                                agent_filter.is_none_or(|af| {
+                                    item.get("agent")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|a| a.eq_ignore_ascii_case(af))
+                                })
+                            })
+                            .take(limit)
+                            .cloned()
+                            .collect(),
+                    )
+                });
+                Ok(json!({
+                    "ok": true,
+                    "generatedAt": v.get("generatedAt"),
+                    "totals": v.get("totals"),
+                    "tiers": v.get("tiers"),
+                    "lifecycleStatus": lifecycle_status,
+                    "reclaimSummary": v.get("reclaimSummary"),
+                    "agents": agents.unwrap_or_else(|| v.get("agents").cloned().unwrap_or(Value::Null)),
+                }))
+            }
+        }
     }
 }
 
@@ -418,373 +589,36 @@ pub(super) fn handle_maint_reports(
     let limit = parsed.limit.unwrap_or(20) as usize;
     let hours = parsed.hours.unwrap_or(24);
     let compact = parsed.compact.unwrap_or(true);
+    if matches!(kind, "logs" | "memcache" | "gc" | "sessions") {
+        let req = maint_analytics::facade::TelemetryQueryReq {
+            kind,
+            section,
+            domain: parsed.domain.as_deref(),
+            level: parsed.level.as_deref(),
+            component: parsed.component.as_deref(),
+            op_id: parsed.op_id.as_deref(),
+            trace_id: parsed.trace_id.as_deref(),
+            scope: parsed.scope.as_deref(),
+            query: parsed.query.as_deref(),
+            agent: parsed.agent.as_deref(),
+            hours,
+            limit,
+            compact,
+            include_external: parsed.include_external.unwrap_or(false),
+            include_live: parsed.include_live.unwrap_or(false),
+            sync_history: parsed.sync_history.unwrap_or(false),
+            ..Default::default()
+        };
+        let (val, _) = maint_analytics::facade::query_telemetry_report(
+            main_dir,
+            out_dir,
+            &req,
+            None,
+            &SqlSessionLedgerProvider,
+        )?;
+        return Ok(val);
+    }
     match kind {
-        "logs" => {
-            let domain = parsed
-                .domain
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let level = parsed
-                .level
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let component = parsed
-                .component
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let op_id = parsed
-                .op_id
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .to_owned();
-            let trace_id = parsed
-                .trace_id
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or("")
-                .to_owned();
-            if section == "health" {
-                let health =
-                    maint_analytics::logs::build_log_health_snapshot(Some(out_dir), main_dir);
-                return Ok(json!({
-                    "ok": true,
-                    "logHealth": health,
-                }));
-            }
-            let include_external = parsed.include_external.unwrap_or(false);
-            let source_scope = parsed
-                .scope
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("all")
-                .to_owned();
-            let an = get_maint_log_analytics(
-                Some(out_dir),
-                main_dir,
-                &LogFilterOpts {
-                    hours,
-                    levels: level.into_iter().collect(),
-                    components: component.into_iter().collect(),
-                    domains: domain.into_iter().collect(),
-                    op_id: op_id.clone(),
-                    trace_id,
-                    include_external,
-                    source_scope: Some(source_scope),
-                },
-            )?;
-            let cfg_gens = maint_core::config_plane::global_config_plane_pool()
-                .snapshot_for(main_dir)
-                .map(|s| s.generations)
-                .unwrap_or_default();
-            match section {
-                "agent" => {
-                    let mut obj = format_logs_agent_summary_value(&an, &op_id);
-                    if let Some(m) = obj.as_object_mut() {
-                        m.insert("ok".to_owned(), json!(true));
-                        m.insert("configGenerations".to_owned(), json!(cfg_gens));
-                    }
-                    Ok(obj)
-                }
-                "trace" => {
-                    let tr: Vec<String> = an
-                        .op_trace
-                        .iter()
-                        .take(limit)
-                        .map(|t| {
-                            let hms = t.ts.get(11..19).unwrap_or(&t.ts);
-                            format!(
-                                "{hms} [{}|{}|{}] {}",
-                                t.level,
-                                t.component,
-                                t.event,
-                                maint_core::truncate_chars_ellipsis(&t.message, 160)
-                            )
-                        })
-                        .collect();
-                    Ok(json!({
-                        "ok": true,
-                        "opId": op_id,
-                        "count": tr.len(),
-                        "trace": tr,
-                    }))
-                }
-                "recent" => {
-                    if compact {
-                        let rec: Vec<Value> = an
-                            .recent_warn_errors
-                            .iter()
-                            .take(limit)
-                            .map(|r| {
-                                let hms = r.ts.get(11..19).unwrap_or(&r.ts);
-                                json!({
-                                    "ts": hms,
-                                    "lvl": r.level,
-                                    "dom": r.domain,
-                                    "ev": r.event,
-                                    "op": r.op_id,
-                                    "msg": maint_core::truncate_chars_ellipsis(&r.message, 160),
-                                })
-                            })
-                            .collect();
-                        Ok(json!({
-                            "ok": true,
-                            "verdict": an.triage_verdict,
-                            "hours": an.window_hours,
-                            "recentWarnErrors": rec,
-                        }))
-                    } else {
-                        Ok(json!({
-                            "ok": true,
-                            "triageVerdict": an.triage_verdict,
-                            "windowHours": an.window_hours,
-                            "recentWarnErrors": an.recent_warn_errors.into_iter().take(limit).collect::<Vec<_>>(),
-                        }))
-                    }
-                }
-                "categories" | "insights" => Ok(json!({
-                    "ok": true,
-                    "triageVerdict": an.triage_verdict,
-                    "warnErrorClusters": an.warn_error_clusters.into_iter().take(limit).collect::<Vec<_>>(),
-                    "externalAnomalies": an.external_anomalies.into_iter().take(limit).collect::<Vec<_>>(),
-                })),
-                "all" => {
-                    let mut val = ensure_ok_true(serialize_tool_result(an)?);
-                    if let Some(m) = val.as_object_mut() {
-                        m.insert("configGenerations".to_owned(), json!(cfg_gens));
-                    }
-                    Ok(val)
-                }
-                _ if compact => {
-                    let mut obj = format_logs_agent_summary_value(&an, &op_id);
-                    if let Some(m) = obj.as_object_mut() {
-                        m.insert("ok".to_owned(), json!(true));
-                        m.insert("configGenerations".to_owned(), json!(cfg_gens));
-                    }
-                    Ok(obj)
-                }
-                _ => Ok(json!({
-                    "ok": true,
-                    "triageVerdict": an.triage_verdict,
-                    "windowHours": an.window_hours,
-                    "totalMatchedEvents": an.total_matched_events,
-                    "warnErrorCount": an.warn_error_count,
-                    "byLevel": an.by_level,
-                    "byDomain": an.by_domain,
-                    "configGenerations": cfg_gens,
-                    "warnErrorClusters": an.warn_error_clusters.into_iter().take(limit).collect::<Vec<_>>(),
-                    "recentIncidents": an.recent_incidents.into_iter().take(limit).collect::<Vec<_>>(),
-                })),
-            }
-        }
-        "memcache" => {
-            let include_live = parsed.include_live.unwrap_or(false);
-            let live_val = if include_live {
-                Some(maint_analytics::memcache::sample_live_memcache_value(
-                    main_dir, "mcp_live",
-                )?)
-            } else {
-                None
-            };
-            let built = build_maint_mem_cache_report(out_dir, main_dir, hours, live_val.as_ref())?;
-            match section {
-                "all" => Ok(ensure_ok_true(serialize_tool_result(built.analytics)?)),
-                _ => Ok(json!({ "ok": true, "summary": built.analytics.summary })),
-            }
-        }
-        "gc" => {
-            let sync_history = parsed.sync_history.unwrap_or(false);
-            let built = build_maint_gc_trend_report(out_dir, main_dir, sync_history)?;
-            let an = built.analytics;
-            match section {
-                "categories" => Ok(json!({
-                    "ok": true,
-                    "byCategory": an.by_category.into_iter().take(limit).collect::<Vec<_>>(),
-                })),
-                "daily" => Ok(json!({
-                    "ok": true,
-                    "dailySeries": an.daily_series.into_iter().rev().take(limit).collect::<Vec<_>>(),
-                })),
-                "recent" => Ok(json!({
-                    "ok": true,
-                    "recentRuns": an.recent_runs.into_iter().take(limit).collect::<Vec<_>>(),
-                })),
-                "insights" => Ok(json!({
-                    "ok": true,
-                    "insights": an.insights,
-                    "summary": an.summary,
-                })),
-                "all" => Ok(ensure_ok_true(serialize_tool_result(an)?)),
-                _ => Ok(json!({ "ok": true, "summary": an.summary, "insights": an.insights })),
-            }
-        }
-        "sessions" => {
-            let query = parsed.query.as_deref().unwrap_or("");
-            let agent_filter = parsed
-                .agent
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            match section {
-                "search" => {
-                    let con = open_sessions_catalog_readonly(out_dir)?;
-                    let hits = search_sessions_fts(&con, query, agent_filter, limit.max(1))?;
-                    Ok(json!({
-                        "ok": true,
-                        "query": query,
-                        "agent": agent_filter,
-                        "count": hits.len(),
-                        "hits": hits,
-                    }))
-                }
-                "archives" => {
-                    let con = open_sessions_catalog_readonly(out_dir)?;
-                    let archives = list_cold_archives(&con, limit.max(1))?;
-                    Ok(json!({
-                        "ok": true,
-                        "count": archives.len(),
-                        "archives": archives,
-                    }))
-                }
-                "gateway" => {
-                    let pol = cached_policy_or_default(main_dir);
-                    let paths = OutPaths::new(out_dir);
-                    let ir_path = paths.sessions_ir_jsonl();
-                    Ok(json!({
-                        "ok": true,
-                        "activeGateway": pol.session_governance.active_gateway(),
-                        "gateways": pol.session_governance.gateway_interop,
-                        "sessionsCatalogPath": paths.sessions_catalog_sqlite().display().to_string(),
-                        "sessionsIrPath": ir_path.display().to_string(),
-                        "sessionsIrExists": ir_path.is_file(),
-                    }))
-                }
-                "tiers" | "reclaim" => {
-                    let pol = cached_policy_or_default(main_dir);
-                    let lifecycle_status = evaluate_session_lifecycle_due(out_dir, &pol);
-                    let p = OutPaths::new(out_dir).sessions_analytics_latest();
-                    let v: Value = read_json_no_bom(&p)?;
-                    let cands: Vec<Value> = v
-                        .get("reclaimCandidates")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter(|item| {
-                                    agent_filter.is_none_or(|af| {
-                                        item.get("agent")
-                                            .and_then(Value::as_str)
-                                            .is_some_and(|a| a.eq_ignore_ascii_case(af))
-                                    })
-                                })
-                                .take(limit)
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    Ok(json!({
-                        "ok": true,
-                        "generatedAt": v.get("generatedAt"),
-                        "tiers": v.get("tiers"),
-                        "lifecycleStatus": lifecycle_status,
-                        "reclaimSummary": v.get("reclaimSummary"),
-                        "reclaimCandidates": cands,
-                    }))
-                }
-                "subagents" => {
-                    let pol = cached_policy_or_default(main_dir);
-                    let p = OutPaths::new(out_dir).sessions_analytics_latest();
-                    let v: Value = read_json_no_bom(&p)?;
-                    let cands: Vec<Value> = v
-                        .get("reclaimCandidates")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter(|item| {
-                                    let is_sub = item
-                                        .get("isSubagent")
-                                        .and_then(Value::as_bool)
-                                        .unwrap_or(false)
-                                        || item
-                                            .get("ruleId")
-                                            .and_then(Value::as_str)
-                                            .is_some_and(|r| r.contains("subagent"));
-                                    is_sub
-                                        && agent_filter.is_none_or(|af| {
-                                            item.get("agent")
-                                                .and_then(Value::as_str)
-                                                .is_some_and(|a| a.eq_ignore_ascii_case(af))
-                                        })
-                                })
-                                .take(limit)
-                                .cloned()
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let recent_sub_rows = open_sessions_catalog_readonly(out_dir)
-                        .ok()
-                        .and_then(|con| {
-                            query_recent_subagent_sessions(&con, agent_filter, limit).ok()
-                        })
-                        .unwrap_or_default();
-                    Ok(json!({
-                        "ok": true,
-                        "generatedAt": v.get("generatedAt"),
-                        "subagentGcConfig": pol.session_governance.subagent_gc,
-                        "subagentSummary": v.get("subagentSummary"),
-                        "tiers": v.get("tiers"),
-                        "subagentCandidates": cands,
-                        "recentSubagents": recent_sub_rows,
-                    }))
-                }
-                _ => {
-                    let pol = cached_policy_or_default(main_dir);
-                    let lifecycle_status = evaluate_session_lifecycle_due(out_dir, &pol);
-                    let p = OutPaths::new(out_dir).sessions_analytics_latest();
-                    let v: Value = read_json_no_bom(&p)?;
-                    if section == "all" {
-                        let mut doc = ensure_ok_true(v);
-                        if let Some(obj) = doc.as_object_mut() {
-                            obj.insert(
-                                "lifecycleStatus".to_owned(),
-                                serde_json::to_value(&lifecycle_status).unwrap_or(Value::Null),
-                            );
-                        }
-                        return Ok(doc);
-                    }
-                    let agents = v.get("agents").and_then(Value::as_array).map(|arr| {
-                        Value::Array(
-                            arr.iter()
-                                .filter(|item| {
-                                    agent_filter.is_none_or(|af| {
-                                        item.get("agent")
-                                            .and_then(Value::as_str)
-                                            .is_some_and(|a| a.eq_ignore_ascii_case(af))
-                                    })
-                                })
-                                .take(limit)
-                                .cloned()
-                                .collect(),
-                        )
-                    });
-                    Ok(json!({
-                        "ok": true,
-                        "generatedAt": v.get("generatedAt"),
-                        "totals": v.get("totals"),
-                        "tiers": v.get("tiers"),
-                        "lifecycleStatus": lifecycle_status,
-                        "reclaimSummary": v.get("reclaimSummary"),
-                        "agents": agents.unwrap_or_else(|| v.get("agents").cloned().unwrap_or(Value::Null)),
-                    }))
-                }
-            }
-        }
         "digest" => {
             #[cfg(feature = "telemetry-digest")]
             {

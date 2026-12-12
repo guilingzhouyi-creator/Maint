@@ -24,7 +24,9 @@ mimalloc-alloc = ["dep:mimalloc"]
 maint-core.workspace = true
 maint-win32 = { workspace = true, default-features = false, features = ["win32-tasks"] }
 maint-analytics.workspace = true
-chrono.workspace = true
 mimalloc = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -350,11 +350,10 @@ impl Drop for NativeDirWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use maint_core::TempSandboxDir;
 
     #[test]
     fn native_dir_watcher_detects_file_writes_and_ignores_excluded_dirs() {
-        let Ok(sb) = TempSandboxDir::create("maint_native_fswatch") else {
+        let Ok(sb) = tempfile::tempdir() else {
             return;
         };
         let watch_root = sb.path().join("plugins");

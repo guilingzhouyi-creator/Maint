@@ -1021,7 +1021,12 @@ pub fn resolve_companion_network_env(
         }
     }
 
-    let auto_proxy = (upstream_port > 0).then(|| format!("http://127.0.0.1:{upstream_port}"));
+    let auto_proxy = (upstream_port > 0).then(|| {
+        format!(
+            "http://{}:{upstream_port}",
+            crate::config::catalog::LOOPBACK_IPV4
+        )
+    });
     let resolve_url = |raw: &str, mode_default_proxy: bool| -> Option<String> {
         let t = raw.trim();
         if t.is_empty() {

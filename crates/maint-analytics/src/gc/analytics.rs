@@ -5,12 +5,12 @@ use super::types::{
     GcSourceSummary, GcSummary, VolumeRunwayForecast,
 };
 use crate::shared::{val_f64, val_str};
-use chrono::{DateTime, Utc};
 use maint_core::config::{AutoGcCfg, Policy, DEFAULT_WATERMARK_YELLOW_GB};
 use maint_core::discovery::maint_exe_display;
 use maint_core::error::Result;
 use maint_core::logging::{parse_utc_datetime as parse_utc_flex, read_any_log_lines};
 use maint_core::math::round_n;
+use maint_core::{TimeDelta, UtcTimestamp};
 use maint_win32::filesystem_ntfs::query_drive_free_gb;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -39,9 +39,9 @@ pub fn get_maint_gc_analytics(
         .and_then(Policy::resolved_dev_drive_prefix);
     let outp = maint_core::OutPaths::new(out_dir);
     let rows = read_maint_gc_ledger(out_dir);
-    let now_utc = Utc::now();
-    let cut_24h = now_utc - chrono::Duration::hours(24);
-    let cut_7d = now_utc - chrono::Duration::days(7);
+    let now_utc = UtcTimestamp::now();
+    let cut_24h = now_utc - TimeDelta::hours(24);
+    let cut_7d = now_utc - TimeDelta::days(7);
 
     struct VolDaySnap {
         ts: String,
@@ -50,7 +50,7 @@ pub fn get_maint_gc_analytics(
     }
     struct VolPt {
         ts: String,
-        dt: DateTime<Utc>,
+        dt: UtcTimestamp,
         c_free: Option<f64>,
         r_free: Option<f64>,
     }
@@ -60,8 +60,8 @@ pub fn get_maint_gc_analytics(
         let Some(dt) = parse_utc_flex(ts_raw) else {
             return;
         };
-        let ts_iso = dt.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        let day = dt.format("%Y-%m-%d").to_string();
+        let ts_iso = dt.to_iso_z();
+        let day = dt.to_ymd();
         let cur = vol_by_day.entry(day).or_insert_with(|| VolDaySnap {
             ts: ts_iso.clone(),
             c: c_free,
@@ -119,11 +119,7 @@ pub fn get_maint_gc_analytics(
     let live_c = query_drive_free_gb(&sys_drv);
     let live_r = dev_drv_opt.as_deref().and_then(query_drive_free_gb);
     if live_c.is_some() || live_r.is_some() {
-        add_vol_snap(
-            &now_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            live_c,
-            live_r,
-        );
+        add_vol_snap(&now_utc.to_iso_z(), live_c, live_r);
     }
 
     #[derive(Default)]
@@ -181,7 +177,7 @@ pub fn get_maint_gc_analytics(
     let (mut last24_disk_mb, mut last7d_disk_mb, mut last24_mem_mb, mut last7d_mem_mb) =
         (0.0, 0.0, 0.0, 0.0);
     let (mut disk_runs, mut mem_runs) = (0usize, 0usize);
-    let mut last_r_gc_ts: Option<DateTime<Utc>> = None;
+    let mut last_r_gc_ts: Option<UtcTimestamp> = None;
 
     for e in &rows {
         let dm = day_map.entry(e.day.clone()).or_default();
@@ -206,9 +202,7 @@ pub fn get_maint_gc_analytics(
         sa.runs += 1;
 
         let dt = parse_utc_flex(&e.ts);
-        let ts_iso = dt
-            .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string())
-            .unwrap_or_else(|| e.ts.clone());
+        let ts_iso = dt.map(|d| d.to_iso_z()).unwrap_or_else(|| e.ts.clone());
 
         if e.disk_reclaimed_mb > 0.0 || e.realm == "DISK" {
             disk_runs += 1;
@@ -606,7 +600,7 @@ pub fn get_maint_gc_analytics(
         }
         ag_gen = val_str(&ag, "generatedAt")
             .and_then(|s| parse_utc_flex(&s))
-            .map(|d| d.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+            .map(|d| d.to_iso_z());
     }
     watermark = resolve_live_watermark_with_size(
         live_r,
@@ -770,7 +764,7 @@ pub fn get_maint_gc_analytics(
 
     Ok(GcAnalytics {
         schema_version: "1.0".to_owned(),
-        generated_at: now_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        generated_at: now_utc.to_iso_z(),
         contract: "tz=UTC-ISO8601; units=GB/MB; dedup=eventId+opId+logRef; realms=DISK+MEM; traceableTo=gc-ledger.jsonl+rawLogs".to_owned(),
         summary: GcSummary {
             days_observed: daily_series.len(),

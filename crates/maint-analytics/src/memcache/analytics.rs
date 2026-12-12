@@ -4,11 +4,11 @@ use super::trend_io::{
 };
 use super::types::{McSlopes, McSpikeRecord, McSummary, McThresholds, MemCacheAnalytics, TrendPt};
 use crate::shared::{val_f64, val_str, val_str_arr};
-use chrono::{Duration, Utc};
 use maint_core::config::Policy;
 use maint_core::error::Result;
 use maint_core::logging::parse_utc_datetime as parse_utc_flex;
 use maint_core::math::{quantile, round_n};
+use maint_core::{TimeDelta, UtcTimestamp};
 use serde_json::Value;
 use std::path::Path;
 
@@ -27,9 +27,9 @@ pub fn get_maint_mem_cache_analytics(
         .unwrap_or_else(|_| std::sync::Arc::new(Policy::default()));
     let cfg = McThresholds::from_policy(&pol);
 
-    let now_utc = Utc::now();
+    let now_utc = UtcTimestamp::now();
     let eff_hours = if hours <= 0 { 168 } else { hours };
-    let cutoff_utc = now_utc - Duration::hours(eff_hours);
+    let cutoff_utc = now_utc - TimeDelta::hours(eff_hours);
 
     let mut all_trend: Vec<TrendPt> =
         read_trend_pts_windowed(&outp.runtime_trend(), &cfg, Some(cutoff_utc));
@@ -113,10 +113,10 @@ pub fn get_maint_mem_cache_analytics(
             && sp_com < cfg.commit_warn_pct
             && sp_rep.is_none_or(|r| r < cfg.rep_thrash_lim);
         all_spikes.push(McSpikeRecord {
-            ts: dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            ts: dt.to_iso_z(),
             dt,
-            day: dt.format("%Y-%m-%d").to_string(),
-            hour_key: dt.format("%Y-%m-%dT%H").to_string(),
+            day: dt.to_ymd(),
+            hour_key: dt.to_hour_key(),
             source: val_str(sp, "source").unwrap_or_else(|| "audit".to_owned()),
             triggers: val_str_arr(sp, "triggers"),
             used_gb: val_f64(mem, "usedGb").unwrap_or(0.0),
@@ -408,7 +408,7 @@ pub fn get_maint_mem_cache_analytics(
 
     Ok(MemCacheAnalytics {
         schema_version: "1.0".to_owned(),
-        generated_at: now_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        generated_at: now_utc.to_iso_z(),
         contract: "tz=UTC-ISO8601; units=%/GB/MB/perSec/h; activeCopyHit=CopyReadDelta>=20ops/s; softFaultHit=Trans/(Trans+PageReads); slopes=OLS-cont-boot".to_owned(),
         window_hours: eff_hours,
         verdict,

@@ -10,7 +10,7 @@ use crate::version_bump::read_workspace_version;
 use maint_core::config::RepoPaths;
 use maint_core::error::MaintError;
 use maint_core::sync::write_atomic_utf8;
-use maint_core::TempSandboxDir;
+use maint_core::TempStageDir;
 use maint_win32::hidden_command;
 use serde::Serialize;
 use serde_json::Value;
@@ -462,7 +462,7 @@ pub fn run_review(opts: &ReviewOpts) -> anyhow::Result<ReviewReport> {
 
     let mut mutants_ok = None;
     if opts.with_mutants && root.join(".config").join("mutants.toml").is_file() {
-        if let Ok(td) = TempSandboxDir::create("maint_review_diff") {
+        if let Ok(td) = TempStageDir::create("maint_review_diff") {
             let diff_p = td.path().join("review.diff");
             if write_atomic_utf8(&diff_p, &diff_text).is_ok() {
                 if let Ok(out) = hidden_command("cargo")

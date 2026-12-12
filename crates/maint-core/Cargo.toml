@@ -16,15 +16,13 @@ workspace = true
 [features]
 sqlite = ["dep:rusqlite"]
 regex-rules = ["dep:regex"]
-testing = ["dep:parking_lot", "regex-rules"]
+testing = ["regex-rules"]
 
 [dependencies]
 aho-corasick.workspace = true
-chrono.workspace = true
 flate2.workspace = true
 hex.workspace = true
 memchr.workspace = true
-parking_lot = { workspace = true, optional = true }
 regex = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 serde.workspace = true
@@ -33,7 +31,6 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-parking_lot.workspace = true
 tempfile.workspace = true
 
 [[bench]]

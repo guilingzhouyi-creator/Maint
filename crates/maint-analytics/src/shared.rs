@@ -1,9 +1,8 @@
-use chrono::{DateTime, Utc};
 use maint_core::config::{expand_env_vars, or_pos_f64, AutoGcCfg, Policy};
 use maint_core::math::round_n;
-use maint_core::FastHashMap;
 #[cfg(feature = "full-scanners")]
 use maint_core::FastHashSet;
+use maint_core::{FastHashMap, UtcTimestamp};
 #[cfg(not(feature = "full-scanners"))]
 use maint_win32::filesystem_ntfs::filetime_to_datetime_utc;
 #[cfg(feature = "full-scanners")]
@@ -279,7 +278,7 @@ pub(crate) struct BootSnapshotInput<'a> {
     pub procs: &'a ProcessTableSoA,
     pub os_mem: &'a OsMemoryQuick,
     pub mc_delta: &'a MemCacheDelta,
-    pub boot_utc: DateTime<Utc>,
+    pub boot_utc: UtcTimestamp,
     pub now_iso: &'a str,
     pub uptime_hours: f64,
     pub pagefile_used_mb: u64,
@@ -393,7 +392,7 @@ pub(crate) fn build_boot_snapshot_payload(inp: &BootSnapshotInput<'_>) -> Value 
     let boot_win_priv_gb = round_n(core_boot_gb + early_app_gb, 2);
 
     json!({
-        "bootTimeUtc": inp.boot_utc.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        "bootTimeUtc": inp.boot_utc.to_iso_z(),
         "capturedAt": inp.now_iso,
         "uptimeHours": round_n(inp.uptime_hours, 2),
         "usedGb": inp.os_mem.used_gb,

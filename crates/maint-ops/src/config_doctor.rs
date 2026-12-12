@@ -387,7 +387,7 @@ pub fn config_doctor(main_dir: &Path, out_dir: &Path, fix: bool, approve: bool) 
     check_and_fix_redundant_overlays(main_dir, out_dir, mutated, &mut pending, &mut issues)?;
     check_network_config_convergence(main_dir, &mut issues);
 
-    let root_service_log = main_dir.join("service.log");
+    let root_service_log = main_dir.join(maint_core::config::catalog::FILE_SERVICE_LOG);
     if root_service_log.is_file() {
         let mut scheduled = false;
         if mutated {
@@ -449,11 +449,11 @@ pub fn config_doctor(main_dir: &Path, out_dir: &Path, fix: bool, approve: bool) 
 mod tests {
     use super::*;
     use maint_core::config::NetworkConfig;
-    use maint_core::{Policy, TempSandboxDir};
+    use maint_core::Policy;
 
     #[test]
     fn doctor_detects_and_fixes_stale_bak_dead_fields_and_redundant_overlays() {
-        let Ok(sb) = TempSandboxDir::create("maint_config_doctor") else {
+        let Ok(sb) = tempfile::tempdir() else {
             return;
         };
         let home = sb.path().join("home");

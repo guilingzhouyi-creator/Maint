@@ -61,14 +61,14 @@ jobs:
           ast-grep scan --error
           actionlint
           cargo check --manifest-path fuzz/Cargo.toml --bins
-          cargo tree --locked -p maint-core --all-features --edges normal | (! grep -E -q '(^| )(windows|windows-sys|winreg) ')
-          cargo tree --locked -p maint-analytics --no-default-features --edges normal | (! grep -E -q '(^| )(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|regex) ')
-          cargo tree --locked -p maintd-user --no-default-features --edges normal | (! grep -E -q '(^| )(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|parking_lot|regex) ')
-          cargo tree --locked -p maintd-user --features mimalloc-alloc --edges normal | (! grep -E -q '(^| )(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|parking_lot|regex) ')
-          cargo tree --locked -p maintd-sys --all-features --edges normal | (! grep -E -q '(^| )(maint-analytics|maint-sessions|rusqlite|rayon|zstd|ruzstd|blake3) ')
-          cargo tree --locked -p maintd-sys --features mimalloc-alloc --edges normal | (! grep -E -q '(^| )(maint-analytics|maint-sessions|rusqlite|rayon|zstd|ruzstd|blake3|regex) ')
-          cargo tree --locked -p maint-ops --edges normal | (! grep -E -q '(^| )(maint-cli|maint-dev|ruzstd) ')
-          cargo tree --locked -p maint-cli --features mimalloc-alloc --edges normal | (! grep -E -q '(^| )(maint-dev|parking_lot|ruzstd) ')
+          cargo tree --locked -p maint-core --all-features --edges normal | (! grep -E -q '(^| )(windows|windows-sys|winreg|parking_lot|tempfile|chrono) ')
+          cargo tree --locked -p maint-analytics --no-default-features --edges normal | (! grep -E -q '(^| )(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|parking_lot|regex|tempfile|chrono) ')
+          cargo tree --locked -p maintd-user --no-default-features --edges normal | (! grep -E -q '(^| )(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|parking_lot|regex|tempfile|chrono) ')
+          cargo tree --locked -p maintd-user --features mimalloc-alloc --edges normal | (! grep -E -q '(^| )(maint-sessions|rusqlite|libsqlite3-sys|zstd|ruzstd|blake3|fastcdc|parking_lot|regex|tempfile|chrono) ')
+          cargo tree --locked -p maintd-sys --all-features --edges normal | (! grep -E -q '(^| )(maint-analytics|maint-sessions|rusqlite|rayon|zstd|ruzstd|blake3|parking_lot|tempfile|chrono) ')
+          cargo tree --locked -p maintd-sys --features mimalloc-alloc --edges normal | (! grep -E -q '(^| )(maint-analytics|maint-sessions|rusqlite|rayon|zstd|ruzstd|blake3|regex|parking_lot|tempfile|chrono) ')
+          cargo tree --locked -p maint-ops --edges normal | (! grep -E -q '(^| )(maint-cli|maint-dev|parking_lot|ruzstd|tempfile|chrono) ')
+          cargo tree --locked -p maint-cli --features mimalloc-alloc --edges normal | (! grep -E -q '(^| )(maint-dev|parking_lot|ruzstd|tempfile|chrono) ')
           dup_crates="$(cargo tree -d --locked --edges normal --depth 0 --prefix none --format '{p}' | awk '{print $1}' | sort -u | grep -Ev '^syn$' || true)"
           if [ -n "$dup_crates" ]; then
             echo "::error::Unexpected duplicate crate versions in Cargo.lock: $dup_crates"

@@ -6,7 +6,6 @@ mod tests;
 
 pub use git_ops::GitCommitSpec;
 
-use chrono::Utc;
 use fs_ops::{
     ensure_start_resident_daemons, execute_elevated_cache_cleanup, execute_scoped_removals,
     quarantine_orphaned_msi_files, sync_file_pair_with_purgatory, wait_stop_resident_daemons,
@@ -594,7 +593,7 @@ fn apply_manual_note_and_git(
             match fs::read(&man) {
                 Ok(raw) => match maint_core::validate_utf8_no_bom_nl(&raw) {
                     Ok((cur, _)) => {
-                        let stamp = Utc::now().format("%Y-%m-%d %H:%M").to_string();
+                        let stamp = maint_core::UtcTimestamp::now().to_space_hm();
                         let trimmed = note.trim();
                         let line = if trimmed.starts_with("[v") || trimmed.starts_with("[maint|") {
                             trimmed.to_owned()
@@ -667,7 +666,7 @@ fn record_uac_ledger_and_done(ctx: UacFinalizeCtx<'_>) -> Result<UacDoneReport> 
                 schema: 1,
                 event_id: format!("uac|{op_id}"),
                 ts: maint_core::now_iso_utc(),
-                day: Utc::now().format("%Y-%m-%d").to_string(),
+                day: maint_core::UtcTimestamp::now().to_ymd(),
                 source: "uac".to_owned(),
                 mode: "ELEVATED".to_owned(),
                 op_id: op_id.to_owned(),

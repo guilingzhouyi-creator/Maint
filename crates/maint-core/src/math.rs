@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use crate::utc_time::UtcTimestamp;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::VecDeque;
 
@@ -29,15 +29,15 @@ pub fn unix_secs_to_filetime_100ns(unix_secs: i64) -> u64 {
 /// Format a UTC timestamp as compact ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
 #[inline]
 #[must_use]
-pub fn format_utc_iso(dt: DateTime<Utc>) -> String {
-    dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+pub fn format_utc_iso(dt: UtcTimestamp) -> String {
+    dt.to_iso_z()
 }
 
 /// Return current UTC timestamp formatted as compact ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
 #[inline]
 #[must_use]
 pub fn now_iso_utc() -> String {
-    format_utc_iso(Utc::now())
+    UtcTimestamp::now().to_iso_z()
 }
 
 /// Zero-allocation ASCII `8-4-4-4-12` UUID/GUID validator shared across cleaners and session scanners.

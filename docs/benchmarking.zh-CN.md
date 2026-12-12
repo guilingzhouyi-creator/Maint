@@ -2,7 +2,7 @@
 
 > [English](benchmarking.md) · [简体中文](benchmarking.zh-CN.md) · [文档中心](README.zh-CN.md) · [README](../README.zh-CN.md) · [遥测与 MCP 契约](agent-telemetry-contract.zh-CN.md)
 >
-> 最后验证：2026-12-12（`v2.5.0`）
+> 最后验证：2026-12-12（`v2.6.0`）
 >
 > **`Maint`**（仓库历史标识 `pc-maintenance-rs`）通过锚定于 [`benches/baseline.json`](../benches/baseline.json) 的 **74 项指标三层五级梯度基准体系**守护性能与体积不退化。全部基准校验由独立开发端 **`maint-dev.exe`**（`crates/maint-dev`）驱动，直接检验剥离态生产 `maint.exe`。
 
@@ -28,7 +28,7 @@
 
 ---
 
-## 2. 当前 `v2.5.0` 梯度基线总览（`benches/baseline.json`）
+## 2. 当前 `v2.6.0` 梯度基线总览（`benches/baseline.json`）
 
 记录于 `2026-12-12T04:55:00Z`（剥离态 PE32+、`LTO = fat`、`opt-level = "z"`，schema `2`）：
 

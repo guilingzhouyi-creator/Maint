@@ -12,9 +12,9 @@ use crate::core::{
     DISTILL_SCHEMA_VERSION,
 };
 use crate::usage_ledger::now_unix_secs;
-use chrono::{DateTime, Utc};
 use maint_core::math::round_n;
 use maint_core::net_url::sanitize_path_component;
+use maint_core::UtcTimestamp;
 use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
@@ -298,10 +298,9 @@ pub fn collect_workbuddy_or_dsh(
             spawn_step_index: 0,
         });
         let eff_ts = if sm_ts > 0.0 { sm_ts } else { mt };
-        let month_tag = DateTime::<Utc>::from_timestamp(eff_ts as i64, 0)
-            .unwrap_or_else(Utc::now)
-            .format("%Y-%m")
-            .to_string();
+        let month_tag = UtcTimestamp::from_timestamp(eff_ts as i64, 0)
+            .unwrap_or_else(UtcTimestamp::now)
+            .to_ym();
         let distill_gz = ctx
             .distilled_root
             .join(ctx.agent_name)

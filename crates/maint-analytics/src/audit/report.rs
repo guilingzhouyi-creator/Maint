@@ -3,7 +3,6 @@ use crate::audit_findings::FindingsSummary;
 use crate::gc::BuiltGcTrendReport;
 use crate::logs::LogAnalyticsReport;
 use crate::memcache::BuiltMemCacheReport;
-use chrono::{DateTime, Utc};
 use maint_core::config::Policy;
 use maint_core::error::Result;
 use maint_core::logging::{
@@ -11,6 +10,7 @@ use maint_core::logging::{
 };
 use maint_core::math::round_n;
 use maint_core::sync::write_atomic_utf8;
+use maint_core::UtcTimestamp;
 use maint_win32::filesystem_ntfs::VolumeSpaceInfo;
 use maint_win32::memory_pdh::{CpuHwInfo, MemCacheDelta, OsMemoryQuick};
 use maint_win32::nvml::NvidiaTelemetry;
@@ -210,7 +210,7 @@ pub(super) struct AuditReportInput<'a> {
     pub rep_dir: &'a Path,
     pub log_dir: &'a Path,
     pub hist_path: &'a Path,
-    pub now_utc: DateTime<Utc>,
+    pub now_utc: UtcTimestamp,
     pub now_iso: &'a str,
     pub sw: &'a Instant,
     pub op_id: &'a str,

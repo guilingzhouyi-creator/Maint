@@ -38,7 +38,6 @@ win32-firewall = [
 
 [dependencies]
 maint-core.workspace = true
-chrono.workspace = true
 crossbeam-deque.workspace = true
 libloading.workspace = true
 serde.workspace = true

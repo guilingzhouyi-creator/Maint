@@ -24,13 +24,11 @@ use maint_analytics::discovery::resolve_effective_adapters_for_home;
 use maint_analytics::discovery::{
     apply_discovered_extensions_to_local_overlay, discover_suggested_extensions, probe_capabilities,
 };
-use maint_analytics::gc::build_maint_gc_trend_report;
 use maint_analytics::governor::{run_runtime_governor, GovernorOpts};
 use maint_analytics::logs::{
     build_log_health_snapshot, format_logs_agent_summary_value, get_maint_log_analytics,
     LogFilterOpts,
 };
-use maint_analytics::memcache::build_maint_mem_cache_report;
 use maint_analytics::plan_engine::{
     apply_plan_file, build_plan_from_scan_opts, rollback_plan_file, run_session_lifecycle_op,
     PlanBuildOpts, PlanTarget, SessionLifecyclePlanOpts,
@@ -59,6 +57,7 @@ use maint_core::rules::{
 };
 use maint_core::sync::{read_json_no_bom, write_atomic_utf8};
 use maint_core::{
+    canonical_open_bus_resource_templates, canonical_open_bus_resources,
     dispatch_mcp_jsonrpc_with_ctx, project_mcp_tools, ExecutionContext, McpBackendEngine,
     McpToolCallErr, McpToolCallResult, McpToolProjection, SUPPORTED_MCP_LOG_LEVELS,
 };
@@ -326,43 +325,42 @@ pub fn tool_defs(ctx: &McpExposureContext) -> Value {
     })
 }
 
-const BASE_RESOURCES_JSON: &str = r#"[{"uri":"maint://protocol/catalog","name":"protocol_catalog","title":"MCP 6-Cluster Protocol & Tool Governance Matrix","mimeType":"application/json"},{"uri":"maint://config/capabilities","name":"capabilities","title":"Host Capabilities & Tool Cache Paths","mimeType":"application/json"},{"uri":"maint://config/domains","name":"config_domains","title":"8-Domain Configuration Plane & Generations","mimeType":"application/json"},{"uri":"maint://config/catalog","name":"config_catalog","title":"Consolidated 5-Target Configuration Inventory & Hashes","mimeType":"application/json"},{"uri":"maint://config/target/policy","name":"config_policy","title":"Config Target: policy.json (+ policy.local.json)","mimeType":"application/json"},{"uri":"maint://config/target/network","name":"config_network","title":"Config Target: network.json (+ network.local.json)","mimeType":"application/json"},{"uri":"maint://config/target/logging_policy","name":"config_logging_policy","title":"Config Target: logging-policy.json (+ logging-policy.local.json)","mimeType":"application/json"},{"uri":"maint://config/target/catalog_overrides","name":"config_catalog_overrides","title":"Config Target: Compiled SSOT + catalog-overrides.local.json","mimeType":"application/json"},{"uri":"maint://config/target/third_party_extensions","name":"config_third_party_extensions","title":"Config Target: third-party-extensions.json (Medium-IL User Scope)","mimeType":"application/json"},{"uri":"maint://config/zones","name":"recognition_zones","title":"Effective Recognition Zones Registry","mimeType":"application/json"},{"uri":"maint://config/rules","name":"cleanup_rules","title":"Effective Probe & Cleanup Rules Registry","mimeType":"application/json"},{"uri":"maint://config/extensions","name":"extensions_registry","title":"Agent Adapters, Optional Components & Custom Measures","mimeType":"application/json"},{"uri":"maint://extensions/topology","name":"extensions_topology","title":"Extension Dependency DAG & Live Lifecycle Topology","mimeType":"application/json"},{"uri":"maint://config/schema","name":"cli_mcp_schema","title":"CLI & MCP Schema Contract","mimeType":"application/json"},{"uri":"maint://runtime/daemons","name":"runtime_daemons","title":"Dual-IL Daemon Live Status & Queue","mimeType":"application/json"},{"uri":"maint://reports/audit-latest","name":"audit_latest","title":"Latest Host Audit Report","mimeType":"application/json"},{"uri":"maint://reports/audit-history","name":"audit_history","title":"Audit History Metrics Time-Series","mimeType":"application/json"},{"uri":"maint://logs/health","name":"logs_health","title":"Logging Storage Budget, Rotation & Self-Telemetry Health","mimeType":"application/json"},{"uri":"maint://reports/autogc-latest","name":"autogc_latest","title":"Latest Auto-GC Report","mimeType":"application/json"},{"uri":"maint://reports/memcache","name":"memcache_report","title":"Memory Cache & Runtime Trend Report","mimeType":"application/json"},{"uri":"maint://reports/gc-trend","name":"gc_trend_report","title":"Auto-GC & Disk Clean Reclaim Trend","mimeType":"application/json"},{"uri":"maint://analytics/sessions","name":"sessions_report","title":"AI Assistant Sessions & Token Analytics","mimeType":"text/markdown"},{"uri":"maint://analytics/session-lifecycle","name":"session_lifecycle","title":"AI Session Opt-In Lifecycle Policy & State","mimeType":"application/json"},{"uri":"maint://analytics/sessions-ir","name":"sessions_ir","title":"Normalized AI Session IR Stream (JSONL)","mimeType":"application/x-ndjson"},{"uri":"maint://config/gateway-interop","name":"gateway_interop","title":"Session Governance & Gateway Interop Profile","mimeType":"application/json"}]"#;
+const STDIO_EXTRA_RESOURCES_JSON: &str = r#"[{"uri":"maint://config/catalog","name":"config_catalog","title":"Consolidated 5-Target Configuration Inventory & Hashes","mimeType":"application/json"},{"uri":"maint://config/target/policy","name":"config_policy","title":"Config Target: policy.json (+ policy.local.json)","mimeType":"application/json"},{"uri":"maint://config/target/network","name":"config_network","title":"Config Target: network.json (+ network.local.json)","mimeType":"application/json"},{"uri":"maint://config/target/logging_policy","name":"config_logging_policy","title":"Config Target: logging-policy.json (+ logging-policy.local.json)","mimeType":"application/json"},{"uri":"maint://config/target/catalog_overrides","name":"config_catalog_overrides","title":"Config Target: Compiled SSOT + catalog-overrides.local.json","mimeType":"application/json"},{"uri":"maint://config/target/third_party_extensions","name":"config_third_party_extensions","title":"Config Target: third-party-extensions.json (Medium-IL User Scope)","mimeType":"application/json"},{"uri":"maint://config/zones","name":"recognition_zones","title":"Effective Recognition Zones Registry","mimeType":"application/json"},{"uri":"maint://config/rules","name":"cleanup_rules","title":"Effective Probe & Cleanup Rules Registry","mimeType":"application/json"},{"uri":"maint://config/extensions","name":"extensions_registry","title":"Agent Adapters, Optional Components & Custom Measures","mimeType":"application/json"},{"uri":"maint://extensions/topology","name":"extensions_topology","title":"Extension Dependency DAG & Live Lifecycle Topology","mimeType":"application/json"},{"uri":"maint://config/schema","name":"cli_mcp_schema","title":"CLI & MCP Schema Contract","mimeType":"application/json"},{"uri":"maint://reports/audit-history","name":"audit_history","title":"Audit History Metrics Time-Series","mimeType":"application/json"},{"uri":"maint://reports/autogc-latest","name":"autogc_latest","title":"Latest Auto-GC Report","mimeType":"application/json"},{"uri":"maint://reports/memcache","name":"memcache_report","title":"Memory Cache & Runtime Trend Report","mimeType":"application/json"},{"uri":"maint://reports/gc-trend","name":"gc_trend_report","title":"Auto-GC & Disk Clean Reclaim Trend","mimeType":"application/json"},{"uri":"maint://analytics/sessions","name":"sessions_report","title":"AI Assistant Sessions & Token Analytics","mimeType":"text/markdown"},{"uri":"maint://analytics/session-lifecycle","name":"session_lifecycle","title":"AI Session Opt-In Lifecycle Policy & State","mimeType":"application/json"},{"uri":"maint://analytics/sessions-ir","name":"sessions_ir","title":"Normalized AI Session IR Stream (JSONL)","mimeType":"application/x-ndjson"},{"uri":"maint://config/gateway-interop","name":"gateway_interop","title":"Session Governance & Gateway Interop Profile","mimeType":"application/json"}]"#;
 
 #[cfg(feature = "telemetry-digest")]
-const TELEMETRY_RESOURCES_JSON: &str = r#"[{"uri":"maint://telemetry/snapshot","name":"telemetry_snapshot","title":"Headless Telemetry Snapshot V1 (JSON)","mimeType":"application/json"},{"uri":"maint://telemetry/series","name":"telemetry_series","title":"Normalized Quantitative Series V1 (JSON)","mimeType":"application/json"},{"uri":"maint://telemetry/openmetrics","name":"telemetry_openmetrics","title":"CNCF OpenMetrics 1.0 Exposition Text","mimeType":"application/openmetrics-text; version=1.0.0; charset=utf-8"},{"uri":"maint://telemetry/otlp-metrics","name":"telemetry_otlp","title":"OpenTelemetry OTLP/HTTP JSON Metrics V1","mimeType":"application/json"},{"uri":"maint://telemetry/endpoints","name":"telemetry_endpoints","title":"Open Bus HTTP/SSE & Named Pipe Endpoints","mimeType":"application/json"},{"uri":"maint://telemetry/push-stream","name":"telemetry_push_stream","title":"CNCF CloudEvents v1.0 Push Stream (NDJSON)","mimeType":"application/x-ndjson"}]"#;
-
-#[cfg(feature = "telemetry-digest")]
-const TELEMETRY_DISCOVERY_RESOURCES_JSON: &str = r#"[{"uri":"maint://telemetry/schema","name":"telemetry_schema","title":"Telemetry JSON Schema Draft 2020-12 Contract","mimeType":"application/schema+json"},{"uri":"maint://telemetry/asyncapi","name":"telemetry_asyncapi","title":"Maint Open Telemetry Bus AsyncAPI 3.0 Spec","mimeType":"application/yaml"}]"#;
+const STDIO_TELEMETRY_EXTRA_JSON: &str = r#"{"uri":"maint://telemetry/push-stream","name":"telemetry_push_stream","title":"CNCF CloudEvents v1.0 Push Stream (NDJSON)","mimeType":"application/x-ndjson"}"#;
 
 pub(crate) fn resource_defs(ctx: &McpExposureContext) -> Value {
     use std::sync::OnceLock;
-    static BASE_RES: OnceLock<Vec<Value>> = OnceLock::new();
+    static EXTRA_RES: OnceLock<Vec<Value>> = OnceLock::new();
     #[cfg(feature = "telemetry-digest")]
-    static TEL_RES: OnceLock<Vec<Value>> = OnceLock::new();
-    #[cfg(feature = "telemetry-digest")]
-    static TEL_DISC_RES: OnceLock<Vec<Value>> = OnceLock::new();
+    static TEL_EXTRA_RES: OnceLock<Value> = OnceLock::new();
     static DEPLOY_RES: OnceLock<Value> = OnceLock::new();
     static MANUAL_RES: OnceLock<Value> = OnceLock::new();
 
-    let mut res = BASE_RES
-        .get_or_init(|| parse_array(BASE_RESOURCES_JSON))
-        .clone();
+    #[cfg(feature = "telemetry-digest")]
+    let tel_on = ctx.telemetry_enabled;
+    #[cfg(not(feature = "telemetry-digest"))]
+    let tel_on = false;
+
+    let mut res = match canonical_open_bus_resources(tel_on, tel_on && ctx.schema_discovery_enabled)
+    {
+        Value::Array(items) => items,
+        _ => Vec::new(),
+    };
+    res.extend(
+        EXTRA_RES
+            .get_or_init(|| parse_array(STDIO_EXTRA_RESOURCES_JSON))
+            .iter()
+            .cloned(),
+    );
     #[cfg(feature = "telemetry-digest")]
     if ctx.telemetry_enabled {
-        res.extend(
-            TEL_RES
-                .get_or_init(|| parse_array(TELEMETRY_RESOURCES_JSON))
-                .iter()
-                .cloned(),
+        res.push(
+            TEL_EXTRA_RES
+                .get_or_init(|| parse_val(STDIO_TELEMETRY_EXTRA_JSON))
+                .clone(),
         );
-        if ctx.schema_discovery_enabled {
-            res.extend(
-                TEL_DISC_RES
-                    .get_or_init(|| parse_array(TELEMETRY_DISCOVERY_RESOURCES_JSON))
-                    .iter()
-                    .cloned(),
-            );
-        }
     }
     if ctx.prod_initialized {
         res.push(
@@ -389,39 +387,27 @@ pub(crate) fn resource_defs(ctx: &McpExposureContext) -> Value {
     Value::Array(res)
 }
 
-const BASE_TEMPLATES_JSON: &str = r#"[{"uriTemplate":"maint://config/target/{target}","name":"config_target","title":"Inspect Maint Config Target","description":"Read effective JSON for one of the 5 consolidated Maint configuration targets (policy, network, logging_policy, catalog_overrides, third_party_extensions).","mimeType":"application/json"},{"uriTemplate":"maint://reports/logs{?hours,domain,level,opId,traceId}","name":"filtered_logs_report","title":"Filtered Maint Log Analytics","description":"Query compact Maint log triage analytics filtered by time window, domain, level, opId, or causal traceId.","mimeType":"application/json"},{"uriTemplate":"maint://reports/memcache{?hours}","name":"windowed_memcache_report","title":"Windowed Memory Cache Trend Report","description":"Query headless Maint memory cache hit-rate and runtime trend analytics for the requested trailing hours.","mimeType":"application/json"}]"#;
-
-#[cfg(feature = "telemetry-digest")]
-const TELEMETRY_TEMPLATES_JSON: &str = r#"[{"uriTemplate":"maint://telemetry/snapshot{?window,bucket}","name":"windowed_telemetry_snapshot","title":"Windowed Telemetry Snapshot","description":"Query headless Maint telemetry snapshot over a preset or custom window and bucket granularity.","mimeType":"application/json"},{"uriTemplate":"maint://telemetry/series{?window,bucket,domain}","name":"filtered_telemetry_series","title":"Domain-Filtered Telemetry Quantitative Series","description":"Query normalized quantitative KPI curves optionally filtered by window, bucket granularity, and domain.","mimeType":"application/json"}]"#;
+const STDIO_EXTRA_TEMPLATES_JSON: &str = r#"[{"uriTemplate":"maint://config/target/{target}","name":"config_target","title":"Inspect Maint Config Target","description":"Read effective JSON for one of the 5 consolidated Maint configuration targets (policy, network, logging_policy, catalog_overrides, third_party_extensions).","mimeType":"application/json"},{"uriTemplate":"maint://reports/memcache{?hours}","name":"windowed_memcache_report","title":"Windowed Memory Cache Trend Report","description":"Query headless Maint memory cache hit-rate and runtime trend analytics for the requested trailing hours.","mimeType":"application/json"}]"#;
 
 pub(crate) fn resource_template_defs(ctx: &McpExposureContext) -> Value {
     use std::sync::OnceLock;
-    static BASE_TMPLS: OnceLock<Vec<Value>> = OnceLock::new();
-    #[cfg(feature = "telemetry-digest")]
-    static TEL_TMPLS: OnceLock<Vec<Value>> = OnceLock::new();
+    static EXTRA_TMPLS: OnceLock<Vec<Value>> = OnceLock::new();
 
     #[cfg(feature = "telemetry-digest")]
-    let templates = {
-        let mut t = BASE_TMPLS
-            .get_or_init(|| parse_array(BASE_TEMPLATES_JSON))
-            .clone();
-        if ctx.telemetry_enabled {
-            t.extend(
-                TEL_TMPLS
-                    .get_or_init(|| parse_array(TELEMETRY_TEMPLATES_JSON))
-                    .iter()
-                    .cloned(),
-            );
-        }
-        t
-    };
+    let tel_on = ctx.telemetry_enabled;
     #[cfg(not(feature = "telemetry-digest"))]
-    let templates = {
-        let _ = ctx;
-        BASE_TMPLS
-            .get_or_init(|| parse_array(BASE_TEMPLATES_JSON))
-            .clone()
+    let tel_on = false;
+
+    let mut templates = match canonical_open_bus_resource_templates(tel_on) {
+        Value::Array(items) => items,
+        _ => Vec::new(),
     };
+    templates.extend(
+        EXTRA_TMPLS
+            .get_or_init(|| parse_array(STDIO_EXTRA_TEMPLATES_JSON))
+            .iter()
+            .cloned(),
+    );
     Value::Array(templates)
 }
 
@@ -738,32 +724,6 @@ pub fn handle_jsonrpc_value_with_ctx(
     dispatch_mcp_jsonrpc_with_ctx(req, &mut backend, exec_ctx, &maint_core::now_iso_utc())
 }
 
-/// Handle a single decoded JSON-RPC 2.0 request/notification value. Returns `None` for notifications.
-pub fn handle_jsonrpc_value_with_profile(
-    req: &Value,
-    main_dir: &Path,
-    out_dir: &Path,
-    profile_override: Option<McpExposureProfile>,
-) -> Option<Value> {
-    let mut exec_ctx = ExecutionContext::batch_readonly(
-        req.pointer("/params/_meta/traceId").and_then(Value::as_str),
-        None,
-    );
-    handle_jsonrpc_value_with_ctx(
-        req,
-        main_dir,
-        out_dir,
-        profile_override,
-        None,
-        &mut exec_ctx,
-    )
-}
-
-#[must_use]
-pub fn handle_jsonrpc_value(req: &Value, main_dir: &Path, out_dir: &Path) -> Option<Value> {
-    handle_jsonrpc_value_with_profile(req, main_dir, out_dir, None)
-}
-
 #[must_use]
 pub fn collect_updated_resource_notifications(
     req: &Value,
@@ -1026,27 +986,4 @@ pub fn process_mcp_request_with_subscriptions_and_ctx(
         sess.last_push_seq,
     );
     (resp, notifs)
-}
-
-pub fn process_mcp_request_with_subscriptions(
-    req: &Value,
-    main_dir: &Path,
-    out_dir: &Path,
-    profile_override: Option<McpExposureProfile>,
-    subscribed_uris: &mut BTreeSet<String>,
-    last_push_seq: &mut u64,
-) -> (Option<Value>, Vec<Value>) {
-    let mut exec_ctx = ExecutionContext::batch_readonly(
-        req.pointer("/params/_meta/traceId").and_then(Value::as_str),
-        None,
-    );
-    let mut sess = McpRequestSession {
-        main_dir,
-        out_dir,
-        profile_override,
-        cli_schema_fn: None,
-        subscribed_uris,
-        last_push_seq,
-    };
-    process_mcp_request_with_subscriptions_and_ctx(req, &mut sess, &mut exec_ctx)
 }

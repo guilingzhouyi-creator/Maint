@@ -106,7 +106,7 @@ pub fn sync_wsl_timezone(
         maint_core::config::catalog::EXE_WSL,
         &["-l", "--running", "--quiet"],
         None,
-        std::time::Duration::from_secs(5),
+        std::time::Duration::from_secs(maint_core::config::catalog::DEFAULT_WSL_TZ_TIMEOUT_SEC),
     );
     let Some((ok_list, stdout)) = out else {
         return;
@@ -127,7 +127,9 @@ pub fn sync_wsl_timezone(
                     "-d", distro, "-u", "root", "-e", "bash", "-c", cmd_str, "_", iana,
                 ],
                 None,
-                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(
+                    maint_core::config::catalog::DEFAULT_WSL_TZ_TIMEOUT_SEC,
+                ),
             )
             .is_some_and(|(s, _)| s);
             if ok {
@@ -227,7 +229,10 @@ pub fn apply_user_proxy_state_with_opts(
     let wsl_proxy_script = ctx.wsl_proxy_script;
     let log_path = ctx.log_path;
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let proxy_url = format!("http://127.0.0.1:{upstream_port}");
+    let proxy_url = format!(
+        "http://{}:{upstream_port}",
+        maint_core::config::catalog::LOOPBACK_IPV4
+    );
     let mut env_changed = false;
     let mut inet_changed = false;
     let mut curlrc_changed = false;

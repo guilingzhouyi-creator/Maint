@@ -1,11 +1,11 @@
 use super::types::{McThresholds, TrendPt, TrendSaveResult};
 use crate::shared::{val_bool, val_f64, val_str, val_str_arr};
-use chrono::{DateTime, Duration, NaiveDate, Utc};
 use maint_core::error::Result;
 use maint_core::logging::parse_utc_datetime as parse_utc_flex;
 use maint_core::math::round_n;
 use maint_core::store::RollingStore;
 use maint_core::sync::path_mutex_name;
+use maint_core::{CivilDate, TimeDelta, UtcTimestamp};
 use maint_win32::sync::with_named_mutex;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
@@ -129,7 +129,7 @@ fn parse_4d(b: &[u8]) -> Option<i32> {
 }
 
 #[inline]
-fn parse_iso_utc_z_fast(raw: &str) -> Option<(DateTime<Utc>, bool)> {
+fn parse_iso_utc_z_fast(raw: &str) -> Option<(UtcTimestamp, bool)> {
     let b = raw.as_bytes();
     if b.len() == 20
         && b[4] == b'-'
@@ -145,8 +145,8 @@ fn parse_iso_utc_z_fast(raw: &str) -> Option<(DateTime<Utc>, bool)> {
         let hr = parse_2d(&b[11..13])?;
         let mn = parse_2d(&b[14..16])?;
         let sc = parse_2d(&b[17..19])?;
-        let nd = NaiveDate::from_ymd_opt(yr, mo, dy)?.and_hms_opt(hr, mn, sc)?;
-        return Some((DateTime::<Utc>::from_naive_utc_and_offset(nd, Utc), true));
+        let ts = CivilDate::from_ymd_opt(yr, mo, dy)?.and_hms_utc(hr, mn, sc, 0)?;
+        return Some((ts, true));
     }
     parse_utc_flex(raw).map(|dt| (dt, false))
 }
@@ -168,7 +168,7 @@ fn extract_inline_iso_ts(raw: &[u8]) -> Option<&str> {
 pub(crate) fn read_trend_pts_windowed(
     path: &Path,
     cfg: &McThresholds,
-    cutoff_utc: Option<DateTime<Utc>>,
+    cutoff_utc: Option<UtcTimestamp>,
 ) -> Vec<TrendPt> {
     let Ok(f) = File::open(path) else {
         return Vec::new();
@@ -348,7 +348,7 @@ fn build_trend_pt_from_raw(raw: RawTrendLine<'_>, cfg: &McThresholds) -> Option<
     let ts = if exact_iso_z {
         ts_raw.into_owned()
     } else {
-        dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+        dt.to_iso_z()
     };
 
     Some(TrendPt {
@@ -435,7 +435,7 @@ pub(super) fn resolve_boot_segment(sorted: &[TrendPt], lookback_hours: i64) -> &
     let Some(last) = sorted.last() else {
         return &[];
     };
-    let cutoff = last.dt - Duration::hours(lookback_hours);
+    let cutoff = last.dt - TimeDelta::hours(lookback_hours);
     let mut start_idx = sorted.len() - 1;
     let mut i = sorted.len().saturating_sub(1);
     while i > 0 {
@@ -531,7 +531,7 @@ pub(super) fn parse_trend_row(tr: &Value, cfg: &McThresholds) -> Option<TrendPt>
     );
 
     Some(TrendPt {
-        ts: dt.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        ts: dt.to_iso_z(),
         dt,
         used_gb: row_used,
         commit_pct: row_commit,

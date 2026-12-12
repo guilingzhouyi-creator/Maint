@@ -1,6 +1,5 @@
 use crate::error::Result;
-use chrono::{DateTime, Utc};
-use std::collections::BTreeMap;
+use crate::utc_time::UtcTimestamp;
 use std::path::Path;
 
 /// Named synchronization lock abstraction decoupling core logic from OS mutex primitives.
@@ -13,47 +12,9 @@ pub trait LockPort: Send + Sync {
     ) -> Result<()>;
 }
 
-/// Token / privilege inspection port.
-pub trait PrivilegePort: Send + Sync {
-    fn is_elevated(&self) -> bool;
-}
-
 /// Monotonic/wall-clock UTC source enabling deterministic replay in tests.
 pub trait ClockPort: Send + Sync {
-    fn now_utc(&self) -> DateTime<Utc>;
-}
-
-/// Command execution output captured via OS or test doubles.
-#[derive(Debug, Clone, Default)]
-pub struct CommandOutput {
-    pub status_code: i32,
-    pub success: bool,
-    pub stdout: String,
-    pub stderr: String,
-}
-
-/// Process runner abstraction decoupling analytics/probes from direct `std::process::Command`.
-pub trait ProcessPort: Send + Sync {
-    fn run_capture(&self, program: &str, args: &[&str]) -> Result<CommandOutput>;
-}
-
-/// Lightweight HTTP response for capability probes and health checks.
-#[derive(Debug, Clone, Default)]
-pub struct PalHttpResponse {
-    pub status: u16,
-    pub body: Vec<u8>,
-}
-
-/// Outbound HTTP client abstraction for DoH / inference health endpoints.
-pub trait HttpPort: Send + Sync {
-    fn request(
-        &self,
-        method: &str,
-        url: &str,
-        headers: Option<&BTreeMap<String, String>>,
-        body: Option<&[u8]>,
-        timeout_ms: u32,
-    ) -> Result<PalHttpResponse>;
+    fn now_utc(&self) -> UtcTimestamp;
 }
 
 /// Directory entry metadata exposed through [`FileSystemPort`] without leaking OS specifics.
@@ -62,7 +23,7 @@ pub struct DirEntryMeta {
     pub name: String,
     pub is_dir: bool,
     pub size_bytes: u64,
-    pub modified_utc: DateTime<Utc>,
+    pub modified_utc: UtcTimestamp,
     /// Optional physical on-disk footprint when available from kernel enumeration.
     pub physical_bytes: Option<u64>,
     /// Raw OS file attributes bitmask (`0` when synthesized in tests/POSIX).
@@ -73,12 +34,7 @@ pub struct DirEntryMeta {
 
 impl DirEntryMeta {
     #[must_use]
-    pub fn simple(
-        name: String,
-        is_dir: bool,
-        size_bytes: u64,
-        modified_utc: DateTime<Utc>,
-    ) -> Self {
+    pub fn simple(name: String, is_dir: bool, size_bytes: u64, modified_utc: UtcTimestamp) -> Self {
         Self {
             name,
             is_dir,
@@ -157,8 +113,8 @@ impl FileSystemPort for StdFileSystemPort {
             let modified_utc = meta
                 .modified()
                 .ok()
-                .map(DateTime::<Utc>::from)
-                .unwrap_or_else(Utc::now);
+                .map(UtcTimestamp::from)
+                .unwrap_or_else(UtcTimestamp::now);
             out.push(DirEntryMeta {
                 name: ent.file_name().to_string_lossy().into_owned(),
                 is_dir: meta.is_dir(),
@@ -188,23 +144,13 @@ impl LockPort for NoopLockPort {
     }
 }
 
-/// Default unprivileged token adapter for non-elevated/offline execution contexts.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct UnprivilegedPort;
-
-impl PrivilegePort for UnprivilegedPort {
-    fn is_elevated(&self) -> bool {
-        false
-    }
-}
-
-/// Default wall-clock adapter backed by `chrono::Utc::now()`.
+/// Default wall-clock adapter backed by `UtcTimestamp::now()`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClockPort;
 
 impl ClockPort for SystemClockPort {
-    fn now_utc(&self) -> DateTime<Utc> {
-        Utc::now()
+    fn now_utc(&self) -> UtcTimestamp {
+        UtcTimestamp::now()
     }
 }
 
@@ -217,7 +163,7 @@ pub struct KernelEntryInfo<'a> {
     pub is_compressed: bool,
     pub size_bytes: u64,
     pub physical_bytes: u64,
-    pub modified_utc: Option<DateTime<Utc>>,
+    pub modified_utc: Option<UtcTimestamp>,
 }
 
 /// Directory footprint summary returned by [`KernelPathProbePort::get_dir_stats`].
@@ -244,7 +190,7 @@ pub trait KernelPathProbePort: Send + Sync {
     fn sqlite_has_active_sidecar(&self, db_path: &Path) -> bool;
     fn stat_file_physical(&self, path: &Path) -> KernelFileStat;
     fn get_dir_stats(&self, root: &Path, compute_physical: bool) -> KernelDirStats;
-    fn filetime_to_utc(&self, filetime: u64) -> Option<DateTime<Utc>>;
+    fn filetime_to_utc(&self, filetime: u64) -> Option<UtcTimestamp>;
     fn decode_cli_bytes(&self, bytes: &[u8]) -> String;
     fn run_command_capture_bounded(
         &self,
@@ -337,7 +283,7 @@ impl KernelPathProbePort for StdKernelPathProbePort {
         out
     }
 
-    fn filetime_to_utc(&self, filetime: u64) -> Option<DateTime<Utc>> {
+    fn filetime_to_utc(&self, filetime: u64) -> Option<UtcTimestamp> {
         const TICKS_PER_SEC: i64 = 10_000_000;
         const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
         if filetime == 0 {
@@ -346,7 +292,7 @@ impl KernelPathProbePort for StdKernelPathProbePort {
         let ticks = i64::try_from(filetime).ok()?;
         let secs = ticks / TICKS_PER_SEC - EPOCH_DIFF_SECS;
         let nanos = u32::try_from((ticks % TICKS_PER_SEC) * 100).unwrap_or(0);
-        DateTime::<Utc>::from_timestamp(secs, nanos)
+        UtcTimestamp::from_timestamp(secs, nanos)
     }
 
     fn decode_cli_bytes(&self, bytes: &[u8]) -> String {
@@ -388,7 +334,7 @@ impl KernelPathProbePort for StdKernelPathProbePort {
                 }
                 let name = ent.file_name().to_string_lossy().into_owned();
                 let is_dir = meta.is_dir();
-                let mtime = meta.modified().ok().map(DateTime::<Utc>::from);
+                let mtime = meta.modified().ok().map(UtcTimestamp::from);
                 if is_dir {
                     visitor(&KernelEntryInfo {
                         path: &p,
@@ -438,23 +384,27 @@ pub fn kernel_probe_port() -> &'static dyn KernelPathProbePort {
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
     use super::*;
-    use parking_lot::Mutex;
     use std::collections::HashMap;
+    use std::sync::{Mutex, MutexGuard};
+
+    fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 
     #[derive(Debug, Clone)]
     pub struct FixedClockPort {
-        now: DateTime<Utc>,
+        now: UtcTimestamp,
     }
 
     impl FixedClockPort {
         #[must_use]
-        pub fn new(now: DateTime<Utc>) -> Self {
+        pub fn new(now: UtcTimestamp) -> Self {
             Self { now }
         }
     }
 
     impl ClockPort for FixedClockPort {
-        fn now_utc(&self) -> DateTime<Utc> {
+        fn now_utc(&self) -> UtcTimestamp {
             self.now
         }
     }
@@ -477,7 +427,7 @@ pub mod testing {
                 .to_string_lossy()
                 .replace('/', "\\")
                 .to_ascii_lowercase();
-            self.files.lock().insert(key, content.into());
+            lock_unpoisoned(&self.files).insert(key, content.into());
         }
 
         pub fn insert_dir_entry(
@@ -486,7 +436,7 @@ pub mod testing {
             name: &str,
             is_dir: bool,
             size_bytes: u64,
-            modified_utc: DateTime<Utc>,
+            modified_utc: UtcTimestamp,
         ) {
             let key = parent
                 .as_ref()
@@ -494,8 +444,7 @@ pub mod testing {
                 .replace('/', "\\")
                 .trim_end_matches('\\')
                 .to_ascii_lowercase();
-            self.dirs
-                .lock()
+            lock_unpoisoned(&self.dirs)
                 .entry(key)
                 .or_default()
                 .push(DirEntryMeta::simple(
@@ -518,11 +467,13 @@ pub mod testing {
                 .replace('/', "\\")
                 .trim_end_matches('\\')
                 .to_ascii_lowercase();
-            if self.dirs.lock().contains_key(&trimmed) {
+            if lock_unpoisoned(&self.dirs).contains_key(&trimmed) {
                 return true;
             }
             let key = format!("{trimmed}\\");
-            self.files.lock().keys().any(|k| k.starts_with(&key))
+            lock_unpoisoned(&self.files)
+                .keys()
+                .any(|k| k.starts_with(&key))
         }
 
         fn is_file(&self, path: &Path) -> bool {
@@ -530,7 +481,7 @@ pub mod testing {
                 .to_string_lossy()
                 .replace('/', "\\")
                 .to_ascii_lowercase();
-            self.files.lock().contains_key(&key)
+            lock_unpoisoned(&self.files).contains_key(&key)
         }
 
         fn read_to_string(&self, path: &Path) -> Result<String> {
@@ -538,8 +489,7 @@ pub mod testing {
                 .to_string_lossy()
                 .replace('/', "\\")
                 .to_ascii_lowercase();
-            self.files
-                .lock()
+            lock_unpoisoned(&self.files)
                 .get(&key)
                 .cloned()
                 .ok_or_else(|| crate::error::MaintError::IoPath {
@@ -554,103 +504,10 @@ pub mod testing {
                 .replace('/', "\\")
                 .trim_end_matches('\\')
                 .to_ascii_lowercase();
-            Ok(self.dirs.lock().get(&key).cloned().unwrap_or_default())
-        }
-    }
-
-    #[derive(Debug, Default)]
-    pub struct FakePrivilegePort {
-        elevated: bool,
-    }
-
-    impl FakePrivilegePort {
-        #[must_use]
-        pub fn new(elevated: bool) -> Self {
-            Self { elevated }
-        }
-    }
-
-    impl PrivilegePort for FakePrivilegePort {
-        fn is_elevated(&self) -> bool {
-            self.elevated
-        }
-    }
-
-    #[derive(Debug, Default)]
-    pub struct FakeProcessPort {
-        responses: Mutex<HashMap<String, std::collections::VecDeque<CommandOutput>>>,
-        invocations: Mutex<Vec<Vec<String>>>,
-    }
-
-    impl FakeProcessPort {
-        #[must_use]
-        pub fn new() -> Self {
-            Self::default()
-        }
-
-        pub fn push_response(&self, program: &str, out: CommandOutput) {
-            self.responses
-                .lock()
-                .entry(program.to_ascii_lowercase())
-                .or_default()
-                .push_back(out);
-        }
-
-        #[must_use]
-        pub fn recorded_invocations(&self) -> Vec<Vec<String>> {
-            self.invocations.lock().clone()
-        }
-    }
-
-    impl ProcessPort for FakeProcessPort {
-        fn run_capture(&self, program: &str, args: &[&str]) -> Result<CommandOutput> {
-            let mut row = Vec::with_capacity(args.len() + 1);
-            row.push(program.to_owned());
-            row.extend(args.iter().map(|s| (*s).to_owned()));
-            self.invocations.lock().push(row);
-            Ok(self
-                .responses
-                .lock()
-                .get_mut(&program.to_ascii_lowercase())
-                .and_then(std::collections::VecDeque::pop_front)
-                .unwrap_or_default())
-        }
-    }
-
-    #[derive(Debug, Default)]
-    pub struct FakeHttpPort {
-        routes: Mutex<HashMap<(String, String), PalHttpResponse>>,
-    }
-
-    impl FakeHttpPort {
-        #[must_use]
-        pub fn new() -> Self {
-            Self::default()
-        }
-
-        pub fn insert_response(&self, method: &str, url: &str, resp: PalHttpResponse) {
-            self.routes
-                .lock()
-                .insert((method.to_ascii_uppercase(), url.to_owned()), resp);
-        }
-    }
-
-    impl HttpPort for FakeHttpPort {
-        fn request(
-            &self,
-            method: &str,
-            url: &str,
-            _headers: Option<&BTreeMap<String, String>>,
-            _body: Option<&[u8]>,
-            _timeout_ms: u32,
-        ) -> Result<PalHttpResponse> {
-            self.routes
-                .lock()
-                .get(&(method.to_ascii_uppercase(), url.to_owned()))
+            Ok(lock_unpoisoned(&self.dirs)
+                .get(&key)
                 .cloned()
-                .ok_or_else(|| {
-                    crate::error::MaintError::InvalidConfig(format!("unmocked HTTP {method} {url}"))
-                })
+                .unwrap_or_default())
         }
     }
 
@@ -673,21 +530,21 @@ pub mod testing {
         }
 
         pub fn set_str(&self, key: &str, name: &str, val: &str) {
-            self.values.lock().insert(
+            lock_unpoisoned(&self.values).insert(
                 (key.to_ascii_lowercase(), name.to_owned()),
                 FakeRegVal::Str(val.to_owned()),
             );
         }
 
         pub fn set_u32(&self, key: &str, name: &str, val: u32) {
-            self.values.lock().insert(
+            lock_unpoisoned(&self.values).insert(
                 (key.to_ascii_lowercase(), name.to_owned()),
                 FakeRegVal::U32(val),
             );
         }
 
         pub fn set_u64(&self, key: &str, name: &str, val: u64) {
-            self.values.lock().insert(
+            lock_unpoisoned(&self.values).insert(
                 (key.to_ascii_lowercase(), name.to_owned()),
                 FakeRegVal::U64(val),
             );
@@ -695,11 +552,7 @@ pub mod testing {
 
         #[must_use]
         pub fn get_str(&self, key: &str, name: &str) -> Option<String> {
-            match self
-                .values
-                .lock()
-                .get(&(key.to_ascii_lowercase(), name.to_owned()))
-            {
+            match lock_unpoisoned(&self.values).get(&(key.to_ascii_lowercase(), name.to_owned())) {
                 Some(FakeRegVal::Str(s)) => Some(s.clone()),
                 _ => None,
             }
@@ -707,11 +560,7 @@ pub mod testing {
 
         #[must_use]
         pub fn get_u32(&self, key: &str, name: &str) -> Option<u32> {
-            match self
-                .values
-                .lock()
-                .get(&(key.to_ascii_lowercase(), name.to_owned()))
-            {
+            match lock_unpoisoned(&self.values).get(&(key.to_ascii_lowercase(), name.to_owned())) {
                 Some(FakeRegVal::U32(n)) => Some(*n),
                 _ => None,
             }
@@ -719,11 +568,7 @@ pub mod testing {
 
         #[must_use]
         pub fn get_u64(&self, key: &str, name: &str) -> Option<u64> {
-            match self
-                .values
-                .lock()
-                .get(&(key.to_ascii_lowercase(), name.to_owned()))
-            {
+            match lock_unpoisoned(&self.values).get(&(key.to_ascii_lowercase(), name.to_owned())) {
                 Some(FakeRegVal::U64(n)) => Some(*n),
                 _ => None,
             }

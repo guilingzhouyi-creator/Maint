@@ -6,7 +6,6 @@ use super::types::{
     DayOriginGroup, DistillFileCursor, DistillIndex, DistillStatsEntry, DistillSummary,
     IncidentMeta, IncidentsIndex, SigAgg, SpikeRow,
 };
-use chrono::{DateTime, Duration, TimeZone, Utc};
 use maint_core::config::expand_env_vars;
 use maint_core::error::Result;
 use maint_core::logging::get_line_utc;
@@ -14,6 +13,7 @@ use maint_core::net_url::sanitize_path_component;
 use maint_core::redaction::{anomaly_domain, anomaly_signature, redact_text};
 use maint_core::sync::{named_mutex_key, write_atomic_utf8};
 use maint_core::truncate_chars_ellipsis;
+use maint_core::{TimeDelta, UtcTimestamp};
 use maint_win32::sync::with_named_mutex;
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -95,7 +95,7 @@ pub fn invoke_maint_log_distill(
         }
 
         let mut scan_files: Vec<(PathBuf, String)> = Vec::new();
-        let mut root_log_entries: Vec<(DateTime<Utc>, PathBuf, String)> = Vec::new();
+        let mut root_log_entries: Vec<(UtcTimestamp, PathBuf, String)> = Vec::new();
         let has_central_jsonl = log_dir.join(&cfg.central_jsonl).is_file();
         if let Ok(rd) = std::fs::read_dir(&log_dir) {
             for ent in rd.flatten() {
@@ -116,11 +116,7 @@ pub fn invoke_maint_log_distill(
                     )
                 {
                     if let Ok(mt) = ent.metadata().and_then(|m| m.modified()) {
-                        root_log_entries.push((
-                            DateTime::<Utc>::from(mt),
-                            p.clone(),
-                            name.to_owned(),
-                        ));
+                        root_log_entries.push((UtcTimestamp::from(mt), p.clone(), name.to_owned()));
                     }
                 }
                 if !matches!(ext, "log" | "jsonl") {
@@ -181,10 +177,10 @@ pub fn invoke_maint_log_distill(
                     continue;
                 }
             }
-            let fallback_utc: DateTime<Utc> = meta
+            let fallback_utc: UtcTimestamp = meta
                 .modified()
-                .map(DateTime::<Utc>::from)
-                .unwrap_or_else(|_| Utc::now());
+                .map(UtcTimestamp::from)
+                .unwrap_or_else(|_| UtcTimestamp::now());
             let Ok(f) = File::open(fpath) else {
                 continue;
             };
@@ -205,11 +201,10 @@ pub fn invoke_maint_log_distill(
                 }
                 seen += 1;
                 let utc = get_line_utc(&ln, fallback_utc);
-                let day_str = utc.format("%Y-%m-%d").to_string();
+                let day_str = utc.to_ymd();
                 let day_key = format!("{day_str}|{origin}");
                 file_days_seen.insert(day_key.to_ascii_lowercase());
-                let day_utc = Utc
-                    .from_utc_datetime(&utc.date_naive().and_hms_opt(0, 0, 0).unwrap_or_default());
+                let day_utc = utc.date_utc().to_utc_midnight();
 
                 let grp = anoms_by_day
                     .entry(day_key)
@@ -288,7 +283,7 @@ pub fn invoke_maint_log_distill(
         let noise_rx = noise_context_rx();
 
         // Reuse already-scanned root `log_dir` entries plus `logs/archive`, reports, and external sources once.
-        let mut win_log_candidates: Vec<(DateTime<Utc>, PathBuf)> = root_log_entries
+        let mut win_log_candidates: Vec<(UtcTimestamp, PathBuf)> = root_log_entries
             .into_iter()
             .map(|(mt, p, _)| (mt, p))
             .collect();
@@ -314,23 +309,23 @@ pub fn invoke_maint_log_distill(
                     continue;
                 }
                 if let Ok(mt) = ent.metadata().and_then(|m| m.modified()) {
-                    win_log_candidates.push((DateTime::<Utc>::from(mt), p));
+                    win_log_candidates.push((UtcTimestamp::from(mt), p));
                 }
             }
         }
         win_log_candidates.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-        let mut win_extra_candidates: Vec<(DateTime<Utc>, PathBuf)> = Vec::new();
+        let mut win_extra_candidates: Vec<(UtcTimestamp, PathBuf)> = Vec::new();
         for rep_name in ["audit-latest.md", "autogc-latest.md"] {
             let rp = rep_dir.join(rep_name);
             if let Ok(mt) = std::fs::metadata(&rp).and_then(|m| m.modified()) {
-                win_extra_candidates.push((DateTime::<Utc>::from(mt), rp));
+                win_extra_candidates.push((UtcTimestamp::from(mt), rp));
             }
         }
         if !skip_external {
             for ext_raw in &cfg.distill.external_read_only_sources {
                 let ep = PathBuf::from(expand_env_vars(ext_raw.path()));
                 if let Ok(mt) = std::fs::metadata(&ep).and_then(|m| m.modified()) {
-                    win_extra_candidates.push((DateTime::<Utc>::from(mt), ep));
+                    win_extra_candidates.push((UtcTimestamp::from(mt), ep));
                 }
             }
         }
@@ -368,11 +363,7 @@ pub fn invoke_maint_log_distill(
                     let mtime_utc = std::fs::metadata(&bundle_path)
                         .ok()
                         .and_then(|m| m.modified().ok())
-                        .map(|t| {
-                            DateTime::<Utc>::from(t)
-                                .format("%Y-%m-%dT%H:%M:%SZ")
-                                .to_string()
-                        })
+                        .map(|t| UtcTimestamp::from(t).to_iso_z())
                         .unwrap_or_default();
                     IncidentMeta {
                         id: dk.clone(),
@@ -389,8 +380,8 @@ pub fn invoke_maint_log_distill(
                 continue;
             }
 
-            let win_start = grp.day_utc - Duration::days(adj_days);
-            let win_end = grp.day_utc + Duration::days(adj_days + 1);
+            let win_start = grp.day_utc - TimeDelta::days(adj_days);
+            let win_end = grp.day_utc + TimeDelta::days(adj_days + 1);
             let now_utc_str = maint_core::now_iso_utc();
 
             let mut sb = String::with_capacity(4096);
@@ -407,11 +398,7 @@ pub fn invoke_maint_log_distill(
             let top_show = sorted_sigs.len().min(25);
             sb.push_str(&format!("## 去重异常签名 Top {top_show}\n```text\n"));
             for sg in sorted_sigs.iter().take(25) {
-                let t_range = format!(
-                    "{}..{}",
-                    sg.first_utc.format("%H:%M:%S"),
-                    sg.last_utc.format("%H:%M:%S")
-                );
+                let t_range = format!("{}..{}", sg.first_utc.to_hms(), sg.last_utc.to_hms());
                 let ops: Vec<&str> = sg.op_ids.iter().take(2).map(String::as_str).collect();
                 let op_frag = if ops.is_empty() {
                     String::new()
@@ -427,7 +414,7 @@ pub fn invoke_maint_log_distill(
 
             let mut matched_idx = Vec::new();
             if !spike_rows.is_empty() {
-                let win15 = Duration::minutes(15);
+                let win15 = TimeDelta::minutes(15);
                 let mut mark = vec![false; spike_rows.len()];
                 for sg in &sorted_sigs {
                     for center in [sg.first_utc, sg.last_utc] {
@@ -502,7 +489,7 @@ pub fn invoke_maint_log_distill(
             }
 
             sb.push_str(&format!("\n## 降噪上下文切片 (±{adj_days} 天)\n"));
-            let mut win_items: Vec<(DateTime<Utc>, PathBuf)> = win_log_candidates
+            let mut win_items: Vec<(UtcTimestamp, PathBuf)> = win_log_candidates
                 .iter()
                 .filter(|(dt, _)| *dt >= win_start && *dt <= win_end)
                 .take(6)
@@ -543,10 +530,7 @@ pub fn invoke_maint_log_distill(
                     continue;
                 }
                 let wf_name = wf.file_name().and_then(|s| s.to_str()).unwrap_or("file");
-                sb.push_str(&format!(
-                    "### {wf_name} ({})\n```text\n",
-                    dt.format("%Y-%m-%dT%H:%M:%SZ")
-                ));
+                sb.push_str(&format!("### {wf_name} ({})\n```text\n", dt.to_iso_z()));
                 for rl in raw_lines {
                     let lu = get_line_utc(&rl, dt);
                     if lu >= win_start && lu <= win_end {
