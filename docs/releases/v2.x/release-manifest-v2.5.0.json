@@ -1,0 +1,724 @@
+{
+  "schema": 1,
+  "version": "2.5.0",
+  "previousVersion": "2.4.2",
+  "releaseDate": "2026-12-12",
+  "generatedAtUtc": "2026-12-12T06:01:39Z",
+  "sourceRange": "v2.4.2..HEAD",
+  "toolchain": "stable-x86_64-pc-windows-gnu",
+  "zeroTest": true,
+  "curatedSummary": "### Added\n- **74-Metric Benchmark Baseline & Ops/MCP Microbenchmarks (`benches/baseline.json`, `maint-ops`, `maint-core`, `maint-win32`, `maint-sessions`, `maint-analytics`, `maint-dev`)**:\n  - Added `crates/maint-ops/benches/ops_mcp_hotpaths.rs` (`5` MCP/config benchmarks) and expanded microbenchmark + sandbox CLI coverage across all crates (`49 -> 74` metrics: `3` binary SLAs, `50` microbenchmarks, `14` sandbox/CLI metrics, `7` live-host metrics).\n  - Enforced complete `cargo bench` metric registration in `maint-dev bench`, upgraded `just clippy` and CI to an 8-matrix profile check, extended `.ast-grep/rules/no-value-rolling-store.yml` to bench targets, added `.ast-grep/rules/no-shell-interpreter-spawn.yml`, and tightened `cargo tree --locked` isolation assertions (`regex`, `ruzstd`, `maint-ops`).\n- **Repository & Gate Ignore Convergence (`.gitignore`, `.antigravityignore`, `.gitattributes`, `.editorconfig`, `typos.toml`, `.githooks/pre-commit`, `.github/workflows/ci.yml`, `maint-dev`)**:\n  - Standardized generated artifact, coverage, SARIF, Cargo timing, fuzz residue, and multi-agent directory ignores across Git, IDE indexing, `typos`, pre-commit hooks, CI LF enforcement, and `maint-dev compat` file walkers while preserving tracked build/config files.\n\n### Performance\n- **De-Monomorphization, Zero-Allocation & Crate Feature Isolation (`maint-core`, `maint-win32`, `maint-sessions`, `maint-analytics`, `maintd-user`, `maintd-sys`)**:\n  - De-monomorphized `RollingStore` (`RollingStoreOps`), `logging::reader`, and `walk_kernel_tree_dyn`, centralized hot-loop constants/paths into `maint_core::config::catalog`, extracted shared helpers (`net_url`, `NdjsonWriterSink`, `DaemonStateHeader`, `wait_sys_cycle`), and reduced `maint.exe` (`9.40 MB`) and `maintd-user.exe` (`4.29 MB`) binary footprints.\n  - Isolated optional features across `maint-win32` (`win32-admin-com`, `win32-tasks`, `win32-firewall`), `maint-analytics` (`full-scanners`), and `maint-sessions` (`legacy-v1-zstd`).\n\n### Changed\n- **PR Governance, Dependabot & CI Guardrails (`.github/`, `justfile`, `maint-dev`)**:\n  - Fixed `.github/labeler.yml` `area: docs` negated glob (`!CHANGELOG.md` matching non-doc files), deduplicated `SECURITY*.md`, and mapped `fuzz/**` and `config/governance.rs`.\n  - Updated `.github/PULL_REQUEST_TEMPLATE.md`, `.github/CODEOWNERS`, and `.github/copilot-instructions.md` to current `target/release-dev`, per-package `just build-prod`, `just review`/`stats`, and `GovernanceMatrix::default_baseline()` SSOT references.\n  - Upgraded `.github/workflows/pr-review.yml` (`fetch-depth: 0`, `release-dev` `maint-dev` build, pure-Python Clippy-to-SARIF 2.1.0 emitter eliminating Windows `clippy-sarif` `unzip` fallback failure, `unsafe-review` auto-labeling, and Dependabot `CHANGELOG` noise exemption), grouped/ignored breaking `windows* >= 0.100.0` bumps in `.github/dependabot.yml`, aligned `ci.yml` `llvm-cov` features, and added zero-dep `pwsh` workflow AST validation to `.github/workflows/ci.yml` and `just workflow-audit`.\n  - Extracted shared `maint-dev` `sarif.rs` and `git_util.rs` modules.\n\n### Fixed\n- **Feature Powerset & Fuzz Lockfile CI Fixes (`maint-analytics`, `fuzz/Cargo.lock`, `maint-dev`)**:\n  - Gated `sessions_pipeline` (`all(feature = \"sqlite-sessions\", feature = \"full-scanners\")`) and `plan_engine` (`all(feature = \"sqlite-sessions\", feature = \"dedup\", feature = \"full-scanners\")`) in `crates/maint-analytics/src/lib.rs` so `cargo hack check --feature-powerset --depth 2` passes every feature permutation cleanly.\n  - Resynchronized `fuzz/Cargo.lock` (removing stale `ruzstd` linkage) and wired automatic `fuzz/Cargo.lock` offline updates into `maint-dev release`.\n  - Added unit tests for `maint-dev` `sarif.rs`, `git_util.rs`, and `compat/scanners.rs` directory exclusions to keep coverage reliably above CI's 52% floor.\n\n### Documentation\n- **Bilingual Version & 74-Metric Benchmark Sync (`AGENTS.md`, `README*.md`, `docs/README*.md`, `docs/benchmarking*.md`)**:\n  - Synchronized release download links, `benches/baseline.json` `74`-metric breakdown, and stripped PE32+ binary baselines across English and `zh-CN` docs.",
+  "commits": [
+    {
+      "shortHash": "ca4060c",
+      "kind": "chore",
+      "scope": "ci,repo,docs",
+      "description": "converge ignore rules, harden gates, and sync v2.5.0 docs",
+      "breaking": false,
+      "section": "### Changed"
+    },
+    {
+      "shortHash": "82033e2",
+      "kind": "perf",
+      "scope": "workspace",
+      "description": "de-monomorphize hot paths, isolate features, fix cargo-hack CI, and expand 74-metric baseline",
+      "breaking": false,
+      "section": "### Performance"
+    },
+    {
+      "shortHash": "d28b7fc",
+      "kind": "fix",
+      "scope": "ci,pr,dev",
+      "description": "replace clippy-sarif fallback with stdlib SARIF emitter and boost coverage",
+      "details": [
+        "Replace failing Windows clippy-sarif taiki-e/install-action fallback with zero-dependency Python clippy-to-SARIF 2.1.0 converter in pr-review.yml",
+        "Align ci.yml llvm-cov features with nextest (maint-core/testing,maint-cli/testing)",
+        "Add unit tests in maint-dev review.rs and audit_ledger.rs and update CHANGELOG*.md [Unreleased]"
+      ],
+      "breaking": false,
+      "section": "### Fixed"
+    },
+    {
+      "shortHash": "a9e9ae3",
+      "kind": "chore",
+      "scope": "ci,pr",
+      "description": "harden PR review, labeler, dependabot, and workflow pwsh AST gates",
+      "details": [
+        "Fix .github/labeler.yml negated !CHANGELOG glob triggering area: docs on non-doc PRs and deduplicate SECURITY*.md",
+        "Update PULL_REQUEST_TEMPLATE.md, CODEOWNERS, and copilot-instructions.md to target/release-dev, per-package builds, and GovernanceMatrix SSOT",
+        "Upgrade pr-review.yml (fetch-depth=0, release-dev maint-dev, unsafe-review label, Dependabot exemption) and issue-triage.yml crate mappings",
+        "Group/ignore windows* >= 0.100.0 in dependabot.yml and add pure-pwsh workflow AST validation to ci.yml and just workflow-audit"
+      ],
+      "breaking": false,
+      "section": "### Changed"
+    }
+  ],
+  "changes": {
+    "sinceTag": "v2.4.2",
+    "toRef": "HEAD",
+    "commitCount": 4,
+    "filesChanged": 172,
+    "insertions": 4350,
+    "deletions": 2570,
+    "areas": [
+      {
+        "area": "maint-core",
+        "files": 23,
+        "insertions": 1101,
+        "deletions": 583,
+        "samplePaths": [
+          "crates/maint-core/benches/core_hotpaths.rs",
+          "crates/maint-core/src/config/catalog/constants.rs",
+          "crates/maint-core/src/config/catalog/paths.rs",
+          "crates/maint-core/src/config/network_cfg.rs",
+          "crates/maint-core/src/config/policy.rs",
+          "crates/maint-core/src/config/policy/companion_cfg.rs"
+        ],
+        "allPaths": [
+          "crates/maint-core/benches/core_hotpaths.rs",
+          "crates/maint-core/src/config/catalog/constants.rs",
+          "crates/maint-core/src/config/catalog/paths.rs",
+          "crates/maint-core/src/config/network_cfg.rs",
+          "crates/maint-core/src/config/policy.rs",
+          "crates/maint-core/src/config/policy/companion_cfg.rs",
+          "crates/maint-core/src/config/policy/https_probe_cfg.rs",
+          "crates/maint-core/src/config/policy/network_profile_cfg.rs",
+          "crates/maint-core/src/config/policy/task_catalog_cfg.rs",
+          "crates/maint-core/src/config_plane/mod.rs",
+          "crates/maint-core/src/discovery.rs",
+          "crates/maint-core/src/lib.rs",
+          "crates/maint-core/src/logging/mod.rs",
+          "crates/maint-core/src/logging/reader.rs",
+          "crates/maint-core/src/mcp_contract.rs",
+          "crates/maint-core/src/net_url.rs",
+          "crates/maint-core/src/network_stacks/mod.rs",
+          "crates/maint-core/src/open_bus_contract.rs",
+          "crates/maint-core/src/redaction.rs",
+          "crates/maint-core/src/rules.rs",
+          "crates/maint-core/src/store.rs",
+          "crates/maint-core/src/sync.rs",
+          "crates/maint-core/src/third_party.rs"
+        ]
+      },
+      {
+        "area": "maint-analytics",
+        "files": 29,
+        "insertions": 614,
+        "deletions": 554,
+        "samplePaths": [
+          "crates/maint-analytics/Cargo.toml",
+          "crates/maint-analytics/benches/analytics_hotpaths.rs",
+          "crates/maint-analytics/src/audit/docs.rs",
+          "crates/maint-analytics/src/audit/hw_probe.rs",
+          "crates/maint-analytics/src/audit/net_sec.rs",
+          "crates/maint-analytics/src/audit_findings.rs"
+        ],
+        "allPaths": [
+          "crates/maint-analytics/Cargo.toml",
+          "crates/maint-analytics/benches/analytics_hotpaths.rs",
+          "crates/maint-analytics/src/audit/docs.rs",
+          "crates/maint-analytics/src/audit/hw_probe.rs",
+          "crates/maint-analytics/src/audit/net_sec.rs",
+          "crates/maint-analytics/src/audit_findings.rs",
+          "crates/maint-analytics/src/autogc/cargo_buckets.rs",
+          "crates/maint-analytics/src/autogc/dormant_scan.rs",
+          "crates/maint-analytics/src/autogc/executors.rs",
+          "crates/maint-analytics/src/autogc/git_probe.rs",
+          "crates/maint-analytics/src/autogc/scanners.rs",
+          "crates/maint-analytics/src/clean.rs",
+          "crates/maint-analytics/src/clean_catalog/mod.rs",
+          "crates/maint-analytics/src/compute_guard.rs",
+          "crates/maint-analytics/src/context_telemetry/rtk.rs",
+          "crates/maint-analytics/src/discovery.rs",
+          "crates/maint-analytics/src/facade/capabilities.rs",
+          "crates/maint-analytics/src/facade/telemetry_query.rs",
+          "crates/maint-analytics/src/gc/analytics.rs",
+          "crates/maint-analytics/src/governor/runner.rs",
+          "crates/maint-analytics/src/lib.rs",
+          "crates/maint-analytics/src/logs/distill.rs",
+          "crates/maint-analytics/src/logs/helpers.rs",
+          "crates/maint-analytics/src/pool.rs",
+          "crates/maint-analytics/src/probe_engine.rs",
+          "crates/maint-analytics/src/scan_zones.rs",
+          "crates/maint-analytics/src/sessions_pipeline/adapters.rs",
+          "crates/maint-analytics/src/sessions_pipeline/lifecycle.rs",
+          "crates/maint-analytics/src/shared.rs"
+        ]
+      },
+      {
+        "area": "maint-win32",
+        "files": 28,
+        "insertions": 488,
+        "deletions": 340,
+        "samplePaths": [
+          "crates/maint-win32/Cargo.toml",
+          "crates/maint-win32/benches/win32_probes.rs",
+          "crates/maint-win32/src/companion.rs",
+          "crates/maint-win32/src/constants.rs",
+          "crates/maint-win32/src/daemon_rt.rs",
+          "crates/maint-win32/src/doh/common.rs"
+        ],
+        "allPaths": [
+          "crates/maint-win32/Cargo.toml",
+          "crates/maint-win32/benches/win32_probes.rs",
+          "crates/maint-win32/src/companion.rs",
+          "crates/maint-win32/src/constants.rs",
+          "crates/maint-win32/src/daemon_rt.rs",
+          "crates/maint-win32/src/doh/common.rs",
+          "crates/maint-win32/src/doh/resolver.rs",
+          "crates/maint-win32/src/doh/verify.rs",
+          "crates/maint-win32/src/filesystem_ntfs/nt_walk.rs",
+          "crates/maint-win32/src/filesystem_ntfs/wof_sparse.rs",
+          "crates/maint-win32/src/git_probe.rs",
+          "crates/maint-win32/src/hw_guard.rs",
+          "crates/maint-win32/src/lib.rs",
+          "crates/maint-win32/src/network_win/cascade.rs",
+          "crates/maint-win32/src/network_win/https_probe.rs",
+          "crates/maint-win32/src/network_win/mod.rs",
+          "crates/maint-win32/src/network_win/probe_tables.rs",
+          "crates/maint-win32/src/network_win/proxy_discovery.rs",
+          "crates/maint-win32/src/network_win/proxy_hygiene.rs",
+          "crates/maint-win32/src/network_win/winhttp.rs",
+          "crates/maint-win32/src/nvml.rs",
+          "crates/maint-win32/src/os_env.rs",
+          "crates/maint-win32/src/reg_helpers.rs",
+          "crates/maint-win32/src/sys_info.rs",
+          "crates/maint-win32/src/sys_store_audit.rs",
+          "crates/maint-win32/src/tz_lookup.rs",
+          "crates/maint-win32/src/vhd_compact.rs",
+          "crates/maint-win32/src/wof.rs"
+        ]
+      },
+      {
+        "area": "maint-dev",
+        "files": 16,
+        "insertions": 619,
+        "deletions": 205,
+        "samplePaths": [
+          "crates/maint-dev/Cargo.toml",
+          "crates/maint-dev/src/audit_ledger.rs",
+          "crates/maint-dev/src/bench.rs",
+          "crates/maint-dev/src/bench_baseline.rs",
+          "crates/maint-dev/src/changelog.rs",
+          "crates/maint-dev/src/changelog_gen.rs"
+        ],
+        "allPaths": [
+          "crates/maint-dev/Cargo.toml",
+          "crates/maint-dev/src/audit_ledger.rs",
+          "crates/maint-dev/src/bench.rs",
+          "crates/maint-dev/src/bench_baseline.rs",
+          "crates/maint-dev/src/changelog.rs",
+          "crates/maint-dev/src/changelog_gen.rs",
+          "crates/maint-dev/src/compat/mod.rs",
+          "crates/maint-dev/src/compat/scanners.rs",
+          "crates/maint-dev/src/compat_ops.rs",
+          "crates/maint-dev/src/git.rs",
+          "crates/maint-dev/src/git_util.rs",
+          "crates/maint-dev/src/lib.rs",
+          "crates/maint-dev/src/release.rs",
+          "crates/maint-dev/src/release_report.rs",
+          "crates/maint-dev/src/review.rs",
+          "crates/maint-dev/src/sarif.rs"
+        ]
+      },
+      {
+        "area": "ci-and-config",
+        "files": 19,
+        "insertions": 444,
+        "deletions": 66,
+        "samplePaths": [
+          ".ast-grep/rules/no-eprintln-in-libs.yml",
+          ".ast-grep/rules/no-raw-daemon-bin-literals.yml",
+          ".ast-grep/rules/no-shell-interpreter-spawn.yml",
+          ".ast-grep/rules/no-value-rolling-store.yml",
+          ".editorconfig",
+          ".gitattributes"
+        ],
+        "allPaths": [
+          ".ast-grep/rules/no-eprintln-in-libs.yml",
+          ".ast-grep/rules/no-raw-daemon-bin-literals.yml",
+          ".ast-grep/rules/no-shell-interpreter-spawn.yml",
+          ".ast-grep/rules/no-value-rolling-store.yml",
+          ".editorconfig",
+          ".gitattributes",
+          ".githooks/pre-commit",
+          ".github/CODEOWNERS",
+          ".github/dependabot.yml",
+          ".github/labeler.yml",
+          ".github/workflows/ci.yml",
+          ".github/workflows/issue-triage.yml",
+          ".github/workflows/pr-review.yml",
+          ".gitignore",
+          "Cargo.toml",
+          "benches/baseline.json",
+          "fuzz/Cargo.lock",
+          "justfile",
+          "typos.toml"
+        ]
+      },
+      {
+        "area": "maint-ops",
+        "files": 19,
+        "insertions": 304,
+        "deletions": 196,
+        "samplePaths": [
+          "crates/maint-ops/Cargo.toml",
+          "crates/maint-ops/benches/ops_mcp_hotpaths.rs",
+          "crates/maint-ops/src/companion.rs",
+          "crates/maint-ops/src/config.rs",
+          "crates/maint-ops/src/config_doctor.rs",
+          "crates/maint-ops/src/deploy/mod.rs"
+        ],
+        "allPaths": [
+          "crates/maint-ops/Cargo.toml",
+          "crates/maint-ops/benches/ops_mcp_hotpaths.rs",
+          "crates/maint-ops/src/companion.rs",
+          "crates/maint-ops/src/config.rs",
+          "crates/maint-ops/src/config_doctor.rs",
+          "crates/maint-ops/src/deploy/mod.rs",
+          "crates/maint-ops/src/deploy/releases.rs",
+          "crates/maint-ops/src/deploy/rollback.rs",
+          "crates/maint-ops/src/deploy/stage.rs",
+          "crates/maint-ops/src/manual.rs",
+          "crates/maint-ops/src/mcp/handlers_config/mod.rs",
+          "crates/maint-ops/src/mcp/mod.rs",
+          "crates/maint-ops/src/mcp/resources.rs",
+          "crates/maint-ops/src/net_stacks.rs",
+          "crates/maint-ops/src/tasks.rs",
+          "crates/maint-ops/src/uac_worker/fs_ops.rs",
+          "crates/maint-ops/src/uac_worker/git_ops.rs",
+          "crates/maint-ops/src/uac_worker/sys_ops.rs",
+          "crates/maint-ops/src/verify.rs"
+        ]
+      },
+      {
+        "area": "maint-cli",
+        "files": 8,
+        "insertions": 243,
+        "deletions": 218,
+        "samplePaths": [
+          "crates/maint-cli/Cargo.toml",
+          "crates/maint-cli/src/agent_ops.rs",
+          "crates/maint-cli/src/cli_args.rs",
+          "crates/maint-cli/src/cli_dispatch.rs",
+          "crates/maint-cli/src/cli_parser.rs",
+          "crates/maint-cli/src/dispatch_admin.rs"
+        ],
+        "allPaths": [
+          "crates/maint-cli/Cargo.toml",
+          "crates/maint-cli/src/agent_ops.rs",
+          "crates/maint-cli/src/cli_args.rs",
+          "crates/maint-cli/src/cli_dispatch.rs",
+          "crates/maint-cli/src/cli_parser.rs",
+          "crates/maint-cli/src/dispatch_admin.rs",
+          "crates/maint-cli/src/mcp_server/mod.rs",
+          "crates/maint-cli/src/protocol.rs"
+        ]
+      },
+      {
+        "area": "maint-sessions",
+        "files": 11,
+        "insertions": 235,
+        "deletions": 177,
+        "samplePaths": [
+          "crates/maint-sessions/Cargo.toml",
+          "crates/maint-sessions/benches/sessions_hotpaths.rs",
+          "crates/maint-sessions/src/antigravity/brain.rs",
+          "crates/maint-sessions/src/archive.rs",
+          "crates/maint-sessions/src/core/digest.rs",
+          "crates/maint-sessions/src/core/mod.rs"
+        ],
+        "allPaths": [
+          "crates/maint-sessions/Cargo.toml",
+          "crates/maint-sessions/benches/sessions_hotpaths.rs",
+          "crates/maint-sessions/src/antigravity/brain.rs",
+          "crates/maint-sessions/src/archive.rs",
+          "crates/maint-sessions/src/core/digest.rs",
+          "crates/maint-sessions/src/core/mod.rs",
+          "crates/maint-sessions/src/core/redact.rs",
+          "crates/maint-sessions/src/other/codex.rs",
+          "crates/maint-sessions/src/other/desktop_agents.rs",
+          "crates/maint-sessions/src/other/helpers.rs",
+          "crates/maint-sessions/src/other/sqlite_agents.rs"
+        ]
+      },
+      {
+        "area": "maintd-sys",
+        "files": 3,
+        "insertions": 144,
+        "deletions": 112,
+        "samplePaths": [
+          "crates/maintd-sys/Cargo.toml",
+          "crates/maintd-sys/src/main.rs",
+          "crates/maintd-sys/src/state.rs"
+        ],
+        "allPaths": [
+          "crates/maintd-sys/Cargo.toml",
+          "crates/maintd-sys/src/main.rs",
+          "crates/maintd-sys/src/state.rs"
+        ]
+      },
+      {
+        "area": "docs",
+        "files": 11,
+        "insertions": 101,
+        "deletions": 43,
+        "samplePaths": [
+          ".github/PULL_REQUEST_TEMPLATE.md",
+          ".github/copilot-instructions.md",
+          "AGENTS.md",
+          "CHANGELOG.md",
+          "CHANGELOG.zh-CN.md",
+          "README.md"
+        ],
+        "allPaths": [
+          ".github/PULL_REQUEST_TEMPLATE.md",
+          ".github/copilot-instructions.md",
+          "AGENTS.md",
+          "CHANGELOG.md",
+          "CHANGELOG.zh-CN.md",
+          "README.md",
+          "README.zh-CN.md",
+          "docs/README.md",
+          "docs/README.zh-CN.md",
+          "docs/benchmarking.md",
+          "docs/benchmarking.zh-CN.md"
+        ]
+      },
+      {
+        "area": "maintd-user",
+        "files": 5,
+        "insertions": 57,
+        "deletions": 76,
+        "samplePaths": [
+          "crates/maintd-user/Cargo.toml",
+          "crates/maintd-user/src/companion_loop.rs",
+          "crates/maintd-user/src/governor_tick.rs",
+          "crates/maintd-user/src/main.rs",
+          "crates/maintd-user/src/state.rs"
+        ],
+        "allPaths": [
+          "crates/maintd-user/Cargo.toml",
+          "crates/maintd-user/src/companion_loop.rs",
+          "crates/maintd-user/src/governor_tick.rs",
+          "crates/maintd-user/src/main.rs",
+          "crates/maintd-user/src/state.rs"
+        ]
+      }
+    ]
+  },
+  "artifacts": [
+    {
+      "name": "maint.exe",
+      "bytes": 9398272,
+      "sha256": "af11de78fddf2ca445db95615e5e4686845909801a05cfdfe5b8ec743876db3d",
+      "prevBytes": 9525248,
+      "prevSource": "v2.4.2",
+      "deltaBytes": -126976,
+      "deltaPct": -1.33
+    },
+    {
+      "name": "maintd-sys.exe",
+      "bytes": 2430976,
+      "sha256": "d15d9f2ce934494ee022d1ddc224b36d8ab82b677442016bea7cb3a8d2bb93a3",
+      "prevBytes": 2429440,
+      "prevSource": "v2.4.2",
+      "deltaBytes": 1536,
+      "deltaPct": 0.06
+    },
+    {
+      "name": "maintd-user.exe",
+      "bytes": 4290560,
+      "sha256": "8e98c64f1b1315094992dd8cf01a1f6ffbbade74b1d1e548c55e9358ba8b1638",
+      "prevBytes": 5057024,
+      "prevSource": "v2.4.2",
+      "deltaBytes": -766464,
+      "deltaPct": -15.16
+    }
+  ],
+  "benchmarks": {
+    "executed": true,
+    "ok": true,
+    "failCount": 0,
+    "warnCount": 2,
+    "note": "mode=Verify, totalMetrics=67",
+    "highlights": [
+      {
+        "layer": "Binary",
+        "metric": "maint.exe",
+        "unit": "B",
+        "baseline": 9398272.0,
+        "current": 9398272.0,
+        "maxSla": 10440000.0,
+        "deltaPct": 0.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-sys.exe",
+        "unit": "B",
+        "baseline": 2294784.0,
+        "current": 2430976.0,
+        "maxSla": 3480000.0,
+        "deltaPct": 5.9,
+        "status": "PASS"
+      },
+      {
+        "layer": "Binary",
+        "metric": "maintd-user.exe",
+        "unit": "B",
+        "baseline": 4290560.0,
+        "current": 4290560.0,
+        "maxSla": 5600000.0,
+        "deltaPct": 0.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "dedup_120_files_blake3",
+        "unit": "us",
+        "baseline": 6946.5,
+        "current": 6086.45,
+        "maxSla": 36000.0,
+        "deltaPct": -12.4,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "kernel_walk_dir_visit_sink",
+        "unit": "us",
+        "baseline": 576.15,
+        "current": 1116.25,
+        "maxSla": 3000.0,
+        "deltaPct": 93.7,
+        "status": "WARN"
+      },
+      {
+        "layer": "Micro",
+        "metric": "mcp_contract_project_tools",
+        "unit": "us",
+        "baseline": 244.15,
+        "current": 212.5,
+        "maxSla": 1200.0,
+        "deltaPct": -13.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "memcache_3072_report_build",
+        "unit": "us",
+        "baseline": 3251.15,
+        "current": 2908.95,
+        "maxSla": 15000.0,
+        "deltaPct": -10.5,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "pdh_sampler_collect_once",
+        "unit": "us",
+        "baseline": 1984.2,
+        "current": 1484.55,
+        "maxSla": 15000.0,
+        "deltaPct": -25.2,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "query_os_memory_quick",
+        "unit": "us",
+        "baseline": 24.45,
+        "current": 20.73,
+        "maxSla": 150.0,
+        "deltaPct": -15.2,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "rolling_store_3072_read_tail_64",
+        "unit": "us",
+        "baseline": 68.7,
+        "current": 56.4,
+        "maxSla": 400.0,
+        "deltaPct": -17.9,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "scan_zone_select_interleaved",
+        "unit": "us",
+        "baseline": 2.1,
+        "current": 7.58,
+        "maxSla": 15.0,
+        "deltaPct": 261.0,
+        "status": "WARN"
+      },
+      {
+        "layer": "Micro",
+        "metric": "simd_utf16_ascii_lower_1k",
+        "unit": "us",
+        "baseline": 80.4,
+        "current": 68.1,
+        "maxSla": 400.0,
+        "deltaPct": -15.3,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "simd_utf16_stack_lower_1k",
+        "unit": "us",
+        "baseline": 3.0,
+        "current": 2.7,
+        "maxSla": 25.0,
+        "deltaPct": -10.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "Micro",
+        "metric": "worksteal_dir_stats_deep_tree",
+        "unit": "us",
+        "baseline": 1312.85,
+        "current": 1139.8,
+        "maxSla": 6000.0,
+        "deltaPct": -13.2,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_capabilities_jsonl",
+        "unit": "ms",
+        "baseline": 82.26,
+        "current": 72.73,
+        "maxSla": 240.0,
+        "deltaPct": -11.6,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_config_domains",
+        "unit": "ms",
+        "baseline": 29.77,
+        "current": 26.62,
+        "maxSla": 180.0,
+        "deltaPct": -10.6,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_help",
+        "unit": "ms",
+        "baseline": 26.59,
+        "current": 20.13,
+        "maxSla": 150.0,
+        "deltaPct": -24.3,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "cli_schema_audit",
+        "unit": "ms",
+        "baseline": 25.31,
+        "current": 20.69,
+        "maxSla": 150.0,
+        "deltaPct": -18.3,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_audit_quick",
+        "unit": "ms",
+        "baseline": 855.31,
+        "current": 774.28,
+        "maxSla": 2000.0,
+        "deltaPct": -9.5,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_init_discover",
+        "unit": "ms",
+        "baseline": 95.12,
+        "current": 91.79,
+        "maxSla": 900.0,
+        "deltaPct": -3.5,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_memcache_3072_report",
+        "unit": "ms",
+        "baseline": 31.52,
+        "current": 25.52,
+        "maxSla": 250.0,
+        "deltaPct": -19.0,
+        "status": "PASS"
+      },
+      {
+        "layer": "SandboxCLI",
+        "metric": "sandbox_plan_clean",
+        "unit": "ms",
+        "baseline": 270.94,
+        "current": 251.76,
+        "maxSla": 1200.0,
+        "deltaPct": -7.1,
+        "status": "PASS"
+      }
+    ]
+  },
+  "gates": [
+    {
+      "name": "cargo fmt",
+      "command": "cargo fmt --all -- --check",
+      "status": "PASS",
+      "summary": "formatting check passed with zero diffs",
+      "durationMs": 1776
+    },
+    {
+      "name": "cargo clippy (default)",
+      "command": "cargo clippy --workspace --all-targets -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings in production profile",
+      "durationMs": 25027
+    },
+    {
+      "name": "cargo clippy (testing)",
+      "command": "cargo clippy --workspace --all-targets --features maint-core/testing -- -D warnings",
+      "status": "PASS",
+      "summary": "0 warnings with testing feature enabled",
+      "durationMs": 243
+    },
+    {
+      "name": "cargo test",
+      "command": "cargo test --workspace --features maint-core/testing",
+      "status": "PASS",
+      "summary": "403 passed, 0 failed, 0 ignored across 14 active suites (24 total test targets)",
+      "durationMs": 86367
+    },
+    {
+      "name": "compat gate",
+      "command": "maint-dev compat gate --format json",
+      "status": "PASS",
+      "summary": "353 files scanned, 0 violations"
+    },
+    {
+      "name": "release binary build",
+      "command": "cargo build --release --locked (-p maint-cli, -p maintd-user, -p maintd-sys)",
+      "status": "PASS",
+      "summary": "built stripped PE32+ release binaries with isolated feature graphs (`--locked`)",
+      "durationMs": 223444
+    },
+    {
+      "name": "PE32+ zero-debug & zero-test",
+      "command": "verify_stripped_pe32_plus + probe_binary_version + verify_clean_prod_binary_surface",
+      "status": "PASS",
+      "summary": "all 3 binaries clean PE32+ with version `2.5.0`, proper UAC manifests, and zero test/dev-ops surface"
+    },
+    {
+      "name": "maint bench (sandbox-only)",
+      "command": "maint bench --sandbox-only",
+      "status": "PASS",
+      "summary": "67 metrics checked (failCount=0, warnCount=2)",
+      "durationMs": 84203
+    }
+  ]
+}

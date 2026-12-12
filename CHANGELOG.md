@@ -7,6 +7,8 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-12
+
 ### Added
 - **74-Metric Benchmark Baseline & Ops/MCP Microbenchmarks (`benches/baseline.json`, `maint-ops`, `maint-core`, `maint-win32`, `maint-sessions`, `maint-analytics`, `maint-dev`)**:
   - Added `crates/maint-ops/benches/ops_mcp_hotpaths.rs` (`5` MCP/config benchmarks) and expanded microbenchmark + sandbox CLI coverage across all crates (`49 -> 74` metrics: `3` binary SLAs, `50` microbenchmarks, `14` sandbox/CLI metrics, `7` live-host metrics).
@@ -14,10 +16,23 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **Repository & Gate Ignore Convergence (`.gitignore`, `.antigravityignore`, `.gitattributes`, `.editorconfig`, `typos.toml`, `.githooks/pre-commit`, `.github/workflows/ci.yml`, `maint-dev`)**:
   - Standardized generated artifact, coverage, SARIF, Cargo timing, fuzz residue, and multi-agent directory ignores across Git, IDE indexing, `typos`, pre-commit hooks, CI LF enforcement, and `maint-dev compat` file walkers while preserving tracked build/config files.
 
+### Fixed
+- **Feature Powerset & Fuzz Lockfile CI Fixes (`maint-analytics`, `fuzz/Cargo.lock`, `maint-dev`)**:
+  - Gated `sessions_pipeline` (`all(feature = "sqlite-sessions", feature = "full-scanners")`) and `plan_engine` (`all(feature = "sqlite-sessions", feature = "dedup", feature = "full-scanners")`) in `crates/maint-analytics/src/lib.rs` so `cargo hack check --feature-powerset --depth 2` passes every feature permutation cleanly.
+  - Resynchronized `fuzz/Cargo.lock` (removing stale `ruzstd` linkage) and wired automatic `fuzz/Cargo.lock` offline updates into `maint-dev release`.
+  - Added unit tests for `maint-dev` `sarif.rs`, `git_util.rs`, and `compat/scanners.rs` directory exclusions to keep coverage reliably above CI's 52% floor.
+
+- **ci,pr,dev**: replace clippy-sarif fallback with stdlib SARIF emitter and boost coverage (`d28b7fc`)
+  - Replace failing Windows clippy-sarif taiki-e/install-action fallback with zero-dependency Python clippy-to-SARIF 2.1.0 converter in pr-review.yml
+  - Align ci.yml llvm-cov features with nextest (maint-core/testing,maint-cli/testing)
+  - Add unit tests in maint-dev review.rs and audit_ledger.rs and update CHANGELOG*.md [Unreleased]
+
 ### Performance
 - **De-Monomorphization, Zero-Allocation & Crate Feature Isolation (`maint-core`, `maint-win32`, `maint-sessions`, `maint-analytics`, `maintd-user`, `maintd-sys`)**:
   - De-monomorphized `RollingStore` (`RollingStoreOps`), `logging::reader`, and `walk_kernel_tree_dyn`, centralized hot-loop constants/paths into `maint_core::config::catalog`, extracted shared helpers (`net_url`, `NdjsonWriterSink`, `DaemonStateHeader`, `wait_sys_cycle`), and reduced `maint.exe` (`9.40 MB`) and `maintd-user.exe` (`4.29 MB`) binary footprints.
   - Isolated optional features across `maint-win32` (`win32-admin-com`, `win32-tasks`, `win32-firewall`), `maint-analytics` (`full-scanners`), and `maint-sessions` (`legacy-v1-zstd`).
+
+- **workspace**: de-monomorphize hot paths, isolate features, fix cargo-hack CI, and expand 74-metric baseline (`82033e2`)
 
 ### Changed
 - **PR Governance, Dependabot & CI Guardrails (`.github/`, `justfile`, `maint-dev`)**:
@@ -26,11 +41,12 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Upgraded `.github/workflows/pr-review.yml` (`fetch-depth: 0`, `release-dev` `maint-dev` build, pure-Python Clippy-to-SARIF 2.1.0 emitter eliminating Windows `clippy-sarif` `unzip` fallback failure, `unsafe-review` auto-labeling, and Dependabot `CHANGELOG` noise exemption), grouped/ignored breaking `windows* >= 0.100.0` bumps in `.github/dependabot.yml`, aligned `ci.yml` `llvm-cov` features, and added zero-dep `pwsh` workflow AST validation to `.github/workflows/ci.yml` and `just workflow-audit`.
   - Extracted shared `maint-dev` `sarif.rs` and `git_util.rs` modules.
 
-### Fixed
-- **Feature Powerset & Fuzz Lockfile CI Fixes (`maint-analytics`, `fuzz/Cargo.lock`, `maint-dev`)**:
-  - Gated `sessions_pipeline` (`all(feature = "sqlite-sessions", feature = "full-scanners")`) and `plan_engine` (`all(feature = "sqlite-sessions", feature = "dedup", feature = "full-scanners")`) in `crates/maint-analytics/src/lib.rs` so `cargo hack check --feature-powerset --depth 2` passes every feature permutation cleanly.
-  - Resynchronized `fuzz/Cargo.lock` (removing stale `ruzstd` linkage) and wired automatic `fuzz/Cargo.lock` offline updates into `maint-dev release`.
-  - Added unit tests for `maint-dev` `sarif.rs`, `git_util.rs`, and `compat/scanners.rs` directory exclusions to keep coverage reliably above CI's 52% floor.
+- **ci,repo,docs**: converge ignore rules, harden gates, and sync v2.5.0 docs (`ca4060c`)
+- **ci,pr**: harden PR review, labeler, dependabot, and workflow pwsh AST gates (`a9e9ae3`)
+  - Fix .github/labeler.yml negated !CHANGELOG glob triggering area: docs on non-doc PRs and deduplicate SECURITY*.md
+  - Update PULL_REQUEST_TEMPLATE.md, CODEOWNERS, and copilot-instructions.md to target/release-dev, per-package builds, and GovernanceMatrix SSOT
+  - Upgrade pr-review.yml (fetch-depth=0, release-dev maint-dev, unsafe-review label, Dependabot exemption) and issue-triage.yml crate mappings
+  - Group/ignore windows* >= 0.100.0 in dependabot.yml and add pure-pwsh workflow AST validation to ci.yml and just workflow-audit
 
 ### Documentation
 - **Bilingual Version & 74-Metric Benchmark Sync (`AGENTS.md`, `README*.md`, `docs/README*.md`, `docs/benchmarking*.md`)**:

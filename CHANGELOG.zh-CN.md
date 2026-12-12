@@ -6,6 +6,8 @@
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-12
+
 ### 新增能力（Added）
 - **74 项基准体系与 Ops/MCP 微基准套件（`benches/baseline.json`、`maint-ops`、`maint-core`、`maint-win32`、`maint-sessions`、`maint-analytics`、`maint-dev`）**：
   - 新增 `crates/maint-ops/benches/ops_mcp_hotpaths.rs`（`5` 项 MCP/配置热路径基准），并将跨工作区三层基线从 `49` 项扩展至 `74` 项（`3` 项体积 SLA、`50` 项微基准、`14` 项沙箱/CLI、`7` 项只读 LiveHost）。
@@ -13,10 +15,23 @@
 - **仓库与门禁忽略目录配置全面收敛（`.gitignore`、`.antigravityignore`、`.gitattributes`、`.editorconfig`、`typos.toml`、`.githooks/pre-commit`、`.github/workflows/ci.yml`、`maint-dev`）**：
   - 统一规范 Git、IDE 索引、拼写检查、Pre-commit Hook、CI 行尾脚本与 `maint-dev compat` 扫描器对覆盖率、SARIF、Cargo 计时、fuzz 产物及多端 Agent 目录的忽略策略，同时精确保留 `build/winres_embed.rs` 与 `.env.example` 等白名单路径。
 
+### 问题修复（Fixed）
+- **CI 特性幂集组合与 Fuzz 锁文件修复（`maint-analytics`、`fuzz/Cargo.lock`、`maint-dev`）**：
+  - 在 `crates/maint-analytics/src/lib.rs` 为 `sessions_pipeline`（`sqlite-sessions + full-scanners`）与 `plan_engine`（`sqlite-sessions + dedup + full-scanners`）补齐联合特性门控，修复 `cargo hack check --feature-powerset --depth 2` 在部分特征组合下的编译失败。
+  - 同步刷新 `fuzz/Cargo.lock`（移除过期 `ruzstd` 关联）并在 `maint-dev release` 流程接入 `fuzz/Cargo.lock` 自动离线同步。
+  - 补充 `maint-dev` 中 `sarif.rs`、`git_util.rs` 与 `compat/scanners.rs` 忽略目录的单测覆盖，保障 CI 覆盖率稳定高于 52% 红线。
+
+- **ci,pr,dev**: replace clippy-sarif fallback with stdlib SARIF emitter and boost coverage (`d28b7fc`)
+  - Replace failing Windows clippy-sarif taiki-e/install-action fallback with zero-dependency Python clippy-to-SARIF 2.1.0 converter in pr-review.yml
+  - Align ci.yml llvm-cov features with nextest (maint-core/testing,maint-cli/testing)
+  - Add unit tests in maint-dev review.rs and audit_ledger.rs and update CHANGELOG*.md [Unreleased]
+
 ### 性能优化（Performance）
 - **去单态化、零分配优化与 Crate 特性精准隔离（`maint-core`、`maint-win32`、`maint-sessions`、`maint-analytics`、`maintd-user`、`maintd-sys`）**：
   - 对 `RollingStore`（`RollingStoreOps`）、`logging::reader` 与 `walk_kernel_tree_dyn` 完成去单态化瘦身；将常量与路径模板集中收口至 `maint_core::config::catalog`，抽离共享原语 `net_url`、`NdjsonWriterSink`、`DaemonStateHeader` 与 `wait_sys_cycle`，将 `maint.exe` 与 `maintd-user.exe` 体积分别收敛至 `9.40 MB` 与 `4.29 MB`。
   - 为 `maint-win32`（`win32-admin-com`/`win32-tasks`/`win32-firewall`）、`maint-analytics`（`full-scanners`）与 `maint-sessions`（`legacy-v1-zstd`）建立独立按需特性边界。
+
+- **workspace**: de-monomorphize hot paths, isolate features, fix cargo-hack CI, and expand 74-metric baseline (`82033e2`)
 
 ### 架构与变更（Changed）
 - **PR 规范性、Dependabot 与 CI 门禁治理升级（`.github/`、`justfile`、`maint-dev`）**：
@@ -25,11 +40,12 @@
   - 加固 `.github/workflows/pr-review.yml`（补充 `fetch-depth: 0`、切换 `release-dev` 构建、内置纯 Python Clippy→SARIF 2.1.0 转换以根治 Windows `clippy-sarif` 缺 `unzip` 报错、`unsafe-review` 自动标签与 Dependabot 免噪音提醒），在 `.github/dependabot.yml` 将 `windows*` 归组并暂忽略 `>= 0.100.0` 断代升级，并在 `.github/workflows/ci.yml` 与 `just workflow-audit` 加入零依赖 `pwsh` 脚本 AST 校验及覆盖率特性对齐。
   - 抽取 `maint-dev` 共享 `sarif.rs` 与 `git_util.rs` 模块消除重复实现。
 
-### 问题修复（Fixed）
-- **CI 特性幂集组合与 Fuzz 锁文件修复（`maint-analytics`、`fuzz/Cargo.lock`、`maint-dev`）**：
-  - 在 `crates/maint-analytics/src/lib.rs` 为 `sessions_pipeline`（`sqlite-sessions + full-scanners`）与 `plan_engine`（`sqlite-sessions + dedup + full-scanners`）补齐联合特性门控，修复 `cargo hack check --feature-powerset --depth 2` 在部分特征组合下的编译失败。
-  - 同步刷新 `fuzz/Cargo.lock`（移除过期 `ruzstd` 关联）并在 `maint-dev release` 流程接入 `fuzz/Cargo.lock` 自动离线同步。
-  - 补充 `maint-dev` 中 `sarif.rs`、`git_util.rs` 与 `compat/scanners.rs` 忽略目录的单测覆盖，保障 CI 覆盖率稳定高于 52% 红线。
+- **ci,repo,docs**: converge ignore rules, harden gates, and sync v2.5.0 docs (`ca4060c`)
+- **ci,pr**: harden PR review, labeler, dependabot, and workflow pwsh AST gates (`a9e9ae3`)
+  - Fix .github/labeler.yml negated !CHANGELOG glob triggering area: docs on non-doc PRs and deduplicate SECURITY*.md
+  - Update PULL_REQUEST_TEMPLATE.md, CODEOWNERS, and copilot-instructions.md to target/release-dev, per-package builds, and GovernanceMatrix SSOT
+  - Upgrade pr-review.yml (fetch-depth=0, release-dev maint-dev, unsafe-review label, Dependabot exemption) and issue-triage.yml crate mappings
+  - Group/ignore windows* >= 0.100.0 in dependabot.yml and add pure-pwsh workflow AST validation to ci.yml and just workflow-audit
 
 ### 文档完善（Documentation）
 - **双语版本与 74 项基准说明同步（`AGENTS.md`、`README*.md`、`docs/README*.md`、`docs/benchmarking*.md`）**：
