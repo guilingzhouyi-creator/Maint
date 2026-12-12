@@ -19,3 +19,55 @@ pub mod version_bump;
 pub mod zip_bundle;
 
 pub use cli::run_dev_cli_entrypoint;
+
+/// File extensions governed by the repository's strict LF line-ending contract (`.gitattributes`).
+pub const LF_ENFORCED_EXTS: &[&str] = &["rs", "toml", "yml", "yaml", "md", "json", "sarif", "sh"];
+
+/// Root/special filenames governed by strict LF line endings.
+pub const LF_ENFORCED_ROOT_NAMES: &[&str] = &[
+    "justfile",
+    ".editorconfig",
+    ".gitattributes",
+    ".gitignore",
+    ".antigravityignore",
+];
+
+/// Shared directory-name filter for repo/gate walkers (`compat` & LF checks), aligned with `.gitignore`.
+#[must_use]
+pub fn should_skip_repo_scan_dir(name: &str) -> bool {
+    matches!(
+        name,
+        "target"
+            | ".git"
+            | "dist"
+            | "corpus"
+            | "artifacts"
+            | "coverage"
+            | ".coverage"
+            | "llvm-cov-target"
+            | "node_modules"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | "logs"
+            | "reports"
+            | "quarantine"
+            | "parity-tmp"
+            | ".sandbox"
+            | "test-sandbox"
+            | ".vscode"
+            | ".idea"
+            | ".vs"
+            | ".agents"
+            | ".antigravity"
+            | ".claude"
+            | ".codex"
+            | ".cursor"
+            | ".gemini"
+            | ".kiro"
+            | ".opencode"
+            | ".trae"
+            | ".windsurf"
+    ) || name.starts_with("mutants.out")
+        || name.starts_with("target-")
+}

@@ -272,3 +272,28 @@ impl Drop for IpInterfaceWatcher {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_state_labels_and_allowlist_fail_closed() {
+        assert_eq!(WinServiceState::Running.as_str(), "Running");
+        assert_eq!(WinServiceState::Stopped.as_str(), "Stopped");
+        assert_eq!(WinServiceState::StartPending.as_str(), "StartPending");
+        assert_eq!(WinServiceState::StopPending.as_str(), "StopPending");
+        assert_eq!(WinServiceState::Missing.as_str(), "Missing");
+        assert_eq!(WinServiceState::Other(99).as_str(), "Unknown");
+
+        assert_eq!(
+            query_service_state("MaintNonExistentServiceTest123"),
+            WinServiceState::Missing
+        );
+        assert!(ScopedServicePauseGuard::pause_allowlisted(
+            "non_allowlisted_service_name",
+            std::time::Duration::from_millis(50)
+        )
+        .is_none());
+    }
+}

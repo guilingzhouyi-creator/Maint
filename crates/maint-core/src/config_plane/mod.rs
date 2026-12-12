@@ -155,8 +155,8 @@ pub const CONFIG_DOMAIN_SPECS: &[ConfigDomainSpec] = &[
         id: "network",
         title: "Unified Network Control Plane (Profile, Ports, DoH, Admin Stacks)",
         physical_target: "network",
-        base_file: r"config\network.json",
-        overlay_file: r"config\network.local.json",
+        base_file: crate::config::catalog::REL_NETWORK_JSON,
+        overlay_file: crate::config::catalog::REL_NETWORK_LOCAL_JSON,
         default_pointer_prefix: "/",
         il_boundary: "AdminWrite / DualILRead (UserStacks isolated)",
         sys_daemon_readable: true,
@@ -175,8 +175,8 @@ pub const CONFIG_DOMAIN_SPECS: &[ConfigDomainSpec] = &[
         id: "observability_logs",
         title: "Unified Logging, Retention, Redaction, Distill & Open Telemetry Digest",
         physical_target: "logging_policy",
-        base_file: r"config\logging-policy.json",
-        overlay_file: r"config\logging-policy.local.json",
+        base_file: crate::config::catalog::REL_LOGGING_POLICY_JSON,
+        overlay_file: crate::config::catalog::REL_LOGGING_POLICY_LOCAL_JSON,
         default_pointer_prefix: "/",
         il_boundary: "AdminWrite / AllRead",
         sys_daemon_readable: true,
@@ -250,7 +250,7 @@ pub const CONFIG_DOMAIN_SPECS: &[ConfigDomainSpec] = &[
         title: "Compiled-in SSOT Catalogs (CON-* Matrix, Agents, Elevation) + Sparse Overrides",
         physical_target: "catalog_overrides",
         base_file: "",
-        overlay_file: r"config\catalog-overrides.local.json",
+        overlay_file: crate::config::catalog::REL_CATALOG_OVERRIDES_LOCAL_JSON,
         default_pointer_prefix: "/",
         il_boundary: "CompiledSSOT + AdminSparseOverride",
         sys_daemon_readable: false,
@@ -730,4 +730,33 @@ pub fn build_domain_inventory(
         });
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::TempSandboxDir;
+
+    #[test]
+    fn config_domain_specs_cover_all_ids_with_canonical_paths() {
+        assert_eq!(CONFIG_DOMAIN_SPECS.len(), ConfigDomainId::ALL.len());
+        for dom in ConfigDomainId::ALL {
+            let spec = domain_spec(dom);
+            assert_eq!(spec.id, dom.id());
+            assert_eq!(ConfigDomainId::parse(dom.id()).ok(), Some(dom));
+            assert!(
+                !spec.base_file.is_empty() || !spec.overlay_file.is_empty(),
+                "domain `{}` missing both base_file and overlay_file",
+                spec.id
+            );
+        }
+        let Ok(sb) = TempSandboxDir::create("maint_cfg_plane_inv") else {
+            return;
+        };
+        let rows = build_domain_inventory(sb.path(), Some(sb.path()));
+        assert_eq!(rows.len(), ConfigDomainId::ALL.len());
+        assert!(rows
+            .iter()
+            .any(|r| r.id == "governance_ssot" && r.base_path == "compiled-in://ssot"));
+    }
 }

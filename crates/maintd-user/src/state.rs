@@ -1080,3 +1080,52 @@ impl DaemonRuntimeState {
         let _ = Ordering::AcqRel;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maint_core::TempSandboxDir;
+
+    #[test]
+    fn write_user_state_snapshot_and_bootstrap_load_work_in_sandbox() {
+        let Ok(sb) = TempSandboxDir::create("maintd_user_state_test") else {
+            return;
+        };
+        let state_p = sb.path().join("daemon-user-state.json");
+        let snap = UserStateSnap {
+            uptime_sec: 12,
+            status: "running",
+            proxy_active: false,
+            proxy_online: Some(false),
+            last_exit_ip: "",
+            target_win_tz: None,
+            boot_time_utc: "2026-12-12T00:00:00Z",
+            clean_shutdown: false,
+            last_clean_shutdown_utc: None,
+            last_wake_utc: None,
+            unclean_restart_detected: false,
+            config_generation: 1,
+            ports_generation: 2,
+            aux_generation: 3,
+            hot_reload_lkg: true,
+            last_reload_error: None,
+            telemetry_digest_enabled: true,
+            telemetry_push_seq: 9,
+            telemetry_push_endpoint: Some("http://127.0.0.1:0"),
+            telemetry_pipe_name: None,
+            https_probe: None,
+            monitored_tasks: &[],
+            companions: &[],
+        };
+        write_user_state_snapshot(&state_p, &snap);
+        let raw = std::fs::read_to_string(&state_p).unwrap_or_default();
+        assert!(raw.contains("\"daemon\": \"maintd-user\""));
+        assert!(raw.contains("\"telemetryPushSeq\": 9"));
+
+        let args = Args::default();
+        let boot = DaemonBootstrapConfig::load(&args, sb.path());
+        assert!(!boot.sup_mutex_name.is_empty());
+        assert!(!boot.user_mutex_name.is_empty());
+        assert!(!boot.wake_ev_name.is_empty());
+    }
+}

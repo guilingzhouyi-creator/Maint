@@ -36,6 +36,7 @@ pub const FILE_POLICY_JSON: &str = "policy.json";
 pub const FILE_POLICY_LOCAL_JSON: &str = "policy.local.json";
 pub const FILE_NETWORK_JSON: &str = "network.json";
 pub const FILE_NETWORK_LOCAL_JSON: &str = "network.local.json";
+pub const FILE_CATALOG_OVERRIDES_JSON: &str = "catalog-overrides.json";
 pub const FILE_CATALOG_OVERRIDES_LOCAL_JSON: &str = "catalog-overrides.local.json";
 pub const FILE_AGENT_CATALOG_JSON: &str = "agent-catalog.json";
 pub const FILE_AGENT_CATALOG_LOCAL_JSON: &str = "agent-catalog.local.json";

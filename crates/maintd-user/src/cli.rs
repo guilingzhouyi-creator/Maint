@@ -145,3 +145,58 @@ pub(crate) fn run_windowless_maint_exec(
         Err(_) => 1,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn args_parse_covers_flags_help_version_and_bg_exec() {
+        let parsed = Args::try_parse_from([
+            "maintd-user.exe",
+            "--once",
+            "--dry-run",
+            "--skip-governor",
+            "--home",
+            r"C:\Maint",
+            "--root-dir",
+            r"C:\Root",
+            "--bg-exec",
+            "audit",
+            "--scope",
+            "Quick",
+        ]);
+        assert!(parsed.is_ok());
+        if let Ok(a) = parsed {
+            assert!(a.once);
+            assert!(a.dry_run);
+            assert!(a.skip_governor);
+            assert_eq!(a.main_dir.as_deref(), Some(Path::new(r"C:\Maint")));
+            assert_eq!(a.root_dir.as_deref(), Some(Path::new(r"C:\Root")));
+            assert!(a.bg_exec);
+            assert_eq!(a.bg_args, vec!["audit", "--scope", "Quick"]);
+        }
+
+        assert!(Args::try_parse_from(["maintd-user.exe", "-V"])
+            .err()
+            .is_some_and(|e| e.contains("maintd-user")));
+        assert!(Args::try_parse_from(["maintd-user.exe", "--help"])
+            .err()
+            .is_some_and(|e| e.contains("--bg-exec")));
+        assert!(Args::try_parse_from(["maintd-user.exe", "--home"]).is_err());
+        assert!(Args::try_parse_from(["maintd-user.exe", "--bogus"]).is_err());
+    }
+
+    #[test]
+    fn run_windowless_maint_exec_rejects_empty_and_missing_exe() {
+        let missing = Path::new(r"Z:\nonexistent-dir\maintd-user.exe");
+        assert_eq!(
+            run_windowless_maint_exec(Some(missing), Path::new("."), &[]),
+            30
+        );
+        assert_eq!(
+            run_windowless_maint_exec(Some(missing), Path::new("."), &["status".to_owned()]),
+            1
+        );
+    }
+}

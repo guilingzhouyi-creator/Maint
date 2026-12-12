@@ -589,6 +589,36 @@ pub fn run_git_preflight(
                 ],
             ),
             (
+                "cargo-clippy-sessions-sqlite",
+                vec![
+                    "clippy",
+                    "-p",
+                    "maint-sessions",
+                    "--no-default-features",
+                    "--features",
+                    "sqlite-sessions",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+            ),
+            (
+                "cargo-clippy-analytics-minimal",
+                vec![
+                    "clippy",
+                    "-p",
+                    "maint-analytics",
+                    "--no-default-features",
+                    "--features",
+                    "telemetry-digest",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ],
+            ),
+            (
                 "cargo-clippy-cli",
                 vec![
                     "clippy",
@@ -1137,9 +1167,11 @@ pub fn run_git_preflight(
                 "rusqlite ",
                 "libsqlite3-sys ",
                 "zstd ",
+                "ruzstd ",
                 "blake3 ",
                 "fastcdc ",
                 "parking_lot ",
+                "regex ",
             ],
         ),
         (
@@ -1163,13 +1195,15 @@ pub fn run_git_preflight(
                 "rusqlite ",
                 "libsqlite3-sys ",
                 "zstd ",
+                "ruzstd ",
                 "blake3 ",
                 "fastcdc ",
                 "parking_lot ",
+                "regex ",
             ],
         ),
         (
-            "maintd-sys",
+            "maintd-sys(all-features)",
             &[
                 "tree",
                 "--locked",
@@ -1189,8 +1223,52 @@ pub fn run_git_preflight(
                 "rusqlite ",
                 "rayon ",
                 "zstd ",
+                "ruzstd ",
                 "blake3 ",
             ],
+        ),
+        (
+            "maintd-sys(mimalloc-alloc)",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maintd-sys",
+                "--features",
+                "mimalloc-alloc",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &[
+                "maint-analytics ",
+                "maint-sessions ",
+                "rusqlite ",
+                "rayon ",
+                "zstd ",
+                "ruzstd ",
+                "blake3 ",
+                "regex ",
+            ],
+        ),
+        (
+            "maint-ops",
+            &[
+                "tree",
+                "--locked",
+                "-p",
+                "maint-ops",
+                "--edges",
+                "normal",
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            &["maint-cli ", "maint-dev ", "ruzstd "],
         ),
         (
             "maint-cli",
@@ -1208,7 +1286,7 @@ pub fn run_git_preflight(
                 "--format",
                 "{p}",
             ],
-            &["parking_lot "],
+            &["maint-dev ", "parking_lot ", "ruzstd "],
         ),
     ];
     let mut tree_violations = Vec::new();
@@ -1243,7 +1321,8 @@ pub fn run_git_preflight(
         skipped: false,
         duration_ms: sw_tree.elapsed().as_millis() as u64,
         detail: if tree_violations.is_empty() {
-            "maint-core/maintd-user/maintd-sys/maint-cli isolation verified".to_owned()
+            "maint-core/maint-analytics/maint-ops/maintd-user/maintd-sys/maint-cli isolation verified"
+                .to_owned()
         } else {
             tree_violations.join("; ")
         },
@@ -1303,6 +1382,9 @@ pub fn run_git_preflight(
             });
         }
     }
+
+    checks.push(check_advisory_ignore_parity(&root));
+    checks.push(check_repo_lf_line_endings(&root));
 
     if check_release_size {
         let sw_sz = Instant::now();
@@ -1594,6 +1676,133 @@ pub fn run_git_push(opts: &GitPushOpts) -> anyhow::Result<GitPushReport> {
     })
 }
 
+fn extract_rustsec_ids(raw: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut rest = raw;
+    while let Some(idx) = rest.find("RUSTSEC-") {
+        let cand = &rest[idx..];
+        let end = cand
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .unwrap_or(cand.len());
+        let token = &cand[..end];
+        if token.len() >= 13 {
+            out.insert(token.to_owned());
+        }
+        rest = &cand[end.max(1)..];
+    }
+    out
+}
+
+fn check_advisory_ignore_parity(repo_root: &Path) -> GitGateCheck {
+    let sw = Instant::now();
+    let files = [
+        ("deny.toml", repo_root.join("deny.toml")),
+        (
+            ".cargo/audit.toml",
+            repo_root.join(".cargo").join("audit.toml"),
+        ),
+        ("osv-scanner.toml", repo_root.join("osv-scanner.toml")),
+    ];
+    let mut sets: Vec<(&str, std::collections::BTreeSet<String>)> = Vec::with_capacity(files.len());
+    for (label, p) in &files {
+        let Ok(raw) = std::fs::read_to_string(p) else {
+            return GitGateCheck {
+                name: "advisory-ignore-parity".to_owned(),
+                ok: false,
+                skipped: false,
+                duration_ms: sw.elapsed().as_millis() as u64,
+                detail: format!("missing or unreadable advisory config `{label}`"),
+            };
+        };
+        sets.push((*label, extract_rustsec_ids(&raw)));
+    }
+    let baseline = &sets[0].1;
+    let mismatches: Vec<String> = sets
+        .iter()
+        .skip(1)
+        .filter(|(_, s)| s != baseline)
+        .map(|(label, s)| format!("{label}={s:?} vs {}={baseline:?}", sets[0].0))
+        .collect();
+    GitGateCheck {
+        name: "advisory-ignore-parity".to_owned(),
+        ok: mismatches.is_empty(),
+        skipped: false,
+        duration_ms: sw.elapsed().as_millis() as u64,
+        detail: if mismatches.is_empty() {
+            format!(
+                "deny.toml/.cargo/audit.toml/osv-scanner.toml aligned ({} ignored id(s))",
+                baseline.len()
+            )
+        } else {
+            format!("advisory ignore drift: {}", mismatches.join("; "))
+        },
+    }
+}
+
+fn check_repo_lf_line_endings(repo_root: &Path) -> GitGateCheck {
+    let sw = Instant::now();
+    let mut stack = vec![repo_root.to_path_buf()];
+    let mut bad = Vec::new();
+    let mut checked = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let p = ent.path();
+            if p.is_dir() {
+                let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if crate::should_skip_repo_scan_dir(name) {
+                    continue;
+                }
+                if let Ok(rel) = p.strip_prefix(repo_root) {
+                    let rel_unix = rel.to_string_lossy().replace('\\', "/");
+                    if rel_unix == "fuzz/target" {
+                        continue;
+                    }
+                }
+                stack.push(p);
+                continue;
+            }
+            let Ok(rel) = p.strip_prefix(repo_root) else {
+                continue;
+            };
+            let rel_unix = rel.to_string_lossy().replace('\\', "/");
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if fname.ends_with(".local.json") || fname == ".mcp.json" {
+                continue;
+            }
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+            let is_hook = rel_unix.starts_with(".githooks/");
+            let is_lf_ext = crate::LF_ENFORCED_EXTS
+                .iter()
+                .any(|e| ext.eq_ignore_ascii_case(e));
+            let is_lf_root = crate::LF_ENFORCED_ROOT_NAMES.contains(&fname);
+            if !(is_hook || is_lf_ext || is_lf_root) {
+                continue;
+            }
+            checked += 1;
+            if let Ok(bytes) = std::fs::read(&p) {
+                if bytes.windows(2).any(|w| w == b"\r\n") {
+                    bad.push(rel_unix);
+                }
+            }
+        }
+    }
+    bad.sort();
+    GitGateCheck {
+        name: "lf-line-endings".to_owned(),
+        ok: bad.is_empty(),
+        skipped: false,
+        duration_ms: sw.elapsed().as_millis() as u64,
+        detail: if bad.is_empty() {
+            format!("{checked} LF-enforced files verified (0 CRLF)")
+        } else {
+            format!("CRLF found in LF-enforced files: {}", bad.join(", "))
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1690,5 +1899,39 @@ mod tests {
             }
         )
         .is_err());
+    }
+
+    #[test]
+    fn advisory_parity_and_lf_checks_enforce_unified_configs() {
+        let Ok(sb) = maint_core::TempSandboxDir::create("maint_git_parity_lf") else {
+            return;
+        };
+        let r = sb.path();
+        assert!(std::fs::create_dir_all(r.join(".cargo")).is_ok());
+        assert!(std::fs::create_dir_all(r.join(".githooks")).is_ok());
+        assert!(std::fs::create_dir_all(r.join("crates")).is_ok());
+        assert!(std::fs::write(r.join("deny.toml"), "ignore = [\"RUSTSEC-2026-0543\"]\n").is_ok());
+        assert!(std::fs::write(
+            r.join(".cargo/audit.toml"),
+            "ignore = [\"RUSTSEC-2026-0543\"]\n"
+        )
+        .is_ok());
+        assert!(std::fs::write(r.join("osv-scanner.toml"), "id = \"RUSTSEC-2026-0543\"\n").is_ok());
+        assert!(std::fs::write(r.join("crates/ok.rs"), "pub fn ok() {}\n").is_ok());
+        assert!(std::fs::write(r.join(".githooks/pre-commit"), "#!/bin/sh\n").is_ok());
+
+        let adv_ok = check_advisory_ignore_parity(r);
+        assert!(adv_ok.ok, "{}", adv_ok.detail);
+        let lf_ok = check_repo_lf_line_endings(r);
+        assert!(lf_ok.ok, "{}", lf_ok.detail);
+
+        // Drift in osv-scanner.toml and CRLF in .rs must both fail closed.
+        assert!(std::fs::write(r.join("osv-scanner.toml"), "id = \"RUSTSEC-2099-0001\"\n").is_ok());
+        assert!(!check_advisory_ignore_parity(r).ok);
+
+        assert!(std::fs::write(r.join("crates/bad.rs"), "pub fn bad() {}\r\n").is_ok());
+        let lf_bad = check_repo_lf_line_endings(r);
+        assert!(!lf_bad.ok);
+        assert!(lf_bad.detail.contains("bad.rs"));
     }
 }

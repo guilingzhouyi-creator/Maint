@@ -76,7 +76,7 @@ impl<'a> HomePaths<'a> {
 
     #[must_use]
     pub fn catalog_overrides(self) -> PathBuf {
-        self.config_dir().join("catalog-overrides.json")
+        self.config_dir().join(FILE_CATALOG_OVERRIDES_JSON)
     }
 
     #[must_use]

@@ -169,27 +169,7 @@ pub(super) fn collect_repo_scan_files(
             let p = ent.path();
             if p.is_dir() {
                 let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                let skip = matches!(
-                    name,
-                    "target"
-                        | ".git"
-                        | "dist"
-                        | "corpus"
-                        | "artifacts"
-                        | "coverage"
-                        | ".coverage"
-                        | "llvm-cov-target"
-                        | "node_modules"
-                        | ".venv"
-                        | "venv"
-                        | "__pycache__"
-                        | "logs"
-                        | "reports"
-                        | "quarantine"
-                        | "parity-tmp"
-                ) || name.starts_with("mutants.out")
-                    || name.starts_with("target-");
-                if !skip {
+                if !crate::should_skip_repo_scan_dir(name) {
                     stack.push(p);
                 }
             } else if let Some(ext) = p.extension().and_then(|s| s.to_str()) {

@@ -8,6 +8,7 @@ use maint_core::config::catalog::{
     FILE_CATALOG_OVERRIDES_LOCAL_JSON, FILE_DNS_DOH_CONFIG_JSON, FILE_DOCS_CONTRACT_JSON,
     FILE_LOGGING_POLICY_JSON, FILE_LOGGING_POLICY_LOCAL_JSON, FILE_NETWORK_JSON,
     FILE_NETWORK_LOCAL_JSON, FILE_POLICY_JSON, FILE_POLICY_LOCAL_JSON,
+    FILE_THIRD_PARTY_EXTENSIONS_JSON,
 };
 use maint_core::config::{merge_json_overlay, LoggingPolicy};
 use maint_core::config_plane::global_config_plane_pool;
@@ -349,7 +350,7 @@ pub fn config_doctor(main_dir: &Path, out_dir: &Path, fix: bool, approve: bool) 
     );
     scan_config_dir_hygiene(
         &op.config_dir(),
-        &BTreeSet::from(["third-party-extensions.json"]),
+        &BTreeSet::from([FILE_THIRD_PARTY_EXTENSIONS_JSON]),
         out_dir,
         mutated,
         &mut pending,

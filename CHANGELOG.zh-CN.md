@@ -6,6 +6,12 @@
 
 ## [Unreleased]
 
+### 架构与变更（Changed）
+- **统一配置 SSOT 常量、预检门禁对齐与守护/Win32 单测补强（`maint-core`、`maint-ops`、`maint-dev`、`maintd-user`、`maintd-sys`、`maint-win32`）**：
+  - 将 `ConfigDomainSpec`、`HomePaths::catalog_overrides` 与 `config_doctor` 中的残留配置路径/文件名字符串统一收敛至 `maint_core::config::catalog` 常量（`FILE_CATALOG_OVERRIDES_JSON`、`REL_*`、`FILE_THIRD_PARTY_EXTENSIONS_JSON`）。
+  - 将 `maint-dev git preflight` 与 `justfile` / `.github/workflows/ci.yml` 彻底对齐：升级至 `8` 矩阵 Clippy 与 `8` 条 `cargo tree --locked --edges normal` 依赖隔离校验，抽出共享 `should_skip_repo_scan_dir` 目录过滤表，并新增三端安全公告忽略一致性检查（`advisory-ignore-parity`）与原生 `lf-line-endings` 校验。
+  - 在 `maintd-user`（`cli`、`state`）、`maintd-sys`（`cli`）、`maint-win32`（`pal_ports`、`services`）、`maint-core`（`config_plane`）与 `maint-dev`（`git`）补充纯沙箱单元测试。
+
 ## [2.5.0] - 2026-12-12
 
 ### 新增能力（Added）

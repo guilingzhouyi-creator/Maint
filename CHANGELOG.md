@@ -7,6 +7,12 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+- **Unified Config SSOT, Preflight Gate Parity & Daemon/Win32 Test Coverage (`maint-core`, `maint-ops`, `maint-dev`, `maintd-user`, `maintd-sys`, `maint-win32`)**:
+  - Replaced remaining literal config relative paths across `ConfigDomainSpec`, `HomePaths::catalog_overrides`, and `config_doctor` with `maint_core::config::catalog` constants (`FILE_CATALOG_OVERRIDES_JSON`, `REL_*`, `FILE_THIRD_PARTY_EXTENSIONS_JSON`).
+  - Aligned `maint-dev git preflight` with `justfile` and `.github/workflows/ci.yml` across 8-matrix Clippy, all 8 `cargo tree --locked --edges normal` isolation assertions, shared repo scan/LF helpers (`should_skip_repo_scan_dir`), `advisory-ignore-parity` (`deny.toml` / `.cargo/audit.toml` / `osv-scanner.toml`), and native Rust `lf-line-endings` validation.
+  - Added deterministic sandbox unit tests across `maintd-user` (`cli`, `state`), `maintd-sys` (`cli`), `maint-win32` (`pal_ports`, `services`), `maint-core` (`config_plane`), and `maint-dev` (`git`).
+
 ## [2.5.0] - 2026-12-12
 
 ### Added

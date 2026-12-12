@@ -175,3 +175,41 @@ impl KernelPathProbePort for Win32KernelProbePort {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn win32_kernel_probe_port_probes_sandbox_files_and_trees() {
+        init_win32_pal_ports();
+        let Ok(tmp) = tempfile::tempdir() else {
+            return;
+        };
+        let sub = tmp.path().join("nested");
+        assert!(std::fs::create_dir_all(&sub).is_ok());
+        let file_p = sub.join("sample.txt");
+        assert!(std::fs::write(&file_p, b"hello-pal").is_ok());
+
+        let port = &WIN32_KERNEL_PROBE_PORT;
+        let st = port.stat_file_physical(&file_p);
+        assert_eq!(st.logical, 9);
+        assert!(!port.is_file_locked(&file_p));
+        assert!(!port.sqlite_has_active_sidecar(&file_p));
+
+        let dir_st = port.get_dir_stats(tmp.path(), false);
+        assert_eq!(dir_st.file_count, 1);
+        assert_eq!(dir_st.logical_bytes, 9);
+
+        let mut seen = Vec::new();
+        port.walk_tree(tmp.path(), true, Some(4), &mut |ent| {
+            seen.push((ent.name.to_owned(), ent.is_dir));
+        });
+        assert!(seen.iter().any(|(n, is_dir)| n == "nested" && *is_dir));
+        assert!(seen.iter().any(|(n, is_dir)| n == "sample.txt" && !*is_dir));
+
+        assert!(port.filetime_to_utc(0).is_none());
+        assert!(port.filetime_to_utc(133_000_000_000_000_000).is_some());
+        assert_eq!(port.decode_cli_bytes(b"utf8-ok"), "utf8-ok");
+    }
+}

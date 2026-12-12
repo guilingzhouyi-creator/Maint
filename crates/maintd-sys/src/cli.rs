@@ -107,3 +107,52 @@ pub(crate) fn verify_admin_or_exit(self_test: bool) -> bool {
 pub(crate) fn verify_admin_or_exit() -> bool {
     is_current_process_admin()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maint_core::config::NetworkConfig;
+    use std::path::Path;
+
+    #[test]
+    fn sys_args_parse_and_resolve_proxy_root() {
+        let parsed = Args::try_parse_from([
+            "maintd-sys.exe",
+            "--once",
+            "--skip-doh",
+            "--bg-doh-nudge",
+            "--home",
+            r"C:\Maint",
+            "--root-dir",
+            r"C:\Proxy",
+        ]);
+        assert!(parsed.is_ok());
+        if let Ok(a) = parsed {
+            assert!(a.once);
+            assert!(a.skip_doh);
+            assert!(a.bg_doh_nudge);
+            assert_eq!(a.main_dir.as_deref(), Some(Path::new(r"C:\Maint")));
+            assert_eq!(a.root_dir.as_deref(), Some(Path::new(r"C:\Proxy")));
+        }
+
+        assert!(Args::try_parse_from(["maintd-sys.exe", "-V"])
+            .err()
+            .is_some_and(|e| e.contains("maintd-sys")));
+        assert!(Args::try_parse_from(["maintd-sys.exe", "-h"])
+            .err()
+            .is_some_and(|e| e.contains("--bg-doh-nudge")));
+        assert!(Args::try_parse_from(["maintd-sys.exe", "--root-dir"]).is_err());
+        assert!(Args::try_parse_from(["maintd-sys.exe", "--invalid"]).is_err());
+
+        let mut net = NetworkConfig::default();
+        net.profile.proxy_root = r"C:\FallbackProxy".to_owned();
+        assert_eq!(
+            resolve_proxy_root(Some(PathBuf::from(r"C:\Override")), &net),
+            PathBuf::from(r"C:\Override")
+        );
+        assert_eq!(
+            resolve_proxy_root(None, &net),
+            PathBuf::from(r"C:\FallbackProxy")
+        );
+    }
+}
