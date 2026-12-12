@@ -293,11 +293,28 @@ pub fn verify_stripped_pe32_plus(path: &Path) -> Result<PeAuditInfo> {
     Ok(info)
 }
 
-fn contains_split_marker(bytes: &[u8], prefix: &[u8], suffix: &[u8]) -> bool {
-    let Some(&first) = prefix.first() else {
+const PE_MARKER_XOR: u8 = 0x5A;
+
+const fn xor_encode<const N: usize>(plain: &[u8; N]) -> [u8; N] {
+    let mut out = [0u8; N];
+    let mut i = 0;
+    while i < N {
+        out[i] = plain[i] ^ PE_MARKER_XOR;
+        i += 1;
+    }
+    out
+}
+
+const fn xor_decode_len(masked: &[u8]) -> usize {
+    masked.len()
+}
+
+fn contains_xor_marker(bytes: &[u8], masked: &[u8]) -> bool {
+    let Some(&first_masked) = masked.first() else {
         return false;
     };
-    let total = prefix.len() + suffix.len();
+    let first = first_masked ^ PE_MARKER_XOR;
+    let total = xor_decode_len(masked);
     if bytes.len() < total {
         return false;
     }
@@ -308,8 +325,10 @@ fn contains_split_marker(bytes: &[u8], prefix: &[u8], suffix: &[u8]) -> bool {
             break;
         };
         let pos = i + rel;
-        if bytes[pos..pos + prefix.len()] == *prefix
-            && bytes[pos + prefix.len()..pos + total] == *suffix
+        if bytes[pos..pos + total]
+            .iter()
+            .zip(masked.iter())
+            .all(|(&b, &m)| (b ^ PE_MARKER_XOR) == m)
         {
             return true;
         }
@@ -318,34 +337,45 @@ fn contains_split_marker(bytes: &[u8], prefix: &[u8], suffix: &[u8]) -> bool {
     false
 }
 
-/// Inspect raw PE bytes and reject leaked `testing` harness/mock/self-test markers.
-/// Needles are split across `(prefix, suffix)` pairs so this scanner does not embed contiguous marker literals in `.rdata`.
-pub fn inspect_prod_pe_markers(bytes: &[u8], label: &str, is_daemon: bool) -> Result<()> {
-    const COMMON_MARKERS: &[(&[u8], &[u8])] = &[
-        (b"pal::", b"testing"),
-        (b"Fake", b"FileSystem"),
-        (b"Fake", b"Registry"),
-        (b"Fixed", b"ClockPort"),
-        (b"Vec", b"StreamSink"),
-    ];
-    const DAEMON_MARKERS: &[(&[u8], &[u8])] = &[(b"--self", b"-test"), (b"mock_", b"state")];
+fn decode_xor_marker(masked: &[u8]) -> String {
+    let decoded: Vec<u8> = masked.iter().map(|&b| b ^ PE_MARKER_XOR).collect();
+    String::from_utf8_lossy(&decoded).into_owned()
+}
 
-    for &(pre, suf) in COMMON_MARKERS {
-        if contains_split_marker(bytes, pre, suf) {
+const M_PAL_TESTING: &[u8] = &xor_encode(b"pal::testing");
+const M_FAKE_FS: &[u8] = &xor_encode(b"FakeFileSystem");
+const M_FAKE_REG: &[u8] = &xor_encode(b"FakeRegistry");
+const M_FIXED_CLOCK: &[u8] = &xor_encode(b"FixedClockPort");
+const M_VEC_SINK: &[u8] = &xor_encode(b"VecStreamSink");
+const M_SELF_TEST: &[u8] = &xor_encode(b"--self-test");
+const M_MOCK_STATE: &[u8] = &xor_encode(b"mock_state");
+
+/// Inspect raw PE bytes and reject leaked `testing` harness/mock/self-test markers.
+/// Needles are XOR-encoded at compile time so LLVM/LLD literal pooling cannot emit contiguous marker bytes in `.rdata`.
+pub fn inspect_prod_pe_markers(bytes: &[u8], label: &str, is_daemon: bool) -> Result<()> {
+    const COMMON_MARKERS: &[&[u8]] = &[
+        M_PAL_TESTING,
+        M_FAKE_FS,
+        M_FAKE_REG,
+        M_FIXED_CLOCK,
+        M_VEC_SINK,
+    ];
+    const DAEMON_MARKERS: &[&[u8]] = &[M_SELF_TEST, M_MOCK_STATE];
+
+    for &masked in COMMON_MARKERS {
+        if contains_xor_marker(bytes, masked) {
             return Err(MaintError::InvalidConfig(format!(
-                "Production PE `{label}` leaked test/mock marker `{}{}`",
-                String::from_utf8_lossy(pre),
-                String::from_utf8_lossy(suf),
+                "Production PE `{label}` leaked test/mock marker `{}`",
+                decode_xor_marker(masked),
             )));
         }
     }
     if is_daemon {
-        for &(pre, suf) in DAEMON_MARKERS {
-            if contains_split_marker(bytes, pre, suf) {
+        for &masked in DAEMON_MARKERS {
+            if contains_xor_marker(bytes, masked) {
                 return Err(MaintError::InvalidConfig(format!(
-                    "Production daemon PE `{label}` leaked test marker `{}{}`",
-                    String::from_utf8_lossy(pre),
-                    String::from_utf8_lossy(suf),
+                    "Production daemon PE `{label}` leaked test marker `{}`",
+                    decode_xor_marker(masked),
                 )));
             }
         }
