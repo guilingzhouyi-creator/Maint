@@ -126,14 +126,15 @@ pub(super) fn resolve_audit_policy(
 
 pub(super) fn emit_audit_summary_frame(sink: Option<&mut dyn StreamSink>, res: &AuditRunResult) {
     if let Some(s) = sink {
-        let sum_val = serde_json::from_str::<Value>(&res.agent_summary_json).unwrap_or_else(|_| {
-            serde_json::json!({
-                "ok": res.exit_code == 0,
-                "exitCode": res.exit_code,
-                "verdict": res.verdict,
-                "reportJsonPath": res.report_json_path.display().to_string(),
-            })
-        });
+        let sum_val = maint_core::from_json_bytes::<Value>(res.agent_summary_json.as_bytes())
+            .unwrap_or_else(|_| {
+                serde_json::json!({
+                    "ok": res.exit_code == 0,
+                    "exitCode": res.exit_code,
+                    "verdict": res.verdict,
+                    "reportJsonPath": res.report_json_path.display().to_string(),
+                })
+            });
         let _ = s.emit_frame_value(StreamFrameKind::Summary, &sum_val);
     }
 }

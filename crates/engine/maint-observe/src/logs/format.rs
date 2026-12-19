@@ -275,5 +275,5 @@ pub fn format_logs_agent_summary(an: &LogAnalyticsReport, op_id: &str) -> String
 #[must_use]
 pub fn format_logs_agent_summary_value(an: &LogAnalyticsReport, op_id: &str) -> Value {
     let raw = format_logs_agent_summary(an, op_id);
-    serde_json::from_str(&raw).unwrap_or(Value::Null)
+    maint_core::from_json_bytes(raw.as_bytes()).unwrap_or(Value::Null)
 }

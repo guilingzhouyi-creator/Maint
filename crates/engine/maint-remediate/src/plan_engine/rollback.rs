@@ -41,7 +41,8 @@ pub fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool) -> Re
         path: plan_path.to_path_buf(),
         source,
     })?;
-    let hdr: PlanHeaderRef = serde_json::from_str(maint_core::strip_utf8_bom(&raw))?;
+    let hdr: PlanHeaderRef =
+        maint_core::from_json_bytes(maint_core::strip_utf8_bom(&raw).as_bytes())?;
     let plan_id = hdr
         .plan_id
         .as_deref()
@@ -95,7 +96,8 @@ pub fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool) -> Re
         }));
     }
     let rec_raw = fs::read_to_string(&receipt_path)?;
-    let receipt: RollbackReceipt = serde_json::from_str(maint_core::strip_utf8_bom(&rec_raw))?;
+    let receipt: RollbackReceipt =
+        maint_core::from_json_bytes(maint_core::strip_utf8_bom(&rec_raw).as_bytes())?;
     let mut results = Vec::new();
     let mut restored_cnt = 0usize;
     let mut remaining = Vec::new();

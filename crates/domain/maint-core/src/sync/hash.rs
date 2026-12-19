@@ -81,6 +81,17 @@ impl Sha256Writer {
     }
 }
 
+/// Serialize `value` as canonical JSON into a streaming SHA-256 via `&mut dyn Write`
+/// so callers share a single `serde_json::Serializer<&mut dyn Write>` instantiation.
+pub fn sha256_json_canonical<T: serde::Serialize + ?Sized>(
+    value: &T,
+) -> serde_json::Result<String> {
+    let mut writer = Sha256Writer::new();
+    let dst: &mut dyn std::io::Write = &mut writer;
+    serde_json::to_writer(dst, value)?;
+    Ok(writer.finalize_hex())
+}
+
 impl std::io::Write for Sha256Writer {
     #[inline]
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {

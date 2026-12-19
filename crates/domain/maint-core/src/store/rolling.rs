@@ -13,6 +13,14 @@ use super::cache::{
 };
 use super::{compact_tail_slice, for_each_nonempty_jsonl_line, scan_tail_jsonl_bytes_rev};
 
+static ROLLING_BUF_POOL: std::sync::OnceLock<crate::pool::ByteBufferPool> =
+    std::sync::OnceLock::new();
+
+#[inline]
+fn rolling_buf_pool() -> &'static crate::pool::ByteBufferPool {
+    ROLLING_BUF_POOL.get_or_init(|| crate::pool::ByteBufferPool::new(256 * 1024, 2))
+}
+
 #[inline]
 pub(super) fn write_bytes_line_single_syscall(f: &mut File, bytes: &[u8]) -> std::io::Result<()> {
     if bytes.len() < 512 {
@@ -73,14 +81,16 @@ pub(super) fn append_raw_bytes_capped_inner(
         max_rows.saturating_add(compaction_slack)
     };
     let cache_key = row_cache_key(path);
-    let mut raw_bytes: Option<Vec<u8>> = None;
+    let mut pooled_raw: Option<crate::pool::PooledByteBuf<'_>> = None;
+    let mut heap_raw: Option<Vec<u8>> = None;
     if let Ok(mut f) = OpenOptions::new().read(true).write(true).open(path)
         && let Ok(meta) = f.metadata()
     {
         let len = meta.len();
         let mtime_ns = meta_mtime_ns(&meta);
         if len > 0 {
-            if let Some(cached_rows) = cached_row_count(cache_key, len, mtime_ns)
+            let cached_rows_opt = cached_row_count(cache_key, len, mtime_ns);
+            if let Some(cached_rows) = cached_rows_opt
                 && cached_rows > 0
                 && (append_cap == 0 || cached_rows < append_cap)
             {
@@ -105,13 +115,19 @@ pub(super) fn append_raw_bytes_capped_inner(
                     return Ok(new_rows);
                 }
             }
+            let known_at_cap =
+                append_cap > 0 && cached_rows_opt.is_some_and(|rows| rows >= append_cap);
 
-            if len <= 64 * 1024 {
-                let mut pooled = crate::pool::global_io_buffer_pool().acquire();
+            if len <= 512 * 1024 {
+                let mut pooled = rolling_buf_pool().acquire();
                 pooled.clear();
+                let need = (len as usize).saturating_add(1);
+                let cap = pooled.capacity();
+                if cap < need {
+                    pooled.reserve(need - cap);
+                }
                 if f.read_to_end(&mut pooled).is_ok() {
-                    let ends_lf = pooled.last().copied() == Some(b'\n');
-                    if ends_lf {
+                    if !known_at_cap && pooled.last().copied() == Some(b'\n') {
                         let mut lf_count = 0usize;
                         let mut exceeded = false;
                         for _ in memchr::memchr_iter(b'\n', &pooled) {
@@ -136,13 +152,12 @@ pub(super) fn append_raw_bytes_capped_inner(
                             return Ok(new_rows);
                         }
                     }
-                    raw_bytes = Some(pooled.to_vec());
+                    pooled_raw = Some(pooled);
                 }
             } else if len <= 4 * 1024 * 1024 {
                 let mut content = Vec::with_capacity(len as usize + 1);
                 if f.read_to_end(&mut content).is_ok() {
-                    let ends_lf = content.last().copied() == Some(b'\n');
-                    if ends_lf {
+                    if !known_at_cap && content.last().copied() == Some(b'\n') {
                         let mut lf_count = 0usize;
                         let mut exceeded = false;
                         for _ in memchr::memchr_iter(b'\n', &content) {
@@ -167,14 +182,14 @@ pub(super) fn append_raw_bytes_capped_inner(
                             return Ok(new_rows);
                         }
                     }
-                    raw_bytes = Some(content);
+                    heap_raw = Some(content);
                 }
             } else {
                 let mut last_byte = [0u8; 1];
                 let ends_lf = f.seek(SeekFrom::End(-1)).is_ok()
                     && f.read_exact(&mut last_byte).is_ok()
                     && last_byte[0] == b'\n';
-                if ends_lf && f.seek(SeekFrom::Start(0)).is_ok() {
+                if !known_at_cap && ends_lf && f.seek(SeekFrom::Start(0)).is_ok() {
                     let mut lf_count = 0usize;
                     let mut buf = crate::pool::global_io_buffer_pool().acquire();
                     while let Ok(n) = f.read(&mut buf) {
@@ -204,8 +219,21 @@ pub(super) fn append_raw_bytes_capped_inner(
             }
         }
     }
-    let raw_bytes = raw_bytes.unwrap_or_else(|| fs::read(path).unwrap_or_default());
-    let (tail_slice, existing_rows) = compact_tail_slice(&raw_bytes, max_rows.saturating_sub(1));
+    let fallback_raw = if pooled_raw.is_none() && heap_raw.is_none() {
+        Some(fs::read(path).unwrap_or_default())
+    } else {
+        None
+    };
+    let raw_bytes: &[u8] = if let Some(ref p) = pooled_raw {
+        p.as_slice()
+    } else if let Some(ref h) = heap_raw {
+        h.as_slice()
+    } else if let Some(ref fb) = fallback_raw {
+        fb.as_slice()
+    } else {
+        &[]
+    };
+    let (tail_slice, existing_rows) = compact_tail_slice(raw_bytes, max_rows.saturating_sub(1));
     let tail_sep: &[u8] = if !tail_slice.is_empty() && !tail_slice.ends_with(b"\n") {
         b"\n"
     } else {
@@ -325,9 +353,15 @@ where
         } else {
             items
         };
-        let mut buf = Vec::with_capacity(slice.len().saturating_mul(160));
+        let mut buf = rolling_buf_pool().acquire();
+        buf.clear();
+        let target_cap = slice.len().saturating_mul(160).min(512 * 1024);
+        let cap = buf.capacity();
+        if cap < target_cap {
+            buf.reserve(target_cap - cap);
+        }
         for item in slice {
-            serde_json::to_writer(&mut buf, item)?;
+            serde_json::to_writer(&mut *buf, item)?;
             buf.push(b'\n');
         }
         write_raw_lines_buf(&self.path, &buf, slice.len())

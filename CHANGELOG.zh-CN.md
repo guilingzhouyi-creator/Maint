@@ -6,6 +6,18 @@
 
 ## [Unreleased]
 
+### Added
+- `maint-dev`、`.githooks/` 与 `.github/workflows/`：新增统一 `commit_spec` 单一权威校验引擎（`CS001`–`CS012`、必填 scope、移除旧 `sec` 别名、空行、结构化正文、`Verification:` 结果状态、PR 正文与注解标签校验）、双轨路由与原子压缩合入 `maint-dev git route` / `git check-range` / `git integrate`，以及 `maint-dev release readiness` / `release cut-tag` 与双语规范文档（`docs/commit-and-release-standard.{md,zh-CN.md}`）。
+
+### Changed
+- `.github/workflows/{pr-review,security-audit,release}.yml` 与 `.githooks/{commit-msg,pre-push}`：在 `compat-sarif-review` 中复用 `maint-dev.exe` 执行 PR 正文与提交区间校验，钩子兼容 `CARGO_TARGET_DIR` 并阻断超规模/高危直推 `main`，`release.yml` 补齐 `origin/main` 祖先可达、双语 `CHANGELOG*.md`、标签正文校验、SHA-256 逐文件复核与发布后资产校验。
+
+### Fixed
+- `maint-ops/verify`：移除已废弃的 `--no-external` 参数，并将 `verify-prod` 断言对齐至 `schemaVersion: "5.0"`（`report logs`）与 `"2.0"`（`report memory-file-cache`）。
+
+### Performance
+- `maint-protocol`、`maint-core`、`maint-remediate`、`maint-ops` 与 `maint-cli`：将 7 份静态 Draft 2020-12 JSON Schema（`assets/config_schema/*.json`）与 Open Bus 资源模板迁出 `json!({...})` 宏并改为紧凑 `OnceLock` 缓存，新增 `sha256_json_canonical`（`&mut dyn Write`）消除重复 `Serializer` 单态化，owned `serde_json::from_str` 统一收敛至 `from_slice`，拆分 `execute_companion_report` 为 `#[inline(never)]` 子处理器，并将生产 `maint.exe` 切换至 Windows 原生分配器（保留可选 `mimalloc-alloc`），本地 Stripped fat-LTO `maint.exe` 净减 `427,520 B`（`10,155,008` → `9,727,488 B`，冷启动全面提速）。
+
 ## [5.0.0] - 2026-12-19
 
 ### Added

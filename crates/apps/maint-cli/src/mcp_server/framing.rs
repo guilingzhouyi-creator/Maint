@@ -224,7 +224,7 @@ pub(super) fn spawn_stdin_reader(
                 if trimmed.is_empty() {
                     continue;
                 }
-                match serde_json::from_str::<Value>(trimmed) {
+                match maint_core::from_json_bytes::<Value>(trimmed.as_bytes()) {
                     Ok(req) => {
                         if req.get("method").and_then(Value::as_str)
                             == Some("notifications/cancelled")

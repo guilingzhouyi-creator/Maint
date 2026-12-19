@@ -126,7 +126,9 @@ pub(super) fn evaluate_agent_and_runtime_constraints(
             .join(maint_core::config::catalog::FILE_RUNTIME_GOVERNOR_STATE_JSON),
     )
     .ok()
-    .and_then(|s| serde_json::from_str::<GovWslState>(maint_core::strip_utf8_bom(&s)).ok())
+    .and_then(|s| {
+        maint_core::from_json_bytes::<GovWslState>(maint_core::strip_utf8_bom(&s).as_bytes()).ok()
+    })
     .map_or(0, |st| st.wsl_idle_streak);
     let idle_probes = or_pos_u32(input.policy.wsl_governor.min_consecutive_idle_probes, 3);
     let max_idle_streak = u64::from(idle_probes) * 2;

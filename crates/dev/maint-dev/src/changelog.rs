@@ -7,7 +7,7 @@ use crate::changelog_gen::{
     classify_bump_from_commits_and_diff, compose_release_body_with_diff,
     compose_release_body_with_diff_localized, extract_unreleased_body, parse_commits_for_changelog,
     parse_git_log_records, summarize_commit_categories,
-    sync_unreleased_section_with_diff_localized, validate_commit_message,
+    sync_unreleased_section_with_diff_localized,
 };
 use crate::hidden_command;
 use crate::release_report::{
@@ -617,12 +617,130 @@ pub fn run_changelog_lint(
 }
 
 pub fn run_changelog_lint_commit(file: &Path) -> anyhow::Result<Value> {
-    let msg = read_utf8_no_bom(file)?;
-    validate_commit_message(&msg)?;
+    let rep =
+        run_commit_spec_lint_file(file, crate::commit_spec::CommitSpecMode::Commit, None, None)?;
+    if !rep.ok {
+        return Err(MaintError::InvalidConfig(format!(
+            "commit message failed unified specification:\n{}",
+            crate::commit_spec::format_violations_summary(&rep)
+        ))
+        .into());
+    }
     Ok(json!({
         "ok": true,
         "file": file.display().to_string(),
+        "report": rep,
     }))
+}
+
+pub fn run_commit_spec_lint_file(
+    file: &Path,
+    mode: crate::commit_spec::CommitSpecMode,
+    title_opt: Option<&str>,
+    version_opt: Option<&str>,
+) -> anyhow::Result<crate::commit_spec::CommitSpecReport> {
+    let msg = std::fs::read_to_string(file)?;
+    let rep = match mode {
+        crate::commit_spec::CommitSpecMode::Commit
+        | crate::commit_spec::CommitSpecMode::SquashMerge => {
+            crate::commit_spec::validate_commit_message_strict(&msg, mode)
+        }
+        crate::commit_spec::CommitSpecMode::PrBody => {
+            let title = title_opt.unwrap_or("").trim();
+            crate::commit_spec::validate_pr_body(title, &msg)
+        }
+        crate::commit_spec::CommitSpecMode::ReleaseTag => {
+            let ver = version_opt.ok_or_else(|| {
+                MaintError::InvalidConfig(
+                    "`--mode release-tag` requires `--version <X.Y.Z>`".to_owned(),
+                )
+            })?;
+            crate::commit_spec::validate_release_tag_message(ver, &msg)
+        }
+    };
+    Ok(rep)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitRangeLintEntry {
+    pub sha: String,
+    pub report: crate::commit_spec::CommitSpecReport,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommitRangeLintReport {
+    pub ok: bool,
+    pub range: String,
+    pub mode: crate::commit_spec::CommitSpecMode,
+    pub checked_count: usize,
+    pub failed_count: usize,
+    pub commits: Vec<CommitRangeLintEntry>,
+}
+
+pub fn run_commit_spec_lint_range(
+    repo_root: &Path,
+    range: &str,
+    mode: crate::commit_spec::CommitSpecMode,
+) -> anyhow::Result<CommitRangeLintReport> {
+    let trimmed = range.trim();
+    let Some((base, head)) = trimmed.split_once("..") else {
+        return Err(MaintError::InvalidConfig(format!(
+            "invalid commit range `{range}`: expected `<BASE>..<HEAD>`"
+        ))
+        .into());
+    };
+    if !crate::git_util::is_safe_git_ref(base) || !crate::git_util::is_safe_git_ref(head) {
+        return Err(MaintError::InvalidConfig(format!(
+            "invalid git ref in commit range `{range}`"
+        ))
+        .into());
+    }
+    let out = hidden_command(maint_core::config::catalog::EXE_GIT)
+        .current_dir(repo_root)
+        .env("LC_ALL", "C")
+        .args(["rev-list", "--no-merges", trimmed])
+        .output()?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "git rev-list `{trimmed}` failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let mut commits = Vec::new();
+    let mut failed_count = 0usize;
+    for sha in String::from_utf8_lossy(&out.stdout).lines() {
+        let sha = sha.trim();
+        if sha.is_empty() {
+            continue;
+        }
+        let msg_out = hidden_command(maint_core::config::catalog::EXE_GIT)
+            .current_dir(repo_root)
+            .env("LC_ALL", "C")
+            .args(["log", "-n", "1", "--format=%B", sha])
+            .output()?;
+        if !msg_out.status.success() {
+            anyhow::bail!("git log `%B` failed for `{sha}`");
+        }
+        let raw_msg = String::from_utf8_lossy(&msg_out.stdout);
+        let rep = crate::commit_spec::validate_commit_message_strict(raw_msg.trim_end(), mode);
+        if !rep.ok {
+            failed_count += 1;
+        }
+        commits.push(CommitRangeLintEntry {
+            sha: sha.to_owned(),
+            report: rep,
+        });
+    }
+    Ok(CommitRangeLintReport {
+        ok: failed_count == 0,
+        range: trimmed.to_owned(),
+        mode,
+        checked_count: commits.len(),
+        failed_count,
+        commits,
+    })
 }
 
 pub fn run_changelog_notes(

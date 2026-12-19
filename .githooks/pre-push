@@ -2,9 +2,9 @@
 # Shift-left pre-push verification gate for Maint (delegates SSOT checks to maint-dev).
 # Options:
 #   PRE_PUSH_MODE=fast|full (default: full)
-#   SKIP_PRE_PUSH_TESTS=1   (skip cargo test/nextest while keeping 5-matrix clippy, doc & contracts)
+#   SKIP_PRE_PUSH_TESTS=1   (disallowed when pushing to refs/heads/main)
 #   CHECK_RELEASE_SIZE=1    (verify target/release/*.exe PE32+ & baseline.json size SLAs)
-#   SKIP_PRE_PUSH=1         (emergency bypass with warning)
+#   SKIP_PRE_PUSH=1         (emergency bypass with warning; avoid on main/tags)
 set -eu
 
 if [ "${SKIP_PRE_PUSH:-0}" = "1" ]; then
@@ -16,8 +16,18 @@ REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 cd "$REPO_ROOT"
 
+MAINT_DEV_EXE=""
+if [ -x "$TARGET_DIR/release-dev/maint-dev.exe" ]; then
+    MAINT_DEV_EXE="$TARGET_DIR/release-dev/maint-dev.exe"
+elif [ -x "$TARGET_DIR/release/maint-dev.exe" ]; then
+    MAINT_DEV_EXE="$TARGET_DIR/release/maint-dev.exe"
+elif [ -x "$TARGET_DIR/debug/maint-dev.exe" ]; then
+    MAINT_DEV_EXE="$TARGET_DIR/debug/maint-dev.exe"
+fi
+
 # 1. Inspect pushed refs from stdin: <local ref> <local sha> <remote ref> <remote sha>
 TAG_COUNT=0
+PUSHING_MAIN=0
 ZERO_OID="0000000000000000000000000000000000000000"
 while IFS=' ' read -r LOCAL_REF LOCAL_SHA REMOTE_REF REMOTE_SHA; do
     [ -z "${LOCAL_REF:-}" ] && continue
@@ -25,42 +35,77 @@ while IFS=' ' read -r LOCAL_REF LOCAL_SHA REMOTE_REF REMOTE_SHA; do
         echo "pre-push: refusing remote release tag deletion ($REMOTE_REF)" >&2
         exit 1
     fi
+    if [ "$REMOTE_REF" = "refs/heads/main" ] && [ "$LOCAL_SHA" != "$ZERO_OID" ]; then
+        PUSHING_MAIN=1
+        if [ "${SKIP_PRE_PUSH_TESTS:-0}" = "1" ]; then
+            echo "pre-push: SKIP_PRE_PUSH_TESTS=1 is forbidden when pushing to refs/heads/main" >&2
+            exit 1
+        fi
+        if [ "$REMOTE_SHA" != "$ZERO_OID" ]; then
+            if [ -n "$MAINT_DEV_EXE" ]; then
+                "$MAINT_DEV_EXE" changelog lint-commit --mode squash --range "${REMOTE_SHA}..${LOCAL_SHA}" --format human
+                ROUTE_JSON="$("$MAINT_DEV_EXE" git route --base "$REMOTE_SHA" --head "$LOCAL_SHA" --format json)"
+                if ! printf '%s' "$ROUTE_JSON" | grep -q '"okForLocalMain"[[:space:]]*:[[:space:]]*true'; then
+                    echo "pre-push: refusing direct push to main; diff exceeds local-main limits (open a PR instead):" >&2
+                    echo "$ROUTE_JSON" >&2
+                    exit 1
+                fi
+            else
+                for sha in $(git rev-list --no-merges "${REMOTE_SHA}..${LOCAL_SHA}"); do
+                    TMP_MSG="$(mktemp)"
+                    git log -n 1 --format=%B "$sha" > "$TMP_MSG"
+                    SKIP_COMMIT_LINT=0 sh .githooks/commit-msg "$TMP_MSG"
+                    rm -f "$TMP_MSG"
+                done
+            fi
+        fi
+    fi
     if printf '%s' "$LOCAL_REF" | grep -q '^refs/tags/'; then
         TAG_COUNT=$((TAG_COUNT + 1))
         if [ "$LOCAL_SHA" != "$ZERO_OID" ] && printf '%s' "$LOCAL_REF" | grep -q '^refs/tags/v'; then
             OBJ_TYPE="$(git cat-file -t "$LOCAL_SHA" 2>/dev/null || echo unknown)"
             if [ "$OBJ_TYPE" != "tag" ]; then
-                echo "pre-push: release tag $LOCAL_REF must be an annotated tag (git tag -a <tag> -m \"Release <tag>\"), found $OBJ_TYPE" >&2
+                echo "pre-push: release tag $LOCAL_REF must be an annotated tag (git tag -a), found $OBJ_TYPE" >&2
                 exit 1
+            fi
+            TAG_VER="${LOCAL_REF#refs/tags/v}"
+            if git rev-parse --verify refs/remotes/origin/main >/dev/null 2>&1; then
+                TAG_COMMIT="$(git rev-parse "${LOCAL_SHA}^{commit}")"
+                if ! git merge-base --is-ancestor "$TAG_COMMIT" refs/remotes/origin/main; then
+                    echo "pre-push: release tag $LOCAL_REF commit $TAG_COMMIT is not an ancestor of origin/main" >&2
+                    exit 1
+                fi
+            fi
+            if [ -n "$MAINT_DEV_EXE" ]; then
+                TMP_TAG="$(mktemp)"
+                git for-each-ref --format='%(contents)' "$LOCAL_REF" > "$TMP_TAG"
+                if ! "$MAINT_DEV_EXE" changelog lint-commit --mode release-tag --version "$TAG_VER" --file "$TMP_TAG" --format human; then
+                    rm -f "$TMP_TAG"
+                    exit 1
+                fi
+                rm -f "$TMP_TAG"
             fi
         fi
     fi
 done
 
-if [ "$TAG_COUNT" -gt 3 ]; then
-    echo "pre-push: pushing $TAG_COUNT tags at once triggers GitHub Actions webhook throttling (>3 tags drops Release workflows)." >&2
-    echo "  use: maint-dev.exe git push --tag <vX.Y.Z> --approve (or push one tag per command)." >&2
+if [ "$TAG_COUNT" -gt 1 ]; then
+    echo "pre-push: pushing $TAG_COUNT tags at once risks GitHub Actions webhook throttling." >&2
+    echo "  use: maint-dev.exe release cut-tag --push --approve (one tag per push)." >&2
     exit 1
 fi
 
 # 2. Verify fresh preflight stamp first (eliminates double-run after `maint-dev git push`), else delegate full SSOT preflight
 PREFLIGHT_ARGS="git preflight"
-if [ "${PRE_PUSH_MODE:-full}" != "fast" ]; then
+if [ "$PUSHING_MAIN" -eq 1 ] || [ "${PRE_PUSH_MODE:-full}" != "fast" ]; then
     PREFLIGHT_ARGS="$PREFLIGHT_ARGS --full"
 fi
-if [ "${SKIP_PRE_PUSH_TESTS:-0}" = "1" ]; then
+if [ "${SKIP_PRE_PUSH_TESTS:-0}" = "1" ] && [ "$PUSHING_MAIN" -eq 0 ]; then
     echo "pre-push: SKIP_PRE_PUSH_TESTS=1 active (tests skipped, static/clippy/contracts enforced)" >&2
     PREFLIGHT_ARGS="$PREFLIGHT_ARGS --skip-tests"
 fi
 if [ "${CHECK_RELEASE_SIZE:-0}" = "1" ]; then
     PREFLIGHT_ARGS="$PREFLIGHT_ARGS --check-release-size"
-fi
-
-MAINT_DEV_EXE=""
-if [ -x "$TARGET_DIR/release-dev/maint-dev.exe" ]; then
-    MAINT_DEV_EXE="$TARGET_DIR/release-dev/maint-dev.exe"
-elif [ -x "$TARGET_DIR/debug/maint-dev.exe" ]; then
-    MAINT_DEV_EXE="$TARGET_DIR/debug/maint-dev.exe"
 fi
 
 if [ "${PRE_PUSH_FORCE_RUN:-0}" != "1" ] && [ -n "$MAINT_DEV_EXE" ]; then

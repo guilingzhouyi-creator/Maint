@@ -75,6 +75,68 @@ pub struct ReviewReport {
 
 use crate::git_util::is_safe_git_ref;
 
+/// Shared path-based governance risk classification reused by `review` and `git route`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PathRiskSignals {
+    pub security_boundary: bool,
+    pub ssot: bool,
+    pub benches: bool,
+    pub baseline_json: bool,
+    pub cargo_lock: bool,
+    pub os_or_fuzz: bool,
+    pub governance_tooling: bool,
+}
+
+#[must_use]
+pub(crate) fn detect_path_risk_signals(touched_files: &[String]) -> PathRiskSignals {
+    let mut s = PathRiskSignals::default();
+    for f in touched_files {
+        if f.starts_with("crates/platform/maint-win32/")
+            || f.contains("uac_worker")
+            || f.ends_with("rules.rs")
+            || f.ends_with("prefix_trie.rs")
+            || f.contains("/deploy/")
+        {
+            s.security_boundary = true;
+        }
+        if f.ends_with("audit/rules.rs")
+            || f.contains("clean_catalog/")
+            || f.contains("crates/domain/maint-core/src/config/")
+            || f == "crates/engine/maint-ops/src/config.rs"
+        {
+            s.ssot = true;
+        }
+        if f.starts_with("benches/") {
+            s.benches = true;
+        }
+        if f == "benches/baseline.json" {
+            s.baseline_json = true;
+        }
+        if f == "Cargo.lock" || f.ends_with("/Cargo.lock") {
+            s.cargo_lock = true;
+        }
+        if f.starts_with("os/") || f.starts_with("fuzz/") {
+            s.os_or_fuzz = true;
+        }
+        if f.starts_with(".github/")
+            || f.starts_with(".githooks/")
+            || f.starts_with(".ast-grep/")
+            || f.starts_with("crates/dev/maint-formal-proofs/")
+            || f.starts_with("crates/dev/maint-dev/src/compat/")
+            || f.starts_with("crates/dev/maint-dev/src/review")
+            || f.starts_with("crates/dev/maint-dev/src/commit_spec/")
+            || f == "crates/dev/maint-dev/src/git_integrate.rs"
+            || f == "crates/dev/maint-dev/src/release_tag.rs"
+            || f == "justfile"
+            || f == "clippy.toml"
+            || f == "rustfmt.toml"
+        {
+            s.governance_tooling = true;
+        }
+    }
+    s
+}
+
 fn resolve_effective_base_ref(repo_root: &Path, requested: &str) -> anyhow::Result<String> {
     if !is_safe_git_ref(requested) {
         return Err(MaintError::InvalidConfig(format!("unsafe git base ref `{requested}`")).into());
@@ -350,20 +412,10 @@ pub fn run_review(opts: &ReviewOpts) -> anyhow::Result<ReviewReport> {
             .iter()
             .any(|f| crate::review_antigaming::is_gate_path(f));
 
-    let security_boundary_hit = touched_files.iter().any(|f| {
-        f.starts_with("crates/platform/maint-win32/")
-            || f.contains("uac_worker")
-            || f.ends_with("rules.rs")
-            || f.ends_with("prefix_trie.rs")
-            || f.contains("/deploy/")
-    });
-    let ssot_touched = touched_files.iter().any(|f| {
-        f.ends_with("audit/rules.rs")
-            || f.contains("clean_catalog/")
-            || f.contains("crates/domain/maint-core/src/config/")
-            || f == "crates/engine/maint-ops/src/config.rs"
-    });
-    let benches_touched = touched_files.iter().any(|f| f.starts_with("benches/"));
+    let risk_signals = detect_path_risk_signals(&touched_files);
+    let security_boundary_hit = risk_signals.security_boundary;
+    let ssot_touched = risk_signals.ssot;
+    let benches_touched = risk_signals.benches;
     let churn_lines = insertions.saturating_add(deletions);
     let size_label = size_bucket_label(churn_lines).to_owned();
     let bilingual_warnings = check_bilingual_doc_pairs(&touched_files);

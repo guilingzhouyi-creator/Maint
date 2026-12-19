@@ -165,7 +165,7 @@ pub fn tool_defs(ctx: &McpExposureContext) -> Value {
 }
 
 fn parse_val(raw: &str) -> Value {
-    serde_json::from_str(raw).unwrap_or(Value::Null)
+    maint_core::from_json_bytes(raw.as_bytes()).unwrap_or(Value::Null)
 }
 
 fn parse_array(raw: &str) -> Vec<Value> {

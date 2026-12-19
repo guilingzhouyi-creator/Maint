@@ -64,7 +64,7 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - name: Verify release tag SemVer, annotated tag object, and Cargo/CHANGELOG parity
+      - name: Verify release tag SemVer, annotated tag object, ancestry, and bilingual CHANGELOG parity
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
@@ -78,16 +78,26 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or $tagObjType -ne 'tag') {
             throw "Release tag '$($env:TAG_NAME)' must be an annotated tag (git cat-file -t == 'tag', got '$tagObjType')"
           }
+          $tagCommit = (git rev-parse "refs/tags/$($env:TAG_NAME)^{commit}" 2>&1).Trim()
+          git fetch origin main --depth=50 | Out-Null
+          git merge-base --is-ancestor $tagCommit origin/main
+          if ($LASTEXITCODE -ne 0) {
+            throw "Release tag '$($env:TAG_NAME)' commit '$tagCommit' is not reachable from origin/main"
+          }
           $expectedVer = $env:TAG_NAME.Substring(1)
           $cargoVer = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
           if ($cargoVer -ne $expectedVer) {
             throw "Tag version '$expectedVer' mismatches Cargo.toml version '$cargoVer'"
           }
-          $cl = Get-Content -Raw CHANGELOG.md
+          $cl = Get-Content -Raw -Encoding utf8 CHANGELOG.md
           if ($cl -notmatch "(?m)^## \[$([regex]::Escape($expectedVer))\]") {
             throw "CHANGELOG.md missing section '## [$expectedVer]'"
           }
-          Write-Output "Verified annotated release tag $($env:TAG_NAME) == Cargo.toml $cargoVer"
+          $clZh = Get-Content -Raw -Encoding utf8 CHANGELOG.zh-CN.md
+          if ($clZh -notmatch "(?m)^## \[$([regex]::Escape($expectedVer))\]") {
+            throw "CHANGELOG.zh-CN.md missing section '## [$expectedVer]'"
+          }
+          Write-Output "Verified annotated release tag $($env:TAG_NAME) (ancestor of origin/main) == Cargo.toml $cargoVer"
 
       - name: Run quality gates and package deterministic release bundle
         shell: pwsh
@@ -107,12 +117,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $runnerExe = Join-Path $env:RUNNER_TEMP 'maint-dev-releaser.exe'
           Copy-Item -LiteralPath '.\target\release-dev\maint-dev.exe' -Destination $runnerExe -Force
+          if ($env:GITHUB_REF -like 'refs/tags/v*') {
+            $tagName = $env:GITHUB_REF_NAME
+            $tagVer = $tagName.Substring(1)
+            $tagMsgPath = Join-Path $env:RUNNER_TEMP 'maint-release-tag-msg.txt'
+            $rawTagMsg = (git for-each-ref --format='%(contents)' "refs/tags/$tagName") -join "`n"
+            [System.IO.File]::WriteAllText($tagMsgPath, $rawTagMsg, [System.Text.UTF8Encoding]::new($false))
+            & $runnerExe changelog lint-commit --mode release-tag --version $tagVer --file $tagMsgPath --format human
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           & $runnerExe compat gate --format json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $runnerExe bench --check-baseline --format json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           if ($isKeepMode) {
-            cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
+            cargo build --release --locked -p maint-cli --bin maint
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             cargo build --release --locked -p maintd-user --bin maintd-user
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -188,7 +207,7 @@ jobs:
               for p in meta.get('packages', [])
           }
           crates_map = {}
-          for pkg, extra in (('maint-cli', ['--features', 'mimalloc-alloc']), ('maintd-user', []), ('maintd-sys', [])):
+          for pkg, extra in (('maint-cli', []), ('maintd-user', []), ('maintd-sys', [])):
               out = subprocess.check_output(
                   [
                       'cargo', 'tree', '--locked', '-p', pkg, *extra,
@@ -283,5 +302,34 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $sumsFile = "dist/SHA256SUMS-$($env:TAG_NAME).txt"
+          foreach ($line in Get-Content -LiteralPath $sumsFile) {
+            if ([string]::IsNullOrWhiteSpace($line)) { continue }
+            $parts = $line -split '\s+', 2
+            $expected = $parts[0].ToLowerInvariant()
+            $targetName = $parts[1].TrimStart('*').Trim()
+            $targetPath = Join-Path 'dist' $targetName
+            if (-not (Test-Path -LiteralPath $targetPath)) {
+              $targetPath = Join-Path 'target/release' $targetName
+            }
+            if (Test-Path -LiteralPath $targetPath) {
+              $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $targetPath).Hash.ToLowerInvariant()
+              if ($actual -ne $expected) {
+                throw "SHA-256 mismatch for ${targetName}: expected $expected, got $actual"
+              }
+            }
+          }
           gh release edit $env:TAG_NAME --draft=false
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $relJson = gh release view $env:TAG_NAME --json tagName,isDraft,assets | ConvertFrom-Json
+          if ($relJson.isDraft -or $relJson.assets.Count -lt 5) {
+            throw "Release verification failed: isDraft=$($relJson.isDraft) assets=$($relJson.assets.Count)"
+          }
+          if (Test-Path env:GITHUB_STEP_SUMMARY) {
+            "### Published Release $($env:TAG_NAME)`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            "- Assets verified: $($relJson.assets.Count) (``draft=false``)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            "- Immutable tags: do **not** delete or force-move ``$($env:TAG_NAME)``; ship fixes via a new patch tag." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            "" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            "#### SHA-256 Checksums" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            "``````text`n$(Get-Content -LiteralPath $sumsFile -Raw)`n``````" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }

@@ -152,7 +152,7 @@ pub(super) fn dispatch_tasks_cmd(
                 .into());
             };
             let mut spec: maint_core::config::ScheduledTaskTemplateSpec =
-                serde_json::from_str(&raw)?;
+                maint_core::from_json_bytes(raw.as_bytes())?;
             if optional {
                 spec.optional = true;
             }

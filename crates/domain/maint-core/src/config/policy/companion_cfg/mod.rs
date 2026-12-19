@@ -279,7 +279,7 @@ impl crate::lifecycle::ManagedResourceSpec for CompanionSupervisorSpec {
 
     fn spec_fingerprint(&self) -> u64 {
         let mut writer = crate::sync::Sha256Writer::new();
-        if serde_json::to_writer(&mut writer, self).is_err() {
+        if serde_json::to_writer(&mut writer as &mut dyn std::io::Write, self).is_err() {
             return 0;
         }
         writer

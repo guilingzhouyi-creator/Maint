@@ -49,7 +49,7 @@ pub fn get_maint_memory_file_cache_analytics(
 
     let elev_snap: Option<Value> = std::fs::read_to_string(outp.elevated_snapshot())
         .ok()
-        .and_then(|s| serde_json::from_str(maint_core::strip_utf8_bom(&s)).ok());
+        .and_then(|s| maint_core::from_json_bytes(maint_core::strip_utf8_bom(&s).as_bytes()).ok());
 
     if let Some(ls) = live_sample
         && let Some(mut pt) = parse_trend_row_with_interner(ls, &cfg, Some(&mut interner))

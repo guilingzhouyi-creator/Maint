@@ -4,8 +4,8 @@ use crate::audit_ledger::{
 };
 use crate::bench::{BenchGateOpts, format_bench_table, run_bench_gate, run_check_baseline_gate};
 use crate::changelog::{
-    run_changelog_lint, run_changelog_lint_commit, run_changelog_notes, run_changelog_preview,
-    run_changelog_report, run_changelog_sync,
+    run_changelog_lint, run_changelog_notes, run_changelog_preview, run_changelog_report,
+    run_changelog_sync, run_commit_spec_lint_file, run_commit_spec_lint_range,
 };
 use crate::compat::render_compat_markdown;
 use crate::compat_ops::run_compat_audit_with_opts;
@@ -85,8 +85,8 @@ fn help_text() -> &'static str {
        stats        [--limit <N>] [--since-ver <X.Y.Z>] [--out-md <FILE>]\n\
        hotspot      [size | deps | alloc | cpu | timings]\n\
        docs-verify  [--setup-dir <DIR>]\n\
-       git          [install-hooks | preflight | push]\n\
-       release      [--bump-patch | --bump-minor | --bump-major | --set-version X.Y.Z | --keep-version]\n"
+       git          [install-hooks | preflight | route | check-range | integrate | push]\n\
+       release      [readiness | cut-tag | --bump-patch | --bump-minor | --bump-major | --set-version X.Y.Z | --keep-version]\n"
 }
 
 pub fn run_dev_cli_entrypoint() -> i32 {
@@ -193,7 +193,7 @@ fn run_inner() -> anyhow::Result<i32> {
         "hotspot" => crate::hotspot::run_hotspot_cmd(tail, out_fmt),
         "git" => run_git_cmd(tail, &main_dir, &out_dir, dry_run, approve, out_fmt),
         "docs-verify" => run_docs_verify_cmd(tail, &main_dir, out_fmt),
-        "release" => run_release_cmd(tail, dry_run, fmt_opt.is_some() || agent, out_fmt),
+        "release" => run_release_cmd(tail, dry_run, approve, fmt_opt.is_some() || agent, out_fmt),
         other => anyhow::bail!("unknown maint-dev subcommand `{other}` (run `--help`)"),
     }
 }
@@ -289,6 +289,9 @@ fn run_changelog_cmd(
     let mut to = "HEAD".to_owned();
     let mut strict_version = false;
     let mut file: Option<PathBuf> = None;
+    let mut mode: Option<String> = None;
+    let mut range: Option<String> = None;
+    let mut title: Option<String> = None;
     let mut version: Option<String> = None;
     let mut out: Option<PathBuf> = None;
     let mut write = false;
@@ -299,6 +302,9 @@ fn run_changelog_cmd(
             "--to" => to = take_val(args, &mut i, "--to")?,
             "--strict-version" => strict_version = true,
             "--file" => file = Some(PathBuf::from(take_val(args, &mut i, "--file")?)),
+            "--mode" => mode = Some(take_val(args, &mut i, "--mode")?),
+            "--range" => range = Some(take_val(args, &mut i, "--range")?),
+            "--title" => title = Some(take_val(args, &mut i, "--title")?),
             "--version" => version = Some(take_val(args, &mut i, "--version")?),
             "--out" => out = Some(PathBuf::from(take_val(args, &mut i, "--out")?)),
             "--write" => write = true,
@@ -308,13 +314,64 @@ fn run_changelog_cmd(
     }
     match action {
         "lint-commit" => {
-            let f =
-                file.ok_or_else(|| anyhow::anyhow!("`lint-commit` requires `--file <PATH>`"))?;
-            let val = run_changelog_lint_commit(&f)?;
-            if !quiet {
-                print_val(&val, out_fmt)?;
+            let eff_mode = match mode.as_deref() {
+                Some(raw) => {
+                    crate::commit_spec::CommitSpecMode::parse_cli(raw).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "invalid `--mode` `{raw}` (expected commit|squash|pr-body|release-tag)"
+                        )
+                    })?
+                }
+                None => crate::commit_spec::CommitSpecMode::Commit,
+            };
+            if let Some(rng) = range.as_deref() {
+                let root = resolve_repo_root()?;
+                let rep = run_commit_spec_lint_range(&root, rng, eff_mode)?;
+                if !quiet {
+                    if matches!(out_fmt, DevOutFormat::Human | DevOutFormat::Md) {
+                        for entry in &rep.commits {
+                            if !entry.report.ok {
+                                eprintln!(
+                                    "commit {} FAILED:\n{}",
+                                    &entry.sha[..entry.sha.len().min(12)],
+                                    crate::commit_spec::format_violations_summary(&entry.report)
+                                );
+                            }
+                        }
+                        if rep.ok {
+                            println!(
+                                "commit-spec range `{}` OK ({} commit(s) checked)",
+                                rep.range, rep.checked_count
+                            );
+                        }
+                    } else {
+                        print_val(&rep, out_fmt)?;
+                    }
+                }
+                return Ok(if rep.ok { 0 } else { 1 });
             }
-            Ok(0)
+            let f = file.ok_or_else(|| {
+                anyhow::anyhow!("`lint-commit` requires `--file <PATH>` or `--range <BASE..HEAD>`")
+            })?;
+            let rep =
+                run_commit_spec_lint_file(&f, eff_mode, title.as_deref(), version.as_deref())?;
+            if !quiet {
+                if matches!(out_fmt, DevOutFormat::Human | DevOutFormat::Md) {
+                    if rep.ok {
+                        println!("commit-spec `{}` OK ({})", f.display(), eff_mode.as_str());
+                    } else {
+                        eprintln!(
+                            "commit-spec `{}` FAILED ({}):\n{}",
+                            f.display(),
+                            eff_mode.as_str(),
+                            crate::commit_spec::format_violations_summary(&rep)
+                        );
+                    }
+                } else {
+                    print_val(&rep, out_fmt)?;
+                }
+            }
+            Ok(if rep.ok { 0 } else { 1 })
         }
         "preview" => {
             let root = resolve_repo_root()?;
@@ -495,7 +552,9 @@ fn run_git_cmd(
     out_fmt: DevOutFormat,
 ) -> anyhow::Result<i32> {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
-        println!("USAGE: maint-dev git <install-hooks|preflight|push> ...");
+        println!(
+            "USAGE: maint-dev git <install-hooks|preflight|route|check-range|integrate|push> ..."
+        );
         return Ok(0);
     }
     let action = args[0].as_str();
@@ -509,6 +568,13 @@ fn run_git_cmd(
     let mut tag: Option<String> = None;
     let mut follow_latest_tag = false;
     let mut skip_preflight = false;
+    let mut base = "main".to_owned();
+    let mut head = "HEAD".to_owned();
+    let mut mode: Option<String> = None;
+    let mut from_branch: Option<String> = None;
+    let mut target_branch = "main".to_owned();
+    let mut message_file: Option<PathBuf> = None;
+    let mut push = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -524,6 +590,15 @@ fn run_git_cmd(
             "--tag" => tag = Some(take_val(args, &mut i, "--tag")?),
             "--follow-latest-tag" => follow_latest_tag = true,
             "--skip-preflight" => skip_preflight = true,
+            "--base" => base = take_val(args, &mut i, "--base")?,
+            "--head" => head = take_val(args, &mut i, "--head")?,
+            "--mode" => mode = Some(take_val(args, &mut i, "--mode")?),
+            "--from" => from_branch = Some(take_val(args, &mut i, "--from")?),
+            "--target" => target_branch = take_val(args, &mut i, "--target")?,
+            "--message-file" => {
+                message_file = Some(PathBuf::from(take_val(args, &mut i, "--message-file")?))
+            }
+            "--push" => push = true,
             other => anyhow::bail!("unknown `git {action}` arg `{other}`"),
         }
         i += 1;
@@ -542,6 +617,48 @@ fn run_git_cmd(
                 return Ok(if rep.ok { 0 } else { 1 });
             }
             let rep = run_git_preflight(main_dir, out_dir, full, skip_tests, check_release_size)?;
+            print_val(&rep, out_fmt)?;
+            Ok(if rep.ok { 0 } else { 1 })
+        }
+        "route" => {
+            let root = resolve_repo_root()?;
+            let rep = crate::git_integrate::classify_change_route(&root, &base, &head)?;
+            print_val(&rep, out_fmt)?;
+            Ok(0)
+        }
+        "check-range" => {
+            let root = resolve_repo_root()?;
+            let eff_mode = match mode.as_deref() {
+                Some(raw) => {
+                    crate::commit_spec::CommitSpecMode::parse_cli(raw).ok_or_else(|| {
+                        anyhow::anyhow!("invalid `--mode` `{raw}` (expected commit|squash)")
+                    })?
+                }
+                None => crate::commit_spec::CommitSpecMode::Commit,
+            };
+            let rng = format!("{base}..{head}");
+            let rep = run_commit_spec_lint_range(&root, &rng, eff_mode)?;
+            print_val(&rep, out_fmt)?;
+            Ok(if rep.ok { 0 } else { 1 })
+        }
+        "integrate" => {
+            let from = from_branch
+                .ok_or_else(|| anyhow::anyhow!("`git integrate` requires `--from <BRANCH>`"))?;
+            let msg = message_file.ok_or_else(|| {
+                anyhow::anyhow!("`git integrate` requires `--message-file <FILE>`")
+            })?;
+            let rep =
+                crate::git_integrate::run_git_integrate(&crate::git_integrate::GitIntegrateOpts {
+                    from_branch: from,
+                    target_branch,
+                    message_file: msg,
+                    push,
+                    dry_run,
+                    approve,
+                    skip_preflight,
+                    main_dir: main_dir.to_owned(),
+                    out_dir: out_dir.to_owned(),
+                })?;
             print_val(&rep, out_fmt)?;
             Ok(if rep.ok { 0 } else { 1 })
         }
@@ -655,14 +772,55 @@ fn run_stats_cmd(
 fn run_release_cmd(
     args: &[String],
     dry_run: bool,
+    approve: bool,
     machine_fmt: bool,
     out_fmt: DevOutFormat,
 ) -> anyhow::Result<i32> {
     if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
         println!(
-            "USAGE: maint-dev release [--bump-patch|--bump-minor|--bump-major|--set-major <N>|--set-minor <N>|--set-version <X.Y.Z>|--keep-version] [--confirm-major] [--follow-commits] [--allow-empty-changelog] [--reuse-prebuilt-bins] [--skip-checks] [--run-bench] [--dist-dir <PATH>] [--deploy-target <PATH>] [--git-commit] [--git-tag]"
+            "USAGE: maint-dev release [readiness|cut-tag] [--version <X.Y.Z>] [--message-file <FILE>] [--push] [--allow-unknown-ci] [--bump-patch|--bump-minor|--bump-major|--set-major <N>|--set-minor <N>|--set-version <X.Y.Z>|--keep-version] [--confirm-major] [--follow-commits] [--allow-empty-changelog] [--reuse-prebuilt-bins] [--skip-checks] [--run-bench] [--dist-dir <PATH>] [--deploy-target <PATH>] [--git-commit] [--git-tag]"
         );
         return Ok(0);
+    }
+    if let Some(first) = args.first().map(String::as_str)
+        && (first == "readiness" || first == "cut-tag")
+    {
+        let mut version: Option<String> = None;
+        let mut message_file: Option<PathBuf> = None;
+        let mut push = false;
+        let mut allow_unknown_ci = false;
+        let mut skip_ci = false;
+        let mut i = 1;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--version" => version = Some(take_val(args, &mut i, "--version")?),
+                "--message-file" => {
+                    message_file = Some(PathBuf::from(take_val(args, &mut i, "--message-file")?))
+                }
+                "--push" => push = true,
+                "--allow-unknown-ci" => allow_unknown_ci = true,
+                "--skip-ci" => skip_ci = true,
+                other => anyhow::bail!("unknown `release {first}` arg `{other}`"),
+            }
+            i += 1;
+        }
+        if first == "readiness" {
+            let root = resolve_repo_root()?;
+            let rep =
+                crate::release_tag::run_release_readiness(&root, version.as_deref(), !skip_ci)?;
+            print_val(&rep, out_fmt)?;
+            return Ok(if rep.ok { 0 } else { 1 });
+        }
+        let rep = crate::release_tag::run_release_cut_tag(&crate::release_tag::CutTagOpts {
+            version,
+            message_file,
+            push,
+            allow_unknown_ci,
+            dry_run,
+            approve,
+        })?;
+        print_val(&rep, out_fmt)?;
+        return Ok(if rep.ok { 0 } else { 1 });
     }
     let mut opts = ReleaseOpts {
         bump_patch: false,

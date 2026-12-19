@@ -66,7 +66,7 @@ pub(super) fn cmd_audit(
             );
         } else if rc.g_fmt == Some(CliOutputFormat::Json) {
             if rc.g_agent {
-                let v: Value = serde_json::from_str(&res.agent_summary_json)?;
+                let v: Value = maint_core::from_json_bytes(res.agent_summary_json.as_bytes())?;
                 print_value(&v, Some(CliOutputFormat::Json))?;
             } else {
                 print_value(&res.report, Some(CliOutputFormat::Json))?;

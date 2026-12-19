@@ -12,6 +12,11 @@ pub use governance_ext_schema::{
 pub use infra_schema::{integrations_json_schema, logging_policy_json_schema, network_json_schema};
 pub use policy_schema::policy_json_schema;
 
+pub(super) fn cached_schema(slot: &std::sync::OnceLock<Value>, raw: &'static str) -> Value {
+    slot.get_or_init(|| maint_core::from_json_bytes(raw.as_bytes()).unwrap_or(Value::Null))
+        .clone()
+}
+
 /// Canonical JSON Schema Draft 2020-12 dialect URI.
 pub const JSON_SCHEMA_DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
 

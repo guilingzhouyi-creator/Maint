@@ -960,7 +960,7 @@ pub fn compile_network_snapshot(
 ) -> Result<NetworkCompileSnapshot> {
     let compiled = compile_network_stacks(base_profile, doc, upstream_port_override)?;
     let mut sha_writer = crate::sync::Sha256Writer::new();
-    serde_json::to_writer(&mut sha_writer, doc)?;
+    serde_json::to_writer(&mut sha_writer as &mut dyn std::io::Write, doc)?;
     let source_sha256 = sha_writer.finalize_hex();
     let eff_upstream = upstream_port_override.unwrap_or_else(|| {
         compiled

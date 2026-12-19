@@ -1,4 +1,8 @@
 use crate::changelog_core::{normalize_subsection_key, scan_internal_jargon_violations};
+use crate::commit_spec::{
+    CommitSpecMode, format_violations_summary, split_conventional_header,
+    validate_commit_message_strict,
+};
 use maint_core::error::{MaintError, Result};
 use maint_core::sync::{read_utf8_no_bom, write_atomic_utf8};
 use serde::{Deserialize, Serialize};
@@ -161,11 +165,6 @@ pub struct ParsedCommit {
     pub section_name: String,
 }
 
-const VALID_TYPES: &[&str] = &[
-    "feat", "fix", "perf", "security", "sec", "refactor", "docs", "style", "test", "build", "ci",
-    "chore",
-];
-
 /// Parse custom git log stream formatted with `--format=%H%x1f%h%x1f%s%x1f%b%x1f%ad%x1e --date=short`.
 #[must_use]
 pub fn parse_git_log_records(raw: &str) -> Vec<GitCommitInput> {
@@ -201,94 +200,17 @@ pub fn parse_git_log_records(raw: &str) -> Vec<GitCommitInput> {
     out
 }
 
-fn split_conventional_header(subject: &str) -> Option<(&str, Option<&str>, bool, &str)> {
-    let colon_idx = subject.find(':')?;
-    let head = subject[..colon_idx].trim_end();
-    let desc = subject[colon_idx + 1..].trim();
-    if desc.is_empty() {
-        return None;
-    }
-    let (head_no_bang, breaking) = match head.strip_suffix('!') {
-        Some(h) => (h, true),
-        None => (head, false),
-    };
-    let (kind, scope) = if let Some(open_p) = head_no_bang.find('(') {
-        if !head_no_bang.ends_with(')') {
-            return None;
-        }
-        let k = head_no_bang[..open_p].trim();
-        let s = head_no_bang[open_p + 1..head_no_bang.len() - 1].trim();
-        if s.is_empty() {
-            return None;
-        }
-        (k, Some(s))
-    } else {
-        (head_no_bang.trim(), None)
-    };
-    if kind.is_empty() || !kind.bytes().all(|b| b.is_ascii_lowercase()) {
-        return None;
-    }
-    Some((kind, scope, breaking, desc))
-}
-
-/// Validate commit message file/content against Conventional Commits (allowing `Merge` / `Revert`).
+/// Validate commit message content against the unified `commit_spec` rules (allowing `Merge` / `Revert`).
 pub fn validate_commit_message(raw_msg: &str) -> Result<()> {
-    let first_line = raw_msg
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty() && !l.starts_with('#'))
-        .ok_or_else(|| {
-            MaintError::InvalidConfig(
-                "empty commit message: missing Conventional Commit header".to_owned(),
-            )
-        })?;
-
-    if first_line.starts_with("Merge ") || first_line.starts_with("Revert ") {
-        return Ok(());
+    let rep = validate_commit_message_strict(raw_msg, CommitSpecMode::Commit);
+    if rep.ok {
+        Ok(())
+    } else {
+        Err(MaintError::InvalidConfig(format!(
+            "commit message failed unified specification:\n{}",
+            format_violations_summary(&rep)
+        )))
     }
-
-    let Some((kind, scope_opt, _, desc)) = split_conventional_header(first_line) else {
-        return Err(MaintError::InvalidConfig(format!(
-            "invalid commit header `{first_line}`: expected `<type>(<scope>): <subject>` (e.g., `feat(cli): add changelog sync`)"
-        )));
-    };
-    if !VALID_TYPES.contains(&kind) {
-        return Err(MaintError::InvalidConfig(format!(
-            "unknown commit type `{kind}` in `{first_line}`; allowed: {}",
-            VALID_TYPES.join(", ")
-        )));
-    }
-    if let Some(scope) = scope_opt {
-        let valid_scope = scope.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b',' | b'/' | b' ')
-        });
-        if !valid_scope {
-            return Err(MaintError::InvalidConfig(format!(
-                "invalid characters in commit scope `({scope})`"
-            )));
-        }
-    }
-    if desc.chars().count() < 3 {
-        return Err(MaintError::InvalidConfig(format!(
-            "commit subject description `{desc}` is too short (min 3 characters)"
-        )));
-    }
-    let body_text: String = raw_msg
-        .lines()
-        .filter(|l| {
-            let t = l.trim();
-            !t.is_empty() && !t.starts_with('#')
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let jargon = scan_internal_jargon_violations(&body_text);
-    if let Some(first) = jargon.first() {
-        return Err(MaintError::InvalidConfig(format!(
-            "commit message contains disallowed internal phase/stage or jargon term `{}` ({}) on line {}; rewrite with clear user-facing engineering terms",
-            first.matched, first.rule, first.line
-        )));
-    }
-    Ok(())
 }
 
 /// Extract structured non-trailer bullet details from a commit message body.
@@ -346,14 +268,12 @@ pub fn parse_conventional_commit(c: &GitCommitInput) -> Option<ParsedCommit> {
             return None;
         }
         let breaking = head_bang || body_breaking;
-        let scope_is_sec = scope.is_some_and(|sc| {
-            sc.eq_ignore_ascii_case("security") || sc.eq_ignore_ascii_case("sec")
-        });
+        let scope_is_sec = scope.is_some_and(|sc| sc.eq_ignore_ascii_case("security"));
         let sec = if breaking {
             ChangelogSection::Breaking
         } else {
             match kind {
-                "security" | "sec" => ChangelogSection::Security,
+                "security" => ChangelogSection::Security,
                 "feat" if scope_is_sec => ChangelogSection::Security,
                 "feat" => ChangelogSection::Added,
                 "fix" => ChangelogSection::Fixed,
@@ -1007,13 +927,40 @@ mod tests {
 
     #[test]
     fn conventional_commit_parser_and_recommender_handle_all_tiers() {
-        assert!(validate_commit_message("feat(cli): add changelog lint\n\n# comment").is_ok());
+        assert!(
+            validate_commit_message(
+                "feat(cli): add changelog lint\n\n- Add strict header and body validation\nVerification: cargo test -p maint-dev (PASS)\n\n# comment"
+            )
+            .is_ok()
+        );
         assert!(validate_commit_message("Merge pull request #12 from main").is_ok());
         assert!(validate_commit_message("update random stuff").is_err());
         assert!(validate_commit_message("unknown(core): oops").is_err());
-        assert!(validate_commit_message("feat(cli): ship Stage 30 runtime update").is_err());
-        assert!(validate_commit_message("fix(core): harden Phase 3 retention").is_err());
-        assert!(validate_commit_message("fix(core): use two-phase commit verification").is_ok());
+        assert!(
+            validate_commit_message(
+                "feat(cli): ship Stage 30 runtime update\n\n- Ship runtime update\nVerification: cargo test (PASS)"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_commit_message(
+                "fix(core): harden Phase 3 retention\n\n- Harden retention rules\nVerification: cargo test (PASS)"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_commit_message(
+                "fix(core): use two-phase commit verification\n\n- Verify commit phase ordering\nVerification: cargo test (PASS)"
+            )
+            .is_ok()
+        );
+        assert!(validate_commit_message("feat(cli): missing body line").is_err());
+        assert!(
+            validate_commit_message(
+                "sec(core): legacy alias rejected\n\n- Tighten rule\nVerification: cargo test (PASS)"
+            )
+            .is_err()
+        );
 
         let raw = "aaaa1111\x1faaaa111\x1ffeat(analytics): add ReFS CoW dedup\x1f- Wire DeviceIoControl extent cloning\n- Add dry-run safety guard\nCo-authored-by: bot <bot@example.com>\x1f2026-12-01\x1e\
                    bbbb2222\x1fbbbb222\x1ffix(win32): handle BOM\x1f\x1f2026-12-01\x1e\
@@ -1106,7 +1053,7 @@ mod tests {
 
     #[test]
     fn semantic_categories_merge_dedup_and_diff_scope_synthesis_work() {
-        let raw = "1111aaaa\x1f1111aaa\x1fsec(mcp): gate mutations\x1f\x1f2026-12-04\x1e\
+        let raw = "1111aaaa\x1f1111aaa\x1fsecurity(mcp): gate mutations\x1f\x1f2026-12-04\x1e\
                    2222bbbb\x1f2222bbb\x1fdocs(repo): update zh-CN guide\x1f\x1f2026-12-04\x1e\
                    3333cccc\x1f3333ccc\x1fci(release): fix sbom quoting\x1f\x1f2026-12-04\x1e";
         let inputs = parse_git_log_records(raw);

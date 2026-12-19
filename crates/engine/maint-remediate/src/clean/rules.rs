@@ -74,8 +74,9 @@ fn clean_single_ide_cache_dir(ctx: &mut CleanRunCtx<'_>, base_app: &Path, ide_bu
             let wj = d.join("workspace.json");
             if wj.is_file()
                 && let Ok(raw) = fs::read_to_string(&wj)
-                && let Ok(v) =
-                    serde_json::from_str::<serde_json::Value>(maint_core::strip_utf8_bom(&raw))
+                && let Ok(v) = maint_core::from_json_bytes::<serde_json::Value>(
+                    maint_core::strip_utf8_bom(&raw).as_bytes(),
+                )
             {
                 // INTEROP_EXTERNAL: VS Code workspace.json uses `folder` for single-folder or `workspace` for multi-root workspaces.
                 let uri_opt = v
@@ -131,8 +132,8 @@ fn clean_single_ide_ext_dir(ctx: &mut CleanRunCtx<'_>, ext_dir: &Path, ide_busy:
     let obs_path = ext_dir.join(".obsolete");
     if obs_path.is_file()
         && let Ok(raw) = fs::read_to_string(&obs_path)
-        && let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(
-            maint_core::strip_utf8_bom(&raw),
+        && let Ok(map) = maint_core::from_json_bytes::<serde_json::Map<String, serde_json::Value>>(
+            maint_core::strip_utf8_bom(&raw).as_bytes(),
         )
     {
         for (dir_name, flag) in map {

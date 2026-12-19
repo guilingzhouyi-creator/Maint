@@ -565,10 +565,8 @@ pub fn run_release(opts: &ReleaseOpts) -> anyhow::Result<ReleaseReport> {
                 "maint-cli",
                 "--bin",
                 "maint",
-                "--features",
-                "mimalloc-alloc",
             ],
-            "cargo build --release maint (mimalloc-alloc)",
+            "cargo build --release maint (native allocator)",
         )?;
         let (_, build_user_ms) = run_cargo_captured(
             &repo_root,

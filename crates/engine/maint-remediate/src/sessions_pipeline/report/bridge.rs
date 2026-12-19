@@ -51,7 +51,7 @@ pub(super) fn collect_memory_bridge_summary(policy: Option<&Policy>) -> MemoryBr
             bridge_dir.join(maint_core::config::catalog::FILE_MEMORY_BRIDGE_REGISTRY_JSON),
         )
         .ok()
-        .and_then(|s| serde_json::from_str(maint_core::strip_utf8_bom(&s)).ok())
+        .and_then(|s| maint_core::from_json_bytes(maint_core::strip_utf8_bom(&s).as_bytes()).ok())
         .unwrap_or_default();
         if let Ok(rd) = std::fs::read_dir(bridge_dir) {
             let mut db_files: Vec<PathBuf> = rd
@@ -173,7 +173,8 @@ fn collect_memory_index_file_counts(idx_p: &Path) -> (usize, usize, usize) {
     let Ok(raw) = std::fs::read_to_string(idx_p) else {
         return (0, 0, 0);
     };
-    let Ok(val) = serde_json::from_str::<Value>(maint_core::strip_utf8_bom(&raw)) else {
+    let Ok(val) = maint_core::from_json_bytes::<Value>(maint_core::strip_utf8_bom(&raw).as_bytes())
+    else {
         return (0, 0, 0);
     };
     let Some(files) = val.get("files").and_then(Value::as_object) else {

@@ -192,7 +192,7 @@ pub(super) fn finalize_and_emit_report(input: AutoGcReportInput<'_>) -> Result<A
     #[cfg(feature = "sqlite-sessions")]
     let ctx_summary = if !opts.skip_context_audit {
         if let Ok(ca) = invoke_context_audit(&ctx.home, out_dir, opts.main_dir, policy, false) {
-            serde_json::from_str::<Value>(&ca.agent_summary_json).ok()
+            maint_core::from_json_bytes::<Value>(ca.agent_summary_json.as_bytes()).ok()
         } else {
             None
         }

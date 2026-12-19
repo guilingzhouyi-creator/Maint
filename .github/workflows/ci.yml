@@ -367,7 +367,7 @@ jobs:
 
       - name: Build isolated stripped release binaries & maint-dev
         run: |
-          cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
+          cargo build --release --locked -p maint-cli --bin maint
           cargo build --release --locked -p maintd-user --bin maintd-user
           cargo build --release --locked -p maintd-sys --bin maintd-sys
           cargo build --profile release-dev --locked -p maint-dev --bin maint-dev --features mimalloc-alloc

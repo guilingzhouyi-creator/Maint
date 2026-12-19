@@ -52,6 +52,7 @@ Maint/
     ├── evolution-and-architecture.{md,zh-CN.md} # 架构演进编年史（v0.1.0 -> v5.0.0）
     ├── win32-kernel-internals.{md,zh-CN.md}     # 分权守护进程、NT/MFT/USN、WOF、VHDX、icu.dll 与 SIMD
     ├── compat-policy.{md,zh-CN.md}              # v5.0.0-strict-governance 兼容、模块体积与隔离门禁
+    ├── commit-and-release-standard.{md,zh-CN.md} # 统一 CS001-CS012 提交、双轨合入路由与打标发布规范
     ├── benchmarking.{md,zh-CN.md}               # 112 项六维 Schema v3 本机参考基线与防退化 SLA 门禁
     ├── migrations/v4-to-v5.{md,zh-CN.md}        # v4.x -> v5.0.0 完整词汇、MCP 与配置迁移对照表
     └── releases/                                # 各版本不可变发版清单与基准档案（v0.x .. v4.x）

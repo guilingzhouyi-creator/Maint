@@ -12,8 +12,8 @@ pub use fs_ops::{
 };
 pub use hash::{
     Sha256Writer, StreamingSha256, named_mutex_key, path_mutex_name, sha256_bytes_raw,
-    sha256_file_raw, sha256_hex_bytes, sha256_hex_file, sha256_parts_hex_into,
-    sha256_policy_fingerprint, sha256_reader_raw,
+    sha256_file_raw, sha256_hex_bytes, sha256_hex_file, sha256_json_canonical,
+    sha256_parts_hex_into, sha256_policy_fingerprint, sha256_reader_raw,
 };
 pub use zip::{ZipExtractLimits, crc32_update, extract_zip_archive_safe};
 

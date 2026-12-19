@@ -48,7 +48,8 @@ pub(super) fn dispatch_net_stacks_cmd(
                 )
                 .into());
             };
-            let spec: maint_core::network_stacks::NetworkStackSpec = serde_json::from_str(&raw)?;
+            let spec: maint_core::network_stacks::NetworkStackSpec =
+                maint_core::from_json_bytes(raw.as_bytes())?;
             upsert_network_stack_spec(
                 main_dir,
                 out_dir,

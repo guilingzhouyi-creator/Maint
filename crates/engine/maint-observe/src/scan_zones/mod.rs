@@ -159,7 +159,9 @@ impl ScanZoneCacheStore {
         let p = Self::cache_path(out_dir);
         fs::read_to_string(&p)
             .ok()
-            .and_then(|s| serde_json::from_str(maint_core::strip_utf8_bom(&s)).ok())
+            .and_then(|s| {
+                maint_core::from_json_bytes(maint_core::strip_utf8_bom(&s).as_bytes()).ok()
+            })
             .unwrap_or_default()
     }
 }
@@ -231,7 +233,7 @@ pub struct ZoneProbeInput<'a> {
 fn read_sys_daemon_state_val(out_dir: &Path) -> Option<serde_json::Value> {
     let state_path = out_dir.join(maint_core::config::catalog::REL_DAEMON_SYS_STATE);
     let raw = fs::read_to_string(state_path).ok()?;
-    serde_json::from_str(&raw).ok()
+    maint_core::from_json_bytes(raw.as_bytes()).ok()
 }
 
 /// Read live NTFS USN journal cursor if elevated, falling back to High-IL `daemon-sys-state.json`.

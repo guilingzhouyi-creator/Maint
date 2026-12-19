@@ -237,20 +237,46 @@ pub fn parse_wsl_distro_list(raw: &[u8]) -> Vec<String> {
         .collect()
 }
 
-/// Probe installed WSL distributions on this machine without hardcoding a default vendor name.
+/// Probe installed WSL distributions via `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss\*`
+/// without spawning `wsl.exe`, ordering `DefaultDistribution` first when present.
 #[must_use]
 pub fn discover_wsl_distros() -> Vec<String> {
-    let Ok(out) = crate::os_env::run_hidden_capture(
-        maint_core::config::catalog::EXE_WSL,
-        &["--list", "--quiet"],
-        None,
-    ) else {
+    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    let Ok(lxss) = hkcu.open_subkey(crate::constants::REG_LXSS_SUBKEY) else {
         return Vec::new();
     };
-    if !out.status.success() {
-        return Vec::new();
+    let default_guid: String = lxss
+        .get_value::<String, _>("DefaultDistribution")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let mut default_name: Option<String> = None;
+    let mut others: Vec<String> = Vec::new();
+    for sub in lxss.enum_keys().flatten() {
+        let Ok(sk) = lxss.open_subkey(&sub) else {
+            continue;
+        };
+        let Ok(name) = sk.get_value::<String, _>("DistributionName") else {
+            continue;
+        };
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !default_guid.is_empty() && sub.trim().eq_ignore_ascii_case(&default_guid) {
+            default_name = Some(trimmed.to_owned());
+        } else if !others.iter().any(|existing| existing == trimmed) {
+            others.push(trimmed.to_owned());
+        }
     }
-    parse_wsl_distro_list(&out.stdout)
+    others.sort();
+    let mut out = Vec::with_capacity(others.len() + usize::from(default_name.is_some()));
+    if let Some(def) = default_name {
+        others.retain(|n| n != &def);
+        out.push(def);
+    }
+    out.extend(others);
+    out
 }
 
 /// Enumerate custom WSL2 distribution install paths (`ext4.vhdx`) via `HKCU\Software\Microsoft\Windows\CurrentVersion\Lxss\*`.

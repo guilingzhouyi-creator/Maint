@@ -86,7 +86,7 @@ pub(crate) fn dispatch_admin_cmd(cmd: Cmd, ctx: AdminDispatchCtx<'_>) -> anyhow:
                 if !g_quiet {
                     if res.skipped {
                         print_value(
-                            &serde_json::from_str::<Value>(&res.stdout)
+                            &maint_core::from_json_bytes::<Value>(res.stdout.as_bytes())
                                 .unwrap_or_else(|_| json!({"ok":true,"status":res.status})),
                             Some(g_fmt.unwrap_or(CliOutputFormat::Jsonl)),
                         )?;

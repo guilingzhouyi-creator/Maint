@@ -36,15 +36,25 @@ jobs:
               exit 0
               ;;
           esac
-          if printf '%s\n' "${PR_TITLE}" | grep -Eq '^(feat|fix|perf|security|sec|refactor|docs|style|test|build|ci|chore)(\([A-Za-z0-9._, /-]+\))?(!)?: .+'; then
-            echo "Semantic PR title passed: ${PR_TITLE}"
-            exit 0
+          if ! printf '%s\n' "${PR_TITLE}" | grep -Eq '^(feat|fix|perf|security|refactor|docs|style|test|build|ci|chore)\([A-Za-z0-9._, /-]+\)(!)?: .{6,}$'; then
+            echo "ERROR: PR title must follow <type>(<scope>): <subject> (scope required, no legacy sec alias, min 6-char subject)." >&2
+            echo "  received: ${PR_TITLE}" >&2
+            echo "  allowed types: feat, fix, perf, security, refactor, docs, style, test, build, ci, chore" >&2
+            echo "  example : fix(win32): handle Medium-IL Defender WMI fallback" >&2
+            exit 1
           fi
-          echo "ERROR: PR title must follow Conventional Commits (<type>(<scope>): <subject>)." >&2
-          echo "  received: ${PR_TITLE}" >&2
-          echo "  allowed types: feat, fix, perf, refactor, docs, style, test, build, ci, chore" >&2
-          echo "  example : fix(win32): handle Medium-IL Defender WMI fallback" >&2
-          exit 1
+          TITLE_LEN="$(printf '%s' "${PR_TITLE}" | wc -m | tr -d ' ')"
+          if [ "${TITLE_LEN}" -gt 88 ]; then
+            echo "ERROR: PR title length ${TITLE_LEN} exceeds 88 characters." >&2
+            exit 1
+          fi
+          case "${PR_TITLE}" in
+            *.)
+              echo "ERROR: PR title must not end with a trailing period." >&2
+              exit 1
+              ;;
+          esac
+          echo "Semantic PR title passed: ${PR_TITLE}"
 
   clippy-sarif-inline-review:
     name: Clippy SARIF Inline Diff Review
@@ -167,6 +177,10 @@ jobs:
         env:
           REVIEWDOG_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BASE_REF: ${{ github.base_ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           $ErrorActionPreference = 'Stop'
           cargo build --profile release-dev --locked -p maint-dev --bin maint-dev --features mimalloc-alloc
@@ -181,12 +195,36 @@ jobs:
             .\target\release-dev\maint-dev.exe review --base "origin/$($env:BASE_REF)" --sarif review-results.sarif --md review-summary.md --format json | Out-Null
             $revRc = $LASTEXITCODE
           }
+          $specRc = 0
+          $prBodyPath = Join-Path $env:RUNNER_TEMP 'maint-pr-body.md'
+          $normalizedBody = ($env:PR_BODY -replace "`r`n", "`n") -replace "`r", "`n"
+          [System.IO.File]::WriteAllText($prBodyPath, $normalizedBody, [System.Text.UTF8Encoding]::new($false))
+          $prBodyOut = .\target\release-dev\maint-dev.exe changelog lint-commit --mode pr-body --title $env:PR_TITLE --file $prBodyPath --format human 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            $specRc = $LASTEXITCODE
+            Write-Output ($prBodyOut -join "`n")
+          }
+          $rangeOut = @()
+          if (-not [string]::IsNullOrWhiteSpace($env:PR_BASE_SHA) -and -not [string]::IsNullOrWhiteSpace($env:PR_HEAD_SHA)) {
+            $rangeOut = .\target\release-dev\maint-dev.exe changelog lint-commit --mode commit --range "$($env:PR_BASE_SHA)..$($env:PR_HEAD_SHA)" --format human 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              $specRc = $LASTEXITCODE
+              Write-Output ($rangeOut -join "`n")
+            }
+          }
           $ErrorActionPreference = $prev
           if ((Test-Path env:GITHUB_STEP_SUMMARY) -and (Test-Path -LiteralPath compat-summary.md)) {
             Get-Content -LiteralPath compat-summary.md -Raw | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           }
           if ((Test-Path env:GITHUB_STEP_SUMMARY) -and (Test-Path -LiteralPath review-summary.md)) {
             Get-Content -LiteralPath review-summary.md -Raw | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          }
+          if (Test-Path env:GITHUB_STEP_SUMMARY) {
+            $specStatus = if ($specRc -eq 0) { 'PASS' } else { 'FAIL' }
+            "### Unified Commit & PR Body Specification ($specStatus)`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            if ($specRc -ne 0) {
+              "``````text`n$(($prBodyOut + $rangeOut) -join "`n")`n``````" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            }
           }
           if (Test-Path -LiteralPath compat-results.sarif) {
             cmd /c "reviewdog -f=sarif -name=maint-compat -reporter=github-pr-review -filter-mode=added -fail-level=error < compat-results.sarif"
@@ -195,6 +233,7 @@ jobs:
             cmd /c "reviewdog -f=sarif -name=maint-review -reporter=github-pr-review -filter-mode=added -fail-level=error < review-results.sarif"
           }
           if ($gateRc -ne 0) { exit $gateRc }
+          if ($specRc -ne 0) { exit $specRc }
           exit $revRc
 
   pr-governance-summary:
@@ -279,12 +318,12 @@ jobs:
             // 4. Conventional PR title type & breaking-change heuristics
             const title = String(pr.title || '');
             const body = String(pr.body || '');
-            const hdrMatch = title.match(/^(feat|fix|perf|security|sec|refactor|docs|style|test|build|ci|chore)(?:\([^)]+\))?(!)?:\s+/);
+            const hdrMatch = title.match(/^(feat|fix|perf|security|refactor|docs|style|test|build|ci|chore)\([^)]+\)(!)?:\s+/);
             if (hdrMatch) {
               const kind = hdrMatch[1];
               if (kind === 'feat') labelsToAdd.add('enhancement');
               else if (kind === 'fix') labelsToAdd.add('bug');
-              else if (kind === 'security' || kind === 'sec') labelsToAdd.add('security-boundary');
+              else if (kind === 'security') labelsToAdd.add('security-boundary');
               else if (kind === 'perf') { labelsToAdd.add('performance'); labelsToAdd.add('benchmark'); }
               else if (kind === 'docs') labelsToAdd.add('documentation');
               else if (kind === 'refactor') labelsToAdd.add('refactor');
@@ -346,6 +385,24 @@ jobs:
               } catch (err) {
                 core.info(`Could not update PR labels: ${err.message}`);
               }
+            }
+
+            const fs = require('fs');
+            let releaseNote = '';
+            try {
+              const cargoRaw = fs.readFileSync('Cargo.toml', 'utf8');
+              const vm = cargoRaw.match(/^version\s*=\s*"([^"]+)"/m);
+              if (vm) {
+                const wsVer = vm[1];
+                const tagsRes = await github.rest.repos.listTags({ owner, repo, per_page: 20 });
+                const latestV = (tagsRes.data || []).map(t => t.name).find(n => /^v\d+\.\d+\.\d+$/.test(n));
+                if (!latestV || latestV.slice(1) !== wsVer) {
+                  releaseNote = `Release readiness hint: workspace version \`${wsVer}\` differs from latest tag \`${latestV || 'none'}\`. After merging and verifying \`main\` CI green, run \`maint-dev release cut-tag --version ${wsVer} --dry-run\`.`;
+                  notes.push(releaseNote);
+                }
+              }
+            } catch (err) {
+              core.info(`Skipping release readiness check: ${err.message}`);
             }
 
             const marker = '<!-- maint-pr-review-bot -->';

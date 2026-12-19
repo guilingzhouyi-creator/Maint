@@ -306,9 +306,10 @@ impl Policy {
         for p in &self.protected_prefixes {
             writer.0.update_len_prefixed(p.as_bytes());
         }
-        let _ = serde_json::to_writer(&mut writer, &self.governance_runtime);
-        let _ = serde_json::to_writer(&mut writer, &self.mcp);
-        let _ = serde_json::to_writer(&mut writer, &self.custom_measures);
+        let dst: &mut dyn std::io::Write = &mut writer;
+        let _ = serde_json::to_writer(&mut *dst, &self.governance_runtime);
+        let _ = serde_json::to_writer(&mut *dst, &self.mcp);
+        let _ = serde_json::to_writer(&mut *dst, &self.custom_measures);
         let arc_fp: Arc<str> = Arc::from(writer.finalize_hex());
         if let Ok(mut guard) = self.fingerprint_cache.write() {
             *guard = Some((content_tag, Arc::clone(&arc_fp)));
@@ -323,9 +324,10 @@ impl Policy {
         for p in &self.protected_prefixes {
             writer.write_len_prefixed(p.as_bytes());
         }
-        let _ = serde_json::to_writer(&mut writer, &self.governance_runtime);
-        let _ = serde_json::to_writer(&mut writer, &self.mcp);
-        let _ = serde_json::to_writer(&mut writer, &self.custom_measures);
+        let dst: &mut dyn std::io::Write = &mut writer;
+        let _ = serde_json::to_writer(&mut *dst, &self.governance_runtime);
+        let _ = serde_json::to_writer(&mut *dst, &self.mcp);
+        let _ = serde_json::to_writer(&mut *dst, &self.custom_measures);
         writer.0
     }
 

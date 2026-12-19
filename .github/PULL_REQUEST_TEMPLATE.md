@@ -1,6 +1,7 @@
 ## Summary
 
-Describe what changed and why. Link related issues (e.g., `Fixes #123` or `Closes #123`).
+<!-- Replace this comment with concise factual bullets explaining what changed, why, and affected binaries/crates. -->
+<!-- Example breaking trailer (only when title uses `!`): BREAKING CHANGE: <migration steps> -->
 
 ## Scope
 
@@ -16,10 +17,11 @@ Describe what changed and why. Link related issues (e.g., `Fixes #123` or `Close
 - [ ] Any new `unsafe` block includes a precise `// SAFETY:` invariant justification
 - [ ] Mutating commands preserve `--dry-run` default and `PathPrefixTrie` safelist checks
 - [ ] Bilingual `*.md` / `*.zh-CN.md` pairs updated when CLI, MCP, or `CON-*` contracts change
-- [ ] User-facing changes added under `CHANGELOG.md` `[Unreleased]` (and PR title follows `<type>(<scope>): <subject>`)
+- [ ] User-facing changes added under `CHANGELOG.md` & `CHANGELOG.zh-CN.md` `[Unreleased]` (PR title follows `<type>(<scope>): <subject>`, max 88 chars, no trailing `.`, no `sec` alias)
 
 ## Verification Gate
 
-- [ ] `.\target\release-dev\maint-dev.exe git preflight --full` (or `just preflight`: `fmt`, 6-matrix `clippy`, `doc`, `nextest`, `cargo-deny`, `compat gate`, `changelog lint`, `docs-verify`, `ast-audit`, `workflow-audit`)
-- [ ] `just build-prod && just build-dev` (strict per-package isolated builds; never merge `maintd-user` features)
-- [ ] `.\target\release-dev\maint-dev.exe review --base origin/main --format md` (`just review`) and `.\target\release-dev\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe` (`just stats` for trajectory tracking)
+- [ ] `maint-dev git preflight --full` (or `just preflight`)
+- [ ] `maint-dev review --base origin/main --format md` (`just review`) and `maint-dev compat gate --format json`
+- [ ] `just build-prod && just build-dev` (strict per-package isolated builds when binaries change)
+- [ ] `just workflow-audit` (`actionlint`, `zizmor`, and `pwsh` AST when `.github/workflows/` changes)

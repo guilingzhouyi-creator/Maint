@@ -75,7 +75,8 @@ just build-dev
 
 ## PR 审查、Issue 自动分诊与发行版标签（Tag）规范
 
-- **PR 标题与自动标记**：PR 标题须遵循 Conventional Commits（`<type>(<scope>): <subject>`）。`.github/labeler.yml`（`actions/labeler`）按变更 Crate 路径自动标定 `area:*`，`pr-review.yml` 集成 `maint-dev review`（输出 SARIF 2.1.0 与 PR 摘要）、中英双语文档配对检查、`CON-*` SSOT 提示、`size/*` 分级、`breaking-change` 识别与新增 `unsafe` 审查提示。`.githooks/pre-push` 支持复用近期 `maint-dev git preflight --verify-stamp` 戳记以避免重复全量预检。
+- **统一提交、路由与 PR 正文规范**：所有非合并提交、本地 `main` 压缩合入与 PR 正文均须通过 `maint-dev` `commit_spec`（`CS001`–`CS012`、必填 scope、移除 `sec` 别名、标题 `<= 88` 字符、空行分隔、结构化正文与 `Verification:` 行）。合入前通过 `maint-dev git route --base main --head HEAD` 判定路由（小批量低风险可走 `maint-dev git integrate`，大批量或高危必须走 PR）。详见 [`docs/commit-and-release-standard.zh-CN.md`](docs/commit-and-release-standard.zh-CN.md)。
+- **PR 标题与自动标记**：PR 标题须遵循 `<type>(<scope>): <subject>`。`.github/labeler.yml`（`actions/labeler`）按变更 Crate 路径自动标定 `area:*`，`pr-review.yml` 集成 `maint-dev review`（输出 SARIF 2.1.0 与 PR 摘要）、`maint-dev changelog lint-commit --mode pr-body/--range`、中英双语文档配对检查、`CON-*` SSOT 提示、`size/*` 分级、`breaking-change` 识别与新增 `unsafe` 审查提示。`.githooks/pre-push` 在非 `main` 分支支持复用近期预检戳记，在 `refs/heads/main` 强制全量门禁。
 - **标签体系 SSOT**：全仓库标准标签集中声明于 `.github/labels.yml`，由 `labels-sync.yml` 幂等同步。
 - **Issue 自动分诊**：`.github/ISSUE_TEMPLATE/*.yml` 结构化字段在开启 Issue 时由 `issue-triage.yml` 自动分配 `area:*`、`priority:*` 与 `status: needs-triage`；待维护者标记优先级或分诊结论后自动摘除 `needs-triage`。
-- **附注 Tag 与不可变发行版**：生产发布标签（`vX.Y.Z`）必须为 **Annotated Tag**（`git tag -a vX.Y.Z -m "Release vX.Y.Z"`），且版本须与 `Cargo.toml` 和 `CHANGELOG.md` 严格一致，通过 `maint-dev git push --tag vX.Y.Z --approve` 单标签防限流推送。`.github/workflows/release.yml` 采用单次构建（`maint-dev release --reuse-prebuilt-bins`）、两段式 Draft 创建 → SLSA 溯源签名 → 转正发布流程以契合 Immutable Releases。
+- **附注 Tag 与不可变发行版**：生产发布标签（`vX.Y.Z`）须通过 `maint-dev release cut-tag --dry-run` → `--approve --push` 创建并单标签推送（强制校验 `origin/main` 祖先可达、`Cargo.toml` 与双语 `CHANGELOG*.md` 一致以及注解标签正文格式）。`.github/workflows/release.yml` 执行单次隔离构建、祖先与标签正文校验、Draft Release → SLSA 溯源签名 → SHA-256 复核 → 转正发布与资产校验。

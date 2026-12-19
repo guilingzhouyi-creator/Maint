@@ -7,6 +7,18 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- `maint-dev`, `.githooks/`, & `.github/workflows/`: Added unified `commit_spec` SSOT validator (`CS001`–`CS012`, mandatory scope, removed legacy `sec` alias, blank line, structured body, `Verification:` status, PR body & release-tag checks), dual-track `maint-dev git route` / `git check-range` / `git integrate`, and `maint-dev release readiness` / `release cut-tag` with bilingual guide (`docs/commit-and-release-standard.{md,zh-CN.md}`).
+
+### Changed
+- `.github/workflows/{pr-review,security-audit,release}.yml` & `.githooks/{commit-msg,pre-push}`: Wired `maint-dev.exe` commit/PR-body/range validation into `compat-sarif-review`, honored `CARGO_TARGET_DIR` in hooks, blocked oversized/high-risk direct pushes to `main`, and enforced `origin/main` ancestry, bilingual `CHANGELOG*.md`, tag message validation, SHA-256 verification, and post-publish asset checks in `release.yml`.
+
+### Fixed
+- `maint-ops/verify`: Removed obsolete `--no-external` flag and updated `verify-prod` assertions to match v5 `schemaVersion: "5.0"` (`report logs`) and `"2.0"` (`report memory-file-cache`).
+
+### Performance
+- `maint-protocol`, `maint-core`, `maint-remediate`, `maint-ops`, & `maint-cli`: Moved 7 static Draft 2020-12 JSON schemas (`assets/config_schema/*.json`) and Open Bus resource templates out of `json!({...})` macros into compact `OnceLock`-cached JSON, added `sha256_json_canonical` (`&mut dyn Write`) to deduplicate `Serializer` instantiations, unified owned `serde_json::from_str` calls onto `from_slice`, split `execute_companion_report` into `#[inline(never)]` handlers, and switched production `maint.exe` builds to the Windows native allocator (opt-in `mimalloc-alloc` retained), cutting stripped fat-LTO `maint.exe` by `427,520 B` (`10,155,008` → `9,727,488 B` local; faster cold-start across `help`/`schema`/`config`/`plan`).
+
 ## [5.0.0] - 2026-12-19
 
 ### Added

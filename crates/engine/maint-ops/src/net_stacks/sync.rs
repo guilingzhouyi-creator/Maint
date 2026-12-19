@@ -122,7 +122,7 @@ pub fn run_net_stacks_sync(
             .into());
         }
         let lkg_raw = maint_core::sync::read_utf8_no_bom(&lkg_p)?;
-        let _: ProxyBridgeProfileDoc = serde_json::from_str(&lkg_raw)?;
+        let _: ProxyBridgeProfileDoc = maint_core::from_json_bytes(lkg_raw.as_bytes())?;
         let target_sha = maint_core::sync::sha256_hex_bytes(lkg_raw.as_bytes());
         let active_sha = active_p
             .is_file()

@@ -1,7 +1,7 @@
 use maint_core::config::Policy;
 use maint_core::config::catalog::{self, ACCESS_TIER_REVERSIBLE_LOCAL};
 use maint_core::error::{MaintError, Result};
-use maint_core::sync::Sha256Writer;
+use maint_core::sync::sha256_json_canonical;
 use maint_core::{OutPaths, TimeDelta, UtcTimestamp, is_safe_op_id};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -76,11 +76,9 @@ pub struct PlanFingerprintPayload<'a> {
     pub steps: &'a [PlanStep],
 }
 
-/// Stream canonical JSON payload straight into `Sha256Writer` with zero full-JSON String allocation.
+/// Stream canonical JSON payload straight into `Sha256Writer` via `&mut dyn Write` (zero full-JSON String allocation).
 pub fn compute_plan_fingerprint_sha256(payload: &PlanFingerprintPayload<'_>) -> Result<String> {
-    let mut writer = Sha256Writer::new();
-    serde_json::to_writer(&mut writer, payload)?;
-    Ok(writer.finalize_hex())
+    Ok(sha256_json_canonical(payload)?)
 }
 
 #[must_use]
@@ -323,7 +321,7 @@ pub fn load_and_validate_plan(plan_path: &Path) -> Result<(MaintPlan, Policy)> {
         source,
     })?;
     let clean = maint_core::strip_utf8_bom(&raw);
-    let plan: MaintPlan = serde_json::from_str(clean)?;
+    let plan: MaintPlan = maint_core::from_json_bytes(clean.as_bytes())?;
     if plan.schema_version != PLAN_SCHEMA_VERSION {
         return Err(MaintError::InvalidConfig(format!(
             "unsupported plan schemaVersion {}",

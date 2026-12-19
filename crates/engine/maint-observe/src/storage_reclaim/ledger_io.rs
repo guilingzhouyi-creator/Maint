@@ -148,7 +148,7 @@ pub fn read_storage_reclaim_ledger(out_dir: &Path) -> Vec<ReclaimLedgerEvent> {
         if l.trim_ascii().is_empty() {
             return;
         }
-        if let Ok(ev) = serde_json::from_str::<ReclaimLedgerEvent>(l)
+        if let Ok(ev) = maint_core::from_json_bytes::<ReclaimLedgerEvent>(l.as_bytes())
             && !ev.ts.is_empty()
         {
             rows.push(ev);

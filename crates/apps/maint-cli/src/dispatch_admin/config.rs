@@ -16,7 +16,7 @@ use std::path::Path;
 
 /// Parse `--json-value` strictly as a valid JSON literal/object/array (never fall back to `Value::String`).
 pub fn parse_config_json_value(raw: &str) -> Result<Value, MaintError> {
-    serde_json::from_str::<Value>(raw).map_err(|e| {
+    maint_core::from_json_bytes::<Value>(raw.as_bytes()).map_err(|e| {
         MaintError::InvalidConfig(format!("invalid JSON literal for --json-value: {e}"))
     })
 }

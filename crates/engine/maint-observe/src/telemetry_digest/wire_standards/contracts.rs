@@ -7,14 +7,16 @@ pub const TELEMETRY_JSON_SCHEMA_2020_12_STR: &str = r##"{"$schema":"https://json
 pub fn telemetry_json_schema_2020_12_raw() -> Option<&'static serde_json::value::RawValue> {
     static SCHEMA_RAW: std::sync::OnceLock<Option<&'static serde_json::value::RawValue>> =
         std::sync::OnceLock::new();
-    *SCHEMA_RAW.get_or_init(|| serde_json::from_str(TELEMETRY_JSON_SCHEMA_2020_12_STR).ok())
+    *SCHEMA_RAW.get_or_init(|| {
+        maint_core::from_json_bytes(TELEMETRY_JSON_SCHEMA_2020_12_STR.as_bytes()).ok()
+    })
 }
 
 /// Emit a JSON Schema Draft 2020-12 contract describing `MaintTelemetrySnapshotV1` and CloudEvents v1.0.2 push frames.
 #[must_use]
 #[inline(never)]
 pub fn build_telemetry_json_schema_2020_12() -> Value {
-    serde_json::from_str(TELEMETRY_JSON_SCHEMA_2020_12_STR).unwrap_or(Value::Null)
+    maint_core::from_json_bytes(TELEMETRY_JSON_SCHEMA_2020_12_STR.as_bytes()).unwrap_or(Value::Null)
 }
 
 /// Emit an OS-neutral AsyncAPI 3.1.0 contract modeling ONLY asynchronous event streams (SSE, MCP notifications, local IPC streams).

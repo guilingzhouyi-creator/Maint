@@ -52,6 +52,7 @@ Maint/
     ├── evolution-and-architecture.{md,zh-CN.md} # Architecture chronicle (v0.1.0 -> v5.0.0)
     ├── win32-kernel-internals.{md,zh-CN.md}    # Split-privilege daemons, NT/MFT/USN, WOF, VHDX, icu.dll & SIMD
     ├── compat-policy.{md,zh-CN.md}             # v5.0.0-strict-governance Compat, ModuleSize & Isolation Gate
+    ├── commit-and-release-standard.{md,zh-CN.md} # Unified CS001-CS012 commit, dual-track routing & release tags
     ├── benchmarking.{md,zh-CN.md}              # 112-metric 6D Schema v3 reference baseline & regression SLA suite
     ├── migrations/v4-to-v5.{md,zh-CN.md}       # Complete v4.x -> v5.0.0 vocabulary, MCP & config migration map
     └── releases/                               # Immutable SemVer release manifests & dossiers (v0.x .. v4.x)

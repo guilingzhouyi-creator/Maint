@@ -254,7 +254,9 @@ pub fn run_audit_with_sink(
         .then(|| {
             invoke_context_audit(&home, &out_dir, opts.main_dir, &policy, false)
                 .ok()
-                .and_then(|c| serde_json::from_str::<Value>(&c.agent_summary_json).ok())
+                .and_then(|c| {
+                    maint_core::from_json_bytes::<Value>(c.agent_summary_json.as_bytes()).ok()
+                })
         })
         .flatten();
     #[cfg(not(feature = "sqlite-sessions"))]

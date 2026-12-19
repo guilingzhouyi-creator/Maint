@@ -221,9 +221,10 @@ pub(in crate::audit) fn build_network_section(
 
     let doh_health_p = proxy_dir.join(maint_core::config::catalog::REL_ARCHIVE_DNS_HEALTH);
     let doh_cfg = net_cfg.has_doh_configured().then_some(&net_cfg.doh);
-    let doh_health = fs::read_to_string(&doh_health_p)
-        .ok()
-        .and_then(|s| serde_json::from_str::<DnsHealthState>(maint_core::strip_utf8_bom(&s)).ok());
+    let doh_health = fs::read_to_string(&doh_health_p).ok().and_then(|s| {
+        maint_core::from_json_bytes::<DnsHealthState>(maint_core::strip_utf8_bom(&s).as_bytes())
+            .ok()
+    });
     let adapters = query_active_adapters();
     let primary_dns: Vec<String> = adapters
         .first()

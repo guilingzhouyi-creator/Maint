@@ -68,11 +68,13 @@ jobs:
           "$TRUSTED_BIN" --home "$RUNNER_TEMP/maint_home" review --base "$BASE_SHA"
           "$TRUSTED_BIN" --home "$RUNNER_TEMP/maint_home" compat gate --format json
           # Fail closed if PR removes symbolic inputs/assertions or adds undocumented #[kani::stub] in formal proofs.
-          git diff -U3 "$BASE_SHA".."$HEAD_SHA" -- crates/dev/maint-formal-proofs/ > /tmp/formal.diff || true
+          FORMAL_DIFF_PATH="$RUNNER_TEMP/formal.diff"
+          export FORMAL_DIFF_PATH
+          git diff -U3 "$BASE_SHA".."$HEAD_SHA" -- crates/dev/maint-formal-proofs/ > "$FORMAL_DIFF_PATH" || true
           PY_BIN="$(command -v python3 || command -v python)"
           "$PY_BIN" - <<'PY'
-          import pathlib, sys
-          diff = pathlib.Path('/tmp/formal.diff').read_text(encoding='utf-8', errors='replace')
+          import os, pathlib, sys
+          diff = pathlib.Path(os.environ['FORMAL_DIFF_PATH']).read_text(encoding='utf-8', errors='replace')
           rem_any = sum(1 for l in diff.splitlines() if l.startswith('-') and not l.startswith('---') and 'kani::any' in l)
           add_any = sum(1 for l in diff.splitlines() if l.startswith('+') and not l.startswith('+++') and 'kani::any' in l)
           rem_assert = sum(1 for l in diff.splitlines() if l.startswith('-') and not l.startswith('---') and ('assert!(' in l or 'assert_eq!(' in l))

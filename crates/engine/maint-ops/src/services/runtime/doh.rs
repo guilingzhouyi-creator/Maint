@@ -251,7 +251,9 @@ pub fn run_doh_service_action(
             let health_p = sdir.join(maint_core::config::catalog::REL_ARCHIVE_DNS_HEALTH);
             let st: Value = fs::read_to_string(&health_p)
                 .ok()
-                .and_then(|s| serde_json::from_str(maint_core::strip_utf8_bom(&s)).ok())
+                .and_then(|s| {
+                    maint_core::from_json_bytes(maint_core::strip_utf8_bom(&s).as_bytes()).ok()
+                })
                 .unwrap_or_else(|| json!({}));
             let default_sup = maint_core::platform_ports()
                 .profile

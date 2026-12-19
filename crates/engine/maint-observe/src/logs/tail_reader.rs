@@ -123,7 +123,7 @@ pub fn load_spike_rows(log_dir: &Path) -> Vec<SpikeRow> {
         if ln.trim_ascii().is_empty() {
             return;
         }
-        let Ok(payload) = serde_json::from_str::<SpikePayload>(ln) else {
+        let Ok(payload) = maint_core::from_json_bytes::<SpikePayload>(ln.as_bytes()) else {
             return;
         };
         if payload.ts.trim().is_empty() {

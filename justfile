@@ -98,9 +98,9 @@ build-dev:
 preflight:
     cargo run -p maint-dev --bin maint-dev -- git preflight --full --format json
 
-# Build production Release binaries per-package (CLI uses mimalloc; 24/7 daemons use Windows native LFH for minimal RSS/commit)
+# Build production Release binaries per-package (Windows native allocator for lean size & fast cold start; opt-in mimalloc-alloc preserved)
 build-prod:
-    cargo build --release --locked -p maint-cli --bin maint --features mimalloc-alloc
+    cargo build --release --locked -p maint-cli --bin maint
     cargo build --release --locked -p maintd-user --bin maintd-user
     cargo build --release --locked -p maintd-sys --bin maintd-sys
 
@@ -114,7 +114,7 @@ dup-deps:
 
 # Inspect .text binary bloat breakdown across all 3 release binaries (via unstripped size-audit profile)
 bloat-audit:
-    if (Get-Command cargo-bloat -ErrorAction SilentlyContinue) { cargo bloat --profile size-audit --locked -p maint-cli --bin maint --features mimalloc-alloc --crates -n 20 --message-format json; cargo bloat --profile size-audit --locked -p maintd-user --bin maintd-user --crates -n 15 --message-format json; cargo bloat --profile size-audit --locked -p maintd-sys --bin maintd-sys --crates -n 15 --message-format json } else { Write-Error "cargo-bloat not installed" }
+    if (Get-Command cargo-bloat -ErrorAction SilentlyContinue) { cargo bloat --profile size-audit --locked -p maint-cli --bin maint --crates -n 20 --message-format json; cargo bloat --profile size-audit --locked -p maintd-user --bin maintd-user --crates -n 15 --message-format json; cargo bloat --profile size-audit --locked -p maintd-sys --bin maintd-sys --crates -n 15 --message-format json } else { Write-Error "cargo-bloat not installed" }
 
 # Run Agent-native normalized JSON hotspot analyzers via maint-dev
 hotspot-size:
@@ -226,3 +226,19 @@ timings:
 # Install repo-local .githooks into core.hooksPath
 install-hooks:
     git config --local core.hooksPath .githooks
+
+# Classify diff into local_main (small/low-risk) vs pull_request (large/high-risk)
+route base="main" head="HEAD":
+    cargo run -p maint-dev --bin maint-dev -- git route --base {{base}} --head {{head}} --format json
+
+# Dry-run or execute atomic local-main squash integration for small low-risk branches
+integrate branch msg_file:
+    cargo run -p maint-dev --bin maint-dev -- git integrate --from {{branch}} --message-file {{msg_file}} --dry-run --format json
+
+# Check release readiness for workspace Cargo.toml version against origin/main and bilingual CHANGELOG
+release-ready:
+    cargo run -p maint-dev --bin maint-dev -- release readiness --format json
+
+# Preview standardized annotated release tag creation (add --approve --push via maint-dev directly to publish)
+cut-tag:
+    cargo run -p maint-dev --bin maint-dev -- release cut-tag --dry-run --format json

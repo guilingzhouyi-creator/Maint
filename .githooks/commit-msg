@@ -1,6 +1,6 @@
 #!/usr/bin/env sh
-# Conventional Commits gate for Maint.
-# Bypass intentionally when needed: SKIP_COMMIT_LINT=1 git commit ...
+# Unified commit message gate for Maint (delegates SSOT validation to maint-dev).
+# Bypass intentionally only in emergencies: SKIP_COMMIT_LINT=1 git commit ...
 set -eu
 
 if [ "${SKIP_COMMIT_LINT:-0}" = "1" ]; then
@@ -14,20 +14,25 @@ if [ -z "$MSG_FILE" ] || [ ! -f "$MSG_FILE" ]; then
 fi
 
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-if [ -x "$REPO_ROOT/target/release-dev/maint-dev.exe" ]; then
-    exec "$REPO_ROOT/target/release-dev/maint-dev.exe" changelog lint-commit --file "$MSG_FILE"
-elif [ -x "$REPO_ROOT/target/release/maint-dev.exe" ]; then
-    exec "$REPO_ROOT/target/release/maint-dev.exe" changelog lint-commit --file "$MSG_FILE"
-elif [ -x "$REPO_ROOT/target/debug/maint-dev.exe" ]; then
-    exec "$REPO_ROOT/target/debug/maint-dev.exe" changelog lint-commit --file "$MSG_FILE"
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+if [ -x "$TARGET_DIR/release-dev/maint-dev.exe" ]; then
+    exec "$TARGET_DIR/release-dev/maint-dev.exe" changelog lint-commit --mode commit --file "$MSG_FILE"
+elif [ -x "$TARGET_DIR/release/maint-dev.exe" ]; then
+    exec "$TARGET_DIR/release/maint-dev.exe" changelog lint-commit --mode commit --file "$MSG_FILE"
+elif [ -x "$TARGET_DIR/debug/maint-dev.exe" ]; then
+    exec "$TARGET_DIR/debug/maint-dev.exe" changelog lint-commit --mode commit --file "$MSG_FILE"
 fi
 
-# POSIX shell fallback when maint.exe has not been built yet.
+# POSIX shell fallback when maint-dev.exe has not been built yet (matches CS001-CS008 baseline).
+if grep -q "$(printf '\r')" "$MSG_FILE"; then
+    echo "commit-msg [CS012]: CRLF line endings detected; normalize to LF" >&2
+    exit 1
+fi
+
 FIRST_LINE="$(awk '
     /^[[:space:]]*$/ { next }
     /^[[:space:]]*#/ { next }
     {
-        sub(/\r$/, "", $0)
         gsub(/^[[:space:]]+|[[:space:]]+$/, "", $0)
         print $0
         exit
@@ -35,7 +40,7 @@ FIRST_LINE="$(awk '
 ' "$MSG_FILE")"
 
 if [ -z "$FIRST_LINE" ]; then
-    echo "commit-msg: empty commit message; expected <type>(<scope>): <subject>" >&2
+    echo "commit-msg [CS001]: empty commit message; expected <type>(<scope>): <subject>" >&2
     exit 1
 fi
 
@@ -45,9 +50,68 @@ case "$FIRST_LINE" in
         ;;
 esac
 
-if ! printf '%s\n' "$FIRST_LINE" | grep -Eq '^(feat|fix|perf|security|sec|refactor|docs|style|test|build|ci|chore)(\([A-Za-z0-9._, /-]+\))?(!)?: .+'; then
-    echo "commit-msg: invalid header '$FIRST_LINE'" >&2
-    echo "  expected: <type>(<scope>): <subject>  (types: feat, fix, perf, security, refactor, docs, style, test, build, ci, chore)" >&2
-    echo "  example : feat(cli): add changelog sync command" >&2
+if ! printf '%s\n' "$FIRST_LINE" | grep -Eq '^(feat|fix|perf|security|refactor|docs|style|test|build|ci|chore)\([A-Za-z0-9._, /-]+\)(!)?: .{6,}$'; then
+    echo "commit-msg [CS002]: invalid header '$FIRST_LINE'" >&2
+    echo "  expected: <type>(<scope>): <subject> (types: feat, fix, perf, security, refactor, docs, style, test, build, ci, chore)" >&2
+    echo "  example : feat(cli): add unified route check" >&2
+    exit 1
+fi
+
+HDR_LEN="$(printf '%s' "$FIRST_LINE" | wc -m | tr -d ' ')"
+if [ "$HDR_LEN" -gt 88 ]; then
+    echo "commit-msg [CS005]: header length $HDR_LEN exceeds 88 chars" >&2
+    exit 1
+fi
+
+case "$FIRST_LINE" in
+    *.)
+        echo "commit-msg [CS005]: header must not end with a trailing period" >&2
+        exit 1
+        ;;
+esac
+
+BODY_STATS="$(awk '
+    BEGIN { seen_hdr=0; blank_after=0; non_empty=0; has_verif=0 }
+    {
+        line=$0
+        sub(/^[[:space:]]+/, "", line)
+        sub(/[[:space:]]+$/, "", line)
+        if (line ~ /^#/) next
+        if (!seen_hdr) {
+            if (line == "") next
+            seen_hdr=1
+            next
+        }
+        if (blank_after == 0) {
+            if (line == "") { blank_after=1; next }
+            print "NO_BLANK"
+            exit
+        }
+        if (line == "") next
+        non_empty++
+        low=tolower(line)
+        if (low ~ /^verification:/ && (low ~ /pass/ || low ~ /fail/ || low ~ /skipped/ || low ~ /blocked/ || low ~ /not run/ || low ~ /not_run/)) {
+            has_verif=1
+        }
+    }
+    END {
+        if (blank_after == 0) print "NO_BLANK"
+        else printf "%d %d\n", non_empty, has_verif
+    }
+' "$MSG_FILE")"
+
+if [ "$BODY_STATS" = "NO_BLANK" ]; then
+    echo "commit-msg [CS006]: missing blank line between commit header and body" >&2
+    exit 1
+fi
+
+BODY_LINES="$(printf '%s' "$BODY_STATS" | awk '{print $1}')"
+HAS_VERIF="$(printf '%s' "$BODY_STATS" | awk '{print $2}')"
+if [ "${BODY_LINES:-0}" -lt 2 ]; then
+    echo "commit-msg [CS007]: body requires at least 2 substantive lines (change details + Verification:)" >&2
+    exit 1
+fi
+if [ "${HAS_VERIF:-0}" -ne 1 ]; then
+    echo "commit-msg [CS008]: missing Verification: line with observed status (PASS/FAIL/SKIPPED/BLOCKED/NOT RUN)" >&2
     exit 1
 fi
