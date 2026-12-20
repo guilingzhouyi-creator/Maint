@@ -11,8 +11,55 @@ use maint_ops::config::{
 };
 use maint_ops::config_doctor::config_doctor;
 use maint_ops::services::signal_daemons_reload;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::path::Path;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigValidateItem {
+    target: &'static str,
+    ok: bool,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ConfigValidateReply {
+    ok: bool,
+    action: &'static str,
+    results: Vec<ConfigValidateItem>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigDiffItem<P> {
+    target: &'static str,
+    base_path: String,
+    local_overlay_path: String,
+    local_overlay_exists: bool,
+    diff_count: usize,
+    patch_diffs: P,
+}
+
+#[derive(Serialize)]
+struct ConfigDiffReply<P> {
+    ok: bool,
+    action: &'static str,
+    targets: Vec<ConfigDiffItem<P>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigMigrateReply<'a> {
+    ok: bool,
+    action: &'static str,
+    from_version: &'a str,
+    to_version: &'a str,
+    targets: Vec<&'static str>,
+    dry_run: bool,
+    persisted: bool,
+    migration: Value,
+}
 
 /// Parse `--json-value` strictly as a valid JSON literal/object/array (never fall back to `Value::String`).
 pub fn parse_config_json_value(raw: &str) -> Result<Value, MaintError> {
@@ -53,17 +100,17 @@ fn run_config_validate(
         let check = validate_merged_target(main_dir, t, &eff_val, &base_val);
         let ok = check.is_ok();
         all_ok &= ok;
-        results.push(json!({
-            "target": t.id(),
-            "ok": ok,
-            "error": check.err().map(|e| e.to_string()),
-        }));
+        results.push(ConfigValidateItem {
+            target: t.id(),
+            ok,
+            error: check.err().map(|e| e.to_string()),
+        });
     }
-    Ok(json!({
-        "ok": all_ok,
-        "action": "validate",
-        "results": results,
-    }))
+    Ok(maint_core::to_json_value(ConfigValidateReply {
+        ok: all_ok,
+        action: "validate",
+        results,
+    })?)
 }
 
 fn run_config_diff(
@@ -81,20 +128,21 @@ fn run_config_diff(
         let mut eff_val = base_val.clone();
         merge_json_overlay(&mut eff_val, ov_val);
         let patch = compute_json_patch_diff(&base_val, &eff_val);
-        entries.push(json!({
-            "target": t.id(),
-            "basePath": base_p.display().to_string(),
-            "localOverlayPath": local_p.display().to_string(),
-            "localOverlayExists": local_p.is_file(),
-            "diffCount": patch.len(),
-            "patchDiffs": patch,
-        }));
+        let diff_count = patch.len();
+        entries.push(ConfigDiffItem {
+            target: t.id(),
+            base_path: base_p.display().to_string(),
+            local_overlay_path: local_p.display().to_string(),
+            local_overlay_exists: local_p.is_file(),
+            diff_count,
+            patch_diffs: patch,
+        });
     }
-    Ok(json!({
-        "ok": true,
-        "action": "diff",
-        "targets": entries,
-    }))
+    Ok(maint_core::to_json_value(ConfigDiffReply {
+        ok: true,
+        action: "diff",
+        targets: entries,
+    })?)
 }
 
 struct ConfigMigrateCliReq<'a> {
@@ -117,16 +165,22 @@ fn run_config_migrate(req: ConfigMigrateCliReq<'_>) -> anyhow::Result<Value> {
         req.dry_run,
         req.approve,
     )?;
-    Ok(json!({
-        "ok": mig.get("ok").and_then(Value::as_bool).unwrap_or(true),
-        "action": "migrate",
-        "fromVersion": req.from_version.unwrap_or("4"),
-        "toVersion": req.to_version.unwrap_or("5"),
-        "targets": targets.iter().map(|t| t.id()).collect::<Vec<_>>(),
-        "dryRun": mig.get("dryRun").and_then(Value::as_bool).unwrap_or(req.dry_run || !req.approve),
-        "persisted": mig.get("persisted").and_then(Value::as_bool).unwrap_or(false),
-        "migration": mig,
-    }))
+    Ok(maint_core::to_json_value(ConfigMigrateReply {
+        ok: mig.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        action: "migrate",
+        from_version: req.from_version.unwrap_or("4"),
+        to_version: req.to_version.unwrap_or("5"),
+        targets: targets.iter().map(|t| t.id()).collect(),
+        dry_run: mig
+            .get("dryRun")
+            .and_then(Value::as_bool)
+            .unwrap_or(req.dry_run || !req.approve),
+        persisted: mig
+            .get("persisted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        migration: mig,
+    })?)
 }
 
 #[inline(never)]

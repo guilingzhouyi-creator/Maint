@@ -17,9 +17,61 @@ use maint_governance::{
     BlastRadiusBudget, GovernanceKernel, GovernanceRequest, OcapAuthorizationMeta,
     canonical_args_sha256, governance_decisions_path,
 };
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::path::Path;
 use std::time::Instant;
+
+#[derive(Serialize)]
+struct PeerObserveArgs {
+    action: &'static str,
+    target: &'static str,
+}
+
+#[derive(Serialize)]
+struct PeerToolCallParams<'a, A> {
+    name: &'a str,
+    arguments: A,
+}
+
+#[derive(Serialize)]
+struct PeerRpcReq<'a, I, A> {
+    jsonrpc: &'static str,
+    id: I,
+    method: &'static str,
+    params: PeerToolCallParams<'a, A>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerProbeReply<P> {
+    ok: bool,
+    local: Value,
+    configured_peers_count: usize,
+    enabled_peers_count: usize,
+    reachable_peers_count: usize,
+    peers: P,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerCanonicalArgs<'a> {
+    peer_id: &'a str,
+    tool: &'a str,
+    tool_args: &'a Value,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PeerDispatchReply<'a, R> {
+    ok: bool,
+    peer_id: &'a str,
+    http_status: u32,
+    rtt_ms: u64,
+    idempotency_key: String,
+    governance_receipt: R,
+    remote: Value,
+}
 
 /// Input descriptor for dispatching a governed MCP tool invocation to a remote peer node.
 pub struct PeerDispatchReq<'a> {
@@ -48,19 +100,19 @@ pub fn probe_all_peers_telemetry(main_dir: &Path, out_dir: &Path) -> Value {
         .unwrap_or_else(|_| std::sync::Arc::new(Policy::default()));
 
     let mut peers_out = Vec::new();
-    let rpc_body = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": "maint_observe",
-            "arguments": {
-                "action": "inspect",
-                "target": "telemetry"
-            }
-        }
+    let rpc_body = serde_json::to_string(&PeerRpcReq {
+        jsonrpc: "2.0",
+        id: 1u32,
+        method: "tools/call",
+        params: PeerToolCallParams {
+            name: "maint_observe",
+            arguments: PeerObserveArgs {
+                action: "inspect",
+                target: "telemetry",
+            },
+        },
     })
-    .to_string();
+    .unwrap_or_default();
 
     let tc = current_trace_context();
     let trace_id = tc.trace_id.unwrap_or_else(|| new_op_id("peer-probe"));
@@ -132,15 +184,17 @@ pub fn probe_all_peers_telemetry(main_dir: &Path, out_dir: &Path) -> Value {
         peers_out.push(snap);
     }
 
-    let reachable_count = peers_out.iter().filter(|p| p.reachable).count();
-    json!({
-        "ok": true,
-        "local": local_hw,
-        "configuredPeersCount": policy.mcp.peers.len(),
-        "enabledPeersCount": peers_out.len(),
-        "reachablePeersCount": reachable_count,
-        "peers": peers_out,
+    let reachable_peers_count = peers_out.iter().filter(|p| p.reachable).count();
+    let enabled_peers_count = peers_out.len();
+    maint_core::to_json_value(PeerProbeReply {
+        ok: true,
+        local: local_hw,
+        configured_peers_count: policy.mcp.peers.len(),
+        enabled_peers_count,
+        reachable_peers_count,
+        peers: peers_out,
     })
+    .unwrap_or(Value::Null)
 }
 
 fn is_readonly_peer_tool(tool: &str, tool_args: &Value) -> bool {
@@ -231,11 +285,11 @@ pub fn dispatch_peer_mcp_call(
         exec_ctx.trace_id.clone()
     };
     let action_name = format!("peer.dispatch.{}.{}", peer.id, req.tool);
-    let canonical_args = serde_json::to_string(&json!({
-        "peerId": peer.id,
-        "tool": req.tool,
-        "toolArgs": req.tool_args,
-    }))
+    let canonical_args = serde_json::to_string(&PeerCanonicalArgs {
+        peer_id: &peer.id,
+        tool: req.tool,
+        tool_args: &req.tool_args,
+    })
     .unwrap_or_default();
     let args_hash = canonical_args_sha256(&action_name, &canonical_args);
     let idem_key = req
@@ -279,16 +333,16 @@ pub fn dispatch_peer_mcp_call(
     )?;
     let receipt = permit.consume_for_execution(&action_name, Some(&args_hash), None)?;
 
-    let rpc_body = json!({
-        "jsonrpc": "2.0",
-        "id": op_id,
-        "method": "tools/call",
-        "params": {
-            "name": req.tool,
-            "arguments": req.tool_args,
-        }
+    let rpc_body = serde_json::to_string(&PeerRpcReq {
+        jsonrpc: "2.0",
+        id: op_id.as_str(),
+        method: "tools/call",
+        params: PeerToolCallParams {
+            name: req.tool,
+            arguments: &req.tool_args,
+        },
     })
-    .to_string();
+    .unwrap_or_default();
     let sw = Instant::now();
     let (status, remote_val) = post_peer_json_rpc(
         peer,
@@ -300,13 +354,13 @@ pub fn dispatch_peer_mcp_call(
         Some(req.tool),
     )?;
     let rtt_ms = u64::try_from(sw.elapsed().as_millis()).unwrap_or(u64::MAX);
-    Ok(json!({
-        "ok": status == 200 && remote_val.get("error").is_none(),
-        "peerId": peer.id,
-        "httpStatus": status,
-        "rttMs": rtt_ms,
-        "idempotencyKey": idem_key,
-        "governanceReceipt": receipt,
-        "remote": remote_val,
-    }))
+    Ok(maint_core::to_json_value(PeerDispatchReply {
+        ok: status == 200 && remote_val.get("error").is_none(),
+        peer_id: &peer.id,
+        http_status: status,
+        rtt_ms,
+        idempotency_key: idem_key,
+        governance_receipt: receipt,
+        remote: remote_val,
+    })?)
 }

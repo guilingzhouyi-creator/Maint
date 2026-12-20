@@ -6,7 +6,7 @@ use maint_core::pool::read_json_pointer_value;
 use maint_core::sync::read_json_no_bom;
 use maint_core::{HomePaths, MaintError, OutPaths, Policy, Result};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 /// Consolidated 5-target configuration plane identifiers.
@@ -179,20 +179,34 @@ pub fn resolve_target_paths_with_out(
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogOverridesView<'a, A, G, E, PS, PR, TP> {
+    schema: u32,
+    updated: &'a str,
+    agent_catalog: A,
+    governance_matrix: G,
+    elevation_registry: E,
+    proxy_stacks: &'a PS,
+    port_app_rules: &'a PR,
+    toolchain_probes: &'a TP,
+}
+
 fn catalog_overrides_view_json(main_dir: &Path, ov_doc: &CatalogOverridesDoc) -> Value {
     let net_enabled = global_config_plane_pool()
         .snapshot_for(main_dir)
         .is_ok_and(|s| s.network.profile.enabled);
-    json!({
-        "schema": ov_doc.schema,
-        "updated": ov_doc.updated,
-        "agentCatalog": ov_doc.apply_to_agent_catalog(),
-        "governanceMatrix": ov_doc.apply_to_governance_matrix(),
-        "elevationRegistry": ov_doc.apply_to_elevation_registry(net_enabled, main_dir),
-        "proxyStacks": ov_doc.proxy_stacks,
-        "portAppRules": ov_doc.port_app_rules,
-        "toolchainProbes": ov_doc.toolchain_probes,
+    maint_core::to_json_value(CatalogOverridesView {
+        schema: ov_doc.schema,
+        updated: &ov_doc.updated,
+        agent_catalog: ov_doc.apply_to_agent_catalog(),
+        governance_matrix: ov_doc.apply_to_governance_matrix(),
+        elevation_registry: ov_doc.apply_to_elevation_registry(net_enabled, main_dir),
+        proxy_stacks: &ov_doc.proxy_stacks,
+        port_app_rules: &ov_doc.port_app_rules,
+        toolchain_probes: &ov_doc.toolchain_probes,
     })
+    .unwrap_or(Value::Null)
 }
 
 pub fn load_default_json(main_dir: &Path, target: ConfigTargetKind) -> Result<Value> {
@@ -227,7 +241,8 @@ pub fn load_base_json(
 }
 
 pub fn load_overlay_json(local_path: &Path) -> Result<Value> {
-    Ok(maint_core::config::read_optional_overlay(local_path)?.unwrap_or_else(|| json!({})))
+    Ok(maint_core::config::read_optional_overlay(local_path)?
+        .unwrap_or_else(|| Value::Object(Default::default())))
 }
 
 pub fn load_effective_target_json(
@@ -248,6 +263,30 @@ pub fn load_effective_target_json(
     Ok(eff)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigDomainsDaemonMeta<'a> {
+    sys_config_generation: &'a Value,
+    user_config_generation: &'a Value,
+    sys_hot_reload_lkg: &'a Value,
+    user_hot_reload_lkg: &'a Value,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ConfigDomainsPayload<'a, G, D> {
+    ok: bool,
+    schema_version: &'static str,
+    maint_home: String,
+    out_dir: String,
+    generations: Option<G>,
+    loaded_from_lkg: bool,
+    last_error: Option<&'a str>,
+    domains_count: usize,
+    domains: D,
+    daemons: ConfigDomainsDaemonMeta<'a>,
+}
+
 /// Build unified 8-domain configuration plane inventory + daemon generations payload.
 #[must_use]
 pub fn build_config_domains_payload(main_dir: &Path, out_dir: &Path) -> Value {
@@ -256,23 +295,33 @@ pub fn build_config_domains_payload(main_dir: &Path, out_dir: &Path) -> Value {
     let daemons = maint_core::platform_ports()
         .daemon_control
         .build_daemon_status_payload(main_dir, out_dir);
-    json!({
-        "ok": true,
-        "schemaVersion": "1.0",
-        "maintHome": main_dir.display().to_string(),
-        "outDir": out_dir.display().to_string(),
-        "generations": plane_meta.as_ref().map(|s| s.generations),
-        "loadedFromLkg": plane_meta.as_ref().is_some_and(|s| s.loaded_from_lkg),
-        "lastError": plane_meta.as_ref().and_then(|s| s.last_error.clone()),
-        "domainsCount": domains.len(),
-        "domains": domains,
-        "daemons": {
-            "sysConfigGeneration": daemons.pointer("/sysDaemon/snapshot/configGeneration").cloned().unwrap_or(Value::Null),
-            "userConfigGeneration": daemons.pointer("/userDaemon/snapshot/configGeneration").cloned().unwrap_or(Value::Null),
-            "sysHotReloadLkg": daemons.pointer("/sysDaemon/snapshot/hotReloadLkg").cloned().unwrap_or(Value::Null),
-            "userHotReloadLkg": daemons.pointer("/userDaemon/snapshot/hotReloadLkg").cloned().unwrap_or(Value::Null),
-        }
+    let domains_count = domains.len();
+    maint_core::to_json_value(ConfigDomainsPayload {
+        ok: true,
+        schema_version: "1.0",
+        maint_home: main_dir.display().to_string(),
+        out_dir: out_dir.display().to_string(),
+        generations: plane_meta.as_ref().map(|s| s.generations),
+        loaded_from_lkg: plane_meta.as_ref().is_some_and(|s| s.loaded_from_lkg),
+        last_error: plane_meta.as_ref().and_then(|s| s.last_error.as_deref()),
+        domains_count,
+        domains,
+        daemons: ConfigDomainsDaemonMeta {
+            sys_config_generation: daemons
+                .pointer("/sysDaemon/snapshot/configGeneration")
+                .unwrap_or(&Value::Null),
+            user_config_generation: daemons
+                .pointer("/userDaemon/snapshot/configGeneration")
+                .unwrap_or(&Value::Null),
+            sys_hot_reload_lkg: daemons
+                .pointer("/sysDaemon/snapshot/hotReloadLkg")
+                .unwrap_or(&Value::Null),
+            user_hot_reload_lkg: daemons
+                .pointer("/userDaemon/snapshot/hotReloadLkg")
+                .unwrap_or(&Value::Null),
+        },
     })
+    .unwrap_or(Value::Null)
 }
 
 /// Unified T0 redacted configuration slice reader supporting `target`, `domain`, `view`, and JSON `pointer`.
@@ -321,15 +370,29 @@ pub fn read_config_slice_payload(
         .unwrap_or_else(|| target.default_domain_id());
     let spec = dom_opt.map(domain_spec);
 
-    Ok(json!({
-        "ok": true,
-        "target": target.id(),
-        "domain": dom_id,
-        "domainMeta": spec,
-        "view": view.as_str(),
-        "pointer": if eff_ptr.is_empty() { "/" } else { eff_ptr },
-        "basePath": base_p.display().to_string(),
-        "localOverlayPath": local_p.display().to_string(),
-        "value": slice,
-    }))
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ConfigSlicePayload<'a, S> {
+        ok: bool,
+        target: &'static str,
+        domain: &'static str,
+        domain_meta: Option<S>,
+        view: &'static str,
+        pointer: &'a str,
+        base_path: String,
+        local_overlay_path: String,
+        value: Value,
+    }
+
+    Ok(maint_core::to_json_value(ConfigSlicePayload {
+        ok: true,
+        target: target.id(),
+        domain: dom_id,
+        domain_meta: spec,
+        view: view.as_str(),
+        pointer: if eff_ptr.is_empty() { "/" } else { eff_ptr },
+        base_path: base_p.display().to_string(),
+        local_overlay_path: local_p.display().to_string(),
+        value: slice,
+    })?)
 }

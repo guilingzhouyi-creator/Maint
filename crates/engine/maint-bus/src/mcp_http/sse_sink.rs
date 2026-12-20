@@ -7,7 +7,25 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use maint_core::limits::MAX_SSE_REPLAY_EVENTS;
 use maint_core::{StreamFrameKind, StreamSink};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpProgressParams<'a> {
+    progress: &'a Value,
+    total: &'a Value,
+    message: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress_token: Option<&'a Value>,
+}
+
+#[derive(Serialize)]
+struct McpProgressNotif<'a> {
+    jsonrpc: &'static str,
+    method: &'static str,
+    params: McpProgressParams<'a>,
+}
 
 use crate::PushRuntimeState;
 
@@ -108,21 +126,19 @@ impl StreamSink for ChunkedSseStreamSink<'_> {
         {
             let mut clean = payload.clone();
             maint_core::redact_json_value(&mut clean);
-            let mut params = json!({
-                "progress": clean.get("progress").cloned().unwrap_or(json!(0)),
-                "total": clean.get("total").cloned().unwrap_or(json!(1)),
-                "message": clean.get("message").cloned().unwrap_or(json!("")),
-            });
-            if let Some(ref tok) = self.progress_token
-                && let Some(obj) = params.as_object_mut()
-            {
-                obj.insert("progressToken".to_owned(), tok.clone());
-            }
-            let notif = json!({
-                "jsonrpc": "2.0",
-                "method": "notifications/progress",
-                "params": params,
-            });
+            let zero = Value::from(0);
+            let one = Value::from(1);
+            let empty = Value::String(String::new());
+            let notif = McpProgressNotif {
+                jsonrpc: "2.0",
+                method: "notifications/progress",
+                params: McpProgressParams {
+                    progress: clean.get("progress").unwrap_or(&zero),
+                    total: clean.get("total").unwrap_or(&one),
+                    message: clean.get("message").unwrap_or(&empty),
+                    progress_token: self.progress_token.as_ref(),
+                },
+            };
             if let Ok(line) = serde_json::to_string(&notif) {
                 if self.sse_writer.is_some() && self.progress_token.is_some() {
                     self.write_sse_frame(&line);

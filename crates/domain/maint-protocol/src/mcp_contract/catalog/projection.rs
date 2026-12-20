@@ -6,15 +6,41 @@ use super::{
 };
 use crate::strings::ACCESS_TIER_READ_ONLY;
 use maint_core::json_val::mcp_ro_annotations;
-use serde_json::{Map, Value, json};
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpMutAnnotations {
+    read_only_hint: bool,
+    destructive_hint: bool,
+    idempotent_hint: bool,
+    open_world_hint: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpToolMeta<'a> {
+    cluster: &'a str,
+    tier: &'a str,
+    min_profile: &'a str,
+    transports: &'a [&'a str],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpToolExecution {
+    task_support: &'static str,
+}
 
 fn mcp_mut_annotations(destructive: bool, idempotent: bool) -> Value {
-    json!({
-        "readOnlyHint": false,
-        "destructiveHint": destructive,
-        "idempotentHint": idempotent,
-        "openWorldHint": false
+    maint_core::to_json_value(McpMutAnnotations {
+        read_only_hint: false,
+        destructive_hint: destructive,
+        idempotent_hint: idempotent,
+        open_world_hint: false,
     })
+    .unwrap_or(Value::Null)
 }
 
 fn assemble_tool_value(
@@ -51,17 +77,20 @@ fn assemble_tool_value(
     } else {
         &["stdio"]
     };
-    obj.insert(
-        "_meta".to_owned(),
-        json!({
-            "cluster": entry.cluster.as_str(),
-            "tier": tier_override.unwrap_or(entry.tier),
-            "minProfile": entry.min_profile,
-            "transports": transports_override.unwrap_or(default_transports),
-        }),
-    );
-    if task_support {
-        obj.insert("execution".to_owned(), json!({ "taskSupport": "optional" }));
+    if let Ok(meta) = maint_core::to_json_value(McpToolMeta {
+        cluster: entry.cluster.as_str(),
+        tier: tier_override.unwrap_or(entry.tier),
+        min_profile: entry.min_profile,
+        transports: transports_override.unwrap_or(default_transports),
+    }) {
+        obj.insert("_meta".to_owned(), meta);
+    }
+    if task_support
+        && let Ok(exec) = maint_core::to_json_value(McpToolExecution {
+            task_support: "optional",
+        })
+    {
+        obj.insert("execution".to_owned(), exec);
     }
     Value::Object(obj)
 }

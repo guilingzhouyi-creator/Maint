@@ -1,7 +1,7 @@
 use maint_core::StreamSink;
 use maint_core::error::MaintError;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 /// Unified machine/human output selector accepted globally via `--format`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +187,51 @@ pub fn subcommand_tier(parent: &str, sub: &str) -> &'static str {
     command_tier(parent)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CliSubcmdSchema<'a> {
+    name: &'a str,
+    tier: &'static str,
+    args: Vec<String>,
+    arg_details: Vec<Value>,
+    summary: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CliCmdSchema<'a> {
+    name: &'a str,
+    tier: &'static str,
+    args: Vec<String>,
+    arg_details: Vec<Value>,
+    summary: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    subcommands: Vec<CliSubcmdSchema<'a>>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CliOpenBusSchema {
+    schema: &'static str,
+    http_routes: Vec<&'static str>,
+    named_pipe: &'static str,
+    cloud_event_types: &'static [&'static str],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CliSchemaDoc<'a> {
+    schema_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filter: Option<&'a str>,
+    exit_codes: Value,
+    global_flags: Vec<String>,
+    global_flag_details: Vec<Value>,
+    error_envelope_schema: Value,
+    open_bus: CliOpenBusSchema,
+    commands: Vec<CliCmdSchema<'a>>,
+}
+
 /// Return machine-readable schema metadata derived directly from static `CmdSpec` tables (zero drift).
 #[must_use]
 pub fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
@@ -199,11 +244,11 @@ pub fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
         .iter()
         .map(crate::parser::ArgSpec::schema_json)
         .collect();
-    let all_commands: Vec<Value> = crate::args::ROOT_SUBCOMMANDS
+    let all_commands: Vec<CliCmdSchema<'_>> = crate::args::ROOT_SUBCOMMANDS
         .iter()
         .map(|sc| {
             let mut args = Vec::new();
-            let sub_details: Vec<Value> = sc
+            let sub_details: Vec<CliSubcmdSchema<'_>> = sc
                 .subcommands
                 .iter()
                 .map(|sub| {
@@ -217,19 +262,16 @@ pub fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
                         .iter()
                         .map(crate::parser::ArgSpec::schema_json)
                         .collect();
-                    json!({
-                        "name": sub.name,
-                        "tier": subcommand_tier(sc.name, sub.name),
-                        "args": sub_args,
-                        "argDetails": sub_arg_details,
-                        "summary": sub.about,
-                    })
+                    CliSubcmdSchema {
+                        name: sub.name,
+                        tier: subcommand_tier(sc.name, sub.name),
+                        args: sub_args,
+                        arg_details: sub_arg_details,
+                        summary: sub.about,
+                    }
                 })
                 .collect();
-            let sub_names: Vec<&str> = sub_details
-                .iter()
-                .filter_map(|v| v.get("name").and_then(Value::as_str))
-                .collect();
+            let sub_names: Vec<&str> = sub_details.iter().map(|v| v.name).collect();
             if !sub_names.is_empty() {
                 args.push(format!("<{}>", sub_names.join("|")));
             }
@@ -241,19 +283,14 @@ pub fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
                 .iter()
                 .map(crate::parser::ArgSpec::schema_json)
                 .collect();
-            let mut obj = json!({
-                "name": sc.name,
-                "tier": command_tier(sc.name),
-                "args": args,
-                "argDetails": arg_details,
-                "summary": sc.about,
-            });
-            if !sub_details.is_empty()
-                && let Some(m) = obj.as_object_mut()
-            {
-                m.insert("subcommands".to_owned(), Value::Array(sub_details));
+            CliCmdSchema {
+                name: sc.name,
+                tier: command_tier(sc.name),
+                args,
+                arg_details,
+                summary: sc.about,
+                subcommands: sub_details,
             }
-            obj
         })
         .collect();
 
@@ -263,41 +300,32 @@ pub fn build_cli_schema(cmd_filter: Option<&str>) -> Value {
         .iter()
         .map(|r| r.path)
         .collect();
-    let open_bus = json!({
-        "schema": "maint.telemetry.open_bus.v1",
-        "httpRoutes": open_bus_routes,
-        "namedPipe": maint_core::config::catalog::default_digest_ipc_endpoint(),
-        "cloudEventTypes": maint_protocol::OPEN_BUS_CLOUD_EVENT_TYPES,
-    });
-    if let Some(needle) = cmd_filter.map(str::trim).filter(|s| !s.is_empty()) {
-        let lower = needle.to_ascii_lowercase();
-        let matched: Vec<Value> = all_commands
-            .into_iter()
-            .filter(|c| {
-                c.get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|n| n.eq_ignore_ascii_case(&lower) || n.contains(&lower))
-            })
-            .collect();
-        return json!({
-            "schemaVersion": 1,
-            "filter": needle,
-            "exitCodes": exit_codes,
-            "globalFlags": global_flags,
-            "globalFlagDetails": global_flag_details,
-            "errorEnvelopeSchema": error_envelope_schema,
-            "openBus": open_bus,
-            "commands": matched,
-        });
-    }
-
-    json!({
-        "schemaVersion": 1,
-        "exitCodes": exit_codes,
-        "globalFlags": global_flags,
-        "globalFlagDetails": global_flag_details,
-        "errorEnvelopeSchema": error_envelope_schema,
-        "openBus": open_bus,
-        "commands": all_commands,
+    let open_bus = CliOpenBusSchema {
+        schema: "maint.telemetry.open_bus.v1",
+        http_routes: open_bus_routes,
+        named_pipe: maint_core::config::catalog::default_digest_ipc_endpoint(),
+        cloud_event_types: &maint_protocol::OPEN_BUS_CLOUD_EVENT_TYPES,
+    };
+    let (filter, commands) =
+        if let Some(needle) = cmd_filter.map(str::trim).filter(|s| !s.is_empty()) {
+            let lower = needle.to_ascii_lowercase();
+            let matched = all_commands
+                .into_iter()
+                .filter(|c| c.name.eq_ignore_ascii_case(&lower) || c.name.contains(&lower))
+                .collect();
+            (Some(needle), matched)
+        } else {
+            (None, all_commands)
+        };
+    maint_core::to_json_value(CliSchemaDoc {
+        schema_version: 1,
+        filter,
+        exit_codes,
+        global_flags,
+        global_flag_details,
+        error_envelope_schema,
+        open_bus,
+        commands,
     })
+    .unwrap_or(Value::Null)
 }

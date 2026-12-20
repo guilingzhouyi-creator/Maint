@@ -3,8 +3,52 @@ use maint_core::HomePaths;
 #[cfg(windows)]
 use maint_core::config::catalog;
 use maint_core::{OutPaths, Result};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::path::Path;
+
+#[cfg(windows)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TzStatusReply<R, P> {
+    ok: bool,
+    active_proxy_runtime: R,
+    toolchain_tz_probe: P,
+    baseline_active: bool,
+}
+
+#[cfg(not(windows))]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PortableUnsupportedReply {
+    ok: bool,
+    supported: bool,
+    platform: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    utc_bias_minutes: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    observed_listeners: Option<usize>,
+    reason: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PortableHostHardwareReply<V, L, C> {
+    ok: bool,
+    platform: &'static str,
+    family: &'static str,
+    is_native: bool,
+    main_dir: String,
+    out_dir: String,
+    elevated: bool,
+    uptime_secs: Option<u64>,
+    memory: Option<Value>,
+    hardware: Option<Value>,
+    volumes: V,
+    tcp_listeners_count: usize,
+    tcp_listeners: L,
+    capabilities: C,
+}
 
 /// Sample live OS memory cache & standby counters via shared analytics kernel probe.
 pub fn sample_live_memory_file_cache_value(main_dir: &Path, reason: &str) -> Result<Value> {
@@ -49,12 +93,13 @@ pub fn probe_tz_status(setup_dir: &Path, main_dir: &Path, out_dir: &Path, deep: 
             catalog_ov.as_deref().map_or(&[], |c| &c.toolchain_probes),
         );
         let conflict = probe.conflict_detected;
-        json!({
-            "ok": !conflict,
-            "activeProxyRuntime": runtime,
-            "toolchainTzProbe": probe,
-            "baselineActive": baseline.as_ref().is_some_and(|b| b.override_active),
+        maint_core::to_json_value(TzStatusReply {
+            ok: !conflict,
+            active_proxy_runtime: runtime,
+            toolchain_tz_probe: probe,
+            baseline_active: baseline.as_ref().is_some_and(|b| b.override_active),
         })
+        .unwrap_or(Value::Null)
     }
     #[cfg(not(windows))]
     {
@@ -66,13 +111,15 @@ pub fn probe_tz_status(setup_dir: &Path, main_dir: &Path, out_dir: &Path, deep: 
             maint_core::PortOutcome::Ok(mins) => Some(mins),
             _ => None,
         };
-        json!({
-            "ok": true,
-            "supported": false,
-            "platform": maint_core::platform_ports().identity.id,
-            "utcBiasMinutes": bias,
-            "reason": "toolchain timezone & proxy runtime probe requires native platform adapter",
+        maint_core::to_json_value(PortableUnsupportedReply {
+            ok: true,
+            supported: false,
+            platform: maint_core::platform_ports().identity.id,
+            utc_bias_minutes: bias,
+            observed_listeners: None,
+            reason: "toolchain timezone & proxy runtime probe requires native platform adapter",
         })
+        .unwrap_or(Value::Null)
     }
 }
 
@@ -105,13 +152,14 @@ pub fn probe_net_verify(setup_dir: &Path, main_dir: &Path) -> Result<Value> {
             maint_core::PortOutcome::Ok(rows) => rows,
             _ => Vec::new(),
         };
-        Ok(json!({
-            "ok": true,
-            "supported": false,
-            "platform": maint_core::platform_ports().identity.id,
-            "observedListeners": listeners.len(),
-            "reason": "ports contract verification requires native network adapter",
-        }))
+        Ok(maint_core::to_json_value(PortableUnsupportedReply {
+            ok: true,
+            supported: false,
+            platform: maint_core::platform_ports().identity.id,
+            utc_bias_minutes: None,
+            observed_listeners: Some(listeners.len()),
+            reason: "ports contract verification requires native network adapter",
+        })?)
     }
 }
 
@@ -135,12 +183,14 @@ pub fn probe_doh_status(setup_dir: &Path, main_dir: &Path) -> Result<Value> {
     #[cfg(not(windows))]
     {
         let _ = (setup_dir, main_dir);
-        Ok(json!({
-            "ok": true,
-            "supported": false,
-            "platform": maint_core::platform_ports().identity.id,
-            "reason": "OS DoH resolver guard requires native platform adapter",
-        }))
+        Ok(maint_core::to_json_value(PortableUnsupportedReply {
+            ok: true,
+            supported: false,
+            platform: maint_core::platform_ports().identity.id,
+            utc_bias_minutes: None,
+            observed_listeners: None,
+            reason: "OS DoH resolver guard requires native platform adapter",
+        })?)
     }
 }
 
@@ -176,20 +226,22 @@ pub fn build_portable_host_hardware_payload(main_dir: &Path, out_dir: &Path) -> 
         maint_core::PortOutcome::Ok(rows) => rows,
         _ => Vec::new(),
     };
-    json!({
-        "ok": true,
-        "platform": ports.identity.id,
-        "family": ports.identity.family,
-        "isNative": ports.identity.is_native,
-        "mainDir": main_dir.display().to_string(),
-        "outDir": out_dir.display().to_string(),
-        "elevated": ports.privilege.is_elevated(),
-        "uptimeSecs": uptime_secs,
-        "memory": memory,
-        "hardware": hardware,
-        "volumes": volumes,
-        "tcpListenersCount": tcp_listeners.len(),
-        "tcpListeners": tcp_listeners,
-        "capabilities": ports.capability_summary(),
+    let tcp_listeners_count = tcp_listeners.len();
+    maint_core::to_json_value(PortableHostHardwareReply {
+        ok: true,
+        platform: ports.identity.id,
+        family: ports.identity.family,
+        is_native: ports.identity.is_native,
+        main_dir: main_dir.display().to_string(),
+        out_dir: out_dir.display().to_string(),
+        elevated: ports.privilege.is_elevated(),
+        uptime_secs,
+        memory,
+        hardware,
+        volumes,
+        tcp_listeners_count,
+        tcp_listeners,
+        capabilities: ports.capability_summary(),
     })
+    .unwrap_or(Value::Null)
 }

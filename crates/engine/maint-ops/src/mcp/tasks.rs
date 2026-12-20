@@ -4,7 +4,52 @@ use super::{DispatchErr, McpExposureContext, dispatch_tool_call, tool_resource_l
 use maint_core::AccessTier;
 use maint_core::exec_ctx::{ExecutionContext, ExposurePolicy};
 use maint_protocol::{format_mcp_tool_call_err, format_mcp_tool_call_ok};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
+
+#[derive(Serialize)]
+struct TaskMeta<'a> {
+    tool: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TaskWire<'a> {
+    task_id: &'a str,
+    status: &'a str,
+    status_message: &'a str,
+    created_at: &'a str,
+    last_updated_at: &'a str,
+    ttl: u64,
+    poll_interval: u64,
+    #[serde(rename = "_meta")]
+    meta: TaskMeta<'a>,
+}
+
+#[derive(Serialize)]
+struct TaskEnvelope {
+    task: Value,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RelatedTaskRef<'a> {
+    task_id: &'a str,
+}
+
+#[derive(Serialize)]
+struct RelatedTaskMeta<'a> {
+    #[serde(rename = "io.modelcontextprotocol/related-task")]
+    related_task: RelatedTaskRef<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TasksPage {
+    tasks: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
+}
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -32,18 +77,19 @@ struct TaskRecord {
 
 impl TaskRecord {
     fn to_wire_json(&self) -> Value {
-        json!({
-            "taskId": self.task_id,
-            "status": self.status,
-            "statusMessage": self.status_message,
-            "createdAt": self.created_at,
-            "lastUpdatedAt": self.last_updated_at,
-            "ttl": self.ttl_ms,
-            "pollInterval": DEFAULT_POLL_INTERVAL_MS,
-            "_meta": {
-                "tool": self.tool_name
-            }
+        maint_core::to_json_value(TaskWire {
+            task_id: &self.task_id,
+            status: &self.status,
+            status_message: &self.status_message,
+            created_at: &self.created_at,
+            last_updated_at: &self.last_updated_at,
+            ttl: self.ttl_ms,
+            poll_interval: DEFAULT_POLL_INTERVAL_MS,
+            meta: TaskMeta {
+                tool: &self.tool_name,
+            },
         })
+        .unwrap_or(Value::Null)
     }
 
     fn is_terminal(&self) -> bool {
@@ -256,7 +302,7 @@ pub(super) fn spawn_mcp_tool_task(
         return Err((-32603, format!("failed to spawn MCP task worker: {e}")));
     }
 
-    Ok(json!({ "task": wire }))
+    Ok(maint_core::to_json_value(TaskEnvelope { task: wire }).unwrap_or(Value::Null))
 }
 
 pub(super) fn get_mcp_task(task_id: &str) -> std::result::Result<Value, (i64, String)> {
@@ -292,14 +338,16 @@ pub(super) fn get_mcp_task_result(task_id: &str) -> std::result::Result<Value, (
     if rec.status == "cancelled" {
         return Err((-32003, format!("task `{task_id}` was cancelled")));
     }
-    let mut payload = rec.result_payload.clone().unwrap_or_else(|| json!({}));
-    if let Some(obj) = payload.as_object_mut() {
-        obj.insert(
-            "_meta".to_owned(),
-            json!({
-                "io.modelcontextprotocol/related-task": { "taskId": task_id }
-            }),
-        );
+    let mut payload = rec
+        .result_payload
+        .clone()
+        .unwrap_or_else(|| Value::Object(Default::default()));
+    if let Some(obj) = payload.as_object_mut()
+        && let Ok(meta) = maint_core::to_json_value(RelatedTaskMeta {
+            related_task: RelatedTaskRef { task_id },
+        })
+    {
+        obj.insert("_meta".to_owned(), meta);
     }
     Ok(payload)
 }
@@ -313,13 +361,11 @@ pub(super) fn list_mcp_tasks(cursor: Option<&str>) -> std::result::Result<Value,
     let items: Vec<Value> = map.values().map(TaskRecord::to_wire_json).collect();
     let (page, next_cursor) = maint_protocol::paginate_mcp_array(Value::Array(items), cursor, 20)
         .map_err(|e| (-32602, e))?;
-    let mut out = json!({ "tasks": page });
-    if let Some(nc) = next_cursor
-        && let Some(obj) = out.as_object_mut()
-    {
-        obj.insert("nextCursor".to_owned(), Value::String(nc));
-    }
-    Ok(out)
+    Ok(maint_core::to_json_value(TasksPage {
+        tasks: page,
+        next_cursor,
+    })
+    .unwrap_or(Value::Null))
 }
 
 pub(super) fn cancel_mcp_task(task_id: &str) -> std::result::Result<Value, (i64, String)> {
