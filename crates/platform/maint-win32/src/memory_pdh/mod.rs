@@ -1,4 +1,6 @@
 pub mod os_cpu;
+pub mod os_cpu_lists;
+pub mod os_cpu_power;
 pub mod pdh_sampler;
 pub mod processes;
 
