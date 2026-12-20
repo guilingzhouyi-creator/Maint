@@ -4,6 +4,7 @@ mod alloc_counter;
 mod diff;
 mod envelope;
 mod fanout_ab;
+mod fanout_ab_atg;
 mod sampler;
 mod suites;
 mod suites_color_stream;

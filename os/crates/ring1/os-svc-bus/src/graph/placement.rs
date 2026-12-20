@@ -5,10 +5,12 @@
 
 use super::{KernelErrorCode, TypedOpGraph};
 
+pub mod cost_model;
 pub mod sampler;
 pub mod shadow;
 pub mod snapshot;
 mod snapshot_types;
+pub mod weighted_mesh;
 
 /// Identifies the local model and tie policy in comparisons, independent of the OS ABI.
 pub const ALGORITHM_ID: &str = "shared-fanout-hpwl-xy-yx-v1";
@@ -51,41 +53,41 @@ pub struct FanoutPlan {
 }
 
 #[derive(Clone, Copy)]
-struct Span {
-    low: u16,
-    high: u16,
+pub(crate) struct Span {
+    pub(crate) low: u16,
+    pub(crate) high: u16,
 }
 
 impl Span {
-    const fn at(value: u16) -> Self {
+    pub(crate) const fn at(value: u16) -> Self {
         Self {
             low: value,
             high: value,
         }
     }
 
-    fn extend(self, value: u16) -> Self {
+    pub(crate) fn extend(self, value: u16) -> Self {
         Self {
             low: self.low.min(value),
             high: self.high.max(value),
         }
     }
 
-    fn width(self) -> u32 {
+    pub(crate) fn width(self) -> u32 {
         u32::from(self.high - self.low)
     }
 }
 
-// Precompute distinct line spans once across all K candidates: O(R^2) setup, O(C) per candidate.
-// At most MAX_RECEIVERS intervals of length u16::MAX fit comfortably in u32.
-struct AxisSpans {
+/// Precomputed distinct orthogonal-axis receiver intervals (`O(R^2)` setup, `O(C)` per candidate).
+/// Shared across uniform v1 and weighted bounded mesh cost models with zero heap allocation.
+pub struct AxisSpans {
     spans: [Span; MAX_RECEIVERS],
     count: usize,
     base_width: u32,
 }
 
 impl AxisSpans {
-    fn build(receivers: &[Receiver], trunk: Trunk) -> Self {
+    pub(crate) fn build(receivers: &[Receiver], trunk: Trunk) -> Self {
         let mut lines = [0u16; MAX_RECEIVERS];
         let mut spans = [Span::at(0); MAX_RECEIVERS];
         let mut count = 0usize;
@@ -114,12 +116,75 @@ impl AxisSpans {
     }
 
     #[inline]
-    fn branch_cost(&self, source_other_axis: u16) -> u32 {
+    pub(crate) const fn unique_line_count(&self) -> usize {
+        self.count
+    }
+
+    #[inline]
+    pub(crate) fn spans(&self) -> &[Span] {
+        &self.spans[..self.count]
+    }
+
+    #[inline]
+    pub(crate) fn branch_cost(&self, source_other_axis: u16) -> u32 {
         let mut cost = 0u32;
         for span in &self.spans[..self.count] {
             cost += span.extend(source_other_axis).width();
         }
         cost
+    }
+}
+
+/// Uniform-weight 2D mesh HPWL + XY/YX cost model adapter (`shared-fanout-hpwl-xy-yx-v1`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UniformMeshHpwlV1;
+
+impl cost_model::FanoutCostModel for UniformMeshHpwlV1 {
+    fn algorithm_id(&self) -> &'static str {
+        ALGORITHM_ID
+    }
+
+    fn proof_level(&self) -> cost_model::ProofLevel {
+        cost_model::ProofLevel::P2BoundedExact
+    }
+
+    fn lower_bound(
+        &self,
+        _replica_index: usize,
+        source: GridPoint,
+        support: &cost_model::SupportSummary,
+    ) -> Result<u64, KernelErrorCode> {
+        let dx = u64::from(support.x_span().extend(source.x).width());
+        let dy = u64::from(support.y_span().extend(source.y).width());
+        Ok(dx + dy)
+    }
+
+    fn evaluate_exact(
+        &self,
+        _replica_index: usize,
+        source: GridPoint,
+        trunk: Trunk,
+        _receivers: &[Receiver],
+        support: &cost_model::SupportSummary,
+        x_spans: &AxisSpans,
+        y_spans: &AxisSpans,
+    ) -> Result<cost_model::CostBreakdown, KernelErrorCode> {
+        let units = if support.coincident {
+            u64::from(support.x_span().extend(source.x).width())
+                + u64::from(support.y_span().extend(source.y).width())
+        } else {
+            match trunk {
+                Trunk::X => {
+                    u64::from(support.x_span().extend(source.x).width())
+                        + u64::from(x_spans.branch_cost(source.y))
+                }
+                Trunk::Y => {
+                    u64::from(support.y_span().extend(source.y).width())
+                        + u64::from(y_spans.branch_cost(source.x))
+                }
+            }
+        };
+        Ok(cost_model::CostBreakdown::transfer_only(units))
     }
 }
 
@@ -133,21 +198,14 @@ fn branches(source: GridPoint, receivers: &[Receiver], trunk: Trunk) -> u32 {
 }
 
 impl<const N: usize, const E: usize> TypedOpGraph<N, E> {
-    /// Compare both dimension orders for every eligible replica of one source output.
-    /// The caller must supply only authorized, ready replicas of the same version and
-    /// a stable mesh snapshot. Revalidate these before use. Use the normal unicast
-    /// path when the transport cannot share links or the mapping is unknown.
-    ///
-    /// The receivers must match all outgoing edges one-to-one. Existing graph budget,
-    /// type and cancellation checks run first. Ties prefer input order, then X.
-    pub fn plan_shared_fanout(
+    pub(crate) fn validate_fanout_inputs(
         &self,
         source_node: u16,
         receivers: &[Receiver],
         replicas: &[GridPoint],
         max_targets: u64,
         max_bytes: u64,
-    ) -> Result<FanoutPlan, KernelErrorCode> {
+    ) -> Result<(Span, Span), KernelErrorCode> {
         self.validate_and_order(max_targets, max_bytes, &mut [0; N])?;
         if receivers.len() > MAX_RECEIVERS || replicas.len() > MAX_REPLICAS {
             return Err(KernelErrorCode::QuotaExceeded);
@@ -175,6 +233,26 @@ impl<const N: usize, const E: usize> TypedOpGraph<N, E> {
         if seen.count_ones() as usize != receivers.len() {
             return Err(KernelErrorCode::InvalidField);
         }
+        Ok((xs, ys))
+    }
+
+    /// Compare both dimension orders for every eligible replica of one source output.
+    /// The caller must supply only authorized, ready replicas of the same version and
+    /// a stable mesh snapshot. Revalidate these before use. Use the normal unicast
+    /// path when the transport cannot share links or the mapping is unknown.
+    ///
+    /// The receivers must match all outgoing edges one-to-one. Existing graph budget,
+    /// type and cancellation checks run first. Ties prefer input order, then X.
+    pub fn plan_shared_fanout(
+        &self,
+        source_node: u16,
+        receivers: &[Receiver],
+        replicas: &[GridPoint],
+        max_targets: u64,
+        max_bytes: u64,
+    ) -> Result<FanoutPlan, KernelErrorCode> {
+        let (xs, ys) =
+            self.validate_fanout_inputs(source_node, receivers, replicas, max_targets, max_bytes)?;
 
         let coincident = xs.low == xs.high && ys.low == ys.high;
         let mut x_spans: Option<AxisSpans> = None;
@@ -235,5 +313,56 @@ impl<const N: usize, const E: usize> TypedOpGraph<N, E> {
         let mut plan = best.ok_or(KernelErrorCode::ResourceNotFound)?;
         plan.pruned = pruned;
         Ok(plan)
+    }
+
+    /// Plan advisory replica & trunk selection under any [`cost_model::FanoutCostModel`]
+    /// after running full graph budget, type, cancellation, and outgoing-edge bijection checks.
+    pub fn plan_with_cost_model<M: cost_model::FanoutCostModel>(
+        &self,
+        source_node: u16,
+        receivers: &[Receiver],
+        replicas: &[GridPoint],
+        model: &M,
+        max_targets: u64,
+        max_bytes: u64,
+    ) -> Result<cost_model::VerifiedPlan, KernelErrorCode> {
+        let _ =
+            self.validate_fanout_inputs(source_node, receivers, replicas, max_targets, max_bytes)?;
+        let x_spans = AxisSpans::build(receivers, Trunk::X);
+        let y_spans = AxisSpans::build(receivers, Trunk::Y);
+        let support = cost_model::SupportSummary::from_receivers(receivers, &x_spans, &y_spans)?;
+        cost_model::select_best_with_model(model, receivers, replicas, &support, &x_spans, &y_spans)
+    }
+
+    /// Run `shared-fanout-hpwl-xy-yx-v1` and package canonical [`cost_model::SupportSummary`],
+    /// decomposed [`cost_model::CostBreakdown`], and [`cost_model::ProofLevel::P2BoundedExact`].
+    pub fn plan_shared_fanout_verified(
+        &self,
+        source_node: u16,
+        receivers: &[Receiver],
+        replicas: &[GridPoint],
+        max_targets: u64,
+        max_bytes: u64,
+    ) -> Result<cost_model::VerifiedPlan, KernelErrorCode> {
+        let plan =
+            self.plan_shared_fanout(source_node, receivers, replicas, max_targets, max_bytes)?;
+        let x_spans = AxisSpans::build(receivers, Trunk::X);
+        let y_spans = AxisSpans::build(receivers, Trunk::Y);
+        let support = cost_model::SupportSummary::from_receivers(receivers, &x_spans, &y_spans)?;
+        let total = u64::from(plan.link_units);
+        let verified = cost_model::VerifiedPlan {
+            algorithm_id: ALGORITHM_ID,
+            replica_index: plan.replica_index,
+            trunk: plan.trunk,
+            cost: cost_model::CostBreakdown::transfer_only(total),
+            total_cost: total,
+            lower_bound: u64::from(plan.lower_bound),
+            pruned: plan.pruned,
+            proof_level: cost_model::ProofLevel::P2BoundedExact,
+            fallback: cost_model::FallbackClass::None,
+            support,
+        };
+        verified.verify_invariants()?;
+        Ok(verified)
     }
 }

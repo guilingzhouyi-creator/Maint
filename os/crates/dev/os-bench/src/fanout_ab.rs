@@ -27,16 +27,16 @@ const ROUNDS: usize = 31;
 const MIN_WINDOW_NS: u128 = 80_000;
 const PER_EVENT_SAMPLES: usize = 64;
 
-type BenchGraph = TypedOpGraph<18, 18>;
+pub(crate) type BenchGraph = TypedOpGraph<18, 18>;
 
-struct SplitMix64(u64);
+pub(crate) struct SplitMix64(u64);
 
 impl SplitMix64 {
-    const fn new(seed: u64) -> Self {
+    pub(crate) const fn new(seed: u64) -> Self {
         Self(seed)
     }
 
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -44,7 +44,7 @@ impl SplitMix64 {
         z ^ (z >> 31)
     }
 
-    fn next_coord(&mut self, bound: u16) -> u16 {
+    pub(crate) fn next_coord(&mut self, bound: u16) -> u16 {
         (self.next_u64() % u64::from(bound.max(1))) as u16
     }
 }
@@ -232,7 +232,7 @@ fn plan_shared_fanout_unpruned<const N: usize, const E: usize>(
     })
 }
 
-fn build_graph(destinations: usize) -> Result<BenchGraph, KernelErrorCode> {
+pub(crate) fn build_graph(destinations: usize) -> Result<BenchGraph, KernelErrorCode> {
     let mut g = BenchGraph::new();
     for id in 1..=(destinations as u16 + 1) {
         g.add_node(TypedGraphNode {
@@ -462,12 +462,12 @@ fn make_workload(
 }
 
 #[derive(Clone, Copy)]
-struct TimingStats {
-    p50_ns: f64,
-    p95_ns: f64,
-    p99_ns: f64,
-    iqr_ratio: f64,
-    allocs: u64,
+pub(crate) struct TimingStats {
+    pub(crate) p50_ns: f64,
+    pub(crate) p95_ns: f64,
+    pub(crate) p99_ns: f64,
+    pub(crate) iqr_ratio: f64,
+    pub(crate) allocs: u64,
 }
 
 fn summarize(samples: &mut [f64], allocs: u64) -> TimingStats {
@@ -488,7 +488,10 @@ fn summarize(samples: &mut [f64], allocs: u64) -> TimingStats {
 }
 
 /// Alternating interleaved A/B measurement after warmup to cancel frequency/thermal drift.
-fn measure_interleaved<FA, FB>(mut body_a: FA, mut body_b: FB) -> (TimingStats, TimingStats, u64)
+pub(crate) fn measure_interleaved<FA, FB>(
+    mut body_a: FA,
+    mut body_b: FB,
+) -> (TimingStats, TimingStats, u64)
 where
     FA: FnMut(),
     FB: FnMut(),
@@ -556,7 +559,7 @@ where
     )
 }
 
-fn measure_single<F>(mut body: F) -> TimingStats
+pub(crate) fn measure_single<F>(mut body: F) -> TimingStats
 where
     F: FnMut(),
 {
@@ -606,10 +609,10 @@ where
 }
 
 #[derive(Debug)]
-struct BenchAuthority<'a> {
-    receivers: &'a [Receiver],
-    replicas: &'a [GridPoint],
-    fabric: FabricProfile,
+pub(crate) struct BenchAuthority<'a> {
+    pub(crate) receivers: &'a [Receiver],
+    pub(crate) replicas: &'a [GridPoint],
+    pub(crate) fabric: FabricProfile,
 }
 
 impl FanoutAuthority for BenchAuthority<'_> {
@@ -1297,6 +1300,14 @@ pub fn run(_args: &[String]) -> ExitCode {
             "    sampler_off={:>7.1}ns (0 snapshot work) | sampler_on={:>7.1}ns",
             s_smp_off.p50_ns, s_smp_on.p50_ns
         );
+    }
+
+    match crate::fanout_ab_atg::run_atg_tier_a_experiments() {
+        Ok(atg_allocs) => total_allocs += atg_allocs,
+        Err(e) => {
+            eprintln!("FAIL ATG Tier A experiments: {e}");
+            return ExitCode::from(1);
+        }
     }
 
     if total_allocs != 0 {
