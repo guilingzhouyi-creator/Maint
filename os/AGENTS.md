@@ -2,6 +2,8 @@
 
 Use the [repository workflow](../AGENTS.md#start-here--implementation-and-review) with this independent [workspace](Cargo.toml). Run commands below from the repository root. The host release and Win32 rules describe Maint. Apply the target-specific constraints here to `os/`. Keep internal symbols in this workspace. Do not introduce a host dependency on it.
 
+For system-level design, hardware use, driver isolation, human interaction, or AI collaboration, read [the system architecture supplement](docs-internal/SYSTEM_ARCHITECTURE.md) and [the mature implementation reference directory](docs-internal/REFERENCE_IMPLEMENTATIONS.md) before editing. They record what is implemented, what is only a design contract, which mature local and external implementations should be reused, and which hardware or production-provider evidence is still required.
+
 ## Protect the trust boundary
 
 - Before changing a path, trace caller → validation → state transition → observable effect → cleanup. Identify the privilege level, owner, maximum work and memory, failure result and recovery point. Keep policy, protocol parsing and device-specific work outside the minimal trusted core. Follow the [dependency and source gates](crates/dev/os-gates/src/checks.rs) and driver tiers. Check normal and feature-enabled dependency edges.
@@ -9,7 +11,7 @@ Use the [repository workflow](../AGENTS.md#start-here--implementation-and-review
 - Confine production `unsafe` to permitted architecture and boot boundaries. Prefer a small safe wrapper. For each unsafe operation, document concrete `SAFETY:` evidence for applicable address provenance, alignment, initialized extent, aliasing, lifetime, privilege and ordering. State caller obligations for unsafe APIs. Check error exits and teardown against the same obligations. A comment or a passing lint alone proves no invariant.
 - For ABI or handoff changes, check encoding, layout, alignment, padding, lengths, version negotiation and both producer and consumer. Exercise malformed, truncated and incompatible inputs. Validate sizes and arithmetic before indexing or mapping. Preserve capability scope, revocation, quotas and audit semantics on fast paths, retries and cached hits. Test stale identities and denial with no unauthorized side effects.
 
-For Ring 1 shared fanout work, follow the [implementation roadmap](docs-internal/FANOUT_ROADMAP.md) and [cost model](docs-internal/FANOUT_PLACEMENT.md). The ATG-inspired planner and offline comparisons are advisory. Check the actual callers before claiming runtime adoption.
+For Ring 1 shared fanout work, follow the [implementation roadmap](docs-internal/FANOUT_ROADMAP.md), [complete architecture](docs-internal/FANOUT_ARCHITECTURE.md), [ATG integration design](docs-internal/ATG_INTEGRATION.md), [mature implementation reference directory](docs-internal/REFERENCE_IMPLEMENTATIONS.md), [system architecture supplement](docs-internal/SYSTEM_ARCHITECTURE.md), and [cost model](docs-internal/FANOUT_PLACEMENT.md). The ATG-inspired planner and offline comparisons are advisory. Check the actual callers before claiming runtime adoption.
 
 ## Review the affected mechanism
 
