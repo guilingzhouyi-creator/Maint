@@ -3,6 +3,7 @@
 
 pub mod capabilities;
 pub mod config_read;
+pub mod host_tables;
 pub mod net_compiled;
 pub mod probes;
 pub mod telemetry_query;
@@ -17,6 +18,10 @@ pub use config_read::{
     ConfigReadView, ConfigTargetKind, build_config_domains_payload, load_base_json,
     load_default_json, load_overlay_json, read_config_slice_payload, resolve_target_and_domain,
     resolve_target_paths_with_out,
+};
+pub use host_tables::{
+    HOST_TABLE_SPECS, HostTableId, HostTableSpec, PlatformSummaryRow, PortableHostTablesSnapshot,
+    lookup_host_table_spec, query_portable_host_tables,
 };
 pub use net_compiled::build_network_compiled_payload;
 pub use probes::{
