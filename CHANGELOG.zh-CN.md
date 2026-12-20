@@ -6,16 +6,25 @@
 
 ## [Unreleased]
 
+## [5.1.0] - 2026-12-20
+
 ### Added
-- `maint-dev`、`.githooks/` 与 `.github/workflows/`：新增统一 `commit_spec` 单一权威校验引擎（`CS001`–`CS012`、必填 scope、移除旧 `sec` 别名、空行、结构化正文、`Verification:` 结果状态、PR 正文与注解标签校验）、双轨路由与原子压缩合入 `maint-dev git route` / `git check-range` / `git integrate`，以及 `maint-dev release readiness` / `release cut-tag` 与双语规范文档（`docs/commit-and-release-standard.{md,zh-CN.md}`）。
+- `maint-observe`、`maint-bus`、`maint-core`、`maint-governance` 与 `maint-protocol`：新增纯只读跨平台 `maint_observe::facade::host_tables` 关系型投影门面（8 张对齐 OpenTelemetry 实体的规范表，有界 `1..=512` 行）、免鉴权 `/healthz` 与 `/readyz` 探针、`ETag`/`If-None-Match` (`304 Not Modified`) 发现缓存、零 OS 依赖 `HostEventStreamPort` 契约、零依赖 `export_cedar_policy_text` 以及 `mcp_2026_07_28_conformance` 一致性测试。
+- `maint-ops` 与 `maint-cli`：新增 `maint gov repair-ledger --dry-run | --approve`（带 SHA-256 校验隔离轮换损坏的 `governance-decisions.jsonl` 链），并在 `maint config migrate` 中补齐一次性 `T0..T3` `actionTier` 迁移映射。
+- `maint-dev`、`.githooks/`、`.ast-grep/` 与 `.github/workflows/`：新增统一 `commit_spec` 单一权威校验引擎（`CS001`–`CS012`）、双轨路由与原子压缩合入 `maint-dev git route` / `git check-range` / `git integrate`、`maint-dev release readiness` / `release cut-tag` 与双语规范文档（`docs/commit-and-release-standard.{md,zh-CN.md}`），以及 `.ast-grep/rules/no-json-macro-in-wire-contracts.yml` 防回退规则。
 
 ### Changed
-- `.github/workflows/{pr-review,security-audit,release}.yml` 与 `.githooks/{commit-msg,pre-push}`：在 `compat-sarif-review` 中复用 `maint-dev.exe` 执行 PR 正文与提交区间校验，钩子兼容 `CARGO_TARGET_DIR` 并阻断超规模/高危直推 `main`，`release.yml` 补齐 `origin/main` 祖先可达、双语 `CHANGELOG*.md`、标签正文校验、SHA-256 逐文件复核与发布后资产校验。
+- `maint-governance-core`、`maint-governance` 与 `maint-protocol`：统一将治理 Profile 正名为 `SecurityGovernanceProfile`（`schemaVersion = 5`）及 `maint.control.governance.*.v5` 契约标识（严格锁定 `5.x.x`）。
+- `maint-core`、`maint-win32` 与 `maint-dev`：拆分前排单体模块（`maint-core`：`logging`、`network_cfg`、`network_stacks`、`redaction`、`rules`；`maint-win32`：`os_cpu`、`cascade`、`wmi_storage`、`tasks`、`companion`）至 `<= 450` 行并全部登记至 `ModuleSizeGate`（扫描 `919` 文件、`0` 违规）。
+- `maint-primitives`、`maint-win32`、`maint-ops` 与 `maint-dev`：收敛单一 `is_ascii_hex_with_len`、`EXE_CARGO`/`EXE_LINK`/`EXE_GIT`、共用 `find_path_executables` 与 `http_bridge` `on_ready` 回调（库内 `println!` 清零）。
+- `.github/workflows/{pr-review,security-audit,release}.yml` 与 `.githooks/{commit-msg,pre-push}`：`pr-review.yml` 改用 `git merge-base` 精确校验提交区间，在 `compat-sarif-review` 中复用 `maint-dev.exe` 执行 PR 正文与区间校验，钩子兼容 `CARGO_TARGET_DIR`，并在 `release.yml` 强制校验 `origin/main` 祖先可达、双语 `CHANGELOG*.md`、标签正文与 SHA-256。
 
 ### Fixed
 - `maint-ops/verify`：移除已废弃的 `--no-external` 参数，并将 `verify-prod` 断言对齐至 `schemaVersion: "5.0"`（`report logs`）与 `"2.0"`（`report memory-file-cache`）。
+- `maint-ops/uac_worker` 与 `maint-protocol`：跨代升级时优先校验 staged 覆盖配置再执行 `sync_pairs`，对齐 `policy.json` `cargo_pruner_mode` 枚举与运行时（`native` / `external_sweep`），并将剩余裸 `serde_json::from_str` 统一收敛至 `maint_core::from_json_bytes`。
 
 ### Performance
+- `maint-observe`、`maint-bus`、`maint-remediate`、`maint-ops`、`maint-cli` 与 `maint-protocol`：在 70 个文件中将 **355 处**动态 `json!()` 替换为借用 `#[derive(Serialize)]` DTO 结构体（非 dev `src/` `json!()`：`565 -> 210`），`maint_observe` 目标体积下降约 `42 KB`（`2,008 KB -> 1,966 KB`），本地 `release` 基准 `mcp_contract_project_tools` p95 降低 `-32.2%`。
 - `maint-protocol`、`maint-core`、`maint-remediate`、`maint-ops` 与 `maint-cli`：将 7 份静态 Draft 2020-12 JSON Schema（`assets/config_schema/*.json`）与 Open Bus 资源模板迁出 `json!({...})` 宏并改为紧凑 `OnceLock` 缓存，新增 `sha256_json_canonical`（`&mut dyn Write`）消除重复 `Serializer` 单态化，owned `serde_json::from_str` 统一收敛至 `from_slice`，拆分 `execute_companion_report` 为 `#[inline(never)]` 子处理器，并将生产 `maint.exe` 切换至 Windows 原生分配器（保留可选 `mimalloc-alloc`），本地 Stripped fat-LTO `maint.exe` 净减 `427,520 B`（`10,155,008` → `9,727,488 B`，冷启动全面提速）。
 
 ## [5.0.0] - 2026-12-19

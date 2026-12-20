@@ -7,16 +7,25 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [5.1.0] - 2026-12-20
+
 ### Added
-- `maint-dev`, `.githooks/`, & `.github/workflows/`: Added unified `commit_spec` SSOT validator (`CS001`–`CS012`, mandatory scope, removed legacy `sec` alias, blank line, structured body, `Verification:` status, PR body & release-tag checks), dual-track `maint-dev git route` / `git check-range` / `git integrate`, and `maint-dev release readiness` / `release cut-tag` with bilingual guide (`docs/commit-and-release-standard.{md,zh-CN.md}`).
+- `maint-observe`, `maint-bus`, `maint-core`, `maint-governance`, & `maint-protocol`: Added read-only portable `maint_observe::facade::host_tables` projection (8 canonical OpenTelemetry-aligned tables, bounded `1..=512` rows), unauthenticated `/healthz` and `/readyz` probes, `ETag`/`If-None-Match` (`304 Not Modified`) discovery caching, zero-OS `HostEventStreamPort` contract, zero-dependency `export_cedar_policy_text`, and `mcp_2026_07_28_conformance` tests.
+- `maint-ops` & `maint-cli`: Added `maint gov repair-ledger --dry-run | --approve` for SHA-256 quarantine rotation of corrupt `governance-decisions.jsonl` chains and one-shot `T0..T3` `actionTier` migration inside `maint config migrate`.
+- `maint-dev`, `.githooks/`, `.ast-grep/`, & `.github/workflows/`: Added unified `commit_spec` SSOT validator (`CS001`–`CS012`), dual-track `maint-dev git route` / `git check-range` / `git integrate`, `maint-dev release readiness` / `release cut-tag` with bilingual guide (`docs/commit-and-release-standard.{md,zh-CN.md}`), and `.ast-grep/rules/no-json-macro-in-wire-contracts.yml`.
 
 ### Changed
-- `.github/workflows/{pr-review,security-audit,release}.yml` & `.githooks/{commit-msg,pre-push}`: Wired `maint-dev.exe` commit/PR-body/range validation into `compat-sarif-review`, honored `CARGO_TARGET_DIR` in hooks, blocked oversized/high-risk direct pushes to `main`, and enforced `origin/main` ancestry, bilingual `CHANGELOG*.md`, tag message validation, SHA-256 verification, and post-publish asset checks in `release.yml`.
+- `maint-governance-core`, `maint-governance`, & `maint-protocol`: Unified `SecurityGovernanceProfile` (`schemaVersion = 5`) and `maint.control.governance.*.v5` identifiers across governance kernel and protocol contracts (locked within `5.x.x`).
+- `maint-core`, `maint-win32`, & `maint-dev`: Split top monolithic modules (`logging`, `network_cfg`, `network_stacks`, `redaction`, `rules` in `maint-core`; `os_cpu`, `cascade`, `wmi_storage`, `tasks`, `companion` in `maint-win32`) into cohesive `<= 450`-line submodules registered in `ModuleSizeGate` (`919` scanned files, `0` violations).
+- `maint-primitives`, `maint-win32`, `maint-ops`, & `maint-dev`: Consolidated `is_ascii_hex_with_len`, `EXE_CARGO`/`EXE_LINK`/`EXE_GIT`, shared `find_path_executables`, and callback-based `http_bridge` readiness reporting (`0` library `println!`).
+- `.github/workflows/{pr-review,security-audit,release}.yml` & `.githooks/{commit-msg,pre-push}`: Switched `pr-review.yml` commit range checks to `git merge-base`, wired `maint-dev.exe` commit/PR-body/range validation into `compat-sarif-review`, honored `CARGO_TARGET_DIR` in hooks, and enforced `origin/main` ancestry, bilingual `CHANGELOG*.md`, tag validation, and SHA-256 verification in `release.yml`.
 
 ### Fixed
 - `maint-ops/verify`: Removed obsolete `--no-external` flag and updated `verify-prod` assertions to match v5 `schemaVersion: "5.0"` (`report logs`) and `"2.0"` (`report memory-file-cache`).
+- `maint-ops/uac_worker` & `maint-protocol`: Validated staged overlay configs prior to cross-generation `sync_pairs` execution, aligned `policy.json` `cargo_pruner_mode` schema enum with runtime (`native` / `external_sweep`), and routed remaining raw `serde_json::from_str` calls through `maint_core::from_json_bytes`.
 
 ### Performance
+- `maint-observe`, `maint-bus`, `maint-remediate`, `maint-ops`, `maint-cli`, & `maint-protocol`: Replaced **355** dynamic `json!()` DOM builders across 70 files with borrowed `#[derive(Serialize)]` DTO structs (non-dev `src/` `json!()`: `565 -> 210`), cutting `maint_observe` object footprint by `~42 KB` (`2,008 KB -> 1,966 KB`) and improving `mcp_contract_project_tools` p95 by `-32.2%` on local release benchmarks.
 - `maint-protocol`, `maint-core`, `maint-remediate`, `maint-ops`, & `maint-cli`: Moved 7 static Draft 2020-12 JSON schemas (`assets/config_schema/*.json`) and Open Bus resource templates out of `json!({...})` macros into compact `OnceLock`-cached JSON, added `sha256_json_canonical` (`&mut dyn Write`) to deduplicate `Serializer` instantiations, unified owned `serde_json::from_str` calls onto `from_slice`, split `execute_companion_report` into `#[inline(never)]` handlers, and switched production `maint.exe` builds to the Windows native allocator (opt-in `mimalloc-alloc` retained), cutting stripped fat-LTO `maint.exe` by `427,520 B` (`10,155,008` → `9,727,488 B` local; faster cold-start across `help`/`schema`/`config`/`plan`).
 
 ## [5.0.0] - 2026-12-19
