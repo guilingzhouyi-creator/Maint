@@ -19,6 +19,6 @@ bench = false
 workspace = true
 
 [dependencies]
-os-abi.workspace = true
+os-abi = { workspace = true, features = ["compact-crc"] }
 os-tcb.workspace = true
 os-arch-x86_64.workspace = true

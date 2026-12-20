@@ -1,13 +1,16 @@
 //! Zero-copy compositor layer descriptors, shared-memory console portal, and initial CPL3
 //! user process handoff ABI (`#![no_std]`, `#![forbid(unsafe_code)]`, CRC32C-sealed).
 
-use crate::codec::{crc32c_abi, is_all_zero, read_u16_le, read_u32_le, read_u64_le, write_bytes};
+use crate::codec::Crc32cHasher;
 use crate::constants::{
-    ABI_COMPOSITOR_LAYER_MAGIC, ABI_CONSOLE_PORTAL_MAGIC, ABI_INIT_USER_MAGIC, ABI_PAGE_BYTES_U64,
-    ABI_VERSION, KERN_FB_MAX_BYTES, UI_PIXEL_FMT_BGRX8888, UI_PIXEL_FMT_RGBX8888,
+    ABI_COMPOSITOR_LAYER_MAGIC, ABI_CONSOLE_PORTAL_MAGIC, ABI_PAGE_BYTES_U64, ABI_VERSION,
+    KERN_FB_MAX_BYTES, UI_PIXEL_FMT_BGRX8888, UI_PIXEL_FMT_RGBX8888,
 };
 use crate::display_abi::DirtyRectV2;
 use crate::error::KernelErrorCode;
+pub use crate::init_proc_abi::{
+    INIT_USER_FLAG_ALL, INIT_USER_FLAG_INTERACTIVE, INIT_USER_FLAG_SELFCHECK, InitUserProcessDescV2,
+};
 
 /// Compositor Z-layer hierarchy enforcing trusted approval non-occlusion.
 #[repr(u8)]
@@ -42,11 +45,6 @@ pub const SURFACE_LAYER_FLAG_TRUSTED_OVERLAY: u16 = 1 << 1;
 pub const SURFACE_CAP_TRUSTED_OVERLAY: u16 = 1 << 2;
 pub const SURFACE_LAYER_FLAG_ALL: u16 = 0x0007;
 
-/// Flags for `InitUserProcessDescV2::flags`.
-pub const INIT_USER_FLAG_SELFCHECK: u16 = 1 << 0;
-pub const INIT_USER_FLAG_INTERACTIVE: u16 = 1 << 1;
-pub const INIT_USER_FLAG_ALL: u16 = 0x0003;
-
 /// 64-byte cache-line-aligned surface layer descriptor for DOD Ring 1 compositor.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,34 +74,36 @@ const _: () = {
 };
 
 impl SurfaceLayerDescV2 {
-    #[inline]
-    fn encode_body(&self) -> [u8; 60] {
-        let mut out = [0u8; 60];
-        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
-        let _ = write_bytes(&mut out, 6, &[self.z_layer, self.visible]);
-        let _ = write_bytes(&mut out, 8, &self.surface_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 12, &self.owner_domain_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 16, &self.clip_rect.x.to_le_bytes());
-        let _ = write_bytes(&mut out, 18, &self.clip_rect.y.to_le_bytes());
-        let _ = write_bytes(&mut out, 20, &self.clip_rect.width.to_le_bytes());
-        let _ = write_bytes(&mut out, 22, &self.clip_rect.height.to_le_bytes());
-        let _ = write_bytes(&mut out, 24, &self.shm_va_or_phys.to_le_bytes());
-        let _ = write_bytes(&mut out, 32, &self.width.to_le_bytes());
-        let _ = write_bytes(&mut out, 36, &self.height.to_le_bytes());
-        let _ = write_bytes(&mut out, 40, &self.stride_pixels.to_le_bytes());
-        let _ = write_bytes(&mut out, 44, &self.pixel_format.to_le_bytes());
-        let _ = write_bytes(&mut out, 46, &self.flags.to_le_bytes());
-        let _ = write_bytes(&mut out, 48, &self.generation.to_le_bytes());
-        let _ = write_bytes(&mut out, 56, &self.reserved0.to_le_bytes());
-        out
+    fn compute_crc(&self) -> u32 {
+        let mut h = Crc32cHasher::new();
+        let w = [
+            self.magic,
+            u32::from(self.abi_version)
+                | (u32::from(self.z_layer) << 16)
+                | (u32::from(self.visible) << 24),
+            self.surface_id,
+            self.owner_domain_id,
+            u32::from(self.clip_rect.x) | (u32::from(self.clip_rect.y) << 16),
+            u32::from(self.clip_rect.width) | (u32::from(self.clip_rect.height) << 16),
+            self.shm_va_or_phys as u32,
+            (self.shm_va_or_phys >> 32) as u32,
+            self.width,
+            self.height,
+            self.stride_pixels,
+            u32::from(self.pixel_format) | (u32::from(self.flags) << 16),
+            self.generation as u32,
+            (self.generation >> 32) as u32,
+            self.reserved0,
+        ];
+        h.write_u32_words(&w);
+        h.finish()
     }
 
     #[must_use]
     pub fn seal(mut self) -> Self {
         self.magic = ABI_COMPOSITOR_LAYER_MAGIC;
         self.abi_version = ABI_VERSION;
-        self.crc32c = crc32c_abi(&self.encode_body());
+        self.crc32c = self.compute_crc();
         self
     }
 
@@ -137,7 +137,7 @@ impl SurfaceLayerDescV2 {
         {
             return Err(KernelErrorCode::InvalidField);
         }
-        if crc32c_abi(&self.encode_body()) != self.crc32c {
+        if self.compute_crc() != self.crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())
@@ -193,50 +193,55 @@ const _: () = {
 };
 
 impl ConsoleShmPortalHeaderV2 {
-    #[inline]
-    fn encode_body(&self) -> [u8; 124] {
-        let mut out = [0u8; 124];
-        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
-        let _ = write_bytes(&mut out, 6, &self.pixel_format.to_le_bytes());
-        let _ = write_bytes(&mut out, 8, &self.fb_width.to_le_bytes());
-        let _ = write_bytes(&mut out, 12, &self.fb_height.to_le_bytes());
-        let _ = write_bytes(&mut out, 16, &self.fb_stride_pixels.to_le_bytes());
-        let _ = write_bytes(&mut out, 20, &self.boot_mode_flags.to_le_bytes());
-        let _ = write_bytes(&mut out, 24, &self.input_ring_offset.to_le_bytes());
-        let _ = write_bytes(&mut out, 28, &self.input_ring_slots.to_le_bytes());
-        let _ = write_bytes(&mut out, 30, &self.theme_preset_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 32, &self.idl_req_offset.to_le_bytes());
-        let _ = write_bytes(&mut out, 36, &self.idl_rep_offset.to_le_bytes());
-        let _ = write_bytes(&mut out, 40, &self.idl_buf_bytes.to_le_bytes());
-        let _ = write_bytes(&mut out, 44, &self.surface_offset.to_le_bytes());
-        let _ = write_bytes(&mut out, 48, &self.surface_bytes.to_le_bytes());
-        let _ = write_bytes(&mut out, 52, &self.total_shm_bytes.to_le_bytes());
-        let _ = write_bytes(&mut out, 56, &self.surface_cap_slot.to_le_bytes());
-        let _ = write_bytes(&mut out, 60, &self.surface_cap_gen.to_le_bytes());
-        let _ = write_bytes(&mut out, 64, &self.input_cap_slot.to_le_bytes());
-        let _ = write_bytes(&mut out, 68, &self.input_cap_gen.to_le_bytes());
-        let _ = write_bytes(&mut out, 72, &self.idl_cap_slot.to_le_bytes());
-        let _ = write_bytes(&mut out, 76, &self.idl_cap_gen.to_le_bytes());
-        let _ = write_bytes(&mut out, 80, &self.portal_user_va.to_le_bytes());
-        let _ = write_bytes(&mut out, 88, &self.portal_phys_base.to_le_bytes());
-        let _ = write_bytes(&mut out, 96, &self.boot_tick.to_le_bytes());
-        let _ = write_bytes(&mut out, 104, &self.session_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 108, &self.session_rights_mask.to_le_bytes());
-        let _ = write_bytes(&mut out, 112, &self.session_entropy_lo.to_le_bytes());
-        let _ = write_bytes(&mut out, 116, &self.session_entropy_hi.to_le_bytes());
-        out[120] = self.principal_kind;
-        out[121] = self.session_max_tier;
-        out[122] = self.session_realm;
-        out[123] = self.reserved0;
-        out
+    fn compute_crc(&self) -> u32 {
+        let mut h = Crc32cHasher::new();
+        let w = [
+            self.magic,
+            u32::from(self.abi_version) | (u32::from(self.pixel_format) << 16),
+            self.fb_width,
+            self.fb_height,
+            self.fb_stride_pixels,
+            self.boot_mode_flags,
+            self.input_ring_offset,
+            u32::from(self.input_ring_slots) | (u32::from(self.theme_preset_id) << 16),
+            self.idl_req_offset,
+            self.idl_rep_offset,
+            self.idl_buf_bytes,
+            self.surface_offset,
+            self.surface_bytes,
+            self.total_shm_bytes,
+            self.surface_cap_slot,
+            self.surface_cap_gen,
+            self.input_cap_slot,
+            self.input_cap_gen,
+            self.idl_cap_slot,
+            self.idl_cap_gen,
+            self.portal_user_va as u32,
+            (self.portal_user_va >> 32) as u32,
+            self.portal_phys_base as u32,
+            (self.portal_phys_base >> 32) as u32,
+            self.boot_tick as u32,
+            (self.boot_tick >> 32) as u32,
+            self.session_id,
+            self.session_rights_mask,
+            self.session_entropy_lo,
+            self.session_entropy_hi,
+            u32::from_le_bytes([
+                self.principal_kind,
+                self.session_max_tier,
+                self.session_realm,
+                self.reserved0,
+            ]),
+        ];
+        h.write_u32_words(&w);
+        h.finish()
     }
 
     #[must_use]
     pub fn seal(mut self) -> Self {
         self.magic = ABI_CONSOLE_PORTAL_MAGIC;
         self.abi_version = ABI_VERSION;
-        self.crc32c = crc32c_abi(&self.encode_body());
+        self.crc32c = self.compute_crc();
         self
     }
 
@@ -302,146 +307,7 @@ impl ConsoleShmPortalHeaderV2 {
                 return Err(KernelErrorCode::InvalidLength);
             }
         }
-        if crc32c_abi(&self.encode_body()) != self.crc32c {
-            return Err(KernelErrorCode::InvalidCrc);
-        }
-        Ok(())
-    }
-}
-
-/// 128-byte sealed handoff descriptor pointing `os-kernel` to the measured CPL3 init console
-/// binary (`\EFI\OS\CONSOLE.ELF`) loaded and mapped by `os-boot-uefi`.
-#[repr(C, align(64))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InitUserProcessDescV2 {
-    pub magic: u32,
-    pub abi_version: u16,
-    pub flags: u16,
-    pub entry_vaddr: u64,
-    pub stack_top_vaddr: u64,
-    pub stack_guard_vaddr: u64,
-    pub shm_portal_vaddr: u64,
-    pub shm_portal_phys: u64,
-    pub shm_total_bytes: u32,
-    pub image_bytes: u32,
-    pub domain_id: u32,
-    pub reserved0: u32,
-    pub image_sha256: [u8; 32],
-    pub page_table_root_phys: u64,
-    pub asid: u16,
-    pub realm: u8,
-    pub pid: u8,
-    pub reserved1: [u32; 4],
-    pub crc32c: u32,
-}
-
-const _: () = {
-    assert!(core::mem::size_of::<InitUserProcessDescV2>() == 128);
-    assert!(core::mem::align_of::<InitUserProcessDescV2>() == 64);
-    assert!(core::mem::offset_of!(InitUserProcessDescV2, image_sha256) == 64);
-    assert!(core::mem::offset_of!(InitUserProcessDescV2, crc32c) == 124);
-};
-
-impl InitUserProcessDescV2 {
-    #[inline]
-    fn encode_body(&self) -> [u8; 124] {
-        let mut out = [0u8; 124];
-        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
-        let _ = write_bytes(&mut out, 6, &self.flags.to_le_bytes());
-        let _ = write_bytes(&mut out, 8, &self.entry_vaddr.to_le_bytes());
-        let _ = write_bytes(&mut out, 16, &self.stack_top_vaddr.to_le_bytes());
-        let _ = write_bytes(&mut out, 24, &self.stack_guard_vaddr.to_le_bytes());
-        let _ = write_bytes(&mut out, 32, &self.shm_portal_vaddr.to_le_bytes());
-        let _ = write_bytes(&mut out, 40, &self.shm_portal_phys.to_le_bytes());
-        let _ = write_bytes(&mut out, 48, &self.shm_total_bytes.to_le_bytes());
-        let _ = write_bytes(&mut out, 52, &self.image_bytes.to_le_bytes());
-        let _ = write_bytes(&mut out, 56, &self.domain_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 60, &self.reserved0.to_le_bytes());
-        let _ = write_bytes(&mut out, 64, &self.image_sha256);
-        let _ = write_bytes(&mut out, 96, &self.page_table_root_phys.to_le_bytes());
-        let _ = write_bytes(&mut out, 104, &self.asid.to_le_bytes());
-        out[106] = self.realm;
-        out[107] = self.pid;
-        for (i, w) in self.reserved1.iter().enumerate() {
-            let _ = write_bytes(&mut out, 108 + i * 4, &w.to_le_bytes());
-        }
-        out
-    }
-
-    #[must_use]
-    pub fn seal(mut self) -> Self {
-        self.magic = ABI_INIT_USER_MAGIC;
-        self.abi_version = ABI_VERSION;
-        self.crc32c = crc32c_abi(&self.encode_body());
-        self
-    }
-
-    #[must_use]
-    pub fn from_le_bytes(buf: &[u8; 128]) -> Self {
-        let mut image_sha256 = [0u8; 32];
-        let _ = write_bytes(&mut image_sha256, 0, &buf[64..96]);
-        let mut reserved1 = [0u32; 4];
-        for (i, slot) in reserved1.iter_mut().enumerate() {
-            *slot = read_u32_le(buf, 108 + i * 4);
-        }
-        Self {
-            magic: read_u32_le(buf, 0),
-            abi_version: read_u16_le(buf, 4),
-            flags: read_u16_le(buf, 6),
-            entry_vaddr: read_u64_le(buf, 8),
-            stack_top_vaddr: read_u64_le(buf, 16),
-            stack_guard_vaddr: read_u64_le(buf, 24),
-            shm_portal_vaddr: read_u64_le(buf, 32),
-            shm_portal_phys: read_u64_le(buf, 40),
-            shm_total_bytes: read_u32_le(buf, 48),
-            image_bytes: read_u32_le(buf, 52),
-            domain_id: read_u32_le(buf, 56),
-            reserved0: read_u32_le(buf, 60),
-            image_sha256,
-            page_table_root_phys: read_u64_le(buf, 96),
-            asid: read_u16_le(buf, 104),
-            realm: buf[106],
-            pid: buf[107],
-            reserved1,
-            crc32c: read_u32_le(buf, 124),
-        }
-    }
-
-    pub fn validate(&self) -> Result<(), KernelErrorCode> {
-        if self.magic != ABI_INIT_USER_MAGIC {
-            return Err(KernelErrorCode::InvalidMagic);
-        }
-        if self.abi_version != ABI_VERSION {
-            return Err(KernelErrorCode::UnsupportedVersion);
-        }
-        if (self.flags & !INIT_USER_FLAG_ALL) != 0 {
-            return Err(KernelErrorCode::UnknownFlag);
-        }
-        if self.reserved0 != 0 || self.reserved1.iter().any(|w| *w != 0) {
-            return Err(KernelErrorCode::ReservedNonZero);
-        }
-        const LO: u64 = 0x0000_7FFF_FFFF_F000;
-        let bad_addr = self.entry_vaddr == 0
-            || self.entry_vaddr >= LO
-            || self.stack_top_vaddr == 0
-            || self.stack_top_vaddr >= LO
-            || self.stack_guard_vaddr == 0
-            || self.stack_guard_vaddr >= self.stack_top_vaddr
-            || self.shm_portal_vaddr == 0
-            || self.shm_portal_vaddr >= LO
-            || self.shm_portal_phys == 0
-            || !self.shm_portal_vaddr.is_multiple_of(ABI_PAGE_BYTES_U64)
-            || !self.shm_portal_phys.is_multiple_of(ABI_PAGE_BYTES_U64);
-        if bad_addr
-            || self.shm_total_bytes < 65_536
-            || self.image_bytes == 0
-            || self.domain_id == 0
-            || is_all_zero(&self.image_sha256)
-        {
-            return Err(KernelErrorCode::InvalidField);
-        }
-        if crc32c_abi(&self.encode_body()) != self.crc32c {
+        if self.compute_crc() != self.crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())

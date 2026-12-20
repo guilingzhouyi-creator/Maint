@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
+mod blk_persist;
 mod dispatch;
 mod modal;
 pub mod query_providers;
@@ -290,6 +291,9 @@ pub fn run_sysd(portal_va: u64) -> ! {
     );
 
     let selfcheck_mode = (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_SELFCHECK) != 0;
+    if selfcheck_mode {
+        blk_persist::run_boot_block_persistence_probe(&mut portal);
+    }
     let mut selfcheck_watchdog_injected = false;
 
     loop {

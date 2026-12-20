@@ -106,39 +106,31 @@ impl<
         self.firmware.seal_boot_firmware();
 
         let online_mask = self.topology.online_mask().max(1);
-        let spawn_primordial =
-            |procs: &mut ProcessArena<PROCS>, domain_id: u16, asid: u16, pt_root: u64, prio: u8| {
-                procs.spawn(&ProcSpawnSpec {
-                    vspace_id: u64::from(domain_id),
-                    page_table_root_phys: pt_root,
-                    domain_id: u32::from(domain_id),
-                    asid,
-                    active_sc_idx: 0,
-                    home_cpu: 0,
-                    prio,
-                    parent: None,
-                    cspace_root_cap: u32::from(domain_id),
-                    ipc_buffer_vaddr: KERN_PRIMORDIAL_IPC_BASE_VA
-                        + u64::from(domain_id) * KERN_PRIMORDIAL_IPC_STRIDE,
-                    affinity_mask: online_mask,
-                })
-            };
-
-        let procmgr = spawn_primordial(
-            &mut self.procs,
-            DOMAIN_PROCMGR,
-            1,
-            KERN_PRIMORDIAL_PT_PROCMGR,
-            1,
-        )?;
-        let govsvc = spawn_primordial(&mut self.procs, DOMAIN_GOV, 2, KERN_PRIMORDIAL_PT_GOV, 2)?;
-        let devmgr = spawn_primordial(
-            &mut self.procs,
-            DOMAIN_DEVMGR,
-            3,
-            KERN_PRIMORDIAL_PT_DEVMGR,
-            3,
-        )?;
+        let defs = [
+            (DOMAIN_PROCMGR, 1u16, KERN_PRIMORDIAL_PT_PROCMGR, 1u8),
+            (DOMAIN_GOV, 2u16, KERN_PRIMORDIAL_PT_GOV, 2u8),
+            (DOMAIN_DEVMGR, 3u16, KERN_PRIMORDIAL_PT_DEVMGR, 3u8),
+        ];
+        let mut spawned: [Option<ProcessHandle>; 3] = [None; 3];
+        for (i, &(domain_id, asid, pt_root, prio)) in defs.iter().enumerate() {
+            spawned[i] = Some(self.procs.spawn(&ProcSpawnSpec {
+                vspace_id: u64::from(domain_id),
+                page_table_root_phys: pt_root,
+                domain_id: u32::from(domain_id),
+                asid,
+                active_sc_idx: 0,
+                home_cpu: 0,
+                prio,
+                parent: None,
+                cspace_root_cap: u32::from(domain_id),
+                ipc_buffer_vaddr: KERN_PRIMORDIAL_IPC_BASE_VA
+                    + u64::from(domain_id) * KERN_PRIMORDIAL_IPC_STRIDE,
+                affinity_mask: online_mask,
+            })?);
+        }
+        let [Some(procmgr), Some(govsvc), Some(devmgr)] = spawned else {
+            return Err(KernelErrorCode::InternalCorruption);
+        };
         let handles = PrimordialControlHandles {
             procmgr,
             govsvc,

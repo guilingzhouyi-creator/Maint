@@ -285,6 +285,8 @@ pub fn walk_pcie_ecaps_port<R: PciEcamReadPort>(
 /// Tracks Type 1 PCI-to-PCI bridge `[secondary..=subordinate]` bus ranges in a 256-bit bitmap so
 /// unpopulated bus numbers are skipped in 0 MMIO reads, and walks live PCIe extended capabilities
 /// (`0x100..0x1000`) directly via `reader` for real ACS, PASID, and SR-IOV detection.
+#[cold]
+#[inline(never)]
 pub fn scan_mcfg_segment_readonly<R: PciEcamReadPort>(
     reader: &R,
     segment: McfgSegment,

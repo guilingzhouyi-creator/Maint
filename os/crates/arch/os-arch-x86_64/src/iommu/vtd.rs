@@ -12,9 +12,29 @@ use os_abi::error::KernelErrorCode;
 
 use crate::paging::PAGE_BYTES;
 
-/// VT-d second-level page table permission bits.
+/// VT-d second-level page table permission bits and DRHD hardware register constants.
 pub const VTD_SL_READ: u64 = 1 << 0;
 pub const VTD_SL_WRITE: u64 = 1 << 1;
+pub(crate) const VTD_REG_CAP: usize = 0x08;
+pub(crate) const VTD_REG_ECAP: usize = 0x10;
+pub(crate) const VTD_REG_GCMD: usize = 0x18;
+pub(crate) const VTD_REG_GSTS: usize = 0x1C;
+pub(crate) const VTD_REG_RTADDR: usize = 0x20;
+pub(crate) const VTD_REG_CCMD: usize = 0x28;
+pub(crate) const VTD_GCMD_SRTP: u32 = 1 << 30;
+pub(crate) const VTD_GCMD_TE: u32 = 1 << 31;
+pub(crate) const VTD_GSTS_RTPS: u32 = 1 << 30;
+pub(crate) const VTD_GSTS_TES: u32 = 1 << 31;
+pub(crate) const VTD_GSTS_CMD_MASK: u32 = 0x96FF_FFFF;
+pub(crate) const VTD_CCMD_ICC: u64 = 1 << 63;
+pub(crate) const VTD_CCMD_GLOBAL: u64 = 1 << 61;
+pub(crate) const VTD_IOTLB_IVT: u64 = 1 << 63;
+pub(crate) const VTD_IOTLB_GLOBAL: u64 = 1 << 60;
+pub(crate) const VTD_IOTLB_DOMAIN: u64 = 2 << 60;
+pub(crate) const VTD_IOTLB_DR: u64 = 1 << 49;
+pub(crate) const VTD_IOTLB_DW: u64 = 1 << 48;
+pub(crate) const VTD_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+pub(crate) const VTD_POLL_SPINS: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IommuBackendKind {

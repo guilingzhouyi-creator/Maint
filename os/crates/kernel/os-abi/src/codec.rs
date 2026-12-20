@@ -2,18 +2,18 @@
 
 const CRC32C_POLY_REFLECTED: u32 = 0x82F6_3B78;
 
+#[cfg(not(feature = "compact-crc"))]
 const fn build_crc32c_tables() -> [[u32; 256]; 4] {
     let mut tables = [[0u32; 256]; 4];
     let mut i = 0usize;
     while i < 256 {
-        let mut crc = i as u32;
-        let mut bit = 0u8;
+        let (mut crc, mut bit) = (i as u32, 0u8);
         while bit < 8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ CRC32C_POLY_REFLECTED;
+            crc = if (crc & 1) != 0 {
+                (crc >> 1) ^ CRC32C_POLY_REFLECTED
             } else {
-                crc >>= 1;
-            }
+                crc >> 1
+            };
             bit += 1;
         }
         tables[0][i] = crc;
@@ -33,8 +33,37 @@ const fn build_crc32c_tables() -> [[u32; 256]; 4] {
 }
 
 /// 4 KiB Slice-by-4 Castagnoli CRC32C LUT (halves L1d pressure vs 8 KiB Slice-by-8).
+#[cfg(not(feature = "compact-crc"))]
 const CRC32C_TABLES: [[u32; 256]; 4] = build_crc32c_tables();
 
+#[cfg(feature = "compact-crc")]
+const CRC32C_NIBBLE: [u32; 16] = {
+    let (mut t, mut i) = ([0u32; 16], 0usize);
+    while i < 16 {
+        let (mut c, mut b) = (i as u32, 0u8);
+        while b < 4 {
+            c = if (c & 1) != 0 {
+                (c >> 1) ^ CRC32C_POLY_REFLECTED
+            } else {
+                c >> 1
+            };
+            b += 1;
+        }
+        t[i] = c;
+        i += 1;
+    }
+    t
+};
+
+#[cfg(feature = "compact-crc")]
+#[inline(always)]
+const fn compact_step_byte(mut c: u32, b: u8) -> u32 {
+    c ^= b as u32;
+    c = (c >> 4) ^ CRC32C_NIBBLE[(c & 0xF) as usize];
+    (c >> 4) ^ CRC32C_NIBBLE[(c & 0xF) as usize]
+}
+
+#[cfg(not(feature = "compact-crc"))]
 const fn step_zero_words(mut crc_inv: u32, words: usize) -> u32 {
     let mut k = 0usize;
     while k < words {
@@ -47,6 +76,7 @@ const fn step_zero_words(mut crc_inv: u32, words: usize) -> u32 {
     crc_inv
 }
 
+#[cfg(not(feature = "compact-crc"))]
 const fn build_shift_nibbles(zero_words: usize) -> [[u32; 16]; 8] {
     let mut tbl = [[0u32; 16]; 8];
     let mut nib = 0usize;
@@ -62,10 +92,13 @@ const fn build_shift_nibbles(zero_words: usize) -> [[u32; 16]; 8] {
 }
 
 /// 512 B GF(2) nibble matrix shifting an inverted CRC32C state by 16 zero bytes (`T^4`).
+#[cfg(not(feature = "compact-crc"))]
 const CRC32C_SHIFT16_NIB: [[u32; 16]; 8] = build_shift_nibbles(4);
 /// 512 B GF(2) nibble matrix shifting an inverted CRC32C state by 32 zero bytes (`T^8`).
+#[cfg(not(feature = "compact-crc"))]
 const CRC32C_SHIFT32_NIB: [[u32; 16]; 8] = build_shift_nibbles(8);
 
+#[cfg(not(feature = "compact-crc"))]
 #[inline(always)]
 const fn shift_nib(tbl: &[[u32; 16]; 8], s: u32) -> u32 {
     tbl[0][(s & 0xF) as usize]
@@ -78,6 +111,7 @@ const fn shift_nib(tbl: &[[u32; 16]; 8], s: u32) -> u32 {
         ^ tbl[7][((s >> 28) & 0xF) as usize]
 }
 
+#[cfg(not(feature = "compact-crc"))]
 #[inline(always)]
 fn step_u32_inline(crc_inv: u32, word_le: u32) -> u32 {
     let x = crc_inv ^ word_le;
@@ -88,65 +122,92 @@ fn step_u32_inline(crc_inv: u32, word_le: u32) -> u32 {
 }
 
 /// 3-lane GF(2)-parallel seeded CRC32C over 10 `u32` words (40 B payload after 4 B magic seed).
-///
-/// Breaks the 10-step serial dependency chain into independent `{2, 4, 4}` lanes recombined via
-/// exact GF(2) linearity (`T^8(a) ^ T^4(b) ^ c`), bit-exact with `crc32c_abi`.
-#[inline]
+#[cfg_attr(not(feature = "compact-crc"), inline)]
+#[cfg_attr(feature = "compact-crc", inline(never))]
 #[must_use]
 pub fn crc32c_words10_seeded(seed_inv: u32, w: [u32; 10]) -> u32 {
-    let a = step_u32_inline(step_u32_inline(seed_inv, w[0]), w[1]);
-    let a_s = shift_nib(&CRC32C_SHIFT32_NIB, a);
-    let mut b = 0u32;
-    let mut c = 0u32;
-    for i in 0..4 {
-        b = step_u32_inline(b, w[2 + i]);
-        c = step_u32_inline(c, w[6 + i]);
+    #[cfg(feature = "compact-crc")]
+    {
+        let mut h = Crc32cHasher::from_raw_seed(seed_inv);
+        h.write_u32_words(&w);
+        h.finish()
     }
-    !(a_s ^ shift_nib(&CRC32C_SHIFT16_NIB, b) ^ c)
+    #[cfg(not(feature = "compact-crc"))]
+    {
+        let a_s = shift_nib(
+            &CRC32C_SHIFT32_NIB,
+            step_u32_inline(step_u32_inline(seed_inv, w[0]), w[1]),
+        );
+        let (mut b, mut c) = (0u32, 0u32);
+        for i in 0..4 {
+            b = step_u32_inline(b, w[2 + i]);
+            c = step_u32_inline(c, w[6 + i]);
+        }
+        !(a_s ^ shift_nib(&CRC32C_SHIFT16_NIB, b) ^ c)
+    }
 }
 
 /// 4-lane GF(2)-parallel seeded CRC32C over 14 `u32` words (56 B payload after 4 B magic seed).
-///
-/// Breaks the 14-step serial dependency chain into independent `{2, 4, 4, 4}` lanes recombined
-/// via `T^8(T^4(a) ^ b) ^ T^4(c) ^ d`, bit-exact with `crc32c_abi`.
-#[inline]
+#[cfg_attr(not(feature = "compact-crc"), inline)]
+#[cfg_attr(feature = "compact-crc", inline(never))]
 #[must_use]
 pub fn crc32c_words14_seeded(seed_inv: u32, w: [u32; 14]) -> u32 {
-    let a = step_u32_inline(step_u32_inline(seed_inv, w[0]), w[1]);
-    let a_s = shift_nib(&CRC32C_SHIFT16_NIB, a);
-    let mut b = 0u32;
-    let mut c = 0u32;
-    let mut d = 0u32;
-    for i in 0..4 {
-        b = step_u32_inline(b, w[2 + i]);
-        c = step_u32_inline(c, w[6 + i]);
-        d = step_u32_inline(d, w[10 + i]);
+    #[cfg(feature = "compact-crc")]
+    {
+        let mut h = Crc32cHasher::from_raw_seed(seed_inv);
+        h.write_u32_words(&w);
+        h.finish()
     }
-    !(shift_nib(&CRC32C_SHIFT32_NIB, a_s ^ b) ^ shift_nib(&CRC32C_SHIFT16_NIB, c) ^ d)
+    #[cfg(not(feature = "compact-crc"))]
+    {
+        let a_s = shift_nib(
+            &CRC32C_SHIFT16_NIB,
+            step_u32_inline(step_u32_inline(seed_inv, w[0]), w[1]),
+        );
+        let (mut b, mut c, mut d) = (0u32, 0u32, 0u32);
+        for i in 0..4 {
+            b = step_u32_inline(b, w[2 + i]);
+            c = step_u32_inline(c, w[6 + i]);
+            d = step_u32_inline(d, w[10 + i]);
+        }
+        !(shift_nib(&CRC32C_SHIFT32_NIB, a_s ^ b) ^ shift_nib(&CRC32C_SHIFT16_NIB, c) ^ d)
+    }
 }
 
-/// Incremental Slice-by-4 Castagnoli CRC32C update over a byte slice (zero `unsafe`, zero SIMD).
-#[inline]
+/// Incremental Castagnoli CRC32C update over a byte slice (zero `unsafe`, zero SIMD).
+#[cfg_attr(not(feature = "compact-crc"), inline)]
+#[cfg_attr(feature = "compact-crc", inline(never))]
 #[must_use]
 pub fn crc32c_update(crc_in: u32, bytes: &[u8]) -> u32 {
     let mut crc = !crc_in;
-    let t0 = &CRC32C_TABLES[0];
-    let t1 = &CRC32C_TABLES[1];
-    let t2 = &CRC32C_TABLES[2];
-    let t3 = &CRC32C_TABLES[3];
-    let (chunks4, rem) = bytes.as_chunks::<4>();
-    for chunk in chunks4 {
-        crc ^= u32::from_le_bytes(*chunk);
-        crc = t3[(crc & 0xFF) as usize]
-            ^ t2[((crc >> 8) & 0xFF) as usize]
-            ^ t1[((crc >> 16) & 0xFF) as usize]
-            ^ t0[(crc >> 24) as usize];
+    #[cfg(feature = "compact-crc")]
+    {
+        for &b in bytes {
+            crc = compact_step_byte(crc, b);
+        }
+        !crc
     }
-    for &b in rem {
-        let idx = ((crc ^ u32::from(b)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ t0[idx];
+    #[cfg(not(feature = "compact-crc"))]
+    {
+        let (t0, t1, t2, t3) = (
+            &CRC32C_TABLES[0],
+            &CRC32C_TABLES[1],
+            &CRC32C_TABLES[2],
+            &CRC32C_TABLES[3],
+        );
+        let (chunks4, rem) = bytes.as_chunks::<4>();
+        for chunk in chunks4 {
+            crc ^= u32::from_le_bytes(*chunk);
+            crc = t3[(crc & 0xFF) as usize]
+                ^ t2[((crc >> 8) & 0xFF) as usize]
+                ^ t1[((crc >> 16) & 0xFF) as usize]
+                ^ t0[(crc >> 24) as usize];
+        }
+        for &b in rem {
+            crc = (crc >> 8) ^ t0[((crc ^ u32::from(b)) & 0xFF) as usize];
+        }
+        !crc
     }
-    !crc
 }
 
 /// Pure `#![no_std]` Castagnoli CRC32C (`0x82F6_3B78`, zero `unsafe`, zero FPU/SIMD).
@@ -156,17 +217,23 @@ pub fn crc32c_abi(bytes: &[u8]) -> u32 {
     crc32c_update(0, bytes)
 }
 
-/// Fold one little-endian `u32` word directly into an inverted Slice-by-4 CRC32C accumulator.
-///
-/// Eliminates stack staging buffers and byte-copy loops when sealing/validating ABI headers.
-#[inline]
+/// Fold one little-endian `u32` word directly into an inverted CRC32C accumulator.
+#[cfg_attr(not(feature = "compact-crc"), inline)]
+#[cfg_attr(feature = "compact-crc", inline(never))]
 #[must_use]
 pub fn crc32c_step_u32(crc_inv: u32, word_le: u32) -> u32 {
-    let x = crc_inv ^ word_le;
-    CRC32C_TABLES[3][(x & 0xFF) as usize]
-        ^ CRC32C_TABLES[2][((x >> 8) & 0xFF) as usize]
-        ^ CRC32C_TABLES[1][((x >> 16) & 0xFF) as usize]
-        ^ CRC32C_TABLES[0][(x >> 24) as usize]
+    #[cfg(feature = "compact-crc")]
+    {
+        !crc32c_update(!crc_inv, &word_le.to_le_bytes())
+    }
+    #[cfg(not(feature = "compact-crc"))]
+    {
+        let x = crc_inv ^ word_le;
+        CRC32C_TABLES[3][(x & 0xFF) as usize]
+            ^ CRC32C_TABLES[2][((x >> 8) & 0xFF) as usize]
+            ^ CRC32C_TABLES[1][((x >> 16) & 0xFF) as usize]
+            ^ CRC32C_TABLES[0][(x >> 24) as usize]
+    }
 }
 
 /// Fold one little-endian `u64` word (two `u32` steps) into an inverted CRC32C accumulator.
@@ -224,16 +291,8 @@ impl Crc32cHasher {
     #[inline(never)]
     pub fn write_u32_words(&mut self, words: &[u32]) {
         let mut crc = self.0;
-        let t0 = &CRC32C_TABLES[0];
-        let t1 = &CRC32C_TABLES[1];
-        let t2 = &CRC32C_TABLES[2];
-        let t3 = &CRC32C_TABLES[3];
         for &word_le in words {
-            let x = crc ^ word_le;
-            crc = t3[(x & 0xFF) as usize]
-                ^ t2[((x >> 8) & 0xFF) as usize]
-                ^ t1[((x >> 16) & 0xFF) as usize]
-                ^ t0[(x >> 24) as usize];
+            crc = crc32c_step_u32(crc, word_le);
         }
         self.0 = crc;
     }
@@ -270,11 +329,16 @@ impl Crc32cHasher {
 #[must_use]
 pub const fn crc32c_update_const(crc_in: u32, bytes: &[u8]) -> u32 {
     let mut crc = !crc_in;
-    let t0 = &CRC32C_TABLES[0];
     let mut i = 0usize;
     while i < bytes.len() {
-        let idx = ((crc ^ (bytes[i] as u32)) & 0xFF) as usize;
-        crc = (crc >> 8) ^ t0[idx];
+        #[cfg(feature = "compact-crc")]
+        {
+            crc = compact_step_byte(crc, bytes[i]);
+        }
+        #[cfg(not(feature = "compact-crc"))]
+        {
+            crc = (crc >> 8) ^ CRC32C_TABLES[0][((crc ^ (bytes[i] as u32)) & 0xFF) as usize];
+        }
         i += 1;
     }
     !crc
@@ -287,106 +351,10 @@ pub const fn crc32c_const(bytes: &[u8]) -> u32 {
     crc32c_update_const(0, bytes)
 }
 
-/// Panic-free little-endian `u16` reader (returns 0 if out of bounds).
-#[inline]
-#[must_use]
-pub const fn read_u16_le(buf: &[u8], off: usize) -> u16 {
-    match buf {
-        _ if off > buf.len() || buf.len() - off < 2 => 0,
-        _ => u16::from_le_bytes([buf[off], buf[off + 1]]),
-    }
-}
-
-/// Panic-free little-endian `u32` reader.
-#[inline]
-#[must_use]
-pub const fn read_u32_le(buf: &[u8], off: usize) -> u32 {
-    match buf {
-        _ if off > buf.len() || buf.len() - off < 4 => 0,
-        _ => u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]),
-    }
-}
-
-/// Panic-free little-endian `u64` reader.
-#[inline]
-#[must_use]
-pub const fn read_u64_le(buf: &[u8], off: usize) -> u64 {
-    match buf {
-        _ if off > buf.len() || buf.len() - off < 8 => 0,
-        _ => u64::from_le_bytes([
-            buf[off],
-            buf[off + 1],
-            buf[off + 2],
-            buf[off + 3],
-            buf[off + 4],
-            buf[off + 5],
-            buf[off + 6],
-            buf[off + 7],
-        ]),
-    }
-}
-
-/// Copy `src` into `dst[off..off + src.len()]` if it fits; returns `true` on success.
-#[inline]
-pub const fn write_bytes(dst: &mut [u8], off: usize, src: &[u8]) -> bool {
-    let Some(end) = off.checked_add(src.len()) else {
-        return false;
-    };
-    if end > dst.len() {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < src.len() {
-        dst[off + i] = src[i];
-        i += 1;
-    }
-    true
-}
-
-/// Pack two `u64` words into a 16-byte little-endian summary buffer (single source of truth).
-#[inline(always)]
-#[must_use]
-pub const fn pack_u64_pair(a: u64, b: u64) -> [u8; 16] {
-    let lo = a.to_le_bytes();
-    let hi = b.to_le_bytes();
-    [
-        lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7], hi[0], hi[1], hi[2], hi[3], hi[4],
-        hi[5], hi[6], hi[7],
-    ]
-}
-
-/// True iff every byte in `bytes` is zero.
-#[inline]
-#[must_use]
-pub const fn is_all_zero(bytes: &[u8]) -> bool {
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] != 0 {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
-
-/// Word-at-a-time runtime zero check (`8 B/step` SWAR OR, zero `unsafe`).
-#[inline]
-#[must_use]
-pub fn is_all_zero_fast(bytes: &[u8]) -> bool {
-    let (chunks, rem) = bytes.as_chunks::<8>();
-    let mut acc = 0u64;
-    for chunk in chunks {
-        acc |= u64::from_ne_bytes(*chunk);
-    }
-    if acc != 0 {
-        return false;
-    }
-    let mut tail = 0u8;
-    for &b in rem {
-        tail |= b;
-    }
-    tail == 0
-}
+pub use crate::codec_bytes::{
+    is_all_zero, is_all_zero_fast, pack_u64_pair, read_u16_le, read_u32_le, read_u64_le,
+    wrap_ring_index, write_bytes,
+};
 
 /// Fail-closed half-open `[start, start + len)` range overlap predicate (single source of truth).
 /// Overflowing intervals are treated conservatively as overlapping.
@@ -400,16 +368,4 @@ pub const fn ranges_overlap_u64(a_start: u64, a_len: u64, b_start: u64, b_len: u
         return true;
     };
     a_start < b_end && b_start < a_end
-}
-
-/// Zero-division ring index wrap helper (power-of-two compiles to single bitmask AND).
-#[inline(always)]
-#[must_use]
-pub const fn wrap_ring_index<const CAP: usize>(idx: usize) -> usize {
-    assert!(CAP > 0);
-    if CAP.is_power_of_two() {
-        idx & (CAP - 1)
-    } else {
-        idx % CAP
-    }
 }

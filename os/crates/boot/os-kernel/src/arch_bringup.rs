@@ -77,7 +77,7 @@ static mut BOOT_PERCPU: PerCpuArea = PerCpuArea {
     active_pml4_phys: 0,
 };
 
-fn read_cr3_phys() -> u64 {
+pub fn read_cr3_phys() -> u64 {
     let cr3: u64;
     // SAFETY: Reading `CR3` at CPL0 has no side effects.
     unsafe {
@@ -126,13 +126,14 @@ fn baremetal_syscall_handler(frame: &mut TrapFrame) {
     frame.rax = u64::MAX;
 }
 
+#[cold]
+#[inline(never)]
 fn write_hex_u64(serial: &Uart16550, v: u64) {
-    let mut buf = [0u8; 18];
-    buf[0] = b'0';
-    buf[1] = b'x';
-    let end = os_abi::ascii_fmt::write_hex64_upper(&mut buf, 2, v);
-    for &b in &buf[..end] {
-        serial.write_byte(b);
+    serial.write_byte(b'0');
+    serial.write_byte(b'x');
+    for i in (0..16).rev() {
+        let n = ((v >> (i * 4)) & 0xF) as u8;
+        serial.write_byte(if n < 10 { b'0' + n } else { b'A' + (n - 10) });
     }
 }
 
@@ -177,16 +178,16 @@ fn unhandled_trap_halt(frame: &TrapFrame) -> ! {
         asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
     }
     serial.write_str(KERN_TAG_KERNEL_TRAP_UNHANDLED);
-    serial.write_str("VEC=");
-    write_hex_u64(&serial, frame.vector);
-    serial.write_str(" ERR=");
-    write_hex_u64(&serial, frame.error_code);
-    serial.write_str(" RIP=");
-    write_hex_u64(&serial, frame.rip);
-    serial.write_str(" RSP=");
-    write_hex_u64(&serial, frame.rsp);
-    serial.write_str(" CR2=");
-    write_hex_u64(&serial, cr2);
+    for (lbl, val) in [
+        ("VEC=", frame.vector),
+        (" ERR=", frame.error_code),
+        (" RIP=", frame.rip),
+        (" RSP=", frame.rsp),
+        (" CR2=", cr2),
+    ] {
+        serial.write_str(lbl);
+        write_hex_u64(&serial, val);
+    }
     serial.write_str("\r\n");
     loop {
         // SAFETY: Halting CPU on unexpected early hardware fault at CPL0.

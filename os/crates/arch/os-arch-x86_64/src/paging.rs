@@ -229,6 +229,96 @@ pub fn map_page(
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
+fn ensure_table_alloc<F>(
+    hhdm_offset: u64,
+    table_phys: u64,
+    index: usize,
+    user_accessible: bool,
+    alloc_frame: &mut F,
+) -> Result<u64, KernelErrorCode>
+where
+    F: FnMut() -> Result<FrameId, KernelErrorCode>,
+{
+    let existing = read_pte(hhdm_offset, table_phys, index)?;
+    if (existing & PTE_PRESENT) != 0 {
+        if (existing & PTE_HUGE) != 0 {
+            return Err(KernelErrorCode::Unsupported);
+        }
+        if user_accessible && (existing & PTE_USER) == 0 {
+            write_pte(hhdm_offset, table_phys, index, existing | PTE_USER)?;
+        }
+        return Ok(existing & PTE_ADDR_MASK);
+    }
+    let child = alloc_frame()?;
+    if child.0 == 0 || !child.0.is_multiple_of(PAGE_BYTES) {
+        return Err(KernelErrorCode::InvalidField);
+    }
+    zero_frame(hhdm_offset, child)?;
+    let mut flags = PTE_PRESENT | PTE_WRITE;
+    if user_accessible {
+        flags |= PTE_USER;
+    }
+    write_pte(
+        hhdm_offset,
+        table_phys,
+        index,
+        (child.0 & PTE_ADDR_MASK) | flags,
+    )?;
+    Ok(child.0 & PTE_ADDR_MASK)
+}
+
+/// Map one 4 KiB page (device MMIO or normal frame) allocating any missing intermediate
+/// PML4/PDPT/PD/PT tables via `alloc_frame` (`0` new `unsafe` blocks; enforces W^X and UC on MMIO).
+#[cold]
+#[inline(never)]
+pub fn map_page_4k_alloc<F>(
+    hhdm_offset: u64,
+    pml4_phys: u64,
+    vaddr: u64,
+    frame: FrameId,
+    perms: PagePerms,
+    allow_user_mmio: bool,
+    alloc_frame: &mut F,
+) -> Result<(), KernelErrorCode>
+where
+    F: FnMut() -> Result<FrameId, KernelErrorCode>,
+{
+    validate_paging_config(hhdm_offset, pml4_phys)?;
+    if frame.0 == 0
+        || !frame.0.is_multiple_of(PAGE_BYTES)
+        || vaddr == 0
+        || !vaddr.is_multiple_of(PAGE_BYTES)
+        || !is_canonical_range(vaddr, PAGE_BYTES)
+    {
+        return Err(KernelErrorCode::InvalidField);
+    }
+    let mut leaf = leaf_pte_for_vaddr(vaddr, perms, frame)?;
+    if allow_user_mmio && is_user_canonical_vaddr(vaddr) {
+        // Explicit Ring 0 grant of uncached non-exec BAR MMIO into an isolated CPL3 driver space.
+        leaf |= PTE_USER | PTE_NX;
+    }
+    let user_mid = (leaf & PTE_USER) != 0;
+    let mut table = pml4_phys;
+    for sh in [39u8, 30, 21] {
+        table = ensure_table_alloc(
+            hhdm_offset,
+            table,
+            ((vaddr >> sh) & 0x1FF) as usize,
+            user_mid,
+            alloc_frame,
+        )?;
+    }
+    let idx = pt_index(vaddr);
+    if (read_pte(hhdm_offset, table, idx)? & PTE_PRESENT) != 0 {
+        return Err(KernelErrorCode::InvalidRequest);
+    }
+    write_pte(hhdm_offset, table, idx, leaf)?;
+    invalidate_page(vaddr);
+    Ok(())
+}
+
 /// Unmap a contiguous page range, clearing PTE present bits and shooting down TLB entries.
 pub fn unmap_range(
     hhdm_offset: u64,
@@ -318,6 +408,8 @@ pub fn invalidate_range(pml4_phys: u64, vaddr: u64, len: u64) -> Result<(), Kern
 }
 
 /// Zero one 4 KiB physical frame through the HHDM (volatile stores, no accidental elision).
+#[cold]
+#[inline(never)]
 pub fn zero_frame(hhdm_offset: u64, frame: FrameId) -> Result<(), KernelErrorCode> {
     if frame.0 == 0
         || !frame.0.is_multiple_of(PAGE_BYTES)

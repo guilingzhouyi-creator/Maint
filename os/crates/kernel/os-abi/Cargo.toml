@@ -14,4 +14,8 @@ bench = false
 [lints]
 workspace = true
 
+[features]
+default = []
+compact-crc = []
+
 [dependencies]

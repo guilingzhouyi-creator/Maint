@@ -250,3 +250,55 @@ finally:
     if proc.poll() is None:
         proc.kill()
 PY
+
+# Mode 4: Real Hardware Intel VT-d (GCMD.TE, caching-mode=on) + Modern VirtIO-blk Cold-Reboot Persistence
+ESP_M4="/tmp/nativeos-esp-ci-m4"
+DISK_M4="/tmp/nativeos-ci-m4-disk.img"
+LOG_M4_1="/tmp/nativeos-ci-m4-boot1.log"
+LOG_M4_2="/tmp/nativeos-ci-m4-boot2.log"
+stage_esp "${ESP_M4}" "SELFCHECK"
+rm -f "${DISK_M4}" "${LOG_M4_1}" "${LOG_M4_2}"
+truncate -s 16M "${DISK_M4}"
+
+run_mode4_boot() {
+    local boot_idx="$1"
+    local log_file="$2"
+    local expected_persist="$3"
+    # Re-stage clean ESP per boot (never reuse QEMU vvfat rw dir across boots; DISK_M4 persists!)
+    stage_esp "${ESP_M4}" "SELFCHECK"
+    set +e
+    timeout 30 qemu-system-x86_64 \
+        -machine q35 -cpu max -m 256M -vga std -display none \
+        -device intel-iommu,caching-mode=on,intremap=off \
+        -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
+        -drive format=raw,file="fat:rw:${ESP_M4}" \
+        -drive if=none,id=d0,format=raw,file="${DISK_M4}" \
+        -device virtio-blk-pci,drive=d0,iommu_platform=on,disable-legacy=on,disable-modern=off \
+        -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+        -serial file:"${log_file}" \
+        -no-reboot
+    local rc=$?
+    set -e
+    echo "=== MODE 4 BOOT #${boot_idx} SERIAL LOG (rc=${rc}) ==="
+    cat "${log_file}"
+    if [[ "${rc}" -ne 33 ]]; then
+        echo "FAIL: Mode 4 Boot #${boot_idx} expected exit 33, got ${rc}" >&2
+        exit 1
+    fi
+    for marker in \
+        "OS_KERNEL_ACPI_PCIE_OK" \
+        "OS_KERNEL_VTD_DENY_OK" \
+        "OS_KERNEL_VTD_DMA_ENFORCED_OK" \
+        "${expected_persist}" \
+        "OS_USER_CONSOLE_SELFCHECK_OK" \
+        "OS_KERNEL_LOOP_OK"; do
+        if ! grep -q "${marker}" "${log_file}"; then
+            echo "FAIL: Mode 4 Boot #${boot_idx} missing marker ${marker}" >&2
+            exit 1
+        fi
+    done
+}
+
+run_mode4_boot 1 "${LOG_M4_1}" "OS_BLK_PERSIST_WRITE_OK"
+run_mode4_boot 2 "${LOG_M4_2}" "OS_BLK_PERSIST_RECOVER_OK"
+echo "[PASS] Mode 4 (Intel VT-d GCMD.TE + Modern VirtIO-blk Cold-Reboot S0SuperblockV2 + CommitLog SHA-256 Recovery)"

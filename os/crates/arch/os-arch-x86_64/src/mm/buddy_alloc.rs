@@ -97,11 +97,24 @@ impl BuddyFrameAllocator {
     /// Seed the canonical buddy zone directly from validated `MemoryMapEntryV2` descriptors
     /// (clips physical null page `BOOT_NULL_PAGE_BYTES`; replaces legacy `StaticFrameAllocator`).
     pub fn from_memmap(entries: &[MemoryMapEntryV2]) -> Result<Self, KernelErrorCode> {
+        Self::from_memmap_above(entries, BOOT_NULL_PAGE_BYTES)
+    }
+
+    /// Seed a buddy zone strictly at or above `min_phys` (clamped to `>= BOOT_NULL_PAGE_BYTES`)
+    /// so Ring 0 frame allocation never collides with low `< 1 MiB` BIOS/AP-trampoline regions
+    /// or early bootloader-loaded kernel/initrd images.
+    #[cold]
+    #[inline(never)]
+    pub fn from_memmap_above(
+        entries: &[MemoryMapEntryV2],
+        min_phys: u64,
+    ) -> Result<Self, KernelErrorCode> {
+        let floor = min_phys.max(BOOT_NULL_PAGE_BYTES);
         for entry in entries {
             if entry.mem_type != KERN_MEM_TYPE_USABLE || entry.len_bytes < PAGE_BYTES {
                 continue;
             }
-            let raw_start = entry.base_phys.max(BOOT_NULL_PAGE_BYTES);
+            let raw_start = entry.base_phys.max(floor);
             let Some(raw_end) = entry.base_phys.checked_add(entry.len_bytes) else {
                 return Err(KernelErrorCode::InvalidField);
             };

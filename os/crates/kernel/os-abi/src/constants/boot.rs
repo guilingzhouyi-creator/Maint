@@ -54,6 +54,8 @@ pub const KERN_USER_RFLAGS_IRQ_ENABLED: u64 = 0x0202;
 
 /// Higher-half direct map and kernel stack layout shared between `os-boot-uefi` and `os-kernel`.
 pub const KERN_HHDM_OFFSET: u64 = 0xFFFF_8000_0000_0000;
+/// Higher-half uncached dynamic device MMIO mapping window base (distinct from HHDM/GOP/kernel).
+pub const KERN_MMIO_MAP_BASE_VA: u64 = 0xFFFF_B800_0000_0000;
 pub const KERN_KERNEL_STACK_GUARD_VA: u64 = 0xFFFF_FFFF_8020_0000;
 pub const KERN_KERNEL_STACK_BASE_VA: u64 = 0xFFFF_FFFF_8020_1000;
 pub const KERN_KERNEL_STACK_PAGES: usize = 8;

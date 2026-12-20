@@ -1,7 +1,7 @@
 //! Strict display framebuffer, dirty-rectangle commit, and surface grant ABI (`#![no_std]`,
 //! `#![forbid(unsafe_code)]`, zero heap, CRC32C-sealed 64 B descriptors).
 
-use crate::codec::{crc32c_abi, read_u16_le, read_u32_le, read_u64_le, write_bytes};
+use crate::codec::{Crc32cHasher, crc32c_abi, read_u16_le, read_u32_le, read_u64_le, write_bytes};
 use crate::constants::{
     ABI_DISPLAY_GRANT_MAGIC, ABI_FB_DESC_MAGIC, ABI_VERSION, KERN_FB_FLAG_ALL, KERN_FB_MAX_BYTES,
     UI_MAX_DIRTY_RECTS, UI_PIXEL_FMT_BGRX8888, UI_PIXEL_FMT_RGBX8888,
@@ -35,30 +35,34 @@ const _: () = {
 };
 
 impl BootFramebufferDescV2 {
-    #[inline]
-    fn encode_body(&self) -> [u8; 60] {
-        let mut out = [0u8; 60];
-        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
-        let _ = write_bytes(&mut out, 6, &self.pixel_format.to_le_bytes());
-        let _ = write_bytes(&mut out, 8, &self.flags.to_le_bytes());
-        let _ = write_bytes(&mut out, 10, &self.reserved0.to_le_bytes());
-        let _ = write_bytes(&mut out, 12, &self.width.to_le_bytes());
-        let _ = write_bytes(&mut out, 16, &self.height.to_le_bytes());
-        let _ = write_bytes(&mut out, 20, &self.stride_pixels.to_le_bytes());
-        let _ = write_bytes(&mut out, 24, &self.phys_base.to_le_bytes());
-        let _ = write_bytes(&mut out, 32, &self.virt_base.to_le_bytes());
-        let _ = write_bytes(&mut out, 40, &self.size_bytes.to_le_bytes());
-        let _ = write_bytes(&mut out, 48, &self.reserved1.to_le_bytes());
-        let _ = write_bytes(&mut out, 56, &self.reserved2.to_le_bytes());
-        out
+    fn compute_crc(&self) -> u32 {
+        let mut h = Crc32cHasher::new();
+        let w = [
+            self.magic,
+            u32::from(self.abi_version) | (u32::from(self.pixel_format) << 16),
+            u32::from(self.flags) | (u32::from(self.reserved0) << 16),
+            self.width,
+            self.height,
+            self.stride_pixels,
+            self.phys_base as u32,
+            (self.phys_base >> 32) as u32,
+            self.virt_base as u32,
+            (self.virt_base >> 32) as u32,
+            self.size_bytes as u32,
+            (self.size_bytes >> 32) as u32,
+            self.reserved1 as u32,
+            (self.reserved1 >> 32) as u32,
+            self.reserved2,
+        ];
+        h.write_u32_words(&w);
+        h.finish()
     }
 
     #[must_use]
     pub fn seal(mut self) -> Self {
         self.magic = ABI_FB_DESC_MAGIC;
         self.abi_version = ABI_VERSION;
-        self.crc32c = crc32c_abi(&self.encode_body());
+        self.crc32c = self.compute_crc();
         self
     }
 
@@ -118,7 +122,7 @@ impl BootFramebufferDescV2 {
         if self.size_bytes < min_bytes {
             return Err(KernelErrorCode::InvalidLength);
         }
-        if crc32c_abi(&self.encode_body()) != self.crc32c {
+        if self.compute_crc() != self.crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())

@@ -317,6 +317,11 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
         ClosedSyscallOp::InputQueueOp => {
             frame.rax = console_bridge::handle_input_focus_bump(frame.rdi);
         }
+        ClosedSyscallOp::DriverDmaControl => {
+            frame.rax = crate::vtd_blk::handle_driver_dma_control(
+                frame.rdi, frame.rsi, frame.rdx, frame.r10,
+            );
+        }
         ClosedSyscallOp::ServiceBindChannel => {
             frame.rax = console_bridge::handle_service_bind_channel(
                 caller_realm,

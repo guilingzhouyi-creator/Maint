@@ -2,7 +2,8 @@
 
 use crate::boot::{BootRingTableV2, MemoryMapEntryV2};
 use crate::codec::{
-    crc32c_abi, crc32c_const, is_all_zero, read_u16_le, read_u32_le, read_u64_le, write_bytes,
+    Crc32cHasher, crc32c_abi, crc32c_const, is_all_zero, read_u16_le, read_u32_le, read_u64_le,
+    write_bytes,
 };
 use crate::constants::{
     ABI_BOOT_MAGIC, ABI_FW_ATTEST_MAGIC, ABI_PAGE_SHIFT_1G, ABI_PAGE_SHIFT_2M, ABI_PAGE_SHIFT_4K,
@@ -286,6 +287,58 @@ impl KernelBootInfoV2 {
         }
     }
 
+    fn compute_crc_runtime(&self) -> u32 {
+        let mut h = Crc32cHasher::new();
+        let w0 = [
+            self.magic,
+            u32::from(self.abi_version) | (u32::from(self.arch_id) << 16),
+            u32::from(self.page_shift)
+                | (u32::from(self.hw_caps_flags) << 8)
+                | (u32::from(self.reserved0) << 16),
+            self.mem_map_entries,
+            self.mem_map_phys_addr as u32,
+            (self.mem_map_phys_addr >> 32) as u32,
+            self.boot_ring_table_phys as u32,
+            (self.boot_ring_table_phys >> 32) as u32,
+            self.root_cnode_phys as u32,
+            (self.root_cnode_phys >> 32) as u32,
+            self.hhdm_offset as u32,
+            (self.hhdm_offset >> 32) as u32,
+            self.acpi_or_dtb_phys as u32,
+            (self.acpi_or_dtb_phys >> 32) as u32,
+            self.boot_epoch_secs as u32,
+            (self.boot_epoch_secs >> 32) as u32,
+            self.boot_flags as u32,
+            (self.boot_flags >> 32) as u32,
+            self.firmware_attest_phys as u32,
+            (self.firmware_attest_phys >> 32) as u32,
+            self.hw_topology_phys as u32,
+            (self.hw_topology_phys >> 32) as u32,
+            self.root_cnode_slot_count,
+            u32::from(self.root_cnode_radix_bits)
+                | (u32::from(self.root_cnode_guard_bits) << 8)
+                | (u32::from(self.boot_ring_count) << 16),
+        ];
+        h.write_u32_words(&w0);
+        h.write_bytes(&self.entropy_seed);
+        let w1 = [
+            u32::from(self.mem_map_entry_size) | (u32::from(self.boot_ring_entry_size) << 16),
+            self.reserved1,
+            self.kernel_cmd_ring_phys as u32,
+            (self.kernel_cmd_ring_phys >> 32) as u32,
+            self.kernel_cmd_ring_len,
+            self.reserved2,
+            self.framebuffer_desc_phys as u32,
+            (self.framebuffer_desc_phys >> 32) as u32,
+            self.init_bundle_phys as u32,
+            (self.init_bundle_phys >> 32) as u32,
+            self.init_bundle_len,
+        ];
+        h.write_u32_words(&w1);
+        h.write_bytes(&self.reserved3_tail);
+        h.finish()
+    }
+
     pub fn validate(&self) -> Result<(), KernelErrorCode> {
         if self.magic != ABI_BOOT_MAGIC {
             return Err(KernelErrorCode::InvalidMagic);
@@ -363,8 +416,7 @@ impl KernelBootInfoV2 {
         if self.firmware_attest_phys == 0 || self.hw_topology_phys == 0 {
             return Err(KernelErrorCode::InvalidField);
         }
-        let body = self.encode_body_const();
-        if crc32c_abi(&body) != self.header_crc32c {
+        if self.compute_crc_runtime() != self.header_crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())

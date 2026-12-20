@@ -76,6 +76,7 @@ impl Uart16550 {
         self.outb(4, 0x0B); // IRQs enabled, RTS/DSR set
     }
 
+    #[inline(never)]
     pub fn write_byte(&self, byte: u8) {
         for _ in 0..8192 {
             if (self.inb(5) & 0x20) != 0 {
@@ -85,6 +86,7 @@ impl Uart16550 {
         self.outb(0, byte);
     }
 
+    #[inline(never)]
     pub fn write_str(&self, msg: &str) {
         for &b in msg.as_bytes() {
             self.write_byte(b);

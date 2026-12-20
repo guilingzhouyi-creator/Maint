@@ -19,6 +19,7 @@ pub struct MadtInfo {
 }
 
 /// Parse an ACPI `MADT` (`"APIC"`) table after strict SDT checksum & signature verification.
+#[cold]
 pub fn parse_madt(raw: &[u8]) -> Result<MadtInfo, KernelErrorCode> {
     validate_acpi_sdt_table(raw, ACPI_SIG_MADT)?;
     if raw.len() < ACPI_SDT_HEADER_BYTES + 8 {
@@ -81,6 +82,7 @@ pub struct McfgSegment {
 }
 
 /// Parse up to `out.len()` PCIe ECAM segments from a validated ACPI `MCFG` table.
+#[cold]
 pub fn parse_mcfg(raw: &[u8], out: &mut [McfgSegment]) -> Result<usize, KernelErrorCode> {
     validate_acpi_sdt_table(raw, ACPI_SIG_MCFG)?;
     if raw.len() < ACPI_SDT_HEADER_BYTES + 8 {
@@ -125,6 +127,7 @@ pub struct DmarInfo {
 }
 
 /// Parse Intel VT-d `DMAR` table and extract up to 8 `DRHD` hardware remapping units.
+#[cold]
 pub fn parse_dmar(raw: &[u8]) -> Result<DmarInfo, KernelErrorCode> {
     validate_acpi_sdt_table(raw, ACPI_SIG_DMAR)?;
     if raw.len() < ACPI_SDT_HEADER_BYTES + 12 {

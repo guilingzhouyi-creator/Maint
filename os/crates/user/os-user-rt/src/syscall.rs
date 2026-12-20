@@ -3,9 +3,9 @@
 use os_abi::console_shm::{KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_SYSCALL_OP};
 use os_abi::display_abi::DirtyRectV2;
 use os_abi::syscall_abi::{
-    KERN_SYS_CLOCK_READ, KERN_SYS_IDL_CHANNEL_CALL, KERN_SYS_INPUT_QUEUE_OP,
-    KERN_SYS_PREAUTH_BATCH_SUBMIT, KERN_SYS_SERVICE_BIND_CHANNEL, KERN_SYS_SURFACE_COMMIT_OP,
-    KERN_SYS_USER_WAIT_NOTIFY, pack_dirty_rect_u64,
+    KERN_SYS_CLOCK_READ, KERN_SYS_DRIVER_DMA_CONTROL, KERN_SYS_IDL_CHANNEL_CALL,
+    KERN_SYS_INPUT_QUEUE_OP, KERN_SYS_PREAUTH_BATCH_SUBMIT, KERN_SYS_SERVICE_BIND_CHANNEL,
+    KERN_SYS_SURFACE_COMMIT_OP, KERN_SYS_USER_WAIT_NOTIFY, pack_dirty_rect_u64,
 };
 
 /// Pack a `DirtyRectV2` into one 64-bit register via `os-abi` SSOT (`x | y<<16 | w<<32 | h<<48`).
@@ -147,6 +147,20 @@ pub fn sys_service_bind_channel(
         u64::from(session_id),
         u64::from(rights_mask),
         u64::from(max_tier),
+        0,
+    )
+}
+
+/// Ring 1-only broker syscall: invoke VT-d-enforced block DMA transport (`9 = DriverDmaControl`).
+#[inline]
+#[must_use]
+pub fn sys_driver_dma_control(subop: u64, lba: u64, shm_off: u64, byte_len: u64) -> u64 {
+    raw_syscall5(
+        KERN_SYS_DRIVER_DMA_CONTROL,
+        subop,
+        lba,
+        shm_off,
+        byte_len,
         0,
     )
 }

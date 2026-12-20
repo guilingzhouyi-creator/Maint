@@ -16,6 +16,7 @@ pub mod async_abi;
 pub mod audit;
 pub mod batch_ipc;
 pub mod bitset_pool;
+pub mod block_abi;
 pub mod boot;
 pub mod boot_handoff;
 pub mod boot_info;
@@ -25,6 +26,7 @@ pub mod bus_reply;
 pub mod cap_obj;
 pub mod catalog_view;
 pub mod codec;
+mod codec_bytes;
 pub mod color_abi;
 mod color_palettes;
 pub mod compositor_abi;
@@ -46,6 +48,7 @@ pub mod firmware_abi;
 pub mod fixed_ring;
 pub mod glyph_font;
 pub mod idl;
+mod init_proc_abi;
 pub mod input_abi;
 pub mod ipc;
 pub mod lease;
@@ -100,6 +103,11 @@ pub use batch_ipc::{
 };
 pub use bitset_pool::{
     BitSet4096, GenHandle, GenSlotPool64, SlotMask64, SlotMaskIter, valid_mask_u64,
+};
+pub use block_abi::{
+    BLK_DMA_SUBOP_FLUSH, BLK_DMA_SUBOP_LOG_PERSIST_MARKER, BLK_DMA_SUBOP_QUERY_SECTORS,
+    BLK_DMA_SUBOP_READ_SECTORS, BLK_DMA_SUBOP_WRITE_SECTORS, BlockGeometry, BlockTransportPort,
+    DmaRegionPort, IO_REQUEST_FSM, IoRequestPhase, MmioWidth, MmioWindowPort, SliceDmaRegion,
 };
 pub use boot::{BootCNodeDescV2, BootRingTableV2, MemoryMapEntryV2};
 pub use boot_handoff::{

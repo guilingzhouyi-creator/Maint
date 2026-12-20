@@ -2,7 +2,7 @@
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, cache-line-aligned descriptors).
 
 use crate::bitset_pool::GenHandle;
-use crate::codec::{crc32c_abi, write_bytes};
+use crate::codec::{Crc32cHasher, crc32c_abi, write_bytes};
 use crate::constants::{
     ABI_HEARTBEAT_MAGIC, ABI_LOOP_TELEMETRY_MAGIC, ABI_PROC_SPAWN_MAGIC, ABI_VERSION,
     SVC_UNIT_KIND_CONTROL_PLANE, SVC_UNIT_KIND_DRIVER, SVC_UNIT_KIND_EXT_BASE,
@@ -257,31 +257,34 @@ impl HeartbeatFrameV2 {
 }
 
 impl KernelLoopTelemetryV2 {
-    fn encode_body(&self) -> [u8; 60] {
-        let mut out = [0u8; 60];
-        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
-        let _ = write_bytes(&mut out, 6, &self.flags.to_le_bytes());
-        let _ = write_bytes(&mut out, 8, &self.ticks_executed.to_le_bytes());
-        let _ = write_bytes(&mut out, 16, &self.irqs_captured.to_le_bytes());
-        let _ = write_bytes(&mut out, 24, &self.sqes_pumped.to_le_bytes());
-        let _ = write_bytes(&mut out, 32, &self.faults_routed.to_le_bytes());
-        let _ = write_bytes(&mut out, 36, &self.threads_reaped.to_le_bytes());
-        let _ = write_bytes(&mut out, 40, &self.frames_scrubbed.to_le_bytes());
-        let _ = write_bytes(&mut out, 44, &self.idle_parks.to_le_bytes());
-        let _ = write_bytes(&mut out, 48, &self.active_procs.to_le_bytes());
-        let _ = write_bytes(&mut out, 50, &self.inventory_devs.to_le_bytes());
-        let _ = write_bytes(&mut out, 52, &self.watchdog_misses.to_le_bytes());
-        let _ = write_bytes(&mut out, 54, &self.rescue_alerts.to_le_bytes());
-        let _ = write_bytes(&mut out, 56, &self.reserved0.to_le_bytes());
-        out
+    fn compute_crc(&self) -> u32 {
+        let mut h = Crc32cHasher::new();
+        let w = [
+            self.magic,
+            u32::from(self.abi_version) | (u32::from(self.flags) << 16),
+            self.ticks_executed as u32,
+            (self.ticks_executed >> 32) as u32,
+            self.irqs_captured as u32,
+            (self.irqs_captured >> 32) as u32,
+            self.sqes_pumped as u32,
+            (self.sqes_pumped >> 32) as u32,
+            self.faults_routed,
+            self.threads_reaped,
+            self.frames_scrubbed,
+            self.idle_parks,
+            u32::from(self.active_procs) | (u32::from(self.inventory_devs) << 16),
+            u32::from(self.watchdog_misses) | (u32::from(self.rescue_alerts) << 16),
+            self.reserved0,
+        ];
+        h.write_u32_words(&w);
+        h.finish()
     }
 
     #[must_use]
     pub fn seal(mut self) -> Self {
         self.magic = ABI_LOOP_TELEMETRY_MAGIC;
         self.abi_version = ABI_VERSION;
-        self.crc32c = crc32c_abi(&self.encode_body());
+        self.crc32c = self.compute_crc();
         self
     }
 
@@ -295,7 +298,7 @@ impl KernelLoopTelemetryV2 {
         if self.reserved0 != 0 {
             return Err(KernelErrorCode::ReservedNonZero);
         }
-        if crc32c_abi(&self.encode_body()) != self.crc32c {
+        if self.compute_crc() != self.crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())

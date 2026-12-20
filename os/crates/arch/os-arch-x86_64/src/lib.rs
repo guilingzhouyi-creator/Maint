@@ -15,6 +15,7 @@ pub mod crc_hw;
 pub mod fb_blit;
 pub mod iommu;
 pub mod mm;
+pub mod mmio;
 pub mod paging;
 pub mod pci;
 pub mod ps2_port;
@@ -29,6 +30,7 @@ pub use arch::X86_64Arch;
 pub use cpu::CpuFeatures;
 pub use crc_hw::{crc32c_gpr, has_hw_crc32c};
 pub use fb_blit::{WcBlitTarget, blit_dirty_rect_slice, blit_dirty_rect_wc};
+pub use mmio::CheckedMmioWindow;
 pub use ps2_port::try_read_ps2_scancode;
 pub use serial::Uart16550;
 pub use sha256_hw::{

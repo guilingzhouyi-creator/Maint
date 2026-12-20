@@ -11,7 +11,7 @@ use os_abi::constants::{
 };
 
 use super::firmware::{FadtInfo, HpetInfo, parse_fadt, parse_hpet};
-use super::tables::{McfgSegment, parse_madt, parse_mcfg};
+use super::tables::{DmarInfo, McfgSegment, parse_dmar, parse_madt, parse_mcfg};
 
 const MAX_ACPI_TABLE_BYTES: usize = 4096;
 const MAX_XSDT_BYTES: usize = 1024;
@@ -83,6 +83,7 @@ pub struct AcpiDiscoveryReport {
     pub mcfg_segments: [McfgSegment; 4],
     pub mcfg_count: usize,
     pub dmar_present: bool,
+    pub dmar_info: Option<DmarInfo>,
     pub srat_present: bool,
     pub fadt: Option<FadtInfo>,
     pub hpet: Option<HpetInfo>,
@@ -107,6 +108,7 @@ impl AcpiDiscoveryReport {
             }; 4],
             mcfg_count: 0,
             dmar_present: false,
+            dmar_info: None,
             srat_present: false,
             fadt: None,
             hpet: None,
@@ -201,8 +203,9 @@ pub fn discover_acpi_tables<R: PhysMemReader>(reader: &R, rsdp_phys: u64) -> Acp
                 report.tables_verified = report.tables_verified.saturating_add(1);
             }
         } else if &sig == ACPI_SIG_DMAR {
-            if validate_acpi_sdt_table(raw, ACPI_SIG_DMAR).is_ok() {
+            if let Ok(dmar) = parse_dmar(raw) {
                 report.dmar_present = true;
+                report.dmar_info = Some(dmar);
                 report.tables_verified = report.tables_verified.saturating_add(1);
             }
         } else if &sig == ACPI_SIG_SRAT {

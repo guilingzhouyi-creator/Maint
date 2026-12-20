@@ -113,18 +113,14 @@ pub unsafe fn init_bridge(mut facts: BridgeInitFacts) -> bool {
     facts.policy_epoch = facts.policy_epoch.max(1);
     let tick_seq = facts.ticks_executed.max(1);
     let p = (&raw mut BRIDGE).cast::<ConsoleBridgeState>();
-    // SAFETY: Single-BSP initialization prior to entering CPL3; initializes every field of `BRIDGE`
-    // in-place in `.bss` before publishing `BRIDGE_READY = true`.
+    // SAFETY: Single-BSP initialization prior to entering CPL3; `.bss` is already zeroed by boot loader,
+    // so only non-zero fields and structs need initialization before publishing `BRIDGE_READY = true`.
     unsafe {
         core::ptr::write(&raw mut (*p).facts, facts);
         core::ptr::write(&raw mut (*p).portal_hdr, hdr);
         core::ptr::write(&raw mut (*p).tick_seq, tick_seq);
-        core::ptr::write(&raw mut (*p).ipc_switch_count, 0);
-        core::ptr::write(&raw mut (*p).async_completed_count, 0);
         core::ptr::write(&raw mut (*p).upcall_seq, 1);
-        core::ptr::write(&raw mut (*p).snapshot_seq, 0);
         core::ptr::write(&raw mut (*p).focus_generation, 1);
-        core::ptr::write(&raw mut (*p).active_channel_id, 0);
         core::ptr::write(&raw mut (*p).active_proc_gen, 1);
         core::ptr::write(&raw mut (*p).decoder, InputDecoderState::new());
         core::ptr::write(&raw mut (*p).channels, PinnedChannelTable::new());

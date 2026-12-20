@@ -22,5 +22,6 @@ fn main() {
     println!("cargo:rustc-link-arg-bin=os-kernel=--no-pie");
     if std::env::var("PROFILE").as_deref() == Ok("release") {
         println!("cargo:rustc-link-arg-bin=os-kernel=--strip-all");
+        println!("cargo:rustc-link-arg-bin=os-kernel=--icf=safe");
     }
 }

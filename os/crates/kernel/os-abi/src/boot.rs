@@ -1,7 +1,7 @@
 //! Strict V2 boot handoff, memory map, boot ring/CNode descriptors, hardware topology,
 //! and firmware attestation descriptors (CRC32C sealed, zero-trust validation).
 
-use crate::codec::{crc32c_abi, read_u16_le, read_u32_le, read_u64_le, write_bytes};
+use crate::codec::{Crc32cHasher, crc32c_abi, read_u16_le, read_u32_le, read_u64_le, write_bytes};
 use crate::constants::{
     KERN_MEM_TYPE_ACPI_RECLAIM, KERN_MEM_TYPE_FW_RESERVED, KERN_MEM_TYPE_KERNEL_IMAGE,
     KERN_MEM_TYPE_MMIO, KERN_MEM_TYPE_RESERVED, KERN_MEM_TYPE_USABLE,
@@ -76,8 +76,11 @@ impl MemoryMapEntryV2 {
         if self.reserved1.iter().any(|b| *b != 0) {
             return Err(KernelErrorCode::ReservedNonZero);
         }
-        let bytes = self.to_le_bytes();
-        if crc32c_abi(&bytes[..20]) != self.entry_crc32c {
+        let mut h = Crc32cHasher::new();
+        h.write_u64(self.base_phys);
+        h.write_u64(self.len_bytes);
+        h.write_u8_u8_u16(self.mem_type, self.flags, self.reserved0);
+        if h.finish() != self.entry_crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())
