@@ -2,7 +2,7 @@
 
 use crate::changelog_core::extract_version_section;
 use crate::commit_spec::{format_violations_summary, validate_release_tag_message};
-use crate::git_util::{git_stdout_trim_in, is_safe_git_ref_name};
+use crate::git_util::{clear_inherited_git_repo_env, git_stdout_trim_in, is_safe_git_ref_name};
 use crate::hidden_command;
 use crate::version_bump::read_workspace_version;
 use maint_core::error::MaintError;
@@ -120,21 +120,24 @@ fn resolve_target_semver(repo_root: &Path, version_opt: Option<&str>) -> anyhow:
     }
 }
 
-fn is_head_on_origin_main(repo_root: &Path, head_oid: &str) -> bool {
-    let origin_ref = "refs/remotes/origin/main";
-    let exists = hidden_command(maint_core::config::catalog::EXE_GIT)
-        .current_dir(repo_root)
-        .args(["rev-parse", "--verify", origin_ref])
-        .output()
-        .is_ok_and(|o| o.status.success());
-    if !exists {
-        return false;
-    }
-    hidden_command(maint_core::config::catalog::EXE_GIT)
-        .current_dir(repo_root)
-        .args(["merge-base", "--is-ancestor", head_oid, origin_ref])
+fn git_ok_in(repo_root: &Path, args: &[&str]) -> bool {
+    let mut cmd = hidden_command(maint_core::config::catalog::EXE_GIT);
+    clear_inherited_git_repo_env(&mut cmd);
+    cmd.current_dir(repo_root)
+        .args(args)
         .output()
         .is_ok_and(|o| o.status.success())
+}
+
+fn is_head_on_origin_main(repo_root: &Path, head_oid: &str) -> bool {
+    let origin_ref = "refs/remotes/origin/main";
+    if !git_ok_in(repo_root, &["rev-parse", "--verify", origin_ref]) {
+        return false;
+    }
+    git_ok_in(
+        repo_root,
+        &["merge-base", "--is-ancestor", head_oid, origin_ref],
+    )
 }
 
 fn check_os_version_independence(repo_root: &Path, host_ver: SemVer3) -> bool {
@@ -174,11 +177,7 @@ pub fn run_release_readiness(
     )
     .ok();
     let tag_ref = format!("refs/tags/{tag}");
-    let tag_already_exists = hidden_command(maint_core::config::catalog::EXE_GIT)
-        .current_dir(repo_root)
-        .args(["rev-parse", "--verify", &tag_ref])
-        .output()
-        .is_ok_and(|o| o.status.success());
+    let tag_already_exists = git_ok_in(repo_root, &["rev-parse", "--verify", &tag_ref]);
     if tag_already_exists {
         blockers.push(format!("release tag `{tag}` already exists"));
     }

@@ -9,9 +9,26 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+fn clear_inherited_git_env(cmd: &mut Command) -> &mut Command {
+    for var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_PREFIX",
+        "GIT_QUARANTINE_PATH",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
 fn run_git(cwd: &Path, args: &[&str]) -> bool {
-    Command::new("git")
-        .args(args)
+    let mut cmd = Command::new("git");
+    clear_inherited_git_env(&mut cmd);
+    cmd.args(args)
         .current_dir(cwd)
         .status()
         .is_ok_and(|s| s.success())

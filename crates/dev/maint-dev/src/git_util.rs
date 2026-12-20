@@ -20,9 +20,32 @@ pub fn is_safe_git_ref_name(name: &str) -> bool {
     is_safe_git_ref(t) && !t.contains('~') && !t.contains('^')
 }
 
+/// Repository-location variables Git exports into hook subprocesses (`git rev-parse --local-env-vars`).
+/// Stripping them prevents fixture/target-repo commands from silently mutating a parent repository.
+pub const INHERITED_GIT_REPO_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+    "GIT_QUARANTINE_PATH",
+];
+
+/// Strip inherited Git repository-location variables from `cmd`.
+pub fn clear_inherited_git_repo_env(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    for var in INHERITED_GIT_REPO_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
 /// Run `git.exe` in `repo_root` with fixed `LC_ALL=C` locale and capture trimmed stdout on exit 0.
 pub fn git_stdout_trim_in(repo_root: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let out = hidden_command(maint_core::config::catalog::EXE_GIT)
+    let mut cmd = hidden_command(maint_core::config::catalog::EXE_GIT);
+    clear_inherited_git_repo_env(&mut cmd);
+    let out = cmd
         .current_dir(repo_root)
         .env("LC_ALL", "C")
         .args(args)
@@ -53,5 +76,22 @@ mod tests {
         assert!(is_safe_git_ref_name("v2.5.0"));
         assert!(!is_safe_git_ref_name("HEAD~1"));
         assert!(!is_safe_git_ref_name("HEAD^2"));
+    }
+
+    #[test]
+    fn clear_inherited_git_repo_env_removes_hook_location_vars() {
+        let mut cmd = std::process::Command::new("git");
+        cmd.env("GIT_DIR", "/parent/.git")
+            .env("GIT_WORK_TREE", "/parent")
+            .env("GIT_INDEX_FILE", "/parent/.git/index");
+        clear_inherited_git_repo_env(&mut cmd);
+        let envs: std::collections::HashMap<_, _> = cmd.get_envs().collect();
+        for key in INHERITED_GIT_REPO_ENV_VARS {
+            let entry = envs.get(std::ffi::OsStr::new(key));
+            assert!(
+                matches!(entry, Some(None)),
+                "expected `{key}` to be explicitly removed, got {entry:?}"
+            );
+        }
     }
 }

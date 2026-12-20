@@ -58,6 +58,12 @@ maint-dev git route --base main --head HEAD --format json
 
 GitHub `main` enforces **Squash-Only** merges with `PR_TITLE` + `PR_BODY`, keeping history linear and fully audited.
 
+### Branch & Tracking Ref Hygiene
+
+- `deleteBranchOnMerge` removes head branches only for **MERGED** PRs. When closing a superseded or abandoned PR (including after consolidating into a bundle PR), always pass `--delete-branch` (`gh pr close <N> --delete-branch`), or delete stale remote branches with `git push origin --delete <branch>`.
+- Enable automatic pruning of stale `origin/*` tracking refs locally: `git config fetch.prune true` (or run `git fetch --prune origin`).
+- Fixture tests that shell out to `git` must strip inherited hook repository-location variables (`GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`, `GIT_PREFIX`, `GIT_QUARANTINE_PATH`) so `pre-push` runs never mutate the parent repository.
+
 ---
 
 ## 3. Pull Request Body Validation

@@ -128,13 +128,16 @@ REPORT_TMP="$(mktemp 2>/dev/null || printf '%s/.git/pre-push-report.json' "$REPO
 trap 'rm -f "$REPORT_TMP"' EXIT INT TERM
 
 set +e
-if [ -n "$MAINT_DEV_EXE" ]; then
-    "$MAINT_DEV_EXE" $PREFLIGHT_ARGS --format json >"$REPORT_TMP"
-    RC=$?
-else
-    cargo run --locked -p maint-dev --bin maint-dev -- $PREFLIGHT_ARGS --format json >"$REPORT_TMP"
-    RC=$?
-fi
+# Unset hook-inherited Git repository-location variables so preflight tests cannot leak into the parent repo.
+(
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX GIT_QUARANTINE_PATH
+    if [ -n "$MAINT_DEV_EXE" ]; then
+        "$MAINT_DEV_EXE" $PREFLIGHT_ARGS --format json >"$REPORT_TMP"
+    else
+        cargo run --locked -p maint-dev --bin maint-dev -- $PREFLIGHT_ARGS --format json >"$REPORT_TMP"
+    fi
+)
+RC=$?
 set -e
 
 if [ "$RC" -ne 0 ]; then

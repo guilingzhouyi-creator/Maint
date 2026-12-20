@@ -274,16 +274,32 @@ mod uac_worker_tests {
         assert!(fs::create_dir_all(&main_dir).is_ok());
         assert!(fs::create_dir_all(&repo).is_ok());
 
-        let init_out = maint_win32::hidden_command("git.exe")
-            .args(["init", &repo.to_string_lossy()])
-            .output();
+        let clear_git_env = |cmd: &mut std::process::Command| {
+            for var in [
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+                "GIT_COMMON_DIR",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_PREFIX",
+                "GIT_QUARANTINE_PATH",
+            ] {
+                cmd.env_remove(var);
+            }
+        };
+        let mut init_cmd = maint_win32::hidden_command("git.exe");
+        clear_git_env(&mut init_cmd);
+        let init_out = init_cmd.args(["init", &repo.to_string_lossy()]).output();
         let Ok(init_res) = init_out else {
             return;
         };
         if !init_res.status.success() {
             return;
         }
-        let _ = maint_win32::hidden_command("git.exe")
+        let mut cfg_email = maint_win32::hidden_command("git.exe");
+        clear_git_env(&mut cfg_email);
+        let _ = cfg_email
             .args([
                 "-C",
                 &repo.to_string_lossy(),
@@ -292,7 +308,9 @@ mod uac_worker_tests {
                 "test@example.com",
             ])
             .status();
-        let _ = maint_win32::hidden_command("git.exe")
+        let mut cfg_name = maint_win32::hidden_command("git.exe");
+        clear_git_env(&mut cfg_name);
+        let _ = cfg_name
             .args([
                 "-C",
                 &repo.to_string_lossy(),

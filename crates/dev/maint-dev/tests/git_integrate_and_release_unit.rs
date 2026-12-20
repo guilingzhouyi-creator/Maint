@@ -7,7 +7,9 @@ use std::path::Path;
 use std::process::Command;
 
 fn run_git(dir: &Path, args: &[&str]) -> anyhow::Result<()> {
-    let out = Command::new("git")
+    let mut cmd = Command::new("git");
+    maint_dev::git_util::clear_inherited_git_repo_env(&mut cmd);
+    let out = cmd
         .current_dir(dir)
         .env("GIT_AUTHOR_NAME", "Test User")
         .env("GIT_AUTHOR_EMAIL", "test@example.com")

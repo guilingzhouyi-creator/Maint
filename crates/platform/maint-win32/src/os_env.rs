@@ -228,6 +228,26 @@ pub fn hidden_command(program: impl AsRef<OsStr>) -> Command {
 fn hidden_command_os(program: &OsStr) -> Command {
     let mut cmd = Command::new(program);
     cmd.creation_flags(CREATE_NO_WINDOW_FLAG);
+    // Strip hook-inherited Git repo-location env vars so explicit `-C`/cwd git calls
+    // cannot be silently redirected into a parent repository during pre-push/hooks.
+    let is_git = Path::new(program)
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("git"));
+    if is_git {
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_COMMON_DIR",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_PREFIX",
+            "GIT_QUARANTINE_PATH",
+        ] {
+            cmd.env_remove(var);
+        }
+    }
     let trace_ctx = current_trace_context();
     if let Some(ref tid) = trace_ctx.trace_id {
         cmd.env(catalog::ENV_MAINT_TRACE_ID, tid);

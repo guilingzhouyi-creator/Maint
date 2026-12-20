@@ -57,6 +57,12 @@ maint-dev git route --base main --head HEAD --format json
 
 远端 `main` 采用 **Squash-Only** 合并策略（使用 `PR_TITLE` + `PR_BODY`），保持主干线性且每条提交可溯源审计。
 
+### 分支与远端跟踪引用卫生规范
+
+- GitHub 的 `deleteBranchOnMerge` 仅自动删除 **MERGED** PR 的源分支。关闭被取代或废弃的 PR（含整合 PR 合并后关闭旧 PR）时，一律附加 `--delete-branch`（`gh pr close <N> --delete-branch`），或手动执行 `git push origin --delete <branch>`。
+- 建议在本地仓库启用自动剪枝陈旧 `origin/*` 引用：`git config fetch.prune true`（或定期执行 `git fetch --prune origin`）。
+- 所有在临时夹具目录中调用 `git` 的集成测试必须清除钩子继承的仓库定位环境变量（`GIT_DIR`、`GIT_WORK_TREE`、`GIT_INDEX_FILE`、`GIT_COMMON_DIR`、`GIT_OBJECT_DIRECTORY`、`GIT_ALTERNATE_OBJECT_DIRECTORIES`、`GIT_PREFIX`、`GIT_QUARANTINE_PATH`），严禁 `pre-push` 期间污染主仓库。
+
 ---
 
 ## 3. PR 正文强校验
