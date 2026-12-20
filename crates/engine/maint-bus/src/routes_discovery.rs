@@ -2,7 +2,9 @@
 //! and Open Telemetry Bus metadata/contract routes (`/v1/telemetry/health|discovery|openapi.json|schema|asyncapi`).
 
 use crate::PushRuntimeState;
-use crate::http_io::{write_http_err_json, write_http_response, write_json_response};
+use crate::http_io::{
+    write_http_err_json, write_http_response, write_http_response_with_etag, write_json_response,
+};
 use crate::openapi::cached_openapi_3_1_json;
 use maint_core::OutPaths;
 use maint_core::config::TelemetryDigestCfg;
@@ -128,6 +130,57 @@ fn resolved_base_endpoint(shared: &PushRuntimeState, cfg: &TelemetryDigestCfg) -
         })
 }
 
+/// Serve unauthenticated `/healthz` (liveness) and `/readyz` (readiness) probes.
+pub(crate) fn try_handle_liveness_readiness(
+    stream: &mut TcpStream,
+    path: &str,
+    shared: &PushRuntimeState,
+    cfg: &TelemetryDigestCfg,
+    cors_origin: Option<&str>,
+) -> bool {
+    match path {
+        "/healthz" => {
+            let body = br#"{"ok":true,"status":"alive"}"#;
+            write_http_response(
+                stream,
+                "200 OK",
+                "application/json; charset=utf-8",
+                body,
+                cors_origin,
+            );
+            true
+        }
+        "/readyz" => {
+            let has_endpoint = shared
+                .live_endpoint
+                .read()
+                .ok()
+                .is_some_and(|g| g.is_some());
+            if cfg.enabled && has_endpoint {
+                let body = br#"{"ok":true,"status":"ready"}"#;
+                write_http_response(
+                    stream,
+                    "200 OK",
+                    "application/json; charset=utf-8",
+                    body,
+                    cors_origin,
+                );
+            } else {
+                let body = br#"{"ok":false,"status":"not_ready"}"#;
+                write_http_response(
+                    stream,
+                    "503 Service Unavailable",
+                    "application/json; charset=utf-8",
+                    body,
+                    cors_origin,
+                );
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 /// Serve unauthenticated well-known discovery routes decoupled from bearer auth and `telemetry_digest.enabled`.
 pub(crate) fn try_handle_well_known(
     stream: &mut TcpStream,
@@ -202,6 +255,7 @@ pub(crate) fn try_handle_well_known(
 pub(crate) fn try_handle_discovery_route(
     stream: &mut TcpStream,
     path: &str,
+    if_none_match: Option<&str>,
     shared: &PushRuntimeState,
     cfg: &TelemetryDigestCfg,
     cors_origin: Option<&str>,
@@ -256,11 +310,11 @@ pub(crate) fn try_handle_discovery_route(
         "/v1/telemetry/openapi.json" => {
             let base = resolved_base_endpoint(shared, cfg);
             let spec = cached_openapi_3_1_json(shared, &base);
-            write_http_response(
+            write_http_response_with_etag(
                 stream,
-                "200 OK",
                 "application/openapi+json; charset=utf-8",
                 spec.as_bytes(),
+                if_none_match,
                 cors_origin,
             );
             true
@@ -276,11 +330,11 @@ pub(crate) fn try_handle_discovery_route(
                 );
                 return true;
             }
-            write_http_response(
+            write_http_response_with_etag(
                 stream,
-                "200 OK",
                 "application/schema+json; charset=utf-8",
                 wire_standards::TELEMETRY_JSON_SCHEMA_2020_12_STR.as_bytes(),
+                if_none_match,
                 cors_origin,
             );
             true
@@ -305,11 +359,11 @@ pub(crate) fn try_handle_discovery_route(
             let body =
                 build_telemetry_asyncapi_3_1_with(live_ep.as_deref().unwrap_or(&fallback_ep), pipe)
                     .into_bytes();
-            write_http_response(
+            write_http_response_with_etag(
                 stream,
-                "200 OK",
                 "application/yaml; charset=utf-8",
                 &body,
+                if_none_match,
                 cors_origin,
             );
             true

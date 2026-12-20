@@ -2,8 +2,8 @@
 # Run full high-risk gate: `just mutants-check` or `cargo mutants --in-diff <patch>`
 examine_globs = [
   "crates/dev/maint-dev/src/compat/*.rs",
-  "crates/domain/maint-core/src/redaction.rs",
-  "crates/domain/maint-core/src/rules.rs",
+  "crates/domain/maint-core/src/redaction/*.rs",
+  "crates/domain/maint-core/src/rules/*.rs",
   "crates/domain/maint-core/src/config/prefix_trie.rs",
   "crates/domain/maint-core/src/config_plane/contract.rs",
   "crates/domain/maint-core/src/exec_ctx.rs",

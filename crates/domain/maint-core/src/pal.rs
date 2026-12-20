@@ -2,6 +2,8 @@
 mod core_ports;
 #[path = "pal/domain_ports.rs"]
 mod domain_ports;
+#[path = "pal/event_stream.rs"]
+pub mod event_stream;
 #[path = "pal/std_impls.rs"]
 mod std_impls;
 
@@ -17,6 +19,9 @@ pub use domain_ports::{
     FsOptimizationPort, FsVolumePort, HostTelemetryPort, NetworkProbeAndConfigPort,
     PlatformProfilePort, PlatformRuleCatalogPort, ProcessControlPort, ProcessSpawnPort,
     TaskAndElevationPort,
+};
+pub use event_stream::{
+    HostEventKind, HostEventRecord, HostEventStreamPort, NoopHostEventStreamPort,
 };
 pub use std_impls::{
     NoopLockPort, StdDaemonControlPort, StdEntropyPort, StdFileSystemPort, StdFsOptimizationPort,

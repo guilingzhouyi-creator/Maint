@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod analyzer;
+pub mod cedar_export;
 pub mod ledger_io;
 pub mod merkle;
 pub mod permit;
@@ -19,6 +20,7 @@ pub use maint_governance_core as kernel_core;
 pub use analyzer::{
     PolicyConflictFinding, PolicyConflictReport, PolicyEffect, analyze_policy_conflicts,
 };
+pub use cedar_export::export_cedar_policy_text;
 pub use ledger_io::{
     FILE_GOVERNANCE_DECISIONS_JSONL, GovernanceChainAudit, GovernanceDecisionReceipt,
     GovernanceLedgerRepairReport, GovernanceLedgerSummary, audit_governance_ledger_and_merkle,
