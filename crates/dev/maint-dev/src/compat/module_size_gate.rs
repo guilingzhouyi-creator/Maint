@@ -12,6 +12,9 @@ pub const MAX_GOVERNED_MODULE_LINES: usize = 450;
 const GOVERNED_MODULAR_PREFIXES: &[&str] = &[
     "crates/core/maint-data-core/src/",
     "crates/core/maint-governance-core/src/",
+    "crates/domain/maint-core/src/network_stacks/",
+    "crates/domain/maint-core/src/redaction/",
+    "crates/domain/maint-core/src/rules/",
     "crates/domain/maint-data/src/",
     "crates/domain/maint-governance/src/",
     "crates/domain/maint-protocol/src/",
