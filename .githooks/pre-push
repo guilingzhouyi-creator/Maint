@@ -28,12 +28,16 @@ fi
 # 1. Inspect pushed refs from stdin: <local ref> <local sha> <remote ref> <remote sha>
 TAG_COUNT=0
 PUSHING_MAIN=0
+HAS_NON_DELETE_PUSH=0
 ZERO_OID="0000000000000000000000000000000000000000"
 while IFS=' ' read -r LOCAL_REF LOCAL_SHA REMOTE_REF REMOTE_SHA; do
     [ -z "${LOCAL_REF:-}" ] && continue
     if [ "$LOCAL_SHA" = "$ZERO_OID" ] && printf '%s' "$REMOTE_REF" | grep -q '^refs/tags/v'; then
         echo "pre-push: refusing remote release tag deletion ($REMOTE_REF)" >&2
         exit 1
+    fi
+    if [ "$LOCAL_SHA" != "$ZERO_OID" ]; then
+        HAS_NON_DELETE_PUSH=1
     fi
     if [ "$REMOTE_REF" = "refs/heads/main" ] && [ "$LOCAL_SHA" != "$ZERO_OID" ]; then
         PUSHING_MAIN=1
@@ -93,6 +97,11 @@ if [ "$TAG_COUNT" -gt 1 ]; then
     echo "pre-push: pushing $TAG_COUNT tags at once risks GitHub Actions webhook throttling." >&2
     echo "  use: maint-dev.exe release cut-tag --push --approve (one tag per push)." >&2
     exit 1
+fi
+
+if [ "$HAS_NON_DELETE_PUSH" -eq 0 ]; then
+    echo "pre-push: remote branch deletion only; skipping full preflight." >&2
+    exit 0
 fi
 
 # 2. Verify fresh preflight stamp first (eliminates double-run after `maint-dev git push`), else delegate full SSOT preflight

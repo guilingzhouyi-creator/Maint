@@ -1,5 +1,6 @@
 mod cache_probes;
 mod cargo_buckets;
+mod isolated_targets;
 mod kondo;
 mod kondo_collect;
 
@@ -15,6 +16,9 @@ pub use cargo_buckets::{
     bucket_top_level_crates, build_live_cargo_projects_from, discover_cargo_build_buckets,
     discover_live_cargo_projects, resolve_bucket_workspace_hint,
     resolve_bucket_workspace_hint_with_crates,
+};
+pub use isolated_targets::{
+    IsolatedCargoTargetHit, IsolatedTargetsScan, scan_isolated_cargo_targets,
 };
 pub use kondo::{
     discover_dev_projects_in_roots, discover_dev_projects_kondo, discover_dev_projects_kondo_in,

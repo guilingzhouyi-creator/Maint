@@ -1,5 +1,35 @@
 use super::super::*;
 
+pub(super) fn validate_safe_root_list(field: &str, roots: &[String]) -> Result<()> {
+    for raw in roots {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.contains("..") {
+            return Err(MaintError::InvalidConfig(format!(
+                "{field} cannot contain '..': {t}"
+            )));
+        }
+        let p = PathBuf::from(expand_env_vars(t));
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(MaintError::InvalidConfig(format!(
+                "{field} expanded path cannot contain '..': {}",
+                p.display()
+            )));
+        }
+        if crate::rules::is_shallow_system_root(&p) {
+            return Err(MaintError::InvalidConfig(format!(
+                "{field} refuses shallow OS/drive root `{}`",
+                p.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Opt-in configuration for single-pass `.git` repository bloat probes and safe maintenance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -10,6 +40,12 @@ pub struct GitGcCfg {
     pub safe_auto_repack_loose: bool,
     pub scan_linked_worktree_artifacts: bool,
     pub extra_repo_roots: Vec<String>,
+    pub worktree_parent_roots: Vec<String>,
+    pub detect_merged_stale_worktrees: bool,
+    pub stale_worktree_idle_hours: f64,
+    pub stale_worktree_min_report_mb: u64,
+    pub safe_auto_clean_orphan_empty_dirs: bool,
+    pub orphan_dir_idle_hours: f64,
     pub loose_object_threshold: u64,
     pub pack_fragment_threshold: u64,
     pub min_idle_hours: f64,
@@ -29,6 +65,12 @@ impl Default for GitGcCfg {
             safe_auto_repack_loose: false,
             scan_linked_worktree_artifacts: false,
             extra_repo_roots: Vec::new(),
+            worktree_parent_roots: Vec::new(),
+            detect_merged_stale_worktrees: false,
+            stale_worktree_idle_hours: DEFAULT_GIT_STALE_WORKTREE_IDLE_HOURS,
+            stale_worktree_min_report_mb: DEFAULT_GIT_STALE_WORKTREE_MIN_REPORT_MB,
+            safe_auto_clean_orphan_empty_dirs: false,
+            orphan_dir_idle_hours: DEFAULT_GIT_ORPHAN_DIR_IDLE_HOURS,
             loose_object_threshold: DEFAULT_GIT_LOOSE_OBJECT_THRESHOLD,
             pack_fragment_threshold: DEFAULT_GIT_PACK_FRAGMENT_THRESHOLD,
             min_idle_hours: DEFAULT_GIT_MIN_IDLE_HOURS,
@@ -78,6 +120,31 @@ impl GitGcCfg {
     }
 
     #[must_use]
+    pub fn resolved_stale_worktree_idle_hours(&self) -> f64 {
+        or_pos_f64(
+            self.stale_worktree_idle_hours,
+            DEFAULT_GIT_STALE_WORKTREE_IDLE_HOURS,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_stale_worktree_min_report_bytes(&self) -> u64 {
+        or_pos_u64(
+            self.stale_worktree_min_report_mb,
+            DEFAULT_GIT_STALE_WORKTREE_MIN_REPORT_MB,
+        )
+        .saturating_mul(1_048_576)
+    }
+
+    #[must_use]
+    pub fn resolved_orphan_dir_idle_hours(&self) -> f64 {
+        or_pos_f64(
+            self.orphan_dir_idle_hours,
+            DEFAULT_GIT_ORPHAN_DIR_IDLE_HOURS,
+        )
+    }
+
+    #[must_use]
     pub fn resolved_vcs_dirs(&self) -> Vec<String> {
         let mut out = Vec::new();
         for raw in &self.include_vcs_dirs {
@@ -102,32 +169,19 @@ impl GitGcCfg {
     pub fn validate(&self) -> Result<()> {
         validate_non_neg("autogc.git_gc.min_idle_hours", self.min_idle_hours)?;
         validate_non_neg("autogc.git_gc.tmp_min_age_hours", self.tmp_min_age_hours)?;
-        for raw in &self.extra_repo_roots {
-            let t = raw.trim();
-            if t.is_empty() {
-                continue;
-            }
-            if t.contains("..") {
-                return Err(MaintError::InvalidConfig(format!(
-                    "autogc.git_gc.extra_repo_roots cannot contain '..': {t}"
-                )));
-            }
-            let p = PathBuf::from(expand_env_vars(t));
-            if p.components()
-                .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return Err(MaintError::InvalidConfig(format!(
-                    "autogc.git_gc.extra_repo_roots expanded path cannot contain '..': {}",
-                    p.display()
-                )));
-            }
-            if crate::rules::is_shallow_system_root(&p) {
-                return Err(MaintError::InvalidConfig(format!(
-                    "autogc.git_gc.extra_repo_roots refuses shallow OS/drive root `{}`",
-                    p.display()
-                )));
-            }
-        }
+        validate_non_neg(
+            "autogc.git_gc.stale_worktree_idle_hours",
+            self.stale_worktree_idle_hours,
+        )?;
+        validate_non_neg(
+            "autogc.git_gc.orphan_dir_idle_hours",
+            self.orphan_dir_idle_hours,
+        )?;
+        validate_safe_root_list("autogc.git_gc.extra_repo_roots", &self.extra_repo_roots)?;
+        validate_safe_root_list(
+            "autogc.git_gc.worktree_parent_roots",
+            &self.worktree_parent_roots,
+        )?;
         for vcs in &self.include_vcs_dirs {
             let t = vcs.trim();
             if !t.is_empty() && (t.contains('\\') || t.contains('/') || t.contains("..")) {

@@ -1,3 +1,4 @@
+mod git_exec;
 mod lzx_matcher;
 mod sessions_exec;
 mod wof;
@@ -19,7 +20,6 @@ use maint_observe::storage_reclaim::{ReclaimLedgerItem, volume_key};
 use maint_win32::filesystem_ntfs::{
     get_dir_stats_kernel_simple, punch_zero_ranges_sparse, remove_tree_safe,
 };
-use maint_win32::git_probe::has_active_git_process_for_repo;
 use maint_win32::ntfs_dedup::{NtfsImmutableLinkOutcome, link_immutable_duplicate_ntfs};
 use maint_win32::os_env::run_command_in_bounded;
 use maint_win32::refs_clone::{RefsCloneOutcome, clone_file_extents_refs};
@@ -298,76 +298,12 @@ pub(super) fn execute_candidates_and_lzx(
             }
             AutoGcAction::GitMaintain(gm) => {
                 let maint_observe::autogc_scan::rules::GitMaintainAction { repo_root, mode } = *gm;
-                let repo_dir = if !repo_root.trim().is_empty() {
-                    Path::new(repo_root.as_ref()).to_path_buf()
-                } else {
-                    Path::new(&cand.path)
-                        .parent()
-                        .map(Path::to_path_buf)
-                        .unwrap_or_default()
-                };
-                let git_dir = Path::new(&cand.path);
-                let has_lock = [
-                    "index.lock",
-                    "MERGE_HEAD",
-                    "REBASE_HEAD",
-                    "CHERRY_PICK_HEAD",
-                    "REVERT_HEAD",
-                    "rebase-merge",
-                    "rebase-apply",
-                ]
-                .iter()
-                .any(|rel| git_dir.join(rel).exists());
-                if !repo_dir.is_dir()
-                    || !git_dir.is_dir()
-                    || policy.ensure_unprotected(&repo_dir).is_err()
-                    || has_lock
-                    || has_active_git_process_for_repo(&repo_dir)
-                {
-                    continue;
-                }
-                let git_exes = find_path_executables(&["git"]);
-                let Some(git_exe) = git_exes.get("git").and_then(|v| v.first()) else {
+                let Some(mb) =
+                    git_exec::execute_git_maintain(policy, cand, repo_root.as_ref(), mode.as_ref())
+                else {
                     continue;
                 };
-                let obj_dir = git_dir.join("objects");
-                let before_b = get_dir_stats_kernel_simple(&obj_dir, true).physical_bytes;
-                let res = if mode.as_ref() == "incremental_repack" {
-                    let m_res = run_command_in_bounded(
-                        Path::new(git_exe),
-                        &[
-                            "maintenance",
-                            "run",
-                            "--task=loose-objects",
-                            "--task=incremental-repack",
-                        ],
-                        Some(&repo_dir),
-                        &[],
-                        StdDuration::from_secs(
-                            maint_core::config::catalog::DEFAULT_GIT_MAINT_TIMEOUT_SEC,
-                        ),
-                    );
-                    if m_res == Some(true) {
-                        m_res
-                    } else {
-                        run_command_in_bounded(
-                            Path::new(git_exe),
-                            &["repack", "-d", "-l"],
-                            Some(&repo_dir),
-                            &[],
-                            StdDuration::from_secs(
-                                maint_core::config::catalog::DEFAULT_GIT_MAINT_TIMEOUT_SEC,
-                            ),
-                        )
-                    }
-                } else {
-                    continue;
-                };
-                if res != Some(true) {
-                    continue;
-                }
-                let after_b = get_dir_stats_kernel_simple(&obj_dir, true).physical_bytes;
-                bytes_to_mb(before_b.saturating_sub(after_b), 1)
+                mb
             }
             AutoGcAction::None => continue,
         };

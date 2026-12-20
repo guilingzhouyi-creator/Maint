@@ -3,6 +3,9 @@
 use super::AutoGcCandidate;
 use super::ecosystem::GcRootsIndex;
 use super::git_probe_items::{GitProbeRepoCtx, collect_dead_worktrees, collect_stale_git_tmps};
+use super::git_probe_worktrees::{
+    collect_merged_stale_worktrees, collect_orphan_empty_worktree_dirs,
+};
 use super::rules::{CandidateSpec, build_candidate};
 use super::scanners::{
     DiscoveredProject, discover_dev_projects_in_roots, is_kondo_skip_dir_public,
@@ -167,6 +170,7 @@ pub fn scan_git_repositories_for_autogc(
 
     let mut out = GitAutoGcScan::default();
     let mut alive_worktree_roots: Vec<PathBuf> = Vec::new();
+    let mut registered_worktree_keys: FastHashSet<String> = FastHashSet::default();
     let existing_roots: FastHashSet<String> = existing_projects
         .iter()
         .map(|p| normalize_win_path(&p.root_dir).to_ascii_lowercase())
@@ -200,23 +204,24 @@ pub fn scan_git_repositories_for_autogc(
             .and_then(|s| s.to_str())
             .unwrap_or("repo");
 
-        // 1. Collect alive external linked worktree roots for optional artifact probing
-        if git_cfg.scan_linked_worktree_artifacts {
-            for wt in &st.worktrees {
-                if wt.target_alive
+        // 1. Collect alive external linked worktree roots for optional artifact probing & orphan exclusion
+        for wt in &st.worktrees {
+            if let Some(ref wt_root) = wt.worktree_root {
+                let key = normalize_win_path(wt_root).to_ascii_lowercase();
+                if !key.is_empty() {
+                    registered_worktree_keys.insert(key.clone());
+                }
+                if git_cfg.scan_linked_worktree_artifacts
+                    && wt.target_alive
                     && !wt.unsafe_target
-                    && let Some(ref wt_root) = wt.worktree_root
+                    && !key.is_empty()
+                    && !existing_roots.contains(&key)
+                    && wt_root.is_dir()
+                    && !alive_worktree_roots
+                        .iter()
+                        .any(|p| normalize_win_path(p).eq_ignore_ascii_case(&key))
                 {
-                    let key = normalize_win_path(wt_root).to_ascii_lowercase();
-                    if !key.is_empty()
-                        && !existing_roots.contains(&key)
-                        && wt_root.is_dir()
-                        && !alive_worktree_roots
-                            .iter()
-                            .any(|p| normalize_win_path(p).eq_ignore_ascii_case(&key))
-                    {
-                        alive_worktree_roots.push(wt_root.clone());
-                    }
+                    alive_worktree_roots.push(wt_root.clone());
                 }
             }
         }
@@ -236,6 +241,11 @@ pub fn scan_git_repositories_for_autogc(
             git_cfg.safe_auto_prune_dead_worktrees,
             alloc_id,
         );
+
+        // 2b. Clean linked worktrees already merged into main & idle beyond threshold (always requires --approve)
+        if git_cfg.detect_merged_stale_worktrees {
+            collect_merged_stale_worktrees(&probe_ctx, git_cfg, now_ft, &mut out, alloc_id);
+        }
 
         // 3. Stale interrupted tmp_pack_* / lfs/tmp files
         collect_stale_git_tmps(
@@ -342,6 +352,8 @@ pub fn scan_git_repositories_for_autogc(
             }));
         }
     }
+
+    collect_orphan_empty_worktree_dirs(policy, &registered_worktree_keys, &mut out, alloc_id);
 
     if !alive_worktree_roots.is_empty() {
         out.linked_worktree_projects =

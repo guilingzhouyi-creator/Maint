@@ -309,7 +309,10 @@ pub(super) fn prepare_scan_context(
         .unwrap_or_default();
 
     let has_safe_custom_markers = policy.custom_project_markers.iter().any(|m| m.safe_auto);
-    let want_git = eff_autogc.git_gc.enabled || opts.include_git;
+    let want_git = eff_autogc.git_gc.enabled
+        || eff_autogc.git_gc.detect_merged_stale_worktrees
+        || !eff_autogc.git_gc.worktree_parent_roots.is_empty()
+        || opts.include_git;
     let want_eco = opts.include_dormant_scan
         || eff_autogc.auto_clean_dormant_artifacts
         || eff_autogc.report_protected_dev_artifacts

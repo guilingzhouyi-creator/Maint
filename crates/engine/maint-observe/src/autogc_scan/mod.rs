@@ -5,6 +5,7 @@ mod dormant_scan;
 pub mod ecosystem;
 pub mod git_probe;
 mod git_probe_items;
+mod git_probe_worktrees;
 pub mod rules;
 pub mod scanners;
 

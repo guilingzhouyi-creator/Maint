@@ -163,6 +163,7 @@ pub(super) fn evaluate_volume_burn_and_autogc_trigger(
                 let mut ag_opts = AutoGcOpts::new(opts.main_dir);
                 ag_opts.out_dir_override = Some(out_dir);
                 ag_opts.auto_safe_tier1 = true;
+                ag_opts.include_git = policy.autogc.git_gc.enabled;
                 ag_opts.auto_compact_cold = !proactive_dev_only;
                 ag_opts.interleaved = !r_below_yellow && !proactive_dev_only && !data_only;
                 if proactive_dev_only {
@@ -193,6 +194,9 @@ pub(super) fn evaluate_volume_burn_and_autogc_trigger(
                         .arg("--quiet");
                     if !proactive_dev_only {
                         cmd.arg("--auto-compact-cold");
+                    }
+                    if policy.autogc.git_gc.enabled {
+                        cmd.arg("--include-git");
                     }
                     if !r_below_yellow && !proactive_dev_only && !data_only {
                         cmd.arg("--interleaved");

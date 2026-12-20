@@ -226,7 +226,7 @@ pub fn scan_audit_findings_by_zone_in(
     }
 
     if want_zone(ZONE_DEV_DRIVE) {
-        collect_dev_workspace_cargo_zone(env.dev_workspace(), &mut by_zone);
+        collect_dev_workspace_cargo_zone(policy, env.dev_workspace(), &mut by_zone);
         if full_scan {
             by_zone.extend(ZONE_DEV_DRIVE, collect_dev_stale_venvs(policy));
         }

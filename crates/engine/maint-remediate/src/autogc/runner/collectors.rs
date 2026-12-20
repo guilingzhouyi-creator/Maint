@@ -73,6 +73,7 @@ pub(super) fn collect_all_candidates(
         super::collectors_wof::collect_dev_drive_candidates(
             ctx, opts, policy, eff_autogc, &mut state,
         );
+        collect_isolated_target_candidates(policy, eff_autogc, &mut state);
     } else {
         state.dev_breakdown = ctx.cached_dev_breakdown.clone();
     }
@@ -116,6 +117,81 @@ pub(super) fn collect_all_candidates(
     state.live_scanned_len = state.candidates.len();
     hydrate_cached_zone_candidates(ctx, &mut state);
     state
+}
+
+fn collect_isolated_target_candidates(
+    policy: &Policy,
+    eff_autogc: &AutoGcCfg,
+    state: &mut CollectedCandidates,
+) {
+    if eff_autogc.extra_cargo_target_parents.is_empty() {
+        return;
+    }
+    let mut eff_policy = policy.clone();
+    eff_policy.autogc = eff_autogc.clone();
+    let scan = crate::autogc::scanners::scan_isolated_cargo_targets(&eff_policy);
+    for hit in scan.hits {
+        if !hit.eligible_by_size_or_empty && !scan.total_warn_triggered {
+            continue;
+        }
+        let p_str = hit.path.display().to_string();
+        if state
+            .candidates
+            .iter()
+            .any(|c| c.path.eq_ignore_ascii_case(&p_str))
+        {
+            continue;
+        }
+        let name = hit
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("target-*");
+        let display_b = hit.physical_bytes.max(4096);
+        let id = state.alloc_id();
+        state.candidates.push(build_candidate(CandidateSpec {
+            id,
+            category: "IsolatedCargoTarget",
+            title: if hit.is_empty {
+                format!("Empty Isolated Cargo Target ({name})")
+            } else {
+                format!("Isolated Cargo Target ({name}, idle {:.1}h)", hit.idle_hours)
+            },
+            path: &hit.path,
+            total_bytes_for_display: display_b,
+            reclaimable_bytes: if hit.locked { 0 } else { display_b },
+            safe_auto: hit.safe_auto,
+            locked: hit.locked,
+            reason: if hit.locked {
+                "Active CARGO_TARGET_DIR or locked/in-use isolated target directory".to_owned()
+            } else if scan.total_warn_triggered && hit.physical_bytes < scan.min_report_bytes {
+                format!(
+                    "Aggregate isolated target size ({:.1} MiB) reached warning threshold ({:.1} MiB); idle {:.1}h",
+                    scan.total_bytes as f64 / 1_048_576.0,
+                    scan.total_warn_bytes as f64 / 1_048_576.0,
+                    hit.idle_hours
+                )
+            } else {
+                format!(
+                    "Idle isolated Cargo target ({:.1}h >= threshold); {}",
+                    hit.idle_hours,
+                    if hit.is_empty { "empty directory" } else { "Cargo build markers verified" }
+                )
+            },
+            action_kind: if hit.locked {
+                maint_core::config::catalog::ACTION_KIND_NONE
+            } else {
+                maint_core::config::catalog::ACTION_KIND_REMOVE_DIR
+            },
+            action_meta: json!({
+                "parent": hit.parent.display().to_string(),
+                "idleHours": round_n(hit.idle_hours, 1),
+                "isEmpty": hit.is_empty,
+                "totalIsolatedBytes": scan.total_bytes,
+                "totalWarnTriggered": scan.total_warn_triggered,
+            }),
+        }));
+    }
 }
 
 pub(super) fn collect_sccache_candidate(

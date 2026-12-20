@@ -26,10 +26,15 @@ fn dir_finding_bytes_parallel(p: &Path, use_phys: bool) -> u64 {
 }
 
 pub(super) fn collect_dev_workspace_cargo_zone(
+    policy: &Policy,
     dev_root_opt: Option<&Path>,
     by_zone: &mut ZoneBuckets,
 ) {
     let policy_tag = CleanRuleApproval::PolicyRule.as_str();
+    let min_bucket_bytes = policy
+        .autogc
+        .resolved_cargo_bucket_min_report_mb()
+        .saturating_mul(1_048_576);
     let dev_cargo_dir = dev_root_opt
         .map(|d| d.join("cargo-build"))
         .filter(|cb| cb.is_dir());
@@ -50,7 +55,7 @@ pub(super) fn collect_dev_workspace_cargo_zone(
                         },
                     )
                     .physical_bytes;
-                    if b < 512 * 1024 * 1024 {
+                    if b < min_bucket_bytes {
                         return None;
                     }
                     let rel = bkt
@@ -86,7 +91,7 @@ pub(super) fn collect_dev_workspace_cargo_zone(
             });
             if !covered_by_dev && ctd_p.is_dir() {
                 let b = dir_finding_bytes_parallel(&ctd_p, true);
-                if b >= 512 * 1024 * 1024 {
+                if b >= min_bucket_bytes {
                     let locked = is_file_locked(&ctd_p.join(".cargo-lock"));
                     let f = make_finding(FindingInput {
                         id: "storage.cargo_target_dir",
@@ -103,6 +108,46 @@ pub(super) fn collect_dev_workspace_cargo_zone(
                 }
             }
         }
+    }
+    let isolated = crate::autogc_scan::scanners::scan_isolated_cargo_targets(policy);
+    for hit in isolated.hits {
+        if !hit.eligible_by_size_or_empty && !isolated.total_warn_triggered {
+            continue;
+        }
+        let name = hit
+            .path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("target-*");
+        let title = if hit.is_empty {
+            format!("Empty isolated Cargo target ({name})")
+        } else {
+            format!(
+                "Isolated Cargo target ({name}, idle {:.1}h)",
+                hit.idle_hours
+            )
+        };
+        let note = if hit.locked {
+            "Active or locked isolated target directory (skip cleanup)"
+        } else if isolated.total_warn_triggered && hit.physical_bytes < isolated.min_report_bytes {
+            "Aggregate isolated target size exceeded warning threshold; prunable via storage_reclaim"
+        } else {
+            "Idle isolated Cargo target directory; prunable via storage_reclaim"
+        };
+        by_zone.push(
+            ZONE_DEV_DRIVE,
+            make_finding(FindingInput {
+                id: "storage.isolated_cargo_target",
+                name: &title,
+                path: &hit.path,
+                bytes: hit.physical_bytes.max(4096),
+                approval: policy_tag,
+                elevate: false,
+                cleanable: hit.safe_auto,
+                running_lock: hit.locked,
+                note,
+            }),
+        );
     }
 }
 

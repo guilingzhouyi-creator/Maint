@@ -54,6 +54,103 @@ pub struct GitWorktreeEntry {
     pub target_alive: bool,
     pub locked: bool,
     pub unsafe_target: bool,
+    pub latest_write_ft: u64,
+    pub head_oid: Option<String>,
+    pub is_detached: bool,
+}
+
+/// Merge/cleanliness status of a linked Git worktree verified with bounded `git` calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeMergeState {
+    CleanMerged { base_ref: String },
+    CleanUnmerged,
+    Dirty,
+    Unknown,
+}
+
+#[inline]
+fn is_valid_hex_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Convert a path's `modified()` timestamp to Windows FILETIME (100ns ticks since 1601-01-01).
+#[must_use]
+pub fn path_last_write_ft(path: &Path) -> u64 {
+    fs::symlink_metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| {
+            d.as_secs()
+                .saturating_add(WINDOWS_TO_UNIX_EPOCH_SECS)
+                .saturating_mul(10_000_000)
+                + u64::from(d.subsec_nanos() / 100)
+        })
+        .unwrap_or(0)
+}
+
+/// Resolve a Git ref name (e.g. `refs/remotes/origin/main`) to its hex OID without spawning `git`.
+#[must_use]
+pub fn read_repo_ref_oid(git_dir: &Path, ref_name: &str) -> Option<String> {
+    let trimmed = ref_name.trim();
+    if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('\0') {
+        return None;
+    }
+    let rel = trimmed.replace('/', "\\");
+    let loose_path = git_dir.join(rel);
+    if loose_path.is_file()
+        && let Ok(f) = fs::File::open(&loose_path)
+    {
+        let mut buf = String::new();
+        if f.take(256).read_to_string(&mut buf).is_ok() {
+            let line = buf.lines().next().unwrap_or("").trim();
+            if is_valid_hex_oid(line) {
+                return Some(line.to_ascii_lowercase());
+            }
+            if let Some(target) = line.strip_prefix("ref:").map(str::trim)
+                && target != trimmed
+            {
+                return read_repo_ref_oid(git_dir, target);
+            }
+        }
+    }
+    let packed = git_dir.join("packed-refs");
+    if packed.is_file()
+        && let Ok(raw) = fs::read_to_string(&packed)
+    {
+        for line in raw.lines() {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with('#') || l.starts_with('^') {
+                continue;
+            }
+            if let Some((oid, rname)) = l.split_once(' ')
+                && rname.trim() == trimmed
+                && is_valid_hex_oid(oid.trim())
+            {
+                return Some(oid.trim().to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+fn read_worktree_head(git_dir: &Path, admin_dir: &Path) -> (Option<String>, bool) {
+    let head_path = admin_dir.join("HEAD");
+    let Ok(f) = fs::File::open(&head_path) else {
+        return (None, false);
+    };
+    let mut buf = String::new();
+    if f.take(256).read_to_string(&mut buf).is_err() {
+        return (None, false);
+    }
+    let line = buf.lines().next().unwrap_or("").trim();
+    if is_valid_hex_oid(line) {
+        return (Some(line.to_ascii_lowercase()), true);
+    }
+    if let Some(ref_name) = line.strip_prefix("ref:").map(str::trim) {
+        return (read_repo_ref_oid(git_dir, ref_name), false);
+    }
+    (None, false)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -341,6 +438,9 @@ fn inspect_worktree_entry(git_dir: &Path, name: &str) -> GitWorktreeEntry {
             .map(|m| metadata_is_reparse_or_symlink(&m))
             .unwrap_or(true);
     let gitdir_file = admin_dir.join("gitdir");
+    let (head_oid, is_detached) = read_worktree_head(git_dir, &admin_dir);
+    let mut latest_write_ft =
+        path_last_write_ft(&admin_dir).max(path_last_write_ft(&admin_dir.join("HEAD")));
     let mut entry = GitWorktreeEntry {
         name: name.to_owned(),
         admin_dir: admin_dir.clone(),
@@ -349,6 +449,9 @@ fn inspect_worktree_entry(git_dir: &Path, name: &str) -> GitWorktreeEntry {
         target_alive: false,
         locked,
         unsafe_target: false,
+        latest_write_ft,
+        head_oid,
+        is_detached,
     };
     let Ok(f) = fs::File::open(&gitdir_file) else {
         return entry;
@@ -388,7 +491,16 @@ fn inspect_worktree_entry(git_dir: &Path, name: &str) -> GitWorktreeEntry {
         admin_dir.join(&raw_path)
     };
     entry.target_alive = resolved.exists();
+    if entry.target_alive {
+        latest_write_ft = latest_write_ft.max(path_last_write_ft(&resolved));
+    }
     entry.worktree_root = resolved.parent().map(Path::to_path_buf);
+    if let Some(ref wt_root) = entry.worktree_root
+        && entry.target_alive
+    {
+        latest_write_ft = latest_write_ft.max(path_last_write_ft(wt_root));
+    }
+    entry.latest_write_ft = latest_write_ft;
     entry.gitdir_target = Some(resolved);
     entry
 }
@@ -500,4 +612,113 @@ pub fn has_active_git_process_for_repo(repo_root: &Path) -> bool {
         }
     }
     false
+}
+
+/// Inspect active `cargo`/`rustc`/`link` processes referencing `target_path` by command line.
+#[must_use]
+pub fn has_active_cargo_process_for_path(target_path: &Path) -> bool {
+    let norm = maint_core::config::normalize_win_path(target_path).to_ascii_lowercase();
+    if norm.is_empty() {
+        return false;
+    }
+    let slash_norm = norm.replace('\\', "/");
+    let pids = find_matching_process_pids_ci(
+        &[],
+        &[
+            "cargo.exe",
+            maint_core::config::catalog::EXE_RUSTC,
+            "link.exe",
+        ],
+    );
+    for pid in pids {
+        if let Some(cmd) = query_process_command_line(pid) {
+            let cmd_low = cmd.to_ascii_lowercase();
+            if cmd_low.contains(&norm) || cmd_low.contains(&slash_norm) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Verify via bounded `git` calls whether `worktree_root` is clean (no modified/untracked files)
+/// and whether its `HEAD` is an ancestor of any ref in `base_refs`. Fail-closed (`Unknown`) on errors.
+#[must_use]
+pub fn verify_worktree_merged_and_clean(
+    repo_root: &Path,
+    worktree_root: &Path,
+    base_refs: &[&str],
+) -> WorktreeMergeState {
+    if !repo_root.is_dir() || !worktree_root.is_dir() || base_refs.is_empty() {
+        return WorktreeMergeState::Unknown;
+    }
+    let git_exes = crate::sys_info::find_path_executables(&["git"]);
+    let Some(git_exe) = git_exes.get("git").and_then(|v| v.first()) else {
+        return WorktreeMergeState::Unknown;
+    };
+    let timeout = std::time::Duration::from_secs(5);
+    let Some((ok_status, stdout)) = crate::os_env::run_command_capture_in_cwd_bounded(
+        git_exe,
+        &["status", "--porcelain=v1", "-z"],
+        Some(worktree_root),
+        None,
+        timeout,
+    ) else {
+        return WorktreeMergeState::Unknown;
+    };
+    if !ok_status {
+        return WorktreeMergeState::Unknown;
+    }
+    if !stdout.is_empty() {
+        return WorktreeMergeState::Dirty;
+    }
+    let Some((ok_head, head_bytes)) = crate::os_env::run_command_capture_in_cwd_bounded(
+        git_exe,
+        &["rev-parse", "--verify", "HEAD"],
+        Some(worktree_root),
+        None,
+        timeout,
+    ) else {
+        return WorktreeMergeState::Unknown;
+    };
+    if !ok_head {
+        return WorktreeMergeState::Unknown;
+    }
+    let head_oid = String::from_utf8_lossy(&head_bytes).trim().to_owned();
+    if !is_valid_hex_oid(&head_oid) {
+        return WorktreeMergeState::Unknown;
+    }
+    let mut saw_valid_base = false;
+    for base_ref in base_refs {
+        let Some((ok_base, _)) = crate::os_env::run_command_capture_in_cwd_bounded(
+            git_exe,
+            &["rev-parse", "--verify", base_ref],
+            Some(repo_root),
+            None,
+            timeout,
+        ) else {
+            continue;
+        };
+        if !ok_base {
+            continue;
+        }
+        saw_valid_base = true;
+        if let Some((is_anc, _)) = crate::os_env::run_command_capture_in_cwd_bounded(
+            git_exe,
+            &["merge-base", "--is-ancestor", &head_oid, base_ref],
+            Some(repo_root),
+            None,
+            timeout,
+        ) && is_anc
+        {
+            return WorktreeMergeState::CleanMerged {
+                base_ref: (*base_ref).to_owned(),
+            };
+        }
+    }
+    if saw_valid_base {
+        WorktreeMergeState::CleanUnmerged
+    } else {
+        WorktreeMergeState::Unknown
+    }
 }

@@ -71,6 +71,13 @@ pub struct AutoGcCfg {
     /// Opt-in read-only reporting of dormant/Git bloat inside paths protected by `protected_prefixes` or `gc_protected_roots`.
     pub report_protected_dev_artifacts: bool,
     pub git_gc: GitGcCfg,
+    pub extra_cargo_target_parents: Vec<String>,
+    pub isolated_target_prefixes: Vec<String>,
+    pub isolated_target_min_idle_hours: f64,
+    pub isolated_target_empty_idle_hours: f64,
+    pub isolated_target_min_report_mb: u64,
+    pub isolated_target_total_warn_mb: u64,
+    pub safe_auto_clean_isolated_targets: bool,
     pub project_discovery_max_depth: usize,
     pub cold_asset_max_depth: usize,
     pub hotspot_drilldown_depth: usize,
@@ -145,6 +152,13 @@ impl Default for AutoGcCfg {
             dormant_include_nested_artifacts: false,
             report_protected_dev_artifacts: false,
             git_gc: GitGcCfg::default(),
+            extra_cargo_target_parents: Vec::new(),
+            isolated_target_prefixes: vec![DEFAULT_ISOLATED_TARGET_PREFIX.to_owned()],
+            isolated_target_min_idle_hours: DEFAULT_ISOLATED_TARGET_MIN_IDLE_HOURS,
+            isolated_target_empty_idle_hours: DEFAULT_ISOLATED_TARGET_EMPTY_IDLE_HOURS,
+            isolated_target_min_report_mb: DEFAULT_ISOLATED_TARGET_MIN_REPORT_MB,
+            isolated_target_total_warn_mb: DEFAULT_ISOLATED_TARGET_TOTAL_WARN_MB,
+            safe_auto_clean_isolated_targets: false,
             project_discovery_max_depth: DEFAULT_PROJECT_DISCOVERY_MAX_DEPTH,
             cold_asset_max_depth: DEFAULT_COLD_ASSET_MAX_DEPTH,
             hotspot_drilldown_depth: DEFAULT_HOTSPOT_DRILLDOWN_DEPTH,
@@ -443,8 +457,28 @@ impl AutoGcCfg {
             ("autogc.data_drive_red_gb", self.data_drive_red_gb),
             ("autogc.wof_cold_min_age_days", self.wof_cold_min_age_days),
             ("autogc.wof_min_savings_pct", self.wof_min_savings_pct),
+            (
+                "autogc.isolated_target_min_idle_hours",
+                self.isolated_target_min_idle_hours,
+            ),
+            (
+                "autogc.isolated_target_empty_idle_hours",
+                self.isolated_target_empty_idle_hours,
+            ),
         ] {
             validate_non_neg(name, v)?;
+        }
+        git_gc::validate_safe_root_list(
+            "autogc.extra_cargo_target_parents",
+            &self.extra_cargo_target_parents,
+        )?;
+        for raw_pfx in &self.isolated_target_prefixes {
+            let t = raw_pfx.trim();
+            if !t.is_empty() && (t.contains('\\') || t.contains('/') || t.contains("..")) {
+                return Err(MaintError::InvalidConfig(format!(
+                    "autogc.isolated_target_prefixes must contain single directory name prefixes (got `{t}`)"
+                )));
+            }
         }
         if self.wof_min_savings_pct > 90.0 {
             return Err(MaintError::InvalidConfig(format!(
@@ -555,6 +589,60 @@ impl AutoGcCfg {
             DEFAULT_HOTSPOT_DRILLDOWN_DEPTH,
         )
         .min(32)
+    }
+
+    #[must_use]
+    pub fn resolved_isolated_target_prefixes(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in &self.isolated_target_prefixes {
+            let t = raw.trim();
+            if !t.is_empty()
+                && !t.contains('\\')
+                && !t.contains('/')
+                && !t.contains("..")
+                && !out.iter().any(|e: &String| e.eq_ignore_ascii_case(t))
+            {
+                out.push(t.to_owned());
+            }
+        }
+        if out.is_empty() {
+            out.push(DEFAULT_ISOLATED_TARGET_PREFIX.to_owned());
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn resolved_isolated_target_min_idle_hours(&self) -> f64 {
+        or_pos_f64(
+            self.isolated_target_min_idle_hours,
+            DEFAULT_ISOLATED_TARGET_MIN_IDLE_HOURS,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_isolated_target_empty_idle_hours(&self) -> f64 {
+        or_pos_f64(
+            self.isolated_target_empty_idle_hours,
+            DEFAULT_ISOLATED_TARGET_EMPTY_IDLE_HOURS,
+        )
+    }
+
+    #[must_use]
+    pub fn resolved_isolated_target_min_report_bytes(&self) -> u64 {
+        or_pos_u64(
+            self.isolated_target_min_report_mb,
+            DEFAULT_ISOLATED_TARGET_MIN_REPORT_MB,
+        )
+        .saturating_mul(1_048_576)
+    }
+
+    #[must_use]
+    pub fn resolved_isolated_target_total_warn_bytes(&self) -> u64 {
+        or_pos_u64(
+            self.isolated_target_total_warn_mb,
+            DEFAULT_ISOLATED_TARGET_TOTAL_WARN_MB,
+        )
+        .saturating_mul(1_048_576)
     }
 
     #[must_use]
