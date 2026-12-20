@@ -1,5 +1,9 @@
 use super::super::super::*;
 use super::super::commit_overlay_with_reload;
+use super::dto::{
+    ApplyDiskPresetReply, MutateRegisteredReply, SetGovernancePolicyReply, SetReclaimPolicyReply,
+    SetWslPolicyReply,
+};
 use super::{
     AutoGcCfg, DaemonScheduleCfg, HardwareGuardCfg, McpProfileCfg, ScanZoneCfg, ThresholdsCfg,
     WslCleanCfg, ZonesArgs,
@@ -11,7 +15,6 @@ use maint_core::rules::{
 };
 #[cfg(windows)]
 use maint_observe::clean_catalog::build_host_path_env;
-use serde_json::json;
 
 pub(super) fn handle_set_reclaim_policy(
     parsed: &ZonesArgs,
@@ -51,17 +54,17 @@ pub(super) fn handle_set_reclaim_policy(
         maint_core::to_json_value(&next_autogc).map_err(MaintError::from)?,
     )];
     let (mutated, hot_reload) = commit_overlay_with_reload(main_dir, &patches, dry_run, approve)?;
-    Ok(json!({
-        "ok": true,
-        "action": "set_reclaim_policy",
-        "dryRun": !mutated,
-        "persisted": mutated,
-        "policyLocalPath": local_path.display().to_string(),
-        "preset": next_autogc.detected_preset(),
-        "watermarkMode": next_autogc.normalized_watermark_mode(),
-        "reclaimPolicy": next_autogc,
-        "hotReloadSignaled": hot_reload,
-    }))
+    Ok(maint_core::to_json_value(SetReclaimPolicyReply {
+        ok: true,
+        action: "set_reclaim_policy",
+        dry_run: !mutated,
+        persisted: mutated,
+        policy_local_path: local_path.display().to_string(),
+        preset: next_autogc.detected_preset(),
+        watermark_mode: next_autogc.normalized_watermark_mode(),
+        reclaim_policy: &next_autogc,
+        hot_reload_signaled: hot_reload,
+    })?)
 }
 
 pub(super) fn handle_apply_disk_preset(
@@ -97,16 +100,16 @@ pub(super) fn handle_apply_disk_preset(
         maint_core::to_json_value(&next_autogc).map_err(MaintError::from)?,
     )];
     let (mutated, hot_reload) = commit_overlay_with_reload(main_dir, &patches, dry_run, approve)?;
-    Ok(json!({
-        "ok": true,
-        "action": "apply_disk_preset",
-        "preset": next_autogc.detected_preset(),
-        "dryRun": !mutated,
-        "persisted": mutated,
-        "policyLocalPath": local_path.display().to_string(),
-        "reclaimPolicy": next_autogc,
-        "hotReloadSignaled": hot_reload,
-    }))
+    Ok(maint_core::to_json_value(ApplyDiskPresetReply {
+        ok: true,
+        action: "apply_disk_preset",
+        preset: next_autogc.detected_preset(),
+        dry_run: !mutated,
+        persisted: mutated,
+        policy_local_path: local_path.display().to_string(),
+        reclaim_policy: &next_autogc,
+        hot_reload_signaled: hot_reload,
+    })?)
 }
 
 pub(super) fn handle_set_governance_policy(
@@ -197,22 +200,22 @@ pub(super) fn handle_set_governance_policy(
     simulated.require_mutation_safelist()?;
 
     let (mutated, hot_reload) = commit_overlay_with_reload(main_dir, &patches, dry_run, approve)?;
-    Ok(json!({
-        "ok": true,
-        "action": "set_governance_policy",
-        "dryRun": !mutated,
-        "persisted": mutated,
-        "policyLocalPath": local_path.display().to_string(),
-        "codeRoots": simulated.code_roots,
-        "watchedDataDrives": simulated.autogc.watched_data_drives,
-        "protectedPrefixes": simulated.protected_prefixes,
-        "hardwareGuard": simulated.hardware_guard,
-        "scanZones": simulated.scan_zones,
-        "thresholds": simulated.thresholds,
-        "daemonSchedule": simulated.daemon_schedule,
-        "mcp": simulated.mcp,
-        "hotReloadSignaled": hot_reload,
-    }))
+    Ok(maint_core::to_json_value(SetGovernancePolicyReply {
+        ok: true,
+        action: "set_governance_policy",
+        dry_run: !mutated,
+        persisted: mutated,
+        policy_local_path: local_path.display().to_string(),
+        code_roots: &simulated.code_roots,
+        watched_data_drives: &simulated.autogc.watched_data_drives,
+        protected_prefixes: &simulated.protected_prefixes,
+        hardware_guard: &simulated.hardware_guard,
+        scan_zones: &simulated.scan_zones,
+        thresholds: &simulated.thresholds,
+        daemon_schedule: &simulated.daemon_schedule,
+        mcp: &simulated.mcp,
+        hot_reload_signaled: hot_reload,
+    })?)
 }
 
 pub(super) fn handle_set_wsl_policy(
@@ -238,15 +241,15 @@ pub(super) fn handle_set_wsl_policy(
         maint_core::to_json_value(&wsl_cfg).map_err(MaintError::from)?,
     )];
     let (mutated, hot_reload) = commit_overlay_with_reload(main_dir, &patches, dry_run, approve)?;
-    Ok(json!({
-        "ok": true,
-        "action": "set_wsl_policy",
-        "dryRun": !mutated,
-        "persisted": mutated,
-        "policyLocalPath": local_path.display().to_string(),
-        "wslClean": wsl_cfg,
-        "hotReloadSignaled": hot_reload,
-    }))
+    Ok(maint_core::to_json_value(SetWslPolicyReply {
+        ok: true,
+        action: "set_wsl_policy",
+        dry_run: !mutated,
+        persisted: mutated,
+        policy_local_path: local_path.display().to_string(),
+        wsl_clean: &wsl_cfg,
+        hot_reload_signaled: hot_reload,
+    })?)
 }
 
 pub(super) fn handle_mutate_registered(
@@ -353,15 +356,15 @@ pub(super) fn handle_mutate_registered(
         ),
     ];
     let (mutated, hot_reload) = commit_overlay_with_reload(main_dir, &patches, dry_run, approve)?;
-    Ok(json!({
-        "ok": true,
-        "action": action,
-        "dryRun": !mutated,
-        "persisted": mutated,
-        "policyLocalPath": local_path.display().to_string(),
-        "customZones": next_zones,
-        "customRules": next_rules,
-        "customReclaimRules": next_reclaim,
-        "hotReloadSignaled": hot_reload,
-    }))
+    Ok(maint_core::to_json_value(MutateRegisteredReply {
+        ok: true,
+        action,
+        dry_run: !mutated,
+        persisted: mutated,
+        policy_local_path: local_path.display().to_string(),
+        custom_zones: &next_zones,
+        custom_rules: &next_rules,
+        custom_reclaim_rules: &next_reclaim,
+        hot_reload_signaled: hot_reload,
+    })?)
 }

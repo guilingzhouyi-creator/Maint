@@ -4,8 +4,8 @@ use maint_core::sync::write_atomic_utf8;
 use maint_core::{is_safe_op_id, lexically_normalize_abs};
 use maint_sessions::archive::restore_cold_session;
 use maint_win32::move_cross_volume_safe;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::fs;
 use std::path::Path;
 
@@ -17,6 +17,51 @@ use super::builder::quarantine_root;
 struct PlanHeaderRef {
     plan_id: Option<String>,
     maint_home: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RollbackItemResult {
+    step_id: String,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files_restored: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_sha256: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    restored_paths: Option<Vec<String>>,
+}
+
+impl RollbackItemResult {
+    fn status(step_id: String, status: &'static str) -> Self {
+        Self {
+            step_id,
+            status,
+            target: None,
+            archive_id: None,
+            files_restored: None,
+            verified_sha256: None,
+            restored_paths: None,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RollbackReport<'a> {
+    ok: bool,
+    plan_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dry_run: Option<bool>,
+    restored: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    items: Option<Vec<RollbackItemResult>>,
 }
 
 fn is_path_within_dir(candidate: &Path, root: &Path) -> bool {
@@ -88,12 +133,14 @@ pub fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool) -> Re
     let q_root = quarantine_root(out_dir, plan_id);
     let receipt_path = q_root.join(FILE_ROLLBACK_JSON);
     if !receipt_path.is_file() {
-        return Ok(json!({
-            "ok": true,
-            "planId": plan_id,
-            "status": "NO_ROLLBACK_ITEMS",
-            "restored": 0,
-        }));
+        return Ok(maint_core::to_json_value(RollbackReport {
+            ok: true,
+            plan_id,
+            status: Some("NO_ROLLBACK_ITEMS"),
+            dry_run: None,
+            restored: 0,
+            items: None,
+        })?);
     }
     let rec_raw = fs::read_to_string(&receipt_path)?;
     let receipt: RollbackReceipt =
@@ -105,30 +152,31 @@ pub fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool) -> Re
     for item in receipt.items {
         if item.item_kind == "sealed_archive" {
             if item.archive_id.is_empty() {
-                results.push(json!({ "stepId": item.step_id, "status": "MISSING_ARCHIVE_ID" }));
+                results.push(RollbackItemResult::status(
+                    item.step_id,
+                    "MISSING_ARCHIVE_ID",
+                ));
                 continue;
             }
             let rec = restore_cold_session(out_dir, &item.archive_id, dry_run, true, |p| {
                 policy.is_protected_path(p)
             })?;
             if dry_run {
-                results.push(json!({
-                    "stepId": item.step_id,
-                    "status": "DRYRUN_RESTORE_ARCHIVE",
-                    "archiveId": rec.archive_id,
-                    "restoredPaths": rec.restored_paths,
-                }));
+                results.push(RollbackItemResult {
+                    archive_id: Some(rec.archive_id),
+                    restored_paths: Some(rec.restored_paths),
+                    ..RollbackItemResult::status(item.step_id.clone(), "DRYRUN_RESTORE_ARCHIVE")
+                });
                 remaining.push(item);
             } else {
                 restored_cnt += rec.files_restored.max(1);
-                results.push(json!({
-                    "stepId": item.step_id,
-                    "status": "RESTORED_ARCHIVE",
-                    "archiveId": rec.archive_id,
-                    "filesRestored": rec.files_restored,
-                    "verifiedSha256": rec.verified_sha256,
-                    "restoredPaths": rec.restored_paths,
-                }));
+                results.push(RollbackItemResult {
+                    archive_id: Some(rec.archive_id),
+                    files_restored: Some(rec.files_restored),
+                    verified_sha256: Some(rec.verified_sha256),
+                    restored_paths: Some(rec.restored_paths),
+                    ..RollbackItemResult::status(item.step_id, "RESTORED_ARCHIVE")
+                });
             }
             continue;
         }
@@ -144,7 +192,10 @@ pub fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool) -> Re
             });
         }
         if !quar.exists() {
-            results.push(json!({ "stepId": item.step_id, "status": "MISSING_QUARANTINE" }));
+            results.push(RollbackItemResult::status(
+                item.step_id,
+                "MISSING_QUARANTINE",
+            ));
             continue;
         }
         let quar_meta = fs::symlink_metadata(quar)?;
@@ -157,20 +208,27 @@ pub fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool) -> Re
             });
         }
         if orig.exists() {
-            results.push(json!({ "stepId": item.step_id, "status": "SKIPPED_TARGET_EXISTS" }));
+            results.push(RollbackItemResult::status(
+                item.step_id.clone(),
+                "SKIPPED_TARGET_EXISTS",
+            ));
             remaining.push(item);
             continue;
         }
         if dry_run {
-            results.push(json!({ "stepId": item.step_id, "status": "DRYRUN_RESTORE", "target": item.original_path }));
+            results.push(RollbackItemResult {
+                target: Some(item.original_path.clone()),
+                ..RollbackItemResult::status(item.step_id.clone(), "DRYRUN_RESTORE")
+            });
             remaining.push(item);
             continue;
         }
         move_cross_volume_safe(quar, orig, false)?;
         restored_cnt += 1;
-        results.push(
-            json!({ "stepId": item.step_id, "status": "RESTORED", "target": item.original_path }),
-        );
+        results.push(RollbackItemResult {
+            target: Some(item.original_path),
+            ..RollbackItemResult::status(item.step_id, "RESTORED")
+        });
     }
 
     if !dry_run {
@@ -187,11 +245,12 @@ pub fn rollback_plan_file(plan_path: &Path, out_dir: &Path, dry_run: bool) -> Re
         }
     }
 
-    Ok(json!({
-        "ok": true,
-        "planId": plan_id,
-        "dryRun": dry_run,
-        "restored": restored_cnt,
-        "items": results,
-    }))
+    Ok(maint_core::to_json_value(RollbackReport {
+        ok: true,
+        plan_id,
+        status: None,
+        dry_run: Some(dry_run),
+        restored: restored_cnt,
+        items: Some(results),
+    })?)
 }

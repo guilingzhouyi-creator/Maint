@@ -15,9 +15,10 @@ use maint_observe::clean_catalog::{
 };
 #[cfg(windows)]
 use maint_observe::probe_engine::{discover_autogc_candidate_paths, preview_mcp_probe};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::Path;
 
+mod dto;
 mod mutations;
 
 #[derive(Default)]
@@ -90,29 +91,29 @@ pub(crate) fn handle_maint_storage_policy(
                 z.extend(current_pol.registered_zones.iter().cloned());
                 (z, current_pol.registered_rules.len())
             };
-            Ok(json!({
-                "ok": true,
-                "customZones": current_pol.registered_zones,
-                "customRules": current_pol.registered_rules,
-                "customReclaimRules": current_pol.registered_autogc_paths,
-                "customReclaimRuleCount": current_pol.registered_autogc_paths.len(),
-                "wslClean": current_pol.wsl_clean,
-                "effectiveZoneCount": zones.len(),
-                "effectiveRuleCount": rule_cnt,
-                "effectiveZoneIds": zones.iter().map(|z| z.id.as_str()).collect::<Vec<_>>(),
-            }))
+            Ok(maint_core::to_json_value(dto::ZonesListReply {
+                ok: true,
+                custom_zones: &current_pol.registered_zones,
+                custom_rules: &current_pol.registered_rules,
+                custom_reclaim_rules: &current_pol.registered_autogc_paths,
+                custom_reclaim_rule_count: current_pol.registered_autogc_paths.len(),
+                wsl_clean: &current_pol.wsl_clean,
+                effective_zone_count: zones.len(),
+                effective_rule_count: rule_cnt,
+                effective_zone_ids: zones.iter().map(|z| z.id.as_str()).collect(),
+            })?)
         }
-        "get_wsl_policy" => Ok(json!({
-            "ok": true,
-            "wslClean": current_pol.wsl_clean,
-            "policyLocalPath": local_path.display().to_string(),
-        })),
-        "get_reclaim_policy" => Ok(json!({
-            "ok": true,
-            "watermarkMode": current_pol.autogc.normalized_watermark_mode(),
-            "reclaimPolicy": current_pol.autogc,
-            "policyLocalPath": local_path.display().to_string(),
-        })),
+        "get_wsl_policy" => Ok(maint_core::to_json_value(dto::GetWslPolicyReply {
+            ok: true,
+            wsl_clean: &current_pol.wsl_clean,
+            policy_local_path: local_path.display().to_string(),
+        })?),
+        "get_reclaim_policy" => Ok(maint_core::to_json_value(dto::GetReclaimPolicyReply {
+            ok: true,
+            watermark_mode: current_pol.autogc.normalized_watermark_mode(),
+            reclaim_policy: &current_pol.autogc,
+            policy_local_path: local_path.display().to_string(),
+        })?),
         "set_reclaim_policy" => mutations::handle_set_reclaim_policy(
             &parsed,
             &current_pol,
@@ -120,27 +121,27 @@ pub(crate) fn handle_maint_storage_policy(
             &local_path,
             default_dry_run,
         ),
-        "list_presets" => Ok(json!({
-            "ok": true,
-            "currentPreset": current_pol.autogc.detected_preset(),
-            "presets": [
-                {
-                    "id": "read_only",
-                    "description": "Observation only (zero background deletion, dedup, or WOF compression)",
-                    "reclaimPolicy": AutoGcCfg::preset_read_only(&current_pol.autogc),
+        "list_presets" => Ok(maint_core::to_json_value(dto::ListDiskPresetsReply {
+            ok: true,
+            current_preset: current_pol.autogc.detected_preset(),
+            presets: [
+                dto::DiskPresetEntry {
+                    id: "read_only",
+                    description: "Observation only (zero background deletion, dedup, or WOF compression)",
+                    reclaim_policy: AutoGcCfg::preset_read_only(&current_pol.autogc),
                 },
-                {
-                    "id": "silent_hygiene",
-                    "description": "Recommended zero-disruption idle hygiene (Tier-1 caches, ReFS CoW dedup, adaptive cold WOF, GPU/NVMe/fullscreen/compiler yield)",
-                    "reclaimPolicy": AutoGcCfg::preset_silent_hygiene(&current_pol.autogc),
+                dto::DiskPresetEntry {
+                    id: "silent_hygiene",
+                    description: "Recommended zero-disruption idle hygiene (Tier-1 caches, ReFS CoW dedup, adaptive cold WOF, GPU/NVMe/fullscreen/compiler yield)",
+                    reclaim_policy: AutoGcCfg::preset_silent_hygiene(&current_pol.autogc),
                 },
-                {
-                    "id": "dev_aggressive",
-                    "description": "Aggressive workstation cleanup (short cooldowns, dormant artifact pruning, ReFS/NTFS configured roots + sparse zero punch)",
-                    "reclaimPolicy": AutoGcCfg::preset_dev_aggressive(&current_pol.autogc),
-                }
-            ]
-        })),
+                dto::DiskPresetEntry {
+                    id: "dev_aggressive",
+                    description: "Aggressive workstation cleanup (short cooldowns, dormant artifact pruning, ReFS/NTFS configured roots + sparse zero punch)",
+                    reclaim_policy: AutoGcCfg::preset_dev_aggressive(&current_pol.autogc),
+                },
+            ],
+        })?),
         "apply_disk_preset" => mutations::handle_apply_disk_preset(
             &parsed,
             &current_pol,
@@ -148,19 +149,19 @@ pub(crate) fn handle_maint_storage_policy(
             &local_path,
             default_dry_run,
         ),
-        "get_governance_policy" => Ok(json!({
-            "ok": true,
-            "policyLocalPath": local_path.display().to_string(),
-            "reclaimPreset": current_pol.autogc.detected_preset(),
-            "codeRoots": current_pol.code_roots,
-            "watchedDataDrives": current_pol.autogc.watched_data_drives,
-            "protectedPrefixes": current_pol.protected_prefixes,
-            "hardwareGuard": current_pol.hardware_guard,
-            "scanZones": current_pol.scan_zones,
-            "thresholds": current_pol.thresholds,
-            "daemonSchedule": current_pol.daemon_schedule,
-            "mcp": current_pol.mcp,
-        })),
+        "get_governance_policy" => Ok(maint_core::to_json_value(dto::GetGovernancePolicyReply {
+            ok: true,
+            policy_local_path: local_path.display().to_string(),
+            reclaim_preset: current_pol.autogc.detected_preset(),
+            code_roots: &current_pol.code_roots,
+            watched_data_drives: &current_pol.autogc.watched_data_drives,
+            protected_prefixes: &current_pol.protected_prefixes,
+            hardware_guard: &current_pol.hardware_guard,
+            scan_zones: &current_pol.scan_zones,
+            thresholds: &current_pol.thresholds,
+            daemon_schedule: &current_pol.daemon_schedule,
+            mcp: &current_pol.mcp,
+        })?),
         "set_governance_policy" => mutations::handle_set_governance_policy(
             &parsed,
             &current_pol,
@@ -187,13 +188,13 @@ pub(crate) fn handle_maint_storage_policy(
                 env_opt.as_ref(),
                 |p| current_pol.is_protected_path(p),
             )?;
-            Ok(json!({
-                "ok": true,
-                "validated": true,
-                "customZoneCount": current_pol.registered_zones.len(),
-                "customRuleCount": current_pol.registered_rules.len(),
-                "customReclaimRuleCount": current_pol.registered_autogc_paths.len(),
-            }))
+            Ok(maint_core::to_json_value(dto::ZonesValidateReply {
+                ok: true,
+                validated: true,
+                custom_zone_count: current_pol.registered_zones.len(),
+                custom_rule_count: current_pol.registered_rules.len(),
+                custom_reclaim_rule_count: current_pol.registered_autogc_paths.len(),
+            })?)
         }
         "register_zone"
         | "unregister_zone"
@@ -248,12 +249,12 @@ pub(crate) fn execute_probe_candidate_args(
     #[cfg(not(windows))]
     {
         let _ = (current_pol, mode, rule_opt, reclaim_opt, matcher_opt);
-        Ok(json!({
-            "ok": false,
-            "supported": false,
-            "platform": maint_core::platform_ports().identity.id,
-            "reason": "probe_candidate requires full-scanners platform adapter",
-        }))
+        Ok(maint_core::to_json_value(dto::ProbeUnsupportedReply {
+            ok: false,
+            supported: false,
+            platform: maint_core::platform_ports().identity.id,
+            reason: "probe_candidate requires full-scanners platform adapter",
+        })?)
     }
 }
 
@@ -266,20 +267,22 @@ pub(crate) fn execute_storage_reclaim_paths_args(
     #[cfg(windows)]
     {
         let suggestions = discover_autogc_candidate_paths(current_pol, limit);
-        Ok(json!({
-            "ok": true,
-            "count": suggestions.len(),
-            "suggestions": suggestions,
-        }))
+        let count = suggestions.len();
+        Ok(maint_core::to_json_value(dto::ReclaimPathsReply {
+            ok: true,
+            supported: None,
+            count,
+            suggestions,
+        })?)
     }
     #[cfg(not(windows))]
     {
         let _ = (current_pol, limit, parsed.path);
-        Ok(json!({
-            "ok": true,
-            "supported": false,
-            "count": 0,
-            "suggestions": [],
-        }))
+        Ok(maint_core::to_json_value(dto::ReclaimPathsReply {
+            ok: true,
+            supported: Some(false),
+            count: 0,
+            suggestions: &[] as &[()],
+        })?)
     }
 }

@@ -23,11 +23,56 @@ use maint_ops::services::observe_api::memory_file_cache::{
 use maint_ops::services::observe_api::storage_reclaim::{
     build_maint_storage_reclaim_report, format_storage_reclaim_agent_summary,
 };
+use serde::Serialize;
 #[cfg(windows)]
 use serde_json::Value;
-use serde_json::json;
 #[cfg(feature = "telemetry-digest")]
 use std::path::Path;
+
+#[cfg(not(windows))]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PortableAuditReply {
+    ok: bool,
+    supported: bool,
+    scope: &'static str,
+    platform: &'static str,
+    host_telemetry: serde_json::Value,
+}
+
+#[cfg(feature = "telemetry-digest")]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EmptyOtlpReply {
+    resource_metrics: &'static [u8],
+}
+
+#[cfg(feature = "telemetry-digest")]
+#[derive(Serialize)]
+struct DigestDisabledReply {
+    ok: bool,
+    enabled: bool,
+    skipped: bool,
+    reason: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogsStreamMeta<'a> {
+    command: &'static str,
+    hours: i64,
+    verdict: &'a str,
+    total_matched_events: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogsStreamSummary<'a> {
+    ok: bool,
+    verdict: &'a str,
+    warn_error_count: usize,
+    unique_clusters_count: usize,
+}
 
 pub(super) fn cmd_audit(
     scope: CliAuditScope,
@@ -89,13 +134,13 @@ pub(super) fn cmd_audit(
             rc.main_dir,
             rc.out_dir,
         );
-        let payload = json!({
-            "ok": true,
-            "supported": true,
-            "scope": maint_core::platform_dto::AuditScope::from(scope).as_str(),
-            "platform": maint_core::platform_ports().identity.id,
-            "hostTelemetry": hw,
-        });
+        let payload = maint_core::to_json_value(PortableAuditReply {
+            ok: true,
+            supported: true,
+            scope: maint_core::platform_dto::AuditScope::from(scope).as_str(),
+            platform: maint_core::platform_ports().identity.id,
+            host_telemetry: hw,
+        })?;
         if matches!(rc.g_fmt, Some(CliOutputFormat::Md | CliOutputFormat::Human)) {
             println!(
                 "{}",
@@ -178,16 +223,18 @@ pub(super) fn run_digest_cli(opts: DigestCliOpts<'_>) -> anyhow::Result<i32> {
                     println!("# EOF");
                 }
                 "otlp" => {
-                    let empty = json!({ "resourceMetrics": [] });
+                    let empty = EmptyOtlpReply {
+                        resource_metrics: &[],
+                    };
                     print_value(&empty, Some(g_fmt.unwrap_or(CliOutputFormat::Json)))?;
                 }
                 _ => {
-                    let payload = json!({
-                        "ok": true,
-                        "enabled": false,
-                        "skipped": true,
-                        "reason": "telemetry_digest_disabled"
-                    });
+                    let payload = DigestDisabledReply {
+                        ok: true,
+                        enabled: false,
+                        skipped: true,
+                        reason: "telemetry_digest_disabled",
+                    };
                     if matches!(g_fmt, Some(CliOutputFormat::Md | CliOutputFormat::Human)) {
                         println!("# Telemetry Digest Summary\n\nTelemetry digest is disabled.");
                     } else {
@@ -339,19 +386,19 @@ pub(super) fn cmd_report_dispatch(kind: ReportCmd, rc: &CmdRunCtx<'_>) -> anyhow
             if g_stream {
                 crate::protocol::stream_ndjson_batch(
                     "logs",
-                    &json!({
-                        "command": "report.logs",
-                        "hours": hours,
-                        "verdict": an.triage_verdict,
-                        "totalMatchedEvents": an.total_matched_events,
-                    }),
+                    &maint_core::to_json_value(LogsStreamMeta {
+                        command: "report.logs",
+                        hours,
+                        verdict: &an.triage_verdict,
+                        total_matched_events: an.total_matched_events,
+                    })?,
                     &an.warn_error_clusters,
-                    &json!({
-                        "ok": true,
-                        "verdict": an.triage_verdict,
-                        "warnErrorCount": an.warn_error_count,
-                        "uniqueClustersCount": an.unique_clusters_count,
-                    }),
+                    &maint_core::to_json_value(LogsStreamSummary {
+                        ok: true,
+                        verdict: &an.triage_verdict,
+                        warn_error_count: an.warn_error_count,
+                        unique_clusters_count: an.unique_clusters_count,
+                    })?,
                 )?;
             } else if matches!(g_fmt, Some(CliOutputFormat::Json | CliOutputFormat::Jsonl)) {
                 print_value(&an, g_fmt)?;

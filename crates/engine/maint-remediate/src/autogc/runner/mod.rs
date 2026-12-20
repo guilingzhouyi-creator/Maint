@@ -4,6 +4,7 @@ mod collectors_wof;
 mod preflight;
 mod report;
 mod report_emit;
+mod report_types;
 
 use super::append_gc_log;
 use super::executors::{AutoGcExecCtx, execute_candidates_and_lzx};
@@ -15,10 +16,10 @@ use maint_core::logging::new_op_id;
 use maint_core::sync::{named_mutex_key, read_json_no_bom, write_atomic_utf8};
 use maint_core::{StreamFrameKind, StreamSink, emit_typed_frame};
 use maint_observe::scan_zones::ScanZone;
-use maint_win32::filesystem_ntfs::VolumeSpaceInfo;
 use maint_win32::sync::NamedMutex;
+use report_types::{AutoGcActiveLock, AutoGcMetaFrame, AutoGcProgressFrame, AutoGcSummaryFrame};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -31,7 +32,7 @@ use preflight::{
 };
 use report::{
     AutoGcReportInput, PostExecMutationAcc, append_wsl_and_custom_executions,
-    finalize_and_emit_report,
+    dev_vol_free_from_list, dev_vol_size_from_list, finalize_and_emit_report,
 };
 
 #[derive(Debug, Clone)]
@@ -190,23 +191,6 @@ fn resolve_effective_autogc(base: &AutoGcCfg, opts: &AutoGcOpts<'_>) -> Result<A
     Ok(cfg)
 }
 
-pub(super) fn dev_vol_size_from_list(vols: &[VolumeSpaceInfo], drive: &str) -> Option<f64> {
-    let want = drive.trim_end_matches(['\\', '/']);
-    vols.iter()
-        .find(|v| {
-            v.drive
-                .trim_end_matches(['\\', '/'])
-                .eq_ignore_ascii_case(want)
-        })
-        .map(|v| v.size_gb)
-}
-
-pub(super) fn dev_vol_free_from_list(vols: &[VolumeSpaceInfo], drv: &str) -> Option<f64> {
-    vols.iter()
-        .find(|v| v.drive.eq_ignore_ascii_case(drv))
-        .map(|v| v.free_gb)
-}
-
 /// Complete Rust equivalent of `actions\Invoke-AutoGc.ps1` (Schema 2.2 + sidecar + ledger).
 pub fn run_auto_gc(opts: &AutoGcOpts<'_>) -> Result<AutoGcReport> {
     run_auto_gc_with_sink(opts, None)
@@ -261,9 +245,15 @@ pub fn run_auto_gc_with_sink(
     fs::create_dir_all(&rep_dir)?;
     let mode_str = resolve_effective_mode_str(opts, &policy);
     if let Some(s) = sink.as_deref_mut() {
-        let _ = s.emit_frame_value(
+        let _ = emit_typed_frame(
+            s,
             StreamFrameKind::Meta,
-            &json!({ "command": "autogc", "mode": &mode_str, "dryRun": opts.dry_run, "opId": &op_id }),
+            &AutoGcMetaFrame {
+                command: "autogc",
+                mode: mode_str,
+                dry_run: opts.dry_run,
+                op_id: &op_id,
+            },
         );
         if s.should_cancel() {
             return Err(MaintError::Cancelled {
@@ -277,14 +267,18 @@ pub fn run_auto_gc_with_sink(
             HwGuardOutcome::Proceed(threads) => threads,
             HwGuardOutcome::Deferred(deferred_report) => {
                 if let Some(s) = sink.as_deref_mut() {
-                    let _ = s.emit_frame_value(
-                    StreamFrameKind::Summary,
-                    &json!({
-                        "ok": true, "deferred": true, "mode": deferred_report.mode,
-                        "watermark": deferred_report.watermark, "summary": deferred_report.summary,
-                        "executedCount": deferred_report.executed.len(),
-                    }),
-                );
+                    let _ = emit_typed_frame(
+                        s,
+                        StreamFrameKind::Summary,
+                        &AutoGcSummaryFrame {
+                            ok: true,
+                            deferred: true,
+                            mode: &deferred_report.mode,
+                            watermark: &deferred_report.watermark,
+                            summary: &deferred_report.summary,
+                            executed_count: deferred_report.executed.len(),
+                        },
+                    );
                 }
                 return Ok(*deferred_report);
             }
@@ -322,18 +316,14 @@ pub fn run_auto_gc_with_sink(
         })?
     };
     let lock_wait_ms = lock_sw.elapsed().as_millis() as u64;
-    let _ = write_atomic_utf8(
-        &active_lock_path,
-        &format!(
-            "{}\n",
-            json!({
-                "pid": std::process::id(),
-                "opId": op_id,
-                "mode": mode_str,
-                "startedUtc": maint_core::now_iso_utc(),
-            })
-        ),
-    );
+    if let Ok(lock_json) = serde_json::to_string(&AutoGcActiveLock {
+        pid: std::process::id(),
+        op_id: &op_id,
+        mode: mode_str,
+        started_utc: maint_core::now_iso_utc(),
+    }) {
+        let _ = write_atomic_utf8(&active_lock_path, &format!("{lock_json}\n"));
+    }
     let _active_guard = ActiveLockFileGuard(active_lock_path);
 
     let mut ctx = prepare_scan_context(opts, &policy, &eff_autogc, &out_dir);
@@ -353,12 +343,13 @@ pub fn run_auto_gc_with_sink(
 
     let mut collected = collect_all_candidates(&ctx, opts, &policy, &eff_autogc, &out_dir);
     if let Some(s) = sink.as_deref_mut() {
-        let _ = s.emit_frame_value(
+        let _ = emit_typed_frame(
+            s,
             StreamFrameKind::Progress,
-            &json!({
-                "phase": "candidates_collected",
-                "candidatesCount": collected.candidates.len(),
-            }),
+            &AutoGcProgressFrame {
+                phase: "candidates_collected",
+                candidates_count: collected.candidates.len(),
+            },
         );
         if s.should_cancel() {
             return Err(MaintError::Cancelled {
@@ -434,15 +425,17 @@ pub fn run_auto_gc_with_sink(
             }
             let _ = emit_typed_frame(s, StreamFrameKind::Item, item);
         }
-        let _ = s.emit_frame_value(
+        let _ = emit_typed_frame(
+            s,
             StreamFrameKind::Summary,
-            &json!({
-                "ok": true,
-                "mode": rep.mode,
-                "watermark": rep.watermark,
-                "summary": rep.summary,
-                "executedCount": rep.executed.len(),
-            }),
+            &AutoGcSummaryFrame {
+                ok: true,
+                deferred: false,
+                mode: &rep.mode,
+                watermark: &rep.watermark,
+                summary: &rep.summary,
+                executed_count: rep.executed.len(),
+            },
         );
     }
     Ok(rep)

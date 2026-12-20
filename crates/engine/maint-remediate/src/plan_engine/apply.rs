@@ -9,7 +9,7 @@ use maint_win32::wof::{
     DEFAULT_LZX_MIN_BYTES, WofAlgorithm, WofCompressOpts, compress_file_wof, compress_tree_wof,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -53,6 +53,76 @@ pub struct RollbackReceipt {
     pub items: Vec<RollbackItem>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LockedSample {
+    path: String,
+    os_error: i32,
+    locking_processes: Vec<String>,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanStepOutcome<'a> {
+    step_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'a str>,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    quarantined_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moved_files: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    locked_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    locked_samples: Option<Vec<LockedSample>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    compressed_files: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archive_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pack_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    raw_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    packed_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dedup_saved_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logical_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cluster_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    saved_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+impl<'a> PlanStepOutcome<'a> {
+    fn status(step_id: &'a str, status: &'static str) -> Self {
+        Self {
+            step_id,
+            status,
+            ..Self::default()
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanApplyReport<'a> {
+    ok: bool,
+    plan_id: &'a str,
+    dry_run: bool,
+    step_count: usize,
+    rollback_manifest: Option<String>,
+    steps: Vec<PlanStepOutcome<'a>>,
+}
+
 /// Apply an approved plan by quarantining removable items, running WOF compression, deduplicating, or sealing cold archives.
 pub fn apply_plan_file(
     plan_path: &Path,
@@ -86,8 +156,9 @@ pub fn apply_plan_file(
     }
     let q_dir = quarantine_root(out_dir, &plan.plan_id);
     let mut rollback_items = Vec::new();
-    let mut step_results = Vec::new();
+    let mut step_results: Vec<PlanStepOutcome<'_>> = Vec::new();
 
+    // Keep owned step strings alive across the report serialization via index-free borrows from `plan`.
     let apply_res: Result<()> = (|| {
         for step in &plan.steps {
             let target = Path::new(&step.target_path);
@@ -97,20 +168,18 @@ pub fn apply_plan_file(
                 policy.ensure_unprotected(target)?;
             }
             if !target.exists() {
-                step_results.push(json!({
-                    "stepId": step.step_id,
-                    "status": "SKIPPED_MISSING",
-                    "target": step.target_path,
-                }));
+                step_results.push(PlanStepOutcome {
+                    target: Some(&step.target_path),
+                    ..PlanStepOutcome::status(&step.step_id, "SKIPPED_MISSING")
+                });
                 continue;
             }
             if effective_dry_run {
-                step_results.push(json!({
-                    "stepId": step.step_id,
-                    "kind": step.kind,
-                    "status": "DRYRUN",
-                    "target": step.target_path,
-                }));
+                step_results.push(PlanStepOutcome {
+                    kind: Some(&step.kind),
+                    target: Some(&step.target_path),
+                    ..PlanStepOutcome::status(&step.step_id, "DRYRUN")
+                });
                 continue;
             }
             match step.kind.as_str() {
@@ -127,42 +196,36 @@ pub fn apply_plan_file(
                         });
                     }
                     if transfer.is_clean() {
-                        step_results.push(json!({
-                            "stepId": step.step_id,
-                            "status": "QUARANTINED",
-                            "target": step.target_path,
-                            "quarantinedPath": dst.display().to_string(),
-                        }));
+                        step_results.push(PlanStepOutcome {
+                            target: Some(&step.target_path),
+                            quarantined_path: Some(dst.display().to_string()),
+                            ..PlanStepOutcome::status(&step.step_id, "QUARANTINED")
+                        });
                     } else {
-                        let locked_samples: Vec<Value> = transfer
+                        let status = if transfer.moved_files > 0 {
+                            "PARTIAL_QUARANTINED"
+                        } else {
+                            "SKIPPED_LOCKED"
+                        };
+                        let locked_count = transfer.skipped_locked.len();
+                        let locked_samples: Vec<LockedSample> = transfer
                             .skipped_locked
                             .iter()
                             .take(5)
-                            .map(|l| {
-                                json!({
-                                    "path": l.path.display().to_string(),
-                                    "osError": l.os_error,
-                                    "lockingProcesses": l.locking_processes,
-                                })
+                            .map(|l| LockedSample {
+                                path: l.path.display().to_string(),
+                                os_error: l.os_error,
+                                locking_processes: l.locking_processes.clone(),
                             })
                             .collect();
-                        step_results.push(json!({
-                            "stepId": step.step_id,
-                            "status": if transfer.moved_files > 0 {
-                                "PARTIAL_QUARANTINED"
-                            } else {
-                                "SKIPPED_LOCKED"
-                            },
-                            "target": step.target_path,
-                            "movedFiles": transfer.moved_files,
-                            "lockedCount": transfer.skipped_locked.len(),
-                            "lockedSamples": locked_samples,
-                            "quarantinedPath": if dst.exists() {
-                                Some(dst.display().to_string())
-                            } else {
-                                None
-                            },
-                        }));
+                        step_results.push(PlanStepOutcome {
+                            target: Some(&step.target_path),
+                            moved_files: Some(transfer.moved_files),
+                            locked_count: Some(locked_count),
+                            locked_samples: Some(locked_samples),
+                            quarantined_path: dst.exists().then(|| dst.display().to_string()),
+                            ..PlanStepOutcome::status(&step.step_id, status)
+                        });
                     }
                 }
                 PLAN_KIND_LZX_COMPRESS => {
@@ -174,11 +237,10 @@ pub fn apply_plan_file(
                                 ..Default::default()
                             },
                         );
-                        step_results.push(json!({
-                            "stepId": step.step_id,
-                            "status": "COMPRESSED",
-                            "compressedFiles": sum.files_compressed,
-                        }));
+                        step_results.push(PlanStepOutcome {
+                            compressed_files: Some(sum.files_compressed),
+                            ..PlanStepOutcome::status(&step.step_id, "COMPRESSED")
+                        });
                     } else if target.is_file() {
                         let len = fs::metadata(target).map(|m| m.len()).unwrap_or(0);
                         let high_entropy = maint_win32::should_skip_wof_file_with_entropy(
@@ -189,15 +251,13 @@ pub fn apply_plan_file(
                         } else {
                             compress_file_wof(target, WofAlgorithm::Lzx, None)?.compressed
                         };
-                        step_results.push(json!({
-                            "stepId": step.step_id,
-                            "status": if ok { "COMPRESSED" } else { "SKIPPED_LZX" },
-                        }));
+                        step_results.push(PlanStepOutcome::status(
+                            &step.step_id,
+                            if ok { "COMPRESSED" } else { "SKIPPED_LZX" },
+                        ));
                     } else {
-                        step_results.push(json!({
-                            "stepId": step.step_id,
-                            "status": "SKIPPED_NON_FILE",
-                        }));
+                        step_results
+                            .push(PlanStepOutcome::status(&step.step_id, "SKIPPED_NON_FILE"));
                     }
                 }
                 PLAN_KIND_XPRESS4K_COMPRESS => {
@@ -210,15 +270,17 @@ pub fn apply_plan_file(
                         } else {
                             compress_file_wof(target, WofAlgorithm::Xpress4k, None)?.compressed
                         };
-                        step_results.push(json!({
-                            "stepId": step.step_id,
-                            "status": if ok { "COMPRESSED_XPRESS4K" } else { "SKIPPED_WOF" },
-                        }));
+                        step_results.push(PlanStepOutcome::status(
+                            &step.step_id,
+                            if ok {
+                                "COMPRESSED_XPRESS4K"
+                            } else {
+                                "SKIPPED_WOF"
+                            },
+                        ));
                     } else {
-                        step_results.push(json!({
-                            "stepId": step.step_id,
-                            "status": "SKIPPED_NON_FILE",
-                        }));
+                        step_results
+                            .push(PlanStepOutcome::status(&step.step_id, "SKIPPED_NON_FILE"));
                     }
                 }
                 PLAN_KIND_SEAL_COLD_ARCHIVE => {
@@ -242,15 +304,14 @@ pub fn apply_plan_file(
                         quarantined_path: String::new(),
                         archive_id: receipt.archive_id.clone(),
                     });
-                    step_results.push(json!({
-                        "stepId": step.step_id,
-                        "status": "SEALED",
-                        "archiveId": receipt.archive_id,
-                        "packPath": receipt.pack_path,
-                        "rawBytes": receipt.raw_bytes,
-                        "packedBytes": receipt.packed_bytes,
-                        "dedupSavedBytes": receipt.dedup_saved_bytes,
-                    }));
+                    step_results.push(PlanStepOutcome {
+                        archive_id: Some(receipt.archive_id),
+                        pack_path: Some(receipt.pack_path),
+                        raw_bytes: Some(receipt.raw_bytes),
+                        packed_bytes: Some(receipt.packed_bytes),
+                        dedup_saved_bytes: Some(receipt.dedup_saved_bytes),
+                        ..PlanStepOutcome::status(&step.step_id, "SEALED")
+                    });
                 }
                 PLAN_KIND_REFS_CLONE_DEDUP => {
                     let src = Path::new(&step.action_id);
@@ -264,21 +325,19 @@ pub fn apply_plan_file(
                             logical_bytes,
                             cluster_bytes,
                         } => {
-                            step_results.push(json!({
-                                "stepId": step.step_id,
-                                "status": "CLONED",
-                                "source": step.action_id,
-                                "target": step.target_path,
-                                "logicalBytes": logical_bytes,
-                                "clusterBytes": cluster_bytes,
-                            }));
+                            step_results.push(PlanStepOutcome {
+                                source: Some(&step.action_id),
+                                target: Some(&step.target_path),
+                                logical_bytes: Some(logical_bytes),
+                                cluster_bytes: Some(cluster_bytes),
+                                ..PlanStepOutcome::status(&step.step_id, "CLONED")
+                            });
                         }
                         RefsCloneOutcome::SkippedUnsupported(reason) => {
-                            step_results.push(json!({
-                                "stepId": step.step_id,
-                                "status": "SKIPPED_REFS_CLONE",
-                                "reason": reason,
-                            }));
+                            step_results.push(PlanStepOutcome {
+                                reason: Some(reason.to_owned()),
+                                ..PlanStepOutcome::status(&step.step_id, "SKIPPED_REFS_CLONE")
+                            });
                         }
                     }
                 }
@@ -291,20 +350,18 @@ pub fn apply_plan_file(
                     }
                     match maint_win32::link_immutable_duplicate_ntfs(src, target)? {
                         maint_win32::NtfsImmutableLinkOutcome::Linked { saved_bytes } => {
-                            step_results.push(json!({
-                                "stepId": step.step_id,
-                                "status": "HARDLINKED",
-                                "source": step.action_id,
-                                "target": step.target_path,
-                                "savedBytes": saved_bytes,
-                            }));
+                            step_results.push(PlanStepOutcome {
+                                source: Some(&step.action_id),
+                                target: Some(&step.target_path),
+                                saved_bytes: Some(saved_bytes),
+                                ..PlanStepOutcome::status(&step.step_id, "HARDLINKED")
+                            });
                         }
                         maint_win32::NtfsImmutableLinkOutcome::Skipped(reason) => {
-                            step_results.push(json!({
-                                "stepId": step.step_id,
-                                "status": "SKIPPED_NTFS_HARDLINK",
-                                "reason": reason,
-                            }));
+                            step_results.push(PlanStepOutcome {
+                                reason: Some(reason.to_owned()),
+                                ..PlanStepOutcome::status(&step.step_id, "SKIPPED_NTFS_HARDLINK")
+                            });
                         }
                     }
                 }
@@ -327,18 +384,14 @@ pub fn apply_plan_file(
         write_atomic_utf8(&receipt_path, &s)?;
     }
     apply_res?;
-    // Outbound CloudEvents HTTP push / DLQ moved out of `maint-observe` into `maint-bus` (Wave 2).
 
-    Ok(json!({
-        "ok": true,
-        "planId": plan.plan_id,
-        "dryRun": effective_dry_run,
-        "stepCount": step_results.len(),
-        "rollbackManifest": if !effective_dry_run && receipt_path.is_file() {
-            Some(receipt_path.display().to_string())
-        } else {
-            None
-        },
-        "steps": step_results,
-    }))
+    Ok(maint_core::to_json_value(PlanApplyReport {
+        ok: true,
+        plan_id: &plan.plan_id,
+        dry_run: effective_dry_run,
+        step_count: step_results.len(),
+        rollback_manifest: (!effective_dry_run && receipt_path.is_file())
+            .then(|| receipt_path.display().to_string()),
+        steps: step_results,
+    })?)
 }

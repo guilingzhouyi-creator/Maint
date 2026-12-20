@@ -15,9 +15,42 @@ use maint_win32::tasks::{delete_scheduled_task, set_scheduled_task_enabled};
 use maint_win32::wmi_storage::{
     configure_defender_exclusions_and_cpu, query_mmagent_status, query_volumes_devdrive_info,
 };
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DevDriveSnapshotEntry<'a> {
+    filesystem: &'a str,
+    file_system_type: i64,
+    volume_flags: u32,
+    health_status: i64,
+    is_dev_drive: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DefenderSnapshotEntry<'a> {
+    rtp_enabled: Option<bool>,
+    dev_drive_protection: Option<bool>,
+    scan_avg_cpu_load_factor: Option<u32>,
+    exclusion_path_count: Option<usize>,
+    added_this_run: &'a [String],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MmAgentSnapshotEntry {
+    memory_compression: bool,
+    page_combining: bool,
+    application_launch_prefetching: bool,
+    #[serde(rename = "operationAPI")]
+    operation_api: bool,
+    #[serde(rename = "maxOperationAPIFiles")]
+    max_operation_api_files: u64,
+}
 
 pub fn is_valid_msi_guid(s: &str) -> bool {
     let b = s.trim().as_bytes();
@@ -150,8 +183,11 @@ pub(super) fn apply_system_tuning(
     errors: &mut Vec<String>,
 ) {
     let snap_path = maint_core::OutPaths::new(out_dir).elevated_snapshot();
-    let mut snap_obj =
-        read_json_no_bom::<Value>(&snap_path).unwrap_or_else(|_| json!({ "schema": 1 }));
+    let mut snap_obj = read_json_no_bom::<Value>(&snap_path).unwrap_or_else(|_| {
+        let mut m = Map::new();
+        m.insert("schema".to_owned(), Value::from(1u32));
+        Value::Object(m)
+    });
     let mut snap_touched = false;
 
     if plan.optimize_dev_drive_defender || !plan.extra_exclusions.is_empty() {
@@ -180,32 +216,30 @@ pub(super) fn apply_system_tuning(
         }
         let mut dev_drives = serde_json::Map::new();
         for v in query_volumes_devdrive_info() {
-            dev_drives.insert(
-                v.drive_letter.clone(),
-                json!({
-                    "filesystem": v.filesystem,
-                    "fileSystemType": v.file_system_type,
-                    "volumeFlags": v.volume_flags,
-                    "healthStatus": v.health_status,
-                    "isDevDrive": v.is_dev_drive,
-                }),
-            );
+            if let Ok(entry) = maint_core::to_json_value(DevDriveSnapshotEntry {
+                filesystem: &v.filesystem,
+                file_system_type: v.file_system_type,
+                volume_flags: v.volume_flags,
+                health_status: v.health_status,
+                is_dev_drive: v.is_dev_drive,
+            }) {
+                dev_drives.insert(v.drive_letter.clone(), entry);
+            }
         }
         let def = query_defender_telemetry();
         if let Some(m) = snap_obj.as_object_mut() {
-            m.insert("schema".to_owned(), json!(1));
-            m.insert("ts".to_owned(), json!(now_iso_utc()));
+            m.insert("schema".to_owned(), Value::from(1u32));
+            m.insert("ts".to_owned(), Value::String(now_iso_utc()));
             m.insert("devDrives".to_owned(), Value::Object(dev_drives));
-            m.insert(
-                "defender".to_owned(),
-                json!({
-                    "rtpEnabled": def.rtp_enabled,
-                    "devDriveProtection": def.dev_drive_protection,
-                    "scanAvgCpuLoadFactor": def.scan_avg_cpu_factor,
-                    "exclusionPathCount": def.exclusion_paths_count,
-                    "addedThisRun": excls,
-                }),
-            );
+            if let Ok(entry) = maint_core::to_json_value(DefenderSnapshotEntry {
+                rtp_enabled: def.rtp_enabled,
+                dev_drive_protection: def.dev_drive_protection,
+                scan_avg_cpu_load_factor: def.scan_avg_cpu_factor,
+                exclusion_path_count: def.exclusion_paths_count,
+                added_this_run: &excls,
+            }) {
+                m.insert("defender".to_owned(), entry);
+            }
         }
         snap_touched = true;
         executed.push(format!("OptimizeDevDriveDefender:count={}", excls.len()));
@@ -218,19 +252,18 @@ pub(super) fn apply_system_tuning(
         if plan.tune_memory_agent {
             let mm_agent_val = query_mmagent_status();
             if let Some(m) = snap_obj.as_object_mut() {
-                m.insert("schema".to_owned(), json!(1));
-                m.insert("ts".to_owned(), json!(now_iso_utc()));
-                if let Some(ma) = mm_agent_val {
-                    m.insert(
-                        "mmAgent".to_owned(),
-                        json!({
-                            "memoryCompression": ma.memory_compression,
-                            "pageCombining": ma.page_combining,
-                            "applicationLaunchPrefetching": ma.application_launch_prefetching,
-                            "operationAPI": ma.operation_api,
-                            "maxOperationAPIFiles": ma.max_operation_api_files,
-                        }),
-                    );
+                m.insert("schema".to_owned(), Value::from(1u32));
+                m.insert("ts".to_owned(), Value::String(now_iso_utc()));
+                if let Some(ma) = mm_agent_val
+                    && let Ok(entry) = maint_core::to_json_value(MmAgentSnapshotEntry {
+                        memory_compression: ma.memory_compression,
+                        page_combining: ma.page_combining,
+                        application_launch_prefetching: ma.application_launch_prefetching,
+                        operation_api: ma.operation_api,
+                        max_operation_api_files: ma.max_operation_api_files,
+                    })
+                {
+                    m.insert("mmAgent".to_owned(), entry);
                 }
                 if !mm_reg_val.is_null() {
                     m.insert("mmReg".to_owned(), mm_reg_val);

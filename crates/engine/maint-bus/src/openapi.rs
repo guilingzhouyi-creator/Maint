@@ -1,12 +1,44 @@
 //! OpenAPI 3.1.0 specification builder and `OnceLock<Arc<str>>` cache for Open Telemetry Bus routes.
 
+use super::openapi_schema::{
+    AnyProp, BearerScheme, ConstVal, EnumStringSchema, ErrorEnvelopeProps, ErrorEnvelopeSchema,
+    GenericOp, McpReqProps, McpReqSchema, McpRespProps, McpRespSchema, MediaContent,
+    OpenApiComponents, OpenApiDoc, OpenApiInfo, OpenApiSchemas, OpenApiServer, PropType,
+    RequestBodySpec, SchemaKind, SchemaRef, SecurityReq, SecuritySchemes, SimpleResponse,
+    TypeSchema, TypedParam,
+};
 use crate::PushRuntimeState;
 use maint_protocol::strings::{MCP_HEADER_METHOD, MCP_HEADER_NAME, MCP_HEADER_PROTOCOL_VERSION};
 use maint_protocol::{OPEN_BUS_ROUTES, SUPPORTED_MCP_VERSIONS};
-use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
-fn openapi_schema_for_content_type(content_type: &str) -> Value {
+const fn type_schema(schema_type: &'static str) -> SchemaKind<'static> {
+    SchemaKind::Type(TypeSchema { schema_type })
+}
+
+const fn prop(prop_type: &'static str) -> PropType {
+    PropType {
+        prop_type,
+        const_val: None,
+    }
+}
+
+const fn typed_param<'a>(
+    name: &'a str,
+    location: &'static str,
+    required: bool,
+    schema_type: &'static str,
+) -> TypedParam<'a> {
+    TypedParam {
+        name,
+        location,
+        required,
+        schema: type_schema(schema_type),
+    }
+}
+
+fn openapi_schema_type(content_type: &str) -> &'static str {
     let ct = content_type.trim().to_ascii_lowercase();
     if ct.starts_with("application/openmetrics-text")
         || ct.starts_with("application/yaml")
@@ -14,75 +46,246 @@ fn openapi_schema_for_content_type(content_type: &str) -> Value {
         || ct.starts_with("application/x-ndjson")
         || ct.starts_with("text/plain")
     {
-        json!({ "type": "string" })
+        "string"
     } else {
-        json!({ "type": "object" })
+        "object"
+    }
+}
+
+fn json_ref_content(
+    ref_path: &'static str,
+) -> BTreeMap<&'static str, MediaContent<SchemaKind<'static>>> {
+    BTreeMap::from([(
+        "application/json",
+        MediaContent {
+            schema: SchemaKind::Ref(SchemaRef { ref_path }),
+        },
+    )])
+}
+
+fn error_401_response() -> SimpleResponse {
+    SimpleResponse {
+        description: "Unauthorized",
+        content: Some(json_ref_content("#/components/schemas/MaintErrorEnvelope")),
+    }
+}
+
+fn mcp_post_op(summary: &str) -> GenericOp<'_> {
+    let req_content = BTreeMap::from([(
+        "application/json",
+        MediaContent {
+            schema: SchemaRef {
+                ref_path: "#/components/schemas/McpJsonRpcRequest",
+            },
+        },
+    )]);
+    let responses = BTreeMap::from([
+        (
+            "200",
+            SimpleResponse {
+                description: "JSON-RPC response or Streamable HTTP SSE stream",
+                content: None,
+            },
+        ),
+        (
+            "202",
+            SimpleResponse {
+                description: "JSON-RPC notification accepted",
+                content: None,
+            },
+        ),
+        (
+            "400",
+            SimpleResponse {
+                description: "Invalid JSON-RPC, header mismatch (-32020), or unsupported protocol version (-32022)",
+                content: Some(json_ref_content("#/components/schemas/MaintErrorEnvelope")),
+            },
+        ),
+        ("401", error_401_response()),
+        (
+            "403",
+            SimpleResponse {
+                description: "Forbidden Host, Origin, or Audience",
+                content: None,
+            },
+        ),
+    ]);
+    GenericOp {
+        operation_id: "mcpPost",
+        summary,
+        parameters: vec![
+            TypedParam {
+                name: MCP_HEADER_PROTOCOL_VERSION,
+                location: "header",
+                required: true,
+                schema: SchemaKind::EnumStr(EnumStringSchema {
+                    schema_type: "string",
+                    values: &SUPPORTED_MCP_VERSIONS,
+                }),
+            },
+            typed_param(MCP_HEADER_METHOD, "header", true, "string"),
+            typed_param(MCP_HEADER_NAME, "header", false, "string"),
+            typed_param("Idempotency-Key", "header", false, "string"),
+            typed_param("X-Maint-Audience", "header", false, "string"),
+        ],
+        request_body: Some(RequestBodySpec {
+            required: true,
+            content: req_content,
+        }),
+        responses,
+    }
+}
+
+fn mcp_get_op(summary: &str) -> GenericOp<'_> {
+    let sse = BTreeMap::from([(
+        "text/event-stream",
+        MediaContent {
+            schema: type_schema("string"),
+        },
+    )]);
+    let responses = BTreeMap::from([
+        (
+            "200",
+            SimpleResponse {
+                description: "MCP JSON-RPC 2.0 Server-Sent Events stream (event: message)",
+                content: Some(sse),
+            },
+        ),
+        (
+            "406",
+            SimpleResponse {
+                description: "Accept: text/event-stream required",
+                content: None,
+            },
+        ),
+    ]);
+    GenericOp {
+        operation_id: "mcpStream",
+        summary,
+        parameters: vec![
+            TypedParam {
+                name: MCP_HEADER_PROTOCOL_VERSION,
+                location: "header",
+                required: false,
+                schema: SchemaKind::EnumStr(EnumStringSchema {
+                    schema_type: "string",
+                    values: &SUPPORTED_MCP_VERSIONS,
+                }),
+            },
+            typed_param("Last-Event-ID", "header", false, "integer"),
+            typed_param("X-Maint-Audience", "header", false, "string"),
+        ],
+        request_body: None,
+        responses,
+    }
+}
+
+fn simple_get_op<'a>(
+    operation_id: &'a str,
+    summary: &'a str,
+    content_type: &'static str,
+    parameters: Vec<TypedParam<'a>>,
+) -> GenericOp<'a> {
+    let ok_content = BTreeMap::from([(
+        content_type,
+        MediaContent {
+            schema: type_schema(openapi_schema_type(content_type)),
+        },
+    )]);
+    let responses = BTreeMap::from([
+        (
+            "200",
+            SimpleResponse {
+                description: "OK",
+                content: Some(ok_content),
+            },
+        ),
+        ("401", error_401_response()),
+    ]);
+    GenericOp {
+        operation_id,
+        summary,
+        parameters,
+        request_body: None,
+        responses,
+    }
+}
+
+fn build_components() -> OpenApiComponents {
+    OpenApiComponents {
+        security_schemes: SecuritySchemes {
+            bearer_auth: BearerScheme {
+                scheme_type: "http",
+                scheme: "bearer",
+                description: "Per-boot loopback bearer token stored in telemetry-push-token.txt",
+            },
+        },
+        schemas: OpenApiSchemas {
+            maint_error_envelope: ErrorEnvelopeSchema {
+                schema_type: "object",
+                required: &[
+                    "ok",
+                    "exitCode",
+                    "errorCode",
+                    "message",
+                    "retryable",
+                    "hint",
+                ],
+                properties: ErrorEnvelopeProps {
+                    ok: PropType {
+                        prop_type: "boolean",
+                        const_val: Some(ConstVal::Bool(false)),
+                    },
+                    exit_code: prop("integer"),
+                    error_code: prop("string"),
+                    message: prop("string"),
+                    retryable: prop("boolean"),
+                    hint: prop("string"),
+                    trace_id: prop("string"),
+                    op_id: prop("string"),
+                },
+            },
+            mcp_json_rpc_request: McpReqSchema {
+                schema_type: "object",
+                required: &["jsonrpc", "method"],
+                properties: McpReqProps {
+                    jsonrpc: PropType {
+                        prop_type: "string",
+                        const_val: Some(ConstVal::Str("2.0")),
+                    },
+                    id: AnyProp,
+                    method: prop("string"),
+                    params: prop("object"),
+                },
+            },
+            mcp_json_rpc_response: McpRespSchema {
+                schema_type: "object",
+                required: &["jsonrpc", "id"],
+                properties: McpRespProps {
+                    jsonrpc: PropType {
+                        prop_type: "string",
+                        const_val: Some(ConstVal::Str("2.0")),
+                    },
+                    id: AnyProp,
+                    result: prop("object"),
+                    error: prop("object"),
+                },
+            },
+        },
     }
 }
 
 /// Build the OpenAPI 3.1.0 specification JSON string for the given server base URL.
 #[must_use]
 pub fn build_open_bus_openapi_3_1_json(base_ep: &str) -> String {
-    let mut paths = serde_json::Map::new();
+    let mut paths: BTreeMap<&str, BTreeMap<&'static str, GenericOp<'_>>> = BTreeMap::new();
     for spec in &OPEN_BUS_ROUTES {
         if spec.path == "/mcp" {
-            let entry = paths
-                .entry(spec.path.to_owned())
-                .or_insert_with(|| json!({}));
-            if let Some(obj) = entry.as_object_mut() {
-                if spec.method == "POST" {
-                    obj.insert(
-                        "post".to_owned(),
-                        json!({
-                            "operationId": "mcpPost",
-                            "summary": spec.summary,
-                            "parameters": [
-                                { "name": MCP_HEADER_PROTOCOL_VERSION, "in": "header", "required": true, "schema": { "type": "string", "enum": SUPPORTED_MCP_VERSIONS } },
-                                { "name": MCP_HEADER_METHOD, "in": "header", "required": true, "schema": { "type": "string" } },
-                                { "name": MCP_HEADER_NAME, "in": "header", "required": false, "schema": { "type": "string" } },
-                                { "name": "Idempotency-Key", "in": "header", "required": false, "schema": { "type": "string" } },
-                                { "name": "X-Maint-Audience", "in": "header", "required": false, "schema": { "type": "string" } }
-                            ],
-                            "requestBody": {
-                                "required": true,
-                                "content": {
-                                    "application/json": {
-                                        "schema": { "$ref": "#/components/schemas/McpJsonRpcRequest" }
-                                    }
-                                }
-                            },
-                            "responses": {
-                                "200": { "description": "JSON-RPC response or Streamable HTTP SSE stream" },
-                                "202": { "description": "JSON-RPC notification accepted" },
-                                "400": { "description": "Invalid JSON-RPC, header mismatch (-32020), or unsupported protocol version (-32022)", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MaintErrorEnvelope" } } } },
-                                "401": { "description": "Unauthorized", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MaintErrorEnvelope" } } } },
-                                "403": { "description": "Forbidden Host, Origin, or Audience" }
-                            }
-                        }),
-                    );
-                } else if spec.method == "GET" {
-                    obj.insert(
-                        "get".to_owned(),
-                        json!({
-                            "operationId": "mcpStream",
-                            "summary": spec.summary,
-                            "parameters": [
-                                { "name": MCP_HEADER_PROTOCOL_VERSION, "in": "header", "required": false, "schema": { "type": "string", "enum": SUPPORTED_MCP_VERSIONS } },
-                                { "name": "Last-Event-ID", "in": "header", "required": false, "schema": { "type": "integer" } },
-                                { "name": "X-Maint-Audience", "in": "header", "required": false, "schema": { "type": "string" } }
-                            ],
-                            "responses": {
-                                "200": {
-                                    "description": "MCP JSON-RPC 2.0 Server-Sent Events stream (event: message)",
-                                    "content": {
-                                        "text/event-stream": { "schema": { "type": "string" } }
-                                    }
-                                },
-                                "406": { "description": "Accept: text/event-stream required" }
-                            }
-                        }),
-                    );
-                }
+            let entry = paths.entry(spec.path).or_default();
+            if spec.method == "POST" {
+                entry.insert("post", mcp_post_op(spec.summary));
+            } else if spec.method == "GET" {
+                entry.insert("get", mcp_get_op(spec.summary));
             }
             continue;
         }
@@ -106,34 +309,16 @@ pub fn build_open_bus_openapi_3_1_json(base_ep: &str) -> String {
             .and_then(|(_, rest)| rest.strip_suffix('}'))
         {
             for name in q_part.split(',').filter(|s| !s.is_empty()) {
-                params.push(json!({
-                    "name": name,
-                    "in": "query",
-                    "required": false,
-                    "schema": { "type": "string" }
-                }));
+                params.push(typed_param(name, "query", false, "string"));
             }
         }
-        let body_schema = openapi_schema_for_content_type(spec.content_type);
-        let mut op = json!({
-            "operationId": spec.key,
-            "summary": spec.summary,
-            "responses": {
-                "200": {
-                    "description": "OK",
-                    "content": {
-                        spec.content_type: { "schema": body_schema }
-                    }
-                },
-                "401": { "description": "Unauthorized", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MaintErrorEnvelope" } } } }
-            }
-        });
-        if !params.is_empty()
-            && let Some(m) = op.as_object_mut()
-        {
-            m.insert("parameters".to_owned(), Value::Array(params));
-        }
-        paths.insert(spec.path.to_owned(), json!({ "get": op }));
+        paths.insert(
+            spec.path,
+            BTreeMap::from([(
+                "get",
+                simple_get_op(spec.key, spec.summary, spec.content_type, params),
+            )]),
+        );
     }
     for (canon_path, op_id, summary, q_params) in [
         (
@@ -155,93 +340,29 @@ pub fn build_open_bus_openapi_3_1_json(base_ep: &str) -> String {
             &["window", "hours"][..],
         ),
     ] {
-        paths.entry(canon_path.to_owned()).or_insert_with(|| {
-            let params: Vec<Value> = q_params
+        paths.entry(canon_path).or_insert_with(|| {
+            let params = q_params
                 .iter()
-                .map(|name| {
-                    json!({
-                        "name": name,
-                        "in": "query",
-                        "required": false,
-                        "schema": { "type": "string" }
-                    })
-                })
+                .map(|name| typed_param(name, "query", false, "string"))
                 .collect();
-            let mut op = json!({
-                "operationId": op_id,
-                "summary": summary,
-                "responses": {
-                    "200": {
-                        "description": "OK",
-                        "content": { "application/json": { "schema": { "type": "object" } } }
-                    },
-                    "401": { "description": "Unauthorized", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MaintErrorEnvelope" } } } }
-                }
-            });
-            if !params.is_empty()
-                && let Some(m) = op.as_object_mut()
-            {
-                m.insert("parameters".to_owned(), Value::Array(params));
-            }
-            json!({ "get": op })
+            BTreeMap::from([(
+                "get",
+                simple_get_op(op_id, summary, "application/json", params),
+            )])
         });
     }
-    let doc = json!({
-        "openapi": "3.1.0",
-        "info": {
-            "title": "Maint Open Telemetry Bus",
-            "version": env!("CARGO_PKG_VERSION"),
-            "description": "Headless loopback HTTP/1.1 + SSE + stateless Streamable MCP (2026-07-28) observability and AI Agent interaction API."
+    let doc = OpenApiDoc {
+        openapi: "3.1.0",
+        info: OpenApiInfo {
+            title: "Maint Open Telemetry Bus",
+            version: env!("CARGO_PKG_VERSION"),
+            description: "Headless loopback HTTP/1.1 + SSE + stateless Streamable MCP (2026-07-28) observability and AI Agent interaction API.",
         },
-        "servers": [{ "url": base_ep }],
-        "security": [{ "bearerAuth": [] }],
-        "paths": Value::Object(paths),
-        "components": {
-            "securitySchemes": {
-                "bearerAuth": {
-                    "type": "http",
-                    "scheme": "bearer",
-                    "description": "Per-boot loopback bearer token stored in telemetry-push-token.txt"
-                }
-            },
-            "schemas": {
-                "MaintErrorEnvelope": {
-                    "type": "object",
-                    "required": ["ok", "exitCode", "errorCode", "message", "retryable", "hint"],
-                    "properties": {
-                        "ok": { "type": "boolean", "const": false },
-                        "exitCode": { "type": "integer" },
-                        "errorCode": { "type": "string" },
-                        "message": { "type": "string" },
-                        "retryable": { "type": "boolean" },
-                        "hint": { "type": "string" },
-                        "traceId": { "type": "string" },
-                        "opId": { "type": "string" }
-                    }
-                },
-                "McpJsonRpcRequest": {
-                    "type": "object",
-                    "required": ["jsonrpc", "method"],
-                    "properties": {
-                        "jsonrpc": { "type": "string", "const": "2.0" },
-                        "id": {},
-                        "method": { "type": "string" },
-                        "params": { "type": "object" }
-                    }
-                },
-                "McpJsonRpcResponse": {
-                    "type": "object",
-                    "required": ["jsonrpc", "id"],
-                    "properties": {
-                        "jsonrpc": { "type": "string", "const": "2.0" },
-                        "id": {},
-                        "result": { "type": "object" },
-                        "error": { "type": "object" }
-                    }
-                }
-            }
-        }
-    });
+        servers: [OpenApiServer { url: base_ep }],
+        security: [SecurityReq { bearer_auth: [] }],
+        paths,
+        components: build_components(),
+    };
     serde_json::to_string(&doc).unwrap_or_else(|_| "{}".to_owned())
 }
 

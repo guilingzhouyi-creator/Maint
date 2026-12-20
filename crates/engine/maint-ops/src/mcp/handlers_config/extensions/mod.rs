@@ -10,8 +10,8 @@ use maint_observe::adapters::resolve_effective_adapters_for_home;
 #[cfg(windows)]
 use maint_observe::discovery::discover_suggested_extensions;
 use maint_observe::session_lifecycle::evaluate_session_lifecycle_due;
-use serde_json::json;
 
+mod dto;
 mod list_ops;
 mod mutate;
 mod mutate_lists;
@@ -147,26 +147,26 @@ pub(crate) fn handle_maint_extensions(
     let home = maint_core::host_user_dirs().home;
 
     match action {
-        "list" | "show" => Ok(json!({
-            "ok": true,
-            "extensionsExposure": current_pol.mcp.extensions_exposure,
-            "agentAdapters": current_pol.agent_adapters,
-            "customMeasures": current_pol.custom_measures,
-            "customProjectMarkers": current_pol.custom_project_markers,
-            "blindspotVendorSafelistExtra": current_pol.blindspot_vendor_safelist_extra,
-            "devDriveSkipDirsExtra": current_pol.dev_drive_skip_dirs_extra,
-            "components": {
-                "memoryBridge": current_pol.memory_bridge,
-                "contextGovernance": current_pol.context_governance,
-                "inferenceGovernance": current_pol.inference_governance,
-                "sessionGovernance": current_pol.session_governance,
-                "sessionAutoLifecycle": current_pol.session_governance.auto_lifecycle,
-                "subagentGc": current_pol.session_governance.subagent_gc,
-                "agentStorageGovernance": current_pol.agent_storage_governance,
-                "telemetryDigest": current_obs.telemetry_digest,
+        "list" | "show" => Ok(maint_core::to_json_value(dto::ExtensionsListReply {
+            ok: true,
+            extensions_exposure: &current_pol.mcp.extensions_exposure,
+            agent_adapters: &current_pol.agent_adapters,
+            custom_measures: &current_pol.custom_measures,
+            custom_project_markers: &current_pol.custom_project_markers,
+            blindspot_vendor_safelist_extra: &current_pol.blindspot_vendor_safelist_extra,
+            dev_drive_skip_dirs_extra: &current_pol.dev_drive_skip_dirs_extra,
+            components: dto::ExtensionsComponentsOut {
+                memory_bridge: &current_pol.memory_bridge,
+                context_governance: &current_pol.context_governance,
+                inference_governance: &current_pol.inference_governance,
+                session_governance: &current_pol.session_governance,
+                session_auto_lifecycle: &current_pol.session_governance.auto_lifecycle,
+                subagent_gc: &current_pol.session_governance.subagent_gc,
+                agent_storage_governance: &current_pol.agent_storage_governance,
+                telemetry_digest: &current_obs.telemetry_digest,
             },
-            "detectedPreset": current_pol.session_governance.detected_lifecycle_preset(),
-        })),
+            detected_preset: current_pol.session_governance.detected_lifecycle_preset(),
+        })?),
         "get_session_lifecycle" => {
             let lifecycle_status = evaluate_session_lifecycle_due(out_dir, &current_pol);
             let roam_app = maint_core::host_user_dirs().config_dir;
@@ -176,30 +176,33 @@ pub(crate) fn handle_maint_extensions(
                 &roam_app,
                 Some(main_dir),
             );
-            Ok(json!({
-                "ok": true,
-                "action": action,
-                "detectedPreset": current_pol.session_governance.detected_lifecycle_preset(),
-                "lifecycleStatus": lifecycle_status,
-                "sessionGovernance": current_pol.session_governance,
-                "autoLifecycle": current_pol.session_governance.auto_lifecycle,
-                "subagentGc": current_pol.session_governance.subagent_gc,
-                "adapterOverrides": current_pol.session_governance.adapter_overrides,
-                "effectiveAdapters": effective_adapters,
-                "agentStorageGovernance": current_pol.agent_storage_governance,
-                "memoryBridge": current_pol.memory_bridge,
-            }))
+            Ok(maint_core::to_json_value(dto::GetSessionLifecycleReply {
+                ok: true,
+                action,
+                detected_preset: current_pol.session_governance.detected_lifecycle_preset(),
+                lifecycle_status,
+                session_governance: &current_pol.session_governance,
+                auto_lifecycle: &current_pol.session_governance.auto_lifecycle,
+                subagent_gc: &current_pol.session_governance.subagent_gc,
+                adapter_overrides: &current_pol.session_governance.adapter_overrides,
+                effective_adapters,
+                agent_storage_governance: &current_pol.agent_storage_governance,
+                memory_bridge: &current_pol.memory_bridge,
+            })?)
         }
         "get_subagent_gc" => {
             let lifecycle_status = evaluate_session_lifecycle_due(out_dir, &current_pol);
-            Ok(json!({
-                "ok": true,
-                "action": action,
-                "subagentGc": current_pol.session_governance.subagent_gc,
-                "resolvedMode": current_pol.session_governance.subagent_gc.resolved_mode(),
-                "resolvedMinAgeDays": current_pol.session_governance.subagent_gc.resolved_min_age_days(),
-                "lifecycleStatus": lifecycle_status,
-            }))
+            Ok(maint_core::to_json_value(dto::GetSubagentGcReply {
+                ok: true,
+                action,
+                subagent_gc: &current_pol.session_governance.subagent_gc,
+                resolved_mode: current_pol.session_governance.subagent_gc.resolved_mode(),
+                resolved_min_age_days: current_pol
+                    .session_governance
+                    .subagent_gc
+                    .resolved_min_age_days(),
+                lifecycle_status,
+            })?)
         }
         "list_session_presets" => session_preview::list_session_presets(&current_pol, action),
         "preview_session_lifecycle" => session_preview::handle_preview_session_lifecycle(
@@ -300,23 +303,24 @@ fn handle_discover_optional(
             main_dir,
             current_pol.resolved_dev_drive().as_deref(),
         );
-        Ok(json!({
-            "ok": true,
-            "discovered": discovered,
-            "configuredAdapterCount": current_pol.agent_adapters.len(),
-            "configuredMeasureCount": current_pol.custom_measures.len(),
-        }))
+        Ok(maint_core::to_json_value(dto::DiscoverOptionalReply {
+            ok: true,
+            supported: None,
+            discovered,
+            configured_adapter_count: current_pol.agent_adapters.len(),
+            configured_measure_count: current_pol.custom_measures.len(),
+        })?)
     }
     #[cfg(not(windows))]
     {
         let _ = (home, main_dir);
-        Ok(json!({
-            "ok": true,
-            "supported": false,
-            "discovered": [],
-            "configuredAdapterCount": current_pol.agent_adapters.len(),
-            "configuredMeasureCount": current_pol.custom_measures.len(),
-        }))
+        Ok(maint_core::to_json_value(dto::DiscoverOptionalReply {
+            ok: true,
+            supported: Some(false),
+            discovered: &[] as &[()],
+            configured_adapter_count: current_pol.agent_adapters.len(),
+            configured_measure_count: current_pol.custom_measures.len(),
+        })?)
     }
 }
 
@@ -365,17 +369,22 @@ fn handle_apply_discovered(
         let hot_reload = if mutated {
             signal_hot_reload(main_dir)
         } else {
-            json!({ "user": false, "sys": false })
+            maint_core::to_json_value(dto::ReloadFalse {
+                user: false,
+                sys: false,
+            })
+            .unwrap_or(Value::Null)
         };
-        Ok(json!({
-            "ok": true,
-            "action": "apply_discovered",
-            "dryRun": !mutated,
-            "persisted": persisted,
-            "policyLocalPath": local_path.display().to_string(),
-            "discovered": discovered,
-            "hotReloadSignaled": hot_reload,
-        }))
+        Ok(maint_core::to_json_value(dto::ApplyDiscoveredReply {
+            ok: true,
+            supported: None,
+            action: "apply_discovered",
+            dry_run: !mutated,
+            persisted,
+            policy_local_path: Some(local_path.display().to_string()),
+            discovered,
+            hot_reload_signaled: Some(hot_reload),
+        })?)
     }
     #[cfg(not(windows))]
     {
@@ -387,13 +396,15 @@ fn handle_apply_discovered(
             local_path,
             default_dry_run,
         );
-        Ok(json!({
-            "ok": true,
-            "supported": false,
-            "action": "apply_discovered",
-            "dryRun": true,
-            "persisted": false,
-            "discovered": [],
-        }))
+        Ok(maint_core::to_json_value(dto::ApplyDiscoveredReply {
+            ok: true,
+            supported: Some(false),
+            action: "apply_discovered",
+            dry_run: true,
+            persisted: false,
+            policy_local_path: None,
+            discovered: &[] as &[()],
+            hot_reload_signaled: None,
+        })?)
     }
 }

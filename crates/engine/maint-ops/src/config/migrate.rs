@@ -1,3 +1,4 @@
+use super::dto::{ConfigMigrateReply, MigratedFileEntry};
 use super::infra::{commit_high_il_file_ops, write_config_backup_in_out_dir};
 use crate::governance_gate::{OpsMutationGateReq, authorize_ops_mutation_req};
 use maint_core::config::catalog::{
@@ -8,8 +9,8 @@ use maint_core::config::catalog::{
 use maint_core::config_plane::global_config_plane_pool;
 use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::sync::read_json_no_bom;
-use maint_core::{AccessTier, Result};
-use serde_json::{Map, Value, json};
+use maint_core::{AccessTier, Result, to_json_value};
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
 const DEAD_LOGGING_LEGACY_KEYS: &[&str] =
@@ -49,7 +50,7 @@ fn migrate_rule_action_tiers(
         if let Some(old_tier) = rec.get("actionTier").and_then(Value::as_str)
             && let Some(new_tier) = map_legacy_action_tier(old_tier)
         {
-            rec.insert("actionTier".to_owned(), json!(new_tier));
+            rec.insert("actionTier".to_owned(), Value::String(new_tier.to_owned()));
             updated += 1;
         }
     }
@@ -64,7 +65,7 @@ fn migrate_governance_profile_value(val: &mut Value) -> Vec<String> {
         return changes;
     };
     if obj.get("schemaVersion").and_then(Value::as_u64) == Some(4) {
-        obj.insert("schemaVersion".to_owned(), json!(5));
+        obj.insert("schemaVersion".to_owned(), Value::from(5u32));
         changes.push("schemaVersion:4->5".to_owned());
     }
     changes
@@ -81,7 +82,7 @@ fn migrate_policy_value(val: &mut Value, is_base: bool) -> Vec<String> {
             .and_then(Value::as_str)
             .is_some_and(|v| v.trim().starts_with("4."))
     {
-        obj.insert("version".to_owned(), json!("5.0.0"));
+        obj.insert("version".to_owned(), Value::String("5.0.0".to_owned()));
         changes.push("version:4.x->5.0.0".to_owned());
     }
     if let Some(th) = obj.get_mut("thresholds").and_then(Value::as_object_mut) {
@@ -121,7 +122,7 @@ fn migrate_policy_value(val: &mut Value, is_base: bool) -> Vec<String> {
                 _ => None,
             };
             if let Some(next_prof) = mapped {
-                mcp.insert("profile".to_owned(), json!(next_prof));
+                mcp.insert("profile".to_owned(), Value::String(next_prof.to_owned()));
                 changes.push(format!("mcp.profile:{prof}->{next_prof}"));
             }
         }
@@ -158,7 +159,10 @@ fn migrate_logging_value(val: &mut Value) -> Vec<String> {
             _ => None,
         };
         if let Some(next_win) = mapped {
-            td.insert("default_window".to_owned(), json!(next_win));
+            td.insert(
+                "default_window".to_owned(),
+                Value::String(next_win.to_owned()),
+            );
             changes.push(format!("telemetryDigest.default_window:{win}->{next_win}"));
         }
     }
@@ -194,7 +198,7 @@ pub fn config_migrate_v4_to_v5(
 
     let mut writes: Vec<(PathBuf, String)> = Vec::new();
     let mut removals: Vec<PathBuf> = Vec::new();
-    let mut migrated_files: Vec<Value> = Vec::new();
+    let mut migrated_files: Vec<MigratedFileEntry> = Vec::new();
     let mut backups: Vec<String> = Vec::new();
     let mutated = !dry_run && approve;
 
@@ -214,10 +218,10 @@ pub fn config_migrate_v4_to_v5(
                 }
                 let pretty = format!("{}\n", maint_core::to_pretty_json(&val)?);
                 writes.push((p.clone(), pretty));
-                migrated_files.push(json!({
-                    "path": p.display().to_string(),
-                    "changes": changes,
-                }));
+                migrated_files.push(MigratedFileEntry {
+                    path: p.display().to_string(),
+                    changes,
+                });
             }
         }
     }
@@ -233,10 +237,10 @@ pub fn config_migrate_v4_to_v5(
                 }
                 let pretty = format!("{}\n", maint_core::to_pretty_json(&val)?);
                 writes.push((p.clone(), pretty));
-                migrated_files.push(json!({
-                    "path": p.display().to_string(),
-                    "changes": changes,
-                }));
+                migrated_files.push(MigratedFileEntry {
+                    path: p.display().to_string(),
+                    changes,
+                });
             }
         }
     }
@@ -252,10 +256,10 @@ pub fn config_migrate_v4_to_v5(
                 }
                 let pretty = format!("{}\n", maint_core::to_pretty_json(&val)?);
                 writes.push((p.clone(), pretty));
-                migrated_files.push(json!({
-                    "path": p.display().to_string(),
-                    "changes": changes,
-                }));
+                migrated_files.push(MigratedFileEntry {
+                    path: p.display().to_string(),
+                    changes,
+                });
             }
         }
     }
@@ -274,10 +278,10 @@ pub fn config_migrate_v4_to_v5(
                 }
                 let pretty = format!("{}\n", maint_core::to_pretty_json(&val)?);
                 writes.push((p.clone(), pretty));
-                migrated_files.push(json!({
-                    "path": p.display().to_string(),
-                    "changes": changes,
-                }));
+                migrated_files.push(MigratedFileEntry {
+                    path: p.display().to_string(),
+                    changes,
+                });
             }
         }
     }
@@ -292,10 +296,12 @@ pub fn config_migrate_v4_to_v5(
         let pretty = format!("{}\n", maint_core::to_pretty_json(&val)?);
         writes.push((canon_docs.clone(), pretty));
         removals.push(legacy_docs);
-        migrated_files.push(json!({
-            "path": canon_docs.display().to_string(),
-            "changes": [format!("rename:{FILE_DOCS_CONTRACT_DOT_JSON}->{FILE_DOCS_CONTRACT_JSON}")],
-        }));
+        migrated_files.push(MigratedFileEntry {
+            path: canon_docs.display().to_string(),
+            changes: vec![format!(
+                "rename:{FILE_DOCS_CONTRACT_DOT_JSON}->{FILE_DOCS_CONTRACT_JSON}"
+            )],
+        });
     }
 
     let has_changes = !writes.is_empty() || !removals.is_empty();
@@ -317,15 +323,16 @@ pub fn config_migrate_v4_to_v5(
         let _ = global_config_plane_pool().force_reload(main_dir);
     }
 
-    Ok(json!({
-        "ok": true,
-        "action": "migrate_v4_to_v5",
-        "configDir": cfg_dir.display().to_string(),
-        "dryRun": !mutated,
-        "persisted": mutated && has_changes,
-        "usedUac": used_uac,
-        "migratedCount": migrated_files.len(),
-        "migratedFiles": migrated_files,
-        "backups": backups,
-    }))
+    let migrated_count = migrated_files.len();
+    Ok(to_json_value(ConfigMigrateReply {
+        ok: true,
+        action: "migrate_v4_to_v5",
+        config_dir: cfg_dir.display().to_string(),
+        dry_run: !mutated,
+        persisted: mutated && has_changes,
+        used_uac,
+        migrated_count,
+        migrated_files,
+        backups,
+    })?)
 }

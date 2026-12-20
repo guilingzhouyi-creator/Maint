@@ -1,3 +1,4 @@
+use super::dto::ConfigSplitLocalReply;
 use super::infra::{
     commit_high_il_file_ops, record_config_mutation_event, write_config_backup_in_out_dir,
 };
@@ -11,9 +12,9 @@ use maint_core::pool::{
     apply_json_pointer_value, read_json_pointer_value, remove_json_pointer_value,
 };
 use maint_core::sync::read_json_no_bom;
-use maint_core::{AccessTier, HomePaths, Policy, Result};
+use maint_core::{AccessTier, HomePaths, Policy, Result, to_json_value};
 use maint_governance::{GovernancePresetId, SecurityGovernanceProfile};
-use serde_json::{Value, json};
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
 pub const HOST_LOCAL_POLICY_POINTERS: &[&str] = &[
@@ -278,7 +279,7 @@ pub fn config_split_local(main_dir: &Path, dry_run: bool, approve: bool) -> Resu
     let base_val = if base_p.is_file() {
         read_json_no_bom(&base_p)?
     } else {
-        json!({})
+        Value::Object(Map::new())
     };
     let local_val = load_overlay_json(&local_p)?;
     let mut next_base_val = base_val;
@@ -333,17 +334,17 @@ pub fn config_split_local(main_dir: &Path, dry_run: bool, approve: bool) -> Resu
         );
     }
 
-    Ok(json!({
-        "ok": true,
-        "dryRun": !will_persist,
-        "persisted": will_persist && base_changed,
-        "usedUac": used_uac,
-        "requiresApprove": !will_persist && base_changed,
-        "basePath": base_p.display().to_string(),
-        "localPath": local_p.display().to_string(),
-        "movedKeys": moved_keys,
-        "preservedLocalKeys": skipped_already_overridden,
-        "baseChanged": base_changed,
-        "localChanged": local_changed,
-    }))
+    Ok(to_json_value(ConfigSplitLocalReply {
+        ok: true,
+        dry_run: !will_persist,
+        persisted: will_persist && base_changed,
+        used_uac,
+        requires_approve: !will_persist && base_changed,
+        base_path: base_p.display().to_string(),
+        local_path: local_p.display().to_string(),
+        moved_keys,
+        preserved_local_keys: skipped_already_overridden,
+        base_changed,
+        local_changed,
+    })?)
 }

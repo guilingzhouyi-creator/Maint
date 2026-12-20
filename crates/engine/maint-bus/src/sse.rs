@@ -5,12 +5,64 @@ use maint_core::sync::read_json_no_bom;
 use maint_core::{OutPaths, now_iso_utc};
 use maint_observe::telemetry_digest::{MaintTelemetryDigestV1, read_push_stream_since};
 use maint_protocol::strings::MCP_HEADER_PROTOCOL_VERSION;
-use serde_json::json;
+use serde::Serialize;
 use std::io::Write;
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SseConnectedEvent<'a, K: Serialize> {
+    specversion: &'static str,
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    time: String,
+    seq: u64,
+    endpoint: Option<String>,
+    pipe_name: Option<String>,
+    type_filters: &'a [String],
+    latest_kpis: Option<K>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SseOverrunEvent {
+    specversion: &'static str,
+    #[serde(rename = "type")]
+    event_type: &'static str,
+    time: String,
+    expected_seq: u64,
+    observed_seq: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct McpLogNotifData<'a> {
+    event_type: &'a str,
+    seq: u64,
+    time: &'a str,
+}
+
+#[derive(Serialize)]
+struct McpLogNotifParams<'a> {
+    level: &'static str,
+    logger: &'static str,
+    data: McpLogNotifData<'a>,
+}
+
+#[derive(Serialize)]
+struct McpJsonRpcNotif<P: Serialize> {
+    jsonrpc: &'static str,
+    method: &'static str,
+    params: P,
+}
+
+#[derive(Serialize)]
+struct McpResourceUpdatedParams<'a> {
+    uri: &'a str,
+}
 
 const MAX_SSE_CLIENTS: usize = 8;
 const SSE_BATCH_LIMIT: usize = 64;
@@ -68,16 +120,16 @@ pub(super) fn serve_sse_stream(
         )
         .ok()
         .map(|d| d.kpis);
-        let handshake = serde_json::to_string(&json!({
-            "specversion": "1.0",
-            "type": "dev.maint.telemetry.connected.v1",
-            "time": now_iso_utc(),
-            "seq": shared.latest_seq.load(Ordering::Relaxed),
-            "endpoint": ep,
-            "pipeName": pipe,
-            "typeFilters": type_filters,
-            "latestKpis": cached_kpis,
-        }))
+        let handshake = serde_json::to_string(&SseConnectedEvent {
+            specversion: "1.0",
+            event_type: "dev.maint.telemetry.connected.v1",
+            time: now_iso_utc(),
+            seq: shared.latest_seq.load(Ordering::Relaxed),
+            endpoint: ep,
+            pipe_name: pipe,
+            type_filters,
+            latest_kpis: cached_kpis,
+        })
         .unwrap_or_default();
         let frame = format!("event: dev.maint.telemetry.connected.v1\ndata: {handshake}\n\n");
         if stream.write_all(frame.as_bytes()).is_err() {
@@ -112,13 +164,13 @@ pub(super) fn serve_sse_stream(
                     && prev_cursor > 0
                     && first.maintseq > prev_cursor.saturating_add(1)
                 {
-                    let overrun = serde_json::to_string(&json!({
-                        "specversion": "1.0",
-                        "type": "dev.maint.telemetry.overrun.v1",
-                        "time": now_iso_utc(),
-                        "expectedSeq": prev_cursor.saturating_add(1),
-                        "observedSeq": first.maintseq,
-                    }))
+                    let overrun = serde_json::to_string(&SseOverrunEvent {
+                        specversion: "1.0",
+                        event_type: "dev.maint.telemetry.overrun.v1",
+                        time: now_iso_utc(),
+                        expected_seq: prev_cursor.saturating_add(1),
+                        observed_seq: first.maintseq,
+                    })
                     .unwrap_or_default();
                     let overrun_frame =
                         format!("event: dev.maint.telemetry.overrun.v1\ndata: {overrun}\n\n");
@@ -238,19 +290,19 @@ pub(super) fn serve_mcp_sse_stream(
             for ev in frames {
                 cursor = cursor.max(ev.maintseq);
                 emitted_any = true;
-                let rpc_notif = json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/message",
-                    "params": {
-                        "level": "info",
-                        "logger": "maint.open_bus",
-                        "data": {
-                            "eventType": ev.event_type,
-                            "seq": ev.maintseq,
-                            "time": ev.time,
-                        }
-                    }
-                });
+                let rpc_notif = McpJsonRpcNotif {
+                    jsonrpc: "2.0",
+                    method: "notifications/message",
+                    params: McpLogNotifParams {
+                        level: "info",
+                        logger: "maint.open_bus",
+                        data: McpLogNotifData {
+                            event_type: &ev.event_type,
+                            seq: ev.maintseq,
+                            time: &ev.time,
+                        },
+                    },
+                };
                 let seq = shared.mcp_sse_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 if let Ok(line) = serde_json::to_string(&rpc_notif) {
                     if let Ok(mut q) = shared.mcp_sse_replay.lock() {
@@ -267,11 +319,13 @@ pub(super) fn serve_mcp_sse_stream(
                 }
             }
             if emitted_any {
-                let res_notif = json!({
-                    "jsonrpc": "2.0",
-                    "method": "notifications/resources/updated",
-                    "params": { "uri": maint_protocol::strings::URI_TELEMETRY_PUSH_STREAM }
-                });
+                let res_notif = McpJsonRpcNotif {
+                    jsonrpc: "2.0",
+                    method: "notifications/resources/updated",
+                    params: McpResourceUpdatedParams {
+                        uri: maint_protocol::strings::URI_TELEMETRY_PUSH_STREAM,
+                    },
+                };
                 let seq = shared.mcp_sse_seq.fetch_add(1, Ordering::AcqRel) + 1;
                 if let Ok(line) = serde_json::to_string(&res_notif) {
                     if let Ok(mut q) = shared.mcp_sse_replay.lock() {

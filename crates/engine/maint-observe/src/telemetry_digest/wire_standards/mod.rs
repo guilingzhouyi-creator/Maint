@@ -2,6 +2,7 @@ pub mod contracts;
 pub mod openmetrics;
 pub mod otlp_events;
 pub mod otlp_metrics;
+mod otlp_types;
 
 pub use contracts::{
     TELEMETRY_JSON_SCHEMA_2020_12_STR, build_telemetry_asyncapi_3_1,

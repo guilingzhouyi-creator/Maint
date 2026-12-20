@@ -7,9 +7,50 @@ use crate::http_io::{
 };
 use maint_core::store::RollingStore;
 use maint_core::{OutPaths, StreamFrameKind, new_op_id};
-use serde_json::json;
+use serde::Serialize;
 use std::io::Write;
 use std::net::TcpStream;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamJsonReply<'a, T: Serialize> {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verdict: Option<&'a str>,
+    count: usize,
+    total: usize,
+    limit: usize,
+    has_more: bool,
+    next_cursor: Option<&'a str>,
+    items: &'a [T],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogsStreamMeta<'a> {
+    route: &'static str,
+    verdict: &'a str,
+    total: usize,
+    cursor: usize,
+    limit: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryStreamMeta {
+    route: &'static str,
+    total: usize,
+    after_seq: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct StreamSummary<'a> {
+    ok: bool,
+    emitted: usize,
+    has_more: bool,
+    next_cursor: Option<&'a str>,
+}
 
 pub(crate) fn handle_logs_stream(
     stream: &mut TcpStream,
@@ -57,16 +98,16 @@ pub(crate) fn handle_logs_stream(
                 write_json_response(
                     stream,
                     "200 OK",
-                    &json!({
-                        "ok": true,
-                        "verdict": an.triage_verdict,
-                        "count": slice.len(),
-                        "total": total,
-                        "limit": limit,
-                        "hasMore": next_cursor.is_some(),
-                        "nextCursor": next_cursor,
-                        "items": slice,
-                    }),
+                    &StreamJsonReply {
+                        ok: true,
+                        verdict: Some(&an.triage_verdict),
+                        count: slice.len(),
+                        total,
+                        limit,
+                        has_more: next_cursor.is_some(),
+                        next_cursor: next_cursor.as_deref(),
+                        items: slice,
+                    },
                     cors_origin,
                 );
             } else if write_chunked_ndjson_head(stream, cors_origin) {
@@ -77,13 +118,13 @@ pub(crate) fn handle_logs_stream(
                     &op_id,
                     &mut seq,
                     StreamFrameKind::Meta,
-                    &json!({
-                        "route": "/v1/streams/logs",
-                        "verdict": an.triage_verdict,
-                        "total": total,
-                        "cursor": start,
-                        "limit": limit,
-                    }),
+                    &LogsStreamMeta {
+                        route: "/v1/streams/logs",
+                        verdict: &an.triage_verdict,
+                        total,
+                        cursor: start,
+                        limit,
+                    },
                 );
                 for item in slice {
                     if !write_ndjson_frame_chunk(
@@ -101,12 +142,12 @@ pub(crate) fn handle_logs_stream(
                     &op_id,
                     &mut seq,
                     StreamFrameKind::Summary,
-                    &json!({
-                        "ok": true,
-                        "emitted": slice.len(),
-                        "hasMore": next_cursor.is_some(),
-                        "nextCursor": next_cursor,
-                    }),
+                    &StreamSummary {
+                        ok: true,
+                        emitted: slice.len(),
+                        has_more: next_cursor.is_some(),
+                        next_cursor: next_cursor.as_deref(),
+                    },
                 );
                 let _ = stream.write_all(b"0\r\n\r\n");
                 let _ = stream.flush();
@@ -155,15 +196,16 @@ pub(crate) fn handle_audit_history_stream(
         write_json_response(
             stream,
             "200 OK",
-            &json!({
-                "ok": true,
-                "count": slice.len(),
-                "total": total,
-                "limit": limit,
-                "hasMore": next_cursor.is_some(),
-                "nextCursor": next_cursor,
-                "items": slice,
-            }),
+            &StreamJsonReply {
+                ok: true,
+                verdict: None,
+                count: slice.len(),
+                total,
+                limit,
+                has_more: next_cursor.is_some(),
+                next_cursor: next_cursor.as_deref(),
+                items: slice,
+            },
             cors_origin,
         );
     } else if write_chunked_ndjson_head(stream, cors_origin) {
@@ -174,7 +216,11 @@ pub(crate) fn handle_audit_history_stream(
             &op_id,
             &mut seq,
             StreamFrameKind::Meta,
-            &json!({ "route": "/v1/streams/audit-history", "total": total, "afterSeq": start }),
+            &HistoryStreamMeta {
+                route: "/v1/streams/audit-history",
+                total,
+                after_seq: start,
+            },
         );
         for item in slice {
             if !write_ndjson_frame_chunk(stream, &op_id, &mut seq, StreamFrameKind::Item, item) {
@@ -186,12 +232,12 @@ pub(crate) fn handle_audit_history_stream(
             &op_id,
             &mut seq,
             StreamFrameKind::Summary,
-            &json!({
-                "ok": true,
-                "emitted": slice.len(),
-                "hasMore": next_cursor.is_some(),
-                "nextCursor": next_cursor,
-            }),
+            &StreamSummary {
+                ok: true,
+                emitted: slice.len(),
+                has_more: next_cursor.is_some(),
+                next_cursor: next_cursor.as_deref(),
+            },
         );
         let _ = stream.write_all(b"0\r\n\r\n");
         let _ = stream.flush();

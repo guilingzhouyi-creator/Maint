@@ -14,8 +14,50 @@ use maint_observe::clean_catalog::{
 use maint_observe::facade::{CapabilitiesInput, build_capabilities_payload as build_cap_facade};
 #[cfg(windows)]
 use maint_observe::probe_engine::{discover_autogc_candidate_paths, preview_mcp_probe};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::path::{Path, PathBuf};
+
+#[cfg(not(windows))]
+#[derive(Serialize)]
+struct UnsupportedPlatformReply {
+    ok: bool,
+    supported: bool,
+    platform: &'static str,
+    reason: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistAutogcPathsReply<'a, R: Serialize> {
+    ok: bool,
+    dry_run: bool,
+    persisted: bool,
+    policy_local_path: String,
+    custom_autogc_rules: &'a [R],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ZonesListSummaryReply<'a, Z: Serialize, R: Serialize, A: Serialize> {
+    ok: bool,
+    effective_zone_count: usize,
+    effective_rule_count: usize,
+    custom_zones: &'a [Z],
+    custom_rules: &'a [R],
+    custom_autogc_rules: &'a [A],
+}
+
+#[derive(Serialize)]
+struct DiscoverAutogcReply<S: Serialize> {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    supported: Option<bool>,
+    count: usize,
+    suggestions: S,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    platform: Option<&'static str>,
+}
 
 #[cfg(windows)]
 pub use maint_win32::{discover_resident_daemons, trigger_daemon_reload_and_verify};
@@ -108,12 +150,12 @@ pub fn trigger_daemon_reload_and_verify(
     _main_dir: &Path,
     _out_dir: &Path,
 ) -> maint_core::error::Result<Value> {
-    Ok(json!({
-        "ok": true,
-        "supported": false,
-        "platform": maint_core::platform_ports().identity.id,
-        "reason": "resident daemon hot-reload requires native daemon adapter",
-    }))
+    Ok(maint_core::to_json_value(UnsupportedPlatformReply {
+        ok: true,
+        supported: false,
+        platform: maint_core::platform_ports().identity.id,
+        reason: "resident daemon hot-reload requires native daemon adapter",
+    })?)
 }
 
 /// Read live Open Bus `(telemetryPushEndpoint, telemetryPipeName)` from `daemon-user-state.json`.
@@ -218,13 +260,13 @@ fn persist_autogc_paths_if_approved(
     if mutated {
         let _ = crate::config::signal_daemons_reload_json(main_dir, pol);
     }
-    Ok(json!({
-        "ok": true,
-        "dryRun": !mutated,
-        "persisted": mutated,
-        "policyLocalPath": local_p.display().to_string(),
-        "customAutogcRules": next_ag,
-    }))
+    Ok(maint_core::to_json_value(PersistAutogcPathsReply {
+        ok: true,
+        dry_run: !mutated,
+        persisted: mutated,
+        policy_local_path: local_p.display().to_string(),
+        custom_autogc_rules: next_ag,
+    })?)
 }
 
 pub fn execute_zones_op(
@@ -249,14 +291,14 @@ pub fn execute_zones_op(
                     + pol.registered_zones.len(),
                 pol.registered_rules.len(),
             );
-            json!({
-                "ok": true,
-                "effectiveZoneCount": zone_cnt,
-                "effectiveRuleCount": rule_cnt,
-                "customZones": pol.registered_zones,
-                "customRules": pol.registered_rules,
-                "customAutogcRules": pol.registered_autogc_paths,
-            })
+            maint_core::to_json_value(ZonesListSummaryReply {
+                ok: true,
+                effective_zone_count: zone_cnt,
+                effective_rule_count: rule_cnt,
+                custom_zones: &pol.registered_zones,
+                custom_rules: &pol.registered_rules,
+                custom_autogc_rules: &pol.registered_autogc_paths,
+            })?
         }
         ZonesOp::Probe {
             path,
@@ -282,34 +324,37 @@ pub fn execute_zones_op(
             #[cfg(not(windows))]
             {
                 let _ = (path, mode, min_age_days);
-                json!({
-                    "ok": false,
-                    "supported": false,
-                    "platform": maint_core::platform_ports().identity.id,
-                    "reason": "zone probe requires full-scanners platform adapter",
-                })
+                maint_core::to_json_value(UnsupportedPlatformReply {
+                    ok: false,
+                    supported: false,
+                    platform: maint_core::platform_ports().identity.id,
+                    reason: "zone probe requires full-scanners platform adapter",
+                })?
             }
         }
         ZonesOp::DiscoverAutogc { limit } => {
             #[cfg(windows)]
             {
                 let suggestions = discover_autogc_candidate_paths(&pol, limit);
-                json!({
-                    "ok": true,
-                    "count": suggestions.len(),
-                    "suggestions": suggestions,
-                })
+                let count = suggestions.len();
+                maint_core::to_json_value(DiscoverAutogcReply {
+                    ok: true,
+                    supported: None,
+                    count,
+                    suggestions,
+                    platform: None,
+                })?
             }
             #[cfg(not(windows))]
             {
                 let _ = limit;
-                json!({
-                    "ok": true,
-                    "supported": false,
-                    "count": 0,
-                    "suggestions": [],
-                    "platform": maint_core::platform_ports().identity.id,
-                })
+                maint_core::to_json_value(DiscoverAutogcReply {
+                    ok: true,
+                    supported: Some(false),
+                    count: 0,
+                    suggestions: &[] as &[()],
+                    platform: Some(maint_core::platform_ports().identity.id),
+                })?
             }
         }
         ZonesOp::RegisterAutogc { json_file } => {

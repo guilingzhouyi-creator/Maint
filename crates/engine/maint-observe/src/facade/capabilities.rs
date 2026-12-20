@@ -5,7 +5,8 @@ use crate::clean_catalog::{effective_recognition_zones, effective_registered_rul
 use crate::discovery::probe_capabilities;
 use maint_core::sync::read_json_no_bom;
 use maint_core::{HomePaths, OutPaths};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -193,15 +194,84 @@ pub fn build_capabilities_payload(input: &CapabilitiesInput<'_>) -> Value {
         None
     };
     let running_ver = env!("CARGO_PKG_VERSION");
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RunningBinaryDrift<'a> {
+        running_version: &'static str,
+        disk_pe_version: &'a str,
+        restart_required: bool,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ConfigsPresent {
+        policy: bool,
+        policy_local: bool,
+        network: bool,
+        network_local: bool,
+        logging_policy: bool,
+        logging_policy_local: bool,
+        catalog_overrides_local: bool,
+        third_party_extensions: bool,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CatalogCounts {
+        constraint_count: usize,
+        cleanup_rule_count: usize,
+        autogc_rule_count: usize,
+        active_agent_adapters: usize,
+        recognition_zone_count: usize,
+        registered_rule_count: usize,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct ProtocolCaps {
+        formats: &'static [&'static str],
+        exit_codes: &'static [i32],
+        mcp_serve_supported: bool,
+        mcp_profiles: &'static [&'static str],
+        mcp_resources_supported: bool,
+        mcp_prompts_supported: bool,
+        plan_rollback_supported: bool,
+    }
+
+    #[derive(Serialize)]
+    struct McpSnippet {
+        command: String,
+        args: [String; 3],
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CapabilitiesPayload<'a, P, C> {
+        ok: bool,
+        version: &'static str,
+        running_binary_drift: Option<RunningBinaryDrift<'a>>,
+        admin: bool,
+        maint_home: String,
+        out_dir: String,
+        home_source: &'a str,
+        initialized: bool,
+        platform: P,
+        capabilities: C,
+        configs_present: ConfigsPresent,
+        catalogs: CatalogCounts,
+        protocol: ProtocolCaps,
+        open_bus: Value,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mcp_snippet: Option<McpSnippet>,
+    }
+
     let running_drift = disk_pe_ver
         .as_deref()
         .filter(|dv| *dv != running_ver)
-        .map(|dv| {
-            json!({
-                "runningVersion": running_ver,
-                "diskPeVersion": dv,
-                "restartRequired": true,
-            })
+        .map(|dv| RunningBinaryDrift {
+            running_version: running_ver,
+            disk_pe_version: dv,
+            restart_required: true,
         });
 
     #[cfg(all(windows, feature = "full-scanners"))]
@@ -215,57 +285,57 @@ pub fn build_capabilities_payload(input: &CapabilitiesInput<'_>) -> Value {
         0usize,
     );
 
-    let mut payload = json!({
-        "ok": true,
-        "version": running_ver,
-        "runningBinaryDrift": running_drift,
-        "admin": maint_core::privilege_port().is_elevated(),
-        "maintHome": main_dir.display().to_string(),
-        "outDir": out_dir.display().to_string(),
-        "homeSource": input.home_source,
-        "initialized": input.initialized,
-        "platform": maint_core::platform_ports().capability_summary(),
-        "capabilities": cap,
-        "configsPresent": {
-            "policy": hp.policy().is_file(),
-            "policyLocal": hp.policy_local().is_file(),
-            "network": hp.network().is_file(),
-            "networkLocal": hp.network_local().is_file(),
-            "loggingPolicy": hp.logging_policy().is_file(),
-            "loggingPolicyLocal": hp.logging_policy_local().is_file(),
-            "catalogOverridesLocal": hp.catalog_overrides_local().is_file(),
-            "thirdPartyExtensions": op.third_party_extensions().is_file(),
-        },
-        "catalogs": {
-            "constraintCount": constraint_count,
-            "cleanupRuleCount": cleanup_rule_count,
-            "autogcRuleCount": autogc_rule_count,
-            "activeAgentAdapters": adapter_count,
-            "recognitionZoneCount": effective_zone_count,
-            "registeredRuleCount": effective_rule_count,
-        },
-        "protocol": {
-            "formats": ["json", "jsonl", "md", "human"],
-            "exitCodes": [0, 1, 10, 20, 30, 130],
-            "mcpServeSupported": true,
-            "mcpProfiles": ["core", "standard", "full"],
-            "mcpResourcesSupported": true,
-            "mcpPromptsSupported": true,
-            "planRollbackSupported": true,
-        },
-        "openBus": open_bus,
+    let main_dir_str = main_dir.display().to_string();
+    let mcp_snippet = input.include_mcp_snippet.then(|| McpSnippet {
+        command: exe_str,
+        args: [
+            "--home".to_owned(),
+            main_dir_str.clone(),
+            "mcp-serve".to_owned(),
+        ],
     });
-    if input.include_mcp_snippet
-        && let Some(obj) = payload.as_object_mut()
-    {
-        obj.insert(
-            "mcpSnippet".to_owned(),
-            json!({
-                "command": exe_str,
-                "args": ["--home", main_dir.display().to_string(), "mcp-serve"]
-            }),
-        );
-    }
+    let payload = maint_core::to_json_value(CapabilitiesPayload {
+        ok: true,
+        version: running_ver,
+        running_binary_drift: running_drift,
+        admin: maint_core::privilege_port().is_elevated(),
+        maint_home: main_dir_str,
+        out_dir: out_dir.display().to_string(),
+        home_source: input.home_source,
+        initialized: input.initialized,
+        platform: maint_core::platform_ports().capability_summary(),
+        capabilities: cap,
+        configs_present: ConfigsPresent {
+            policy: hp.policy().is_file(),
+            policy_local: hp.policy_local().is_file(),
+            network: hp.network().is_file(),
+            network_local: hp.network_local().is_file(),
+            logging_policy: hp.logging_policy().is_file(),
+            logging_policy_local: hp.logging_policy_local().is_file(),
+            catalog_overrides_local: hp.catalog_overrides_local().is_file(),
+            third_party_extensions: op.third_party_extensions().is_file(),
+        },
+        catalogs: CatalogCounts {
+            constraint_count,
+            cleanup_rule_count,
+            autogc_rule_count,
+            active_agent_adapters: adapter_count,
+            recognition_zone_count: effective_zone_count,
+            registered_rule_count: effective_rule_count,
+        },
+        protocol: ProtocolCaps {
+            formats: &["json", "jsonl", "md", "human"],
+            exit_codes: &[0, 1, 10, 20, 30, 130],
+            mcp_serve_supported: true,
+            mcp_profiles: &["core", "standard", "full"],
+            mcp_resources_supported: true,
+            mcp_prompts_supported: true,
+            plan_rollback_supported: true,
+        },
+        open_bus,
+        mcp_snippet,
+    })
+    .unwrap_or(Value::Null);
     if let Ok(mut guard) = CAPABILITIES_CACHE.lock() {
         *guard = Some(CachedCapabilitiesSnap {
             key: cache_key,

@@ -1,0 +1,12 @@
+id: no-json-macro-in-wire-contracts
+language: Rust
+severity: error
+message: "Avoid dynamic `serde_json::json!()` macro in wire-contract and OTLP builder modules; use typed `#[derive(Serialize)]` structs or static JSON assets."
+note: "See `maint-observe/src/telemetry_digest/wire_standards/` for the zero-macro typed serializer pattern."
+files:
+  - "crates/engine/maint-observe/src/telemetry_digest/wire_standards/**/*.rs"
+ignores:
+  - "**/tests.rs"
+  - "**/tests/**/*.rs"
+rule:
+  pattern: json!($$$)

@@ -1,9 +1,10 @@
-use super::otlp_metrics::{otlp_attr, otlp_resource_attributes};
+use super::otlp_metrics::otlp_resource;
+use super::otlp_types::{OtlpResource, OtlpScope};
 use maint_core::logging::{LogLevel, parse_utc_datetime};
 use maint_core::redaction::{anomaly_domain, redact_text_cow};
 use maint_core::store::read_tail_lines;
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::path::Path;
 
 #[derive(Deserialize)]
@@ -41,12 +42,106 @@ struct OtlpRawLogRow<'a> {
     source_scope: &'a str,
 }
 
+#[derive(Serialize)]
+struct OwnedOtlpStringVal {
+    #[serde(rename = "stringValue")]
+    string_value: String,
+}
+
+#[derive(Serialize)]
+struct OwnedOtlpAttr {
+    key: &'static str,
+    value: OwnedOtlpStringVal,
+}
+
+#[inline]
+fn owned_attr(key: &'static str, val: &str) -> OwnedOtlpAttr {
+    OwnedOtlpAttr {
+        key,
+        value: OwnedOtlpStringVal {
+            string_value: val.to_owned(),
+        },
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OtlpLogRecord {
+    time_unix_nano: String,
+    severity_number: u64,
+    severity_text: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trace_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    span_id: Option<String>,
+    body: OwnedOtlpStringVal,
+    attributes: Vec<OwnedOtlpAttr>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OtlpScopeLogs {
+    scope: OtlpScope<'static>,
+    log_records: Vec<OtlpLogRecord>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OtlpResourceLogs {
+    resource: OtlpResource<'static>,
+    scope_logs: [OtlpScopeLogs; 1],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OtlpLogsRequest {
+    resource_logs: [OtlpResourceLogs; 1],
+}
+
+#[derive(Serialize)]
+struct OtlpSpanStatus {
+    code: u8,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OtlpSpan {
+    trace_id: String,
+    span_id: String,
+    name: String,
+    kind: u8,
+    start_time_unix_nano: String,
+    end_time_unix_nano: String,
+    attributes: [OwnedOtlpAttr; 4],
+    status: OtlpSpanStatus,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OtlpScopeSpans {
+    scope: OtlpScope<'static>,
+    spans: Vec<OtlpSpan>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OtlpResourceSpans {
+    resource: OtlpResource<'static>,
+    scope_spans: [OtlpScopeSpans; 1],
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OtlpTracesRequest {
+    resource_spans: Vec<OtlpResourceSpans>,
+}
+
 fn collect_otlp_log_records(
     out_dir: &Path,
     main_dir: &Path,
     hours: i64,
     limit: usize,
-) -> Vec<Value> {
+) -> Vec<OtlpLogRecord> {
     let cfg = maint_core::cached_logging_policy(main_dir);
     let jsonl_p = maint_core::OutPaths::new(out_dir)
         .logs_dir()
@@ -89,38 +184,35 @@ fn collect_otlp_log_records(
         };
 
         let mut attrs = vec![
-            otlp_attr("maint.component", row.component),
-            otlp_attr("maint.event", row.event),
-            otlp_attr("maint.op_id", row.op_id),
-            otlp_attr("maint.domain", dom),
+            owned_attr("maint.component", row.component),
+            owned_attr("maint.event", row.event),
+            owned_attr("maint.op_id", row.op_id),
+            owned_attr("maint.domain", dom),
         ];
         if let Some(sig) = row.sig_id {
-            attrs.push(otlp_attr("maint.sig_id", sig));
+            attrs.push(owned_attr("maint.sig_id", sig));
         }
         if let Some(outc) = row.outcome {
-            attrs.push(otlp_attr("maint.outcome", outc));
+            attrs.push(owned_attr("maint.outcome", outc));
         }
         if let Some(pid) = row.parent_op_id {
-            attrs.push(otlp_attr("maint.parent_op_id", pid));
+            attrs.push(owned_attr("maint.parent_op_id", pid));
         }
 
-        let time_nano = dt.to_unix_nanos().to_string();
-        let mut rec = serde_json::Map::new();
-        rec.insert("timeUnixNano".to_owned(), json!(time_nano));
-        rec.insert("severityNumber".to_owned(), json!(sev_num));
-        rec.insert("severityText".to_owned(), json!(parsed_lvl.as_str()));
-        if let Some(tid) = row.trace_id.filter(|s| !s.is_empty()) {
-            rec.insert("traceId".to_owned(), json!(tid));
-        }
-        if let Some(sid) = row.span_id.filter(|s| !s.is_empty()) {
-            rec.insert("spanId".to_owned(), json!(sid));
-        }
-        rec.insert(
-            "body".to_owned(),
-            json!({ "stringValue": clean_msg.as_ref() }),
-        );
-        rec.insert("attributes".to_owned(), Value::Array(attrs));
-        records.push(Value::Object(rec));
+        records.push(OtlpLogRecord {
+            time_unix_nano: dt.to_unix_nanos().to_string(),
+            severity_number: sev_num,
+            severity_text: parsed_lvl.as_str(),
+            trace_id: row
+                .trace_id
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            span_id: row.span_id.filter(|s| !s.is_empty()).map(ToOwned::to_owned),
+            body: OwnedOtlpStringVal {
+                string_value: clean_msg.into_owned(),
+            },
+            attributes: attrs,
+        });
         if records.len() >= max_rows {
             break;
         }
@@ -132,20 +224,19 @@ fn collect_otlp_log_records(
 /// Build an OpenTelemetry OTLP/HTTP JSON (`v1` `ExportLogsServiceRequest`) payload from central JSONL records.
 #[must_use]
 pub fn build_otlp_logs_json(out_dir: &Path, main_dir: &Path, hours: i64, limit: usize) -> Value {
-    json!({
-        "resourceLogs": [{
-            "resource": {
-                "attributes": otlp_resource_attributes(),
-            },
-            "scopeLogs": [{
-                "scope": {
-                    "name": "maint_core::logging",
-                    "version": env!("CARGO_PKG_VERSION"),
+    let req = OtlpLogsRequest {
+        resource_logs: [OtlpResourceLogs {
+            resource: otlp_resource(),
+            scope_logs: [OtlpScopeLogs {
+                scope: OtlpScope {
+                    name: "maint_core::logging",
+                    version: env!("CARGO_PKG_VERSION"),
                 },
-                "logRecords": collect_otlp_log_records(out_dir, main_dir, hours, limit),
-            }]
-        }]
-    })
+                log_records: collect_otlp_log_records(out_dir, main_dir, hours, limit),
+            }],
+        }],
+    };
+    maint_core::to_json_value(req).unwrap_or(Value::Null)
 }
 
 /// Build an OpenTelemetry OTLP/HTTP JSON `ExportTraceServiceRequest` strictly from real trace/span records
@@ -159,11 +250,14 @@ pub fn build_otlp_traces_json(out_dir: &Path, main_dir: &Path, hours: i64, limit
     let max_spans = limit.clamp(1, 256);
     let lines = read_tail_lines(&jsonl_p, max_spans.saturating_mul(6).max(256));
     if lines.is_empty() {
-        return json!({ "resourceSpans": [] });
+        return maint_core::to_json_value(OtlpTracesRequest {
+            resource_spans: Vec::new(),
+        })
+        .unwrap_or(Value::Null);
     }
     let cutoff =
         maint_core::UtcTimestamp::now() - maint_core::TimeDelta::hours(hours.clamp(1, 24 * 30));
-    let mut spans: Vec<Value> = Vec::new();
+    let mut spans: Vec<OtlpSpan> = Vec::new();
     for raw in lines.into_iter().rev() {
         if spans.len() >= max_spans || raw.trim().is_empty() {
             continue;
@@ -203,38 +297,40 @@ pub fn build_otlp_traces_json(out_dir: &Path, main_dir: &Path, hours: i64, limit
         } else {
             anomaly_domain(row.component, row.message)
         };
-        spans.push(json!({
-            "traceId": tid,
-            "spanId": sid,
-            "name": format!("{dom}.{}", row.event),
-            "kind": 1,
-            "startTimeUnixNano": start_ns.to_string(),
-            "endTimeUnixNano": end_ns.to_string(),
-            "attributes": [
-                otlp_attr("maint.domain", dom),
-                otlp_attr("maint.level", row.level),
-                otlp_attr("maint.op_id", row.op_id),
-                otlp_attr("maint.source_scope", row.source_scope),
+        spans.push(OtlpSpan {
+            trace_id: tid.to_owned(),
+            span_id: sid.to_owned(),
+            name: format!("{dom}.{}", row.event),
+            kind: 1,
+            start_time_unix_nano: start_ns.to_string(),
+            end_time_unix_nano: end_ns.to_string(),
+            attributes: [
+                owned_attr("maint.domain", dom),
+                owned_attr("maint.level", row.level),
+                owned_attr("maint.op_id", row.op_id),
+                owned_attr("maint.source_scope", row.source_scope),
             ],
-            "status": { "code": status_code }
-        }));
+            status: OtlpSpanStatus { code: status_code },
+        });
     }
     if spans.is_empty() {
-        return json!({ "resourceSpans": [] });
+        return maint_core::to_json_value(OtlpTracesRequest {
+            resource_spans: Vec::new(),
+        })
+        .unwrap_or(Value::Null);
     }
     spans.reverse();
-    json!({
-        "resourceSpans": [{
-            "resource": {
-                "attributes": otlp_resource_attributes(),
-            },
-            "scopeSpans": [{
-                "scope": {
-                    "name": "maint.telemetry.traces",
-                    "version": env!("CARGO_PKG_VERSION")
+    let req = OtlpTracesRequest {
+        resource_spans: vec![OtlpResourceSpans {
+            resource: otlp_resource(),
+            scope_spans: [OtlpScopeSpans {
+                scope: OtlpScope {
+                    name: "maint.telemetry.traces",
+                    version: env!("CARGO_PKG_VERSION"),
                 },
-                "spans": spans
-            }]
-        }]
-    })
+                spans,
+            }],
+        }],
+    };
+    maint_core::to_json_value(req).unwrap_or(Value::Null)
 }

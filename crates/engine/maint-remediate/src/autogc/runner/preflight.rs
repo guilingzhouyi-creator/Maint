@@ -1,3 +1,6 @@
+use super::report_types::{
+    AutoGcDeferredDrives, AutoGcDeferredSummary, AutoGcTotalMs, empty_obj, to_val,
+};
 use super::{
     AutoGcCandidate, AutoGcOpts, AutoGcReport, dev_vol_free_from_list, dev_vol_size_from_list,
 };
@@ -20,7 +23,6 @@ use maint_win32::memory_pdh::{
     ProcessTableSoA, query_power_and_idle_status, snapshot_processes_soa,
 };
 use maint_win32::usn_journal::UsnJournalHead;
-use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -156,20 +158,22 @@ pub(super) fn check_boot_quiet_or_hw_guard(
                     mode: mode_tag.to_owned(),
                     duration_sec: round_n(sw.elapsed().as_secs_f64(), 1),
                     watermark,
-                    active_processes: json!({}),
-                    drives: json!({
-                        "systemFreeGb": c_free,
-                        "devFreeGb": r_free.unwrap_or(0.0),
-                        "devUsedGb": r_used,
+                    active_processes: empty_obj(),
+                    drives: to_val(&AutoGcDeferredDrives {
+                        system_free_gb: c_free,
+                        dev_free_gb: r_free.unwrap_or(0.0),
+                        dev_used_gb: r_used,
                     }),
                     dev_drive_breakdown_gb: BTreeMap::new(),
                     total_reclaimable_gb: 0.0,
-                    pre_scan_summary: json!({}),
-                    triage: json!({}),
-                    summary: json!({ "deferred": true }),
+                    pre_scan_summary: empty_obj(),
+                    triage: empty_obj(),
+                    summary: to_val(&AutoGcDeferredSummary { deferred: true }),
                     context_audit: None,
                     sidecar_paths: String::new(),
-                    timings_ms: json!({ "totalMs": sw.elapsed().as_millis() as u64 }),
+                    timings_ms: to_val(&AutoGcTotalMs {
+                        total_ms: sw.elapsed().as_millis() as u64,
+                    }),
                     deferred_reason: Some(reason_str),
                     candidates: Vec::new(),
                     executed: Vec::new(),

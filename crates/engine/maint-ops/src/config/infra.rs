@@ -1,11 +1,11 @@
+use super::dto::{ConfigMutationEventData, DaemonReloadSignalReply};
 use super::targets::ConfigTargetKind;
 use maint_core::config::catalog::FILE_UAC_PLAN_JSON;
 use maint_core::config_plane::global_config_plane_pool;
 use maint_core::logging::{LogLevel, MaintEvent, TraceScope, new_op_id};
 use maint_core::pool::global_logging_policy_cache;
 use maint_core::sync::write_atomic_utf8;
-use maint_core::{MaintError, OutPaths, Policy, Result};
-use serde_json::json;
+use maint_core::{MaintError, OutPaths, Policy, Result, to_json_value};
 use std::path::{Path, PathBuf};
 
 pub fn invalidate_target_cache(main_dir: &Path, target: ConfigTargetKind, _base_path: &Path) {
@@ -84,7 +84,12 @@ fn is_sandbox_temp_dir(path: &Path) -> bool {
 pub fn signal_daemons_reload_json(main_dir: &Path, policy: &Policy) -> serde_json::Value {
     let _ = global_config_plane_pool().force_reload(main_dir);
     if is_sandbox_temp_dir(main_dir) {
-        return json!({ "user": false, "sys": false, "sandboxSkipped": true });
+        return to_json_value(DaemonReloadSignalReply {
+            user: false,
+            sys: false,
+            sandbox_skipped: true,
+        })
+        .unwrap_or(serde_json::Value::Null);
     }
     #[cfg(windows)]
     let (user, sys) = maint_win32::daemon_rt::signal_daemons_reload(policy);
@@ -93,7 +98,12 @@ pub fn signal_daemons_reload_json(main_dir: &Path, policy: &Policy) -> serde_jso
         let _ = policy;
         (false, false)
     };
-    json!({ "user": user, "sys": sys })
+    to_json_value(DaemonReloadSignalReply {
+        user,
+        sys,
+        sandbox_skipped: false,
+    })
+    .unwrap_or(serde_json::Value::Null)
 }
 
 pub fn record_config_mutation_event(
@@ -124,20 +134,18 @@ pub fn record_config_mutation_event(
         .snapshot_for(main_dir)
         .map(|s| s.generations)
         .unwrap_or_default();
-    let data = json!({
-        "target": target.id(),
-        "domain": domain.map_or_else(
-            || target.default_domain_id(),
-            maint_core::config_plane::ConfigDomainId::id
-        ),
-        "pointer": if pointer.is_empty() { "/" } else { pointer },
-        "generations": snap_gens,
-    });
     let dom_str = domain.map_or_else(
         || target.default_domain_id(),
         maint_core::config_plane::ConfigDomainId::id,
     );
     let ptr_str = if pointer.is_empty() { "/" } else { pointer };
+    let data = to_json_value(ConfigMutationEventData {
+        target: target.id(),
+        domain: dom_str,
+        pointer: ptr_str,
+        generations: snap_gens,
+    })
+    .unwrap_or(serde_json::Value::Null);
     let msg = format!(
         "{action} target={} domain={dom_str} ptr={ptr_str}",
         target.id()

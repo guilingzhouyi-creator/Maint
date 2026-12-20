@@ -12,9 +12,106 @@ use maint_observe::telemetry_digest::{
 use maint_protocol::{
     OPEN_BUS_PROTOCOLS, SUPPORTED_MCP_VERSIONS, WELL_KNOWN_AGENT_CARD_PATH, WELL_KNOWN_MCP_PATH,
 };
-use serde_json::json;
+use serde::Serialize;
 use std::net::TcpStream;
 use std::sync::atomic::Ordering;
+
+#[derive(Serialize)]
+struct ServerInfoOut {
+    name: &'static str,
+    version: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WellKnownMcpEndpoints {
+    mcp: String,
+    discovery: String,
+    openapi: String,
+    asyncapi: String,
+    agent_card: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WellKnownMcpAuth {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    loopback_only: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WellKnownMcpReply {
+    schema: &'static str,
+    server_info: ServerInfoOut,
+    protocol_versions: &'static [&'static str],
+    default_protocol_version: &'static str,
+    stateless: bool,
+    telemetry_enabled: bool,
+    endpoints: WellKnownMcpEndpoints,
+    auth: WellKnownMcpAuth,
+    access_tier: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentCardMcp {
+    endpoint: String,
+    well_known: String,
+    supported_versions: &'static [&'static str],
+    stateless: bool,
+    tools: [&'static str; 3],
+    read_only: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentCardContracts {
+    openapi: String,
+    asyncapi: String,
+    json_schema: String,
+    openmetrics: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WellKnownAgentCardReply {
+    schema: &'static str,
+    name: &'static str,
+    version: &'static str,
+    protocols: &'static [&'static str],
+    telemetry_enabled: bool,
+    mcp: AgentCardMcp,
+    contracts: AgentCardContracts,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HealthMetricsOut {
+    http_requests_total: u64,
+    http_rejected_total: u64,
+    active_sse_clients: usize,
+    active_http_conns: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TelemetryHealthReply {
+    ok: bool,
+    enabled: bool,
+    schema: &'static str,
+    protocols: &'static [&'static str],
+    seq: u64,
+    endpoint: Option<String>,
+    pipe_name: Option<String>,
+    sse_require_bearer: bool,
+    token_file: String,
+    discovery_path: &'static str,
+    openapi_path: &'static str,
+    runtime_status_path: &'static str,
+    metrics: HealthMetricsOut,
+}
 
 fn resolved_base_endpoint(shared: &PushRuntimeState, cfg: &TelemetryDigestCfg) -> String {
     shared
@@ -42,55 +139,59 @@ pub(crate) fn try_handle_well_known(
     match path {
         WELL_KNOWN_MCP_PATH | "/.well-known/mcp" => {
             let base = resolved_base_endpoint(shared, cfg);
-            let payload = json!({
-                "schema": "maint.well_known.mcp.v1",
-                "serverInfo": {
-                    "name": maint_core::config::catalog::OPEN_BUS_SERVER_NAME,
-                    "version": env!("CARGO_PKG_VERSION")
+            let payload = WellKnownMcpReply {
+                schema: "maint.well_known.mcp.v1",
+                server_info: ServerInfoOut {
+                    name: maint_core::config::catalog::OPEN_BUS_SERVER_NAME,
+                    version: env!("CARGO_PKG_VERSION"),
                 },
-                "protocolVersions": SUPPORTED_MCP_VERSIONS,
-                "defaultProtocolVersion": SUPPORTED_MCP_VERSIONS[0],
-                "stateless": true,
-                "telemetryEnabled": cfg.enabled,
-                "endpoints": {
-                    "mcp": format!("{base}/mcp"),
-                    "discovery": format!("{base}/v1/telemetry/discovery"),
-                    "openapi": format!("{base}/v1/telemetry/openapi.json"),
-                    "asyncapi": format!("{base}/v1/telemetry/asyncapi"),
-                    "agentCard": format!("{base}{WELL_KNOWN_AGENT_CARD_PATH}")
+                protocol_versions: &SUPPORTED_MCP_VERSIONS,
+                default_protocol_version: SUPPORTED_MCP_VERSIONS[0],
+                stateless: true,
+                telemetry_enabled: cfg.enabled,
+                endpoints: WellKnownMcpEndpoints {
+                    mcp: format!("{base}/mcp"),
+                    discovery: format!("{base}/v1/telemetry/discovery"),
+                    openapi: format!("{base}/v1/telemetry/openapi.json"),
+                    asyncapi: format!("{base}/v1/telemetry/asyncapi"),
+                    agent_card: format!("{base}{WELL_KNOWN_AGENT_CARD_PATH}"),
                 },
-                "auth": {
-                    "type": if cfg.push.sse_require_bearer { "bearer" } else { "none" },
-                    "loopbackOnly": true
+                auth: WellKnownMcpAuth {
+                    kind: if cfg.push.sse_require_bearer {
+                        "bearer"
+                    } else {
+                        "none"
+                    },
+                    loopback_only: true,
                 },
-                "accessTier": "read_only"
-            });
+                access_tier: "read_only",
+            };
             write_json_response(stream, "200 OK", &payload, cors_origin);
             true
         }
         WELL_KNOWN_AGENT_CARD_PATH => {
             let base = resolved_base_endpoint(shared, cfg);
-            let payload = json!({
-                "schema": "maint.well_known.agent_card.v1",
-                "name": "Maint Host Governance & Telemetry Bus",
-                "version": env!("CARGO_PKG_VERSION"),
-                "protocols": OPEN_BUS_PROTOCOLS,
-                "telemetryEnabled": cfg.enabled,
-                "mcp": {
-                    "endpoint": format!("{base}/mcp"),
-                    "wellKnown": format!("{base}{WELL_KNOWN_MCP_PATH}"),
-                    "supportedVersions": SUPPORTED_MCP_VERSIONS,
-                    "stateless": true,
-                    "tools": ["maint_observe", "maint_telemetry", "maint_control_plane"],
-                    "readOnly": true
+            let payload = WellKnownAgentCardReply {
+                schema: "maint.well_known.agent_card.v1",
+                name: "Maint Host Governance & Telemetry Bus",
+                version: env!("CARGO_PKG_VERSION"),
+                protocols: &OPEN_BUS_PROTOCOLS,
+                telemetry_enabled: cfg.enabled,
+                mcp: AgentCardMcp {
+                    endpoint: format!("{base}/mcp"),
+                    well_known: format!("{base}{WELL_KNOWN_MCP_PATH}"),
+                    supported_versions: &SUPPORTED_MCP_VERSIONS,
+                    stateless: true,
+                    tools: ["maint_observe", "maint_telemetry", "maint_control_plane"],
+                    read_only: true,
                 },
-                "contracts": {
-                    "openapi": format!("{base}/v1/telemetry/openapi.json"),
-                    "asyncapi": format!("{base}/v1/telemetry/asyncapi"),
-                    "jsonSchema": format!("{base}/v1/telemetry/schema"),
-                    "openmetrics": format!("{base}/metrics")
-                }
-            });
+                contracts: AgentCardContracts {
+                    openapi: format!("{base}/v1/telemetry/openapi.json"),
+                    asyncapi: format!("{base}/v1/telemetry/asyncapi"),
+                    json_schema: format!("{base}/v1/telemetry/schema"),
+                    openmetrics: format!("{base}/metrics"),
+                },
+            };
             write_json_response(stream, "200 OK", &payload, cors_origin);
             true
         }
@@ -110,26 +211,26 @@ pub(crate) fn try_handle_discovery_route(
             let ep = shared.live_endpoint.read().ok().and_then(|g| g.clone());
             let pipe = shared.live_pipe.read().ok().and_then(|g| g.clone());
             let outp = OutPaths::new(&shared.out_dir);
-            let payload = json!({
-                "ok": true,
-                "enabled": cfg.enabled,
-                "schema": "maint.telemetry.open_bus.v1",
-                "protocols": OPEN_BUS_PROTOCOLS,
-                "seq": shared.latest_seq.load(Ordering::Relaxed),
-                "endpoint": ep,
-                "pipeName": pipe,
-                "sseRequireBearer": cfg.push.sse_require_bearer,
-                "tokenFile": outp.telemetry_push_token_file().display().to_string(),
-                "discoveryPath": "/v1/telemetry/discovery",
-                "openapiPath": "/v1/telemetry/openapi.json",
-                "runtimeStatusPath": "/v1/runtime/daemons",
-                "metrics": {
-                    "httpRequestsTotal": shared.http_requests_total.load(Ordering::Relaxed),
-                    "httpRejectedTotal": shared.http_rejected_total.load(Ordering::Relaxed),
-                    "activeSseClients": shared.active_sse_clients.load(Ordering::Relaxed),
-                    "activeHttpConns": shared.active_http_conns.load(Ordering::Relaxed),
-                }
-            });
+            let payload = TelemetryHealthReply {
+                ok: true,
+                enabled: cfg.enabled,
+                schema: "maint.telemetry.open_bus.v1",
+                protocols: &OPEN_BUS_PROTOCOLS,
+                seq: shared.latest_seq.load(Ordering::Relaxed),
+                endpoint: ep,
+                pipe_name: pipe,
+                sse_require_bearer: cfg.push.sse_require_bearer,
+                token_file: outp.telemetry_push_token_file().display().to_string(),
+                discovery_path: "/v1/telemetry/discovery",
+                openapi_path: "/v1/telemetry/openapi.json",
+                runtime_status_path: "/v1/runtime/daemons",
+                metrics: HealthMetricsOut {
+                    http_requests_total: shared.http_requests_total.load(Ordering::Relaxed),
+                    http_rejected_total: shared.http_rejected_total.load(Ordering::Relaxed),
+                    active_sse_clients: shared.active_sse_clients.load(Ordering::Relaxed),
+                    active_http_conns: shared.active_http_conns.load(Ordering::Relaxed),
+                },
+            };
             write_json_response(stream, "200 OK", &payload, cors_origin);
             true
         }

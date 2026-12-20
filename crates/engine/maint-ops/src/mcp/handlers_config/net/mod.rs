@@ -6,7 +6,66 @@ use maint_core::config::{NetworkProfileCfg, PortsConfig};
 use maint_core::error::MaintError;
 #[cfg(windows)]
 use maint_observe::discovery::probe_capabilities;
-use serde_json::json;
+use serde::Serialize;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NetPresetEntry {
+    id: &'static str,
+    description: &'static str,
+    network_profile: NetworkProfileCfg,
+}
+
+#[derive(Serialize)]
+struct NetPresetsReply {
+    ok: bool,
+    presets: Vec<NetPresetEntry>,
+}
+
+#[cfg(not(windows))]
+#[derive(Serialize)]
+struct UnsupportedPortMap {
+    supported: bool,
+    platform: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NetGetReply<'a, S, N, D, P> {
+    ok: bool,
+    network_config_path: String,
+    setup_dir: String,
+    network_profile: &'a NetworkProfileCfg,
+    ports_config: &'a PortsConfig,
+    dns_doh_config: &'a maint_core::config::DnsDohConfig,
+    network_stacks: &'a S,
+    normalized_port_map: N,
+    network_disclosure: D,
+    pool_stats: P,
+}
+
+#[derive(Serialize)]
+struct ReloadFalsePair {
+    user: bool,
+    sys: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NetMutateReply<'a> {
+    ok: bool,
+    action: &'a str,
+    dry_run: bool,
+    persisted: bool,
+    network_local_path: String,
+    network_profile: &'a NetworkProfileCfg,
+    ports_config_written: bool,
+    doh_config_written: bool,
+    proxy_cleanup: Value,
+    port_proxy_cleanup: Value,
+    tz_baseline_restored: bool,
+    hot_reload_signaled: Value,
+}
 
 mod stacks;
 
@@ -66,31 +125,32 @@ pub(crate) fn handle_net_control_action(
         .unwrap_or_else(|| std::sync::Arc::new(maint_core::config::NetworkConfig::default()));
 
     match action {
-        "list_presets" => Ok(json!({
-            "ok": true,
-            "presets": [
-                {
-                    "id": "neutral",
-                    "description": "Minimal neutral default with network management disabled (zero third-party proxy assumptions).",
-                    "networkProfile": NetworkProfileCfg::default()
+        "list_presets" => maint_core::to_json_value(NetPresetsReply {
+            ok: true,
+            presets: vec![
+                NetPresetEntry {
+                    id: "neutral",
+                    description: "Minimal neutral default with network management disabled (zero third-party proxy assumptions).",
+                    network_profile: NetworkProfileCfg::default(),
                 },
-                {
-                    "id": "auto_proxy",
-                    "description": "Vendor-agnostic automatic proxy/TUN discovery + stabilized GeoIP OS/WSL/toolchain timezone cascade with strict baseline restore on exit.",
-                    "networkProfile": NetworkProfileCfg::preset_auto_proxy()
+                NetPresetEntry {
+                    id: "auto_proxy",
+                    description: "Vendor-agnostic automatic proxy/TUN discovery + stabilized GeoIP OS/WSL/toolchain timezone cascade with strict baseline restore on exit.",
+                    network_profile: NetworkProfileCfg::preset_auto_proxy(),
                 },
-                {
-                    "id": "local_ports",
-                    "description": "Normalized host local port inventory and LoopbackOnly verification template without third-party proxy vendor software.",
-                    "networkProfile": NetworkProfileCfg::preset_local_ports()
+                NetPresetEntry {
+                    id: "local_ports",
+                    description: "Normalized host local port inventory and LoopbackOnly verification template without third-party proxy vendor software.",
+                    network_profile: NetworkProfileCfg::preset_local_ports(),
                 },
-                {
-                    "id": "relay_doh",
-                    "description": "Dual-role local upstream + relay bridge + DoH Guard + browser policy hardening preset.",
-                    "networkProfile": NetworkProfileCfg::preset_relay_doh()
-                }
-            ]
-        })),
+                NetPresetEntry {
+                    id: "relay_doh",
+                    description: "Dual-role local upstream + relay bridge + DoH Guard + browser policy hardening preset.",
+                    network_profile: NetworkProfileCfg::preset_relay_doh(),
+                },
+            ],
+        })
+        .map_err(|e| DispatchErr::Protocol(-32603, e.to_string())),
         "get" => {
             #[cfg(windows)]
             let (cap, normalized_port_map) = (
@@ -113,22 +173,27 @@ pub(crate) fn handle_net_control_action(
                         ..Default::default()
                     },
                 ),
-                json!({ "supported": false, "platform": maint_core::platform_ports().identity.id }),
+                maint_core::to_json_value(UnsupportedPortMap {
+                    supported: false,
+                    platform: maint_core::platform_ports().identity.id,
+                })
+                .unwrap_or(Value::Null),
             );
             let sdir = current_network.resolved_proxy_setup_dir_in(main_dir);
             let net_path = maint_core::HomePaths::new(main_dir).network();
-            Ok(json!({
-                "ok": true,
-                "networkConfigPath": net_path.display().to_string(),
-                "setupDir": sdir.display().to_string(),
-                "networkProfile": current_network.profile,
-                "portsConfig": current_network.ports,
-                "dnsDohConfig": current_network.doh,
-                "networkStacks": current_network.stacks,
-                "normalizedPortMap": normalized_port_map,
-                "networkDisclosure": cap.network_disclosure,
-                "poolStats": maint_core::all_core_pool_stats(),
-            }))
+            maint_core::to_json_value(NetGetReply {
+                ok: true,
+                network_config_path: net_path.display().to_string(),
+                setup_dir: sdir.display().to_string(),
+                network_profile: &current_network.profile,
+                ports_config: &current_network.ports,
+                dns_doh_config: &current_network.doh,
+                network_stacks: &current_network.stacks,
+                normalized_port_map,
+                network_disclosure: cap.network_disclosure,
+                pool_stats: maint_core::all_core_pool_stats(),
+            })
+            .map_err(|e| DispatchErr::Protocol(-32603, e.to_string()))
         }
         "apply_preset" | "set_config" => handle_mutate_net_config(
             action,
@@ -288,22 +353,27 @@ fn handle_mutate_net_config(
     let hot_reload = if mutated {
         signal_hot_reload(main_dir)
     } else {
-        json!({ "user": false, "sys": false })
+        maint_core::to_json_value(ReloadFalsePair {
+            user: false,
+            sys: false,
+        })
+        .unwrap_or(Value::Null)
     };
-    Ok(json!({
-        "ok": true,
-        "action": action,
-        "dryRun": !mutated,
-        "persisted": mutated,
-        "networkLocalPath": net_local_p.display().to_string(),
-        "networkProfile": simulated_net.profile,
-        "portsConfigWritten": mutated && ports_changed,
-        "dohConfigWritten": mutated && doh_changed,
-        "proxyCleanup": proxy_cleanup_val,
-        "portProxyCleanup": port_proxy_cleanup_val,
-        "tzBaselineRestored": tz_baseline_restored,
-        "hotReloadSignaled": hot_reload,
-    }))
+    maint_core::to_json_value(NetMutateReply {
+        ok: true,
+        action,
+        dry_run: !mutated,
+        persisted: mutated,
+        network_local_path: net_local_p.display().to_string(),
+        network_profile: &simulated_net.profile,
+        ports_config_written: mutated && ports_changed,
+        doh_config_written: mutated && doh_changed,
+        proxy_cleanup: proxy_cleanup_val,
+        port_proxy_cleanup: port_proxy_cleanup_val,
+        tz_baseline_restored,
+        hot_reload_signaled: hot_reload,
+    })
+    .map_err(|e| DispatchErr::Protocol(-32603, e.to_string()))
 }
 
 struct NetworkMutationSave<'a> {

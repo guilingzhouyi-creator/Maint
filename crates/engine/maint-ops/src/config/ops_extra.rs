@@ -1,3 +1,7 @@
+use super::dto::{
+    ConfigDiffReply, ConfigResetOverlayReply, ConfigSchemaEntry, ConfigSchemaSummaryReply,
+    ConfigValidateItem, ConfigValidateReply, TopKeyType,
+};
 use super::infra::{
     commit_high_il_file_ops, invalidate_target_cache, record_config_mutation_event,
     write_config_backup_in_out_dir,
@@ -12,8 +16,8 @@ use crate::governance_gate::{OpsMutationGateReq, authorize_ops_mutation_req};
 use maint_core::config_plane::{ConfigDomainId, compute_json_patch_diff};
 use maint_core::discovery::resolve_out_dir_from_home;
 use maint_core::pool::{remove_json_pointer_value, reset_config_local_overlay};
-use maint_core::{AccessTier, MaintError, Result};
-use serde_json::{Map, Value, json};
+use maint_core::{AccessTier, MaintError, Result, to_json_value};
+use serde_json::{Map, Value};
 use std::path::Path;
 
 pub fn config_reset_overlay(
@@ -118,17 +122,17 @@ pub fn config_reset_overlay(
     } else {
         had_overlay
     };
-    Ok(json!({
-        "ok": true,
-        "action": "reset_overlay",
-        "target": target.id(),
-        "domain": domain_id.map_or_else(|| target.default_domain_id(), ConfigDomainId::id),
-        "pointers": pointers,
-        "dryRun": !mutated,
-        "persisted": mutated && changed,
-        "changed": changed,
-        "localOverlayPath": local_p.display().to_string(),
-    }))
+    Ok(to_json_value(ConfigResetOverlayReply {
+        ok: true,
+        action: "reset_overlay",
+        target: target.id(),
+        domain: domain_id.map_or_else(|| target.default_domain_id(), ConfigDomainId::id),
+        pointers: &pointers,
+        dry_run: !mutated,
+        persisted: mutated && changed,
+        changed,
+        local_overlay_path: local_p.display().to_string(),
+    })?)
 }
 
 pub fn config_validate(
@@ -157,17 +161,17 @@ pub fn config_validate(
         if !ok {
             all_ok = false;
         }
-        results.push(json!({
-            "target": t.id(),
-            "ok": ok,
-            "error": res.err().map(|e| e.to_string()),
-        }));
+        results.push(ConfigValidateItem {
+            target: t.id(),
+            ok,
+            error: res.err().map(|e| e.to_string()),
+        });
     }
-    Ok(json!({
-        "ok": all_ok,
-        "validatedCount": results.len(),
-        "results": results,
-    }))
+    Ok(to_json_value(ConfigValidateReply {
+        ok: all_ok,
+        validated_count: results.len(),
+        results,
+    })?)
 }
 
 pub fn config_diff(
@@ -187,15 +191,15 @@ pub fn config_diff(
     };
     let top_diffs = compute_top_level_diff(before, after);
     let patch_diffs = compute_json_patch_diff(before, after);
-    Ok(json!({
-        "ok": true,
-        "target": target.id(),
-        "domain": domain_id.map_or_else(|| target.default_domain_id(), ConfigDomainId::id),
-        "comparison": compared_kind,
-        "diffCount": top_diffs.len(),
-        "diffs": top_diffs,
-        "patchDiffs": patch_diffs,
-    }))
+    Ok(to_json_value(ConfigDiffReply {
+        ok: true,
+        target: target.id(),
+        domain: domain_id.map_or_else(|| target.default_domain_id(), ConfigDomainId::id),
+        comparison: compared_kind,
+        diff_count: top_diffs.len(),
+        diffs: top_diffs,
+        patch_diffs,
+    })?)
 }
 
 pub fn config_schema_summary(
@@ -212,11 +216,18 @@ pub fn config_schema_summary(
         ConfigTargetKind::ALL.to_vec()
     };
 
-    let mut entries = Vec::with_capacity(list.len());
-    for t in list {
-        let (base_p, local_p) = resolve_target_paths(main_dir, t);
-        let eff_val = load_effective_target_json(main_dir, t, &base_p, &local_p)?;
-        let top_keys: Vec<Value> = eff_val
+    let loaded: Vec<_> = list
+        .into_iter()
+        .map(|t| {
+            let (base_p, local_p) = resolve_target_paths(main_dir, t);
+            let eff_val = load_effective_target_json(main_dir, t, &base_p, &local_p)?;
+            Ok((t, base_p, local_p, eff_val))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut entries = Vec::with_capacity(loaded.len());
+    for (t, base_p, local_p, eff_val) in &loaded {
+        let t = *t;
+        let top_keys: Vec<TopKeyType<'_>> = eff_val
             .as_object()
             .map(|m| {
                 m.iter()
@@ -234,7 +245,7 @@ pub fn config_schema_summary(
                         } else {
                             "null"
                         };
-                        json!({ "key": k, "type": kind })
+                        TopKeyType { key: k, kind }
                     })
                     .collect()
             })
@@ -281,19 +292,20 @@ pub fn config_schema_summary(
             ],
         };
         let has_ov = t.has_local_overlay() || t.is_overlay_only_target();
-        entries.push(json!({
-            "target": t.id(),
-            "defaultDomain": t.default_domain_id(),
-            "basePath": base_p.display().to_string(),
-            "localOverlayPath": if has_ov { json!(local_p.display().to_string()) } else { Value::Null },
-            "jsonSchema": maint_protocol::config_schema::config_target_json_schema(t.id()),
-            "topKeys": top_keys,
-            "safetyGuards": guards,
-        }));
+        entries.push(ConfigSchemaEntry {
+            target: t.id(),
+            default_domain: t.default_domain_id(),
+            base_path: base_p.display().to_string(),
+            local_overlay_path: has_ov.then(|| local_p.display().to_string()),
+            json_schema: maint_protocol::config_schema::config_target_json_schema(t.id())
+                .unwrap_or(Value::Null),
+            top_keys,
+            safety_guards: guards,
+        });
     }
-    Ok(json!({
-        "ok": true,
-        "schemaDialect": maint_protocol::config_schema::JSON_SCHEMA_DRAFT_2020_12,
-        "targets": entries,
-    }))
+    Ok(to_json_value(ConfigSchemaSummaryReply {
+        ok: true,
+        schema_dialect: maint_protocol::config_schema::JSON_SCHEMA_DRAFT_2020_12,
+        targets: entries,
+    })?)
 }

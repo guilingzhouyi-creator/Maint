@@ -1,3 +1,7 @@
+use super::dto::{
+    ConfigDomainsReply, ConfigGetReply, ConfigInventoryReply, ConfigInventoryTarget,
+    ConfigPatchReply, TopLevelDiffEntry,
+};
 use super::infra::{
     commit_high_il_file_ops, invalidate_target_cache, record_config_mutation_event,
     write_config_backup_in_out_dir,
@@ -18,8 +22,8 @@ use maint_core::pool::{
     apply_json_pointer_value, read_json_pointer_value, update_config_local_overlay,
 };
 use maint_core::sync::{sha256_hex_file, write_atomic_utf8};
-use maint_core::{AccessTier, MaintError, Result, sha256_hex_bytes};
-use serde_json::{Map, Value, json};
+use maint_core::{AccessTier, MaintError, Result, sha256_hex_bytes, to_json_value};
+use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -33,13 +37,15 @@ pub fn compute_top_level_diff(before: &Value, after: &Value) -> Vec<Value> {
     for k in keys {
         let bv = b_map.get(k);
         let av = a_map.get(k);
-        if bv != av {
-            diffs.push(json!({
-                "key": k,
-                "changed": true,
-                "hadBefore": bv.is_some(),
-                "hasAfter": av.is_some(),
-            }));
+        if bv != av
+            && let Ok(entry) = to_json_value(TopLevelDiffEntry {
+                key: k,
+                changed: true,
+                had_before: bv.is_some(),
+                has_after: av.is_some(),
+            })
+        {
+            diffs.push(entry);
         }
     }
     diffs
@@ -48,19 +54,19 @@ pub fn compute_top_level_diff(before: &Value, after: &Value) -> Vec<Value> {
 pub fn config_domains(main_dir: &Path, out_dir: &Path) -> Result<Value> {
     let snap = global_config_plane_pool().snapshot_for(main_dir)?;
     let rows = build_domain_inventory(main_dir, Some(out_dir));
-    Ok(json!({
-        "ok": true,
-        "mainDir": main_dir.display().to_string(),
-        "outDir": out_dir.display().to_string(),
-        "domainCount": rows.len(),
-        "configTargetsCount": ConfigTargetKind::ALL.len(),
-        "extendedTargets": ["governance_profile", "docs_contract", "integrations"],
-        "generations": snap.generations,
-        "fingerprints": snap.fingerprints,
-        "hotReloadLkg": snap.loaded_from_lkg,
-        "lastError": snap.last_error,
-        "domains": rows,
-    }))
+    Ok(to_json_value(ConfigDomainsReply {
+        ok: true,
+        main_dir: main_dir.display().to_string(),
+        out_dir: out_dir.display().to_string(),
+        domain_count: rows.len(),
+        config_targets_count: ConfigTargetKind::ALL.len(),
+        extended_targets: ["governance_profile", "docs_contract", "integrations"],
+        generations: snap.generations,
+        fingerprints: snap.fingerprints,
+        hot_reload_lkg: snap.loaded_from_lkg,
+        last_error: &snap.last_error,
+        domains: rows,
+    })?)
 }
 
 pub fn config_inventory(main_dir: &Path) -> Result<Value> {
@@ -96,29 +102,29 @@ pub fn config_inventory(main_dir: &Path) -> Result<Value> {
                 }
             }
         };
-        targets.push(json!({
-            "target": t.id(),
-            "defaultDomain": t.default_domain_id(),
-            "basePath": base_p.display().to_string(),
-            "baseExists": t != ConfigTargetKind::CatalogOverrides && base_p.is_file(),
-            "compiledSsot": t == ConfigTargetKind::CatalogOverrides,
-            "hasLocalOverlay": has_ov,
-            "userScoped": t == ConfigTargetKind::ThirdPartyExtensions,
-            "localOverlayPath": if has_ov { json!(local_p.display().to_string()) } else { Value::Null },
-            "localOverlayExists": has_ov && local_p.is_file(),
-            "sha256": fingerprint,
-            "sectionsCount": sections.len(),
-            "topSections": sections,
-            "hotReloadable": true,
-        }));
+        targets.push(ConfigInventoryTarget {
+            target: t.id(),
+            default_domain: t.default_domain_id(),
+            base_path: base_p.display().to_string(),
+            base_exists: t != ConfigTargetKind::CatalogOverrides && base_p.is_file(),
+            compiled_ssot: t == ConfigTargetKind::CatalogOverrides,
+            has_local_overlay: has_ov,
+            user_scoped: t == ConfigTargetKind::ThirdPartyExtensions,
+            local_overlay_path: has_ov.then(|| local_p.display().to_string()),
+            local_overlay_exists: has_ov && local_p.is_file(),
+            sha256: fingerprint,
+            sections_count: sections.len(),
+            top_sections: sections,
+            hot_reloadable: true,
+        });
     }
-    Ok(json!({
-        "ok": true,
-        "mainDir": main_dir.display().to_string(),
-        "generations": snap_opt.as_ref().map(|s| s.generations),
-        "fingerprints": snap_opt.as_ref().map(|s| &s.fingerprints),
-        "targets": targets,
-    }))
+    Ok(to_json_value(ConfigInventoryReply {
+        ok: true,
+        main_dir: main_dir.display().to_string(),
+        generations: snap_opt.as_ref().map(|s| s.generations),
+        fingerprints: snap_opt.as_ref().map(|s| &s.fingerprints),
+        targets,
+    })?)
 }
 
 fn project_domain_slice(root: Value, domain: ConfigDomainId) -> Value {
@@ -189,17 +195,17 @@ pub fn config_get(
     };
     let has_ov = target.has_local_overlay() || target.is_overlay_only_target();
 
-    Ok(json!({
-        "ok": true,
-        "target": target.id(),
-        "domain": domain_id.map_or_else(|| target.default_domain_id(), ConfigDomainId::id),
-        "view": view,
-        "pointer": if ptr.is_empty() { "/" } else { &ptr },
-        "basePath": base_p.display().to_string(),
-        "localOverlayPath": if has_ov { json!(local_p.display().to_string()) } else { Value::Null },
-        "localOverlayExists": has_ov && local_p.is_file(),
-        "value": val,
-    }))
+    Ok(to_json_value(ConfigGetReply {
+        ok: true,
+        target: target.id(),
+        domain: domain_id.map_or_else(|| target.default_domain_id(), ConfigDomainId::id),
+        view,
+        pointer: if ptr.is_empty() { "/" } else { &ptr },
+        base_path: base_p.display().to_string(),
+        local_overlay_path: has_ov.then(|| local_p.display().to_string()),
+        local_overlay_exists: has_ov && local_p.is_file(),
+        value: val,
+    })?)
 }
 
 pub struct ConfigPatchReq<'a> {
@@ -292,7 +298,7 @@ pub fn config_patch_or_set(req: ConfigPatchReq<'_>) -> Result<Value> {
                 {
                     if let Some(m) = next_ov.as_object_mut() {
                         m.entry("updated")
-                            .or_insert_with(|| json!(maint_core::now_iso_utc()));
+                            .or_insert_with(|| Value::String(maint_core::now_iso_utc()));
                     }
                     let pretty = format!("{}\n", maint_core::to_pretty_json(&next_ov)?);
                     let _ = commit_high_il_file_ops(
@@ -333,17 +339,18 @@ pub fn config_patch_or_set(req: ConfigPatchReq<'_>) -> Result<Value> {
     }
     let has_ov = target.has_local_overlay() || target.is_overlay_only_target();
 
-    Ok(json!({
-        "ok": true,
-        "target": target.id(),
-        "domain": domain_id.map_or_else(|| target.default_domain_id(), ConfigDomainId::id),
-        "pointer": if ptr.is_empty() { "/" } else { &ptr },
-        "mergeObjects": merge_objects,
-        "dryRun": !mutated,
-        "persisted": mutated,
-        "localOverlayPath": if has_ov { json!(local_p.display().to_string()) } else { Value::Null },
-        "diffCount": diffs.len(),
-        "diffs": diffs,
-        "patchDiffs": compute_json_patch_diff(&prev_eff, &next_eff),
-    }))
+    let diff_count = diffs.len();
+    Ok(to_json_value(ConfigPatchReply {
+        ok: true,
+        target: target.id(),
+        domain: domain_id.map_or_else(|| target.default_domain_id(), ConfigDomainId::id),
+        pointer: if ptr.is_empty() { "/" } else { &ptr },
+        merge_objects,
+        dry_run: !mutated,
+        persisted: mutated,
+        local_overlay_path: has_ov.then(|| local_p.display().to_string()),
+        diff_count,
+        diffs,
+        patch_diffs: compute_json_patch_diff(&prev_eff, &next_eff),
+    })?)
 }
