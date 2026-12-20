@@ -20,3 +20,18 @@ fn policy_schema_cargo_pruner_mode_enum_matches_runtime() -> Result<(), Box<dyn 
     }
     Ok(())
 }
+
+#[test]
+fn mcp_governance_profile_schema_version_matches_core_constant()
+-> Result<(), Box<dyn std::error::Error>> {
+    let expected = serde_json::json!(maint_core::limits::GOV_PROFILE_SCHEMA_VERSION);
+    let gov_schema = maint_protocol::governance_config::governance_profile_json_schema();
+    let got = gov_schema.pointer("/properties/schemaVersion/const");
+    if got != Some(&expected) {
+        return Err(format!(
+            "governance_profile_json_schema schemaVersion const drifted: got {got:?}, expected Some({expected:?})"
+        )
+        .into());
+    }
+    Ok(())
+}

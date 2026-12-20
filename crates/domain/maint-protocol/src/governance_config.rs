@@ -99,7 +99,7 @@ pub fn governance_profile_json_schema() -> Value {
             "allowedMutationUriPrefixes"
         ],
         "properties": {
-            "schemaVersion": { "type": "integer", "const": 4, "description": "Governance profile schema version" },
+            "schemaVersion": { "type": "integer", "const": 5, "description": "Governance profile schema version" },
             "profileId": { "type": "string", "minLength": 1, "maxLength": GOV_PROFILE_ID_MAX_LEN, "description": "Unique profile identifier" },
             "denyAgentSubprocesses": { "type": "boolean", "description": "Block child process spawning by agents" },
             "failClosedLedger": { "type": "boolean", "description": "Deny mutations if audit ledger fails" },

@@ -87,7 +87,7 @@ pub(super) fn control_plane_input_schema(
                 "additionalProperties": false,
                 "required": ["schemaVersion", "profileId"],
                 "properties": {
-                    "schemaVersion": { "type": "integer", "const": 4 },
+                    "schemaVersion": { "type": "integer", "const": 5 },
                     "profileId": { "type": "string", "minLength": 1 },
                     "denyAgentSubprocesses": { "type": "boolean" },
                     "failClosedLedger": { "type": "boolean" },
