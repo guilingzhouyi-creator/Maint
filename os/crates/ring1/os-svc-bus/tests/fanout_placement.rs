@@ -7,8 +7,10 @@ use std::collections::BTreeSet;
 
 type Graph = TypedOpGraph<18, 17>;
 
-fn graph(destinations: u16) -> Result<Graph, Error> {
-    let mut graph = Graph::new();
+fn build_graph<const N: usize, const E: usize>(
+    destinations: u16,
+) -> Result<TypedOpGraph<N, E>, Error> {
+    let mut graph = TypedOpGraph::<N, E>::new();
     for id in 1..=destinations + 1 {
         graph.add_node(TypedGraphNode {
             node_id: id,
@@ -34,6 +36,10 @@ fn graph(destinations: u16) -> Result<Graph, Error> {
     Ok(graph)
 }
 
+fn graph(destinations: u16) -> Result<Graph, Error> {
+    build_graph(destinations)
+}
+
 const fn point(x: u16, y: u16) -> GridPoint {
     GridPoint { x, y }
 }
@@ -45,7 +51,48 @@ fn receivers<const N: usize>(points: [GridPoint; N]) -> [Receiver; N] {
 }
 
 // Materialize every directed unit link on tiny grids. This shares no span logic with the planner.
+// Small grids (`<= 15x15`) use a zero-alloc stack bitset so Miri Tree Borrows does not spend
+// minutes tracing heap BTree node provenance on exhaustive checks.
 fn links(source: GridPoint, receivers: &[Receiver], trunk: Trunk) -> usize {
+    let small_grid =
+        source.x < 16 && source.y < 16 && receivers.iter().all(|r| r.at.x < 16 && r.at.y < 16);
+    if small_grid {
+        let mut bits = [0u64; 16];
+        let mut count = 0usize;
+        for receiver in receivers {
+            let (mut x, mut y) = (source.x, source.y);
+            while (x, y) != (receiver.at.x, receiver.at.y) {
+                let (sx, sy) = (usize::from(x), usize::from(y));
+                let move_x = match trunk {
+                    Trunk::X => x != receiver.at.x,
+                    Trunk::Y => y == receiver.at.y,
+                };
+                let dir = if move_x {
+                    if x < receiver.at.x {
+                        x += 1;
+                        0usize
+                    } else {
+                        x -= 1;
+                        1usize
+                    }
+                } else if y < receiver.at.y {
+                    y += 1;
+                    2usize
+                } else {
+                    y -= 1;
+                    3usize
+                };
+                let idx = ((sx * 16 + sy) * 4) + dir;
+                let mask = 1u64 << (idx & 63);
+                if (bits[idx >> 6] & mask) == 0 {
+                    bits[idx >> 6] |= mask;
+                    count += 1;
+                }
+            }
+        }
+        return count;
+    }
+
     let mut edges = BTreeSet::new();
     for receiver in receivers {
         let (mut x, mut y) = (source.x, source.y);
@@ -162,13 +209,22 @@ fn shadow_preserves_rejections_before_inspecting_the_reference() {
 
 #[test]
 fn compare_all_small_grids_with_direct_link_union() {
-    let graph = must_ok!(graph(3));
+    let graph: TypedOpGraph<4, 3> = must_ok!(build_graph(3));
     let grid: [GridPoint; 9] = core::array::from_fn(|i| point(i as u16 % 3, i as u16 / 3));
+    let sample_idx: &[usize] = if cfg!(miri) {
+        &[0, 2, 4, 6, 8]
+    } else {
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8]
+    };
+    let rotations = if cfg!(miri) { 1 } else { grid.len() };
     let mut skipped = 0;
     let mut total = 0;
-    for a in grid {
-        for b in grid {
-            for c in grid {
+    for &ia in sample_idx {
+        let a = grid[ia];
+        for &ib in sample_idx {
+            let b = grid[ib];
+            for &ic in sample_idx {
+                let c = grid[ic];
                 let dest = receivers([a, b, c]);
                 let costs = grid.map(|p| (links(p, &dest, Trunk::X), links(p, &dest, Trunk::Y)));
                 for (i, &(x, y)) in costs.iter().enumerate() {
@@ -177,7 +233,7 @@ fn compare_all_small_grids_with_direct_link_union() {
                     assert_eq!(one.link_units as usize, x.min(y));
                     assert_eq!(one.trunk, if x <= y { Trunk::X } else { Trunk::Y });
                 }
-                for k in 0..grid.len() {
+                for k in 0..rotations {
                     let mut candidates = grid;
                     candidates.rotate_left(k);
                     let best = must_ok!(graph.plan_shared_fanout(1, &dest, &candidates, 4, 512));
@@ -197,7 +253,11 @@ fn compare_all_small_grids_with_direct_link_union() {
             }
         }
     }
-    assert_eq!(total, 59_049);
+    let expected_total = sample_idx.len().pow(3) * rotations * grid.len();
+    assert_eq!(total, expected_total);
+    if !cfg!(miri) {
+        assert_eq!(total, 59_049);
+    }
     assert!(skipped > 0 && skipped < total);
     println!("Skipped {skipped} of {total} candidate evaluations");
 }
