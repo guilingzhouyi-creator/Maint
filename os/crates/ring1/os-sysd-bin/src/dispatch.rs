@@ -1,62 +1,27 @@
-//! Ring 1 `SYSD.ELF` request execution, Plan 9 pipeline streaming, volume mounts, and
-//! `workspace.activate` dependency resolution (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
+//! Ring 1 `SYSD.ELF` registry-driven request dispatch and Plan 9 pipeline streaming
+//! (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap, zero hardcoded `if`-chains or fake `"OK"`).
 
+use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::console_shm::{
     ConsoleIpcReplyV2, ConsoleIpcRequestV2, ConsoleLiveTelemetryV2, ConsoleStreamChunkInlineV2,
 };
-use os_abi::constants::{
-    DOMAIN_NS, DOMAIN_STORAGE, IDL_MSG_FLAG_REQUEST, OP_NS_WORKSPACE_ACTIVATE, OP_STORAGE_MOUNT,
-    OP_STORAGE_UNMOUNT,
-};
-use os_abi::idl::{IdlMessageHeaderV2, IdlResultTableV2, IdlWireReader};
-use os_abi::operation_abi::{
-    AuthenticatedPeer, DataFreshness, MountAccessMode, MountLifetime, ProcessRealm,
-};
+use os_abi::error::KernelErrorCode;
+use os_abi::idl::IdlResultTableV2;
+use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, ProcessRealm};
 use os_abi::stream_abi::{
     STREAM_FLAG_EOF, STREAM_FLAG_FIRST, StreamBackpressureMode, StreamChunkHeaderV2,
     StreamOriginBadge,
 };
 use os_svc_bus::{
-    Plan9TypedPipeline, SystemLiveSnapshot, SystemQueryDispatcher, build_workspace_activate_graph,
+    HandlerContext, Plan9TypedPipeline, QueryContext, QueryProviderPort, ServiceDispatchOutcome,
+    ServiceHandlerPort, WorkspaceManifestV2,
 };
-use os_svc_compositor::CompositorEngine;
-use os_svc_storage::MemoryVolumeTable;
 
 use crate::SysdRuntimeState;
-use crate::fmt_util::{copy_str, format_cell};
-
-#[must_use]
-pub fn telemetry_to_snapshot(
-    t: ConsoleLiveTelemetryV2,
-    comp: &CompositorEngine<8>,
-) -> SystemLiveSnapshot {
-    let cs = comp.snapshot_stats();
-    SystemLiveSnapshot {
-        ticks_executed: t.ticks_executed,
-        active_procs: t.active_procs,
-        runnable_rt: t.runnable_rt,
-        runnable_fair: t.runnable_fair,
-        active_timers: t.active_timers,
-        direct_ipc_switches: t.direct_ipc_switches,
-        async_pending: t.async_pending,
-        async_completed: t.async_completed,
-        devices_discovered: t.devices_discovered,
-        devices_online: t.devices_online,
-        fw_nodes_verified: t.fw_nodes_verified,
-        mem_committed_pages: t.mem_committed_pages,
-        mem_total_pages: t.mem_total_pages,
-        fb_width: t.fb_width,
-        fb_height: t.fb_height,
-        compositor_frames: cs.frames_committed,
-        compositor_direct_blits: cs.direct_blit_hits,
-        compositor_occlusions: cs.approval_occlusions,
-        policy_epoch: t.policy_epoch,
-        disks_online: t.disks_online,
-        pool_used_blocks: t.pool_used_blocks,
-        pool_total_blocks: t.pool_total_blocks,
-        theme_preset_id: t.theme_preset_id,
-    }
-}
+use crate::services::{
+    IdlCatalogQueryProvider, LiveTelemetryQueryProvider, StorageMountHandler,
+    WorkspaceActivateHandler,
+};
 
 pub fn push_reply_line(
     reply: &mut ConsoleIpcReplyV2,
@@ -108,6 +73,35 @@ pub fn finalize_reply_eof(reply: &mut ConsoleIpcReplyV2) {
     reply.stream_complete = 1;
 }
 
+// ALLOW_REASON: bare-metal scalar reply formatter avoids heap wrapper boilerplate.
+#[allow(clippy::too_many_arguments)]
+pub fn push_error_reply(
+    reply: &mut ConsoleIpcReplyV2,
+    req_seq: u32,
+    domain_id: u16,
+    freshness: DataFreshness,
+    render_epoch: u32,
+    tick: u64,
+    err: KernelErrorCode,
+    label: &str,
+) {
+    reply.status = err.as_u16();
+    let mut buf = [0u8; 128];
+    let mut pos = copy_ascii_at(&mut buf, 0, "ERR(");
+    pos = write_u64_dec(&mut buf, pos, u64::from(err.as_u16()));
+    pos = copy_ascii_at(&mut buf, pos, "): ");
+    pos = copy_ascii_at(&mut buf, pos, label);
+    push_reply_line(
+        reply,
+        req_seq,
+        domain_id,
+        freshness,
+        render_epoch,
+        tick,
+        &buf[..pos],
+    );
+}
+
 fn stream_table_into_reply(
     table: &IdlResultTableV2,
     req_seq: u32,
@@ -118,10 +112,10 @@ fn stream_table_into_reply(
     reply: &mut ConsoleIpcReplyV2,
 ) {
     let mut title_buf = [0u8; 128];
-    let mut tp = copy_str(&mut title_buf, 0, table.title_str());
-    tp = copy_str(&mut title_buf, tp, " [");
-    tp = copy_str(&mut title_buf, tp, freshness.label());
-    tp = copy_str(&mut title_buf, tp, "]");
+    let mut tp = copy_ascii_at(&mut title_buf, 0, table.title_str());
+    tp = copy_ascii_at(&mut title_buf, tp, " [");
+    tp = copy_ascii_at(&mut title_buf, tp, freshness.label());
+    tp = copy_ascii_at(&mut title_buf, tp, "]");
     push_reply_line(
         reply,
         req_seq,
@@ -136,9 +130,9 @@ fn stream_table_into_reply(
     let mut hp = 0usize;
     for c in table.columns() {
         if hp > 0 {
-            hp = copy_str(&mut hdr_buf, hp, " | ");
+            hp = copy_ascii_at(&mut hdr_buf, hp, " | ");
         }
-        hp = copy_str(&mut hdr_buf, hp, c.title_str());
+        hp = copy_ascii_at(&mut hdr_buf, hp, c.title_str());
     }
     push_reply_line(
         reply,
@@ -158,9 +152,9 @@ fn stream_table_into_reply(
         let mut rp = 0usize;
         for (ci, cell) in cells.iter().enumerate() {
             if ci > 0 {
-                rp = copy_str(&mut row_buf, rp, " | ");
+                rp = copy_ascii_at(&mut row_buf, rp, " | ");
             }
-            rp = format_cell(&mut row_buf, rp, *cell);
+            rp = cell.format_plain_into(&mut row_buf, rp);
         }
         push_reply_line(
             reply,
@@ -175,7 +169,8 @@ fn stream_table_into_reply(
 }
 
 impl SysdRuntimeState {
-    /// Execute a T0/T1 Ring 2 request inside Ring 1 (`CR3 #1`) and stream sealed chunks back.
+    /// Execute a T0/T1 request via `ServiceHandlerRegistry` -> `QueryProviderRegistry`.
+    /// Unknown operations strictly fail closed with `KernelErrorCode::ToolNotFound`.
     pub fn handle_non_t2_request(
         &mut self,
         req: &ConsoleIpcRequestV2,
@@ -184,239 +179,186 @@ impl SysdRuntimeState {
         now_tick: u64,
         reply: &mut ConsoleIpcReplyV2,
     ) -> bool {
+        self.handle_non_t2_with_manifests(req, peer, telem, now_tick, &[], reply)
+    }
+
+    /// Execute a T0/T1 request with an explicit declarative workspace manifest slice.
+    pub fn handle_non_t2_with_manifests(
+        &mut self,
+        req: &ConsoleIpcRequestV2,
+        peer: AuthenticatedPeer,
+        telem: ConsoleLiveTelemetryV2,
+        now_tick: u64,
+        workspaces: &[WorkspaceManifestV2<'_>],
+        reply: &mut ConsoleIpcReplyV2,
+    ) -> bool {
         *reply = ConsoleIpcReplyV2::empty();
         reply.req_seq = req.req_seq;
-        reply.render_epoch = self.stream_ring.render_epoch();
+        let render_epoch = self.stream_ring.render_epoch();
+        reply.render_epoch = render_epoch;
         let freshness = DataFreshness::from_u8(telem.freshness).unwrap_or(DataFreshness::Live);
         reply.freshness = freshness as u8;
         reply.origin_badge =
             StreamOriginBadge::new(req.domain_id, ProcessRealm::GovernanceControl, freshness, 0);
 
-        if req.operation_id == OP_STORAGE_MOUNT {
-            let ok = handle_storage_mount(
-                &mut self.volumes,
-                req,
+        let wire_len = usize::from(req.wire_len).min(req.wire_args.len());
+        let wire_args = &req.wire_args[..wire_len];
+        let policy_epoch = telem.policy_epoch.max(1);
+
+        // 1. Registered read-only QueryProviderRegistry dispatch.
+        if self
+            .query_routes
+            .resolve(req.domain_id, req.operation_id)
+            .is_some()
+        {
+            let telem_prov = LiveTelemetryQueryProvider {
+                telem,
+                comp: self.compositor.snapshot_stats(),
+            };
+            let idl_prov = IdlCatalogQueryProvider {
+                registry: &self.registry,
+            };
+            let providers: [&dyn QueryProviderPort; 2] = [&telem_prov, &idl_prov];
+            let qctx = QueryContext {
+                operation_id: req.operation_id,
                 peer,
-                reply.render_epoch,
                 now_tick,
-                reply,
-            );
-            finalize_reply_eof(reply);
-            return ok;
-        }
-        if req.operation_id == OP_STORAGE_UNMOUNT {
-            let released = self.volumes.teardown_session_mounts(peer.session_id);
-            let msg: &[u8] = if released > 0 {
-                b"storage.unmount OK (session mount drained)"
-            } else {
-                b"storage.unmount OK (0 active mounts)"
+                policy_epoch,
+                wire_args,
             };
-            push_reply_line(
-                reply,
-                req.req_seq,
-                DOMAIN_STORAGE,
-                DataFreshness::Live,
-                reply.render_epoch,
-                now_tick,
-                msg,
-            );
-            finalize_reply_eof(reply);
-            return true;
-        }
-        if req.operation_id == OP_NS_WORKSPACE_ACTIVATE {
-            handle_workspace_activate(req, reply.render_epoch, now_tick, reply);
-            finalize_reply_eof(reply);
-            return true;
-        }
-
-        let snap = telemetry_to_snapshot(telem, &self.compositor);
-        if let Some(tbl) = SystemQueryDispatcher::dispatch_live_table(
-            req.operation_id,
-            &snap,
-            &self.registry,
-            peer.session_rights_mask,
-        ) {
-            let final_tbl = if !req.pipe_stages.is_empty() {
-                let pipe = Plan9TypedPipeline::from_stage_list(&req.pipe_stages);
-                match pipe.execute_table_with_freshness::<1, 1>(
-                    &tbl,
-                    freshness,
-                    None,
-                    u32::from(peer.caller_domain_id),
-                    telem.policy_epoch.max(1),
-                ) {
-                    Ok(filtered) => filtered,
-                    Err(_) => {
-                        reply.status = 1;
-                        push_reply_line(
-                            reply,
-                            req.req_seq,
-                            req.domain_id,
-                            freshness,
-                            reply.render_epoch,
-                            now_tick,
-                            b"ERR: Plan 9 pipeline freshness or schema mismatch",
-                        );
-                        finalize_reply_eof(reply);
-                        return false;
-                    }
-                }
-            } else {
-                tbl
-            };
-            stream_table_into_reply(
-                &final_tbl,
-                req.req_seq,
-                req.domain_id,
-                freshness,
-                reply.render_epoch,
-                now_tick,
-                reply,
-            );
-            finalize_reply_eof(reply);
-            return true;
-        }
-
-        push_reply_line(
-            reply,
-            req.req_seq,
-            req.domain_id,
-            freshness,
-            reply.render_epoch,
-            now_tick,
-            b"OK: operation acknowledged by Ring 1 sysd",
-        );
-        finalize_reply_eof(reply);
-        true
-    }
-}
-
-fn open_wire_reader(req: &ConsoleIpcRequestV2) -> Option<IdlWireReader<'_>> {
-    let wire_len = usize::from(req.wire_len).min(req.wire_args.len());
-    if wire_len == 0 {
-        return None;
-    }
-    let hdr = IdlMessageHeaderV2 {
-        magic: 0,
-        abi_version: 0,
-        flags: IDL_MSG_FLAG_REQUEST,
-        domain_id: req.domain_id,
-        payload_len: wire_len as u16,
-        operation_id: req.operation_id,
-        schema_fingerprint: req.schema_fingerprint,
-        handle_count: 0,
-        depth: 1,
-        reserved0: 0,
-        crc32c: 0,
-    }
-    .seal();
-    IdlWireReader::new(&hdr, &req.wire_args[..wire_len], &[]).ok()
-}
-
-fn handle_storage_mount(
-    volumes: &mut MemoryVolumeTable<8, 16>,
-    req: &ConsoleIpcRequestV2,
-    peer: AuthenticatedPeer,
-    render_epoch: u32,
-    now_tick: u64,
-    reply: &mut ConsoleIpcReplyV2,
-) -> bool {
-    let mut mode = MountAccessMode::ReadOnly;
-    if let Some(mut rdr) = open_wire_reader(req) {
-        while let Ok(Some(f)) = rdr.next_field() {
-            if f.field_id == 3
-                && let os_abi::idl::IdlFieldValue::Bytes(b) = f.value
-                && let Ok(s) = core::str::from_utf8(b)
-                && let Some(m) = MountAccessMode::from_str_token(s)
+            let mut tbl = IdlResultTableV2::new("");
+            match self
+                .query_routes
+                .dispatch(req.domain_id, &qctx, &providers, &mut tbl)
             {
-                mode = m;
+                Ok(true) => {
+                    let final_tbl = if !req.pipe_stages.is_empty() {
+                        let pipe = Plan9TypedPipeline::from_stage_list(&req.pipe_stages);
+                        match pipe.execute_table_with_freshness::<1, 1>(
+                            &tbl,
+                            freshness,
+                            None,
+                            u32::from(peer.caller_domain_id),
+                            policy_epoch,
+                        ) {
+                            Ok(filtered) => filtered,
+                            Err(err) => {
+                                push_error_reply(
+                                    reply,
+                                    req.req_seq,
+                                    req.domain_id,
+                                    freshness,
+                                    render_epoch,
+                                    now_tick,
+                                    err,
+                                    "Plan 9 pipeline freshness or schema mismatch",
+                                );
+                                finalize_reply_eof(reply);
+                                return false;
+                            }
+                        }
+                    } else {
+                        tbl
+                    };
+                    stream_table_into_reply(
+                        &final_tbl,
+                        req.req_seq,
+                        req.domain_id,
+                        freshness,
+                        render_epoch,
+                        now_tick,
+                        reply,
+                    );
+                    finalize_reply_eof(reply);
+                    return true;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    push_error_reply(
+                        reply,
+                        req.req_seq,
+                        req.domain_id,
+                        freshness,
+                        render_epoch,
+                        now_tick,
+                        err,
+                        "query provider rejected request",
+                    );
+                    finalize_reply_eof(reply);
+                    return false;
+                }
             }
         }
-    }
-    match volumes.preview_mount(
-        "data-vol",
-        100,
-        mode,
-        MountLifetime::Session,
-        peer.session_id.max(1),
-        DOMAIN_STORAGE,
-    ) {
-        Ok(plan) => match volumes.commit_mount(&plan, mode == MountAccessMode::ReadOnly) {
-            Ok(_) => {
-                push_reply_line(
-                    reply,
+
+        // 2. Registered T0/T1 ServiceHandlerRegistry dispatch (fail-closed on unknown op).
+        let hctx = HandlerContext {
+            domain_id: req.domain_id,
+            operation_id: req.operation_id,
+            req_seq: req.req_seq,
+            peer,
+            now_tick,
+            policy_epoch,
+            wire_args,
+        };
+        let mut storage_h = StorageMountHandler {
+            volumes: &mut self.volumes,
+            schema_fingerprint: req.schema_fingerprint,
+        };
+        let mut ws_h = WorkspaceActivateHandler {
+            manifests: workspaces,
+            schema_fingerprint: req.schema_fingerprint,
+        };
+        let mut handlers: [&mut dyn ServiceHandlerPort; 2] = [&mut storage_h, &mut ws_h];
+        let mut out_tbl = IdlResultTableV2::new("");
+        match self
+            .handler_routes
+            .dispatch(&hctx, &mut handlers, &mut out_tbl)
+        {
+            Ok(ServiceDispatchOutcome::TableWritten) => {
+                stream_table_into_reply(
+                    &out_tbl,
                     req.req_seq,
-                    DOMAIN_STORAGE,
-                    DataFreshness::Live,
+                    req.domain_id,
+                    freshness,
                     render_epoch,
                     now_tick,
-                    b"storage.mount COMMITTED: data-vol (gen=7, mode=ro, lifetime=session)",
+                    reply,
                 );
+                finalize_reply_eof(reply);
                 true
             }
-            Err(_) => {
-                reply.status = 20;
+            Ok(ServiceDispatchOutcome::Message { buf, len }) => {
                 push_reply_line(
                     reply,
                     req.req_seq,
-                    DOMAIN_STORAGE,
+                    req.domain_id,
                     DataFreshness::Live,
                     render_epoch,
                     now_tick,
-                    b"storage.mount BLOCKED: rw mount requires approval or fresh gen",
+                    &buf[..usize::from(len).min(buf.len())],
                 );
+                finalize_reply_eof(reply);
+                true
+            }
+            Err(err) => {
+                let label = if err == KernelErrorCode::ToolNotFound {
+                    "operation not registered in Ring 1 sysd"
+                } else {
+                    "service handler rejected request"
+                };
+                push_error_reply(
+                    reply,
+                    req.req_seq,
+                    req.domain_id,
+                    freshness,
+                    render_epoch,
+                    now_tick,
+                    err,
+                    label,
+                );
+                finalize_reply_eof(reply);
                 false
             }
-        },
-        Err(_) => {
-            reply.status = 4;
-            push_reply_line(
-                reply,
-                req.req_seq,
-                DOMAIN_STORAGE,
-                DataFreshness::Live,
-                render_epoch,
-                now_tick,
-                b"storage.mount REJECTED: target conflict or invalid volume state",
-            );
-            false
         }
-    }
-}
-
-fn handle_workspace_activate(
-    req: &ConsoleIpcRequestV2,
-    render_epoch: u32,
-    now_tick: u64,
-    reply: &mut ConsoleIpcReplyV2,
-) {
-    let mut vm_debug = false;
-    if let Some(mut rdr) = open_wire_reader(req) {
-        while let Ok(Some(f)) = rdr.next_field() {
-            if f.field_id == 1
-                && let os_abi::idl::IdlFieldValue::Bytes(b) = f.value
-                && b.eq_ignore_ascii_case(b"vm-debug")
-            {
-                vm_debug = true;
-            }
-        }
-    }
-    if let Ok(g) = build_workspace_activate_graph(vm_debug, false, false)
-        && let Ok(rep) = g.resolve()
-    {
-        let msg: &[u8] = if rep.runnable {
-            b"workspace.activate READY: build-only profile (0 blockers)"
-        } else {
-            b"workspace.activate BLOCKED: missing tool:qemu + approval:hw-virtualization"
-        };
-        push_reply_line(
-            reply,
-            req.req_seq,
-            DOMAIN_NS,
-            DataFreshness::Live,
-            render_epoch,
-            now_tick,
-            msg,
-        );
     }
 }

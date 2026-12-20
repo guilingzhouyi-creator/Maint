@@ -10,6 +10,7 @@
 
 use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::error::KernelErrorCode;
+use os_abi::fixed_ring::FixedRing;
 use os_abi::native_bus::{ApprovalAuthority, FrontendKind, NativePrincipalRole};
 
 /// Kernel endpoint privilege role.
@@ -282,9 +283,7 @@ impl KernelEventV2 {
 /// Short output buffers fail closed with `BufferTooSmall` without dropping items.
 #[derive(Debug, Clone)]
 pub struct IsolatedEventQueue<const N: usize> {
-    slots: [KernelEventV2; N],
-    head: u16,
-    len: u16,
+    ring: FixedRing<KernelEventV2, N>,
 }
 
 impl<const N: usize> Default for IsolatedEventQueue<N> {
@@ -297,32 +296,23 @@ impl<const N: usize> IsolatedEventQueue<N> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            slots: [const { KernelEventV2::new(0, 0, 0, 0) }; N],
-            head: 0,
-            len: 0,
+            ring: FixedRing::new_filled(KernelEventV2::new(0, 0, 0, 0)),
         }
     }
 
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.len as usize
+        self.ring.len()
     }
 
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
+        self.ring.is_empty()
     }
 
     #[inline]
     pub fn push_event(&mut self, event: KernelEventV2) -> Result<(), KernelErrorCode> {
-        if N == 0 || usize::from(self.len) >= N {
-            return Err(KernelErrorCode::BackpressureFull);
-        }
-        let idx =
-            os_abi::codec::wrap_ring_index::<N>(usize::from(self.head) + usize::from(self.len));
-        self.slots[idx] = event;
-        self.len += 1;
-        Ok(())
+        self.ring.push(event)
     }
 
     pub fn push_bytes(&mut self, frame: &[u8]) -> Result<(), KernelErrorCode> {
@@ -337,18 +327,17 @@ impl<const N: usize> IsolatedEventQueue<N> {
     /// Pop the next 16 B event into `out_frame`; if `out_frame.len() < 16`, returns
     /// `BufferTooSmall` WITHOUT popping or discarding the event.
     pub fn pop_into(&mut self, out_frame: &mut [u8]) -> Result<Option<usize>, KernelErrorCode> {
-        if self.len == 0 || N == 0 {
+        if self.ring.is_empty() {
             return Ok(None);
         }
         if out_frame.len() < KERNEL_EVENT_FRAME_BYTES {
             return Err(KernelErrorCode::BufferTooSmall);
         }
-        let idx = usize::from(self.head);
-        let bytes = self.slots[idx].to_le_bytes();
+        let Some(ev) = self.ring.pop_scrub(KernelEventV2::new(0, 0, 0, 0)) else {
+            return Ok(None);
+        };
+        let bytes = ev.to_le_bytes();
         out_frame[..KERNEL_EVENT_FRAME_BYTES].copy_from_slice(&bytes);
-        self.slots[idx] = KernelEventV2::default();
-        self.head = os_abi::codec::wrap_ring_index::<N>(idx + 1) as u16;
-        self.len -= 1;
         Ok(Some(KERNEL_EVENT_FRAME_BYTES))
     }
 }

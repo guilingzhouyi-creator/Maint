@@ -1,6 +1,7 @@
 //! 12-bit x86_64 PCID (`1..=4095`) allocator, per-CPU LRU PCID cache (`CR3_PCID_NO_FLUSH`),
 //! and hardware `INVPCID` selective TLB invalidation.
 
+use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::error::KernelErrorCode;
 
 #[cfg(all(target_arch = "x86_64", not(miri)))]
@@ -162,11 +163,7 @@ impl<const SLOTS: usize> PerCpuPcidCache<SLOTS> {
 
         // Miss: allocate an unused slot if available, else evict the LRU slot.
         self.misses = self.misses.saturating_add(1);
-        let full_mask = if cap == 64 {
-            u64::MAX
-        } else {
-            (1u64 << cap) - 1
-        };
+        let full_mask = valid_mask_u64(cap);
         let free_mask = (!self.used_mask) & full_mask;
         let slot = if free_mask != 0 {
             let idx = free_mask.trailing_zeros() as usize;

@@ -1,7 +1,7 @@
 //! Open, non-hardcoded device discovery, declarative driver matching, and class-manager ABI
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, 64 B cache-line-aligned descriptors).
 
-use crate::codec::{crc32c_abi, write_bytes};
+use crate::codec::Crc32cHasher;
 use crate::constants::{
     ABI_DEVICE_DESC_MAGIC, ABI_MATCH_RULE_MAGIC, ABI_VERSION, BUS_KIND_ACPI_PLATFORM,
     BUS_KIND_EXT_BASE, BUS_KIND_FIRMWARE_TABLE, BUS_KIND_PCIE_ECAM, BUS_KIND_VIRTIO_MMIO,
@@ -12,6 +12,9 @@ use crate::constants::{
     SVC_DEV_STATE_MATCHED, SVC_DEV_STATE_ONLINE, SVC_DEV_STATE_QUARANTINED, SVC_MATCH_ALL,
 };
 use crate::error::KernelErrorCode;
+
+const DEV_DESC_MAGIC_SEED: u32 = Crc32cHasher::const_seed(&ABI_DEVICE_DESC_MAGIC.to_le_bytes());
+const MATCH_RULE_MAGIC_SEED: u32 = Crc32cHasher::const_seed(&ABI_MATCH_RULE_MAGIC.to_le_bytes());
 
 pub use crate::driver_ports::{BusEnumeratorPort, DeviceAdmissionPort, DriverClassManagerPort};
 pub use crate::passthrough_abi::DriverBindPlanV2;
@@ -38,6 +41,20 @@ impl BusKind {
     #[must_use]
     pub const fn is_external(self) -> bool {
         self.0 >= BUS_KIND_EXT_BASE
+    }
+
+    /// Canonical default display label for core buses (SSOT replacing duplicated match tables).
+    #[inline]
+    #[must_use]
+    pub const fn default_label(self) -> &'static str {
+        match self {
+            Self::PCIE_ECAM => "PCIe",
+            Self::ACPI_PLATFORM => "ACPI-PLAT",
+            Self::VIRTIO_MMIO => "VIRTIO",
+            Self::VIRTUAL_SYNTH => "VIRTUAL",
+            Self::FIRMWARE_TABLE => "FW-TABLE",
+            _ => "EXT-BUS",
+        }
     }
 }
 
@@ -109,6 +126,7 @@ pub struct DeviceDescV2 {
     pub abi_version: u16,
     pub flags: u16,
     pub device_uid: u32,
+    pub parent_uid: u32,
     pub bus_kind: u16,
     pub segment: u16,
     pub bus_addr_bdf: u32,
@@ -121,10 +139,10 @@ pub struct DeviceDescV2 {
     pub bar_count: u8,
     pub iommu_unit_idx: u8,
     pub irq_hint: u16,
+    pub acs_group_id: u32,
     pub compat_hash: u64,
     pub bar0_phys: u64,
-    pub bar0_len: u64,
-    pub acs_group_id: u32,
+    pub bar0_len: u32,
     pub crc32c: u32,
 }
 
@@ -171,6 +189,7 @@ impl DeviceDescV2 {
             abi_version: 0,
             flags: 0,
             device_uid: 0,
+            parent_uid: 0,
             bus_kind: 0,
             segment: 0,
             bus_addr_bdf: 0,
@@ -183,51 +202,44 @@ impl DeviceDescV2 {
             bar_count: 0,
             iommu_unit_idx: 0,
             irq_hint: 0,
+            acs_group_id: 0,
             compat_hash: 0,
             bar0_phys: 0,
             bar0_len: 0,
-            acs_group_id: 0,
             crc32c: 0,
         }
     }
 
     #[inline]
-    fn encode_body(&self) -> [u8; 60] {
-        let mut out = [0u8; 60];
-        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
-        let _ = write_bytes(&mut out, 6, &self.flags.to_le_bytes());
-        let _ = write_bytes(&mut out, 8, &self.device_uid.to_le_bytes());
-        let _ = write_bytes(&mut out, 12, &self.bus_kind.to_le_bytes());
-        let _ = write_bytes(&mut out, 14, &self.segment.to_le_bytes());
-        let _ = write_bytes(&mut out, 16, &self.bus_addr_bdf.to_le_bytes());
-        let _ = write_bytes(&mut out, 20, &self.vendor_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 22, &self.device_id.to_le_bytes());
-        let _ = write_bytes(
-            &mut out,
-            24,
-            &[
-                self.class_code,
-                self.subclass,
-                self.prog_if,
-                self.revision,
-                self.bar_count,
-                self.iommu_unit_idx,
-            ],
-        );
-        let _ = write_bytes(&mut out, 30, &self.irq_hint.to_le_bytes());
-        let _ = write_bytes(&mut out, 32, &self.compat_hash.to_le_bytes());
-        let _ = write_bytes(&mut out, 40, &self.bar0_phys.to_le_bytes());
-        let _ = write_bytes(&mut out, 48, &self.bar0_len.to_le_bytes());
-        let _ = write_bytes(&mut out, 56, &self.acs_group_id.to_le_bytes());
-        out
+    fn compute_crc_with_valid_magic(&self) -> u32 {
+        let words = [
+            u32::from(self.abi_version) | (u32::from(self.flags) << 16),
+            self.device_uid,
+            self.parent_uid,
+            u32::from(self.bus_kind) | (u32::from(self.segment) << 16),
+            self.bus_addr_bdf,
+            u32::from(self.vendor_id) | (u32::from(self.device_id) << 16),
+            u32::from_le_bytes([self.class_code, self.subclass, self.prog_if, self.revision]),
+            u32::from(self.bar_count)
+                | (u32::from(self.iommu_unit_idx) << 8)
+                | (u32::from(self.irq_hint) << 16),
+            self.acs_group_id,
+            self.compat_hash as u32,
+            (self.compat_hash >> 32) as u32,
+            self.bar0_phys as u32,
+            (self.bar0_phys >> 32) as u32,
+            self.bar0_len,
+        ];
+        let mut h = Crc32cHasher::from_raw_seed(DEV_DESC_MAGIC_SEED);
+        h.write_u32_words(&words);
+        h.finish()
     }
 
     #[must_use]
     pub fn seal(mut self) -> Self {
         self.magic = ABI_DEVICE_DESC_MAGIC;
         self.abi_version = ABI_VERSION;
-        self.crc32c = crc32c_abi(&self.encode_body());
+        self.crc32c = self.compute_crc_with_valid_magic();
         self
     }
 
@@ -244,7 +256,7 @@ impl DeviceDescV2 {
         if self.device_uid == 0 || !BusKind(self.bus_kind).is_valid() {
             return Err(KernelErrorCode::InvalidField);
         }
-        if crc32c_abi(&self.encode_body()) != self.crc32c {
+        if self.compute_crc_with_valid_magic() != self.crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())
@@ -279,37 +291,33 @@ impl DriverMatchRuleV2 {
     }
 
     #[inline]
-    fn encode_body(&self) -> [u8; 60] {
-        let mut out = [0u8; 60];
-        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
-        let _ = write_bytes(&mut out, 6, &self.match_mask.to_le_bytes());
-        let _ = write_bytes(&mut out, 8, &self.rule_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 12, &self.class_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 14, &self.bus_kind.to_le_bytes());
-        let _ = write_bytes(&mut out, 16, &self.driver_image_hash_prefix.to_le_bytes());
-        let _ = write_bytes(&mut out, 24, &self.compat_hash.to_le_bytes());
-        let _ = write_bytes(&mut out, 32, &self.vendor_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 34, &self.device_id.to_le_bytes());
-        let _ = write_bytes(
-            &mut out,
-            36,
-            &[self.class_code, self.subclass, self.prog_if, self.reserved0],
-        );
-        let _ = write_bytes(&mut out, 40, &self.priority.to_le_bytes());
-        let _ = write_bytes(&mut out, 42, &self.max_dma_budget_mb.to_le_bytes());
-        let _ = write_bytes(&mut out, 44, &self.required_caps.to_le_bytes());
-        let _ = write_bytes(&mut out, 48, &self.service_id_hint.to_le_bytes());
-        let _ = write_bytes(&mut out, 52, &self.reserved1[0].to_le_bytes());
-        let _ = write_bytes(&mut out, 56, &self.reserved1[1].to_le_bytes());
-        out
+    fn compute_crc_with_valid_magic(&self) -> u32 {
+        let words = [
+            u32::from(self.abi_version) | (u32::from(self.match_mask) << 16),
+            self.rule_id,
+            u32::from(self.class_id) | (u32::from(self.bus_kind) << 16),
+            self.driver_image_hash_prefix as u32,
+            (self.driver_image_hash_prefix >> 32) as u32,
+            self.compat_hash as u32,
+            (self.compat_hash >> 32) as u32,
+            u32::from(self.vendor_id) | (u32::from(self.device_id) << 16),
+            u32::from_le_bytes([self.class_code, self.subclass, self.prog_if, self.reserved0]),
+            u32::from(self.priority) | (u32::from(self.max_dma_budget_mb) << 16),
+            self.required_caps,
+            self.service_id_hint,
+            self.reserved1[0],
+            self.reserved1[1],
+        ];
+        let mut h = Crc32cHasher::from_raw_seed(MATCH_RULE_MAGIC_SEED);
+        h.write_u32_words(&words);
+        h.finish()
     }
 
     #[must_use]
     pub fn seal(mut self) -> Self {
         self.magic = ABI_MATCH_RULE_MAGIC;
         self.abi_version = ABI_VERSION;
-        self.crc32c = crc32c_abi(&self.encode_body());
+        self.crc32c = self.compute_crc_with_valid_magic();
         self
     }
 
@@ -333,7 +341,7 @@ impl DriverMatchRuleV2 {
         if self.reserved0 != 0 || self.reserved1 != [0, 0] {
             return Err(KernelErrorCode::ReservedNonZero);
         }
-        if crc32c_abi(&self.encode_body()) != self.crc32c {
+        if self.compute_crc_with_valid_magic() != self.crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())

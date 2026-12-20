@@ -154,6 +154,13 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
         self.mounts.iter().filter(|m| m.occupied).count()
     }
 
+    #[must_use]
+    pub fn find_volume_by_id(&self, volume_id: u64) -> Option<&MemoryVolume> {
+        self.volumes
+            .iter()
+            .find(|v| v.occupied && v.online && v.volume_id == volume_id)
+    }
+
     pub fn register_volume(
         &mut self,
         volume_id: u64,

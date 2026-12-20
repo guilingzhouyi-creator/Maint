@@ -6,13 +6,15 @@ use os_abi::constants::{
     KERN_PAGE_PERM_WRITE,
 };
 use os_abi::error::KernelErrorCode;
+use os_arch_x86_64::apic::LocalApicMode;
 use os_arch_x86_64::arch::{TLB_SHOOTDOWN_IPI_VECTOR, encode_fixed_ipi_icr};
+use os_arch_x86_64::cpu::CpuFeatures;
 use os_arch_x86_64::{X86_64Arch, paging};
 
 const HHDM: u64 = 0xFFFF_8000_0000_0000;
 
 fn configured() -> X86_64Arch {
-    X86_64Arch::new(HHDM, 0x1000, None, None)
+    X86_64Arch::new(HHDM, 0x1000, None, None, CpuFeatures::from_bits(0))
 }
 
 #[test]
@@ -67,7 +69,7 @@ fn paging_config_and_wx_fail_before_hardware_access() {
         Err(KernelErrorCode::InvalidField)
     );
     // Missing boot config returns UnsupportedArch without touching memory.
-    let mut unbooted = X86_64Arch::new(0, 0, None, None);
+    let mut unbooted = X86_64Arch::new(0, 0, None, None, CpuFeatures::from_bits(0));
     assert_eq!(
         unbooted.map_frame(
             VSpaceId(1),
@@ -306,4 +308,40 @@ fn w3_mmio_cache_bits_user_kernel_pte_separation_foreign_cr3_and_fixed_ipi() {
         arch.iommu_map(IommuDomainId(1), 0x1004, FrameId(0x2000), 4096, ro),
         Err(KernelErrorCode::InvalidField)
     );
+}
+
+#[test]
+fn x2apic_mode_persists_without_mmio_base() {
+    let feats = CpuFeatures::from_bits(CpuFeatures::X2APIC | CpuFeatures::TSC_DEADLINE);
+    let arch = X86_64Arch::new(HHDM, 0x1000, None, None, feats);
+    assert_eq!(arch.cpu_features(), feats);
+    assert_eq!(arch.lapic_mode(), Ok(LocalApicMode::X2ApicMsr));
+
+    let mmio_arch = X86_64Arch::new(
+        HHDM,
+        0x1000,
+        Some(HHDM + 0xFEE0_0000),
+        None,
+        CpuFeatures::from_bits(0),
+    );
+    assert_eq!(
+        mmio_arch.lapic_mode(),
+        Ok(LocalApicMode::XApicMmio {
+            virt_base: HHDM + 0xFEE0_0000
+        })
+    );
+}
+
+#[test]
+fn cr4_security_bits_enable_pcide_when_cpu_supports_pcid() {
+    use os_arch_x86_64::cpu::{X86_CR4_PCIDE, X86_CR4_SMEP, compute_cr4_security_bits};
+
+    let without_pcid = compute_cr4_security_bits(CpuFeatures::from_bits(CpuFeatures::SMEP));
+    assert_eq!(without_pcid & X86_CR4_SMEP, X86_CR4_SMEP);
+    assert_eq!(without_pcid & X86_CR4_PCIDE, 0);
+
+    let with_pcid = compute_cr4_security_bits(CpuFeatures::from_bits(
+        CpuFeatures::SMEP | CpuFeatures::PCID,
+    ));
+    assert_eq!(with_pcid & X86_CR4_PCIDE, X86_CR4_PCIDE);
 }

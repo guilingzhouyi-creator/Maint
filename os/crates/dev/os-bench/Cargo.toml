@@ -18,6 +18,7 @@ bench = false
 workspace = true
 
 [dependencies]
+maint-primitives.workspace = true
 os-abi.workspace = true
 os-tcb.workspace = true
 os-arch-x86_64.workspace = true

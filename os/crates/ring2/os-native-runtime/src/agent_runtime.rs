@@ -192,7 +192,7 @@ impl<const N: usize> FlatProvenanceGraph<N> {
         } else {
             Self::NO_PARENT
         };
-        let full = if N == 64 { u64::MAX } else { (1u64 << N) - 1 };
+        let full = os_abi::bitset_pool::valid_mask_u64(N);
         let free = (!self.live_mask) & full;
         if free == 0 {
             return Err(KernelErrorCode::QuotaExceeded);

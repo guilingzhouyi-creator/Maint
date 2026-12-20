@@ -1,43 +1,15 @@
 //! Unified 5-class open driver registration helpers and live `dev.tree` topology table export
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, zero hardcoded device rows).
 
-use os_abi::constants::{
-    BUS_KIND_ACPI_PLATFORM, BUS_KIND_FIRMWARE_TABLE, BUS_KIND_PCIE_ECAM, BUS_KIND_VIRTIO_MMIO,
-    BUS_KIND_VIRTUAL_SYNTH, DRV_CLASS_ACCEL, DRV_CLASS_BLOCK, DRV_CLASS_DISPLAY,
-    DRV_CLASS_FIRMWARE_PLATFORM, DRV_CLASS_INPUT, DRV_CLASS_NET, DRV_CLASS_SERIAL_RESCUE,
+use os_abi::device_abi::{
+    BusEnumeratorPort, BusKind, DeviceLifecycleState, DriverClassId, DriverClassManagerPort,
+    DriverMatchRuleV2,
 };
-use os_abi::device_abi::{BusKind, DeviceLifecycleState, DriverClassId, DriverMatchRuleV2};
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlCellV2, IdlColumnDescV2, IdlResultTableV2};
 
 use crate::matcher::DriverMatchTable;
 use crate::orchestrator::DriverOrchestrator;
-
-#[must_use]
-pub const fn bus_kind_label(bus: BusKind) -> &'static str {
-    match bus.0 {
-        BUS_KIND_PCIE_ECAM => "PCIe",
-        BUS_KIND_ACPI_PLATFORM => "ACPI-PLAT",
-        BUS_KIND_VIRTIO_MMIO => "VIRTIO",
-        BUS_KIND_VIRTUAL_SYNTH => "VIRTUAL",
-        BUS_KIND_FIRMWARE_TABLE => "FW-TABLE",
-        _ => "EXT-BUS",
-    }
-}
-
-#[must_use]
-pub const fn driver_class_label(class_id: DriverClassId) -> &'static str {
-    match class_id.0 {
-        DRV_CLASS_BLOCK => "BLOCK",
-        DRV_CLASS_ACCEL => "ACCEL",
-        DRV_CLASS_NET => "NET",
-        DRV_CLASS_DISPLAY => "DISPLAY",
-        DRV_CLASS_INPUT => "INPUT",
-        DRV_CLASS_SERIAL_RESCUE => "RESCUE",
-        DRV_CLASS_FIRMWARE_PLATFORM => "FW-PLAT",
-        _ => "EXT-CLS",
-    }
-}
 
 #[must_use]
 pub const fn lifecycle_state_label(state: DeviceLifecycleState) -> &'static str {
@@ -53,9 +25,39 @@ pub const fn lifecycle_state_label(state: DeviceLifecycleState) -> &'static str 
     }
 }
 
-/// Export live device & bound driver topology from `DriverOrchestrator` as an `IdlResultTableV2`.
+/// Resolve display name dynamically from self-reporting [`BusEnumeratorPort`]s (zero hardcoded bus match).
 #[must_use]
-pub fn export_device_tree_table<const N: usize>(orch: &DriverOrchestrator<N>) -> IdlResultTableV2 {
+pub fn resolve_bus_label<'a>(bus: BusKind, enumerators: &[&'a dyn BusEnumeratorPort]) -> &'a str {
+    for e in enumerators {
+        if e.bus_kind() == bus {
+            return e.display_name();
+        }
+    }
+    "EXT-BUS"
+}
+
+/// Resolve display name dynamically from self-reporting [`DriverClassManagerPort`]s (zero hardcoded class match).
+#[must_use]
+pub fn resolve_class_label<'a>(
+    class_id: DriverClassId,
+    class_managers: &[&'a dyn DriverClassManagerPort],
+) -> &'a str {
+    for m in class_managers {
+        if m.class_id() == class_id {
+            return m.display_name();
+        }
+    }
+    "EXT-CLS"
+}
+
+/// Export live device & bound driver topology from `DriverOrchestrator` using self-reported
+/// bus/class display names (`IdlResultTableV2`, zero hardcoded bus or class match arms).
+#[must_use]
+pub fn export_device_tree_table<const N: usize>(
+    orch: &DriverOrchestrator<N>,
+    enumerators: &[&dyn BusEnumeratorPort],
+    class_managers: &[&dyn DriverClassManagerPort],
+) -> IdlResultTableV2 {
     let mut table = IdlResultTableV2::new("UNIFIED DEVICE MANAGER TOPOLOGY (dev.tree)");
     let _ = table.add_column(IdlColumnDescV2::new("UID", 5));
     let _ = table.add_column(IdlColumnDescV2::new("BUS", 10));
@@ -71,11 +73,11 @@ pub fn export_device_tree_table<const N: usize>(orch: &DriverOrchestrator<N>) ->
         if let Some(rec) = orch.record_by_slot(idx) {
             let class_lbl = rec
                 .matched_rule
-                .map(|r| driver_class_label(DriverClassId(r.class_id)))
+                .map(|r| resolve_class_label(DriverClassId(r.class_id), class_managers))
                 .unwrap_or("UNBOUND");
             let row = [
                 IdlCellV2::U64(u64::from(rec.device.device_uid)),
-                IdlCellV2::text(bus_kind_label(BusKind(rec.device.bus_kind))),
+                IdlCellV2::text(resolve_bus_label(BusKind(rec.device.bus_kind), enumerators)),
                 IdlCellV2::text(class_lbl),
                 IdlCellV2::text(lifecycle_state_label(rec.state)),
                 IdlCellV2::Hex32(u32::from(rec.device.vendor_id)),

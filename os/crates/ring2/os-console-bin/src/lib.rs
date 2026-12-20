@@ -14,33 +14,21 @@
 use os_abi::color_abi::{ConsoleThemePreset, PAL_BG};
 use os_abi::compositor_abi::{CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_SELFCHECK};
 use os_abi::console_shm::{
-    ConsoleIpcRequestV2, KERN_USER_EXIT_PORTAL_ERR, KERN_USER_EXIT_SELFCHECK_OK,
+    CONSOLE_IPC_FLAG_NEEDS_TELEMETRY, ConsoleIpcRequestV2, KERN_USER_EXIT_PORTAL_ERR,
+    KERN_USER_EXIT_SELFCHECK_OK,
 };
 use os_abi::constants::{
-    KERN_USER_CONSOLE_SHM_VA, OP_CONSOLE_CLEAR, OP_CONSOLE_HELP, OP_CONSOLE_THEME,
-    OP_IDL_SCHEMA_LIST, OP_USER_JOB_CANCEL, OP_USER_JOBS_LIST,
+    IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_NEEDS_TELEMETRY, KERN_USER_CONSOLE_SHM_VA,
 };
 use os_abi::display_abi::DirtyRectV2;
 use os_abi::display_geom::encode_pixel_v2;
 use os_abi::pipeline_abi::UserSessionScopeV2;
 use os_console::{ConsoleLoopEvent, InteractiveConsole, rasterize_l0_grid_diff};
 use os_user_rt::{
-    ConsoleShmPortalView, sys_clock_read, sys_exit_console, sys_idl_channel_call,
-    sys_input_focus_bump, sys_power_halt_request, sys_service_bind_channel,
-    sys_surface_commit_rect, sys_wait_notify,
+    ConsoleShmPortalView, sys_exit_console, sys_idl_channel_call, sys_input_focus_bump,
+    sys_power_halt_request, sys_service_bind_channel, sys_surface_commit_batch, sys_wait_notify,
+    user_monotonic_ticks,
 };
-
-fn is_local_ring2_op(op_id: u32) -> bool {
-    matches!(
-        op_id,
-        OP_CONSOLE_CLEAR
-            | OP_CONSOLE_HELP
-            | OP_CONSOLE_THEME
-            | OP_IDL_SCHEMA_LIST
-            | OP_USER_JOBS_LIST
-            | OP_USER_JOB_CANCEL
-    )
-}
 
 fn fill_l0_backdrop_and_flush(
     portal: &mut ConsoleShmPortalView,
@@ -49,7 +37,7 @@ fn fill_l0_backdrop_and_flush(
 ) {
     let hdr = *portal.header();
     if (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_HAS_GOP) == 0 {
-        let now_tick = sys_clock_read();
+        let now_tick = user_monotonic_ticks();
         *frame_seq = frame_seq.saturating_add(1);
         console.grid.clear_dirty();
         portal.with_regions(|r| {
@@ -63,19 +51,18 @@ fn fill_l0_backdrop_and_flush(
     let fb_w = hdr.fb_width as u16;
     let fb_h = hdr.fb_height as u16;
     let bg_px = encode_pixel_v2(console.theme.color(PAL_BG), hdr.pixel_format);
-    portal.with_regions(|r| {
-        r.surface.fill(bg_px);
-    });
     *frame_seq = frame_seq.saturating_add(1);
-    let _ = sys_surface_commit_rect(
-        DirtyRectV2 {
-            x: 0,
-            y: 0,
-            width: fb_w,
-            height: fb_h,
-        },
-        *frame_seq,
-    );
+    let full_rect = DirtyRectV2 {
+        x: 0,
+        y: 0,
+        width: fb_w,
+        height: fb_h,
+    };
+    let n = portal.with_regions(|r| {
+        r.surface.fill(bg_px);
+        r.dirty_batch.stage_rects(&[full_rect], *frame_seq)
+    });
+    let _ = sys_surface_commit_batch(n, *frame_seq);
     console.grid.mark_all_dirty();
     flush_l0_dirty_grid(portal, console, frame_seq);
 }
@@ -86,7 +73,7 @@ fn flush_l0_dirty_grid(
     frame_seq: &mut u64,
 ) {
     let hdr = *portal.header();
-    let now_tick = sys_clock_read();
+    let now_tick = user_monotonic_ticks();
     if (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_HAS_GOP) == 0 {
         if console.grid.dirty_rows() > 0 {
             console.grid.clear_dirty();
@@ -113,25 +100,26 @@ fn flush_l0_dirty_grid(
     let fb_w = hdr.fb_width as u16;
     let fb_h = hdr.fb_height as u16;
     let stride = hdr.fb_stride_pixels as usize;
-    let mut blits = [DirtyRectV2::default(); 48];
-    let (n, _px) = portal.with_regions(|r| {
+    *frame_seq = frame_seq.saturating_add(1);
+    let staged = portal.with_regions(|r| {
         let params =
             console
                 .grid
                 .raster_params(fb_w, fb_h, stride, hdr.pixel_format, console.theme);
-        rasterize_l0_grid_diff(&params, r.surface, &mut blits)
-    });
-    console.grid.clear_dirty();
-    for rect in blits.iter().take(n) {
-        *frame_seq = frame_seq.saturating_add(1);
-        let _ = sys_surface_commit_rect(*rect, *frame_seq);
-    }
-    portal.with_regions(|r| {
+        let (n, _px) = rasterize_l0_grid_diff(&params, r.surface, &mut r.dirty_batch.rects);
+        r.dirty_batch.count = n as u16;
+        r.dirty_batch.flags = 0;
+        r.dirty_batch.frame_seq = *frame_seq as u32;
         console
             .stream_consumer
             .record_frame_commit(r.heartbeat, now_tick, *frame_seq);
         r.heartbeat.pulse_loop(now_tick, 0);
+        n as u16
     });
+    console.grid.clear_dirty();
+    if staged > 0 {
+        let _ = sys_surface_commit_batch(staged, *frame_seq);
+    }
 }
 
 fn dispatch_to_ring1_and_stream(
@@ -140,13 +128,18 @@ fn dispatch_to_ring1_and_stream(
     console: &mut InteractiveConsole,
     frame_seq: &mut u64,
 ) {
-    if is_local_ring2_op(inv.header.operation_id) {
+    if (inv.contract_flags & IDL_CONTRACT_LOCAL_RING2) != 0 {
         return;
     }
     let pipe_stages = console.take_active_pipe_stages().unwrap_or_default();
     let wire_len = inv.payload_len.min(256);
     let mut wire_args = [0u8; 256];
     wire_args[..wire_len].copy_from_slice(console.wire_payload(wire_len));
+    let request_flags = if (inv.contract_flags & IDL_CONTRACT_NEEDS_TELEMETRY) != 0 {
+        CONSOLE_IPC_FLAG_NEEDS_TELEMETRY
+    } else {
+        0
+    };
 
     portal.with_regions(|r| {
         *r.ipc_req = ConsoleIpcRequestV2 {
@@ -154,6 +147,8 @@ fn dispatch_to_ring1_and_stream(
             domain_id: inv.header.domain_id,
             wire_len: wire_len as u16,
             operation_id: inv.header.operation_id,
+            request_flags,
+            reserved0: 0,
             schema_fingerprint: inv.header.schema_fingerprint,
             pipe_stages,
             wire_args,
@@ -168,36 +163,38 @@ fn dispatch_to_ring1_and_stream(
         wire_len as u32,
     );
 
-    let reply = portal.with_regions(|r| *r.ipc_reply);
-    let mut force_full_redraw = reply.approval_applied != 0;
+    // Zero-copy streaming directly from SHM `ipc_reply` (eliminates 3 KiB stack copy per RPC).
     console.stream_consumer.reset_tick_budget();
-    let chunk_n = usize::from(reply.chunk_count).min(reply.chunks.len());
-    for chunk in reply.chunks.iter().take(chunk_n) {
-        let mut out = portal.with_regions(|r| {
-            console.apply_stream_chunk(&chunk.header, &chunk.payload, 0, Some(r.heartbeat))
-        });
-        if matches!(
-            out,
-            Ok(os_console::StreamConsumeOutcome::WatchdogRerenderRequested(
-                _
-            ))
-        ) {
-            force_full_redraw = true;
-            out = portal.with_regions(|r| {
-                console.apply_stream_chunk(&chunk.header, &chunk.payload, 0, Some(r.heartbeat))
-            });
+    let (reply_status, force_full_redraw) = portal.with_regions(|r| {
+        let reply = &*r.ipc_reply;
+        let mut redraw = reply.approval_applied != 0;
+        let chunk_n = usize::from(reply.chunk_count).min(reply.chunks.len());
+        for chunk in reply.chunks.iter().take(chunk_n) {
+            let mut out =
+                console.apply_stream_chunk(&chunk.header, &chunk.payload, 0, Some(r.heartbeat));
+            if matches!(
+                out,
+                Ok(os_console::StreamConsumeOutcome::WatchdogRerenderRequested(
+                    _
+                ))
+            ) {
+                redraw = true;
+                out =
+                    console.apply_stream_chunk(&chunk.header, &chunk.payload, 0, Some(r.heartbeat));
+            }
+            if matches!(
+                out,
+                Ok(os_console::StreamConsumeOutcome::Accepted {
+                    rerender_triggered: true,
+                    ..
+                })
+            ) {
+                redraw = true;
+            }
         }
-        if matches!(
-            out,
-            Ok(os_console::StreamConsumeOutcome::Accepted {
-                rerender_triggered: true,
-                ..
-            })
-        ) {
-            force_full_redraw = true;
-        }
-    }
-    console.finish_stream_and_prompt(i32::from(reply.status));
+        (i32::from(reply.status), redraw)
+    });
+    console.finish_stream_and_prompt(reply_status);
     if force_full_redraw {
         fill_l0_backdrop_and_flush(portal, console, frame_seq);
     }
@@ -258,7 +255,7 @@ pub fn run_user_console(portal_va: u64) -> ! {
 
         // 2. Real Dual-CPL3 IPC roundtrip (`CR3 #2 -> CR3 #1 SYSD.ELF -> CR3 #2`) + watchdog rerender.
         for &b in b"sys.status\n" {
-            let tick = sys_clock_read();
+            let tick = user_monotonic_ticks();
             let ev = console.feed_serial_byte(b, tick);
             if let ConsoleLoopEvent::IdlDispatched(inv) = ev {
                 dispatch_to_ring1_and_stream(inv, &mut portal, &mut console, &mut frame_seq);
@@ -279,7 +276,7 @@ pub fn run_user_console(portal_va: u64) -> ! {
         let mut drained = false;
         while let Some(key) = portal.poll_key_event() {
             drained = true;
-            let tick = sys_clock_read();
+            let tick = user_monotonic_ticks();
             let ev = console.feed_key_event(key, tick);
             if let ConsoleLoopEvent::IdlDispatched(inv) = ev {
                 dispatch_to_ring1_and_stream(inv, &mut portal, &mut console, &mut frame_seq);
@@ -287,7 +284,7 @@ pub fn run_user_console(portal_va: u64) -> ! {
             flush_l0_dirty_grid(&mut portal, &mut console, &mut frame_seq);
         }
         if !drained {
-            let now = sys_clock_read();
+            let now = user_monotonic_ticks();
             portal.with_regions(|r| r.heartbeat.pulse_loop(now, 0));
             let _ = sys_wait_notify(now.saturating_add(1));
         }

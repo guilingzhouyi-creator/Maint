@@ -4,7 +4,7 @@
 //! Provides:
 //! - `IsolatedBlockDomain`: zero-heap SoA `DmaWindowTable<16>` IOMMU DMA enforcement + P0/P1 passthrough binding
 //! - `BlockClassManager`: open `DriverClassManagerPort` (`DriverClassId::BLOCK`) backed by `BoundDeviceTable`
-//! - `BlockDriverHost`: hybrid adaptive short-poll -> IRQ `DriverLoopHostPort` backed by `FixedDriverRing`
+//! - `BlockDriverHost`: hybrid adaptive short-poll -> IRQ `DriverHostPort` backed by `FixedRing`
 
 #![no_std]
 #![forbid(unsafe_code)]

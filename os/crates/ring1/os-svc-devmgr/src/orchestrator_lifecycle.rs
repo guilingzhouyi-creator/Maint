@@ -5,10 +5,48 @@ use os_abi::device_abi::{DeviceLifecycleState, DriverClassId, DriverClassManager
 use os_abi::error::KernelErrorCode;
 use os_abi::procmgr_abi::ProcControlPort;
 
-use crate::orchestrator::{DriverOrchestrator, find_class_mgr};
+use crate::orchestrator::DriverOrchestrator;
 use crate::orchestrator_types::DevicePowerState;
 
+#[inline]
+pub(crate) fn find_class_mgr(
+    class_managers: &[&mut dyn DriverClassManagerPort],
+    class_id: DriverClassId,
+) -> Option<usize> {
+    let mut i = 0usize;
+    while i < class_managers.len() {
+        if class_managers[i].class_id() == class_id {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 impl<const N: usize> DriverOrchestrator<N> {
+    /// Confirm a `Binding` driver host has booted and emitted its first healthy `HeartbeatFrameV2`,
+    /// promoting `Binding -> Online` (fail-closed if domain does not match the bound plan).
+    pub fn on_driver_heartbeat(
+        &mut self,
+        hb: &os_abi::procmgr_abi::HeartbeatFrameV2,
+    ) -> Result<usize, KernelErrorCode> {
+        hb.validate()?;
+        let mut mask = self.occupied_mask;
+        let mut promoted = 0usize;
+        while mask != 0 {
+            let slot = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let Some(plan) = self.slots[slot].bind_plan
+                && plan.domain_id == hb.domain_id
+                && hb.error_streak == 0
+                && self.states[slot] == DeviceLifecycleState::Binding
+            {
+                self.transition_slot(slot, DeviceLifecycleState::Online)?;
+                promoted += 1;
+            }
+        }
+        Ok(promoted)
+    }
     /// Fault isolation path: tear down driver process via `ProcControlPort`, notify class manager,
     /// and transition `Online|Degraded -> Quarantined`.
     pub fn on_driver_fault<C: ProcControlPort>(

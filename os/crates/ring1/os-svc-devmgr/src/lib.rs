@@ -30,10 +30,11 @@ pub use loop_engine::{DevMgrLoop, DevMgrTickReport};
 pub use matcher::{DriverMatchTable, MatchedRule};
 pub use orchestrator::DriverOrchestrator;
 pub use orchestrator_types::{
-    ClassManagerMeta, ClassManagerRegistry, DevMgrStats, DevicePowerState, DeviceSlotRecord,
+    ClassManagerIpcTransport, ClassManagerMeta, ClassManagerRegistry, DevMgrStats,
+    DevicePowerState, DeviceSlotRecord, DriverIdAllocator, IpcClassManagerProxy,
 };
 pub use prober::{DeviceProber, PlatformBusEnumerator, ProbeDeltaReport, SliceBusEnumerator};
 pub use tree_query::{
-    bus_kind_label, driver_class_label, export_device_tree_table, lifecycle_state_label,
-    register_class_rules_batch,
+    export_device_tree_table, lifecycle_state_label, register_class_rules_batch, resolve_bus_label,
+    resolve_class_label,
 };

@@ -129,8 +129,7 @@ impl ApprovalPromptView {
             crc32c: 0,
             reserved1: 0,
         };
-        let bytes = raw.to_le_bytes();
-        ElicitationRespondPayloadV2::parse(&bytes)
+        raw.seal()
     }
 }
 
@@ -194,7 +193,7 @@ impl<const N: usize> ApprovalProxyQueue<N> {
         else {
             return Err(KernelErrorCode::ResourceNotFound);
         };
-        let Some(prompt) = *slot else {
+        let Some(prompt) = slot.as_ref() else {
             return Err(KernelErrorCode::ResourceNotFound);
         };
         let response = prompt.build_response(authority, approve)?;
@@ -298,9 +297,9 @@ impl ApprovalCardOverlay {
         now_tick: u64,
         authority: ApprovalAuthority,
     ) -> ApprovalKeyOutcome {
-        let Some(prompt) = self.active_prompt else {
+        if self.active_prompt.is_none() {
             return ApprovalKeyOutcome::Inactive;
-        };
+        }
         if ev.action != KeyActionV2::Press as u8 {
             return ApprovalKeyOutcome::IgnoredNonDecisionKey;
         }
@@ -327,6 +326,9 @@ impl ApprovalCardOverlay {
         };
         let Some(approve) = decision else {
             return ApprovalKeyOutcome::IgnoredNonDecisionKey;
+        };
+        let Some(prompt) = self.active_prompt.as_ref() else {
+            return ApprovalKeyOutcome::Inactive;
         };
         match prompt.build_response(authority, approve) {
             Ok(resp) => {

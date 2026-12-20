@@ -1,12 +1,13 @@
 //! Isolated CPL3 Display Driver Loop Host (`DisplayDriverHost`, `#![no_std]`, `#![forbid(unsafe_code)]`).
 
+use os_abi::constants::{DRV_MAX_BATCH_SQE, UI_MAX_DIRTY_RECTS};
 use os_abi::device_abi::DriverClassId;
 use os_abi::display_abi::{DirtyRectV2, DisplaySurfaceGrantV2};
 use os_abi::driver_loop::{
-    DriverControlCmd, DriverHostHealth, DriverHostPort, DriverLoopHostPort, PollBudget,
+    DriverControlCmd, DriverHostControlState, DriverHostHealth, DriverHostPort, PollBudget,
 };
-use os_abi::driver_ports::FixedDriverRing;
 use os_abi::error::KernelErrorCode;
+use os_abi::fixed_ring::FixedRing;
 use os_abi::procmgr_abi::HeartbeatFrameV2;
 
 use crate::dirty_rect::DamageCoalescer;
@@ -18,18 +19,31 @@ pub struct DisplayDamageReq {
     pub rect: DirtyRectV2,
 }
 
+impl DisplayDamageReq {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            revocation_epoch: 0,
+            rect: DirtyRectV2 {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+        }
+    }
+}
+
 /// CPL3 Display Driver Domain Loop Host aligned 1:1 with `DriverDomainLoop` `D0..=D5`.
 #[derive(Debug, Clone)]
 pub struct DisplayDriverHost<const Q: usize = 32> {
     grant: Option<DisplaySurfaceGrantV2>,
-    pending_cmd: DriverControlCmd,
-    queue: FixedDriverRing<DisplayDamageReq, Q>,
+    ctrl: DriverHostControlState,
+    queue: FixedRing<DisplayDamageReq, Q>,
     coalescer: DamageCoalescer,
     in_flight_rects: u16,
     frames_committed: u64,
     rects_committed: u64,
-    quarantined: bool,
-    last_heartbeat: Option<HeartbeatFrameV2>,
 }
 
 impl<const Q: usize> DisplayDriverHost<Q> {
@@ -37,14 +51,12 @@ impl<const Q: usize> DisplayDriverHost<Q> {
     pub const fn new(screen_w: u16, screen_h: u16) -> Self {
         Self {
             grant: None,
-            pending_cmd: DriverControlCmd::None,
-            queue: FixedDriverRing::new(),
+            ctrl: DriverHostControlState::new(),
+            queue: FixedRing::new_filled(DisplayDamageReq::empty()),
             coalescer: DamageCoalescer::new(screen_w, screen_h),
             in_flight_rects: 0,
             frames_committed: 0,
             rects_committed: 0,
-            quarantined: false,
-            last_heartbeat: None,
         }
     }
 
@@ -58,11 +70,11 @@ impl<const Q: usize> DisplayDriverHost<Q> {
     }
 
     pub fn push_control(&mut self, cmd: DriverControlCmd) {
-        self.pending_cmd = cmd;
+        self.ctrl.push_control(cmd);
     }
 
     pub fn enqueue_damage(&mut self, req: DisplayDamageReq) -> Result<(), KernelErrorCode> {
-        if self.quarantined {
+        if self.ctrl.is_quarantined() {
             return Err(KernelErrorCode::PermissionDenied);
         }
         self.queue.push(req)
@@ -80,24 +92,22 @@ impl<const Q: usize> DisplayDriverHost<Q> {
 
     #[must_use]
     pub const fn is_quarantined(&self) -> bool {
-        self.quarantined
+        self.ctrl.is_quarantined()
     }
 
     #[must_use]
     pub const fn last_heartbeat(&self) -> Option<HeartbeatFrameV2> {
-        self.last_heartbeat
+        self.ctrl.last_heartbeat()
     }
 }
 
-impl<const Q: usize> DriverLoopHostPort for DisplayDriverHost<Q> {
-    fn class_id(&self) -> DriverClassId {
+impl<const Q: usize> DriverHostPort for DisplayDriverHost<Q> {
+    fn driver_class_id(&self) -> DriverClassId {
         DriverClassId::DISPLAY
     }
 
     fn poll_control(&mut self) -> DriverControlCmd {
-        let c = self.pending_cmd;
-        self.pending_cmd = DriverControlCmd::None;
-        c
+        self.ctrl.poll_control()
     }
 
     fn intake_and_submit(
@@ -105,7 +115,7 @@ impl<const Q: usize> DriverLoopHostPort for DisplayDriverHost<Q> {
         max_sqes: usize,
         expected_epoch: u32,
     ) -> Result<usize, KernelErrorCode> {
-        if self.quarantined {
+        if self.ctrl.is_quarantined() {
             return Err(KernelErrorCode::PermissionDenied);
         }
         if let Some(g) = self.grant
@@ -133,7 +143,7 @@ impl<const Q: usize> DriverLoopHostPort for DisplayDriverHost<Q> {
             self.in_flight_rects = 0;
             return Ok(0);
         }
-        let mut out = [DirtyRectV2::default(); 16];
+        let mut out = [DirtyRectV2::default(); UI_MAX_DIRTY_RECTS];
         let n = self.coalescer.drain_into(&mut out);
         self.in_flight_rects = 0;
         self.frames_committed = self.frames_committed.saturating_add(1);
@@ -146,45 +156,23 @@ impl<const Q: usize> DriverLoopHostPort for DisplayDriverHost<Q> {
     }
 
     fn abort_and_quarantine(&mut self, _fault_code: u16) {
-        self.quarantined = true;
+        self.ctrl.mark_quarantined();
         self.grant = None;
         self.queue.clear();
-        let mut dump = [DirtyRectV2::default(); 16];
+        let mut dump = [DirtyRectV2::default(); UI_MAX_DIRTY_RECTS];
         let _ = self.coalescer.drain_into(&mut dump);
         self.in_flight_rects = 0;
     }
 
     fn emit_heartbeat(&mut self, frame: HeartbeatFrameV2) {
-        self.last_heartbeat = Some(frame);
-    }
-}
-
-impl<const Q: usize> DriverHostPort for DisplayDriverHost<Q> {
-    fn driver_class_id(&self) -> DriverClassId {
-        DriverClassId::DISPLAY
+        self.ctrl.emit_heartbeat(frame);
     }
 
     fn poll_budget(&self) -> PollBudget {
         PollBudget {
-            max_items: Q.min(32) as u16,
+            max_items: Q.min(DRV_MAX_BATCH_SQE) as u16,
             irq_rearm_watermark: 1,
         }
-    }
-
-    fn service_rx_batch(
-        &mut self,
-        budget: PollBudget,
-        expected_epoch: u32,
-        now_tick: u64,
-    ) -> Result<u16, KernelErrorCode> {
-        let _ = self.intake_and_submit(usize::from(budget.max_items), expected_epoch)?;
-        let done = self.harvest_completions(now_tick)?;
-        Ok(done.min(usize::from(u16::MAX)) as u16)
-    }
-
-    fn handle_irq_or_rearm(&mut self, serviced_items: u16) -> bool {
-        self.poll_budget()
-            .should_rearm_irq(serviced_items, self.in_flight_rects)
     }
 
     fn health_snapshot(&self) -> DriverHostHealth {
@@ -192,7 +180,7 @@ impl<const Q: usize> DriverHostPort for DisplayDriverHost<Q> {
             class_id: DriverClassId::DISPLAY,
             in_flight: self.in_flight_rects,
             irq_armed: self.in_flight_rects == 0,
-            quarantined: self.quarantined,
+            quarantined: self.ctrl.is_quarantined(),
             completed_total: self.rects_committed,
         }
     }

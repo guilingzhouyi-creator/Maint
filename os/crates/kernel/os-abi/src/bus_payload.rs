@@ -1,7 +1,7 @@
 //! Canonical MCP payload cursor and structured views (zero-alloc, panic-free).
 //! Canonical TLV helpers live in [`crate::tlv`] and are re-exported here.
 
-use crate::codec::{read_u32_le, read_u64_le};
+use crate::codec::{Crc32cHasher, is_all_zero, read_u32_le, read_u64_le};
 use crate::error::KernelErrorCode;
 use crate::uri::CanonicalUriV2;
 
@@ -194,6 +194,43 @@ const _: () = {
 };
 
 impl ElicitationRespondPayloadV2 {
+    #[inline]
+    fn compute_crc(&self) -> u32 {
+        let mut h = Crc32cHasher::new();
+        h.write_u64(self.approval_id);
+        h.write_u64(self.policy_epoch);
+        h.write_u64(self.session_badge);
+        let tail8 = [
+            self.decision,
+            self.reserved0[0],
+            self.reserved0[1],
+            self.reserved0[2],
+            self.reserved0[3],
+            self.reserved0[4],
+            self.reserved0[5],
+            self.reserved0[6],
+        ];
+        h.write_bytes(&tail8);
+        h.write_bytes(&self.bound_action_sha256);
+        h.write_bytes(&self.bound_uri_sha256);
+        h.write_bytes(&self.bound_args_sha256);
+        h.write_bytes(&self.bound_profile_sha256);
+        h.write_bytes(&self.nonce);
+        h.finish()
+    }
+
+    /// Validate fields and seal `crc32c` in-place (avoids 184 B serialize+parse roundtrip).
+    pub fn seal(mut self) -> Result<Self, KernelErrorCode> {
+        if self.approval_id == 0 || self.session_badge == 0 || self.decision > 1 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if !is_all_zero(&self.reserved0) || self.reserved1 != 0 {
+            return Err(KernelErrorCode::ReservedNonZero);
+        }
+        self.crc32c = self.compute_crc();
+        Ok(self)
+    }
+
     #[must_use]
     pub fn to_le_bytes(&self) -> [u8; 184] {
         let mut out = [0u8; 184];

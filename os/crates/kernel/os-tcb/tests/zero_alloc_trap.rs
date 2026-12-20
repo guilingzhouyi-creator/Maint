@@ -544,21 +544,13 @@ fn tcb_hot_paths_allocate_zero_heap() {
         let mut port: os_tcb::async_port::KernelAsyncPort<16> =
             os_tcb::async_port::KernelAsyncPort::new();
         let sqe = os_abi::async_abi::AsyncSqeV2 {
-            magic: 0,
-            abi_version: 0,
-            event_kind: os_abi::async_abi::AsyncEventKind::TimerArm as u8,
+            event_kind: os_abi::async_abi::AsyncEventKind::TIMER_ARM.0,
             priority_class: os_abi::async_abi::AsyncPriorityClass::InteractiveForeground as u8,
             domain_id: 1,
             cancel_epoch: 1,
             task_token: 88,
-            target_cap_slot: 0,
-            target_cap_gen: 0,
             deadline_or_arg0: 40,
-            arg1: 0,
-            arg2: 0,
-            flags: 0,
-            reserved0: 0,
-            crc32c: 0,
+            ..os_abi::async_abi::AsyncSqeV2::EMPTY
         }
         .seal();
         let _ = port.submit_batch(&[sqe], sched.timer_wheel_mut(), 25);

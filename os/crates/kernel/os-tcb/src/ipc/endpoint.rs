@@ -2,6 +2,7 @@
 
 use super::{KERN_IPC_MAX_CAPS, KERN_IPC_MAX_WORDS};
 use os_abi::error::KernelErrorCode;
+use os_abi::fixed_ring::FixedRing;
 use os_abi::ipc::{EndpointDescV2, MsgTagV2};
 
 /// Fixed-size IPC message body (no heap; cap ids are kernel object references).
@@ -15,8 +16,9 @@ pub struct MessageV2 {
     pub sender_badge: u64,
 }
 
-impl Default for MessageV2 {
-    fn default() -> Self {
+impl MessageV2 {
+    #[must_use]
+    pub const fn empty() -> Self {
         Self {
             tag: MsgTagV2(0),
             words: [0; KERN_IPC_MAX_WORDS],
@@ -28,12 +30,16 @@ impl Default for MessageV2 {
     }
 }
 
-/// Fixed-depth ring queue used by an [`Endpoint`].
+impl Default for MessageV2 {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+/// Fixed-depth power-of-two ring queue used by an [`Endpoint`] (zero runtime `%` division).
 #[derive(Debug, Clone)]
 pub struct EndpointQueue<const CAP: usize> {
-    slots: [MessageV2; CAP],
-    head: usize,
-    len: usize,
+    ring: FixedRing<MessageV2, CAP>,
 }
 
 impl<const CAP: usize> Default for EndpointQueue<CAP> {
@@ -46,50 +52,26 @@ impl<const CAP: usize> EndpointQueue<CAP> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            slots: [const {
-                MessageV2 {
-                    tag: MsgTagV2(0),
-                    words: [0; KERN_IPC_MAX_WORDS],
-                    cap_ids: [0; KERN_IPC_MAX_CAPS],
-                    cap_generations: [0; KERN_IPC_MAX_CAPS],
-                    cap_count: 0,
-                    sender_badge: 0,
-                }
-            }; CAP],
-            head: 0,
-            len: 0,
+            ring: FixedRing::new_filled(MessageV2::empty()),
         }
     }
 
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.len
+        self.ring.len()
     }
 
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
+        self.ring.is_empty()
     }
 
     pub fn push(&mut self, msg: MessageV2) -> Result<(), KernelErrorCode> {
-        if CAP == 0 || self.len >= CAP {
-            return Err(KernelErrorCode::BackpressureFull);
-        }
-        let idx = (self.head + self.len) % CAP;
-        self.slots[idx] = msg;
-        self.len += 1;
-        Ok(())
+        self.ring.push(msg)
     }
 
     pub fn pop(&mut self) -> Option<MessageV2> {
-        if self.len == 0 || CAP == 0 {
-            return None;
-        }
-        let msg = self.slots[self.head];
-        self.slots[self.head] = MessageV2::default();
-        self.head = (self.head + 1) % CAP;
-        self.len -= 1;
-        Some(msg)
+        self.ring.pop_scrub(MessageV2::empty())
     }
 }
 

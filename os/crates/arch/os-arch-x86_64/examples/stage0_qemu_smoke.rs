@@ -13,9 +13,16 @@ use os_abi::constants::{KERN_PAGE_PERM_EXEC, KERN_PAGE_PERM_READ, KERN_PAGE_PERM
 use os_abi::error::KernelErrorCode;
 use os_arch_x86_64::X86_64Arch;
 use os_arch_x86_64::arch::{TLB_SHOOTDOWN_IPI_VECTOR, encode_fixed_ipi_icr};
+use os_arch_x86_64::cpu::CpuFeatures;
 
 fn run_stage0_arch_checks() -> bool {
-    let mut arch = X86_64Arch::new(0xFFFF_8000_0000_0000, 0x1000, None, None);
+    let mut arch = X86_64Arch::new(
+        0xFFFF_8000_0000_0000,
+        0x1000,
+        None,
+        None,
+        CpuFeatures::from_bits(0),
+    );
 
     // 1. W^X page mapping MUST fail closed before dereferencing page tables.
     let wx = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE | KERN_PAGE_PERM_EXEC);

@@ -5,9 +5,7 @@ use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::ObjectId;
 
 use crate::storage_pool::NativeStoragePool;
-use crate::storage_types::{
-    BlockMediaProfile, CommitLogEntry, LogicalObjectRecord, ReconnectReport, StorageClass,
-};
+use crate::storage_types::{CommitLogEntry, LogicalObjectRecord, ReconnectReport, StorageClass};
 
 impl<const DEVS: usize, const OBJS: usize, const LOG: usize> NativeStoragePool<DEVS, OBJS, LOG> {
     #[inline]
@@ -37,13 +35,13 @@ impl<const DEVS: usize, const OBJS: usize, const LOG: usize> NativeStoragePool<D
         if let Some((p_idx, r_idx)) = dev_indices {
             let p = &mut self.devices[p_idx];
             p.used_blocks = p.used_blocks.saturating_add(entry.size_blocks);
-            if matches!(p.kind, BlockMediaProfile::FdpHinted) && entry.fdp_ruh_id != 0 {
+            if p.kind.supports_fdp() && entry.fdp_ruh_id != 0 {
                 p.fdp_placement_hint = entry.fdp_ruh_id;
             }
             if let Some(ri) = r_idx {
                 let r = &mut self.devices[ri];
                 r.used_blocks = r.used_blocks.saturating_add(entry.size_blocks);
-                if matches!(r.kind, BlockMediaProfile::FdpHinted) && entry.fdp_ruh_id != 0 {
+                if r.kind.supports_fdp() && entry.fdp_ruh_id != 0 {
                     r.fdp_placement_hint = entry.fdp_ruh_id;
                 }
             }
@@ -52,7 +50,7 @@ impl<const DEVS: usize, const OBJS: usize, const LOG: usize> NativeStoragePool<D
         for dev in &mut self.devices[..self.device_count] {
             if dev.device_id == entry.primary_device || dev.device_id == entry.replica_device {
                 dev.used_blocks = dev.used_blocks.saturating_add(entry.size_blocks);
-                if matches!(dev.kind, BlockMediaProfile::FdpHinted) && entry.fdp_ruh_id != 0 {
+                if dev.kind.supports_fdp() && entry.fdp_ruh_id != 0 {
                     dev.fdp_placement_hint = entry.fdp_ruh_id;
                 }
             }
@@ -220,7 +218,7 @@ impl<const DEVS: usize, const OBJS: usize, const LOG: usize> NativeStoragePool<D
         else {
             return Err(KernelErrorCode::ResourceNotFound);
         };
-        if !matches!(dev.kind, BlockMediaProfile::ZnsZone) {
+        if !dev.kind.is_zns() {
             return Err(KernelErrorCode::Unsupported);
         }
         dev.zns_write_pointer = 0;

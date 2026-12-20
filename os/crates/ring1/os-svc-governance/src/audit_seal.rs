@@ -25,7 +25,7 @@ impl Default for MerkleFrontier {
 
 /// Compact rollback delta recording ONLY the peak heights mutated during a staged batch
 /// (avoids cloning the entire 1,032-byte `MerkleFrontier` on every batch).
-struct FrontierDelta {
+pub(crate) struct FrontierDelta {
     saved_mask: u32,
     saved_peaks: [[u8; 32]; 32],
     prev_count: u64,
@@ -33,7 +33,7 @@ struct FrontierDelta {
 
 impl FrontierDelta {
     #[inline]
-    fn begin(frontier: &MerkleFrontier) -> Self {
+    pub(crate) fn begin(frontier: &MerkleFrontier) -> Self {
         Self {
             saved_mask: 0,
             saved_peaks: [[0u8; 32]; 32],
@@ -51,7 +51,7 @@ impl FrontierDelta {
     }
 
     #[cold]
-    fn rollback(self, frontier: &mut MerkleFrontier) {
+    pub(crate) fn rollback(self, frontier: &mut MerkleFrontier) {
         let mut mask = self.saved_mask;
         while mask != 0 {
             let h = mask.trailing_zeros() as usize;
@@ -80,7 +80,7 @@ impl MerkleFrontier {
         self.append_leaf_with(&SoftDigestAccel, leaf, None)
     }
 
-    fn append_leaf_with<D: DigestAccelPort>(
+    pub(crate) fn append_leaf_with<D: DigestAccelPort>(
         &mut self,
         accel: &D,
         leaf: [u8; 32],
@@ -115,22 +115,67 @@ impl MerkleFrontier {
 
     #[must_use]
     pub fn root_with<D: DigestAccelPort>(&self, accel: &D) -> [u8; 32] {
-        if self.count == 0 {
+        let mut rem = self.count & u64::from(u32::MAX);
+        if rem == 0 {
             return SHA256_EMPTY;
         }
-        let mut acc: Option<[u8; 32]> = None;
-        let mut h = 0usize;
-        while h < 32 {
-            if ((self.count >> h) & 1) == 1 {
-                acc = Some(match acc {
-                    None => self.peaks[h],
-                    Some(right) => accel.sha256_rfc6962_node(&self.peaks[h], &right),
-                });
-            }
-            h += 1;
+        let h0 = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        let mut acc = self.peaks[h0];
+        while rem != 0 {
+            let h = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            acc = accel.sha256_rfc6962_node(&self.peaks[h], &acc);
         }
-        acc.unwrap_or([0u8; 32])
+        acc
     }
+}
+
+/// Canonical 96-byte audit leaf encoding (`serialize_mac_input(80B) || mac(16B)`).
+#[inline]
+#[must_use]
+pub fn encode_audit_leaf_96(entry: &MacAuditEntry) -> [u8; 96] {
+    let mut raw = [0u8; 96];
+    raw[..80].copy_from_slice(&entry.serialize_mac_input());
+    raw[80..96].copy_from_slice(&entry.mac);
+    raw
+}
+
+/// Pre-validate monotonic sequence and `prev_mac -> mac` link continuity over a Ring 0 MAC batch.
+pub fn validate_mac_batch_continuity(
+    has_prev: bool,
+    last_seq: u64,
+    last_mac: [u8; 16],
+    entries: &[MacAuditEntry],
+) -> Result<(), KernelErrorCode> {
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let mut expected_seq = if has_prev {
+        last_seq
+            .checked_add(1)
+            .ok_or(KernelErrorCode::ReceiptSeqOverflow)?
+    } else {
+        entries[0].seq
+    };
+    if expected_seq == 0 {
+        return Err(KernelErrorCode::InvalidField);
+    }
+    let mut expected_prev = if has_prev {
+        last_mac
+    } else {
+        entries[0].prev_mac
+    };
+    for entry in entries {
+        if entry.seq != expected_seq || !ct_eq(&entry.prev_mac, &expected_prev) {
+            return Err(KernelErrorCode::InternalCorruption);
+        }
+        expected_prev = entry.mac;
+        expected_seq = expected_seq
+            .checked_add(1)
+            .ok_or(KernelErrorCode::ReceiptSeqOverflow)?;
+    }
+    Ok(())
 }
 
 /// Compute canonical RFC 6962 leaf digest (`0x00 || MacAuditEntry (96B)`) using software SHA-256.
@@ -143,9 +188,7 @@ pub fn compute_audit_leaf(entry: &MacAuditEntry) -> [u8; 32] {
 #[inline]
 #[must_use]
 pub fn compute_audit_leaf_with<D: DigestAccelPort>(accel: &D, entry: &MacAuditEntry) -> [u8; 32] {
-    let mut raw = [0u8; 96];
-    raw[..80].copy_from_slice(&entry.serialize_mac_input());
-    raw[80..96].copy_from_slice(&entry.mac);
+    let raw = encode_audit_leaf_96(entry);
     accel.sha256_rfc6962_leaf_96(&raw)
 }
 
@@ -229,52 +272,42 @@ impl AuditBatchSealer {
             return Err(KernelErrorCode::ReceiptSeqOverflow);
         }
         // Pass 0 (zero-mutation pre-validation): verify seq & MAC chain before touching any peak.
-        let mut expected_seq = if self.has_sealed {
-            self.last_sealed_seq
-                .checked_add(1)
-                .ok_or(KernelErrorCode::ReceiptSeqOverflow)?
-        } else {
-            entries[0].seq
-        };
-        if expected_seq == 0 {
-            return Err(KernelErrorCode::InvalidField);
-        }
-        let mut expected_prev = if self.has_sealed {
-            self.last_sealed_mac
-        } else {
-            entries[0].prev_mac
-        };
-        for entry in entries {
-            if entry.seq != expected_seq || !ct_eq(&entry.prev_mac, &expected_prev) {
-                return Err(KernelErrorCode::InternalCorruption);
-            }
-            expected_prev = entry.mac;
-            expected_seq = expected_seq
-                .checked_add(1)
-                .ok_or(KernelErrorCode::ReceiptSeqOverflow)?;
-        }
+        validate_mac_batch_continuity(
+            self.has_sealed,
+            self.last_sealed_seq,
+            self.last_sealed_mac,
+            entries,
+        )?;
 
-        // Pass 1 (in-place sparse-delta update): record only mutated peaks (zero 1 KiB clone!).
-        let mut delta = FrontierDelta::begin(&self.frontier);
-        for entry in entries {
-            let leaf = compute_audit_leaf_with(accel, entry);
-            if let Err(err) = self
-                .frontier
-                .append_leaf_with(accel, leaf, Some(&mut delta))
-            {
-                delta.rollback(&mut self.frontier);
-                return Err(err);
-            }
-        }
-        let root = self.frontier.root_with(accel);
+        // Pass 1: total_after <= u32::MAX guarantees every append_leaf_with succeeds; allocate the
+        // 1 KiB rollback delta ONLY when an `ArchPort` hardware root extension can fail.
         let mut extended_hw_root = false;
-        if let Some(arch_port) = arch {
-            if arch_port.audit_root_extend(&root).is_err() {
+        let root = if let Some(arch_port) = arch {
+            let mut delta = FrontierDelta::begin(&self.frontier);
+            for entry in entries {
+                let leaf = compute_audit_leaf_with(accel, entry);
+                if let Err(err) = self
+                    .frontier
+                    .append_leaf_with(accel, leaf, Some(&mut delta))
+                {
+                    delta.rollback(&mut self.frontier);
+                    return Err(err);
+                }
+            }
+            let r = self.frontier.root_with(accel);
+            if arch_port.audit_root_extend(&r).is_err() {
                 delta.rollback(&mut self.frontier);
                 return Err(KernelErrorCode::InternalCorruption);
             }
             extended_hw_root = true;
-        }
+            r
+        } else {
+            for entry in entries {
+                let leaf = compute_audit_leaf_with(accel, entry);
+                self.frontier.append_leaf_with(accel, leaf, None)?;
+            }
+            self.frontier.root_with(accel)
+        };
         if let Some(last) = entries.last() {
             self.last_sealed_seq = last.seq;
             self.last_sealed_mac = last.mac;

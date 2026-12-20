@@ -9,7 +9,7 @@ use os_abi::constants::{
 use os_abi::device_abi::{
     DeviceDescV2, DriverBindPlanV2, DriverClassId, DriverClassManagerPort, DriverMatchRuleV2,
 };
-use os_abi::driver_ports::BoundDeviceTable;
+use os_abi::driver_ports::{BoundDeviceTable, ClassBindProfile, DriverIdAllocator};
 use os_abi::error::KernelErrorCode;
 use os_abi::service_channel::ServiceChannelDescV2;
 use os_abi::thread_abi::TaskPlacementClass;
@@ -50,7 +50,9 @@ pub fn default_accel_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 
 /// Reference Open Driver Class Manager #2: Accelerator/GPU PASID (`DriverClassId::ACCEL`).
 #[derive(Debug, Clone)]
 pub struct AccelClassManager<const MAX_DEVS: usize = 8> {
+    id_alloc: DriverIdAllocator,
     next_pasid: u32,
+    pending_pasids: [(u32, u32); MAX_DEVS],
     bound: BoundDeviceTable<u32, MAX_DEVS>,
 }
 
@@ -63,10 +65,78 @@ impl<const MAX_DEVS: usize> Default for AccelClassManager<MAX_DEVS> {
 impl<const MAX_DEVS: usize> AccelClassManager<MAX_DEVS> {
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_id_allocator(DriverIdAllocator::new(
+            2001,
+            (DOMAIN_ACCEL as u32) * 100,
+            800,
+        ))
+    }
+
+    #[must_use]
+    pub const fn with_id_allocator(id_alloc: DriverIdAllocator) -> Self {
         Self {
+            id_alloc,
             next_pasid: 1,
+            pending_pasids: [(0, 0); MAX_DEVS],
             bound: BoundDeviceTable::new(0),
         }
+    }
+
+    fn pasid_in_use(&self, pasid: u32) -> bool {
+        if self.bound.contains_meta(pasid) {
+            return true;
+        }
+        self.pending_pasids
+            .iter()
+            .any(|&(uid, p)| uid != 0 && p == pasid)
+    }
+
+    fn alloc_fresh_pasid(&mut self) -> Result<u32, KernelErrorCode> {
+        let max_probes = (MAX_DEVS * 2 + 2).min(ABI_MAX_PASID as usize);
+        let mut probes = 0usize;
+        while probes < max_probes {
+            let cand = if self.next_pasid == 0 || self.next_pasid > ABI_MAX_PASID {
+                1
+            } else {
+                self.next_pasid
+            };
+            self.next_pasid = if cand >= ABI_MAX_PASID { 1 } else { cand + 1 };
+            if !self.pasid_in_use(cand) {
+                return Ok(cand);
+            }
+            probes += 1;
+        }
+        Err(KernelErrorCode::QuotaExceeded)
+    }
+
+    fn reserve_pasid(&mut self, device_uid: u32) -> Result<u32, KernelErrorCode> {
+        if let Some((pasid, _, _)) = self.bound.get(device_uid) {
+            return Ok(pasid);
+        }
+        if let Some(&(_, pasid)) = self
+            .pending_pasids
+            .iter()
+            .find(|&&(uid, _)| uid == device_uid)
+        {
+            return Ok(pasid);
+        }
+        let pasid = self.alloc_fresh_pasid()?;
+        let Some(slot) = self.pending_pasids.iter_mut().find(|(uid, _)| *uid == 0) else {
+            return Err(KernelErrorCode::QuotaExceeded);
+        };
+        *slot = (device_uid, pasid);
+        Ok(pasid)
+    }
+
+    fn take_pending_pasid(&mut self, device_uid: u32) -> Option<u32> {
+        for slot in &mut self.pending_pasids {
+            if slot.0 == device_uid {
+                let p = slot.1;
+                *slot = (0, 0);
+                return Some(p);
+            }
+        }
+        None
     }
 
     #[inline(always)]
@@ -87,43 +157,32 @@ impl<const MAX_DEVS: usize> AccelClassManager<MAX_DEVS> {
     }
 }
 
+const ACCEL_BIND_PROFILE: ClassBindProfile = ClassBindProfile {
+    class_id: DriverClassId::ACCEL,
+    placement: TaskPlacementClass::ThroughputCompute,
+    min_dma_mb: 16,
+    min_bar0_len: 4096,
+    forbid_dma: false,
+    require_pasid: true,
+};
+
 impl<const MAX_DEVS: usize> DriverClassManagerPort for AccelClassManager<MAX_DEVS> {
     fn class_id(&self) -> DriverClassId {
         DriverClassId::ACCEL
     }
 
+    fn display_name(&self) -> &'static str {
+        "ACCEL"
+    }
+
     fn build_bind_plan(
-        &self,
+        &mut self,
         dev: &DeviceDescV2,
         rule: &DriverMatchRuleV2,
     ) -> Result<DriverBindPlanV2, KernelErrorCode> {
-        let dma_bytes = u64::from(rule.max_dma_budget_mb.max(16)).saturating_mul(1024 * 1024);
-        let pasid = if self.next_pasid == 0 || self.next_pasid > ABI_MAX_PASID {
-            1
-        } else {
-            self.next_pasid
-        };
-        Ok(DriverBindPlanV2 {
-            device_uid: dev.device_uid,
-            rule_id: rule.rule_id,
-            class_id: DriverClassId::ACCEL.0,
-            placement_class: TaskPlacementClass::ThroughputCompute as u8,
-            requested_pasid_flag: 1,
-            domain_id: u32::from(DOMAIN_ACCEL)
-                .saturating_mul(100)
-                .saturating_add(dev.device_uid & 0x3F),
-            service_id: rule
-                .service_id_hint
-                .max(800)
-                .saturating_add(dev.device_uid & 0x3F),
-            irq_line: dev.irq_hint,
-            requested_dma_bytes: dma_bytes,
-            bar0_phys: dev.bar0_phys,
-            bar0_len: dev.bar0_len.max(4096),
-            requested_pasid: pasid,
-            ..DriverBindPlanV2::empty()
-        }
-        .seal())
+        let pasid = self.reserve_pasid(dev.device_uid)?;
+        self.id_alloc
+            .build_standard_bind_plan(&ACCEL_BIND_PROFILE, dev, rule, pasid)
     }
 
     fn on_bound(
@@ -132,17 +191,16 @@ impl<const MAX_DEVS: usize> DriverClassManagerPort for AccelClassManager<MAX_DEV
         proc_handle: GenHandle,
         channel: ServiceChannelDescV2,
     ) -> Result<(), KernelErrorCode> {
-        let pasid = if self.next_pasid == 0 || self.next_pasid > ABI_MAX_PASID {
-            1
-        } else {
-            self.next_pasid
+        let pasid = match self.take_pending_pasid(device_uid) {
+            Some(p) => p,
+            None => self.alloc_fresh_pasid()?,
         };
-        self.next_pasid = if pasid >= ABI_MAX_PASID { 1 } else { pasid + 1 };
         let _ = self.bound.bind(device_uid, proc_handle, channel, pasid)?;
         Ok(())
     }
 
     fn on_fault_or_unplug(&mut self, device_uid: u32, _reason: u16) -> Result<(), KernelErrorCode> {
+        let _ = self.take_pending_pasid(device_uid);
         self.bound.unbind_on_fault(device_uid);
         Ok(())
     }

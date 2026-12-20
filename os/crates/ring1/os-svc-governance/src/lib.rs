@@ -19,23 +19,21 @@
 extern crate alloc;
 
 pub mod approval_channel;
-#[cfg(feature = "alloc-bridge")]
 pub mod audit_merkle;
-#[cfg(feature = "alloc-bridge")]
 pub mod audit_seal;
 pub mod dev_policy;
-#[cfg(feature = "alloc-bridge")]
 pub mod loop_engine;
 #[cfg(feature = "alloc-bridge")]
 pub mod meta_bridge;
 #[cfg(feature = "alloc-bridge")]
 pub mod policy_bridge;
+#[cfg(feature = "alloc-bridge")]
+pub mod radix_bridge;
 pub mod render_watchdog;
 
 pub use approval_channel::{
     ConsumedApprovalPermit, Ring1ApprovalChannel, StageApprovalSpec, StagedApprovalIntent,
 };
-#[cfg(feature = "alloc-bridge")]
 pub use audit_merkle::{
     AuditAckReceipt, AuditCommitOutcome, DurableAuditSinkPort, Ring1AuditMerkleBridge,
 };
@@ -45,7 +43,6 @@ pub use dev_policy::{
     DENY_REASON_STALE_POLICY_EPOCH, DeviceClassPolicyRule, DevicePolicyAdmission,
     default_fw_platform_policy_rule,
 };
-#[cfg(feature = "alloc-bridge")]
 pub use loop_engine::{GovAuditLoop, GovAuditTickReport};
 #[cfg(feature = "alloc-bridge")]
 pub use meta_bridge::{
@@ -55,6 +52,8 @@ pub use meta_bridge::{
 pub use policy_bridge::{
     GovernanceBridgeError, compile_profile_to_ring0, verify_anti_downgrade_dual,
 };
+#[cfg(feature = "alloc-bridge")]
+pub use radix_bridge::{AuditInclusionSlab, CompiledUriPrefixPolicy, RevocationPrefilter};
 pub use render_watchdog::{
     RenderLivenessWatchdog, RenderWatchdogConfig, RenderWatchdogDirective, RenderWatchdogStats,
 };

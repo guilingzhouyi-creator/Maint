@@ -152,11 +152,7 @@ impl<const CAP: usize> OperationReceiptLedger<CAP> {
             }
             self.occupied_mask &= !(1u64 << idx);
         }
-        let valid_mask = if CAP == 64 {
-            u64::MAX
-        } else {
-            (1u64 << CAP) - 1
-        };
+        let valid_mask = os_abi::bitset_pool::valid_mask_u64(CAP);
         let free_bits = (!self.occupied_mask) & valid_mask;
         if free_bits == 0 {
             return Err(KernelErrorCode::QuotaExceeded);

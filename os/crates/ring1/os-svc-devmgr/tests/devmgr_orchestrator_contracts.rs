@@ -73,7 +73,7 @@ impl DriverClassManagerPort for StubBlockMgr {
         DriverClassId::BLOCK
     }
     fn build_bind_plan(
-        &self,
+        &mut self,
         dev: &DeviceDescV2,
         rule: &DriverMatchRuleV2,
     ) -> Result<DriverBindPlanV2, KernelErrorCode> {
@@ -188,9 +188,12 @@ fn devmgr_power_states_parent_child_cascade_unplug_and_class_registry() {
         let mut mgrs: [&mut dyn DriverClassManagerPort; 1] = [&mut blk];
         assert_eq!(
             orch.drive_slot_toward_online(slot, &rules, &mut gov, &mut mgrs, &mut pc),
-            Ok(DeviceLifecycleState::Online)
+            Ok(DeviceLifecycleState::Binding)
         );
     }
+    // Promote Binding -> Online strictly via validated driver HeartbeatFrameV2!
+    let hb = os_abi::procmgr_abi::HeartbeatFrameV2::new(20, 1, 2, 1, 0, 0, 10);
+    assert_eq!(orch.on_driver_heartbeat(&hb), Ok(3));
     assert_eq!(orch.stats().online, 3);
 
     // Power suspend & resume on child_a.
@@ -207,4 +210,253 @@ fn devmgr_power_states_parent_child_cascade_unplug_and_class_registry() {
     assert_eq!(orch.stats().online, 0);
     assert_eq!(pc.teardowns, 3);
     assert_eq!(blk.unplug_events, 3);
+}
+
+#[test]
+fn w4a_devmgr_ipc_proxy_parent_uid_heartbeat_and_dynamic_tree_labels() {
+    use os_abi::constants::{BUS_KIND_EXT_BASE, SVC_MATCH_BUS};
+    use os_abi::device_abi::{BusEnumeratorPort, BusKind};
+    use os_abi::driver_ports::DriverIdAllocator;
+    use os_abi::idl::IdlCellV2;
+    use os_abi::procmgr_abi::HeartbeatFrameV2;
+    use os_abi::thread_abi::TaskPlacementClass;
+    use os_svc_devmgr::{
+        ClassManagerIpcTransport, CompositeBindTable, DevMgrLoop, DeviceProber,
+        IpcClassManagerProxy, export_device_tree_table,
+    };
+
+    const EXT_BUS: BusKind = BusKind(BUS_KIND_EXT_BASE + 9);
+    const EXT_CLASS: DriverClassId = DriverClassId(DRV_CLASS_EXT_BASE + 9);
+
+    struct ExtBus {
+        devs: [DeviceDescV2; 2],
+        count: usize,
+        epoch: u64,
+    }
+    impl BusEnumeratorPort for ExtBus {
+        fn bus_kind(&self) -> BusKind {
+            EXT_BUS
+        }
+        fn display_name(&self) -> &'static str {
+            "CXL-FABRIC"
+        }
+        fn current_epoch(&self) -> u64 {
+            self.epoch
+        }
+        fn enumerate(&mut self, out: &mut [DeviceDescV2]) -> Result<usize, KernelErrorCode> {
+            let n = self.count.min(out.len());
+            out[..n].copy_from_slice(&self.devs[..n]);
+            Ok(n)
+        }
+    }
+
+    struct MockIpc {
+        alloc: DriverIdAllocator,
+        bound_channels: usize,
+        last_channel_flags: u16,
+        unplugs: usize,
+    }
+    impl ClassManagerIpcTransport for MockIpc {
+        fn rpc_build_bind_plan(
+            &mut self,
+            _ep: u32,
+            dev: &DeviceDescV2,
+            rule: &DriverMatchRuleV2,
+        ) -> Result<DriverBindPlanV2, KernelErrorCode> {
+            Ok(DriverBindPlanV2 {
+                device_uid: dev.device_uid,
+                rule_id: rule.rule_id,
+                class_id: EXT_CLASS.0,
+                placement_class: TaskPlacementClass::BackgroundMaintenance as u8,
+                domain_id: self.alloc.alloc_domain_id()?,
+                service_id: self.alloc.alloc_service_id()?,
+                requested_dma_bytes: 0,
+                ..DriverBindPlanV2::empty()
+            }
+            .seal())
+        }
+        fn rpc_on_bound(
+            &mut self,
+            _ep: u32,
+            _uid: u32,
+            _ph: GenHandle,
+            ch: ServiceChannelDescV2,
+        ) -> Result<(), KernelErrorCode> {
+            self.bound_channels += 1;
+            self.last_channel_flags = ch.flags;
+            Ok(())
+        }
+        fn rpc_on_fault_or_unplug(
+            &mut self,
+            _ep: u32,
+            _uid: u32,
+            _reason: u16,
+        ) -> Result<(), KernelErrorCode> {
+            self.unplugs += 1;
+            Ok(())
+        }
+    }
+
+    let parent = DeviceDescV2 {
+        device_uid: 500,
+        parent_uid: 0,
+        bus_kind: EXT_BUS.0,
+        ..DeviceDescV2::empty()
+    }
+    .seal();
+    let child = DeviceDescV2 {
+        device_uid: 501,
+        parent_uid: 500,
+        bus_kind: EXT_BUS.0,
+        ..DeviceDescV2::empty()
+    }
+    .seal();
+
+    let mut bus = ExtBus {
+        devs: [parent, child],
+        count: 2,
+        epoch: 1,
+    };
+    let mut ipc = MockIpc {
+        alloc: DriverIdAllocator::new(9000, 600, 700),
+        bound_channels: 0,
+        last_channel_flags: u16::MAX,
+        unplugs: 0,
+    };
+    let mut proxy = IpcClassManagerProxy::new(EXT_CLASS, "CXL-MEM", 7, &mut ipc);
+
+    let mut rules: DriverMatchTable<4> = DriverMatchTable::new();
+    let rule = DriverMatchRuleV2 {
+        rule_id: 9001,
+        class_id: EXT_CLASS.0,
+        bus_kind: EXT_BUS.0,
+        match_mask: SVC_MATCH_BUS,
+        driver_image_hash_prefix: 0xDEAD_BEEF,
+        priority: 100,
+        ..DriverMatchRuleV2::empty()
+    }
+    .seal();
+    assert_eq!(rules.register_rule(rule), Ok(0));
+
+    let mut reg: ClassManagerRegistry<4> = ClassManagerRegistry::new();
+    let comp: CompositeBindTable<4> = CompositeBindTable::new();
+    let mut prober: DeviceProber<8> = DeviceProber::new();
+    let mut orch: DriverOrchestrator<8> = DriverOrchestrator::new(1);
+    let mut gov = AllowGov;
+    let mut pc = StubProcCtrl {
+        next_slot: 0,
+        teardowns: 0,
+    };
+    let mut lp = DevMgrLoop::new();
+
+    // Tick 1: ClassManagerRegistry does NOT contain EXT_CLASS -> discovered only, 0 bindings!
+    {
+        let mut buses: [&mut dyn BusEnumeratorPort; 1] = [&mut bus];
+        let mut mgrs: [&mut dyn DriverClassManagerPort; 1] = [&mut proxy];
+        let r1 = lp
+            .step_tick(
+                &mut prober,
+                &mut orch,
+                &rules,
+                &mut buses,
+                &mut mgrs,
+                Some(&reg),
+                Some(&comp),
+                &mut gov,
+                &mut pc,
+                &[],
+                &[],
+            )
+            .ok();
+        assert_eq!(r1.map(|r| r.discovered), Some(2));
+        assert_eq!(r1.map(|r| r.bindings_started), Some(0));
+    }
+
+    // Register EXT_CLASS dynamically -> Tick 2 binds both devices into Binding (0-DMA flag=0).
+    assert!(
+        reg.register(ClassManagerMeta {
+            class_id: EXT_CLASS,
+            owner_domain_id: 600,
+            service_id: 700,
+            flags: 0,
+            bound_devices: 0,
+        })
+        .is_ok()
+    );
+    {
+        let mut buses: [&mut dyn BusEnumeratorPort; 1] = [&mut bus];
+        let mut mgrs: [&mut dyn DriverClassManagerPort; 1] = [&mut proxy];
+        let r2 = lp
+            .step_tick(
+                &mut prober,
+                &mut orch,
+                &rules,
+                &mut buses,
+                &mut mgrs,
+                Some(&reg),
+                Some(&comp),
+                &mut gov,
+                &mut pc,
+                &[],
+                &[],
+            )
+            .ok();
+        assert_eq!(r2.map(|r| r.bindings_started), Some(2));
+        assert_eq!(orch.stats().online, 0);
+    }
+
+    // Tick 3: Feed validated HeartbeatFrameV2 for both allocated domains -> promotes to Online.
+    let d0 = orch
+        .record(500)
+        .and_then(|r| r.bind_plan)
+        .map(|p| p.domain_id)
+        .unwrap_or(0);
+    let d1 = orch
+        .record(501)
+        .and_then(|r| r.bind_plan)
+        .map(|p| p.domain_id)
+        .unwrap_or(0);
+    assert_ne!(d0, d1);
+    let hbs = [
+        HeartbeatFrameV2::new(d0, 1, 1, 1, 0, 0, 10),
+        HeartbeatFrameV2::new(d1, 1, 1, 1, 0, 0, 10),
+    ];
+    {
+        let mut buses: [&mut dyn BusEnumeratorPort; 1] = [&mut bus];
+        let mut mgrs: [&mut dyn DriverClassManagerPort; 1] = [&mut proxy];
+        let r3 = lp
+            .step_tick(
+                &mut prober,
+                &mut orch,
+                &rules,
+                &mut buses,
+                &mut mgrs,
+                Some(&reg),
+                Some(&comp),
+                &mut gov,
+                &mut pc,
+                &hbs,
+                &[],
+            )
+            .ok();
+        assert_eq!(r3.map(|r| r.brought_online), Some(2));
+        assert_eq!(orch.stats().online, 2);
+    }
+
+    // Dynamic self-reported labels in export_device_tree_table (zero hardcoded bus/class matches).
+    let tbl = export_device_tree_table(&orch, &[&bus], &[&proxy]);
+    assert_eq!(tbl.row_count, 2);
+    let r0 = tbl.row_slice(0);
+    assert_eq!(r0.map(|r| r[1]), Some(IdlCellV2::text("CXL-FABRIC")));
+    assert_eq!(r0.map(|r| r[2]), Some(IdlCellV2::text("CXL-MEM")));
+
+    // Parent hot-unplug via desc.parent_uid automatically cascades child 501 too!
+    {
+        let mut mgrs: [&mut dyn DriverClassManagerPort; 1] = [&mut proxy];
+        assert_eq!(orch.on_hot_unplug_cascade(500, &mut mgrs, &mut pc), Ok(2));
+    }
+    let _ = proxy;
+    assert_eq!(ipc.bound_channels, 2);
+    assert_eq!(ipc.last_channel_flags, 0);
+    assert_eq!(ipc.unplugs, 2);
 }

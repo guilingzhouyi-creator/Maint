@@ -4,9 +4,9 @@
 
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::{ObjectId, ObjectVersion};
-use os_svc_storage::storage_contract::{StoragePurpose, StoragePurposeCap};
+use os_svc_storage::storage_contract::{StoragePurposeCap, StoragePurposeId};
 use os_svc_storage::storage_pool::{
-    BlockMediaProfile, NativeStoragePool, PowerCutPoint, StorageClass, StorageCommitSpec,
+    BlockMediaProfileId, NativeStoragePool, PowerCutPoint, StorageClass, StorageCommitSpec,
 };
 use os_svc_storage::storage_views::{
     STORAGE_CAP_CONTENT_WRITE, StorageControlBus, StorageWriteSpec,
@@ -37,7 +37,7 @@ fn storage_crashmonkey_vopr_200_seeds() {
     // Contract anti-misclassification checks before simulation loop.
     assert_eq!(
         StoragePurposeCap::new(
-            StoragePurpose::Cache,
+            StoragePurposeId::CACHE,
             StorageClass::R2Dual,
             100,
             10,
@@ -48,7 +48,7 @@ fn storage_crashmonkey_vopr_200_seeds() {
     );
     assert_eq!(
         StoragePurposeCap::new(
-            StoragePurpose::Ledger,
+            StoragePurposeId::LEDGER,
             StorageClass::R1Single,
             100,
             0,
@@ -58,7 +58,14 @@ fn storage_crashmonkey_vopr_200_seeds() {
         Err(KernelErrorCode::PermissionDenied)
     );
     assert_eq!(
-        StoragePurposeCap::new(StoragePurpose::State, StorageClass::R2Dual, 100, 0, true, 3),
+        StoragePurposeCap::new(
+            StoragePurposeId::STATE,
+            StorageClass::R2Dual,
+            100,
+            0,
+            true,
+            3
+        ),
         Err(KernelErrorCode::PermissionDenied)
     );
 
@@ -67,15 +74,15 @@ fn storage_crashmonkey_vopr_200_seeds() {
         let mut pool: NativeStoragePool<4, 16, 48> =
             NativeStoragePool::with_pool_uuid(0xABCD_0000_0000_0000 | seed);
         assert_eq!(
-            pool.attach_device(1, 10, BlockMediaProfile::FdpHinted, 1000),
+            pool.attach_device(1, 10, BlockMediaProfileId::FDP_HINTED, 1000),
             Ok(())
         );
         assert_eq!(
-            pool.attach_device(2, 20, BlockMediaProfile::Conventional, 1000),
+            pool.attach_device(2, 20, BlockMediaProfileId::CONVENTIONAL, 1000),
             Ok(())
         );
         assert_eq!(
-            pool.attach_device(3, 30, BlockMediaProfile::ZnsZone, 256),
+            pool.attach_device(3, 30, BlockMediaProfileId::ZNS_ZONE, 256),
             Ok(())
         );
 

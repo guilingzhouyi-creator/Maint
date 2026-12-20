@@ -1,17 +1,17 @@
 //! Contract tests for `DiskStorageQueryService` (`disk.list`, `storage.pool.inspect`, `storage.growth`).
 
-use os_svc_storage::storage_pool::{BlockMediaProfile, NativeStoragePool};
+use os_svc_storage::storage_pool::{BlockMediaProfileId, NativeStoragePool};
 use os_svc_storage::{DiskStorageQueryService, StorageGrowthAttributionEntry};
 
 #[test]
 fn disk_list_pool_inspect_and_growth_attribution_export_live_tables() {
     let mut pool: NativeStoragePool<4, 8, 8> = NativeStoragePool::new();
     assert!(
-        pool.attach_device(1, 1, BlockMediaProfile::ZnsZone, 1024)
+        pool.attach_device(1, 1, BlockMediaProfileId::ZNS_ZONE, 1024)
             .is_ok()
     );
     assert!(
-        pool.attach_device(2, 2, BlockMediaProfile::FdpHinted, 2048)
+        pool.attach_device(2, 2, BlockMediaProfileId::FDP_HINTED, 2048)
             .is_ok()
     );
 

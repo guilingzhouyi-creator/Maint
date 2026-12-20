@@ -178,3 +178,91 @@ impl<const MAX: usize> ClassManagerRegistry<MAX> {
         Some(&self.entries[slot])
     }
 }
+
+pub use os_abi::driver_ports::DriverIdAllocator;
+
+/// Out-of-process Ring 1 IPC transport backing [`IpcClassManagerProxy`].
+pub trait ClassManagerIpcTransport {
+    fn rpc_build_bind_plan(
+        &mut self,
+        endpoint_slot: u32,
+        dev: &DeviceDescV2,
+        rule: &DriverMatchRuleV2,
+    ) -> Result<DriverBindPlanV2, KernelErrorCode>;
+
+    fn rpc_on_bound(
+        &mut self,
+        endpoint_slot: u32,
+        device_uid: u32,
+        proc_handle: GenHandle,
+        channel: os_abi::service_channel::ServiceChannelDescV2,
+    ) -> Result<(), KernelErrorCode>;
+
+    fn rpc_on_fault_or_unplug(
+        &mut self,
+        endpoint_slot: u32,
+        device_uid: u32,
+        reason: u16,
+    ) -> Result<(), KernelErrorCode>;
+}
+
+/// Cross-process [`os_abi::device_abi::DriverClassManagerPort`] adapter allowing external CPL3
+/// driver class managers (`>= DRV_CLASS_EXT_BASE`) to plug into `DriverOrchestrator` over IPC.
+pub struct IpcClassManagerProxy<'a, T: ClassManagerIpcTransport> {
+    class_id: DriverClassId,
+    label: &'static str,
+    endpoint_slot: u32,
+    transport: &'a mut T,
+}
+
+impl<'a, T: ClassManagerIpcTransport> IpcClassManagerProxy<'a, T> {
+    pub fn new(
+        class_id: DriverClassId,
+        label: &'static str,
+        endpoint_slot: u32,
+        transport: &'a mut T,
+    ) -> Self {
+        Self {
+            class_id,
+            label,
+            endpoint_slot,
+            transport,
+        }
+    }
+}
+
+impl<T: ClassManagerIpcTransport> os_abi::device_abi::DriverClassManagerPort
+    for IpcClassManagerProxy<'_, T>
+{
+    fn class_id(&self) -> DriverClassId {
+        self.class_id
+    }
+
+    fn display_name(&self) -> &'static str {
+        self.label
+    }
+
+    fn build_bind_plan(
+        &mut self,
+        dev: &DeviceDescV2,
+        rule: &DriverMatchRuleV2,
+    ) -> Result<DriverBindPlanV2, KernelErrorCode> {
+        self.transport
+            .rpc_build_bind_plan(self.endpoint_slot, dev, rule)
+    }
+
+    fn on_bound(
+        &mut self,
+        device_uid: u32,
+        proc_handle: GenHandle,
+        channel: os_abi::service_channel::ServiceChannelDescV2,
+    ) -> Result<(), KernelErrorCode> {
+        self.transport
+            .rpc_on_bound(self.endpoint_slot, device_uid, proc_handle, channel)
+    }
+
+    fn on_fault_or_unplug(&mut self, device_uid: u32, reason: u16) -> Result<(), KernelErrorCode> {
+        self.transport
+            .rpc_on_fault_or_unplug(self.endpoint_slot, device_uid, reason)
+    }
+}

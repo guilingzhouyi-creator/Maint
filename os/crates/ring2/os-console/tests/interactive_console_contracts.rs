@@ -25,8 +25,8 @@ use os_console::{
     rasterize_l0_grid_diff,
 };
 use os_svc_bus::{
-    IdlSchemaRegistry, Plan9TypedPipeline, SystemLiveSnapshot, SystemQueryDispatcher,
-    project_registry_to_view,
+    IdlSchemaRegistry, Plan9TypedPipeline, QueryContext, QueryProviderPort, QueryProviderRegistry,
+    init_kv_table, project_registry_to_view,
 };
 
 fn build_catalog(max_tier: u8, rights: u32) -> CatalogProjectionView<32> {
@@ -144,32 +144,64 @@ fn fullscreen_console_highlights_lcp_tab_history_hygiene_and_session_switch() {
     );
     assert_eq!(c.grid.cell_at(1, 2).map(|t| t.0), Some(u16::from(b's')));
 
-    // Render Ring 1 live query table with provenance badge and Live freshness.
-    let reg = IdlSchemaRegistry::<32>::with_builtins()
-        .ok()
-        .unwrap_or_default();
-    let snap = SystemLiveSnapshot {
-        ticks_executed: 42,
-        active_procs: 7,
-        fb_width: 1024,
-        fb_height: 768,
-        policy_epoch: 3,
-        ..SystemLiveSnapshot::default()
-    };
-    let tbl_opt = SystemQueryDispatcher::dispatch_live_table(
-        os_abi::OP_CONSOLE_STATUS,
-        &snap,
-        &reg,
-        KERN_CAP_RIGHT_ALL,
-    );
-    assert!(tbl_opt.is_some());
-    if let Some(tbl) = tbl_opt {
-        c.render_table_with_provenance(
-            &tbl,
-            DataFreshness::Live,
-            StreamOriginBadge::new(1, ProcessRealm::GovernanceControl, DataFreshness::Live, 0),
-        );
+    // Render Ring 1 live query table via open QueryProviderPort + QueryProviderRegistry.
+    struct MockStatusProvider;
+    impl QueryProviderPort for MockStatusProvider {
+        fn domain_id(&self) -> u16 {
+            os_abi::constants::DOMAIN_CONSOLE
+        }
+        fn query(
+            &self,
+            ctx: &QueryContext<'_>,
+            out: &mut os_abi::idl::IdlResultTableV2,
+        ) -> Result<bool, os_abi::error::KernelErrorCode> {
+            if ctx.operation_id != os_abi::OP_CONSOLE_STATUS {
+                return Ok(false);
+            }
+            *out = init_kv_table("GATEOS LIVE SYSTEM STATUS (sys.status)");
+            let _ = out.push_row(&[
+                os_abi::idl::IdlCellV2::text("kernel_ticks"),
+                os_abi::idl::IdlCellV2::U64(42),
+                os_abi::idl::IdlCellV2::text("ring0.tick"),
+            ]);
+            let _ = out.push_row(&[
+                os_abi::idl::IdlCellV2::text("active_processes"),
+                os_abi::idl::IdlCellV2::U64(7),
+                os_abi::idl::IdlCellV2::text("ring1.procmgr"),
+            ]);
+            Ok(true)
+        }
     }
+    let mut qreg: QueryProviderRegistry<8> = QueryProviderRegistry::new();
+    assert!(
+        qreg.register(
+            os_abi::constants::DOMAIN_CONSOLE,
+            os_abi::OP_CONSOLE_STATUS,
+            0
+        )
+        .is_ok()
+    );
+    let prov = MockStatusProvider;
+    let qctx = QueryContext {
+        operation_id: os_abi::OP_CONSOLE_STATUS,
+        peer: os_abi::operation_abi::AuthenticatedPeer {
+            session_rights_mask: KERN_CAP_RIGHT_ALL,
+            ..os_abi::operation_abi::AuthenticatedPeer::default()
+        },
+        now_tick: 42,
+        policy_epoch: 3,
+        wire_args: &[],
+    };
+    let mut tbl = os_abi::idl::IdlResultTableV2::new("");
+    assert_eq!(
+        qreg.dispatch(os_abi::constants::DOMAIN_CONSOLE, &qctx, &[&prov], &mut tbl),
+        Ok(true)
+    );
+    c.render_table_with_provenance(
+        &tbl,
+        DataFreshness::Live,
+        StreamOriginBadge::new(1, ProcessRealm::GovernanceControl, DataFreshness::Live, 0),
+    );
 
     // switch_session wipes history & draft input cleanly.
     for &b in b"draft" {
@@ -333,39 +365,32 @@ fn plan9_typed_pipeline_and_ring2_user_jobs_work_and_reject_single_pipe() {
     let stages = c.take_active_pipe_stages();
     assert!(stages.is_some());
     if let Some(st) = stages {
-        let reg = IdlSchemaRegistry::<32>::with_builtins()
-            .ok()
-            .unwrap_or_default();
-        let snap = SystemLiveSnapshot {
-            devices_discovered: 3,
-            devices_online: 3,
-            ..SystemLiveSnapshot::default()
-        };
-        let tbl = SystemQueryDispatcher::dispatch_live_table(
-            os_abi::OP_DEVMGR_PROBE,
-            &snap,
-            &reg,
-            KERN_CAP_RIGHT_ALL,
-        );
-        assert!(tbl.is_some());
-        if let Some(t) = tbl {
-            let pipe = Plan9TypedPipeline::from_stage_list(&st);
-            let out =
-                pipe.execute_table_with_freshness::<1, 1>(&t, DataFreshness::Live, None, 1, 5);
-            assert!(out.is_ok());
-            if let Ok(filtered) = out {
-                assert_eq!(filtered.row_count, 1);
-                c.render_table_with_provenance(
-                    &filtered,
+        let mut t = init_kv_table("DEVICE MANAGER LIVE SUMMARY");
+        let _ = t.push_row(&[
+            os_abi::idl::IdlCellV2::text("devices_discovered"),
+            os_abi::idl::IdlCellV2::U64(3),
+            os_abi::idl::IdlCellV2::text("ring1.devmgr"),
+        ]);
+        let _ = t.push_row(&[
+            os_abi::idl::IdlCellV2::text("devices_online"),
+            os_abi::idl::IdlCellV2::U64(3),
+            os_abi::idl::IdlCellV2::text("ring1.devmgr"),
+        ]);
+        let pipe = Plan9TypedPipeline::from_stage_list(&st);
+        let out = pipe.execute_table_with_freshness::<1, 1>(&t, DataFreshness::Live, None, 1, 5);
+        assert!(out.is_ok());
+        if let Ok(filtered) = out {
+            assert_eq!(filtered.row_count, 1);
+            c.render_table_with_provenance(
+                &filtered,
+                DataFreshness::Live,
+                StreamOriginBadge::new(
+                    DOMAIN_DEVMGR,
+                    ProcessRealm::SystemDaemon,
                     DataFreshness::Live,
-                    StreamOriginBadge::new(
-                        DOMAIN_DEVMGR,
-                        ProcessRealm::SystemDaemon,
-                        DataFreshness::Live,
-                        0,
-                    ),
-                );
-            }
+                    0,
+                ),
+            );
         }
     }
     assert_eq!(c.user_procmgr.stats().total_completed, 1);
@@ -390,4 +415,51 @@ fn plan9_typed_pipeline_and_ring2_user_jobs_work_and_reject_single_pipe() {
     );
     assert_eq!(c.user_procmgr.stats().foreground_jobs, 0);
     assert_eq!(c.user_procmgr.stats().total_cancelled, 1);
+}
+
+#[test]
+fn w6_wire_decoded_local_builtins_listview_cleanup_and_utf8_screen_truncation() {
+    use os_abi::constants::{UI_COLOR_BG, UI_COLOR_FG};
+    use os_console::StyledRow;
+
+    let cat = build_catalog(SVC_TIER_MAX, KERN_CAP_RIGHT_ALL);
+    let scope = make_scope(1, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, 1);
+    let c_res = InteractiveConsole::<80, 24, 1920>::new(
+        640,
+        400,
+        ConsoleThemePreset::SlateDark,
+        scope,
+        cat,
+    );
+    assert!(c_res.is_ok());
+    if let Ok(mut c) = c_res {
+        // Wire-decoded `console.theme --name midnight` updates live preset without raw arg splitting.
+        for &b in b"console.theme --name midnight\n" {
+            let _ = c.feed_serial_byte(b, 10);
+        }
+        assert_eq!(c.theme.preset_id, ConsoleThemePreset::MidnightBlue as u16);
+
+        // Open ListView drawer via F2 on prefix `storage.`, then toggle back to Inline -> drawer clears.
+        for &b in b"storage." {
+            let _ = c.feed_serial_byte(b, 11);
+        }
+        let f2 = KeyEventV2 {
+            keycode: KEY_F2,
+            action: KeyActionV2::Press as u8,
+            focus_generation: 1,
+            timestamp_ticks: 12,
+            ..KeyEventV2::default()
+        };
+        let _ = c.feed_key_event(f2, 12);
+        assert_eq!(c.predict_mode, PredictionViewMode::ListView);
+        let _ = c.feed_key_event(f2, 13);
+        assert_eq!(c.predict_mode, PredictionViewMode::Inline);
+        let below_cell = c.grid.cell_at(c.grid.cursor_row as usize + 1, 2);
+        assert_eq!(below_cell.map(|x| x.0), Some(0x20));
+    }
+
+    // StyledRow multi-byte UTF-8 truncation preserves valid UTF-8 without mid-codepoint split.
+    let mut row = StyledRow::<10>::empty();
+    row.write_str("GateOS中文🚀", UI_COLOR_FG, UI_COLOR_BG);
+    assert_eq!(row.as_str(), "GateOS中");
 }

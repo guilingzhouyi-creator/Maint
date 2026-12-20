@@ -4,8 +4,8 @@ use os_abi::console_shm::{KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_SYSCALL_OP};
 use os_abi::display_abi::DirtyRectV2;
 use os_abi::syscall_abi::{
     KERN_SYS_CLOCK_READ, KERN_SYS_IDL_CHANNEL_CALL, KERN_SYS_INPUT_QUEUE_OP,
-    KERN_SYS_SERVICE_BIND_CHANNEL, KERN_SYS_SURFACE_COMMIT_OP, KERN_SYS_USER_WAIT_NOTIFY,
-    pack_dirty_rect_u64,
+    KERN_SYS_PREAUTH_BATCH_SUBMIT, KERN_SYS_SERVICE_BIND_CHANNEL, KERN_SYS_SURFACE_COMMIT_OP,
+    KERN_SYS_USER_WAIT_NOTIFY, pack_dirty_rect_u64,
 };
 
 /// Pack a `DirtyRectV2` into one 64-bit register via `os-abi` SSOT (`x | y<<16 | w<<32 | h<<48`).
@@ -44,22 +44,54 @@ fn raw_syscall5(_op: u64, _a0: u64, _a1: u64, _a2: u64, _a3: u64, _a4: u64) -> u
     0
 }
 
-/// Read monotonic hardware ticks via Ring 0 `ClosedSyscallOp::ClockRead` (7).
+/// Read monotonic hardware ticks via Ring 0 `ClosedSyscallOp::ClockRead` (7) audited fallback.
 #[inline]
 #[must_use]
 pub fn sys_clock_read() -> u64 {
     raw_syscall5(KERN_SYS_CLOCK_READ, 0, 0, 0, 0, 0)
 }
 
-/// Commit one WB-RAM dirty rectangle to PAT-WC VRAM via `ClosedSyscallOp::SurfaceCommitOp` (21).
+/// Zero-syscall CPL3 monotonic hardware tick read (`RDTSC` with `CR4.TSD = 0`, ~25 cycles vs trap).
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
+#[inline(always)]
+#[must_use]
+pub fn user_monotonic_ticks() -> u64 {
+    // SAFETY: `CR4.TSD = 0` permits unprivileged `RDTSC` at CPL3 with zero memory side effects.
+    unsafe { core::arch::x86_64::_rdtsc() }.max(1)
+}
+
+/// Host fallback for `user_monotonic_ticks`.
+#[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+#[inline(always)]
+#[must_use]
+pub fn user_monotonic_ticks() -> u64 {
+    1
+}
+
+/// Commit a batched list of up to 48 dirty rectangles staged in SHM `ConsoleDirtyBatchV2` in
+/// ONE Ring 0 `ClosedSyscallOp::SurfaceCommitOp` (21) trap.
 #[inline]
 #[must_use]
-pub fn sys_surface_commit_rect(rect: DirtyRectV2, frame_seq: u64) -> u64 {
+pub fn sys_surface_commit_batch(rect_count: u16, frame_seq: u64) -> u64 {
     raw_syscall5(
         KERN_SYS_SURFACE_COMMIT_OP,
-        pack_dirty_rect_arg(rect),
+        u64::from(rect_count),
         frame_seq,
         0,
+        0,
+        0,
+    )
+}
+
+/// Submit a pre-authorized Ring 1 driver/service batch in ONE Ring 0 trap (`12 = PreAuthBatchSubmit`).
+#[inline]
+#[must_use]
+pub fn sys_preauth_batch_submit(lane_slot: u32, lane_gen: u32, sqe_count: u32) -> u64 {
+    raw_syscall5(
+        KERN_SYS_PREAUTH_BATCH_SUBMIT,
+        u64::from(lane_slot),
+        u64::from(lane_gen),
+        u64::from(sqe_count),
         0,
         0,
     )

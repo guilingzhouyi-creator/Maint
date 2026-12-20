@@ -30,6 +30,63 @@ pub(super) const fn vtime_diff(a: u64, b: u64) -> i64 {
     (a as i64).wrapping_sub(b as i64)
 }
 
+/// Bit-exact cached fixed-point reciprocal (`floor(2^(64+s) / d)`) eliminating 64-bit `idiv`
+/// on steady-state EEVDF `pick_next()` / `avg_vruntime()` hot paths (`0` float, `0` ULP error).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct CachedWeightRecip {
+    pub(super) weight: u64,
+    pub(super) recip: u64,
+    pub(super) shift: u8,
+}
+
+impl CachedWeightRecip {
+    pub(super) const EMPTY: Self = Self {
+        weight: 0,
+        recip: 0,
+        shift: 0,
+    };
+
+    /// Refresh reciprocal only on `weight` miss (cold path; steady-state ticks hit in 0 div).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn refresh(&mut self, weight: u64) {
+        self.weight = weight;
+        if weight <= 1 || weight.is_power_of_two() {
+            self.recip = 0;
+            self.shift = weight.trailing_zeros() as u8;
+            return;
+        }
+        let s = (63 - weight.leading_zeros()) as u8;
+        self.recip = ((1u128 << (64 + u32::from(s))) / u128::from(weight)) as u64;
+        self.shift = s;
+    }
+
+    /// Exact truncation-toward-zero division `num / self.weight` using 1 widening multiply
+    /// (zero hardware `idiv` on cache hit or power-of-two `weight`).
+    #[inline(always)]
+    pub(super) const fn div_i64_exact(self, num: i64) -> i64 {
+        if num == 0 || self.weight <= 1 {
+            return num;
+        }
+        let abs_n = num.unsigned_abs();
+        let q = if self.recip == 0 {
+            abs_n >> self.shift
+        } else {
+            let mut est =
+                (((abs_n as u128) * (self.recip as u128)) >> (64 + (self.shift as u32))) as u64;
+            if abs_n - est * self.weight >= self.weight {
+                est += 1;
+            }
+            est
+        };
+        if num < 0 {
+            (q as i64).wrapping_neg()
+        } else {
+            q as i64
+        }
+    }
+}
+
 /// Scale real execution ticks into virtual time using compile-time reciprocal multiply (0 div).
 #[inline(always)]
 #[must_use]
@@ -131,5 +188,68 @@ impl<const MAX_TCBS: usize> super::eevdf::EevdfRunQueue<MAX_TCBS> {
             }
         }
         (best_idx, min_vr.wrapping_add(best_rel as u64))
+    }
+
+    /// Steal one affinity-compatible eligible task from `self` into `dst` (donor keeps >= 1 task),
+    /// conserving `vlag = avg_vruntime - vruntime` across independent per-CPU virtual clocks.
+    pub fn try_steal_eligible_to<F>(
+        &mut self,
+        dst: &mut Self,
+        thief_cpu: u16,
+        affinity_masks: &[u64],
+        allow: F,
+    ) -> Option<u16>
+    where
+        F: Fn(usize) -> bool,
+    {
+        if self.queued_mask.count_ones() < 2 || thief_cpu >= 64 {
+            return None;
+        }
+        let cpu_bit = 1u64 << thief_cpu;
+        let avg_rel = self.avg_vruntime_fast_rel();
+        let min_vr = self.min_vruntime;
+        let mut scan = self.queued_mask;
+        let mut chosen: Option<usize> = None;
+        let mut best_vdl = i64::MAX;
+        while scan != 0 {
+            let idx = scan.trailing_zeros() as usize;
+            scan &= scan - 1;
+            if idx == usize::from(self.current_tcb) {
+                continue;
+            }
+            if (dst.queued_mask & (1u64 << idx)) != 0 || usize::from(dst.current_tcb) == idx {
+                continue;
+            }
+            let aff = affinity_masks.get(idx).copied().unwrap_or(u64::MAX);
+            if (aff & cpu_bit) == 0 || !allow(idx) {
+                continue;
+            }
+            let vr_rel = vtime_diff(self.vruntimes[idx], min_vr);
+            if vr_rel <= avg_rel {
+                let vd_rel = vtime_diff(self.vdeadlines[idx], min_vr);
+                if vd_rel < best_vdl {
+                    best_vdl = vd_rel;
+                    chosen = Some(idx);
+                }
+            }
+        }
+        let idx = chosen?;
+        let donor_avg = self.min_vruntime.wrapping_add(avg_rel as u64);
+        let vlag = vtime_diff(donor_avg, self.vruntimes[idx]);
+        let nice = self.nice_indices[idx];
+        let slice = self.slice_ticks[idx].max(MIN_SLICE_TICKS);
+        self.unlink_queued_slot(idx);
+        let dst_avg = dst
+            .min_vruntime
+            .wrapping_add(dst.avg_vruntime_fast_rel() as u64);
+        let rebased_vr = dst_avg.wrapping_sub(vlag as u64);
+        if dst
+            .enqueue(idx as u16, nice, slice, Some(rebased_vr))
+            .is_ok()
+        {
+            Some(idx as u16)
+        } else {
+            None
+        }
     }
 }

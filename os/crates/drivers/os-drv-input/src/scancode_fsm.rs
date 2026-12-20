@@ -4,11 +4,11 @@
 //! (`Shift/Ctrl/Alt/CapsLock`), and emits focus-generation-stamped [`KeyEventV2`] frames.
 
 use os_abi::constants::{
-    KEY_BACKSPACE, KEY_CAPSLOCK, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC, KEY_HOME,
-    KEY_LALT, KEY_LCTRL, KEY_LEFT, KEY_LSHIFT, KEY_MOD_ALT, KEY_MOD_CAPS, KEY_MOD_CTRL,
-    KEY_MOD_SHIFT, KEY_PGDN, KEY_PGUP, KEY_RIGHT, KEY_RSHIFT, KEY_SPACE, KEY_TAB, KEY_UP,
+    KEY_CAPSLOCK, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_HOME, KEY_LALT, KEY_LCTRL,
+    KEY_LEFT, KEY_LSHIFT, KEY_MOD_ALT, KEY_MOD_CAPS, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_PGDN,
+    KEY_PGUP, KEY_RIGHT, KEY_RSHIFT, KEY_TAB, KEY_UP,
 };
-use os_abi::input_abi::{KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2};
+use os_abi::input_abi::{KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2, ps2_set1_to_ascii};
 
 /// Raw VirtIO 1.2 `virtio_input_event` wire record (8 B, `EV_KEY = 1`).
 #[repr(C)]
@@ -20,6 +20,36 @@ pub struct VirtioInputEventRaw {
 }
 
 const VIRTIO_EV_KEY: u16 = 1;
+
+const fn build_e0_keycode_lut() -> [u16; 128] {
+    let mut lut = [0u16; 128];
+    lut[0x47] = KEY_HOME;
+    lut[0x48] = KEY_UP;
+    lut[0x49] = KEY_PGUP;
+    lut[0x4B] = KEY_LEFT;
+    lut[0x4D] = KEY_RIGHT;
+    lut[0x4F] = KEY_END;
+    lut[0x50] = KEY_DOWN;
+    lut[0x51] = KEY_PGDN;
+    lut[0x53] = KEY_DELETE;
+    lut[0x1C] = KEY_ENTER;
+    lut[0x1D] = KEY_LCTRL;
+    lut[0x38] = KEY_LALT;
+    lut
+}
+
+const fn build_mod_bit_lut() -> [u8; 64] {
+    let mut lut = [0u8; 64];
+    lut[KEY_LSHIFT as usize] = KEY_MOD_SHIFT;
+    lut[KEY_RSHIFT as usize] = KEY_MOD_SHIFT;
+    lut[KEY_LCTRL as usize] = KEY_MOD_CTRL;
+    lut[KEY_LALT as usize] = KEY_MOD_ALT;
+    lut[KEY_CAPSLOCK as usize] = KEY_MOD_CAPS;
+    lut
+}
+
+static E0_KEYCODE_LUT: [u16; 128] = build_e0_keycode_lut();
+static MOD_BIT_LUT: [u8; 64] = build_mod_bit_lut();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum ExtState {
@@ -58,6 +88,7 @@ impl ScancodeSet1Fsm {
     }
 
     /// Feed one raw PS/2 Set 1 byte; self-heals cleanly on truncated/malformed sequences.
+    #[inline]
     pub fn feed_byte(
         &mut self,
         byte: u8,
@@ -73,19 +104,21 @@ impl ScancodeSet1Fsm {
                 };
                 return None;
             }
-            ExtState::Base if byte == 0xE0 => {
-                self.state = ExtState::E0;
-                return None;
+            ExtState::Base => {
+                if byte == 0xE0 {
+                    self.state = ExtState::E0;
+                    return None;
+                }
+                if byte == 0xE1 {
+                    self.state = ExtState::E1Skip(2);
+                    return None;
+                }
+                if byte == 0x00 || byte == 0xFF {
+                    self.malformed_bytes = self.malformed_bytes.saturating_add(1);
+                    return None;
+                }
             }
-            ExtState::Base if byte == 0xE1 => {
-                self.state = ExtState::E1Skip(2);
-                return None;
-            }
-            ExtState::Base if byte == 0x00 || byte == 0xFF => {
-                self.malformed_bytes = self.malformed_bytes.saturating_add(1);
-                return None;
-            }
-            _ => {}
+            ExtState::E0 => {}
         }
 
         let is_ext = self.state == ExtState::E0;
@@ -99,24 +132,12 @@ impl ScancodeSet1Fsm {
         };
 
         let keycode = if is_ext {
-            match make {
-                0x47 => KEY_HOME,
-                0x48 => KEY_UP,
-                0x49 => KEY_PGUP,
-                0x4B => KEY_LEFT,
-                0x4D => KEY_RIGHT,
-                0x4F => KEY_END,
-                0x50 => KEY_DOWN,
-                0x51 => KEY_PGDN,
-                0x53 => KEY_DELETE,
-                0x1C => KEY_ENTER,
-                0x1D => KEY_LCTRL,
-                0x38 => KEY_LALT,
-                _ => {
-                    self.malformed_bytes = self.malformed_bytes.saturating_add(1);
-                    return None;
-                }
+            let mapped = E0_KEYCODE_LUT[usize::from(make)];
+            if mapped == 0 {
+                self.malformed_bytes = self.malformed_bytes.saturating_add(1);
+                return None;
             }
+            mapped
         } else {
             u16::from(make)
         };
@@ -169,19 +190,21 @@ impl ScancodeSet1Fsm {
         ))
     }
 
+    #[inline(always)]
     fn update_modifiers(&mut self, keycode: u16, released: bool) {
-        let bit = match keycode {
-            KEY_LSHIFT | KEY_RSHIFT => KEY_MOD_SHIFT,
-            KEY_LCTRL => KEY_MOD_CTRL,
-            KEY_LALT => KEY_MOD_ALT,
-            KEY_CAPSLOCK => {
-                if !released {
-                    self.modifiers ^= KEY_MOD_CAPS;
-                }
-                return;
+        if keycode >= 64 {
+            return;
+        }
+        let bit = MOD_BIT_LUT[usize::from(keycode)];
+        if bit == 0 {
+            return;
+        }
+        if bit == KEY_MOD_CAPS {
+            if !released {
+                self.modifiers ^= KEY_MOD_CAPS;
             }
-            _ => return,
-        };
+            return;
+        }
         if released {
             self.modifiers &= !bit;
         } else {
@@ -190,76 +213,47 @@ impl ScancodeSet1Fsm {
     }
 }
 
-/// Map standard US QWERTY logical keycode + modifier mask to printable ASCII (or `\n`/`\t`/0).
+const fn build_keycode_ascii_lut() -> [[u8; 58]; 4] {
+    let mut lut = [[0u8; 58]; 4];
+    let mut mode = 0usize;
+    while mode < 4 {
+        let shift = (mode & 1) != 0;
+        let caps = (mode & 2) != 0;
+        let mut kc = 0usize;
+        while kc < 58 {
+            let b = if kc == KEY_TAB as usize {
+                b'\t'
+            } else if kc == KEY_ENTER as usize {
+                b'\n'
+            } else if let Some(ch) = ps2_set1_to_ascii(kc as u8, shift) {
+                if caps && ch >= b'a' && ch <= b'z' {
+                    ch - 32
+                } else if caps && ch >= b'A' && ch <= b'Z' {
+                    ch + 32
+                } else {
+                    ch
+                }
+            } else {
+                0
+            };
+            lut[mode][kc] = b;
+            kc += 1;
+        }
+        mode += 1;
+    }
+    lut
+}
+
+static KEYCODE_ASCII_LUT: [[u8; 58]; 4] = build_keycode_ascii_lut();
+
+/// Map standard US QWERTY logical keycode + modifier mask to printable ASCII via `os_abi::ps2_set1_to_ascii` SSOT.
+#[inline(always)]
 #[must_use]
 pub const fn keycode_to_ascii(keycode: u16, modifiers: u8) -> u8 {
-    let shift = (modifiers & KEY_MOD_SHIFT) != 0;
-    let caps = (modifiers & KEY_MOD_CAPS) != 0;
-    let upper = shift ^ caps;
-    match keycode {
-        KEY_ESC | KEY_BACKSPACE => 0,
-        KEY_TAB => b'\t',
-        KEY_ENTER => b'\n',
-        KEY_SPACE => b' ',
-        2..=11 => {
-            let unshifted = b"1234567890"[(keycode - 2) as usize];
-            let shifted = b"!@#$%^&*()"[(keycode - 2) as usize];
-            if shift { shifted } else { unshifted }
-        }
-        12 => {
-            if shift {
-                b'_'
-            } else {
-                b'-'
-            }
-        }
-        13 => {
-            if shift {
-                b'+'
-            } else {
-                b'='
-            }
-        }
-        16..=25 => {
-            let c = b"qwertyuiop"[(keycode - 16) as usize];
-            if upper { c - 32 } else { c }
-        }
-        30..=38 => {
-            let c = b"asdfghjkl"[(keycode - 30) as usize];
-            if upper { c - 32 } else { c }
-        }
-        44..=50 => {
-            let c = b"zxcvbnm"[(keycode - 44) as usize];
-            if upper { c - 32 } else { c }
-        }
-        39 => {
-            if shift {
-                b':'
-            } else {
-                b';'
-            }
-        }
-        51 => {
-            if shift {
-                b'<'
-            } else {
-                b','
-            }
-        }
-        52 => {
-            if shift {
-                b'>'
-            } else {
-                b'.'
-            }
-        }
-        53 => {
-            if shift {
-                b'?'
-            } else {
-                b'/'
-            }
-        }
-        _ => 0,
+    if keycode >= 58 {
+        return 0;
     }
+    let mode = (((modifiers & KEY_MOD_SHIFT) != 0) as usize)
+        | ((((modifiers & KEY_MOD_CAPS) != 0) as usize) << 1);
+    KEYCODE_ASCII_LUT[mode][keycode as usize]
 }

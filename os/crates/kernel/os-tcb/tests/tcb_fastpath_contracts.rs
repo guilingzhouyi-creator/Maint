@@ -495,3 +495,116 @@ fn mcs_scheduling_caller_grants_and_affine_tokens_contracts() {
     drop(_leaked_irq);
     assert_eq!(unacked_irq_drops(), irq_before + 1);
 }
+
+#[test]
+fn w2_amortized_fast_cap_batch_folds_audit_and_preserves_fail_closed() {
+    use os_abi::fast_ipc::FastIpcReplyV2;
+
+    let mut k = build_kernel(false);
+    let Ok(ep) = k.register_endpoint(RegisteredEndpoint {
+        session_badge: 88,
+        owner_domain_id: 1,
+        role: EndpointRole::Caller,
+        principal_role: NativePrincipalRole::Human,
+        frontend: FrontendKind::TypedConsole,
+        approval_authority: ApprovalAuthority::None,
+    }) else {
+        std::process::exit(101);
+    };
+    let Ok(cap) = k.install_root_cap(CapEntry {
+        cap_id: NO_CAP,
+        generation: 0,
+        kind: KERN_OBJ_DEVICE,
+        owner_domain_id: 1,
+        rights: KERN_CAP_RIGHT_READ | KERN_CAP_RIGHT_WRITE,
+        flags: KERN_CAP_FLAG_LIVE,
+        badge: 88,
+        object_ref: 0xBEEF,
+        parent_cap_id: NO_CAP,
+        parent_generation: 0,
+        revocation_epoch: 1,
+        uri_sha256_prefix: 0,
+    }) else {
+        std::process::exit(101);
+    };
+
+    let read_call = FastIpcCapCallV2 {
+        magic: ABI_FAST_IPC_MAGIC,
+        abi_version: ABI_VERSION,
+        flags: 0,
+        cap_slot: cap.cap_id,
+        cap_generation: cap.generation,
+        required_rights: KERN_CAP_RIGHT_READ,
+        domain_id: DOMAIN_STORAGE,
+        object_kind: KERN_OBJ_DEVICE,
+        operation_id: OP_STORAGE_READ,
+        budget_charge_bytes: 0,
+        request_id: 10,
+        words: [1, 2, 3],
+    };
+    let write1 = FastIpcCapCallV2 {
+        flags: KERN_FAST_IPC_FLAG_MUTATING,
+        required_rights: KERN_CAP_RIGHT_WRITE,
+        budget_charge_bytes: 128,
+        request_id: 11,
+        words: [4, 5, 6],
+        ..read_call
+    };
+    let bad_gen = FastIpcCapCallV2 {
+        cap_generation: cap.generation + 9,
+        request_id: 12,
+        ..write1
+    };
+    let write2 = FastIpcCapCallV2 {
+        budget_charge_bytes: 64,
+        request_id: 13,
+        words: [7, 8, 9],
+        ..write1
+    };
+
+    let calls = [read_call, write1, bad_gen, write2];
+    let mut replies = [FastIpcReplyV2::ok(0, 0, 0, [0, 0]); 4];
+    let mut executed_reqs = 0usize;
+    let ok_count = k.invoke_fast_cap_batch(ep, &calls, &mut replies, |entry, call| {
+        executed_reqs += 1;
+        Ok([entry.object_ref, call.request_id])
+    });
+    assert_eq!(ok_count, Ok(3));
+    assert_eq!(executed_reqs, 3);
+    // Path 0 read keeps audit_seq == 0; both Path 1 mutations share ONE folded audit seq.
+    assert_eq!(replies[0].status, 0);
+    assert_eq!(replies[0].audit_seq, 0);
+    assert_eq!(replies[0].words, [0xBEEF, 10]);
+    assert_eq!(replies[1].status, 0);
+    assert_eq!(replies[2].status, KernelErrorCode::InvalidGeneration as u16);
+    assert_eq!(replies[3].status, 0);
+    assert!(replies[1].audit_seq > 0);
+    assert_eq!(replies[1].audit_seq, replies[3].audit_seq);
+    // Audit ring grew by 2 total: 1 denial audit + 1 folded batch mutation audit (not 2!).
+    assert_eq!(k.audit().len(), 2);
+    assert_eq!(k.budget().consumed_bytes, 192);
+    assert!(k.audit().verify_chain());
+
+    // Fail-closed slot reservation: fill until exactly 1 normal audit slot remains, then submit
+    // [mutating_ok, bad_gen_reject, mutating_ok]; final folded audit MUST still commit cleanly.
+    while k.audit().remaining_normal_slots() > 1 {
+        assert!(k.invoke_fast_cap_call(ep, &write1, |_| Ok([1, 1])).is_ok());
+    }
+    assert_eq!(k.audit().remaining_normal_slots(), 1);
+    let edge_calls = [write1, bad_gen, write2];
+    let mut edge_replies = [FastIpcReplyV2::ok(0, 0, 0, [0, 0]); 3];
+    let edge_ok = k.invoke_fast_cap_batch(ep, &edge_calls, &mut edge_replies, |_, c| {
+        Ok([c.request_id, 0])
+    });
+    assert_eq!(edge_ok, Ok(2));
+    assert_eq!(edge_replies[0].status, 0);
+    assert_eq!(
+        edge_replies[1].status,
+        KernelErrorCode::InvalidGeneration as u16
+    );
+    assert_eq!(edge_replies[2].status, 0);
+    assert_eq!(edge_replies[0].audit_seq, edge_replies[2].audit_seq);
+    assert!(edge_replies[0].audit_seq > 0);
+    assert_eq!(k.audit().remaining_normal_slots(), 0);
+    assert!(k.audit().verify_chain());
+}

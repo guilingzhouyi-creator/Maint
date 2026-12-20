@@ -5,12 +5,10 @@ use os_abi::color_abi::{
     ClientColorResolver, ClientPaletteV2, ColorIsolationContract, ConsoleThemePreset,
     TrustedColorSlot, TrustedPaletteV2, dim_pixel_half,
 };
-use os_abi::constants::{UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX};
+use os_abi::constants::UI_GLYPH_HEIGHT_PX;
 use os_abi::display_abi::DirtyRectV2;
-use os_abi::display_geom::encode_pixel_v2;
+use os_abi::display_geom::{draw_ascii_clipped, encode_pixel_v2};
 use os_abi::stream_abi::RenderWatchdogState;
-
-use crate::glyph_atlas::glyph_8x16;
 
 /// Ring 1 color-isolation & trusted surface pipeline.
 ///
@@ -100,35 +98,35 @@ impl TrustedColorPipeline {
         if w == 0 || h == 0 || fb_stride < w {
             return 0;
         }
-        let ex_x0 = usize::from(exclude_card.x);
-        let ex_y0 = usize::from(exclude_card.y);
-        let ex_x1 = ex_x0.saturating_add(usize::from(exclude_card.width));
-        let ex_y1 = ex_y0.saturating_add(usize::from(exclude_card.height));
         let mut dimmed = 0u64;
+        if exclude_card.is_empty() || usize::from(exclude_card.y) >= h || exclude_card.height == 0 {
+            dimmed = dim_full_band(pixels, fb_stride, w, 0, h);
+        } else {
+            let ex_x0 = usize::from(exclude_card.x);
+            let ex_y0 = usize::from(exclude_card.y);
+            let ex_x1 = ex_x0.saturating_add(usize::from(exclude_card.width));
+            let ex_y1 = ex_y0.saturating_add(usize::from(exclude_card.height));
+            let top_end = ex_y0.min(h);
+            let mid_end = ex_y1.min(h);
+            let left_end = ex_x0.min(w);
+            let right_start = ex_x1.min(w);
 
-        for y in 0..h {
-            let row_off = y * fb_stride;
-            let Some(row) = pixels.get_mut(row_off..row_off + w) else {
-                break;
-            };
-            let in_y = !exclude_card.is_empty() && y >= ex_y0 && y < ex_y1;
-            if in_y {
-                let left_end = ex_x0.min(w);
-                for px in &mut row[..left_end] {
-                    *px = dim_pixel_half(*px);
+            dimmed = dimmed.saturating_add(dim_full_band(pixels, fb_stride, w, 0, top_end));
+            for y in top_end..mid_end {
+                let row_off = y * fb_stride;
+                let Some(row) = pixels.get_mut(row_off..row_off + w) else {
+                    break;
+                };
+                if left_end > 0 {
+                    dim_row_slice(&mut row[..left_end]);
+                    dimmed = dimmed.saturating_add(left_end as u64);
                 }
-                dimmed = dimmed.saturating_add(left_end as u64);
-                let right_start = ex_x1.min(w);
-                for px in &mut row[right_start..] {
-                    *px = dim_pixel_half(*px);
+                if right_start < w {
+                    dim_row_slice(&mut row[right_start..]);
+                    dimmed = dimmed.saturating_add((w - right_start) as u64);
                 }
-                dimmed = dimmed.saturating_add((w - right_start) as u64);
-            } else {
-                for px in row.iter_mut() {
-                    *px = dim_pixel_half(*px);
-                }
-                dimmed = dimmed.saturating_add(w as u64);
             }
+            dimmed = dimmed.saturating_add(dim_full_band(pixels, fb_stride, w, mid_end, h));
         }
         self.veil_applications = self.veil_applications.saturating_add(1);
         dimmed
@@ -174,23 +172,7 @@ impl TrustedColorPipeline {
                 dst.fill(bg);
             }
         }
-        let gw = usize::from(UI_GLYPH_WIDTH_PX);
-        let mut px = 8usize;
-        for &b in text.as_bytes() {
-            if px + gw > w.saturating_sub(8) {
-                break;
-            }
-            let bits = glyph_8x16(u16::from(b));
-            for (r, &mask) in bits.iter().enumerate() {
-                let off = (2 + r) * fb_stride + px;
-                if let Some(dst) = pixels.get_mut(off..off + gw) {
-                    for (c, slot) in dst.iter_mut().enumerate() {
-                        *slot = if (mask & (0x80 >> c)) != 0 { fg } else { bg };
-                    }
-                }
-            }
-            px += gw;
-        }
+        draw_ascii_clipped(pixels, fb_stride, 8, 2, w.saturating_sub(8), text, fg, bg);
         self.watchdog_banners_drawn = self.watchdog_banners_drawn.saturating_add(1);
         DirtyRectV2 {
             x: 0,
@@ -199,4 +181,42 @@ impl TrustedColorPipeline {
             height: banner_h as u16,
         }
     }
+}
+
+#[inline(always)]
+fn dim_row_slice(row: &mut [u32]) {
+    for px in row.iter_mut() {
+        *px = dim_pixel_half(*px);
+    }
+}
+
+#[inline]
+fn dim_full_band(
+    pixels: &mut [u32],
+    fb_stride: usize,
+    w: usize,
+    y_start: usize,
+    y_end: usize,
+) -> u64 {
+    if y_start >= y_end {
+        return 0;
+    }
+    if fb_stride == w {
+        let off = y_start * w;
+        let end = y_end * w;
+        if let Some(span) = pixels.get_mut(off..end) {
+            dim_row_slice(span);
+            return span.len() as u64;
+        }
+    }
+    let mut dimmed = 0u64;
+    for y in y_start..y_end {
+        let row_off = y * fb_stride;
+        let Some(row) = pixels.get_mut(row_off..row_off + w) else {
+            break;
+        };
+        dim_row_slice(row);
+        dimmed = dimmed.saturating_add(w as u64);
+    }
+    dimmed
 }

@@ -37,4 +37,40 @@ impl<const MAX_TCBS: usize> DualBandScheduler<MAX_TCBS> {
             .pick_next()
             .map(|(tcb_idx, vdeadline)| DualBandPick::FairEevdf { tcb_idx, vdeadline })
     }
+
+    /// Steal work from `donor` into `self`: prefers Band-0 RT first, then Band-1 EEVDF with
+    /// `vlag`-conserving cross-CPU `vruntime` rebase.
+    pub fn try_steal_from<F>(
+        &mut self,
+        donor: &mut Self,
+        thief_cpu: u16,
+        affinity_masks: &[u64],
+        allow: F,
+    ) -> Option<DualBandPick>
+    where
+        F: Fn(usize) -> bool,
+    {
+        if let Some((tcb_idx, prio, aff, sc_idx)) =
+            donor
+                .rt_band
+                .steal_tail_filtered(thief_cpu, affinity_masks, &allow)
+            && self.rt_band.enqueue(tcb_idx, prio, aff, sc_idx).is_ok()
+        {
+            return Some(DualBandPick::RtMcs { tcb_idx, prio });
+        }
+        let stolen = donor.fair_band.try_steal_eligible_to(
+            &mut self.fair_band,
+            thief_cpu,
+            affinity_masks,
+            allow,
+        )?;
+        let vdeadline = self
+            .fair_band
+            .inspect_task(stolen)
+            .map_or(0, |s| s.vdeadline);
+        Some(DualBandPick::FairEevdf {
+            tcb_idx: stolen,
+            vdeadline,
+        })
+    }
 }

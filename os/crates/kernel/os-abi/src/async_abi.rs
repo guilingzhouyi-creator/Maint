@@ -1,9 +1,12 @@
 //! Zero-syscall cross-ring asynchronous submission/completion primitives (`#![no_std]`,
 //! `#![forbid(unsafe_code)]`, zero heap, cache-line aligned 64 B SQE / 32 B CQE).
 
-use crate::codec::{crc32c_abi, write_bytes};
+use crate::codec::{Crc32cHasher, crc32c_words10_seeded, crc32c_words14_seeded};
 use crate::constants::{ABI_ASYNC_CQE_MAGIC, ABI_ASYNC_SQE_MAGIC, ABI_VERSION};
 use crate::error::KernelErrorCode;
+
+const SQE_MAGIC_CRC_SEED: u32 = Crc32cHasher::const_seed(&ABI_ASYNC_SQE_MAGIC.to_le_bytes());
+const CQE_MAGIC_CRC_SEED: u32 = Crc32cHasher::const_seed(&ABI_ASYNC_CQE_MAGIC.to_le_bytes());
 
 /// 4-level hierarchical bitmap timer wheel parameters (`64^4 = 2^24` ticks O(1) span).
 pub const KERN_TIMER_WHEEL_LEVELS: usize = 4;
@@ -32,28 +35,29 @@ impl AsyncPriorityClass {
     }
 }
 
-/// Closed asynchronous event kinds accepted by Ring 0 `KernelAsyncPort`.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AsyncEventKind {
-    TimerArm = 1,
-    NotifyWait = 2,
-    DriverIoSubmit = 3,
-    IdlBatchSubmit = 4,
-    SurfaceCommit = 5,
-}
+/// Open asynchronous event kind identifier (`1..=5` core kernel events; `>= 0x8000` extensions).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AsyncEventKind(pub u16);
 
 impl AsyncEventKind {
+    pub const TIMER_ARM: Self = Self(1);
+    pub const NOTIFY_WAIT: Self = Self(2);
+    pub const DRIVER_IO_SUBMIT: Self = Self(3);
+    pub const IDL_BATCH_SUBMIT: Self = Self(4);
+    pub const SURFACE_COMMIT: Self = Self(5);
+    pub const EXT_BASE: u16 = 0x8000;
+
+    #[inline(always)]
     #[must_use]
-    pub const fn from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            1 => Some(Self::TimerArm),
-            2 => Some(Self::NotifyWait),
-            3 => Some(Self::DriverIoSubmit),
-            4 => Some(Self::IdlBatchSubmit),
-            5 => Some(Self::SurfaceCommit),
-            _ => None,
-        }
+    pub const fn is_valid(self) -> bool {
+        (self.0 >= 1 && self.0 <= 5) || self.0 >= Self::EXT_BASE
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_extension(self) -> bool {
+        self.0 >= Self::EXT_BASE
     }
 }
 
@@ -62,14 +66,20 @@ pub const ASYNC_SQE_FLAG_DOORBELL_COALESCE: u16 = 1 << 0;
 pub const ASYNC_SQE_FLAG_CANCEL_ON_EPOCH: u16 = 1 << 1;
 pub const ASYNC_SQE_FLAG_ALL: u16 = 0x0003;
 
+/// Valid flag bits for `AsyncCqeV2::flags`.
+pub const ASYNC_CQE_FLAG_CANCELLED: u16 = 1 << 0;
+pub const ASYNC_CQE_FLAG_ALL: u16 = 0x0001;
+
+/// Sentinel indicating no scheduler slot hint was attached to an `AsyncCqeV2`.
+pub const ASYNC_SLOT_HINT_NONE: u32 = u32::MAX;
+
 /// 64-byte cache-line-aligned asynchronous submission queue entry (Ring 1/2 -> Ring 0).
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AsyncSqeV2 {
     pub magic: u32,
     pub abi_version: u16,
-    pub event_kind: u8,
-    pub priority_class: u8,
+    pub event_kind: u16,
     pub domain_id: u32,
     pub cancel_epoch: u32,
     pub task_token: u64,
@@ -79,7 +89,8 @@ pub struct AsyncSqeV2 {
     pub arg1: u64,
     pub arg2: u64,
     pub flags: u16,
-    pub reserved0: u16,
+    pub priority_class: u8,
+    pub reserved0: u8,
     pub crc32c: u32,
 }
 
@@ -90,33 +101,64 @@ const _: () = {
 };
 
 impl AsyncSqeV2 {
-    #[inline]
-    fn encode_body(&self) -> [u8; 60] {
-        let mut out = [0u8; 60];
-        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
-        let _ = write_bytes(&mut out, 6, &[self.event_kind, self.priority_class]);
-        let _ = write_bytes(&mut out, 8, &self.domain_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 12, &self.cancel_epoch.to_le_bytes());
-        let _ = write_bytes(&mut out, 16, &self.task_token.to_le_bytes());
-        let _ = write_bytes(&mut out, 24, &self.target_cap_slot.to_le_bytes());
-        let _ = write_bytes(&mut out, 28, &self.target_cap_gen.to_le_bytes());
-        let _ = write_bytes(&mut out, 32, &self.deadline_or_arg0.to_le_bytes());
-        let _ = write_bytes(&mut out, 40, &self.arg1.to_le_bytes());
-        let _ = write_bytes(&mut out, 48, &self.arg2.to_le_bytes());
-        let _ = write_bytes(&mut out, 56, &self.flags.to_le_bytes());
-        let _ = write_bytes(&mut out, 58, &self.reserved0.to_le_bytes());
-        out
+    pub const EMPTY: Self = Self {
+        magic: 0,
+        abi_version: 0,
+        event_kind: AsyncEventKind::TIMER_ARM.0,
+        domain_id: 0,
+        cancel_epoch: 0,
+        task_token: 0,
+        target_cap_slot: 0,
+        target_cap_gen: 0,
+        deadline_or_arg0: 0,
+        arg1: 0,
+        arg2: 0,
+        flags: 0,
+        priority_class: 0,
+        reserved0: 0,
+        crc32c: 0,
+    };
+
+    #[inline(always)]
+    fn compute_crc_with_valid_magic(&self) -> u32 {
+        crc32c_words14_seeded(
+            SQE_MAGIC_CRC_SEED,
+            [
+                u32::from(self.abi_version) | (u32::from(self.event_kind) << 16),
+                self.domain_id,
+                self.cancel_epoch,
+                self.task_token as u32,
+                (self.task_token >> 32) as u32,
+                self.target_cap_slot,
+                self.target_cap_gen,
+                self.deadline_or_arg0 as u32,
+                (self.deadline_or_arg0 >> 32) as u32,
+                self.arg1 as u32,
+                (self.arg1 >> 32) as u32,
+                self.arg2 as u32,
+                (self.arg2 >> 32) as u32,
+                u32::from(self.flags)
+                    | (u32::from(self.priority_class) << 16)
+                    | (u32::from(self.reserved0) << 24),
+            ],
+        )
     }
 
-    #[must_use]
-    pub fn seal(mut self) -> Self {
+    #[inline]
+    pub fn seal_in_place(&mut self) {
         self.magic = ABI_ASYNC_SQE_MAGIC;
         self.abi_version = ABI_VERSION;
-        self.crc32c = crc32c_abi(&self.encode_body());
+        self.crc32c = self.compute_crc_with_valid_magic();
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn seal(mut self) -> Self {
+        self.seal_in_place();
         self
     }
 
+    #[inline]
     pub fn validate(&self) -> Result<(), KernelErrorCode> {
         if self.magic != ABI_ASYNC_SQE_MAGIC {
             return Err(KernelErrorCode::InvalidMagic);
@@ -124,7 +166,7 @@ impl AsyncSqeV2 {
         if self.abi_version != ABI_VERSION {
             return Err(KernelErrorCode::UnsupportedVersion);
         }
-        if AsyncEventKind::from_u8(self.event_kind).is_none()
+        if !AsyncEventKind(self.event_kind).is_valid()
             || AsyncPriorityClass::from_u8(self.priority_class).is_none()
         {
             return Err(KernelErrorCode::InvalidField);
@@ -138,54 +180,87 @@ impl AsyncSqeV2 {
         if self.domain_id == 0 || self.task_token == 0 {
             return Err(KernelErrorCode::InvalidField);
         }
-        if crc32c_abi(&self.encode_body()) != self.crc32c {
+        if self.compute_crc_with_valid_magic() != self.crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())
     }
 }
 
-/// 32-byte asynchronous completion queue entry (Ring 0 -> Ring 1/2).
+/// 48-byte canonical asynchronous completion queue entry (Ring 0 -> Ring 1/2, zero padding).
 #[repr(C, align(8))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AsyncCqeV2 {
     pub magic: u32,
     pub abi_version: u16,
-    pub event_kind: u8,
-    pub status_code: u8,
+    pub event_kind: u16,
+    pub status_code: u16,
+    pub flags: u16,
+    pub domain_id: u32,
+    pub cancel_epoch: u32,
+    pub completed_tick_low: u32,
     pub task_token: u64,
     pub result_value: u64,
-    pub completed_tick_low: u32,
+    pub user_slot_hint: u32,
     pub crc32c: u32,
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<AsyncCqeV2>() == 32);
+    assert!(core::mem::size_of::<AsyncCqeV2>() == 48);
     assert!(core::mem::align_of::<AsyncCqeV2>() == 8);
-    assert!(core::mem::offset_of!(AsyncCqeV2, crc32c) == 28);
+    assert!(core::mem::offset_of!(AsyncCqeV2, crc32c) == 44);
 };
 
 impl AsyncCqeV2 {
-    #[inline]
-    fn encode_body(&self) -> [u8; 28] {
-        let mut out = [0u8; 28];
-        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
-        let _ = write_bytes(&mut out, 6, &[self.event_kind, self.status_code]);
-        let _ = write_bytes(&mut out, 8, &self.task_token.to_le_bytes());
-        let _ = write_bytes(&mut out, 16, &self.result_value.to_le_bytes());
-        let _ = write_bytes(&mut out, 24, &self.completed_tick_low.to_le_bytes());
-        out
+    pub const EMPTY: Self = Self {
+        magic: ABI_ASYNC_CQE_MAGIC,
+        abi_version: ABI_VERSION,
+        event_kind: AsyncEventKind::TIMER_ARM.0,
+        status_code: 0,
+        flags: 0,
+        domain_id: 0,
+        cancel_epoch: 0,
+        completed_tick_low: 0,
+        task_token: 0,
+        result_value: 0,
+        user_slot_hint: ASYNC_SLOT_HINT_NONE,
+        crc32c: 0,
+    };
+
+    #[inline(always)]
+    fn compute_crc_with_valid_magic(&self) -> u32 {
+        crc32c_words10_seeded(
+            CQE_MAGIC_CRC_SEED,
+            [
+                u32::from(self.abi_version) | (u32::from(self.event_kind) << 16),
+                u32::from(self.status_code) | (u32::from(self.flags) << 16),
+                self.domain_id,
+                self.cancel_epoch,
+                self.completed_tick_low,
+                self.task_token as u32,
+                (self.task_token >> 32) as u32,
+                self.result_value as u32,
+                (self.result_value >> 32) as u32,
+                self.user_slot_hint,
+            ],
+        )
     }
 
-    #[must_use]
-    pub fn seal(mut self) -> Self {
+    #[inline]
+    pub fn seal_in_place(&mut self) {
         self.magic = ABI_ASYNC_CQE_MAGIC;
         self.abi_version = ABI_VERSION;
-        self.crc32c = crc32c_abi(&self.encode_body());
+        self.crc32c = self.compute_crc_with_valid_magic();
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn seal(mut self) -> Self {
+        self.seal_in_place();
         self
     }
 
+    #[inline]
     pub fn validate(&self) -> Result<(), KernelErrorCode> {
         if self.magic != ABI_ASYNC_CQE_MAGIC {
             return Err(KernelErrorCode::InvalidMagic);
@@ -193,10 +268,16 @@ impl AsyncCqeV2 {
         if self.abi_version != ABI_VERSION {
             return Err(KernelErrorCode::UnsupportedVersion);
         }
-        if AsyncEventKind::from_u8(self.event_kind).is_none() || self.task_token == 0 {
+        if !AsyncEventKind(self.event_kind).is_valid()
+            || self.domain_id == 0
+            || self.task_token == 0
+        {
             return Err(KernelErrorCode::InvalidField);
         }
-        if crc32c_abi(&self.encode_body()) != self.crc32c {
+        if (self.flags & !ASYNC_CQE_FLAG_ALL) != 0 {
+            return Err(KernelErrorCode::UnknownFlag);
+        }
+        if self.compute_crc_with_valid_magic() != self.crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())

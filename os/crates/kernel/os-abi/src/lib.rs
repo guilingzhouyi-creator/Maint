@@ -11,6 +11,7 @@
 pub mod accel_grant;
 pub mod addressing;
 pub mod arch_port;
+pub mod ascii_fmt;
 pub mod async_abi;
 pub mod audit;
 pub mod batch_ipc;
@@ -33,13 +34,16 @@ pub mod crypto;
 pub mod device_abi;
 pub mod display_abi;
 pub mod display_geom;
+mod display_raster;
 pub mod dma_nvme;
 pub mod driver_grant;
+mod driver_id;
 pub mod driver_loop;
 pub mod driver_ports;
 pub mod error;
 pub mod fast_ipc;
 pub mod firmware_abi;
+pub mod fixed_ring;
 pub mod glyph_font;
 pub mod idl;
 pub mod input_abi;
@@ -47,6 +51,7 @@ pub mod ipc;
 pub mod lease;
 pub mod lockfree;
 pub mod mpsc_ring;
+pub mod name_index;
 pub mod native_bus;
 pub mod nvme;
 pub mod operation_abi;
@@ -64,6 +69,7 @@ pub mod shared_epoch;
 pub mod shm_ring;
 pub mod shm_slot;
 pub mod shm_spsc;
+pub mod slot_mask;
 pub mod state_machine;
 pub mod stream_abi;
 pub mod syscall_abi;
@@ -72,6 +78,7 @@ pub mod tlv;
 pub mod topology;
 pub mod upcall_abi;
 pub mod uri;
+pub mod utf8;
 
 pub use accel_grant::{AccelQueueGrantV2, TimelineFenceV2};
 pub use addressing::{DiagFrameV2, GlobalObjectRefV2};
@@ -80,10 +87,10 @@ pub use arch_port::{
     MonotonicClockKind, MonotonicTimerPort, PagePerms, VSpaceId,
 };
 pub use async_abi::{
-    ASYNC_SQE_FLAG_ALL, ASYNC_SQE_FLAG_CANCEL_ON_EPOCH, ASYNC_SQE_FLAG_DOORBELL_COALESCE,
-    AsyncCqeV2, AsyncEventKind, AsyncPriorityClass, AsyncSqeV2, KERN_TIMER_WHEEL_LEVELS,
-    KERN_TIMER_WHEEL_MAX_SPAN_TICKS, KERN_TIMER_WHEEL_SHIFT_PER_LEVEL,
-    KERN_TIMER_WHEEL_SLOTS_PER_LEVEL,
+    ASYNC_CQE_FLAG_ALL, ASYNC_CQE_FLAG_CANCELLED, ASYNC_SLOT_HINT_NONE, ASYNC_SQE_FLAG_ALL,
+    ASYNC_SQE_FLAG_CANCEL_ON_EPOCH, ASYNC_SQE_FLAG_DOORBELL_COALESCE, AsyncCqeV2, AsyncEventKind,
+    AsyncPriorityClass, AsyncSqeV2, KERN_TIMER_WHEEL_LEVELS, KERN_TIMER_WHEEL_MAX_SPAN_TICKS,
+    KERN_TIMER_WHEEL_SHIFT_PER_LEVEL, KERN_TIMER_WHEEL_SLOTS_PER_LEVEL,
 };
 pub use audit::{MacAuditEntry, fast_summary16, siphash24_128};
 pub use batch_ipc::{
@@ -91,7 +98,9 @@ pub use batch_ipc::{
     FIXED_BUF_FLAG_WRITE, FixedBufDescV2, KERN_BATCH_SQE_FLAG_ALL, KERN_BATCH_SQE_FLAG_FIXED_BUF,
     KERN_BATCH_SQE_FLAG_MUTATING, KERN_BATCH_SQE_FLAG_WRITE_BUF, KERN_MAX_BATCH_OPS,
 };
-pub use bitset_pool::{BitSet4096, GenHandle, GenSlotPool64, valid_mask_u64};
+pub use bitset_pool::{
+    BitSet4096, GenHandle, GenSlotPool64, SlotMask64, SlotMaskIter, valid_mask_u64,
+};
 pub use boot::{BootCNodeDescV2, BootRingTableV2, MemoryMapEntryV2};
 pub use boot_handoff::{
     BOOT_NULL_PAGE_BYTES, ELF_PF_R, ELF_PF_W, ELF_PF_X, ElfSegmentDesc,
@@ -108,8 +117,9 @@ pub use bus_reply::{BusReplyHeaderV2, CapTransferDescV2};
 pub use cap_obj::{CapSlotDescV2, rights_mask_allowed_for_kind};
 pub use catalog_view::{CatalogProjectionEntry, CatalogProjectionView};
 pub use codec::{
-    crc32c_abi, crc32c_const, crc32c_update, crc32c_update_const, is_all_zero, pack_u64_pair,
-    ranges_overlap_u64, wrap_ring_index,
+    Crc32cHasher, crc32c_abi, crc32c_const, crc32c_step_u32, crc32c_step_u64, crc32c_update,
+    crc32c_update_const, is_all_zero, is_all_zero_fast, pack_u64_pair, ranges_overlap_u64,
+    wrap_ring_index,
 };
 pub use color_abi::{
     CLIENT_COLOR_COUNT, ClientColorResolver, ClientColorSlot, ClientPaletteV2,
@@ -125,15 +135,19 @@ pub use compositor_abi::{
     CONSOLE_PORTAL_FLAG_ALL, CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_INTERACTIVE,
     CONSOLE_PORTAL_FLAG_SELFCHECK, CompositorLayerKind, ConsoleShmPortalHeaderV2,
     INIT_USER_FLAG_ALL, INIT_USER_FLAG_INTERACTIVE, INIT_USER_FLAG_SELFCHECK,
-    InitUserProcessDescV2, SURFACE_LAYER_FLAG_ALL, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
-    SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2,
+    InitUserProcessDescV2, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_ALL,
+    SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE, SURFACE_LAYER_FLAG_TRUSTED_OVERLAY,
+    SurfaceLayerDescV2,
 };
 pub use console_shm::{
-    ConsoleIpcReplyV2, ConsoleIpcRequestV2, ConsoleLiveTelemetryV2, ConsoleStreamChunkInlineV2,
-    KERN_USER_EXIT_PORTAL_ERR, KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_RING2_TERMINATED,
-    KERN_USER_EXIT_SELFCHECK_OK, KERN_USER_EXIT_SYSCALL_OP, SHM_INPUT_RING_CONS_TAIL_OFF,
-    SHM_INPUT_RING_PROD_HEAD_OFF, SHM_INPUT_RING_SLOTS_OFF, SYSD_WAKE_IDL_REQUEST,
-    SYSD_WAKE_IDLE_TICK, SYSD_WAKE_RING2_EXITED, SYSD_WAKE_RING2_FAULTED, SYSD_WAKE_WATCHDOG_TICK,
+    CONSOLE_IPC_FLAG_NEEDS_TELEMETRY, ConsoleDirtyBatchV2, ConsoleIpcReplyV2, ConsoleIpcRequestV2,
+    ConsoleLiveTelemetryV2, ConsoleStreamChunkInlineV2, KERN_USER_EXIT_PORTAL_ERR,
+    KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_RING2_TERMINATED, KERN_USER_EXIT_SELFCHECK_OK,
+    KERN_USER_EXIT_SYSCALL_OP, SHM_INPUT_RING_CONS_TAIL_OFF, SHM_INPUT_RING_PROD_HEAD_OFF,
+    SHM_INPUT_RING_SLOTS_OFF, SHM_UPCALL_RING_BYTES, SHM_UPCALL_RING_CONS_TAIL_OFF,
+    SHM_UPCALL_RING_DROPPED_OFF, SHM_UPCALL_RING_PROD_HEAD_OFF, SHM_UPCALL_RING_SLOTS_OFF,
+    SYSD_WAKE_IDL_REQUEST, SYSD_WAKE_IDLE_TICK, SYSD_WAKE_RING2_EXITED, SYSD_WAKE_RING2_FAULTED,
+    SYSD_WAKE_WATCHDOG_TICK,
 };
 pub use constants::*;
 pub use crypto::{Sha256, ct_eq, domain_hash, hex_nibble, is_entropy_healthy, sha256};
@@ -146,15 +160,19 @@ pub use display_abi::{
     SurfaceCommitReqV2, encode_pixel_v2,
 };
 pub use dma_nvme::{DmaSgEntryV2, IommuMapDescV2};
-pub use driver_grant::DriverGrantBundleV2;
+pub use driver_grant::{
+    DRIVER_GRANT_FLAG_ALL, DRIVER_GRANT_FLAG_HAS_DMA, DRIVER_GRANT_FLAG_HAS_IRQ,
+    DRIVER_GRANT_FLAG_HAS_MMIO, DriverGrantBundleV2,
+};
 pub use driver_loop::{
-    DriverControlCmd, DriverDomainLoop, DriverHostHealth, DriverHostPort, DriverLoopHostPort,
+    DriverControlCmd, DriverDomainLoop, DriverHostControlState, DriverHostHealth, DriverHostPort,
     DriverLoopState, DriverTickBudget, DriverTickReport, PollBudget,
 };
-pub use driver_ports::{BoundDeviceTable, FixedDriverRing};
+pub use driver_ports::{BoundDeviceTable, ClassBindProfile, DriverIdAllocator};
 pub use error::KernelErrorCode;
 pub use fast_ipc::{FastIpcCapCallV2, FastIpcReplyV2};
 pub use firmware_abi::{FirmwareNodeDescV2, FirmwareNodeKind, FirmwareTablePort};
+pub use fixed_ring::FixedRing;
 pub use glyph_font::{
     GLYPH_CHECK, GLYPH_CHEVRON, GLYPH_CROSS, GLYPH_DOT, GLYPH_ELLIPSIS, GLYPH_OS_BADGE,
     GlyphAtlas8x16, glyph_8x16,
@@ -166,13 +184,15 @@ pub use idl::{
 };
 pub use input_abi::{
     InputQueueGrantV2, KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2, ps2_set1_to_ascii,
+    serial_byte_to_key_event,
 };
 pub use ipc::{
     EndpointDescV2, FaultFrameV2, IpcBufferDescV2, MsgTagV2, NotificationDescV2, ReplyDescV2,
 };
 pub use lease::{CallScopedLeaseV2, LEASE_FLAG_ALL, LEASE_FLAG_READ, LEASE_FLAG_WRITE};
-pub use lockfree::{AtomicBitPool64, SeqLockWords};
+pub use lockfree::{AtomicBitPool64, CachePadded, SeqLockWords};
 pub use mpsc_ring::{MPSC_MAX_CAPACITY, MpscBatchRingV2, MpscEnqueueOutcome};
+pub use name_index::{NameBucketIndex128, fnv1a32_bucket_128, inline_prefix4, inline_prefix4_mask};
 pub use native_bus::{
     ApprovalAuthority, FrontendKind, LocalHandle, NativeCapRef, NativeOpKind, NativeOperationSpec,
     NativePrincipalRole, NativeReplyV2, NativeRequestV2, ObjectId, ObjectVersion, OperationPhase,
@@ -193,8 +213,8 @@ pub use policy::{
 };
 pub use policy_desc::{SVC_POLICY_DESC_BYTES, StaticPolicyDescV2};
 pub use procmgr_abi::{
-    DeviceAdmissionReqV2, DeviceAdmissionVerdictV2, HeartbeatFrameV2, KernelLoopTelemetryV2,
-    ManagedUnitKind, ProcControlPort, ProcExitNotifyV2, ProcSpawnRequestV2,
+    DeviceAdmissionReqV2, DeviceAdmissionVerdictV2, DomainTeardownHookPort, HeartbeatFrameV2,
+    KernelLoopTelemetryV2, ManagedUnitKind, ProcControlPort, ProcExitNotifyV2, ProcSpawnRequestV2,
 };
 pub use rescue_port::{
     RESCUE_FRAME_HEADER_BYTES, RESCUE_FRAME_TRAILER_BYTES, RESCUE_MAX_FRAME_BYTES,
@@ -241,4 +261,8 @@ pub use upcall_abi::{KernelUpcallEventV2, KernelUpcallKind, UpcallRingV2};
 pub use uri::{
     CanonicalUriV2, MAX_CANONICAL_URI_BYTES, bytes_eq, prefix_bytes_match, prefix_covers,
     rewrite_uri_for_binding, uri_matches_prefix,
+};
+pub use utf8::{
+    contains_ascii_ci, copy_bytes_at, copy_fixed_utf8, copy_utf8_at, floor_char_boundary,
+    is_ascii_swar, str_from_fixed, trim_nul_swar,
 };

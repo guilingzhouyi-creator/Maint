@@ -3,6 +3,9 @@
 //! `os-console`, and `os-kernel`).
 
 use crate::constants::UI_PIXEL_FMT_RGBX8888;
+pub use crate::display_raster::{
+    coalesce_dirty_rects, draw_ascii_clipped, rasterize_soa_grid_diff_raw, write_glyph_row_8px,
+};
 
 /// Pixel-coordinate dirty rectangle for zero-VRAM-readback incremental blits.
 #[repr(C)]

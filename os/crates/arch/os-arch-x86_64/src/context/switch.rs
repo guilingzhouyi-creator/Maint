@@ -81,21 +81,28 @@ impl ContextFrame {
     }
 }
 
-/// Switch hardware `CR3` to a validated 4 KiB-aligned physical PML4 root during context switch.
+/// Switch hardware `CR3` to a validated 4 KiB-aligned PML4 root with optional 12-bit PCID and
+/// bit-63 `NOFLUSH` (`pcid == 0` performs a standard full-flush CR3 load).
 ///
 /// # Safety
-/// Caller must execute at CPL0 and guarantee `pml4_phys` is a valid W^X-audited 4-level page table
-/// mapping the identical higher-half kernel text, stack, and per-CPU descriptor area.
+/// Caller must execute at CPL0 with a W^X-audited higher-half-compatible PML4 root, and MUST only
+/// pass `pcid != 0` / `no_flush = true` when `CR4.PCIDE = 1` is active on the current CPU.
 // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
 #[allow(clippy::unnecessary_safety_comment)]
-// SAFETY: Caller executes at CPL0 with a W^X-audited higher-half-compatible PML4 physical address.
+// SAFETY: Caller executes at CPL0 with a W^X-audited PML4 root and valid PCIDE state.
 #[cfg(target_os = "none")]
-pub unsafe fn write_cr3_phys(pml4_phys: u64) {
-    // SAFETY: Caller guarantees `pml4_phys` is a validated higher-half-compatible PML4 root.
+pub unsafe fn write_cr3_with_pcid(pml4_phys: u64, pcid: u16, no_flush: bool) {
+    let encoded = if pcid == 0 {
+        pml4_phys & 0x000F_FFFF_FFFF_F000
+    } else {
+        crate::mm::encode_cr3_with_pcid(pml4_phys, pcid, no_flush)
+            .unwrap_or(pml4_phys & 0x000F_FFFF_FFFF_F000)
+    };
+    // SAFETY: `encoded` packs validated 4 KiB-aligned `pml4_phys` and optional PCID/NOFLUSH bits.
     unsafe {
         core::arch::asm!(
             "mov cr3, {cr3}",
-            cr3 = in(reg) (pml4_phys & 0x000F_FFFF_FFFF_F000),
+            cr3 = in(reg) encoded,
             options(nostack, preserves_flags)
         );
     }

@@ -227,6 +227,7 @@ pub fn proof_system_procmgr_soa_register_and_reconcile_bounds() {
         spec_fingerprint: 1,
         spawn_req,
         circuit_policy: CircuitBreakerPolicy::default(),
+        default_channel: None,
     };
     let res = pm.register_unit(&spec);
     if uid == 0 || dom == 0 {
@@ -239,6 +240,9 @@ pub fn proof_system_procmgr_soa_register_and_reconcile_bounds() {
         assert_eq!(pm.live_unit_count(), 1);
         let mut ctrl = KaniProcCtrl;
         assert!(pm.reconcile_spawn(slot, &mut ctrl, None, 1).is_ok());
+        assert_eq!(pm.ready_mask() & (1u64 << slot), 0);
+        let hb = os_abi::procmgr_abi::HeartbeatFrameV2::new(dom, 1, 1, 1, 0, 0, 2);
+        assert_eq!(pm.ingest_heartbeat(&hb), Ok(slot));
         assert_ne!(pm.ready_mask() & (1u64 << slot), 0);
     }
 }
@@ -271,7 +275,8 @@ pub fn proof_user_procmgr_blocks_ring1_system_domains_and_escalation() {
     let spec = UserJobSpawnSpec {
         session_id: 1,
         group_id: 0,
-        kind: UserJobKind::InteractiveCommand,
+        kind: UserJobKind::INTERACTIVE_COMMAND,
+        policy_flags: 0,
         foreground: true,
         target_user_domain: target_dom,
         requested_tier: req_tier,
@@ -280,7 +285,7 @@ pub fn proof_user_procmgr_blocks_ring1_system_domains_and_escalation() {
         stage_count: 1,
         label: "probe",
     };
-    let res = upm.spawn_job(&spec, 1);
+    let res = upm.spawn_job(&spec, &mut (), 1);
     if target_dom <= DOMAIN_SYSTEM_CEILING
         || req_tier > SVC_TIER_T0_READ_ONLY
         || (req_rights & !KERN_CAP_RIGHT_READ) != 0
@@ -317,7 +322,8 @@ pub fn proof_user_procmgr_focus_free_and_group_cancel_releases_quota() {
     let bad_agent = UserJobSpawnSpec {
         session_id: 1,
         group_id: 0,
-        kind: UserJobKind::BackgroundAgentTask,
+        kind: UserJobKind::BACKGROUND_AGENT_TASK,
+        policy_flags: 0,
         foreground: true,
         target_user_domain: u32::from(DOMAIN_USER_PROCMGR),
         requested_tier: 0,
@@ -327,20 +333,20 @@ pub fn proof_user_procmgr_focus_free_and_group_cancel_releases_quota() {
         label: "bg",
     };
     assert_eq!(
-        upm.spawn_job(&bad_agent, 1),
+        upm.spawn_job(&bad_agent, &mut (), 1),
         Err(KernelErrorCode::PermissionDenied)
     );
 
     let fg = UserJobSpawnSpec {
-        kind: UserJobKind::TypedPipelineGroup,
+        kind: UserJobKind::TYPED_PIPELINE_GROUP,
         mem_pages_quota: 16,
         ..bad_agent
     };
-    assert!(upm.spawn_job(&fg, 2).is_ok());
-    assert_eq!(upm.interrupt_foreground(1, 3), 1);
+    assert!(upm.spawn_job(&fg, &mut (), 2).is_ok());
+    assert_eq!(upm.interrupt_foreground(1, &mut (), 3), 1);
     assert_eq!(upm.stats().active_jobs, 0);
     // Full 16-page quota was released so an identical spawn succeeds immediately.
-    assert!(upm.spawn_job(&fg, 4).is_ok());
+    assert!(upm.spawn_job(&fg, &mut (), 4).is_ok());
 }
 
 // 9. IdlSchemaRegistry::verify_upgrade_monotonic strictly forbids version rollback, tier downgrade, or effect widening.

@@ -1,33 +1,32 @@
 //! Adaptive Hybrid Poll->IRQ CPL3 Block Driver Loop Host (`BlockDriverHost`, `#![no_std]`,
 //! `#![forbid(unsafe_code)]`, zero heap, zero runtime `%` division).
 
-use os_abi::constants::DRV_BLOCK_POLL_SPINS;
+use os_abi::constants::{DRV_BLOCK_POLL_SPINS, DRV_MAX_BATCH_SQE};
 use os_abi::device_abi::DriverClassId;
 use os_abi::driver_loop::{
-    DriverControlCmd, DriverHostHealth, DriverHostPort, DriverLoopHostPort, PollBudget,
+    DriverControlCmd, DriverHostControlState, DriverHostHealth, DriverHostPort, PollBudget,
 };
-use os_abi::driver_ports::FixedDriverRing;
 use os_abi::error::KernelErrorCode;
+use os_abi::fixed_ring::FixedRing;
 use os_abi::procmgr_abi::HeartbeatFrameV2;
 
 use crate::block_domain::{DriverBlockIoReq, IsolatedBlockDomain};
 
-/// Hybrid Poll/IRQ CPL3 block driver loop host implementing `os_abi::DriverLoopHostPort`.
+/// Hybrid Poll/IRQ CPL3 block driver loop host implementing `os_abi::DriverHostPort`.
 ///
 /// Cold start and idle cooldown (`idle_spins >= poll_spins_budget`) park in IRQ-armed mode;
 /// sustained bursts stay in zero-IRQ poll mode (`poll_completions_harvested`) to avoid trap overhead.
 #[derive(Debug)]
 pub struct BlockDriverHost<const Q: usize = 32, const MAX_WINS: usize = 16> {
     domain: IsolatedBlockDomain<MAX_WINS>,
-    pending_cmd: DriverControlCmd,
-    queue: FixedDriverRing<(u32, DriverBlockIoReq), Q>,
+    ctrl: DriverHostControlState,
+    queue: FixedRing<(u32, DriverBlockIoReq), Q>,
     in_flight: u16,
     poll_spins_budget: u32,
     idle_spins: u32,
     irq_armed: bool,
     poll_completions: u64,
     irq_acks_issued: u64,
-    last_heartbeat: Option<HeartbeatFrameV2>,
 }
 
 impl<const Q: usize, const MAX_WINS: usize> BlockDriverHost<Q, MAX_WINS> {
@@ -35,15 +34,14 @@ impl<const Q: usize, const MAX_WINS: usize> BlockDriverHost<Q, MAX_WINS> {
     pub const fn new(domain: IsolatedBlockDomain<MAX_WINS>) -> Self {
         Self {
             domain,
-            pending_cmd: DriverControlCmd::None,
-            queue: FixedDriverRing::new(),
+            ctrl: DriverHostControlState::new(),
+            queue: FixedRing::new_filled((0, DriverBlockIoReq::empty())),
             in_flight: 0,
             poll_spins_budget: DRV_BLOCK_POLL_SPINS,
             idle_spins: 0,
             irq_armed: true,
             poll_completions: 0,
             irq_acks_issued: 0,
-            last_heartbeat: None,
         }
     }
 
@@ -56,7 +54,7 @@ impl<const Q: usize, const MAX_WINS: usize> BlockDriverHost<Q, MAX_WINS> {
     }
 
     pub fn push_control(&mut self, cmd: DriverControlCmd) {
-        self.pending_cmd = cmd;
+        self.ctrl.push_control(cmd);
     }
 
     #[inline]
@@ -89,19 +87,17 @@ impl<const Q: usize, const MAX_WINS: usize> BlockDriverHost<Q, MAX_WINS> {
     #[inline(always)]
     #[must_use]
     pub const fn last_heartbeat(&self) -> Option<HeartbeatFrameV2> {
-        self.last_heartbeat
+        self.ctrl.last_heartbeat()
     }
 }
 
-impl<const Q: usize, const MAX_WINS: usize> DriverLoopHostPort for BlockDriverHost<Q, MAX_WINS> {
-    fn class_id(&self) -> DriverClassId {
+impl<const Q: usize, const MAX_WINS: usize> DriverHostPort for BlockDriverHost<Q, MAX_WINS> {
+    fn driver_class_id(&self) -> DriverClassId {
         self.domain.class_id()
     }
 
     fn poll_control(&mut self) -> DriverControlCmd {
-        let c = self.pending_cmd;
-        self.pending_cmd = DriverControlCmd::None;
-        c
+        self.ctrl.poll_control()
     }
 
     fn intake_and_submit(
@@ -109,6 +105,9 @@ impl<const Q: usize, const MAX_WINS: usize> DriverLoopHostPort for BlockDriverHo
         max_sqes: usize,
         expected_epoch: u32,
     ) -> Result<usize, KernelErrorCode> {
+        if self.ctrl.is_quarantined() {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
         if let Some(grant) = self.domain.passthrough_grant()
             && grant.revocation_epoch != expected_epoch
         {
@@ -162,34 +161,18 @@ impl<const Q: usize, const MAX_WINS: usize> DriverLoopHostPort for BlockDriverHo
         self.in_flight = 0;
         self.idle_spins = 0;
         self.irq_armed = true;
+        self.ctrl.mark_quarantined();
     }
 
     fn emit_heartbeat(&mut self, frame: HeartbeatFrameV2) {
-        self.last_heartbeat = Some(frame);
-    }
-}
-
-impl<const Q: usize, const MAX_WINS: usize> DriverHostPort for BlockDriverHost<Q, MAX_WINS> {
-    fn driver_class_id(&self) -> DriverClassId {
-        self.domain.class_id()
+        self.ctrl.emit_heartbeat(frame);
     }
 
     fn poll_budget(&self) -> PollBudget {
         PollBudget {
-            max_items: Q.min(32) as u16,
+            max_items: Q.min(DRV_MAX_BATCH_SQE) as u16,
             irq_rearm_watermark: 1,
         }
-    }
-
-    fn service_rx_batch(
-        &mut self,
-        budget: PollBudget,
-        expected_epoch: u32,
-        now_tick: u64,
-    ) -> Result<u16, KernelErrorCode> {
-        let _ = self.intake_and_submit(usize::from(budget.max_items), expected_epoch)?;
-        let done = self.harvest_completions(now_tick)?;
-        Ok(done.min(usize::from(u16::MAX)) as u16)
     }
 
     fn handle_irq_or_rearm(&mut self, serviced_items: u16) -> bool {
@@ -210,12 +193,7 @@ impl<const Q: usize, const MAX_WINS: usize> DriverHostPort for BlockDriverHost<Q
             class_id: self.domain.class_id(),
             in_flight: self.in_flight,
             irq_armed: self.irq_armed,
-            quarantined: self.domain.passthrough_grant().is_none()
-                && self.in_flight == 0
-                && self.irq_armed
-                && self.poll_completions == 0
-                && self.irq_acks_issued == 0
-                && self.last_heartbeat.is_none(),
+            quarantined: self.ctrl.is_quarantined(),
             completed_total: self.poll_completions.saturating_add(self.irq_acks_issued),
         }
     }

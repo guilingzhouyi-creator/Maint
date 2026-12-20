@@ -28,3 +28,16 @@ pub const SVC_DEFAULT_CB_BACKOFF_SHIFT_MAX: u8 = 5;
 pub const SVC_DEFAULT_CB_JITTER_PCT: u8 = 12;
 pub const SVC_DEFAULT_CB_HALF_OPEN_SUCCESSES: u8 = 1;
 pub const SVC_DEFAULT_CB_SUCCESS_RESET_TICKS: u64 = 64;
+
+/// Canonical Ring 1 service/driver capacity & scheduler policy ceilings (zero scattered magic numbers).
+pub const SVC_MAX_CATALOG_SERVICES: usize = 32;
+pub const SVC_MAX_OPS_PER_SERVICE: usize = 32;
+pub const SVC_MAX_IDL_CONTRACTS: usize = 64;
+pub const SVC_MAX_PLUMB_ATTR_ITEMS: usize = 32;
+pub const SVC_MAX_BUS_ENUMERATORS: usize = 16;
+pub const SVC_MAX_COMPOSITE_PARENTS: usize = 4;
+pub const SVC_ASYNC_FG_STREAK_LIMIT: u8 = 4;
+pub const SVC_WATCHDOG_L1_STALL_TICKS: u64 = 25;
+pub const SVC_WATCHDOG_L2_STALL_TICKS: u64 = 50;
+pub const SVC_WATCHDOG_L3_RESTART_TICKS: u64 = 150;
+pub const SVC_WATCHDOG_MAX_CONSECUTIVE_L2: u16 = 2;

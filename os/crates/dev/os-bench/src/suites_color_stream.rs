@@ -15,13 +15,15 @@ use os_abi::display_abi::DirtyRectV2;
 use os_abi::driver_loop::{DriverHostPort, PollBudget};
 use os_abi::lease::{CallScopedLeaseV2, LEASE_FLAG_READ, LEASE_FLAG_WRITE};
 use os_abi::operation_abi::{
-    DataFreshness, MountAccessMode, MountLifetime, PlanLifecyclePhase, ProcessRealm,
+    DataFreshness, DependencyNodeState, MountAccessMode, MountLifetime, PlanLifecyclePhase,
+    ProcessRealm, ResourceKind,
 };
 use os_abi::stream_abi::{RenderWatchdogAction, StreamBackpressureMode, StreamRenderHeartbeatV2};
 use os_drv_block::{BlockDriverHost, DriverBlockIoReq, IsolatedBlockDomain};
 use os_svc_bus::{
     IdempotencyScopeKey, IdlSchemaRegistry, LedgerRegisterOutcome, OperationReceiptLedger,
-    OutputStreamRing, StreamEmitSpec, build_workspace_activate_graph, project_registry_to_view,
+    OutputStreamRing, StreamEmitSpec, WorkspaceDepSpec, WorkspaceManifestV2,
+    project_registry_to_view,
 };
 use os_svc_compositor::TrustedColorPipeline;
 use os_svc_governance::{RenderLivenessWatchdog, RenderWatchdogConfig};
@@ -167,9 +169,62 @@ pub fn append_color_stream_isolation_benchmarks(out: &mut Vec<MetricSample>) -> 
         },
     ));
 
-    // 90. Ring 1 DependencyGraph<32, 64> workspace.activate topological resolution
-    let graph =
-        build_workspace_activate_graph(true, true, true).map_err(|e| format!("depgraph: {e:?}"))?;
+    // 90. Ring 1 DependencyGraph<16, 24> declarative WorkspaceManifestV2 topological resolution
+    const BENCH_WS_DEPS: &[WorkspaceDepSpec] = &[
+        WorkspaceDepSpec {
+            kind: ResourceKind::Service,
+            resource_id: 10,
+            generation: 1,
+            requirement_tag: 1,
+            required_interface_ver: 1,
+            optional: false,
+            label: "toolchain:rust",
+        },
+        WorkspaceDepSpec {
+            kind: ResourceKind::Service,
+            resource_id: 11,
+            generation: 1,
+            requirement_tag: 1,
+            required_interface_ver: 1,
+            optional: false,
+            label: "target:none",
+        },
+        WorkspaceDepSpec {
+            kind: ResourceKind::Volume,
+            resource_id: 20,
+            generation: 1,
+            requirement_tag: 1,
+            required_interface_ver: 1,
+            optional: false,
+            label: "volume:src",
+        },
+        WorkspaceDepSpec {
+            kind: ResourceKind::Service,
+            resource_id: 30,
+            generation: 1,
+            requirement_tag: 2,
+            required_interface_ver: 1,
+            optional: false,
+            label: "tool:vmm",
+        },
+        WorkspaceDepSpec {
+            kind: ResourceKind::Service,
+            resource_id: 31,
+            generation: 1,
+            requirement_tag: 3,
+            required_interface_ver: 1,
+            optional: false,
+            label: "cap:virt",
+        },
+    ];
+    let manifest = WorkspaceManifestV2 {
+        name: "workspace:bench",
+        root_resource_id: 1,
+        deps: BENCH_WS_DEPS,
+    };
+    let graph = manifest
+        .build_graph(|_| DependencyNodeState::Ready)
+        .map_err(|e| format!("depgraph: {e:?}"))?;
     out.push(measure_7_rounds(
         "dep_graph_resolve_16",
         100_000,

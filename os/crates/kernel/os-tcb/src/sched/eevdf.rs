@@ -1,20 +1,11 @@
 //! Zero-float DOD SoA EEVDF-Lite virtual-deadline scheduler (`EevdfRunQueue`).
-//!
-//! ### Intuitive Three-State Task Lifecycle
-//! - `Dormant`: not queued and not currently executing (`current_tcb != Some(tcb)`).
-//! - `Queued`: bit set in `queued_mask`, participating in virtual-time eligibility & fairness.
-//! - `Running`: `current_tcb == Some(tcb)`, anchoring `min_vruntime` until
-//!   `finish_quantum_and_requeue` or `block_current` returns it to `Queued` / `Dormant`.
-//!
-//! ### Fast EEVDF Math
-//! - `vruntime += (real_ticks * INV_WEIGHT_MUL_LUT[nice]) >> 22` (compile-time reciprocal, 0 div).
-//! - `is_vruntime_eligible` uses zero-division cross-multiplication; `pick_next()` computes
-//!   `avg_vruntime` once before a single branchless SoA scan and advances `min_vruntime` in place.
+//! Three-state lifecycle (`Dormant` / `Queued` / `Running`) with cached reciprocal
+//! `avg_vruntime` (0 steady-state `idiv`) and single-pass branchless SoA scan.
 
 use os_abi::error::KernelErrorCode;
 
 pub use super::dual_band::DualBandScheduler;
-use super::eevdf_types::vtime_diff;
+use super::eevdf_types::{CachedWeightRecip, vtime_diff};
 pub use super::eevdf_types::{
     DualBandPick, EevdfTaskSnapshot, EevdfTaskSpec, EevdfTaskState, MIN_SLICE_TICKS, NICE_LEVELS,
     NICE_WEIGHT_LUT, NICE_ZERO_IDX, scale_vruntime_delta, scale_vruntime_delta_cap,
@@ -29,6 +20,7 @@ pub struct EevdfRunQueue<const MAX_TCBS: usize = 64> {
     pub(super) min_vruntime: u64,
     pub(super) total_weight: u64,
     pub(super) weighted_vdiff_sum: i64,
+    pub(super) weight_recip: CachedWeightRecip,
     pub(super) current_tcb: u16,
     _pad: [u16; 3],
     pub(super) vruntimes: [u64; MAX_TCBS],
@@ -57,6 +49,7 @@ impl<const MAX_TCBS: usize> EevdfRunQueue<MAX_TCBS> {
             min_vruntime: 0,
             total_weight: 0,
             weighted_vdiff_sum: 0,
+            weight_recip: CachedWeightRecip::EMPTY,
             current_tcb: NO_TCB,
             _pad: [0; 3],
             vruntimes: [0u64; MAX_TCBS],
@@ -89,14 +82,37 @@ impl<const MAX_TCBS: usize> EevdfRunQueue<MAX_TCBS> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub const fn avg_vruntime(&self) -> u64 {
-        if self.total_weight == 0 {
+        if self.total_weight == 0 || self.weighted_vdiff_sum == 0 {
             return self.min_vruntime;
         }
-        let delta = self.weighted_vdiff_sum / (self.total_weight as i64);
+        let delta = if self.weight_recip.weight == self.total_weight {
+            self.weight_recip.div_i64_exact(self.weighted_vdiff_sum)
+        } else if self.total_weight.is_power_of_two() {
+            let q = (self.weighted_vdiff_sum.unsigned_abs() >> self.total_weight.trailing_zeros())
+                as i64;
+            if self.weighted_vdiff_sum < 0 {
+                q.wrapping_neg()
+            } else {
+                q
+            }
+        } else {
+            self.weighted_vdiff_sum / (self.total_weight as i64)
+        };
         self.min_vruntime.wrapping_add(delta as u64)
+    }
+
+    #[inline(always)]
+    pub(super) fn avg_vruntime_fast_rel(&mut self) -> i64 {
+        if self.total_weight == 0 || self.weighted_vdiff_sum == 0 {
+            return 0;
+        }
+        if self.weight_recip.weight != self.total_weight {
+            self.weight_recip.refresh(self.total_weight);
+        }
+        self.weight_recip.div_i64_exact(self.weighted_vdiff_sum)
     }
 
     #[inline(always)]
@@ -192,7 +208,9 @@ impl<const MAX_TCBS: usize> EevdfRunQueue<MAX_TCBS> {
         }
         let base_v = match initial_vruntime {
             Some(v) => v,
-            None => self.avg_vruntime(),
+            None => self
+                .min_vruntime
+                .wrapping_add(self.avg_vruntime_fast_rel() as u64),
         };
         let vr = if vtime_diff(base_v, self.min_vruntime) < 0 {
             self.min_vruntime
@@ -307,26 +325,24 @@ impl<const MAX_TCBS: usize> EevdfRunQueue<MAX_TCBS> {
     #[inline]
     #[must_use]
     pub fn peek_earliest_eligible(&self) -> Option<(u16, u64)> {
-        self.scan_earliest_and_min().map(|(tcb, vdl, _)| (tcb, vdl))
+        let avg_rel = vtime_diff(self.avg_vruntime(), self.min_vruntime);
+        self.scan_earliest_and_min_with_avg(avg_rel)
+            .map(|(tcb, vdl, _)| (tcb, vdl))
     }
 
-    /// Single-pass branchless scan over queued tasks with `avg_vruntime` computed once before
-    /// the loop: dense contiguous queues take a zero-bitmask flat slice scan; sparse queues walk
-    /// only set bits (`O(active)`).
+    /// Single-pass branchless scan over queued tasks with zero-division cached `avg_rel`:
+    /// dense contiguous queues take a zero-bitmask flat slice scan; sparse queues walk set bits.
     #[inline(always)]
-    fn scan_earliest_and_min(&self) -> Option<(u16, u64, u64)> {
+    fn scan_earliest_and_min_with_avg(&self, avg_rel: i64) -> Option<(u16, u64, u64)> {
         let mask = self.queued_mask;
         if mask == 0 {
             return None;
         }
         let min_vr = self.min_vruntime;
-        let avg_rel = vtime_diff(self.avg_vruntime(), min_vr);
         let first = mask.trailing_zeros() as usize;
         let hi = (64 - mask.leading_zeros() as usize).min(MAX_TCBS);
 
-        let mut obs_min_rel = i64::MAX;
-        let mut best_rel_vdl = i64::MAX;
-        let mut best_idx = NO_TCB;
+        let (mut obs_min_rel, mut best_rel_vdl, mut best_idx) = (i64::MAX, i64::MAX, NO_TCB);
 
         if (mask.count_ones() as usize) == hi - first {
             for (idx, (&vr_abs, &vdl_abs)) in (first as u16..).zip(
@@ -372,7 +388,7 @@ impl<const MAX_TCBS: usize> EevdfRunQueue<MAX_TCBS> {
     }
 
     #[inline(always)]
-    fn unlink_queued_slot(&mut self, idx: usize) {
+    pub(super) fn unlink_queued_slot(&mut self, idx: usize) {
         let w = u64::from(NICE_WEIGHT_LUT[usize::from(self.nice_indices[idx])]);
         let vdiff = vtime_diff(self.vruntimes[idx], self.min_vruntime);
         self.queued_mask &= !(1u64 << idx);
@@ -382,10 +398,11 @@ impl<const MAX_TCBS: usize> EevdfRunQueue<MAX_TCBS> {
             .saturating_sub(vdiff.saturating_mul(w as i64));
     }
 
-    /// Pick and dequeue the earliest eligible task (`Queued -> Running`) in one pass.
+    /// Pick and dequeue the earliest eligible task (`Queued -> Running`) in one zero-div pass.
     #[inline]
     pub fn pick_next(&mut self) -> Option<(u16, u64)> {
-        let (tcb, vdl, obs_min) = self.scan_earliest_and_min()?;
+        let avg_rel = self.avg_vruntime_fast_rel();
+        let (tcb, vdl, obs_min) = self.scan_earliest_and_min_with_avg(avg_rel)?;
         let cur = usize::from(self.current_tcb);
         let floor = if self.current_tcb != NO_TCB
             && cur < MAX_TCBS

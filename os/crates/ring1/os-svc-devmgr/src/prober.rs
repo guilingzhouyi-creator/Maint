@@ -44,6 +44,10 @@ impl BusEnumeratorPort for SliceBusEnumerator<'_> {
         self.bus_kind
     }
 
+    fn display_name(&self) -> &'static str {
+        self.bus_kind.default_label()
+    }
+
     fn current_epoch(&self) -> u64 {
         self.epoch
     }
@@ -127,6 +131,10 @@ impl<const N: usize> PlatformBusEnumerator<N> {
 impl<const N: usize> BusEnumeratorPort for PlatformBusEnumerator<N> {
     fn bus_kind(&self) -> BusKind {
         self.bus_kind
+    }
+
+    fn display_name(&self) -> &'static str {
+        self.bus_kind.default_label()
     }
 
     fn current_epoch(&self) -> u64 {

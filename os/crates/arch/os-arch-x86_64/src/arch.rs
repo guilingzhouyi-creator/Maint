@@ -6,7 +6,7 @@ use os_abi::arch_port::{
 use os_abi::crypto::is_entropy_healthy;
 use os_abi::error::KernelErrorCode;
 
-use crate::apic::{LocalApic, ioapic_mask_irq};
+use crate::apic::{LocalApic, LocalApicMode, ioapic_mask_irq};
 use crate::cpu::CpuFeatures;
 use crate::crc_hw::crc32c_gpr;
 use crate::iommu::VtdHardwareUnit;
@@ -46,6 +46,7 @@ pub struct X86_64Arch {
     vspaces: [(u64, u64); MAX_VSPACES],
     lapic_base: Option<u64>,
     ioapic_base: Option<u64>,
+    cpu_features: CpuFeatures,
     next_asid: u32,
     clock: DualMonotonicClock,
     vtd: Option<VtdHardwareUnit<32, 16>>,
@@ -61,6 +62,7 @@ impl X86_64Arch {
         pml4_phys: u64,
         lapic_base: Option<u64>,
         ioapic_base: Option<u64>,
+        cpu_features: CpuFeatures,
     ) -> Self {
         let mut vspaces = [(0u64, 0u64); MAX_VSPACES];
         vspaces[0] = (1, pml4_phys);
@@ -70,11 +72,25 @@ impl X86_64Arch {
             vspaces,
             lapic_base,
             ioapic_base,
+            cpu_features,
             next_asid: 1,
             clock: DualMonotonicClock::new(),
             vtd: None,
             last_audit_root: [0u8; 32],
             audit_root_epochs: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn cpu_features(&self) -> CpuFeatures {
+        self.cpu_features
+    }
+
+    /// Resolve active Local APIC transport (`X2ApicMsr` when CPUID advertises x2APIC, else `XApicMmio`).
+    pub const fn lapic_mode(&self) -> Result<LocalApicMode, KernelErrorCode> {
+        match LocalApic::select_mode(self.cpu_features, self.lapic_base) {
+            Ok(lapic) => Ok(lapic.mode()),
+            Err(err) => Err(err),
         }
     }
 
@@ -298,11 +314,11 @@ impl ArchPort for X86_64Arch {
         if irq == 0 || irq > 1023 {
             return Err(KernelErrorCode::InvalidField);
         }
-        let Some(base) = self.lapic_base else {
-            return Err(KernelErrorCode::UnsupportedArch);
-        };
-        let lapic = LocalApic::select_mode(CpuFeatures::from_bits(0), Some(base))?;
-        // SAFETY: `base` is validated HHDM-mapped LAPIC MMIO from boot contract.
+        let lapic = LocalApic::select_mode(self.cpu_features, self.lapic_base)?;
+        if let LocalApicMode::XApicMmio { virt_base } = lapic.mode() {
+            Self::validate_mmio(virt_base)?;
+        }
+        // SAFETY: Selected LAPIC uses CPUID-verified x2APIC MSRs or validated HHDM-mapped xAPIC MMIO.
         unsafe { lapic.send_eoi() };
         Ok(())
     }
@@ -319,13 +335,15 @@ impl ArchPort for X86_64Arch {
         if encode_fixed_ipi_icr(target_cpu, TLB_SHOOTDOWN_IPI_VECTOR).is_err() {
             return;
         }
-        let Some(base) = self.lapic_base else {
+        let Ok(lapic) = LocalApic::select_mode(self.cpu_features, self.lapic_base) else {
             return;
         };
-        let Ok(lapic) = LocalApic::select_mode(CpuFeatures::from_bits(0), Some(base)) else {
+        if let LocalApicMode::XApicMmio { virt_base } = lapic.mode()
+            && Self::validate_mmio(virt_base).is_err()
+        {
             return;
-        };
-        // SAFETY: `base` is validated HHDM-mapped LAPIC MMIO from boot contract.
+        }
+        // SAFETY: Selected LAPIC uses CPUID-verified x2APIC MSRs or validated HHDM-mapped xAPIC MMIO.
         unsafe { lapic.send_fixed_ipi(u32::from(target_cpu), TLB_SHOOTDOWN_IPI_VECTOR) };
     }
 

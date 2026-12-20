@@ -23,49 +23,9 @@ const NO_DRIVER_SLOT: u8 = u8::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DriverRecord {
-    driver_domain_id: u32,
-    driver_generation: u32,
-    pcie_bdf: u16,
-    acs_group_id: u16,
-    irq_line: u16,
-    irq_signal_bit: u8,
+    bundle: DriverGrantBundleV2,
     notif_index: u8,
-    mmio_bar_phys: u64,
-    mmio_bar_len: u64,
-    iommu_domain_id: u64,
-    dma_budget_bytes: u64,
     dma_allocated_bytes: u64,
-    bar_cap_slot: u32,
-    bar_cap_gen: u32,
-    irq_cap_slot: u32,
-    irq_cap_gen: u32,
-    iommu_cap_slot: u32,
-    iommu_cap_gen: u32,
-}
-
-impl DriverRecord {
-    const fn empty() -> Self {
-        Self {
-            driver_domain_id: 0,
-            driver_generation: 0,
-            pcie_bdf: 0,
-            acs_group_id: 0,
-            irq_line: 0,
-            irq_signal_bit: 0,
-            notif_index: 0,
-            mmio_bar_phys: 0,
-            mmio_bar_len: 0,
-            iommu_domain_id: 0,
-            dma_budget_bytes: 0,
-            dma_allocated_bytes: 0,
-            bar_cap_slot: 0,
-            bar_cap_gen: 0,
-            irq_cap_slot: 0,
-            irq_cap_gen: 0,
-            iommu_cap_slot: 0,
-            iommu_cap_gen: 0,
-        }
-    }
 }
 
 /// Outcome of an O(1) Ring 0 hardware IRQ capture and Notification wakeup.
@@ -97,7 +57,7 @@ pub struct DriverAuthorityTable<const MAX_DRIVERS: usize = 16> {
     bar_ranges: [(u64, u64); MAX_DRIVERS],
     driver_generations: [u32; MAX_DRIVERS],
     in_flight_irq: [Option<IrqToken>; MAX_DRIVERS],
-    records: [DriverRecord; MAX_DRIVERS],
+    records: [Option<DriverRecord>; MAX_DRIVERS],
 }
 
 impl<const MAX_DRIVERS: usize> Default for DriverAuthorityTable<MAX_DRIVERS> {
@@ -123,7 +83,7 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
             bar_ranges: [(0u64, 0u64); MAX_DRIVERS],
             driver_generations: [0u32; MAX_DRIVERS],
             in_flight_irq: [const { None }; MAX_DRIVERS],
-            records: [const { DriverRecord::empty() }; MAX_DRIVERS],
+            records: [const { None }; MAX_DRIVERS],
         }
     }
 
@@ -145,7 +105,7 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
         while mask != 0 {
             let idx = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            if self.records[idx].irq_line == irq_line {
+            if self.records[idx].is_some_and(|r| r.bundle.irq_line == irq_line) {
                 return Some(idx);
             }
         }
@@ -157,15 +117,15 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
         while mask != 0 {
             let idx = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            if self.records[idx].driver_domain_id == driver_domain_id {
+            if self.records[idx].is_some_and(|r| r.bundle.driver_domain_id == driver_domain_id) {
                 return Some(idx);
             }
         }
         None
     }
 
-    /// Register a CPL3 driver domain after verifying BDF uniqueness, ACS exclusivity,
-    /// non-overlapping MMIO BAR vs existing drivers & reserved kernel memory, and all 5 CNode caps.
+    /// Register a CPL3 driver domain after verifying bus-scoped BDF/ACS uniqueness, optional
+    /// non-overlapping MMIO BAR, optional IRQ/DMA caps, and mandatory SHM/Notification CNode caps.
     pub fn register_driver<const N: usize, const E: usize>(
         &mut self,
         bundle: &DriverGrantBundleV2,
@@ -174,26 +134,38 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
         kernel_reserved_ranges: &[(u64, u64)],
     ) -> Result<u8, KernelErrorCode> {
         bundle.validate()?;
-        let Some(bar_cap) = cspace.lookup_hot(bundle.bar_cap_slot, bundle.bar_cap_gen) else {
-            return Err(KernelErrorCode::InvalidGeneration);
-        };
-        let Some(irq_cap) = cspace.lookup_hot(bundle.irq_cap_slot, bundle.irq_cap_gen) else {
-            return Err(KernelErrorCode::InvalidGeneration);
-        };
-        let Some(iommu_cap) = cspace.lookup_hot(bundle.iommu_cap_slot, bundle.iommu_cap_gen) else {
-            return Err(KernelErrorCode::InvalidGeneration);
-        };
-        if bar_cap.kind != KERN_OBJ_DEVICE
-            || irq_cap.kind != KERN_OBJ_IRQ_HANDLER
-            || iommu_cap.kind != KERN_OBJ_IOMMU_DOMAIN
-        {
-            return Err(KernelErrorCode::InvalidObjectKind);
+        let dom = bundle.driver_domain_id;
+        if bundle.has_mmio() {
+            cspace.verify_owned_cap(
+                bundle.bar_cap_slot,
+                bundle.bar_cap_gen,
+                KERN_OBJ_DEVICE,
+                dom,
+            )?;
+            for &(r_base, r_len) in kernel_reserved_ranges {
+                if ranges_overlap_u64(bundle.mmio_bar_phys, bundle.mmio_bar_len, r_base, r_len) {
+                    return Err(KernelErrorCode::PermissionDenied);
+                }
+            }
         }
-        if bar_cap.owner_domain_id != bundle.driver_domain_id
-            || irq_cap.owner_domain_id != bundle.driver_domain_id
-            || iommu_cap.owner_domain_id != bundle.driver_domain_id
-        {
-            return Err(KernelErrorCode::OwnerMismatch);
+        if bundle.has_irq() {
+            cspace.verify_owned_cap(
+                bundle.irq_cap_slot,
+                bundle.irq_cap_gen,
+                KERN_OBJ_IRQ_HANDLER,
+                dom,
+            )?;
+            if self.slot_for_irq(bundle.irq_line).is_some() {
+                return Err(KernelErrorCode::ProviderConflict);
+            }
+        }
+        if bundle.has_dma() {
+            cspace.verify_owned_cap(
+                bundle.iommu_cap_slot,
+                bundle.iommu_cap_gen,
+                KERN_OBJ_IOMMU_DOMAIN,
+                dom,
+            )?;
         }
         if !cspace.has_live_owned_slot(
             bundle.shm_cap_slot,
@@ -206,31 +178,30 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
         ) {
             return Err(KernelErrorCode::PermissionDenied);
         }
-        for &(r_base, r_len) in kernel_reserved_ranges {
-            if ranges_overlap_u64(bundle.mmio_bar_phys, bundle.mmio_bar_len, r_base, r_len) {
-                return Err(KernelErrorCode::PermissionDenied);
-            }
-        }
-        if self.slot_for_irq(bundle.irq_line).is_some() {
-            return Err(KernelErrorCode::ProviderConflict);
-        }
         let mut mask = self.live_mask;
         while mask != 0 {
             let idx = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            if self.bdf_table[idx] == bundle.pcie_bdf {
+            if bundle.pcie_bdf != 0 && self.bdf_table[idx] == bundle.pcie_bdf {
                 return Err(KernelErrorCode::ProviderConflict);
             }
-            if self.acs_groups[idx] == bundle.acs_group_id
-                && self.records[idx].driver_domain_id != bundle.driver_domain_id
+            if bundle.acs_group_id != 0
+                && self.acs_groups[idx] == bundle.acs_group_id
+                && self.records[idx]
+                    .is_some_and(|r| r.bundle.driver_domain_id != bundle.driver_domain_id)
             {
                 return Err(KernelErrorCode::PermissionDenied);
             }
             let (b_phys, b_len) = self.bar_ranges[idx];
-            if ranges_overlap_u64(bundle.mmio_bar_phys, bundle.mmio_bar_len, b_phys, b_len) {
+            if bundle.has_mmio()
+                && b_len != 0
+                && ranges_overlap_u64(bundle.mmio_bar_phys, bundle.mmio_bar_len, b_phys, b_len)
+            {
                 return Err(KernelErrorCode::PermissionDenied);
             }
-            if self.records[idx].driver_domain_id == bundle.driver_domain_id {
+            if self.records[idx]
+                .is_some_and(|r| r.bundle.driver_domain_id == bundle.driver_domain_id)
+            {
                 return Err(KernelErrorCode::ProviderConflict);
             }
         }
@@ -247,29 +218,14 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
         self.acs_groups[slot] = bundle.acs_group_id;
         self.bar_ranges[slot] = (bundle.mmio_bar_phys, bundle.mmio_bar_len);
         self.driver_generations[slot] = bundle.driver_generation;
-        if bundle.irq_line < 256 {
+        if bundle.has_irq() && bundle.irq_line < 256 {
             self.irq_to_slot[usize::from(bundle.irq_line)] = slot as u8;
         }
-        self.records[slot] = DriverRecord {
-            driver_domain_id: bundle.driver_domain_id,
-            driver_generation: bundle.driver_generation,
-            pcie_bdf: bundle.pcie_bdf,
-            acs_group_id: bundle.acs_group_id,
-            irq_line: bundle.irq_line,
-            irq_signal_bit: bundle.irq_signal_bit,
+        self.records[slot] = Some(DriverRecord {
+            bundle: *bundle,
             notif_index,
-            mmio_bar_phys: bundle.mmio_bar_phys,
-            mmio_bar_len: bundle.mmio_bar_len,
-            iommu_domain_id: bundle.iommu_domain_id,
-            dma_budget_bytes: bundle.dma_budget_bytes,
             dma_allocated_bytes: 0,
-            bar_cap_slot: bundle.bar_cap_slot,
-            bar_cap_gen: bundle.bar_cap_gen,
-            irq_cap_slot: bundle.irq_cap_slot,
-            irq_cap_gen: bundle.irq_cap_gen,
-            iommu_cap_slot: bundle.iommu_cap_slot,
-            iommu_cap_gen: bundle.iommu_cap_gen,
-        };
+        });
         Ok(slot as u8)
     }
 
@@ -288,18 +244,20 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
         if self.in_flight_irq[slot].is_some() {
             return Err(KernelErrorCode::Overrun);
         }
-        let rec = &self.records[slot];
+        let Some(rec) = self.records[slot] else {
+            return Err(KernelErrorCode::ResourceNotFound);
+        };
         let Some(notif) = notifications.get_mut(usize::from(rec.notif_index)) else {
             return Err(KernelErrorCode::SlotNotFound);
         };
         arch.irq_mask(irq_line)
             .map_err(|_| KernelErrorCode::InternalCorruption)?;
-        let token = IrqToken::issue(irq_line, rec.driver_domain_id)?;
-        let pending_signals = notif.signal(1u64 << rec.irq_signal_bit)?;
+        let token = IrqToken::issue(irq_line, rec.bundle.driver_domain_id)?;
+        let pending_signals = notif.signal(1u64 << rec.bundle.irq_signal_bit)?;
         self.in_flight_irq[slot] = Some(token);
         Ok(IrqForwardOutcome {
             driver_slot: slot as u8,
-            driver_domain_id: rec.driver_domain_id,
+            driver_domain_id: rec.bundle.driver_domain_id,
             irq_line,
             pending_signals,
         })
@@ -316,7 +274,7 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
         let Some(slot) = self.slot_for_irq(irq_line) else {
             return Err(KernelErrorCode::ResourceNotFound);
         };
-        if self.records[slot].driver_domain_id != driver_domain_id {
+        if !self.records[slot].is_some_and(|r| r.bundle.driver_domain_id == driver_domain_id) {
             return Err(KernelErrorCode::OwnerMismatch);
         }
         let Some(token) = self.in_flight_irq[slot].take() else {
@@ -345,15 +303,18 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
         let Some(slot) = self.slot_for_domain(driver_domain_id) else {
             return Err(KernelErrorCode::ResourceNotFound);
         };
-        let next = self.records[slot]
+        let Some(rec) = self.records[slot].as_mut() else {
+            return Err(KernelErrorCode::ResourceNotFound);
+        };
+        let next = rec
             .dma_allocated_bytes
             .checked_add(len_bytes)
             .ok_or(KernelErrorCode::BudgetExhausted)?;
-        if next > self.records[slot].dma_budget_bytes {
+        if next > rec.bundle.dma_budget_bytes {
             return Err(KernelErrorCode::BudgetExhausted);
         }
-        self.records[slot].dma_allocated_bytes = next;
-        Ok(self.records[slot].iommu_domain_id)
+        rec.dma_allocated_bytes = next;
+        Ok(rec.bundle.iommu_domain_id)
     }
 
     fn clear_slot_atomic<P: ArchPort, const N: usize, const E: usize>(
@@ -362,24 +323,34 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
         cspace: &mut CapSpace<N, E>,
         arch: &mut P,
     ) -> (bool, usize, u32) {
-        let rec = self.records[slot];
-        let irq_masked = arch.irq_mask(rec.irq_line).is_ok();
+        let Some(rec) = self.records[slot].take() else {
+            return (true, 0, self.driver_generations[slot]);
+        };
+        let b = rec.bundle;
+        let irq_masked = if b.irq_line != 0 {
+            arch.irq_mask(b.irq_line).is_ok()
+        } else {
+            true
+        };
         if let Some(tok) = self.in_flight_irq[slot].take() {
             let _ = tok.ack();
         }
         let epoch = cspace.revocation_epoch();
         let mut caps_revoked = 0usize;
         for (c_slot, c_gen) in [
-            (rec.bar_cap_slot, rec.bar_cap_gen),
-            (rec.irq_cap_slot, rec.irq_cap_gen),
-            (rec.iommu_cap_slot, rec.iommu_cap_gen),
+            (b.bar_cap_slot, b.bar_cap_gen),
+            (b.irq_cap_slot, b.irq_cap_gen),
+            (b.iommu_cap_slot, b.iommu_cap_gen),
         ] {
-            if let Ok(n) = cspace.revoke(c_slot, c_gen, epoch) {
+            if c_slot != 0
+                && c_gen != 0
+                && let Ok(n) = cspace.revoke(c_slot, c_gen, epoch)
+            {
                 caps_revoked = caps_revoked.saturating_add(n);
             }
         }
-        if rec.irq_line < 256 {
-            self.irq_to_slot[usize::from(rec.irq_line)] = NO_DRIVER_SLOT;
+        if b.irq_line != 0 && b.irq_line < 256 {
+            self.irq_to_slot[usize::from(b.irq_line)] = NO_DRIVER_SLOT;
         }
         self.live_mask &= !(1u32 << slot);
         self.bdf_table[slot] = 0;
@@ -387,7 +358,6 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
         self.bar_ranges[slot] = (0, 0);
         let new_generation = self.driver_generations[slot].saturating_add(1);
         self.driver_generations[slot] = new_generation;
-        self.records[slot] = DriverRecord::empty();
         (irq_masked, caps_revoked, new_generation)
     }
 
@@ -429,7 +399,7 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
             steps += 1;
             let slot = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            if self.records[slot].driver_domain_id == owner_domain_id {
+            if self.records[slot].is_some_and(|r| r.bundle.driver_domain_id == owner_domain_id) {
                 let _ = self.clear_slot_atomic(slot, cspace, arch);
                 count += 1;
             }

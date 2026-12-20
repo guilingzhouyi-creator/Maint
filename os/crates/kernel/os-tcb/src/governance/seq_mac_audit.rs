@@ -138,7 +138,16 @@ impl<const N: usize> SeqMacAuditRing<N> {
     /// for revocation/rescue events) and `next_seq` will not overflow.
     #[must_use]
     pub const fn can_append(&self) -> bool {
-        N > 0 && ((self.unsealed + self.reserved_urgent) as usize) < N && self.next_seq != u64::MAX
+        self.remaining_normal_slots() > 0
+    }
+
+    /// Number of normal unsealed slots remaining (excluding `reserved_urgent`).
+    #[must_use]
+    pub const fn remaining_normal_slots(&self) -> usize {
+        if N == 0 || self.next_seq == u64::MAX {
+            return 0;
+        }
+        N.saturating_sub((self.unsealed + self.reserved_urgent) as usize)
     }
 
     /// True iff at least one slot remains including the urgent revocation/rescue tail reserve.

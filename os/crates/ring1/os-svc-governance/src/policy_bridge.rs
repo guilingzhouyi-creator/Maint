@@ -5,7 +5,7 @@ use alloc::format;
 use alloc::vec::Vec;
 
 use maint_governance_core::{
-    CompiledGovernancePolicy, ExposureTier, GovernanceCompileViolation, GovernancePolicyCompiler,
+    AccessTier, CompiledGovernancePolicy, GovernanceCompileViolation, GovernancePolicyCompiler,
     PolicyChangeVerdict, PrincipalKind, SecurityGovernanceProfileV4, check_anti_downgrade,
 };
 use os_abi::constants::{
@@ -43,11 +43,11 @@ const fn map_principal_kind(kind: PrincipalKind) -> u8 {
     }
 }
 
-const fn map_exposure_tier(tier: ExposureTier) -> u8 {
+const fn map_access_tier(tier: AccessTier) -> u8 {
     match tier {
-        ExposureTier::T0ReadOnly => SVC_TIER_T0_READ_ONLY,
-        ExposureTier::T1Reversible => SVC_TIER_T1_REVERSIBLE,
-        ExposureTier::T2Elevated => SVC_TIER_T2_ELEVATED,
+        AccessTier::ReadOnly => SVC_TIER_T0_READ_ONLY,
+        AccessTier::ReversibleLocal => SVC_TIER_T1_REVERSIBLE,
+        AccessTier::ElevatedSystem | AccessTier::ElevatedBatch => SVC_TIER_T2_ELEVATED,
     }
 }
 
@@ -123,7 +123,7 @@ fn lower_profile_to_desc(
     for (idx, c) in profile.principal_ceilings.iter().enumerate() {
         desc.ceilings[idx] = PrincipalCeilingV2 {
             kind: map_principal_kind(c.kind),
-            max_tier: map_exposure_tier(c.max_tier),
+            max_tier: map_access_tier(c.max_tier),
             require_elicitation_for_t2: u8::from(c.require_elicitation_for_t2),
             allow_subprocesses: u8::from(c.allow_subprocesses),
             max_targets: c.max_budget.max_targets as u64,

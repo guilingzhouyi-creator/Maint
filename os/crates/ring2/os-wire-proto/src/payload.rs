@@ -12,16 +12,31 @@ use os_abi::uri::CanonicalUriV2;
 use crate::error::ProtoError;
 use crate::json::JsonValue;
 
-/// Lowercase hex encoding (zero dependencies).
+/// Lowercase hex encoding (zero dependencies, single ASCII buffer allocation).
 #[must_use]
 pub fn hex_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
-    for b in bytes {
-        out.push(TABLE[usize::from(b >> 4)] as char);
-        out.push(TABLE[usize::from(b & 0x0F)] as char);
+    let mut raw = Vec::with_capacity(bytes.len().saturating_mul(2));
+    for &b in bytes {
+        raw.push(os_abi::ascii_fmt::hex_nibble_lower(b >> 4));
+        raw.push(os_abi::ascii_fmt::hex_nibble_lower(b));
     }
-    out
+    String::from_utf8(raw).unwrap_or_default()
+}
+
+/// Decode exact `dst.len() * 2` hex characters into `dst` (single SSOT for fixed & dynamic hex decode).
+pub fn decode_hex_into(text: &str, dst: &mut [u8]) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() != dst.len().saturating_mul(2) {
+        return false;
+    }
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for (out_byte, &[hi_ch, lo_ch]) in dst.iter_mut().zip(pairs.iter()) {
+        let (Some(hi), Some(lo)) = (hex_nibble(hi_ch), hex_nibble(lo_ch)) else {
+            return false;
+        };
+        *out_byte = (hi << 4) | lo;
+    }
+    true
 }
 
 /// Strict hex decoding (even length, bounded, rejects non-hex bytes).
@@ -30,23 +45,20 @@ pub fn hex_decode(text: &str) -> Result<Vec<u8>, ProtoError> {
     if !bytes.len().is_multiple_of(2) || bytes.len() > 2 * ABI_MAX_BUS_PAYLOAD_BYTES.max(1024) {
         return Err(ProtoError::JsonOutOfRange("hex length"));
     }
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        let Some(pair) = bytes.get(idx..idx + 2) else {
-            return Err(ProtoError::JsonOutOfRange("hex length"));
-        };
-        let hi = hex_nibble(pair[0]).ok_or(ProtoError::JsonOutOfRange("hex byte"))?;
-        let lo = hex_nibble(pair[1]).ok_or(ProtoError::JsonOutOfRange("hex byte"))?;
-        out.push((hi << 4) | lo);
-        idx += 2;
+    let mut out = alloc::vec![0u8; bytes.len() / 2];
+    if !decode_hex_into(text, &mut out) {
+        return Err(ProtoError::JsonOutOfRange("hex byte"));
     }
     Ok(out)
 }
 
 /// Encode an ordered, strictly increasing set of TLV `(tag, value)` items.
 pub fn encode_tlv_items(items: &[(u16, &[u8])]) -> Result<Vec<u8>, ProtoError> {
-    let mut out = Vec::new();
+    let total_len: usize = items
+        .iter()
+        .map(|(_, v)| 4usize.saturating_add(v.len()))
+        .sum();
+    let mut out = Vec::with_capacity(total_len);
     let mut prev_tag = 0u16;
     for (idx, (tag, value)) in items.iter().enumerate() {
         if *tag == 0 || (idx > 0 && *tag <= prev_tag) {

@@ -4,22 +4,33 @@
 use core::sync::atomic::Ordering;
 
 use os_abi::accel_grant::TimelineFenceV2;
-use os_abi::constants::DRV_ACCEL_TDR_TIMEOUT_TICKS;
+use os_abi::constants::{DRV_ACCEL_TDR_TIMEOUT_TICKS, DRV_MAX_BATCH_SQE};
 use os_abi::device_abi::DriverClassId;
 use os_abi::driver_loop::{
-    DriverControlCmd, DriverHostHealth, DriverHostPort, DriverLoopHostPort, PollBudget,
+    DriverControlCmd, DriverHostControlState, DriverHostHealth, DriverHostPort, PollBudget,
 };
-use os_abi::driver_ports::FixedDriverRing;
 use os_abi::error::KernelErrorCode;
+use os_abi::fixed_ring::FixedRing;
 use os_abi::passthrough_abi::{DriverPassthroughGrantV2, PassthroughMode};
 use os_abi::procmgr_abi::HeartbeatFrameV2;
 
 /// Zero-syscall GPU/NPU compute batch request queued to an isolated `AccelDriverHost`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct AccelJobReq {
     pub revocation_epoch: u32,
     pub vram_bytes: u64,
     pub submit_tick: u64,
+}
+
+impl AccelJobReq {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            revocation_epoch: 0,
+            vram_bytes: 0,
+            submit_tick: 0,
+        }
+    }
 }
 
 /// Specialized CPL3 Accelerator/GPU PASID driver loop host (`CLASS_ACCEL`, P0 0-syscall doorbell,
@@ -29,12 +40,11 @@ pub struct AccelDriverHost<'a, const Q: usize = 32> {
     vram_budget_bytes: u64,
     tdr_timeout_ticks: u64,
     passthrough_grant: Option<DriverPassthroughGrantV2>,
-    pending_cmd: DriverControlCmd,
-    queue: FixedDriverRing<AccelJobReq, Q>,
+    ctrl: DriverHostControlState,
+    queue: FixedRing<AccelJobReq, Q>,
     submitted_seq: u64,
     oldest_inflight_tick: u64,
     doorbell_kicks: u64,
-    last_heartbeat: Option<HeartbeatFrameV2>,
 }
 
 impl<'a, const Q: usize> AccelDriverHost<'a, Q> {
@@ -45,12 +55,11 @@ impl<'a, const Q: usize> AccelDriverHost<'a, Q> {
             vram_budget_bytes,
             tdr_timeout_ticks: DRV_ACCEL_TDR_TIMEOUT_TICKS,
             passthrough_grant: None,
-            pending_cmd: DriverControlCmd::None,
-            queue: FixedDriverRing::new(),
+            ctrl: DriverHostControlState::new(),
+            queue: FixedRing::new_filled(AccelJobReq::empty()),
             submitted_seq: 0,
             oldest_inflight_tick: 0,
             doorbell_kicks: 0,
-            last_heartbeat: None,
         }
     }
 
@@ -76,7 +85,7 @@ impl<'a, const Q: usize> AccelDriverHost<'a, Q> {
     }
 
     pub fn push_control(&mut self, cmd: DriverControlCmd) {
-        self.pending_cmd = cmd;
+        self.ctrl.push_control(cmd);
     }
 
     #[inline]
@@ -93,19 +102,17 @@ impl<'a, const Q: usize> AccelDriverHost<'a, Q> {
     #[inline(always)]
     #[must_use]
     pub const fn last_heartbeat(&self) -> Option<HeartbeatFrameV2> {
-        self.last_heartbeat
+        self.ctrl.last_heartbeat()
     }
 }
 
-impl<const Q: usize> DriverLoopHostPort for AccelDriverHost<'_, Q> {
-    fn class_id(&self) -> DriverClassId {
+impl<const Q: usize> DriverHostPort for AccelDriverHost<'_, Q> {
+    fn driver_class_id(&self) -> DriverClassId {
         DriverClassId::ACCEL
     }
 
     fn poll_control(&mut self) -> DriverControlCmd {
-        let cmd = self.pending_cmd;
-        self.pending_cmd = DriverControlCmd::None;
-        cmd
+        self.ctrl.poll_control()
     }
 
     fn intake_and_submit(
@@ -176,21 +183,16 @@ impl<const Q: usize> DriverLoopHostPort for AccelDriverHost<'_, Q> {
         self.fence.poison();
         self.passthrough_grant = None;
         self.queue.clear();
+        self.ctrl.mark_quarantined();
     }
 
     fn emit_heartbeat(&mut self, frame: HeartbeatFrameV2) {
-        self.last_heartbeat = Some(frame);
-    }
-}
-
-impl<const Q: usize> DriverHostPort for AccelDriverHost<'_, Q> {
-    fn driver_class_id(&self) -> DriverClassId {
-        DriverClassId::ACCEL
+        self.ctrl.emit_heartbeat(frame);
     }
 
     fn poll_budget(&self) -> PollBudget {
         PollBudget {
-            max_items: Q.min(32) as u16,
+            max_items: Q.min(DRV_MAX_BATCH_SQE) as u16,
             irq_rearm_watermark: 1,
         }
     }
@@ -204,11 +206,6 @@ impl<const Q: usize> DriverHostPort for AccelDriverHost<'_, Q> {
         let sub = self.intake_and_submit(usize::from(budget.max_items), expected_epoch)?;
         let done = self.harvest_completions(now_tick)?;
         Ok(sub.max(done).min(usize::from(u16::MAX)) as u16)
-    }
-
-    fn handle_irq_or_rearm(&mut self, serviced_items: u16) -> bool {
-        self.poll_budget()
-            .should_rearm_irq(serviced_items, self.in_flight_count())
     }
 
     fn health_snapshot(&self) -> DriverHostHealth {

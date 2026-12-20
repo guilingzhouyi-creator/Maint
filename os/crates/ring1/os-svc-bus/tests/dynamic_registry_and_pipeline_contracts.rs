@@ -54,7 +54,7 @@ fn dynamic_command_registry_supports_o1_lookup_upgrade_and_domain_teardown() {
     let Ok(mut reg) = IdlSchemaRegistry::<32>::with_builtins() else {
         return;
     };
-    assert_eq!(reg.count(), os_svc_bus::BUILTIN_IDL_COUNT);
+    assert_eq!(reg.count(), os_svc_bus::CORE_DOMAIN_CONTRACT_COUNT);
     assert!(reg.lookup_by_name("jobs.list").is_some());
 
     let c_v1 = make_dynamic_contract(

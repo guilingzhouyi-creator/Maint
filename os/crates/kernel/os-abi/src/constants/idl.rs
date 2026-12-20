@@ -43,7 +43,9 @@ pub const IDL_CONTRACT_IDEMPOTENT: u16 = 1 << 1;
 pub const IDL_CONTRACT_CANCELLABLE: u16 = 1 << 2;
 pub const IDL_CONTRACT_REVERSIBLE: u16 = 1 << 3;
 pub const IDL_CONTRACT_REQUIRES_APPROVAL: u16 = 1 << 4;
-pub const IDL_CONTRACT_FLAG_ALL: u16 = 0x001F;
+pub const IDL_CONTRACT_LOCAL_RING2: u16 = 1 << 5;
+pub const IDL_CONTRACT_NEEDS_TELEMETRY: u16 = 1 << 6;
+pub const IDL_CONTRACT_FLAG_ALL: u16 = 0x007F;
 
 /// IDL parameter constraint flags (`IdlParamSpecV2::param_flags`).
 pub const IDL_PARAM_REQUIRED: u8 = 1 << 0;

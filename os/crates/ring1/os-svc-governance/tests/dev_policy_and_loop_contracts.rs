@@ -100,6 +100,7 @@ fn gov_audit_loop_enforces_declarative_device_policy_and_seals_audit_batch() {
                 bus_kind: BusKind::PCIE_ECAM,
                 class_id: DriverClassId::BLOCK,
                 require_acs: true,
+                allow_dma: true,
                 allow_pasid: false,
                 max_dma_mb: 64,
                 required_image_hash_prefix: 0xAA00_0001,
@@ -113,6 +114,7 @@ fn gov_audit_loop_enforces_declarative_device_policy_and_seals_audit_batch() {
                 bus_kind: BusKind::PCIE_ECAM,
                 class_id: DriverClassId::ACCEL,
                 require_acs: true,
+                allow_dma: true,
                 allow_pasid: true,
                 max_dma_mb: 512,
                 required_image_hash_prefix: 0,
@@ -209,4 +211,99 @@ fn gov_audit_loop_enforces_declarative_device_policy_and_seals_audit_batch() {
     assert_eq!(verdicts[2].deny_reason, DENY_REASON_DMA_BUDGET_EXCEEDED);
     assert_eq!(verdicts[3].deny_reason, DENY_REASON_PASID_DENIED);
     assert_eq!(arch.pcr_extends, 1);
+}
+
+#[test]
+fn dev_policy_admits_zero_dma_for_input_and_external_classes() {
+    use os_abi::constants::{BUS_KIND_ACPI_PLATFORM, DRV_CLASS_EXT_BASE, DRV_CLASS_INPUT};
+    use os_abi::device_abi::DeviceAdmissionPort;
+
+    let mut policy = DevicePolicyAdmission::<8>::new(1);
+    let ext_class = DriverClassId(DRV_CLASS_EXT_BASE + 7);
+    assert!(
+        policy
+            .add_rule(DeviceClassPolicyRule {
+                active: true,
+                bus_kind: BusKind::ACPI_PLATFORM,
+                class_id: DriverClassId::INPUT,
+                require_acs: false,
+                allow_dma: false,
+                allow_pasid: false,
+                max_dma_mb: 0,
+                required_image_hash_prefix: 0,
+            })
+            .is_ok()
+    );
+    assert!(
+        policy
+            .add_rule(DeviceClassPolicyRule {
+                active: true,
+                bus_kind: BusKind(0),
+                class_id: ext_class,
+                require_acs: false,
+                allow_dma: false,
+                allow_pasid: false,
+                max_dma_mb: 0,
+                required_image_hash_prefix: 0,
+            })
+            .is_ok()
+    );
+    // Inconsistent rules MUST fail closed.
+    assert_eq!(
+        policy.add_rule(DeviceClassPolicyRule {
+            active: true,
+            bus_kind: BusKind(0),
+            class_id: DriverClassId::INPUT,
+            require_acs: false,
+            allow_dma: true,
+            allow_pasid: false,
+            max_dma_mb: 0,
+            required_image_hash_prefix: 0,
+        }),
+        Err(KernelErrorCode::InvalidField)
+    );
+    assert_eq!(
+        policy.add_rule(DeviceClassPolicyRule {
+            active: true,
+            bus_kind: BusKind(0),
+            class_id: DriverClassId::INPUT,
+            require_acs: false,
+            allow_dma: false,
+            allow_pasid: false,
+            max_dma_mb: 4,
+            required_image_hash_prefix: 0,
+        }),
+        Err(KernelErrorCode::InvalidField)
+    );
+    let ok_req = DeviceAdmissionReqV2 {
+        device_uid: 77,
+        rule_id: 1,
+        bus_kind: BUS_KIND_ACPI_PLATFORM,
+        class_id: DRV_CLASS_INPUT,
+        requested_dma_bytes: 0,
+        policy_epoch: 1,
+        ..DeviceAdmissionReqV2::default()
+    }
+    .seal();
+    let Ok(v_ok) = policy.evaluate_device_admission(&ok_req) else {
+        std::process::exit(101);
+    };
+    assert!(v_ok.is_admitted());
+    assert_eq!(v_ok.approved_dma_mb, 0);
+
+    let dma_req = DeviceAdmissionReqV2 {
+        device_uid: 78,
+        rule_id: 2,
+        bus_kind: BUS_KIND_ACPI_PLATFORM,
+        class_id: ext_class.0,
+        requested_dma_bytes: 4096,
+        policy_epoch: 1,
+        ..DeviceAdmissionReqV2::default()
+    }
+    .seal();
+    let Ok(v_deny) = policy.evaluate_device_admission(&dma_req) else {
+        std::process::exit(101);
+    };
+    assert!(!v_deny.is_admitted());
+    assert_eq!(v_deny.deny_reason, DENY_REASON_DMA_BUDGET_EXCEEDED);
 }

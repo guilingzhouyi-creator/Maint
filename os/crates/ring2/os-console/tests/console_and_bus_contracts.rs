@@ -3,17 +3,15 @@
 
 use os_abi::catalog_view::{CatalogProjectionEntry, CatalogProjectionView};
 use os_abi::constants::{
-    DOMAIN_STORAGE, KERN_CAP_RIGHT_ALL, KERN_CAP_RIGHT_READ, KERN_OBJ_DEVICE,
-    OP_STORAGE_CACHE_PLAN, OP_STORAGE_DISK_FORMAT, SVC_MANIFEST_READ_ONLY, SVC_TIER_MAX,
-    SVC_TIER_T0_READ_ONLY, SVC_TIER_T2_ELEVATED,
+    DOMAIN_STORAGE, KERN_CAP_RIGHT_ALL, KERN_CAP_RIGHT_READ, OP_STORAGE_CACHE_PLAN, SVC_TIER_MAX,
+    SVC_TIER_T0_READ_ONLY,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::native_bus::{NativeOpKind, NativeOperationSpec};
+use os_abi::native_bus::NativeOpKind;
 use os_console::console::{
     ConsoleHistory, ConsoleParseErrorKind, complete_idl_prefix, escape_control_chars,
     parse_typed_command,
 };
-use os_svc_bus::catalog::{CatalogRouteState, ServiceCatalog};
 use os_svc_bus::graph::{TypedGraphEdge, TypedGraphNode, TypedOpGraph};
 use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view};
 
@@ -81,47 +79,6 @@ fn typed_console_grammar_completion_redaction_and_dag() {
     assert_eq!(hist.get(1), Some("ns.mounts.stat"));
 
     // 4. Capability-scoped Tab completion hides privileged format op from T0 caller.
-    let mut catalog: ServiceCatalog<2> = ServiceCatalog::new();
-    let mut n1 = [0u8; 48];
-    n1[..18].copy_from_slice(b"storage.cache.plan");
-    let mut n2 = [0u8; 48];
-    n2[..19].copy_from_slice(b"storage.disk.format");
-    let specs = [
-        NativeOperationSpec {
-            domain_id: DOMAIN_STORAGE,
-            operation_id: OP_STORAGE_CACHE_PLAN,
-            required_tier: SVC_TIER_T0_READ_ONLY,
-            manifest_flags: SVC_MANIFEST_READ_ONLY,
-            required_cap_rights: KERN_CAP_RIGHT_READ,
-            required_cap_kind: KERN_OBJ_DEVICE,
-            supports_preview: true,
-            idempotent: true,
-            max_args_bytes: 256,
-            schema_sha256: [1; 32],
-            name: n1,
-            name_len: 18,
-        },
-        NativeOperationSpec {
-            domain_id: DOMAIN_STORAGE,
-            operation_id: OP_STORAGE_DISK_FORMAT,
-            required_tier: SVC_TIER_T2_ELEVATED,
-            manifest_flags: 0,
-            required_cap_rights: KERN_CAP_RIGHT_READ | (1 << 1),
-            required_cap_kind: KERN_OBJ_DEVICE,
-            supports_preview: true,
-            idempotent: false,
-            max_args_bytes: 256,
-            schema_sha256: [2; 32],
-            name: n2,
-            name_len: 19,
-        },
-    ];
-    assert!(catalog.register_service(DOMAIN_STORAGE, 1, &specs).is_ok());
-    assert!(
-        catalog
-            .set_state(DOMAIN_STORAGE, 1, CatalogRouteState::Ready)
-            .is_ok()
-    );
     let mut out = [CatalogProjectionEntry::empty(); 8];
     let m_t0 = complete_idl_prefix(
         "storage.cache.",
@@ -140,7 +97,6 @@ fn typed_console_grammar_completion_redaction_and_dag() {
         &mut out,
     );
     assert_eq!(m_fmt, 0);
-    let _ = (&catalog, &specs);
 
     // 5. Typed Acyclic Operation Graph: valid DAG, schema mismatch, cycle, budget, revoke cascade.
     let mut graph: TypedOpGraph<4, 4> = TypedOpGraph::new();
@@ -250,10 +206,7 @@ fn dod_hot_cold_soa_sizes_eytzinger_lookup_and_bitsets() {
     use os_abi::native_bus::{FrontendKind, NativePrincipalRole, ObjectId, ObjectVersion};
     use os_abi::uri::CanonicalUriV2;
     use os_console::user_iface::{HandleBinding, HandleHotSlot, Ring2Session};
-    use os_svc_bus::catalog::{OpHotEntry, ServiceHotEntry};
 
-    assert!(size_of::<ServiceHotEntry>() <= 16);
-    assert!(size_of::<OpHotEntry>() <= 16);
     assert!(size_of::<HandleHotSlot>() <= 24);
 
     let cat_view = full_catalog();
@@ -319,7 +272,7 @@ fn dod_hot_cold_soa_sizes_eytzinger_lookup_and_bitsets() {
     assert_eq!(sess.live_handle_count(), 0);
     assert_eq!(sess.live_bitset_lo(), 0);
 
-    let _ = (SVC_TIER_T0_READ_ONLY, ServiceCatalog::<4>::new());
+    let _ = SVC_TIER_T0_READ_ONLY;
 }
 
 #[test]

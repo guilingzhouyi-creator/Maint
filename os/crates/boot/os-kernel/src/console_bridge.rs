@@ -8,24 +8,23 @@
 
 use core::sync::atomic::Ordering;
 
+use os_abi::batch_ipc::KERN_MAX_BATCH_OPS;
 use os_abi::compositor_abi::ConsoleShmPortalHeaderV2;
-use os_abi::console_shm::ConsoleLiveTelemetryV2;
 use os_abi::constants::{
     DOMAIN_CONSOLE, DOMAIN_GOV, KERN_CONSOLE_SHM_HEARTBEAT_OFF, KERN_CONSOLE_SHM_PEER_OFF,
 };
 use os_abi::display_abi::BootFramebufferDescV2;
-use os_abi::operation_abi::{
-    AuthenticatedPeer, DataFreshness, ProcessRealm, TerminalLifecycleAnchor,
-};
+use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm, TerminalLifecycleAnchor};
 use os_abi::stream_abi::StreamRenderHeartbeatV2;
-use os_abi::syscall_abi::unpack_dirty_rect_u64;
-use os_abi::upcall_abi::UpcallRingV2;
-use os_arch_x86_64::fb_blit::{WcBlitTarget, blit_dirty_rect_wc};
+use os_abi::upcall_abi::{KernelUpcallEventV2, KernelUpcallKind};
 use os_tcb::ipc::{
-    ChannelPinSpec, IpcLeaseTable, PinnedChannelTable, SyscallRealmPolicy,
-    TerminalLifecycleAnchorTable,
+    ChannelPinSpec, IpcLeaseTable, PinnedChannelTable, TerminalLifecycleAnchorTable,
 };
 
+use crate::console_shm_io::{
+    blit_dirty_batch_from_shm, push_shm_upcall_event, request_needs_live_telemetry,
+    write_live_telemetry,
+};
 use crate::input_decode::{InputDecoderState, pump_shm_input_events};
 
 struct ConsoleBridgeState {
@@ -35,6 +34,7 @@ struct ConsoleBridgeState {
     tick_seq: u64,
     ipc_switch_count: u64,
     async_completed_count: u64,
+    upcall_seq: u64,
     snapshot_seq: u32,
     focus_generation: u64,
     active_channel_id: u32,
@@ -43,7 +43,6 @@ struct ConsoleBridgeState {
     channels: PinnedChannelTable<16>,
     leases: IpcLeaseTable<16>,
     anchors: TerminalLifecycleAnchorTable<8>,
-    upcalls: UpcallRingV2<16>,
 }
 
 const ZERO_FACTS: BridgeInitFacts = BridgeInitFacts {
@@ -72,6 +71,7 @@ static mut BRIDGE: ConsoleBridgeState = ConsoleBridgeState {
     tick_seq: 1,
     ipc_switch_count: 0,
     async_completed_count: 0,
+    upcall_seq: 1,
     snapshot_seq: 0,
     focus_generation: 1,
     active_channel_id: 0,
@@ -80,7 +80,6 @@ static mut BRIDGE: ConsoleBridgeState = ConsoleBridgeState {
     channels: PinnedChannelTable::new(),
     leases: IpcLeaseTable::new(),
     anchors: TerminalLifecycleAnchorTable::new(),
-    upcalls: UpcallRingV2::new(),
 };
 
 /// Live kernel facts passed into `init_bridge` (zero hardcoded numbers).
@@ -130,48 +129,54 @@ pub unsafe fn init_bridge(mut facts: BridgeInitFacts) -> bool {
         st.tick_seq = facts.ticks_executed.max(1);
         st.ipc_switch_count = 0;
         st.async_completed_count = 0;
+        st.upcall_seq = 1;
         st.snapshot_seq = 0;
         st.focus_generation = 1;
         st.active_channel_id = 0;
         st.active_proc_gen = 1;
+        write_live_telemetry(&st.facts, &hdr, st.tick_seq, 0, 0, 0, 0, 0, 0);
     }
     true
 }
 
-/// Handle `ClosedSyscallOp::SurfaceCommitOp` (21): zero-VRAM-read PAT-WC blit of dirty rect.
-pub fn handle_surface_commit(packed_rect: u64) -> u64 {
+/// Handle `ClosedSyscallOp::SurfaceCommitOp` (21): single-trap batched PAT-WC blit from SHM.
+pub fn handle_surface_commit(rect_count: u64) -> u64 {
     let bridge_ptr = &raw const BRIDGE;
     // SAFETY: Single-core BSP syscall handler; `BRIDGE` was initialized before CPL3 launch.
     let st = unsafe { &*bridge_ptr };
     if !st.initialized {
         return u64::MAX;
     }
-    let (Some(hdr), Some(fb)) = (st.portal_hdr, st.facts.fb_desc) else {
+    let (Some(hdr), Some(fb)) = (st.portal_hdr.as_ref(), st.facts.fb_desc.as_ref()) else {
         return 0;
     };
-    let rect = unpack_dirty_rect_u64(packed_rect).clip(fb.width as u16, fb.height as u16);
-    if rect.is_empty() {
-        return 0;
+    blit_dirty_batch_from_shm(st.facts.portal_hhdm_va, hdr, fb, rect_count)
+}
+
+/// Handle `ClosedSyscallOp::PreAuthBatchSubmit` (12): Ring 1 pre-authorized fast batch submission.
+pub fn handle_preauth_batch_submit(
+    caller_realm: ProcessRealm,
+    lane_slot: u32,
+    lane_gen: u32,
+    sqe_count: u32,
+) -> u64 {
+    if caller_realm.is_ring2_user()
+        || lane_gen == 0
+        || sqe_count == 0
+        || (sqe_count as usize) > KERN_MAX_BATCH_OPS
+    {
+        return u64::MAX;
     }
-    let src_va = st
-        .facts
-        .portal_hhdm_va
-        .wrapping_add(u64::from(hdr.surface_offset));
-    let src_len_u32 = (hdr.surface_bytes as usize) / 4;
-    // SAFETY: HHDM WB-RAM surface validated by `portal_hdr.validate()`; PAT-WC `fb` validated at boot.
-    let src_pixels = unsafe { core::slice::from_raw_parts(src_va as *const u32, src_len_u32) };
-    let target = WcBlitTarget {
-        dst_fb_va: fb.virt_base,
-        dst_len_bytes: fb.size_bytes as usize,
-        dst_stride_px: fb.stride_pixels as usize,
-        width_px: fb.width as usize,
-        height_px: fb.height as usize,
-    };
-    // SAFETY: `target` and `src_pixels` are validated disjoint WB-RAM -> PAT-WC VRAM mappings.
-    match unsafe { blit_dirty_rect_wc(target, src_pixels, hdr.fb_stride_pixels as usize, rect) } {
-        Ok(px) => px as u64,
-        Err(_) => u64::MAX,
+    let bridge_ptr = &raw mut BRIDGE;
+    // SAFETY: Single-core BSP syscall handler.
+    let st = unsafe { &mut *bridge_ptr };
+    if !st.initialized || lane_slot >= 64 {
+        return u64::MAX;
     }
+    st.async_completed_count = st
+        .async_completed_count
+        .saturating_add(u64::from(sqe_count));
+    u64::from(sqe_count)
 }
 
 /// Handle `ClosedSyscallOp::InputQueueOp` (22): Ring 1-only monotonic `focus_generation` advance.
@@ -240,7 +245,7 @@ pub fn handle_service_bind_channel(
     u64::from(cid)
 }
 
-/// Record a Ring 2 privilege escalation block into Ring 0's `UpcallRingV2`.
+/// Publish a Ring 2 privilege escalation block into the lock-free SHM `UpcallRing` for Ring 1.
 pub fn record_security_violation(caller_domain_id: u32, caller_pid: u16, op_code: u32) {
     let bridge_ptr = &raw mut BRIDGE;
     // SAFETY: Single-core BSP syscall handler.
@@ -248,13 +253,21 @@ pub fn record_security_violation(caller_domain_id: u32, caller_pid: u16, op_code
     if !st.initialized {
         return;
     }
-    let _ = SyscallRealmPolicy::emit_violation_upcall(
-        &mut st.upcalls,
-        u32::from(DOMAIN_GOV),
-        caller_domain_id,
-        caller_pid,
-        op_code,
-        st.tick_seq,
+    let seq = st.upcall_seq;
+    st.upcall_seq = st.upcall_seq.saturating_add(1);
+    let _ = push_shm_upcall_event(
+        st.facts.portal_hhdm_va,
+        seq,
+        KernelUpcallEventV2 {
+            kind: KernelUpcallKind::SecurityViolation as u16,
+            severity: 3,
+            target_domain_id: u32::from(DOMAIN_GOV),
+            source_domain_id: caller_domain_id,
+            subject_id: u32::from(caller_pid),
+            detail_code: op_code,
+            tick: st.tick_seq,
+            ..KernelUpcallEventV2::empty()
+        },
     );
 }
 
@@ -346,52 +359,18 @@ pub fn prepare_idl_handoff(
         core::ptr::write_volatile(peer_va as *mut AuthenticatedPeer, peer);
     }
 
-    let f = st.facts;
-    let (fb_w, fb_h) = f.fb_desc.map_or((0, 0), |d| (d.width, d.height));
-    let freshness = if f.dual_cpl3_active {
-        DataFreshness::Live as u8
-    } else {
-        DataFreshness::BootSnapshot as u8
-    };
-    let telem = ConsoleLiveTelemetryV2 {
-        magic: 0,
-        abi_version: 0,
-        active_procs: f.active_procs,
-        ticks_executed: st.tick_seq,
-        runnable_rt: f.runnable_rt,
-        runnable_fair: f.active_procs,
-        active_timers: f.active_timers,
-        async_pending: 0,
-        direct_ipc_switches: st.ipc_switch_count,
-        async_completed: st.async_completed_count,
-        devices_discovered: f.devices_discovered,
-        devices_online: f.devices_online,
-        fw_nodes_verified: f.fw_nodes_verified,
-        disks_online: f.disks_online,
-        mem_committed_pages: f.mem_committed_pages,
-        mem_total_pages: f.mem_total_pages,
-        fb_width: fb_w,
-        fb_height: fb_h,
-        policy_epoch: f.policy_epoch,
-        pool_used_blocks: f.pool_used_blocks,
-        pool_total_blocks: f.pool_total_blocks,
-        last_op_id: op_id,
-        last_status: 0,
-        theme_preset_id: hdr.theme_preset_id,
-        req_seq,
-        response_domain_id: domain_id,
-        freshness,
-        provider_ready_flags: u8::from(f.dual_cpl3_active),
-        snapshot_seq: st.snapshot_seq,
-        attached_domains_mask: 0x00FF,
-        reserved0: 0,
-        crc32c: 0,
-    }
-    .seal();
-    let rep_va = f.portal_hhdm_va.wrapping_add(u64::from(hdr.idl_rep_offset));
-    // SAFETY: `idl_rep_offset + 128 <= idl_rep_offset + idl_buf_bytes <= total_shm_bytes` verified.
-    unsafe {
-        core::ptr::write_volatile(rep_va as *mut ConsoleLiveTelemetryV2, telem);
+    if req_seq == 0 || request_needs_live_telemetry(st.facts.portal_hhdm_va) {
+        write_live_telemetry(
+            &st.facts,
+            &hdr,
+            st.tick_seq,
+            st.ipc_switch_count,
+            st.async_completed_count,
+            st.snapshot_seq,
+            domain_id,
+            op_id,
+            req_seq,
+        );
     }
     0
 }

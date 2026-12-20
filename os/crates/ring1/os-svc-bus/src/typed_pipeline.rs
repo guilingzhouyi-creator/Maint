@@ -17,7 +17,7 @@ use os_abi::operation_abi::DataFreshness;
 
 use crate::graph::{TypedGraphEdge, TypedGraphNode, TypedOpGraph};
 pub use crate::pipe_ops::{MAX_SELECT_COLS, PipeStageSpec};
-use crate::pipe_ops::{ascii_slice, cell_matches, cmp_cells, find_col_ci};
+use crate::pipe_ops::{bounded_bytes, cell_matches, cmp_cells, find_col_ci};
 use crate::plumber::{PlumberDispatch, PlumberRouter};
 
 const PIPE_TABLE_SCHEMA_ID: u16 = 1;
@@ -199,15 +199,15 @@ impl Plan9TypedPipeline {
         Ok(())
     }
 
-    /// Execute all stages over `input` using DOD 64-bit row selection mask + index permutation.
-    #[inline(never)]
-    pub fn execute_table<const R: usize, const E: usize>(
+    /// Execute all stages over `input` into a caller-owned `out` table buffer (zero 7.8 KiB return copy).
+    pub fn execute_table_into<const R: usize, const E: usize>(
         &self,
         input: &IdlResultTableV2,
         mut plumber: Option<&mut PlumberRouter<R, E>>,
         auth_domain: u32,
         sender_badge: u64,
-    ) -> Result<IdlResultTableV2, KernelErrorCode> {
+        out: &mut IdlResultTableV2,
+    ) -> Result<(), KernelErrorCode> {
         self.ensure_runnable()?;
         let total_rows = usize::from(input.row_count).min(IDL_MAX_TABLE_ROWS);
         let total_cols = usize::from(input.col_count).min(IDL_MAX_TABLE_COLS);
@@ -231,7 +231,7 @@ impl Plan9TypedPipeline {
             if self.cancelled {
                 return Err(KernelErrorCode::InvalidRequest);
             }
-            match *st {
+            match st {
                 PipeStageSpec::Empty => return Err(KernelErrorCode::InvalidField),
                 PipeStageSpec::FilterWhere {
                     col,
@@ -241,26 +241,24 @@ impl Plan9TypedPipeline {
                     val_len,
                     val_u64,
                 } => {
-                    let cname = ascii_slice(&col, col_len);
+                    let cname = bounded_bytes(col, *col_len);
                     let cidx = find_col_ci(input, &col_map[..out_cols], cname)
                         .ok_or(KernelErrorCode::InvalidField)?;
-                    let vstr = ascii_slice(&val_text, val_len);
-                    let mut sel_mask = 0u64;
+                    let vbytes = bounded_bytes(val_text, *val_len);
+                    let mut write = 0usize;
                     let mut k = 0usize;
                     while k < active_len {
-                        let row_idx = usize::from(order[k]);
-                        if cell_matches(&input.rows[row_idx][cidx], cmp, vstr, val_u64) {
-                            sel_mask |= 1u64 << k;
+                        let row_idx = order[k];
+                        if cell_matches(
+                            &input.rows[usize::from(row_idx)][cidx],
+                            *cmp,
+                            vbytes,
+                            *val_u64,
+                        ) {
+                            order[write] = row_idx;
+                            write += 1;
                         }
                         k += 1;
-                    }
-                    let mut write = 0usize;
-                    let mut scan = sel_mask;
-                    while scan != 0 {
-                        let bit_idx = scan.trailing_zeros() as usize;
-                        scan &= scan - 1;
-                        order[write] = order[bit_idx];
-                        write += 1;
                     }
                     active_len = write;
                 }
@@ -269,10 +267,9 @@ impl Plan9TypedPipeline {
                     col_len,
                     descending,
                 } => {
-                    let cname = ascii_slice(&col, col_len);
+                    let cname = bounded_bytes(col, *col_len);
                     let cidx = find_col_ci(input, &col_map[..out_cols], cname)
                         .ok_or(KernelErrorCode::InvalidField)?;
-                    // Insertion sort over <= 24 u8 indices (0 row copies, O(N^2) tiny N cache-hot).
                     let mut i = 1usize;
                     while i < active_len {
                         let key = order[i];
@@ -282,7 +279,7 @@ impl Plan9TypedPipeline {
                                 &input.rows[usize::from(order[j - 1])][cidx],
                                 &input.rows[usize::from(key)][cidx],
                             );
-                            let swap = if descending {
+                            let swap = if *descending {
                                 ord == core::cmp::Ordering::Less
                             } else {
                                 ord == core::cmp::Ordering::Greater
@@ -302,14 +299,14 @@ impl Plan9TypedPipeline {
                     col_lens,
                     col_count,
                 } => {
-                    let n = usize::from(col_count).min(MAX_SELECT_COLS);
+                    let n = usize::from(*col_count).min(MAX_SELECT_COLS);
                     if n == 0 {
                         return Err(KernelErrorCode::InvalidField);
                     }
                     let mut next_map = [0u8; MAX_SELECT_COLS];
                     let mut i = 0usize;
                     while i < n {
-                        let cname = ascii_slice(&cols[i], col_lens[i]);
+                        let cname = bounded_bytes(&cols[i], col_lens[i]);
                         let cidx = find_col_ci(input, &col_map[..out_cols], cname)
                             .ok_or(KernelErrorCode::InvalidField)?;
                         next_map[i] = cidx as u8;
@@ -319,7 +316,7 @@ impl Plan9TypedPipeline {
                     out_cols = n;
                 }
                 PipeStageSpec::LimitHead { max_rows } => {
-                    active_len = active_len.min(usize::from(max_rows));
+                    active_len = active_len.min(usize::from(*max_rows));
                 }
                 PipeStageSpec::CountAgg => {
                     is_count_agg = true;
@@ -330,14 +327,14 @@ impl Plan9TypedPipeline {
                 } => {
                     if let Some(router) = plumber.as_deref_mut() {
                         let _ = router.dispatch_ref(
-                            rule_id,
+                            *rule_id,
                             auth_domain,
                             sender_badge,
                             0,
                             0,
                             active_len as u32,
                             &PlumberDispatch {
-                                event_kind,
+                                event_kind: *event_kind,
                                 requires_approval: false,
                                 destructive: false,
                                 hops_so_far: 0,
@@ -348,24 +345,39 @@ impl Plan9TypedPipeline {
             }
         }
 
+        out.reset_with_title_bytes(input.title_bytes());
         if is_count_agg {
-            let mut out = IdlResultTableV2::new(input.title_str());
-            let _ = out.add_column(IdlColumnDescV2::new("COUNT", 10));
-            let _ = out.push_row(&[IdlCellV2::U64(active_len as u64)]);
-            return Ok(out);
+            out.columns[0] = IdlColumnDescV2::new("COUNT", 10);
+            out.col_count = 1;
+            out.rows[0][0] = IdlCellV2::U64(active_len as u64);
+            out.row_count = 1;
+            return Ok(());
         }
-
-        let mut out = IdlResultTableV2::new(input.title_str());
-        for &src_c in &col_map[..out_cols] {
-            let _ = out.add_column(input.columns[usize::from(src_c)]);
+        for (dst_c, &src_c) in col_map[..out_cols].iter().enumerate() {
+            out.columns[dst_c] = input.columns[usize::from(src_c)];
         }
-        let mut row_buf = [IdlCellV2::Empty; IDL_MAX_TABLE_COLS];
-        for &src_r in &order[..active_len] {
+        out.col_count = out_cols as u8;
+        for (dst_r, &src_r) in order[..active_len].iter().enumerate() {
+            let src_row = &input.rows[usize::from(src_r)];
+            let dst_row = &mut out.rows[dst_r];
             for (dst_c, &src_c) in col_map[..out_cols].iter().enumerate() {
-                row_buf[dst_c] = input.rows[usize::from(src_r)][usize::from(src_c)];
+                dst_row[dst_c] = src_row[usize::from(src_c)];
             }
-            let _ = out.push_row(&row_buf[..out_cols]);
         }
+        out.row_count = active_len as u8;
+        Ok(())
+    }
+
+    /// Execute all stages over `input` using DOD index permutation and single-pass compaction.
+    pub fn execute_table<const R: usize, const E: usize>(
+        &self,
+        input: &IdlResultTableV2,
+        plumber: Option<&mut PlumberRouter<R, E>>,
+        auth_domain: u32,
+        sender_badge: u64,
+    ) -> Result<IdlResultTableV2, KernelErrorCode> {
+        let mut out = IdlResultTableV2::new_from_title_bytes(input.title_bytes());
+        self.execute_table_into(input, plumber, auth_domain, sender_badge, &mut out)?;
         Ok(out)
     }
 }

@@ -202,7 +202,9 @@ fn is_allowed_dep_in_dag(tier: &str, pkg: &str, dep: &str) -> bool {
                 "os-abi"
                     | "os-svc-bus"
                     | "os-svc-compositor"
+                    | "os-svc-devmgr"
                     | "os-svc-governance"
+                    | "os-svc-procmgr"
                     | "os-svc-storage"
                     | "os-user-rt"
             ),

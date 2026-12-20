@@ -5,6 +5,7 @@
 //! with strict read/write exclusivity (no writable overlap), caller generation binding, and
 //! automatic bulk revocation upon call return or process teardown.
 
+use os_abi::bitset_pool::SlotMask64;
 use os_abi::codec::ranges_overlap_u64;
 use os_abi::error::KernelErrorCode;
 use os_abi::lease::CallScopedLeaseV2;
@@ -53,11 +54,11 @@ impl ActiveIpcLease {
     }
 }
 
-/// Fixed-capacity (`CAP <= 64`) Ring 0 call-scoped IPC lease table.
+/// Fixed-capacity (`CAP <= 64`) Ring 0 call-scoped IPC lease table (`O(1)` `(gen48, slot16)` index).
 #[derive(Debug, Clone)]
 pub struct IpcLeaseTable<const CAP: usize = 32> {
-    active_mask: u64,
-    next_lease_id: u64,
+    active: SlotMask64<CAP>,
+    next_gen: u64,
     slots: [ActiveIpcLease; CAP],
 }
 
@@ -68,28 +69,20 @@ impl<const CAP: usize> Default for IpcLeaseTable<CAP> {
 }
 
 impl<const CAP: usize> IpcLeaseTable<CAP> {
-    const VALID_MASK: u64 = {
-        assert!(CAP > 0 && CAP <= 64);
-        if CAP == 64 {
-            u64::MAX
-        } else {
-            (1u64 << CAP) - 1
-        }
-    };
+    const MAX_GEN: u64 = 0x0000_FFFF_FFFF_FFFF;
 
     #[must_use]
     pub const fn new() -> Self {
-        let _ = Self::VALID_MASK;
         Self {
-            active_mask: 0,
-            next_lease_id: 1,
+            active: SlotMask64::new(),
+            next_gen: 1,
             slots: [const { ActiveIpcLease::empty() }; CAP],
         }
     }
 
     #[must_use]
     pub const fn active_count(&self) -> usize {
-        self.active_mask.count_ones() as usize
+        self.active.count()
     }
 
     /// Grant a call-scoped lease after validating descriptor bounds and non-aliasing write exclusivity.
@@ -106,10 +99,7 @@ impl<const CAP: usize> IpcLeaseTable<CAP> {
 
         // Enforce Rust aliasing discipline across active leases of the same caller:
         // a writable lease conflicts with ANY overlapping lease (read or write).
-        let mut scan = self.active_mask;
-        while scan != 0 {
-            let i = scan.trailing_zeros() as usize;
-            scan &= scan - 1;
+        for i in self.active.iter() {
             let ex = &self.slots[i];
             if ex.owner_pid == owner_pid
                 && ex.desc.caller_generation == desc.caller_generation
@@ -125,17 +115,15 @@ impl<const CAP: usize> IpcLeaseTable<CAP> {
             }
         }
 
-        let free = (!self.active_mask) & Self::VALID_MASK;
-        if free == 0 {
-            return Err(KernelErrorCode::QuotaExceeded);
+        if self.next_gen > Self::MAX_GEN {
+            return Err(KernelErrorCode::CapRetired);
         }
-        let slot = free.trailing_zeros() as usize;
-        let lid = self.next_lease_id;
-        self.next_lease_id = self
-            .next_lease_id
-            .checked_add(1)
-            .ok_or(KernelErrorCode::CapRetired)?;
-        self.active_mask |= 1u64 << slot;
+        let Some(slot) = self.active.alloc() else {
+            return Err(KernelErrorCode::QuotaExceeded);
+        };
+        let gen_id = self.next_gen;
+        self.next_gen = self.next_gen.saturating_add(1);
+        let lid = (gen_id << 16) | ((slot as u64) + 1);
         self.slots[slot] = ActiveIpcLease {
             active: true,
             lease_id: lid,
@@ -146,63 +134,62 @@ impl<const CAP: usize> IpcLeaseTable<CAP> {
         Ok(lid)
     }
 
-    /// Validate borrower identity, liveness, rights, and `[offset, offset + sub_len)` window.
+    /// Validate borrower identity, liveness, rights, and `[offset, offset + sub_len)` in `O(1)`.
+    #[inline]
     pub fn access_window(&self, req: &LeaseAccessReq) -> Result<u64, KernelErrorCode> {
-        let mut scan = self.active_mask;
-        while scan != 0 {
-            let i = scan.trailing_zeros() as usize;
-            scan &= scan - 1;
-            let entry = &self.slots[i];
-            if entry.lease_id == req.lease_id {
-                if entry.borrower_domain_id != req.borrower_domain_id {
-                    return Err(KernelErrorCode::PermissionDenied);
-                }
-                if !entry.desc.is_live(req.caller_gen, req.revocation_epoch) {
-                    return Err(KernelErrorCode::InvalidGeneration);
-                }
-                return entry
-                    .desc
-                    .checked_window(req.offset, req.sub_len, req.write);
-            }
+        let slot_1 = (req.lease_id & 0xFFFF) as usize;
+        if slot_1 == 0 || slot_1 > CAP {
+            return Err(KernelErrorCode::ResourceNotFound);
         }
-        Err(KernelErrorCode::ResourceNotFound)
+        let i = slot_1 - 1;
+        if !self.active.is_occupied(i) || self.slots[i].lease_id != req.lease_id {
+            return Err(KernelErrorCode::ResourceNotFound);
+        }
+        let entry = &self.slots[i];
+        if entry.borrower_domain_id != req.borrower_domain_id {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        if !entry.desc.is_live(req.caller_gen, req.revocation_epoch) {
+            return Err(KernelErrorCode::InvalidGeneration);
+        }
+        entry
+            .desc
+            .checked_window(req.offset, req.sub_len, req.write)
     }
 
-    /// Explicitly revoke one lease upon synchronous call completion.
+    /// Explicitly revoke one lease upon synchronous call completion in `O(1)`.
+    #[inline]
     pub fn revoke_lease(
         &mut self,
         lease_id: u64,
         owner_pid: u16,
         owner_proc_gen: u32,
     ) -> Result<(), KernelErrorCode> {
-        let mut scan = self.active_mask;
-        while scan != 0 {
-            let i = scan.trailing_zeros() as usize;
-            scan &= scan - 1;
-            let entry = &self.slots[i];
-            if entry.lease_id == lease_id {
-                if entry.owner_pid != owner_pid || entry.desc.caller_generation != owner_proc_gen {
-                    return Err(KernelErrorCode::OwnerMismatch);
-                }
-                self.active_mask &= !(1u64 << i);
-                self.slots[i] = ActiveIpcLease::empty();
-                return Ok(());
-            }
+        let slot_1 = (lease_id & 0xFFFF) as usize;
+        if slot_1 == 0 || slot_1 > CAP {
+            return Err(KernelErrorCode::ResourceNotFound);
         }
-        Err(KernelErrorCode::ResourceNotFound)
+        let i = slot_1 - 1;
+        if !self.active.is_occupied(i) || self.slots[i].lease_id != lease_id {
+            return Err(KernelErrorCode::ResourceNotFound);
+        }
+        let entry = &self.slots[i];
+        if entry.owner_pid != owner_pid || entry.desc.caller_generation != owner_proc_gen {
+            return Err(KernelErrorCode::OwnerMismatch);
+        }
+        self.active.clear(i);
+        self.slots[i] = ActiveIpcLease::empty();
+        Ok(())
     }
 
     /// Bulk-revoke every active lease belonging to `(owner_pid, owner_proc_gen)` on process exit/fault.
     pub fn revoke_by_caller(&mut self, owner_pid: u16, owner_proc_gen: u32) -> usize {
-        let mut scan = self.active_mask;
         let mut revoked = 0usize;
-        while scan != 0 {
-            let i = scan.trailing_zeros() as usize;
-            scan &= scan - 1;
+        for i in self.active.iter() {
             if self.slots[i].owner_pid == owner_pid
                 && self.slots[i].desc.caller_generation == owner_proc_gen
             {
-                self.active_mask &= !(1u64 << i);
+                self.active.clear(i);
                 self.slots[i] = ActiveIpcLease::empty();
                 revoked += 1;
             }

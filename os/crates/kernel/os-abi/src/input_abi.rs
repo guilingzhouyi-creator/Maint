@@ -1,12 +1,15 @@
 //! Hardware-neutral strongly-typed input events and focus-generation-bound queue grants
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero POSIX tty/pty/evdev leakage).
 
-use crate::codec::{crc32c_abi, write_bytes};
+use crate::codec::Crc32cHasher;
 use crate::constants::{
     ABI_INPUT_GRANT_MAGIC, ABI_KEY_EVENT_MAGIC, ABI_VERSION, KEY_ACTION_PRESS, KEY_ACTION_RELEASE,
-    KEY_ACTION_REPEAT, KEY_MOD_ALL, KEY_MOD_CTRL, KEY_MOD_SHIFT, UI_INPUT_FLAG_ALL,
+    KEY_ACTION_REPEAT, KEY_BACKSPACE, KEY_C, KEY_ENTER, KEY_ESC, KEY_L, KEY_MOD_ALL, KEY_MOD_CTRL,
+    KEY_MOD_SHIFT, KEY_NONE, KEY_TAB, UI_INPUT_FLAG_ALL,
 };
 use crate::error::KernelErrorCode;
+
+const INPUT_GRANT_MAGIC_SEED: u32 = Crc32cHasher::const_seed(&ABI_INPUT_GRANT_MAGIC.to_le_bytes());
 
 /// Hardware-neutral logical keycode wrapper.
 #[repr(transparent)]
@@ -170,30 +173,33 @@ const _: () = {
 
 impl InputQueueGrantV2 {
     #[inline]
-    fn encode_body(&self) -> [u8; 60] {
-        let mut out = [0u8; 60];
-        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
-        let _ = write_bytes(&mut out, 6, &self.flags.to_le_bytes());
-        let _ = write_bytes(&mut out, 8, &self.owner_domain_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 12, &self.queue_cap_slot.to_le_bytes());
-        let _ = write_bytes(&mut out, 16, &self.queue_cap_gen.to_le_bytes());
-        let _ = write_bytes(&mut out, 20, &self.revocation_epoch.to_le_bytes());
-        let _ = write_bytes(&mut out, 24, &self.device_uid.to_le_bytes());
-        let _ = write_bytes(&mut out, 28, &self.irq_line.to_le_bytes());
-        let _ = write_bytes(&mut out, 30, &self.ring_capacity.to_le_bytes());
-        let _ = write_bytes(&mut out, 32, &self.focus_generation.to_le_bytes());
-        let _ = write_bytes(&mut out, 40, &self.reserved0[0].to_le_bytes());
-        let _ = write_bytes(&mut out, 48, &self.reserved0[1].to_le_bytes());
-        let _ = write_bytes(&mut out, 56, &self.reserved1.to_le_bytes());
-        out
+    fn compute_crc_with_valid_magic(&self) -> u32 {
+        let words = [
+            u32::from(self.abi_version) | (u32::from(self.flags) << 16),
+            self.owner_domain_id,
+            self.queue_cap_slot,
+            self.queue_cap_gen,
+            self.revocation_epoch,
+            self.device_uid,
+            u32::from(self.irq_line) | (u32::from(self.ring_capacity) << 16),
+            self.focus_generation as u32,
+            (self.focus_generation >> 32) as u32,
+            self.reserved0[0] as u32,
+            (self.reserved0[0] >> 32) as u32,
+            self.reserved0[1] as u32,
+            (self.reserved0[1] >> 32) as u32,
+            self.reserved1,
+        ];
+        let mut h = Crc32cHasher::from_raw_seed(INPUT_GRANT_MAGIC_SEED);
+        h.write_u32_words(&words);
+        h.finish()
     }
 
     #[must_use]
     pub fn seal(mut self) -> Self {
         self.magic = ABI_INPUT_GRANT_MAGIC;
         self.abi_version = ABI_VERSION;
-        self.crc32c = crc32c_abi(&self.encode_body());
+        self.crc32c = self.compute_crc_with_valid_magic();
         self
     }
 
@@ -218,11 +224,35 @@ impl InputQueueGrantV2 {
         {
             return Err(KernelErrorCode::InvalidField);
         }
-        if crc32c_abi(&self.encode_body()) != self.crc32c {
+        if self.compute_crc_with_valid_magic() != self.crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())
     }
+}
+
+/// Canonical COM1 / UART serial byte to [`KeyEventV2`] projection (SSOT across Ring 0 & Ring 2).
+#[inline]
+#[must_use]
+pub const fn serial_byte_to_key_event(byte: u8, focus_gen: u64, tick: u64) -> Option<KeyEventV2> {
+    let (kc, mods, ch) = match byte {
+        b'\r' | b'\n' => (KEY_ENTER, 0u8, b'\n'),
+        0x08 | 0x7F => (KEY_BACKSPACE, 0, 0),
+        b'\t' => (KEY_TAB, 0, b'\t'),
+        0x03 => (KEY_C, KEY_MOD_CTRL, b'c'),
+        0x0C => (KEY_L, KEY_MOD_CTRL, b'l'),
+        0x1B => (KEY_ESC, 0, 0),
+        0x20..=0x7E => (KEY_NONE, 0, byte),
+        _ => return None,
+    };
+    Some(KeyEventV2::new(
+        KeyCodeV2(kc),
+        KeyActionV2::Press,
+        KeyModifiersV2(mods),
+        ch as u32,
+        focus_gen,
+        tick,
+    ))
 }
 
 /// Canonical PS/2 Set-1 scancode (`0x00..=0x39`) to printable ASCII lookup (SSOT across Ring 0 & input driver).

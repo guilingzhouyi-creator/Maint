@@ -9,6 +9,7 @@ use os_abi::color_abi::{
 };
 use os_abi::constants::{UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX};
 use os_abi::display_abi::RasterGridParams;
+use os_abi::utf8::is_ascii_swar;
 
 /// Default grid geometry fitting `1024x768` with `16px x 12px` padding (`124 x 46`).
 pub const DEFAULT_GRID_COLS: usize = 124;
@@ -219,6 +220,24 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         ))
     }
 
+    #[inline]
+    fn mark_dirty_span(&mut self, vis_row: usize, lo: usize, hi: usize) {
+        if vis_row >= self.visible_rows() || lo > hi {
+            return;
+        }
+        let max_c = self.visible_cols().saturating_sub(1);
+        let lo_c = lo.min(max_c) as u8;
+        let hi_c = hi.min(max_c) as u8;
+        let bit = 1u64 << vis_row;
+        if (self.dirty_rows & bit) == 0 {
+            self.dirty_rows |= bit;
+            self.dirty_spans[vis_row] = (lo_c, hi_c);
+        } else {
+            let (cur_lo, cur_hi) = self.dirty_spans[vis_row];
+            self.dirty_spans[vis_row] = (cur_lo.min(lo_c), cur_hi.max(hi_c));
+        }
+    }
+
     /// Write a UTF-8 string starting at `(vis_row, start_col)`, returning the ending column.
     pub fn write_str_at(
         &mut self,
@@ -228,10 +247,47 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         fg: u8,
         bg: u8,
     ) -> usize {
-        let mut col = start_col;
         let max_c = self.visible_cols();
+        if vis_row >= self.visible_rows() || start_col >= max_c || text.is_empty() {
+            return start_col;
+        }
+        let phys_row = (usize::from(self.ring_top) + vis_row) % ROWS;
+        let base = phys_row * COLS;
+        let safe_fg = if usize::from(fg) < CLIENT_COLOR_COUNT {
+            fg
+        } else {
+            PAL_FG
+        };
+        let safe_bg = if usize::from(bg) < CLIENT_COLOR_COUNT {
+            bg
+        } else {
+            PAL_BG
+        };
+        let bytes = text.as_bytes();
+        if is_ascii_swar(bytes) {
+            let n = bytes.len().min(max_c - start_col);
+            let start = base + start_col;
+            let end = start + n;
+            if end <= CELLS {
+                for (dst, &b) in self.cells_glyph[start..end].iter_mut().zip(&bytes[..n]) {
+                    *dst = u16::from(sanitize_display_byte(b));
+                }
+                self.cells_fg[start..end].fill(safe_fg);
+                self.cells_bg[start..end].fill(safe_bg);
+                self.cells_attr[start..end].fill(0);
+                if n > 0 {
+                    self.mark_dirty_span(vis_row, start_col, start_col + n - 1);
+                }
+            }
+            return start_col + n;
+        }
+        let mut col = start_col;
         for ch in text.chars() {
             if col >= max_c {
+                break;
+            }
+            let idx = base + col;
+            if idx >= CELLS {
                 break;
             }
             let cp = u32::from(ch);
@@ -242,8 +298,14 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
             } else {
                 0x3F
             };
-            self.put_cell(vis_row, col, glyph, fg, bg, 0);
+            self.cells_glyph[idx] = glyph;
+            self.cells_fg[idx] = safe_fg;
+            self.cells_bg[idx] = safe_bg;
+            self.cells_attr[idx] = 0;
             col += 1;
+        }
+        if col > start_col {
+            self.mark_dirty_span(vis_row, start_col, col - 1);
         }
         col
     }
@@ -255,14 +317,11 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         }
         let phys_row = (usize::from(self.ring_top) + vis_row) % ROWS;
         let base = phys_row * COLS;
-        let vc = self.visible_cols();
-        for c in 0..vc {
-            let idx = base + c;
-            self.cells_glyph[idx] = 0x20;
-            self.cells_fg[idx] = PAL_FG;
-            self.cells_bg[idx] = bg;
-            self.cells_attr[idx] = 0;
-        }
+        let end = (base + self.visible_cols()).min(CELLS);
+        self.cells_glyph[base..end].fill(0x20);
+        self.cells_fg[base..end].fill(PAL_FG);
+        self.cells_bg[base..end].fill(bg);
+        self.cells_attr[base..end].fill(0);
         self.mark_row_dirty(vis_row);
     }
 

@@ -3,5 +3,5 @@
 pub mod switch;
 
 #[cfg(target_os = "none")]
-pub use switch::write_cr3_phys;
+pub use switch::write_cr3_with_pcid;
 pub use switch::{ContextFrame, XSaveArea512, XSaveOwnerTracker};

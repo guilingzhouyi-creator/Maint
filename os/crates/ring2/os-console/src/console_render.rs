@@ -1,6 +1,7 @@
 //! Prompt, transient folding, syntax coloring, and structured `IdlResultTableV2` rendering
 //! helpers for [`InteractiveConsole`] (kept modular under `<= 450` lines).
 
+use os_abi::ascii_fmt::write_u64_dec_slice;
 use os_abi::color_abi::{
     PAL_BG, PAL_CONTEXT_FG, PAL_FG, PAL_GHOST_PREDICT, PAL_LIST_FG, PAL_LIST_SEL_BG, PAL_OS_BADGE,
     PAL_PATH_FG, PAL_PROMPT_ERR, PAL_PROMPT_OK, PAL_TOK_COMMAND, PAL_TOK_DURATION, PAL_TOK_ERROR,
@@ -11,13 +12,17 @@ use os_abi::constants::{
     UI_CONSOLE_HEADER_LINE,
 };
 use os_abi::idl::{IdlCellV2, IdlResultTableV2};
+use os_abi::utf8::str_from_fixed;
 
 use crate::console::{ConsoleParseError, ConsoleParseErrorKind, MAX_CONSOLE_LINE_BYTES};
 use crate::interactive_console::InteractiveConsole;
 use crate::syntax_predict::{
-    PredictionViewMode, StyledTokenSpan, compute_predictions, format_compact_ns_path,
+    PredictionViewMode, StyledTokenSpan, compute_predictions, format_compact_ns_path_fixed,
     highlight_input_line,
 };
+
+const DEFAULT_COMPACT_NS: ([u8; 48], usize) =
+    format_compact_ns_path_fixed::<48>(UI_CONSOLE_DEFAULT_NS_PATH);
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
@@ -25,6 +30,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     /// Paint pure frameless header (`GateOS Native Console 0.1.0`) + initial live prompt.
     pub fn reset_fullscreen_header(&mut self) {
         self.grid.clear_all(PAL_BG);
+        self.listview_drawn_rows = 0;
         let _ = self
             .grid
             .write_str_at(0, 0, UI_CONSOLE_HEADER_LINE, PAL_FG, PAL_BG);
@@ -79,21 +85,25 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
 
     /// 0ms transient prompt folding: replaces multi-segment prompt on `prompt_row` with `❯ <cmd>`.
     pub(crate) fn fold_prompt_transient(&mut self, ok: bool) {
+        let r = self.prompt_row;
+        let prev_drawn = usize::from(self.listview_drawn_rows);
+        if prev_drawn > 0 {
+            let vr = self.grid.visible_rows();
+            let mut i = 0usize;
+            while i < prev_drawn && r + 1 + i < vr {
+                self.grid.clear_row(r + 1 + i, PAL_BG);
+                i += 1;
+            }
+            self.listview_drawn_rows = 0;
+        }
         if self.theme.transient_prompt_enabled == 0 {
             return;
         }
-        let r = self.prompt_row;
         self.grid.clear_row(r, PAL_BG);
         let chevron_pal = if ok { PAL_PROMPT_OK } else { PAL_PROMPT_ERR };
         self.grid
             .put_cell(r, 0, UI_CONSOLE_GLYPH_CHEVRON, chevron_pal, PAL_BG, 0);
         self.paint_highlighted_input(r, 2);
-        let vr = self.grid.visible_rows();
-        let mut clear_r = r + 1;
-        while clear_r < vr && clear_r <= r + 6 {
-            self.grid.clear_row(clear_r, PAL_BG);
-            clear_r += 1;
-        }
     }
 
     pub(crate) fn redraw_active_prompt(&mut self) {
@@ -103,9 +113,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.grid
             .put_cell(r, col, UI_CONSOLE_GLYPH_OS_BADGE, PAL_OS_BADGE, PAL_BG, 0);
         col += 2;
-        let mut path_buf = [0u8; 48];
-        let plen = format_compact_ns_path(UI_CONSOLE_DEFAULT_NS_PATH, &mut path_buf);
-        let path_s = core::str::from_utf8(&path_buf[..plen]).unwrap_or("ns://");
+        let path_s = str_from_fixed(&DEFAULT_COMPACT_NS.0, DEFAULT_COMPACT_NS.1);
         col = self.grid.write_str_at(r, col, path_s, PAL_PATH_FG, PAL_BG);
         col += 1;
         let mut ep_buf = [0u8; 24];
@@ -125,41 +133,56 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.grid.cursor_col = end_col.min(self.grid.visible_cols().saturating_sub(1)) as u16;
         self.grid.mark_row_dirty(r);
 
-        let pred = compute_predictions(
-            self.input_str(),
-            &self.catalog,
-            &self.history,
-            self.principal_max_tier,
-            self.held_rights,
-        );
-        let ghost = pred.ghost_suffix();
-        if !ghost.is_empty() {
-            let _ = self
-                .grid
-                .write_str_at(r, end_col, ghost, PAL_GHOST_PREDICT, PAL_BG);
-        }
         let vr = self.grid.visible_rows();
-        for i in 0..6usize {
-            let draw_r = r + 1 + i;
-            if draw_r >= vr {
-                break;
+        let prev_drawn = usize::from(self.listview_drawn_rows);
+        let mut next_drawn = 0usize;
+        if self.input_len > 0 {
+            let pred = compute_predictions(
+                self.input_str(),
+                &self.catalog,
+                &self.history,
+                self.principal_max_tier,
+                self.held_rights,
+            );
+            let ghost = pred.ghost_suffix();
+            if !ghost.is_empty() {
+                let _ = self
+                    .grid
+                    .write_str_at(r, end_col, ghost, PAL_GHOST_PREDICT, PAL_BG);
             }
-            self.grid.clear_row(draw_r, PAL_BG);
-            if self.predict_mode == PredictionViewMode::ListView
-                && let Some(item) = pred.list_item(i)
-            {
-                let bg = if i == 0 { PAL_LIST_SEL_BG } else { PAL_BG };
-                let _ = self.grid.write_str_at(draw_r, 2, "> ", PAL_PROMPT_OK, bg);
-                let _ = self.grid.write_str_at(draw_r, 4, item, PAL_LIST_FG, bg);
+            if self.predict_mode == PredictionViewMode::ListView {
+                let count = usize::from(pred.list_count).min(6);
+                for i in 0..count {
+                    let draw_r = r + 1 + i;
+                    if draw_r >= vr {
+                        break;
+                    }
+                    self.grid.clear_row(draw_r, PAL_BG);
+                    if let Some(item) = pred.list_item(i) {
+                        let bg = if i == 0 { PAL_LIST_SEL_BG } else { PAL_BG };
+                        let _ = self.grid.write_str_at(draw_r, 2, "> ", PAL_PROMPT_OK, bg);
+                        let _ = self.grid.write_str_at(draw_r, 4, item, PAL_LIST_FG, bg);
+                        next_drawn = i + 1;
+                    }
+                }
             }
         }
+        let mut clear_i = next_drawn;
+        while clear_i < prev_drawn && r + 1 + clear_i < vr {
+            self.grid.clear_row(r + 1 + clear_i, PAL_BG);
+            clear_i += 1;
+        }
+        self.listview_drawn_rows = next_drawn as u8;
     }
 
     pub(crate) fn paint_highlighted_input(&mut self, row: usize, start_col: usize) -> usize {
-        let mut copy = [0u8; MAX_CONSOLE_LINE_BYTES];
         let n = self.input_len;
+        if n == 0 {
+            return start_col;
+        }
+        let mut copy = [0u8; MAX_CONSOLE_LINE_BYTES];
         copy[..n].copy_from_slice(&self.input_buf[..n]);
-        let input = core::str::from_utf8(&copy[..n]).unwrap_or("");
+        let input = str_from_fixed(&copy, n);
         let mut spans = [StyledTokenSpan::default(); 24];
         let span_n = highlight_input_line(
             input,
@@ -175,7 +198,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             let s = usize::from(sp.start);
             let e = s.saturating_add(usize::from(sp.len)).min(n);
             if s < e
-                && let Ok(sub) = core::str::from_utf8(&copy[s..e])
+                && let Some(sub) = input.get(s..e)
             {
                 let _ = self
                     .grid
@@ -205,84 +228,18 @@ fn format_epoch_tag(epoch: u64, buf: &mut [u8; 24]) -> &str {
     buf[0] = b'e';
     buf[1] = b'p';
     buf[2] = b':';
-    let n = write_u64_ascii(epoch, &mut buf[3..]);
-    core::str::from_utf8(&buf[..3 + n]).unwrap_or("ep:1")
+    let n = write_u64_dec_slice(epoch, &mut buf[3..]);
+    str_from_fixed(buf, 3 + n)
 }
 
 fn format_cell_colored(cell: IdlCellV2, buf: &mut [u8; 40]) -> (&str, u8) {
-    match cell {
-        IdlCellV2::Empty => ("-", PAL_TOK_MUTED),
-        IdlCellV2::Bool(b) => (if b { "true" } else { "false" }, PAL_TOK_TYPE),
-        IdlCellV2::U64(v) => {
-            let n = write_u64_ascii(v, buf);
-            (
-                core::str::from_utf8(&buf[..n]).unwrap_or("0"),
-                PAL_TOK_NUMBER,
-            )
-        }
-        IdlCellV2::Bytes(v) => {
-            let n = write_u64_ascii(v, buf);
-            if n < buf.len() {
-                buf[n] = b'B';
-            }
-            (
-                core::str::from_utf8(&buf[..(n + 1).min(buf.len())]).unwrap_or("0B"),
-                PAL_TOK_NUMBER,
-            )
-        }
-        IdlCellV2::DurationSecs(v) => {
-            let n = write_u64_ascii(v, buf);
-            if n < buf.len() {
-                buf[n] = b's';
-            }
-            (
-                core::str::from_utf8(&buf[..(n + 1).min(buf.len())]).unwrap_or("0s"),
-                PAL_TOK_DURATION,
-            )
-        }
-        IdlCellV2::Hex32(v) => {
-            const HEX: &[u8; 16] = b"0123456789ABCDEF";
-            buf[0] = b'0';
-            buf[1] = b'x';
-            for i in 0..8 {
-                buf[2 + i] = HEX[((v >> ((7 - i) * 4)) & 0xF) as usize];
-            }
-            (
-                core::str::from_utf8(&buf[..10]).unwrap_or("0x0"),
-                PAL_TOK_NUMBER,
-            )
-        }
-        IdlCellV2::Status(st) => {
-            let n = write_u64_ascii(u64::from(st.as_u16()), buf);
-            (core::str::from_utf8(&buf[..n]).unwrap_or("0"), PAL_TOK_TYPE)
-        }
-        IdlCellV2::Text(bytes, len) => {
-            let n = usize::from(len).min(bytes.len()).min(buf.len());
-            buf[..n].copy_from_slice(&bytes[..n]);
-            (
-                core::str::from_utf8(&buf[..n]).unwrap_or(""),
-                PAL_TOK_STRING,
-            )
-        }
-    }
-}
-
-fn write_u64_ascii(mut v: u64, dst: &mut [u8]) -> usize {
-    if dst.is_empty() {
-        return 0;
-    }
-    if v == 0 {
-        dst[0] = b'0';
-        return 1;
-    }
-    let mut tmp = [0u8; 20];
-    let mut i = 20usize;
-    while v > 0 && i > 0 {
-        i -= 1;
-        tmp[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-    }
-    let n = (20 - i).min(dst.len());
-    dst[..n].copy_from_slice(&tmp[i..i + n]);
-    n
+    let pal = match cell {
+        IdlCellV2::Empty => PAL_TOK_MUTED,
+        IdlCellV2::Bool(_) | IdlCellV2::Status(_) => PAL_TOK_TYPE,
+        IdlCellV2::U64(_) | IdlCellV2::Bytes(_) | IdlCellV2::Hex32(_) => PAL_TOK_NUMBER,
+        IdlCellV2::DurationSecs(_) => PAL_TOK_DURATION,
+        IdlCellV2::Text(_, _) => PAL_TOK_STRING,
+    };
+    let n = cell.format_plain_into(buf, 0);
+    (str_from_fixed(buf, n), pal)
 }

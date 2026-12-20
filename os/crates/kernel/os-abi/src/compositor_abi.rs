@@ -13,11 +13,8 @@ use crate::error::KernelErrorCode;
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CompositorLayerKind {
-    /// Layer 0: Unprivileged Ring 2 fullscreen client console surface.
     Layer0ClientFullscreen = 0,
-    /// Layer 1: Floating completion / prediction popover (still clipped below Layer 2).
     Layer1FloatingPopover = 1,
-    /// Layer 2: Kernel-authenticated T2 human approval overlay (never occluded by Layer 0/1).
     Layer2TrustedApproval = 2,
 }
 
@@ -42,7 +39,8 @@ pub const CONSOLE_PORTAL_FLAG_ALL: u32 = 0x0007;
 /// Flags for `SurfaceLayerDescV2::flags`.
 pub const SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE: u16 = 1 << 0;
 pub const SURFACE_LAYER_FLAG_TRUSTED_OVERLAY: u16 = 1 << 1;
-pub const SURFACE_LAYER_FLAG_ALL: u16 = 0x0003;
+pub const SURFACE_CAP_TRUSTED_OVERLAY: u16 = 1 << 2;
+pub const SURFACE_LAYER_FLAG_ALL: u16 = 0x0007;
 
 /// Flags for `InitUserProcessDescV2::flags`.
 pub const INIT_USER_FLAG_SELFCHECK: u16 = 1 << 0;
@@ -423,18 +421,19 @@ impl InitUserProcessDescV2 {
         if self.reserved0 != 0 || self.reserved1.iter().any(|w| *w != 0) {
             return Err(KernelErrorCode::ReservedNonZero);
         }
-        const LOWER_HALF_LIMIT: u64 = 0x0000_7FFF_FFFF_F000;
-        if self.entry_vaddr == 0
-            || self.entry_vaddr >= LOWER_HALF_LIMIT
+        const LO: u64 = 0x0000_7FFF_FFFF_F000;
+        let bad_addr = self.entry_vaddr == 0
+            || self.entry_vaddr >= LO
             || self.stack_top_vaddr == 0
-            || self.stack_top_vaddr >= LOWER_HALF_LIMIT
+            || self.stack_top_vaddr >= LO
             || self.stack_guard_vaddr == 0
             || self.stack_guard_vaddr >= self.stack_top_vaddr
             || self.shm_portal_vaddr == 0
-            || self.shm_portal_vaddr >= LOWER_HALF_LIMIT
+            || self.shm_portal_vaddr >= LO
             || self.shm_portal_phys == 0
             || !self.shm_portal_vaddr.is_multiple_of(ABI_PAGE_BYTES_U64)
-            || !self.shm_portal_phys.is_multiple_of(ABI_PAGE_BYTES_U64)
+            || !self.shm_portal_phys.is_multiple_of(ABI_PAGE_BYTES_U64);
+        if bad_addr
             || self.shm_total_bytes < 65_536
             || self.image_bytes == 0
             || self.domain_id == 0

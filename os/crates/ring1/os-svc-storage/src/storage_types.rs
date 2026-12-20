@@ -19,13 +19,34 @@ pub enum StorageClass {
     R2Dual = 2,
 }
 
-/// Hardware block media geometry profile (ZNS and FDP are probed & enforced independently).
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BlockMediaProfile {
-    Conventional = 0,
-    ZnsZone = 1,
-    FdpHinted = 2,
+/// Open hardware block media geometry profile (`0..=0x7FFF` standard; `>= 0x8000` external/plugin).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct BlockMediaProfileId(pub u16);
+
+impl BlockMediaProfileId {
+    pub const CONVENTIONAL: Self = Self(0);
+    pub const ZNS_ZONE: Self = Self(1);
+    pub const FDP_HINTED: Self = Self(2);
+    pub const EXT_BASE: u16 = 0x8000;
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_external(self) -> bool {
+        self.0 >= Self::EXT_BASE
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_zns(self) -> bool {
+        self.0 == Self::ZNS_ZONE.0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn supports_fdp(self) -> bool {
+        self.0 == Self::FDP_HINTED.0
+    }
 }
 
 /// Power-loss and disk-fault injection cut-points for deterministic CoW crash verification.
@@ -59,7 +80,7 @@ pub struct StorageCommitSpec {
 pub struct PhysicalDevice {
     pub device_id: u16,
     pub fault_domain_id: u16,
-    pub kind: BlockMediaProfile,
+    pub kind: BlockMediaProfileId,
     pub capacity_blocks: u64,
     pub used_blocks: u64,
     pub online: bool,
@@ -76,7 +97,7 @@ impl PhysicalDevice {
         Self {
             device_id: 0,
             fault_domain_id: 0,
-            kind: BlockMediaProfile::Conventional,
+            kind: BlockMediaProfileId::CONVENTIONAL,
             capacity_blocks: 0,
             used_blocks: 0,
             online: false,

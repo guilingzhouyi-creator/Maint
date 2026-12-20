@@ -1,26 +1,28 @@
 //! Ring 1 exclusive Layer 2 T2 human approval modal & 50% L0 dim veil (`os-sysd-bin`, `CR3 #1`).
 
 use os_abi::compositor_abi::{
-    CONSOLE_PORTAL_FLAG_HAS_GOP, CompositorLayerKind, SURFACE_LAYER_FLAG_TRUSTED_OVERLAY,
-    SurfaceLayerDescV2,
+    CONSOLE_PORTAL_FLAG_HAS_GOP, CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY,
+    SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2,
 };
 use os_abi::console_shm::ConsoleIpcReplyV2;
-use os_abi::constants::{DOMAIN_GOV, OP_CONSOLE_POWER_HALT, SVC_APPROVAL_DECISION_APPROVE};
+use os_abi::constants::{DOMAIN_GOV, SVC_APPROVAL_DECISION_APPROVE, UI_CONSOLE_APPROVAL_HINT};
 use os_abi::crypto::Sha256;
 use os_abi::display_abi::DirtyRectV2;
 use os_abi::native_bus::ApprovalAuthority;
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, ProcessRealm};
+use os_svc_bus::{ApprovedActionBinding, ServiceDispatchOutcome, T2ActionExecutorPort};
 use os_svc_compositor::{
     ApprovalKeyOutcome, ApprovalPromptSpec, ApprovalPromptView, rasterize_approval_card_overlay,
 };
-use os_svc_governance::{Ring1ApprovalChannel, StageApprovalSpec};
+use os_svc_governance::StageApprovalSpec;
 use os_user_rt::{
-    ConsoleShmPortalView, sys_clock_read, sys_input_focus_bump, sys_power_halt_request,
-    sys_surface_commit_rect, sys_wait_notify,
+    ConsoleShmPortalView, sys_input_focus_bump, sys_power_halt_request, sys_surface_commit_batch,
+    sys_wait_notify, user_monotonic_ticks,
 };
 
 use crate::SysdRuntimeState;
 use crate::dispatch::{finalize_reply_eof, push_reply_line};
+use crate::services::PowerHaltT2Executor;
 
 impl SysdRuntimeState {
     fn derive_hw_nonce(&mut self, lo: u32, hi: u32, tick: u64) -> [u8; 16] {
@@ -50,7 +52,7 @@ impl SysdRuntimeState {
         policy_epoch: u64,
     ) -> Option<u64> {
         let hdr = *portal.header();
-        let now_tick = sys_clock_read();
+        let now_tick = user_monotonic_ticks();
         let nonce = self.derive_hw_nonce(hdr.session_entropy_lo, hdr.session_entropy_hi, now_tick);
 
         let mut uh = Sha256::new();
@@ -126,7 +128,7 @@ impl SysdRuntimeState {
             height: hdr.fb_height,
             stride_pixels: hdr.fb_stride_pixels,
             pixel_format: hdr.pixel_format,
-            flags: SURFACE_LAYER_FLAG_TRUSTED_OVERLAY,
+            flags: SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY,
             generation: intent.approval_id,
             reserved0: 0,
             crc32c: 0,
@@ -135,11 +137,10 @@ impl SysdRuntimeState {
         let _ = self.compositor.scene_mut().upsert_layer(l2);
 
         if (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_HAS_GOP) != 0 {
-            let summary = if operation_id == OP_CONSOLE_POWER_HALT {
-                "RING1 T2 POWER HALT: Press [A] Approve or [D] Deny (Enter blocked)"
-            } else {
-                "RING1 T2 MUTATION: Press [A] Approve or [D] Deny (Enter blocked)"
-            };
+            let summary = self
+                .registry
+                .lookup_by_id(domain_id, operation_id)
+                .map_or(UI_CONSOLE_APPROVAL_HINT, |c| c.summary_str());
             let trusted = self.color_pipeline.trusted_palette();
             portal.with_regions(|r| {
                 let _ = self.color_pipeline.apply_l0_half_dim_veil(
@@ -159,15 +160,16 @@ impl SysdRuntimeState {
                 );
             });
             self.frame_seq = self.frame_seq.saturating_add(1);
-            let _ = sys_surface_commit_rect(
-                DirtyRectV2 {
+            let n = portal.stage_dirty_rects(
+                &[DirtyRectV2 {
                     x: 0,
                     y: 0,
                     width: fb_w,
                     height: fb_h,
-                },
+                }],
                 self.frame_seq,
             );
+            let _ = sys_surface_commit_batch(n, self.frame_seq);
         }
 
         // Isolated Ring 1 modal decision loop: Ring 2 NEVER receives [A]/[D] keystrokes.
@@ -175,7 +177,7 @@ impl SysdRuntimeState {
         let mut modal_tick = now_tick;
         loop {
             while let Some(key) = portal.poll_key_event() {
-                modal_tick = sys_clock_read().max(modal_tick.saturating_add(10));
+                modal_tick = user_monotonic_ticks().max(modal_tick.saturating_add(10));
                 if let ApprovalKeyOutcome::Decided(resp) = self.overlay.handle_key_event(
                     key,
                     modal_tick,
@@ -188,20 +190,49 @@ impl SysdRuntimeState {
                         policy_epoch,
                         modal_tick,
                     );
+                    let mut reply_buf = [0u8; 128];
+                    let reply_len: usize;
                     if let Ok(permit) = verified
                         && resp.decision == SVC_APPROVAL_DECISION_APPROVE
                     {
                         decided_permit_id = Some(permit.approval_id);
-                        if Ring1ApprovalChannel::<8>::authorize_power_halt_permit(
-                            &permit,
-                            ProcessRealm::GovernanceControl,
-                        )
-                        .is_ok()
-                        {
-                            let _ = self.volumes.teardown_session_mounts(peer.session_id);
-                            let _ = self.approvals.expire_for_session(peer.session_id);
-                            let _ = sys_power_halt_request(permit.approval_id);
+                        let binding = ApprovedActionBinding {
+                            approval_id: permit.approval_id,
+                            session_id: permit.session_id,
+                            domain_id: permit.domain_id,
+                            operation_id: permit.operation_id,
+                            policy_epoch: permit.policy_epoch,
+                            caller_realm: ProcessRealm::GovernanceControl,
+                            wire_args,
+                        };
+                        let mut halt_exec = PowerHaltT2Executor {
+                            volumes: &mut self.volumes,
+                            approvals: &mut self.approvals,
+                            on_halt: |aid| {
+                                let _ = sys_power_halt_request(aid);
+                            },
+                        };
+                        let mut execs: [&mut dyn T2ActionExecutorPort; 1] = [&mut halt_exec];
+                        match self.t2_routes.dispatch(&binding, &mut execs) {
+                            Ok(ServiceDispatchOutcome::Message { buf, len }) => {
+                                reply_len = usize::from(len).min(reply_buf.len());
+                                reply_buf[..reply_len].copy_from_slice(&buf[..reply_len]);
+                            }
+                            Ok(ServiceDispatchOutcome::TableWritten) => {
+                                let s = b"RING1 T2 APPROVED AND EXECUTED";
+                                reply_len = s.len();
+                                reply_buf[..reply_len].copy_from_slice(s);
+                            }
+                            Err(_) => {
+                                let s = b"RING1 T2 APPROVED (NO REGISTERED EXECUTOR)";
+                                reply_len = s.len();
+                                reply_buf[..reply_len].copy_from_slice(s);
+                            }
                         }
+                    } else {
+                        let s = b"RING1 T2 DENIED BY HUMAN SUPERVISOR";
+                        reply_len = s.len();
+                        reply_buf[..reply_len].copy_from_slice(s);
                     }
                     self.focus_gen = self.focus_gen.saturating_add(1);
                     let _ = sys_input_focus_bump(self.focus_gen);
@@ -209,11 +240,6 @@ impl SysdRuntimeState {
                         .compositor
                         .scene_mut()
                         .remove_layer(2, u32::from(DOMAIN_GOV));
-                    let msg: &[u8] = if decided_permit_id.is_some() {
-                        b"RING1 T2 APPROVED (NON-HALT PERMIT CONSUMED)"
-                    } else {
-                        b"RING1 T2 DENIED BY HUMAN SUPERVISOR"
-                    };
                     let render_ep = self.stream_ring.render_epoch();
                     portal.with_regions(|r| {
                         *r.ipc_reply = ConsoleIpcReplyV2::empty();
@@ -227,7 +253,7 @@ impl SysdRuntimeState {
                             DataFreshness::Live,
                             render_ep,
                             modal_tick,
-                            msg,
+                            &reply_buf[..reply_len],
                         );
                         finalize_reply_eof(r.ipc_reply);
                     });

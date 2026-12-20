@@ -6,7 +6,7 @@ use os_abi::device_abi::{
     BusKind, DeviceDescV2, DeviceLifecycleState, DriverBindPlanV2, DriverClassId, DriverMatchRuleV2,
 };
 use os_abi::driver_loop::{
-    DriverControlCmd, DriverDomainLoop, DriverLoopHostPort, DriverLoopState, DriverTickBudget,
+    DriverControlCmd, DriverDomainLoop, DriverHostPort, DriverLoopState, DriverTickBudget,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::procmgr_abi::{
@@ -165,8 +165,8 @@ struct MockDriverHost {
     aborted: bool,
 }
 
-impl DriverLoopHostPort for MockDriverHost {
-    fn class_id(&self) -> DriverClassId {
+impl DriverHostPort for MockDriverHost {
+    fn driver_class_id(&self) -> DriverClassId {
         DriverClassId::BLOCK
     }
 
@@ -205,6 +205,16 @@ impl DriverLoopHostPort for MockDriverHost {
     fn emit_heartbeat(&mut self, frame: HeartbeatFrameV2) {
         assert_eq!(frame.validate(), Ok(()));
         self.heartbeats += 1;
+    }
+
+    fn health_snapshot(&self) -> os_abi::driver_loop::DriverHostHealth {
+        os_abi::driver_loop::DriverHostHealth {
+            class_id: DriverClassId::BLOCK,
+            in_flight: self.in_flight,
+            irq_armed: self.in_flight == 0,
+            quarantined: self.aborted,
+            completed_total: 0,
+        }
     }
 }
 
@@ -249,8 +259,9 @@ fn firmware_node_passthrough_grant_dma_window_and_driver_ring_contracts() {
         SVC_PASSTHROUGH_FLAG_PRE_PINNED_IOVA, SVC_PASSTHROUGH_MODE_ZERO_SYSCALL_DOORBELL,
     };
     use os_abi::{
-        BoundDeviceTable, DmaWindowTable, DriverPassthroughGrantV2, FirmwareNodeDescV2,
-        FixedDriverRing, GenHandle, ServiceChannelDescV2,
+        BoundDeviceTable, CachePadded, DmaWindowTable, DriverPassthroughGrantV2,
+        FirmwareNodeDescV2, FixedRing, GenHandle, NameBucketIndex128, ServiceChannelDescV2,
+        SlotMask64, inline_prefix4, inline_prefix4_mask,
     };
 
     assert!(ranges_overlap_u64(0x1000, 0x2000, 0x2000, 0x1000));
@@ -300,7 +311,7 @@ fn firmware_node_passthrough_grant_dma_window_and_driver_ring_contracts() {
     assert_eq!(wins.revoke(0x10_0000), Ok(()));
     assert!(!wins.is_authorized(0x10_0000, 4096, false));
 
-    let mut ring = FixedDriverRing::<u32, 4>::new();
+    let mut ring = FixedRing::<u32, 4>::new_filled(0);
     for v in 1..=4 {
         assert_eq!(ring.push(v), Ok(()));
     }
@@ -312,6 +323,32 @@ fn firmware_node_passthrough_grant_dma_window_and_driver_ring_contracts() {
     assert_eq!(ring.pop(), Some(4));
     assert_eq!(ring.pop(), Some(5));
     assert_eq!(ring.pop(), None);
+    for v in 10..=13 {
+        assert!(!ring.push_overwrite(v));
+    }
+    assert!(ring.push_overwrite(14));
+    assert_eq!(ring.peek(), Some(&11));
+    assert_eq!(ring.get(3), Some(&14));
+
+    // CachePadded, SlotMask64, and NameBucketIndex128 zero-dep DOD contracts.
+    let padded = CachePadded::new(42u32);
+    assert_eq!(*padded, 42);
+    assert_eq!(core::mem::align_of::<CachePadded<u32>>(), 64);
+
+    let mut mask = SlotMask64::<4>::new();
+    assert_eq!(mask.alloc(), Some(0));
+    assert_eq!(mask.alloc(), Some(1));
+    assert!(mask.clear(0));
+    assert_eq!(mask.alloc(), Some(0));
+    assert_eq!(mask.count(), 2);
+
+    let mut idx = NameBucketIndex128::new();
+    idx.insert(3, b"sys.status");
+    assert_eq!(idx.lookup(b"sys.status", |s| s == 3), Some(3));
+    assert_eq!(
+        inline_prefix4(b"sys.status") & inline_prefix4_mask(3),
+        inline_prefix4(b"sys")
+    );
 
     let mut bound = BoundDeviceTable::<u32, 4>::new(0);
     assert_eq!(

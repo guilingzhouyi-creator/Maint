@@ -5,23 +5,40 @@
 //! to place tasks in `O(1)` without locking remote runqueues, avoiding SMT sibling contention,
 //! isolating `BackgroundMaintenance` onto LP-E / E-cores, and supporting Big-Core Rescue stealing.
 
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use os_abi::error::KernelErrorCode;
+use os_abi::lockfree::CachePadded;
 use os_abi::thread_abi::TaskPlacementClass;
-use os_abi::topology::{CoreTopologyTable, CpuCoreClass, FULL_CORE_CAPACITY_1024};
+use os_abi::topology::CoreTopologyTable;
 
 use super::runqueue::PerCpuRunQueue;
 use super::wakeup_inbox::PerCpuWakeupInbox;
+
+/// Cache-line-isolated per-CPU scheduler telemetry slot (eliminates 64-core false sharing).
+#[derive(Debug)]
+pub(super) struct PerCpuSchedSlot {
+    pub(super) run_load: AtomicU8,
+    pub(super) steal_epoch: AtomicU32,
+}
+
+impl PerCpuSchedSlot {
+    const fn new() -> Self {
+        Self {
+            run_load: AtomicU8::new(0),
+            steal_epoch: AtomicU32::new(0),
+        }
+    }
+}
 
 /// Unified cache-line-aligned symmetric & heterogeneous multi-core placement and work-stealing
 /// scheduler coordinator (`CPUS <= 64`, `0` unsafe, `0` heap).
 #[repr(C, align(64))]
 #[derive(Debug)]
 pub struct TopologySmpScheduler<const CPUS: usize = 64> {
-    topology: CoreTopologyTable<CPUS>,
-    idle_cpu_mask: AtomicU64,
-    run_loads: [AtomicU8; CPUS],
+    pub(super) topology: CoreTopologyTable<CPUS>,
+    idle_cpu_mask: CachePadded<AtomicU64>,
+    pub(super) per_cpu: [CachePadded<PerCpuSchedSlot>; CPUS],
     inboxes: [PerCpuWakeupInbox; CPUS],
 }
 
@@ -32,8 +49,8 @@ impl<const CPUS: usize> TopologySmpScheduler<CPUS> {
         let online = topology.online_mask();
         Self {
             topology,
-            idle_cpu_mask: AtomicU64::new(online),
-            run_loads: [const { AtomicU8::new(0) }; CPUS],
+            idle_cpu_mask: CachePadded::new(AtomicU64::new(online)),
+            per_cpu: [const { CachePadded::new(PerCpuSchedSlot::new()) }; CPUS],
             inboxes: [const { PerCpuWakeupInbox::new() }; CPUS],
         }
     }
@@ -68,7 +85,8 @@ impl<const CPUS: usize> TopologySmpScheduler<CPUS> {
         self.topology.core_capacity_1024(cpu_id)
     }
 
-    /// Atomically mark `cpu_id` idle (`true`) or busy (`false`).
+    /// Atomically mark `cpu_id` idle (`true`) or busy (`false`) with read-before-RMW guard
+    /// to avoid redundant SMP cache-line invalidation on unchanged states.
     #[inline(always)]
     pub fn set_cpu_idle(&self, cpu_id: u16, idle: bool) -> Result<(), KernelErrorCode> {
         let idx = usize::from(cpu_id);
@@ -76,23 +94,38 @@ impl<const CPUS: usize> TopologySmpScheduler<CPUS> {
             return Err(KernelErrorCode::InvalidField);
         }
         let bit = 1u64 << idx;
+        let cur = self.idle_cpu_mask.load(Ordering::Relaxed);
         if idle {
-            self.idle_cpu_mask.fetch_or(bit, Ordering::Release);
-        } else {
+            if (cur & bit) == 0 {
+                self.idle_cpu_mask.fetch_or(bit, Ordering::Release);
+            }
+        } else if (cur & bit) != 0 {
             self.idle_cpu_mask.fetch_and(!bit, Ordering::Release);
         }
         Ok(())
     }
 
-    /// Update observed runnable load (`0..=255`) for `cpu_id` (relaxed telemetry for placement).
+    /// Update observed runnable load (`0..=255`) for `cpu_id` on its isolated cache line.
     #[inline(always)]
     pub fn update_run_load(&self, cpu_id: u16, load: u8) -> Result<(), KernelErrorCode> {
         let idx = usize::from(cpu_id);
         if idx >= CPUS || idx >= 64 || (self.topology.online_mask() & (1u64 << idx)) == 0 {
             return Err(KernelErrorCode::InvalidField);
         }
-        self.run_loads[idx].store(load, Ordering::Relaxed);
+        self.per_cpu[idx].run_load.store(load, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Monotonic work-stealing counter observed for `cpu_id`.
+    #[inline(always)]
+    #[must_use]
+    pub fn steal_epoch(&self, cpu_id: u16) -> u32 {
+        let idx = usize::from(cpu_id);
+        if idx < CPUS {
+            self.per_cpu[idx].steal_epoch.load(Ordering::Relaxed)
+        } else {
+            0
+        }
     }
 
     #[inline]
@@ -121,13 +154,13 @@ impl<const CPUS: usize> TopologySmpScheduler<CPUS> {
             return None;
         }
         let mut best_cpu = mask.trailing_zeros() as usize;
-        let mut best_load = u32::from(self.run_loads[best_cpu].load(Ordering::Relaxed));
+        let mut best_load = u32::from(self.per_cpu[best_cpu].run_load.load(Ordering::Relaxed));
         let mut best_cap = u32::from(self.topology.core_capacity_1024(best_cpu as u16)).max(1);
         mask &= mask - 1;
         while mask != 0 {
             let c = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            let load = u32::from(self.run_loads[c].load(Ordering::Relaxed));
+            let load = u32::from(self.per_cpu[c].run_load.load(Ordering::Relaxed));
             let cap = u32::from(self.topology.core_capacity_1024(c as u16)).max(1);
             let lhs = load * best_cap;
             let rhs = best_load * cap;
@@ -225,6 +258,11 @@ impl<const CPUS: usize> TopologySmpScheduler<CPUS> {
         let pref_llc = self
             .topology
             .llc_cluster_mask(self.topology.llc_cluster_of(preferred_cpu));
+        let pref_numa = self.topology.numa_node_mask(
+            self.topology
+                .core(preferred_cpu)
+                .map_or(0, |c| c.numa_node_id),
+        );
 
         match class {
             TaskPlacementClass::RtLatencyPinned => {
@@ -232,7 +270,9 @@ impl<const CPUS: usize> TopologySmpScheduler<CPUS> {
                 for cand in [
                     p_allowed & idle & prim_mask & pref_bit,
                     p_allowed & idle & prim_mask & pref_llc,
+                    p_allowed & idle & prim_mask & pref_numa,
                     p_allowed & idle & prim_mask,
+                    p_allowed & idle & pref_numa,
                     p_allowed & idle,
                 ] {
                     if cand != 0 {
@@ -253,8 +293,10 @@ impl<const CPUS: usize> TopologySmpScheduler<CPUS> {
                 for cand in [
                     p_allowed & idle & pref_bit,
                     p_allowed & idle & prim_mask & pref_llc,
+                    p_allowed & idle & prim_mask & pref_numa,
                     p_allowed & idle & prim_mask,
                     p_allowed & idle,
+                    allowed & idle & e_mask & pref_numa,
                     allowed & idle & e_mask,
                     allowed & idle & lpe_mask,
                 ] {
@@ -271,8 +313,11 @@ impl<const CPUS: usize> TopologySmpScheduler<CPUS> {
                 for cand in [
                     allowed & idle & pref_bit,
                     allowed & idle & pref_llc & prim_mask,
+                    allowed & idle & pref_numa & p_mask & prim_mask,
                     allowed & idle & p_mask & prim_mask,
+                    allowed & idle & pref_numa & p_mask,
                     allowed & idle & p_mask,
+                    allowed & idle & pref_numa & e_mask,
                     allowed & idle & e_mask,
                     allowed & idle & lpe_mask,
                 ] {
@@ -286,7 +331,9 @@ impl<const CPUS: usize> TopologySmpScheduler<CPUS> {
                 let eff_allowed = allowed & eff_mask;
                 for cand in [
                     eff_allowed & idle & pref_bit,
+                    allowed & idle & lpe_mask & pref_numa,
                     allowed & idle & lpe_mask,
+                    allowed & idle & e_mask & pref_numa,
                     allowed & idle & e_mask,
                 ] {
                     if cand != 0 {
@@ -304,80 +351,5 @@ impl<const CPUS: usize> TopologySmpScheduler<CPUS> {
                 self.pick_least_loaded(allowed, pref_bit)
             }
         }
-    }
-
-    /// Heterogeneous work-stealing:
-    /// 1. Prefers busiest donor inside the thief's LLC cluster before crossing LLC boundaries.
-    /// 2. Forbids E/LP-E cores from stealing `TaskPlacementClass::RtLatencyPinned` work.
-    /// 3. Permits idle P-cores to perform **Big-Core Rescue** from overloaded E/LP-E cores.
-    pub fn try_steal_work_hybrid<const MAX_TCBS: usize>(
-        &self,
-        thief_cpu: u16,
-        queues: &mut [PerCpuRunQueue<MAX_TCBS>],
-        affinity_masks: &[u64],
-        placement_classes: &[TaskPlacementClass],
-    ) -> Option<(u16, u8, u64, u16)> {
-        let thief_idx = usize::from(thief_cpu);
-        if thief_idx >= queues.len() || thief_cpu >= 64 {
-            return None;
-        }
-        let thief_class = self
-            .topology
-            .core(thief_cpu)
-            .map_or(CpuCoreClass::Performance, |c| c.class());
-        let thief_is_eff = matches!(
-            thief_class,
-            CpuCoreClass::Efficiency | CpuCoreClass::LowPowerEfficiency
-        );
-        let thief_llc = self.topology.llc_cluster_of(thief_cpu);
-
-        let allow = |tcb_idx: usize| -> bool {
-            let cls = placement_classes
-                .get(tcb_idx)
-                .copied()
-                .unwrap_or(TaskPlacementClass::ThroughputCompute);
-            !(thief_is_eff && cls == TaskPlacementClass::RtLatencyPinned)
-        };
-
-        // Pass 0: same-LLC donors first; Pass 1: cross-LLC / Big-Core Rescue.
-        for same_llc_only in [true, false] {
-            let mut best_donor: Option<usize> = None;
-            let mut best_score = 0u32;
-            let mut i = 0usize;
-            while i < queues.len() {
-                if i != thief_idx {
-                    let same_llc = self.topology.llc_cluster_of(i as u16) == thief_llc;
-                    if same_llc_only == same_llc {
-                        let load = queues[i].runnable_count();
-                        if load >= 2 {
-                            // Weight donor pressure inversely by core capacity so overloaded
-                            // E-cores are rescued first by idle P-cores (0 div via inverse shift).
-                            let donor_cap =
-                                u32::from(self.topology.core_capacity_1024(i as u16)).max(1);
-                            let bonus = if !thief_is_eff
-                                && donor_cap < u32::from(FULL_CORE_CAPACITY_1024)
-                            {
-                                2
-                            } else {
-                                1
-                            };
-                            let score = (load as u32).saturating_mul(bonus);
-                            if score > best_score {
-                                best_score = score;
-                                best_donor = Some(i);
-                            }
-                        }
-                    }
-                }
-                i += 1;
-            }
-            if let Some(donor) = best_donor
-                && let Some(stolen) =
-                    queues[donor].steal_tail_filtered(thief_cpu, affinity_masks, allow)
-            {
-                return Some(stolen);
-            }
-        }
-        None
     }
 }

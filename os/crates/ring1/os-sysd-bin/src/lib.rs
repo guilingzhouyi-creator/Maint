@@ -13,8 +13,9 @@
 #![doc(hidden)]
 
 mod dispatch;
-mod fmt_util;
 mod modal;
+pub mod query_providers;
+pub mod services;
 
 use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::compositor_abi::{
@@ -35,19 +36,33 @@ use os_abi::stream_abi::{
     RenderWatchdogAction, STREAM_FLAG_RERENDER_EPOCH, StreamBackpressureMode,
 };
 use os_svc_bus::{
-    IdlSchemaRegistry, OperationReceiptLedger, OutputStreamRing, project_registry_to_view,
+    IdlSchemaRegistry, OperationReceiptLedger, OutputStreamRing, QueryProviderRegistry,
+    ServiceHandlerRegistry, T2ActionExecutorRegistry, project_registry_to_view,
+    register_core_domain_services,
 };
 use os_svc_compositor::{ApprovalCardOverlay, CompositorEngine, TrustedColorPipeline};
-use os_svc_governance::{RenderLivenessWatchdog, RenderWatchdogConfig, Ring1ApprovalChannel};
+use os_svc_devmgr::DevMgrLoop;
+use os_svc_governance::{
+    GovAuditLoop, RenderLivenessWatchdog, RenderWatchdogConfig, Ring1ApprovalChannel,
+};
+use os_svc_procmgr::ProcMgrLoop;
 use os_svc_storage::MemoryVolumeTable;
 use os_user_rt::{
-    ConsoleShmPortalView, sys_clock_read, sys_exit_console, sys_service_bind_channel,
-    sys_surface_commit_rect, sys_wait_notify,
+    ConsoleShmPortalView, sys_exit_console, sys_service_bind_channel, sys_surface_commit_batch,
+    sys_wait_notify, user_monotonic_ticks,
 };
+
+pub use services::{BootVolumeSpec, SysdBootManifest};
 
 /// Aggregated zero-heap Ring 1 daemon runtime state (`0` unsafe, `0` alloc).
 pub struct SysdRuntimeState {
-    pub registry: IdlSchemaRegistry<32>,
+    pub registry: IdlSchemaRegistry<64>,
+    pub query_routes: QueryProviderRegistry<32>,
+    pub handler_routes: ServiceHandlerRegistry<32>,
+    pub t2_routes: T2ActionExecutorRegistry<16>,
+    pub proc_loop: ProcMgrLoop,
+    pub dev_loop: DevMgrLoop,
+    pub gov_loop: GovAuditLoop,
     pub compositor: CompositorEngine<8>,
     pub color_pipeline: TrustedColorPipeline,
     pub overlay: ApprovalCardOverlay,
@@ -59,6 +74,7 @@ pub struct SysdRuntimeState {
     pub focus_gen: u64,
     pub frame_seq: u64,
     pub nonce_counter: u64,
+    pub upcalls_drained: u64,
 }
 
 impl Default for SysdRuntimeState {
@@ -72,6 +88,12 @@ impl SysdRuntimeState {
     pub const fn new() -> Self {
         Self {
             registry: IdlSchemaRegistry::new(),
+            query_routes: QueryProviderRegistry::new(),
+            handler_routes: ServiceHandlerRegistry::new(),
+            t2_routes: T2ActionExecutorRegistry::new(),
+            proc_loop: ProcMgrLoop::new(),
+            dev_loop: DevMgrLoop::new(),
+            gov_loop: GovAuditLoop::new(),
             compositor: CompositorEngine::new(),
             color_pipeline: TrustedColorPipeline::from_preset(ConsoleThemePreset::SlateDark),
             overlay: ApprovalCardOverlay::new(),
@@ -88,18 +110,120 @@ impl SysdRuntimeState {
             focus_gen: 1,
             frame_seq: 0,
             nonce_counter: 1,
+            upcalls_drained: 0,
         }
     }
 
-    pub fn init_default(&mut self) -> Result<(), KernelErrorCode> {
-        self.registry.populate_builtins()?;
-        let _ = self
-            .volumes
-            .register_volume(10, 7, "data-vol", false, false);
-        let _ = self
-            .volumes
-            .register_volume(11, 1, "work-vol", false, false);
+    /// Execute one unified Ring 1 daemon orchestration tick across `ProcMgrLoop`, `DevMgrLoop`,
+    /// and `GovAuditLoop` (zero heap, bounded per-tick quanta).
+    // ALLOW_REASON: zero-alloc daemon tick borrows independent Ring 1 subsystem slices directly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_subsystem_loops<
+        const PROC_N: usize,
+        const UC: usize,
+        const AT: usize,
+        const DN: usize,
+        const DR: usize,
+        const DC: usize,
+        const COMP: usize,
+        const GR: usize,
+        C: os_abi::procmgr_abi::ProcControlPort,
+        H: os_abi::procmgr_abi::DomainTeardownHookPort,
+        P: os_abi::arch_port::ArchPort,
+        D: os_abi::service_channel::DigestAccelPort,
+    >(
+        &mut self,
+        proc_mgr: &mut os_svc_procmgr::SystemProcManager<PROC_N>,
+        proc_ctrl: &mut C,
+        proc_hook: &mut H,
+        proc_upcalls: Option<&mut os_abi::upcall_abi::UpcallRingV2<UC>>,
+        proc_async: Option<(
+            &mut os_svc_procmgr::AsyncTaskScheduler<AT>,
+            &mut [os_abi::async_abi::AsyncSqeV2],
+        )>,
+        proc_in: &os_svc_procmgr::ProcMgrTickInput<'_>,
+        prober: &mut os_svc_devmgr::DeviceProber<DN>,
+        dev_orch: &mut os_svc_devmgr::DriverOrchestrator<DN>,
+        dev_rules: &os_svc_devmgr::DriverMatchTable<DR>,
+        buses: &mut [&mut dyn os_abi::device_abi::BusEnumeratorPort],
+        class_mgrs: &mut [&mut dyn os_abi::device_abi::DriverClassManagerPort],
+        class_reg: Option<&os_svc_devmgr::ClassManagerRegistry<DC>>,
+        composites: Option<&os_svc_devmgr::CompositeBindTable<COMP>>,
+        driver_hbs: &[os_abi::procmgr_abi::HeartbeatFrameV2],
+        rebind_uids: &[u32],
+        gov_policy: &mut os_svc_governance::DevicePolicyAdmission<GR>,
+        gov_sealer: &mut os_svc_governance::audit_seal::AuditBatchSealer,
+        arch: &mut P,
+        accel: &D,
+        gov_reqs: &[os_abi::procmgr_abi::DeviceAdmissionReqV2],
+        gov_verdicts: &mut [os_abi::procmgr_abi::DeviceAdmissionVerdictV2],
+        borrowed_audit: &[os_abi::audit::MacAuditEntry],
+    ) -> Result<
+        (
+            os_svc_procmgr::ProcMgrLoopStats,
+            os_svc_devmgr::DevMgrTickReport,
+            os_svc_governance::GovAuditTickReport,
+        ),
+        KernelErrorCode,
+    > {
+        let p_rep = self.proc_loop.step_tick(
+            proc_mgr,
+            proc_ctrl,
+            proc_hook,
+            proc_upcalls,
+            proc_async,
+            proc_in,
+        )?;
+        let d_rep = self.dev_loop.step_tick(
+            prober,
+            dev_orch,
+            dev_rules,
+            buses,
+            class_mgrs,
+            class_reg,
+            composites,
+            gov_policy,
+            proc_ctrl,
+            driver_hbs,
+            rebind_uids,
+        )?;
+        let g_rep = self.gov_loop.step_tick(
+            gov_policy,
+            gov_sealer,
+            arch,
+            accel,
+            gov_reqs,
+            gov_verdicts,
+            borrowed_audit,
+        )?;
+        Ok((p_rep, d_rep, g_rep))
+    }
+
+    /// Initialize `SysdRuntimeState` strictly from a declarative boot manifest
+    /// (zero hardcoded mock volumes or inline `if`-chain dispatch tables).
+    pub fn init_from_manifest(
+        &mut self,
+        manifest: &SysdBootManifest<'_>,
+    ) -> Result<(), KernelErrorCode> {
+        let _ = register_core_domain_services(&mut self.registry)?;
+        services::register_core_query_routes(&mut self.query_routes)?;
+        services::register_core_handler_routes(&mut self.handler_routes)?;
+        services::register_core_t2_routes(&mut self.t2_routes)?;
+        for vol in manifest.volumes {
+            let _ = self.volumes.register_volume(
+                vol.volume_id,
+                vol.generation,
+                vol.alias,
+                vol.read_only_media,
+                vol.needs_journal_replay,
+            )?;
+        }
         Ok(())
+    }
+
+    /// Initialize with the default neutral empty manifest.
+    pub fn init_default(&mut self) -> Result<(), KernelErrorCode> {
+        self.init_from_manifest(&SysdBootManifest::EMPTY)
     }
 }
 
@@ -170,7 +294,13 @@ pub fn run_sysd(portal_va: u64) -> ! {
 
     loop {
         let wake = sys_wait_notify(1);
-        let now_tick = sys_clock_read();
+        let now_tick = user_monotonic_ticks();
+        // Zero-syscall drain of lock-free Ring 0 -> Ring 1 SHM upcalls (security violations / faults).
+        while let Some(ev) = portal.poll_upcall_event() {
+            if ev.validate().is_ok() {
+                state.upcalls_drained = state.upcalls_drained.saturating_add(1);
+            }
+        }
 
         if wake == SYSD_WAKE_RING2_EXITED || wake == SYSD_WAKE_RING2_FAULTED {
             let _ = state.volumes.teardown_session_mounts(hdr.session_id.max(1));
@@ -205,7 +335,8 @@ pub fn run_sysd(portal_va: u64) -> ! {
                     });
                     if !banner.is_empty() {
                         state.frame_seq = state.frame_seq.saturating_add(1);
-                        let _ = sys_surface_commit_rect(banner, state.frame_seq);
+                        let n = portal.stage_dirty_rects(&[banner], state.frame_seq);
+                        let _ = sys_surface_commit_batch(n, state.frame_seq);
                     }
                 }
             }

@@ -3,10 +3,12 @@
 
 use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 
-use crate::codec::{crc32c_abi, write_bytes};
+use crate::codec::{Crc32cHasher, crc32c_words14_seeded};
 use crate::constants::{ABI_STREAM_CHUNK_MAGIC, ABI_VERSION};
 use crate::error::KernelErrorCode;
 use crate::operation_abi::{DataFreshness, ProcessRealm};
+
+const STREAM_MAGIC_CRC_SEED: u32 = Crc32cHasher::const_seed(&ABI_STREAM_CHUNK_MAGIC.to_le_bytes());
 
 /// Stream chunk lifecycle and governance recovery flags (`StreamChunkHeaderV2::flags`).
 pub const STREAM_FLAG_FIRST: u16 = 1 << 0;
@@ -90,7 +92,7 @@ impl StreamOriginBadge {
             Some(ProcessRealm::UserSession | ProcessRealm::UserApplication) => self.job_id,
             _ => u32::from(self.origin_domain_id),
         };
-        pos += write_u32_dec(num, &mut out[pos..]);
+        pos += crate::ascii_fmt::write_u64_dec_slice(u64::from(num), &mut out[pos..]);
         if pos < out.len() {
             out[pos] = b']';
             pos += 1;
@@ -133,40 +135,43 @@ const _: () = {
 };
 
 impl StreamChunkHeaderV2 {
-    #[inline]
-    fn encode_body(&self) -> [u8; 60] {
-        let mut b = [0u8; 60];
-        let _ = write_bytes(&mut b, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut b, 4, &self.abi_version.to_le_bytes());
-        let _ = write_bytes(&mut b, 6, &self.flags.to_le_bytes());
-        let _ = write_bytes(&mut b, 8, &self.stream_id.to_le_bytes());
-        let _ = write_bytes(&mut b, 12, &self.job_id.to_le_bytes());
-        let _ = write_bytes(&mut b, 16, &self.req_seq.to_le_bytes());
-        let _ = write_bytes(&mut b, 20, &self.chunk_seq.to_le_bytes());
-        let _ = write_bytes(&mut b, 24, &self.origin_domain_id.to_le_bytes());
-        b[26] = self.origin_realm;
-        b[27] = self.freshness;
-        b[28] = self.backpressure_mode;
-        b[29] = self.payload_len;
-        let _ = write_bytes(&mut b, 30, &self.row_offset.to_le_bytes());
-        let _ = write_bytes(&mut b, 32, &self.row_count.to_le_bytes());
-        let _ = write_bytes(&mut b, 34, &self.reserved0.to_le_bytes());
-        let _ = write_bytes(&mut b, 36, &self.dropped_chunks_total.to_le_bytes());
-        let _ = write_bytes(&mut b, 40, &self.render_epoch.to_le_bytes());
-        let _ = write_bytes(&mut b, 44, &self.reserved1.to_le_bytes());
-        let _ = write_bytes(&mut b, 48, &self.produced_tick.to_le_bytes());
-        let _ = write_bytes(&mut b, 56, &self.reserved2.to_le_bytes());
-        b
+    #[inline(always)]
+    fn compute_crc_with_valid_magic(&self) -> u32 {
+        crc32c_words14_seeded(
+            STREAM_MAGIC_CRC_SEED,
+            [
+                u32::from(self.abi_version) | (u32::from(self.flags) << 16),
+                self.stream_id,
+                self.job_id,
+                self.req_seq,
+                self.chunk_seq,
+                u32::from(self.origin_domain_id)
+                    | (u32::from(self.origin_realm) << 16)
+                    | (u32::from(self.freshness) << 24),
+                u32::from(self.backpressure_mode)
+                    | (u32::from(self.payload_len) << 8)
+                    | (u32::from(self.row_offset) << 16),
+                u32::from(self.row_count) | (u32::from(self.reserved0) << 16),
+                self.dropped_chunks_total,
+                self.render_epoch,
+                self.reserved1,
+                self.produced_tick as u32,
+                (self.produced_tick >> 32) as u32,
+                self.reserved2,
+            ],
+        )
     }
 
+    #[inline]
     #[must_use]
     pub fn seal(mut self) -> Self {
         self.magic = ABI_STREAM_CHUNK_MAGIC;
         self.abi_version = ABI_VERSION;
-        self.crc32c = crc32c_abi(&self.encode_body());
+        self.crc32c = self.compute_crc_with_valid_magic();
         self
     }
 
+    #[inline]
     pub fn validate(&self) -> Result<(), KernelErrorCode> {
         if self.magic != ABI_STREAM_CHUNK_MAGIC {
             return Err(KernelErrorCode::InvalidMagic);
@@ -187,7 +192,7 @@ impl StreamChunkHeaderV2 {
         {
             return Err(KernelErrorCode::InvalidField);
         }
-        if crc32c_abi(&self.encode_body()) != self.crc32c {
+        if self.compute_crc_with_valid_magic() != self.crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())
@@ -333,24 +338,4 @@ pub enum RenderWatchdogAction {
     ThrottleAndResync = 1,
     ForceFullRerender = 2,
     RestartTerminalAndRerender = 3,
-}
-
-fn write_u32_dec(mut v: u32, dst: &mut [u8]) -> usize {
-    if dst.is_empty() {
-        return 0;
-    }
-    if v == 0 {
-        dst[0] = b'0';
-        return 1;
-    }
-    let mut tmp = [0u8; 10];
-    let mut i = 10usize;
-    while v > 0 && i > 0 {
-        i -= 1;
-        tmp[i] = b'0' + (v % 10) as u8;
-        v /= 10;
-    }
-    let n = (10 - i).min(dst.len());
-    dst[..n].copy_from_slice(&tmp[i..i + n]);
-    n
 }

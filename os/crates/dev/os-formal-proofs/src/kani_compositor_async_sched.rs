@@ -11,7 +11,7 @@ use os_abi::async_abi::{AsyncEventKind, AsyncPriorityClass, AsyncSqeV2};
 use os_abi::compositor_abi::{
     CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_INTERACTIVE, CompositorLayerKind,
     ConsoleShmPortalHeaderV2, INIT_USER_FLAG_INTERACTIVE, InitUserProcessDescV2,
-    SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2,
+    SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2,
 };
 use os_abi::constants::{
     DOMAIN_CONSOLE, DOMAIN_GOV, KERN_CONSOLE_SHM_IDL_BUF_BYTES, KERN_CONSOLE_SHM_IDL_REP_OFF,
@@ -121,21 +121,12 @@ pub fn proof_kernel_async_port_domain_isolation_and_teardown() {
     let d2: u32 = kani::any();
     kani::assume(d1 > 0 && d2 > 0 && d1 != d2);
     let sqe = AsyncSqeV2 {
-        magic: 0,
-        abi_version: 0,
-        event_kind: AsyncEventKind::DriverIoSubmit as u8,
+        event_kind: AsyncEventKind::DRIVER_IO_SUBMIT.0,
         priority_class: AsyncPriorityClass::ControlPlane as u8,
         domain_id: d1,
         cancel_epoch: 1,
         task_token: 77,
-        target_cap_slot: 0,
-        target_cap_gen: 0,
-        deadline_or_arg0: 0,
-        arg1: 0,
-        arg2: 0,
-        flags: 0,
-        reserved0: 0,
-        crc32c: 0,
+        ..AsyncSqeV2::EMPTY
     }
     .seal();
     let res = port.submit_batch(&[sqe], &mut wheel, 0);
@@ -158,8 +149,11 @@ pub fn proof_async_task_scheduler_acyclic_and_fg_priority() {
         priority: AsyncPriorityClass::BackgroundBatch,
         budget_tokens: 2,
         dep_mask: 0,
-        event_kind: AsyncEventKind::NotifyWait,
+        event_kind: AsyncEventKind::NOTIFY_WAIT,
+        target_cap_slot: 0,
+        target_cap_gen: 0,
         deadline_or_arg0: 0,
+        arg2: 0,
     }) else {
         return;
     };
@@ -169,8 +163,11 @@ pub fn proof_async_task_scheduler_acyclic_and_fg_priority() {
         priority: AsyncPriorityClass::InteractiveForeground,
         budget_tokens: 2,
         dep_mask: 0,
-        event_kind: AsyncEventKind::TimerArm,
+        event_kind: AsyncEventKind::TIMER_ARM,
+        target_cap_slot: 0,
+        target_cap_gen: 0,
         deadline_or_arg0: 5,
+        arg2: 0,
     }) else {
         return;
     };
@@ -189,8 +186,11 @@ pub fn proof_async_task_scheduler_cancel_subtree_complete() {
         priority: AsyncPriorityClass::ControlPlane,
         budget_tokens: 2,
         dep_mask: 0,
-        event_kind: AsyncEventKind::NotifyWait,
+        event_kind: AsyncEventKind::NOTIFY_WAIT,
+        target_cap_slot: 0,
+        target_cap_gen: 0,
         deadline_or_arg0: 0,
+        arg2: 0,
     }) else {
         return;
     };
@@ -200,8 +200,11 @@ pub fn proof_async_task_scheduler_cancel_subtree_complete() {
         priority: AsyncPriorityClass::ControlPlane,
         budget_tokens: 2,
         dep_mask: 1u64 << p,
-        event_kind: AsyncEventKind::NotifyWait,
+        event_kind: AsyncEventKind::NOTIFY_WAIT,
+        target_cap_slot: 0,
+        target_cap_gen: 0,
         deadline_or_arg0: 0,
+        arg2: 0,
     }) else {
         return;
     };
@@ -273,6 +276,7 @@ pub fn proof_compositor_layer2_rejects_unprivileged_and_clips_all_client_damage(
 
     let trusted = SurfaceLayerDescV2 {
         owner_domain_id: u32::from(DOMAIN_GOV),
+        flags: SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY,
         ..base
     }
     .seal();

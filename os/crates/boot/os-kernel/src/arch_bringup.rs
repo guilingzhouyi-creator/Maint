@@ -17,7 +17,7 @@ use os_abi::display_abi::BootFramebufferDescV2;
 use os_arch_x86_64::apic::{LocalApic, remap_and_disable_8259_pic};
 use os_arch_x86_64::cpu::{
     CpuFeatures, GdtTable, IdtTable256, PerCpuArea, SyscallMsrConfig, Tss64,
-    enable_cpu_security_and_pat, write_cr3_phys,
+    enable_cpu_security_and_pat, write_cr3_with_pcid,
 };
 use os_arch_x86_64::trap::{
     CPL3_SELFTEST_OP_DONE, TrapFrame, enter_cpl3_selftest, enter_cpl3_user_process,
@@ -109,13 +109,12 @@ fn baremetal_syscall_handler(frame: &mut TrapFrame) {
 }
 
 fn write_hex_u64(serial: &Uart16550, v: u64) {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    serial.write_str("0x");
-    let mut i = 16usize;
-    while i > 0 {
-        i -= 1;
-        let nib = ((v >> (i * 4)) & 0xF) as usize;
-        serial.write_byte(HEX[nib]);
+    let mut buf = [0u8; 18];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    let end = os_abi::ascii_fmt::write_hex64_upper(&mut buf, 2, v);
+    for &b in &buf[..end] {
+        serial.write_byte(b);
     }
 }
 
@@ -223,7 +222,7 @@ pub fn bringup_x86_64_and_verify_cpl3(
         None
     };
 
-    let arch = X86_64Arch::new(boot_info.hhdm_offset, cr3_phys, None, None);
+    let arch = X86_64Arch::new(boot_info.hhdm_offset, cr3_phys, None, None, features);
     (arch, fb_desc, cpl3_tick)
 }
 
@@ -247,7 +246,12 @@ pub unsafe fn launch_dual_cpl3(
         if !dual_cpl3::prepare_dual_cpl3(kernel_pml4, sysd_desc, console_desc, percpu) {
             return u64::MAX;
         }
-        write_cr3_phys(sysd_desc.page_table_root_phys);
+        let init_pcid = if CpuFeatures::detect().has_pcid() {
+            sysd_desc.asid.max(1)
+        } else {
+            0
+        };
+        write_cr3_with_pcid(sysd_desc.page_table_root_phys, init_pcid, false);
         let exit_reason = enter_cpl3_user_process(
             sysd_desc.entry_vaddr,
             sysd_desc.stack_top_vaddr,

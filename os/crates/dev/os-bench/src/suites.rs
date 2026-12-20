@@ -37,7 +37,7 @@ use os_abi::uri::CanonicalUriV2;
 use os_arch_x86_64::mm::{BuddyFrameAllocator, PerCpuFrameMagazine, PerCpuPcidCache};
 use os_arch_x86_64::{crc32c_gpr, sha256_rfc6962_node_accel};
 use os_console::console::parse_typed_command;
-use os_svc_storage::storage_pool::{BlockMediaProfile, NativeStoragePool, StorageClass};
+use os_svc_storage::storage_pool::{BlockMediaProfileId, NativeStoragePool, StorageClass};
 use os_tcb::KernelState;
 use os_tcb::cspace::{CapEntry, CapSpace, HotCapSlot, NO_CAP};
 use os_tcb::endpoint_ctx::{EndpointRole, RegisteredEndpoint};
@@ -985,8 +985,9 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
         driver_generation: 1,
         acs_group_id: 2,
         irq_line: 42,
+        bus_kind: os_abi::constants::BUS_KIND_PCIE_ECAM,
         irq_signal_bit: 1,
-        reserved0: [0; 3],
+        grant_flags: os_abi::driver_grant::DRIVER_GRANT_FLAG_ALL,
         mmio_bar_phys: 0xFE00_0000,
         mmio_bar_len: 0x4000,
         iommu_domain_id: 5,
@@ -1208,9 +1209,9 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
 
     // 15. Ring 1 NativeStoragePool::commit_object_version
     let mut pool: NativeStoragePool<4, 8, 64> = NativeStoragePool::new();
-    pool.attach_device(1, 10, BlockMediaProfile::Conventional, 100_000)
+    pool.attach_device(1, 10, BlockMediaProfileId::CONVENTIONAL, 100_000)
         .map_err(|e| format!("dev1: {e:?}"))?;
-    pool.attach_device(2, 20, BlockMediaProfile::Conventional, 100_000)
+    pool.attach_device(2, 20, BlockMediaProfileId::CONVENTIONAL, 100_000)
         .map_err(|e| format!("dev2: {e:?}"))?;
     out.push(measure_7_rounds(
         "ring1_storage_pool_commit_version",
@@ -1222,8 +1223,8 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
             for i in 0..iters {
                 if i.is_multiple_of(32) {
                     pool = NativeStoragePool::new();
-                    let _ = pool.attach_device(1, 10, BlockMediaProfile::Conventional, 100_000);
-                    let _ = pool.attach_device(2, 20, BlockMediaProfile::Conventional, 100_000);
+                    let _ = pool.attach_device(1, 10, BlockMediaProfileId::CONVENTIONAL, 100_000);
+                    let _ = pool.attach_device(2, 20, BlockMediaProfileId::CONVENTIONAL, 100_000);
                     ver = 0;
                 }
                 match pool.commit_object_version(

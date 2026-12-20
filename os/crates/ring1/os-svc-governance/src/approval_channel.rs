@@ -10,7 +10,7 @@
 
 use os_abi::bus_payload::ElicitationRespondPayloadV2;
 use os_abi::codec::is_all_zero;
-use os_abi::constants::{DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT, SVC_APPROVAL_DECISION_APPROVE};
+use os_abi::constants::SVC_APPROVAL_DECISION_APPROVE;
 use os_abi::crypto::{ct_eq, is_entropy_healthy};
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::approval_action_sha256;
@@ -209,11 +209,13 @@ impl<const N: usize> Ring1ApprovalChannel<N> {
         })
     }
 
-    /// Strict authorization gate for hardware `SystemPowerHalt`:
-    /// requires Ring 1 realm AND a consumed permit explicitly bound to `power.halt`.
-    pub const fn authorize_power_halt_permit(
+    /// Generic constant-time binding verification for a consumed T2 permit against an expected
+    /// `(domain_id, operation_id)` and Ring 1 privileged caller realm (zero op-specific hardcoding).
+    pub const fn verify_permit_binding(
         permit: &ConsumedApprovalPermit,
         caller_realm: ProcessRealm,
+        expected_domain_id: u16,
+        expected_operation_id: u32,
     ) -> Result<(), KernelErrorCode> {
         if !matches!(
             caller_realm,
@@ -221,7 +223,7 @@ impl<const N: usize> Ring1ApprovalChannel<N> {
         ) {
             return Err(KernelErrorCode::PermissionDenied);
         }
-        if permit.domain_id != DOMAIN_CONSOLE || permit.operation_id != OP_CONSOLE_POWER_HALT {
+        if permit.domain_id != expected_domain_id || permit.operation_id != expected_operation_id {
             return Err(KernelErrorCode::IdentityMismatch);
         }
         Ok(())

@@ -80,11 +80,11 @@ pub fn parse_idl_command<const CAP: usize>(
                 len: flag.len(),
             });
         }
-        let flag_name = &input[flag_off + 2..flag_off + flag.len()];
+        let flag_bytes = &flag[2..];
         let Some((p_idx, spec)) = params
             .iter()
             .enumerate()
-            .find(|(_, p)| p.name_str() == flag_name)
+            .find(|(_, p)| p.name_bytes() == flag_bytes)
         else {
             return Err(ConsoleParseError {
                 kind: ConsoleParseErrorKind::UnknownFlag,

@@ -297,7 +297,8 @@ impl RefillEntry {
     }
 }
 
-/// Bounded sorted MCS refill queue driven strictly by `MonotonicClockKind::ActiveOnly`.
+/// Bounded 4-ary min-heap MCS refill queue driven strictly by `MonotonicClockKind::ActiveOnly`
+/// (`O(log_4 R)` insert and drain; zero `O(R)` array shifts).
 #[derive(Debug, Clone)]
 pub struct RefillQueue<const R: usize = 32> {
     entries: [RefillEntry; R],
@@ -329,7 +330,17 @@ impl<const R: usize> RefillQueue<R> {
         self.len == 0
     }
 
-    /// Insert a depleted TCB ordered by ascending `next_refill_tick`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn peek_earliest_tick(&self) -> Option<u64> {
+        if self.len == 0 {
+            None
+        } else {
+            Some(self.entries[0].next_refill_tick)
+        }
+    }
+
+    /// Insert a depleted TCB into the 4-ary min-heap (`O(log_4 R)`).
     pub fn schedule_refill(&mut self, entry: RefillEntry) -> Result<(), KernelErrorCode> {
         if entry.tcb_idx == NO_TCB || entry.prio > MAX_PRIORITY {
             return Err(KernelErrorCode::InvalidField);
@@ -338,16 +349,60 @@ impl<const R: usize> RefillQueue<R> {
             return Err(KernelErrorCode::QuotaExceeded);
         }
         let mut pos = self.len;
-        while pos > 0 && self.entries[pos - 1].next_refill_tick > entry.next_refill_tick {
-            self.entries[pos] = self.entries[pos - 1];
-            pos -= 1;
+        self.len += 1;
+        while pos > 0 {
+            let parent = (pos - 1) >> 2;
+            if self.entries[parent].next_refill_tick <= entry.next_refill_tick {
+                break;
+            }
+            self.entries[pos] = self.entries[parent];
+            pos = parent;
         }
         self.entries[pos] = entry;
-        self.len += 1;
         Ok(())
     }
 
-    /// Replenish all entries due at `active_tick` and re-enqueue ready TCBs into `rq`.
+    #[inline]
+    fn pop_min(&mut self) -> Option<RefillEntry> {
+        if self.len == 0 {
+            return None;
+        }
+        let min_entry = self.entries[0];
+        self.len -= 1;
+        let last = self.entries[self.len];
+        self.entries[self.len] = RefillEntry::empty();
+        if self.len == 0 {
+            return Some(min_entry);
+        }
+        let mut pos = 0usize;
+        loop {
+            let first_child = (pos << 2) + 1;
+            if first_child >= self.len {
+                break;
+            }
+            let end_child = (first_child + 4).min(self.len);
+            let mut best = first_child;
+            let mut best_tick = self.entries[best].next_refill_tick;
+            let mut c = first_child + 1;
+            while c < end_child {
+                let t = self.entries[c].next_refill_tick;
+                if t < best_tick {
+                    best_tick = t;
+                    best = c;
+                }
+                c += 1;
+            }
+            if best_tick >= last.next_refill_tick {
+                break;
+            }
+            self.entries[pos] = self.entries[best];
+            pos = best;
+        }
+        self.entries[pos] = last;
+        Some(min_entry)
+    }
+
+    /// Replenish all entries due at `active_tick` (`O(k log_4 R)`) and re-enqueue ready TCBs.
     pub fn drain_due_refills<const MAX_TCBS: usize>(
         &mut self,
         active_tick: u64,
@@ -355,8 +410,10 @@ impl<const R: usize> RefillQueue<R> {
         sc_table: &mut [SchedulingContext],
     ) -> usize {
         let mut due = 0usize;
-        while due < self.len && self.entries[due].next_refill_tick <= active_tick {
-            let e = self.entries[due];
+        while self.len > 0 && self.entries[0].next_refill_tick <= active_tick {
+            let Some(e) = self.pop_min() else {
+                break;
+            };
             if let Some(sc) = sc_table.get_mut(usize::from(e.sc_idx)) {
                 sc.refill_if_elapsed(active_tick);
                 if !sc.revoked && sc.remaining_ticks > 0 {
@@ -364,19 +421,6 @@ impl<const R: usize> RefillQueue<R> {
                 }
             }
             due += 1;
-        }
-        if due > 0 {
-            let remaining = self.len - due;
-            let mut i = 0usize;
-            while i < remaining {
-                self.entries[i] = self.entries[i + due];
-                i += 1;
-            }
-            while i < self.len {
-                self.entries[i] = RefillEntry::empty();
-                i += 1;
-            }
-            self.len = remaining;
         }
         due
     }

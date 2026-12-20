@@ -14,7 +14,7 @@ use os_drv_accel::{AccelDriverHost, AccelJobReq};
 use os_drv_block::{BlockDriverHost, DriverBlockIoReq, IsolatedBlockDomain};
 use os_drv_display::{DisplayDamageReq, DisplayDriverHost};
 use os_drv_input::InputDriverHost;
-use os_drv_platform::{FirmwarePlatformOp, FirmwarePlatformReq, PlatformDriverHost};
+use os_drv_platform::{PlatformDriverHost, PlatformOpId};
 use os_svc_devmgr::{
     CompositeBindTable, CompositeDeviceSpec, CompositeParentReq, DriverMatchTable,
     ResolvedComposite,
@@ -102,9 +102,9 @@ fn all_five_driver_hosts_implement_unified_napi_driver_host_port() {
 
     let mut plat = PlatformDriverHost::<16>::new(85_000, 65_536);
     assert!(
-        plat.enqueue_req(FirmwarePlatformReq {
+        plat.enqueue_req(os_drv_platform::FirmwarePlatformReq {
             revocation_epoch: 1,
-            op: FirmwarePlatformOp::ReadThermalTelemetry,
+            op: PlatformOpId::READ_THERMAL_TELEMETRY,
             sample_value: 60_000,
             payload_bytes: 0,
         })
@@ -240,6 +240,7 @@ fn system_procmgr_rejects_ring0_and_ring2_realms() {
         spec_fingerprint: 0xABCD,
         spawn_req,
         circuit_policy: CircuitBreakerPolicy::default(),
+        default_channel: None,
     };
 
     assert_eq!(

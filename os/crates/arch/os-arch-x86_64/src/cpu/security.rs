@@ -12,6 +12,7 @@ pub struct CpuSecurityReport {
     pub smep_enabled: bool,
     pub smap_enabled: bool,
     pub umip_enabled: bool,
+    pub pcide_enabled: bool,
     pub pat_wc_programmed: bool,
 }
 
@@ -27,6 +28,9 @@ pub const fn compute_cr4_security_bits(features: CpuFeatures) -> u64 {
     }
     if features.has_umip() {
         mask |= super::msr::X86_CR4_UMIP;
+    }
+    if features.has_pcid() {
+        mask |= super::msr::X86_CR4_PCIDE;
     }
     mask
 }
@@ -77,6 +81,7 @@ pub unsafe fn enable_cpu_security_and_pat(features: CpuFeatures) -> CpuSecurityR
         smep_enabled: features.has_smep(),
         smap_enabled: features.has_smap(),
         umip_enabled: features.has_umip(),
+        pcide_enabled: features.has_pcid(),
         pat_wc_programmed,
     }
 }

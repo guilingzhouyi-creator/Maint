@@ -29,6 +29,17 @@ fn sha256_nist_vectors_and_incremental_match() {
 }
 
 #[test]
+fn ascii_fmt_and_idl_cell_hex32_render_canonical_hex() {
+    let mut buf = [0u8; 32];
+    let n = IdlCellV2::Hex32(0xDEAD_BEEF).format_plain_into(&mut buf, 0);
+    assert_eq!(&buf[..n], b"0xDEADBEEF");
+    let n2 = IdlCellV2::Bytes(4096).format_plain_into(&mut buf, 0);
+    assert_eq!(&buf[..n2], b"4096B");
+    let n3 = ascii_fmt::write_hex64_upper(&mut buf, 0, 0x0123_4567_89AB_CDEF);
+    assert_eq!(&buf[..n3], b"0123456789ABCDEF");
+}
+
+#[test]
 fn canonical_uri_rules_and_prefix_boundaries() {
     let u_opt = uri("KERN.GOV://policy/ctl/");
     assert!(u_opt.is_some());

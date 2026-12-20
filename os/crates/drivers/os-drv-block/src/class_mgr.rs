@@ -11,7 +11,7 @@ use os_abi::constants::{
 use os_abi::device_abi::{
     DeviceDescV2, DriverBindPlanV2, DriverClassId, DriverClassManagerPort, DriverMatchRuleV2,
 };
-use os_abi::driver_ports::BoundDeviceTable;
+use os_abi::driver_ports::{BoundDeviceTable, ClassBindProfile, DriverIdAllocator};
 use os_abi::error::KernelErrorCode;
 use os_abi::service_channel::ServiceChannelDescV2;
 use os_abi::thread_abi::TaskPlacementClass;
@@ -58,6 +58,7 @@ pub fn default_block_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 
 /// Reference Open Driver Class Manager #1: Block Storage (`DriverClassId::BLOCK`).
 #[derive(Debug, Clone)]
 pub struct BlockClassManager<const MAX_DEVS: usize = 8> {
+    id_alloc: DriverIdAllocator,
     bound: BoundDeviceTable<(), MAX_DEVS>,
 }
 
@@ -70,7 +71,17 @@ impl<const MAX_DEVS: usize> Default for BlockClassManager<MAX_DEVS> {
 impl<const MAX_DEVS: usize> BlockClassManager<MAX_DEVS> {
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_id_allocator(DriverIdAllocator::new(
+            1001,
+            (DOMAIN_STORAGE as u32) * 100,
+            500,
+        ))
+    }
+
+    #[must_use]
+    pub const fn with_id_allocator(id_alloc: DriverIdAllocator) -> Self {
         Self {
+            id_alloc,
             bound: BoundDeviceTable::new(()),
         }
     }
@@ -94,38 +105,31 @@ impl<const MAX_DEVS: usize> BlockClassManager<MAX_DEVS> {
     }
 }
 
+const BLOCK_BIND_PROFILE: ClassBindProfile = ClassBindProfile {
+    class_id: DriverClassId::BLOCK,
+    placement: TaskPlacementClass::RtLatencyPinned,
+    min_dma_mb: 4,
+    min_bar0_len: 4096,
+    forbid_dma: false,
+    require_pasid: false,
+};
+
 impl<const MAX_DEVS: usize> DriverClassManagerPort for BlockClassManager<MAX_DEVS> {
     fn class_id(&self) -> DriverClassId {
         DriverClassId::BLOCK
     }
 
+    fn display_name(&self) -> &'static str {
+        "BLOCK"
+    }
+
     fn build_bind_plan(
-        &self,
+        &mut self,
         dev: &DeviceDescV2,
         rule: &DriverMatchRuleV2,
     ) -> Result<DriverBindPlanV2, KernelErrorCode> {
-        let dma_bytes = u64::from(rule.max_dma_budget_mb.max(4)).saturating_mul(1024 * 1024);
-        Ok(DriverBindPlanV2 {
-            device_uid: dev.device_uid,
-            rule_id: rule.rule_id,
-            class_id: DriverClassId::BLOCK.0,
-            placement_class: TaskPlacementClass::RtLatencyPinned as u8,
-            requested_pasid_flag: 0,
-            domain_id: u32::from(DOMAIN_STORAGE)
-                .saturating_mul(100)
-                .saturating_add(dev.device_uid & 0x3F),
-            service_id: rule
-                .service_id_hint
-                .max(500)
-                .saturating_add(dev.device_uid & 0x3F),
-            irq_line: dev.irq_hint,
-            requested_dma_bytes: dma_bytes,
-            bar0_phys: dev.bar0_phys,
-            bar0_len: dev.bar0_len.max(4096),
-            requested_pasid: 0,
-            ..DriverBindPlanV2::empty()
-        }
-        .seal())
+        self.id_alloc
+            .build_standard_bind_plan(&BLOCK_BIND_PROFILE, dev, rule, 0)
     }
 
     fn on_bound(

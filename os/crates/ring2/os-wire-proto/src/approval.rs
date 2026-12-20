@@ -2,12 +2,12 @@
 
 use alloc::string::String;
 
-use os_abi::crypto::{hex_nibble, is_entropy_healthy};
+use os_abi::crypto::is_entropy_healthy;
 
 use crate::error::ProtoError;
 use crate::json::{JsonValue, parse_json_strict, to_json_string_strict};
 use crate::limits::MAX_APPROVAL_SUMMARY_BYTES;
-use crate::payload::hex_encode;
+use crate::payload::{decode_hex_into, hex_encode};
 
 pub const APPROVAL_SCHEMA_VERSION: u32 = 1;
 
@@ -19,17 +19,9 @@ pub fn parse_fixed_hex<const N: usize>(text: &str) -> Result<[u8; N], ProtoError
     if text.len() != expected {
         return Err(ProtoError::ApprovalMalformed("hex length mismatch"));
     }
-    let bytes = text.as_bytes();
     let mut out = [0u8; N];
-    let mut idx = 0usize;
-    while idx < N {
-        let Some(pair) = bytes.get(idx * 2..idx * 2 + 2) else {
-            return Err(ProtoError::ApprovalMalformed("hex bounds"));
-        };
-        let hi = hex_nibble(pair[0]).ok_or(ProtoError::ApprovalMalformed("hex nibble"))?;
-        let lo = hex_nibble(pair[1]).ok_or(ProtoError::ApprovalMalformed("hex nibble"))?;
-        out[idx] = (hi << 4) | lo;
-        idx += 1;
+    if !decode_hex_into(text, &mut out) {
+        return Err(ProtoError::ApprovalMalformed("hex nibble"));
     }
     Ok(out)
 }

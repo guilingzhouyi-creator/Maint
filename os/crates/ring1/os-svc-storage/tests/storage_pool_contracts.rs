@@ -4,7 +4,7 @@
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::{ObjectId, ObjectVersion};
 use os_svc_storage::storage_pool::{
-    BlockMediaProfile, NativeStoragePool, PowerCutPoint, StorageClass, StorageCommitSpec,
+    BlockMediaProfileId, NativeStoragePool, PowerCutPoint, StorageClass, StorageCommitSpec,
 };
 use os_svc_storage::storage_views::{
     LegacyFatVolume, STORAGE_CAP_CONTENT_READ, STORAGE_CAP_CONTENT_WRITE,
@@ -16,7 +16,7 @@ use os_svc_storage::storage_views::{
 fn asymmetric_pool_power_loss_reconnect_zns_fdp_views_and_fat() {
     let mut pool: NativeStoragePool<4, 8, 16> = NativeStoragePool::new();
     assert!(
-        pool.attach_device(1, 10, BlockMediaProfile::Conventional, 1000)
+        pool.attach_device(1, 10, BlockMediaProfileId::CONVENTIONAL, 1000)
             .is_ok()
     );
     let cap1 = pool.capacity_summary();
@@ -35,7 +35,7 @@ fn asymmetric_pool_power_loss_reconnect_zns_fdp_views_and_fat() {
     );
 
     assert!(
-        pool.attach_device(2, 20, BlockMediaProfile::ZnsZone, 512)
+        pool.attach_device(2, 20, BlockMediaProfileId::ZNS_ZONE, 512)
             .is_ok()
     );
     let cap2 = pool.capacity_summary();
@@ -49,7 +49,7 @@ fn asymmetric_pool_power_loss_reconnect_zns_fdp_views_and_fat() {
         Err(KernelErrorCode::InvalidRequest)
     );
     assert!(
-        pool.attach_device(3, 30, BlockMediaProfile::FdpHinted, 256)
+        pool.attach_device(3, 30, BlockMediaProfileId::FDP_HINTED, 256)
             .is_ok()
     );
     assert!(pool.write_device_extent(3, 16, 4, Some(7)).is_ok());

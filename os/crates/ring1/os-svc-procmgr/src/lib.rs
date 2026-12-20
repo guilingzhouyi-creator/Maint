@@ -6,10 +6,12 @@
 #![doc(hidden)]
 
 pub mod async_sched;
+mod async_sched_types;
 pub mod circuit;
 pub mod dag;
 pub mod loop_engine;
 pub mod manager;
+pub mod reconcile;
 pub mod unit_types;
 
 pub use async_sched::{AsyncSchedStats, AsyncTaskScheduler, AsyncTaskSpec};

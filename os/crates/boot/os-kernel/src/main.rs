@@ -8,6 +8,8 @@ mod arch_bringup;
 #[cfg(target_os = "none")]
 mod console_bridge;
 #[cfg(target_os = "none")]
+mod console_shm_io;
+#[cfg(target_os = "none")]
 mod dual_cpl3;
 #[cfg(target_os = "none")]
 mod input_decode;
@@ -208,7 +210,7 @@ mod baremetal_entry {
                 class_code: 0x03,
                 subclass: 0x00,
                 bar0_phys: fb.phys_base,
-                bar0_len: fb.size_bytes,
+                bar0_len: fb.size_bytes.min(u64::from(u32::MAX)) as u32,
                 ..DeviceDescV2::empty()
             }
             .seal();
@@ -222,7 +224,7 @@ mod baremetal_entry {
                 class_code: 0x06,
                 subclass: 0x00,
                 bar0_phys: boot_info.acpi_or_dtb_phys,
-                bar0_len: ABI_PAGE_BYTES as u64,
+                bar0_len: ABI_PAGE_BYTES as u32,
                 ..DeviceDescV2::empty()
             }
             .seal();

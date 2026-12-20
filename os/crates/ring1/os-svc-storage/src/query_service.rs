@@ -6,7 +6,7 @@
 use os_abi::idl::{IdlCellV2, IdlColumnDescV2, IdlResultTableV2};
 
 use crate::storage_pool::NativeStoragePool;
-use crate::storage_types::BlockMediaProfile;
+use crate::storage_types::BlockMediaProfileId;
 
 /// Structured storage growth attribution record for time-window auditing (`storage.growth`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,11 +24,12 @@ pub struct DiskStorageQueryService;
 
 impl DiskStorageQueryService {
     #[must_use]
-    pub const fn media_label(kind: BlockMediaProfile) -> &'static str {
+    pub const fn media_label(kind: BlockMediaProfileId) -> &'static str {
         match kind {
-            BlockMediaProfile::Conventional => "CONV-BLK",
-            BlockMediaProfile::ZnsZone => "NVME-ZNS",
-            BlockMediaProfile::FdpHinted => "NVME-FDP",
+            BlockMediaProfileId::CONVENTIONAL => "CONV-BLK",
+            BlockMediaProfileId::ZNS_ZONE => "NVME-ZNS",
+            BlockMediaProfileId::FDP_HINTED => "NVME-FDP",
+            _ => "EXT-BLK",
         }
     }
 

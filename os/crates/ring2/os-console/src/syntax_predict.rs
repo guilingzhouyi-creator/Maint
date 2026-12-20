@@ -7,6 +7,7 @@ use os_abi::color_abi::{
     PAL_TOK_COMMAND, PAL_TOK_DURATION, PAL_TOK_ERROR, PAL_TOK_NUMBER, PAL_TOK_PARAM,
     PAL_TOK_STRING, PAL_TOK_TYPE,
 };
+use os_abi::utf8::{contains_ascii_ci, copy_bytes_at, floor_char_boundary, str_from_fixed};
 
 use crate::console::{
     next_token_span, parse_ascii_u64, parse_byte_size, parse_duration_secs, scan_forbidden_chars,
@@ -70,8 +71,7 @@ impl PredictionResult {
 
     #[must_use]
     pub fn ghost_suffix(&self) -> &str {
-        let end = usize::from(self.ghost_len).min(self.ghost_buf.len());
-        core::str::from_utf8(&self.ghost_buf[..end]).unwrap_or("")
+        str_from_fixed(&self.ghost_buf, usize::from(self.ghost_len))
     }
 
     #[must_use]
@@ -105,7 +105,7 @@ pub fn highlight_input_line<const CAP: usize>(
         if count >= out.len() {
             break;
         }
-        let tok_str = core::str::from_utf8(tok).unwrap_or("");
+        let tok_str = &input[off..off + tok.len()];
         let pal = if tok == b"|>" {
             in_pipeline = true;
             expect_stage_op = true;
@@ -113,13 +113,13 @@ pub fn highlight_input_line<const CAP: usize>(
             PAL_TOK_TYPE
         } else if in_pipeline && expect_stage_op {
             expect_stage_op = false;
-            let is_stage = tok_str.eq_ignore_ascii_case("where")
-                || tok_str.eq_ignore_ascii_case("select")
-                || tok_str.eq_ignore_ascii_case("sort")
-                || tok_str.eq_ignore_ascii_case("limit")
-                || tok_str.eq_ignore_ascii_case("count")
-                || tok_str.eq_ignore_ascii_case("plumb");
-            in_where_stage = tok_str.eq_ignore_ascii_case("where");
+            let is_stage = tok.eq_ignore_ascii_case(b"where")
+                || tok.eq_ignore_ascii_case(b"select")
+                || tok.eq_ignore_ascii_case(b"sort")
+                || tok.eq_ignore_ascii_case(b"limit")
+                || tok.eq_ignore_ascii_case(b"count")
+                || tok.eq_ignore_ascii_case(b"plumb");
+            in_where_stage = tok.eq_ignore_ascii_case(b"where");
             if is_stage {
                 PAL_TOK_COMMAND
             } else {
@@ -154,11 +154,11 @@ pub fn highlight_input_line<const CAP: usize>(
                 }
             }
         } else if tok.starts_with(b"--") {
-            let fname = &tok_str[2..];
+            let fbytes = &tok[2..];
             let valid_param = active_contract.is_some_and(|c| {
                 c.active_params()
                     .iter()
-                    .any(|p| p.name_str() == fname || p.name_str().starts_with(fname))
+                    .any(|p| p.name_bytes().starts_with(fbytes))
             });
             if valid_param {
                 PAL_TOK_PARAM
@@ -196,21 +196,6 @@ pub fn is_sensitive_history_line(line: &str) -> bool {
         || contains_ascii_ci(b, b"approval-id")
 }
 
-fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    let last = haystack.len() - needle.len();
-    let mut i = 0usize;
-    while i <= last {
-        if haystack[i..i + needle.len()].eq_ignore_ascii_case(needle) {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 /// Compute zero-blocking inline ghost suffix and up to 6 ListView candidates scoped by
 /// principal capabilities and redacted history.
 #[must_use]
@@ -222,35 +207,35 @@ pub fn compute_predictions<const CAP: usize, const HIST: usize>(
     held_rights: u32,
 ) -> PredictionResult {
     let mut res = PredictionResult::empty();
-    if input.is_empty() || input.contains(' ') {
+    let in_bytes = input.as_bytes();
+    if in_bytes.is_empty() || in_bytes.contains(&b' ') {
         return res;
     }
     // 1. Prefer most-recent history command matching prefix for inline ghost prediction.
     for i in (0..history.len()).rev() {
-        if let Some(entry) = history.get(i)
-            && entry.len() > input.len()
-            && entry.starts_with(input)
-        {
-            let suffix = &entry.as_bytes()[input.len()..];
-            let n = suffix.len().min(res.ghost_buf.len());
-            res.ghost_buf[..n].copy_from_slice(&suffix[..n]);
-            res.ghost_len = n as u8;
-            break;
+        if let Some(entry) = history.get(i) {
+            let eb = entry.as_bytes();
+            if eb.len() > in_bytes.len() && eb.starts_with(in_bytes) {
+                let suffix = &eb[in_bytes.len()..];
+                let n = floor_char_boundary(suffix, res.ghost_buf.len());
+                res.ghost_buf[..n].copy_from_slice(&suffix[..n]);
+                res.ghost_len = n as u8;
+                break;
+            }
         }
     }
     // 2. Gather capability-scoped IDL matches for ListView and fallback ghost.
     catalog.for_each_scoped(max_tier, held_rights, input, |c| {
-        let name = c.name_str();
-        if res.ghost_len == 0 && name.len() > input.len() {
-            let suffix = &name.as_bytes()[input.len()..];
-            let n = suffix.len().min(res.ghost_buf.len());
+        let nb = c.name_bytes();
+        if res.ghost_len == 0 && nb.len() > in_bytes.len() {
+            let suffix = &nb[in_bytes.len()..];
+            let n = floor_char_boundary(suffix, res.ghost_buf.len());
             res.ghost_buf[..n].copy_from_slice(&suffix[..n]);
             res.ghost_len = n as u8;
         }
         let idx = usize::from(res.list_count);
         if idx < 6 {
-            let nb = name.as_bytes();
-            let n = nb.len().min(48);
+            let n = floor_char_boundary(nb, 48);
             res.list_items[idx][..n].copy_from_slice(&nb[..n]);
             res.list_lens[idx] = n as u8;
             res.list_count += 1;
@@ -260,14 +245,78 @@ pub fn compute_predictions<const CAP: usize, const HIST: usize>(
     res
 }
 
+/// Compile-time compact namespace URI folding into a fixed `[u8; N]` buffer.
+#[must_use]
+pub const fn format_compact_ns_path_fixed<const N: usize>(uri: &str) -> ([u8; N], usize) {
+    let b = uri.as_bytes();
+    let mut out = [0u8; N];
+    let mut scheme_pos = None;
+    let mut i = 0usize;
+    while i + 3 <= b.len() {
+        if b[i] == b':' && b[i + 1] == b'/' && b[i + 2] == b'/' {
+            scheme_pos = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let Some(sp) = scheme_pos else {
+        let n = floor_char_boundary(b, N);
+        let mut k = 0;
+        while k < n {
+            out[k] = b[k];
+            k += 1;
+        }
+        return (out, n);
+    };
+    let rest_start = sp + 3;
+    let mut last_slash = None;
+    let mut j = rest_start;
+    while j < b.len() {
+        if b[j] == b'/' {
+            last_slash = Some(j);
+        }
+        j += 1;
+    }
+    let Some(ls) = last_slash else {
+        let n = floor_char_boundary(b, N);
+        let mut k = 0;
+        while k < n {
+            out[k] = b[k];
+            k += 1;
+        }
+        return (out, n);
+    };
+    let mut pos = 0usize;
+    let mut k = 0usize;
+    while k < rest_start && pos < N {
+        out[pos] = b[k];
+        pos += 1;
+        k += 1;
+    }
+    let mid = b"..\\";
+    let mut m = 0usize;
+    while m < mid.len() && pos < N {
+        out[pos] = mid[m];
+        pos += 1;
+        m += 1;
+    }
+    let mut t = ls + 1;
+    while t < b.len() && pos < N {
+        out[pos] = b[t];
+        pos += 1;
+        t += 1;
+    }
+    let final_len = floor_char_boundary(&out, pos);
+    (out, final_len)
+}
+
 /// Fold a native namespace URI into compact form:
 /// e.g., `kern.storage://system/pool/cache` -> `kern.storage://..\cache`.
 pub fn format_compact_ns_path(uri: &str, out: &mut [u8]) -> usize {
     let b = uri.as_bytes();
     let Some(scheme_pos) = find_subslice(b, b"://") else {
-        let n = b.len().min(out.len());
-        out[..n].copy_from_slice(&b[..n]);
-        return n;
+        let n = floor_char_boundary(b, out.len());
+        return copy_bytes_at(out, 0, &b[..n]);
     };
     let rest_start = scheme_pos + 3;
     let rest = &b[rest_start..];
@@ -280,24 +329,15 @@ pub fn format_compact_ns_path(uri: &str, out: &mut [u8]) -> usize {
         }
     }
     if slashes == 0 {
-        let n = b.len().min(out.len());
-        out[..n].copy_from_slice(&b[..n]);
-        return n;
+        let n = floor_char_boundary(b, out.len());
+        return copy_bytes_at(out, 0, &b[..n]);
     }
-    let mut pos = 0usize;
-    let prefix = &b[..rest_start];
-    let pn = prefix.len().min(out.len());
-    out[..pn].copy_from_slice(&prefix[..pn]);
-    pos += pn;
-    let dots = b"..\\";
-    let dn = dots.len().min(out.len().saturating_sub(pos));
-    out[pos..pos + dn].copy_from_slice(&dots[..dn]);
-    pos += dn;
+    let mut pos = copy_bytes_at(out, 0, &b[..rest_start]);
+    pos = copy_bytes_at(out, pos, b"..\\");
     if let Some(ls) = last_slash {
         let tail = &rest[ls + 1..];
-        let tn = tail.len().min(out.len().saturating_sub(pos));
-        out[pos..pos + tn].copy_from_slice(&tail[..tn]);
-        pos += tn;
+        let tn = floor_char_boundary(tail, out.len().saturating_sub(pos));
+        pos = copy_bytes_at(out, pos, &tail[..tn]);
     }
     pos
 }

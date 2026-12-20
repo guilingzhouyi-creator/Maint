@@ -23,6 +23,7 @@ pub fn parse_json_bytes_strict(bytes: &[u8]) -> Result<JsonValue, ProtoError> {
 }
 
 struct Parser<'a> {
+    input: &'a str,
     bytes: &'a [u8],
     pos: usize,
     depth: usize,
@@ -36,6 +37,7 @@ pub fn parse_json_with_limits(input: &str, limits: JsonLimits) -> Result<JsonVal
         return Err(ProtoError::JsonTooLarge);
     }
     let mut parser = Parser {
+        input,
         bytes: input.as_bytes(),
         pos: 0,
         depth: 0,
@@ -198,88 +200,99 @@ impl<'a> Parser<'a> {
 
     fn parse_string(&mut self) -> Result<String, ProtoError> {
         self.pos += 1; // opening quote
-        let mut out = String::new();
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut chunk_start = self.pos;
+        // Fast path: bulk-scan unescaped UTF-8 run; only ASCII '"', '\\', and 0x00..=0x1F stop us,
+        // none of which can occur inside a multi-byte UTF-8 sequence, so slicing `self.input` is
+        // guaranteed valid UTF-8 with zero per-char `from_utf8` checks.
+        let mut out: Option<String> = None;
         loop {
-            let Some(b) = self.next() else {
-                return Err(ProtoError::JsonSyntax("unterminated string"));
-            };
-            match b {
-                b'"' => break,
-                b'\\' => {
-                    let Some(esc) = self.next() else {
-                        return Err(ProtoError::JsonSyntax("truncated escape"));
-                    };
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let first = self.parse_hex4()?;
-                            let code = if (0xD800..=0xDBFF).contains(&first) {
-                                if self.next() != Some(b'\\') || self.next() != Some(b'u') {
-                                    return Err(ProtoError::JsonSyntax("missing low surrogate"));
-                                }
-                                let second = self.parse_hex4()?;
-                                if !(0xDC00..=0xDFFF).contains(&second) {
-                                    return Err(ProtoError::JsonSyntax("invalid low surrogate"));
-                                }
-                                let combined = 0x10000
-                                    + ((u32::from(first) - 0xD800) << 10)
-                                    + (u32::from(second) - 0xDC00);
-                                char::from_u32(combined)
-                                    .ok_or(ProtoError::JsonSyntax("invalid codepoint"))?
-                            } else if (0xDC00..=0xDFFF).contains(&first) {
-                                return Err(ProtoError::JsonSyntax("lone low surrogate"));
-                            } else {
-                                char::from_u32(u32::from(first))
-                                    .ok_or(ProtoError::JsonSyntax("invalid codepoint"))?
-                            };
-                            out.push(code);
-                        }
-                        _ => return Err(ProtoError::JsonSyntax("invalid escape")),
-                    }
-                }
-                0x00..=0x1F => return Err(ProtoError::JsonSyntax("unescaped control char")),
-                _ => {
-                    // Copy a full UTF-8 scalar from the original &str bytes.
-                    let start = self.pos - 1;
-                    let width = if b < 0x80 {
-                        1
-                    } else if b & 0xE0 == 0xC0 {
-                        2
-                    } else if b & 0xF0 == 0xE0 {
-                        3
-                    } else if b & 0xF8 == 0xF0 {
-                        4
-                    } else {
-                        return Err(ProtoError::JsonInvalidUtf8);
-                    };
-                    let end = start
-                        .checked_add(width)
-                        .ok_or(ProtoError::JsonInvalidUtf8)?;
-                    if end > self.bytes.len() {
-                        return Err(ProtoError::JsonInvalidUtf8);
-                    }
-                    let slice = self
-                        .bytes
-                        .get(start..end)
-                        .ok_or(ProtoError::JsonInvalidUtf8)?;
-                    let text =
-                        core::str::from_utf8(slice).map_err(|_| ProtoError::JsonInvalidUtf8)?;
-                    out.push_str(text);
-                    self.pos = end;
+            while self.pos < len {
+                let b = bytes[self.pos];
+                if b >= 0x20 && b != b'"' && b != b'\\' {
+                    self.pos += 1;
+                } else {
+                    break;
                 }
             }
-            if out.len() > self.limits.max_string_bytes {
+            if self.pos >= len {
+                return Err(ProtoError::JsonSyntax("unterminated string"));
+            }
+            let stop = bytes[self.pos];
+            if stop == b'"' {
+                let span = &self.input[chunk_start..self.pos];
+                self.pos += 1;
+                return match out {
+                    None => {
+                        if span.len() > self.limits.max_string_bytes {
+                            return Err(ProtoError::JsonStringTooLong);
+                        }
+                        Ok(String::from(span))
+                    }
+                    Some(mut buf) => {
+                        if buf.len().saturating_add(span.len()) > self.limits.max_string_bytes {
+                            return Err(ProtoError::JsonStringTooLong);
+                        }
+                        buf.push_str(span);
+                        Ok(buf)
+                    }
+                };
+            }
+            if stop < 0x20 {
+                return Err(ProtoError::JsonSyntax("unescaped control char"));
+            }
+            // Escape sequence ('\\'): materialize buffer on first escape and flush prior span.
+            let span = &self.input[chunk_start..self.pos];
+            let buf =
+                out.get_or_insert_with(|| String::with_capacity(span.len().saturating_add(16)));
+            if buf.len().saturating_add(span.len()) > self.limits.max_string_bytes {
                 return Err(ProtoError::JsonStringTooLong);
             }
+            buf.push_str(span);
+            self.pos += 1; // consume '\\'
+            let Some(esc) = self.next() else {
+                return Err(ProtoError::JsonSyntax("truncated escape"));
+            };
+            match esc {
+                b'"' => buf.push('"'),
+                b'\\' => buf.push('\\'),
+                b'/' => buf.push('/'),
+                b'b' => buf.push('\u{0008}'),
+                b'f' => buf.push('\u{000C}'),
+                b'n' => buf.push('\n'),
+                b'r' => buf.push('\r'),
+                b't' => buf.push('\t'),
+                b'u' => {
+                    let first = self.parse_hex4()?;
+                    let code = if (0xD800..=0xDBFF).contains(&first) {
+                        if self.next() != Some(b'\\') || self.next() != Some(b'u') {
+                            return Err(ProtoError::JsonSyntax("missing low surrogate"));
+                        }
+                        let second = self.parse_hex4()?;
+                        if !(0xDC00..=0xDFFF).contains(&second) {
+                            return Err(ProtoError::JsonSyntax("invalid low surrogate"));
+                        }
+                        let combined = 0x10000
+                            + ((u32::from(first) - 0xD800) << 10)
+                            + (u32::from(second) - 0xDC00);
+                        char::from_u32(combined)
+                            .ok_or(ProtoError::JsonSyntax("invalid codepoint"))?
+                    } else if (0xDC00..=0xDFFF).contains(&first) {
+                        return Err(ProtoError::JsonSyntax("lone low surrogate"));
+                    } else {
+                        char::from_u32(u32::from(first))
+                            .ok_or(ProtoError::JsonSyntax("invalid codepoint"))?
+                    };
+                    buf.push(code);
+                }
+                _ => return Err(ProtoError::JsonSyntax("invalid escape")),
+            }
+            if buf.len() > self.limits.max_string_bytes {
+                return Err(ProtoError::JsonStringTooLong);
+            }
+            chunk_start = self.pos;
         }
-        Ok(out)
     }
 
     fn parse_number(&mut self) -> Result<JsonValue, ProtoError> {
@@ -325,11 +338,10 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
             }
         }
-        let slice = self
-            .bytes
+        let text = self
+            .input
             .get(start..self.pos)
             .ok_or(ProtoError::JsonSyntax("number slice"))?;
-        let text = core::str::from_utf8(slice).map_err(|_| ProtoError::JsonInvalidUtf8)?;
         if !is_float {
             if let Ok(v) = text.parse::<i64>() {
                 return Ok(JsonValue::Number(JsonNumber::I64(v)));

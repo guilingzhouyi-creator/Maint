@@ -203,6 +203,27 @@ impl<const N: usize, const E: usize> CapSpace<N, E> {
         entry.owner_domain_id == expected_owner && entry.kind == expected_kind
     }
 
+    /// Verify a slot's generation, object kind, and owner domain (fail-closed).
+    #[inline]
+    pub fn verify_owned_cap(
+        &self,
+        cap_id: u32,
+        generation: u32,
+        expected_kind: u16,
+        expected_owner: u32,
+    ) -> Result<(), KernelErrorCode> {
+        let Some(slot) = self.cnode.lookup_hot(cap_id, generation) else {
+            return Err(KernelErrorCode::InvalidGeneration);
+        };
+        if slot.kind != expected_kind {
+            return Err(KernelErrorCode::InvalidObjectKind);
+        }
+        if slot.owner_domain_id != expected_owner {
+            return Err(KernelErrorCode::OwnerMismatch);
+        }
+        Ok(())
+    }
+
     /// Kernel permit check: O(1) generation + liveness + minimum-rights verification (32 B hot).
     #[inline]
     #[must_use]

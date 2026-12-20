@@ -285,8 +285,9 @@ fn teardown_domain_cascade_atomically_quarantines_driver_and_accel_authorities()
         driver_generation: 1,
         acs_group_id: 10,
         irq_line: 40,
+        bus_kind: os_abi::constants::BUS_KIND_PCIE_ECAM,
         irq_signal_bit: 1,
-        reserved0: [0; 3],
+        grant_flags: os_abi::driver_grant::DRIVER_GRANT_FLAG_ALL,
         mmio_bar_phys: 0xFEB0_0000,
         mmio_bar_len: 4096,
         iommu_domain_id: 7,
@@ -510,4 +511,89 @@ fn kernel_tick_coordinator_routes_ecore_scrub_idle_umwait_and_procmgr_watchdog()
     let tel = coord.snapshot_telemetry(0);
     assert_eq!(tel.validate(), Ok(()));
     assert_eq!(tel.rescue_alerts, 1);
+}
+
+#[test]
+fn w4a_non_pcie_zero_dma_poll_only_driver_grant_registers_and_quarantines() {
+    let mut cspace = CapSpace::<32, 32>::new();
+    let mut arch = MockArch::default();
+    let domain_id = 55u32;
+    let make_cap = |cap_id: u32, kind: u16, object_ref: u64| CapEntry {
+        cap_id,
+        generation: 1,
+        kind,
+        owner_domain_id: domain_id,
+        rights: os_abi::cap_obj::rights_mask_allowed_for_kind(kind).unwrap_or(0),
+        object_ref,
+        badge: u64::from(cap_id),
+        flags: KERN_CAP_FLAG_LIVE,
+        parent_cap_id: 0,
+        parent_generation: 0,
+        revocation_epoch: 0,
+        uri_sha256_prefix: 0,
+    };
+    assert!(
+        cspace
+            .install_root(make_cap(1, KERN_OBJ_DEVICE, 0xFED4_0000))
+            .is_ok()
+    );
+    assert!(
+        cspace
+            .install_root(make_cap(2, KERN_OBJ_SHM_RING, 0x2000))
+            .is_ok()
+    );
+    assert!(
+        cspace
+            .install_root(make_cap(3, KERN_OBJ_NOTIFICATION, 1))
+            .is_ok()
+    );
+
+    let mut drivers: DriverAuthorityTable<4> = DriverAuthorityTable::new();
+    // Non-PCIe, 0-DMA, poll-only firmware MMIO grant (no IRQ cap, no IOMMU cap, bus_kind=FIRMWARE_TABLE).
+    let fw_grant = DriverGrantBundleV2 {
+        magic: ABI_DRIVER_GRANT_MAGIC,
+        abi_version: ABI_VERSION,
+        pcie_bdf: 0,
+        driver_domain_id: domain_id,
+        driver_generation: 1,
+        acs_group_id: 0,
+        irq_line: 0,
+        bus_kind: os_abi::constants::BUS_KIND_FIRMWARE_TABLE,
+        irq_signal_bit: 0,
+        grant_flags: os_abi::driver_grant::DRIVER_GRANT_FLAG_HAS_MMIO,
+        mmio_bar_phys: 0xFED4_0000,
+        mmio_bar_len: 0x5000,
+        iommu_domain_id: 0,
+        dma_budget_bytes: 0,
+        bar_cap_slot: 1,
+        bar_cap_gen: 1,
+        irq_cap_slot: 0,
+        irq_cap_gen: 0,
+        iommu_cap_slot: 0,
+        iommu_cap_gen: 0,
+        shm_cap_slot: 2,
+        notif_cap_slot: 3,
+        reserved1: 0,
+        bundle_crc32c: 0,
+    }
+    .new_sealed();
+    assert_eq!(fw_grant.validate(), Ok(()));
+    assert_eq!(drivers.register_driver(&fw_grant, 0, &cspace, &[]), Ok(0));
+    assert_eq!(drivers.live_count(), 1);
+    assert_eq!(
+        drivers.quarantine_by_owner(domain_id, &mut cspace, &mut arch),
+        1
+    );
+    assert_eq!(drivers.live_count(), 0);
+
+    // Fail-closed: PCIe DMA grant without iommu_domain_id MUST be rejected.
+    let bad_dma = DriverGrantBundleV2 {
+        bus_kind: os_abi::constants::BUS_KIND_PCIE_ECAM,
+        grant_flags: os_abi::driver_grant::DRIVER_GRANT_FLAG_HAS_DMA,
+        iommu_domain_id: 0,
+        dma_budget_bytes: 4096,
+        ..fw_grant
+    }
+    .new_sealed();
+    assert_eq!(bad_dma.validate(), Err(KernelErrorCode::InvalidField));
 }

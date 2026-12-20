@@ -1,10 +1,10 @@
 //! DOD 3-layer compositor scene graph enforcing Layer 2 Trusted Approval non-occlusion.
 
 use os_abi::compositor_abi::{
-    CompositorLayerKind, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
+    CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
     SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2,
 };
-use os_abi::constants::{DOMAIN_COMPOSITOR, DOMAIN_GOV, UI_PIXEL_FMT_BGRX8888};
+use os_abi::constants::UI_PIXEL_FMT_BGRX8888;
 use os_abi::display_abi::DirtyRectV2;
 use os_abi::error::KernelErrorCode;
 
@@ -65,16 +65,16 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
     }
 
     /// Insert or update a CRC32C-sealed surface layer.
-    /// Layer 2 Trusted Approval overlays require `SURFACE_LAYER_FLAG_TRUSTED_OVERLAY` and a
-    /// trusted governance/compositor owner domain (unprivileged clients fail closed).
+    /// Layer 2 Trusted Approval overlays require capability-bit authorization
+    /// (`SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY`) rather than hardcoded
+    /// domain IDs, so unprivileged clients fail closed while any delegated trusted overlay domain works.
     pub fn upsert_layer(&mut self, desc: SurfaceLayerDescV2) -> Result<usize, KernelErrorCode> {
         desc.validate()?;
         let kind =
             CompositorLayerKind::from_u8(desc.z_layer).ok_or(KernelErrorCode::InvalidField)?;
         if kind == CompositorLayerKind::Layer2TrustedApproval {
-            let trusted_owner = desc.owner_domain_id == u32::from(DOMAIN_GOV)
-                || desc.owner_domain_id == u32::from(DOMAIN_COMPOSITOR);
-            if !trusted_owner || (desc.flags & SURFACE_LAYER_FLAG_TRUSTED_OVERLAY) == 0 {
+            const REQ: u16 = SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY;
+            if (desc.flags & REQ) != REQ {
                 return Err(KernelErrorCode::PermissionDenied);
             }
         }

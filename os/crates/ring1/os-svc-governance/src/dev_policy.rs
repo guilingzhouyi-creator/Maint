@@ -33,6 +33,7 @@ pub const fn default_fw_platform_policy_rule(
         bus_kind: BusKind::FIRMWARE_TABLE,
         class_id: DriverClassId::FIRMWARE_PLATFORM,
         require_acs: false,
+        allow_dma: false,
         allow_pasid: false,
         max_dma_mb: 0,
         required_image_hash_prefix,
@@ -46,6 +47,7 @@ pub struct DeviceClassPolicyRule {
     pub bus_kind: BusKind,
     pub class_id: DriverClassId,
     pub require_acs: bool,
+    pub allow_dma: bool,
     pub allow_pasid: bool,
     pub max_dma_mb: u16,
     /// If non-zero, requires exact match against `DeviceAdmissionReqV2::driver_image_hash_prefix`.
@@ -59,6 +61,7 @@ impl DeviceClassPolicyRule {
             bus_kind: BusKind(0),
             class_id: DriverClassId(0),
             require_acs: true,
+            allow_dma: false,
             allow_pasid: false,
             max_dma_mb: 0,
             required_image_hash_prefix: 0,
@@ -119,9 +122,14 @@ impl<const RULES: usize> DevicePolicyAdmission<RULES> {
 
     /// Install a declarative class policy rule (zero hardcoded driver types).
     pub fn add_rule(&mut self, mut rule: DeviceClassPolicyRule) -> Result<usize, KernelErrorCode> {
-        if !rule.class_id.is_valid()
-            || (rule.max_dma_mb == 0 && rule.class_id != DriverClassId::FIRMWARE_PLATFORM)
-        {
+        if !rule.class_id.is_valid() {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if rule.allow_dma {
+            if rule.max_dma_mb == 0 {
+                return Err(KernelErrorCode::InvalidField);
+            }
+        } else if rule.max_dma_mb != 0 || rule.allow_pasid {
             return Err(KernelErrorCode::InvalidField);
         }
         if self.rule_count >= RULES {
@@ -220,7 +228,11 @@ impl<const RULES: usize> DeviceAdmissionPort for DevicePolicyAdmission<RULES> {
                 false,
             ));
         }
-        let max_dma_bytes = u64::from(rule.max_dma_mb).saturating_mul(1024 * 1024);
+        let max_dma_bytes = if rule.allow_dma {
+            u64::from(rule.max_dma_mb).saturating_mul(1024 * 1024)
+        } else {
+            0
+        };
         if req.requested_dma_bytes > max_dma_bytes {
             return Ok(self.make_verdict(
                 req.device_uid,

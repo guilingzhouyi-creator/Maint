@@ -7,7 +7,7 @@
 
 use os_abi::constants::{UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX};
 use os_abi::display_abi::DirtyRectV2;
-use os_abi::display_geom::encode_pixel_v2;
+use os_abi::display_geom::{encode_pixel_v2, write_glyph_row_8px};
 use os_abi::error::KernelErrorCode;
 
 use crate::dirty_rect::DamageCoalescer;
@@ -110,25 +110,8 @@ impl<'a> ShadowFramebuffer<'a> {
         if end > self.pixels.len() {
             return;
         }
-        let bg_row = [bg; 8];
-        let fg_row = [fg; 8];
-        let lut = [bg, fg];
         for &bits in bitmap_rows {
-            let dst = &mut self.pixels[off..off + 8];
-            if bits == 0 {
-                dst.copy_from_slice(&bg_row);
-            } else if bits == 0xFF {
-                dst.copy_from_slice(&fg_row);
-            } else {
-                dst[0] = lut[usize::from((bits >> 7) & 1)];
-                dst[1] = lut[usize::from((bits >> 6) & 1)];
-                dst[2] = lut[usize::from((bits >> 5) & 1)];
-                dst[3] = lut[usize::from((bits >> 4) & 1)];
-                dst[4] = lut[usize::from((bits >> 3) & 1)];
-                dst[5] = lut[usize::from((bits >> 2) & 1)];
-                dst[6] = lut[usize::from((bits >> 1) & 1)];
-                dst[7] = lut[usize::from(bits & 1)];
-            }
+            write_glyph_row_8px(&mut self.pixels[off..off + 8], bits, bg, fg);
             off += stride;
         }
         self.dirty.push(DirtyRectV2 {

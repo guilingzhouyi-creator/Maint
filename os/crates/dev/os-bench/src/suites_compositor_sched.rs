@@ -11,7 +11,7 @@ use os_abi::async_abi::{
 use os_abi::catalog_view::CatalogProjectionView;
 use os_abi::color_abi::{ClientPaletteV2, ConsoleThemePreset, PAL_BG, PAL_FG, PAL_TOK_COMMAND};
 use os_abi::compositor_abi::{
-    CompositorLayerKind, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
+    CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
     SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2,
 };
 use os_abi::constants::{
@@ -24,7 +24,7 @@ use os_console::{InteractiveConsole, StyledTokenSpan, compute_predictions, highl
 use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view};
 use os_svc_compositor::{CompositorEngine, RasterGridParams, rasterize_soa_grid_diff};
 use os_svc_procmgr::{AsyncTaskScheduler, AsyncTaskSpec};
-use os_svc_storage::storage_pool::{BlockMediaProfile, NativeStoragePool};
+use os_svc_storage::storage_pool::{BlockMediaProfileId, NativeStoragePool};
 use os_svc_storage::{DiskStorageQueryService, StorageGrowthAttributionEntry};
 use os_tcb::async_port::KernelAsyncPort;
 use os_tcb::objects::SchedulingContext;
@@ -103,34 +103,18 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
     let mut port: KernelAsyncPort<64> = KernelAsyncPort::new();
     let mut awheel: HierarchicalTimerWheel<64> = HierarchicalTimerWheel::new(100);
     let sqe_template = AsyncSqeV2 {
-        magic: 0,
-        abi_version: 0,
-        event_kind: AsyncEventKind::TimerArm as u8,
+        event_kind: AsyncEventKind::TIMER_ARM.0,
         priority_class: AsyncPriorityClass::InteractiveForeground as u8,
         domain_id: 5,
         cancel_epoch: 1,
         task_token: 77,
-        target_cap_slot: 0,
-        target_cap_gen: 0,
         deadline_or_arg0: 100,
-        arg1: 0,
-        arg2: 0,
         flags: ASYNC_SQE_FLAG_DOORBELL_COALESCE,
-        reserved0: 0,
-        crc32c: 0,
+        ..AsyncSqeV2::EMPTY
     }
     .seal();
     let sqes16 = [sqe_template; 16];
-    let mut cqes16 = [AsyncCqeV2 {
-        magic: 0,
-        abi_version: 0,
-        event_kind: 1,
-        status_code: 0,
-        task_token: 0,
-        result_value: 0,
-        completed_tick_low: 0,
-        crc32c: 0,
-    }; 16];
+    let mut cqes16 = [AsyncCqeV2::EMPTY; 16];
     out.push(measure_7_rounds(
         "ring0_kernel_async_port_batch16_submit_complete",
         50_000,
@@ -166,8 +150,11 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
                     priority: AsyncPriorityClass::InteractiveForeground,
                     budget_tokens: 2,
                     dep_mask: 0,
-                    event_kind: AsyncEventKind::TimerArm,
+                    event_kind: AsyncEventKind::TIMER_ARM,
+                    target_cap_slot: 0,
+                    target_cap_gen: 0,
                     deadline_or_arg0: 10,
+                    arg2: 0,
                 }) && asched
                     .spawn_task(AsyncTaskSpec {
                         domain_id: 2,
@@ -175,8 +162,11 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
                         priority: AsyncPriorityClass::ControlPlane,
                         budget_tokens: 2,
                         dep_mask: 1u64 << p,
-                        event_kind: AsyncEventKind::NotifyWait,
+                        event_kind: AsyncEventKind::NOTIFY_WAIT,
+                        target_cap_slot: 0,
+                        target_cap_gen: 0,
                         deadline_or_arg0: 0,
+                        arg2: 0,
                     })
                     .is_ok()
                 {
@@ -261,7 +251,7 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
         surface_id: 2,
         owner_domain_id: u32::from(DOMAIN_GOV),
         clip_rect: occ,
-        flags: SURFACE_LAYER_FLAG_TRUSTED_OVERLAY,
+        flags: SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY,
         ..l0
     }
     .seal();
@@ -343,9 +333,9 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
 
     // 74. Ring 1 DiskStorageQueryService disk.list + 72h growth attribution table build
     let mut pool: NativeStoragePool<4, 8, 8> = NativeStoragePool::new();
-    pool.attach_device(1, 1, BlockMediaProfile::ZnsZone, 4096)
+    pool.attach_device(1, 1, BlockMediaProfileId::ZNS_ZONE, 4096)
         .map_err(|e| format!("dev1: {e:?}"))?;
-    pool.attach_device(2, 2, BlockMediaProfile::FdpHinted, 8192)
+    pool.attach_device(2, 2, BlockMediaProfileId::FDP_HINTED, 8192)
         .map_err(|e| format!("dev2: {e:?}"))?;
     let growth_entries = [
         StorageGrowthAttributionEntry {

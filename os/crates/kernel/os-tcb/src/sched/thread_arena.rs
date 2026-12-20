@@ -58,7 +58,11 @@ impl HotTcbState {
     }
 }
 
+const NO_SIBLING: u16 = u16::MAX;
+const OWNER_BUCKETS: usize = 64;
+
 /// Cold 64-byte per-thread metadata touched only on spawn, migration, or teardown.
+/// Reclaims padding for intrusive per-process sibling links (`O(k)` `drain_by_owner`).
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ColdTcbMeta {
@@ -70,7 +74,9 @@ pub struct ColdTcbMeta {
     pub owner_gen: u32,
     pub slice_ticks: u32,
     pub exit_code: i32,
-    pub _pad: [u32; 3],
+    pub prev_sibling: u16,
+    pub next_sibling: u16,
+    pub _pad: [u32; 2],
 }
 
 const _: () = {
@@ -89,6 +95,7 @@ pub struct ThreadArena<const MAX_THREADS: usize = 128> {
     live_count: usize,
     draining_count: usize,
     retired_count: usize,
+    owner_heads: [u16; OWNER_BUCKETS],
     hot: [HotTcbState; MAX_THREADS],
     cold: [ColdTcbMeta; MAX_THREADS],
 }
@@ -117,6 +124,7 @@ impl<const MAX_THREADS: usize> ThreadArena<MAX_THREADS> {
             live_count: 0,
             draining_count: 0,
             retired_count: 0,
+            owner_heads: [NO_SIBLING; OWNER_BUCKETS],
             hot,
             cold: [const {
                 ColdTcbMeta {
@@ -128,7 +136,9 @@ impl<const MAX_THREADS: usize> ThreadArena<MAX_THREADS> {
                     owner_gen: 0,
                     slice_ticks: 0,
                     exit_code: 0,
-                    _pad: [0; 3],
+                    prev_sibling: NO_SIBLING,
+                    next_sibling: NO_SIBLING,
+                    _pad: [0; 2],
                 }
             }; MAX_THREADS],
         }
@@ -198,6 +208,8 @@ impl<const MAX_THREADS: usize> ThreadArena<MAX_THREADS> {
             flags: desc.flags,
             _pad: 0,
         };
+        let bucket = usize::from(desc.owner_pid) & (OWNER_BUCKETS - 1);
+        let old_head = self.owner_heads[bucket];
         self.cold[idx] = ColdTcbMeta {
             entry_rip: desc.entry_rip,
             stack_top: desc.stack_top,
@@ -207,8 +219,14 @@ impl<const MAX_THREADS: usize> ThreadArena<MAX_THREADS> {
             owner_gen: desc.owner_gen,
             slice_ticks: desc.slice_ticks,
             exit_code: 0,
-            _pad: [0; 3],
+            prev_sibling: NO_SIBLING,
+            next_sibling: old_head,
+            _pad: [0; 2],
         };
+        if old_head != NO_SIBLING {
+            self.cold[usize::from(old_head)].prev_sibling = idx as u16;
+        }
+        self.owner_heads[bucket] = idx as u16;
         Ok(GenHandle::new(idx as u16, generation))
     }
 
@@ -278,7 +296,8 @@ impl<const MAX_THREADS: usize> ThreadArena<MAX_THREADS> {
         Ok(())
     }
 
-    /// Mark all live, non-draining threads belonging to `(owner_pid, owner_gen)` as `Draining`.
+    /// Mark all live, non-draining threads belonging to `(owner_pid, owner_gen)` as `Draining`
+    /// in `O(k)` via the intrusive per-owner sibling list (zero full-arena scan).
     pub fn drain_by_owner(
         &mut self,
         owner_pid: u16,
@@ -287,12 +306,10 @@ impl<const MAX_THREADS: usize> ThreadArena<MAX_THREADS> {
         exit_code: i32,
     ) -> usize {
         let mut drained = 0usize;
-        let mut cursor = 0usize;
-        while let Some(idx) = self.live_bits.next_set_from(cursor) {
-            cursor = idx + 1;
-            if idx >= MAX_THREADS {
-                break;
-            }
+        let mut cur = self.owner_heads[usize::from(owner_pid) & (OWNER_BUCKETS - 1)];
+        while cur != NO_SIBLING {
+            let idx = usize::from(cur);
+            cur = self.cold[idx].next_sibling;
             if self.hot[idx].owner_pid == owner_pid
                 && self.cold[idx].owner_gen == owner_gen
                 && !self.draining_bits.contains(idx)
@@ -329,12 +346,27 @@ impl<const MAX_THREADS: usize> ThreadArena<MAX_THREADS> {
             else {
                 continue;
             };
+            let bucket = usize::from(self.hot[idx].owner_pid) & (OWNER_BUCKETS - 1);
+            let prev = self.cold[idx].prev_sibling;
+            let next_sib = self.cold[idx].next_sibling;
+            if prev != NO_SIBLING {
+                self.cold[usize::from(prev)].next_sibling = next_sib;
+            } else if self.owner_heads[bucket] == idx as u16 {
+                self.owner_heads[bucket] = next_sib;
+            }
+            if next_sib != NO_SIBLING {
+                self.cold[usize::from(next_sib)].prev_sibling = prev;
+            }
             self.hot[idx].state = zombie;
             let _ = self.draining_bits.clear(idx);
             self.draining_count = self.draining_count.saturating_sub(1);
             let _ = self.live_bits.clear(idx);
             self.live_count = self.live_count.saturating_sub(1);
-            self.cold[idx] = ColdTcbMeta::default();
+            self.cold[idx] = ColdTcbMeta {
+                prev_sibling: NO_SIBLING,
+                next_sibling: NO_SIBLING,
+                ..ColdTcbMeta::default()
+            };
 
             match self.hot[idx].generation.checked_add(1) {
                 Some(next_gen) => {

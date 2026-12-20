@@ -9,7 +9,7 @@ use os_abi::constants::{
 use os_abi::device_abi::{
     DeviceDescV2, DriverBindPlanV2, DriverClassId, DriverClassManagerPort, DriverMatchRuleV2,
 };
-use os_abi::driver_ports::BoundDeviceTable;
+use os_abi::driver_ports::{BoundDeviceTable, ClassBindProfile, DriverIdAllocator};
 use os_abi::error::KernelErrorCode;
 use os_abi::service_channel::ServiceChannelDescV2;
 use os_abi::thread_abi::TaskPlacementClass;
@@ -62,6 +62,7 @@ pub fn default_fw_platform_match_rules(image_hash_prefix: u64) -> [DriverMatchRu
 /// Reference Open Driver Class Manager #3: Non-TCB Firmware & Platform (`FIRMWARE_PLATFORM`).
 #[derive(Debug, Clone)]
 pub struct PlatformClassManager<const MAX_DEVS: usize = 8> {
+    id_alloc: DriverIdAllocator,
     bound: BoundDeviceTable<u16, MAX_DEVS>,
 }
 
@@ -74,7 +75,17 @@ impl<const MAX_DEVS: usize> Default for PlatformClassManager<MAX_DEVS> {
 impl<const MAX_DEVS: usize> PlatformClassManager<MAX_DEVS> {
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_id_allocator(DriverIdAllocator::new(
+            3001,
+            (DOMAIN_FIRMWARE as u32) * 100,
+            1000,
+        ))
+    }
+
+    #[must_use]
+    pub const fn with_id_allocator(id_alloc: DriverIdAllocator) -> Self {
         Self {
+            id_alloc,
             bound: BoundDeviceTable::new(0),
         }
     }
@@ -97,38 +108,32 @@ impl<const MAX_DEVS: usize> PlatformClassManager<MAX_DEVS> {
     }
 }
 
+const PLATFORM_BIND_PROFILE: ClassBindProfile = ClassBindProfile {
+    class_id: DriverClassId::FIRMWARE_PLATFORM,
+    placement: TaskPlacementClass::BackgroundMaintenance,
+    min_dma_mb: 0,
+    min_bar0_len: 0,
+    forbid_dma: true,
+    require_pasid: false,
+};
+
 impl<const MAX_DEVS: usize> DriverClassManagerPort for PlatformClassManager<MAX_DEVS> {
     fn class_id(&self) -> DriverClassId {
         DriverClassId::FIRMWARE_PLATFORM
     }
 
+    fn display_name(&self) -> &'static str {
+        "FW-PLAT"
+    }
+
     fn build_bind_plan(
-        &self,
+        &mut self,
         dev: &DeviceDescV2,
         rule: &DriverMatchRuleV2,
     ) -> Result<DriverBindPlanV2, KernelErrorCode> {
         // Least privilege: firmware/platform drivers run on E-cores with ZERO DMA & ZERO PASID.
-        Ok(DriverBindPlanV2 {
-            device_uid: dev.device_uid,
-            rule_id: rule.rule_id,
-            class_id: DriverClassId::FIRMWARE_PLATFORM.0,
-            placement_class: TaskPlacementClass::BackgroundMaintenance as u8,
-            requested_pasid_flag: 0,
-            domain_id: u32::from(DOMAIN_FIRMWARE)
-                .saturating_mul(100)
-                .saturating_add(dev.device_uid & 0x3F),
-            service_id: rule
-                .service_id_hint
-                .max(1000)
-                .saturating_add(dev.device_uid & 0x3F),
-            irq_line: dev.irq_hint,
-            requested_dma_bytes: 0,
-            bar0_phys: dev.bar0_phys,
-            bar0_len: dev.bar0_len,
-            requested_pasid: 0,
-            ..DriverBindPlanV2::empty()
-        }
-        .seal())
+        self.id_alloc
+            .build_standard_bind_plan(&PLATFORM_BIND_PROFILE, dev, rule, 0)
     }
 
     fn on_bound(

@@ -7,8 +7,8 @@
 
 use os_abi::constants::{DEP_GRAPH_MAX_DEPTH, DEP_GRAPH_MAX_EDGES, DEP_GRAPH_MAX_NODES};
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::copy_fixed_ascii;
 use os_abi::operation_abi::{DependencyNodeState, ResourceKind};
+use os_abi::utf8::copy_fixed_utf8;
 
 /// One deduplicated dependency node in a bounded resolution graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +52,7 @@ impl DepNode {
         optional: bool,
         label: &str,
     ) -> Self {
-        let (label_buf, label_len) = copy_fixed_ascii::<32>(label);
+        let (label_buf, label_len) = copy_fixed_utf8::<32>(label);
         Self {
             kind,
             resource_id,
@@ -239,53 +239,19 @@ impl<const NODES: usize, const EDGES: usize> DependencyGraph<NODES, EDGES> {
                 .ok_or(KernelErrorCode::QuotaExceeded)?;
         }
 
-        let mut queue = [0u8; NODES];
-        let mut depth = [1u8; NODES];
-        let mut q_head = 0usize;
-        let mut q_tail = 0usize;
-        for (i, &deg) in indegree.iter().enumerate().take(self.node_count) {
-            if deg == 0 {
-                queue[q_tail] = i as u8;
-                q_tail += 1;
-            }
-        }
-
-        let mut topo_order = [0u8; NODES];
-        let mut emitted = 0usize;
-        let mut max_depth = 1u8;
-        while q_head < q_tail {
-            let cur = queue[q_head];
-            q_head += 1;
-            topo_order[emitted] = cur;
-            emitted += 1;
-            let cur_d = depth[usize::from(cur)];
-            if cur_d > max_depth {
-                max_depth = cur_d;
-            }
-            if cur_d > DEP_GRAPH_MAX_DEPTH {
-                return Err(KernelErrorCode::Overrun);
-            }
-            for e in &self.edges[..self.edge_count] {
-                if e.from_idx == cur {
-                    let to = usize::from(e.to_idx);
-                    let cand_d = cur_d.saturating_add(1);
-                    if cand_d > depth[to] {
-                        depth[to] = cand_d;
-                    }
-                    if depth[to] > DEP_GRAPH_MAX_DEPTH {
-                        return Err(KernelErrorCode::Overrun);
-                    }
-                    indegree[to] = indegree[to].saturating_sub(1);
-                    if indegree[to] == 0 {
-                        queue[q_tail] = e.to_idx;
-                        q_tail += 1;
+        let (topo_order, emitted, max_depth) = crate::kahn::kahn_topo_sort(
+            self.node_count,
+            indegree,
+            DEP_GRAPH_MAX_DEPTH,
+            |cur, emit| {
+                let cur_u8 = cur as u8;
+                for e in &self.edges[..self.edge_count] {
+                    if e.from_idx == cur_u8 {
+                        emit(usize::from(e.to_idx));
                     }
                 }
-            }
-        }
-        if emitted != self.node_count {
-            return Err(KernelErrorCode::InvalidRequest);
-        }
+            },
+        )?;
 
         let mut blockers = [const { DepBlocker::empty() }; NODES];
         let mut blocker_count = 0usize;
@@ -316,7 +282,7 @@ impl<const NODES: usize, const EDGES: usize> DependencyGraph<NODES, EDGES> {
                         b.label = n.label;
                         b.label_len = n.label_len;
                     } else {
-                        let (hbuf, hlen) = copy_fixed_ascii::<32>("<hidden-dependency>");
+                        let (hbuf, hlen) = copy_fixed_utf8::<32>("<hidden-dependency>");
                         b.label = hbuf;
                         b.label_len = hlen;
                     }
@@ -336,87 +302,4 @@ impl<const NODES: usize, const EDGES: usize> DependencyGraph<NODES, EDGES> {
             optional_degraded_count,
         })
     }
-}
-
-/// Build the canonical `workspace.activate` dependency graph (`build-only` vs `vm-debug`),
-/// independently exposing `Missing(qemu)` and `ApprovalRequired(virt)` blocking nodes.
-pub fn build_workspace_activate_graph(
-    vm_debug_profile: bool,
-    has_qemu: bool,
-    has_virt_approval: bool,
-) -> Result<DependencyGraph<16, 24>, KernelErrorCode> {
-    let mut g: DependencyGraph<16, 24> = DependencyGraph::new();
-    let root = g.add_or_dedup_node(DepNode::new(
-        ResourceKind::Workspace,
-        1,
-        1,
-        1,
-        DependencyNodeState::Ready,
-        false,
-        "workspace:kernel-dev",
-    ))?;
-    let rust = g.add_or_dedup_node(DepNode::new(
-        ResourceKind::Service,
-        10,
-        1,
-        1,
-        DependencyNodeState::Ready,
-        false,
-        "toolchain:rust-1.89",
-    ))?;
-    let target = g.add_or_dedup_node(DepNode::new(
-        ResourceKind::Service,
-        11,
-        1,
-        1,
-        DependencyNodeState::Ready,
-        false,
-        "target:x86_64-unknown-none",
-    ))?;
-    let vol = g.add_or_dedup_node(DepNode::new(
-        ResourceKind::Volume,
-        20,
-        1,
-        1,
-        DependencyNodeState::Ready,
-        false,
-        "volume:workspace-src",
-    ))?;
-    g.add_edge(root, rust, 1, true)?;
-    g.add_edge(root, target, 1, true)?;
-    g.add_edge(root, vol, 1, true)?;
-
-    if vm_debug_profile {
-        let qemu_state = if has_qemu {
-            DependencyNodeState::Ready
-        } else {
-            DependencyNodeState::Missing
-        };
-        let virt_state = if has_virt_approval {
-            DependencyNodeState::Ready
-        } else {
-            DependencyNodeState::ApprovalRequired
-        };
-        let qemu = g.add_or_dedup_node(DepNode::new(
-            ResourceKind::Service,
-            30,
-            1,
-            2,
-            qemu_state,
-            false,
-            "tool:qemu-system-x86_64",
-        ))?;
-        let virt = g.add_or_dedup_node(DepNode::new(
-            ResourceKind::Service,
-            31,
-            1,
-            3,
-            virt_state,
-            false,
-            "cap:hw-virtualization",
-        ))?;
-        g.add_edge(root, qemu, 1, true)?;
-        g.add_edge(root, virt, 1, true)?;
-    }
-    Ok(g)
 }

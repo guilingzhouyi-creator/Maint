@@ -6,8 +6,8 @@
 //!   and sets `STREAM_FLAG_BACKPRESSURE_DROPPED` so high-rate floods NEVER freeze the console.
 //! - Supports Ring 1 governance watchdog `emit_rerender_epoch` recovery signals.
 
-use os_abi::codec::wrap_ring_index;
 use os_abi::error::KernelErrorCode;
+use os_abi::fixed_ring::FixedRing;
 use os_abi::operation_abi::{DataFreshness, ProcessRealm};
 use os_abi::stream_abi::{
     STREAM_CHUNK_MAX_BYTES, STREAM_FLAG_BACKPRESSURE_DROPPED, STREAM_FLAG_RERENDER_EPOCH,
@@ -78,13 +78,11 @@ pub struct StreamEmitSpec<'a> {
 /// Bounded zero-heap SPSC streaming ring (`SLOTS` power-of-two, e.g. `32`).
 #[derive(Debug, Clone)]
 pub struct OutputStreamRing<const SLOTS: usize = STREAM_RING_DEFAULT_SLOTS> {
-    head: usize,
-    len: usize,
     next_chunk_seq: u32,
     dropped_chunks_total: u32,
     render_epoch: u32,
     mode: StreamBackpressureMode,
-    slots: [StreamChunkSlot; SLOTS],
+    ring: FixedRing<StreamChunkSlot, SLOTS>,
 }
 
 impl<const SLOTS: usize> Default for OutputStreamRing<SLOTS> {
@@ -96,28 +94,25 @@ impl<const SLOTS: usize> Default for OutputStreamRing<SLOTS> {
 impl<const SLOTS: usize> OutputStreamRing<SLOTS> {
     #[must_use]
     pub const fn new(mode: StreamBackpressureMode) -> Self {
-        assert!(SLOTS > 0 && SLOTS.is_power_of_two());
         Self {
-            head: 0,
-            len: 0,
             next_chunk_seq: 1,
             dropped_chunks_total: 0,
             render_epoch: 1,
             mode,
-            slots: [const { StreamChunkSlot::empty() }; SLOTS],
+            ring: FixedRing::new_filled(StreamChunkSlot::empty()),
         }
     }
 
     #[inline(always)]
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.len
+        self.ring.len()
     }
 
     #[inline(always)]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
+        self.ring.is_empty()
     }
 
     #[inline(always)]
@@ -145,14 +140,13 @@ impl<const SLOTS: usize> OutputStreamRing<SLOTS> {
     /// Push one streaming chunk. Under `DropOldestWithGapMarker`, never blocks or fails when full.
     pub fn push_chunk(&mut self, spec: &StreamEmitSpec<'_>) -> Result<u32, KernelErrorCode> {
         let mut flags = spec.flags;
-        if self.len >= SLOTS {
+        if self.ring.is_full() {
             match self.mode {
                 StreamBackpressureMode::BlockBounded => {
                     return Err(KernelErrorCode::BackpressureFull);
                 }
                 StreamBackpressureMode::DropOldestWithGapMarker => {
-                    self.head = wrap_ring_index::<SLOTS>(self.head + 1);
-                    self.len -= 1;
+                    let _ = self.ring.drop_oldest();
                     self.dropped_chunks_total = self.dropped_chunks_total.saturating_add(1);
                     flags |= STREAM_FLAG_BACKPRESSURE_DROPPED;
                 }
@@ -160,11 +154,7 @@ impl<const SLOTS: usize> OutputStreamRing<SLOTS> {
         }
         let seq = self.next_chunk_seq;
         self.next_chunk_seq = self.next_chunk_seq.saturating_add(1);
-        let tail = wrap_ring_index::<SLOTS>(self.head + self.len);
         let copy_len = spec.payload.len().min(STREAM_CHUNK_MAX_BYTES);
-        let mut payload = [0u8; STREAM_CHUNK_MAX_BYTES];
-        payload[..copy_len].copy_from_slice(&spec.payload[..copy_len]);
-
         let header = StreamChunkHeaderV2 {
             magic: 0,
             abi_version: 0,
@@ -190,8 +180,14 @@ impl<const SLOTS: usize> OutputStreamRing<SLOTS> {
         }
         .seal();
 
-        self.slots[tail] = StreamChunkSlot { header, payload };
-        self.len += 1;
+        if let Ok(slot) = self.ring.push_slot_mut() {
+            let prev_len = usize::from(slot.header.payload_len).min(STREAM_CHUNK_MAX_BYTES);
+            slot.header = header;
+            slot.payload[..copy_len].copy_from_slice(&spec.payload[..copy_len]);
+            if prev_len > copy_len {
+                slot.payload[copy_len..prev_len].fill(0);
+            }
+        }
         Ok(seq)
     }
 
@@ -206,9 +202,10 @@ impl<const SLOTS: usize> OutputStreamRing<SLOTS> {
         self.mode = StreamBackpressureMode::DropOldestWithGapMarker;
         self.render_epoch = self.render_epoch.saturating_add(1);
         if purge_backlog {
-            self.dropped_chunks_total = self.dropped_chunks_total.saturating_add(self.len as u32);
-            self.head = 0;
-            self.len = 0;
+            self.dropped_chunks_total = self
+                .dropped_chunks_total
+                .saturating_add(self.ring.len() as u32);
+            self.ring.clear();
         }
         let _ = self.push_chunk(&StreamEmitSpec {
             stream_id: 0,
@@ -228,12 +225,6 @@ impl<const SLOTS: usize> OutputStreamRing<SLOTS> {
 
     /// Pop the next sealed chunk in FIFO order.
     pub fn pop_chunk(&mut self) -> Option<StreamChunkSlot> {
-        if self.len == 0 {
-            return None;
-        }
-        let item = self.slots[self.head];
-        self.head = wrap_ring_index::<SLOTS>(self.head + 1);
-        self.len -= 1;
-        Some(item)
+        self.ring.pop()
     }
 }

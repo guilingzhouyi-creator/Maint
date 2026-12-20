@@ -13,7 +13,7 @@ use os_abi::constants::{
     UI_CONSOLE_CANCEL_MSG,
 };
 use os_abi::idl::{IdlCellV2, IdlColumnDescV2, IdlResultTableV2};
-use os_abi::input_abi::{KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2};
+use os_abi::input_abi::{KeyActionV2, KeyEventV2, serial_byte_to_key_event};
 
 use crate::console::{
     ConsoleParseError, MAX_CONSOLE_LINE_BYTES, ParsedIdlInvocation, parse_idl_command,
@@ -80,53 +80,13 @@ impl<const COLS: usize, const ROWS: usize> HeadlessConsoleSession<COLS, ROWS> {
 
     #[must_use]
     pub fn input_str(&self) -> &str {
-        core::str::from_utf8(&self.input_buf[..self.input_len]).unwrap_or("")
+        os_abi::utf8::str_from_fixed(&self.input_buf, self.input_len)
     }
 
-    /// Project a typed COM1 serial byte onto [`KeyEventV2`].
+    /// Project a typed COM1 serial byte onto [`KeyEventV2`] via `os_abi` SSOT.
     pub fn feed_serial_byte(&mut self, byte: u8, now_tick: u64) -> ConsoleLoopEvent {
-        let ev = match byte {
-            b'\r' | b'\n' => KeyEventV2::new(
-                KeyCodeV2(KEY_ENTER),
-                KeyActionV2::Press,
-                KeyModifiersV2(0),
-                u32::from(b'\n'),
-                1,
-                now_tick,
-            ),
-            0x08 | 0x7F => KeyEventV2::new(
-                KeyCodeV2(KEY_BACKSPACE),
-                KeyActionV2::Press,
-                KeyModifiersV2(0),
-                0,
-                1,
-                now_tick,
-            ),
-            b'\t' => KeyEventV2::new(
-                KeyCodeV2(KEY_TAB),
-                KeyActionV2::Press,
-                KeyModifiersV2(0),
-                u32::from(b'\t'),
-                1,
-                now_tick,
-            ),
-            0x03 => KeyEventV2::new(
-                KeyCodeV2(46),
-                KeyActionV2::Press,
-                KeyModifiersV2(KEY_MOD_CTRL),
-                u32::from(b'c'),
-                1,
-                now_tick,
-            ),
-            0x20..=0x7E => KeyEventV2::new(
-                KeyCodeV2(0),
-                KeyActionV2::Press,
-                KeyModifiersV2(0),
-                u32::from(byte),
-                1,
-                now_tick,
-            ),
-            _ => return ConsoleLoopEvent::NoOp,
+        let Some(ev) = serial_byte_to_key_event(byte, 1, now_tick) else {
+            return ConsoleLoopEvent::NoOp;
         };
         self.feed_key_event(ev)
     }

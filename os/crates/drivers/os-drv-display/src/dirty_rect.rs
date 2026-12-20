@@ -64,14 +64,22 @@ impl<const N: usize> DamageCoalescer<N> {
         if clipped.is_empty() {
             return;
         }
-        let mut i = 0usize;
-        while i < self.len {
-            if self.rects[i].touches_or_overlaps(clipped) {
-                self.rects[i] = self.rects[i].union(clipped);
+        if self.len > 0 {
+            let last = self.len - 1;
+            if self.rects[last].touches_or_overlaps(clipped) {
+                self.rects[last] = self.rects[last].union(clipped);
                 self.total_merged = self.total_merged.saturating_add(1);
                 return;
             }
-            i += 1;
+            let mut i = 0usize;
+            while i < last {
+                if self.rects[i].touches_or_overlaps(clipped) {
+                    self.rects[i] = self.rects[i].union(clipped);
+                    self.total_merged = self.total_merged.saturating_add(1);
+                    return;
+                }
+                i += 1;
+            }
         }
         if self.len < N {
             self.rects[self.len] = clipped;
@@ -93,11 +101,7 @@ impl<const N: usize> DamageCoalescer<N> {
     /// Drain all pending coalesced dirty rectangles into `out`, returning the count copied.
     pub fn drain_into(&mut self, out: &mut [DirtyRectV2]) -> usize {
         let take = self.len.min(out.len());
-        let mut i = 0usize;
-        while i < take {
-            out[i] = self.rects[i];
-            i += 1;
-        }
+        out[..take].copy_from_slice(&self.rects[..take]);
         self.len = 0;
         take
     }

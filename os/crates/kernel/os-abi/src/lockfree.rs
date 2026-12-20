@@ -4,7 +4,45 @@
 //! - [`SeqLockWords`]: cache-line-aligned double-checked atomic-word SeqLock with zero reader RMWs,
 //!   zero cache-line bouncing across SMP readers, and 100% UB-free safe atomics (Miri-clean).
 
+use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU64, Ordering, fence};
+
+use crate::bitset_pool::valid_mask_u64;
+
+/// 64-byte cache-line-isolated wrapper preventing SMP false sharing (`#![forbid(unsafe_code)]`).
+#[repr(C, align(64))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CachePadded<T>(pub T);
+
+impl<T> CachePadded<T> {
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(value: T) -> Self {
+        Self(value)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T> Deref for CachePadded<T> {
+    type Target = T;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for CachePadded<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 /// Cache-line-isolated 64-slot lock-free bitmask pool (`O(1)` claim via `trailing_zeros`).
 #[repr(C, align(64))]
@@ -19,13 +57,7 @@ impl AtomicBitPool64 {
     #[must_use]
     pub const fn new_all_free(capacity: usize) -> Self {
         let cap = if capacity > 64 { 64 } else { capacity };
-        let mask = if cap == 64 {
-            u64::MAX
-        } else if cap == 0 {
-            0
-        } else {
-            (1u64 << cap) - 1
-        };
+        let mask = valid_mask_u64(cap);
         Self {
             free_mask: AtomicU64::new(mask),
             capacity: cap as u8,
@@ -187,6 +219,8 @@ impl<const W: usize> SeqLockWords<W> {
 }
 
 const _: () = {
+    assert!(core::mem::align_of::<CachePadded<u8>>() == 64);
+    assert!(core::mem::size_of::<CachePadded<u8>>() == 64);
     assert!(core::mem::align_of::<AtomicBitPool64>() == 64);
     assert!(core::mem::align_of::<SeqLockWords<4>>() == 64);
 };

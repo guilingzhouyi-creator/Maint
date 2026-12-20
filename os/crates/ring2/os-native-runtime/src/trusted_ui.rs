@@ -1,8 +1,8 @@
 //! Trusted Path anti-enter-trap approval dialog, Focus-Free parallel edit locks, and
 //! zero-heap fixed-ring GOP rescue frontend (`trusted_ui`).
 
-use os_abi::codec::wrap_ring_index;
 use os_abi::error::KernelErrorCode;
+use os_abi::fixed_ring::FixedRing;
 use os_abi::rescue_port::{RESCUE_MAX_FRAME_BYTES, RescueTransportPort};
 use os_svc_compositor::FocusLeaseTable;
 
@@ -105,14 +105,25 @@ impl FocusFreeWorkspace {
     }
 }
 
-/// Zero-heap fixed-capacity rescue frame ring (`CAP` power of two).
+#[derive(Debug, Clone, Copy)]
+struct RescueFrameSlot {
+    buf: [u8; RESCUE_MAX_FRAME_BYTES],
+    len: u16,
+}
+
+impl RescueFrameSlot {
+    const fn empty() -> Self {
+        Self {
+            buf: [0u8; RESCUE_MAX_FRAME_BYTES],
+            len: 0,
+        }
+    }
+}
+
+/// Zero-heap fixed-capacity rescue frame ring (`CAP` power of two) backed by `os_abi::FixedRing`.
 #[derive(Debug, Clone)]
 struct FixedFrameRing<const CAP: usize> {
-    bufs: [[u8; RESCUE_MAX_FRAME_BYTES]; CAP],
-    lens: [u16; CAP],
-    head: usize,
-    tail: usize,
-    count: usize,
+    ring: FixedRing<RescueFrameSlot, CAP>,
 }
 
 impl<const CAP: usize> Default for FixedFrameRing<CAP> {
@@ -124,11 +135,7 @@ impl<const CAP: usize> Default for FixedFrameRing<CAP> {
 impl<const CAP: usize> FixedFrameRing<CAP> {
     const fn new() -> Self {
         Self {
-            bufs: [[0u8; RESCUE_MAX_FRAME_BYTES]; CAP],
-            lens: [0u16; CAP],
-            head: 0,
-            tail: 0,
-            count: 0,
+            ring: FixedRing::new_filled(RescueFrameSlot::empty()),
         }
     }
 
@@ -136,27 +143,24 @@ impl<const CAP: usize> FixedFrameRing<CAP> {
         if frame.is_empty() || frame.len() > RESCUE_MAX_FRAME_BYTES {
             return Err(KernelErrorCode::InvalidLength);
         }
-        if self.count >= CAP {
-            return Err(KernelErrorCode::BackpressureFull);
-        }
-        self.bufs[self.tail][..frame.len()].copy_from_slice(frame);
-        self.lens[self.tail] = frame.len() as u16;
-        self.tail = wrap_ring_index::<CAP>(self.tail + 1);
-        self.count += 1;
-        Ok(())
+        let mut slot = RescueFrameSlot::empty();
+        slot.buf[..frame.len()].copy_from_slice(frame);
+        slot.len = frame.len() as u16;
+        self.ring.push(slot)
     }
 
     fn pop_into(&mut self, out: &mut [u8]) -> Result<Option<usize>, KernelErrorCode> {
-        if self.count == 0 {
+        let Some(front) = self.ring.peek() else {
             return Ok(None);
-        }
-        let len = usize::from(self.lens[self.head]);
+        };
+        let len = usize::from(front.len);
         if len > out.len() {
             return Err(KernelErrorCode::BufferTooSmall);
         }
-        out[..len].copy_from_slice(&self.bufs[self.head][..len]);
-        self.head = wrap_ring_index::<CAP>(self.head + 1);
-        self.count -= 1;
+        let Some(slot) = self.ring.pop() else {
+            return Ok(None);
+        };
+        out[..len].copy_from_slice(&slot.buf[..len]);
         Ok(Some(len))
     }
 }

@@ -20,7 +20,7 @@ use os_tcb::objects::SchedulingContext;
 use os_tcb::sched::{
     DirectIpcScheduler, DualBandPick, DualBandScheduler, EevdfRunQueue, EevdfTaskSpec,
     EevdfTaskState, IpcTcbMeta, NICE_ZERO_IDX, PerCpuRunQueue, RefillEntry, RefillQueue,
-    SwitchDecision, TcbSchedState, TlbShootdownBatcher, VSpaceActiveMask,
+    SwitchDecision, TcbSchedState, TlbShootdownAck, TlbShootdownBatcher, VSpaceActiveMask,
 };
 
 const fn build_static_manifest_index() -> Result<ConstManifestIndex<4>, KernelErrorCode> {
@@ -187,15 +187,17 @@ fn stage_w3_local_spsc_and_soa_cnode_bulk_subtree_revoke() {
     }
 }
 
-struct MockSchedArch {
+struct MockSchedArch<'a> {
     active_ticks: u64,
     sleep_ticks: u64,
     tlb_calls: u32,
     ipis: [u16; 16],
     ipi_count: usize,
+    ack: Option<&'a TlbShootdownAck>,
+    drop_ack_cpu: Option<u16>,
 }
 
-impl MockSchedArch {
+impl<'a> MockSchedArch<'a> {
     fn new(active_ticks: u64, sleep_ticks: u64) -> Self {
         Self {
             active_ticks,
@@ -203,11 +205,13 @@ impl MockSchedArch {
             tlb_calls: 0,
             ipis: [0; 16],
             ipi_count: 0,
+            ack: None,
+            drop_ack_cpu: None,
         }
     }
 }
 
-impl ArchPort for MockSchedArch {
+impl ArchPort for MockSchedArch<'_> {
     type Error = KernelErrorCode;
     fn zero_frame(&mut self, _: FrameId) -> Result<(), Self::Error> {
         Ok(())
@@ -266,6 +270,11 @@ impl ArchPort for MockSchedArch {
         if self.ipi_count < self.ipis.len() {
             self.ipis[self.ipi_count] = target_cpu;
             self.ipi_count += 1;
+        }
+        if let Some(ack) = self.ack
+            && self.drop_ack_cpu != Some(target_cpu)
+        {
+            ack.ack_cpu(target_cpu);
         }
     }
     fn fill_random(&mut self, out: &mut [u8]) -> Result<(), Self::Error> {
@@ -378,28 +387,45 @@ fn stage_w4_o1_mcs_runqueue_direct_ipc_and_coalesced_tlb_shootdown() {
     assert_eq!(caller.state, TcbSchedState::Ready);
     assert_eq!(server.state, TcbSchedState::Faulted);
 
-    // 4. Coalesced TLB shootdown: 0 IPIs for local-only, 1 coalesced range, targeted remote IPIs.
+    // 4. Coalesced TLB shootdown: 0 IPIs for local-only, 1 coalesced range, targeted remote IPIs + ACK barrier.
+    let ack = TlbShootdownAck::new();
+    arch.ack = Some(&ack);
     let mut batcher: TlbShootdownBatcher<8> = TlbShootdownBatcher::new();
     assert!(batcher.queue_range(0x1000, 0x1000).is_ok());
     assert!(batcher.queue_range(0x2000, 0x1000).is_ok());
     assert_eq!(batcher.queued_ranges(), 1); // coalesced into [0x1000..0x3000)!
     let mut vmask = VSpaceActiveMask::new(VSpaceId(1), 7);
     assert!(vmask.mark_cpu_active(0).is_ok());
-    let Ok(r_local) = batcher.flush_batch(0, vmask, &mut arch) else {
+    let Ok(r_local) = batcher.flush_batch(0, vmask, &mut arch, &ack, 16) else {
         std::process::exit(101);
     };
     assert_eq!(r_local.ranges_flushed, 1);
     assert_eq!(r_local.remote_ipis_sent, 0);
+    assert_eq!(ack.epoch(), 0);
 
     assert!(vmask.mark_cpu_active(3).is_ok());
     assert!(vmask.mark_cpu_active(5).is_ok());
     assert!(batcher.queue_range(0x10_0000, 600 * 4096).is_ok()); // > 512 pages -> full ASID flush
-    let Ok(r_remote) = batcher.flush_batch(0, vmask, &mut arch) else {
+    let Ok(r_remote) = batcher.flush_batch(0, vmask, &mut arch, &ack, 16) else {
         std::process::exit(101);
     };
     assert!(r_remote.full_asid_flush);
     assert_eq!(r_remote.remote_ipis_sent, 2);
+    assert_eq!(ack.pending_mask(), 0);
+    assert_eq!(ack.epoch(), 1);
     assert_eq!(&arch.ipis[..2], &[3, 5]);
+
+    // Missing remote ACK MUST fail closed with Overrun (never claim safe frame reuse).
+    arch.drop_ack_cpu = Some(5);
+    assert!(batcher.queue_range(0x4000, 0x1000).is_ok());
+    assert_eq!(
+        batcher.flush_batch(0, vmask, &mut arch, &ack, 8),
+        Err(KernelErrorCode::Overrun)
+    );
+    assert_eq!(ack.pending_mask(), 1u64 << 5);
+    ack.ack_cpu(5);
+    assert_eq!(ack.pending_mask(), 0);
+    batcher.reset();
 
     // 5. FlatSlabArena O(1) alloc/free and generation ABA poisoning.
     let mut slab: os_tcb::slab::FlatSlabArena<u64, 8> = os_tcb::slab::FlatSlabArena::new(0);
@@ -874,4 +900,143 @@ fn hybrid_topology_capacity_eevdf_thread_arena_qsbr_and_domain_teardown_contract
     ring.leave_active_poll();
     assert!(!ring.is_active_poll());
     assert!(ring.arm_sleep_if_empty());
+}
+
+#[test]
+fn w2_numa_multi_donor_steal_eevdf_vlag_rebase_and_4ary_refill_heap() {
+    use os_abi::thread_abi::{SchedBandV2, TaskPlacementClass, ThreadSpawnDescV2};
+    use os_abi::topology::{
+        CPU_CORE_FLAG_ONLINE, CoreTopologyTable, CpuCoreClass, CpuCoreDescV2,
+        FULL_CORE_CAPACITY_1024,
+    };
+    use os_tcb::objects::SchedulingContext;
+    use os_tcb::sched::{
+        EevdfRunQueue, PerCpuRunQueue, RefillEntry, RefillQueue, ThreadArena, TopologySmpScheduler,
+    };
+
+    // 1. 3-tier NUMA topology: CPUs 0,1 (LLC 0, NUMA 0), CPU 2 (LLC 1, NUMA 0), CPU 3 (LLC 2, NUMA 1).
+    let mut topo = CoreTopologyTable::<8>::new();
+    for (cpu, llc, numa) in [(0u16, 0u8, 0u8), (1, 0, 0), (2, 1, 0), (3, 2, 1)] {
+        assert!(
+            topo.register_core(CpuCoreDescV2 {
+                logical_id: cpu,
+                flags: CPU_CORE_FLAG_ONLINE,
+                hw_cpu_id: u32::from(cpu),
+                core_class: CpuCoreClass::Performance as u8,
+                smt_rank: 0,
+                llc_cluster_id: llc,
+                numa_node_id: numa,
+                capacity_1024: FULL_CORE_CAPACITY_1024,
+                efficiency_1024: FULL_CORE_CAPACITY_1024,
+            })
+            .is_ok()
+        );
+    }
+    let smp = TopologySmpScheduler::new(topo);
+    // Mark CPU 0 & 1 busy -> preferred CPU 0 MUST pick CPU 2 (same NUMA 0) over CPU 3 (NUMA 1).
+    assert!(smp.set_cpu_idle(0, false).is_ok());
+    assert!(smp.set_cpu_idle(1, false).is_ok());
+    assert_eq!(
+        smp.select_target_cpu_hybrid(0, 0b1111, TaskPlacementClass::RtLatencyPinned),
+        Some(2)
+    );
+
+    // 2. Band-1 EEVDF cross-CPU stealing with vlag-conserving rebase across disparate clocks.
+    let mut fair_qs = [
+        EevdfRunQueue::<16>::new(),
+        EevdfRunQueue::<16>::new(),
+        EevdfRunQueue::<16>::new(),
+        EevdfRunQueue::<16>::new(),
+    ];
+    // Donor CPU 2 has min_vruntime around 100_000; Thief CPU 0 starts at 500.
+    assert!(fair_qs[2].enqueue(1, 20, 10, Some(100_000)).is_ok());
+    assert!(fair_qs[2].enqueue(2, 17, 10, Some(100_020)).is_ok());
+    assert!(fair_qs[2].enqueue(3, 23, 10, Some(100_060)).is_ok());
+    assert!(fair_qs[0].enqueue(4, 20, 10, Some(500)).is_ok());
+    let aff = [0b1111u64; 16];
+    let classes = [TaskPlacementClass::ThroughputCompute; 16];
+    let stolen = smp.try_steal_fair_hybrid(0, &mut fair_qs, &aff, &classes);
+    assert_eq!(stolen.map(|(d, _)| d), Some(2));
+    assert!(smp.steal_epoch(0) >= 1);
+    if let Some((_, tcb)) = stolen {
+        let vr_rebased = fair_qs[0].vruntime_of(tcb).unwrap_or(0);
+        // Rebased vruntime MUST be anchored near thief's clock (~500), never donor's 100_000!
+        assert!(vr_rebased < 2_000, "rebased vruntime was {vr_rebased}");
+    }
+
+    // 3. Multi-donor fallback: CPU 1 has 3 tasks pinned to CPU 1 only; CPU 2 has 2 movable tasks.
+    let mut rt_qs = [
+        PerCpuRunQueue::<16>::new(0),
+        PerCpuRunQueue::<16>::new(1),
+        PerCpuRunQueue::<16>::new(2),
+        PerCpuRunQueue::<16>::new(3),
+    ];
+    let mut rt_aff = [0b1111u64; 16];
+    rt_aff[1] = 1 << 1;
+    rt_aff[2] = 1 << 1;
+    rt_aff[3] = 1 << 1;
+    assert!(rt_qs[1].enqueue(1, 3, rt_aff[1], 0).is_ok());
+    assert!(rt_qs[1].enqueue(2, 3, rt_aff[2], 0).is_ok());
+    assert!(rt_qs[1].enqueue(3, 3, rt_aff[3], 0).is_ok());
+    assert!(rt_qs[2].enqueue(4, 3, rt_aff[4], 0).is_ok());
+    assert!(rt_qs[2].enqueue(5, 3, rt_aff[5], 0).is_ok());
+    // CPU 1 (same LLC) fails affinity filter -> thief CPU 0 MUST fall back to CPU 2 (same NUMA).
+    let stolen_rt = smp.try_steal_work_hybrid(0, &mut rt_qs, &rt_aff, &classes);
+    assert!(matches!(stolen_rt, Some((4 | 5, _, _, _))));
+
+    // 4. 4-ary min-heap RefillQueue maintains exact ascending deadline order on random inserts.
+    let mut rq = PerCpuRunQueue::<16>::new(0);
+    let mut scs = [SchedulingContext::new(1, 1, 10, 10, 0, 4)
+        .unwrap_or_else(|_| std::process::exit(101)); 16];
+    let mut heap: RefillQueue<16> = RefillQueue::new();
+    for (idx, tick) in [(1u16, 50u64), (2, 10), (3, 40), (4, 20), (5, 5), (6, 30)] {
+        assert!(
+            heap.schedule_refill(RefillEntry {
+                tcb_idx: idx,
+                prio: 4,
+                sc_idx: idx,
+                affinity_mask: 1,
+                next_refill_tick: tick,
+            })
+            .is_ok()
+        );
+    }
+    assert_eq!(heap.peek_earliest_tick(), Some(5));
+    assert_eq!(heap.drain_due_refills(15, &mut rq, &mut scs), 2); // ticks 5 and 10
+    assert_eq!(heap.peek_earliest_tick(), Some(20));
+    assert_eq!(heap.drain_due_refills(50, &mut rq, &mut scs), 4);
+    assert!(heap.is_empty());
+
+    // 5. Intrusive O(k) ThreadArena::drain_by_owner isolates owners across reaps & slot reuse.
+    let mut arena: ThreadArena<16> = ThreadArena::new();
+    let mut desc = ThreadSpawnDescV2 {
+        entry_rip: 0x0040_1000,
+        stack_top: 0x0050_0000,
+        tls_fs_base: 0x0060_0000,
+        affinity_mask: 0xF,
+        ipc_buffer_vaddr: 0x0070_0000,
+        owner_gen: 1,
+        slice_ticks: 10,
+        owner_pid: 7,
+        home_sc_idx: 0,
+        prio: 20,
+        nice_idx: 20,
+        placement_class: TaskPlacementClass::ThroughputCompute as u8,
+        sched_band: SchedBandV2::FairEevdf as u8,
+        home_cpu: 0,
+        flags: 0,
+        reserved0: 0,
+        reserved1: 0,
+    };
+    let h_a1 = arena.spawn(&desc).ok();
+    let h_a2 = arena.spawn(&desc).ok();
+    desc.owner_pid = 8;
+    let h_b1 = arena.spawn(&desc).ok();
+    assert!(h_a1.is_some() && h_a2.is_some() && h_b1.is_some());
+    assert_eq!(arena.drain_by_owner(7, 1, 5, 0), 2);
+    assert_eq!(arena.reap_ready(5), 2);
+    assert_eq!(arena.live_count(), 1);
+    assert_eq!(arena.drain_by_owner(8, 1, 6, 0), 1);
+    assert_eq!(arena.reap_ready(6), 1);
+    assert_eq!(arena.live_count(), 0);
 }

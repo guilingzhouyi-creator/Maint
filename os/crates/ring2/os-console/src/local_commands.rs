@@ -6,16 +6,17 @@ use os_abi::color_abi::{
     PAL_TOK_STRING,
 };
 use os_abi::constants::{
-    KEY_BACKSPACE, KEY_ENTER, KEY_MOD_CTRL, KEY_TAB, OP_CONSOLE_CLEAR, OP_CONSOLE_HELP,
-    OP_CONSOLE_THEME, OP_IDL_SCHEMA_LIST, OP_USER_JOB_CANCEL, OP_USER_JOBS_LIST,
+    OP_CONSOLE_CLEAR, OP_CONSOLE_HELP, OP_CONSOLE_THEME, OP_IDL_SCHEMA_LIST, OP_USER_JOB_CANCEL,
+    OP_USER_JOBS_LIST,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlCellV2, IdlColumnDescV2, IdlResultTableV2};
-use os_abi::input_abi::{KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2};
+use os_abi::idl::{IdlCellV2, IdlColumnDescV2, IdlFieldValue, IdlResultTableV2, IdlWireReader};
+use os_abi::input_abi::serial_byte_to_key_event;
 use os_abi::operation_abi::{CatalogEntryState, DataFreshness};
 use os_abi::stream_abi::{StreamChunkHeaderV2, StreamOriginBadge, StreamRenderHeartbeatV2};
+use os_abi::utf8::{copy_bytes_at, str_from_fixed};
 
-use crate::console::{ConsoleParseError, parse_ascii_u64};
+use crate::console::{ConsoleParseError, ParsedIdlInvocation};
 use crate::headless_session::ConsoleLoopEvent;
 use crate::interactive_console::InteractiveConsole;
 use crate::stream_consumer::StreamConsumeOutcome;
@@ -23,58 +24,10 @@ use crate::stream_consumer::StreamConsumeOutcome;
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
 {
-    /// Project a COM1 serial byte onto the identical hardware-neutral [`KeyEventV2`] path.
+    /// Project a COM1 serial byte onto the identical hardware-neutral [`KeyEventV2`] path (SSOT).
     pub fn feed_serial_byte(&mut self, byte: u8, now_tick: u64) -> ConsoleLoopEvent {
-        let ev = match byte {
-            b'\r' | b'\n' => KeyEventV2::new(
-                KeyCodeV2(KEY_ENTER),
-                KeyActionV2::Press,
-                KeyModifiersV2(0),
-                u32::from(b'\n'),
-                self.focus_generation,
-                now_tick,
-            ),
-            0x08 | 0x7F => KeyEventV2::new(
-                KeyCodeV2(KEY_BACKSPACE),
-                KeyActionV2::Press,
-                KeyModifiersV2(0),
-                0,
-                self.focus_generation,
-                now_tick,
-            ),
-            b'\t' => KeyEventV2::new(
-                KeyCodeV2(KEY_TAB),
-                KeyActionV2::Press,
-                KeyModifiersV2(0),
-                u32::from(b'\t'),
-                self.focus_generation,
-                now_tick,
-            ),
-            0x03 => KeyEventV2::new(
-                KeyCodeV2(46),
-                KeyActionV2::Press,
-                KeyModifiersV2(KEY_MOD_CTRL),
-                u32::from(b'c'),
-                self.focus_generation,
-                now_tick,
-            ),
-            0x0C => KeyEventV2::new(
-                KeyCodeV2(38),
-                KeyActionV2::Press,
-                KeyModifiersV2(KEY_MOD_CTRL),
-                u32::from(b'l'),
-                self.focus_generation,
-                now_tick,
-            ),
-            0x20..=0x7E => KeyEventV2::new(
-                KeyCodeV2(0),
-                KeyActionV2::Press,
-                KeyModifiersV2(0),
-                u32::from(byte),
-                self.focus_generation,
-                now_tick,
-            ),
-            _ => return ConsoleLoopEvent::NoOp,
+        let Some(ev) = serial_byte_to_key_event(byte, self.focus_generation, now_tick) else {
+            return ConsoleLoopEvent::NoOp;
         };
         self.feed_key_event(ev, now_tick)
     }
@@ -110,15 +63,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     ) {
         let mut tag_buf = [0u8; 64];
         let mut pos = badge.format_prefix(&mut tag_buf);
-        let sep = b" freshness=";
-        let sn = sep.len().min(tag_buf.len().saturating_sub(pos));
-        tag_buf[pos..pos + sn].copy_from_slice(&sep[..sn]);
-        pos += sn;
-        let fl = freshness.label().as_bytes();
-        let fn_len = fl.len().min(tag_buf.len().saturating_sub(pos));
-        tag_buf[pos..pos + fn_len].copy_from_slice(&fl[..fn_len]);
-        pos += fn_len;
-        let header_s = core::str::from_utf8(&tag_buf[..pos]).unwrap_or("[R1]");
+        pos = copy_bytes_at(&mut tag_buf, pos, b" freshness=");
+        pos = copy_bytes_at(&mut tag_buf, pos, freshness.label().as_bytes());
+        let header_s = str_from_fixed(&tag_buf, pos);
         let pal = if freshness.is_computable() {
             PAL_TOK_MUTED
         } else {
@@ -162,16 +109,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 }
                 let mut line_buf = [0u8; 128];
                 let mut pos = header.origin_badge().format_prefix(&mut line_buf);
-                if pos < line_buf.len() {
-                    line_buf[pos] = b' ';
-                    pos += 1;
-                }
-                let plen = usize::from(header.payload_len)
-                    .min(payload.len())
-                    .min(line_buf.len().saturating_sub(pos));
-                line_buf[pos..pos + plen].copy_from_slice(&payload[..plen]);
-                pos += plen;
-                let text = core::str::from_utf8(&line_buf[..pos]).unwrap_or("");
+                pos = copy_bytes_at(&mut line_buf, pos, b" ");
+                let plen = usize::from(header.payload_len).min(payload.len());
+                pos = copy_bytes_at(&mut line_buf, pos, &payload[..plen]);
+                let text = str_from_fixed(&line_buf, pos);
                 let pal = if rerender_triggered {
                     PAL_TOK_COMMAND
                 } else {
@@ -216,13 +157,14 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.finish_active_job(0);
     }
 
-    /// Execute Ring 2 local console / user-job built-ins, returning `true` if handled locally.
+    /// Execute Ring 2 local console / user-job built-ins by decoding validated IDL wire args
+    /// (zero raw CLI string re-splitting), returning `true` if handled locally.
     pub(crate) fn try_handle_local_builtin(
         &mut self,
-        op_id: u32,
-        source_line: &str,
+        inv: &ParsedIdlInvocation,
         now_tick: u64,
     ) -> bool {
+        let op_id = inv.header.operation_id;
         if op_id == OP_CONSOLE_CLEAR {
             self.active_pipe_stages = None;
             self.finish_active_job(0);
@@ -231,9 +173,23 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         }
         if op_id == OP_CONSOLE_THEME {
             self.active_pipe_stages = None;
-            if let Some(theme_arg) = source_line.split("--name").nth(1) {
-                let name = theme_arg.trim();
-                if let Some(preset) = ConsoleThemePreset::from_name_bytes(name.as_bytes()) {
+            let plen = inv.payload_len.min(self.wire_scratch.len());
+            let mut preset_match = None;
+            let mut saw_name = false;
+            if let Ok(mut reader) = IdlWireReader::new(&inv.header, &self.wire_scratch[..plen], &[])
+            {
+                while let Ok(Some(f)) = reader.next_field() {
+                    if f.field_id == 1
+                        && let IdlFieldValue::Utf8(name) = f.value
+                    {
+                        saw_name = true;
+                        preset_match = ConsoleThemePreset::from_name_bytes(name.trim().as_bytes());
+                        break;
+                    }
+                }
+            }
+            if saw_name {
+                if let Some(preset) = preset_match {
                     self.set_theme_preset(preset);
                     self.push_status_line(preset.name(), PAL_TOK_PARAM);
                 } else {
@@ -255,18 +211,24 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         }
         if op_id == OP_USER_JOB_CANCEL {
             self.active_pipe_stages = None;
-            let mut ok = false;
-            if let Some(arg) = source_line.split("--job-id").nth(1) {
-                let tok = arg.trim().split(' ').next().unwrap_or("");
-                if let Some(jid) = parse_ascii_u64(tok.as_bytes())
-                    && self
-                        .user_procmgr
-                        .cancel_job(self.active_session_id, jid as u32, now_tick)
-                        .is_ok()
-                {
-                    ok = true;
+            let plen = inv.payload_len.min(self.wire_scratch.len());
+            let mut jid_opt = None;
+            if let Ok(mut reader) = IdlWireReader::new(&inv.header, &self.wire_scratch[..plen], &[])
+            {
+                while let Ok(Some(f)) = reader.next_field() {
+                    if f.field_id == 1
+                        && let IdlFieldValue::U64(jid) = f.value
+                    {
+                        jid_opt = Some(jid);
+                        break;
+                    }
                 }
             }
+            let ok = jid_opt.is_some_and(|jid| {
+                self.user_procmgr
+                    .cancel_job(self.active_session_id, jid as u32, &mut (), now_tick)
+                    .is_ok()
+            });
             if ok {
                 self.push_status_line("RING 2 USER JOB CANCELLED", PAL_TOK_PARAM);
                 self.finish_active_job(0);

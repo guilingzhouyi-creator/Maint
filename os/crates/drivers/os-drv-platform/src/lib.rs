@@ -15,4 +15,4 @@ pub mod class_mgr;
 pub mod host_loop;
 
 pub use class_mgr::{PlatformClassManager, default_fw_platform_match_rules};
-pub use host_loop::{FirmwarePlatformOp, FirmwarePlatformReq, PlatformDriverHost};
+pub use host_loop::{FirmwarePlatformReq, PlatformDriverHost, PlatformOpId};

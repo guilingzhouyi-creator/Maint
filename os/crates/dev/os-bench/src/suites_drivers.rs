@@ -12,7 +12,7 @@ use os_abi::firmware_abi::{FirmwareNodeDescV2, FirmwareNodeKind};
 use os_abi::passthrough_abi::{DmaWindowTable, PassthroughMode};
 use os_arch_x86_64::acpi::{McfgSegment, emit_firmware_nodes, parse_fadt, parse_hpet, parse_tpm2};
 use os_arch_x86_64::pci::{PciEcamReadPort, scan_mcfg_segment_readonly};
-use os_drv_platform::{FirmwarePlatformOp, FirmwarePlatformReq, PlatformDriverHost};
+use os_drv_platform::{FirmwarePlatformReq, PlatformDriverHost, PlatformOpId};
 use os_svc_devmgr::{DeviceProber, DriverMatchTable, SliceBusEnumerator};
 use os_tcb::objects::{DriverPassthroughTable, FirmwareInventoryTable};
 
@@ -346,7 +346,7 @@ pub fn append_driver_tier_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), 
         .map_err(|e| format!("fw_loop: {e:?}"))?;
     let fw_req = FirmwarePlatformReq {
         revocation_epoch: 1,
-        op: FirmwarePlatformOp::ReadThermalTelemetry,
+        op: PlatformOpId::READ_THERMAL_TELEMETRY,
         sample_value: 72_000,
         payload_bytes: 0,
     };

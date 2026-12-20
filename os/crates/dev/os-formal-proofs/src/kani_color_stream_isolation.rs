@@ -983,9 +983,11 @@ pub fn proof_ring1_approval_channel_one_shot_and_non_halt_isolation() {
     );
     // Non-halt T2 permit can NEVER authorize power.halt!
     assert_eq!(
-        Ring1ApprovalChannel::<4>::authorize_power_halt_permit(
+        Ring1ApprovalChannel::<4>::verify_permit_binding(
             &permit,
             ProcessRealm::GovernanceControl,
+            DOMAIN_CONSOLE,
+            OP_CONSOLE_POWER_HALT,
         ),
         Err(KernelErrorCode::IdentityMismatch)
     );
@@ -1010,16 +1012,20 @@ pub fn proof_ring1_approval_channel_one_shot_and_non_halt_isolation() {
         return;
     };
     assert_eq!(
-        Ring1ApprovalChannel::<4>::authorize_power_halt_permit(
+        Ring1ApprovalChannel::<4>::verify_permit_binding(
             &h_permit,
             ProcessRealm::UserSession,
+            DOMAIN_CONSOLE,
+            OP_CONSOLE_POWER_HALT,
         ),
         Err(KernelErrorCode::PermissionDenied)
     );
     assert_eq!(
-        Ring1ApprovalChannel::<4>::authorize_power_halt_permit(
+        Ring1ApprovalChannel::<4>::verify_permit_binding(
             &h_permit,
             ProcessRealm::GovernanceControl,
+            DOMAIN_CONSOLE,
+            OP_CONSOLE_POWER_HALT,
         ),
         Ok(())
     );
@@ -1162,6 +1168,7 @@ pub fn proof_system_procmgr_rejects_non_ring1_realms() {
         spec_fingerprint: 0xABCD,
         spawn_req,
         circuit_policy: CircuitBreakerPolicy::default(),
+        default_channel: None,
     };
     let res = pm.register_unit_in_realm(realm, &spec);
     if realm.is_ring1_managed() {

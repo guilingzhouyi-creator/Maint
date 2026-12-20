@@ -5,6 +5,7 @@
 //! second-stage-only (`PGTT = 0b010`) IOMMU page table root with Supervisor Request Enable
 //! (`SRE`) forced to `0` (default-deny DMA isolation per accelerator tenant).
 
+use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::constants::ABI_MAX_PASID;
 use os_abi::error::KernelErrorCode;
 
@@ -153,11 +154,7 @@ impl<const MAX_PASIDS: usize> PasidTable<MAX_PASIDS> {
             return Err(KernelErrorCode::ProviderConflict);
         }
         let entry = ScalablePasidEntry::new_second_stage(domain_id, slptptr_phys)?;
-        let full = if MAX_PASIDS == 64 {
-            u64::MAX
-        } else {
-            (1u64 << MAX_PASIDS) - 1
-        };
+        let full = valid_mask_u64(MAX_PASIDS);
         let free = (!self.live_mask) & full;
         if free == 0 {
             return Err(KernelErrorCode::QuotaExceeded);

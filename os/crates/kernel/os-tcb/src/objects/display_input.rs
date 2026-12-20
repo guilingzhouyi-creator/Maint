@@ -6,8 +6,8 @@ use os_abi::constants::{
     KERN_OBJ_INPUT_QUEUE, UI_MAX_DIRTY_RECTS,
 };
 use os_abi::display_abi::{DirtyRectV2, DisplaySurfaceGrantV2, SurfaceCommitReqV2};
-use os_abi::driver_ports::FixedDriverRing;
 use os_abi::error::KernelErrorCode;
+use os_abi::fixed_ring::FixedRing;
 use os_abi::input_abi::{InputQueueGrantV2, KeyEventV2};
 
 use crate::cspace::CapSpace;
@@ -155,7 +155,7 @@ impl<const N: usize> DisplaySurfaceTable<N> {
 #[derive(Debug, Clone)]
 pub struct InputFocusRouter<const Q: usize = 64> {
     grant: Option<InputQueueGrantV2>,
-    queue: FixedDriverRing<KeyEventV2, Q>,
+    queue: FixedRing<KeyEventV2, Q>,
     focus_generation: u64,
     focused_domain_id: u32,
     approval_modal_domain_id: Option<u32>,
@@ -173,7 +173,7 @@ impl<const Q: usize> InputFocusRouter<Q> {
     pub const fn new() -> Self {
         Self {
             grant: None,
-            queue: FixedDriverRing::new(),
+            queue: FixedRing::new_filled(KeyEventV2::empty()),
             focus_generation: 1,
             focused_domain_id: 0,
             approval_modal_domain_id: None,

@@ -9,6 +9,7 @@
 //! - [`TerminalLifecycleAnchorTable`] binds session surfaces/channels/leases to a Ring 2 terminal's
 //!   `(pid, proc_gen)` so terminal exit/crash atomically tears down all handles with zero ABA.
 
+use os_abi::bitset_pool::SlotMask64;
 use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm, TerminalLifecycleAnchor};
 use os_abi::syscall_abi::ClosedSyscallOp;
@@ -135,11 +136,11 @@ impl PinnedChannelEntry {
     }
 }
 
-/// Fixed-capacity Ring 0 pinned channel table (`CAP <= 64`, brokered exclusively by Ring 1).
+/// Fixed-capacity Ring 0 pinned channel table (`CAP <= 64`, O(1) `(gen24, slot8)` indexing).
 #[derive(Debug, Clone)]
 pub struct PinnedChannelTable<const CAP: usize = 64> {
-    active_mask: u64,
-    next_channel_id: u32,
+    active: SlotMask64<CAP>,
+    next_gen: u32,
     slots: [PinnedChannelEntry; CAP],
 }
 
@@ -150,28 +151,20 @@ impl<const CAP: usize> Default for PinnedChannelTable<CAP> {
 }
 
 impl<const CAP: usize> PinnedChannelTable<CAP> {
-    const VALID_MASK: u64 = {
-        assert!(CAP > 0 && CAP <= 64);
-        if CAP == 64 {
-            u64::MAX
-        } else {
-            (1u64 << CAP) - 1
-        }
-    };
+    const MAX_GEN: u32 = 0x00FF_FFFF;
 
     #[must_use]
     pub const fn new() -> Self {
-        let _ = Self::VALID_MASK;
         Self {
-            active_mask: 0,
-            next_channel_id: 1,
+            active: SlotMask64::new(),
+            next_gen: 1,
             slots: [const { PinnedChannelEntry::empty() }; CAP],
         }
     }
 
     #[must_use]
     pub const fn active_count(&self) -> usize {
-        self.active_mask.count_ones() as usize
+        self.active.count()
     }
 
     /// Pin an attenuated channel on behalf of a Ring 1 broker (rejects Ring 2 direct creation).
@@ -193,17 +186,15 @@ impl<const CAP: usize> PinnedChannelTable<CAP> {
         {
             return Err(KernelErrorCode::InvalidField);
         }
-        let free = (!self.active_mask) & Self::VALID_MASK;
-        if free == 0 {
-            return Err(KernelErrorCode::QuotaExceeded);
+        if self.next_gen > Self::MAX_GEN {
+            return Err(KernelErrorCode::CapRetired);
         }
-        let slot = free.trailing_zeros() as usize;
-        let cid = self.next_channel_id;
-        self.next_channel_id = self
-            .next_channel_id
-            .checked_add(1)
-            .ok_or(KernelErrorCode::CapRetired)?;
-        self.active_mask |= 1u64 << slot;
+        let Some(slot) = self.active.alloc() else {
+            return Err(KernelErrorCode::QuotaExceeded);
+        };
+        let gen_id = self.next_gen;
+        self.next_gen = self.next_gen.saturating_add(1);
+        let cid = (gen_id << 8) | ((slot as u32) + 1);
         self.slots[slot] = PinnedChannelEntry {
             active: true,
             channel_id: cid,
@@ -221,7 +212,8 @@ impl<const CAP: usize> PinnedChannelTable<CAP> {
         Ok(cid)
     }
 
-    /// Stamp a kernel-authenticated [`AuthenticatedPeer`] ONLY if caller `(pid, gen, realm)` matches.
+    /// Stamp a kernel-authenticated [`AuthenticatedPeer`] in `O(1)` via direct `(gen, slot)` index.
+    #[inline]
     pub fn authenticate_call(
         &self,
         channel_id: u32,
@@ -229,48 +221,45 @@ impl<const CAP: usize> PinnedChannelTable<CAP> {
         caller_proc_gen: u32,
         caller_realm: ProcessRealm,
     ) -> Result<(u16, AuthenticatedPeer), KernelErrorCode> {
-        let mut scan = self.active_mask;
-        while scan != 0 {
-            let i = scan.trailing_zeros() as usize;
-            scan &= scan - 1;
-            let e = &self.slots[i];
-            if e.channel_id == channel_id {
-                if e.client_pid != caller_pid
-                    || e.client_proc_gen != caller_proc_gen
-                    || e.client_realm != caller_realm
-                {
-                    return Err(KernelErrorCode::IdentityMismatch);
-                }
-                return Ok((
-                    e.service_domain_id,
-                    AuthenticatedPeer {
-                        caller_pid: e.client_pid,
-                        caller_domain_id: e.client_domain_id,
-                        caller_realm: e.client_realm as u8,
-                        principal_kind: e.principal_kind,
-                        session_max_tier: e.session_max_tier,
-                        reserved0: 0,
-                        caller_proc_gen: e.client_proc_gen,
-                        session_id: e.session_id,
-                        session_rights_mask: e.session_rights_mask,
-                        channel_id: e.channel_id,
-                        focus_generation: e.focus_generation,
-                    },
-                ));
-            }
+        let slot_1 = (channel_id & 0xFF) as usize;
+        if slot_1 == 0 || slot_1 > CAP {
+            return Err(KernelErrorCode::ResourceNotFound);
         }
-        Err(KernelErrorCode::ResourceNotFound)
+        let i = slot_1 - 1;
+        if !self.active.is_occupied(i) || self.slots[i].channel_id != channel_id {
+            return Err(KernelErrorCode::ResourceNotFound);
+        }
+        let e = &self.slots[i];
+        if e.client_pid != caller_pid
+            || e.client_proc_gen != caller_proc_gen
+            || e.client_realm != caller_realm
+        {
+            return Err(KernelErrorCode::IdentityMismatch);
+        }
+        Ok((
+            e.service_domain_id,
+            AuthenticatedPeer {
+                caller_pid: e.client_pid,
+                caller_domain_id: e.client_domain_id,
+                caller_realm: e.client_realm as u8,
+                principal_kind: e.principal_kind,
+                session_max_tier: e.session_max_tier,
+                reserved0: 0,
+                caller_proc_gen: e.client_proc_gen,
+                session_id: e.session_id,
+                session_rights_mask: e.session_rights_mask,
+                channel_id: e.channel_id,
+                focus_generation: e.focus_generation,
+            },
+        ))
     }
 
     /// Revoke all pinned channels owned by `(pid, proc_gen)`.
     pub fn revoke_by_process(&mut self, pid: u16, proc_gen: u32) -> usize {
-        let mut scan = self.active_mask;
         let mut revoked = 0usize;
-        while scan != 0 {
-            let i = scan.trailing_zeros() as usize;
-            scan &= scan - 1;
+        for i in self.active.iter() {
             if self.slots[i].client_pid == pid && self.slots[i].client_proc_gen == proc_gen {
-                self.active_mask &= !(1u64 << i);
+                self.active.clear(i);
                 self.slots[i] = PinnedChannelEntry::empty();
                 revoked += 1;
             }

@@ -1,16 +1,24 @@
 //! 96-byte CRC32C-sealed CPL3 driver hardware grant bundle (`DriverGrantBundleV2`).
 //!
-//! Strictly binds a single CPL3 driver domain to its PCIe BDF, ACS isolation group,
-//! non-overlapping 4 KiB-aligned MMIO BAR, hardware IRQ line + notification signal bit,
-//! dedicated IOMMU domain + DMA byte budget, and 5 kernel capability slots.
+//! Supports both PCIe/DMA devices and non-PCIe / zero-DMA / poll-only platform or virtual devices
+//! via explicit `bus_kind: u16` and `grant_flags: u8` (`DRIVER_GRANT_FLAG_*`) reclaimed in-place
+//! from the former 3-byte padding gap (exact 96 B / 8 B alignment).
 
-use crate::codec::{
-    crc32c_abi, crc32c_const, is_all_zero, read_u16_le, read_u32_le, read_u64_le, write_bytes,
+use crate::codec::{crc32c_abi, crc32c_const, read_u16_le, read_u32_le, read_u64_le, write_bytes};
+use crate::constants::{
+    ABI_DRIVER_GRANT_MAGIC, ABI_VERSION, BUS_KIND_PCIE_ECAM, KERN_MAX_DMA_XFER_BYTES,
 };
-use crate::constants::{ABI_DRIVER_GRANT_MAGIC, ABI_VERSION, KERN_MAX_DMA_XFER_BYTES};
+use crate::device_abi::BusKind;
 use crate::error::KernelErrorCode;
 
 const PAGE_BYTES: u64 = 4096;
+
+/// `DriverGrantBundleV2::grant_flags` bitmask declaring granted hardware resources.
+pub const DRIVER_GRANT_FLAG_HAS_MMIO: u8 = 1 << 0;
+pub const DRIVER_GRANT_FLAG_HAS_IRQ: u8 = 1 << 1;
+pub const DRIVER_GRANT_FLAG_HAS_DMA: u8 = 1 << 2;
+pub const DRIVER_GRANT_FLAG_ALL: u8 =
+    DRIVER_GRANT_FLAG_HAS_MMIO | DRIVER_GRANT_FLAG_HAS_IRQ | DRIVER_GRANT_FLAG_HAS_DMA;
 
 /// 96 B CRC32C-sealed hardware grant bundle for registering a CPL3 Ring 1 driver domain.
 #[repr(C, align(8))]
@@ -23,8 +31,9 @@ pub struct DriverGrantBundleV2 {
     pub driver_generation: u32,
     pub acs_group_id: u16,
     pub irq_line: u16,
+    pub bus_kind: u16,
     pub irq_signal_bit: u8,
-    pub reserved0: [u8; 3],
+    pub grant_flags: u8,
     pub mmio_bar_phys: u64,
     pub mmio_bar_len: u64,
     pub iommu_domain_id: u64,
@@ -58,8 +67,8 @@ impl DriverGrantBundleV2 {
         let _ = write_bytes(&mut out, 12, &self.driver_generation.to_le_bytes());
         let _ = write_bytes(&mut out, 16, &self.acs_group_id.to_le_bytes());
         let _ = write_bytes(&mut out, 18, &self.irq_line.to_le_bytes());
-        let _ = write_bytes(&mut out, 20, &[self.irq_signal_bit]);
-        let _ = write_bytes(&mut out, 21, &self.reserved0);
+        let _ = write_bytes(&mut out, 20, &self.bus_kind.to_le_bytes());
+        let _ = write_bytes(&mut out, 22, &[self.irq_signal_bit, self.grant_flags]);
         let _ = write_bytes(&mut out, 24, &self.mmio_bar_phys.to_le_bytes());
         let _ = write_bytes(&mut out, 32, &self.mmio_bar_len.to_le_bytes());
         let _ = write_bytes(&mut out, 40, &self.iommu_domain_id.to_le_bytes());
@@ -81,7 +90,6 @@ impl DriverGrantBundleV2 {
     pub const fn new_sealed(mut self) -> Self {
         self.magic = ABI_DRIVER_GRANT_MAGIC;
         self.abi_version = ABI_VERSION;
-        self.reserved0 = [0; 3];
         self.reserved1 = 0;
         let body = self.to_le_bytes_unsealed();
         self.bundle_crc32c = crc32c_const(&body);
@@ -100,8 +108,6 @@ impl DriverGrantBundleV2 {
 
     #[must_use]
     pub fn from_le_bytes(buf: &[u8; 96]) -> Self {
-        let mut reserved0 = [0u8; 3];
-        let _ = write_bytes(&mut reserved0, 0, &buf[21..24]);
         Self {
             magic: read_u32_le(buf, 0),
             abi_version: read_u16_le(buf, 4),
@@ -110,8 +116,9 @@ impl DriverGrantBundleV2 {
             driver_generation: read_u32_le(buf, 12),
             acs_group_id: read_u16_le(buf, 16),
             irq_line: read_u16_le(buf, 18),
-            irq_signal_bit: buf[20],
-            reserved0,
+            bus_kind: read_u16_le(buf, 20),
+            irq_signal_bit: buf[22],
+            grant_flags: buf[23],
             mmio_bar_phys: read_u64_le(buf, 24),
             mmio_bar_len: read_u64_le(buf, 32),
             iommu_domain_id: read_u64_le(buf, 40),
@@ -129,7 +136,25 @@ impl DriverGrantBundleV2 {
         }
     }
 
-    /// Strict fail-closed validation of all hardware boundaries, capability slots, and CRC32C.
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_mmio(&self) -> bool {
+        (self.grant_flags & DRIVER_GRANT_FLAG_HAS_MMIO) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_irq(&self) -> bool {
+        (self.grant_flags & DRIVER_GRANT_FLAG_HAS_IRQ) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_dma(&self) -> bool {
+        (self.grant_flags & DRIVER_GRANT_FLAG_HAS_DMA) != 0
+    }
+
+    /// Strict fail-closed validation of bus kind, granted hardware boundaries, capability slots, and CRC32C.
     pub fn validate(&self) -> Result<(), KernelErrorCode> {
         if self.magic != ABI_DRIVER_GRANT_MAGIC {
             return Err(KernelErrorCode::InvalidMagic);
@@ -137,42 +162,68 @@ impl DriverGrantBundleV2 {
         if self.abi_version != ABI_VERSION {
             return Err(KernelErrorCode::UnsupportedVersion);
         }
-        if !is_all_zero(&self.reserved0) || self.reserved1 != 0 {
+        if self.reserved1 != 0 {
             return Err(KernelErrorCode::ReservedNonZero);
+        }
+        if (self.grant_flags & !DRIVER_GRANT_FLAG_ALL) != 0 {
+            return Err(KernelErrorCode::UnknownFlag);
         }
         if self.driver_domain_id == 0
             || self.driver_generation == 0
-            || self.pcie_bdf == 0
-            || self.pcie_bdf == u16::MAX
-            || self.acs_group_id == 0
-            || self.irq_line == 0
-            || self.irq_line > 1023
-            || self.irq_signal_bit >= 64
-        {
-            return Err(KernelErrorCode::InvalidField);
-        }
-        if self.mmio_bar_phys < PAGE_BYTES
-            || !self.mmio_bar_phys.is_multiple_of(PAGE_BYTES)
-            || self.mmio_bar_len == 0
-            || !self.mmio_bar_len.is_multiple_of(PAGE_BYTES)
-            || self.mmio_bar_phys.checked_add(self.mmio_bar_len).is_none()
-        {
-            return Err(KernelErrorCode::InvalidField);
-        }
-        if self.iommu_domain_id == 0
-            || self.dma_budget_bytes == 0
-            || self.dma_budget_bytes > KERN_MAX_DMA_XFER_BYTES
-        {
-            return Err(KernelErrorCode::InvalidField);
-        }
-        if self.bar_cap_slot == 0
-            || self.bar_cap_gen == 0
-            || self.irq_cap_slot == 0
-            || self.irq_cap_gen == 0
-            || self.iommu_cap_slot == 0
-            || self.iommu_cap_gen == 0
+            || !BusKind(self.bus_kind).is_valid()
             || self.shm_cap_slot == 0
             || self.notif_cap_slot == 0
+        {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if self.bus_kind == BUS_KIND_PCIE_ECAM
+            && (self.pcie_bdf == 0 || self.pcie_bdf == u16::MAX || self.acs_group_id == 0)
+        {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if self.has_irq() {
+            if self.irq_line == 0
+                || self.irq_line > 1023
+                || self.irq_signal_bit >= 64
+                || self.irq_cap_slot == 0
+                || self.irq_cap_gen == 0
+            {
+                return Err(KernelErrorCode::InvalidField);
+            }
+        } else if self.irq_line != 0 || self.irq_cap_slot != 0 || self.irq_cap_gen != 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if self.has_mmio() {
+            if self.mmio_bar_phys < PAGE_BYTES
+                || !self.mmio_bar_phys.is_multiple_of(PAGE_BYTES)
+                || self.mmio_bar_len == 0
+                || !self.mmio_bar_len.is_multiple_of(PAGE_BYTES)
+                || self.mmio_bar_phys.checked_add(self.mmio_bar_len).is_none()
+                || self.bar_cap_slot == 0
+                || self.bar_cap_gen == 0
+            {
+                return Err(KernelErrorCode::InvalidField);
+            }
+        } else if self.mmio_bar_phys != 0
+            || self.mmio_bar_len != 0
+            || self.bar_cap_slot != 0
+            || self.bar_cap_gen != 0
+        {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if self.has_dma() {
+            if self.iommu_domain_id == 0
+                || self.dma_budget_bytes == 0
+                || self.dma_budget_bytes > KERN_MAX_DMA_XFER_BYTES
+                || self.iommu_cap_slot == 0
+                || self.iommu_cap_gen == 0
+            {
+                return Err(KernelErrorCode::InvalidField);
+            }
+        } else if self.iommu_domain_id != 0
+            || self.dma_budget_bytes != 0
+            || self.iommu_cap_slot != 0
+            || self.iommu_cap_gen != 0
         {
             return Err(KernelErrorCode::InvalidField);
         }

@@ -1,7 +1,8 @@
 //! Contract tests for Ring 0 `HierarchicalTimerWheel`, `CpuCoreScheduler`, and `KernelAsyncPort`.
 
 use os_abi::async_abi::{
-    ASYNC_SQE_FLAG_DOORBELL_COALESCE, AsyncCqeV2, AsyncEventKind, AsyncPriorityClass, AsyncSqeV2,
+    ASYNC_CQE_FLAG_CANCELLED, ASYNC_SQE_FLAG_CANCEL_ON_EPOCH, ASYNC_SQE_FLAG_DOORBELL_COALESCE,
+    AsyncCqeV2, AsyncEventKind, AsyncPriorityClass, AsyncSqeV2,
 };
 use os_abi::error::KernelErrorCode;
 use os_tcb::async_port::KernelAsyncPort;
@@ -118,57 +119,35 @@ fn async_port_batch_submit_complete_and_domain_teardown() {
 
     let sqes = [
         AsyncSqeV2 {
-            magic: 0,
-            abi_version: 0,
-            event_kind: AsyncEventKind::TimerArm as u8,
+            event_kind: AsyncEventKind::TIMER_ARM.0,
             priority_class: AsyncPriorityClass::InteractiveForeground as u8,
             domain_id: 5,
             cancel_epoch: 1,
             task_token: 501,
-            target_cap_slot: 0,
-            target_cap_gen: 0,
             deadline_or_arg0: 25,
-            arg1: 0,
-            arg2: 0,
             flags: ASYNC_SQE_FLAG_DOORBELL_COALESCE,
-            reserved0: 0,
-            crc32c: 0,
+            ..AsyncSqeV2::EMPTY
         }
         .seal(),
         AsyncSqeV2 {
-            magic: 0,
-            abi_version: 0,
-            event_kind: AsyncEventKind::DriverIoSubmit as u8,
+            event_kind: AsyncEventKind::DRIVER_IO_SUBMIT.0,
             priority_class: AsyncPriorityClass::ControlPlane as u8,
             domain_id: 5,
             cancel_epoch: 1,
             task_token: 502,
             target_cap_slot: 1,
             target_cap_gen: 1,
-            deadline_or_arg0: 0,
-            arg1: 0,
-            arg2: 0,
-            flags: 0,
-            reserved0: 0,
-            crc32c: 0,
+            ..AsyncSqeV2::EMPTY
         }
         .seal(),
         AsyncSqeV2 {
-            magic: 0,
-            abi_version: 0,
-            event_kind: AsyncEventKind::TimerArm as u8,
+            event_kind: AsyncEventKind::TIMER_ARM.0,
             priority_class: AsyncPriorityClass::BackgroundBatch as u8,
             domain_id: 9,
             cancel_epoch: 1,
             task_token: 901,
-            target_cap_slot: 0,
-            target_cap_gen: 0,
             deadline_or_arg0: 500,
-            arg1: 0,
-            arg2: 0,
-            flags: 0,
-            reserved0: 0,
-            crc32c: 0,
+            ..AsyncSqeV2::EMPTY
         }
         .seal(),
     ];
@@ -185,16 +164,7 @@ fn async_port_batch_submit_complete_and_domain_teardown() {
     assert_eq!(port.complete_by_token(5, 502, 4096, 0, 12), Ok(()));
     assert_eq!(port.poll_timer_completions(&mut wheel, 25), 1);
 
-    let mut cqes = [AsyncCqeV2 {
-        magic: 0,
-        abi_version: 0,
-        event_kind: 1,
-        status_code: 0,
-        task_token: 0,
-        result_value: 0,
-        completed_tick_low: 0,
-        crc32c: 0,
-    }; 4];
+    let mut cqes = [AsyncCqeV2::EMPTY; 4];
     let n = port.drain_cqes(&mut cqes);
     assert_eq!(n, 2);
     assert_eq!(cqes[0].validate(), Ok(()));
@@ -204,4 +174,133 @@ fn async_port_batch_submit_complete_and_domain_teardown() {
     assert_eq!(port.teardown_domain(9, &mut wheel), 1);
     assert_eq!(port.pending_count(), 0);
     assert_eq!(wheel.active_count(), 0);
+}
+
+#[test]
+fn w3_full_cqe_ring_preserves_timers_and_epoch_cancel_sqe_cancels_inflight() {
+    let mut wheel: HierarchicalTimerWheel<4> = HierarchicalTimerWheel::new(10);
+    let mut port: KernelAsyncPort<4> = KernelAsyncPort::new();
+
+    // 1. Arm 3 timers due at tick 20, then saturate the 4-slot CQE ring with inline expired timers.
+    let armed = [
+        AsyncSqeV2 {
+            event_kind: AsyncEventKind::TIMER_ARM.0,
+            domain_id: 3,
+            cancel_epoch: 1,
+            task_token: 101,
+            deadline_or_arg0: 20,
+            arg1: 0,
+            ..AsyncSqeV2::EMPTY
+        }
+        .seal(),
+        AsyncSqeV2 {
+            event_kind: AsyncEventKind::TIMER_ARM.0,
+            domain_id: 3,
+            cancel_epoch: 1,
+            task_token: 102,
+            deadline_or_arg0: 20,
+            arg1: 1,
+            ..AsyncSqeV2::EMPTY
+        }
+        .seal(),
+        AsyncSqeV2 {
+            event_kind: AsyncEventKind::TIMER_ARM.0,
+            domain_id: 3,
+            cancel_epoch: 1,
+            task_token: 103,
+            deadline_or_arg0: 20,
+            arg1: 2,
+            ..AsyncSqeV2::EMPTY
+        }
+        .seal(),
+    ];
+    assert_eq!(port.submit_batch(&armed, &mut wheel, 10).accepted, 3);
+    for tok in 201..=204u64 {
+        let imm = AsyncSqeV2 {
+            event_kind: AsyncEventKind::TIMER_ARM.0,
+            domain_id: 4,
+            cancel_epoch: 1,
+            task_token: tok,
+            deadline_or_arg0: 5,
+            ..AsyncSqeV2::EMPTY
+        }
+        .seal();
+        assert_eq!(
+            port.submit_batch(&[imm], &mut wheel, 10).completed_inline,
+            1
+        );
+    }
+    // CQE ring is completely full (4/4): polling due timers MUST emit 0 and drop 0 timers!
+    assert_eq!(port.ready_cqe_count(), 4);
+    assert_eq!(port.poll_timer_completions(&mut wheel, 20), 0);
+    assert_eq!(port.pending_count(), 3);
+    assert_eq!(wheel.active_count(), 3);
+
+    // Drain 2 CQEs -> exactly 2 of the 3 due timers materialize; 1 remains safely armed!
+    let mut drain2 = [AsyncCqeV2::EMPTY; 2];
+    assert_eq!(port.drain_cqes(&mut drain2), 2);
+    assert_eq!(port.poll_timer_completions(&mut wheel, 20), 2);
+    assert_eq!(port.pending_count(), 1);
+    assert_eq!(wheel.active_count(), 1);
+
+    // Drain all remaining CQEs -> final due timer fires with zero loss!
+    let mut drain4 = [AsyncCqeV2::EMPTY; 4];
+    assert_eq!(port.drain_cqes(&mut drain4), 4);
+    assert_eq!(port.poll_timer_completions(&mut wheel, 20), 1);
+    assert_eq!(port.pending_count(), 0);
+    assert_eq!(wheel.active_count(), 0);
+    assert_eq!(port.drain_cqes(&mut drain4), 1);
+    assert_eq!(drain4[0].domain_id, 3);
+    assert_eq!(drain4[0].cancel_epoch, 1);
+
+    // 2. Open EXT_BASE event kind + ASYNC_SQE_FLAG_CANCEL_ON_EPOCH cancels only epoch <= 1.
+    let ext_kind = AsyncEventKind(AsyncEventKind::EXT_BASE + 7);
+    let ops = [
+        AsyncSqeV2 {
+            event_kind: ext_kind.0,
+            domain_id: 5,
+            cancel_epoch: 1,
+            task_token: 301,
+            arg1: 11,
+            ..AsyncSqeV2::EMPTY
+        }
+        .seal(),
+        AsyncSqeV2 {
+            event_kind: ext_kind.0,
+            domain_id: 5,
+            cancel_epoch: 2,
+            task_token: 302,
+            arg1: 12,
+            ..AsyncSqeV2::EMPTY
+        }
+        .seal(),
+    ];
+    assert_eq!(port.submit_batch(&ops, &mut wheel, 25).accepted, 2);
+    let cancel_sqe = AsyncSqeV2 {
+        event_kind: ext_kind.0,
+        domain_id: 5,
+        cancel_epoch: 1,
+        task_token: 301,
+        arg2: 1,
+        flags: ASYNC_SQE_FLAG_CANCEL_ON_EPOCH,
+        ..AsyncSqeV2::EMPTY
+    }
+    .seal();
+    let res = port.submit_batch(&[cancel_sqe], &mut wheel, 26);
+    assert_eq!(res.cancelled_inline, 1);
+    assert_eq!(port.pending_count(), 1);
+    assert_eq!(port.drain_cqes(&mut drain4), 1);
+    assert_eq!(drain4[0].task_token, 301);
+    assert_eq!(drain4[0].status_code, KernelErrorCode::Cancelled.as_u16());
+    assert_ne!(drain4[0].flags & ASYNC_CQE_FLAG_CANCELLED, 0);
+    assert_eq!(drain4[0].user_slot_hint, 11);
+
+    // Remaining epoch-2 op still completes cleanly with full u16 status code.
+    assert_eq!(
+        port.complete_by_token(5, 302, 777, KernelErrorCode::Overrun.as_u16(), 27),
+        Ok(())
+    );
+    assert_eq!(port.drain_cqes(&mut drain4), 1);
+    assert_eq!(drain4[0].status_code, KernelErrorCode::Overrun.as_u16());
+    assert_eq!(drain4[0].user_slot_hint, 12);
 }

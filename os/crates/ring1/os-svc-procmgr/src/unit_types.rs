@@ -25,6 +25,7 @@ pub struct ManagedUnitSpec {
     pub spec_fingerprint: u64,
     pub spawn_req: ProcSpawnRequestV2,
     pub circuit_policy: CircuitBreakerPolicy,
+    pub default_channel: Option<ServiceChannelDescV2>,
 }
 
 /// Level-triggered reconciliation directive emitted for a managed slot.

@@ -13,10 +13,15 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
+mod eviction;
 pub mod job_mgr;
+mod job_table;
 pub mod job_types;
 pub mod session;
 
 pub use job_mgr::UserProcessManager;
-pub use job_types::{UserJobKind, UserJobRecord, UserJobSpawnSpec, UserProcStats};
+pub use job_types::{
+    JOB_FLAG_FORBID_FOREGROUND, SessionDrainReceipt, UserJobKind, UserJobRecord, UserJobSpawnSpec,
+    UserProcBackendPort, UserProcStats,
+};
 pub use session::UserSessionTable;

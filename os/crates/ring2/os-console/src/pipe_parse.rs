@@ -5,9 +5,9 @@
 //! (`where`, `select`, `sort`, `limit`, `count`, `plumb`). Single UNIX `|`, `;`, `&`, `` ` ``,
 //! `$`, and file redirects remain unconditionally rejected.
 
-use os_abi::idl::copy_fixed_ascii;
 use os_abi::pipe_stage_abi::{PipeStageList, PipeStageSpec};
 use os_abi::pipeline_abi::PipeCmpOp;
+use os_abi::utf8::copy_fixed_utf8;
 
 use crate::console::{
     ConsoleParseError, ConsoleParseErrorKind, next_token_span, parse_ascii_u64,
@@ -35,8 +35,8 @@ pub fn parse_plan9_pipeline(line: &str) -> Result<ParsedPlan9Line, ConsoleParseE
     while pos <= bytes.len() {
         let next_pipe = find_pipe_op(bytes, pos);
         let seg_end = next_pipe.unwrap_or(bytes.len());
-        let seg = &bytes[pos..seg_end];
-        let stage = parse_single_stage(seg, pos)?;
+        let seg_str = &line[pos..seg_end];
+        let stage = parse_single_stage(seg_str, pos)?;
         stages.push_stage(stage).map_err(|_| ConsoleParseError {
             kind: ConsoleParseErrorKind::TrailingArgs,
             offset: pos,
@@ -64,7 +64,8 @@ fn find_pipe_op(bytes: &[u8], start: usize) -> Option<usize> {
     None
 }
 
-fn parse_single_stage(seg: &[u8], base_off: usize) -> Result<PipeStageSpec, ConsoleParseError> {
+fn parse_single_stage(seg_str: &str, base_off: usize) -> Result<PipeStageSpec, ConsoleParseError> {
+    let seg = seg_str.as_bytes();
     let mut cur = 0usize;
     let Some((off0, op_tok)) = next_token_span(seg, &mut cur) else {
         return Err(ConsoleParseError {
@@ -73,9 +74,8 @@ fn parse_single_stage(seg: &[u8], base_off: usize) -> Result<PipeStageSpec, Cons
             len: 0,
         });
     };
-    let op_str = core::str::from_utf8(op_tok).unwrap_or("");
-    if op_str.eq_ignore_ascii_case("where") {
-        let (_, col_tok) = next_token_span(seg, &mut cur).ok_or(ConsoleParseError {
+    if op_tok.eq_ignore_ascii_case(b"where") {
+        let (col_off, col_tok) = next_token_span(seg, &mut cur).ok_or(ConsoleParseError {
             kind: ConsoleParseErrorKind::MissingFlagValue,
             offset: base_off + off0,
             len: op_tok.len(),
@@ -85,13 +85,13 @@ fn parse_single_stage(seg: &[u8], base_off: usize) -> Result<PipeStageSpec, Cons
             offset: base_off + off0,
             len: op_tok.len(),
         })?;
-        let (_, val_tok) = next_token_span(seg, &mut cur).ok_or(ConsoleParseError {
+        let (val_off, val_tok) = next_token_span(seg, &mut cur).ok_or(ConsoleParseError {
             kind: ConsoleParseErrorKind::MissingFlagValue,
             offset: base_off + cmp_off,
             len: cmp_tok.len(),
         })?;
-        let col_str = core::str::from_utf8(col_tok).unwrap_or("");
-        let val_str = core::str::from_utf8(val_tok).unwrap_or("");
+        let col_str = &seg_str[col_off..col_off + col_tok.len()];
+        let val_str = &seg_str[val_off..val_off + val_tok.len()];
         scan_forbidden_chars(col_str)?;
         scan_forbidden_chars(val_str)?;
         let cmp = match cmp_tok {
@@ -114,7 +114,7 @@ fn parse_single_stage(seg: &[u8], base_off: usize) -> Result<PipeStageSpec, Cons
         let val_u64 = parse_ascii_u64(val_tok);
         return Ok(PipeStageSpec::filter_where(col_str, cmp, val_str, val_u64));
     }
-    if op_str.eq_ignore_ascii_case("select") {
+    if op_tok.eq_ignore_ascii_case(b"select") {
         let mut cols = [[0u8; 16]; 8];
         let mut lens = [0u8; 8];
         let mut count = 0usize;
@@ -126,9 +126,9 @@ fn parse_single_stage(seg: &[u8], base_off: usize) -> Result<PipeStageSpec, Cons
                     len: tok.len(),
                 });
             }
-            let s = core::str::from_utf8(tok).unwrap_or("");
+            let s = &seg_str[coff..coff + tok.len()];
             scan_forbidden_chars(s)?;
-            let (b, l) = copy_fixed_ascii::<16>(s);
+            let (b, l) = copy_fixed_utf8::<16>(s);
             cols[count] = b;
             lens[count] = l;
             count += 1;
@@ -146,20 +146,20 @@ fn parse_single_stage(seg: &[u8], base_off: usize) -> Result<PipeStageSpec, Cons
             col_count: count as u8,
         });
     }
-    if op_str.eq_ignore_ascii_case("sort") {
-        let (_, col_tok) = next_token_span(seg, &mut cur).ok_or(ConsoleParseError {
+    if op_tok.eq_ignore_ascii_case(b"sort") {
+        let (col_off, col_tok) = next_token_span(seg, &mut cur).ok_or(ConsoleParseError {
             kind: ConsoleParseErrorKind::MissingFlagValue,
             offset: base_off + off0,
             len: op_tok.len(),
         })?;
-        let col_str = core::str::from_utf8(col_tok).unwrap_or("");
+        let col_str = &seg_str[col_off..col_off + col_tok.len()];
         scan_forbidden_chars(col_str)?;
         let desc = next_token_span(seg, &mut cur)
             .map(|(_, dir)| dir.eq_ignore_ascii_case(b"desc"))
             .unwrap_or(false);
         return Ok(PipeStageSpec::sort_by(col_str, desc));
     }
-    if op_str.eq_ignore_ascii_case("limit") {
+    if op_tok.eq_ignore_ascii_case(b"limit") {
         let (voff, val_tok) = next_token_span(seg, &mut cur).ok_or(ConsoleParseError {
             kind: ConsoleParseErrorKind::MissingFlagValue,
             offset: base_off + off0,
@@ -174,10 +174,10 @@ fn parse_single_stage(seg: &[u8], base_off: usize) -> Result<PipeStageSpec, Cons
             max_rows: n.min(u64::from(u8::MAX)) as u8,
         });
     }
-    if op_str.eq_ignore_ascii_case("count") {
+    if op_tok.eq_ignore_ascii_case(b"count") {
         return Ok(PipeStageSpec::CountAgg);
     }
-    if op_str.eq_ignore_ascii_case("plumb") {
+    if op_tok.eq_ignore_ascii_case(b"plumb") {
         let (voff, val_tok) = next_token_span(seg, &mut cur).ok_or(ConsoleParseError {
             kind: ConsoleParseErrorKind::MissingFlagValue,
             offset: base_off + off0,

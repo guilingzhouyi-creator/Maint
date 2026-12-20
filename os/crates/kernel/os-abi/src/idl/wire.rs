@@ -1,7 +1,7 @@
 //! Zero-copy 8-byte aligned Native OS IDL binary wire framing (FIDL/Idol-inspired)
 //! with out-of-band capability handle vectors and fail-closed validation (`0` unsafe, `0` alloc).
 
-use crate::codec::{crc32c_abi, read_u16_le, read_u32_le, read_u64_le, write_bytes};
+use crate::codec::{Crc32cHasher, crc32c_abi, read_u16_le, read_u32_le, read_u64_le};
 use crate::constants::{
     ABI_IDL_MSG_MAGIC, ABI_VERSION, IDL_HANDLE_PRESENT_SENTINEL, IDL_MAX_DEPTH, IDL_MAX_HANDLES,
     IDL_MAX_PAYLOAD_BYTES, IDL_MSG_FLAG_ALL,
@@ -9,6 +9,8 @@ use crate::constants::{
 use crate::error::KernelErrorCode;
 use crate::idl::types::IdlPrimitiveType;
 use crate::native_bus::NativeCapRef;
+
+const IDL_MAGIC_CRC_SEED: u32 = Crc32cHasher::const_seed(&ABI_IDL_MSG_MAGIC.to_le_bytes());
 
 /// Strict 32-byte 8-byte aligned binary IDL envelope header (`R0ID` + CRC32C).
 #[repr(C, align(8))]
@@ -35,35 +37,39 @@ const _: () = {
 
 impl IdlMessageHeaderV2 {
     #[inline]
-    fn encode_body(&self) -> [u8; 28] {
-        let mut out = [0u8; 28];
-        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
-        let _ = write_bytes(&mut out, 6, &self.flags.to_le_bytes());
-        let _ = write_bytes(&mut out, 8, &self.domain_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 10, &self.payload_len.to_le_bytes());
-        let _ = write_bytes(&mut out, 12, &self.operation_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 16, &self.schema_fingerprint.to_le_bytes());
-        let _ = write_bytes(&mut out, 24, &[self.handle_count, self.depth]);
-        let _ = write_bytes(&mut out, 26, &self.reserved0.to_le_bytes());
-        out
+    fn compute_crc_with_valid_magic(&self) -> u32 {
+        let mut h = Crc32cHasher::from_raw_seed(IDL_MAGIC_CRC_SEED);
+        h.write_u16_pair(self.abi_version, self.flags);
+        h.write_u16_pair(self.domain_id, self.payload_len);
+        h.write_u32(self.operation_id);
+        h.write_u64(self.schema_fingerprint);
+        h.write_u8_u8_u16(self.handle_count, self.depth, self.reserved0);
+        h.finish()
     }
 
     #[must_use]
     pub fn seal(mut self) -> Self {
         self.magic = ABI_IDL_MSG_MAGIC;
         self.abi_version = ABI_VERSION;
-        self.crc32c = crc32c_abi(&self.encode_body());
+        self.crc32c = self.compute_crc_with_valid_magic();
         self
     }
 
     #[must_use]
     pub fn to_le_bytes(&self) -> [u8; 32] {
         let mut out = [0u8; 32];
-        let body = self.encode_body();
-        let _ = write_bytes(&mut out, 0, &body);
-        let crc = crc32c_abi(&body);
-        let _ = write_bytes(&mut out, 28, &crc.to_le_bytes());
+        out[0..4].copy_from_slice(&self.magic.to_le_bytes());
+        out[4..6].copy_from_slice(&self.abi_version.to_le_bytes());
+        out[6..8].copy_from_slice(&self.flags.to_le_bytes());
+        out[8..10].copy_from_slice(&self.domain_id.to_le_bytes());
+        out[10..12].copy_from_slice(&self.payload_len.to_le_bytes());
+        out[12..16].copy_from_slice(&self.operation_id.to_le_bytes());
+        out[16..24].copy_from_slice(&self.schema_fingerprint.to_le_bytes());
+        out[24] = self.handle_count;
+        out[25] = self.depth;
+        out[26..28].copy_from_slice(&self.reserved0.to_le_bytes());
+        let crc = crc32c_abi(&out[..28]);
+        out[28..32].copy_from_slice(&crc.to_le_bytes());
         out
     }
 
@@ -111,7 +117,7 @@ impl IdlMessageHeaderV2 {
         if self.reserved0 != 0 {
             return Err(KernelErrorCode::ReservedNonZero);
         }
-        if crc32c_abi(&self.encode_body()) != self.crc32c {
+        if self.compute_crc_with_valid_magic() != self.crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())
@@ -174,50 +180,50 @@ impl<'a> IdlWireWriter<'a> {
         &self.handles[..self.handle_count]
     }
 
-    fn write_record_hdr(
-        &mut self,
-        field_id: u16,
-        prim_type: IdlPrimitiveType,
-        aux: u32,
-    ) -> Result<(), KernelErrorCode> {
-        if field_id == 0 {
-            return Err(KernelErrorCode::InvalidField);
-        }
-        let end = self.pos.checked_add(8).ok_or(KernelErrorCode::Overrun)?;
-        if end > self.buf.len() || end > IDL_MAX_PAYLOAD_BYTES {
-            return Err(KernelErrorCode::BufferTooSmall);
-        }
-        self.buf[self.pos..self.pos + 2].copy_from_slice(&field_id.to_le_bytes());
-        self.buf[self.pos + 2] = prim_type as u8;
-        self.buf[self.pos + 3] = 0;
-        self.buf[self.pos + 4..self.pos + 8].copy_from_slice(&aux.to_le_bytes());
-        self.pos = end;
-        Ok(())
+    #[inline(always)]
+    const fn pack_record_hdr(field_id: u16, prim_type: IdlPrimitiveType, aux: u32) -> [u8; 8] {
+        ((field_id as u64) | (((prim_type as u8) as u64) << 16) | ((aux as u64) << 32))
+            .to_le_bytes()
     }
 
+    #[inline]
     pub fn write_scalar(
         &mut self,
         field_id: u16,
         prim_type: IdlPrimitiveType,
         val: u64,
     ) -> Result<(), KernelErrorCode> {
+        if field_id == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
         let end = self.pos.checked_add(16).ok_or(KernelErrorCode::Overrun)?;
-        if end > self.buf.len() || end > IDL_MAX_PAYLOAD_BYTES {
+        if end > IDL_MAX_PAYLOAD_BYTES {
             return Err(KernelErrorCode::BufferTooSmall);
         }
-        self.write_record_hdr(field_id, prim_type, 8)?;
-        self.buf[self.pos..self.pos + 8].copy_from_slice(&val.to_le_bytes());
-        self.pos += 8;
+        let Some(dst) = self.buf.get_mut(self.pos..end) else {
+            return Err(KernelErrorCode::BufferTooSmall);
+        };
+        dst[..8].copy_from_slice(&Self::pack_record_hdr(field_id, prim_type, 8));
+        dst[8..16].copy_from_slice(&val.to_le_bytes());
+        self.pos = end;
         Ok(())
     }
 
+    #[inline]
     pub fn write_bytes_field(
         &mut self,
         field_id: u16,
         prim_type: IdlPrimitiveType,
         data: &[u8],
     ) -> Result<(), KernelErrorCode> {
-        let padded = (data.len() + 7) & !7;
+        if field_id == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let padded = data
+            .len()
+            .checked_add(7)
+            .ok_or(KernelErrorCode::InvalidLength)?
+            & !7;
         let total = 8usize
             .checked_add(padded)
             .ok_or(KernelErrorCode::InvalidLength)?;
@@ -225,42 +231,56 @@ impl<'a> IdlWireWriter<'a> {
             .pos
             .checked_add(total)
             .ok_or(KernelErrorCode::Overrun)?;
-        if end > self.buf.len() || end > IDL_MAX_PAYLOAD_BYTES {
+        if end > IDL_MAX_PAYLOAD_BYTES {
             return Err(KernelErrorCode::BufferTooSmall);
         }
-        self.write_record_hdr(field_id, prim_type, data.len() as u32)?;
-        self.buf[self.pos..self.pos + data.len()].copy_from_slice(data);
-        for b in &mut self.buf[self.pos + data.len()..self.pos + padded] {
-            *b = 0;
+        let Some(dst) = self.buf.get_mut(self.pos..end) else {
+            return Err(KernelErrorCode::BufferTooSmall);
+        };
+        dst[..8].copy_from_slice(&Self::pack_record_hdr(
+            field_id,
+            prim_type,
+            data.len() as u32,
+        ));
+        dst[8..8 + data.len()].copy_from_slice(data);
+        if data.len() < padded {
+            dst[8 + data.len()..].fill(0);
         }
-        self.pos += padded;
+        self.pos = end;
         Ok(())
     }
 
     /// Encode a capability handle via FIDL-style presence sentinel + side-band handle vector.
+    #[inline]
     pub fn write_cap_handle(
         &mut self,
         field_id: u16,
         cap: NativeCapRef,
     ) -> Result<(), KernelErrorCode> {
         cap.validate()?;
+        if field_id == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
         if self.handle_count >= IDL_MAX_HANDLES {
             return Err(KernelErrorCode::InvalidTransfer);
         }
         let end = self.pos.checked_add(16).ok_or(KernelErrorCode::Overrun)?;
-        if end > self.buf.len() || end > IDL_MAX_PAYLOAD_BYTES {
+        if end > IDL_MAX_PAYLOAD_BYTES {
             return Err(KernelErrorCode::BufferTooSmall);
         }
+        let Some(dst) = self.buf.get_mut(self.pos..end) else {
+            return Err(KernelErrorCode::BufferTooSmall);
+        };
         let idx = self.handle_count as u64;
         self.handles[self.handle_count] = cap;
         self.handle_count += 1;
-        self.write_record_hdr(
+        dst[..8].copy_from_slice(&Self::pack_record_hdr(
             field_id,
             IdlPrimitiveType::CapHandle,
             IDL_HANDLE_PRESENT_SENTINEL,
-        )?;
-        self.buf[self.pos..self.pos + 8].copy_from_slice(&idx.to_le_bytes());
-        self.pos += 8;
+        ));
+        dst[8..16].copy_from_slice(&idx.to_le_bytes());
+        self.pos = end;
         Ok(())
     }
 }
@@ -295,17 +315,20 @@ impl<'a> IdlWireReader<'a> {
         })
     }
 
+    #[inline]
     pub fn next_field(&mut self) -> Result<Option<IdlDecodedField<'a>>, KernelErrorCode> {
-        if self.pos == self.buf.len() {
+        let rem = &self.buf[self.pos..];
+        if rem.is_empty() {
             return Ok(None);
         }
-        if self.pos + 8 > self.buf.len() {
+        let Some(hdr_bytes) = rem.first_chunk::<8>() else {
             return Err(KernelErrorCode::InvalidLength);
-        }
-        let field_id = read_u16_le(self.buf, self.pos);
-        let prim_raw = self.buf[self.pos + 2];
-        let reserved = self.buf[self.pos + 3];
-        let aux = read_u32_le(self.buf, self.pos + 4);
+        };
+        let hdr_word = u64::from_le_bytes(*hdr_bytes);
+        let field_id = hdr_word as u16;
+        let prim_raw = (hdr_word >> 16) as u8;
+        let reserved = (hdr_word >> 24) as u8;
+        let aux = (hdr_word >> 32) as u32;
         self.pos += 8;
         if field_id == 0 || reserved != 0 {
             return Err(KernelErrorCode::ReservedNonZero);
@@ -322,10 +345,13 @@ impl<'a> IdlWireReader<'a> {
             | IdlPrimitiveType::ByteSize
             | IdlPrimitiveType::EnumU16
             | IdlPrimitiveType::FlagsU32 => {
-                if aux != 8 || self.pos + 8 > self.buf.len() {
+                if aux != 8 {
                     return Err(KernelErrorCode::InvalidLength);
                 }
-                let word = read_u64_le(self.buf, self.pos);
+                let Some(wbytes) = self.buf[self.pos..].first_chunk::<8>() else {
+                    return Err(KernelErrorCode::InvalidLength);
+                };
+                let word = u64::from_le_bytes(*wbytes);
                 self.pos += 8;
                 match prim_type {
                     IdlPrimitiveType::Bool => {
@@ -346,17 +372,18 @@ impl<'a> IdlWireReader<'a> {
             | IdlPrimitiveType::ObjectId128 => {
                 let len = aux as usize;
                 let padded = len.checked_add(7).ok_or(KernelErrorCode::InvalidLength)? & !7;
-                if self.pos + padded > self.buf.len() {
+                let end = self
+                    .pos
+                    .checked_add(padded)
+                    .ok_or(KernelErrorCode::InvalidLength)?;
+                let Some(body) = self.buf.get(self.pos..end) else {
                     return Err(KernelErrorCode::InvalidLength);
-                }
-                let raw = &self.buf[self.pos..self.pos + len];
-                if self.buf[self.pos + len..self.pos + padded]
-                    .iter()
-                    .any(|&b| b != 0)
-                {
+                };
+                let raw = &body[..len];
+                if len < padded && !crate::codec::is_all_zero(&body[len..]) {
                     return Err(KernelErrorCode::ReservedNonZero);
                 }
-                self.pos += padded;
+                self.pos = end;
                 if matches!(
                     prim_type,
                     IdlPrimitiveType::BoundedUtf8 | IdlPrimitiveType::CanonicalUri
@@ -368,10 +395,13 @@ impl<'a> IdlWireReader<'a> {
                 }
             }
             IdlPrimitiveType::CapHandle | IdlPrimitiveType::PageLease => {
-                if aux != IDL_HANDLE_PRESENT_SENTINEL || self.pos + 8 > self.buf.len() {
+                if aux != IDL_HANDLE_PRESENT_SENTINEL {
                     return Err(KernelErrorCode::InvalidTransfer);
                 }
-                let idx = read_u64_le(self.buf, self.pos) as usize;
+                let Some(wbytes) = self.buf[self.pos..].first_chunk::<8>() else {
+                    return Err(KernelErrorCode::InvalidTransfer);
+                };
+                let idx = u64::from_le_bytes(*wbytes) as usize;
                 self.pos += 8;
                 let cap = *self
                     .handles

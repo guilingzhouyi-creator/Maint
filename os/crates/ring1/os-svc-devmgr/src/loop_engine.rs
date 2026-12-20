@@ -3,13 +3,16 @@
 
 use os_abi::constants::SVC_MAX_DEVMGR_PROBES;
 use os_abi::device_abi::{
-    BusEnumeratorPort, DeviceAdmissionPort, DeviceLifecycleState, DriverClassManagerPort,
+    BusEnumeratorPort, DeviceAdmissionPort, DeviceLifecycleState, DriverClassId,
+    DriverClassManagerPort,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::procmgr_abi::ProcControlPort;
+use os_abi::procmgr_abi::{HeartbeatFrameV2, ProcControlPort};
 
+use crate::composite::{CompositeBindTable, ResolvedComposite};
 use crate::matcher::DriverMatchTable;
 use crate::orchestrator::DriverOrchestrator;
+use crate::orchestrator_types::ClassManagerRegistry;
 use crate::prober::DeviceProber;
 
 /// Telemetry report produced by one bounded 6-stage `DevMgrLoop` tick (`M0..=M5`).
@@ -18,7 +21,9 @@ pub struct DevMgrTickReport {
     pub ticks_executed: u64,
     pub discovered: usize,
     pub hot_unplugged: usize,
+    pub bindings_started: usize,
     pub brought_online: usize,
+    pub composites_resolved: usize,
     pub quarantined: usize,
     pub rebinds_triggered: usize,
     pub should_park: bool,
@@ -37,12 +42,14 @@ impl DevMgrLoop {
     }
 
     /// Execute Stages `M0..=M5` across pluggable buses, declarative rules, governance admission,
-    /// open class managers, and `ProcControlPort` without blocking on any peer CPL3 domain.
+    /// open `ClassManagerRegistry`, `CompositeBindTable`, heartbeats, and `ProcControlPort`.
     // ALLOW_REASON: zero-copy orchestrator tick borrows independent Ring 1 subsystems without alloc.
     #[allow(clippy::too_many_arguments)]
     pub fn step_tick<
         const MAX_DEVS: usize,
         const RULES: usize,
+        const CLASSES: usize,
+        const COMP: usize,
         A: DeviceAdmissionPort,
         C: ProcControlPort,
     >(
@@ -52,8 +59,11 @@ impl DevMgrLoop {
         rules: &DriverMatchTable<RULES>,
         enumerators: &mut [&mut dyn BusEnumeratorPort],
         class_managers: &mut [&mut dyn DriverClassManagerPort],
+        class_registry: Option<&ClassManagerRegistry<CLASSES>>,
+        composites: Option<&CompositeBindTable<COMP>>,
         gov: &mut A,
         proc_ctrl: &mut C,
+        driver_heartbeats: &[HeartbeatFrameV2],
         rebind_uids: &[u32],
     ) -> Result<DevMgrTickReport, KernelErrorCode> {
         self.ticks_executed = self.ticks_executed.saturating_add(1);
@@ -79,6 +89,37 @@ impl DevMgrLoop {
             }
         }
 
+        // M1: Promote Binding devices to Online ONLY upon verified first driver heartbeat.
+        for hb in driver_heartbeats.iter().take(SVC_MAX_DEVMGR_PROBES) {
+            if let Ok(n) = orch.on_driver_heartbeat(hb) {
+                rep.brought_online += n;
+            }
+        }
+
+        // M2: Evaluate DFv2 composite specifications against currently discovered devices.
+        if let Some(comp_tbl) = composites
+            && comp_tbl.spec_count() > 0
+        {
+            let mut devs = [os_abi::device_abi::DeviceDescV2::empty(); MAX_DEVS];
+            let mut dev_n = 0usize;
+            let mut mask = orch.occupied_mask();
+            while mask != 0 && dev_n < MAX_DEVS {
+                let s = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                if let Some(r) = orch.record_by_slot(s) {
+                    devs[dev_n] = r.device;
+                    dev_n += 1;
+                }
+            }
+            let mut resolved = [ResolvedComposite {
+                composite_id: 0,
+                target_class_id: DriverClassId(0),
+                parent_count: 0,
+                parent_device_uids: [0; 4],
+            }; 8];
+            rep.composites_resolved = comp_tbl.evaluate_ready(&devs[..dev_n], rules, &mut resolved);
+        }
+
         // M5 (rebind trigger from procmgr HalfOpen): transition Quarantined -> Matched.
         for &uid in rebind_uids.iter().take(SVC_MAX_DEVMGR_PROBES) {
             if orch.request_rebind(uid).is_ok() {
@@ -86,15 +127,31 @@ impl DevMgrLoop {
             }
         }
 
-        // M1..M4: Progress bounded slots along Discovered -> Matched -> Admitted -> Binding -> Online.
+        // M3..M4: Progress bounded slots along Discovered -> Matched -> Admitted -> Binding.
         let mut scan = orch.occupied_mask();
         let mut budget = SVC_MAX_DEVMGR_PROBES;
         while scan != 0 && budget > 0 {
             let slot = scan.trailing_zeros() as usize;
             scan &= scan - 1;
-            let Some(prev_state) = orch.record_by_slot(slot).map(|r| r.state) else {
+            let Some(rec) = orch.record_by_slot(slot) else {
                 continue;
             };
+            let prev_state = rec.state;
+            if let Some(reg) = class_registry {
+                let class_id = rec
+                    .matched_rule
+                    .map(|r| DriverClassId(r.class_id))
+                    .or_else(|| {
+                        rules
+                            .match_device(&rec.device)
+                            .map(|m| DriverClassId(m.rule.class_id))
+                    });
+                if let Some(cid) = class_id
+                    && reg.get(cid).is_none()
+                {
+                    continue;
+                }
+            }
             if matches!(
                 prev_state,
                 DeviceLifecycleState::Discovered
@@ -104,7 +161,9 @@ impl DevMgrLoop {
                 budget -= 1;
                 let next =
                     orch.drive_slot_toward_online(slot, rules, gov, class_managers, proc_ctrl)?;
-                if next == DeviceLifecycleState::Online {
+                if next == DeviceLifecycleState::Binding {
+                    rep.bindings_started += 1;
+                } else if next == DeviceLifecycleState::Online {
                     rep.brought_online += 1;
                 } else if next == DeviceLifecycleState::Quarantined {
                     rep.quarantined += 1;
@@ -114,6 +173,7 @@ impl DevMgrLoop {
 
         rep.should_park = rep.discovered == 0
             && rep.hot_unplugged == 0
+            && rep.bindings_started == 0
             && rep.brought_online == 0
             && rep.quarantined == 0
             && rep.rebinds_triggered == 0;

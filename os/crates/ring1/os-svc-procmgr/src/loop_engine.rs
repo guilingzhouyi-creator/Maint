@@ -1,12 +1,15 @@
 //! Standardized 6-stage Ring 1 Process Manager Execution Loop (`ProcMgrLoop`, `#![no_std]`,
 //! `#![forbid(unsafe_code)]`, zero heap, bounded per-tick work quanta).
 
+use os_abi::async_abi::{AsyncCqeV2, AsyncSqeV2};
 use os_abi::codec::read_u32_le;
 use os_abi::constants::{ABI_FAULT_MAGIC, ABI_VERSION, SVC_MAX_PROCMGR_ACTIONS};
 use os_abi::error::KernelErrorCode;
 use os_abi::ipc::FaultFrameV2;
-use os_abi::procmgr_abi::{HeartbeatFrameV2, ProcControlPort};
+use os_abi::procmgr_abi::{DomainTeardownHookPort, HeartbeatFrameV2, ProcControlPort};
+use os_abi::upcall_abi::UpcallRingV2;
 
+use crate::async_sched::AsyncTaskScheduler;
 use crate::circuit::CircuitState;
 use crate::manager::{ReconcileDirective, SystemProcManager};
 
@@ -16,16 +19,22 @@ pub struct ProcMgrTickInput<'a> {
     pub now_tick: u64,
     pub heartbeats: &'a [HeartbeatFrameV2],
     pub faults: &'a [(u32, FaultFrameV2)],
+    pub async_cqes: &'a [AsyncCqeV2],
 }
 
 /// Telemetry summary produced by one bounded `ProcMgrLoop` reconciliation tick.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ProcMgrLoopStats {
     pub ticks_executed: u64,
+    pub upcalls_ingested: usize,
     pub heartbeats_ingested: usize,
     pub faults_processed: usize,
+    pub dependents_cascaded: usize,
     pub liveness_timeouts_faulted: usize,
     pub spawns_dispatched: usize,
+    pub teardowns_dispatched: usize,
+    pub async_cqes_processed: usize,
+    pub async_sqes_staged: usize,
     pub circuits_tripped_open: usize,
     pub ready_units: usize,
     pub should_park: bool,
@@ -43,11 +52,23 @@ impl ProcMgrLoop {
         Self { ticks_executed: 0 }
     }
 
-    /// Execute bounded Stages `P0..=P5` without blocking on any peer CPL3 domain.
-    pub fn step_tick<const N: usize, C: ProcControlPort>(
+    /// Execute bounded Stages `P0..=P5` connecting upcall draining, heartbeats, cascading faults,
+    /// teardown directives, channel-bound spawning, and Ring 1 cooperative async SQE/CQE pumping.
+    // ALLOW_REASON: Explicit zero-alloc borrowed subsystems avoid wrapper boilerplate on the Ring 1 loop.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_tick<
+        const N: usize,
+        const UPCALL_CAP: usize,
+        const ASYNC_TASKS: usize,
+        C: ProcControlPort,
+        H: DomainTeardownHookPort,
+    >(
         &mut self,
         mgr: &mut SystemProcManager<N>,
         ctrl: &mut C,
+        hook: &mut H,
+        upcalls: Option<&mut UpcallRingV2<UPCALL_CAP>>,
+        mut async_pump: Option<(&mut AsyncTaskScheduler<ASYNC_TASKS>, &mut [AsyncSqeV2])>,
         input: &ProcMgrTickInput<'_>,
     ) -> Result<ProcMgrLoopStats, KernelErrorCode> {
         self.ticks_executed = self.ticks_executed.saturating_add(1);
@@ -56,22 +77,34 @@ impl ProcMgrLoop {
             ..ProcMgrLoopStats::default()
         };
 
-        // P0: Drain non-blocking HeartbeatFrameV2 & FaultFrameV2 events (bounded by quanta).
+        // P0: Drain Ring 0 upcalls, HeartbeatFrameV2, FaultFrameV2, and Ring 0 AsyncCqeV2 completions.
+        if let Some(ring) = upcalls {
+            stats.upcalls_ingested = mgr.ingest_upcalls(ring, ctrl, hook, input.now_tick);
+        }
         for hb in input.heartbeats.iter().take(SVC_MAX_PROCMGR_ACTIONS) {
             if mgr.ingest_heartbeat(hb).is_ok() {
                 stats.heartbeats_ingested += 1;
             }
         }
         for &(domain_id, ref fault) in input.faults.iter().take(SVC_MAX_PROCMGR_ACTIONS) {
-            if let Ok((_, _, cstate)) = mgr.handle_fault(domain_id, fault, ctrl, input.now_tick) {
+            if let Ok(out) = mgr.handle_fault(domain_id, fault, ctrl, hook, input.now_tick) {
                 stats.faults_processed += 1;
-                if cstate == CircuitState::Open {
+                stats.dependents_cascaded += out.cascaded_dependents;
+                if out.circuit_state == CircuitState::Open {
                     stats.circuits_tripped_open += 1;
+                }
+                if let Some((sched, _)) = async_pump.as_mut() {
+                    let _ = sched.cancel_domain(domain_id);
                 }
             }
         }
+        if let Some((sched, _)) = async_pump.as_mut()
+            && !input.async_cqes.is_empty()
+        {
+            stats.async_cqes_processed = sched.on_cqe_batch(input.async_cqes);
+        }
 
-        // P1: Convert heartbeat liveness timeouts into synthetic fault teardown + circuit advance.
+        // P1: Convert heartbeat liveness timeouts (Running + Starting) into synthetic faults.
         let mut timed_out = mgr.scan_liveness_timeouts(input.now_tick);
         let mut budget = SVC_MAX_PROCMGR_ACTIONS;
         while timed_out != 0 && budget > 0 {
@@ -95,41 +128,64 @@ impl ProcMgrLoop {
                 };
                 let wire = timeout_fault.to_le_bytes();
                 timeout_fault.crc32c = read_u32_le(&wire, 60);
-                if let Ok((_, _, cstate)) =
-                    mgr.handle_fault(dom_id, &timeout_fault, ctrl, input.now_tick)
+                if let Ok(out) =
+                    mgr.handle_fault(dom_id, &timeout_fault, ctrl, hook, input.now_tick)
                 {
                     stats.liveness_timeouts_faulted += 1;
-                    if cstate == CircuitState::Open {
+                    stats.dependents_cascaded += out.cascaded_dependents;
+                    if out.circuit_state == CircuitState::Open {
                         stats.circuits_tripped_open += 1;
+                    }
+                    if let Some((sched, _)) = async_pump.as_mut() {
+                        let _ = sched.cancel_domain(dom_id);
                     }
                 }
             }
         }
 
-        // P2..P4: Evaluate O(1) BitDependencyDag readiness & circuit breaker; dispatch bounded spawns.
+        // P2..P4: Evaluate O(1) BitDependencyDag readiness, teardowns & circuit breaker.
         let mut scan = mgr.occupied_mask();
-        let mut spawn_budget = SVC_MAX_PROCMGR_ACTIONS;
-        while scan != 0 && spawn_budget > 0 {
+        let mut action_budget = SVC_MAX_PROCMGR_ACTIONS;
+        while scan != 0 && action_budget > 0 {
             let slot = scan.trailing_zeros() as usize;
             scan &= scan - 1;
             match mgr.evaluate_slot(slot, input.now_tick) {
+                ReconcileDirective::Teardown => {
+                    let dom_id = mgr.unit(slot).map_or(0, |u| u.domain_id);
+                    if mgr.reconcile_teardown(slot, ctrl, hook).is_ok() {
+                        stats.teardowns_dispatched += 1;
+                        action_budget -= 1;
+                        if dom_id != 0
+                            && let Some((sched, _)) = async_pump.as_mut()
+                        {
+                            let _ = sched.cancel_domain(dom_id);
+                        }
+                    }
+                }
                 ReconcileDirective::Spawn | ReconcileDirective::Restart
                     if mgr
                         .reconcile_spawn(slot, ctrl, None, input.now_tick)
                         .is_ok() =>
                 {
                     stats.spawns_dispatched += 1;
-                    spawn_budget -= 1;
+                    action_budget -= 1;
                 }
                 _ => {}
             }
         }
 
-        // P5: Publish ready count and idle park advisory.
+        // P5: Stage batched Ring 1 async SQEs (incl. Ring 0 epoch cancels) and publish park advisory.
+        if let Some((sched, sqe_out)) = async_pump {
+            stats.async_sqes_staged = sched.stage_sqe_batch(sqe_out);
+        }
         stats.ready_units = mgr.ready_mask().count_ones() as usize;
-        stats.should_park = stats.faults_processed == 0
+        stats.should_park = stats.upcalls_ingested == 0
+            && stats.faults_processed == 0
             && stats.liveness_timeouts_faulted == 0
-            && stats.spawns_dispatched == 0;
+            && stats.spawns_dispatched == 0
+            && stats.teardowns_dispatched == 0
+            && stats.async_cqes_processed == 0
+            && stats.async_sqes_staged == 0;
         Ok(stats)
     }
 }

@@ -9,9 +9,9 @@ use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlParamSpecV2, IdlPrimitiveType};
 use os_abi::native_bus::{ObjectId, ObjectVersion};
 use os_console::console::{ConsoleParseErrorKind, parse_typed_command, scan_forbidden_chars};
-use os_svc_storage::storage_contract::{StoragePurpose, StoragePurposeCap};
+use os_svc_storage::storage_contract::{StoragePurposeCap, StoragePurposeId};
 use os_svc_storage::storage_pool::{
-    BlockMediaProfile, NativeStoragePool, PowerCutPoint, StorageClass, StorageCommitSpec,
+    BlockMediaProfileId, NativeStoragePool, PowerCutPoint, StorageClass, StorageCommitSpec,
 };
 
 #[kani::proof]
@@ -82,15 +82,15 @@ fn kani_storage_r2_distinct_fault_domains_and_capacity_conservation() {
 
     let mut pool: NativeStoragePool<3, 4, 4> = NativeStoragePool::new();
     assert_eq!(
-        pool.attach_device(1, 10, BlockMediaProfile::Conventional, c1),
+        pool.attach_device(1, 10, BlockMediaProfileId::CONVENTIONAL, c1),
         Ok(())
     );
     assert_eq!(
-        pool.attach_device(2, 20, BlockMediaProfile::Conventional, c2),
+        pool.attach_device(2, 20, BlockMediaProfileId::CONVENTIONAL, c2),
         Ok(())
     );
     assert_eq!(
-        pool.attach_device(3, 30, BlockMediaProfile::Conventional, c3),
+        pool.attach_device(3, 30, BlockMediaProfileId::CONVENTIONAL, c3),
         Ok(())
     );
     let sum = pool.capacity_summary();
@@ -122,19 +122,9 @@ fn kani_storage_r2_distinct_fault_domains_and_capacity_conservation() {
 #[kani::proof]
 #[kani::unwind(8)]
 fn kani_storage_purpose_cap_anti_misclassification() {
-    let purpose_idx: u8 = kani::any();
+    let purpose_idx: u16 = kani::any();
     kani::assume(purpose_idx >= 1 && purpose_idx <= 9);
-    let purpose = match purpose_idx {
-        1 => StoragePurpose::Cache,
-        2 => StoragePurpose::Scratch,
-        3 => StoragePurpose::State,
-        4 => StoragePurpose::UserData,
-        5 => StoragePurpose::Log,
-        6 => StoragePurpose::Artifact,
-        7 => StoragePurpose::Model,
-        8 => StoragePurpose::Ledger,
-        _ => StoragePurpose::Device,
-    };
+    let purpose = StoragePurposeId(purpose_idx);
     let class = if kani::any() {
         StorageClass::R1Single
     } else {
@@ -184,7 +174,7 @@ fn kani_storage_commit_chain_detects_misdirected_sector() {
 
     let mut pool: NativeStoragePool<1, 2, 2> = NativeStoragePool::new();
     assert_eq!(
-        pool.attach_device(1, 10, BlockMediaProfile::Conventional, 100),
+        pool.attach_device(1, 10, BlockMediaProfileId::CONVENTIONAL, 100),
         Ok(())
     );
     assert_eq!(
@@ -445,7 +435,8 @@ fn kani_devmgr_match_specificity_and_device_fsm() {
 fn kani_driver_loop_fsm_quiesce_and_revocation_fail_closed() {
     use os_abi::device_abi::DriverClassId;
     use os_abi::driver_loop::{
-        DriverControlCmd, DriverDomainLoop, DriverLoopHostPort, DriverLoopState, DriverTickBudget,
+        DriverControlCmd, DriverDomainLoop, DriverHostHealth, DriverHostPort, DriverLoopState,
+        DriverTickBudget,
     };
     use os_abi::procmgr_abi::HeartbeatFrameV2;
 
@@ -454,8 +445,8 @@ fn kani_driver_loop_fsm_quiesce_and_revocation_fail_closed() {
         submitted: usize,
         in_flight: u16,
     }
-    impl DriverLoopHostPort for DummyHost {
-        fn class_id(&self) -> DriverClassId {
+    impl DriverHostPort for DummyHost {
+        fn driver_class_id(&self) -> DriverClassId {
             DriverClassId::BLOCK
         }
         fn poll_control(&mut self) -> DriverControlCmd {
@@ -478,6 +469,15 @@ fn kani_driver_loop_fsm_quiesce_and_revocation_fail_closed() {
             self.in_flight = 0;
         }
         fn emit_heartbeat(&mut self, _: HeartbeatFrameV2) {}
+        fn health_snapshot(&self) -> DriverHostHealth {
+            DriverHostHealth {
+                class_id: DriverClassId::BLOCK,
+                in_flight: self.in_flight,
+                irq_armed: self.in_flight == 0,
+                quarantined: false,
+                completed_total: 0,
+            }
+        }
     }
 
     let mut lp = DriverDomainLoop::new(5, 1, DriverTickBudget::default());
@@ -534,9 +534,9 @@ fn kani_dma_window_table_non_overlap_and_bounds() {
 #[kani::proof]
 #[kani::unwind(12)]
 fn kani_fixed_driver_ring_wraparound_conservation() {
-    use os_abi::driver_ports::FixedDriverRing;
+    use os_abi::fixed_ring::FixedRing;
 
-    let mut ring = FixedDriverRing::<u32, 4>::new();
+    let mut ring = FixedRing::<u32, 4>::new_filled(0);
     let a: u32 = kani::any();
     let b: u32 = kani::any();
     let c: u32 = kani::any();
@@ -675,7 +675,7 @@ fn kani_fw_platform_driver_loop_fail_closed() {
     use os_abi::driver_loop::{
         DriverControlCmd, DriverDomainLoop, DriverLoopState, DriverTickBudget,
     };
-    use os_drv_platform::{FirmwarePlatformOp, FirmwarePlatformReq, PlatformDriverHost};
+    use os_drv_platform::{FirmwarePlatformReq, PlatformDriverHost, PlatformOpId};
 
     let trigger_unplug: bool = kani::any();
     let mut host = PlatformDriverHost::<4>::new(85_000, 4096);
@@ -684,7 +684,7 @@ fn kani_fw_platform_driver_loop_fail_closed() {
     assert!(
         host.enqueue_req(FirmwarePlatformReq {
             revocation_epoch: 1,
-            op: FirmwarePlatformOp::ReadThermalTelemetry,
+            op: PlatformOpId::READ_THERMAL_TELEMETRY,
             sample_value: 90_000,
             payload_bytes: 0,
         })
@@ -700,7 +700,7 @@ fn kani_fw_platform_driver_loop_fail_closed() {
         assert_eq!(
             host.enqueue_req(FirmwarePlatformReq {
                 revocation_epoch: 1,
-                op: FirmwarePlatformOp::ReadSmbiosInventory,
+                op: PlatformOpId::READ_SMBIOS_INVENTORY,
                 sample_value: 0,
                 payload_bytes: 0,
             }),

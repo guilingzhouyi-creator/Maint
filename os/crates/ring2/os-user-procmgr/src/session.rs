@@ -53,7 +53,7 @@ impl<const N: usize> UserSessionTable<N> {
         self.active_mask.count_ones() as usize
     }
 
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn find_slot(&self, session_id: u32) -> Option<usize> {
         let mut mask = self.active_mask;
@@ -124,6 +124,7 @@ impl<const N: usize> UserSessionTable<N> {
     }
 
     /// Charge workspace job quota inside `session_id` (enforces attenuation + memory + job caps).
+    #[inline(always)]
     pub(crate) fn charge_job_quota(
         &mut self,
         session_id: u32,
@@ -152,10 +153,25 @@ impl<const N: usize> UserSessionTable<N> {
         Ok(slot)
     }
 
-    pub(crate) fn release_job_quota(&mut self, session_id: u32, mem_pages: u64) {
-        if let Some(slot) = self.find_slot(session_id) {
-            self.used_mem_pages[slot] = self.used_mem_pages[slot].saturating_sub(mem_pages);
-            self.active_job_counts[slot] = self.active_job_counts[slot].saturating_sub(1);
-        }
+    #[inline(always)]
+    pub(crate) fn release_job_quota_hint(
+        &mut self,
+        slot_hint: usize,
+        session_id: u32,
+        mem_pages: u64,
+    ) {
+        let slot = if slot_hint < N
+            && (self.active_mask & (1u64 << slot_hint)) != 0
+            && self.hot_session_ids[slot_hint] == session_id
+        {
+            slot_hint
+        } else {
+            let Some(s) = self.find_slot(session_id) else {
+                return;
+            };
+            s
+        };
+        self.used_mem_pages[slot] = self.used_mem_pages[slot].saturating_sub(mem_pages);
+        self.active_job_counts[slot] = self.active_job_counts[slot].saturating_sub(1);
     }
 }

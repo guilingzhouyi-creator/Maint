@@ -2,13 +2,17 @@
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap).
 
 use crate::bitset_pool::{GenHandle, valid_mask_u64};
-use crate::codec::{crc32c_abi, write_bytes};
+use crate::codec::Crc32cHasher;
 use crate::constants::{ABI_DEV_ADMIT_REQ_MAGIC, ABI_DEV_ADMIT_VERDICT_MAGIC, ABI_VERSION};
 use crate::device_abi::{
     BusKind, DeviceDescV2, DriverBindPlanV2, DriverClassId, DriverMatchRuleV2,
 };
 use crate::error::KernelErrorCode;
 use crate::service_channel::ServiceChannelDescV2;
+
+const ADMIT_REQ_MAGIC_SEED: u32 = Crc32cHasher::const_seed(&ABI_DEV_ADMIT_REQ_MAGIC.to_le_bytes());
+const ADMIT_VERDICT_MAGIC_SEED: u32 =
+    Crc32cHasher::const_seed(&ABI_DEV_ADMIT_VERDICT_MAGIC.to_le_bytes());
 
 /// 64-byte device admission request sent from Ring 1 `devmgr` to Ring 1 `govsvc`.
 #[repr(C, align(64))]
@@ -83,32 +87,28 @@ impl DeviceAdmissionReqV2 {
         }
     }
 
-    fn encode_body(&self) -> [u8; 60] {
-        let mut out = [0u8; 60];
-        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
-        let _ = write_bytes(&mut out, 6, &self.flags.to_le_bytes());
-        let _ = write_bytes(&mut out, 8, &self.driver_image_hash_prefix.to_le_bytes());
-        let _ = write_bytes(&mut out, 16, &self.requested_dma_bytes.to_le_bytes());
-        let _ = write_bytes(&mut out, 24, &self.policy_epoch.to_le_bytes());
-        let _ = write_bytes(&mut out, 32, &self.device_uid.to_le_bytes());
-        let _ = write_bytes(&mut out, 36, &self.rule_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 40, &self.acs_group_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 44, &self.requested_pasid.to_le_bytes());
-        let _ = write_bytes(&mut out, 48, &self.bus_kind.to_le_bytes());
-        let _ = write_bytes(&mut out, 50, &self.class_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 52, &self.vendor_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 54, &self.device_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 56, &self.dev_flags.to_le_bytes());
-        let _ = write_bytes(&mut out, 58, &self.reserved0.to_le_bytes());
-        out
+    #[inline]
+    fn compute_crc_with_valid_magic(&self) -> u32 {
+        let mut h = Crc32cHasher::from_raw_seed(ADMIT_REQ_MAGIC_SEED);
+        h.write_u16_pair(self.abi_version, self.flags);
+        h.write_u64(self.driver_image_hash_prefix);
+        h.write_u64(self.requested_dma_bytes);
+        h.write_u64(self.policy_epoch);
+        h.write_u32(self.device_uid);
+        h.write_u32(self.rule_id);
+        h.write_u32(self.acs_group_id);
+        h.write_u32(self.requested_pasid);
+        h.write_u16_pair(self.bus_kind, self.class_id);
+        h.write_u16_pair(self.vendor_id, self.device_id);
+        h.write_u16_pair(self.dev_flags, self.reserved0);
+        h.finish()
     }
 
     #[must_use]
     pub fn seal(mut self) -> Self {
         self.magic = ABI_DEV_ADMIT_REQ_MAGIC;
         self.abi_version = ABI_VERSION;
-        self.crc32c = crc32c_abi(&self.encode_body());
+        self.crc32c = self.compute_crc_with_valid_magic();
         self
     }
 
@@ -125,7 +125,7 @@ impl DeviceAdmissionReqV2 {
         if self.reserved0 != 0 {
             return Err(KernelErrorCode::ReservedNonZero);
         }
-        if crc32c_abi(&self.encode_body()) != self.crc32c {
+        if self.compute_crc_with_valid_magic() != self.crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())
@@ -150,24 +150,26 @@ impl DeviceAdmissionVerdictV2 {
         }
     }
 
-    fn encode_body(&self) -> [u8; 28] {
-        let mut out = [0u8; 28];
-        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
-        let _ = write_bytes(&mut out, 6, &[self.admitted, self.deny_reason]);
-        let _ = write_bytes(&mut out, 8, &self.policy_epoch.to_le_bytes());
-        let _ = write_bytes(&mut out, 16, &self.device_uid.to_le_bytes());
-        let _ = write_bytes(&mut out, 20, &self.approved_dma_mb.to_le_bytes());
-        let _ = write_bytes(&mut out, 22, &[self.approved_pasid_flag, self.reserved0]);
-        let _ = write_bytes(&mut out, 24, &self.audit_seq.to_le_bytes());
-        out
+    #[inline]
+    fn compute_crc_with_valid_magic(&self) -> u32 {
+        let mut h = Crc32cHasher::from_raw_seed(ADMIT_VERDICT_MAGIC_SEED);
+        h.write_u16_u8_u8(self.abi_version, self.admitted, self.deny_reason);
+        h.write_u64(self.policy_epoch);
+        h.write_u32(self.device_uid);
+        h.write_u16_u8_u8(
+            self.approved_dma_mb,
+            self.approved_pasid_flag,
+            self.reserved0,
+        );
+        h.write_u32(self.audit_seq);
+        h.finish()
     }
 
     #[must_use]
     pub fn seal(mut self) -> Self {
         self.magic = ABI_DEV_ADMIT_VERDICT_MAGIC;
         self.abi_version = ABI_VERSION;
-        self.crc32c = crc32c_abi(&self.encode_body());
+        self.crc32c = self.compute_crc_with_valid_magic();
         self
     }
 
@@ -184,7 +186,7 @@ impl DeviceAdmissionVerdictV2 {
         if self.reserved0 != 0 {
             return Err(KernelErrorCode::ReservedNonZero);
         }
-        if crc32c_abi(&self.encode_body()) != self.crc32c {
+        if self.compute_crc_with_valid_magic() != self.crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())
@@ -200,6 +202,9 @@ impl DeviceAdmissionVerdictV2 {
 /// Pluggable bus discovery port implemented by PCIe ECAM, ACPI/Platform, Firmware, or external buses.
 pub trait BusEnumeratorPort {
     fn bus_kind(&self) -> BusKind;
+    fn display_name(&self) -> &'static str {
+        "EXT-BUS"
+    }
     /// Optional monotonic inventory epoch (`0` = always poll; non-zero enables O(1) unchanged skip).
     fn current_epoch(&self) -> u64 {
         0
@@ -210,8 +215,11 @@ pub trait BusEnumeratorPort {
 /// Open driver class manager plugin port (Block, Accel, FirmwarePlatform, and future Net/Display/Input).
 pub trait DriverClassManagerPort {
     fn class_id(&self) -> DriverClassId;
+    fn display_name(&self) -> &'static str {
+        "EXT-CLS"
+    }
     fn build_bind_plan(
-        &self,
+        &mut self,
         dev: &DeviceDescV2,
         rule: &DriverMatchRuleV2,
     ) -> Result<DriverBindPlanV2, KernelErrorCode>;
@@ -230,80 +238,6 @@ pub trait DeviceAdmissionPort {
         &mut self,
         req: &DeviceAdmissionReqV2,
     ) -> Result<DeviceAdmissionVerdictV2, KernelErrorCode>;
-}
-
-/// Zero-heap, power-of-two bitmask FIFO ring for CPL3 driver hosts (zero runtime `%` division).
-#[derive(Debug, Clone)]
-pub struct FixedDriverRing<T: Copy, const Q: usize> {
-    buf: [Option<T>; Q],
-    head: usize,
-    tail: usize,
-    len: usize,
-}
-
-impl<T: Copy, const Q: usize> Default for FixedDriverRing<T, Q> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<T: Copy, const Q: usize> FixedDriverRing<T, Q> {
-    const MASK: usize = {
-        assert!(Q > 0 && Q.is_power_of_two() && Q <= 256);
-        Q - 1
-    };
-
-    #[must_use]
-    pub const fn new() -> Self {
-        let _ = Self::MASK;
-        Self {
-            buf: [None; Q],
-            head: 0,
-            tail: 0,
-            len: 0,
-        }
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub const fn len(&self) -> usize {
-        self.len
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    #[inline(always)]
-    pub fn push(&mut self, item: T) -> Result<(), KernelErrorCode> {
-        if self.len >= Q {
-            return Err(KernelErrorCode::BackpressureFull);
-        }
-        self.buf[self.tail] = Some(item);
-        self.tail = (self.tail + 1) & Self::MASK;
-        self.len += 1;
-        Ok(())
-    }
-
-    #[inline(always)]
-    pub fn pop(&mut self) -> Option<T> {
-        if self.len == 0 {
-            return None;
-        }
-        let item = self.buf[self.head].take();
-        self.head = (self.head + 1) & Self::MASK;
-        self.len -= 1;
-        item
-    }
-
-    #[inline(always)]
-    pub fn clear(&mut self) {
-        self.head = 0;
-        self.tail = 0;
-        self.len = 0;
-    }
 }
 
 /// Generic bitset-indexed bound device registry shared by all Ring 1 `DriverClassManagerPort` impls.
@@ -398,4 +332,22 @@ impl<M: Copy, const MAX_DEVS: usize> BoundDeviceTable<M, MAX_DEVS> {
         let slot = self.find_slot(device_uid)?;
         Some((self.metas[slot], self.handles[slot], self.channels[slot]))
     }
+
+    #[must_use]
+    pub fn contains_meta(&self, target: M) -> bool
+    where
+        M: PartialEq,
+    {
+        let mut scan = self.live_mask & Self::VALID_MASK;
+        while scan != 0 {
+            let idx = scan.trailing_zeros() as usize;
+            scan &= scan - 1;
+            if self.metas[idx] == target {
+                return true;
+            }
+        }
+        false
+    }
 }
+
+pub use crate::driver_id::{ClassBindProfile, DriverIdAllocator};

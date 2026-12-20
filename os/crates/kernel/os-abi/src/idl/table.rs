@@ -1,9 +1,11 @@
 //! Zero-heap strongly-typed structured result table (`IdlResultTableV2`) shared identically
 //! by the human interactive console, COM1 rescue terminal, and AI agent/SDK consumers.
 
+use crate::ascii_fmt::{copy_ascii_at, write_hex32_upper, write_u64_dec};
 use crate::constants::{IDL_MAX_TABLE_COLS, IDL_MAX_TABLE_ROWS};
 use crate::error::KernelErrorCode;
 use crate::idl::types::copy_fixed_ascii;
+use crate::utf8::{copy_bytes_at, floor_char_boundary, str_from_fixed};
 
 /// Compact typed cell stored inside [`IdlResultTableV2`] (zero heap, Copy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,13 +27,47 @@ impl IdlCellV2 {
         Self::Text(buf, len)
     }
 
+    #[inline(always)]
     #[must_use]
-    pub fn as_text(&self) -> Option<&str> {
+    pub fn as_text_bytes(&self) -> Option<&[u8]> {
         if let Self::Text(buf, len) = self {
             let end = usize::from(*len).min(buf.len());
-            core::str::from_utf8(&buf[..end]).ok()
+            Some(&buf[..end])
         } else {
             None
+        }
+    }
+
+    #[must_use]
+    pub fn as_text(&self) -> Option<&str> {
+        self.as_text_bytes()
+            .and_then(|b| core::str::from_utf8(b).ok())
+    }
+
+    /// Format this cell into `dst[pos..]` as canonical plain UTF-8/ASCII, returning the new cursor.
+    #[must_use]
+    pub fn format_plain_into(&self, dst: &mut [u8], pos: usize) -> usize {
+        match self {
+            Self::Empty => copy_ascii_at(dst, pos, "-"),
+            Self::Bool(b) => copy_ascii_at(dst, pos, if *b { "true" } else { "false" }),
+            Self::U64(v) => write_u64_dec(dst, pos, *v),
+            Self::Bytes(v) => {
+                let p = write_u64_dec(dst, pos, *v);
+                copy_ascii_at(dst, p, "B")
+            }
+            Self::DurationSecs(v) => {
+                let p = write_u64_dec(dst, pos, *v);
+                copy_ascii_at(dst, p, "s")
+            }
+            Self::Hex32(v) => {
+                let p = copy_ascii_at(dst, pos, "0x");
+                write_hex32_upper(dst, p, *v)
+            }
+            Self::Status(st) => write_u64_dec(dst, pos, u64::from(st.as_u16())),
+            Self::Text(bytes, len) => {
+                let end = usize::from(*len).min(bytes.len());
+                copy_bytes_at(dst, pos, &bytes[..end])
+            }
         }
     }
 }
@@ -64,10 +100,16 @@ impl IdlColumnDescV2 {
         }
     }
 
+    #[inline(always)]
+    #[must_use]
+    pub fn title_bytes(&self) -> &[u8] {
+        let end = usize::from(self.title_len).min(self.title.len());
+        &self.title[..end]
+    }
+
     #[must_use]
     pub fn title_str(&self) -> &str {
-        let end = usize::from(self.title_len).min(self.title.len());
-        core::str::from_utf8(&self.title[..end]).unwrap_or("")
+        str_from_fixed(&self.title, usize::from(self.title_len))
     }
 }
 
@@ -98,10 +140,44 @@ impl IdlResultTableV2 {
         }
     }
 
+    /// Construct an empty table copying raw UTF-8 title bytes (avoids redundant `from_utf8` + byte loop).
+    #[must_use]
+    pub fn new_from_title_bytes(title: &[u8]) -> Self {
+        let len = floor_char_boundary(title, 48);
+        let mut buf = [0u8; 48];
+        buf[..len].copy_from_slice(&title[..len]);
+        Self {
+            title: buf,
+            title_len: len as u8,
+            col_count: 0,
+            row_count: 0,
+            truncated: false,
+            columns: [const { IdlColumnDescV2::empty() }; IDL_MAX_TABLE_COLS],
+            rows: [[IdlCellV2::Empty; IDL_MAX_TABLE_COLS]; IDL_MAX_TABLE_ROWS],
+        }
+    }
+
+    /// Reset table metadata in-place (avoids zero-initializing 7.8 KiB when reusing a table buffer).
+    #[inline]
+    pub fn reset_with_title_bytes(&mut self, title: &[u8]) {
+        let len = floor_char_boundary(title, self.title.len());
+        self.title[..len].copy_from_slice(&title[..len]);
+        self.title_len = len as u8;
+        self.col_count = 0;
+        self.row_count = 0;
+        self.truncated = false;
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn title_bytes(&self) -> &[u8] {
+        let end = usize::from(self.title_len).min(self.title.len());
+        &self.title[..end]
+    }
+
     #[must_use]
     pub fn title_str(&self) -> &str {
-        let end = usize::from(self.title_len).min(self.title.len());
-        core::str::from_utf8(&self.title[..end]).unwrap_or("")
+        str_from_fixed(&self.title, usize::from(self.title_len))
     }
 
     pub fn add_column(&mut self, col: IdlColumnDescV2) -> Result<usize, KernelErrorCode> {

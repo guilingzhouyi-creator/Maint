@@ -1,17 +1,117 @@
 //! Ring 2 User Job descriptor, spawn request, and telemetry types (`#![no_std]`,
 //! `#![forbid(unsafe_code)]`, zero heap).
 
+use os_abi::error::KernelErrorCode;
 use os_abi::pipeline_abi::UserJobStateV2;
 
-/// Classification of a Ring 2 user-space job.
-#[repr(u8)]
+/// Policy flag forbidding a Ring 2 job (including external `EXT_BASE` kinds) from acquiring foreground focus.
+pub const JOB_FLAG_FORBID_FOREGROUND: u16 = 1 << 0;
+
+/// Open Ring 2 user-space job classification (`1..=4` built-in kinds; `>= 0x8000` external extensions).
+#[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum UserJobKind {
-    #[default]
-    InteractiveCommand = 1,
-    TypedPipelineGroup = 2,
-    BackgroundAgentTask = 3,
-    UserApplication = 4,
+pub struct UserJobKind(pub u16);
+
+impl UserJobKind {
+    pub const INTERACTIVE_COMMAND: Self = Self(1);
+    pub const TYPED_PIPELINE_GROUP: Self = Self(2);
+    pub const BACKGROUND_AGENT_TASK: Self = Self(3);
+    pub const USER_APPLICATION: Self = Self(4);
+    pub const EXT_BASE: u16 = 0x8000;
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        (self.0 >= 1 && self.0 <= 4) || self.0 >= Self::EXT_BASE
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_extension(self) -> bool {
+        self.0 >= Self::EXT_BASE
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn default_policy_flags(self) -> u16 {
+        if self.0 == Self::BACKGROUND_AGENT_TASK.0 {
+            JOB_FLAG_FORBID_FOREGROUND
+        } else {
+            0
+        }
+    }
+}
+
+/// Receipt returned by [`UserProcBackendPort::drain_session_resources`] during session teardown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SessionDrainReceipt {
+    pub mounts_unmounted: u32,
+    pub approvals_drained: u32,
+    pub pending_mounts: u32,
+    pub pending_approvals: u32,
+}
+
+impl SessionDrainReceipt {
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_fully_drained(&self) -> bool {
+        self.pending_mounts == 0 && self.pending_approvals == 0
+    }
+}
+
+/// Lower-domain execution & session teardown port decoupling Ring 2 `UserProcessManager`
+/// from Ring 1/Ring 0 namespace mounts, approval queues, and execution contexts.
+pub trait UserProcBackendPort {
+    fn on_job_spawned(
+        &mut self,
+        job_id: u32,
+        session_id: u32,
+        domain_id: u32,
+        kind: UserJobKind,
+    ) -> Result<(), KernelErrorCode>;
+
+    fn on_job_cancelled(
+        &mut self,
+        job_id: u32,
+        session_id: u32,
+        domain_id: u32,
+    ) -> Result<(), KernelErrorCode>;
+
+    fn drain_session_resources(
+        &mut self,
+        session_id: u32,
+    ) -> Result<SessionDrainReceipt, KernelErrorCode>;
+}
+
+impl UserProcBackendPort for () {
+    #[inline(always)]
+    fn on_job_spawned(
+        &mut self,
+        _job_id: u32,
+        _session_id: u32,
+        _domain_id: u32,
+        _kind: UserJobKind,
+    ) -> Result<(), KernelErrorCode> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn on_job_cancelled(
+        &mut self,
+        _job_id: u32,
+        _session_id: u32,
+        _domain_id: u32,
+    ) -> Result<(), KernelErrorCode> {
+        Ok(())
+    }
+
+    #[inline(always)]
+    fn drain_session_resources(
+        &mut self,
+        _session_id: u32,
+    ) -> Result<SessionDrainReceipt, KernelErrorCode> {
+        Ok(SessionDrainReceipt::default())
+    }
 }
 
 /// Request specification to launch one Ring 2 user job inside an authenticated session.
@@ -20,6 +120,7 @@ pub struct UserJobSpawnSpec<'a> {
     pub session_id: u32,
     pub group_id: u32,
     pub kind: UserJobKind,
+    pub policy_flags: u16,
     pub foreground: bool,
     pub target_user_domain: u32,
     pub requested_tier: u8,
@@ -36,6 +137,7 @@ pub struct UserJobRecord {
     pub session_id: u32,
     pub group_id: u32,
     pub kind: UserJobKind,
+    pub policy_flags: u16,
     pub state: UserJobStateV2,
     pub target_user_domain: u32,
     pub requested_tier: u8,
@@ -54,7 +156,8 @@ impl UserJobRecord {
             job_id: 0,
             session_id: 0,
             group_id: 0,
-            kind: UserJobKind::InteractiveCommand,
+            kind: UserJobKind::INTERACTIVE_COMMAND,
+            policy_flags: 0,
             state: UserJobStateV2::Queued,
             target_user_domain: 0,
             requested_tier: 0,
@@ -70,8 +173,7 @@ impl UserJobRecord {
 
     #[must_use]
     pub fn label_str(&self) -> &str {
-        let len = usize::from(self.label_len).min(self.label.len());
-        core::str::from_utf8(&self.label[..len]).unwrap_or("")
+        os_abi::utf8::str_from_fixed(&self.label, usize::from(self.label_len))
     }
 }
 

@@ -195,3 +195,25 @@ fn deterministic_property_json_roundtrip_and_payload_approval_invariants() {
         assert_eq!(dparsed, decision);
     }
 }
+
+#[test]
+fn w6_json_utf8_bulk_spans_control_escapes_and_extreme_ints_roundtrip() {
+    let mut ctrl = String::from("GateOS中文🚀\t\n\r\"\\");
+    for b in 0u8..0x20 {
+        ctrl.push(char::from(b));
+    }
+    ctrl.push_str("tail_bulk_span_0123456789abcdef_中文");
+
+    let val = JsonValue::Object(vec![
+        ("utf8_ctrl".to_owned(), JsonValue::String(ctrl)),
+        ("i64_min".to_owned(), JsonValue::i64(i64::MIN)),
+        ("i64_max".to_owned(), JsonValue::i64(i64::MAX)),
+        ("u64_max".to_owned(), JsonValue::u64(u64::MAX)),
+        ("zero".to_owned(), JsonValue::u64(0)),
+        ("neg_one".to_owned(), JsonValue::i64(-1)),
+    ]);
+    let encoded = expect_ok(to_json_string_strict(&val), "encode utf8+extremes");
+    assert!(encoded.contains("\\u0000") && encoded.contains("\\u001f"));
+    let decoded = expect_ok(parse_json_strict(&encoded), "decode utf8+extremes");
+    assert_eq!(decoded, val);
+}

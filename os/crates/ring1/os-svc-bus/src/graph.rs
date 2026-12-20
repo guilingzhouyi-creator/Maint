@@ -3,6 +3,8 @@
 
 use os_abi::error::KernelErrorCode;
 
+pub mod placement;
+
 /// One typed node inside an acyclic operation graph.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypedGraphNode {
@@ -169,37 +171,19 @@ impl<const NODES: usize, const EDGES: usize> TypedOpGraph<NODES, EDGES> {
                 .checked_add(1)
                 .ok_or(KernelErrorCode::QuotaExceeded)?;
         }
-        // Kahn topological sort with fixed-size stack queue (zero heap).
-        let mut queue = [0usize; NODES];
-        let mut q_head = 0usize;
-        let mut q_tail = 0usize;
-        for (idx, &deg) in indegree.iter().enumerate().take(self.node_count) {
-            if deg == 0 {
-                queue[q_tail] = idx;
-                q_tail += 1;
-            }
-        }
-        let mut emitted = 0usize;
-        while q_head < q_tail {
-            let cur = queue[q_head];
-            q_head += 1;
-            let cur_id = self.nodes[cur].node_id;
-            out_order[emitted] = cur_id;
-            emitted += 1;
-            for edge in &self.edges[..self.edge_count] {
-                if edge.from_node == cur_id
-                    && let Some(to_idx) = self.node_index(edge.to_node)
-                {
-                    indegree[to_idx] = indegree[to_idx].saturating_sub(1);
-                    if indegree[to_idx] == 0 {
-                        queue[q_tail] = to_idx;
-                        q_tail += 1;
+        let (order_idx, emitted, _) =
+            crate::kahn::kahn_topo_sort(self.node_count, indegree, 0, |cur, emit| {
+                let cur_id = self.nodes[cur].node_id;
+                for edge in &self.edges[..self.edge_count] {
+                    if edge.from_node == cur_id
+                        && let Some(to_idx) = self.node_index(edge.to_node)
+                    {
+                        emit(to_idx);
                     }
                 }
-            }
-        }
-        if emitted != self.node_count {
-            return Err(KernelErrorCode::InvalidRequest);
+            })?;
+        for (pos, &idx_u8) in order_idx.iter().enumerate().take(emitted) {
+            out_order[pos] = self.nodes[usize::from(idx_u8)].node_id;
         }
         Ok(emitted)
     }

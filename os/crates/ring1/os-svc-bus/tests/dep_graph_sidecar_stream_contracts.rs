@@ -17,32 +17,34 @@ use os_abi::stream_abi::{
     StreamBackpressureMode,
 };
 use os_svc_bus::{
-    BUILTIN_IDL_COUNT, ContractSidecarTable, DepNode, DependencyGraph, IdempotencyScopeKey,
-    IdlSchemaRegistry, LedgerRegisterOutcome, OperationReceiptLedger, OutputStreamRing,
-    PipeStageSpec, Plan9TypedPipeline, PresentationMeta, SemanticDepProfile, StreamEmitSpec,
-    build_workspace_activate_graph, lookup_builtin_hot, project_registry_to_view,
+    CORE_DOMAIN_CONTRACT_COUNT, ContractSidecarTable, DepNode, DependencyGraph,
+    IdempotencyScopeKey, IdlSchemaRegistry, LedgerRegisterOutcome, OperationReceiptLedger,
+    OutputStreamRing, PipeStageSpec, Plan9TypedPipeline, PresentationMeta, SemanticDepProfile,
+    StreamEmitSpec, WorkspaceDepSpec, WorkspaceManifestV2, project_registry_to_view,
 };
 
 #[test]
 fn builtins_include_mount_unmount_and_workspace_activate_with_projection() {
-    assert_eq!(BUILTIN_IDL_COUNT, 27);
-    assert_eq!(
-        lookup_builtin_hot(b"storage.mount").map(|c| c.operation_id),
-        Some(OP_STORAGE_MOUNT)
-    );
-    assert_eq!(
-        lookup_builtin_hot(b"storage.unmount").map(|c| c.operation_id),
-        Some(OP_STORAGE_UNMOUNT)
-    );
-    assert_eq!(
-        lookup_builtin_hot(b"workspace.activate").map(|c| c.operation_id),
-        Some(OP_NS_WORKSPACE_ACTIVATE)
-    );
-    let reg_res = IdlSchemaRegistry::<32>::with_builtins();
+    assert_eq!(CORE_DOMAIN_CONTRACT_COUNT, 27);
+    let reg_res = IdlSchemaRegistry::<64>::with_builtins();
     assert!(reg_res.is_ok());
     let Ok(reg) = reg_res else {
         return;
     };
+    assert_eq!(
+        reg.lookup_by_name("storage.mount").map(|c| c.operation_id),
+        Some(OP_STORAGE_MOUNT)
+    );
+    assert_eq!(
+        reg.lookup_by_name("storage.unmount")
+            .map(|c| c.operation_id),
+        Some(OP_STORAGE_UNMOUNT)
+    );
+    assert_eq!(
+        reg.lookup_by_name("workspace.activate")
+            .map(|c| c.operation_id),
+        Some(OP_NS_WORKSPACE_ACTIVATE)
+    );
     let mut view = CatalogProjectionView::<32>::new();
     let attached = 1u32 << DOMAIN_STORAGE;
     let projected = project_registry_to_view(
@@ -52,7 +54,7 @@ fn builtins_include_mount_unmount_and_workspace_activate_with_projection() {
         attached,
         &mut view,
     );
-    assert_eq!(projected, BUILTIN_IDL_COUNT);
+    assert_eq!(projected, CORE_DOMAIN_CONTRACT_COUNT);
     assert_eq!(
         view.lookup_by_name("storage.mount").map(|e| e.entry_state),
         Some(CatalogEntryState::ExecutableNow)
@@ -66,8 +68,62 @@ fn builtins_include_mount_unmount_and_workspace_activate_with_projection() {
 
 #[test]
 fn dependency_graph_enforces_acyclicity_depth_visibility_and_workspace_profiles() {
-    // 1. workspace.activate build-only vs vm-debug
-    let g_build_res = build_workspace_activate_graph(false, false, false);
+    // 1. Data-driven WorkspaceManifestV2 build-only vs vm-debug
+    const BUILD_DEPS: &[WorkspaceDepSpec] = &[
+        WorkspaceDepSpec {
+            kind: ResourceKind::Service,
+            resource_id: 10,
+            generation: 1,
+            requirement_tag: 1,
+            required_interface_ver: 1,
+            optional: false,
+            label: "toolchain:rust",
+        },
+        WorkspaceDepSpec {
+            kind: ResourceKind::Volume,
+            resource_id: 20,
+            generation: 1,
+            requirement_tag: 1,
+            required_interface_ver: 1,
+            optional: false,
+            label: "volume:src",
+        },
+    ];
+    const VM_DEPS: &[WorkspaceDepSpec] = &[
+        WorkspaceDepSpec {
+            kind: ResourceKind::Service,
+            resource_id: 10,
+            generation: 1,
+            requirement_tag: 1,
+            required_interface_ver: 1,
+            optional: false,
+            label: "toolchain:rust",
+        },
+        WorkspaceDepSpec {
+            kind: ResourceKind::Service,
+            resource_id: 30,
+            generation: 1,
+            requirement_tag: 2,
+            required_interface_ver: 1,
+            optional: false,
+            label: "tool:vmm",
+        },
+        WorkspaceDepSpec {
+            kind: ResourceKind::Service,
+            resource_id: 31,
+            generation: 1,
+            requirement_tag: 3,
+            required_interface_ver: 1,
+            optional: false,
+            label: "cap:hw-virt",
+        },
+    ];
+    let build_m = WorkspaceManifestV2 {
+        name: "workspace:build-only",
+        root_resource_id: 1,
+        deps: BUILD_DEPS,
+    };
+    let g_build_res = build_m.build_graph(|_| DependencyNodeState::Ready);
     assert!(g_build_res.is_ok());
     let Ok(g_build) = g_build_res else {
         return;
@@ -80,7 +136,16 @@ fn dependency_graph_enforces_acyclicity_depth_visibility_and_workspace_profiles(
     assert!(rep_build.runnable);
     assert_eq!(rep_build.blocker_count, 0);
 
-    let g_vm_res = build_workspace_activate_graph(true, false, false);
+    let vm_m = WorkspaceManifestV2 {
+        name: "workspace:vm-debug",
+        root_resource_id: 2,
+        deps: VM_DEPS,
+    };
+    let g_vm_res = vm_m.build_graph(|d| match d.resource_id {
+        30 => DependencyNodeState::Missing,
+        31 => DependencyNodeState::ApprovalRequired,
+        _ => DependencyNodeState::Ready,
+    });
     assert!(g_vm_res.is_ok());
     let Ok(g_vm) = g_vm_res else {
         return;

@@ -342,3 +342,5 @@ impl BitSet4096 {
         total
     }
 }
+
+pub use crate::slot_mask::{SlotMask64, SlotMaskIter};

@@ -1,19 +1,15 @@
 //! Compositor rasterization engine (`CompositorEngine`, `TextSurfaceRasterizer`),
 //! Direct-Blit fastpath, Layer 2 T2 Approval overlay rasterizer, and zero-alloc `FocusLeaseTable`.
 
-use os_abi::color_abi::{
-    ClientColorResolver, ClientPaletteV2, ConsoleThemePreset, PAL_BG, PAL_CURSOR, PAL_FG,
-    TrustedColorSlot, TrustedPaletteV2,
-};
+use os_abi::color_abi::{ClientPaletteV2, ConsoleThemePreset, TrustedColorSlot, TrustedPaletteV2};
 use os_abi::constants::{
     UI_CONSOLE_APPROVAL_HINT, UI_CONSOLE_APPROVAL_TITLE, UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX,
 };
 use os_abi::display_abi::DirtyRectV2;
 pub use os_abi::display_abi::RasterGridParams;
-use os_abi::display_geom::encode_pixel_v2;
+use os_abi::display_geom::{draw_ascii_clipped, encode_pixel_v2, rasterize_soa_grid_diff_raw};
 use os_abi::error::KernelErrorCode;
 
-use crate::glyph_atlas::glyph_8x16;
 use crate::scene::LayerScene;
 
 /// Canonical Ring 1 text & trusted-approval surface rasterizer facade.
@@ -70,88 +66,7 @@ pub fn rasterize_soa_grid_diff(
     pixels: &mut [u32],
     out_rects: &mut [DirtyRectV2],
 ) -> (usize, u64) {
-    if params.cols == 0 || params.rows == 0 || params.dirty_rows == 0 {
-        return (0, 0);
-    }
-    let pad_x = usize::from(params.theme.pad_x_px);
-    let pad_y = usize::from(params.theme.pad_y_px);
-    let gw = usize::from(UI_GLYPH_WIDTH_PX);
-    let gh = usize::from(UI_GLYPH_HEIGHT_PX);
-    let fb_w = usize::from(params.fb_width);
-    let fb_h = usize::from(params.fb_height);
-
-    let mut rects_written = 0usize;
-    let mut px_count = 0u64;
-    let mut row_bits = params.dirty_rows;
-    while row_bits != 0 {
-        let vis_row = row_bits.trailing_zeros() as usize;
-        row_bits &= row_bits - 1;
-        if vis_row >= params.rows || vis_row >= params.dirty_spans.len() {
-            continue;
-        }
-        let (c0_u8, c1_u8) = params.dirty_spans[vis_row];
-        let c0 = usize::from(c0_u8).min(params.cols.saturating_sub(1));
-        let c1 = usize::from(c1_u8).min(params.cols.saturating_sub(1));
-        if c0 > c1 {
-            continue;
-        }
-        let py = pad_y + vis_row * gh;
-        if py + gh > fb_h {
-            continue;
-        }
-        let phys_row = (params.ring_top + vis_row) % params.rows;
-        let row_base = phys_row * params.cols;
-
-        for col in c0..=c1 {
-            let px = pad_x + col * gw;
-            if px + gw > fb_w {
-                break;
-            }
-            let idx = row_base + col;
-            let cp = params.cells_glyph.get(idx).copied().unwrap_or(0x20);
-            let (fg_rgb, bg_rgb) = ClientColorResolver::resolve_pair(
-                params.theme,
-                params.cells_fg.get(idx).copied().unwrap_or(PAL_FG),
-                params.cells_bg.get(idx).copied().unwrap_or(PAL_BG),
-            );
-            let fg = encode_pixel_v2(fg_rgb, params.pixel_format);
-            let bg = encode_pixel_v2(bg_rgb, params.pixel_format);
-            let bits = glyph_8x16(cp);
-            let draw_bar_cursor =
-                params.cursor_visible && vis_row == params.cursor_row && col == params.cursor_col;
-            let bar_w = usize::from(params.theme.cursor_bar_width_px).clamp(1, 3);
-            let cur_px = encode_pixel_v2(params.theme.color(PAL_CURSOR), params.pixel_format);
-
-            for (r, &row_mask) in bits.iter().enumerate() {
-                let off = (py + r) * params.fb_stride + px;
-                if let Some(dst) = pixels.get_mut(off..off + gw) {
-                    for (bit_i, slot) in dst.iter_mut().enumerate() {
-                        *slot = if draw_bar_cursor && bit_i < bar_w && (1..14).contains(&r) {
-                            cur_px
-                        } else if (row_mask & (0x80 >> bit_i)) != 0 {
-                            fg
-                        } else {
-                            bg
-                        };
-                    }
-                    px_count = px_count.saturating_add(gw as u64);
-                }
-            }
-        }
-
-        let rect_x = (pad_x + c0 * gw).min(fb_w) as u16;
-        let rect_w = ((c1 - c0 + 1) * gw).min(fb_w.saturating_sub(usize::from(rect_x))) as u16;
-        if rect_w > 0 && rects_written < out_rects.len() {
-            out_rects[rects_written] = DirtyRectV2 {
-                x: rect_x,
-                y: py as u16,
-                width: rect_w,
-                height: UI_GLYPH_HEIGHT_PX,
-            };
-            rects_written += 1;
-        }
-    }
-    (rects_written, px_count)
+    rasterize_soa_grid_diff_raw(params, pixels, out_rects)
 }
 
 /// Draw a Layer 2 Trusted Human Approval Card directly into WB-RAM pixels with crisp border.
@@ -199,12 +114,15 @@ pub fn rasterize_approval_card_overlay(
             written = written.saturating_add(w as u64);
         }
     }
+    let pad_x = usize::from(UI_GLYPH_WIDTH_PX) * 2;
+    let pad_y = (usize::from(UI_GLYPH_HEIGHT_PX) * 3) / 4;
+    let line_step = usize::from(UI_GLYPH_HEIGHT_PX) + usize::from(UI_GLYPH_HEIGHT_PX) / 2;
     draw_ascii_clipped(
         pixels,
         fb_stride,
-        x0 + 16,
-        y0 + 12,
-        x0 + w.saturating_sub(16),
+        x0 + pad_x,
+        y0 + pad_y,
+        x0 + w.saturating_sub(pad_x),
         UI_CONSOLE_APPROVAL_TITLE,
         title_fg,
         bg,
@@ -212,9 +130,9 @@ pub fn rasterize_approval_card_overlay(
     draw_ascii_clipped(
         pixels,
         fb_stride,
-        x0 + 16,
-        y0 + 36,
-        x0 + w.saturating_sub(16),
+        x0 + pad_x,
+        y0 + pad_y + line_step,
+        x0 + w.saturating_sub(pad_x),
         summary_line,
         body_fg,
         bg,
@@ -222,44 +140,14 @@ pub fn rasterize_approval_card_overlay(
     draw_ascii_clipped(
         pixels,
         fb_stride,
-        x0 + 16,
-        y0 + 64,
-        x0 + w.saturating_sub(16),
+        x0 + pad_x,
+        y0 + pad_y + line_step * 2 + usize::from(UI_GLYPH_HEIGHT_PX) / 4,
+        x0 + w.saturating_sub(pad_x),
         UI_CONSOLE_APPROVAL_HINT,
         border,
         bg,
     );
     written
-}
-
-// ALLOW_REASON: internal raster helper passes pixel slice + coordinates without heap struct wrapper.
-#[allow(clippy::too_many_arguments)]
-fn draw_ascii_clipped(
-    pixels: &mut [u32],
-    fb_stride: usize,
-    mut px: usize,
-    py: usize,
-    max_x: usize,
-    text: &str,
-    fg: u32,
-    bg: u32,
-) {
-    let gw = usize::from(UI_GLYPH_WIDTH_PX);
-    for &b in text.as_bytes() {
-        if px + gw > max_x {
-            break;
-        }
-        let bits = glyph_8x16(u16::from(b));
-        for (r, &mask) in bits.iter().enumerate() {
-            let off = (py + r) * fb_stride + px;
-            if let Some(dst) = pixels.get_mut(off..off + gw) {
-                for (c, slot) in dst.iter_mut().enumerate() {
-                    *slot = if (mask & (0x80 >> c)) != 0 { fg } else { bg };
-                }
-            }
-        }
-        px += gw;
-    }
 }
 
 /// Stateful compositor engine managing direct-blit fastpath and multi-layer clipping.

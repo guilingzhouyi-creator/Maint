@@ -82,7 +82,7 @@ impl DriverClassManagerPort for BenchBlockMgr {
         DriverClassId::BLOCK
     }
     fn build_bind_plan(
-        &self,
+        &mut self,
         dev: &DeviceDescV2,
         rule: &DriverMatchRuleV2,
     ) -> Result<DriverBindPlanV2, KernelErrorCode> {
@@ -305,7 +305,8 @@ pub fn append_unification_pipeline_benchmarks(out: &mut Vec<MetricSample>) -> Re
     let spec = UserJobSpawnSpec {
         session_id: 1,
         group_id: 0,
-        kind: UserJobKind::InteractiveCommand,
+        kind: UserJobKind::INTERACTIVE_COMMAND,
+        policy_flags: 0,
         foreground: true,
         target_user_domain: u32::from(DOMAIN_USER_PROCMGR),
         requested_tier: 0,
@@ -321,7 +322,7 @@ pub fn append_unification_pipeline_benchmarks(out: &mut Vec<MetricSample>) -> Re
         |iters| {
             let (mut ok, mut err) = (0u64, 0u64);
             for i in 0..iters {
-                if let Ok(jid) = upm.spawn_job(black_box(&spec), i)
+                if let Ok(jid) = upm.spawn_job(black_box(&spec), &mut (), i)
                     && upm.finish_job(jid, 0, i + 1).is_ok()
                 {
                     black_box(jid);
@@ -367,6 +368,9 @@ pub fn append_unification_pipeline_benchmarks(out: &mut Vec<MetricSample>) -> Re
     let mut mgrs: [&mut dyn DriverClassManagerPort; 1] = [&mut blk];
     orch.drive_slot_toward_online(slot, &rules, &mut gov, &mut mgrs, &mut pc)
         .map_err(|e| format!("devmgr online: {e:?}"))?;
+    let hb = os_abi::procmgr_abi::HeartbeatFrameV2::new(20, 1, 2, 1, 0, 0, 1);
+    orch.on_driver_heartbeat(&hb)
+        .map_err(|e| format!("devmgr hb: {e:?}"))?;
     out.push(measure_7_rounds(
         "ring1_devmgr_soa_power_suspend_resume",
         300_000,

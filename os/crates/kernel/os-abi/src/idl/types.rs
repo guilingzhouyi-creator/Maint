@@ -133,12 +133,14 @@ impl IdlEffectMask {
     }
 }
 
-/// Compile-time helper copying ASCII bytes into a fixed buffer without runtime panics.
+/// Compile-time helper copying UTF-8/ASCII bytes into a fixed buffer without splitting multi-byte
+/// UTF-8 scalars or panicking.
 #[must_use]
 pub const fn copy_fixed_ascii<const N: usize>(src: &str) -> ([u8; N], u8) {
     let bytes = src.as_bytes();
     let mut out = [0u8; N];
-    let len = if bytes.len() < N { bytes.len() } else { N };
+    let cap = if N <= 255 { N } else { 255 };
+    let len = crate::utf8::floor_char_boundary(bytes, cap);
     let mut i = 0usize;
     while i < len {
         out[i] = bytes[i];
@@ -308,7 +310,7 @@ impl IdlOpContractV2 {
         h.update(&self.max_args_bytes.to_le_bytes());
         h.update(&self.max_reply_bytes.to_le_bytes());
         h.update(&self.return_schema_id.to_le_bytes());
-        h.update(self.name_str().as_bytes());
+        h.update(self.name_bytes());
         for p in self.active_params() {
             h.update(&p.field_id.to_le_bytes());
             h.update(&[p.prim_type as u8, p.param_flags]);
@@ -317,7 +319,7 @@ impl IdlOpContractV2 {
             h.update(&p.required_cap_rights.to_le_bytes());
             h.update(&p.min_val.to_le_bytes());
             h.update(&p.max_val.to_le_bytes());
-            h.update(p.name_str().as_bytes());
+            h.update(p.name_bytes());
         }
         h.finalize()
     }
@@ -386,7 +388,7 @@ impl IdlOpContractV2 {
             p.validate()?;
             if params[..i]
                 .iter()
-                .any(|prev| prev.field_id == p.field_id || prev.name_str() == p.name_str())
+                .any(|prev| prev.field_id == p.field_id || prev.name_bytes() == p.name_bytes())
             {
                 return Err(KernelErrorCode::ProviderConflict);
             }

@@ -8,6 +8,7 @@
 use crate::constants::{IDL_MAX_PARAMS, IDL_SUMMARY_BYTES};
 use crate::error::KernelErrorCode;
 use crate::idl::{IdlEffectMask, IdlOpContractV2, IdlParamSpecV2};
+use crate::name_index::{NameBucketIndex128, inline_prefix4, inline_prefix4_mask};
 use crate::native_bus::NativeOpKind;
 use crate::operation_abi::CatalogEntryState;
 
@@ -105,29 +106,15 @@ impl CatalogProjectionEntry {
     }
 }
 
-const BUCKET_EMPTY: u8 = u8::MAX;
-
-#[inline(always)]
-const fn fnv1a_bucket(bytes: &[u8]) -> usize {
-    let mut h = 0x811C_9DC5u32;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        h ^= bytes[i] as u32;
-        h = h.wrapping_mul(0x0100_0193);
-        i += 1;
-    }
-    ((h ^ (h >> 7)) as usize) & 127
-}
-
 /// Fixed-capacity zero-heap read-only catalog projection (`CAP <= 64`, O(1) name lookup + SoA filter).
 #[derive(Debug, Clone)]
 pub struct CatalogProjectionView<const CAP: usize = 32> {
-    hot_first_byte: [u8; CAP],
+    hot_prefix4: [u32; CAP],
     hot_tier: [u8; CAP],
     hot_rights: [u32; CAP],
     hot_domain: [u16; CAP],
     hot_op_id: [u32; CAP],
-    name_buckets: [u8; 128],
+    name_index: NameBucketIndex128,
     count: usize,
     catalog_epoch: u64,
     entries: [CatalogProjectionEntry; CAP],
@@ -144,12 +131,12 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
     pub const fn new() -> Self {
         assert!(CAP > 0 && CAP <= 64);
         Self {
-            hot_first_byte: [0; CAP],
+            hot_prefix4: [0; CAP],
             hot_tier: [u8::MAX; CAP],
             hot_rights: [0; CAP],
             hot_domain: [0; CAP],
             hot_op_id: [0; CAP],
-            name_buckets: [BUCKET_EMPTY; 128],
+            name_index: NameBucketIndex128::new(),
             count: 0,
             catalog_epoch: 1,
             entries: [const { CatalogProjectionEntry::empty() }; CAP],
@@ -157,12 +144,12 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
     }
 
     pub fn clear(&mut self, next_epoch: u64) {
-        self.hot_first_byte = [0; CAP];
+        self.hot_prefix4 = [0; CAP];
         self.hot_tier = [u8::MAX; CAP];
         self.hot_rights = [0; CAP];
         self.hot_domain = [0; CAP];
         self.hot_op_id = [0; CAP];
-        self.name_buckets = [BUCKET_EMPTY; 128];
+        self.name_index.clear();
         self.count = 0;
         self.catalog_epoch = next_epoch.max(1);
     }
@@ -191,22 +178,13 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
             return Err(KernelErrorCode::InvalidField);
         }
         let slot = self.count;
-        self.hot_first_byte[slot] = nb[0];
+        self.hot_prefix4[slot] = inline_prefix4(nb);
         self.hot_tier[slot] = entry.required_tier;
         self.hot_rights[slot] = entry.required_cap_rights;
         self.hot_domain[slot] = entry.domain_id;
         self.hot_op_id[slot] = entry.operation_id;
         self.entries[slot] = entry;
-        let mut b = fnv1a_bucket(nb);
-        let mut probes = 0usize;
-        while probes < 128 {
-            if self.name_buckets[b] == BUCKET_EMPTY {
-                self.name_buckets[b] = slot as u8;
-                break;
-            }
-            b = (b + 1) & 127;
-            probes += 1;
-        }
+        self.name_index.insert(slot, nb);
         self.count += 1;
         Ok(slot)
     }
@@ -214,24 +192,11 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
     #[must_use]
     pub fn lookup_by_name(&self, name: &str) -> Option<&CatalogProjectionEntry> {
         let nb = name.as_bytes();
-        if nb.is_empty() {
-            return None;
-        }
-        let mut b = fnv1a_bucket(nb);
-        let mut probes = 0usize;
-        while probes < 128 {
-            let slot_u8 = self.name_buckets[b];
-            if slot_u8 == BUCKET_EMPTY {
-                return None;
-            }
-            let idx = usize::from(slot_u8);
-            if idx < self.count && self.entries[idx].name_bytes() == nb {
-                return Some(&self.entries[idx]);
-            }
-            b = (b + 1) & 127;
-            probes += 1;
-        }
-        None
+        let p4 = inline_prefix4(nb);
+        let idx = self.name_index.lookup(nb, |i| {
+            i < self.count && self.hot_prefix4[i] == p4 && self.entries[i].name_bytes() == nb
+        })?;
+        Some(&self.entries[idx])
     }
 
     #[must_use]
@@ -250,11 +215,10 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
         F: FnMut(&CatalogProjectionEntry) -> bool,
     {
         let pbytes = prefix.as_bytes();
-        let fb = pbytes.first().copied();
+        let pmask = inline_prefix4_mask(pbytes.len());
+        let pval = inline_prefix4(pbytes) & pmask;
         for i in 0..self.count {
-            if let Some(first) = fb
-                && self.hot_first_byte[i] != first
-            {
+            if (self.hot_prefix4[i] & pmask) != pval {
                 continue;
             }
             if self.hot_tier[i] > max_tier
@@ -283,7 +247,7 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
         let mut matched = 0usize;
         let mut lcp_len = 0usize;
         self.for_each_scoped(max_tier, held_rights, prefix, |e| {
-            let nb = e.name_str().as_bytes();
+            let nb = e.name_bytes();
             if matched == 0 {
                 let n = nb.len().min(lcp_out.len());
                 lcp_out[..n].copy_from_slice(&nb[..n]);

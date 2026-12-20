@@ -3,10 +3,10 @@
 use os_abi::constants::{UI_INPUT_MAX_DRAIN_PER_TICK, UI_INPUT_RING_CAPACITY};
 use os_abi::device_abi::DriverClassId;
 use os_abi::driver_loop::{
-    DriverControlCmd, DriverHostHealth, DriverHostPort, DriverLoopHostPort, PollBudget,
+    DriverControlCmd, DriverHostControlState, DriverHostHealth, DriverHostPort, PollBudget,
 };
-use os_abi::driver_ports::FixedDriverRing;
 use os_abi::error::KernelErrorCode;
+use os_abi::fixed_ring::FixedRing;
 use os_abi::input_abi::{InputQueueGrantV2, KeyEventV2};
 use os_abi::procmgr_abi::HeartbeatFrameV2;
 
@@ -16,16 +16,14 @@ use crate::scancode_fsm::ScancodeSet1Fsm;
 #[derive(Debug, Clone)]
 pub struct InputDriverHost<const Q: usize = UI_INPUT_RING_CAPACITY> {
     grant: Option<InputQueueGrantV2>,
-    pending_cmd: DriverControlCmd,
-    raw_bytes: FixedDriverRing<u8, Q>,
-    events_out: FixedDriverRing<KeyEventV2, Q>,
+    ctrl: DriverHostControlState,
+    raw_bytes: FixedRing<u8, Q>,
+    events_out: FixedRing<KeyEventV2, Q>,
     fsm: ScancodeSet1Fsm,
     focus_generation: u64,
     in_flight_raw: u16,
     events_emitted: u64,
     dropped_overflow: u64,
-    quarantined: bool,
-    last_heartbeat: Option<HeartbeatFrameV2>,
 }
 
 impl<const Q: usize> Default for InputDriverHost<Q> {
@@ -39,16 +37,14 @@ impl<const Q: usize> InputDriverHost<Q> {
     pub const fn new() -> Self {
         Self {
             grant: None,
-            pending_cmd: DriverControlCmd::None,
-            raw_bytes: FixedDriverRing::new(),
-            events_out: FixedDriverRing::new(),
+            ctrl: DriverHostControlState::new(),
+            raw_bytes: FixedRing::new_filled(0),
+            events_out: FixedRing::new_filled(KeyEventV2::empty()),
             fsm: ScancodeSet1Fsm::new(),
             focus_generation: 1,
             in_flight_raw: 0,
             events_emitted: 0,
             dropped_overflow: 0,
-            quarantined: false,
-            last_heartbeat: None,
         }
     }
 
@@ -68,11 +64,11 @@ impl<const Q: usize> InputDriverHost<Q> {
     }
 
     pub fn push_control(&mut self, cmd: DriverControlCmd) {
-        self.pending_cmd = cmd;
+        self.ctrl.push_control(cmd);
     }
 
     pub fn push_raw_scancode(&mut self, byte: u8) -> Result<(), KernelErrorCode> {
-        if self.quarantined {
+        if self.ctrl.is_quarantined() {
             return Err(KernelErrorCode::PermissionDenied);
         }
         self.raw_bytes.push(byte)
@@ -95,24 +91,22 @@ impl<const Q: usize> InputDriverHost<Q> {
 
     #[must_use]
     pub const fn is_quarantined(&self) -> bool {
-        self.quarantined
+        self.ctrl.is_quarantined()
     }
 
     #[must_use]
     pub const fn last_heartbeat(&self) -> Option<HeartbeatFrameV2> {
-        self.last_heartbeat
+        self.ctrl.last_heartbeat()
     }
 }
 
-impl<const Q: usize> DriverLoopHostPort for InputDriverHost<Q> {
-    fn class_id(&self) -> DriverClassId {
+impl<const Q: usize> DriverHostPort for InputDriverHost<Q> {
+    fn driver_class_id(&self) -> DriverClassId {
         DriverClassId::INPUT
     }
 
     fn poll_control(&mut self) -> DriverControlCmd {
-        let c = self.pending_cmd;
-        self.pending_cmd = DriverControlCmd::None;
-        c
+        self.ctrl.poll_control()
     }
 
     fn intake_and_submit(
@@ -120,7 +114,7 @@ impl<const Q: usize> DriverLoopHostPort for InputDriverHost<Q> {
         max_sqes: usize,
         expected_epoch: u32,
     ) -> Result<usize, KernelErrorCode> {
-        if self.quarantined {
+        if self.ctrl.is_quarantined() {
             return Err(KernelErrorCode::PermissionDenied);
         }
         if let Some(g) = self.grant
@@ -159,7 +153,7 @@ impl<const Q: usize> DriverLoopHostPort for InputDriverHost<Q> {
     }
 
     fn abort_and_quarantine(&mut self, _fault_code: u16) {
-        self.quarantined = true;
+        self.ctrl.mark_quarantined();
         self.grant = None;
         self.raw_bytes.clear();
         self.events_out.clear();
@@ -167,13 +161,7 @@ impl<const Q: usize> DriverLoopHostPort for InputDriverHost<Q> {
     }
 
     fn emit_heartbeat(&mut self, frame: HeartbeatFrameV2) {
-        self.last_heartbeat = Some(frame);
-    }
-}
-
-impl<const Q: usize> DriverHostPort for InputDriverHost<Q> {
-    fn driver_class_id(&self) -> DriverClassId {
-        DriverClassId::INPUT
+        self.ctrl.emit_heartbeat(frame);
     }
 
     fn poll_budget(&self) -> PollBudget {
@@ -183,28 +171,12 @@ impl<const Q: usize> DriverHostPort for InputDriverHost<Q> {
         }
     }
 
-    fn service_rx_batch(
-        &mut self,
-        budget: PollBudget,
-        expected_epoch: u32,
-        now_tick: u64,
-    ) -> Result<u16, KernelErrorCode> {
-        let _ = self.intake_and_submit(usize::from(budget.max_items), expected_epoch)?;
-        let done = self.harvest_completions(now_tick)?;
-        Ok(done.min(usize::from(u16::MAX)) as u16)
-    }
-
-    fn handle_irq_or_rearm(&mut self, serviced_items: u16) -> bool {
-        self.poll_budget()
-            .should_rearm_irq(serviced_items, self.in_flight_raw)
-    }
-
     fn health_snapshot(&self) -> DriverHostHealth {
         DriverHostHealth {
             class_id: DriverClassId::INPUT,
             in_flight: self.in_flight_raw,
             irq_armed: self.in_flight_raw == 0,
-            quarantined: self.quarantined,
+            quarantined: self.ctrl.is_quarantined(),
             completed_total: self.events_emitted,
         }
     }

@@ -10,7 +10,7 @@ use os_abi::error::KernelErrorCode;
 use crate::matcher::DriverMatchTable;
 
 /// Maximum parent device fragments composing a single DFv2 composite device.
-pub const MAX_COMPOSITE_PARENTS: usize = 4;
+pub const MAX_COMPOSITE_PARENTS: usize = os_abi::constants::SVC_MAX_COMPOSITE_PARENTS;
 
 /// Single parent-fragment requirement inside a [`CompositeDeviceSpec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

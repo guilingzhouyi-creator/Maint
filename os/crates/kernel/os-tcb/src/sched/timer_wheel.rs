@@ -245,13 +245,18 @@ impl<const MAX_TIMERS: usize> HierarchicalTimerWheel<MAX_TIMERS> {
         expired
     }
 
-    /// Advance the wheel monotonically to `target_tick`, emitting all timers with
-    /// `deadline_tick <= target_tick` (up to `out.len()`).
+    /// Advance the wheel monotonically to `target_tick`, emitting due timers (up to `out.len()`).
+    /// When `out` reaches capacity before all due timers are drained, remaining due timers stay
+    /// armed and reachable on the next call (never dropped or stranded behind `now_tick`).
     pub fn advance_to(&mut self, target_tick: u64, out: &mut [ExpiredTimer]) -> usize {
-        if target_tick < self.now_tick || self.active_mask == 0 || out.is_empty() {
-            if target_tick > self.now_tick {
-                self.now_tick = target_tick;
-            }
+        if target_tick < self.now_tick {
+            return 0;
+        }
+        if self.active_mask == 0 {
+            self.now_tick = target_tick;
+            return 0;
+        }
+        if out.is_empty() {
             return 0;
         }
         let delta = target_tick - self.now_tick;
@@ -275,10 +280,14 @@ impl<const MAX_TIMERS: usize> HierarchicalTimerWheel<MAX_TIMERS> {
                 }
                 if (self.level_bitmaps[0] & (1u64 << s0)) != 0 {
                     let mut mask = self.bucket_masks[0][s0];
-                    while mask != 0 && emitted < out.len() {
+                    while mask != 0 {
                         let idx = mask.trailing_zeros() as usize;
                         mask &= mask - 1;
                         if self.deadlines[idx] <= target_tick {
+                            if emitted >= out.len() {
+                                self.now_tick = t;
+                                return emitted;
+                            }
                             out[emitted] = self.fire_index(idx);
                             emitted += 1;
                         }
@@ -294,7 +303,10 @@ impl<const MAX_TIMERS: usize> HierarchicalTimerWheel<MAX_TIMERS> {
         }
 
         // Large jump (> 64 ticks): bounded O(active_timers <= 64) fire + exact re-bucket.
+        // Any due timer exceeding `out.len()` is re-bucketed into current L0 slot `target_tick & 63`
+        // so the subsequent `advance_to(target_tick, ...)` drains it immediately with zero loss.
         self.now_tick = target_tick;
+        let due_slot = (target_tick & 63) as usize;
         let mut mask = self.active_mask;
         while mask != 0 {
             let idx = mask.trailing_zeros() as usize;
@@ -304,6 +316,9 @@ impl<const MAX_TIMERS: usize> HierarchicalTimerWheel<MAX_TIMERS> {
                 if emitted < out.len() {
                     out[emitted] = self.fire_index(idx);
                     emitted += 1;
+                } else {
+                    self.unlink_from_bucket(idx);
+                    self.insert_into_bucket(idx, 0, due_slot);
                 }
             } else {
                 self.unlink_from_bucket(idx);

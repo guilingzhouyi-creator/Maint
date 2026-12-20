@@ -134,8 +134,7 @@ fn surface_layer_async_sqe_cqe_and_themes_validate() {
     let sqe = AsyncSqeV2 {
         magic: 0,
         abi_version: 0,
-        event_kind: AsyncEventKind::TimerArm as u8,
-        priority_class: AsyncPriorityClass::InteractiveForeground as u8,
+        event_kind: AsyncEventKind::TIMER_ARM.0,
         domain_id: 7,
         cancel_epoch: 1,
         task_token: 42,
@@ -145,6 +144,7 @@ fn surface_layer_async_sqe_cqe_and_themes_validate() {
         arg1: 0,
         arg2: 0,
         flags: ASYNC_SQE_FLAG_DOORBELL_COALESCE,
+        priority_class: AsyncPriorityClass::InteractiveForeground as u8,
         reserved0: 0,
         crc32c: 0,
     }
@@ -154,11 +154,15 @@ fn surface_layer_async_sqe_cqe_and_themes_validate() {
     let cqe = AsyncCqeV2 {
         magic: 0,
         abi_version: 0,
-        event_kind: AsyncEventKind::TimerArm as u8,
+        event_kind: AsyncEventKind::TIMER_ARM.0,
         status_code: 0,
+        flags: 0,
+        domain_id: 7,
+        cancel_epoch: 1,
+        completed_tick_low: 100,
         task_token: 42,
         result_value: 100,
-        completed_tick_low: 100,
+        user_slot_hint: 0,
         crc32c: 0,
     }
     .seal();

@@ -11,12 +11,14 @@ workspace = true
 
 [features]
 default = ["alloc-bridge"]
-alloc-bridge = ["dep:maint-data-core", "dep:maint-governance-core"]
+alloc-bridge = ["dep:maint-data-core", "dep:maint-governance-core", "dep:maint-primitives"]
 
 [dependencies]
 os-abi.workspace = true
 maint-data-core = { workspace = true, optional = true }
 maint-governance-core = { workspace = true, optional = true }
+maint-primitives = { workspace = true, optional = true }
 
 [dev-dependencies]
 os-tcb.workspace = true
+maint-primitives.workspace = true

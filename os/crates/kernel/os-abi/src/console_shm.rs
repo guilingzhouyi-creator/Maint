@@ -1,9 +1,15 @@
 //! Zero-copy shared-memory console telemetry & SPSC input ring layout (`#![no_std]`,
 //! `#![forbid(unsafe_code)]`, 128 B CRC32C-sealed `ConsoleLiveTelemetryV2`).
 
-use crate::codec::{crc32c_abi, write_bytes};
+use crate::codec::Crc32cHasher;
 use crate::constants::{ABI_CONSOLE_PORTAL_MAGIC, ABI_VERSION};
 use crate::error::KernelErrorCode;
+
+const TELEM_MAGIC_CRC_SEED: u32 = Crc32cHasher::const_seed(&ABI_CONSOLE_PORTAL_MAGIC.to_le_bytes());
+
+/// Flag on [`ConsoleIpcRequestV2::request_flags`] indicating the callee consumes a fresh
+/// Ring 0 `ConsoleLiveTelemetryV2` snapshot (replaces Ring 0 business-opcode hardcoding).
+pub const CONSOLE_IPC_FLAG_NEEDS_TELEMETRY: u16 = 1 << 0;
 
 /// Syscall completion op code returned by CPL3 console to exit back to Ring 0 cleanly.
 pub const KERN_USER_EXIT_SYSCALL_OP: u64 = 0x5E1F_0001;
@@ -68,6 +74,8 @@ pub struct ConsoleIpcRequestV2 {
     pub domain_id: u16,
     pub wire_len: u16,
     pub operation_id: u32,
+    pub request_flags: u16,
+    pub reserved0: u16,
     pub schema_fingerprint: u64,
     pub pipe_stages: crate::pipe_stage_abi::PipeStageList,
     pub wire_args: [u8; 256],
@@ -87,6 +95,8 @@ impl ConsoleIpcRequestV2 {
             domain_id: 0,
             wire_len: 0,
             operation_id: 0,
+            request_flags: 0,
+            reserved0: 0,
             schema_fingerprint: 0,
             pipe_stages: crate::pipe_stage_abi::PipeStageList::new(),
             wire_args: [0; 256],
@@ -139,9 +149,77 @@ impl ConsoleIpcReplyV2 {
     }
 }
 
+/// Batched dirty-rectangle commit descriptor at `KERN_CONSOLE_SHM_DIRTY_BATCH_OFF` (1 trap/frame).
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConsoleDirtyBatchV2 {
+    pub count: u16,
+    pub flags: u16,
+    pub frame_seq: u32,
+    pub rects:
+        [crate::display_abi::DirtyRectV2; crate::constants::KERN_CONSOLE_SHM_MAX_DIRTY_RECTS],
+}
+
+impl Default for ConsoleDirtyBatchV2 {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl ConsoleDirtyBatchV2 {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            count: 0,
+            flags: 0,
+            frame_seq: 0,
+            rects: [crate::display_abi::DirtyRectV2 {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            }; crate::constants::KERN_CONSOLE_SHM_MAX_DIRTY_RECTS],
+        }
+    }
+
+    /// Stage up to `KERN_CONSOLE_SHM_MAX_DIRTY_RECTS` dirty rects for single-trap commit.
+    pub fn stage_rects(
+        &mut self,
+        rects: &[crate::display_abi::DirtyRectV2],
+        frame_seq: u64,
+    ) -> u16 {
+        let n = rects
+            .len()
+            .min(crate::constants::KERN_CONSOLE_SHM_MAX_DIRTY_RECTS);
+        self.rects[..n].copy_from_slice(&rects[..n]);
+        self.count = n as u16;
+        self.flags = 0;
+        self.frame_seq = frame_seq as u32;
+        self.count
+    }
+}
+
+/// Byte offsets within the lock-free SPSC `UpcallRing` at `KERN_CONSOLE_SHM_UPCALL_RING_OFF`.
+pub const SHM_UPCALL_RING_PROD_HEAD_OFF: usize = 0;
+pub const SHM_UPCALL_RING_CONS_TAIL_OFF: usize = 64;
+pub const SHM_UPCALL_RING_DROPPED_OFF: usize = 68;
+pub const SHM_UPCALL_RING_SLOTS_OFF: usize = 128;
+pub const SHM_UPCALL_RING_BYTES: usize = SHM_UPCALL_RING_SLOTS_OFF
+    + crate::constants::KERN_CONSOLE_SHM_UPCALL_SLOTS
+        * core::mem::size_of::<crate::upcall_abi::KernelUpcallEventV2>();
+
 const _: () = {
     assert!(core::mem::size_of::<ConsoleIpcRequestV2>() <= 4096);
     assert!(core::mem::size_of::<ConsoleIpcReplyV2>() <= 8192);
+    assert!(
+        crate::constants::KERN_CONSOLE_SHM_DIRTY_BATCH_OFF
+            + core::mem::size_of::<ConsoleDirtyBatchV2>()
+            <= crate::constants::KERN_CONSOLE_SHM_UPCALL_RING_OFF
+    );
+    assert!(
+        crate::constants::KERN_CONSOLE_SHM_UPCALL_RING_OFF + SHM_UPCALL_RING_BYTES
+            <= crate::constants::KERN_CONSOLE_SHM_INPUT_RING_OFF as usize
+    );
     assert!(
         crate::constants::KERN_CONSOLE_SHM_CATALOG_OFF
             + core::mem::size_of::<crate::catalog_view::CatalogProjectionView<32>>()
@@ -207,47 +285,51 @@ const _: () = {
 
 impl ConsoleLiveTelemetryV2 {
     #[inline]
-    fn encode_body(&self) -> [u8; 124] {
-        let mut out = [0u8; 124];
-        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
-        let _ = write_bytes(&mut out, 6, &self.active_procs.to_le_bytes());
-        let _ = write_bytes(&mut out, 8, &self.ticks_executed.to_le_bytes());
-        let _ = write_bytes(&mut out, 16, &self.runnable_rt.to_le_bytes());
-        let _ = write_bytes(&mut out, 18, &self.runnable_fair.to_le_bytes());
-        let _ = write_bytes(&mut out, 20, &self.active_timers.to_le_bytes());
-        let _ = write_bytes(&mut out, 22, &self.async_pending.to_le_bytes());
-        let _ = write_bytes(&mut out, 24, &self.direct_ipc_switches.to_le_bytes());
-        let _ = write_bytes(&mut out, 32, &self.async_completed.to_le_bytes());
-        let _ = write_bytes(&mut out, 40, &self.devices_discovered.to_le_bytes());
-        let _ = write_bytes(&mut out, 42, &self.devices_online.to_le_bytes());
-        let _ = write_bytes(&mut out, 44, &self.fw_nodes_verified.to_le_bytes());
-        let _ = write_bytes(&mut out, 46, &self.disks_online.to_le_bytes());
-        let _ = write_bytes(&mut out, 48, &self.mem_committed_pages.to_le_bytes());
-        let _ = write_bytes(&mut out, 56, &self.mem_total_pages.to_le_bytes());
-        let _ = write_bytes(&mut out, 64, &self.fb_width.to_le_bytes());
-        let _ = write_bytes(&mut out, 68, &self.fb_height.to_le_bytes());
-        let _ = write_bytes(&mut out, 72, &self.policy_epoch.to_le_bytes());
-        let _ = write_bytes(&mut out, 80, &self.pool_used_blocks.to_le_bytes());
-        let _ = write_bytes(&mut out, 88, &self.pool_total_blocks.to_le_bytes());
-        let _ = write_bytes(&mut out, 96, &self.last_op_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 100, &self.last_status.to_le_bytes());
-        let _ = write_bytes(&mut out, 102, &self.theme_preset_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 104, &self.req_seq.to_le_bytes());
-        let _ = write_bytes(&mut out, 108, &self.response_domain_id.to_le_bytes());
-        out[110] = self.freshness;
-        out[111] = self.provider_ready_flags;
-        let _ = write_bytes(&mut out, 112, &self.snapshot_seq.to_le_bytes());
-        let _ = write_bytes(&mut out, 116, &self.attached_domains_mask.to_le_bytes());
-        let _ = write_bytes(&mut out, 120, &self.reserved0.to_le_bytes());
-        out
+    fn compute_crc_with_valid_magic(&self) -> u32 {
+        let words = [
+            u32::from(self.abi_version) | (u32::from(self.active_procs) << 16),
+            self.ticks_executed as u32,
+            (self.ticks_executed >> 32) as u32,
+            u32::from(self.runnable_rt) | (u32::from(self.runnable_fair) << 16),
+            u32::from(self.active_timers) | (u32::from(self.async_pending) << 16),
+            self.direct_ipc_switches as u32,
+            (self.direct_ipc_switches >> 32) as u32,
+            self.async_completed as u32,
+            (self.async_completed >> 32) as u32,
+            u32::from(self.devices_discovered) | (u32::from(self.devices_online) << 16),
+            u32::from(self.fw_nodes_verified) | (u32::from(self.disks_online) << 16),
+            self.mem_committed_pages as u32,
+            (self.mem_committed_pages >> 32) as u32,
+            self.mem_total_pages as u32,
+            (self.mem_total_pages >> 32) as u32,
+            self.fb_width,
+            self.fb_height,
+            self.policy_epoch as u32,
+            (self.policy_epoch >> 32) as u32,
+            self.pool_used_blocks as u32,
+            (self.pool_used_blocks >> 32) as u32,
+            self.pool_total_blocks as u32,
+            (self.pool_total_blocks >> 32) as u32,
+            self.last_op_id,
+            u32::from(self.last_status) | (u32::from(self.theme_preset_id) << 16),
+            self.req_seq,
+            u32::from(self.response_domain_id)
+                | (u32::from(self.freshness) << 16)
+                | (u32::from(self.provider_ready_flags) << 24),
+            self.snapshot_seq,
+            self.attached_domains_mask,
+            self.reserved0,
+        ];
+        let mut h = Crc32cHasher::from_raw_seed(TELEM_MAGIC_CRC_SEED);
+        h.write_u32_words(&words);
+        h.finish()
     }
 
     #[must_use]
     pub fn seal(mut self) -> Self {
         self.magic = ABI_CONSOLE_PORTAL_MAGIC;
         self.abi_version = ABI_VERSION;
-        self.crc32c = crc32c_abi(&self.encode_body());
+        self.crc32c = self.compute_crc_with_valid_magic();
         self
     }
 
@@ -261,7 +343,7 @@ impl ConsoleLiveTelemetryV2 {
         if self.reserved0 != 0 {
             return Err(KernelErrorCode::ReservedNonZero);
         }
-        if crc32c_abi(&self.encode_body()) != self.crc32c {
+        if self.compute_crc_with_valid_magic() != self.crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())

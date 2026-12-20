@@ -12,9 +12,7 @@ use os_abi::procmgr_abi::{ManagedUnitKind, ProcControlPort, ProcExitNotifyV2, Pr
 use os_abi::service_channel::{ServiceChannelDescV2, ServiceStateV2};
 use os_abi::thread_abi::TaskPlacementClass;
 use os_svc_procmgr::{CircuitBreakerPolicy, ManagedUnitSpec, SystemProcManager};
-use os_svc_storage::{
-    ObjectPurposeClass, ObjectWriteCap, OutboxState, PutObjectReq, S0SuperblockV2, StorageEngine,
-};
+use os_svc_storage::{OutboxState, PutObjectReq, S0SuperblockV2, StorageEngine, StoragePurposeCap};
 
 struct StubProcCtrl {
     next_gen: u32,
@@ -94,6 +92,7 @@ fn system_procmgr_fault_revocation_and_crash_loop_quarantine() {
         spec_fingerprint: 1,
         spawn_req,
         circuit_policy: CircuitBreakerPolicy::default(),
+        default_channel: None,
     };
     let Ok(slot) = pm.register_unit(&spec) else {
         std::process::exit(101);
@@ -122,15 +121,18 @@ fn system_procmgr_fault_revocation_and_crash_loop_quarantine() {
     .seal();
     let mut ctrl = StubProcCtrl { next_gen: 1 };
     assert!(pm.reconcile_spawn(slot, &mut ctrl, Some(chan), 1).is_ok());
+    assert_eq!(pm.ready_mask() & (1u64 << slot), 0);
+    let hb = os_abi::procmgr_abi::HeartbeatFrameV2::new(100, 1, 1, 1, 0, 0, 2);
+    assert_eq!(pm.ingest_heartbeat(&hb), Ok(slot));
     assert_ne!(pm.ready_mask() & (1u64 << slot), 0);
 
     let fault = make_fault(14);
-    assert!(pm.handle_fault(100, &fault, &mut ctrl, 2).is_ok());
+    assert!(pm.handle_fault(100, &fault, &mut ctrl, &mut (), 2).is_ok());
     assert_eq!(pm.ready_mask() & (1u64 << slot), 0);
     assert_eq!(pm.revocation_epoch(), 2);
 
-    let _ = pm.handle_fault(100, &fault, &mut ctrl, 3);
-    let _ = pm.handle_fault(100, &fault, &mut ctrl, 4);
+    let _ = pm.handle_fault(100, &fault, &mut ctrl, &mut (), 3);
+    let _ = pm.handle_fault(100, &fault, &mut ctrl, &mut (), 4);
     assert_eq!(
         pm.unit(slot).map(|u| u.service_state),
         Some(ServiceStateV2::Quarantined)
@@ -140,17 +142,8 @@ fn system_procmgr_fault_revocation_and_crash_loop_quarantine() {
 #[test]
 fn s0_superblock_power_loss_g2_shared_extent_gc_and_b3_outbox_idempotency() {
     let mut eng = StorageEngine::new();
-    let user_cap = ObjectWriteCap {
-        cap_id: 1,
-        owner_principal_hash: 0x1111,
-        purpose: ObjectPurposeClass::UserData,
-        quota_bytes: 1_000_000,
-        allow_delete: true,
-    };
-    let other_cap = ObjectWriteCap {
-        owner_principal_hash: 0x2222,
-        ..user_cap
-    };
+    let user_cap = StoragePurposeCap::user_data_cap(256).with_owner(1, 0x1111, true);
+    let other_cap = user_cap.with_owner(1, 0x2222, true);
     // Object 1 has 2 exclusive extents (4096 + 8192 = 12288B).
     let req1 = PutObjectReq {
         object_id: 1,

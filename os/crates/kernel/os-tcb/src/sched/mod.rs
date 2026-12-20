@@ -11,6 +11,7 @@ pub mod job_tree;
 pub mod kernel_tick;
 pub mod process;
 pub mod runqueue;
+pub mod smp_steal;
 pub mod thread_arena;
 pub mod timer_wheel;
 pub mod tlb_shootdown;
@@ -35,5 +36,5 @@ pub use process::{
 pub use runqueue::{MAX_PRIORITY, NO_TCB, PerCpuRunQueue, RefillEntry, RefillQueue};
 pub use thread_arena::{ColdTcbMeta, HotTcbState, ThreadArena};
 pub use timer_wheel::{ExpiredTimer, HierarchicalTimerWheel, TimerHandle};
-pub use tlb_shootdown::{TlbFlushReport, TlbShootdownBatcher, VSpaceActiveMask};
+pub use tlb_shootdown::{TlbFlushReport, TlbShootdownAck, TlbShootdownBatcher, VSpaceActiveMask};
 pub use wakeup_inbox::PerCpuWakeupInbox;

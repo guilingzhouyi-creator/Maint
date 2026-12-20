@@ -1,7 +1,12 @@
 //! Zero-allocation circuit breaker & deterministic exponential backoff (`CIRCUIT_FSM`),
 //! adapted from the governance lifecycle blueprint for bare-metal Ring 1 (`#![no_std]`, 0 heap).
 
-use os_abi::constants::{SVC_CIRCUIT_CLOSED, SVC_CIRCUIT_HALF_OPEN, SVC_CIRCUIT_OPEN};
+use os_abi::constants::{
+    SVC_CIRCUIT_CLOSED, SVC_CIRCUIT_HALF_OPEN, SVC_CIRCUIT_OPEN, SVC_DEFAULT_CB_BACKOFF_SHIFT_MAX,
+    SVC_DEFAULT_CB_COOLDOWN_BASE_TICKS, SVC_DEFAULT_CB_COOLDOWN_MAX_TICKS,
+    SVC_DEFAULT_CB_FAILURE_THRESHOLD, SVC_DEFAULT_CB_HALF_OPEN_SUCCESSES,
+    SVC_DEFAULT_CB_JITTER_PCT, SVC_DEFAULT_CB_SUCCESS_RESET_TICKS,
+};
 use os_abi::error::KernelErrorCode;
 use os_abi::state_machine::CIRCUIT_FSM;
 
@@ -30,13 +35,13 @@ pub struct CircuitBreakerPolicy {
 impl Default for CircuitBreakerPolicy {
     fn default() -> Self {
         Self {
-            failure_threshold: 3,
-            cooldown_base_ticks: 8,
-            cooldown_max_ticks: 256,
-            backoff_shift_max: 5,
-            jitter_pct: 12,
-            half_open_success_threshold: 1,
-            success_reset_ticks: 64,
+            failure_threshold: SVC_DEFAULT_CB_FAILURE_THRESHOLD,
+            cooldown_base_ticks: SVC_DEFAULT_CB_COOLDOWN_BASE_TICKS,
+            cooldown_max_ticks: SVC_DEFAULT_CB_COOLDOWN_MAX_TICKS,
+            backoff_shift_max: SVC_DEFAULT_CB_BACKOFF_SHIFT_MAX,
+            jitter_pct: SVC_DEFAULT_CB_JITTER_PCT,
+            half_open_success_threshold: SVC_DEFAULT_CB_HALF_OPEN_SUCCESSES,
+            success_reset_ticks: SVC_DEFAULT_CB_SUCCESS_RESET_TICKS,
         }
     }
 }

@@ -260,6 +260,7 @@ pub fn append_hybrid_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), Strin
             spec_fingerprint: 1,
             spawn_req,
             circuit_policy: CircuitBreakerPolicy::default(),
+            default_channel: None,
         })
         .map_err(|e| format!("pm reg: {e:?}"))?;
     let _ = pm.transition_state(slot, ServiceStateV2::Starting);

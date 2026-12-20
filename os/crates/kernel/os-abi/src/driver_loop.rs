@@ -102,24 +102,10 @@ pub struct DriverHostHealth {
     pub completed_total: u64,
 }
 
-/// Unified NAPI-budgeted CPL3 driver host port implemented identically by all 5 driver host crates
-/// (`os-drv-block`, `os-drv-accel`, `os-drv-display`, `os-drv-input`, `os-drv-platform`).
+/// Unified CPL3 driver host port combining loop lifecycle control (`D0..=D5`) and NAPI-budgeted
+/// poll/IRQ data-plane servicing (`os-drv-*` and future external `EXT_BASE` driver classes).
 pub trait DriverHostPort {
     fn driver_class_id(&self) -> DriverClassId;
-    fn poll_budget(&self) -> PollBudget;
-    fn service_rx_batch(
-        &mut self,
-        budget: PollBudget,
-        expected_epoch: u32,
-        now_tick: u64,
-    ) -> Result<u16, KernelErrorCode>;
-    fn handle_irq_or_rearm(&mut self, serviced_items: u16) -> bool;
-    fn health_snapshot(&self) -> DriverHostHealth;
-}
-
-/// Class-specific data-plane host implemented by Block, Accel, Net, Display, or Input drivers.
-pub trait DriverLoopHostPort {
-    fn class_id(&self) -> DriverClassId;
     fn poll_control(&mut self) -> DriverControlCmd;
     fn intake_and_submit(
         &mut self,
@@ -130,6 +116,83 @@ pub trait DriverLoopHostPort {
     fn in_flight_count(&self) -> u16;
     fn abort_and_quarantine(&mut self, fault_code: u16);
     fn emit_heartbeat(&mut self, frame: HeartbeatFrameV2);
+    fn poll_budget(&self) -> PollBudget {
+        PollBudget::DEFAULT_NAPI
+    }
+    fn service_rx_batch(
+        &mut self,
+        budget: PollBudget,
+        expected_epoch: u32,
+        now_tick: u64,
+    ) -> Result<u16, KernelErrorCode> {
+        let _ = self.intake_and_submit(usize::from(budget.max_items), expected_epoch)?;
+        let done = self.harvest_completions(now_tick)?;
+        Ok(done.min(usize::from(u16::MAX)) as u16)
+    }
+    fn handle_irq_or_rearm(&mut self, serviced_items: u16) -> bool {
+        self.poll_budget()
+            .should_rearm_irq(serviced_items, self.in_flight_count())
+    }
+    fn health_snapshot(&self) -> DriverHostHealth;
+}
+
+/// Shared control/heartbeat/quarantine state embedded by all CPL3 `DriverHostPort` drivers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DriverHostControlState {
+    pending_cmd: DriverControlCmd,
+    last_heartbeat: Option<HeartbeatFrameV2>,
+    quarantined: bool,
+}
+
+impl Default for DriverHostControlState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DriverHostControlState {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            pending_cmd: DriverControlCmd::None,
+            last_heartbeat: None,
+            quarantined: false,
+        }
+    }
+
+    #[inline(always)]
+    pub fn push_control(&mut self, cmd: DriverControlCmd) {
+        self.pending_cmd = cmd;
+    }
+
+    #[inline(always)]
+    pub fn poll_control(&mut self) -> DriverControlCmd {
+        let cmd = self.pending_cmd;
+        self.pending_cmd = DriverControlCmd::None;
+        cmd
+    }
+
+    #[inline(always)]
+    pub fn emit_heartbeat(&mut self, frame: HeartbeatFrameV2) {
+        self.last_heartbeat = Some(frame);
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn last_heartbeat(&self) -> Option<HeartbeatFrameV2> {
+        self.last_heartbeat
+    }
+
+    #[inline(always)]
+    pub fn mark_quarantined(&mut self) {
+        self.quarantined = true;
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_quarantined(&self) -> bool {
+        self.quarantined
+    }
 }
 
 /// Generic, zero-alloc 6-stage CPL3 driver domain loop engine (`D0..=D5`).
@@ -185,7 +248,7 @@ impl DriverDomainLoop {
     }
 
     /// Execute one deterministic, bounded 6-stage tick (`D0 -> D1..D3 -> D4 -> D5`).
-    pub fn step_tick<H: DriverLoopHostPort>(
+    pub fn step_tick<H: DriverHostPort>(
         &mut self,
         host: &mut H,
         now_tick: u64,

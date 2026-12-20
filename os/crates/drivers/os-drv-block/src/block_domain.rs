@@ -7,7 +7,7 @@ use os_abi::error::KernelErrorCode;
 use os_abi::passthrough_abi::{DmaWindowTable, DriverPassthroughGrantV2};
 
 /// Bounded block I/O submission request validated against IOMMU DMA grants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DriverBlockIoReq {
     pub lba: u64,
     pub block_count: u32,
@@ -15,6 +15,20 @@ pub struct DriverBlockIoReq {
     pub len_bytes: u64,
     pub is_write: bool,
     pub fua_flush: bool,
+}
+
+impl DriverBlockIoReq {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            lba: 0,
+            block_count: 0,
+            dma_iova: 0,
+            len_bytes: 0,
+            is_write: false,
+            fua_flush: false,
+        }
+    }
 }
 
 /// Zero-heap isolated CPL3 block driver domain backed by SoA `DmaWindowTable<MAX_WINS>`.

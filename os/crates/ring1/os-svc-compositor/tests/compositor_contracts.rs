@@ -2,7 +2,7 @@
 
 use os_abi::color_abi::{ClientPaletteV2, PAL_BG, PAL_FG, PAL_PATH_FG};
 use os_abi::compositor_abi::{
-    CompositorLayerKind, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
+    CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
     SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2,
 };
 use os_abi::constants::{DOMAIN_CONSOLE, DOMAIN_GOV, UI_PIXEL_FMT_BGRX8888};
@@ -43,7 +43,7 @@ fn layer2_approval_mathematically_occludes_client_damage() {
     assert!(pipe.scene_mut().upsert_layer(l0).is_ok());
     assert!(pipe.scene().is_direct_blit_eligible());
 
-    // Untrusted console domain CANNOT register a Layer 2 Trusted Approval surface.
+    // Untrusted console domain without SURFACE_CAP_TRUSTED_OVERLAY CANNOT register Layer 2.
     let forged_l2 = SurfaceLayerDescV2 {
         z_layer: CompositorLayerKind::Layer2TrustedApproval as u8,
         surface_id: 99,
@@ -57,7 +57,7 @@ fn layer2_approval_mathematically_occludes_client_damage() {
         Err(KernelErrorCode::PermissionDenied)
     );
 
-    // Governance domain registers trusted Layer 2 approval card at center.
+    // Capability-authorized domain registers trusted Layer 2 approval card at center.
     let occ = DirtyRectV2 {
         x: 200,
         y: 200,
@@ -69,11 +69,20 @@ fn layer2_approval_mathematically_occludes_client_damage() {
         surface_id: 2,
         owner_domain_id: u32::from(DOMAIN_GOV),
         clip_rect: occ,
-        flags: SURFACE_LAYER_FLAG_TRUSTED_OVERLAY,
+        flags: SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY,
         ..l0
     }
     .seal();
     assert!(pipe.scene_mut().upsert_layer(trusted_l2).is_ok());
+    // Any delegated external domain carrying SURFACE_CAP_TRUSTED_OVERLAY is also accepted!
+    let ext_trusted_l2 = SurfaceLayerDescV2 {
+        surface_id: 3,
+        owner_domain_id: 999,
+        ..trusted_l2
+    }
+    .seal();
+    assert!(pipe.scene_mut().upsert_layer(ext_trusted_l2).is_ok());
+    assert!(pipe.scene_mut().remove_layer(3, 999).is_ok());
     assert!(!pipe.scene().is_direct_blit_eligible());
 
     let mut out = [DirtyRectV2::default(); 8];

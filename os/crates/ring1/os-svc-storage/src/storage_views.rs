@@ -6,7 +6,7 @@ use os_abi::native_bus::{ObjectId, ObjectVersion};
 
 use crate::storage_contract::StoragePurposeCap;
 use crate::storage_pool::{
-    BlockMediaProfile, LogicalObjectRecord, NativeStoragePool, PoolCapacitySummary,
+    BlockMediaProfileId, LogicalObjectRecord, NativeStoragePool, PoolCapacitySummary,
     ReconnectReport, StorageClass, StorageCommitSpec,
 };
 
@@ -128,7 +128,7 @@ impl StorageControlBus {
         held_caps: u32,
         device_id: u16,
         fault_domain_id: u16,
-        kind: BlockMediaProfile,
+        kind: BlockMediaProfileId,
         capacity_blocks: u64,
     ) -> Result<(), KernelErrorCode> {
         if (held_caps & STORAGE_CAP_POOL_ADMIN) == 0 {

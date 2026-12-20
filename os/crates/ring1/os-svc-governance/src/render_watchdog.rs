@@ -11,6 +11,10 @@
 
 use core::sync::atomic::Ordering;
 
+use os_abi::constants::{
+    SVC_WATCHDOG_L1_STALL_TICKS, SVC_WATCHDOG_L2_STALL_TICKS, SVC_WATCHDOG_L3_RESTART_TICKS,
+    SVC_WATCHDOG_MAX_CONSECUTIVE_L2,
+};
 use os_abi::stream_abi::{RenderWatchdogAction, RenderWatchdogState, StreamRenderHeartbeatV2};
 
 /// Tunable tick thresholds for the 3-level governance render-liveness watchdog.
@@ -30,10 +34,10 @@ impl Default for RenderWatchdogConfig {
 
 impl RenderWatchdogConfig {
     pub const DEFAULT_INTERACTIVE: Self = Self {
-        l1_stall_ticks: 25,
-        l2_stall_ticks: 50,
-        l3_stall_ticks: 150,
-        max_consecutive_l2: 2,
+        l1_stall_ticks: SVC_WATCHDOG_L1_STALL_TICKS,
+        l2_stall_ticks: SVC_WATCHDOG_L2_STALL_TICKS,
+        l3_stall_ticks: SVC_WATCHDOG_L3_RESTART_TICKS,
+        max_consecutive_l2: SVC_WATCHDOG_MAX_CONSECUTIVE_L2,
     };
 }
 

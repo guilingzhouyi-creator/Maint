@@ -26,7 +26,7 @@ pub const fn verified_os_surface_anchors() -> usize {
     core::mem::size_of::<os_abi::ZnsObjectZoneHintV2>()
         + core::mem::size_of::<os_tcb::cspace::CapEntry>()
         + core::mem::size_of::<os_alloc::SlabPageMeta>()
-        + core::mem::size_of::<os_svc_bus::catalog::ServiceHotEntry>()
+        + core::mem::size_of::<os_svc_bus::QueryProviderRegistry<4>>()
         + core::mem::size_of::<os_svc_procmgr::BitDependencyDag<4>>()
         + core::mem::size_of::<os_svc_governance::audit_seal::AuditBatchSealer>()
         + core::mem::size_of::<os_svc_devmgr::DriverMatchTable<4>>()

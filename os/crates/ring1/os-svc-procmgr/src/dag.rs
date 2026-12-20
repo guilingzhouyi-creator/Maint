@@ -4,12 +4,13 @@
 use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::error::KernelErrorCode;
 
-/// Fixed-capacity bitset dependency graph (`1 <= N <= 64`, 0 heap, O(1) readiness check).
+/// Fixed-capacity bitset dependency graph (`1 <= N <= 64`, 0 heap, O(1) readiness & reverse lookup).
 #[repr(C, align(64))]
 #[derive(Debug, Clone)]
 pub struct BitDependencyDag<const N: usize = 64> {
     present_mask: u64,
     deps: [u64; N],
+    rdeps: [u64; N],
 }
 
 impl<const N: usize> Default for BitDependencyDag<N> {
@@ -30,6 +31,7 @@ impl<const N: usize> BitDependencyDag<N> {
         Self {
             present_mask: 0,
             deps: [0u64; N],
+            rdeps: [0u64; N],
         }
     }
 
@@ -37,6 +39,31 @@ impl<const N: usize> BitDependencyDag<N> {
     #[must_use]
     pub const fn node_count(&self) -> usize {
         self.present_mask.count_ones() as usize
+    }
+
+    /// True iff any node reachable from `idx` along reverse edges (`rdeps`) intersects `target_mask`.
+    #[inline]
+    fn reaches_any(&self, idx: usize, target_mask: u64) -> bool {
+        let mut frontier = self.rdeps[idx] & self.present_mask;
+        if frontier == 0 {
+            return false;
+        }
+        let mut visited = frontier;
+        while frontier != 0 {
+            if (frontier & target_mask) != 0 {
+                return true;
+            }
+            let mut next = 0u64;
+            let mut scan = frontier;
+            while scan != 0 {
+                let u = scan.trailing_zeros() as usize;
+                scan &= scan - 1;
+                next |= self.rdeps[u] & self.present_mask & !visited;
+            }
+            visited |= next;
+            frontier = next;
+        }
+        false
     }
 
     /// Register node `idx` with hard dependency bitmask `dep_mask`; rejects self-loops & cycles fail-closed.
@@ -48,16 +75,72 @@ impl<const N: usize> BitDependencyDag<N> {
         if (dep_mask & bit) != 0 {
             return Err(KernelErrorCode::InvalidRequest);
         }
-        let prev_present = self.present_mask;
-        let prev_deps = self.deps[idx];
-        self.present_mask |= bit;
-        self.deps[idx] = dep_mask;
-        if self.has_cycle() {
-            self.present_mask = prev_present;
-            self.deps[idx] = prev_deps;
+        if dep_mask != 0 && self.reaches_any(idx, dep_mask) {
             return Err(KernelErrorCode::InvalidRequest);
         }
+        let prev_deps = self.deps[idx];
+        let mut removed = prev_deps & !dep_mask;
+        while removed != 0 {
+            let u = removed.trailing_zeros() as usize;
+            removed &= removed - 1;
+            self.rdeps[u] &= !bit;
+        }
+        let mut added = dep_mask & !prev_deps;
+        while added != 0 {
+            let u = added.trailing_zeros() as usize;
+            added &= added - 1;
+            self.rdeps[u] |= bit;
+        }
+        self.present_mask |= bit;
+        self.deps[idx] = dep_mask;
         Ok(())
+    }
+
+    /// Remove a bitmask of nodes in one pass, maintaining forward and reverse adjacency bitmaps.
+    #[inline]
+    pub fn remove_nodes_mask(&mut self, mut remove_mask: u64) {
+        remove_mask &= self.present_mask;
+        if remove_mask == 0 {
+            return;
+        }
+        self.present_mask &= !remove_mask;
+        let keep_present = self.present_mask;
+        let mut scan = remove_mask;
+        if keep_present == 0 {
+            while scan != 0 {
+                let idx = scan.trailing_zeros() as usize;
+                scan &= scan - 1;
+                let bit = 1u64 << idx;
+                let mut dep_parents = self.deps[idx] & !remove_mask;
+                while dep_parents != 0 {
+                    let u = dep_parents.trailing_zeros() as usize;
+                    dep_parents &= dep_parents - 1;
+                    self.rdeps[u] &= !bit;
+                }
+                self.deps[idx] = 0;
+                self.rdeps[idx] = 0;
+            }
+            return;
+        }
+        while scan != 0 {
+            let idx = scan.trailing_zeros() as usize;
+            scan &= scan - 1;
+            let bit = 1u64 << idx;
+            let mut dep_parents = self.deps[idx] & !remove_mask;
+            while dep_parents != 0 {
+                let u = dep_parents.trailing_zeros() as usize;
+                dep_parents &= dep_parents - 1;
+                self.rdeps[u] &= !bit;
+            }
+            let mut dep_children = self.rdeps[idx] & keep_present;
+            while dep_children != 0 {
+                let v = dep_children.trailing_zeros() as usize;
+                dep_children &= dep_children - 1;
+                self.deps[v] &= !bit;
+            }
+            self.deps[idx] = 0;
+            self.rdeps[idx] = 0;
+        }
     }
 
     /// Remove node `idx` and clear incoming dependency bits referencing it.
@@ -65,15 +148,7 @@ impl<const N: usize> BitDependencyDag<N> {
         if idx >= N {
             return Err(KernelErrorCode::InvalidField);
         }
-        let bit = 1u64 << idx;
-        self.present_mask &= !bit;
-        self.deps[idx] = 0;
-        let mut mask = self.present_mask;
-        while mask != 0 {
-            let n = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            self.deps[n] &= !bit;
-        }
+        self.remove_nodes_mask(1u64 << idx);
         Ok(())
     }
 
@@ -111,30 +186,20 @@ impl<const N: usize> BitDependencyDag<N> {
         out
     }
 
-    /// Return bitmask of present nodes depending directly on `failed_idx`.
-    #[inline]
+    /// Return bitmask of present nodes depending directly on `failed_idx` in O(1).
+    #[inline(always)]
     #[must_use]
-    pub fn direct_dependents(&self, failed_idx: usize) -> u64 {
+    pub const fn direct_dependents(&self, failed_idx: usize) -> u64 {
         if failed_idx >= N {
-            return 0;
+            0
+        } else {
+            self.rdeps[failed_idx] & self.present_mask
         }
-        let target = 1u64 << failed_idx;
-        let mut out = 0u64;
-        let mut mask = self.present_mask;
-        while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if (self.deps[idx] & target) != 0 {
-                out |= 1u64 << idx;
-            }
-        }
-        out
     }
 
     /// Zero-alloc Kahn's topological sweep: returns `true` iff any cycle exists among present nodes.
     #[must_use]
     pub fn has_cycle(&self) -> bool {
-        let mut resolved = !self.present_mask;
         let mut remaining = self.present_mask;
         while remaining != 0 {
             let mut progressed = false;
@@ -143,7 +208,6 @@ impl<const N: usize> BitDependencyDag<N> {
                 let idx = scan.trailing_zeros() as usize;
                 scan &= scan - 1;
                 if (self.deps[idx] & remaining) == 0 {
-                    resolved |= 1u64 << idx;
                     remaining &= !(1u64 << idx);
                     progressed = true;
                 }
@@ -152,7 +216,6 @@ impl<const N: usize> BitDependencyDag<N> {
                 return true;
             }
         }
-        let _ = resolved;
         false
     }
 }

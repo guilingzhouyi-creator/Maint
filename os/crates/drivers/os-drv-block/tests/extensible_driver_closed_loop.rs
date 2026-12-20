@@ -15,7 +15,9 @@ use os_abi::device_abi::{
 use os_abi::driver_loop::{DriverControlCmd, DriverDomainLoop, DriverLoopState, DriverTickBudget};
 use os_abi::error::KernelErrorCode;
 use os_abi::firmware_abi::FirmwareNodeDescV2;
-use os_abi::procmgr_abi::{ProcControlPort, ProcExitNotifyV2, ProcSpawnRequestV2};
+use os_abi::procmgr_abi::{
+    HeartbeatFrameV2, ProcControlPort, ProcExitNotifyV2, ProcSpawnRequestV2,
+};
 use os_abi::service_channel::ServiceChannelDescV2;
 use os_abi::thread_abi::TaskPlacementClass;
 use os_drv_accel::{AccelClassManager, AccelDriverHost, AccelJobReq, default_accel_match_rules};
@@ -24,7 +26,7 @@ use os_drv_block::{
     default_block_match_rules,
 };
 use os_drv_platform::{
-    FirmwarePlatformOp, FirmwarePlatformReq, PlatformClassManager, PlatformDriverHost,
+    FirmwarePlatformReq, PlatformClassManager, PlatformDriverHost, PlatformOpId,
     default_fw_platform_match_rules,
 };
 use os_svc_devmgr::{
@@ -93,7 +95,7 @@ impl DriverClassManagerPort for ExternalCustomClassManager {
     }
 
     fn build_bind_plan(
-        &self,
+        &mut self,
         dev: &DeviceDescV2,
         rule: &DriverMatchRuleV2,
     ) -> Result<DriverBindPlanV2, KernelErrorCode> {
@@ -108,7 +110,7 @@ impl DriverClassManagerPort for ExternalCustomClassManager {
             irq_line: dev.irq_hint,
             requested_dma_bytes: 4 * 1024 * 1024,
             bar0_phys: dev.bar0_phys,
-            bar0_len: dev.bar0_len.max(4096),
+            bar0_len: u64::from(dev.bar0_len).max(4096),
             requested_pasid: 0,
             ..DriverBindPlanV2::empty()
         }
@@ -211,6 +213,7 @@ fn full_four_domain_three_builtin_and_external_driver_loops_close_cleanly() {
             bus_kind: BusKind(0),
             class_id: DriverClassId::BLOCK,
             require_acs: false,
+            allow_dma: true,
             allow_pasid: false,
             max_dma_mb: 64,
             required_image_hash_prefix: 0xB10C_0001,
@@ -223,6 +226,7 @@ fn full_four_domain_three_builtin_and_external_driver_loops_close_cleanly() {
             bus_kind: BusKind::PCIE_ECAM,
             class_id: DriverClassId::ACCEL,
             require_acs: true,
+            allow_dma: true,
             allow_pasid: true,
             max_dma_mb: 512,
             required_image_hash_prefix: 0xACCE_0001,
@@ -239,6 +243,7 @@ fn full_four_domain_three_builtin_and_external_driver_loops_close_cleanly() {
             bus_kind: custom_bus,
             class_id: custom_class,
             require_acs: false,
+            allow_dma: true,
             allow_pasid: false,
             max_dma_mb: 16,
             required_image_hash_prefix: 0xC057_0001,
@@ -343,22 +348,53 @@ fn full_four_domain_three_builtin_and_external_driver_loops_close_cleanly() {
     ];
     let mut mgrs: [&mut dyn DriverClassManagerPort; 4] =
         [&mut block_mgr, &mut accel_mgr, &mut fw_mgr, &mut ext_mgr];
-    let rep = dev_loop.step_tick(
+    let rep = dev_loop.step_tick::<32, 64, 8, 8, _, _>(
         &mut prober,
         &mut orch,
         &rules,
         &mut buses,
         &mut mgrs,
+        None,
+        None,
         &mut gov,
         &mut proc_ctrl,
+        &[],
         &[],
     );
     assert!(rep.is_ok());
     if let Ok(r) = rep {
         assert_eq!(r.discovered, 5);
-        assert_eq!(r.brought_online, 5);
+        assert_eq!(r.bindings_started, 5);
+        assert_eq!(r.brought_online, 0);
         assert_eq!(r.quarantined, 0);
     }
+    // Deliver first driver heartbeats for all 5 bound domains -> promotes Binding -> Online!
+    let mut hbs = [HeartbeatFrameV2::new(1, 1, DRV_LOOP_RUNNING, 1, 0, 0, 1); 5];
+    let mut hb_n = 0usize;
+    for uid in [10u32, 11, 12, 13, 14] {
+        if let Some(dom) = orch
+            .record(uid)
+            .and_then(|r| r.bind_plan)
+            .map(|p| p.domain_id)
+        {
+            hbs[hb_n] = HeartbeatFrameV2::new(dom, 1, DRV_LOOP_RUNNING, 1, 0, 0, 2);
+            hb_n += 1;
+        }
+    }
+    let rep_online = dev_loop.step_tick::<32, 64, 8, 8, _, _>(
+        &mut prober,
+        &mut orch,
+        &rules,
+        &mut buses,
+        &mut mgrs,
+        None,
+        None,
+        &mut gov,
+        &mut proc_ctrl,
+        &hbs[..hb_n],
+        &[],
+    );
+    assert_eq!(rep_online.map(|r| r.brought_online), Ok(5));
     assert_eq!(block_mgr.bound_count(), 2);
     assert_eq!(accel_mgr.bound_count(), 1);
     assert_eq!(fw_mgr.bound_count(), 1);
@@ -385,20 +421,23 @@ fn full_four_domain_three_builtin_and_external_driver_loops_close_cleanly() {
     ];
     let mut mgrs3: [&mut dyn DriverClassManagerPort; 4] =
         [&mut block_mgr, &mut accel_mgr, &mut fw_mgr, &mut ext_mgr];
-    let rebind_rep = dev_loop.step_tick(
+    let rebind_rep = dev_loop.step_tick::<32, 64, 8, 8, _, _>(
         &mut prober,
         &mut orch,
         &rules,
         &mut buses2,
         &mut mgrs3,
+        None,
+        None,
         &mut gov,
         &mut proc_ctrl,
+        &[],
         &[10],
     );
     assert!(rebind_rep.is_ok());
     if let Ok(r) = rebind_rep {
         assert_eq!(r.rebinds_triggered, 1);
-        assert_eq!(r.brought_online, 1);
+        assert_eq!(r.bindings_started, 1);
     }
     assert_eq!(block_mgr.bound_count(), 2);
 
@@ -475,7 +514,7 @@ fn full_four_domain_three_builtin_and_external_driver_loops_close_cleanly() {
         fw_host
             .enqueue_req(FirmwarePlatformReq {
                 revocation_epoch: 1,
-                op: FirmwarePlatformOp::ReadThermalTelemetry,
+                op: PlatformOpId::READ_THERMAL_TELEMETRY,
                 sample_value: 92_000,
                 payload_bytes: 0,
             })
@@ -485,7 +524,7 @@ fn full_four_domain_three_builtin_and_external_driver_loops_close_cleanly() {
         fw_host
             .enqueue_req(FirmwarePlatformReq {
                 revocation_epoch: 1,
-                op: FirmwarePlatformOp::Tpm2QuoteProxy,
+                op: PlatformOpId::TPM2_QUOTE_PROXY,
                 sample_value: 0,
                 payload_bytes: 256,
             })
@@ -507,10 +546,78 @@ fn full_four_domain_three_builtin_and_external_driver_loops_close_cleanly() {
     assert_eq!(
         fw_host.enqueue_req(FirmwarePlatformReq {
             revocation_epoch: 1,
-            op: FirmwarePlatformOp::ReadSmbiosInventory,
+            op: PlatformOpId::READ_SMBIOS_INVENTORY,
             sample_value: 0,
             payload_bytes: 0,
         }),
+        Err(KernelErrorCode::PermissionDenied)
+    );
+}
+
+#[test]
+fn accel_concurrent_bind_plans_reserve_unique_pasids_and_block_quarantine_is_explicit() {
+    use os_abi::arch_port::IommuDomainId;
+    use os_abi::driver_loop::DriverHostPort;
+
+    let mut mgr = AccelClassManager::<8>::new();
+    let rule = default_accel_match_rules(0xACCE_0001)[0];
+    let dev_a = DeviceDescV2 {
+        device_uid: 101,
+        bus_kind: BUS_KIND_PCIE_ECAM,
+        class_code: PCI_SPEC_CLASS_PROCESSING_ACCEL,
+        bar0_phys: 0xFEC0_0000,
+        bar0_len: 4096,
+        flags: SVC_DEV_FLAG_ACS_ISOLATED,
+        ..DeviceDescV2::empty()
+    }
+    .seal();
+    let dev_b = DeviceDescV2 {
+        device_uid: 102,
+        ..dev_a
+    }
+    .seal();
+    let Ok(plan_a1) = mgr.build_bind_plan(&dev_a, &rule) else {
+        std::process::exit(101);
+    };
+    let Ok(plan_b) = mgr.build_bind_plan(&dev_b, &rule) else {
+        std::process::exit(101);
+    };
+    let Ok(plan_a2) = mgr.build_bind_plan(&dev_a, &rule) else {
+        std::process::exit(101);
+    };
+    assert_ne!(plan_a1.requested_pasid, plan_b.requested_pasid);
+    assert_eq!(plan_a1.requested_pasid, plan_a2.requested_pasid);
+
+    let Ok(mut dom) =
+        IsolatedBlockDomain::<4>::new(DriverClassId::BLOCK, 50, IommuDomainId(1), 512, 1024)
+    else {
+        std::process::exit(101);
+    };
+    assert!(dom.grant_dma_window(0x10_0000, 4096, true).is_ok());
+    let mut host = BlockDriverHost::<8, 4>::new(dom);
+    // Fresh unstarted host is NOT quarantined!
+    assert!(!host.health_snapshot().quarantined);
+    assert!(
+        host.enqueue_io(
+            1,
+            DriverBlockIoReq {
+                lba: 0,
+                block_count: 1,
+                dma_iova: 0x10_0000,
+                len_bytes: 512,
+                is_write: false,
+                fua_flush: false,
+            },
+        )
+        .is_ok()
+    );
+    assert_eq!(host.intake_and_submit(4, 1), Ok(1));
+    assert_eq!(host.harvest_completions(10), Ok(1));
+    // After completions + explicit fault quarantine, quarantined MUST be true and submit denied!
+    host.abort_and_quarantine(9);
+    assert!(host.health_snapshot().quarantined);
+    assert_eq!(
+        host.intake_and_submit(4, 1),
         Err(KernelErrorCode::PermissionDenied)
     );
 }

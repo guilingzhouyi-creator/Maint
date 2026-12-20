@@ -5,7 +5,83 @@ use os_abi::Ring0ClientPort;
 use os_wire_proto::{JsonValue, ProtoError};
 
 use crate::adapters;
-use crate::provider::{ProviderRegistry, ToolCallOutcome};
+use crate::provider::{ProviderRegistry, ToolCallOutcome, ToolSpec};
+
+#[derive(Clone, Copy)]
+enum ReservedDomain {
+    Vfs,
+    Ns,
+    Gov,
+    Plumber,
+}
+
+#[derive(Clone, Copy)]
+struct ReservedAdapterEntry {
+    tool_prefix: &'static str,
+    resource_authority: &'static str,
+    read_tool: &'static str,
+    domain: ReservedDomain,
+}
+
+const RESERVED_ADAPTERS: &[ReservedAdapterEntry] = &[
+    ReservedAdapterEntry {
+        tool_prefix: "kern.vfs.",
+        resource_authority: "vfs",
+        read_tool: "kern.vfs.read",
+        domain: ReservedDomain::Vfs,
+    },
+    ReservedAdapterEntry {
+        tool_prefix: "kern.ns.",
+        resource_authority: "ns",
+        read_tool: "kern.ns.lookup",
+        domain: ReservedDomain::Ns,
+    },
+    ReservedAdapterEntry {
+        tool_prefix: "kern.gov.",
+        resource_authority: "gov",
+        read_tool: "kern.gov.policy_inspect",
+        domain: ReservedDomain::Gov,
+    },
+    ReservedAdapterEntry {
+        tool_prefix: "kern.plumber.",
+        resource_authority: "plumber",
+        read_tool: "kern.plumber.stats",
+        domain: ReservedDomain::Plumber,
+    },
+];
+
+impl ReservedDomain {
+    fn tool_specs(self) -> Vec<ToolSpec> {
+        match self {
+            Self::Vfs => adapters::vfs::tool_specs(),
+            Self::Ns => adapters::kern_ns::tool_specs(),
+            Self::Gov => adapters::gov_domain::tool_specs(),
+            Self::Plumber => adapters::plumber::tool_specs(),
+        }
+    }
+
+    fn call<P: Ring0ClientPort>(
+        self,
+        port: &mut P,
+        session_badge: u64,
+        request_id: u64,
+        tool_name: &str,
+        arguments: &JsonValue,
+    ) -> Result<ToolCallOutcome, ProtoError> {
+        match self {
+            Self::Vfs => adapters::vfs::call(port, session_badge, request_id, tool_name, arguments),
+            Self::Ns => {
+                adapters::kern_ns::call(port, session_badge, request_id, tool_name, arguments)
+            }
+            Self::Gov => {
+                adapters::gov_domain::call(port, session_badge, request_id, tool_name, arguments)
+            }
+            Self::Plumber => {
+                adapters::plumber::call(port, session_badge, request_id, tool_name, arguments)
+            }
+        }
+    }
+}
 
 /// Route a full `domain.tool` call: reserved `kern.*` domains go to kernel-port adapters,
 /// all other domains go to the provider registry with reserved-hijack rejection.
@@ -17,17 +93,13 @@ pub fn route_tool_call<P: Ring0ClientPort>(
     full_name: &str,
     arguments: &JsonValue,
 ) -> Result<ToolCallOutcome, ProtoError> {
-    if full_name.starts_with("kern.vfs.") {
-        return adapters::vfs::call(port, session_badge, request_id, full_name, arguments);
-    }
-    if full_name.starts_with("kern.ns.") {
-        return adapters::kern_ns::call(port, session_badge, request_id, full_name, arguments);
-    }
-    if full_name.starts_with("kern.gov.") {
-        return adapters::gov_domain::call(port, session_badge, request_id, full_name, arguments);
-    }
-    if full_name.starts_with("kern.plumber.") {
-        return adapters::plumber::call(port, session_badge, request_id, full_name, arguments);
+    if let Some(entry) = RESERVED_ADAPTERS
+        .iter()
+        .find(|e| full_name.starts_with(e.tool_prefix))
+    {
+        return entry
+            .domain
+            .call(port, session_badge, request_id, full_name, arguments);
     }
     if full_name.starts_with("kern.") {
         return Err(ProtoError::Kernel(
@@ -39,19 +111,12 @@ pub fn route_tool_call<P: Ring0ClientPort>(
 
 /// All reserved kernel adapter tools with canonical full names.
 #[must_use]
-pub fn reserved_tools() -> Vec<(String, crate::provider::ToolSpec)> {
+pub fn reserved_tools() -> Vec<(String, ToolSpec)> {
     let mut out = Vec::new();
-    for spec in adapters::vfs::tool_specs() {
-        out.push((spec.name.clone(), spec));
-    }
-    for spec in adapters::kern_ns::tool_specs() {
-        out.push((spec.name.clone(), spec));
-    }
-    for spec in adapters::gov_domain::tool_specs() {
-        out.push((spec.name.clone(), spec));
-    }
-    for spec in adapters::plumber::tool_specs() {
-        out.push((spec.name.clone(), spec));
+    for entry in RESERVED_ADAPTERS {
+        for spec in entry.domain.tool_specs() {
+            out.push((spec.name.clone(), spec));
+        }
     }
     out
 }
@@ -67,33 +132,18 @@ pub fn route_resource_read<P: Ring0ClientPort>(
 ) -> Result<JsonValue, ProtoError> {
     if uri.starts_with("kern.") {
         let args = JsonValue::object(vec![("uri", JsonValue::string(uri))]);
-        let outcome = match uri.split("://").nth(1).unwrap_or("") {
-            s if s.starts_with("vfs") => {
-                adapters::vfs::call(port, session_badge, request_id, "kern.vfs.read", &args)?
-            }
-            s if s.starts_with("ns") => {
-                adapters::kern_ns::call(port, session_badge, request_id, "kern.ns.lookup", &args)?
-            }
-            s if s.starts_with("gov") => adapters::gov_domain::call(
-                port,
-                session_badge,
-                request_id,
-                "kern.gov.policy_inspect",
-                &args,
-            )?,
-            s if s.starts_with("plumber") => adapters::plumber::call(
-                port,
-                session_badge,
-                request_id,
-                "kern.plumber.stats",
-                &args,
-            )?,
-            _ => {
-                return Err(ProtoError::Kernel(
-                    os_abi::error::KernelErrorCode::UnknownOpcode,
-                ));
-            }
+        let rest = uri.split("://").nth(1).unwrap_or("");
+        let Some(entry) = RESERVED_ADAPTERS
+            .iter()
+            .find(|e| rest.starts_with(e.resource_authority))
+        else {
+            return Err(ProtoError::Kernel(
+                os_abi::error::KernelErrorCode::UnknownOpcode,
+            ));
         };
+        let outcome = entry
+            .domain
+            .call(port, session_badge, request_id, entry.read_tool, &args)?;
         return Ok(JsonValue::object(vec![
             ("uri", JsonValue::string(uri)),
             ("mimeType", JsonValue::string("application/json")),

@@ -1,58 +1,72 @@
-//! Storage Contract First (`StoragePurposeCap`): mandatory purpose classification,
-//! redundancy ceiling enforcement, quota checks, TTL expiration policy, and NVMe FDP
-//! Reclaim Unit Handle (RUH) lifetime segregation (`#![no_std]`, zero alloc).
+//! Storage Contract First (`StoragePurposeCap`): open purpose classification (`StoragePurposeId`),
+//! redundancy ceiling enforcement, owner/delete capability binding, quota checks, TTL expiration
+//! policy, and NVMe FDP Reclaim Unit Handle (RUH) lifetime segregation (`#![no_std]`, zero alloc).
 
 use os_abi::error::KernelErrorCode;
 
 use crate::storage_types::StorageClass;
 
-/// Explicit purpose classification required for every managed Ring 1 storage write.
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StoragePurpose {
-    /// Rebuildable caches (strictly `R1Single`, reclaimable under pressure).
-    Cache = 1,
-    /// Ephemeral scratch / staging buffers (strictly `R1Single`, reclaimable).
-    Scratch = 2,
-    /// Critical persistent system/service state (strictly `R2Dual`, never auto-reclaimed).
-    State = 3,
-    /// User documents and durable personal datasets (strictly `R2Dual`, never auto-reclaimed).
-    UserData = 4,
-    /// Structured append-only operational logs (class chosen per capability).
-    Log = 5,
-    /// Rebuildable build/CI artifacts (strictly `R1Single`, reclaimable).
-    Artifact = 6,
-    /// Large read-mostly AI model weights (strictly `R1Single`, reclaimable).
-    Model = 7,
-    /// Tamper-evident governance/audit ledger (strictly `R2Dual`, never auto-reclaimed).
-    Ledger = 8,
-    /// Device configuration/firmware calibration records (strictly `R2Dual`, never auto-reclaimed).
-    Device = 9,
-}
+/// Canonical logical block size used when translating block quotas to byte quotas (`4 KiB`).
+pub const STORAGE_BLOCK_BYTES: u64 = 4096;
 
-impl StoragePurpose {
+/// Open storage purpose identifier (`1..=0x7FFF` standard OS classes; `>= 0x8000` external/plugin).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct StoragePurposeId(pub u16);
+
+impl StoragePurposeId {
+    /// Rebuildable caches (strictly `R1Single`, reclaimable under pressure).
+    pub const CACHE: Self = Self(1);
+    /// Ephemeral scratch / staging buffers (strictly `R1Single`, reclaimable).
+    pub const SCRATCH: Self = Self(2);
+    /// Critical persistent system/service state (strictly `R2Dual`, never auto-reclaimed).
+    pub const STATE: Self = Self(3);
+    /// User documents and durable personal datasets (strictly `R2Dual`, never auto-reclaimed).
+    pub const USER_DATA: Self = Self(4);
+    /// Structured append-only operational logs (class chosen per capability).
+    pub const LOG: Self = Self(5);
+    /// Rebuildable build/CI artifacts (strictly `R1Single`, reclaimable).
+    pub const ARTIFACT: Self = Self(6);
+    /// Large read-mostly AI model weights (strictly `R1Single`, reclaimable).
+    pub const MODEL: Self = Self(7);
+    /// Tamper-evident governance/audit ledger (strictly `R2Dual`, never auto-reclaimed).
+    pub const LEDGER: Self = Self(8);
+    /// Device configuration/firmware calibration records (strictly `R2Dual`, never auto-reclaimed).
+    pub const DEVICE: Self = Self(9);
+    /// Base ID for dynamically registered external/plugin storage purpose classes.
+    pub const EXT_BASE: u16 = 0x8000;
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.0 != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_external(self) -> bool {
+        self.0 >= Self::EXT_BASE
+    }
+
     /// Default NVMe FDP Reclaim Unit Handle segregating data with distinct write/GC lifetimes.
+    #[inline(always)]
     #[must_use]
     pub const fn default_fdp_ruh_id(self) -> u16 {
-        self as u16
+        self.0
     }
 
     /// True for rebuildable purposes that MUST NOT consume critical `R2Dual` capacity.
+    #[inline(always)]
     #[must_use]
     pub const fn requires_r1_single(self) -> bool {
-        matches!(
-            self,
-            Self::Cache | Self::Scratch | Self::Artifact | Self::Model
-        )
+        matches!(self.0, 1 | 2 | 6 | 7)
     }
 
     /// True for critical durable purposes that MUST reside on `R2Dual` across fault domains.
+    #[inline(always)]
     #[must_use]
     pub const fn requires_r2_dual(self) -> bool {
-        matches!(
-            self,
-            Self::State | Self::UserData | Self::Ledger | Self::Device
-        )
+        matches!(self.0, 3 | 4 | 8 | 9)
     }
 }
 
@@ -65,109 +79,182 @@ pub struct ValidatedWritePlacement {
     pub fdp_ruh_id: u16,
 }
 
-/// Capability binding a caller's storage writes to one explicit purpose, redundancy class,
-/// quota ceiling, TTL expiration policy, and FDP RUH lifetime group.
+/// Unified storage capability binding every Ring 1 pool & CoW engine write to one explicit
+/// `StoragePurposeId`, redundancy class, owner principal, deletion authority, quota, TTL, and FDP RUH.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoragePurposeCap {
-    pub purpose: StoragePurpose,
+    pub cap_id: u32,
+    pub owner_principal_hash: u64,
+    pub purpose: StoragePurposeId,
     pub allowed_class: StorageClass,
     pub max_quota_blocks: u64,
     pub default_ttl_ticks: u64,
     pub reclaimable_on_pressure: bool,
+    pub allow_delete: bool,
     pub fdp_ruh_id: u16,
 }
 
 impl StoragePurposeCap {
     /// Construct and validate a purpose capability; misclassified combinations fail closed.
     pub const fn new(
-        purpose: StoragePurpose,
+        purpose: StoragePurposeId,
         allowed_class: StorageClass,
         max_quota_blocks: u64,
         default_ttl_ticks: u64,
         reclaimable_on_pressure: bool,
         fdp_ruh_id: u16,
     ) -> Result<Self, KernelErrorCode> {
-        if max_quota_blocks == 0 || fdp_ruh_id == 0 {
-            return Err(KernelErrorCode::InvalidField);
-        }
-        if purpose.requires_r1_single() && !matches!(allowed_class, StorageClass::R1Single) {
-            return Err(KernelErrorCode::PermissionDenied);
-        }
-        if purpose.requires_r2_dual()
-            && (!matches!(allowed_class, StorageClass::R2Dual) || reclaimable_on_pressure)
-        {
-            return Err(KernelErrorCode::PermissionDenied);
-        }
-        if matches!(allowed_class, StorageClass::R2Dual) && reclaimable_on_pressure {
-            return Err(KernelErrorCode::PermissionDenied);
-        }
-        Ok(Self {
+        let cap = Self {
+            cap_id: 1,
+            owner_principal_hash: 1,
             purpose,
             allowed_class,
             max_quota_blocks,
             default_ttl_ticks,
             reclaimable_on_pressure,
+            allow_delete: false,
             fdp_ruh_id,
-        })
+        };
+        match cap.validate_invariants() {
+            Ok(()) => Ok(cap),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Bind kernel/supervisor capability identity, owner principal hash, and delete authority.
+    #[must_use]
+    pub const fn with_owner(
+        mut self,
+        cap_id: u32,
+        owner_principal_hash: u64,
+        allow_delete: bool,
+    ) -> Self {
+        self.cap_id = cap_id;
+        self.owner_principal_hash = owner_principal_hash;
+        self.allow_delete = allow_delete;
+        self
+    }
+
+    /// Re-validate every capability invariant so forged struct literals cannot bypass policy.
+    pub const fn validate_invariants(&self) -> Result<(), KernelErrorCode> {
+        if self.cap_id == 0
+            || self.owner_principal_hash == 0
+            || !self.purpose.is_valid()
+            || self.max_quota_blocks == 0
+            || self.fdp_ruh_id == 0
+        {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if self.purpose.requires_r1_single()
+            && !matches!(self.allowed_class, StorageClass::R1Single)
+        {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        if self.purpose.requires_r2_dual()
+            && (!matches!(self.allowed_class, StorageClass::R2Dual) || self.reclaimable_on_pressure)
+        {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        if matches!(self.allowed_class, StorageClass::R2Dual) && self.reclaimable_on_pressure {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        Ok(())
+    }
+
+    /// Maximum quota in bytes derived canonically from `max_quota_blocks * STORAGE_BLOCK_BYTES`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn max_quota_bytes(&self) -> u64 {
+        self.max_quota_blocks.saturating_mul(STORAGE_BLOCK_BYTES)
     }
 
     #[must_use]
     pub const fn cache_cap(max_quota_blocks: u64, default_ttl_ticks: u64) -> Self {
         Self {
-            purpose: StoragePurpose::Cache,
+            cap_id: 1,
+            owner_principal_hash: 1,
+            purpose: StoragePurposeId::CACHE,
             allowed_class: StorageClass::R1Single,
             max_quota_blocks,
             default_ttl_ticks,
             reclaimable_on_pressure: true,
-            fdp_ruh_id: StoragePurpose::Cache.default_fdp_ruh_id(),
+            allow_delete: true,
+            fdp_ruh_id: StoragePurposeId::CACHE.default_fdp_ruh_id(),
         }
     }
 
     #[must_use]
     pub const fn scratch_cap(max_quota_blocks: u64, default_ttl_ticks: u64) -> Self {
         Self {
-            purpose: StoragePurpose::Scratch,
+            cap_id: 1,
+            owner_principal_hash: 1,
+            purpose: StoragePurposeId::SCRATCH,
             allowed_class: StorageClass::R1Single,
             max_quota_blocks,
             default_ttl_ticks,
             reclaimable_on_pressure: true,
-            fdp_ruh_id: StoragePurpose::Scratch.default_fdp_ruh_id(),
+            allow_delete: true,
+            fdp_ruh_id: StoragePurposeId::SCRATCH.default_fdp_ruh_id(),
         }
     }
 
     #[must_use]
     pub const fn artifact_cap(max_quota_blocks: u64, default_ttl_ticks: u64) -> Self {
         Self {
-            purpose: StoragePurpose::Artifact,
+            cap_id: 1,
+            owner_principal_hash: 1,
+            purpose: StoragePurposeId::ARTIFACT,
             allowed_class: StorageClass::R1Single,
             max_quota_blocks,
             default_ttl_ticks,
             reclaimable_on_pressure: true,
-            fdp_ruh_id: StoragePurpose::Artifact.default_fdp_ruh_id(),
+            allow_delete: true,
+            fdp_ruh_id: StoragePurposeId::ARTIFACT.default_fdp_ruh_id(),
         }
     }
 
     #[must_use]
     pub const fn state_cap(max_quota_blocks: u64) -> Self {
         Self {
-            purpose: StoragePurpose::State,
+            cap_id: 1,
+            owner_principal_hash: 1,
+            purpose: StoragePurposeId::STATE,
             allowed_class: StorageClass::R2Dual,
             max_quota_blocks,
             default_ttl_ticks: 0,
             reclaimable_on_pressure: false,
-            fdp_ruh_id: StoragePurpose::State.default_fdp_ruh_id(),
+            allow_delete: false,
+            fdp_ruh_id: StoragePurposeId::STATE.default_fdp_ruh_id(),
+        }
+    }
+
+    #[must_use]
+    pub const fn user_data_cap(max_quota_blocks: u64) -> Self {
+        Self {
+            cap_id: 1,
+            owner_principal_hash: 1,
+            purpose: StoragePurposeId::USER_DATA,
+            allowed_class: StorageClass::R2Dual,
+            max_quota_blocks,
+            default_ttl_ticks: 0,
+            reclaimable_on_pressure: false,
+            allow_delete: true,
+            fdp_ruh_id: StoragePurposeId::USER_DATA.default_fdp_ruh_id(),
         }
     }
 
     #[must_use]
     pub const fn ledger_cap(max_quota_blocks: u64) -> Self {
         Self {
-            purpose: StoragePurpose::Ledger,
+            cap_id: 1,
+            owner_principal_hash: 1,
+            purpose: StoragePurposeId::LEDGER,
             allowed_class: StorageClass::R2Dual,
             max_quota_blocks,
             default_ttl_ticks: 0,
             reclaimable_on_pressure: false,
-            fdp_ruh_id: StoragePurpose::Ledger.default_fdp_ruh_id(),
+            allow_delete: false,
+            fdp_ruh_id: StoragePurposeId::LEDGER.default_fdp_ruh_id(),
         }
     }
 
@@ -180,15 +267,7 @@ impl StoragePurposeCap {
         current_used_blocks: u64,
         trusted_now_tick: Option<u64>,
     ) -> Result<ValidatedWritePlacement, KernelErrorCode> {
-        // Re-validate capability invariants so forged struct literals cannot bypass policy.
-        let _ = Self::new(
-            self.purpose,
-            self.allowed_class,
-            self.max_quota_blocks,
-            self.default_ttl_ticks,
-            self.reclaimable_on_pressure,
-            self.fdp_ruh_id,
-        )?;
+        self.validate_invariants()?;
         if size_blocks == 0 {
             return Err(KernelErrorCode::InvalidField);
         }

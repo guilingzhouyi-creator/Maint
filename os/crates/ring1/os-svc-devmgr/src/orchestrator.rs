@@ -14,6 +14,7 @@ use os_abi::constants::{
 use os_abi::device_abi::{
     DeviceAdmissionPort, DeviceDescV2, DeviceLifecycleState, DriverClassId, DriverClassManagerPort,
 };
+use os_abi::driver_ports::DriverIdAllocator;
 use os_abi::error::KernelErrorCode;
 use os_abi::procmgr_abi::{DeviceAdmissionReqV2, ProcControlPort, ProcSpawnRequestV2};
 use os_abi::service_channel::{
@@ -22,6 +23,7 @@ use os_abi::service_channel::{
 use os_abi::state_machine::DEVICE_FSM;
 
 use crate::matcher::DriverMatchTable;
+use crate::orchestrator_lifecycle::find_class_mgr;
 pub use crate::orchestrator_types::{
     ClassManagerMeta, ClassManagerRegistry, DevMgrStats, DevicePowerState, DeviceSlotRecord,
 };
@@ -41,6 +43,7 @@ pub struct DriverOrchestrator<const N: usize = 32> {
     pub(crate) power_states: [DevicePowerState; N],
     pub(crate) slots: [DeviceSlotRecord; N],
     policy_epoch: u64,
+    id_alloc: DriverIdAllocator,
 }
 
 impl<const N: usize> Default for DriverOrchestrator<N> {
@@ -70,7 +73,13 @@ impl<const N: usize> DriverOrchestrator<N> {
             power_states: [DevicePowerState::D0Active; N],
             slots: [const { DeviceSlotRecord::empty() }; N],
             policy_epoch: if policy_epoch == 0 { 1 } else { policy_epoch },
+            id_alloc: DriverIdAllocator::new(10_000, 1_000, 2_000),
         }
+    }
+
+    #[inline(always)]
+    pub fn id_alloc_mut(&mut self) -> &mut DriverIdAllocator {
+        &mut self.id_alloc
     }
 
     #[inline(always)]
@@ -182,9 +191,10 @@ impl<const N: usize> DriverOrchestrator<N> {
         Ok(())
     }
 
-    /// Register a newly probed hardware device in `Discovered` state (validates CRC32C).
+    /// Register a newly probed hardware device in `Discovered` state (validates CRC32C and honors
+    /// `desc.parent_uid` for automatic parent-child cascade hot-unplug).
     pub fn on_discovered(&mut self, desc: DeviceDescV2) -> Result<usize, KernelErrorCode> {
-        self.on_discovered_with_parent(desc, 0)
+        self.on_discovered_with_parent(desc, desc.parent_uid)
     }
 
     /// Register a newly probed hardware device attached under `parent_uid` (`0` = root bus).
@@ -202,7 +212,7 @@ impl<const N: usize> DriverOrchestrator<N> {
         &mut self,
         desc: DeviceDescV2,
     ) -> Result<usize, KernelErrorCode> {
-        self.on_discovered_verified_with_parent(desc, 0)
+        self.on_discovered_verified_with_parent(desc, desc.parent_uid)
     }
 
     fn on_discovered_verified_with_parent(
@@ -329,15 +339,17 @@ impl<const N: usize> DriverOrchestrator<N> {
             };
             self.transition_slot(slot, DeviceLifecycleState::Binding)?;
             let next_gen = self.slots[slot].bind_generation.saturating_add(1);
+            let slot_id = (slot as u32).saturating_add(1);
+            let has_dma = plan.requested_dma_bytes > 0;
             let spawn_req = ProcSpawnRequestV2 {
                 unit_kind: SVC_UNIT_KIND_DRIVER,
                 unit_id: dev.device_uid,
                 domain_id: plan.domain_id,
                 service_id: plan.service_id,
-                cspace_root_cap: 1,
+                cspace_root_cap: slot_id,
                 vspace_id: u64::from(plan.domain_id),
                 page_table_root_phys: KERN_DRIVER_PT_BASE_PHYS
-                    + u64::from(dev.device_uid) * (ABI_PAGE_BYTES as u64),
+                    + u64::from(slot_id) * (ABI_PAGE_BYTES as u64),
                 affinity_mask: KERN_DEFAULT_DRIVER_AFFINITY,
                 asid: (plan.domain_id as u16).max(1),
                 home_cpu: 0,
@@ -358,7 +370,11 @@ impl<const N: usize> DriverOrchestrator<N> {
             let channel = ServiceChannelDescV2 {
                 magic: ABI_SERVICE_CHANNEL_MAGIC,
                 abi_version: ABI_VERSION,
-                flags: SERVICE_CHAN_FLAG_ISOLATED_DMA,
+                flags: if has_dma {
+                    SERVICE_CHAN_FLAG_ISOLATED_DMA
+                } else {
+                    0
+                },
                 service_id: plan.service_id,
                 domain_id: plan.domain_id,
                 generation: next_gen,
@@ -366,10 +382,18 @@ impl<const N: usize> DriverOrchestrator<N> {
                 preauth_lane_gen: 1,
                 sq_shm_region_id: dev.device_uid,
                 cq_shm_region_id: dev.device_uid,
-                endpoint_slot: 1,
-                preauth_lane_id: 1,
-                fixed_buf_base_slot: 0,
-                fixed_buf_count: KERN_DEFAULT_DRIVER_FIXED_BUFS,
+                endpoint_slot: slot_id as u16,
+                preauth_lane_id: slot_id as u16,
+                fixed_buf_base_slot: if has_dma {
+                    (slot as u16).saturating_mul(KERN_DEFAULT_DRIVER_FIXED_BUFS)
+                } else {
+                    0
+                },
+                fixed_buf_count: if has_dma {
+                    KERN_DEFAULT_DRIVER_FIXED_BUFS
+                } else {
+                    0
+                },
                 placement_class: plan.placement_class,
                 state: ServiceStateV2::Running as u8,
                 ..ServiceChannelDescV2::empty()
@@ -390,24 +414,8 @@ impl<const N: usize> DriverOrchestrator<N> {
             }
             self.slots[slot].proc_handle = Some(proc_handle);
             self.slots[slot].bind_generation = next_gen;
-            self.transition_slot(slot, DeviceLifecycleState::Online)?;
         }
 
         Ok(self.slots[slot].state)
     }
-}
-
-#[inline]
-pub(crate) fn find_class_mgr(
-    class_managers: &[&mut dyn DriverClassManagerPort],
-    class_id: DriverClassId,
-) -> Option<usize> {
-    let mut i = 0usize;
-    while i < class_managers.len() {
-        if class_managers[i].class_id() == class_id {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
 }

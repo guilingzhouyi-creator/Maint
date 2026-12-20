@@ -15,7 +15,7 @@ use os_arch_x86_64::context::{ContextFrame, XSaveOwnerTracker};
 use os_arch_x86_64::cpu::idt::{VEC_DOUBLE_FAULT, VEC_MACHINE_CHECK, VEC_NMI, VEC_PAGE_FAULT};
 use os_arch_x86_64::cpu::syscall::is_safe_sysret_rip;
 use os_arch_x86_64::cpu::{
-    GdtTable, IST_DOUBLE_FAULT, IST_MACHINE_CHECK, IST_NMI, IdtTable256, PerCpuArea,
+    CpuFeatures, GdtTable, IST_DOUBLE_FAULT, IST_MACHINE_CHECK, IST_NMI, IdtTable256, PerCpuArea,
     SyscallMsrConfig, Tss64,
 };
 use os_arch_x86_64::iommu::{IommuBackendKind, VtdHardwareUnit};
@@ -202,7 +202,13 @@ fn ostd_acpi_madt_mcfg_dmar_vtd_clock_and_gpr_crc32c_contracts() {
             vtd.attach_pcie_device(0x0101, 1, IommuDomainId(2)),
             Err(KernelErrorCode::PermissionDenied)
         );
-        let mut arch = X86_64Arch::new(0xFFFF_8000_0000_0000, 0x1000, None, None);
+        let mut arch = X86_64Arch::new(
+            0xFFFF_8000_0000_0000,
+            0x1000,
+            None,
+            None,
+            CpuFeatures::from_bits(0),
+        );
         arch.attach_vtd_unit(vtd);
         let rw = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE);
         assert_eq!(

@@ -163,7 +163,7 @@ impl FirmwareNodeDescV2 {
             irq_hint: self.irq_hint,
             compat_hash: self.compat_hash,
             bar0_phys: self.reg_base_phys,
-            bar0_len: self.reg_len,
+            bar0_len: self.reg_len.min(u64::from(u32::MAX)) as u32,
             acs_group_id: self.node_uid,
             flags: SVC_DEV_FLAG_ACS_ISOLATED | SVC_DEV_FLAG_IOMMU_PROTECTED,
             ..DeviceDescV2::empty()

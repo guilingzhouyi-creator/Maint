@@ -35,6 +35,8 @@ pub const X86_CR4_OSFXSR: u64 = 1 << 9;
 pub const X86_CR4_OSXMMEXCPT: u64 = 1 << 10;
 /// `CR4.UMIP` (User-Mode Instruction Prevention: blocks CPL3 SGDT/SIDT/SLDT/SMSW/STR).
 pub const X86_CR4_UMIP: u64 = 1 << 11;
+/// `CR4.PCIDE` (Process-Context Identifier Enable: unlocks 12-bit CR3 PCID + bit-63 NOFLUSH).
+pub const X86_CR4_PCIDE: u64 = 1 << 17;
 /// `CR4.SMEP` (Supervisor Mode Execution Prevention).
 pub const X86_CR4_SMEP: u64 = 1 << 20;
 /// `CR4.SMAP` (Supervisor Mode Access Prevention).

@@ -3,6 +3,7 @@
 mod alloc_counter;
 mod diff;
 mod envelope;
+mod fanout_ab;
 mod sampler;
 mod suites;
 mod suites_color_stream;
@@ -13,6 +14,7 @@ mod suites_idl_alloc;
 mod suites_mm_preauth;
 mod suites_pipeline_procmgr;
 mod suites_smp_pools;
+mod tail_probe;
 
 use std::env;
 use std::fs;
@@ -42,6 +44,9 @@ fn locate_os_root() -> Result<PathBuf, String> {
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     let mode = args.first().map(String::as_str).unwrap_or("check");
+    if mode == "fanout-ab" {
+        return fanout_ab::run(&args[1..]);
+    }
     let mut baseline_rel = "benches/baseline.json".to_owned();
     let mut linux_ref_rel = "benches/linux-reference.json".to_owned();
     let mut base_ref: Option<String> = None;
@@ -161,7 +166,11 @@ fn main() -> ExitCode {
     if mode == "record" {
         let prev_snap = base_ref
             .as_deref()
-            .and_then(|b| load_baseline_from_git(&os_root, b, &baseline_rel).ok().flatten())
+            .and_then(|b| {
+                load_baseline_from_git(&os_root, b, &baseline_rel)
+                    .ok()
+                    .flatten()
+            })
             .or(cur_snapshot);
         if let Some(parent) = baseline_path.parent() {
             let _ = fs::create_dir_all(parent);
@@ -241,6 +250,7 @@ fn main() -> ExitCode {
         );
     } else {
         print_table(&samples, &footprints, &binaries);
+        tail_probe::run_and_print_ddsketch_tail_probes();
         print_diff_and_binaries(
             &diff_rows,
             &footprints,

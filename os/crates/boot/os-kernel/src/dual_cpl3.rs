@@ -19,7 +19,7 @@ use os_abi::constants::{
 use os_abi::operation_abi::ProcessRealm;
 use os_abi::syscall_abi::ClosedSyscallOp;
 use os_arch_x86_64::Uart16550;
-use os_arch_x86_64::cpu::{PerCpuArea, USER_CS_SEL, USER_DS_SEL, write_cr3_phys};
+use os_arch_x86_64::cpu::{CpuFeatures, PerCpuArea, USER_CS_SEL, USER_DS_SEL, write_cr3_with_pcid};
 use os_arch_x86_64::trap::{TRAP_VECTOR_SYSCALL_SWITCH, TrapFrame, signal_cpl3_selftest_complete};
 use os_tcb::ipc::SyscallRealmPolicy;
 
@@ -75,6 +75,8 @@ const ZERO_FRAME: TrapFrame = TrapFrame {
 
 struct DualCpl3Scheduler {
     active: bool,
+    pcid_enabled: bool,
+    flush_slot_mask: u8,
     active_slot: usize,
     kernel_pml4_phys: u64,
     slots: [Cpl3ProcessSlot; 2],
@@ -86,6 +88,8 @@ struct DualCpl3Scheduler {
 
 static mut DUAL_SCHED: DualCpl3Scheduler = DualCpl3Scheduler {
     active: false,
+    pcid_enabled: false,
+    flush_slot_mask: 0b11,
     active_slot: 0,
     kernel_pml4_phys: 0,
     slots: [EMPTY_SLOT; 2],
@@ -167,11 +171,14 @@ pub unsafe fn prepare_dual_cpl3(
         domain_id: console_desc.domain_id,
         realm: ProcessRealm::from_u8(console_desc.realm).unwrap_or(ProcessRealm::UserSession),
     };
+    let pcid_enabled = CpuFeatures::detect().has_pcid();
     let ptr = &raw mut DUAL_SCHED;
     // SAFETY: Single-BSP initialization prior to entering CPL3.
     unsafe {
         let st = &mut *ptr;
         st.active = true;
+        st.pcid_enabled = pcid_enabled;
+        st.flush_slot_mask = 0b11;
         st.active_slot = 0;
         st.kernel_pml4_phys = kernel_pml4_phys;
         st.slots = [s0, s1];
@@ -196,7 +203,7 @@ pub fn finish_dual_cpl3(percpu: &mut PerCpuArea) {
     if k_pml4 != 0 {
         // SAFETY: Restoring validated kernel higher-half PML4 at CPL0.
         unsafe {
-            write_cr3_phys(k_pml4);
+            write_cr3_with_pcid(k_pml4, 0, false);
         }
         percpu.active_pml4_phys = k_pml4;
         percpu.active_asid = 0;
@@ -217,9 +224,14 @@ fn switch_to_slot(
     st.active_slot = next_slot;
     let target = st.slots[next_slot];
     stamp_percpu_slot(percpu, &target);
-    // SAFETY: `target.pml4_phys` was strictly W^X audited by `os-boot-uefi` with shared higher-half kernel.
+    let slot_bit = 1u8 << (next_slot as u8);
+    let no_flush = (st.flush_slot_mask & slot_bit) == 0;
+    st.flush_slot_mask &= !slot_bit;
+    // SAFETY: `target.pml4_phys` was strictly W^X audited by `os-boot-uefi` with shared higher-half kernel;
+    // `CR4.PCIDE` was activated by `enable_cpu_security_and_pat` whenever `st.pcid_enabled` is true.
     unsafe {
-        write_cr3_phys(target.pml4_phys);
+        let pcid = if st.pcid_enabled { target.asid } else { 0 };
+        write_cr3_with_pcid(target.pml4_phys, pcid, st.pcid_enabled && no_flush);
     }
     *frame = st.saved_frames[next_slot];
     if let Some(v) = wake_rax {
@@ -235,6 +247,8 @@ fn maybe_log_watchdog_rerender(st: &mut DualCpl3Scheduler) {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn reject_ring2_escalation(
     st: &mut DualCpl3Scheduler,
     frame: &mut TrapFrame,
@@ -274,7 +288,7 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
             Uart16550::com1().write_str(KERN_TAG_SYSD_HALT_AUTHORIZED);
             // SAFETY: Restoring kernel CR3 and signaling clean return to `_start`.
             unsafe {
-                write_cr3_phys(st.kernel_pml4_phys);
+                write_cr3_with_pcid(st.kernel_pml4_phys, 0, false);
                 signal_cpl3_selftest_complete(KERN_USER_EXIT_POWER_HALT);
             }
             return true;
@@ -287,7 +301,7 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
         }
         // SAFETY: Ring 1 `SYSD.ELF` requested clean completion; restore kernel CR3.
         unsafe {
-            write_cr3_phys(st.kernel_pml4_phys);
+            write_cr3_with_pcid(st.kernel_pml4_phys, 0, false);
             signal_cpl3_selftest_complete(frame.rdi);
         }
         return true;
@@ -308,6 +322,14 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
             // SAFETY: `RDTSC` is architecturally available on x86_64 with no memory side effects.
             let tsc = unsafe { core::arch::x86_64::_rdtsc() };
             frame.rax = tsc.max(1);
+        }
+        ClosedSyscallOp::PreAuthBatchSubmit => {
+            frame.rax = console_bridge::handle_preauth_batch_submit(
+                caller_realm,
+                frame.rdi as u32,
+                frame.rsi as u32,
+                frame.rdx as u32,
+            );
         }
         ClosedSyscallOp::SurfaceCommitOp => {
             frame.rax = console_bridge::handle_surface_commit(frame.rdi);
@@ -383,12 +405,14 @@ pub fn try_recover_ring2_fault(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -
     Uart16550::com1().write_str(KERN_TAG_KERNEL_RING2_FAULT_RECOVERED);
     let _ = console_bridge::teardown_ring2_terminal(percpu.active_pid);
     st.saved_frames[1] = initial_user_frame(&st.slots[1]);
+    st.flush_slot_mask |= 1u8 << 1;
     st.active_slot = 0;
     let s0 = st.slots[0];
     stamp_percpu_slot(percpu, &s0);
     // SAFETY: Switching back to audited Ring 1 `SYSD.ELF` PML4 after Ring 2 fault containment.
     unsafe {
-        write_cr3_phys(s0.pml4_phys);
+        let pcid = if st.pcid_enabled { s0.asid } else { 0 };
+        write_cr3_with_pcid(s0.pml4_phys, pcid, st.pcid_enabled);
     }
     *frame = st.saved_frames[0];
     frame.rax = SYSD_WAKE_RING2_FAULTED;

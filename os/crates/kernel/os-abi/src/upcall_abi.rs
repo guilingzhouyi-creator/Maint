@@ -4,9 +4,12 @@
 //! Consolidates asynchronous kernel->service notifications (process exit, fault, hotplug/unplug,
 //! IRQ, watchdog, memory pressure, cap revocation) into one CRC32C-sealed bounded channel.
 
-use crate::codec::{crc32c_abi, wrap_ring_index, write_bytes};
+use crate::codec::{Crc32cHasher, crc32c_words14_seeded};
 use crate::constants::{ABI_UPCALL_EVENT_MAGIC, ABI_VERSION};
 use crate::error::KernelErrorCode;
+use crate::fixed_ring::FixedRing;
+
+const UPCALL_MAGIC_CRC_SEED: u32 = Crc32cHasher::const_seed(&ABI_UPCALL_EVENT_MAGIC.to_le_bytes());
 
 /// Canonical Ring 0 -> Ring 1 asynchronous upcall event kinds.
 #[repr(u16)]
@@ -98,34 +101,39 @@ impl KernelUpcallEventV2 {
         }
     }
 
-    #[inline]
-    fn encode_body(&self) -> [u8; 60] {
-        let mut out = [0u8; 60];
-        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
-        let _ = write_bytes(&mut out, 6, &self.kind.to_le_bytes());
-        let _ = write_bytes(&mut out, 8, &self.flags.to_le_bytes());
-        let _ = write_bytes(&mut out, 10, &self.severity.to_le_bytes());
-        let _ = write_bytes(&mut out, 12, &self.target_domain_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 16, &self.source_domain_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 20, &self.subject_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 24, &self.detail_code.to_le_bytes());
-        let _ = write_bytes(&mut out, 28, &self.epoch.to_le_bytes());
-        let _ = write_bytes(&mut out, 32, &self.seq.to_le_bytes());
-        let _ = write_bytes(&mut out, 40, &self.tick.to_le_bytes());
-        let _ = write_bytes(&mut out, 48, &self.payload_word0.to_le_bytes());
-        let _ = write_bytes(&mut out, 56, &self.payload_word1.to_le_bytes());
-        out
+    #[inline(always)]
+    fn compute_crc_with_valid_magic(&self) -> u32 {
+        crc32c_words14_seeded(
+            UPCALL_MAGIC_CRC_SEED,
+            [
+                u32::from(self.abi_version) | (u32::from(self.kind) << 16),
+                u32::from(self.flags) | (u32::from(self.severity) << 16),
+                self.target_domain_id,
+                self.source_domain_id,
+                self.subject_id,
+                self.detail_code,
+                self.epoch,
+                self.seq as u32,
+                (self.seq >> 32) as u32,
+                self.tick as u32,
+                (self.tick >> 32) as u32,
+                self.payload_word0 as u32,
+                (self.payload_word0 >> 32) as u32,
+                self.payload_word1,
+            ],
+        )
     }
 
+    #[inline]
     #[must_use]
     pub fn seal(mut self) -> Self {
         self.magic = ABI_UPCALL_EVENT_MAGIC;
         self.abi_version = ABI_VERSION;
-        self.crc32c = crc32c_abi(&self.encode_body());
+        self.crc32c = self.compute_crc_with_valid_magic();
         self
     }
 
+    #[inline]
     pub fn validate(&self) -> Result<(), KernelErrorCode> {
         if self.magic != ABI_UPCALL_EVENT_MAGIC {
             return Err(KernelErrorCode::InvalidMagic);
@@ -136,7 +144,7 @@ impl KernelUpcallEventV2 {
         if KernelUpcallKind::from_u16(self.kind).is_none() || self.target_domain_id == 0 {
             return Err(KernelErrorCode::InvalidField);
         }
-        if crc32c_abi(&self.encode_body()) != self.crc32c {
+        if self.compute_crc_with_valid_magic() != self.crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())
@@ -147,11 +155,9 @@ impl KernelUpcallEventV2 {
 #[repr(C, align(64))]
 #[derive(Debug, Clone)]
 pub struct UpcallRingV2<const CAP: usize = 64> {
-    head: usize,
-    len: usize,
     next_seq: u64,
     dropped_overflow: u64,
-    slots: [KernelUpcallEventV2; CAP],
+    ring: FixedRing<KernelUpcallEventV2, CAP>,
 }
 
 impl<const CAP: usize> Default for UpcallRingV2<CAP> {
@@ -169,24 +175,22 @@ impl<const CAP: usize> UpcallRingV2<CAP> {
     pub const fn new() -> Self {
         let () = Self::CHECK_CAP;
         Self {
-            head: 0,
-            len: 0,
             next_seq: 1,
             dropped_overflow: 0,
-            slots: [const { KernelUpcallEventV2::empty() }; CAP],
+            ring: FixedRing::new_filled(KernelUpcallEventV2::empty()),
         }
     }
 
     #[inline(always)]
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.len
+        self.ring.len()
     }
 
     #[inline(always)]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.len == 0
+        self.ring.is_empty()
     }
 
     #[inline(always)]
@@ -200,7 +204,7 @@ impl<const CAP: usize> UpcallRingV2<CAP> {
         if KernelUpcallKind::from_u16(ev.kind).is_none() || ev.target_domain_id == 0 {
             return Err(KernelErrorCode::InvalidField);
         }
-        if self.len >= CAP {
+        if self.ring.is_full() {
             self.dropped_overflow = self.dropped_overflow.saturating_add(1);
             return Err(KernelErrorCode::BackpressureFull);
         }
@@ -211,22 +215,14 @@ impl<const CAP: usize> UpcallRingV2<CAP> {
             .ok_or(KernelErrorCode::ReceiptSeqOverflow)?;
         ev.seq = seq;
         let sealed = ev.seal();
-        let idx = wrap_ring_index::<CAP>(self.head + self.len);
-        self.slots[idx] = sealed;
-        self.len += 1;
+        let _ = self.ring.push(sealed);
         Ok(seq)
     }
 
     /// Pop oldest upcall event unconditionally.
     #[inline]
     pub fn pop(&mut self) -> Option<KernelUpcallEventV2> {
-        if self.len == 0 {
-            return None;
-        }
-        let ev = self.slots[self.head];
-        self.head = wrap_ring_index::<CAP>(self.head + 1);
-        self.len -= 1;
-        Some(ev)
+        self.ring.pop()
     }
 
     /// Drain up to `out.len()` events targeting `target_domain_id` matching `kind_mask`,
@@ -237,14 +233,14 @@ impl<const CAP: usize> UpcallRingV2<CAP> {
         kind_mask: u16,
         out: &mut [KernelUpcallEventV2],
     ) -> usize {
-        if self.len == 0 || out.is_empty() {
+        if self.ring.is_empty() || out.is_empty() {
             return 0;
         }
-        let initial = self.len;
+        let initial = self.ring.len();
         let mut drained = 0usize;
         let mut i = 0usize;
         while i < initial {
-            let Some(ev) = self.pop() else {
+            let Some(ev) = self.ring.pop() else {
                 break;
             };
             let kind_ok = KernelUpcallKind::from_u16(ev.kind)
@@ -254,9 +250,7 @@ impl<const CAP: usize> UpcallRingV2<CAP> {
                 out[drained] = ev;
                 drained += 1;
             } else {
-                let idx = wrap_ring_index::<CAP>(self.head + self.len);
-                self.slots[idx] = ev;
-                self.len += 1;
+                let _ = self.ring.push(ev);
             }
             i += 1;
         }

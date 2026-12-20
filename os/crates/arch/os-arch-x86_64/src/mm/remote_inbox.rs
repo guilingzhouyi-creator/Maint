@@ -7,6 +7,7 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use os_abi::arch_port::FrameId;
 use os_abi::boot_handoff::BOOT_NULL_PAGE_BYTES;
 use os_abi::error::KernelErrorCode;
+use os_abi::lockfree::CachePadded;
 
 use super::buddy_alloc::BuddyFrameAllocator;
 use crate::paging::PAGE_BYTES;
@@ -27,17 +28,13 @@ impl RemoteFreeSlot {
     }
 }
 
-#[repr(C, align(64))]
-#[derive(Debug)]
-struct CachePaddedUsize(AtomicUsize);
-
 /// Lock-free multi-producer, single-consumer cross-CPU frame return inbox (`4 <= CAP <= 256`,
 /// power of two, **0** `unsafe` blocks).
 #[repr(C, align(64))]
 #[derive(Debug)]
 pub struct RemoteFreeInbox<const CAP: usize = 64> {
-    tail: CachePaddedUsize,
-    head: CachePaddedUsize,
+    tail: CachePadded<AtomicUsize>,
+    head: CachePadded<AtomicUsize>,
     slots: [RemoteFreeSlot; CAP],
 }
 
@@ -63,8 +60,8 @@ impl<const CAP: usize> RemoteFreeInbox<CAP> {
             i += 1;
         }
         Self {
-            tail: CachePaddedUsize(AtomicUsize::new(0)),
-            head: CachePaddedUsize(AtomicUsize::new(0)),
+            tail: CachePadded::new(AtomicUsize::new(0)),
+            head: CachePadded::new(AtomicUsize::new(0)),
             slots,
         }
     }

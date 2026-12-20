@@ -5,40 +5,64 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
-pub mod builtin_contracts;
-mod builtin_lookup;
-pub mod catalog;
-pub mod catalog_types;
 pub mod contract_sidecar;
+pub mod core_services;
+mod core_services_storage;
 pub mod dep_graph;
 pub mod graph;
 pub mod idl_registry;
+mod kahn;
 mod pipe_ops;
 pub mod plumber;
-pub mod query_dispatch;
 pub mod receipt_ledger;
+pub mod route_table;
+pub mod service_port;
 pub mod stream_producer;
 pub mod typed_pipeline;
 
-pub use builtin_contracts::{
-    BUILTIN_CONTRACTS_HOT, BUILTIN_IDL_COUNT, BuiltinContractHot, build_builtin_idl_contract_at,
-    lookup_builtin_hot, lookup_builtin_param, write_builtin_idl_contracts,
-};
 pub use contract_sidecar::{
     ContractSidecarRecord, ContractSidecarTable, PresentationMeta, SemanticDepProfile,
     project_registry_to_view,
 };
-pub use dep_graph::{
-    DepBlocker, DepEdge, DepNode, DependencyGraph, DependencyResolutionReport,
-    build_workspace_activate_graph,
+pub use core_services::{
+    COMPOSITOR_SERVICE_DESC, CONSOLE_SERVICE_DESC, CORE_DOMAIN_CONTRACT_COUNT,
+    CORE_DOMAIN_SERVICES, CoreDomainDescriptor, DEVMGR_SERVICE_DESC, FIRMWARE_SERVICE_DESC,
+    GOV_SERVICE_DESC, IDL_SERVICE_DESC, NS_SERVICE_DESC, PROCMGR_SERVICE_DESC,
+    STORAGE_SERVICE_DESC, USER_PROCMGR_SERVICE_DESC, register_core_domain_services,
 };
+pub use dep_graph::{DepBlocker, DepEdge, DepNode, DependencyGraph, DependencyResolutionReport};
 pub use idl_registry::IdlSchemaRegistry;
-pub use query_dispatch::{SystemLiveSnapshot, SystemQueryDispatcher};
 pub use receipt_ledger::{
     ExecutionReceipt, IdempotencyScopeKey, LedgerRegisterOutcome, OperationReceiptLedger,
+};
+pub use service_port::{
+    ApprovedActionBinding, HandlerContext, QueryContext, QueryProviderPort, QueryProviderRegistry,
+    Ring1ServicePort, ServiceDispatchOutcome, ServiceHandlerPort, ServiceHandlerRegistry,
+    T2ActionExecutorPort, T2ActionExecutorRegistry, WorkspaceDepSpec, WorkspaceManifestV2,
+    build_scoped_idl_list_table, init_kv_table,
 };
 pub use stream_producer::{OutputStreamRing, StreamChunkSlot, StreamEmitSpec};
 pub use typed_pipeline::{PipeStageSpec, Plan9TypedPipeline};
 
 /// Ring 1 service bus ABI version marker.
 pub const RING1_BUS_VERSION: u16 = os_abi::ABI_VERSION;
+
+/// Zero-alloc bridge wiring `SystemProcManager` fault/teardown cascades directly into
+/// `IdlSchemaRegistry::unregister_domain` and `PlumberRouter::remove_rules_by_domain`.
+pub struct BusDomainTeardownSink<'a, const CONTRACTS: usize, const RULES: usize, const QUEUE: usize>
+{
+    pub idl: &'a mut IdlSchemaRegistry<CONTRACTS>,
+    pub plumber: &'a mut plumber::PlumberRouter<RULES, QUEUE>,
+}
+
+impl<const CONTRACTS: usize, const RULES: usize, const QUEUE: usize>
+    os_abi::procmgr_abi::DomainTeardownHookPort
+    for BusDomainTeardownSink<'_, CONTRACTS, RULES, QUEUE>
+{
+    fn on_domain_faulted(&mut self, domain_id: u32) {
+        if domain_id <= u32::from(u16::MAX) {
+            let _ = self.idl.unregister_domain(domain_id as u16);
+        }
+        let _ = self.plumber.remove_rules_by_domain(domain_id);
+    }
+}

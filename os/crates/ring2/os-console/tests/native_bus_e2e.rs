@@ -21,16 +21,17 @@ use os_abi::constants::{
     SVC_TIER_T0_READ_ONLY, SVC_TIER_T2_ELEVATED,
 };
 use os_abi::error::KernelErrorCode;
+use os_abi::idl::{IdlEffectMask, IdlOpContractV2, IdlParamSpecV2, copy_fixed_ascii};
 use os_abi::native_bus::approval_action_sha256;
 use os_abi::native_bus::{
-    ApprovalAuthority, FrontendKind, NativeCapRef, NativeOpKind, NativeOperationSpec,
-    NativePrincipalRole, NativeRequestV2, ObjectId, ObjectVersion, OperationPhase,
+    ApprovalAuthority, FrontendKind, NativeCapRef, NativeOpKind, NativePrincipalRole,
+    NativeRequestV2, ObjectId, ObjectVersion, OperationPhase,
 };
 use os_abi::policy::{PrincipalCeilingV2, StaticNamespaceBindingV2, StaticUriPrefixV2};
 use os_abi::policy_desc::StaticPolicyDescV2;
 use os_abi::uri::CanonicalUriV2;
 use os_console::user_iface::{HandleBinding, Ring2Session};
-use os_svc_bus::catalog::{CatalogRouteState, ServiceCatalog};
+use os_svc_bus::IdlSchemaRegistry;
 use os_svc_compositor::{ApprovalPromptSpec, ApprovalPromptView, ApprovalProxyQueue};
 use os_tcb::KernelState;
 use os_tcb::cspace::{CapEntry, NO_CAP};
@@ -153,31 +154,37 @@ fn make_manifest(domain_id: u16, tool_id: u32, tier: u8, flags: u16) -> Operatio
     m
 }
 
-fn make_op_spec(
+fn make_op_contract(
     domain_id: u16,
     operation_id: u32,
     tier: u8,
-    flags: u16,
     rights: u32,
     name: &str,
-) -> NativeOperationSpec {
-    let mut buf = [0u8; 48];
-    let n = name.len().min(48);
-    buf[..n].copy_from_slice(&name.as_bytes()[..n]);
-    NativeOperationSpec {
+) -> IdlOpContractV2 {
+    let (buf, n) = copy_fixed_ascii::<48>(name);
+    let (sbuf, sn) = copy_fixed_ascii::<64>("test contract");
+    IdlOpContractV2 {
         domain_id,
         operation_id,
+        contract_version: 1,
+        op_kind: NativeOpKind::Read,
         required_tier: tier,
-        manifest_flags: flags,
+        contract_flags: 0,
+        effect_mask: IdlEffectMask(os_abi::constants::IDL_EFFECT_READ_ONLY),
         required_cap_rights: rights,
         required_cap_kind: KERN_OBJ_DEVICE,
-        supports_preview: true,
-        idempotent: true,
         max_args_bytes: 512,
-        schema_sha256: [0x22; 32],
+        max_reply_bytes: 512,
+        return_schema_id: 1,
+        param_count: 0,
+        params: [IdlParamSpecV2::empty(); os_abi::constants::IDL_MAX_PARAMS],
         name: buf,
-        name_len: n as u8,
+        name_len: n,
+        summary: sbuf,
+        summary_len: sn,
+        schema_sha256: [0; 32],
     }
+    .sealed()
 }
 
 fn build_kernel() -> KernelState<TestArch, 32, 32, 8> {
@@ -292,41 +299,31 @@ fn build_kernel() -> KernelState<TestArch, 32, 32, 8> {
 #[test]
 fn trace1_native_ring0_ring1_ring2_closed_loop_with_reply_drop_recovery() {
     let mut kernel = build_kernel();
-    let mut catalog: ServiceCatalog<4> = ServiceCatalog::new();
+    let mut catalog: IdlSchemaRegistry<8> = IdlSchemaRegistry::new();
     let full_rights = KERN_CAP_RIGHT_READ
         | KERN_CAP_RIGHT_WRITE
         | KERN_CAP_RIGHT_DELETE
         | KERN_CAP_RIGHT_CONFIGURE;
     let ops = [
-        make_op_spec(
+        make_op_contract(
             DOMAIN_STORAGE,
             OP_STORAGE_LIST,
             SVC_TIER_T0_READ_ONLY,
-            SVC_MANIFEST_READ_ONLY,
             KERN_CAP_RIGHT_READ,
             "storage.object.list",
         ),
-        make_op_spec(
+        make_op_contract(
             DOMAIN_STORAGE,
             OP_STORAGE_WRITE_NEW_VERSION,
             SVC_TIER_T2_ELEVATED,
-            SVC_MANIFEST_DESTRUCTIVE | SVC_MANIFEST_REQUIRES_ELICITATION,
             full_rights,
             "storage.object.write",
         ),
     ];
-    let svc_gen = match catalog.register_service(DOMAIN_STORAGE, 1, &ops) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("register_service failed: {e:?}");
-            std::process::exit(101);
-        }
-    };
-    assert!(
-        catalog
-            .set_state(DOMAIN_STORAGE, 1, CatalogRouteState::Ready)
-            .is_ok()
-    );
+    for c in ops {
+        assert!(catalog.register(c).is_ok());
+    }
+    let svc_gen = catalog.epoch();
 
     // Register an ordinary Human Console caller (ApprovalAuthority::None!) in Ring 0 & Ring 2.
     let Ok(human_ep) = kernel.register_endpoint(RegisteredEndpoint {
@@ -350,16 +347,8 @@ fn trace1_native_ring0_ring1_ring2_closed_loop_with_reply_drop_recovery() {
     assert!(!session.can_approve());
 
     // Capability-filtered discovery: T0 read-only caller sees ONLY list, not T2 write!
-    let mut page = [ops[0]; 4];
-    let Ok((cnt_t0, _)) = catalog.discover(
-        101,
-        SVC_TIER_T0_READ_ONLY,
-        KERN_CAP_RIGHT_READ,
-        None,
-        &mut page,
-    ) else {
-        std::process::exit(101);
-    };
+    let mut page = [IdlOpContractV2::empty(); 4];
+    let cnt_t0 = catalog.discover_scoped(SVC_TIER_T0_READ_ONLY, KERN_CAP_RIGHT_READ, "", &mut page);
     assert_eq!(cnt_t0, 1);
     assert_eq!(page[0].operation_id, OP_STORAGE_LIST);
 
@@ -703,37 +692,31 @@ fn trace1_native_ring0_ring1_ring2_closed_loop_with_reply_drop_recovery() {
 #[test]
 fn trace2_post_approval_cap_revoke_and_service_restart_invalidation() {
     let mut kernel = build_kernel();
-    let mut catalog: ServiceCatalog<4> = ServiceCatalog::new();
+    let mut catalog: IdlSchemaRegistry<8> = IdlSchemaRegistry::new();
     let full_rights = KERN_CAP_RIGHT_READ
         | KERN_CAP_RIGHT_WRITE
         | KERN_CAP_RIGHT_DELETE
         | KERN_CAP_RIGHT_CONFIGURE;
     let ops = [
-        make_op_spec(
+        make_op_contract(
             DOMAIN_STORAGE,
             OP_STORAGE_LIST,
             SVC_TIER_T0_READ_ONLY,
-            SVC_MANIFEST_READ_ONLY,
             KERN_CAP_RIGHT_READ,
             "storage.object.list",
         ),
-        make_op_spec(
+        make_op_contract(
             DOMAIN_STORAGE,
             OP_STORAGE_WRITE_NEW_VERSION,
             SVC_TIER_T2_ELEVATED,
-            SVC_MANIFEST_DESTRUCTIVE | SVC_MANIFEST_REQUIRES_ELICITATION,
             full_rights,
             "storage.object.write",
         ),
     ];
-    let Ok(svc_gen1) = catalog.register_service(DOMAIN_STORAGE, 1, &ops) else {
-        std::process::exit(101);
-    };
-    assert!(
-        catalog
-            .set_state(DOMAIN_STORAGE, 1, CatalogRouteState::Ready)
-            .is_ok()
-    );
+    for c in ops {
+        assert!(catalog.register(c).is_ok());
+    }
+    let svc_gen1 = catalog.epoch();
 
     let Ok(agent_ep) = kernel.register_endpoint(RegisteredEndpoint {
         session_badge: 202,
@@ -788,16 +771,11 @@ fn trace2_post_approval_cap_revoke_and_service_restart_invalidation() {
     }) else {
         std::process::exit(101);
     };
-    // Paginate with 1-item page to grab an epoch-bound DiscoveryCursor.
-    let mut one = [ops[0]; 1];
-    let Ok((_, Some(cursor))) = catalog.discover(202, SVC_TIER_MAX, full_rights, None, &mut one)
-    else {
-        std::process::exit(101);
-    };
-    // Cross-session cursor reuse fails closed!
+    // Single IdlSchemaRegistry exposes both contracts under full_rights.
+    let mut one = [IdlOpContractV2::empty(); 1];
     assert_eq!(
-        catalog.discover(999, SVC_TIER_MAX, full_rights, Some(cursor), &mut one),
-        Err(KernelErrorCode::OwnerMismatch)
+        catalog.discover_scoped(SVC_TIER_MAX, full_rights, "", &mut one),
+        1
     );
 
     // Approve operation, then REVOKE capability before execution!
@@ -891,15 +869,12 @@ fn trace2_post_approval_cap_revoke_and_service_restart_invalidation() {
     );
     assert!(!ran);
 
-    // Service restart bumps generation + catalog_epoch -> stale cursor fails closed!
-    let Ok((svc_gen2, _)) = catalog.restart_service(DOMAIN_STORAGE, 1) else {
-        std::process::exit(101);
-    };
-    assert!(svc_gen2 > svc_gen1);
-    assert_eq!(
-        catalog.discover(202, SVC_TIER_MAX, full_rights, Some(cursor), &mut one),
-        Err(KernelErrorCode::StalePolicyEpoch)
-    );
+    // Service restart/teardown bumps IdlSchemaRegistry epoch -> old epoch invalidated!
+    assert_eq!(catalog.unregister_domain(DOMAIN_STORAGE), 2);
+    for c in ops {
+        assert!(catalog.register(c).is_ok());
+    }
+    assert!(catalog.epoch() > svc_gen1);
 }
 
 #[test]

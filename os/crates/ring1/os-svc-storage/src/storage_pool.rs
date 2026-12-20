@@ -5,7 +5,7 @@ use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::{ObjectId, ObjectVersion};
 
 pub use crate::storage_types::{
-    BlockMediaProfile, CommitLogEntry, DEFAULT_POOL_UUID, DEFAULT_ZNS_MAX_OPEN_ZONES,
+    BlockMediaProfileId, CommitLogEntry, DEFAULT_POOL_UUID, DEFAULT_ZNS_MAX_OPEN_ZONES,
     LogicalObjectRecord, PhysicalDevice, PoolCapacitySummary, PowerCutPoint, ReconnectReport,
     StorageClass, StorageCommitSpec,
 };
@@ -92,7 +92,7 @@ impl<const DEVS: usize, const OBJS: usize, const LOG: usize> NativeStoragePool<D
         &mut self,
         device_id: u16,
         fault_domain_id: u16,
-        kind: BlockMediaProfile,
+        kind: BlockMediaProfileId,
         capacity_blocks: u64,
     ) -> Result<(), KernelErrorCode> {
         if device_id == 0 || fault_domain_id == 0 || capacity_blocks == 0 {
@@ -118,7 +118,7 @@ impl<const DEVS: usize, const OBJS: usize, const LOG: usize> NativeStoragePool<D
             dirty_bitmap: 0,
             zns_write_pointer: 0,
             zns_open_zones: 0,
-            zns_max_open_zones: if matches!(kind, BlockMediaProfile::ZnsZone) {
+            zns_max_open_zones: if kind.is_zns() {
                 DEFAULT_ZNS_MAX_OPEN_ZONES
             } else {
                 0
@@ -202,30 +202,24 @@ impl<const DEVS: usize, const OBJS: usize, const LOG: usize> NativeStoragePool<D
         if end > dev.capacity_blocks {
             return Err(KernelErrorCode::QuotaExceeded);
         }
-        match dev.kind {
-            BlockMediaProfile::ZnsZone => {
-                // ZNS zones forbid random in-place overwrite; only append at write pointer.
-                if offset_blocks != dev.zns_write_pointer {
-                    return Err(KernelErrorCode::InvalidRequest);
-                }
-                if dev.zns_open_zones == 0 {
-                    if dev.zns_max_open_zones == 0 {
-                        return Err(KernelErrorCode::QuotaExceeded);
-                    }
-                    dev.zns_open_zones = 1;
-                }
-                dev.zns_write_pointer = end;
+        if dev.kind.is_zns() {
+            // ZNS zones forbid random in-place overwrite; only append at write pointer.
+            if offset_blocks != dev.zns_write_pointer {
+                return Err(KernelErrorCode::InvalidRequest);
             }
-            BlockMediaProfile::FdpHinted => {
-                if let Some(hint) = fdp_hint {
-                    dev.fdp_placement_hint = hint;
+            if dev.zns_open_zones == 0 {
+                if dev.zns_max_open_zones == 0 {
+                    return Err(KernelErrorCode::QuotaExceeded);
                 }
+                dev.zns_open_zones = 1;
             }
-            BlockMediaProfile::Conventional => {
-                if fdp_hint.is_some() {
-                    return Err(KernelErrorCode::Unsupported);
-                }
+            dev.zns_write_pointer = end;
+        } else if dev.kind.supports_fdp() {
+            if let Some(hint) = fdp_hint {
+                dev.fdp_placement_hint = hint;
             }
+        } else if fdp_hint.is_some() {
+            return Err(KernelErrorCode::Unsupported);
         }
         dev.used_blocks = dev.used_blocks.max(end);
         Ok(())

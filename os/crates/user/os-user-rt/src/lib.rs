@@ -13,6 +13,6 @@ pub mod syscall;
 pub use portal::{ConsoleShmPortalView, PortalRegions};
 pub use syscall::{
     pack_dirty_rect_arg, sys_clock_read, sys_exit_console, sys_idl_channel_call,
-    sys_idl_query_live, sys_input_focus_bump, sys_power_halt_request, sys_service_bind_channel,
-    sys_surface_commit_rect, sys_wait_notify,
+    sys_idl_query_live, sys_input_focus_bump, sys_power_halt_request, sys_preauth_batch_submit,
+    sys_service_bind_channel, sys_surface_commit_batch, sys_wait_notify, user_monotonic_ticks,
 };

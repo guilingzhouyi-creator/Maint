@@ -205,7 +205,7 @@ pub fn dispatch_driver_syscall<
     }
 }
 
-/// Single-trap vectorized capability batch syscall (`11 = CapInvokeBatch`).
+/// Amortized single-trap vectorized capability batch syscall (`11 = CapInvokeBatch`).
 pub fn dispatch_cap_invoke_batch<
     P: ArchPort,
     const CAPS: usize,
@@ -217,34 +217,9 @@ pub fn dispatch_cap_invoke_batch<
     calls: &[FastIpcCapCallV2],
     replies_out: &mut [FastIpcReplyV2],
 ) -> Result<usize, KernelErrorCode> {
-    if calls.is_empty() || replies_out.len() < calls.len() {
-        return Err(KernelErrorCode::InvalidLength);
-    }
-    let mut succeeded = 0usize;
-    let mut i = 0usize;
-    while i < calls.len() {
-        match state.invoke_fast_cap_call(caller, &calls[i], |entry| {
-            Ok([entry.object_ref, entry.badge])
-        }) {
-            Ok(reply) => {
-                replies_out[i] = reply;
-                succeeded += 1;
-            }
-            Err(err) => {
-                replies_out[i] = FastIpcReplyV2 {
-                    magic: os_abi::constants::ABI_FAST_REPLY_MAGIC,
-                    abi_version: os_abi::constants::ABI_VERSION,
-                    status: err as u16,
-                    request_id: calls[i].request_id,
-                    policy_epoch: state.policy().epoch(),
-                    audit_seq: 0,
-                    words: [0, 0],
-                };
-            }
-        }
-        i += 1;
-    }
-    Ok(succeeded)
+    state.invoke_fast_cap_batch(caller, calls, replies_out, |entry, _| {
+        Ok([entry.object_ref, entry.badge])
+    })
 }
 
 /// Single-trap pre-authorized locked pass-through batch syscall (`12 = PreAuthBatchSubmit`).

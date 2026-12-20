@@ -11,7 +11,9 @@ use os_abi::constants::{
     KEY_BACKSPACE, KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_F2, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_RIGHT,
     KEY_TAB, KEY_UP,
 };
-use os_abi::input_abi::{KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2, ps2_set1_to_ascii};
+use os_abi::input_abi::{
+    KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2, ps2_set1_to_ascii, serial_byte_to_key_event,
+};
 use os_arch_x86_64::Uart16550;
 use os_arch_x86_64::cpu::adaptive_spin_wait;
 use os_arch_x86_64::ps2_port::try_read_ps2_scancode;
@@ -91,68 +93,10 @@ impl InputDecoderState {
     }
 }
 
-/// Decode one COM1 UART byte into a strongly-typed [`KeyEventV2`].
+/// Decode one COM1 UART byte into a strongly-typed [`KeyEventV2`] via `os_abi` SSOT.
+#[inline]
 pub fn serial_byte_to_key(b: u8, focus_gen: u64, tick: u64) -> Option<KeyEventV2> {
-    let ev = match b {
-        b'\r' | b'\n' => KeyEventV2::new(
-            KeyCodeV2(KEY_ENTER),
-            KeyActionV2::Press,
-            KeyModifiersV2(0),
-            u32::from(b'\n'),
-            focus_gen,
-            tick,
-        ),
-        0x08 | 0x7F => KeyEventV2::new(
-            KeyCodeV2(KEY_BACKSPACE),
-            KeyActionV2::Press,
-            KeyModifiersV2(0),
-            0,
-            focus_gen,
-            tick,
-        ),
-        b'\t' => KeyEventV2::new(
-            KeyCodeV2(KEY_TAB),
-            KeyActionV2::Press,
-            KeyModifiersV2(0),
-            u32::from(b'\t'),
-            focus_gen,
-            tick,
-        ),
-        0x03 => KeyEventV2::new(
-            KeyCodeV2(46),
-            KeyActionV2::Press,
-            KeyModifiersV2(KEY_MOD_CTRL),
-            u32::from(b'c'),
-            focus_gen,
-            tick,
-        ),
-        0x0C => KeyEventV2::new(
-            KeyCodeV2(38),
-            KeyActionV2::Press,
-            KeyModifiersV2(KEY_MOD_CTRL),
-            u32::from(b'l'),
-            focus_gen,
-            tick,
-        ),
-        0x1B => KeyEventV2::new(
-            KeyCodeV2(KEY_ESC),
-            KeyActionV2::Press,
-            KeyModifiersV2(0),
-            0,
-            focus_gen,
-            tick,
-        ),
-        0x20..=0x7E => KeyEventV2::new(
-            KeyCodeV2(0),
-            KeyActionV2::Press,
-            KeyModifiersV2(0),
-            u32::from(b),
-            focus_gen,
-            tick,
-        ),
-        _ => return None,
-    };
-    Some(ev)
+    serial_byte_to_key_event(b, focus_gen, tick)
 }
 
 // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
@@ -197,22 +141,22 @@ pub unsafe fn pump_shm_input_events(
         let Some(b) = serial.try_read_byte() else {
             break;
         };
-        // SAFETY: `ring_va` and `slots` guaranteed valid by caller.
-        if let Some(ev) = serial_byte_to_key(b, focus_generation, tick_seq)
-            && unsafe { push_key_event_ring(ring_va, slots, ev) }
-        {
-            pushed += 1;
+        if let Some(ev) = serial_byte_to_key(b, focus_generation, tick_seq) {
+            // SAFETY: `ring_va` and `slots` guaranteed valid by caller.
+            if unsafe { push_key_event_ring(ring_va, slots, ev) } {
+                pushed += 1;
+            }
         }
     }
     for _ in 0..8 {
         let Some(sc) = try_read_ps2_scancode() else {
             break;
         };
-        // SAFETY: `ring_va` and `slots` guaranteed valid by caller.
-        if let Some(ev) = decoder.decode_ps2_set1(sc, focus_generation, tick_seq)
-            && unsafe { push_key_event_ring(ring_va, slots, ev) }
-        {
-            pushed += 1;
+        if let Some(ev) = decoder.decode_ps2_set1(sc, focus_generation, tick_seq) {
+            // SAFETY: `ring_va` and `slots` guaranteed valid by caller.
+            if unsafe { push_key_event_ring(ring_va, slots, ev) } {
+                pushed += 1;
+            }
         }
     }
     if pushed == 0 {

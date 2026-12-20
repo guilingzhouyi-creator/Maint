@@ -15,7 +15,19 @@ use os_abi::idl::{
     IdlWireReader, IdlWireWriter,
 };
 use os_abi::native_bus::NativeCapRef;
-use os_svc_bus::{BUILTIN_IDL_COUNT, IdlSchemaRegistry, build_builtin_idl_contract_at};
+use os_svc_bus::{IdlSchemaRegistry, register_core_domain_services};
+
+fn collect_core_contracts() -> Result<Vec<IdlOpContractV2>, String> {
+    let mut reg = IdlSchemaRegistry::<64>::new();
+    register_core_domain_services(&mut reg)
+        .map_err(|e| format!("failed to register core contracts: {e:?}"))?;
+    let mut out = Vec::with_capacity(reg.count());
+    reg.for_each_contract(|c| {
+        out.push(*c);
+        true
+    });
+    Ok(out)
+}
 
 /// Generate a C11 ABI header (`os_idl_abi.h`) with static size asserts and operation IDs.
 pub fn emit_c_header(contracts: &[IdlOpContractV2]) -> String {
@@ -107,11 +119,9 @@ pub fn emit_typescript_stub(contracts: &[IdlOpContractV2]) -> String {
 /// Independent golden positive/negative vector cross-validator (H1 #124: generator & verifier
 /// independently assert schema integrity, unknown-effect fail-closed, handle & bounds invariants).
 pub fn verify_golden_vectors() -> Result<usize, String> {
-    let reg = IdlSchemaRegistry::<32>::with_builtins()
-        .map_err(|e| format!("failed to build builtin registry: {e:?}"))?;
-    let builtins: Vec<_> = (0..BUILTIN_IDL_COUNT)
-        .filter_map(build_builtin_idl_contract_at)
-        .collect();
+    let reg = IdlSchemaRegistry::<64>::with_builtins()
+        .map_err(|e| format!("failed to build core registry: {e:?}"))?;
+    let builtins = collect_core_contracts()?;
     let mut checks = 0usize;
 
     // 1. Every built-in contract must pass full structural + SHA-256 validation.
@@ -242,9 +252,13 @@ pub fn verify_golden_vectors() -> Result<usize, String> {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("verify-vectors");
-    let builtins: Vec<_> = (0..BUILTIN_IDL_COUNT)
-        .filter_map(build_builtin_idl_contract_at)
-        .collect();
+    let builtins = match collect_core_contracts() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("os-idl-gen: FAIL: {e}");
+            std::process::exit(1);
+        }
+    };
     match cmd {
         "emit-c" => print!("{}", emit_c_header(&builtins)),
         "emit-py" => print!("{}", emit_python_stub(&builtins)),

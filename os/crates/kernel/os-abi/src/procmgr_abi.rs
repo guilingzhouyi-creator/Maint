@@ -316,3 +316,14 @@ pub trait ProcControlPort {
         exit_code: i32,
     ) -> Result<ProcExitNotifyV2, KernelErrorCode>;
 }
+
+/// Zero-alloc callback port invoked whenever a Ring 1 domain faults or tears down
+/// (e.g. wired by `os-svc-bus` to unregister IDL contracts and plumber rules).
+pub trait DomainTeardownHookPort {
+    fn on_domain_faulted(&mut self, domain_id: u32);
+}
+
+impl DomainTeardownHookPort for () {
+    #[inline(always)]
+    fn on_domain_faulted(&mut self, _domain_id: u32) {}
+}

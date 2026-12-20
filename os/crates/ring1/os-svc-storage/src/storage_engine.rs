@@ -2,7 +2,7 @@
 //!
 //! Implements:
 //! - S0 dual-slot CRC32C-sealed ping-pong superblock (`S0SuperblockV2`) for power-loss recovery
-//! - Trusted-endpoint `ObjectWriteCap` (prevents untrusted apps from forging Owner/Purpose)
+//! - Trusted-endpoint `StoragePurposeCap` (prevents untrusted apps from forging Owner/Purpose)
 //! - Copy-on-Write extent refcount table & Dirty Extent Range Log
 //! - G2 physical exclusive vs shared net GC accounting (`GcReclaimReport`)
 //! - B3 crash-durable idempotent receipt & outbox journal
@@ -14,28 +14,11 @@ use maint_data_core::{ObjectMetaV1, ObjectMutability, ReplicaTier, ZnsPlacementH
 use os_abi::codec::{crc32c_abi, read_u32_le, read_u64_le, write_bytes};
 use os_abi::error::KernelErrorCode;
 
+use crate::storage_contract::{StoragePurposeCap, StoragePurposeId};
+use crate::storage_types::StorageClass;
+
 pub const S0_SUPERBLOCK_MAGIC: u32 = os_abi::constants::ABI_S0_SUPERBLOCK_MAGIC;
 pub const S0_FORMAT_VERSION: u32 = 2;
-
-/// Trusted-endpoint storage purpose classification (bound by Ring 1 capability, never app-forged).
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ObjectPurposeClass {
-    UserData = 1,
-    SystemImmutable = 2,
-    BuildCacheEphemeral = 3,
-    AuditLedger = 4,
-}
-
-/// Kernel/Supervisor-minted capability binding immutable `owner_principal_hash` & `purpose`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ObjectWriteCap {
-    pub cap_id: u32,
-    pub owner_principal_hash: u64,
-    pub purpose: ObjectPurposeClass,
-    pub quota_bytes: u64,
-    pub allow_delete: bool,
-}
 
 /// 64-byte CRC32C-sealed S0 superblock written in ping-pong slots (Slot 0 / Slot 1) with FUA flush.
 #[repr(C)]
@@ -194,20 +177,17 @@ impl StorageEngine {
     /// Write a new object or CoW clone sharing `shared_extent_ids`, strictly bound to `cap`.
     pub fn put_object(
         &mut self,
-        cap: &ObjectWriteCap,
+        cap: &StoragePurposeCap,
         req: &PutObjectReq<'_>,
     ) -> Result<OutboxEntry, KernelErrorCode> {
+        cap.validate_invariants()?;
         let object_id = req.object_id;
         let idempotency_key = req.idempotency_key;
         let blake3_oid = req.blake3_oid;
         let new_extent_sizes = req.new_extent_sizes;
         let shared_extent_ids = req.shared_extent_ids;
         let now_epoch_secs = req.now_epoch_secs;
-        if cap.cap_id == 0
-            || cap.owner_principal_hash == 0
-            || object_id == 0
-            || idempotency_key == 0
-        {
+        if object_id == 0 || idempotency_key == 0 {
             return Err(KernelErrorCode::InvalidField);
         }
         // B3 idempotency replay check before allocating new extents.
@@ -234,7 +214,7 @@ impl StorageEngine {
                 .checked_add(ext.physical_bytes)
                 .ok_or(KernelErrorCode::QuotaExceeded)?;
         }
-        if total_bytes > cap.quota_bytes {
+        if total_bytes > cap.max_quota_bytes() {
             return Err(KernelErrorCode::QuotaExceeded);
         }
 
@@ -262,22 +242,22 @@ impl StorageEngine {
             }
         }
 
-        let (tier, mutability) = match cap.purpose {
-            ObjectPurposeClass::BuildCacheEphemeral => {
-                (ReplicaTier::R1Single, ObjectMutability::EphemeralScratch)
-            }
-            ObjectPurposeClass::AuditLedger => {
-                (ReplicaTier::R2Dual, ObjectMutability::AppendOnlyLog)
-            }
-            ObjectPurposeClass::UserData | ObjectPurposeClass::SystemImmutable => {
-                (ReplicaTier::R2Dual, ObjectMutability::ImmutableCas)
-            }
+        let tier = match cap.allowed_class {
+            StorageClass::R1Single => ReplicaTier::R1Single,
+            StorageClass::R2Dual => ReplicaTier::R2Dual,
+        };
+        let mutability = if cap.purpose.requires_r1_single() {
+            ObjectMutability::EphemeralScratch
+        } else if cap.purpose == StoragePurposeId::LEDGER || cap.purpose == StoragePurposeId::LOG {
+            ObjectMutability::AppendOnlyLog
+        } else {
+            ObjectMutability::ImmutableCas
         };
         self.gen_epoch = self.gen_epoch.saturating_add(1);
         let meta = ObjectMetaV1 {
             blake3_oid,
             owner_principal_hash: cap.owner_principal_hash,
-            schema_id: cap.purpose as u32,
+            schema_id: u32::from(cap.purpose.0),
             byte_len: total_bytes,
             created_epoch_secs: now_epoch_secs,
             ttl_epoch_secs: 0,
@@ -311,9 +291,10 @@ impl StorageEngine {
     /// G2 deletion & net physical reclamation: ONLY frees extents whose refcount drops to 0.
     pub fn delete_object(
         &mut self,
-        cap: &ObjectWriteCap,
+        cap: &StoragePurposeCap,
         object_id: u64,
     ) -> Result<GcReclaimReport, KernelErrorCode> {
+        cap.validate_invariants()?;
         if !cap.allow_delete {
             return Err(KernelErrorCode::PermissionDenied);
         }

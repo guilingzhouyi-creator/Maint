@@ -11,6 +11,8 @@
 #[cfg(feature = "alloc-bridge")]
 extern crate alloc;
 
+#[cfg(feature = "alloc-bridge")]
+pub mod core_index;
 pub mod mount_table;
 #[cfg(feature = "alloc-bridge")]
 pub mod query_service;
@@ -27,11 +29,16 @@ pub mod storage_types;
 #[cfg(feature = "alloc-bridge")]
 pub mod storage_views;
 
+#[cfg(feature = "alloc-bridge")]
+pub use core_index::{
+    ExtentEytzingerMap, MappedExtent, Mfr1WalCodec, OidFuseFilter, StorageSchemaUpcaster,
+};
 pub use mount_table::{ActiveMount, MemoryVolume, MemoryVolumeTable, MountPlan};
 #[cfg(feature = "alloc-bridge")]
 pub use query_service::{DiskStorageQueryService, StorageGrowthAttributionEntry};
 #[cfg(feature = "alloc-bridge")]
+pub use storage_contract::{StoragePurposeCap, StoragePurposeId};
+#[cfg(feature = "alloc-bridge")]
 pub use storage_engine::{
-    GcReclaimReport, ObjectPurposeClass, ObjectWriteCap, OutboxEntry, OutboxState, PutObjectReq,
-    S0SuperblockV2, StorageEngine,
+    GcReclaimReport, OutboxEntry, OutboxState, PutObjectReq, S0SuperblockV2, StorageEngine,
 };

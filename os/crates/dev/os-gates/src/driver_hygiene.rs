@@ -109,7 +109,7 @@ pub(crate) fn check_driver_tier_and_hygiene(
                         file: rel.clone(),
                         line: idx + 1,
                         message:
-                            "Runtime `% Q` ring modulo forbidden in driver tier; reuse `os_abi::FixedDriverRing`."
+                            "Runtime `% Q` ring modulo forbidden in driver tier; reuse `os_abi::FixedRing`."
                                 .to_owned(),
                     });
                 }

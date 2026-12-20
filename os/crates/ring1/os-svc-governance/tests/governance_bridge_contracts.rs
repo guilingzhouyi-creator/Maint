@@ -4,7 +4,7 @@
 use maint_data_core::{ObjectMetaV1, ObjectMutability, ReplicaTier, ZnsPlacementHint};
 use maint_governance_core::merkle::Hash32;
 use maint_governance_core::{
-    ExposureTier, GovernancePresetId, PolicyChangeVerdict, SecurityGovernanceProfileV4,
+    AccessTier, GovernancePresetId, PolicyChangeVerdict, SecurityGovernanceProfileV4,
 };
 use os_abi::audit::MacAuditEntry;
 use os_abi::error::KernelErrorCode;
@@ -76,7 +76,7 @@ fn differential_anti_downgrade_equivalence_ring1_vs_ring0() {
     }
 
     let mut bad_tier = base;
-    bad_tier.principal_ceilings[0].max_tier = ExposureTier::T2Elevated;
+    bad_tier.principal_ceilings[0].max_tier = AccessTier::ElevatedSystem;
     assert!(verify_anti_downgrade_dual(&active_r1, &bad_tier).is_err());
     if let Ok((_, bad_desc)) = compile_profile_to_ring0(&bad_tier, 2) {
         assert_eq!(

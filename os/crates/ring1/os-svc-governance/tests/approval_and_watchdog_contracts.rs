@@ -77,9 +77,11 @@ fn approval_channel_prevents_replay_and_blocks_non_halt_t2_from_halting() {
     );
     // Approving storage.disk.format can NEVER authorize power.halt!
     assert_eq!(
-        Ring1ApprovalChannel::<8>::authorize_power_halt_permit(
+        Ring1ApprovalChannel::<8>::verify_permit_binding(
             &permit,
-            ProcessRealm::GovernanceControl
+            ProcessRealm::GovernanceControl,
+            DOMAIN_CONSOLE,
+            OP_CONSOLE_POWER_HALT,
         ),
         Err(KernelErrorCode::IdentityMismatch)
     );
@@ -109,16 +111,20 @@ fn approval_channel_prevents_replay_and_blocks_non_halt_t2_from_halting() {
         return;
     };
     assert_eq!(
-        Ring1ApprovalChannel::<8>::authorize_power_halt_permit(
+        Ring1ApprovalChannel::<8>::verify_permit_binding(
             &h_permit,
-            ProcessRealm::UserSession
+            ProcessRealm::UserSession,
+            DOMAIN_CONSOLE,
+            OP_CONSOLE_POWER_HALT,
         ),
         Err(KernelErrorCode::PermissionDenied)
     );
     assert_eq!(
-        Ring1ApprovalChannel::<8>::authorize_power_halt_permit(
+        Ring1ApprovalChannel::<8>::verify_permit_binding(
             &h_permit,
-            ProcessRealm::GovernanceControl
+            ProcessRealm::GovernanceControl,
+            DOMAIN_CONSOLE,
+            OP_CONSOLE_POWER_HALT,
         ),
         Ok(())
     );

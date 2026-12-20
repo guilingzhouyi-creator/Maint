@@ -65,6 +65,8 @@ pub enum KernelErrorCode {
     Suspended = 58,
     InvalidRequest = 59,
     Overrun = 60,
+    Cancelled = 61,
+    Busy = 62,
 }
 
 impl KernelErrorCode {
@@ -139,6 +141,8 @@ impl KernelErrorCode {
             58 => Some(Self::Suspended),
             59 => Some(Self::InvalidRequest),
             60 => Some(Self::Overrun),
+            61 => Some(Self::Cancelled),
+            62 => Some(Self::Busy),
             _ => None,
         }
     }
