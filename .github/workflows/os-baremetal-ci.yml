@@ -67,6 +67,28 @@ jobs:
           cargo build --manifest-path os/Cargo.toml --release -p os-boot-uefi --bin os-boot-uefi --target x86_64-unknown-uefi
           cargo build --manifest-path os/Cargo.toml -p os-arch-x86_64 --example stage0_qemu_smoke --target x86_64-unknown-uefi
 
+      - name: Run QEMU + OVMF end-to-end bare-metal regression (Stage-0 + Dual-CPL3 Console CI)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 ovmf
+          OVMF_CODE="/usr/share/OVMF/OVMF_CODE_4M.fd"
+          if [[ ! -f "${OVMF_CODE}" ]]; then
+            OVMF_CODE="/usr/share/OVMF/OVMF_CODE.fd"
+          fi
+          STAGE0_DIR="$(mktemp -d)"
+          trap 'rm -rf "${STAGE0_DIR}"' EXIT
+          mkdir -p "${STAGE0_DIR}/EFI/BOOT"
+          cp -f os/target/x86_64-unknown-uefi/debug/examples/stage0_qemu_smoke.efi "${STAGE0_DIR}/EFI/BOOT/BOOTX64.EFI"
+          set +e
+          timeout 25 qemu-system-x86_64 -machine q35 -cpu qemu64 -m 256M -nographic -no-reboot \
+            -drive "if=pflash,format=raw,readonly=on,file=${OVMF_CODE}" \
+            -drive "format=raw,file=fat:rw:${STAGE0_DIR}" \
+            -device isa-debug-exit,iobase=0xf4,iosize=0x04 -net none
+          RC0=$?
+          set -e
+          test "${RC0}" -eq 33
+          OVMF_CODE="${OVMF_CODE}" bash os/scripts/run-qemu-console.sh ci
+
       - name: Clippy, host test suite, and 6D os-bench baseline diff & contract check
         run: |
           cargo clippy --manifest-path os/Cargo.toml --workspace --all-targets -- -D warnings

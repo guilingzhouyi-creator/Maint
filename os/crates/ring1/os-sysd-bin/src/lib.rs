@@ -315,6 +315,12 @@ pub fn run_sysd(portal_va: u64) -> ! {
         }
 
         if wake == SYSD_WAKE_WATCHDOG_TICK {
+            if selfcheck_mode && selfcheck_watchdog_injected {
+                portal.with_regions(|r| {
+                    let next = r.heartbeat.requested_rerender_epoch().saturating_add(1);
+                    r.heartbeat.request_rerender_epoch(next);
+                });
+            }
             let directive =
                 portal.with_regions(|r| state.watchdog.poll_heartbeat(r.heartbeat, now_tick));
             if directive.action != RenderWatchdogAction::None {

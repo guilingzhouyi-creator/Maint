@@ -178,9 +178,14 @@ os-check:
 
 os-bench base="HEAD":
     cargo rustc --manifest-path os/Cargo.toml --release --target x86_64-unknown-none -p os-kernel --bin os-kernel -- -C code-model=kernel -C relocation-model=static
+    cargo build --manifest-path os/Cargo.toml --release --target x86_64-unknown-none -p os-sysd-bin --bin os-sysd-bin
     cargo build --manifest-path os/Cargo.toml --release --target x86_64-unknown-none -p os-console-bin --bin os-console-bin
     cargo build --manifest-path os/Cargo.toml --release -p os-boot-uefi --bin os-boot-uefi --target x86_64-unknown-uefi
     cargo run --manifest-path os/Cargo.toml --release -p os-bench -- check --baseline benches/baseline.json --base {{base}} --require-binaries
+
+# Run headless Dual-CPL3 QEMU/OVMF end-to-end console regression (ci|gui; requires qemu-system-x86_64 + OVMF on Linux/WSL)
+qemu-console mode="ci" ovmf="/usr/share/OVMF/OVMF_CODE_4M.fd":
+    OVMF_CODE="{{ovmf}}" bash os/scripts/run-qemu-console.sh "{{mode}}"
 
 # Fast iterative os-bench run using ThinLTO release-dev profile (skips bare-metal binary size check)
 os-bench-fast base="HEAD":

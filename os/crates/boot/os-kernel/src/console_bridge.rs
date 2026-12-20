@@ -6,6 +6,7 @@
 
 #![cfg(target_os = "none")]
 
+use core::mem::MaybeUninit;
 use core::sync::atomic::Ordering;
 
 use os_abi::batch_ipc::KERN_MAX_BATCH_OPS;
@@ -28,9 +29,8 @@ use crate::console_shm_io::{
 use crate::input_decode::{InputDecoderState, pump_shm_input_events};
 
 struct ConsoleBridgeState {
-    initialized: bool,
     facts: BridgeInitFacts,
-    portal_hdr: Option<ConsoleShmPortalHeaderV2>,
+    portal_hdr: ConsoleShmPortalHeaderV2,
     tick_seq: u64,
     ipc_switch_count: u64,
     async_completed_count: u64,
@@ -45,42 +45,32 @@ struct ConsoleBridgeState {
     anchors: TerminalLifecycleAnchorTable<8>,
 }
 
-const ZERO_FACTS: BridgeInitFacts = BridgeInitFacts {
-    fb_desc: None,
-    portal_hhdm_va: 0,
-    dual_cpl3_active: false,
-    ticks_executed: 1,
-    active_procs: 0,
-    runnable_rt: 0,
-    active_timers: 0,
-    devices_discovered: 0,
-    devices_online: 0,
-    fw_nodes_verified: 0,
-    disks_online: 0,
-    mem_committed_pages: 0,
-    mem_total_pages: 0,
-    pool_used_blocks: 0,
-    pool_total_blocks: 0,
-    policy_epoch: 1,
-};
+static mut BRIDGE_READY: bool = false;
+static mut BRIDGE: MaybeUninit<ConsoleBridgeState> = MaybeUninit::zeroed();
 
-static mut BRIDGE: ConsoleBridgeState = ConsoleBridgeState {
-    initialized: false,
-    facts: ZERO_FACTS,
-    portal_hdr: None,
-    tick_seq: 1,
-    ipc_switch_count: 0,
-    async_completed_count: 0,
-    upcall_seq: 1,
-    snapshot_seq: 0,
-    focus_generation: 1,
-    active_channel_id: 0,
-    active_proc_gen: 1,
-    decoder: InputDecoderState::new(),
-    channels: PinnedChannelTable::new(),
-    leases: IpcLeaseTable::new(),
-    anchors: TerminalLifecycleAnchorTable::new(),
-};
+#[inline]
+fn bridge_ref() -> Option<&'static ConsoleBridgeState> {
+    let ready = &raw const BRIDGE_READY;
+    // SAFETY: Single-core BSP reads `BRIDGE_READY`; `BRIDGE` is fully initialized before it becomes `true`.
+    unsafe {
+        if !*ready {
+            return None;
+        }
+        Some(&*(&raw const BRIDGE).cast::<ConsoleBridgeState>())
+    }
+}
+
+#[inline]
+fn bridge_mut() -> Option<&'static mut ConsoleBridgeState> {
+    let ready = &raw const BRIDGE_READY;
+    // SAFETY: Single-core BSP syscall/trap handler has exclusive access once `BRIDGE_READY` is `true`.
+    unsafe {
+        if !*ready {
+            return None;
+        }
+        Some(&mut *(&raw mut BRIDGE).cast::<ConsoleBridgeState>())
+    }
+}
 
 /// Live kernel facts passed into `init_bridge` (zero hardcoded numbers).
 #[derive(Clone, Copy)]
@@ -110,6 +100,8 @@ pub struct BridgeInitFacts {
 // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
 #[allow(clippy::unnecessary_safety_comment)]
 // SAFETY: Caller invokes once on BSP prior to CPL3 entry with valid HHDM-mapped `portal_hhdm_va`.
+#[cold]
+#[inline(never)]
 pub unsafe fn init_bridge(mut facts: BridgeInitFacts) -> bool {
     // SAFETY: `portal_hhdm_va` is HHDM-mapped by `os-boot-uefi` with a sealed `ConsoleShmPortalHeaderV2`.
     let hdr = unsafe {
@@ -119,38 +111,41 @@ pub unsafe fn init_bridge(mut facts: BridgeInitFacts) -> bool {
         return false;
     }
     facts.policy_epoch = facts.policy_epoch.max(1);
-    let bridge_ptr = &raw mut BRIDGE;
-    // SAFETY: Single-BSP initialization prior to entering CPL3 user space.
+    let tick_seq = facts.ticks_executed.max(1);
+    let p = (&raw mut BRIDGE).cast::<ConsoleBridgeState>();
+    // SAFETY: Single-BSP initialization prior to entering CPL3; initializes every field of `BRIDGE`
+    // in-place in `.bss` before publishing `BRIDGE_READY = true`.
     unsafe {
-        let st = &mut *bridge_ptr;
-        st.initialized = true;
-        st.facts = facts;
-        st.portal_hdr = Some(hdr);
-        st.tick_seq = facts.ticks_executed.max(1);
-        st.ipc_switch_count = 0;
-        st.async_completed_count = 0;
-        st.upcall_seq = 1;
-        st.snapshot_seq = 0;
-        st.focus_generation = 1;
-        st.active_channel_id = 0;
-        st.active_proc_gen = 1;
-        write_live_telemetry(&st.facts, &hdr, st.tick_seq, 0, 0, 0, 0, 0, 0);
+        core::ptr::write(&raw mut (*p).facts, facts);
+        core::ptr::write(&raw mut (*p).portal_hdr, hdr);
+        core::ptr::write(&raw mut (*p).tick_seq, tick_seq);
+        core::ptr::write(&raw mut (*p).ipc_switch_count, 0);
+        core::ptr::write(&raw mut (*p).async_completed_count, 0);
+        core::ptr::write(&raw mut (*p).upcall_seq, 1);
+        core::ptr::write(&raw mut (*p).snapshot_seq, 0);
+        core::ptr::write(&raw mut (*p).focus_generation, 1);
+        core::ptr::write(&raw mut (*p).active_channel_id, 0);
+        core::ptr::write(&raw mut (*p).active_proc_gen, 1);
+        core::ptr::write(&raw mut (*p).decoder, InputDecoderState::new());
+        core::ptr::write(&raw mut (*p).channels, PinnedChannelTable::new());
+        core::ptr::write(&raw mut (*p).leases, IpcLeaseTable::new());
+        core::ptr::write(&raw mut (*p).anchors, TerminalLifecycleAnchorTable::new());
+        BRIDGE_READY = true;
+        let st = &*p;
+        write_live_telemetry(&st.facts, &st.portal_hdr, st.tick_seq, 0, 0, 0, 0, 0, 0);
     }
     true
 }
 
 /// Handle `ClosedSyscallOp::SurfaceCommitOp` (21): single-trap batched PAT-WC blit from SHM.
 pub fn handle_surface_commit(rect_count: u64) -> u64 {
-    let bridge_ptr = &raw const BRIDGE;
-    // SAFETY: Single-core BSP syscall handler; `BRIDGE` was initialized before CPL3 launch.
-    let st = unsafe { &*bridge_ptr };
-    if !st.initialized {
+    let Some(st) = bridge_ref() else {
         return u64::MAX;
-    }
-    let (Some(hdr), Some(fb)) = (st.portal_hdr.as_ref(), st.facts.fb_desc.as_ref()) else {
+    };
+    let Some(fb) = st.facts.fb_desc.as_ref() else {
         return 0;
     };
-    blit_dirty_batch_from_shm(st.facts.portal_hhdm_va, hdr, fb, rect_count)
+    blit_dirty_batch_from_shm(st.facts.portal_hhdm_va, &st.portal_hdr, fb, rect_count)
 }
 
 /// Handle `ClosedSyscallOp::PreAuthBatchSubmit` (12): Ring 1 pre-authorized fast batch submission.
@@ -167,10 +162,10 @@ pub fn handle_preauth_batch_submit(
     {
         return u64::MAX;
     }
-    let bridge_ptr = &raw mut BRIDGE;
-    // SAFETY: Single-core BSP syscall handler.
-    let st = unsafe { &mut *bridge_ptr };
-    if !st.initialized || lane_slot >= 64 {
+    let Some(st) = bridge_mut() else {
+        return u64::MAX;
+    };
+    if lane_slot >= 64 {
         return u64::MAX;
     }
     st.async_completed_count = st
@@ -181,12 +176,9 @@ pub fn handle_preauth_batch_submit(
 
 /// Handle `ClosedSyscallOp::InputQueueOp` (22): Ring 1-only monotonic `focus_generation` advance.
 pub fn handle_input_focus_bump(new_gen: u64) -> u64 {
-    let bridge_ptr = &raw mut BRIDGE;
-    // SAFETY: Single-core BSP syscall handler.
-    let st = unsafe { &mut *bridge_ptr };
-    if !st.initialized {
+    let Some(st) = bridge_mut() else {
         return u64::MAX;
-    }
+    };
     if new_gen > st.focus_generation {
         st.focus_generation = new_gen;
     }
@@ -201,15 +193,10 @@ pub fn handle_service_bind_channel(
     rights_mask: u32,
     max_tier: u8,
 ) -> u64 {
-    let bridge_ptr = &raw mut BRIDGE;
-    // SAFETY: Single-core BSP syscall handler.
-    let st = unsafe { &mut *bridge_ptr };
-    if !st.initialized {
-        return u64::MAX;
-    }
-    let Some(hdr) = st.portal_hdr else {
+    let Some(st) = bridge_mut() else {
         return u64::MAX;
     };
+    let hdr = st.portal_hdr;
     let spec = ChannelPinSpec {
         client_pid,
         client_proc_gen: st.active_proc_gen,
@@ -247,12 +234,9 @@ pub fn handle_service_bind_channel(
 
 /// Publish a Ring 2 privilege escalation block into the lock-free SHM `UpcallRing` for Ring 1.
 pub fn record_security_violation(caller_domain_id: u32, caller_pid: u16, op_code: u32) {
-    let bridge_ptr = &raw mut BRIDGE;
-    // SAFETY: Single-core BSP syscall handler.
-    let st = unsafe { &mut *bridge_ptr };
-    if !st.initialized {
+    let Some(st) = bridge_mut() else {
         return;
-    }
+    };
     let seq = st.upcall_seq;
     st.upcall_seq = st.upcall_seq.saturating_add(1);
     let _ = push_shm_upcall_event(
@@ -273,12 +257,9 @@ pub fn record_security_violation(caller_domain_id: u32, caller_pid: u16, op_code
 
 /// Atomically tear down a Ring 2 terminal anchor, revoking all its pinned channels & IPC leases.
 pub fn teardown_ring2_terminal(pid: u16) -> bool {
-    let bridge_ptr = &raw mut BRIDGE;
-    // SAFETY: Single-core BSP syscall/trap handler.
-    let st = unsafe { &mut *bridge_ptr };
-    if !st.initialized {
+    let Some(st) = bridge_mut() else {
         return false;
-    }
+    };
     let ok = st
         .anchors
         .teardown_terminal_anchor(pid, st.active_proc_gen, &mut st.channels, &mut st.leases)
@@ -290,12 +271,9 @@ pub fn teardown_ring2_terminal(pid: u16) -> bool {
 
 /// Read Ring 2's zero-syscall atomic `StreamRenderHeartbeatV2::render_epoch` via HHDM.
 pub fn read_heartbeat_render_epoch() -> u32 {
-    let bridge_ptr = &raw const BRIDGE;
-    // SAFETY: Single-core BSP syscall handler.
-    let st = unsafe { &*bridge_ptr };
-    if !st.initialized {
+    let Some(st) = bridge_ref() else {
         return 0;
-    }
+    };
     let hb_va = st
         .facts
         .portal_hhdm_va
@@ -313,15 +291,10 @@ pub fn prepare_idl_handoff(
     caller_pid: u16,
     caller_realm: ProcessRealm,
 ) -> u64 {
-    let bridge_ptr = &raw mut BRIDGE;
-    // SAFETY: Single-core BSP syscall handler.
-    let st = unsafe { &mut *bridge_ptr };
-    if !st.initialized {
-        return u64::MAX;
-    }
-    let Some(hdr) = st.portal_hdr else {
+    let Some(st) = bridge_mut() else {
         return u64::MAX;
     };
+    let hdr = st.portal_hdr;
     st.ipc_switch_count = st.ipc_switch_count.saturating_add(1);
     st.snapshot_seq = st.snapshot_seq.saturating_add(1);
 
@@ -382,15 +355,10 @@ pub fn handle_idl_query(domain_id: u16, op_id: u32) -> u64 {
 
 /// Pump COM1 + PS/2 Set 1 keys into `InputRing` (does NOT fabricate IPC counters).
 pub fn pump_input_events() -> u64 {
-    let bridge_ptr = &raw mut BRIDGE;
-    // SAFETY: Single-core BSP syscall handler.
-    let st = unsafe { &mut *bridge_ptr };
-    let Some(hdr) = st.portal_hdr else {
+    let Some(st) = bridge_mut() else {
         return u64::MAX;
     };
-    if !st.initialized {
-        return u64::MAX;
-    }
+    let hdr = st.portal_hdr;
     st.tick_seq = st.tick_seq.saturating_add(1);
     let ring_va = (st
         .facts

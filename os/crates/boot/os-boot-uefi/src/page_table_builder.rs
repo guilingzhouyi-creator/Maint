@@ -7,8 +7,8 @@ use os_abi::arch_port::{FrameId, PagePerms};
 use os_abi::constants::{KERN_PAGE_PERM_EXEC, KERN_PAGE_PERM_READ};
 use os_abi::error::KernelErrorCode;
 use os_arch_x86_64::paging::{
-    PAGE_BYTES, PTE_NX, PTE_PRESENT, PTE_PWT, PTE_USER, PTE_WRITE, is_canonical_vaddr, leaf_pte,
-    leaf_pte_for_vaddr,
+    PAGE_BYTES, PTE_NX, PTE_PCD, PTE_PRESENT, PTE_PWT, PTE_USER, PTE_WRITE, is_canonical_vaddr,
+    leaf_pte, leaf_pte_for_vaddr,
 };
 
 const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
@@ -50,17 +50,14 @@ pub struct PageTableAuditSummary {
 const fn pml4_idx(va: u64) -> usize {
     ((va >> 39) & 0x1FF) as usize
 }
-
 #[inline]
 const fn pdpt_idx(va: u64) -> usize {
     ((va >> 30) & 0x1FF) as usize
 }
-
 #[inline]
 const fn pd_idx(va: u64) -> usize {
     ((va >> 21) & 0x1FF) as usize
 }
-
 #[inline]
 const fn pt_idx(va: u64) -> usize {
     ((va >> 12) & 0x1FF) as usize
@@ -156,6 +153,24 @@ impl<'a, S: PageFrameSink> PageTableBuilder<'a, S> {
         Ok(child_phys)
     }
 
+    fn insert_leaf_4k(
+        &mut self,
+        vaddr: u64,
+        leaf: u64,
+        is_user: bool,
+    ) -> Result<(), KernelErrorCode> {
+        let pdpt = self.ensure_next_table(self.pml4_phys, pml4_idx(vaddr), is_user)?;
+        let pd = self.ensure_next_table(pdpt, pdpt_idx(vaddr), is_user)?;
+        let pt = self.ensure_next_table(pd, pd_idx(vaddr), is_user)?;
+        let idx = pt_idx(vaddr);
+        if (self.sink.read_entry(pt, idx)? & PTE_PRESENT) != 0 {
+            return Err(KernelErrorCode::InvalidRequest);
+        }
+        self.sink.write_entry(pt, idx, leaf)?;
+        self.mapped_pages = self.mapped_pages.saturating_add(1);
+        Ok(())
+    }
+
     /// Map a single 4 KiB page at `vaddr -> phys` with strict W^X, non-null guard, and no overwrite.
     pub fn map_page_4k(
         &mut self,
@@ -172,17 +187,7 @@ impl<'a, S: PageFrameSink> PageTableBuilder<'a, S> {
             return Err(KernelErrorCode::InvalidField);
         }
         let leaf = leaf_pte_for_vaddr(vaddr, perms, FrameId(phys))?;
-        let is_user = (leaf & PTE_USER) != 0;
-        let pdpt = self.ensure_next_table(self.pml4_phys, pml4_idx(vaddr), is_user)?;
-        let pd = self.ensure_next_table(pdpt, pdpt_idx(vaddr), is_user)?;
-        let pt = self.ensure_next_table(pd, pd_idx(vaddr), is_user)?;
-        let idx = pt_idx(vaddr);
-        if (self.sink.read_entry(pt, idx)? & PTE_PRESENT) != 0 {
-            return Err(KernelErrorCode::InvalidRequest);
-        }
-        self.sink.write_entry(pt, idx, leaf)?;
-        self.mapped_pages = self.mapped_pages.saturating_add(1);
-        Ok(())
+        self.insert_leaf_4k(vaddr, leaf, (leaf & PTE_USER) != 0)
     }
 
     /// Identity-map a single 4 KiB CPL0 transition trampoline page as strict `R|X` with
@@ -191,27 +196,19 @@ impl<'a, S: PageFrameSink> PageTableBuilder<'a, S> {
         if phys == 0 || !phys.is_multiple_of(PAGE_BYTES) || !is_canonical_vaddr(phys) {
             return Err(KernelErrorCode::InvalidField);
         }
-        let perms = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_EXEC);
-        let leaf = leaf_pte(perms, FrameId(phys))?;
-        let pdpt = self.ensure_next_table(self.pml4_phys, pml4_idx(phys), false)?;
-        let pd = self.ensure_next_table(pdpt, pdpt_idx(phys), false)?;
-        let pt = self.ensure_next_table(pd, pd_idx(phys), false)?;
-        let idx = pt_idx(phys);
-        if (self.sink.read_entry(pt, idx)? & PTE_PRESENT) != 0 {
-            return Err(KernelErrorCode::InvalidRequest);
-        }
-        self.sink.write_entry(pt, idx, leaf)?;
-        self.mapped_pages = self.mapped_pages.saturating_add(1);
-        Ok(())
+        let leaf = leaf_pte(
+            PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_EXEC),
+            FrameId(phys),
+        )?;
+        self.insert_leaf_4k(phys, leaf, false)
     }
 
-    /// Map one supervisor 2 MiB huge page in the higher-half direct map (`PTE_HUGE | PTE_NX`,
-    /// `PTE_USER == 0`, strictly non-executable). Eliminates 1 PT frame and 1 TLB walk level.
-    pub fn map_huge_2m_nx(
+    fn map_huge_2m_flags(
         &mut self,
         vaddr: u64,
         phys: u64,
-        writable: bool,
+        extra_flags: u64,
+        allow_existing: bool,
     ) -> Result<(), KernelErrorCode> {
         if vaddr < HIGHER_HALF_MIN
             || !is_canonical_vaddr(vaddr)
@@ -225,37 +222,58 @@ impl<'a, S: PageFrameSink> PageTableBuilder<'a, S> {
         let pd = self.ensure_next_table(pdpt, pdpt_idx(vaddr), false)?;
         let idx = pd_idx(vaddr);
         if (self.sink.read_entry(pd, idx)? & PTE_PRESENT) != 0 {
-            return Err(KernelErrorCode::InvalidRequest);
+            return if allow_existing {
+                Ok(())
+            } else {
+                Err(KernelErrorCode::InvalidRequest)
+            };
         }
-        let mut leaf = (phys & PTE_HUGE_2M_ADDR_MASK) | PTE_PRESENT | PTE_HUGE | PTE_NX;
-        if writable {
-            leaf |= PTE_WRITE;
-        }
+        let leaf = (phys & PTE_HUGE_2M_ADDR_MASK) | PTE_PRESENT | PTE_HUGE | PTE_NX | extra_flags;
         self.sink.write_entry(pd, idx, leaf)?;
         self.mapped_pages = self.mapped_pages.saturating_add(1);
         Ok(())
     }
 
+    /// Map one supervisor 2 MiB huge page in the higher-half direct map (`PTE_HUGE | PTE_NX`, `PTE_USER == 0`).
+    pub fn map_huge_2m_nx(
+        &mut self,
+        vaddr: u64,
+        phys: u64,
+        writable: bool,
+    ) -> Result<(), KernelErrorCode> {
+        self.map_huge_2m_flags(vaddr, phys, if writable { PTE_WRITE } else { 0 }, false)
+    }
+
     /// Map one supervisor 2 MiB huge page with `IA32_PAT` Entry 1 Write-Combining (`PTE_PWT | PTE_NX`).
     pub fn map_huge_2m_wc(&mut self, vaddr: u64, phys: u64) -> Result<(), KernelErrorCode> {
-        if vaddr < HIGHER_HALF_MIN
-            || !is_canonical_vaddr(vaddr)
-            || !vaddr.is_multiple_of(HUGE_PAGE_2M_BYTES)
-            || !phys.is_multiple_of(HUGE_PAGE_2M_BYTES)
-            || (phys & !PTE_HUGE_2M_ADDR_MASK) != 0
-        {
-            return Err(KernelErrorCode::InvalidField);
+        self.map_huge_2m_flags(vaddr, phys, PTE_WRITE | PTE_PWT, false)
+    }
+
+    /// Idempotently map `[phys_start, phys_start + len_bytes)` into HHDM via 2 MiB NX huge pages,
+    /// marking the x86 APIC/IOAPIC window `[0xFEC0_0000, 0xFF00_0000)` UC (`PTE_PCD | PTE_PWT`).
+    pub fn ensure_hhdm_2m_range(
+        &mut self,
+        hhdm_offset: u64,
+        phys_start: u64,
+        len_bytes: u64,
+    ) -> Result<(), KernelErrorCode> {
+        let mut cur = phys_start & !(HUGE_PAGE_2M_BYTES - 1);
+        let end = phys_start.saturating_add(len_bytes.max(1));
+        while cur < end {
+            let uc = if (0xFEC0_0000..0xFF00_0000).contains(&cur) {
+                PTE_PCD | PTE_PWT
+            } else {
+                0
+            };
+            let va = hhdm_offset
+                .checked_add(cur)
+                .ok_or(KernelErrorCode::InvalidField)?;
+            self.map_huge_2m_flags(va, cur, PTE_WRITE | uc, true)?;
+            let Some(next) = cur.checked_add(HUGE_PAGE_2M_BYTES) else {
+                break;
+            };
+            cur = next;
         }
-        let pdpt = self.ensure_next_table(self.pml4_phys, pml4_idx(vaddr), false)?;
-        let pd = self.ensure_next_table(pdpt, pdpt_idx(vaddr), false)?;
-        let idx = pd_idx(vaddr);
-        if (self.sink.read_entry(pd, idx)? & PTE_PRESENT) != 0 {
-            return Err(KernelErrorCode::InvalidRequest);
-        }
-        let leaf =
-            (phys & PTE_HUGE_2M_ADDR_MASK) | PTE_PRESENT | PTE_WRITE | PTE_PWT | PTE_HUGE | PTE_NX;
-        self.sink.write_entry(pd, idx, leaf)?;
-        self.mapped_pages = self.mapped_pages.saturating_add(1);
         Ok(())
     }
 
@@ -315,20 +333,21 @@ pub fn lookup_leaf_pte<S: PageFrameSink>(
         return Ok(Some(e2));
     }
     let e1 = sink.read_entry(e2 & PTE_ADDR_MASK, pt_idx(vaddr))?;
-    if (e1 & PTE_PRESENT) == 0 {
-        return Ok(None);
+    Ok(((e1 & PTE_PRESENT) != 0).then_some(e1))
+}
+
+#[inline]
+const fn canonical_va(i4: usize, i3: usize, i2: usize, i1: usize) -> u64 {
+    let raw = ((i4 as u64) << 39) | ((i3 as u64) << 30) | ((i2 as u64) << 21) | ((i1 as u64) << 12);
+    if i4 >= 256 {
+        raw | 0xFFFF_0000_0000_0000
+    } else {
+        raw
     }
-    Ok(Some(e1))
 }
 
 /// Independent strict page-table auditor run BEFORE `ExitBootServices` / `CR3` switch.
-///
-/// Fails closed if:
-/// - Null page `0x0` is mapped
-/// - `stack_guard_vaddr` is mapped
-/// - `kernel_entry_vaddr` is NOT mapped `R|X` (non-writable, executable, CPL0)
-/// - ANY mapped leaf violates W^X (`PTE_WRITE && !PTE_NX`)
-/// - ANY higher-half leaf (`vaddr >= 0xFFFF_8000_0000_0000`) has `PTE_USER` set
+/// Fails closed on mapped null/guard pages, non-`R|X` kernel entry, W+X leaves, or higher-half `PTE_USER`.
 pub fn audit_page_tables_strict<S: PageFrameSink>(
     sink: &S,
     pml4_phys: u64,
@@ -375,23 +394,15 @@ pub fn audit_page_tables_strict<S: PageFrameSink>(
                     continue;
                 }
                 if (e2 & PTE_HUGE) != 0 {
-                    let raw_va = ((i4 as u64) << 39) | ((i3 as u64) << 30) | ((i2 as u64) << 21);
-                    let va = if i4 >= 256 {
-                        raw_va | 0xFFFF_0000_0000_0000
-                    } else {
-                        raw_va
-                    };
+                    let va = canonical_va(i4, i3, i2, 0);
                     // 2 MiB huge pages are permitted ONLY for higher-half supervisor NX mappings.
                     if va < HIGHER_HALF_MIN
                         || (e2 & PTE_NX) == 0
                         || (e2 & PTE_USER) != 0
                         || (e2 & PTE_HUGE_2M_RESERVED_BITS) != 0
-                    {
-                        return Err(KernelErrorCode::PermissionDenied);
-                    }
-                    if stack_guard_vaddr != 0
-                        && stack_guard_vaddr >= va
-                        && stack_guard_vaddr < va.saturating_add(HUGE_PAGE_2M_BYTES)
+                        || (stack_guard_vaddr != 0
+                            && stack_guard_vaddr >= va
+                            && stack_guard_vaddr < va.saturating_add(HUGE_PAGE_2M_BYTES))
                     {
                         return Err(KernelErrorCode::PermissionDenied);
                     }
@@ -410,24 +421,13 @@ pub fn audit_page_tables_strict<S: PageFrameSink>(
                     if (e1 & PTE_PRESENT) == 0 {
                         continue;
                     }
-                    let raw_va = ((i4 as u64) << 39)
-                        | ((i3 as u64) << 30)
-                        | ((i2 as u64) << 21)
-                        | ((i1 as u64) << 12);
-                    let va = if i4 >= 256 {
-                        raw_va | 0xFFFF_0000_0000_0000
-                    } else {
-                        raw_va
-                    };
-                    if va == 0 {
-                        return Err(KernelErrorCode::PermissionDenied);
-                    }
+                    let va = canonical_va(i4, i3, i2, i1);
                     let writable = (e1 & PTE_WRITE) != 0;
                     let nx = (e1 & PTE_NX) != 0;
-                    if writable && !nx {
-                        return Err(KernelErrorCode::PermissionDenied);
-                    }
-                    if va >= HIGHER_HALF_MIN && (e1 & PTE_USER) != 0 {
+                    if va == 0
+                        || (writable && !nx)
+                        || (va >= HIGHER_HALF_MIN && (e1 & PTE_USER) != 0)
+                    {
                         return Err(KernelErrorCode::PermissionDenied);
                     }
                     summary.leaf_pages += 1;

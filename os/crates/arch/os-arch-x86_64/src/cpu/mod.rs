@@ -1,5 +1,6 @@
 //! x86_64 CPU privilege boundary primitives: GDT/TSS/IST, 256-entry IDT, PerCpu GSBASE & SYSCALL/SYSRET.
 
+pub mod clock;
 pub mod fast_hw;
 pub mod features;
 pub mod gdt_tss;
@@ -11,6 +12,10 @@ pub mod topology;
 
 #[cfg(target_os = "none")]
 pub use crate::context::write_cr3_with_pcid;
+pub use clock::{
+    CpuClockInfo, DEFAULT_FALLBACK_APIC_BUS_KHZ, DEFAULT_FALLBACK_TSC_KHZ, LAPIC_TIMER_DIVISOR_16,
+    TimerQuantumConfig,
+};
 pub use fast_hw::{
     adaptive_spin_wait, is_valid_fsgs_base, read_current_cpu_id_hw, read_fs_base_hw,
     read_gs_base_hw, umonitor_umwait_hw, write_fs_base_hw, write_gs_base_hw,

@@ -7,20 +7,30 @@ use crate::cpu::CpuFeatures;
 use crate::cpu::msr::{
     X86_APIC_BASE_GLOBAL_ENABLE, X86_APIC_BASE_X2APIC_ENABLE, X86_MSR_IA32_APIC_BASE,
     X86_MSR_IA32_TSC_DEADLINE, X86_MSR_X2APIC_EOI, X86_MSR_X2APIC_ICR, X86_MSR_X2APIC_LVT_TIMER,
-    X86_MSR_X2APIC_SVR,
+    X86_MSR_X2APIC_SVR, X86_MSR_X2APIC_TIMER_DIV, X86_MSR_X2APIC_TIMER_INIT,
 };
 
 pub const LAPIC_TIMER_VECTOR: u8 = 0x20;
 pub const LAPIC_SPURIOUS_VECTOR: u8 = 0xFF;
 pub const LAPIC_SVR_SW_ENABLE: u32 = 1 << 8;
+pub const LAPIC_LVT_TIMER_PERIODIC: u32 = 1 << 17;
 pub const LAPIC_LVT_TIMER_TSC_DEADLINE: u32 = 2 << 17;
 pub const LAPIC_LVT_MASKED: u32 = 1 << 16;
+pub const LAPIC_DIVIDE_BY_16: u32 = 0b0011;
 
 /// Active Local APIC transport mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalApicMode {
     X2ApicMsr,
     XApicMmio { virt_base: u64 },
+}
+
+/// Local APIC hardware timer programming command for [`LocalApic::configure_timer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LapicTimerConfig {
+    Disarmed,
+    Periodic { initial_count: u32, divide_cfg: u32 },
+    TscDeadline { target_tsc: u64 },
 }
 
 /// Unified Local APIC controller supporting MSR-based x2APIC and HHDM-mapped xAPIC MMIO.
@@ -74,14 +84,14 @@ impl LocalApic {
         v
     }
 
-    /// Enable Local APIC hardware (`IA32_APIC_BASE`, Spurious Vector `0xFF`, LVT Timer).
+    /// Enable Local APIC hardware (`IA32_APIC_BASE`, Spurious Vector `0xFF`, masked LVT Timer).
     ///
     /// # Safety
     /// Must execute at CPL0 after 8259 PIC is masked and IDT is loaded.
     #[cfg(target_os = "none")]
     pub unsafe fn init_hardware(&self) {
-        let svr = u64::from(LAPIC_SVR_SW_ENABLE | u32::from(LAPIC_SPURIOUS_VECTOR));
-        let lvt = u64::from(self.encode_lvt_timer(!self.tsc_deadline_supported));
+        let svr = LAPIC_SVR_SW_ENABLE | u32::from(LAPIC_SPURIOUS_VECTOR);
+        let lvt_masked = self.encode_lvt_timer(true);
         // SAFETY: CPL0 APIC initialization via CPUID-verified x2APIC MSRs or HHDM-mapped xAPIC MMIO.
         unsafe {
             match self.mode {
@@ -105,27 +115,107 @@ impl LocalApic {
                         in("edx") (base >> 32) as u32,
                         options(nomem, nostack, preserves_flags)
                     );
-                    core::arch::asm!(
-                        "wrmsr",
-                        in("ecx") X86_MSR_X2APIC_SVR,
-                        in("eax") svr as u32,
-                        in("edx") 0u32,
-                        options(nomem, nostack, preserves_flags)
-                    );
-                    core::arch::asm!(
-                        "wrmsr",
-                        in("ecx") X86_MSR_X2APIC_LVT_TIMER,
-                        in("eax") lvt as u32,
-                        in("edx") 0u32,
-                        options(nomem, nostack, preserves_flags)
-                    );
+                    for (msr, val) in [
+                        (X86_MSR_X2APIC_SVR, svr),
+                        (X86_MSR_X2APIC_LVT_TIMER, lvt_masked),
+                        (X86_MSR_X2APIC_TIMER_INIT, 0),
+                    ] {
+                        core::arch::asm!(
+                            "wrmsr",
+                            in("ecx") msr,
+                            in("eax") val,
+                            in("edx") 0u32,
+                            options(nomem, nostack, preserves_flags)
+                        );
+                    }
                 }
                 LocalApicMode::XApicMmio { virt_base } => {
-                    core::ptr::write_volatile((virt_base + 0xF0) as *mut u32, svr as u32);
-                    core::ptr::write_volatile((virt_base + 0x320) as *mut u32, lvt as u32);
+                    core::ptr::write_volatile((virt_base + 0xF0) as *mut u32, svr);
+                    core::ptr::write_volatile((virt_base + 0x320) as *mut u32, lvt_masked);
+                    core::ptr::write_volatile((virt_base + 0x380) as *mut u32, 0);
                 }
             }
         }
+    }
+
+    /// Program Local APIC timer mode (`Disarmed`, hardware `Periodic`, or `TscDeadline`) on vector `0x20`.
+    ///
+    /// # Safety
+    /// Must execute at CPL0 after `init_hardware()` with an interrupt gate installed on vector `0x20`.
+    // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
+    #[allow(clippy::unnecessary_safety_comment)]
+    #[cfg(target_os = "none")]
+    // SAFETY: Caller executes at CPL0 after `init_hardware()` with IDT vector `0x20` installed.
+    pub unsafe fn configure_timer(&self, cfg: LapicTimerConfig) -> Result<(), KernelErrorCode> {
+        let mut writes: [(u32, u64, u32); 3] = [(0, 0, 0); 3];
+        let count: usize;
+        let mut deadline = 0u64;
+        match cfg {
+            LapicTimerConfig::Disarmed => {
+                writes[0] = (
+                    X86_MSR_X2APIC_LVT_TIMER,
+                    0x320,
+                    u32::from(LAPIC_TIMER_VECTOR) | LAPIC_LVT_MASKED,
+                );
+                writes[1] = (X86_MSR_X2APIC_TIMER_INIT, 0x380, 0);
+                count = 2;
+            }
+            LapicTimerConfig::Periodic {
+                initial_count,
+                divide_cfg,
+            } => {
+                writes[0] = (X86_MSR_X2APIC_TIMER_DIV, 0x3E0, divide_cfg);
+                writes[1] = (
+                    X86_MSR_X2APIC_LVT_TIMER,
+                    0x320,
+                    u32::from(LAPIC_TIMER_VECTOR) | LAPIC_LVT_TIMER_PERIODIC,
+                );
+                writes[2] = (X86_MSR_X2APIC_TIMER_INIT, 0x380, initial_count.max(1));
+                count = 3;
+            }
+            LapicTimerConfig::TscDeadline { target_tsc } => {
+                if !self.tsc_deadline_supported || target_tsc == 0 {
+                    return Err(KernelErrorCode::Unsupported);
+                }
+                writes[0] = (
+                    X86_MSR_X2APIC_LVT_TIMER,
+                    0x320,
+                    u32::from(LAPIC_TIMER_VECTOR) | LAPIC_LVT_TIMER_TSC_DEADLINE,
+                );
+                count = 1;
+                deadline = target_tsc;
+            }
+        }
+        // SAFETY: CPL0 APIC timer register programming via validated x2APIC MSR or HHDM xAPIC MMIO.
+        unsafe {
+            for &(msr, off, val) in &writes[..count] {
+                match self.mode {
+                    LocalApicMode::X2ApicMsr => {
+                        core::arch::asm!(
+                            "wrmsr",
+                            in("ecx") msr,
+                            in("eax") val,
+                            in("edx") 0u32,
+                            options(nomem, nostack, preserves_flags)
+                        );
+                    }
+                    LocalApicMode::XApicMmio { virt_base } => {
+                        core::ptr::write_volatile((virt_base + off) as *mut u32, val);
+                    }
+                }
+            }
+            if deadline != 0 {
+                core::arch::asm!(
+                    "lfence",
+                    "wrmsr",
+                    in("ecx") X86_MSR_IA32_TSC_DEADLINE,
+                    in("eax") deadline as u32,
+                    in("edx") (deadline >> 32) as u32,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Arm a one-shot absolute `TSC-Deadline` timer interrupt via `IA32_TSC_DEADLINE`.

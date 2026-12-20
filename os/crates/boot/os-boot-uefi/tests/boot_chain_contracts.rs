@@ -9,7 +9,7 @@ use os_abi::constants::{
 };
 use os_abi::crypto::sha256;
 use os_abi::error::KernelErrorCode;
-use os_arch_x86_64::paging::{PTE_NX, PTE_PRESENT, PTE_USER, PTE_WRITE};
+use os_arch_x86_64::paging::{PTE_NX, PTE_PCD, PTE_PRESENT, PTE_PWT, PTE_USER, PTE_WRITE};
 use os_boot_uefi::{
     BootChainInput, BootChainVerifier, BootSlotId, BootSlotMeta, PageFrameSink, PageTableBuilder,
     audit_page_tables_strict, lookup_leaf_pte,
@@ -202,6 +202,37 @@ fn page_table_builder_and_strict_auditor_enforce_wx_guard_null_and_smep() {
     assert_eq!(
         audit_page_tables_strict(&sink2, pml4_2, 0xFFFF_FFFF_8000_0000, 0xFFFF_FFFF_8020_0000),
         Err(KernelErrorCode::PermissionDenied)
+    );
+}
+
+#[test]
+fn ensure_hhdm_2m_range_is_idempotent_and_marks_apic_mmio_uc() {
+    let mut sink = MockPageSink::new();
+    let Ok(mut ptb) = PageTableBuilder::new(&mut sink) else {
+        std::process::exit(101);
+    };
+    let rx = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_EXEC);
+    let hhdm = 0xFFFF_8000_0000_0000u64;
+    assert!(ptb.map_page_4k(0xFFFF_FFFF_8000_0000, 0x200000, rx).is_ok());
+    // Map RAM slice + APIC MMIO slice [0xFEC0_0000..0xFF00_0000) and re-map idempotently.
+    assert!(ptb.ensure_hhdm_2m_range(hhdm, 0, 4 * 1024 * 1024).is_ok());
+    assert!(ptb.ensure_hhdm_2m_range(hhdm, 0, 4 * 1024 * 1024).is_ok());
+    assert!(ptb.ensure_hhdm_2m_range(hhdm, 0xFEE0_0000, 4096).is_ok());
+    let pml4 = ptb.pml4_phys();
+    let ram_pte = lookup_leaf_pte(&sink, pml4, hhdm)
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    assert_eq!(ram_pte & (PTE_PCD | PTE_PWT), 0);
+    assert_ne!(ram_pte & (PTE_PRESENT | PTE_WRITE | PTE_NX), 0);
+    let apic_pte = lookup_leaf_pte(&sink, pml4, hhdm + 0xFEE0_0000)
+        .ok()
+        .flatten()
+        .unwrap_or(0);
+    assert_eq!(apic_pte & (PTE_PCD | PTE_PWT), PTE_PCD | PTE_PWT);
+    assert_eq!(apic_pte & PTE_USER, 0);
+    assert!(
+        audit_page_tables_strict(&sink, pml4, 0xFFFF_FFFF_8000_0000, 0xFFFF_FFFF_8020_0000).is_ok()
     );
 }
 

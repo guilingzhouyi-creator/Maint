@@ -9,7 +9,10 @@ set -euo pipefail
 MODE="${1:-ci}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OS_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
-OVMF_CODE="/usr/share/OVMF/OVMF_CODE_4M.fd"
+OVMF_CODE="${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}"
+if [[ ! -f "${OVMF_CODE}" && -f "/usr/share/OVMF/OVMF_CODE.fd" ]]; then
+    OVMF_CODE="/usr/share/OVMF/OVMF_CODE.fd"
+fi
 
 if [[ ! -f "${OVMF_CODE}" ]]; then
     echo "ERROR: Missing OVMF firmware at ${OVMF_CODE}" >&2
@@ -89,9 +92,11 @@ for marker in \
     "OS_BOOT_UEFI_CONSOLE_LOADED" \
     "OS_BOOT_UEFI_PT_AUDITED" \
     "OS_KERNEL_CPL3_SYSCALL_OK" \
+    "OS_KERNEL_ACPI_PCIE_OK" \
     "OS_KERNEL_DUAL_CPL3_LAUNCH" \
     "OS_KERNEL_RING2_ESCALATION_BLOCKED" \
     "OS_KERNEL_WATCHDOG_RERENDER_OK" \
+    "OS_KERNEL_TIMER_PREEMPT_OK" \
     "OS_KERNEL_USER_CONSOLE_LAUNCH" \
     "OS_USER_CONSOLE_SELFCHECK_OK" \
     "OS_KERNEL_LOOP_OK"; do
@@ -201,6 +206,7 @@ try:
     print(f"=== MODE 2 SERIAL LOG (rc={rc}) ===")
     print(buf.decode("utf-8", errors="replace"))
     assert rc == 33, f"Expected Mode 2 exit 33, got {rc}"
+    assert b"OS_KERNEL_ACPI_PCIE_OK" in buf, "Missing OS_KERNEL_ACPI_PCIE_OK"
     assert b"OS_KERNEL_DUAL_CPL3_LAUNCH" in buf, "Missing OS_KERNEL_DUAL_CPL3_LAUNCH"
     assert b"OS_SYSD_HALT_AUTHORIZED" in buf, "Missing OS_SYSD_HALT_AUTHORIZED"
     assert b"OS_USER_CONSOLE_HALT_REQ" in buf, "Missing OS_USER_CONSOLE_HALT_REQ"

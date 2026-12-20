@@ -54,13 +54,28 @@ pub struct WcBlitTarget {
     pub height_px: usize,
 }
 
-/// Streaming Write-Combining dirty-rectangle blit into a PAT-WC mapped VRAM linear framebuffer.
-/// Performs **zero VRAM reads** and issues a trailing `sfence` to flush WC fill buffers.
+/// Drain x86_64 Write-Combining store buffers cleanly to VRAM (`sfence`).
+/// Call once at the end of a batched [`blit_dirty_rect_wc_nofence`] frame commit.
+#[inline]
+pub fn flush_wc_write_buffers() {
+    #[cfg(target_os = "none")]
+    // SAFETY: `sfence` drains x86_64 Write-Combining store buffers with no memory/flag side effects.
+    unsafe {
+        core::arch::asm!("sfence", options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// Streaming Write-Combining dirty-rectangle blit into a PAT-WC mapped VRAM linear framebuffer
+/// **without** issuing a per-rectangle `sfence`. Callers batching multiple rects MUST call
+/// [`flush_wc_write_buffers`] once after the final rectangle.
 ///
 /// # Safety
 /// Caller guarantees `[target.dst_fb_va, target.dst_fb_va + target.dst_len_bytes)` is a mapped,
 /// 4-byte-aligned writable linear framebuffer belonging exclusively to the display surface.
-pub unsafe fn blit_dirty_rect_wc(
+// ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: Caller guarantees `target` addresses a mapped writable PAT-WC linear framebuffer.
+pub unsafe fn blit_dirty_rect_wc_nofence(
     target: WcBlitTarget,
     src_pixels: &[u32],
     src_stride_px: usize,
@@ -110,10 +125,26 @@ pub unsafe fn blit_dirty_rect_wc(
         }
         copied += rw;
     }
-    #[cfg(target_os = "none")]
-    // SAFETY: `sfence` drains x86_64 Write-Combining store buffers cleanly to VRAM.
-    unsafe {
-        core::arch::asm!("sfence", options(nomem, nostack, preserves_flags));
-    }
+    Ok(copied)
+}
+
+/// Streaming Write-Combining dirty-rectangle blit into a PAT-WC mapped VRAM linear framebuffer.
+/// Performs **zero VRAM reads** and issues a trailing `sfence` to flush WC fill buffers.
+///
+/// # Safety
+/// Caller guarantees `[target.dst_fb_va, target.dst_fb_va + target.dst_len_bytes)` is a mapped,
+/// 4-byte-aligned writable linear framebuffer belonging exclusively to the display surface.
+// ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
+#[allow(clippy::unnecessary_safety_comment)]
+// SAFETY: Caller guarantees `target` addresses a mapped writable PAT-WC linear framebuffer.
+pub unsafe fn blit_dirty_rect_wc(
+    target: WcBlitTarget,
+    src_pixels: &[u32],
+    src_stride_px: usize,
+    rect: DirtyRectV2,
+) -> Result<usize, KernelErrorCode> {
+    // SAFETY: Forwarded from caller's identical framebuffer mapping precondition.
+    let copied = unsafe { blit_dirty_rect_wc_nofence(target, src_pixels, src_stride_px, rect)? };
+    flush_wc_write_buffers();
     Ok(copied)
 }

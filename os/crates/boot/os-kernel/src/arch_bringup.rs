@@ -4,6 +4,7 @@
 #![cfg(target_os = "none")]
 
 use core::arch::asm;
+use core::mem::MaybeUninit;
 
 use os_abi::boot_info::KernelBootInfoV2;
 use os_abi::compositor_abi::InitUserProcessDescV2;
@@ -11,12 +12,14 @@ use os_abi::console_shm::KERN_USER_EXIT_SYSCALL_OP;
 use os_abi::constants::{
     KERN_BOOT_FLAG_HAS_FRAMEBUFFER, KERN_CPL3_SELFTEST_CODE_VA, KERN_CPL3_SELFTEST_STACK_TOP_VA,
     KERN_FB_BASE_VA, KERN_KSTACK_IST_BYTES, KERN_KSTACK_SYSCALL_BYTES,
-    KERN_TAG_KERNEL_TRAP_UNHANDLED, KERN_USER_RFLAGS_DEFAULT,
+    KERN_TAG_KERNEL_TRAP_UNHANDLED, KERN_USER_RFLAGS_DEFAULT, KERN_USER_RFLAGS_IRQ_ENABLED,
 };
 use os_abi::display_abi::BootFramebufferDescV2;
-use os_arch_x86_64::apic::{LocalApic, remap_and_disable_8259_pic};
+use os_arch_x86_64::apic::{
+    LAPIC_DIVIDE_BY_16, LAPIC_TIMER_VECTOR, LapicTimerConfig, LocalApic, remap_and_disable_8259_pic,
+};
 use os_arch_x86_64::cpu::{
-    CpuFeatures, GdtTable, IdtTable256, PerCpuArea, SyscallMsrConfig, Tss64,
+    CpuClockInfo, CpuFeatures, GdtTable, IdtTable256, PerCpuArea, SyscallMsrConfig, Tss64,
     enable_cpu_security_and_pat, write_cr3_with_pcid,
 };
 use os_arch_x86_64::trap::{
@@ -40,9 +43,24 @@ static mut IST3_MC_STACK: AlignedStack<KERN_KSTACK_IST_BYTES> =
     AlignedStack([0; KERN_KSTACK_IST_BYTES]);
 static mut SYSCALL_KSTACK: AlignedStack<KERN_KSTACK_SYSCALL_BYTES> =
     AlignedStack([0; KERN_KSTACK_SYSCALL_BYTES]);
-static mut BOOT_TSS: Tss64 = Tss64::new();
-static mut BOOT_GDT: GdtTable = GdtTable::build_for_tss_addr(0);
+static mut BOOT_TSS: MaybeUninit<Tss64> = MaybeUninit::zeroed();
+static mut BOOT_GDT: MaybeUninit<GdtTable> = MaybeUninit::zeroed();
 static mut BOOT_IDT: IdtTable256 = IdtTable256::new();
+static mut BOOT_LAPIC_READY: bool = false;
+static mut BOOT_LAPIC: MaybeUninit<LocalApic> = MaybeUninit::zeroed();
+static mut TIMER_USE_TSC_DEADLINE: bool = false;
+static mut TIMER_TSC_DELTA: u64 = 0;
+static mut TIMER_LAPIC_INIT: u32 = 0;
+static mut TIMER_ARMED: bool = false;
+static mut TIMER_IRQ_TICKS: u64 = 0;
+
+/// Returns `true` iff the hardware LAPIC preemption timer is currently armed.
+#[inline]
+pub fn is_timer_armed() -> bool {
+    let p = &raw const TIMER_ARMED;
+    // SAFETY: Single-BSP CPL0 read of `.bss` timer state flag.
+    unsafe { *p }
+}
 static mut BOOT_PERCPU: PerCpuArea = PerCpuArea {
     kernel_rsp: 0,
     saved_user_rsp: 0,
@@ -125,9 +143,33 @@ fn baremetal_trap_handler(frame: &mut TrapFrame) {
     let percpu_ptr = &raw mut BOOT_PERCPU;
     // SAFETY: Single-core BSP trap handler owns `BOOT_PERCPU` exclusively while at CPL0.
     let percpu = unsafe { &mut *percpu_ptr };
+    if frame.vector == u64::from(LAPIC_TIMER_VECTOR) {
+        // SAFETY: Hardware LAPIC timer IRQ at CPL0; ACK EOI first, re-arm TSC-Deadline if active.
+        unsafe {
+            if BOOT_LAPIC_READY {
+                let lapic = &*(&raw const BOOT_LAPIC).cast::<LocalApic>();
+                lapic.send_eoi();
+                if TIMER_ARMED && TIMER_USE_TSC_DEADLINE {
+                    let next = core::arch::x86_64::_rdtsc().saturating_add(TIMER_TSC_DELTA);
+                    let _ = lapic.arm_tsc_deadline(next);
+                }
+            }
+            TIMER_IRQ_TICKS = TIMER_IRQ_TICKS.saturating_add(1);
+        }
+        if frame.from_user_mode() {
+            dual_cpl3::on_hardware_timer_irq(frame, percpu);
+        }
+        return;
+    }
     if dual_cpl3::try_recover_ring2_fault(frame, percpu) {
         return;
     }
+    unhandled_trap_halt(frame);
+}
+
+#[cold]
+#[inline(never)]
+fn unhandled_trap_halt(frame: &TrapFrame) -> ! {
     let serial = Uart16550::com1();
     let cr2: u64;
     // SAFETY: Reading `CR2` at CPL0 inside exception handler has no side effects.
@@ -156,9 +198,12 @@ fn baremetal_trap_handler(frame: &mut TrapFrame) {
 
 /// Complete real x86_64 hardware bring-up (GDT/TSS/IST/IDT/PAT/SMEP/SMAP/PIC/APIC/SYSCALL)
 /// and execute a real hardware CPL3 `IRETQ -> SYSCALL(ClockRead) -> SYSRETQ -> SYSCALL(Done)` probe.
+#[cold]
+#[inline(never)]
 pub fn bringup_x86_64_and_verify_cpl3(
     boot_info: &KernelBootInfoV2,
     features: CpuFeatures,
+    lapic_phys_base: u64,
 ) -> (X86_64Arch, Option<BootFramebufferDescV2>, u64) {
     let cr3_phys = read_cr3_phys();
 
@@ -169,12 +214,13 @@ pub fn bringup_x86_64_and_verify_cpl3(
         let ist1 = (&raw const IST1_DF_STACK as u64) + (KERN_KSTACK_IST_BYTES as u64);
         let ist2 = (&raw const IST2_NMI_STACK as u64) + (KERN_KSTACK_IST_BYTES as u64);
         let ist3 = (&raw const IST3_MC_STACK as u64) + (KERN_KSTACK_IST_BYTES as u64);
-        let tss_ptr = &raw mut BOOT_TSS;
-        let _ = (*tss_ptr).configure_stacks(rsp0, ist1, ist2, ist3);
-        let tss_addr = tss_ptr as u64;
-        let gdt_ptr = &raw mut BOOT_GDT;
-        *gdt_ptr = GdtTable::build_for_tss_addr(tss_addr);
-        (*gdt_ptr).load_gdt_and_tss();
+        let tss_slot = &raw mut BOOT_TSS;
+        let tss = (*tss_slot).write(Tss64::new());
+        let _ = tss.configure_stacks(rsp0, ist1, ist2, ist3);
+        let tss_addr = (tss as *const Tss64) as u64;
+        let gdt_slot = &raw mut BOOT_GDT;
+        let gdt = (*gdt_slot).write(GdtTable::build_for_tss_addr(tss_addr));
+        gdt.load_gdt_and_tss();
 
         register_trap_handlers(baremetal_syscall_handler, baremetal_trap_handler);
         let idt_ptr = &raw mut BOOT_IDT;
@@ -190,8 +236,16 @@ pub fn bringup_x86_64_and_verify_cpl3(
         if let Ok(msr_cfg) = SyscallMsrConfig::build(syscall_entry_addr(), &*percpu_ptr) {
             msr_cfg.program_hardware();
         }
-        if let Ok(lapic) = LocalApic::select_mode(features, None) {
+        let xapic_va =
+            (lapic_phys_base != 0).then(|| boot_info.hhdm_offset.wrapping_add(lapic_phys_base));
+        if let Ok(lapic) = LocalApic::select_mode(features, xapic_va) {
             lapic.init_hardware();
+            let q = CpuClockInfo::detect(features).compute_quantum(features, 5);
+            (&raw mut BOOT_LAPIC).cast::<LocalApic>().write(lapic);
+            BOOT_LAPIC_READY = true;
+            TIMER_USE_TSC_DEADLINE = q.use_tsc_deadline;
+            TIMER_TSC_DELTA = q.tsc_delta;
+            TIMER_LAPIC_INIT = q.lapic_periodic_init;
         }
     }
 
@@ -252,12 +306,37 @@ pub unsafe fn launch_dual_cpl3(
             0
         };
         write_cr3_with_pcid(sysd_desc.page_table_root_phys, init_pcid, false);
+        if BOOT_LAPIC_READY {
+            let lapic = &*(&raw const BOOT_LAPIC).cast::<LocalApic>();
+            TIMER_ARMED = true;
+            let periodic = LapicTimerConfig::Periodic {
+                initial_count: TIMER_LAPIC_INIT,
+                divide_cfg: LAPIC_DIVIDE_BY_16,
+            };
+            if TIMER_USE_TSC_DEADLINE {
+                let next = core::arch::x86_64::_rdtsc().saturating_add(TIMER_TSC_DELTA);
+                if lapic
+                    .configure_timer(LapicTimerConfig::TscDeadline { target_tsc: next })
+                    .is_err()
+                {
+                    TIMER_USE_TSC_DEADLINE = false;
+                    let _ = lapic.configure_timer(periodic);
+                }
+            } else {
+                let _ = lapic.configure_timer(periodic);
+            }
+        }
         let exit_reason = enter_cpl3_user_process(
             sysd_desc.entry_vaddr,
             sysd_desc.stack_top_vaddr,
-            KERN_USER_RFLAGS_DEFAULT,
+            KERN_USER_RFLAGS_IRQ_ENABLED,
             sysd_desc.shm_portal_vaddr,
         );
+        TIMER_ARMED = false;
+        if BOOT_LAPIC_READY {
+            let _ = (&*(&raw const BOOT_LAPIC).cast::<LocalApic>())
+                .configure_timer(LapicTimerConfig::Disarmed);
+        }
         dual_cpl3::finish_dual_cpl3(percpu);
         exit_reason
     }

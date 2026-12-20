@@ -3,6 +3,7 @@
 //! Strictly specification-level ACPI/SMBIOS/TPM2/VirtIO identifiers — zero product hardcoding.
 
 pub const ACPI_SDT_HEADER_BYTES: usize = 36;
+pub const ACPI_SIG_XSDT: &[u8; 4] = b"XSDT";
 pub const ACPI_SIG_MADT: &[u8; 4] = b"APIC";
 pub const ACPI_SIG_MCFG: &[u8; 4] = b"MCFG";
 pub const ACPI_SIG_DMAR: &[u8; 4] = b"DMAR";

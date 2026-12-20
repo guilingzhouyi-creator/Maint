@@ -32,9 +32,9 @@ mod baremetal_entry {
         KERN_EXIT_CODE_KERNEL_SEC_BITS_FAIL, KERN_EXIT_CODE_KERNEL_TSC_FAIL,
         KERN_EXIT_CODE_KERNEL_USER_CONSOLE_FAIL, KERN_EXIT_CODE_KERNEL_WX_FAIL, KERN_EXIT_CODE_OK,
         KERN_HW_CAP_ALL, KERN_MEM_TYPE_USABLE, KERN_QEMU_DEBUG_EXIT_PORT,
-        KERN_SELFCHECK_LOOP_TICKS, KERN_TAG_KERNEL_BOOT_INVALID, KERN_TAG_KERNEL_BOOT_NULL_INFO,
-        KERN_TAG_KERNEL_CPL3_FAIL, KERN_TAG_KERNEL_CPL3_SYSCALL_OK, KERN_TAG_KERNEL_CPU_SEC_FAIL,
-        KERN_TAG_KERNEL_DUAL_CPL3_LAUNCH, KERN_TAG_KERNEL_GOP_READY,
+        KERN_SELFCHECK_LOOP_TICKS, KERN_TAG_KERNEL_ACPI_PCIE_OK, KERN_TAG_KERNEL_BOOT_INVALID,
+        KERN_TAG_KERNEL_BOOT_NULL_INFO, KERN_TAG_KERNEL_CPL3_FAIL, KERN_TAG_KERNEL_CPL3_SYSCALL_OK,
+        KERN_TAG_KERNEL_CPU_SEC_FAIL, KERN_TAG_KERNEL_DUAL_CPL3_LAUNCH, KERN_TAG_KERNEL_GOP_READY,
         KERN_TAG_KERNEL_HIGHER_HALF_OK, KERN_TAG_KERNEL_HW_CAPS_MISMATCH,
         KERN_TAG_KERNEL_HW_SELFCHECK_OK, KERN_TAG_KERNEL_INTERACTIVE_READY,
         KERN_TAG_KERNEL_LOOP_FAIL, KERN_TAG_KERNEL_LOOP_OK, KERN_TAG_KERNEL_PANIC,
@@ -43,7 +43,10 @@ mod baremetal_entry {
         KERN_TAG_USER_CONSOLE_SELFCHECK_OK, KERN_USER_RFLAGS_DEFAULT,
     };
     use os_abi::device_abi::DeviceDescV2;
+    use os_abi::display_abi::BootFramebufferDescV2;
+    use os_arch_x86_64::acpi::{AcpiDiscoveryReport, discover_acpi_tables_hhdm};
     use os_arch_x86_64::cpu::{X86_CR0_WP, X86_EFER_NXE, X86_MSR_IA32_EFER, adaptive_spin_wait};
+    use os_arch_x86_64::pci::{EcamReadWindow, scan_mcfg_segment_readonly};
     use os_arch_x86_64::time::DualMonotonicClock;
     use os_arch_x86_64::trap::enter_cpl3_user_process;
     use os_arch_x86_64::{CpuFeatures, Uart16550};
@@ -133,6 +136,75 @@ mod baremetal_entry {
         total_pages
     }
 
+    const HHDM_MAPPED_PHYS_LIMIT: u64 = 4u64 << 30;
+
+    #[cold]
+    #[inline(never)]
+    fn discover_platform_and_pcie(
+        boot_info: &KernelBootInfoV2,
+        fb_desc: Option<BootFramebufferDescV2>,
+        acpi: &AcpiDiscoveryReport,
+        out: &mut [DeviceDescV2; 16],
+    ) -> (usize, u16, usize) {
+        let mut dev_count = 0usize;
+        let mut online_count = 0u16;
+        out[dev_count] = DeviceDescV2 {
+            device_uid: 1,
+            bus_kind: BUS_KIND_ACPI_PLATFORM,
+            bus_addr_bdf: 1,
+            class_code: 0x07,
+            subclass: 0x00,
+            bar0_phys: 0x3F8,
+            bar0_len: 8,
+            ..DeviceDescV2::empty()
+        }
+        .seal();
+        dev_count += 1;
+        online_count += 1;
+        if let Some(fb) = fb_desc {
+            out[dev_count] = DeviceDescV2 {
+                device_uid: 2,
+                bus_kind: BUS_KIND_FIRMWARE_TABLE,
+                bus_addr_bdf: 2,
+                class_code: 0x03,
+                subclass: 0x00,
+                bar0_phys: fb.phys_base,
+                bar0_len: fb.size_bytes.min(u64::from(u32::MAX)) as u32,
+                ..DeviceDescV2::empty()
+            }
+            .seal();
+            dev_count += 1;
+            online_count += 1;
+        }
+        let mut pcie_found = 0usize;
+        for seg in acpi.mcfg_segments.iter().take(acpi.mcfg_count) {
+            let bus_span = u64::from(seg.end_bus.saturating_sub(seg.start_bus)) + 1;
+            let ecam_bytes = bus_span << 20;
+            let Some(ecam_end) = seg.ecam_base_phys.checked_add(ecam_bytes) else {
+                continue;
+            };
+            if ecam_end > HHDM_MAPPED_PHYS_LIMIT || dev_count >= out.len() {
+                continue;
+            }
+            let Ok(win) = EcamReadWindow::new(boot_info.hhdm_offset, *seg) else {
+                continue;
+            };
+            let start_uid = (dev_count as u32) + 1;
+            if let Ok(n) = scan_mcfg_segment_readonly(
+                &win,
+                *seg,
+                0,
+                acpi.dmar_present,
+                start_uid,
+                &mut out[dev_count..],
+            ) {
+                dev_count = dev_count.saturating_add(n);
+                pcie_found = pcie_found.saturating_add(n);
+            }
+        }
+        (dev_count, online_count, pcie_found)
+    }
+
     #[unsafe(no_mangle)]
     #[unsafe(link_section = ".text._start")]
     pub extern "sysv64" fn _start(boot_info_ptr: *const KernelBootInfoV2) -> ! {
@@ -176,8 +248,25 @@ mod baremetal_entry {
         serial.write_str(KERN_TAG_KERNEL_HW_SELFCHECK_OK);
         serial.write_str(KERN_TAG_KERNEL_HIGHER_HALF_OK);
 
+        // Discover real ACPI 2.0 tables (XSDT -> MADT/MCFG/DMAR/SRAT/FADT/HPET) via full 0..4 GiB HHDM.
+        // SAFETY: `os-boot-uefi` mapped full `[0, 4 GiB)` physical space under `boot_info.hhdm_offset`.
+        let acpi = unsafe {
+            discover_acpi_tables_hhdm(
+                boot_info.acpi_or_dtb_phys,
+                boot_info.hhdm_offset,
+                HHDM_MAPPED_PHYS_LIMIT,
+            )
+        };
+        let lapic_phys =
+            if acpi.lapic_phys_base != 0 && acpi.lapic_phys_base < HHDM_MAPPED_PHYS_LIMIT {
+                acpi.lapic_phys_base
+            } else {
+                0xFEE0_0000
+            };
+
         // Bring up real GDT/TSS/IST/IDT/PAT-WC/SMEP/SMAP/APIC/SYSCALL + verify real CPL3 roundtrip!
-        let (mut arch, fb_desc, cpl3_tick) = bringup_x86_64_and_verify_cpl3(boot_info, features);
+        let (mut arch, fb_desc, cpl3_tick) =
+            bringup_x86_64_and_verify_cpl3(boot_info, features, lapic_phys);
         if cpl3_tick == 0 {
             serial.write_str(KERN_TAG_KERNEL_CPL3_FAIL);
             qemu_debug_exit(KERN_EXIT_CODE_KERNEL_CPL3_FAIL);
@@ -187,52 +276,17 @@ mod baremetal_entry {
             serial.write_str(KERN_TAG_KERNEL_GOP_READY);
         }
 
-        // Populate real boot-discovered hardware inventory from validated UEFI/ACPI/GOP descriptors.
-        let mut boot_devs = [DeviceDescV2::empty(); 4];
-        let mut dev_count = 0usize;
-        boot_devs[dev_count] = DeviceDescV2 {
-            device_uid: 1,
-            bus_kind: BUS_KIND_ACPI_PLATFORM,
-            bus_addr_bdf: 1,
-            class_code: 0x07,
-            subclass: 0x00,
-            bar0_phys: 0x3F8,
-            bar0_len: 8,
-            ..DeviceDescV2::empty()
-        }
-        .seal();
-        dev_count += 1;
-        if let Some(fb) = fb_desc {
-            boot_devs[dev_count] = DeviceDescV2 {
-                device_uid: 2,
-                bus_kind: BUS_KIND_FIRMWARE_TABLE,
-                bus_addr_bdf: 2,
-                class_code: 0x03,
-                subclass: 0x00,
-                bar0_phys: fb.phys_base,
-                bar0_len: fb.size_bytes.min(u64::from(u32::MAX)) as u32,
-                ..DeviceDescV2::empty()
-            }
-            .seal();
-            dev_count += 1;
-        }
-        if boot_info.acpi_or_dtb_phys != 0 {
-            boot_devs[dev_count] = DeviceDescV2 {
-                device_uid: 3,
-                bus_kind: BUS_KIND_ACPI_PLATFORM,
-                bus_addr_bdf: 3,
-                class_code: 0x06,
-                subclass: 0x00,
-                bar0_phys: boot_info.acpi_or_dtb_phys,
-                bar0_len: ABI_PAGE_BYTES as u32,
-                ..DeviceDescV2::empty()
-            }
-            .seal();
-            dev_count += 1;
+        // Populate real hardware inventory from live ACPI MCFG PCIe ECAM scan + active platform drivers.
+        let mut boot_devs = [DeviceDescV2::empty(); 16];
+        let (dev_count, online_devs, pcie_found) =
+            discover_platform_and_pcie(boot_info, fb_desc, &acpi, &mut boot_devs);
+        if acpi.rsdp_valid && acpi.xsdt_valid && pcie_found > 0 {
+            serial.write_str(KERN_TAG_KERNEL_ACPI_PCIE_OK);
         }
 
         // Run deterministic Ring 0 control-plane bootstrap and self-check ticks.
-        let mut kloop: KernelMainLoop<4, 4, 2, 4, 4> = KernelMainLoop::from_boot_info(boot_info, 1);
+        let mut kloop: KernelMainLoop<4, 4, 2, 16, 4, 4> =
+            KernelMainLoop::from_boot_info(boot_info, 1);
         if kloop
             .bootstrap_control_plane(&boot_devs[..dev_count])
             .is_err()
@@ -304,8 +358,8 @@ mod baremetal_entry {
                 runnable_rt: 0,
                 active_timers: u16::from(tel.ticks_executed > 0),
                 devices_discovered: tel.inventory_devs,
-                devices_online: tel.inventory_devs,
-                fw_nodes_verified: u16::from(boot_info.acpi_or_dtb_phys != 0),
+                devices_online: online_devs,
+                fw_nodes_verified: acpi.tables_verified,
                 disks_online: 0,
                 mem_committed_pages: committed_pages,
                 mem_total_pages: usable_pages,

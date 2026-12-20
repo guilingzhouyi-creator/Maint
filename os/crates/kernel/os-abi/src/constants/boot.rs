@@ -49,6 +49,8 @@ pub const ABI_PAGE_BYTES_U64: u64 = 4096;
 pub const KERN_KSTACK_SYSCALL_BYTES: usize = 16_384;
 pub const KERN_KSTACK_IST_BYTES: usize = 4096;
 pub const KERN_USER_RFLAGS_DEFAULT: u64 = 0x0002;
+/// User CPL3 `RFLAGS` with `IF=1` (hardware interrupts enabled in Ring 1/2; masked on CPL0 entry).
+pub const KERN_USER_RFLAGS_IRQ_ENABLED: u64 = 0x0202;
 
 /// Higher-half direct map and kernel stack layout shared between `os-boot-uefi` and `os-kernel`.
 pub const KERN_HHDM_OFFSET: u64 = 0xFFFF_8000_0000_0000;

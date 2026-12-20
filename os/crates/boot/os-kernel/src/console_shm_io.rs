@@ -17,10 +17,11 @@ use os_abi::constants::{
     KERN_CONSOLE_SHM_IDL_REQ_OFF, KERN_CONSOLE_SHM_MAX_DIRTY_RECTS,
     KERN_CONSOLE_SHM_UPCALL_RING_OFF, KERN_CONSOLE_SHM_UPCALL_SLOTS,
 };
-use os_abi::display_abi::BootFramebufferDescV2;
+use os_abi::display_abi::{BootFramebufferDescV2, DirtyRectV2};
+use os_abi::display_geom::coalesce_dirty_rects;
 use os_abi::operation_abi::DataFreshness;
 use os_abi::upcall_abi::KernelUpcallEventV2;
-use os_arch_x86_64::fb_blit::{WcBlitTarget, blit_dirty_rect_wc};
+use os_arch_x86_64::fb_blit::{WcBlitTarget, blit_dirty_rect_wc_nofence, flush_wc_write_buffers};
 
 use crate::console_bridge::BridgeInitFacts;
 
@@ -89,7 +90,14 @@ pub fn blit_dirty_batch_from_shm(
     };
     let max_w = fb.width as u16;
     let max_h = fb.height as u16;
-    let mut total_px = 0u64;
+    const ZERO_RECT: DirtyRectV2 = DirtyRectV2 {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    };
+    let mut clipped = [ZERO_RECT; KERN_CONSOLE_SHM_MAX_DIRTY_RECTS];
+    let mut valid = 0usize;
     let mut i = 0usize;
     while i < n {
         // SAFETY: `i < n <= KERN_CONSOLE_SHM_MAX_DIRTY_RECTS` is in-bounds of `batch_ptr.rects`.
@@ -97,15 +105,33 @@ pub fn blit_dirty_batch_from_shm(
             unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*batch_ptr).rects[i])) };
         let rect = raw_rect.clip(max_w, max_h);
         if !rect.is_empty() {
-            // SAFETY: `target` and `src_pixels` are validated disjoint WB-RAM -> PAT-WC VRAM mappings.
-            match unsafe {
-                blit_dirty_rect_wc(target, src_pixels, hdr.fb_stride_pixels as usize, rect)
-            } {
-                Ok(px) => total_px = total_px.saturating_add(px as u64),
-                Err(_) => return u64::MAX,
-            }
+            clipped[valid] = rect;
+            valid += 1;
         }
         i += 1;
+    }
+    if valid == 0 {
+        return 0;
+    }
+    let mut merged = [ZERO_RECT; KERN_CONSOLE_SHM_MAX_DIRTY_RECTS];
+    let m = coalesce_dirty_rects(&clipped[..valid], &mut merged);
+    let mut total_px = 0u64;
+    let mut j = 0usize;
+    while j < m {
+        // SAFETY: `target` and `src_pixels` are validated disjoint WB-RAM -> PAT-WC VRAM mappings.
+        match unsafe {
+            blit_dirty_rect_wc_nofence(target, src_pixels, hdr.fb_stride_pixels as usize, merged[j])
+        } {
+            Ok(px) => total_px = total_px.saturating_add(px as u64),
+            Err(_) => {
+                flush_wc_write_buffers();
+                return u64::MAX;
+            }
+        }
+        j += 1;
+    }
+    if total_px > 0 {
+        flush_wc_write_buffers();
     }
     total_px
 }

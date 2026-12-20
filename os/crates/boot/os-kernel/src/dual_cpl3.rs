@@ -14,16 +14,19 @@ use os_abi::console_shm::{
 };
 use os_abi::constants::{
     KERN_TAG_KERNEL_RING2_ESCALATION_BLOCKED, KERN_TAG_KERNEL_RING2_FAULT_RECOVERED,
-    KERN_TAG_KERNEL_WATCHDOG_RERENDER_OK, KERN_TAG_SYSD_HALT_AUTHORIZED, KERN_USER_RFLAGS_DEFAULT,
+    KERN_TAG_KERNEL_TIMER_PREEMPT_OK, KERN_TAG_KERNEL_WATCHDOG_RERENDER_OK,
+    KERN_TAG_SYSD_HALT_AUTHORIZED, KERN_USER_RFLAGS_IRQ_ENABLED,
 };
 use os_abi::operation_abi::ProcessRealm;
 use os_abi::syscall_abi::ClosedSyscallOp;
 use os_arch_x86_64::Uart16550;
 use os_arch_x86_64::cpu::{CpuFeatures, PerCpuArea, USER_CS_SEL, USER_DS_SEL, write_cr3_with_pcid};
-use os_arch_x86_64::trap::{TRAP_VECTOR_SYSCALL_SWITCH, TrapFrame, signal_cpl3_selftest_complete};
+use os_arch_x86_64::trap::{
+    TRAP_VECTOR_SYSCALL_SWITCH, TrapFrame, halt_until_irq, signal_cpl3_selftest_complete,
+};
 use os_tcb::ipc::SyscallRealmPolicy;
 
-use crate::console_bridge;
+use crate::{arch_bringup, console_bridge};
 
 #[derive(Clone, Copy)]
 struct Cpl3ProcessSlot {
@@ -34,7 +37,7 @@ struct Cpl3ProcessSlot {
     asid: u16,
     pid: u16,
     domain_id: u32,
-    realm: ProcessRealm,
+    realm: u8,
 }
 
 const EMPTY_SLOT: Cpl3ProcessSlot = Cpl3ProcessSlot {
@@ -45,32 +48,7 @@ const EMPTY_SLOT: Cpl3ProcessSlot = Cpl3ProcessSlot {
     asid: 0,
     pid: 0,
     domain_id: 0,
-    realm: ProcessRealm::UserSession,
-};
-
-const ZERO_FRAME: TrapFrame = TrapFrame {
-    r15: 0,
-    r14: 0,
-    r13: 0,
-    r12: 0,
-    r11: 0,
-    r10: 0,
-    r9: 0,
-    r8: 0,
-    rbp: 0,
-    rdi: 0,
-    rsi: 0,
-    rdx: 0,
-    rcx: 0,
-    rbx: 0,
-    rax: 0,
-    vector: 0,
-    error_code: 0,
-    rip: 0,
-    cs: 0,
-    rflags: 0,
-    rsp: 0,
-    ss: 0,
+    realm: 0,
 };
 
 struct DualCpl3Scheduler {
@@ -82,21 +60,25 @@ struct DualCpl3Scheduler {
     slots: [Cpl3ProcessSlot; 2],
     saved_frames: [TrapFrame; 2],
     ring2_wait_polls: u32,
+    ring2_slice_ticks: u32,
     logged_escalation_blocked: bool,
     logged_watchdog_ok: bool,
+    logged_timer_preempt_ok: bool,
 }
 
 static mut DUAL_SCHED: DualCpl3Scheduler = DualCpl3Scheduler {
     active: false,
     pcid_enabled: false,
-    flush_slot_mask: 0b11,
+    flush_slot_mask: 0,
     active_slot: 0,
     kernel_pml4_phys: 0,
     slots: [EMPTY_SLOT; 2],
-    saved_frames: [ZERO_FRAME; 2],
+    saved_frames: [TrapFrame::ZERO; 2],
     ring2_wait_polls: 0,
+    ring2_slice_ticks: 0,
     logged_escalation_blocked: false,
     logged_watchdog_ok: false,
+    logged_timer_preempt_ok: false,
 };
 
 const fn initial_user_frame(slot: &Cpl3ProcessSlot) -> TrapFrame {
@@ -105,10 +87,10 @@ const fn initial_user_frame(slot: &Cpl3ProcessSlot) -> TrapFrame {
         vector: TRAP_VECTOR_SYSCALL_SWITCH,
         rip: slot.entry_vaddr,
         cs: USER_CS_SEL as u64,
-        rflags: KERN_USER_RFLAGS_DEFAULT,
+        rflags: KERN_USER_RFLAGS_IRQ_ENABLED,
         rsp: slot.stack_top_vaddr,
         ss: USER_DS_SEL as u64,
-        ..ZERO_FRAME
+        ..TrapFrame::ZERO
     }
 }
 
@@ -116,8 +98,29 @@ fn stamp_percpu_slot(percpu: &mut PerCpuArea, slot: &Cpl3ProcessSlot) {
     percpu.active_pml4_phys = slot.pml4_phys;
     percpu.active_asid = slot.asid;
     percpu.active_pid = slot.pid;
-    percpu.active_realm = slot.realm as u8;
+    percpu.active_realm = slot.realm;
     percpu.active_domain_id = slot.domain_id;
+}
+
+fn slot_from_desc(
+    d: &InitUserProcessDescV2,
+    default_id: u8,
+    default_realm: ProcessRealm,
+) -> Cpl3ProcessSlot {
+    Cpl3ProcessSlot {
+        pml4_phys: d.page_table_root_phys,
+        entry_vaddr: d.entry_vaddr,
+        stack_top_vaddr: d.stack_top_vaddr,
+        shm_portal_vaddr: d.shm_portal_vaddr,
+        asid: if d.asid != 0 {
+            d.asid
+        } else {
+            u16::from(default_id)
+        },
+        pid: u16::from(if d.pid != 0 { d.pid } else { default_id }),
+        domain_id: d.domain_id,
+        realm: ProcessRealm::from_u8(d.realm).unwrap_or(default_realm) as u8,
+    }
 }
 
 /// Configure 2-slot Dual-CPL3 scheduler (`slot 0 = SYSD.ELF`, `slot 1 = CONSOLE.ELF`) before entry.
@@ -126,6 +129,8 @@ fn stamp_percpu_slot(percpu: &mut PerCpuArea, slot: &Cpl3ProcessSlot) {
 /// Must be called once on single-BSP boot before switching CR3 to `sysd_desc.pml4_phys`.
 // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
 #[allow(clippy::unnecessary_safety_comment)]
+#[cold]
+#[inline(never)]
 // SAFETY: Caller invokes once on single-BSP boot with validated disjoint Ring 1 and Ring 2 PML4 roots.
 pub unsafe fn prepare_dual_cpl3(
     kernel_pml4_phys: u64,
@@ -139,38 +144,8 @@ pub unsafe fn prepare_dual_cpl3(
     {
         return false;
     }
-    let s0 = Cpl3ProcessSlot {
-        pml4_phys: sysd_desc.page_table_root_phys,
-        entry_vaddr: sysd_desc.entry_vaddr,
-        stack_top_vaddr: sysd_desc.stack_top_vaddr,
-        shm_portal_vaddr: sysd_desc.shm_portal_vaddr,
-        asid: if sysd_desc.asid != 0 {
-            sysd_desc.asid
-        } else {
-            1
-        },
-        pid: u16::from(if sysd_desc.pid != 0 { sysd_desc.pid } else { 1 }),
-        domain_id: sysd_desc.domain_id,
-        realm: ProcessRealm::from_u8(sysd_desc.realm).unwrap_or(ProcessRealm::GovernanceControl),
-    };
-    let s1 = Cpl3ProcessSlot {
-        pml4_phys: console_desc.page_table_root_phys,
-        entry_vaddr: console_desc.entry_vaddr,
-        stack_top_vaddr: console_desc.stack_top_vaddr,
-        shm_portal_vaddr: console_desc.shm_portal_vaddr,
-        asid: if console_desc.asid != 0 {
-            console_desc.asid
-        } else {
-            2
-        },
-        pid: u16::from(if console_desc.pid != 0 {
-            console_desc.pid
-        } else {
-            2
-        }),
-        domain_id: console_desc.domain_id,
-        realm: ProcessRealm::from_u8(console_desc.realm).unwrap_or(ProcessRealm::UserSession),
-    };
+    let s0 = slot_from_desc(sysd_desc, 1, ProcessRealm::GovernanceControl);
+    let s1 = slot_from_desc(console_desc, 2, ProcessRealm::UserSession);
     let pcid_enabled = CpuFeatures::detect().has_pcid();
     let ptr = &raw mut DUAL_SCHED;
     // SAFETY: Single-BSP initialization prior to entering CPL3.
@@ -184,14 +159,18 @@ pub unsafe fn prepare_dual_cpl3(
         st.slots = [s0, s1];
         st.saved_frames = [initial_user_frame(&s0), initial_user_frame(&s1)];
         st.ring2_wait_polls = 0;
+        st.ring2_slice_ticks = 0;
         st.logged_escalation_blocked = false;
         st.logged_watchdog_ok = false;
+        st.logged_timer_preempt_ok = false;
     }
     stamp_percpu_slot(percpu, &s0);
     true
 }
 
 /// Tear down Dual-CPL3 scheduler flag after returning cleanly to Ring 0 `_start`.
+#[cold]
+#[inline(never)]
 pub fn finish_dual_cpl3(percpu: &mut PerCpuArea) {
     let ptr = &raw mut DUAL_SCHED;
     // SAFETY: Single-BSP teardown after CPL3 exit.
@@ -222,6 +201,7 @@ fn switch_to_slot(
     let cur = st.active_slot;
     st.saved_frames[cur] = *frame;
     st.active_slot = next_slot;
+    st.ring2_slice_ticks = 0;
     let target = st.slots[next_slot];
     stamp_percpu_slot(percpu, &target);
     let slot_bit = 1u8 << (next_slot as u8);
@@ -366,15 +346,26 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
         ClosedSyscallOp::UserWaitNotify => {
             if st.active_slot == 0 {
                 if frame.rdi == 0 {
-                    frame.rax = console_bridge::pump_input_events();
+                    let mut pushed = console_bridge::pump_input_events();
+                    if pushed == 0 && arch_bringup::is_timer_armed() {
+                        // SAFETY: CPL0 syscall handler has `IF=0`, IDT loaded, and LAPIC timer armed.
+                        unsafe { halt_until_irq() };
+                        pushed = console_bridge::pump_input_events();
+                    }
+                    frame.rax = pushed;
                 } else {
                     switch_to_slot(st, frame, 1, None, percpu);
                 }
             } else {
                 maybe_log_watchdog_rerender(st);
-                let pushed = console_bridge::pump_input_events();
+                let mut pushed = console_bridge::pump_input_events();
+                if pushed == 0 && arch_bringup::is_timer_armed() {
+                    // SAFETY: CPL0 syscall handler has `IF=0`, IDT loaded, and LAPIC timer armed.
+                    unsafe { halt_until_irq() };
+                    pushed = console_bridge::pump_input_events();
+                }
                 st.ring2_wait_polls = st.ring2_wait_polls.wrapping_add(1);
-                if pushed == 0 && (st.ring2_wait_polls & 0x3F) == 0 {
+                if pushed == 0 && (st.ring2_wait_polls & 0x0F) == 0 {
                     frame.rax = 0;
                     switch_to_slot(st, frame, 0, Some(SYSD_WAKE_WATCHDOG_TICK), percpu);
                 } else {
@@ -387,6 +378,27 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
         }
     }
     true
+}
+
+/// Preempt Ring 2 `CONSOLE.ELF` on hardware LAPIC Vector `0x20` IRQ when its time slice expires.
+pub fn on_hardware_timer_irq(frame: &mut TrapFrame, percpu: &mut PerCpuArea) {
+    let ptr = &raw mut DUAL_SCHED;
+    // SAFETY: Single-core BSP interrupt handler (`IF=0` via IDT interrupt gate).
+    let st = unsafe { &mut *ptr };
+    if !st.active {
+        return;
+    }
+    let _ = console_bridge::pump_input_events();
+    if st.active_slot == 1 {
+        st.ring2_slice_ticks = st.ring2_slice_ticks.saturating_add(1);
+        if st.ring2_slice_ticks >= 2 {
+            if !st.logged_timer_preempt_ok {
+                st.logged_timer_preempt_ok = true;
+                Uart16550::com1().write_str(KERN_TAG_KERNEL_TIMER_PREEMPT_OK);
+            }
+            switch_to_slot(st, frame, 0, Some(SYSD_WAKE_WATCHDOG_TICK), percpu);
+        }
+    }
 }
 
 /// Recover cleanly from a Ring 2 CPL3 hardware fault (`#PF`/`#GP`/`#UD`) without halting the OS:

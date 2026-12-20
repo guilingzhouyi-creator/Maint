@@ -1,10 +1,16 @@
-//! Zero-unsafe ACPI static table parsers (`MADT`, `MCFG`, `DMAR`, `SRAT`, `FADT`, `HPET`, `TPM2`).
+//! ACPI static table parsers (`MADT`, `MCFG`, `DMAR`, `SRAT`, `FADT`, `HPET`, `TPM2`) and
+//! bounded HHDM `RSDP -> XSDT` hardware discovery walker.
 
 pub mod firmware;
+pub mod hhdm_walk;
 pub mod tables;
 
 pub use firmware::{
     FadtInfo, HpetInfo, Tpm2Info, emit_firmware_nodes, parse_fadt, parse_hpet, parse_tpm2,
+};
+pub use hhdm_walk::{
+    AcpiDiscoveryReport, HhdmPhysReader, PhysMemReader, discover_acpi_tables,
+    discover_acpi_tables_hhdm,
 };
 pub use tables::{
     DmarDrhdUnit, DmarInfo, MadtInfo, McfgSegment, SratCpuAffinity, SratInfo, SratMemAffinity,

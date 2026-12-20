@@ -50,7 +50,9 @@ fn fill_l0_backdrop_and_flush(
     }
     let fb_w = hdr.fb_width as u16;
     let fb_h = hdr.fb_height as u16;
+    let stride = hdr.fb_stride_pixels as usize;
     let bg_px = encode_pixel_v2(console.theme.color(PAL_BG), hdr.pixel_format);
+    let now_tick = user_monotonic_ticks();
     *frame_seq = frame_seq.saturating_add(1);
     let full_rect = DirtyRectV2 {
         x: 0,
@@ -58,13 +60,24 @@ fn fill_l0_backdrop_and_flush(
         width: fb_w,
         height: fb_h,
     };
+    console.grid.mark_all_dirty();
     let n = portal.with_regions(|r| {
         r.surface.fill(bg_px);
+        let params =
+            console
+                .grid
+                .raster_params(fb_w, fb_h, stride, hdr.pixel_format, console.theme);
+        let _ = rasterize_l0_grid_diff(&params, r.surface, &mut r.dirty_batch.rects);
+        console
+            .stream_consumer
+            .record_frame_commit(r.heartbeat, now_tick, *frame_seq);
+        r.heartbeat.pulse_loop(now_tick, 0);
         r.dirty_batch.stage_rects(&[full_rect], *frame_seq)
     });
-    let _ = sys_surface_commit_batch(n, *frame_seq);
-    console.grid.mark_all_dirty();
-    flush_l0_dirty_grid(portal, console, frame_seq);
+    console.grid.clear_dirty();
+    if n > 0 {
+        let _ = sys_surface_commit_batch(n, *frame_seq);
+    }
 }
 
 fn flush_l0_dirty_grid(
@@ -262,6 +275,14 @@ pub fn run_user_console(portal_va: u64) -> ! {
             }
         }
         flush_l0_dirty_grid(&mut portal, &mut console, &mut frame_seq);
+
+        // 3. Hardware LAPIC timer preemption proof (zero syscalls inside this spin loop!):
+        //    Only Vector 0x20 hardware IRQ preemption can break out of Ring 2 -> CR3 #1 `SYSD.ELF`,
+        //    which bumps `watchdog_requested_epoch` on `SYSD_WAKE_WATCHDOG_TICK` and yields back.
+        let before_wd = portal.with_regions(|r| r.heartbeat.requested_rerender_epoch());
+        while portal.with_regions(|r| r.heartbeat.requested_rerender_epoch()) == before_wd {
+            core::hint::spin_loop();
+        }
         sys_exit_console(KERN_USER_EXIT_SELFCHECK_OK);
     }
 

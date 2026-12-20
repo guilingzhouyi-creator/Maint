@@ -35,9 +35,8 @@ use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::ProcessRealm;
 use os_abi::stream_abi::StreamRenderHeartbeatV2;
 use os_boot_uefi::{
-    Elf64ParsedImage, HUGE_PAGE_2M_BYTES, PageFrameSink, PageTableBuilder,
-    audit_page_tables_strict, lookup_leaf_pte, parse_and_validate_sysd_elf64,
-    parse_and_validate_user_elf64,
+    Elf64ParsedImage, PageFrameSink, PageTableBuilder, audit_page_tables_strict, lookup_leaf_pte,
+    parse_and_validate_sysd_elf64, parse_and_validate_user_elf64,
 };
 
 use super::uefi_fs::{
@@ -312,12 +311,7 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
     let shm_phys = unsafe { alloc_zeroed_pages(bs, shm_pages, false)? };
     {
         let mut kpt = PageTableBuilder::from_existing(sink, kernel_pml4_phys);
-        let mut cur_2m = shm_phys & !(HUGE_PAGE_2M_BYTES - 1);
-        let end_phys = shm_phys.saturating_add(u64::from(total_shm_bytes));
-        while cur_2m < end_phys {
-            let _ = kpt.map_huge_2m_nx(KERN_HHDM_OFFSET + cur_2m, cur_2m, true);
-            cur_2m = cur_2m.saturating_add(HUGE_PAGE_2M_BYTES);
-        }
+        kpt.ensure_hhdm_2m_range(KERN_HHDM_OFFSET, shm_phys, u64::from(total_shm_bytes))?;
     }
 
     // Derive session entropy from hardware RDTSC + measured kernel SHA-256 (zero hardcoded seeds).

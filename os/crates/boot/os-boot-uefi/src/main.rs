@@ -59,9 +59,7 @@ mod uefi_runtime {
     use os_abi::crypto::sha256;
     use os_abi::display_abi::BootFramebufferDescV2;
     use os_arch_x86_64::{CpuFeatures, Uart16550};
-    use os_boot_uefi::{
-        HUGE_PAGE_2M_BYTES, PageTableBuilder, audit_page_tables_strict, parse_and_validate_elf64,
-    };
+    use os_boot_uefi::{PageTableBuilder, audit_page_tables_strict, parse_and_validate_elf64};
 
     use super::run_boot_loader_selftest;
     use super::uefi_cpl3::{map_parsed_elf_segments, stage_dual_cpl3_bundle};
@@ -173,7 +171,8 @@ mod uefi_runtime {
                 fail_tag(&serial, KERN_TAG_BOOT_ERR_PT, KERN_EXIT_CODE_PT_FAIL);
             }
             let rw_nx = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE);
-            let hhdm_2m_phys = boot_info_phys & !(HUGE_PAGE_2M_BYTES - 1);
+            // Map full 0..4 GiB physical space (RAM + ACPI + PCIe ECAM + APIC MMIO) into HHDM
+            // using 2 MiB NX huge pages (4 PD frames), plus on-demand HHDM for any >= 4 GiB page.
             if ptb
                 .map_range_4k(
                     KERN_KERNEL_STACK_BASE_VA,
@@ -183,23 +182,27 @@ mod uefi_runtime {
                 )
                 .is_err()
                 || ptb
-                    .map_huge_2m_nx(KERN_HHDM_OFFSET + hhdm_2m_phys, hhdm_2m_phys, true)
+                    .ensure_hhdm_2m_range(KERN_HHDM_OFFSET, 0, 4u64 << 30)
                     .is_err()
+                || ptb
+                    .ensure_hhdm_2m_range(KERN_HHDM_OFFSET, boot_info_phys, ABI_PAGE_BYTES as u64)
+                    .is_err()
+                || ptb
+                    .ensure_hhdm_2m_range(
+                        KERN_HHDM_OFFSET,
+                        mm_scratch_phys,
+                        (4 * ABI_PAGE_BYTES) as u64,
+                    )
+                    .is_err()
+                || real_acpi_rsdp.is_some_and(|p| {
+                    ptb.ensure_hhdm_2m_range(KERN_HHDM_OFFSET, p, ABI_PAGE_BYTES as u64)
+                        .is_err()
+                })
                 || ptb.map_kernel_trampoline_4k(tramp_phys).is_err()
                 // SAFETY: Allocates & maps two immutable W^X CPL3 self-test pages before `ExitBootServices`.
                 || unsafe { stage_and_map_cpl3_selftest(bs, &mut ptb) }.is_err()
             {
                 fail_tag(&serial, KERN_TAG_BOOT_ERR_PT, KERN_EXIT_CODE_PT_FAIL);
-            }
-            if let Some(rsdp_phys) = real_acpi_rsdp {
-                let acpi_2m = rsdp_phys & !(HUGE_PAGE_2M_BYTES - 1);
-                if acpi_2m != hhdm_2m_phys {
-                    let _ = ptb.map_huge_2m_nx(KERN_HHDM_OFFSET + acpi_2m, acpi_2m, false);
-                }
-            }
-            let mm_2m = mm_scratch_phys & !(HUGE_PAGE_2M_BYTES - 1);
-            if mm_2m != hhdm_2m_phys {
-                let _ = ptb.map_huge_2m_nx(KERN_HHDM_OFFSET + mm_2m, mm_2m, true);
             }
             if let Some(ref fb) = gop_fb
                 && map_framebuffer_wc(&mut ptb, fb).is_err()
