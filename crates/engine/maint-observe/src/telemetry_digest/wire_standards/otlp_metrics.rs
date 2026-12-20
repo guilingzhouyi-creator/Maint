@@ -1,6 +1,10 @@
 use super::super::types::{MaintTelemetryDigestV1, QuantitativeCurve};
+use super::otlp_types::{
+    OtlpAttr, OtlpDataPoint, OtlpExemplar, OtlpGauge, OtlpHistogram, OtlpHistogramDataPoint,
+    OtlpMetric, OtlpMetricsRequest, OtlpResource, OtlpResourceMetrics, OtlpScope, OtlpScopeMetrics,
+    OtlpStringVal, OtlpSum,
+};
 use maint_core::logging::parse_utc_datetime;
-use serde::Serialize;
 use serde_json::Value;
 use std::borrow::Cow;
 
@@ -10,122 +14,6 @@ const KIB_TO_BYTES: f64 = 1_024.0;
 const GB_TO_BYTES: f64 = 1_000_000_000.0;
 const MB_TO_BYTES: f64 = 1_000_000.0;
 const KB_TO_BYTES: f64 = 1_000.0;
-
-#[derive(Serialize)]
-pub(super) struct OtlpStringVal<'a> {
-    #[serde(rename = "stringValue")]
-    pub(super) string_value: &'a str,
-}
-
-#[derive(Serialize)]
-pub(super) struct OtlpAttr<'a> {
-    pub(super) key: &'a str,
-    pub(super) value: OtlpStringVal<'a>,
-}
-
-#[derive(Serialize)]
-pub(super) struct OtlpResource<'a> {
-    pub(super) attributes: [OtlpAttr<'a>; 4],
-}
-
-#[derive(Serialize)]
-pub(super) struct OtlpScope<'a> {
-    pub(super) name: &'a str,
-    pub(super) version: &'a str,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OtlpDataPoint<'a> {
-    attributes: Vec<OtlpAttr<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    start_time_unix_nano: Option<&'a str>,
-    time_unix_nano: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    as_double: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    as_int: Option<String>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OtlpSum<'a> {
-    data_points: Vec<OtlpDataPoint<'a>>,
-    aggregation_temporality: u8,
-    is_monotonic: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OtlpGauge<'a> {
-    data_points: Vec<OtlpDataPoint<'a>>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OtlpExemplar<'a> {
-    time_unix_nano: &'a str,
-    as_double: f64,
-    trace_id: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    span_id: Option<&'a str>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OtlpHistogramDataPoint<'a> {
-    start_time_unix_nano: &'a str,
-    time_unix_nano: &'a str,
-    count: String,
-    sum: f64,
-    explicit_bounds: &'static [f64; 8],
-    bucket_counts: [String; 9],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    min: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    max: Option<f64>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    exemplars: Vec<OtlpExemplar<'a>>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OtlpHistogram<'a> {
-    data_points: [OtlpHistogramDataPoint<'a>; 1],
-    aggregation_temporality: u8,
-}
-
-#[derive(Serialize)]
-struct OtlpMetric<'a> {
-    name: Cow<'a, str>,
-    description: &'a str,
-    unit: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sum: Option<OtlpSum<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    gauge: Option<OtlpGauge<'a>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    histogram: Option<OtlpHistogram<'a>>,
-}
-
-#[derive(Serialize)]
-struct OtlpScopeMetrics<'a> {
-    scope: OtlpScope<'a>,
-    metrics: Vec<OtlpMetric<'a>>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OtlpResourceMetrics<'a> {
-    resource: OtlpResource<'a>,
-    scope_metrics: [OtlpScopeMetrics<'a>; 1],
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct OtlpMetricsRequest<'a> {
-    resource_metrics: [OtlpResourceMetrics<'a>; 1],
-}
 
 #[inline]
 pub(super) const fn otlp_attr<'a>(key: &'a str, val: &'a str) -> OtlpAttr<'a> {

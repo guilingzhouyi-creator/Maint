@@ -19,6 +19,7 @@ mod http_router;
 mod mcp_dispatch;
 mod mcp_http;
 mod openapi;
+mod openapi_schema;
 mod outbound_dlq;
 pub mod outbound_push;
 mod pipe_control;

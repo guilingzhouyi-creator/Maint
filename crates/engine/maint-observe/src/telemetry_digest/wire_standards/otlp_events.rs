@@ -1,4 +1,5 @@
-use super::otlp_metrics::{OtlpResource, OtlpScope, otlp_resource};
+use super::otlp_metrics::otlp_resource;
+use super::otlp_types::{OtlpResource, OtlpScope};
 use maint_core::logging::{LogLevel, parse_utc_datetime};
 use maint_core::redaction::{anomaly_domain, redact_text_cow};
 use maint_core::store::read_tail_lines;

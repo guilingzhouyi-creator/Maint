@@ -7,6 +7,8 @@ pub mod net_compiled;
 pub mod probes;
 pub mod telemetry_query;
 mod telemetry_query_logs;
+mod telemetry_query_memory_file_cache;
+mod telemetry_query_types;
 pub mod topology;
 
 pub use capabilities::{
