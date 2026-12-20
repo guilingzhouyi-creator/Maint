@@ -51,6 +51,31 @@ static POSIX_FS_VOLUME: PosixFsVolumePort = PosixFsVolumePort;
 static POSIX_HOST_TELEMETRY: PosixHostTelemetryPort = PosixHostTelemetryPort;
 static POSIX_NETWORK_PROBE: PosixNetworkProbeAndConfigPort = PosixNetworkProbeAndConfigPort;
 
+/// Resolve executable candidates in `PATH` on POSIX/non-Windows hosts without spawning `which`.
+#[must_use]
+pub fn find_path_executables(
+    candidates: &[&str],
+) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(path_os) = std::env::var_os("PATH") else {
+        return out;
+    };
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&path_os).collect();
+    for &cand in candidates {
+        let mut hits = Vec::new();
+        for dir in &dirs {
+            let p = dir.join(cand);
+            if p.is_file() {
+                hits.push(p.display().to_string());
+            }
+        }
+        if !hits.is_empty() {
+            out.insert(cand.to_owned(), hits);
+        }
+    }
+    out
+}
+
 /// Construct the [`PlatformPorts`] bundle for POSIX / Unix hosts.
 #[must_use]
 pub const fn posix_platform_ports() -> PlatformPorts {

@@ -87,11 +87,17 @@ pub struct HttpMcpServeOpts {
 }
 
 /// Launch a blocking Streamable HTTP `/mcp` server backed by [`MaintOpsHttpBridge`] until Ctrl-C/stop.
-pub fn run_http_mcp_serve_loop(
+/// Invokes `on_ready` with the serialized JSON readiness banner once the listener binds so library
+/// crates never write directly to stdout.
+pub fn run_http_mcp_serve_loop<F>(
     main_dir: &Path,
     out_dir: &Path,
     opts: HttpMcpServeOpts,
-) -> maint_core::Result<i32> {
+    on_ready: F,
+) -> maint_core::Result<i32>
+where
+    F: FnOnce(&str),
+{
     #[cfg(feature = "telemetry-digest")]
     {
         let base_obs = maint_core::config_plane::global_config_plane_pool()
@@ -178,7 +184,7 @@ pub fn run_http_mcp_serve_loop(
             "audience": cfg.push.require_audience,
             "workspaceRole": role.as_str(),
         });
-        println!("{ready}");
+        on_ready(&ready.to_string());
         while !crate::services::stop_requested() {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }

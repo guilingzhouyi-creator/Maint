@@ -142,7 +142,7 @@ fn resolve_effective_base_ref(repo_root: &Path, requested: &str) -> anyhow::Resu
         return Err(MaintError::InvalidConfig(format!("unsafe git base ref `{requested}`")).into());
     }
     for cand in [requested, "HEAD~1", "HEAD"] {
-        if hidden_command("git.exe")
+        if hidden_command(maint_core::config::catalog::EXE_GIT)
             .current_dir(repo_root)
             .args(["rev-parse", "--verify", "--quiet", cand])
             .output()
@@ -368,7 +368,7 @@ pub fn run_review(opts: &ReviewOpts) -> anyhow::Result<ReviewReport> {
     } else {
         vec!["diff", "--numstat", &eff_base]
     };
-    let numstat_out = hidden_command("git.exe")
+    let numstat_out = hidden_command(maint_core::config::catalog::EXE_GIT)
         .current_dir(root)
         .args(&numstat_args)
         .output()?;
@@ -398,7 +398,7 @@ pub fn run_review(opts: &ReviewOpts) -> anyhow::Result<ReviewReport> {
     } else {
         vec!["diff", "-U3", &eff_base]
     };
-    let diff_out = hidden_command("git.exe")
+    let diff_out = hidden_command(maint_core::config::catalog::EXE_GIT)
         .current_dir(root)
         .args(&diff_args)
         .output()?;

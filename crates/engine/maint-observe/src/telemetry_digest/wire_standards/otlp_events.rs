@@ -148,12 +148,6 @@ pub fn build_otlp_logs_json(out_dir: &Path, main_dir: &Path, hours: i64, limit: 
     })
 }
 
-fn is_valid_hex_id(s: &str, expected_len: usize) -> bool {
-    s.len() == expected_len
-        && s.bytes().all(|b| b.is_ascii_hexdigit())
-        && s.bytes().any(|b| b != b'0')
-}
-
 /// Build an OpenTelemetry OTLP/HTTP JSON `ExportTraceServiceRequest` strictly from real trace/span records
 /// (never fabricates synthetic FNV-1a trace/span IDs or 1ms durations).
 #[must_use]
@@ -180,10 +174,10 @@ pub fn build_otlp_traces_json(out_dir: &Path, main_dir: &Path, hours: i64, limit
         let (Some(tid), Some(sid)) = (
             row.trace_id
                 .map(str::trim)
-                .filter(|s| is_valid_hex_id(s, 32)),
+                .filter(|s| maint_core::is_nonzero_ascii_hex_id(s, 32)),
             row.span_id
                 .map(str::trim)
-                .filter(|s| is_valid_hex_id(s, 16)),
+                .filter(|s| maint_core::is_nonzero_ascii_hex_id(s, 16)),
         ) else {
             continue;
         };

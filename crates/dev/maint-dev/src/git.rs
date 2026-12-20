@@ -113,7 +113,7 @@ pub struct GitPushReport {
 }
 
 fn git_stdout_trim(repo_root: &Path, args: &[&str]) -> anyhow::Result<String> {
-    let out = hidden_command("git.exe")
+    let out = hidden_command(maint_core::config::catalog::EXE_GIT)
         .current_dir(repo_root)
         .args(args)
         .output()?;
@@ -277,7 +277,7 @@ fn preflight_stamp_path(repo_root: &Path) -> PathBuf {
 }
 
 fn compute_worktree_status_hash(repo_root: &Path) -> String {
-    let raw = hidden_command("git.exe")
+    let raw = hidden_command(maint_core::config::catalog::EXE_GIT)
         .current_dir(repo_root)
         .args(["status", "--porcelain=v1", "-uall"])
         .output()
@@ -1900,7 +1900,7 @@ pub fn run_git_push(opts: &GitPushOpts) -> anyhow::Result<GitPushReport> {
     }
 
     let refspec_branch = format!("HEAD:{branch}");
-    let push_br_out = hidden_command("git.exe")
+    let push_br_out = hidden_command(maint_core::config::catalog::EXE_GIT)
         .current_dir(&root)
         .args(["push", remote, &refspec_branch])
         .output()?;
@@ -1916,7 +1916,7 @@ pub fn run_git_push(opts: &GitPushOpts) -> anyhow::Result<GitPushReport> {
     for chunk in tags.chunks(MAX_TAGS_PER_PUSH) {
         for tag in chunk {
             let refspec_tag = format!("refs/tags/{tag}");
-            let push_tag_out = hidden_command("git.exe")
+            let push_tag_out = hidden_command(maint_core::config::catalog::EXE_GIT)
                 .current_dir(&root)
                 .args(["push", remote, &refspec_tag])
                 .output()?;

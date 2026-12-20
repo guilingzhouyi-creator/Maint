@@ -70,7 +70,7 @@ pub enum WorktreeMergeState {
 
 #[inline]
 fn is_valid_hex_oid(s: &str) -> bool {
-    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+    maint_core::is_ascii_hex_with_len(s, 40) || maint_core::is_ascii_hex_with_len(s, 64)
 }
 
 /// Convert a path's `modified()` timestamp to Windows FILETIME (100ns ticks since 1601-01-01).
@@ -625,9 +625,9 @@ pub fn has_active_cargo_process_for_path(target_path: &Path) -> bool {
     let pids = find_matching_process_pids_ci(
         &[],
         &[
-            "cargo.exe",
+            maint_core::config::catalog::EXE_CARGO,
             maint_core::config::catalog::EXE_RUSTC,
-            "link.exe",
+            maint_core::config::catalog::EXE_LINK,
         ],
     );
     for pid in pids {

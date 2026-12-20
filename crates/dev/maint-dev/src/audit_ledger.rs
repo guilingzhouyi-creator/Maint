@@ -206,7 +206,7 @@ pub fn ledger_path(out_dir: &Path) -> PathBuf {
 /// Resolve current Git short SHA and branch name safely without failing on detached or non-git sandboxes.
 #[must_use]
 pub fn git_head_and_branch(repo_root: &Path) -> (String, String) {
-    let head = hidden_command("git.exe")
+    let head = hidden_command(maint_core::config::catalog::EXE_GIT)
         .current_dir(repo_root)
         .args(["rev-parse", "--short", "HEAD"])
         .output()
@@ -215,7 +215,7 @@ pub fn git_head_and_branch(repo_root: &Path) -> (String, String) {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_owned());
-    let branch = hidden_command("git.exe")
+    let branch = hidden_command(maint_core::config::catalog::EXE_GIT)
         .current_dir(repo_root)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .output()

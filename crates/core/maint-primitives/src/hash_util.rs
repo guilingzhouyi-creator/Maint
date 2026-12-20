@@ -33,6 +33,42 @@ pub const fn fnv1a64_str(s: &str) -> u64 {
     fnv1a64_bytes(s.as_bytes())
 }
 
+/// Return `true` when `s` has exact byte length `expected_len` and contains only ASCII hex digits.
+#[inline]
+#[must_use]
+pub const fn is_ascii_hex_with_len(s: &str, expected_len: usize) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != expected_len {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_hexdigit() {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Return `true` when `s` is a valid non-zero ASCII hex identifier of exact length `expected_len`.
+#[inline]
+#[must_use]
+pub const fn is_nonzero_ascii_hex_id(s: &str, expected_len: usize) -> bool {
+    if !is_ascii_hex_with_len(s, expected_len) {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'0' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Decode a single ASCII hexadecimal nibble (`0-9`, `a-f`, `A-F`).
 #[inline]
 #[must_use]

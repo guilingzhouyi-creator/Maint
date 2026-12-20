@@ -773,7 +773,7 @@ fn load_base_baseline_from_git(
     base_ref: &str,
     rel_baseline: &str,
 ) -> anyhow::Result<BaselineDoc> {
-    let rev_out = hidden_command("git.exe")
+    let rev_out = hidden_command(maint_core::config::catalog::EXE_GIT)
         .current_dir(repo_root)
         .args(["rev-parse", "--verify", "--quiet", base_ref])
         .output()?;
@@ -781,7 +781,7 @@ fn load_base_baseline_from_git(
         anyhow::bail!("base git ref `{base_ref}` could not be verified");
     }
     let spec = format!("{base_ref}:{rel_baseline}");
-    let out = hidden_command("git.exe")
+    let out = hidden_command(maint_core::config::catalog::EXE_GIT)
         .current_dir(repo_root)
         .args(["show", &spec])
         .output()?;

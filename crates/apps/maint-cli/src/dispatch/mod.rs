@@ -144,6 +144,9 @@ pub(crate) fn run_cli(cli: Box<Cli>) -> anyhow::Result<i32> {
                         token_env,
                         cli_schema_fn: Some(std::sync::Arc::new(crate::protocol::build_cli_schema)),
                     },
+                    |banner| {
+                        println!("{banner}");
+                    },
                 )?),
             }
         }

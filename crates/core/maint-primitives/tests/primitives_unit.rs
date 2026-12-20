@@ -80,6 +80,27 @@ fn path_trie_arena_preserves_posix_and_custom_rustos_scheme_paths() {
     let p_posix = arena.push_path_str(None, "/var/lib/maint/state.json");
     arena.materialize_into_with_style(p_posix, PathStyle::POSIX, &mut out, &mut scratch);
     assert_eq!(out, "/var/lib/maint/state.json");
+    assert!(maint_primitives::is_ascii_hex_with_len(
+        "0123456789abcdefABCDEF0123456789abcdef01",
+        40
+    ));
+    assert!(!maint_primitives::is_ascii_hex_with_len("0123456789", 40));
+    assert!(!maint_primitives::is_ascii_hex_with_len(
+        "zzzzzzzzzzzzzzzz",
+        16
+    ));
+    assert!(maint_primitives::is_nonzero_ascii_hex_id(
+        "0000000000000001",
+        16
+    ));
+    assert!(!maint_primitives::is_nonzero_ascii_hex_id(
+        "0000000000000000",
+        16
+    ));
+    assert!(!maint_primitives::is_nonzero_ascii_hex_id(
+        "0000000000000001",
+        32
+    ));
 
     let p_scheme = arena.push_path_str(None, "sys://maint/ledger/governance.jsonl");
     arena.materialize_into_with_style(

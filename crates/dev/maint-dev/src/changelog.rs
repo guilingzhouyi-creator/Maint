@@ -97,7 +97,7 @@ pub struct ChangelogDossierReport {
 }
 
 pub fn list_semver_tags(repo_root: &Path) -> Vec<(SemVer3, String)> {
-    let Ok(out) = hidden_command("git.exe")
+    let Ok(out) = hidden_command(maint_core::config::catalog::EXE_GIT)
         .current_dir(repo_root)
         .args(["tag", "-l", "v*.*.*"])
         .output()
@@ -158,7 +158,7 @@ pub fn collect_change_summary(
         };
     };
     let range = format!("{since}..{to_ref}");
-    let Ok(out) = hidden_command("git.exe")
+    let Ok(out) = hidden_command(maint_core::config::catalog::EXE_GIT)
         .current_dir(repo_root)
         .args(["diff", "--numstat", &range])
         .output()
@@ -450,7 +450,7 @@ pub fn run_changelog_report(
 }
 
 pub fn resolve_prev_release_tag(repo_root: &Path) -> Option<String> {
-    let out = hidden_command("git.exe")
+    let out = hidden_command(maint_core::config::catalog::EXE_GIT)
         .current_dir(repo_root)
         .args(["describe", "--tags", "--abbrev=0", "--match", "v*.*.*"])
         .output()
@@ -471,7 +471,7 @@ pub fn collect_repo_commits(
         Some(tag) => format!("{tag}..{to_ref}"),
         None => to_ref.to_owned(),
     };
-    let out = hidden_command("git.exe")
+    let out = hidden_command(maint_core::config::catalog::EXE_GIT)
         .current_dir(repo_root)
         .args([
             "log",
