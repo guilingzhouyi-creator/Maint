@@ -6,7 +6,9 @@ use crate::http_io::{
     read_parsed_http_request, write_http_err_json, write_http_err_json_with_headers,
     write_http_response,
 };
-use crate::routes_discovery::{try_handle_discovery_route, try_handle_well_known};
+use crate::routes_discovery::{
+    try_handle_discovery_route, try_handle_liveness_readiness, try_handle_well_known,
+};
 use crate::routes_mcp::{McpRouteCtx, handle_mcp_route};
 use crate::routes_telemetry::handle_telemetry_and_report_route;
 use maint_core::{TraceScope, ct_eq_bytes, new_op_id};
@@ -116,8 +118,10 @@ pub(crate) fn handle_http_conn(
         return;
     }
 
-    // Well-known discovery endpoints remain unauthenticated and independent of `telemetry_digest.enabled`.
-    if try_handle_well_known(&mut stream, &req.path, &shared, &cfg_snap, cors_origin) {
+    // Unauthenticated liveness/readiness probes and well-known discovery endpoints.
+    if try_handle_liveness_readiness(&mut stream, &req.path, &shared, &cfg_snap, cors_origin)
+        || try_handle_well_known(&mut stream, &req.path, &shared, &cfg_snap, cors_origin)
+    {
         return;
     }
 
@@ -191,7 +195,14 @@ pub(crate) fn handle_http_conn(
         return;
     }
 
-    if try_handle_discovery_route(&mut stream, &req.path, &shared, &cfg_snap, cors_origin) {
+    if try_handle_discovery_route(
+        &mut stream,
+        &req.path,
+        req.if_none_match_header.as_deref(),
+        &shared,
+        &cfg_snap,
+        cors_origin,
+    ) {
         return;
     }
 

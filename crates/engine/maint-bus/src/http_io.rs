@@ -22,6 +22,7 @@ pub(crate) struct ParsedHttpRequest {
     pub origin_header: Option<String>,
     pub host_header: Option<String>,
     pub accept_header: Option<String>,
+    pub if_none_match_header: Option<String>,
     pub mcp_proto_ver_header: Option<String>,
     pub mcp_method_header: Option<String>,
     pub mcp_name_header: Option<String>,
@@ -196,6 +197,7 @@ pub(crate) fn read_parsed_http_request(stream: &mut TcpStream) -> Option<ParsedH
         origin_header: None,
         host_header: None,
         accept_header: None,
+        if_none_match_header: None,
         mcp_proto_ver_header: None,
         mcp_method_header: None,
         mcp_name_header: None,
@@ -222,6 +224,8 @@ pub(crate) fn read_parsed_http_request(stream: &mut TcpStream) -> Option<ParsedH
             req.host_header = Some(val.to_owned());
         } else if k.eq_ignore_ascii_case("accept") {
             req.accept_header = Some(val.to_owned());
+        } else if k.eq_ignore_ascii_case("if-none-match") {
+            req.if_none_match_header = Some(val.to_owned());
         } else if k.eq_ignore_ascii_case("mcp-protocol-version") {
             req.mcp_proto_ver_header = Some(val.to_owned());
         } else if k.eq_ignore_ascii_case("mcp-method") {
@@ -328,6 +332,40 @@ pub(crate) fn write_json_response<T: serde::Serialize>(
             &e.to_string(),
             cors_origin,
         ),
+    }
+}
+
+pub(crate) fn write_http_response_with_etag(
+    stream: &mut TcpStream,
+    content_type: &str,
+    body: &[u8],
+    if_none_match: Option<&str>,
+    cors_origin: Option<&str>,
+) {
+    let etag = format!("\"{}\"", maint_core::sync::sha256_hex_bytes(body));
+    let matched = if_none_match.is_some_and(|hdr| {
+        hdr.split(',')
+            .map(str::trim)
+            .any(|tag| tag == "*" || tag == etag || tag.trim_start_matches("W/") == etag)
+    });
+    if matched {
+        write_http_response_with_extra(
+            stream,
+            "304 Not Modified",
+            content_type,
+            b"",
+            cors_origin,
+            &[("ETag", &etag), ("Cache-Control", "no-cache")],
+        );
+    } else {
+        write_http_response_with_extra(
+            stream,
+            "200 OK",
+            content_type,
+            body,
+            cors_origin,
+            &[("ETag", &etag), ("Cache-Control", "no-cache")],
+        );
     }
 }
 
