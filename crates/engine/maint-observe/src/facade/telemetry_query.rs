@@ -4,7 +4,7 @@ use maint_core::error::{MaintError, Result};
 use maint_core::open_bus::validate_reports_kind_section;
 use maint_core::sync::read_json_no_bom;
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::io::Read as _;
 use std::path::Path;
 #[cfg(feature = "telemetry-digest")]
@@ -20,6 +20,108 @@ struct OkEnvelope<'a, T: ?Sized + Serialize> {
     ok: bool,
     #[serde(flatten)]
     body: &'a T,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedSessionPayload<'a> {
+    ok: bool,
+    data_source: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agents: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    filtered_agents: Option<Vec<&'a Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reclaim: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    totals: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    report: Option<&'a Value>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CachedSessionAgentFilter<'a> {
+    ok: bool,
+    data_source: &'static str,
+    agent: &'a str,
+    agents: Vec<&'a Value>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SimpleOkField<C: Serialize, D: Serialize, R: Serialize> {
+    ok: bool,
+    #[serde(rename = "byCategory", skip_serializing_if = "Option::is_none")]
+    by_category: Option<C>,
+    #[serde(rename = "dailySeries", skip_serializing_if = "Option::is_none")]
+    daily_series: Option<D>,
+    #[serde(rename = "recentRuns", skip_serializing_if = "Option::is_none")]
+    recent_runs: Option<R>,
+}
+
+#[cfg(not(feature = "memcache-report"))]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MemcacheValSection<'a> {
+    ok: bool,
+    hours: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verdict: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    healthy: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slopes: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hourly_series: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    daily_series: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    boot_baseline: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recent_spikes: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_drivers: Option<Vec<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    insights: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_actions: Option<Value>,
+}
+
+#[cfg(feature = "telemetry-digest")]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DigestSectionEnvelope<
+    'a,
+    W: Serialize,
+    K: Serialize,
+    C: Serialize,
+    D: Serialize,
+    I: Serialize,
+> {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generated_at_utc: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    window: Option<W>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kpis: Option<K>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    curves: Option<C>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    domains: Option<D>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    insights: Option<I>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    openmetrics: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    otlp: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    schema: Option<Option<&'static serde_json::value::RawValue>>,
 }
 
 #[inline]
@@ -96,12 +198,12 @@ impl SessionLedgerProvider for CachedJsonSessionProvider {
     ) -> Result<Value> {
         let p = OutPaths::new(out_dir).sessions_analytics_latest();
         let v = read_json_no_bom::<Value>(&p)?;
-        let agents = v.get("agents").cloned().unwrap_or(Value::Null);
-        let totals = v.get("totals").cloned().unwrap_or(Value::Null);
+        let agents = v.get("agents").unwrap_or(&Value::Null);
+        let totals = v.get("totals").unwrap_or(&Value::Null);
         let payload = match q.section {
             "agent" => {
                 if let Some(a) = q.agent.map(str::trim).filter(|s| !s.is_empty()) {
-                    let filtered: Vec<Value> = agents
+                    let filtered: Vec<&Value> = agents
                         .as_array()
                         .into_iter()
                         .flatten()
@@ -110,30 +212,56 @@ impl SessionLedgerProvider for CachedJsonSessionProvider {
                                 .and_then(Value::as_str)
                                 .is_some_and(|n| n.eq_ignore_ascii_case(a))
                         })
-                        .cloned()
                         .collect();
-                    json!({ "ok": true, "dataSource": "cached_json", "agent": a, "agents": filtered })
+                    maint_core::to_json_value(CachedSessionAgentFilter {
+                        ok: true,
+                        data_source: "cached_json",
+                        agent: a,
+                        agents: filtered,
+                    })?
                 } else {
-                    json!({ "ok": true, "dataSource": "cached_json", "agents": agents })
+                    maint_core::to_json_value(CachedSessionPayload {
+                        ok: true,
+                        data_source: "cached_json",
+                        agent: None,
+                        agents: Some(agents),
+                        filtered_agents: None,
+                        reclaim: None,
+                        totals: None,
+                        report: None,
+                    })?
                 }
             }
-            "reclaim" => json!({
-                "ok": true,
-                "dataSource": "cached_json",
-                "reclaim": v.get("reclaim").cloned().unwrap_or(Value::Null),
-                "totals": totals,
-            }),
-            "all" => json!({
-                "ok": true,
-                "dataSource": "cached_json",
-                "report": v,
-            }),
-            _ => json!({
-                "ok": true,
-                "dataSource": "cached_json",
-                "totals": totals,
-                "agents": agents,
-            }),
+            "reclaim" => maint_core::to_json_value(CachedSessionPayload {
+                ok: true,
+                data_source: "cached_json",
+                agent: None,
+                agents: None,
+                filtered_agents: None,
+                reclaim: Some(v.get("reclaim").unwrap_or(&Value::Null)),
+                totals: Some(totals),
+                report: None,
+            })?,
+            "all" => maint_core::to_json_value(CachedSessionPayload {
+                ok: true,
+                data_source: "cached_json",
+                agent: None,
+                agents: None,
+                filtered_agents: None,
+                reclaim: None,
+                totals: None,
+                report: Some(&v),
+            })?,
+            _ => maint_core::to_json_value(CachedSessionPayload {
+                ok: true,
+                data_source: "cached_json",
+                agent: None,
+                agents: Some(agents),
+                filtered_agents: None,
+                reclaim: None,
+                totals: Some(totals),
+                report: None,
+            })?,
         };
         Ok(payload)
     }
@@ -182,25 +310,44 @@ fn query_storage_reclaim_section(
     let built = crate::storage_reclaim::build_maint_storage_reclaim_report(out_dir, main_dir)?;
     let an = built.analytics;
     let v = match req.section {
-        "categories" => json!({
-            "ok": true,
-            "byCategory": an.by_category.into_iter().take(limit).collect::<Vec<_>>(),
-        }),
-        "daily" => json!({
-            "ok": true,
-            "dailySeries": an.daily_series.into_iter().rev().take(limit).collect::<Vec<_>>(),
-        }),
-        "recent" => json!({
-            "ok": true,
-            "recentRuns": an.recent_runs.into_iter().take(limit).collect::<Vec<_>>(),
-        }),
-        "insights" => json!({
-            "ok": true,
-            "insights": an.insights,
-            "summary": an.summary,
-        }),
+        "categories" => maint_core::to_json_value(SimpleOkField {
+            ok: true,
+            by_category: Some(an.by_category.into_iter().take(limit).collect::<Vec<_>>()),
+            daily_series: None::<()>,
+            recent_runs: None::<()>,
+        })?,
+        "daily" => maint_core::to_json_value(SimpleOkField {
+            ok: true,
+            by_category: None::<()>,
+            daily_series: Some(
+                an.daily_series
+                    .into_iter()
+                    .rev()
+                    .take(limit)
+                    .collect::<Vec<_>>(),
+            ),
+            recent_runs: None::<()>,
+        })?,
+        "recent" => maint_core::to_json_value(SimpleOkField {
+            ok: true,
+            by_category: None::<()>,
+            daily_series: None::<()>,
+            recent_runs: Some(an.recent_runs.into_iter().take(limit).collect::<Vec<_>>()),
+        })?,
         "all" => serialize_ok_envelope(&an)?,
-        _ => json!({ "ok": true, "summary": an.summary, "insights": an.insights }),
+        _ => {
+            #[derive(Serialize)]
+            struct SummaryInsights<S: Serialize, I: Serialize> {
+                ok: bool,
+                summary: S,
+                insights: I,
+            }
+            maint_core::to_json_value(SummaryInsights {
+                ok: true,
+                summary: an.summary,
+                insights: an.insights,
+            })?
+        }
     };
     Ok(v)
 }
@@ -214,6 +361,44 @@ fn query_memory_file_cache_section(
     let hours = req.hours.clamp(1, 24 * 30);
     #[cfg(feature = "memcache-report")]
     {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MemcacheKpis<V: Serialize, S: Serialize, SL: Serialize> {
+            ok: bool,
+            hours: i64,
+            verdict: V,
+            healthy: bool,
+            summary: S,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            slopes: Option<SL>,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MemcacheCurves<H: Serialize, D: Serialize, B: Serialize> {
+            ok: bool,
+            hours: i64,
+            hourly_series: Vec<H>,
+            daily_series: Vec<D>,
+            boot_baseline: B,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MemcacheRecent<SP: Serialize, DR: Serialize> {
+            ok: bool,
+            hours: i64,
+            recent_spikes: Vec<SP>,
+            top_drivers: Vec<DR>,
+        }
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct MemcacheInsights<V: Serialize, I: Serialize, N: Serialize> {
+            ok: bool,
+            hours: i64,
+            verdict: V,
+            insights: I,
+            next_actions: N,
+        }
+
         let live_val = if req.include_live {
             Some(
                 crate::memory_file_cache::sample_live_memory_file_cache_value(
@@ -232,42 +417,43 @@ fn query_memory_file_cache_section(
         )?;
         let an = built.analytics;
         let v = match req.section {
-            "kpis" => json!({
-                "ok": true,
-                "hours": hours,
-                "verdict": an.verdict,
-                "healthy": an.healthy,
-                "summary": an.summary,
-                "slopes": an.slopes,
-            }),
-            "curves" => json!({
-                "ok": true,
-                "hours": hours,
-                "hourlySeries": an.hourly_series.into_iter().rev().take(limit).collect::<Vec<_>>(),
-                "dailySeries": an.daily_series.into_iter().rev().take(limit).collect::<Vec<_>>(),
-                "bootBaseline": an.boot_baseline,
-            }),
-            "recent" => json!({
-                "ok": true,
-                "hours": hours,
-                "recentSpikes": an.recent_spikes.into_iter().take(limit).collect::<Vec<_>>(),
-                "topDrivers": an.top_drivers.into_iter().take(limit).collect::<Vec<_>>(),
-            }),
-            "insights" => json!({
-                "ok": true,
-                "hours": hours,
-                "verdict": an.verdict,
-                "insights": an.insights,
-                "nextActions": an.next_actions,
-            }),
+            "kpis" => maint_core::to_json_value(MemcacheKpis {
+                ok: true,
+                hours,
+                verdict: an.verdict,
+                healthy: an.healthy,
+                summary: an.summary,
+                slopes: Some(an.slopes),
+            })?,
+            "curves" => maint_core::to_json_value(MemcacheCurves {
+                ok: true,
+                hours,
+                hourly_series: an.hourly_series.into_iter().rev().take(limit).collect(),
+                daily_series: an.daily_series.into_iter().rev().take(limit).collect(),
+                boot_baseline: an.boot_baseline,
+            })?,
+            "recent" => maint_core::to_json_value(MemcacheRecent {
+                ok: true,
+                hours,
+                recent_spikes: an.recent_spikes.into_iter().take(limit).collect(),
+                top_drivers: an.top_drivers.into_iter().take(limit).collect(),
+            })?,
+            "insights" => maint_core::to_json_value(MemcacheInsights {
+                ok: true,
+                hours,
+                verdict: an.verdict,
+                insights: an.insights,
+                next_actions: an.next_actions,
+            })?,
             "all" => serialize_ok_envelope(&an)?,
-            _ => json!({
-                "ok": true,
-                "hours": hours,
-                "verdict": an.verdict,
-                "healthy": an.healthy,
-                "summary": an.summary,
-            }),
+            _ => maint_core::to_json_value(MemcacheKpis {
+                ok: true,
+                hours,
+                verdict: an.verdict,
+                healthy: an.healthy,
+                summary: an.summary,
+                slopes: None::<()>,
+            })?,
         };
         Ok(v)
     }
@@ -292,42 +478,90 @@ fn query_memory_file_cache_section(
                 .unwrap_or_default()
         };
         let v = match req.section {
-            "kpis" => json!({
-                "ok": true,
-                "hours": hours,
-                "verdict": an.get("verdict").cloned().unwrap_or(Value::Null),
-                "healthy": an.get("healthy").cloned().unwrap_or(Value::Null),
-                "summary": an.get("summary").cloned().unwrap_or(Value::Null),
-                "slopes": an.get("slopes").cloned().unwrap_or(Value::Null),
-            }),
-            "curves" => json!({
-                "ok": true,
-                "hours": hours,
-                "hourlySeries": rev_take("hourlySeries"),
-                "dailySeries": rev_take("dailySeries"),
-                "bootBaseline": an.get("bootBaseline").cloned().unwrap_or(Value::Null),
-            }),
-            "recent" => json!({
-                "ok": true,
-                "hours": hours,
-                "recentSpikes": fwd_take("recentSpikes"),
-                "topDrivers": fwd_take("topDrivers"),
-            }),
-            "insights" => json!({
-                "ok": true,
-                "hours": hours,
-                "verdict": an.get("verdict").cloned().unwrap_or(Value::Null),
-                "insights": an.get("insights").cloned().unwrap_or_else(|| json!([])),
-                "nextActions": an.get("nextActions").cloned().unwrap_or_else(|| json!([])),
-            }),
+            "kpis" => maint_core::to_json_value(MemcacheValSection {
+                ok: true,
+                hours,
+                verdict: Some(an.get("verdict").unwrap_or(&Value::Null)),
+                healthy: Some(an.get("healthy").unwrap_or(&Value::Null)),
+                summary: Some(an.get("summary").unwrap_or(&Value::Null)),
+                slopes: Some(an.get("slopes").unwrap_or(&Value::Null)),
+                hourly_series: None,
+                daily_series: None,
+                boot_baseline: None,
+                recent_spikes: None,
+                top_drivers: None,
+                insights: None,
+                next_actions: None,
+            })?,
+            "curves" => maint_core::to_json_value(MemcacheValSection {
+                ok: true,
+                hours,
+                verdict: None,
+                healthy: None,
+                summary: None,
+                slopes: None,
+                hourly_series: Some(rev_take("hourlySeries")),
+                daily_series: Some(rev_take("dailySeries")),
+                boot_baseline: Some(an.get("bootBaseline").unwrap_or(&Value::Null)),
+                recent_spikes: None,
+                top_drivers: None,
+                insights: None,
+                next_actions: None,
+            })?,
+            "recent" => maint_core::to_json_value(MemcacheValSection {
+                ok: true,
+                hours,
+                verdict: None,
+                healthy: None,
+                summary: None,
+                slopes: None,
+                hourly_series: None,
+                daily_series: None,
+                boot_baseline: None,
+                recent_spikes: Some(fwd_take("recentSpikes")),
+                top_drivers: Some(fwd_take("topDrivers")),
+                insights: None,
+                next_actions: None,
+            })?,
+            "insights" => maint_core::to_json_value(MemcacheValSection {
+                ok: true,
+                hours,
+                verdict: Some(an.get("verdict").unwrap_or(&Value::Null)),
+                healthy: None,
+                summary: None,
+                slopes: None,
+                hourly_series: None,
+                daily_series: None,
+                boot_baseline: None,
+                recent_spikes: None,
+                top_drivers: None,
+                insights: Some(
+                    an.get("insights")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Array(Vec::new())),
+                ),
+                next_actions: Some(
+                    an.get("nextActions")
+                        .cloned()
+                        .unwrap_or_else(|| Value::Array(Vec::new())),
+                ),
+            })?,
             "all" => an,
-            _ => json!({
-                "ok": true,
-                "hours": hours,
-                "verdict": an.get("verdict").cloned().unwrap_or(Value::Null),
-                "healthy": an.get("healthy").cloned().unwrap_or(Value::Null),
-                "summary": an.get("summary").cloned().unwrap_or(Value::Null),
-            }),
+            _ => maint_core::to_json_value(MemcacheValSection {
+                ok: true,
+                hours,
+                verdict: Some(an.get("verdict").unwrap_or(&Value::Null)),
+                healthy: Some(an.get("healthy").unwrap_or(&Value::Null)),
+                summary: Some(an.get("summary").unwrap_or(&Value::Null)),
+                slopes: None,
+                hourly_series: None,
+                daily_series: None,
+                boot_baseline: None,
+                recent_spikes: None,
+                top_drivers: None,
+                insights: None,
+                next_actions: None,
+            })?,
         };
         Ok(v)
     }
@@ -391,33 +625,106 @@ pub fn query_telemetry_report(
             };
             let dom = req.domain.map(str::trim).filter(|s| !s.is_empty());
             let v = match req.section {
-                "kpis" => json!({ "ok": true, "window": d.window, "kpis": d.kpis }),
+                "kpis" => maint_core::to_json_value(DigestSectionEnvelope {
+                    ok: true,
+                    generated_at_utc: None,
+                    window: Some(&d.window),
+                    kpis: Some(&d.kpis),
+                    curves: None::<()>,
+                    domains: None::<()>,
+                    insights: None::<()>,
+                    openmetrics: None,
+                    otlp: None,
+                    schema: None,
+                })?,
                 "curves" => {
                     let curves = crate::telemetry_digest::filter_curves_by_domain(&d.curves, dom);
-                    json!({ "ok": true, "window": d.window, "curves": curves })
+                    maint_core::to_json_value(DigestSectionEnvelope {
+                        ok: true,
+                        generated_at_utc: None,
+                        window: Some(&d.window),
+                        kpis: None::<()>,
+                        curves: Some(curves),
+                        domains: None::<()>,
+                        insights: None::<()>,
+                        openmetrics: None,
+                        otlp: None,
+                        schema: None,
+                    })?
                 }
-                "domains" => json!({ "ok": true, "window": d.window, "domains": d.domains }),
-                "insights" => json!({ "ok": true, "insights": d.insights }),
-                "openmetrics" => json!({
-                    "ok": true,
-                    "openmetrics": wire_standards::render_openmetrics_1_0(&d),
-                }),
-                "otlp" => json!({
-                    "ok": true,
-                    "otlp": wire_standards::build_otlp_metrics_json(&d),
-                }),
-                "schema" => json!({
-                    "ok": true,
-                    "schema": wire_standards::telemetry_json_schema_2020_12_raw(),
-                }),
+                "domains" => maint_core::to_json_value(DigestSectionEnvelope {
+                    ok: true,
+                    generated_at_utc: None,
+                    window: Some(&d.window),
+                    kpis: None::<()>,
+                    curves: None::<()>,
+                    domains: Some(&d.domains),
+                    insights: None::<()>,
+                    openmetrics: None,
+                    otlp: None,
+                    schema: None,
+                })?,
+                "insights" => maint_core::to_json_value(DigestSectionEnvelope {
+                    ok: true,
+                    generated_at_utc: None,
+                    window: None::<()>,
+                    kpis: None::<()>,
+                    curves: None::<()>,
+                    domains: None::<()>,
+                    insights: Some(&d.insights),
+                    openmetrics: None,
+                    otlp: None,
+                    schema: None,
+                })?,
+                "openmetrics" => maint_core::to_json_value(DigestSectionEnvelope {
+                    ok: true,
+                    generated_at_utc: None,
+                    window: None::<()>,
+                    kpis: None::<()>,
+                    curves: None::<()>,
+                    domains: None::<()>,
+                    insights: None::<()>,
+                    openmetrics: Some(wire_standards::render_openmetrics_1_0(&d)),
+                    otlp: None,
+                    schema: None,
+                })?,
+                "otlp" => maint_core::to_json_value(DigestSectionEnvelope {
+                    ok: true,
+                    generated_at_utc: None,
+                    window: None::<()>,
+                    kpis: None::<()>,
+                    curves: None::<()>,
+                    domains: None::<()>,
+                    insights: None::<()>,
+                    openmetrics: None,
+                    otlp: Some(wire_standards::build_otlp_metrics_json(&d)),
+                    schema: None,
+                })?,
+                "schema" => maint_core::to_json_value(DigestSectionEnvelope {
+                    ok: true,
+                    generated_at_utc: None,
+                    window: None::<()>,
+                    kpis: None::<()>,
+                    curves: None::<()>,
+                    domains: None::<()>,
+                    insights: None::<()>,
+                    openmetrics: None,
+                    otlp: None,
+                    schema: Some(wire_standards::telemetry_json_schema_2020_12_raw()),
+                })?,
                 "all" => serialize_ok_envelope(d.as_ref())?,
-                _ => json!({
-                    "ok": true,
-                    "generatedAtUtc": d.generated_at_utc,
-                    "window": d.window,
-                    "kpis": d.kpis,
-                    "insights": d.insights,
-                }),
+                _ => maint_core::to_json_value(DigestSectionEnvelope {
+                    ok: true,
+                    generated_at_utc: Some(d.generated_at_utc.as_str()),
+                    window: Some(&d.window),
+                    kpis: Some(&d.kpis),
+                    curves: None::<()>,
+                    domains: None::<()>,
+                    insights: Some(&d.insights),
+                    openmetrics: None,
+                    otlp: None,
+                    schema: None,
+                })?,
             };
             Ok((v, Some("maint://telemetry/snapshot")))
         }
