@@ -133,14 +133,16 @@ pub fn write_distilled_gz(digest: &DistilledDigest, out_gz: &Path) -> Result<()>
         serde_json::to_writer(&mut gz, digest)?;
         let mut bw = gz.finish()?;
         std::io::Write::flush(&mut bw)?;
-        bw.get_ref().sync_data()?;
         Ok(())
     })();
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
-    std::fs::rename(&tmp_path, out_gz)?;
+    if let Err(err) = std::fs::rename(&tmp_path, out_gz) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 

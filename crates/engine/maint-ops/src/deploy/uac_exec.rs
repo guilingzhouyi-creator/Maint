@@ -146,5 +146,6 @@ pub(super) fn record_deploy_audit(
         catalog::DEFAULT_DEPLOY_AUDIT_MAX_ROWS,
     )
     .with_compaction_slack(catalog::DEFAULT_DEPLOY_AUDIT_COMPACTION_SLACK)
+    .with_durable_sync(true)
     .append_capped(row);
 }

@@ -8,7 +8,8 @@ pub use fs_ops::{
     TempStageDir, find_repo_root_near, read_json_no_bom, read_utf8_no_bom, strip_utf8_bom,
     strip_utf8_bom_bytes, sweep_deploy_backup_purgatory, sweep_stale_sync_artifacts,
     sweep_stale_sync_artifacts_in, write_atomic_bytes, write_atomic_bytes_no_sync,
-    write_atomic_slices, write_atomic_utf8, write_atomic_utf8_no_sync, write_json_atomic,
+    write_atomic_slices, write_atomic_slices_no_sync, write_atomic_utf8, write_atomic_utf8_no_sync,
+    write_json_atomic,
 };
 pub use hash::{
     Sha256Writer, StreamingSha256, named_mutex_key, path_mutex_name, sha256_bytes_raw,

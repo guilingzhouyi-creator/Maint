@@ -102,6 +102,11 @@ pub fn write_atomic_bytes_no_sync(path: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_slices_impl(path, &[bytes], false)
 }
 
+/// Atomic vectored binary file write via temp-file + flush + rename without `sync_data` (`fsync`).
+pub fn write_atomic_slices_no_sync(path: &Path, slices: &[&[u8]]) -> Result<()> {
+    write_atomic_slices_impl(path, slices, false)
+}
+
 fn write_atomic_slices_impl(path: &Path, slices: &[&[u8]], durable_sync: bool) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()

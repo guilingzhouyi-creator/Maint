@@ -1,5 +1,8 @@
 use crate::error::Result;
-use crate::sync::{path_mutex_name, write_atomic_bytes, write_atomic_slices};
+use crate::sync::{
+    path_mutex_name, write_atomic_bytes, write_atomic_bytes_no_sync, write_atomic_slices,
+    write_atomic_slices_no_sync,
+};
 use crate::utc_time::UtcTimestamp;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -38,8 +41,17 @@ pub(super) fn write_bytes_line_single_syscall(f: &mut File, bytes: &[u8]) -> std
     }
 }
 
-fn write_raw_lines_buf(path: &Path, buf: &[u8], row_count: usize) -> Result<usize> {
-    write_atomic_bytes(path, buf)?;
+fn write_raw_lines_buf(
+    path: &Path,
+    buf: &[u8],
+    row_count: usize,
+    durable_sync: bool,
+) -> Result<usize> {
+    if durable_sync {
+        write_atomic_bytes(path, buf)?;
+    } else {
+        write_atomic_bytes_no_sync(path, buf)?;
+    }
     let key = row_cache_key(path);
     if let Ok(meta) = fs::metadata(path) {
         store_row_count(key, meta.len(), meta_mtime_ns(&meta), row_count);
@@ -56,7 +68,7 @@ pub fn append_raw_line_capped_inner(
     compaction_slack: usize,
     line: &str,
 ) -> Result<usize> {
-    append_raw_bytes_capped_inner(path, max_rows, compaction_slack, line.as_bytes())
+    append_raw_bytes_capped_inner(path, max_rows, compaction_slack, line.as_bytes(), false)
 }
 
 pub(super) fn append_raw_bytes_capped_inner(
@@ -64,6 +76,7 @@ pub(super) fn append_raw_bytes_capped_inner(
     max_rows: usize,
     compaction_slack: usize,
     line_bytes: &[u8],
+    durable_sync: bool,
 ) -> Result<usize> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -72,7 +85,11 @@ pub(super) fn append_raw_bytes_capped_inner(
         fs::create_dir_all(parent)?;
     }
     if !path.is_file() {
-        write_atomic_slices(path, &[line_bytes, b"\n"])?;
+        if durable_sync {
+            write_atomic_slices(path, &[line_bytes, b"\n"])?;
+        } else {
+            write_atomic_slices_no_sync(path, &[line_bytes, b"\n"])?;
+        }
         return Ok(1);
     }
     let append_cap = if max_rows == 0 {
@@ -239,7 +256,11 @@ pub(super) fn append_raw_bytes_capped_inner(
     } else {
         b""
     };
-    write_atomic_slices(path, &[tail_slice, tail_sep, line_bytes, b"\n"])?;
+    if durable_sync {
+        write_atomic_slices(path, &[tail_slice, tail_sep, line_bytes, b"\n"])?;
+    } else {
+        write_atomic_slices_no_sync(path, &[tail_slice, tail_sep, line_bytes, b"\n"])?;
+    }
     let out_rows = existing_rows.saturating_add(1).min(max_rows.max(1));
     if let Ok(meta) = fs::metadata(path) {
         store_row_count(cache_key, meta.len(), meta_mtime_ns(&meta), out_rows);
@@ -255,6 +276,7 @@ pub struct RollingStore<T> {
     path: PathBuf,
     max_rows: usize,
     compaction_slack: usize,
+    durable_sync: bool,
     _marker: PhantomData<T>,
 }
 
@@ -268,6 +290,7 @@ where
             path: path.into(),
             max_rows,
             compaction_slack: 0,
+            durable_sync: false,
             _marker: PhantomData,
         }
     }
@@ -275,6 +298,13 @@ where
     #[must_use]
     pub fn with_compaction_slack(mut self, slack: usize) -> Self {
         self.compaction_slack = slack;
+        self
+    }
+
+    /// Opt in to `sync_data()` (`fsync`) on atomic rewrite/compaction paths for audit logs.
+    #[must_use]
+    pub fn with_durable_sync(mut self, durable_sync: bool) -> Self {
+        self.durable_sync = durable_sync;
         self
     }
 
@@ -364,14 +394,20 @@ where
             serde_json::to_writer(&mut *buf, item)?;
             buf.push(b'\n');
         }
-        write_raw_lines_buf(&self.path, &buf, slice.len())
+        write_raw_lines_buf(&self.path, &buf, slice.len(), self.durable_sync)
     }
 
     pub fn append_serialized_capped<S: Serialize>(&self, item: &S) -> Result<usize> {
         let mut buf = crate::pool::global_io_buffer_pool().acquire();
         buf.clear();
         serde_json::to_writer(&mut *buf, item)?;
-        append_raw_bytes_capped_inner(&self.path, self.max_rows, self.compaction_slack, &buf)
+        append_raw_bytes_capped_inner(
+            &self.path,
+            self.max_rows,
+            self.compaction_slack,
+            &buf,
+            self.durable_sync,
+        )
     }
 
     pub fn append_capped(&self, item: &T) -> Result<usize> {
@@ -384,6 +420,7 @@ where
             self.max_rows,
             self.compaction_slack,
             line.as_bytes(),
+            self.durable_sync,
         )
     }
 
@@ -469,7 +506,11 @@ where
                                 out.extend_from_slice(line.as_bytes());
                                 out.push(b'\n');
                                 let rows = memchr::memchr_iter(b'\n', &out).count();
-                                write_atomic_bytes(&self.path, &out)?;
+                                if self.durable_sync {
+                                    write_atomic_bytes(&self.path, &out)?;
+                                } else {
+                                    write_atomic_bytes_no_sync(&self.path, &out)?;
+                                }
                                 if let Ok(meta) = fs::metadata(&self.path) {
                                     store_row_count(key, meta.len(), meta_mtime_ns(&meta), rows);
                                 } else {
