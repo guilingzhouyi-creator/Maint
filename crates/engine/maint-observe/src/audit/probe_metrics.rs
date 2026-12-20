@@ -17,11 +17,23 @@ use maint_core::math::round_n;
 use maint_core::sync::read_json_no_bom;
 use maint_win32::filesystem_ntfs::{VolumeSpaceInfo, query_drive_free_gb};
 use maint_win32::memory_pdh::{ProcessTableSoA, query_power_and_idle_status};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EmptyTotals {
+    cleanable_bytes: u64,
+    cleanable_gib: f64,
+    policy_rule_system_gib: f64,
+    policy_rule_dev_drive_gib: f64,
+    approval_required_gib: f64,
+    total_findings_count: usize,
+}
 
 pub(super) fn extract_drive_prefix(path: Option<&Path>) -> Option<String> {
     path.and_then(|p| {
@@ -199,14 +211,15 @@ pub(super) fn resolve_findings_summary(
     if is_focused_domain {
         return (
             FindingsSummary {
-                totals: json!({
-                    "cleanableBytes": 0u64,
-                    "cleanableGib": 0.0,
-                    "policyRuleSystemGib": 0.0,
-                    "policyRuleDevDriveGib": 0.0,
-                    "approvalRequiredGib": 0.0,
-                    "totalFindingsCount": 0usize,
-                }),
+                totals: maint_core::to_json_value(EmptyTotals {
+                    cleanable_bytes: 0,
+                    cleanable_gib: 0.0,
+                    policy_rule_system_gib: 0.0,
+                    policy_rule_dev_drive_gib: 0.0,
+                    approval_required_gib: 0.0,
+                    total_findings_count: 0,
+                })
+                .unwrap_or(Value::Null),
                 findings: Vec::new(),
             },
             None,
@@ -325,13 +338,22 @@ pub(super) fn resolve_findings_summary(
     }
     let mut summary = summarize_audit_findings(policy, merged_items);
     if let Some(m) = summary.totals.as_object_mut() {
-        m.insert("zonesScanned".to_owned(), json!(sel.scan_zone_ids));
-        m.insert("zonesCached".to_owned(), json!(sel.cached_zone_ids));
-        m.insert("zonesDeferred".to_owned(), json!(sel.deferred_zone_ids));
+        m.insert(
+            "zonesScanned".to_owned(),
+            maint_core::to_json_value(&sel.scan_zone_ids).unwrap_or(Value::Null),
+        );
+        m.insert(
+            "zonesCached".to_owned(),
+            maint_core::to_json_value(&sel.cached_zone_ids).unwrap_or(Value::Null),
+        );
+        m.insert(
+            "zonesDeferred".to_owned(),
+            maint_core::to_json_value(&sel.deferred_zone_ids).unwrap_or(Value::Null),
+        );
         if !sel.skipped_by_cap.is_empty() {
             m.insert(
                 "zonesSkippedByCapability".to_owned(),
-                json!(sel.skipped_by_cap),
+                maint_core::to_json_value(&sel.skipped_by_cap).unwrap_or(Value::Null),
             );
         }
     }

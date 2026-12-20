@@ -18,9 +18,67 @@ use maint_win32::filesystem_ntfs::VolumeSpaceInfo;
 use maint_win32::memory_pdh::{CpuHwInfo, MemCacheDelta, OsMemoryQuick};
 use maint_win32::nvml::NvidiaTelemetry;
 use maint_win32::wmi_storage::{PhysicalDiskHealth, VideoAdapterStatus, VolumeDevDriveInfo};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InferenceGovReport<'a> {
+    health_reachable: bool,
+    cache_db_mib: f64,
+    mcp_workers_count: usize,
+    other_llm_count: usize,
+    vmmem_running: bool,
+    vmmem_priv_mib: f64,
+    memory_bridge_warn_errors_24h: usize,
+    memory_bridge: Option<&'a Value>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LogsHealthReport {
+    #[serde(rename = "centralJsonlKiB")]
+    central_jsonl_ki_b: f64,
+    incident_bundles: usize,
+    warn_error_24h: usize,
+    unique_clusters_24h: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DatasetBudgetsReport<'a, D: Serialize> {
+    total_datasets: usize,
+    over_budget_count: usize,
+    over_budget_ids: &'a [&'static str],
+    total_observed_mib: f64,
+    datasets: &'a D,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuditReportDoc<'a, B: Serialize, D: Serialize, S: Serialize, M: Serialize> {
+    schema_version: &'static str,
+    generated_at: &'a str,
+    op_id: &'a str,
+    scope: &'a str,
+    duration_sec: f64,
+    triage: &'a Value,
+    delta_since_last: Option<&'a Value>,
+    baseline: B,
+    totals: &'a Value,
+    findings: &'a Value,
+    agent_sessions: Option<Value>,
+    inference_gov: InferenceGovReport<'a>,
+    context_audit: Option<&'a Value>,
+    security: Option<&'a Value>,
+    logs_health: LogsHealthReport,
+    dataset_budgets: DatasetBudgetsReport<'a, D>,
+    network: Option<&'a Value>,
+    storage_reclaim_trend: Option<&'a S>,
+    memory_file_cache_trend: Option<&'a M>,
+}
 
 pub(super) struct AuditReportInput<'a> {
     pub opts: &'a AuditOpts<'a>,
@@ -116,14 +174,14 @@ pub fn summarize_agent_sessions_for_audit(sess_opt: Option<&Value>) -> Option<Va
         }
     }
     if let Some(arr) = obj.get("reclaimCandidates").and_then(Value::as_array) {
-        compact.insert("reclaimCandidatesCount".to_owned(), json!(arr.len()));
+        compact.insert("reclaimCandidatesCount".to_owned(), Value::from(arr.len()));
     }
     if let Some(arr) = obj.get("lzxPendingPaths").and_then(Value::as_array) {
-        compact.insert("lzxPendingCount".to_owned(), json!(arr.len()));
+        compact.insert("lzxPendingCount".to_owned(), Value::from(arr.len()));
     }
     compact.insert(
         "detailReportPath".to_owned(),
-        json!("analytics/sessions/sessions-analytics-latest.json"),
+        Value::String("analytics/sessions/sessions-analytics-latest.json".to_owned()),
     );
     Some(Value::Object(compact))
 }
@@ -233,47 +291,48 @@ pub(super) fn finalize_audit_report(inp: AuditReportInput<'_>) -> Result<AuditRu
             .map(|c| c.count)
             .sum::<usize>();
     let dur_s = round_n(inp.sw.elapsed().as_secs_f64(), 1);
-    let report_val = json!({
-        "schemaVersion": "5.0",
-        "generatedAt": inp.now_iso,
-        "opId": inp.op_id,
-        "scope": inp.opts.scope.as_str(),
-        "durationSec": dur_s,
-        "triage": inp.triage_val,
-        "deltaSinceLast": inp.history_payloads.delta_since,
-        "baseline": baseline_val,
-        "totals": inp.findings_sum.totals,
-        "findings": inp.findings_sum.findings,
-        "agentSessions": compact_agent_sessions,
-        "inferenceGov": {
-            "healthReachable": inp.inf_health.is_some(),
-            "cacheDbMib": inp.cache_db_mb,
-            "mcpWorkersCount": inp.mcp_cnt,
-            "otherLlmCount": inp.llm_cnt,
-            "vmmemRunning": inp.vmmem_running,
-            "vmmemPrivMib": round_n(inp.vmmem_priv_mb, 1),
-            "memoryBridgeWarnErrors24h": memory_bridge_warn_errors,
-            "memoryBridge": inp.sess_v.and_then(|v| v.get("memoryBridge")).cloned(),
+    let findings_val = maint_core::to_json_value(&inp.findings_sum.findings)?;
+    let report_val = maint_core::to_json_value(AuditReportDoc {
+        schema_version: "5.0",
+        generated_at: inp.now_iso,
+        op_id: inp.op_id,
+        scope: inp.opts.scope.as_str(),
+        duration_sec: dur_s,
+        triage: &inp.triage_val,
+        delta_since_last: inp.history_payloads.delta_since.as_ref(),
+        baseline: baseline_val,
+        totals: &inp.findings_sum.totals,
+        findings: &findings_val,
+        agent_sessions: compact_agent_sessions,
+        inference_gov: InferenceGovReport {
+            health_reachable: inp.inf_health.is_some(),
+            cache_db_mib: inp.cache_db_mb,
+            mcp_workers_count: inp.mcp_cnt,
+            other_llm_count: inp.llm_cnt,
+            vmmem_running: inp.vmmem_running,
+            vmmem_priv_mib: round_n(inp.vmmem_priv_mb, 1),
+            memory_bridge_warn_errors_24h: memory_bridge_warn_errors,
+            memory_bridge: inp.sess_v.and_then(|v| v.get("memoryBridge")),
         },
-        "contextAudit": inp.ctx_val,
-        "security": inp.sec_val,
-        "logsHealth": {
-            "centralJsonlKiB": inp.central_jsonl_kb,
-            "incidentBundles": inp.inc_cnt,
-            "warnError24h": inp.log_an.warn_error_count,
-            "uniqueClusters24h": inp.log_an.unique_clusters_count,
+        context_audit: inp.ctx_val,
+        security: inp.sec_val,
+        logs_health: LogsHealthReport {
+            central_jsonl_ki_b: inp.central_jsonl_kb,
+            incident_bundles: inp.inc_cnt,
+            warn_error_24h: inp.log_an.warn_error_count,
+            unique_clusters_24h: inp.log_an.unique_clusters_count,
         },
-        "datasetBudgets": {
-            "totalDatasets": dataset_budget_rows.len(),
-            "overBudgetCount": dataset_over_budget_ids.len(),
-            "overBudgetIds": dataset_over_budget_ids,
-            "totalObservedMib": round_n(dataset_total_bytes as f64 / 1_048_576.0, 2),
-            "datasets": dataset_budget_rows,
+        dataset_budgets: DatasetBudgetsReport {
+            total_datasets: dataset_budget_rows.len(),
+            over_budget_count: dataset_over_budget_ids.len(),
+            over_budget_ids: &dataset_over_budget_ids,
+            total_observed_mib: round_n(dataset_total_bytes as f64 / 1_048_576.0, 2),
+            datasets: &dataset_budget_rows,
         },
-        "network": inp.net_val,
-        "storageReclaimTrend": inp.gc_built.as_ref().map(|b| &b.analytics.summary),
-        "memoryFileCacheTrend": inp.mc_built.as_ref().map(|b| &b.analytics.summary),
-    });
+        network: inp.net_val,
+        storage_reclaim_trend: inp.gc_built.as_ref().map(|b| &b.analytics.summary),
+        memory_file_cache_trend: inp.mc_built.as_ref().map(|b| &b.analytics.summary),
+    })?;
 
     let compact_anomalies: Vec<String> = inp
         .constraints
@@ -296,7 +355,7 @@ pub(super) fn finalize_audit_report(inp: AuditReportInput<'_>) -> Result<AuditRu
         .triage_val
         .get("nextActions")
         .cloned()
-        .unwrap_or_else(|| json!([]));
+        .unwrap_or_else(|| Value::Array(Vec::new()));
     let summary_json = serde_json::to_string(&AuditCompactSummary {
         version: "5.0",
         timestamp: inp.now_iso,

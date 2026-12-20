@@ -2,6 +2,7 @@
 //! so transport frontends (`maint-cli`) never import `maint-win32` or `maint-sessions` directly.
 
 mod doh;
+mod doh_types;
 
 pub use doh::{
     DohServiceAction, DohServiceResult, cleanup_disabled_network_artifacts, run_doh_service_action,

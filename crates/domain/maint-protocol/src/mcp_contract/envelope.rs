@@ -12,40 +12,102 @@ use super::{
     ALL_MCP_CLUSTERS, MAX_MCP_RESPONSE_BYTES, MAX_MCP_STDIO_LINE_BYTES, SUPPORTED_MCP_VERSIONS,
 };
 use maint_core::error::MaintErrorEnvelope;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClusterCatalogItem {
+    id: &'static str,
+    description: &'static str,
+    tool_count: usize,
+    tools: Vec<&'static McpToolCatalogEntry>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogLimits {
+    max_stdio_line_bytes: usize,
+    max_response_bytes: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProtocolCatalogPayload<'a> {
+    ok: bool,
+    schema_version: &'static str,
+    protocol_versions: &'static [&'static str],
+    active_profile: &'a str,
+    expose_mutations: bool,
+    limits: CatalogLimits,
+    clusters: Vec<ClusterCatalogItem>,
+}
+
+#[derive(Serialize)]
+struct ResourceLinkAnnotations<'a> {
+    audience: [&'static str; 1],
+    priority: f64,
+    #[serde(rename = "lastModified")]
+    last_modified: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResourceLinkItem<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    uri: &'a str,
+    name: &'a str,
+    mime_type: &'static str,
+    annotations: ResourceLinkAnnotations<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResourceReadEntry<'a> {
+    uri: &'a str,
+    mime_type: &'a str,
+    text: String,
+}
+
+#[derive(Serialize)]
+struct ResourceReadEnvelope<'a> {
+    contents: [ResourceReadEntry<'a>; 1],
+}
 
 const MAX_TOOL_SUMMARY_BYTES: usize = 120;
 
 /// Construct the canonical `maint://protocol/catalog` payload describing the 6 MCP clusters & profile matrix.
 #[must_use]
 pub fn build_mcp_protocol_catalog_payload(exposure_profile: &str, expose_mutations: bool) -> Value {
-    let clusters: Vec<Value> = ALL_MCP_CLUSTERS
+    let clusters: Vec<ClusterCatalogItem> = ALL_MCP_CLUSTERS
         .iter()
         .map(|c| {
             let tools: Vec<&'static McpToolCatalogEntry> = MCP_TOOL_CATALOG
                 .iter()
                 .filter(|t| t.cluster == *c)
                 .collect();
-            json!({
-                "id": c.as_str(),
-                "description": c.description(),
-                "toolCount": tools.len(),
-                "tools": tools,
-            })
+            ClusterCatalogItem {
+                id: c.as_str(),
+                description: c.description(),
+                tool_count: tools.len(),
+                tools,
+            }
         })
         .collect();
-    json!({
-        "ok": true,
-        "schemaVersion": "2.0",
-        "protocolVersions": SUPPORTED_MCP_VERSIONS,
-        "activeProfile": exposure_profile,
-        "exposeMutations": expose_mutations,
-        "limits": {
-            "maxStdioLineBytes": MAX_MCP_STDIO_LINE_BYTES,
-            "maxResponseBytes": MAX_MCP_RESPONSE_BYTES
+    maint_core::to_json_value(ProtocolCatalogPayload {
+        ok: true,
+        schema_version: "2.0",
+        protocol_versions: &SUPPORTED_MCP_VERSIONS,
+        active_profile: exposure_profile,
+        expose_mutations,
+        limits: CatalogLimits {
+            max_stdio_line_bytes: MAX_MCP_STDIO_LINE_BYTES,
+            max_response_bytes: MAX_MCP_RESPONSE_BYTES,
         },
-        "clusters": clusters
+        clusters,
     })
+    .unwrap_or(Value::Null)
 }
 
 /// Negotiate the highest mutually supported MCP protocol version (`2026-07-28` only).
@@ -99,11 +161,13 @@ fn validate_cluster_filter(cluster: Option<&str>) -> std::result::Result<(), Str
 }
 
 fn compact_tool_in_place(obj: &mut serde_json::Map<String, Value>) {
-    obj.insert("inputSchema".to_owned(), json!({ "type": "object" }));
+    let mut empty_schema = Map::with_capacity(1);
+    empty_schema.insert("type".to_owned(), Value::String("object".to_owned()));
+    obj.insert("inputSchema".to_owned(), Value::Object(empty_schema));
     obj.remove("outputSchema");
     if let Some(meta) = obj
         .entry("_meta".to_owned())
-        .or_insert_with(|| json!({}))
+        .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
     {
         meta.insert("compactSchema".to_owned(), Value::Bool(true));
@@ -271,18 +335,19 @@ pub fn format_mcp_tool_call_ok(
         link_info.map(|(u, _)| u),
     );
     let summary = summarize_ok_payload(&payload, truncated);
-    let link = link_info.map(|(uri, title)| {
-        json!({
-            "type": crate::strings::RESOURCE_LINK_TYPE,
-            "uri": uri,
-            "name": title,
-            "mimeType": crate::strings::MIME_APPLICATION_JSON,
-            "annotations": {
-                "audience": [crate::strings::AUDIENCE_ASSISTANT],
-                "priority": 0.7,
-                "lastModified": timestamp_iso
-            }
+    let link = link_info.and_then(|(uri, title)| {
+        maint_core::to_json_value(ResourceLinkItem {
+            kind: crate::strings::RESOURCE_LINK_TYPE,
+            uri,
+            name: title,
+            mime_type: crate::strings::MIME_APPLICATION_JSON,
+            annotations: ResourceLinkAnnotations {
+                audience: [crate::strings::AUDIENCE_ASSISTANT],
+                priority: 0.7,
+                last_modified: timestamp_iso,
+            },
         })
+        .ok()
     });
     wrap_tool_call_result(summary, link, payload, false)
 }
@@ -293,18 +358,20 @@ pub fn format_mcp_tool_call_ok(
 pub fn format_mcp_tool_call_err(env: MaintErrorEnvelope) -> Value {
     let clean_env = redact_error_envelope(env);
     let summary = cap_one_line_summary(&format!("{}: {}", clean_env.error_code, clean_env.message));
-    let structured = maint_core::to_json_value(&clean_env).unwrap_or_else(|_| json!({}));
+    let structured =
+        maint_core::to_json_value(&clean_env).unwrap_or_else(|_| Value::Object(Map::new()));
     wrap_tool_call_result(summary, None, structured, true)
 }
 
 /// Format a canonical MCP `resources/read` result object.
 #[must_use]
 pub fn format_mcp_resource_read_ok(uri: &str, mime: &str, text: String) -> Value {
-    json!({
-        "contents": [{
-            "uri": uri,
-            "mimeType": mime,
-            "text": text
-        }]
+    maint_core::to_json_value(ResourceReadEnvelope {
+        contents: [ResourceReadEntry {
+            uri,
+            mime_type: mime,
+            text,
+        }],
     })
+    .unwrap_or(Value::Null)
 }

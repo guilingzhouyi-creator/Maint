@@ -1,16 +1,21 @@
 use super::super::super::*;
 use super::super::{apply_session_policy_patch, merge_typed_component};
 use super::ExtensionsArgs;
+#[cfg(windows)]
+use super::dto::MarkerArtifactOut;
+use super::dto::{
+    ListSessionPresetsReply, PresetItem, PreviewLifecycleReply, PreviewSubagentGcReply,
+    ProbeCustomMarkersReply,
+};
 use maint_core::config::{SessionGovernanceCfg, SessionLifecyclePreset};
 #[cfg(windows)]
 use maint_remediate::sessions_pipeline::{SessionLifecycleOpts, run_session_lifecycle_tick};
-use serde_json::json;
 
 pub(super) fn list_session_presets(
     current_pol: &Policy,
     action: &str,
 ) -> std::result::Result<Value, DispatchErr> {
-    let presets: Vec<Value> = [
+    let presets: Vec<PresetItem<_>> = [
         (
             SessionLifecyclePreset::DisabledReadOnly,
             "Read-only default: audit/distill only on explicit command; zero autonomous L1/L2/L4 mutations.",
@@ -31,20 +36,20 @@ pub(super) fn list_session_presets(
     .into_iter()
     .map(|(preset, desc)| {
         let sample = SessionGovernanceCfg::preset(&current_pol.session_governance, preset);
-        json!({
-            "id": preset.as_str(),
-            "description": desc,
-            "autogcDistillMode": sample.autogc_distill_mode,
-            "autoLifecycle": sample.auto_lifecycle,
-        })
+        PresetItem {
+            id: preset.as_str(),
+            description: desc,
+            autogc_distill_mode: sample.autogc_distill_mode,
+            auto_lifecycle: sample.auto_lifecycle,
+        }
     })
     .collect();
-    Ok(json!({
-        "ok": true,
-        "action": action,
-        "currentPreset": current_pol.session_governance.detected_lifecycle_preset(),
-        "presets": presets,
-    }))
+    Ok(maint_core::to_json_value(ListSessionPresetsReply {
+        ok: true,
+        action,
+        current_preset: current_pol.session_governance.detected_lifecycle_preset(),
+        presets,
+    })?)
 }
 
 pub(super) fn handle_preview_session_lifecycle(
@@ -92,26 +97,28 @@ pub(super) fn handle_preview_session_lifecycle(
             subagent_min_age_override: parsed.subagent_min_age_days,
             backfill_fts_limit: Some(0),
         })?;
-        Ok(json!({
-            "ok": rep.ok,
-            "action": action,
-            "dryRun": true,
-            "persisted": false,
-            "detectedPreset": preview_pol.session_governance.detected_lifecycle_preset(),
-            "report": rep,
-        }))
+        Ok(maint_core::to_json_value(PreviewLifecycleReply {
+            ok: rep.ok,
+            supported: None,
+            action,
+            dry_run: true,
+            persisted: false,
+            detected_preset: preview_pol.session_governance.detected_lifecycle_preset(),
+            report: Some(rep),
+        })?)
     }
     #[cfg(not(windows))]
     {
         let _ = (main_dir, home, out_dir);
-        Ok(json!({
-            "ok": true,
-            "supported": false,
-            "action": action,
-            "dryRun": true,
-            "persisted": false,
-            "detectedPreset": preview_pol.session_governance.detected_lifecycle_preset(),
-        }))
+        Ok(maint_core::to_json_value(PreviewLifecycleReply::<()> {
+            ok: true,
+            supported: Some(false),
+            action,
+            dry_run: true,
+            persisted: false,
+            detected_preset: preview_pol.session_governance.detected_lifecycle_preset(),
+            report: None,
+        })?)
     }
 }
 
@@ -171,30 +178,36 @@ pub(super) fn handle_preview_subagent_gc(
             subagent_min_age_override: parsed.subagent_min_age_days,
             backfill_fts_limit: Some(0),
         })?;
-        Ok(json!({
-            "ok": rep.ok,
-            "action": action,
-            "dryRun": true,
-            "persisted": false,
-            "subagentGcConfig": preview_pol.session_governance.subagent_gc,
-            "subagentGcMode": rep.subagent_gc_mode,
-            "subagentCandidateCount": rep.subagent_candidate_count,
-            "subagentCandidateMb": rep.subagent_candidate_mb,
-            "previewSubagentItems": rep.preview_subagent_items,
-            "warnings": rep.warnings,
-        }))
+        Ok(maint_core::to_json_value(PreviewSubagentGcReply {
+            ok: rep.ok,
+            supported: None,
+            action,
+            dry_run: true,
+            persisted: false,
+            subagent_gc_config: &preview_pol.session_governance.subagent_gc,
+            subagent_gc_mode: Some(&rep.subagent_gc_mode),
+            subagent_candidate_count: Some(rep.subagent_candidate_count),
+            subagent_candidate_mb: Some(rep.subagent_candidate_mb),
+            preview_subagent_items: Some(&rep.preview_subagent_items),
+            warnings: Some(&rep.warnings),
+        })?)
     }
     #[cfg(not(windows))]
     {
         let _ = (main_dir, home, out_dir);
-        Ok(json!({
-            "ok": true,
-            "supported": false,
-            "action": action,
-            "dryRun": true,
-            "persisted": false,
-            "subagentGcConfig": preview_pol.session_governance.subagent_gc,
-        }))
+        Ok(maint_core::to_json_value(PreviewSubagentGcReply {
+            ok: true,
+            supported: Some(false),
+            action,
+            dry_run: true,
+            persisted: false,
+            subagent_gc_config: &preview_pol.session_governance.subagent_gc,
+            subagent_gc_mode: None,
+            subagent_candidate_count: None,
+            subagent_candidate_mb: None,
+            preview_subagent_items: None::<&()>,
+            warnings: None::<&()>,
+        })?)
     }
 }
 
@@ -213,42 +226,45 @@ pub(super) fn handle_probe_custom_markers(
             min_bytes,
             true,
         );
-        let mapped: Vec<Value> = hits
+        let mapped: Vec<MarkerArtifactOut> = hits
             .into_iter()
-            .map(|h| {
-                json!({
-                    "ecosystem": h.ecosystem,
-                    "package": h.pkg_name,
-                    "path": h.path.display().to_string(),
-                    "logicalMb": ((h.logical_bytes as f64 / 1_048_576.0) * 10.0).round() / 10.0,
-                    "reclaimableMb": ((h.effective_reclaimable_bytes as f64 / 1_048_576.0) * 10.0).round() / 10.0,
-                    "ageDays": (h.age_days * 10.0).round() / 10.0,
-                    "casHardlinked": h.cas_hardlinked,
-                    "safeAuto": h.safe_auto,
-                    "protectedBy": h.protected_by,
-                    "reason": h.reason,
-                })
+            .map(|h| MarkerArtifactOut {
+                ecosystem: h.ecosystem,
+                package: h.pkg_name,
+                path: h.path.display().to_string(),
+                logical_mb: ((h.logical_bytes as f64 / 1_048_576.0) * 10.0).round() / 10.0,
+                reclaimable_mb: ((h.effective_reclaimable_bytes as f64 / 1_048_576.0) * 10.0)
+                    .round()
+                    / 10.0,
+                age_days: (h.age_days * 10.0).round() / 10.0,
+                cas_hardlinked: h.cas_hardlinked,
+                safe_auto: h.safe_auto,
+                protected_by: h.protected_by,
+                reason: h.reason,
             })
             .collect();
-        Ok(json!({
-            "ok": true,
-            "action": "probe_custom_markers",
-            "gcRootsProtected": gc_roots_cnt,
-            "customMarkerCount": current_pol.custom_project_markers.len(),
-            "count": mapped.len(),
-            "artifacts": mapped,
-        }))
+        let count = mapped.len();
+        Ok(maint_core::to_json_value(ProbeCustomMarkersReply {
+            ok: true,
+            supported: None,
+            action: "probe_custom_markers",
+            gc_roots_protected: Some(gc_roots_cnt),
+            custom_marker_count: current_pol.custom_project_markers.len(),
+            count,
+            artifacts: mapped,
+        })?)
     }
     #[cfg(not(windows))]
     {
         let _ = home;
-        Ok(json!({
-            "ok": true,
-            "supported": false,
-            "action": "probe_custom_markers",
-            "customMarkerCount": current_pol.custom_project_markers.len(),
-            "count": 0,
-            "artifacts": [],
-        }))
+        Ok(maint_core::to_json_value(ProbeCustomMarkersReply {
+            ok: true,
+            supported: Some(false),
+            action: "probe_custom_markers",
+            gc_roots_protected: None,
+            custom_marker_count: current_pol.custom_project_markers.len(),
+            count: 0,
+            artifacts: Vec::new(),
+        })?)
     }
 }

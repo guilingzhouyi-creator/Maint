@@ -2,9 +2,10 @@ use super::*;
 use crate::agent_ops::{build_capabilities_payload, build_daemon_status_payload};
 use crate::config::{config_domains, config_get, config_inventory, config_schema_summary};
 use maint_core::config::{OutPaths, Policy, expand_env_vars};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::Path;
 
+mod dto;
 mod prompts;
 mod telemetry;
 
@@ -156,12 +157,12 @@ pub(super) fn read_mcp_resource(
             };
             json_compact(
                 "zones",
-                &json!({
-                    "ok": true,
-                    "customCount": pol.registered_zones.len(),
-                    "effectiveCount": zones.len(),
-                    "zones": zones,
-                }),
+                &dto::ZonesResource {
+                    ok: true,
+                    custom_count: pol.registered_zones.len(),
+                    effective_count: zones.len(),
+                    zones: &zones,
+                },
             )
         }
         "maint://config/rules" => {
@@ -171,23 +172,24 @@ pub(super) fn read_mcp_resource(
             let rules = &pol.registered_rules;
             json_compact(
                 "rules",
-                &json!({
-                    "ok": true,
-                    "customCount": pol.registered_rules.len(),
-                    "effectiveCount": rules.len(),
-                    "rules": rules,
-                    "customAutogcCount": pol.registered_autogc_paths.len(),
-                    "autogcRules": pol.registered_autogc_paths,
-                }),
+                &dto::RulesResource {
+                    ok: true,
+                    custom_count: pol.registered_rules.len(),
+                    effective_count: rules.len(),
+                    rules: &rules,
+                    custom_autogc_count: pol.registered_autogc_paths.len(),
+                    autogc_rules: &pol.registered_autogc_paths,
+                },
             )
         }
         "maint://config/schema" => {
             let mut schema_val = cli_schema_fn.map_or_else(
                 || {
-                    json!({
-                        "ok": true,
-                        "tools": maint_protocol::project_open_bus_tools_cached(),
+                    maint_core::to_json_value(dto::SchemaFallbackResource {
+                        ok: true,
+                        tools: maint_protocol::project_open_bus_tools_cached(),
                     })
+                    .unwrap_or(Value::Null)
                 },
                 |f| f(None),
             );
@@ -210,23 +212,26 @@ pub(super) fn read_mcp_resource(
             );
             json_compact(
                 "extensions",
-                &json!({
-                    "ok": true,
-                    "agentAdapters": pol.agent_adapters,
-                    "effectiveAdaptersCount": effective_adapters.len(),
-                    "effectiveAdapterIds": effective_adapters.iter().map(|a| &a.id).collect::<Vec<_>>(),
-                    "customMeasures": pol.custom_measures,
-                    "customProjectMarkers": pol.custom_project_markers,
-                    "blindspotVendorSafelistExtra": pol.blindspot_vendor_safelist_extra,
-                    "devDriveSkipDirsExtra": pol.dev_drive_skip_dirs_extra,
-                    "components": {
-                        "memoryBridge": pol.memory_bridge,
-                        "contextGovernance": pol.context_governance,
-                        "inferenceGovernance": pol.inference_governance,
-                        "sessionGovernance": pol.session_governance,
-                        "telemetryDigest": obs.telemetry_digest,
-                    }
-                }),
+                &dto::ExtensionsResource {
+                    ok: true,
+                    agent_adapters: &pol.agent_adapters,
+                    effective_adapters_count: effective_adapters.len(),
+                    effective_adapter_ids: effective_adapters
+                        .iter()
+                        .map(|a| a.id.as_str())
+                        .collect(),
+                    custom_measures: &pol.custom_measures,
+                    custom_project_markers: &pol.custom_project_markers,
+                    blindspot_vendor_safelist_extra: &pol.blindspot_vendor_safelist_extra,
+                    dev_drive_skip_dirs_extra: &pol.dev_drive_skip_dirs_extra,
+                    components: dto::ExtensionsComponents {
+                        memory_bridge: &pol.memory_bridge,
+                        context_governance: &pol.context_governance,
+                        inference_governance: &pol.inference_governance,
+                        session_governance: &pol.session_governance,
+                        telemetry_digest: &obs.telemetry_digest,
+                    },
+                },
             )
         }
         "maint://runtime/daemons" => json_compact(
@@ -272,7 +277,11 @@ pub(super) fn read_mcp_resource(
             };
             json_compact(
                 "audit history",
-                &json!({ "ok": true, "count": rows.len(), "rows": rows }),
+                &dto::AuditHistoryResource {
+                    ok: true,
+                    count: rows.len(),
+                    rows: &rows,
+                },
             )
         }
         "maint://reports/autogc-latest" => {
@@ -298,11 +307,11 @@ pub(super) fn read_mcp_resource(
             let health = maint_observe::logs::build_log_health_snapshot(Some(out_dir), main_dir);
             json_compact(
                 "log health",
-                &json!({
-                    "ok": true,
-                    "schemaVersion": "1.0",
-                    "logHealth": health,
-                }),
+                &dto::LogHealthResource {
+                    ok: true,
+                    schema_version: "1.0",
+                    log_health: health,
+                },
             )
         }
         other if other == "maint://reports/logs" || other.starts_with("maint://reports/logs?") => {
@@ -323,15 +332,15 @@ pub(super) fn read_mcp_resource(
                 maint_observe::session_lifecycle::evaluate_session_lifecycle_due(out_dir, &pol);
             json_compact(
                 "session lifecycle",
-                &json!({
-                    "ok": true,
-                    "detectedPreset": pol.session_governance.detected_lifecycle_preset(),
-                    "lifecycleStatus": due,
-                    "sessionGovernance": pol.session_governance,
-                    "subagentGc": pol.session_governance.subagent_gc,
-                    "agentStorageGovernance": pol.agent_storage_governance,
-                    "memoryBridge": pol.memory_bridge,
-                }),
+                &dto::SessionLifecycleResource {
+                    ok: true,
+                    detected_preset: pol.session_governance.detected_lifecycle_preset(),
+                    lifecycle_status: due,
+                    session_governance: &pol.session_governance,
+                    subagent_gc: &pol.session_governance.subagent_gc,
+                    agent_storage_governance: &pol.agent_storage_governance,
+                    memory_bridge: &pol.memory_bridge,
+                },
             )
         }
         "maint://analytics/sessions-ir" => {
@@ -354,13 +363,13 @@ pub(super) fn read_mcp_resource(
             let paths = OutPaths::new(out_dir);
             json_compact(
                 "gateway-interop",
-                &json!({
-                    "ok": true,
-                    "sessionGovernance": pol.session_governance,
-                    "catalogPath": paths.sessions_catalog_sqlite().display().to_string(),
-                    "sessionsIrPath": paths.sessions_ir_jsonl().display().to_string(),
-                    "archivesDir": paths.session_archives_dir().display().to_string(),
-                }),
+                &dto::GatewayInteropResource {
+                    ok: true,
+                    session_governance: &pol.session_governance,
+                    catalog_path: paths.sessions_catalog_sqlite().display().to_string(),
+                    sessions_ir_path: paths.sessions_ir_jsonl().display().to_string(),
+                    archives_dir: paths.session_archives_dir().display().to_string(),
+                },
             )
         }
         "maint://releases/deployments" => {

@@ -1,3 +1,7 @@
+#[cfg(not(windows))]
+use super::doh_types::DohUnsupportedReply;
+#[cfg(windows)]
+use super::doh_types::{DohNudgeReply, DohStatusReply, WslPortProxyCleanupReply};
 #[cfg(windows)]
 use super::is_current_process_admin;
 #[cfg(windows)]
@@ -17,7 +21,9 @@ use maint_win32::doh::{
 };
 #[cfg(windows)]
 use maint_win32::sync::{NamedEvent, NamedMutex};
-use serde_json::{Value, json};
+#[cfg(windows)]
+use serde_json::Map;
+use serde_json::Value;
 #[cfg(windows)]
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -240,9 +246,15 @@ pub fn run_doh_service_action(
             }
             Ok(DohServiceResult {
                 exit_code: 0,
-                payload: (!quiet).then(
-                    || json!({"nudged": signaled, "admin": admin, "fallbackApplied": fallback_ran}),
-                ),
+                payload: (!quiet)
+                    .then(|| {
+                        maint_core::to_json_value(DohNudgeReply {
+                            nudged: signaled,
+                            admin,
+                            fallback_applied: fallback_ran,
+                        })
+                    })
+                    .transpose()?,
                 compact_default: true,
             })
         }
@@ -254,17 +266,17 @@ pub fn run_doh_service_action(
                 .and_then(|s| {
                     maint_core::from_json_bytes(maint_core::strip_utf8_bom(&s).as_bytes()).ok()
                 })
-                .unwrap_or_else(|| json!({}));
+                .unwrap_or_else(|| Value::Object(Map::new()));
             let default_sup = maint_core::platform_ports()
                 .profile
                 .default_supervisor_mutex();
             let sup_mutex = net_opt.map_or(default_sup, |n| n.profile.resolved_supervisor_mutex());
             Ok(DohServiceResult {
                 exit_code: 0,
-                payload: Some(json!({
-                    "supervisorAlive": NamedMutex::is_existing(sup_mutex),
-                    "dnsHealth": st,
-                })),
+                payload: Some(maint_core::to_json_value(DohStatusReply {
+                    supervisor_alive: NamedMutex::is_existing(sup_mutex),
+                    dns_health: st,
+                })?),
                 compact_default: false,
             })
         }
@@ -282,12 +294,12 @@ pub fn run_doh_service_action(
     let _ = (action, main_dir, out_dir, net_opt);
     Ok(DohServiceResult {
         exit_code: 0,
-        payload: Some(json!({
-            "ok": true,
-            "supported": false,
-            "platform": maint_core::platform_ports().identity.id,
-            "reason": "OS DoH guard requires native Windows network adapter",
-        })),
+        payload: Some(maint_core::to_json_value(DohUnsupportedReply {
+            ok: true,
+            supported: false,
+            platform: maint_core::platform_ports().identity.id,
+            reason: "OS DoH guard requires native Windows network adapter",
+        })?),
         compact_default: false,
     })
 }
@@ -365,19 +377,25 @@ pub fn cleanup_disabled_network_artifacts(
                 wsl_port,
                 &simulated.profile.supervisor_policy,
             );
-            port_proxy_cleanup_val = json!({
-                "port": wsl_port,
-                "elevated": true,
-                "cleanOrRemoved": ok,
-                "changed": changed,
-            });
+            port_proxy_cleanup_val = maint_core::to_json_value(WslPortProxyCleanupReply {
+                port: wsl_port,
+                elevated: true,
+                clean_or_removed: Some(ok),
+                changed: Some(changed),
+                delegated_to_sys_hot_reload: None,
+                manual_fallback: None,
+            })
+            .unwrap_or(Value::Null);
         } else {
-            port_proxy_cleanup_val = json!({
-                "port": wsl_port,
-                "elevated": false,
-                "delegatedToSysHotReload": true,
-                "manualFallback": "maint doh restore --full (Admin)",
-            });
+            port_proxy_cleanup_val = maint_core::to_json_value(WslPortProxyCleanupReply {
+                port: wsl_port,
+                elevated: false,
+                clean_or_removed: None,
+                changed: None,
+                delegated_to_sys_hot_reload: Some(true),
+                manual_fallback: Some("maint doh restore --full (Admin)"),
+            })
+            .unwrap_or(Value::Null);
         }
     }
     (

@@ -1,9 +1,72 @@
 use crate::args::{CliNetworkInitMode, PlanCliArgs};
 use crate::protocol::{CliGlobalCtx, CliOutputFormat, effective_output_format, print_value};
 use maint_core::capabilities::{NetworkInitMode, init_maint_home_with_network};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+#[derive(Serialize)]
+struct TelemetryDigestTogglePatch {
+    enabled: bool,
+    scheduled_weekly_digest: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct InitCliReply<'a, I: Serialize, C: Serialize, E: Serialize> {
+    ok: bool,
+    maint_home: String,
+    home_source: &'a str,
+    out_dir: String,
+    initialized: I,
+    capabilities: C,
+    discovered_extensions: Option<E>,
+}
+
+#[cfg(windows)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanStreamMeta<'a> {
+    command: &'static str,
+    plan_id: &'a str,
+    plan_path: String,
+    step_count: usize,
+}
+
+#[cfg(windows)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanStreamSummary<'a> {
+    ok: bool,
+    plan_id: &'a str,
+    plan_path: String,
+    step_count: usize,
+}
+
+#[cfg(windows)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanSummaryOnlyReply<'a> {
+    ok: bool,
+    plan_path: String,
+    plan_id: &'a str,
+    target: &'a str,
+    expires_at_utc: &'a str,
+    step_count: usize,
+    fingerprint_sha256: &'a str,
+    summary_only: bool,
+}
+
+#[cfg(windows)]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanFullReply<P: Serialize> {
+    ok: bool,
+    plan_path: String,
+    total_steps: usize,
+    plan: P,
+}
 
 pub(super) struct InitCliOpts<'a> {
     pub main_dir: &'a Path,
@@ -77,10 +140,10 @@ pub(super) fn cmd_init(opts: InitCliOpts<'_>) -> anyhow::Result<i32> {
             &lp_base,
             &[(
                 "/telemetryDigest",
-                json!({
-                    "enabled": enable_stats,
-                    "scheduled_weekly_digest": enable_stats,
-                }),
+                maint_core::to_json_value(TelemetryDigestTogglePatch {
+                    enabled: enable_stats,
+                    scheduled_weekly_digest: enable_stats,
+                })?,
             )],
             true,
         )?;
@@ -123,15 +186,15 @@ pub(super) fn cmd_init(opts: InitCliOpts<'_>) -> anyhow::Result<i32> {
     } else {
         None
     };
-    let payload = json!({
-        "ok": true,
-        "maintHome": main_dir.display().to_string(),
-        "homeSource": home_source,
-        "outDir": out_dir.display().to_string(),
-        "initialized": init_rep,
-        "capabilities": registry,
-        "discoveredExtensions": ext_rep,
-    });
+    let payload = maint_core::to_json_value(InitCliReply {
+        ok: true,
+        maint_home: main_dir.display().to_string(),
+        home_source,
+        out_dir: out_dir.display().to_string(),
+        initialized: init_rep,
+        capabilities: registry,
+        discovered_extensions: ext_rep,
+    })?;
     if !ctx.quiet {
         print_value(
             &payload,
@@ -210,44 +273,41 @@ pub(super) fn cmd_plan(
                 } else {
                     &plan.steps
                 };
-            crate::protocol::stream_ndjson_batch(
-                "plan",
-                &json!({
-                    "command": "plan",
-                    "planId": plan.plan_id,
-                    "planPath": saved_path.display().to_string(),
-                    "stepCount": total_steps,
-                }),
-                truncated_steps,
-                &json!({
-                    "ok": true,
-                    "planId": plan.plan_id,
-                    "planPath": saved_path.display().to_string(),
-                    "stepCount": total_steps,
-                }),
-            )?;
+            let meta_val = maint_core::to_json_value(PlanStreamMeta {
+                command: "plan",
+                plan_id: &plan.plan_id,
+                plan_path: saved_path.display().to_string(),
+                step_count: total_steps,
+            })?;
+            let sum_val = maint_core::to_json_value(PlanStreamSummary {
+                ok: true,
+                plan_id: &plan.plan_id,
+                plan_path: saved_path.display().to_string(),
+                step_count: total_steps,
+            })?;
+            crate::protocol::stream_ndjson_batch("plan", &meta_val, truncated_steps, &sum_val)?;
         } else {
             let out_val = if summary_only {
-                json!({
-                    "ok": true,
-                    "planPath": saved_path.display().to_string(),
-                    "planId": plan.plan_id,
-                    "target": plan.target,
-                    "expiresAtUtc": plan.expires_at_utc,
-                    "stepCount": total_steps,
-                    "fingerprintSha256": plan.fingerprint_sha256,
-                    "summaryOnly": true,
-                })
+                maint_core::to_json_value(PlanSummaryOnlyReply {
+                    ok: true,
+                    plan_path: saved_path.display().to_string(),
+                    plan_id: &plan.plan_id,
+                    target: &plan.target,
+                    expires_at_utc: &plan.expires_at_utc,
+                    step_count: total_steps,
+                    fingerprint_sha256: &plan.fingerprint_sha256,
+                    summary_only: true,
+                })?
             } else {
                 if let Some(limit) = max_steps {
                     plan.steps.truncate(limit);
                 }
-                json!({
-                    "ok": true,
-                    "planPath": saved_path.display().to_string(),
-                    "totalSteps": total_steps,
-                    "plan": plan,
-                })
+                maint_core::to_json_value(PlanFullReply {
+                    ok: true,
+                    plan_path: saved_path.display().to_string(),
+                    total_steps,
+                    plan,
+                })?
             };
             print_value(&out_val, out_fmt)?;
         }

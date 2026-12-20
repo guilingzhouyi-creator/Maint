@@ -1,10 +1,11 @@
+use super::dto::CatalogOverridesView;
 use maint_core::config::{CatalogOverridesDoc, LoggingPolicy, NetworkConfig, merge_json_overlay};
 use maint_core::config_plane::{ConfigDomainId, global_config_plane_pool};
 use maint_core::sync::read_json_no_bom;
-use maint_core::{HomePaths, MaintError, OutPaths, Policy, Result};
+use maint_core::{HomePaths, MaintError, OutPaths, Policy, Result, to_json_value};
 use maint_governance::{GovernancePresetId, SecurityGovernanceProfileV4};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
 pub const FILE_GOVERNANCE_PROFILE_JSON: &str = "governance-profile.json";
@@ -278,16 +279,17 @@ fn catalog_overrides_view_json(main_dir: &Path, ov_doc: &CatalogOverridesDoc) ->
     let net_enabled = global_config_plane_pool()
         .snapshot_for(main_dir)
         .is_ok_and(|s| s.network.profile.enabled);
-    json!({
-        "schema": ov_doc.schema,
-        "updated": ov_doc.updated,
-        "agentCatalog": ov_doc.apply_to_agent_catalog(),
-        "governanceMatrix": ov_doc.apply_to_governance_matrix(),
-        "elevationRegistry": ov_doc.apply_to_elevation_registry(net_enabled, main_dir),
-        "proxyStacks": ov_doc.proxy_stacks,
-        "portAppRules": ov_doc.port_app_rules,
-        "toolchainProbes": ov_doc.toolchain_probes,
+    to_json_value(CatalogOverridesView {
+        schema: ov_doc.schema,
+        updated: &ov_doc.updated,
+        agent_catalog: ov_doc.apply_to_agent_catalog(),
+        governance_matrix: ov_doc.apply_to_governance_matrix(),
+        elevation_registry: ov_doc.apply_to_elevation_registry(net_enabled, main_dir),
+        proxy_stacks: &ov_doc.proxy_stacks,
+        port_app_rules: &ov_doc.port_app_rules,
+        toolchain_probes: &ov_doc.toolchain_probes,
     })
+    .unwrap_or(Value::Null)
 }
 
 pub fn load_default_json(main_dir: &Path, target: ConfigTargetKind) -> Result<Value> {
@@ -335,7 +337,8 @@ pub fn load_base_json(
 }
 
 pub fn load_overlay_json(local_path: &Path) -> Result<Value> {
-    Ok(maint_core::config::read_optional_overlay(local_path)?.unwrap_or_else(|| json!({})))
+    Ok(maint_core::config::read_optional_overlay(local_path)?
+        .unwrap_or_else(|| Value::Object(Map::new())))
 }
 
 pub fn load_effective_target_json(

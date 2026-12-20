@@ -3,8 +3,39 @@ use super::tasks_dispatch::handle_tasks_control_action;
 use super::*;
 use crate::agent_ops::build_daemon_status_payload;
 use maint_core::ExecutionContext;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::{Map, Value};
 use std::path::Path;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DaemonReloadDryRunReply {
+    ok: bool,
+    dry_run: bool,
+    status: &'static str,
+    daemons: Value,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BusWakeDryRunReply<'a> {
+    ok: bool,
+    dry_run: bool,
+    would_wake: bool,
+    topic: &'a str,
+    reason: &'a str,
+    urgency: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScopeCheckReply<'a> {
+    ok: bool,
+    workspace_role: &'a str,
+    path: &'a str,
+    write_allowed: bool,
+    read_allowed: bool,
+}
 
 #[derive(Default)]
 struct DryApproveArgs {
@@ -77,10 +108,10 @@ pub(super) fn dispatch_control_plane(
     if action == "daemon.status" {
         let mut val = build_daemon_status_payload(main_dir, out_dir);
         if let Some(obj) = val.as_object_mut() {
-            obj.insert("ok".to_owned(), json!(true));
+            obj.insert("ok".to_owned(), Value::Bool(true));
             obj.insert(
                 "binaryStale".to_owned(),
-                json!(super::super::detect_running_binary_stale()),
+                Value::Bool(super::super::detect_running_binary_stale()),
             );
         }
         return Ok(val);
@@ -97,12 +128,12 @@ pub(super) fn dispatch_control_plane(
         let dry_run = a.dry_run.unwrap_or(ctx.default_dry_run);
         let approve = a.approve.unwrap_or(false);
         if dry_run || !approve {
-            return Ok(json!({
-                "ok": true,
-                "dryRun": true,
-                "status": "REQUIRES_APPROVE_AND_NO_DRYRUN",
-                "daemons": build_daemon_status_payload(main_dir, out_dir),
-            }));
+            return Ok(maint_core::to_json_value(DaemonReloadDryRunReply {
+                ok: true,
+                dry_run: true,
+                status: "REQUIRES_APPROVE_AND_NO_DRYRUN",
+                daemons: build_daemon_status_payload(main_dir, out_dir),
+            })?);
         }
         return Ok(crate::services::trigger_daemon_reload_and_verify(
             main_dir, out_dir,
@@ -189,14 +220,14 @@ pub(super) fn dispatch_control_plane(
             .and_then(Value::as_bool)
             .unwrap_or(!approve || ctx.default_dry_run);
         if dry_run {
-            return Ok(json!({
-                "ok": true,
-                "dryRun": true,
-                "wouldWake": true,
-                "topic": topic,
-                "reason": reason,
-                "urgency": urgency,
-            }));
+            return Ok(maint_core::to_json_value(BusWakeDryRunReply {
+                ok: true,
+                dry_run: true,
+                would_wake: true,
+                topic,
+                reason,
+                urgency,
+            })?);
         }
         return Ok(crate::services::emit_local_wake_event(
             main_dir,
@@ -215,13 +246,13 @@ pub(super) fn dispatch_control_plane(
             .filter(|s| !s.is_empty())
             .ok_or_else(|| DispatchErr::Protocol(-32602, "missing path".to_owned()))?;
         let allowed = ctx.workspace_role.allows_write_path(target_path);
-        return Ok(json!({
-            "ok": true,
-            "workspaceRole": ctx.workspace_role.as_str(),
-            "path": target_path,
-            "writeAllowed": allowed,
-            "readAllowed": true,
-        }));
+        return Ok(maint_core::to_json_value(ScopeCheckReply {
+            ok: true,
+            workspace_role: ctx.workspace_role.as_str(),
+            path: target_path,
+            write_allowed: allowed,
+            read_allowed: true,
+        })?);
     }
     if let Some(sub) = action.strip_prefix("governance.") {
         let is_ro = matches!(sub, "presets" | "inspect" | "plan_apply");
@@ -275,7 +306,10 @@ fn dispatch_peer_action(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| DispatchErr::Protocol(-32602, "missing tool".to_owned()))?;
-    let tool_args = args.get("toolArgs").cloned().unwrap_or_else(|| json!({}));
+    let tool_args = args
+        .get("toolArgs")
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
     let approve = args
         .get("approve")
         .and_then(Value::as_bool)

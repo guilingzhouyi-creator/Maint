@@ -12,8 +12,34 @@ use crate::agent_ops::{
     build_capabilities_payload, build_daemon_status_payload, resolve_setup_dir,
 };
 use maint_core::ExecutionContext;
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::Value;
 use std::path::{Path, PathBuf};
+
+#[derive(Serialize)]
+struct ExtensionsActionArg<'a> {
+    action: &'a str,
+}
+
+#[cfg(not(windows))]
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DocsVerifyUnsupportedReply {
+    ok: bool,
+    supported: bool,
+    failed_count: u64,
+    platform: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TokenLedgerReply<R: Serialize> {
+    ok: bool,
+    exists: bool,
+    ledger_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    report: Option<R>,
+}
 
 #[derive(Default)]
 struct InspectArgs {
@@ -93,12 +119,8 @@ pub(super) fn handle_observe_inspect(
                 format!("unknown maint_observe(inspect, target=extensions) inspectAction `{act}`"),
             ));
         }
-        return handlers_config::handle_maint_extensions(
-            &json!({ "action": act }),
-            main_dir,
-            out_dir,
-            true,
-        );
+        let ext_args = maint_core::to_json_value(ExtensionsActionArg { action: act })?;
+        return handlers_config::handle_maint_extensions(&ext_args, main_dir, out_dir, true);
     }
     dispatch_inspect_target(target, args, main_dir, out_dir, exec_ctx)
 }
@@ -122,10 +144,10 @@ fn dispatch_inspect_target(
         "daemons" => {
             let mut val = build_daemon_status_payload(main_dir, out_dir);
             if let Some(obj) = val.as_object_mut() {
-                obj.insert("ok".to_owned(), json!(true));
+                obj.insert("ok".to_owned(), Value::Bool(true));
                 obj.insert(
                     "binaryStale".to_owned(),
-                    json!(super::super::detect_running_binary_stale()),
+                    Value::Bool(super::super::detect_running_binary_stale()),
                 );
             }
             Ok(val)
@@ -150,29 +172,30 @@ fn dispatch_inspect_target(
                 if let Some(obj) = val.as_object_mut() {
                     let failed = obj.get("failedCount").and_then(Value::as_u64).unwrap_or(0);
                     obj.entry("ok".to_owned())
-                        .or_insert_with(|| json!(failed == 0));
+                        .or_insert_with(|| Value::Bool(failed == 0));
                 }
                 Ok(val)
             }
             #[cfg(not(windows))]
             {
                 let _ = sdir;
-                Ok(json!({
-                    "ok": true,
-                    "supported": false,
-                    "failedCount": 0,
-                    "platform": maint_core::platform_ports().identity.id,
-                }))
+                Ok(maint_core::to_json_value(DocsVerifyUnsupportedReply {
+                    ok: true,
+                    supported: false,
+                    failed_count: 0,
+                    platform: maint_core::platform_ports().identity.id,
+                })?)
             }
         }
         "token_ledger" => {
             let db_p = maint_sessions::usage_ledger::usage_ledger_db_path(out_dir);
             if !db_p.is_file() {
-                return Ok(json!({
-                    "ok": true,
-                    "exists": false,
-                    "ledgerPath": db_p.display().to_string(),
-                }));
+                return Ok(maint_core::to_json_value(TokenLedgerReply::<()> {
+                    ok: true,
+                    exists: false,
+                    ledger_path: db_p.display().to_string(),
+                    report: None,
+                })?);
             }
             let con = maint_sessions::usage_ledger::open_ledger_readonly(&db_p)?;
             let built = maint_sessions::usage_ledger::build_token_analytics(
@@ -185,12 +208,12 @@ fn dispatch_inspect_target(
                 },
                 None,
             )?;
-            Ok(json!({
-                "ok": true,
-                "exists": true,
-                "ledgerPath": db_p.display().to_string(),
-                "report": built.report,
-            }))
+            Ok(maint_core::to_json_value(TokenLedgerReply {
+                ok: true,
+                exists: true,
+                ledger_path: db_p.display().to_string(),
+                report: Some(built.report),
+            })?)
         }
         "net" => invoke_typed_ctx(args, main_dir, out_dir, exec_net_verify),
         "doh_status" => {
