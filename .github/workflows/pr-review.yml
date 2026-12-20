@@ -191,7 +191,8 @@ jobs:
           $gateRc = $LASTEXITCODE
           $revRc = 0
           if (-not [string]::IsNullOrWhiteSpace($env:BASE_REF)) {
-            git fetch origin $env:BASE_REF --depth=1 | Out-Null
+            # Checkout uses fetch-depth: 0; avoid --depth=1 which grafts origin/<base> and breaks merge-base ranges.
+            git fetch --no-tags origin $env:BASE_REF | Out-Null
             .\target\release-dev\maint-dev.exe review --base "origin/$($env:BASE_REF)" --sarif review-results.sarif --md review-summary.md --format json | Out-Null
             $revRc = $LASTEXITCODE
           }
@@ -206,7 +207,9 @@ jobs:
           }
           $rangeOut = @()
           if (-not [string]::IsNullOrWhiteSpace($env:PR_BASE_SHA) -and -not [string]::IsNullOrWhiteSpace($env:PR_HEAD_SHA)) {
-            $rangeOut = .\target\release-dev\maint-dev.exe changelog lint-commit --mode commit --range "$($env:PR_BASE_SHA)..$($env:PR_HEAD_SHA)" --format human 2>&1
+            $mergeBase = (git merge-base $env:PR_BASE_SHA $env:PR_HEAD_SHA 2>$null | Select-Object -First 1)
+            $rangeStart = if (-not [string]::IsNullOrWhiteSpace($mergeBase)) { $mergeBase.Trim() } else { $env:PR_BASE_SHA }
+            $rangeOut = .\target\release-dev\maint-dev.exe changelog lint-commit --mode commit --range "$rangeStart..$($env:PR_HEAD_SHA)" --format human 2>&1
             if ($LASTEXITCODE -ne 0) {
               $specRc = $LASTEXITCODE
               Write-Output ($rangeOut -join "`n")
