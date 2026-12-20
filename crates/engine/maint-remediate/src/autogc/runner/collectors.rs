@@ -1,4 +1,7 @@
 use super::preflight::AutoGcScanCtx;
+use super::report_types::{
+    DormantMeta, EcosystemRemoveMeta, OrphanMeta, RustSurgicalMeta, SccacheMeta, to_val,
+};
 use super::{AutoGcCandidate, AutoGcOpts};
 use crate::autogc::ecosystem::{GcRootsIndex, evaluate_ecosystem_artifacts_with_projects};
 use crate::autogc::git_probe::scan_git_repositories_for_autogc;
@@ -10,7 +13,6 @@ use crate::autogc::scanners::{
 use maint_core::config::{AutoGcCfg, Policy};
 use maint_core::math::round_n;
 use maint_win32::filesystem_ntfs::get_dir_stats_kernel_simple;
-use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -183,12 +185,12 @@ fn collect_isolated_target_candidates(
             } else {
                 maint_core::config::catalog::ACTION_KIND_REMOVE_DIR
             },
-            action_meta: json!({
-                "parent": hit.parent.display().to_string(),
-                "idleHours": round_n(hit.idle_hours, 1),
-                "isEmpty": hit.is_empty,
-                "totalIsolatedBytes": scan.total_bytes,
-                "totalWarnTriggered": scan.total_warn_triggered,
+            action_meta: to_val(&OrphanMeta {
+                parent: hit.parent.display().to_string(),
+                idle_hours: round_n(hit.idle_hours, 1),
+                is_empty: hit.is_empty,
+                total_isolated_bytes: scan.total_bytes,
+                total_warn_triggered: scan.total_warn_triggered,
             }),
         }));
     }
@@ -267,13 +269,13 @@ pub(super) fn collect_sccache_candidate(
                 sc_victims.len()
             ),
             action_kind: maint_core::config::catalog::ACTION_KIND_TRIM_SCCACHE_LRU,
-            action_meta: json!({
-                "capGb": sccache_cap,
-                "targetDir": sccache_dir.display().to_string(),
-                "minAgeHours": min_age_h,
-                "pathCount": sc_victims.len(),
-                "samplePaths": samples,
-                "sidecarRef": format!("autogc-paths.json#{id}"),
+            action_meta: to_val(&SccacheMeta {
+                cap_gb: sccache_cap,
+                target_dir: sccache_dir.display().to_string(),
+                min_age_hours: min_age_h,
+                path_count: sc_victims.len(),
+                sample_paths: &samples,
+                sidecar_ref: format!("autogc-paths.json#{id}"),
             }),
         }));
     }
@@ -311,7 +313,10 @@ fn collect_dormant_and_ecosystem_candidates(
                     d.dt.to_date_z()
                 ),
                 action_kind: maint_core::config::catalog::ACTION_KIND_NONE,
-                action_meta: json!({ "scope": d.scope, "ageDays": d.age_days }),
+                action_meta: to_val(&DormantMeta {
+                    scope: d.scope,
+                    age_days: d.age_days,
+                }),
             }));
         }
     }
@@ -408,24 +413,24 @@ fn collect_dormant_and_ecosystem_candidates(
                     maint_core::config::catalog::ACTION_KIND_REMOVE_DIR
                 },
                 action_meta: if is_rust_surgical {
-                    json!({
-                        "ecosystem": h.ecosystem,
-                        "package": h.pkg_name,
-                        "ageDays": h.age_days,
-                        "capMb": eff_autogc.resolved_cargo_cap_mb(&ctx.watermark),
-                        "days": (eff_autogc.resolved_dormant_min_age_days().round() as u64).max(7),
-                        "forceSweep": h.age_days >= eff_autogc.resolved_dormant_min_age_days(),
-                        "preserveBinaries": eff_autogc.preserve_cargo_binaries,
-                        "keepIncremental": eff_autogc.resolved_cargo_incremental_keep_sessions(),
-                        "protectedBy": h.protected_by,
+                    to_val(&RustSurgicalMeta {
+                        ecosystem: h.ecosystem,
+                        package: &h.pkg_name,
+                        age_days: h.age_days,
+                        cap_mb: eff_autogc.resolved_cargo_cap_mb(&ctx.watermark),
+                        days: (eff_autogc.resolved_dormant_min_age_days().round() as u64).max(7),
+                        force_sweep: h.age_days >= eff_autogc.resolved_dormant_min_age_days(),
+                        preserve_binaries: eff_autogc.preserve_cargo_binaries,
+                        keep_incremental: eff_autogc.resolved_cargo_incremental_keep_sessions(),
+                        protected_by: &h.protected_by,
                     })
                 } else {
-                    json!({
-                        "ecosystem": h.ecosystem,
-                        "package": h.pkg_name,
-                        "ageDays": h.age_days,
-                        "casHardlinked": h.cas_hardlinked,
-                        "protectedBy": h.protected_by,
+                    to_val(&EcosystemRemoveMeta {
+                        ecosystem: h.ecosystem,
+                        package: &h.pkg_name,
+                        age_days: h.age_days,
+                        cas_hardlinked: h.cas_hardlinked,
+                        protected_by: &h.protected_by,
                     })
                 },
             }));

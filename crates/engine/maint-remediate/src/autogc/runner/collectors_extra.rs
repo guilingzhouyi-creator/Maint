@@ -1,6 +1,7 @@
 use super::AutoGcOpts;
 use super::collectors::CollectedCandidates;
 use super::preflight::AutoGcScanCtx;
+use super::report_types::{PlanQuarantineMeta, SidecarCountMeta, TargetDirMeta, VhdxMeta, to_val};
 use crate::autogc::rules::{CandidateSpec, build_candidate};
 use crate::autogc::scanners::prune_gradle_old_versions;
 use maint_core::UtcTimestamp;
@@ -15,7 +16,7 @@ use maint_core::config::catalog::{
 use maint_core::config::{AutoGcCfg, Policy, or_pos_usize};
 use maint_core::math::round_n;
 use maint_win32::filesystem_ntfs::get_dir_stats_kernel_simple;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 pub(super) use super::collectors_wof::collect_cold_wof_and_sparse;
@@ -60,9 +61,9 @@ pub(super) fn collect_blindspot_candidates(
                 locked: false,
                 reason: format!("可淘汰 {} 个历史 Gradle wrapper 发行目录", gr_victims.len()),
                 action_kind: ACTION_KIND_REMOVE_PATHS_SIDECAR,
-                action_meta: json!({
-                    "pathCount": gr_victims.len(),
-                    "sidecarRef": format!("autogc-paths.json#{id}")
+                action_meta: to_val(&SidecarCountMeta {
+                    path_count: gr_victims.len(),
+                    sidecar_ref: format!("autogc-paths.json#{id}"),
                 }),
             }));
         }
@@ -158,9 +159,9 @@ fn collect_dedup_candidates(
                         } else {
                             ACTION_KIND_NTFS_IMMUTABLE_HARDLINK
                         },
-                        action_meta: json!({
-                            "pathCount": count,
-                            "sidecarRef": format!("autogc-paths.json#{id}")
+                        action_meta: to_val(&SidecarCountMeta {
+                            path_count: count,
+                            sidecar_ref: format!("autogc-paths.json#{id}"),
                         }),
                     }));
                 }
@@ -214,11 +215,11 @@ fn collect_vhdx_candidates(ctx: &AutoGcScanCtx, policy: &Policy, state: &mut Col
                 "手动确认项: 可在 `wsl --shutdown` 后执行稀疏打洞 / Optimize-VHD 收缩".to_owned()
             },
             action_kind: ACTION_KIND_VHDX_COMPACT,
-            action_meta: json!({
-                "kind": kind_lbl,
-                "physicalGb": round_n(phy_b as f64 / 1_073_741_824.0, 2),
-                "allocatedBytes": alloc_sum,
-                "tier": ACCESS_TIER_ELEVATED_BATCH,
+            action_meta: to_val(&VhdxMeta {
+                kind: kind_lbl,
+                physical_gb: round_n(phy_b as f64 / 1_073_741_824.0, 2),
+                allocated_bytes: alloc_sum,
+                tier: ACCESS_TIER_ELEVATED_BATCH,
             }),
         }));
     }
@@ -342,7 +343,9 @@ pub(super) fn collect_ai_agent_log_candidates(
                     locked: false,
                     reason: format!("已停用工具日志(最近写入: {})", dt.to_date_z()),
                     action_kind: ACTION_KIND_REMOVE_DIR,
-                    action_meta: json!({ "targetDir": log_dir.display().to_string() }),
+                    action_meta: to_val(&TargetDirMeta {
+                        target_dir: log_dir.display().to_string(),
+                    }),
                 }));
             }
         }
@@ -379,10 +382,10 @@ pub(super) fn collect_expired_plan_quarantine_candidates(
                 ttl_days, item.age_days, item.mb
             ),
             action_kind: ACTION_KIND_REMOVE_DIR,
-            action_meta: json!({
-                "planId": item.plan_id,
-                "ageDays": item.age_days,
-                "ttlDays": ttl_days,
+            action_meta: to_val(&PlanQuarantineMeta {
+                plan_id: &item.plan_id,
+                age_days: item.age_days,
+                ttl_days,
             }),
         }));
     }
@@ -408,7 +411,7 @@ pub(super) fn hydrate_cached_zone_candidates(ctx: &AutoGcScanCtx, state: &mut Co
                 {
                     meta_obj.insert(
                         "sidecarRef".to_owned(),
-                        json!(format!("autogc-paths.json#{new_id}")),
+                        Value::String(format!("autogc-paths.json#{new_id}")),
                     );
                 }
             }

@@ -2,6 +2,7 @@
 
 use maint_core::{OutPaths, now_iso_utc};
 use maint_observe::telemetry_digest::read_push_stream_since;
+use serde::Serialize;
 use std::path::Path;
 
 pub struct PipeClientSession {
@@ -9,17 +10,76 @@ pub struct PipeClientSession {
     pub last_seq: u64,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PipeErrorFrame<'a> {
+    schema: &'static str,
+    op: &'static str,
+    ok: bool,
+    error_code: &'a str,
+    message: &'a str,
+    ts: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PipePongFrame<'a> {
+    schema: &'static str,
+    op: &'static str,
+    ok: bool,
+    trace_id: &'a str,
+    latest_seq: u64,
+    ts: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PipeSubscribedFrame<'a> {
+    schema: &'static str,
+    op: &'static str,
+    ok: bool,
+    trace_id: &'a str,
+    types: &'a [String],
+    since: u64,
+    latest_seq: u64,
+    ts: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PipeReplayedFrame<'a> {
+    schema: &'static str,
+    op: &'static str,
+    ok: bool,
+    trace_id: &'a str,
+    last_seq: u64,
+    latest_seq: u64,
+    ts: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PipeQueryResultFrame<'a> {
+    schema: &'static str,
+    op: &'static str,
+    ok: bool,
+    target: &'a str,
+    trace_id: &'a str,
+    result: serde_json::Value,
+    ts: String,
+}
+
 fn pipe_error_frame(code: &str, msg: &str) -> String {
     let clean = maint_core::redact_text_cow(msg);
-    serde_json::json!({
-        "schema": "maint.pipe.ctrl.v1",
-        "op": "error",
-        "ok": false,
-        "errorCode": code,
-        "message": clean.as_ref(),
-        "ts": now_iso_utc(),
+    serde_json::to_string(&PipeErrorFrame {
+        schema: "maint.pipe.ctrl.v1",
+        op: "error",
+        ok: false,
+        error_code: code,
+        message: clean.as_ref(),
+        ts: now_iso_utc(),
     })
-    .to_string()
+    .unwrap_or_default()
 }
 
 pub fn handle_pipe_inbound_command(
@@ -49,15 +109,15 @@ pub fn handle_pipe_inbound_command(
     let _scope = maint_core::TraceScope::enter(&trace_id, None);
     match op {
         "ping" => vec![
-            serde_json::json!({
-                "schema": "maint.pipe.ctrl.v1",
-                "op": "pong",
-                "ok": true,
-                "traceId": trace_id,
-                "latestSeq": latest_seq,
-                "ts": now_iso_utc(),
+            serde_json::to_string(&PipePongFrame {
+                schema: "maint.pipe.ctrl.v1",
+                op: "pong",
+                ok: true,
+                trace_id: &trace_id,
+                latest_seq,
+                ts: now_iso_utc(),
             })
-            .to_string(),
+            .unwrap_or_default(),
         ],
         "subscribe" => {
             sess.filter_types.clear();
@@ -72,17 +132,17 @@ pub fn handle_pipe_inbound_command(
                 sess.last_seq = since.min(latest_seq);
             }
             vec![
-                serde_json::json!({
-                    "schema": "maint.pipe.ctrl.v1",
-                    "op": "subscribed",
-                    "ok": true,
-                    "traceId": trace_id,
-                    "types": &sess.filter_types,
-                    "since": sess.last_seq,
-                    "latestSeq": latest_seq,
-                    "ts": now_iso_utc(),
+                serde_json::to_string(&PipeSubscribedFrame {
+                    schema: "maint.pipe.ctrl.v1",
+                    op: "subscribed",
+                    ok: true,
+                    trace_id: &trace_id,
+                    types: &sess.filter_types,
+                    since: sess.last_seq,
+                    latest_seq,
+                    ts: now_iso_utc(),
                 })
-                .to_string(),
+                .unwrap_or_default(),
             ]
         }
         "replay" => {
@@ -110,16 +170,16 @@ pub fn handle_pipe_inbound_command(
                 sess.last_seq = sess.last_seq.max(ev.maintseq);
             }
             out.push(
-                serde_json::json!({
-                    "schema": "maint.pipe.ctrl.v1",
-                    "op": "replayed",
-                    "ok": true,
-                    "traceId": trace_id,
-                    "lastSeq": sess.last_seq,
-                    "latestSeq": latest_seq,
-                    "ts": now_iso_utc(),
+                serde_json::to_string(&PipeReplayedFrame {
+                    schema: "maint.pipe.ctrl.v1",
+                    op: "replayed",
+                    ok: true,
+                    trace_id: &trace_id,
+                    last_seq: sess.last_seq,
+                    latest_seq,
+                    ts: now_iso_utc(),
                 })
-                .to_string(),
+                .unwrap_or_default(),
             );
             out
         }
@@ -207,16 +267,16 @@ pub fn handle_pipe_inbound_command(
                 }
             };
             vec![
-                serde_json::json!({
-                    "schema": "maint.pipe.ctrl.v1",
-                    "op": "queryResult",
-                    "ok": true,
-                    "target": target,
-                    "traceId": trace_id,
-                    "result": result_val,
-                    "ts": now_iso_utc(),
+                serde_json::to_string(&PipeQueryResultFrame {
+                    schema: "maint.pipe.ctrl.v1",
+                    op: "queryResult",
+                    ok: true,
+                    target,
+                    trace_id: &trace_id,
+                    result: result_val,
+                    ts: now_iso_utc(),
                 })
-                .to_string(),
+                .unwrap_or_default(),
             ]
         }
         other => vec![pipe_error_frame(

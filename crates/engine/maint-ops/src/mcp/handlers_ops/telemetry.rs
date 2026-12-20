@@ -1,7 +1,10 @@
 use super::super::*;
 use super::sessions_provider::SqlSessionLedgerProvider;
+use super::telemetry_types::ReportsArgs;
+#[cfg(feature = "telemetry-digest")]
+use super::telemetry_types::{DigestArtifactsOut, DigestDisabledReply, DigestSectionReply};
 use crate::mcp::parse_typed_args;
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::path::Path;
 
 #[cfg(feature = "telemetry-digest")]
@@ -17,65 +20,6 @@ use maint_observe::telemetry_digest::{
     DigestWindowQuery, build_otlp_metrics_json, build_telemetry_digest_report,
     render_openmetrics_1_0,
 };
-
-#[derive(Default)]
-struct ReportsArgs {
-    kind: Option<String>,
-    section: Option<String>,
-    limit: Option<u64>,
-    hours: Option<i64>,
-    compact: Option<bool>,
-    domain: Option<String>,
-    level: Option<String>,
-    component: Option<String>,
-    op_id: Option<String>,
-    trace_id: Option<String>,
-    scope: Option<String>,
-    include_external: Option<bool>,
-    include_live: Option<bool>,
-    sync_history: Option<bool>,
-    query: Option<String>,
-    agent: Option<String>,
-    window: Option<String>,
-    days: Option<f64>,
-    from_utc: Option<String>,
-    to_utc: Option<String>,
-    bucket: Option<String>,
-    tz_offset_minutes: Option<i64>,
-    refresh: Option<bool>,
-    push: Option<bool>,
-}
-
-impl FromJsonArgs for ReportsArgs {
-    fn from_json_args(a: &JsonArgs<'_>) -> std::result::Result<Self, DispatchErr> {
-        Ok(Self {
-            kind: a.opt_str("kind")?,
-            section: a.opt_str("section")?,
-            limit: a.opt_u64("limit")?,
-            hours: a.opt_i64("hours")?,
-            compact: a.opt_bool("compact")?,
-            domain: a.opt_str("domain")?,
-            level: a.opt_str("level")?,
-            component: a.opt_str("component")?,
-            op_id: a.opt_str("opId")?,
-            trace_id: a.opt_str("traceId")?,
-            scope: a.opt_str("scope")?,
-            include_external: a.opt_bool("includeExternal")?,
-            include_live: a.opt_bool("includeLive")?,
-            sync_history: a.opt_bool("syncHistory")?,
-            query: a.opt_str("query")?,
-            agent: a.opt_str("agent")?,
-            window: a.opt_str("window")?,
-            days: a.opt_f64("days")?,
-            from_utc: a.opt_str("fromUtc")?,
-            to_utc: a.opt_str("toUtc")?,
-            bucket: a.opt_str("bucket")?,
-            tz_offset_minutes: a.opt_i64("tzOffsetMinutes")?,
-            refresh: a.opt_bool("refresh")?,
-            push: a.opt_bool("push")?,
-        })
-    }
-}
 
 pub(in crate::mcp) fn handle_maint_reports(
     args: &Value,
@@ -150,12 +94,12 @@ fn handle_digest_report(
             .map(|s| (*s.observability).clone())
             .unwrap_or_default();
         if !obs.telemetry_digest.enabled {
-            return Ok(json!({
-                "ok": true,
-                "enabled": false,
-                "skipped": true,
-                "reason": "telemetry_digest_disabled",
-            }));
+            return Ok(maint_core::to_json_value(DigestDisabledReply {
+                ok: true,
+                enabled: false,
+                skipped: true,
+                reason: "telemetry_digest_disabled",
+            })?);
         }
         if section == "schema" && !obs.telemetry_digest.schema_discovery_enabled {
             return Err(DispatchErr::Protocol(
@@ -163,30 +107,16 @@ fn handle_digest_report(
                 "telemetry schema discovery is disabled in logging-policy".to_owned(),
             ));
         }
-        let window = parsed
-            .window
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let from_utc = parsed
-            .from_utc
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let to_utc = parsed
-            .to_utc
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let bucket = parsed
-            .bucket
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let non_empty = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let window = non_empty(&parsed.window);
+        let from_utc = non_empty(&parsed.from_utc);
+        let to_utc = non_empty(&parsed.to_utc);
+        let bucket = non_empty(&parsed.bucket);
         let tz_offset_minutes = parsed.tz_offset_minutes.and_then(|v| i32::try_from(v).ok());
         let refresh = parsed.refresh.unwrap_or(false);
         let push_requested = parsed.push.unwrap_or(false);
@@ -255,72 +185,142 @@ fn handle_digest_report(
         };
         let d = built.digest;
         let mut res = match section {
-            "kpis" => json!({
-                "ok": true,
-                "schemaVersion": d.schema_version,
-                "generatedAtUtc": d.generated_at_utc,
-                "window": d.window,
-                "kpis": d.kpis,
-            }),
-            "curves" => json!({
-                "ok": true,
-                "generatedAtUtc": d.generated_at_utc,
-                "window": d.window,
-                "curves": d.curves,
-            }),
-            "domains" => json!({
-                "ok": true,
-                "generatedAtUtc": d.generated_at_utc,
-                "window": d.window,
-                "domains": d.domains,
-            }),
-            "insights" => json!({
-                "ok": true,
-                "generatedAtUtc": d.generated_at_utc,
-                "window": d.window,
-                "insights": d.insights,
-            }),
-            "openmetrics" => json!({
-                "ok": true,
-                "contentType": "application/openmetrics-text; version=1.0.0; charset=utf-8",
-                "generatedAtUtc": d.generated_at_utc,
-                "window": d.window,
-                "openmetrics": render_openmetrics_1_0(&d),
-            }),
-            "otlp" => json!({
-                "ok": true,
-                "contentType": "application/json",
-                "generatedAtUtc": d.generated_at_utc,
-                "window": d.window,
-                "otlp": build_otlp_metrics_json(&d),
-            }),
-            "schema" => json!({
-                "ok": true,
-                "schema": maint_observe::telemetry_digest::telemetry_json_schema_2020_12_raw(),
-            }),
+            "kpis" => maint_core::to_json_value(DigestSectionReply {
+                ok: true,
+                schema_version: Some(d.schema_version.as_str()),
+                content_type: None,
+                generated_at_utc: Some(d.generated_at_utc.as_str()),
+                window: Some(&d.window),
+                kpis: Some(&d.kpis),
+                curves: None::<()>,
+                domains: None::<()>,
+                insights: None::<()>,
+                openmetrics: None,
+                otlp: None,
+                schema: None,
+                artifacts: None,
+            })?,
+            "curves" => maint_core::to_json_value(DigestSectionReply {
+                ok: true,
+                schema_version: None,
+                content_type: None,
+                generated_at_utc: Some(d.generated_at_utc.as_str()),
+                window: Some(&d.window),
+                kpis: None::<()>,
+                curves: Some(&d.curves),
+                domains: None::<()>,
+                insights: None::<()>,
+                openmetrics: None,
+                otlp: None,
+                schema: None,
+                artifacts: None,
+            })?,
+            "domains" => maint_core::to_json_value(DigestSectionReply {
+                ok: true,
+                schema_version: None,
+                content_type: None,
+                generated_at_utc: Some(d.generated_at_utc.as_str()),
+                window: Some(&d.window),
+                kpis: None::<()>,
+                curves: None::<()>,
+                domains: Some(&d.domains),
+                insights: None::<()>,
+                openmetrics: None,
+                otlp: None,
+                schema: None,
+                artifacts: None,
+            })?,
+            "insights" => maint_core::to_json_value(DigestSectionReply {
+                ok: true,
+                schema_version: None,
+                content_type: None,
+                generated_at_utc: Some(d.generated_at_utc.as_str()),
+                window: Some(&d.window),
+                kpis: None::<()>,
+                curves: None::<()>,
+                domains: None::<()>,
+                insights: Some(&d.insights),
+                openmetrics: None,
+                otlp: None,
+                schema: None,
+                artifacts: None,
+            })?,
+            "openmetrics" => maint_core::to_json_value(DigestSectionReply {
+                ok: true,
+                schema_version: None,
+                content_type: Some("application/openmetrics-text; version=1.0.0; charset=utf-8"),
+                generated_at_utc: Some(d.generated_at_utc.as_str()),
+                window: Some(&d.window),
+                kpis: None::<()>,
+                curves: None::<()>,
+                domains: None::<()>,
+                insights: None::<()>,
+                openmetrics: Some(render_openmetrics_1_0(&d)),
+                otlp: None,
+                schema: None,
+                artifacts: None,
+            })?,
+            "otlp" => maint_core::to_json_value(DigestSectionReply {
+                ok: true,
+                schema_version: None,
+                content_type: Some("application/json"),
+                generated_at_utc: Some(d.generated_at_utc.as_str()),
+                window: Some(&d.window),
+                kpis: None::<()>,
+                curves: None::<()>,
+                domains: None::<()>,
+                insights: None::<()>,
+                openmetrics: None,
+                otlp: Some(build_otlp_metrics_json(&d)),
+                schema: None,
+                artifacts: None,
+            })?,
+            "schema" => maint_core::to_json_value(DigestSectionReply {
+                ok: true,
+                schema_version: None,
+                content_type: None,
+                generated_at_utc: None,
+                window: None::<()>,
+                kpis: None::<()>,
+                curves: None::<()>,
+                domains: None::<()>,
+                insights: None::<()>,
+                openmetrics: None,
+                otlp: None,
+                schema: Some(maint_observe::telemetry_digest::telemetry_json_schema_2020_12_raw()),
+                artifacts: None,
+            })?,
             "all" => {
                 let mut v = serialize_tool_result(d)?;
                 if let Some(obj) = v.as_object_mut() {
-                    obj.entry("ok".to_owned()).or_insert_with(|| json!(true));
+                    obj.entry("ok".to_owned()).or_insert(Value::Bool(true));
                 }
                 v
             }
-            _ => json!({
-                "ok": true,
-                "schemaVersion": d.schema_version,
-                "generatedAtUtc": d.generated_at_utc,
-                "window": d.window,
-                "kpis": d.kpis,
-                "curves": d.curves,
-                "insights": d.insights,
-                "artifacts": {
-                    "jsonPath": d.artifacts.json,
-                    "openmetricsPath": d.artifacts.openmetrics,
-                    "otlpJsonPath": d.artifacts.otlp_json,
-                    "historyJsonl": d.artifacts.history_jsonl,
-                    "pushStreamPath": OutPaths::new(out_dir).telemetry_push_stream_jsonl().display().to_string(),
-                }
-            }),
+            _ => maint_core::to_json_value(DigestSectionReply {
+                ok: true,
+                schema_version: Some(d.schema_version.as_str()),
+                content_type: None,
+                generated_at_utc: Some(d.generated_at_utc.as_str()),
+                window: Some(&d.window),
+                kpis: Some(&d.kpis),
+                curves: Some(&d.curves),
+                domains: None::<()>,
+                insights: Some(&d.insights),
+                openmetrics: None,
+                otlp: None,
+                schema: None,
+                artifacts: Some(DigestArtifactsOut {
+                    json_path: d.artifacts.json,
+                    openmetrics_path: d.artifacts.openmetrics,
+                    otlp_json_path: d.artifacts.otlp_json,
+                    history_jsonl: d.artifacts.history_jsonl,
+                    push_stream_path: OutPaths::new(out_dir)
+                        .telemetry_push_stream_jsonl()
+                        .display()
+                        .to_string(),
+                }),
+            })?,
         };
         if let (Some(po), Some(obj)) = (push_outcome, res.as_object_mut()) {
             obj.insert("pushOutcome".to_owned(), po);

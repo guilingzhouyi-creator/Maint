@@ -1,8 +1,27 @@
 use super::collectors::alloc_gc_id;
 use super::preflight::{AutoGcScanCtx, dev_used_gb_from_list};
-use super::{
-    AutoGcCandidate, AutoGcExecutedEntry, AutoGcOpts, AutoGcReport, dev_vol_free_from_list,
-    dev_vol_size_from_list,
+use super::{AutoGcCandidate, AutoGcExecutedEntry, AutoGcOpts, AutoGcReport};
+use maint_win32::filesystem_ntfs::VolumeSpaceInfo;
+
+pub(super) fn dev_vol_size_from_list(vols: &[VolumeSpaceInfo], drive: &str) -> Option<f64> {
+    let want = drive.trim_end_matches(['\\', '/']);
+    vols.iter()
+        .find(|v| {
+            v.drive
+                .trim_end_matches(['\\', '/'])
+                .eq_ignore_ascii_case(want)
+        })
+        .map(|v| v.size_gb)
+}
+
+pub(super) fn dev_vol_free_from_list(vols: &[VolumeSpaceInfo], drv: &str) -> Option<f64> {
+    vols.iter()
+        .find(|v| v.drive.eq_ignore_ascii_case(drv))
+        .map(|v| v.free_gb)
+}
+use super::report_types::{
+    AutoGcActiveProcesses, AutoGcDrives, AutoGcPreScanSummary, AutoGcSummary, AutoGcTimingsMs,
+    AutoGcTriage, CustomMeasureMeta, WslActionMeta, to_val,
 };
 use crate::autogc::executors::ExecOutcome;
 use crate::autogc::scanners::evaluate_dev_watermark;
@@ -16,7 +35,7 @@ use maint_core::sync::write_atomic_utf8;
 use maint_observe::context_telemetry::invoke_context_audit;
 use maint_observe::storage_reclaim::ReclaimLedgerItem;
 use maint_win32::filesystem_ntfs::{query_drive_free_gb, query_fixed_volumes};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
@@ -82,7 +101,9 @@ pub(super) fn append_wsl_and_custom_executions(
                     soft_locked: false,
                     reason: act.note,
                     action_kind: "WslSafeClean".to_owned(),
-                    action_meta: json!({ "distro": wsl_rep.distro }),
+                    action_meta: to_val(&WslActionMeta {
+                        distro: &wsl_rep.distro,
+                    }),
                     executed: did_clean,
                 });
                 if did_clean && act.freed_mb >= 0.05 {
@@ -140,7 +161,10 @@ pub(super) fn append_wsl_and_custom_executions(
                 format!("{}: {}", cm.status, cm.output_excerpt)
             },
             action_kind: "CustomMeasure".to_owned(),
-            action_meta: json!({ "measureId": cm.id, "phase": cm.phase }),
+            action_meta: to_val(&CustomMeasureMeta {
+                measure_id: &cm.id,
+                phase: &cm.phase,
+            }),
             executed: did_exec,
         });
         if did_exec {
@@ -260,52 +284,61 @@ pub(super) fn finalize_and_emit_report(input: AutoGcReportInput<'_>) -> Result<A
         mode: mode_str.to_owned(),
         duration_sec: round_n(sw.elapsed().as_secs_f64(), 1),
         watermark: watermark_after.clone(),
-        active_processes: json!({
-            "cargoOrRustc": ctx.cargo_busy,
-            "rustAnalyzer": ctx.ra_busy,
+        active_processes: to_val(&AutoGcActiveProcesses {
+            cargo_or_rustc: ctx.cargo_busy,
+            rust_analyzer: ctx.ra_busy,
         }),
-        drives: json!({
-            "systemFreeBeforeGb": ctx.c_free,
-            "systemFreeGb": c_after,
-            "devFreeBeforeGb": ctx.r_free.unwrap_or(0.0),
-            "devFreeGb": r_after.unwrap_or(0.0),
-            "devUsedGb": r_used_after,
-            "devSizeGb": r_size_after.unwrap_or(0.0),
-            "dataDriveFreeGb": ctx.data_free,
-            "dataWatermark": ctx.data_watermark,
-            "watermarkMode": eff_autogc.normalized_watermark_mode(),
-            "watermarkBefore": ctx.watermark,
-            "watermarkAfter": watermark_after,
+        drives: to_val(&AutoGcDrives {
+            system_free_before_gb: ctx.c_free,
+            system_free_gb: c_after,
+            dev_free_before_gb: ctx.r_free.unwrap_or(0.0),
+            dev_free_gb: r_after.unwrap_or(0.0),
+            dev_used_gb: r_used_after,
+            dev_size_gb: r_size_after.unwrap_or(0.0),
+            data_drive_free_gb: ctx.data_free,
+            data_watermark: &ctx.data_watermark,
+            watermark_mode: eff_autogc.normalized_watermark_mode(),
+            watermark_before: &ctx.watermark,
+            watermark_after: &watermark_after,
         }),
         dev_drive_breakdown_gb: dev_breakdown,
         total_reclaimable_gb: round_n(pending_bytes as f64 / 1_073_741_824.0, 2),
-        pre_scan_summary: json!({
-            "reclaimableGb": round_n((pending_bytes as f64 / 1_073_741_824.0) + acc.total_reclaimed_mb / 1024.0, 2),
-            "safeImmediateGb": round_n((safe_bytes as f64 / 1_073_741_824.0) + acc.total_reclaimed_mb / 1024.0, 2),
+        pre_scan_summary: to_val(&AutoGcPreScanSummary {
+            reclaimable_gb: round_n(
+                (pending_bytes as f64 / 1_073_741_824.0) + acc.total_reclaimed_mb / 1024.0,
+                2,
+            ),
+            safe_immediate_gb: round_n(
+                (safe_bytes as f64 / 1_073_741_824.0) + acc.total_reclaimed_mb / 1024.0,
+                2,
+            ),
         }),
-        triage: json!({
-            "safeNowIds": safe_now_ids,
-            "softLockedIds": Value::Array(Vec::new()),
-            "safeNowGb": round_n(safe_bytes as f64 / 1_073_741_824.0, 2),
-            "dormantCount": dormant_items.len(),
-            "dormantTotalGb": dormant_gb,
+        triage: to_val(&AutoGcTriage {
+            safe_now_ids: &safe_now_ids,
+            soft_locked_ids: &[],
+            safe_now_gb: round_n(safe_bytes as f64 / 1_073_741_824.0, 2),
+            dormant_count: dormant_items.len(),
+            dormant_total_gb: dormant_gb,
         }),
-        summary: json!({
-            "totalItems": candidates.len(),
-            "reclaimableGb": round_n(pending_bytes as f64 / 1_073_741_824.0, 2),
-            "safeImmediateGb": round_n(safe_bytes as f64 / 1_073_741_824.0, 2),
-            "orphanCount": candidates.iter().filter(|c| c.category == "OrphanBucket").count(),
-            "unindexedCount": unindexed_cnt,
-            "dormantCount": dormant_items.len(),
+        summary: to_val(&AutoGcSummary {
+            total_items: candidates.len(),
+            reclaimable_gb: round_n(pending_bytes as f64 / 1_073_741_824.0, 2),
+            safe_immediate_gb: round_n(safe_bytes as f64 / 1_073_741_824.0, 2),
+            orphan_count: candidates
+                .iter()
+                .filter(|c| c.category == "OrphanBucket")
+                .count(),
+            unindexed_count: unindexed_cnt,
+            dormant_count: dormant_items.len(),
         }),
         context_audit: ctx_summary,
         sidecar_paths: FILE_AUTOGC_PATHS_JSON.to_owned(),
-        timings_ms: json!({
-            "lockWaitMs": lock_wait_ms,
-            "scanZoneMs": scan_zone_ms,
-            "probeSessionsMs": acc.probe_sessions_ms,
-            "executeMs": acc.execute_ms,
-            "totalMs": sw.elapsed().as_millis() as u64,
+        timings_ms: to_val(&AutoGcTimingsMs {
+            lock_wait_ms,
+            scan_zone_ms,
+            probe_sessions_ms: acc.probe_sessions_ms,
+            execute_ms: acc.execute_ms,
+            total_ms: sw.elapsed().as_millis() as u64,
         }),
         deferred_reason: None,
         candidates,

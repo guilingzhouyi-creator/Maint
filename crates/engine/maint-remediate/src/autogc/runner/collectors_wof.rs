@@ -1,10 +1,12 @@
 use super::collectors::CollectedCandidates;
 use super::preflight::AutoGcScanCtx;
+use super::report_types::{
+    DeadToolchainMeta, SidecarCountMeta, SqliteVacuumMeta, TargetDirMeta, to_val,
+};
 use crate::autogc::rules::{CandidateSpec, build_candidate};
 use maint_core::UtcTimestamp;
 use maint_core::config::catalog::{ACTION_KIND_COMPACT_NTFS_PATHS, ACTION_KIND_SPARSE_ZERO_PUNCH};
 use maint_core::config::{AutoGcCfg, Policy};
-use serde_json::json;
 use std::path::{Path, PathBuf};
 
 pub(super) fn collect_dev_drive_candidates(
@@ -90,7 +92,9 @@ pub(super) fn collect_dev_drive_candidates(
                 soft_locked: false,
                 reason: "可由 .crate 压缩包即时重解压，安全删除".to_owned(),
                 action_kind: maint_core::config::catalog::ACTION_KIND_REMOVE_DIR.to_owned(),
-                action_meta: json!({ "targetDir": reg_src.display().to_string() }),
+                action_meta: to_val(&TargetDirMeta {
+                    target_dir: reg_src.display().to_string(),
+                }),
                 executed: false,
             });
         }
@@ -138,9 +142,9 @@ pub(super) fn collect_dev_drive_candidates(
                 dead_tc.recorded_rustc, dead_tc.age_days
             ),
             action_kind: maint_core::config::catalog::ACTION_KIND_REMOVE_DIR,
-            action_meta: json!({
-                "recordedRustc": dead_tc.recorded_rustc,
-                "ageDays": dead_tc.age_days,
+            action_meta: to_val(&DeadToolchainMeta {
+                recorded_rustc: &dead_tc.recorded_rustc,
+                age_days: dead_tc.age_days,
             }),
         }));
     }
@@ -194,9 +198,9 @@ pub(super) fn collect_sqlite_vacuum_candidate(
                     sql_rep.wal_bytes as f64 / 1_048_576.0
                 ),
                 action_kind: maint_core::config::catalog::ACTION_KIND_SQLITE_VACUUM,
-                action_meta: json!({
-                    "freelistPct": sql_rep.before_freelist_pct,
-                    "walBytes": sql_rep.wal_bytes,
+                action_meta: to_val(&SqliteVacuumMeta {
+                    freelist_pct: sql_rep.before_freelist_pct,
+                    wal_bytes: sql_rep.wal_bytes,
                 }),
             }));
         }
@@ -382,9 +386,9 @@ pub(super) fn collect_cold_wof_and_sparse(
                     "冷静态根目录超过 {min_cold_age_days:.1} 天未修改且具备 WOF 压缩空间"
                 ),
                 action_kind: ACTION_KIND_COMPACT_NTFS_PATHS,
-                action_meta: json!({
-                    "pathCount": count,
-                    "sidecarRef": format!("autogc-paths.json#{id}")
+                action_meta: to_val(&SidecarCountMeta {
+                    path_count: count,
+                    sidecar_ref: format!("autogc-paths.json#{id}"),
                 }),
             }));
         }
@@ -409,9 +413,9 @@ pub(super) fn collect_cold_wof_and_sparse(
                 locked: ctx.cargo_busy,
                 reason: "通过 NTFS FSCTL_SET_ZERO_DATA 释放空洞簇而不改逻辑视图".to_owned(),
                 action_kind: ACTION_KIND_SPARSE_ZERO_PUNCH,
-                action_meta: json!({
-                    "pathCount": count,
-                    "sidecarRef": format!("autogc-paths.json#{id}")
+                action_meta: to_val(&SidecarCountMeta {
+                    path_count: count,
+                    sidecar_ref: format!("autogc-paths.json#{id}"),
                 }),
             }));
         }

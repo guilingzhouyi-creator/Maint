@@ -26,6 +26,7 @@ mod routes_discovery;
 mod routes_mcp;
 mod routes_streams;
 mod routes_telemetry;
+mod routes_telemetry_types;
 mod runtime_worker;
 mod sse;
 

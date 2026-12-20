@@ -6,6 +6,7 @@ use crate::http_io::{
 };
 use crate::outbound_push::push_telemetry_snapshot;
 use crate::routes_streams::{handle_audit_history_stream, handle_logs_stream};
+use crate::routes_telemetry_types::{AuditHistoryRowsReply, LogHealthReply, TelemetrySeriesReply};
 use crate::sse::serve_sse_stream;
 use crate::{CachedOpenBusDigest, PushRuntimeState};
 use maint_core::OutPaths;
@@ -21,7 +22,6 @@ use maint_observe::telemetry_digest::{
     build_telemetry_digest_report, filter_curves_by_domain, render_openmetrics_1_0_with_push_stats,
     wire_standards,
 };
-use serde_json::json;
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -201,15 +201,15 @@ pub(crate) fn handle_telemetry_and_report_route(
                         write_json_response(
                             &mut stream,
                             "200 OK",
-                            &json!({
-                                "ok": true,
-                                "schemaVersion": digest.schema_version,
-                                "generatedAtUtc": digest.generated_at_utc,
-                                "domainFilter": domain_filter,
-                                "window": digest.window,
-                                "kpis": digest.kpis,
-                                "series": filtered,
-                            }),
+                            &TelemetrySeriesReply {
+                                ok: true,
+                                schema_version: &digest.schema_version,
+                                generated_at_utc: &digest.generated_at_utc,
+                                domain_filter: domain_filter.as_deref(),
+                                window: &digest.window,
+                                kpis: &digest.kpis,
+                                series: filtered,
+                            },
                             cors_origin,
                         );
                     } else {
@@ -333,12 +333,12 @@ pub(crate) fn handle_telemetry_and_report_route(
             write_json_response(
                 &mut stream,
                 "200 OK",
-                &json!({
-                    "ok": true,
-                    "count": rows.len(),
-                    "limit": limit,
-                    "rows": rows,
-                }),
+                &AuditHistoryRowsReply {
+                    ok: true,
+                    count: rows.len(),
+                    limit,
+                    rows: &rows,
+                },
                 cors_origin,
             );
         }
@@ -353,11 +353,11 @@ pub(crate) fn handle_telemetry_and_report_route(
             write_json_response(
                 &mut stream,
                 "200 OK",
-                &json!({
-                    "ok": true,
-                    "schemaVersion": "1.0",
-                    "logHealth": health,
-                }),
+                &LogHealthReply {
+                    ok: true,
+                    schema_version: "1.0",
+                    log_health: health,
+                },
                 cors_origin,
             );
         }
