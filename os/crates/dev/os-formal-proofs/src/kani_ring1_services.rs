@@ -368,6 +368,11 @@ fn kani_procmgr_dag_acyclic_and_circuit_fsm() {
 #[kani::proof]
 #[kani::unwind(12)]
 #[kani::stub(os_abi::codec::crc32c_abi, stub_storage_crc32c_abi)]
+// ALLOW_REASON: O(1) deterministic CRC32C word-slice stub isolates match-specificity and DEVICE_FSM invariants; real Castagnoli CRC32C is verified by unit + golden vectors.
+#[kani::stub(
+    os_abi::codec::Crc32cHasher::write_u32_words,
+    crate::stub_hasher_write_u32_words
+)]
 fn kani_devmgr_match_specificity_and_device_fsm() {
     use os_abi::constants::{
         BUS_KIND_PCIE_ECAM, DRV_CLASS_BLOCK, PCI_SPEC_CLASS_MASS_STORAGE, SVC_DEV_STATE_DISCOVERED,
@@ -562,6 +567,11 @@ fn kani_fixed_driver_ring_wraparound_conservation() {
 #[kani::proof]
 #[kani::unwind(12)]
 #[kani::stub(os_abi::codec::crc32c_abi, stub_storage_crc32c_abi)]
+// ALLOW_REASON: O(1) deterministic CRC32C word-slice stub isolates sorted matcher vs exact LUT equivalence invariants; real Castagnoli CRC32C is verified by unit + golden vectors.
+#[kani::stub(
+    os_abi::codec::Crc32cHasher::write_u32_words,
+    crate::stub_hasher_write_u32_words
+)]
 fn kani_devmgr_sorted_matcher_and_exact_lut_equivalence() {
     use os_abi::constants::{
         BUS_KIND_PCIE_ECAM, DRV_CLASS_BLOCK, PCI_SPEC_CLASS_MASS_STORAGE,

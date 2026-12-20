@@ -20,6 +20,24 @@ pub mod kani_procmgr_pipeline_mm;
 #[cfg(kani)]
 pub mod kani_color_stream_isolation;
 
+/// Deterministic O(1) zero-loop CRC32C word-slice stub for structural Kani harnesses
+/// that already stub `os_abi::codec::crc32c_abi`; real Castagnoli CRC32C is verified
+/// by `os-abi` unit suites and golden vectors.
+#[cfg(kani)]
+pub(crate) fn stub_hasher_write_u32_words(hasher: &mut os_abi::codec::Crc32cHasher, words: &[u32]) {
+    let mut h = (!hasher.finish()).rotate_left(5) ^ (words.len() as u32);
+    if let Some(&w0) = words.first() {
+        h ^= w0;
+    }
+    if let Some(&w_mid) = words.get(words.len() / 2) {
+        h ^= w_mid.rotate_left(7);
+    }
+    if let Some(&w_last) = words.last() {
+        h ^= w_last.rotate_left(13);
+    }
+    *hasher = os_abi::codec::Crc32cHasher::from_raw_seed(h);
+}
+
 /// Anchor references so `cargo clippy` keeps Kani-only crate dependencies live on host builds.
 #[must_use]
 pub const fn verified_os_surface_anchors() -> usize {

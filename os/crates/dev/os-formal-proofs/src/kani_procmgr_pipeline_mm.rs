@@ -419,6 +419,11 @@ pub fn proof_plan9_pipeline_rejects_cancelled_and_preserves_row_bound() {
 #[kani::proof]
 #[kani::unwind(10)]
 #[kani::stub(os_abi::codec::crc32c_abi, stub_crc32c_fast)]
+// ALLOW_REASON: O(1) deterministic CRC32C word-slice stub isolates 3-level hot-unplug cascade invariants; real Castagnoli CRC32C is verified by unit + golden vectors.
+#[kani::stub(
+    os_abi::codec::Crc32cHasher::write_u32_words,
+    crate::stub_hasher_write_u32_words
+)]
 pub fn proof_devmgr_cascade_unplug_clears_all_descendants_and_masks() {
     let mut orch: DriverOrchestrator<4> = DriverOrchestrator::new(1);
     let make = |uid: u32| {

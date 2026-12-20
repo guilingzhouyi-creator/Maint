@@ -2181,6 +2181,11 @@ fn kani_teardown_cascade_quarantines_drivers_and_accel() {
 #[kani::proof]
 #[kani::unwind(12)]
 #[kani::stub(os_abi::codec::crc32c_abi, stub_crc32c_abi)]
+// ALLOW_REASON: O(1) deterministic CRC32C word-slice stub matches `stub_crc32c_abi` for structural BDF/seal invariants; real Castagnoli CRC32C is verified by unit + golden vectors.
+#[kani::stub(
+    os_abi::codec::Crc32cHasher::write_u32_words,
+    crate::stub_hasher_write_u32_words
+)]
 fn kani_device_inventory_bdf_uniqueness_and_seal() {
     use os_abi::constants::BUS_KIND_PCIE_ECAM;
     use os_abi::device_abi::DeviceDescV2;
@@ -2332,6 +2337,11 @@ fn kani_passthrough_grant_admission_and_owner_revoke() {
 #[kani::proof]
 #[kani::unwind(12)]
 #[kani::stub(os_abi::codec::crc32c_abi, stub_crc32c_abi)]
+// ALLOW_REASON: O(1) deterministic CRC32C word-slice stub matches `stub_crc32c_abi` for structural firmware-seal invariants; real Castagnoli CRC32C is verified by unit + golden vectors.
+#[kani::stub(
+    os_abi::codec::Crc32cHasher::write_u32_words,
+    crate::stub_hasher_write_u32_words
+)]
 fn kani_firmware_inventory_boot_seal_immutable() {
     use os_abi::constants::{ACPI_SIG_TPM2, SVC_FW_NODE_TPM2_TIS};
     use os_abi::error::KernelErrorCode;

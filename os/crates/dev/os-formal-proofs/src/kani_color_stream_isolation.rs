@@ -1037,6 +1037,10 @@ pub fn proof_ring1_approval_channel_one_shot_and_non_halt_isolation() {
 #[kani::unwind(10)]
 // ALLOW_REASON: O(1) deterministic CRC32C stub isolates rule-conflict and composite-parent matching invariants; real Castagnoli CRC32C is verified by golden vectors.
 #[kani::stub(os_abi::codec::crc32c_abi, stub_fast_crc32c)]
+#[kani::stub(
+    os_abi::codec::Crc32cHasher::write_u32_words,
+    crate::stub_hasher_write_u32_words
+)]
 pub fn proof_composite_device_and_rule_conflict_rejection() {
     let mut rules = DriverMatchTable::<4>::new();
     let r_gpu = DriverMatchRuleV2 {
