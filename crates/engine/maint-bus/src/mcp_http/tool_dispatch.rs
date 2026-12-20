@@ -59,7 +59,7 @@ pub(super) fn call_tool(
                 let p = OutPaths::new(out_dir).audit_latest_json();
                 let raw = read_bounded_json_text(&p, MAX_BOUNDED_MCP_RESOURCE_BYTES)
                     .map_err(|e| McpToolCallErr::envelope(e.to_envelope()))?;
-                let v: Value = serde_json::from_str(&raw).map_err(|e| {
+                let v: Value = maint_core::from_json_bytes(raw.as_bytes()).map_err(|e| {
                     McpToolCallErr::envelope(maint_core::MaintError::Json(e).to_envelope())
                 })?;
                 return Ok((

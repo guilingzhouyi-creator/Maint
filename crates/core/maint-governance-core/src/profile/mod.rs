@@ -100,7 +100,7 @@ pub struct NamespacePolicyRuleV1 {
 /// Strictly-typed, OS-agnostic declarative configuration manifest for the Host Governance Engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SecurityGovernanceProfileV4 {
+pub struct SecurityGovernanceProfile {
     pub schema_version: u32,
     pub profile_id: String,
     pub deny_agent_subprocesses: bool,
@@ -114,7 +114,7 @@ pub struct SecurityGovernanceProfileV4 {
     pub namespace_bindings: Vec<NamespacePolicyRuleV1>,
 }
 
-impl SecurityGovernanceProfileV4 {
+impl SecurityGovernanceProfile {
     /// Materialize a verified built-in governance profile preset with zero OS-specific literals.
     #[must_use]
     pub fn from_preset(preset: GovernancePresetId) -> Self {
@@ -303,7 +303,7 @@ pub struct GovernanceCompileViolation {
 pub struct CompiledGovernancePolicy {
     pub policy_epoch: u64,
     pub policy_sha256: String,
-    pub profile: SecurityGovernanceProfileV4,
+    pub profile: SecurityGovernanceProfile,
     prefix_policy: KleenePrefixPolicy,
     pub warnings: Vec<GovernanceCompileViolation>,
 }
@@ -314,7 +314,7 @@ impl CompiledGovernancePolicy {
     /// Denies all mutations (empty allow-list + empty safelist) and blocks agent subprocess spawns.
     #[must_use]
     pub fn fail_closed_minimal() -> Self {
-        let profile = SecurityGovernanceProfileV4 {
+        let profile = SecurityGovernanceProfile {
             schema_version: limits::GOV_PROFILE_SCHEMA_VERSION,
             profile_id: PROFILE_ID_FAIL_CLOSED_MINIMAL.to_owned(),
             deny_agent_subprocesses: true,

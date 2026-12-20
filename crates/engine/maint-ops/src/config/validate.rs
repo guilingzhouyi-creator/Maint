@@ -4,7 +4,7 @@ use maint_core::config_plane::global_config_plane_pool;
 use maint_core::json_val::from_json_value;
 use maint_core::third_party::{ThirdPartyExtensionsDoc, validate_third_party_doc};
 use maint_core::{MaintError, Policy, Result, is_shallow_system_root};
-use maint_governance::{GovernancePolicyCompiler, SecurityGovernanceProfileV4};
+use maint_governance::{GovernancePolicyCompiler, SecurityGovernanceProfile};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -25,7 +25,7 @@ pub fn validate_merged_target(
             validate_third_party_doc(&next)?;
         }
         ConfigTargetKind::GovernanceProfile => {
-            let next: SecurityGovernanceProfileV4 = from_json_value(merged.clone())?;
+            let next: SecurityGovernanceProfile = from_json_value(merged.clone())?;
             if let Err(violations) = GovernancePolicyCompiler::compile(&next, 1) {
                 let first = violations
                     .first()

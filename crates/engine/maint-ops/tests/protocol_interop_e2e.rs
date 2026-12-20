@@ -341,7 +341,7 @@ fn operation_ir_registry_and_error_envelopes_stay_in_cross_protocol_parity() {
             op.id
         );
         let expected_suffix = if op.id.starts_with("control.governance.") {
-            ".v4"
+            ".v5"
         } else {
             ".v1"
         };
@@ -748,7 +748,7 @@ fn mcp_2026_07_28_stateless_discover_tasks_completions_and_governance_work() {
         .unwrap_or(Value::Null);
     assert_eq!(
         presets_env.get("schema").and_then(Value::as_str),
-        Some("maint.control.governance.presets.v4")
+        Some("maint.control.governance.presets.v5")
     );
     assert_eq!(
         presets_env.pointer("/data/ok").and_then(Value::as_bool),
@@ -775,7 +775,7 @@ fn mcp_2026_07_28_stateless_discover_tasks_completions_and_governance_work() {
         inspect_mcp
             .pointer("/result/structuredContent/schema")
             .and_then(Value::as_str),
-        Some("maint.control.governance.inspect.v4")
+        Some("maint.control.governance.inspect.v5")
     );
     let etag = inspect_mcp
         .pointer("/result/structuredContent/data/preconditionEtag")
@@ -812,7 +812,7 @@ fn mcp_2026_07_28_stateless_discover_tasks_completions_and_governance_work() {
         apply_mcp
             .pointer("/result/structuredContent/schema")
             .and_then(Value::as_str),
-        Some("maint.control.governance.apply.v4")
+        Some("maint.control.governance.apply.v5")
     );
     assert_eq!(
         apply_mcp

@@ -125,7 +125,7 @@ fn portable_cli_help_capabilities_config_and_mcp_stdio_roundtrip() {
         let v: Value = serde_json::from_slice(&out.stdout).unwrap_or(Value::Null);
         assert_eq!(
             v.get("schema").and_then(Value::as_str),
-            Some("maint.control.governance.presets.v4")
+            Some("maint.control.governance.presets.v5")
         );
         assert_eq!(v.pointer("/data/ok").and_then(Value::as_bool), Some(true));
     }

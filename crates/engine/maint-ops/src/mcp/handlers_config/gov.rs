@@ -3,7 +3,7 @@
 use super::*;
 use crate::services::{ControlPlaneService, HostOpsRuntime};
 use maint_core::{AccessTier, ExposurePolicy};
-use maint_governance::{GovernancePresetId, SecurityGovernanceProfileV4};
+use maint_governance::{GovernancePresetId, SecurityGovernanceProfile};
 
 fn allowed_preset_names() -> String {
     GovernancePresetId::ALL
@@ -15,7 +15,7 @@ fn allowed_preset_names() -> String {
 
 fn resolve_candidate_profile(
     args: &Value,
-) -> std::result::Result<SecurityGovernanceProfileV4, DispatchErr> {
+) -> std::result::Result<SecurityGovernanceProfile, DispatchErr> {
     if let Some(raw_profile) = args.get("governanceProfile") {
         return from_json_value(raw_profile.clone()).map_err(|parse_err| {
             DispatchErr::Protocol(-32602, format!("invalid `governanceProfile`: {parse_err}"))
@@ -31,7 +31,7 @@ fn resolve_candidate_profile(
                 ),
             )
         })?;
-        return Ok(SecurityGovernanceProfileV4::from_preset(preset));
+        return Ok(SecurityGovernanceProfile::from_preset(preset));
     }
     Err(DispatchErr::Protocol(
         -32602,

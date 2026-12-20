@@ -1,7 +1,7 @@
 //! Snapshot envelope and outcome DTOs for [`super::GovernanceProfileStore`].
 
 use maint_governance_core::{
-    GovernanceCompileViolation, GovernanceErrorCode, SecurityGovernanceProfileV4,
+    GovernanceCompileViolation, GovernanceErrorCode, SecurityGovernanceProfile,
 };
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +13,7 @@ pub struct StoredGovernanceProfileSnapshot {
     pub epoch: u64,
     pub profile_sha256: String,
     pub updated_utc: String,
-    pub profile: SecurityGovernanceProfileV4,
+    pub profile: SecurityGovernanceProfile,
 }
 
 /// Deterministic inspection result for `gov.inspect`.
@@ -29,7 +29,7 @@ pub struct GovernanceProfileInspectView {
     pub materialized: bool,
     pub last_known_good_generations: usize,
     pub rule_count: usize,
-    pub profile: SecurityGovernanceProfileV4,
+    pub profile: SecurityGovernanceProfile,
 }
 
 /// Deterministic dry-run plan / apply / rollback outcome for `gov.plan_apply`, `gov.apply`, `gov.rollback`.

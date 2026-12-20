@@ -160,7 +160,7 @@ pub(super) const CMD_GOV: CmdSpec = CmdSpec {
                 ArgSpec::val(
                     "profile-json",
                     "PROFILE_JSON",
-                    "Inline JSON SecurityGovernanceProfileV4",
+                    "Inline JSON SecurityGovernanceProfile",
                 ),
                 ArgSpec::val(
                     "precondition-etag",
@@ -192,7 +192,7 @@ pub(super) const CMD_GOV: CmdSpec = CmdSpec {
                 ArgSpec::val(
                     "profile-json",
                     "PROFILE_JSON",
-                    "Inline JSON SecurityGovernanceProfileV4",
+                    "Inline JSON SecurityGovernanceProfile",
                 ),
                 ArgSpec::val(
                     "precondition-etag",
@@ -210,6 +210,12 @@ pub(super) const CMD_GOV: CmdSpec = CmdSpec {
                 "GEN",
                 "Recorded governance profile snapshot generation index",
             )],
+            subcommands: &[],
+        },
+        CmdSpec {
+            name: "repair-ledger",
+            about: "Quarantine a corrupt governance-decisions.jsonl with SHA-256 manifest and start a clean hash chain (dry-run unless --approve)",
+            args: &[],
             subcommands: &[],
         },
     ],

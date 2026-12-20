@@ -24,24 +24,25 @@ pub use runtime::{
 use maint_core::ExecutionContext;
 use maint_core::config::Policy;
 use maint_core::error::Result;
-use maint_governance::{GovernancePresetId, SecurityGovernanceProfileV4};
+pub use maint_governance::GovernanceLedgerRepairReport;
+use maint_governance::{GovernancePresetId, SecurityGovernanceProfile};
 use serde_json::Value;
 use std::path::Path;
 
-/// Resolve a candidate [`SecurityGovernanceProfileV4`] from CLI/MCP inputs (`preset`, JSON file, or inline JSON).
+/// Resolve a candidate [`SecurityGovernanceProfile`] from CLI/MCP inputs (`preset`, JSON file, or inline JSON).
 pub fn resolve_gov_profile_input(
     preset: Option<&str>,
     profile_file: Option<&Path>,
     profile_json: Option<&str>,
-) -> Result<SecurityGovernanceProfileV4> {
+) -> Result<SecurityGovernanceProfile> {
     if let Some(p) = profile_file {
         let raw = maint_core::read_utf8_no_bom(p)?;
-        return Ok(maint_core::from_json_bytes::<SecurityGovernanceProfileV4>(
+        return Ok(maint_core::from_json_bytes::<SecurityGovernanceProfile>(
             raw.as_bytes(),
         )?);
     }
     if let Some(js) = profile_json {
-        return Ok(maint_core::from_json_bytes::<SecurityGovernanceProfileV4>(
+        return Ok(maint_core::from_json_bytes::<SecurityGovernanceProfile>(
             js.as_bytes(),
         )?);
     }
@@ -53,11 +54,21 @@ pub fn resolve_gov_profile_input(
                 valid.join("|")
             ))
         })?;
-        return Ok(SecurityGovernanceProfileV4::from_preset(id));
+        return Ok(SecurityGovernanceProfile::from_preset(id));
     }
     Err(maint_core::MaintError::InvalidConfig(
         "governance command requires --preset, --profile-file, or --profile-json".to_owned(),
     ))
+}
+
+/// Quarantine a corrupt `governance-decisions.jsonl` ledger with a SHA-256 manifest so subsequent
+/// governance receipts start a fresh verifiable Merkle chain (`maint gov repair-ledger`).
+pub fn repair_governance_ledger(
+    out_dir: &Path,
+    dry_run: bool,
+    approve: bool,
+) -> Result<GovernanceLedgerRepairReport> {
+    maint_governance::repair_rotate_governance_ledger(out_dir, dry_run, approve)
 }
 
 /// Standardized T0 read-only observation service boundary.
@@ -162,7 +173,7 @@ pub trait ControlPlaneService: Send + Sync {
         ctx: &mut ExecutionContext<'_>,
         main_dir: &Path,
         out_dir: &Path,
-        candidate: &SecurityGovernanceProfileV4,
+        candidate: &SecurityGovernanceProfile,
         expected_etag: Option<&str>,
     ) -> Result<Value>;
 
@@ -171,7 +182,7 @@ pub trait ControlPlaneService: Send + Sync {
         ctx: &mut ExecutionContext<'_>,
         main_dir: &Path,
         out_dir: &Path,
-        candidate: &SecurityGovernanceProfileV4,
+        candidate: &SecurityGovernanceProfile,
         expected_etag: Option<&str>,
     ) -> Result<Value>;
 

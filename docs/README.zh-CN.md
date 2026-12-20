@@ -4,7 +4,7 @@
 >
 > 最后验证：2026-12-19（`v5.0.0`）
 >
-> **Maint** 全量技术文档导航：涵盖 Windows 10/11 x64 产品定位、OCap 线性持证与声明式治理预设（`maint gov` / `SecurityGovernanceProfileV4` / `GovernanceRuntimeCfg`）、8 目标 Draft 2020-12 配置平面、25 项磁盘数据集管控、普通/高权限分离架构、配置驱动中立设计、Win32/NT 内核原语、无状态 MCP（`2026-07-28`）协议契约与历代版本档案。
+> **Maint** 全量技术文档导航：涵盖 Windows 10/11 x64 产品定位、OCap 线性持证与声明式治理预设（`maint gov` / `SecurityGovernanceProfile` / `GovernanceRuntimeCfg`）、8 目标 Draft 2020-12 配置平面、25 项磁盘数据集管控、普通/高权限分离架构、配置驱动中立设计、Win32/NT 内核原语、无状态 MCP（`2026-07-28`）协议契约与历代版本档案。
 
 ---
 

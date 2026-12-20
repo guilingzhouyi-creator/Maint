@@ -351,7 +351,7 @@ mod permit_port_tests {
         assert_eq!(v0.policy_epoch, 0);
         assert!(!v0.materialized);
 
-        let strict = maint_governance::SecurityGovernanceProfileV4::from_preset(
+        let strict = maint_governance::SecurityGovernanceProfile::from_preset(
             maint_governance::GovernancePresetId::StrictNonInteractive,
         );
         // CAS mismatch rejected deterministically and reports recomputed current hash
@@ -384,7 +384,7 @@ mod permit_port_tests {
         assert_eq!(applied1.epoch_after, 1);
 
         // Apply MicrokernelMinimal profile (epoch 2)
-        let micro = maint_governance::SecurityGovernanceProfileV4::from_preset(
+        let micro = maint_governance::SecurityGovernanceProfile::from_preset(
             maint_governance::GovernancePresetId::MicrokernelMinimal,
         );
         let Ok(applied2) = maint_governance::GovernanceProfileStore::apply_with_cfg(
@@ -439,7 +439,7 @@ mod permit_port_tests {
                 inspected.error_code,
                 maint_governance::GovernanceErrorCode::InvalidPolicy
             );
-            let strict = maint_governance::SecurityGovernanceProfileV4::from_preset(
+            let strict = maint_governance::SecurityGovernanceProfile::from_preset(
                 maint_governance::GovernancePresetId::StrictNonInteractive,
             );
             let planned = maint_governance::GovernanceProfileStore::plan_apply_with_cfg(

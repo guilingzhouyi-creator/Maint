@@ -4,7 +4,7 @@
 >
 > Last Verified: 2026-12-19 (`v5.0.0`)
 >
-> Unified map for **Maint**: a Pure-Rust Windows 10/11 x64 workstation governance kernel, 8-target Draft 2020-12 config plane (`maint config` + `maint gov` + `SecurityGovernanceProfileV4`), OCap-verified remediation & 25-dataset data engine, silent split-privilege daemon suite, hosted companion & network stack orchestrator, and stateless MCP (`2026-07-28`) control plane.
+> Unified map for **Maint**: a Pure-Rust Windows 10/11 x64 workstation governance kernel, 8-target Draft 2020-12 config plane (`maint config` + `maint gov` + `SecurityGovernanceProfile`), OCap-verified remediation & 25-dataset data engine, silent split-privilege daemon suite, hosted companion & network stack orchestrator, and stateless MCP (`2026-07-28`) control plane.
 
 ---
 

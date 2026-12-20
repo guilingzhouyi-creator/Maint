@@ -19,7 +19,7 @@
 | `logging_policy` | `logging-policy.json` + `logging-policy.local.json` | Unified `LoggingPolicy`: rotation, `thirdParty` EXT routing, redaction, `telemetryDigest`, daemon retention, trend limits | `global_config_plane_pool().snapshot_for(home).observability` |
 | `catalog_overrides` | `catalog-overrides.local.json` | Sparse `CatalogOverridesDoc` over compiled `agentCatalog`, `governanceMatrix`, `elevationRegistry`, `proxyStacks`, `cleanCatalog`, `toolchainProbes`, `portAppRules` | `CatalogOverridesDoc::load_from_main_dir` / `ConfigPlanePool` |
 | `third_party_extensions` | `<out_dir>/config/third-party-extensions.json` | Standard-privilege user tasks, companions & user network stacks (elevated `maintd-sys` **never** loads it) | `load_third_party_extensions` |
-| `governance_profile` | `governance-profile.json` + `governance-profile.local.json` | Active `SecurityGovernanceProfileV4` (`schemaVersion = 4`, `principalCeilings`, URI prefixes) | `GovernanceProfileStore::load_compiled_with_cfg` |
+| `governance_profile` | `governance-profile.json` + `governance-profile.local.json` | Active `SecurityGovernanceProfile` (`schemaVersion = 5`, `principalCeilings`, URI prefixes) | `GovernanceProfileStore::load_compiled_with_cfg` |
 | `docs_contract` | `docs-contract.json` | Repository/home `DocsContractCfg` verification budgets, required docs & retired port checks | `DocsContractCfg::load_optional` |
 | `integrations` | `integrations.json` + `integrations.local.json` | Neutral `IntegrationsCfg`: CloudEvents webhooks, OTLP endpoints, federated MCP servers, `memoryBridge`, `externalSources` | `maint_ops::config::targets` |
 

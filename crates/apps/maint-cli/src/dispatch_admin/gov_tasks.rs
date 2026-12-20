@@ -84,6 +84,14 @@ pub(super) fn dispatch_gov_cmd(
         GovCmd::Rollback {
             snapshot_generation,
         } => HostOpsRuntime.gov_rollback(&mut exec_ctx, main_dir, out_dir, snapshot_generation)?,
+        GovCmd::RepairLedger => {
+            let rep = maint_ops::services::repair_governance_ledger(
+                out_dir,
+                exec_ctx.exposure.dry_run,
+                exec_ctx.exposure.approve,
+            )?;
+            maint_core::to_json_value(rep)?
+        }
     };
     if !global_quiet {
         print_value(&response_value, output_format)?;

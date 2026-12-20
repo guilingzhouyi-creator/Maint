@@ -268,7 +268,7 @@ pub fn config_schema_summary(
                 "validate_third_party_doc() fail-closed shell/task/companion guards",
             ],
             ConfigTargetKind::GovernanceProfile => vec![
-                "SecurityGovernanceProfileV4 schemaVersion = 4",
+                "SecurityGovernanceProfile schemaVersion = 5",
                 "GovernancePolicyCompiler::compile() invariant & Kleene conflict checks",
             ],
             ConfigTargetKind::DocsContract => vec![

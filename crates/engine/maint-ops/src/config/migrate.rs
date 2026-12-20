@@ -23,6 +23,53 @@ fn rename_key_if_absent(obj: &mut Map<String, Value>, old_key: &str, new_key: &s
     true
 }
 
+fn map_legacy_action_tier(raw: &str) -> Option<&'static str> {
+    match raw.trim() {
+        "T0_READ_ONLY" => Some("read_only"),
+        "T1_USER_AUTO_SAFE" => Some("reversible_local"),
+        "T2_ELEVATED_SYSTEM" => Some("elevated_system"),
+        "T3_ELEVATED_BATCH" => Some("elevated_batch"),
+        _ => None,
+    }
+}
+
+fn migrate_rule_action_tiers(
+    obj: &mut Map<String, Value>,
+    section: &str,
+    changes: &mut Vec<String>,
+) {
+    let Some(arr) = obj.get_mut(section).and_then(Value::as_array_mut) else {
+        return;
+    };
+    let mut updated = 0usize;
+    for item in arr {
+        let Some(rec) = item.as_object_mut() else {
+            continue;
+        };
+        if let Some(old_tier) = rec.get("actionTier").and_then(Value::as_str)
+            && let Some(new_tier) = map_legacy_action_tier(old_tier)
+        {
+            rec.insert("actionTier".to_owned(), json!(new_tier));
+            updated += 1;
+        }
+    }
+    if updated > 0 {
+        changes.push(format!("{section}.actionTier:legacy->{updated}_updated"));
+    }
+}
+
+fn migrate_governance_profile_value(val: &mut Value) -> Vec<String> {
+    let mut changes = Vec::new();
+    let Some(obj) = val.as_object_mut() else {
+        return changes;
+    };
+    if obj.get("schemaVersion").and_then(Value::as_u64) == Some(4) {
+        obj.insert("schemaVersion".to_owned(), json!(5));
+        changes.push("schemaVersion:4->5".to_owned());
+    }
+    changes
+}
+
 fn migrate_policy_value(val: &mut Value, is_base: bool) -> Vec<String> {
     let mut changes = Vec::new();
     let Some(obj) = val.as_object_mut() else {
@@ -79,6 +126,8 @@ fn migrate_policy_value(val: &mut Value, is_base: bool) -> Vec<String> {
             }
         }
     }
+    migrate_rule_action_tiers(obj, "registered_rules", &mut changes);
+    migrate_rule_action_tiers(obj, "registered_autogc_paths", &mut changes);
     changes
 }
 
@@ -197,6 +246,28 @@ pub fn config_migrate_v4_to_v5(
         if p.is_file() {
             let mut val: Value = read_json_no_bom(&p)?;
             let changes = migrate_network_value(&mut val);
+            if !changes.is_empty() {
+                if mutated && let Some(b) = write_config_backup_in_out_dir(&out_dir, &p) {
+                    backups.push(b.display().to_string());
+                }
+                let pretty = format!("{}\n", maint_core::to_pretty_json(&val)?);
+                writes.push((p.clone(), pretty));
+                migrated_files.push(json!({
+                    "path": p.display().to_string(),
+                    "changes": changes,
+                }));
+            }
+        }
+    }
+
+    for name in [
+        super::targets::FILE_GOVERNANCE_PROFILE_JSON,
+        super::targets::FILE_GOVERNANCE_PROFILE_LOCAL_JSON,
+    ] {
+        let p = cfg_dir.join(name);
+        if p.is_file() {
+            let mut val: Value = read_json_no_bom(&p)?;
+            let changes = migrate_governance_profile_value(&mut val);
             if !changes.is_empty() {
                 if mutated && let Some(b) = write_config_backup_in_out_dir(&out_dir, &p) {
                     backups.push(b.display().to_string());

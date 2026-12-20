@@ -2,7 +2,7 @@ use maint_core::config::{CatalogOverridesDoc, LoggingPolicy, NetworkConfig, merg
 use maint_core::config_plane::{ConfigDomainId, global_config_plane_pool};
 use maint_core::sync::read_json_no_bom;
 use maint_core::{HomePaths, MaintError, OutPaths, Policy, Result};
-use maint_governance::{GovernancePresetId, SecurityGovernanceProfileV4};
+use maint_governance::{GovernancePresetId, SecurityGovernanceProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -302,7 +302,7 @@ pub fn load_default_json(main_dir: &Path, target: ConfigTargetKind) -> Result<Va
             maint_core::to_json_value(maint_core::ThirdPartyExtensionsDoc::default())?
         }
         ConfigTargetKind::GovernanceProfile => maint_core::to_json_value(
-            SecurityGovernanceProfileV4::from_preset(GovernancePresetId::AgentSandbox),
+            SecurityGovernanceProfile::from_preset(GovernancePresetId::AgentSandbox),
         )?,
         ConfigTargetKind::DocsContract => {
             let mut dc = maint_core::config::DocsContractCfg::default();

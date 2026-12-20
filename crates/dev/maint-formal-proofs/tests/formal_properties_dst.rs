@@ -914,7 +914,7 @@ fn dst_kernel_router_cap_ns_idempotency_200_seeds() {
         MemoryGovernanceLedger, OcapRequestMeta, PrincipalContext, PrincipalKind, StaticClock,
     };
 
-    let profile = maint_governance_core::SecurityGovernanceProfileV4::from_preset(
+    let profile = maint_governance_core::SecurityGovernanceProfile::from_preset(
         GovernancePresetId::StrictNonInteractive,
     );
     let Ok(compiled) = GovernancePolicyCompiler::compile(&profile, 1) else {
@@ -994,7 +994,7 @@ fn series3_extreme_perf_and_ring0_formal_invariants_suite() {
         NumericOcapMeta, PrincipalKind, StaticClock,
     };
 
-    let profile = maint_governance_core::SecurityGovernanceProfileV4::from_preset(
+    let profile = maint_governance_core::SecurityGovernanceProfile::from_preset(
         GovernancePresetId::StrictNonInteractive,
     );
     let Ok(compiled) = GovernancePolicyCompiler::compile(&profile, 1) else {

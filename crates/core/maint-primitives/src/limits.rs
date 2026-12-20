@@ -75,13 +75,13 @@ pub const GOV_LEDGER_LOCK_TIMEOUT_MS: u32 = 1_500;
 /// Default LKG ring generation count for host-backed `GovernanceProfileStore`.
 pub const GOV_PROFILE_LKG_DEFAULT_GENERATIONS: usize = 8;
 
-/// Schema version of canonical `SecurityGovernanceProfileV4`.
-pub const GOV_PROFILE_SCHEMA_VERSION: u32 = 4;
+/// Schema version of canonical `SecurityGovernanceProfile`.
+pub const GOV_PROFILE_SCHEMA_VERSION: u32 = 5;
 
 /// Schema version of canonical governance receipts and snapshots.
 pub const GOV_RECORD_SCHEMA_VERSION: u32 = 4;
 
-/// Maximum UTF-8 length of a `SecurityGovernanceProfileV4.profile_id`.
+/// Maximum UTF-8 length of a `SecurityGovernanceProfile.profile_id`.
 pub const GOV_PROFILE_ID_MAX_LEN: usize = 64;
 
 /// Default bounded buffered receipts before hybrid governance ledger flushes synchronously.

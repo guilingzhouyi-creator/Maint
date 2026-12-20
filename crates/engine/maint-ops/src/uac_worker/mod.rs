@@ -63,7 +63,43 @@ pub fn execute_uac_plan_inner(plan_path: &Path) -> Result<UacDoneReport> {
         PathBuf::from(&plan.main_dir)
     };
     let policy_path = maint_core::HomePaths::new(&main_dir).policy();
-    let (mut policy, mut network) = if policy_path.is_file() {
+    let policy_local_path = maint_core::HomePaths::new(&main_dir).policy_local();
+    let staged_policy_src = plan
+        .sync_pairs
+        .iter()
+        .find(|p| Path::new(&p.dst) == policy_path)
+        .map(|p| PathBuf::from(&p.src));
+    let staged_local_src = plan
+        .sync_pairs
+        .iter()
+        .find(|p| Path::new(&p.dst) == policy_local_path)
+        .map(|p| PathBuf::from(&p.src));
+    let (mut policy, mut network) = if staged_policy_src.is_some() || staged_local_src.is_some() {
+        // Cross-major upgrades stage replacement policy files in sync_pairs; validate the incoming
+        // policy instead of failing on the older on-disk file before sync runs.
+        let base_src = staged_policy_src
+            .as_deref()
+            .filter(|p| p.is_file())
+            .unwrap_or(&policy_path);
+        let local_src = staged_local_src
+            .as_deref()
+            .filter(|p| p.is_file())
+            .unwrap_or(&policy_local_path);
+        let pol = if base_src.is_file() {
+            let mut root: serde_json::Value = maint_core::sync::read_json_no_bom(base_src)?;
+            if let Some(overlay) = maint_core::config::read_optional_overlay(local_src)? {
+                maint_core::config::merge_json_overlay(&mut root, overlay);
+            }
+            serde_json::from_value::<Policy>(root)?
+        } else {
+            Policy::default()
+        };
+        let net = maint_core::config_plane::global_config_plane_pool()
+            .snapshot_for(&main_dir)
+            .map(|s| (*s.network).clone())
+            .unwrap_or_default();
+        (pol, net)
+    } else if policy_path.is_file() {
         let snap = maint_core::config_plane::global_config_plane_pool().snapshot_for(&main_dir)?;
         ((*snap.policy).clone(), (*snap.network).clone())
     } else if !plan.sync_pairs.is_empty() {

@@ -3,7 +3,7 @@ use crate::governance_gate::{OpsMutationGateReq, authorize_ops_mutation_with_pol
 use maint_core::config::Policy;
 use maint_core::error::Result;
 use maint_core::{AccessTier, ExecutionContext};
-use maint_governance::{GovernanceProfileStore, SecurityGovernanceProfileV4};
+use maint_governance::{GovernanceProfileStore, SecurityGovernanceProfile};
 use maint_protocol::ServiceEnvelope;
 use serde_json::Value;
 use std::path::Path;
@@ -194,7 +194,7 @@ impl ControlPlaneService for HostOpsRuntime {
         exec_ctx.check_cancelled("control.governance.presets")?;
         let data = maint_protocol::build_governance_presets_data(true);
         let envelope = ServiceEnvelope::ok(
-            "maint.control.governance.presets.v4",
+            "maint.control.governance.presets.v5",
             exec_ctx.op_id.clone(),
             exec_ctx.trace_id.clone(),
             data,
@@ -216,7 +216,7 @@ impl ControlPlaneService for HostOpsRuntime {
         let inspect_view =
             GovernanceProfileStore::inspect_with_cfg(out_dir, &active_policy.governance_runtime);
         let envelope = ServiceEnvelope::ok(
-            "maint.control.governance.inspect.v4",
+            "maint.control.governance.inspect.v5",
             exec_ctx.op_id.clone(),
             exec_ctx.trace_id.clone(),
             inspect_view,
@@ -229,7 +229,7 @@ impl ControlPlaneService for HostOpsRuntime {
         exec_ctx: &mut ExecutionContext<'_>,
         main_dir: &Path,
         out_dir: &Path,
-        candidate: &SecurityGovernanceProfileV4,
+        candidate: &SecurityGovernanceProfile,
         expected_etag: Option<&str>,
     ) -> Result<Value> {
         exec_ctx.check_cancelled("control.governance.plan_apply")?;
@@ -244,7 +244,7 @@ impl ControlPlaneService for HostOpsRuntime {
             &active_policy.governance_runtime,
         );
         let envelope = ServiceEnvelope::ok(
-            "maint.control.governance.plan_apply.v4",
+            "maint.control.governance.plan_apply.v5",
             exec_ctx.op_id.clone(),
             exec_ctx.trace_id.clone(),
             outcome,
@@ -257,7 +257,7 @@ impl ControlPlaneService for HostOpsRuntime {
         exec_ctx: &mut ExecutionContext<'_>,
         main_dir: &Path,
         out_dir: &Path,
-        candidate: &SecurityGovernanceProfileV4,
+        candidate: &SecurityGovernanceProfile,
         expected_etag: Option<&str>,
     ) -> Result<Value> {
         exec_ctx.check_cancelled("control.governance.apply")?;
@@ -291,7 +291,7 @@ impl ControlPlaneService for HostOpsRuntime {
             &active_policy.governance_runtime,
         )?;
         let envelope = ServiceEnvelope::ok(
-            "maint.control.governance.apply.v4",
+            "maint.control.governance.apply.v5",
             exec_ctx.op_id.clone(),
             exec_ctx.trace_id.clone(),
             outcome,
@@ -336,7 +336,7 @@ impl ControlPlaneService for HostOpsRuntime {
             &active_policy.governance_runtime,
         )?;
         let envelope = ServiceEnvelope::ok(
-            "maint.control.governance.rollback.v4",
+            "maint.control.governance.rollback.v5",
             exec_ctx.op_id.clone(),
             exec_ctx.trace_id.clone(),
             outcome,

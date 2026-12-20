@@ -34,6 +34,10 @@ pub use pdp::{
 pub use profile::{
     CompiledGovernancePolicy, GovernanceCompileViolation, GovernancePolicyCompiler,
     GovernancePresetId, NamespacePolicyRuleV1, PolicyChangeVerdict, PrincipalCeilingRuleV1,
-    SecurityGovernanceProfileV4, check_anti_downgrade, check_anti_downgrade_compiled,
+    SecurityGovernanceProfile, check_anti_downgrade, check_anti_downgrade_compiled,
     compute_profile_fingerprint,
 };
+
+/// Temporary cross-workspace alias preserved strictly for the isolated `os/` workspace
+/// (`os-svc-governance`) until its parallel branch adopts [`SecurityGovernanceProfile`].
+pub type SecurityGovernanceProfileV4 = SecurityGovernanceProfile;

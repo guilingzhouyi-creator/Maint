@@ -8,7 +8,7 @@ use maint_primitives::strings;
 
 use super::{
     CompiledGovernancePolicy, GovernanceCompileViolation, GovernancePolicyCompiler,
-    SecurityGovernanceProfileV4, principal_kind_tag,
+    SecurityGovernanceProfile, principal_kind_tag,
 };
 use crate::pdp::{GovernanceErrorCode, uri_within_prefix};
 
@@ -33,8 +33,8 @@ fn downgrade_violation(pointer: &str, message: String) -> GovernanceCompileViola
 }
 
 fn profiles_semantically_equal(
-    a: &SecurityGovernanceProfileV4,
-    b: &SecurityGovernanceProfileV4,
+    a: &SecurityGovernanceProfile,
+    b: &SecurityGovernanceProfile,
 ) -> bool {
     a.schema_version == b.schema_version
         && a.deny_agent_subprocesses == b.deny_agent_subprocesses
@@ -188,7 +188,7 @@ pub fn check_anti_downgrade_compiled(
 /// any security-relevant field of `active`.
 pub fn check_anti_downgrade(
     active: &CompiledGovernancePolicy,
-    candidate: &SecurityGovernanceProfileV4,
+    candidate: &SecurityGovernanceProfile,
 ) -> Result<PolicyChangeVerdict, Vec<GovernanceCompileViolation>> {
     let compiled =
         GovernancePolicyCompiler::compile(candidate, active.policy_epoch.saturating_add(1))?;

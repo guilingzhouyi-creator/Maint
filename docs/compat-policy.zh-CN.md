@@ -41,7 +41,7 @@
 ## 3. 四步强制迁删流程
 
 1. **剥离内部兼容壳**：内部契约不再保留 JSON/SQLite 双读退化，直接更新规范结构体与 `.local.json` 覆盖层。
-2. **统一切换规范命名**：对齐 CLI 标志、根目录 `.mcp.json*` 服务名（`"maint"`）、规则 ID（`session.*` / `gateway.*`）、`SecurityGovernanceProfileV4`（`schemaVersion = 4`）、`maint.control.gov.*.v4`、严格无状态 `MCP 2026-07-28`、Draft 2020-12 `8` 目标配置体系（v4 -> v5 一次性升级使用 `maint config migrate`）与分包构建档案至现行 `v5.x` 契约。
+2. **统一切换规范命名**：对齐 CLI 标志、根目录 `.mcp.json*` 服务名（`"maint"`）、规则 ID（`session.*` / `gateway.*`）、`SecurityGovernanceProfile`（`schemaVersion = 5`）、`maint.control.gov.*.v5`、严格无状态 `MCP 2026-07-28`、Draft 2020-12 `8` 目标配置体系（v4 -> v5 一次性升级使用 `maint config migrate`）与分包构建档案至现行 `v5.x` 契约。
 3. **跨层等价校验**：运行 `ssot_drift`、`cargo test --workspace`、`maint-dev bench --sandbox-only` 与 `maint docs-verify`。
 4. **物理清理与锁死**：删除过时路径，并确认 `maint-dev compat gate --format json` 返回 `ok: true` 且违例数为 `0`。
 

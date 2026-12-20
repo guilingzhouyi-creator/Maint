@@ -64,7 +64,7 @@ maint-governance-core ────┼──────▶ maint-governance
 | `RemediateService` | `reversible_local` | `apply_plan`、`rollback_plan`、`run_dedup` |
 | `ControlPlaneService` | 控制 / 配置 / 治理 | `daemon_reload`、`config_domains`、`config_inventory`、`gov_presets`、`gov_inspect`、`gov_plan_apply`、`gov_apply`、`gov_rollback` |
 
-所有结构化服务响应统一遵循 `maint_protocol::ServiceEnvelope<T>`（涵盖由 `SecurityGovernanceProfileV4` `schemaVersion = 4` 驱动的 `maint.control.governance.{presets,inspect,plan_apply,apply,rollback}.v4`）：
+所有结构化服务响应统一遵循 `maint_protocol::ServiceEnvelope<T>`（涵盖由 `SecurityGovernanceProfile` `schemaVersion = 5` 驱动的 `maint.control.governance.{presets,inspect,plan_apply,apply,rollback}.v5`）：
 
 ```json
 {

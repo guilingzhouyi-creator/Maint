@@ -9,20 +9,20 @@ use maint_primitives::{KleenePrefixPolicy, PathStyle, format_hex_lower_32, limit
 use sha2::{Digest, Sha256};
 
 use super::{
-    CompiledGovernancePolicy, GovernanceCompileViolation, SecurityGovernanceProfileV4,
+    CompiledGovernancePolicy, GovernanceCompileViolation, SecurityGovernanceProfile,
     principal_kind_tag,
 };
 use crate::pdp::{GovernanceErrorCode, MAX_DELEGATION_DEPTH, PrincipalKind};
 
 /// Pure `#![no_std]` compiler validating invariants, detecting Kleene shadowing conflicts,
-/// and freezing a [`SecurityGovernanceProfileV4`] into a deterministic [`CompiledGovernancePolicy`].
+/// and freezing a [`SecurityGovernanceProfile`] into a deterministic [`CompiledGovernancePolicy`].
 pub struct GovernancePolicyCompiler;
 
 impl GovernancePolicyCompiler {
     /// Compile `profile` into an immutable [`CompiledGovernancePolicy`] at `next_epoch`.
     /// Fails closed on any invariant error while surfacing shadowing warnings cleanly.
     pub fn compile(
-        profile: &SecurityGovernanceProfileV4,
+        profile: &SecurityGovernanceProfile,
         next_epoch: u64,
     ) -> Result<CompiledGovernancePolicy, Vec<GovernanceCompileViolation>> {
         let mut errors: Vec<GovernanceCompileViolation> = Vec::new();
@@ -56,7 +56,7 @@ impl GovernancePolicyCompiler {
 }
 
 fn validate_scalar_fields(
-    profile: &SecurityGovernanceProfileV4,
+    profile: &SecurityGovernanceProfile,
     errors: &mut Vec<GovernanceCompileViolation>,
 ) {
     if profile.schema_version != limits::GOV_PROFILE_SCHEMA_VERSION {
@@ -143,7 +143,7 @@ fn validate_scalar_fields(
 }
 
 fn validate_principal_ceilings(
-    profile: &SecurityGovernanceProfileV4,
+    profile: &SecurityGovernanceProfile,
     errors: &mut Vec<GovernanceCompileViolation>,
 ) {
     if profile.principal_ceilings.is_empty() {
@@ -216,7 +216,7 @@ fn validate_principal_ceilings(
 }
 
 fn validate_protected_prefixes(
-    profile: &SecurityGovernanceProfileV4,
+    profile: &SecurityGovernanceProfile,
     errors: &mut Vec<GovernanceCompileViolation>,
     warnings: &mut Vec<GovernanceCompileViolation>,
 ) {
@@ -260,7 +260,7 @@ fn validate_protected_prefixes(
 }
 
 fn validate_allowed_prefixes(
-    profile: &SecurityGovernanceProfileV4,
+    profile: &SecurityGovernanceProfile,
     prefix_policy: &KleenePrefixPolicy,
     errors: &mut Vec<GovernanceCompileViolation>,
     warnings: &mut Vec<GovernanceCompileViolation>,
@@ -294,9 +294,9 @@ fn validate_allowed_prefixes(
     }
 }
 
-/// Deterministic domain-separated SHA-256 fingerprint of a [`SecurityGovernanceProfileV4`].
+/// Deterministic domain-separated SHA-256 fingerprint of a [`SecurityGovernanceProfile`].
 #[must_use]
-pub fn compute_profile_fingerprint(profile: &SecurityGovernanceProfileV4) -> String {
+pub fn compute_profile_fingerprint(profile: &SecurityGovernanceProfile) -> String {
     let mut h = Sha256::new();
     let update_str = |hasher: &mut Sha256, s: &str| {
         let len = u32::try_from(s.len()).unwrap_or(u32::MAX);

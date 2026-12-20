@@ -425,6 +425,9 @@ pub(super) fn build_ops_cmd(
                 snapshot_generation: a.opt_parse("snapshot-generation")?,
             },
         }),
+        ("gov", Some("repair-ledger")) => Ok(Cmd::Gov {
+            action: GovCmd::RepairLedger,
+        }),
         _ => Err(CliParseError::error(format!(
             "unrecognized command path '{root}' {sub:?}"
         ))),

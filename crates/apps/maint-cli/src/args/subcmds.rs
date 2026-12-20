@@ -19,6 +19,7 @@ pub(crate) enum GovCmd {
     Rollback {
         snapshot_generation: Option<usize>,
     },
+    RepairLedger,
 }
 
 #[derive(Debug)]

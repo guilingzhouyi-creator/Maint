@@ -1,6 +1,6 @@
 //! Host file-backed declarative Governance Profile Store with atomic last-known-good rollback.
 //!
-//! Persists [`SecurityGovernanceProfileV4`] under `<out_dir>/state/governance-profile-lkg/`
+//! Persists [`SecurityGovernanceProfile`] under `<out_dir>/state/governance-profile-lkg/`
 //! via [`maint_data::SnapshotRingStore`], validates every candidate through
 //! [`GovernancePolicyCompiler::compile`], enforces optimistic CAS `precondition_etag` checks,
 //! and emits deterministic closed-set [`GovernanceErrorCode`] outcomes for AI Agents.
@@ -18,7 +18,7 @@ use maint_core::error::{MaintError, Result};
 use maint_data::SnapshotRingStore;
 use maint_governance_core::{
     CompiledGovernancePolicy, GovernanceCompileViolation, GovernanceErrorCode,
-    GovernancePolicyCompiler, GovernancePresetId, SecurityGovernanceProfileV4,
+    GovernancePolicyCompiler, GovernancePresetId, SecurityGovernanceProfile,
     compute_profile_fingerprint,
 };
 use std::path::{Path, PathBuf};
@@ -94,7 +94,7 @@ impl GovernanceProfileStore {
                 "invalid governance_runtime.default_preset `{raw_preset}`"
             ))
         })?;
-        let default_profile = SecurityGovernanceProfileV4::from_preset(preset);
+        let default_profile = SecurityGovernanceProfile::from_preset(preset);
         let compiled = GovernancePolicyCompiler::compile(&default_profile, 0);
         let current_sha256 = match &compiled {
             Ok(c) => c.policy_sha256.clone(),
@@ -116,7 +116,7 @@ impl GovernanceProfileStore {
         })
     }
 
-    fn profile_rule_count(profile: &SecurityGovernanceProfileV4) -> usize {
+    fn profile_rule_count(profile: &SecurityGovernanceProfile) -> usize {
         profile
             .protected_uri_prefixes
             .len()
@@ -126,7 +126,7 @@ impl GovernanceProfileStore {
 
     fn plan_with_loaded(
         loaded: &LoadedProfileState,
-        candidate: &SecurityGovernanceProfileV4,
+        candidate: &SecurityGovernanceProfile,
         expected_etag: Option<&str>,
     ) -> GovernanceProfileApplyOutcome {
         let current_rules = Self::profile_rule_count(&loaded.snapshot.profile);
@@ -194,7 +194,7 @@ impl GovernanceProfileStore {
         out_dir: &Path,
         ring: &SnapshotRingStore<StoredGovernanceProfileSnapshot>,
         loaded: &LoadedProfileState,
-        candidate: &SecurityGovernanceProfileV4,
+        candidate: &SecurityGovernanceProfile,
         expected_etag: Option<&str>,
         dry_run: bool,
         approve: bool,
@@ -310,7 +310,7 @@ impl GovernanceProfileStore {
     #[must_use]
     pub fn plan_apply_with_cfg(
         out_dir: &Path,
-        candidate: &SecurityGovernanceProfileV4,
+        candidate: &SecurityGovernanceProfile,
         expected_etag: Option<&str>,
         runtime_cfg: &GovernanceRuntimeCfg,
     ) -> GovernanceProfileApplyOutcome {
@@ -339,7 +339,7 @@ impl GovernanceProfileStore {
     /// Atomic CAS commit with last-known-good ring snapshot (`gov.apply`) honoring [`GovernanceRuntimeCfg`].
     pub fn apply_with_cfg(
         out_dir: &Path,
-        candidate: &SecurityGovernanceProfileV4,
+        candidate: &SecurityGovernanceProfile,
         expected_etag: Option<&str>,
         dry_run: bool,
         approve: bool,

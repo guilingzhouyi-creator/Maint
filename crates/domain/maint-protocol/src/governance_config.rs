@@ -6,8 +6,7 @@ use maint_core::config::catalog::{
     GOV_PROFILE_ID_MAX_LEN, MAX_DELEGATION_DEPTH, MAX_KERNEL_PERMIT_TTL_SEC,
 };
 use maint_governance_core::{
-    GovernanceErrorCode, GovernancePresetId, SecurityGovernanceProfileV4,
-    compute_profile_fingerprint,
+    GovernanceErrorCode, GovernancePresetId, SecurityGovernanceProfile, compute_profile_fingerprint,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -28,10 +27,10 @@ pub struct GovernancePresetDescriptor {
     pub default_permit_ttl_secs: i64,
     pub max_delegation_depth: u8,
     pub policy_sha256: String,
-    pub profile: SecurityGovernanceProfileV4,
+    pub profile: SecurityGovernanceProfile,
 }
 
-/// Typed payload for `control.governance.presets` (`maint.control.governance.presets.v4`).
+/// Typed payload for `control.governance.presets` (`maint.control.governance.presets.v5`).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GovernancePresetsPayload {
@@ -50,7 +49,7 @@ pub fn build_governance_presets_data(include_schema: bool) -> GovernancePresetsP
     let presets: Vec<GovernancePresetDescriptor> = GovernancePresetId::ALL
         .into_iter()
         .map(|preset| {
-            let profile = SecurityGovernanceProfileV4::from_preset(preset);
+            let profile = SecurityGovernanceProfile::from_preset(preset);
             let policy_sha256 = compute_profile_fingerprint(&profile);
             GovernancePresetDescriptor {
                 id: preset.as_str(),
@@ -79,12 +78,12 @@ pub fn build_governance_presets_payload() -> Value {
     maint_core::to_json_value(build_governance_presets_data(true)).unwrap_or_else(|_| json!({}))
 }
 
-/// Strict `additionalProperties: false` JSON Schema Draft 2020-12 for `SecurityGovernanceProfileV4`.
+/// Strict `additionalProperties: false` JSON Schema Draft 2020-12 for `SecurityGovernanceProfile`.
 #[must_use]
 pub fn governance_profile_json_schema() -> Value {
     json!({
         "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "SecurityGovernanceProfileV4",
+        "title": "SecurityGovernanceProfile",
         "description": "Declarative host capability governance profile manifest.",
         "type": "object",
         "additionalProperties": false,

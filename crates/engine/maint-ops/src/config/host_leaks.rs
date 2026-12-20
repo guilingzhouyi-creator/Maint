@@ -12,7 +12,7 @@ use maint_core::pool::{
 };
 use maint_core::sync::read_json_no_bom;
 use maint_core::{AccessTier, HomePaths, Policy, Result};
-use maint_governance::{GovernancePresetId, SecurityGovernanceProfileV4};
+use maint_governance::{GovernancePresetId, SecurityGovernanceProfile};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -245,7 +245,7 @@ pub fn find_all_host_local_leaks(main_dir: &Path) -> Result<Vec<FileHostLeakRepo
             .and_then(GovernancePresetId::parse)
             .unwrap_or(GovernancePresetId::AgentSandbox);
         let default_val =
-            maint_core::to_json_value(SecurityGovernanceProfileV4::from_preset(preset))?;
+            maint_core::to_json_value(SecurityGovernanceProfile::from_preset(preset))?;
         let mut leaks = Vec::new();
         for &ptr in HOST_LOCAL_GOVERNANCE_POINTERS {
             let Some(entry) = read_json_pointer_value(&base_val, ptr) else {

@@ -21,15 +21,15 @@ pub use analyzer::{
 };
 pub use ledger_io::{
     FILE_GOVERNANCE_DECISIONS_JSONL, GovernanceChainAudit, GovernanceDecisionReceipt,
-    GovernanceLedgerSummary, audit_governance_ledger_and_merkle, compute_governance_merkle_head,
-    flush_governance_ledger_for, governance_decisions_path, receipt_hash_computations_total,
-    shrink_governance_caches, verify_chain_only, verify_chain_with_merkle,
-    verify_governance_ledger_chain,
+    GovernanceLedgerRepairReport, GovernanceLedgerSummary, audit_governance_ledger_and_merkle,
+    compute_governance_merkle_head, flush_governance_ledger_for, governance_decisions_path,
+    receipt_hash_computations_total, repair_rotate_governance_ledger, shrink_governance_caches,
+    verify_chain_only, verify_chain_with_merkle, verify_governance_ledger_chain,
 };
 pub use maint_governance_core::{
     AccessTier, CompiledGovernancePolicy, GovernanceCompileViolation, GovernanceErrorCode,
     GovernancePolicyCompiler, GovernancePresetId, IdempotencyLedger, IdempotencyLookup,
-    KernelConsumedReceipt, SecurityGovernanceProfileV4, Severity, check_anti_downgrade,
+    KernelConsumedReceipt, SecurityGovernanceProfile, Severity, check_anti_downgrade,
     check_anti_downgrade_compiled, compute_profile_fingerprint, scoped_idempotency_key,
 };
 pub use merkle::{

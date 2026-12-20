@@ -206,7 +206,7 @@ pub const PROTOCOL_SUNSET_SCHEDULE: &[ProtocolSunsetSpec] = &[
             patch: 0,
         },
         pattern: "GovernanceKernelProfileV1",
-        target_replacement: "SecurityGovernanceProfileV4",
+        target_replacement: "SecurityGovernanceProfile",
     },
     ProtocolSunsetSpec {
         id: "SUNSET-MCP-INITIALIZE",

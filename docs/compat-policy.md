@@ -41,7 +41,7 @@
 ## 3. Mandatory 4-Step Cleanup Protocol
 
 1. **Remove Runtime Shims**: Avoid dual-read JSON/SQLite fallbacks in internal schemas; update canonical structs and overlays directly.
-2. **Adopt Canonical Contracts**: Align CLI flags, `.mcp.json*` server names (`"maint"`), catalog IDs (`session.*`, `gateway.*`), `SecurityGovernanceProfileV4` (`schemaVersion = 4`), `maint.control.gov.*.v4`, strictly stateless `MCP 2026-07-28`, Draft 2020-12 `8`-target config schemas (use `maint config migrate` for one-shot v4 -> v5 upgrades), and binary profiles (`maint` / `maintd-user` / `maintd-sys`) directly to canonical `v5.x` contracts.
+2. **Adopt Canonical Contracts**: Align CLI flags, `.mcp.json*` server names (`"maint"`), catalog IDs (`session.*`, `gateway.*`), `SecurityGovernanceProfile` (`schemaVersion = 5`), `maint.control.gov.*.v5`, strictly stateless `MCP 2026-07-28`, Draft 2020-12 `8`-target config schemas (use `maint config migrate` for one-shot v4 -> v5 upgrades), and binary profiles (`maint` / `maintd-user` / `maintd-sys`) directly to canonical `v5.x` contracts.
 3. **Verify Parity Across Layers**: Run `ssot_drift`, `cargo test --workspace`, `maint-dev bench --sandbox-only`, and `maint docs-verify`.
 4. **Delete & Ratchet**: Remove retired bridges physically and confirm `maint-dev compat gate --format json` reports `ok: true` with zero violations.
 

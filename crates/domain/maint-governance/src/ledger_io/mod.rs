@@ -4,8 +4,10 @@
 //! - Single-pass `DOM_TAG_GOV_RECEIPT_V5` hashing delegated to `maint-governance-core`,
 //! - Separated `verify_chain_only` (zero Merkle alloc) vs `verify_chain_with_merkle` (single pass).
 
+mod repair;
 mod verify;
 
+pub use repair::{GovernanceLedgerRepairReport, repair_rotate_governance_ledger};
 pub use verify::{
     audit_governance_ledger_and_merkle, compute_governance_merkle_head, verify_chain_only,
     verify_chain_with_merkle, verify_governance_ledger_chain,

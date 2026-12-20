@@ -54,7 +54,7 @@ mod pdp_and_profile {
     #[test]
     fn pdp_enforces_4d_budget_subprocess_denial_empty_scope_clock_skew_and_cap_revocation() {
         let profile =
-            SecurityGovernanceProfileV4::from_preset(GovernancePresetId::StrictNonInteractive);
+            SecurityGovernanceProfile::from_preset(GovernancePresetId::StrictNonInteractive);
         let compiled_res = GovernancePolicyCompiler::compile(&profile, 1);
         assert!(compiled_res.is_ok(), "preset must compile");
         let Ok(compiled) = compiled_res else {
@@ -225,7 +225,7 @@ mod pdp_and_profile {
     #[test]
     fn compiler_rejects_empty_protected_and_t2_without_elicitation() {
         let mut bad =
-            SecurityGovernanceProfileV4::from_preset(GovernancePresetId::StrictNonInteractive);
+            SecurityGovernanceProfile::from_preset(GovernancePresetId::StrictNonInteractive);
         bad.protected_uri_prefixes.clear();
         let errs_res = GovernancePolicyCompiler::compile(&bad, 2);
         assert!(errs_res.is_err(), "must reject empty safelist");
@@ -237,7 +237,7 @@ mod pdp_and_profile {
                 .any(|e| e.error_code == GovernanceErrorCode::SafelistMissing)
         );
 
-        let mut bad2 = SecurityGovernanceProfileV4::from_preset(GovernancePresetId::AgentSandbox);
+        let mut bad2 = SecurityGovernanceProfile::from_preset(GovernancePresetId::AgentSandbox);
         bad2.principal_ceilings[0].max_tier = AccessTier::ElevatedSystem;
         bad2.principal_ceilings[0].require_elicitation_for_t2 = false;
         let errs2_res = GovernancePolicyCompiler::compile(&bad2, 2);
@@ -275,7 +275,7 @@ mod hardening_regressions {
 
     fn strict_noninteractive_compiled() -> CompiledGovernancePolicy {
         let profile =
-            SecurityGovernanceProfileV4::from_preset(GovernancePresetId::StrictNonInteractive);
+            SecurityGovernanceProfile::from_preset(GovernancePresetId::StrictNonInteractive);
         expect_ok(
             GovernancePolicyCompiler::compile(&profile, 1),
             "preset compile",
@@ -321,7 +321,7 @@ mod hardening_regressions {
     #[test]
     fn compile_rejects_subprocess_denial_off_and_missing_ceilings() {
         let mut profile =
-            SecurityGovernanceProfileV4::from_preset(GovernancePresetId::StrictNonInteractive);
+            SecurityGovernanceProfile::from_preset(GovernancePresetId::StrictNonInteractive);
         profile.deny_agent_subprocesses = false;
         let err = GovernancePolicyCompiler::compile(&profile, 2)
             .err()
@@ -329,7 +329,7 @@ mod hardening_regressions {
         assert!(err.iter().any(|v| v.pointer == "/denyAgentSubprocesses"));
 
         let mut empty =
-            SecurityGovernanceProfileV4::from_preset(GovernancePresetId::StrictNonInteractive);
+            SecurityGovernanceProfile::from_preset(GovernancePresetId::StrictNonInteractive);
         empty.principal_ceilings.clear();
         let err = GovernancePolicyCompiler::compile(&empty, 2)
             .err()
@@ -337,7 +337,7 @@ mod hardening_regressions {
         assert!(err.iter().any(|v| v.pointer == "/principalCeilings"));
 
         let mut no_agent =
-            SecurityGovernanceProfileV4::from_preset(GovernancePresetId::StrictNonInteractive);
+            SecurityGovernanceProfile::from_preset(GovernancePresetId::StrictNonInteractive);
         no_agent
             .principal_ceilings
             .retain(|r| r.kind != PrincipalKind::AiAgentMcp);
@@ -764,7 +764,7 @@ mod hardening_regressions {
         assert_eq!(small_idem.len(), 16);
 
         let mut max_ttl_profile =
-            SecurityGovernanceProfileV4::from_preset(GovernancePresetId::AgentSandbox);
+            SecurityGovernanceProfile::from_preset(GovernancePresetId::AgentSandbox);
         max_ttl_profile.default_permit_ttl_secs =
             maint_primitives::limits::MAX_KERNEL_PERMIT_TTL_SEC;
         assert!(GovernancePolicyCompiler::compile(&max_ttl_profile, 1).is_ok());

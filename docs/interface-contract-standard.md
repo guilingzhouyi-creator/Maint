@@ -64,7 +64,7 @@ maint-governance-core ────┼──────▶ maint-governance
 | `RemediateService` | `reversible_local` | `apply_plan`, `rollback_plan`, `run_dedup` |
 | `ControlPlaneService` | Control / Config / Gov | `daemon_reload`, `config_domains`, `config_inventory`, `gov_presets`, `gov_inspect`, `gov_plan_apply`, `gov_apply`, `gov_rollback` |
 
-- All structured service envelopes conform to `maint_protocol::ServiceEnvelope<T>` (including `maint.control.governance.{presets,inspect,plan_apply,apply,rollback}.v4`, backed by `SecurityGovernanceProfileV4` `schemaVersion = 4`):
+- All structured service envelopes conform to `maint_protocol::ServiceEnvelope<T>` (including `maint.control.governance.{presets,inspect,plan_apply,apply,rollback}.v5`, backed by `SecurityGovernanceProfile` `schemaVersion = 5`):
 
 ```json
 {

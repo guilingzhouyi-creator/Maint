@@ -19,7 +19,7 @@
 | `logging_policy` | `logging-policy.json` + `logging-policy.local.json` | 统一 `LoggingPolicy`：日志轮转、`thirdParty` EXT 分流、脱敏、`telemetryDigest`、守护保留与趋势上限 | `global_config_plane_pool().snapshot_for(home).observability` |
 | `catalog_overrides` | `catalog-overrides.local.json` | 稀疏 `CatalogOverridesDoc`：按需覆盖 `agentCatalog`、`governanceMatrix`、`elevationRegistry`、`proxyStacks`、`cleanCatalog`、`toolchainProbes`、`portAppRules` | `CatalogOverridesDoc::load_from_main_dir` / `ConfigPlanePool` |
 | `third_party_extensions` | `<out_dir>/config/third-party-extensions.json` | 用户态普通权限计划任务、伴生服务与用户网络栈（高权限 `maintd-sys` **绝不**读取） | `load_third_party_extensions` |
-| `governance_profile` | `governance-profile.json` + `governance-profile.local.json` | 生效的 `SecurityGovernanceProfileV4`（`schemaVersion = 4`、`principalCeilings`、URI 前缀） | `GovernanceProfileStore::load_compiled_with_cfg` |
+| `governance_profile` | `governance-profile.json` + `governance-profile.local.json` | 生效的 `SecurityGovernanceProfile`（`schemaVersion = 5`、`principalCeilings`、URI 前缀） | `GovernanceProfileStore::load_compiled_with_cfg` |
 | `docs_contract` | `docs-contract.json` | 仓库与主目录 `DocsContractCfg` 行数预算、必选文档与退役端口校验 | `DocsContractCfg::load_optional` |
 | `integrations` | `integrations.json` + `integrations.local.json` | 中立 `IntegrationsCfg`：CloudEvents Webhook、OTLP 端点、联邦 MCP 服务器、`memoryBridge`、`externalSources` | `maint_ops::config::targets` |
 
