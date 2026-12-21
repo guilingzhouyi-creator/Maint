@@ -1322,3 +1322,93 @@ pub fn proof_binary_locale_pack_rejects_esc_bidi_and_oob() {
         .is_err()
     );
 }
+
+// 25. Stage P4: PackedCell clamps untrusted color slots and band-staged scrollbar clipping never panics/OOBs.
+#[kani::proof]
+#[kani::unwind(6)]
+pub fn proof_band_packed_cell_and_scrollbar_bounds() {
+    use os_abi::color_abi::{CLIENT_COLOR_COUNT, ClientPaletteV2, PAL_BG, PAL_FG};
+    use os_abi::display_abi::{PackedCell, ScrollbarMetrics};
+    use os_abi::display_geom::rasterize_scrollbar_band;
+
+    let glyph: u16 = kani::any();
+    let fg: u8 = kani::any();
+    let bg: u8 = kani::any();
+    let attr: u8 = kani::any();
+    let cell = PackedCell::new(glyph, fg, bg, attr);
+    assert_eq!(cell.glyph(), glyph);
+    assert!((cell.fg() as usize) < CLIENT_COLOR_COUNT);
+    assert!((cell.bg() as usize) < CLIENT_COLOR_COUNT);
+    if (fg as usize) >= CLIENT_COLOR_COUNT {
+        assert_eq!(cell.fg(), PAL_FG);
+    }
+    if (bg as usize) >= CLIENT_COLOR_COUNT {
+        assert_eq!(cell.bg(), PAL_BG);
+    }
+
+    let band_y0: u16 = kani::any();
+    let track_y: u16 = kani::any();
+    let thumb_y: u16 = kani::any();
+    kani::assume(band_y0 <= 12 && track_y <= 12 && thumb_y <= 16);
+    let sb = ScrollbarMetrics {
+        track_x: 10,
+        track_y,
+        track_w: 4,
+        track_h: 4,
+        thumb_y,
+        thumb_h: 2,
+        active_scroll: kani::any(),
+        visible: true,
+    };
+    let mut pixels = [0u32; 16 * 8];
+    let rect = rasterize_scrollbar_band(
+        sb,
+        band_y0,
+        8,
+        16,
+        16,
+        16,
+        0,
+        ClientPaletteV2::slate_dark(),
+        &mut pixels,
+    );
+    if let Some(r) = rect {
+        assert!(r.y >= band_y0);
+        assert!(u32::from(r.y) + u32::from(r.height) <= u32::from(band_y0) + 8);
+    }
+}
+
+// 26. Stage P5: EEVDF bounded vlag & HierarchicalTimerWheel::next_expiry_tick exactness.
+#[kani::proof]
+#[kani::unwind(8)]
+pub fn proof_eevdf_vlag_and_timer_next_expiry_bounds() {
+    use os_tcb::sched::{EevdfRunQueue, HierarchicalTimerWheel, NICE_ZERO_IDX};
+
+    let mut rq: EevdfRunQueue<4> = EevdfRunQueue::new();
+    let exec_t: u64 = kani::any();
+    kani::assume(exec_t >= 1 && exec_t <= 16);
+    assert!(rq.enqueue(0, NICE_ZERO_IDX, 4, None).is_ok());
+    assert!(rq.enqueue(1, NICE_ZERO_IDX, 4, None).is_ok());
+    let picked = rq.pick_next();
+    assert!(picked.is_some());
+    assert!(
+        rq.charge_execution(picked.unwrap_or((0, 0)).0, exec_t)
+            .is_ok()
+    );
+    let blk = rq.block_current_preserve_lag();
+    assert!(blk.is_some());
+    if let Some((tcb, lag)) = blk {
+        let max_lag = (4 * 1024) as i64;
+        assert!(lag >= -max_lag && lag <= max_lag);
+        assert!(rq.wake_enqueue_with_lag(tcb, NICE_ZERO_IDX, 4).is_ok());
+    }
+
+    let d1: u64 = kani::any();
+    let d2: u64 = kani::any();
+    kani::assume(d1 >= 10 && d1 <= 500 && d2 >= 10 && d2 <= 500);
+    let mut wheel: HierarchicalTimerWheel<4> = HierarchicalTimerWheel::new(10);
+    assert!(wheel.arm(1, d1, 1).is_ok());
+    assert!(wheel.arm(1, d2, 2).is_ok());
+    let expected = if d1 <= d2 { d1 } else { d2 };
+    assert_eq!(wheel.next_expiry_tick(), Some(expected));
+}

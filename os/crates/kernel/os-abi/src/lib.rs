@@ -37,6 +37,7 @@ pub mod crypto;
 pub mod device_abi;
 pub mod display_abi;
 pub mod display_geom;
+mod display_packed_raster;
 mod display_raster;
 pub mod dma_nvme;
 pub mod driver_grant;
@@ -152,12 +153,12 @@ pub use color_abi::{
     sanitize_display_byte,
 };
 pub use compositor_abi::{
-    CONSOLE_PORTAL_FLAG_ALL, CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_INTERACTIVE,
-    CONSOLE_PORTAL_FLAG_SELFCHECK, CompositorLayerKind, ConsoleShmPortalHeaderV2,
-    INIT_USER_FLAG_ALL, INIT_USER_FLAG_INTERACTIVE, INIT_USER_FLAG_SELFCHECK,
-    InitUserProcessDescV2, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_ALL,
-    SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE, SURFACE_LAYER_FLAG_TRUSTED_OVERLAY,
-    SurfaceLayerDescV2,
+    CONSOLE_PORTAL_FLAG_ALL, CONSOLE_PORTAL_FLAG_BAND_STAGING, CONSOLE_PORTAL_FLAG_HAS_GOP,
+    CONSOLE_PORTAL_FLAG_INTERACTIVE, CONSOLE_PORTAL_FLAG_SELFCHECK, CompositorLayerKind,
+    ConsoleShmPortalHeaderV2, INIT_USER_FLAG_ALL, INIT_USER_FLAG_INTERACTIVE,
+    INIT_USER_FLAG_SELFCHECK, InitUserProcessDescV2, SURFACE_CAP_TRUSTED_OVERLAY,
+    SURFACE_LAYER_FLAG_ALL, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
+    SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2,
 };
 pub use console_shm::{
     CONSOLE_IPC_FLAG_NEEDS_TELEMETRY, ConsoleDirtyBatchV2, ConsoleIpcReplyV2, ConsoleIpcRequestV2,
@@ -176,8 +177,8 @@ pub use device_abi::{
     DriverBindPlanV2, DriverClassId, DriverClassManagerPort, DriverMatchRuleV2,
 };
 pub use display_abi::{
-    BootFramebufferDescV2, DirtyRectV2, DisplaySurfaceGrantV2, RasterGridParams,
-    SurfaceCommitReqV2, encode_pixel_v2,
+    BootFramebufferDescV2, DirtyRectV2, DisplaySurfaceGrantV2, PackedCell, PackedGridBandParams,
+    RasterGridParams, ScrollbarMetrics, SurfaceCommitReqV2, encode_pixel_v2,
 };
 pub use dma_nvme::{DmaSgEntryV2, IommuMapDescV2};
 pub use driver_grant::{

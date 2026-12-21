@@ -255,6 +255,20 @@ impl<const CPUS: usize> TopologySmpScheduler<CPUS> {
         } else {
             0
         };
+        // Hot-wakeup O(1) short-circuit: when preferred CPU is already idle and matches class,
+        // skip LLC/NUMA table lookups and eager 8-way candidate mask construction.
+        let pref_idle = (allowed & idle & pref_bit) != 0;
+        if pref_idle {
+            let fast_hit = match class {
+                TaskPlacementClass::RtLatencyPinned => (p_mask & prim_mask & pref_bit) != 0,
+                TaskPlacementClass::InteractiveForeground => (p_mask & pref_bit) != 0,
+                TaskPlacementClass::ThroughputCompute => true,
+                TaskPlacementClass::BackgroundMaintenance => (eff_mask & pref_bit) != 0,
+            };
+            if fast_hit {
+                return Some(preferred_cpu);
+            }
+        }
         let pref_llc = self
             .topology
             .llc_cluster_mask(self.topology.llc_cluster_of(preferred_cpu));

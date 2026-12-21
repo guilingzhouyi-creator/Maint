@@ -118,6 +118,7 @@ impl AcpiDiscoveryReport {
     }
 }
 
+#[cold]
 fn read_validated_sdt<R: PhysMemReader>(
     reader: &R,
     phys: u64,

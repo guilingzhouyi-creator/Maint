@@ -17,19 +17,21 @@ use os_abi::constants::{
     KERN_CAP_RIGHT_ALL, KEY_BACKSPACE, KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_F1, KEY_F2, KEY_LEFT,
     KEY_MOD_CTRL, KEY_RIGHT, KEY_TAB, KEY_UP, SVC_TIER_MAX, UI_CONSOLE_CANCEL_MSG,
 };
+use os_abi::display_abi::ScrollbarMetrics;
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::input_abi::{KeyActionV2, KeyEventV2};
 use os_abi::pipe_stage_abi::PipeStageList;
 use os_abi::pipeline_abi::UserSessionScopeV2;
 use os_abi::stream_abi::RenderFrameBudget;
-use os_abi::utf8::{floor_char_boundary, str_from_fixed};
+use os_abi::utf8::str_from_fixed;
 use os_user_procmgr::UserProcessManager;
 
 use crate::console::MAX_CONSOLE_LINE_BYTES;
 use crate::console_history::ConsoleHistory;
-use crate::draft_drawer::{ActiveDrawer, DraftState, PasteOutcome};
+use crate::draft_drawer::{ActiveDrawer, DraftState};
 use crate::headless_session::ConsoleLoopEvent;
+use crate::scrollback::ScrollbackRing;
 use crate::stream_consumer::StreamOutputConsumer;
 use crate::syntax_predict::{PredictionViewMode, compute_predictions};
 use crate::terminal_grid::{
@@ -45,6 +47,7 @@ pub struct InteractiveConsole<
     pub catalog: CatalogProjectionView<32>,
     pub user_procmgr: UserProcessManager<16, 4>,
     pub grid: TerminalGridSoA<COLS, ROWS, CELLS>,
+    pub scrollback: ScrollbackRing,
     pub theme: ClientPaletteV2,
     pub history: ConsoleHistory<16>,
     pub stream_consumer: StreamOutputConsumer,
@@ -70,54 +73,24 @@ pub struct InteractiveConsole<
     pub(crate) active_workspace_len: u8,
     pub(crate) last_fast_status_seq: u32,
     pub(crate) last_fast_status: KernelFastStatusSnapshot,
+    pub(crate) scroll_offset: usize,
+    pub(crate) last_scrollbar: ScrollbarMetrics,
+    pub(crate) in_input_batch: bool,
+    pub(crate) prompt_dirty: bool,
 }
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
 {
-    /// Construct an empty const-initialized instance (zero stack copy during bare-metal bring-up).
-    #[must_use]
-    pub const fn new_const() -> Self {
-        Self {
-            catalog: CatalogProjectionView::new(),
-            user_procmgr: UserProcessManager::new(),
-            grid: TerminalGridSoA::new(COLS as u16, ROWS as u16),
-            theme: ClientPaletteV2::slate_dark(),
-            history: ConsoleHistory::new(),
-            stream_consumer: StreamOutputConsumer::new(RenderFrameBudget::DEFAULT_INTERACTIVE),
-            predict_mode: PredictionViewMode::Inline,
-            draft: DraftState::new_const(),
-            wire_scratch: [0u8; 512],
-            history_nav: None,
-            active_pipe_stages: None,
-            active_job_id: None,
-            selected_job_id: None,
-            active_session_id: 1,
-            active_req_seq: 0,
-            last_tick: 0,
-            principal_kind: 0,
-            principal_max_tier: 0,
-            held_rights: 0,
-            policy_epoch: 1,
-            focus_generation: 1,
-            last_cmd_ok: true,
-            prompt_row: 1,
-            listview_drawn_rows: 0,
-            active_workspace: *b"workspace\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
-            active_workspace_len: 9,
-            last_fast_status_seq: 0,
-            last_fast_status: KernelFastStatusSnapshot::EMPTY,
-        }
-    }
-
-    /// Initialize catalog projection, attenuated session scope, geometry, and header in place.
-    pub fn init_in_place(
+    /// Initialize catalog projection, session scope, geometry, and header in place by reference.
+    #[inline(never)]
+    pub fn init_in_place_ref(
         &mut self,
         fb_width: u16,
         fb_height: u16,
         preset: ConsoleThemePreset,
         scope: UserSessionScopeV2,
-        catalog: CatalogProjectionView<32>,
+        catalog: &CatalogProjectionView<32>,
     ) -> Result<(), KernelErrorCode> {
         scope.validate()?;
         self.theme = ClientPaletteV2::by_preset(preset);
@@ -127,14 +100,25 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             self.theme.pad_x_px,
             self.theme.pad_y_px,
         );
+        let vr = self.grid.visible_rows();
         self.grid
-            .set_reserved_bottom_rows(u8::from(self.grid.visible_rows() >= 4));
-        self.switch_session(scope, catalog)?;
+            .set_reserved_bottom_rows(if vr >= 6 { 2 } else { u8::from(vr >= 4) });
+        self.switch_session_ref(scope, catalog)?;
         self.reset_fullscreen_header();
         Ok(())
     }
 
-    /// Construct an initialized instance from Ring 1-provisioned `scope` and `catalog`.
+    pub fn init_in_place(
+        &mut self,
+        fb_width: u16,
+        fb_height: u16,
+        preset: ConsoleThemePreset,
+        scope: UserSessionScopeV2,
+        catalog: CatalogProjectionView<32>,
+    ) -> Result<(), KernelErrorCode> {
+        self.init_in_place_ref(fb_width, fb_height, preset, scope, &catalog)
+    }
+
     pub fn new(
         fb_width: u16,
         fb_height: u16,
@@ -143,19 +127,18 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         catalog: CatalogProjectionView<32>,
     ) -> Result<Self, KernelErrorCode> {
         let mut this = Self::new_const();
-        this.init_in_place(fb_width, fb_height, preset, scope, catalog)?;
+        this.init_in_place_ref(fb_width, fb_height, preset, scope, &catalog)?;
         Ok(this)
     }
 
-    /// Switch active user session: wipes draft input, history, and in-flight request state
-    /// so zero session-scoped history or draft tokens can leak across principals/sessions.
-    pub fn switch_session(
+    /// Switch active user session by reference (zero `CatalogProjectionView` stack copy).
+    pub fn switch_session_ref(
         &mut self,
         scope: UserSessionScopeV2,
-        catalog: CatalogProjectionView<32>,
+        catalog: &CatalogProjectionView<32>,
     ) -> Result<(), KernelErrorCode> {
         scope.validate()?;
-        self.catalog = catalog;
+        self.catalog.clone_from(catalog);
         self.principal_kind = scope.principal_kind;
         self.principal_max_tier = scope.max_tier.min(SVC_TIER_MAX);
         self.held_rights = scope.max_rights_mask & KERN_CAP_RIGHT_ALL;
@@ -171,11 +154,25 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.listview_drawn_rows = 0;
         self.history = ConsoleHistory::new();
         self.history_nav = None;
+        self.scrollback.clear();
+        self.scroll_offset = 0;
+        self.last_scrollbar = ScrollbarMetrics::EMPTY;
+        self.prompt_dirty = false;
         self.stream_consumer = StreamOutputConsumer::new(RenderFrameBudget::DEFAULT_INTERACTIVE);
         self.user_procmgr = UserProcessManager::new();
         let _ = self.user_procmgr.register_session(scope)?;
         self.grid.mark_all_dirty();
         Ok(())
+    }
+
+    /// Switch active user session: wipes draft input, history, and in-flight request state
+    /// so zero session-scoped history or draft tokens can leak across principals/sessions.
+    pub fn switch_session(
+        &mut self,
+        scope: UserSessionScopeV2,
+        catalog: CatalogProjectionView<32>,
+    ) -> Result<(), KernelErrorCode> {
+        self.switch_session_ref(scope, &catalog)
     }
 
     #[must_use]
@@ -207,40 +204,6 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.draft.as_str()
     }
 
-    /// Stage clipboard/paste input into `DraftState` safely (multi-line never auto-executes).
-    pub fn feed_paste_text(&mut self, text: &str) -> PasteOutcome {
-        let out = self.draft.stage_paste(text);
-        self.redraw_active_prompt();
-        out
-    }
-
-    /// Update active session workspace name displayed in the OCap prompt URI (`kern.ns://s{id}/{ws}`).
-    pub fn set_active_workspace(&mut self, name: &str) {
-        let trimmed = name.trim();
-        let src = if trimmed.is_empty() {
-            b"workspace".as_slice()
-        } else {
-            trimmed.as_bytes()
-        };
-        let n = floor_char_boundary(src, self.active_workspace.len());
-        self.active_workspace.fill(0);
-        self.active_workspace[..n].copy_from_slice(&src[..n]);
-        self.active_workspace_len = n as u8;
-    }
-
-    #[must_use]
-    pub fn active_workspace_str(&self) -> &str {
-        str_from_fixed(
-            &self.active_workspace,
-            usize::from(self.active_workspace_len),
-        )
-    }
-
-    /// Explicitly select a job owned by the active session for `Ctrl+C` cancellation.
-    pub fn select_job_for_cancel(&mut self, job_id: Option<u32>) {
-        self.selected_job_id = job_id;
-    }
-
     fn refresh_candidate_drawer(&mut self) {
         if self.predict_mode == PredictionViewMode::ListView && self.draft.len > 0 {
             let pred = compute_predictions(
@@ -256,16 +219,16 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         }
     }
 
-    /// Switch client theme preset live at runtime and mark the whole grid dirty for recolor.
-    pub fn set_theme_preset(&mut self, preset: ConsoleThemePreset) {
-        self.theme = ClientPaletteV2::by_preset(preset);
-        self.grid.mark_all_dirty();
-    }
-
     /// Process one [`KeyEventV2`] inside unprivileged Ring 2 (zero supervisor authority).
     pub fn feed_key_event(&mut self, ev: KeyEventV2, now_tick: u64) -> ConsoleLoopEvent {
         if ev.action != KeyActionV2::Press as u8 {
             return ConsoleLoopEvent::NoOp;
+        }
+        if let Some(scroll_ev) = self.try_handle_scroll_key(ev) {
+            return scroll_ev;
+        }
+        if self.scroll_offset > 0 {
+            let _ = self.snap_to_bottom();
         }
         if (ev.modifiers & KEY_MOD_CTRL) != 0
             && (ev.utf8_scalar == u32::from(b'l') || ev.utf8_scalar == u32::from(b'L'))
@@ -347,7 +310,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         }
         if ev.keycode == KEY_LEFT {
             if self.draft.move_left() {
-                self.redraw_active_prompt();
+                self.schedule_prompt_redraw();
                 return ConsoleLoopEvent::Edited;
             }
             return ConsoleLoopEvent::NoOp;
@@ -355,7 +318,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         if ev.keycode == KEY_RIGHT {
             if self.draft.cursor < self.draft.len {
                 let _ = self.draft.move_right();
-                self.redraw_active_prompt();
+                self.schedule_prompt_redraw();
                 return ConsoleLoopEvent::Edited;
             }
             if self.draft.len == 0 {
@@ -387,7 +350,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             let _ = self.draft.backspace_scalar();
             self.history_nav = None;
             self.refresh_candidate_drawer();
-            self.redraw_active_prompt();
+            self.schedule_prompt_redraw();
             return ConsoleLoopEvent::Edited;
         }
         if ev.keycode == KEY_TAB {
@@ -434,7 +397,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             let _ = self.draft.insert_scalar(ev.utf8_scalar);
             self.history_nav = None;
             self.refresh_candidate_drawer();
-            self.redraw_active_prompt();
+            self.schedule_prompt_redraw();
             return ConsoleLoopEvent::Edited;
         }
         ConsoleLoopEvent::NoOp

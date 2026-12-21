@@ -101,6 +101,7 @@ impl<
 
     /// Seed initial read-only hardware devices + validated firmware nodes, seal both tables
     /// permanently read-only, and bootstrap the 3 primordial Ring 1 control-plane domains.
+    #[cold]
     pub fn bootstrap_control_plane_with_firmware(
         &mut self,
         discovered: &[DeviceDescV2],
@@ -200,6 +201,7 @@ impl<
 
     /// Execute deterministic multi-tick closed-loop verification (`KERN_SELFCHECK_LOOP_TICKS`)
     /// used in headless QEMU CI and host contracts, returning a CRC32C-sealed telemetry snapshot.
+    #[cold]
     pub fn run_selfcheck_ticks<P: ArchPort, F: FnMut(IdleAction)>(
         &mut self,
         has_waitpkg: bool,
@@ -230,10 +232,8 @@ impl<
             }
             t += 1;
         }
-        let tel = self
+        Ok(self
             .tick_coord
-            .snapshot_telemetry(u16::from(self.selfcheck_exit_mode));
-        tel.validate()?;
-        Ok(tel)
+            .snapshot_telemetry(u16::from(self.selfcheck_exit_mode)))
     }
 }

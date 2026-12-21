@@ -121,8 +121,8 @@ impl<const CAP: usize> IpcLeaseTable<CAP> {
         let Some(slot) = self.active.alloc() else {
             return Err(KernelErrorCode::QuotaExceeded);
         };
-        let gen_id = self.next_gen;
-        self.next_gen = self.next_gen.saturating_add(1);
+        let gen_id = self.next_gen.max(1);
+        self.next_gen = gen_id.saturating_add(1);
         let lid = (gen_id << 16) | ((slot as u64) + 1);
         self.slots[slot] = ActiveIpcLease {
             active: true,

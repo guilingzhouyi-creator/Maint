@@ -168,8 +168,6 @@ pub fn init_vtd_blk_authority(
         .saturating_add(0x1000) as usize;
     let bar_pages = max_off.div_ceil(4096).clamp(1, MAX_BAR_MAP_PAGES);
 
-    // Allocate fresh zeroed DMA frames per grant lifecycle so quiesce/revoke reclaims them cleanly.
-    let (dma0, dma1) = (FrameId(0), FrameId(0));
     if vtd
         .attach_bdf_domain(bdf, VTD_BLK_DOMAIN_ID, &mut alloc_kernel_frame)
         .is_err()
@@ -193,8 +191,6 @@ pub fn init_vtd_blk_authority(
         st.notify_off = notify_off;
         st.notify_mult = notify_mult;
         st.device_off = device_off;
-        st.dma0 = dma0;
-        st.dma1 = dma1;
         st.vtd_ready = true;
         st.vtd.write(vtd);
     }
@@ -324,19 +320,20 @@ pub fn bind_driver_grant() -> Result<u32, KernelErrorCode> {
 
     // SAFETY: `blkdrv_shm_hhdm` is a validated 8 KiB HHDM WB-RAM alias owned by Ring 0 during grant setup.
     unsafe {
-        let portal = &mut *(st.blkdrv_shm_hhdm as *mut BlkDrvPortalV2);
-        *portal = BlkDrvPortalV2::empty();
-        portal.state = BLKDRV_STATE_UNBOUND;
-        portal.grant_epoch = st.grant_epoch;
-        portal.restart_count = st.restart_count;
-        portal.bar_user_va = KERN_DRV_BLK_BAR_VA;
-        portal.bar_len_bytes = (st.bar_pages * 4096) as u32;
-        portal.common_off = st.common_off;
-        portal.notify_off = st.notify_off;
-        portal.notify_mult = st.notify_mult;
-        portal.device_off = st.device_off;
-        portal.dma_user_va = KERN_DRV_BLK_DMA_VA;
-        portal.dma_iova_base = IOVA_QUEUE_PAGE;
+        *(st.blkdrv_shm_hhdm as *mut BlkDrvPortalV2) = BlkDrvPortalV2 {
+            state: BLKDRV_STATE_UNBOUND,
+            grant_epoch: st.grant_epoch,
+            restart_count: st.restart_count,
+            bar_user_va: KERN_DRV_BLK_BAR_VA,
+            bar_len_bytes: (st.bar_pages * 4096) as u32,
+            common_off: st.common_off,
+            notify_off: st.notify_off,
+            notify_mult: st.notify_mult,
+            device_off: st.device_off,
+            dma_user_va: KERN_DRV_BLK_DMA_VA,
+            dma_iova_base: IOVA_QUEUE_PAGE,
+            ..BlkDrvPortalV2::empty()
+        };
     }
     core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
     if st.grant_epoch == 1 {

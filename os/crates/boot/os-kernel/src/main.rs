@@ -246,7 +246,7 @@ mod baremetal_entry {
         let online_cpus = live_topo.online_mask().count_ones().max(1) as u8;
 
         // Run deterministic Ring 0 control-plane bootstrap and self-check ticks.
-        let mut kloop: KernelMainLoop<4, 4, 2, 16, 4, 4> =
+        let mut kloop: KernelMainLoop<4, 1, 1, 16, 4, 1> =
             KernelMainLoop::from_boot_info_with_topology(boot_info, live_topo);
         let valid_devs = dev_count.min(boot_devs.len());
         if kloop
@@ -356,19 +356,16 @@ mod baremetal_entry {
             };
             if exit_reason == KERN_USER_EXIT_SELFCHECK_OK {
                 serial.write_str(KERN_TAG_USER_CONSOLE_SELFCHECK_OK);
-                serial.write_str(KERN_TAG_KERNEL_LOOP_OK);
-                qemu_debug_exit(KERN_EXIT_CODE_OK);
+                fail_boot(KERN_TAG_KERNEL_LOOP_OK, KERN_EXIT_CODE_OK);
             }
             if exit_reason == KERN_USER_EXIT_POWER_HALT {
-                serial.write_str(KERN_TAG_USER_CONSOLE_HALT_REQ);
-                qemu_debug_exit(KERN_EXIT_CODE_OK);
+                fail_boot(KERN_TAG_USER_CONSOLE_HALT_REQ, KERN_EXIT_CODE_OK);
             }
             qemu_debug_exit(KERN_EXIT_CODE_KERNEL_USER_CONSOLE_FAIL);
         }
 
         // Minimal kernel-only CI image without `\EFI\OS\CONSOLE.ELF`: exit cleanly after self-check.
-        serial.write_str(KERN_TAG_KERNEL_LOOP_OK);
-        qemu_debug_exit(KERN_EXIT_CODE_OK);
+        fail_boot(KERN_TAG_KERNEL_LOOP_OK, KERN_EXIT_CODE_OK);
     }
 
     #[panic_handler]

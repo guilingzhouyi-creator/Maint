@@ -7,18 +7,19 @@ use core::ffi::c_void;
 use os_abi::blkdrv_shm::{BLKDRV_SHM_BYTES, BlkDrvPortalV2};
 use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::compositor_abi::{
-    CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_INTERACTIVE, CONSOLE_PORTAL_FLAG_SELFCHECK,
-    ConsoleShmPortalHeaderV2, InitUserProcessDescV2,
+    CONSOLE_PORTAL_FLAG_BAND_STAGING, CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_INTERACTIVE,
+    CONSOLE_PORTAL_FLAG_SELFCHECK, ConsoleShmPortalHeaderV2, InitUserProcessDescV2,
 };
 use os_abi::constants::{
     ABI_PAGE_BYTES, DOMAIN_CONSOLE, DOMAIN_GOV, DOMAIN_STORAGE, KERN_CAP_RIGHT_ALL,
-    KERN_CONSOLE_SHM_HEARTBEAT_OFF, KERN_CONSOLE_SHM_IDL_BUF_BYTES, KERN_CONSOLE_SHM_IDL_REP_OFF,
-    KERN_CONSOLE_SHM_IDL_REQ_OFF, KERN_CONSOLE_SHM_INPUT_RING_OFF, KERN_CONSOLE_SHM_INPUT_SLOTS,
-    KERN_CONSOLE_SHM_SURFACE_OFF, KERN_DRV_BLK_MAX_IMAGE_BYTES, KERN_DRV_BLK_STACK_GUARD_VA,
-    KERN_DRV_BLK_STACK_PAGES, KERN_HHDM_OFFSET, KERN_RING1_SYSD_MAX_IMAGE_BYTES,
-    KERN_RING1_SYSD_STACK_GUARD_VA, KERN_RING1_SYSD_STACK_PAGES, KERN_USER_CONSOLE_MAX_IMAGE_BYTES,
-    KERN_USER_CONSOLE_SHM_VA, KERN_USER_CONSOLE_STACK_GUARD_VA, KERN_USER_CONSOLE_STACK_PAGES,
-    SVC_PRINCIPAL_HUMAN_CLI, SVC_TIER_MAX, UI_PIXEL_FMT_BGRX8888,
+    KERN_CONSOLE_SHM_BAND_MAX_HEIGHT_PX, KERN_CONSOLE_SHM_HEARTBEAT_OFF,
+    KERN_CONSOLE_SHM_IDL_BUF_BYTES, KERN_CONSOLE_SHM_IDL_REP_OFF, KERN_CONSOLE_SHM_IDL_REQ_OFF,
+    KERN_CONSOLE_SHM_INPUT_RING_OFF, KERN_CONSOLE_SHM_INPUT_SLOTS, KERN_CONSOLE_SHM_SURFACE_OFF,
+    KERN_DRV_BLK_MAX_IMAGE_BYTES, KERN_DRV_BLK_STACK_GUARD_VA, KERN_DRV_BLK_STACK_PAGES,
+    KERN_HHDM_OFFSET, KERN_RING1_SYSD_MAX_IMAGE_BYTES, KERN_RING1_SYSD_STACK_GUARD_VA,
+    KERN_RING1_SYSD_STACK_PAGES, KERN_USER_CONSOLE_MAX_IMAGE_BYTES, KERN_USER_CONSOLE_SHM_VA,
+    KERN_USER_CONSOLE_STACK_GUARD_VA, KERN_USER_CONSOLE_STACK_PAGES, SVC_PRINCIPAL_HUMAN_CLI,
+    SVC_TIER_MAX, UI_PIXEL_FMT_BGRX8888,
 };
 use os_abi::crypto::sha256;
 use os_abi::display_abi::BootFramebufferDescV2;
@@ -127,17 +128,22 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
     };
 
     let (fb_w, fb_h, fb_stride, px_fmt, surf_bytes, has_gop) = match gop_fb {
-        Some(fb) => (
-            fb.width,
-            fb.height,
-            fb.stride_pixels,
-            fb.pixel_format,
-            fb.stride_pixels
-                .checked_mul(fb.height)
-                .and_then(|px| px.checked_mul(4))
-                .ok_or(KernelErrorCode::InvalidLength)?,
-            true,
-        ),
+        Some(fb) => {
+            // Allocate L2-cache-hot 128px (8 text rows) band staging buffer (`512 KiB` @ 1024px)
+            // instead of a 3.00 MiB full-screen shadow framebuffer (-83.3% surface RAM).
+            let band_h = fb.height.min(KERN_CONSOLE_SHM_BAND_MAX_HEIGHT_PX);
+            (
+                fb.width,
+                fb.height,
+                fb.stride_pixels,
+                fb.pixel_format,
+                fb.stride_pixels
+                    .checked_mul(band_h)
+                    .and_then(|px| px.checked_mul(4))
+                    .ok_or(KernelErrorCode::InvalidLength)?,
+                true,
+            )
+        }
         None => (0, 0, 0, UI_PIXEL_FMT_BGRX8888, 65_536, false),
     };
     let raw_total = KERN_CONSOLE_SHM_SURFACE_OFF
@@ -184,7 +190,7 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
         CONSOLE_PORTAL_FLAG_SELFCHECK
     };
     if has_gop {
-        portal_flags |= CONSOLE_PORTAL_FLAG_HAS_GOP;
+        portal_flags |= CONSOLE_PORTAL_FLAG_HAS_GOP | CONSOLE_PORTAL_FLAG_BAND_STAGING;
     }
     let portal_hdr = ConsoleShmPortalHeaderV2 {
         magic: 0,

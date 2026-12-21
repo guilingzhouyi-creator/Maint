@@ -201,8 +201,8 @@ impl<const CAP: usize> PinnedChannelTable<CAP> {
         let Some(slot) = self.active.alloc() else {
             return Err(KernelErrorCode::QuotaExceeded);
         };
-        let gen_id = self.next_gen;
-        self.next_gen = self.next_gen.saturating_add(1);
+        let gen_id = self.next_gen.max(1);
+        self.next_gen = gen_id.saturating_add(1);
         let cid = (gen_id << 8) | ((slot as u32) + 1);
         self.slots[slot] = PinnedChannelEntry {
             active: true,

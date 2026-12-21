@@ -103,7 +103,7 @@ pub const NS_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
         ),
         OpDef {
             name: "workspace.activate",
-            summary: "Resolve dependencies and activate a typed session workspace (T1)",
+            summary: "Resolve dependencies and activate a typed session workspace",
             domain_id: DOMAIN_NS,
             operation_id: OP_NS_WORKSPACE_ACTIVATE,
             op_kind: NativeOpKind::Execute,
@@ -158,7 +158,7 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
         ),
         OpDef {
             name: "storage.mount",
-            summary: "Mount an online volume into the active session namespace (T1)",
+            summary: "Mount an online volume into the active session namespace",
             domain_id: DOMAIN_STORAGE,
             operation_id: OP_STORAGE_MOUNT,
             op_kind: NativeOpKind::Execute,
@@ -170,7 +170,7 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
         },
         OpDef {
             name: "storage.object.snapshot",
-            summary: "Create immutable CoW versioned storage snapshot (T1)",
+            summary: "Create immutable CoW versioned storage snapshot",
             domain_id: DOMAIN_STORAGE,
             operation_id: OP_STORAGE_SNAPSHOT,
             op_kind: NativeOpKind::Execute,
@@ -190,7 +190,7 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
         ),
         OpDef {
             name: "storage.unmount",
-            summary: "Unmount a mounted volume target from the active namespace (T1)",
+            summary: "Unmount a mounted volume target from the active namespace",
             domain_id: DOMAIN_STORAGE,
             operation_id: OP_STORAGE_UNMOUNT,
             op_kind: NativeOpKind::Execute,

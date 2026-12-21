@@ -3,14 +3,17 @@
 use os_abi::display_abi::DirtyRectV2;
 use os_abi::error::KernelErrorCode;
 
-/// Pure safe slice dirty-rectangle copy (used by host tests & shadow-to-shadow blits; 0 reads from dst).
-pub fn blit_dirty_rect_slice(
+/// Pure safe slice dirty-rectangle copy with optional band Y origin (0 reads from dst).
+// ALLOW_REASON: host-testable band-blit mirror accepts scalar geometry without wrapper structs.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_dirty_rect_band_slice(
     dst_pixels: &mut [u32],
     dst_stride_px: usize,
     src_pixels: &[u32],
     src_stride_px: usize,
     width_px: usize,
     height_px: usize,
+    band_y_origin: usize,
     rect: DirtyRectV2,
 ) -> Result<usize, KernelErrorCode> {
     let clipped = rect.clip(width_px as u16, height_px as u16);
@@ -21,10 +24,14 @@ pub fn blit_dirty_rect_slice(
     let ry = usize::from(clipped.y);
     let rw = usize::from(clipped.width);
     let rh = usize::from(clipped.height);
+    if ry < band_y_origin {
+        return Err(KernelErrorCode::Overrun);
+    }
     let mut pixels_written = 0usize;
     for row in 0..rh {
         let y = ry + row;
-        let src_off = y
+        let src_y = y - band_y_origin;
+        let src_off = src_y
             .checked_mul(src_stride_px)
             .and_then(|v| v.checked_add(rx))
             .ok_or(KernelErrorCode::InvalidLength)?;
@@ -44,6 +51,28 @@ pub fn blit_dirty_rect_slice(
     Ok(pixels_written)
 }
 
+/// Pure safe slice dirty-rectangle copy (used by host tests & shadow-to-shadow blits; 0 reads from dst).
+pub fn blit_dirty_rect_slice(
+    dst_pixels: &mut [u32],
+    dst_stride_px: usize,
+    src_pixels: &[u32],
+    src_stride_px: usize,
+    width_px: usize,
+    height_px: usize,
+    rect: DirtyRectV2,
+) -> Result<usize, KernelErrorCode> {
+    blit_dirty_rect_band_slice(
+        dst_pixels,
+        dst_stride_px,
+        src_pixels,
+        src_stride_px,
+        width_px,
+        height_px,
+        0,
+        rect,
+    )
+}
+
 /// Target linear framebuffer geometry for PAT-WC dirty-rectangle blitting.
 #[derive(Debug, Clone, Copy)]
 pub struct WcBlitTarget {
@@ -52,6 +81,7 @@ pub struct WcBlitTarget {
     pub dst_stride_px: usize,
     pub width_px: usize,
     pub height_px: usize,
+    pub band_y_origin: usize,
 }
 
 /// Drain x86_64 Write-Combining store buffers cleanly to VRAM (`sfence`).
@@ -87,6 +117,7 @@ pub unsafe fn blit_dirty_rect_wc_nofence(
         dst_stride_px,
         width_px,
         height_px,
+        band_y_origin,
     } = target;
     if dst_fb_va == 0 || !dst_fb_va.is_multiple_of(4) || dst_len_bytes < 4 {
         return Err(KernelErrorCode::InvalidField);
@@ -99,23 +130,30 @@ pub unsafe fn blit_dirty_rect_wc_nofence(
     let ry = usize::from(clipped.y);
     let rw = usize::from(clipped.width);
     let rh = usize::from(clipped.height);
+    if ry < band_y_origin {
+        return Err(KernelErrorCode::Overrun);
+    }
     let max_px = dst_len_bytes / 4;
-    let mut copied = 0usize;
-    for row in 0..rh {
-        let y = ry + row;
-        let src_off = y
-            .checked_mul(src_stride_px)
-            .and_then(|v| v.checked_add(rx))
-            .ok_or(KernelErrorCode::InvalidLength)?;
-        let dst_off = y
-            .checked_mul(dst_stride_px)
-            .and_then(|v| v.checked_add(rx))
-            .ok_or(KernelErrorCode::InvalidLength)?;
-        if dst_off.saturating_add(rw) > max_px || src_off.saturating_add(rw) > src_pixels.len() {
-            return Err(KernelErrorCode::Overrun);
-        }
-        // SAFETY: Both `src_off..src_off+rw` and `dst_off..dst_off+rw` are bounds-checked;
-        // sequential `copy_nonoverlapping` into PAT-WC VRAM performs zero VRAM reads.
+    let last_src_y = (ry - band_y_origin) + (rh - 1);
+    let last_dst_y = ry + (rh - 1);
+    let last_src_end = last_src_y
+        .checked_mul(src_stride_px)
+        .and_then(|v| v.checked_add(rx))
+        .and_then(|v| v.checked_add(rw))
+        .ok_or(KernelErrorCode::InvalidLength)?;
+    let last_dst_end = last_dst_y
+        .checked_mul(dst_stride_px)
+        .and_then(|v| v.checked_add(rx))
+        .and_then(|v| v.checked_add(rw))
+        .ok_or(KernelErrorCode::InvalidLength)?;
+    if last_dst_end > max_px || last_src_end > src_pixels.len() {
+        return Err(KernelErrorCode::Overrun);
+    }
+    let mut src_off = (ry - band_y_origin) * src_stride_px + rx;
+    let mut dst_off = ry * dst_stride_px + rx;
+    for _ in 0..rh {
+        // SAFETY: Endpoint bounds for row `rh - 1` were checked above; every row
+        // `src_off..src_off+rw` and `dst_off..dst_off+rw` is in-bounds and disjoint WB -> PAT-WC.
         unsafe {
             core::ptr::copy_nonoverlapping(
                 src_pixels.as_ptr().add(src_off),
@@ -123,9 +161,10 @@ pub unsafe fn blit_dirty_rect_wc_nofence(
                 rw,
             );
         }
-        copied += rw;
+        src_off += src_stride_px;
+        dst_off += dst_stride_px;
     }
-    Ok(copied)
+    Ok(rw * rh)
 }
 
 /// Streaming Write-Combining dirty-rectangle blit into a PAT-WC mapped VRAM linear framebuffer.

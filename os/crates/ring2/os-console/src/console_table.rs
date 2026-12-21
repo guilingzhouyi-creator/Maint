@@ -1,7 +1,7 @@
 //! Full-viewport dynamic table layout, zero-truncation catalog help, and pinned engineering
 //! status bar rendering for [`InteractiveConsole`] (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
 
-use os_abi::ascii_fmt::copy_ascii_at;
+use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::catalog_view::CatalogProjectionEntry;
 use os_abi::color_abi::{
     PAL_BG, PAL_FG, PAL_PROMPT_OK, PAL_TOK_COMMAND, PAL_TOK_DURATION, PAL_TOK_ERROR, PAL_TOK_MUTED,
@@ -147,21 +147,34 @@ pub fn access_badge_for_entry(entry: &CatalogProjectionEntry) -> (&'static str, 
     }
 }
 
-/// Format compact `--flag* --opt` parameter signature for a projected catalog entry.
+/// Format compact `--flag* --opt` parameter signature for a projected catalog entry,
+/// collapsing overflow optional flags into `+N` so long multi-flag specs never clip mid-word.
 #[must_use]
 pub fn format_entry_params(entry: &CatalogProjectionEntry, dst: &mut [u8]) -> usize {
     let params = entry.active_params();
     if params.is_empty() {
         return copy_ascii_at(dst, 0, "-");
     }
+    let cap = dst.len().min(25);
     let mut pos = 0usize;
     for (idx, spec) in params.iter().enumerate() {
+        let req = (spec.param_flags & IDL_PARAM_REQUIRED) != 0;
+        let name = spec.name_bytes();
+        let need = usize::from(idx > 0) + 2 + name.len() + usize::from(req);
+        let rem_after = params.len().saturating_sub(idx + 1);
+        let reserve = if rem_after > 0 { 4 } else { 0 };
+        if pos + need + reserve > cap && idx > 0 {
+            let left = params.len() - idx;
+            pos = copy_ascii_at(dst, pos, " +");
+            pos = write_u64_dec(dst, pos, left as u64);
+            return pos;
+        }
         if idx > 0 {
             pos = copy_ascii_at(dst, pos, " ");
         }
         pos = copy_ascii_at(dst, pos, "--");
-        pos = copy_bytes_at(dst, pos, spec.name_bytes());
-        if (spec.param_flags & IDL_PARAM_REQUIRED) != 0 {
+        pos = copy_bytes_at(dst, pos, name);
+        if req {
             pos = copy_ascii_at(dst, pos, "*");
         }
     }
@@ -241,7 +254,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         table: &IdlResultTableV2,
         prov: Option<(DataFreshness, StreamOriginBadge)>,
     ) {
-        let title_row = self.grid.newline(PAL_BG);
+        let title_row = self.newline_scrolled();
         let mut c =
             self.grid
                 .write_str_at(title_row, 0, table.title_str(), PAL_TOK_COMMAND, PAL_BG);
@@ -287,21 +300,35 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 }
             }
         }
-        // Let the middle/last value or description columns expand elastically across viewport.
-        let elastic_mask = if n_cols >= 2 {
-            (1u8 << (n_cols - 1)) | (1u8 << (n_cols - 2))
-        } else {
-            1u8
-        };
-        let layout = ViewportColumnLayout::compute(
+        // Keep 3-column KV tables visually compact instead of stretching VALUE across 45 blank cols.
+        let mut layout = ViewportColumnLayout::compute(
             self.grid.visible_cols(),
             2,
             &min_w[..n_cols],
             &nat_w[..n_cols],
-            elastic_mask,
+            if n_cols == 3 {
+                0b100
+            } else if n_cols >= 2 {
+                (1u8 << (n_cols - 1)) | (1u8 << (n_cols - 2))
+            } else {
+                1u8
+            },
         );
+        if n_cols == 3 {
+            let cap_mid = nat_w[1].max(min_w[1]).saturating_add(6).min(36);
+            layout.widths[0] = nat_w[0].max(min_w[0]).saturating_add(4).min(34);
+            layout.widths[1] = cap_mid;
+            layout.starts[0] = 0;
+            layout.starts[1] = layout.widths[0] + 2;
+            layout.starts[2] = layout.starts[1] + layout.widths[1] + 2;
+            layout.widths[2] = self
+                .grid
+                .visible_cols()
+                .saturating_sub(layout.starts[2])
+                .max(8);
+        }
 
-        let hdr_row = self.grid.newline(PAL_BG);
+        let hdr_row = self.newline_scrolled();
         for (i, col_desc) in cols.iter().enumerate().take(n_cols) {
             write_fitted(
                 &mut self.grid,
@@ -317,7 +344,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             let Some(cells) = table.row_slice(r) else {
                 break;
             };
-            let vr = self.grid.newline(PAL_BG);
+            let vr = self.newline_scrolled();
             for (i, cell) in cells.iter().enumerate().take(n_cols) {
                 let mut tmp = [0u8; 40];
                 let (s, pal) = format_cell_colored(*cell, &mut tmp);
@@ -343,7 +370,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 nat[0] = nat[0].max(c.name_str().chars().count());
                 nat[1] = nat[1].max(access_badge_for_entry(c).0.len());
                 let mut pbuf = [0u8; 48];
-                nat[2] = nat[2].max(format_entry_params(c, &mut pbuf).min(26));
+                nat[2] = nat[2].max(format_entry_params(c, &mut pbuf).min(25));
                 nat[3] = nat[3].max(c.summary_str().chars().count());
                 true
             });
@@ -355,7 +382,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             0b1000,
         );
         self.push_status_line("CAPABILITY-SCOPED NATIVE IDL COMMANDS", PAL_TOK_COMMAND);
-        let hdr_row = self.grid.newline(PAL_BG);
+        let hdr_row = self.newline_scrolled();
         for (i, label) in ["VERB", "ACCESS", "PARAMS", "SUMMARY"].iter().enumerate() {
             write_fitted(
                 &mut self.grid,
@@ -370,31 +397,14 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let Self {
             catalog,
             grid,
+            scrollback,
             principal_max_tier,
             held_rights,
             ..
         } = self;
         catalog.for_each_scoped(*principal_max_tier, *held_rights, "", |entry| {
-            let vr = grid.newline(PAL_BG);
-            write_fitted(
-                grid,
-                vr,
-                layout.starts[0],
-                layout.widths[0],
-                entry.name_str(),
-                PAL_TOK_COMMAND,
-                PAL_BG,
-            );
+            let vr = grid.newline_with(PAL_BG, |ev| scrollback.push_row(ev, PAL_BG));
             let (badge, bpal) = access_badge_for_entry(entry);
-            write_fitted(
-                grid,
-                vr,
-                layout.starts[1],
-                layout.widths[1],
-                badge,
-                bpal,
-                PAL_BG,
-            );
             let mut pbuf = [0u8; 48];
             let plen = format_entry_params(entry, &mut pbuf);
             let p_str = str_from_fixed(&pbuf, plen);
@@ -403,24 +413,23 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             } else {
                 PAL_TOK_PARAM
             };
-            write_fitted(
-                grid,
-                vr,
-                layout.starts[2],
-                layout.widths[2],
-                p_str,
-                p_pal,
-                PAL_BG,
-            );
-            write_fitted(
-                grid,
-                vr,
-                layout.starts[3],
-                layout.widths[3],
-                entry.summary_str(),
-                PAL_FG,
-                PAL_BG,
-            );
+            let row_cols = [
+                (entry.name_str(), PAL_TOK_COMMAND),
+                (badge, bpal),
+                (p_str, p_pal),
+                (entry.summary_str(), PAL_FG),
+            ];
+            for (i, (txt, pal)) in row_cols.iter().enumerate() {
+                write_fitted(
+                    grid,
+                    vr,
+                    layout.starts[i],
+                    layout.widths[i],
+                    txt,
+                    *pal,
+                    PAL_BG,
+                );
+            }
             true
         });
         self.finish_active_job(0);

@@ -88,7 +88,6 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             return;
         }
         let bar_row = vr - 1;
-        self.grid.clear_row(bar_row, PAL_LIST_SEL_BG);
         let snap = self.last_fast_status;
         let epoch = snap.policy_epoch.max(self.policy_epoch);
         let mut left = [0u8; 112];
@@ -118,17 +117,38 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             p = write_u64_dec(&mut left, p, u64::from(snap.disks_online));
         }
         let left_s = str_from_fixed(&left, p);
-        let left_end = self
+        let mut left_end = self
             .grid
             .write_str_at(bar_row, 0, left_s, PAL_FG, PAL_LIST_SEL_BG);
+        if self.scroll_offset > 0 {
+            let mut sb = [0u8; 32];
+            let mut sp = copy_ascii_at(&mut sb, 0, " | SCROLL -");
+            sp = write_u64_dec(&mut sb, sp, self.scroll_offset as u64);
+            sp = copy_ascii_at(&mut sb, sp, "/");
+            sp = write_u64_dec(&mut sb, sp, self.scrollback.len() as u64);
+            left_end = self.grid.write_str_at(
+                bar_row,
+                left_end,
+                str_from_fixed(&sb, sp),
+                PAL_TOK_COMMAND,
+                PAL_LIST_SEL_BG,
+            );
+        }
 
         let hints = locale.resolve(MSG_STATUS_HINTS, english_default_message(MSG_STATUS_HINTS));
         let hints_cols = hints.chars().count();
         if vc > left_end + hints_cols + 2 {
             let start_c = vc - hints_cols;
-            let _ =
+            for c in left_end..start_c {
+                self.grid
+                    .put_cell(bar_row, c, 0x20, PAL_FG, PAL_LIST_SEL_BG, 0);
+            }
+            let end_c =
                 self.grid
                     .write_str_at(bar_row, start_c, hints, PAL_CONTEXT_FG, PAL_LIST_SEL_BG);
+            self.grid.clear_row_tail(bar_row, end_c, PAL_LIST_SEL_BG);
+        } else {
+            self.grid.clear_row_tail(bar_row, left_end, PAL_LIST_SEL_BG);
         }
     }
 

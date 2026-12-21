@@ -92,6 +92,36 @@ impl<const MAX_TIMERS: usize> HierarchicalTimerWheel<MAX_TIMERS> {
         self.active_mask.count_ones() as usize
     }
 
+    /// O(1) bitmap query returning the exact earliest armed deadline tick across all 4 wheel levels
+    /// (scans at most 4 `u64` level bitmaps, enabling exact Ring 0 Tickless / TSC-Deadline sleeps).
+    #[must_use]
+    pub fn next_expiry_tick(&self) -> Option<u64> {
+        if self.active_mask == 0 {
+            return None;
+        }
+        let mut best: Option<u64> = None;
+        for level in 0..KERN_TIMER_WHEEL_LEVELS {
+            let lmap = self.level_bitmaps[level];
+            if lmap == 0 {
+                continue;
+            }
+            let cur_slot = ((self.now_tick >> (level * 6)) & 63) as u32;
+            let dist = lmap.rotate_right(cur_slot).trailing_zeros();
+            let slot = ((cur_slot + dist) & 63) as usize;
+            let mut bmask = self.bucket_masks[level][slot];
+            while bmask != 0 {
+                let idx = bmask.trailing_zeros() as usize;
+                bmask &= bmask - 1;
+                let dl = self.deadlines[idx];
+                best = Some(match best {
+                    Some(cur) if cur <= dl => cur,
+                    _ => dl,
+                });
+            }
+        }
+        best
+    }
+
     #[inline]
     const fn compute_bucket(now: u64, deadline: u64) -> Result<(usize, usize), KernelErrorCode> {
         if deadline <= now {

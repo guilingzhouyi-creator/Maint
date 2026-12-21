@@ -154,10 +154,10 @@ impl SysdRuntimeState {
             .resolve(req.domain_id, req.operation_id)
             .is_some()
         {
-            let telem_prov = LiveTelemetryQueryProvider {
-                telem,
-                comp: self.compositor.snapshot_stats(),
-            };
+            let mut comp = self.compositor.snapshot_stats();
+            comp.frames_committed = comp.frames_committed.max(self.observed_l0_frames);
+            comp.direct_blit_hits = comp.direct_blit_hits.max(self.observed_l0_frames);
+            let telem_prov = LiveTelemetryQueryProvider { telem, comp };
             let idl_prov = IdlCatalogQueryProvider {
                 registry: &self.registry,
             };

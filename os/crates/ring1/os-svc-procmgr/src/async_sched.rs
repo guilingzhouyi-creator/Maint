@@ -43,6 +43,7 @@ pub struct AsyncTaskScheduler<const TASKS: usize = 64> {
     cancel_tail: u8,
     cancel_len: u8,
     dep_dag: BitDependencyDag<TASKS>,
+    rr_cursor: [u8; 3],
     fg_streak: u8,
     total_spawned: u64,
     total_completed: u64,
@@ -82,6 +83,7 @@ impl<const TASKS: usize> AsyncTaskScheduler<TASKS> {
             cancel_tail: 0,
             cancel_len: 0,
             dep_dag: BitDependencyDag::new(),
+            rr_cursor: [0u8; 3],
             fg_streak: 0,
             total_spawned: 0,
             total_completed: 0,
@@ -187,8 +189,11 @@ impl<const TASKS: usize> AsyncTaskScheduler<TASKS> {
         } else {
             return None;
         };
-        let idx = self.ready_masks[chosen_prio].trailing_zeros() as usize;
+        let mask = self.ready_masks[chosen_prio];
+        let cur = u32::from(self.rr_cursor[chosen_prio]) & 63;
+        let idx = ((cur + mask.rotate_right(cur).trailing_zeros()) & 63) as usize;
         self.ready_masks[chosen_prio] &= !(1u64 << idx);
+        self.rr_cursor[chosen_prio] = ((idx + 1) & 63) as u8;
         Some(idx)
     }
 

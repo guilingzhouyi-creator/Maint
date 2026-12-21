@@ -48,7 +48,11 @@ pub const KERN_HW_CAP_ALL: u32 = 0x1F;
 /// Canonical 4 KiB page granularity & kernel stack/RFLAGS constants (zero scattered literals).
 pub const ABI_PAGE_BYTES: usize = 4096;
 pub const ABI_PAGE_BYTES_U64: u64 = 4096;
-pub const KERN_KSTACK_SYSCALL_BYTES: usize = 16_384;
+/// Compact boot page-table pool (`64 x 4 KiB = 256 KiB`; actual 4-PML4 usage ~32 pages, ~2x headroom).
+pub const KERN_BOOT_PT_POOL_PAGES: usize = 64;
+/// L2-cache-hot Domain E staging band height (`128 px` = 8 text rows = `512 KiB` @ 1024px stride).
+pub const KERN_CONSOLE_SHM_BAND_MAX_HEIGHT_PX: u32 = 128;
+pub const KERN_KSTACK_SYSCALL_BYTES: usize = 8_192;
 pub const KERN_KSTACK_IST_BYTES: usize = 4096;
 pub const KERN_USER_RFLAGS_DEFAULT: u64 = 0x0002;
 /// User CPL3 `RFLAGS` with `IF=1` (hardware interrupts enabled in Ring 1/2; masked on CPL0 entry).
@@ -71,7 +75,7 @@ pub const KERN_RING1_SYSD_BASE_VA: u64 = 0x0000_0080_0020_0000;
 pub const KERN_RING1_SYSD_MAX_IMAGE_BYTES: usize = 512 * 1024;
 pub const KERN_RING1_SYSD_STACK_GUARD_VA: u64 = 0x0000_0080_0038_0000;
 pub const KERN_RING1_SYSD_STACK_BASE_VA: u64 = 0x0000_0080_0038_1000;
-pub const KERN_RING1_SYSD_STACK_PAGES: usize = 48;
+pub const KERN_RING1_SYSD_STACK_PAGES: usize = 36;
 pub const KERN_RING1_SYSD_STACK_TOP_VA: u64 =
     KERN_RING1_SYSD_STACK_BASE_VA + (KERN_RING1_SYSD_STACK_PAGES as u64 * ABI_PAGE_BYTES_U64) - 16;
 /// Ring 1 exclusive private governance/Layer-2 backing pages (strictly UNMAPPED in Ring 2 PML4 #2).
@@ -83,7 +87,7 @@ pub const KERN_USER_CONSOLE_BASE_VA: u64 = 0x0000_0080_0040_0000;
 pub const KERN_USER_CONSOLE_MAX_IMAGE_BYTES: usize = 512 * 1024;
 pub const KERN_USER_CONSOLE_STACK_GUARD_VA: u64 = 0x0000_0080_0060_0000;
 pub const KERN_USER_CONSOLE_STACK_BASE_VA: u64 = 0x0000_0080_0060_1000;
-pub const KERN_USER_CONSOLE_STACK_PAGES: usize = 48;
+pub const KERN_USER_CONSOLE_STACK_PAGES: usize = 44;
 pub const KERN_USER_CONSOLE_STACK_TOP_VA: u64 = KERN_USER_CONSOLE_STACK_BASE_VA
     + (KERN_USER_CONSOLE_STACK_PAGES as u64 * ABI_PAGE_BYTES_U64)
     - 16;
@@ -93,7 +97,7 @@ pub const KERN_DRV_BLK_BASE_VA: u64 = 0x0000_0080_0070_0000;
 pub const KERN_DRV_BLK_MAX_IMAGE_BYTES: usize = 256 * 1024;
 pub const KERN_DRV_BLK_STACK_GUARD_VA: u64 = 0x0000_0080_0078_0000;
 pub const KERN_DRV_BLK_STACK_BASE_VA: u64 = 0x0000_0080_0078_1000;
-pub const KERN_DRV_BLK_STACK_PAGES: usize = 32;
+pub const KERN_DRV_BLK_STACK_PAGES: usize = 8;
 pub const KERN_DRV_BLK_STACK_TOP_VA: u64 =
     KERN_DRV_BLK_STACK_BASE_VA + (KERN_DRV_BLK_STACK_PAGES as u64 * ABI_PAGE_BYTES_U64) - 16;
 /// Dedicated 8 KiB SHM mailbox mapped ONLY into `SYSD.ELF` and `BLKDRV.ELF` (unmapped in Ring 2).

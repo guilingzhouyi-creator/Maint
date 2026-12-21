@@ -28,8 +28,8 @@ pub fn compute_op_plan_digest(req: &ConsoleIpcRequestV2, wire_args: &[u8]) -> [u
 
 /// Unified 6-layer Ring 1 `Operation IR` pre-dispatch validation (L1..L5):
 /// decode bounds -> contract/schema_fingerprint -> capability/tier/rights/realm -> approval gate -> args quota.
-pub fn validate_operation_ir(
-    registry: &IdlSchemaRegistry<64>,
+pub fn validate_operation_ir<const CAP: usize>(
+    registry: &IdlSchemaRegistry<CAP>,
     req: &ConsoleIpcRequestV2,
     peer: AuthenticatedPeer,
     is_preview: bool,

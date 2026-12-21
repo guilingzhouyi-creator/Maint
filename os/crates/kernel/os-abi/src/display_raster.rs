@@ -2,10 +2,11 @@
 //! `#![forbid(unsafe_code)]`, zero heap, shared by `os-drv-display`, `os-svc-compositor`,
 //! and `os-console`).
 
-use crate::color_abi::{ClientColorResolver, PAL_BG, PAL_CURSOR, PAL_FG};
+use crate::color_abi::{PAL_BG, PAL_CURSOR, PAL_FG};
 use crate::constants::{UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX};
 use crate::display_abi::RasterGridParams;
-use crate::display_geom::{DirtyRectV2, encode_pixel_v2};
+use crate::display_geom::DirtyRectV2;
+use crate::display_packed_raster::{encode_palette_lut, resolve_pair_from_lut};
 use crate::glyph_font::glyph_8x16;
 
 /// Write one 8-pixel monochrome glyph row into `dst` using a 4-entry 2-pixel pair LUT
@@ -88,7 +89,8 @@ pub fn draw_ascii_clipped(
     }
 }
 
-/// Coalesce dirty row rectangles into a bounded set of frame blits (merges adjacent matching spans).
+/// Coalesce dirty row rectangles into a bounded set of frame blits (merges adjacent matching or
+/// near-matching horizontal spans and falls back to union merging if `out` nears capacity).
 pub fn coalesce_dirty_rects(src: &[DirtyRectV2], out: &mut [DirtyRectV2]) -> usize {
     let mut w = 0usize;
     for &r in src {
@@ -97,14 +99,20 @@ pub fn coalesce_dirty_rects(src: &[DirtyRectV2], out: &mut [DirtyRectV2]) -> usi
         }
         if w > 0 {
             let prev = &mut out[w - 1];
-            if prev.x == r.x && prev.width == r.width && prev.y.saturating_add(prev.height) == r.y {
-                prev.height = prev.height.saturating_add(r.height);
+            let touches_v = prev.y.saturating_add(prev.height) == r.y;
+            let same_h = prev.x == r.x && prev.width == r.width;
+            let close_h =
+                touches_v && prev.x.abs_diff(r.x) <= 16 && prev.right().abs_diff(r.right()) <= 16;
+            if touches_v && (same_h || close_h) {
+                *prev = prev.union(r);
                 continue;
             }
         }
         if w < out.len() {
             out[w] = r;
             w += 1;
+        } else if w > 0 {
+            out[w - 1] = out[w - 1].union(r);
         }
     }
     w
@@ -127,7 +135,8 @@ pub fn rasterize_soa_grid_diff_raw(
     let fb_h = usize::from(params.fb_height);
     let stride = params.fb_stride;
     let bar_w = usize::from(params.theme.cursor_bar_width_px).clamp(1, 3);
-    let cur_px = encode_pixel_v2(params.theme.color(PAL_CURSOR), params.pixel_format);
+    let pal_lut = encode_palette_lut(params.theme, params.pixel_format);
+    let cur_px = pal_lut[PAL_CURSOR as usize];
 
     let mut last_fg_slot = u8::MAX;
     let mut last_bg_slot = u8::MAX;
@@ -167,28 +176,36 @@ pub fn rasterize_soa_grid_diff_raw(
             let fg_slot = params.cells_fg.get(idx).copied().unwrap_or(PAL_FG);
             let bg_slot = params.cells_bg.get(idx).copied().unwrap_or(PAL_BG);
             if fg_slot != last_fg_slot || bg_slot != last_bg_slot {
-                let (fg_rgb, bg_rgb) =
-                    ClientColorResolver::resolve_pair(params.theme, fg_slot, bg_slot);
-                fg = encode_pixel_v2(fg_rgb, params.pixel_format);
-                bg = encode_pixel_v2(bg_rgb, params.pixel_format);
+                let (r_fg, r_bg) = resolve_pair_from_lut(params.theme, &pal_lut, fg_slot, bg_slot);
+                fg = r_fg;
+                bg = r_bg;
                 last_fg_slot = fg_slot;
                 last_bg_slot = bg_slot;
             }
-            let bits = glyph_8x16(cp);
             let fast_end = (py + 15)
                 .checked_mul(stride)
                 .and_then(|o| o.checked_add(px + gw));
-            if fast_end.is_some_and(|e| e <= pixels.len()) {
+            if cp == 0x20 && fast_end.is_some_and(|e| e <= pixels.len()) {
                 let mut off = py * stride + px;
-                for row_mask in bits {
-                    write_glyph_row_8px(&mut pixels[off..off + 8], row_mask, bg, fg);
+                for _ in 0..16 {
+                    pixels[off..off + 8].fill(bg);
                     off += stride;
                 }
                 px_count = px_count.saturating_add(128);
             } else {
-                px_count = px_count.saturating_add(rasterize_glyph_clipped(
-                    pixels, stride, px, py, bits, bg, fg,
-                ));
+                let bits = glyph_8x16(cp);
+                if fast_end.is_some_and(|e| e <= pixels.len()) {
+                    let mut off = py * stride + px;
+                    for row_mask in bits {
+                        write_glyph_row_8px(&mut pixels[off..off + 8], row_mask, bg, fg);
+                        off += stride;
+                    }
+                    px_count = px_count.saturating_add(128);
+                } else {
+                    px_count = px_count.saturating_add(rasterize_glyph_clipped(
+                        pixels, stride, px, py, bits, bg, fg,
+                    ));
+                }
             }
             if cursor_on_row && col == params.cursor_col {
                 let mut cur_off = (py + 1) * stride + px;

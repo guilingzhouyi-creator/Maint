@@ -1,7 +1,7 @@
 //! Zero-unsafe Ring 1 CPL3 System & Governance Daemon runtime (`os-sysd-bin`, `\EFI\OS\SYSD.ELF`).
 //!
 //! Executes strictly in isolated hardware address space `CR3 #1 / ASID=1` (`ProcessRealm::GovernanceControl`):
-//! - Owns `IdlSchemaRegistry<32>`, `CompositorEngine<8>`, `TrustedColorPipeline`,
+//! - Owns `IdlSchemaRegistry<40>`, `CompositorEngine<8>`, `TrustedColorPipeline`,
 //!   `ApprovalCardOverlay`, `Ring1ApprovalChannel<8>`, `RenderLivenessWatchdog`,
 //!   `MemoryVolumeTable<8, 16>`, `OperationReceiptLedger<32>`, and `OutputStreamRing<32>`.
 //! - Projects read-only `CatalogProjectionView<32>` to Ring 2 `CONSOLE.ELF` (`CR3 #2 / ASID=2`).
@@ -18,6 +18,8 @@ mod modal;
 pub mod query_providers;
 mod reply_fmt;
 pub mod services;
+
+use core::sync::atomic::Ordering;
 
 use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::compositor_abi::{
@@ -58,7 +60,7 @@ pub use services::{BootVolumeSpec, SysdBootManifest};
 
 /// Aggregated zero-heap Ring 1 daemon runtime state (`0` unsafe, `0` alloc).
 pub struct SysdRuntimeState {
-    pub registry: IdlSchemaRegistry<64>,
+    pub registry: IdlSchemaRegistry<40>,
     pub query_routes: QueryProviderRegistry<32>,
     pub handler_routes: ServiceHandlerRegistry<32>,
     pub t2_routes: T2ActionExecutorRegistry<16>,
@@ -77,6 +79,7 @@ pub struct SysdRuntimeState {
     pub frame_seq: u64,
     pub nonce_counter: u64,
     pub upcalls_drained: u64,
+    pub observed_l0_frames: u64,
 }
 
 impl Default for SysdRuntimeState {
@@ -113,6 +116,7 @@ impl SysdRuntimeState {
             frame_seq: 0,
             nonce_counter: 1,
             upcalls_drained: 0,
+            observed_l0_frames: 0,
         }
     }
 
@@ -389,6 +393,8 @@ pub fn run_sysd(portal_va: u64) -> ! {
                     });
                 }
                 portal.with_regions(|r| {
+                    state.observed_l0_frames =
+                        r.heartbeat.last_committed_frame_seq.load(Ordering::Acquire);
                     let _ = state.handle_non_t2_with_typed_table(
                         &req,
                         peer,

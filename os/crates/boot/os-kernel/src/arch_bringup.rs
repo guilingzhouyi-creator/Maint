@@ -78,6 +78,7 @@ static mut TIMER_USE_TSC_DEADLINE: bool = false;
 static mut TIMER_TSC_DELTA: u64 = 0;
 static mut TIMER_LAPIC_INIT: u32 = 0;
 static mut TIMER_ARMED: bool = false;
+static mut TIMER_IDLE_BACKOFF: bool = false;
 
 /// Returns `true` iff the hardware LAPIC preemption timer is currently armed.
 #[inline]
@@ -85,6 +86,14 @@ pub fn is_timer_armed() -> bool {
     let p = &raw const TIMER_ARMED;
     // SAFETY: CPL0 read of `.bss` timer state flag.
     unsafe { *p }
+}
+
+/// Enable/disable 3x TSC-Deadline Tickless idle backoff (`5 ms <-> 15 ms`) when Ring 2 is voluntarily idle.
+#[inline]
+pub fn set_timer_idle_backoff(idle: bool) {
+    let p = &raw mut TIMER_IDLE_BACKOFF;
+    // SAFETY: Single-BSP CPL0 write to `.bss` timer backoff toggle.
+    unsafe { *p = idle };
 }
 
 /// Read the active CPU's logical ID directly from `GS:[32]` (`PerCpuArea::cpu_id`).
@@ -219,6 +228,7 @@ fn baremetal_syscall_handler(frame: &mut TrapFrame) {
 }
 
 #[cold]
+#[inline(never)]
 fn write_hex_u64(serial: &Uart16550, v: u64) {
     serial.write_byte(b'0');
     serial.write_byte(b'x');
@@ -249,7 +259,12 @@ fn baremetal_trap_handler(frame: &mut TrapFrame) {
             if let Some(lapic) = boot_lapic() {
                 lapic.send_eoi();
                 if TIMER_ARMED && TIMER_USE_TSC_DEADLINE {
-                    let next = core::arch::x86_64::_rdtsc().saturating_add(TIMER_TSC_DELTA);
+                    let delta = if TIMER_IDLE_BACKOFF {
+                        TIMER_TSC_DELTA.wrapping_mul(3)
+                    } else {
+                        TIMER_TSC_DELTA
+                    };
+                    let next = core::arch::x86_64::_rdtsc().wrapping_add(delta);
                     let _ = lapic.arm_tsc_deadline(next);
                 }
             }

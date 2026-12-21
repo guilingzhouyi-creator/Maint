@@ -43,7 +43,7 @@ pub const MSG_WATCHDOG_RERENDER: LocaleMessageId = LocaleMessageId(22);
 pub const fn english_default_message(id: LocaleMessageId) -> &'static str {
     match id.0 {
         1 => "CAPABILITY-SCOPED NATIVE IDL COMMANDS",
-        2 => "Tab:complete  Up/Dn:select  F1:help  Ctrl+P:preview ",
+        2 => "Tab:complete  PgUp/Dn:scroll  F1:help  Ctrl+P:preview ",
         10 => "ERR: shell metacharacters forbidden (Zero-PTY typed IDL only)",
         11 => "ERR: unknown IDL verb (run console.help or press Tab)",
         12 => "ERR: unknown --flag for verb",

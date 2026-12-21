@@ -288,7 +288,7 @@ pub fn bringup_smp_and_verify(
     if verify_cross_cpu_tlb_shootdown(hhdm, kernel_pml4, arch) {
         serial.write_str(KERN_TAG_KERNEL_TLB_SHOOTDOWN_OK);
     }
-    if verify_cross_cpu_hybrid_steal(table.clone()) {
+    if verify_cross_cpu_hybrid_steal(&table) {
         serial.write_str(KERN_TAG_KERNEL_SMP_STEAL_OK);
     }
     SMP_PHASE.store(PHASE_PARKED, Ordering::Release);
@@ -366,11 +366,11 @@ fn build_live_topology(online_cpus: usize) -> CoreTopologyTable<MAX_SMP_CPUS> {
 }
 
 #[cold]
-fn verify_cross_cpu_hybrid_steal(table: CoreTopologyTable<MAX_SMP_CPUS>) -> bool {
+fn verify_cross_cpu_hybrid_steal(table: &CoreTopologyTable<MAX_SMP_CPUS>) -> bool {
     // SAFETY: `RQ_LOCK` not yet contended by AP (AP awaits `PHASE_STEAL_WORK`).
     unsafe {
         let sched = (&raw mut SMP_SCHED).cast::<MaybeUninit<TopologySmpScheduler<MAX_SMP_CPUS>>>();
-        (*sched).write(TopologySmpScheduler::new(table));
+        (*sched).write(TopologySmpScheduler::new(table.clone()));
         let rqs_ptr = (&raw mut SMP_RQS).cast::<PerCpuRunQueue<4>>();
         for i in 0..2usize {
             core::ptr::write(rqs_ptr.add(i), PerCpuRunQueue::new(i as u16));

@@ -6,8 +6,8 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use os_abi::console_shm::{SHM_INPUT_RING_PROD_HEAD_OFF, SHM_INPUT_RING_SLOTS_OFF};
 use os_abi::constants::{
-    KEY_BACKSPACE, KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_F1, KEY_F2, KEY_LEFT, KEY_MOD_CTRL,
-    KEY_MOD_SHIFT, KEY_RIGHT, KEY_TAB, KEY_UP,
+    KEY_BACKSPACE, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC, KEY_F1, KEY_F2, KEY_HOME,
+    KEY_LEFT, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_PGDN, KEY_PGUP, KEY_RIGHT, KEY_TAB, KEY_UP,
 };
 use os_abi::input_abi::{
     KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2, ps2_set1_to_ascii, serial_byte_to_key_event,
@@ -15,6 +15,12 @@ use os_abi::input_abi::{
 use os_arch_x86_64::Uart16550;
 use os_arch_x86_64::cpu::adaptive_spin_wait;
 use os_arch_x86_64::ps2_port::try_read_ps2_scancode;
+
+/// Compact 13-entry LUT for PS/2 Set-1 `0xE0` navigation scancodes `0x47..=0x53` (smaller `.text` than match).
+const EXT_NAV_LUT: [u16; 13] = [
+    KEY_HOME, KEY_UP, KEY_PGUP, 0, KEY_LEFT, 0, KEY_RIGHT, 0, KEY_END, KEY_DOWN, KEY_PGDN, 0,
+    KEY_DELETE,
+];
 
 /// Stateful modifier/prefix tracker for PS/2 Set 1 keyboard streams.
 pub struct InputDecoderState {
@@ -24,15 +30,7 @@ pub struct InputDecoderState {
 }
 
 impl InputDecoderState {
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            e0_prefix: false,
-            shift_held: false,
-            ctrl_held: false,
-        }
-    }
-
+    /// Clear `InputDecoderState` helper not needed when `.bss` is zero-initialized.
     pub fn decode_ps2_set1(
         &mut self,
         sc: u8,
@@ -61,13 +59,16 @@ impl InputDecoderState {
         let mods = (if self.shift_held { KEY_MOD_SHIFT } else { 0 })
             | (if self.ctrl_held { KEY_MOD_CTRL } else { 0 });
         let (kc, ch) = if ext {
-            match code {
-                0x48 => (KEY_UP, 0u8),
-                0x50 => (KEY_DOWN, 0u8),
-                0x4B => (KEY_LEFT, 0u8),
-                0x4D => (KEY_RIGHT, 0u8),
-                _ => return None,
+            let idx = code.wrapping_sub(0x47) as usize;
+            let k = if idx < EXT_NAV_LUT.len() {
+                EXT_NAV_LUT[idx]
+            } else {
+                0
+            };
+            if k == 0 {
+                return None;
             }
+            (k, 0u8)
         } else {
             match code {
                 0x01 => (KEY_ESC, 0),
@@ -161,7 +162,7 @@ pub unsafe fn pump_shm_input_events(
             }
         }
     }
-    if pushed == 0 {
+    if pushed == 0 && !crate::arch_bringup::is_timer_armed() {
         adaptive_spin_wait(8, 0);
     }
     pushed

@@ -21,10 +21,12 @@ pub mod l0_renderer;
 mod local_commands;
 pub mod pipe_parse;
 pub mod screen_model;
+pub mod scrollback;
 pub mod stream_consumer;
 pub mod syntax_predict;
 pub mod terminal_grid;
 pub mod user_iface;
+mod viewport_scroll;
 
 pub use console_table::{ViewportColumnLayout, access_badge_for_entry};
 pub use draft_drawer::{
@@ -32,9 +34,13 @@ pub use draft_drawer::{
 };
 pub use headless_session::{ConsoleLoopEvent, HeadlessConsoleSession};
 pub use interactive_console::InteractiveConsole;
-pub use l0_renderer::{coalesce_dirty_rects, rasterize_l0_grid_diff};
+pub use l0_renderer::{
+    coalesce_dirty_rects, rasterize_l0_grid_diff, rasterize_l0_packed_band,
+    rasterize_l0_scrollbar_only,
+};
 pub use pipe_parse::{ParsedPlan9Line, parse_plan9_pipeline};
 pub use screen_model::{ConsoleScreenModel, StyledRow};
+pub use scrollback::{SCROLLBACK_ARENA_BYTES, SCROLLBACK_MAX_LINES, ScrollbackRing};
 pub use stream_consumer::{StreamConsumeOutcome, StreamOutputConsumer};
 pub use syntax_predict::{
     PredictionResult, PredictionViewMode, StyledTokenSpan, compute_predictions,

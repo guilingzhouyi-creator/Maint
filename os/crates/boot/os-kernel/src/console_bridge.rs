@@ -115,10 +115,6 @@ pub unsafe fn init_bridge(facts_in: &BridgeInitFacts) -> bool {
         (*p).upcall_seq = 1;
         (*p).focus_generation = 1;
         (*p).active_proc_gen = 1;
-        (*p).decoder = InputDecoderState::new();
-        (*p).channels = PinnedChannelTable::new();
-        (*p).leases = IpcLeaseTable::new();
-        (*p).anchors = TerminalLifecycleAnchorTable::new();
         BRIDGE_READY = true;
         let st = &*p;
         write_live_telemetry(&st.facts, &st.portal_hdr, st.tick_seq, 0, 0, 0, 0, 0, 0);
@@ -127,6 +123,7 @@ pub unsafe fn init_bridge(facts_in: &BridgeInitFacts) -> bool {
 }
 
 /// Handle `ClosedSyscallOp::SurfaceCommitOp` (21): single-trap batched PAT-WC blit from SHM.
+#[inline(never)]
 pub fn handle_surface_commit(rect_count: u64) -> u64 {
     let Some(st) = bridge_ref() else {
         return u64::MAX;
@@ -189,17 +186,17 @@ pub fn handle_service_bind_channel(
     let Some(st) = bridge_mut() else {
         return u64::MAX;
     };
-    let hdr = st.portal_hdr;
+    let sid = session_id.max(1);
     let spec = ChannelPinSpec {
         client_pid,
         client_proc_gen: st.active_proc_gen,
         client_domain_id: DOMAIN_CONSOLE,
         client_realm: ProcessRealm::UserSession,
         service_domain_id: DOMAIN_GOV,
-        session_id: session_id.max(1),
+        session_id: sid,
         session_rights_mask: rights_mask,
         session_max_tier: max_tier,
-        principal_kind: hdr.principal_kind,
+        principal_kind: st.portal_hdr.principal_kind,
         focus_generation: st.focus_generation,
     };
     let Ok(cid) = st.channels.pin_channel(broker_realm, spec) else {
@@ -212,9 +209,9 @@ pub fn handle_service_bind_channel(
         active: 1,
         realm: ProcessRealm::UserSession as u8,
         proc_gen: st.active_proc_gen,
-        session_id: session_id.max(1),
-        surface_cap_slot: hdr.surface_cap_slot,
-        input_cap_slot: hdr.input_cap_slot,
+        session_id: sid,
+        surface_cap_slot: st.portal_hdr.surface_cap_slot,
+        input_cap_slot: st.portal_hdr.input_cap_slot,
         bus_channel_id: cid,
         stream_id: 1,
     };
@@ -319,7 +316,6 @@ pub fn prepare_idl_handoff(
     let Some(st) = bridge_mut() else {
         return u64::MAX;
     };
-    let hdr = st.portal_hdr;
     st.ipc_switch_count = st.ipc_switch_count.saturating_add(1);
     st.snapshot_seq = st.snapshot_seq.saturating_add(1);
 
@@ -338,12 +334,12 @@ pub fn prepare_idl_handoff(
             caller_pid,
             caller_domain_id: DOMAIN_CONSOLE,
             caller_realm: caller_realm as u8,
-            principal_kind: hdr.principal_kind,
-            session_max_tier: hdr.session_max_tier,
+            principal_kind: st.portal_hdr.principal_kind,
+            session_max_tier: st.portal_hdr.session_max_tier,
             reserved0: 0,
             caller_proc_gen: st.active_proc_gen,
-            session_id: hdr.session_id.max(1),
-            session_rights_mask: hdr.session_rights_mask,
+            session_id: st.portal_hdr.session_id.max(1),
+            session_rights_mask: st.portal_hdr.session_rights_mask,
             channel_id: 0,
             focus_generation: st.focus_generation,
         }
@@ -360,7 +356,7 @@ pub fn prepare_idl_handoff(
     if req_seq == 0 || request_needs_live_telemetry(st.facts.portal_hhdm_va) {
         write_live_telemetry(
             &st.facts,
-            &hdr,
+            &st.portal_hdr,
             st.tick_seq,
             st.ipc_switch_count,
             st.async_completed_count,
@@ -376,16 +372,16 @@ pub fn prepare_idl_handoff(
 }
 
 /// Pump COM1 + PS/2 Set 1 keys into `InputRing` (does NOT fabricate IPC counters).
+#[inline(never)]
 pub fn pump_input_events() -> u64 {
     let Some(st) = bridge_mut() else {
         return u64::MAX;
     };
-    let hdr = st.portal_hdr;
     st.tick_seq = st.tick_seq.saturating_add(1);
     let ring_va = (st
         .facts
         .portal_hhdm_va
-        .wrapping_add(u64::from(hdr.input_ring_offset))) as usize;
+        .wrapping_add(u64::from(st.portal_hdr.input_ring_offset))) as usize;
     let cons_va = (st
         .facts
         .portal_hhdm_va
@@ -395,7 +391,7 @@ pub fn pump_input_events() -> u64 {
         pump_shm_input_events(
             ring_va,
             cons_va,
-            u32::from(hdr.input_ring_slots),
+            u32::from(st.portal_hdr.input_ring_slots),
             st.focus_generation,
             st.tick_seq,
             &mut st.decoder,

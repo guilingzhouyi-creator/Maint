@@ -26,6 +26,7 @@ pub struct EevdfRunQueue<const MAX_TCBS: usize = 64> {
     pub(super) vruntimes: [u64; MAX_TCBS],
     pub(super) vdeadlines: [u64; MAX_TCBS],
     pub(super) vslices: [u64; MAX_TCBS],
+    pub(super) saved_vlag: [i64; MAX_TCBS],
     pub(super) slice_ticks: [u32; MAX_TCBS],
     pub(super) nice_indices: [u8; MAX_TCBS],
 }
@@ -55,6 +56,7 @@ impl<const MAX_TCBS: usize> EevdfRunQueue<MAX_TCBS> {
             vruntimes: [0u64; MAX_TCBS],
             vdeadlines: [0u64; MAX_TCBS],
             vslices: [0u64; MAX_TCBS],
+            saved_vlag: [0i64; MAX_TCBS],
             slice_ticks: [0u32; MAX_TCBS],
             nice_indices: [NICE_ZERO_IDX; MAX_TCBS],
         }
@@ -150,23 +152,6 @@ impl<const MAX_TCBS: usize> EevdfRunQueue<MAX_TCBS> {
         }
         let lhs = (vtime_diff(vr, self.min_vruntime) as i128) * (self.total_weight as i128);
         lhs <= (self.weighted_vdiff_sum as i128)
-    }
-
-    #[must_use]
-    pub const fn inspect_task(&self, tcb_idx: u16) -> Option<EevdfTaskSnapshot> {
-        let idx = tcb_idx as usize;
-        if idx >= MAX_TCBS {
-            return None;
-        }
-        let vr = self.vruntimes[idx];
-        Some(EevdfTaskSnapshot {
-            state: self.task_state(tcb_idx),
-            vruntime: vr,
-            vdeadline: self.vdeadlines[idx],
-            slice_ticks: self.slice_ticks[idx],
-            nice_idx: self.nice_indices[idx],
-            eligible_now: self.is_vruntime_eligible(vr),
-        })
     }
 
     #[inline(always)]
@@ -398,11 +383,21 @@ impl<const MAX_TCBS: usize> EevdfRunQueue<MAX_TCBS> {
             .saturating_sub(vdiff.saturating_mul(w as i64));
     }
 
-    /// Pick and dequeue the earliest eligible task (`Queued -> Running`) in one zero-div pass.
+    /// Pick and dequeue the earliest eligible task (`Queued -> Running`) in one zero-div pass,
+    /// taking a 3-instruction O(1) fastpath when exactly one task is runnable.
     #[inline]
     pub fn pick_next(&mut self) -> Option<(u16, u64)> {
-        let avg_rel = self.avg_vruntime_fast_rel();
-        let (tcb, vdl, obs_min) = self.scan_earliest_and_min_with_avg(avg_rel)?;
+        let mask = self.queued_mask;
+        if mask == 0 {
+            return None;
+        }
+        let (tcb, vdl, obs_min) = if mask.is_power_of_two() {
+            let idx = mask.trailing_zeros() as usize;
+            (idx as u16, self.vdeadlines[idx], self.vruntimes[idx])
+        } else {
+            let avg_rel = self.avg_vruntime_fast_rel();
+            self.scan_earliest_and_min_with_avg(avg_rel)?
+        };
         let cur = usize::from(self.current_tcb);
         let floor = if self.current_tcb != NO_TCB
             && cur < MAX_TCBS

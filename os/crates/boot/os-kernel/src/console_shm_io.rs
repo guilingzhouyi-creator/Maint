@@ -71,7 +71,12 @@ pub fn blit_dirty_batch_from_shm(
         as *mut ConsoleDirtyBatchV2;
     // SAFETY: `KERN_CONSOLE_SHM_DIRTY_BATCH_OFF + sizeof(ConsoleDirtyBatchV2)` lies inside the
     // validated 4 KiB SHM control page mapped RW+NX under supervisor HHDM (`PTE_USER = 0`).
-    let staged_count = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*batch_ptr).count)) };
+    let (staged_count, band_y_origin) = unsafe {
+        (
+            core::ptr::read_volatile(core::ptr::addr_of!((*batch_ptr).count)),
+            core::ptr::read_volatile(core::ptr::addr_of!((*batch_ptr).band_y_origin)),
+        )
+    };
     let n = (requested_count as usize)
         .min(usize::from(staged_count))
         .min(KERN_CONSOLE_SHM_MAX_DIRTY_RECTS);
@@ -88,6 +93,7 @@ pub fn blit_dirty_batch_from_shm(
         dst_stride_px: fb.stride_pixels as usize,
         width_px: fb.width as usize,
         height_px: fb.height as usize,
+        band_y_origin: usize::from(band_y_origin),
     };
     let mut total_px = 0u64;
     let mut i = 0usize;
@@ -156,6 +162,12 @@ pub fn push_shm_upcall_event(portal_hhdm_va: u64, seq: u64, mut ev: KernelUpcall
     }
 }
 
+#[inline(always)]
+fn live_committed_pages(f: &BridgeInitFacts) -> u64 {
+    f.mem_committed_pages
+        .saturating_add(crate::mem_domain::live_used_pages())
+}
+
 /// Seal and publish a 128-byte `ConsoleLiveTelemetryV2` snapshot into HHDM SHM `idl_rep_offset`.
 // ALLOW_REASON: Flat primitive snapshot arguments avoid extra wrapper types on the kernel syscall path.
 #[allow(clippy::too_many_arguments)]
@@ -177,8 +189,7 @@ pub fn write_live_telemetry(
     } else {
         DataFreshness::BootSnapshot as u8
     };
-    let dyn_used = crate::mem_domain::live_used_pages();
-    let total_committed = f.mem_committed_pages.saturating_add(dyn_used);
+    let total_committed = live_committed_pages(f);
     let telem = ConsoleLiveTelemetryV2 {
         magic: 0,
         abi_version: 0,
@@ -199,7 +210,7 @@ pub fn write_live_telemetry(
         fb_width: fb_w,
         fb_height: fb_h,
         policy_epoch: f.policy_epoch,
-        pool_used_blocks: f.pool_used_blocks.saturating_add(dyn_used),
+        pool_used_blocks: f.pool_used_blocks,
         pool_total_blocks: f.pool_total_blocks,
         last_op_id: op_id,
         last_status: 0,
@@ -228,9 +239,7 @@ pub fn write_live_telemetry(
 /// Publish lightweight Domain A seqlock status update without recomputing full 128 B CRC32C.
 #[inline(never)]
 pub fn publish_fast_status(f: &BridgeInitFacts, tick_seq: u64, ipc_switch_count: u64) {
-    let total_committed = f
-        .mem_committed_pages
-        .saturating_add(crate::mem_domain::live_used_pages());
+    let total_committed = live_committed_pages(f);
     let fast_va = f
         .portal_hhdm_va
         .wrapping_add(KERN_CONSOLE_SHM_FAST_STATUS_OFF as u64);

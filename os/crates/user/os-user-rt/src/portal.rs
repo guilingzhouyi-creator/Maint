@@ -272,6 +272,19 @@ impl Ring1PortalView {
         self.with_regions(|r| r.dirty_batch.stage_rects(rects, frame_seq))
     }
 
+    /// Stage up to 48 band-relative dirty rectangles in Domain C2 for batched PAT-WC blit.
+    pub fn stage_band_dirty_rects(
+        &mut self,
+        rects: &[DirtyRectV2],
+        band_y_origin: u16,
+        frame_seq: u64,
+    ) -> u16 {
+        self.with_regions(|r| {
+            r.dirty_batch
+                .stage_band_rects(rects, band_y_origin, frame_seq)
+        })
+    }
+
     /// Zero-syscall lock-free SPSC pop from Ring 0 -> Ring 1 Domain B `UpcallRing`.
     pub fn poll_upcall_event(&mut self) -> Option<KernelUpcallEventV2> {
         let mask = (KERN_CONSOLE_SHM_UPCALL_SLOTS as u32) - 1;
@@ -330,6 +343,19 @@ impl Ring2PortalView {
     /// Stage up to 48 dirty rectangles in Domain C2 for batched PAT-WC blit.
     pub fn stage_dirty_rects(&mut self, rects: &[DirtyRectV2], frame_seq: u64) -> u16 {
         self.with_regions(|r| r.dirty_batch.stage_rects(rects, frame_seq))
+    }
+
+    /// Stage up to 48 band-relative dirty rectangles in Domain C2 for batched PAT-WC blit.
+    pub fn stage_band_dirty_rects(
+        &mut self,
+        rects: &[DirtyRectV2],
+        band_y_origin: u16,
+        frame_seq: u64,
+    ) -> u16 {
+        self.with_regions(|r| {
+            r.dirty_batch
+                .stage_band_rects(rects, band_y_origin, frame_seq)
+        })
     }
 
     /// Zero-syscall SPSC consumer pop from `InputRing` (Page 2 RO prod + Page 3 RW cons).

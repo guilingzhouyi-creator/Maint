@@ -5,10 +5,12 @@ use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::console_shm::ConsoleLiveTelemetryV2;
 use os_abi::constants::{
     ABI_PAGE_BYTES, DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_FIRMWARE, DOMAIN_GOV,
-    DOMAIN_IDL_REGISTRY, DOMAIN_PROCMGR, DOMAIN_STORAGE, OP_COMPOSITOR_STATS, OP_CONSOLE_HELP,
-    OP_CONSOLE_STATUS, OP_DEVMGR_PROBE, OP_DEVMGR_TREE, OP_FW_TELEMETRY_READ, OP_GOV_INSPECT,
-    OP_IDL_SCHEMA_LIST, OP_PROCMGR_INSPECT, OP_PROCMGR_MEM_STATS, OP_PROCMGR_SCHED_STATS,
-    OP_STORAGE_DISK_LIST, OP_STORAGE_GROWTH_QUERY, OP_STORAGE_POOL_INSPECT,
+    DOMAIN_IDL_REGISTRY, DOMAIN_PROCMGR, DOMAIN_STORAGE, KERN_BOOT_PT_POOL_PAGES,
+    KERN_DRV_BLK_STACK_PAGES, KERN_KERNEL_STACK_PAGES, KERN_RING1_PRIVATE_PAGES,
+    KERN_RING1_SYSD_STACK_PAGES, KERN_USER_CONSOLE_STACK_PAGES, OP_COMPOSITOR_STATS,
+    OP_CONSOLE_HELP, OP_CONSOLE_STATUS, OP_DEVMGR_PROBE, OP_DEVMGR_TREE, OP_FW_TELEMETRY_READ,
+    OP_GOV_INSPECT, OP_IDL_SCHEMA_LIST, OP_PROCMGR_INSPECT, OP_PROCMGR_MEM_STATS,
+    OP_PROCMGR_SCHED_STATS, OP_STORAGE_DISK_LIST, OP_STORAGE_GROWTH_QUERY, OP_STORAGE_POOL_INSPECT,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlCellV2, IdlResultTableV2};
@@ -199,10 +201,31 @@ impl QueryProviderPort for LiveTelemetryQueryProvider {
             }
             OP_PROCMGR_MEM_STATS => {
                 let mut t = init_kv_table("MEMORY COMMIT & POOL TELEMETRY");
+                let shm_elf_bytes = s.mem_committed_pages.saturating_mul(pgb);
+                let boot_infra_pages = (KERN_BOOT_PT_POOL_PAGES
+                    + KERN_RING1_SYSD_STACK_PAGES
+                    + KERN_USER_CONSOLE_STACK_PAGES
+                    + KERN_DRV_BLK_STACK_PAGES
+                    + KERN_KERNEL_STACK_PAGES
+                    + KERN_RING1_PRIVATE_PAGES
+                    + 6) as u64;
+                let infra_bytes = boot_infra_pages.saturating_mul(pgb);
                 row(
                     &mut t,
-                    "committed_bytes",
-                    IdlCellV2::Bytes(s.mem_committed_pages.saturating_mul(pgb)),
+                    "shm_elf_committed",
+                    IdlCellV2::Bytes(shm_elf_bytes),
+                    "ring0.mm",
+                );
+                row(
+                    &mut t,
+                    "stacks_and_pt_pool",
+                    IdlCellV2::Bytes(infra_bytes),
+                    "boot.mm",
+                );
+                row(
+                    &mut t,
+                    "total_boot_committed",
+                    IdlCellV2::Bytes(shm_elf_bytes.saturating_add(infra_bytes)),
                     "ring0.mm",
                 );
                 row(

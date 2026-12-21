@@ -209,12 +209,22 @@ fn handle_driver_grant_bind(
     }
 }
 
-fn pump_or_halt_input() -> u64 {
+#[inline(never)]
+fn coalesce_idle_input_wait() -> u64 {
     let mut pushed = console_bridge::pump_input_events();
     if pushed == 0 && arch_bringup::is_timer_armed() {
-        // SAFETY: CPL0 syscall handler has `IF=0`, IDT loaded, and LAPIC timer armed.
-        unsafe { halt_until_irq() };
-        pushed = console_bridge::pump_input_events();
+        arch_bringup::set_timer_idle_backoff(true);
+        let mut spins = 0u8;
+        while pushed == 0 && spins < 16 {
+            if console_bridge::has_pending_ring1_upcalls() {
+                break;
+            }
+            // SAFETY: CPL0 syscall handler has `IF=0`, IDT loaded, and LAPIC timer armed.
+            unsafe { halt_until_irq() };
+            pushed = console_bridge::pump_input_events();
+            spins += 1;
+        }
+        arch_bringup::set_timer_idle_backoff(false);
     }
     pushed
 }
@@ -320,7 +330,7 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
         ClosedSyscallOp::UserWaitNotify => match st.active_slot {
             SLOT_SYSD => {
                 if frame.rdi == 0 {
-                    frame.rax = pump_or_halt_input();
+                    frame.rax = coalesce_idle_input_wait();
                 } else {
                     st.switch_to_slot(frame, SLOT_CONSOLE, WAKE_KEEP_RAX, percpu);
                 }
@@ -334,10 +344,11 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
                     let _ = console_bridge::handle_surface_commit(u64::MAX);
                 }
                 maybe_log_watchdog_rerender(st);
-                let pushed = pump_or_halt_input();
+                let pushed = coalesce_idle_input_wait();
+                st.ring2_slice_ticks = 0;
                 st.ring2_wait_polls = st.ring2_wait_polls.wrapping_add(1);
                 if console_bridge::has_pending_ring1_upcalls()
-                    || (pushed == 0 && (st.ring2_wait_polls & 0x3F) == 0)
+                    || (pushed == 0 && (st.ring2_wait_polls & 0x03) == 0)
                 {
                     frame.rax = 0;
                     st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_WATCHDOG_TICK, percpu);
@@ -360,9 +371,11 @@ pub fn on_hardware_timer_irq(frame: &mut TrapFrame, percpu: &mut PerCpuArea) {
         return;
     }
     let _ = console_bridge::pump_input_events();
-    if st.active_slot == SLOT_CONSOLE {
+    if st.active_slot == SLOT_CONSOLE && st.slots[SLOT_CONSOLE].sched_class != 0 {
+        st.slots[SLOT_CONSOLE].vtime_ticks = st.slots[SLOT_CONSOLE].vtime_ticks.saturating_add(1);
         st.ring2_slice_ticks = st.ring2_slice_ticks.saturating_add(1);
-        if st.ring2_slice_ticks >= 2 {
+        let q = u32::from(st.slots[SLOT_CONSOLE].quantum_ticks.max(1));
+        if st.ring2_slice_ticks >= q {
             if !st.logged_timer_preempt_ok {
                 st.logged_timer_preempt_ok = true;
                 Uart16550::com1().write_str(KERN_TAG_KERNEL_TIMER_PREEMPT_OK);

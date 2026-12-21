@@ -99,6 +99,7 @@ pub fn alloc_zeroed_frame_for(domain_id: u16) -> Result<FrameId, KernelErrorCode
 
 /// Zero-scrub a 4 KiB physical frame through HHDM, credit `domain_id`, and return it for reuse.
 #[cold]
+#[inline(never)]
 pub fn free_and_scrub_frame_for(domain_id: u16, frame: FrameId) -> bool {
     if frame.0 == 0 || (frame.0 & 4095) != 0 {
         return false;

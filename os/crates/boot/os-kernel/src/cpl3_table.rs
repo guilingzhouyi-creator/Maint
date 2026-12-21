@@ -33,10 +33,13 @@ pub enum Cpl3SlotState {
 #[derive(Clone, Copy)]
 pub struct Cpl3ProcessSlot {
     pub state: Cpl3SlotState,
+    pub sched_class: u8,
+    pub quantum_ticks: u8,
     pub pml4_phys: u64,
     pub entry_vaddr: u64,
     pub stack_top_vaddr: u64,
     pub shm_portal_vaddr: u64,
+    pub vtime_ticks: u64,
     pub asid: u16,
     pub pid: u16,
     pub domain_id: u32,
@@ -45,10 +48,13 @@ pub struct Cpl3ProcessSlot {
 
 pub const EMPTY_SLOT: Cpl3ProcessSlot = Cpl3ProcessSlot {
     state: Cpl3SlotState::Empty,
+    sched_class: 0,
+    quantum_ticks: 2,
     pml4_phys: 0,
     entry_vaddr: 0,
     stack_top_vaddr: 0,
     shm_portal_vaddr: 0,
+    vtime_ticks: 0,
     asid: 0,
     pid: 0,
     domain_id: 0,
@@ -159,6 +165,7 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         percpu: &mut PerCpuArea,
     ) {
         let cur = self.active_slot;
+        self.slots[cur].vtime_ticks = self.slots[cur].vtime_ticks.saturating_add(1);
         self.saved_frames[cur] = *frame;
         self.activate_slot(frame, next_slot, wake_rax, percpu);
     }
@@ -191,12 +198,21 @@ pub fn slot_from_desc(
     default_realm: ProcessRealm,
     initial_state: Cpl3SlotState,
 ) -> Cpl3ProcessSlot {
+    let realm = ProcessRealm::from_u8(d.realm).unwrap_or(default_realm);
+    let (sched_class, quantum_ticks) = match realm {
+        ProcessRealm::GovernanceControl => (0u8, 2u8),
+        ProcessRealm::DriverHost => (2u8, 1u8),
+        _ => (1u8, 2u8),
+    };
     Cpl3ProcessSlot {
         state: initial_state,
+        sched_class,
+        quantum_ticks,
         pml4_phys: d.page_table_root_phys,
         entry_vaddr: d.entry_vaddr,
         stack_top_vaddr: d.stack_top_vaddr,
         shm_portal_vaddr: d.shm_portal_vaddr,
+        vtime_ticks: 0,
         asid: if d.asid != 0 {
             d.asid
         } else {
@@ -204,6 +220,6 @@ pub fn slot_from_desc(
         },
         pid: u16::from(if d.pid != 0 { d.pid } else { default_id }),
         domain_id: d.domain_id,
-        realm: ProcessRealm::from_u8(d.realm).unwrap_or(default_realm) as u8,
+        realm: realm as u8,
     }
 }

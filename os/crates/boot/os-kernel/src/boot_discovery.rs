@@ -41,32 +41,32 @@ pub fn scan_usable_mem(boot_info: &KernelBootInfoV2) -> (u64, u64, u64, u64) {
     for i in 0..count {
         // SAFETY: `os-boot-uefi` copied `count <= 64` validated entries into HHDM `mem_map_phys_addr`.
         let entry = unsafe { core::ptr::read_volatile(ptr.add(i)) };
-        if entry.validate().is_ok() && entry.mem_type == KERN_MEM_TYPE_USABLE {
+        if entry.mem_type == KERN_MEM_TYPE_USABLE && entry.validate().is_ok() {
             total = total.saturating_add(entry.len_bytes / page);
             let Some(raw_end) = entry.base_phys.checked_add(entry.len_bytes) else {
                 continue;
             };
             let end = raw_end.min(HHDM_MAPPED_PHYS_LIMIT) & !(page - 1);
             let low_end = raw_end.min(0x0009_0000) & !(page - 1);
-            if tramp_pref == 0
-                && let Some(s) = pick_range(entry.base_phys, low_end, 0x10000, page)
-            {
-                tramp_pref = s;
+            for (dst, lim, min, need) in [
+                (&mut tramp_pref, low_end, 0x10000, page),
+                (&mut tramp_fb, low_end, 0x8000, page),
+            ] {
+                if *dst == 0
+                    && let Some(s) = pick_range(entry.base_phys, lim, min, need)
+                {
+                    *dst = s;
+                }
             }
-            if tramp_fb == 0
-                && let Some(s) = pick_range(entry.base_phys, low_end, 0x8000, page)
-            {
-                tramp_fb = s;
-            }
-            if z_base == 0
-                && let Some(s) = pick_range(entry.base_phys, end, 16 << 20, 64 * page)
-            {
-                (z_base, z_end) = (s, end);
-            }
-            if fb_base == 0
-                && let Some(s) = pick_range(entry.base_phys, end, 2 << 20, 64 * page)
-            {
-                (fb_base, fb_end) = (s, end);
+            for (b, e, min) in [
+                (&mut z_base, &mut z_end, 16u64 << 20),
+                (&mut fb_base, &mut fb_end, 2u64 << 20),
+            ] {
+                if *b == 0
+                    && let Some(s) = pick_range(entry.base_phys, end, min, 64 * page)
+                {
+                    (*b, *e) = (s, end);
+                }
             }
         }
     }

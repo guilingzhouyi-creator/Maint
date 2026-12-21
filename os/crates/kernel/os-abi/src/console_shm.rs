@@ -170,7 +170,8 @@ impl ConsoleIpcReplyV2 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConsoleDirtyBatchV2 {
     pub count: u16,
-    pub flags: u16,
+    /// Screen Y pixel coordinate represented by scanline `0` of Domain E (`0` for full-frame mode).
+    pub band_y_origin: u16,
     pub frame_seq: u32,
     pub rects:
         [crate::display_abi::DirtyRectV2; crate::constants::KERN_CONSOLE_SHM_MAX_DIRTY_RECTS],
@@ -187,7 +188,7 @@ impl ConsoleDirtyBatchV2 {
     pub const fn empty() -> Self {
         Self {
             count: 0,
-            flags: 0,
+            band_y_origin: 0,
             frame_seq: 0,
             rects: [crate::display_abi::DirtyRectV2 {
                 x: 0,
@@ -198,10 +199,20 @@ impl ConsoleDirtyBatchV2 {
         }
     }
 
-    /// Stage up to `KERN_CONSOLE_SHM_MAX_DIRTY_RECTS` dirty rects for single-trap commit.
+    /// Stage up to `KERN_CONSOLE_SHM_MAX_DIRTY_RECTS` dirty rects for single-trap full-frame commit.
     pub fn stage_rects(
         &mut self,
         rects: &[crate::display_abi::DirtyRectV2],
+        frame_seq: u64,
+    ) -> u16 {
+        self.stage_band_rects(rects, 0, frame_seq)
+    }
+
+    /// Stage up to `KERN_CONSOLE_SHM_MAX_DIRTY_RECTS` dirty rects relative to `band_y_origin`.
+    pub fn stage_band_rects(
+        &mut self,
+        rects: &[crate::display_abi::DirtyRectV2],
+        band_y_origin: u16,
         frame_seq: u64,
     ) -> u16 {
         let n = rects
@@ -209,7 +220,7 @@ impl ConsoleDirtyBatchV2 {
             .min(crate::constants::KERN_CONSOLE_SHM_MAX_DIRTY_RECTS);
         self.rects[..n].copy_from_slice(&rects[..n]);
         self.count = n as u16;
-        self.flags = 0;
+        self.band_y_origin = band_y_origin;
         self.frame_seq = frame_seq as u32;
         self.count
     }

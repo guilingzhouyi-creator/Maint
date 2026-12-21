@@ -1,17 +1,14 @@
 //! Prompt, transient folding, syntax coloring, and structured `IdlResultTableV2` rendering
 //! helpers for [`InteractiveConsole`] (kept modular under `<= 450` lines).
 
-use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec, write_u64_dec_slice};
+use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::color_abi::{
     PAL_BG, PAL_CONTEXT_FG, PAL_FG, PAL_GHOST_PREDICT, PAL_LIST_FG, PAL_LIST_SEL_BG, PAL_OS_BADGE,
     PAL_PATH_FG, PAL_PROMPT_ERR, PAL_PROMPT_OK, PAL_TOK_ERROR, PAL_TOK_MUTED, PAL_TOK_PARAM,
     PAL_TOK_TYPE,
 };
 use os_abi::constants::{
-    IDL_PARAM_REQUIRED, SVC_PRINCIPAL_AI_AGENT, SVC_PRINCIPAL_AUTOMATION, SVC_PRINCIPAL_DAEMON_SYS,
-    SVC_PRINCIPAL_DAEMON_USER, SVC_PRINCIPAL_HUMAN_CLI, SVC_PRINCIPAL_KERNEL_SERVICE,
-    SVC_PRINCIPAL_USER_APP, UI_CONSOLE_GLYPH_CHEVRON, UI_CONSOLE_GLYPH_OS_BADGE,
-    UI_CONSOLE_HEADER_LINE,
+    IDL_PARAM_REQUIRED, UI_CONSOLE_GLYPH_CHEVRON, UI_CONSOLE_GLYPH_OS_BADGE, UI_CONSOLE_HEADER_LINE,
 };
 use os_abi::locale_abi::{
     EnglishDefaultLocale, LocaleCatalogPort, MSG_ERR_INVALID_SYNTAX, MSG_ERR_MISSING_FLAG,
@@ -27,27 +24,7 @@ use crate::interactive_console::InteractiveConsole;
 use crate::syntax_predict::{
     PredictionViewMode, StyledTokenSpan, compute_predictions, highlight_input_line,
 };
-
-const fn principal_label(kind: u8) -> &'static str {
-    match kind {
-        SVC_PRINCIPAL_HUMAN_CLI => "human",
-        SVC_PRINCIPAL_AI_AGENT => "agent",
-        SVC_PRINCIPAL_DAEMON_USER => "daemon",
-        SVC_PRINCIPAL_DAEMON_SYS => "sysd",
-        SVC_PRINCIPAL_KERNEL_SERVICE => "svc",
-        SVC_PRINCIPAL_USER_APP => "app",
-        SVC_PRINCIPAL_AUTOMATION => "auto",
-        _ => "scope",
-    }
-}
-
-const fn tier_envelope_label(max_tier: u8) -> (&'static str, u8) {
-    match max_tier {
-        0 => ("T0-RO", PAL_PROMPT_OK),
-        1 => ("T0..T1", PAL_TOK_PARAM),
-        _ => ("T0..T2", PAL_TOK_PARAM),
-    }
-}
+use crate::viewport_scroll::{format_epoch_tag, principal_label, tier_envelope_label};
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
@@ -55,6 +32,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     /// Paint pure frameless header (`GateOS Native Console 0.1.0`), pinned status bar, and prompt.
     pub fn reset_fullscreen_header(&mut self) {
         self.grid.clear_all(PAL_BG);
+        self.scrollback.clear();
+        self.scroll_offset = 0;
+        self.last_scrollbar = os_abi::display_abi::ScrollbarMetrics::default();
         self.listview_drawn_rows = 0;
         let _ = self
             .grid
@@ -62,21 +42,27 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.paint_pinned_status_bar();
         self.prompt_row = 1;
         self.grid.cursor_row = 1;
+        self.grid.cursor_visible = true;
         self.redraw_active_prompt();
     }
 
     pub(crate) fn push_status_line(&mut self, text: &str, fg: u8) {
-        let row = self.grid.newline(PAL_BG);
-        let _ = self.grid.write_str_at(row, 0, text, fg, PAL_BG);
+        let row = self.newline_scrolled();
+        let end_c = self.grid.write_str_at(row, 0, text, fg, PAL_BG);
+        self.grid.clear_row_tail(row, end_c, PAL_BG);
     }
 
     pub(crate) fn advance_to_new_prompt(&mut self) {
-        self.prompt_row = self.grid.newline(PAL_BG);
+        self.prompt_row = self.newline_scrolled();
+        self.prompt_dirty = false;
         self.redraw_active_prompt();
     }
 
-    /// 0ms transient prompt folding: replaces multi-segment prompt on `prompt_row` with `❯ <cmd>`.
+    /// 0ms transient prompt folding: replaces multi-segment prompt on `prompt_row` with `❯ <cmd>`
+    /// and hides the active cursor so intermediate flushes before Ring 1 IPC leave ZERO ghost `|`.
     pub(crate) fn fold_prompt_transient(&mut self, ok: bool) {
+        self.prompt_dirty = false;
+        self.grid.cursor_visible = false;
         let r = self.prompt_row;
         let prev_drawn = usize::from(self.listview_drawn_rows);
         if prev_drawn > 0 {
@@ -91,11 +77,12 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         if self.theme.transient_prompt_enabled == 0 {
             return;
         }
-        self.grid.clear_row(r, PAL_BG);
         let chevron_pal = if ok { PAL_PROMPT_OK } else { PAL_PROMPT_ERR };
         self.grid
             .put_cell(r, 0, UI_CONSOLE_GLYPH_CHEVRON, chevron_pal, PAL_BG, 0);
-        self.paint_highlighted_input(r, 2);
+        self.grid.put_cell(r, 1, 0x20, PAL_FG, PAL_BG, 0);
+        let end_c = self.paint_highlighted_input(r, 2);
+        self.grid.clear_row_tail(r, end_c, PAL_BG);
     }
 
     pub(crate) fn redraw_active_prompt(&mut self) {
@@ -130,43 +117,37 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         if need_rows > avail && self.prompt_row > 1 {
             let shift = (need_rows - avail).min(self.prompt_row - 1);
             for _ in 0..shift {
-                self.grid.scroll_up_one(PAL_BG);
+                self.scroll_up_one_scrolled();
             }
             self.prompt_row -= shift;
         }
 
         let r = self.prompt_row;
-        self.grid.clear_row(r, PAL_BG);
-        let mut col = 0usize;
         self.grid
-            .put_cell(r, col, UI_CONSOLE_GLYPH_OS_BADGE, PAL_OS_BADGE, PAL_BG, 0);
-        col += 2;
-        // OCap principal + session badge: `human@s1` (zero misleading `root`).
+            .put_cell(r, 0, UI_CONSOLE_GLYPH_OS_BADGE, PAL_OS_BADGE, PAL_BG, 0);
+        self.grid.put_cell(r, 1, 0x20, PAL_FG, PAL_BG, 0);
+        let mut col = 2usize;
         let mut who_buf = [0u8; 24];
         let mut wp = copy_ascii_at(&mut who_buf, 0, principal_label(self.principal_kind));
         wp = copy_ascii_at(&mut who_buf, wp, "@s");
         wp = write_u64_dec(&mut who_buf, wp, u64::from(self.active_session_id));
-        col = self
-            .grid
-            .write_str_at(r, col, str_from_fixed(&who_buf, wp), PAL_TOK_TYPE, PAL_BG);
-        col += 2;
-        // Per-session forward-slash OCap namespace URI: `kern.ns://s1/workspace` (zero `root`, zero `\`).
         let mut ns_buf = [0u8; 56];
         let mut np = copy_ascii_at(&mut ns_buf, 0, "kern.ns://s");
         np = write_u64_dec(&mut ns_buf, np, u64::from(self.active_session_id));
         np = copy_ascii_at(&mut ns_buf, np, "/");
         np = copy_ascii_at(&mut ns_buf, np, self.active_workspace_str());
-        col = self
-            .grid
-            .write_str_at(r, col, str_from_fixed(&ns_buf, np), PAL_PATH_FG, PAL_BG);
-        col += 2;
         let (tier_s, tier_pal) = tier_envelope_label(self.principal_max_tier);
-        col = self.grid.write_str_at(r, col, tier_s, tier_pal, PAL_BG);
-        col += 2;
         let mut ep_buf = [0u8; 24];
         let ep_s = format_epoch_tag(self.policy_epoch, &mut ep_buf);
-        col = self.grid.write_str_at(r, col, ep_s, PAL_CONTEXT_FG, PAL_BG);
-        col += 1;
+        for (txt, pal, sep) in [
+            (str_from_fixed(&who_buf, wp), PAL_TOK_TYPE, "  "),
+            (str_from_fixed(&ns_buf, np), PAL_PATH_FG, "  "),
+            (tier_s, tier_pal, "  "),
+            (ep_s, PAL_CONTEXT_FG, " "),
+        ] {
+            col = self.grid.write_str_at(r, col, txt, pal, PAL_BG);
+            col = self.grid.write_str_at(r, col, sep, PAL_FG, PAL_BG);
+        }
         let chevron_pal = if self.last_cmd_ok {
             PAL_PROMPT_OK
         } else {
@@ -174,33 +155,36 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         };
         self.grid
             .put_cell(r, col, UI_CONSOLE_GLYPH_CHEVRON, chevron_pal, PAL_BG, 0);
+        self.grid.put_cell(r, col + 1, 0x20, PAL_FG, PAL_BG, 0);
         col += 2;
         let end_col = self.paint_highlighted_input(r, col);
+        let mut tail_col = end_col;
+        if !self.draft.overflowed && self.draft.len > 0 && self.draft.cursor == self.draft.len {
+            let ghost = pred.ghost_suffix();
+            if !ghost.is_empty() {
+                tail_col = self
+                    .grid
+                    .write_str_at(r, end_col, ghost, PAL_GHOST_PREDICT, PAL_BG);
+            }
+        }
+        self.grid.clear_row_tail(r, tail_col, PAL_BG);
         let cur_col = col.saturating_add(self.draft.cursor_char_col());
         self.grid.cursor_row = r as u16;
         self.grid.cursor_col = cur_col.min(self.grid.visible_cols().saturating_sub(1)) as u16;
-        self.grid.mark_row_dirty(r);
+        self.grid.cursor_visible = self.scroll_offset == 0;
 
         let prev_drawn = usize::from(self.listview_drawn_rows);
         let next_drawn = if self.draft.overflowed && r + 1 < vr {
-            self.grid.clear_row(r + 1, PAL_BG);
-            let _ = self.grid.write_str_at(
+            let e = self.grid.write_str_at(
                 r + 1,
                 2,
                 english_default_message(MSG_OVERFLOW_WARN),
                 PAL_TOK_ERROR,
                 PAL_BG,
             );
+            self.grid.clear_row_tail(r + 1, e, PAL_BG);
             1
         } else {
-            if self.draft.len > 0 {
-                let ghost = pred.ghost_suffix();
-                if !ghost.is_empty() && self.draft.cursor == self.draft.len {
-                    let _ = self
-                        .grid
-                        .write_str_at(r, end_col, ghost, PAL_GHOST_PREDICT, PAL_BG);
-                }
-            }
             self.paint_active_drawer(r, vr, &pred)
         };
         let mut clear_i = next_drawn;
@@ -229,45 +213,36 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                     let mut item_copy = [0u8; 48];
                     let ilen = usize::from(self.draft.cand_lens[i]).min(48);
                     item_copy[..ilen].copy_from_slice(&self.draft.cand_items[i][..ilen]);
-                    let item = str_from_fixed(&item_copy, ilen);
-                    self.paint_enriched_candidate_row(draw_r, item, i == usize::from(selected));
+                    self.paint_enriched_candidate_row(
+                        draw_r,
+                        str_from_fixed(&item_copy, ilen),
+                        i == usize::from(selected),
+                    );
                     drawn = i + 1;
                 }
                 drawn
             }
             ActiveDrawer::FieldHelp => self.paint_field_help_drawer(r, vr),
-            ActiveDrawer::PreviewConfirm { req_seq } if r + 1 < vr => {
-                self.grid.clear_row(r + 1, PAL_BG);
-                let mut b = [0u8; 96];
-                let mut p = copy_ascii_at(&mut b, 0, "[PREVIEW req=");
-                p = write_u64_dec(&mut b, p, u64::from(req_seq));
-                p = copy_ascii_at(&mut b, p, "] 0 writes; Enter=commit | Esc=cancel");
-                let _ =
-                    self.grid
-                        .write_str_at(r + 1, 2, str_from_fixed(&b, p), PAL_TOK_PARAM, PAL_BG);
-                1
-            }
-            ActiveDrawer::PasteStaging { line_count, .. } if r + 1 < vr => {
-                self.grid.clear_row(r + 1, PAL_BG);
-                let mut b = [0u8; 96];
-                let mut p = copy_ascii_at(&mut b, 0, "[PASTE STAGED lines=");
-                p = write_u64_dec(&mut b, p, u64::from(line_count));
-                p = copy_ascii_at(&mut b, p, "] Enter=load line 1 | Esc=discard");
-                let _ =
-                    self.grid
-                        .write_str_at(r + 1, 2, str_from_fixed(&b, p), PAL_TOK_PARAM, PAL_BG);
-                1
-            }
+            ActiveDrawer::PreviewConfirm { req_seq } if r + 1 < vr => self.paint_notice_line(
+                r + 1,
+                "[PREVIEW req=",
+                u64::from(req_seq),
+                "] 0 writes; Enter=commit | Esc=cancel",
+            ),
+            ActiveDrawer::PasteStaging { line_count, .. } if r + 1 < vr => self.paint_notice_line(
+                r + 1,
+                "[PASTE STAGED lines=",
+                u64::from(line_count),
+                "] Enter=load line 1 | Esc=discard",
+            ),
             _ if self.predict_mode == PredictionViewMode::ListView => {
-                let count = usize::from(pred.list_count).min(6);
                 let mut drawn = 0usize;
-                for i in 0..count {
-                    let draw_r = r + 1 + i;
-                    if draw_r >= vr {
+                for i in 0..usize::from(pred.list_count).min(6) {
+                    if r + 1 + i >= vr {
                         break;
                     }
                     if let Some(item) = pred.list_item(i) {
-                        self.paint_enriched_candidate_row(draw_r, item, i == 0);
+                        self.paint_enriched_candidate_row(r + 1 + i, item, i == 0);
                         drawn = i + 1;
                     }
                 }
@@ -330,6 +305,18 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         }
     }
 
+    fn paint_notice_line(&mut self, row: usize, prefix: &str, val: u64, suffix: &str) -> usize {
+        let mut b = [0u8; 96];
+        let mut p = copy_ascii_at(&mut b, 0, prefix);
+        p = write_u64_dec(&mut b, p, val);
+        p = copy_ascii_at(&mut b, p, suffix);
+        let e = self
+            .grid
+            .write_str_at(row, 2, str_from_fixed(&b, p), PAL_TOK_PARAM, PAL_BG);
+        self.grid.clear_row_tail(row, e, PAL_BG);
+        1
+    }
+
     fn paint_field_help_drawer(&mut self, r: usize, vr: usize) -> usize {
         if r + 1 >= vr {
             return 0;
@@ -342,13 +329,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             .next()
             .unwrap_or("");
         let Some(entry) = self.catalog.lookup_by_name(verb) else {
-            let _ = self.grid.write_str_at(
-                r + 1,
-                2,
-                english_default_message(MSG_F1_DEFAULT_HELP),
-                PAL_TOK_TYPE,
-                PAL_BG,
-            );
+            let msg = english_default_message(MSG_F1_DEFAULT_HELP);
+            let _ = self.grid.write_str_at(r + 1, 2, msg, PAL_TOK_TYPE, PAL_BG);
             return 1;
         };
         let mut b = [0u8; 112];
@@ -356,21 +338,20 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         p = copy_ascii_at(&mut b, p, entry.name_str());
         p = copy_ascii_at(&mut b, p, ": ");
         for spec in entry.active_params() {
-            p = copy_ascii_at(&mut b, p, "--");
-            p = copy_ascii_at(
-                &mut b,
-                p,
-                core::str::from_utf8(spec.name_bytes()).unwrap_or(""),
-            );
-            if (spec.param_flags & IDL_PARAM_REQUIRED) != 0 {
-                p = copy_ascii_at(&mut b, p, "* ");
+            let nm = core::str::from_utf8(spec.name_bytes()).unwrap_or("");
+            let suf = if (spec.param_flags & IDL_PARAM_REQUIRED) != 0 {
+                "* "
             } else {
-                p = copy_ascii_at(&mut b, p, " ");
-            }
+                " "
+            };
+            p = copy_ascii_at(&mut b, p, "--");
+            p = copy_ascii_at(&mut b, p, nm);
+            p = copy_ascii_at(&mut b, p, suf);
         }
-        let _ = self
+        let e = self
             .grid
             .write_str_at(r + 1, 2, str_from_fixed(&b, p), PAL_TOK_TYPE, PAL_BG);
+        self.grid.clear_row_tail(r + 1, e, PAL_BG);
         1
     }
 
@@ -385,32 +366,45 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let mut esc_buf = [0u8; MAX_CONSOLE_LINE_BYTES * 2];
         let esc_len = escape_display_text(raw_input, &mut esc_buf);
         let display_str = str_from_fixed(&esc_buf, esc_len);
-        let _ = self
-            .grid
-            .write_str_at(row, start_col, display_str, PAL_FG, PAL_BG);
-        if esc_len == n {
-            let mut spans = [StyledTokenSpan::default(); 24];
-            let span_n = highlight_input_line(
-                raw_input,
-                &self.catalog,
-                self.principal_max_tier,
-                self.held_rights,
-                &mut spans,
-            );
-            for sp in spans.iter().take(span_n) {
-                let s = usize::from(sp.start);
-                let e = s.saturating_add(usize::from(sp.len)).min(n);
-                if s < e
-                    && let Some(sub) = raw_input.get(s..e)
-                {
-                    let col_off = raw_input[..s].chars().count();
-                    let _ =
-                        self.grid
-                            .write_str_at(row, start_col + col_off, sub, sp.pal_fg, PAL_BG);
-                }
+        if esc_len != n {
+            let _ = self
+                .grid
+                .write_str_at(row, start_col, display_str, PAL_FG, PAL_BG);
+            return start_col + display_str.chars().count();
+        }
+        let mut spans = [StyledTokenSpan::default(); 24];
+        let span_n = highlight_input_line(
+            raw_input,
+            &self.catalog,
+            self.principal_max_tier,
+            self.held_rights,
+            &mut spans,
+        );
+        // Single-pass styled write prevents unchanged tokens from bouncing PAL_TOK -> PAL_FG -> PAL_TOK.
+        let mut byte_pos = 0usize;
+        let mut col = start_col;
+        for sp in spans.iter().take(span_n) {
+            let s = usize::from(sp.start).min(n);
+            let e = s.saturating_add(usize::from(sp.len)).min(n);
+            if s > byte_pos
+                && let Some(gap) = raw_input.get(byte_pos..s)
+            {
+                col = self.grid.write_str_at(row, col, gap, PAL_FG, PAL_BG);
+            }
+            if s < e
+                && s >= byte_pos
+                && let Some(sub) = raw_input.get(s..e)
+            {
+                col = self.grid.write_str_at(row, col, sub, sp.pal_fg, PAL_BG);
+                byte_pos = e;
             }
         }
-        start_col + display_str.chars().count()
+        if byte_pos < n
+            && let Some(tail) = raw_input.get(byte_pos..n)
+        {
+            col = self.grid.write_str_at(row, col, tail, PAL_FG, PAL_BG);
+        }
+        col
     }
 
     pub(crate) fn render_parse_err(&mut self, err: ConsoleParseError) {
@@ -432,12 +426,4 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let msg = locale.resolve(id, english_default_message(id));
         self.push_status_line(msg, PAL_TOK_ERROR);
     }
-}
-
-fn format_epoch_tag(epoch: u64, buf: &mut [u8; 24]) -> &str {
-    buf[0] = b'e';
-    buf[1] = b'p';
-    buf[2] = b':';
-    let n = write_u64_dec_slice(epoch, &mut buf[3..]);
-    str_from_fixed(buf, 3 + n)
 }

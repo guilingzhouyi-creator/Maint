@@ -188,6 +188,7 @@ pub struct SratInfo {
 }
 
 /// Parse ACPI `SRAT` (`"SRAT"`) NUMA CPU/Memory proximity domains after SDT checksum verification.
+#[cold]
 pub fn parse_srat(raw: &[u8]) -> Result<SratInfo, KernelErrorCode> {
     validate_acpi_sdt_table(raw, ACPI_SIG_SRAT)?;
     // ACPI SRAT header: 36 B SDT + 12 B reserved = 48 B.
