@@ -117,6 +117,7 @@ impl InitUserProcessDescV2 {
         }
     }
 
+    #[cold]
     pub fn validate(&self) -> Result<(), KernelErrorCode> {
         if self.magic != ABI_INIT_USER_MAGIC {
             return Err(KernelErrorCode::InvalidMagic);

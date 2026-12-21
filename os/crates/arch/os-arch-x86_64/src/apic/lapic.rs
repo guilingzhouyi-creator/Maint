@@ -11,12 +11,39 @@ use crate::cpu::msr::{
 };
 
 pub const LAPIC_TIMER_VECTOR: u8 = 0x20;
+pub const LAPIC_TLB_SHOOTDOWN_VECTOR: u8 = 0xFE;
 pub const LAPIC_SPURIOUS_VECTOR: u8 = 0xFF;
 pub const LAPIC_SVR_SW_ENABLE: u32 = 1 << 8;
 pub const LAPIC_LVT_TIMER_PERIODIC: u32 = 1 << 17;
 pub const LAPIC_LVT_TIMER_TSC_DEADLINE: u32 = 2 << 17;
 pub const LAPIC_LVT_MASKED: u32 = 1 << 16;
 pub const LAPIC_DIVIDE_BY_16: u32 = 0b0011;
+const LAPIC_ICR_DELIVERY_STATUS: u32 = 1 << 12;
+
+/// Local APIC Inter-Processor Interrupt kind for [`LocalApic::send_ipi`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LapicIpiKind {
+    /// Fixed interrupt vector (`>= 0x20`, e.g., `LAPIC_TLB_SHOOTDOWN_VECTOR = 0xFE`).
+    Fixed(u8),
+    /// INIT IPI (Delivery Mode `0b101`, Level Assert) for SMP AP reset.
+    Init,
+    /// Startup IPI (SIPI, Delivery Mode `0b110`) launching AP at physical page `vector_page << 12`.
+    Startup { vector_page: u8 },
+}
+
+impl LapicIpiKind {
+    /// Encode the low 32 bits of the Local APIC ICR register (fail-closed on reserved vectors).
+    pub const fn encode_icr_lo(self) -> Result<u32, KernelErrorCode> {
+        match self {
+            Self::Fixed(vector) if vector >= 0x20 => Ok(0x0000_4000u32 | (vector as u32)),
+            Self::Init => Ok(0x0000_4500u32),
+            Self::Startup { vector_page } if vector_page != 0 => {
+                Ok(0x0000_4600u32 | (vector_page as u32))
+            }
+            _ => Err(KernelErrorCode::InvalidField),
+        }
+    }
+}
 
 /// Active Local APIC transport mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,21 +295,22 @@ impl LocalApic {
         }
     }
 
-    /// Send a Fixed IPI to `target_apic_id` with `vector >= 0x20`.
+    /// Send a Fixed, INIT, or Startup (SIPI) IPI to `target_apic_id` (0 new `apic` unsafe tokens).
     ///
     /// # Safety
-    /// Must execute at CPL0 with valid mapped APIC and IDT handler installed for `vector`.
-    pub unsafe fn send_fixed_ipi(&self, target_apic_id: u32, vector: u8) {
-        if vector < 0x20 {
+    /// Must execute at CPL0 with valid mapped APIC; for `Fixed(v)`, IDT vector `v` must be installed;
+    /// for `Startup { vector_page }`, a validated AP trampoline must be staged at `vector_page << 12`.
+    pub unsafe fn send_ipi(&self, target_apic_id: u32, kind: LapicIpiKind) {
+        let Ok(icr_lo) = kind.encode_icr_lo() else {
             return;
-        }
-        let icr_lo = 0x0000_4000u32 | u32::from(vector);
-        // SAFETY: Issues Fixed IPI via x2APIC ICR MSR or HHDM-mapped xAPIC ICR registers at CPL0.
+        };
+        // SAFETY: Issues validated IPI via x2APIC ICR MSR or HHDM-mapped xAPIC ICR registers at CPL0.
         unsafe {
             match self.mode {
                 LocalApicMode::X2ApicMsr => {
                     #[cfg(target_os = "none")]
                     core::arch::asm!(
+                        "mfence",
                         "wrmsr",
                         in("ecx") X86_MSR_X2APIC_ICR,
                         in("eax") icr_lo,
@@ -294,11 +322,24 @@ impl LocalApic {
                     if target_apic_id >= 256 {
                         return;
                     }
+                    let icr_lo_ptr = (virt_base + 0x300) as *mut u32;
+                    for _ in 0..65_536u32 {
+                        if (core::ptr::read_volatile(icr_lo_ptr) & LAPIC_ICR_DELIVERY_STATUS) == 0 {
+                            break;
+                        }
+                        core::hint::spin_loop();
+                    }
                     core::ptr::write_volatile(
                         (virt_base + 0x310) as *mut u32,
                         target_apic_id << 24,
                     );
-                    core::ptr::write_volatile((virt_base + 0x300) as *mut u32, icr_lo);
+                    core::ptr::write_volatile(icr_lo_ptr, icr_lo);
+                    for _ in 0..65_536u32 {
+                        if (core::ptr::read_volatile(icr_lo_ptr) & LAPIC_ICR_DELIVERY_STATUS) == 0 {
+                            break;
+                        }
+                        core::hint::spin_loop();
+                    }
                 }
             }
         }

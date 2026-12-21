@@ -311,3 +311,38 @@ run_blkdrv_boot 1 "${LOG_M4_1}" "OS_BLK_PERSIST_WRITE_OK"
 run_blkdrv_boot 2 "${LOG_M4_2}" "OS_BLK_PERSIST_RECOVER_OK" "OS_KERNEL_DRIVER_FAULT_CONTAINED" "OS_SYSD_DRIVER_RESTART_OK"
 run_blkdrv_boot 3 "${LOG_M5_3}" "OS_BLK_PERSIST_RECOVER_OK" "OS_SYSD_DRIVER_RESTART_OK"
 echo "[PASS] Mode 4+5 (Intel VT-d + Isolated CPL3 BLKDRV.ELF CR3#3 Persistence + #PF Fault Containment + Auto-Restart Recovery)"
+
+# Mode 6: Real SMP Multi-Core (`-smp 2`, AP bring-up + Vector 0xFE TLB shootdown + Hybrid work-stealing)
+ESP_M6="/tmp/nativeos-esp-ci-m6"
+LOG_M6="/tmp/nativeos-ci-m6.log"
+rm -f "${LOG_M6}"
+stage_esp "${ESP_M6}" "SELFCHECK"
+set +e
+timeout 30 qemu-system-x86_64 \
+    -machine q35 -smp 2 -cpu max -m 256M -vga std -display none \
+    -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
+    -drive format=raw,file="fat:rw:${ESP_M6}" \
+    -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
+    -serial file:"${LOG_M6}" \
+    -no-reboot
+rc_m6=$?
+set -e
+echo "=== MODE 6 SMP SERIAL LOG (rc=${rc_m6}) ==="
+cat "${LOG_M6}"
+if [[ "${rc_m6}" -ne 33 ]]; then
+    echo "FAIL: Mode 6 SMP expected exit 33, got ${rc_m6}" >&2
+    exit 1
+fi
+for marker in \
+    "OS_KERNEL_ACPI_PCIE_OK" \
+    "OS_KERNEL_SMP_AP_ONLINE_OK" \
+    "OS_KERNEL_TLB_SHOOTDOWN_OK" \
+    "OS_KERNEL_SMP_STEAL_OK" \
+    "OS_USER_CONSOLE_SELFCHECK_OK" \
+    "OS_KERNEL_LOOP_OK"; do
+    if ! grep -q "${marker}" "${LOG_M6}"; then
+        echo "FAIL: Mode 6 SMP missing marker ${marker}" >&2
+        exit 1
+    fi
+done
+echo "[PASS] Mode 6 (Real SMP -smp 2 AP Bring-Up + Vector 0xFE TLB Shootdown + Hybrid Work-Stealing exit=33)"

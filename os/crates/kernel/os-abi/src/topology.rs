@@ -184,6 +184,7 @@ impl<const MAX_CPUS: usize> CoreTopologyTable<MAX_CPUS> {
     }
 
     /// Register or update a logical CPU descriptor and refresh all precomputed bitmasks.
+    #[cold]
     pub fn register_core(&mut self, desc: CpuCoreDescV2) -> Result<(), KernelErrorCode> {
         desc.validate()?;
         let idx = usize::from(desc.logical_id);

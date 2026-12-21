@@ -105,6 +105,7 @@ impl IdtTable256 {
     }
 
     /// Bind an interrupt handler for `vector`, enforcing dedicated IST stacks on `#DF/#NMI/#MC`.
+    #[cold]
     pub fn set_handler(&mut self, vector: u8, handler_addr: u64) -> Result<(), KernelErrorCode> {
         let ist = match vector {
             VEC_DOUBLE_FAULT => IST_DOUBLE_FAULT,
@@ -127,6 +128,7 @@ impl IdtTable256 {
     /// Caller must ensure `self` is `'static` and every present gate points to a valid
     /// `extern "x86-interrupt"` or assembly ISR entry point.
     #[cfg(target_os = "none")]
+    #[cold]
     pub unsafe fn load(&'static self) {
         let ptr = IdtPointer {
             limit: (core::mem::size_of::<Self>() - 1) as u16,

@@ -5,6 +5,7 @@
 #![cfg(target_os = "none")]
 
 use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use os_abi::arch_port::{FrameId, PagePerms};
 use os_abi::blkdrv_shm::{
@@ -95,36 +96,62 @@ impl VtdBlkAuthorityState {
     };
 }
 
+static FRAME_ALLOC_LOCK: AtomicBool = AtomicBool::new(false);
 static mut FRAME_CUR_PHYS: u64 = 0;
 static mut FRAME_END_PHYS: u64 = 0;
 static mut AUTH_STATE: VtdBlkAuthorityState = VtdBlkAuthorityState::ZERO;
 
-#[inline(never)]
-fn alloc_kernel_frame() -> Result<FrameId, KernelErrorCode> {
-    // SAFETY: Single-BSP Ring 0 monotonic 4 KiB frame allocation from validated usable RAM.
-    unsafe {
-        let cur = FRAME_CUR_PHYS;
-        let next = cur
-            .checked_add(ABI_PAGE_BYTES_U64)
-            .ok_or(KernelErrorCode::QuotaExceeded)?;
-        if cur == 0 || next > FRAME_END_PHYS {
-            return Err(KernelErrorCode::QuotaExceeded);
-        }
-        FRAME_CUR_PHYS = next;
-        Ok(FrameId(cur))
+#[inline]
+fn lock_frame_alloc() {
+    while FRAME_ALLOC_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        core::hint::spin_loop();
     }
+}
+
+/// Seed the Ring 0 physical frame bump cursor once on BSP boot (lock order: `FrameAlloc`).
+#[cold]
+pub fn seed_frame_allocator(base: u64, end: u64) {
+    if base == 0 || end <= base {
+        return;
+    }
+    lock_frame_alloc();
+    // SAFETY: Protected by `FRAME_ALLOC_LOCK` (`Acquire`/`Release`); seeds cursor once from validated RAM.
+    unsafe {
+        if FRAME_CUR_PHYS == 0 {
+            FRAME_CUR_PHYS = base;
+            FRAME_END_PHYS = end;
+        }
+    }
+    FRAME_ALLOC_LOCK.store(false, Ordering::Release);
+}
+
+#[inline(never)]
+pub fn alloc_kernel_frame() -> Result<FrameId, KernelErrorCode> {
+    lock_frame_alloc();
+    // SAFETY: Protected by `FRAME_ALLOC_LOCK` (`Acquire`/`Release`); monotonic 4 KiB frame allocation.
+    let res = unsafe {
+        let cur = FRAME_CUR_PHYS;
+        match cur.checked_add(ABI_PAGE_BYTES_U64) {
+            Some(n) if cur != 0 && n <= FRAME_END_PHYS => {
+                FRAME_CUR_PHYS = n;
+                Ok(FrameId(cur))
+            }
+            _ => Err(KernelErrorCode::QuotaExceeded),
+        }
+    };
+    FRAME_ALLOC_LOCK.store(false, Ordering::Release);
+    res
 }
 
 /// Discover Intel VT-d `DMAR`, enforce hardware `GCMD.TE` default-deny DMA, locate PCIe Modern
 /// VirtIO-blk BAR/caps, and stage Ring 0 authority state (WITHOUT enabling Bus Master yet!).
-// ALLOW_REASON: Boot-only VT-d + PCIe discovery receives validated HHDM/ACPI/device slices without heap struct.
-#[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
 pub fn init_vtd_blk_authority(
     hhdm: u64,
-    frame_base: u64,
-    frame_end: u64,
     blkdrv_pml4: u64,
     blkdrv_shm_hhdm: u64,
     acpi: &AcpiDiscoveryReport,
@@ -133,19 +160,8 @@ pub fn init_vtd_blk_authority(
     let Some(dmar) = acpi.dmar_info else {
         return 0;
     };
-    if dmar.unit_count == 0
-        || frame_base == 0
-        || frame_end <= frame_base
-        || blkdrv_pml4 == 0
-        || blkdrv_shm_hhdm == 0
-        || acpi.mcfg_count == 0
-    {
+    if dmar.unit_count == 0 || blkdrv_pml4 == 0 || blkdrv_shm_hhdm == 0 || acpi.mcfg_count == 0 {
         return 0;
-    }
-    // SAFETY: Single-BSP initialization prior to CPL3 entry; seeds physical frame cursor.
-    unsafe {
-        FRAME_CUR_PHYS = frame_base;
-        FRAME_END_PHYS = frame_end;
     }
     let Ok(mut vtd) = VtdHwController::init_from_drhd(
         hhdm,
@@ -244,6 +260,40 @@ pub fn is_blkdrv_available() -> bool {
     unsafe { (*p).discovered && !(*p).quarantined }
 }
 
+#[cold]
+#[inline(never)]
+pub fn map_4k_with_alloc(
+    hhdm: u64,
+    pml4: u64,
+    va: u64,
+    frame: FrameId,
+    perms: PagePerms,
+    allow_mmio: bool,
+) -> Result<(), KernelErrorCode> {
+    map_page_4k_alloc(
+        hhdm,
+        pml4,
+        va,
+        frame,
+        perms,
+        allow_mmio,
+        &mut alloc_kernel_frame,
+    )
+}
+
+#[cold]
+#[inline(never)]
+pub fn unmap_4k_page(hhdm: u64, pml4: u64, va: u64) -> bool {
+    unmap_page_4k(hhdm, pml4, va).is_ok()
+}
+
+#[cold]
+#[inline(never)]
+fn set_pci_cmd(st: &VtdBlkAuthorityState, set: u16, clear: u16) -> Result<u16, KernelErrorCode> {
+    let ecam_r = EcamReadWindow::new(st.hhdm, st.mcfg_seg)?;
+    EcamControlWindow::new(ecam_r).set_command_bits(st.bus, st.slot, st.func, set, clear)
+}
+
 /// Ring 1 `ClosedSyscallOp::DriverGrantBind(BIND)`: scrub DMA, bind VT-d IOVAs, map UC+NX BAR &
 /// RW+NX DMA into `BLKDRV.ELF` `PML4 #3`, enable PCI Bus Master, and stamp `BlkDrvPortalV2`.
 #[cold]
@@ -263,15 +313,9 @@ pub fn bind_driver_grant() -> Result<u32, KernelErrorCode> {
     }
     if st.grant_epoch > MAX_DRIVER_RESTARTS {
         st.quarantined = true;
-        write_portal_state(
-            st.blkdrv_shm_hhdm,
-            BLKDRV_STATE_QUARANTINED,
-            st.grant_epoch,
-            st.restart_count,
-        );
+        write_portal_state(st, BLKDRV_STATE_QUARANTINED);
         return Err(KernelErrorCode::PermissionDenied);
     }
-
     if !st.vtd_ready {
         return Err(KernelErrorCode::InternalCorruption);
     }
@@ -291,32 +335,18 @@ pub fn bind_driver_grant() -> Result<u32, KernelErrorCode> {
     let bar_perms = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE | KERN_PAGE_PERM_DEVICE);
     for i in 0..st.bar_pages {
         let off = (i as u64) * ABI_PAGE_BYTES_U64;
-        map_page_4k_alloc(
-            st.hhdm,
-            st.blkdrv_pml4,
-            KERN_DRV_BLK_BAR_VA.wrapping_add(off),
-            FrameId(st.bar_phys.wrapping_add(off)),
-            bar_perms,
-            true,
-            &mut alloc_kernel_frame,
-        )?;
+        let va = KERN_DRV_BLK_BAR_VA.wrapping_add(off);
+        let pa = FrameId(st.bar_phys.wrapping_add(off));
+        map_4k_with_alloc(st.hhdm, st.blkdrv_pml4, va, pa, bar_perms, true)?;
     }
     let dma_perms = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE);
     for (idx, frame) in [st.dma0, st.dma1].into_iter().enumerate() {
-        map_page_4k_alloc(
-            st.hhdm,
-            st.blkdrv_pml4,
-            KERN_DRV_BLK_DMA_VA.wrapping_add((idx as u64) * ABI_PAGE_BYTES_U64),
-            frame,
-            dma_perms,
-            false,
-            &mut alloc_kernel_frame,
-        )?;
+        let va = KERN_DRV_BLK_DMA_VA.wrapping_add((idx as u64) * ABI_PAGE_BYTES_U64);
+        map_4k_with_alloc(st.hhdm, st.blkdrv_pml4, va, frame, dma_perms, false)?;
     }
 
-    let ecam_r = EcamReadWindow::new(st.hhdm, st.mcfg_seg)?;
     let cmd_bits = PCI_SPEC_CMD_MEM_SPACE | PCI_SPEC_CMD_BUS_MASTER | PCI_SPEC_CMD_INTX_DISABLE;
-    EcamControlWindow::new(ecam_r).set_command_bits(st.bus, st.slot, st.func, cmd_bits, 0)?;
+    set_pci_cmd(st, cmd_bits, 0)?;
 
     if st.grant_epoch > 0 {
         st.restart_count = st.restart_count.saturating_add(1);
@@ -357,15 +387,7 @@ pub fn quiesce_and_revoke_driver_grant() {
     if !st.discovered || !st.bound {
         return;
     }
-    if let Ok(ecam_r) = EcamReadWindow::new(st.hhdm, st.mcfg_seg) {
-        let _ = EcamControlWindow::new(ecam_r).set_command_bits(
-            st.bus,
-            st.slot,
-            st.func,
-            0,
-            PCI_SPEC_CMD_BUS_MASTER,
-        );
-    }
+    let _ = set_pci_cmd(st, 0, PCI_SPEC_CMD_BUS_MASTER);
     if st.vtd_ready {
         // SAFETY: `vtd_ready == true` guarantees `st.vtd` was initialized in `init_vtd_blk_authority`.
         let vtd = unsafe { st.vtd.assume_init_mut() };
@@ -378,7 +400,7 @@ pub fn quiesce_and_revoke_driver_grant() {
         (KERN_DRV_BLK_DMA_VA, 2),
     ] {
         for i in 0..count {
-            let _ = unmap_page_4k(
+            let _ = unmap_4k_page(
                 st.hhdm,
                 st.blkdrv_pml4,
                 base.wrapping_add((i as u64) * ABI_PAGE_BYTES_U64),
@@ -386,29 +408,24 @@ pub fn quiesce_and_revoke_driver_grant() {
         }
     }
     st.bound = false;
-    write_portal_state(
-        st.blkdrv_shm_hhdm,
-        BLKDRV_STATE_FAULTED,
-        st.grant_epoch,
-        st.restart_count,
-    );
+    write_portal_state(st, BLKDRV_STATE_FAULTED);
 }
 
 #[cold]
 #[inline(never)]
-fn write_portal_state(shm_hhdm: u64, state: u16, epoch: u32, restarts: u32) {
-    if shm_hhdm == 0 {
+fn write_portal_state(st: &VtdBlkAuthorityState, state: u16) {
+    if st.blkdrv_shm_hhdm == 0 {
         return;
     }
-    let ptr = shm_hhdm as *mut BlkDrvPortalV2;
-    // SAFETY: `shm_hhdm` is a validated 8 KiB HHDM WB-RAM alias for `BlkDrvPortalV2`.
+    let ptr = st.blkdrv_shm_hhdm as *mut BlkDrvPortalV2;
+    // SAFETY: `blkdrv_shm_hhdm` is a validated 8 KiB HHDM WB-RAM alias for `BlkDrvPortalV2`.
     unsafe {
         (*ptr).state = state;
         (*ptr).driver_ready = 0;
-        (*ptr).grant_epoch = epoch;
-        (*ptr).restart_count = restarts;
+        (*ptr).grant_epoch = st.grant_epoch;
+        (*ptr).restart_count = st.restart_count;
     }
-    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+    core::sync::atomic::fence(Ordering::Release);
 }
 
 /// Emit Ring 1 authorized block persistence / driver restart telemetry marker.

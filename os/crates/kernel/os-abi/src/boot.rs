@@ -55,6 +55,7 @@ impl MemoryMapEntryV2 {
         }
     }
 
+    #[cold]
     pub fn validate(&self) -> Result<(), KernelErrorCode> {
         if self.base_phys == 0 || self.len_bytes == 0 || self.flags != 0 || self.reserved0 != 0 {
             return Err(KernelErrorCode::InvalidField);

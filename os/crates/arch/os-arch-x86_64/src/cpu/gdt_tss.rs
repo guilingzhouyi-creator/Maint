@@ -58,6 +58,7 @@ impl Tss64 {
     }
 
     /// Configure CPL0 kernel stack (`RSP0`) and dedicated 16-byte-aligned IST tops for `#DF/#NMI/#MC`.
+    #[cold]
     pub fn configure_stacks(
         &mut self,
         rsp0: u64,
@@ -144,6 +145,7 @@ impl GdtTable {
     /// Caller must ensure `self` and its referenced `Tss64` live for `'static` at valid mapped
     /// kernel virtual addresses and that this runs at CPL0 on the target CPU.
     #[cfg(target_os = "none")]
+    #[cold]
     pub unsafe fn load_gdt_and_tss(&'static self) {
         let ptr = DescriptorTablePointer {
             limit: (core::mem::size_of::<Self>() - 1) as u16,

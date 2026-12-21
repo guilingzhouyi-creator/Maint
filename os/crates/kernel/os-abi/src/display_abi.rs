@@ -86,6 +86,7 @@ impl BootFramebufferDescV2 {
         }
     }
 
+    #[cold]
     pub fn validate(&self) -> Result<(), KernelErrorCode> {
         if self.magic != ABI_FB_DESC_MAGIC {
             return Err(KernelErrorCode::InvalidMagic);

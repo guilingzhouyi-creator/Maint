@@ -146,23 +146,23 @@ pub fn scan_pci_vendor_caps<R: PciEcamReadPort>(
         let cfg_type = ((w0 >> 24) & 0xFF) as u8;
 
         if cap_id == PCI_SPEC_CAP_ID_VENDOR && usize::from(cap_len) >= 16 {
-            let w1 = cfg_r32(reader, bus, dev, func, (ptr + 4) as u16)?;
-            let bar = (w1 & 0xFF) as u8;
-            let bar_offset = cfg_r32(reader, bus, dev, func, (ptr + 8) as u16)?;
-            let length = cfg_r32(reader, bus, dev, func, (ptr + 12) as u16)?;
-            let extra_u32 = if usize::from(cap_len) >= 20 && ptr + 20 <= PCI_SPEC_STD_HEADER_BYTES {
-                cfg_r32(reader, bus, dev, func, (ptr + 16) as u16)?
+            let mut words = [0u32; 4];
+            let count_w = if usize::from(cap_len) >= 20 && ptr + 20 <= PCI_SPEC_STD_HEADER_BYTES {
+                4usize
             } else {
-                0
+                3usize
             };
+            for (k, slot) in words.iter_mut().take(count_w).enumerate() {
+                *slot = cfg_r32(reader, bus, dev, func, (ptr + 4 + k * 4) as u16)?;
+            }
             out[count] = PciVendorCapInfo {
                 cap_offset: ptr as u8,
                 cap_len,
                 cfg_type,
-                bar,
-                bar_offset,
-                length,
-                extra_u32,
+                bar: (words[0] & 0xFF) as u8,
+                bar_offset: words[1],
+                length: words[2],
+                extra_u32: words[3],
             };
             count += 1;
         }

@@ -280,6 +280,7 @@ impl KernelLoopTelemetryV2 {
         h.finish()
     }
 
+    #[cold]
     #[must_use]
     pub fn seal(mut self) -> Self {
         self.magic = ABI_LOOP_TELEMETRY_MAGIC;
@@ -288,6 +289,7 @@ impl KernelLoopTelemetryV2 {
         self
     }
 
+    #[cold]
     pub fn validate(&self) -> Result<(), KernelErrorCode> {
         if self.magic != ABI_LOOP_TELEMETRY_MAGIC {
             return Err(KernelErrorCode::InvalidMagic);

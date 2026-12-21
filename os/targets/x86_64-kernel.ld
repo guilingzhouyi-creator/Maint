@@ -8,41 +8,41 @@ KERNEL_VMA = 0xFFFFFFFF80000000;
 
 PHDRS
 {
-    text   PT_LOAD FLAGS(5); /* PF_R | PF_X (strictly non-writable) */
-    rodata PT_LOAD FLAGS(4); /* PF_R        (strictly non-writable, non-executable) */
-    data   PT_LOAD FLAGS(6); /* PF_R | PF_W (strictly non-executable) */
+    rodata PT_LOAD FLAGS(4) FILEHDR PHDRS; /* PF_R        (strictly non-writable, non-executable) */
+    text   PT_LOAD FLAGS(5);               /* PF_R | PF_X (strictly non-writable) */
+    data   PT_LOAD FLAGS(6);               /* PF_R | PF_W (strictly non-executable) */
 }
 
 SECTIONS
 {
     . = KERNEL_VMA;
     __kernel_start = .;
+    __rodata_start = .;
+    . = KERNEL_VMA + SIZEOF_HEADERS;
+
+    .rodata : AT(ADDR(.rodata) - KERNEL_VMA)
+    {
+        *(.rodata .rodata.*)
+        *(.got .got.*)
+    } :rodata
+    . = ALIGN(4096);
+    __rodata_end = .;
 
     .text ALIGN(4096) : AT(ADDR(.text) - KERNEL_VMA)
     {
         __text_start = .;
         *(.text._start)
         *(.text .text.*)
-        . = ALIGN(4096);
-        __text_end = .;
     } :text
+    . = ALIGN(4096);
+    __text_end = .;
 
-    .rodata ALIGN(4096) : AT(ADDR(.rodata) - KERNEL_VMA)
-    {
-        __rodata_start = .;
-        *(.rodata .rodata.*)
-        *(.got .got.*)
-        . = ALIGN(4096);
-        __rodata_end = .;
-    } :rodata
-
+    __data_start = .;
     .data ALIGN(4096) : AT(ADDR(.data) - KERNEL_VMA)
     {
-        __data_start = .;
         *(.data .data.*)
-        . = ALIGN(4096);
-        __data_end = .;
     } :data
+    __data_end = .;
 
     .bss ALIGN(4096) : AT(ADDR(.bss) - KERNEL_VMA)
     {

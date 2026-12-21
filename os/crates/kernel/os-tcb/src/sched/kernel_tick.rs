@@ -238,6 +238,7 @@ impl KernelTickCoordinator {
     }
 
     /// Export a CRC32C-sealed 64-byte telemetry snapshot (`KernelLoopTelemetryV2`).
+    #[cold]
     #[must_use]
     pub fn snapshot_telemetry(&self, flags: u16) -> KernelLoopTelemetryV2 {
         KernelLoopTelemetryV2 {

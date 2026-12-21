@@ -227,6 +227,7 @@ impl<const MAX_TCBS: usize> PerCpuRunQueue<MAX_TCBS> {
     }
 
     /// Steal one cache-cold tail TCB satisfying both CPU affinity and caller placement predicate.
+    #[cold]
     pub fn steal_tail_filtered(
         &mut self,
         target_cpu: u16,

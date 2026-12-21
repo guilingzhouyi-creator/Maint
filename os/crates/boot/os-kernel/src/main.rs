@@ -18,6 +18,8 @@ mod dual_cpl3;
 #[cfg(target_os = "none")]
 mod input_decode;
 #[cfg(target_os = "none")]
+mod smp;
+#[cfg(target_os = "none")]
 mod vtd_blk;
 
 #[cfg(target_os = "none")]
@@ -48,7 +50,7 @@ mod baremetal_entry {
         KERN_TAG_USER_CONSOLE_SELFCHECK_OK, KERN_USER_RFLAGS_DEFAULT,
     };
     use os_abi::device_abi::DeviceDescV2;
-    use os_arch_x86_64::acpi::discover_acpi_tables_hhdm;
+    use os_arch_x86_64::acpi::discover_acpi_boot_tables_hhdm;
     use os_arch_x86_64::cpu::{X86_CR0_WP, X86_EFER_NXE, X86_MSR_IA32_EFER, adaptive_spin_wait};
     use os_arch_x86_64::time::DualMonotonicClock;
     use os_arch_x86_64::trap::enter_cpl3_user_process;
@@ -108,8 +110,8 @@ mod baremetal_entry {
         let be = (&raw const __bss_end) as u64;
         let mask = (ABI_PAGE_BYTES as u64) - 1;
         let aligned = ((ts | te | rs | re | ds | be) & mask) == 0;
-        let higher_half = ts >= 0xFFFF_FFFF_8000_0000;
-        aligned && higher_half && ts < te && te <= rs && rs <= re && re <= ds && ds <= be
+        let higher_half = rs >= 0xFFFF_FFFF_8000_0000;
+        aligned && higher_half && rs < re && re <= ts && ts < te && te <= ds && ds <= be
     }
 
     fn verify_cpu_wp_and_nxe() -> bool {
@@ -198,7 +200,7 @@ mod baremetal_entry {
         // Discover real ACPI 2.0 tables (XSDT -> MADT/MCFG/DMAR/SRAT/FADT/HPET) via full 0..4 GiB HHDM.
         // SAFETY: `os-boot-uefi` mapped full `[0, 4 GiB)` physical space under `boot_info.hhdm_offset`.
         let acpi = unsafe {
-            discover_acpi_tables_hhdm(
+            discover_acpi_boot_tables_hhdm(
                 boot_info.acpi_or_dtb_phys,
                 boot_info.hhdm_offset,
                 HHDM_MAPPED_PHYS_LIMIT,
@@ -230,9 +232,20 @@ mod baremetal_entry {
             serial.write_str(KERN_TAG_KERNEL_ACPI_PCIE_OK);
         }
 
+        // Seed shared Ring 0 physical frame bump allocator and bring up real SMP AP cores (`-smp N`).
+        let (usable_pages, frame_base, frame_end, tramp_phys) = scan_usable_mem(boot_info);
+        crate::vtd_blk::seed_frame_allocator(frame_base, frame_end);
+        let live_topo = crate::smp::bringup_smp_and_verify(
+            boot_info.hhdm_offset,
+            tramp_phys,
+            features,
+            &acpi,
+            &mut arch,
+        );
+
         // Run deterministic Ring 0 control-plane bootstrap and self-check ticks.
         let mut kloop: KernelMainLoop<4, 4, 2, 16, 4, 4> =
-            KernelMainLoop::from_boot_info(boot_info, 1);
+            KernelMainLoop::from_boot_info_with_topology(boot_info, live_topo);
         if kloop
             .bootstrap_control_plane(&boot_devs[..dev_count])
             .is_err()
@@ -291,11 +304,8 @@ mod baremetal_entry {
                 + sysd_bytes
                 + blk_bytes)
                 .div_ceil(ABI_PAGE_BYTES as u64);
-            let (usable_pages, frame_base, frame_end) = scan_usable_mem(boot_info);
             let disks_online = crate::vtd_blk::init_vtd_blk_authority(
                 boot_info.hhdm_offset,
-                frame_base,
-                frame_end,
                 blkdrv_desc.map_or(0, |d| d.page_table_root_phys),
                 blk_shm_hhdm,
                 &acpi,
@@ -321,7 +331,7 @@ mod baremetal_entry {
                 policy_epoch: 1,
             };
             // SAFETY: Single-BSP initialization before launching CPL3 user processes.
-            if !unsafe { init_bridge(facts) } {
+            if !unsafe { init_bridge(&facts) } {
                 qemu_debug_exit(KERN_EXIT_CODE_KERNEL_USER_CONSOLE_FAIL);
             }
             if dual_active {

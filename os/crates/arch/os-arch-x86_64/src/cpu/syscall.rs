@@ -58,6 +58,7 @@ pub struct SyscallMsrConfig {
 
 impl SyscallMsrConfig {
     /// Construct and validate MSR values (`lstar` & `kernel_gs_base` MUST be canonical upper-half).
+    #[cold]
     pub fn build(lstar: u64, percpu: &PerCpuArea) -> Result<Self, KernelErrorCode> {
         let kernel_gs_base = core::ptr::from_ref(percpu) as u64;
         if lstar == 0 || !is_canonical_vaddr(lstar) || kernel_gs_base == 0 {
@@ -81,6 +82,7 @@ impl SyscallMsrConfig {
     /// # Safety
     /// Must execute at CPL0 on an x86_64 CPU supporting `SYSCALL`/`NXE`; `lstar` must point to
     /// a valid naked assembly `SYSCALL` trampoline performing `swapgs` and stack switch.
+    #[cold]
     #[cfg(target_os = "none")]
     pub unsafe fn program_hardware(&self) {
         #[inline(always)]

@@ -12,12 +12,12 @@ use super::hybrid_smp::TopologySmpScheduler;
 use super::runqueue::PerCpuRunQueue;
 
 impl<const CPUS: usize> TopologySmpScheduler<CPUS> {
-    #[inline(always)]
+    #[inline]
     fn cpu_numa_node(&self, cpu_id: u16) -> u8 {
         self.topology.core(cpu_id).map_or(0, |c| c.numa_node_id)
     }
 
-    #[inline(always)]
+    #[inline]
     fn donor_in_tier(&self, donor_cpu: u16, thief_llc: u8, thief_numa: u8, tier: u8) -> bool {
         let d_llc = self.topology.llc_cluster_of(donor_cpu);
         let d_numa = self.cpu_numa_node(donor_cpu);
@@ -28,7 +28,7 @@ impl<const CPUS: usize> TopologySmpScheduler<CPUS> {
         }
     }
 
-    #[inline(always)]
+    #[inline]
     fn donor_score(&self, donor_cpu: u16, load: usize, thief_is_eff: bool) -> u32 {
         let donor_cap = u32::from(self.topology.core_capacity_1024(donor_cpu)).max(1);
         let bonus = if !thief_is_eff && donor_cap < u32::from(FULL_CORE_CAPACITY_1024) {
@@ -43,6 +43,7 @@ impl<const CPUS: usize> TopologySmpScheduler<CPUS> {
     /// 1. Same LLC -> Same NUMA -> Cross-NUMA / Big-Core Rescue.
     /// 2. Falls back to next-busiest donor in each tier if the top donor's tail fails affinity/class.
     /// 3. Forbids E/LP-E cores from stealing `TaskPlacementClass::RtLatencyPinned` work.
+    #[cold]
     pub fn try_steal_work_hybrid<const MAX_TCBS: usize>(
         &self,
         thief_cpu: u16,

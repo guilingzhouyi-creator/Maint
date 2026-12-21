@@ -57,6 +57,7 @@ pub const fn classify_core_type(
     }
 }
 
+#[cold]
 #[cfg(all(target_arch = "x86_64", not(miri)))]
 fn fill_cpuid_topology(features: CpuFeatures, sample: &mut CpuLeafSample) {
     let max_leaf = core::arch::x86_64::__cpuid(0).eax;
@@ -101,6 +102,7 @@ fn fill_cpuid_topology(features: CpuFeatures, sample: &mut CpuLeafSample) {
 fn fill_cpuid_topology(_features: CpuFeatures, _sample: &mut CpuLeafSample) {}
 
 /// Probe the currently executing CPU's `CPUID.1FH` (fallback `0x0B`), `1AH`, and `06H` leaves.
+#[cold]
 #[must_use]
 pub fn probe_current_cpu_leaf(logical_id: u16) -> CpuLeafSample {
     let features = CpuFeatures::detect();

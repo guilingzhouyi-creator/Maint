@@ -63,11 +63,21 @@ impl<
     const FW: usize,
 > KernelMainLoop<PROCS, THREADS, DRIVERS, DEVS, CPUS, FW>
 {
+    #[cold]
     #[must_use]
     pub fn from_boot_info(boot: &KernelBootInfoV2, online_cpus: u16) -> Self {
         let cpu_cnt = usize::from(online_cpus).clamp(1, CPUS);
+        Self::from_boot_info_with_topology(boot, CoreTopologyTable::new_symmetric(cpu_cnt))
+    }
+
+    #[cold]
+    #[must_use]
+    pub fn from_boot_info_with_topology(
+        boot: &KernelBootInfoV2,
+        topology: CoreTopologyTable<CPUS>,
+    ) -> Self {
         Self {
-            topology: CoreTopologyTable::new_symmetric(cpu_cnt),
+            topology,
             procs: ProcessArena::new(),
             threads: ThreadArena::new(),
             drivers: DriverAuthorityTable::new(),

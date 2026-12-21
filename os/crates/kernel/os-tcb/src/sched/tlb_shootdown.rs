@@ -167,6 +167,7 @@ impl<const MAX_RANGES: usize> TlbShootdownBatcher<MAX_RANGES> {
     }
 
     /// Queue a 4 KiB-aligned page range, coalescing adjacent/overlapping ranges when possible.
+    #[cold]
     pub fn queue_range(&mut self, vaddr: u64, len: u64) -> Result<(), KernelErrorCode> {
         if len == 0 || !vaddr.is_multiple_of(PAGE_BYTES) || !len.is_multiple_of(PAGE_BYTES) {
             return Err(KernelErrorCode::InvalidField);
@@ -208,6 +209,7 @@ impl<const MAX_RANGES: usize> TlbShootdownBatcher<MAX_RANGES> {
     /// Execute local invalidation(s), send at most one shootdown IPI per remote active CPU,
     /// and synchronously wait (bounded by `max_ack_spins`) for all remote CPUs to ACK before
     /// returning `Ok`. Returns `Err(Overrun)` if any remote CPU fails to ACK within budget.
+    #[cold]
     pub fn flush_batch<P: ArchPort>(
         &mut self,
         local_cpu: u16,

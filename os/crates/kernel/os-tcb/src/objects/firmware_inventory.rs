@@ -82,6 +82,7 @@ impl<const MAX_NODES: usize> FirmwareInventoryTable<MAX_NODES> {
     }
 
     /// Register one validated `FirmwareNodeDescV2` during boot discovery (rejects sealed writes).
+    #[cold]
     pub fn register_boot_node(&mut self, desc: FirmwareNodeDescV2) -> Result<u8, KernelErrorCode> {
         if self.boot_sealed {
             return Err(KernelErrorCode::PermissionDenied);

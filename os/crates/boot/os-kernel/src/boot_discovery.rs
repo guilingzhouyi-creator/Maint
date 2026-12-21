@@ -17,17 +17,26 @@ use os_arch_x86_64::pci::{
 
 pub const HHDM_MAPPED_PHYS_LIMIT: u64 = 4u64 << 30;
 
-/// Scan validated UEFI `MemoryMapEntryV2` entries to total usable RAM pages and select a
-/// safe physical frame range above 16 MiB (falling back to 2 MiB) for Ring 0 page/VT-d tables.
 #[cold]
 #[inline(never)]
-pub fn scan_usable_mem(boot_info: &KernelBootInfoV2) -> (u64, u64, u64) {
+fn pick_range(base: u64, end: u64, min: u64, need: u64) -> Option<u64> {
+    let p = ABI_PAGE_BYTES as u64;
+    let s = (base.max(min).saturating_add(p - 1)) & !(p - 1);
+    (end >= s.saturating_add(need)).then_some(s)
+}
+
+/// Scan validated UEFI `MemoryMapEntryV2` entries in one pass to total usable RAM pages, select
+/// a Ring 0 frame range above 16 MiB (fallback 2 MiB), and dynamically pick a `< 1 MiB` AP page.
+#[cold]
+#[inline(never)]
+pub fn scan_usable_mem(boot_info: &KernelBootInfoV2) -> (u64, u64, u64, u64) {
     let count = (boot_info.mem_map_entries as usize).min(64);
     let ptr = boot_info
         .hhdm_offset
         .wrapping_add(boot_info.mem_map_phys_addr) as *const MemoryMapEntryV2;
     let (mut total, mut z_base, mut z_end, mut fb_base, mut fb_end) =
         (0u64, 0u64, 0u64, 0u64, 0u64);
+    let (mut tramp_pref, mut tramp_fb) = (0u64, 0u64);
     let page = ABI_PAGE_BYTES as u64;
     for i in 0..count {
         // SAFETY: `os-boot-uefi` copied `count <= 64` validated entries into HHDM `mem_map_phys_addr`.
@@ -38,20 +47,38 @@ pub fn scan_usable_mem(boot_info: &KernelBootInfoV2) -> (u64, u64, u64) {
                 continue;
             };
             let end = raw_end.min(HHDM_MAPPED_PHYS_LIMIT) & !(page - 1);
-            let s16 = (entry.base_phys.max(16 << 20).saturating_add(page - 1)) & !(page - 1);
-            if z_base == 0 && end >= s16.saturating_add(64 * page) {
-                (z_base, z_end) = (s16, end);
+            let low_end = raw_end.min(0x0009_0000) & !(page - 1);
+            if tramp_pref == 0
+                && let Some(s) = pick_range(entry.base_phys, low_end, 0x10000, page)
+            {
+                tramp_pref = s;
             }
-            let s2 = (entry.base_phys.max(2 << 20).saturating_add(page - 1)) & !(page - 1);
-            if fb_base == 0 && end >= s2.saturating_add(64 * page) {
-                (fb_base, fb_end) = (s2, end);
+            if tramp_fb == 0
+                && let Some(s) = pick_range(entry.base_phys, low_end, 0x8000, page)
+            {
+                tramp_fb = s;
+            }
+            if z_base == 0
+                && let Some(s) = pick_range(entry.base_phys, end, 16 << 20, 64 * page)
+            {
+                (z_base, z_end) = (s, end);
+            }
+            if fb_base == 0
+                && let Some(s) = pick_range(entry.base_phys, end, 2 << 20, 64 * page)
+            {
+                (fb_base, fb_end) = (s, end);
             }
         }
     }
-    if z_base != 0 {
-        (total, z_base, z_end)
+    let tramp = if tramp_pref != 0 {
+        tramp_pref
     } else {
-        (total, fb_base, fb_end)
+        tramp_fb
+    };
+    if z_base != 0 {
+        (total, z_base, z_end, tramp)
+    } else {
+        (total, fb_base, fb_end, tramp)
     }
 }
 

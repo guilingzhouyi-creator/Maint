@@ -245,6 +245,7 @@ impl ConsoleShmPortalHeaderV2 {
         self
     }
 
+    #[cold]
     pub fn validate(&self) -> Result<(), KernelErrorCode> {
         if self.magic != ABI_CONSOLE_PORTAL_MAGIC {
             return Err(KernelErrorCode::InvalidMagic);

@@ -104,6 +104,7 @@ impl<const MAX_DEVS: usize> DeviceInventoryTable<MAX_DEVS> {
     }
 
     /// Register one validated `DeviceDescV2` during boot discovery (rejects duplicates & sealed writes).
+    #[cold]
     pub fn register_boot_device(&mut self, desc: DeviceDescV2) -> Result<u8, KernelErrorCode> {
         if self.boot_sealed {
             return Err(KernelErrorCode::PermissionDenied);

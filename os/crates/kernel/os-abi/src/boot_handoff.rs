@@ -188,7 +188,6 @@ fn acpi_checksum_zero(bytes: &[u8]) -> bool {
 
 /// Validate an ACPI 2.0+ RSDP structure (signature, v1 + v2 checksums, non-zero XSDT addr).
 #[cold]
-#[inline(never)]
 pub fn validate_acpi_rsdp_v2(rsdp: &[u8]) -> Result<u64, KernelErrorCode> {
     if rsdp.len() < 36 {
         return Err(KernelErrorCode::InvalidLength);

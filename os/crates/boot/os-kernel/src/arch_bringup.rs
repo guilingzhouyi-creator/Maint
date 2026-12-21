@@ -16,7 +16,8 @@ use os_abi::constants::{
 };
 use os_abi::display_abi::BootFramebufferDescV2;
 use os_arch_x86_64::apic::{
-    LAPIC_DIVIDE_BY_16, LAPIC_TIMER_VECTOR, LapicTimerConfig, LocalApic, remap_and_disable_8259_pic,
+    LAPIC_DIVIDE_BY_16, LAPIC_TIMER_VECTOR, LAPIC_TLB_SHOOTDOWN_VECTOR, LapicTimerConfig,
+    LocalApic, remap_and_disable_8259_pic,
 };
 use os_arch_x86_64::cpu::{
     CpuClockInfo, CpuFeatures, GdtTable, IdtTable256, PerCpuArea, SyscallMsrConfig, Tss64,
@@ -32,36 +33,12 @@ use os_kernel::ClosedSyscallOp;
 
 use crate::dual_cpl3;
 
+pub const MAX_SMP_CPUS: usize = 4;
+
 #[repr(C, align(16))]
 struct AlignedStack<const N: usize>([u8; N]);
 
-static mut IST1_DF_STACK: AlignedStack<KERN_KSTACK_IST_BYTES> =
-    AlignedStack([0; KERN_KSTACK_IST_BYTES]);
-static mut IST2_NMI_STACK: AlignedStack<KERN_KSTACK_IST_BYTES> =
-    AlignedStack([0; KERN_KSTACK_IST_BYTES]);
-static mut IST3_MC_STACK: AlignedStack<KERN_KSTACK_IST_BYTES> =
-    AlignedStack([0; KERN_KSTACK_IST_BYTES]);
-static mut SYSCALL_KSTACK: AlignedStack<KERN_KSTACK_SYSCALL_BYTES> =
-    AlignedStack([0; KERN_KSTACK_SYSCALL_BYTES]);
-static mut BOOT_TSS: MaybeUninit<Tss64> = MaybeUninit::zeroed();
-static mut BOOT_GDT: MaybeUninit<GdtTable> = MaybeUninit::zeroed();
-static mut BOOT_IDT: IdtTable256 = IdtTable256::new();
-static mut BOOT_LAPIC_READY: bool = false;
-static mut BOOT_LAPIC: MaybeUninit<LocalApic> = MaybeUninit::zeroed();
-static mut TIMER_USE_TSC_DEADLINE: bool = false;
-static mut TIMER_TSC_DELTA: u64 = 0;
-static mut TIMER_LAPIC_INIT: u32 = 0;
-static mut TIMER_ARMED: bool = false;
-static mut TIMER_IRQ_TICKS: u64 = 0;
-
-/// Returns `true` iff the hardware LAPIC preemption timer is currently armed.
-#[inline]
-pub fn is_timer_armed() -> bool {
-    let p = &raw const TIMER_ARMED;
-    // SAFETY: Single-BSP CPL0 read of `.bss` timer state flag.
-    unsafe { *p }
-}
-static mut BOOT_PERCPU: PerCpuArea = PerCpuArea {
+const ZERO_PERCPU: PerCpuArea = PerCpuArea {
     kernel_rsp: 0,
     saved_user_rsp: 0,
     selftest_resume_rsp: 0,
@@ -77,6 +54,137 @@ static mut BOOT_PERCPU: PerCpuArea = PerCpuArea {
     active_pml4_phys: 0,
 };
 
+const _: () = {
+    assert!(core::mem::offset_of!(PerCpuArea, cpu_id) == 32);
+};
+
+static mut CPU_IST1_DF_STACKS: [AlignedStack<KERN_KSTACK_IST_BYTES>; MAX_SMP_CPUS] =
+    [const { AlignedStack([0; KERN_KSTACK_IST_BYTES]) }; MAX_SMP_CPUS];
+static mut CPU_IST2_NMI_STACKS: [AlignedStack<KERN_KSTACK_IST_BYTES>; MAX_SMP_CPUS] =
+    [const { AlignedStack([0; KERN_KSTACK_IST_BYTES]) }; MAX_SMP_CPUS];
+static mut CPU_IST3_MC_STACKS: [AlignedStack<KERN_KSTACK_IST_BYTES>; MAX_SMP_CPUS] =
+    [const { AlignedStack([0; KERN_KSTACK_IST_BYTES]) }; MAX_SMP_CPUS];
+static mut CPU_SYSCALL_KSTACKS: [AlignedStack<KERN_KSTACK_SYSCALL_BYTES>; MAX_SMP_CPUS] =
+    [const { AlignedStack([0; KERN_KSTACK_SYSCALL_BYTES]) }; MAX_SMP_CPUS];
+static mut CPU_TSS: [MaybeUninit<Tss64>; MAX_SMP_CPUS] =
+    [const { MaybeUninit::zeroed() }; MAX_SMP_CPUS];
+static mut CPU_GDT: [MaybeUninit<GdtTable>; MAX_SMP_CPUS] =
+    [const { MaybeUninit::zeroed() }; MAX_SMP_CPUS];
+static mut PERCPU_AREAS: [PerCpuArea; MAX_SMP_CPUS] = [ZERO_PERCPU; MAX_SMP_CPUS];
+static mut BOOT_IDT: IdtTable256 = IdtTable256::new();
+static mut BOOT_LAPIC_READY: bool = false;
+static mut BOOT_LAPIC: MaybeUninit<LocalApic> = MaybeUninit::zeroed();
+static mut TIMER_USE_TSC_DEADLINE: bool = false;
+static mut TIMER_TSC_DELTA: u64 = 0;
+static mut TIMER_LAPIC_INIT: u32 = 0;
+static mut TIMER_ARMED: bool = false;
+static mut TIMER_IRQ_TICKS: u64 = 0;
+
+/// Returns `true` iff the hardware LAPIC preemption timer is currently armed.
+#[inline]
+pub fn is_timer_armed() -> bool {
+    let p = &raw const TIMER_ARMED;
+    // SAFETY: CPL0 read of `.bss` timer state flag.
+    unsafe { *p }
+}
+
+/// Read the active CPU's logical ID directly from `GS:[32]` (`PerCpuArea::cpu_id`).
+#[inline]
+pub fn current_cpu_id() -> u32 {
+    let id: u32;
+    // SAFETY: CPL0 invariant guarantees `IA32_GS_BASE` points to this CPU's `PerCpuArea` (`cpu_id` @ +32).
+    unsafe {
+        asm!("mov {:e}, dword ptr gs:[32]", out(reg) id, options(nomem, nostack, preserves_flags));
+    }
+    id
+}
+
+/// Return the validated 16-byte-aligned higher-half kernel stack top for logical CPU `cpu_id`.
+pub fn cpu_kstack_top(cpu_id: usize) -> u64 {
+    let idx = cpu_id.min(MAX_SMP_CPUS - 1);
+    let base =
+        (&raw const CPU_SYSCALL_KSTACKS as u64) + (idx as u64) * (KERN_KSTACK_SYSCALL_BYTES as u64);
+    base + (KERN_KSTACK_SYSCALL_BYTES as u64)
+}
+
+/// Return a copy of the validated Local APIC handle initialized at boot.
+pub fn boot_lapic() -> Option<LocalApic> {
+    let ready = &raw const BOOT_LAPIC_READY;
+    // SAFETY: `BOOT_LAPIC` is written once on BSP before APs start and never mutated afterward.
+    unsafe {
+        if *ready {
+            Some(*(&raw const BOOT_LAPIC).cast::<LocalApic>())
+        } else {
+            None
+        }
+    }
+}
+
+/// Initialize per-CPU GDT/TSS/IST/PAT/SMEP/SMAP/GS_BASE/SYSCALL MSRs for `cpu_id` (`0..MAX_SMP_CPUS`).
+///
+/// # Safety
+/// Must execute at CPL0 on logical CPU `cpu_id` with its own exclusive slot in `.bss`.
+// ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check.
+#[allow(clippy::unnecessary_safety_comment)]
+#[cold]
+// SAFETY: Caller invokes once on CPU `cpu_id` with exclusive per-CPU TSS/GDT/PerCpuArea slots.
+pub unsafe fn init_cpu_local_hardware(cpu_id: usize, cr3_phys: u64, features: CpuFeatures) -> bool {
+    if cpu_id >= MAX_SMP_CPUS {
+        return false;
+    }
+    let rsp0 = cpu_kstack_top(cpu_id);
+    let ist_stride = KERN_KSTACK_IST_BYTES as u64;
+    let off = (cpu_id as u64) * ist_stride + ist_stride;
+    let ist1 = (&raw const CPU_IST1_DF_STACKS as u64) + off;
+    let ist2 = (&raw const CPU_IST2_NMI_STACKS as u64) + off;
+    let ist3 = (&raw const CPU_IST3_MC_STACKS as u64) + off;
+    // SAFETY: `cpu_id` owns its disjoint per-CPU TSS, GDT, stacks, and `PerCpuArea` slot in `.bss`.
+    unsafe {
+        let tss =
+            (*(&raw mut CPU_TSS).cast::<MaybeUninit<Tss64>>().add(cpu_id)).write(Tss64::new());
+        let _ = tss.configure_stacks(rsp0, ist1, ist2, ist3);
+        let tss_addr = (tss as *const Tss64) as u64;
+        let gdt = (*(&raw mut CPU_GDT)
+            .cast::<MaybeUninit<GdtTable>>()
+            .add(cpu_id))
+        .write(GdtTable::build_for_tss_addr(tss_addr));
+        gdt.load_gdt_and_tss();
+        let _ = enable_cpu_security_and_pat(features);
+        let percpu_ptr = (&raw mut PERCPU_AREAS).cast::<PerCpuArea>().add(cpu_id);
+        (*percpu_ptr).cpu_id = cpu_id as u32;
+        (*percpu_ptr).kernel_rsp = rsp0;
+        (*percpu_ptr).active_pml4_phys = cr3_phys;
+        if let Ok(msr_cfg) = SyscallMsrConfig::build(syscall_entry_addr(), &*percpu_ptr) {
+            msr_cfg.program_hardware();
+        }
+    }
+    true
+}
+
+/// Complete AP-side hardware initialization (per-CPU GDT/TSS/GS_BASE + shared IDT + Local APIC).
+///
+/// # Safety
+/// Must execute once on AP logical CPU `cpu_id > 0` after BSP has populated `BOOT_IDT` and `BOOT_LAPIC`.
+// ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check.
+#[allow(clippy::unnecessary_safety_comment)]
+#[cold]
+// SAFETY: Invoked exclusively by AP `cpu_id` after BSP initialized shared IDT and LAPIC configuration.
+pub unsafe fn init_ap_cpu_hardware(cpu_id: usize, features: CpuFeatures) -> bool {
+    let cr3_phys = read_cr3_phys();
+    // SAFETY: AP `cpu_id` exclusively initializes its own GDT/TSS/PerCpuArea, loads read-only IDT & LAPIC.
+    unsafe {
+        if !init_cpu_local_hardware(cpu_id, cr3_phys, features) {
+            return false;
+        }
+        let idt_ptr = &raw const BOOT_IDT;
+        (*idt_ptr).load();
+        if let Some(lapic) = boot_lapic() {
+            lapic.init_hardware();
+        }
+    }
+    true
+}
+
 pub fn read_cr3_phys() -> u64 {
     let cr3: u64;
     // SAFETY: Reading `CR3` at CPL0 has no side effects.
@@ -87,9 +195,9 @@ pub fn read_cr3_phys() -> u64 {
 }
 
 fn baremetal_syscall_handler(frame: &mut TrapFrame) {
-    let percpu_ptr = &raw mut BOOT_PERCPU;
-    // SAFETY: Single-core BSP syscall handler owns `BOOT_PERCPU` exclusively while at CPL0.
-    let percpu = unsafe { &mut *percpu_ptr };
+    let cpu_idx = (current_cpu_id() as usize).min(MAX_SMP_CPUS - 1);
+    // SAFETY: Each CPU accesses exclusively its own `PERCPU_AREAS[cpu_idx]` slot while at CPL0.
+    let percpu = unsafe { &mut *(&raw mut PERCPU_AREAS).cast::<PerCpuArea>().add(cpu_idx) };
     if dual_cpl3::handle_dual_syscall(frame, percpu) {
         return;
     }
@@ -125,14 +233,21 @@ fn baremetal_trap_handler(frame: &mut TrapFrame) {
     if frame.vector == 255 {
         return;
     }
-    let percpu_ptr = &raw mut BOOT_PERCPU;
-    // SAFETY: Single-core BSP trap handler owns `BOOT_PERCPU` exclusively while at CPL0.
-    let percpu = unsafe { &mut *percpu_ptr };
+    let cpu_idx = (current_cpu_id() as usize).min(MAX_SMP_CPUS - 1);
+    // SAFETY: Each CPU accesses exclusively its own `PERCPU_AREAS[cpu_idx]` slot inside IDT gate.
+    let percpu = unsafe { &mut *(&raw mut PERCPU_AREAS).cast::<PerCpuArea>().add(cpu_idx) };
+    if frame.vector == u64::from(LAPIC_TLB_SHOOTDOWN_VECTOR) {
+        crate::smp::on_tlb_shootdown_ipi(cpu_idx as u16);
+        if let Some(lapic) = boot_lapic() {
+            // SAFETY: Hardware LAPIC EOI at CPL0 inside Vector `0xFE` interrupt gate.
+            unsafe { lapic.send_eoi() };
+        }
+        return;
+    }
     if frame.vector == u64::from(LAPIC_TIMER_VECTOR) {
         // SAFETY: Hardware LAPIC timer IRQ at CPL0; ACK EOI first, re-arm TSC-Deadline if active.
         unsafe {
-            if BOOT_LAPIC_READY {
-                let lapic = &*(&raw const BOOT_LAPIC).cast::<LocalApic>();
+            if let Some(lapic) = boot_lapic() {
                 lapic.send_eoi();
                 if TIMER_ARMED && TIMER_USE_TSC_DEADLINE {
                     let next = core::arch::x86_64::_rdtsc().saturating_add(TIMER_TSC_DELTA);
@@ -192,37 +307,17 @@ pub fn bringup_x86_64_and_verify_cpl3(
 ) -> (X86_64Arch, Option<BootFramebufferDescV2>, u64) {
     let cr3_phys = read_cr3_phys();
 
+    let xapic_va =
+        (lapic_phys_base != 0).then(|| boot_info.hhdm_offset.wrapping_add(lapic_phys_base));
     // SAFETY: Single-threaded BSP early boot before interrupts or APs are enabled; all static
     // descriptor tables & stacks live in `.bss` mapped permanently in the higher-half kernel.
     unsafe {
-        let rsp0 = (&raw const SYSCALL_KSTACK as u64) + (KERN_KSTACK_SYSCALL_BYTES as u64);
-        let ist1 = (&raw const IST1_DF_STACK as u64) + (KERN_KSTACK_IST_BYTES as u64);
-        let ist2 = (&raw const IST2_NMI_STACK as u64) + (KERN_KSTACK_IST_BYTES as u64);
-        let ist3 = (&raw const IST3_MC_STACK as u64) + (KERN_KSTACK_IST_BYTES as u64);
-        let tss_slot = &raw mut BOOT_TSS;
-        let tss = (*tss_slot).write(Tss64::new());
-        let _ = tss.configure_stacks(rsp0, ist1, ist2, ist3);
-        let tss_addr = (tss as *const Tss64) as u64;
-        let gdt_slot = &raw mut BOOT_GDT;
-        let gdt = (*gdt_slot).write(GdtTable::build_for_tss_addr(tss_addr));
-        gdt.load_gdt_and_tss();
-
+        let _ = init_cpu_local_hardware(0, cr3_phys, features);
         register_trap_handlers(baremetal_syscall_handler, baremetal_trap_handler);
         let idt_ptr = &raw mut BOOT_IDT;
         install_default_isr_stubs(&mut *idt_ptr);
         (*idt_ptr).load();
-
-        let _ = enable_cpu_security_and_pat(features);
         remap_and_disable_8259_pic();
-
-        let percpu_ptr = &raw mut BOOT_PERCPU;
-        (*percpu_ptr).kernel_rsp = rsp0;
-        (*percpu_ptr).active_pml4_phys = cr3_phys;
-        if let Ok(msr_cfg) = SyscallMsrConfig::build(syscall_entry_addr(), &*percpu_ptr) {
-            msr_cfg.program_hardware();
-        }
-        let xapic_va =
-            (lapic_phys_base != 0).then(|| boot_info.hhdm_offset.wrapping_add(lapic_phys_base));
         if let Ok(lapic) = LocalApic::select_mode(features, xapic_va) {
             lapic.init_hardware();
             let q = CpuClockInfo::detect(features).compute_quantum(features, 5);
@@ -261,7 +356,7 @@ pub fn bringup_x86_64_and_verify_cpl3(
         None
     };
 
-    let arch = X86_64Arch::new(boot_info.hhdm_offset, cr3_phys, None, None, features);
+    let arch = X86_64Arch::new(boot_info.hhdm_offset, cr3_phys, xapic_va, None, features);
     (arch, fb_desc, cpl3_tick)
 }
 
@@ -279,10 +374,9 @@ pub unsafe fn launch_dual_cpl3(
     blkdrv_desc: Option<&InitUserProcessDescV2>,
 ) -> u64 {
     let kernel_pml4 = read_cr3_phys();
-    let percpu_ptr = &raw mut BOOT_PERCPU;
-    // SAFETY: Single-BSP transition to audited Multi-CPL3 page tables.
+    // SAFETY: BSP (CPU 0) transition to audited Multi-CPL3 page tables.
     unsafe {
-        let percpu = &mut *percpu_ptr;
+        let percpu = &mut *(&raw mut PERCPU_AREAS).cast::<PerCpuArea>();
         if !dual_cpl3::prepare_dual_cpl3(kernel_pml4, sysd_desc, console_desc, blkdrv_desc, percpu)
         {
             return u64::MAX;

@@ -369,6 +369,7 @@ pub fn invalidate_page(vaddr: u64) {
 
 /// Invalidate a TLB range with active-PML4 protection so a foreign inactive VSpace can NEVER
 /// hijack the local CPU's CR3 on `> 2 MiB` shootdowns.
+#[cold]
 pub fn invalidate_range_for_active(
     active_pml4_phys: u64,
     target_pml4_phys: u64,
@@ -423,13 +424,14 @@ pub fn zero_frame(hhdm_offset: u64, frame: FrameId) -> Result<(), KernelErrorCod
         return Err(KernelErrorCode::InvalidField);
     }
     let base = phys_to_hhdm(hhdm_offset, frame.0)?;
-    for offset in (0..PAGE_BYTES).step_by(8) {
-        let addr = base
-            .checked_add(offset)
-            .ok_or(KernelErrorCode::InternalCorruption)?;
-        // SAFETY: `[base, base + 4096)` is the HHDM alias of one aligned physical frame and
-        // is 8-byte aligned; volatile zeroing cannot be optimized away.
-        unsafe { core::ptr::write_volatile(addr as *mut u64, 0) };
+    if base.checked_add(PAGE_BYTES).is_none() {
+        return Err(KernelErrorCode::InternalCorruption);
+    }
+    let ptr = base as *mut u64;
+    for i in 0..(PAGE_BYTES as usize / 8) {
+        // SAFETY: `[base, base + 4096)` is a non-wrapping HHDM alias of one 4 KiB physical frame
+        // and `ptr.add(i)` is 8-byte aligned; volatile zeroing cannot be optimized away.
+        unsafe { core::ptr::write_volatile(ptr.add(i), 0) };
     }
     Ok(())
 }

@@ -102,19 +102,20 @@ pub struct BridgeInitFacts {
 // SAFETY: Caller invokes once on BSP prior to CPL3 entry with valid HHDM-mapped `portal_hhdm_va`.
 #[cold]
 #[inline(never)]
-pub unsafe fn init_bridge(mut facts: BridgeInitFacts) -> bool {
+pub unsafe fn init_bridge(facts_in: &BridgeInitFacts) -> bool {
     // SAFETY: `portal_hhdm_va` is HHDM-mapped WB-RAM by `os-boot-uefi` with a sealed `ConsoleShmPortalHeaderV2`.
-    let hdr = unsafe { core::ptr::read(facts.portal_hhdm_va as *const ConsoleShmPortalHeaderV2) };
+    let hdr =
+        unsafe { core::ptr::read(facts_in.portal_hhdm_va as *const ConsoleShmPortalHeaderV2) };
     if hdr.validate().is_err() {
         return false;
     }
-    facts.policy_epoch = facts.policy_epoch.max(1);
-    let tick_seq = facts.ticks_executed.max(1);
+    let tick_seq = facts_in.ticks_executed.max(1);
     let p = (&raw mut BRIDGE).cast::<ConsoleBridgeState>();
     // SAFETY: Single-BSP initialization prior to entering CPL3; `.bss` is already zeroed by boot loader,
     // so only non-zero fields and structs need initialization before publishing `BRIDGE_READY = true`.
     unsafe {
-        core::ptr::write(&raw mut (*p).facts, facts);
+        core::ptr::write(&raw mut (*p).facts, *facts_in);
+        (*p).facts.policy_epoch = (*p).facts.policy_epoch.max(1);
         core::ptr::write(&raw mut (*p).portal_hdr, hdr);
         core::ptr::write(&raw mut (*p).tick_seq, tick_seq);
         core::ptr::write(&raw mut (*p).upcall_seq, 1);

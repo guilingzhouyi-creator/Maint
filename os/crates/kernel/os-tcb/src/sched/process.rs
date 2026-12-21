@@ -211,6 +211,7 @@ impl<const MAX_PROCS: usize> ProcessArena<MAX_PROCS> {
 
     /// Spawn a process in `O(1)` (`Free -> Active` via `PROCESS_FSM` + `GenSlotPool64`).
     #[inline]
+    #[cold]
     pub fn spawn(&mut self, spec: &ProcSpawnSpec) -> Result<ProcessHandle, KernelErrorCode> {
         if spec.vspace_id == 0
             || spec.page_table_root_phys == 0

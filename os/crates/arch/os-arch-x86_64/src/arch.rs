@@ -6,7 +6,7 @@ use os_abi::arch_port::{
 use os_abi::crypto::is_entropy_healthy;
 use os_abi::error::KernelErrorCode;
 
-use crate::apic::{LocalApic, LocalApicMode, ioapic_mask_irq};
+use crate::apic::{LapicIpiKind, LocalApic, LocalApicMode, ioapic_mask_irq};
 use crate::cpu::CpuFeatures;
 use crate::crc_hw::crc32c_gpr;
 use crate::iommu::VtdHardwareUnit;
@@ -52,6 +52,7 @@ pub struct X86_64Arch {
     vtd: Option<VtdHardwareUnit<32, 16>>,
     last_audit_root: [u8; 32],
     audit_root_epochs: u64,
+    cpu_apic_ids: [u32; 8],
 }
 
 impl X86_64Arch {
@@ -78,6 +79,14 @@ impl X86_64Arch {
             vtd: None,
             last_audit_root: [0u8; 32],
             audit_root_epochs: 0,
+            cpu_apic_ids: [0, 1, 2, 3, 4, 5, 6, 7],
+        }
+    }
+
+    /// Bind logical CPU index (`0..8`) to its real ACPI MADT hardware APIC ID for IPI routing.
+    pub fn set_cpu_apic_id(&mut self, logical_cpu: usize, hw_apic_id: u32) {
+        if logical_cpu < self.cpu_apic_ids.len() {
+            self.cpu_apic_ids[logical_cpu] = hw_apic_id;
         }
     }
 
@@ -223,6 +232,7 @@ impl ArchPort for X86_64Arch {
         paging::unmap_range(self.hhdm_offset, pml4, vspace, vaddr, len)
     }
 
+    #[cold]
     fn tlb_invalidate_range(
         &mut self,
         vspace: VSpaceId,
@@ -331,8 +341,14 @@ impl ArchPort for X86_64Arch {
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
     }
 
+    #[cold]
     fn ipi_send(&mut self, target_cpu: u16) {
-        if encode_fixed_ipi_icr(target_cpu, TLB_SHOOTDOWN_IPI_VECTOR).is_err() {
+        let apic_id = self
+            .cpu_apic_ids
+            .get(usize::from(target_cpu))
+            .copied()
+            .unwrap_or_else(|| u32::from(target_cpu));
+        if encode_fixed_ipi_icr(apic_id.min(255) as u16, TLB_SHOOTDOWN_IPI_VECTOR).is_err() {
             return;
         }
         let Ok(lapic) = LocalApic::select_mode(self.cpu_features, self.lapic_base) else {
@@ -344,7 +360,7 @@ impl ArchPort for X86_64Arch {
             return;
         }
         // SAFETY: Selected LAPIC uses CPUID-verified x2APIC MSRs or validated HHDM-mapped xAPIC MMIO.
-        unsafe { lapic.send_fixed_ipi(u32::from(target_cpu), TLB_SHOOTDOWN_IPI_VECTOR) };
+        unsafe { lapic.send_ipi(apic_id, LapicIpiKind::Fixed(TLB_SHOOTDOWN_IPI_VECTOR)) };
     }
 
     fn fill_random(&mut self, out: &mut [u8]) -> Result<(), Self::Error> {

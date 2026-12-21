@@ -339,6 +339,7 @@ impl KernelBootInfoV2 {
         h.finish()
     }
 
+    #[cold]
     pub fn validate(&self) -> Result<(), KernelErrorCode> {
         if self.magic != ABI_BOOT_MAGIC {
             return Err(KernelErrorCode::InvalidMagic);
