@@ -467,6 +467,47 @@ pub fn proof_receipt_ledger_conflict_and_principal_isolation() {
     assert!(ledger.query_for_principal(p1, rec.receipt_id).is_ok());
 }
 
+// 9b. TargetReceiptMask & OperationReceiptLedger per-target monotonicity: VisibleCommitted can
+//     NEVER be overwritten by late cancel/failure/reconciliation, and retryable_mask excludes it.
+#[kani::proof]
+#[kani::unwind(12)]
+pub fn proof_receipt_ledger_per_target_monotonicity() {
+    use os_svc_bus::{TargetOutcome, TargetReceiptMask, TargetTransition};
+
+    let n: u8 = kani::any();
+    let idx: u8 = kani::any();
+    let late_raw: u8 = kani::any();
+    kani::assume((1..=8).contains(&n) && idx < n && late_raw < 5);
+
+    let Ok(mut mask) = TargetReceiptMask::with_targets(n) else {
+        return;
+    };
+    assert_eq!(mask.apply(idx, TargetTransition::Reserved), Ok(()));
+    assert_eq!(mask.apply(idx, TargetTransition::VisibleCommitted), Ok(()));
+    assert!(mask.is_visible_committed(idx));
+    assert!(mask.forbids_blind_whole_group_retry());
+    assert_eq!(mask.retryable_mask() & (1u16 << idx), 0);
+
+    let late_tr = match late_raw {
+        0 => TargetTransition::Reserved,
+        1 => TargetTransition::VisibleCommitted,
+        2 => TargetTransition::UnknownIndeterminate,
+        3 => TargetTransition::Failed,
+        _ => TargetTransition::Cancelled,
+    };
+    assert_eq!(
+        mask.apply(idx, late_tr),
+        Err(KernelErrorCode::InvalidRequest)
+    );
+    assert_eq!(
+        mask.reconcile_unknown(idx, TargetOutcome::Cancelled),
+        Err(KernelErrorCode::InvalidRequest)
+    );
+    // Target `idx` remains irreversibly committed after any late mutation attempt.
+    assert!(mask.is_visible_committed(idx));
+    assert_eq!(mask.retryable_mask() & (1u16 << idx), 0);
+}
+
 // 10. MemoryVolumeTable rejects RO journal-replay, RW on RO media, replug generation drift,
 //     and tears down session-scoped mounts on terminal session exit.
 #[kani::proof]

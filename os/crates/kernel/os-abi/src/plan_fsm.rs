@@ -61,7 +61,9 @@ const fn pbit(p: PlanLifecyclePhase) -> u32 {
 /// Compile-time 18-state authoritative plan/operation lifecycle transition matrix.
 ///
 /// Terminal outcomes (`Invalid`, `Blocked`, `ReadResult`, `Succeeded`, `Failed`, `Cancelled`,
-/// `Partial`, `NeedsRecovery`, `Denied`, `Expired`, `Stale`) are strictly absorbing.
+/// `Denied`, `Expired`, `Stale`) are strictly absorbing. `Partial` and `NeedsRecovery` are
+/// recoverable reconciliation states that permit per-target forward progress without blind
+/// whole-group re-execution.
 pub const PLAN_LIFECYCLE_FSM: ConstFsm<18> = ConstFsm::new(
     [
         // 0: Draft -> Invalid | Blocked | ReadResult | Preview
@@ -106,14 +108,21 @@ pub const PLAN_LIFECYCLE_FSM: ConstFsm<18> = ConstFsm::new(
             | pbit(PlanLifecyclePhase::Cancelled)
             | pbit(PlanLifecyclePhase::Partial)
             | pbit(PlanLifecyclePhase::NeedsRecovery),
-        0, // 10: Succeeded
-        0, // 11: Failed
-        0, // 12: Cancelled
-        0, // 13: Partial
-        0, // 14: NeedsRecovery
-        0, // 15: Denied
-        0, // 16: Expired
-        0, // 17: Stale
+        0, // 10: Succeeded (absorbing)
+        0, // 11: Failed (absorbing)
+        0, // 12: Cancelled (absorbing)
+        // 13: Partial -> NeedsRecovery | Succeeded | Failed (per-target reconciliation)
+        pbit(PlanLifecyclePhase::NeedsRecovery)
+            | pbit(PlanLifecyclePhase::Succeeded)
+            | pbit(PlanLifecyclePhase::Failed),
+        // 14: NeedsRecovery -> Succeeded | Failed | Cancelled | Partial
+        pbit(PlanLifecyclePhase::Succeeded)
+            | pbit(PlanLifecyclePhase::Failed)
+            | pbit(PlanLifecyclePhase::Cancelled)
+            | pbit(PlanLifecyclePhase::Partial),
+        0, // 15: Denied (absorbing)
+        0, // 16: Expired (absorbing)
+        0, // 17: Stale (absorbing)
     ],
     pbit(PlanLifecyclePhase::Invalid)
         | pbit(PlanLifecyclePhase::Blocked)
@@ -121,8 +130,6 @@ pub const PLAN_LIFECYCLE_FSM: ConstFsm<18> = ConstFsm::new(
         | pbit(PlanLifecyclePhase::Succeeded)
         | pbit(PlanLifecyclePhase::Failed)
         | pbit(PlanLifecyclePhase::Cancelled)
-        | pbit(PlanLifecyclePhase::Partial)
-        | pbit(PlanLifecyclePhase::NeedsRecovery)
         | pbit(PlanLifecyclePhase::Denied)
         | pbit(PlanLifecyclePhase::Expired)
         | pbit(PlanLifecyclePhase::Stale),

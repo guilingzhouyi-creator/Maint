@@ -14,8 +14,8 @@
 use os_abi::color_abi::{ConsoleThemePreset, PAL_BG};
 use os_abi::compositor_abi::{CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_SELFCHECK};
 use os_abi::console_shm::{
-    CONSOLE_IPC_FLAG_NEEDS_TELEMETRY, ConsoleIpcRequestV2, KERN_USER_EXIT_PORTAL_ERR,
-    KERN_USER_EXIT_SELFCHECK_OK,
+    CONSOLE_IPC_FLAG_NEEDS_TELEMETRY, CONSOLE_IPC_FLAG_PREVIEW, ConsoleIpcRequestV2,
+    KERN_USER_EXIT_PORTAL_ERR, KERN_USER_EXIT_SELFCHECK_OK,
 };
 use os_abi::constants::{
     IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_NEEDS_TELEMETRY, KERN_USER_CONSOLE_SHM_VA,
@@ -104,6 +104,7 @@ fn flush_l0_dirty_grid(
         }
         return;
     }
+    let _ = console.grid.prune_unchanged_dirty_rows();
     if console.grid.dirty_rows() == 0 {
         portal.with_regions(|r| {
             r.heartbeat.pulse_loop(now_tick, 0);
@@ -148,11 +149,14 @@ fn dispatch_to_ring1_and_stream(
     let wire_len = inv.payload_len.min(256);
     let mut wire_args = [0u8; 256];
     wire_args[..wire_len].copy_from_slice(console.wire_payload(wire_len));
-    let request_flags = if (inv.contract_flags & IDL_CONTRACT_NEEDS_TELEMETRY) != 0 {
+    let mut request_flags = if (inv.contract_flags & IDL_CONTRACT_NEEDS_TELEMETRY) != 0 {
         CONSOLE_IPC_FLAG_NEEDS_TELEMETRY
     } else {
         0
     };
+    if inv.is_preview() {
+        request_flags |= CONSOLE_IPC_FLAG_PREVIEW;
+    }
 
     portal.with_regions(|r| {
         *r.ipc_req = ConsoleIpcRequestV2 {

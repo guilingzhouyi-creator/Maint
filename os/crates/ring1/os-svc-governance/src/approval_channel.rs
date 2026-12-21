@@ -109,6 +109,41 @@ impl<const N: usize> Ring1ApprovalChannel<N> {
             .count()
     }
 
+    /// Returns `true` when an unconsumed approval challenge is pending for `(session, domain, op)`.
+    #[must_use]
+    pub fn has_pending_for(&self, session_id: u32, domain_id: u16, operation_id: u32) -> bool {
+        self.slots.iter().any(|s| {
+            s.active
+                && !s.consumed
+                && s.session_id == session_id
+                && (domain_id == 0 || s.domain_id == domain_id)
+                && (operation_id == 0 || s.operation_id == operation_id)
+        })
+    }
+
+    /// Returns `true` iff `approval_id` was independently verified & consumed by Ring 1 for the exact
+    /// `(session_id, domain_id, operation_id, current_policy_epoch)` binding.
+    #[must_use]
+    pub fn has_consumed_permit(
+        &self,
+        approval_id: u64,
+        session_id: u32,
+        domain_id: u16,
+        operation_id: u32,
+        current_policy_epoch: u64,
+    ) -> bool {
+        approval_id != 0
+            && self.slots.iter().any(|s| {
+                s.active
+                    && s.consumed
+                    && s.approval_id == approval_id
+                    && s.session_id == session_id
+                    && s.domain_id == domain_id
+                    && s.operation_id == operation_id
+                    && s.policy_epoch == current_policy_epoch
+            })
+    }
+
     /// Stage a new T2 approval intent; rejects weak entropy or zeroed plan digests.
     pub fn stage_t2_plan(
         &mut self,

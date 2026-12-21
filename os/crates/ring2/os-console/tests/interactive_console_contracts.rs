@@ -138,11 +138,19 @@ fn fullscreen_console_highlights_lcp_tab_history_hygiene_and_session_switch() {
     assert!(matches!(ev, ConsoleLoopEvent::IdlDispatched(_)));
     assert_eq!(c.history.len(), 1);
     assert_eq!(c.history.get(0), Some("sys.status"));
+    let folded_row = usize::from(c.grid.cursor_row);
     assert_eq!(
-        c.grid.cell_at(1, 0).map(|t| t.0),
+        c.grid.cell_at(folded_row, 0).map(|t| t.0),
         Some(UI_CONSOLE_GLYPH_CHEVRON)
     );
-    assert_eq!(c.grid.cell_at(1, 2).map(|t| t.0), Some(u16::from(b's')));
+    assert_eq!(
+        c.grid.cell_at(folded_row, 2).map(|t| t.0),
+        Some(u16::from(b's'))
+    );
+    assert_eq!(
+        c.grid.cell_at(folded_row, 3).map(|t| t.0),
+        Some(u16::from(b'y'))
+    );
 
     // Render Ring 1 live query table via open QueryProviderPort + QueryProviderRegistry.
     struct MockStatusProvider;

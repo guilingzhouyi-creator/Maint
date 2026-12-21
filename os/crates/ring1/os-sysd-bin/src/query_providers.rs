@@ -12,6 +12,7 @@ use os_abi::constants::{
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlCellV2, IdlResultTableV2};
+use os_abi::operation_abi::DataFreshness;
 use os_svc_bus::{
     IdlSchemaRegistry, QueryContext, QueryProviderPort, QueryProviderRegistry,
     build_scoped_idl_list_table, init_kv_table,
@@ -76,6 +77,12 @@ impl QueryProviderPort for LiveTelemetryQueryProvider {
     ) -> Result<bool, KernelErrorCode> {
         let s = self.telem;
         let pgb = ABI_PAGE_BYTES as u64;
+        let freshness = DataFreshness::from_u8(s.freshness).unwrap_or(DataFreshness::Unavailable);
+        let devices_online_cell = if s.provider_ready_flags == 0 && s.devices_online == 0 {
+            IdlCellV2::text("unavailable")
+        } else {
+            IdlCellV2::U64(u64::from(s.devices_online))
+        };
         *out = match ctx.operation_id {
             OP_CONSOLE_STATUS => {
                 let mut t = init_kv_table("GATEOS LIVE SYSTEM STATUS (sys.status)");
@@ -97,7 +104,7 @@ impl QueryProviderPort for LiveTelemetryQueryProvider {
                 row(
                     &mut t,
                     "devices_online",
-                    IdlCellV2::U64(u64::from(s.devices_online)),
+                    devices_online_cell,
                     "ring1.devmgr",
                 );
                 row(
@@ -129,6 +136,24 @@ impl QueryProviderPort for LiveTelemetryQueryProvider {
                     "console_theme",
                     IdlCellV2::text(theme),
                     "ring2.console",
+                );
+                row(
+                    &mut t,
+                    "req_seq",
+                    IdlCellV2::U64(u64::from(s.req_seq)),
+                    "ring0.bridge",
+                );
+                row(
+                    &mut t,
+                    "snapshot_seq",
+                    IdlCellV2::U64(u64::from(s.snapshot_seq)),
+                    "ring0.bridge",
+                );
+                row(
+                    &mut t,
+                    "freshness",
+                    IdlCellV2::text(freshness.label()),
+                    "ring0.bridge",
                 );
                 t
             }
@@ -221,8 +246,20 @@ impl QueryProviderPort for LiveTelemetryQueryProvider {
                 row(
                     &mut t,
                     "devices_online",
-                    IdlCellV2::U64(u64::from(s.devices_online)),
+                    devices_online_cell,
                     "ring1.devmgr",
+                );
+                row(
+                    &mut t,
+                    "snapshot_seq",
+                    IdlCellV2::U64(u64::from(s.snapshot_seq)),
+                    "ring0.bridge",
+                );
+                row(
+                    &mut t,
+                    "freshness",
+                    IdlCellV2::text(freshness.label()),
+                    "ring0.bridge",
                 );
                 t
             }

@@ -18,6 +18,7 @@ pub mod receipt_ledger;
 pub mod route_table;
 pub mod service_port;
 pub mod stream_producer;
+pub mod target_receipt;
 pub mod typed_pipeline;
 
 pub use contract_sidecar::{
@@ -33,7 +34,8 @@ pub use core_services::{
 pub use dep_graph::{DepBlocker, DepEdge, DepNode, DependencyGraph, DependencyResolutionReport};
 pub use idl_registry::IdlSchemaRegistry;
 pub use receipt_ledger::{
-    ExecutionReceipt, IdempotencyScopeKey, LedgerRegisterOutcome, OperationReceiptLedger,
+    ExecutionReceipt, IdempotencyScopeKey, LedgerRegisterOutcome, MAX_RECEIPT_TARGETS,
+    OperationReceiptLedger, TargetOutcome, TargetReceiptMask, TargetTransition,
 };
 pub use service_port::{
     ApprovedActionBinding, HandlerContext, QueryContext, QueryProviderPort, QueryProviderRegistry,

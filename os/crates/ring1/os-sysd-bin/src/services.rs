@@ -1,18 +1,21 @@
 //! Declarative boot manifest, T0/T1 service handlers, and T2 action executors for `os-sysd-bin`
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero fake `"OK"`, zero hardcoded `"data-vol"`).
 
-use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
+use os_abi::ascii_fmt::{copy_ascii_at, write_hex_byte_upper, write_u64_dec};
+use os_abi::console_shm::ConsoleLiveTelemetryV2;
 use os_abi::constants::{
     DOMAIN_CONSOLE, DOMAIN_NS, DOMAIN_STORAGE, IDL_MSG_FLAG_REQUEST, OP_CONSOLE_POWER_HALT,
     OP_NS_WORKSPACE_ACTIVATE, OP_STORAGE_MOUNT, OP_STORAGE_UNMOUNT,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlFieldValue, IdlMessageHeaderV2, IdlResultTableV2, IdlWireReader};
-use os_abi::operation_abi::{DependencyNodeState, MountAccessMode, MountLifetime};
+use os_abi::operation_abi::{DependencyNodeState, MountAccessMode, MountLifetime, ResourceKind};
 use os_svc_bus::{
-    ApprovedActionBinding, HandlerContext, ServiceDispatchOutcome, ServiceHandlerPort,
-    ServiceHandlerRegistry, T2ActionExecutorPort, T2ActionExecutorRegistry, WorkspaceManifestV2,
+    ApprovedActionBinding, HandlerContext, IdlSchemaRegistry, ServiceDispatchOutcome,
+    ServiceHandlerPort, ServiceHandlerRegistry, T2ActionExecutorPort, T2ActionExecutorRegistry,
+    WorkspaceDepSpec, WorkspaceManifestV2,
 };
+use os_svc_devmgr::DevMgrLoop;
 use os_svc_governance::{ConsumedApprovalPermit, Ring1ApprovalChannel};
 use os_svc_storage::MemoryVolumeTable;
 
@@ -97,10 +100,19 @@ fn parse_str_field<'a>(val: IdlFieldValue<'a>) -> Option<&'a str> {
     }
 }
 
-/// Storage domain T1 handler (`storage.mount` / `storage.unmount`) decoding wire args strictly.
+/// Storage domain T1 handler (`storage.mount` / `storage.unmount`) enforcing strict
+/// Preview (`0` writes) vs Commit separation, generation pinning, and RW approval verification.
 pub struct StorageMountHandler<'a> {
     pub volumes: &'a mut MemoryVolumeTable<8, 16>,
+    pub approvals: &'a Ring1ApprovalChannel<8>,
     pub schema_fingerprint: u64,
+}
+
+fn write_digest_hex4(buf: &mut [u8], mut pos: usize, digest: &[u8; 32]) -> usize {
+    for &b in digest.iter().take(4) {
+        pos = write_hex_byte_upper(buf, pos, b);
+    }
+    pos
 }
 
 impl ServiceHandlerPort for StorageMountHandler<'_> {
@@ -118,6 +130,9 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
                 let mut vol_id: Option<u64> = None;
                 let mut target_hash: u64 = 0;
                 let mut mode = MountAccessMode::ReadOnly;
+                let mut lifetime = MountLifetime::Session;
+                let mut expected_gen: Option<u32> = None;
+                let mut approval_id: Option<u64> = None;
                 if let Some(mut rdr) = open_wire_reader(
                     ctx.domain_id,
                     ctx.operation_id,
@@ -140,11 +155,24 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
                                 }
                             }
                             3 => {
-                                if let Some(s) = parse_str_field(f.value)
-                                    && let Some(m) = MountAccessMode::from_str_token(s)
-                                {
-                                    mode = m;
+                                mode = parse_str_field(f.value)
+                                    .and_then(MountAccessMode::from_str_token)
+                                    .ok_or(KernelErrorCode::InvalidMountFlags)?;
+                            }
+                            4 => {
+                                if let IdlFieldValue::U64(g) = f.value {
+                                    expected_gen = u32::try_from(g).ok();
                                 }
+                            }
+                            5 => {
+                                if let IdlFieldValue::U64(aid) = f.value {
+                                    approval_id = Some(aid);
+                                }
+                            }
+                            6 => {
+                                lifetime = parse_str_field(f.value)
+                                    .and_then(MountLifetime::from_str_token)
+                                    .ok_or(KernelErrorCode::InvalidMountFlags)?;
                             }
                             _ => {}
                         }
@@ -160,14 +188,47 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
                     vol.alias_str(),
                     target_hash.max(1),
                     mode,
-                    MountLifetime::Session,
+                    lifetime,
                     ctx.peer.session_id.max(1),
                     DOMAIN_STORAGE,
                 )?;
-                let _ = self
-                    .volumes
-                    .commit_mount(&plan, mode == MountAccessMode::ReadOnly)?;
                 let mut buf = [0u8; 128];
+                if ctx.is_preview() {
+                    let mut pos = copy_ascii_at(&mut buf, 0, "storage.mount PREVIEW: ");
+                    pos = copy_ascii_at(&mut buf, pos, vol.alias_str());
+                    pos = copy_ascii_at(&mut buf, pos, " gen=");
+                    pos = write_u64_dec(&mut buf, pos, u64::from(plan.volume_ref.generation));
+                    pos = copy_ascii_at(
+                        &mut buf,
+                        pos,
+                        if mode == MountAccessMode::ReadWrite {
+                            " mode=rw rw_req=1 digest="
+                        } else {
+                            " mode=ro rw_req=0 digest="
+                        },
+                    );
+                    pos = write_digest_hex4(&mut buf, pos, &plan.plan_digest);
+                    return Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..pos])));
+                }
+                if let Some(eg) = expected_gen
+                    && eg != plan.volume_ref.generation
+                {
+                    return Err(KernelErrorCode::StalePolicyEpoch);
+                }
+                let rw_approved = if mode == MountAccessMode::ReadWrite {
+                    approval_id.is_some_and(|aid| {
+                        self.approvals.has_consumed_permit(
+                            aid,
+                            ctx.peer.session_id,
+                            DOMAIN_STORAGE,
+                            OP_STORAGE_MOUNT,
+                            ctx.policy_epoch,
+                        )
+                    })
+                } else {
+                    false
+                };
+                let _ = self.volumes.commit_mount(&plan, rw_approved)?;
                 let mut pos = copy_ascii_at(&mut buf, 0, "storage.mount COMMITTED: ");
                 pos = copy_ascii_at(&mut buf, pos, vol.alias_str());
                 pos = copy_ascii_at(&mut buf, pos, " (gen=");
@@ -176,8 +237,15 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
                 Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..pos])))
             }
             OP_STORAGE_UNMOUNT => {
-                let released = self.volumes.teardown_session_mounts(ctx.peer.session_id);
                 let mut buf = [0u8; 128];
+                if ctx.is_preview() {
+                    let cur = self.volumes.active_mount_count();
+                    let mut pos = copy_ascii_at(&mut buf, 0, "storage.unmount PREVIEW (active=");
+                    pos = write_u64_dec(&mut buf, pos, cur as u64);
+                    pos = copy_ascii_at(&mut buf, pos, ")");
+                    return Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..pos])));
+                }
+                let released = self.volumes.teardown_session_mounts(ctx.peer.session_id);
                 let mut pos = copy_ascii_at(&mut buf, 0, "storage.unmount OK (drained=");
                 pos = write_u64_dec(&mut buf, pos, released as u64);
                 pos = copy_ascii_at(&mut buf, pos, ")");
@@ -188,10 +256,99 @@ impl ServiceHandlerPort for StorageMountHandler<'_> {
     }
 }
 
-/// Namespace domain T1 handler resolving declarative `WorkspaceManifestV2` profiles.
+/// Namespace domain T1 handler resolving declarative `WorkspaceManifestV2` profiles via live
+/// Ring 1 probes (`MemoryVolumeTable`, `IdlSchemaRegistry`, `DevMgrLoop`, `Ring1ApprovalChannel`).
 pub struct WorkspaceActivateHandler<'a> {
     pub manifests: &'a [WorkspaceManifestV2<'a>],
+    pub volumes: &'a MemoryVolumeTable<8, 16>,
+    pub registry: &'a IdlSchemaRegistry<64>,
+    pub approvals: &'a Ring1ApprovalChannel<8>,
+    pub dev_loop: &'a DevMgrLoop,
+    pub telem: ConsoleLiveTelemetryV2,
     pub schema_fingerprint: u64,
+}
+
+impl WorkspaceActivateHandler<'_> {
+    fn probe_live_dep(&self, dep: &WorkspaceDepSpec, session_id: u32) -> DependencyNodeState {
+        if self
+            .approvals
+            .has_pending_for(session_id, 0, dep.resource_id as u32)
+        {
+            return DependencyNodeState::ApprovalRequired;
+        }
+        match dep.kind {
+            ResourceKind::Volume => match self.volumes.inspect_volume_by_id(dep.resource_id) {
+                None => DependencyNodeState::Missing,
+                Some(v) if !v.online => DependencyNodeState::Pending,
+                Some(v) if dep.generation != 0 && v.generation != dep.generation => {
+                    DependencyNodeState::Stale
+                }
+                Some(_) => DependencyNodeState::Ready,
+            },
+            ResourceKind::Mount => {
+                if self.volumes.has_active_mount(dep.resource_id) {
+                    DependencyNodeState::Ready
+                } else {
+                    DependencyNodeState::Missing
+                }
+            }
+            ResourceKind::Service => {
+                let dom = ((dep.resource_id >> 32) as u16).max(dep.resource_id as u16);
+                let op = dep.resource_id as u32;
+                if let Some(c) = self.registry.lookup_by_id(dom, op) {
+                    if dep.required_interface_ver != 0
+                        && c.contract_version < dep.required_interface_ver
+                    {
+                        DependencyNodeState::Incompatible
+                    } else {
+                        DependencyNodeState::Ready
+                    }
+                } else if dep.resource_id <= 31
+                    && (self.telem.attached_domains_mask & (1u32 << (dep.resource_id as u32))) != 0
+                {
+                    DependencyNodeState::Ready
+                } else {
+                    DependencyNodeState::Missing
+                }
+            }
+            ResourceKind::Device
+                if self.telem.devices_online == 0 && self.telem.devices_discovered > 0 =>
+            {
+                DependencyNodeState::Pending
+            }
+            ResourceKind::Device
+                if self.telem.devices_online > 0
+                    && (u64::from(self.telem.devices_online) >= dep.resource_id
+                        || self.dev_loop.ticks_executed() > 0) =>
+            {
+                DependencyNodeState::Ready
+            }
+            ResourceKind::Namespace
+                if dep.generation == 0 || self.volumes.namespace_version() >= dep.generation =>
+            {
+                DependencyNodeState::Ready
+            }
+            ResourceKind::Namespace => DependencyNodeState::Stale,
+            ResourceKind::Surface if self.telem.fb_width > 0 && self.telem.fb_height > 0 => {
+                DependencyNodeState::Ready
+            }
+            _ => DependencyNodeState::Missing,
+        }
+    }
+}
+
+fn dep_state_tag(st: DependencyNodeState) -> &'static str {
+    match st {
+        DependencyNodeState::Ready => "ready",
+        DependencyNodeState::Missing => "missing",
+        DependencyNodeState::Incompatible => "incompatible",
+        DependencyNodeState::Pending => "pending",
+        DependencyNodeState::Unknown => "unknown",
+        DependencyNodeState::ApprovalRequired => "approval-required",
+        DependencyNodeState::Denied => "denied",
+        DependencyNodeState::Conflict => "conflict",
+        DependencyNodeState::Stale => "stale",
+    }
 }
 
 impl ServiceHandlerPort for WorkspaceActivateHandler<'_> {
@@ -226,21 +383,23 @@ impl ServiceHandlerPort for WorkspaceActivateHandler<'_> {
             .iter()
             .find(|m| m.name == name)
             .ok_or(KernelErrorCode::ResourceNotFound)?;
-        let graph = manifest.build_graph(|_| DependencyNodeState::Missing)?;
+        let graph = manifest.build_graph(|dep| self.probe_live_dep(dep, ctx.peer.session_id))?;
         let rep = graph.resolve()?;
         let mut buf = [0u8; 128];
-        let mut pos = copy_ascii_at(
-            &mut buf,
-            0,
-            if rep.runnable {
-                "workspace.activate READY: "
-            } else {
-                "workspace.activate BLOCKED: "
-            },
-        );
+        let prefix = match (ctx.is_preview(), rep.runnable) {
+            (true, true) => "workspace.activate PREVIEW READY: ",
+            (true, false) => "workspace.activate PREVIEW BLOCKED: ",
+            (false, true) => "workspace.activate READY: ",
+            (false, false) => "workspace.activate BLOCKED: ",
+        };
+        let mut pos = copy_ascii_at(&mut buf, 0, prefix);
         pos = copy_ascii_at(&mut buf, pos, manifest.name);
         pos = copy_ascii_at(&mut buf, pos, " (blockers=");
         pos = write_u64_dec(&mut buf, pos, rep.blocker_count as u64);
+        if rep.blocker_count > 0 {
+            pos = copy_ascii_at(&mut buf, pos, " first=");
+            pos = copy_ascii_at(&mut buf, pos, dep_state_tag(rep.blockers[0].state));
+        }
         pos = copy_ascii_at(&mut buf, pos, ")");
         Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..pos])))
     }

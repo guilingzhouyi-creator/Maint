@@ -6,8 +6,8 @@ use os_abi::color_abi::{
     PAL_TOK_STRING,
 };
 use os_abi::constants::{
-    OP_CONSOLE_CLEAR, OP_CONSOLE_HELP, OP_CONSOLE_THEME, OP_IDL_SCHEMA_LIST, OP_USER_JOB_CANCEL,
-    OP_USER_JOBS_LIST,
+    DOMAIN_USER_PROCMGR, IDL_MSG_FLAG_PREVIEW, OP_CONSOLE_CLEAR, OP_CONSOLE_HELP, OP_CONSOLE_THEME,
+    OP_IDL_SCHEMA_LIST, OP_USER_JOB_CANCEL, OP_USER_JOBS_LIST,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlCellV2, IdlColumnDescV2, IdlFieldValue, IdlResultTableV2, IdlWireReader};
@@ -15,11 +15,18 @@ use os_abi::input_abi::serial_byte_to_key_event;
 use os_abi::operation_abi::{CatalogEntryState, DataFreshness};
 use os_abi::stream_abi::{StreamChunkHeaderV2, StreamOriginBadge, StreamRenderHeartbeatV2};
 use os_abi::utf8::{copy_bytes_at, str_from_fixed};
+use os_user_procmgr::{UserJobKind, UserJobSpawnSpec};
 
-use crate::console::{ConsoleParseError, ParsedIdlInvocation};
+use crate::console::{
+    ConsoleParseError, ConsoleParseErrorKind, MAX_CONSOLE_LINE_BYTES, ParsedIdlInvocation,
+    parse_idl_command,
+};
+use crate::draft_drawer::ActiveDrawer;
 use crate::headless_session::ConsoleLoopEvent;
 use crate::interactive_console::InteractiveConsole;
+use crate::pipe_parse::parse_plan9_pipeline;
 use crate::stream_consumer::StreamConsumeOutcome;
+use crate::syntax_predict::{PredictionViewMode, is_sensitive_history_line};
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
@@ -47,7 +54,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
 
     pub(crate) fn reject_parse_err(&mut self, err: ConsoleParseError) -> ConsoleLoopEvent {
         self.fold_prompt_transient(false);
-        self.input_len = 0;
+        self.draft.clear();
         self.last_cmd_ok = false;
         self.render_parse_err(err);
         self.advance_to_new_prompt();
@@ -245,5 +252,118 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             return true;
         }
         false
+    }
+
+    pub(crate) fn navigate_history(&mut self, up: bool) -> ConsoleLoopEvent {
+        let len = self.history.len();
+        if len == 0 {
+            return ConsoleLoopEvent::NoOp;
+        }
+        let next = match (self.history_nav, up) {
+            (None, true) => Some(len - 1),
+            (Some(i), true) => Some(i.saturating_sub(1)),
+            (Some(i), false) if i + 1 < len => Some(i + 1),
+            _ => None,
+        };
+        self.history_nav = next;
+        if let Some(idx) = next
+            && let Some(entry) = self.history.get(idx)
+        {
+            let _ = self.draft.set_text(entry);
+        } else {
+            self.draft.clear();
+        }
+        self.redraw_active_prompt();
+        ConsoleLoopEvent::Edited
+    }
+
+    pub(crate) fn submit_line(&mut self, now_tick: u64, preview_only: bool) -> ConsoleLoopEvent {
+        self.last_tick = now_tick;
+        if self.draft.overflowed {
+            return self.reject_parse_err(ConsoleParseError {
+                kind: ConsoleParseErrorKind::LineTooLong,
+                offset: MAX_CONSOLE_LINE_BYTES,
+                len: 1,
+            });
+        }
+        if self.draft.len == 0 {
+            return self.reject_parse_err(ConsoleParseError {
+                kind: ConsoleParseErrorKind::EmptyInput,
+                offset: 0,
+                len: 0,
+            });
+        }
+        let mut line_copy = [0u8; MAX_CONSOLE_LINE_BYTES];
+        let len = self.draft.len;
+        line_copy[..len].copy_from_slice(&self.draft.buf[..len]);
+        let line = str_from_fixed(&line_copy, len);
+
+        let parsed_pipe = match parse_plan9_pipeline(line) {
+            Ok(p) => p,
+            Err(err) => return self.reject_parse_err(err),
+        };
+        let source_line = line[..parsed_pipe.source_end].trim();
+
+        let mut inv = match parse_idl_command(source_line, &self.catalog, &mut self.wire_scratch) {
+            Ok(inv) => inv,
+            Err(err) => return self.reject_parse_err(err),
+        };
+
+        self.active_req_seq = self.active_req_seq.saturating_add(1).max(1);
+        inv.req_seq = self.active_req_seq;
+        if preview_only {
+            inv.header.flags |= IDL_MSG_FLAG_PREVIEW;
+            inv.header = inv.header.seal();
+            self.draft.drawer = ActiveDrawer::PreviewConfirm {
+                req_seq: inv.req_seq,
+            };
+            self.stream_consumer.bind_request(inv.req_seq);
+            self.redraw_active_prompt();
+            return ConsoleLoopEvent::IdlDispatched(inv);
+        }
+
+        if !line.is_empty() && !is_sensitive_history_line(line) {
+            self.history.record_redacted_head(inv.verb_name_str());
+        }
+        self.stream_consumer.bind_request(inv.req_seq);
+
+        if let Some(prev_jid) = self.active_job_id.take() {
+            let _ = self.user_procmgr.finish_job(prev_jid, 0, now_tick);
+        }
+        let job_kind = if parsed_pipe.stages.is_empty() {
+            UserJobKind::INTERACTIVE_COMMAND
+        } else {
+            UserJobKind::TYPED_PIPELINE_GROUP
+        };
+        let req_tier = inv.required_tier.min(self.principal_max_tier);
+        let spec = UserJobSpawnSpec {
+            session_id: self.active_session_id,
+            group_id: 0,
+            kind: job_kind,
+            policy_flags: 0,
+            foreground: true,
+            target_user_domain: u32::from(DOMAIN_USER_PROCMGR),
+            requested_tier: req_tier,
+            requested_rights: 0,
+            mem_pages_quota: 4,
+            stage_count: 1u8.saturating_add(parsed_pipe.stages.stage_count() as u8),
+            label: inv.verb_name_str(),
+        };
+        self.active_job_id = self.user_procmgr.spawn_job(&spec, &mut (), now_tick).ok();
+        self.active_pipe_stages = if parsed_pipe.stages.is_empty() {
+            None
+        } else {
+            Some(parsed_pipe.stages)
+        };
+
+        self.fold_prompt_transient(true);
+        self.draft.clear();
+        self.predict_mode = PredictionViewMode::Inline;
+        self.last_cmd_ok = true;
+
+        if self.try_handle_local_builtin(&inv, now_tick) {
+            return ConsoleLoopEvent::IdlDispatched(inv);
+        }
+        ConsoleLoopEvent::IdlDispatched(inv)
     }
 }

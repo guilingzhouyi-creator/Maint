@@ -413,6 +413,7 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
         domain_id: EXT_DOMAIN,
         operation_id: EXT_OP_HANDLE,
         req_seq: 7,
+        request_flags: 0,
         peer: test_peer(),
         now_tick: 21,
         policy_epoch: 1,

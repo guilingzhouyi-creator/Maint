@@ -69,6 +69,16 @@ const P_MOUNT: &[IdlParamSpecV2] = &[
         48,
     ),
     p(3, "mode", IdlPrimitiveType::BoundedUtf8, 0, 0, 16),
+    p(
+        4,
+        "expected-gen",
+        IdlPrimitiveType::U32,
+        IDL_PARAM_HAS_BOUNDS,
+        1,
+        u32::MAX as u64,
+    ),
+    p(5, "approval-id", IdlPrimitiveType::U64, 0, 1, u64::MAX),
+    p(6, "lifetime", IdlPrimitiveType::BoundedUtf8, 0, 0, 16),
 ];
 const P_UNMOUNT: &[IdlParamSpecV2] = &[p(
     1,

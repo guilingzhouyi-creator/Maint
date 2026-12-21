@@ -41,6 +41,11 @@ impl DevMgrLoop {
         Self { ticks_executed: 0 }
     }
 
+    #[must_use]
+    pub const fn ticks_executed(&self) -> u64 {
+        self.ticks_executed
+    }
+
     /// Execute Stages `M0..=M5` across pluggable buses, declarative rules, governance admission,
     /// open `ClassManagerRegistry`, `CompositeBindTable`, heartbeats, and `ProcControlPort`.
     // ALLOW_REASON: zero-copy orchestrator tick borrows independent Ring 1 subsystems without alloc.

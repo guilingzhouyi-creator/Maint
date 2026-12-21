@@ -14,7 +14,7 @@
 use os_abi::catalog_view::CatalogProjectionView;
 use os_abi::color_abi::{ClientPaletteV2, ConsoleThemePreset, PAL_TOK_ERROR};
 use os_abi::constants::{
-    DOMAIN_USER_PROCMGR, KERN_CAP_RIGHT_ALL, KEY_BACKSPACE, KEY_DOWN, KEY_ENTER, KEY_F2,
+    KERN_CAP_RIGHT_ALL, KEY_BACKSPACE, KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_F1, KEY_F2, KEY_LEFT,
     KEY_MOD_CTRL, KEY_RIGHT, KEY_TAB, KEY_UP, SVC_TIER_MAX, UI_CONSOLE_CANCEL_MSG,
 };
 use os_abi::error::KernelErrorCode;
@@ -23,16 +23,14 @@ use os_abi::pipe_stage_abi::PipeStageList;
 use os_abi::pipeline_abi::UserSessionScopeV2;
 use os_abi::stream_abi::RenderFrameBudget;
 use os_abi::utf8::str_from_fixed;
-use os_user_procmgr::{UserJobKind, UserJobSpawnSpec, UserProcessManager};
+use os_user_procmgr::UserProcessManager;
 
-use crate::console::{
-    ConsoleParseError, ConsoleParseErrorKind, MAX_CONSOLE_LINE_BYTES, parse_idl_command,
-};
+use crate::console::MAX_CONSOLE_LINE_BYTES;
 use crate::console_history::ConsoleHistory;
+use crate::draft_drawer::{ActiveDrawer, DraftState, PasteOutcome};
 use crate::headless_session::ConsoleLoopEvent;
-use crate::pipe_parse::parse_plan9_pipeline;
 use crate::stream_consumer::StreamOutputConsumer;
-use crate::syntax_predict::{PredictionViewMode, compute_predictions, is_sensitive_history_line};
+use crate::syntax_predict::{PredictionViewMode, compute_predictions};
 use crate::terminal_grid::{
     DEFAULT_GRID_CELLS, DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS, TerminalGridSoA,
 };
@@ -50,12 +48,12 @@ pub struct InteractiveConsole<
     pub history: ConsoleHistory<16>,
     pub stream_consumer: StreamOutputConsumer,
     pub predict_mode: PredictionViewMode,
-    pub(crate) input_buf: [u8; MAX_CONSOLE_LINE_BYTES],
-    pub(crate) input_len: usize,
+    pub draft: DraftState,
     pub(crate) wire_scratch: [u8; 512],
-    history_nav: Option<usize>,
+    pub(crate) history_nav: Option<usize>,
     pub(crate) active_pipe_stages: Option<PipeStageList>,
     pub(crate) active_job_id: Option<u32>,
+    pub selected_job_id: Option<u32>,
     pub(crate) active_session_id: u32,
     pub(crate) active_req_seq: u32,
     pub(crate) last_tick: u64,
@@ -82,12 +80,12 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             history: ConsoleHistory::new(),
             stream_consumer: StreamOutputConsumer::new(RenderFrameBudget::DEFAULT_INTERACTIVE),
             predict_mode: PredictionViewMode::Inline,
-            input_buf: [0u8; MAX_CONSOLE_LINE_BYTES],
-            input_len: 0,
+            draft: DraftState::new_const(),
             wire_scratch: [0u8; 512],
             history_nav: None,
             active_pipe_stages: None,
             active_job_id: None,
+            selected_job_id: None,
             active_session_id: 1,
             active_req_seq: 0,
             last_tick: 0,
@@ -151,9 +149,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.active_session_id = scope.session_id;
         self.active_pipe_stages = None;
         self.active_job_id = None;
+        self.selected_job_id = None;
         self.active_req_seq = 0;
-        self.input_buf = [0u8; MAX_CONSOLE_LINE_BYTES];
-        self.input_len = 0;
+        self.draft.clear();
+        self.predict_mode = PredictionViewMode::Inline;
         self.listview_drawn_rows = 0;
         self.history = ConsoleHistory::new();
         self.history_nav = None;
@@ -190,7 +189,34 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
 
     #[must_use]
     pub fn input_str(&self) -> &str {
-        str_from_fixed(&self.input_buf, self.input_len)
+        self.draft.as_str()
+    }
+
+    /// Stage clipboard/paste input into `DraftState` safely (multi-line never auto-executes).
+    pub fn feed_paste_text(&mut self, text: &str) -> PasteOutcome {
+        let out = self.draft.stage_paste(text);
+        self.redraw_active_prompt();
+        out
+    }
+
+    /// Explicitly select a job owned by the active session for `Ctrl+C` cancellation.
+    pub fn select_job_for_cancel(&mut self, job_id: Option<u32>) {
+        self.selected_job_id = job_id;
+    }
+
+    fn refresh_candidate_drawer(&mut self) {
+        if self.predict_mode == PredictionViewMode::ListView && self.draft.len > 0 {
+            let pred = compute_predictions(
+                self.draft.as_str(),
+                &self.catalog,
+                &self.history,
+                self.principal_max_tier,
+                self.held_rights,
+            );
+            self.draft.open_candidates(&pred);
+        } else if matches!(self.draft.drawer, ActiveDrawer::CandidateList { .. }) {
+            self.draft.drawer = ActiveDrawer::None;
+        }
     }
 
     /// Switch client theme preset live at runtime and mark the whole grid dirty for recolor.
@@ -207,60 +233,123 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         if (ev.modifiers & KEY_MOD_CTRL) != 0
             && (ev.utf8_scalar == u32::from(b'l') || ev.utf8_scalar == u32::from(b'L'))
         {
-            self.input_len = 0;
+            self.draft.clear();
             self.reset_fullscreen_header();
             return ConsoleLoopEvent::Edited;
         }
         if (ev.modifiers & KEY_MOD_CTRL) != 0
+            && (ev.utf8_scalar == u32::from(b'p') || ev.utf8_scalar == u32::from(b'P'))
+        {
+            return self.submit_line(now_tick, true);
+        }
+        if (ev.modifiers & KEY_MOD_CTRL) != 0
             && (ev.utf8_scalar == u32::from(b'c') || ev.utf8_scalar == u32::from(b'C'))
         {
+            // Editing state: clear draft & close drawer without disturbing background jobs.
+            if !self.draft.is_empty() || !matches!(self.draft.drawer, ActiveDrawer::None) {
+                self.draft.clear();
+                self.predict_mode = PredictionViewMode::Inline;
+                self.history_nav = None;
+                self.redraw_active_prompt();
+                return ConsoleLoopEvent::Edited;
+            }
+            // Empty draft: cancel ONLY explicitly selected (or foreground) same-principal job.
             self.active_pipe_stages = None;
-            self.active_job_id = None;
-            let _ =
-                self.user_procmgr
-                    .interrupt_foreground(self.active_session_id, &mut (), now_tick);
+            if let Some(sel_jid) = self.selected_job_id.take() {
+                if self
+                    .user_procmgr
+                    .cancel_job(self.active_session_id, sel_jid, &mut (), now_tick)
+                    .is_err()
+                {
+                    self.push_status_line(
+                        "ERR: cancel denied (wrong principal or inactive)",
+                        PAL_TOK_ERROR,
+                    );
+                    self.advance_to_new_prompt();
+                    return ConsoleLoopEvent::NoOp;
+                }
+            } else {
+                self.active_job_id = None;
+                let _ = self.user_procmgr.interrupt_foreground(
+                    self.active_session_id,
+                    &mut (),
+                    now_tick,
+                );
+            }
             self.fold_prompt_transient(false);
-            self.input_len = 0;
             self.last_cmd_ok = false;
             self.push_status_line(UI_CONSOLE_CANCEL_MSG, PAL_TOK_ERROR);
             self.advance_to_new_prompt();
             return ConsoleLoopEvent::CancelDispatched;
         }
-        if ev.keycode == KEY_F2 {
-            self.predict_mode = self.predict_mode.toggle();
+        if ev.keycode == KEY_ESC {
+            if !matches!(self.draft.drawer, ActiveDrawer::None)
+                || self.predict_mode == PredictionViewMode::ListView
+            {
+                self.draft.drawer = ActiveDrawer::None;
+                self.predict_mode = PredictionViewMode::Inline;
+                self.redraw_active_prompt();
+                return ConsoleLoopEvent::Edited;
+            }
+            return ConsoleLoopEvent::NoOp;
+        }
+        if ev.keycode == KEY_F1 {
+            self.draft.drawer = if matches!(self.draft.drawer, ActiveDrawer::FieldHelp) {
+                ActiveDrawer::None
+            } else {
+                ActiveDrawer::FieldHelp
+            };
             self.redraw_active_prompt();
             return ConsoleLoopEvent::Edited;
         }
+        if ev.keycode == KEY_F2 {
+            self.predict_mode = self.predict_mode.toggle();
+            self.refresh_candidate_drawer();
+            self.redraw_active_prompt();
+            return ConsoleLoopEvent::Edited;
+        }
+        if ev.keycode == KEY_LEFT {
+            if self.draft.move_left() {
+                self.redraw_active_prompt();
+                return ConsoleLoopEvent::Edited;
+            }
+            return ConsoleLoopEvent::NoOp;
+        }
         if ev.keycode == KEY_RIGHT {
-            if self.input_len == 0 {
+            if self.draft.cursor < self.draft.len {
+                let _ = self.draft.move_right();
+                self.redraw_active_prompt();
+                return ConsoleLoopEvent::Edited;
+            }
+            if self.draft.len == 0 {
                 return ConsoleLoopEvent::NoOp;
             }
             let pred = compute_predictions(
-                self.input_str(),
+                self.draft.as_str(),
                 &self.catalog,
                 &self.history,
                 self.principal_max_tier,
                 self.held_rights,
             );
-            let suf = pred.ghost_suffix().as_bytes();
-            let avail = MAX_CONSOLE_LINE_BYTES.saturating_sub(self.input_len);
-            let n = suf.len().min(avail);
+            let n = self.draft.append_suffix(pred.ghost_suffix());
             if n > 0 {
-                self.input_buf[self.input_len..self.input_len + n].copy_from_slice(&suf[..n]);
-                self.input_len += n;
+                self.refresh_candidate_drawer();
                 self.redraw_active_prompt();
                 return ConsoleLoopEvent::Completed(1);
             }
             return ConsoleLoopEvent::NoOp;
         }
         if ev.keycode == KEY_UP || ev.keycode == KEY_DOWN {
+            if self.draft.move_candidate_selection(ev.keycode == KEY_UP) {
+                self.redraw_active_prompt();
+                return ConsoleLoopEvent::Edited;
+            }
             return self.navigate_history(ev.keycode == KEY_UP);
         }
         if ev.keycode == KEY_BACKSPACE {
-            if self.input_len > 0 {
-                self.input_len -= 1;
-            }
+            let _ = self.draft.backspace_scalar();
             self.history_nav = None;
+            self.refresh_candidate_drawer();
             self.redraw_active_prompt();
             return ConsoleLoopEvent::Edited;
         }
@@ -268,8 +357,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             let mut indices = [0u8; 16];
             let mut lcp = [0u8; 48];
             let mut copy = [0u8; MAX_CONSOLE_LINE_BYTES];
-            let plen = self.input_len;
-            copy[..plen].copy_from_slice(&self.input_buf[..plen]);
+            let plen = self.draft.len;
+            copy[..plen].copy_from_slice(&self.draft.buf[..plen]);
             let prefix = core::str::from_utf8(&copy[..plen]).unwrap_or("");
             let (n, lcp_len) = self.catalog.complete_with_lcp(
                 prefix,
@@ -279,136 +368,38 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 &mut lcp,
             );
             if n == 1 {
-                let copy_len = lcp_len.min(MAX_CONSOLE_LINE_BYTES);
-                self.input_buf[..copy_len].copy_from_slice(&lcp[..copy_len]);
-                self.input_len = copy_len;
+                let _ = self.draft.set_text(str_from_fixed(&lcp, lcp_len));
+                self.draft.drawer = ActiveDrawer::None;
                 self.redraw_active_prompt();
             } else if n > 1 {
-                // Multi-candidate Tab NEVER silently picks candidate 0: extend strictly to LCP
-                // and display the ListView drawer so the user explicitly disambiguates.
-                if lcp_len > self.input_len {
-                    let copy_len = lcp_len.min(MAX_CONSOLE_LINE_BYTES);
-                    self.input_buf[..copy_len].copy_from_slice(&lcp[..copy_len]);
-                    self.input_len = copy_len;
+                if lcp_len > self.draft.len {
+                    let _ = self.draft.set_text(str_from_fixed(&lcp, lcp_len));
                 }
                 self.predict_mode = PredictionViewMode::ListView;
+                self.refresh_candidate_drawer();
                 self.redraw_active_prompt();
             }
             return ConsoleLoopEvent::Completed(n);
         }
         if ev.keycode == KEY_ENTER || ev.utf8_scalar == u32::from(b'\n') {
-            return self.submit_line(now_tick);
+            if self.draft.apply_selected_candidate() {
+                self.predict_mode = PredictionViewMode::Inline;
+                self.redraw_active_prompt();
+                return ConsoleLoopEvent::Edited;
+            }
+            if self.draft.accept_staged_paste() {
+                self.redraw_active_prompt();
+                return ConsoleLoopEvent::Edited;
+            }
+            return self.submit_line(now_tick, false);
         }
-        if ev.utf8_scalar >= 0x20
-            && ev.utf8_scalar < 0x7F
-            && self.input_len < MAX_CONSOLE_LINE_BYTES
-        {
-            self.input_buf[self.input_len] = ev.utf8_scalar as u8;
-            self.input_len += 1;
+        if ev.utf8_scalar >= 0x20 && ev.utf8_scalar != 0x7F {
+            let _ = self.draft.insert_scalar(ev.utf8_scalar);
             self.history_nav = None;
+            self.refresh_candidate_drawer();
             self.redraw_active_prompt();
             return ConsoleLoopEvent::Edited;
         }
         ConsoleLoopEvent::NoOp
-    }
-
-    fn navigate_history(&mut self, up: bool) -> ConsoleLoopEvent {
-        let len = self.history.len();
-        if len == 0 {
-            return ConsoleLoopEvent::NoOp;
-        }
-        let next = match (self.history_nav, up) {
-            (None, true) => Some(len - 1),
-            (Some(i), true) => Some(i.saturating_sub(1)),
-            (Some(i), false) if i + 1 < len => Some(i + 1),
-            _ => None,
-        };
-        self.history_nav = next;
-        if let Some(idx) = next
-            && let Some(entry) = self.history.get(idx)
-        {
-            let b = entry.as_bytes();
-            let n = b.len().min(MAX_CONSOLE_LINE_BYTES);
-            self.input_buf[..n].copy_from_slice(&b[..n]);
-            self.input_len = n;
-        } else {
-            self.input_len = 0;
-        }
-        self.redraw_active_prompt();
-        ConsoleLoopEvent::Edited
-    }
-
-    fn submit_line(&mut self, now_tick: u64) -> ConsoleLoopEvent {
-        self.last_tick = now_tick;
-        if self.input_len == 0 {
-            return self.reject_parse_err(ConsoleParseError {
-                kind: ConsoleParseErrorKind::EmptyInput,
-                offset: 0,
-                len: 0,
-            });
-        }
-        let mut line_copy = [0u8; MAX_CONSOLE_LINE_BYTES];
-        let len = self.input_len;
-        line_copy[..len].copy_from_slice(&self.input_buf[..len]);
-        let line = str_from_fixed(&line_copy, len);
-
-        let parsed_pipe = match parse_plan9_pipeline(line) {
-            Ok(p) => p,
-            Err(err) => return self.reject_parse_err(err),
-        };
-        let source_line = line[..parsed_pipe.source_end].trim();
-
-        let mut inv = match parse_idl_command(source_line, &self.catalog, &mut self.wire_scratch) {
-            Ok(inv) => inv,
-            Err(err) => return self.reject_parse_err(err),
-        };
-
-        // Record history strictly AFTER parse validation succeeds (and never for sensitive lines).
-        if !line.is_empty() && !is_sensitive_history_line(line) {
-            self.history.record_redacted_head(inv.verb_name_str());
-        }
-
-        self.active_req_seq = self.active_req_seq.saturating_add(1).max(1);
-        inv.req_seq = self.active_req_seq;
-        self.stream_consumer.bind_request(inv.req_seq);
-
-        if let Some(prev_jid) = self.active_job_id.take() {
-            let _ = self.user_procmgr.finish_job(prev_jid, 0, now_tick);
-        }
-        let job_kind = if parsed_pipe.stages.is_empty() {
-            UserJobKind::INTERACTIVE_COMMAND
-        } else {
-            UserJobKind::TYPED_PIPELINE_GROUP
-        };
-        let req_tier = inv.required_tier.min(self.principal_max_tier);
-        let spec = UserJobSpawnSpec {
-            session_id: self.active_session_id,
-            group_id: 0,
-            kind: job_kind,
-            policy_flags: 0,
-            foreground: true,
-            target_user_domain: u32::from(DOMAIN_USER_PROCMGR),
-            requested_tier: req_tier,
-            requested_rights: 0,
-            mem_pages_quota: 4,
-            stage_count: 1u8.saturating_add(parsed_pipe.stages.stage_count() as u8),
-            label: inv.verb_name_str(),
-        };
-        self.active_job_id = self.user_procmgr.spawn_job(&spec, &mut (), now_tick).ok();
-        self.active_pipe_stages = if parsed_pipe.stages.is_empty() {
-            None
-        } else {
-            Some(parsed_pipe.stages)
-        };
-
-        self.fold_prompt_transient(true);
-        self.input_len = 0;
-        self.last_cmd_ok = true;
-
-        if self.try_handle_local_builtin(&inv, now_tick) {
-            return ConsoleLoopEvent::IdlDispatched(inv);
-        }
-        // All remote queries and T2 approval operations dispatch cleanly to Ring 1 `SYSD.ELF`.
-        ConsoleLoopEvent::IdlDispatched(inv)
     }
 }

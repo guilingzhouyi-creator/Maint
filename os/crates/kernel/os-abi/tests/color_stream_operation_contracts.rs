@@ -154,6 +154,29 @@ fn operation_enums_plan_fsm_and_catalog_projection_lcp() {
         PlanLifecyclePhase::Running as u8
     ));
     assert!(PLAN_LIFECYCLE_FSM.is_terminal(PlanLifecyclePhase::Stale as u8));
+    // Partial and NeedsRecovery permit forward per-target reconciliation while terminals stay absorbing.
+    assert!(!PLAN_LIFECYCLE_FSM.is_terminal(PlanLifecyclePhase::Partial as u8));
+    assert!(!PLAN_LIFECYCLE_FSM.is_terminal(PlanLifecyclePhase::NeedsRecovery as u8));
+    assert!(PLAN_LIFECYCLE_FSM.can_transition(
+        PlanLifecyclePhase::Partial as u8,
+        PlanLifecyclePhase::NeedsRecovery as u8
+    ));
+    assert!(PLAN_LIFECYCLE_FSM.can_transition(
+        PlanLifecyclePhase::Partial as u8,
+        PlanLifecyclePhase::Succeeded as u8
+    ));
+    assert!(PLAN_LIFECYCLE_FSM.can_transition(
+        PlanLifecyclePhase::NeedsRecovery as u8,
+        PlanLifecyclePhase::Succeeded as u8
+    ));
+    assert!(PLAN_LIFECYCLE_FSM.can_transition(
+        PlanLifecyclePhase::NeedsRecovery as u8,
+        PlanLifecyclePhase::Cancelled as u8
+    ));
+    assert!(!PLAN_LIFECYCLE_FSM.can_transition(
+        PlanLifecyclePhase::Partial as u8,
+        PlanLifecyclePhase::Running as u8
+    ));
 
     // Catalog projection view lookup + LCP multi-candidate completion.
     let mut view = CatalogProjectionView::<8>::new();

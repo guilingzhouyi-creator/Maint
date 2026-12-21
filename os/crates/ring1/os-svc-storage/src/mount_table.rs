@@ -161,6 +161,20 @@ impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
             .find(|v| v.occupied && v.online && v.volume_id == volume_id)
     }
 
+    #[must_use]
+    pub fn inspect_volume_by_id(&self, volume_id: u64) -> Option<&MemoryVolume> {
+        self.volumes
+            .iter()
+            .find(|v| v.occupied && v.volume_id == volume_id)
+    }
+
+    #[must_use]
+    pub fn has_active_mount(&self, mount_id: u64) -> bool {
+        self.mounts
+            .iter()
+            .any(|m| m.occupied && !m.draining && m.mount_id == mount_id)
+    }
+
     pub fn register_volume(
         &mut self,
         volume_id: u64,

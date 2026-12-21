@@ -12,6 +12,7 @@
 pub mod console;
 pub mod console_history;
 mod console_render;
+pub mod draft_drawer;
 pub mod headless_session;
 pub mod idl_parse;
 pub mod interactive_console;
@@ -24,6 +25,9 @@ pub mod syntax_predict;
 pub mod terminal_grid;
 pub mod user_iface;
 
+pub use draft_drawer::{
+    ActiveDrawer, DraftState, PasteOutcome, escape_display_text, is_bidi_override,
+};
 pub use headless_session::{ConsoleLoopEvent, HeadlessConsoleSession};
 pub use interactive_console::InteractiveConsole;
 pub use l0_renderer::{coalesce_dirty_rects, rasterize_l0_grid_diff};

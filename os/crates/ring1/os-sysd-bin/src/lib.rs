@@ -16,6 +16,7 @@ mod blk_persist;
 mod dispatch;
 mod modal;
 pub mod query_providers;
+mod reply_fmt;
 pub mod services;
 
 use os_abi::color_abi::ConsoleThemePreset;

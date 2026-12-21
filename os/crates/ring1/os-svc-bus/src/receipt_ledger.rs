@@ -10,6 +10,10 @@
 use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::{PLAN_LIFECYCLE_FSM, PlanLifecyclePhase};
 
+pub use crate::target_receipt::{
+    MAX_RECEIPT_TARGETS, TargetOutcome, TargetReceiptMask, TargetTransition,
+};
+
 /// Scoped idempotency key isolating retries by principal and operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct IdempotencyScopeKey {
@@ -32,6 +36,7 @@ pub struct ExecutionReceipt {
     pub failure_stage: u16,
     pub last_update_tick: u64,
     pub dedup_expires_tick: u64,
+    pub targets: TargetReceiptMask,
 }
 
 impl ExecutionReceipt {
@@ -52,6 +57,7 @@ impl ExecutionReceipt {
             failure_stage: 0,
             last_update_tick: 0,
             dedup_expires_tick: 0,
+            targets: TargetReceiptMask::empty(),
         }
     }
 }
@@ -171,6 +177,7 @@ impl<const CAP: usize> OperationReceiptLedger<CAP> {
             failure_stage: 0,
             last_update_tick: now_tick,
             dedup_expires_tick: now_tick.saturating_add(dedup_window_ticks.max(1)),
+            targets: TargetReceiptMask::empty(),
         };
         self.entries[slot] = rec;
         self.occupied_mask |= 1u64 << slot;
@@ -199,6 +206,82 @@ impl<const CAP: usize> OperationReceiptLedger<CAP> {
         }
         e.consumed_budget = e.consumed_budget.saturating_add(consumed_budget);
         e.failure_stage = failure_stage;
+        e.last_update_tick = now_tick;
+        Ok(*e)
+    }
+
+    /// Initialize bounded per-target tracking (`1..=16`) once before fanout dispatch begins.
+    pub fn init_targets(
+        &mut self,
+        receipt_id: u64,
+        target_count: u8,
+        now_tick: u64,
+    ) -> Result<ExecutionReceipt, KernelErrorCode> {
+        let idx = self
+            .find_by_id(receipt_id)
+            .ok_or(KernelErrorCode::ResourceNotFound)?;
+        let e = &mut self.entries[idx];
+        if e.targets.target_count != 0 || target_count == 0 {
+            return Err(KernelErrorCode::InvalidRequest);
+        }
+        e.targets = TargetReceiptMask::with_targets(target_count)?;
+        e.last_update_tick = now_tick;
+        Ok(*e)
+    }
+
+    /// Apply a monotonic per-target state transition (`VisibleCommitted` is strictly irreversible).
+    pub fn record_target_transition(
+        &mut self,
+        receipt_id: u64,
+        target_idx: u8,
+        tr: TargetTransition,
+        now_tick: u64,
+    ) -> Result<ExecutionReceipt, KernelErrorCode> {
+        let idx = self
+            .find_by_id(receipt_id)
+            .ok_or(KernelErrorCode::ResourceNotFound)?;
+        let e = &mut self.entries[idx];
+        e.targets.apply(target_idx, tr)?;
+        e.last_update_tick = now_tick;
+        Ok(*e)
+    }
+
+    /// Reconcile an `UnknownIndeterminate` target into its settled outcome during recovery.
+    pub fn reconcile_unknown_target(
+        &mut self,
+        receipt_id: u64,
+        target_idx: u8,
+        outcome: TargetOutcome,
+        now_tick: u64,
+    ) -> Result<ExecutionReceipt, KernelErrorCode> {
+        let idx = self
+            .find_by_id(receipt_id)
+            .ok_or(KernelErrorCode::ResourceNotFound)?;
+        let e = &mut self.entries[idx];
+        e.targets.reconcile_unknown(target_idx, outcome)?;
+        e.last_update_tick = now_tick;
+        Ok(*e)
+    }
+
+    /// Request cooperative cancellation strictly scoped to `caller_principal_id`.
+    /// Never overwrites any target already in `visible_committed_mask`.
+    pub fn request_cancel_for_principal(
+        &mut self,
+        caller_principal_id: u32,
+        receipt_id: u64,
+        now_tick: u64,
+    ) -> Result<ExecutionReceipt, KernelErrorCode> {
+        let idx = self
+            .find_by_id(receipt_id)
+            .ok_or(KernelErrorCode::ResourceNotFound)?;
+        if self.entries[idx].key.principal_id != caller_principal_id {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        let cur = self.entries[idx].phase;
+        let _ =
+            PLAN_LIFECYCLE_FSM.transition(cur as u8, PlanLifecyclePhase::CancelRequested as u8)?;
+        let e = &mut self.entries[idx];
+        e.phase = PlanLifecyclePhase::CancelRequested;
         e.last_update_tick = now_tick;
         Ok(*e)
     }

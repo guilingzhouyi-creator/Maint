@@ -10,6 +10,12 @@ const TELEM_MAGIC_CRC_SEED: u32 = Crc32cHasher::const_seed(&ABI_CONSOLE_PORTAL_M
 /// Flag on [`ConsoleIpcRequestV2::request_flags`] indicating the callee consumes a fresh
 /// Ring 0 `ConsoleLiveTelemetryV2` snapshot (replaces Ring 0 business-opcode hardcoding).
 pub const CONSOLE_IPC_FLAG_NEEDS_TELEMETRY: u16 = 1 << 0;
+/// Flag on [`ConsoleIpcRequestV2::request_flags`] requesting zero-side-effect `Preview` mode
+/// (mirrors `IDL_MSG_FLAG_PREVIEW`, strictly 0 business writes or mount mutations).
+pub const CONSOLE_IPC_FLAG_PREVIEW: u16 = 1 << 1;
+/// Flag on [`ConsoleIpcRequestV2::request_flags`] requesting scoped `CancelRequested` on an
+/// explicitly selected same-principal job/receipt (`Ctrl+C`).
+pub const CONSOLE_IPC_FLAG_CANCEL_JOB: u16 = 1 << 2;
 
 /// Syscall completion op code returned by CPL3 console to exit back to Ring 0 cleanly.
 pub const KERN_USER_EXIT_SYSCALL_OP: u64 = 0x5E1F_0001;

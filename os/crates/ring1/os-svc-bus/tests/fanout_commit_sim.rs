@@ -18,7 +18,8 @@ use os_svc_bus::graph::placement::snapshot::{
 use os_svc_bus::graph::placement::{ALGORITHM_ID, GridPoint, MAX_REPLICAS, Trunk};
 use os_svc_bus::graph::{TypedGraphEdge, TypedGraphNode, TypedOpGraph};
 use os_svc_bus::receipt_ledger::{
-    IdempotencyScopeKey, LedgerRegisterOutcome, OperationReceiptLedger,
+    IdempotencyScopeKey, LedgerRegisterOutcome, OperationReceiptLedger, TargetOutcome,
+    TargetTransition,
 };
 use os_svc_bus::stream_producer::{OutputStreamRing, StreamEmitSpec};
 use std::cell::Cell;
@@ -576,8 +577,8 @@ fn a4_sim_commit_boundaries_partial_failure_no_blind_resend_and_receipt_gap() {
     assert_eq!(tx_partial.delivery_counts.get(&2), Some(&1));
     assert_eq!(tx_partial.charged_logical_targets, 5);
 
-    // 5. Audit existing OperationReceiptLedger: single-phase scalar receipt cannot encode per-target
-    // partial state (e.g. node 2 committed + node 3 unknown), confirming the A4 production gap.
+    // 5. Stage Q5 OperationReceiptLedger per-target monotonic bitmaps + recoverable Partial FSM
+    // (closes FANOUT_ROADMAP Prerequisite #3 while keeping A3/A4/A5 production wiring BLOCKED).
     let mut ledger = OperationReceiptLedger::<8>::new();
     let key = IdempotencyScopeKey {
         principal_id: 1,
@@ -597,7 +598,6 @@ fn a4_sim_commit_boundaries_partial_failure_no_blind_resend_and_receipt_gap() {
         assert_eq!("replayed", "created");
         return;
     };
-    // Same key + same digest replays; different digest fails closed.
     assert!(matches!(
         must_ok!(ledger.register_or_dedup(
             key,
@@ -613,10 +613,31 @@ fn a4_sim_commit_boundaries_partial_failure_no_blind_resend_and_receipt_gap() {
         ledger.register_or_dedup(key, 3, [0xFF; 32], PlanLifecyclePhase::CommitReady, 12, 100),
         Err(Error::InvalidRequest)
     );
-    // Transition CommitReady -> Running -> Partial: receipt has only one scalar phase & budget
-    // (no per-target delivery/unknown reconciliation bitmask), and `Partial` is absorbing in FSM.
     let _running =
-        must_ok!(ledger.transition(rec.receipt_id, PlanLifecyclePhase::Running, 0, 0, 0, 13,));
+        must_ok!(ledger.transition(rec.receipt_id, PlanLifecyclePhase::Running, 0, 0, 0, 13));
+    let _init = must_ok!(ledger.init_targets(rec.receipt_id, 4, 13));
+    for idx in 0..4u8 {
+        let _ = must_ok!(ledger.record_target_transition(
+            rec.receipt_id,
+            idx,
+            TargetTransition::Reserved,
+            14,
+        ));
+    }
+    let _ = must_ok!(ledger.record_target_transition(
+        rec.receipt_id,
+        0,
+        TargetTransition::VisibleCommitted,
+        14,
+    ));
+    for idx in 1..4u8 {
+        let _ = must_ok!(ledger.record_target_transition(
+            rec.receipt_id,
+            idx,
+            TargetTransition::UnknownIndeterminate,
+            15,
+        ));
+    }
     let partial = must_ok!(ledger.transition(
         rec.receipt_id,
         PlanLifecyclePhase::Partial,
@@ -627,9 +648,52 @@ fn a4_sim_commit_boundaries_partial_failure_no_blind_resend_and_receipt_gap() {
     ));
     assert_eq!(partial.phase, PlanLifecyclePhase::Partial);
     assert_eq!(partial.consumed_budget, 5 * 256);
+    assert_eq!(partial.targets.visible_committed_mask, 0b0001);
+    assert_eq!(partial.targets.unknown_mask, 0b1110);
+    assert!(partial.targets.forbids_blind_whole_group_retry());
+    // Retry scheduler strictly excludes already-committed target 0!
+    assert_eq!(partial.targets.retryable_mask(), 0b1110);
+    // Late cancel/failure MUST NEVER overwrite target 0 (`VisibleCommitted`).
+    assert_eq!(
+        ledger.record_target_transition(rec.receipt_id, 0, TargetTransition::Cancelled, 16),
+        Err(Error::InvalidRequest)
+    );
+    assert_eq!(
+        ledger.reconcile_unknown_target(rec.receipt_id, 0, TargetOutcome::Failed, 16),
+        Err(Error::InvalidRequest)
+    );
+    // Blind jump back to Running is forbidden; reconciliation proceeds Partial -> NeedsRecovery -> Succeeded.
     assert!(
         ledger
-            .transition(rec.receipt_id, PlanLifecyclePhase::Succeeded, 0, 0, 0, 16,)
+            .transition(rec.receipt_id, PlanLifecyclePhase::Running, 0, 0, 0, 16)
+            .is_err()
+    );
+    let _recov = must_ok!(ledger.transition(
+        rec.receipt_id,
+        PlanLifecyclePhase::NeedsRecovery,
+        0,
+        0,
+        0,
+        17,
+    ));
+    for idx in 1..4u8 {
+        let _ = must_ok!(ledger.reconcile_unknown_target(
+            rec.receipt_id,
+            idx,
+            TargetOutcome::VisibleCommitted,
+            18,
+        ));
+    }
+    let done =
+        must_ok!(ledger.transition(rec.receipt_id, PlanLifecyclePhase::Succeeded, 0, 0, 0, 19,));
+    assert_eq!(done.targets.visible_committed_mask, 0b1111);
+    assert_eq!(done.targets.reconciled_mask, 0b1110);
+    assert!(done.targets.is_all_settled());
+    assert_eq!(done.targets.retryable_mask(), 0);
+    // Succeeded stays strictly absorbing.
+    assert!(
+        ledger
+            .transition(rec.receipt_id, PlanLifecyclePhase::Partial, 0, 0, 0, 20)
             .is_err()
     );
 }

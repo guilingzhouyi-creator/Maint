@@ -1,6 +1,7 @@
 //! Open zero-heap Ring 1 Service, Query, Handler, and T2 Action Executor port family
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, zero hardcoded dispatch tables).
 
+use os_abi::constants::IDL_MSG_FLAG_PREVIEW;
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlCellV2, IdlColumnDescV2, IdlResultTableV2};
 use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm};
@@ -55,10 +56,19 @@ pub struct HandlerContext<'a> {
     pub domain_id: u16,
     pub operation_id: u32,
     pub req_seq: u32,
+    pub request_flags: u16,
     pub peer: AuthenticatedPeer,
     pub now_tick: u64,
     pub policy_epoch: u64,
     pub wire_args: &'a [u8],
+}
+
+impl HandlerContext<'_> {
+    #[inline]
+    #[must_use]
+    pub const fn is_preview(&self) -> bool {
+        (self.request_flags & IDL_MSG_FLAG_PREVIEW) != 0
+    }
 }
 
 /// Verified approval permit binding supplied to a [`T2ActionExecutorPort`].
