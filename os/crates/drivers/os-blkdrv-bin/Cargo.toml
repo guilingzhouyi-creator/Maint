@@ -1,0 +1,16 @@
+[package]
+name = "os-blkdrv-bin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Isolated CPL3 VirtIO-blk 1.2 driver process ELF64 (EFI/OS/BLKDRV.ELF, CR3 #3 / ASID=3)"
+
+[lints]
+workspace = true
+
+[dependencies]
+os-abi = { workspace = true }
+os-arch-x86_64 = { workspace = true }
+os-drv-block = { workspace = true }
+os-user-rt = { workspace = true }

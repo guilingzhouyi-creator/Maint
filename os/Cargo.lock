@@ -139,6 +139,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-blkdrv-bin"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+ "os-arch-x86_64",
+ "os-drv-block",
+ "os-user-rt",
+]
+
+[[package]]
 name = "os-boot-uefi"
 version = "0.1.0"
 dependencies = [

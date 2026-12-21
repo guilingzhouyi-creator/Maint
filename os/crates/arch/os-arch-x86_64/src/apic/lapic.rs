@@ -88,6 +88,7 @@ impl LocalApic {
     ///
     /// # Safety
     /// Must execute at CPL0 after 8259 PIC is masked and IDT is loaded.
+    #[cold]
     #[cfg(target_os = "none")]
     pub unsafe fn init_hardware(&self) {
         let svr = LAPIC_SVR_SW_ENABLE | u32::from(LAPIC_SPURIOUS_VECTOR);
@@ -144,6 +145,7 @@ impl LocalApic {
     /// Must execute at CPL0 after `init_hardware()` with an interrupt gate installed on vector `0x20`.
     // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
     #[allow(clippy::unnecessary_safety_comment)]
+    #[cold]
     #[cfg(target_os = "none")]
     // SAFETY: Caller executes at CPL0 after `init_hardware()` with IDT vector `0x20` installed.
     pub unsafe fn configure_timer(&self, cfg: LapicTimerConfig) -> Result<(), KernelErrorCode> {

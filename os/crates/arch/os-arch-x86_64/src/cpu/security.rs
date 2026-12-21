@@ -39,6 +39,7 @@ pub const fn compute_cr4_security_bits(features: CpuFeatures) -> u64 {
 ///
 /// # Safety
 /// Must execute at CPL0 on an x86_64 CPU after verified W^X page tables are active in `CR3`.
+#[cold]
 #[cfg(target_os = "none")]
 pub unsafe fn enable_cpu_security_and_pat(features: CpuFeatures) -> CpuSecurityReport {
     let cr4_add = compute_cr4_security_bits(features);

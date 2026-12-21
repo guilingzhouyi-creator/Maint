@@ -62,8 +62,9 @@ fn check_user_alloc_isolation(
             if let Ok(raw) = fs::read_to_string(&cargo_p) {
                 let rel = rel_path(os_root, &cargo_p);
                 for (line, dep, _) in parse_normal_deps(&raw) {
-                    let allowed_sysd_rt = pkg == "os-sysd-bin" && dep == "os-user-rt";
-                    if (dep == "os-alloc" || dep == "os-user-rt") && !allowed_sysd_rt {
+                    let allowed_cpl3_rt = matches!(pkg.as_str(), "os-sysd-bin" | "os-blkdrv-bin")
+                        && dep == "os-user-rt";
+                    if (dep == "os-alloc" || dep == "os-user-rt") && !allowed_cpl3_rt {
                         out.push(GateViolation {
                             code: "OS_USER_ALLOC_ISOLATION",
                             file: rel.clone(),

@@ -10,6 +10,7 @@ use crate::cpu::msr::{
 ///
 /// # Safety
 /// Must execute at CPL0 during early x86_64 platform initialization before enabling interrupts.
+#[cold]
 #[cfg(target_os = "none")]
 pub unsafe fn remap_and_disable_8259_pic() {
     // SAFETY: Standard IBM PC/AT 8259A ICW1..ICW4 sequence + OCW1 full mask (`0xFF`) at CPL0.

@@ -15,6 +15,8 @@
 #[cfg(target_os = "uefi")]
 mod uefi_cpl3;
 #[cfg(target_os = "uefi")]
+mod uefi_cpl3_iso;
+#[cfg(target_os = "uefi")]
 mod uefi_fs;
 #[cfg(target_os = "uefi")]
 mod uefi_gop;
@@ -37,23 +39,23 @@ mod uefi_runtime {
     use os_abi::compositor_abi::InitUserProcessDescV2;
     use os_abi::constants::{
         ABI_BOOT_MAGIC, ABI_CRLF, ABI_FW_ATTEST_MAGIC, ABI_PAGE_BYTES, ABI_PAGE_SHIFT_4K,
-        ABI_VERSION, KERN_ARCH_X86_64, KERN_BOOT_FLAG_HAS_FRAMEBUFFER,
+        ABI_VERSION, KERN_ARCH_X86_64, KERN_BOOT_FLAG_HAS_BLKDRV, KERN_BOOT_FLAG_HAS_FRAMEBUFFER,
         KERN_BOOT_FLAG_HAS_INIT_CONSOLE, KERN_BOOT_FLAG_HAS_SYSD,
         KERN_BOOT_FLAG_INTERACTIVE_CONSOLE, KERN_BOOT_FLAG_SELFCHECK_EXIT,
         KERN_BOOT_FLAG_STRICT_ABI, KERN_BOOT_FLAG_ZERO_PTY, KERN_BOOT_INFO_ACPI_FALLBACK_OFF,
-        KERN_BOOT_INFO_ATTEST_OFF, KERN_BOOT_INFO_CMD_RING_OFF, KERN_BOOT_INFO_FB_OFF,
-        KERN_BOOT_INFO_INIT_OFF, KERN_BOOT_INFO_RING_TABLE_OFF, KERN_BOOT_INFO_ROOT_CNODE_OFF,
-        KERN_BOOT_INFO_SYSD_OFF, KERN_BOOT_INFO_TOPO_OFF, KERN_EXIT_CODE_ALLOC_FAIL,
-        KERN_EXIT_CODE_BOOT_PANIC, KERN_EXIT_CODE_BS_FAIL, KERN_EXIT_CODE_ELF_FAIL,
-        KERN_EXIT_CODE_EXIT_BS_FAIL, KERN_EXIT_CODE_FS_FAIL, KERN_EXIT_CODE_H0_FAIL,
-        KERN_EXIT_CODE_PT_AUDIT_FAIL, KERN_EXIT_CODE_PT_FAIL, KERN_HHDM_OFFSET, KERN_HW_CAP_ALL,
-        KERN_KERNEL_STACK_BASE_VA, KERN_KERNEL_STACK_GUARD_VA, KERN_KERNEL_STACK_PAGES,
-        KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE, KERN_QEMU_DEBUG_EXIT_PORT,
-        KERN_TAG_BOOT_ACPI_OK, KERN_TAG_BOOT_CONSOLE_LOADED, KERN_TAG_BOOT_ELF_LOADED,
-        KERN_TAG_BOOT_ERR_ALLOC, KERN_TAG_BOOT_ERR_BS, KERN_TAG_BOOT_ERR_ELF,
-        KERN_TAG_BOOT_ERR_EXIT, KERN_TAG_BOOT_ERR_FS, KERN_TAG_BOOT_ERR_PT,
-        KERN_TAG_BOOT_ERR_PT_AUDIT, KERN_TAG_BOOT_GOP_OK, KERN_TAG_BOOT_H0_FAIL,
-        KERN_TAG_BOOT_H0_OK, KERN_TAG_BOOT_PANIC, KERN_TAG_BOOT_PT_AUDITED,
+        KERN_BOOT_INFO_ATTEST_OFF, KERN_BOOT_INFO_BLKDRV_OFF, KERN_BOOT_INFO_CMD_RING_OFF,
+        KERN_BOOT_INFO_FB_OFF, KERN_BOOT_INFO_INIT_OFF, KERN_BOOT_INFO_RING_TABLE_OFF,
+        KERN_BOOT_INFO_ROOT_CNODE_OFF, KERN_BOOT_INFO_SYSD_OFF, KERN_BOOT_INFO_TOPO_OFF,
+        KERN_EXIT_CODE_ALLOC_FAIL, KERN_EXIT_CODE_BOOT_PANIC, KERN_EXIT_CODE_BS_FAIL,
+        KERN_EXIT_CODE_ELF_FAIL, KERN_EXIT_CODE_EXIT_BS_FAIL, KERN_EXIT_CODE_FS_FAIL,
+        KERN_EXIT_CODE_H0_FAIL, KERN_EXIT_CODE_PT_AUDIT_FAIL, KERN_EXIT_CODE_PT_FAIL,
+        KERN_HHDM_OFFSET, KERN_HW_CAP_ALL, KERN_KERNEL_STACK_BASE_VA, KERN_KERNEL_STACK_GUARD_VA,
+        KERN_KERNEL_STACK_PAGES, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE,
+        KERN_QEMU_DEBUG_EXIT_PORT, KERN_TAG_BOOT_ACPI_OK, KERN_TAG_BOOT_BLKDRV_LOADED,
+        KERN_TAG_BOOT_CONSOLE_LOADED, KERN_TAG_BOOT_ELF_LOADED, KERN_TAG_BOOT_ERR_ALLOC,
+        KERN_TAG_BOOT_ERR_BS, KERN_TAG_BOOT_ERR_ELF, KERN_TAG_BOOT_ERR_EXIT, KERN_TAG_BOOT_ERR_FS,
+        KERN_TAG_BOOT_ERR_PT, KERN_TAG_BOOT_ERR_PT_AUDIT, KERN_TAG_BOOT_GOP_OK,
+        KERN_TAG_BOOT_H0_FAIL, KERN_TAG_BOOT_H0_OK, KERN_TAG_BOOT_PANIC, KERN_TAG_BOOT_PT_AUDITED,
         KERN_TAG_BOOT_SYSD_LOADED, KERN_UEFI_DEFAULT_POLICY_LABEL,
     };
     use os_abi::crypto::sha256;
@@ -233,12 +235,16 @@ mod uefi_runtime {
                 if staged.console.is_some() {
                     serial.write_str(KERN_TAG_BOOT_CONSOLE_LOADED);
                 }
+                if staged.blkdrv.is_some() {
+                    serial.write_str(KERN_TAG_BOOT_BLKDRV_LOADED);
+                }
                 staged
             }
             Err(_) => fail_tag(&serial, KERN_TAG_BOOT_ERR_PT, KERN_EXIT_CODE_PT_FAIL),
         };
         let init_sysd_desc = dual_cpl3.sysd;
         let init_console_desc = dual_cpl3.console;
+        let init_blkdrv_desc = dual_cpl3.blkdrv;
         if audit_page_tables_strict(
             &sink,
             pml4_phys,
@@ -321,6 +327,9 @@ mod uefi_runtime {
         if init_sysd_desc.is_some() {
             boot_flags |= KERN_BOOT_FLAG_HAS_SYSD;
         }
+        if init_blkdrv_desc.is_some() {
+            boot_flags |= KERN_BOOT_FLAG_HAS_BLKDRV;
+        }
         let boot_info = KernelBootInfoV2 {
             magic: ABI_BOOT_MAGIC,
             abi_version: ABI_VERSION,
@@ -377,6 +386,12 @@ mod uefi_runtime {
                 core::ptr::write(
                     (boot_info_phys + KERN_BOOT_INFO_SYSD_OFF) as *mut InitUserProcessDescV2,
                     sysd_desc,
+                );
+            }
+            if let Some(blkdrv_desc) = init_blkdrv_desc {
+                core::ptr::write(
+                    (boot_info_phys + KERN_BOOT_INFO_BLKDRV_OFF) as *mut InitUserProcessDescV2,
+                    blkdrv_desc,
                 );
             }
         }

@@ -5,6 +5,7 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use os_abi::blkdrv_shm::{BLKDRV_SHM_DATA_OFF, BlkDrvPortalV2};
 use os_abi::catalog_view::CatalogProjectionView;
 use os_abi::compositor_abi::ConsoleShmPortalHeaderV2;
 use os_abi::console_shm::{
@@ -40,11 +41,13 @@ pub struct PortalRegions<'a> {
     pub ipc_reply: &'a mut ConsoleIpcReplyV2,
     pub catalog: &'a mut CatalogProjectionView<32>,
     pub surface: &'a mut [u32],
+    pub blkdrv_shm: Option<(&'a mut BlkDrvPortalV2, &'a mut [u8; 4096])>,
 }
 
 /// Validated zero-copy view over the CPL3 `ConsoleShmPortalV2` shared memory mapping.
 pub struct ConsoleShmPortalView {
     base_va: usize,
+    blkdrv_va: usize,
     header: ConsoleShmPortalHeaderV2,
 }
 
@@ -60,7 +63,20 @@ impl ConsoleShmPortalView {
         let header =
             unsafe { core::ptr::read_volatile(base_va as *const ConsoleShmPortalHeaderV2) };
         header.validate()?;
-        Ok(Self { base_va, header })
+        Ok(Self {
+            base_va,
+            blkdrv_va: 0,
+            header,
+        })
+    }
+
+    /// Attach Ring 1-only `BlkDrvPortalV2` SHM VA (`KERN_DRV_BLK_SHM_VA`) after Ring 0 confirms it is mapped.
+    pub fn attach_blkdrv_shm(&mut self, blkdrv_va: u64) -> Result<(), KernelErrorCode> {
+        if blkdrv_va == 0 || !blkdrv_va.is_multiple_of(4096) || blkdrv_va as usize == self.base_va {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        self.blkdrv_va = blkdrv_va as usize;
+        Ok(())
     }
 
     #[inline]
@@ -117,6 +133,14 @@ impl ConsoleShmPortalView {
                 ipc_reply: &mut *ipc_rep_ptr,
                 catalog: &mut *cat_ptr,
                 surface: core::slice::from_raw_parts_mut(surf_ptr, surf_len),
+                blkdrv_shm: if self.blkdrv_va != 0 {
+                    Some((
+                        &mut *(self.blkdrv_va as *mut BlkDrvPortalV2),
+                        &mut *((self.blkdrv_va + BLKDRV_SHM_DATA_OFF) as *mut [u8; 4096]),
+                    ))
+                } else {
+                    None
+                },
             }
         };
         f(regions)

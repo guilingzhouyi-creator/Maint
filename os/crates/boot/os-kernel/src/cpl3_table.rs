@@ -1,0 +1,199 @@
+//! Generalized N-slot Ring 0 CPL3 process table (`Cpl3ProcessTable<8>`, `#![cfg(target_os = "none")]`).
+//!
+//! Slots:
+//! - Slot 0: Ring 1 `\EFI\OS\SYSD.ELF` (`CR3 #1 / ASID=1`, `ProcessRealm::GovernanceControl`, PID=1)
+//! - Slot 1: Ring 2 `\EFI\OS\CONSOLE.ELF` (`CR3 #2 / ASID=2`, `ProcessRealm::UserSession`, PID=2)
+//! - Slot 2: Isolated `\EFI\OS\BLKDRV.ELF` (`CR3 #3 / ASID=3`, `ProcessRealm::DriverHost`, PID=3)
+//! - Slots 3..7: Reserved for future isolated user-space driver domains (Net/GPU/USB).
+
+#![cfg(target_os = "none")]
+
+use os_abi::compositor_abi::InitUserProcessDescV2;
+use os_abi::constants::KERN_USER_RFLAGS_IRQ_ENABLED;
+use os_abi::operation_abi::ProcessRealm;
+use os_arch_x86_64::cpu::{PerCpuArea, USER_CS_SEL, USER_DS_SEL, write_cr3_with_pcid};
+use os_arch_x86_64::trap::{TRAP_VECTOR_SYSCALL_SWITCH, TrapFrame};
+
+pub const MAX_CPL3_SLOTS: usize = 8;
+pub const SLOT_SYSD: usize = 0;
+pub const SLOT_CONSOLE: usize = 1;
+pub const SLOT_BLKDRV: usize = 2;
+
+#[repr(u8)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Cpl3SlotState {
+    Empty = 0,
+    Runnable = 1,
+    Crashed = 2,
+    Quarantined = 3,
+}
+
+#[derive(Clone, Copy)]
+pub struct Cpl3ProcessSlot {
+    pub state: Cpl3SlotState,
+    pub pml4_phys: u64,
+    pub entry_vaddr: u64,
+    pub stack_top_vaddr: u64,
+    pub shm_portal_vaddr: u64,
+    pub asid: u16,
+    pub pid: u16,
+    pub domain_id: u32,
+    pub realm: u8,
+}
+
+pub const EMPTY_SLOT: Cpl3ProcessSlot = Cpl3ProcessSlot {
+    state: Cpl3SlotState::Empty,
+    pml4_phys: 0,
+    entry_vaddr: 0,
+    stack_top_vaddr: 0,
+    shm_portal_vaddr: 0,
+    asid: 0,
+    pid: 0,
+    domain_id: 0,
+    realm: 0,
+};
+
+pub struct Cpl3ProcessTable<const N: usize = MAX_CPL3_SLOTS> {
+    pub active: bool,
+    pub pcid_enabled: bool,
+    pub flush_slot_mask: u8,
+    pub active_slot: usize,
+    pub kernel_pml4_phys: u64,
+    pub slots: [Cpl3ProcessSlot; N],
+    pub saved_frames: [TrapFrame; N],
+    pub ring2_wait_polls: u32,
+    pub ring2_slice_ticks: u32,
+    pub logged_escalation_blocked: bool,
+    pub logged_watchdog_ok: bool,
+    pub logged_timer_preempt_ok: bool,
+}
+
+impl<const N: usize> Cpl3ProcessTable<N> {
+    pub const fn new_empty() -> Self {
+        Self {
+            active: false,
+            pcid_enabled: false,
+            flush_slot_mask: 0,
+            active_slot: SLOT_SYSD,
+            kernel_pml4_phys: 0,
+            slots: [EMPTY_SLOT; N],
+            saved_frames: [TrapFrame::ZERO; N],
+            ring2_wait_polls: 0,
+            ring2_slice_ticks: 0,
+            logged_escalation_blocked: false,
+            logged_watchdog_ok: false,
+            logged_timer_preempt_ok: false,
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn install_slot(
+        &mut self,
+        idx: usize,
+        d: &InitUserProcessDescV2,
+        default_id: u8,
+        default_realm: ProcessRealm,
+        initial_state: Cpl3SlotState,
+    ) {
+        if idx < N {
+            self.slots[idx] = slot_from_desc(d, default_id, default_realm, initial_state);
+            self.saved_frames[idx] = initial_user_frame(&self.slots[idx]);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub fn reset_slot_frame(&mut self, idx: usize, new_state: Cpl3SlotState) {
+        if idx < N && self.slots[idx].pml4_phys != 0 {
+            self.slots[idx].state = new_state;
+            self.saved_frames[idx] = initial_user_frame(&self.slots[idx]);
+            self.flush_slot_mask |= 1u8 << (idx as u8);
+        }
+    }
+
+    #[inline(never)]
+    pub fn activate_slot(
+        &mut self,
+        frame: &mut TrapFrame,
+        next_slot: usize,
+        wake_rax: Option<u64>,
+        percpu: &mut PerCpuArea,
+    ) {
+        self.active_slot = next_slot;
+        self.ring2_slice_ticks = 0;
+        let target = self.slots[next_slot];
+        stamp_percpu_slot(percpu, &target);
+        let slot_bit = 1u8 << (next_slot as u8);
+        let no_flush = (self.flush_slot_mask & slot_bit) == 0;
+        self.flush_slot_mask &= !slot_bit;
+        // SAFETY: `target.pml4_phys` was W^X audited by `os-boot-uefi` with shared higher-half kernel;
+        // `CR4.PCIDE` was activated by `enable_cpu_security_and_pat` whenever `self.pcid_enabled` is true.
+        unsafe {
+            let pcid = if self.pcid_enabled { target.asid } else { 0 };
+            write_cr3_with_pcid(target.pml4_phys, pcid, self.pcid_enabled && no_flush);
+        }
+        *frame = self.saved_frames[next_slot];
+        if let Some(v) = wake_rax {
+            frame.rax = v;
+        }
+        frame.vector = TRAP_VECTOR_SYSCALL_SWITCH;
+    }
+
+    #[inline(never)]
+    pub fn switch_to_slot(
+        &mut self,
+        frame: &mut TrapFrame,
+        next_slot: usize,
+        wake_rax: Option<u64>,
+        percpu: &mut PerCpuArea,
+    ) {
+        let cur = self.active_slot;
+        self.saved_frames[cur] = *frame;
+        self.activate_slot(frame, next_slot, wake_rax, percpu);
+    }
+}
+
+pub const fn initial_user_frame(slot: &Cpl3ProcessSlot) -> TrapFrame {
+    TrapFrame {
+        rdi: slot.shm_portal_vaddr,
+        vector: TRAP_VECTOR_SYSCALL_SWITCH,
+        rip: slot.entry_vaddr,
+        cs: USER_CS_SEL as u64,
+        rflags: KERN_USER_RFLAGS_IRQ_ENABLED,
+        rsp: slot.stack_top_vaddr,
+        ss: USER_DS_SEL as u64,
+        ..TrapFrame::ZERO
+    }
+}
+
+pub fn stamp_percpu_slot(percpu: &mut PerCpuArea, slot: &Cpl3ProcessSlot) {
+    percpu.active_pml4_phys = slot.pml4_phys;
+    percpu.active_asid = slot.asid;
+    percpu.active_pid = slot.pid;
+    percpu.active_realm = slot.realm;
+    percpu.active_domain_id = slot.domain_id;
+}
+
+pub fn slot_from_desc(
+    d: &InitUserProcessDescV2,
+    default_id: u8,
+    default_realm: ProcessRealm,
+    initial_state: Cpl3SlotState,
+) -> Cpl3ProcessSlot {
+    Cpl3ProcessSlot {
+        state: initial_state,
+        pml4_phys: d.page_table_root_phys,
+        entry_vaddr: d.entry_vaddr,
+        stack_top_vaddr: d.stack_top_vaddr,
+        shm_portal_vaddr: d.shm_portal_vaddr,
+        asid: if d.asid != 0 {
+            d.asid
+        } else {
+            u16::from(default_id)
+        },
+        pid: u16::from(if d.pid != 0 { d.pid } else { default_id }),
+        domain_id: d.domain_id,
+        realm: ProcessRealm::from_u8(d.realm).unwrap_or(default_realm) as u8,
+    }
+}

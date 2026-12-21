@@ -169,6 +169,34 @@ fn ipc_leases_pinning_realm_policy_and_terminal_anchor_teardown() {
         SyscallRealmPolicy::authorize_power_halt(ProcessRealm::GovernanceControl),
         Ok(())
     );
+    // Isolated DriverHost (CR3 #3) can ONLY ClockRead/UserWaitNotify/IrqAckWait — zero escalation.
+    for forbidden in [
+        ClosedSyscallOp::DriverGrantBind,
+        ClosedSyscallOp::DriverDmaControl,
+        ClosedSyscallOp::ServiceBindChannel,
+        ClosedSyscallOp::SurfaceCommitOp,
+        ClosedSyscallOp::IdlChannelCall,
+        ClosedSyscallOp::AuditDrain,
+        ClosedSyscallOp::ProcLifecycleOp,
+    ] {
+        assert_eq!(
+            SyscallRealmPolicy::authorize_syscall(ProcessRealm::DriverHost, forbidden, None, false),
+            Err(KernelErrorCode::PermissionDenied)
+        );
+    }
+    assert_eq!(
+        SyscallRealmPolicy::authorize_syscall(
+            ProcessRealm::DriverHost,
+            ClosedSyscallOp::UserWaitNotify,
+            None,
+            false
+        ),
+        Ok(())
+    );
+    assert_eq!(
+        SyscallRealmPolicy::authorize_power_halt(ProcessRealm::DriverHost),
+        Err(KernelErrorCode::PermissionDenied)
+    );
     assert!(
         SyscallRealmPolicy::emit_violation_upcall(
             &mut upcalls,

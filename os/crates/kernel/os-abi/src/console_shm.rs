@@ -25,6 +25,7 @@ pub const SYSD_WAKE_IDL_REQUEST: u64 = 1;
 pub const SYSD_WAKE_RING2_EXITED: u64 = 2;
 pub const SYSD_WAKE_RING2_FAULTED: u64 = 3;
 pub const SYSD_WAKE_WATCHDOG_TICK: u64 = 4;
+pub const SYSD_WAKE_DRIVER_FAULT: u64 = 5;
 
 /// Compact inline stream chunk (`64 B` header + `128 B` sanitized UTF-8 row line = `192 B`).
 #[repr(C, align(64))]

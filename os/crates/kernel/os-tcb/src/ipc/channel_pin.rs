@@ -28,6 +28,14 @@ impl SyscallRealmPolicy {
         target_realm: Option<ProcessRealm>,
         is_focus_switch: bool,
     ) -> Result<(), KernelErrorCode> {
+        if matches!(caller_realm, ProcessRealm::DriverHost) {
+            return match op {
+                ClosedSyscallOp::ClockRead
+                | ClosedSyscallOp::UserWaitNotify
+                | ClosedSyscallOp::IrqAckWait => Ok(()),
+                _ => Err(KernelErrorCode::PermissionDenied),
+            };
+        }
         if !caller_realm.is_ring2_user() {
             return Ok(());
         }

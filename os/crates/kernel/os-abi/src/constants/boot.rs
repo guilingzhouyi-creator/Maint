@@ -33,7 +33,9 @@ pub const KERN_BOOT_FLAG_HAS_FRAMEBUFFER: u64 = 1 << 5;
 pub const KERN_BOOT_FLAG_HAS_INIT_CONSOLE: u64 = 1 << 6;
 /// Indicates a measured Ring 1 CPL3 system daemon (`\EFI\OS\SYSD.ELF`) is attached at `KERN_BOOT_INFO_SYSD_OFF`.
 pub const KERN_BOOT_FLAG_HAS_SYSD: u64 = 1 << 7;
-pub const KERN_BOOT_FLAG_ALL: u64 = 0x00FF;
+/// Indicates a measured isolated CPL3 block driver (`\EFI\OS\BLKDRV.ELF`) is attached at `KERN_BOOT_INFO_BLKDRV_OFF`.
+pub const KERN_BOOT_FLAG_HAS_BLKDRV: u64 = 1 << 8;
+pub const KERN_BOOT_FLAG_ALL: u64 = 0x01FF;
 
 pub const KERN_FW_ATTEST_FLAG_ALL: u32 = 0x7;
 pub const KERN_HW_CAP_IOMMU: u32 = 1 << 0;
@@ -85,6 +87,22 @@ pub const KERN_USER_CONSOLE_STACK_PAGES: usize = 48;
 pub const KERN_USER_CONSOLE_STACK_TOP_VA: u64 = KERN_USER_CONSOLE_STACK_BASE_VA
     + (KERN_USER_CONSOLE_STACK_PAGES as u64 * ABI_PAGE_BYTES_U64)
     - 16;
+
+/// Lower-half isolated CPL3 block driver layout (`\EFI\OS\BLKDRV.ELF`, `CR3 #3 / ASID=3`).
+pub const KERN_DRV_BLK_BASE_VA: u64 = 0x0000_0080_0070_0000;
+pub const KERN_DRV_BLK_MAX_IMAGE_BYTES: usize = 256 * 1024;
+pub const KERN_DRV_BLK_STACK_GUARD_VA: u64 = 0x0000_0080_0078_0000;
+pub const KERN_DRV_BLK_STACK_BASE_VA: u64 = 0x0000_0080_0078_1000;
+pub const KERN_DRV_BLK_STACK_PAGES: usize = 32;
+pub const KERN_DRV_BLK_STACK_TOP_VA: u64 =
+    KERN_DRV_BLK_STACK_BASE_VA + (KERN_DRV_BLK_STACK_PAGES as u64 * ABI_PAGE_BYTES_U64) - 16;
+/// Dedicated 8 KiB SHM mailbox mapped ONLY into `SYSD.ELF` and `BLKDRV.ELF` (unmapped in Ring 2).
+pub const KERN_DRV_BLK_SHM_VA: u64 = 0x0000_0080_0090_0000;
+/// Ring 0-granted UC+NX VirtIO BAR MMIO aperture mapped ONLY into `BLKDRV.ELF` while bound.
+pub const KERN_DRV_BLK_BAR_VA: u64 = 0x0000_0080_00A0_0000;
+/// Ring 0-granted 8 KiB RW+NX DMA Split-Virtqueue + bounce pages mapped ONLY into `BLKDRV.ELF`.
+pub const KERN_DRV_BLK_DMA_VA: u64 = 0x0000_0080_00B0_0000;
+
 pub const KERN_USER_CONSOLE_SHM_VA: u64 = 0x0000_0080_0100_0000;
 pub const KERN_CONSOLE_SHM_HEARTBEAT_OFF: usize = 128;
 pub const KERN_CONSOLE_SHM_DIRTY_BATCH_OFF: usize = 256;
@@ -111,6 +129,7 @@ pub const KERN_BOOT_INFO_CMD_RING_OFF: u64 = 2560;
 pub const KERN_BOOT_INFO_FB_OFF: u64 = 3072;
 pub const KERN_BOOT_INFO_INIT_OFF: u64 = 3328;
 pub const KERN_BOOT_INFO_SYSD_OFF: u64 = 3456;
+pub const KERN_BOOT_INFO_BLKDRV_OFF: u64 = 3584;
 
 /// QEMU `isa-debug-exit` I/O port (`iobase=0xf4,iosize=0x04`) and deterministic exit codes.
 /// Note: QEMU computes process exit code as `(value << 1) | 1` (`0x10` -> `33`).

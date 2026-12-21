@@ -50,17 +50,21 @@ jobs:
       - name: Check bare-metal x86_64-unknown-none compilation and ELF64 W^X link
         run: |
           cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
-            -p os-abi -p os-tcb -p os-arch-x86_64 -p os-svc-bus -p os-svc-governance -p os-svc-storage -p os-svc-rescue -p os-boot-uefi -p os-kernel -p os-sysd-bin -p os-console-bin --lib -- -D warnings
+            -p os-abi -p os-tcb -p os-arch-x86_64 -p os-svc-bus -p os-svc-governance -p os-svc-storage -p os-svc-rescue -p os-boot-uefi -p os-kernel -p os-sysd-bin -p os-console-bin -p os-blkdrv-bin --lib -- -D warnings
           cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
             -p os-sysd-bin --bin os-sysd-bin -- -D warnings
           cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
             -p os-console-bin --bin os-console-bin -- -D warnings
+          cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --no-default-features \
+            -p os-blkdrv-bin --bin os-blkdrv-bin -- -D warnings
           cargo rustc --manifest-path os/Cargo.toml --release --target x86_64-unknown-none \
             -p os-kernel --bin os-kernel -- -C code-model=kernel -C relocation-model=static
           cargo build --manifest-path os/Cargo.toml --release --target x86_64-unknown-none \
             -p os-sysd-bin --bin os-sysd-bin
           cargo build --manifest-path os/Cargo.toml --release --target x86_64-unknown-none \
             -p os-console-bin --bin os-console-bin
+          cargo build --manifest-path os/Cargo.toml --release --target x86_64-unknown-none \
+            -p os-blkdrv-bin --bin os-blkdrv-bin
 
       - name: Build UEFI x86_64-unknown-uefi PE32+ loader and stage0 smoke
         run: |

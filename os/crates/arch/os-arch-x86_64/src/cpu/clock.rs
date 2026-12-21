@@ -29,6 +29,7 @@ pub struct TimerQuantumConfig {
 
 impl CpuClockInfo {
     /// Query `CPUID` timing leaves (`0x4000_0010`, `0x15`, `0x16`) with zero `unsafe`.
+    #[cold]
     #[must_use]
     pub fn detect(features: CpuFeatures) -> Self {
         let mut info = Self {

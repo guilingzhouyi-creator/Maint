@@ -191,7 +191,14 @@ fn is_allowed_host_core_crate(dep: &str) -> bool {
 fn is_allowed_dep_in_dag(tier: &str, pkg: &str, dep: &str) -> bool {
     match tier {
         "kernel" => pkg != "os-abi" && dep == "os-abi",
-        "arch" | "drivers" | "user" => dep == "os-abi",
+        "arch" | "user" => dep == "os-abi",
+        "drivers" => match pkg {
+            "os-blkdrv-bin" => matches!(
+                dep,
+                "os-abi" | "os-drv-block" | "os-user-rt" | "os-arch-x86_64"
+            ),
+            _ => dep == "os-abi",
+        },
         "boot" => matches!(dep, "os-abi" | "os-tcb" | "os-arch-x86_64"),
         "ring1" => match pkg {
             "os-svc-governance" => dep == "os-abi" || is_allowed_host_core_crate(dep),

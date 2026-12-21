@@ -30,7 +30,7 @@ use os_arch_x86_64::trap::{
 use os_arch_x86_64::{Uart16550, X86_64Arch};
 use os_kernel::ClosedSyscallOp;
 
-use crate::{console_bridge, dual_cpl3};
+use crate::dual_cpl3;
 
 #[repr(C, align(16))]
 struct AlignedStack<const N: usize>([u8; N]);
@@ -100,22 +100,6 @@ fn baremetal_syscall_handler(frame: &mut TrapFrame) {
         frame.rax = tsc.max(1);
         return;
     }
-    if op == ClosedSyscallOp::SurfaceCommitOp as u64 {
-        frame.rax = console_bridge::handle_surface_commit(frame.rdi);
-        return;
-    }
-    if op == ClosedSyscallOp::InputQueueOp as u64 {
-        frame.rax = console_bridge::handle_input_focus_bump(frame.rdi);
-        return;
-    }
-    if op == ClosedSyscallOp::IdlChannelCall as u64 {
-        frame.rax = console_bridge::handle_idl_query(frame.rdi as u16, frame.rsi as u32);
-        return;
-    }
-    if op == ClosedSyscallOp::UserWaitNotify as u64 {
-        frame.rax = console_bridge::pump_input_events();
-        return;
-    }
     if op == CPL3_SELFTEST_OP_DONE || op == KERN_USER_EXIT_SYSCALL_OP {
         // SAFETY: Inside `os_arch_syscall_rust_entry` with active `PerCpuArea`.
         unsafe {
@@ -162,7 +146,7 @@ fn baremetal_trap_handler(frame: &mut TrapFrame) {
         }
         return;
     }
-    if dual_cpl3::try_recover_ring2_fault(frame, percpu) {
+    if dual_cpl3::contain_cpl3_fault(frame, percpu) {
         return;
     }
     unhandled_trap_halt(frame);
@@ -292,13 +276,15 @@ pub fn bringup_x86_64_and_verify_cpl3(
 pub unsafe fn launch_dual_cpl3(
     sysd_desc: &InitUserProcessDescV2,
     console_desc: &InitUserProcessDescV2,
+    blkdrv_desc: Option<&InitUserProcessDescV2>,
 ) -> u64 {
     let kernel_pml4 = read_cr3_phys();
     let percpu_ptr = &raw mut BOOT_PERCPU;
-    // SAFETY: Single-BSP transition to audited Dual-CPL3 page tables.
+    // SAFETY: Single-BSP transition to audited Multi-CPL3 page tables.
     unsafe {
         let percpu = &mut *percpu_ptr;
-        if !dual_cpl3::prepare_dual_cpl3(kernel_pml4, sysd_desc, console_desc, percpu) {
+        if !dual_cpl3::prepare_dual_cpl3(kernel_pml4, sysd_desc, console_desc, blkdrv_desc, percpu)
+        {
             return u64::MAX;
         }
         let init_pcid = if CpuFeatures::detect().has_pcid() {
@@ -310,21 +296,18 @@ pub unsafe fn launch_dual_cpl3(
         if BOOT_LAPIC_READY {
             let lapic = &*(&raw const BOOT_LAPIC).cast::<LocalApic>();
             TIMER_ARMED = true;
-            let periodic = LapicTimerConfig::Periodic {
-                initial_count: TIMER_LAPIC_INIT,
-                divide_cfg: LAPIC_DIVIDE_BY_16,
-            };
-            if TIMER_USE_TSC_DEADLINE {
-                let next = core::arch::x86_64::_rdtsc().saturating_add(TIMER_TSC_DELTA);
-                if lapic
-                    .configure_timer(LapicTimerConfig::TscDeadline { target_tsc: next })
+            if !TIMER_USE_TSC_DEADLINE
+                || lapic
+                    .configure_timer(LapicTimerConfig::TscDeadline {
+                        target_tsc: core::arch::x86_64::_rdtsc().saturating_add(TIMER_TSC_DELTA),
+                    })
                     .is_err()
-                {
-                    TIMER_USE_TSC_DEADLINE = false;
-                    let _ = lapic.configure_timer(periodic);
-                }
-            } else {
-                let _ = lapic.configure_timer(periodic);
+            {
+                TIMER_USE_TSC_DEADLINE = false;
+                let _ = lapic.configure_timer(LapicTimerConfig::Periodic {
+                    initial_count: TIMER_LAPIC_INIT,
+                    divide_cfg: LAPIC_DIVIDE_BY_16,
+                });
             }
         }
         let exit_reason = enter_cpl3_user_process(

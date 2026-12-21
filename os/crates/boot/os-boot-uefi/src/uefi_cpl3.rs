@@ -1,33 +1,26 @@
-//! Dual-CPL3 measured ELF64 loader & isolated PML4 staging for Ring 1 `\EFI\OS\SYSD.ELF`
-//! (`CR3 #1 / ASID=1`) and Ring 2 `\EFI\OS\CONSOLE.ELF` (`CR3 #2 / ASID=2`).
-//!
-//! Hardware isolation invariants verified before `ExitBootServices`:
-//! - `SYSD.ELF` (`PML4 #1`) and `CONSOLE.ELF` (`PML4 #2`) share ONLY higher-half kernel `[256..512]`
-//!   (`PTE_USER=0`) and the validated `ConsoleShmPortalV2` window.
-//! - `SYSD.ELF` code/stack and `KERN_RING1_PRIVATE_VA` are strictly UNMAPPED in `CONSOLE.ELF` `PML4 #2`.
+//! Multi-CPL3 measured ELF64 loader & isolated PML4 staging for Ring 1 `\EFI\OS\SYSD.ELF`
+//! (`CR3 #1 / ASID=1`), Ring 2 `\EFI\OS\CONSOLE.ELF` (`CR3 #2 / ASID=2`), and optional isolated
+//! `\EFI\OS\BLKDRV.ELF` (`CR3 #3 / ASID=3`).
 
 use core::ffi::c_void;
 
-use os_abi::arch_port::PagePerms;
-use os_abi::boot_handoff::{ELF_PF_W, ELF_PF_X};
+use os_abi::blkdrv_shm::{BLKDRV_SHM_BYTES, BlkDrvPortalV2};
 use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::compositor_abi::{
     CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_INTERACTIVE, CONSOLE_PORTAL_FLAG_SELFCHECK,
-    ConsoleShmPortalHeaderV2, INIT_USER_FLAG_INTERACTIVE, INIT_USER_FLAG_SELFCHECK,
-    InitUserProcessDescV2,
+    ConsoleShmPortalHeaderV2, InitUserProcessDescV2,
 };
 use os_abi::constants::{
-    ABI_PAGE_BYTES, ABI_PAGE_BYTES_U64, DOMAIN_CONSOLE, DOMAIN_GOV, KERN_CAP_RIGHT_ALL,
+    ABI_PAGE_BYTES, DOMAIN_CONSOLE, DOMAIN_GOV, DOMAIN_STORAGE, KERN_CAP_RIGHT_ALL,
     KERN_CONSOLE_SHM_HEARTBEAT_OFF, KERN_CONSOLE_SHM_IDL_BUF_BYTES, KERN_CONSOLE_SHM_IDL_REP_OFF,
     KERN_CONSOLE_SHM_IDL_REQ_OFF, KERN_CONSOLE_SHM_INPUT_RING_OFF, KERN_CONSOLE_SHM_INPUT_SLOTS,
-    KERN_CONSOLE_SHM_SURFACE_OFF, KERN_HHDM_OFFSET, KERN_KERNEL_STACK_GUARD_VA,
-    KERN_PAGE_PERM_EXEC, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE, KERN_RING1_PRIVATE_PAGES,
-    KERN_RING1_PRIVATE_VA, KERN_RING1_SYSD_BASE_VA, KERN_RING1_SYSD_MAX_IMAGE_BYTES,
-    KERN_RING1_SYSD_STACK_BASE_VA, KERN_RING1_SYSD_STACK_GUARD_VA, KERN_RING1_SYSD_STACK_PAGES,
-    KERN_RING1_SYSD_STACK_TOP_VA, KERN_USER_CONSOLE_MAX_IMAGE_BYTES, KERN_USER_CONSOLE_SHM_VA,
-    KERN_USER_CONSOLE_STACK_BASE_VA, KERN_USER_CONSOLE_STACK_GUARD_VA,
-    KERN_USER_CONSOLE_STACK_PAGES, KERN_USER_CONSOLE_STACK_TOP_VA, SVC_TIER_MAX,
-    UI_PIXEL_FMT_BGRX8888,
+    KERN_CONSOLE_SHM_SURFACE_OFF, KERN_DRV_BLK_MAX_IMAGE_BYTES, KERN_DRV_BLK_STACK_BASE_VA,
+    KERN_DRV_BLK_STACK_GUARD_VA, KERN_DRV_BLK_STACK_PAGES, KERN_DRV_BLK_STACK_TOP_VA,
+    KERN_HHDM_OFFSET, KERN_RING1_SYSD_MAX_IMAGE_BYTES, KERN_RING1_SYSD_STACK_BASE_VA,
+    KERN_RING1_SYSD_STACK_GUARD_VA, KERN_RING1_SYSD_STACK_PAGES, KERN_RING1_SYSD_STACK_TOP_VA,
+    KERN_USER_CONSOLE_MAX_IMAGE_BYTES, KERN_USER_CONSOLE_SHM_VA, KERN_USER_CONSOLE_STACK_BASE_VA,
+    KERN_USER_CONSOLE_STACK_GUARD_VA, KERN_USER_CONSOLE_STACK_PAGES,
+    KERN_USER_CONSOLE_STACK_TOP_VA, SVC_TIER_MAX, UI_PIXEL_FMT_BGRX8888,
 };
 use os_abi::crypto::sha256;
 use os_abi::display_abi::BootFramebufferDescV2;
@@ -35,18 +28,21 @@ use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::ProcessRealm;
 use os_abi::stream_abi::StreamRenderHeartbeatV2;
 use os_boot_uefi::{
-    Elf64ParsedImage, PageFrameSink, PageTableBuilder, audit_page_tables_strict, lookup_leaf_pte,
+    PageFrameSink, PageTableBuilder, parse_and_validate_blkdrv_elf64,
     parse_and_validate_sysd_elf64, parse_and_validate_user_elf64,
 };
 
+pub(crate) use super::uefi_cpl3_iso::map_parsed_elf_segments;
+use super::uefi_cpl3_iso::{Cpl3BuildCtx, Cpl3ImageLayout, build_isolated_cpl3_desc};
 use super::uefi_fs::{
     EfiBootServices, alloc_zeroed_pages, ascii_to_utf16z, free_pages, read_esp_file,
 };
 
-/// Result of staging optional Ring 1 `SYSD.ELF` and Ring 2 `CONSOLE.ELF` in isolated PML4s.
+/// Result of staging optional Ring 1 `SYSD.ELF`, Ring 2 `CONSOLE.ELF`, and isolated `BLKDRV.ELF`.
 pub struct DualCpl3Staged {
     pub sysd: Option<InitUserProcessDescV2>,
     pub console: Option<InitUserProcessDescV2>,
+    pub blkdrv: Option<InitUserProcessDescV2>,
 }
 
 struct EspPagesGuard {
@@ -57,178 +53,16 @@ struct EspPagesGuard {
 
 impl Drop for EspPagesGuard {
     fn drop(&mut self) {
-        // SAFETY: `bs` is valid before `ExitBootServices` and `(phys, pages)` is our temporary ESP read buffer.
+        // SAFETY: `bs` is valid before `ExitBootServices` and `(phys, pages)` is our temporary ESP buffer.
         unsafe { free_pages(self.bs, self.phys, self.pages) };
     }
 }
 
-struct Cpl3ImageLayout {
-    stack_base_va: u64,
-    stack_top_va: u64,
-    stack_guard_va: u64,
-    stack_pages: usize,
-    domain_id: u32,
-    asid: u16,
-    realm: ProcessRealm,
-    pid: u8,
-    map_ring1_private: bool,
-}
-
-// ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
-#[allow(clippy::unnecessary_safety_comment)]
-// SAFETY: Caller guarantees `bs` is valid before `ExitBootServices` and `parsed` validated `elf_bytes`.
-#[inline(never)]
-pub(crate) unsafe fn map_parsed_elf_segments<S: PageFrameSink>(
-    bs: *mut EfiBootServices,
-    ptb: &mut PageTableBuilder<'_, S>,
-    elf_bytes: &[u8],
-    parsed: &Elf64ParsedImage,
-) -> Result<(), KernelErrorCode> {
-    for idx in 0..parsed.load_count {
-        let seg = parsed.load_segments[idx];
-        let file_off = parsed.file_offsets[idx] as usize;
-        let seg_va_base = seg.vaddr & !(ABI_PAGE_BYTES_U64 - 1);
-        let page_off = (seg.vaddr & (ABI_PAGE_BYTES_U64 - 1)) as usize;
-        let pages = page_off
-            .saturating_add(seg.mem_len as usize)
-            .div_ceil(ABI_PAGE_BYTES);
-        // SAFETY: Allocates dedicated zeroed 4 KiB pages for this W^X CPL3 ELF segment.
-        let seg_phys = unsafe { alloc_zeroed_pages(bs, pages, false)? };
-        let flen = seg.file_len as usize;
-        if flen > 0 {
-            // SAFETY: Bounds validated by ELF64 parser.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    elf_bytes.as_ptr().add(file_off),
-                    (seg_phys as *mut u8).add(page_off),
-                    flen,
-                );
-            }
-        }
-        let perms = if (seg.flags & ELF_PF_X) != 0 {
-            PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_EXEC)
-        } else if (seg.flags & ELF_PF_W) != 0 {
-            PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE)
-        } else {
-            PagePerms(KERN_PAGE_PERM_READ)
-        };
-        let _ = ptb.map_range_4k(
-            seg_va_base,
-            seg_phys,
-            (pages * ABI_PAGE_BYTES) as u64,
-            perms,
-        )?;
-    }
-    Ok(())
-}
-
-struct Cpl3BuildCtx {
-    kernel_pml4_phys: u64,
-    kernel_entry_vaddr: u64,
-    shm_phys: u64,
-    total_shm_bytes: u32,
-    interactive_mode: bool,
-}
-
-// ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
-#[allow(clippy::unnecessary_safety_comment)]
-// SAFETY: Caller guarantees `bs` is valid before `ExitBootServices` and `ctx` holds live boot mappings.
-#[inline(never)]
-unsafe fn build_isolated_cpl3_desc<S: PageFrameSink>(
-    bs: *mut EfiBootServices,
-    sink: &mut S,
-    ctx: &Cpl3BuildCtx,
-    elf_bytes: &[u8],
-    parsed: &Elf64ParsedImage,
-    layout: &Cpl3ImageLayout,
-) -> Result<InitUserProcessDescV2, KernelErrorCode> {
-    let image_sha256 = sha256(elf_bytes);
-    let rw_nx = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE);
-
-    let pml4_phys = {
-        let mut ptb = PageTableBuilder::clone_higher_half(sink, ctx.kernel_pml4_phys)?;
-        // SAFETY: `bs` is valid before `ExitBootServices`.
-        unsafe { map_parsed_elf_segments(bs, &mut ptb, elf_bytes, parsed)? };
-        // SAFETY: Allocate CPL3 stack leaving `stack_guard_va` unmapped.
-        let stack_phys = unsafe { alloc_zeroed_pages(bs, layout.stack_pages, false)? };
-        let _ = ptb.map_range_4k(
-            layout.stack_base_va,
-            stack_phys,
-            (layout.stack_pages * ABI_PAGE_BYTES) as u64,
-            rw_nx,
-        )?;
-        if layout.map_ring1_private {
-            // SAFETY: Allocate Ring 1 exclusive private governance/Layer-2 backing pages.
-            let priv_phys = unsafe { alloc_zeroed_pages(bs, KERN_RING1_PRIVATE_PAGES, false)? };
-            let _ = ptb.map_range_4k(
-                KERN_RING1_PRIVATE_VA,
-                priv_phys,
-                (KERN_RING1_PRIVATE_PAGES * ABI_PAGE_BYTES) as u64,
-                rw_nx,
-            )?;
-        }
-        let _ = ptb.map_range_4k(
-            KERN_USER_CONSOLE_SHM_VA,
-            ctx.shm_phys,
-            u64::from(ctx.total_shm_bytes),
-            rw_nx,
-        )?;
-        ptb.pml4_phys()
-    };
-
-    let _ = audit_page_tables_strict(
-        sink,
-        pml4_phys,
-        ctx.kernel_entry_vaddr,
-        KERN_KERNEL_STACK_GUARD_VA,
-    )?;
-    if lookup_leaf_pte(sink, pml4_phys, layout.stack_guard_va)?.is_some() {
-        return Err(KernelErrorCode::PermissionDenied);
-    }
-    if !layout.map_ring1_private {
-        // Hard boot-time proof: Ring 2 PML4 #2 NEVER maps SYSD.ELF or Ring 1 private pages!
-        if lookup_leaf_pte(sink, pml4_phys, KERN_RING1_PRIVATE_VA)?.is_some()
-            || lookup_leaf_pte(sink, pml4_phys, KERN_RING1_SYSD_BASE_VA)?.is_some()
-        {
-            return Err(KernelErrorCode::PermissionDenied);
-        }
-    }
-
-    let desc = InitUserProcessDescV2 {
-        magic: 0,
-        abi_version: 0,
-        flags: if ctx.interactive_mode {
-            INIT_USER_FLAG_INTERACTIVE
-        } else {
-            INIT_USER_FLAG_SELFCHECK
-        },
-        entry_vaddr: parsed.entry_vaddr,
-        stack_top_vaddr: layout.stack_top_va,
-        stack_guard_vaddr: layout.stack_guard_va,
-        shm_portal_vaddr: KERN_USER_CONSOLE_SHM_VA,
-        shm_portal_phys: ctx.shm_phys,
-        shm_total_bytes: ctx.total_shm_bytes,
-        image_bytes: elf_bytes.len() as u32,
-        domain_id: layout.domain_id,
-        reserved0: 0,
-        image_sha256,
-        page_table_root_phys: pml4_phys,
-        asid: layout.asid,
-        realm: layout.realm as u8,
-        pid: layout.pid,
-        reserved1: [0; 4],
-        crc32c: 0,
-    }
-    .seal();
-    desc.validate()?;
-    Ok(desc)
-}
-
-/// Stage shared `ConsoleShmPortalV2` into kernel HHDM, then load & isolate both Ring 1
-/// `\EFI\OS\SYSD.ELF` (`PML4 #1 / ASID=1`) and Ring 2 `\EFI\OS\CONSOLE.ELF` (`PML4 #2 / ASID=2`).
+/// Stage shared `ConsoleShmPortalV2` & optional `BlkDrvShm` into kernel HHDM, then load & isolate
+/// `SYSD.ELF` (`PML4 #1`), `CONSOLE.ELF` (`PML4 #2`), and optional `BLKDRV.ELF` (`PML4 #3`).
 ///
 /// # Safety
-/// Must be called before `ExitBootServices` after higher-half kernel/ACPI/FB mappings exist in `kernel_ptb`.
+/// Must be called before `ExitBootServices` after higher-half kernel/ACPI/FB mappings exist.
 // ALLOW_REASON: bare-metal UEFI staging helper passes explicit physical/UEFI descriptors without heap and satisfies `REV001_UNSAFE_SAFETY`.
 #[allow(clippy::too_many_arguments, clippy::unnecessary_safety_comment)]
 // SAFETY: Caller invokes before `ExitBootServices` after higher-half kernel/ACPI/FB mappings exist.
@@ -244,6 +78,7 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
 ) -> Result<DualCpl3Staged, KernelErrorCode> {
     const CONSOLE_PATH: [u16; 20] = ascii_to_utf16z(b"\\EFI\\OS\\CONSOLE.ELF");
     const SYSD_PATH: [u16; 17] = ascii_to_utf16z(b"\\EFI\\OS\\SYSD.ELF");
+    const BLKDRV_PATH: [u16; 19] = ascii_to_utf16z(b"\\EFI\\OS\\BLKDRV.ELF");
 
     let console_max_pages = KERN_USER_CONSOLE_MAX_IMAGE_BYTES / ABI_PAGE_BYTES;
     // SAFETY: Optional measured Ring 2 console binary read from ESP before ExitBootServices.
@@ -253,6 +88,7 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
         return Ok(DualCpl3Staged {
             sysd: None,
             console: None,
+            blkdrv: None,
         });
     };
     let _con_guard = EspPagesGuard {
@@ -276,13 +112,28 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
         Ok((s_phys, s_len)) => {
             // SAFETY: `read_esp_file` populated `s_len` bytes at `s_phys`.
             let s_bytes = unsafe { core::slice::from_raw_parts(s_phys as *const u8, s_len) };
-            let s_parsed = parse_and_validate_sysd_elf64(s_bytes)?;
-            Some((s_bytes, s_parsed))
+            Some((s_bytes, parse_and_validate_sysd_elf64(s_bytes)?))
         }
         Err(_) => None,
     };
 
-    // Allocate shared WB-RAM `ConsoleShmPortalV2` & map into kernel HHDM BEFORE cloning higher-half.
+    let blk_max_pages = KERN_DRV_BLK_MAX_IMAGE_BYTES / ABI_PAGE_BYTES;
+    // SAFETY: Optional isolated CPL3 block driver binary read from ESP before ExitBootServices.
+    let blk_page_info = unsafe { read_esp_file(image_handle, bs, &BLKDRV_PATH, blk_max_pages) };
+    let _blk_guard = blk_page_info.ok().map(|(b_phys, _)| EspPagesGuard {
+        bs,
+        phys: b_phys,
+        pages: blk_max_pages,
+    });
+    let blk_loaded = match blk_page_info {
+        Ok((b_phys, b_len)) => {
+            // SAFETY: `read_esp_file` populated `b_len` bytes at `b_phys`.
+            let b_bytes = unsafe { core::slice::from_raw_parts(b_phys as *const u8, b_len) };
+            Some((b_bytes, parse_and_validate_blkdrv_elf64(b_bytes)?))
+        }
+        Err(_) => None,
+    };
+
     let (fb_w, fb_h, fb_stride, px_fmt, surf_bytes, has_gop) = match gop_fb {
         Some(fb) => (
             fb.width,
@@ -307,14 +158,25 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
             .ok_or(KernelErrorCode::InvalidLength)?,
     )
     .map_err(|_| KernelErrorCode::InvalidLength)?;
-    // SAFETY: Allocate contiguous zeroed WB-RAM pages for `ConsoleShmPortalV2`.
+    // SAFETY: Allocate contiguous zeroed WB-RAM pages for `ConsoleShmPortalV2` & optional `BlkDrvShm`.
     let shm_phys = unsafe { alloc_zeroed_pages(bs, shm_pages, false)? };
+    let blkdrv_shm_phys = if blk_loaded.is_some() {
+        // SAFETY: Dedicated 2-page SHM mapped ONLY into `SYSD.ELF` & `BLKDRV.ELF` (never Ring 2).
+        let p = unsafe { alloc_zeroed_pages(bs, BLKDRV_SHM_BYTES / ABI_PAGE_BYTES, false)? };
+        // SAFETY: `p` is an exclusive zeroed 8 KiB physical region before ExitBootServices.
+        unsafe { core::ptr::write(p as *mut BlkDrvPortalV2, BlkDrvPortalV2::empty()) };
+        p
+    } else {
+        0
+    };
     {
         let mut kpt = PageTableBuilder::from_existing(sink, kernel_pml4_phys);
         kpt.ensure_hhdm_2m_range(KERN_HHDM_OFFSET, shm_phys, u64::from(total_shm_bytes))?;
+        if blkdrv_shm_phys != 0 {
+            kpt.ensure_hhdm_2m_range(KERN_HHDM_OFFSET, blkdrv_shm_phys, BLKDRV_SHM_BYTES as u64)?;
+        }
     }
 
-    // Derive session entropy from hardware RDTSC + measured kernel SHA-256 (zero hardcoded seeds).
     // SAFETY: `RDTSC` is architecturally available on x86_64 and has no memory side effects.
     let tsc = unsafe { core::arch::x86_64::_rdtsc() };
     let mut ent_in = [0u8; 40];
@@ -383,6 +245,7 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
         kernel_entry_vaddr,
         shm_phys,
         total_shm_bytes,
+        blkdrv_shm_phys,
         interactive_mode,
     };
 
@@ -397,6 +260,8 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
             realm: ProcessRealm::GovernanceControl,
             pid: 1,
             map_ring1_private: true,
+            map_console_shm: true,
+            map_blkdrv_shm: blkdrv_shm_phys != 0,
         };
         // SAFETY: `bs` valid; builds isolated Ring 1 PML4 #1.
         Some(unsafe {
@@ -416,14 +281,39 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
         realm: ProcessRealm::UserSession,
         pid: 2,
         map_ring1_private: false,
+        map_console_shm: true,
+        map_blkdrv_shm: false,
     };
-    // SAFETY: `bs` valid; builds isolated Ring 2 PML4 #2 (zero SYSD / Ring 1 private mappings!).
+    // SAFETY: `bs` valid; builds isolated Ring 2 PML4 #2 (zero SYSD/BLKDRV mappings!).
     let console_desc = unsafe {
         build_isolated_cpl3_desc(bs, sink, &build_ctx, con_bytes, &con_parsed, &con_layout)?
+    };
+
+    let blkdrv_desc = if let Some((b_bytes, b_parsed)) = blk_loaded {
+        let b_layout = Cpl3ImageLayout {
+            stack_base_va: KERN_DRV_BLK_STACK_BASE_VA,
+            stack_top_va: KERN_DRV_BLK_STACK_TOP_VA,
+            stack_guard_va: KERN_DRV_BLK_STACK_GUARD_VA,
+            stack_pages: KERN_DRV_BLK_STACK_PAGES,
+            domain_id: u32::from(DOMAIN_STORAGE),
+            asid: 3,
+            realm: ProcessRealm::DriverHost,
+            pid: 3,
+            map_ring1_private: false,
+            map_console_shm: false,
+            map_blkdrv_shm: true,
+        };
+        // SAFETY: `bs` valid; builds isolated CPL3 driver PML4 #3 (zero SYSD/CONSOLE mappings!).
+        Some(unsafe {
+            build_isolated_cpl3_desc(bs, sink, &build_ctx, b_bytes, &b_parsed, &b_layout)?
+        })
+    } else {
+        None
     };
 
     Ok(DualCpl3Staged {
         sysd: sysd_desc,
         console: Some(console_desc),
+        blkdrv: blkdrv_desc,
     })
 }

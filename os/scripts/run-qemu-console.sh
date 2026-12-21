@@ -23,21 +23,26 @@ BOOT_EFI="${OS_DIR}/target/x86_64-unknown-uefi/release/os-boot-uefi.efi"
 KERNEL_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-kernel"
 SYSD_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-sysd-bin"
 CONSOLE_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-console-bin"
+BLKDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-blkdrv-bin"
 
-if [[ ! -f "${BOOT_EFI}" || ! -f "${KERNEL_ELF}" || ! -f "${SYSD_ELF}" || ! -f "${CONSOLE_ELF}" ]]; then
-    echo "ERROR: Build release artifacts first (os-boot-uefi.efi, os-kernel, os-sysd-bin, os-console-bin)." >&2
+if [[ ! -f "${BOOT_EFI}" || ! -f "${KERNEL_ELF}" || ! -f "${SYSD_ELF}" || ! -f "${CONSOLE_ELF}" || ! -f "${BLKDRV_ELF}" ]]; then
+    echo "ERROR: Build release artifacts first (os-boot-uefi.efi, os-kernel, os-sysd-bin, os-console-bin, os-blkdrv-bin)." >&2
     exit 1
 fi
 
 stage_esp() {
     local esp_dir="$1"
     local boot_mode="$2"
+    local include_blkdrv="${3:-no}"
     rm -rf "${esp_dir}"
     mkdir -p "${esp_dir}/EFI/BOOT" "${esp_dir}/EFI/OS"
     cp "${BOOT_EFI}" "${esp_dir}/EFI/BOOT/BOOTX64.EFI"
     cp "${KERNEL_ELF}" "${esp_dir}/EFI/OS/KERNEL.ELF"
     cp "${SYSD_ELF}" "${esp_dir}/EFI/OS/SYSD.ELF"
     cp "${CONSOLE_ELF}" "${esp_dir}/EFI/OS/CONSOLE.ELF"
+    if [[ "${include_blkdrv}" == "yes" ]]; then
+        cp "${BLKDRV_ELF}" "${esp_dir}/EFI/OS/BLKDRV.ELF"
+    fi
     if [[ "${boot_mode}" == "INTERACTIVE" ]]; then
         printf "INTERACTIVE\n" > "${esp_dir}/EFI/OS/BOOTMODE.CFG"
     fi
@@ -251,21 +256,22 @@ finally:
         proc.kill()
 PY
 
-# Mode 4: Real Hardware Intel VT-d (GCMD.TE, caching-mode=on) + Modern VirtIO-blk Cold-Reboot Persistence
+# Mode 4 + Mode 5: Real Intel VT-d (GCMD.TE) + Isolated CPL3 BLKDRV.ELF (CR3 #3 / ASID=3)
+# Cold-Reboot Persistence (Boot #1 -> #2) + Injected #PF Containment & Auto-Restart (Boot #2 -> #3)
 ESP_M4="/tmp/nativeos-esp-ci-m4"
 DISK_M4="/tmp/nativeos-ci-m4-disk.img"
 LOG_M4_1="/tmp/nativeos-ci-m4-boot1.log"
 LOG_M4_2="/tmp/nativeos-ci-m4-boot2.log"
-stage_esp "${ESP_M4}" "SELFCHECK"
-rm -f "${DISK_M4}" "${LOG_M4_1}" "${LOG_M4_2}"
+LOG_M5_3="/tmp/nativeos-ci-m5-boot3.log"
+rm -f "${DISK_M4}" "${LOG_M4_1}" "${LOG_M4_2}" "${LOG_M5_3}"
 truncate -s 16M "${DISK_M4}"
 
-run_mode4_boot() {
+run_blkdrv_boot() {
     local boot_idx="$1"
     local log_file="$2"
-    local expected_persist="$3"
-    # Re-stage clean ESP per boot (never reuse QEMU vvfat rw dir across boots; DISK_M4 persists!)
-    stage_esp "${ESP_M4}" "SELFCHECK"
+    shift 2
+    # Re-stage clean ESP with BLKDRV.ELF per boot (DISK_M4 persists across cold reboots!)
+    stage_esp "${ESP_M4}" "SELFCHECK" "yes"
     set +e
     timeout 30 qemu-system-x86_64 \
         -machine q35 -cpu max -m 256M -vga std -display none \
@@ -279,26 +285,29 @@ run_mode4_boot() {
         -no-reboot
     local rc=$?
     set -e
-    echo "=== MODE 4 BOOT #${boot_idx} SERIAL LOG (rc=${rc}) ==="
+    echo "=== MODE 4/5 BOOT #${boot_idx} SERIAL LOG (rc=${rc}) ==="
     cat "${log_file}"
     if [[ "${rc}" -ne 33 ]]; then
-        echo "FAIL: Mode 4 Boot #${boot_idx} expected exit 33, got ${rc}" >&2
+        echo "FAIL: Mode 4/5 Boot #${boot_idx} expected exit 33, got ${rc}" >&2
         exit 1
     fi
     for marker in \
+        "OS_BOOT_UEFI_BLKDRV_LOADED" \
         "OS_KERNEL_ACPI_PCIE_OK" \
         "OS_KERNEL_VTD_DENY_OK" \
         "OS_KERNEL_VTD_DMA_ENFORCED_OK" \
-        "${expected_persist}" \
+        "OS_KERNEL_BLKDRV_BOUND_OK" \
         "OS_USER_CONSOLE_SELFCHECK_OK" \
-        "OS_KERNEL_LOOP_OK"; do
+        "OS_KERNEL_LOOP_OK" \
+        "$@"; do
         if ! grep -q "${marker}" "${log_file}"; then
-            echo "FAIL: Mode 4 Boot #${boot_idx} missing marker ${marker}" >&2
+            echo "FAIL: Mode 4/5 Boot #${boot_idx} missing marker ${marker}" >&2
             exit 1
         fi
     done
 }
 
-run_mode4_boot 1 "${LOG_M4_1}" "OS_BLK_PERSIST_WRITE_OK"
-run_mode4_boot 2 "${LOG_M4_2}" "OS_BLK_PERSIST_RECOVER_OK"
-echo "[PASS] Mode 4 (Intel VT-d GCMD.TE + Modern VirtIO-blk Cold-Reboot S0SuperblockV2 + CommitLog SHA-256 Recovery)"
+run_blkdrv_boot 1 "${LOG_M4_1}" "OS_BLK_PERSIST_WRITE_OK"
+run_blkdrv_boot 2 "${LOG_M4_2}" "OS_BLK_PERSIST_RECOVER_OK" "OS_KERNEL_DRIVER_FAULT_CONTAINED" "OS_SYSD_DRIVER_RESTART_OK"
+run_blkdrv_boot 3 "${LOG_M5_3}" "OS_BLK_PERSIST_RECOVER_OK" "OS_SYSD_DRIVER_RESTART_OK"
+echo "[PASS] Mode 4+5 (Intel VT-d + Isolated CPL3 BLKDRV.ELF CR3#3 Persistence + #PF Fault Containment + Auto-Restart Recovery)"

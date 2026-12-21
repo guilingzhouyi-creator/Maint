@@ -68,7 +68,6 @@ fn cfg_r32<R: PciEcamReadPort>(
 
 /// Read a 32-bit or 64-bit MMIO BAR physical base address for `bar_idx in 0..6` (0 unsafe).
 #[cold]
-#[inline(never)]
 pub fn read_bar64_phys<R: PciEcamReadPort>(
     reader: &R,
     bus: u8,
@@ -118,7 +117,6 @@ pub struct PciVendorCapInfo {
 /// Walk the standard PCI capability linked list (`<= 48` hops) and extract all Vendor-Specific
 /// (`0x09`) capabilities into `out` (0 unsafe, 0 heap).
 #[cold]
-#[inline(never)]
 pub fn scan_pci_vendor_caps<R: PciEcamReadPort>(
     reader: &R,
     bus: u8,

@@ -120,7 +120,7 @@ fn read_validated_sdt<R: PhysMemReader>(
     reader: &R,
     phys: u64,
     buf: &mut [u8; MAX_ACPI_TABLE_BYTES],
-) -> Option<([u8; 4], usize)> {
+) -> Option<(u8, usize)> {
     let mut hdr = [0u8; ACPI_SDT_HEADER_BYTES];
     if !reader.read_bytes(phys, &mut hdr) {
         return None;
@@ -130,24 +130,22 @@ fn read_validated_sdt<R: PhysMemReader>(
         return None;
     }
     let sig = [hdr[0], hdr[1], hdr[2], hdr[3]];
-    let interesting = &sig == ACPI_SIG_MADT
-        || &sig == ACPI_SIG_MCFG
-        || &sig == ACPI_SIG_DMAR
-        || &sig == ACPI_SIG_SRAT
-        || &sig == ACPI_SIG_FADT
-        || &sig == ACPI_SIG_HPET;
-    if !interesting {
-        return None;
-    }
-    if !reader.read_bytes(phys, &mut buf[..len]) {
-        return None;
-    }
-    Some((sig, len))
+    let kind = match &sig {
+        s if s == ACPI_SIG_MADT => 1u8,
+        s if s == ACPI_SIG_MCFG => 2,
+        s if s == ACPI_SIG_DMAR => 3,
+        s if s == ACPI_SIG_SRAT => 4,
+        s if s == ACPI_SIG_FADT => 5,
+        s if s == ACPI_SIG_HPET => 6,
+        _ => return None,
+    };
+    reader
+        .read_bytes(phys, &mut buf[..len])
+        .then_some((kind, len))
 }
 
 /// Walk validated ACPI 2.0 `RSDP -> XSDT` and parse `MADT`, `MCFG`, `DMAR`, `SRAT`, `FADT`, `HPET`.
 #[cold]
-#[inline(never)]
 pub fn discover_acpi_tables<R: PhysMemReader>(reader: &R, rsdp_phys: u64) -> AcpiDiscoveryReport {
     let mut report = AcpiDiscoveryReport::empty();
     let mut rsdp_buf = [0u8; 36];
@@ -182,46 +180,40 @@ pub fn discover_acpi_tables<R: PhysMemReader>(reader: &R, rsdp_phys: u64) -> Acp
     while off + 8 <= xsdt_len {
         let entry_phys = read_u64_le(&xsdt_buf, off);
         off += 8;
-        let Some((sig, len)) = read_validated_sdt(reader, entry_phys, &mut sdt_buf) else {
+        let Some((kind, len)) = read_validated_sdt(reader, entry_phys, &mut sdt_buf) else {
             continue;
         };
         let raw = &sdt_buf[..len];
-        if &sig == ACPI_SIG_MADT {
-            if let Ok(madt) = parse_madt(raw) {
-                report.lapic_phys_base = madt.lapic_phys_base;
-                report.ioapic_phys_base = madt.ioapic_phys_base;
-                report.lapic_count = madt.lapic_count as u16;
-                report.x2apic_present = madt.x2apic_present;
-                report.tables_verified = report.tables_verified.saturating_add(1);
+        let verified = match kind {
+            1 => parse_madt(raw)
+                .map(|madt| {
+                    report.lapic_phys_base = madt.lapic_phys_base;
+                    report.ioapic_phys_base = madt.ioapic_phys_base;
+                    report.lapic_count = madt.lapic_count as u16;
+                    report.x2apic_present = madt.x2apic_present;
+                })
+                .is_ok(),
+            2 => {
+                let rem = report.mcfg_segments.len().saturating_sub(report.mcfg_count);
+                rem > 0
+                    && parse_mcfg(raw, &mut report.mcfg_segments[report.mcfg_count..])
+                        .map(|n| report.mcfg_count = report.mcfg_count.saturating_add(n))
+                        .is_ok()
             }
-        } else if &sig == ACPI_SIG_MCFG {
-            let rem = report.mcfg_segments.len().saturating_sub(report.mcfg_count);
-            if rem > 0
-                && let Ok(n) = parse_mcfg(raw, &mut report.mcfg_segments[report.mcfg_count..])
-            {
-                report.mcfg_count = report.mcfg_count.saturating_add(n);
-                report.tables_verified = report.tables_verified.saturating_add(1);
-            }
-        } else if &sig == ACPI_SIG_DMAR {
-            if let Ok(dmar) = parse_dmar(raw) {
-                report.dmar_present = true;
-                report.dmar_info = Some(dmar);
-                report.tables_verified = report.tables_verified.saturating_add(1);
-            }
-        } else if &sig == ACPI_SIG_SRAT {
-            if validate_acpi_sdt_table(raw, ACPI_SIG_SRAT).is_ok() {
-                report.srat_present = true;
-                report.tables_verified = report.tables_verified.saturating_add(1);
-            }
-        } else if &sig == ACPI_SIG_FADT {
-            if let Ok(fadt) = parse_fadt(raw) {
-                report.fadt = Some(fadt);
-                report.tables_verified = report.tables_verified.saturating_add(1);
-            }
-        } else if &sig == ACPI_SIG_HPET
-            && let Ok(hpet) = parse_hpet(raw)
-        {
-            report.hpet = Some(hpet);
+            3 => parse_dmar(raw)
+                .map(|dmar| {
+                    report.dmar_present = true;
+                    report.dmar_info = Some(dmar);
+                })
+                .is_ok(),
+            4 => validate_acpi_sdt_table(raw, ACPI_SIG_SRAT)
+                .map(|_| report.srat_present = true)
+                .is_ok(),
+            5 => parse_fadt(raw).map(|f| report.fadt = Some(f)).is_ok(),
+            6 => parse_hpet(raw).map(|h| report.hpet = Some(h)).is_ok(),
+            _ => false,
+        };
+        if verified {
             report.tables_verified = report.tables_verified.saturating_add(1);
         }
     }

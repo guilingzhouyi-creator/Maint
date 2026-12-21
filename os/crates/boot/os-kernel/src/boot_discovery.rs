@@ -11,7 +11,9 @@ use os_abi::constants::{
 use os_abi::device_abi::DeviceDescV2;
 use os_abi::display_abi::BootFramebufferDescV2;
 use os_arch_x86_64::acpi::AcpiDiscoveryReport;
-use os_arch_x86_64::pci::{EcamReadWindow, scan_mcfg_segment_readonly};
+use os_arch_x86_64::pci::{
+    EcamReadWindow, PciVendorCapInfo, scan_mcfg_segment_readonly, scan_pci_vendor_caps,
+};
 
 pub const HHDM_MAPPED_PHYS_LIMIT: u64 = 4u64 << 30;
 
@@ -119,4 +121,45 @@ pub fn discover_platform_and_pcie(
         }
     }
     (dev_count, online_count, pcie_found)
+}
+
+/// Extract Modern VirtIO 1.2 PCI capability offsets (`common`, `notify`, `notify_mult`, `device`)
+/// sharing a single BAR aperture on `(bus, slot, func)`.
+#[cold]
+#[inline(never)]
+pub fn find_virtio_blk_caps(
+    ecam: &EcamReadWindow,
+    bus: u8,
+    slot: u8,
+    func: u8,
+) -> Option<(u8, u32, u32, u32, u32)> {
+    let mut caps = [PciVendorCapInfo::default(); 8];
+    let n = scan_pci_vendor_caps(ecam, bus, slot, func, &mut caps).ok()?;
+    let (mut bar_idx, mut c_off, mut n_off, mut n_mult, mut d_off) =
+        (0xFFu8, 0u32, 0u32, 0u32, 0u32);
+    let mut mask = 0u8;
+    for cap in &caps[..n] {
+        match cap.cfg_type {
+            1 => {
+                bar_idx = cap.bar;
+                c_off = cap.bar_offset;
+                mask |= 1;
+            }
+            2 if bar_idx == 0xFF || cap.bar == bar_idx => {
+                n_off = cap.bar_offset;
+                n_mult = cap.extra_u32;
+                mask |= 2;
+            }
+            4 if bar_idx == 0xFF || cap.bar == bar_idx => {
+                d_off = cap.bar_offset;
+                mask |= 4;
+            }
+            _ => {}
+        }
+    }
+    if mask == 0x7 && bar_idx < 6 {
+        Some((bar_idx, c_off, n_off, n_mult, d_off))
+    } else {
+        None
+    }
 }

@@ -143,7 +143,8 @@ impl InitUserProcessDescV2 {
             || !self.shm_portal_vaddr.is_multiple_of(ABI_PAGE_BYTES_U64)
             || !self.shm_portal_phys.is_multiple_of(ABI_PAGE_BYTES_U64);
         if bad_addr
-            || self.shm_total_bytes < 65_536
+            || self.shm_total_bytes < 4096
+            || !self.shm_total_bytes.is_multiple_of(4096)
             || self.image_bytes == 0
             || self.domain_id == 0
             || is_all_zero(&self.image_sha256)

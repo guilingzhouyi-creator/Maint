@@ -17,7 +17,11 @@ pub(crate) fn check_driver_tier_and_hygiene(
         if let Ok(raw) = fs::read_to_string(&cargo_p) {
             let rel = rel_path(os_root, &cargo_p);
             for (line, dep, full) in parse_normal_deps(&raw) {
-                if tier == "drivers" && (dep != "os-abi" || full.contains("../crates/")) {
+                let is_drv_bin = tier == "drivers" && pkg.ends_with("-bin");
+                if tier == "drivers"
+                    && !is_drv_bin
+                    && (dep != "os-abi" || full.contains("../crates/"))
+                {
                     out.push(GateViolation {
                         code: "OS_DRIVER_TIER_ISOLATION",
                         file: rel.clone(),
@@ -27,7 +31,7 @@ pub(crate) fn check_driver_tier_and_hygiene(
                         ),
                     });
                 }
-                if tier != "dev" && dep.starts_with("os-drv-") {
+                if tier != "dev" && !is_drv_bin && dep.starts_with("os-drv-") {
                     out.push(GateViolation {
                         code: "OS_DRIVER_TIER_ISOLATION",
                         file: rel.clone(),

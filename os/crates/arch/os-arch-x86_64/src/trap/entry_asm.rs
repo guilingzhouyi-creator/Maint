@@ -319,6 +319,7 @@ pub fn syscall_entry_addr() -> u64 {
 }
 
 /// Populate `IdtTable256` with all audited exception (`0..=21`) and IRQ (`0x20/0x21/0x24/0xFE/0xFF`) stubs.
+#[cold]
 #[cfg(target_os = "none")]
 pub fn install_default_isr_stubs(idt: &mut crate::cpu::IdtTable256) {
     let base = os_arch_isr_base as *const () as usize as u64;

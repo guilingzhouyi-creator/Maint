@@ -17,6 +17,7 @@ members = [
     "crates/ring1/os-svc-rescue",
     "crates/ring1/os-sysd-bin",
     "crates/drivers/os-drv-block",
+    "crates/drivers/os-blkdrv-bin",
     "crates/drivers/os-drv-accel",
     "crates/drivers/os-drv-platform",
     "crates/drivers/os-drv-display",
@@ -133,6 +134,9 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.os-sysd-bin]
+opt-level = "z"
+
+[profile.release.package.os-blkdrv-bin]
 opt-level = "z"
 
 [profile.release-dev]

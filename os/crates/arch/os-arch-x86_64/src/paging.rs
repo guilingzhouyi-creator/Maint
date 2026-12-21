@@ -145,30 +145,22 @@ pub const fn leaf_pte_for_vaddr(
     Ok(pte)
 }
 
-fn pml4_index(vaddr: u64) -> usize {
-    ((vaddr >> 39) & 0x1FF) as usize
-}
-
-fn pdpt_index(vaddr: u64) -> usize {
-    ((vaddr >> 30) & 0x1FF) as usize
-}
-
-fn pd_index(vaddr: u64) -> usize {
-    ((vaddr >> 21) & 0x1FF) as usize
-}
-
 fn pt_index(vaddr: u64) -> usize {
     ((vaddr >> 12) & 0x1FF) as usize
 }
 
-fn read_pte(hhdm_offset: u64, table_phys: u64, index: usize) -> Result<u64, KernelErrorCode> {
+fn pte_ptr(hhdm_offset: u64, table_phys: u64, index: usize) -> Result<*mut u64, KernelErrorCode> {
     let addr = phys_to_hhdm(hhdm_offset, table_phys)?
         .checked_add((index as u64) * 8)
         .ok_or(KernelErrorCode::InternalCorruption)?;
-    // SAFETY: `addr` lies in the HHDM-mapped page-table memory and is 8-byte aligned; the
+    Ok(addr as *mut u64)
+}
+
+fn read_pte(hhdm_offset: u64, table_phys: u64, index: usize) -> Result<u64, KernelErrorCode> {
+    let ptr = pte_ptr(hhdm_offset, table_phys, index)?;
+    // SAFETY: `ptr` lies in the HHDM-mapped page-table memory and is 8-byte aligned; the
     // boot contract requires the page tables to remain mapped for the kernel lifetime.
-    let entry = unsafe { core::ptr::read_volatile(addr as *const u64) };
-    Ok(entry)
+    Ok(unsafe { core::ptr::read_volatile(ptr) })
 }
 
 fn write_pte(
@@ -177,32 +169,32 @@ fn write_pte(
     index: usize,
     value: u64,
 ) -> Result<(), KernelErrorCode> {
-    let addr = phys_to_hhdm(hhdm_offset, table_phys)?
-        .checked_add((index as u64) * 8)
-        .ok_or(KernelErrorCode::InternalCorruption)?;
-    // SAFETY: `addr` targets the HHDM-mapped page-table slot for a valid index < 512;
+    let ptr = pte_ptr(hhdm_offset, table_phys, index)?;
+    // SAFETY: `ptr` targets the HHDM-mapped page-table slot for a valid index < 512;
     // volatile write preserves the hardware walker's view of the entry.
-    unsafe { core::ptr::write_volatile(addr as *mut u64, value) };
+    unsafe { core::ptr::write_volatile(ptr, value) };
     Ok(())
 }
 
 /// Walk PML4 -> PDPT -> PD -> PT and return the physical address of the leaf PTE page.
+#[cold]
 fn walk_pt_phys(hhdm_offset: u64, pml4_phys: u64, vaddr: u64) -> Result<u64, KernelErrorCode> {
-    let pml4e = read_pte(hhdm_offset, pml4_phys, pml4_index(vaddr))?;
-    if pml4e & PTE_PRESENT == 0 {
-        return Err(KernelErrorCode::InvalidRequest);
+    let mut table = pml4_phys;
+    for (lvl, sh) in [39u8, 30, 21].into_iter().enumerate() {
+        let e = read_pte(hhdm_offset, table, ((vaddr >> sh) & 0x1FF) as usize)?;
+        if (e & PTE_PRESENT) == 0 {
+            return Err(if lvl == 0 {
+                KernelErrorCode::InvalidRequest
+            } else {
+                KernelErrorCode::Unsupported
+            });
+        }
+        if lvl > 0 && (e & PTE_HUGE) != 0 {
+            return Err(KernelErrorCode::Unsupported);
+        }
+        table = e & PTE_ADDR_MASK;
     }
-    let pdpt_phys = pml4e & PTE_ADDR_MASK;
-    let pdpte = read_pte(hhdm_offset, pdpt_phys, pdpt_index(vaddr))?;
-    if pdpte & PTE_PRESENT == 0 || pdpte & PTE_HUGE != 0 {
-        return Err(KernelErrorCode::Unsupported);
-    }
-    let pd_phys = pdpte & PTE_ADDR_MASK;
-    let pde = read_pte(hhdm_offset, pd_phys, pd_index(vaddr))?;
-    if pde & PTE_PRESENT == 0 || pde & PTE_HUGE != 0 {
-        return Err(KernelErrorCode::Unsupported);
-    }
-    Ok(pde & PTE_ADDR_MASK)
+    Ok(table)
 }
 
 /// Map one 4 KiB frame in the configured PML4 with W^X enforcement (fail-closed on double map).
@@ -230,7 +222,6 @@ pub fn map_page(
 }
 
 #[cold]
-#[inline(never)]
 fn ensure_table_alloc<F>(
     hhdm_offset: u64,
     table_phys: u64,
@@ -272,7 +263,6 @@ where
 /// Map one 4 KiB page (device MMIO or normal frame) allocating any missing intermediate
 /// PML4/PDPT/PD/PT tables via `alloc_frame` (`0` new `unsafe` blocks; enforces W^X and UC on MMIO).
 #[cold]
-#[inline(never)]
 pub fn map_page_4k_alloc<F>(
     hhdm_offset: u64,
     pml4_phys: u64,
@@ -319,7 +309,22 @@ where
     Ok(())
 }
 
+/// Unmap a single present 4 KiB page without touching unrelated tables (`0` new `unsafe`).
+#[cold]
+pub fn unmap_page_4k(hhdm_offset: u64, pml4_phys: u64, vaddr: u64) -> Result<(), KernelErrorCode> {
+    let pt_phys = walk_pt_phys(hhdm_offset, pml4_phys, vaddr)?;
+    let idx = pt_index(vaddr);
+    if (read_pte(hhdm_offset, pt_phys, idx)? & PTE_PRESENT) == 0 {
+        return Err(KernelErrorCode::ResourceNotFound);
+    }
+    write_pte(hhdm_offset, pt_phys, idx, 0)?;
+    invalidate_page(vaddr);
+    Ok(())
+}
+
 /// Unmap a contiguous page range, clearing PTE present bits and shooting down TLB entries.
+#[cold]
+#[inline(never)]
 pub fn unmap_range(
     hhdm_offset: u64,
     pml4_phys: u64,
@@ -409,7 +414,6 @@ pub fn invalidate_range(pml4_phys: u64, vaddr: u64, len: u64) -> Result<(), Kern
 
 /// Zero one 4 KiB physical frame through the HHDM (volatile stores, no accidental elision).
 #[cold]
-#[inline(never)]
 pub fn zero_frame(hhdm_offset: u64, frame: FrameId) -> Result<(), KernelErrorCode> {
     if frame.0 == 0
         || !frame.0.is_multiple_of(PAGE_BYTES)
