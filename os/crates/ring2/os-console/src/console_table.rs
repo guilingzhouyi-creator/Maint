@@ -65,12 +65,11 @@ impl ViewportColumnLayout {
                     e_cnt += 1;
                 }
             }
-            if e_cnt > 0 {
-                let share = rem / e_cnt;
-                for i in 0..n {
+            if let Some(share) = rem.checked_div(e_cnt) {
+                for (i, w) in widths.iter_mut().enumerate().take(n) {
                     if (effective_mask & (1u8 << i)) != 0 {
                         let add = if e_cnt == 1 { rem } else { share };
-                        widths[i] = widths[i].saturating_add(add);
+                        *w = w.saturating_add(add);
                         rem = rem.saturating_sub(add);
                         e_cnt -= 1;
                     }

@@ -14,6 +14,9 @@ use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::{IdlFieldValue, IdlWireReader};
 use os_abi::input_abi::serial_byte_to_key_event;
+use os_abi::locale_abi::{
+    EnglishDefaultLocale, LocaleCatalogPort, MSG_STATUS_HINTS, english_default_message,
+};
 use os_abi::stream_abi::{StreamChunkHeaderV2, StreamRenderHeartbeatV2};
 use os_abi::utf8::{copy_bytes_at, str_from_fixed};
 use os_user_procmgr::{UserJobKind, UserJobSpawnSpec};
@@ -54,16 +57,31 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
 
     /// Update pinned bottom engineering status bar from zero-syscall Domain A `KernelFastStatusV2`.
     pub fn update_fast_status(&mut self, seq: u32, snap: KernelFastStatusSnapshot) {
+        self.update_fast_status_with(seq, snap, &EnglishDefaultLocale);
+    }
+
+    /// Update pinned bottom engineering status bar with an optional read-only [`LocaleCatalogPort`].
+    pub fn update_fast_status_with(
+        &mut self,
+        seq: u32,
+        snap: KernelFastStatusSnapshot,
+        locale: &dyn LocaleCatalogPort,
+    ) {
         if seq != 0 && seq == self.last_fast_status_seq {
             return;
         }
         self.last_fast_status_seq = seq;
         self.last_fast_status = snap;
-        self.paint_pinned_status_bar();
+        self.paint_pinned_status_bar_with(locale);
+    }
+
+    /// Paint the pinned 1-row bottom engineering status bar using neutral English defaults.
+    pub fn paint_pinned_status_bar(&mut self) {
+        self.paint_pinned_status_bar_with(&EnglishDefaultLocale);
     }
 
     /// Paint the pinned 1-row bottom engineering status bar (`vr - 1`, `PAL_LIST_SEL_BG` `#313244`).
-    pub fn paint_pinned_status_bar(&mut self) {
+    pub fn paint_pinned_status_bar_with(&mut self, locale: &dyn LocaleCatalogPort) {
         let vr = self.grid.visible_rows();
         let vc = self.grid.visible_cols();
         if vr < 4 || self.grid.scroll_rows() >= vr {
@@ -104,9 +122,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             .grid
             .write_str_at(bar_row, 0, left_s, PAL_FG, PAL_LIST_SEL_BG);
 
-        let hints = "Tab:complete  Up/Dn:select  F1:help  Ctrl+P:preview ";
-        if vc > left_end + hints.len() + 2 {
-            let start_c = vc - hints.len();
+        let hints = locale.resolve(MSG_STATUS_HINTS, english_default_message(MSG_STATUS_HINTS));
+        let hints_cols = hints.chars().count();
+        if vc > left_end + hints_cols + 2 {
+            let start_c = vc - hints_cols;
             let _ =
                 self.grid
                     .write_str_at(bar_row, start_c, hints, PAL_CONTEXT_FG, PAL_LIST_SEL_BG);

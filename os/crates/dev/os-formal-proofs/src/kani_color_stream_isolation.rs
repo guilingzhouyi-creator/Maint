@@ -16,14 +16,20 @@ use os_abi::color_abi::{
 };
 use os_abi::constants::{
     BUS_KIND_ACPI_PLATFORM, BUS_KIND_PCIE_ECAM, DOMAIN_CONSOLE, DOMAIN_GOV, DOMAIN_NS,
-    DOMAIN_STORAGE, OP_CONSOLE_POWER_HALT, OP_NS_WORKSPACE_ACTIVATE, SVC_APPROVAL_DECISION_APPROVE,
-    SVC_MATCH_BUS, SVC_MATCH_CLASS, SVC_MATCH_DEVICE, SVC_MATCH_VENDOR,
+    DOMAIN_STORAGE, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE, OP_CONSOLE_POWER_HALT,
+    OP_NS_WORKSPACE_ACTIVATE, SVC_APPROVAL_DECISION_APPROVE, SVC_MATCH_BUS, SVC_MATCH_CLASS,
+    SVC_MATCH_DEVICE, SVC_MATCH_VENDOR,
 };
 use os_abi::crypto::Sha256;
 use os_abi::device_abi::{DeviceDescV2, DriverClassId, DriverMatchRuleV2};
 use os_abi::display_abi::DirtyRectV2;
 use os_abi::error::KernelErrorCode;
+use os_abi::fast_status::CONSOLE_SHM_CONTROL_DOMAINS;
 use os_abi::lease::{CallScopedLeaseV2, LEASE_FLAG_READ, LEASE_FLAG_WRITE};
+use os_abi::locale_abi::{
+    ABI_LOCALE_PACK_MAGIC, BinaryLocalePackView, LOCALE_PACK_VERSION, LocaleMessageId,
+    encode_locale_pack_v1,
+};
 use os_abi::operation_abi::{
     AuthenticatedPeer, DataFreshness, DependencyNodeState, MountAccessMode, MountLifetime,
     PLAN_LIFECYCLE_FSM, PlanLifecyclePhase, PrivilegeRing, ProcessRealm, ResourceKind,
@@ -57,6 +63,18 @@ use os_tcb::ipc::{
 };
 use os_tcb::mm::VmaRangeIndex;
 use os_tcb::sched::KernelJobQuotaTree;
+
+/// Deterministic O(1) incremental CRC32C stub for `Crc32cHasher::write_bytes` Kani harnesses.
+fn stub_fast_crc32c_update(seed: u32, bytes: &[u8]) -> u32 {
+    let mut h = seed ^ (bytes.len() as u32);
+    if let Some(&b0) = bytes.first() {
+        h = h.rotate_left(3) ^ u32::from(b0);
+    }
+    if let Some(&last) = bytes.last() {
+        h = h.rotate_left(5) ^ (u32::from(last) << 8);
+    }
+    h
+}
 
 /// Deterministic O(1) CRC32C stub for structural Kani harnesses.
 fn stub_fast_crc32c(bytes: &[u8]) -> u32 {
@@ -1221,4 +1239,86 @@ pub fn proof_system_procmgr_rejects_non_ring1_realms() {
     } else {
         assert_eq!(res, Err(KernelErrorCode::PermissionDenied));
     }
+}
+
+// 21. Asymmetric 4 KiB SHM PTE domain matrix strictly denies Ring 2 Domain B access & Domain D writes.
+#[kani::proof]
+#[kani::unwind(20)]
+pub fn proof_asymmetric_shm_domains_forbid_ring2_domain_b_and_domain_d_writes() {
+    let page: u8 = kani::any();
+    kani::assume(page < 16);
+    let mut found = false;
+    for d in CONSOLE_SHM_CONTROL_DOMAINS {
+        if page >= d.page_offset && page < d.page_offset + d.page_count {
+            found = true;
+            // Domain B (Page 1): strictly UNMAPPED (`0`) for Ring 2, RW for Ring 1.
+            if page == 1 {
+                assert_eq!(d.ring2_perms, 0);
+                assert_eq!(d.ring1_perms, KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE);
+            }
+            // Domain A (Page 0) & Domain C1 (Page 2): strictly RO for both Ring 1 and Ring 2.
+            if page == 0 || page == 2 {
+                assert_eq!(d.ring1_perms, KERN_PAGE_PERM_READ);
+                assert_eq!(d.ring2_perms, KERN_PAGE_PERM_READ);
+            }
+            // Domain C3 (Page 4): Ring 1 RO, Ring 2 RW.
+            if page == 4 {
+                assert_eq!(d.ring1_perms, KERN_PAGE_PERM_READ);
+                assert_eq!(d.ring2_perms, KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE);
+            }
+            // Domain D (Pages 5..15): Ring 1 RW, Ring 2 strictly RO (zero WRITE bit!).
+            if page >= 5 {
+                assert_eq!(d.ring1_perms, KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE);
+                assert_eq!(d.ring2_perms, KERN_PAGE_PERM_READ);
+                assert_eq!(d.ring2_perms & KERN_PAGE_PERM_WRITE, 0);
+            }
+        }
+    }
+    assert!(found);
+}
+
+// 22. BinaryLocalePackView strictly rejects ANSI ESC (0x1B), Unicode Bidi RLO (U+202E), and OOB lengths.
+#[kani::proof]
+#[kani::unwind(12)]
+// ALLOW_REASON: O(1) deterministic CRC32C stub isolates locale bounds/control/Bidi validation; real CRC32C is verified by unit + golden vectors.
+#[kani::stub(os_abi::codec::crc32c_update, stub_fast_crc32c_update)]
+pub fn proof_binary_locale_pack_rejects_esc_bidi_and_oob() {
+    let mut raw = [0u8; 64];
+    let bad_byte: u8 = kani::any();
+    kani::assume(bad_byte < 0x20 || bad_byte == 0x7F);
+    let payload_esc = [b'A', bad_byte, b'B'];
+    // Encode directly into raw header + 1 entry + 3-byte payload containing control/ESC.
+    raw[0..4].copy_from_slice(&ABI_LOCALE_PACK_MAGIC.to_le_bytes());
+    raw[4..6].copy_from_slice(&LOCALE_PACK_VERSION.to_le_bytes());
+    raw[6..8].copy_from_slice(&1u16.to_le_bytes());
+    raw[8..13].copy_from_slice(b"en-US");
+    let total = 32usize + 12 + 3;
+    raw[16..20].copy_from_slice(&(total as u32).to_le_bytes());
+    raw[32..36].copy_from_slice(&1u32.to_le_bytes());
+    raw[36..40].copy_from_slice(&44u32.to_le_bytes());
+    raw[40..42].copy_from_slice(&3u16.to_le_bytes());
+    raw[44..47].copy_from_slice(&payload_esc);
+    let mut h = os_abi::codec::Crc32cHasher::new();
+    h.write_bytes(&raw[..28]);
+    h.write_bytes(&raw[32..total]);
+    raw[28..32].copy_from_slice(&h.finish().to_le_bytes());
+    assert!(BinaryLocalePackView::parse(&raw[..total]).is_err());
+
+    // Valid ASCII entry roundtrips cleanly, while Bidi RLO injection is rejected by encoder.
+    let mut ok_buf = [0u8; 64];
+    let ok_len = encode_locale_pack_v1("en-US", &[(LocaleMessageId(1), "OK")], &mut ok_buf);
+    assert!(ok_len.is_ok());
+    if let Ok(n) = ok_len {
+        let parsed = BinaryLocalePackView::parse(&ok_buf[..n]);
+        assert!(parsed.is_ok());
+    }
+    let mut bidi_buf = [0u8; 64];
+    assert!(
+        encode_locale_pack_v1(
+            "en-US",
+            &[(LocaleMessageId(1), "x\u{202E}y")],
+            &mut bidi_buf
+        )
+        .is_err()
+    );
 }

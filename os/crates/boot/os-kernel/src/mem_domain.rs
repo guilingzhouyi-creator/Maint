@@ -44,8 +44,9 @@ fn acquire_mem_domain() -> &'static mut KernelMemoryDomainState {
     {
         core::hint::spin_loop();
     }
+    let p = &raw mut MEM_DOMAIN;
     // SAFETY: Caller holds `MEM_DOMAIN_LOCK` (`Acquire`) until releasing `MEM_DOMAIN_LOCK`.
-    unsafe { &mut *(&raw mut MEM_DOMAIN) }
+    unsafe { &mut *p }
 }
 
 /// Seed the reusable Ring 0 physical frame domain once on BSP boot.
@@ -54,9 +55,10 @@ pub fn init_kernel_memory_domains(hhdm: u64, base: u64, end: u64, _total_usable_
     if hhdm == 0 || base == 0 || end <= base {
         return;
     }
+    let p = &raw mut MEM_DOMAIN;
     // SAFETY: Invoked once on single-BSP boot prior to AP launch or CPL3 entry.
     unsafe {
-        let st = &mut *(&raw mut MEM_DOMAIN);
+        let st = &mut *p;
         if st.total_pages == 0 {
             let aligned = (base.saturating_add(4095)) & !4095u64;
             let pages = (((end.saturating_sub(aligned)) >> 12) as usize).min(POOL_MAX_PAGES);
@@ -123,6 +125,7 @@ pub fn free_and_scrub_frame_for(domain_id: u16, frame: FrameId) -> bool {
 /// Live physical frame usage (`in_use_dynamic_pages`) for Domain A fast status.
 #[inline]
 pub fn live_used_pages() -> u64 {
+    let p = &raw const MEM_DOMAIN;
     // SAFETY: Single-core BSP read of `.bss` counter updated under `MEM_DOMAIN_LOCK`.
-    unsafe { u64::from((*(&raw const MEM_DOMAIN)).used_pages) }
+    unsafe { u64::from((*p).used_pages) }
 }

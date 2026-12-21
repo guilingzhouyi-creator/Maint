@@ -361,3 +361,28 @@ Any non-terminal state -> Failed -> Quiescing -> Recovered
 - Mach 历史资料仅用于端口和消息能力机制对照，不作为 GateOS 实现依赖。
 
 外部资料的描述可能覆盖不同版本和平台。任何设计判断必须由本地实现、目标硬件测试和项目门禁重新验证。
+
+## 14. 非对称 4 KiB 共享内存域隔离与可插拔本地化配置包契约（M1–M4 已落地）
+
+### 14.1 非对称 4 KiB SHM PTE 内存域矩阵（已实现并经实机 PTE 审计）
+
+`ConsoleShmPortalV2` 顶部 64 KiB 控制窗口按 4 KiB 页对齐划分为 6 个硬件强制内存域（SSOT 定义于 `os-abi/src/fast_status.rs::CONSOLE_SHM_CONTROL_DOMAINS`，由 `os-boot-uefi` 在启动期建页并逐页审计 `PML4 #1`/`PML4 #2`，`os-user-rt` 通过 `Ring1PortalView` / `Ring2PortalView` 在编译期镜像同一非对称权限）：
+
+| 内存域 | 页范围 | Ring 0 (HHDM) | Ring 1 (`CR3 #1`) | Ring 2 (`CR3 #2`) | 承载对象 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| Domain A | Page 0 (`0x0000..0x1000`) | RW+NX | **RO+NX** | **RO+NX** | `ConsoleShmPortalHeaderV2`、`KernelFastStatusV2`（64 B 无锁 Seqlock）、`ConsoleLiveTelemetryV2` |
+| Domain B | Page 1 (`0x1000..0x2000`) | RW+NX | **RW+NX** | **UNMAPPED (`#PF`)** | `AuthenticatedPeer`、Ring 0 -> Ring 1 `UpcallRing` |
+| Domain C1 | Page 2 (`0x2000..0x3000`) | RW+NX | **RO+NX** | **RO+NX** | `InputRing` 生产者游标与 64 槽 `KeyEventV2` |
+| Domain C2 | Page 3 (`0x3000..0x4000`) | RW+NX | RW+NX | RW+NX | `InputRing` 消费者游标、`StreamRenderHeartbeatV2`、`ConsoleDirtyBatchV2` |
+| Domain C3 | Page 4 (`0x4000..0x5000`) | RW+NX | **RO+NX** | **RW+NX** | `ConsoleIpcRequestV2`（Ring 2 -> Ring 1 请求） |
+| Domain D | Pages 5..15 (`0x5000..0x10000`) | RW+NX | **RW+NX** | **RO+NX** | `ConsoleIpcReplyV2`、`ConsoleTypedTableReplyV2`（单 CRC32C 表格直传）、`CatalogProjectionView<32>`、8 KiB 只读 `LOCALE.PACK` 暂存槽 |
+| Domain E | Pages 16+ (`0x10000..`) | RW+NX | RW+NX | RW+NX | L0 全屏像素表面 |
+
+同步落地的 Ring 0 可复用物理帧域（`os-kernel/src/mem_domain.rs`）对动态 DMA/页表帧实行按域配额记账与 HHDM 释放前零化擦除（Zero-on-Free）；Ring 2 通过 `KERN_WAIT_FLAG_COMMIT_DIRTY` 将脏矩形提交合并入 `UserWaitNotify` 单 Trap，空转 `CR3` 切换按 Domain B 未决上调或 64 次节流触发，并在 `flush_slot_mask` 激活时使用单上下文 `INVPCID`。
+
+### 14.2 底座中性英文规范与安装器/引导器可选语言/字体包接口（设计契约 + 零堆只读解析器已落地）
+
+- **底座零非英文硬编码**：GateOS 原生内核、IDL 动词、状态栏与帮助文本统一编译标准中性英文（`EnglishDefaultLocale`、`Ascii8x16FontAtlas`），不在基础镜像中内置任何中文硬编码、个人路径或全局 `root` 隐喻（提示符采用主体与会话能力路径 `human@s1  kern.ns://s1/workspace  T0..T2  ep:1`）。
+- **未来安装器 / UEFI 引导联动路径（待安装器阶段接入）**：
+  - 安装器按用户选择的区域设置向 ESP 写入可选只读配置包 `\EFI\OS\CONFIG\LOCALE.PACK` 与可选宽字符点阵包 `\EFI\OS\CONFIG\FONT.PACK`。
+  - 启动阶段由 Ring 1（经 `LocalePackStagingPort` / `ShmLocaleStagingBuffer`）对配置包执行 Magic、版本、CRC32C、严格递增 ID、合法 UTF-8 及零 `ESC`/`C0`/Unicode Bidi 覆盖校验，通过后写入 Domain D 8 KiB 只读槽；Ring 2 经 `OverlayLocaleCatalog` 与 `FontAtlasPort` 零堆读取，任何缺包、损包或缺失键均自动回退至 `EnglishDefaultLocale` 与 `Ascii8x16FontAtlas`。

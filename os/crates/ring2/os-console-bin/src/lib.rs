@@ -24,6 +24,7 @@ use os_abi::constants::{
 use os_abi::display_abi::DirtyRectV2;
 use os_abi::display_geom::encode_pixel_v2;
 use os_abi::idl::{IdlFieldValue, IdlWireReader};
+use os_abi::locale_abi::OverlayLocaleCatalog;
 use os_abi::operation_abi::DataFreshness;
 use os_abi::pipeline_abi::UserSessionScopeV2;
 use os_console::{ConsoleLoopEvent, InteractiveConsole, rasterize_l0_grid_diff};
@@ -34,13 +35,13 @@ use os_user_rt::{
 };
 
 fn sync_fast_status_bar(portal: &mut Ring2PortalView, console: &mut InteractiveConsole) {
-    let sample = portal.with_regions(|r| {
+    portal.with_regions(|r| {
         let seq = r.fast_status.sequence();
-        r.fast_status.read_consistent().map(|snap| (seq, snap))
+        if let Some(snap) = r.fast_status.read_consistent() {
+            let loc = OverlayLocaleCatalog::from_staged_bytes(r.locale_bytes);
+            console.update_fast_status_with(seq, snap, &loc);
+        }
     });
-    if let Some((seq, snap)) = sample {
-        console.update_fast_status(seq, snap);
-    }
 }
 
 fn fill_l0_backdrop_and_flush(
@@ -201,7 +202,7 @@ fn dispatch_to_ring1_and_stream(
     // Zero-copy typed-table (1 CRC32C) or chunked streaming directly from Domain D SHM (RO).
     console.stream_consumer.reset_tick_budget();
     let (reply_status, force_full_redraw, prompt_already_advanced) = portal.with_regions(|r| {
-        let reply = &*r.ipc_reply;
+        let reply = r.ipc_reply;
         let mut redraw = reply.approval_applied != 0;
         if reply.reply_kind == REPLY_KIND_TYPED_TABLE {
             if r.typed_table.validate(inv.req_seq).is_ok() {

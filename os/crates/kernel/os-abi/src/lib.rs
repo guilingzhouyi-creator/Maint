@@ -54,6 +54,7 @@ mod init_proc_abi;
 pub mod input_abi;
 pub mod ipc;
 pub mod lease;
+pub mod locale_abi;
 pub mod lockfree;
 pub mod mpsc_ring;
 pub mod name_index;
@@ -209,6 +210,15 @@ pub use ipc::{
     EndpointDescV2, FaultFrameV2, IpcBufferDescV2, MsgTagV2, NotificationDescV2, ReplyDescV2,
 };
 pub use lease::{CallScopedLeaseV2, LEASE_FLAG_ALL, LEASE_FLAG_READ, LEASE_FLAG_WRITE};
+pub use locale_abi::{
+    ABI_LOCALE_PACK_MAGIC, Ascii8x16FontAtlas, BinaryLocalePackView, EnglishDefaultLocale,
+    FontAtlasPort, LOCALE_ENTRY_BYTES, LOCALE_HEADER_BYTES, LOCALE_MAX_ENTRIES,
+    LOCALE_PACK_VERSION, LocaleCatalogPort, LocaleEntryV1, LocaleMessageId, LocalePackHeaderV1,
+    LocalePackStagingPort, MSG_ERR_INVALID_SYNTAX, MSG_ERR_MISSING_FLAG, MSG_ERR_SHELL_META,
+    MSG_ERR_UNKNOWN_FLAG, MSG_ERR_UNKNOWN_VERB, MSG_F1_DEFAULT_HELP, MSG_HELP_TITLE,
+    MSG_OVERFLOW_WARN, MSG_STATUS_HINTS, MSG_WATCHDOG_RERENDER, OverlayLocaleCatalog,
+    ShmLocaleStagingBuffer, encode_locale_pack_v1, english_default_message,
+};
 pub use lockfree::{AtomicBitPool64, CachePadded, SeqLockWords};
 pub use mpsc_ring::{MPSC_MAX_CAPACITY, MpscBatchRingV2, MpscEnqueueOutcome};
 pub use name_index::{NameBucketIndex128, fnv1a32_bucket_128, inline_prefix4, inline_prefix4_mask};

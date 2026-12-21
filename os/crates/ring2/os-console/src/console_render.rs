@@ -13,6 +13,11 @@ use os_abi::constants::{
     SVC_PRINCIPAL_USER_APP, UI_CONSOLE_GLYPH_CHEVRON, UI_CONSOLE_GLYPH_OS_BADGE,
     UI_CONSOLE_HEADER_LINE,
 };
+use os_abi::locale_abi::{
+    EnglishDefaultLocale, LocaleCatalogPort, MSG_ERR_INVALID_SYNTAX, MSG_ERR_MISSING_FLAG,
+    MSG_ERR_SHELL_META, MSG_ERR_UNKNOWN_FLAG, MSG_ERR_UNKNOWN_VERB, MSG_F1_DEFAULT_HELP,
+    MSG_OVERFLOW_WARN, english_default_message,
+};
 use os_abi::utf8::str_from_fixed;
 
 use crate::console::{ConsoleParseError, ConsoleParseErrorKind, MAX_CONSOLE_LINE_BYTES};
@@ -147,7 +152,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             let _ = self.grid.write_str_at(
                 r + 1,
                 2,
-                "[OVERFLOW >256B: line invalidated, press Backspace/Ctrl+C]",
+                english_default_message(MSG_OVERFLOW_WARN),
                 PAL_TOK_ERROR,
                 PAL_BG,
             );
@@ -312,7 +317,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             let _ = self.grid.write_str_at(
                 r + 1,
                 2,
-                "[F1 HELP] Type verb + Tab/F2/Ctrl+P; F1 toggles parameter help",
+                english_default_message(MSG_F1_DEFAULT_HELP),
                 PAL_TOK_TYPE,
                 PAL_BG,
             );
@@ -381,17 +386,22 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     }
 
     pub(crate) fn render_parse_err(&mut self, err: ConsoleParseError) {
-        let msg = match err.kind {
-            ConsoleParseErrorKind::ShellMetacharForbidden => {
-                "ERR: shell metacharacters forbidden (Zero-PTY typed IDL only)"
-            }
-            ConsoleParseErrorKind::UnknownCommand => {
-                "ERR: unknown IDL verb (run console.help or press Tab)"
-            }
-            ConsoleParseErrorKind::UnknownFlag => "ERR: unknown --flag for verb",
-            ConsoleParseErrorKind::MissingRequiredFlag => "ERR: missing required --flag",
-            _ => "ERR: invalid typed IDL syntax (zero kernel dispatch)",
+        self.render_parse_err_with(err, &EnglishDefaultLocale);
+    }
+
+    pub fn render_parse_err_with(
+        &mut self,
+        err: ConsoleParseError,
+        locale: &dyn LocaleCatalogPort,
+    ) {
+        let id = match err.kind {
+            ConsoleParseErrorKind::ShellMetacharForbidden => MSG_ERR_SHELL_META,
+            ConsoleParseErrorKind::UnknownCommand => MSG_ERR_UNKNOWN_VERB,
+            ConsoleParseErrorKind::UnknownFlag => MSG_ERR_UNKNOWN_FLAG,
+            ConsoleParseErrorKind::MissingRequiredFlag => MSG_ERR_MISSING_FLAG,
+            _ => MSG_ERR_INVALID_SYNTAX,
         };
+        let msg = locale.resolve(id, english_default_message(id));
         self.push_status_line(msg, PAL_TOK_ERROR);
     }
 }
