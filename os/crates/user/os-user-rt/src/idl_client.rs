@@ -1,0 +1,52 @@
+//! Zero-unsafe Ring 2 -> Ring 1 typed IDL channel client (`#![no_std]`, 0 heap).
+
+use os_abi::console_shm::{ConsoleIpcReplyV2, ConsoleIpcRequestV2, ConsoleTypedTableReplyV2};
+use os_abi::pipe_stage_abi::PipeStageList;
+use os_abi::stream_abi::StreamRenderHeartbeatV2;
+
+use crate::portal::Ring2PortalView;
+use crate::syscall::sys_idl_channel_call;
+
+/// Typed invocation envelope staged into Domain C3 (`ConsoleIpcRequestV2`) for a Ring 1 call.
+#[derive(Debug, Clone, Copy)]
+pub struct IdlCallSpec<'a> {
+    pub domain_id: u16,
+    pub operation_id: u32,
+    pub req_seq: u32,
+    pub request_flags: u16,
+    pub schema_fingerprint: u64,
+    pub pipe_stages: PipeStageList,
+    pub wire_args: &'a [u8],
+}
+
+/// Stage `spec` in Domain C3, perform a synchronous Dual-CPL3 Ring 1 call, and borrow Domain D
+/// (`ipc_reply`, `typed_table`) plus Domain C2 (`heartbeat`) zero-copy.
+pub fn invoke_ring1_idl<R>(
+    portal: &mut Ring2PortalView,
+    spec: &IdlCallSpec<'_>,
+    on_reply: impl FnOnce(&ConsoleIpcReplyV2, &ConsoleTypedTableReplyV2, &StreamRenderHeartbeatV2) -> R,
+) -> R {
+    let wire_len = spec.wire_args.len().min(256);
+    let mut wire_buf = [0u8; 256];
+    wire_buf[..wire_len].copy_from_slice(&spec.wire_args[..wire_len]);
+    portal.with_regions(|r| {
+        *r.ipc_req = ConsoleIpcRequestV2 {
+            req_seq: spec.req_seq,
+            domain_id: spec.domain_id,
+            wire_len: wire_len as u16,
+            operation_id: spec.operation_id,
+            request_flags: spec.request_flags,
+            reserved0: 0,
+            schema_fingerprint: spec.schema_fingerprint,
+            pipe_stages: spec.pipe_stages,
+            wire_args: wire_buf,
+        };
+    });
+    let _ = sys_idl_channel_call(
+        spec.domain_id,
+        spec.operation_id,
+        spec.req_seq,
+        wire_len as u32,
+    );
+    portal.with_regions(|r| on_reply(r.ipc_reply, r.typed_table, r.heartbeat))
+}

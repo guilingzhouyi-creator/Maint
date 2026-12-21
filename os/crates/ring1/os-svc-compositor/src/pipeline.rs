@@ -343,6 +343,14 @@ impl<const LAYERS: usize> CompositorEngine<LAYERS> {
     pub const fn snapshot_stats(&self) -> CompositorStatsSnapshot {
         self.stats
     }
+
+    /// Export active client surface clipping leases for Ring 0 data-plane enforcement.
+    pub fn export_surface_leases(
+        &self,
+        out: &mut [os_abi::compositor_abi::SurfaceLeaseV2],
+    ) -> usize {
+        self.scene.export_surface_leases(out)
+    }
 }
 
 /// Zero-alloc fixed-capacity focus-free background edit lease table (`FocusLeaseTable`).

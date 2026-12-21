@@ -5,7 +5,9 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use os_abi::compositor_abi::ConsoleShmPortalHeaderV2;
+use os_abi::compositor_abi::{
+    ConsoleShmPortalHeaderV2, SurfaceLeaseTable, clip_rect_against_lease,
+};
 use os_abi::console_shm::{
     CONSOLE_IPC_FLAG_NEEDS_TELEMETRY, ConsoleDirtyBatchV2, ConsoleIpcRequestV2,
     ConsoleLiveTelemetryV2, SHM_UPCALL_RING_CONS_TAIL_OFF, SHM_UPCALL_RING_DROPPED_OFF,
@@ -71,11 +73,13 @@ const fn compute_attached_domains_mask(f: &BridgeInitFacts) -> u32 {
 }
 
 /// Blit up to `KERN_CONSOLE_SHM_MAX_DIRTY_RECTS` rects staged at `KERN_CONSOLE_SHM_DIRTY_BATCH_OFF`
-/// in ONE Ring 0 entry (zero VRAM reads, zero 400 B batch stack copy, PAT-WC writes).
+/// in ONE Ring 0 entry (zero VRAM reads, PAT-WC writes, hardware `SurfaceLeaseV2` occluder clipping).
 pub fn blit_dirty_batch_from_shm(
     portal_hhdm_va: u64,
     hdr: &ConsoleShmPortalHeaderV2,
     fb: &BootFramebufferDescV2,
+    caller_pid: u16,
+    leases: &SurfaceLeaseTable<8>,
     requested_count: u64,
 ) -> u64 {
     let batch_ptr = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_DIRTY_BATCH_OFF as u64)
@@ -106,21 +110,34 @@ pub fn blit_dirty_batch_from_shm(
         height_px: fb.height as usize,
         band_y_origin: usize::from(band_y_origin),
     };
+    let active_lease = leases.find_active_for_owner(caller_pid);
     let mut total_px = 0u64;
     let mut err = false;
     let mut i = 0usize;
     while i < n {
         // SAFETY: `i < n <= KERN_CONSOLE_SHM_MAX_DIRTY_RECTS` is in-bounds of `batch_ptr.rects`.
         let rect = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*batch_ptr).rects[i])) };
-        // SAFETY: `target` and `src_pixels` are validated disjoint WB-RAM -> PAT-WC VRAM mappings.
-        match unsafe {
-            blit_dirty_rect_wc_nofence(target, src_pixels, hdr.fb_stride_pixels as usize, rect)
-        } {
-            Ok(px) => total_px = total_px.saturating_add(px as u64),
-            Err(_) => {
-                err = true;
-                break;
+        let mut strips = [os_abi::display_abi::DirtyRectV2::default(); 8];
+        let strip_n = if let Some(lease) = active_lease {
+            clip_rect_against_lease(lease, fb.width as u16, fb.height as u16, rect, &mut strips)
+        } else {
+            strips[0] = rect;
+            1
+        };
+        for s in strips.iter().take(strip_n) {
+            // SAFETY: `target` and `src_pixels` are validated disjoint WB-RAM -> PAT-WC VRAM mappings.
+            match unsafe {
+                blit_dirty_rect_wc_nofence(target, src_pixels, hdr.fb_stride_pixels as usize, *s)
+            } {
+                Ok(px) => total_px = total_px.saturating_add(px as u64),
+                Err(_) => {
+                    err = true;
+                    break;
+                }
             }
+        }
+        if err {
+            break;
         }
         i += 1;
     }
@@ -222,6 +239,14 @@ pub fn write_live_telemetry(f: &BridgeInitFacts, hdr: &ConsoleShmPortalHeaderV2,
         DataFreshness::BootSnapshot as u8
     };
     let total_committed = live_committed_pages(f);
+    let hb_va = f
+        .portal_hhdm_va
+        .wrapping_add(os_abi::constants::KERN_CONSOLE_SHM_HEARTBEAT_OFF as u64);
+    // SAFETY: `StreamRenderHeartbeatV2` sits at validated Domain C2 Page 3 under HHDM.
+    let live_theme = unsafe {
+        (&*(hb_va as *const os_abi::stream_abi::StreamRenderHeartbeatV2))
+            .active_theme(hdr.theme_preset_id)
+    };
     let telem = ConsoleLiveTelemetryV2 {
         magic: 0,
         abi_version: 0,
@@ -246,7 +271,7 @@ pub fn write_live_telemetry(f: &BridgeInitFacts, hdr: &ConsoleShmPortalHeaderV2,
         pool_total_blocks: f.pool_total_blocks,
         last_op_id: d.op_id,
         last_status: 0,
-        theme_preset_id: hdr.theme_preset_id,
+        theme_preset_id: live_theme,
         req_seq: d.req_seq,
         response_domain_id: d.domain_id,
         freshness,

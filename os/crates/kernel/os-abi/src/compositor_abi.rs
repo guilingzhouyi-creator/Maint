@@ -11,6 +11,9 @@ use crate::error::KernelErrorCode;
 pub use crate::init_proc_abi::{
     INIT_USER_FLAG_ALL, INIT_USER_FLAG_INTERACTIVE, INIT_USER_FLAG_SELFCHECK, InitUserProcessDescV2,
 };
+pub use crate::surface_lease::{
+    SURFACE_LEASE_MAX_OCCLUDERS, SurfaceLeaseTable, SurfaceLeaseV2, clip_rect_against_lease,
+};
 
 /// Compositor Z-layer hierarchy enforcing trusted approval non-occlusion.
 #[repr(u8)]
@@ -149,7 +152,7 @@ impl SurfaceLayerDescV2 {
 /// 128-byte immutable CRC32C-sealed header placed at offset 0 of the shared-memory console portal
 /// mapped into Ring 2 CPL3 (`KERN_USER_CONSOLE_SHM_VA`) and Ring 0 direct map.
 #[repr(C, align(64))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ConsoleShmPortalHeaderV2 {
     pub magic: u32,
     pub abi_version: u16,

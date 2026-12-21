@@ -6,15 +6,128 @@ use os_abi::console_shm::{
     ConsoleIpcReplyV2, ConsoleIpcRequestV2, ConsoleStreamChunkInlineV2, ConsoleTypedTableReplyV2,
     REPLY_KIND_TYPED_TABLE,
 };
-use os_abi::constants::IDL_CONTRACT_REQUIRES_APPROVAL;
+use os_abi::constants::{
+    DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_GOV, IDL_CONTRACT_REQUIRES_APPROVAL, OP_CONSOLE_STATUS,
+    OP_DEVMGR_PROBE, OP_GOV_INSPECT, OP_NS_WORKSPACE_ACTIVATE, OP_STORAGE_MOUNT,
+    OP_STORAGE_UNMOUNT,
+};
 use os_abi::crypto::Sha256;
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::IdlResultTableV2;
-use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, ProcessRealm};
+use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, ProcessRealm, ResourceKind};
 use os_abi::stream_abi::{
     STREAM_FLAG_EOF, STREAM_FLAG_FIRST, StreamBackpressureMode, StreamChunkHeaderV2,
 };
-use os_svc_bus::{IdlSchemaRegistry, Plan9TypedPipeline};
+use os_svc_bus::{IdlSchemaRegistry, Plan9TypedPipeline, WorkspaceDepSpec, WorkspaceManifestV2};
+
+const SVC_DEP_STATUS: u64 = (DOMAIN_CONSOLE as u64) << 32 | (OP_CONSOLE_STATUS as u64);
+const SVC_DEP_DEVMGR: u64 = (DOMAIN_DEVMGR as u64) << 32 | (OP_DEVMGR_PROBE as u64);
+const SVC_DEP_GOV: u64 = (DOMAIN_GOV as u64) << 32 | (OP_GOV_INSPECT as u64);
+
+const WS_DEFAULT_DEPS: &[WorkspaceDepSpec] = &[
+    WorkspaceDepSpec {
+        kind: ResourceKind::Namespace,
+        resource_id: 1,
+        generation: 0,
+        requirement_tag: 1,
+        required_interface_ver: 0,
+        optional: false,
+        label: "session.ns",
+    },
+    WorkspaceDepSpec {
+        kind: ResourceKind::Service,
+        resource_id: SVC_DEP_STATUS,
+        generation: 0,
+        requirement_tag: 2,
+        required_interface_ver: 1,
+        optional: false,
+        label: "ring1.status",
+    },
+    WorkspaceDepSpec {
+        kind: ResourceKind::Surface,
+        resource_id: 1,
+        generation: 0,
+        requirement_tag: 3,
+        required_interface_ver: 0,
+        optional: true,
+        label: "display.l0",
+    },
+];
+
+const WS_BUILD_DEPS: &[WorkspaceDepSpec] = &[
+    WorkspaceDepSpec {
+        kind: ResourceKind::Namespace,
+        resource_id: 1,
+        generation: 0,
+        requirement_tag: 1,
+        required_interface_ver: 0,
+        optional: false,
+        label: "session.ns",
+    },
+    WorkspaceDepSpec {
+        kind: ResourceKind::Service,
+        resource_id: SVC_DEP_DEVMGR,
+        generation: 0,
+        requirement_tag: 2,
+        required_interface_ver: 1,
+        optional: false,
+        label: "ring1.devmgr",
+    },
+];
+
+const WS_AUDIT_DEPS: &[WorkspaceDepSpec] = &[
+    WorkspaceDepSpec {
+        kind: ResourceKind::Namespace,
+        resource_id: 1,
+        generation: 0,
+        requirement_tag: 1,
+        required_interface_ver: 0,
+        optional: false,
+        label: "session.ns",
+    },
+    WorkspaceDepSpec {
+        kind: ResourceKind::Service,
+        resource_id: SVC_DEP_GOV,
+        generation: 0,
+        requirement_tag: 2,
+        required_interface_ver: 1,
+        optional: false,
+        label: "ring1.gov",
+    },
+];
+
+/// Neutral declarative boot workspace manifests synchronized with `workspace.activate` value hints.
+pub const DEFAULT_BOOT_WORKSPACES: &[WorkspaceManifestV2<'static>] = &[
+    WorkspaceManifestV2 {
+        name: "workspace",
+        root_resource_id: 1,
+        deps: WS_DEFAULT_DEPS,
+    },
+    WorkspaceManifestV2 {
+        name: "build-only",
+        root_resource_id: 2,
+        deps: WS_BUILD_DEPS,
+    },
+    WorkspaceManifestV2 {
+        name: "audit",
+        root_resource_id: 3,
+        deps: WS_AUDIT_DEPS,
+    },
+];
+
+/// Map `(operation_id, KernelErrorCode)` to an actionable neutral diagnostic message (0 heap).
+#[must_use]
+pub const fn diagnostic_reason_for_op(op_id: u32, err: KernelErrorCode) -> &'static str {
+    match (op_id, err) {
+        (OP_NS_WORKSPACE_ACTIVATE, KernelErrorCode::ResourceNotFound) => {
+            "unknown workspace manifest (press Tab after --name)"
+        }
+        (OP_STORAGE_MOUNT | OP_STORAGE_UNMOUNT, KernelErrorCode::ResourceNotFound) => {
+            "volume or mount target not online (inspect disk.list)"
+        }
+        _ => err.default_hint(),
+    }
+}
 
 pub fn compute_op_plan_digest(req: &ConsoleIpcRequestV2, wire_args: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
@@ -157,6 +270,8 @@ pub fn push_error_reply(
     let mut buf = [0u8; 128];
     let mut pos = copy_ascii_at(&mut buf, 0, "ERR(");
     pos = write_u64_dec(&mut buf, pos, u64::from(err.as_u16()));
+    pos = copy_ascii_at(&mut buf, pos, ":");
+    pos = copy_ascii_at(&mut buf, pos, err.name());
     pos = copy_ascii_at(&mut buf, pos, "): ");
     pos = copy_ascii_at(&mut buf, pos, label);
     push_reply_line(

@@ -30,6 +30,20 @@ pub(crate) struct InactiveEvictionTracker<const JOBS: usize> {
 }
 
 impl<const JOBS: usize> InactiveEvictionTracker<JOBS> {
+    /// All-zero initializer for `.bss` (`SHT_NOBITS`) placement; call `UserProcessManager::reset()`.
+    pub(crate) const ZERO: Self = Self {
+        finished_ticks: [0u64; JOBS],
+        fifo: [0u8; 64],
+        fifo_head: 0,
+        fifo_tail: 0,
+        fifo_monotonic: false,
+        min_state: 0,
+        min_slot: 0,
+        last_finish_tick: 0,
+        min_tick: 0,
+        min_other_tick: 0,
+    };
+
     #[must_use]
     pub(crate) const fn new() -> Self {
         Self {

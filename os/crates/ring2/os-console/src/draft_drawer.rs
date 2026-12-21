@@ -9,19 +9,20 @@ use crate::console::MAX_CONSOLE_LINE_BYTES;
 use crate::param_complete::{CompletionKind, CompletionPlan};
 use crate::syntax_predict::PredictionResult;
 
-/// Active Ring 2 non-authoritative interactive drawer bound to [`DraftState`] (compact 8-byte tag).
+/// Active Ring 2 non-authoritative interactive drawer (`#[repr(u8)]` so `None = 0` stays `.bss`).
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ActiveDrawer {
     #[default]
-    None,
+    None = 0,
     /// Multi-candidate completion drawer: Up/Down moves `selected`; Enter fills draft (never auto-submits).
-    CandidateList { selected: u8, count: u8 },
+    CandidateList { selected: u8, count: u8 } = 1,
     /// `F1` inline field help showing parameter types, bounds, required flags, and canonical usage.
-    FieldHelp,
+    FieldHelp = 2,
     /// `Ctrl+P` zero-write preview drawer awaiting explicit operator confirmation.
-    PreviewConfirm { req_seq: u32 },
+    PreviewConfirm { req_seq: u32 } = 3,
     /// Multi-line paste staging drawer: isolates pasted lines without auto-executing newlines.
-    PasteStaging { line_count: u8, first_line_len: u16 },
+    PasteStaging { line_count: u8, first_line_len: u16 } = 4,
 }
 
 /// Outcome of staging pasted text into [`DraftState`].

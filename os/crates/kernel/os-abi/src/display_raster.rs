@@ -2,10 +2,12 @@
 //! `#![forbid(unsafe_code)]`, zero heap, shared by `os-drv-display`, `os-svc-compositor`,
 //! and `os-console`).
 
-use crate::color_abi::{PAL_BG, PAL_CURSOR, PAL_FG};
+use crate::color_abi::{
+    ClientPaletteV2, PAL_BG, PAL_CURSOR, PAL_FG, PAL_LIST_SEL_BG, PAL_TOK_COMMAND, PAL_TOK_MUTED,
+};
 use crate::constants::{UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX};
-use crate::display_abi::RasterGridParams;
-use crate::display_geom::DirtyRectV2;
+use crate::display_abi::{RasterGridParams, ScrollbarMetrics};
+use crate::display_geom::{DirtyRectV2, encode_pixel_v2};
 use crate::display_packed_raster::{encode_palette_lut, resolve_pair_from_lut};
 use crate::glyph_font::glyph_8x16;
 
@@ -258,4 +260,111 @@ pub fn rasterize_soa_grid_diff_raw(
         }
     }
     (rects_written, px_count)
+}
+
+/// Rasterize the pixel-exact right-margin scrollbar track & thumb clipped to the active band.
+// ALLOW_REASON: bare-metal scrollbar rasterizer passes scalar band geometry without heap wrappers.
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_scrollbar_band(
+    sb: ScrollbarMetrics,
+    band_y_origin: u16,
+    band_height_px: u16,
+    fb_width: u16,
+    fb_height: u16,
+    fb_stride: usize,
+    pixel_format: u16,
+    theme: ClientPaletteV2,
+    pixels: &mut [u32],
+) -> Option<DirtyRectV2> {
+    if !sb.visible || sb.track_w == 0 || sb.track_h == 0 || band_height_px == 0 {
+        return None;
+    }
+    let tx = usize::from(sb.track_x);
+    let tw = usize::from(sb.track_w);
+    let fb_w = usize::from(fb_width);
+    let fb_h = usize::from(fb_height);
+    if tx + tw > fb_w {
+        return None;
+    }
+    let band_y0 = usize::from(band_y_origin);
+    let band_y1 = band_y0
+        .saturating_add(usize::from(band_height_px))
+        .min(fb_h);
+    let ty0 = usize::from(sb.track_y);
+    let ty1 = ty0.saturating_add(usize::from(sb.track_h)).min(fb_h);
+    let y0 = ty0.max(band_y0);
+    let y1 = ty1.min(band_y1);
+    if y0 >= y1 {
+        return None;
+    }
+    let track_px = encode_pixel_v2(theme.colors[PAL_LIST_SEL_BG as usize], pixel_format);
+    let thumb_slot = if sb.active_scroll {
+        PAL_TOK_COMMAND
+    } else {
+        PAL_TOK_MUTED
+    };
+    let thumb_px = encode_pixel_v2(theme.colors[thumb_slot as usize], pixel_format);
+    let th0 = usize::from(sb.thumb_y);
+    let th1 = th0.saturating_add(usize::from(sb.thumb_h));
+    for y in y0..y1 {
+        let color = if y >= th0 && y < th1 {
+            thumb_px
+        } else {
+            track_px
+        };
+        let off = (y - band_y0) * fb_stride + tx;
+        if let Some(dst) = pixels.get_mut(off..off + tw) {
+            dst.fill(color);
+        }
+    }
+    Some(DirtyRectV2 {
+        x: sb.track_x,
+        y: y0 as u16,
+        width: sb.track_w,
+        height: (y1 - y0) as u16,
+    })
+}
+
+/// Fill an erased UI region (e.g., previously visible scrollbar track) with `PAL_BG` inside the band.
+// ALLOW_REASON: bare-metal band eraser passes scalar geometry without heap wrappers.
+#[allow(clippy::too_many_arguments)]
+pub fn erase_rect_band(
+    rect: DirtyRectV2,
+    band_y_origin: u16,
+    band_height_px: u16,
+    fb_width: u16,
+    fb_height: u16,
+    fb_stride: usize,
+    pixel_format: u16,
+    theme: ClientPaletteV2,
+    pixels: &mut [u32],
+) -> Option<DirtyRectV2> {
+    let c = rect.clip(fb_width, fb_height);
+    if c.is_empty() || band_height_px == 0 {
+        return None;
+    }
+    let band_y0 = usize::from(band_y_origin);
+    let band_y1 = band_y0
+        .saturating_add(usize::from(band_height_px))
+        .min(usize::from(fb_height));
+    let y0 = usize::from(c.y).max(band_y0);
+    let y1 = (usize::from(c.y) + usize::from(c.height)).min(band_y1);
+    if y0 >= y1 {
+        return None;
+    }
+    let rx = usize::from(c.x);
+    let rw = usize::from(c.width);
+    let bg_px = encode_pixel_v2(theme.colors[PAL_BG as usize], pixel_format);
+    for y in y0..y1 {
+        let off = (y - band_y0) * fb_stride + rx;
+        if let Some(dst) = pixels.get_mut(off..off + rw) {
+            dst.fill(bg_px);
+        }
+    }
+    Some(DirtyRectV2 {
+        x: c.x,
+        y: y0 as u16,
+        width: c.width,
+        height: (y1 - y0) as u16,
+    })
 }

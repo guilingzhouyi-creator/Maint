@@ -34,6 +34,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.grid.clear_all(PAL_BG);
         self.scrollback.clear();
         self.scroll_offset = 0;
+        self.scrollbar_vis = crate::viewport_scroll::ScrollbarVisibility::Hidden;
         self.listview_drawn_rows = 0;
         let _ = self
             .grid
@@ -86,10 +87,13 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
 
     pub(crate) fn redraw_active_prompt(&mut self) {
         let vr = self.grid.scroll_rows();
-        let plan = if !self.draft.overflowed && self.draft.len > 0 {
+        let plan = if !self.draft.overflowed
+            && self.draft.len > 0
+            && let Some(cat) = self.catalog.as_ref()
+        {
             compute_schema_completion(
                 self.draft.as_str(),
-                &self.catalog,
+                cat,
                 self.principal_max_tier,
                 self.held_rights,
                 false,
@@ -97,18 +101,21 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         } else {
             CompletionPlan::empty()
         };
-        let hist_pred =
-            if !self.draft.overflowed && self.draft.len > 0 && plan.kind == CompletionKind::Verb {
-                compute_predictions(
-                    self.draft.as_str(),
-                    &self.catalog,
-                    &self.history,
-                    self.principal_max_tier,
-                    self.held_rights,
-                )
-            } else {
-                crate::syntax_predict::PredictionResult::empty()
-            };
+        let hist_pred = if !self.draft.overflowed
+            && self.draft.len > 0
+            && plan.kind == CompletionKind::Verb
+            && let Some(cat) = self.catalog.as_ref()
+        {
+            compute_predictions(
+                self.draft.as_str(),
+                cat,
+                &self.history,
+                self.principal_max_tier,
+                self.held_rights,
+            )
+        } else {
+            crate::syntax_predict::PredictionResult::empty()
+        };
         // Reserve viewport rows below `prompt_row` so drawers never clip at the bottom edge.
         let need_rows = if self.draft.overflowed {
             1
@@ -228,13 +235,15 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             return start_col + display_str.chars().count();
         }
         let mut spans = [StyledTokenSpan::default(); 24];
-        let span_n = highlight_input_line(
-            raw_input,
-            &self.catalog,
-            self.principal_max_tier,
-            self.held_rights,
-            &mut spans,
-        );
+        let span_n = self.catalog.as_ref().map_or(0, |cat| {
+            highlight_input_line(
+                raw_input,
+                cat,
+                self.principal_max_tier,
+                self.held_rights,
+                &mut spans,
+            )
+        });
         // Single-pass styled write prevents unchanged tokens from bouncing PAL_TOK -> PAL_FG -> PAL_TOK.
         let mut byte_pos = 0usize;
         let mut col = start_col;

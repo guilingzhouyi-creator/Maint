@@ -237,13 +237,13 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     ) -> bool {
         let op_id = inv.header.operation_id;
         if op_id == OP_CONSOLE_CLEAR {
-            self.active_pipe_stages = None;
+            self.active_pipe_stages = crate::viewport_scroll::BssOption::None;
             self.finish_active_job(0);
             self.reset_fullscreen_header();
             return true;
         }
         if op_id == OP_CONSOLE_THEME {
-            self.active_pipe_stages = None;
+            self.active_pipe_stages = crate::viewport_scroll::BssOption::None;
             let plen = inv.payload_len.min(self.wire_scratch.len());
             let mut preset_match = None;
             let mut saw_name = false;
@@ -279,7 +279,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             return true;
         }
         if op_id == OP_USER_JOB_CANCEL {
-            self.active_pipe_stages = None;
+            self.active_pipe_stages = crate::viewport_scroll::BssOption::None;
             let plen = inv.payload_len.min(self.wire_scratch.len());
             let mut jid_opt = None;
             if let Ok(mut reader) = IdlWireReader::new(&inv.header, &self.wire_scratch[..plen], &[])
@@ -309,7 +309,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             return true;
         }
         if matches!(op_id, OP_CONSOLE_HELP | OP_IDL_SCHEMA_LIST) {
-            self.active_pipe_stages = None;
+            self.active_pipe_stages = crate::viewport_scroll::BssOption::None;
             self.render_projected_catalog_help();
             return true;
         }
@@ -373,7 +373,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         };
         let source_line = line[..parsed_pipe.source_end].trim();
 
-        let mut inv = match parse_idl_command(source_line, &self.catalog, &mut self.wire_scratch) {
+        let Some(cat) = self.catalog.as_ref() else {
+            return ConsoleLoopEvent::NoOp;
+        };
+        let mut inv = match parse_idl_command(source_line, cat, &mut self.wire_scratch) {
             Ok(inv) => inv,
             Err(err) => return self.reject_parse_err(err),
         };
@@ -420,9 +423,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         };
         self.active_job_id = self.user_procmgr.spawn_job(&spec, &mut (), now_tick).ok();
         self.active_pipe_stages = if parsed_pipe.stages.is_empty() {
-            None
+            crate::viewport_scroll::BssOption::None
         } else {
-            Some(parsed_pipe.stages)
+            crate::viewport_scroll::BssOption::Some(parsed_pipe.stages)
         };
 
         self.fold_prompt_transient(true);

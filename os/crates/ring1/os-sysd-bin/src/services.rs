@@ -293,7 +293,8 @@ impl<const CAP: usize> WorkspaceActivateHandler<'_, CAP> {
                 }
             }
             ResourceKind::Service => {
-                let dom = ((dep.resource_id >> 32) as u16).max(dep.resource_id as u16);
+                let hi = (dep.resource_id >> 32) as u16;
+                let dom = if hi != 0 { hi } else { dep.resource_id as u16 };
                 let op = dep.resource_id as u32;
                 if let Some(c) = self.registry.lookup_by_id(dom, op) {
                     if dep.required_interface_ver != 0

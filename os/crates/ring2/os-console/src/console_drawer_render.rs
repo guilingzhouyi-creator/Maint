@@ -120,7 +120,12 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             }
             return;
         }
-        let Some(entry) = self.catalog.lookup_by_name(item).copied() else {
+        let Some(entry) = self
+            .catalog
+            .as_ref()
+            .and_then(|cat| cat.lookup_by_name(item))
+            .copied()
+        else {
             return;
         };
         if col + 10 >= vc {
@@ -182,7 +187,11 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             .split_ascii_whitespace()
             .next()
             .unwrap_or("");
-        let Some(entry) = self.catalog.lookup_by_name(verb) else {
+        let Some(entry) = self
+            .catalog
+            .as_ref()
+            .and_then(|cat| cat.lookup_by_name(verb))
+        else {
             let msg = english_default_message(MSG_F1_DEFAULT_HELP);
             let _ = self.grid.write_str_at(r + 1, 2, msg, PAL_TOK_TYPE, PAL_BG);
             return 1;

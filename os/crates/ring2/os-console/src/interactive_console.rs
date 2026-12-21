@@ -36,6 +36,7 @@ use crate::syntax_predict::{PredictionViewMode, compute_predictions};
 use crate::terminal_grid::{
     DEFAULT_GRID_CELLS, DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS, TerminalGridSoA,
 };
+use crate::viewport_scroll::{BssOption, ScrollbarVisibility};
 
 /// Fullscreen frameless unprivileged Ring 2 interactive console engine (`0` unsafe, `0` alloc).
 pub struct InteractiveConsole<
@@ -43,7 +44,7 @@ pub struct InteractiveConsole<
     const ROWS: usize = DEFAULT_GRID_ROWS,
     const CELLS: usize = DEFAULT_GRID_CELLS,
 > {
-    pub catalog: CatalogProjectionView<32>,
+    pub catalog: BssOption<CatalogProjectionView<32>>,
     pub user_procmgr: UserProcessManager<16, 4>,
     pub grid: TerminalGridSoA<COLS, ROWS, CELLS>,
     pub scrollback: ScrollbackRing,
@@ -54,7 +55,7 @@ pub struct InteractiveConsole<
     pub draft: DraftState,
     pub(crate) wire_scratch: [u8; 512],
     pub(crate) history_nav: Option<usize>,
-    pub(crate) active_pipe_stages: Option<PipeStageList>,
+    pub(crate) active_pipe_stages: BssOption<PipeStageList>,
     pub(crate) active_job_id: Option<u32>,
     pub selected_job_id: Option<u32>,
     pub(crate) active_session_id: u32,
@@ -74,6 +75,9 @@ pub struct InteractiveConsole<
     pub(crate) last_fast_status: KernelFastStatusSnapshot,
     pub(crate) scroll_offset: usize,
     pub(crate) last_scrollbar: ScrollbarMetrics,
+    pub(crate) scrollbar_vis: ScrollbarVisibility,
+    pub(crate) scrollbar_autohide_ticks: u64,
+    pub(crate) needs_backdrop_flush: bool,
     pub(crate) in_input_batch: bool,
     pub(crate) prompt_dirty: bool,
 }
@@ -93,6 +97,20 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     ) -> Result<(), KernelErrorCode> {
         scope.validate()?;
         self.theme = ClientPaletteV2::by_preset(preset);
+        self.focus_generation = 1;
+        self.last_cmd_ok = true;
+        self.last_fast_status = KernelFastStatusSnapshot::EMPTY;
+        self.scrollbar_autohide_ticks = crate::viewport_scroll::DEFAULT_SCROLLBAR_AUTOHIDE_TICKS;
+        self.grid.cursor_visible = true;
+        self.grid.dirty_spans.fill((0xFF, 0));
+        self.grid
+            .status_bar
+            .fill(os_abi::display_abi::PackedCell::new(
+                0x20,
+                os_abi::color_abi::PAL_FG,
+                os_abi::color_abi::PAL_LIST_SEL_BG,
+                0,
+            ));
         self.grid.set_visible_for_framebuffer(
             fb_width,
             fb_height,
@@ -137,14 +155,18 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         catalog: &CatalogProjectionView<32>,
     ) -> Result<(), KernelErrorCode> {
         scope.validate()?;
-        self.catalog.clone_from(catalog);
+        if let Some(dst) = self.catalog.as_mut() {
+            dst.clone_from(catalog);
+        } else {
+            self.catalog = BssOption::Some(catalog.clone());
+        }
         self.principal_kind = scope.principal_kind;
         self.principal_max_tier = scope.max_tier.min(SVC_TIER_MAX);
         self.held_rights = scope.max_rights_mask & KERN_CAP_RIGHT_ALL;
         self.policy_epoch = scope.ns_epoch.max(1);
         self.active_session_id = scope.session_id;
         self.set_active_workspace("workspace");
-        self.active_pipe_stages = None;
+        self.active_pipe_stages = BssOption::None;
         self.active_job_id = None;
         self.selected_job_id = None;
         self.active_req_seq = 0;
@@ -156,9 +178,11 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.scrollback.clear();
         self.scroll_offset = 0;
         self.last_scrollbar = ScrollbarMetrics::EMPTY;
+        self.scrollbar_vis = ScrollbarVisibility::Hidden;
+        self.needs_backdrop_flush = false;
         self.prompt_dirty = false;
         self.stream_consumer = StreamOutputConsumer::new(RenderFrameBudget::DEFAULT_INTERACTIVE);
-        self.user_procmgr = UserProcessManager::new();
+        self.user_procmgr.reset();
         let _ = self.user_procmgr.register_session(scope)?;
         self.grid.mark_all_dirty();
         Ok(())
@@ -174,40 +198,14 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.switch_session_ref(scope, &catalog)
     }
 
-    #[must_use]
-    pub const fn focus_generation(&self) -> u64 {
-        self.focus_generation
-    }
-
-    #[must_use]
-    pub const fn active_req_seq(&self) -> u32 {
-        self.active_req_seq
-    }
-
-    #[must_use]
-    pub const fn active_pipe_stages(&self) -> Option<&PipeStageList> {
-        self.active_pipe_stages.as_ref()
-    }
-
-    pub fn take_active_pipe_stages(&mut self) -> Option<PipeStageList> {
-        self.active_pipe_stages.take()
-    }
-
-    #[must_use]
-    pub fn wire_payload(&self, len: usize) -> &[u8] {
-        &self.wire_scratch[..len.min(self.wire_scratch.len())]
-    }
-
-    #[must_use]
-    pub fn input_str(&self) -> &str {
-        self.draft.as_str()
-    }
-
     fn refresh_candidate_drawer(&mut self) {
-        if self.predict_mode == PredictionViewMode::ListView && self.draft.len > 0 {
+        if self.predict_mode == PredictionViewMode::ListView
+            && self.draft.len > 0
+            && let Some(cat) = self.catalog.as_ref()
+        {
             let plan = compute_schema_completion(
                 self.draft.as_str(),
-                &self.catalog,
+                cat,
                 self.principal_max_tier,
                 self.held_rights,
                 false,
@@ -218,29 +216,13 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         }
     }
 
-    /// Process one [`os_abi::pointer_abi::PointerEventV2`] (mouse scroll wheel -> 3 lines/detent).
-    pub fn feed_pointer_event(
-        &mut self,
-        ev: os_abi::pointer_abi::PointerEventV2,
-    ) -> ConsoleLoopEvent {
-        if ev.validate().is_err() {
-            return ConsoleLoopEvent::NoOp;
-        }
-        if ev.focus_generation != 0 && ev.focus_generation < self.focus_generation {
-            return ConsoleLoopEvent::NoOp;
-        }
-        if ev.wheel_v != 0 && self.scroll_by_delta(ev.wheel_v.saturating_mul(3)) {
-            return ConsoleLoopEvent::Edited;
-        }
-        ConsoleLoopEvent::NoOp
-    }
-
     /// Process one [`KeyEventV2`] inside unprivileged Ring 2 (zero supervisor authority).
     pub fn feed_key_event(&mut self, ev: KeyEventV2, now_tick: u64) -> ConsoleLoopEvent {
+        self.last_tick = now_tick;
         if ev.action != KeyActionV2::Press as u8 {
             return ConsoleLoopEvent::NoOp;
         }
-        if let Some(scroll_ev) = self.try_handle_scroll_key(ev) {
+        if let Some(scroll_ev) = self.try_handle_scroll_key(ev, now_tick) {
             return scroll_ev;
         }
         if self.scroll_offset > 0 {
@@ -270,7 +252,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 return ConsoleLoopEvent::Edited;
             }
             // Empty draft: cancel ONLY explicitly selected (or foreground) same-principal job.
-            self.active_pipe_stages = None;
+            self.active_pipe_stages = BssOption::None;
             if let Some(sel_jid) = self.selected_job_id.take() {
                 if self
                     .user_procmgr
@@ -340,9 +322,12 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             if self.draft.len == 0 {
                 return ConsoleLoopEvent::NoOp;
             }
+            let Some(cat) = self.catalog.as_ref() else {
+                return ConsoleLoopEvent::NoOp;
+            };
             let plan = compute_schema_completion(
                 self.draft.as_str(),
-                &self.catalog,
+                cat,
                 self.principal_max_tier,
                 self.held_rights,
                 false,
@@ -350,7 +335,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             let pred = if plan.kind == CompletionKind::Verb {
                 compute_predictions(
                     self.draft.as_str(),
-                    &self.catalog,
+                    cat,
                     &self.history,
                     self.principal_max_tier,
                     self.held_rights,
@@ -386,9 +371,12 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             return ConsoleLoopEvent::Edited;
         }
         if ev.keycode == KEY_TAB {
+            let Some(cat) = self.catalog.as_ref() else {
+                return ConsoleLoopEvent::Completed(0);
+            };
             let plan = compute_schema_completion(
                 self.draft.as_str(),
-                &self.catalog,
+                cat,
                 self.principal_max_tier,
                 self.held_rights,
                 true,

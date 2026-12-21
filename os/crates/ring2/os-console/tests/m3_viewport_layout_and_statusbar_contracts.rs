@@ -36,7 +36,10 @@ unsafe impl GlobalAlloc for CountingAlloc {
 #[global_allocator]
 static GLOBAL: CountingAlloc = CountingAlloc;
 
-fn row_text(c: &InteractiveConsole, row: usize) -> String {
+fn row_text<const C: usize, const R: usize, const N: usize>(
+    c: &InteractiveConsole<C, R, N>,
+    row: usize,
+) -> String {
     let mut s = String::new();
     for col in 0..c.grid.visible_cols() {
         let ch = c

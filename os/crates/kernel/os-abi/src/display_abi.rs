@@ -130,7 +130,9 @@ impl BootFramebufferDescV2 {
     }
 }
 
-pub use crate::display_geom::{DirtyRectV2, encode_pixel_v2};
+pub use crate::display_geom::{
+    DirtyRectV2, DirtyRowMask128, encode_pixel_v2, viewport_pad_x, viewport_row_y_bounds,
+};
 
 /// Batched dirty-rect surface commit request for `ClosedSyscallOp::SurfaceCommitOp` (21).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -325,13 +327,14 @@ impl ScrollbarMetrics {
     }
 }
 
-/// Incremental right-margin scrollbar render operation (supports clean hide-on-clear erasure).
+/// Incremental right-margin scrollbar render operation (`#[repr(u8)]` so `None = 0` stays `.bss`).
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ScrollbarDrawOp {
     #[default]
-    None,
-    Draw(ScrollbarMetrics),
-    Erase(DirtyRectV2),
+    None = 0,
+    Draw(ScrollbarMetrics) = 1,
+    Erase(DirtyRectV2) = 2,
 }
 
 impl ScrollbarDrawOp {
@@ -355,7 +358,7 @@ pub struct PackedGridBandParams<'a> {
     pub scroll_rows: usize,
     pub ring_rows: usize,
     pub ring_top: usize,
-    pub dirty_rows: u64,
+    pub dirty_rows: DirtyRowMask128,
     pub dirty_spans: &'a [(u8, u8)],
     pub cells: &'a [PackedCell],
     pub status_bar: &'a [PackedCell],

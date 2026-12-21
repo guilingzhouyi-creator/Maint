@@ -53,6 +53,44 @@ impl<const JOBS: usize, const SESSIONS: usize> UserProcessManager<JOBS, SESSIONS
         valid_mask_u64(JOBS)
     };
 
+    /// All-zero initializer for `.bss` (`SHT_NOBITS`) static placement; call `reset()` before use.
+    pub const ZERO: Self = Self {
+        occupied_mask: 0,
+        active_mask: 0,
+        fg_mask: 0,
+        next_job_id: 0,
+        next_group_id: 0,
+        total_spawned: 0,
+        total_cancelled: 0,
+        total_completed: 0,
+        hot_job_ids: [0u32; JOBS],
+        hot_session_ids: [0u32; JOBS],
+        hot_group_ids: [0u32; JOBS],
+        hot_session_slots: [0u8; JOBS],
+        eviction: InactiveEvictionTracker::ZERO,
+        sessions: UserSessionTable::new(),
+        jobs: [UserJobRecord::ZERO; JOBS],
+    };
+
+    /// Reset in place without constructing a stack copy (`0` extra stack bytes on Ring 2 CPL3).
+    pub fn reset(&mut self) {
+        self.occupied_mask = 0;
+        self.active_mask = 0;
+        self.fg_mask = 0;
+        self.next_job_id = 1;
+        self.next_group_id = 1;
+        self.total_spawned = 0;
+        self.total_cancelled = 0;
+        self.total_completed = 0;
+        self.hot_job_ids.fill(0);
+        self.hot_session_ids.fill(0);
+        self.hot_group_ids.fill(0);
+        self.hot_session_slots.fill(0);
+        self.eviction = InactiveEvictionTracker::new();
+        self.sessions = UserSessionTable::new();
+        self.jobs.fill(UserJobRecord::empty());
+    }
+
     #[inline(always)]
     #[must_use]
     pub const fn new() -> Self {

@@ -81,6 +81,7 @@ pub mod shm_spsc;
 pub mod slot_mask;
 pub mod state_machine;
 pub mod stream_abi;
+pub mod surface_lease;
 pub mod syscall_abi;
 pub mod thread_abi;
 pub mod tlv;

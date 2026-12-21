@@ -357,9 +357,13 @@ fn plan9_typed_pipeline_and_ring2_user_jobs_work_and_reject_single_pipe() {
 
     // Syntax highlighting marks `|>` as TYPE and stage ops as COMMAND.
     let mut spans = [StyledTokenSpan::default(); 16];
+    assert!(c.catalog.is_some());
+    let Some(cat) = c.catalog.as_ref() else {
+        return;
+    };
     let n = highlight_input_line(
         "dev.list |> where domain == ring1.devmgr |> select metric value",
-        &c.catalog,
+        cat,
         SVC_TIER_MAX,
         KERN_CAP_RIGHT_ALL,
         &mut spans,

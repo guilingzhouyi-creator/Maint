@@ -239,7 +239,7 @@ fn q5_terminal_grid_row_hash_prunes_unchanged_repainted_rows() {
     assert_eq!(grid.dirty_rows().count_ones(), 2);
     // First flush latches committed_row_hashes for rows 0 and 1.
     grid.clear_dirty();
-    assert_eq!(grid.dirty_rows(), 0);
+    assert!(grid.dirty_rows().is_empty());
 
     // Repainting row 0 & row 1 with IDENTICAL text marks them dirty, then Row-Hash prunes BOTH!
     grid.clear_row(0, PAL_BG);
@@ -248,7 +248,7 @@ fn q5_terminal_grid_row_hash_prunes_unchanged_repainted_rows() {
     let _ = grid.write_str_at(1, 0, "prompt> sys.status", PAL_FG, PAL_BG);
     assert_eq!(grid.dirty_rows().count_ones(), 2);
     assert_eq!(grid.prune_unchanged_dirty_rows(), 2);
-    assert_eq!(grid.dirty_rows(), 0);
+    assert!(grid.dirty_rows().is_empty());
     assert_eq!(grid.row_hash_skips(), 2);
 
     // Modifying row 1 keeps row 1 dirty while pruning unchanged row 0.
@@ -257,7 +257,10 @@ fn q5_terminal_grid_row_hash_prunes_unchanged_repainted_rows() {
     grid.clear_row(1, PAL_BG);
     let _ = grid.write_str_at(1, 0, "prompt> dev.list", PAL_FG, PAL_BG);
     assert_eq!(grid.prune_unchanged_dirty_rows(), 1);
-    assert_eq!(grid.dirty_rows(), 1u64 << 1);
+    assert_eq!(
+        grid.dirty_rows(),
+        os_abi::display_abi::DirtyRowMask128::single(1)
+    );
     assert_eq!(grid.row_hash_skips(), 3);
 
     // Theme/full redraw invalidation (`mark_all_dirty`) MUST NOT prune any row.

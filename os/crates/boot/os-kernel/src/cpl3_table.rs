@@ -4,7 +4,7 @@
 //! - Slot 0: Ring 1 `\EFI\OS\SYSD.ELF` (`CR3 #1 / ASID=1`, `ProcessRealm::GovernanceControl`, PID=1)
 //! - Slot 1: Ring 2 `\EFI\OS\CONSOLE.ELF` (`CR3 #2 / ASID=2`, `ProcessRealm::UserSession`, PID=2)
 //! - Slot 2: Isolated `\EFI\OS\BLKDRV.ELF` (`CR3 #3 / ASID=3`, `ProcessRealm::DriverHost`, PID=3)
-//! - Slots 3..7: Reserved for future isolated user-space driver domains (Net/GPU/USB).
+//! - Slots 3..7: Dynamic Ring 2 user sessions (`UserSession`) or isolated driver domains (`DriverHost`).
 
 #![cfg(target_os = "none")]
 
@@ -40,6 +40,7 @@ pub struct Cpl3ProcessSlot {
     pub stack_top_vaddr: u64,
     pub shm_portal_vaddr: u64,
     pub vtime_ticks: u64,
+    pub slice_ticks: u32,
     pub asid: u16,
     pub pid: u16,
     pub domain_id: u32,
@@ -55,6 +56,7 @@ pub const EMPTY_SLOT: Cpl3ProcessSlot = Cpl3ProcessSlot {
     stack_top_vaddr: 0,
     shm_portal_vaddr: 0,
     vtime_ticks: 0,
+    slice_ticks: 0,
     asid: 0,
     pid: 0,
     domain_id: 0,
@@ -67,11 +69,12 @@ pub struct Cpl3ProcessTable<const N: usize = MAX_CPL3_SLOTS> {
     pub invpcid_enabled: bool,
     pub flush_slot_mask: u8,
     pub active_slot: usize,
+    pub focused_user_slot: usize,
+    pub last_user_slot: usize,
     pub kernel_pml4_phys: u64,
     pub slots: [Cpl3ProcessSlot; N],
     pub saved_frames: [TrapFrame; N],
     pub ring2_wait_polls: u32,
-    pub ring2_slice_ticks: u32,
     pub logged_escalation_blocked: bool,
     pub logged_watchdog_ok: bool,
     pub logged_timer_preempt_ok: bool,
@@ -85,15 +88,59 @@ impl<const N: usize> Cpl3ProcessTable<N> {
             invpcid_enabled: false,
             flush_slot_mask: 0,
             active_slot: SLOT_SYSD,
+            focused_user_slot: SLOT_CONSOLE,
+            last_user_slot: SLOT_CONSOLE,
             kernel_pml4_phys: 0,
             slots: [EMPTY_SLOT; N],
             saved_frames: [TrapFrame::ZERO; N],
             ring2_wait_polls: 0,
-            ring2_slice_ticks: 0,
             logged_escalation_blocked: false,
             logged_watchdog_ok: false,
             logged_timer_preempt_ok: false,
         }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn is_user_session_slot(&self, idx: usize) -> bool {
+        self.slots
+            .get(idx)
+            .is_some_and(|s| s.pml4_phys != 0 && s.realm == ProcessRealm::UserSession as u8)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn is_driver_slot(&self, idx: usize) -> bool {
+        self.slots
+            .get(idx)
+            .is_some_and(|s| s.realm == ProcessRealm::DriverHost as u8)
+    }
+
+    /// Update focused Ring 2 user slot (strictly validates slot is an installed `UserSession`).
+    pub fn set_focused_user_slot(&mut self, idx: usize) -> bool {
+        if self.is_user_session_slot(idx) && self.slots[idx].state == Cpl3SlotState::Runnable {
+            self.focused_user_slot = idx;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Resolve which runnable Ring 2 user slot Ring 1's `UserWaitNotify(hint_slot)` resumes.
+    #[must_use]
+    pub fn resolve_resume_user_slot(&self, hint_slot: usize) -> usize {
+        if hint_slot > 0
+            && self.is_user_session_slot(hint_slot)
+            && self.slots[hint_slot].state == Cpl3SlotState::Runnable
+        {
+            return hint_slot;
+        }
+        if self.is_user_session_slot(self.focused_user_slot)
+            && self.slots[self.focused_user_slot].state == Cpl3SlotState::Runnable
+        {
+            return self.focused_user_slot;
+        }
+        SLOT_CONSOLE
     }
 
     #[cold]
@@ -131,7 +178,7 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         percpu: &mut PerCpuArea,
     ) {
         self.active_slot = next_slot;
-        self.ring2_slice_ticks = 0;
+        self.slots[next_slot].slice_ticks = 0;
         let target = self.slots[next_slot];
         stamp_percpu_slot(percpu, &target);
         let slot_bit = 1u8 << (next_slot as u8);
@@ -213,6 +260,7 @@ pub fn slot_from_desc(
         stack_top_vaddr: d.stack_top_vaddr,
         shm_portal_vaddr: d.shm_portal_vaddr,
         vtime_ticks: 0,
+        slice_ticks: 0,
         asid: if d.asid != 0 {
             d.asid
         } else {

@@ -364,16 +364,18 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     /// Render capability-scoped `console.help` / `idl.list` directly from [`CatalogProjectionView`]
     /// across full viewport width (zero 32-byte `IdlCellV2::Text` summary truncation, semantic ACCESS badges).
     pub fn render_projected_catalog_help(&mut self) {
+        let Some(cat) = self.catalog.as_ref() else {
+            return;
+        };
         let mut nat = [4usize, 7, 6, 7];
-        self.catalog
-            .for_each_scoped(self.principal_max_tier, self.held_rights, "", |c| {
-                nat[0] = nat[0].max(c.name_str().chars().count());
-                nat[1] = nat[1].max(access_badge_for_entry(c).0.len());
-                let mut pbuf = [0u8; 48];
-                nat[2] = nat[2].max(format_entry_params(c, &mut pbuf).min(25));
-                nat[3] = nat[3].max(c.summary_str().chars().count());
-                true
-            });
+        cat.for_each_scoped(self.principal_max_tier, self.held_rights, "", |c| {
+            nat[0] = nat[0].max(c.name_str().chars().count());
+            nat[1] = nat[1].max(access_badge_for_entry(c).0.len());
+            let mut pbuf = [0u8; 48];
+            nat[2] = nat[2].max(format_entry_params(c, &mut pbuf).min(25));
+            nat[3] = nat[3].max(c.summary_str().chars().count());
+            true
+        });
         let layout = ViewportColumnLayout::compute(
             self.grid.visible_cols(),
             2,
@@ -402,7 +404,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             held_rights,
             ..
         } = self;
-        catalog.for_each_scoped(*principal_max_tier, *held_rights, "", |entry| {
+        let Some(cat) = catalog.as_ref() else {
+            return;
+        };
+        cat.for_each_scoped(*principal_max_tier, *held_rights, "", |entry| {
             let vr = grid.newline_with(PAL_BG, |ev| scrollback.push_row(ev, PAL_BG));
             let (badge, bpal) = access_badge_for_entry(entry);
             let mut pbuf = [0u8; 48];

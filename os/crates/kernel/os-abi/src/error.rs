@@ -152,4 +152,110 @@ impl KernelErrorCode {
     pub const fn is_ok(self) -> bool {
         matches!(self, Self::Ok)
     }
+
+    /// Canonical neutral English symbolic name for Ring 1 / Ring 2 diagnostics (0 heap).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ok => "Ok",
+            Self::InvalidMagic => "InvalidMagic",
+            Self::UnsupportedVersion => "UnsupportedVersion",
+            Self::InvalidLength => "InvalidLength",
+            Self::InvalidField => "InvalidField",
+            Self::InvalidCrc => "InvalidCrc",
+            Self::ReservedNonZero => "ReservedNonZero",
+            Self::UnknownFlag => "UnknownFlag",
+            Self::UnknownOpcode => "UnknownOpcode",
+            Self::InvalidUri => "InvalidUri",
+            Self::UriTooLong => "UriTooLong",
+            Self::InvalidPolicy => "InvalidPolicy",
+            Self::PolicyDowngradeDenied => "PolicyDowngradeDenied",
+            Self::PolicyNoOp => "PolicyNoOp",
+            Self::PolicyEpochOverflow => "PolicyEpochOverflow",
+            Self::ReceiptSeqOverflow => "ReceiptSeqOverflow",
+            Self::StalePolicyEpoch => "StalePolicyEpoch",
+            Self::IdentityMismatch => "IdentityMismatch",
+            Self::PrincipalDenied => "PrincipalDenied",
+            Self::TierDenied => "TierDenied",
+            Self::ApprovalRequired => "ApprovalRequired",
+            Self::ApprovalConflict => "ApprovalConflict",
+            Self::ApprovalExpired => "ApprovalExpired",
+            Self::ApprovalConsumed => "ApprovalConsumed",
+            Self::ApprovalQueueFull => "ApprovalQueueFull",
+            Self::CapTableFull => "CapTableFull",
+            Self::OwnerMismatch => "OwnerMismatch",
+            Self::InvalidGeneration => "InvalidGeneration",
+            Self::CapRetired => "CapRetired",
+            Self::PermissionDenied => "PermissionDenied",
+            Self::CorruptCdt => "CorruptCdt",
+            Self::CdtQueueFull => "CdtQueueFull",
+            Self::EpochBitmapFull => "EpochBitmapFull",
+            Self::ReplyConsumed => "ReplyConsumed",
+            Self::BudgetExhausted => "BudgetExhausted",
+            Self::BudgetContextRevoked => "BudgetContextRevoked",
+            Self::NamespaceDenied => "NamespaceDenied",
+            Self::MountCapRevoked => "MountCapRevoked",
+            Self::InvalidMountFlags => "InvalidMountFlags",
+            Self::ResourceNotFound => "ResourceNotFound",
+            Self::ToolNotFound => "ToolNotFound",
+            Self::ProviderConflict => "ProviderConflict",
+            Self::BackpressureFull => "BackpressureFull",
+            Self::ShmPoisoned => "ShmPoisoned",
+            Self::ProtocolError => "ProtocolError",
+            Self::NotInitialized => "NotInitialized",
+            Self::UnsupportedOpcode => "UnsupportedOpcode",
+            Self::UnsupportedArch => "UnsupportedArch",
+            Self::Unsupported => "Unsupported",
+            Self::InternalCorruption => "InternalCorruption",
+            Self::InvalidTransfer => "InvalidTransfer",
+            Self::EntropyUnavailable => "EntropyUnavailable",
+            Self::QuotaExceeded => "QuotaExceeded",
+            Self::InvalidCdtParent => "InvalidCdtParent",
+            Self::SlotNotFound => "SlotNotFound",
+            Self::InvalidObjectKind => "InvalidObjectKind",
+            Self::InvalidRights => "InvalidRights",
+            Self::BufferTooSmall => "BufferTooSmall",
+            Self::Suspended => "Suspended",
+            Self::InvalidRequest => "InvalidRequest",
+            Self::Overrun => "Overrun",
+            Self::Cancelled => "Cancelled",
+            Self::Busy => "Busy",
+        }
+    }
+
+    /// Concise neutral remediation hint for operator-facing diagnostics (0 heap).
+    #[must_use]
+    pub const fn default_hint(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::ResourceNotFound => "target resource not found or offline",
+            Self::ToolNotFound => "operation not registered in Ring 1 sysd",
+            Self::ApprovalRequired => "T2 approval required (confirm Layer 2 card)",
+            Self::ApprovalExpired | Self::ApprovalConsumed | Self::ApprovalConflict => {
+                "approval token invalid or already consumed"
+            }
+            Self::PermissionDenied
+            | Self::TierDenied
+            | Self::PrincipalDenied
+            | Self::NamespaceDenied
+            | Self::InvalidRights => "insufficient session tier or capability rights",
+            Self::InvalidGeneration | Self::StalePolicyEpoch | Self::CapRetired => {
+                "stale generation or policy epoch; refresh and retry"
+            }
+            Self::ProviderConflict => "resource already bound or mounted",
+            Self::InvalidField | Self::InvalidMountFlags | Self::InvalidRequest => {
+                "invalid argument value or flag combination (press F1 for schema)"
+            }
+            Self::QuotaExceeded | Self::BudgetExhausted | Self::BackpressureFull => {
+                "quota, budget, or queue capacity exceeded"
+            }
+            Self::NotInitialized => "subsystem or driver not initialized",
+            Self::Unsupported | Self::UnsupportedOpcode | Self::UnsupportedVersion => {
+                "unsupported operation or ABI version"
+            }
+            Self::Cancelled => "operation cancelled",
+            Self::Busy => "target busy; retry shortly",
+            _ => "request rejected by Ring 1 service contract",
+        }
+    }
 }

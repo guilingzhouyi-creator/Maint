@@ -18,14 +18,39 @@ use os_svc_bus::{
 
 use crate::SysdRuntimeState;
 pub use crate::reply_fmt::{
-    apply_pipe_stages_in_place, compute_op_plan_digest, finalize_reply_eof, push_error_reply,
-    push_reply_line, seal_typed_table_reply, stream_table_into_reply, validate_operation_ir,
-    with_fallback_table,
+    DEFAULT_BOOT_WORKSPACES, apply_pipe_stages_in_place, compute_op_plan_digest,
+    diagnostic_reason_for_op, finalize_reply_eof, push_error_reply, push_reply_line,
+    seal_typed_table_reply, stream_table_into_reply, validate_operation_ir, with_fallback_table,
 };
 use crate::services::{
     IdlCatalogQueryProvider, LiveTelemetryQueryProvider, StorageMountHandler,
     WorkspaceActivateHandler,
 };
+
+// ALLOW_REASON: bare-metal reply helper forwards scalar SHM metadata without heap wrappers.
+#[allow(clippy::too_many_arguments)]
+fn fail_reply(
+    reply: &mut ConsoleIpcReplyV2,
+    req: &ConsoleIpcRequestV2,
+    freshness: DataFreshness,
+    render_epoch: u32,
+    now_tick: u64,
+    err: KernelErrorCode,
+    label: &str,
+) -> bool {
+    push_error_reply(
+        reply,
+        req.req_seq,
+        req.domain_id,
+        freshness,
+        render_epoch,
+        now_tick,
+        err,
+        label,
+    );
+    finalize_reply_eof(reply);
+    false
+}
 
 impl SysdRuntimeState {
     /// Execute a T0/T1 request via `ServiceHandlerRegistry` -> `QueryProviderRegistry`.
@@ -105,20 +130,15 @@ impl SysdRuntimeState {
                     finalize_reply_eof(reply);
                     true
                 }
-                Err(err) => {
-                    push_error_reply(
-                        reply,
-                        req.req_seq,
-                        req.domain_id,
-                        DataFreshness::Live,
-                        render_epoch,
-                        now_tick,
-                        err,
-                        "cancel denied or receipt not cancellable",
-                    );
-                    finalize_reply_eof(reply);
-                    false
-                }
+                Err(err) => fail_reply(
+                    reply,
+                    req,
+                    DataFreshness::Live,
+                    render_epoch,
+                    now_tick,
+                    err,
+                    "cancel denied or receipt not cancellable",
+                ),
             };
         }
 
@@ -133,23 +153,19 @@ impl SysdRuntimeState {
                     } else {
                         "Operation IR validation rejected request"
                     };
-                    push_error_reply(
-                        reply,
-                        req.req_seq,
-                        req.domain_id,
-                        freshness,
-                        render_epoch,
-                        now_tick,
-                        err,
-                        label,
-                    );
-                    finalize_reply_eof(reply);
-                    return false;
+                    return fail_reply(reply, req, freshness, render_epoch, now_tick, err, label);
                 }
             };
         let wire_args = &req.wire_args[..wire_len];
 
         // 1. Registered read-only QueryProviderRegistry dispatch.
+        let mut live_telem = telem;
+        if self.discovered_disk_blocks > 0 {
+            live_telem.pool_total_blocks = live_telem
+                .pool_total_blocks
+                .max(self.discovered_disk_blocks);
+            live_telem.disks_online = live_telem.disks_online.max(1);
+        }
         if self
             .query_routes
             .resolve(req.domain_id, req.operation_id)
@@ -158,7 +174,10 @@ impl SysdRuntimeState {
             let mut comp = self.compositor.snapshot_stats();
             comp.frames_committed = comp.frames_committed.max(self.observed_l0_frames);
             comp.direct_blit_hits = comp.direct_blit_hits.max(self.observed_l0_frames);
-            let telem_prov = LiveTelemetryQueryProvider { telem, comp };
+            let telem_prov = LiveTelemetryQueryProvider {
+                telem: live_telem,
+                comp,
+            };
             let idl_prov = IdlCatalogQueryProvider {
                 registry: &self.registry,
             };
@@ -225,18 +244,15 @@ impl SysdRuntimeState {
                 Ok(true) => return true,
                 Ok(false) => {}
                 Err(err) => {
-                    push_error_reply(
+                    return fail_reply(
                         reply,
-                        req.req_seq,
-                        req.domain_id,
+                        req,
                         freshness,
                         render_epoch,
                         now_tick,
                         err,
                         "query provider or pipeline rejected request",
                     );
-                    finalize_reply_eof(reply);
-                    return false;
                 }
             }
         }
@@ -288,18 +304,15 @@ impl SysdRuntimeState {
                     return true;
                 }
                 Err(err) => {
-                    push_error_reply(
+                    return fail_reply(
                         reply,
-                        req.req_seq,
-                        req.domain_id,
+                        req,
                         DataFreshness::Live,
                         render_epoch,
                         now_tick,
                         err,
                         "receipt idempotency conflict or ledger full",
                     );
-                    finalize_reply_eof(reply);
-                    return false;
                 }
             }
         }
@@ -334,7 +347,7 @@ impl SysdRuntimeState {
                     registry: &self.registry,
                     approvals: &self.approvals,
                     dev_loop: &self.dev_loop,
-                    telem,
+                    telem: live_telem,
                     schema_fingerprint: req.schema_fingerprint,
                 };
                 ws_h.handle(&hctx, target_tbl)
@@ -423,23 +436,8 @@ impl SysdRuntimeState {
                         now_tick,
                     );
                 }
-                let label = if err == KernelErrorCode::ToolNotFound {
-                    "operation not registered in Ring 1 sysd"
-                } else {
-                    "service handler rejected request"
-                };
-                push_error_reply(
-                    reply,
-                    req.req_seq,
-                    req.domain_id,
-                    freshness,
-                    render_epoch,
-                    now_tick,
-                    err,
-                    label,
-                );
-                finalize_reply_eof(reply);
-                false
+                let label = diagnostic_reason_for_op(req.operation_id, err);
+                fail_reply(reply, req, freshness, render_epoch, now_tick, err, label)
             }
         }
     }

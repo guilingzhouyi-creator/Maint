@@ -3,11 +3,11 @@
 
 use crate::color_abi::{
     CLIENT_COLOR_COUNT, ClientPaletteV2, MIN_FG_BG_CONTRAST, PAL_BG, PAL_CONTEXT_FG, PAL_CURSOR,
-    PAL_FG, PAL_LIST_SEL_BG, PAL_TOK_COMMAND, PAL_TOK_MUTED, rgb_manhattan_distance,
+    PAL_FG, PAL_LIST_SEL_BG, rgb_manhattan_distance,
 };
 use crate::constants::{UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX};
-use crate::display_abi::{PackedCell, PackedGridBandParams, ScrollbarMetrics};
-use crate::display_geom::{DirtyRectV2, encode_pixel_v2};
+use crate::display_abi::{PackedCell, PackedGridBandParams};
+use crate::display_geom::{DirtyRectV2, encode_pixel_v2, viewport_pad_x, viewport_row_y_bounds};
 use crate::display_raster::write_glyph_row_8px;
 use crate::glyph_font::glyph_8x16;
 
@@ -66,7 +66,7 @@ fn fill_blank_cell_clipped(
 ) -> u64 {
     let mut drawn = 0u64;
     for r in y_start..y_end {
-        let off = (rel_y + r) * stride + px;
+        let off = (rel_y + (r - y_start)) * stride + px;
         if let Some(dst) = pixels.get_mut(off..off + 8) {
             dst.fill(bg);
             drawn += 8;
@@ -91,7 +91,7 @@ fn raster_glyph_clipped_band(
 ) -> u64 {
     let mut drawn = 0u64;
     for (r, row_mask) in bits.into_iter().enumerate().take(y_end).skip(y_start) {
-        let off = (rel_y + r) * stride + px;
+        let off = (rel_y + (r - y_start)) * stride + px;
         if let Some(dst) = pixels.get_mut(off..off + 8) {
             write_glyph_row_8px(dst, row_mask, bg, fg);
             drawn += 8;
@@ -115,13 +115,13 @@ pub fn rasterize_packed_grid_band(
     if params.cols == 0
         || params.visible_cols == 0
         || params.visible_rows == 0
-        || params.dirty_rows == 0
+        || params.dirty_rows.is_empty()
         || params.band_height_px == 0
     {
         return (0, 0);
     }
-    let pad_x = usize::from(params.theme.pad_x_px);
-    let pad_y = usize::from(params.theme.pad_y_px);
+    let pad_x = viewport_pad_x(params.fb_width, params.visible_cols, params.theme.pad_x_px);
+    let pad_y = params.theme.pad_y_px;
     let gw = usize::from(UI_GLYPH_WIDTH_PX);
     let gh = usize::from(UI_GLYPH_HEIGHT_PX);
     let fb_w = usize::from(params.fb_width);
@@ -137,6 +137,7 @@ pub fn rasterize_packed_grid_band(
     let pal_lut = encode_palette_lut(params.theme, params.pixel_format);
     let cur_px = pal_lut[PAL_CURSOR as usize];
     let divider_px = pal_lut[PAL_CONTEXT_FG as usize];
+    let status_bg_px = pal_lut[PAL_LIST_SEL_BG as usize];
     let status_vis_row = params.visible_rows.saturating_sub(1);
     let has_status_bar = !params.status_bar.is_empty() && params.scroll_rows < params.visible_rows;
 
@@ -148,36 +149,115 @@ pub fn rasterize_packed_grid_band(
     let mut rects_written = 0usize;
     let mut px_count = 0u64;
     let mut row_bits = params.dirty_rows;
-    while row_bits != 0 {
-        let vis_row = row_bits.trailing_zeros() as usize;
-        row_bits &= row_bits - 1;
+    while let Some(vis_row) = row_bits.pop_next() {
         if vis_row >= params.visible_rows || vis_row >= params.dirty_spans.len() {
             continue;
         }
+        let is_status = has_status_bar && vis_row == status_vis_row;
         let (c0_u8, c1_u8) = params.dirty_spans[vis_row];
         let c0 = usize::from(c0_u8).min(params.visible_cols.saturating_sub(1));
         let c1 = usize::from(c1_u8).min(params.visible_cols.saturating_sub(1));
-        if c0 > c1 {
+        if !is_status && c0 > c1 {
             continue;
         }
-        let py = pad_y + vis_row * gh;
-        let py_end = py + gh;
-        if py_end <= band_y0 || py >= band_y1 || py_end > fb_h {
+        let (py_u16, py_end_u16, text_y0_u16) = viewport_row_y_bounds(
+            vis_row,
+            params.visible_rows,
+            has_status_bar,
+            pad_y,
+            params.fb_height,
+        );
+        let py = usize::from(py_u16);
+        let py_end = usize::from(py_end_u16);
+        if py >= py_end || py_end <= band_y0 || py >= band_y1 || py_end > fb_h {
             continue;
         }
         let clip_y0 = py.max(band_y0);
         let clip_y1 = py_end.min(band_y1);
+
+        if is_status {
+            // Full-bleed edge-to-edge bottom status dock (`x=0..fb_w`, flush to `fb_h`, 0 px seam).
+            for y in clip_y0..clip_y1 {
+                let row_px = if y == py && params.divider_above_status {
+                    divider_px
+                } else {
+                    status_bg_px
+                };
+                let off = (y - band_y0) * stride;
+                if let Some(dst) = pixels.get_mut(off..off + fb_w) {
+                    dst.fill(row_px);
+                }
+            }
+            px_count = px_count.saturating_add(((clip_y1 - clip_y0) * fb_w) as u64);
+            let text_y0 = usize::from(text_y0_u16);
+            let ty0 = text_y0.max(clip_y0);
+            let ty1 = (text_y0 + gh).min(clip_y1);
+            if ty0 < ty1 {
+                let y_start = ty0 - text_y0;
+                let y_end = ty1 - text_y0;
+                let rel_y = ty0 - band_y0;
+                for col in 0..params.visible_cols {
+                    let px = pad_x + col * gw;
+                    if px + gw > fb_w {
+                        break;
+                    }
+                    let cell = params
+                        .status_bar
+                        .get(col)
+                        .copied()
+                        .unwrap_or(PackedCell::new(0x20, PAL_FG, PAL_LIST_SEL_BG, 0));
+                    let cp = cell.glyph();
+                    let fg_slot = cell.fg();
+                    let bg_slot = cell.bg();
+                    if cp == 0x20 && bg_slot == PAL_LIST_SEL_BG {
+                        continue;
+                    }
+                    if fg_slot != last_fg_slot || bg_slot != last_bg_slot {
+                        let (r_fg, r_bg) =
+                            resolve_pair_from_lut(params.theme, &pal_lut, fg_slot, bg_slot);
+                        fg = r_fg;
+                        bg = r_bg;
+                        last_fg_slot = fg_slot;
+                        last_bg_slot = bg_slot;
+                    }
+                    if cp == 0x20 {
+                        let _ =
+                            fill_blank_cell_clipped(pixels, stride, px, rel_y, y_start, y_end, bg);
+                    } else {
+                        let _ = raster_glyph_clipped_band(
+                            pixels,
+                            stride,
+                            px,
+                            rel_y,
+                            y_start,
+                            y_end,
+                            glyph_8x16(cp),
+                            bg,
+                            fg,
+                        );
+                    }
+                }
+            }
+            if fb_w > 0 && clip_y1 > clip_y0 && rects_written < out_rects.len() {
+                out_rects[rects_written] = DirtyRectV2 {
+                    x: 0,
+                    y: clip_y0 as u16,
+                    width: fb_w as u16,
+                    height: (clip_y1 - clip_y0) as u16,
+                };
+                rects_written += 1;
+            }
+            continue;
+        }
+
         let y_start = clip_y0 - py;
         let y_end = clip_y1 - py;
         let rel_base = clip_y0 - band_y0;
-        let is_status = has_status_bar && vis_row == status_vis_row;
         let is_breathing_gap =
             has_status_bar && vis_row >= params.scroll_rows && vis_row < status_vis_row;
-        let cursor_on_row = !is_status
-            && !is_breathing_gap
-            && params.cursor_visible
-            && vis_row == params.cursor_row;
-        let row_base = if is_status || is_breathing_gap || params.ring_rows == 0 {
+        let cursor_on_row =
+            !is_breathing_gap && params.cursor_visible && vis_row == params.cursor_row;
+        let row_base = if is_breathing_gap || params.ring_rows == 0 {
             0
         } else {
             ((params.ring_top + vis_row) % params.ring_rows) * params.cols
@@ -188,13 +268,7 @@ pub fn rasterize_packed_grid_band(
             if px + gw > fb_w {
                 break;
             }
-            let cell = if is_status {
-                params
-                    .status_bar
-                    .get(col)
-                    .copied()
-                    .unwrap_or(PackedCell::new(0x20, PAL_FG, PAL_LIST_SEL_BG, 0))
-            } else if is_breathing_gap {
+            let cell = if is_breathing_gap {
                 PackedCell::SPACE_DEFAULT
             } else {
                 params
@@ -232,13 +306,7 @@ pub fn rasterize_packed_grid_band(
                     }
                 } else {
                     px_count = px_count.saturating_add(fill_blank_cell_clipped(
-                        pixels,
-                        stride,
-                        px,
-                        rel_base.saturating_sub(y_start),
-                        y_start,
-                        y_end,
-                        bg,
+                        pixels, stride, px, rel_base, y_start, y_end, bg,
                     ));
                 }
             } else {
@@ -261,22 +329,8 @@ pub fn rasterize_packed_grid_band(
                     }
                 } else {
                     px_count = px_count.saturating_add(raster_glyph_clipped_band(
-                        pixels,
-                        stride,
-                        px,
-                        rel_base.saturating_sub(y_start),
-                        y_start,
-                        y_end,
-                        bits,
-                        bg,
-                        fg,
+                        pixels, stride, px, rel_base, y_start, y_end, bits, bg, fg,
                     ));
-                }
-            }
-            if is_status && params.divider_above_status && y_start == 0 {
-                let off = rel_base * stride + px;
-                if let Some(dst) = pixels.get_mut(off..off + gw) {
-                    dst.fill(divider_px);
                 }
             }
             if cursor_on_row && col == params.cursor_col {
@@ -305,111 +359,4 @@ pub fn rasterize_packed_grid_band(
         }
     }
     (rects_written, px_count)
-}
-
-/// Rasterize the pixel-exact right-margin scrollbar track & thumb clipped to the active band.
-// ALLOW_REASON: bare-metal scrollbar rasterizer passes scalar band geometry without heap wrappers.
-#[allow(clippy::too_many_arguments)]
-pub fn rasterize_scrollbar_band(
-    sb: ScrollbarMetrics,
-    band_y_origin: u16,
-    band_height_px: u16,
-    fb_width: u16,
-    fb_height: u16,
-    fb_stride: usize,
-    pixel_format: u16,
-    theme: ClientPaletteV2,
-    pixels: &mut [u32],
-) -> Option<DirtyRectV2> {
-    if !sb.visible || sb.track_w == 0 || sb.track_h == 0 || band_height_px == 0 {
-        return None;
-    }
-    let tx = usize::from(sb.track_x);
-    let tw = usize::from(sb.track_w);
-    let fb_w = usize::from(fb_width);
-    let fb_h = usize::from(fb_height);
-    if tx + tw > fb_w {
-        return None;
-    }
-    let band_y0 = usize::from(band_y_origin);
-    let band_y1 = band_y0
-        .saturating_add(usize::from(band_height_px))
-        .min(fb_h);
-    let ty0 = usize::from(sb.track_y);
-    let ty1 = ty0.saturating_add(usize::from(sb.track_h)).min(fb_h);
-    let y0 = ty0.max(band_y0);
-    let y1 = ty1.min(band_y1);
-    if y0 >= y1 {
-        return None;
-    }
-    let track_px = encode_pixel_v2(theme.colors[PAL_LIST_SEL_BG as usize], pixel_format);
-    let thumb_slot = if sb.active_scroll {
-        PAL_TOK_COMMAND
-    } else {
-        PAL_TOK_MUTED
-    };
-    let thumb_px = encode_pixel_v2(theme.colors[thumb_slot as usize], pixel_format);
-    let th0 = usize::from(sb.thumb_y);
-    let th1 = th0.saturating_add(usize::from(sb.thumb_h));
-    for y in y0..y1 {
-        let color = if y >= th0 && y < th1 {
-            thumb_px
-        } else {
-            track_px
-        };
-        let off = (y - band_y0) * fb_stride + tx;
-        if let Some(dst) = pixels.get_mut(off..off + tw) {
-            dst.fill(color);
-        }
-    }
-    Some(DirtyRectV2 {
-        x: sb.track_x,
-        y: y0 as u16,
-        width: sb.track_w,
-        height: (y1 - y0) as u16,
-    })
-}
-
-/// Fill an erased UI region (e.g., previously visible scrollbar track) with `PAL_BG` inside the band.
-// ALLOW_REASON: bare-metal band eraser passes scalar geometry without heap wrappers.
-#[allow(clippy::too_many_arguments)]
-pub fn erase_rect_band(
-    rect: DirtyRectV2,
-    band_y_origin: u16,
-    band_height_px: u16,
-    fb_width: u16,
-    fb_height: u16,
-    fb_stride: usize,
-    pixel_format: u16,
-    theme: ClientPaletteV2,
-    pixels: &mut [u32],
-) -> Option<DirtyRectV2> {
-    let c = rect.clip(fb_width, fb_height);
-    if c.is_empty() || band_height_px == 0 {
-        return None;
-    }
-    let band_y0 = usize::from(band_y_origin);
-    let band_y1 = band_y0
-        .saturating_add(usize::from(band_height_px))
-        .min(usize::from(fb_height));
-    let y0 = usize::from(c.y).max(band_y0);
-    let y1 = (usize::from(c.y) + usize::from(c.height)).min(band_y1);
-    if y0 >= y1 {
-        return None;
-    }
-    let rx = usize::from(c.x);
-    let rw = usize::from(c.width);
-    let bg_px = encode_pixel_v2(theme.colors[PAL_BG as usize], pixel_format);
-    for y in y0..y1 {
-        let off = (y - band_y0) * fb_stride + rx;
-        if let Some(dst) = pixels.get_mut(off..off + rw) {
-            dst.fill(bg_px);
-        }
-    }
-    Some(DirtyRectV2 {
-        x: c.x,
-        y: y0 as u16,
-        width: c.width,
-        height: (y1 - y0) as u16,
-    })
 }

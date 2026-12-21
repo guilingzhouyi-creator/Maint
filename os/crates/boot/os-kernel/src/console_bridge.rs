@@ -10,7 +10,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::Ordering;
 
 use os_abi::batch_ipc::KERN_MAX_BATCH_OPS;
-use os_abi::compositor_abi::ConsoleShmPortalHeaderV2;
+use os_abi::compositor_abi::{ConsoleShmPortalHeaderV2, SurfaceLeaseTable};
 use os_abi::constants::{
     DOMAIN_CONSOLE, DOMAIN_GOV, KERN_CONSOLE_SHM_HEARTBEAT_OFF, KERN_CONSOLE_SHM_INPUT_CONS_OFF,
     KERN_CONSOLE_SHM_PEER_OFF,
@@ -42,8 +42,9 @@ struct ConsoleBridgeState {
     active_proc_gen: u32,
     decoder: InputDecoderState,
     channels: PinnedChannelTable<4>,
-    leases: IpcLeaseTable<4>,
+    leases: IpcLeaseTable<1>,
     anchors: TerminalLifecycleAnchorTable<4>,
+    surface_leases: SurfaceLeaseTable<8>,
 }
 
 static mut BRIDGE_READY: bool = false;
@@ -135,16 +136,24 @@ pub unsafe fn init_bridge(facts_in: &BridgeInitFacts) -> bool {
     true
 }
 
-/// Handle `ClosedSyscallOp::SurfaceCommitOp` (21): single-trap batched PAT-WC blit from SHM.
+/// Handle `ClosedSyscallOp::SurfaceCommitOp` (21): single-trap batched PAT-WC blit from SHM
+/// with Ring 0 `SurfaceLeaseTable` owner/occluder clipping (0 per-frame Ring 1 hops).
 #[inline(never)]
-pub fn handle_surface_commit(rect_count: u64) -> u64 {
+pub fn handle_surface_commit(caller_pid: u16, rect_count: u64) -> u64 {
     let Some(st) = bridge_ref() else {
         return u64::MAX;
     };
     let Some(fb) = st.facts.fb_desc.as_ref() else {
         return 0;
     };
-    blit_dirty_batch_from_shm(st.facts.portal_hhdm_va, &st.portal_hdr, fb, rect_count)
+    blit_dirty_batch_from_shm(
+        st.facts.portal_hhdm_va,
+        &st.portal_hdr,
+        fb,
+        caller_pid,
+        &st.surface_leases,
+        rect_count,
+    )
 }
 
 /// Handle `ClosedSyscallOp::PreAuthBatchSubmit` (12): Ring 1 pre-authorized fast batch submission.
@@ -289,6 +298,7 @@ pub fn teardown_ring2_terminal(pid: u16) -> bool {
         .anchors
         .teardown_terminal_anchor(pid, st.active_proc_gen, &mut st.channels, &mut st.leases)
         .is_ok();
+    let _ = st.surface_leases.revoke_owner(pid);
     st.active_channel_id = 0;
     st.active_proc_gen = st.active_proc_gen.saturating_add(1);
     ok

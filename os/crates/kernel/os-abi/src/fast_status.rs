@@ -24,6 +24,23 @@ pub struct KernelFastStatusSnapshot {
 }
 
 impl KernelFastStatusSnapshot {
+    /// All-zero initializer for `.bss` (`SHT_NOBITS`) placement; runtime uses `EMPTY` / `read_consistent`.
+    pub const ZERO: Self = Self {
+        policy_epoch: 0,
+        mem_committed_pages: 0,
+        mem_total_pages: 0,
+        mem_free_pages: 0,
+        ipc_switches: 0,
+        ticks_executed: 0,
+        active_procs: 0,
+        active_timers: 0,
+        devices_discovered: 0,
+        devices_online: 0,
+        online_cpus: 0,
+        disks_online: 0,
+        locale_ready: false,
+    };
+
     pub const EMPTY: Self = Self {
         policy_epoch: 1,
         mem_committed_pages: 0,

@@ -198,6 +198,16 @@ pub struct ClientPaletteV2 {
 }
 
 impl ClientPaletteV2 {
+    /// All-zero initializer for `.bss` (`SHT_NOBITS`) static placement; populate via `by_preset`.
+    pub const ZERO: Self = Self {
+        preset_id: 0,
+        pad_x_px: 0,
+        pad_y_px: 0,
+        cursor_bar_width_px: 0,
+        transient_prompt_enabled: 0,
+        colors: [0u32; CLIENT_COLOR_COUNT],
+    };
+
     #[must_use]
     pub const fn by_preset(preset: ConsoleThemePreset) -> Self {
         match preset {

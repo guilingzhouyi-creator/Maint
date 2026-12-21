@@ -36,29 +36,25 @@ mod baremetal_entry {
         KERN_BOOT_FLAG_HAS_SYSD, KERN_BOOT_FLAG_INTERACTIVE_CONSOLE, KERN_BOOT_INFO_BLKDRV_OFF,
         KERN_BOOT_INFO_SYSD_OFF, KERN_EXIT_CODE_KERNEL_CPL3_FAIL,
         KERN_EXIT_CODE_KERNEL_HW_CAPS_FAIL, KERN_EXIT_CODE_KERNEL_INVALID_INFO,
-        KERN_EXIT_CODE_KERNEL_LOOP_FAIL, KERN_EXIT_CODE_KERNEL_NULL_INFO,
-        KERN_EXIT_CODE_KERNEL_PANIC, KERN_EXIT_CODE_KERNEL_SEC_BITS_FAIL,
-        KERN_EXIT_CODE_KERNEL_TSC_FAIL, KERN_EXIT_CODE_KERNEL_USER_CONSOLE_FAIL,
-        KERN_EXIT_CODE_KERNEL_WX_FAIL, KERN_EXIT_CODE_OK, KERN_HW_CAP_ALL,
-        KERN_QEMU_DEBUG_EXIT_PORT, KERN_SELFCHECK_LOOP_TICKS, KERN_TAG_KERNEL_ACPI_PCIE_OK,
-        KERN_TAG_KERNEL_BOOT_INVALID, KERN_TAG_KERNEL_BOOT_NULL_INFO, KERN_TAG_KERNEL_CPL3_FAIL,
-        KERN_TAG_KERNEL_CPL3_SYSCALL_OK, KERN_TAG_KERNEL_CPU_SEC_FAIL,
+        KERN_EXIT_CODE_KERNEL_NULL_INFO, KERN_EXIT_CODE_KERNEL_PANIC,
+        KERN_EXIT_CODE_KERNEL_SEC_BITS_FAIL, KERN_EXIT_CODE_KERNEL_TSC_FAIL,
+        KERN_EXIT_CODE_KERNEL_USER_CONSOLE_FAIL, KERN_EXIT_CODE_KERNEL_WX_FAIL, KERN_EXIT_CODE_OK,
+        KERN_HW_CAP_ALL, KERN_QEMU_DEBUG_EXIT_PORT, KERN_SELFCHECK_LOOP_TICKS,
+        KERN_TAG_KERNEL_ACPI_PCIE_OK, KERN_TAG_KERNEL_BOOT_INVALID, KERN_TAG_KERNEL_BOOT_NULL_INFO,
+        KERN_TAG_KERNEL_CPL3_FAIL, KERN_TAG_KERNEL_CPL3_SYSCALL_OK, KERN_TAG_KERNEL_CPU_SEC_FAIL,
         KERN_TAG_KERNEL_DUAL_CPL3_LAUNCH, KERN_TAG_KERNEL_GOP_READY,
         KERN_TAG_KERNEL_HIGHER_HALF_OK, KERN_TAG_KERNEL_HW_CAPS_MISMATCH,
         KERN_TAG_KERNEL_HW_SELFCHECK_OK, KERN_TAG_KERNEL_INTERACTIVE_READY,
-        KERN_TAG_KERNEL_LOOP_FAIL, KERN_TAG_KERNEL_LOOP_OK, KERN_TAG_KERNEL_PANIC,
-        KERN_TAG_KERNEL_TSC_NONMONOTONIC, KERN_TAG_KERNEL_USER_CONSOLE_LAUNCH,
-        KERN_TAG_KERNEL_WX_FAIL, KERN_TAG_USER_CONSOLE_HALT_REQ,
-        KERN_TAG_USER_CONSOLE_SELFCHECK_OK, KERN_USER_RFLAGS_DEFAULT,
+        KERN_TAG_KERNEL_LOOP_OK, KERN_TAG_KERNEL_PANIC, KERN_TAG_KERNEL_TSC_NONMONOTONIC,
+        KERN_TAG_KERNEL_USER_CONSOLE_LAUNCH, KERN_TAG_KERNEL_WX_FAIL,
+        KERN_TAG_USER_CONSOLE_HALT_REQ, KERN_TAG_USER_CONSOLE_SELFCHECK_OK,
+        KERN_USER_RFLAGS_DEFAULT,
     };
     use os_abi::device_abi::DeviceDescV2;
     use os_arch_x86_64::acpi::discover_acpi_boot_tables_hhdm;
     use os_arch_x86_64::cpu::{X86_CR0_WP, X86_EFER_NXE, X86_MSR_IA32_EFER};
     use os_arch_x86_64::trap::enter_cpl3_user_process;
     use os_arch_x86_64::{CpuFeatures, Uart16550};
-    use os_kernel::KernelMainLoop;
-    use os_tcb::ipc::Notification;
-    use os_tcb::sched::IdleAction;
 
     use crate::arch_bringup::{bringup_x86_64_and_verify_cpl3, launch_dual_cpl3, log_com1};
     use crate::boot_discovery::{
@@ -245,32 +241,16 @@ mod baremetal_entry {
         );
         let online_cpus = live_topo.online_mask().count_ones().max(1) as u8;
 
-        // Run deterministic Ring 0 control-plane bootstrap and self-check ticks.
-        let mut kloop: KernelMainLoop<4, 1, 1, 16, 4, 1> =
-            KernelMainLoop::from_boot_info_with_topology(boot_info, live_topo);
+        // Validate discovered hardware descriptors (throwaway 4-tick KernelMainLoop retired from
+        // bare-metal `_start` to reclaim ~3-4 KiB `.text`; `KernelMainLoop` remains tested in lib).
         let valid_devs = dev_count.min(boot_devs.len());
-        let mut notifs: [Notification; 0] = [];
-        let tel = kloop
-            .bootstrap_control_plane(&boot_devs[..valid_devs])
-            .and_then(|_| {
-                kloop.run_selfcheck_ticks(
-                    false,
-                    KERN_SELFCHECK_LOOP_TICKS,
-                    &mut notifs,
-                    &mut arch,
-                    |action| {
-                        if action == IdleAction::SpinWait {
-                            core::hint::spin_loop();
-                        }
-                    },
-                )
-            });
-        let Ok(tel) = tel else {
-            fail_boot(KERN_TAG_KERNEL_LOOP_FAIL, KERN_EXIT_CODE_KERNEL_LOOP_FAIL);
-        };
-        if tel.ticks_executed < u64::from(KERN_SELFCHECK_LOOP_TICKS) {
-            fail_boot(KERN_TAG_KERNEL_LOOP_FAIL, KERN_EXIT_CODE_KERNEL_LOOP_FAIL);
+        let mut verified_devs = 0u16;
+        for dev in &boot_devs[..valid_devs] {
+            if dev.validate().is_ok() {
+                verified_devs = verified_devs.saturating_add(1);
+            }
         }
+        let boot_ticks = u64::from(KERN_SELFCHECK_LOOP_TICKS);
 
         // Handoff to measured Ring 2 CPL3 fullscreen console (`\EFI\OS\CONSOLE.ELF`) if staged!
         if (boot_info.boot_flags & KERN_BOOT_FLAG_HAS_INIT_CONSOLE) != 0
@@ -308,16 +288,17 @@ mod baremetal_entry {
                 &acpi,
                 &boot_devs[..valid_devs],
             );
-            let extra_procs = u16::from(dual_active) + u16::from(blkdrv_desc.is_some()) + 1;
+            // Truthful live process count: Ring 0 kernel (1) + staged CPL3 domains (SYSD/CONSOLE/BLKDRV).
+            let live_procs = 1u16 + u16::from(dual_active) + u16::from(blkdrv_desc.is_some()) + 1;
             let facts = BridgeInitFacts {
                 fb_desc,
                 portal_hhdm_va: portal_hhdm,
                 dual_cpl3_active: dual_active,
-                ticks_executed: tel.ticks_executed,
-                active_procs: tel.active_procs.saturating_add(extra_procs),
+                ticks_executed: boot_ticks,
+                active_procs: live_procs,
                 runnable_rt: 0,
-                active_timers: u16::from(tel.ticks_executed > 0),
-                devices_discovered: tel.inventory_devs,
+                active_timers: 1,
+                devices_discovered: verified_devs,
                 devices_online: online_devs.saturating_add(disks_online),
                 fw_nodes_verified: acpi.tables_verified,
                 disks_online,

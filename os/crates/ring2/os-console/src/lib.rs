@@ -28,6 +28,7 @@ pub mod stream_consumer;
 pub mod syntax_predict;
 pub mod terminal_grid;
 pub mod user_iface;
+mod viewport_band;
 mod viewport_scroll;
 
 pub use console_table::{ViewportColumnLayout, access_badge_for_entry};
@@ -37,7 +38,7 @@ pub use draft_drawer::{
 pub use headless_session::{ConsoleLoopEvent, HeadlessConsoleSession};
 pub use interactive_console::InteractiveConsole;
 pub use l0_renderer::{
-    coalesce_dirty_rects, coalesce_dirty_rects_exact, next_dirty_band_span, rasterize_l0_grid_diff,
+    coalesce_dirty_rects, coalesce_dirty_rects_exact, next_dirty_band_span,
     rasterize_l0_packed_band, rasterize_l0_scrollbar_op,
 };
 pub use param_complete::{CompletionKind, CompletionPlan, compute_schema_completion};
@@ -52,3 +53,4 @@ pub use syntax_predict::{
 pub use terminal_grid::{
     DEFAULT_GRID_CELLS, DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS, TerminalGridSoA,
 };
+pub use viewport_scroll::{DEFAULT_SCROLLBAR_AUTOHIDE_TICKS, ScrollbarVisibility};

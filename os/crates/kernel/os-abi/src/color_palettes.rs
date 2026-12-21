@@ -102,7 +102,7 @@ impl ClientPaletteV2 {
         Self {
             preset_id: ConsoleThemePreset::SlateDark as u16,
             pad_x_px: 16,
-            pad_y_px: 12,
+            pad_y_px: 10,
             cursor_bar_width_px: 2,
             transient_prompt_enabled: 1,
             colors: SLATE_DARK_CLIENT_COLORS,
@@ -114,7 +114,7 @@ impl ClientPaletteV2 {
         Self {
             preset_id: ConsoleThemePreset::MidnightBlue as u16,
             pad_x_px: 16,
-            pad_y_px: 12,
+            pad_y_px: 10,
             cursor_bar_width_px: 2,
             transient_prompt_enabled: 1,
             colors: MIDNIGHT_BLUE_CLIENT_COLORS,
@@ -126,7 +126,7 @@ impl ClientPaletteV2 {
         Self {
             preset_id: ConsoleThemePreset::HighContrast as u16,
             pad_x_px: 16,
-            pad_y_px: 12,
+            pad_y_px: 10,
             cursor_bar_width_px: 2,
             transient_prompt_enabled: 1,
             colors: HIGH_CONTRAST_CLIENT_COLORS,

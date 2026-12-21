@@ -4,9 +4,15 @@
 pub const KERN_FB_BASE_VA: u64 = 0xFFFF_B000_0000_0000;
 /// Maximum linear framebuffer bytes mapped at boot (32 MiB supports up to 4K 32bpp).
 pub const KERN_FB_MAX_BYTES: u64 = 32 * 1024 * 1024;
-/// Preferred boot framebuffer geometry (1024x768x32bpp = 3 MiB).
-pub const KERN_FB_PREF_WIDTH: u32 = 1024;
-pub const KERN_FB_PREF_HEIGHT: u32 = 768;
+/// Preferred boot framebuffer geometry (1280x720x32bpp 16:9 widescreen = 3.5 MiB VRAM).
+pub const KERN_FB_PREF_WIDTH: u32 = 1280;
+pub const KERN_FB_PREF_HEIGHT: u32 = 720;
+/// Full-bleed edge-to-edge bottom status dock height (`1 px` hairline + `3 px` top + `16 px` text + `2 px` bottom).
+pub const UI_STATUS_BAR_HEIGHT_PX: u16 = 22;
+/// Vertical glyph offset inside the docked bottom status bar (`1 px` hairline + `3 px` top pad).
+pub const UI_STATUS_BAR_TEXT_OFF_Y: u16 = 4;
+/// Symmetrical top viewport padding (`10 px`: `720-22-10=43*16`, `768-22-10=46*16`, `800-22-10=48*16`).
+pub const UI_VIEWPORT_PAD_TOP_PX: u16 = 10;
 
 /// Pixel format identifiers (`BootFramebufferDescV2::pixel_format`).
 pub const UI_PIXEL_FMT_BGRX8888: u16 = 1;

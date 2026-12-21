@@ -360,6 +360,69 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
             .contains("READY: empty-ws")
     );
 
+    // 4b. Default boot workspaces (`DEFAULT_BOOT_WORKSPACES`) resolve `workspace` AND
+    // unknown names return structured `ERR(39:ResourceNotFound): unknown workspace manifest ...`.
+    let mut wsbuf2 = [0u8; 256];
+    let mut ww2 = IdlWireWriter::new(&mut wsbuf2);
+    assert!(
+        ww2.write_bytes_field(1, IdlPrimitiveType::BoundedUtf8, b"workspace")
+            .is_ok()
+    );
+    let ws_ok_req = ConsoleIpcRequestV2 {
+        req_seq: 61,
+        domain_id: DOMAIN_NS,
+        operation_id: OP_NS_WORKSPACE_ACTIVATE,
+        schema_fingerprint: ws_fp,
+        wire_len: ww2.bytes_written() as u16,
+        wire_args: wsbuf2,
+        ..ConsoleIpcRequestV2::empty()
+    };
+    assert!(state.handle_non_t2_with_manifests(
+        &ws_ok_req,
+        test_peer(),
+        ConsoleLiveTelemetryV2::default(),
+        16,
+        os_sysd_bin::DEFAULT_BOOT_WORKSPACES,
+        &mut reply,
+    ));
+    let ok_len = usize::from(reply.chunks[0].header.payload_len);
+    assert!(
+        core::str::from_utf8(&reply.chunks[0].payload[..ok_len])
+            .unwrap_or("")
+            .contains("READY: workspace")
+    );
+
+    let mut wsbuf3 = [0u8; 256];
+    let mut ww3 = IdlWireWriter::new(&mut wsbuf3);
+    assert!(
+        ww3.write_bytes_field(1, IdlPrimitiveType::BoundedUtf8, b"nonexistent")
+            .is_ok()
+    );
+    let ws_err_req = ConsoleIpcRequestV2 {
+        req_seq: 62,
+        domain_id: DOMAIN_NS,
+        operation_id: OP_NS_WORKSPACE_ACTIVATE,
+        schema_fingerprint: ws_fp,
+        wire_len: ww3.bytes_written() as u16,
+        wire_args: wsbuf3,
+        ..ConsoleIpcRequestV2::empty()
+    };
+    assert!(!state.handle_non_t2_with_manifests(
+        &ws_err_req,
+        test_peer(),
+        ConsoleLiveTelemetryV2::default(),
+        17,
+        os_sysd_bin::DEFAULT_BOOT_WORKSPACES,
+        &mut reply,
+    ));
+    let err_len = usize::from(reply.chunks[0].header.payload_len);
+    let err_txt = core::str::from_utf8(&reply.chunks[0].payload[..err_len]).unwrap_or("");
+    assert!(
+        err_txt.contains("ERR(39:ResourceNotFound)")
+            && err_txt.contains("unknown workspace manifest"),
+        "expected structured Ring 1 diagnostic, got: {err_txt}"
+    );
+
     // 5. Register brand-new external domain across ALL 5 open registries without touching core dispatch!
     let mut plugin = ExtTelemetryPlugin {
         handled: 0,

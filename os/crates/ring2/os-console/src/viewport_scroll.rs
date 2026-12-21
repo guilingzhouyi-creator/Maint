@@ -2,20 +2,97 @@
 //! history/live viewport rasterization for [`InteractiveConsole`] (`<= 450` lines, 0 heap).
 
 use os_abi::color_abi::PAL_BG;
-use os_abi::constants::{UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX};
-use os_abi::display_abi::{
-    DirtyRectV2, PackedCell, PackedGridBandParams, ScrollbarDrawOp, ScrollbarMetrics,
-};
+use os_abi::display_abi::PackedCell;
+use os_abi::pipe_stage_abi::PipeStageList;
 
+use crate::headless_session::ConsoleLoopEvent;
 use crate::interactive_console::InteractiveConsole;
-use crate::l0_renderer::{
-    coalesce_dirty_rects_exact, next_dirty_band_span, rasterize_l0_packed_band,
-    rasterize_l0_scrollbar_op,
-};
+
+/// `#[repr(u8)]` Option with guaranteed `0x00` `None` tag so large `.bss` statics stay `SHT_NOBITS`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BssOption<T> {
+    None = 0,
+    Some(T) = 1,
+}
+
+impl<T> BssOption<T> {
+    #[inline(always)]
+    #[must_use]
+    pub const fn as_ref(&self) -> Option<&T> {
+        match self {
+            Self::None => None,
+            Self::Some(v) => Some(v),
+        }
+    }
+    #[inline(always)]
+    pub fn as_mut(&mut self) -> Option<&mut T> {
+        match self {
+            Self::None => None,
+            Self::Some(v) => Some(v),
+        }
+    }
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_some(&self) -> bool {
+        matches!(self, Self::Some(_))
+    }
+    #[inline(always)]
+    pub fn take(&mut self) -> Option<T> {
+        match core::mem::replace(self, Self::None) {
+            Self::None => None,
+            Self::Some(v) => Some(v),
+        }
+    }
+}
+
+/// Default transient auto-hide dwell (~1.2 s on ~1 GHz TSC) after scrolling back to live bottom.
+pub const DEFAULT_SCROLLBAR_AUTOHIDE_TICKS: u64 = 1_200_000_000;
+
+/// Zero-idle-wakeup auto-hide visibility state (`#[repr(u8)]` so `Hidden = 0` stays `.bss`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollbarVisibility {
+    /// Completely hidden (`0 px` on right gutter; zero timer wakeups).
+    Hidden = 0,
+    /// Returned to live bottom (`scroll_offset == 0`): brief muted feedback until `hide_at_tick`.
+    Transient { hide_at_tick: u64 } = 1,
+    /// Actively viewing scrollback history (`scroll_offset > 0`): pinned active blue thumb.
+    PinnedHistory = 2,
+}
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
 {
+    #[must_use]
+    pub const fn focus_generation(&self) -> u64 {
+        self.focus_generation
+    }
+
+    #[must_use]
+    pub const fn active_req_seq(&self) -> u32 {
+        self.active_req_seq
+    }
+
+    #[must_use]
+    pub const fn active_pipe_stages(&self) -> Option<&PipeStageList> {
+        self.active_pipe_stages.as_ref()
+    }
+
+    pub fn take_active_pipe_stages(&mut self) -> Option<PipeStageList> {
+        self.active_pipe_stages.take()
+    }
+
+    #[must_use]
+    pub fn wire_payload(&self, len: usize) -> &[u8] {
+        &self.wire_scratch[..len.min(self.wire_scratch.len())]
+    }
+
+    #[must_use]
+    pub fn input_str(&self) -> &str {
+        self.draft.as_str()
+    }
+
     /// Update active session workspace name displayed in the OCap prompt URI (`kern.ns://s{id}/{ws}`).
     pub fn set_active_workspace(&mut self, name: &str) {
         let trimmed = name.trim();
@@ -50,10 +127,79 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.selected_job_id = job_id;
     }
 
-    /// Switch client theme preset live at runtime and mark the whole grid dirty for recolor.
+    /// Switch client theme preset live at runtime and schedule a full-screen backdrop flush.
     pub fn set_theme_preset(&mut self, preset: os_abi::color_abi::ConsoleThemePreset) {
         self.theme = os_abi::color_abi::ClientPaletteV2::by_preset(preset);
+        self.needs_backdrop_flush = true;
         self.grid.mark_all_dirty();
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn theme_preset_id(&self) -> u16 {
+        self.theme.preset_id
+    }
+
+    /// Consume the one-shot full-screen backdrop repaint flag (e.g. after runtime theme change).
+    pub fn take_needs_backdrop_flush(&mut self) -> bool {
+        core::mem::replace(&mut self.needs_backdrop_flush, false)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn scrollbar_visibility(&self) -> ScrollbarVisibility {
+        self.scrollbar_vis
+    }
+
+    pub fn set_scrollbar_autohide_ticks(&mut self, ticks: u64) {
+        self.scrollbar_autohide_ticks = ticks.max(1);
+    }
+
+    /// Optional timer deadline ONLY while `Transient` (`None` in `Hidden`/`PinnedHistory` -> 0 wakeups).
+    #[inline(always)]
+    #[must_use]
+    pub const fn next_scrollbar_deadline_tick(&self) -> Option<u64> {
+        match self.scrollbar_vis {
+            ScrollbarVisibility::Transient { hide_at_tick } => Some(hide_at_tick),
+            ScrollbarVisibility::Hidden | ScrollbarVisibility::PinnedHistory => None,
+        }
+    }
+
+    /// Advance transient scrollbar auto-hide state; returns `true` when transitioning to `Hidden`.
+    pub fn tick_scrollbar_autohide(&mut self, now_tick: u64) -> bool {
+        if let ScrollbarVisibility::Transient { hide_at_tick } = self.scrollbar_vis
+            && now_tick >= hide_at_tick
+        {
+            self.scrollbar_vis = ScrollbarVisibility::Hidden;
+            return true;
+        }
+        false
+    }
+
+    /// Process one [`os_abi::pointer_abi::PointerEventV2`] with explicit monotonic tick for auto-hide.
+    pub fn feed_pointer_event_at(
+        &mut self,
+        ev: os_abi::pointer_abi::PointerEventV2,
+        now_tick: u64,
+    ) -> ConsoleLoopEvent {
+        self.last_tick = now_tick;
+        if ev.validate().is_err()
+            || (ev.focus_generation != 0 && ev.focus_generation < self.focus_generation)
+        {
+            return ConsoleLoopEvent::NoOp;
+        }
+        if ev.wheel_v != 0 && self.scroll_by_delta_at(ev.wheel_v.saturating_mul(3), now_tick) {
+            return ConsoleLoopEvent::Edited;
+        }
+        ConsoleLoopEvent::NoOp
+    }
+
+    /// Process one [`os_abi::pointer_abi::PointerEventV2`] using the last observed console tick.
+    pub fn feed_pointer_event(
+        &mut self,
+        ev: os_abi::pointer_abi::PointerEventV2,
+    ) -> ConsoleLoopEvent {
+        self.feed_pointer_event_at(ev, self.last_tick)
     }
 
     /// Defer redundant per-keystroke prompt repaints while draining an `InputRing` burst.
@@ -83,22 +229,22 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     pub(crate) fn try_handle_scroll_key(
         &mut self,
         ev: os_abi::input_abi::KeyEventV2,
-    ) -> Option<crate::headless_session::ConsoleLoopEvent> {
-        use crate::headless_session::ConsoleLoopEvent;
+        now_tick: u64,
+    ) -> Option<ConsoleLoopEvent> {
         use os_abi::constants::{
             KEY_DOWN, KEY_END, KEY_HOME, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_PGDN, KEY_PGUP, KEY_UP,
         };
         let half = (self.grid.scroll_rows() / 2).max(1) as i16;
         let changed = if ev.keycode == KEY_PGUP {
-            self.scroll_by_delta(half)
+            self.scroll_by_delta_at(half, now_tick)
         } else if ev.keycode == KEY_PGDN {
-            self.scroll_by_delta(-half)
+            self.scroll_by_delta_at(-half, now_tick)
         } else if (ev.modifiers & KEY_MOD_SHIFT) != 0 && ev.keycode == KEY_UP {
-            self.scroll_by_delta(1)
+            self.scroll_by_delta_at(1, now_tick)
         } else if (ev.modifiers & KEY_MOD_SHIFT) != 0 && ev.keycode == KEY_DOWN {
-            self.scroll_by_delta(-1)
+            self.scroll_by_delta_at(-1, now_tick)
         } else if (ev.modifiers & KEY_MOD_CTRL) != 0 && ev.keycode == KEY_HOME {
-            self.set_scroll_offset(usize::MAX)
+            self.set_scroll_offset_at(usize::MAX, now_tick)
         } else if ((ev.modifiers & KEY_MOD_CTRL) != 0 && ev.keycode == KEY_END)
             || (self.scroll_offset > 0 && ev.keycode == KEY_END)
         {
@@ -143,9 +289,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         grid.scroll_up_one_with(PAL_BG, |evicted| scrollback.push_row(evicted, PAL_BG));
     }
 
-    /// Scroll history viewport by `delta` lines (`> 0` scrolls up into history, `< 0` down toward live).
-    /// Also serves as the hardware-neutral hook for future PS/2 IntelliMouse / virtio-input scroll wheels.
-    pub fn scroll_by_delta(&mut self, delta: i16) -> bool {
+    /// Scroll history viewport by `delta` lines with explicit tick for transient auto-hide.
+    pub fn scroll_by_delta_at(&mut self, delta: i16, now_tick: u64) -> bool {
         let max_off = self.scrollback.len();
         let next = if delta >= 0 {
             self.scroll_offset
@@ -155,25 +300,47 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             self.scroll_offset
                 .saturating_sub(delta.unsigned_abs() as usize)
         };
-        self.set_scroll_offset(next)
+        self.set_scroll_offset_at(next, now_tick)
     }
 
-    /// Jump directly to `offset` lines back in history (`0` = live bottom, `usize::MAX` = oldest top).
-    pub fn set_scroll_offset(&mut self, offset: usize) -> bool {
+    /// Scroll history viewport by `delta` lines (`> 0` up into history, `< 0` down toward live).
+    pub fn scroll_by_delta(&mut self, delta: i16) -> bool {
+        self.scroll_by_delta_at(delta, self.last_tick)
+    }
+
+    /// Jump to `offset` lines back in history, updating auto-hide visibility (`PinnedHistory`/`Transient`).
+    pub fn set_scroll_offset_at(&mut self, offset: usize, now_tick: u64) -> bool {
         let clamped = offset.min(self.scrollback.len());
         if clamped == self.scroll_offset {
             return false;
         }
+        let was_scrolled = self.scroll_offset > 0;
         self.scroll_offset = clamped;
+        self.scrollbar_vis = if clamped > 0 {
+            ScrollbarVisibility::PinnedHistory
+        } else if was_scrolled {
+            ScrollbarVisibility::Transient {
+                hide_at_tick: now_tick.saturating_add(self.scrollbar_autohide_ticks),
+            }
+        } else {
+            ScrollbarVisibility::Hidden
+        };
         self.grid.cursor_visible = clamped == 0;
         self.grid.mark_scroll_region_dirty();
         self.paint_pinned_status_bar();
         true
     }
 
-    /// Snap immediately back to live bottom (`scroll_offset = 0`) when the operator starts typing.
+    /// Jump directly to `offset` lines back in history (`0` = live bottom, `usize::MAX` = oldest top).
+    pub fn set_scroll_offset(&mut self, offset: usize) -> bool {
+        self.set_scroll_offset_at(offset, self.last_tick)
+    }
+
+    /// Snap immediately back to live bottom (`scroll_offset = 0`) and hide scrollbar immediately.
     pub fn snap_to_bottom(&mut self) -> bool {
-        self.set_scroll_offset(0)
+        let changed = self.set_scroll_offset_at(0, self.last_tick);
+        self.scrollbar_vis = ScrollbarVisibility::Hidden;
+        changed
     }
 
     /// Read cell `(glyph, fg, bg)` from the currently visible viewport (respecting `scroll_offset`).
@@ -203,237 +370,5 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         } else {
             self.grid.cell_at(logical - sb_len, col)
         }
-    }
-
-    /// On-demand right-margin scrollbar: hidden while `scrollback.is_empty()` (`visible: false`),
-    /// appearing cleanly as a slim `4 px` track once lines overflow into [`ScrollbackRing`].
-    #[must_use]
-    pub fn compute_scrollbar_metrics(&self, fb_width: u16, fb_height: u16) -> ScrollbarMetrics {
-        let sb_len = self.scrollback.len();
-        if sb_len == 0 {
-            return ScrollbarMetrics::EMPTY;
-        }
-        let pad_x = usize::from(self.theme.pad_x_px);
-        let pad_y = usize::from(self.theme.pad_y_px);
-        let text_right = pad_x + self.grid.visible_cols() * usize::from(UI_GLYPH_WIDTH_PX);
-        let right_margin = usize::from(fb_width).saturating_sub(text_right);
-        let track_h = (self.grid.scroll_rows() * usize::from(UI_GLYPH_HEIGHT_PX))
-            .min(usize::from(fb_height).saturating_sub(pad_y));
-        if right_margin < 6 || track_h < 32 {
-            return ScrollbarMetrics::EMPTY;
-        }
-        let track_w = 4usize;
-        let track_x = (text_right + (right_margin - track_w) / 2) & !1usize;
-        let vis = self.grid.scroll_rows().max(1);
-        let total = vis.saturating_add(sb_len);
-        let thumb_h = ((track_h * vis) / total.max(1)).clamp(24.min(track_h), track_h);
-        let top_line = sb_len.saturating_sub(self.scroll_offset);
-        let thumb_y = pad_y
-            + ((track_h - thumb_h) * top_line)
-                .checked_div(sb_len)
-                .unwrap_or(0);
-        ScrollbarMetrics {
-            track_x: track_x as u16,
-            track_y: pad_y as u16,
-            track_w: track_w as u16,
-            track_h: track_h as u16,
-            thumb_y: thumb_y as u16,
-            thumb_h: thumb_h as u16,
-            active_scroll: self.scroll_offset > 0,
-            visible: true,
-        }
-    }
-
-    /// Compute scrollbar draw/erase op and current metrics (erases old track when hidden on clear).
-    #[must_use]
-    pub fn scrollbar_draw_op(
-        &self,
-        fb_width: u16,
-        fb_height: u16,
-        force_scrollbar: bool,
-    ) -> (ScrollbarMetrics, ScrollbarDrawOp) {
-        let sb = self.compute_scrollbar_metrics(fb_width, fb_height);
-        let op = if sb.visible {
-            if force_scrollbar || sb != self.last_scrollbar {
-                ScrollbarDrawOp::Draw(sb)
-            } else {
-                ScrollbarDrawOp::None
-            }
-        } else if self.last_scrollbar.visible {
-            ScrollbarDrawOp::Erase(self.last_scrollbar.track_rect())
-        } else {
-            ScrollbarDrawOp::None
-        };
-        (sb, op)
-    }
-
-    /// Dirty-row band clustering jump: yields next `(band_y0, band_h)` at/after `after_y`.
-    #[must_use]
-    pub fn next_dirty_band(
-        &self,
-        after_y: u16,
-        band_h: u16,
-        fb_height: u16,
-        sb_op: ScrollbarDrawOp,
-    ) -> Option<(u16, u16)> {
-        next_dirty_band_span(
-            self.grid.dirty_rows(),
-            self.theme.pad_y_px,
-            after_y,
-            band_h,
-            fb_height,
-            sb_op,
-        )
-    }
-
-    /// Compute vertical dirty span `[y0, y1)` + scrollbar metrics/op (`None` if frame clean).
-    #[must_use]
-    pub fn dirty_pixel_bounds(
-        &self,
-        fb_width: u16,
-        fb_height: u16,
-        force_scrollbar: bool,
-    ) -> Option<(u16, u16, ScrollbarMetrics, ScrollbarDrawOp)> {
-        let (sb, sb_op) = self.scrollbar_draw_op(fb_width, fb_height, force_scrollbar);
-        let mut min_y = u16::MAX;
-        let mut max_y = 0u16;
-        let pad_y = self.theme.pad_y_px;
-        let gh = UI_GLYPH_HEIGHT_PX;
-        let mut m = self.grid.dirty_rows();
-        while m != 0 {
-            let r = m.trailing_zeros() as u16;
-            m &= m - 1;
-            let y0 = pad_y.saturating_add(r.saturating_mul(gh));
-            let y1 = y0.saturating_add(gh).min(fb_height);
-            if y0 < y1 {
-                min_y = min_y.min(y0);
-                max_y = max_y.max(y1);
-            }
-        }
-        if let Some(sr) = sb_op.rect() {
-            min_y = min_y.min(sr.y);
-            max_y = max_y.max(sr.y.saturating_add(sr.height).min(fb_height));
-        }
-        (min_y < max_y).then_some((min_y, max_y, sb, sb_op))
-    }
-
-    /// Latch scrollbar metrics after all bands for the current frame have been committed.
-    pub fn mark_scrollbar_committed(&mut self, sb: ScrollbarMetrics) {
-        self.last_scrollbar = sb;
-    }
-
-    /// Rasterize dirty grid rows + optional scrollbar draw/erase into a Domain E band buffer.
-    // ALLOW_REASON: bare-metal band rasterizer forwards scalar framebuffer geometry without heap wrappers.
-    #[allow(clippy::too_many_arguments)]
-    pub fn rasterize_viewport_band(
-        &self,
-        fb_width: u16,
-        fb_height: u16,
-        fb_stride: usize,
-        band_y_origin: u16,
-        band_height_px: u16,
-        pixel_format: u16,
-        scrollbar_op: ScrollbarDrawOp,
-        pixels: &mut [u32],
-        out_rects: &mut [DirtyRectV2],
-    ) -> (usize, u64) {
-        if self.scroll_offset == 0 {
-            let params = self.grid.packed_band_params(
-                fb_width,
-                fb_height,
-                fb_stride,
-                band_y_origin,
-                band_height_px,
-                pixel_format,
-                self.theme,
-            );
-            return rasterize_l0_packed_band(&params, scrollbar_op, pixels, out_rects);
-        }
-        let mut raw_rects = [DirtyRectV2::default(); 64];
-        let mut raw_n = 0usize;
-        let mut total_px = 0u64;
-        let vc = self.grid.visible_cols();
-        let vr = self.grid.visible_rows();
-        let sr = self.grid.scroll_rows();
-        let sb_len = self.scrollback.len();
-        let mut row_buf = [PackedCell::SPACE_DEFAULT; COLS];
-        let mut single_span = [(0u8, 0u8); ROWS];
-        let mut m = self.grid.dirty_rows();
-        while m != 0 {
-            let r = m.trailing_zeros() as usize;
-            m &= m - 1;
-            if r >= vr {
-                continue;
-            }
-            let Some(span) = self.grid.dirty_span(r) else {
-                continue;
-            };
-            single_span[r] = span;
-            let row_slice: &[PackedCell] = if r < sr {
-                let logical = sb_len.saturating_add(r).saturating_sub(self.scroll_offset);
-                if logical < sb_len {
-                    let _ = self.scrollback.decode_line(logical, &mut row_buf[..vc]);
-                    &row_buf[..vc]
-                } else {
-                    self.grid.row_cells(logical - sb_len)
-                }
-            } else {
-                self.grid.status_bar_cells()
-            };
-            let params = PackedGridBandParams {
-                cols: vc,
-                visible_cols: vc,
-                visible_rows: vr,
-                scroll_rows: sr,
-                ring_rows: 1,
-                ring_top: 0,
-                dirty_rows: 1u64 << r,
-                dirty_spans: &single_span,
-                cells: row_slice,
-                status_bar: self.grid.status_bar_cells(),
-                cursor_col: 0,
-                cursor_row: 0,
-                cursor_visible: false,
-                divider_above_status: self.grid.reserved_bottom_rows() >= 2,
-                fb_width,
-                fb_height,
-                fb_stride,
-                band_y_origin,
-                band_height_px,
-                pixel_format,
-                theme: self.theme,
-            };
-            let mut tmp = [DirtyRectV2::default(); 2];
-            let (rn, px) =
-                rasterize_l0_packed_band(&params, ScrollbarDrawOp::None, pixels, &mut tmp);
-            total_px = total_px.saturating_add(px);
-            for rect in tmp.iter().take(rn) {
-                if raw_n < raw_rects.len() {
-                    raw_rects[raw_n] = *rect;
-                    raw_n += 1;
-                }
-            }
-        }
-        if let Some(rect) = rasterize_l0_scrollbar_op(
-            scrollbar_op,
-            band_y_origin,
-            band_height_px,
-            fb_width,
-            fb_height,
-            fb_stride,
-            pixel_format,
-            self.theme,
-            pixels,
-        ) {
-            total_px = total_px.saturating_add(u64::from(rect.width) * u64::from(rect.height));
-            if raw_n < raw_rects.len() {
-                raw_rects[raw_n] = rect;
-                raw_n += 1;
-            }
-        }
-        (
-            coalesce_dirty_rects_exact(&raw_rects[..raw_n], out_rects),
-            total_px,
-        )
     }
 }

@@ -225,6 +225,14 @@ impl Default for RenderFrameBudget {
 }
 
 impl RenderFrameBudget {
+    /// All-zero initializer for `.bss` (`SHT_NOBITS`) static placement.
+    pub const ZERO: Self = Self {
+        max_chunks_per_tick: 0,
+        max_rows_per_tick: 0,
+        max_ticks_per_frame: 0,
+        input_first_preempt: false,
+    };
+
     pub const DEFAULT_INTERACTIVE: Self = Self {
         max_chunks_per_tick: 8,
         max_rows_per_tick: 24,
@@ -258,7 +266,9 @@ pub struct StreamRenderHeartbeatV2 {
     pub watchdog_requested_epoch: AtomicU32,
     pub pending_stream_depth: AtomicU16,
     pub stall_flags: AtomicU16,
-    pub reserved: [u32; 6],
+    /// Active Ring 2 client theme preset ID (`0` = boot header default) synced atomically to Ring 0/1.
+    pub active_theme_preset: AtomicU32,
+    pub reserved: [u32; 5],
 }
 
 const _: () = {
@@ -284,8 +294,22 @@ impl StreamRenderHeartbeatV2 {
             watchdog_requested_epoch: AtomicU32::new(1),
             pending_stream_depth: AtomicU16::new(0),
             stall_flags: AtomicU16::new(0),
-            reserved: [0; 6],
+            active_theme_preset: AtomicU32::new(0),
+            reserved: [0; 5],
         }
+    }
+
+    #[inline(always)]
+    pub fn set_active_theme(&self, preset_id: u16) {
+        self.active_theme_preset
+            .store(u32::from(preset_id), Ordering::Release);
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn active_theme(&self, fallback: u16) -> u16 {
+        let raw = self.active_theme_preset.load(Ordering::Acquire);
+        if raw == 0 { fallback } else { raw as u16 }
     }
 
     #[inline(always)]

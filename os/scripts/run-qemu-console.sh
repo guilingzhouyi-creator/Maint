@@ -50,13 +50,27 @@ stage_esp() {
 
 if [[ "${MODE}" == "gui" ]]; then
     ESP_DIR="/tmp/nativeos-esp-gui"
-    stage_esp "${ESP_DIR}" "INTERACTIVE"
-    DISPLAY_OPT="gtk"
+    GUI_DISK_IMG="${GUI_DISK_IMG:-/tmp/nativeos-gui-disk.img}"
+    QEMU_DISK_ARGS=()
+    if [[ "${GUI_NO_DISK:-0}" != "1" ]]; then
+        stage_esp "${ESP_DIR}" "INTERACTIVE" "yes"
+        if [[ ! -f "${GUI_DISK_IMG}" ]]; then
+            truncate -s 16M "${GUI_DISK_IMG}"
+        fi
+        QEMU_DISK_ARGS=(
+            -device intel-iommu,caching-mode=on,intremap=off
+            -drive "if=none,id=d0,format=raw,file=${GUI_DISK_IMG}"
+            -device virtio-blk-pci,drive=d0,iommu_platform=on,disable-legacy=on,disable-modern=off
+        )
+    else
+        stage_esp "${ESP_DIR}" "INTERACTIVE" "no"
+    fi
+    DISPLAY_OPT="gtk,zoom-to-fit=off"
     if ! qemu-system-x86_64 -display help 2>/dev/null | grep -q "^gtk"; then
         DISPLAY_OPT="sdl"
     fi
-    echo "[NativeOS] Launching Dual-CPL3 Console (SYSD.ELF CR3#1 + CONSOLE.ELF CR3#2) in QEMU (${DISPLAY_OPT})..."
-    echo "[NativeOS] Click window to type: console.help, sys.status, dev.list, storage.mount, workspace.activate, power.halt"
+    echo "[NativeOS] Launching Dual-CPL3 Console (SYSD.ELF CR3#1 + CONSOLE.ELF CR3#2 + BLKDRV.ELF CR3#3) in QEMU (${DISPLAY_OPT})..."
+    echo "[NativeOS] Click window to type: console.help, sys.status, dev.list, disk.list, storage.mount, workspace.activate, power.halt"
     exec qemu-system-x86_64 \
         -machine q35 \
         -cpu max \
@@ -65,6 +79,7 @@ if [[ "${MODE}" == "gui" ]]; then
         -display "${DISPLAY_OPT}" \
         -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
         -drive format=raw,file="fat:rw:${ESP_DIR}" \
+        "${QEMU_DISK_ARGS[@]}" \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -serial stdio \
         -no-reboot

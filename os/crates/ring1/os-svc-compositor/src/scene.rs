@@ -2,7 +2,7 @@
 
 use os_abi::compositor_abi::{
     CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
-    SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2,
+    SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2, SurfaceLeaseV2,
 };
 use os_abi::constants::UI_PIXEL_FMT_BGRX8888;
 use os_abi::display_abi::DirtyRectV2;
@@ -187,6 +187,48 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
                     }
                 }
             }
+        }
+        written
+    }
+
+    /// Export control-plane `SurfaceLeaseV2` records for every visible client surface (`z < L2`),
+    /// attaching all higher-Z visible overlays (including Layer 2 Trusted Approval cards) as hardware
+    /// occluders enforced in Ring 0 with 0 per-frame Ring 1 hops.
+    pub fn export_surface_leases(&self, out: &mut [SurfaceLeaseV2]) -> usize {
+        let mut written = 0usize;
+        for i in 0..LAYERS {
+            if written >= out.len() {
+                break;
+            }
+            if (self.occupied_mask & (1u8 << i)) == 0 {
+                continue;
+            }
+            let l = &self.layers[i];
+            if l.visible == 0
+                || l.z_layer >= CompositorLayerKind::Layer2TrustedApproval as u8
+                || l.clip_rect.is_empty()
+            {
+                continue;
+            }
+            let mut lease = SurfaceLeaseV2 {
+                surface_id: l.surface_id,
+                owner_pid: (l.owner_domain_id as u16).max(1),
+                occluder_count: 0,
+                active: 1,
+                clip_rect: l.clip_rect,
+                occluders: [DirtyRectV2::default(); 4],
+            };
+            for j in 0..LAYERS {
+                if i == j || (self.occupied_mask & (1u8 << j)) == 0 {
+                    continue;
+                }
+                let upper = &self.layers[j];
+                if upper.visible == 1 && upper.z_layer > l.z_layer && !upper.clip_rect.is_empty() {
+                    let _ = lease.push_occluder(upper.clip_rect);
+                }
+            }
+            out[written] = lease;
+            written += 1;
         }
         written
     }

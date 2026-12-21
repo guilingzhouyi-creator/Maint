@@ -151,6 +151,25 @@ pub struct UserJobRecord {
 }
 
 impl UserJobRecord {
+    /// All-zero initializer for `.bss` (`SHT_NOBITS`) placement; overwritten by `reset()`.
+    pub(crate) const ZERO: Self = Self {
+        job_id: 0,
+        session_id: 0,
+        group_id: 0,
+        kind: UserJobKind(0),
+        policy_flags: 0,
+        state: UserJobStateV2::Queued,
+        target_user_domain: 0,
+        requested_tier: 0,
+        stage_count: 0,
+        mem_pages_quota: 0,
+        started_tick: 0,
+        finished_tick: 0,
+        exit_code: 0,
+        label: [0u8; 32],
+        label_len: 0,
+    };
+
     pub(crate) const fn empty() -> Self {
         Self {
             job_id: 0,

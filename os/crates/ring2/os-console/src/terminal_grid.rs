@@ -3,33 +3,40 @@
 //! cell-level diffing, and frame-level cursor damage closure).
 
 use os_abi::color_abi::{PAL_BG, PAL_FG, PAL_LIST_SEL_BG, sanitize_display_byte};
-use os_abi::constants::{UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX};
-use os_abi::display_abi::PackedCell;
+use os_abi::constants::{UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX, UI_STATUS_BAR_HEIGHT_PX};
+use os_abi::display_abi::{DirtyRowMask128, PackedCell};
 use os_abi::utf8::is_ascii_swar;
 
-/// Default grid geometry fitting `1024x768` with `16px x 12px` padding (`124 x 46`).
-pub const DEFAULT_GRID_COLS: usize = 124;
-pub const DEFAULT_GRID_ROWS: usize = 46;
+/// Default grid geometry fitting `1280x720` (`156x44`) and `1280x800` (`156x49`) with
+/// `10px` top margin and a `22px` full-bleed docked bottom status bar (`160 x 50`).
+pub const DEFAULT_GRID_COLS: usize = 160;
+pub const DEFAULT_GRID_ROWS: usize = 50;
 pub const DEFAULT_GRID_CELLS: usize = DEFAULT_GRID_COLS * DEFAULT_GRID_ROWS;
 
 #[inline(always)]
 const fn clamp1(v: u16, hi: u16) -> u16 {
-    match v {
-        0 => 1,
-        x if x > hi => hi,
-        x => x,
+    if v == 0 {
+        1
+    } else if v > hi {
+        hi
+    } else {
+        v
     }
 }
 
 #[inline(always)]
 const fn grid_dims(fb_w: u16, fb_h: u16, pad_x: u16, pad_y: u16) -> (u16, u16) {
-    (
-        fb_w.saturating_sub(pad_x.saturating_mul(2)) / UI_GLYPH_WIDTH_PX,
-        fb_h.saturating_sub(pad_y.saturating_mul(2)) / UI_GLYPH_HEIGHT_PX,
-    )
+    let cols = fb_w.saturating_sub(pad_x.saturating_mul(2)) / UI_GLYPH_WIDTH_PX;
+    let dock_overhead = pad_y.saturating_add(UI_STATUS_BAR_HEIGHT_PX);
+    let rows = if fb_h >= dock_overhead.saturating_add(UI_GLYPH_HEIGHT_PX) {
+        ((fb_h - dock_overhead) / UI_GLYPH_HEIGHT_PX).saturating_add(1)
+    } else {
+        fb_h.saturating_sub(pad_y.saturating_mul(2)) / UI_GLYPH_HEIGHT_PX
+    };
+    (cols, rows)
 }
 
-/// Fixed-capacity packed-cell terminal grid (`COLS * ROWS == CELLS`, `ROWS <= 64`, 0 heap).
+/// Fixed-capacity packed-cell terminal grid (`COLS * ROWS == CELLS`, `ROWS <= 128`, 0 heap).
 #[derive(Debug, Clone)]
 pub struct TerminalGridSoA<
     const COLS: usize = DEFAULT_GRID_COLS,
@@ -44,7 +51,7 @@ pub struct TerminalGridSoA<
     pub cursor_row: u16,
     pub cursor_visible: bool,
     pub(crate) last_committed_cursor: Option<(u16, u16)>,
-    pub(crate) dirty_rows: u64,
+    pub(crate) dirty_rows: DirtyRowMask128,
     pub(crate) dirty_spans: [(u8, u8); ROWS],
     pub(crate) row_used_len: [u8; ROWS],
     pub(crate) committed_row_hashes: [u32; ROWS],
@@ -72,7 +79,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         cursor_row: 0,
         cursor_visible: false,
         last_committed_cursor: None,
-        dirty_rows: 0,
+        dirty_rows: DirtyRowMask128::EMPTY,
         dirty_spans: [(0, 0); ROWS],
         row_used_len: [0u8; ROWS],
         committed_row_hashes: [0u32; ROWS],
@@ -83,7 +90,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
 
     #[must_use]
     pub const fn new(visible_cols: u16, visible_rows: u16) -> Self {
-        assert!(COLS > 0 && COLS <= 255 && ROWS > 0 && ROWS <= 64 && COLS * ROWS == CELLS);
+        assert!(COLS > 0 && COLS <= 255 && ROWS > 0 && ROWS <= 128 && COLS * ROWS == CELLS);
         Self {
             visible_cols: clamp1(visible_cols, COLS as u16),
             visible_rows: clamp1(visible_rows, ROWS as u16),
@@ -107,43 +114,30 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         self.visible_rows = r.clamp(1, ROWS as u16);
     }
 
-    #[inline(always)]
-    #[must_use]
     pub const fn visible_cols(&self) -> usize {
         self.visible_cols as usize
     }
-    #[inline(always)]
-    #[must_use]
     pub const fn visible_rows(&self) -> usize {
         self.visible_rows as usize
     }
-    #[inline(always)]
-    #[must_use]
     pub const fn reserved_bottom_rows(&self) -> u8 {
         self.reserved_bottom_rows
     }
-    #[inline(always)]
-    #[must_use]
     pub const fn ring_top(&self) -> usize {
         self.ring_top as usize
     }
-    #[inline(always)]
-    #[must_use]
-    pub const fn dirty_rows(&self) -> u64 {
+    pub const fn dirty_rows(&self) -> DirtyRowMask128 {
         self.dirty_rows
     }
-    #[inline(always)]
-    #[must_use]
+    pub const fn has_dirty_rows(&self) -> bool {
+        !self.dirty_rows.is_empty()
+    }
     pub const fn row_hash_skips(&self) -> u64 {
         self.row_hash_skips
     }
-    #[inline(always)]
-    #[must_use]
     pub fn dirty_span(&self, r: usize) -> Option<(u8, u8)> {
         self.dirty_spans.get(r).copied()
     }
-    #[inline(always)]
-    #[must_use]
     pub const fn last_committed_cursor(&self) -> Option<(u16, u16)> {
         self.last_committed_cursor
     }
@@ -192,7 +186,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
 
     pub fn mark_row_dirty(&mut self, vis_row: usize) {
         if vis_row < self.visible_rows() {
-            self.dirty_rows |= 1u64 << vis_row;
+            self.dirty_rows.set(vis_row);
             self.dirty_spans[vis_row] = (0, self.visible_cols.saturating_sub(1) as u8);
         }
     }
@@ -200,7 +194,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
     fn mark_range_dirty(&mut self, rows: usize) {
         let last_col = self.visible_cols.saturating_sub(1) as u8;
         for r in 0..rows {
-            self.dirty_rows |= 1u64 << r;
+            self.dirty_rows.set(r);
             self.dirty_spans[r] = (0, last_col);
             self.committed_row_hashes[r] = 0;
         }
@@ -217,15 +211,13 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
     /// Clear dirty tracking after flush, latching row hashes and committed cursor coordinates.
     pub fn clear_dirty(&mut self) {
         let mut m = self.dirty_rows;
-        while m != 0 {
-            let r = m.trailing_zeros() as usize;
-            m &= m - 1;
+        while let Some(r) = m.pop_next() {
             if r < ROWS {
                 self.committed_row_hashes[r] = self.compute_row_hash(r);
             }
         }
         self.last_committed_cursor = self.active_cursor_pos();
-        self.dirty_rows = 0;
+        self.dirty_rows = DirtyRowMask128::EMPTY;
         self.dirty_spans.fill((0xFF, 0));
     }
 
@@ -236,9 +228,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         }
         let max_c = self.visible_cols().saturating_sub(1);
         let (lo_c, hi_c) = (lo.min(max_c) as u8, hi.min(max_c) as u8);
-        let bit = 1u64 << vis_row;
-        if (self.dirty_rows & bit) == 0 {
-            self.dirty_rows |= bit;
+        if !self.dirty_rows.contains(vis_row) {
+            self.dirty_rows.set(vis_row);
             self.dirty_spans[vis_row] = (lo_c, hi_c);
         } else {
             let (cur_lo, cur_hi) = self.dirty_spans[vis_row];
@@ -305,11 +296,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         bg: u8,
     ) -> usize {
         let max_c = self.visible_cols();
-        if vis_row >= self.visible_rows()
-            || start_col >= max_c
-            || text.is_empty()
-            || self.is_breathing_gap_row(vis_row)
-        {
+        if vis_row >= self.visible_rows() || start_col >= max_c || text.is_empty() {
             return start_col;
         }
         let Some(row_slice) = self.row_cells_mut(vis_row) else {
@@ -399,11 +386,12 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.last_committed_cursor = None;
-        self.row_used_len.fill(if bg == PAL_BG {
+        let used = if bg == PAL_BG {
             0
         } else {
             self.visible_cols as u8
-        });
+        };
+        self.row_used_len.fill(used);
         self.cells.fill(PackedCell::new(0x20, PAL_FG, bg, 0));
         self.mark_all_dirty();
     }

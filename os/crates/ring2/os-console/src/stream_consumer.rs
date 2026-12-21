@@ -47,6 +47,20 @@ impl Default for StreamOutputConsumer {
 }
 
 impl StreamOutputConsumer {
+    /// All-zero initializer for `.bss` (`SHT_NOBITS`) static placement.
+    pub const ZERO: Self = Self {
+        budget: RenderFrameBudget::ZERO,
+        active_req_seq: 0,
+        last_chunk_seq: 0,
+        local_render_epoch: 0,
+        last_observed_drops: 0,
+        chunks_consumed_total: 0,
+        stale_chunks_ignored: 0,
+        rerenders_executed: 0,
+        tick_chunks: 0,
+        tick_rows: 0,
+    };
+
     #[must_use]
     pub const fn new(budget: RenderFrameBudget) -> Self {
         Self {

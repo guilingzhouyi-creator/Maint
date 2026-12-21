@@ -62,6 +62,7 @@ impl SysdRuntimeState {
             nonce_counter: 1,
             upcalls_drained: 0,
             observed_l0_frames: 0,
+            discovered_disk_blocks: 0,
         };
         f(&mut this)
     }

@@ -1579,3 +1579,80 @@ pub fn proof_driver_authority_non_pcie_uid_exclusivity_and_realm_gate() {
         assert_eq!(r1, Err(KernelErrorCode::PermissionDenied));
     }
 }
+
+// 29. Stage W1/W3: Seamless viewport dock bounds & Ring 0 SurfaceLeaseV2 L2 occluder clipping
+// guarantee zero out-of-bounds Y coordinates and zero pixel overlap with Layer 2 approval cards.
+#[kani::proof]
+#[kani::unwind(6)]
+pub fn proof_seamless_statusbar_and_surface_lease_zero_oob() {
+    use os_abi::compositor_abi::{SurfaceLeaseV2, clip_rect_against_lease};
+    use os_abi::display_abi::{DirtyRectV2, viewport_row_y_bounds};
+
+    let fb_w: u16 = kani::any();
+    let fb_h: u16 = kani::any();
+    kani::assume((640..=1920).contains(&fb_w));
+    kani::assume((480..=1080).contains(&fb_h));
+    let visible_rows: usize = kani::any();
+    kani::assume((4..=66).contains(&visible_rows));
+    let vis_row: usize = kani::any();
+    kani::assume(vis_row < visible_rows);
+
+    let (y0, y1, ty0) = viewport_row_y_bounds(vis_row, visible_rows, true, 10, fb_h);
+    assert!(y0 <= y1 && y1 <= fb_h);
+    if vis_row + 1 == visible_rows {
+        assert_eq!(y1, fb_h);
+        assert!(ty0 >= y0 && ty0 <= y1);
+    }
+
+    let ox: u16 = kani::any();
+    let oy: u16 = kani::any();
+    let ow: u16 = kani::any();
+    let oh: u16 = kani::any();
+    kani::assume(ox < fb_w && oy < fb_h && ow >= 1 && oh >= 1);
+    kani::assume(u32::from(ox) + u32::from(ow) <= u32::from(fb_w));
+    kani::assume(u32::from(oy) + u32::from(oh) <= u32::from(fb_h));
+    let occ = DirtyRectV2 {
+        x: ox,
+        y: oy,
+        width: ow,
+        height: oh,
+    };
+    let lease = SurfaceLeaseV2 {
+        surface_id: 1,
+        owner_pid: 2,
+        occluder_count: 1,
+        active: 1,
+        clip_rect: DirtyRectV2 {
+            x: 0,
+            y: 0,
+            width: fb_w,
+            height: fb_h,
+        },
+        occluders: [
+            occ,
+            DirtyRectV2::default(),
+            DirtyRectV2::default(),
+            DirtyRectV2::default(),
+        ],
+    };
+    let mut out = [DirtyRectV2::default(); 4];
+    let n = clip_rect_against_lease(
+        &lease,
+        fb_w,
+        fb_h,
+        DirtyRectV2 {
+            x: 0,
+            y: 0,
+            width: fb_w,
+            height: fb_h,
+        },
+        &mut out,
+    );
+    let mut i = 0usize;
+    while i < n {
+        assert!(out[i].intersect(occ).is_empty());
+        assert!(out[i].right() <= u32::from(fb_w));
+        assert!(out[i].bottom() <= u32::from(fb_h));
+        i += 1;
+    }
+}

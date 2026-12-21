@@ -77,7 +77,10 @@ fn key(code: u16) -> KeyEventV2 {
     )
 }
 
-fn grid_contains(c: &InteractiveConsole, needle: &str) -> bool {
+fn grid_contains<const C: usize, const R: usize, const N: usize>(
+    c: &InteractiveConsole<C, R, N>,
+    needle: &str,
+) -> bool {
     for r in 0..c.grid.visible_rows() {
         let mut buf = [0u8; 124];
         let vc = c.grid.visible_cols().min(124);

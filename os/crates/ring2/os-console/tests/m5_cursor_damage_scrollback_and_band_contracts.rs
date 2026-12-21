@@ -74,8 +74,8 @@ fn human_scope() -> UserSessionScopeV2 {
 
 const POISON_PX: u32 = 0xDEAD_BEEF;
 
-fn flush_bands_to_fb(
-    c: &mut InteractiveConsole,
+fn flush_bands_to_fb<const C: usize, const R: usize, const N: usize>(
+    c: &mut InteractiveConsole<C, R, N>,
     fb: &mut [u32],
     band_buf: &mut [u32],
     force_sb: bool,
@@ -231,9 +231,8 @@ fn cursor_arrow_move_not_pruned_and_typing_dirties_minimal_span() {
     let r = usize::from(c.grid.cursor_row);
     let _ = c.feed_key_event(key(KEY_LEFT, 0), 21);
     let _ = c.grid.prune_unchanged_dirty_rows();
-    assert_ne!(
-        c.grid.dirty_rows() & (1u64 << r),
-        0,
+    assert!(
+        c.grid.dirty_rows().contains(r),
         "cursor-only move must not be pruned"
     );
     let (lo, hi) = c.grid.dirty_span(r).unwrap_or((0, 255));
@@ -320,14 +319,18 @@ fn breathing_gap_scrollback_scrollbar_and_zero_truncation_help_zero_alloc() {
         );
     }
 
-    // Verify PageUp / Shift+Up / Shift+Down / Ctrl+Home / Ctrl+End & scrollbar monotonicity.
+    // Verify auto-hide scrollbar stays strictly hidden during ordinary overflow, appears on
+    // PageUp (`PinnedHistory`), shows muted `Transient` when scrolled back to 0, then auto-erases!
+    c.set_scrollbar_autohide_ticks(100);
     if !cfg!(miri) {
         flush_bands_to_fb(&mut c, &mut fb, &mut band, false);
     } else {
         c.grid.clear_dirty();
     }
-    let sb_live = c.compute_scrollbar_metrics(1024, 768);
-    assert!(sb_live.visible && !sb_live.active_scroll && sb_live.track_w == 4);
+    assert!(
+        !c.compute_scrollbar_metrics(1024, 768).visible,
+        "scrollbar MUST stay hidden during passive overflow until user scrolls"
+    );
     assert_eq!(
         c.feed_key_event(key(KEY_PGUP, 0), 52),
         ConsoleLoopEvent::Edited
@@ -344,7 +347,7 @@ fn breathing_gap_scrollback_scrollbar_and_zero_truncation_help_zero_alloc() {
         "cursor must hide while viewing history"
     );
     let sb_mid = c.compute_scrollbar_metrics(1024, 768);
-    assert!(sb_mid.active_scroll && sb_mid.thumb_y < sb_live.thumb_y);
+    assert!(sb_mid.visible && sb_mid.active_scroll && sb_mid.track_w == 4);
 
     let _ = c.feed_key_event(key(KEY_UP, KEY_MOD_SHIFT), 53);
     let _ = c.feed_key_event(key(KEY_DOWN, KEY_MOD_SHIFT), 54);
@@ -352,15 +355,32 @@ fn breathing_gap_scrollback_scrollbar_and_zero_truncation_help_zero_alloc() {
     assert_eq!(c.scroll_offset(), c.scrollback_len());
     let sb_top = c.compute_scrollbar_metrics(1024, 768);
     assert_eq!(sb_top.thumb_y, sb_top.track_y);
+    assert!(sb_top.thumb_y < sb_mid.thumb_y);
     let _ = c.feed_key_event(key(KEY_PGDN, 0), 56);
     let _ = c.feed_key_event(key(KEY_END, KEY_MOD_CTRL), 57);
     assert_eq!(c.scroll_offset(), 0);
     assert!(c.grid.cursor_visible);
+    assert!(!c.compute_scrollbar_metrics(1024, 768).visible);
 
-    // Typing while scrolled up must auto-snap back to live bottom!
-    let _ = c.feed_key_event(key(KEY_PGUP, 0), 58);
+    // Scroll up then scroll down via PgDn back to live bottom -> Transient feedback -> auto-hide!
+    let _ = c.feed_key_event(key(KEY_PGUP, 0), 100);
     assert!(c.scroll_offset() > 0);
-    let _ = c.feed_serial_byte(b'a', 59);
+    let _ = c.feed_key_event(key(KEY_PGDN, 0), 110);
+    assert_eq!(c.scroll_offset(), 0);
+    let sb_transient = c.compute_scrollbar_metrics(1024, 768);
+    assert!(sb_transient.visible && !sb_transient.active_scroll);
+    assert_eq!(c.next_scrollbar_deadline_tick(), Some(210));
+    assert!(!c.tick_scrollbar_autohide(209));
+    assert!(c.tick_scrollbar_autohide(210));
+    assert_eq!(c.next_scrollbar_deadline_tick(), None);
+    let (sb_after_hide, op_after_hide) = c.scrollbar_draw_op(1024, 768, false);
+    assert!(!sb_after_hide.visible);
+    assert!(matches!(op_after_hide, ScrollbarDrawOp::Erase(_)));
+
+    // Typing while scrolled up must auto-snap back to live bottom and hide scrollbar!
+    let _ = c.feed_key_event(key(KEY_PGUP, 0), 220);
+    assert!(c.scroll_offset() > 0);
+    let _ = c.feed_serial_byte(b'a', 221);
     assert_eq!(c.scroll_offset(), 0);
 
     // Clearing the console hides the scrollbar and erases old gutter pixels cleanly back to PAL_BG.
@@ -385,10 +405,10 @@ fn breathing_gap_scrollback_scrollbar_and_zero_truncation_help_zero_alloc() {
         assert!(n >= 1);
     } else {
         flush_bands_to_fb(&mut c, &mut fb, &mut band, false);
-        let tx = usize::from(sb_live.track_x);
-        let ty = usize::from(sb_live.track_y);
-        for dy in 0..usize::from(sb_live.track_h) {
-            for dx in 0..usize::from(sb_live.track_w) {
+        let tx = usize::from(sb_mid.track_x);
+        let ty = usize::from(sb_mid.track_y);
+        for dy in 0..usize::from(sb_mid.track_h) {
+            for dx in 0..usize::from(sb_mid.track_w) {
                 assert_eq!(
                     fb[(ty + dy) * 1024 + (tx + dx)],
                     bg_px,
@@ -406,22 +426,20 @@ fn breathing_gap_scrollback_scrollbar_and_zero_truncation_help_zero_alloc() {
 
 #[test]
 fn band_portal_validation_and_console_stack_headroom() {
-    // 1. In-place `with_empty` InteractiveConsole + call chain fit safely in Ring 2 stack (>= 32 KiB headroom).
-    let con_sz = core::mem::size_of::<InteractiveConsole<124, 46, 5704>>();
+    // 1. W2 `.bss` placement (`StaticBssSlot`) shrinks Ring 2 stack to 12 pages (`48 KiB`),
+    // leaving >= 36 KiB headroom since `InteractiveConsole<160, 50, 8000>` no longer lives on stack.
     let stack_bytes = KERN_USER_CONSOLE_STACK_PAGES * 4096;
-    assert!(
-        con_sz + 32 * 1024 <= stack_bytes,
-        "InteractiveConsole ({con_sz} B) leaves < 32 KiB headroom in {stack_bytes} B stack"
-    );
+    assert_eq!(KERN_USER_CONSOLE_STACK_PAGES, 12);
+    assert_eq!(stack_bytes, 48 * 1024);
 
-    // 2. Band-staged portal header (256 KiB = 64 px @ 1024 stride) validates cleanly; < 64 px fails closed.
+    // 2. Band-staged portal header (320 KiB = 64 px @ 1280 stride) validates cleanly; < 64 px fails closed.
     let base = ConsoleShmPortalHeaderV2 {
         magic: 0,
         abi_version: 0,
         pixel_format: UI_PIXEL_FMT_BGRX8888,
-        fb_width: 1024,
-        fb_height: 768,
-        fb_stride_pixels: 1024,
+        fb_width: 1280,
+        fb_height: 720,
+        fb_stride_pixels: 1280,
         boot_mode_flags: CONSOLE_PORTAL_FLAG_HAS_GOP | CONSOLE_PORTAL_FLAG_BAND_STAGING,
         input_ring_offset: KERN_CONSOLE_SHM_INPUT_RING_OFF,
         input_ring_slots: KERN_CONSOLE_SHM_INPUT_SLOTS,
@@ -430,8 +448,8 @@ fn band_portal_validation_and_console_stack_headroom() {
         idl_rep_offset: KERN_CONSOLE_SHM_IDL_REP_OFF,
         idl_buf_bytes: KERN_CONSOLE_SHM_IDL_BUF_BYTES,
         surface_offset: KERN_CONSOLE_SHM_SURFACE_OFF,
-        surface_bytes: 1024 * 64 * 4,
-        total_shm_bytes: KERN_CONSOLE_SHM_SURFACE_OFF + 1024 * 64 * 4,
+        surface_bytes: 1280 * 64 * 4,
+        total_shm_bytes: KERN_CONSOLE_SHM_SURFACE_OFF + 1280 * 64 * 4,
         surface_cap_slot: 1,
         surface_cap_gen: 1,
         input_cap_slot: 2,
@@ -456,7 +474,7 @@ fn band_portal_validation_and_console_stack_headroom() {
     assert_eq!(base.surface_band_height_px(), 64);
 
     let mut undersized = base;
-    undersized.surface_bytes = 1024 * 32 * 4;
+    undersized.surface_bytes = 1280 * 32 * 4;
     let undersized = undersized.seal();
     assert!(
         undersized.validate().is_err(),

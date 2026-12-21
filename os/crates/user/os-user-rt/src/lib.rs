@@ -7,9 +7,15 @@
 #![no_std]
 #![doc(hidden)]
 
+pub mod app_rt;
+pub mod bss_slot;
+pub mod idl_client;
 pub mod portal;
 pub mod syscall;
 
+pub use app_rt::{FrameBandContext, Ring2App, Ring2LoopHost, run_ring2_app_loop};
+pub use bss_slot::StaticBssSlot;
+pub use idl_client::{IdlCallSpec, invoke_ring1_idl};
 pub use portal::{Ring1PortalRegions, Ring1PortalView, Ring2PortalRegions, Ring2PortalView};
 pub use syscall::{
     pack_dirty_rect_arg, sys_clock_read, sys_driver_dma_control, sys_driver_grant_bind,

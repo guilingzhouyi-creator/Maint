@@ -6,16 +6,17 @@
 
 use os_abi::color_abi::ClientPaletteV2;
 use os_abi::display_abi::{
-    DirtyRectV2, PackedCell, PackedGridBandParams, RasterGridParams, ScrollbarDrawOp,
-    ScrollbarMetrics,
+    DirtyRectV2, DirtyRowMask128, PackedCell, PackedGridBandParams, ScrollbarDrawOp,
+    ScrollbarMetrics, viewport_row_y_bounds,
 };
 use os_abi::display_geom::{
     coalesce_dirty_rects as abi_coalesce_dirty_rects,
     coalesce_dirty_rects_exact as abi_coalesce_dirty_rects_exact, erase_rect_band,
-    rasterize_packed_grid_band, rasterize_scrollbar_band, rasterize_soa_grid_diff_raw,
+    rasterize_packed_grid_band, rasterize_scrollbar_band,
 };
 
 use crate::terminal_grid::TerminalGridSoA;
+use crate::viewport_scroll::{DEFAULT_SCROLLBAR_AUTOHIDE_TICKS, ScrollbarVisibility};
 
 /// Coalesce dirty row rectangles into a bounded set of frame blits (merges adjacent matching spans).
 pub fn coalesce_dirty_rects(src: &[DirtyRectV2], out: &mut [DirtyRectV2]) -> usize {
@@ -28,9 +29,13 @@ pub fn coalesce_dirty_rects_exact(src: &[DirtyRectV2], out: &mut [DirtyRectV2]) 
 }
 
 /// Dirty-row band clustering jump: find next band `(y0, h)` >= `after_y` covering dirty rows/scrollbar.
+// ALLOW_REASON: bare-metal band scheduler forwards scalar viewport bounds without heap structs.
+#[allow(clippy::too_many_arguments)]
 #[must_use]
 pub fn next_dirty_band_span(
-    dirty_rows: u64,
+    dirty_rows: DirtyRowMask128,
+    visible_rows: usize,
+    has_status_bar: bool,
     pad_y: u16,
     after_y: u16,
     band_h: u16,
@@ -41,14 +46,11 @@ pub fn next_dirty_band_span(
         return None;
     }
     let mut next_y = u16::MAX;
-    let gh = os_abi::constants::UI_GLYPH_HEIGHT_PX;
     let mut m = dirty_rows;
-    while m != 0 {
-        let r = m.trailing_zeros() as u16;
-        m &= m - 1;
-        let ry0 = pad_y.saturating_add(r.saturating_mul(gh));
-        let ry1 = ry0.saturating_add(gh).min(fb_height);
-        if ry1 > after_y && ry0 < fb_height {
+    while let Some(r) = m.pop_next() {
+        let (ry0, ry1, _) =
+            viewport_row_y_bounds(r, visible_rows, has_status_bar, pad_y, fb_height);
+        if ry1 > after_y && ry0 < ry1 {
             next_y = next_y.min(ry0.max(after_y));
         }
     }
@@ -61,21 +63,6 @@ pub fn next_dirty_band_span(
     (next_y < fb_height).then(|| (next_y, band_h.min(fb_height - next_y)))
 }
 
-/// Incremental Layer 0 SoA terminal grid rasterizer writing strictly to Ring 2's WB-RAM surface.
-pub fn rasterize_l0_grid_diff(
-    params: &RasterGridParams<'_>,
-    pixels: &mut [u32],
-    out_rects: &mut [DirtyRectV2],
-) -> (usize, u64) {
-    if params.cols == 0 || params.rows == 0 || params.dirty_rows == 0 {
-        return (0, 0);
-    }
-    let mut raw_rects = [DirtyRectV2::default(); 64];
-    let (raw_count, px_count) = rasterize_soa_grid_diff_raw(params, pixels, &mut raw_rects);
-    let merged = abi_coalesce_dirty_rects(&raw_rects[..raw_count], out_rects);
-    (merged, px_count)
-}
-
 /// Band-staged Layer 0 packed-cell grid + optional right-margin scrollbar draw/erase rasterizer.
 // ALLOW_REASON: bare-metal band rasterizer forwards scalar framebuffer geometry without heap wrappers.
 #[allow(clippy::too_many_arguments)]
@@ -86,7 +73,7 @@ pub fn rasterize_l0_packed_band(
     out_rects: &mut [DirtyRectV2],
 ) -> (usize, u64) {
     let mut raw_rects = [DirtyRectV2::default(); 64];
-    let (mut raw_count, mut px_count) = if params.dirty_rows != 0 {
+    let (mut raw_count, mut px_count) = if !params.dirty_rows.is_empty() {
         rasterize_packed_grid_band(params, pixels, &mut raw_rects)
     } else {
         (0, 0)
@@ -210,13 +197,11 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         self.prepare_frame_damage();
         let mut skipped = 0usize;
         let mut m = self.dirty_rows;
-        while m != 0 {
-            let r = m.trailing_zeros() as usize;
-            m &= m - 1;
+        while let Some(r) = m.pop_next() {
             if r < ROWS {
                 let prev = self.committed_row_hashes[r];
                 if prev != 0 && self.compute_row_hash(r) == prev {
-                    self.dirty_rows &= !(1u64 << r);
+                    self.dirty_rows.clear(r);
                     self.dirty_spans[r] = (0xFF, 0);
                     self.row_hash_skips = self.row_hash_skips.saturating_add(1);
                     skipped += 1;
@@ -268,13 +253,57 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     crate::interactive_console::InteractiveConsole<COLS, ROWS, CELLS>
 {
+    /// Pure all-zero const initializer for true `.bss` (`SHT_NOBITS`) placement via
+    /// `os_user_rt::StaticBssSlot::new` (`0` ELF `.data`/`.rodata` bytes, `0` stack copy).
+    pub const ZERO: Self = {
+        assert!(COLS > 0 && COLS <= 255 && ROWS > 0 && ROWS <= 128 && COLS * ROWS == CELLS);
+        Self {
+            catalog: crate::viewport_scroll::BssOption::None,
+            user_procmgr: os_user_procmgr::UserProcessManager::ZERO,
+            grid: TerminalGridSoA::ZERO,
+            scrollback: crate::scrollback::ScrollbackRing::ZERO,
+            theme: ClientPaletteV2::ZERO,
+            history: crate::console_history::ConsoleHistory::new(),
+            stream_consumer: crate::stream_consumer::StreamOutputConsumer::ZERO,
+            predict_mode: crate::syntax_predict::PredictionViewMode::Inline,
+            draft: crate::draft_drawer::DraftState::new_const(),
+            wire_scratch: [0u8; 512],
+            history_nav: None,
+            active_pipe_stages: crate::viewport_scroll::BssOption::None,
+            active_job_id: None,
+            selected_job_id: None,
+            active_session_id: 0,
+            active_req_seq: 0,
+            last_tick: 0,
+            principal_kind: 0,
+            principal_max_tier: 0,
+            held_rights: 0,
+            policy_epoch: 0,
+            focus_generation: 0,
+            last_cmd_ok: false,
+            prompt_row: 0,
+            listview_drawn_rows: 0,
+            active_workspace: [0u8; 24],
+            active_workspace_len: 0,
+            last_fast_status_seq: 0,
+            last_fast_status: os_abi::fast_status::KernelFastStatusSnapshot::ZERO,
+            scroll_offset: 0,
+            last_scrollbar: ScrollbarMetrics::EMPTY,
+            scrollbar_vis: ScrollbarVisibility::Hidden,
+            scrollbar_autohide_ticks: 0,
+            needs_backdrop_flush: false,
+            in_input_batch: false,
+            prompt_dirty: false,
+        }
+    };
+
     /// Run `f` with an in-place stack-allocated console without ever returning `Self` by value,
     /// eliminating rustc's 2x MIR return-slot stack copy on bounded Ring 2 CPL3 stacks (`0` unsafe).
     #[inline(always)]
     pub fn with_empty<R>(f: impl FnOnce(&mut Self) -> R) -> R {
-        assert!(COLS > 0 && COLS <= 255 && ROWS > 0 && ROWS <= 64 && COLS * ROWS == CELLS);
+        assert!(COLS > 0 && COLS <= 255 && ROWS > 0 && ROWS <= 128 && COLS * ROWS == CELLS);
         let mut this = Self {
-            catalog: os_abi::catalog_view::CatalogProjectionView::new(),
+            catalog: crate::viewport_scroll::BssOption::None,
             user_procmgr: os_user_procmgr::UserProcessManager::new(),
             grid: TerminalGridSoA::ZERO,
             scrollback: crate::scrollback::ScrollbackRing::ZERO,
@@ -287,7 +316,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             draft: crate::draft_drawer::DraftState::new_const(),
             wire_scratch: [0u8; 512],
             history_nav: None,
-            active_pipe_stages: None,
+            active_pipe_stages: crate::viewport_scroll::BssOption::None,
             active_job_id: None,
             selected_job_id: None,
             active_session_id: 1,
@@ -307,6 +336,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             last_fast_status: os_abi::fast_status::KernelFastStatusSnapshot::EMPTY,
             scroll_offset: 0,
             last_scrollbar: ScrollbarMetrics::EMPTY,
+            scrollbar_vis: ScrollbarVisibility::Hidden,
+            scrollbar_autohide_ticks: DEFAULT_SCROLLBAR_AUTOHIDE_TICKS,
+            needs_backdrop_flush: false,
             in_input_batch: false,
             prompt_dirty: false,
         };
@@ -327,9 +359,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     /// Construct an empty const-initialized instance (host tests and `new()`).
     #[must_use]
     pub const fn new_const() -> Self {
-        assert!(COLS > 0 && COLS <= 255 && ROWS > 0 && ROWS <= 64 && COLS * ROWS == CELLS);
+        assert!(COLS > 0 && COLS <= 255 && ROWS > 0 && ROWS <= 128 && COLS * ROWS == CELLS);
         Self {
-            catalog: os_abi::catalog_view::CatalogProjectionView::new(),
+            catalog: crate::viewport_scroll::BssOption::None,
             user_procmgr: os_user_procmgr::UserProcessManager::new(),
             grid: TerminalGridSoA {
                 ring_top: 0,
@@ -340,7 +372,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 cursor_row: 0,
                 cursor_visible: true,
                 last_committed_cursor: None,
-                dirty_rows: 0,
+                dirty_rows: DirtyRowMask128::EMPTY,
                 dirty_spans: [(0xFF, 0); ROWS],
                 row_used_len: [0u8; ROWS],
                 committed_row_hashes: [0u32; ROWS],
@@ -375,7 +407,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             draft: crate::draft_drawer::DraftState::new_const(),
             wire_scratch: [0u8; 512],
             history_nav: None,
-            active_pipe_stages: None,
+            active_pipe_stages: crate::viewport_scroll::BssOption::None,
             active_job_id: None,
             selected_job_id: None,
             active_session_id: 1,
@@ -395,6 +427,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             last_fast_status: os_abi::fast_status::KernelFastStatusSnapshot::EMPTY,
             scroll_offset: 0,
             last_scrollbar: ScrollbarMetrics::EMPTY,
+            scrollbar_vis: ScrollbarVisibility::Hidden,
+            scrollbar_autohide_ticks: DEFAULT_SCROLLBAR_AUTOHIDE_TICKS,
+            needs_backdrop_flush: false,
             in_input_batch: false,
             prompt_dirty: false,
         }

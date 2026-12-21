@@ -19,6 +19,8 @@ pub mod query_providers;
 mod reply_fmt;
 pub mod services;
 
+pub use dispatch::DEFAULT_BOOT_WORKSPACES;
+
 use core::sync::atomic::Ordering;
 
 use os_abi::color_abi::ConsoleThemePreset;
@@ -80,6 +82,7 @@ pub struct SysdRuntimeState {
     pub nonce_counter: u64,
     pub upcalls_drained: u64,
     pub observed_l0_frames: u64,
+    pub discovered_disk_blocks: u64,
 }
 
 impl Default for SysdRuntimeState {
@@ -117,6 +120,7 @@ impl SysdRuntimeState {
             nonce_counter: 1,
             upcalls_drained: 0,
             observed_l0_frames: 0,
+            discovered_disk_blocks: 0,
         }
     }
 
@@ -306,6 +310,9 @@ fn run_sysd_loop(
     let selfcheck_mode = (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_SELFCHECK) != 0;
     if selfcheck_mode {
         blk_persist::run_boot_block_persistence_probe(portal);
+    } else {
+        state.discovered_disk_blocks =
+            blk_persist::probe_and_seed_online_volumes(portal, &mut state.volumes);
     }
     let mut selfcheck_watchdog_injected = false;
 
@@ -332,6 +339,11 @@ fn run_sysd_loop(
         }
 
         if wake == SYSD_WAKE_WATCHDOG_TICK {
+            let live_theme_id =
+                portal.with_regions(|r| r.heartbeat.active_theme(hdr.theme_preset_id));
+            if let Some(p) = ConsoleThemePreset::from_u16(live_theme_id) {
+                state.color_pipeline.set_preset(p);
+            }
             if selfcheck_mode && selfcheck_watchdog_injected {
                 portal.with_regions(|r| {
                     let next = r.heartbeat.requested_rerender_epoch().saturating_add(1);
@@ -367,13 +379,17 @@ fn run_sysd_loop(
         }
 
         if wake == SYSD_WAKE_IDL_REQUEST {
-            let (req, peer, telem) = portal.with_regions(|r| {
+            let (req, peer, telem, live_theme_id) = portal.with_regions(|r| {
                 (
                     *r.ipc_req,
                     *r.peer,
                     r.telemetry.unwrap_or_else(ConsoleLiveTelemetryV2::default),
+                    r.heartbeat.active_theme(hdr.theme_preset_id),
                 )
             });
+            if let Some(p) = ConsoleThemePreset::from_u16(live_theme_id) {
+                state.color_pipeline.set_preset(p);
+            }
             let is_t2 = state
                 .registry
                 .lookup_by_id(req.domain_id, req.operation_id)
@@ -408,7 +424,7 @@ fn run_sysd_loop(
                         peer,
                         telem,
                         now_tick,
-                        &[],
+                        crate::dispatch::DEFAULT_BOOT_WORKSPACES,
                         Some(r.typed_table),
                         r.ipc_reply,
                     );

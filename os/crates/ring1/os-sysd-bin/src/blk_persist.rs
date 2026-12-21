@@ -14,7 +14,7 @@ use os_abi::console_shm::SYSD_WAKE_DRIVER_FAULT;
 use os_abi::constants::KERN_DRV_BLK_SHM_VA;
 use os_abi::error::KernelErrorCode;
 use os_abi::upcall_abi::KernelUpcallKind;
-use os_svc_storage::BlockPoolStore;
+use os_svc_storage::{BlockPoolStore, MemoryVolumeTable};
 use os_user_rt::{Ring1PortalView, sys_driver_grant_bind};
 
 const SLOT_BLKDRV: u64 = 2;
@@ -175,6 +175,29 @@ impl BlockTransportPort for IsolatedBlkDrvPort<'_> {
     fn quiesce_and_reset(&mut self) -> Result<(), KernelErrorCode> {
         Ok(())
     }
+}
+
+/// Non-destructively bind an isolated CPL3 `BLKDRV.ELF` disk during interactive boot and register
+/// its real geometry/generation into `volumes` (`0` fake volumes if no VT-d disk is attached).
+pub fn probe_and_seed_online_volumes(
+    portal: &mut Ring1PortalView,
+    volumes: &mut MemoryVolumeTable<8, 16>,
+) -> u64 {
+    if sys_driver_grant_bind(SLOT_BLKDRV, DRV_GRANT_CMD_QUERY, 0, 0) != 1 {
+        return 0;
+    }
+    if portal.attach_blkdrv_shm(KERN_DRV_BLK_SHM_VA).is_err() {
+        return 0;
+    }
+    let Ok(mut blk) = IsolatedBlkDrvPort::bind_and_start(portal) else {
+        return 0;
+    };
+    let mut pool = BlockPoolStore::<16>::new(Q2_PERSIST_POOL_UUID);
+    let sb_gen = pool
+        .recover_from_disk(&mut blk)
+        .map_or(1u32, |rep| (rep.recovered_records as u32).saturating_add(1));
+    let _ = volumes.register_volume(1, sb_gen, "blk0", false, false);
+    blk.total_sectors / 8
 }
 
 /// Supervise isolated CPL3 `BLKDRV.ELF` (`CR3 #3`), prove cold-reboot `S0SuperblockV2` + `CommitLog`
