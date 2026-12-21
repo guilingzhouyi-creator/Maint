@@ -1,0 +1,218 @@
+//! Stage M3 regression contracts: 124-col full-viewport dynamic tables, zero-truncation
+//! `console.help`, OCap no-`root` forward-slash prompt, enriched `Tab` drawer, and pinned
+//! Domain A engineering status bar (strictly zero heap allocation).
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use os_abi::catalog_view::CatalogProjectionView;
+use os_abi::color_abi::{ConsoleThemePreset, PAL_LIST_SEL_BG};
+use os_abi::constants::{KERN_CAP_RIGHT_ALL, KEY_TAB, SVC_PRINCIPAL_HUMAN_CLI, SVC_TIER_MAX};
+use os_abi::fast_status::KernelFastStatusSnapshot;
+use os_abi::idl::{IdlCellV2, IdlColumnDescV2, IdlResultTableV2};
+use os_abi::input_abi::{KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2};
+use os_abi::operation_abi::{DataFreshness, ProcessRealm};
+use os_abi::pipeline_abi::UserSessionScopeV2;
+use os_abi::stream_abi::StreamOriginBadge;
+use os_console::{InteractiveConsole, ViewportColumnLayout};
+use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view, register_core_domain_services};
+
+struct CountingAlloc;
+static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+
+// SAFETY: Delegates directly to `System` while counting allocations for zero-alloc regression proof.
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        // SAFETY: Forwarding unchanged layout to global `System` allocator.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Forwarding unchanged pointer/layout to global `System` allocator.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+fn row_text(c: &InteractiveConsole, row: usize) -> String {
+    let mut s = String::new();
+    for col in 0..c.grid.visible_cols() {
+        let ch = c
+            .grid
+            .cell_at(row, col)
+            .and_then(|(g, _, _)| char::from_u32(u32::from(g)))
+            .unwrap_or(' ');
+        s.push(ch);
+    }
+    s
+}
+
+fn build_projected_catalog() -> CatalogProjectionView<32> {
+    let mut reg: IdlSchemaRegistry<64> = IdlSchemaRegistry::new();
+    assert!(register_core_domain_services(&mut reg).is_ok());
+    let mut view = CatalogProjectionView::<32>::new();
+    assert!(
+        project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut view) > 0
+    );
+    view
+}
+
+fn human_scope() -> UserSessionScopeV2 {
+    UserSessionScopeV2 {
+        principal_kind: SVC_PRINCIPAL_HUMAN_CLI,
+        max_tier: SVC_TIER_MAX,
+        session_id: 1,
+        max_rights_mask: KERN_CAP_RIGHT_ALL,
+        session_badge: 1,
+        ns_epoch: 1,
+        max_mem_pages: 1024,
+        max_concurrent_jobs: 8,
+        focus_window_id: 1,
+        ..UserSessionScopeV2::empty()
+    }
+    .seal()
+}
+
+#[test]
+fn m3_viewport_help_ocap_prompt_enriched_tab_and_pinned_status_bar_zero_alloc() {
+    let cat = build_projected_catalog();
+    let scope = human_scope();
+    let mut c = Box::new(InteractiveConsole::<124, 46, 5704>::new_const());
+    assert!(
+        c.init_in_place(1024, 768, ConsoleThemePreset::SlateDark, scope, cat)
+            .is_ok()
+    );
+    let snap = KernelFastStatusSnapshot {
+        policy_epoch: 1,
+        mem_committed_pages: 900,
+        mem_total_pages: 65_536,
+        mem_free_pages: 64_636,
+        ipc_switches: 12,
+        ticks_executed: 500,
+        active_procs: 6,
+        active_timers: 1,
+        devices_discovered: 10,
+        devices_online: 3,
+        online_cpus: 2,
+        disks_online: 1,
+        locale_ready: false,
+    };
+
+    // Measure strictly zero heap allocation across all M3 rendering paths!
+    let before = ALLOCS.load(Ordering::Relaxed);
+    c.update_fast_status(2, snap);
+    c.render_projected_catalog_help();
+
+    // Render aligned sys.status table with provenance badge.
+    let mut tbl = IdlResultTableV2::new("LIVE SYSTEM STATUS");
+    assert!(tbl.add_column(IdlColumnDescV2::new("METRIC", 22)).is_ok());
+    assert!(tbl.add_column(IdlColumnDescV2::new("VALUE", 20)).is_ok());
+    assert!(tbl.add_column(IdlColumnDescV2::new("DOMAIN", 14)).is_ok());
+    assert!(
+        tbl.push_row(&[
+            IdlCellV2::text("active_procs"),
+            IdlCellV2::U64(6),
+            IdlCellV2::text("procmgr"),
+        ])
+        .is_ok()
+    );
+    let badge = StreamOriginBadge::new(13, ProcessRealm::GovernanceControl, DataFreshness::Live, 0);
+    c.render_table_with_provenance(&tbl, DataFreshness::Live, badge);
+
+    // Update workspace dynamically and trigger enriched Tab drawer on `storage.`.
+    c.set_active_workspace("build-only");
+    for &b in b"storage." {
+        let _ = c.feed_serial_byte(b, 100);
+    }
+    let _ = c.feed_key_event(
+        KeyEventV2::new(
+            KeyCodeV2(KEY_TAB),
+            KeyActionV2::Press,
+            KeyModifiersV2(0),
+            u32::from(b'\t'),
+            1,
+            101,
+        ),
+        101,
+    );
+    let after = ALLOCS.load(Ordering::Relaxed);
+    assert_eq!(
+        after - before,
+        0,
+        "M3 render/drawer/status bar must perform 0 heap allocs"
+    );
+
+    // 1. Verify full-width ViewportColumnLayout uses 124 cols and zero truncated summaries.
+    let layout = ViewportColumnLayout::compute(124, 2, &[12, 7, 8, 24], &[22, 7, 20, 64], 0b1100);
+    assert!(layout.widths[3] >= 64);
+    let all_rows: Vec<String> = (0..c.grid.visible_rows())
+        .map(|r| row_text(&c, r))
+        .collect();
+    let joined = all_rows.join("\n");
+    assert!(
+        joined.contains("VERB")
+            && joined.contains("ACCESS")
+            && joined.contains("PARAMS")
+            && joined.contains("SUMMARY")
+    );
+    assert!(joined.contains("T0:LOC") && joined.contains("T0:RO") && joined.contains("T2:GATE"));
+    assert!(
+        !joined.contains("STATE"),
+        "Repetitive STATE=exec column must be removed"
+    );
+    assert!(
+        joined.contains("Format target block device (T2 destructive; approval required)"),
+        "62 B summary must NOT truncate on 124-col viewport"
+    );
+    assert!(
+        joined.contains("Inspect compositor direct-blit hits, layers, and occlusions"),
+        "compositor summary must NOT truncate on 124-col viewport"
+    );
+    assert!(
+        joined.contains("Preview bounded cache reclaim plan with TTL and byte budget"),
+        "reclaim summary must NOT truncate on 124-col viewport"
+    );
+
+    // 2. Verify OCap prompt has ZERO `root` and ZERO `..\`, and shows dynamic workspace.
+    assert!(
+        !joined.contains("system/root"),
+        "Misleading system/root must be absent"
+    );
+    assert!(!joined.contains("..\\"), "Windows backslash must be absent");
+    assert!(
+        joined.contains("human@s1"),
+        "Prompt must show principal@session"
+    );
+    assert!(
+        joined.contains("kern.ns://s1/build-only"),
+        "Prompt must reflect active workspace"
+    );
+    assert!(joined.contains("T0..T2"), "Prompt must show tier envelope");
+
+    // 3. Verify aligned `LIVE SYSTEM STATUS` header provenance & enriched Tab drawer.
+    assert!(joined.contains("LIVE SYSTEM STATUS") && joined.contains("[R1:d13] live"));
+    assert!(joined.contains("[T1:MUT]") || joined.contains("[T2:GATE]"));
+
+    // 4. Verify pinned bottom status bar at row `vr - 1` uses `PAL_LIST_SEL_BG` and survives 60 newlines!
+    let bar_row = c.grid.visible_rows() - 1;
+    let bar_before = row_text(&c, bar_row);
+    assert!(
+        bar_before.contains("GateOS 0.1.0 | ep:1 | mem:3.51/256MiB | procs:6 | cpus:2 | disks:1")
+    );
+    assert!(bar_before.contains("Tab:complete"));
+    assert_eq!(
+        c.grid.cell_at(bar_row, 0).map(|(_, _, bg)| bg),
+        Some(PAL_LIST_SEL_BG)
+    );
+
+    for _ in 0..60 {
+        let _ = c.grid.newline(0);
+    }
+    let bar_after = row_text(&c, bar_row);
+    assert_eq!(
+        bar_before, bar_after,
+        "Pinned status bar must survive 60+ scroll lines intact"
+    );
+}

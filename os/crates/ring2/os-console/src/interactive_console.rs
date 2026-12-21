@@ -18,11 +18,12 @@ use os_abi::constants::{
     KEY_MOD_CTRL, KEY_RIGHT, KEY_TAB, KEY_UP, SVC_TIER_MAX, UI_CONSOLE_CANCEL_MSG,
 };
 use os_abi::error::KernelErrorCode;
+use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::input_abi::{KeyActionV2, KeyEventV2};
 use os_abi::pipe_stage_abi::PipeStageList;
 use os_abi::pipeline_abi::UserSessionScopeV2;
 use os_abi::stream_abi::RenderFrameBudget;
-use os_abi::utf8::str_from_fixed;
+use os_abi::utf8::{floor_char_boundary, str_from_fixed};
 use os_user_procmgr::UserProcessManager;
 
 use crate::console::MAX_CONSOLE_LINE_BYTES;
@@ -57,6 +58,7 @@ pub struct InteractiveConsole<
     pub(crate) active_session_id: u32,
     pub(crate) active_req_seq: u32,
     pub(crate) last_tick: u64,
+    pub(crate) principal_kind: u8,
     pub(crate) principal_max_tier: u8,
     pub(crate) held_rights: u32,
     pub(crate) policy_epoch: u64,
@@ -64,6 +66,10 @@ pub struct InteractiveConsole<
     pub(crate) last_cmd_ok: bool,
     pub(crate) prompt_row: usize,
     pub(crate) listview_drawn_rows: u8,
+    pub(crate) active_workspace: [u8; 24],
+    pub(crate) active_workspace_len: u8,
+    pub(crate) last_fast_status_seq: u32,
+    pub(crate) last_fast_status: KernelFastStatusSnapshot,
 }
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
@@ -89,6 +95,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             active_session_id: 1,
             active_req_seq: 0,
             last_tick: 0,
+            principal_kind: 0,
             principal_max_tier: 0,
             held_rights: 0,
             policy_epoch: 1,
@@ -96,6 +103,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             last_cmd_ok: true,
             prompt_row: 1,
             listview_drawn_rows: 0,
+            active_workspace: *b"workspace\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            active_workspace_len: 9,
+            last_fast_status_seq: 0,
+            last_fast_status: KernelFastStatusSnapshot::EMPTY,
         }
     }
 
@@ -116,6 +127,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             self.theme.pad_x_px,
             self.theme.pad_y_px,
         );
+        self.grid
+            .set_reserved_bottom_rows(u8::from(self.grid.visible_rows() >= 4));
         self.switch_session(scope, catalog)?;
         self.reset_fullscreen_header();
         Ok(())
@@ -143,10 +156,12 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     ) -> Result<(), KernelErrorCode> {
         scope.validate()?;
         self.catalog = catalog;
+        self.principal_kind = scope.principal_kind;
         self.principal_max_tier = scope.max_tier.min(SVC_TIER_MAX);
         self.held_rights = scope.max_rights_mask & KERN_CAP_RIGHT_ALL;
         self.policy_epoch = scope.ns_epoch.max(1);
         self.active_session_id = scope.session_id;
+        self.set_active_workspace("workspace");
         self.active_pipe_stages = None;
         self.active_job_id = None;
         self.selected_job_id = None;
@@ -197,6 +212,28 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let out = self.draft.stage_paste(text);
         self.redraw_active_prompt();
         out
+    }
+
+    /// Update active session workspace name displayed in the OCap prompt URI (`kern.ns://s{id}/{ws}`).
+    pub fn set_active_workspace(&mut self, name: &str) {
+        let trimmed = name.trim();
+        let src = if trimmed.is_empty() {
+            b"workspace".as_slice()
+        } else {
+            trimmed.as_bytes()
+        };
+        let n = floor_char_boundary(src, self.active_workspace.len());
+        self.active_workspace.fill(0);
+        self.active_workspace[..n].copy_from_slice(&src[..n]);
+        self.active_workspace_len = n as u8;
+    }
+
+    #[must_use]
+    pub fn active_workspace_str(&self) -> &str {
+        str_from_fixed(
+            &self.active_workspace,
+            usize::from(self.active_workspace_len),
+        )
     }
 
     /// Explicitly select a job owned by the active session for `Ctrl+C` cancellation.

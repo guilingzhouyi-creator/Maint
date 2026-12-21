@@ -12,6 +12,7 @@
 pub mod console;
 pub mod console_history;
 mod console_render;
+pub mod console_table;
 pub mod draft_drawer;
 pub mod headless_session;
 pub mod idl_parse;
@@ -25,6 +26,7 @@ pub mod syntax_predict;
 pub mod terminal_grid;
 pub mod user_iface;
 
+pub use console_table::{ViewportColumnLayout, access_badge_for_entry};
 pub use draft_drawer::{
     ActiveDrawer, DraftState, PasteOutcome, escape_display_text, is_bidi_override,
 };

@@ -23,6 +23,7 @@ use os_abi::constants::{
 };
 use os_abi::display_abi::DirtyRectV2;
 use os_abi::display_geom::encode_pixel_v2;
+use os_abi::idl::{IdlFieldValue, IdlWireReader};
 use os_abi::operation_abi::DataFreshness;
 use os_abi::pipeline_abi::UserSessionScopeV2;
 use os_console::{ConsoleLoopEvent, InteractiveConsole, rasterize_l0_grid_diff};
@@ -31,6 +32,16 @@ use os_user_rt::{
     sys_power_halt_request, sys_service_bind_channel, sys_surface_commit_batch, sys_wait_notify,
     user_monotonic_ticks,
 };
+
+fn sync_fast_status_bar(portal: &mut Ring2PortalView, console: &mut InteractiveConsole) {
+    let sample = portal.with_regions(|r| {
+        let seq = r.fast_status.sequence();
+        r.fast_status.read_consistent().map(|snap| (seq, snap))
+    });
+    if let Some((seq, snap)) = sample {
+        console.update_fast_status(seq, snap);
+    }
+}
 
 fn fill_l0_backdrop_and_flush(
     portal: &mut Ring2PortalView,
@@ -202,6 +213,20 @@ fn dispatch_to_ring1_and_stream(
                     redraw = true;
                     console.grid.mark_all_dirty();
                 }
+                if reply.status == 0
+                    && inv.verb_name_str() == "workspace.activate"
+                    && let Ok(mut reader) =
+                        IdlWireReader::new(&inv.header, &wire_args[..wire_len], &[])
+                {
+                    while let Ok(Some(f)) = reader.next_field() {
+                        if f.field_id == 1
+                            && let IdlFieldValue::Utf8(ws_name) = f.value
+                        {
+                            console.set_active_workspace(ws_name);
+                            break;
+                        }
+                    }
+                }
                 let freshness =
                     DataFreshness::from_u8(r.typed_table.freshness).unwrap_or(DataFreshness::Live);
                 console.set_last_cmd_ok(reply.status == 0);
@@ -243,6 +268,7 @@ fn dispatch_to_ring1_and_stream(
     if !prompt_already_advanced {
         console.finish_stream_and_prompt(reply_status);
     }
+    sync_fast_status_bar(portal, console);
     if force_full_redraw {
         fill_l0_backdrop_and_flush(portal, console, frame_seq);
     }
@@ -289,6 +315,7 @@ pub fn run_user_console(portal_va: u64) -> ! {
     }
 
     let mut frame_seq = 0u64;
+    sync_fast_status_bar(&mut portal, &mut console);
     fill_l0_backdrop_and_flush(&mut portal, &mut console, &mut frame_seq);
 
     if (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_SELFCHECK) != 0 {
@@ -327,9 +354,11 @@ pub fn run_user_console(portal_va: u64) -> ! {
         let wd_bump =
             portal.with_regions(|r| console.stream_consumer.check_watchdog_epoch(r.heartbeat));
         if wd_bump.is_some() {
+            sync_fast_status_bar(&mut portal, &mut console);
             fill_l0_backdrop_and_flush(&mut portal, &mut console, &mut frame_seq);
             pending_dirty_commit = false;
         }
+        sync_fast_status_bar(&mut portal, &mut console);
 
         let mut drained = false;
         while let Some(key) = portal.poll_key_event() {

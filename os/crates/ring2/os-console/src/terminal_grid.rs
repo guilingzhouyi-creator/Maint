@@ -25,6 +25,17 @@ const fn clamp_pal(slot: u8, fallback: u8) -> u8 {
     }
 }
 
+#[inline(always)]
+const fn clamp_u16(v: u16, hi: u16) -> u16 {
+    if v == 0 {
+        1
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
 /// Fixed-capacity SoA terminal grid (`COLS * ROWS == CELLS`, `ROWS <= 64`, 0 heap).
 #[derive(Debug, Clone)]
 pub struct TerminalGridSoA<
@@ -35,6 +46,7 @@ pub struct TerminalGridSoA<
     ring_top: u16,
     visible_cols: u16,
     visible_rows: u16,
+    reserved_bottom_rows: u8,
     pub cursor_col: u16,
     pub cursor_row: u16,
     pub cursor_visible: bool,
@@ -62,24 +74,13 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         assert!(COLS > 0 && COLS <= 255);
         assert!(ROWS > 0 && ROWS <= 64);
         assert!(COLS * ROWS == CELLS);
-        let vc = if (visible_cols as usize) > COLS {
-            COLS as u16
-        } else if visible_cols == 0 {
-            1
-        } else {
-            visible_cols
-        };
-        let vr = if (visible_rows as usize) > ROWS {
-            ROWS as u16
-        } else if visible_rows == 0 {
-            1
-        } else {
-            visible_rows
-        };
+        let vc = clamp_u16(visible_cols, COLS as u16);
+        let vr = clamp_u16(visible_rows, ROWS as u16);
         Self {
             ring_top: 0,
             visible_cols: vc,
             visible_rows: vr,
+            reserved_bottom_rows: 0,
             cursor_col: 0,
             cursor_row: 0,
             cursor_visible: true,
@@ -126,6 +127,20 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         self.visible_rows as usize
     }
 
+    /// Reserve `rows` pinned bottom status rows excluded from scrolling (`0..visible_rows-1`).
+    pub fn set_reserved_bottom_rows(&mut self, rows: u8) {
+        let max_res = self.visible_rows.saturating_sub(1).min(4) as u8;
+        self.reserved_bottom_rows = rows.min(max_res);
+    }
+
+    /// Height of the scrollable output region above any pinned bottom status bar.
+    #[inline(always)]
+    #[must_use]
+    pub const fn scroll_rows(&self) -> usize {
+        let s = (self.visible_rows as usize).saturating_sub(self.reserved_bottom_rows as usize);
+        if s == 0 { 1 } else { s }
+    }
+
     #[inline(always)]
     #[must_use]
     pub const fn ring_top(&self) -> usize {
@@ -157,13 +172,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         if vis_row >= self.visible_rows() {
             return 1;
         }
-        let phys_row = (usize::from(self.ring_top) + vis_row) % ROWS;
-        let base = phys_row * COLS;
+        let base = ((usize::from(self.ring_top) + vis_row) % ROWS) * COLS;
         let vc = self.visible_cols().min(CELLS.saturating_sub(base));
         let mut h = 0x811C_9DC5u32;
-        let mut c = 0usize;
-        while c < vc {
-            let idx = base + c;
+        for idx in base..base + vc {
             let packed = u32::from(self.cells_glyph[idx])
                 | (u32::from(self.cells_fg[idx]) << 16)
                 | (u32::from(self.cells_bg[idx]) << 24);
@@ -172,7 +184,6 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
             if a != 0 {
                 h = (h ^ a).wrapping_mul(0x0100_0193);
             }
-            c += 1;
         }
         if h == 0 { 1 } else { h }
     }
@@ -209,14 +220,11 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
 
     /// Mark every visible row dirty (used after runtime theme switch or scroll).
     pub fn mark_all_dirty(&mut self) {
-        let vr = self.visible_rows();
         let last_col = self.visible_cols.saturating_sub(1) as u8;
-        let mut r = 0usize;
-        while r < vr {
+        for r in 0..self.visible_rows() {
             self.dirty_rows |= 1u64 << r;
             self.dirty_spans[r] = (0, last_col);
             self.committed_row_hashes[r] = 0;
-            r += 1;
         }
     }
 
@@ -231,11 +239,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
             }
         }
         self.dirty_rows = 0;
-        let mut r = 0usize;
-        while r < ROWS {
-            self.dirty_spans[r] = (0xFF, 0);
-            r += 1;
-        }
+        self.dirty_spans.fill((0xFF, 0));
     }
 
     /// Put a single glyph cell at `(vis_row, col)`, updating only its exact dirty column span.
@@ -261,8 +265,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         if vis_row >= self.visible_rows() || col >= self.visible_cols() {
             return None;
         }
-        let phys_row = (usize::from(self.ring_top) + vis_row) % ROWS;
-        let idx = phys_row * COLS + col;
+        let idx = ((usize::from(self.ring_top) + vis_row) % ROWS) * COLS + col;
         Some((
             self.cells_glyph[idx],
             self.cells_fg[idx],
@@ -276,8 +279,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
             return;
         }
         let max_c = self.visible_cols().saturating_sub(1);
-        let lo_c = lo.min(max_c) as u8;
-        let hi_c = hi.min(max_c) as u8;
+        let (lo_c, hi_c) = (lo.min(max_c) as u8, hi.min(max_c) as u8);
         let bit = 1u64 << vis_row;
         if (self.dirty_rows & bit) == 0 {
             self.dirty_rows |= bit;
@@ -372,26 +374,42 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         self.ring_top = 0;
         self.cursor_row = 0;
         self.cursor_col = 0;
-        let vr = self.visible_rows();
-        for r in 0..vr {
+        for r in 0..self.visible_rows() {
             self.clear_row(r, bg);
         }
     }
 
-    /// O(1) zero-copy ring scroll upward by 1 visible row; clears the newly exposed bottom row.
+    /// O(1) zero-copy ring scroll upward by 1 visible row while preserving any pinned bottom rows.
     pub fn scroll_up_one(&mut self, bg: u8) {
-        self.ring_top = ((usize::from(self.ring_top) + 1) % ROWS) as u16;
-        let bottom = self.visible_rows().saturating_sub(1);
-        self.clear_row(bottom, bg);
+        let old_top = usize::from(self.ring_top);
+        let new_top = (old_top + 1) % ROWS;
+        let reserved = usize::from(self.reserved_bottom_rows);
+        let scroll_h = self.scroll_rows();
+        let vc = self.visible_cols();
+        for k in (0..reserved).rev() {
+            let src = ((old_top + scroll_h + k) % ROWS) * COLS;
+            let dst = ((new_top + scroll_h + k) % ROWS) * COLS;
+            if src + vc <= CELLS && dst + vc <= CELLS {
+                for c in 0..vc {
+                    self.cells_glyph[dst + c] = self.cells_glyph[src + c];
+                    self.cells_fg[dst + c] = self.cells_fg[src + c];
+                    self.cells_bg[dst + c] = self.cells_bg[src + c];
+                    self.cells_attr[dst + c] = self.cells_attr[src + c];
+                }
+            }
+        }
+        self.ring_top = new_top as u16;
+        self.clear_row(scroll_h.saturating_sub(1), bg);
         self.mark_all_dirty();
     }
 
-    /// Advance to the next line, scrolling in O(1) when already at the bottom row.
+    /// Advance to the next line within the scrollable region, scrolling in O(1) at `scroll_rows - 1`.
     pub fn newline(&mut self, bg: u8) -> usize {
+        let limit = self.scroll_rows();
         let next = usize::from(self.cursor_row) + 1;
-        if next >= self.visible_rows() {
+        if next >= limit {
             self.scroll_up_one(bg);
-            self.cursor_row = self.visible_rows().saturating_sub(1) as u16;
+            self.cursor_row = limit.saturating_sub(1) as u16;
         } else {
             self.cursor_row = next as u16;
         }

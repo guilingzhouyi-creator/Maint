@@ -1,19 +1,20 @@
 //! Local Ring 2 console built-ins, serial-to-KeyEvent projection, freshness-tagged rendering,
 //! and default streaming chunk ingestion for [`InteractiveConsole`].
 
+use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::color_abi::{
-    ConsoleThemePreset, PAL_TOK_COMMAND, PAL_TOK_ERROR, PAL_TOK_MUTED, PAL_TOK_PARAM,
-    PAL_TOK_STRING,
+    ConsoleThemePreset, PAL_CONTEXT_FG, PAL_FG, PAL_LIST_SEL_BG, PAL_TOK_COMMAND, PAL_TOK_ERROR,
+    PAL_TOK_MUTED, PAL_TOK_PARAM, PAL_TOK_STRING,
 };
 use os_abi::constants::{
     DOMAIN_USER_PROCMGR, IDL_MSG_FLAG_PREVIEW, OP_CONSOLE_CLEAR, OP_CONSOLE_HELP, OP_CONSOLE_THEME,
     OP_IDL_SCHEMA_LIST, OP_USER_JOB_CANCEL, OP_USER_JOBS_LIST,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlCellV2, IdlColumnDescV2, IdlFieldValue, IdlResultTableV2, IdlWireReader};
+use os_abi::fast_status::KernelFastStatusSnapshot;
+use os_abi::idl::{IdlFieldValue, IdlWireReader};
 use os_abi::input_abi::serial_byte_to_key_event;
-use os_abi::operation_abi::{CatalogEntryState, DataFreshness};
-use os_abi::stream_abi::{StreamChunkHeaderV2, StreamOriginBadge, StreamRenderHeartbeatV2};
+use os_abi::stream_abi::{StreamChunkHeaderV2, StreamRenderHeartbeatV2};
 use os_abi::utf8::{copy_bytes_at, str_from_fixed};
 use os_user_procmgr::{UserJobKind, UserJobSpawnSpec};
 
@@ -51,6 +52,67 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.last_cmd_ok = ok;
     }
 
+    /// Update pinned bottom engineering status bar from zero-syscall Domain A `KernelFastStatusV2`.
+    pub fn update_fast_status(&mut self, seq: u32, snap: KernelFastStatusSnapshot) {
+        if seq != 0 && seq == self.last_fast_status_seq {
+            return;
+        }
+        self.last_fast_status_seq = seq;
+        self.last_fast_status = snap;
+        self.paint_pinned_status_bar();
+    }
+
+    /// Paint the pinned 1-row bottom engineering status bar (`vr - 1`, `PAL_LIST_SEL_BG` `#313244`).
+    pub fn paint_pinned_status_bar(&mut self) {
+        let vr = self.grid.visible_rows();
+        let vc = self.grid.visible_cols();
+        if vr < 4 || self.grid.scroll_rows() >= vr {
+            return;
+        }
+        let bar_row = vr - 1;
+        self.grid.clear_row(bar_row, PAL_LIST_SEL_BG);
+        let snap = self.last_fast_status;
+        let epoch = snap.policy_epoch.max(self.policy_epoch);
+        let mut left = [0u8; 112];
+        let mut p = copy_ascii_at(&mut left, 0, " GateOS 0.1.0 | ep:");
+        p = write_u64_dec(&mut left, p, epoch);
+        p = copy_ascii_at(&mut left, p, " | mem:");
+        // 1 MiB = 256 x 4 KiB pages; render integer X.XX MiB without floating-point ops.
+        let used_mib_int = snap.mem_committed_pages / 256;
+        let used_mib_frac = ((snap.mem_committed_pages % 256) * 100) / 256;
+        let total_mib = snap.mem_total_pages / 256;
+        p = write_u64_dec(&mut left, p, used_mib_int);
+        p = copy_ascii_at(&mut left, p, ".");
+        if used_mib_frac < 10 {
+            p = copy_ascii_at(&mut left, p, "0");
+        }
+        p = write_u64_dec(&mut left, p, used_mib_frac);
+        if total_mib > 0 {
+            p = copy_ascii_at(&mut left, p, "/");
+            p = write_u64_dec(&mut left, p, total_mib);
+        }
+        p = copy_ascii_at(&mut left, p, "MiB | procs:");
+        p = write_u64_dec(&mut left, p, u64::from(snap.active_procs));
+        p = copy_ascii_at(&mut left, p, " | cpus:");
+        p = write_u64_dec(&mut left, p, u64::from(snap.online_cpus.max(1)));
+        if snap.disks_online > 0 {
+            p = copy_ascii_at(&mut left, p, " | disks:");
+            p = write_u64_dec(&mut left, p, u64::from(snap.disks_online));
+        }
+        let left_s = str_from_fixed(&left, p);
+        let left_end = self
+            .grid
+            .write_str_at(bar_row, 0, left_s, PAL_FG, PAL_LIST_SEL_BG);
+
+        let hints = "Tab:complete  Up/Dn:select  F1:help  Ctrl+P:preview ";
+        if vc > left_end + hints.len() + 2 {
+            let start_c = vc - hints.len();
+            let _ =
+                self.grid
+                    .write_str_at(bar_row, start_c, hints, PAL_CONTEXT_FG, PAL_LIST_SEL_BG);
+        }
+    }
+
     /// Finish active remote stream job and paint a fresh live interactive prompt row.
     pub fn finish_stream_and_prompt(&mut self, exit_code: i32) {
         self.last_cmd_ok = exit_code == 0;
@@ -65,28 +127,6 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.render_parse_err(err);
         self.advance_to_new_prompt();
         ConsoleLoopEvent::ParseRejected(err)
-    }
-
-    /// Render a Ring 1-delivered [`IdlResultTableV2`] with explicit provenance badge and freshness tag.
-    pub fn render_table_with_provenance(
-        &mut self,
-        table: &IdlResultTableV2,
-        freshness: DataFreshness,
-        badge: StreamOriginBadge,
-    ) {
-        let mut tag_buf = [0u8; 64];
-        let mut pos = badge.format_prefix(&mut tag_buf);
-        pos = copy_bytes_at(&mut tag_buf, pos, b" freshness=");
-        pos = copy_bytes_at(&mut tag_buf, pos, freshness.label().as_bytes());
-        let header_s = str_from_fixed(&tag_buf, pos);
-        let pal = if freshness.is_computable() {
-            PAL_TOK_MUTED
-        } else {
-            PAL_TOK_ERROR
-        };
-        self.push_status_line(header_s, pal);
-        self.render_result_table(table);
-        self.finish_active_job(0);
     }
 
     /// Ingest one sealed Ring 1 streaming output chunk, enforcing frame pacing, origin badges,
@@ -136,38 +176,6 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             StreamConsumeOutcome::IgnoredStaleRequest | StreamConsumeOutcome::BudgetYielded => {}
         }
         Ok(outcome)
-    }
-
-    /// Render the capability-scoped read-only [`CatalogProjectionView`] for `console.help`/`idl.list`.
-    pub fn render_projected_catalog_help(&mut self) {
-        let mut tbl = IdlResultTableV2::new("CAPABILITY-SCOPED NATIVE IDL COMMANDS");
-        let _ = tbl.add_column(IdlColumnDescV2::new("VERB", 24));
-        let _ = tbl.add_column(IdlColumnDescV2::new("TIER", 5));
-        let _ = tbl.add_column(IdlColumnDescV2::new("STATE", 6));
-        let _ = tbl.add_column(IdlColumnDescV2::new("SUMMARY", 30));
-        self.catalog
-            .for_each_scoped(self.principal_max_tier, self.held_rights, "", |c| {
-                let tier = match c.required_tier {
-                    0 => "T0",
-                    1 => "T1",
-                    _ => "T2",
-                };
-                let state = match c.entry_state {
-                    CatalogEntryState::ExecutableNow => "exec",
-                    CatalogEntryState::ProviderAvailable => "prov",
-                    CatalogEntryState::Discoverable => "disc",
-                    CatalogEntryState::Declared => "decl",
-                };
-                tbl.push_row(&[
-                    IdlCellV2::text(c.name_str()),
-                    IdlCellV2::text(tier),
-                    IdlCellV2::text(state),
-                    IdlCellV2::text(c.summary_str()),
-                ])
-                .is_ok()
-            });
-        self.render_result_table(&tbl);
-        self.finish_active_job(0);
     }
 
     /// Execute Ring 2 local console / user-job built-ins by decoding validated IDL wire args

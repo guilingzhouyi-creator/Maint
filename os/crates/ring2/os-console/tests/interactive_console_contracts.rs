@@ -253,7 +253,9 @@ fn capability_scoped_highlighter_l0_renderer_and_streaming_watchdog_work() {
 
     let mut folded = [0u8; 48];
     let len = format_compact_ns_path("kern.storage://system/pool/cache", &mut folded);
-    assert_eq!(&folded[..len], b"kern.storage://..\\cache");
+    assert_eq!(&folded[..len], b"kern.storage://../cache");
+    let short_len = format_compact_ns_path("kern.ns://s1/workspace", &mut folded);
+    assert_eq!(&folded[..short_len], b"kern.ns://s1/workspace");
     assert!(is_sensitive_history_line(
         "storage.disk.format --approval-id 99"
     ));

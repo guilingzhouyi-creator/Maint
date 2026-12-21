@@ -4,74 +4,60 @@
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec, write_u64_dec_slice};
 use os_abi::color_abi::{
     PAL_BG, PAL_CONTEXT_FG, PAL_FG, PAL_GHOST_PREDICT, PAL_LIST_FG, PAL_LIST_SEL_BG, PAL_OS_BADGE,
-    PAL_PATH_FG, PAL_PROMPT_ERR, PAL_PROMPT_OK, PAL_TOK_COMMAND, PAL_TOK_DURATION, PAL_TOK_ERROR,
-    PAL_TOK_MUTED, PAL_TOK_NUMBER, PAL_TOK_PARAM, PAL_TOK_STRING, PAL_TOK_TYPE,
+    PAL_PATH_FG, PAL_PROMPT_ERR, PAL_PROMPT_OK, PAL_TOK_ERROR, PAL_TOK_MUTED, PAL_TOK_PARAM,
+    PAL_TOK_TYPE,
 };
 use os_abi::constants::{
-    IDL_PARAM_REQUIRED, UI_CONSOLE_DEFAULT_NS_PATH, UI_CONSOLE_GLYPH_CHEVRON,
-    UI_CONSOLE_GLYPH_OS_BADGE, UI_CONSOLE_HEADER_LINE,
+    IDL_PARAM_REQUIRED, SVC_PRINCIPAL_AI_AGENT, SVC_PRINCIPAL_AUTOMATION, SVC_PRINCIPAL_DAEMON_SYS,
+    SVC_PRINCIPAL_DAEMON_USER, SVC_PRINCIPAL_HUMAN_CLI, SVC_PRINCIPAL_KERNEL_SERVICE,
+    SVC_PRINCIPAL_USER_APP, UI_CONSOLE_GLYPH_CHEVRON, UI_CONSOLE_GLYPH_OS_BADGE,
+    UI_CONSOLE_HEADER_LINE,
 };
-use os_abi::idl::{IdlCellV2, IdlResultTableV2};
 use os_abi::utf8::str_from_fixed;
 
 use crate::console::{ConsoleParseError, ConsoleParseErrorKind, MAX_CONSOLE_LINE_BYTES};
+use crate::console_table::{access_badge_for_entry, format_entry_params, write_fitted};
 use crate::draft_drawer::{ActiveDrawer, escape_display_text};
 use crate::interactive_console::InteractiveConsole;
 use crate::syntax_predict::{
-    PredictionViewMode, StyledTokenSpan, compute_predictions, format_compact_ns_path_fixed,
-    highlight_input_line,
+    PredictionViewMode, StyledTokenSpan, compute_predictions, highlight_input_line,
 };
 
-const DEFAULT_COMPACT_NS: ([u8; 48], usize) =
-    format_compact_ns_path_fixed::<48>(UI_CONSOLE_DEFAULT_NS_PATH);
+const fn principal_label(kind: u8) -> &'static str {
+    match kind {
+        SVC_PRINCIPAL_HUMAN_CLI => "human",
+        SVC_PRINCIPAL_AI_AGENT => "agent",
+        SVC_PRINCIPAL_DAEMON_USER => "daemon",
+        SVC_PRINCIPAL_DAEMON_SYS => "sysd",
+        SVC_PRINCIPAL_KERNEL_SERVICE => "svc",
+        SVC_PRINCIPAL_USER_APP => "app",
+        SVC_PRINCIPAL_AUTOMATION => "auto",
+        _ => "scope",
+    }
+}
+
+const fn tier_envelope_label(max_tier: u8) -> (&'static str, u8) {
+    match max_tier {
+        0 => ("T0-RO", PAL_PROMPT_OK),
+        1 => ("T0..T1", PAL_TOK_PARAM),
+        _ => ("T0..T2", PAL_TOK_PARAM),
+    }
+}
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
 {
-    /// Paint pure frameless header (`GateOS Native Console 0.1.0`) + initial live prompt.
+    /// Paint pure frameless header (`GateOS Native Console 0.1.0`), pinned status bar, and prompt.
     pub fn reset_fullscreen_header(&mut self) {
         self.grid.clear_all(PAL_BG);
         self.listview_drawn_rows = 0;
         let _ = self
             .grid
             .write_str_at(0, 0, UI_CONSOLE_HEADER_LINE, PAL_FG, PAL_BG);
+        self.paint_pinned_status_bar();
         self.prompt_row = 1;
         self.grid.cursor_row = 1;
         self.redraw_active_prompt();
-    }
-
-    /// Render a live `IdlResultTableV2` in client semantic colors straight to the L0 grid.
-    pub fn render_result_table(&mut self, table: &IdlResultTableV2) {
-        self.push_status_line(table.title_str(), PAL_TOK_COMMAND);
-        let row = self.grid.newline(PAL_BG);
-        let mut col = 0usize;
-        for c in table.columns() {
-            let start = col;
-            col = self
-                .grid
-                .write_str_at(row, col, c.title_str(), PAL_TOK_TYPE, PAL_BG);
-            let target = start.saturating_add(usize::from(c.min_width).max(6));
-            col = col.max(target).saturating_add(1);
-        }
-        for r in 0..usize::from(table.row_count) {
-            let Some(cells) = table.row_slice(r) else {
-                break;
-            };
-            let vr = self.grid.newline(PAL_BG);
-            let mut cc = 0usize;
-            for (ci, cell) in cells.iter().enumerate() {
-                let start = cc;
-                let min_w = table
-                    .columns()
-                    .get(ci)
-                    .map_or(8, |d| usize::from(d.min_width).max(6));
-                let mut tmp = [0u8; 40];
-                let (s, pal) = format_cell_colored(*cell, &mut tmp);
-                cc = self.grid.write_str_at(vr, cc, s, pal, PAL_BG);
-                cc = cc.max(start.saturating_add(min_w)).saturating_add(1);
-            }
-        }
-        self.advance_to_new_prompt();
     }
 
     pub(crate) fn push_status_line(&mut self, text: &str, fg: u8) {
@@ -89,7 +75,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let r = self.prompt_row;
         let prev_drawn = usize::from(self.listview_drawn_rows);
         if prev_drawn > 0 {
-            let vr = self.grid.visible_rows();
+            let vr = self.grid.scroll_rows();
             let mut i = 0usize;
             while i < prev_drawn && r + 1 + i < vr {
                 self.grid.clear_row(r + 1 + i, PAL_BG);
@@ -114,9 +100,28 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.grid
             .put_cell(r, col, UI_CONSOLE_GLYPH_OS_BADGE, PAL_OS_BADGE, PAL_BG, 0);
         col += 2;
-        let path_s = str_from_fixed(&DEFAULT_COMPACT_NS.0, DEFAULT_COMPACT_NS.1);
-        col = self.grid.write_str_at(r, col, path_s, PAL_PATH_FG, PAL_BG);
-        col += 1;
+        // OCap principal + session badge: `human@s1` (zero misleading `root`).
+        let mut who_buf = [0u8; 24];
+        let mut wp = copy_ascii_at(&mut who_buf, 0, principal_label(self.principal_kind));
+        wp = copy_ascii_at(&mut who_buf, wp, "@s");
+        wp = write_u64_dec(&mut who_buf, wp, u64::from(self.active_session_id));
+        col = self
+            .grid
+            .write_str_at(r, col, str_from_fixed(&who_buf, wp), PAL_TOK_TYPE, PAL_BG);
+        col += 2;
+        // Per-session forward-slash OCap namespace URI: `kern.ns://s1/workspace` (zero `root`, zero `\`).
+        let mut ns_buf = [0u8; 56];
+        let mut np = copy_ascii_at(&mut ns_buf, 0, "kern.ns://s");
+        np = write_u64_dec(&mut ns_buf, np, u64::from(self.active_session_id));
+        np = copy_ascii_at(&mut ns_buf, np, "/");
+        np = copy_ascii_at(&mut ns_buf, np, self.active_workspace_str());
+        col = self
+            .grid
+            .write_str_at(r, col, str_from_fixed(&ns_buf, np), PAL_PATH_FG, PAL_BG);
+        col += 2;
+        let (tier_s, tier_pal) = tier_envelope_label(self.principal_max_tier);
+        col = self.grid.write_str_at(r, col, tier_s, tier_pal, PAL_BG);
+        col += 2;
         let mut ep_buf = [0u8; 24];
         let ep_s = format_epoch_tag(self.policy_epoch, &mut ep_buf);
         col = self.grid.write_str_at(r, col, ep_s, PAL_CONTEXT_FG, PAL_BG);
@@ -135,7 +140,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.grid.cursor_col = cur_col.min(self.grid.visible_cols().saturating_sub(1)) as u16;
         self.grid.mark_row_dirty(r);
 
-        let vr = self.grid.visible_rows();
+        let vr = self.grid.scroll_rows();
         let prev_drawn = usize::from(self.listview_drawn_rows);
         let next_drawn = if self.draft.overflowed && r + 1 < vr {
             self.grid.clear_row(r + 1, PAL_BG);
@@ -188,18 +193,11 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                     if draw_r >= vr {
                         break;
                     }
-                    self.grid.clear_row(draw_r, PAL_BG);
-                    let bg = if i == usize::from(selected) {
-                        PAL_LIST_SEL_BG
-                    } else {
-                        PAL_BG
-                    };
-                    let item = str_from_fixed(
-                        &self.draft.cand_items[i],
-                        usize::from(self.draft.cand_lens[i]),
-                    );
-                    let _ = self.grid.write_str_at(draw_r, 2, "> ", PAL_PROMPT_OK, bg);
-                    let _ = self.grid.write_str_at(draw_r, 4, item, PAL_LIST_FG, bg);
+                    let mut item_copy = [0u8; 48];
+                    let ilen = usize::from(self.draft.cand_lens[i]).min(48);
+                    item_copy[..ilen].copy_from_slice(&self.draft.cand_items[i][..ilen]);
+                    let item = str_from_fixed(&item_copy, ilen);
+                    self.paint_enriched_candidate_row(draw_r, item, i == usize::from(selected));
                     drawn = i + 1;
                 }
                 drawn
@@ -235,17 +233,67 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                     if draw_r >= vr {
                         break;
                     }
-                    self.grid.clear_row(draw_r, PAL_BG);
                     if let Some(item) = pred.list_item(i) {
-                        let bg = if i == 0 { PAL_LIST_SEL_BG } else { PAL_BG };
-                        let _ = self.grid.write_str_at(draw_r, 2, "> ", PAL_PROMPT_OK, bg);
-                        let _ = self.grid.write_str_at(draw_r, 4, item, PAL_LIST_FG, bg);
+                        self.paint_enriched_candidate_row(draw_r, item, i == 0);
                         drawn = i + 1;
                     }
                 }
                 drawn
             }
             _ => 0,
+        }
+    }
+
+    fn paint_enriched_candidate_row(&mut self, draw_r: usize, item: &str, is_selected: bool) {
+        let bg = if is_selected { PAL_LIST_SEL_BG } else { PAL_BG };
+        self.grid.clear_row(draw_r, bg);
+        let vc = self.grid.visible_cols();
+        let _ = self.grid.write_str_at(
+            draw_r,
+            2,
+            if is_selected { "> " } else { "  " },
+            PAL_PROMPT_OK,
+            bg,
+        );
+        let verb_w = 24usize.min(vc.saturating_sub(6));
+        write_fitted(&mut self.grid, draw_r, 4, verb_w, item, PAL_LIST_FG, bg);
+        let Some(entry) = self.catalog.lookup_by_name(item).copied() else {
+            return;
+        };
+        let mut col = 4 + verb_w + 2;
+        if col + 10 >= vc {
+            return;
+        }
+        let (badge, bpal) = access_badge_for_entry(&entry);
+        let mut bbuf = [0u8; 12];
+        let mut bp = copy_ascii_at(&mut bbuf, 0, "[");
+        bp = copy_ascii_at(&mut bbuf, bp, badge);
+        bp = copy_ascii_at(&mut bbuf, bp, "]");
+        let _ = self
+            .grid
+            .write_str_at(draw_r, col, str_from_fixed(&bbuf, bp), bpal, bg);
+        col += 11;
+        if col + 8 >= vc {
+            return;
+        }
+        let mut pbuf = [0u8; 40];
+        let plen = format_entry_params(&entry, &mut pbuf);
+        let p_str = str_from_fixed(&pbuf, plen);
+        if p_str != "-" && col + 26 < vc {
+            write_fitted(&mut self.grid, draw_r, col, 22, p_str, PAL_TOK_PARAM, bg);
+            col += 24;
+        }
+        let rem = vc.saturating_sub(col + 1);
+        if rem >= 8 {
+            write_fitted(
+                &mut self.grid,
+                draw_r,
+                col,
+                rem,
+                entry.summary_str(),
+                PAL_TOK_MUTED,
+                bg,
+            );
         }
     }
 
@@ -354,16 +402,4 @@ fn format_epoch_tag(epoch: u64, buf: &mut [u8; 24]) -> &str {
     buf[2] = b':';
     let n = write_u64_dec_slice(epoch, &mut buf[3..]);
     str_from_fixed(buf, 3 + n)
-}
-
-fn format_cell_colored(cell: IdlCellV2, buf: &mut [u8; 40]) -> (&str, u8) {
-    let pal = match cell {
-        IdlCellV2::Empty => PAL_TOK_MUTED,
-        IdlCellV2::Bool(_) | IdlCellV2::Status(_) => PAL_TOK_TYPE,
-        IdlCellV2::U64(_) | IdlCellV2::Bytes(_) | IdlCellV2::Hex32(_) => PAL_TOK_NUMBER,
-        IdlCellV2::DurationSecs(_) => PAL_TOK_DURATION,
-        IdlCellV2::Text(_, _) => PAL_TOK_STRING,
-    };
-    let n = cell.format_plain_into(buf, 0);
-    (str_from_fixed(buf, n), pal)
 }

@@ -2,7 +2,9 @@
 //! `#![forbid(unsafe_code)]`, zero heap, 64 B aligned).
 
 use crate::codec::{crc32c_abi, write_bytes};
-use crate::constants::{ABI_USER_SESSION_MAGIC, ABI_VERSION, KERN_CAP_RIGHT_ALL, SVC_TIER_MAX};
+use crate::constants::{
+    ABI_USER_SESSION_MAGIC, ABI_VERSION, KERN_CAP_RIGHT_ALL, SVC_PRINCIPAL_MAX, SVC_TIER_MAX,
+};
 use crate::error::KernelErrorCode;
 
 /// Strongly-typed Plan 9 pipeline stage operator kinds (Zero-PTY, zero text shell).
@@ -181,6 +183,7 @@ impl UserSessionScopeV2 {
         }
         if self.session_id == 0
             || self.session_badge == 0
+            || self.principal_kind > SVC_PRINCIPAL_MAX
             || self.max_tier > SVC_TIER_MAX
             || (self.max_rights_mask & !KERN_CAP_RIGHT_ALL) != 0
             || self.max_concurrent_jobs == 0

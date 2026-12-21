@@ -23,6 +23,24 @@ pub struct KernelFastStatusSnapshot {
     pub locale_ready: bool,
 }
 
+impl KernelFastStatusSnapshot {
+    pub const EMPTY: Self = Self {
+        policy_epoch: 1,
+        mem_committed_pages: 0,
+        mem_total_pages: 0,
+        mem_free_pages: 0,
+        ipc_switches: 0,
+        ticks_executed: 0,
+        active_procs: 0,
+        active_timers: 0,
+        devices_discovered: 0,
+        devices_online: 0,
+        online_cpus: 1,
+        disks_online: 0,
+        locale_ready: false,
+    };
+}
+
 /// 64-byte cache-line-aligned atomic seqlock status block published by Ring 0 on SHM Page 0
 /// (`Domain A`: Ring 0 RW via HHDM, Ring 1 RO, Ring 2 RO) for zero-syscall status bar reads.
 #[repr(C, align(64))]

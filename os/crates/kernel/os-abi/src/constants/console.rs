@@ -28,7 +28,7 @@ pub const UI_CONSOLE_HEADER_LINE: &str = "GateOS Native Console 0.1.0";
 pub const UI_CONSOLE_PROMPT: &str = "os> ";
 pub const UI_CONSOLE_GLYPH_CHEVRON: u16 = 0x276F; // '❯'
 pub const UI_CONSOLE_GLYPH_OS_BADGE: u16 = 0x25A3; // '▣'
-pub const UI_CONSOLE_DEFAULT_NS_PATH: &str = "kern.ns://system/root";
+pub const UI_CONSOLE_DEFAULT_NS_PATH: &str = "kern.ns://session/workspace";
 pub const UI_CONSOLE_APPROVAL_TITLE: &str = "TRUSTED HUMAN APPROVAL REQUIRED (T2)";
 pub const UI_CONSOLE_APPROVAL_HINT: &str =
     "[A] APPROVE   [D] DENY   (Enter disabled; focus-locked)";
