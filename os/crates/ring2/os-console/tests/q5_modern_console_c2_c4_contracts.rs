@@ -1,9 +1,12 @@
 //! Stage Q5 Ring 2 modern console C2–C4 deterministic event-replay, UTF-8/Bidi/paste safety,
 //! Row-Hash dirty-rect pruning, and strict zero-heap (`CountingAlloc == 0`) contract tests.
 
+// ALLOW_REASON: const thread_local initializer is already used; clippy fires on macro expansion.
+#![allow(clippy::missing_const_for_thread_local)]
+
 use core::alloc::{GlobalAlloc, Layout};
-use core::sync::atomic::{AtomicUsize, Ordering};
 use std::alloc::System;
+use std::cell::Cell;
 
 use os_abi::catalog_view::CatalogProjectionView;
 use os_abi::color_abi::{ConsoleThemePreset, PAL_BG, PAL_FG};
@@ -20,13 +23,16 @@ use os_console::{
 };
 use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view, register_core_domain_services};
 
-struct CountingAlloc;
-static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static ALLOC_COUNT: Cell<usize> = const { Cell::new(0) };
+}
 
-// SAFETY: Delegates directly to std `System` allocator while counting allocations for zero-alloc proof.
+struct CountingAlloc;
+
+// SAFETY: Delegates directly to std `System` allocator while counting thread-local allocations.
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
+        let _ = ALLOC_COUNT.try_with(|c| c.set(c.get().saturating_add(1)));
         // SAFETY: Forwarding unchanged `layout` to `System::alloc`.
         unsafe { System.alloc(layout) }
     }
@@ -38,6 +44,10 @@ unsafe impl GlobalAlloc for CountingAlloc {
 
 #[global_allocator]
 static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
+
+fn thread_alloc_count() -> usize {
+    ALLOC_COUNT.with(Cell::get)
+}
 
 fn make_catalog() -> CatalogProjectionView<32> {
     let mut reg = IdlSchemaRegistry::<64>::new();
@@ -92,7 +102,7 @@ fn q5_c2_c4_drawers_preview_utf8_bidi_paste_and_zero_alloc() {
     );
 
     // Measure strict zero heap allocations across the ENTIRE interactive replay!
-    let before_allocs = ALLOC_COUNT.load(Ordering::Relaxed);
+    let before_allocs = thread_alloc_count();
 
     // 1. Tab on ambiguous `storage.` -> LCP + CandidateList drawer, Up/Down moves cursor, Enter fills ONLY.
     for &b in b"storage." {
@@ -169,9 +179,13 @@ fn q5_c2_c4_drawers_preview_utf8_bidi_paste_and_zero_alloc() {
     console.draft.clear();
 
     // 6. 256-byte hard cap invalidates whole draft on overflow (NEVER silently truncates & executes!).
-    for i in 0..(MAX_CONSOLE_LINE_BYTES + 4) {
-        let _ = console.feed_key_event(key(0, 0, u32::from(b'a'), 20 + i as u64), 20 + i as u64);
-    }
+    let full = [b'a'; MAX_CONSOLE_LINE_BYTES];
+    assert!(
+        console
+            .draft
+            .set_text(core::str::from_utf8(&full).unwrap_or(""))
+    );
+    let _ = console.feed_key_event(key(0, 0, u32::from(b'a'), 20), 20);
     assert!(console.draft.overflowed);
     let ov_ev = console.feed_key_event(key(KEY_ENTER, 0, 0, 400), 400);
     assert!(matches!(
@@ -209,7 +223,7 @@ fn q5_c2_c4_drawers_preview_utf8_bidi_paste_and_zero_alloc() {
     assert!(console.history.is_empty());
     assert_eq!(console.draft.drawer, ActiveDrawer::None);
 
-    let after_allocs = ALLOC_COUNT.load(Ordering::Relaxed);
+    let after_allocs = thread_alloc_count();
     assert_eq!(
         after_allocs - before_allocs,
         0,

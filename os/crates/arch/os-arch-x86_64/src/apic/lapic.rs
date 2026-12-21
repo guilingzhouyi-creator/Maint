@@ -300,6 +300,9 @@ impl LocalApic {
     /// # Safety
     /// Must execute at CPL0 with valid mapped APIC; for `Fixed(v)`, IDT vector `v` must be installed;
     /// for `Startup { vector_page }`, a validated AP trampoline must be staged at `vector_page << 12`.
+    // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
+    #[allow(clippy::unnecessary_safety_comment)]
+    // SAFETY: Caller guarantees CPL0 APIC mapping, installed IDT vector, or staged trampoline page.
     pub unsafe fn send_ipi(&self, target_apic_id: u32, kind: LapicIpiKind) {
         let Ok(icr_lo) = kind.encode_icr_lo() else {
             return;

@@ -724,3 +724,60 @@ fn kani_fw_platform_driver_loop_fail_closed() {
         assert_eq!(host.telemetry_reads(), 0);
     }
 }
+
+#[kani::proof]
+#[kani::unwind(6)]
+fn kani_io_request_single_completer_and_reclaim_safety() {
+    use os_abi::block_abi::IoRequestPhase;
+    use os_drv_block::IoRequestTable;
+
+    let cancel_race: bool = kani::any();
+    let mut tbl = IoRequestTable::<2>::new();
+    let Ok(slot) = tbl.create(16, 1, 0x1000_0000, true, true) else {
+        return;
+    };
+    assert_eq!(
+        tbl.transition(slot, IoRequestPhase::Validated),
+        Ok(IoRequestPhase::Validated)
+    );
+    assert_eq!(
+        tbl.transition(slot, IoRequestPhase::Queued),
+        Ok(IoRequestPhase::Queued)
+    );
+    assert_eq!(
+        tbl.transition(slot, IoRequestPhase::Prepared),
+        Ok(IoRequestPhase::Prepared)
+    );
+    assert_eq!(
+        tbl.transition(slot, IoRequestPhase::InFlight),
+        Ok(IoRequestPhase::InFlight)
+    );
+    // Reclaiming DMA slot while InFlight MUST fail closed!
+    assert_eq!(
+        tbl.reclaim_terminal(slot),
+        Err(KernelErrorCode::InvalidRequest)
+    );
+
+    if cancel_race {
+        assert_eq!(
+            tbl.request_cancel(slot),
+            Ok(IoRequestPhase::CancelRequested)
+        );
+        // Hardware completion wins single-completer race over CancelRequested; late Cancelled fails!
+        assert_eq!(tbl.complete_hardware(slot), Ok(()));
+        assert_eq!(
+            tbl.transition(slot, IoRequestPhase::Cancelled),
+            Err(KernelErrorCode::InvalidRequest)
+        );
+    } else {
+        assert_eq!(tbl.complete_hardware(slot), Ok(()));
+        // Late cancel after hardware completion MUST fail closed and never double-complete!
+        assert_eq!(
+            tbl.request_cancel(slot),
+            Err(KernelErrorCode::InvalidRequest)
+        );
+    }
+    assert_eq!(tbl.stats(), (1, 0, 0));
+    assert_eq!(tbl.reclaim_terminal(slot), Ok(IoRequestPhase::Completed));
+    assert_eq!(tbl.active_count(), 0);
+}
