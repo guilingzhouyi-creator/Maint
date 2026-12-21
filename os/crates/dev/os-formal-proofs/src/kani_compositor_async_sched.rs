@@ -114,6 +114,16 @@ pub fn proof_sched_controller_band0_preempts_band1() {
 #[kani::proof]
 #[kani::unwind(10)]
 #[kani::stub(os_abi::codec::crc32c_abi, stub_crc32c_fast)]
+// ALLOW_REASON: O(1) deterministic CRC32C 10-word stub isolates async CQE domain isolation invariants; real Castagnoli CRC32C is verified by unit + golden vectors.
+#[kani::stub(
+    os_abi::codec::crc32c_words10_seeded,
+    crate::stub_crc32c_words10_seeded
+)]
+// ALLOW_REASON: O(1) deterministic CRC32C 14-word stub isolates async SQE domain isolation invariants; real Castagnoli CRC32C is verified by unit + golden vectors.
+#[kani::stub(
+    os_abi::codec::crc32c_words14_seeded,
+    crate::stub_crc32c_words14_seeded
+)]
 pub fn proof_kernel_async_port_domain_isolation_and_teardown() {
     let mut wheel: HierarchicalTimerWheel<4> = HierarchicalTimerWheel::new(0);
     let mut port: KernelAsyncPort<4> = KernelAsyncPort::new();
@@ -242,6 +252,11 @@ pub fn proof_compositor_subtract_occluder_never_intersects() {
 #[kani::proof]
 #[kani::unwind(10)]
 #[kani::stub(os_abi::codec::crc32c_abi, stub_crc32c_fast)]
+// ALLOW_REASON: O(1) deterministic CRC32C word-slice stub isolates compositor Layer 2 authority and clipping invariants; real Castagnoli CRC32C is verified by unit + golden vectors.
+#[kani::stub(
+    os_abi::codec::Crc32cHasher::write_u32_words,
+    crate::stub_hasher_write_u32_words
+)]
 pub fn proof_compositor_layer2_rejects_unprivileged_and_clips_all_client_damage() {
     let mut scene: LayerScene<4> = LayerScene::new();
     let occ = DirtyRectV2 {
@@ -315,6 +330,11 @@ pub fn proof_terminal_grid_soa_ring_scroll_and_dirty_spans_bounded() {
 #[kani::proof]
 #[kani::unwind(10)]
 #[kani::stub(os_abi::codec::crc32c_abi, stub_crc32c_fast)]
+// ALLOW_REASON: O(1) deterministic CRC32C word-slice stub isolates console SHM portal overlap/CRC rejection invariants; real Castagnoli CRC32C is verified by unit + golden vectors.
+#[kani::stub(
+    os_abi::codec::Crc32cHasher::write_u32_words,
+    crate::stub_hasher_write_u32_words
+)]
 pub fn proof_console_shm_portal_rejects_overlap_and_bad_crc() {
     let mut hdr = ConsoleShmPortalHeaderV2 {
         magic: 0,
@@ -363,6 +383,11 @@ pub fn proof_console_shm_portal_rejects_overlap_and_bad_crc() {
 #[kani::proof]
 #[kani::unwind(34)]
 #[kani::stub(os_abi::codec::crc32c_abi, stub_crc32c_fast)]
+// ALLOW_REASON: O(1) deterministic CRC32C word-slice stub isolates init process VA/SHA-256 validation invariants; real Castagnoli CRC32C is verified by unit + golden vectors.
+#[kani::stub(
+    os_abi::codec::Crc32cHasher::write_u32_words,
+    crate::stub_hasher_write_u32_words
+)]
 pub fn proof_init_user_process_rejects_higher_half_and_zero_sha() {
     let hi_va: u64 = kani::any();
     kani::assume(hi_va >= 0xFFFF_8000_0000_0000);

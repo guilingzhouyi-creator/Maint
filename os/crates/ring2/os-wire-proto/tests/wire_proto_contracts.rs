@@ -99,6 +99,34 @@ fn strict_json_enforces_bounds_and_rejects_duplicates_nonfinite_and_trailing() {
         to_json_string_strict(&dup_obj).err(),
         Some(ProtoError::JsonDuplicateKey)
     );
+
+    // Duplicate-key rejection across the >16-key BTreeSet transition (including Unicode escapes).
+    let mut wide_json = String::from("{");
+    let mut wide_pairs = Vec::new();
+    for i in 0..24usize {
+        if i > 0 {
+            wide_json.push(',');
+        }
+        wide_json.push_str(&format!("\"k{i}\":{i}"));
+        wide_pairs.push((format!("k{i}"), JsonValue::u64(i as u64)));
+    }
+    let mut dup_escaped = wide_json.clone();
+    dup_escaped.push_str(",\"\\u006b0\":99}");
+    assert_eq!(
+        parse_json_strict(&dup_escaped).err(),
+        Some(ProtoError::JsonDuplicateKey)
+    );
+    wide_json.push('}');
+    let parsed_wide = expect_ok(parse_json_strict(&wide_json), "wide valid object");
+    assert_eq!(
+        expect_ok(to_json_string_strict(&parsed_wide), "wide serialize"),
+        wide_json
+    );
+    wide_pairs.push(("k0".to_owned(), JsonValue::u64(99)));
+    assert_eq!(
+        to_json_string_strict(&JsonValue::Object(wide_pairs)).err(),
+        Some(ProtoError::JsonDuplicateKey)
+    );
 }
 
 #[test]

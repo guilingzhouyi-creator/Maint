@@ -38,6 +38,42 @@ pub(crate) fn stub_hasher_write_u32_words(hasher: &mut os_abi::codec::Crc32cHash
     *hasher = os_abi::codec::Crc32cHasher::from_raw_seed(h);
 }
 
+/// Deterministic O(1) zero-loop CRC32C stub for 10-word seeded ABI envelopes (`AsyncCqeV2`).
+#[cfg(kani)]
+pub(crate) fn stub_crc32c_words10_seeded(seed_inv: u32, w: [u32; 10]) -> u32 {
+    !(seed_inv
+        ^ w[0].rotate_left(1)
+        ^ w[1].rotate_left(4)
+        ^ w[2].rotate_left(7)
+        ^ w[3].rotate_left(10)
+        ^ w[4].rotate_left(13)
+        ^ w[5].rotate_left(16)
+        ^ w[6].rotate_left(19)
+        ^ w[7].rotate_left(22)
+        ^ w[8].rotate_left(25)
+        ^ w[9].rotate_left(28))
+}
+
+/// Deterministic O(1) zero-loop CRC32C stub for 14-word seeded ABI envelopes (`AsyncSqeV2`).
+#[cfg(kani)]
+pub(crate) fn stub_crc32c_words14_seeded(seed_inv: u32, w: [u32; 14]) -> u32 {
+    !(seed_inv
+        ^ w[0].rotate_left(1)
+        ^ w[1].rotate_left(3)
+        ^ w[2].rotate_left(5)
+        ^ w[3].rotate_left(7)
+        ^ w[4].rotate_left(9)
+        ^ w[5].rotate_left(11)
+        ^ w[6].rotate_left(13)
+        ^ w[7].rotate_left(15)
+        ^ w[8].rotate_left(17)
+        ^ w[9].rotate_left(19)
+        ^ w[10].rotate_left(21)
+        ^ w[11].rotate_left(23)
+        ^ w[12].rotate_left(25)
+        ^ w[13].rotate_left(27))
+}
+
 /// Anchor references so `cargo clippy` keeps Kani-only crate dependencies live on host builds.
 #[must_use]
 pub const fn verified_os_surface_anchors() -> usize {

@@ -1,6 +1,7 @@
 //! Strict bounded JSON parser: 64 KiB max, depth 16, 1024 keys, 16 KiB strings,
 //! reject duplicate keys / NaN / Infinity / invalid UTF-8 / trailing tokens.
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -150,6 +151,11 @@ impl<'a> Parser<'a> {
         self.pos += 1;
         self.skip_ws();
         let mut pairs: Vec<(String, JsonValue)> = Vec::new();
+        // Keep small objects (<=16 keys) allocation-free via linear scan, then switch to
+        // a deterministic O(N log N) BTreeSet so large objects (up to MAX_JSON_KEYS=1024)
+        // never hit O(N^2) key-comparison cost or hash-flooding vulnerability.
+        const LINEAR_DUP_THRESHOLD: usize = 16;
+        let mut seen: Option<BTreeSet<String>> = None;
         if self.peek() == Some(b'}') {
             self.pos += 1;
             self.depth -= 1;
@@ -165,8 +171,19 @@ impl<'a> Parser<'a> {
             if self.total_keys > self.limits.max_keys {
                 return Err(ProtoError::JsonTooManyKeys);
             }
-            if pairs.iter().any(|(existing, _)| existing == &key) {
+            if let Some(set) = seen.as_mut() {
+                if !set.insert(key.clone()) {
+                    return Err(ProtoError::JsonDuplicateKey);
+                }
+            } else if pairs.iter().any(|(existing, _)| existing == &key) {
                 return Err(ProtoError::JsonDuplicateKey);
+            } else if pairs.len() >= LINEAR_DUP_THRESHOLD {
+                let mut set = BTreeSet::new();
+                for (existing, _) in &pairs {
+                    set.insert(existing.clone());
+                }
+                set.insert(key.clone());
+                seen = Some(set);
             }
             self.skip_ws();
             if self.next() != Some(b':') {

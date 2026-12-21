@@ -1,5 +1,6 @@
 //! Strict JSON serializer with duplicate-key and non-finite rejection plus depth guard.
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use core::fmt::Write as _;
 
@@ -62,8 +63,17 @@ fn write_value(value: &JsonValue, out: &mut String, depth: usize) -> Result<(), 
         }
         JsonValue::Object(pairs) => {
             out.push('{');
+            let mut seen: Option<BTreeSet<&str>> = if pairs.len() > 16 {
+                Some(BTreeSet::new())
+            } else {
+                None
+            };
             for (idx, (key, val)) in pairs.iter().enumerate() {
-                if pairs[..idx].iter().any(|(existing, _)| existing == key) {
+                if let Some(set) = seen.as_mut() {
+                    if !set.insert(key.as_str()) {
+                        return Err(ProtoError::JsonDuplicateKey);
+                    }
+                } else if pairs[..idx].iter().any(|(existing, _)| existing == key) {
                     return Err(ProtoError::JsonDuplicateKey);
                 }
                 if idx > 0 {
