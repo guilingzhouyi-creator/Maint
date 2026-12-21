@@ -17,6 +17,8 @@ ignore = []
 version = 2
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
+# Workspace crates are publish = false and carry custom LicenseRef-MITNC-1.0 via license-file.
+private = { ignore = true }
 allow = [
     "MIT",
     "Apache-2.0",

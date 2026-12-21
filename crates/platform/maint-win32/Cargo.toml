@@ -3,7 +3,7 @@ name = "maint-win32"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
-license.workspace = true
+license-file.workspace = true
 publish = false
 
 [lib]
