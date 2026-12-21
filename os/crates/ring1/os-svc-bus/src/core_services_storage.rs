@@ -122,7 +122,7 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
     ops: &[
         ro(
             "disk.list",
-            "Enumerate physical/virtual block disks, media profiles, and state",
+            "Enumerate physical/virtual block disks, media profiles & state",
             DOMAIN_STORAGE,
             OP_STORAGE_DISK_LIST,
             NativeOpKind::Read,

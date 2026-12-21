@@ -343,7 +343,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 nat[0] = nat[0].max(c.name_str().chars().count());
                 nat[1] = nat[1].max(access_badge_for_entry(c).0.len());
                 let mut pbuf = [0u8; 48];
-                nat[2] = nat[2].max(format_entry_params(c, &mut pbuf).min(22));
+                nat[2] = nat[2].max(format_entry_params(c, &mut pbuf).min(26));
                 nat[3] = nat[3].max(c.summary_str().chars().count());
                 true
             });

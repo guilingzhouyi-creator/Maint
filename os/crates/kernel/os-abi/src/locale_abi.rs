@@ -224,7 +224,7 @@ impl<'a> BinaryLocalePackView<'a> {
             if off < str_pool_start || end > total {
                 return Err(KernelErrorCode::Overrun);
             }
-            let _ = validate_safe_locale_utf8(&raw[off..end])?;
+            validate_safe_locale_utf8(&raw[off..end])?;
         }
         Ok(Self {
             raw: &raw[..total],
@@ -312,7 +312,7 @@ pub fn encode_locale_pack_v1(
             return Err(KernelErrorCode::InvalidField);
         }
         prev_id = Some(id.0);
-        let _ = validate_safe_locale_utf8(text.as_bytes())?;
+        validate_safe_locale_utf8(text.as_bytes())?;
         let tbytes = text.as_bytes();
         if tbytes.len() > usize::from(u16::MAX) {
             return Err(KernelErrorCode::Overrun);

@@ -99,6 +99,42 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     }
 
     pub(crate) fn redraw_active_prompt(&mut self) {
+        let vr = self.grid.scroll_rows();
+        let pred = if !self.draft.overflowed && self.draft.len > 0 {
+            compute_predictions(
+                self.draft.as_str(),
+                &self.catalog,
+                &self.history,
+                self.principal_max_tier,
+                self.held_rights,
+            )
+        } else {
+            crate::syntax_predict::PredictionResult::empty()
+        };
+        // Reserve viewport rows below `prompt_row` so drawers never clip at the bottom edge.
+        let need_rows = if self.draft.overflowed {
+            1
+        } else {
+            match self.draft.drawer {
+                ActiveDrawer::CandidateList { count, .. } => usize::from(count).min(6),
+                ActiveDrawer::FieldHelp
+                | ActiveDrawer::PreviewConfirm { .. }
+                | ActiveDrawer::PasteStaging { .. } => 1,
+                ActiveDrawer::None if self.predict_mode == PredictionViewMode::ListView => {
+                    usize::from(pred.list_count).min(6)
+                }
+                ActiveDrawer::None => 0,
+            }
+        };
+        let avail = vr.saturating_sub(self.prompt_row + 1);
+        if need_rows > avail && self.prompt_row > 1 {
+            let shift = (need_rows - avail).min(self.prompt_row - 1);
+            for _ in 0..shift {
+                self.grid.scroll_up_one(PAL_BG);
+            }
+            self.prompt_row -= shift;
+        }
+
         let r = self.prompt_row;
         self.grid.clear_row(r, PAL_BG);
         let mut col = 0usize;
@@ -145,7 +181,6 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.grid.cursor_col = cur_col.min(self.grid.visible_cols().saturating_sub(1)) as u16;
         self.grid.mark_row_dirty(r);
 
-        let vr = self.grid.scroll_rows();
         let prev_drawn = usize::from(self.listview_drawn_rows);
         let next_drawn = if self.draft.overflowed && r + 1 < vr {
             self.grid.clear_row(r + 1, PAL_BG);
@@ -157,23 +192,16 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 PAL_BG,
             );
             1
-        } else if self.draft.len > 0 {
-            let pred = compute_predictions(
-                self.draft.as_str(),
-                &self.catalog,
-                &self.history,
-                self.principal_max_tier,
-                self.held_rights,
-            );
-            let ghost = pred.ghost_suffix();
-            if !ghost.is_empty() && self.draft.cursor == self.draft.len {
-                let _ = self
-                    .grid
-                    .write_str_at(r, end_col, ghost, PAL_GHOST_PREDICT, PAL_BG);
+        } else {
+            if self.draft.len > 0 {
+                let ghost = pred.ghost_suffix();
+                if !ghost.is_empty() && self.draft.cursor == self.draft.len {
+                    let _ = self
+                        .grid
+                        .write_str_at(r, end_col, ghost, PAL_GHOST_PREDICT, PAL_BG);
+                }
             }
             self.paint_active_drawer(r, vr, &pred)
-        } else {
-            self.paint_active_drawer(r, vr, &crate::syntax_predict::PredictionResult::empty())
         };
         let mut clear_i = next_drawn;
         while clear_i < prev_drawn && r + 1 + clear_i < vr {

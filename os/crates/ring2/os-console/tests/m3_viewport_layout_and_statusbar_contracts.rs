@@ -215,4 +215,30 @@ fn m3_viewport_help_ocap_prompt_enriched_tab_and_pinned_status_bar_zero_alloc() 
         bar_before, bar_after,
         "Pinned status bar must survive 60+ scroll lines intact"
     );
+
+    // 5. Verify Tab drawer opened at the very bottom scroll row auto-scrolls prompt up and stays visible!
+    let _ = c.feed_key_event(
+        KeyEventV2::new(
+            KeyCodeV2(KEY_TAB),
+            KeyActionV2::Press,
+            KeyModifiersV2(0),
+            u32::from(b'\t'),
+            1,
+            102,
+        ),
+        102,
+    );
+    let bottom_rows: String = (c.grid.scroll_rows().saturating_sub(8)..c.grid.scroll_rows())
+        .map(|r| row_text(&c, r))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        bottom_rows.contains("storage.disk.format") && bottom_rows.contains("[T2:GATE]"),
+        "Tab drawer at bottom of viewport must auto-scroll prompt up and stay visible"
+    );
+    assert_eq!(
+        row_text(&c, bar_row),
+        bar_before,
+        "Status bar must remain intact after drawer auto-scroll"
+    );
 }
