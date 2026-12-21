@@ -18,6 +18,7 @@ pub const MAX_CPL3_SLOTS: usize = 8;
 pub const SLOT_SYSD: usize = 0;
 pub const SLOT_CONSOLE: usize = 1;
 pub const SLOT_BLKDRV: usize = 2;
+pub const WAKE_KEEP_RAX: u64 = u64::MAX;
 
 #[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -117,7 +118,7 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         &mut self,
         frame: &mut TrapFrame,
         next_slot: usize,
-        wake_rax: Option<u64>,
+        wake_rax: u64,
         percpu: &mut PerCpuArea,
     ) {
         self.active_slot = next_slot;
@@ -134,8 +135,8 @@ impl<const N: usize> Cpl3ProcessTable<N> {
             write_cr3_with_pcid(target.pml4_phys, pcid, self.pcid_enabled && no_flush);
         }
         *frame = self.saved_frames[next_slot];
-        if let Some(v) = wake_rax {
-            frame.rax = v;
+        if wake_rax != WAKE_KEEP_RAX {
+            frame.rax = wake_rax;
         }
         frame.vector = TRAP_VECTOR_SYSCALL_SWITCH;
     }
@@ -145,7 +146,7 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         &mut self,
         frame: &mut TrapFrame,
         next_slot: usize,
-        wake_rax: Option<u64>,
+        wake_rax: u64,
         percpu: &mut PerCpuArea,
     ) {
         let cur = self.active_slot;

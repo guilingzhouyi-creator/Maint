@@ -12,7 +12,8 @@ use core::sync::atomic::Ordering;
 use os_abi::batch_ipc::KERN_MAX_BATCH_OPS;
 use os_abi::compositor_abi::ConsoleShmPortalHeaderV2;
 use os_abi::constants::{
-    DOMAIN_CONSOLE, DOMAIN_GOV, KERN_CONSOLE_SHM_HEARTBEAT_OFF, KERN_CONSOLE_SHM_PEER_OFF,
+    DOMAIN_CONSOLE, DOMAIN_GOV, KERN_CONSOLE_SHM_HEARTBEAT_OFF, KERN_CONSOLE_SHM_INPUT_CONS_OFF,
+    KERN_CONSOLE_SHM_PEER_OFF,
 };
 use os_abi::display_abi::BootFramebufferDescV2;
 use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm, TerminalLifecycleAnchor};
@@ -23,8 +24,8 @@ use os_tcb::ipc::{
 };
 
 use crate::console_shm_io::{
-    blit_dirty_batch_from_shm, push_shm_upcall_event, request_needs_live_telemetry,
-    write_live_telemetry,
+    blit_dirty_batch_from_shm, publish_fast_status, push_shm_upcall_event,
+    request_needs_live_telemetry, write_live_telemetry,
 };
 use crate::input_decode::{InputDecoderState, pump_shm_input_events};
 
@@ -48,19 +49,7 @@ struct ConsoleBridgeState {
 static mut BRIDGE_READY: bool = false;
 static mut BRIDGE: MaybeUninit<ConsoleBridgeState> = MaybeUninit::zeroed();
 
-#[inline]
-fn bridge_ref() -> Option<&'static ConsoleBridgeState> {
-    let ready = &raw const BRIDGE_READY;
-    // SAFETY: Single-core BSP reads `BRIDGE_READY`; `BRIDGE` is fully initialized before it becomes `true`.
-    unsafe {
-        if !*ready {
-            return None;
-        }
-        Some(&*(&raw const BRIDGE).cast::<ConsoleBridgeState>())
-    }
-}
-
-#[inline]
+#[inline(never)]
 fn bridge_mut() -> Option<&'static mut ConsoleBridgeState> {
     let ready = &raw const BRIDGE_READY;
     // SAFETY: Single-core BSP syscall/trap handler has exclusive access once `BRIDGE_READY` is `true`.
@@ -70,6 +59,11 @@ fn bridge_mut() -> Option<&'static mut ConsoleBridgeState> {
         }
         Some(&mut *(&raw mut BRIDGE).cast::<ConsoleBridgeState>())
     }
+}
+
+#[inline]
+fn bridge_ref() -> Option<&'static ConsoleBridgeState> {
+    bridge_mut().map(|r| &*r)
 }
 
 /// Live kernel facts passed into `init_bridge` (zero hardcoded numbers).
@@ -86,6 +80,7 @@ pub struct BridgeInitFacts {
     pub devices_online: u16,
     pub fw_nodes_verified: u16,
     pub disks_online: u16,
+    pub online_cpus: u8,
     pub mem_committed_pages: u64,
     pub mem_total_pages: u64,
     pub pool_used_blocks: u64,
@@ -104,27 +99,26 @@ pub struct BridgeInitFacts {
 #[inline(never)]
 pub unsafe fn init_bridge(facts_in: &BridgeInitFacts) -> bool {
     // SAFETY: `portal_hhdm_va` is HHDM-mapped WB-RAM by `os-boot-uefi` with a sealed `ConsoleShmPortalHeaderV2`.
-    let hdr =
-        unsafe { core::ptr::read(facts_in.portal_hhdm_va as *const ConsoleShmPortalHeaderV2) };
+    let hdr = unsafe { &*(facts_in.portal_hhdm_va as *const ConsoleShmPortalHeaderV2) };
     if hdr.validate().is_err() {
         return false;
     }
     let tick_seq = facts_in.ticks_executed.max(1);
     let p = (&raw mut BRIDGE).cast::<ConsoleBridgeState>();
     // SAFETY: Single-BSP initialization prior to entering CPL3; `.bss` is already zeroed by boot loader,
-    // so only non-zero fields and structs need initialization before publishing `BRIDGE_READY = true`.
+    // so only non-zero fields need initialization before publishing `BRIDGE_READY = true`.
     unsafe {
-        core::ptr::write(&raw mut (*p).facts, *facts_in);
+        (*p).facts = *facts_in;
         (*p).facts.policy_epoch = (*p).facts.policy_epoch.max(1);
-        core::ptr::write(&raw mut (*p).portal_hdr, hdr);
-        core::ptr::write(&raw mut (*p).tick_seq, tick_seq);
-        core::ptr::write(&raw mut (*p).upcall_seq, 1);
-        core::ptr::write(&raw mut (*p).focus_generation, 1);
-        core::ptr::write(&raw mut (*p).active_proc_gen, 1);
-        core::ptr::write(&raw mut (*p).decoder, InputDecoderState::new());
-        core::ptr::write(&raw mut (*p).channels, PinnedChannelTable::new());
-        core::ptr::write(&raw mut (*p).leases, IpcLeaseTable::new());
-        core::ptr::write(&raw mut (*p).anchors, TerminalLifecycleAnchorTable::new());
+        (*p).portal_hdr = *hdr;
+        (*p).tick_seq = tick_seq;
+        (*p).upcall_seq = 1;
+        (*p).focus_generation = 1;
+        (*p).active_proc_gen = 1;
+        (*p).decoder = InputDecoderState::new();
+        (*p).channels = PinnedChannelTable::new();
+        (*p).leases = IpcLeaseTable::new();
+        (*p).anchors = TerminalLifecycleAnchorTable::new();
         BRIDGE_READY = true;
         let st = &*p;
         write_live_telemetry(&st.facts, &st.portal_hdr, st.tick_seq, 0, 0, 0, 0, 0, 0);
@@ -144,6 +138,8 @@ pub fn handle_surface_commit(rect_count: u64) -> u64 {
 }
 
 /// Handle `ClosedSyscallOp::PreAuthBatchSubmit` (12): Ring 1 pre-authorized fast batch submission.
+#[cold]
+#[inline(never)]
 pub fn handle_preauth_batch_submit(
     caller_realm: ProcessRealm,
     lane_slot: u32,
@@ -181,6 +177,8 @@ pub fn handle_input_focus_bump(new_gen: u64) -> u64 {
 }
 
 /// Ring 1-only broker syscall (`ServiceBindChannel`): pin Ring 2 channel & register lifecycle anchor.
+#[cold]
+#[inline(never)]
 pub fn handle_service_bind_channel(
     broker_realm: ProcessRealm,
     client_pid: u16,
@@ -201,7 +199,7 @@ pub fn handle_service_bind_channel(
         session_id: session_id.max(1),
         session_rights_mask: rights_mask,
         session_max_tier: max_tier,
-        principal_kind: hdr.principal_kind.max(1),
+        principal_kind: hdr.principal_kind,
         focus_generation: st.focus_generation,
     };
     let Ok(cid) = st.channels.pin_channel(broker_realm, spec) else {
@@ -277,6 +275,7 @@ pub fn record_security_violation(caller_domain_id: u32, caller_pid: u16, op_code
 }
 
 /// Atomically tear down a Ring 2 terminal anchor, revoking all its pinned channels & IPC leases.
+#[cold]
 pub fn teardown_ring2_terminal(pid: u16) -> bool {
     let Some(st) = bridge_mut() else {
         return false;
@@ -334,7 +333,7 @@ pub fn prepare_idl_handoff(
             caller_pid,
             caller_domain_id: DOMAIN_CONSOLE,
             caller_realm: caller_realm as u8,
-            principal_kind: hdr.principal_kind.max(1),
+            principal_kind: hdr.principal_kind,
             session_max_tier: hdr.session_max_tier,
             reserved0: 0,
             caller_proc_gen: st.active_proc_gen,
@@ -365,6 +364,8 @@ pub fn prepare_idl_handoff(
             op_id,
             req_seq,
         );
+    } else {
+        publish_fast_status(&st.facts, st.tick_seq, st.ipc_switch_count);
     }
     0
 }
@@ -380,10 +381,15 @@ pub fn pump_input_events() -> u64 {
         .facts
         .portal_hhdm_va
         .wrapping_add(u64::from(hdr.input_ring_offset))) as usize;
-    // SAFETY: `ring_va` and `input_ring_slots` were validated by `hdr.validate()` under HHDM.
+    let cons_va = (st
+        .facts
+        .portal_hhdm_va
+        .wrapping_add(KERN_CONSOLE_SHM_INPUT_CONS_OFF as u64)) as usize;
+    // SAFETY: `ring_va`, `cons_va`, and `input_ring_slots` were validated by `hdr.validate()` under HHDM.
     unsafe {
         pump_shm_input_events(
             ring_va,
+            cons_va,
             u32::from(hdr.input_ring_slots),
             st.focus_generation,
             st.tick_seq,

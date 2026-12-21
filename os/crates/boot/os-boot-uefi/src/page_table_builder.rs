@@ -251,6 +251,8 @@ impl<'a, S: PageFrameSink> PageTableBuilder<'a, S> {
 
     /// Idempotently map `[phys_start, phys_start + len_bytes)` into HHDM via 2 MiB NX huge pages,
     /// marking the x86 APIC/IOAPIC window `[0xFEC0_0000, 0xFF00_0000)` UC (`PTE_PCD | PTE_PWT`).
+    #[cold]
+    #[inline(never)]
     pub fn ensure_hhdm_2m_range(
         &mut self,
         hhdm_offset: u64,
@@ -278,6 +280,8 @@ impl<'a, S: PageFrameSink> PageTableBuilder<'a, S> {
     }
 
     /// Map a contiguous `len_bytes` (4 KiB multiple) range with strict W^X permissions.
+    #[cold]
+    #[inline(never)]
     pub fn map_range_4k(
         &mut self,
         vaddr_start: u64,
@@ -306,6 +310,7 @@ impl<'a, S: PageFrameSink> PageTableBuilder<'a, S> {
 }
 
 /// Resolve a virtual address in `pml4_phys`, returning `Ok(Some(leaf_pte))` if mapped or `Ok(None)`.
+#[inline(never)]
 pub fn lookup_leaf_pte<S: PageFrameSink>(
     sink: &S,
     pml4_phys: u64,
@@ -422,8 +427,7 @@ pub fn audit_page_tables_strict<S: PageFrameSink>(
                         continue;
                     }
                     let va = canonical_va(i4, i3, i2, i1);
-                    let writable = (e1 & PTE_WRITE) != 0;
-                    let nx = (e1 & PTE_NX) != 0;
+                    let (writable, nx) = ((e1 & PTE_WRITE) != 0, (e1 & PTE_NX) != 0);
                     if va == 0
                         || (writable && !nx)
                         || (va >= HIGHER_HALF_MIN && (e1 & PTE_USER) != 0)

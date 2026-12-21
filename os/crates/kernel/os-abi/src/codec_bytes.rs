@@ -27,16 +27,9 @@ pub const fn read_u64_le(buf: &[u8], off: usize) -> u64 {
     if buf.len() < 8 || off > buf.len() - 8 {
         return 0;
     }
-    u64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ])
+    let lo = read_u32_le(buf, off) as u64;
+    let hi = read_u32_le(buf, off + 4) as u64;
+    lo | (hi << 32)
 }
 
 /// Copy `src` into `dst[off..off + src.len()]` if it fits; returns `true` on success.

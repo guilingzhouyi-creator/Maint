@@ -28,7 +28,7 @@ use os_tcb::ipc::SyscallRealmPolicy;
 
 use crate::cpl3_table::{
     Cpl3ProcessTable, Cpl3SlotState, MAX_CPL3_SLOTS, SLOT_BLKDRV, SLOT_CONSOLE, SLOT_SYSD,
-    stamp_percpu_slot,
+    WAKE_KEEP_RAX, stamp_percpu_slot,
 };
 use crate::{arch_bringup, console_bridge, vtd_blk};
 
@@ -41,7 +41,6 @@ static mut PROC_TABLE: Cpl3ProcessTable<MAX_CPL3_SLOTS> = Cpl3ProcessTable::new_
 // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
 #[allow(clippy::unnecessary_safety_comment)]
 #[cold]
-#[inline(never)]
 // SAFETY: Caller invokes once on single-BSP boot with validated disjoint Ring 1/2/Driver PML4 roots.
 pub unsafe fn prepare_dual_cpl3(
     kernel_pml4_phys: u64,
@@ -100,7 +99,6 @@ pub unsafe fn prepare_dual_cpl3(
 
 /// Tear down CPL3 process table after returning cleanly to Ring 0 `_start`.
 #[cold]
-#[inline(never)]
 pub fn finish_dual_cpl3(percpu: &mut PerCpuArea) {
     vtd_blk::quiesce_and_revoke_driver_grant();
     let ptr = &raw mut PROC_TABLE;
@@ -186,7 +184,7 @@ fn handle_driver_grant_bind(
                 return;
             }
             frame.rax = 0;
-            st.switch_to_slot(frame, SLOT_BLKDRV, None, percpu);
+            st.switch_to_slot(frame, SLOT_BLKDRV, WAKE_KEEP_RAX, percpu);
         }
         DRV_GRANT_CMD_REVOKE => {
             vtd_blk::quiesce_and_revoke_driver_grant();
@@ -241,13 +239,13 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
         if st.active_slot == SLOT_CONSOLE {
             maybe_log_watchdog_rerender(st);
             let _ = console_bridge::teardown_ring2_terminal(caller_pid);
-            st.switch_to_slot(frame, SLOT_SYSD, Some(SYSD_WAKE_RING2_EXITED), percpu);
+            st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_RING2_EXITED, percpu);
             return true;
         }
         if st.active_slot == SLOT_BLKDRV {
             vtd_blk::quiesce_and_revoke_driver_grant();
             st.reset_slot_frame(SLOT_BLKDRV, Cpl3SlotState::Crashed);
-            st.switch_to_slot(frame, SLOT_SYSD, Some(SYSD_WAKE_DRIVER_FAULT), percpu);
+            st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_DRIVER_FAULT, percpu);
             return true;
         }
         // SAFETY: Ring 1 `SYSD.ELF` requested clean completion; restore kernel CR3.
@@ -310,7 +308,7 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
                 );
                 frame.rax = rc;
                 if rc == 0 {
-                    st.switch_to_slot(frame, SLOT_SYSD, Some(SYSD_WAKE_IDL_REQUEST), percpu);
+                    st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_IDL_REQUEST, percpu);
                 }
             } else {
                 frame.rax = 0;
@@ -321,12 +319,12 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
                 if frame.rdi == 0 {
                     frame.rax = pump_or_halt_input();
                 } else {
-                    st.switch_to_slot(frame, SLOT_CONSOLE, None, percpu);
+                    st.switch_to_slot(frame, SLOT_CONSOLE, WAKE_KEEP_RAX, percpu);
                 }
             }
             SLOT_BLKDRV => {
                 frame.rax = 0;
-                st.switch_to_slot(frame, SLOT_SYSD, Some(0), percpu);
+                st.switch_to_slot(frame, SLOT_SYSD, 0, percpu);
             }
             _ => {
                 maybe_log_watchdog_rerender(st);
@@ -334,7 +332,7 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
                 st.ring2_wait_polls = st.ring2_wait_polls.wrapping_add(1);
                 if pushed == 0 && (st.ring2_wait_polls & 0x0F) == 0 {
                     frame.rax = 0;
-                    st.switch_to_slot(frame, SLOT_SYSD, Some(SYSD_WAKE_WATCHDOG_TICK), percpu);
+                    st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_WATCHDOG_TICK, percpu);
                 } else {
                     frame.rax = pushed;
                 }
@@ -361,7 +359,7 @@ pub fn on_hardware_timer_irq(frame: &mut TrapFrame, percpu: &mut PerCpuArea) {
                 st.logged_timer_preempt_ok = true;
                 Uart16550::com1().write_str(KERN_TAG_KERNEL_TIMER_PREEMPT_OK);
             }
-            st.switch_to_slot(frame, SLOT_SYSD, Some(SYSD_WAKE_WATCHDOG_TICK), percpu);
+            st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_WATCHDOG_TICK, percpu);
         }
     }
 }
@@ -399,6 +397,6 @@ pub fn contain_cpl3_fault(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> boo
             return false;
         };
 
-    st.activate_slot(frame, SLOT_SYSD, Some(wake), percpu);
+    st.activate_slot(frame, SLOT_SYSD, wake, percpu);
     true
 }

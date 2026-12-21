@@ -14,10 +14,12 @@ use os_abi::console_shm::{
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_FIRMWARE, DOMAIN_GOV,
     DOMAIN_IDL_REGISTRY, DOMAIN_PROCMGR, DOMAIN_STORAGE, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF,
-    KERN_CONSOLE_SHM_IDL_REQ_OFF, KERN_CONSOLE_SHM_MAX_DIRTY_RECTS,
+    KERN_CONSOLE_SHM_FAST_STATUS_OFF, KERN_CONSOLE_SHM_IDL_REQ_OFF,
+    KERN_CONSOLE_SHM_LIVE_TELEM_OFF, KERN_CONSOLE_SHM_MAX_DIRTY_RECTS,
     KERN_CONSOLE_SHM_UPCALL_RING_OFF, KERN_CONSOLE_SHM_UPCALL_SLOTS,
 };
 use os_abi::display_abi::BootFramebufferDescV2;
+use os_abi::fast_status::{KernelFastStatusSnapshot, KernelFastStatusV2};
 use os_abi::operation_abi::DataFreshness;
 use os_abi::upcall_abi::KernelUpcallEventV2;
 use os_arch_x86_64::fb_blit::{WcBlitTarget, blit_dirty_rect_wc_nofence, flush_wc_write_buffers};
@@ -66,7 +68,7 @@ pub fn blit_dirty_batch_from_shm(
     requested_count: u64,
 ) -> u64 {
     let batch_ptr = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_DIRTY_BATCH_OFF as u64)
-        as *const ConsoleDirtyBatchV2;
+        as *mut ConsoleDirtyBatchV2;
     // SAFETY: `KERN_CONSOLE_SHM_DIRTY_BATCH_OFF + sizeof(ConsoleDirtyBatchV2)` lies inside the
     // validated 4 KiB SHM control page mapped RW+NX under supervisor HHDM (`PTE_USER = 0`).
     let staged_count = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*batch_ptr).count)) };
@@ -104,6 +106,10 @@ pub fn blit_dirty_batch_from_shm(
         }
         i += 1;
     }
+    // SAFETY: Domain C2 Page 3 holds validated `ConsoleDirtyBatchV2` under HHDM; clear count post-blit.
+    unsafe {
+        core::ptr::write_volatile(core::ptr::addr_of_mut!((*batch_ptr).count), 0);
+    }
     if total_px > 0 {
         flush_wc_write_buffers();
     }
@@ -112,13 +118,12 @@ pub fn blit_dirty_batch_from_shm(
 
 /// Lock-free SPSC producer push into SHM `UpcallRing` at `KERN_CONSOLE_SHM_UPCALL_RING_OFF`
 /// (`Acquire` on consumer tail, volatile slot write, `Release` on producer head).
-#[inline(never)]
 pub fn push_shm_upcall_event(portal_hhdm_va: u64, seq: u64, mut ev: KernelUpcallEventV2) -> bool {
     let base = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_UPCALL_RING_OFF as u64) as usize;
     let cap = KERN_CONSOLE_SHM_UPCALL_SLOTS as u32;
     let mask = cap - 1;
-    // SAFETY: `KERN_CONSOLE_SHM_UPCALL_RING_OFF + SHM_UPCALL_RING_BYTES <= 4096` verified at
-    // compile time inside `os_abi::console_shm` and mapped under HHDM; `KernelUpcallEventV2` is 8 B aligned.
+    // SAFETY: `KERN_CONSOLE_SHM_UPCALL_RING_OFF + SHM_UPCALL_RING_BYTES <= 8192` (Domain B Page 1)
+    // verified at compile time inside `os_abi::console_shm`; `KernelUpcallEventV2` is 8 B aligned.
     unsafe {
         let prod = &*((base + SHM_UPCALL_RING_PROD_HEAD_OFF) as *const AtomicU32);
         let cons = &*((base + SHM_UPCALL_RING_CONS_TAIL_OFF) as *const AtomicU32);
@@ -160,6 +165,8 @@ pub fn write_live_telemetry(
     } else {
         DataFreshness::BootSnapshot as u8
     };
+    let dyn_used = crate::mem_domain::live_used_pages();
+    let total_committed = f.mem_committed_pages.saturating_add(dyn_used);
     let telem = ConsoleLiveTelemetryV2 {
         magic: 0,
         abi_version: 0,
@@ -175,12 +182,12 @@ pub fn write_live_telemetry(
         devices_online: f.devices_online,
         fw_nodes_verified: f.fw_nodes_verified,
         disks_online: f.disks_online,
-        mem_committed_pages: f.mem_committed_pages,
+        mem_committed_pages: total_committed,
         mem_total_pages: f.mem_total_pages,
         fb_width: fb_w,
         fb_height: fb_h,
         policy_epoch: f.policy_epoch,
-        pool_used_blocks: f.pool_used_blocks,
+        pool_used_blocks: f.pool_used_blocks.saturating_add(dyn_used),
         pool_total_blocks: f.pool_total_blocks,
         last_op_id: op_id,
         last_status: 0,
@@ -195,11 +202,42 @@ pub fn write_live_telemetry(
         crc32c: 0,
     }
     .seal();
-    let rep_va = f.portal_hhdm_va.wrapping_add(u64::from(hdr.idl_rep_offset));
-    // SAFETY: `idl_rep_offset + 128 <= idl_rep_offset + idl_buf_bytes <= total_shm_bytes` verified;
-    // `ConsoleLiveTelemetryV2` is `#[repr(C)]` 128 B in WB-RAM HHDM, published with Release fence.
+    let rep_va = f
+        .portal_hhdm_va
+        .wrapping_add(KERN_CONSOLE_SHM_LIVE_TELEM_OFF as u64);
+    // SAFETY: Domain A Page 0 (`256..384`) holds `ConsoleLiveTelemetryV2` under HHDM RW (`PTE_USER = 0`).
     unsafe {
         core::ptr::write(rep_va as *mut ConsoleLiveTelemetryV2, telem);
     }
+    publish_fast_status(f, tick_seq, ipc_switch_count);
     core::sync::atomic::fence(Ordering::Release);
+}
+
+/// Publish lightweight Domain A seqlock status update without recomputing full 128 B CRC32C.
+#[cold]
+#[inline(never)]
+pub fn publish_fast_status(f: &BridgeInitFacts, tick_seq: u64, ipc_switch_count: u64) {
+    let dyn_used = crate::mem_domain::live_used_pages();
+    let total_committed = f.mem_committed_pages.saturating_add(dyn_used);
+    let total_free = f.mem_total_pages.saturating_sub(total_committed);
+    let fast_va = f
+        .portal_hhdm_va
+        .wrapping_add(KERN_CONSOLE_SHM_FAST_STATUS_OFF as u64);
+    // SAFETY: Domain A Page 0 (`128..192`) holds initialized `KernelFastStatusV2` under HHDM.
+    let fast = unsafe { &*(fast_va as *const KernelFastStatusV2) };
+    fast.publish(&KernelFastStatusSnapshot {
+        policy_epoch: f.policy_epoch,
+        mem_committed_pages: total_committed,
+        mem_total_pages: f.mem_total_pages,
+        mem_free_pages: total_free,
+        ipc_switches: ipc_switch_count,
+        ticks_executed: tick_seq,
+        active_procs: f.active_procs,
+        active_timers: f.active_timers,
+        devices_discovered: f.devices_discovered,
+        devices_online: f.devices_online,
+        online_cpus: f.online_cpus,
+        disks_online: f.disks_online as u8,
+        locale_ready: false,
+    });
 }

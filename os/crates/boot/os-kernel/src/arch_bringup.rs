@@ -78,7 +78,6 @@ static mut TIMER_USE_TSC_DEADLINE: bool = false;
 static mut TIMER_TSC_DELTA: u64 = 0;
 static mut TIMER_LAPIC_INIT: u32 = 0;
 static mut TIMER_ARMED: bool = false;
-static mut TIMER_IRQ_TICKS: u64 = 0;
 
 /// Returns `true` iff the hardware LAPIC preemption timer is currently armed.
 #[inline]
@@ -127,6 +126,7 @@ pub fn boot_lapic() -> Option<LocalApic> {
 // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check.
 #[allow(clippy::unnecessary_safety_comment)]
 #[cold]
+#[inline(never)]
 // SAFETY: Caller invokes once on CPU `cpu_id` with exclusive per-CPU TSS/GDT/PerCpuArea slots.
 pub unsafe fn init_cpu_local_hardware(cpu_id: usize, cr3_phys: u64, features: CpuFeatures) -> bool {
     if cpu_id >= MAX_SMP_CPUS {
@@ -219,7 +219,6 @@ fn baremetal_syscall_handler(frame: &mut TrapFrame) {
 }
 
 #[cold]
-#[inline(never)]
 fn write_hex_u64(serial: &Uart16550, v: u64) {
     serial.write_byte(b'0');
     serial.write_byte(b'x');
@@ -254,7 +253,6 @@ fn baremetal_trap_handler(frame: &mut TrapFrame) {
                     let _ = lapic.arm_tsc_deadline(next);
                 }
             }
-            TIMER_IRQ_TICKS = TIMER_IRQ_TICKS.saturating_add(1);
         }
         if frame.from_user_mode() {
             dual_cpl3::on_hardware_timer_irq(frame, percpu);
@@ -268,7 +266,6 @@ fn baremetal_trap_handler(frame: &mut TrapFrame) {
 }
 
 #[cold]
-#[inline(never)]
 fn unhandled_trap_halt(frame: &TrapFrame) -> ! {
     let serial = Uart16550::com1();
     let cr2: u64;
@@ -277,14 +274,8 @@ fn unhandled_trap_halt(frame: &TrapFrame) -> ! {
         asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
     }
     serial.write_str(KERN_TAG_KERNEL_TRAP_UNHANDLED);
-    for (lbl, val) in [
-        ("VEC=", frame.vector),
-        (" ERR=", frame.error_code),
-        (" RIP=", frame.rip),
-        (" RSP=", frame.rsp),
-        (" CR2=", cr2),
-    ] {
-        serial.write_str(lbl);
+    for val in [frame.vector, frame.error_code, frame.rip, frame.rsp, cr2] {
+        serial.write_byte(b' ');
         write_hex_u64(&serial, val);
     }
     serial.write_str("\r\n");
@@ -367,6 +358,8 @@ pub fn bringup_x86_64_and_verify_cpl3(
 /// sharing higher-half kernel mappings by `os-boot-uefi`.
 // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
 #[allow(clippy::unnecessary_safety_comment)]
+#[cold]
+#[inline(never)]
 // SAFETY: Caller passes SHA-256 measured, W^X-audited PML4 descriptors on single-BSP boot.
 pub unsafe fn launch_dual_cpl3(
     sysd_desc: &InitUserProcessDescV2,

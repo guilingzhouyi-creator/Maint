@@ -296,6 +296,7 @@ pub fn bringup_smp_and_verify(
 }
 
 #[cold]
+#[inline(never)]
 fn wait_ap_ack(expected: u32) -> bool {
     for _ in 0..30_000_000u32 {
         if SMP_AP_ACK.load(Ordering::Acquire) >= expected {

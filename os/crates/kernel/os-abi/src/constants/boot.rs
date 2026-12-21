@@ -104,19 +104,31 @@ pub const KERN_DRV_BLK_BAR_VA: u64 = 0x0000_0080_00A0_0000;
 pub const KERN_DRV_BLK_DMA_VA: u64 = 0x0000_0080_00B0_0000;
 
 pub const KERN_USER_CONSOLE_SHM_VA: u64 = 0x0000_0080_0100_0000;
-pub const KERN_CONSOLE_SHM_HEARTBEAT_OFF: usize = 128;
-pub const KERN_CONSOLE_SHM_DIRTY_BATCH_OFF: usize = 256;
-pub const KERN_CONSOLE_SHM_MAX_DIRTY_RECTS: usize = 48;
-pub const KERN_CONSOLE_SHM_UPCALL_RING_OFF: usize = 1024;
+/// Page 0 (`0x0000..0x1000`, Domain A: R0 RW | R1 RO | R2 RO).
+pub const KERN_CONSOLE_SHM_FAST_STATUS_OFF: usize = 128;
+pub const KERN_CONSOLE_SHM_LIVE_TELEM_OFF: usize = 256;
+/// Page 1 (`0x1000..0x2000`, Domain B: R0 RW | R1 RW | R2 UNMAPPED).
+pub const KERN_CONSOLE_SHM_PEER_OFF: usize = 4_096;
+pub const KERN_CONSOLE_SHM_UPCALL_RING_OFF: usize = 4_224;
 pub const KERN_CONSOLE_SHM_UPCALL_SLOTS: usize = 16;
-pub const KERN_CONSOLE_SHM_INPUT_RING_OFF: u32 = 4096;
+/// Page 2 (`0x2000..0x3000`, Domain C1: R0 RW | R1 RO | R2 RO) — producer head + 64 KeyEventV2 slots.
+pub const KERN_CONSOLE_SHM_INPUT_RING_OFF: u32 = 8_192;
 pub const KERN_CONSOLE_SHM_INPUT_SLOTS: u16 = 64;
-pub const KERN_CONSOLE_SHM_IDL_REQ_OFF: u32 = 12_288;
-pub const KERN_CONSOLE_SHM_PEER_OFF: usize = 16_384;
+/// Page 3 (`0x3000..0x4000`, Domain C2: R0 RW | R1 RW | R2 RW) — cons_tail + Heartbeat + DirtyBatch.
+pub const KERN_CONSOLE_SHM_INPUT_CONS_OFF: usize = 12_288;
+pub const KERN_CONSOLE_SHM_HEARTBEAT_OFF: usize = 12_352;
+pub const KERN_CONSOLE_SHM_DIRTY_BATCH_OFF: usize = 12_416;
+pub const KERN_CONSOLE_SHM_MAX_DIRTY_RECTS: usize = 48;
+/// Page 4 (`0x4000..0x5000`, Domain C3: R0 RW | R1 RO | R2 RW) — Ring 2 -> Ring 1 IDL request.
+pub const KERN_CONSOLE_SHM_IDL_REQ_OFF: u32 = 16_384;
+/// Pages 5..15 (`0x5000..0x10000`, Domain D: R0 RW | R1 RW | R2 RO) — Reply + Catalog + Optional Locale.
 pub const KERN_CONSOLE_SHM_IDL_REP_OFF: u32 = 20_480;
-pub const KERN_CONSOLE_SHM_IPC_REPLY_OFF: usize = 20_608;
-pub const KERN_CONSOLE_SHM_CATALOG_OFF: usize = 28_800;
-pub const KERN_CONSOLE_SHM_IDL_BUF_BYTES: u32 = 8192;
+pub const KERN_CONSOLE_SHM_IPC_REPLY_OFF: usize = 20_480;
+pub const KERN_CONSOLE_SHM_CATALOG_OFF: usize = 28_672;
+pub const KERN_CONSOLE_SHM_LOCALE_OFF: usize = 57_344;
+pub const KERN_CONSOLE_SHM_LOCALE_BYTES: usize = 8_192;
+pub const KERN_CONSOLE_SHM_IDL_BUF_BYTES: u32 = 4_096;
+/// Pages 16+ (`0x10000..`, Domain E: R0 RW | R1 RW | R2 RW) — L0 Pixel Surface.
 pub const KERN_CONSOLE_SHM_SURFACE_OFF: u32 = 65_536;
 
 /// Canonical byte offsets within the 4 KiB `boot_info_phys` handoff page.

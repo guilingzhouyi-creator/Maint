@@ -16,7 +16,7 @@ use os_svc_compositor::{
 };
 use os_svc_governance::StageApprovalSpec;
 use os_user_rt::{
-    ConsoleShmPortalView, sys_input_focus_bump, sys_power_halt_request, sys_surface_commit_batch,
+    Ring1PortalView, sys_input_focus_bump, sys_power_halt_request, sys_surface_commit_batch,
     sys_wait_notify, user_monotonic_ticks,
 };
 
@@ -43,7 +43,7 @@ impl SysdRuntimeState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_t2_approval_modal(
         &mut self,
-        portal: &mut ConsoleShmPortalView,
+        portal: &mut Ring1PortalView,
         peer: AuthenticatedPeer,
         domain_id: u16,
         operation_id: u32,

@@ -153,7 +153,6 @@ pub fn discover_platform_and_pcie(
 /// Extract Modern VirtIO 1.2 PCI capability offsets (`common`, `notify`, `notify_mult`, `device`)
 /// sharing a single BAR aperture on `(bus, slot, func)`.
 #[cold]
-#[inline(never)]
 pub fn find_virtio_blk_caps(
     ecam: &EcamReadWindow,
     bus: u8,

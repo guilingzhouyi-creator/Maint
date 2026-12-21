@@ -45,6 +45,7 @@ pub mod driver_loop;
 pub mod driver_ports;
 pub mod error;
 pub mod fast_ipc;
+pub mod fast_status;
 pub mod firmware_abi;
 pub mod fixed_ring;
 pub mod glyph_font;

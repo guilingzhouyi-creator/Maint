@@ -50,7 +50,7 @@ use os_svc_governance::{
 use os_svc_procmgr::ProcMgrLoop;
 use os_svc_storage::MemoryVolumeTable;
 use os_user_rt::{
-    ConsoleShmPortalView, sys_exit_console, sys_service_bind_channel, sys_surface_commit_batch,
+    Ring1PortalView, sys_exit_console, sys_service_bind_channel, sys_surface_commit_batch,
     sys_wait_notify, user_monotonic_ticks,
 };
 
@@ -236,7 +236,7 @@ pub fn run_sysd(portal_va: u64) -> ! {
     } else {
         KERN_USER_CONSOLE_SHM_VA
     };
-    let Ok(mut portal) = ConsoleShmPortalView::from_user_va(va) else {
+    let Ok(mut portal) = Ring1PortalView::from_user_va(va) else {
         sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
     };
     let hdr = *portal.header();

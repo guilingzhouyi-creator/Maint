@@ -5,7 +5,7 @@
 #![cfg(target_os = "none")]
 
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::Ordering;
 
 use os_abi::arch_port::{FrameId, PagePerms};
 use os_abi::blkdrv_shm::{
@@ -14,8 +14,8 @@ use os_abi::blkdrv_shm::{
     MAX_DRIVER_RESTARTS,
 };
 use os_abi::constants::{
-    ABI_PAGE_BYTES_U64, BUS_KIND_PCIE_ECAM, KERN_DRV_BLK_BAR_VA, KERN_DRV_BLK_DMA_VA,
-    KERN_PAGE_PERM_DEVICE, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE,
+    ABI_PAGE_BYTES_U64, BUS_KIND_PCIE_ECAM, DOMAIN_STORAGE, KERN_DRV_BLK_BAR_VA,
+    KERN_DRV_BLK_DMA_VA, KERN_PAGE_PERM_DEVICE, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE,
     KERN_TAG_BLK_PERSIST_RECOVER_OK, KERN_TAG_BLK_PERSIST_WRITE_OK, KERN_TAG_KERNEL_BLKDRV_BOUND,
     KERN_TAG_KERNEL_VTD_DENY_OK, KERN_TAG_KERNEL_VTD_DMA_ENFORCED_OK,
     KERN_TAG_SYSD_DRIVER_RESTART_OK, PCI_SPEC_CMD_BUS_MASTER, PCI_SPEC_CMD_INTX_DISABLE,
@@ -26,10 +26,11 @@ use os_abi::error::KernelErrorCode;
 use os_arch_x86_64::Uart16550;
 use os_arch_x86_64::acpi::{AcpiDiscoveryReport, McfgSegment};
 use os_arch_x86_64::iommu::VtdHwController;
-use os_arch_x86_64::paging::{map_page_4k_alloc, unmap_page_4k, zero_frame};
+use os_arch_x86_64::paging::{map_page_4k_alloc, unmap_page_4k};
 use os_arch_x86_64::pci::{EcamControlWindow, EcamReadWindow, read_bar64_phys};
 
 use crate::boot_discovery::find_virtio_blk_caps;
+use crate::mem_domain::{alloc_zeroed_frame_for, free_and_scrub_frame_for};
 
 const VIRTIO_PCI_VENDOR: u16 = 0x1AF4;
 const VIRTIO_PCI_DEV_BLK_MODERN: u16 = 0x1042;
@@ -47,9 +48,7 @@ struct VtdBlkAuthorityState {
     blkdrv_pml4: u64,
     blkdrv_shm_hhdm: u64,
     mcfg_seg: McfgSegment,
-    bus: u8,
-    slot: u8,
-    func: u8,
+    bdf: u16,
     bar_phys: u64,
     bar_pages: usize,
     common_off: u32,
@@ -78,9 +77,7 @@ impl VtdBlkAuthorityState {
             start_bus: 0,
             end_bus: 0,
         },
-        bus: 0,
-        slot: 0,
-        func: 0,
+        bdf: 0,
         bar_phys: 0,
         bar_pages: 0,
         common_off: 0,
@@ -96,54 +93,11 @@ impl VtdBlkAuthorityState {
     };
 }
 
-static FRAME_ALLOC_LOCK: AtomicBool = AtomicBool::new(false);
-static mut FRAME_CUR_PHYS: u64 = 0;
-static mut FRAME_END_PHYS: u64 = 0;
 static mut AUTH_STATE: VtdBlkAuthorityState = VtdBlkAuthorityState::ZERO;
-
-#[inline]
-fn lock_frame_alloc() {
-    while FRAME_ALLOC_LOCK
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-}
-
-/// Seed the Ring 0 physical frame bump cursor once on BSP boot (lock order: `FrameAlloc`).
-#[cold]
-pub fn seed_frame_allocator(base: u64, end: u64) {
-    if base == 0 || end <= base {
-        return;
-    }
-    lock_frame_alloc();
-    // SAFETY: Protected by `FRAME_ALLOC_LOCK` (`Acquire`/`Release`); seeds cursor once from validated RAM.
-    unsafe {
-        if FRAME_CUR_PHYS == 0 {
-            FRAME_CUR_PHYS = base;
-            FRAME_END_PHYS = end;
-        }
-    }
-    FRAME_ALLOC_LOCK.store(false, Ordering::Release);
-}
 
 #[inline(never)]
 pub fn alloc_kernel_frame() -> Result<FrameId, KernelErrorCode> {
-    lock_frame_alloc();
-    // SAFETY: Protected by `FRAME_ALLOC_LOCK` (`Acquire`/`Release`); monotonic 4 KiB frame allocation.
-    let res = unsafe {
-        let cur = FRAME_CUR_PHYS;
-        match cur.checked_add(ABI_PAGE_BYTES_U64) {
-            Some(n) if cur != 0 && n <= FRAME_END_PHYS => {
-                FRAME_CUR_PHYS = n;
-                Ok(FrameId(cur))
-            }
-            _ => Err(KernelErrorCode::QuotaExceeded),
-        }
-    };
-    FRAME_ALLOC_LOCK.store(false, Ordering::Release);
-    res
+    alloc_zeroed_frame_for(DOMAIN_STORAGE)
 }
 
 /// Discover Intel VT-d `DMAR`, enforce hardware `GCMD.TE` default-deny DMA, locate PCIe Modern
@@ -214,12 +168,8 @@ pub fn init_vtd_blk_authority(
         .saturating_add(0x1000) as usize;
     let bar_pages = max_off.div_ceil(4096).clamp(1, MAX_BAR_MAP_PAGES);
 
-    let (Ok(dma0), Ok(dma1)) = (alloc_kernel_frame(), alloc_kernel_frame()) else {
-        return 0;
-    };
-    if dma0.0 == IOVA_QUEUE_PAGE || dma1.0 == IOVA_DATA_PAGE {
-        return 0;
-    }
+    // Allocate fresh zeroed DMA frames per grant lifecycle so quiesce/revoke reclaims them cleanly.
+    let (dma0, dma1) = (FrameId(0), FrameId(0));
     if vtd
         .attach_bdf_domain(bdf, VTD_BLK_DOMAIN_ID, &mut alloc_kernel_frame)
         .is_err()
@@ -236,9 +186,7 @@ pub fn init_vtd_blk_authority(
         st.blkdrv_pml4 = blkdrv_pml4;
         st.blkdrv_shm_hhdm = blkdrv_shm_hhdm;
         st.mcfg_seg = seg;
-        st.bus = bus;
-        st.slot = slot;
-        st.func = func;
+        st.bdf = bdf;
         st.bar_phys = bar_phys;
         st.bar_pages = bar_pages;
         st.common_off = common_off;
@@ -288,10 +236,23 @@ pub fn unmap_4k_page(hhdm: u64, pml4: u64, va: u64) -> bool {
 }
 
 #[cold]
+fn free_dma_frames(frames: &mut [FrameId; 2]) {
+    for f in frames.iter_mut() {
+        if f.0 != 0 {
+            let _ = free_and_scrub_frame_for(DOMAIN_STORAGE, *f);
+            *f = FrameId(0);
+        }
+    }
+}
+
+#[cold]
 #[inline(never)]
 fn set_pci_cmd(st: &VtdBlkAuthorityState, set: u16, clear: u16) -> Result<u16, KernelErrorCode> {
     let ecam_r = EcamReadWindow::new(st.hhdm, st.mcfg_seg)?;
-    EcamControlWindow::new(ecam_r).set_command_bits(st.bus, st.slot, st.func, set, clear)
+    let bus = (st.bdf >> 8) as u8;
+    let slot = ((st.bdf >> 3) & 0x1F) as u8;
+    let func = (st.bdf & 0x07) as u8;
+    EcamControlWindow::new(ecam_r).set_command_bits(bus, slot, func, set, clear)
 }
 
 /// Ring 1 `ClosedSyscallOp::DriverGrantBind(BIND)`: scrub DMA, bind VT-d IOVAs, map UC+NX BAR &
@@ -302,27 +263,34 @@ pub fn bind_driver_grant() -> Result<u32, KernelErrorCode> {
     let p = &raw mut AUTH_STATE;
     // SAFETY: Single-BSP CPL0 syscall handler has exclusive access to `AUTH_STATE`.
     let st = unsafe { &mut *p };
-    if !st.discovered {
-        return Err(KernelErrorCode::ResourceNotFound);
-    }
-    if st.quarantined {
+    if !st.discovered || st.quarantined || st.bound || !st.vtd_ready {
         return Err(KernelErrorCode::PermissionDenied);
-    }
-    if st.bound {
-        return Err(KernelErrorCode::ProviderConflict);
     }
     if st.grant_epoch > MAX_DRIVER_RESTARTS {
         st.quarantined = true;
         write_portal_state(st, BLKDRV_STATE_QUARANTINED);
         return Err(KernelErrorCode::PermissionDenied);
     }
-    if !st.vtd_ready {
-        return Err(KernelErrorCode::InternalCorruption);
+    // Allocate 2 fresh zero-scrubbed 4 KiB DMA frames from the reusable Ring 0 frame domain.
+    let mut dma = [FrameId(0); 2];
+    for slot in &mut dma {
+        match alloc_kernel_frame() {
+            Ok(f) => *slot = f,
+            Err(e) => {
+                free_dma_frames(&mut dma);
+                return Err(e);
+            }
+        }
     }
+    if dma[0].0 == IOVA_QUEUE_PAGE || dma[1].0 == IOVA_DATA_PAGE {
+        free_dma_frames(&mut dma);
+        return Err(KernelErrorCode::InvalidField);
+    }
+    st.dma0 = dma[0];
+    st.dma1 = dma[1];
     // SAFETY: `vtd_ready == true` guarantees `st.vtd` was initialized in `init_vtd_blk_authority`.
     let vtd = unsafe { st.vtd.assume_init_mut() };
     for (iova, frame) in [(IOVA_QUEUE_PAGE, st.dma0), (IOVA_DATA_PAGE, st.dma1)] {
-        zero_frame(st.hhdm, frame)?;
         vtd.map_domain_4k(
             VTD_BLK_DOMAIN_ID,
             iova,
@@ -407,6 +375,11 @@ pub fn quiesce_and_revoke_driver_grant() {
             );
         }
     }
+    // Reclaim and zero-scrub DMA frames back to Ring 0 frame domain (zero frame leak!).
+    let mut dma = [st.dma0, st.dma1];
+    free_dma_frames(&mut dma);
+    st.dma0 = FrameId(0);
+    st.dma1 = FrameId(0);
     st.bound = false;
     write_portal_state(st, BLKDRV_STATE_FAULTED);
 }

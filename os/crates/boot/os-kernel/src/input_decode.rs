@@ -4,12 +4,10 @@
 
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use os_abi::console_shm::{
-    SHM_INPUT_RING_CONS_TAIL_OFF, SHM_INPUT_RING_PROD_HEAD_OFF, SHM_INPUT_RING_SLOTS_OFF,
-};
+use os_abi::console_shm::{SHM_INPUT_RING_PROD_HEAD_OFF, SHM_INPUT_RING_SLOTS_OFF};
 use os_abi::constants::{
-    KEY_BACKSPACE, KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_F2, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_RIGHT,
-    KEY_TAB, KEY_UP,
+    KEY_BACKSPACE, KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_F1, KEY_F2, KEY_LEFT, KEY_MOD_CTRL,
+    KEY_MOD_SHIFT, KEY_RIGHT, KEY_TAB, KEY_UP,
 };
 use os_abi::input_abi::{
     KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2, ps2_set1_to_ascii, serial_byte_to_key_event,
@@ -66,6 +64,7 @@ impl InputDecoderState {
             match code {
                 0x48 => (KEY_UP, 0u8),
                 0x50 => (KEY_DOWN, 0u8),
+                0x4B => (KEY_LEFT, 0u8),
                 0x4D => (KEY_RIGHT, 0u8),
                 _ => return None,
             }
@@ -75,6 +74,7 @@ impl InputDecoderState {
                 0x0E => (KEY_BACKSPACE, 0),
                 0x0F => (KEY_TAB, b'\t'),
                 0x1C => (KEY_ENTER, b'\n'),
+                0x3B => (KEY_F1, 0),
                 0x3C => (KEY_F2, 0),
                 _ => {
                     let ascii = ps2_set1_to_ascii(code, self.shift_held)?;
@@ -101,13 +101,14 @@ pub fn serial_byte_to_key(b: u8, focus_gen: u64, tick: u64) -> Option<KeyEventV2
 
 // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
 #[allow(clippy::unnecessary_safety_comment)]
-// SAFETY: Caller guarantees `ring_va` points to a validated HHDM SPSC `InputRing` of power-of-two `slots`.
-unsafe fn push_key_event_ring(ring_va: usize, slots: u32, ev: KeyEventV2) -> bool {
+#[inline(never)]
+// SAFETY: Caller guarantees `ring_va` (Page 2) and `cons_va` (Page 3) point to validated HHDM SPSC `InputRing` endpoints.
+unsafe fn push_key_event_ring(ring_va: usize, cons_va: usize, slots: u32, ev: KeyEventV2) -> bool {
     let mask = slots - 1;
-    // SAFETY: Caller guarantees `ring_va` points to a validated HHDM SPSC `InputRing` of `slots`.
+    // SAFETY: Caller guarantees `ring_va` (Page 2) and `cons_va` (Page 3) are validated HHDM `InputRing` regions.
     unsafe {
         let prod = &*((ring_va + SHM_INPUT_RING_PROD_HEAD_OFF) as *const AtomicU32);
-        let cons = &*((ring_va + SHM_INPUT_RING_CONS_TAIL_OFF) as *const AtomicU32);
+        let cons = &*(cons_va as *const AtomicU32);
         let head = prod.load(Ordering::Relaxed);
         let tail = cons.load(Ordering::Acquire);
         if head.wrapping_sub(tail) >= slots {
@@ -124,12 +125,13 @@ unsafe fn push_key_event_ring(ring_va: usize, slots: u32, ev: KeyEventV2) -> boo
 /// Pump COM1 + PS/2 Set 1 keys into the validated HHDM SPSC `InputRing`.
 ///
 /// # Safety
-/// `ring_va` must point to a validated HHDM-mapped `InputRing` with power-of-two `slots`.
+/// `ring_va` and `cons_va` must point to validated HHDM-mapped `InputRing` pages with power-of-two `slots`.
 // ALLOW_REASON: Satisfy both Clippy `# Safety` doc lint and `REV001_UNSAFE_SAFETY` adjacent `SAFETY:` check on added `unsafe fn`.
 #[allow(clippy::unnecessary_safety_comment)]
-// SAFETY: Caller guarantees `ring_va` points to a validated HHDM-mapped `InputRing` with power-of-two `slots`.
+// SAFETY: Caller guarantees `ring_va` and `cons_va` point to validated HHDM-mapped `InputRing` pages.
 pub unsafe fn pump_shm_input_events(
     ring_va: usize,
+    cons_va: usize,
     slots: u32,
     focus_generation: u64,
     tick_seq: u64,
@@ -142,8 +144,8 @@ pub unsafe fn pump_shm_input_events(
             break;
         };
         if let Some(ev) = serial_byte_to_key(b, focus_generation, tick_seq) {
-            // SAFETY: `ring_va` and `slots` guaranteed valid by caller.
-            if unsafe { push_key_event_ring(ring_va, slots, ev) } {
+            // SAFETY: `ring_va`, `cons_va`, and `slots` guaranteed valid by caller.
+            if unsafe { push_key_event_ring(ring_va, cons_va, slots, ev) } {
                 pushed += 1;
             }
         }
@@ -153,8 +155,8 @@ pub unsafe fn pump_shm_input_events(
             break;
         };
         if let Some(ev) = decoder.decode_ps2_set1(sc, focus_generation, tick_seq) {
-            // SAFETY: `ring_va` and `slots` guaranteed valid by caller.
-            if unsafe { push_key_event_ring(ring_va, slots, ev) } {
+            // SAFETY: `ring_va`, `cons_va`, and `slots` guaranteed valid by caller.
+            if unsafe { push_key_event_ring(ring_va, cons_va, slots, ev) } {
                 pushed += 1;
             }
         }

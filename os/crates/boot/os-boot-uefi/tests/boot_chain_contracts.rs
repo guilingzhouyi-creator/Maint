@@ -309,3 +309,100 @@ fn boot_chain_verifier_validates_sha256_anti_rollback_and_seals_descriptors() {
         Err(KernelErrorCode::InvalidCrc)
     );
 }
+
+#[test]
+fn asymmetric_shm_domains_enforce_ring1_ring2_pte_isolation() {
+    use os_abi::constants::{
+        ABI_PAGE_BYTES_U64, KERN_CONSOLE_SHM_CATALOG_OFF, KERN_CONSOLE_SHM_IDL_REQ_OFF,
+        KERN_CONSOLE_SHM_INPUT_CONS_OFF, KERN_CONSOLE_SHM_INPUT_RING_OFF,
+        KERN_CONSOLE_SHM_IPC_REPLY_OFF, KERN_CONSOLE_SHM_LOCALE_OFF, KERN_CONSOLE_SHM_PEER_OFF,
+        KERN_USER_CONSOLE_SHM_VA,
+    };
+    use os_abi::fast_status::CONSOLE_SHM_CONTROL_DOMAINS;
+
+    let mut sink1 = MockPageSink::new();
+    let mut sink2 = MockPageSink::new();
+    let Ok(mut ptb1) = PageTableBuilder::new(&mut sink1) else {
+        std::process::exit(101);
+    };
+    let Ok(mut ptb2) = PageTableBuilder::new(&mut sink2) else {
+        std::process::exit(101);
+    };
+    let shm_phys = 0x0040_0000u64;
+    for slice in CONSOLE_SHM_CONTROL_DOMAINS {
+        let off = u64::from(slice.page_offset) * ABI_PAGE_BYTES_U64;
+        let bytes = u64::from(slice.page_count) * ABI_PAGE_BYTES_U64;
+        if slice.ring1_perms != 0 {
+            assert!(
+                ptb1.map_range_4k(
+                    KERN_USER_CONSOLE_SHM_VA + off,
+                    shm_phys + off,
+                    bytes,
+                    PagePerms(slice.ring1_perms),
+                )
+                .is_ok()
+            );
+        }
+        if slice.ring2_perms != 0 {
+            assert!(
+                ptb2.map_range_4k(
+                    KERN_USER_CONSOLE_SHM_VA + off,
+                    shm_phys + off,
+                    bytes,
+                    PagePerms(slice.ring2_perms),
+                )
+                .is_ok()
+            );
+        }
+    }
+    let pml4_1 = ptb1.pml4_phys();
+    let pml4_2 = ptb2.pml4_phys();
+
+    let assert_ro = |sink: &MockPageSink, pml4: u64, off: u64| {
+        let pte = lookup_leaf_pte(sink, pml4, KERN_USER_CONSOLE_SHM_VA + off)
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        assert_ne!(pte & PTE_PRESENT, 0);
+        assert_ne!(pte & PTE_USER, 0);
+        assert_ne!(pte & PTE_NX, 0);
+        assert_eq!(pte & PTE_WRITE, 0);
+    };
+    let assert_rw = |sink: &MockPageSink, pml4: u64, off: u64| {
+        let pte = lookup_leaf_pte(sink, pml4, KERN_USER_CONSOLE_SHM_VA + off)
+            .ok()
+            .flatten()
+            .unwrap_or(0);
+        assert_ne!(pte & PTE_PRESENT, 0);
+        assert_ne!(pte & PTE_USER, 0);
+        assert_ne!(pte & PTE_NX, 0);
+        assert_ne!(pte & PTE_WRITE, 0);
+    };
+
+    // Ring 1 (`CR3 #1`): Domain A/C1/C3 RO+NX; Domain B/C2/D RW+NX.
+    assert_ro(&sink1, pml4_1, 0);
+    assert_rw(&sink1, pml4_1, KERN_CONSOLE_SHM_PEER_OFF as u64);
+    assert_ro(&sink1, pml4_1, u64::from(KERN_CONSOLE_SHM_INPUT_RING_OFF));
+    assert_rw(&sink1, pml4_1, KERN_CONSOLE_SHM_INPUT_CONS_OFF as u64);
+    assert_ro(&sink1, pml4_1, u64::from(KERN_CONSOLE_SHM_IDL_REQ_OFF));
+    assert_rw(&sink1, pml4_1, KERN_CONSOLE_SHM_IPC_REPLY_OFF as u64);
+    assert_rw(&sink1, pml4_1, KERN_CONSOLE_SHM_CATALOG_OFF as u64);
+    assert_rw(&sink1, pml4_1, KERN_CONSOLE_SHM_LOCALE_OFF as u64);
+
+    // Ring 2 (`CR3 #2`): Domain B UNMAPPED; Domain A/C1/D RO+NX; Domain C2/C3 RW+NX.
+    assert_ro(&sink2, pml4_2, 0);
+    assert_eq!(
+        lookup_leaf_pte(
+            &sink2,
+            pml4_2,
+            KERN_USER_CONSOLE_SHM_VA + KERN_CONSOLE_SHM_PEER_OFF as u64
+        ),
+        Ok(None)
+    );
+    assert_ro(&sink2, pml4_2, u64::from(KERN_CONSOLE_SHM_INPUT_RING_OFF));
+    assert_rw(&sink2, pml4_2, KERN_CONSOLE_SHM_INPUT_CONS_OFF as u64);
+    assert_rw(&sink2, pml4_2, u64::from(KERN_CONSOLE_SHM_IDL_REQ_OFF));
+    assert_ro(&sink2, pml4_2, KERN_CONSOLE_SHM_IPC_REPLY_OFF as u64);
+    assert_ro(&sink2, pml4_2, KERN_CONSOLE_SHM_CATALOG_OFF as u64);
+    assert_ro(&sink2, pml4_2, KERN_CONSOLE_SHM_LOCALE_OFF as u64);
+}

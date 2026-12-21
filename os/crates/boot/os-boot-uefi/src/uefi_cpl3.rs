@@ -14,13 +14,11 @@ use os_abi::constants::{
     ABI_PAGE_BYTES, DOMAIN_CONSOLE, DOMAIN_GOV, DOMAIN_STORAGE, KERN_CAP_RIGHT_ALL,
     KERN_CONSOLE_SHM_HEARTBEAT_OFF, KERN_CONSOLE_SHM_IDL_BUF_BYTES, KERN_CONSOLE_SHM_IDL_REP_OFF,
     KERN_CONSOLE_SHM_IDL_REQ_OFF, KERN_CONSOLE_SHM_INPUT_RING_OFF, KERN_CONSOLE_SHM_INPUT_SLOTS,
-    KERN_CONSOLE_SHM_SURFACE_OFF, KERN_DRV_BLK_MAX_IMAGE_BYTES, KERN_DRV_BLK_STACK_BASE_VA,
-    KERN_DRV_BLK_STACK_GUARD_VA, KERN_DRV_BLK_STACK_PAGES, KERN_DRV_BLK_STACK_TOP_VA,
-    KERN_HHDM_OFFSET, KERN_RING1_SYSD_MAX_IMAGE_BYTES, KERN_RING1_SYSD_STACK_BASE_VA,
-    KERN_RING1_SYSD_STACK_GUARD_VA, KERN_RING1_SYSD_STACK_PAGES, KERN_RING1_SYSD_STACK_TOP_VA,
-    KERN_USER_CONSOLE_MAX_IMAGE_BYTES, KERN_USER_CONSOLE_SHM_VA, KERN_USER_CONSOLE_STACK_BASE_VA,
-    KERN_USER_CONSOLE_STACK_GUARD_VA, KERN_USER_CONSOLE_STACK_PAGES,
-    KERN_USER_CONSOLE_STACK_TOP_VA, SVC_TIER_MAX, UI_PIXEL_FMT_BGRX8888,
+    KERN_CONSOLE_SHM_SURFACE_OFF, KERN_DRV_BLK_MAX_IMAGE_BYTES, KERN_DRV_BLK_STACK_GUARD_VA,
+    KERN_DRV_BLK_STACK_PAGES, KERN_HHDM_OFFSET, KERN_RING1_SYSD_MAX_IMAGE_BYTES,
+    KERN_RING1_SYSD_STACK_GUARD_VA, KERN_RING1_SYSD_STACK_PAGES, KERN_USER_CONSOLE_MAX_IMAGE_BYTES,
+    KERN_USER_CONSOLE_SHM_VA, KERN_USER_CONSOLE_STACK_GUARD_VA, KERN_USER_CONSOLE_STACK_PAGES,
+    SVC_PRINCIPAL_HUMAN_CLI, SVC_TIER_MAX, UI_PIXEL_FMT_BGRX8888,
 };
 use os_abi::crypto::sha256;
 use os_abi::display_abi::BootFramebufferDescV2;
@@ -80,58 +78,52 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
     const SYSD_PATH: [u16; 17] = ascii_to_utf16z(b"\\EFI\\OS\\SYSD.ELF");
     const BLKDRV_PATH: [u16; 19] = ascii_to_utf16z(b"\\EFI\\OS\\BLKDRV.ELF");
 
-    let console_max_pages = KERN_USER_CONSOLE_MAX_IMAGE_BYTES / ABI_PAGE_BYTES;
-    // SAFETY: Optional measured Ring 2 console binary read from ESP before ExitBootServices.
-    let Ok((con_phys, con_len)) =
-        (unsafe { read_esp_file(image_handle, bs, &CONSOLE_PATH, console_max_pages) })
-    else {
+    let load_opt = |path: &[u16], max_pages: usize| -> Option<(u64, usize, EspPagesGuard)> {
+        // SAFETY: Optional measured CPL3 ELF read from ESP before ExitBootServices.
+        let (phys, len) = unsafe { read_esp_file(image_handle, bs, path, max_pages) }.ok()?;
+        Some((
+            phys,
+            len,
+            EspPagesGuard {
+                bs,
+                phys,
+                pages: max_pages,
+            },
+        ))
+    };
+
+    let Some((con_phys, con_len, _con_guard)) = load_opt(
+        &CONSOLE_PATH,
+        KERN_USER_CONSOLE_MAX_IMAGE_BYTES / ABI_PAGE_BYTES,
+    ) else {
         return Ok(DualCpl3Staged {
             sysd: None,
             console: None,
             blkdrv: None,
         });
     };
-    let _con_guard = EspPagesGuard {
-        bs,
-        phys: con_phys,
-        pages: console_max_pages,
-    };
     // SAFETY: `read_esp_file` populated `con_len` bytes at `con_phys`.
     let con_bytes = unsafe { core::slice::from_raw_parts(con_phys as *const u8, con_len) };
     let con_parsed = parse_and_validate_user_elf64(con_bytes)?;
 
-    let sysd_max_pages = KERN_RING1_SYSD_MAX_IMAGE_BYTES / ABI_PAGE_BYTES;
-    // SAFETY: Optional measured Ring 1 system daemon binary read from ESP before ExitBootServices.
-    let sysd_page_info = unsafe { read_esp_file(image_handle, bs, &SYSD_PATH, sysd_max_pages) };
-    let _sysd_guard = sysd_page_info.ok().map(|(s_phys, _)| EspPagesGuard {
-        bs,
-        phys: s_phys,
-        pages: sysd_max_pages,
-    });
-    let sysd_loaded = match sysd_page_info {
-        Ok((s_phys, s_len)) => {
+    let sysd_opt = load_opt(&SYSD_PATH, KERN_RING1_SYSD_MAX_IMAGE_BYTES / ABI_PAGE_BYTES);
+    let sysd_loaded = match &sysd_opt {
+        Some((s_phys, s_len, _)) => {
             // SAFETY: `read_esp_file` populated `s_len` bytes at `s_phys`.
-            let s_bytes = unsafe { core::slice::from_raw_parts(s_phys as *const u8, s_len) };
+            let s_bytes = unsafe { core::slice::from_raw_parts(*s_phys as *const u8, *s_len) };
             Some((s_bytes, parse_and_validate_sysd_elf64(s_bytes)?))
         }
-        Err(_) => None,
+        None => None,
     };
 
-    let blk_max_pages = KERN_DRV_BLK_MAX_IMAGE_BYTES / ABI_PAGE_BYTES;
-    // SAFETY: Optional isolated CPL3 block driver binary read from ESP before ExitBootServices.
-    let blk_page_info = unsafe { read_esp_file(image_handle, bs, &BLKDRV_PATH, blk_max_pages) };
-    let _blk_guard = blk_page_info.ok().map(|(b_phys, _)| EspPagesGuard {
-        bs,
-        phys: b_phys,
-        pages: blk_max_pages,
-    });
-    let blk_loaded = match blk_page_info {
-        Ok((b_phys, b_len)) => {
+    let blk_opt = load_opt(&BLKDRV_PATH, KERN_DRV_BLK_MAX_IMAGE_BYTES / ABI_PAGE_BYTES);
+    let blk_loaded = match &blk_opt {
+        Some((b_phys, b_len, _)) => {
             // SAFETY: `read_esp_file` populated `b_len` bytes at `b_phys`.
-            let b_bytes = unsafe { core::slice::from_raw_parts(b_phys as *const u8, b_len) };
+            let b_bytes = unsafe { core::slice::from_raw_parts(*b_phys as *const u8, *b_len) };
             Some((b_bytes, parse_and_validate_blkdrv_elf64(b_bytes)?))
         }
-        Err(_) => None,
+        None => None,
     };
 
     let (fb_w, fb_h, fb_stride, px_fmt, surf_bytes, has_gop) = match gop_fb {
@@ -224,7 +216,7 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
         session_rights_mask: KERN_CAP_RIGHT_ALL,
         session_entropy_lo: ent_lo,
         session_entropy_hi: ent_hi,
-        principal_kind: 1,
+        principal_kind: SVC_PRINCIPAL_HUMAN_CLI,
         session_max_tier: SVC_TIER_MAX,
         session_realm: ProcessRealm::UserSession as u8,
         reserved0: 0,
@@ -251,11 +243,9 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
 
     let sysd_desc = if let Some((s_bytes, s_parsed)) = sysd_loaded {
         let s_layout = Cpl3ImageLayout {
-            stack_base_va: KERN_RING1_SYSD_STACK_BASE_VA,
-            stack_top_va: KERN_RING1_SYSD_STACK_TOP_VA,
             stack_guard_va: KERN_RING1_SYSD_STACK_GUARD_VA,
-            stack_pages: KERN_RING1_SYSD_STACK_PAGES,
-            domain_id: u32::from(DOMAIN_GOV),
+            stack_pages: KERN_RING1_SYSD_STACK_PAGES as u16,
+            domain_id: DOMAIN_GOV,
             asid: 1,
             realm: ProcessRealm::GovernanceControl,
             pid: 1,
@@ -272,11 +262,9 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
     };
 
     let con_layout = Cpl3ImageLayout {
-        stack_base_va: KERN_USER_CONSOLE_STACK_BASE_VA,
-        stack_top_va: KERN_USER_CONSOLE_STACK_TOP_VA,
         stack_guard_va: KERN_USER_CONSOLE_STACK_GUARD_VA,
-        stack_pages: KERN_USER_CONSOLE_STACK_PAGES,
-        domain_id: u32::from(DOMAIN_CONSOLE),
+        stack_pages: KERN_USER_CONSOLE_STACK_PAGES as u16,
+        domain_id: DOMAIN_CONSOLE,
         asid: 2,
         realm: ProcessRealm::UserSession,
         pid: 2,
@@ -291,11 +279,9 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
 
     let blkdrv_desc = if let Some((b_bytes, b_parsed)) = blk_loaded {
         let b_layout = Cpl3ImageLayout {
-            stack_base_va: KERN_DRV_BLK_STACK_BASE_VA,
-            stack_top_va: KERN_DRV_BLK_STACK_TOP_VA,
             stack_guard_va: KERN_DRV_BLK_STACK_GUARD_VA,
-            stack_pages: KERN_DRV_BLK_STACK_PAGES,
-            domain_id: u32::from(DOMAIN_STORAGE),
+            stack_pages: KERN_DRV_BLK_STACK_PAGES as u16,
+            domain_id: DOMAIN_STORAGE,
             asid: 3,
             realm: ProcessRealm::DriverHost,
             pid: 3,

@@ -25,13 +25,13 @@ use os_abi::display_geom::encode_pixel_v2;
 use os_abi::pipeline_abi::UserSessionScopeV2;
 use os_console::{ConsoleLoopEvent, InteractiveConsole, rasterize_l0_grid_diff};
 use os_user_rt::{
-    ConsoleShmPortalView, sys_exit_console, sys_idl_channel_call, sys_input_focus_bump,
+    Ring2PortalView, sys_exit_console, sys_idl_channel_call, sys_input_focus_bump,
     sys_power_halt_request, sys_service_bind_channel, sys_surface_commit_batch, sys_wait_notify,
     user_monotonic_ticks,
 };
 
 fn fill_l0_backdrop_and_flush(
-    portal: &mut ConsoleShmPortalView,
+    portal: &mut Ring2PortalView,
     console: &mut InteractiveConsole,
     frame_seq: &mut u64,
 ) {
@@ -81,7 +81,7 @@ fn fill_l0_backdrop_and_flush(
 }
 
 fn flush_l0_dirty_grid(
-    portal: &mut ConsoleShmPortalView,
+    portal: &mut Ring2PortalView,
     console: &mut InteractiveConsole,
     frame_seq: &mut u64,
 ) {
@@ -138,7 +138,7 @@ fn flush_l0_dirty_grid(
 
 fn dispatch_to_ring1_and_stream(
     inv: os_console::console::ParsedIdlInvocation,
-    portal: &mut ConsoleShmPortalView,
+    portal: &mut Ring2PortalView,
     console: &mut InteractiveConsole,
     frame_seq: &mut u64,
 ) {
@@ -224,7 +224,7 @@ pub fn run_user_console(portal_va: u64) -> ! {
     } else {
         KERN_USER_CONSOLE_SHM_VA
     };
-    let Ok(mut portal) = ConsoleShmPortalView::from_user_va(va) else {
+    let Ok(mut portal) = Ring2PortalView::from_user_va(va) else {
         sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
     };
     let hdr = *portal.header();
@@ -235,7 +235,7 @@ pub fn run_user_console(portal_va: u64) -> ! {
 
     // Session scope & catalog projection are strictly provisioned by Ring 1 `SYSD.ELF`.
     let scope = UserSessionScopeV2 {
-        principal_kind: hdr.principal_kind.max(1),
+        principal_kind: hdr.principal_kind,
         max_tier: hdr.session_max_tier,
         session_id: hdr.session_id.max(1),
         max_rights_mask: hdr.session_rights_mask,

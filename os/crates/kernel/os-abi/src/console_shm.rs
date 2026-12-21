@@ -216,21 +216,64 @@ pub const SHM_UPCALL_RING_BYTES: usize = SHM_UPCALL_RING_SLOTS_OFF
         * core::mem::size_of::<crate::upcall_abi::KernelUpcallEventV2>();
 
 const _: () = {
-    assert!(core::mem::size_of::<ConsoleIpcRequestV2>() <= 4096);
-    assert!(core::mem::size_of::<ConsoleIpcReplyV2>() <= 8192);
+    use crate::constants::{
+        KERN_CONSOLE_SHM_CATALOG_OFF, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF,
+        KERN_CONSOLE_SHM_FAST_STATUS_OFF, KERN_CONSOLE_SHM_HEARTBEAT_OFF,
+        KERN_CONSOLE_SHM_IDL_REQ_OFF, KERN_CONSOLE_SHM_INPUT_CONS_OFF,
+        KERN_CONSOLE_SHM_INPUT_RING_OFF, KERN_CONSOLE_SHM_INPUT_SLOTS,
+        KERN_CONSOLE_SHM_IPC_REPLY_OFF, KERN_CONSOLE_SHM_LIVE_TELEM_OFF,
+        KERN_CONSOLE_SHM_LOCALE_BYTES, KERN_CONSOLE_SHM_LOCALE_OFF, KERN_CONSOLE_SHM_PEER_OFF,
+        KERN_CONSOLE_SHM_SURFACE_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
+    };
+    // Page 0 (0..4096): Domain A (Ring 0 RW | Ring 1 RO | Ring 2 RO)
     assert!(
-        crate::constants::KERN_CONSOLE_SHM_DIRTY_BATCH_OFF
-            + core::mem::size_of::<ConsoleDirtyBatchV2>()
-            <= crate::constants::KERN_CONSOLE_SHM_UPCALL_RING_OFF
+        KERN_CONSOLE_SHM_FAST_STATUS_OFF
+            + core::mem::size_of::<crate::fast_status::KernelFastStatusV2>()
+            <= KERN_CONSOLE_SHM_LIVE_TELEM_OFF
     );
     assert!(
-        crate::constants::KERN_CONSOLE_SHM_UPCALL_RING_OFF + SHM_UPCALL_RING_BYTES
-            <= crate::constants::KERN_CONSOLE_SHM_INPUT_RING_OFF as usize
+        KERN_CONSOLE_SHM_LIVE_TELEM_OFF + core::mem::size_of::<ConsoleLiveTelemetryV2>() <= 4_096
+    );
+    // Page 1 (4096..8192): Domain B (Ring 0 RW | Ring 1 RW | Ring 2 UNMAPPED)
+    assert!(KERN_CONSOLE_SHM_PEER_OFF == 4_096);
+    assert!(
+        KERN_CONSOLE_SHM_PEER_OFF + core::mem::size_of::<crate::operation_abi::AuthenticatedPeer>()
+            <= KERN_CONSOLE_SHM_UPCALL_RING_OFF
+    );
+    assert!(KERN_CONSOLE_SHM_UPCALL_RING_OFF + SHM_UPCALL_RING_BYTES <= 8_192);
+    // Page 2 (8192..12288): Domain C1 (Ring 0 RW | Ring 1 RO | Ring 2 RO)
+    assert!(KERN_CONSOLE_SHM_INPUT_RING_OFF as usize == 8_192);
+    assert!(
+        SHM_INPUT_RING_SLOTS_OFF
+            + (KERN_CONSOLE_SHM_INPUT_SLOTS as usize)
+                * core::mem::size_of::<crate::input_abi::KeyEventV2>()
+            <= 4_096
+    );
+    // Page 3 (12288..16384): Domain C2 (Ring 0 RW | Ring 1 RW | Ring 2 RW)
+    assert!(KERN_CONSOLE_SHM_INPUT_CONS_OFF == 12_288);
+    assert!(
+        KERN_CONSOLE_SHM_HEARTBEAT_OFF
+            + core::mem::size_of::<crate::stream_abi::StreamRenderHeartbeatV2>()
+            <= KERN_CONSOLE_SHM_DIRTY_BATCH_OFF
     );
     assert!(
-        crate::constants::KERN_CONSOLE_SHM_CATALOG_OFF
+        KERN_CONSOLE_SHM_DIRTY_BATCH_OFF + core::mem::size_of::<ConsoleDirtyBatchV2>() <= 16_384
+    );
+    // Page 4 (16384..20480): Domain C3 (Ring 0 RW | Ring 1 RO | Ring 2 RW)
+    assert!(KERN_CONSOLE_SHM_IDL_REQ_OFF as usize == 16_384);
+    assert!(core::mem::size_of::<ConsoleIpcRequestV2>() <= 4_096);
+    // Pages 5..15 (20480..65536): Domain D (Ring 0 RW | Ring 1 RW | Ring 2 RO)
+    assert!(KERN_CONSOLE_SHM_IPC_REPLY_OFF == 20_480);
+    assert!(core::mem::size_of::<ConsoleIpcReplyV2>() <= 8_192);
+    assert!(KERN_CONSOLE_SHM_IPC_REPLY_OFF + 8_192 <= KERN_CONSOLE_SHM_CATALOG_OFF);
+    assert!(
+        KERN_CONSOLE_SHM_CATALOG_OFF
             + core::mem::size_of::<crate::catalog_view::CatalogProjectionView<32>>()
-            <= crate::constants::KERN_CONSOLE_SHM_SURFACE_OFF as usize
+            <= KERN_CONSOLE_SHM_LOCALE_OFF
+    );
+    assert!(
+        KERN_CONSOLE_SHM_LOCALE_OFF + KERN_CONSOLE_SHM_LOCALE_BYTES
+            == KERN_CONSOLE_SHM_SURFACE_OFF as usize
     );
 };
 
