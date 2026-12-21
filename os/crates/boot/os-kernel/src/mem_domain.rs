@@ -37,13 +37,15 @@ static mut MEM_DOMAIN: KernelMemoryDomainState = KernelMemoryDomainState {
 };
 
 #[inline(never)]
-fn lock_mem_domain() {
+fn acquire_mem_domain() -> &'static mut KernelMemoryDomainState {
     while MEM_DOMAIN_LOCK
         .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
         .is_err()
     {
         core::hint::spin_loop();
     }
+    // SAFETY: Caller holds `MEM_DOMAIN_LOCK` (`Acquire`) until releasing `MEM_DOMAIN_LOCK`.
+    unsafe { &mut *(&raw mut MEM_DOMAIN) }
 }
 
 /// Seed the reusable Ring 0 physical frame domain once on BSP boot.
@@ -56,9 +58,8 @@ pub fn init_kernel_memory_domains(hhdm: u64, base: u64, end: u64, _total_usable_
     unsafe {
         let st = &mut *(&raw mut MEM_DOMAIN);
         if st.total_pages == 0 {
-            let aligned = (base.saturating_add(ABI_PAGE_BYTES_U64 - 1)) & !(ABI_PAGE_BYTES_U64 - 1);
-            let pages =
-                (((end.saturating_sub(aligned)) / ABI_PAGE_BYTES_U64) as usize).min(POOL_MAX_PAGES);
+            let aligned = (base.saturating_add(4095)) & !4095u64;
+            let pages = (((end.saturating_sub(aligned)) >> 12) as usize).min(POOL_MAX_PAGES);
             let full_words = pages >> 6;
             st.hhdm = hhdm;
             st.base_phys = aligned;
@@ -73,61 +74,48 @@ pub fn init_kernel_memory_domains(hhdm: u64, base: u64, end: u64, _total_usable_
 /// Allocate one zeroed 4 KiB physical frame charged against `domain_id`'s Ring 0 quota in O(1).
 #[inline(never)]
 pub fn alloc_zeroed_frame_for(domain_id: u16) -> Result<FrameId, KernelErrorCode> {
-    lock_mem_domain();
+    let st = acquire_mem_domain();
     let slot = usize::from(domain_id) & 15;
-    // SAFETY: Protected by `MEM_DOMAIN_LOCK`.
-    let res = unsafe {
-        let st = &mut *(&raw mut MEM_DOMAIN);
-        let mut out = Err(KernelErrorCode::QuotaExceeded);
-        if st.total_pages != 0 && st.domain_used[slot] < DOMAIN_PAGE_QUOTA {
-            for (w, word) in st.free_bits.iter_mut().enumerate() {
-                if *word != 0 {
-                    let b = word.trailing_zeros() as usize;
-                    *word &= !(1u64 << b);
-                    st.used_pages = st.used_pages.saturating_add(1);
-                    st.domain_used[slot] = st.domain_used[slot].saturating_add(1);
-                    let idx = (w << 6) | b;
-                    let frame = FrameId(st.base_phys + (idx as u64) * ABI_PAGE_BYTES_U64);
-                    let _ = zero_frame(st.hhdm, frame);
-                    out = Ok(frame);
-                    break;
-                }
+    let mut out = Err(KernelErrorCode::QuotaExceeded);
+    if st.total_pages != 0 && st.domain_used[slot] < DOMAIN_PAGE_QUOTA {
+        for (w, word) in st.free_bits.iter_mut().enumerate() {
+            if *word != 0 {
+                let b = word.trailing_zeros() as usize;
+                *word &= !(1u64 << b);
+                st.used_pages = st.used_pages.saturating_add(1);
+                st.domain_used[slot] = st.domain_used[slot].saturating_add(1);
+                let frame = FrameId(st.base_phys + (((w << 6) | b) as u64) * ABI_PAGE_BYTES_U64);
+                let _ = zero_frame(st.hhdm, frame);
+                out = Ok(frame);
+                break;
             }
         }
-        out
-    };
+    }
     MEM_DOMAIN_LOCK.store(false, Ordering::Release);
-    res
+    out
 }
 
 /// Zero-scrub a 4 KiB physical frame through HHDM, credit `domain_id`, and return it for reuse.
 #[cold]
 pub fn free_and_scrub_frame_for(domain_id: u16, frame: FrameId) -> bool {
-    if frame.0 == 0 || !frame.0.is_multiple_of(ABI_PAGE_BYTES_U64) {
+    if frame.0 == 0 || (frame.0 & 4095) != 0 {
         return false;
     }
-    lock_mem_domain();
+    let st = acquire_mem_domain();
     let slot = usize::from(domain_id) & 15;
-    // SAFETY: Protected by `MEM_DOMAIN_LOCK`; scrubs frame via HHDM before marking free.
-    let ok = unsafe {
-        let st = &mut *(&raw mut MEM_DOMAIN);
-        let idx = (frame.0.wrapping_sub(st.base_phys) / ABI_PAGE_BYTES_U64) as usize;
-        if frame.0 >= st.base_phys && idx < usize::from(st.total_pages) {
-            let w = idx >> 6;
-            let bit = 1u64 << (idx & 63);
-            if (st.free_bits[w] & bit) == 0 {
-                let _ = zero_frame(st.hhdm, frame);
-                st.free_bits[w] |= bit;
-                st.used_pages = st.used_pages.saturating_sub(1);
-                st.domain_used[slot] = st.domain_used[slot].saturating_sub(1);
-                true
-            } else {
-                false
-            }
-        } else {
-            false
+    let idx = (frame.0.wrapping_sub(st.base_phys) >> 12) as usize;
+    let mut ok = false;
+    if frame.0 >= st.base_phys && idx < usize::from(st.total_pages) {
+        let w = idx >> 6;
+        let bit = 1u64 << (idx & 63);
+        if (st.free_bits[w] & bit) == 0 {
+            let _ = zero_frame(st.hhdm, frame);
+            st.free_bits[w] |= bit;
+            st.used_pages = st.used_pages.saturating_sub(1);
+            st.domain_used[slot] = st.domain_used[slot].saturating_sub(1);
+            ok = true;
         }
-    };
+    }
     MEM_DOMAIN_LOCK.store(false, Ordering::Release);
     ok
 }

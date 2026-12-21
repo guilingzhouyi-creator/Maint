@@ -24,7 +24,7 @@ use os_tcb::ipc::{
 };
 
 use crate::console_shm_io::{
-    blit_dirty_batch_from_shm, publish_fast_status, push_shm_upcall_event,
+    blit_dirty_batch_from_shm, has_pending_upcalls, publish_fast_status, push_shm_upcall_event,
     request_needs_live_telemetry, write_live_telemetry,
 };
 use crate::input_decode::{InputDecoderState, pump_shm_input_events};
@@ -287,6 +287,11 @@ pub fn teardown_ring2_terminal(pid: u16) -> bool {
     st.active_channel_id = 0;
     st.active_proc_gen = st.active_proc_gen.saturating_add(1);
     ok
+}
+
+/// Returns `true` iff Ring 1's Domain B `UpcallRing` has pending kernel-published events.
+pub fn has_pending_ring1_upcalls() -> bool {
+    bridge_ref().is_some_and(|st| has_pending_upcalls(st.facts.portal_hhdm_va))
 }
 
 /// Read Ring 2's zero-syscall atomic `StreamRenderHeartbeatV2::render_epoch` via HHDM.

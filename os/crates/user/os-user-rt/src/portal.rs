@@ -17,15 +17,16 @@ use os_abi::catalog_view::CatalogProjectionView;
 use os_abi::compositor_abi::ConsoleShmPortalHeaderV2;
 use os_abi::console_shm::{
     ConsoleDirtyBatchV2, ConsoleIpcReplyV2, ConsoleIpcRequestV2, ConsoleLiveTelemetryV2,
-    SHM_INPUT_RING_PROD_HEAD_OFF, SHM_INPUT_RING_SLOTS_OFF, SHM_UPCALL_RING_CONS_TAIL_OFF,
-    SHM_UPCALL_RING_PROD_HEAD_OFF, SHM_UPCALL_RING_SLOTS_OFF,
+    ConsoleTypedTableReplyV2, SHM_INPUT_RING_PROD_HEAD_OFF, SHM_INPUT_RING_SLOTS_OFF,
+    SHM_UPCALL_RING_CONS_TAIL_OFF, SHM_UPCALL_RING_PROD_HEAD_OFF, SHM_UPCALL_RING_SLOTS_OFF,
 };
 use os_abi::constants::{
     KERN_CONSOLE_SHM_CATALOG_OFF, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF,
     KERN_CONSOLE_SHM_FAST_STATUS_OFF, KERN_CONSOLE_SHM_HEARTBEAT_OFF,
     KERN_CONSOLE_SHM_INPUT_CONS_OFF, KERN_CONSOLE_SHM_IPC_REPLY_OFF,
     KERN_CONSOLE_SHM_LIVE_TELEM_OFF, KERN_CONSOLE_SHM_LOCALE_BYTES, KERN_CONSOLE_SHM_LOCALE_OFF,
-    KERN_CONSOLE_SHM_PEER_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF, KERN_CONSOLE_SHM_UPCALL_SLOTS,
+    KERN_CONSOLE_SHM_PEER_OFF, KERN_CONSOLE_SHM_TYPED_TABLE_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
+    KERN_CONSOLE_SHM_UPCALL_SLOTS,
 };
 use os_abi::display_abi::DirtyRectV2;
 use os_abi::error::KernelErrorCode;
@@ -52,6 +53,7 @@ pub struct Ring1PortalRegions<'a> {
     pub dirty_batch: &'a mut ConsoleDirtyBatchV2,
     pub ipc_req: &'a ConsoleIpcRequestV2,
     pub ipc_reply: &'a mut ConsoleIpcReplyV2,
+    pub typed_table: &'a mut ConsoleTypedTableReplyV2,
     pub catalog: &'a mut CatalogProjectionView<32>,
     pub locale_staging: &'a mut [u8; KERN_CONSOLE_SHM_LOCALE_BYTES],
     pub surface: &'a mut [u32],
@@ -72,6 +74,7 @@ pub struct Ring2PortalRegions<'a> {
     pub dirty_batch: &'a mut ConsoleDirtyBatchV2,
     pub ipc_req: &'a mut ConsoleIpcRequestV2,
     pub ipc_reply: &'a ConsoleIpcReplyV2,
+    pub typed_table: &'a ConsoleTypedTableReplyV2,
     pub catalog: &'a CatalogProjectionView<32>,
     pub locale_bytes: &'a [u8; KERN_CONSOLE_SHM_LOCALE_BYTES],
     pub surface: &'a mut [u32],
@@ -126,6 +129,7 @@ impl PortalInner {
         let dirty_ptr = (base + KERN_CONSOLE_SHM_DIRTY_BATCH_OFF) as *mut ConsoleDirtyBatchV2;
         let req_addr = base + (self.header.idl_req_offset as usize);
         let ipc_rep_addr = base + KERN_CONSOLE_SHM_IPC_REPLY_OFF;
+        let typed_tbl_addr = base + KERN_CONSOLE_SHM_TYPED_TABLE_OFF;
         let cat_addr = base + KERN_CONSOLE_SHM_CATALOG_OFF;
         let loc_addr = base + KERN_CONSOLE_SHM_LOCALE_OFF;
         let surf_ptr = (base + (self.header.surface_offset as usize)) as *mut u32;
@@ -170,6 +174,7 @@ impl PortalInner {
                             dirty_batch: &mut *dirty_ptr,
                             ipc_req: &*(req_addr as *const ConsoleIpcRequestV2),
                             ipc_reply: &mut *(ipc_rep_addr as *mut ConsoleIpcReplyV2),
+                            typed_table: &mut *(typed_tbl_addr as *mut ConsoleTypedTableReplyV2),
                             catalog: &mut *(cat_addr as *mut CatalogProjectionView<32>),
                             locale_staging: &mut *(loc_addr
                                 as *mut [u8; KERN_CONSOLE_SHM_LOCALE_BYTES]),
@@ -202,6 +207,7 @@ impl PortalInner {
                         dirty_batch: &mut *dirty_ptr,
                         ipc_req: &mut *(req_addr as *mut ConsoleIpcRequestV2),
                         ipc_reply: &*(ipc_rep_addr as *const ConsoleIpcReplyV2),
+                        typed_table: &*(typed_tbl_addr as *const ConsoleTypedTableReplyV2),
                         catalog: &*(cat_addr as *const CatalogProjectionView<32>),
                         locale_bytes: &*(loc_addr as *const [u8; KERN_CONSOLE_SHM_LOCALE_BYTES]),
                         surface: core::slice::from_raw_parts_mut(surf_ptr, surf_len),

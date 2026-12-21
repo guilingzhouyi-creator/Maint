@@ -26,7 +26,7 @@ use os_abi::compositor_abi::{
 };
 use os_abi::console_shm::{
     ConsoleLiveTelemetryV2, KERN_USER_EXIT_PORTAL_ERR, KERN_USER_EXIT_SELFCHECK_OK,
-    SYSD_WAKE_IDL_REQUEST, SYSD_WAKE_RING2_EXITED, SYSD_WAKE_RING2_FAULTED,
+    REPLY_KIND_TYPED_TABLE, SYSD_WAKE_IDL_REQUEST, SYSD_WAKE_RING2_EXITED, SYSD_WAKE_RING2_FAULTED,
     SYSD_WAKE_WATCHDOG_TICK,
 };
 use os_abi::constants::{
@@ -389,10 +389,23 @@ pub fn run_sysd(portal_va: u64) -> ! {
                     });
                 }
                 portal.with_regions(|r| {
-                    let _ = state.handle_non_t2_request(&req, peer, telem, now_tick, r.ipc_reply);
-                    if inject_rerender && r.ipc_reply.chunk_count > 0 {
-                        r.ipc_reply.chunks[0].header.flags |= STREAM_FLAG_RERENDER_EPOCH;
-                        r.ipc_reply.chunks[0].header = r.ipc_reply.chunks[0].header.seal();
+                    let _ = state.handle_non_t2_with_typed_table(
+                        &req,
+                        peer,
+                        telem,
+                        now_tick,
+                        &[],
+                        Some(r.typed_table),
+                        r.ipc_reply,
+                    );
+                    if inject_rerender {
+                        if r.ipc_reply.reply_kind == REPLY_KIND_TYPED_TABLE {
+                            r.typed_table.flags |= u32::from(STREAM_FLAG_RERENDER_EPOCH);
+                            r.typed_table.seal_in_place();
+                        } else if r.ipc_reply.chunk_count > 0 {
+                            r.ipc_reply.chunks[0].header.flags |= STREAM_FLAG_RERENDER_EPOCH;
+                            r.ipc_reply.chunks[0].header = r.ipc_reply.chunks[0].header.seal();
+                        }
                     }
                 });
             }

@@ -116,6 +116,18 @@ pub fn blit_dirty_batch_from_shm(
     total_px
 }
 
+/// Returns `true` iff Ring 1's lock-free `UpcallRing` in Domain B has unconsumed events.
+#[inline]
+pub fn has_pending_upcalls(portal_hhdm_va: u64) -> bool {
+    let base = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_UPCALL_RING_OFF as u64) as usize;
+    // SAFETY: Domain B Page 1 (`4224..`) holds initialized SPSC `UpcallRing` atomics under HHDM.
+    unsafe {
+        let prod = &*((base + SHM_UPCALL_RING_PROD_HEAD_OFF) as *const AtomicU32);
+        let cons = &*((base + SHM_UPCALL_RING_CONS_TAIL_OFF) as *const AtomicU32);
+        prod.load(Ordering::Acquire) != cons.load(Ordering::Relaxed)
+    }
+}
+
 /// Lock-free SPSC producer push into SHM `UpcallRing` at `KERN_CONSOLE_SHM_UPCALL_RING_OFF`
 /// (`Acquire` on consumer tail, volatile slot write, `Release` on producer head).
 pub fn push_shm_upcall_event(portal_hhdm_va: u64, seq: u64, mut ev: KernelUpcallEventV2) -> bool {
@@ -214,12 +226,11 @@ pub fn write_live_telemetry(
 }
 
 /// Publish lightweight Domain A seqlock status update without recomputing full 128 B CRC32C.
-#[cold]
 #[inline(never)]
 pub fn publish_fast_status(f: &BridgeInitFacts, tick_seq: u64, ipc_switch_count: u64) {
-    let dyn_used = crate::mem_domain::live_used_pages();
-    let total_committed = f.mem_committed_pages.saturating_add(dyn_used);
-    let total_free = f.mem_total_pages.saturating_sub(total_committed);
+    let total_committed = f
+        .mem_committed_pages
+        .saturating_add(crate::mem_domain::live_used_pages());
     let fast_va = f
         .portal_hhdm_va
         .wrapping_add(KERN_CONSOLE_SHM_FAST_STATUS_OFF as u64);
@@ -229,7 +240,7 @@ pub fn publish_fast_status(f: &BridgeInitFacts, tick_seq: u64, ipc_switch_count:
         policy_epoch: f.policy_epoch,
         mem_committed_pages: total_committed,
         mem_total_pages: f.mem_total_pages,
-        mem_free_pages: total_free,
+        mem_free_pages: f.mem_total_pages.saturating_sub(total_committed),
         ipc_switches: ipc_switch_count,
         ticks_executed: tick_seq,
         active_procs: f.active_procs,

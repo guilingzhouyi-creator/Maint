@@ -4,10 +4,9 @@
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::console_shm::{
     CONSOLE_IPC_FLAG_CANCEL_JOB, CONSOLE_IPC_FLAG_PREVIEW, ConsoleIpcReplyV2, ConsoleIpcRequestV2,
-    ConsoleLiveTelemetryV2,
+    ConsoleLiveTelemetryV2, ConsoleTypedTableReplyV2,
 };
-use os_abi::constants::{IDL_CONTRACT_REQUIRES_APPROVAL, IDL_MSG_FLAG_PREVIEW};
-use os_abi::crypto::Sha256;
+use os_abi::constants::IDL_MSG_FLAG_PREVIEW;
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::IdlResultTableV2;
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, PlanLifecyclePhase, ProcessRealm};
@@ -19,60 +18,15 @@ use os_svc_bus::{
 
 use crate::SysdRuntimeState;
 pub use crate::reply_fmt::{
-    finalize_reply_eof, push_error_reply, push_reply_line, stream_table_into_reply,
+    compute_op_plan_digest, finalize_reply_eof, push_error_reply, push_reply_line,
+    seal_typed_table_reply, stream_table_into_reply, validate_operation_ir,
 };
 use crate::services::{
     IdlCatalogQueryProvider, LiveTelemetryQueryProvider, StorageMountHandler,
     WorkspaceActivateHandler,
 };
 
-fn compute_op_plan_digest(req: &ConsoleIpcRequestV2, wire_args: &[u8]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"OS-RING1-OP-IR-V1");
-    h.update(&req.domain_id.to_le_bytes());
-    h.update(&req.operation_id.to_le_bytes());
-    h.update(&req.schema_fingerprint.to_le_bytes());
-    h.update(wire_args);
-    h.finalize()
-}
-
 impl SysdRuntimeState {
-    /// Unified 6-layer Ring 1 `Operation IR` pre-dispatch validation (L1..L5):
-    /// decode bounds -> contract/schema_fingerprint -> capability/tier/rights/realm -> approval gate -> args quota.
-    fn validate_operation_ir(
-        &self,
-        req: &ConsoleIpcRequestV2,
-        peer: AuthenticatedPeer,
-        is_preview: bool,
-    ) -> Result<(u8, usize), KernelErrorCode> {
-        let wire_len = usize::from(req.wire_len);
-        if req.domain_id == 0 || req.operation_id == 0 || wire_len > req.wire_args.len() {
-            return Err(KernelErrorCode::InvalidField);
-        }
-        let Some(contract) = self.registry.lookup_by_id(req.domain_id, req.operation_id) else {
-            return Err(KernelErrorCode::ToolNotFound);
-        };
-        if req.schema_fingerprint != 0 && req.schema_fingerprint != contract.schema_fingerprint() {
-            return Err(KernelErrorCode::InvalidRequest);
-        }
-        let Some(_realm) = ProcessRealm::from_u8(peer.caller_realm) else {
-            return Err(KernelErrorCode::PermissionDenied);
-        };
-        if peer.session_max_tier < contract.required_tier
-            || (peer.session_rights_mask & contract.required_cap_rights)
-                != contract.required_cap_rights
-        {
-            return Err(KernelErrorCode::PermissionDenied);
-        }
-        if (contract.contract_flags & IDL_CONTRACT_REQUIRES_APPROVAL) != 0 && !is_preview {
-            return Err(KernelErrorCode::ApprovalRequired);
-        }
-        if wire_len > usize::from(contract.max_args_bytes) {
-            return Err(KernelErrorCode::Overrun);
-        }
-        Ok((contract.required_tier, wire_len))
-    }
-
     /// Execute a T0/T1 request via `ServiceHandlerRegistry` -> `QueryProviderRegistry`.
     /// Unknown operations strictly fail closed with `KernelErrorCode::ToolNotFound`.
     pub fn handle_non_t2_request(
@@ -83,7 +37,7 @@ impl SysdRuntimeState {
         now_tick: u64,
         reply: &mut ConsoleIpcReplyV2,
     ) -> bool {
-        self.handle_non_t2_with_manifests(req, peer, telem, now_tick, &[], reply)
+        self.handle_non_t2_with_typed_table(req, peer, telem, now_tick, &[], None, reply)
     }
 
     /// Execute a T0/T1 request with an explicit declarative workspace manifest slice.
@@ -94,6 +48,23 @@ impl SysdRuntimeState {
         telem: ConsoleLiveTelemetryV2,
         now_tick: u64,
         workspaces: &[WorkspaceManifestV2<'_>],
+        reply: &mut ConsoleIpcReplyV2,
+    ) -> bool {
+        self.handle_non_t2_with_typed_table(req, peer, telem, now_tick, workspaces, None, reply)
+    }
+
+    /// Execute a T0/T1 request, writing structured tables directly into `typed_table` (1 CRC32C)
+    /// when provided or falling back to streamed chunks otherwise.
+    // ALLOW_REASON: bare-metal Ring 1 dispatcher borrows disjoint SHM reply slots without heap wrappers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_non_t2_with_typed_table(
+        &mut self,
+        req: &ConsoleIpcRequestV2,
+        peer: AuthenticatedPeer,
+        telem: ConsoleLiveTelemetryV2,
+        now_tick: u64,
+        workspaces: &[WorkspaceManifestV2<'_>],
+        mut typed_table: Option<&mut ConsoleTypedTableReplyV2>,
         reply: &mut ConsoleIpcReplyV2,
     ) -> bool {
         *reply = ConsoleIpcReplyV2::empty();
@@ -109,16 +80,9 @@ impl SysdRuntimeState {
         // 0. Scoped Ring 2 `Ctrl+C` remote cancellation request (`CancelRequested`, same principal only).
         if (req.request_flags & CONSOLE_IPC_FLAG_CANCEL_JOB) != 0 {
             let target_rid = if req.wire_len >= 8 {
-                u64::from_le_bytes([
-                    req.wire_args[0],
-                    req.wire_args[1],
-                    req.wire_args[2],
-                    req.wire_args[3],
-                    req.wire_args[4],
-                    req.wire_args[5],
-                    req.wire_args[6],
-                    req.wire_args[7],
-                ])
+                let mut b = [0u8; 8];
+                b.copy_from_slice(&req.wire_args[..8]);
+                u64::from_le_bytes(b)
             } else {
                 u64::from(req.req_seq)
             };
@@ -159,28 +123,29 @@ impl SysdRuntimeState {
 
         let is_preview =
             (req.request_flags & (CONSOLE_IPC_FLAG_PREVIEW | IDL_MSG_FLAG_PREVIEW)) != 0;
-        let (req_tier, wire_len) = match self.validate_operation_ir(req, peer, is_preview) {
-            Ok(v) => v,
-            Err(err) => {
-                let label = if err == KernelErrorCode::ToolNotFound {
-                    "operation not registered in Ring 1 sysd"
-                } else {
-                    "Operation IR validation rejected request"
-                };
-                push_error_reply(
-                    reply,
-                    req.req_seq,
-                    req.domain_id,
-                    freshness,
-                    render_epoch,
-                    now_tick,
-                    err,
-                    label,
-                );
-                finalize_reply_eof(reply);
-                return false;
-            }
-        };
+        let (req_tier, wire_len) =
+            match validate_operation_ir(&self.registry, req, peer, is_preview) {
+                Ok(v) => v,
+                Err(err) => {
+                    let label = if err == KernelErrorCode::ToolNotFound {
+                        "operation not registered in Ring 1 sysd"
+                    } else {
+                        "Operation IR validation rejected request"
+                    };
+                    push_error_reply(
+                        reply,
+                        req.req_seq,
+                        req.domain_id,
+                        freshness,
+                        render_epoch,
+                        now_tick,
+                        err,
+                        label,
+                    );
+                    finalize_reply_eof(reply);
+                    return false;
+                }
+            };
         let wire_args = &req.wire_args[..wire_len];
 
         // 1. Registered read-only QueryProviderRegistry dispatch.
@@ -204,22 +169,28 @@ impl SysdRuntimeState {
                 policy_epoch,
                 wire_args,
             };
-            let mut tbl = IdlResultTableV2::new("");
+            let mut stack_tbl = IdlResultTableV2::new("");
+            let target_tbl = if let Some(tt) = typed_table.as_deref_mut() {
+                tt.table.reset_with_title_bytes(b"");
+                &mut tt.table
+            } else {
+                &mut stack_tbl
+            };
             match self
                 .query_routes
-                .dispatch(req.domain_id, &qctx, &providers, &mut tbl)
+                .dispatch(req.domain_id, &qctx, &providers, target_tbl)
             {
                 Ok(true) => {
-                    let final_tbl = if !req.pipe_stages.is_empty() {
+                    if !req.pipe_stages.is_empty() {
                         let pipe = Plan9TypedPipeline::from_stage_list(&req.pipe_stages);
                         match pipe.execute_table_with_freshness::<1, 1>(
-                            &tbl,
+                            target_tbl,
                             freshness,
                             None,
                             u32::from(peer.caller_domain_id),
                             policy_epoch,
                         ) {
-                            Ok(filtered) => filtered,
+                            Ok(filtered) => *target_tbl = filtered,
                             Err(err) => {
                                 push_error_reply(
                                     reply,
@@ -235,19 +206,29 @@ impl SysdRuntimeState {
                                 return false;
                             }
                         }
+                    }
+                    if let Some(tt) = typed_table {
+                        seal_typed_table_reply(
+                            reply,
+                            tt,
+                            req.req_seq,
+                            req.domain_id,
+                            freshness,
+                            render_epoch,
+                            0,
+                        );
                     } else {
-                        tbl
-                    };
-                    stream_table_into_reply(
-                        &final_tbl,
-                        req.req_seq,
-                        req.domain_id,
-                        freshness,
-                        render_epoch,
-                        now_tick,
-                        reply,
-                    );
-                    finalize_reply_eof(reply);
+                        stream_table_into_reply(
+                            &stack_tbl,
+                            req.req_seq,
+                            req.domain_id,
+                            freshness,
+                            render_epoch,
+                            now_tick,
+                            reply,
+                        );
+                        finalize_reply_eof(reply);
+                    }
                     return true;
                 }
                 Ok(false) => {}
@@ -343,6 +324,12 @@ impl SysdRuntimeState {
             wire_args,
         };
         let mut out_tbl = IdlResultTableV2::new("");
+        let target_tbl = if let Some(tt) = typed_table.as_deref_mut() {
+            tt.table.reset_with_title_bytes(b"");
+            &mut tt.table
+        } else {
+            &mut out_tbl
+        };
         let dispatch_res = match self.handler_routes.resolve(req.domain_id, req.operation_id) {
             Some(0) => {
                 let mut storage_h = StorageMountHandler {
@@ -351,7 +338,7 @@ impl SysdRuntimeState {
                     schema_fingerprint: req.schema_fingerprint,
                 };
                 storage_h
-                    .handle(&hctx, &mut out_tbl)
+                    .handle(&hctx, target_tbl)
                     .and_then(|opt| opt.ok_or(KernelErrorCode::ToolNotFound))
             }
             Some(1) => {
@@ -364,7 +351,7 @@ impl SysdRuntimeState {
                     telem,
                     schema_fingerprint: req.schema_fingerprint,
                 };
-                ws_h.handle(&hctx, &mut out_tbl)
+                ws_h.handle(&hctx, target_tbl)
                     .and_then(|opt| opt.ok_or(KernelErrorCode::ToolNotFound))
             }
             _ => Err(KernelErrorCode::ToolNotFound),
@@ -381,16 +368,28 @@ impl SysdRuntimeState {
                         now_tick,
                     );
                 }
-                stream_table_into_reply(
-                    &out_tbl,
-                    req.req_seq,
-                    req.domain_id,
-                    freshness,
-                    render_epoch,
-                    now_tick,
-                    reply,
-                );
-                finalize_reply_eof(reply);
+                if let Some(tt) = typed_table {
+                    seal_typed_table_reply(
+                        reply,
+                        tt,
+                        req.req_seq,
+                        req.domain_id,
+                        freshness,
+                        render_epoch,
+                        0,
+                    );
+                } else {
+                    stream_table_into_reply(
+                        &out_tbl,
+                        req.req_seq,
+                        req.domain_id,
+                        freshness,
+                        render_epoch,
+                        now_tick,
+                        reply,
+                    );
+                    finalize_reply_eof(reply);
+                }
                 true
             }
             Ok(ServiceDispatchOutcome::Message { buf, len }) => {

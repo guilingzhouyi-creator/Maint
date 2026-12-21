@@ -17,6 +17,15 @@ pub const CONSOLE_IPC_FLAG_PREVIEW: u16 = 1 << 1;
 /// explicitly selected same-principal job/receipt (`Ctrl+C`).
 pub const CONSOLE_IPC_FLAG_CANCEL_JOB: u16 = 1 << 2;
 
+/// Bit 63 flag passed to `ClosedSyscallOp::UserWaitNotify` to atomically commit staged
+/// `ConsoleDirtyBatchV2` rects before waiting for input (eliminates 1 Ring 2 -> Ring 0 trap/frame).
+pub const KERN_WAIT_FLAG_COMMIT_DIRTY: u64 = 1u64 << 63;
+
+pub use crate::typed_table_reply::{
+    ABI_TYPED_TABLE_REPLY_MAGIC, ConsoleTypedTableReplyV2, REPLY_KIND_STREAM_CHUNKS,
+    REPLY_KIND_TYPED_TABLE,
+};
+
 /// Syscall completion op code returned by CPL3 console to exit back to Ring 0 cleanly.
 pub const KERN_USER_EXIT_SYSCALL_OP: u64 = 0x5E1F_0001;
 /// Reason codes passed in `rdi` to `KERN_USER_EXIT_SYSCALL_OP`.
@@ -121,7 +130,7 @@ pub struct ConsoleIpcReplyV2 {
     pub freshness: u8,
     pub stream_complete: u8,
     pub approval_applied: u8,
-    pub reserved0: u8,
+    pub reply_kind: u8,
     pub render_epoch: u32,
     pub origin_badge: crate::stream_abi::StreamOriginBadge,
     pub chunks: [ConsoleStreamChunkInlineV2; 16],
@@ -143,7 +152,7 @@ impl ConsoleIpcReplyV2 {
             freshness: crate::operation_abi::DataFreshness::Unavailable as u8,
             stream_complete: 1,
             approval_applied: 0,
-            reserved0: 0,
+            reply_kind: REPLY_KIND_STREAM_CHUNKS,
             render_epoch: 1,
             origin_badge: crate::stream_abi::StreamOriginBadge {
                 origin_domain_id: 0,
@@ -223,7 +232,8 @@ const _: () = {
         KERN_CONSOLE_SHM_INPUT_RING_OFF, KERN_CONSOLE_SHM_INPUT_SLOTS,
         KERN_CONSOLE_SHM_IPC_REPLY_OFF, KERN_CONSOLE_SHM_LIVE_TELEM_OFF,
         KERN_CONSOLE_SHM_LOCALE_BYTES, KERN_CONSOLE_SHM_LOCALE_OFF, KERN_CONSOLE_SHM_PEER_OFF,
-        KERN_CONSOLE_SHM_SURFACE_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
+        KERN_CONSOLE_SHM_SURFACE_OFF, KERN_CONSOLE_SHM_TYPED_TABLE_OFF,
+        KERN_CONSOLE_SHM_UPCALL_RING_OFF,
     };
     // Page 0 (0..4096): Domain A (Ring 0 RW | Ring 1 RO | Ring 2 RO)
     assert!(
@@ -264,8 +274,14 @@ const _: () = {
     assert!(core::mem::size_of::<ConsoleIpcRequestV2>() <= 4_096);
     // Pages 5..15 (20480..65536): Domain D (Ring 0 RW | Ring 1 RW | Ring 2 RO)
     assert!(KERN_CONSOLE_SHM_IPC_REPLY_OFF == 20_480);
-    assert!(core::mem::size_of::<ConsoleIpcReplyV2>() <= 8_192);
-    assert!(KERN_CONSOLE_SHM_IPC_REPLY_OFF + 8_192 <= KERN_CONSOLE_SHM_CATALOG_OFF);
+    assert!(
+        KERN_CONSOLE_SHM_IPC_REPLY_OFF + core::mem::size_of::<ConsoleIpcReplyV2>()
+            <= KERN_CONSOLE_SHM_TYPED_TABLE_OFF
+    );
+    assert!(
+        KERN_CONSOLE_SHM_TYPED_TABLE_OFF + core::mem::size_of::<ConsoleTypedTableReplyV2>()
+            <= KERN_CONSOLE_SHM_CATALOG_OFF
+    );
     assert!(
         KERN_CONSOLE_SHM_CATALOG_OFF
             + core::mem::size_of::<crate::catalog_view::CatalogProjectionView<32>>()

@@ -2,13 +2,64 @@
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, `<= 450` lines).
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
-use os_abi::console_shm::{ConsoleIpcReplyV2, ConsoleStreamChunkInlineV2};
+use os_abi::console_shm::{
+    ConsoleIpcReplyV2, ConsoleIpcRequestV2, ConsoleStreamChunkInlineV2, ConsoleTypedTableReplyV2,
+    REPLY_KIND_TYPED_TABLE,
+};
+use os_abi::constants::IDL_CONTRACT_REQUIRES_APPROVAL;
+use os_abi::crypto::Sha256;
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::IdlResultTableV2;
-use os_abi::operation_abi::{DataFreshness, ProcessRealm};
+use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, ProcessRealm};
 use os_abi::stream_abi::{
     STREAM_FLAG_EOF, STREAM_FLAG_FIRST, StreamBackpressureMode, StreamChunkHeaderV2,
 };
+use os_svc_bus::IdlSchemaRegistry;
+
+pub fn compute_op_plan_digest(req: &ConsoleIpcRequestV2, wire_args: &[u8]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"OS-RING1-OP-IR-V1");
+    h.update(&req.domain_id.to_le_bytes());
+    h.update(&req.operation_id.to_le_bytes());
+    h.update(&req.schema_fingerprint.to_le_bytes());
+    h.update(wire_args);
+    h.finalize()
+}
+
+/// Unified 6-layer Ring 1 `Operation IR` pre-dispatch validation (L1..L5):
+/// decode bounds -> contract/schema_fingerprint -> capability/tier/rights/realm -> approval gate -> args quota.
+pub fn validate_operation_ir(
+    registry: &IdlSchemaRegistry<64>,
+    req: &ConsoleIpcRequestV2,
+    peer: AuthenticatedPeer,
+    is_preview: bool,
+) -> Result<(u8, usize), KernelErrorCode> {
+    let wire_len = usize::from(req.wire_len);
+    if req.domain_id == 0 || req.operation_id == 0 || wire_len > req.wire_args.len() {
+        return Err(KernelErrorCode::InvalidField);
+    }
+    let Some(contract) = registry.lookup_by_id(req.domain_id, req.operation_id) else {
+        return Err(KernelErrorCode::ToolNotFound);
+    };
+    if req.schema_fingerprint != 0 && req.schema_fingerprint != contract.schema_fingerprint() {
+        return Err(KernelErrorCode::InvalidRequest);
+    }
+    let Some(_realm) = ProcessRealm::from_u8(peer.caller_realm) else {
+        return Err(KernelErrorCode::PermissionDenied);
+    };
+    if peer.session_max_tier < contract.required_tier
+        || (peer.session_rights_mask & contract.required_cap_rights) != contract.required_cap_rights
+    {
+        return Err(KernelErrorCode::PermissionDenied);
+    }
+    if (contract.contract_flags & IDL_CONTRACT_REQUIRES_APPROVAL) != 0 && !is_preview {
+        return Err(KernelErrorCode::ApprovalRequired);
+    }
+    if wire_len > usize::from(contract.max_args_bytes) {
+        return Err(KernelErrorCode::Overrun);
+    }
+    Ok((contract.required_tier, wire_len))
+}
 
 pub fn push_reply_line(
     reply: &mut ConsoleIpcReplyV2,
@@ -57,6 +108,36 @@ pub fn finalize_reply_eof(reply: &mut ConsoleIpcReplyV2) {
         last.header.flags |= STREAM_FLAG_EOF;
         last.header = last.header.seal();
     }
+    reply.stream_complete = 1;
+}
+
+/// Seal a populated Domain D [`ConsoleTypedTableReplyV2`] with ONE CRC32C pass and switch
+/// `reply.reply_kind = REPLY_KIND_TYPED_TABLE` (zero Ring 1 ASCII table formatting).
+pub fn seal_typed_table_reply(
+    reply: &mut ConsoleIpcReplyV2,
+    dst: &mut ConsoleTypedTableReplyV2,
+    req_seq: u32,
+    domain_id: u16,
+    freshness: DataFreshness,
+    render_epoch: u32,
+    flags: u32,
+) {
+    dst.status = 0;
+    dst.req_seq = req_seq;
+    dst.domain_id = domain_id;
+    dst.freshness = freshness as u8;
+    dst.render_epoch = render_epoch;
+    dst.flags = flags;
+    dst.origin_badge = os_abi::stream_abi::StreamOriginBadge::new(
+        domain_id,
+        ProcessRealm::GovernanceControl,
+        freshness,
+        0,
+    );
+    dst.seal_in_place();
+    reply.status = 0;
+    reply.chunk_count = 0;
+    reply.reply_kind = REPLY_KIND_TYPED_TABLE;
     reply.stream_complete = 1;
 }
 

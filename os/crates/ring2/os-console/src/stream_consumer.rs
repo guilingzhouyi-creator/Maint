@@ -170,6 +170,31 @@ impl StreamOutputConsumer {
         })
     }
 
+    /// Synchronize local render epoch for a single-CRC32C typed table reply, honoring
+    /// Ring 1 watchdog rerender requests identically to streamed chunks.
+    pub fn accept_typed_table_epoch(
+        &mut self,
+        render_epoch: u32,
+        flags: u32,
+        hb: Option<&StreamRenderHeartbeatV2>,
+    ) -> bool {
+        let mut rerender = false;
+        if let Some(h) = hb
+            && self.check_watchdog_epoch(h).is_some()
+        {
+            rerender = true;
+        }
+        let is_token = (flags & u32::from(STREAM_FLAG_RERENDER_EPOCH)) != 0;
+        if is_token || render_epoch > self.local_render_epoch {
+            self.local_render_epoch = render_epoch.max(self.local_render_epoch);
+            self.rerenders_executed = self.rerenders_executed.saturating_add(1);
+            rerender = true;
+        }
+        self.last_chunk_seq = self.last_chunk_seq.saturating_add(1);
+        self.chunks_consumed_total = self.chunks_consumed_total.saturating_add(1);
+        rerender
+    }
+
     /// Record a completed L0 framebuffer commit to shared [`StreamRenderHeartbeatV2`] (0 syscalls).
     pub fn record_frame_commit(&self, hb: &StreamRenderHeartbeatV2, now_tick: u64, frame_seq: u64) {
         hb.record_commit(

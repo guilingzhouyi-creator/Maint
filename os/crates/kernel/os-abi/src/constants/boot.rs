@@ -124,7 +124,8 @@ pub const KERN_CONSOLE_SHM_IDL_REQ_OFF: u32 = 16_384;
 /// Pages 5..15 (`0x5000..0x10000`, Domain D: R0 RW | R1 RW | R2 RO) — Reply + Catalog + Optional Locale.
 pub const KERN_CONSOLE_SHM_IDL_REP_OFF: u32 = 20_480;
 pub const KERN_CONSOLE_SHM_IPC_REPLY_OFF: usize = 20_480;
-pub const KERN_CONSOLE_SHM_CATALOG_OFF: usize = 28_672;
+pub const KERN_CONSOLE_SHM_TYPED_TABLE_OFF: usize = 24_576;
+pub const KERN_CONSOLE_SHM_CATALOG_OFF: usize = 32_768;
 pub const KERN_CONSOLE_SHM_LOCALE_OFF: usize = 57_344;
 pub const KERN_CONSOLE_SHM_LOCALE_BYTES: usize = 8_192;
 pub const KERN_CONSOLE_SHM_IDL_BUF_BYTES: u32 = 4_096;

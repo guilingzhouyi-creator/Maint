@@ -12,6 +12,7 @@ use os_abi::compositor_abi::InitUserProcessDescV2;
 use os_abi::constants::KERN_USER_RFLAGS_IRQ_ENABLED;
 use os_abi::operation_abi::ProcessRealm;
 use os_arch_x86_64::cpu::{PerCpuArea, USER_CS_SEL, USER_DS_SEL, write_cr3_with_pcid};
+use os_arch_x86_64::mm::pcid::{INVPCID_TYPE_SINGLE_CTX, invpcid_hw};
 use os_arch_x86_64::trap::{TRAP_VECTOR_SYSCALL_SWITCH, TrapFrame};
 
 pub const MAX_CPL3_SLOTS: usize = 8;
@@ -57,6 +58,7 @@ pub const EMPTY_SLOT: Cpl3ProcessSlot = Cpl3ProcessSlot {
 pub struct Cpl3ProcessTable<const N: usize = MAX_CPL3_SLOTS> {
     pub active: bool,
     pub pcid_enabled: bool,
+    pub invpcid_enabled: bool,
     pub flush_slot_mask: u8,
     pub active_slot: usize,
     pub kernel_pml4_phys: u64,
@@ -74,6 +76,7 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         Self {
             active: false,
             pcid_enabled: false,
+            invpcid_enabled: false,
             flush_slot_mask: 0,
             active_slot: SLOT_SYSD,
             kernel_pml4_phys: 0,
@@ -132,7 +135,13 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         // `CR4.PCIDE` was activated by `enable_cpu_security_and_pat` whenever `self.pcid_enabled` is true.
         unsafe {
             let pcid = if self.pcid_enabled { target.asid } else { 0 };
-            write_cr3_with_pcid(target.pml4_phys, pcid, self.pcid_enabled && no_flush);
+            let preserve_tlb = if self.pcid_enabled && !no_flush && self.invpcid_enabled {
+                let _ = invpcid_hw(INVPCID_TYPE_SINGLE_CTX, pcid, 0);
+                true
+            } else {
+                self.pcid_enabled && no_flush
+            };
+            write_cr3_with_pcid(target.pml4_phys, pcid, preserve_tlb);
         }
         *frame = self.saved_frames[next_slot];
         if wake_rax != WAKE_KEEP_RAX {

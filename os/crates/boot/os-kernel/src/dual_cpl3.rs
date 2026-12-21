@@ -10,8 +10,8 @@ use os_abi::blkdrv_shm::{
 };
 use os_abi::compositor_abi::InitUserProcessDescV2;
 use os_abi::console_shm::{
-    KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_SYSCALL_OP, SYSD_WAKE_DRIVER_FAULT,
-    SYSD_WAKE_IDL_REQUEST, SYSD_WAKE_RING2_EXITED, SYSD_WAKE_RING2_FAULTED,
+    KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_SYSCALL_OP, KERN_WAIT_FLAG_COMMIT_DIRTY,
+    SYSD_WAKE_DRIVER_FAULT, SYSD_WAKE_IDL_REQUEST, SYSD_WAKE_RING2_EXITED, SYSD_WAKE_RING2_FAULTED,
     SYSD_WAKE_WATCHDOG_TICK,
 };
 use os_abi::constants::{
@@ -55,13 +55,14 @@ pub unsafe fn prepare_dual_cpl3(
     {
         return false;
     }
-    let pcid_enabled = CpuFeatures::detect().has_pcid();
+    let feats = CpuFeatures::detect();
     let ptr = &raw mut PROC_TABLE;
     // SAFETY: Single-BSP initialization prior to entering CPL3 (`PROC_TABLE` starts zeroed in `.bss`).
     unsafe {
         let st = &mut *ptr;
         st.active = true;
-        st.pcid_enabled = pcid_enabled;
+        st.pcid_enabled = feats.has_pcid();
+        st.invpcid_enabled = feats.has_invpcid();
         st.flush_slot_mask = 0b111;
         st.active_slot = SLOT_SYSD;
         st.kernel_pml4_phys = kernel_pml4_phys;
@@ -124,6 +125,16 @@ fn maybe_log_watchdog_rerender(st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>) {
     if !st.logged_watchdog_ok && console_bridge::read_heartbeat_render_epoch() >= 2 {
         st.logged_watchdog_ok = true;
         Uart16550::com1().write_str(KERN_TAG_KERNEL_WATCHDOG_RERENDER_OK);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn exit_to_kernel_start(k_pml4: u64, code: u64) {
+    // SAFETY: Restoring validated kernel higher-half PML4 at CPL0 and returning cleanly to `_start`.
+    unsafe {
+        write_cr3_with_pcid(k_pml4, 0, false);
+        signal_cpl3_selftest_complete(code);
     }
 }
 
@@ -229,11 +240,7 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
                 return true;
             }
             Uart16550::com1().write_str(KERN_TAG_SYSD_HALT_AUTHORIZED);
-            // SAFETY: Restoring kernel CR3 and signaling clean return to `_start`.
-            unsafe {
-                write_cr3_with_pcid(st.kernel_pml4_phys, 0, false);
-                signal_cpl3_selftest_complete(KERN_USER_EXIT_POWER_HALT);
-            }
+            exit_to_kernel_start(st.kernel_pml4_phys, KERN_USER_EXIT_POWER_HALT);
             return true;
         }
         if st.active_slot == SLOT_CONSOLE {
@@ -248,11 +255,7 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
             st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_DRIVER_FAULT, percpu);
             return true;
         }
-        // SAFETY: Ring 1 `SYSD.ELF` requested clean completion; restore kernel CR3.
-        unsafe {
-            write_cr3_with_pcid(st.kernel_pml4_phys, 0, false);
-            signal_cpl3_selftest_complete(frame.rdi);
-        }
+        exit_to_kernel_start(st.kernel_pml4_phys, frame.rdi);
         return true;
     }
 
@@ -327,10 +330,15 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
                 st.switch_to_slot(frame, SLOT_SYSD, 0, percpu);
             }
             _ => {
+                if (frame.rdi & KERN_WAIT_FLAG_COMMIT_DIRTY) != 0 {
+                    let _ = console_bridge::handle_surface_commit(u64::MAX);
+                }
                 maybe_log_watchdog_rerender(st);
                 let pushed = pump_or_halt_input();
                 st.ring2_wait_polls = st.ring2_wait_polls.wrapping_add(1);
-                if pushed == 0 && (st.ring2_wait_polls & 0x0F) == 0 {
+                if console_bridge::has_pending_ring1_upcalls()
+                    || (pushed == 0 && (st.ring2_wait_polls & 0x3F) == 0)
+                {
                     frame.rax = 0;
                     st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_WATCHDOG_TICK, percpu);
                 } else {

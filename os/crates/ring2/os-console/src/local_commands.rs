@@ -45,6 +45,12 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         }
     }
 
+    /// Record last command execution outcome for prompt status coloring.
+    #[inline]
+    pub fn set_last_cmd_ok(&mut self, ok: bool) {
+        self.last_cmd_ok = ok;
+    }
+
     /// Finish active remote stream job and paint a fresh live interactive prompt row.
     pub fn finish_stream_and_prompt(&mut self, exit_code: i32) {
         self.last_cmd_ok = exit_code == 0;
