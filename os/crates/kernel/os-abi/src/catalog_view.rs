@@ -31,6 +31,7 @@ pub struct CatalogProjectionEntry {
     pub summary: [u8; IDL_SUMMARY_BYTES],
     pub summary_len: u8,
     pub param_count: u8,
+    pub hints_base: u16,
     pub params: [IdlParamSpecV2; IDL_MAX_PARAMS],
 }
 
@@ -54,6 +55,7 @@ impl CatalogProjectionEntry {
             summary: [0; IDL_SUMMARY_BYTES],
             summary_len: 0,
             param_count: 0,
+            hints_base: 0,
             params: [const { IdlParamSpecV2::empty() }; IDL_MAX_PARAMS],
         }
     }
@@ -77,6 +79,7 @@ impl CatalogProjectionEntry {
             summary: c.summary,
             summary_len: c.summary_len,
             param_count: c.param_count,
+            hints_base: 0,
             params: c.params,
         }
     }
@@ -117,6 +120,8 @@ pub struct CatalogProjectionView<const CAP: usize = 32> {
     name_index: NameBucketIndex128,
     count: usize,
     catalog_epoch: u64,
+    hints_used: u16,
+    hints_pool: [u8; 512],
     entries: [CatalogProjectionEntry; CAP],
 }
 
@@ -127,6 +132,7 @@ impl<const CAP: usize> Default for CatalogProjectionView<CAP> {
 }
 
 impl<const CAP: usize> CatalogProjectionView<CAP> {
+    #[inline(always)]
     #[must_use]
     pub const fn new() -> Self {
         assert!(CAP > 0 && CAP <= 64);
@@ -139,6 +145,8 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
             name_index: NameBucketIndex128::new(),
             count: 0,
             catalog_epoch: 1,
+            hints_used: 0,
+            hints_pool: [0; 512],
             entries: [const { CatalogProjectionEntry::empty() }; CAP],
         }
     }
@@ -152,6 +160,8 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
         self.name_index.clear();
         self.count = 0;
         self.catalog_epoch = next_epoch.max(1);
+        self.hints_used = 0;
+        self.hints_pool.fill(0);
     }
 
     #[must_use]
@@ -187,6 +197,55 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
         self.name_index.insert(slot, nb);
         self.count += 1;
         Ok(slot)
+    }
+
+    /// Project a contract directly, packing any declarative parameter value hints into the
+    /// shared zero-heap `hints_pool` without inflating per-entry footprint.
+    pub fn push_contract(
+        &mut self,
+        c: &IdlOpContractV2,
+        entry_state: CatalogEntryState,
+    ) -> Result<usize, KernelErrorCode> {
+        let mut entry = CatalogProjectionEntry::from_contract(c, entry_state);
+        let base = usize::from(self.hints_used);
+        let mut rel = 0usize;
+        let pcount = usize::from(entry.param_count).min(IDL_MAX_PARAMS);
+        for p in &mut entry.params[..pcount] {
+            let h = c.param_value_hints(p).as_bytes();
+            if h.is_empty() {
+                p.hints_off = 0;
+                p.hints_len = 0;
+                continue;
+            }
+            let dst = base.saturating_add(rel);
+            if rel <= usize::from(u8::MAX) && dst.saturating_add(h.len()) <= self.hints_pool.len() {
+                self.hints_pool[dst..dst + h.len()].copy_from_slice(h);
+                p.hints_off = rel as u8;
+                p.hints_len = h.len() as u8;
+                rel += h.len();
+            } else {
+                p.hints_off = 0;
+                p.hints_len = 0;
+            }
+        }
+        if rel > 0 {
+            entry.hints_base = base as u16;
+            self.hints_used = (base + rel) as u16;
+        }
+        self.push(entry)
+    }
+
+    #[must_use]
+    pub fn param_value_hints(&self, entry: &CatalogProjectionEntry, p: &IdlParamSpecV2) -> &str {
+        if p.hints_len == 0 {
+            return "";
+        }
+        let start = usize::from(entry.hints_base).saturating_add(usize::from(p.hints_off));
+        let end = start.saturating_add(usize::from(p.hints_len));
+        self.hints_pool
+            .get(start..end)
+            .and_then(|s| core::str::from_utf8(s).ok())
+            .unwrap_or("")
     }
 
     #[must_use]

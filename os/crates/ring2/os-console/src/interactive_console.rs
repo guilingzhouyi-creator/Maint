@@ -24,13 +24,12 @@ use os_abi::input_abi::{KeyActionV2, KeyEventV2};
 use os_abi::pipe_stage_abi::PipeStageList;
 use os_abi::pipeline_abi::UserSessionScopeV2;
 use os_abi::stream_abi::RenderFrameBudget;
-use os_abi::utf8::str_from_fixed;
 use os_user_procmgr::UserProcessManager;
 
-use crate::console::MAX_CONSOLE_LINE_BYTES;
 use crate::console_history::ConsoleHistory;
 use crate::draft_drawer::{ActiveDrawer, DraftState};
 use crate::headless_session::ConsoleLoopEvent;
+use crate::param_complete::{CompletionKind, compute_schema_completion};
 use crate::scrollback::ScrollbackRing;
 use crate::stream_consumer::StreamOutputConsumer;
 use crate::syntax_predict::{PredictionViewMode, compute_predictions};
@@ -152,7 +151,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.draft.clear();
         self.predict_mode = PredictionViewMode::Inline;
         self.listview_drawn_rows = 0;
-        self.history = ConsoleHistory::new();
+        self.history.clear();
         self.history_nav = None;
         self.scrollback.clear();
         self.scroll_offset = 0;
@@ -206,17 +205,34 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
 
     fn refresh_candidate_drawer(&mut self) {
         if self.predict_mode == PredictionViewMode::ListView && self.draft.len > 0 {
-            let pred = compute_predictions(
+            let plan = compute_schema_completion(
                 self.draft.as_str(),
                 &self.catalog,
-                &self.history,
                 self.principal_max_tier,
                 self.held_rights,
+                false,
             );
-            self.draft.open_candidates(&pred);
+            self.draft.open_completion_plan(&plan);
         } else if matches!(self.draft.drawer, ActiveDrawer::CandidateList { .. }) {
             self.draft.drawer = ActiveDrawer::None;
         }
+    }
+
+    /// Process one [`os_abi::pointer_abi::PointerEventV2`] (mouse scroll wheel -> 3 lines/detent).
+    pub fn feed_pointer_event(
+        &mut self,
+        ev: os_abi::pointer_abi::PointerEventV2,
+    ) -> ConsoleLoopEvent {
+        if ev.validate().is_err() {
+            return ConsoleLoopEvent::NoOp;
+        }
+        if ev.focus_generation != 0 && ev.focus_generation < self.focus_generation {
+            return ConsoleLoopEvent::NoOp;
+        }
+        if ev.wheel_v != 0 && self.scroll_by_delta(ev.wheel_v.saturating_mul(3)) {
+            return ConsoleLoopEvent::Edited;
+        }
+        ConsoleLoopEvent::NoOp
     }
 
     /// Process one [`KeyEventV2`] inside unprivileged Ring 2 (zero supervisor authority).
@@ -324,14 +340,30 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             if self.draft.len == 0 {
                 return ConsoleLoopEvent::NoOp;
             }
-            let pred = compute_predictions(
+            let plan = compute_schema_completion(
                 self.draft.as_str(),
                 &self.catalog,
-                &self.history,
                 self.principal_max_tier,
                 self.held_rights,
+                false,
             );
-            let n = self.draft.append_suffix(pred.ghost_suffix());
+            let pred = if plan.kind == CompletionKind::Verb {
+                compute_predictions(
+                    self.draft.as_str(),
+                    &self.catalog,
+                    &self.history,
+                    self.principal_max_tier,
+                    self.held_rights,
+                )
+            } else {
+                crate::syntax_predict::PredictionResult::empty()
+            };
+            let ghost = if !pred.ghost_suffix().is_empty() {
+                pred.ghost_suffix()
+            } else {
+                plan.ghost_suffix()
+            };
+            let n = self.draft.append_suffix(ghost);
             if n > 0 {
                 self.refresh_candidate_drawer();
                 self.redraw_active_prompt();
@@ -354,29 +386,37 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             return ConsoleLoopEvent::Edited;
         }
         if ev.keycode == KEY_TAB {
-            let mut indices = [0u8; 16];
-            let mut lcp = [0u8; 48];
-            let mut copy = [0u8; MAX_CONSOLE_LINE_BYTES];
-            let plen = self.draft.len;
-            copy[..plen].copy_from_slice(&self.draft.buf[..plen]);
-            let prefix = core::str::from_utf8(&copy[..plen]).unwrap_or("");
-            let (n, lcp_len) = self.catalog.complete_with_lcp(
-                prefix,
+            let plan = compute_schema_completion(
+                self.draft.as_str(),
+                &self.catalog,
                 self.principal_max_tier,
                 self.held_rights,
-                &mut indices,
-                &mut lcp,
+                true,
             );
+            let n = usize::from(plan.match_count);
             if n == 1 {
-                let _ = self.draft.set_text(str_from_fixed(&lcp, lcp_len));
+                let _ = self.draft.replace_token(
+                    usize::from(plan.replace_start),
+                    plan.lcp_str(),
+                    plan.unique_append_space,
+                );
                 self.draft.drawer = ActiveDrawer::None;
+                self.predict_mode = PredictionViewMode::Inline;
                 self.redraw_active_prompt();
             } else if n > 1 {
-                if lcp_len > self.draft.len {
-                    let _ = self.draft.set_text(str_from_fixed(&lcp, lcp_len));
+                let tok_len = self
+                    .draft
+                    .len
+                    .saturating_sub(usize::from(plan.replace_start));
+                if usize::from(plan.lcp_len) > tok_len {
+                    let _ = self.draft.replace_token(
+                        usize::from(plan.replace_start),
+                        plan.lcp_str(),
+                        false,
+                    );
                 }
                 self.predict_mode = PredictionViewMode::ListView;
-                self.refresh_candidate_drawer();
+                self.draft.open_completion_plan(&plan);
                 self.redraw_active_prompt();
             }
             return ConsoleLoopEvent::Completed(n);

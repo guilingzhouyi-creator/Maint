@@ -27,7 +27,8 @@ pub use glyph_atlas::{
 };
 pub use pipeline::{
     CompositorEngine, CompositorStatsSnapshot, FocusLeaseTable, RasterGridParams,
-    TextSurfaceRasterizer, rasterize_approval_card_overlay, rasterize_soa_grid_diff,
+    TextSurfaceRasterizer, rasterize_approval_card_band, rasterize_approval_card_overlay,
+    rasterize_soa_grid_diff,
 };
 pub use scene::LayerScene;
 pub use trusted_attention::{

@@ -369,3 +369,47 @@ pub fn rasterize_scrollbar_band(
         height: (y1 - y0) as u16,
     })
 }
+
+/// Fill an erased UI region (e.g., previously visible scrollbar track) with `PAL_BG` inside the band.
+// ALLOW_REASON: bare-metal band eraser passes scalar geometry without heap wrappers.
+#[allow(clippy::too_many_arguments)]
+pub fn erase_rect_band(
+    rect: DirtyRectV2,
+    band_y_origin: u16,
+    band_height_px: u16,
+    fb_width: u16,
+    fb_height: u16,
+    fb_stride: usize,
+    pixel_format: u16,
+    theme: ClientPaletteV2,
+    pixels: &mut [u32],
+) -> Option<DirtyRectV2> {
+    let c = rect.clip(fb_width, fb_height);
+    if c.is_empty() || band_height_px == 0 {
+        return None;
+    }
+    let band_y0 = usize::from(band_y_origin);
+    let band_y1 = band_y0
+        .saturating_add(usize::from(band_height_px))
+        .min(usize::from(fb_height));
+    let y0 = usize::from(c.y).max(band_y0);
+    let y1 = (usize::from(c.y) + usize::from(c.height)).min(band_y1);
+    if y0 >= y1 {
+        return None;
+    }
+    let rx = usize::from(c.x);
+    let rw = usize::from(c.width);
+    let bg_px = encode_pixel_v2(theme.colors[PAL_BG as usize], pixel_format);
+    for y in y0..y1 {
+        let off = (y - band_y0) * fb_stride + rx;
+        if let Some(dst) = pixels.get_mut(off..off + rw) {
+            dst.fill(bg_px);
+        }
+    }
+    Some(DirtyRectV2 {
+        x: c.x,
+        y: y0 as u16,
+        width: c.width,
+        height: (y1 - y0) as u16,
+    })
+}

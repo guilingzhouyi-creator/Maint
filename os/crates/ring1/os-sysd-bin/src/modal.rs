@@ -13,7 +13,8 @@ use os_abi::native_bus::ApprovalAuthority;
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, ProcessRealm};
 use os_svc_bus::{ApprovedActionBinding, ServiceDispatchOutcome, T2ActionExecutorPort};
 use os_svc_compositor::{
-    ApprovalKeyOutcome, ApprovalPromptSpec, ApprovalPromptView, rasterize_approval_card_overlay,
+    ApprovalKeyOutcome, ApprovalPromptSpec, ApprovalPromptView, rasterize_approval_card_band,
+    rasterize_approval_card_overlay,
 };
 use os_svc_governance::StageApprovalSpec;
 use os_user_rt::{
@@ -26,6 +27,45 @@ use crate::dispatch::{finalize_reply_eof, push_reply_line};
 use crate::services::PowerHaltT2Executor;
 
 impl SysdRuntimeState {
+    /// Construct `SysdRuntimeState` directly on caller's stack without a 2x MIR return-slot copy.
+    #[inline(always)]
+    pub fn with_empty<R>(f: impl FnOnce(&mut Self) -> R) -> R {
+        let mut this = Self {
+            registry: os_svc_bus::IdlSchemaRegistry::new(),
+            query_routes: os_svc_bus::QueryProviderRegistry::new(),
+            handler_routes: os_svc_bus::ServiceHandlerRegistry::new(),
+            t2_routes: os_svc_bus::T2ActionExecutorRegistry::new(),
+            proc_loop: os_svc_procmgr::ProcMgrLoop::new(),
+            dev_loop: os_svc_devmgr::DevMgrLoop::new(),
+            gov_loop: os_svc_governance::GovAuditLoop::new(),
+            compositor: os_svc_compositor::CompositorEngine::new(),
+            color_pipeline: os_svc_compositor::TrustedColorPipeline::from_preset(
+                os_abi::color_abi::ConsoleThemePreset::SlateDark,
+            ),
+            overlay: os_svc_compositor::ApprovalCardOverlay::new(),
+            approvals: os_svc_governance::Ring1ApprovalChannel::new(),
+            watchdog: os_svc_governance::RenderLivenessWatchdog::new(
+                os_svc_governance::RenderWatchdogConfig {
+                    l1_stall_ticks: 500_000_000,
+                    l2_stall_ticks: 1_500_000_000,
+                    l3_stall_ticks: 5_000_000_000,
+                    max_consecutive_l2: 2,
+                },
+            ),
+            volumes: os_svc_storage::MemoryVolumeTable::new(),
+            receipts: os_svc_bus::OperationReceiptLedger::new(),
+            stream_ring: os_svc_bus::OutputStreamRing::new(
+                os_abi::stream_abi::StreamBackpressureMode::DropOldestWithGapMarker,
+            ),
+            focus_gen: 1,
+            frame_seq: 0,
+            nonce_counter: 1,
+            upcalls_drained: 0,
+            observed_l0_frames: 0,
+        };
+        f(&mut this)
+    }
+
     fn derive_hw_nonce(&mut self, lo: u32, hi: u32, tick: u64) -> [u8; 16] {
         self.nonce_counter = self.nonce_counter.saturating_add(1);
         let mut h = Sha256::new();
@@ -145,9 +185,9 @@ impl SysdRuntimeState {
             let trusted = self.color_pipeline.trusted_palette();
             let stride = hdr.fb_stride_pixels as usize;
             if (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_BAND_STAGING) != 0 {
-                // Band-staged mode (512 KiB L2-hot surface): tile 50% dim veil across bands,
-                // then rasterize centered 520x112 approval card in one single band (`112 <= 128`).
-                let band_h = hdr.surface_band_height_px().max(112).min(fb_h);
+                // Band-staged mode (256 KiB = 64 px L2-hot surface): composite dim veil +
+                // centered 520x112 approval card seamlessly in one single top-to-bottom band pass!
+                let band_h = hdr.surface_band_height_px().max(16).min(fb_h);
                 let veil_px = dim_pixel_half(encode_pixel_v2(
                     self.color_pipeline.client_palette().color(PAL_BG),
                     hdr.pixel_format,
@@ -160,6 +200,16 @@ impl SysdRuntimeState {
                     portal.with_regions(|r| {
                         let lim = fill_len.min(r.surface.len());
                         r.surface[..lim].fill(veil_px);
+                        let _ = rasterize_approval_card_band(
+                            r.surface,
+                            stride,
+                            card,
+                            y,
+                            cur_h,
+                            hdr.pixel_format,
+                            trusted,
+                            summary,
+                        );
                     });
                     let n = portal.stage_band_dirty_rects(
                         &[DirtyRectV2 {
@@ -174,24 +224,6 @@ impl SysdRuntimeState {
                     let _ = sys_surface_commit_batch(n, self.frame_seq);
                     y = y.saturating_add(cur_h);
                 }
-                let local_card = DirtyRectV2 {
-                    x: card.x,
-                    y: 0,
-                    width: card.width,
-                    height: card.height,
-                };
-                portal.with_regions(|r| {
-                    let _ = rasterize_approval_card_overlay(
-                        r.surface,
-                        stride,
-                        local_card,
-                        hdr.pixel_format,
-                        trusted,
-                        summary,
-                    );
-                });
-                let n = portal.stage_band_dirty_rects(&[card], card.y, self.frame_seq);
-                let _ = sys_surface_commit_batch(n, self.frame_seq);
             } else {
                 portal.with_regions(|r| {
                     let _ = self

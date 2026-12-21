@@ -18,18 +18,19 @@ use os_abi::constants::{
 };
 use os_abi::thread_abi::TaskPlacementClass;
 use os_abi::topology::{CPU_CORE_FLAG_ONLINE, CoreTopologyTable, CpuCoreDescV2};
+use os_arch_x86_64::X86_64Arch;
 use os_arch_x86_64::acpi::AcpiDiscoveryReport;
 use os_arch_x86_64::apic::{LapicIpiKind, build_ap_trampoline_page};
 use os_arch_x86_64::cpu::{CpuFeatures, classify_core_type};
 use os_arch_x86_64::mm::pcid::{INVPCID_TYPE_INDIVIDUAL_ADDR, invpcid_hw};
 use os_arch_x86_64::paging::invalidate_page;
-use os_arch_x86_64::{Uart16550, X86_64Arch};
 use os_tcb::sched::{
     PerCpuRunQueue, TlbShootdownAck, TlbShootdownBatcher, TopologySmpScheduler, VSpaceActiveMask,
 };
 
 use crate::arch_bringup::{
-    MAX_SMP_CPUS, boot_lapic, cpu_kstack_top, current_cpu_id, init_ap_cpu_hardware, read_cr3_phys,
+    MAX_SMP_CPUS, boot_lapic, cpu_kstack_top, current_cpu_id, init_ap_cpu_hardware, log_com1,
+    read_cr3_phys,
 };
 use crate::vtd_blk::{alloc_kernel_frame, map_4k_with_alloc, unmap_4k_page};
 
@@ -42,6 +43,7 @@ const PHASE_STEAL_WORK: u32 = 3;
 const PHASE_PARKED: u32 = 4;
 
 static AP_ONLINE_MASK: AtomicU64 = AtomicU64::new(0);
+static BSP_FEATURES_BITS: AtomicU64 = AtomicU64::new(0);
 static SMP_PHASE: AtomicU32 = AtomicU32::new(0);
 static SMP_AP_ACK: AtomicU32 = AtomicU32::new(0);
 static TLB_SHOOTDOWN_ACK: TlbShootdownAck = TlbShootdownAck::new();
@@ -109,7 +111,7 @@ fn sample_cpu_id_and_type(logical_id: u16, has_hybrid: bool) -> (u32, u8) {
 #[cold]
 extern "sysv64" fn ap_rust_entry(cpu_id: u32) -> ! {
     let idx = (cpu_id as usize).min(MAX_SMP_CPUS - 1);
-    let features = CpuFeatures::detect();
+    let features = CpuFeatures::from_bits(BSP_FEATURES_BITS.load(Ordering::Acquire));
     // SAFETY: AP `idx` exclusively initializes its own GDT/TSS/PerCpuArea, IDT, and Local APIC.
     if !unsafe { init_ap_cpu_hardware(idx, features) } {
         loop {
@@ -177,6 +179,7 @@ extern "sysv64" fn ap_rust_entry(cpu_id: u32) -> ! {
 }
 
 #[cold]
+#[inline(never)]
 fn map_kpage(hhdm: u64, pml4: u64, va: u64, frame: FrameId, perms: PagePerms) -> bool {
     map_4k_with_alloc(hhdm, pml4, va, frame, perms, false).is_ok()
 }
@@ -204,6 +207,7 @@ pub fn bringup_smp_and_verify(
     acpi: &AcpiDiscoveryReport,
     arch: &mut X86_64Arch,
 ) -> CoreTopologyTable<MAX_SMP_CPUS> {
+    BSP_FEATURES_BITS.store(bsp_features.bits(), Ordering::Release);
     let (bsp_apic_id, bsp_core_type) = sample_cpu_id_and_type(0, bsp_features.has_hybrid());
     CPU_APIC_IDS[0].store(bsp_apic_id, Ordering::Relaxed);
     CPU_CORE_TYPES[0].store(bsp_core_type, Ordering::Relaxed);
@@ -251,8 +255,7 @@ pub fn bringup_smp_and_verify(
                 spin_delay_tsc(10_000_000);
             }
             let bit = 1u64 << logical_id;
-            let mut up = false;
-            for _ in 0..2u8 {
+            'sipi: for _ in 0..2u8 {
                 // SAFETY: Intel SDM SIPI launch targeting validated `< 1 MiB` trampoline page.
                 unsafe {
                     lapic.send_ipi(
@@ -264,17 +267,11 @@ pub fn bringup_smp_and_verify(
                 }
                 for _ in 0..15_000_000u32 {
                     if (AP_ONLINE_MASK.load(Ordering::Acquire) & bit) != 0 {
-                        up = true;
-                        break;
+                        online_cpus += 1;
+                        break 'sipi;
                     }
                     core::hint::spin_loop();
                 }
-                if up {
-                    break;
-                }
-            }
-            if up {
-                online_cpus += 1;
             }
         }
         let _ = unmap_4k_page(hhdm, kernel_pml4, tramp_phys);
@@ -283,13 +280,12 @@ pub fn bringup_smp_and_verify(
     if online_cpus < 2 {
         return table;
     }
-    let serial = Uart16550::com1();
-    serial.write_str(KERN_TAG_KERNEL_SMP_AP_ONLINE_OK);
+    log_com1(KERN_TAG_KERNEL_SMP_AP_ONLINE_OK);
     if verify_cross_cpu_tlb_shootdown(hhdm, kernel_pml4, arch) {
-        serial.write_str(KERN_TAG_KERNEL_TLB_SHOOTDOWN_OK);
+        log_com1(KERN_TAG_KERNEL_TLB_SHOOTDOWN_OK);
     }
     if verify_cross_cpu_hybrid_steal(&table) {
-        serial.write_str(KERN_TAG_KERNEL_SMP_STEAL_OK);
+        log_com1(KERN_TAG_KERNEL_SMP_STEAL_OK);
     }
     SMP_PHASE.store(PHASE_PARKED, Ordering::Release);
     table

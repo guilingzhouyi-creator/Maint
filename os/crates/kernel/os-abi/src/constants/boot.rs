@@ -48,10 +48,10 @@ pub const KERN_HW_CAP_ALL: u32 = 0x1F;
 /// Canonical 4 KiB page granularity & kernel stack/RFLAGS constants (zero scattered literals).
 pub const ABI_PAGE_BYTES: usize = 4096;
 pub const ABI_PAGE_BYTES_U64: u64 = 4096;
-/// Compact boot page-table pool (`64 x 4 KiB = 256 KiB`; actual 4-PML4 usage ~32 pages, ~2x headroom).
-pub const KERN_BOOT_PT_POOL_PAGES: usize = 64;
-/// L2-cache-hot Domain E staging band height (`128 px` = 8 text rows = `512 KiB` @ 1024px stride).
-pub const KERN_CONSOLE_SHM_BAND_MAX_HEIGHT_PX: u32 = 128;
+/// Compact boot page-table pool (`48 x 4 KiB = 192 KiB`; actual 4-PML4 usage ~32 pages, +50% headroom).
+pub const KERN_BOOT_PT_POOL_PAGES: usize = 48;
+/// L2-cache-hot Domain E staging band height (`64 px` = 4 text rows = `256 KiB` @ 1024px stride).
+pub const KERN_CONSOLE_SHM_BAND_MAX_HEIGHT_PX: u32 = 64;
 pub const KERN_KSTACK_SYSCALL_BYTES: usize = 8_192;
 pub const KERN_KSTACK_IST_BYTES: usize = 4096;
 pub const KERN_USER_RFLAGS_DEFAULT: u64 = 0x0002;
@@ -75,7 +75,7 @@ pub const KERN_RING1_SYSD_BASE_VA: u64 = 0x0000_0080_0020_0000;
 pub const KERN_RING1_SYSD_MAX_IMAGE_BYTES: usize = 512 * 1024;
 pub const KERN_RING1_SYSD_STACK_GUARD_VA: u64 = 0x0000_0080_0038_0000;
 pub const KERN_RING1_SYSD_STACK_BASE_VA: u64 = 0x0000_0080_0038_1000;
-pub const KERN_RING1_SYSD_STACK_PAGES: usize = 36;
+pub const KERN_RING1_SYSD_STACK_PAGES: usize = 24;
 pub const KERN_RING1_SYSD_STACK_TOP_VA: u64 =
     KERN_RING1_SYSD_STACK_BASE_VA + (KERN_RING1_SYSD_STACK_PAGES as u64 * ABI_PAGE_BYTES_U64) - 16;
 /// Ring 1 exclusive private governance/Layer-2 backing pages (strictly UNMAPPED in Ring 2 PML4 #2).
@@ -87,7 +87,7 @@ pub const KERN_USER_CONSOLE_BASE_VA: u64 = 0x0000_0080_0040_0000;
 pub const KERN_USER_CONSOLE_MAX_IMAGE_BYTES: usize = 512 * 1024;
 pub const KERN_USER_CONSOLE_STACK_GUARD_VA: u64 = 0x0000_0080_0060_0000;
 pub const KERN_USER_CONSOLE_STACK_BASE_VA: u64 = 0x0000_0080_0060_1000;
-pub const KERN_USER_CONSOLE_STACK_PAGES: usize = 44;
+pub const KERN_USER_CONSOLE_STACK_PAGES: usize = 30;
 pub const KERN_USER_CONSOLE_STACK_TOP_VA: u64 = KERN_USER_CONSOLE_STACK_BASE_VA
     + (KERN_USER_CONSOLE_STACK_PAGES as u64 * ABI_PAGE_BYTES_U64)
     - 16;
@@ -115,11 +115,15 @@ pub const KERN_CONSOLE_SHM_LIVE_TELEM_OFF: usize = 256;
 pub const KERN_CONSOLE_SHM_PEER_OFF: usize = 4_096;
 pub const KERN_CONSOLE_SHM_UPCALL_RING_OFF: usize = 4_224;
 pub const KERN_CONSOLE_SHM_UPCALL_SLOTS: usize = 16;
-/// Page 2 (`0x2000..0x3000`, Domain C1: R0 RW | R1 RO | R2 RO) — producer head + 64 KeyEventV2 slots.
+/// Page 2 (`0x2000..0x3000`, Domain C1: R0 RW | R1 RO | R2 RO) — KeyEventV2 + PointerEventV2 SPSC rings.
 pub const KERN_CONSOLE_SHM_INPUT_RING_OFF: u32 = 8_192;
 pub const KERN_CONSOLE_SHM_INPUT_SLOTS: u16 = 64;
-/// Page 3 (`0x3000..0x4000`, Domain C2: R0 RW | R1 RW | R2 RW) — cons_tail + Heartbeat + DirtyBatch.
+/// PointerRing producer head + 32 x 32 B `PointerEventV2` slots inside Page 2 free tail (0 extra RAM!).
+pub const KERN_CONSOLE_SHM_POINTER_RING_OFF: usize = 8_192 + 2_304;
+pub const KERN_CONSOLE_SHM_POINTER_SLOTS: usize = 32;
+/// Page 3 (`0x3000..0x4000`, Domain C2: R0 RW | R1 RW | R2 RW) — cons_tails + Heartbeat + DirtyBatch.
 pub const KERN_CONSOLE_SHM_INPUT_CONS_OFF: usize = 12_288;
+pub const KERN_CONSOLE_SHM_POINTER_CONS_OFF: usize = 12_292;
 pub const KERN_CONSOLE_SHM_HEARTBEAT_OFF: usize = 12_352;
 pub const KERN_CONSOLE_SHM_DIRTY_BATCH_OFF: usize = 12_416;
 pub const KERN_CONSOLE_SHM_MAX_DIRTY_RECTS: usize = 48;

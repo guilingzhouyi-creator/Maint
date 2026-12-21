@@ -80,6 +80,13 @@ static mut TIMER_LAPIC_INIT: u32 = 0;
 static mut TIMER_ARMED: bool = false;
 static mut TIMER_IDLE_BACKOFF: bool = false;
 
+/// Emit a kernel serial diagnostic tag on COM1 via one shared cold stub (saves per-site stack setup).
+#[cold]
+#[inline(never)]
+pub fn log_com1(msg: &str) {
+    Uart16550::com1().write_str(msg);
+}
+
 /// Returns `true` iff the hardware LAPIC preemption timer is currently armed.
 #[inline]
 pub fn is_timer_armed() -> bool {
@@ -115,13 +122,13 @@ pub fn cpu_kstack_top(cpu_id: usize) -> u64 {
     base + (KERN_KSTACK_SYSCALL_BYTES as u64)
 }
 
-/// Return a copy of the validated Local APIC handle initialized at boot.
-pub fn boot_lapic() -> Option<LocalApic> {
+/// Return a reference to the validated Local APIC handle initialized at boot.
+pub fn boot_lapic() -> Option<&'static LocalApic> {
     let ready = &raw const BOOT_LAPIC_READY;
     // SAFETY: `BOOT_LAPIC` is written once on BSP before APs start and never mutated afterward.
     unsafe {
         if *ready {
-            Some(*(&raw const BOOT_LAPIC).cast::<LocalApic>())
+            Some(&*(&raw const BOOT_LAPIC).cast::<LocalApic>())
         } else {
             None
         }
@@ -142,8 +149,7 @@ pub unsafe fn init_cpu_local_hardware(cpu_id: usize, cr3_phys: u64, features: Cp
         return false;
     }
     let rsp0 = cpu_kstack_top(cpu_id);
-    let ist_stride = KERN_KSTACK_IST_BYTES as u64;
-    let off = (cpu_id as u64) * ist_stride + ist_stride;
+    let off = ((cpu_id + 1) as u64) * (KERN_KSTACK_IST_BYTES as u64);
     let ist1 = (&raw const CPU_IST1_DF_STACKS as u64) + off;
     let ist2 = (&raw const CPU_IST2_NMI_STACKS as u64) + off;
     let ist3 = (&raw const CPU_IST3_MC_STACKS as u64) + off;
@@ -228,12 +234,11 @@ fn baremetal_syscall_handler(frame: &mut TrapFrame) {
 }
 
 #[cold]
-#[inline(never)]
-fn write_hex_u64(serial: &Uart16550, v: u64) {
-    serial.write_byte(b'0');
-    serial.write_byte(b'x');
-    for i in (0..16).rev() {
-        let n = ((v >> (i * 4)) & 0xF) as u8;
+fn write_hex_u64(serial: &Uart16550, mut v: u64) {
+    log_com1(" 0x");
+    for _ in 0..16 {
+        let n = ((v >> 60) & 0xF) as u8;
+        v <<= 4;
         serial.write_byte(if n < 10 { b'0' + n } else { b'A' + (n - 10) });
     }
 }
@@ -288,12 +293,11 @@ fn unhandled_trap_halt(frame: &TrapFrame) -> ! {
     unsafe {
         asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
     }
-    serial.write_str(KERN_TAG_KERNEL_TRAP_UNHANDLED);
+    log_com1(KERN_TAG_KERNEL_TRAP_UNHANDLED);
     for val in [frame.vector, frame.error_code, frame.rip, frame.rsp, cr2] {
-        serial.write_byte(b' ');
         write_hex_u64(&serial, val);
     }
-    serial.write_str("\r\n");
+    log_com1("\r\n");
     loop {
         // SAFETY: Halting CPU on unexpected early hardware fault at CPL0.
         unsafe {
@@ -380,23 +384,29 @@ pub unsafe fn launch_dual_cpl3(
     sysd_desc: &InitUserProcessDescV2,
     console_desc: &InitUserProcessDescV2,
     blkdrv_desc: Option<&InitUserProcessDescV2>,
+    features: CpuFeatures,
 ) -> u64 {
     let kernel_pml4 = read_cr3_phys();
     // SAFETY: BSP (CPU 0) transition to audited Multi-CPL3 page tables.
     unsafe {
         let percpu = &mut *(&raw mut PERCPU_AREAS).cast::<PerCpuArea>();
-        if !dual_cpl3::prepare_dual_cpl3(kernel_pml4, sysd_desc, console_desc, blkdrv_desc, percpu)
-        {
+        if !dual_cpl3::prepare_dual_cpl3(
+            kernel_pml4,
+            sysd_desc,
+            console_desc,
+            blkdrv_desc,
+            features,
+            percpu,
+        ) {
             return u64::MAX;
         }
-        let init_pcid = if CpuFeatures::detect().has_pcid() {
+        let init_pcid = if features.has_pcid() {
             sysd_desc.asid.max(1)
         } else {
             0
         };
         write_cr3_with_pcid(sysd_desc.page_table_root_phys, init_pcid, false);
-        if BOOT_LAPIC_READY {
-            let lapic = &*(&raw const BOOT_LAPIC).cast::<LocalApic>();
+        if let Some(lapic) = boot_lapic() {
             TIMER_ARMED = true;
             if !TIMER_USE_TSC_DEADLINE
                 || lapic
@@ -419,9 +429,8 @@ pub unsafe fn launch_dual_cpl3(
             sysd_desc.shm_portal_vaddr,
         );
         TIMER_ARMED = false;
-        if BOOT_LAPIC_READY {
-            let _ = (&*(&raw const BOOT_LAPIC).cast::<LocalApic>())
-                .configure_timer(LapicTimerConfig::Disarmed);
+        if let Some(lapic) = boot_lapic() {
+            let _ = lapic.configure_timer(LapicTimerConfig::Disarmed);
         }
         dual_cpl3::finish_dual_cpl3(percpu);
         exit_reason

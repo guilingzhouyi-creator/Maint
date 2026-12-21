@@ -56,6 +56,7 @@ pub mod input_abi;
 pub mod ipc;
 pub mod lease;
 pub mod locale_abi;
+mod locale_messages;
 pub mod lockfree;
 pub mod mpsc_ring;
 pub mod name_index;
@@ -67,6 +68,7 @@ pub mod passthrough_abi;
 pub mod pipe_stage_abi;
 pub mod pipeline_abi;
 mod plan_fsm;
+pub mod pointer_abi;
 pub mod policy;
 pub mod policy_desc;
 pub mod procmgr_abi;
@@ -215,10 +217,12 @@ pub use locale_abi::{
     ABI_LOCALE_PACK_MAGIC, Ascii8x16FontAtlas, BinaryLocalePackView, EnglishDefaultLocale,
     FontAtlasPort, LOCALE_ENTRY_BYTES, LOCALE_HEADER_BYTES, LOCALE_MAX_ENTRIES,
     LOCALE_PACK_VERSION, LocaleCatalogPort, LocaleEntryV1, LocaleMessageId, LocalePackHeaderV1,
-    LocalePackStagingPort, MSG_ERR_INVALID_SYNTAX, MSG_ERR_MISSING_FLAG, MSG_ERR_SHELL_META,
-    MSG_ERR_UNKNOWN_FLAG, MSG_ERR_UNKNOWN_VERB, MSG_F1_DEFAULT_HELP, MSG_HELP_TITLE,
-    MSG_OVERFLOW_WARN, MSG_STATUS_HINTS, MSG_WATCHDOG_RERENDER, OverlayLocaleCatalog,
-    ShmLocaleStagingBuffer, encode_locale_pack_v1, english_default_message,
+    LocalePackStagingPort, MSG_ERR_DUPLICATE_FLAG, MSG_ERR_INVALID_SYNTAX, MSG_ERR_INVALID_VALUE,
+    MSG_ERR_LINE_TOO_LONG, MSG_ERR_MISSING_FLAG, MSG_ERR_MISSING_VALUE, MSG_ERR_OUT_OF_RANGE,
+    MSG_ERR_SHELL_META, MSG_ERR_TRAILING_ARGS, MSG_ERR_UNKNOWN_FLAG, MSG_ERR_UNKNOWN_VERB,
+    MSG_F1_DEFAULT_HELP, MSG_HELP_TITLE, MSG_OVERFLOW_WARN, MSG_STATUS_HINTS,
+    MSG_WATCHDOG_RERENDER, OverlayLocaleCatalog, ShmLocaleStagingBuffer, encode_locale_pack_v1,
+    english_default_message,
 };
 pub use lockfree::{AtomicBitPool64, CachePadded, SeqLockWords};
 pub use mpsc_ring::{MPSC_MAX_CAPACITY, MpscBatchRingV2, MpscEnqueueOutcome};
@@ -238,6 +242,13 @@ pub use page_grant::{PageGrantDescV2, UntypedDescV2};
 pub use passthrough_abi::{DmaWindowTable, DriverPassthroughGrantV2, PassthroughMode};
 pub use pipe_stage_abi::{MAX_SELECT_COLS, PipeStageList, PipeStageSpec};
 pub use pipeline_abi::{PipeCmpOp, PipeStageOpKind, UserJobStateV2, UserSessionScopeV2};
+pub use pointer_abi::{
+    INPUT_CAP_ALL, INPUT_CAP_KEYBOARD, INPUT_CAP_MULTI_TOUCH, INPUT_CAP_POINTER_ABS,
+    INPUT_CAP_POINTER_REL, INPUT_CAP_WHEEL_H, INPUT_CAP_WHEEL_V, MultiPointerMode,
+    PS2_MOUSE_DEFAULT_DEVICE_UID, PTR_BTN_ALL, PTR_BTN_LEFT, PTR_BTN_MIDDLE, PTR_BTN_RIGHT,
+    PTR_BTN_SIDE4, PTR_BTN_SIDE5, PTR_FLAG_ALL, PTR_FLAG_COALESCED, PTR_FLAG_HIGH_RES_WHEEL,
+    PTR_FLAG_RELATIVE, PointerEventKind, PointerEventV2, PointerSeatRole,
+};
 pub use policy::{
     BudgetContextDescV2, PrincipalCeilingV2, StaticNamespaceBindingV2, StaticUriPrefixV2,
 };

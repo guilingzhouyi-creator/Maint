@@ -6,7 +6,14 @@ use os_abi::error::KernelErrorCode;
 use os_abi::procmgr_abi::ProcControlPort;
 
 use crate::orchestrator::DriverOrchestrator;
-use crate::orchestrator_types::DevicePowerState;
+use crate::orchestrator_types::{DevicePowerState, DeviceSlotRecord};
+
+pub(crate) const UID_LUT_EMPTY: u8 = u8::MAX;
+
+#[inline(always)]
+pub(crate) const fn uid_hash64(uid: u32) -> usize {
+    ((uid.wrapping_mul(0x9E37_79B1)) >> 26) as usize & 63
+}
 
 #[inline]
 pub(crate) fn find_class_mgr(
@@ -24,6 +31,69 @@ pub(crate) fn find_class_mgr(
 }
 
 impl<const N: usize> DriverOrchestrator<N> {
+    #[inline]
+    #[must_use]
+    pub fn find_slot(&self, device_uid: u32) -> Option<usize> {
+        if device_uid == 0 || self.occupied_mask == 0 {
+            return None;
+        }
+        let start = uid_hash64(device_uid);
+        for step in 0..64usize {
+            let s = self.uid_lut[(start + step) & 63];
+            if s == UID_LUT_EMPTY {
+                return None;
+            }
+            let idx = usize::from(s);
+            if idx < N && ((self.occupied_mask >> idx) & 1) != 0 && self.uids[idx] == device_uid {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    #[must_use]
+    pub fn record(&self, device_uid: u32) -> Option<&DeviceSlotRecord> {
+        let idx = self.find_slot(device_uid)?;
+        Some(&self.slots[idx])
+    }
+
+    #[must_use]
+    pub fn record_by_slot(&self, slot: usize) -> Option<&DeviceSlotRecord> {
+        if slot < N && self.slots[slot].occupied {
+            Some(&self.slots[slot])
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn power_state(&self, device_uid: u32) -> Option<DevicePowerState> {
+        let idx = self.find_slot(device_uid)?;
+        Some(self.power_states[idx])
+    }
+
+    #[inline]
+    pub(crate) fn insert_uid_lut(&mut self, uid: u32, slot: usize) {
+        let start = uid_hash64(uid);
+        for step in 0..64usize {
+            let b = (start + step) & 63;
+            if self.uid_lut[b] == UID_LUT_EMPTY {
+                self.uid_lut[b] = slot as u8;
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn rebuild_uid_lut(&mut self) {
+        self.uid_lut.fill(UID_LUT_EMPTY);
+        let mut m = self.occupied_mask;
+        while m != 0 {
+            let slot = m.trailing_zeros() as usize;
+            m &= m - 1;
+            self.insert_uid_lut(self.uids[slot], slot);
+        }
+    }
+
     /// Confirm a `Binding` driver host has booted and emitted its first healthy `HeartbeatFrameV2`,
     /// promoting `Binding -> Online` (fail-closed if domain does not match the bound plan).
     pub fn on_driver_heartbeat(
@@ -193,9 +263,12 @@ impl<const N: usize> DriverOrchestrator<N> {
         self.online_mask &= !bit;
         self.faulted_mask &= !bit;
         self.suspended_mask &= !bit;
+        self.pending_bind_mask &= !bit;
         self.uids[slot] = 0;
         self.parent_uids[slot] = 0;
         self.class_ids[slot] = 0;
         self.slots[slot].occupied = false;
+        self.rebuild_uid_lut();
+        self.topology_epoch = self.topology_epoch.saturating_add(1);
     }
 }

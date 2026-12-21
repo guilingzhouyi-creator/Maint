@@ -25,7 +25,9 @@ use os_abi::constants::{
     KERN_CONSOLE_SHM_FAST_STATUS_OFF, KERN_CONSOLE_SHM_HEARTBEAT_OFF,
     KERN_CONSOLE_SHM_INPUT_CONS_OFF, KERN_CONSOLE_SHM_IPC_REPLY_OFF,
     KERN_CONSOLE_SHM_LIVE_TELEM_OFF, KERN_CONSOLE_SHM_LOCALE_BYTES, KERN_CONSOLE_SHM_LOCALE_OFF,
-    KERN_CONSOLE_SHM_PEER_OFF, KERN_CONSOLE_SHM_TYPED_TABLE_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
+    KERN_CONSOLE_SHM_PEER_OFF, KERN_CONSOLE_SHM_POINTER_CONS_OFF,
+    KERN_CONSOLE_SHM_POINTER_RING_OFF, KERN_CONSOLE_SHM_POINTER_SLOTS,
+    KERN_CONSOLE_SHM_TYPED_TABLE_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
     KERN_CONSOLE_SHM_UPCALL_SLOTS,
 };
 use os_abi::display_abi::DirtyRectV2;
@@ -33,6 +35,7 @@ use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::{KernelFastStatusSnapshot, KernelFastStatusV2};
 use os_abi::input_abi::KeyEventV2;
 use os_abi::operation_abi::AuthenticatedPeer;
+use os_abi::pointer_abi::PointerEventV2;
 use os_abi::stream_abi::StreamRenderHeartbeatV2;
 use os_abi::upcall_abi::KernelUpcallEventV2;
 
@@ -49,6 +52,9 @@ pub struct Ring1PortalRegions<'a> {
     pub input_prod: &'a AtomicU32,
     pub input_cons: &'a AtomicU32,
     pub input_slots: &'a [KeyEventV2],
+    pub ptr_prod: &'a AtomicU32,
+    pub ptr_cons: &'a AtomicU32,
+    pub ptr_slots: &'a [PointerEventV2],
     pub heartbeat: &'a StreamRenderHeartbeatV2,
     pub dirty_batch: &'a mut ConsoleDirtyBatchV2,
     pub ipc_req: &'a ConsoleIpcRequestV2,
@@ -70,6 +76,9 @@ pub struct Ring2PortalRegions<'a> {
     pub input_prod: &'a AtomicU32,
     pub input_cons: &'a AtomicU32,
     pub input_slots: &'a [KeyEventV2],
+    pub ptr_prod: &'a AtomicU32,
+    pub ptr_cons: &'a AtomicU32,
+    pub ptr_slots: &'a [PointerEventV2],
     pub heartbeat: &'a StreamRenderHeartbeatV2,
     pub dirty_batch: &'a mut ConsoleDirtyBatchV2,
     pub ipc_req: &'a mut ConsoleIpcRequestV2,
@@ -125,6 +134,8 @@ impl PortalInner {
         let ring_base = base + (self.header.input_ring_offset as usize);
         let ring_slots = usize::from(self.header.input_ring_slots);
         let cons_ptr = (base + KERN_CONSOLE_SHM_INPUT_CONS_OFF) as *const AtomicU32;
+        let ptr_ring_base = base + KERN_CONSOLE_SHM_POINTER_RING_OFF;
+        let ptr_cons_ptr = (base + KERN_CONSOLE_SHM_POINTER_CONS_OFF) as *const AtomicU32;
         let hb_ptr = (base + KERN_CONSOLE_SHM_HEARTBEAT_OFF) as *const StreamRenderHeartbeatV2;
         let dirty_ptr = (base + KERN_CONSOLE_SHM_DIRTY_BATCH_OFF) as *mut ConsoleDirtyBatchV2;
         let req_addr = base + (self.header.idl_req_offset as usize);
@@ -170,6 +181,13 @@ impl PortalInner {
                                 (ring_base + SHM_INPUT_RING_SLOTS_OFF) as *const KeyEventV2,
                                 ring_slots,
                             ),
+                            ptr_prod: &*((ptr_ring_base + SHM_INPUT_RING_PROD_HEAD_OFF)
+                                as *const AtomicU32),
+                            ptr_cons: &*ptr_cons_ptr,
+                            ptr_slots: core::slice::from_raw_parts(
+                                (ptr_ring_base + SHM_INPUT_RING_SLOTS_OFF) as *const PointerEventV2,
+                                KERN_CONSOLE_SHM_POINTER_SLOTS,
+                            ),
                             heartbeat: &*hb_ptr,
                             dirty_batch: &mut *dirty_ptr,
                             ipc_req: &*(req_addr as *const ConsoleIpcRequestV2),
@@ -202,6 +220,13 @@ impl PortalInner {
                         input_slots: core::slice::from_raw_parts(
                             (ring_base + SHM_INPUT_RING_SLOTS_OFF) as *const KeyEventV2,
                             ring_slots,
+                        ),
+                        ptr_prod: &*((ptr_ring_base + SHM_INPUT_RING_PROD_HEAD_OFF)
+                            as *const AtomicU32),
+                        ptr_cons: &*ptr_cons_ptr,
+                        ptr_slots: core::slice::from_raw_parts(
+                            (ptr_ring_base + SHM_INPUT_RING_SLOTS_OFF) as *const PointerEventV2,
+                            KERN_CONSOLE_SHM_POINTER_SLOTS,
                         ),
                         heartbeat: &*hb_ptr,
                         dirty_batch: &mut *dirty_ptr,
@@ -304,7 +329,7 @@ impl Ring1PortalView {
     /// Zero-syscall SPSC consumer pop from `InputRing` (Page 2 RO prod + Page 3 RW cons).
     pub fn poll_key_event(&mut self) -> Option<KeyEventV2> {
         let mask = u32::from(self.inner.header.input_ring_slots) - 1;
-        self.with_regions(|r| pop_input_ring(r.input_prod, r.input_cons, r.input_slots, mask))
+        self.with_regions(|r| pop_spsc_ring(r.input_prod, r.input_cons, r.input_slots, mask))
     }
 }
 
@@ -361,17 +386,18 @@ impl Ring2PortalView {
     /// Zero-syscall SPSC consumer pop from `InputRing` (Page 2 RO prod + Page 3 RW cons).
     pub fn poll_key_event(&mut self) -> Option<KeyEventV2> {
         let mask = u32::from(self.inner.header.input_ring_slots) - 1;
-        self.with_regions(|r| pop_input_ring(r.input_prod, r.input_cons, r.input_slots, mask))
+        self.with_regions(|r| pop_spsc_ring(r.input_prod, r.input_cons, r.input_slots, mask))
+    }
+
+    /// Zero-syscall SPSC consumer pop from `PointerRing` (Page 2 RO prod + Page 3 RW cons).
+    pub fn poll_pointer_event(&mut self) -> Option<PointerEventV2> {
+        let mask = (KERN_CONSOLE_SHM_POINTER_SLOTS as u32) - 1;
+        self.with_regions(|r| pop_spsc_ring(r.ptr_prod, r.ptr_cons, r.ptr_slots, mask))
     }
 }
 
 #[inline]
-fn pop_input_ring(
-    prod: &AtomicU32,
-    cons: &AtomicU32,
-    slots: &[KeyEventV2],
-    mask: u32,
-) -> Option<KeyEventV2> {
+fn pop_spsc_ring<T: Copy>(prod: &AtomicU32, cons: &AtomicU32, slots: &[T], mask: u32) -> Option<T> {
     let tail = cons.load(Ordering::Relaxed);
     let head = prod.load(Ordering::Acquire);
     if tail == head {

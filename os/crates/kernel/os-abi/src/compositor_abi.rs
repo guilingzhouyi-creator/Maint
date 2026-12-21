@@ -37,7 +37,7 @@ impl CompositorLayerKind {
 pub const CONSOLE_PORTAL_FLAG_INTERACTIVE: u32 = 1 << 0;
 pub const CONSOLE_PORTAL_FLAG_SELFCHECK: u32 = 1 << 1;
 pub const CONSOLE_PORTAL_FLAG_HAS_GOP: u32 = 1 << 2;
-/// Domain E holds a compact L2-cache-hot streaming band buffer (`>= 128 px` tall) rather than a full framebuffer.
+/// Domain E holds a compact L2-cache-hot streaming band buffer (`>= 64 px` tall) rather than a full framebuffer.
 pub const CONSOLE_PORTAL_FLAG_BAND_STAGING: u32 = 1 << 3;
 pub const CONSOLE_PORTAL_FLAG_ALL: u32 = 0x000F;
 
@@ -326,7 +326,7 @@ impl ConsoleShmPortalHeaderV2 {
             }
             let row_bytes = u64::from(self.fb_stride_pixels) * 4;
             let req_rows = if (self.boot_mode_flags & CONSOLE_PORTAL_FLAG_BAND_STAGING) != 0 {
-                u64::from(self.fb_height.min(128))
+                u64::from(self.fb_height.min(64))
             } else {
                 u64::from(self.fb_height)
             };

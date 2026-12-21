@@ -243,8 +243,9 @@ const _: () = {
         KERN_CONSOLE_SHM_INPUT_RING_OFF, KERN_CONSOLE_SHM_INPUT_SLOTS,
         KERN_CONSOLE_SHM_IPC_REPLY_OFF, KERN_CONSOLE_SHM_LIVE_TELEM_OFF,
         KERN_CONSOLE_SHM_LOCALE_BYTES, KERN_CONSOLE_SHM_LOCALE_OFF, KERN_CONSOLE_SHM_PEER_OFF,
-        KERN_CONSOLE_SHM_SURFACE_OFF, KERN_CONSOLE_SHM_TYPED_TABLE_OFF,
-        KERN_CONSOLE_SHM_UPCALL_RING_OFF,
+        KERN_CONSOLE_SHM_POINTER_CONS_OFF, KERN_CONSOLE_SHM_POINTER_RING_OFF,
+        KERN_CONSOLE_SHM_POINTER_SLOTS, KERN_CONSOLE_SHM_SURFACE_OFF,
+        KERN_CONSOLE_SHM_TYPED_TABLE_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
     };
     // Page 0 (0..4096): Domain A (Ring 0 RW | Ring 1 RO | Ring 2 RO)
     assert!(
@@ -265,13 +266,23 @@ const _: () = {
     // Page 2 (8192..12288): Domain C1 (Ring 0 RW | Ring 1 RO | Ring 2 RO)
     assert!(KERN_CONSOLE_SHM_INPUT_RING_OFF as usize == 8_192);
     assert!(
-        SHM_INPUT_RING_SLOTS_OFF
+        (KERN_CONSOLE_SHM_INPUT_RING_OFF as usize)
+            + SHM_INPUT_RING_SLOTS_OFF
             + (KERN_CONSOLE_SHM_INPUT_SLOTS as usize)
                 * core::mem::size_of::<crate::input_abi::KeyEventV2>()
-            <= 4_096
+            <= KERN_CONSOLE_SHM_POINTER_RING_OFF
+    );
+    assert!(
+        KERN_CONSOLE_SHM_POINTER_RING_OFF
+            + SHM_INPUT_RING_SLOTS_OFF
+            + KERN_CONSOLE_SHM_POINTER_SLOTS
+                * core::mem::size_of::<crate::pointer_abi::PointerEventV2>()
+            <= 12_288
     );
     // Page 3 (12288..16384): Domain C2 (Ring 0 RW | Ring 1 RW | Ring 2 RW)
     assert!(KERN_CONSOLE_SHM_INPUT_CONS_OFF == 12_288);
+    assert!(KERN_CONSOLE_SHM_POINTER_CONS_OFF == 12_292);
+    assert!(KERN_CONSOLE_SHM_POINTER_CONS_OFF + 4 <= KERN_CONSOLE_SHM_HEARTBEAT_OFF);
     assert!(
         KERN_CONSOLE_SHM_HEARTBEAT_OFF
             + core::mem::size_of::<crate::stream_abi::StreamRenderHeartbeatV2>()

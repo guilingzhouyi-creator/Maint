@@ -2,7 +2,7 @@
 //! `#![forbid(unsafe_code)]`, zero heap, 4 B/cell `PackedCell`, decoupled status bar,
 //! cell-level diffing, and frame-level cursor damage closure).
 
-use os_abi::color_abi::{PAL_FG, PAL_LIST_SEL_BG, sanitize_display_byte};
+use os_abi::color_abi::{PAL_BG, PAL_FG, PAL_LIST_SEL_BG, sanitize_display_byte};
 use os_abi::constants::{UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX};
 use os_abi::display_abi::PackedCell;
 use os_abi::utf8::is_ascii_swar;
@@ -13,14 +13,20 @@ pub const DEFAULT_GRID_ROWS: usize = 46;
 pub const DEFAULT_GRID_CELLS: usize = DEFAULT_GRID_COLS * DEFAULT_GRID_ROWS;
 
 #[inline(always)]
-const fn clamp_u16(v: u16, hi: u16) -> u16 {
-    if v == 0 {
-        1
-    } else if v > hi {
-        hi
-    } else {
-        v
+const fn clamp1(v: u16, hi: u16) -> u16 {
+    match v {
+        0 => 1,
+        x if x > hi => hi,
+        x => x,
     }
+}
+
+#[inline(always)]
+const fn grid_dims(fb_w: u16, fb_h: u16, pad_x: u16, pad_y: u16) -> (u16, u16) {
+    (
+        fb_w.saturating_sub(pad_x.saturating_mul(2)) / UI_GLYPH_WIDTH_PX,
+        fb_h.saturating_sub(pad_y.saturating_mul(2)) / UI_GLYPH_HEIGHT_PX,
+    )
 }
 
 /// Fixed-capacity packed-cell terminal grid (`COLS * ROWS == CELLS`, `ROWS <= 64`, 0 heap).
@@ -40,6 +46,7 @@ pub struct TerminalGridSoA<
     pub(crate) last_committed_cursor: Option<(u16, u16)>,
     pub(crate) dirty_rows: u64,
     pub(crate) dirty_spans: [(u8, u8); ROWS],
+    pub(crate) row_used_len: [u8; ROWS],
     pub(crate) committed_row_hashes: [u32; ROWS],
     pub(crate) row_hash_skips: u64,
     pub(crate) status_bar: [PackedCell; COLS],
@@ -55,39 +62,49 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> Default
 }
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<COLS, ROWS, CELLS> {
+    /// All-zero const initializer for zero-copy in-place stack placement (`0` `.rodata` bytes).
+    pub(crate) const ZERO: Self = Self {
+        ring_top: 0,
+        visible_cols: 0,
+        visible_rows: 0,
+        reserved_bottom_rows: 0,
+        cursor_col: 0,
+        cursor_row: 0,
+        cursor_visible: false,
+        last_committed_cursor: None,
+        dirty_rows: 0,
+        dirty_spans: [(0, 0); ROWS],
+        row_used_len: [0u8; ROWS],
+        committed_row_hashes: [0u32; ROWS],
+        row_hash_skips: 0,
+        status_bar: [PackedCell(0); COLS],
+        cells: [PackedCell(0); CELLS],
+    };
+
     #[must_use]
     pub const fn new(visible_cols: u16, visible_rows: u16) -> Self {
         assert!(COLS > 0 && COLS <= 255 && ROWS > 0 && ROWS <= 64 && COLS * ROWS == CELLS);
         Self {
-            ring_top: 0,
-            visible_cols: clamp_u16(visible_cols, COLS as u16),
-            visible_rows: clamp_u16(visible_rows, ROWS as u16),
-            reserved_bottom_rows: 0,
-            cursor_col: 0,
-            cursor_row: 0,
+            visible_cols: clamp1(visible_cols, COLS as u16),
+            visible_rows: clamp1(visible_rows, ROWS as u16),
             cursor_visible: true,
-            last_committed_cursor: None,
-            dirty_rows: 0,
             dirty_spans: [(0xFF, 0); ROWS],
-            committed_row_hashes: [0u32; ROWS],
-            row_hash_skips: 0,
             status_bar: [PackedCell::new(0x20, PAL_FG, PAL_LIST_SEL_BG, 0); COLS],
             cells: [PackedCell::SPACE_DEFAULT; CELLS],
+            ..Self::ZERO
         }
     }
 
     #[must_use]
     pub const fn for_framebuffer(fb_w: u16, fb_h: u16, pad_x: u16, pad_y: u16) -> Self {
-        let uw = fb_w.saturating_sub(pad_x.saturating_mul(2));
-        let uh = fb_h.saturating_sub(pad_y.saturating_mul(2));
-        Self::new(uw / UI_GLYPH_WIDTH_PX, uh / UI_GLYPH_HEIGHT_PX)
+        let (c, r) = grid_dims(fb_w, fb_h, pad_x, pad_y);
+        Self::new(c, r)
     }
 
     pub fn set_visible_for_framebuffer(&mut self, fb_w: u16, fb_h: u16, pad_x: u16, pad_y: u16) {
-        let uw = fb_w.saturating_sub(pad_x.saturating_mul(2));
-        let uh = fb_h.saturating_sub(pad_y.saturating_mul(2));
-        self.visible_cols = (uw / UI_GLYPH_WIDTH_PX).clamp(1, COLS as u16);
-        self.visible_rows = (uh / UI_GLYPH_HEIGHT_PX).clamp(1, ROWS as u16);
+        let (c, r) = grid_dims(fb_w, fb_h, pad_x, pad_y);
+        self.visible_cols = c.clamp(1, COLS as u16);
+        self.visible_rows = r.clamp(1, ROWS as u16);
     }
 
     #[inline(always)]
@@ -243,18 +260,23 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
     }
 
     #[inline]
-    fn cell_slot_mut(&mut self, vis_row: usize, col: usize) -> Option<&mut PackedCell> {
-        self.row_cells_mut(vis_row)?.get_mut(col)
-    }
-
-    #[inline]
     pub fn put_cell(&mut self, vis_row: usize, col: usize, glyph: u16, fg: u8, bg: u8, attr: u8) {
         let new_cell = PackedCell::new(glyph, fg, bg, attr);
-        if let Some(slot) = self.cell_slot_mut(vis_row, col)
+        if let Some(slot) = self.row_cells_mut(vis_row).and_then(|r| r.get_mut(col))
             && *slot != new_cell
         {
             *slot = new_cell;
+            self.bump_row_used(vis_row, col + 1);
             self.mark_dirty_span(vis_row, col, col);
+        }
+    }
+
+    #[inline(always)]
+    fn bump_row_used(&mut self, vis_row: usize, end_col: usize) {
+        if vis_row < self.scroll_rows() {
+            let phys = (usize::from(self.ring_top) + vis_row) % ROWS;
+            self.row_used_len[phys] =
+                self.row_used_len[phys].max(end_col.min(self.visible_cols()) as u8);
         }
     }
 
@@ -297,15 +319,11 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         let bytes = text.as_bytes();
         let end_col = if is_ascii_swar(bytes) {
             let n = bytes.len().min(row_slice.len().saturating_sub(start_col));
-            for (i, (&b, dst)) in bytes[..n]
-                .iter()
-                .zip(row_slice[start_col..start_col + n].iter_mut())
-                .enumerate()
-            {
+            for (i, &b) in bytes[..n].iter().enumerate() {
+                let col = start_col + i;
                 let cell = PackedCell::new(u16::from(sanitize_display_byte(b)), fg, bg, 0);
-                if *dst != cell {
-                    *dst = cell;
-                    let col = start_col + i;
+                if row_slice[col] != cell {
+                    row_slice[col] = cell;
                     lo = lo.min(col);
                     hi = hi.max(col);
                 }
@@ -317,13 +335,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
                 if col >= row_slice.len() {
                     break;
                 }
-                let cp = u32::from(ch);
-                let g = if cp < 0x80 {
-                    u16::from(sanitize_display_byte(cp as u8))
-                } else if cp <= u32::from(u16::MAX) {
-                    cp as u16
-                } else {
-                    0x3F
+                let g = match u32::from(ch) {
+                    cp @ 0..=0x7F => u16::from(sanitize_display_byte(cp as u8)),
+                    cp @ 0x80..=0xFFFF => cp as u16,
+                    _ => 0x3F,
                 };
                 let cell = PackedCell::new(g, fg, bg, 0);
                 if row_slice[col] != cell {
@@ -336,6 +351,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
             col
         };
         if lo <= hi {
+            self.bump_row_used(vis_row, hi + 1);
             self.mark_dirty_span(vis_row, lo, hi);
         }
         end_col
@@ -343,21 +359,31 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
 
     /// Clear `from_col..visible_cols` to spaces using `bg`, marking ONLY changed cells dirty.
     pub fn clear_row_tail(&mut self, vis_row: usize, from_col: usize, bg: u8) {
+        let is_status = self.is_status_bar_row(vis_row);
+        let phys = (usize::from(self.ring_top) + vis_row) % ROWS;
+        let lim = if !is_status && bg == PAL_BG {
+            usize::from(self.row_used_len[phys]).min(self.visible_cols())
+        } else {
+            self.visible_cols()
+        };
         let Some(row_slice) = self.row_cells_mut(vis_row) else {
             return;
         };
-        if from_col >= row_slice.len() {
+        let lim = lim.min(row_slice.len());
+        if from_col >= lim {
             return;
         }
         let blank = PackedCell::new(0x20, PAL_FG, bg, 0);
         let (mut lo, mut hi) = (usize::MAX, 0usize);
-        for (i, dst) in row_slice[from_col..].iter_mut().enumerate() {
+        for (i, dst) in row_slice[from_col..lim].iter_mut().enumerate() {
             if *dst != blank {
                 *dst = blank;
-                let col = from_col + i;
-                lo = lo.min(col);
-                hi = hi.max(col);
+                lo = lo.min(from_col + i);
+                hi = hi.max(from_col + i);
             }
+        }
+        if !is_status {
+            self.row_used_len[phys] = if bg == PAL_BG { from_col } else { lim } as u8;
         }
         if lo <= hi {
             self.mark_dirty_span(vis_row, lo, hi);
@@ -373,6 +399,11 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         self.cursor_row = 0;
         self.cursor_col = 0;
         self.last_committed_cursor = None;
+        self.row_used_len.fill(if bg == PAL_BG {
+            0
+        } else {
+            self.visible_cols as u8
+        });
         self.cells.fill(PackedCell::new(0x20, PAL_FG, bg, 0));
         self.mark_all_dirty();
     }
@@ -384,8 +415,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         on_evict(&self.cells[old_top * COLS..old_top * COLS + vc]);
         self.ring_top = ((old_top + 1) % ROWS) as u16;
         let bottom = self.scroll_rows().saturating_sub(1);
-        let dst = ((usize::from(self.ring_top) + bottom) % ROWS) * COLS;
+        let bottom_phys = (usize::from(self.ring_top) + bottom) % ROWS;
+        let dst = bottom_phys * COLS;
         self.cells[dst..dst + vc].fill(PackedCell::new(0x20, PAL_FG, bg, 0));
+        self.row_used_len[bottom_phys] = if bg == PAL_BG { 0 } else { vc as u8 };
         self.mark_scroll_region_dirty();
     }
 

@@ -3,28 +3,28 @@
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::color_abi::{
-    PAL_BG, PAL_CONTEXT_FG, PAL_FG, PAL_GHOST_PREDICT, PAL_LIST_FG, PAL_LIST_SEL_BG, PAL_OS_BADGE,
-    PAL_PATH_FG, PAL_PROMPT_ERR, PAL_PROMPT_OK, PAL_TOK_ERROR, PAL_TOK_MUTED, PAL_TOK_PARAM,
-    PAL_TOK_TYPE,
+    PAL_BG, PAL_CONTEXT_FG, PAL_FG, PAL_GHOST_PREDICT, PAL_OS_BADGE, PAL_PATH_FG, PAL_PROMPT_ERR,
+    PAL_PROMPT_OK, PAL_TOK_ERROR, PAL_TOK_TYPE,
 };
 use os_abi::constants::{
-    IDL_PARAM_REQUIRED, UI_CONSOLE_GLYPH_CHEVRON, UI_CONSOLE_GLYPH_OS_BADGE, UI_CONSOLE_HEADER_LINE,
+    UI_CONSOLE_GLYPH_CHEVRON, UI_CONSOLE_GLYPH_OS_BADGE, UI_CONSOLE_HEADER_LINE,
 };
 use os_abi::locale_abi::{
-    EnglishDefaultLocale, LocaleCatalogPort, MSG_ERR_INVALID_SYNTAX, MSG_ERR_MISSING_FLAG,
-    MSG_ERR_SHELL_META, MSG_ERR_UNKNOWN_FLAG, MSG_ERR_UNKNOWN_VERB, MSG_F1_DEFAULT_HELP,
-    MSG_OVERFLOW_WARN, english_default_message,
+    EnglishDefaultLocale, LocaleCatalogPort, MSG_ERR_DUPLICATE_FLAG, MSG_ERR_INVALID_SYNTAX,
+    MSG_ERR_INVALID_VALUE, MSG_ERR_LINE_TOO_LONG, MSG_ERR_MISSING_FLAG, MSG_ERR_MISSING_VALUE,
+    MSG_ERR_OUT_OF_RANGE, MSG_ERR_SHELL_META, MSG_ERR_TRAILING_ARGS, MSG_ERR_UNKNOWN_FLAG,
+    MSG_ERR_UNKNOWN_VERB, MSG_OVERFLOW_WARN, english_default_message,
 };
 use os_abi::utf8::str_from_fixed;
 
 use crate::console::{ConsoleParseError, ConsoleParseErrorKind, MAX_CONSOLE_LINE_BYTES};
-use crate::console_table::{access_badge_for_entry, format_entry_params, write_fitted};
 use crate::draft_drawer::{ActiveDrawer, escape_display_text};
 use crate::interactive_console::InteractiveConsole;
+use crate::param_complete::{CompletionKind, CompletionPlan, compute_schema_completion};
 use crate::syntax_predict::{
-    PredictionViewMode, StyledTokenSpan, compute_predictions, highlight_input_line,
+    PredictionViewMode, StyledTokenSpan, compute_predictions, format_epoch_tag,
+    highlight_input_line, principal_label, tier_envelope_label,
 };
-use crate::viewport_scroll::{format_epoch_tag, principal_label, tier_envelope_label};
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
@@ -34,7 +34,6 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.grid.clear_all(PAL_BG);
         self.scrollback.clear();
         self.scroll_offset = 0;
-        self.last_scrollbar = os_abi::display_abi::ScrollbarMetrics::default();
         self.listview_drawn_rows = 0;
         let _ = self
             .grid
@@ -87,17 +86,29 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
 
     pub(crate) fn redraw_active_prompt(&mut self) {
         let vr = self.grid.scroll_rows();
-        let pred = if !self.draft.overflowed && self.draft.len > 0 {
-            compute_predictions(
+        let plan = if !self.draft.overflowed && self.draft.len > 0 {
+            compute_schema_completion(
                 self.draft.as_str(),
                 &self.catalog,
-                &self.history,
                 self.principal_max_tier,
                 self.held_rights,
+                false,
             )
         } else {
-            crate::syntax_predict::PredictionResult::empty()
+            CompletionPlan::empty()
         };
+        let hist_pred =
+            if !self.draft.overflowed && self.draft.len > 0 && plan.kind == CompletionKind::Verb {
+                compute_predictions(
+                    self.draft.as_str(),
+                    &self.catalog,
+                    &self.history,
+                    self.principal_max_tier,
+                    self.held_rights,
+                )
+            } else {
+                crate::syntax_predict::PredictionResult::empty()
+            };
         // Reserve viewport rows below `prompt_row` so drawers never clip at the bottom edge.
         let need_rows = if self.draft.overflowed {
             1
@@ -108,7 +119,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 | ActiveDrawer::PreviewConfirm { .. }
                 | ActiveDrawer::PasteStaging { .. } => 1,
                 ActiveDrawer::None if self.predict_mode == PredictionViewMode::ListView => {
-                    usize::from(pred.list_count).min(6)
+                    usize::from(plan.list_count).min(6)
                 }
                 ActiveDrawer::None => 0,
             }
@@ -160,7 +171,11 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let end_col = self.paint_highlighted_input(r, col);
         let mut tail_col = end_col;
         if !self.draft.overflowed && self.draft.len > 0 && self.draft.cursor == self.draft.len {
-            let ghost = pred.ghost_suffix();
+            let ghost = if !hist_pred.ghost_suffix().is_empty() {
+                hist_pred.ghost_suffix()
+            } else {
+                plan.ghost_suffix()
+            };
             if !ghost.is_empty() {
                 tail_col = self
                     .grid
@@ -185,7 +200,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             self.grid.clear_row_tail(r + 1, e, PAL_BG);
             1
         } else {
-            self.paint_active_drawer(r, vr, &pred)
+            self.paint_active_drawer(r, vr, &plan)
         };
         let mut clear_i = next_drawn;
         while clear_i < prev_drawn && r + 1 + clear_i < vr {
@@ -193,166 +208,6 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             clear_i += 1;
         }
         self.listview_drawn_rows = next_drawn as u8;
-    }
-
-    fn paint_active_drawer(
-        &mut self,
-        r: usize,
-        vr: usize,
-        pred: &crate::syntax_predict::PredictionResult,
-    ) -> usize {
-        match self.draft.drawer {
-            ActiveDrawer::CandidateList { selected, count } => {
-                let n = usize::from(count).min(6);
-                let mut drawn = 0usize;
-                for i in 0..n {
-                    let draw_r = r + 1 + i;
-                    if draw_r >= vr {
-                        break;
-                    }
-                    let mut item_copy = [0u8; 48];
-                    let ilen = usize::from(self.draft.cand_lens[i]).min(48);
-                    item_copy[..ilen].copy_from_slice(&self.draft.cand_items[i][..ilen]);
-                    self.paint_enriched_candidate_row(
-                        draw_r,
-                        str_from_fixed(&item_copy, ilen),
-                        i == usize::from(selected),
-                    );
-                    drawn = i + 1;
-                }
-                drawn
-            }
-            ActiveDrawer::FieldHelp => self.paint_field_help_drawer(r, vr),
-            ActiveDrawer::PreviewConfirm { req_seq } if r + 1 < vr => self.paint_notice_line(
-                r + 1,
-                "[PREVIEW req=",
-                u64::from(req_seq),
-                "] 0 writes; Enter=commit | Esc=cancel",
-            ),
-            ActiveDrawer::PasteStaging { line_count, .. } if r + 1 < vr => self.paint_notice_line(
-                r + 1,
-                "[PASTE STAGED lines=",
-                u64::from(line_count),
-                "] Enter=load line 1 | Esc=discard",
-            ),
-            _ if self.predict_mode == PredictionViewMode::ListView => {
-                let mut drawn = 0usize;
-                for i in 0..usize::from(pred.list_count).min(6) {
-                    if r + 1 + i >= vr {
-                        break;
-                    }
-                    if let Some(item) = pred.list_item(i) {
-                        self.paint_enriched_candidate_row(r + 1 + i, item, i == 0);
-                        drawn = i + 1;
-                    }
-                }
-                drawn
-            }
-            _ => 0,
-        }
-    }
-
-    fn paint_enriched_candidate_row(&mut self, draw_r: usize, item: &str, is_selected: bool) {
-        let bg = if is_selected { PAL_LIST_SEL_BG } else { PAL_BG };
-        self.grid.clear_row(draw_r, bg);
-        let vc = self.grid.visible_cols();
-        let _ = self.grid.write_str_at(
-            draw_r,
-            2,
-            if is_selected { "> " } else { "  " },
-            PAL_PROMPT_OK,
-            bg,
-        );
-        let verb_w = 24usize.min(vc.saturating_sub(6));
-        write_fitted(&mut self.grid, draw_r, 4, verb_w, item, PAL_LIST_FG, bg);
-        let Some(entry) = self.catalog.lookup_by_name(item).copied() else {
-            return;
-        };
-        let mut col = 4 + verb_w + 2;
-        if col + 10 >= vc {
-            return;
-        }
-        let (badge, bpal) = access_badge_for_entry(&entry);
-        let mut bbuf = [0u8; 12];
-        let mut bp = copy_ascii_at(&mut bbuf, 0, "[");
-        bp = copy_ascii_at(&mut bbuf, bp, badge);
-        bp = copy_ascii_at(&mut bbuf, bp, "]");
-        let _ = self
-            .grid
-            .write_str_at(draw_r, col, str_from_fixed(&bbuf, bp), bpal, bg);
-        col += 11;
-        if col + 8 >= vc {
-            return;
-        }
-        let mut pbuf = [0u8; 40];
-        let plen = format_entry_params(&entry, &mut pbuf);
-        let p_str = str_from_fixed(&pbuf, plen);
-        if p_str != "-" && col + 26 < vc {
-            write_fitted(&mut self.grid, draw_r, col, 22, p_str, PAL_TOK_PARAM, bg);
-            col += 24;
-        }
-        let rem = vc.saturating_sub(col + 1);
-        if rem >= 8 {
-            write_fitted(
-                &mut self.grid,
-                draw_r,
-                col,
-                rem,
-                entry.summary_str(),
-                PAL_TOK_MUTED,
-                bg,
-            );
-        }
-    }
-
-    fn paint_notice_line(&mut self, row: usize, prefix: &str, val: u64, suffix: &str) -> usize {
-        let mut b = [0u8; 96];
-        let mut p = copy_ascii_at(&mut b, 0, prefix);
-        p = write_u64_dec(&mut b, p, val);
-        p = copy_ascii_at(&mut b, p, suffix);
-        let e = self
-            .grid
-            .write_str_at(row, 2, str_from_fixed(&b, p), PAL_TOK_PARAM, PAL_BG);
-        self.grid.clear_row_tail(row, e, PAL_BG);
-        1
-    }
-
-    fn paint_field_help_drawer(&mut self, r: usize, vr: usize) -> usize {
-        if r + 1 >= vr {
-            return 0;
-        }
-        self.grid.clear_row(r + 1, PAL_BG);
-        let verb = self
-            .draft
-            .as_str()
-            .split_ascii_whitespace()
-            .next()
-            .unwrap_or("");
-        let Some(entry) = self.catalog.lookup_by_name(verb) else {
-            let msg = english_default_message(MSG_F1_DEFAULT_HELP);
-            let _ = self.grid.write_str_at(r + 1, 2, msg, PAL_TOK_TYPE, PAL_BG);
-            return 1;
-        };
-        let mut b = [0u8; 112];
-        let mut p = copy_ascii_at(&mut b, 0, "[F1] ");
-        p = copy_ascii_at(&mut b, p, entry.name_str());
-        p = copy_ascii_at(&mut b, p, ": ");
-        for spec in entry.active_params() {
-            let nm = core::str::from_utf8(spec.name_bytes()).unwrap_or("");
-            let suf = if (spec.param_flags & IDL_PARAM_REQUIRED) != 0 {
-                "* "
-            } else {
-                " "
-            };
-            p = copy_ascii_at(&mut b, p, "--");
-            p = copy_ascii_at(&mut b, p, nm);
-            p = copy_ascii_at(&mut b, p, suf);
-        }
-        let e = self
-            .grid
-            .write_str_at(r + 1, 2, str_from_fixed(&b, p), PAL_TOK_TYPE, PAL_BG);
-        self.grid.clear_row_tail(r + 1, e, PAL_BG);
-        1
     }
 
     pub(crate) fn paint_highlighted_input(&mut self, row: usize, start_col: usize) -> usize {
@@ -417,10 +272,20 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         locale: &dyn LocaleCatalogPort,
     ) {
         let id = match err.kind {
-            ConsoleParseErrorKind::ShellMetacharForbidden => MSG_ERR_SHELL_META,
+            ConsoleParseErrorKind::ShellMetacharForbidden
+            | ConsoleParseErrorKind::ControlCharForbidden => MSG_ERR_SHELL_META,
             ConsoleParseErrorKind::UnknownCommand => MSG_ERR_UNKNOWN_VERB,
             ConsoleParseErrorKind::UnknownFlag => MSG_ERR_UNKNOWN_FLAG,
             ConsoleParseErrorKind::MissingRequiredFlag => MSG_ERR_MISSING_FLAG,
+            ConsoleParseErrorKind::MissingFlagValue => MSG_ERR_MISSING_VALUE,
+            ConsoleParseErrorKind::DuplicateFlag => MSG_ERR_DUPLICATE_FLAG,
+            ConsoleParseErrorKind::InvalidDuration
+            | ConsoleParseErrorKind::InvalidByteSize
+            | ConsoleParseErrorKind::InvalidInteger
+            | ConsoleParseErrorKind::InvalidBool => MSG_ERR_INVALID_VALUE,
+            ConsoleParseErrorKind::ValueOutOfRange => MSG_ERR_OUT_OF_RANGE,
+            ConsoleParseErrorKind::LineTooLong => MSG_ERR_LINE_TOO_LONG,
+            ConsoleParseErrorKind::TrailingArgs => MSG_ERR_TRAILING_ARGS,
             _ => MSG_ERR_INVALID_SYNTAX,
         };
         let msg = locale.resolve(id, english_default_message(id));

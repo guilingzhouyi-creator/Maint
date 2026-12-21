@@ -3,10 +3,15 @@
 
 use os_abi::color_abi::PAL_BG;
 use os_abi::constants::{UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX};
-use os_abi::display_abi::{DirtyRectV2, PackedCell, PackedGridBandParams, ScrollbarMetrics};
+use os_abi::display_abi::{
+    DirtyRectV2, PackedCell, PackedGridBandParams, ScrollbarDrawOp, ScrollbarMetrics,
+};
 
 use crate::interactive_console::InteractiveConsole;
-use crate::l0_renderer::{coalesce_dirty_rects, rasterize_l0_packed_band};
+use crate::l0_renderer::{
+    coalesce_dirty_rects_exact, next_dirty_band_span, rasterize_l0_packed_band,
+    rasterize_l0_scrollbar_op,
+};
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
@@ -200,25 +205,26 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         }
     }
 
-    /// Compute pixel-exact right-margin scrollbar metrics inside the unused right `pad_x` gutter
-    /// (zero text columns lost; strictly above the bottom breathing gap & status bar).
+    /// On-demand right-margin scrollbar: hidden while `scrollback.is_empty()` (`visible: false`),
+    /// appearing cleanly as a slim `4 px` track once lines overflow into [`ScrollbackRing`].
     #[must_use]
     pub fn compute_scrollbar_metrics(&self, fb_width: u16, fb_height: u16) -> ScrollbarMetrics {
+        let sb_len = self.scrollback.len();
+        if sb_len == 0 {
+            return ScrollbarMetrics::EMPTY;
+        }
         let pad_x = usize::from(self.theme.pad_x_px);
         let pad_y = usize::from(self.theme.pad_y_px);
         let text_right = pad_x + self.grid.visible_cols() * usize::from(UI_GLYPH_WIDTH_PX);
-        let fb_w = usize::from(fb_width);
-        let fb_h = usize::from(fb_height);
-        let right_margin = fb_w.saturating_sub(text_right);
+        let right_margin = usize::from(fb_width).saturating_sub(text_right);
         let track_h = (self.grid.scroll_rows() * usize::from(UI_GLYPH_HEIGHT_PX))
-            .min(fb_h.saturating_sub(pad_y));
-        if right_margin < 8 || track_h < 32 {
-            return ScrollbarMetrics::default();
+            .min(usize::from(fb_height).saturating_sub(pad_y));
+        if right_margin < 6 || track_h < 32 {
+            return ScrollbarMetrics::EMPTY;
         }
-        let track_w = 6usize;
+        let track_w = 4usize;
         let track_x = (text_right + (right_margin - track_w) / 2) & !1usize;
         let vis = self.grid.scroll_rows().max(1);
-        let sb_len = self.scrollback.len();
         let total = vis.saturating_add(sb_len);
         let thumb_h = ((track_h * vis) / total.max(1)).clamp(24.min(track_h), track_h);
         let top_line = sb_len.saturating_sub(self.scroll_offset);
@@ -238,19 +244,57 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         }
     }
 
-    /// Compute the pixel vertical bounding span `[y0, y1)` of all dirty content (grid + scrollbar).
-    /// Returns `None` if nothing changed since the previous committed frame.
+    /// Compute scrollbar draw/erase op and current metrics (erases old track when hidden on clear).
+    #[must_use]
+    pub fn scrollbar_draw_op(
+        &self,
+        fb_width: u16,
+        fb_height: u16,
+        force_scrollbar: bool,
+    ) -> (ScrollbarMetrics, ScrollbarDrawOp) {
+        let sb = self.compute_scrollbar_metrics(fb_width, fb_height);
+        let op = if sb.visible {
+            if force_scrollbar || sb != self.last_scrollbar {
+                ScrollbarDrawOp::Draw(sb)
+            } else {
+                ScrollbarDrawOp::None
+            }
+        } else if self.last_scrollbar.visible {
+            ScrollbarDrawOp::Erase(self.last_scrollbar.track_rect())
+        } else {
+            ScrollbarDrawOp::None
+        };
+        (sb, op)
+    }
+
+    /// Dirty-row band clustering jump: yields next `(band_y0, band_h)` at/after `after_y`.
+    #[must_use]
+    pub fn next_dirty_band(
+        &self,
+        after_y: u16,
+        band_h: u16,
+        fb_height: u16,
+        sb_op: ScrollbarDrawOp,
+    ) -> Option<(u16, u16)> {
+        next_dirty_band_span(
+            self.grid.dirty_rows(),
+            self.theme.pad_y_px,
+            after_y,
+            band_h,
+            fb_height,
+            sb_op,
+        )
+    }
+
+    /// Compute vertical dirty span `[y0, y1)` + scrollbar metrics/op (`None` if frame clean).
     #[must_use]
     pub fn dirty_pixel_bounds(
         &self,
         fb_width: u16,
         fb_height: u16,
         force_scrollbar: bool,
-    ) -> Option<(u16, u16, Option<ScrollbarMetrics>)> {
-        let sb = self.compute_scrollbar_metrics(fb_width, fb_height);
-        let sb_dirty = sb.visible && (force_scrollbar || sb != self.last_scrollbar);
-        let sb_opt = sb_dirty.then_some(sb);
-
+    ) -> Option<(u16, u16, ScrollbarMetrics, ScrollbarDrawOp)> {
+        let (sb, sb_op) = self.scrollbar_draw_op(fb_width, fb_height, force_scrollbar);
         let mut min_y = u16::MAX;
         let mut max_y = 0u16;
         let pad_y = self.theme.pad_y_px;
@@ -266,15 +310,11 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 max_y = max_y.max(y1);
             }
         }
-        if let Some(s) = sb_opt {
-            min_y = min_y.min(s.track_y);
-            max_y = max_y.max(s.track_y.saturating_add(s.track_h).min(fb_height));
+        if let Some(sr) = sb_op.rect() {
+            min_y = min_y.min(sr.y);
+            max_y = max_y.max(sr.y.saturating_add(sr.height).min(fb_height));
         }
-        if min_y < max_y {
-            Some((min_y, max_y, sb_opt))
-        } else {
-            None
-        }
+        (min_y < max_y).then_some((min_y, max_y, sb, sb_op))
     }
 
     /// Latch scrollbar metrics after all bands for the current frame have been committed.
@@ -282,8 +322,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.last_scrollbar = sb;
     }
 
-    /// Rasterize dirty grid rows (both live `scroll_offset == 0` and compressed history views
-    /// `scroll_offset > 0`) plus optional right-margin scrollbar into a Domain E band buffer.
+    /// Rasterize dirty grid rows + optional scrollbar draw/erase into a Domain E band buffer.
     // ALLOW_REASON: bare-metal band rasterizer forwards scalar framebuffer geometry without heap wrappers.
     #[allow(clippy::too_many_arguments)]
     pub fn rasterize_viewport_band(
@@ -294,7 +333,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         band_y_origin: u16,
         band_height_px: u16,
         pixel_format: u16,
-        scrollbar: Option<ScrollbarMetrics>,
+        scrollbar_op: ScrollbarDrawOp,
         pixels: &mut [u32],
         out_rects: &mut [DirtyRectV2],
     ) -> (usize, u64) {
@@ -308,10 +347,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 pixel_format,
                 self.theme,
             );
-            return rasterize_l0_packed_band(&params, scrollbar, pixels, out_rects);
+            return rasterize_l0_packed_band(&params, scrollbar_op, pixels, out_rects);
         }
-        // History view (`scroll_offset > 0`): stream each dirty row through a 1-row stack buffer
-        // (`0` persistent RAM overhead) while hiding the editing cursor.
         let mut raw_rects = [DirtyRectV2::default(); 64];
         let mut raw_n = 0usize;
         let mut total_px = 0u64;
@@ -367,7 +404,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 theme: self.theme,
             };
             let mut tmp = [DirtyRectV2::default(); 2];
-            let (rn, px) = rasterize_l0_packed_band(&params, None, pixels, &mut tmp);
+            let (rn, px) =
+                rasterize_l0_packed_band(&params, ScrollbarDrawOp::None, pixels, &mut tmp);
             total_px = total_px.saturating_add(px);
             for rect in tmp.iter().take(rn) {
                 if raw_n < raw_rects.len() {
@@ -376,19 +414,17 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 }
             }
         }
-        if let Some(sb) = scrollbar
-            && let Some(rect) = crate::l0_renderer::rasterize_l0_scrollbar_only(
-                sb,
-                band_y_origin,
-                band_height_px,
-                fb_width,
-                fb_height,
-                fb_stride,
-                pixel_format,
-                self.theme,
-                pixels,
-            )
-        {
+        if let Some(rect) = rasterize_l0_scrollbar_op(
+            scrollbar_op,
+            band_y_origin,
+            band_height_px,
+            fb_width,
+            fb_height,
+            fb_stride,
+            pixel_format,
+            self.theme,
+            pixels,
+        ) {
             total_px = total_px.saturating_add(u64::from(rect.width) * u64::from(rect.height));
             if raw_n < raw_rects.len() {
                 raw_rects[raw_n] = rect;
@@ -396,35 +432,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             }
         }
         (
-            coalesce_dirty_rects(&raw_rects[..raw_n], out_rects),
+            coalesce_dirty_rects_exact(&raw_rects[..raw_n], out_rects),
             total_px,
         )
     }
-}
-
-pub(crate) const fn principal_label(kind: u8) -> &'static str {
-    match kind {
-        os_abi::constants::SVC_PRINCIPAL_HUMAN_CLI => "human",
-        os_abi::constants::SVC_PRINCIPAL_AI_AGENT => "agent",
-        os_abi::constants::SVC_PRINCIPAL_DAEMON_USER => "daemon",
-        os_abi::constants::SVC_PRINCIPAL_DAEMON_SYS => "sysd",
-        os_abi::constants::SVC_PRINCIPAL_KERNEL_SERVICE => "svc",
-        os_abi::constants::SVC_PRINCIPAL_USER_APP => "app",
-        os_abi::constants::SVC_PRINCIPAL_AUTOMATION => "auto",
-        _ => "scope",
-    }
-}
-
-pub(crate) const fn tier_envelope_label(max_tier: u8) -> (&'static str, u8) {
-    match max_tier {
-        0 => ("T0-RO", os_abi::color_abi::PAL_PROMPT_OK),
-        1 => ("T0..T1", os_abi::color_abi::PAL_TOK_PARAM),
-        _ => ("T0..T2", os_abi::color_abi::PAL_TOK_PARAM),
-    }
-}
-
-pub(crate) fn format_epoch_tag(epoch: u64, buf: &mut [u8; 24]) -> &str {
-    buf[..3].copy_from_slice(b"ep:");
-    let n = os_abi::ascii_fmt::write_u64_dec_slice(epoch, &mut buf[3..]);
-    os_abi::utf8::str_from_fixed(buf, 3 + n)
 }

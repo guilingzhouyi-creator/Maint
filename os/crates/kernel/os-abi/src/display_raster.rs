@@ -89,6 +89,33 @@ pub fn draw_ascii_clipped(
     }
 }
 
+/// Lossless exact dirty-rectangle coalescer for ephemeral band-staged surfaces:
+/// merges ONLY vertically touching rectangles with identical `(x, width)` so ZERO unrasterized
+/// pixels from previous bands can ever be included in a blit rectangle.
+/// Returns `(rects_written, src_items_consumed)` and NEVER unions across gaps when `out` fills.
+pub fn coalesce_dirty_rects_exact(src: &[DirtyRectV2], out: &mut [DirtyRectV2]) -> (usize, usize) {
+    let mut w = 0usize;
+    for (idx, &r) in src.iter().enumerate() {
+        if r.is_empty() {
+            continue;
+        }
+        if w > 0 {
+            let prev = &mut out[w - 1];
+            if prev.x == r.x && prev.width == r.width && prev.y.saturating_add(prev.height) == r.y {
+                prev.height = prev.height.saturating_add(r.height);
+                continue;
+            }
+        }
+        if w < out.len() {
+            out[w] = r;
+            w += 1;
+        } else {
+            return (w, idx);
+        }
+    }
+    (w, src.len())
+}
+
 /// Coalesce dirty row rectangles into a bounded set of frame blits (merges adjacent matching or
 /// near-matching horizontal spans and falls back to union merging if `out` nears capacity).
 pub fn coalesce_dirty_rects(src: &[DirtyRectV2], out: &mut [DirtyRectV2]) -> usize {

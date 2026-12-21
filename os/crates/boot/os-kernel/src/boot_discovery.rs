@@ -18,11 +18,22 @@ use os_arch_x86_64::pci::{
 pub const HHDM_MAPPED_PHYS_LIMIT: u64 = 4u64 << 30;
 
 #[cold]
-#[inline(never)]
 fn pick_range(base: u64, end: u64, min: u64, need: u64) -> Option<u64> {
     let p = ABI_PAGE_BYTES as u64;
     let s = (base.max(min).saturating_add(p - 1)) & !(p - 1);
     (end >= s.saturating_add(need)).then_some(s)
+}
+
+#[cold]
+#[inline(never)]
+fn pick_into(dst: &mut u64, base: u64, end: u64, min: u64, need: u64) -> bool {
+    if *dst == 0
+        && let Some(s) = pick_range(base, end, min, need)
+    {
+        *dst = s;
+        return true;
+    }
+    false
 }
 
 /// Scan validated UEFI `MemoryMapEntryV2` entries in one pass to total usable RAM pages, select
@@ -48,25 +59,13 @@ pub fn scan_usable_mem(boot_info: &KernelBootInfoV2) -> (u64, u64, u64, u64) {
             };
             let end = raw_end.min(HHDM_MAPPED_PHYS_LIMIT) & !(page - 1);
             let low_end = raw_end.min(0x0009_0000) & !(page - 1);
-            for (dst, lim, min, need) in [
-                (&mut tramp_pref, low_end, 0x10000, page),
-                (&mut tramp_fb, low_end, 0x8000, page),
-            ] {
-                if *dst == 0
-                    && let Some(s) = pick_range(entry.base_phys, lim, min, need)
-                {
-                    *dst = s;
-                }
+            let _ = pick_into(&mut tramp_pref, entry.base_phys, low_end, 0x10000, page);
+            let _ = pick_into(&mut tramp_fb, entry.base_phys, low_end, 0x8000, page);
+            if pick_into(&mut z_base, entry.base_phys, end, 16u64 << 20, 64 * page) {
+                z_end = end;
             }
-            for (b, e, min) in [
-                (&mut z_base, &mut z_end, 16u64 << 20),
-                (&mut fb_base, &mut fb_end, 2u64 << 20),
-            ] {
-                if *b == 0
-                    && let Some(s) = pick_range(entry.base_phys, end, min, 64 * page)
-                {
-                    (*b, *e) = (s, end);
-                }
+            if pick_into(&mut fb_base, entry.base_phys, end, 2u64 << 20, 64 * page) {
+                fb_end = end;
             }
         }
     }
@@ -93,7 +92,7 @@ pub fn discover_platform_and_pcie(
 ) -> (usize, u16, usize) {
     let mut dev_count = 0usize;
     let mut online_count = 0u16;
-    out[dev_count] = DeviceDescV2 {
+    out[0] = DeviceDescV2 {
         device_uid: 1,
         bus_kind: BUS_KIND_ACPI_PLATFORM,
         bus_addr_bdf: 1,
@@ -107,7 +106,7 @@ pub fn discover_platform_and_pcie(
     dev_count += 1;
     online_count += 1;
     if let Some(fb) = fb_desc {
-        out[dev_count] = DeviceDescV2 {
+        out[1] = DeviceDescV2 {
             device_uid: 2,
             bus_kind: BUS_KIND_FIRMWARE_TABLE,
             bus_addr_bdf: 2,

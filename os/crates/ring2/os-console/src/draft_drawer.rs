@@ -6,6 +6,7 @@ use os_abi::ascii_fmt::{copy_ascii_at, write_hex_byte_upper};
 use os_abi::utf8::{floor_char_boundary, str_from_fixed};
 
 use crate::console::MAX_CONSOLE_LINE_BYTES;
+use crate::param_complete::{CompletionKind, CompletionPlan};
 use crate::syntax_predict::PredictionResult;
 
 /// Active Ring 2 non-authoritative interactive drawer bound to [`DraftState`] (compact 8-byte tag).
@@ -112,6 +113,11 @@ pub struct DraftState {
     pub paste_len: usize,
     pub cand_items: [[u8; 48]; 6],
     pub cand_lens: [u8; 6],
+    pub cand_meta: [[u8; 64]; 6],
+    pub cand_meta_lens: [u8; 6],
+    pub cand_kind: CompletionKind,
+    pub cand_replace_start: u16,
+    pub cand_append_space: bool,
     pub drawer: ActiveDrawer,
 }
 
@@ -133,6 +139,11 @@ impl DraftState {
             paste_len: 0,
             cand_items: [[0u8; 48]; 6],
             cand_lens: [0u8; 6],
+            cand_meta: [[0u8; 64]; 6],
+            cand_meta_lens: [0u8; 6],
+            cand_kind: CompletionKind::Verb,
+            cand_replace_start: 0,
+            cand_append_space: false,
             drawer: ActiveDrawer::None,
         }
     }
@@ -166,6 +177,11 @@ impl DraftState {
         self.paste_len = 0;
         self.cand_items = [[0u8; 48]; 6];
         self.cand_lens = [0u8; 6];
+        self.cand_meta = [[0u8; 64]; 6];
+        self.cand_meta_lens = [0u8; 6];
+        self.cand_kind = CompletionKind::Verb;
+        self.cand_replace_start = 0;
+        self.cand_append_space = false;
         self.drawer = ActiveDrawer::None;
     }
 
@@ -321,18 +337,52 @@ impl DraftState {
         true
     }
 
-    /// Populate `ActiveDrawer::CandidateList` from predictions and reset cursor to index 0.
-    pub fn open_candidates(&mut self, pred: &PredictionResult) {
-        if pred.list_count == 0 {
+    /// Replace active token slice `start..self.len` with `token` (optionally appending `' '`).
+    pub fn replace_token(&mut self, start: usize, token: &str, append_space: bool) -> bool {
+        let base = start.min(self.len);
+        let tb = token.as_bytes();
+        let extra = usize::from(append_space);
+        let new_len = base.saturating_add(tb.len()).saturating_add(extra);
+        if new_len > MAX_CONSOLE_LINE_BYTES {
+            self.overflowed = true;
+            return false;
+        }
+        self.buf[base..base + tb.len()].copy_from_slice(tb);
+        if append_space {
+            self.buf[base + tb.len()] = b' ';
+        }
+        self.len = new_len;
+        self.cursor = new_len;
+        self.overflowed = false;
+        true
+    }
+
+    /// Populate `ActiveDrawer::CandidateList` from a 4-state [`CompletionPlan`].
+    pub fn open_completion_plan(&mut self, plan: &CompletionPlan) {
+        if plan.list_count == 0 {
             self.drawer = ActiveDrawer::None;
             return;
         }
-        self.cand_items = pred.list_items;
-        self.cand_lens = pred.list_lens;
+        self.cand_items = plan.list_items;
+        self.cand_lens = plan.list_lens;
+        self.cand_meta = plan.list_meta;
+        self.cand_meta_lens = plan.list_meta_lens;
+        self.cand_kind = plan.kind;
+        self.cand_replace_start = plan.replace_start;
+        self.cand_append_space = plan.kind != CompletionKind::Verb;
         self.drawer = ActiveDrawer::CandidateList {
             selected: 0,
-            count: pred.list_count.min(6),
+            count: plan.list_count.min(6),
         };
+    }
+
+    /// Populate `ActiveDrawer::CandidateList` from predictions and reset cursor to index 0.
+    pub fn open_candidates(&mut self, pred: &PredictionResult) {
+        let mut plan = CompletionPlan::empty();
+        plan.list_count = pred.list_count;
+        plan.list_items = pred.list_items;
+        plan.list_lens = pred.list_lens;
+        self.open_completion_plan(&plan);
     }
 
     pub fn move_candidate_selection(&mut self, up: bool) -> bool {
@@ -356,7 +406,7 @@ impl DraftState {
         false
     }
 
-    /// Fill draft with currently highlighted candidate and close drawer (NEVER auto-submits).
+    /// Replace active token with currently highlighted candidate and close drawer (NEVER auto-submits).
     pub fn apply_selected_candidate(&mut self) -> bool {
         let ActiveDrawer::CandidateList { selected, count } = self.drawer else {
             return false;
@@ -369,15 +419,20 @@ impl DraftState {
         let n = usize::from(self.cand_lens[idx])
             .min(48)
             .min(MAX_CONSOLE_LINE_BYTES);
-        if n == self.len && self.buf[..n] == self.cand_items[idx][..n] {
+        let start = usize::from(self.cand_replace_start).min(self.len);
+        if start == 0
+            && self.cand_kind == CompletionKind::Verb
+            && n == self.len
+            && self.buf[..n] == self.cand_items[idx][..n]
+        {
             self.drawer = ActiveDrawer::None;
             return false;
         }
-        self.buf[..n].copy_from_slice(&self.cand_items[idx][..n]);
-        self.len = n;
-        self.cursor = n;
-        self.overflowed = false;
+        let mut tok_copy = [0u8; 48];
+        tok_copy[..n].copy_from_slice(&self.cand_items[idx][..n]);
+        let tok = str_from_fixed(&tok_copy, n);
+        let ok = self.replace_token(start, tok, self.cand_append_space);
         self.drawer = ActiveDrawer::None;
-        true
+        ok
     }
 }

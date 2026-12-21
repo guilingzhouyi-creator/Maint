@@ -8,6 +8,7 @@ pub mod caller_grant;
 pub mod device_inventory;
 pub mod display_input;
 pub mod driver_port;
+mod driver_quarantine;
 pub mod firmware_inventory;
 pub mod fixed_buf;
 pub mod iommu;

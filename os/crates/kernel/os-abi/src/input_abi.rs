@@ -235,16 +235,33 @@ impl InputQueueGrantV2 {
 #[inline]
 #[must_use]
 pub const fn serial_byte_to_key_event(byte: u8, focus_gen: u64, tick: u64) -> Option<KeyEventV2> {
-    let (kc, mods, ch) = match byte {
-        b'\r' | b'\n' => (KEY_ENTER, 0u8, b'\n'),
-        0x08 | 0x7F => (KEY_BACKSPACE, 0, 0),
-        b'\t' => (KEY_TAB, 0, b'\t'),
-        0x03 => (KEY_C, KEY_MOD_CTRL, b'c'),
-        0x0C => (KEY_L, KEY_MOD_CTRL, b'l'),
-        0x1B => (KEY_ESC, 0, 0),
-        0x20..=0x7E => (KEY_NONE, 0, byte),
-        _ => return None,
-    };
+    const CTRL_MAP: [(u8, u16, u8, u8); 8] = [
+        (b'\r', KEY_ENTER, 0, b'\n'),
+        (b'\n', KEY_ENTER, 0, b'\n'),
+        (0x08, KEY_BACKSPACE, 0, 0),
+        (0x7F, KEY_BACKSPACE, 0, 0),
+        (b'\t', KEY_TAB, 0, b'\t'),
+        (0x03, KEY_C, KEY_MOD_CTRL, b'c'),
+        (0x0C, KEY_L, KEY_MOD_CTRL, b'l'),
+        (0x1B, KEY_ESC, 0, 0),
+    ];
+    let mut i = 0usize;
+    let mut kc = KEY_NONE;
+    let mut mods = 0u8;
+    let mut ch = byte;
+    let mut matched = byte >= 0x20 && byte <= 0x7E;
+    while !matched && i < CTRL_MAP.len() {
+        if CTRL_MAP[i].0 == byte {
+            kc = CTRL_MAP[i].1;
+            mods = CTRL_MAP[i].2;
+            ch = CTRL_MAP[i].3;
+            matched = true;
+        }
+        i += 1;
+    }
+    if !matched {
+        return None;
+    }
     Some(KeyEventV2::new(
         KeyCodeV2(kc),
         KeyActionV2::Press,

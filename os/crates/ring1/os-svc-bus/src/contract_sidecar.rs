@@ -4,7 +4,7 @@
 //! raw field specs) from mandatory execution semantics (`SemanticDepProfile` — missing blocks
 //! execution, and changes invalidate previously resolved plans).
 
-use os_abi::catalog_view::{CatalogProjectionEntry, CatalogProjectionView};
+use os_abi::catalog_view::CatalogProjectionView;
 use os_abi::crypto::Sha256;
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::copy_fixed_ascii;
@@ -246,10 +246,7 @@ pub fn project_registry_to_view<const CAP: usize, const VCAP: usize>(
         } else {
             CatalogEntryState::Discoverable
         };
-        if out
-            .push(CatalogProjectionEntry::from_contract(c, state))
-            .is_ok()
-        {
+        if out.push_contract(c, state).is_ok() {
             added += 1;
             true
         } else {

@@ -108,7 +108,7 @@ impl<const N: usize> Cpl3ProcessTable<N> {
     ) {
         if idx < N {
             self.slots[idx] = slot_from_desc(d, default_id, default_realm, initial_state);
-            self.saved_frames[idx] = initial_user_frame(&self.slots[idx]);
+            write_initial_user_frame(&mut self.saved_frames[idx], &self.slots[idx]);
         }
     }
 
@@ -117,7 +117,7 @@ impl<const N: usize> Cpl3ProcessTable<N> {
     pub fn reset_slot_frame(&mut self, idx: usize, new_state: Cpl3SlotState) {
         if idx < N && self.slots[idx].pml4_phys != 0 {
             self.slots[idx].state = new_state;
-            self.saved_frames[idx] = initial_user_frame(&self.slots[idx]);
+            write_initial_user_frame(&mut self.saved_frames[idx], &self.slots[idx]);
             self.flush_slot_mask |= 1u8 << (idx as u8);
         }
     }
@@ -171,17 +171,17 @@ impl<const N: usize> Cpl3ProcessTable<N> {
     }
 }
 
-pub const fn initial_user_frame(slot: &Cpl3ProcessSlot) -> TrapFrame {
-    TrapFrame {
-        rdi: slot.shm_portal_vaddr,
-        vector: TRAP_VECTOR_SYSCALL_SWITCH,
-        rip: slot.entry_vaddr,
-        cs: USER_CS_SEL as u64,
-        rflags: KERN_USER_RFLAGS_IRQ_ENABLED,
-        rsp: slot.stack_top_vaddr,
-        ss: USER_DS_SEL as u64,
-        ..TrapFrame::ZERO
-    }
+#[cold]
+#[inline(never)]
+pub fn write_initial_user_frame(dst: &mut TrapFrame, slot: &Cpl3ProcessSlot) {
+    *dst = TrapFrame::ZERO;
+    dst.rdi = slot.shm_portal_vaddr;
+    dst.vector = TRAP_VECTOR_SYSCALL_SWITCH;
+    dst.rip = slot.entry_vaddr;
+    dst.cs = USER_CS_SEL as u64;
+    dst.rflags = KERN_USER_RFLAGS_IRQ_ENABLED;
+    dst.rsp = slot.stack_top_vaddr;
+    dst.ss = USER_DS_SEL as u64;
 }
 
 pub fn stamp_percpu_slot(percpu: &mut PerCpuArea, slot: &Cpl3ProcessSlot) {

@@ -45,6 +45,7 @@ pub const ABI_IDL_MSG_MAGIC: u32 = u32::from_le_bytes(*b"R0ID");
 pub const ABI_FB_DESC_MAGIC: u32 = u32::from_le_bytes(*b"R0FB");
 pub const ABI_DISPLAY_GRANT_MAGIC: u32 = u32::from_le_bytes(*b"R0SG");
 pub const ABI_KEY_EVENT_MAGIC: u32 = u32::from_le_bytes(*b"R0KY");
+pub const ABI_POINTER_EVENT_MAGIC: u32 = u32::from_le_bytes(*b"R0PM");
 pub const ABI_INPUT_GRANT_MAGIC: u32 = u32::from_le_bytes(*b"R0IG");
 pub const ABI_CONSOLE_PORTAL_MAGIC: u32 = u32::from_le_bytes(*b"R0CP");
 pub const ABI_INIT_USER_MAGIC: u32 = u32::from_le_bytes(*b"R0IU");

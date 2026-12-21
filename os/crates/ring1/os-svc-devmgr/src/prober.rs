@@ -9,6 +9,12 @@ use os_abi::device_abi::{BusEnumeratorPort, BusKind, DeviceDescV2};
 use os_abi::error::KernelErrorCode;
 
 const MAX_TRACKED_BUS_EPOCHS: usize = 8;
+const UID_LUT_EMPTY: u8 = u8::MAX;
+
+#[inline(always)]
+const fn uid_hash(uid: u32) -> usize {
+    ((uid.wrapping_mul(0x9E37_79B1)) >> 26) as usize & 63
+}
 
 /// Read-only bus enumerator wrapping a snapshot slice exported from Ring 0 `DeviceInventoryQuery`.
 #[derive(Debug, Clone, Copy)]
@@ -165,6 +171,7 @@ pub struct DeviceProber<const MAX_DEVS: usize = 32> {
     live_mask: u64,
     epoch_skips: u64,
     last_epochs: [(u16, u64); MAX_TRACKED_BUS_EPOCHS],
+    uid_lut: [u8; 64],
     uids: [u32; MAX_DEVS],
     bus_kinds: [u16; MAX_DEVS],
     descs: [DeviceDescV2; MAX_DEVS],
@@ -189,6 +196,7 @@ impl<const MAX_DEVS: usize> DeviceProber<MAX_DEVS> {
             live_mask: 0,
             epoch_skips: 0,
             last_epochs: [(0u16, 0u64); MAX_TRACKED_BUS_EPOCHS],
+            uid_lut: [UID_LUT_EMPTY; 64],
             uids: [0u32; MAX_DEVS],
             bus_kinds: [0u16; MAX_DEVS],
             descs: [DeviceDescV2::empty(); MAX_DEVS],
@@ -243,15 +251,8 @@ impl<const MAX_DEVS: usize> DeviceProber<MAX_DEVS> {
 
     #[must_use]
     pub fn get(&self, device_uid: u32) -> Option<&DeviceDescV2> {
-        let mut mask = self.live_mask;
-        while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if self.uids[idx] == device_uid {
-                return Some(&self.descs[idx]);
-            }
-        }
-        None
+        let idx = self.find_slot(device_uid)?;
+        Some(&self.descs[idx])
     }
 
     /// Probe one open `BusEnumeratorPort`, skipping in O(1) when `current_epoch()` is unchanged
@@ -296,6 +297,7 @@ impl<const MAX_DEVS: usize> DeviceProber<MAX_DEVS> {
                 self.uids[slot] = dev.device_uid;
                 self.bus_kinds[slot] = bus.0;
                 self.descs[slot] = *dev;
+                self.insert_uid_lut(dev.device_uid, slot);
                 seen_mask |= 1u64 << slot;
                 if report.added_count < SVC_MAX_DEVMGR_PROBES {
                     report.added_uids[report.added_count] = dev.device_uid;
@@ -305,6 +307,7 @@ impl<const MAX_DEVS: usize> DeviceProber<MAX_DEVS> {
         }
 
         // Any previously tracked device on this bus that disappeared is flagged as removed.
+        let mut removed_any = false;
         let mut scan = self.live_mask;
         while scan != 0 {
             let slot = scan.trailing_zeros() as usize;
@@ -314,11 +317,15 @@ impl<const MAX_DEVS: usize> DeviceProber<MAX_DEVS> {
                 self.live_mask &= !(1u64 << slot);
                 self.uids[slot] = 0;
                 self.bus_kinds[slot] = 0;
+                removed_any = true;
                 if report.removed_count < SVC_MAX_DEVMGR_PROBES {
                     report.removed_uids[report.removed_count] = uid;
                     report.removed_count += 1;
                 }
             }
+        }
+        if removed_any {
+            self.rebuild_uid_lut();
         }
 
         self.record_epoch(bus.0, cur_epoch);
@@ -326,12 +333,40 @@ impl<const MAX_DEVS: usize> DeviceProber<MAX_DEVS> {
     }
 
     #[inline]
+    fn insert_uid_lut(&mut self, uid: u32, slot: usize) {
+        let start = uid_hash(uid);
+        for step in 0..64usize {
+            let b = (start + step) & 63;
+            if self.uid_lut[b] == UID_LUT_EMPTY {
+                self.uid_lut[b] = slot as u8;
+                return;
+            }
+        }
+    }
+
+    fn rebuild_uid_lut(&mut self) {
+        self.uid_lut.fill(UID_LUT_EMPTY);
+        let mut m = self.live_mask;
+        while m != 0 {
+            let slot = m.trailing_zeros() as usize;
+            m &= m - 1;
+            self.insert_uid_lut(self.uids[slot], slot);
+        }
+    }
+
+    #[inline]
     fn find_slot(&self, uid: u32) -> Option<usize> {
-        let mut mask = self.live_mask;
-        while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if self.uids[idx] == uid {
+        if uid == 0 || self.live_mask == 0 {
+            return None;
+        }
+        let start = uid_hash(uid);
+        for step in 0..64usize {
+            let s = self.uid_lut[(start + step) & 63];
+            if s == UID_LUT_EMPTY {
+                return None;
+            }
+            let idx = usize::from(s);
+            if idx < MAX_DEVS && ((self.live_mask >> idx) & 1) != 0 && self.uids[idx] == uid {
                 return Some(idx);
             }
         }

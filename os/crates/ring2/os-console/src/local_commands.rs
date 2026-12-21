@@ -217,8 +217,19 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         Ok(outcome)
     }
 
+    /// Cold isolated handler for `jobs.list` so its `IdlResultTableV2` local never bloats `submit_line`.
+    #[inline(never)]
+    fn handle_local_jobs_list(&mut self) {
+        let mut tbl = os_abi::idl::IdlResultTableV2::new("RING 2 USER JOBS (os-user-procmgr)");
+        self.user_procmgr
+            .export_jobs_table_into(self.active_session_id, &mut tbl);
+        self.render_result_table(&tbl);
+        self.finish_active_job(0);
+    }
+
     /// Execute Ring 2 local console / user-job built-ins by decoding validated IDL wire args
     /// (zero raw CLI string re-splitting), returning `true` if handled locally.
+    #[inline(never)]
     pub(crate) fn try_handle_local_builtin(
         &mut self,
         inv: &ParsedIdlInvocation,
@@ -264,9 +275,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             return true;
         }
         if op_id == OP_USER_JOBS_LIST {
-            let tbl = self.user_procmgr.export_jobs_table(self.active_session_id);
-            self.render_result_table(&tbl);
-            self.finish_active_job(0);
+            self.handle_local_jobs_list();
             return true;
         }
         if op_id == OP_USER_JOB_CANCEL {
@@ -339,7 +348,14 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 len: 1,
             });
         }
-        if self.draft.len == 0 {
+        if self.draft.as_str().trim().is_empty() {
+            if !preview_only {
+                self.fold_prompt_transient(true);
+                self.draft.clear();
+                self.predict_mode = PredictionViewMode::Inline;
+                self.advance_to_new_prompt();
+                return ConsoleLoopEvent::Edited;
+            }
             return self.reject_parse_err(ConsoleParseError {
                 kind: ConsoleParseErrorKind::EmptyInput,
                 offset: 0,

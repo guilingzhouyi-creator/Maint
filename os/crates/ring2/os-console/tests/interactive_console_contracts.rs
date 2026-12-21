@@ -279,7 +279,12 @@ fn capability_scoped_highlighter_l0_renderer_and_streaming_watchdog_work() {
     let mut fb = vec![0u32; 352 * 216];
     let mut rects = [DirtyRectV2::default(); 16];
     let params = c.grid.packed_band_params(352, 216, 352, 0, 216, 0, c.theme);
-    let (rn, px) = os_console::rasterize_l0_packed_band(&params, None, &mut fb, &mut rects);
+    let (rn, px) = os_console::rasterize_l0_packed_band(
+        &params,
+        os_abi::display_abi::ScrollbarDrawOp::None,
+        &mut fb,
+        &mut rects,
+    );
     assert!(rn > 0 && px > 0);
 
     // Streaming consumer enforces req_seq filtering, gap markers, and watchdog rerender epoch.

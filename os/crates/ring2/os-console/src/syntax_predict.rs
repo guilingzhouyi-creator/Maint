@@ -368,3 +368,30 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     }
     None
 }
+
+pub(crate) const fn principal_label(kind: u8) -> &'static str {
+    match kind {
+        os_abi::constants::SVC_PRINCIPAL_HUMAN_CLI => "human",
+        os_abi::constants::SVC_PRINCIPAL_AI_AGENT => "agent",
+        os_abi::constants::SVC_PRINCIPAL_DAEMON_USER => "daemon",
+        os_abi::constants::SVC_PRINCIPAL_DAEMON_SYS => "sysd",
+        os_abi::constants::SVC_PRINCIPAL_KERNEL_SERVICE => "svc",
+        os_abi::constants::SVC_PRINCIPAL_USER_APP => "app",
+        os_abi::constants::SVC_PRINCIPAL_AUTOMATION => "auto",
+        _ => "scope",
+    }
+}
+
+pub(crate) const fn tier_envelope_label(max_tier: u8) -> (&'static str, u8) {
+    match max_tier {
+        0 => ("T0-RO", os_abi::color_abi::PAL_PROMPT_OK),
+        1 => ("T0..T1", os_abi::color_abi::PAL_TOK_PARAM),
+        _ => ("T0..T2", os_abi::color_abi::PAL_TOK_PARAM),
+    }
+}
+
+pub(crate) fn format_epoch_tag(epoch: u64, buf: &mut [u8; 24]) -> &str {
+    buf[..3].copy_from_slice(b"ep:");
+    let n = os_abi::ascii_fmt::write_u64_dec_slice(epoch, &mut buf[3..]);
+    str_from_fixed(buf, 3 + n)
+}

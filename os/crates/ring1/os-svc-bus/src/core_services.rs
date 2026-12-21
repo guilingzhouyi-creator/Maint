@@ -1,10 +1,6 @@
-//! Self-registering domain contract descriptors for GateOS core Ring 1 services
-//! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap).
-//!
-//! Self-registering per-domain `IdlOpContractV2` registration through `IdlSchemaRegistry`.
-//! with declarative per-domain [`IdlOpContractV2`] registration through [`IdlSchemaRegistry`].
-//! Every built-in domain uses the exact same `IdlSchemaRegistry::register` path as external
-//! dynamic services loaded after boot.
+//! Self-registering per-domain `IdlOpContractV2` descriptors for GateOS core Ring 1 services
+//! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap; same `IdlSchemaRegistry::register` path
+//! as dynamic external services loaded after boot).
 
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_FIRMWARE, DOMAIN_GOV,
@@ -12,13 +8,12 @@ use os_abi::constants::{
     IDL_CONTRACT_IDEMPOTENT, IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_NEEDS_TELEMETRY,
     IDL_CONTRACT_REQUIRES_APPROVAL, IDL_CONTRACT_REVERSIBLE, IDL_CONTRACT_SUPPORTS_PREVIEW,
     IDL_EFFECT_DESTRUCTIVE, IDL_EFFECT_PRIVILEGED_POLICY, IDL_EFFECT_READ_ONLY,
-    IDL_EFFECT_WRITE_EPHEMERAL, IDL_MAX_PARAMS, IDL_PARAM_HAS_BOUNDS, IDL_PARAM_REQUIRED,
-    KERN_CAP_RIGHT_CONFIGURE, KERN_CAP_RIGHT_INVOKE, KERN_CAP_RIGHT_READ, KERN_OBJ_DEVICE,
-    OP_COMPOSITOR_STATS, OP_CONSOLE_CLEAR, OP_CONSOLE_HELP, OP_CONSOLE_POWER_HALT,
-    OP_CONSOLE_STATUS, OP_CONSOLE_THEME, OP_DEVMGR_PROBE, OP_DEVMGR_TREE, OP_FW_TELEMETRY_READ,
-    OP_GOV_INSPECT, OP_IDL_SCHEMA_INSPECT, OP_IDL_SCHEMA_LIST, OP_PROCMGR_INSPECT,
-    OP_PROCMGR_MEM_STATS, OP_PROCMGR_SCHED_STATS, OP_USER_JOB_CANCEL, OP_USER_JOBS_LIST,
-    SVC_TIER_T0_READ_ONLY, SVC_TIER_T2_ELEVATED,
+    IDL_EFFECT_WRITE_EPHEMERAL, IDL_MAX_PARAMS, KERN_CAP_RIGHT_CONFIGURE, KERN_CAP_RIGHT_INVOKE,
+    KERN_CAP_RIGHT_READ, KERN_OBJ_DEVICE, OP_COMPOSITOR_STATS, OP_CONSOLE_CLEAR, OP_CONSOLE_HELP,
+    OP_CONSOLE_POWER_HALT, OP_CONSOLE_STATUS, OP_CONSOLE_THEME, OP_DEVMGR_PROBE, OP_DEVMGR_TREE,
+    OP_FW_TELEMETRY_READ, OP_GOV_INSPECT, OP_IDL_SCHEMA_INSPECT, OP_IDL_SCHEMA_LIST,
+    OP_PROCMGR_INSPECT, OP_PROCMGR_MEM_STATS, OP_PROCMGR_SCHED_STATS, OP_USER_JOB_CANCEL,
+    OP_USER_JOBS_LIST, SVC_TIER_T0_READ_ONLY, SVC_TIER_T2_ELEVATED,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{
@@ -26,9 +21,11 @@ use os_abi::idl::{
 };
 use os_abi::native_bus::NativeOpKind;
 
-pub use crate::core_services_storage::{NS_SERVICE_DESC, STORAGE_SERVICE_DESC};
 use crate::idl_registry::IdlSchemaRegistry;
 use crate::service_port::Ring1ServicePort;
+
+pub use crate::core_services_storage::{NS_SERVICE_DESC, STORAGE_SERVICE_DESC};
+use crate::core_services_storage::{P_APPROVAL, P_JOB_CANCEL, P_NAME, pack_value_hints};
 
 const fn count_core_contracts() -> usize {
     let mut sum = 0usize;
@@ -71,6 +68,8 @@ pub(crate) const fn p(
         default_val: 0,
         name: buf,
         name_len: len,
+        hints_off: 0,
+        hints_len: 0,
     }
 }
 
@@ -86,15 +85,22 @@ pub(crate) struct OpDef {
     pub contract_flags: u16,
     pub required_rights: u32,
     pub params: &'static [IdlParamSpecV2],
+    pub value_hints: &'static [(u16, &'static str)],
 }
 
 impl OpDef {
+    pub(crate) const fn with_hints(mut self, hints: &'static [(u16, &'static str)]) -> Self {
+        self.value_hints = hints;
+        self
+    }
+
     fn seal(&self) -> IdlOpContractV2 {
         let (name, name_len) = copy_fixed_ascii::<48>(self.name);
         let (summary, summary_len) = copy_fixed_ascii::<64>(self.summary);
         let mut params = [IdlParamSpecV2::empty(); IDL_MAX_PARAMS];
         let pcount = self.params.len().min(IDL_MAX_PARAMS);
         params[..pcount].copy_from_slice(&self.params[..pcount]);
+        let value_hints_pool = pack_value_hints(&mut params[..pcount], self.value_hints);
         IdlOpContractV2 {
             domain_id: self.domain_id,
             operation_id: self.operation_id,
@@ -114,6 +120,7 @@ impl OpDef {
             name_len,
             summary,
             summary_len,
+            value_hints_pool,
             schema_sha256: [0; 32],
         }
         .sealed()
@@ -139,34 +146,9 @@ pub(crate) const fn ro(
         contract_flags: F_RO,
         required_rights: KERN_CAP_RIGHT_READ,
         params,
+        value_hints: &[],
     }
 }
-
-pub(crate) const P_NAME: &[IdlParamSpecV2] = &[p(
-    1,
-    "name",
-    IdlPrimitiveType::BoundedUtf8,
-    IDL_PARAM_REQUIRED,
-    0,
-    48,
-)];
-const P_APPROVAL: &[IdlParamSpecV2] = &[p(1, "approval-id", IdlPrimitiveType::U64, 0, 1, u64::MAX)];
-pub(crate) const P_DEV_OPT: &[IdlParamSpecV2] = &[p(
-    1,
-    "device",
-    IdlPrimitiveType::U16,
-    IDL_PARAM_HAS_BOUNDS,
-    1,
-    1024,
-)];
-const P_JOB_CANCEL: &[IdlParamSpecV2] = &[p(
-    1,
-    "job-id",
-    IdlPrimitiveType::U64,
-    IDL_PARAM_REQUIRED | IDL_PARAM_HAS_BOUNDS,
-    1,
-    u64::MAX,
-)];
 
 /// Declarative per-domain contract module implementing [`Ring1ServicePort`].
 #[derive(Clone, Copy)]
@@ -226,6 +208,7 @@ pub const CONSOLE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             contract_flags: IDL_CONTRACT_IDEMPOTENT | IDL_CONTRACT_LOCAL_RING2,
             required_rights: KERN_CAP_RIGHT_INVOKE,
             params: &[],
+            value_hints: &[],
         },
         OpDef {
             name: "console.help",
@@ -238,6 +221,7 @@ pub const CONSOLE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             contract_flags: F_RO_LOCAL,
             required_rights: KERN_CAP_RIGHT_READ,
             params: &[],
+            value_hints: &[],
         },
         OpDef {
             name: "console.theme",
@@ -250,6 +234,7 @@ pub const CONSOLE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             contract_flags: IDL_CONTRACT_IDEMPOTENT | IDL_CONTRACT_LOCAL_RING2,
             required_rights: KERN_CAP_RIGHT_INVOKE,
             params: P_NAME,
+            value_hints: &[(1, "slate-dark|midnight|high-contrast")],
         },
         OpDef {
             name: "power.halt",
@@ -262,6 +247,7 @@ pub const CONSOLE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             contract_flags: F_T2,
             required_rights: KERN_CAP_RIGHT_CONFIGURE | KERN_CAP_RIGHT_INVOKE,
             params: P_APPROVAL,
+            value_hints: &[],
         },
         ro(
             "sys.status",
@@ -346,6 +332,7 @@ pub const IDL_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             contract_flags: F_RO_LOCAL,
             required_rights: KERN_CAP_RIGHT_READ,
             params: &[],
+            value_hints: &[],
         },
     ],
 };
@@ -367,6 +354,7 @@ pub const USER_PROCMGR_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor
                 | IDL_CONTRACT_LOCAL_RING2,
             required_rights: KERN_CAP_RIGHT_INVOKE,
             params: P_JOB_CANCEL,
+            value_hints: &[],
         },
         OpDef {
             name: "jobs.list",
@@ -379,6 +367,7 @@ pub const USER_PROCMGR_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor
             contract_flags: F_RO_LOCAL,
             required_rights: KERN_CAP_RIGHT_READ,
             params: &[],
+            value_hints: &[],
         },
     ],
 };

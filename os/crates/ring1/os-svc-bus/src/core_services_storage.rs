@@ -12,7 +12,53 @@ use os_abi::constants::{
 use os_abi::idl::{IdlParamSpecV2, IdlPrimitiveType};
 use os_abi::native_bus::NativeOpKind;
 
-use crate::core_services::{CoreDomainDescriptor, F_T1, F_T2, OpDef, P_DEV_OPT, P_NAME, p, ro};
+use crate::core_services::{CoreDomainDescriptor, F_T1, F_T2, OpDef, p, ro};
+
+pub(crate) const P_NAME: &[IdlParamSpecV2] = &[p(
+    1,
+    "name",
+    IdlPrimitiveType::BoundedUtf8,
+    IDL_PARAM_REQUIRED,
+    0,
+    48,
+)];
+pub(crate) const P_APPROVAL: &[IdlParamSpecV2] =
+    &[p(1, "approval-id", IdlPrimitiveType::U64, 0, 1, u64::MAX)];
+pub(crate) const P_DEV_OPT: &[IdlParamSpecV2] = &[p(
+    1,
+    "device",
+    IdlPrimitiveType::U16,
+    IDL_PARAM_HAS_BOUNDS,
+    1,
+    1024,
+)];
+pub(crate) const P_JOB_CANCEL: &[IdlParamSpecV2] = &[p(
+    1,
+    "job-id",
+    IdlPrimitiveType::U64,
+    IDL_PARAM_REQUIRED | IDL_PARAM_HAS_BOUNDS,
+    1,
+    u64::MAX,
+)];
+
+pub(crate) fn pack_value_hints(params: &mut [IdlParamSpecV2], hints: &[(u16, &str)]) -> [u8; 64] {
+    let mut pool = [0u8; 64];
+    let mut off = 0usize;
+    for &(field_id, hint_str) in hints {
+        let b = hint_str.as_bytes();
+        let n = os_abi::utf8::floor_char_boundary(b, pool.len().saturating_sub(off));
+        if n == 0 {
+            continue;
+        }
+        if let Some(spec) = params.iter_mut().find(|s| s.field_id == field_id) {
+            pool[off..off + n].copy_from_slice(&b[..n]);
+            spec.hints_off = off as u8;
+            spec.hints_len = n as u8;
+            off += n;
+        }
+    }
+    pool
+}
 
 const P_CACHE_PLAN: &[IdlParamSpecV2] = &[
     p(
@@ -112,6 +158,7 @@ pub const NS_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             contract_flags: F_T1,
             required_rights: KERN_CAP_RIGHT_INVOKE | KERN_CAP_RIGHT_CONFIGURE,
             params: P_NAME,
+            value_hints: &[(1, "workspace|build-only|audit")],
         },
     ],
 };
@@ -135,7 +182,8 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             OP_STORAGE_CACHE_PLAN,
             NativeOpKind::Preview,
             P_CACHE_PLAN,
-        ),
+        )
+        .with_hints(&[(1, "7d|30d|90d"), (2, "64MiB|256MiB|1GiB")]),
         OpDef {
             name: "storage.disk.format",
             summary: "Format target block device (T2 destructive; approval required)",
@@ -147,6 +195,7 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             contract_flags: F_T2,
             required_rights: KERN_CAP_RIGHT_WRITE | KERN_CAP_RIGHT_CONFIGURE,
             params: P_DISK_FMT,
+            value_hints: &[],
         },
         ro(
             "storage.growth",
@@ -155,7 +204,8 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             OP_STORAGE_GROWTH_QUERY,
             NativeOpKind::Read,
             P_GROWTH,
-        ),
+        )
+        .with_hints(&[(1, "1h|24h|7d|30d")]),
         OpDef {
             name: "storage.mount",
             summary: "Mount an online volume into the active session namespace",
@@ -167,6 +217,7 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             contract_flags: F_T1,
             required_rights: KERN_CAP_RIGHT_WRITE | KERN_CAP_RIGHT_CONFIGURE,
             params: P_MOUNT,
+            value_hints: &[(3, "ro|rw"), (6, "session|persistent")],
         },
         OpDef {
             name: "storage.object.snapshot",
@@ -179,6 +230,7 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             contract_flags: F_T1,
             required_rights: KERN_CAP_RIGHT_WRITE,
             params: P_DEV_OPT,
+            value_hints: &[],
         },
         ro(
             "storage.pool.inspect",
@@ -199,6 +251,7 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             contract_flags: F_T1,
             required_rights: KERN_CAP_RIGHT_WRITE | KERN_CAP_RIGHT_CONFIGURE,
             params: P_UNMOUNT,
+            value_hints: &[],
         },
     ],
 };

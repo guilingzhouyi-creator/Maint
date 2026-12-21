@@ -53,6 +53,7 @@ impl<const JOBS: usize, const SESSIONS: usize> UserProcessManager<JOBS, SESSIONS
         valid_mask_u64(JOBS)
     };
 
+    #[inline(always)]
     #[must_use]
     pub const fn new() -> Self {
         let _ = Self::JOB_VALID_MASK;

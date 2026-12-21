@@ -27,10 +27,8 @@ impl<const JOBS: usize, const SESSIONS: usize> UserProcessManager<JOBS, SESSIONS
         }
     }
 
-    /// Export live Ring 2 jobs into a zero-alloc [`IdlResultTableV2`] for `jobs.list`.
-    #[must_use]
-    pub fn export_jobs_table(&self, session_id: u32) -> IdlResultTableV2 {
-        let mut t = IdlResultTableV2::new("RING 2 USER JOBS (os-user-procmgr)");
+    /// Export live Ring 2 jobs into a caller-provided [`IdlResultTableV2`] (zero by-value return copy).
+    pub fn export_jobs_table_into(&self, session_id: u32, t: &mut IdlResultTableV2) {
         let _ = t.add_column(IdlColumnDescV2::new("JOB_ID", 8));
         let _ = t.add_column(IdlColumnDescV2::new("STATE", 12));
         let _ = t.add_column(IdlColumnDescV2::new("STAGES", 8));
@@ -59,6 +57,13 @@ impl<const JOBS: usize, const SESSIONS: usize> UserProcessManager<JOBS, SESSIONS
                 IdlCellV2::text(r.label_str()),
             ]);
         }
+    }
+
+    /// Export live Ring 2 jobs into a zero-alloc [`IdlResultTableV2`] for `jobs.list`.
+    #[must_use]
+    pub fn export_jobs_table(&self, session_id: u32) -> IdlResultTableV2 {
+        let mut t = IdlResultTableV2::new("RING 2 USER JOBS (os-user-procmgr)");
+        self.export_jobs_table_into(session_id, &mut t);
         t
     }
 }

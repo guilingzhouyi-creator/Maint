@@ -221,6 +221,7 @@ fn operation_enums_plan_fsm_and_catalog_projection_lcp() {
             name_len: nl,
             summary: sb,
             summary_len: sl,
+            value_hints_pool: [0; 64],
             schema_sha256: [0; 32],
         }
         .sealed();

@@ -312,6 +312,38 @@ impl ScrollbarMetrics {
         active_scroll: false,
         visible: false,
     };
+
+    #[inline]
+    #[must_use]
+    pub const fn track_rect(self) -> DirtyRectV2 {
+        DirtyRectV2 {
+            x: self.track_x,
+            y: self.track_y,
+            width: self.track_w,
+            height: self.track_h,
+        }
+    }
+}
+
+/// Incremental right-margin scrollbar render operation (supports clean hide-on-clear erasure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollbarDrawOp {
+    #[default]
+    None,
+    Draw(ScrollbarMetrics),
+    Erase(DirtyRectV2),
+}
+
+impl ScrollbarDrawOp {
+    #[inline]
+    #[must_use]
+    pub const fn rect(self) -> Option<DirtyRectV2> {
+        match self {
+            Self::None => None,
+            Self::Draw(s) => Some(s.track_rect()),
+            Self::Erase(r) => Some(r),
+        }
+    }
 }
 
 /// Borrowed descriptor of a packed `PackedCell` grid for band-staged L0 rasterization.

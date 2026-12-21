@@ -22,39 +22,13 @@ pub const LOCALE_ENTRY_BYTES: usize = 12;
 /// Bounded entry cap keeping validation O(N) strictly sub-millisecond in zero-heap Ring 1/2.
 pub const LOCALE_MAX_ENTRIES: usize = 256;
 
-/// Strongly-typed UI message identifier resolved via [`LocaleCatalogPort`].
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct LocaleMessageId(pub u32);
-
-pub const MSG_HELP_TITLE: LocaleMessageId = LocaleMessageId(1);
-pub const MSG_STATUS_HINTS: LocaleMessageId = LocaleMessageId(2);
-pub const MSG_ERR_SHELL_META: LocaleMessageId = LocaleMessageId(10);
-pub const MSG_ERR_UNKNOWN_VERB: LocaleMessageId = LocaleMessageId(11);
-pub const MSG_ERR_UNKNOWN_FLAG: LocaleMessageId = LocaleMessageId(12);
-pub const MSG_ERR_MISSING_FLAG: LocaleMessageId = LocaleMessageId(13);
-pub const MSG_ERR_INVALID_SYNTAX: LocaleMessageId = LocaleMessageId(14);
-pub const MSG_F1_DEFAULT_HELP: LocaleMessageId = LocaleMessageId(20);
-pub const MSG_OVERFLOW_WARN: LocaleMessageId = LocaleMessageId(21);
-pub const MSG_WATCHDOG_RERENDER: LocaleMessageId = LocaleMessageId(22);
-
-/// Canonical standardized neutral English strings compiled into the base OS.
-#[must_use]
-pub const fn english_default_message(id: LocaleMessageId) -> &'static str {
-    match id.0 {
-        1 => "CAPABILITY-SCOPED NATIVE IDL COMMANDS",
-        2 => "Tab:complete  PgUp/Dn:scroll  F1:help  Ctrl+P:preview ",
-        10 => "ERR: shell metacharacters forbidden (Zero-PTY typed IDL only)",
-        11 => "ERR: unknown IDL verb (run console.help or press Tab)",
-        12 => "ERR: unknown --flag for verb",
-        13 => "ERR: missing required --flag",
-        14 => "ERR: invalid typed IDL syntax (zero kernel dispatch)",
-        20 => "[F1 HELP] Type verb + Tab/F2/Ctrl+P; F1 toggles parameter help",
-        21 => "[OVERFLOW >256B: line invalidated, press Backspace/Ctrl+C]",
-        22 => "[WATCHDOG] FORCED FULL VIEWPORT RERENDER",
-        _ => "",
-    }
-}
+pub use crate::locale_messages::{
+    LocaleMessageId, MSG_ERR_DUPLICATE_FLAG, MSG_ERR_INVALID_SYNTAX, MSG_ERR_INVALID_VALUE,
+    MSG_ERR_LINE_TOO_LONG, MSG_ERR_MISSING_FLAG, MSG_ERR_MISSING_VALUE, MSG_ERR_OUT_OF_RANGE,
+    MSG_ERR_SHELL_META, MSG_ERR_TRAILING_ARGS, MSG_ERR_UNKNOWN_FLAG, MSG_ERR_UNKNOWN_VERB,
+    MSG_F1_DEFAULT_HELP, MSG_HELP_TITLE, MSG_OVERFLOW_WARN, MSG_STATUS_HINTS,
+    MSG_WATCHDOG_RERENDER, english_default_message,
+};
 
 /// Decoded 32-byte header of a read-only `LOCALE.PACK` image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -2,9 +2,9 @@
 
 use os_abi::bitset_pool::GenHandle;
 use os_abi::constants::{
-    BUS_KIND_ACPI_PLATFORM, BUS_KIND_PCIE_ECAM, DOMAIN_INPUT, DRV_CLASS_INPUT,
-    PCI_SPEC_CLASS_INPUT, SVC_MATCH_BUS, SVC_MATCH_CLASS, SVC_MATCH_DEVICE, SVC_MATCH_VENDOR,
-    VIRTIO_SPEC_DEV_INPUT, VIRTIO_SPEC_PCI_VENDOR_ID,
+    BUS_KIND_ACPI_PLATFORM, BUS_KIND_PCIE_ECAM, BUS_KIND_USB_XHCI_HID, DOMAIN_INPUT,
+    DRV_CLASS_INPUT, PCI_SPEC_CLASS_INPUT, SVC_MATCH_BUS, SVC_MATCH_CLASS, SVC_MATCH_DEVICE,
+    SVC_MATCH_SUBCLASS, SVC_MATCH_VENDOR, VIRTIO_SPEC_DEV_INPUT, VIRTIO_SPEC_PCI_VENDOR_ID,
 };
 use os_abi::device_abi::{
     DeviceDescV2, DriverBindPlanV2, DriverClassId, DriverClassManagerPort, DriverMatchRuleV2,
@@ -48,9 +48,47 @@ pub fn default_input_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 
     ]
 }
 
-/// Reference Open Driver Class Manager #5: Input & Keyboard (`INPUT`).
+/// Declarative multi-input match rules supporting PCIe VirtIO-Input, ACPI PS/2 keyboard,
+/// ACPI PS/2 IntelliMouse (subclass `0x02`), and USB-xHCI-HID dual/multi-mouse devices (`0` hardcoding).
+#[must_use]
+pub fn default_multi_input_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 4] {
+    let base = default_input_match_rules(image_hash_prefix);
+    [
+        base[0],
+        base[1],
+        DriverMatchRuleV2 {
+            rule_id: 5003,
+            class_id: DRV_CLASS_INPUT,
+            bus_kind: BUS_KIND_ACPI_PLATFORM,
+            match_mask: SVC_MATCH_BUS | SVC_MATCH_CLASS | SVC_MATCH_SUBCLASS,
+            class_code: PCI_SPEC_CLASS_INPUT,
+            subclass: 0x02,
+            driver_image_hash_prefix: image_hash_prefix,
+            priority: 110,
+            max_dma_budget_mb: 0,
+            service_id_hint: 1202,
+            ..DriverMatchRuleV2::empty()
+        }
+        .seal(),
+        DriverMatchRuleV2 {
+            rule_id: 5004,
+            class_id: DRV_CLASS_INPUT,
+            bus_kind: BUS_KIND_USB_XHCI_HID,
+            match_mask: SVC_MATCH_BUS | SVC_MATCH_CLASS,
+            class_code: 0x03,
+            driver_image_hash_prefix: image_hash_prefix,
+            priority: 130,
+            max_dma_budget_mb: 1,
+            service_id_hint: 1203,
+            ..DriverMatchRuleV2::empty()
+        }
+        .seal(),
+    ]
+}
+
+/// Reference Open Driver Class Manager #5: Input, Keyboard & Dual-Mouse (`INPUT`, default cap `8`).
 #[derive(Debug, Clone)]
-pub struct InputClassManager<const MAX_DEVS: usize = 4> {
+pub struct InputClassManager<const MAX_DEVS: usize = 8> {
     id_alloc: DriverIdAllocator,
     bound: BoundDeviceTable<u16, MAX_DEVS>,
 }

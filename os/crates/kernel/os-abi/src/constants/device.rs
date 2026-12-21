@@ -6,6 +6,7 @@ pub const BUS_KIND_ACPI_PLATFORM: u16 = 2;
 pub const BUS_KIND_VIRTIO_MMIO: u16 = 3;
 pub const BUS_KIND_VIRTUAL_SYNTH: u16 = 4;
 pub const BUS_KIND_FIRMWARE_TABLE: u16 = 5;
+pub const BUS_KIND_USB_XHCI_HID: u16 = 6;
 pub const BUS_KIND_EXT_BASE: u16 = 0x8000;
 
 /// Well-known open driver class identifiers (`0x8000..=0xFFFF` reserved for external classes).

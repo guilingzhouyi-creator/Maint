@@ -1412,3 +1412,170 @@ pub fn proof_eevdf_vlag_and_timer_next_expiry_bounds() {
     let expected = if d1 <= d2 { d1 } else { d2 };
     assert_eq!(wheel.next_expiry_tick(), Some(expected));
 }
+
+// 27. Stage V1/V3: Exact dirty-rect coalescer leaks 0 unrasterized pixels & PointerEventV2 bounds.
+#[kani::proof]
+#[kani::unwind(6)]
+pub fn proof_exact_coalesce_zero_pixel_leak_and_pointer_event_bounds() {
+    use os_abi::display_abi::DirtyRectV2;
+    use os_abi::display_geom::coalesce_dirty_rects_exact;
+    use os_abi::pointer_abi::{
+        PTR_BTN_ALL, PTR_FLAG_ALL, PointerEventKind, PointerEventV2, PointerSeatRole,
+    };
+
+    let x0: u16 = kani::any();
+    let y0: u16 = kani::any();
+    let w0: u16 = kani::any();
+    let h0: u16 = kani::any();
+    let x1: u16 = kani::any();
+    let y1: u16 = kani::any();
+    let w1: u16 = kani::any();
+    let h1: u16 = kani::any();
+    kani::assume(x0 <= 128 && y0 <= 128 && w0 > 0 && w0 <= 64 && h0 > 0 && h0 <= 16);
+    kani::assume(x1 <= 128 && y1 <= 128 && w1 > 0 && w1 <= 64 && h1 > 0 && h1 <= 16);
+    let src = [
+        DirtyRectV2 {
+            x: x0,
+            y: y0,
+            width: w0,
+            height: h0,
+        },
+        DirtyRectV2 {
+            x: x1,
+            y: y1,
+            width: w1,
+            height: h1,
+        },
+    ];
+    let mut out = [DirtyRectV2::default(); 2];
+    let (n, consumed) = coalesce_dirty_rects_exact(&src, &mut out);
+    assert_eq!(consumed, 2);
+    assert!(n >= 1 && n <= 2);
+    // Exact-coverage invariant: total blitted pixel area NEVER exceeds sum of source areas!
+    let src_area = u32::from(w0) * u32::from(h0) + u32::from(w1) * u32::from(h1);
+    let mut out_area = 0u32;
+    for r in out.iter().take(n) {
+        out_area += u32::from(r.width) * u32::from(r.height);
+    }
+    assert_eq!(out_area, src_area);
+
+    // PointerEventV2 validation fails closed on bad flags/buttons/uid=0.
+    let flags: u8 = kani::any();
+    let buttons: u8 = kani::any();
+    let uid: u32 = kani::any();
+    let pev = PointerEventV2::new(
+        PointerEventKind::Wheel,
+        flags,
+        uid,
+        buttons,
+        0,
+        0,
+        0,
+        1,
+        0,
+        PointerSeatRole::Primary,
+        1,
+    );
+    let ok = (flags & !PTR_FLAG_ALL) == 0 && (buttons & !PTR_BTN_ALL) == 0 && uid != 0;
+    assert_eq!(pev.validate().is_ok(), ok);
+}
+
+// 28. Stage V4: Ring 0 DriverAuthorityTable enforces broker realm & all-bus device_uid exclusivity.
+#[kani::proof]
+#[kani::unwind(12)]
+// ALLOW_REASON: O(1) deterministic CRC32C stubs isolate Ring 0 anti-bypass realm & uid uniqueness invariant.
+#[kani::stub(os_abi::codec::crc32c_abi, stub_fast_crc32c)]
+#[kani::stub(os_abi::codec::crc32c_const, stub_fast_crc32c)]
+// ALLOW_REASON: O(1) deterministic CRC32C update stubs keep symbolic DriverGrantBundleV2 seal bounded.
+#[kani::stub(os_abi::codec::crc32c_update, stub_fast_crc32c_update)]
+#[kani::stub(os_abi::codec::crc32c_update_const, stub_fast_crc32c_update)]
+pub fn proof_driver_authority_non_pcie_uid_exclusivity_and_realm_gate() {
+    use os_abi::cap_obj::rights_mask_allowed_for_kind;
+    use os_abi::constants::{
+        BUS_KIND_USB_XHCI_HID, KERN_CAP_FLAG_LIVE, KERN_OBJ_NOTIFICATION, KERN_OBJ_SHM_RING,
+    };
+    use os_abi::driver_grant::DriverGrantBundleV2;
+    use os_tcb::cspace::{CapEntry, CapSpace};
+    use os_tcb::objects::DriverAuthorityTable;
+
+    let realm_raw: u8 = kani::any();
+    kani::assume(realm_raw < 6);
+    let Some(realm) = ProcessRealm::from_u8(realm_raw) else {
+        return;
+    };
+    let make_cap = |cap_id: u32, kind: u16, owner: u32| CapEntry {
+        cap_id,
+        generation: 1,
+        kind,
+        owner_domain_id: owner,
+        rights: rights_mask_allowed_for_kind(kind).unwrap_or(0),
+        object_ref: u64::from(cap_id),
+        badge: u64::from(cap_id),
+        flags: KERN_CAP_FLAG_LIVE,
+        parent_cap_id: 0,
+        parent_generation: 0,
+        revocation_epoch: 0,
+        uri_sha256_prefix: 0,
+    };
+    let mut cs: CapSpace<4, 2> = CapSpace::new();
+    let s1 = cs
+        .install_root(make_cap(1, KERN_OBJ_SHM_RING, 10))
+        .map_or(0, |c| c.cap_id);
+    let n1 = cs
+        .install_root(make_cap(2, KERN_OBJ_NOTIFICATION, 10))
+        .map_or(0, |c| c.cap_id);
+    let s2 = cs
+        .install_root(make_cap(3, KERN_OBJ_SHM_RING, 20))
+        .map_or(0, |c| c.cap_id);
+    let n2 = cs
+        .install_root(make_cap(4, KERN_OBJ_NOTIFICATION, 20))
+        .map_or(0, |c| c.cap_id);
+    let b1 = DriverGrantBundleV2 {
+        magic: 0,
+        abi_version: 0,
+        pcie_bdf: 0,
+        driver_domain_id: 10,
+        driver_generation: 1,
+        acs_group_id: 0,
+        irq_line: 0,
+        bus_kind: BUS_KIND_USB_XHCI_HID,
+        irq_signal_bit: 0,
+        grant_flags: 0,
+        mmio_bar_phys: 0,
+        mmio_bar_len: 0,
+        iommu_domain_id: 0,
+        dma_budget_bytes: 0,
+        bar_cap_slot: 0,
+        bar_cap_gen: 0,
+        irq_cap_slot: 0,
+        irq_cap_gen: 0,
+        iommu_cap_slot: 0,
+        iommu_cap_gen: 0,
+        shm_cap_slot: s1,
+        notif_cap_slot: n1,
+        reserved1: 0,
+        bundle_crc32c: 0,
+    }
+    .new_sealed();
+    let b2 = DriverGrantBundleV2 {
+        driver_domain_id: 20,
+        shm_cap_slot: s2,
+        notif_cap_slot: n2,
+        ..b1
+    }
+    .new_sealed();
+
+    let mut tbl: DriverAuthorityTable<2> = DriverAuthorityTable::new();
+    let r1 = tbl.register_driver_admitted(realm, 0x301, 0xABCD, 1, &b1, 0, &cs, &[]);
+    if matches!(
+        realm,
+        ProcessRealm::KernelCore | ProcessRealm::GovernanceControl
+    ) {
+        assert!(r1.is_ok());
+        // Second driver attempting to claim identical non-PCIe `device_uid` MUST fail closed!
+        let r2 = tbl.register_driver_admitted(realm, 0x301, 0x1234, 1, &b2, 1, &cs, &[]);
+        assert_eq!(r2, Err(KernelErrorCode::ProviderConflict));
+    } else {
+        assert_eq!(r1, Err(KernelErrorCode::PermissionDenied));
+    }
+}

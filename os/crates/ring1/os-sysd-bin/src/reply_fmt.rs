@@ -14,7 +14,7 @@ use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, ProcessRealm};
 use os_abi::stream_abi::{
     STREAM_FLAG_EOF, STREAM_FLAG_FIRST, StreamBackpressureMode, StreamChunkHeaderV2,
 };
-use os_svc_bus::IdlSchemaRegistry;
+use os_svc_bus::{IdlSchemaRegistry, Plan9TypedPipeline};
 
 pub fn compute_op_plan_digest(req: &ConsoleIpcRequestV2, wire_args: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
@@ -234,4 +234,33 @@ pub fn stream_table_into_reply(
             &row_buf[..rp],
         );
     }
+}
+
+/// Apply Plan 9 typed pipeline stages in place in an isolated stack frame (`#[inline(never)]`)
+/// so non-piped queries never pay an `IdlResultTableV2` stack reservation on Ring 1's bounded stack.
+#[inline(never)]
+pub fn apply_pipe_stages_in_place(
+    stages: &os_abi::pipe_stage_abi::PipeStageList,
+    target_tbl: &mut IdlResultTableV2,
+    freshness: DataFreshness,
+    caller_domain_id: u32,
+    policy_epoch: u64,
+) -> Result<(), KernelErrorCode> {
+    let pipe = Plan9TypedPipeline::from_stage_list(stages);
+    let filtered = pipe.execute_table_with_freshness::<1, 1>(
+        target_tbl,
+        freshness,
+        None,
+        caller_domain_id,
+        policy_epoch,
+    )?;
+    *target_tbl = filtered;
+    Ok(())
+}
+
+/// Cold stack-table fallback used only when callers omit Domain D `typed_table` (host tests).
+#[inline(never)]
+pub fn with_fallback_table<R>(f: impl FnOnce(&mut IdlResultTableV2) -> R) -> R {
+    let mut tmp = IdlResultTableV2::new("");
+    f(&mut tmp)
 }

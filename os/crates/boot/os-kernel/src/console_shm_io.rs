@@ -40,23 +40,34 @@ pub fn request_needs_live_telemetry(portal_hhdm_va: u64) -> bool {
 
 #[inline]
 const fn compute_attached_domains_mask(f: &BridgeInitFacts) -> u32 {
-    let mut mask = (1u32 << DOMAIN_CONSOLE) | (1u32 << DOMAIN_GOV) | (1u32 << DOMAIN_IDL_REGISTRY);
-    if f.active_procs > 0 {
-        mask |= 1u32 << DOMAIN_PROCMGR;
-    }
-    if f.devices_discovered > 0 || f.devices_online > 0 {
-        mask |= 1u32 << DOMAIN_DEVMGR;
-    }
-    if f.fw_nodes_verified > 0 {
-        mask |= 1u32 << DOMAIN_FIRMWARE;
-    }
-    if f.disks_online > 0 || f.pool_total_blocks > 0 {
-        mask |= 1u32 << DOMAIN_STORAGE;
-    }
-    if f.fb_desc.is_some() {
-        mask |= 1u32 << DOMAIN_COMPOSITOR;
-    }
-    mask
+    (1u32 << DOMAIN_CONSOLE)
+        | (1u32 << DOMAIN_GOV)
+        | (1u32 << DOMAIN_IDL_REGISTRY)
+        | (if f.active_procs > 0 {
+            1u32 << DOMAIN_PROCMGR
+        } else {
+            0
+        })
+        | (if (f.devices_discovered | f.devices_online) > 0 {
+            1u32 << DOMAIN_DEVMGR
+        } else {
+            0
+        })
+        | (if f.fw_nodes_verified > 0 {
+            1u32 << DOMAIN_FIRMWARE
+        } else {
+            0
+        })
+        | (if (f.disks_online as u64 | f.pool_total_blocks) > 0 {
+            1u32 << DOMAIN_STORAGE
+        } else {
+            0
+        })
+        | (if f.fb_desc.is_some() {
+            1u32 << DOMAIN_COMPOSITOR
+        } else {
+            0
+        })
 }
 
 /// Blit up to `KERN_CONSOLE_SHM_MAX_DIRTY_RECTS` rects staged at `KERN_CONSOLE_SHM_DIRTY_BATCH_OFF`
@@ -96,6 +107,7 @@ pub fn blit_dirty_batch_from_shm(
         band_y_origin: usize::from(band_y_origin),
     };
     let mut total_px = 0u64;
+    let mut err = false;
     let mut i = 0usize;
     while i < n {
         // SAFETY: `i < n <= KERN_CONSOLE_SHM_MAX_DIRTY_RECTS` is in-bounds of `batch_ptr.rects`.
@@ -106,20 +118,22 @@ pub fn blit_dirty_batch_from_shm(
         } {
             Ok(px) => total_px = total_px.saturating_add(px as u64),
             Err(_) => {
-                flush_wc_write_buffers();
-                return u64::MAX;
+                err = true;
+                break;
             }
         }
         i += 1;
     }
-    // SAFETY: Domain C2 Page 3 holds validated `ConsoleDirtyBatchV2` under HHDM; clear count post-blit.
-    unsafe {
-        core::ptr::write_volatile(core::ptr::addr_of_mut!((*batch_ptr).count), 0);
+    if !err {
+        // SAFETY: Domain C2 Page 3 holds validated `ConsoleDirtyBatchV2` under HHDM; clear count post-blit.
+        unsafe {
+            core::ptr::write_volatile(core::ptr::addr_of_mut!((*batch_ptr).count), 0);
+        }
     }
-    if total_px > 0 {
+    if err || total_px > 0 {
         flush_wc_write_buffers();
     }
-    total_px
+    if err { u64::MAX } else { total_px }
 }
 
 /// Returns `true` iff Ring 1's lock-free `UpcallRing` in Domain B has unconsumed events.
@@ -136,7 +150,16 @@ pub fn has_pending_upcalls(portal_hhdm_va: u64) -> bool {
 
 /// Lock-free SPSC producer push into SHM `UpcallRing` at `KERN_CONSOLE_SHM_UPCALL_RING_OFF`
 /// (`Acquire` on consumer tail, volatile slot write, `Release` on producer head).
-pub fn push_shm_upcall_event(portal_hhdm_va: u64, seq: u64, mut ev: KernelUpcallEventV2) -> bool {
+#[cold]
+pub fn push_shm_upcall_event(
+    portal_hhdm_va: u64,
+    seq: u64,
+    kind: u16,
+    source_domain_id: u32,
+    subject_id: u32,
+    detail_code: u32,
+    tick: u64,
+) -> bool {
     let base = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_UPCALL_RING_OFF as u64) as usize;
     let cap = KERN_CONSOLE_SHM_UPCALL_SLOTS as u32;
     let mask = cap - 1;
@@ -152,8 +175,18 @@ pub fn push_shm_upcall_event(portal_hhdm_va: u64, seq: u64, mut ev: KernelUpcall
             dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        ev.seq = seq;
-        let sealed = ev.seal();
+        let sealed = KernelUpcallEventV2 {
+            seq,
+            kind,
+            severity: 3,
+            target_domain_id: u32::from(DOMAIN_GOV),
+            source_domain_id,
+            subject_id,
+            detail_code,
+            tick,
+            ..KernelUpcallEventV2::empty()
+        }
+        .seal();
         let slot_idx = (head & mask) as usize;
         let dst = ((base + SHM_UPCALL_RING_SLOTS_OFF) as *mut KernelUpcallEventV2).add(slot_idx);
         core::ptr::write(dst, sealed);
@@ -168,22 +201,21 @@ fn live_committed_pages(f: &BridgeInitFacts) -> u64 {
         .saturating_add(crate::mem_domain::live_used_pages())
 }
 
+/// Dynamic counters passed by reference into [`write_live_telemetry`] (3 register args, 0 stack spills).
+pub struct LiveTelemDyn {
+    pub tick_seq: u64,
+    pub ipc_switch_count: u64,
+    pub async_completed_count: u64,
+    pub snapshot_seq: u32,
+    pub domain_id: u16,
+    pub op_id: u32,
+    pub req_seq: u32,
+}
+
 /// Seal and publish a 128-byte `ConsoleLiveTelemetryV2` snapshot into HHDM SHM `idl_rep_offset`.
-// ALLOW_REASON: Flat primitive snapshot arguments avoid extra wrapper types on the kernel syscall path.
-#[allow(clippy::too_many_arguments)]
 #[inline(never)]
-pub fn write_live_telemetry(
-    f: &BridgeInitFacts,
-    hdr: &ConsoleShmPortalHeaderV2,
-    tick_seq: u64,
-    ipc_switch_count: u64,
-    async_completed_count: u64,
-    snapshot_seq: u32,
-    domain_id: u16,
-    op_id: u32,
-    req_seq: u32,
-) {
-    let (fb_w, fb_h) = f.fb_desc.map_or((0, 0), |d| (d.width, d.height));
+pub fn write_live_telemetry(f: &BridgeInitFacts, hdr: &ConsoleShmPortalHeaderV2, d: &LiveTelemDyn) {
+    let (fb_w, fb_h) = f.fb_desc.map_or((0, 0), |b| (b.width, b.height));
     let freshness = if f.dual_cpl3_active {
         DataFreshness::Live as u8
     } else {
@@ -194,13 +226,13 @@ pub fn write_live_telemetry(
         magic: 0,
         abi_version: 0,
         active_procs: f.active_procs,
-        ticks_executed: tick_seq,
+        ticks_executed: d.tick_seq,
         runnable_rt: f.runnable_rt,
         runnable_fair: f.active_procs,
         active_timers: f.active_timers,
         async_pending: 0,
-        direct_ipc_switches: ipc_switch_count,
-        async_completed: async_completed_count,
+        direct_ipc_switches: d.ipc_switch_count,
+        async_completed: d.async_completed_count,
         devices_discovered: f.devices_discovered,
         devices_online: f.devices_online,
         fw_nodes_verified: f.fw_nodes_verified,
@@ -212,14 +244,14 @@ pub fn write_live_telemetry(
         policy_epoch: f.policy_epoch,
         pool_used_blocks: f.pool_used_blocks,
         pool_total_blocks: f.pool_total_blocks,
-        last_op_id: op_id,
+        last_op_id: d.op_id,
         last_status: 0,
         theme_preset_id: hdr.theme_preset_id,
-        req_seq,
-        response_domain_id: domain_id,
+        req_seq: d.req_seq,
+        response_domain_id: d.domain_id,
         freshness,
         provider_ready_flags: u8::from(f.dual_cpl3_active),
-        snapshot_seq,
+        snapshot_seq: d.snapshot_seq,
         attached_domains_mask: compute_attached_domains_mask(f),
         reserved0: 0,
         crc32c: 0,
@@ -232,7 +264,7 @@ pub fn write_live_telemetry(
     unsafe {
         core::ptr::write(rep_va as *mut ConsoleLiveTelemetryV2, telem);
     }
-    publish_fast_status(f, tick_seq, ipc_switch_count);
+    publish_fast_status(f, d.tick_seq, d.ipc_switch_count);
     core::sync::atomic::fence(Ordering::Release);
 }
 

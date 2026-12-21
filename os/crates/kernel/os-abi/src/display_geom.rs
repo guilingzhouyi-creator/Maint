@@ -4,10 +4,11 @@
 
 use crate::constants::UI_PIXEL_FMT_RGBX8888;
 pub use crate::display_packed_raster::{
-    encode_palette_lut, rasterize_packed_grid_band, rasterize_scrollbar_band,
+    encode_palette_lut, erase_rect_band, rasterize_packed_grid_band, rasterize_scrollbar_band,
 };
 pub use crate::display_raster::{
-    coalesce_dirty_rects, draw_ascii_clipped, rasterize_soa_grid_diff_raw, write_glyph_row_8px,
+    coalesce_dirty_rects, coalesce_dirty_rects_exact, draw_ascii_clipped,
+    rasterize_soa_grid_diff_raw, write_glyph_row_8px,
 };
 
 /// Pixel-coordinate dirty rectangle for zero-VRAM-readback incremental blits.

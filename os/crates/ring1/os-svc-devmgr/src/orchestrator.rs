@@ -23,7 +23,7 @@ use os_abi::service_channel::{
 use os_abi::state_machine::DEVICE_FSM;
 
 use crate::matcher::DriverMatchTable;
-use crate::orchestrator_lifecycle::find_class_mgr;
+use crate::orchestrator_lifecycle::{UID_LUT_EMPTY, find_class_mgr};
 pub use crate::orchestrator_types::{
     ClassManagerMeta, ClassManagerRegistry, DevMgrStats, DevicePowerState, DeviceSlotRecord,
 };
@@ -36,6 +36,9 @@ pub struct DriverOrchestrator<const N: usize = 32> {
     pub(crate) online_mask: u64,
     pub(crate) faulted_mask: u64,
     pub(crate) suspended_mask: u64,
+    pub(crate) pending_bind_mask: u64,
+    pub(crate) topology_epoch: u64,
+    pub(crate) uid_lut: [u8; 64],
     pub(crate) uids: [u32; N],
     pub(crate) parent_uids: [u32; N],
     pub(crate) class_ids: [u16; N],
@@ -66,6 +69,9 @@ impl<const N: usize> DriverOrchestrator<N> {
             online_mask: 0,
             faulted_mask: 0,
             suspended_mask: 0,
+            pending_bind_mask: 0,
+            topology_epoch: 1,
+            uid_lut: [UID_LUT_EMPTY; 64],
             uids: [0u32; N],
             parent_uids: [0u32; N],
             class_ids: [0u16; N],
@@ -108,6 +114,18 @@ impl<const N: usize> DriverOrchestrator<N> {
 
     #[inline(always)]
     #[must_use]
+    pub const fn pending_bind_mask(&self) -> u64 {
+        self.pending_bind_mask
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn topology_epoch(&self) -> u64 {
+        self.topology_epoch
+    }
+
+    #[inline(always)]
+    #[must_use]
     pub const fn live_count(&self) -> usize {
         self.occupied_mask.count_ones() as usize
     }
@@ -123,47 +141,12 @@ impl<const N: usize> DriverOrchestrator<N> {
         }
     }
 
-    #[must_use]
-    pub fn power_state(&self, device_uid: u32) -> Option<DevicePowerState> {
-        let idx = self.find_slot(device_uid)?;
-        Some(self.power_states[idx])
-    }
-
     pub fn set_policy_epoch(&mut self, epoch: u64) -> Result<(), KernelErrorCode> {
         if epoch < self.policy_epoch {
             return Err(KernelErrorCode::PolicyDowngradeDenied);
         }
         self.policy_epoch = epoch;
         Ok(())
-    }
-
-    #[inline]
-    #[must_use]
-    pub fn find_slot(&self, device_uid: u32) -> Option<usize> {
-        let mut mask = self.occupied_mask;
-        while mask != 0 {
-            let idx = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if self.uids[idx] == device_uid {
-                return Some(idx);
-            }
-        }
-        None
-    }
-
-    #[must_use]
-    pub fn record(&self, device_uid: u32) -> Option<&DeviceSlotRecord> {
-        let idx = self.find_slot(device_uid)?;
-        Some(&self.slots[idx])
-    }
-
-    #[must_use]
-    pub fn record_by_slot(&self, slot: usize) -> Option<&DeviceSlotRecord> {
-        if slot < N && self.slots[slot].occupied {
-            Some(&self.slots[slot])
-        } else {
-            None
-        }
     }
 
     pub(crate) fn transition_slot(
@@ -188,6 +171,17 @@ impl<const N: usize> DriverOrchestrator<N> {
         } else {
             self.faulted_mask &= !bit;
         }
+        if matches!(
+            next,
+            DeviceLifecycleState::Discovered
+                | DeviceLifecycleState::Matched
+                | DeviceLifecycleState::Admitted
+        ) {
+            self.pending_bind_mask |= bit;
+        } else {
+            self.pending_bind_mask &= !bit;
+        }
+        self.topology_epoch = self.topology_epoch.saturating_add(1);
         Ok(())
     }
 
@@ -234,7 +228,10 @@ impl<const N: usize> DriverOrchestrator<N> {
         self.online_mask &= !bit;
         self.faulted_mask &= !bit;
         self.suspended_mask &= !bit;
+        self.pending_bind_mask |= bit;
+        self.topology_epoch = self.topology_epoch.saturating_add(1);
         self.uids[slot] = desc.device_uid;
+        self.insert_uid_lut(desc.device_uid, slot);
         self.parent_uids[slot] = parent_uid;
         self.class_ids[slot] = 0;
         self.states[slot] = DeviceLifecycleState::Discovered;

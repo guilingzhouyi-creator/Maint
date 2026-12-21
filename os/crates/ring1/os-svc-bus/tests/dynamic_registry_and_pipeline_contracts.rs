@@ -44,6 +44,7 @@ fn make_dynamic_contract(
         name_len,
         summary,
         summary_len,
+        value_hints_pool: [0; 64],
         schema_sha256: [0; 32],
     }
     .sealed()

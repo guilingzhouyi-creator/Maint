@@ -244,7 +244,15 @@ pub fn run_sysd(portal_va: u64) -> ! {
         sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
     };
     let hdr = *portal.header();
-    let mut state = SysdRuntimeState::new();
+    SysdRuntimeState::with_empty(|state| run_sysd_loop(&mut portal, state, hdr))
+}
+
+#[inline(never)]
+fn run_sysd_loop(
+    portal: &mut Ring1PortalView,
+    state: &mut SysdRuntimeState,
+    hdr: os_abi::compositor_abi::ConsoleShmPortalHeaderV2,
+) -> ! {
     if state.init_default().is_err() {
         sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
     }
@@ -297,7 +305,7 @@ pub fn run_sysd(portal_va: u64) -> ! {
 
     let selfcheck_mode = (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_SELFCHECK) != 0;
     if selfcheck_mode {
-        blk_persist::run_boot_block_persistence_probe(&mut portal);
+        blk_persist::run_boot_block_persistence_probe(portal);
     }
     let mut selfcheck_watchdog_injected = false;
 
@@ -373,7 +381,7 @@ pub fn run_sysd(portal_va: u64) -> ! {
             if is_t2 {
                 let wire_len = usize::from(req.wire_len).min(req.wire_args.len());
                 let _ = state.run_t2_approval_modal(
-                    &mut portal,
+                    portal,
                     peer,
                     req.domain_id,
                     req.operation_id,

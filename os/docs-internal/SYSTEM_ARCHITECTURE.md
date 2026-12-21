@@ -372,19 +372,13 @@ Any non-terminal state -> Failed -> Quiescing -> Recovered
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | Domain A | Page 0 (`0x0000..0x1000`) | RW+NX | **RO+NX** | **RO+NX** | `ConsoleShmPortalHeaderV2`、`KernelFastStatusV2`（64 B 无锁 Seqlock）、`ConsoleLiveTelemetryV2` |
 | Domain B | Page 1 (`0x1000..0x2000`) | RW+NX | **RW+NX** | **UNMAPPED (`#PF`)** | `AuthenticatedPeer`、Ring 0 -> Ring 1 `UpcallRing` |
-| Domain C1 | Page 2 (`0x2000..0x3000`) | RW+NX | **RO+NX** | **RO+NX** | `InputRing` 生产者游标与 64 槽 `KeyEventV2` |
-| Domain C2 | Page 3 (`0x3000..0x4000`) | RW+NX | RW+NX | RW+NX | `InputRing` 消费者游标、`StreamRenderHeartbeatV2`、`ConsoleDirtyBatchV2` |
+| Domain C1 | Page 2 (`0x2000..0x3000`) | RW+NX | **RO+NX** | **RO+NX** | `InputRing`（64 槽 `KeyEventV2`）与同页零额外 RAM `PointerRing`（32 槽 `PointerEventV2`，偏移 `0x2900`）生产者游标 |
+| Domain C2 | Page 3 (`0x3000..0x4000`) | RW+NX | RW+NX | RW+NX | `InputRing` / `PointerRing` 消费者游标、`StreamRenderHeartbeatV2`、`ConsoleDirtyBatchV2` |
 | Domain C3 | Page 4 (`0x4000..0x5000`) | RW+NX | **RO+NX** | **RW+NX** | `ConsoleIpcRequestV2`（Ring 2 -> Ring 1 请求） |
-| Domain D | Pages 5..15 (`0x5000..0x10000`) | RW+NX | **RW+NX** | **RO+NX** | `ConsoleIpcReplyV2`、`ConsoleTypedTableReplyV2`（单 CRC32C 表格直传）、`CatalogProjectionView<32>`、8 KiB 只读 `LOCALE.PACK` 暂存槽 |
-| Domain E | Pages 16+ (`0x10000..`) | RW+NX | RW+NX | RW+NX | L0 分带流式像素暂存区（`CONSOLE_PORTAL_FLAG_BAND_STAGING`，默认 `128 px` = 8 行 = `512 KiB` L2-Hot，较全屏 `3.00 MiB` 直省 `-2.50 MiB`） |
+| Domain D | Pages 5..15 (`0x5000..0x10000`) | RW+NX | **RW+NX** | **RO+NX** | `ConsoleIpcReplyV2`、`ConsoleTypedTableReplyV2`（单 CRC32C 表格直传）、`CatalogProjectionView<32>`（含 512 B 只读值提示池 `hints_pool`）、8 KiB 只读 `LOCALE.PACK` 暂存槽 |
+| Domain E | Pages 16+ (`0x10000..`) | RW+NX | RW+NX | RW+NX | L0 64 px 分带流式像素暂存区（`CONSOLE_PORTAL_FLAG_BAND_STAGING`，默认 `64 px` = 4 字符行 = `256 KiB` L2-Hot，较全屏 `3.00 MiB` 直省 `-2.75 MiB`；T2 审批卡按 2 个 64 px 带流式直绘） |
 
 同步落地的 Ring 0 可复用物理帧域（`os-kernel/src/mem_domain.rs`）对动态 DMA/页表帧实行按域配额记账与 HHDM 释放前零化擦除（Zero-on-Free）；Ring 2 通过 `KERN_WAIT_FLAG_COMMIT_DIRTY` 将脏矩形提交与 `band_y_origin` 合并入 `UserWaitNotify` 单 Trap，空转 `CR3` 切换按 Domain B 未决上调或 64 次节流触发，并在 `flush_slot_mask` 激活时使用单上下文 `INVPCID`。
-
-### 14.3 分带渲染管线、压缩回卷与三环协作调度（P1–P5 已落地）
-
-- **单趟渲染与细胞级 Diff**：`TerminalGridSoA` 升级为 `4 B/cell` `PackedCell(u32)` 与独立 `status_bar` 缓冲（滚动 `O(1)`，状态栏零搬移），跟踪 `last_committed_cursor` 闭环擦除折行残影；`paint_highlighted_input` 改为单趟着色写入，单次光标移动仅脏 `<= 2` 单元格；`display_packed_raster` 预编码 21 色 LUT 并以 `fill_blank_cell_clipped` 快路跳过空白格字形位图。
-- **底部呼吸缓冲与可滚动视口**：`reserved_bottom_rows = 2` 固定保留 Row 44 16 px 呼吸缓冲带与 Row 45 顶部 1 px 分割线；`ScrollbackRing`（16 KiB 二次幂环形缓冲 + 256 行 RLE 描述符，零堆）支持 `PageUp`/`PageDown`/`Shift+Up/Down`/`Ctrl+Home/End` 历史回看、输入自动回弹至底部及右侧 6 px 像素精确滚动条。
-- **物理内存瘦身与三环调度优化**：Domain E 分带缓冲（`-2.50 MiB`）、启动页表池收缩至 64 页（`-768 KiB`）、每环栈精准定容与 Ring 1 `IdlSchemaRegistry<40>` 合并将全系统启动占用由 ~4.95 MiB 压降至 ~1.50 MiB（状态栏同口径 `mem:` 由 `3.26 MiB` 降至 `~0.76 MiB`）；Ring 0 `coalesce_idle_input_wait` 合并空转 `hlt` 并在空闲时将 TSC-Deadline 步进放宽 3×（5 ms ↔ 15 ms），`EevdfRunQueue` 实现单任务 `O(1)` 快路与阻塞/唤醒 `vlag` 保持，`HierarchicalTimerWheel::next_expiry_tick` 提供 `O(1)` 最近到期查询，Ring 1 `AsyncTaskScheduler` 以 `rr_cursor` 消除同频带低槽饥饿。
 
 ### 14.2 底座中性英文规范与安装器/引导器可选语言/字体包接口（设计契约 + 零堆只读解析器已落地）
 
@@ -392,3 +386,11 @@ Any non-terminal state -> Failed -> Quiescing -> Recovered
 - **未来安装器 / UEFI 引导联动路径（待安装器阶段接入）**：
   - 安装器按用户选择的区域设置向 ESP 写入可选只读配置包 `\EFI\OS\CONFIG\LOCALE.PACK` 与可选宽字符点阵包 `\EFI\OS\CONFIG\FONT.PACK`。
   - 启动阶段由 Ring 1（经 `LocalePackStagingPort` / `ShmLocaleStagingBuffer`）对配置包执行 Magic、版本、CRC32C、严格递增 ID、合法 UTF-8 及零 `ESC`/`C0`/Unicode Bidi 覆盖校验，通过后写入 Domain D 8 KiB 只读槽；Ring 2 经 `OverlayLocaleCatalog` 与 `FontAtlasPort` 零堆读取，任何缺包、损包或缺失键均自动回退至 `EnglishDefaultLocale` 与 `Ascii8x16FontAtlas`。
+
+### 14.3 分带渲染管线、无损矩形合并、参数补全与多指针零绕过驱动治理（P1–P5 & V1–V6 已落地）
+
+- **无损精确分带合并与细胞级 Diff（Bug R1/R2 根治）**：`TerminalGridSoA` 采用 `4 B/cell` `PackedCell(u32)` 与独立 `status_bar` 缓冲（滚动 `O(1)`，状态栏零搬移），`coalesce_dirty_rects_exact` 仅在无额外覆盖面积（相邻同 `y`/同 `h` 或相邻同 `x`/同 `w`）时合并脏矩形，彻底根绝跨行包围盒把临时分带缓冲内未光栅化旧像素 `blit` 进帧缓冲的幽灵字符缺陷；`paint_highlighted_input` 改为单趟着色写入，单次光标移动仅脏 `<= 2` 单元格；`display_packed_raster` 预编码 21 色 LUT 并以 `fill_blank_cell_clipped` 快路跳过空白格字形位图。
+- **按需细滚动条、底部呼吸缓冲与压缩回卷**：`reserved_bottom_rows = 2` 固定保留 Row 44 16 px 呼吸缓冲带与 Row 45 顶部 1 px 分割线；`ScrollbackRing`（16 KiB 二次幂环形缓冲 + 256 行 RLE 描述符，零堆）支持键盘（`PageUp`/`PageDown`/`Shift+Up/Down`/`Ctrl+Home/End`）与 PS/2 IntelliMouse 硬件滚轮实时回卷；右侧 `4 px` 细滚动条通过 `ScrollbarDrawOp` 状态机按需显隐——回卷未溢出时恒隐藏（右侧零像素），溢出后显现，执行 `console.clear`/`Ctrl+L` 时精确擦除回背景色。
+- **四态 Schema 驱动补全与零噪声交互**：Ring 2 `compute_schema_completion` 基于只读 `CatalogProjectionView<32>` 与 512 B `hints_pool` 实现四态补全（`Verb` / `FlagName` `[REQ]`/`[OPT]` / `FlagValue` `[VAL]` / `PipeStage` `[PIPE]`），列表选中替换保留整行前缀与光标；空行回车静默换行，缺值 `--flag` 给出精准错误提示（无泛型语法误报）。
+- **零额外 RAM 双鼠标/滚轮输入与零绕过设备管理器**：Domain C1/C2 复用剩余空闲页空间承载 `PointerRing`（32 槽 `PointerEventV2`），`os-drv-input` 提供硬件无关 `PointerDevicePort` 适配 PS/2 IntelliMouse 4 字节协议、VirtIO-Input 与通用 USB HID，并由 `DualPointerArbitrator<4>` 支持 `MergedAggregate`（默认双鼠同滚并保留硬件 `device_uid` 溯源）与 `IndependentDual`（主/副双鼠标独立仲裁与单设备故障隔离）；Ring 0 `DriverAuthorityTable::register_driver_admitted` 强制仅 `KernelCore`/`GovernanceControl` 域准入且校验全总线 `device_uid` 独占，Ring 1 `DeviceManagerCore` 以 64 槽 `uid_lut` 与 `DriverMatchRuleSet` 提供 `O(1)` 声明式总线匹配与故障隔离重启（0 硬编码驱动名）。
+- **极限低内存瘦身与栈帧原地直写**：Domain E 收敛至 `64 px`（`256 KiB` L2-Hot）、启动页表池收敛至 `48` 页、Ring 1/Ring 2 栈精准定容（`24`/`30` 页）并消除 `InteractiveConsole` 与 Ring 1 `LiveTelemetryQueryProvider` 的大栈临时副本（查询表原地直写 Domain D SHM），将全系统启动物理总占用压降至 `~1.01 MiB`（状态栏可比口径 `mem:0.53/207MiB`，较原始 `3.26 MiB` 下降 `-83.7%`）。

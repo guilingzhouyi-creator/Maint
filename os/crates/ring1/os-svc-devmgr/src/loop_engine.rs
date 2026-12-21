@@ -33,12 +33,16 @@ pub struct DevMgrTickReport {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DevMgrLoop {
     ticks_executed: u64,
+    last_composite_epoch: u64,
 }
 
 impl DevMgrLoop {
     #[must_use]
     pub const fn new() -> Self {
-        Self { ticks_executed: 0 }
+        Self {
+            ticks_executed: 0,
+            last_composite_epoch: 0,
+        }
     }
 
     #[must_use]
@@ -101,10 +105,12 @@ impl DevMgrLoop {
             }
         }
 
-        // M2: Evaluate DFv2 composite specifications against currently discovered devices.
+        // M2: Evaluate DFv2 composite specs ONLY when topology changed (0 stack copy on idle ticks).
         if let Some(comp_tbl) = composites
             && comp_tbl.spec_count() > 0
+            && orch.topology_epoch() != self.last_composite_epoch
         {
+            self.last_composite_epoch = orch.topology_epoch();
             let mut devs = [os_abi::device_abi::DeviceDescV2::empty(); MAX_DEVS];
             let mut dev_n = 0usize;
             let mut mask = orch.occupied_mask();
@@ -132,8 +138,8 @@ impl DevMgrLoop {
             }
         }
 
-        // M3..M4: Progress bounded slots along Discovered -> Matched -> Admitted -> Binding.
-        let mut scan = orch.occupied_mask();
+        // M3..M4: Progress ONLY pending slots (`Discovered|Matched|Admitted`) in O(pending) bits!
+        let mut scan = orch.pending_bind_mask();
         let mut budget = SVC_MAX_DEVMGR_PROBES;
         while scan != 0 && budget > 0 {
             let slot = scan.trailing_zeros() as usize;
@@ -141,7 +147,6 @@ impl DevMgrLoop {
             let Some(rec) = orch.record_by_slot(slot) else {
                 continue;
             };
-            let prev_state = rec.state;
             if let Some(reg) = class_registry {
                 let class_id = rec
                     .matched_rule
@@ -151,28 +156,22 @@ impl DevMgrLoop {
                             .match_device(&rec.device)
                             .map(|m| DriverClassId(m.rule.class_id))
                     });
-                if let Some(cid) = class_id
-                    && reg.get(cid).is_none()
-                {
+                let Some(cid) = class_id else {
+                    continue;
+                };
+                if reg.get(cid).is_none() {
                     continue;
                 }
             }
-            if matches!(
-                prev_state,
-                DeviceLifecycleState::Discovered
-                    | DeviceLifecycleState::Matched
-                    | DeviceLifecycleState::Admitted
-            ) {
-                budget -= 1;
-                let next =
-                    orch.drive_slot_toward_online(slot, rules, gov, class_managers, proc_ctrl)?;
-                if next == DeviceLifecycleState::Binding {
-                    rep.bindings_started += 1;
-                } else if next == DeviceLifecycleState::Online {
-                    rep.brought_online += 1;
-                } else if next == DeviceLifecycleState::Quarantined {
-                    rep.quarantined += 1;
-                }
+            budget -= 1;
+            let next =
+                orch.drive_slot_toward_online(slot, rules, gov, class_managers, proc_ctrl)?;
+            if next == DeviceLifecycleState::Binding {
+                rep.bindings_started += 1;
+            } else if next == DeviceLifecycleState::Online {
+                rep.brought_online += 1;
+            } else if next == DeviceLifecycleState::Quarantined {
+                rep.quarantined += 1;
             }
         }
 

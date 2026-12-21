@@ -12,20 +12,20 @@ use os_abi::constants::{
 };
 use os_abi::driver_grant::DriverGrantBundleV2;
 use os_abi::error::KernelErrorCode;
+use os_abi::operation_abi::ProcessRealm;
 
 use crate::cspace::CapSpace;
 use crate::ipc::Notification;
 use crate::objects::affine_tokens::IrqToken;
-use crate::objects::iommu::IommuDomain;
 use crate::objects::vspace::BatchUnmapReport;
 
-const NO_DRIVER_SLOT: u8 = u8::MAX;
+pub(crate) const NO_DRIVER_SLOT: u8 = u8::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DriverRecord {
-    bundle: DriverGrantBundleV2,
-    notif_index: u8,
-    dma_allocated_bytes: u64,
+pub(crate) struct DriverRecord {
+    pub(crate) bundle: DriverGrantBundleV2,
+    pub(crate) notif_index: u8,
+    pub(crate) dma_allocated_bytes: u64,
 }
 
 /// Outcome of an O(1) Ring 0 hardware IRQ capture and Notification wakeup.
@@ -50,14 +50,17 @@ pub struct DriverQuarantineReport {
 /// Kernel-authoritative CPL3 driver registry with O(1) `irq_to_slot[256]` interrupt routing.
 #[derive(Debug)]
 pub struct DriverAuthorityTable<const MAX_DRIVERS: usize = 16> {
-    irq_to_slot: [u8; 256],
-    live_mask: u32,
-    bdf_table: [u16; MAX_DRIVERS],
-    acs_groups: [u16; MAX_DRIVERS],
-    bar_ranges: [(u64, u64); MAX_DRIVERS],
-    driver_generations: [u32; MAX_DRIVERS],
-    in_flight_irq: [Option<IrqToken>; MAX_DRIVERS],
-    records: [Option<DriverRecord>; MAX_DRIVERS],
+    pub(crate) irq_to_slot: [u8; 256],
+    pub(crate) live_mask: u32,
+    min_policy_epoch: u64,
+    pub(crate) device_uids: [u32; MAX_DRIVERS],
+    pub(crate) image_hashes: [u64; MAX_DRIVERS],
+    pub(crate) bdf_table: [u16; MAX_DRIVERS],
+    pub(crate) acs_groups: [u16; MAX_DRIVERS],
+    pub(crate) bar_ranges: [(u64, u64); MAX_DRIVERS],
+    pub(crate) driver_generations: [u32; MAX_DRIVERS],
+    pub(crate) in_flight_irq: [Option<IrqToken>; MAX_DRIVERS],
+    pub(crate) records: [Option<DriverRecord>; MAX_DRIVERS],
 }
 
 impl<const MAX_DRIVERS: usize> Default for DriverAuthorityTable<MAX_DRIVERS> {
@@ -67,7 +70,7 @@ impl<const MAX_DRIVERS: usize> Default for DriverAuthorityTable<MAX_DRIVERS> {
 }
 
 impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
-    const VALID_MASK: u32 = {
+    pub(crate) const VALID_MASK: u32 = {
         assert!(MAX_DRIVERS <= 32);
         os_abi::bitset_pool::valid_mask_u64(MAX_DRIVERS) as u32
     };
@@ -78,6 +81,9 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
         Self {
             irq_to_slot: [NO_DRIVER_SLOT; 256],
             live_mask: 0,
+            min_policy_epoch: 1,
+            device_uids: [0u32; MAX_DRIVERS],
+            image_hashes: [0u64; MAX_DRIVERS],
             bdf_table: [0u16; MAX_DRIVERS],
             acs_groups: [0u16; MAX_DRIVERS],
             bar_ranges: [(0u64, 0u64); MAX_DRIVERS],
@@ -85,6 +91,68 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
             in_flight_irq: [const { None }; MAX_DRIVERS],
             records: [const { None }; MAX_DRIVERS],
         }
+    }
+
+    /// Monotonically advance minimum admitted governance policy epoch (fail-closed anti-downgrade).
+    pub fn set_min_policy_epoch(&mut self, epoch: u64) -> Result<(), KernelErrorCode> {
+        if epoch < self.min_policy_epoch {
+            return Err(KernelErrorCode::PolicyDowngradeDenied);
+        }
+        self.min_policy_epoch = epoch;
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn owner_for_device(&self, device_uid: u32) -> Option<u32> {
+        if device_uid == 0 {
+            return None;
+        }
+        let mut mask = self.live_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if self.device_uids[idx] == device_uid {
+                return self.records[idx].map(|r| r.bundle.driver_domain_id);
+            }
+        }
+        None
+    }
+
+    /// Anti-bypass Ring 0 hardware registration: enforces broker realm (`KernelCore|GovernanceControl`),
+    /// non-zero `device_uid` exclusivity across ALL buses (including non-PCIe `pcie_bdf == 0`),
+    /// non-zero measured `driver_image_hash_prefix`, and monotonic `policy_epoch`.
+    // ALLOW_REASON: bare-metal Ring 0 admission gate takes scalar credentials without heap structs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_driver_admitted<const N: usize, const E: usize>(
+        &mut self,
+        caller_realm: ProcessRealm,
+        device_uid: u32,
+        driver_image_hash_prefix: u64,
+        policy_epoch: u64,
+        bundle: &DriverGrantBundleV2,
+        notif_index: u8,
+        cspace: &CapSpace<N, E>,
+        kernel_reserved_ranges: &[(u64, u64)],
+    ) -> Result<u8, KernelErrorCode> {
+        if !matches!(
+            caller_realm,
+            ProcessRealm::KernelCore | ProcessRealm::GovernanceControl
+        ) {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        if device_uid == 0 || driver_image_hash_prefix == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if policy_epoch < self.min_policy_epoch {
+            return Err(KernelErrorCode::PolicyDowngradeDenied);
+        }
+        if self.owner_for_device(device_uid).is_some() {
+            return Err(KernelErrorCode::ProviderConflict);
+        }
+        let slot = self.register_driver(bundle, notif_index, cspace, kernel_reserved_ranges)?;
+        self.device_uids[usize::from(slot)] = device_uid;
+        self.image_hashes[usize::from(slot)] = driver_image_hash_prefix;
+        Ok(slot)
     }
 
     #[must_use]
@@ -112,7 +180,7 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
         None
     }
 
-    fn slot_for_domain(&self, driver_domain_id: u32) -> Option<usize> {
+    pub(crate) fn slot_for_domain(&self, driver_domain_id: u32) -> Option<usize> {
         let mut mask = self.live_mask;
         while mask != 0 {
             let idx = mask.trailing_zeros() as usize;
@@ -315,95 +383,5 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
         }
         rec.dma_allocated_bytes = next;
         Ok(rec.bundle.iommu_domain_id)
-    }
-
-    fn clear_slot_atomic<P: ArchPort, const N: usize, const E: usize>(
-        &mut self,
-        slot: usize,
-        cspace: &mut CapSpace<N, E>,
-        arch: &mut P,
-    ) -> (bool, usize, u32) {
-        let Some(rec) = self.records[slot].take() else {
-            return (true, 0, self.driver_generations[slot]);
-        };
-        let b = rec.bundle;
-        let irq_masked = if b.irq_line != 0 {
-            arch.irq_mask(b.irq_line).is_ok()
-        } else {
-            true
-        };
-        if let Some(tok) = self.in_flight_irq[slot].take() {
-            let _ = tok.ack();
-        }
-        let epoch = cspace.revocation_epoch();
-        let mut caps_revoked = 0usize;
-        for (c_slot, c_gen) in [
-            (b.bar_cap_slot, b.bar_cap_gen),
-            (b.irq_cap_slot, b.irq_cap_gen),
-            (b.iommu_cap_slot, b.iommu_cap_gen),
-        ] {
-            if c_slot != 0
-                && c_gen != 0
-                && let Ok(n) = cspace.revoke(c_slot, c_gen, epoch)
-            {
-                caps_revoked = caps_revoked.saturating_add(n);
-            }
-        }
-        if b.irq_line != 0 && b.irq_line < 256 {
-            self.irq_to_slot[usize::from(b.irq_line)] = NO_DRIVER_SLOT;
-        }
-        self.live_mask &= !(1u32 << slot);
-        self.bdf_table[slot] = 0;
-        self.acs_groups[slot] = 0;
-        self.bar_ranges[slot] = (0, 0);
-        let new_generation = self.driver_generations[slot].saturating_add(1);
-        self.driver_generations[slot] = new_generation;
-        (irq_masked, caps_revoked, new_generation)
-    }
-
-    /// Single-call atomic driver quarantine: masks IRQ, consumes in-flight token, flushes IOMMU
-    /// IOTLB, revokes BAR/IRQ/IOMMU capabilities in `cspace`, clears routing, and bumps generation.
-    pub fn quarantine_driver<P: ArchPort, const N: usize, const E: usize, const M: usize>(
-        &mut self,
-        driver_domain_id: u32,
-        cspace: &mut CapSpace<N, E>,
-        iommu: &mut IommuDomain<P, M>,
-        arch: &mut P,
-    ) -> Result<DriverQuarantineReport, KernelErrorCode> {
-        let Some(slot) = self.slot_for_domain(driver_domain_id) else {
-            return Err(KernelErrorCode::ResourceNotFound);
-        };
-        let iommu_report = iommu.quarantine_report();
-        let (irq_masked, caps_revoked, new_generation) = self.clear_slot_atomic(slot, cspace, arch);
-        Ok(DriverQuarantineReport {
-            driver_domain_id,
-            new_generation,
-            irq_masked,
-            caps_revoked,
-            iommu_report,
-        })
-    }
-
-    /// Atomic owner-wide teardown used by `teardown_domain_cascade`: masks IRQs, consumes tokens,
-    /// revokes BAR/IRQ/IOMMU capabilities, clears IRQ routing, and bumps generations for `owner_domain_id`.
-    pub fn quarantine_by_owner<P: ArchPort, const N: usize, const E: usize>(
-        &mut self,
-        owner_domain_id: u32,
-        cspace: &mut CapSpace<N, E>,
-        arch: &mut P,
-    ) -> usize {
-        let mut mask = self.live_mask & Self::VALID_MASK;
-        let mut count = 0usize;
-        let mut steps = 0usize;
-        while mask != 0 && steps < MAX_DRIVERS {
-            steps += 1;
-            let slot = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            if self.records[slot].is_some_and(|r| r.bundle.driver_domain_id == owner_domain_id) {
-                let _ = self.clear_slot_atomic(slot, cspace, arch);
-                count += 1;
-            }
-        }
-        count
     }
 }

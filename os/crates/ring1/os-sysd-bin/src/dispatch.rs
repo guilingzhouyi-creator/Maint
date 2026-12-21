@@ -12,14 +12,15 @@ use os_abi::idl::IdlResultTableV2;
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, PlanLifecyclePhase, ProcessRealm};
 use os_abi::stream_abi::StreamOriginBadge;
 use os_svc_bus::{
-    HandlerContext, IdempotencyScopeKey, LedgerRegisterOutcome, Plan9TypedPipeline, QueryContext,
-    QueryProviderPort, ServiceDispatchOutcome, ServiceHandlerPort, WorkspaceManifestV2,
+    HandlerContext, IdempotencyScopeKey, LedgerRegisterOutcome, QueryContext, QueryProviderPort,
+    ServiceDispatchOutcome, ServiceHandlerPort, WorkspaceManifestV2,
 };
 
 use crate::SysdRuntimeState;
 pub use crate::reply_fmt::{
-    compute_op_plan_digest, finalize_reply_eof, push_error_reply, push_reply_line,
-    seal_typed_table_reply, stream_table_into_reply, validate_operation_ir,
+    apply_pipe_stages_in_place, compute_op_plan_digest, finalize_reply_eof, push_error_reply,
+    push_reply_line, seal_typed_table_reply, stream_table_into_reply, validate_operation_ir,
+    with_fallback_table,
 };
 use crate::services::{
     IdlCatalogQueryProvider, LiveTelemetryQueryProvider, StorageMountHandler,
@@ -169,57 +170,45 @@ impl SysdRuntimeState {
                 policy_epoch,
                 wire_args,
             };
-            let mut stack_tbl = IdlResultTableV2::new("");
-            let target_tbl = if let Some(tt) = typed_table.as_deref_mut() {
-                tt.table.reset_with_title_bytes(b"");
-                &mut tt.table
-            } else {
-                &mut stack_tbl
-            };
-            match self
-                .query_routes
-                .dispatch(req.domain_id, &qctx, &providers, target_tbl)
-            {
-                Ok(true) => {
-                    if !req.pipe_stages.is_empty() {
-                        let pipe = Plan9TypedPipeline::from_stage_list(&req.pipe_stages);
-                        match pipe.execute_table_with_freshness::<1, 1>(
-                            target_tbl,
-                            freshness,
-                            None,
-                            u32::from(peer.caller_domain_id),
-                            policy_epoch,
-                        ) {
-                            Ok(filtered) => *target_tbl = filtered,
-                            Err(err) => {
-                                push_error_reply(
-                                    reply,
-                                    req.req_seq,
-                                    req.domain_id,
-                                    freshness,
-                                    render_epoch,
-                                    now_tick,
-                                    err,
-                                    "Plan 9 pipeline freshness or schema mismatch",
-                                );
-                                finalize_reply_eof(reply);
-                                return false;
-                            }
+            let qroutes = &self.query_routes;
+            let run_query = |target_tbl: &mut IdlResultTableV2| -> Result<bool, KernelErrorCode> {
+                match qroutes.dispatch(req.domain_id, &qctx, &providers, target_tbl) {
+                    Ok(true) => {
+                        if !req.pipe_stages.is_empty() {
+                            apply_pipe_stages_in_place(
+                                &req.pipe_stages,
+                                target_tbl,
+                                freshness,
+                                u32::from(peer.caller_domain_id),
+                                policy_epoch,
+                            )?;
                         }
+                        Ok(true)
                     }
-                    if let Some(tt) = typed_table {
-                        seal_typed_table_reply(
-                            reply,
-                            tt,
-                            req.req_seq,
-                            req.domain_id,
-                            freshness,
-                            render_epoch,
-                            0,
-                        );
-                    } else {
+                    other => other,
+                }
+            };
+            let outcome = if let Some(tt) = typed_table.as_deref_mut() {
+                tt.table.reset_with_title_bytes(b"");
+                let r = run_query(&mut tt.table);
+                if matches!(r, Ok(true)) {
+                    seal_typed_table_reply(
+                        reply,
+                        tt,
+                        req.req_seq,
+                        req.domain_id,
+                        freshness,
+                        render_epoch,
+                        0,
+                    );
+                }
+                r
+            } else {
+                with_fallback_table(|tbl| {
+                    let r = run_query(tbl);
+                    if matches!(r, Ok(true)) {
                         stream_table_into_reply(
-                            &stack_tbl,
+                            tbl,
                             req.req_seq,
                             req.domain_id,
                             freshness,
@@ -229,8 +218,11 @@ impl SysdRuntimeState {
                         );
                         finalize_reply_eof(reply);
                     }
-                    return true;
-                }
+                    r
+                })
+            };
+            match outcome {
+                Ok(true) => return true,
                 Ok(false) => {}
                 Err(err) => {
                     push_error_reply(
@@ -241,7 +233,7 @@ impl SysdRuntimeState {
                         render_epoch,
                         now_tick,
                         err,
-                        "query provider rejected request",
+                        "query provider or pipeline rejected request",
                     );
                     finalize_reply_eof(reply);
                     return false;
@@ -323,14 +315,8 @@ impl SysdRuntimeState {
             policy_epoch,
             wire_args,
         };
-        let mut out_tbl = IdlResultTableV2::new("");
-        let target_tbl = if let Some(tt) = typed_table.as_deref_mut() {
-            tt.table.reset_with_title_bytes(b"");
-            &mut tt.table
-        } else {
-            &mut out_tbl
-        };
-        let dispatch_res = match self.handler_routes.resolve(req.domain_id, req.operation_id) {
+        let route = self.handler_routes.resolve(req.domain_id, req.operation_id);
+        let mut run_handler = |target_tbl: &mut IdlResultTableV2| match route {
             Some(0) => {
                 let mut storage_h = StorageMountHandler {
                     volumes: &mut self.volumes,
@@ -356,6 +342,39 @@ impl SysdRuntimeState {
             }
             _ => Err(KernelErrorCode::ToolNotFound),
         };
+        let dispatch_res = if let Some(tt) = typed_table {
+            tt.table.reset_with_title_bytes(b"");
+            let r = run_handler(&mut tt.table);
+            if matches!(r, Ok(ServiceDispatchOutcome::TableWritten)) {
+                seal_typed_table_reply(
+                    reply,
+                    tt,
+                    req.req_seq,
+                    req.domain_id,
+                    freshness,
+                    render_epoch,
+                    0,
+                );
+            }
+            r
+        } else {
+            with_fallback_table(|tbl| {
+                let r = run_handler(tbl);
+                if matches!(r, Ok(ServiceDispatchOutcome::TableWritten)) {
+                    stream_table_into_reply(
+                        tbl,
+                        req.req_seq,
+                        req.domain_id,
+                        freshness,
+                        render_epoch,
+                        now_tick,
+                        reply,
+                    );
+                    finalize_reply_eof(reply);
+                }
+                r
+            })
+        };
         match dispatch_res {
             Ok(ServiceDispatchOutcome::TableWritten) => {
                 if let Some(rid) = active_receipt_id {
@@ -367,28 +386,6 @@ impl SysdRuntimeState {
                         0,
                         now_tick,
                     );
-                }
-                if let Some(tt) = typed_table {
-                    seal_typed_table_reply(
-                        reply,
-                        tt,
-                        req.req_seq,
-                        req.domain_id,
-                        freshness,
-                        render_epoch,
-                        0,
-                    );
-                } else {
-                    stream_table_into_reply(
-                        &out_tbl,
-                        req.req_seq,
-                        req.domain_id,
-                        freshness,
-                        render_epoch,
-                        now_tick,
-                        reply,
-                    );
-                    finalize_reply_eof(reply);
                 }
                 true
             }

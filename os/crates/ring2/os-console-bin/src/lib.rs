@@ -11,8 +11,10 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
-use os_abi::color_abi::{ConsoleThemePreset, PAL_BG};
-use os_abi::compositor_abi::{CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_SELFCHECK};
+mod render_flush;
+
+use os_abi::color_abi::ConsoleThemePreset;
+use os_abi::compositor_abi::CONSOLE_PORTAL_FLAG_SELFCHECK;
 use os_abi::console_shm::{
     CONSOLE_IPC_FLAG_NEEDS_TELEMETRY, CONSOLE_IPC_FLAG_PREVIEW, ConsoleIpcRequestV2,
     KERN_USER_EXIT_PORTAL_ERR, KERN_USER_EXIT_SELFCHECK_OK, KERN_WAIT_FLAG_COMMIT_DIRTY,
@@ -21,191 +23,30 @@ use os_abi::console_shm::{
 use os_abi::constants::{
     IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_NEEDS_TELEMETRY, KERN_USER_CONSOLE_SHM_VA,
 };
-use os_abi::display_abi::DirtyRectV2;
-use os_abi::display_geom::encode_pixel_v2;
 use os_abi::idl::{IdlFieldValue, IdlWireReader};
-use os_abi::locale_abi::OverlayLocaleCatalog;
 use os_abi::operation_abi::DataFreshness;
 use os_abi::pipeline_abi::UserSessionScopeV2;
 use os_console::{ConsoleLoopEvent, InteractiveConsole};
 use os_user_rt::{
     Ring2PortalView, sys_exit_console, sys_idl_channel_call, sys_input_focus_bump,
-    sys_power_halt_request, sys_service_bind_channel, sys_surface_commit_batch, sys_wait_notify,
-    user_monotonic_ticks,
+    sys_power_halt_request, sys_service_bind_channel, sys_wait_notify, user_monotonic_ticks,
 };
 
-fn sync_fast_status_bar(portal: &mut Ring2PortalView, console: &mut InteractiveConsole) {
-    portal.with_regions(|r| {
-        let seq = r.fast_status.sequence();
-        if let Some(snap) = r.fast_status.read_consistent() {
-            let loc = OverlayLocaleCatalog::from_staged_bytes(r.locale_bytes);
-            console.update_fast_status_with(seq, snap, &loc);
-        }
-    });
-}
-
-fn fill_l0_backdrop_and_flush(
-    portal: &mut Ring2PortalView,
-    console: &mut InteractiveConsole,
-    frame_seq: &mut u64,
-) {
-    let hdr = *portal.header();
-    if (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_HAS_GOP) == 0 {
-        let now_tick = user_monotonic_ticks();
-        *frame_seq = frame_seq.saturating_add(1);
-        console.grid.clear_dirty();
-        portal.with_regions(|r| {
-            console
-                .stream_consumer
-                .record_frame_commit(r.heartbeat, now_tick, *frame_seq);
-            r.heartbeat.pulse_loop(now_tick, 0);
-        });
-        return;
-    }
-    let fb_w = hdr.fb_width as u16;
-    let fb_h = hdr.fb_height as u16;
-    let stride = hdr.fb_stride_pixels as usize;
-    let band_h = hdr.surface_band_height_px().max(16).min(fb_h);
-    let bg_px = encode_pixel_v2(console.theme.color(PAL_BG), hdr.pixel_format);
-    let now_tick = user_monotonic_ticks();
-    *frame_seq = frame_seq.saturating_add(1);
-    console.grid.mark_all_dirty();
-    let sb = console.compute_scrollbar_metrics(fb_w, fb_h);
-    let sb_opt = sb.visible.then_some(sb);
-    let mut y = 0u16;
-    while y < fb_h {
-        let cur_h = band_h.min(fb_h - y);
-        let fill_len = usize::from(cur_h).saturating_mul(stride);
-        let band_rect = DirtyRectV2 {
-            x: 0,
-            y,
-            width: fb_w,
-            height: cur_h,
-        };
-        let n = portal.with_regions(|r| {
-            let lim = fill_len.min(r.surface.len());
-            r.surface[..lim].fill(bg_px);
-            let _ = console.rasterize_viewport_band(
-                fb_w,
-                fb_h,
-                stride,
-                y,
-                cur_h,
-                hdr.pixel_format,
-                sb_opt,
-                r.surface,
-                &mut r.dirty_batch.rects,
-            );
-            r.dirty_batch.stage_band_rects(&[band_rect], y, *frame_seq)
-        });
-        if n > 0 {
-            let _ = sys_surface_commit_batch(n, *frame_seq);
-        }
-        y = y.saturating_add(cur_h);
-    }
-    portal.with_regions(|r| {
-        console
-            .stream_consumer
-            .record_frame_commit(r.heartbeat, now_tick, *frame_seq);
-        r.heartbeat.pulse_loop(now_tick, 0);
-    });
-    console.grid.clear_dirty();
-    if sb.visible {
-        console.mark_scrollbar_committed(sb);
-    }
-}
-
-fn flush_l0_dirty_grid(
-    portal: &mut Ring2PortalView,
-    console: &mut InteractiveConsole,
-    frame_seq: &mut u64,
-    defer_commit: bool,
-) -> bool {
-    let hdr = *portal.header();
-    let now_tick = user_monotonic_ticks();
-    if (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_HAS_GOP) == 0 {
-        let _ = console.grid.prune_unchanged_dirty_rows();
-        if console.grid.dirty_rows() > 0 {
-            console.grid.clear_dirty();
-            *frame_seq = frame_seq.saturating_add(1);
-            portal.with_regions(|r| {
-                console
-                    .stream_consumer
-                    .record_frame_commit(r.heartbeat, now_tick, *frame_seq);
-                r.heartbeat.pulse_loop(now_tick, 0);
-            });
-        } else {
-            portal.with_regions(|r| {
-                r.heartbeat.pulse_loop(now_tick, 0);
-            });
-        }
-        return false;
-    }
-    let fb_w = hdr.fb_width as u16;
-    let fb_h = hdr.fb_height as u16;
-    let stride = hdr.fb_stride_pixels as usize;
-    let _ = console.grid.prune_unchanged_dirty_rows();
-    let Some((min_y, max_y, sb_opt)) = console.dirty_pixel_bounds(fb_w, fb_h, false) else {
-        portal.with_regions(|r| {
-            r.heartbeat.pulse_loop(now_tick, 0);
-        });
-        return false;
-    };
-    let band_h = hdr.surface_band_height_px().max(16).min(fb_h);
-    *frame_seq = frame_seq.saturating_add(1);
-    let mut deferred = false;
-    let mut y = min_y;
-    while y < max_y {
-        let cur_h = band_h.min(max_y - y);
-        let is_last = y.saturating_add(cur_h) >= max_y;
-        let staged = portal.with_regions(|r| {
-            let (n, _px) = console.rasterize_viewport_band(
-                fb_w,
-                fb_h,
-                stride,
-                y,
-                cur_h,
-                hdr.pixel_format,
-                sb_opt,
-                r.surface,
-                &mut r.dirty_batch.rects,
-            );
-            r.dirty_batch.count = n as u16;
-            r.dirty_batch.band_y_origin = y;
-            r.dirty_batch.frame_seq = *frame_seq as u32;
-            n as u16
-        });
-        if staged > 0 {
-            if is_last && defer_commit {
-                deferred = true;
-            } else {
-                let _ = sys_surface_commit_batch(staged, *frame_seq);
-            }
-        }
-        y = y.saturating_add(cur_h);
-    }
-    portal.with_regions(|r| {
-        console
-            .stream_consumer
-            .record_frame_commit(r.heartbeat, now_tick, *frame_seq);
-        r.heartbeat.pulse_loop(now_tick, 0);
-    });
-    console.grid.clear_dirty();
-    if let Some(sb) = sb_opt {
-        console.mark_scrollbar_committed(sb);
-    }
-    deferred
-}
+use crate::render_flush::{
+    commit_pending_dirty, fill_l0_backdrop_and_flush, flush_l0_dirty_grid, sync_fast_status_bar,
+};
 
 fn dispatch_to_ring1_and_stream(
     inv: os_console::console::ParsedIdlInvocation,
     portal: &mut Ring2PortalView,
     console: &mut InteractiveConsole,
     frame_seq: &mut u64,
+    pending_dirty: &mut u16,
 ) {
     if (inv.contract_flags & IDL_CONTRACT_LOCAL_RING2) != 0 {
         return;
     }
+    commit_pending_dirty(pending_dirty, *frame_seq);
     let pipe_stages = console.take_active_pipe_stages().unwrap_or_default();
     let wire_len = inv.payload_len.min(256);
     let mut wire_args = [0u8; 256];
@@ -313,7 +154,7 @@ fn dispatch_to_ring1_and_stream(
     }
     sync_fast_status_bar(portal, console);
     if force_full_redraw {
-        fill_l0_backdrop_and_flush(portal, console, frame_seq);
+        fill_l0_backdrop_and_flush(portal, console, frame_seq, pending_dirty);
     }
 }
 
@@ -366,32 +207,31 @@ fn run_console_loop(
     hdr: os_abi::compositor_abi::ConsoleShmPortalHeaderV2,
 ) -> ! {
     let mut frame_seq = 0u64;
+    let mut pending_dirty = 0u16;
     sync_fast_status_bar(portal, console);
-    fill_l0_backdrop_and_flush(portal, console, &mut frame_seq);
+    fill_l0_backdrop_and_flush(portal, console, &mut frame_seq, &mut pending_dirty);
 
     if (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_SELFCHECK) != 0 {
-        // 1. Live adversarial escalation tests from hardware CPL3 Ring 2 (`CR3 #2`):
-        //    Ring 0 `SyscallRealmPolicy` MUST reject all 3 with `u64::MAX` (`PermissionDenied`).
         let focus_rc = sys_input_focus_bump(99);
         let bind_rc = sys_service_bind_channel(2, 1, 0, 0);
         let halt_rc = sys_power_halt_request(1);
         if focus_rc != u64::MAX || bind_rc != u64::MAX || halt_rc != u64::MAX {
             sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
         }
-
-        // 2. Real Dual-CPL3 IPC roundtrip (`CR3 #2 -> CR3 #1 SYSD.ELF -> CR3 #2`) + watchdog rerender.
         for &b in b"sys.status\n" {
             let tick = user_monotonic_ticks();
             let ev = console.feed_serial_byte(b, tick);
             if let ConsoleLoopEvent::IdlDispatched(inv) = ev {
-                dispatch_to_ring1_and_stream(inv, portal, console, &mut frame_seq);
+                dispatch_to_ring1_and_stream(
+                    inv,
+                    portal,
+                    console,
+                    &mut frame_seq,
+                    &mut pending_dirty,
+                );
             }
         }
-        let _ = flush_l0_dirty_grid(portal, console, &mut frame_seq, false);
-
-        // 3. Hardware LAPIC timer preemption proof (zero syscalls inside this spin loop!):
-        //    Only Vector 0x20 hardware IRQ preemption can break out of Ring 2 -> CR3 #1 `SYSD.ELF`,
-        //    which bumps `watchdog_requested_epoch` on `SYSD_WAKE_WATCHDOG_TICK` and yields back.
+        flush_l0_dirty_grid(portal, console, &mut frame_seq, &mut pending_dirty, false);
         let before_wd = portal.with_regions(|r| r.heartbeat.requested_rerender_epoch());
         while portal.with_regions(|r| r.heartbeat.requested_rerender_epoch()) == before_wd {
             core::hint::spin_loop();
@@ -399,15 +239,12 @@ fn run_console_loop(
         sys_exit_console(KERN_USER_EXIT_SELFCHECK_OK);
     }
 
-    let mut pending_dirty_commit = false;
     loop {
-        // Check zero-syscall Ring 1 governance watchdog rerender epoch bump.
         let wd_bump =
             portal.with_regions(|r| console.stream_consumer.check_watchdog_epoch(r.heartbeat));
         if wd_bump.is_some() {
             sync_fast_status_bar(portal, console);
-            fill_l0_backdrop_and_flush(portal, console, &mut frame_seq);
-            pending_dirty_commit = false;
+            fill_l0_backdrop_and_flush(portal, console, &mut frame_seq, &mut pending_dirty);
         }
         sync_fast_status_bar(portal, console);
 
@@ -420,29 +257,36 @@ fn run_console_loop(
             if let ConsoleLoopEvent::IdlDispatched(inv) = ev {
                 console.end_input_batch();
                 if (inv.contract_flags & IDL_CONTRACT_LOCAL_RING2) == 0 {
-                    // Flush folded prompt (cursor hidden -> zero ghost `|`) before blocking on Ring 1.
-                    let _ = flush_l0_dirty_grid(portal, console, &mut frame_seq, false);
-                    pending_dirty_commit = false;
+                    flush_l0_dirty_grid(portal, console, &mut frame_seq, &mut pending_dirty, false);
                 }
-                dispatch_to_ring1_and_stream(inv, portal, console, &mut frame_seq);
+                dispatch_to_ring1_and_stream(
+                    inv,
+                    portal,
+                    console,
+                    &mut frame_seq,
+                    &mut pending_dirty,
+                );
                 console.begin_input_batch();
             }
         }
+        while let Some(pev) = portal.poll_pointer_event() {
+            drained = true;
+            let _ = console.feed_pointer_event(pev);
+        }
         console.end_input_batch();
-        if drained {
-            if flush_l0_dirty_grid(portal, console, &mut frame_seq, true) {
-                pending_dirty_commit = true;
-            }
-        } else {
+        if drained || console.grid.dirty_rows() != 0 {
+            flush_l0_dirty_grid(portal, console, &mut frame_seq, &mut pending_dirty, true);
+        }
+        if !drained {
             let now = user_monotonic_ticks();
             portal.with_regions(|r| r.heartbeat.pulse_loop(now, 0));
             let wait_arg = now.saturating_add(1)
-                | if pending_dirty_commit {
+                | if pending_dirty > 0 {
                     KERN_WAIT_FLAG_COMMIT_DIRTY
                 } else {
                     0
                 };
-            pending_dirty_commit = false;
+            pending_dirty = 0;
             let _ = sys_wait_notify(wait_arg);
         }
     }

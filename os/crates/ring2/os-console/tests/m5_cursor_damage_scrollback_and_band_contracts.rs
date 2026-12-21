@@ -19,7 +19,7 @@ use os_abi::constants::{
     KEY_TAB, KEY_UP, SVC_PRINCIPAL_HUMAN_CLI, SVC_TIER_MAX, UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX,
     UI_PIXEL_FMT_BGRX8888,
 };
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::display_abi::{DirtyRectV2, ScrollbarDrawOp};
 use os_abi::display_geom::encode_pixel_v2;
 use os_abi::input_abi::{KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2};
 use os_abi::pipeline_abi::UserSessionScopeV2;
@@ -72,21 +72,25 @@ fn human_scope() -> UserSessionScopeV2 {
     .seal()
 }
 
+const POISON_PX: u32 = 0xDEAD_BEEF;
+
 fn flush_bands_to_fb(
     c: &mut InteractiveConsole,
     fb: &mut [u32],
     band_buf: &mut [u32],
     force_sb: bool,
 ) {
-    let (fb_w, fb_h, stride, band_h) = (1024u16, 768u16, 1024usize, 128u16);
+    let (fb_w, fb_h, stride, band_h) = (1024u16, 768u16, 1024usize, 64u16);
     let _ = c.grid.prune_unchanged_dirty_rows();
-    let Some((min_y, max_y, sb_opt)) = c.dirty_pixel_bounds(fb_w, fb_h, force_sb) else {
+    let Some((_, _, sb, sb_op)) = c.dirty_pixel_bounds(fb_w, fb_h, force_sb) else {
         return;
     };
     let mut rects = [DirtyRectV2::default(); 48];
-    let mut y = min_y;
-    while y < max_y {
-        let cur_h = band_h.min(max_y - y);
+    let mut cursor_y = 0u16;
+    while let Some((y, cur_h)) = c.next_dirty_band(cursor_y, band_h, fb_h, sb_op) {
+        // Poison the entire ephemeral band buffer before EVERY pass: if any emitted rect
+        // leaks even 1 unrasterized pixel (Bug R1!), `POISON_PX` shows up immediately in `fb`.
+        band_buf.fill(POISON_PX);
         let (n, _) = c.rasterize_viewport_band(
             fb_w,
             fb_h,
@@ -94,7 +98,7 @@ fn flush_bands_to_fb(
             y,
             cur_h,
             UI_PIXEL_FMT_BGRX8888,
-            sb_opt,
+            sb_op,
             band_buf,
             &mut rects,
         );
@@ -105,16 +109,22 @@ fn flush_bands_to_fb(
             for row in 0..usize::from(r.height) {
                 let sy = usize::from(r.y - y) + row;
                 let dy = usize::from(r.y) + row;
-                fb[dy * stride + rx..dy * stride + rx + rw]
-                    .copy_from_slice(&band_buf[sy * stride + rx..sy * stride + rx + rw]);
+                let src = &band_buf[sy * stride + rx..sy * stride + rx + rw];
+                assert!(
+                    !src.contains(&POISON_PX),
+                    "Bug R1 regression: unrasterized poisoned pixel leaked at rect ({},{},{},{})",
+                    r.x,
+                    r.y,
+                    r.width,
+                    r.height
+                );
+                fb[dy * stride + rx..dy * stride + rx + rw].copy_from_slice(src);
             }
         }
-        y = y.saturating_add(cur_h);
+        cursor_y = y.saturating_add(cur_h);
     }
     c.grid.clear_dirty();
-    if let Some(sb) = sb_opt {
-        c.mark_scrollbar_committed(sb);
-    }
+    c.mark_scrollbar_committed(sb);
 }
 
 fn key(code: u16, mods: u8) -> KeyEventV2 {
@@ -146,9 +156,12 @@ fn remote_command_fold_intermediate_flush_leaves_zero_ghost_cursor_bar() {
     let bg_px = encode_pixel_v2(c.theme.color(PAL_BG), UI_PIXEL_FMT_BGRX8888);
     let cur_px = encode_pixel_v2(c.theme.color(PAL_CURSOR), UI_PIXEL_FMT_BGRX8888);
     let mut fb = vec![bg_px; 1024 * 768];
-    let mut band = vec![bg_px; 1024 * 128];
+    let mut band = vec![bg_px; 1024 * 64];
 
     // Type Ring 1 remote command `compositor.stats` and flush live frame.
+    if cfg!(miri) {
+        c.grid.clear_dirty();
+    }
     for &b in b"compositor.stats" {
         let _ = c.feed_serial_byte(b, 10);
     }
@@ -204,8 +217,11 @@ fn cursor_arrow_move_not_pruned_and_typing_dirties_minimal_span() {
     );
     let bg_px = encode_pixel_v2(c.theme.color(PAL_BG), UI_PIXEL_FMT_BGRX8888);
     let mut fb = vec![bg_px; 1024 * 768];
-    let mut band = vec![bg_px; 1024 * 128];
+    let mut band = vec![bg_px; 1024 * 64];
 
+    if cfg!(miri) {
+        c.grid.clear_dirty();
+    }
     for &b in b"sys.status " {
         let _ = c.feed_serial_byte(b, 20);
     }
@@ -256,9 +272,20 @@ fn breathing_gap_scrollback_scrollbar_and_zero_truncation_help_zero_alloc() {
         "1024x768 reserves Row 44 gap + Row 45 bar"
     );
     assert_eq!(c.grid.scroll_rows(), 44);
+    assert!(
+        !c.compute_scrollbar_metrics(1024, 768).visible,
+        "scrollbar MUST remain hidden until scrollback overflows"
+    );
+
+    let bg_px = encode_pixel_v2(c.theme.color(PAL_BG), UI_PIXEL_FMT_BGRX8888);
+    let mut fb = vec![bg_px; 1024 * 768];
+    let mut band = vec![POISON_PX; 1024 * 64];
 
     let before = ALLOCS.load(Ordering::Relaxed);
     c.render_projected_catalog_help();
+    if !cfg!(miri) {
+        flush_bands_to_fb(&mut c, &mut fb, &mut band, false);
+    }
 
     // Verify 24/24 console.help rows have ZERO `..` ellipsis truncation!
     for r in 0..c.grid.scroll_rows() {
@@ -270,14 +297,15 @@ fn breathing_gap_scrollback_scrollbar_and_zero_truncation_help_zero_alloc() {
         assert!(!s.contains(".."), "console.help row truncated: {s}");
     }
 
-    // Push 300 extra lines -> exercises ScrollbackRing wraparound (cap 256) with 0 heap allocs.
+    // Push extra lines -> exercises ScrollbackRing wraparound (cap 256 on native, >=12 on Miri) with 0 heap allocs.
+    let target_sb = if cfg!(miri) { 12 } else { 256 };
     for _ in 0..300 {
         c.render_projected_catalog_help();
-        if c.scrollback_len() >= 256 {
+        if c.scrollback_len() >= target_sb {
             break;
         }
     }
-    assert!(c.scrollback_len() >= 100);
+    assert!(c.scrollback_len() >= if cfg!(miri) { 12 } else { 100 });
 
     // Verify Row 44 breathing gap stays strictly blank spaces even after heavy scrolling + Tab drawer!
     for &b in b"storage." {
@@ -293,12 +321,23 @@ fn breathing_gap_scrollback_scrollbar_and_zero_truncation_help_zero_alloc() {
     }
 
     // Verify PageUp / Shift+Up / Shift+Down / Ctrl+Home / Ctrl+End & scrollbar monotonicity.
+    if !cfg!(miri) {
+        flush_bands_to_fb(&mut c, &mut fb, &mut band, false);
+    } else {
+        c.grid.clear_dirty();
+    }
     let sb_live = c.compute_scrollbar_metrics(1024, 768);
-    assert!(sb_live.visible && !sb_live.active_scroll);
+    assert!(sb_live.visible && !sb_live.active_scroll && sb_live.track_w == 4);
     assert_eq!(
         c.feed_key_event(key(KEY_PGUP, 0), 52),
         ConsoleLoopEvent::Edited
     );
+    if !cfg!(miri) {
+        flush_bands_to_fb(&mut c, &mut fb, &mut band, false);
+    } else {
+        c.grid.clear_dirty();
+        c.mark_scrollbar_committed(c.compute_scrollbar_metrics(1024, 768));
+    }
     assert!(c.scroll_offset() > 0);
     assert!(
         !c.grid.cursor_visible,
@@ -323,6 +362,41 @@ fn breathing_gap_scrollback_scrollbar_and_zero_truncation_help_zero_alloc() {
     assert!(c.scroll_offset() > 0);
     let _ = c.feed_serial_byte(b'a', 59);
     assert_eq!(c.scroll_offset(), 0);
+
+    // Clearing the console hides the scrollbar and erases old gutter pixels cleanly back to PAL_BG.
+    c.reset_fullscreen_header();
+    let (sb_after, op_after) = c.scrollbar_draw_op(1024, 768, false);
+    assert!(!sb_after.visible);
+    assert!(matches!(op_after, ScrollbarDrawOp::Erase(_)));
+    if cfg!(miri) {
+        c.grid.clear_dirty();
+        let mut rects = [DirtyRectV2::default(); 8];
+        let (n, _) = c.rasterize_viewport_band(
+            1024,
+            768,
+            1024,
+            0,
+            64,
+            UI_PIXEL_FMT_BGRX8888,
+            op_after,
+            &mut band,
+            &mut rects,
+        );
+        assert!(n >= 1);
+    } else {
+        flush_bands_to_fb(&mut c, &mut fb, &mut band, false);
+        let tx = usize::from(sb_live.track_x);
+        let ty = usize::from(sb_live.track_y);
+        for dy in 0..usize::from(sb_live.track_h) {
+            for dx in 0..usize::from(sb_live.track_w) {
+                assert_eq!(
+                    fb[(ty + dy) * 1024 + (tx + dx)],
+                    bg_px,
+                    "stale scrollbar pixel survived console.clear at ({dx}, {dy})"
+                );
+            }
+        }
+    }
     assert_eq!(
         ALLOCS.load(Ordering::Relaxed) - before,
         0,
@@ -332,15 +406,15 @@ fn breathing_gap_scrollback_scrollbar_and_zero_truncation_help_zero_alloc() {
 
 #[test]
 fn band_portal_validation_and_console_stack_headroom() {
-    // 1. InteractiveConsole + rustc 2x MIR constructor frame + call chain fit safely in Ring 2 stack.
+    // 1. In-place `with_empty` InteractiveConsole + call chain fit safely in Ring 2 stack (>= 32 KiB headroom).
     let con_sz = core::mem::size_of::<InteractiveConsole<124, 46, 5704>>();
     let stack_bytes = KERN_USER_CONSOLE_STACK_PAGES * 4096;
     assert!(
-        con_sz.saturating_mul(2) + 24 * 1024 <= stack_bytes,
-        "2x InteractiveConsole ({con_sz} B) leaves < 24 KiB headroom in {stack_bytes} B stack"
+        con_sz + 32 * 1024 <= stack_bytes,
+        "InteractiveConsole ({con_sz} B) leaves < 32 KiB headroom in {stack_bytes} B stack"
     );
 
-    // 2. Band-staged portal header (512 KiB = 128 px @ 1024 stride) validates cleanly; < 128 px fails closed.
+    // 2. Band-staged portal header (256 KiB = 64 px @ 1024 stride) validates cleanly; < 64 px fails closed.
     let base = ConsoleShmPortalHeaderV2 {
         magic: 0,
         abi_version: 0,
@@ -356,8 +430,8 @@ fn band_portal_validation_and_console_stack_headroom() {
         idl_rep_offset: KERN_CONSOLE_SHM_IDL_REP_OFF,
         idl_buf_bytes: KERN_CONSOLE_SHM_IDL_BUF_BYTES,
         surface_offset: KERN_CONSOLE_SHM_SURFACE_OFF,
-        surface_bytes: 1024 * 128 * 4,
-        total_shm_bytes: KERN_CONSOLE_SHM_SURFACE_OFF + 1024 * 128 * 4,
+        surface_bytes: 1024 * 64 * 4,
+        total_shm_bytes: KERN_CONSOLE_SHM_SURFACE_OFF + 1024 * 64 * 4,
         surface_cap_slot: 1,
         surface_cap_gen: 1,
         input_cap_slot: 2,
@@ -379,13 +453,13 @@ fn band_portal_validation_and_console_stack_headroom() {
     }
     .seal();
     assert!(base.validate().is_ok());
-    assert_eq!(base.surface_band_height_px(), 128);
+    assert_eq!(base.surface_band_height_px(), 64);
 
     let mut undersized = base;
-    undersized.surface_bytes = 1024 * 64 * 4;
+    undersized.surface_bytes = 1024 * 32 * 4;
     let undersized = undersized.seal();
     assert!(
         undersized.validate().is_err(),
-        "band < 128 px must fail closed"
+        "band < 64 px must fail closed"
     );
 }

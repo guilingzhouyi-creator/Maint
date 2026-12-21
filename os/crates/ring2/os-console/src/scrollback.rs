@@ -43,6 +43,21 @@ impl Default for ScrollbackRing {
 }
 
 impl ScrollbackRing {
+    /// All-zero const initializer for zero-copy in-place stack placement (`0` `.rodata` bytes).
+    pub(crate) const ZERO: Self = Self {
+        descs: [ScrollLineDesc {
+            arena_off: 0,
+            byte_len: 0,
+            cell_len: 0,
+            default_bg: 0,
+        }; SCROLLBACK_MAX_LINES],
+        arena: [0u8; SCROLLBACK_ARENA_BYTES],
+        head: 0,
+        tail: 0,
+        write_pos: 0,
+        oldest_byte_pos: 0,
+    };
+
     #[must_use]
     pub const fn new() -> Self {
         Self {

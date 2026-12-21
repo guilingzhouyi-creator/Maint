@@ -180,19 +180,21 @@ fn write_pte(
 #[cold]
 fn walk_pt_phys(hhdm_offset: u64, pml4_phys: u64, vaddr: u64) -> Result<u64, KernelErrorCode> {
     let mut table = pml4_phys;
-    for (lvl, sh) in [39u8, 30, 21].into_iter().enumerate() {
+    let mut sh = 39u8;
+    while sh >= 21 {
         let e = read_pte(hhdm_offset, table, ((vaddr >> sh) & 0x1FF) as usize)?;
         if (e & PTE_PRESENT) == 0 {
-            return Err(if lvl == 0 {
+            return Err(if sh == 39 {
                 KernelErrorCode::InvalidRequest
             } else {
                 KernelErrorCode::Unsupported
             });
         }
-        if lvl > 0 && (e & PTE_HUGE) != 0 {
+        if sh < 39 && (e & PTE_HUGE) != 0 {
             return Err(KernelErrorCode::Unsupported);
         }
         table = e & PTE_ADDR_MASK;
+        sh -= 9;
     }
     Ok(table)
 }
@@ -291,7 +293,8 @@ where
     }
     let user_mid = (leaf & PTE_USER) != 0;
     let mut table = pml4_phys;
-    for sh in [39u8, 30, 21] {
+    let mut sh = 39u8;
+    while sh >= 21 {
         table = ensure_table_alloc(
             hhdm_offset,
             table,
@@ -299,6 +302,7 @@ where
             user_mid,
             alloc_frame,
         )?;
+        sh -= 9;
     }
     let idx = pt_index(vaddr);
     if (read_pte(hhdm_offset, table, idx)? & PTE_PRESENT) != 0 {

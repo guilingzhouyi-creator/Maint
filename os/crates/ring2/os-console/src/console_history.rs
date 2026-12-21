@@ -55,6 +55,7 @@ impl<const N: usize> Default for ConsoleHistory<N> {
 }
 
 impl<const N: usize> ConsoleHistory<N> {
+    #[inline(always)]
     #[must_use]
     pub const fn new() -> Self {
         Self {

@@ -37,6 +37,8 @@ fn idl_contract_seals_and_rejects_unknown_critical_effects() {
         default_val: 1,
         name: p_name,
         name_len: p_len,
+        hints_off: 0,
+        hints_len: 0,
     };
     let contract = IdlOpContractV2 {
         domain_id: DOMAIN_STORAGE,
@@ -57,6 +59,7 @@ fn idl_contract_seals_and_rejects_unknown_critical_effects() {
         name_len,
         summary,
         summary_len,
+        value_hints_pool: [0; 64],
         schema_sha256: [0; 32],
     }
     .sealed();

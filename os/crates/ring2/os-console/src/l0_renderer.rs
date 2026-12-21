@@ -6,11 +6,13 @@
 
 use os_abi::color_abi::ClientPaletteV2;
 use os_abi::display_abi::{
-    DirtyRectV2, PackedCell, PackedGridBandParams, RasterGridParams, ScrollbarMetrics,
+    DirtyRectV2, PackedCell, PackedGridBandParams, RasterGridParams, ScrollbarDrawOp,
+    ScrollbarMetrics,
 };
 use os_abi::display_geom::{
-    coalesce_dirty_rects as abi_coalesce_dirty_rects, rasterize_packed_grid_band,
-    rasterize_scrollbar_band, rasterize_soa_grid_diff_raw,
+    coalesce_dirty_rects as abi_coalesce_dirty_rects,
+    coalesce_dirty_rects_exact as abi_coalesce_dirty_rects_exact, erase_rect_band,
+    rasterize_packed_grid_band, rasterize_scrollbar_band, rasterize_soa_grid_diff_raw,
 };
 
 use crate::terminal_grid::TerminalGridSoA;
@@ -18,6 +20,45 @@ use crate::terminal_grid::TerminalGridSoA;
 /// Coalesce dirty row rectangles into a bounded set of frame blits (merges adjacent matching spans).
 pub fn coalesce_dirty_rects(src: &[DirtyRectV2], out: &mut [DirtyRectV2]) -> usize {
     abi_coalesce_dirty_rects(src, out)
+}
+
+/// Lossless exact coalescer for ephemeral band-staged surfaces (0 unrasterized pixel leakage).
+pub fn coalesce_dirty_rects_exact(src: &[DirtyRectV2], out: &mut [DirtyRectV2]) -> usize {
+    abi_coalesce_dirty_rects_exact(src, out).0
+}
+
+/// Dirty-row band clustering jump: find next band `(y0, h)` >= `after_y` covering dirty rows/scrollbar.
+#[must_use]
+pub fn next_dirty_band_span(
+    dirty_rows: u64,
+    pad_y: u16,
+    after_y: u16,
+    band_h: u16,
+    fb_height: u16,
+    sb_op: ScrollbarDrawOp,
+) -> Option<(u16, u16)> {
+    if after_y >= fb_height || band_h == 0 {
+        return None;
+    }
+    let mut next_y = u16::MAX;
+    let gh = os_abi::constants::UI_GLYPH_HEIGHT_PX;
+    let mut m = dirty_rows;
+    while m != 0 {
+        let r = m.trailing_zeros() as u16;
+        m &= m - 1;
+        let ry0 = pad_y.saturating_add(r.saturating_mul(gh));
+        let ry1 = ry0.saturating_add(gh).min(fb_height);
+        if ry1 > after_y && ry0 < fb_height {
+            next_y = next_y.min(ry0.max(after_y));
+        }
+    }
+    if let Some(sr) = sb_op.rect() {
+        let sy1 = sr.y.saturating_add(sr.height).min(fb_height);
+        if sy1 > after_y && sr.y < fb_height {
+            next_y = next_y.min(sr.y.max(after_y));
+        }
+    }
+    (next_y < fb_height).then(|| (next_y, band_h.min(fb_height - next_y)))
 }
 
 /// Incremental Layer 0 SoA terminal grid rasterizer writing strictly to Ring 2's WB-RAM surface.
@@ -35,12 +76,12 @@ pub fn rasterize_l0_grid_diff(
     (merged, px_count)
 }
 
-/// Band-staged Layer 0 packed-cell grid + optional right-margin scrollbar rasterizer.
+/// Band-staged Layer 0 packed-cell grid + optional right-margin scrollbar draw/erase rasterizer.
 // ALLOW_REASON: bare-metal band rasterizer forwards scalar framebuffer geometry without heap wrappers.
 #[allow(clippy::too_many_arguments)]
 pub fn rasterize_l0_packed_band(
     params: &PackedGridBandParams<'_>,
-    scrollbar: Option<ScrollbarMetrics>,
+    scrollbar_op: ScrollbarDrawOp,
     pixels: &mut [u32],
     out_rects: &mut [DirtyRectV2],
 ) -> (usize, u64) {
@@ -50,34 +91,34 @@ pub fn rasterize_l0_packed_band(
     } else {
         (0, 0)
     };
-    if let Some(sb) = scrollbar
-        && let Some(sb_rect) = rasterize_scrollbar_band(
-            sb,
-            params.band_y_origin,
-            params.band_height_px,
-            params.fb_width,
-            params.fb_height,
-            params.fb_stride,
-            params.pixel_format,
-            params.theme,
-            pixels,
-        )
-    {
+    if let Some(sb_rect) = rasterize_l0_scrollbar_op(
+        scrollbar_op,
+        params.band_y_origin,
+        params.band_height_px,
+        params.fb_width,
+        params.fb_height,
+        params.fb_stride,
+        params.pixel_format,
+        params.theme,
+        pixels,
+    ) {
         px_count = px_count.saturating_add(u64::from(sb_rect.width) * u64::from(sb_rect.height));
         if raw_count < raw_rects.len() {
             raw_rects[raw_count] = sb_rect;
             raw_count += 1;
         }
     }
-    let merged = abi_coalesce_dirty_rects(&raw_rects[..raw_count], out_rects);
-    (merged, px_count)
+    (
+        coalesce_dirty_rects_exact(&raw_rects[..raw_count], out_rects),
+        px_count,
+    )
 }
 
-/// Rasterize only the right-margin scrollbar inside `[band_y_origin, band_y_origin + band_h)`.
+/// Rasterize or erase the right-margin scrollbar inside `[band_y_origin, band_y_origin + band_h)`.
 // ALLOW_REASON: thin wrapper forwarding scalar band arguments without heap allocation.
 #[allow(clippy::too_many_arguments)]
-pub fn rasterize_l0_scrollbar_only(
-    sb: ScrollbarMetrics,
+pub fn rasterize_l0_scrollbar_op(
+    op: ScrollbarDrawOp,
     band_y_origin: u16,
     band_height_px: u16,
     fb_width: u16,
@@ -87,17 +128,31 @@ pub fn rasterize_l0_scrollbar_only(
     theme: ClientPaletteV2,
     pixels: &mut [u32],
 ) -> Option<DirtyRectV2> {
-    rasterize_scrollbar_band(
-        sb,
-        band_y_origin,
-        band_height_px,
-        fb_width,
-        fb_height,
-        fb_stride,
-        pixel_format,
-        theme,
-        pixels,
-    )
+    match op {
+        ScrollbarDrawOp::None => None,
+        ScrollbarDrawOp::Draw(sb) => rasterize_scrollbar_band(
+            sb,
+            band_y_origin,
+            band_height_px,
+            fb_width,
+            fb_height,
+            fb_stride,
+            pixel_format,
+            theme,
+            pixels,
+        ),
+        ScrollbarDrawOp::Erase(rect) => erase_rect_band(
+            rect,
+            band_y_origin,
+            band_height_px,
+            fb_width,
+            fb_height,
+            fb_stride,
+            pixel_format,
+            theme,
+            pixels,
+        ),
+    }
 }
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<COLS, ROWS, CELLS> {
@@ -221,40 +276,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let mut this = Self {
             catalog: os_abi::catalog_view::CatalogProjectionView::new(),
             user_procmgr: os_user_procmgr::UserProcessManager::new(),
-            grid: TerminalGridSoA {
-                ring_top: 0,
-                visible_cols: COLS as u16,
-                visible_rows: ROWS as u16,
-                reserved_bottom_rows: 0,
-                cursor_col: 0,
-                cursor_row: 0,
-                cursor_visible: true,
-                last_committed_cursor: None,
-                dirty_rows: 0,
-                dirty_spans: [(0xFF, 0); ROWS],
-                committed_row_hashes: [0u32; ROWS],
-                row_hash_skips: 0,
-                status_bar: [PackedCell::new(
-                    0x20,
-                    os_abi::color_abi::PAL_FG,
-                    os_abi::color_abi::PAL_LIST_SEL_BG,
-                    0,
-                ); COLS],
-                cells: [PackedCell::SPACE_DEFAULT; CELLS],
-            },
-            scrollback: crate::scrollback::ScrollbackRing {
-                descs: [crate::scrollback::ScrollLineDesc {
-                    arena_off: 0,
-                    byte_len: 0,
-                    cell_len: 0,
-                    default_bg: os_abi::color_abi::PAL_BG,
-                }; crate::scrollback::SCROLLBACK_MAX_LINES],
-                arena: [0u8; crate::scrollback::SCROLLBACK_ARENA_BYTES],
-                head: 0,
-                tail: 0,
-                write_pos: 0,
-                oldest_byte_pos: 0,
-            },
+            grid: TerminalGridSoA::ZERO,
+            scrollback: crate::scrollback::ScrollbackRing::ZERO,
             theme: ClientPaletteV2::slate_dark(),
             history: crate::console_history::ConsoleHistory::new(),
             stream_consumer: crate::stream_consumer::StreamOutputConsumer::new(
@@ -287,6 +310,17 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             in_input_batch: false,
             prompt_dirty: false,
         };
+        this.grid.visible_cols = COLS as u16;
+        this.grid.visible_rows = ROWS as u16;
+        this.grid.cursor_visible = true;
+        this.grid.dirty_spans.fill((0xFF, 0));
+        this.grid.status_bar.fill(PackedCell::new(
+            0x20,
+            os_abi::color_abi::PAL_FG,
+            os_abi::color_abi::PAL_LIST_SEL_BG,
+            0,
+        ));
+        this.grid.cells.fill(PackedCell::SPACE_DEFAULT);
         f(&mut this)
     }
 
@@ -308,6 +342,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 last_committed_cursor: None,
                 dirty_rows: 0,
                 dirty_spans: [(0xFF, 0); ROWS],
+                row_used_len: [0u8; ROWS],
                 committed_row_hashes: [0u32; ROWS],
                 row_hash_skips: 0,
                 status_bar: [PackedCell::new(

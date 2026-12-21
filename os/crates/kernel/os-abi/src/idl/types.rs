@@ -163,6 +163,8 @@ pub struct IdlParamSpecV2 {
     pub default_val: u64,
     pub name: [u8; IDL_PARAM_NAME_BYTES],
     pub name_len: u8,
+    pub hints_off: u8,
+    pub hints_len: u8,
 }
 
 impl IdlParamSpecV2 {
@@ -180,6 +182,8 @@ impl IdlParamSpecV2 {
             default_val: 0,
             name: [0u8; IDL_PARAM_NAME_BYTES],
             name_len: 0,
+            hints_off: 0,
+            hints_len: 0,
         }
     }
 
@@ -241,6 +245,7 @@ pub struct IdlOpContractV2 {
     pub name_len: u8,
     pub summary: [u8; IDL_SUMMARY_BYTES],
     pub summary_len: u8,
+    pub value_hints_pool: [u8; 64],
     pub schema_sha256: [u8; 32],
 }
 
@@ -266,6 +271,7 @@ impl IdlOpContractV2 {
             name_len: 0,
             summary: [0u8; IDL_SUMMARY_BYTES],
             summary_len: 0,
+            value_hints_pool: [0u8; 64],
             schema_sha256: [0u8; 32],
         }
     }
@@ -290,8 +296,16 @@ impl IdlOpContractV2 {
 
     #[must_use]
     pub fn active_params(&self) -> &[IdlParamSpecV2] {
-        let n = usize::from(self.param_count).min(IDL_MAX_PARAMS);
-        &self.params[..n]
+        &self.params[..usize::from(self.param_count).min(IDL_MAX_PARAMS)]
+    }
+
+    #[must_use]
+    pub fn param_value_hints(&self, p: &IdlParamSpecV2) -> &str {
+        let (o, l) = (usize::from(p.hints_off), usize::from(p.hints_len));
+        self.value_hints_pool
+            .get(o..o + l)
+            .and_then(|s| core::str::from_utf8(s).ok())
+            .unwrap_or("")
     }
 
     /// Compute canonical domain-separated SHA-256 over the full contract definition.
@@ -320,6 +334,10 @@ impl IdlOpContractV2 {
             h.update(&p.min_val.to_le_bytes());
             h.update(&p.max_val.to_le_bytes());
             h.update(p.name_bytes());
+            let hints = self.param_value_hints(p).as_bytes();
+            if !hints.is_empty() {
+                h.update(hints);
+            }
         }
         h.finalize()
     }
@@ -328,16 +346,8 @@ impl IdlOpContractV2 {
     #[inline]
     #[must_use]
     pub const fn schema_fingerprint(&self) -> u64 {
-        u64::from_le_bytes([
-            self.schema_sha256[0],
-            self.schema_sha256[1],
-            self.schema_sha256[2],
-            self.schema_sha256[3],
-            self.schema_sha256[4],
-            self.schema_sha256[5],
-            self.schema_sha256[6],
-            self.schema_sha256[7],
-        ])
+        let b = &self.schema_sha256;
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
     }
 
     /// Seal `schema_sha256` from the complete contract definition.
@@ -358,7 +368,11 @@ impl IdlOpContractV2 {
         {
             return Err(KernelErrorCode::InvalidField);
         }
-        if self.required_tier > SVC_TIER_MAX {
+        if self.required_tier > SVC_TIER_MAX
+            || self.max_args_bytes == 0
+            || usize::from(self.max_args_bytes) > ABI_MAX_CANONICAL_ARGS_BYTES
+            || self.max_reply_bytes == 0
+        {
             return Err(KernelErrorCode::InvalidField);
         }
         if (self.contract_flags & !IDL_CONTRACT_FLAG_ALL) != 0 {
@@ -374,18 +388,19 @@ impl IdlOpContractV2 {
         if self.required_cap_kind > KERN_OBJ_KIND_MAX {
             return Err(KernelErrorCode::InvalidObjectKind);
         }
-        if self.max_args_bytes == 0
-            || usize::from(self.max_args_bytes) > ABI_MAX_CANONICAL_ARGS_BYTES
-            || self.max_reply_bytes == 0
-        {
-            return Err(KernelErrorCode::InvalidField);
-        }
         if usize::from(self.param_count) > IDL_MAX_PARAMS {
             return Err(KernelErrorCode::InvalidLength);
         }
         let params = self.active_params();
         for (i, p) in params.iter().enumerate() {
             p.validate()?;
+            let end = usize::from(p.hints_off).saturating_add(usize::from(p.hints_len));
+            if end > self.value_hints_pool.len()
+                || core::str::from_utf8(&self.value_hints_pool[usize::from(p.hints_off)..end])
+                    .is_err()
+            {
+                return Err(KernelErrorCode::InvalidField);
+            }
             if params[..i]
                 .iter()
                 .any(|prev| prev.field_id == p.field_id || prev.name_bytes() == p.name_bytes())
@@ -409,8 +424,7 @@ impl IdlOpContractV2 {
         let mut mflags = 0u16;
         if self.effect_mask.is_read_only() {
             mflags |= SVC_MANIFEST_READ_ONLY;
-        }
-        if self.effect_mask.is_destructive() {
+        } else if self.effect_mask.is_destructive() {
             mflags |= SVC_MANIFEST_DESTRUCTIVE;
         }
         if (self.contract_flags & IDL_CONTRACT_REQUIRES_APPROVAL) != 0 {

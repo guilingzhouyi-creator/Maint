@@ -100,6 +100,7 @@ fn slpt_ptr(
 }
 
 #[cold]
+#[inline(never)]
 fn slpt_read_u64(hhdm: u64, table_phys: u64, qword_idx: usize) -> Result<u64, KernelErrorCode> {
     let ptr = slpt_ptr(hhdm, table_phys, qword_idx)?;
     // SAFETY: `table_phys` is a validated 4 KiB physical VT-d table frame mapped via HHDM.
@@ -107,6 +108,7 @@ fn slpt_read_u64(hhdm: u64, table_phys: u64, qword_idx: usize) -> Result<u64, Ke
 }
 
 #[cold]
+#[inline(never)]
 fn slpt_write_u64(
     hhdm: u64,
     table_phys: u64,
@@ -179,41 +181,46 @@ impl VtdHwController {
     pub const fn address_width(&self) -> VtdAddressWidth {
         self.aw
     }
-
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
         self.enabled
     }
-
     #[must_use]
     pub const fn iotlb_flushes(&self) -> u64 {
         self.iotlb_flushes
     }
 
     #[cold]
+    #[inline(never)]
     fn find_or_alloc_domain_slpt(
         &mut self,
         domain_id: u16,
-        alloc_frame: &mut dyn FnMut() -> Result<FrameId, KernelErrorCode>,
+        alloc_frame: Option<&mut dyn FnMut() -> Result<FrameId, KernelErrorCode>>,
     ) -> Result<u64, KernelErrorCode> {
         if domain_id == 0 {
             return Err(KernelErrorCode::InvalidField);
         }
-        let mut free_idx: Option<usize> = None;
-        for (i, slot) in self.domains.iter().enumerate() {
+        let mut free_idx = MAX_DOMAINS;
+        let mut i = 0usize;
+        while i < MAX_DOMAINS {
+            let slot = self.domains[i];
             if slot.domain_id == domain_id {
                 return Ok(slot.slpt_root_phys);
             }
-            if slot.domain_id == 0 && free_idx.is_none() {
-                free_idx = Some(i);
+            if slot.domain_id == 0 && free_idx == MAX_DOMAINS {
+                free_idx = i;
             }
+            i += 1;
         }
-        let Some(idx) = free_idx else {
-            return Err(KernelErrorCode::QuotaExceeded);
+        let Some(af) = alloc_frame else {
+            return Err(KernelErrorCode::ResourceNotFound);
         };
-        let slpt_root = alloc_frame()?;
+        if free_idx >= MAX_DOMAINS {
+            return Err(KernelErrorCode::QuotaExceeded);
+        }
+        let slpt_root = af()?;
         zero_frame(self.hhdm_offset, slpt_root)?;
-        self.domains[idx] = DomainSlptSlot {
+        self.domains[free_idx] = DomainSlptSlot {
             domain_id,
             slpt_root_phys: slpt_root.0,
         };
@@ -231,7 +238,7 @@ impl VtdHwController {
     where
         F: FnMut() -> Result<FrameId, KernelErrorCode>,
     {
-        let slpt_root_phys = self.find_or_alloc_domain_slpt(domain_id, alloc_frame)?;
+        let slpt_root_phys = self.find_or_alloc_domain_slpt(domain_id, Some(alloc_frame))?;
         let bus = usize::from((bdf >> 8) & 0xFF);
         let devfn = usize::from(bdf & 0xFF);
 
@@ -282,15 +289,8 @@ impl VtdHwController {
         Ok(child.0 & VTD_ADDR_MASK)
     }
 
-    #[inline]
-    const fn slpt_shifts(&self) -> &'static [u8] {
-        match self.aw {
-            VtdAddressWidth::Bits48Level4 => &[39, 30, 21],
-            VtdAddressWidth::Bits39Level3 => &[30, 21],
-        }
-    }
-
     #[cold]
+    #[inline(never)]
     fn update_domain_4k(
         &mut self,
         domain_id: u16,
@@ -305,16 +305,15 @@ impl VtdHwController {
         {
             return Err(KernelErrorCode::InvalidField);
         }
-        let mut table = if let Some(ref mut af) = alloc_frame {
-            self.find_or_alloc_domain_slpt(domain_id, *af)?
-        } else {
-            self.domains
-                .iter()
-                .find(|s| s.domain_id == domain_id)
-                .ok_or(KernelErrorCode::ResourceNotFound)?
-                .slpt_root_phys
+        let mut table = match alloc_frame {
+            Some(ref mut af) => self.find_or_alloc_domain_slpt(domain_id, Some(*af)),
+            None => self.find_or_alloc_domain_slpt(domain_id, None),
+        }?;
+        let mut sh = match self.aw {
+            VtdAddressWidth::Bits48Level4 => 39u8,
+            VtdAddressWidth::Bits39Level3 => 30u8,
         };
-        for &sh in self.slpt_shifts() {
+        while sh >= 21 {
             let idx = ((iova >> sh) & 0x1FF) as usize;
             table = if let Some(ref mut af) = alloc_frame {
                 self.ensure_sl_child(table, idx, *af)?
@@ -325,6 +324,7 @@ impl VtdHwController {
                 }
                 e & VTD_ADDR_MASK
             };
+            sh -= 9;
         }
         let i1 = ((iova >> 12) & 0x1FF) as usize;
         let present =

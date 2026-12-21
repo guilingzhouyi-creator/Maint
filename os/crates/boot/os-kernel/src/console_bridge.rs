@@ -18,14 +18,14 @@ use os_abi::constants::{
 use os_abi::display_abi::BootFramebufferDescV2;
 use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm, TerminalLifecycleAnchor};
 use os_abi::stream_abi::StreamRenderHeartbeatV2;
-use os_abi::upcall_abi::{KernelUpcallEventV2, KernelUpcallKind};
+use os_abi::upcall_abi::KernelUpcallKind;
 use os_tcb::ipc::{
     ChannelPinSpec, IpcLeaseTable, PinnedChannelTable, TerminalLifecycleAnchorTable,
 };
 
 use crate::console_shm_io::{
-    blit_dirty_batch_from_shm, has_pending_upcalls, publish_fast_status, push_shm_upcall_event,
-    request_needs_live_telemetry, write_live_telemetry,
+    LiveTelemDyn, blit_dirty_batch_from_shm, has_pending_upcalls, publish_fast_status,
+    push_shm_upcall_event, request_needs_live_telemetry, write_live_telemetry,
 };
 use crate::input_decode::{InputDecoderState, pump_shm_input_events};
 
@@ -115,9 +115,22 @@ pub unsafe fn init_bridge(facts_in: &BridgeInitFacts) -> bool {
         (*p).upcall_seq = 1;
         (*p).focus_generation = 1;
         (*p).active_proc_gen = 1;
+        (*p).decoder.init_ps2_mouse();
         BRIDGE_READY = true;
         let st = &*p;
-        write_live_telemetry(&st.facts, &st.portal_hdr, st.tick_seq, 0, 0, 0, 0, 0, 0);
+        write_live_telemetry(
+            &st.facts,
+            &st.portal_hdr,
+            &LiveTelemDyn {
+                tick_seq: st.tick_seq,
+                ipc_switch_count: 0,
+                async_completed_count: 0,
+                snapshot_seq: 0,
+                domain_id: 0,
+                op_id: 0,
+                req_seq: 0,
+            },
+        );
     }
     true
 }
@@ -147,15 +160,13 @@ pub fn handle_preauth_batch_submit(
         || lane_gen == 0
         || sqe_count == 0
         || (sqe_count as usize) > KERN_MAX_BATCH_OPS
+        || lane_slot >= 64
     {
         return u64::MAX;
     }
     let Some(st) = bridge_mut() else {
         return u64::MAX;
     };
-    if lane_slot >= 64 {
-        return u64::MAX;
-    }
     st.async_completed_count = st
         .async_completed_count
         .saturating_add(u64::from(sqe_count));
@@ -238,20 +249,16 @@ fn push_domain_upcall(
     let _ = push_shm_upcall_event(
         st.facts.portal_hhdm_va,
         seq,
-        KernelUpcallEventV2 {
-            kind: kind as u16,
-            severity: 3,
-            target_domain_id: u32::from(DOMAIN_GOV),
-            source_domain_id,
-            subject_id: u32::from(subject_id),
-            detail_code,
-            tick: st.tick_seq,
-            ..KernelUpcallEventV2::empty()
-        },
+        kind as u16,
+        source_domain_id,
+        u32::from(subject_id),
+        detail_code,
+        st.tick_seq,
     );
 }
 
 /// Publish an isolated CPL3 driver fault into the lock-free SHM `UpcallRing` for Ring 1.
+#[inline]
 pub fn record_driver_fault(driver_domain_id: u32, driver_pid: u16, fault_vector: u32) {
     push_domain_upcall(
         KernelUpcallKind::DomainFault,
@@ -262,6 +269,7 @@ pub fn record_driver_fault(driver_domain_id: u32, driver_pid: u16, fault_vector:
 }
 
 /// Publish a Ring 2 privilege escalation block into the lock-free SHM `UpcallRing` for Ring 1.
+#[inline]
 pub fn record_security_violation(caller_domain_id: u32, caller_pid: u16, op_code: u32) {
     push_domain_upcall(
         KernelUpcallKind::SecurityViolation,
@@ -357,13 +365,15 @@ pub fn prepare_idl_handoff(
         write_live_telemetry(
             &st.facts,
             &st.portal_hdr,
-            st.tick_seq,
-            st.ipc_switch_count,
-            st.async_completed_count,
-            st.snapshot_seq,
-            domain_id,
-            op_id,
-            req_seq,
+            &LiveTelemDyn {
+                tick_seq: st.tick_seq,
+                ipc_switch_count: st.ipc_switch_count,
+                async_completed_count: st.async_completed_count,
+                snapshot_seq: st.snapshot_seq,
+                domain_id,
+                op_id,
+                req_seq,
+            },
         );
     } else {
         publish_fast_status(&st.facts, st.tick_seq, st.ipc_switch_count);
