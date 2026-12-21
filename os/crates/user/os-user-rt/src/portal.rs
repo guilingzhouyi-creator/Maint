@@ -134,10 +134,8 @@ impl PortalInner {
         F2: FnOnce(Ring2PortalRegions<'_>) -> R,
     {
         let base = self.base_va;
-        // SAFETY: `base` is a validated 4 KiB-aligned Domain A portal VA passed by Ring 0 via
-        // `InitUserProcessDescV2`; `ReadHeader` copies the 128 B header by value before `validate()`,
-        // and `Ring1`/`Ring2` projections obey compile-time 4 KiB page-domain assertions so every
-        // reference lies within the caller's hardware-mapped PTE permissions and is pairwise disjoint.
+        // SAFETY: `base` is a validated 4 KiB-aligned Ring 0 Domain A portal VA; `ReadHeader` copies
+        // the header by value and `Ring1`/`Ring2` projections are disjoint and within PTE bounds.
         let bound = unsafe {
             match cb {
                 PortalClosure::ReadHeader(f) => BoundProjection::Header(
