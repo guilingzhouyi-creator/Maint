@@ -2,8 +2,6 @@
 //! and `WeightedMeshBoundedV1` (independent directed-edge oracle, fail-closed overflow/bounds,
 //! `P0Heuristic` non-pruning invariant, and exact v1 equivalence).
 
-use std::collections::BTreeSet;
-
 use os_abi::error::KernelErrorCode;
 use os_svc_bus::graph::placement::cost_model::{
     CostBreakdown, FallbackClass, FanoutCostModel, ProofLevel, SupportSummary, VerifiedPlan,
@@ -52,7 +50,7 @@ fn make_star_graph(receivers: usize) -> Result<TypedOpGraph<18, 18>, KernelError
     Ok(g)
 }
 
-/// Independent brute-force directed unit-edge union oracle over an explicit weighted 2D grid.
+/// Independent brute-force directed unit-edge union oracle over an explicit weighted 3x3 grid.
 fn oracle_weighted_tree_cost(
     source: GridPoint,
     receivers: &[Receiver],
@@ -60,7 +58,8 @@ fn oracle_weighted_tree_cost(
     x_weights: &[u64],
     y_weights: &[u64],
 ) -> u64 {
-    let mut edges: BTreeSet<((u16, u16), (u16, u16))> = BTreeSet::new();
+    let mut seen_h = [false; 12];
+    let mut seen_v = [false; 12];
     for rx in receivers {
         let mut cx = source.x;
         let mut cy = source.y;
@@ -68,36 +67,47 @@ fn oracle_weighted_tree_cost(
             Trunk::X => {
                 while cx != rx.at.x {
                     let nx = if rx.at.x > cx { cx + 1 } else { cx - 1 };
-                    edges.insert(((cx, cy), (nx, cy)));
+                    let cut = cx.min(nx) as usize;
+                    let dir = usize::from(nx > cx);
+                    seen_h[(cy as usize * 2 + cut) * 2 + dir] = true;
                     cx = nx;
                 }
                 while cy != rx.at.y {
                     let ny = if rx.at.y > cy { cy + 1 } else { cy - 1 };
-                    edges.insert(((cx, cy), (cx, ny)));
+                    let cut = cy.min(ny) as usize;
+                    let dir = usize::from(ny > cy);
+                    seen_v[(cx as usize * 2 + cut) * 2 + dir] = true;
                     cy = ny;
                 }
             }
             Trunk::Y => {
                 while cy != rx.at.y {
                     let ny = if rx.at.y > cy { cy + 1 } else { cy - 1 };
-                    edges.insert(((cx, cy), (cx, ny)));
+                    let cut = cy.min(ny) as usize;
+                    let dir = usize::from(ny > cy);
+                    seen_v[(cx as usize * 2 + cut) * 2 + dir] = true;
                     cy = ny;
                 }
                 while cx != rx.at.x {
                     let nx = if rx.at.x > cx { cx + 1 } else { cx - 1 };
-                    edges.insert(((cx, cy), (nx, cy)));
+                    let cut = cx.min(nx) as usize;
+                    let dir = usize::from(nx > cx);
+                    seen_h[(cy as usize * 2 + cut) * 2 + dir] = true;
                     cx = nx;
                 }
             }
         }
     }
     let mut sum = 0u64;
-    for ((x0, y0), (x1, y1)) in edges {
-        if x0 != x1 {
-            let cut = x0.min(x1) as usize;
+    for (idx, &present) in seen_h.iter().enumerate() {
+        if present {
+            let cut = (idx / 2) % 2;
             sum += x_weights[cut];
-        } else {
-            let cut = y0.min(y1) as usize;
+        }
+    }
+    for (idx, &present) in seen_v.iter().enumerate() {
+        if present {
+            let cut = (idx / 2) % 2;
             sum += y_weights[cut];
         }
     }
@@ -129,18 +139,39 @@ fn weighted_model_matches_directed_edge_union_oracle_exhaustively_on_3x3() {
         &x_weights, &y_weights, &profiles
     ));
     let g = must_ok!(make_star_graph(3));
-    let points: Vec<GridPoint> = (0..3u16)
-        .flat_map(|x| (0..3u16).map(move |y| GridPoint { x, y }))
-        .collect();
+    let full_points: [GridPoint; 9] = [
+        GridPoint { x: 0, y: 0 },
+        GridPoint { x: 0, y: 1 },
+        GridPoint { x: 0, y: 2 },
+        GridPoint { x: 1, y: 0 },
+        GridPoint { x: 1, y: 1 },
+        GridPoint { x: 1, y: 2 },
+        GridPoint { x: 2, y: 0 },
+        GridPoint { x: 2, y: 1 },
+        GridPoint { x: 2, y: 2 },
+    ];
+    let miri_points: [GridPoint; 4] = [
+        GridPoint { x: 0, y: 0 },
+        GridPoint { x: 2, y: 0 },
+        GridPoint { x: 1, y: 1 },
+        GridPoint { x: 2, y: 2 },
+    ];
+    let points: &[GridPoint] = if cfg!(miri) {
+        &miri_points
+    } else {
+        &full_points
+    };
     let replicas = [
         GridPoint { x: 0, y: 2 },
         GridPoint { x: 2, y: 0 },
         GridPoint { x: 1, y: 1 },
     ];
 
-    for &p0 in &points {
-        for &p1 in &points {
-            for &p2 in &points {
+    let mut cases = 0usize;
+    for &p0 in points {
+        for &p1 in points {
+            for &p2 in points {
+                cases += 1;
                 let receivers = [
                     Receiver { node_id: 2, at: p0 },
                     Receiver { node_id: 3, at: p1 },
@@ -181,6 +212,11 @@ fn weighted_model_matches_directed_edge_union_oracle_exhaustively_on_3x3() {
                 assert!(plan.lower_bound <= plan.total_cost);
             }
         }
+    }
+    if !cfg!(miri) {
+        assert_eq!(cases, 729);
+    } else {
+        assert_eq!(cases, 64);
     }
 }
 
