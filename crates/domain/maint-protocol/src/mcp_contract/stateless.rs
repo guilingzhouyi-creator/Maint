@@ -5,8 +5,9 @@ use super::SUPPORTED_MCP_VERSIONS;
 use crate::strings::{
     ERROR_CODE_MCP_HEADER_MISMATCH, ERROR_CODE_MCP_MISSING_CAPABILITY,
     ERROR_CODE_MCP_UNSUPPORTED_VERSION, MCP_HEADER_METHOD, MCP_HEADER_NAME,
-    MCP_HEADER_PROTOCOL_VERSION, MCP_RESULT_TYPE_COMPLETE, MCP_RESULT_TYPE_INPUT_REQUIRED,
-    MCP_RESULT_TYPE_TASK,
+    MCP_HEADER_PROTOCOL_VERSION, MCP_META_CLIENT_CAPABILITIES, MCP_META_CLIENT_INFO,
+    MCP_META_EXTENSIONS, MCP_META_PROTOCOL_VERSION, MCP_RESULT_TYPE_COMPLETE,
+    MCP_RESULT_TYPE_INPUT_REQUIRED, MCP_RESULT_TYPE_TASK,
 };
 
 const RPC_INVALID_PARAMS: i64 = -32602;
@@ -17,7 +18,8 @@ use serde_json::{Value, json};
 
 const MRTR_TOKEN_PREFIX: &str = "maint-mrtr.v1.";
 
-/// Stateless per-request MCP `2026-07-28` metadata extracted from `params._meta`.
+/// Stateless per-request MCP `2026-07-28` metadata extracted from `params._meta`
+/// (`io.modelcontextprotocol/*`) and top-level MRTR `params.{requestState,inputResponses}`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpRequestMeta {
@@ -26,6 +28,7 @@ pub struct McpRequestMeta {
     pub capabilities: Value,
     pub extensions: Vec<String>,
     pub request_state: Option<String>,
+    pub input_responses: Value,
 }
 
 /// MCP `2026-07-28` unified tool result classification discriminator.
@@ -48,26 +51,45 @@ impl McpResultType {
     }
 }
 
-/// Extract self-describing protocol version, client info, capabilities, extensions, and `requestState`
-/// from `params._meta` on a stateless JSON-RPC 2.0 frame.
+/// Extract self-describing protocol version, client info, capabilities, extensions from
+/// `params._meta["io.modelcontextprotocol/*"]`, plus MRTR `params.{requestState,inputResponses}`.
 #[must_use]
 pub fn extract_mcp_request_meta(req: &Value) -> McpRequestMeta {
-    let Some(meta) = req.pointer("/params/_meta").and_then(Value::as_object) else {
-        return McpRequestMeta {
-            capabilities: Value::Null,
-            ..Default::default()
-        };
-    };
-    let protocol_version = meta
-        .get("protocolVersion")
+    let params = req.get("params").and_then(Value::as_object);
+    let request_state = params
+        .and_then(|p| p.get("requestState"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let client_info = meta.get("clientInfo").cloned();
-    let capabilities = meta.get("capabilities").cloned().unwrap_or(Value::Null);
+    let input_responses = params
+        .and_then(|p| p.get("inputResponses"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let Some(meta) = params
+        .and_then(|p| p.get("_meta"))
+        .and_then(Value::as_object)
+    else {
+        return McpRequestMeta {
+            capabilities: Value::Null,
+            request_state,
+            input_responses,
+            ..Default::default()
+        };
+    };
+    let protocol_version = meta
+        .get(MCP_META_PROTOCOL_VERSION)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let client_info = meta.get(MCP_META_CLIENT_INFO).cloned();
+    let capabilities = meta
+        .get(MCP_META_CLIENT_CAPABILITIES)
+        .cloned()
+        .unwrap_or(Value::Null);
     let mut extensions = Vec::new();
-    match meta.get("extensions") {
+    match meta.get(MCP_META_EXTENSIONS) {
         Some(Value::Array(arr)) => {
             for v in arr {
                 if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -84,18 +106,13 @@ pub fn extract_mcp_request_meta(req: &Value) -> McpRequestMeta {
         }
         _ => {}
     }
-    let request_state = meta
-        .get("requestState")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
     McpRequestMeta {
         protocol_version,
         client_info,
         capabilities,
         extensions,
         request_state,
+        input_responses,
     }
 }
 
@@ -212,7 +229,9 @@ pub fn require_client_capability(
     }
     Err((
         ERROR_CODE_MCP_MISSING_CAPABILITY,
-        format!("missing required client capability `{cap}` in params._meta.capabilities"),
+        format!(
+            "missing required client capability `{cap}` in params._meta[\"{MCP_META_CLIENT_CAPABILITIES}\"]"
+        ),
     ))
 }
 
@@ -226,7 +245,8 @@ pub fn stamp_mcp_result_type(result: &mut Value, result_type: McpResultType) {
     }
 }
 
-/// Construct a stateless multi-round-trip `input_required` tool response carrying opaque `requestState`.
+/// Construct a stateless MCP `2026-07-28` MRTR `input_required` tool response (`basic/patterns/mrtr.mdx`)
+/// embedding an `elicitation/create` form prompt in `inputRequests.confirm` and opaque `requestState`.
 #[must_use]
 pub fn build_input_required_result(
     prompt: &str,
@@ -235,10 +255,17 @@ pub fn build_input_required_result(
 ) -> Value {
     json!({
         "resultType": MCP_RESULT_TYPE_INPUT_REQUIRED,
-        "message": prompt,
-        "requestedSchema": requested_schema,
-        "requestState": request_state,
-        "isError": false
+        "inputRequests": {
+            "confirm": {
+                "method": "elicitation/create",
+                "params": {
+                    "mode": "form",
+                    "message": prompt,
+                    "requestedSchema": requested_schema
+                }
+            }
+        },
+        "requestState": request_state
     })
 }
 

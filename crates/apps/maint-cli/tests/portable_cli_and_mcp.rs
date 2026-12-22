@@ -92,7 +92,7 @@ fn portable_cli_help_capabilities_config_and_mcp_stdio_roundtrip() {
             let discover_v: Value = serde_json::from_str(lines[0]).unwrap_or(Value::Null);
             assert_eq!(
                 discover_v
-                    .pointer("/result/defaultProtocolVersion")
+                    .pointer("/result/supportedVersions/0")
                     .and_then(Value::as_str),
                 Some("2026-07-28")
             );

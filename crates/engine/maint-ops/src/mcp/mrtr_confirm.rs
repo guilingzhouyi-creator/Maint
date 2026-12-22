@@ -138,7 +138,7 @@ pub(super) fn maybe_build_confirmation_prompt(
     .map_err(|e| (-32603, e))?;
     let action = args.get("action").and_then(Value::as_str).unwrap_or("");
     let prompt = format!(
-        "Confirm mutating MCP operation `{tool_name}` (`{action}`): resubmit with `params._meta.requestState` and `approve: true` to execute live."
+        "Confirm mutating MCP operation `{tool_name}` (`{action}`): accept elicitation (`approve: true`) and resubmit with `params.requestState` + `params.inputResponses`."
     );
     let schema = json!({
         "type": "object",
@@ -161,8 +161,8 @@ pub(super) fn maybe_build_confirmation_prompt(
 pub(super) fn verify_and_apply_mrtr(
     out_dir: &Path,
     token: &str,
+    input_responses: &Value,
     tool_name: &str,
-    args: &Value,
 ) -> std::result::Result<Value, (i64, String)> {
     let key = resolve_mrtr_hmac_key(out_dir);
     let now_unix = UtcTimestamp::now().timestamp().max(0) as u64;
@@ -174,11 +174,20 @@ pub(super) fn verify_and_apply_mrtr(
             format!("requestState belongs to tool `{expected_tool}`, not `{tool_name}`"),
         ));
     }
-    let approved = args.get("approve").and_then(Value::as_bool) == Some(true);
+    let confirm_resp = input_responses.pointer("/confirm");
+    let action_accepted = confirm_resp
+        .and_then(|v| v.get("action"))
+        .and_then(Value::as_str)
+        == Some("accept");
+    let approved = action_accepted
+        && confirm_resp
+            .and_then(|v| v.pointer("/content/approve"))
+            .and_then(Value::as_bool)
+            == Some(true);
     if !approved {
         return Err((
             -32602,
-            "MRTR confirmation requires `approve: true` when resubmitting `requestState`"
+            "MRTR confirmation requires `params.inputResponses.confirm` with `action: \"accept\"` and `content.approve: true`"
                 .to_owned(),
         ));
     }

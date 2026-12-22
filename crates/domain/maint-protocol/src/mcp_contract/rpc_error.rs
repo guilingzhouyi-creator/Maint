@@ -75,7 +75,7 @@ fn build_redacted_error_envelope_dyn(
 }
 
 /// Build a JSON-RPC 2.0 protocol error carrying structured machine-readable `error.data`
-/// (`errorCode`, `exitCode`, `retryable`, `hint`, `traceId`, `opId`, plus `supportedVersions` on `-32022`).
+/// (`errorCode`, `exitCode`, `retryable`, `hint`, `traceId`, `opId`, plus `supported` on `-32022`).
 #[must_use]
 pub fn build_rpc_protocol_err(
     id: Value,
@@ -163,10 +163,7 @@ pub fn build_rpc_protocol_err(
     if code == crate::strings::ERROR_CODE_MCP_UNSUPPORTED_VERSION
         && let Some(obj) = data.as_object_mut()
     {
-        obj.insert(
-            "supportedVersions".to_owned(),
-            json!(SUPPORTED_MCP_VERSIONS),
-        );
+        obj.insert("supported".to_owned(), json!(SUPPORTED_MCP_VERSIONS));
     }
     rpc_err_with_data(id, code, clean_msg.as_ref(), data)
 }

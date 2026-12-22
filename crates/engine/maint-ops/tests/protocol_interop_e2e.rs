@@ -510,9 +510,14 @@ fn mcp_2026_07_28_stateless_discover_tasks_completions_and_governance_work() {
         return;
     };
     assert_eq!(
-        disc.pointer("/result/defaultProtocolVersion")
+        disc.pointer("/result/supportedVersions/0")
             .and_then(Value::as_str),
         Some("2026-07-28")
+    );
+    assert_eq!(
+        disc.pointer("/result/_meta/io.modelcontextprotocol~1serverInfo/name")
+            .and_then(Value::as_str),
+        Some("Maint")
     );
     assert_eq!(
         disc.pointer("/result/stateless").and_then(Value::as_bool),
@@ -994,7 +999,8 @@ fn mcp_stateless_mrtr_releases_and_exposure_profile_regressions() {
                     "dryRun": false
                 },
                 "_meta": {
-                    "capabilities": { "elicitation": { "form": {} } }
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": { "elicitation": { "form": {} } }
                 }
             }
         }),
@@ -1007,14 +1013,21 @@ fn mcp_stateless_mrtr_releases_and_exposure_profile_regressions() {
     assert_eq!(
         prompt_resp
             .as_ref()
-            .and_then(|v| v.pointer("/result/structuredContent/resultType"))
+            .and_then(|v| v.pointer("/result/resultType"))
             .and_then(Value::as_str),
         Some("input_required"),
         "expected MRTR input_required prompt, got {prompt_resp:?}"
     );
+    assert_eq!(
+        prompt_resp
+            .as_ref()
+            .and_then(|v| v.pointer("/result/inputRequests/confirm/method"))
+            .and_then(Value::as_str),
+        Some("elicitation/create")
+    );
     let token = prompt_resp
         .as_ref()
-        .and_then(|v| v.pointer("/result/structuredContent/requestState"))
+        .and_then(|v| v.pointer("/result/requestState"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
@@ -1030,10 +1043,17 @@ fn mcp_stateless_mrtr_releases_and_exposure_profile_regressions() {
             "method": "tools/call",
             "params": {
                 "name": "maint_control_plane",
-                "arguments": { "approve": true },
+                "arguments": {},
+                "requestState": token,
+                "inputResponses": {
+                    "confirm": {
+                        "action": "accept",
+                        "content": { "approve": true }
+                    }
+                },
                 "_meta": {
-                    "capabilities": { "elicitation": { "form": {} } },
-                    "requestState": token
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": { "elicitation": { "form": {} } }
                 }
             }
         }),

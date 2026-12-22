@@ -7,6 +7,18 @@ Format inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [5.1.1] - 2026-12-22
+
+### Fixed
+- `maint-protocol`, `maint-bus`, `maint-ops`, & `maint-cli`: Aligned strict stateless MCP `2026-07-28` wire envelopes directly with the official specification (zero legacy aliases) for native interoperability with `2026-07-28` hubs such as Magpie:
+  - `server/discover`: Replaced non-standard `protocolVersions`/`defaultProtocolVersion`/top-level `serverInfo` with `supportedVersions`, `resultType: "complete"`, top-level `ttlMs`/`cacheScope`, and `_meta["io.modelcontextprotocol/serverInfo"]`.
+  - Per-request metadata (`stateless.rs`): Switched `extract_mcp_request_meta` to official namespaced `params._meta["io.modelcontextprotocol/{protocolVersion,clientCapabilities,clientInfo,extensions}"]` and top-level MRTR `params.{requestState,inputResponses}`.
+  - MRTR `input_required`: Returned official top-level `input_required` (`inputRequests.confirm` `elicitation/create` + `requestState`) directly from `handle_tools_call` instead of wrapping inside `structuredContent`, and validated `params.inputResponses.confirm` (`action == "accept"`, `content.approve == true`) in `mrtr_confirm.rs`.
+  - Protocol errors & subscriptions: Aligned `-32022` `error.data.supported` with the official spec, added `subscriptions/listen` (`notifications/subscriptions/acknowledged` with `_meta["io.modelcontextprotocol/subscriptionId"]`), and enforced `supportedVersions` + `_meta["io.modelcontextprotocol/serverInfo"]` in `verify-prod`.
+
+### Added
+- `maint-dev` & `.github/workflows/`: Added Magpie-inspired Harm-First PR screening (`review_harm.rs`, `HARM001`–`HARM006`), Dual-Surface PR digests (`pr_digest.rs`), head-SHA-locked PR merges (`maint-dev git merge-pr`), live release verification (`maint-dev release verify-live`), safe `pr-fork-commenter.yml`, `auto-release-tag.yml`, and bilingual contributor/subsystem/lesson indexes (`docs/{contributors,lessons,subsystems/README}.{md,zh-CN.md}`).
+
 ## [5.1.0] - 2026-12-20
 
 ### Added

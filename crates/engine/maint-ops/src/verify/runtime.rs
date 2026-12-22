@@ -92,6 +92,14 @@ pub(super) fn verify_cli_sandbox_daemons_and_mcp(
             .pointer("/result/stateless")
             .and_then(Value::as_bool)
             == Some(true)
+        && mcp_lines[0]
+            .pointer("/result/supportedVersions/0")
+            .and_then(Value::as_str)
+            == Some("2026-07-28")
+        && mcp_lines[0]
+            .pointer("/result/_meta/io.modelcontextprotocol~1serverInfo/name")
+            .and_then(Value::as_str)
+            .is_some()
         && mcp_lines[1]
             .pointer("/result/tools")
             .and_then(Value::as_array)

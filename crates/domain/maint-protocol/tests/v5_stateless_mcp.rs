@@ -168,10 +168,10 @@ fn stateless_protocol_headers_capabilities_and_error_codes_enforced() {
     let meta = extract_mcp_request_meta(&json!({
         "params": {
             "_meta": {
-                "protocolVersion": "2026-07-28",
-                "clientInfo": { "name": "test-agent", "version": "1.0" },
-                "capabilities": { "elicitation": { "form": {} } },
-                "extensions": ["io.modelcontextprotocol/tasks"]
+                "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": { "name": "test-agent", "version": "1.0" },
+                "io.modelcontextprotocol/clientCapabilities": { "elicitation": { "form": {} } },
+                "io.modelcontextprotocol/extensions": ["io.modelcontextprotocol/tasks"]
             }
         }
     }));
@@ -202,7 +202,7 @@ fn stateless_protocol_headers_capabilities_and_error_codes_enforced() {
         Some("E_MCP_UNSUPPORTED_VERSION")
     );
     assert_eq!(
-        r22.pointer("/error/data/supportedVersions"),
+        r22.pointer("/error/data/supported"),
         Some(&json!(["2026-07-28"]))
     );
     let r04 = build_rpc_protocol_err(json!(1), -32004, "not found", &ctx);
@@ -216,7 +216,7 @@ fn stateless_protocol_headers_capabilities_and_error_codes_enforced() {
         "jsonrpc": "2.0",
         "id": 9,
         "method": "tools/list",
-        "params": { "_meta": { "protocolVersion": concat!("2025-", "11-25") } }
+        "params": { "_meta": { "io.modelcontextprotocol/protocolVersion": concat!("2025-", "11-25") } }
     });
     let bad_ver_resp =
         dispatch_mcp_jsonrpc_with_ctx(&bad_ver_req, &mut backend, &mut ctx, "2026-12-19T00:00:00Z")
@@ -295,6 +295,42 @@ fn stateless_tasks_update_mrtr_and_never_session_cache_scope() {
     assert_eq!(
         input_req.get("resultType").and_then(Value::as_str),
         Some("input_required")
+    );
+    assert_eq!(
+        input_req
+            .pointer("/inputRequests/confirm/method")
+            .and_then(Value::as_str),
+        Some("elicitation/create")
+    );
+    assert_eq!(
+        input_req.get("requestState").and_then(Value::as_str),
+        Some(token.as_str())
+    );
+
+    let sub_ack = dispatch_mcp_jsonrpc_with_ctx(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": "sub-1",
+            "method": "subscriptions/listen",
+            "params": {
+                "notifications": { "toolsListChanged": true },
+                "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" }
+            }
+        }),
+        &mut backend,
+        &mut ctx,
+        "2026-12-19T00:00:00Z",
+    )
+    .unwrap_or(Value::Null);
+    assert_eq!(
+        sub_ack.get("method").and_then(Value::as_str),
+        Some("notifications/subscriptions/acknowledged")
+    );
+    assert_eq!(
+        sub_ack
+            .pointer("/params/_meta/io.modelcontextprotocol~1subscriptionId")
+            .and_then(Value::as_str),
+        Some("sub-1")
     );
 }
 

@@ -8,7 +8,11 @@ use super::stateless::{
     validate_mcp_protocol_version,
 };
 use super::{MCP_CATALOG_TTL_MS, MCP_TASKS_EXTENSION_ID, SUPPORTED_MCP_VERSIONS};
-use crate::strings::{CACHE_SCOPE_PRIVATE, CACHE_SCOPE_PUBLIC, ERROR_CODE_MCP_HEADER_MISMATCH};
+use crate::strings::{
+    CACHE_SCOPE_PUBLIC, ERROR_CODE_MCP_HEADER_MISMATCH, MCP_META_PROTOCOL_VERSION,
+    MCP_META_SERVER_INFO, MCP_META_SUBSCRIPTION_ID, MCP_RESULT_TYPE_COMPLETE,
+    MCP_RESULT_TYPE_INPUT_REQUIRED,
+};
 use maint_core::exec_ctx::ExecutionContext;
 use maint_core::json_val::rpc_ok;
 use serde_json::{Value, json};
@@ -27,7 +31,7 @@ pub trait McpBackendEngine {
 
     /// Indicates whether `tools/list` output is filtered by caller policy (`"private"`) vs static (`"public"`).
     fn tools_cache_scope(&self) -> &'static str {
-        CACHE_SCOPE_PRIVATE
+        crate::strings::CACHE_SCOPE_PRIVATE
     }
 
     fn call_tool(&mut self, name: &str, args: &Value) -> super::envelope::McpToolCallResult;
@@ -134,7 +138,8 @@ pub trait McpBackendEngine {
     }
 }
 
-/// Build a canonical stateless MCP `2026-07-28` `server/discover` result object.
+/// Build a canonical stateless MCP `2026-07-28` `server/discover` `DiscoverResult` object
+/// (`supportedVersions`, `resultType`, `ttlMs`, `cacheScope`, and `_meta["io.modelcontextprotocol/serverInfo"]`).
 #[must_use]
 pub fn build_discover_result(
     server_name: &str,
@@ -147,22 +152,25 @@ pub fn build_discover_result(
         extensions.push(MCP_TASKS_EXTENSION_ID);
     }
     json!({
-        "protocolVersions": SUPPORTED_MCP_VERSIONS,
-        "defaultProtocolVersion": SUPPORTED_MCP_VERSIONS[0],
-        "serverInfo": { "name": server_name, "version": server_version },
+        "resultType": MCP_RESULT_TYPE_COMPLETE,
+        "supportedVersions": SUPPORTED_MCP_VERSIONS,
         "capabilities": capabilities,
         "extensions": extensions,
         "platform": maint_core::platform_ports().capability_summary(),
         "stateless": true,
+        "ttlMs": MCP_CATALOG_TTL_MS,
+        "cacheScope": CACHE_SCOPE_PUBLIC,
         "_meta": {
-            "ttlMs": MCP_CATALOG_TTL_MS,
-            "cacheScope": CACHE_SCOPE_PUBLIC
+            MCP_META_SERVER_INFO: {
+                "name": server_name,
+                "version": server_version
+            }
         }
     })
 }
 
 /// Transport-neutral stateless JSON-RPC 2.0 dispatcher bound to [`ExecutionContext`].
-/// Extracts `params._meta` (`protocolVersion`, `clientInfo`, `capabilities`, `extensions`, `requestState`)
+/// Extracts `params._meta["io.modelcontextprotocol/*"]` and MRTR `params.{requestState,inputResponses}`
 /// on every request and rejects stateful `initialize` and deprecated `logging/setLevel` with `-32601`.
 pub fn dispatch_mcp_jsonrpc_with_ctx(
     req: &Value,
@@ -207,7 +215,9 @@ pub fn dispatch_mcp_jsonrpc_with_ctx(
             return Some(build_rpc_protocol_err(
                 id,
                 ERROR_CODE_MCP_HEADER_MISMATCH,
-                "MCP-Protocol-Version header disagrees with params._meta.protocolVersion",
+                &format!(
+                    "MCP-Protocol-Version header disagrees with params._meta[\"{MCP_META_PROTOCOL_VERSION}\"]"
+                ),
                 ctx,
             ));
         }
@@ -219,6 +229,22 @@ pub fn dispatch_mcp_jsonrpc_with_ctx(
     let resp = match method {
         "ping" => rpc_ok(id, json!({})),
         "server/discover" => rpc_ok(id, backend.discover_result()),
+        "subscriptions/listen" => {
+            let notifications = req
+                .pointer("/params/notifications")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/subscriptions/acknowledged",
+                "params": {
+                    "_meta": {
+                        MCP_META_SUBSCRIPTION_ID: id
+                    },
+                    "notifications": notifications
+                }
+            })
+        }
         "tools/list" => handlers::handle_tools_list(id, req, backend, ctx),
         "tools/call" => handle_tools_call(id, req, backend, ctx, &meta, timestamp_iso),
         "tasks/get" | "tasks/result" | "tasks/list" | "tasks/cancel" | "tasks/update" => {
@@ -263,6 +289,11 @@ fn handle_tools_call(
     } else {
         match backend.call_tool_with_meta(ctx, meta, tname, targs) {
             Ok((raw_payload, link_info)) => {
+                if raw_payload.get("resultType").and_then(Value::as_str)
+                    == Some(MCP_RESULT_TYPE_INPUT_REQUIRED)
+                {
+                    return rpc_ok(id, raw_payload);
+                }
                 let mut formatted = format_mcp_tool_call_ok(raw_payload, link_info, timestamp_iso);
                 if formatted.get("resultType").is_none() {
                     stamp_mcp_result_type(&mut formatted, McpResultType::Complete);

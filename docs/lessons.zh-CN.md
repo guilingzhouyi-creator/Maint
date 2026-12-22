@@ -3,7 +3,7 @@
 
 > [English](lessons.md) · [简体中文](lessons.zh-CN.md) · [文档中心](README.zh-CN.md) · [贡献审查](contributors.zh-CN.md) · [提交与发布规范](commit-and-release-standard.zh-CN.md)
 >
-> 最后验证：2026-12-22（`v5.1.0`）
+> 最后验证：2026-12-22（`v5.1.1`）
 
 记录在 PR 审查、Git Hooks 与发布过程中捕获的真实踩坑。**升格规则**：同一根因累计出现 **3 次**，必须固化为 CI 门禁、`ast-grep` 规则、回归单测或 `AGENTS.md` 硬约束。
 

@@ -2,7 +2,7 @@
 
 > [English](README.md) · [简体中文](README.zh-CN.md) · [文档中心](../README.zh-CN.md) · [AI Agent 指南](../../AGENTS.md) · [贡献审查](../contributors.zh-CN.md)
 >
-> 最后验证：2026-12-22（`v5.1.0`）
+> 最后验证：2026-12-22（`v5.1.1`）
 
 覆盖全部 21 个宿主 crate（`os/` 独立维护）的单表导航。直接链接真源路径与关键符号，避免在文档中复制易漂移的实现细节。
 

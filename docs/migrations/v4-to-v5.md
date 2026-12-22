@@ -107,8 +107,8 @@ maint --home <MAINT_HOME> config validate --format json
 | Surface | `v4.x` Behavior | `v5.0.0` Strict Stateless Behavior |
 | :--- | :--- | :--- |
 | **Session Handshake** | `initialize`, `Mcp-Session-Id` table, `DELETE /mcp` | Removed (`initialize` returns `-32601`; `DELETE /mcp` returns `405`) |
-| **Server Discovery** | Handshake-coupled metadata | Stateless `server/discover` returning `protocolVersions`, `capabilities`, `extensions`, `stateless: true` |
-| **Per-Request Metadata** | Session-cached capabilities & log rank | Self-describing `params._meta` (`protocolVersion`, `clientInfo`, `capabilities`, `extensions`, `requestState`, `logLevel`) |
+| **Server Discovery** | Handshake-coupled metadata | Stateless `server/discover` returning `supportedVersions`, `resultType: "complete"`, `capabilities`, `extensions`, `_meta["io.modelcontextprotocol/serverInfo"]`, `stateless: true` |
+| **Per-Request Metadata** | Session-cached capabilities & log rank | Self-describing `params._meta["io.modelcontextprotocol/{protocolVersion,clientCapabilities,clientInfo,extensions}"]` & `params.{requestState,inputResponses}` |
 | **Logging Control** | Stateful `logging/setLevel` RPC method | Removed (`-32601`); pass per-request `params._meta.logLevel` |
 | **HTTP Routing Headers** | Optional `MCP-Protocol-Version` | Required `MCP-Protocol-Version`, `Mcp-Method`, and optional `Mcp-Name` on `POST /mcp` |
 | **Protocol Error Codes** | Generic `-32600` / `-32602` | `-32020` (`E_MCP_HEADER_MISMATCH`), `-32021` (`E_MCP_MISSING_CAPABILITY`), `-32022` (`E_MCP_UNSUPPORTED_VERSION`), `-32004` (`E_NOT_FOUND`) |

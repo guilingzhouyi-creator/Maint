@@ -2,7 +2,7 @@
 
 > [English](README.md) · [简体中文](README.zh-CN.md) · [Docs Hub](../README.md) · [AI Agent Guide](../../AGENTS.md) · [Contributors](../contributors.md)
 >
-> Last Verified: 2026-12-22 (`v5.1.0`)
+> Last Verified: 2026-12-22 (`v5.1.1`)
 
 One-table map across all 21 host crates (`os/` is tracked separately). Follow source links rather than duplicating fast-changing implementation details in prose.
 

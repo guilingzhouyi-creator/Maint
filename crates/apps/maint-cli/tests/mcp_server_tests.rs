@@ -75,7 +75,7 @@ fn mcp_v2_dynamic_tools_resources_prompts_and_zone_registration_work() {
     assert!(init_maint_home(&home, &reg, true).is_ok());
 
     let discover_r = handle_jsonrpc_value(
-        &json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"protocolVersion":"2026-07-28"}}}),
+        &json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}),
         &home,
         &out_dir,
     );
@@ -1227,16 +1227,23 @@ fn mcp_v2025_protocol_negotiation_validation_and_parity_work() {
 
     // Stateless MCP 2026-07-28: server/discover replaces initialize, and unsupported legacy stateful methods return -32601.
     let discover_latest = handle_jsonrpc_value(
-        &json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"protocolVersion":"2026-07-28"}}}),
+        &json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}),
         &home,
         &out_dir,
     );
     assert_eq!(
         discover_latest
             .as_ref()
-            .and_then(|v| v.pointer("/result/defaultProtocolVersion"))
+            .and_then(|v| v.pointer("/result/supportedVersions/0"))
             .and_then(Value::as_str),
         Some("2026-07-28")
+    );
+    assert_eq!(
+        discover_latest
+            .as_ref()
+            .and_then(|v| v.pointer("/result/resultType"))
+            .and_then(Value::as_str),
+        Some("complete")
     );
     assert!(
         discover_latest
@@ -1247,7 +1254,7 @@ fn mcp_v2025_protocol_negotiation_validation_and_parity_work() {
     assert!(
         discover_latest
             .as_ref()
-            .and_then(|v| v.pointer("/result/serverInfo/name"))
+            .and_then(|v| v.pointer("/result/_meta/io.modelcontextprotocol~1serverInfo/name"))
             .and_then(Value::as_str)
             .is_some()
     );
@@ -2176,7 +2183,7 @@ fn mcp_all_tools_declare_output_schema_resource_links_and_kind_section_errors() 
             "jsonrpc": "2.0",
             "id": 1,
             "method": "server/discover",
-            "params": { "_meta": { "protocolVersion": "2026-07-28" } }
+            "params": { "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } }
         }),
         &home,
         &out_dir,
@@ -2185,7 +2192,8 @@ fn mcp_all_tools_declare_output_schema_resource_links_and_kind_section_errors() 
     assert_eq!(
         discover
             .as_ref()
-            .and_then(|v| v.pointer("/result/serverInfo/_meta/binaryStale"))
+            .and_then(|v| v
+                .pointer("/result/_meta/io.modelcontextprotocol~1serverInfo/_meta/binaryStale"))
             .and_then(Value::as_bool),
         Some(false)
     );
