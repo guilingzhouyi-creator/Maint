@@ -236,7 +236,7 @@ fn kani_console_shell_metachar_and_dup_flag_zero_dispatch() {
     if let Err(e) = scan_err {
         assert_eq!(e.kind, ConsoleParseErrorKind::ShellMetacharForbidden);
     }
-    let mut view = CatalogProjectionView::<4>::new();
+    let mut view = CatalogProjectionView::<2, 2, 16>::new();
     let mut contract = IdlOpContract::empty();
     contract.domain_id = 4;
     contract.operation_id = 0x0401;

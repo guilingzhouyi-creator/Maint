@@ -160,9 +160,9 @@ pub(crate) fn next_token_span<'a>(
 
 /// Fast-path Ring 2 typed command parser backed strictly by Ring 1-projected
 /// [`CatalogProjectionView`] (zero hardcoded command table, zero Ring 1 crate dependency).
-pub fn parse_typed_command<const CAP: usize>(
+pub fn parse_typed_command<const CAP: usize, const PARAMS: usize, const HINTS: usize>(
     input: &str,
-    catalog: &CatalogProjectionView<CAP>,
+    catalog: &CatalogProjectionView<CAP, PARAMS, HINTS>,
 ) -> Result<ParsedConsoleCommand, ConsoleParseError> {
     if input.len() > MAX_CONSOLE_LINE_BYTES {
         return Err(ConsoleParseError {

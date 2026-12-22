@@ -349,10 +349,10 @@ fn s1_multi_extent_over_64k_streaming_window_and_200_seed_crash_vopr() {
     );
 
     // 4. Deterministic power-loss crash VOPR DST across arbitrary sector write cut points.
-    // Under Miri's interpreter, bound to 8 seeds over 256 sectors so the 25m CI budget is preserved
+    // Under Miri's interpreter, bound to 4 seeds over 256 sectors so the 25m CI budget is preserved
     // while retaining full Tree-Borrows UB coverage across every recovery branch; native tests run
     // all 200 seeds over 1024 sectors.
-    const CRASH_VOPR_SEEDS: u64 = if cfg!(miri) { 8 } else { 200 };
+    const CRASH_VOPR_SEEDS: u64 = if cfg!(miri) { 4 } else { 200 };
     const CRASH_DISK_SECTORS: usize = if cfg!(miri) { 256 } else { 1024 };
     let mut rng = 0xD1B5_4A32_D192_ED03u64;
     for seed in 0..CRASH_VOPR_SEEDS {

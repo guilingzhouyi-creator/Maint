@@ -139,7 +139,11 @@ impl CatalogProjectionEntry {
 
 /// Fixed-capacity zero-heap DOD SoA read-only catalog projection (`CAP <= 64`, flat `param_pool`).
 #[derive(Debug, Clone)]
-pub struct CatalogProjectionView<const CAP: usize = CONSOLE_CATALOG_CAP> {
+pub struct CatalogProjectionView<
+    const CAP: usize = CONSOLE_CATALOG_CAP,
+    const PARAMS: usize = CATALOG_PARAM_POOL_CAP,
+    const HINTS: usize = 2048,
+> {
     hot_prefix4: [u32; CAP],
     hot_tier: [u8; CAP],
     hot_rights: [u32; CAP],
@@ -150,18 +154,22 @@ pub struct CatalogProjectionView<const CAP: usize = CONSOLE_CATALOG_CAP> {
     catalog_epoch: u64,
     params_used: u16,
     hints_used: u16,
-    param_pool: [IdlParamSpec; CATALOG_PARAM_POOL_CAP],
-    hints_pool: [u8; 2048],
+    param_pool: [IdlParamSpec; PARAMS],
+    hints_pool: [u8; HINTS],
     entries: [CatalogProjectionEntry; CAP],
 }
 
-impl<const CAP: usize> Default for CatalogProjectionView<CAP> {
+impl<const CAP: usize, const PARAMS: usize, const HINTS: usize> Default
+    for CatalogProjectionView<CAP, PARAMS, HINTS>
+{
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const CAP: usize> CatalogProjectionView<CAP> {
+impl<const CAP: usize, const PARAMS: usize, const HINTS: usize>
+    CatalogProjectionView<CAP, PARAMS, HINTS>
+{
     /// All-zero sentinel for `.bss` (`SHT_NOBITS`) slots; populate via `copy_from_ref` or `clear`.
     pub const ZERO: Self = {
         assert!(CAP > 0 && CAP <= 64);
@@ -176,8 +184,8 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
             catalog_epoch: 0,
             params_used: 0,
             hints_used: 0,
-            param_pool: [const { IdlParamSpec::empty() }; CATALOG_PARAM_POOL_CAP],
-            hints_pool: [0; 2048],
+            param_pool: [const { IdlParamSpec::empty() }; PARAMS],
+            hints_pool: [0; HINTS],
             entries: [const { CatalogProjectionEntry::ZERO }; CAP],
         }
     };
@@ -202,21 +210,12 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
     #[inline(always)]
     #[must_use]
     pub const fn new() -> Self {
-        assert!(CAP > 0 && CAP <= 64);
         Self {
-            hot_prefix4: [0; CAP],
             hot_tier: [u8::MAX; CAP],
-            hot_rights: [0; CAP],
-            hot_domain: [0; CAP],
-            hot_op_id: [0; CAP],
             name_index: NameBucketIndex128::new(),
-            count: 0,
             catalog_epoch: 1,
-            params_used: 0,
-            hints_used: 0,
-            param_pool: [const { IdlParamSpec::empty() }; CATALOG_PARAM_POOL_CAP],
-            hints_pool: [0; 2048],
             entries: [const { CatalogProjectionEntry::empty() }; CAP],
+            ..Self::ZERO
         }
     }
 
