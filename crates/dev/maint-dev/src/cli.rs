@@ -81,12 +81,12 @@ fn help_text() -> &'static str {
        compat       [inventory | audit | diff | gate]\n\
        changelog    [preview | sync | lint | lint-commit | notes | report]\n\
        bench        [--record | --ratchet | --check-baseline] ...\n\
-       review       [--base <REF>] [--staged] [--with-mutants] [--with-coverage] [--sarif <FILE>] [--md <FILE>]\n\
+       review       [--base <REF>] [--staged] [--harm-first] [--pr-digest <MD>] [--pr-digest-json <JSON>] [--with-mutants] [--with-coverage] [--sarif <FILE>] [--md <FILE>]\n\
        stats        [--limit <N>] [--since-ver <X.Y.Z>] [--out-md <FILE>]\n\
        hotspot      [size | deps | alloc | cpu | timings]\n\
        docs-verify  [--setup-dir <DIR>]\n\
-       git          [install-hooks | preflight | route | check-range | integrate | push]\n\
-       release      [readiness | cut-tag | --bump-patch | --bump-minor | --bump-major | --set-version X.Y.Z | --keep-version]\n"
+       git          [install-hooks | preflight | route | check-range | integrate | merge-pr | push]\n\
+       release      [readiness | cut-tag | verify-live | --bump-patch | --bump-minor | --bump-major | --set-version X.Y.Z | --keep-version]\n"
 }
 
 pub fn run_dev_cli_entrypoint() -> i32 {
@@ -553,7 +553,7 @@ fn run_git_cmd(
 ) -> anyhow::Result<i32> {
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         println!(
-            "USAGE: maint-dev git <install-hooks|preflight|route|check-range|integrate|push> ..."
+            "USAGE: maint-dev git <install-hooks|preflight|route|check-range|integrate|merge-pr|push> ..."
         );
         return Ok(0);
     }
@@ -575,6 +575,10 @@ fn run_git_cmd(
     let mut target_branch = "main".to_owned();
     let mut message_file: Option<PathBuf> = None;
     let mut push = false;
+    let mut pr_number: Option<u64> = None;
+    let mut match_head: Option<String> = None;
+    let mut review_note: Option<PathBuf> = None;
+    let mut harm_cleared = false;
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
@@ -599,6 +603,12 @@ fn run_git_cmd(
                 message_file = Some(PathBuf::from(take_val(args, &mut i, "--message-file")?))
             }
             "--push" => push = true,
+            "--pr" => pr_number = Some(take_val(args, &mut i, "--pr")?.parse()?),
+            "--match-head" => match_head = Some(take_val(args, &mut i, "--match-head")?),
+            "--review-note" => {
+                review_note = Some(PathBuf::from(take_val(args, &mut i, "--review-note")?))
+            }
+            "--harm-cleared" => harm_cleared = true,
             other => anyhow::bail!("unknown `git {action}` arg `{other}`"),
         }
         i += 1;
@@ -662,6 +672,22 @@ fn run_git_cmd(
             print_val(&rep, out_fmt)?;
             Ok(if rep.ok { 0 } else { 1 })
         }
+        "merge-pr" => {
+            let pr = pr_number
+                .ok_or_else(|| anyhow::anyhow!("`git merge-pr` requires `--pr <NUMBER>`"))?;
+            let mh = match_head
+                .ok_or_else(|| anyhow::anyhow!("`git merge-pr` requires `--match-head <SHA>`"))?;
+            let rep = crate::git_merge_pr::run_git_merge_pr(&crate::git_merge_pr::MergePrOpts {
+                pr_number: pr,
+                match_head_sha: mh,
+                review_note_file: review_note,
+                harm_cleared,
+                dry_run,
+                approve,
+            })?;
+            print_val(&rep, out_fmt)?;
+            Ok(if rep.ok { 0 } else { 1 })
+        }
         "push" => {
             let rep = run_git_push(&GitPushOpts {
                 remote,
@@ -699,6 +725,14 @@ fn run_review_cmd(
     let mut with_coverage = false;
     let mut sarif_out: Option<PathBuf> = None;
     let mut md_out: Option<PathBuf> = None;
+    let mut harm_first = false;
+    let mut digest_out: Option<PathBuf> = None;
+    let mut digest_json_out: Option<PathBuf> = None;
+    let mut pr_number: Option<u64> = None;
+    let mut pr_title: Option<String> = None;
+    let mut base_sha: Option<String> = None;
+    let mut head_sha: Option<String> = None;
+    let mut is_cross_repo = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -708,6 +742,18 @@ fn run_review_cmd(
             "--with-coverage" => with_coverage = true,
             "--sarif" => sarif_out = Some(PathBuf::from(take_val(args, &mut i, "--sarif")?)),
             "--md" => md_out = Some(PathBuf::from(take_val(args, &mut i, "--md")?)),
+            "--harm-first" => harm_first = true,
+            "--pr-digest" => {
+                digest_out = Some(PathBuf::from(take_val(args, &mut i, "--pr-digest")?))
+            }
+            "--pr-digest-json" => {
+                digest_json_out = Some(PathBuf::from(take_val(args, &mut i, "--pr-digest-json")?))
+            }
+            "--pr" => pr_number = Some(take_val(args, &mut i, "--pr")?.parse()?),
+            "--pr-title" => pr_title = Some(take_val(args, &mut i, "--pr-title")?),
+            "--base-sha" => base_sha = Some(take_val(args, &mut i, "--base-sha")?),
+            "--head-sha" => head_sha = Some(take_val(args, &mut i, "--head-sha")?),
+            "--cross-repo" => is_cross_repo = true,
             other => anyhow::bail!("unknown `review` arg `{other}`"),
         }
         i += 1;
@@ -722,6 +768,14 @@ fn run_review_cmd(
         with_coverage,
         sarif_out,
         md_out,
+        harm_first,
+        digest_out,
+        digest_json_out,
+        pr_number,
+        pr_title,
+        base_sha,
+        head_sha,
+        is_cross_repo,
     })?;
     if matches!(out_fmt, DevOutFormat::Md | DevOutFormat::Human) {
         print!("{}", render_review_markdown(&rep));
@@ -783,9 +837,10 @@ fn run_release_cmd(
         return Ok(0);
     }
     if let Some(first) = args.first().map(String::as_str)
-        && (first == "readiness" || first == "cut-tag")
+        && (first == "readiness" || first == "cut-tag" || first == "verify-live")
     {
         let mut version: Option<String> = None;
+        let mut tag_arg: Option<String> = None;
         let mut message_file: Option<PathBuf> = None;
         let mut push = false;
         let mut allow_unknown_ci = false;
@@ -794,6 +849,7 @@ fn run_release_cmd(
         while i < args.len() {
             match args[i].as_str() {
                 "--version" => version = Some(take_val(args, &mut i, "--version")?),
+                "--tag" => tag_arg = Some(take_val(args, &mut i, "--tag")?),
                 "--message-file" => {
                     message_file = Some(PathBuf::from(take_val(args, &mut i, "--message-file")?))
                 }
@@ -803,6 +859,14 @@ fn run_release_cmd(
                 other => anyhow::bail!("unknown `release {first}` arg `{other}`"),
             }
             i += 1;
+        }
+        if first == "verify-live" {
+            let t = tag_arg
+                .or(version)
+                .ok_or_else(|| anyhow::anyhow!("`release verify-live` requires `--tag vX.Y.Z`"))?;
+            let rep = crate::release_verify::run_release_verify_live(&t)?;
+            print_val(&rep, out_fmt)?;
+            return Ok(if rep.ok { 0 } else { 1 });
         }
         if first == "readiness" {
             let root = resolve_repo_root()?;

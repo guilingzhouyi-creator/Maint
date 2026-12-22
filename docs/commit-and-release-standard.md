@@ -56,7 +56,23 @@ Check classification before integrating or opening a PR:
 maint-dev git route --base main --head HEAD --format json
 ```
 
-GitHub `main` enforces **Squash-Only** merges with `PR_TITLE` + `PR_BODY`, keeping history linear and fully audited.
+GitHub `main` enforces **Squash-Only** merges with `PR_TITLE` + `PR_BODY`, keeping history linear and fully audited. Prefer head-SHA-locked merges so pushes made after review never slip in unverified:
+
+```powershell
+# Read-only pre-merge gate check (verifies OPEN, non-draft, exact head SHA, green CI, zero cancelled, harm-stop clearance, Co-authored-by)
+maint-dev git merge-pr --pr <N> --match-head <REVIEWED_SHA> --dry-run
+
+# Post optional Review Receipt comment and squash-merge locked to exact reviewed SHA
+maint-dev git merge-pr --pr <N> --match-head <REVIEWED_SHA> --review-note <RECEIPT.md> --approve
+```
+
+Bare `gh pr merge` calls without `--match-head-commit` are prohibited for automated agents.
+
+### Harm-First & Dual-Surface PR Digest
+
+- `pr-review.yml` runs `maint-dev review --harm-first --pr-digest` and uploads read-only artifact `pr-digest-<N>` (`maint.pr_digest.v1`).
+- `pr-fork-commenter.yml` (`workflow_run`, never executing fork code) publishes one sticky comment pairing a 10-second human decision card with collapsed `<!-- maint-agent-digest:v1 ... -->` JSON.
+- References: [`docs/contributors.md`](contributors.md) and [`docs/subsystems/README.md`](subsystems/README.md).
 
 ### Branch & Tracking Ref Hygiene
 
@@ -89,7 +105,14 @@ maint-dev release cut-tag --dry-run --format json
 
 # 3. Create annotated tag locally (or add --push to publish single tag and trigger release.yml)
 maint-dev release cut-tag --approve --push
+
+# 4. Verify live published GitHub Release (Tag != Release: non-draft, >= 5 assets, Highest-SemVer Latest)
+maint-dev release verify-live --tag vX.Y.Z --format json
 ```
+
+- `.github/workflows/auto-release-tag.yml` verifies all required `main` workflows (`CI`, `Benchmarks`, `CodeQL SAST`, `Security & Repo Hygiene`) finished green (`cancelled` never counts as green).
+- Pure `docs`/`test`/`ci`/`chore` and `os/`-only commit ranges skip release evaluation without cutting unreviewed tags.
+- `release.yml` enforces a Highest-SemVer `--latest` guard, non-empty release notes free of template tokens, and single-issue failure alerting.
 
 ### Annotated Tag Message Format
 

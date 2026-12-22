@@ -55,7 +55,23 @@ Verification: <实测命令> (PASS)
 maint-dev git route --base main --head HEAD --format json
 ```
 
-远端 `main` 采用 **Squash-Only** 合并策略（使用 `PR_TITLE` + `PR_BODY`），保持主干线性且每条提交可溯源审计。
+远端 `main` 采用 **Squash-Only** 合并策略（使用 `PR_TITLE` + `PR_BODY`），保持主干线性且每条提交可溯源审计。合入须绑定已审查的精确 Head SHA，防止审查后新增未验证提交被一并合入：
+
+```powershell
+# 只读合入前校验（验证 OPEN、非 Draft、精确 Head SHA、CI 全绿、零 cancelled、harm-stop 放行与 Co-authored-by）
+maint-dev git merge-pr --pr <N> --match-head <REVIEWED_SHA> --dry-run
+
+# 可选粘贴 Review Receipt 并按精确 Head SHA 执行 Squash 合入
+maint-dev git merge-pr --pr <N> --match-head <REVIEWED_SHA> --review-note <RECEIPT.md> --approve
+```
+
+自动化 Agent 严禁裸跑不带 `--match-head-commit` 的 `gh pr merge`。
+
+### Harm-First 与双视图 PR Digest
+
+- `pr-review.yml` 运行 `maint-dev review --harm-first --pr-digest` 并上传只读产物 `pr-digest-<N>`（`maint.pr_digest.v1`）。
+- `pr-fork-commenter.yml`（`workflow_run`，绝不 checkout 或执行 Fork 代码）发布单个粘性评论（10 秒人类决策卡 + 折叠 `<!-- maint-agent-digest:v1 ... -->` JSON）。
+- 参考：[`docs/contributors.zh-CN.md`](contributors.zh-CN.md) 与 [`docs/subsystems/README.zh-CN.md`](subsystems/README.zh-CN.md)。
 
 ### 分支与远端跟踪引用卫生规范
 
@@ -88,7 +104,14 @@ maint-dev release cut-tag --dry-run --format json
 
 # 3. 本地创建注解标签（加 --push 单标签推送并触发 release.yml 封装发布）
 maint-dev release cut-tag --approve --push
+
+# 4. 验收已发布的线上 GitHub Release（Tag != Release：非草稿、>= 5 资产、最高 SemVer Latest 一致性）
+maint-dev release verify-live --tag vX.Y.Z --format json
 ```
+
+- `.github/workflows/auto-release-tag.yml` 校验 `main` 上必检工作流（`CI`、`Benchmarks`、`CodeQL SAST`、`Security & Repo Hygiene`）终态全绿（`cancelled` 不算绿灯）。
+- 纯 `docs`/`test`/`ci`/`chore` 及纯 `os/` 提交范围自动跳过，避免无变更发版。
+- `release.yml` 内置 Highest-SemVer `--latest` 护栏、发布说明非空与未替换模板字段校验，以及单 Issue 失败告警。
 
 ### 注解标签正文标准布局
 

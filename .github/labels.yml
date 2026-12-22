@@ -164,6 +164,10 @@
   color: "b60205"
   description: "Modifies verification gates, formal proofs, ast-grep rules, workflows, or CODEOWNERS"
 
+- name: "harm-stop"
+  color: "b60205"
+  description: "Harm-First static check flagged high-risk changes; requires explicit maintainer clearance before running/merging"
+
 - name: "breaking-change"
   color: "d93f0b"
   description: "Contains breaking API, CLI, or JSON schema changes"

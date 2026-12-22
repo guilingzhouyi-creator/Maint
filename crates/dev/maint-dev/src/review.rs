@@ -29,6 +29,14 @@ pub struct ReviewOpts {
     pub with_coverage: bool,
     pub sarif_out: Option<PathBuf>,
     pub md_out: Option<PathBuf>,
+    pub harm_first: bool,
+    pub digest_out: Option<PathBuf>,
+    pub digest_json_out: Option<PathBuf>,
+    pub pr_number: Option<u64>,
+    pub pr_title: Option<String>,
+    pub base_sha: Option<String>,
+    pub head_sha: Option<String>,
+    pub is_cross_repo: bool,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -71,6 +79,8 @@ pub struct ReviewReport {
     pub bilingual_warnings: Vec<String>,
     pub notes: Vec<String>,
     pub findings: Vec<ReviewFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harm_signals: Vec<crate::review_harm::HarmSignal>,
 }
 
 use crate::git_util::is_safe_git_ref;
@@ -404,6 +414,12 @@ pub fn run_review(opts: &ReviewOpts) -> anyhow::Result<ReviewReport> {
         .output()?;
     let diff_text = String::from_utf8_lossy(&diff_out.stdout);
     let (added_unsafe, added_allows, mut findings) = scan_unified_diff_text(&diff_text);
+    let harm_signals =
+        if opts.harm_first || opts.digest_out.is_some() || opts.digest_json_out.is_some() {
+            crate::review_harm::scan_harm_signals(&touched_files, &diff_text)
+        } else {
+            Vec::new()
+        };
     let (gate_touched_diff, antigaming_findings) =
         crate::review_antigaming::scan_antigaming_diff(&diff_text);
     findings.extend(antigaming_findings);
@@ -599,7 +615,37 @@ pub fn run_review(opts: &ReviewOpts) -> anyhow::Result<ReviewReport> {
         bilingual_warnings,
         notes,
         findings,
+        harm_signals,
     };
+
+    if opts.digest_out.is_some() || opts.digest_json_out.is_some() {
+        let base_sha = opts
+            .base_sha
+            .clone()
+            .unwrap_or_else(|| rep.base_ref.clone());
+        let head_sha = opts
+            .head_sha
+            .clone()
+            .unwrap_or_else(|| git_head_and_branch(root).0);
+        let title = opts.pr_title.as_deref().unwrap_or("");
+        let digest = crate::pr_digest::build_pr_digest(&crate::pr_digest::PrDigestInput {
+            pr: opts.pr_number,
+            pr_title: title,
+            base_sha: &base_sha,
+            head_sha: &head_sha,
+            is_cross_repo: opts.is_cross_repo,
+            touched_files: &touched_files,
+            report: &rep,
+            harm_signals: &rep.harm_signals,
+            failed_gates: &[],
+        });
+        if let Some(ref dp) = opts.digest_out {
+            write_atomic_utf8(dp, &crate::pr_digest::render_pr_digest_markdown(&digest))?;
+        }
+        if let Some(ref djp) = opts.digest_json_out {
+            write_atomic_utf8(djp, &format!("{}\n", maint_core::to_pretty_json(&digest)?))?;
+        }
+    }
 
     if let Some(ref sp) = opts.sarif_out {
         write_atomic_utf8(
@@ -811,6 +857,7 @@ index 1111111..2222222 100644\n\
                 line: 12,
                 message: "Missing SAFETY comment".to_owned(),
             }],
+            harm_signals: Vec::new(),
         };
         let sarif = render_review_sarif(&rep);
         assert_eq!(sarif["version"], "2.1.0");

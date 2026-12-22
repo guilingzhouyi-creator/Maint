@@ -338,6 +338,14 @@ pub fn run_git_integrate(opts: &GitIntegrateOpts) -> anyhow::Result<IntegrateRep
             with_coverage: false,
             sarif_out: None,
             md_out: None,
+            harm_first: true,
+            digest_out: None,
+            digest_json_out: None,
+            pr_number: None,
+            pr_title: None,
+            base_sha: None,
+            head_sha: None,
+            is_cross_repo: false,
         })?;
         if !rev.ok {
             return Ok(aborted_integrate_report(
