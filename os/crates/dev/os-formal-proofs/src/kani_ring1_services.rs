@@ -4,10 +4,11 @@
 //! Ring 2 console shell-metacharacter / duplicate-flag rejection.
 
 use maint_primitives::ring_cursor::SpscRingCursor;
-use os_abi::catalog_view::{CatalogProjectionEntry, CatalogProjectionView};
+use os_abi::catalog_view::CatalogProjectionView;
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlParamSpec, IdlPrimitiveType};
+use os_abi::idl::{IdlOpContract, IdlParamSpec, IdlPrimitiveType};
 use os_abi::native_bus::{ObjectId, ObjectVersion};
+use os_abi::operation_abi::CatalogEntryState;
 use os_console::console::{ConsoleParseErrorKind, parse_typed_command, scan_forbidden_chars};
 use os_svc_storage::storage_contract::{StoragePurposeCap, StoragePurposeId};
 use os_svc_storage::storage_pool::{
@@ -236,20 +237,23 @@ fn kani_console_shell_metachar_and_dup_flag_zero_dispatch() {
         assert_eq!(e.kind, ConsoleParseErrorKind::ShellMetacharForbidden);
     }
     let mut view = CatalogProjectionView::<4>::new();
-    let mut entry = CatalogProjectionEntry::empty();
-    entry.domain_id = 4;
-    entry.operation_id = 0x0401;
+    let mut contract = IdlOpContract::empty();
+    contract.domain_id = 4;
+    contract.operation_id = 0x0401;
     let verb = b"a.b";
-    entry.name[..verb.len()].copy_from_slice(verb);
-    entry.name_len = verb.len() as u8;
+    contract.name[..verb.len()].copy_from_slice(verb);
+    contract.name_len = verb.len() as u8;
     let mut dev_param = IdlParamSpec::empty();
     dev_param.field_id = 1;
     dev_param.prim_type = IdlPrimitiveType::U32;
     dev_param.name[0] = b'd';
     dev_param.name_len = 1;
-    entry.params[0] = dev_param;
-    entry.param_count = 1;
-    assert!(view.push(entry).is_ok());
+    contract.params[0] = dev_param;
+    contract.param_count = 1;
+    assert!(
+        view.push_contract(&contract, CatalogEntryState::ExecutableNow)
+            .is_ok()
+    );
 
     let meta = parse_typed_command("g.p |", &view);
     assert!(meta.is_err());
