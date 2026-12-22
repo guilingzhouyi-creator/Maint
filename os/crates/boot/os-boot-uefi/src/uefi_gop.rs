@@ -58,6 +58,7 @@ fn gop_mode_score(w: u32, h: u32) -> u8 {
 ///
 /// # Safety
 /// `bs` must be valid before `ExitBootServices`.
+// SAFETY: UEFI Boot Services pointer validity is enforced by the caller before ExitBootServices and checked via validate_uefi_ptr.
 pub unsafe fn acquire_uefi_gop(bs: *mut EfiBootServices) -> Option<BootFramebufferDesc> {
     let bs_nn = validate_uefi_ptr::<EfiBootServices>(bs.cast())?;
     let mut gop_out = MaybeUninit::<*mut c_void>::uninit();

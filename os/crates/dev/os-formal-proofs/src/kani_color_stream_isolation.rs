@@ -247,31 +247,32 @@ pub fn proof_stream_ring_block_bounded_vs_drop_oldest_gap() {
 pub fn proof_render_watchdog_l1_l2_l3_escalation_and_recovery() {
     let base: u64 = kani::any();
     kani::assume(base < 10_000);
-    let mut wd = RenderLivenessWatchdog::new(RenderWatchdogConfig::DEFAULT_INTERACTIVE);
+    let cfg = RenderWatchdogConfig::DEFAULT_INTERACTIVE;
+    let mut wd = RenderLivenessWatchdog::new(cfg);
     let hb = StreamRenderHeartbeat::new();
     hb.pulse_loop(base, 2);
     hb.record_commit(base, 1, 1, 1);
 
-    let d0 = wd.poll_heartbeat(&hb, base + 10);
+    let d0 = wd.poll_heartbeat(&hb, base + (cfg.l1_stall_ticks / 2));
     assert_eq!(d0.state, RenderWatchdogState::Healthy);
     assert_eq!(d0.action, RenderWatchdogAction::None);
 
-    let d1 = wd.poll_heartbeat(&hb, base + 25);
+    let d1 = wd.poll_heartbeat(&hb, base + cfg.l1_stall_ticks + 1);
     assert_eq!(d1.state, RenderWatchdogState::L1Throttled);
     assert_eq!(d1.action, RenderWatchdogAction::ThrottleAndResync);
 
-    let d2 = wd.poll_heartbeat(&hb, base + 50);
+    let d2 = wd.poll_heartbeat(&hb, base + cfg.l2_stall_ticks + 1);
     assert_eq!(d2.state, RenderWatchdogState::L2RerenderForced);
     assert_eq!(d2.action, RenderWatchdogAction::ForceFullRerender);
     assert_eq!(d2.target_render_epoch, 2);
 
-    let d3 = wd.poll_heartbeat(&hb, base + 150);
+    let d3 = wd.poll_heartbeat(&hb, base + cfg.l3_stall_ticks + 1);
     assert_eq!(d3.state, RenderWatchdogState::L3RestartRequired);
     assert_eq!(d3.action, RenderWatchdogAction::RestartTerminalAndRerender);
     assert_eq!(d3.target_render_epoch, 3);
 
-    wd.acknowledge_terminal_restart(&hb, base + 151);
-    let d4 = wd.poll_heartbeat(&hb, base + 155);
+    wd.acknowledge_terminal_restart(&hb, base + cfg.l3_stall_ticks + 2);
+    let d4 = wd.poll_heartbeat(&hb, base + cfg.l3_stall_ticks + 5);
     assert_eq!(d4.state, RenderWatchdogState::Healthy);
     assert_eq!(d4.action, RenderWatchdogAction::None);
 }

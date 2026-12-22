@@ -7,6 +7,7 @@
 #[cfg(target_os = "none")]
 // ALLOW_REASON: Edition 2024 bare-metal ELF64 `_start` linker symbol export (zero unsafe blocks/ops).
 #[allow(unsafe_code)]
+// SAFETY: Unique bare-metal ELF64 `_start` symbol required by `x86_64-explorer.ld` entry point.
 #[unsafe(no_mangle)]
 pub extern "sysv64" fn _start(portal_va: u64) -> ! {
     os_explorer_bin::run_explorer(portal_va)

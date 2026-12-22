@@ -493,6 +493,7 @@ fn kani_cspace_clunk_generation_aba_retirement_u32_max() {
 
 #[kani::proof]
 #[kani::unwind(16)]
+// ALLOW_REASON: Deterministic O(1) prefix validation stub for fixed canonical constants; full validator is proven separately.
 #[kani::stub(os_abi::policy::StaticUriPrefix::validate, stub_prefix_validate)]
 fn kani_namespace_rfork_attenuation() {
     let Ok(target) = CanonicalUri::from_canonical_bytes(b"vfs://w/s/a") else {
@@ -658,11 +659,13 @@ fn kani_approval_state_machine_binding() {
 
 #[kani::proof]
 #[kani::unwind(16)]
+// ALLOW_REASON: Fixed policy prefix/seal/hash stubs isolate linear permit epoch invariants; crypto and URI validation are proven separately.
 #[kani::stub(os_abi::policy::StaticUriPrefix::validate, stub_prefix_validate)]
 #[kani::stub(
     os_abi::policy_desc::StaticPolicyDesc::compute_policy_sha256,
     stub_policy_sha256
 )]
+// ALLOW_REASON: Deterministic seal stub avoids SHA-256 bit-blasting inside linear permit epoch proof.
 #[kani::stub(os_abi::policy_desc::StaticPolicyDesc::seal, stub_policy_seal)]
 #[kani::stub(
     os_abi::policy_desc::StaticPolicyDesc::verify_seal,
@@ -758,11 +761,13 @@ fn kani_permit_linear_consume_epoch() {
 
 #[kani::proof]
 #[kani::unwind(16)]
+// ALLOW_REASON: Fixed policy prefix/seal/hash stubs isolate anti-downgrade partial-order proof from SHA-256 bit-blasting.
 #[kani::stub(os_abi::policy::StaticUriPrefix::validate, stub_prefix_validate)]
 #[kani::stub(
     os_abi::policy_desc::StaticPolicyDesc::compute_policy_sha256,
     stub_policy_sha256
 )]
+// ALLOW_REASON: Deterministic seal stub isolates monotonic policy partial-order check.
 #[kani::stub(os_abi::policy_desc::StaticPolicyDesc::seal, stub_policy_seal)]
 #[kani::stub(
     os_abi::policy_desc::StaticPolicyDesc::verify_seal,
@@ -845,6 +850,7 @@ fn kani_approval_reclamation_never_evicts_pending() {
 
 #[kani::proof]
 #[kani::unwind(16)]
+// ALLOW_REASON: Deterministic O(1) prefix validation stub for fixed canonical constants in deny-shadow isolation proof.
 #[kani::stub(os_abi::policy::StaticUriPrefix::validate, stub_prefix_validate)]
 fn kani_namespace_rfork_deny_shadow_no_escalation() {
     let Ok(secret_file) = CanonicalUri::from_canonical_bytes(b"vfs://w/s/k") else {
