@@ -106,13 +106,13 @@ impl<const WORDS: usize> BlockBitmapAllocator<WORDS> {
 
 /// One contiguous on-disk extent (`start_lba`, `sector_count`, `byte_len`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ExtentDescV3 {
+pub struct ExtentDesc {
     pub start_lba: u64,
     pub sector_count: u32,
     pub byte_len: u32,
 }
 
-impl ExtentDescV3 {
+impl ExtentDesc {
     pub const ZERO: Self = Self {
         start_lba: 0,
         sector_count: 0,
@@ -122,7 +122,7 @@ impl ExtentDescV3 {
 
 /// Hash-chained, CRC32C-sealed on-disk V3 multi-extent object or tombstone record (`352 B`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExtentManifestRecordV3 {
+pub struct ExtentManifestRecord {
     pub magic: u32,
     pub slot_index: u32,
     pub pool_uuid: u64,
@@ -133,11 +133,11 @@ pub struct ExtentManifestRecordV3 {
     pub extent_count: u16,
     pub flags: u16,
     pub content_sha256: [u8; 32],
-    pub extents: [ExtentDescV3; EXTENT_POOL_MAX_EXTENTS],
+    pub extents: [ExtentDesc; EXTENT_POOL_MAX_EXTENTS],
     pub crc32c: u32,
 }
 
-impl ExtentManifestRecordV3 {
+impl ExtentManifestRecord {
     pub const ZERO: Self = Self {
         magic: 0,
         slot_index: 0,
@@ -149,7 +149,7 @@ impl ExtentManifestRecordV3 {
         extent_count: 0,
         flags: 0,
         content_sha256: [0; 32],
-        extents: [ExtentDescV3::ZERO; EXTENT_POOL_MAX_EXTENTS],
+        extents: [ExtentDesc::ZERO; EXTENT_POOL_MAX_EXTENTS],
         crc32c: 0,
     };
 
@@ -192,10 +192,10 @@ impl ExtentManifestRecordV3 {
         }
         let mut sha = [0u8; 32];
         sha.copy_from_slice(&raw[48..80]);
-        let mut extents = [ExtentDescV3::ZERO; EXTENT_POOL_MAX_EXTENTS];
+        let mut extents = [ExtentDesc::ZERO; EXTENT_POOL_MAX_EXTENTS];
         for (i, ext) in extents.iter_mut().enumerate() {
             let base = 80 + i * 16;
-            *ext = ExtentDescV3 {
+            *ext = ExtentDesc {
                 start_lba: read_u64_le(raw, base),
                 sector_count: read_u32_le(raw, base + 8),
                 byte_len: read_u32_le(raw, base + 12),

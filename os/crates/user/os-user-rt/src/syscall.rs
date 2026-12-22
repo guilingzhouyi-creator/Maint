@@ -1,7 +1,7 @@
 //! Audited bare-metal x86_64 CPL3 `SYSCALL` primitive (1 audited `unsafe` block total).
 
 use os_abi::console_shm::{KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_SYSCALL_OP};
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::display_abi::DirtyRect;
 use os_abi::syscall_abi::{
     KERN_SYS_CLOCK_READ, KERN_SYS_IDL_CHANNEL_CALL, KERN_SYS_INPUT_QUEUE_OP,
     KERN_SYS_SERVICE_BIND_CHANNEL, KERN_SYS_SURFACE_COMMIT_OP, KERN_SYS_USER_WAIT_NOTIFY,
@@ -12,10 +12,10 @@ use os_abi::syscall_abi::{
     KERN_SYS_DRIVER_DMA_CONTROL, KERN_SYS_DRIVER_GRANT_BIND, KERN_SYS_PREAUTH_BATCH_SUBMIT,
 };
 
-/// Pack a `DirtyRectV2` into one 64-bit register via `os-abi` SSOT (`x | y<<16 | w<<32 | h<<48`).
+/// Pack a `DirtyRect` into one 64-bit register via `os-abi` SSOT (`x | y<<16 | w<<32 | h<<48`).
 #[inline(always)]
 #[must_use]
-pub const fn pack_dirty_rect_arg(rect: DirtyRectV2) -> u64 {
+pub const fn pack_dirty_rect_arg(rect: DirtyRect) -> u64 {
     pack_dirty_rect_u64(rect)
 }
 
@@ -72,7 +72,7 @@ pub fn user_monotonic_ticks() -> u64 {
     1
 }
 
-/// Commit a batched list of up to 48 dirty rectangles staged in SHM `ConsoleDirtyBatchV2` in
+/// Commit a batched list of up to 48 dirty rectangles staged in SHM `ConsoleDirtyBatch` in
 /// ONE Ring 0 `ClosedSyscallOp::SurfaceCommitOp` (21) trap.
 #[inline]
 #[must_use]

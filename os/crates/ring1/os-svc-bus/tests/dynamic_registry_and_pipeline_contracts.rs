@@ -7,7 +7,7 @@ use os_abi::constants::{
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{
-    IdlCellV2, IdlColumnDescV2, IdlEffectMask, IdlOpContractV2, IdlParamSpecV2, IdlResultTableV2,
+    IdlCell, IdlColumnDesc, IdlEffectMask, IdlOpContract, IdlParamSpec, IdlResultTable,
     copy_fixed_ascii,
 };
 use os_abi::native_bus::NativeOpKind;
@@ -22,10 +22,10 @@ fn make_dynamic_contract(
     tier: u8,
     effects: u32,
     verb: &str,
-) -> IdlOpContractV2 {
+) -> IdlOpContract {
     let (name, name_len) = copy_fixed_ascii::<48>(verb);
     let (summary, summary_len) = copy_fixed_ascii::<64>("Dynamic extension op");
-    IdlOpContractV2 {
+    IdlOpContract {
         domain_id,
         operation_id: op_id,
         contract_version: ver,
@@ -39,7 +39,7 @@ fn make_dynamic_contract(
         max_reply_bytes: 256,
         return_schema_id: 1,
         param_count: 0,
-        params: [IdlParamSpecV2::empty(); IDL_MAX_PARAMS],
+        params: [IdlParamSpec::empty(); IDL_MAX_PARAMS],
         name,
         name_len,
         summary,
@@ -104,7 +104,7 @@ fn dynamic_command_registry_supports_o1_lookup_upgrade_and_domain_teardown() {
     );
 
     // Legitimate version bump succeeds.
-    let good_v2 = make_dynamic_contract(
+    let good = make_dynamic_contract(
         99,
         0x6301,
         2,
@@ -112,7 +112,7 @@ fn dynamic_command_registry_supports_o1_lookup_upgrade_and_domain_teardown() {
         IDL_EFFECT_READ_ONLY,
         "net.nic.inspect",
     );
-    assert!(reg.upgrade_contract(good_v2).is_ok());
+    assert!(reg.upgrade_contract(good).is_ok());
     assert!(reg.lookup_by_name("net.nic.stat").is_none());
     assert!(reg.lookup_by_name("net.nic.inspect").is_some());
 
@@ -125,24 +125,24 @@ fn dynamic_command_registry_supports_o1_lookup_upgrade_and_domain_teardown() {
 
 #[test]
 fn plan9_typed_pipeline_filters_sorts_projects_limits_and_plumbs() {
-    let mut tbl = IdlResultTableV2::new("TEST");
-    let _ = tbl.add_column(IdlColumnDescV2::new("METRIC", 16));
-    let _ = tbl.add_column(IdlColumnDescV2::new("VALUE", 10));
-    let _ = tbl.add_column(IdlColumnDescV2::new("DOMAIN", 16));
+    let mut tbl = IdlResultTable::new("TEST");
+    let _ = tbl.add_column(IdlColumnDesc::new("METRIC", 16));
+    let _ = tbl.add_column(IdlColumnDesc::new("VALUE", 10));
+    let _ = tbl.add_column(IdlColumnDesc::new("DOMAIN", 16));
     let _ = tbl.push_row(&[
-        IdlCellV2::text("alpha"),
-        IdlCellV2::U64(10),
-        IdlCellV2::text("ring1.devmgr"),
+        IdlCell::text("alpha"),
+        IdlCell::U64(10),
+        IdlCell::text("ring1.devmgr"),
     ]);
     let _ = tbl.push_row(&[
-        IdlCellV2::text("beta"),
-        IdlCellV2::U64(50),
-        IdlCellV2::text("ring1.devmgr"),
+        IdlCell::text("beta"),
+        IdlCell::U64(50),
+        IdlCell::text("ring1.devmgr"),
     ]);
     let _ = tbl.push_row(&[
-        IdlCellV2::text("gamma"),
-        IdlCellV2::U64(5),
-        IdlCellV2::text("ring0.mm"),
+        IdlCell::text("gamma"),
+        IdlCell::U64(5),
+        IdlCell::text("ring0.mm"),
     ]);
 
     let mut pipe = Plan9TypedPipeline::new();
@@ -195,7 +195,7 @@ fn plan9_typed_pipeline_filters_sorts_projects_limits_and_plumbs() {
     assert_eq!(out.col_count, 2);
     assert_eq!(out.row_count, 1);
     assert_eq!(out.rows[0][0].as_text(), Some("beta"));
-    assert_eq!(out.rows[0][1], IdlCellV2::U64(50));
+    assert_eq!(out.rows[0][1], IdlCell::U64(50));
     assert_eq!(plumber.pending(), 1);
     assert_eq!(plumber.remove_rules_by_domain(5), 1);
 

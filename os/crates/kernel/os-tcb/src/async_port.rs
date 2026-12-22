@@ -1,12 +1,12 @@
 //! Ring 0 zero-syscall asynchronous event port (`KernelAsyncPort`).
 //!
 //! Strictly mechanism-only (zero coroutines/futures, zero heap, zero unsafe): ingests batched
-//! `AsyncSqeV2` entries from Ring 1/Ring 2 shared rings, routes timers to `HierarchicalTimerWheel`,
+//! `AsyncSqe` entries from Ring 1/Ring 2 shared rings, routes timers to `HierarchicalTimerWheel`,
 //! tracks pending completions per domain, coalesces doorbells, and cleans up on domain teardown.
 
 use os_abi::async_abi::{
     ASYNC_CQE_FLAG_CANCELLED, ASYNC_SLOT_HINT_NONE, ASYNC_SQE_FLAG_CANCEL_ON_EPOCH,
-    ASYNC_SQE_FLAG_DOORBELL_COALESCE, AsyncCqeV2, AsyncEventKind, AsyncSqeV2,
+    ASYNC_SQE_FLAG_DOORBELL_COALESCE, AsyncCqe, AsyncEventKind, AsyncSqe,
 };
 use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::constants::{ABI_ASYNC_CQE_MAGIC, ABI_VERSION};
@@ -39,7 +39,7 @@ pub struct KernelAsyncPort<const N: usize = 64> {
     user_slot_hints: [u32; N],
     timer_handles: [TimerHandle; N],
     timer_slot_to_pending: [u8; N],
-    cqe_ring: FixedRing<AsyncCqeV2, N>,
+    cqe_ring: FixedRing<AsyncCqe, N>,
     doorbell_armed: bool,
     total_submitted: u64,
     total_completed: u64,
@@ -65,7 +65,7 @@ impl<const N: usize> KernelAsyncPort<N> {
             user_slot_hints: [ASYNC_SLOT_HINT_NONE; N],
             timer_handles: [TimerHandle::INVALID; N],
             timer_slot_to_pending: [NO_PENDING_SLOT; N],
-            cqe_ring: FixedRing::new_filled(AsyncCqeV2::EMPTY),
+            cqe_ring: FixedRing::new_filled(AsyncCqe::EMPTY),
             doorbell_armed: false,
             total_submitted: 0,
             total_completed: 0,
@@ -112,7 +112,7 @@ impl<const N: usize> KernelAsyncPort<N> {
         let Ok(slot) = self.cqe_ring.push_slot_mut() else {
             return false;
         };
-        *slot = AsyncCqeV2 {
+        *slot = AsyncCqe {
             magic: ABI_ASYNC_CQE_MAGIC,
             abi_version: ABI_VERSION,
             event_kind: kind_status_flags.0,
@@ -197,10 +197,10 @@ impl<const N: usize> KernelAsyncPort<N> {
         cancelled
     }
 
-    /// Submit a batch of `AsyncSqeV2` entries into Ring 0 in a single ring transition.
+    /// Submit a batch of `AsyncSqe` entries into Ring 0 in a single ring transition.
     pub fn submit_batch(
         &mut self,
-        sqes: &[AsyncSqeV2],
+        sqes: &[AsyncSqe],
         wheel: &mut HierarchicalTimerWheel<N>,
         now_tick: u64,
     ) -> AsyncBatchOutcome {
@@ -414,7 +414,7 @@ impl<const N: usize> KernelAsyncPort<N> {
         self.complete_by_token(domain_id, task_token, result_value, status_code, now_tick)
     }
 
-    pub fn drain_cqes(&mut self, out: &mut [AsyncCqeV2]) -> usize {
+    pub fn drain_cqes(&mut self, out: &mut [AsyncCqe]) -> usize {
         self.cqe_ring.drain_into(out)
     }
 

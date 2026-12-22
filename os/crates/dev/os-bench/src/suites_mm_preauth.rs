@@ -7,17 +7,17 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
-use os_abi::accel_grant::TimelineFenceV2;
+use os_abi::accel_grant::TimelineFence;
 use os_abi::arch_port::{ArchPort, PagePerms};
 use os_abi::batch_ipc::{
-    BatchCqeV2, BatchSqeV2, FIXED_BUF_FLAG_PINNED, FIXED_BUF_FLAG_READ, FIXED_BUF_FLAG_WRITE,
-    FixedBufDescV2, KERN_BATCH_SQE_FLAG_FIXED_BUF, KERN_BATCH_SQE_FLAG_MUTATING,
+    BatchCqe, BatchSqe, FIXED_BUF_FLAG_PINNED, FIXED_BUF_FLAG_READ, FIXED_BUF_FLAG_WRITE,
+    FixedBufDesc, KERN_BATCH_SQE_FLAG_FIXED_BUF, KERN_BATCH_SQE_FLAG_MUTATING,
 };
 use os_abi::constants::{
     DOMAIN_STORAGE, KERN_CAP_RIGHT_READ, KERN_CAP_RIGHT_WRITE, KERN_OBJ_DEVICE,
     KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE, OP_STORAGE_READ,
 };
-use os_abi::mpsc_ring::MpscBatchRingV2;
+use os_abi::mpsc_ring::MpscBatchRing;
 use os_abi::shared_epoch::SharedEpochTracker;
 use os_arch_x86_64::mm::{BuddyFrameAllocator, PreZeroedFramePool};
 use os_arch_x86_64::simd::find_u64_key_simd;
@@ -82,7 +82,7 @@ pub fn append_nextgen_benchmarks<P: ArchPort>(
 ) -> Result<(), String> {
     // Prepare FixedBufTable + PreAuthLaneTable
     let mut fbs: FixedBufTable<64> = FixedBufTable::new();
-    let fb_desc = FixedBufDescV2 {
+    let fb_desc = FixedBufDesc {
         base_vaddr: 0x1000_0000,
         len_bytes: 65536,
         owner_domain_id: 1,
@@ -134,7 +134,7 @@ pub fn append_nextgen_benchmarks<P: ArchPort>(
         )
         .map_err(|e| format!("open lane_rw: {e:?}"))?;
 
-    let ro_sqes: [BatchSqeV2; 64] = core::array::from_fn(|i| BatchSqeV2 {
+    let ro_sqes: [BatchSqe; 64] = core::array::from_fn(|i| BatchSqe {
         lane_handle: u32::from(lane_ro.lane_id),
         lane_gen: lane_ro.generation,
         buf_slot: fb_slot,
@@ -146,7 +146,7 @@ pub fn append_nextgen_benchmarks<P: ArchPort>(
         words: [i as u64, 1, 2],
         reserved: 0,
     });
-    let rw_sqes: [BatchSqeV2; 64] = core::array::from_fn(|i| BatchSqeV2 {
+    let rw_sqes: [BatchSqe; 64] = core::array::from_fn(|i| BatchSqe {
         lane_handle: u32::from(lane_rw.lane_id),
         lane_gen: lane_rw.generation,
         buf_slot: fb_slot,
@@ -158,7 +158,7 @@ pub fn append_nextgen_benchmarks<P: ArchPort>(
         words: [i as u64, 4, 5],
         reserved: 0,
     });
-    let mut cqes = [BatchCqeV2::default(); 64];
+    let mut cqes = [BatchCqe::default(); 64];
 
     // 23. Path 0B Pre-Authorized 64-op read batch (amortized ns/op)
     out.push(measure_7_rounds_per_op(
@@ -230,7 +230,7 @@ pub fn append_nextgen_benchmarks<P: ArchPort>(
     ));
 
     // 25. Lock-free 4-thread MPSC batch fan-in (pre-spawned producers -> 0 allocs inside window!)
-    let mpsc: MpscBatchRingV2<256> = MpscBatchRingV2::new();
+    let mpsc: MpscBatchRing<256> = MpscBatchRing::new();
     let round_id = AtomicU64::new(0);
     let per_thread_goal = AtomicU64::new(0);
     let producers_done = AtomicUsize::new(0);
@@ -244,7 +244,7 @@ pub fn append_nextgen_benchmarks<P: ArchPort>(
             let stop_ref = &stop_mpsc;
             scope.spawn(move || {
                 let mut seen_round = 0u64;
-                let chunk: [BatchSqeV2; 16] = core::array::from_fn(|i| BatchSqeV2 {
+                let chunk: [BatchSqe; 16] = core::array::from_fn(|i| BatchSqe {
                     lane_handle: tid as u32,
                     lane_gen: 1,
                     buf_slot: 0,
@@ -275,7 +275,7 @@ pub fn append_nextgen_benchmarks<P: ArchPort>(
                 }
             });
         }
-        let mut drain_buf = [BatchSqeV2::default(); 32];
+        let mut drain_buf = [BatchSqe::default(); 32];
         mpsc.enter_active_poll();
         let mut cur_round = 0u64;
         let sample = measure_7_rounds_per_op(
@@ -384,7 +384,7 @@ pub fn append_nextgen_benchmarks<P: ArchPort>(
     ));
 
     // 29. Zero-syscall GPU PASID TimelineFence submit + complete + poll
-    let fence = TimelineFenceV2::new(0x12345, 10, 1);
+    let fence = TimelineFence::new(0x12345, 10, 1);
     out.push(measure_7_rounds(
         "ring0_accel_pasid_submit_and_fence",
         200_000,

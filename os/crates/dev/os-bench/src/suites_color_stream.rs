@@ -11,18 +11,18 @@ use os_abi::constants::{
     DOMAIN_CONSOLE, DOMAIN_GOV, DOMAIN_STORAGE, KERN_CAP_RIGHT_ALL, SVC_TIER_MAX,
 };
 use os_abi::device_abi::DriverClassId;
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::display_abi::DirtyRect;
 use os_abi::driver_loop::{DriverHostPort, PollBudget};
-use os_abi::lease::{CallScopedLeaseV2, LEASE_FLAG_READ, LEASE_FLAG_WRITE};
+use os_abi::lease::{CallScopedLease, LEASE_FLAG_READ, LEASE_FLAG_WRITE};
 use os_abi::operation_abi::{
     DataFreshness, DependencyNodeState, MountAccessMode, MountLifetime, PlanLifecyclePhase,
     ProcessRealm, ResourceKind,
 };
-use os_abi::stream_abi::{RenderWatchdogAction, StreamBackpressureMode, StreamRenderHeartbeatV2};
+use os_abi::stream_abi::{RenderWatchdogAction, StreamBackpressureMode, StreamRenderHeartbeat};
 use os_drv_block::{BlockDriverHost, DriverBlockIoReq, IsolatedBlockDomain};
 use os_svc_bus::{
     IdempotencyScopeKey, IdlSchemaRegistry, LedgerRegisterOutcome, OperationReceiptLedger,
-    OutputStreamRing, StreamEmitSpec, WorkspaceDepSpec, WorkspaceManifestV2,
+    OutputStreamRing, StreamEmitSpec, WorkspaceDepSpec, WorkspaceManifest,
     project_registry_to_view,
 };
 use os_svc_compositor::TrustedColorPipeline;
@@ -61,7 +61,7 @@ pub fn append_color_stream_isolation_benchmarks(out: &mut Vec<MetricSample>) -> 
     // 86. Ring 1 TrustedColorPipeline 50% L0 half-dim veil (256x64 viewport excluding card)
     let mut veil_pipe = TrustedColorPipeline::from_preset(ConsoleThemePreset::SlateDark);
     let mut fb = vec![0x001E_1E2Eu32; 256 * 64];
-    let card = DirtyRectV2 {
+    let card = DirtyRect {
         x: 64,
         y: 16,
         width: 128,
@@ -124,7 +124,7 @@ pub fn append_color_stream_isolation_benchmarks(out: &mut Vec<MetricSample>) -> 
 
     // 88. Ring 1 RenderLivenessWatchdog healthy zero-syscall poll_heartbeat
     let mut wd = RenderLivenessWatchdog::new(RenderWatchdogConfig::DEFAULT_INTERACTIVE);
-    let hb = StreamRenderHeartbeatV2::new();
+    let hb = StreamRenderHeartbeat::new();
     hb.pulse_loop(100, 0);
     hb.record_commit(100, 1, 1, 1);
     out.push(measure_7_rounds(
@@ -169,7 +169,7 @@ pub fn append_color_stream_isolation_benchmarks(out: &mut Vec<MetricSample>) -> 
         },
     ));
 
-    // 90. Ring 1 DependencyGraph<16, 24> declarative WorkspaceManifestV2 topological resolution
+    // 90. Ring 1 DependencyGraph<16, 24> declarative WorkspaceManifest topological resolution
     const BENCH_WS_DEPS: &[WorkspaceDepSpec] = &[
         WorkspaceDepSpec {
             kind: ResourceKind::Service,
@@ -217,7 +217,7 @@ pub fn append_color_stream_isolation_benchmarks(out: &mut Vec<MetricSample>) -> 
             label: "cap:virt",
         },
     ];
-    let manifest = WorkspaceManifestV2 {
+    let manifest = WorkspaceManifest {
         name: "workspace:bench",
         root_resource_id: 1,
         deps: BENCH_WS_DEPS,
@@ -401,7 +401,7 @@ pub fn append_color_stream_isolation_benchmarks(out: &mut Vec<MetricSample>) -> 
 
     // 95. Ring 0 IpcLeaseTable<32> grant + access_window + revoke roundtrip
     let mut leases = IpcLeaseTable::<32>::new();
-    let lease_desc = CallScopedLeaseV2 {
+    let lease_desc = CallScopedLease {
         caller_domain_id: u32::from(DOMAIN_CONSOLE),
         caller_generation: 1,
         revocation_epoch: 1,

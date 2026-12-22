@@ -11,13 +11,13 @@ use os_abi::constants::{
     DOMAIN_DEVMGR, KERN_CAP_RIGHT_ALL, KERN_CAP_RIGHT_READ, KEY_F2, KEY_RIGHT, KEY_TAB,
     SVC_TIER_MAX, SVC_TIER_T0_READ_ONLY, UI_CONSOLE_GLYPH_CHEVRON, UI_CONSOLE_GLYPH_OS_BADGE,
 };
-use os_abi::display_abi::DirtyRectV2;
-use os_abi::input_abi::{KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2};
+use os_abi::display_abi::DirtyRect;
+use os_abi::input_abi::{KeyAction, KeyCode, KeyEvent, KeyModifiers};
 use os_abi::operation_abi::{DataFreshness, ProcessRealm};
-use os_abi::pipeline_abi::UserSessionScopeV2;
+use os_abi::pipeline_abi::UserSessionScope;
 use os_abi::stream_abi::{
     STREAM_FLAG_BACKPRESSURE_DROPPED, STREAM_FLAG_FIRST, STREAM_FLAG_RERENDER_EPOCH,
-    StreamBackpressureMode, StreamChunkHeaderV2, StreamOriginBadge, StreamRenderHeartbeatV2,
+    StreamBackpressureMode, StreamChunkHeader, StreamOriginBadge, StreamRenderHeartbeat,
 };
 use os_console::{
     ConsoleLoopEvent, InteractiveConsole, PredictionViewMode, StreamConsumeOutcome,
@@ -37,8 +37,8 @@ fn build_catalog(max_tier: u8, rights: u32) -> CatalogProjectionView<32> {
     view
 }
 
-fn make_scope(session_id: u32, max_tier: u8, rights: u32, epoch: u64) -> UserSessionScopeV2 {
-    UserSessionScopeV2 {
+fn make_scope(session_id: u32, max_tier: u8, rights: u32, epoch: u64) -> UserSessionScope {
+    UserSessionScope {
         principal_kind: 1,
         max_tier,
         session_id,
@@ -48,7 +48,7 @@ fn make_scope(session_id: u32, max_tier: u8, rights: u32, epoch: u64) -> UserSes
         max_mem_pages: 1024,
         max_concurrent_jobs: 8,
         focus_window_id: 1,
-        ..UserSessionScopeV2::empty()
+        ..UserSessionScope::empty()
     }
     .seal()
 }
@@ -80,10 +80,10 @@ fn fullscreen_console_highlights_lcp_tab_history_hygiene_and_session_switch() {
     for &b in b"stor" {
         let _ = c.feed_serial_byte(b, 5);
     }
-    let tab_ev = KeyEventV2::new(
-        KeyCodeV2(KEY_TAB),
-        KeyActionV2::Press,
-        KeyModifiersV2(0),
+    let tab_ev = KeyEvent::new(
+        KeyCode(KEY_TAB),
+        KeyAction::Press,
+        KeyModifiers(0),
         u32::from(b'\t'),
         c.focus_generation(),
         6,
@@ -107,10 +107,10 @@ fn fullscreen_console_highlights_lcp_tab_history_hygiene_and_session_switch() {
     for &b in b"sys.st" {
         let _ = c.feed_serial_byte(b, 10);
     }
-    let right_ev = KeyEventV2::new(
-        KeyCodeV2(KEY_RIGHT),
-        KeyActionV2::Press,
-        KeyModifiersV2(0),
+    let right_ev = KeyEvent::new(
+        KeyCode(KEY_RIGHT),
+        KeyAction::Press,
+        KeyModifiers(0),
         0,
         c.focus_generation(),
         11,
@@ -122,10 +122,10 @@ fn fullscreen_console_highlights_lcp_tab_history_hygiene_and_session_switch() {
     assert_eq!(c.input_str(), "sys.status");
 
     // Toggle F2 prediction view mode.
-    let f2 = KeyEventV2::new(
-        KeyCodeV2(KEY_F2),
-        KeyActionV2::Press,
-        KeyModifiersV2(0),
+    let f2 = KeyEvent::new(
+        KeyCode(KEY_F2),
+        KeyAction::Press,
+        KeyModifiers(0),
         0,
         c.focus_generation(),
         12,
@@ -160,21 +160,21 @@ fn fullscreen_console_highlights_lcp_tab_history_hygiene_and_session_switch() {
         fn query(
             &self,
             ctx: &QueryContext<'_>,
-            out: &mut os_abi::idl::IdlResultTableV2,
+            out: &mut os_abi::idl::IdlResultTable,
         ) -> Result<bool, os_abi::error::KernelErrorCode> {
             if ctx.operation_id != os_abi::OP_CONSOLE_STATUS {
                 return Ok(false);
             }
             *out = init_kv_table("GATEOS LIVE SYSTEM STATUS (sys.status)");
             let _ = out.push_row(&[
-                os_abi::idl::IdlCellV2::text("kernel_ticks"),
-                os_abi::idl::IdlCellV2::U64(42),
-                os_abi::idl::IdlCellV2::text("ring0.tick"),
+                os_abi::idl::IdlCell::text("kernel_ticks"),
+                os_abi::idl::IdlCell::U64(42),
+                os_abi::idl::IdlCell::text("ring0.tick"),
             ]);
             let _ = out.push_row(&[
-                os_abi::idl::IdlCellV2::text("active_processes"),
-                os_abi::idl::IdlCellV2::U64(7),
-                os_abi::idl::IdlCellV2::text("ring1.procmgr"),
+                os_abi::idl::IdlCell::text("active_processes"),
+                os_abi::idl::IdlCell::U64(7),
+                os_abi::idl::IdlCell::text("ring1.procmgr"),
             ]);
             Ok(true)
         }
@@ -199,7 +199,7 @@ fn fullscreen_console_highlights_lcp_tab_history_hygiene_and_session_switch() {
         policy_epoch: 3,
         wire_args: &[],
     };
-    let mut tbl = os_abi::idl::IdlResultTableV2::new("");
+    let mut tbl = os_abi::idl::IdlResultTable::new("");
     assert_eq!(
         qreg.dispatch(os_abi::constants::DOMAIN_CONSOLE, &qctx, &[&prov], &mut tbl),
         Ok(true)
@@ -277,7 +277,7 @@ fn capability_scoped_highlighter_l0_renderer_and_streaming_watchdog_work() {
         .put_cell(2, 0, u16::from(b'X'), TRUSTED_COLOR_BASE, PAL_BG, 0);
     assert_eq!(c.grid.cell_at(2, 0).map(|t| t.1), Some(PAL_FG));
     let mut fb = vec![0u32; 352 * 216];
-    let mut rects = [DirtyRectV2::default(); 16];
+    let mut rects = [DirtyRect::default(); 16];
     let params = c.grid.packed_band_params(352, 216, 352, 0, 216, 0, c.theme);
     let (rn, px) = os_console::rasterize_l0_packed_band(
         &params,
@@ -288,9 +288,9 @@ fn capability_scoped_highlighter_l0_renderer_and_streaming_watchdog_work() {
     assert!(rn > 0 && px > 0);
 
     // Streaming consumer enforces req_seq filtering, gap markers, and watchdog rerender epoch.
-    let hb = StreamRenderHeartbeatV2::new();
+    let hb = StreamRenderHeartbeat::new();
     c.stream_consumer.bind_request(5);
-    let stale_hdr = StreamChunkHeaderV2 {
+    let stale_hdr = StreamChunkHeader {
         flags: STREAM_FLAG_FIRST,
         stream_id: 1,
         job_id: 1,
@@ -303,7 +303,7 @@ fn capability_scoped_highlighter_l0_renderer_and_streaming_watchdog_work() {
         payload_len: 4,
         row_count: 1,
         render_epoch: 1,
-        ..StreamChunkHeaderV2::default()
+        ..StreamChunkHeader::default()
     }
     .seal();
     assert_eq!(
@@ -311,7 +311,7 @@ fn capability_scoped_highlighter_l0_renderer_and_streaming_watchdog_work() {
         Ok(StreamConsumeOutcome::IgnoredStaleRequest)
     );
 
-    let live_hdr = StreamChunkHeaderV2 {
+    let live_hdr = StreamChunkHeader {
         flags: STREAM_FLAG_FIRST | STREAM_FLAG_BACKPRESSURE_DROPPED | STREAM_FLAG_RERENDER_EPOCH,
         req_seq: 5,
         chunk_seq: 2,
@@ -385,14 +385,14 @@ fn plan9_typed_pipeline_and_ring2_user_jobs_work_and_reject_single_pipe() {
     if let Some(st) = stages {
         let mut t = init_kv_table("DEVICE MANAGER LIVE SUMMARY");
         let _ = t.push_row(&[
-            os_abi::idl::IdlCellV2::text("devices_discovered"),
-            os_abi::idl::IdlCellV2::U64(3),
-            os_abi::idl::IdlCellV2::text("ring1.devmgr"),
+            os_abi::idl::IdlCell::text("devices_discovered"),
+            os_abi::idl::IdlCell::U64(3),
+            os_abi::idl::IdlCell::text("ring1.devmgr"),
         ]);
         let _ = t.push_row(&[
-            os_abi::idl::IdlCellV2::text("devices_online"),
-            os_abi::idl::IdlCellV2::U64(3),
-            os_abi::idl::IdlCellV2::text("ring1.devmgr"),
+            os_abi::idl::IdlCell::text("devices_online"),
+            os_abi::idl::IdlCell::U64(3),
+            os_abi::idl::IdlCell::text("ring1.devmgr"),
         ]);
         let pipe = Plan9TypedPipeline::from_stage_list(&st);
         let out = pipe.execute_table_with_freshness::<1, 1>(&t, DataFreshness::Live, None, 1, 5);
@@ -461,12 +461,12 @@ fn w6_wire_decoded_local_builtins_listview_cleanup_and_utf8_screen_truncation() 
         for &b in b"storage." {
             let _ = c.feed_serial_byte(b, 11);
         }
-        let f2 = KeyEventV2 {
+        let f2 = KeyEvent {
             keycode: KEY_F2,
-            action: KeyActionV2::Press as u8,
+            action: KeyAction::Press as u8,
             focus_generation: 1,
             timestamp_ticks: 12,
-            ..KeyEventV2::default()
+            ..KeyEvent::default()
         };
         let _ = c.feed_key_event(f2, 12);
         assert_eq!(c.predict_mode, PredictionViewMode::ListView);

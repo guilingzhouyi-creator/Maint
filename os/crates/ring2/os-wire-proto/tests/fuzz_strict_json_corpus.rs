@@ -2,7 +2,7 @@
 //! parser/serializer, JSON-RPC, MCP params, and canonical payload/approval codecs.
 
 use os_wire_proto::{
-    ApprovalDecisionKind, ApprovalDecisionV2, ApprovalRequestV2, JsonValue, MAX_JSON_BYTES,
+    ApprovalDecision, ApprovalDecisionKind, ApprovalRequest, JsonValue, MAX_JSON_BYTES,
     MAX_JSON_DEPTH, MAX_JSON_STRING_BYTES, ProtoError, action_payload_from_json,
     action_payload_to_json, encode_tlv_items, parse_json_bytes_strict, parse_json_strict,
     parse_jsonrpc_text, to_json_string_strict,
@@ -156,7 +156,7 @@ fn deterministic_property_json_roundtrip_and_payload_approval_invariants() {
         for (i, b) in nonce.iter_mut().enumerate() {
             *b = ((seed as u8).wrapping_add(i as u8 * 17)) | 1;
         }
-        let request = ApprovalRequestV2 {
+        let request = ApprovalRequest {
             approval_id: seed + 1,
             session_badge: 42,
             domain_id: 1,
@@ -174,13 +174,13 @@ fn deterministic_property_json_roundtrip_and_payload_approval_invariants() {
             nonce,
         };
         let text = expect_ok(request.to_json_string(), "approval serialize");
-        let parsed = expect_ok(ApprovalRequestV2::from_json_str(&text), "approval parse");
+        let parsed = expect_ok(ApprovalRequest::from_json_str(&text), "approval parse");
         assert_eq!(parsed, request);
         let mut weak = request;
         weak.nonce = [seed as u8; 16];
         assert!(weak.validate().is_err());
 
-        let decision = ApprovalDecisionV2 {
+        let decision = ApprovalDecision {
             approval_id: seed + 1,
             decision: match seed % 3 {
                 0 => ApprovalDecisionKind::Approve,
@@ -191,7 +191,7 @@ fn deterministic_property_json_roundtrip_and_payload_approval_invariants() {
             approver_badge: 777,
         };
         let dtext = expect_ok(decision.to_json_string(), "decision serialize");
-        let dparsed = expect_ok(ApprovalDecisionV2::from_json_str(&dtext), "decision parse");
+        let dparsed = expect_ok(ApprovalDecision::from_json_str(&dtext), "decision parse");
         assert_eq!(dparsed, decision);
     }
 }

@@ -6,7 +6,7 @@ use os_abi::audit::MacAuditEntry;
 use os_abi::constants::*;
 use os_abi::device_abi::{BusKind, DriverClassId};
 use os_abi::error::KernelErrorCode;
-use os_abi::procmgr_abi::{DeviceAdmissionReqV2, DeviceAdmissionVerdictV2};
+use os_abi::procmgr_abi::{DeviceAdmissionReq, DeviceAdmissionVerdict};
 use os_abi::service_channel::SoftDigestAccel;
 use os_svc_governance::audit_seal::AuditBatchSealer;
 use os_svc_governance::{
@@ -122,7 +122,7 @@ fn gov_audit_loop_enforces_declarative_device_policy_and_seals_audit_batch() {
             .is_ok()
     );
 
-    let req_ok = DeviceAdmissionReqV2 {
+    let req_ok = DeviceAdmissionReq {
         device_uid: 1,
         rule_id: 10,
         bus_kind: BUS_KIND_PCIE_ECAM,
@@ -131,10 +131,10 @@ fn gov_audit_loop_enforces_declarative_device_policy_and_seals_audit_batch() {
         requested_dma_bytes: 32 * 1024 * 1024,
         policy_epoch: 1,
         dev_flags: SVC_DEV_FLAG_ACS_ISOLATED,
-        ..DeviceAdmissionReqV2::default()
+        ..DeviceAdmissionReq::default()
     }
     .seal();
-    let req_no_acs = DeviceAdmissionReqV2 {
+    let req_no_acs = DeviceAdmissionReq {
         device_uid: 2,
         rule_id: 10,
         bus_kind: BUS_KIND_PCIE_ECAM,
@@ -143,10 +143,10 @@ fn gov_audit_loop_enforces_declarative_device_policy_and_seals_audit_batch() {
         requested_dma_bytes: 16 * 1024 * 1024,
         policy_epoch: 1,
         dev_flags: 0,
-        ..DeviceAdmissionReqV2::default()
+        ..DeviceAdmissionReq::default()
     }
     .seal();
-    let req_over_dma = DeviceAdmissionReqV2 {
+    let req_over_dma = DeviceAdmissionReq {
         device_uid: 3,
         rule_id: 10,
         bus_kind: BUS_KIND_PCIE_ECAM,
@@ -155,10 +155,10 @@ fn gov_audit_loop_enforces_declarative_device_policy_and_seals_audit_batch() {
         requested_dma_bytes: 128 * 1024 * 1024,
         policy_epoch: 1,
         dev_flags: SVC_DEV_FLAG_ACS_ISOLATED,
-        ..DeviceAdmissionReqV2::default()
+        ..DeviceAdmissionReq::default()
     }
     .seal();
-    let req_pasid_denied = DeviceAdmissionReqV2 {
+    let req_pasid_denied = DeviceAdmissionReq {
         device_uid: 4,
         rule_id: 10,
         bus_kind: BUS_KIND_PCIE_ECAM,
@@ -168,11 +168,11 @@ fn gov_audit_loop_enforces_declarative_device_policy_and_seals_audit_batch() {
         policy_epoch: 1,
         requested_pasid: 7,
         dev_flags: SVC_DEV_FLAG_ACS_ISOLATED,
-        ..DeviceAdmissionReqV2::default()
+        ..DeviceAdmissionReq::default()
     }
     .seal();
 
-    let mut verdicts = [DeviceAdmissionVerdictV2::default(); 4];
+    let mut verdicts = [DeviceAdmissionVerdict::default(); 4];
     let mut sealer = AuditBatchSealer::new();
     let mut arch = StubArch::default();
     let mut gov_loop = GovAuditLoop::new();
@@ -275,14 +275,14 @@ fn dev_policy_admits_zero_dma_for_input_and_external_classes() {
         }),
         Err(KernelErrorCode::InvalidField)
     );
-    let ok_req = DeviceAdmissionReqV2 {
+    let ok_req = DeviceAdmissionReq {
         device_uid: 77,
         rule_id: 1,
         bus_kind: BUS_KIND_ACPI_PLATFORM,
         class_id: DRV_CLASS_INPUT,
         requested_dma_bytes: 0,
         policy_epoch: 1,
-        ..DeviceAdmissionReqV2::default()
+        ..DeviceAdmissionReq::default()
     }
     .seal();
     let Ok(v_ok) = policy.evaluate_device_admission(&ok_req) else {
@@ -291,14 +291,14 @@ fn dev_policy_admits_zero_dma_for_input_and_external_classes() {
     assert!(v_ok.is_admitted());
     assert_eq!(v_ok.approved_dma_mb, 0);
 
-    let dma_req = DeviceAdmissionReqV2 {
+    let dma_req = DeviceAdmissionReq {
         device_uid: 78,
         rule_id: 2,
         bus_kind: BUS_KIND_ACPI_PLATFORM,
         class_id: ext_class.0,
         requested_dma_bytes: 4096,
         policy_epoch: 1,
-        ..DeviceAdmissionReqV2::default()
+        ..DeviceAdmissionReq::default()
     }
     .seal();
     let Ok(v_deny) = policy.evaluate_device_admission(&dma_req) else {

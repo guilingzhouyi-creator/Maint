@@ -2,7 +2,7 @@
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap).
 
 use os_abi::constants::{IDL_MAX_TABLE_COLS, IDL_MAX_TABLE_ROWS};
-use os_abi::idl::{IdlCellV2, IdlColumnDescV2, IdlResultTableV2};
+use os_abi::idl::{IdlCell, IdlColumnDesc, IdlResultTable};
 pub use os_abi::pipe_stage_abi::{MAX_SELECT_COLS, PipeStageSpec};
 use os_abi::pipeline_abi::PipeCmpOp;
 use os_abi::utf8::contains_ascii_ci;
@@ -15,7 +15,7 @@ pub(crate) fn bounded_bytes(buf: &[u8], len: u8) -> &[u8] {
 
 #[inline]
 pub(crate) fn find_col_ci(
-    table: &IdlResultTableV2,
+    table: &IdlResultTable,
     active_cols: &[u8],
     name: &[u8],
 ) -> Option<usize> {
@@ -29,17 +29,17 @@ pub(crate) fn find_col_ci(
 }
 
 #[inline(always)]
-fn cell_numeric(cell: &IdlCellV2) -> Option<u64> {
+fn cell_numeric(cell: &IdlCell) -> Option<u64> {
     match *cell {
-        IdlCellV2::U64(v) | IdlCellV2::Bytes(v) | IdlCellV2::DurationSecs(v) => Some(v),
-        IdlCellV2::Hex32(v) => Some(u64::from(v)),
+        IdlCell::U64(v) | IdlCell::Bytes(v) | IdlCell::DurationSecs(v) => Some(v),
+        IdlCell::Hex32(v) => Some(u64::from(v)),
         _ => None,
     }
 }
 
 #[inline]
 pub(crate) fn cell_matches(
-    cell: &IdlCellV2,
+    cell: &IdlCell,
     cmp: PipeCmpOp,
     val_bytes: &[u8],
     val_u64: Option<u64>,
@@ -73,7 +73,7 @@ pub(crate) fn cell_matches(
 }
 
 #[inline]
-pub(crate) fn cmp_cells(a: &IdlCellV2, b: &IdlCellV2) -> core::cmp::Ordering {
+pub(crate) fn cmp_cells(a: &IdlCell, b: &IdlCell) -> core::cmp::Ordering {
     if let (Some(x), Some(y)) = (cell_numeric(a), cell_numeric(b)) {
         return x.cmp(&y);
     }
@@ -92,12 +92,12 @@ pub(crate) struct PipeStagePlan {
 }
 
 /// Apply a precomputed Plan 9 row/column plan directly onto `table` in place using 48 B of
-/// `orig_at`/`cur_at` permutation tracking (zero 7.8 KiB temporary `IdlResultTableV2` on stack).
-pub(crate) fn apply_plan_in_place(table: &mut IdlResultTableV2, plan: &PipeStagePlan) {
+/// `orig_at`/`cur_at` permutation tracking (zero 7.8 KiB temporary `IdlResultTable` on stack).
+pub(crate) fn apply_plan_in_place(table: &mut IdlResultTable, plan: &PipeStagePlan) {
     if plan.is_count_agg {
-        table.columns[0] = IdlColumnDescV2::new("COUNT", 10);
+        table.columns[0] = IdlColumnDesc::new("COUNT", 10);
         table.col_count = 1;
-        table.rows[0][0] = IdlCellV2::U64(plan.active_len as u64);
+        table.rows[0][0] = IdlCell::U64(plan.active_len as u64);
         table.row_count = 1;
         return;
     }
@@ -131,13 +131,13 @@ pub(crate) fn apply_plan_in_place(table: &mut IdlResultTableV2, plan: &PipeStage
             .enumerate()
             .any(|(i, &c)| usize::from(c) != i);
     if col_changed {
-        let mut cols_tmp = [IdlColumnDescV2::empty(); IDL_MAX_TABLE_COLS];
+        let mut cols_tmp = [IdlColumnDesc::empty(); IDL_MAX_TABLE_COLS];
         for (d, &s) in plan.col_map[..plan.out_cols].iter().enumerate() {
             cols_tmp[d] = table.columns[usize::from(s)];
         }
         table.columns[..plan.out_cols].copy_from_slice(&cols_tmp[..plan.out_cols]);
         for row in table.rows.iter_mut().take(plan.active_len) {
-            let mut row_tmp = [IdlCellV2::Empty; IDL_MAX_TABLE_COLS];
+            let mut row_tmp = [IdlCell::Empty; IDL_MAX_TABLE_COLS];
             for (d, &s) in plan.col_map[..plan.out_cols].iter().enumerate() {
                 row_tmp[d] = row[usize::from(s)];
             }

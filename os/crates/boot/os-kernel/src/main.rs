@@ -4,32 +4,37 @@
 #![cfg_attr(target_os = "none", no_main)]
 
 #[cfg(target_os = "none")]
-mod arch_bringup;
+mod boot {
+    pub mod arch_bringup;
+    pub mod boot_discovery;
+    pub mod smp;
+}
 #[cfg(target_os = "none")]
-mod boot_discovery;
+mod drivers {
+    pub mod input_decode;
+    pub mod vtd_blk;
+}
 #[cfg(target_os = "none")]
-mod console_bridge;
+mod ipc {
+    pub mod portal_bridge;
+    pub mod shm_io;
+}
 #[cfg(target_os = "none")]
-mod console_shm_io;
+mod mm {
+    pub mod mem_domain;
+}
 #[cfg(target_os = "none")]
-mod cpl3_table;
-#[cfg(target_os = "none")]
-mod dual_cpl3;
-#[cfg(target_os = "none")]
-mod input_decode;
-#[cfg(target_os = "none")]
-mod mem_domain;
-#[cfg(target_os = "none")]
-mod smp;
-#[cfg(target_os = "none")]
-mod vtd_blk;
+mod proc {
+    pub mod context_switch;
+    pub mod cpl3_table;
+}
 
 #[cfg(target_os = "none")]
 mod baremetal_entry {
     use core::arch::asm;
 
-    use os_abi::boot_info::KernelBootInfoV2;
-    use os_abi::compositor_abi::InitUserProcessDescV2;
+    use os_abi::boot_info::KernelBootInfo;
+    use os_abi::compositor_abi::InitUserProcessDesc;
     use os_abi::console_shm::{KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_SELFCHECK_OK};
     use os_abi::constants::{
         ABI_PAGE_BYTES, KERN_BOOT_FLAG_HAS_BLKDRV, KERN_BOOT_FLAG_HAS_INIT_CONSOLE,
@@ -50,17 +55,17 @@ mod baremetal_entry {
         KERN_TAG_USER_CONSOLE_HALT_REQ, KERN_TAG_USER_CONSOLE_SELFCHECK_OK,
         KERN_USER_RFLAGS_DEFAULT,
     };
-    use os_abi::device_abi::DeviceDescV2;
+    use os_abi::device_abi::DeviceDesc;
     use os_arch_x86_64::acpi::discover_acpi_boot_tables_hhdm;
     use os_arch_x86_64::cpu::{X86_CR0_WP, X86_EFER_NXE, X86_MSR_IA32_EFER};
     use os_arch_x86_64::trap::enter_cpl3_user_process;
     use os_arch_x86_64::{CpuFeatures, Uart16550};
 
-    use crate::arch_bringup::{bringup_x86_64_and_verify_cpl3, launch_dual_cpl3, log_com1};
-    use crate::boot_discovery::{
+    use crate::boot::arch_bringup::{bringup_x86_64_and_verify_cpl3, launch_dual_cpl3, log_com1};
+    use crate::boot::boot_discovery::{
         HHDM_MAPPED_PHYS_LIMIT, discover_platform_and_pcie, scan_usable_mem,
     };
-    use crate::console_bridge::{BridgeInitFacts, init_bridge};
+    use crate::ipc::portal_bridge::{BridgeInitFacts, init_bridge};
 
     unsafe extern "C" {
         static __text_start: u8;
@@ -132,9 +137,9 @@ mod baremetal_entry {
 
     #[cold]
     #[inline(never)]
-    fn read_validated_user_desc(va: u64) -> &'static InitUserProcessDescV2 {
-        // SAFETY: Bootloader sealed immutable `InitUserProcessDescV2` inside HHDM-mapped `boot_info` page.
-        let d = unsafe { &*(va as *const InitUserProcessDescV2) };
+    fn read_validated_user_desc(va: u64) -> &'static InitUserProcessDesc {
+        // SAFETY: Bootloader sealed immutable `InitUserProcessDesc` inside HHDM-mapped `boot_info` page.
+        let d = unsafe { &*(va as *const InitUserProcessDesc) };
         if d.validate().is_err() {
             qemu_debug_exit(KERN_EXIT_CODE_KERNEL_USER_CONSOLE_FAIL);
         }
@@ -144,7 +149,7 @@ mod baremetal_entry {
     #[cold]
     #[unsafe(no_mangle)]
     #[unsafe(link_section = ".text._start")]
-    pub extern "sysv64" fn _start(boot_info_ptr: *const KernelBootInfoV2) -> ! {
+    pub extern "sysv64" fn _start(boot_info_ptr: *const KernelBootInfo) -> ! {
         let serial = Uart16550::com1();
         serial.init();
         if boot_info_ptr.is_null() {
@@ -162,7 +167,7 @@ mod baremetal_entry {
                 KERN_EXIT_CODE_KERNEL_SEC_BITS_FAIL,
             );
         }
-        // SAFETY: Bootloader passes a non-null aligned pointer to a validated `KernelBootInfoV2`.
+        // SAFETY: Bootloader passes a non-null aligned pointer to a validated `KernelBootInfo`.
         let boot_info = unsafe { &*boot_info_ptr };
         if boot_info.validate().is_err() {
             fail_boot(
@@ -217,7 +222,7 @@ mod baremetal_entry {
         }
 
         // Populate real hardware inventory from live ACPI MCFG PCIe ECAM scan + active platform drivers.
-        let mut boot_devs = [DeviceDescV2::empty(); 16];
+        let mut boot_devs = [DeviceDesc::empty(); 16];
         let (dev_count, online_devs, pcie_found) =
             discover_platform_and_pcie(boot_info, fb_desc, &acpi, &mut boot_devs);
         if acpi.rsdp_valid && acpi.xsdt_valid && pcie_found > 0 {
@@ -226,13 +231,13 @@ mod baremetal_entry {
 
         // Seed reusable Ring 0 buddy memory domains and bring up real SMP AP cores (`-smp N`).
         let (usable_pages, frame_base, frame_end, tramp_phys) = scan_usable_mem(boot_info);
-        crate::mem_domain::init_kernel_memory_domains(
+        crate::mm::mem_domain::init_kernel_memory_domains(
             boot_info.hhdm_offset,
             frame_base,
             frame_end,
             usable_pages,
         );
-        let live_topo = crate::smp::bringup_smp_and_verify(
+        let live_topo = crate::boot::smp::bringup_smp_and_verify(
             boot_info.hhdm_offset,
             tramp_phys,
             features,
@@ -261,7 +266,7 @@ mod baremetal_entry {
                     .hhdm_offset
                     .wrapping_add(boot_info.init_bundle_phys),
             );
-            let read_opt = |flag: u64, off: u64| -> Option<&'static InitUserProcessDescV2> {
+            let read_opt = |flag: u64, off: u64| -> Option<&'static InitUserProcessDesc> {
                 ((boot_info.boot_flags & flag) != 0)
                     .then(|| read_validated_user_desc((boot_info_ptr as u64).wrapping_add(off)))
             };
@@ -281,7 +286,7 @@ mod baremetal_entry {
                 + sysd_bytes
                 + blk_bytes)
                 .div_ceil(ABI_PAGE_BYTES as u64);
-            let disks_online = crate::vtd_blk::init_vtd_blk_authority(
+            let disks_online = crate::drivers::vtd_blk::init_vtd_blk_authority(
                 boot_info.hhdm_offset,
                 blkdrv_desc.map_or(0, |d| d.page_table_root_phys),
                 blk_shm_hhdm,

@@ -5,7 +5,7 @@
 //! - Strictly unprivileged CPL3 domain: consumes read-only hardware inventory snapshots (`BusEnumeratorPort`)
 //!   and NEVER touches raw MMIO writes or port I/O.
 //! - Zero hardcoded driver/product enums: Cargo DAG forbids depending on `os-svc-storage` or concrete
-//!   device drivers; all bus enumerators, match rules (`DriverMatchRuleV2`), and driver class managers
+//!   device drivers; all bus enumerators, match rules (`DriverMatchRule`), and driver class managers
 //!   (`DriverClassManagerPort`) plug in dynamically via `os-abi` open contracts.
 
 #![no_std]

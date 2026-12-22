@@ -1,6 +1,6 @@
 //! Zero-heap fixed-capacity route table backing `QueryProviderRegistry`,
 //! `ServiceHandlerRegistry`, and `T2ActionExecutorRegistry`, plus declarative
-//! [`WorkspaceManifestV2`] dependency graphs (`#![no_std]`, `#![forbid(unsafe_code)]`).
+//! [`WorkspaceManifest`] dependency graphs (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
 use os_abi::bitset_pool::SlotMask64;
 use os_abi::error::KernelErrorCode;
@@ -112,7 +112,7 @@ impl<const CAP: usize> RouteTable<CAP> {
     }
 }
 
-/// Declarative single dependency requirement entry inside [`WorkspaceManifestV2`].
+/// Declarative single dependency requirement entry inside [`WorkspaceManifest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkspaceDepSpec {
     pub kind: ResourceKind,
@@ -126,13 +126,13 @@ pub struct WorkspaceDepSpec {
 
 /// Data-driven workspace activation dependency manifest (zero hardcoded profiles).
 #[derive(Debug, Clone, Copy)]
-pub struct WorkspaceManifestV2<'a> {
+pub struct WorkspaceManifest<'a> {
     pub name: &'a str,
     pub root_resource_id: u64,
     pub deps: &'a [WorkspaceDepSpec],
 }
 
-impl WorkspaceManifestV2<'_> {
+impl WorkspaceManifest<'_> {
     /// Materialize a bounded [`DependencyGraph`] by querying caller-provided live readiness states.
     pub fn build_graph<F>(
         &self,

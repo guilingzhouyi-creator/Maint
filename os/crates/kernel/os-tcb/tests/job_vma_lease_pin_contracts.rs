@@ -4,10 +4,10 @@
 use os_abi::arch_port::PagePerms;
 use os_abi::constants::{DOMAIN_GOV, DOMAIN_STORAGE};
 use os_abi::error::KernelErrorCode;
-use os_abi::lease::{CallScopedLeaseV2, LEASE_FLAG_READ, LEASE_FLAG_WRITE};
+use os_abi::lease::{CallScopedLease, LEASE_FLAG_READ, LEASE_FLAG_WRITE};
 use os_abi::operation_abi::{ProcessRealm, TerminalLifecycleAnchor};
 use os_abi::syscall_abi::ClosedSyscallOp;
-use os_abi::upcall_abi::{KernelUpcallKind, UpcallRingV2};
+use os_abi::upcall_abi::{KernelUpcallKind, UpcallRing};
 use os_tcb::ipc::{
     ChannelPinSpec, IpcLeaseTable, LeaseAccessReq, PinnedChannelTable, SyscallRealmPolicy,
     TerminalLifecycleAnchorTable,
@@ -139,7 +139,7 @@ fn vma_range_index_matches_linear_overlap_and_supports_log_n_lookup() {
 #[test]
 fn ipc_leases_pinning_realm_policy_and_terminal_anchor_teardown() {
     // 1. SyscallRealmPolicy blocks Ring 2 privilege escalations & emits SecurityViolation upcall.
-    let mut upcalls = UpcallRingV2::<16>::new();
+    let mut upcalls = UpcallRing::<16>::new();
     for op in [
         ClosedSyscallOp::DriverGrantBind,
         ClosedSyscallOp::DriverDmaControl,
@@ -248,7 +248,7 @@ fn ipc_leases_pinning_realm_policy_and_terminal_anchor_teardown() {
 
     // 3. IpcLeaseTable aliasing discipline + TerminalLifecycleAnchor atomic teardown.
     let mut leases = IpcLeaseTable::<16>::new();
-    let rd = CallScopedLeaseV2 {
+    let rd = CallScopedLease {
         caller_domain_id: 9,
         caller_generation: 7,
         revocation_epoch: 1,

@@ -8,7 +8,7 @@
 use os_abi::bitset_pool::SlotMask64;
 use os_abi::codec::ranges_overlap_u64;
 use os_abi::error::KernelErrorCode;
-use os_abi::lease::CallScopedLeaseV2;
+use os_abi::lease::CallScopedLease;
 
 /// Typed access request against a live Ring 0 call-scoped lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,7 +29,7 @@ pub struct ActiveIpcLease {
     pub lease_id: u64,
     pub owner_pid: u16,
     pub borrower_domain_id: u16,
-    pub desc: CallScopedLeaseV2,
+    pub desc: CallScopedLease,
 }
 
 impl ActiveIpcLease {
@@ -39,7 +39,7 @@ impl ActiveIpcLease {
             lease_id: 0,
             owner_pid: 0,
             borrower_domain_id: 0,
-            desc: CallScopedLeaseV2 {
+            desc: CallScopedLease {
                 caller_domain_id: 0,
                 caller_generation: 0,
                 revocation_epoch: 0,
@@ -90,7 +90,7 @@ impl<const CAP: usize> IpcLeaseTable<CAP> {
         &mut self,
         owner_pid: u16,
         borrower_domain_id: u16,
-        desc: CallScopedLeaseV2,
+        desc: CallScopedLease,
     ) -> Result<u64, KernelErrorCode> {
         if owner_pid == 0 || borrower_domain_id == 0 {
             return Err(KernelErrorCode::InvalidField);

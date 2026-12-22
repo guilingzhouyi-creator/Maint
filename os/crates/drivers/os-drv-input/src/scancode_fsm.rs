@@ -1,14 +1,14 @@
 //! Bounded zero-alloc PS/2 Set 1 & `virtio-input` scancode state machine (`0` unsafe, `0` alloc).
 //!
 //! Decodes multi-byte `0xE0` / `0xE1` extended sequences, maintains modifier bitmasks
-//! (`Shift/Ctrl/Alt/CapsLock`), and emits focus-generation-stamped [`KeyEventV2`] frames.
+//! (`Shift/Ctrl/Alt/CapsLock`), and emits focus-generation-stamped [`KeyEvent`] frames.
 
 use os_abi::constants::{
     KEY_CAPSLOCK, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_HOME, KEY_LALT, KEY_LCTRL,
     KEY_LEFT, KEY_LSHIFT, KEY_MOD_ALT, KEY_MOD_CAPS, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_PGDN,
     KEY_PGUP, KEY_RIGHT, KEY_RSHIFT, KEY_TAB, KEY_UP,
 };
-use os_abi::input_abi::{KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2, ps2_set1_to_ascii};
+use os_abi::input_abi::{KeyAction, KeyCode, KeyEvent, KeyModifiers, ps2_set1_to_ascii};
 
 /// Raw VirtIO 1.2 `virtio_input_event` wire record (8 B, `EV_KEY = 1`).
 #[repr(C)]
@@ -78,8 +78,8 @@ impl ScancodeSet1Fsm {
     }
 
     #[must_use]
-    pub const fn modifiers(&self) -> KeyModifiersV2 {
-        KeyModifiersV2(self.modifiers)
+    pub const fn modifiers(&self) -> KeyModifiers {
+        KeyModifiers(self.modifiers)
     }
 
     #[must_use]
@@ -94,7 +94,7 @@ impl ScancodeSet1Fsm {
         byte: u8,
         focus_generation: u64,
         now_tick: u64,
-    ) -> Option<KeyEventV2> {
+    ) -> Option<KeyEvent> {
         match self.state {
             ExtState::E1Skip(rem) => {
                 self.state = if rem <= 1 {
@@ -126,9 +126,9 @@ impl ScancodeSet1Fsm {
         let released = (byte & 0x80) != 0;
         let make = byte & 0x7F;
         let action = if released {
-            KeyActionV2::Release
+            KeyAction::Release
         } else {
-            KeyActionV2::Press
+            KeyAction::Press
         };
 
         let keycode = if is_ext {
@@ -148,42 +148,42 @@ impl ScancodeSet1Fsm {
         } else {
             keycode_to_ascii(keycode, self.modifiers)
         };
-        Some(KeyEventV2::new(
-            KeyCodeV2(keycode),
+        Some(KeyEvent::new(
+            KeyCode(keycode),
             action,
-            KeyModifiersV2(self.modifiers),
+            KeyModifiers(self.modifiers),
             u32::from(ascii),
             focus_generation,
             now_tick,
         ))
     }
 
-    /// Translate a raw `virtio-input` `EV_KEY` record into the exact same [`KeyEventV2`].
+    /// Translate a raw `virtio-input` `EV_KEY` record into the exact same [`KeyEvent`].
     pub fn feed_virtio_event(
         &mut self,
         raw: VirtioInputEventRaw,
         focus_generation: u64,
         now_tick: u64,
-    ) -> Option<KeyEventV2> {
+    ) -> Option<KeyEvent> {
         if raw.ev_type != VIRTIO_EV_KEY {
             return None;
         }
         let action = match raw.value {
-            0 => KeyActionV2::Release,
-            1 => KeyActionV2::Press,
-            2 => KeyActionV2::Repeat,
+            0 => KeyAction::Release,
+            1 => KeyAction::Press,
+            2 => KeyAction::Repeat,
             _ => return None,
         };
-        self.update_modifiers(raw.code, action == KeyActionV2::Release);
-        let ascii = if action == KeyActionV2::Release {
+        self.update_modifiers(raw.code, action == KeyAction::Release);
+        let ascii = if action == KeyAction::Release {
             0
         } else {
             keycode_to_ascii(raw.code, self.modifiers)
         };
-        Some(KeyEventV2::new(
-            KeyCodeV2(raw.code),
+        Some(KeyEvent::new(
+            KeyCode(raw.code),
             action,
-            KeyModifiersV2(self.modifiers),
+            KeyModifiers(self.modifiers),
             u32::from(ascii),
             focus_generation,
             now_tick,

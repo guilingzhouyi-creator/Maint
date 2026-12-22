@@ -11,20 +11,20 @@ use os_abi::fixed_ring::FixedRing;
 use os_abi::operation_abi::{DataFreshness, ProcessRealm};
 use os_abi::stream_abi::{
     STREAM_CHUNK_MAX_BYTES, STREAM_FLAG_BACKPRESSURE_DROPPED, STREAM_FLAG_RERENDER_EPOCH,
-    STREAM_RING_DEFAULT_SLOTS, StreamBackpressureMode, StreamChunkHeaderV2,
+    STREAM_RING_DEFAULT_SLOTS, StreamBackpressureMode, StreamChunkHeader,
 };
 
-/// Single bounded streaming chunk slot (`StreamChunkHeaderV2` + inline sanitized payload).
+/// Single bounded streaming chunk slot (`StreamChunkHeader` + inline sanitized payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamChunkSlot {
-    pub header: StreamChunkHeaderV2,
+    pub header: StreamChunkHeader,
     pub payload: [u8; STREAM_CHUNK_MAX_BYTES],
 }
 
 impl StreamChunkSlot {
     /// All-zero sentinel for `SHT_NOBITS` `.bss` placement (active slots stamp `render_epoch` on emit).
     pub const ZERO: Self = Self {
-        header: StreamChunkHeaderV2 {
+        header: StreamChunkHeader {
             magic: 0,
             abi_version: 0,
             flags: 0,
@@ -53,7 +53,7 @@ impl StreamChunkSlot {
     #[must_use]
     pub const fn empty() -> Self {
         Self {
-            header: StreamChunkHeaderV2 {
+            header: StreamChunkHeader {
                 magic: 0,
                 abi_version: 0,
                 flags: 0,
@@ -197,7 +197,7 @@ impl<const SLOTS: usize> OutputStreamRing<SLOTS> {
         let seq = self.next_chunk_seq;
         self.next_chunk_seq = self.next_chunk_seq.saturating_add(1);
         let copy_len = spec.payload.len().min(STREAM_CHUNK_MAX_BYTES);
-        let header = StreamChunkHeaderV2 {
+        let header = StreamChunkHeader {
             magic: 0,
             abi_version: 0,
             flags,

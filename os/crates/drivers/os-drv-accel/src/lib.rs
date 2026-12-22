@@ -3,7 +3,7 @@
 //!
 //! Uses strictly PCI-SIG standard class codes (`PCI_SPEC_CLASS_PROCESSING_ACCEL`,
 //! `PCI_SPEC_CLASS_DISPLAY`) and executes zero-syscall CPL3 doorbell submissions guarded by
-//! `DriverPassthroughGrantV2` + `TimelineFenceV2` + `ActiveOnly` TDR hang poison.
+//! `DriverPassthroughGrant` + `TimelineFence` + `ActiveOnly` TDR hang poison.
 
 #![no_std]
 #![forbid(unsafe_code)]

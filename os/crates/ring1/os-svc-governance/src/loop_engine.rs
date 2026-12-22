@@ -6,7 +6,7 @@ use os_abi::audit::MacAuditEntry;
 use os_abi::constants::SVC_MAX_GOV_ADMISSIONS;
 use os_abi::device_abi::DeviceAdmissionPort;
 use os_abi::error::KernelErrorCode;
-use os_abi::procmgr_abi::{DeviceAdmissionReqV2, DeviceAdmissionVerdictV2};
+use os_abi::procmgr_abi::{DeviceAdmissionReq, DeviceAdmissionVerdict};
 use os_abi::service_channel::DigestAccelPort;
 
 use crate::audit_seal::AuditBatchSealer;
@@ -57,8 +57,8 @@ impl GovAuditLoop {
         sealer: &mut AuditBatchSealer,
         arch: &mut P,
         accel: &D,
-        pending_reqs: &[DeviceAdmissionReqV2],
-        verdicts_out: &mut [DeviceAdmissionVerdictV2],
+        pending_reqs: &[DeviceAdmissionReq],
+        verdicts_out: &mut [DeviceAdmissionVerdict],
         borrowed_audit: &[MacAuditEntry],
     ) -> Result<GovAuditTickReport, KernelErrorCode> {
         self.ticks_executed = self.ticks_executed.saturating_add(1);

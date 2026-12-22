@@ -1,7 +1,7 @@
 //! GPU/Accelerator PASID queue grant, single-page doorbell BAR isolation, zero-syscall
-//! TimelineFenceV2, VRAM DMA budget, and atomic quarantine contracts.
+//! TimelineFence, VRAM DMA budget, and atomic quarantine contracts.
 
-use os_abi::accel_grant::{AccelQueueGrantV2, TimelineFenceV2};
+use os_abi::accel_grant::{AccelQueueGrant, TimelineFence};
 use os_abi::constants::{
     ABI_ACCEL_GRANT_MAGIC, ABI_MAX_PASID, ABI_VERSION, KERN_CAP_FLAG_LIVE, KERN_CAP_RIGHT_MAP,
     KERN_CAP_RIGHT_READ, KERN_CAP_RIGHT_WRITE, KERN_OBJ_DEVICE, KERN_OBJ_FRAME,
@@ -38,15 +38,15 @@ fn install_cap(
 
 #[test]
 fn accel_pasid_single_page_doorbell_and_atomic_quarantine_contracts() {
-    assert_eq!(core::mem::size_of::<AccelQueueGrantV2>(), 96);
-    assert_eq!(core::mem::size_of::<TimelineFenceV2>(), 64);
+    assert_eq!(core::mem::size_of::<AccelQueueGrant>(), 96);
+    assert_eq!(core::mem::size_of::<TimelineFence>(), 64);
 
     let mut cs: CapSpace<64, 64> = CapSpace::new();
     let (db1_s, db1_g) = install_cap(&mut cs, 10, KERN_OBJ_DEVICE, 0xFE00_1000);
     let (io1_s, io1_g) = install_cap(&mut cs, 10, KERN_OBJ_IOMMU_DOMAIN, 1);
     let (fn1_s, fn1_g) = install_cap(&mut cs, 10, KERN_OBJ_FRAME, 0x8000_1000);
 
-    let grant1 = AccelQueueGrantV2 {
+    let grant1 = AccelQueueGrant {
         magic: ABI_ACCEL_GRANT_MAGIC,
         abi_version: ABI_VERSION,
         pcie_bdf: 0x0300,
@@ -71,10 +71,10 @@ fn accel_pasid_single_page_doorbell_and_atomic_quarantine_contracts() {
     .new_sealed();
     assert_eq!(grant1.validate(), Ok(()));
     let wire = grant1.to_le_bytes();
-    assert_eq!(AccelQueueGrantV2::from_le_bytes(&wire), grant1);
+    assert_eq!(AccelQueueGrant::from_le_bytes(&wire), grant1);
 
     // Out-of-range 21-bit PASID fails closed.
-    let bad_pasid = AccelQueueGrantV2 {
+    let bad_pasid = AccelQueueGrant {
         pasid: ABI_MAX_PASID + 1,
         ..grant1
     }
@@ -97,7 +97,7 @@ fn accel_pasid_single_page_doorbell_and_atomic_quarantine_contracts() {
     let (db2_s, db2_g) = install_cap(&mut cs, 20, KERN_OBJ_DEVICE, 0xFE00_2000);
     let (io2_s, io2_g) = install_cap(&mut cs, 20, KERN_OBJ_IOMMU_DOMAIN, 2);
     let (fn2_s, fn2_g) = install_cap(&mut cs, 20, KERN_OBJ_FRAME, 0x8000_2000);
-    let dup_pasid = AccelQueueGrantV2 {
+    let dup_pasid = AccelQueueGrant {
         owner_domain_id: 20,
         doorbell_bar_phys: 0xFE00_2000,
         fence_page_phys: 0x8000_2000,
@@ -114,7 +114,7 @@ fn accel_pasid_single_page_doorbell_and_atomic_quarantine_contracts() {
         tbl.register_accel_queue(&dup_pasid, &cs, &[]),
         Err(KernelErrorCode::ProviderConflict)
     );
-    let overlap_db = AccelQueueGrantV2 {
+    let overlap_db = AccelQueueGrant {
         pasid: 0x0001_0002,
         doorbell_bar_phys: 0xFE00_1000,
         ..dup_pasid
@@ -140,7 +140,7 @@ fn accel_pasid_single_page_doorbell_and_atomic_quarantine_contracts() {
     );
 
     // Zero-syscall TimelineFence submit/complete + atomic quarantine poison.
-    let fence = TimelineFenceV2::new(grant1.pasid, 10, 1);
+    let fence = TimelineFence::new(grant1.pasid, 10, 1);
     assert_eq!(fence.submit_next(), Ok(1));
     assert_eq!(fence.is_complete(1), Ok(false));
     fence.signal_complete(1);

@@ -1,12 +1,12 @@
 //! Ring 1 Native OS IDL Schema Registry (`IdlSchemaRegistry`, `#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
 //!
-//! Stores complete [`IdlOpContractV2`] contracts (never reducing schemas to raw hashes alone),
+//! Stores complete [`IdlOpContract`] contracts (never reducing schemas to raw hashes alone),
 //! provides capability-scoped discovery & prefix completion, and enforces wire parameter bounds.
 
 use os_abi::bitset_pool::SlotMask64;
 use os_abi::constants::{IDL_PARAM_HAS_BOUNDS, IDL_PARAM_REQUIRED};
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlFieldValue, IdlMessageHeaderV2, IdlOpContractV2, IdlWireReader};
+use os_abi::idl::{IdlFieldValue, IdlMessageHeader, IdlOpContract, IdlWireReader};
 use os_abi::name_index::{NameBucketIndex128, inline_prefix4, inline_prefix4_mask};
 use os_abi::native_bus::NativeCapRef;
 
@@ -27,7 +27,7 @@ pub struct IdlSchemaRegistry<const CAP: usize = 32> {
     occupied: SlotMask64<CAP>,
     name_index: NameBucketIndex128,
     registry_epoch: u64,
-    slots: [Option<IdlOpContractV2>; CAP],
+    slots: [Option<IdlOpContract>; CAP],
 }
 
 impl<const CAP: usize> Default for IdlSchemaRegistry<CAP> {
@@ -106,8 +106,8 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         self.registry_epoch
     }
 
-    /// Register a validated [`IdlOpContractV2`] (rejects unknown effects, duplicate IDs or names).
-    pub fn register(&mut self, contract: IdlOpContractV2) -> Result<usize, KernelErrorCode> {
+    /// Register a validated [`IdlOpContract`] (rejects unknown effects, duplicate IDs or names).
+    pub fn register(&mut self, contract: IdlOpContract) -> Result<usize, KernelErrorCode> {
         contract.validate()?;
         self.insert_validated(&contract)
     }
@@ -116,12 +116,12 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
     /// redundant runtime `compute_schema_sha256`, while keeping conflict/capacity checks intact).
     pub(crate) fn register_verified_builtin(
         &mut self,
-        contract: &IdlOpContractV2,
+        contract: &IdlOpContract,
     ) -> Result<usize, KernelErrorCode> {
         self.insert_validated(contract)
     }
 
-    fn insert_validated(&mut self, contract: &IdlOpContractV2) -> Result<usize, KernelErrorCode> {
+    fn insert_validated(&mut self, contract: &IdlOpContract) -> Result<usize, KernelErrorCode> {
         let new_name = contract.name_bytes();
         let p4 = inline_prefix4(new_name);
         for i in self.occupied.iter() {
@@ -154,8 +154,8 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
     /// requires strictly greater `contract_version`, never lowers `required_tier`, and never widens
     /// `effect_mask` bits.
     pub const fn verify_upgrade_monotonic(
-        old: &IdlOpContractV2,
-        next: &IdlOpContractV2,
+        old: &IdlOpContract,
+        next: &IdlOpContract,
     ) -> Result<(), KernelErrorCode> {
         if next.contract_version <= old.contract_version {
             return Err(KernelErrorCode::StalePolicyEpoch);
@@ -169,10 +169,7 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
 
     /// Dynamically upgrade an existing contract (`contract_version` strictly monotonic; forbids
     /// silent privilege escalation: cannot lower `required_tier` or widen `effect_mask` bits).
-    pub fn upgrade_contract(
-        &mut self,
-        contract: IdlOpContractV2,
-    ) -> Result<usize, KernelErrorCode> {
+    pub fn upgrade_contract(&mut self, contract: IdlOpContract) -> Result<usize, KernelErrorCode> {
         contract.validate()?;
         for i in self.occupied.iter() {
             if self.hot_domain[i] == contract.domain_id
@@ -224,7 +221,7 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
 
     /// Format canonical Plan 9 service namespace mount URI: `kern.svc://<domain_id>/<verb>`.
     #[must_use]
-    pub fn format_plan9_mount_path(contract: &IdlOpContractV2, out: &mut [u8]) -> usize {
+    pub fn format_plan9_mount_path(contract: &IdlOpContract, out: &mut [u8]) -> usize {
         const PREFIX: &[u8] = b"kern.svc://";
         let mut pos = 0usize;
         let pn = PREFIX.len().min(out.len());
@@ -242,7 +239,7 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
     }
 
     #[must_use]
-    pub fn lookup_by_name(&self, name: &str) -> Option<&IdlOpContractV2> {
+    pub fn lookup_by_name(&self, name: &str) -> Option<&IdlOpContract> {
         let nb = name.as_bytes();
         let p4 = inline_prefix4(nb);
         let idx = self.name_index.lookup(nb, |i| {
@@ -254,7 +251,7 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
     }
 
     #[must_use]
-    pub fn lookup_by_id(&self, domain_id: u16, operation_id: u32) -> Option<&IdlOpContractV2> {
+    pub fn lookup_by_id(&self, domain_id: u16, operation_id: u32) -> Option<&IdlOpContract> {
         for i in self.occupied.iter() {
             if self.hot_domain[i] == domain_id && self.hot_op_id[i] == operation_id {
                 return self.slots[i].as_ref();
@@ -266,7 +263,7 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
     /// Zero-copy visitor over every registered contract.
     pub fn for_each_contract<F>(&self, mut f: F)
     where
-        F: FnMut(&IdlOpContractV2) -> bool,
+        F: FnMut(&IdlOpContract) -> bool,
     {
         for i in self.occupied.iter() {
             if let Some(c) = self.slots[i].as_ref()
@@ -285,7 +282,7 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         prefix: &str,
         mut f: F,
     ) where
-        F: FnMut(&IdlOpContractV2) -> bool,
+        F: FnMut(&IdlOpContract) -> bool,
     {
         let pbytes = prefix.as_bytes();
         let pmask = inline_prefix4_mask(pbytes.len());
@@ -314,7 +311,7 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         principal_max_tier: u8,
         held_rights_mask: u32,
         prefix: &str,
-        out: &mut [IdlOpContractV2],
+        out: &mut [IdlOpContract],
     ) -> usize {
         let mut matched = 0usize;
         self.for_each_scoped(principal_max_tier, held_rights_mask, prefix, |c| {
@@ -328,14 +325,14 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         matched
     }
 
-    /// Validate an incoming binary IDL wire call against its registered [`IdlOpContractV2`]:
+    /// Validate an incoming binary IDL wire call against its registered [`IdlOpContract`]:
     /// checks schema fingerprint, unknown fields, duplicate fields, type match, bounds, and required params.
     pub fn validate_wire_call(
         &self,
-        header: &IdlMessageHeaderV2,
+        header: &IdlMessageHeader,
         payload: &[u8],
         handles: &[NativeCapRef],
-    ) -> Result<&IdlOpContractV2, KernelErrorCode> {
+    ) -> Result<&IdlOpContract, KernelErrorCode> {
         let contract = self
             .lookup_by_id(header.domain_id, header.operation_id)
             .ok_or(KernelErrorCode::ToolNotFound)?;

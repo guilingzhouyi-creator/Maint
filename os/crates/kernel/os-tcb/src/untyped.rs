@@ -1,7 +1,7 @@
 //! Typed untyped memory (retype source) with monotonic allocation and conservation checks.
 
 use os_abi::error::KernelErrorCode;
-use os_abi::page_grant::UntypedDescV2;
+use os_abi::page_grant::UntypedDesc;
 
 /// One untyped memory region that can be retyped into kernel objects in fixed-size chunks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,7 +18,7 @@ pub struct UntypedRegion {
 
 impl UntypedRegion {
     /// Build a region from a canonical ABI descriptor, validating all invariants.
-    pub fn from_desc(desc: &UntypedDescV2, cap_generation: u32) -> Result<Self, KernelErrorCode> {
+    pub fn from_desc(desc: &UntypedDesc, cap_generation: u32) -> Result<Self, KernelErrorCode> {
         desc.validate()?;
         Ok(Self {
             region_id: desc.region_id,

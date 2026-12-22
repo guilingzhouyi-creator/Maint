@@ -6,19 +6,19 @@
 use core::hint::black_box;
 
 use os_abi::async_abi::{
-    ASYNC_SQE_FLAG_DOORBELL_COALESCE, AsyncCqeV2, AsyncEventKind, AsyncPriorityClass, AsyncSqeV2,
+    ASYNC_SQE_FLAG_DOORBELL_COALESCE, AsyncCqe, AsyncEventKind, AsyncPriorityClass, AsyncSqe,
 };
 use os_abi::catalog_view::CatalogProjectionView;
 use os_abi::color_abi::{ConsoleThemePreset, PAL_BG, PAL_FG, PAL_TOK_COMMAND};
 use os_abi::compositor_abi::{
     CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
-    SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2,
+    SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDesc,
 };
 use os_abi::constants::{
     DOMAIN_CONSOLE, DOMAIN_GOV, KERN_CAP_RIGHT_ALL, SVC_TIER_MAX, UI_PIXEL_FMT_BGRX8888,
 };
-use os_abi::display_abi::DirtyRectV2;
-use os_abi::pipeline_abi::UserSessionScopeV2;
+use os_abi::display_abi::DirtyRect;
+use os_abi::pipeline_abi::UserSessionScope;
 use os_console::console_history::ConsoleHistory;
 use os_console::{InteractiveConsole, StyledTokenSpan, compute_predictions, highlight_input_line};
 use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view};
@@ -102,7 +102,7 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
     // 69. Ring 0 KernelAsyncPort batch-16 SQE submit + inline complete + CQE drain
     let mut port: KernelAsyncPort<64> = KernelAsyncPort::new();
     let mut awheel: HierarchicalTimerWheel<64> = HierarchicalTimerWheel::new(100);
-    let sqe_template = AsyncSqeV2 {
+    let sqe_template = AsyncSqe {
         event_kind: AsyncEventKind::TIMER_ARM.0,
         priority_class: AsyncPriorityClass::InteractiveForeground as u8,
         domain_id: 5,
@@ -110,11 +110,11 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
         task_token: 77,
         deadline_or_arg0: 100,
         flags: ASYNC_SQE_FLAG_DOORBELL_COALESCE,
-        ..AsyncSqeV2::EMPTY
+        ..AsyncSqe::EMPTY
     }
     .seal();
     let sqes16 = [sqe_template; 16];
-    let mut cqes16 = [AsyncCqeV2::EMPTY; 16];
+    let mut cqes16 = [AsyncCqe::EMPTY; 16];
     out.push(measure_7_rounds(
         "ring0_kernel_async_port_batch16_submit_complete",
         50_000,
@@ -184,14 +184,14 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
 
     // 71. Ring 1 CompositorEngine Direct-Blit fastpath (16 dirty rects)
     let mut pipe: CompositorEngine<8> = CompositorEngine::new();
-    let l0 = SurfaceLayerDescV2 {
+    let l0 = SurfaceLayerDesc {
         magic: 0,
         abi_version: 0,
         z_layer: CompositorLayerKind::Layer0ClientFullscreen as u8,
         visible: 1,
         surface_id: 1,
         owner_domain_id: u32::from(DOMAIN_CONSOLE),
-        clip_rect: DirtyRectV2 {
+        clip_rect: DirtyRect {
             x: 0,
             y: 0,
             width: 1024,
@@ -211,16 +211,16 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
     pipe.scene_mut()
         .upsert_layer(l0)
         .map_err(|e| format!("l0: {e:?}"))?;
-    let mut rects16 = [DirtyRectV2::default(); 16];
+    let mut rects16 = [DirtyRect::default(); 16];
     for (i, r) in rects16.iter_mut().enumerate() {
-        *r = DirtyRectV2 {
+        *r = DirtyRect {
             x: 16,
             y: 12 + (i as u16) * 16,
             width: 320,
             height: 16,
         };
     }
-    let mut blits_out = [DirtyRectV2::default(); 32];
+    let mut blits_out = [DirtyRect::default(); 32];
     out.push(measure_7_rounds(
         "ring1_compositor_direct_blit_fastpath_16rects",
         200_000,
@@ -240,13 +240,13 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
     ));
 
     // 72. Ring 1 CompositorPipeline Layer 2 Trusted Approval occlusion subtraction
-    let occ = DirtyRectV2 {
+    let occ = DirtyRect {
         x: 256,
         y: 300,
         width: 512,
         height: 128,
     };
-    let l2 = SurfaceLayerDescV2 {
+    let l2 = SurfaceLayerDesc {
         z_layer: CompositorLayerKind::Layer2TrustedApproval as u8,
         surface_id: 2,
         owner_domain_id: u32::from(DOMAIN_GOV),
@@ -258,7 +258,7 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
     pipe.scene_mut()
         .upsert_layer(l2)
         .map_err(|e| format!("l2: {e:?}"))?;
-    let full_rect = [DirtyRectV2 {
+    let full_rect = [DirtyRect {
         x: 0,
         y: 0,
         width: 1024,
@@ -294,7 +294,7 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
     }
     let spans = [(0u8, 15u8), (0, 0)];
     let theme = os_gfx_raster::slate_dark_palette();
-    let mut r_out = [DirtyRectV2::default(); 4];
+    let mut r_out = [DirtyRect::default(); 4];
     out.push(measure_7_rounds(
         "ring1_compositor_glyph_8x16_soa_dirty_line",
         50_000,
@@ -414,7 +414,7 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
     // 76. Ring 2 InteractiveConsole ghost/ListView prediction + 0ms transient prompt fold
     let mut hist: ConsoleHistory<16> = ConsoleHistory::new();
     hist.record_redacted_head("storage.pool.inspect");
-    let scope = UserSessionScopeV2 {
+    let scope = UserSessionScope {
         principal_kind: 1,
         max_tier: SVC_TIER_MAX,
         session_id: 1,
@@ -424,7 +424,7 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
         max_mem_pages: 1024,
         max_concurrent_jobs: 8,
         focus_window_id: 1,
-        ..UserSessionScopeV2::empty()
+        ..UserSessionScope::empty()
     }
     .seal();
     let mut console = InteractiveConsole::<80, 24, 1920>::new(

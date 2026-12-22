@@ -8,8 +8,8 @@
 
 use os_abi::error::KernelErrorCode;
 use os_abi::pointer_abi::{
-    INPUT_CAP_ALL, MultiPointerMode, PTR_FLAG_COALESCED, PTR_FLAG_RELATIVE, PointerEventKind,
-    PointerEventV2, PointerSeatRole,
+    INPUT_CAP_ALL, MultiPointerMode, PTR_FLAG_COALESCED, PTR_FLAG_RELATIVE, PointerEvent,
+    PointerEventKind, PointerSeatRole,
 };
 
 use crate::pointer_fsm::PointerSample;
@@ -138,7 +138,7 @@ impl<const MAX_MICE: usize> DualPointerArbitrator<MAX_MICE> {
         bus_kind: u8,
         cap_flags: u32,
         focus_generation: u64,
-    ) -> Result<PointerEventV2, KernelErrorCode> {
+    ) -> Result<PointerEvent, KernelErrorCode> {
         if device_uid == 0 || (cap_flags & !INPUT_CAP_ALL) != 0 {
             return Err(KernelErrorCode::InvalidField);
         }
@@ -164,7 +164,7 @@ impl<const MAX_MICE: usize> DualPointerArbitrator<MAX_MICE> {
             fault_count: 0,
         };
         self.active_count += 1;
-        Ok(PointerEventV2::new(
+        Ok(PointerEvent::new(
             PointerEventKind::DeviceAttach,
             0,
             device_uid,
@@ -185,7 +185,7 @@ impl<const MAX_MICE: usize> DualPointerArbitrator<MAX_MICE> {
         device_uid: u32,
         faulted: bool,
         focus_generation: u64,
-    ) -> Option<PointerEventV2> {
+    ) -> Option<PointerEvent> {
         let idx = self
             .slots
             .iter()
@@ -197,7 +197,7 @@ impl<const MAX_MICE: usize> DualPointerArbitrator<MAX_MICE> {
             self.slots[idx].fault_count = self.slots[idx].fault_count.saturating_add(1);
         }
         self.active_count = self.active_count.saturating_sub(1);
-        Some(PointerEventV2::new(
+        Some(PointerEvent::new(
             PointerEventKind::DeviceDetach,
             0,
             device_uid,
@@ -212,13 +212,13 @@ impl<const MAX_MICE: usize> DualPointerArbitrator<MAX_MICE> {
         ))
     }
 
-    /// Ingest one normalized [`PointerSample`] from `device_uid` and emit a validated [`PointerEventV2`].
+    /// Ingest one normalized [`PointerSample`] from `device_uid` and emit a validated [`PointerEvent`].
     pub fn ingest_sample(
         &mut self,
         device_uid: u32,
         sample: PointerSample,
         focus_generation: u64,
-    ) -> Result<PointerEventV2, KernelErrorCode> {
+    ) -> Result<PointerEvent, KernelErrorCode> {
         let Some(slot) = self
             .slots
             .iter_mut()
@@ -246,7 +246,7 @@ impl<const MAX_MICE: usize> DualPointerArbitrator<MAX_MICE> {
             MultiPointerMode::IndependentDual => slot.pointer_slot,
         };
         self.total_events = self.total_events.saturating_add(1);
-        Ok(PointerEventV2::new(
+        Ok(PointerEvent::new(
             kind,
             PTR_FLAG_RELATIVE,
             device_uid,
@@ -265,9 +265,9 @@ impl<const MAX_MICE: usize> DualPointerArbitrator<MAX_MICE> {
     /// to prevent burst queue overflow while preserving exact net vertical/horizontal wheel totals.
     pub fn push_coalesced(
         &mut self,
-        batch: &mut [PointerEventV2],
+        batch: &mut [PointerEvent],
         len: &mut usize,
-        ev: PointerEventV2,
+        ev: PointerEvent,
     ) -> bool {
         if ev.event_kind == PointerEventKind::Wheel as u8 && *len > 0 {
             let prev = &mut batch[*len - 1];

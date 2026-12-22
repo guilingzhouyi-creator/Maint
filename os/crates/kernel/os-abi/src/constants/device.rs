@@ -26,7 +26,7 @@ pub const SVC_UNIT_KIND_DRIVER: u16 = 3;
 pub const SVC_UNIT_KIND_RESCUE: u16 = 4;
 pub const SVC_UNIT_KIND_EXT_BASE: u16 = 0x8000;
 
-/// Declarative driver match predicate bitmask (`DriverMatchRuleV2::match_mask`).
+/// Declarative driver match predicate bitmask (`DriverMatchRule::match_mask`).
 pub const SVC_MATCH_BUS: u16 = 1 << 0;
 pub const SVC_MATCH_VENDOR: u16 = 1 << 1;
 pub const SVC_MATCH_DEVICE: u16 = 1 << 2;
@@ -37,7 +37,7 @@ pub const SVC_MATCH_COMPAT_HASH: u16 = 1 << 6;
 pub const SVC_MATCH_REQUIRE_ACS: u16 = 1 << 7;
 pub const SVC_MATCH_ALL: u16 = 0x00FF;
 
-/// Hardware device descriptor flags (`DeviceDescV2::flags`).
+/// Hardware device descriptor flags (`DeviceDesc::flags`).
 pub const SVC_DEV_FLAG_ACS_ISOLATED: u16 = 1 << 0;
 pub const SVC_DEV_FLAG_MSIX_CAPABLE: u16 = 1 << 1;
 pub const SVC_DEV_FLAG_IOMMU_PROTECTED: u16 = 1 << 2;
@@ -46,18 +46,18 @@ pub const SVC_DEV_FLAG_PASID_CAPABLE: u16 = 1 << 4;
 pub const SVC_DEV_FLAG_SRIOV_CAPABLE: u16 = 1 << 5;
 pub const SVC_DEV_FLAG_ALL: u16 = 0x003F;
 
-/// Ring 0 <-> Ring 1 driver data-plane passthrough modes (`DriverPassthroughGrantV2::mode`).
+/// Ring 0 <-> Ring 1 driver data-plane passthrough modes (`DriverPassthroughGrant::mode`).
 pub const SVC_PASSTHROUGH_MODE_ZERO_SYSCALL_DOORBELL: u8 = 1;
 pub const SVC_PASSTHROUGH_MODE_PREAUTH_BATCH: u8 = 2;
 pub const SVC_PASSTHROUGH_MODE_KERNEL_MEDIATED: u8 = 3;
 
-/// Driver passthrough grant flags (`DriverPassthroughGrantV2::flags`).
+/// Driver passthrough grant flags (`DriverPassthroughGrant::flags`).
 pub const SVC_PASSTHROUGH_FLAG_PRE_PINNED_IOVA: u16 = 1 << 0;
 pub const SVC_PASSTHROUGH_FLAG_FENCE_ENABLED: u16 = 1 << 1;
 pub const SVC_PASSTHROUGH_FLAG_PASID_BOUND: u16 = 1 << 2;
 pub const SVC_PASSTHROUGH_FLAG_ALL: u16 = 0x0007;
 
-/// Deterministic governance admission deny reason codes (`DeviceAdmissionVerdictV2::deny_reason`).
+/// Deterministic governance admission deny reason codes (`DeviceAdmissionVerdict::deny_reason`).
 pub const SVC_DENY_REASON_NONE: u8 = 0;
 pub const SVC_DENY_REASON_NO_POLICY_RULE: u8 = 1;
 pub const SVC_DENY_REASON_ACS_REQUIRED: u8 = 2;

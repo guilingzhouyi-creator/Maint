@@ -8,7 +8,7 @@
 use os_abi::bitset_pool::{BitSet4096, GenHandle};
 use os_abi::error::KernelErrorCode;
 use os_abi::state_machine::THREAD_FSM;
-use os_abi::thread_abi::{SchedBandV2, TaskPlacementClass, ThreadSpawnDescV2, ThreadStateV2};
+use os_abi::thread_abi::{SchedBand, TaskPlacementClass, ThreadSpawnDesc, ThreadState};
 
 /// Hot 32-byte per-thread dispatch & QSBR state (`2` entries per 64-byte cache line).
 #[repr(C, align(32))]
@@ -49,9 +49,9 @@ impl HotTcbState {
             home_cpu: 0,
             prio: 0,
             nice_idx: 20,
-            state: ThreadStateV2::Free as u8,
+            state: ThreadState::Free as u8,
             placement_class: TaskPlacementClass::ThroughputCompute as u8,
-            sched_band: SchedBandV2::FairEevdf as u8,
+            sched_band: SchedBand::FairEevdf as u8,
             flags: 0,
             _pad: 0,
         }
@@ -178,7 +178,7 @@ impl<const MAX_THREADS: usize> ThreadArena<MAX_THREADS> {
     }
 
     /// Spawn a new thread in `O(1)` (`Free -> Ready` validated by `THREAD_FSM`).
-    pub fn spawn(&mut self, desc: &ThreadSpawnDescV2) -> Result<GenHandle, KernelErrorCode> {
+    pub fn spawn(&mut self, desc: &ThreadSpawnDesc) -> Result<GenHandle, KernelErrorCode> {
         desc.validate()?;
         let idx = self
             .free_bits
@@ -187,7 +187,7 @@ impl<const MAX_THREADS: usize> ThreadArena<MAX_THREADS> {
         if idx >= MAX_THREADS {
             return Err(KernelErrorCode::QuotaExceeded);
         }
-        let next_state = THREAD_FSM.transition(self.hot[idx].state, ThreadStateV2::Ready as u8)?;
+        let next_state = THREAD_FSM.transition(self.hot[idx].state, ThreadState::Ready as u8)?;
         let generation = self.hot[idx].generation;
         let _ = self.live_bits.set(idx);
         self.live_count += 1;
@@ -235,7 +235,7 @@ impl<const MAX_THREADS: usize> ThreadArena<MAX_THREADS> {
     pub fn transition(
         &mut self,
         handle: GenHandle,
-        to: ThreadStateV2,
+        to: ThreadState,
     ) -> Result<(), KernelErrorCode> {
         let idx = self.resolve_idx(handle)?;
         let next = THREAD_FSM.transition(self.hot[idx].state, to as u8)?;
@@ -286,7 +286,7 @@ impl<const MAX_THREADS: usize> ThreadArena<MAX_THREADS> {
         exit_code: i32,
     ) -> Result<(), KernelErrorCode> {
         let idx = self.resolve_idx(handle)?;
-        let next = THREAD_FSM.transition(self.hot[idx].state, ThreadStateV2::Draining as u8)?;
+        let next = THREAD_FSM.transition(self.hot[idx].state, ThreadState::Draining as u8)?;
         self.hot[idx].state = next;
         self.hot[idx].retire_epoch = retire_epoch;
         self.cold[idx].exit_code = exit_code;
@@ -314,7 +314,7 @@ impl<const MAX_THREADS: usize> ThreadArena<MAX_THREADS> {
                 && self.cold[idx].owner_gen == owner_gen
                 && !self.draining_bits.contains(idx)
                 && let Ok(next) =
-                    THREAD_FSM.transition(self.hot[idx].state, ThreadStateV2::Draining as u8)
+                    THREAD_FSM.transition(self.hot[idx].state, ThreadState::Draining as u8)
             {
                 self.hot[idx].state = next;
                 self.hot[idx].retire_epoch = retire_epoch;
@@ -341,8 +341,7 @@ impl<const MAX_THREADS: usize> ThreadArena<MAX_THREADS> {
             if self.hot[idx].retire_epoch > min_active_epoch {
                 continue;
             }
-            let Ok(zombie) =
-                THREAD_FSM.transition(self.hot[idx].state, ThreadStateV2::Zombie as u8)
+            let Ok(zombie) = THREAD_FSM.transition(self.hot[idx].state, ThreadState::Zombie as u8)
             else {
                 continue;
             };
@@ -371,8 +370,8 @@ impl<const MAX_THREADS: usize> ThreadArena<MAX_THREADS> {
             match self.hot[idx].generation.checked_add(1) {
                 Some(next_gen) => {
                     let free_state = THREAD_FSM
-                        .transition(zombie, ThreadStateV2::Free as u8)
-                        .unwrap_or(ThreadStateV2::Free as u8);
+                        .transition(zombie, ThreadState::Free as u8)
+                        .unwrap_or(ThreadState::Free as u8);
                     self.hot[idx] = HotTcbState::empty(idx as u16);
                     self.hot[idx].generation = next_gen;
                     self.hot[idx].state = free_state;
@@ -380,8 +379,8 @@ impl<const MAX_THREADS: usize> ThreadArena<MAX_THREADS> {
                 }
                 None => {
                     let retired_state = THREAD_FSM
-                        .transition(zombie, ThreadStateV2::Retired as u8)
-                        .unwrap_or(ThreadStateV2::Retired as u8);
+                        .transition(zombie, ThreadState::Retired as u8)
+                        .unwrap_or(ThreadState::Retired as u8);
                     self.hot[idx] = HotTcbState::empty(idx as u16);
                     self.hot[idx].generation = u32::MAX;
                     self.hot[idx].state = retired_state;

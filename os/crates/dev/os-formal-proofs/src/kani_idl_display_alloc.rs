@@ -8,13 +8,12 @@ use os_abi::constants::{
     IDL_EFFECT_ALL, IDL_MAX_DEPTH, IDL_MSG_FLAG_REQUEST, KERN_CAP_RIGHT_READ, KERN_OBJ_DEVICE,
     KEY_ENTER, SVC_APPROVAL_ARM_DELAY_TICKS, UI_PIXEL_FMT_BGRX8888,
 };
-use os_abi::display_abi::{DirtyRectV2, DisplaySurfaceGrantV2};
+use os_abi::display_abi::{DirtyRect, DisplaySurfaceGrant};
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{
-    IdlEffectMask, IdlMessageHeaderV2, IdlOpContractV2, IdlPrimitiveType, IdlWireReader,
-    IdlWireWriter,
+    IdlEffectMask, IdlMessageHeader, IdlOpContract, IdlPrimitiveType, IdlWireReader, IdlWireWriter,
 };
-use os_abi::input_abi::{KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2};
+use os_abi::input_abi::{KeyAction, KeyCode, KeyEvent, KeyModifiers};
 use os_abi::native_bus::{ApprovalAuthority, NativeCapRef};
 use os_alloc::{
     ArenaTag, BoundedMockTreasury, SIZE_CLASS_BYTES, ShardedSlabCore, size_to_class_idx,
@@ -45,7 +44,7 @@ fn stub_idl_crc32c(bytes: &[u8]) -> u32 {
     h
 }
 
-// 1. Sealed IdlMessageHeaderV2 rejects arbitrary single-bit tamper in CRC32C / magic / version.
+// 1. Sealed IdlMessageHeader rejects arbitrary single-bit tamper in CRC32C / magic / version.
 #[kani::proof]
 #[kani::unwind(34)]
 #[kani::stub(os_abi::codec::crc32c_abi, stub_idl_crc32c)]
@@ -55,7 +54,7 @@ pub fn proof_idl_header_seal_tamper_fails_closed() {
     let flip: u32 = kani::any();
     kani::assume(domain_id != 0 && op_id != 0 && flip != 0);
 
-    let hdr = IdlMessageHeaderV2 {
+    let hdr = IdlMessageHeader {
         magic: 0,
         abi_version: 0,
         flags: IDL_MSG_FLAG_REQUEST,
@@ -83,7 +82,7 @@ pub fn proof_idl_header_seal_tamper_fails_closed() {
 pub fn proof_idl_wire_depth_cap_enforced() {
     let depth: u8 = kani::any();
     kani::assume(depth > IDL_MAX_DEPTH);
-    let hdr = IdlMessageHeaderV2 {
+    let hdr = IdlMessageHeader {
         magic: 0,
         abi_version: 0,
         flags: IDL_MSG_FLAG_REQUEST,
@@ -118,7 +117,7 @@ pub fn proof_idl_wire_handle_oob_fail_closed() {
     let mut w = IdlWireWriter::new(&mut buf);
     assert!(w.write_cap_handle(1, cap).is_ok());
     let len = w.bytes_written();
-    let hdr = IdlMessageHeaderV2 {
+    let hdr = IdlMessageHeader {
         magic: 0,
         abi_version: 0,
         flags: IDL_MSG_FLAG_REQUEST,
@@ -138,13 +137,13 @@ pub fn proof_idl_wire_handle_oob_fail_closed() {
     assert!(ok_r.is_ok());
 }
 
-// 4. IdlOpContractV2 fails closed on ANY unknown critical effect bit outside `IDL_EFFECT_ALL`.
+// 4. IdlOpContract fails closed on ANY unknown critical effect bit outside `IDL_EFFECT_ALL`.
 #[kani::proof]
 #[kani::unwind(12)]
 pub fn proof_idl_contract_unknown_critical_effect_rejected() {
     let raw_bits: u32 = kani::any();
     kani::assume((raw_bits & !IDL_EFFECT_ALL) != 0);
-    let mut c = IdlOpContractV2::empty();
+    let mut c = IdlOpContract::empty();
     c.domain_id = 1;
     c.operation_id = 0x0101;
     c.contract_version = 1;
@@ -166,7 +165,7 @@ pub fn proof_idl_wire_truncated_payload_rejected() {
     let mut w = IdlWireWriter::new(&mut buf);
     assert!(w.write_scalar(1, IdlPrimitiveType::U64, val).is_ok());
     let len = w.bytes_written();
-    let hdr = IdlMessageHeaderV2 {
+    let hdr = IdlMessageHeader {
         magic: 0,
         abi_version: 0,
         flags: IDL_MSG_FLAG_REQUEST,
@@ -291,13 +290,13 @@ pub fn proof_display_dirty_rect_coalescer_stays_in_bounds() {
     let w: u16 = 1024;
     let h: u16 = 768;
     let mut coal = DamageCoalescer::<4>::new(w, h);
-    let r1 = DirtyRectV2 {
+    let r1 = DirtyRect {
         x: kani::any(),
         y: kani::any(),
         width: kani::any(),
         height: kani::any(),
     };
-    let r2 = DirtyRectV2 {
+    let r2 = DirtyRect {
         x: kani::any(),
         y: kani::any(),
         width: kani::any(),
@@ -312,7 +311,7 @@ pub fn proof_display_dirty_rect_coalescer_stays_in_bounds() {
     }
 }
 
-// 12. DisplaySurfaceGrantV2 fails closed on stride < width or CRC tamper.
+// 12. DisplaySurfaceGrant fails closed on stride < width or CRC tamper.
 #[kani::proof]
 #[kani::unwind(64)]
 #[kani::stub(os_abi::codec::crc32c_abi, stub_idl_crc32c)]
@@ -321,7 +320,7 @@ pub fn proof_display_surface_grant_seal_and_bounds_check() {
     let stride: u32 = kani::any();
     kani::assume(width >= 1 && width <= 4096);
     kani::assume(stride < width);
-    let grant = DisplaySurfaceGrantV2 {
+    let grant = DisplaySurfaceGrant {
         magic: 0,
         abi_version: 0,
         pixel_format: UI_PIXEL_FMT_BGRX8888,
@@ -365,10 +364,10 @@ pub fn proof_input_scancode_fsm_bounded_recovery() {
 pub fn proof_input_focus_router_monotonic_generation() {
     let mut router = InputFocusRouter::<4>::new();
     let g0 = router.focus_generation();
-    let ev = KeyEventV2::new(
-        KeyCodeV2(KEY_ENTER),
-        KeyActionV2::Press,
-        KeyModifiersV2(0),
+    let ev = KeyEvent::new(
+        KeyCode(KEY_ENTER),
+        KeyAction::Press,
+        KeyModifiers(0),
         u32::from(b'\n'),
         g0,
         1,
@@ -417,10 +416,10 @@ pub fn proof_console_approval_overlay_anti_stale_enter() {
     // Any stale focus_generation MUST be rejected.
     let stale_gen: u64 = kani::any();
     kani::assume(stale_gen != 5);
-    let ev_stale = KeyEventV2::new(
-        KeyCodeV2(30),
-        KeyActionV2::Press,
-        KeyModifiersV2(0),
+    let ev_stale = KeyEvent::new(
+        KeyCode(30),
+        KeyAction::Press,
+        KeyModifiers(0),
         u32::from(b'a'),
         stale_gen,
         open_tick + SVC_APPROVAL_ARM_DELAY_TICKS + 1,
@@ -435,10 +434,10 @@ pub fn proof_console_approval_overlay_anti_stale_enter() {
     );
 
     // Enter key on live focus_generation after arming delay MUST STILL be forbidden.
-    let ev_enter = KeyEventV2::new(
-        KeyCodeV2(KEY_ENTER),
-        KeyActionV2::Press,
-        KeyModifiersV2(0),
+    let ev_enter = KeyEvent::new(
+        KeyCode(KEY_ENTER),
+        KeyAction::Press,
+        KeyModifiers(0),
         u32::from(b'\n'),
         5,
         open_tick + SVC_APPROVAL_ARM_DELAY_TICKS + 1,

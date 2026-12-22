@@ -3,8 +3,8 @@
 
 use os_abi::Ring0ClientPort;
 use os_abi::arch_port::{ArchPort, AsidPoolId, FrameId, IommuDomainId, PagePerms, VSpaceId};
-use os_abi::boot_info::KernelBootInfoV2;
-use os_abi::bus_frame::OperationManifestV2;
+use os_abi::boot_info::KernelBootInfo;
+use os_abi::bus_frame::OperationManifest;
 use os_abi::codec::crc32c_abi;
 use os_abi::constants::{
     ABI_BOOT_MAGIC, ABI_NATIVE_INLINE_PAYLOAD_MAX, ABI_PAGE_SHIFT_4K, ABI_VERSION, DOMAIN_VFS,
@@ -16,10 +16,10 @@ use os_abi::constants::{
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::{ApprovalAuthority, FrontendKind, NativePrincipalRole};
-use os_abi::policy::{PrincipalCeilingV2, StaticNamespaceBindingV2, StaticUriPrefixV2};
-use os_abi::policy_desc::StaticPolicyDescV2;
-use os_abi::uri::CanonicalUriV2;
-use os_abi::{BootRingTableV2, MemoryMapEntryV2};
+use os_abi::policy::{PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
+use os_abi::policy_desc::StaticPolicyDesc;
+use os_abi::uri::CanonicalUri;
+use os_abi::{BootRingTable, MemoryMapEntry};
 mod common;
 use common::InMemoryApprovalChannel;
 use os_mcp_bridge::KernelMcpBridge;
@@ -140,12 +140,12 @@ impl ArchPort for TestArch {
     }
 }
 
-fn prefix(raw: &str) -> Result<StaticUriPrefixV2, KernelErrorCode> {
-    StaticUriPrefixV2::from_canonical(&CanonicalUriV2::from_raw(raw)?)
+fn prefix(raw: &str) -> Result<StaticUriPrefix, KernelErrorCode> {
+    StaticUriPrefix::from_canonical(&CanonicalUri::from_raw(raw)?)
 }
 
-fn policy_desc() -> Result<StaticPolicyDescV2, KernelErrorCode> {
-    let mut desc = StaticPolicyDescV2::zeroed();
+fn policy_desc() -> Result<StaticPolicyDesc, KernelErrorCode> {
+    let mut desc = StaticPolicyDesc::zeroed();
     desc.deny_agent_subprocesses = 1;
     desc.fail_closed_ledger = 1;
     desc.default_permit_ttl_secs = 30;
@@ -159,7 +159,7 @@ fn policy_desc() -> Result<StaticPolicyDescV2, KernelErrorCode> {
     desc.allowed_count = 1;
     desc.allowed_mutation_prefixes[0] = prefix("kern.vfs://workspace")?;
     desc.ceiling_count = 1;
-    desc.ceilings[0] = PrincipalCeilingV2 {
+    desc.ceilings[0] = PrincipalCeiling {
         kind: SVC_PRINCIPAL_AI_AGENT,
         max_tier: SVC_TIER_MAX,
         require_elicitation_for_t2: 1,
@@ -171,7 +171,7 @@ fn policy_desc() -> Result<StaticPolicyDescV2, KernelErrorCode> {
         reserved: 0,
     };
     desc.binding_count = 1;
-    desc.bindings[0] = StaticNamespaceBindingV2 {
+    desc.bindings[0] = StaticNamespaceBinding {
         mount_prefix: prefix("kern.vfs://workspace")?,
         provider_scheme: prefix("kern.vfs://")?,
         target_root: prefix("kern.vfs://workspace")?,
@@ -182,8 +182,8 @@ fn policy_desc() -> Result<StaticPolicyDescV2, KernelErrorCode> {
     Ok(desc)
 }
 
-fn boot_info() -> KernelBootInfoV2 {
-    let mut boot = KernelBootInfoV2 {
+fn boot_info() -> KernelBootInfo {
+    let mut boot = KernelBootInfo {
         magic: ABI_BOOT_MAGIC,
         abi_version: ABI_VERSION,
         arch_id: KERN_ARCH_X86_64,
@@ -205,8 +205,8 @@ fn boot_info() -> KernelBootInfoV2 {
         root_cnode_guard_bits: 0,
         boot_ring_count: 1,
         entropy_seed: [0x11; 32],
-        mem_map_entry_size: core::mem::size_of::<MemoryMapEntryV2>() as u16,
-        boot_ring_entry_size: core::mem::size_of::<BootRingTableV2>() as u16,
+        mem_map_entry_size: core::mem::size_of::<MemoryMapEntry>() as u16,
+        boot_ring_entry_size: core::mem::size_of::<BootRingTable>() as u16,
         reserved1: 0,
         kernel_cmd_ring_phys: 0x7000,
         kernel_cmd_ring_len: 64,
@@ -223,8 +223,8 @@ fn boot_info() -> KernelBootInfoV2 {
     boot
 }
 
-fn make_manifest(tool_id: u32, tier: u8, flags: u16) -> OperationManifestV2 {
-    let mut m = OperationManifestV2 {
+fn make_manifest(tool_id: u32, tier: u8, flags: u16) -> OperationManifest {
+    let mut m = OperationManifest {
         tool_id,
         domain_id: DOMAIN_VFS,
         required_tier: tier,
@@ -243,8 +243,8 @@ fn make_manifest(tool_id: u32, tier: u8, flags: u16) -> OperationManifestV2 {
     m
 }
 
-fn all_manifests() -> &'static [OperationManifestV2] {
-    static MANIFESTS: std::sync::OnceLock<[OperationManifestV2; 3]> = std::sync::OnceLock::new();
+fn all_manifests() -> &'static [OperationManifest] {
+    static MANIFESTS: std::sync::OnceLock<[OperationManifest; 3]> = std::sync::OnceLock::new();
     MANIFESTS
         .get_or_init(|| {
             [
@@ -375,14 +375,14 @@ fn bridge_to_tcb_end_to_end_t0_audit_cancel_and_approval_isolation() {
     let mut gate_state: KernelState<TestArch, 32, 32, 8> = expect_ok(
         KernelState::from_boot_info(
             &boot_info(),
-            policy_desc().unwrap_or_else(|_| StaticPolicyDescV2::zeroed()),
+            policy_desc().unwrap_or_else(|_| StaticPolicyDesc::zeroed()),
             manifests,
             TestArch,
             777,
         ),
         "gate state",
     );
-    let Ok(target) = CanonicalUriV2::from_raw("kern.vfs://workspace/b.log") else {
+    let Ok(target) = CanonicalUri::from_raw("kern.vfs://workspace/b.log") else {
         return;
     };
     let req = GateRequest {
@@ -424,17 +424,17 @@ fn bridge_to_tcb_end_to_end_t0_audit_cancel_and_approval_isolation() {
 
 #[test]
 fn trace5_differential_equivalence_native_ring1_vs_mcp_bridge_and_real_approval() {
-    use os_abi::bus_payload::encode_args_tlv_v2;
+    use os_abi::bus_payload::encode_args_tlv;
     use os_abi::native_bus::{
         ApprovalAuthority, FrontendKind, NativeCapRef, NativeOpKind, NativePrincipalRole,
-        NativeRequestV2, OperationPhase,
+        NativeRequest, OperationPhase,
     };
     use os_console::user_iface::Ring2Session;
     use os_mcp_bridge::{ApprovalTemplate, KernelApprovalSink, PortApprovalSink};
     use os_tcb::cspace::{CapEntry, NO_CAP};
     use os_tcb::dispatch_native::args_sha256;
     use os_tcb::endpoint_ctx::{EndpointRole, RegisteredEndpoint};
-    use os_wire_proto::{ApprovalDecisionKind, ApprovalDecisionV2};
+    use os_wire_proto::{ApprovalDecision, ApprovalDecisionKind};
 
     let manifests = all_manifests();
     // Side A: MCP Bridge over real KernelState.
@@ -517,12 +517,9 @@ fn trace5_differential_equivalence_native_ring1_vs_mcp_bridge_and_real_approval(
     assert!(!mcp_ok.contains("nonce"));
 
     let mut tlv = [0u8; ABI_NATIVE_INLINE_PAYLOAD_MAX];
-    let tlv_len = expect_ok(encode_args_tlv_v2(&[(1, b"stat")], &mut tlv), "tlv");
-    let target_ok = expect_ok(
-        CanonicalUriV2::from_raw("kern.vfs://workspace/a.log"),
-        "uri",
-    );
-    let native_req = NativeRequestV2 {
+    let tlv_len = expect_ok(encode_args_tlv(&[(1, b"stat")], &mut tlv), "tlv");
+    let target_ok = expect_ok(CanonicalUri::from_raw("kern.vfs://workspace/a.log"), "uri");
+    let native_req = NativeRequest {
         domain_id: DOMAIN_VFS,
         operation_id: OP_VFS_STAT,
         op_kind: NativeOpKind::Read,
@@ -584,10 +581,10 @@ fn trace5_differential_equivalence_native_ring1_vs_mcp_bridge_and_real_approval(
         object_kind: KERN_OBJ_DEVICE,
     };
     let prot_uri = expect_ok(
-        CanonicalUriV2::from_raw("kern.vfs://system/kernel.elf"),
+        CanonicalUri::from_raw("kern.vfs://system/kernel.elf"),
         "uri",
     );
-    let native_prot_req = NativeRequestV2 {
+    let native_prot_req = NativeRequest {
         operation_id: OP_VFS_DELETE,
         op_kind: NativeOpKind::Execute,
         idempotency_key: 99,
@@ -602,11 +599,8 @@ fn trace5_differential_equivalence_native_ring1_vs_mcp_bridge_and_real_approval(
         Err(KernelErrorCode::NamespaceDenied)
     );
 
-    // 3. Real single-KernelState 184B ElicitationRespondPayloadV2 through PortApprovalSink!
-    let target_clean = expect_ok(
-        CanonicalUriV2::from_raw("kern.vfs://workspace/c.log"),
-        "uri",
-    );
+    // 3. Real single-KernelState 184B ElicitationRespondPayload through PortApprovalSink!
+    let target_clean = expect_ok(CanonicalUri::from_raw("kern.vfs://workspace/c.log"), "uri");
     let args_hash = args_sha256(&tlv[..tlv_len]);
     let uri_hash = target_clean.sha256();
     let aid = expect_ok(
@@ -654,7 +648,7 @@ fn trace5_differential_equivalence_native_ring1_vs_mcp_bridge_and_real_approval(
         }
     }
     let mut sink = PortApprovalSink::new(BorrowPort(&mut bridge.kernel_port.0), 777);
-    let decision = ApprovalDecisionV2 {
+    let decision = ApprovalDecision {
         approval_id: aid,
         decision: ApprovalDecisionKind::Approve,
         decision_tick: 1_005,

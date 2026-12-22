@@ -376,7 +376,7 @@ fn check_no_cross_layer_duplication(
                     continue;
                 }
                 let code = t.split("//").next().unwrap_or("");
-                if !rel.ends_with("os-abi/src/shared_epoch.rs")
+                if !rel.ends_with("os-abi/src/sync/shared_epoch.rs")
                     && code.contains("struct SharedEpochTracker")
                 {
                     out.push(GateViolation {
@@ -394,17 +394,17 @@ fn check_no_cross_layer_duplication(
                         message: "Retired duplicate `struct SmpScheduler` forbidden; use `TopologySmpScheduler`.".to_owned(),
                     });
                 }
-                if !rel.ends_with("os-abi/src/display_geom.rs")
+                if !rel.ends_with("os-abi/src/display/display_geom.rs")
                     && (code.contains("fn encode_pixel(") || code.contains("fn encode_pixel_rgb("))
                 {
                     out.push(GateViolation {
                         code: "OS_NO_CROSS_LAYER_DUPLICATION",
                         file: rel.clone(),
                         line: idx + 1,
-                        message: "Duplicate pixel encoder forbidden; reuse `os_abi::display_geom::encode_pixel_v2`.".to_owned(),
+                        message: "Duplicate pixel encoder forbidden; reuse `os_abi::display_geom::encode_pixel`.".to_owned(),
                     });
                 }
-                if !rel.ends_with("os-abi/src/codec.rs")
+                if !rel.ends_with("os-abi/src/codec/crc32c.rs")
                     && (code.contains("fn wrap_idx(") || code.contains("fn wrap_e("))
                 {
                     out.push(GateViolation {

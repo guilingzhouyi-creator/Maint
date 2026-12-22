@@ -3,15 +3,15 @@
 
 use os_abi::constants::IDL_MSG_FLAG_PREVIEW;
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlCellV2, IdlColumnDescV2, IdlResultTableV2};
+use os_abi::idl::{IdlCell, IdlColumnDesc, IdlResultTable};
 use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm};
 
 use crate::idl_registry::IdlSchemaRegistry;
 use crate::route_table::RouteTable;
-pub use crate::route_table::{WorkspaceDepSpec, WorkspaceManifestV2};
+pub use crate::route_table::{WorkspaceDepSpec, WorkspaceManifest};
 
 /// Compact zero-heap outcome of executing one Ring 1 service operation or T2 action.
-/// Structured tables are written directly into caller-owned `&mut IdlResultTableV2` (zero 7.8 KB copy).
+/// Structured tables are written directly into caller-owned `&mut IdlResultTable` (zero 7.8 KB copy).
 // ALLOW_REASON: `#![no_std]` zero-heap 128 B inline reply status cannot be boxed; TableWritten has 0 payload.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,7 +107,7 @@ pub trait QueryProviderPort {
     fn query(
         &self,
         ctx: &QueryContext<'_>,
-        out: &mut IdlResultTableV2,
+        out: &mut IdlResultTable,
     ) -> Result<bool, KernelErrorCode>;
 }
 
@@ -117,7 +117,7 @@ pub trait ServiceHandlerPort {
     fn handle(
         &mut self,
         ctx: &HandlerContext<'_>,
-        out_table: &mut IdlResultTableV2,
+        out_table: &mut IdlResultTable,
     ) -> Result<Option<ServiceDispatchOutcome>, KernelErrorCode>;
 }
 
@@ -133,11 +133,11 @@ pub trait T2ActionExecutorPort {
 
 /// Helper building a canonical 3-column `METRIC | VALUE | DOMAIN` table.
 #[must_use]
-pub fn init_kv_table(title: &str) -> IdlResultTableV2 {
-    let mut t = IdlResultTableV2::new(title);
-    let _ = t.add_column(IdlColumnDescV2::new("METRIC", 22));
-    let _ = t.add_column(IdlColumnDescV2::new("VALUE", 16));
-    let _ = t.add_column(IdlColumnDescV2::new("DOMAIN", 14));
+pub fn init_kv_table(title: &str) -> IdlResultTable {
+    let mut t = IdlResultTable::new(title);
+    let _ = t.add_column(IdlColumnDesc::new("METRIC", 22));
+    let _ = t.add_column(IdlColumnDesc::new("VALUE", 16));
+    let _ = t.add_column(IdlColumnDesc::new("DOMAIN", 14));
     t
 }
 
@@ -147,13 +147,13 @@ pub fn build_scoped_idl_list_table_into<const CAP: usize>(
     registry: &IdlSchemaRegistry<CAP>,
     principal_max_tier: u8,
     held_rights_mask: u32,
-    out: &mut IdlResultTableV2,
+    out: &mut IdlResultTable,
 ) {
     out.reset_with_title_bytes(b"CAPABILITY-SCOPED NATIVE IDL COMMANDS");
-    let _ = out.add_column(IdlColumnDescV2::new("VERB", 24));
-    let _ = out.add_column(IdlColumnDescV2::new("TIER", 5));
-    let _ = out.add_column(IdlColumnDescV2::new("DOMAIN", 7));
-    let _ = out.add_column(IdlColumnDescV2::new("SUMMARY", 32));
+    let _ = out.add_column(IdlColumnDesc::new("VERB", 24));
+    let _ = out.add_column(IdlColumnDesc::new("TIER", 5));
+    let _ = out.add_column(IdlColumnDesc::new("DOMAIN", 7));
+    let _ = out.add_column(IdlColumnDesc::new("SUMMARY", 32));
     registry.for_each_scoped(principal_max_tier, held_rights_mask, "", |c| {
         let tier = match c.required_tier {
             0 => "T0",
@@ -161,10 +161,10 @@ pub fn build_scoped_idl_list_table_into<const CAP: usize>(
             _ => "T2",
         };
         out.push_row(&[
-            IdlCellV2::text(c.name_str()),
-            IdlCellV2::text(tier),
-            IdlCellV2::U64(u64::from(c.domain_id)),
-            IdlCellV2::text(c.summary_str()),
+            IdlCell::text(c.name_str()),
+            IdlCell::text(tier),
+            IdlCell::U64(u64::from(c.domain_id)),
+            IdlCell::text(c.summary_str()),
         ])
         .is_ok()
     });
@@ -176,8 +176,8 @@ pub fn build_scoped_idl_list_table<const CAP: usize>(
     registry: &IdlSchemaRegistry<CAP>,
     principal_max_tier: u8,
     held_rights_mask: u32,
-) -> IdlResultTableV2 {
-    let mut t = IdlResultTableV2::new("");
+) -> IdlResultTable {
+    let mut t = IdlResultTable::new("");
     build_scoped_idl_list_table_into(registry, principal_max_tier, held_rights_mask, &mut t);
     t
 }
@@ -242,7 +242,7 @@ impl<const CAP: usize> QueryProviderRegistry<CAP> {
         pidx: usize,
         ctx: &QueryContext<'_>,
         providers: &[&dyn QueryProviderPort],
-        out: &mut IdlResultTableV2,
+        out: &mut IdlResultTable,
     ) -> Result<bool, KernelErrorCode> {
         let Some(provider) = providers.get(pidx) else {
             return Err(KernelErrorCode::ToolNotFound);
@@ -255,7 +255,7 @@ impl<const CAP: usize> QueryProviderRegistry<CAP> {
         domain_id: u16,
         ctx: &QueryContext<'_>,
         providers: &[&dyn QueryProviderPort],
-        out: &mut IdlResultTableV2,
+        out: &mut IdlResultTable,
     ) -> Result<bool, KernelErrorCode> {
         let Some(pidx) = self.resolve(domain_id, ctx.operation_id) else {
             return Ok(false);
@@ -319,7 +319,7 @@ impl<const CAP: usize> ServiceHandlerRegistry<CAP> {
         &self,
         ctx: &HandlerContext<'_>,
         handlers: &mut [&mut dyn ServiceHandlerPort],
-        out_table: &mut IdlResultTableV2,
+        out_table: &mut IdlResultTable,
     ) -> Result<ServiceDispatchOutcome, KernelErrorCode> {
         let Some(hidx) = self.resolve(ctx.domain_id, ctx.operation_id) else {
             return Err(KernelErrorCode::ToolNotFound);

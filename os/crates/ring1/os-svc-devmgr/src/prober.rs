@@ -5,7 +5,7 @@
 
 use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::constants::{BUS_KIND_ACPI_PLATFORM, SVC_MAX_DEVMGR_PROBES};
-use os_abi::device_abi::{BusEnumeratorPort, BusKind, DeviceDescV2};
+use os_abi::device_abi::{BusEnumeratorPort, BusKind, DeviceDesc};
 use os_abi::error::KernelErrorCode;
 
 const MAX_TRACKED_BUS_EPOCHS: usize = 8;
@@ -20,13 +20,13 @@ const fn uid_hash(uid: u32) -> usize {
 #[derive(Debug, Clone, Copy)]
 pub struct SliceBusEnumerator<'a> {
     bus_kind: BusKind,
-    snapshot: &'a [DeviceDescV2],
+    snapshot: &'a [DeviceDesc],
     epoch: u64,
 }
 
 impl<'a> SliceBusEnumerator<'a> {
     #[must_use]
-    pub const fn new(bus_kind: BusKind, snapshot: &'a [DeviceDescV2]) -> Self {
+    pub const fn new(bus_kind: BusKind, snapshot: &'a [DeviceDesc]) -> Self {
         Self {
             bus_kind,
             snapshot,
@@ -36,7 +36,7 @@ impl<'a> SliceBusEnumerator<'a> {
 
     /// Construct an epoch-tagged snapshot enumerator enabling O(1) unchanged-tick skips in `DeviceProber`.
     #[must_use]
-    pub const fn with_epoch(bus_kind: BusKind, snapshot: &'a [DeviceDescV2], epoch: u64) -> Self {
+    pub const fn with_epoch(bus_kind: BusKind, snapshot: &'a [DeviceDesc], epoch: u64) -> Self {
         Self {
             bus_kind,
             snapshot,
@@ -58,7 +58,7 @@ impl BusEnumeratorPort for SliceBusEnumerator<'_> {
         self.epoch
     }
 
-    fn enumerate(&mut self, out: &mut [DeviceDescV2]) -> Result<usize, KernelErrorCode> {
+    fn enumerate(&mut self, out: &mut [DeviceDesc]) -> Result<usize, KernelErrorCode> {
         // Single-pass CRC validation is performed authoritatively once inside `DeviceProber::probe_bus`.
         let mut written = 0usize;
         for dev in self.snapshot {
@@ -78,7 +78,7 @@ impl BusEnumeratorPort for SliceBusEnumerator<'_> {
 #[derive(Debug, Clone)]
 pub struct PlatformBusEnumerator<const N: usize = 16> {
     bus_kind: BusKind,
-    entries: [DeviceDescV2; N],
+    entries: [DeviceDesc; N],
     count: usize,
     epoch: u64,
 }
@@ -94,13 +94,13 @@ impl<const N: usize> PlatformBusEnumerator<N> {
     pub const fn new(bus_kind: BusKind) -> Self {
         Self {
             bus_kind,
-            entries: [DeviceDescV2::empty(); N],
+            entries: [DeviceDesc::empty(); N],
             count: 0,
             epoch: 1,
         }
     }
 
-    pub fn push_device(&mut self, desc: DeviceDescV2) -> Result<(), KernelErrorCode> {
+    pub fn push_device(&mut self, desc: DeviceDesc) -> Result<(), KernelErrorCode> {
         desc.validate()?;
         if desc.bus_kind != self.bus_kind.0 {
             return Err(KernelErrorCode::InvalidField);
@@ -124,7 +124,7 @@ impl<const N: usize> PlatformBusEnumerator<N> {
                     shift += 1;
                 }
                 self.count -= 1;
-                self.entries[self.count] = DeviceDescV2::empty();
+                self.entries[self.count] = DeviceDesc::empty();
                 self.epoch = self.epoch.saturating_add(1);
                 return Ok(());
             }
@@ -147,7 +147,7 @@ impl<const N: usize> BusEnumeratorPort for PlatformBusEnumerator<N> {
         self.epoch
     }
 
-    fn enumerate(&mut self, out: &mut [DeviceDescV2]) -> Result<usize, KernelErrorCode> {
+    fn enumerate(&mut self, out: &mut [DeviceDesc]) -> Result<usize, KernelErrorCode> {
         let take = self.count.min(out.len());
         out[..take].copy_from_slice(&self.entries[..take]);
         Ok(take)
@@ -174,7 +174,7 @@ pub struct DeviceProber<const MAX_DEVS: usize = 32> {
     uid_lut: [u8; 64],
     uids: [u32; MAX_DEVS],
     bus_kinds: [u16; MAX_DEVS],
-    descs: [DeviceDescV2; MAX_DEVS],
+    descs: [DeviceDesc; MAX_DEVS],
 }
 
 impl<const MAX_DEVS: usize> Default for DeviceProber<MAX_DEVS> {
@@ -199,7 +199,7 @@ impl<const MAX_DEVS: usize> DeviceProber<MAX_DEVS> {
             uid_lut: [UID_LUT_EMPTY; 64],
             uids: [0u32; MAX_DEVS],
             bus_kinds: [0u16; MAX_DEVS],
-            descs: [DeviceDescV2::empty(); MAX_DEVS],
+            descs: [DeviceDesc::empty(); MAX_DEVS],
         }
     }
 
@@ -250,7 +250,7 @@ impl<const MAX_DEVS: usize> DeviceProber<MAX_DEVS> {
     }
 
     #[must_use]
-    pub fn get(&self, device_uid: u32) -> Option<&DeviceDescV2> {
+    pub fn get(&self, device_uid: u32) -> Option<&DeviceDesc> {
         let idx = self.find_slot(device_uid)?;
         Some(&self.descs[idx])
     }
@@ -271,7 +271,7 @@ impl<const MAX_DEVS: usize> DeviceProber<MAX_DEVS> {
             return Ok(ProbeDeltaReport::default());
         }
 
-        let mut buf = [DeviceDescV2::empty(); SVC_MAX_DEVMGR_PROBES];
+        let mut buf = [DeviceDesc::empty(); SVC_MAX_DEVMGR_PROBES];
         let count = enumerator.enumerate(&mut buf)?;
         let mut report = ProbeDeltaReport {
             scanned: count,

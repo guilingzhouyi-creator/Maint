@@ -7,7 +7,7 @@ use os_abi::constants::{
     DOMAIN_STORAGE, KERN_CAP_RIGHT_ALL, KEY_ENTER, OP_STORAGE_DISK_FORMAT,
     SVC_APPROVAL_ARM_DELAY_TICKS, SVC_TIER_MAX,
 };
-use os_abi::input_abi::{KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2};
+use os_abi::input_abi::{KeyAction, KeyCode, KeyEvent, KeyModifiers};
 use os_abi::native_bus::ApprovalAuthority;
 use os_console::{ConsoleLoopEvent, HeadlessConsoleSession};
 use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view};
@@ -62,7 +62,7 @@ fn ring2_headless_console_and_ring1_approval_overlay_separation() -> Result<(), 
     );
     assert_eq!(ctl.input_str(), "");
 
-    // 3. Built-in `console.help` renders structured `IdlResultTableV2` into viewport.
+    // 3. Built-in `console.help` renders structured `IdlResultTable` into viewport.
     let help_ev = type_line(&mut ctl, "console.help", &mut tick);
     assert!(matches!(help_ev, ConsoleLoopEvent::IdlDispatched(_)));
     let mut dirty_lines = 0usize;
@@ -99,10 +99,10 @@ fn ring2_headless_console_and_ring1_approval_overlay_separation() -> Result<(), 
         .open(prompt, 2, tick)
         .map_err(|e| format!("{e:?}"))?;
 
-    let stale_enter = KeyEventV2::new(
-        KeyCodeV2(KEY_ENTER),
-        KeyActionV2::Press,
-        KeyModifiersV2(0),
+    let stale_enter = KeyEvent::new(
+        KeyCode(KEY_ENTER),
+        KeyAction::Press,
+        KeyModifiers(0),
         u32::from(b'\n'),
         1,
         tick + 10,
@@ -112,10 +112,10 @@ fn ring2_headless_console_and_ring1_approval_overlay_separation() -> Result<(), 
         ApprovalKeyOutcome::RejectedStaleFocus
     );
     tick += SVC_APPROVAL_ARM_DELAY_TICKS + 1;
-    let fresh_enter = KeyEventV2::new(
-        KeyCodeV2(KEY_ENTER),
-        KeyActionV2::Press,
-        KeyModifiersV2(0),
+    let fresh_enter = KeyEvent::new(
+        KeyCode(KEY_ENTER),
+        KeyAction::Press,
+        KeyModifiers(0),
         u32::from(b'\n'),
         2,
         tick,
@@ -124,10 +124,10 @@ fn ring2_headless_console_and_ring1_approval_overlay_separation() -> Result<(), 
         overlay.handle_key_event(fresh_enter, tick, ApprovalAuthority::HumanSupervisor),
         ApprovalKeyOutcome::IgnoredEnterForbidden
     );
-    let key_a = KeyEventV2::new(
-        KeyCodeV2(30),
-        KeyActionV2::Press,
-        KeyModifiersV2(0),
+    let key_a = KeyEvent::new(
+        KeyCode(30),
+        KeyAction::Press,
+        KeyModifiers(0),
         u32::from(b'a'),
         2,
         tick,

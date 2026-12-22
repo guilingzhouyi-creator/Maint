@@ -2,7 +2,7 @@
 //! (seL4 MCS time-budgeted scheduling with bounded IPC donation depth `<= 4`).
 
 use os_abi::error::KernelErrorCode;
-use os_abi::policy::BudgetContextDescV2;
+use os_abi::policy::BudgetContextDesc;
 
 /// Maximum nested synchronous IPC scheduling-context donation depth.
 pub const MAX_IPC_DONATION_DEPTH: u8 = 4;
@@ -37,7 +37,7 @@ pub struct BudgetContext {
 }
 
 impl BudgetContext {
-    pub fn from_desc(desc: &BudgetContextDescV2) -> Result<Self, KernelErrorCode> {
+    pub fn from_desc(desc: &BudgetContextDesc) -> Result<Self, KernelErrorCode> {
         desc.validate()?;
         let budgets = Self {
             id: desc.id,

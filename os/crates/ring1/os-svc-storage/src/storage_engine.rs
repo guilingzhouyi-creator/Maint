@@ -1,7 +1,7 @@
 //! S0/G2/B3 crash-durable CoW object storage engine (`#![no_std]` + `alloc`).
 //!
 //! Implements:
-//! - S0 dual-slot CRC32C-sealed ping-pong superblock (`S0SuperblockV2`) for power-loss recovery
+//! - S0 dual-slot CRC32C-sealed ping-pong superblock (`SuperblockRecord`) for power-loss recovery
 //! - Trusted-endpoint `StoragePurposeCap` (prevents untrusted apps from forging Owner/Purpose)
 //! - Copy-on-Write extent refcount table & Dirty Extent Range Log
 //! - G2 physical exclusive vs shared net GC accounting (`GcReclaimReport`)
@@ -13,9 +13,9 @@ use alloc::vec::Vec;
 use maint_data_core::{ObjectMetaV1, ObjectMutability, ReplicaTier, ZnsPlacementHint};
 use os_abi::error::KernelErrorCode;
 
-pub use crate::s0_superblock::{S0_FORMAT_VERSION, S0_SUPERBLOCK_MAGIC, S0SuperblockV2};
 use crate::storage_contract::{StoragePurposeCap, StoragePurposeId};
 use crate::storage_types::StorageClass;
+pub use crate::superblock::{S0_FORMAT_VERSION, S0_SUPERBLOCK_MAGIC, SuperblockRecord};
 
 /// G2 honest physical reclamation accounting distinguishing logical vs physical net savings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,7 +280,7 @@ impl StorageEngine {
     }
 
     fn flush_ping_pong_superblock(&mut self) {
-        let sb = S0SuperblockV2 {
+        let sb = SuperblockRecord {
             magic: S0_SUPERBLOCK_MAGIC,
             format_version: S0_FORMAT_VERSION,
             gen_epoch: self.gen_epoch,

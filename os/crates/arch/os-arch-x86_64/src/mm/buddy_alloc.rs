@@ -8,7 +8,7 @@
 //!   in L1 cache (~2-4 ns) with half-capacity batch refill/drain against the buddy allocator.
 
 use os_abi::arch_port::FrameId;
-use os_abi::boot::MemoryMapEntryV2;
+use os_abi::boot::MemoryMapEntry;
 use os_abi::boot_handoff::BOOT_NULL_PAGE_BYTES;
 use os_abi::constants::KERN_MEM_TYPE_USABLE;
 use os_abi::error::KernelErrorCode;
@@ -94,9 +94,9 @@ impl BuddyFrameAllocator {
         Ok(alloc)
     }
 
-    /// Seed the canonical buddy zone directly from validated `MemoryMapEntryV2` descriptors
+    /// Seed the canonical buddy zone directly from validated `MemoryMapEntry` descriptors
     /// (clips physical null page `BOOT_NULL_PAGE_BYTES`; replaces legacy `StaticFrameAllocator`).
-    pub fn from_memmap(entries: &[MemoryMapEntryV2]) -> Result<Self, KernelErrorCode> {
+    pub fn from_memmap(entries: &[MemoryMapEntry]) -> Result<Self, KernelErrorCode> {
         Self::from_memmap_above(entries, BOOT_NULL_PAGE_BYTES)
     }
 
@@ -106,7 +106,7 @@ impl BuddyFrameAllocator {
     #[cold]
     #[inline(never)]
     pub fn from_memmap_above(
-        entries: &[MemoryMapEntryV2],
+        entries: &[MemoryMapEntry],
         min_phys: u64,
     ) -> Result<Self, KernelErrorCode> {
         let floor = min_phys.max(BOOT_NULL_PAGE_BYTES);

@@ -4,10 +4,14 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Strictly arch-neutral offline rescue core, challenge-response auth, immutable pkg txn, and 72h L0 growth attribution"
+description = "Strictly arch-neutral zero-alloc offline rescue core, challenge-response auth, and optional pkg-txn ledger"
 
 [lints]
 workspace = true
+
+[features]
+default = ["pkg-txn"]
+pkg-txn = []
 
 [dependencies]
 os-abi.workspace = true

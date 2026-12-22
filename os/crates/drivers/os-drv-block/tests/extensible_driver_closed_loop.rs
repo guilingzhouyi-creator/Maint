@@ -4,21 +4,19 @@
 //! `os-svc-procmgr`) and isolated Ring 1 CPL3 driver domains (`os-drv-block`, `os-drv-accel`,
 //! `os-drv-platform`, plus an external custom `BusKind(0x8001)` / `DriverClassId(0x8001)`).
 
-use os_abi::accel_grant::TimelineFenceV2;
+use os_abi::accel_grant::TimelineFence;
 use os_abi::arch_port::IommuDomainId;
 use os_abi::bitset_pool::GenHandle;
 use os_abi::constants::*;
 use os_abi::device_abi::{
-    BusEnumeratorPort, BusKind, DeviceDescV2, DeviceLifecycleState, DriverBindPlanV2,
-    DriverClassId, DriverClassManagerPort, DriverMatchRuleV2,
+    BusEnumeratorPort, BusKind, DeviceDesc, DeviceLifecycleState, DriverBindPlan, DriverClassId,
+    DriverClassManagerPort, DriverMatchRule,
 };
 use os_abi::driver_loop::{DriverControlCmd, DriverDomainLoop, DriverLoopState, DriverTickBudget};
 use os_abi::error::KernelErrorCode;
-use os_abi::firmware_abi::FirmwareNodeDescV2;
-use os_abi::procmgr_abi::{
-    HeartbeatFrameV2, ProcControlPort, ProcExitNotifyV2, ProcSpawnRequestV2,
-};
-use os_abi::service_channel::ServiceChannelDescV2;
+use os_abi::firmware_abi::FirmwareNodeDesc;
+use os_abi::procmgr_abi::{HeartbeatFrame, ProcControlPort, ProcExitNotify, ProcSpawnRequest};
+use os_abi::service_channel::ServiceChannelDesc;
 use os_abi::thread_abi::TaskPlacementClass;
 use os_drv_accel::{AccelClassManager, AccelDriverHost, AccelJobReq, default_accel_match_rules};
 use os_drv_block::{
@@ -46,7 +44,7 @@ struct LoopProcControl {
 }
 
 impl ProcControlPort for LoopProcControl {
-    fn spawn_process(&mut self, req: &ProcSpawnRequestV2) -> Result<GenHandle, KernelErrorCode> {
+    fn spawn_process(&mut self, req: &ProcSpawnRequest) -> Result<GenHandle, KernelErrorCode> {
         req.validate()?;
         self.next_slot = self.next_slot.saturating_add(1);
         self.spawns += 1;
@@ -56,7 +54,7 @@ impl ProcControlPort for LoopProcControl {
     fn bind_channel(
         &mut self,
         _proc_handle: GenHandle,
-        desc: &ServiceChannelDescV2,
+        desc: &ServiceChannelDesc,
     ) -> Result<(), KernelErrorCode> {
         desc.validate()?;
         self.binds += 1;
@@ -67,16 +65,16 @@ impl ProcControlPort for LoopProcControl {
         &mut self,
         proc_handle: GenHandle,
         exit_code: i32,
-    ) -> Result<ProcExitNotifyV2, KernelErrorCode> {
+    ) -> Result<ProcExitNotify, KernelErrorCode> {
         self.teardowns += 1;
-        Ok(ProcExitNotifyV2 {
+        Ok(ProcExitNotify {
             pid: proc_handle.slot,
             generation: proc_handle.generation,
             exit_code,
             drivers_quarantined: 1,
             accel_quarantined: 1,
             threads_drained: 1,
-            ..ProcExitNotifyV2::default()
+            ..ProcExitNotify::default()
         })
     }
 }
@@ -96,10 +94,10 @@ impl DriverClassManagerPort for ExternalCustomClassManager {
 
     fn build_bind_plan(
         &mut self,
-        dev: &DeviceDescV2,
-        rule: &DriverMatchRuleV2,
-    ) -> Result<DriverBindPlanV2, KernelErrorCode> {
-        Ok(DriverBindPlanV2 {
+        dev: &DeviceDesc,
+        rule: &DriverMatchRule,
+    ) -> Result<DriverBindPlan, KernelErrorCode> {
+        Ok(DriverBindPlan {
             device_uid: dev.device_uid,
             rule_id: rule.rule_id,
             class_id: self.class_id.0,
@@ -112,7 +110,7 @@ impl DriverClassManagerPort for ExternalCustomClassManager {
             bar0_phys: dev.bar0_phys,
             bar0_len: u64::from(dev.bar0_len).max(4096),
             requested_pasid: 0,
-            ..DriverBindPlanV2::empty()
+            ..DriverBindPlan::empty()
         }
         .seal())
     }
@@ -121,7 +119,7 @@ impl DriverClassManagerPort for ExternalCustomClassManager {
         &mut self,
         _device_uid: u32,
         _proc_handle: GenHandle,
-        _channel: ServiceChannelDescV2,
+        _channel: ServiceChannelDesc,
     ) -> Result<(), KernelErrorCode> {
         self.bound += 1;
         Ok(())
@@ -190,7 +188,7 @@ fn full_four_domain_three_builtin_and_external_driver_loops_close_cleanly() {
     for r in default_fw_platform_match_rules(0xF00D_0001) {
         assert!(rules.register_rule(r).is_ok());
     }
-    let custom_rule = DriverMatchRuleV2 {
+    let custom_rule = DriverMatchRule {
         rule_id: 9001,
         class_id: custom_class.0,
         bus_kind: custom_bus.0,
@@ -200,7 +198,7 @@ fn full_four_domain_three_builtin_and_external_driver_loops_close_cleanly() {
         priority: 80,
         max_dma_budget_mb: 16,
         service_id_hint: 9500,
-        ..DriverMatchRuleV2::empty()
+        ..DriverMatchRule::empty()
     }
     .seal();
     assert!(rules.register_rule(custom_rule).is_ok());
@@ -252,7 +250,7 @@ fn full_four_domain_three_builtin_and_external_driver_loops_close_cleanly() {
     );
 
     // 3. Hardware & firmware descriptors across 4 buses (PCIe, VirtIO-MMIO, FirmwareTable, Custom).
-    let nvme_dev = DeviceDescV2 {
+    let nvme_dev = DeviceDesc {
         device_uid: 10,
         bus_kind: BUS_KIND_PCIE_ECAM,
         bus_addr_bdf: 0x0010,
@@ -265,10 +263,10 @@ fn full_four_domain_three_builtin_and_external_driver_loops_close_cleanly() {
         irq_hint: 32,
         acs_group_id: 1,
         flags: SVC_DEV_FLAG_ACS_ISOLATED | SVC_DEV_FLAG_IOMMU_PROTECTED,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
-    let accel_dev = DeviceDescV2 {
+    let accel_dev = DeviceDesc {
         device_uid: 11,
         bus_kind: BUS_KIND_PCIE_ECAM,
         bus_addr_bdf: 0x0020,
@@ -279,10 +277,10 @@ fn full_four_domain_three_builtin_and_external_driver_loops_close_cleanly() {
         irq_hint: 33,
         acs_group_id: 2,
         flags: SVC_DEV_FLAG_ACS_ISOLATED | SVC_DEV_FLAG_IOMMU_PROTECTED,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
-    let virtio_blk_dev = DeviceDescV2 {
+    let virtio_blk_dev = DeviceDesc {
         device_uid: 12,
         bus_kind: BUS_KIND_VIRTIO_MMIO,
         bus_addr_bdf: 0x0100,
@@ -291,21 +289,21 @@ fn full_four_domain_three_builtin_and_external_driver_loops_close_cleanly() {
         bar0_phys: 0xFED0_0000,
         bar0_len: 4096,
         irq_hint: 34,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
-    let tpm_fw_node = FirmwareNodeDescV2 {
+    let tpm_fw_node = FirmwareNodeDesc {
         node_uid: 14,
         node_kind: SVC_FW_NODE_TPM2_TIS,
         acpi_sig: *ACPI_SIG_TPM2,
         compat_hash: SVC_COMPAT_TPM2_TIS,
         reg_base_phys: 0xFED4_0000,
         reg_len: 0x5000,
-        ..FirmwareNodeDescV2::empty()
+        ..FirmwareNodeDesc::empty()
     }
     .seal();
     let fw_dev = tpm_fw_node.to_device_desc();
-    let ext_dev = DeviceDescV2 {
+    let ext_dev = DeviceDesc {
         device_uid: 13,
         bus_kind: custom_bus.0,
         bus_addr_bdf: 0x0200,
@@ -313,7 +311,7 @@ fn full_four_domain_three_builtin_and_external_driver_loops_close_cleanly() {
         bar_count: 1,
         bar0_phys: 0xFEE0_0000,
         bar0_len: 4096,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
 
@@ -369,7 +367,7 @@ fn full_four_domain_three_builtin_and_external_driver_loops_close_cleanly() {
         assert_eq!(r.quarantined, 0);
     }
     // Deliver first driver heartbeats for all 5 bound domains -> promotes Binding -> Online!
-    let mut hbs = [HeartbeatFrameV2::new(1, 1, DRV_LOOP_RUNNING, 1, 0, 0, 1); 5];
+    let mut hbs = [HeartbeatFrame::new(1, 1, DRV_LOOP_RUNNING, 1, 0, 0, 1); 5];
     let mut hb_n = 0usize;
     for uid in [10u32, 11, 12, 13, 14] {
         if let Some(dom) = orch
@@ -377,7 +375,7 @@ fn full_four_domain_three_builtin_and_external_driver_loops_close_cleanly() {
             .and_then(|r| r.bind_plan)
             .map(|p| p.domain_id)
         {
-            hbs[hb_n] = HeartbeatFrameV2::new(dom, 1, DRV_LOOP_RUNNING, 1, 0, 0, 2);
+            hbs[hb_n] = HeartbeatFrame::new(dom, 1, DRV_LOOP_RUNNING, 1, 0, 0, 2);
             hb_n += 1;
         }
     }
@@ -481,7 +479,7 @@ fn full_four_domain_three_builtin_and_external_driver_loops_close_cleanly() {
     assert!(blk_host.last_heartbeat().is_some());
 
     // AccelDriverHost: submit batch -> 0-syscall doorbell -> TDR timeout triggers atomic fence poison!
-    let fence = TimelineFenceV2::new(11, 811, 1);
+    let fence = TimelineFence::new(11, 811, 1);
     let mut acc_host = AccelDriverHost::<16>::new(&fence, 16 * 1024 * 1024);
     acc_host.set_tdr_timeout_ticks(5);
     let mut acc_loop = DriverDomainLoop::new(811, 1, DriverTickBudget::default());
@@ -561,17 +559,17 @@ fn accel_concurrent_bind_plans_reserve_unique_pasids_and_block_quarantine_is_exp
 
     let mut mgr = AccelClassManager::<8>::new();
     let rule = default_accel_match_rules(0xACCE_0001)[0];
-    let dev_a = DeviceDescV2 {
+    let dev_a = DeviceDesc {
         device_uid: 101,
         bus_kind: BUS_KIND_PCIE_ECAM,
         class_code: PCI_SPEC_CLASS_PROCESSING_ACCEL,
         bar0_phys: 0xFEC0_0000,
         bar0_len: 4096,
         flags: SVC_DEV_FLAG_ACS_ISOLATED,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
-    let dev_b = DeviceDescV2 {
+    let dev_b = DeviceDesc {
         device_uid: 102,
         ..dev_a
     }

@@ -11,13 +11,13 @@ pub mod plumber;
 pub mod vfs;
 
 use os_abi::Ring0ClientPort;
-use os_abi::bus_payload::{ActionPayloadViewV2, PayloadCursorV2, validate_args_tlv_v2};
+use os_abi::bus_payload::{ActionPayloadView, PayloadCursor, validate_args_tlv};
 use os_abi::constants::{
     ABI_MAX_BUS_PAYLOAD_BYTES, ABI_TLV_TAG_APPROVAL_ID, ABI_TLV_TAG_OP_MODE, ABI_TLV_TAG_TOOL_ID,
     BUS_OP_TOOLS_CALL, SVC_OP_MODE_PREVIEW,
 };
 use os_abi::native_bus::OperationPhase;
-use os_abi::uri::CanonicalUriV2;
+use os_abi::uri::CanonicalUri;
 use os_wire_proto::{
     DecodedMcpReply, JsonValue, MAX_ARGS_JSON_BYTES, McpBusRequestMeta, ProtoError,
     encode_tlv_items, hex_encode, invoke_mcp_bus,
@@ -41,7 +41,7 @@ fn append_meta_tlv(
     approval_id: Option<u64>,
 ) -> Result<Vec<u8>, ProtoError> {
     // Reject caller-supplied reserved metadata tags (`>= 0xFF00`) to prevent spoofing.
-    let mut cur = PayloadCursorV2::new(base_tlv);
+    let mut cur = PayloadCursor::new(base_tlv);
     let mut prev_tag = 0u16;
     let mut count = 0usize;
     while cur.remaining() > 0 {
@@ -70,7 +70,7 @@ fn append_meta_tlv(
         let aid_bytes = aid.to_le_bytes();
         out.extend_from_slice(&encode_tlv_items(&[(ABI_TLV_TAG_APPROVAL_ID, &aid_bytes)])?);
     }
-    let _ = validate_args_tlv_v2(&out).map_err(ProtoError::PayloadEncode)?;
+    let _ = validate_args_tlv(&out).map_err(ProtoError::PayloadEncode)?;
     Ok(out)
 }
 
@@ -101,7 +101,7 @@ pub(crate) fn invoke_kernel_tool_outcome<P: Ring0ClientPort>(
 pub(crate) fn invoke_kernel_tool_outcome_tlv<P: Ring0ClientPort>(
     port: &mut P,
     ctx: &KernelToolCallCtx<'_>,
-    uri: &CanonicalUriV2,
+    uri: &CanonicalUri,
     base_tlv: &[u8],
     is_preview: bool,
 ) -> Result<crate::provider::ToolCallOutcome, ProtoError> {
@@ -150,7 +150,7 @@ pub(crate) fn invoke_kernel_tool<P: Ring0ClientPort>(
         .get("uri")
         .and_then(JsonValue::as_str)
         .ok_or(ProtoError::JsonMissingField("uri"))?;
-    let canonical = CanonicalUriV2::from_raw(uri_raw).map_err(ProtoError::Kernel)?;
+    let canonical = CanonicalUri::from_raw(uri_raw).map_err(ProtoError::Kernel)?;
     let pre_etag_hash = match args.get("preEtagHash") {
         None => 0,
         Some(v) => v
@@ -180,7 +180,7 @@ pub(crate) fn invoke_kernel_tool<P: Ring0ClientPort>(
             if bytes.len() > MAX_ARGS_JSON_BYTES {
                 return Err(ProtoError::JsonOutOfRange("argsTlvHex"));
             }
-            validate_args_tlv_v2(&bytes).map_err(ProtoError::PayloadEncode)?;
+            validate_args_tlv(&bytes).map_err(ProtoError::PayloadEncode)?;
             bytes
         }
     };
@@ -204,7 +204,7 @@ pub(crate) fn invoke_kernel_tool<P: Ring0ClientPort>(
 }
 
 struct BinaryToolCallArgs<'a> {
-    uri: &'a CanonicalUriV2,
+    uri: &'a CanonicalUri,
     pre_etag_hash: u64,
     idempotency_key: u64,
     base_tlv: &'a [u8],
@@ -226,7 +226,7 @@ fn invoke_kernel_tool_binary<P: Ring0ClientPort>(
         call.is_preview,
         call.approval_id,
     )?;
-    let view = ActionPayloadViewV2 {
+    let view = ActionPayloadView {
         uri: *call.uri,
         pre_etag_hash: call.pre_etag_hash,
         idempotency_key: call.idempotency_key,

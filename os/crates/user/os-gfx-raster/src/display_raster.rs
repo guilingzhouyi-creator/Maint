@@ -3,11 +3,11 @@
 //! and `os-console`).
 
 use os_abi::color_abi::{
-    ClientPaletteV2, PAL_BG, PAL_CURSOR, PAL_FG, PAL_LIST_SEL_BG, PAL_TOK_COMMAND, PAL_TOK_MUTED,
+    ClientPalette, PAL_BG, PAL_CURSOR, PAL_FG, PAL_LIST_SEL_BG, PAL_TOK_COMMAND, PAL_TOK_MUTED,
 };
 use os_abi::constants::{UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX};
 use os_abi::display_abi::{RasterGridParams, ScrollbarMetrics};
-use os_abi::display_geom::{DirtyRectV2, encode_pixel_v2};
+use os_abi::display_geom::{DirtyRect, encode_pixel};
 
 use crate::display_packed_raster::BandPaletteCache;
 use crate::glyph_font::glyph_8x16_ref;
@@ -96,7 +96,7 @@ pub fn draw_ascii_clipped(
 /// merges ONLY vertically touching rectangles with identical `(x, width)` so ZERO unrasterized
 /// pixels from previous bands can ever be included in a blit rectangle.
 /// Returns `(rects_written, src_items_consumed)` and NEVER unions across gaps when `out` fills.
-pub fn coalesce_dirty_rects_exact(src: &[DirtyRectV2], out: &mut [DirtyRectV2]) -> (usize, usize) {
+pub fn coalesce_dirty_rects_exact(src: &[DirtyRect], out: &mut [DirtyRect]) -> (usize, usize) {
     let mut w = 0usize;
     for (idx, &r) in src.iter().enumerate() {
         if r.is_empty() {
@@ -121,7 +121,7 @@ pub fn coalesce_dirty_rects_exact(src: &[DirtyRectV2], out: &mut [DirtyRectV2]) 
 
 /// Coalesce dirty row rectangles into a bounded set of frame blits (merges adjacent matching or
 /// near-matching horizontal spans and falls back to union merging if `out` nears capacity).
-pub fn coalesce_dirty_rects(src: &[DirtyRectV2], out: &mut [DirtyRectV2]) -> usize {
+pub fn coalesce_dirty_rects(src: &[DirtyRect], out: &mut [DirtyRect]) -> usize {
     let mut w = 0usize;
     for &r in src {
         if r.is_empty() {
@@ -152,7 +152,7 @@ pub fn coalesce_dirty_rects(src: &[DirtyRectV2], out: &mut [DirtyRectV2]) -> usi
 pub fn rasterize_soa_grid_diff_raw(
     params: &RasterGridParams<'_>,
     pixels: &mut [u32],
-    out_rects: &mut [DirtyRectV2],
+    out_rects: &mut [DirtyRect],
 ) -> (usize, u64) {
     if params.cols == 0 || params.rows == 0 || params.dirty_rows == 0 {
         return (0, 0);
@@ -251,7 +251,7 @@ pub fn rasterize_soa_grid_diff_raw(
         let rect_x = (pad_x + c0 * gw).min(fb_w) as u16;
         let rect_w = ((c1 - c0 + 1) * gw).min(fb_w.saturating_sub(usize::from(rect_x))) as u16;
         if rect_w > 0 && rects_written < out_rects.len() {
-            out_rects[rects_written] = DirtyRectV2 {
+            out_rects[rects_written] = DirtyRect {
                 x: rect_x,
                 y: py as u16,
                 width: rect_w,
@@ -274,9 +274,9 @@ pub fn rasterize_scrollbar_band(
     fb_height: u16,
     fb_stride: usize,
     pixel_format: u16,
-    theme: ClientPaletteV2,
+    theme: ClientPalette,
     pixels: &mut [u32],
-) -> Option<DirtyRectV2> {
+) -> Option<DirtyRect> {
     if !sb.visible || sb.track_w == 0 || sb.track_h == 0 || band_height_px == 0 {
         return None;
     }
@@ -298,13 +298,13 @@ pub fn rasterize_scrollbar_band(
     if y0 >= y1 {
         return None;
     }
-    let track_px = encode_pixel_v2(theme.colors[PAL_LIST_SEL_BG as usize], pixel_format);
+    let track_px = encode_pixel(theme.colors[PAL_LIST_SEL_BG as usize], pixel_format);
     let thumb_slot = if sb.active_scroll {
         PAL_TOK_COMMAND
     } else {
         PAL_TOK_MUTED
     };
-    let thumb_px = encode_pixel_v2(theme.colors[thumb_slot as usize], pixel_format);
+    let thumb_px = encode_pixel(theme.colors[thumb_slot as usize], pixel_format);
     let th0 = usize::from(sb.thumb_y);
     let th1 = th0.saturating_add(usize::from(sb.thumb_h));
     for y in y0..y1 {
@@ -318,7 +318,7 @@ pub fn rasterize_scrollbar_band(
             dst.fill(color);
         }
     }
-    Some(DirtyRectV2 {
+    Some(DirtyRect {
         x: sb.track_x,
         y: y0 as u16,
         width: sb.track_w,
@@ -330,16 +330,16 @@ pub fn rasterize_scrollbar_band(
 // ALLOW_REASON: bare-metal band eraser passes scalar geometry without heap wrappers.
 #[allow(clippy::too_many_arguments)]
 pub fn erase_rect_band(
-    rect: DirtyRectV2,
+    rect: DirtyRect,
     band_y_origin: u16,
     band_height_px: u16,
     fb_width: u16,
     fb_height: u16,
     fb_stride: usize,
     pixel_format: u16,
-    theme: ClientPaletteV2,
+    theme: ClientPalette,
     pixels: &mut [u32],
-) -> Option<DirtyRectV2> {
+) -> Option<DirtyRect> {
     let c = rect.clip(fb_width, fb_height);
     if c.is_empty() || band_height_px == 0 {
         return None;
@@ -355,14 +355,14 @@ pub fn erase_rect_band(
     }
     let rx = usize::from(c.x);
     let rw = usize::from(c.width);
-    let bg_px = encode_pixel_v2(theme.colors[PAL_BG as usize], pixel_format);
+    let bg_px = encode_pixel(theme.colors[PAL_BG as usize], pixel_format);
     for y in y0..y1 {
         let off = (y - band_y0) * fb_stride + rx;
         if let Some(dst) = pixels.get_mut(off..off + rw) {
             dst.fill(bg_px);
         }
     }
-    Some(DirtyRectV2 {
+    Some(DirtyRect {
         x: c.x,
         y: y0 as u16,
         width: c.width,

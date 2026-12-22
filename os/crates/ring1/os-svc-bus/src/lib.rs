@@ -41,7 +41,7 @@ pub use receipt_ledger::{
 pub use service_port::{
     ApprovedActionBinding, HandlerContext, QueryContext, QueryProviderPort, QueryProviderRegistry,
     Ring1ServicePort, ServiceDispatchOutcome, ServiceHandlerPort, ServiceHandlerRegistry,
-    T2ActionExecutorPort, T2ActionExecutorRegistry, WorkspaceDepSpec, WorkspaceManifestV2,
+    T2ActionExecutorPort, T2ActionExecutorRegistry, WorkspaceDepSpec, WorkspaceManifest,
     build_scoped_idl_list_table, build_scoped_idl_list_table_into, init_kv_table,
 };
 pub use stream_producer::{OutputStreamRing, StreamChunkSlot, StreamEmitSpec};

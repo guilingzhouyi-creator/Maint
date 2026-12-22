@@ -4,7 +4,7 @@ use os_abi::arch_port::PagePerms;
 use os_abi::blkdrv_shm::BLKDRV_SHM_BYTES;
 use os_abi::boot_handoff::{ELF_PF_W, ELF_PF_X};
 use os_abi::compositor_abi::{
-    INIT_USER_FLAG_INTERACTIVE, INIT_USER_FLAG_SELFCHECK, InitUserProcessDescV2,
+    INIT_USER_FLAG_INTERACTIVE, INIT_USER_FLAG_SELFCHECK, InitUserProcessDesc,
 };
 use os_abi::constants::{
     ABI_PAGE_BYTES, ABI_PAGE_BYTES_U64, KERN_CONSOLE_SHM_SURFACE_OFF, KERN_DRV_BLK_BASE_VA,
@@ -103,7 +103,7 @@ pub(crate) unsafe fn build_isolated_cpl3_desc<S: PageFrameSink>(
     elf_bytes: &[u8],
     parsed: &Elf64ParsedImage,
     layout: &Cpl3ImageLayout,
-) -> Result<InitUserProcessDescV2, KernelErrorCode> {
+) -> Result<InitUserProcessDesc, KernelErrorCode> {
     let image_sha256 = sha256(elf_bytes);
     let rw_nx = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE);
 
@@ -227,7 +227,7 @@ pub(crate) unsafe fn build_isolated_cpl3_desc<S: PageFrameSink>(
             BLKDRV_SHM_BYTES as u32,
         )
     };
-    let desc = InitUserProcessDescV2 {
+    let desc = InitUserProcessDesc {
         magic: 0,
         abi_version: 0,
         flags: if ctx.interactive_mode {

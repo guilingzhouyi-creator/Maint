@@ -15,7 +15,7 @@ use os_abi::constants::{
     SVC_MATCH_DEVICE, SVC_MATCH_PROGIF, SVC_MATCH_REQUIRE_ACS, SVC_MATCH_SUBCLASS,
     SVC_MATCH_VENDOR,
 };
-use os_abi::device_abi::{DeviceDescV2, DriverClassId, DriverMatchRuleV2};
+use os_abi::device_abi::{DeviceDesc, DriverClassId, DriverMatchRule};
 use os_abi::error::KernelErrorCode;
 
 const EXACT_LUT_LEN: usize = 128;
@@ -26,7 +26,7 @@ const EXACT_REQ_MASK: u16 = SVC_MATCH_BUS | SVC_MATCH_VENDOR | SVC_MATCH_DEVICE;
 /// Result returned when [`DriverMatchTable::match_device`] selects the highest-specificity rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MatchedRule {
-    pub rule: DriverMatchRuleV2,
+    pub rule: DriverMatchRule,
     pub specificity_score: u32,
 }
 
@@ -174,7 +174,7 @@ pub struct DriverMatchTable<const N: usize = 64> {
     exact_lut: [ExactLutEntry; EXACT_LUT_LEN],
     hot: [HotRuleMatcher; N],
     compat_hashes: [u64; N],
-    rules: [DriverMatchRuleV2; N],
+    rules: [DriverMatchRule; N],
 }
 
 impl<const N: usize> Default for DriverMatchTable<N> {
@@ -199,7 +199,7 @@ impl<const N: usize> DriverMatchTable<N> {
             exact_lut: [const { ExactLutEntry::empty() }; EXACT_LUT_LEN],
             hot: [const { HotRuleMatcher::empty() }; N],
             compat_hashes: [0u64; N],
-            rules: [DriverMatchRuleV2::empty(); N],
+            rules: [DriverMatchRule::empty(); N],
         }
     }
 
@@ -212,11 +212,11 @@ impl<const N: usize> DriverMatchTable<N> {
     /// Borrow all active rules in strictly descending `(specificity_score DESC, rule_id ASC)` order.
     #[inline(always)]
     #[must_use]
-    pub fn rules_slice(&self) -> &[DriverMatchRuleV2] {
+    pub fn rules_slice(&self) -> &[DriverMatchRule] {
         &self.rules[..self.len]
     }
 
-    fn build_hot_entry(rule: &DriverMatchRuleV2) -> HotRuleMatcher {
+    fn build_hot_entry(rule: &DriverMatchRule) -> HotRuleMatcher {
         let key_mask = pack_match_mask(rule.match_mask);
         let key_word = pack_match_word(
             rule.bus_kind,
@@ -291,9 +291,9 @@ impl<const N: usize> DriverMatchTable<N> {
         }
     }
 
-    /// Install a validated declarative `DriverMatchRuleV2` in descending `(score, -rule_id)` order.
+    /// Install a validated declarative `DriverMatchRule` in descending `(score, -rule_id)` order.
     /// Rejects duplicate `rule_id` and equal-priority conflicting rules targeting another `class_id`.
-    pub fn register_rule(&mut self, rule: DriverMatchRuleV2) -> Result<usize, KernelErrorCode> {
+    pub fn register_rule(&mut self, rule: DriverMatchRule) -> Result<usize, KernelErrorCode> {
         rule.validate()?;
         if crate::composite::has_conflicting_match_rule(&self.rules[..self.len], &rule) {
             return Err(KernelErrorCode::ProviderConflict);
@@ -355,7 +355,7 @@ impl<const N: usize> DriverMatchTable<N> {
         self.len -= 1;
         self.hot[self.len] = HotRuleMatcher::empty();
         self.compat_hashes[self.len] = 0;
-        self.rules[self.len] = DriverMatchRuleV2::empty();
+        self.rules[self.len] = DriverMatchRule::empty();
         self.rebuild_indices();
         Ok(())
     }
@@ -371,7 +371,7 @@ impl<const N: usize> DriverMatchTable<N> {
     /// 3-tier match: O(1) exact `(bus, vid, did)` LUT -> bus-bucket bitset descending early-exit.
     #[inline]
     #[must_use]
-    pub fn match_device(&self, dev: &DeviceDescV2) -> Option<MatchedRule> {
+    pub fn match_device(&self, dev: &DeviceDesc) -> Option<MatchedRule> {
         if self.len == 0 {
             return None;
         }

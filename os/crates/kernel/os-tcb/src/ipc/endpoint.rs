@@ -3,12 +3,12 @@
 use super::{KERN_IPC_MAX_CAPS, KERN_IPC_MAX_WORDS};
 use os_abi::error::KernelErrorCode;
 use os_abi::fixed_ring::FixedRing;
-use os_abi::ipc::{EndpointDescV2, MsgTagV2};
+use os_abi::ipc::{EndpointDesc, MsgTag};
 
 /// Fixed-size IPC message body (no heap; cap ids are kernel object references).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MessageV2 {
-    pub tag: MsgTagV2,
+pub struct Message {
+    pub tag: MsgTag,
     pub words: [u64; KERN_IPC_MAX_WORDS],
     pub cap_ids: [u32; KERN_IPC_MAX_CAPS],
     pub cap_generations: [u32; KERN_IPC_MAX_CAPS],
@@ -16,11 +16,11 @@ pub struct MessageV2 {
     pub sender_badge: u64,
 }
 
-impl MessageV2 {
+impl Message {
     #[must_use]
     pub const fn empty() -> Self {
         Self {
-            tag: MsgTagV2(0),
+            tag: MsgTag(0),
             words: [0; KERN_IPC_MAX_WORDS],
             cap_ids: [0; KERN_IPC_MAX_CAPS],
             cap_generations: [0; KERN_IPC_MAX_CAPS],
@@ -30,7 +30,7 @@ impl MessageV2 {
     }
 }
 
-impl Default for MessageV2 {
+impl Default for Message {
     fn default() -> Self {
         Self::empty()
     }
@@ -39,7 +39,7 @@ impl Default for MessageV2 {
 /// Fixed-depth power-of-two ring queue used by an [`Endpoint`] (zero runtime `%` division).
 #[derive(Debug, Clone)]
 pub struct EndpointQueue<const CAP: usize> {
-    ring: FixedRing<MessageV2, CAP>,
+    ring: FixedRing<Message, CAP>,
 }
 
 impl<const CAP: usize> Default for EndpointQueue<CAP> {
@@ -52,7 +52,7 @@ impl<const CAP: usize> EndpointQueue<CAP> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            ring: FixedRing::new_filled(MessageV2::empty()),
+            ring: FixedRing::new_filled(Message::empty()),
         }
     }
 
@@ -66,12 +66,12 @@ impl<const CAP: usize> EndpointQueue<CAP> {
         self.ring.is_empty()
     }
 
-    pub fn push(&mut self, msg: MessageV2) -> Result<(), KernelErrorCode> {
+    pub fn push(&mut self, msg: Message) -> Result<(), KernelErrorCode> {
         self.ring.push(msg)
     }
 
-    pub fn pop(&mut self) -> Option<MessageV2> {
-        self.ring.pop_scrub(MessageV2::empty())
+    pub fn pop(&mut self) -> Option<Message> {
+        self.ring.pop_scrub(Message::empty())
     }
 }
 
@@ -87,8 +87,8 @@ pub struct Endpoint<const CAP: usize> {
 }
 
 impl<const CAP: usize> Endpoint<CAP> {
-    /// Construct from an ABI `EndpointDescV2` (full structural + CRC validation).
-    pub fn from_desc(desc: &EndpointDescV2) -> Result<Self, KernelErrorCode> {
+    /// Construct from an ABI `EndpointDesc` (full structural + CRC validation).
+    pub fn from_desc(desc: &EndpointDesc) -> Result<Self, KernelErrorCode> {
         desc.validate()?;
         if desc.max_queue_depth == 0 || usize::from(desc.max_queue_depth) > CAP {
             return Err(KernelErrorCode::InvalidField);
@@ -130,7 +130,7 @@ impl<const CAP: usize> Endpoint<CAP> {
     }
 
     /// Send a message; the kernel stamps `sender_badge` authoritatively (caller value ignored).
-    pub fn send(&mut self, sender_badge: u64, mut msg: MessageV2) -> Result<(), KernelErrorCode> {
+    pub fn send(&mut self, sender_badge: u64, mut msg: Message) -> Result<(), KernelErrorCode> {
         msg.tag.validate()?;
         if usize::from(msg.tag.caps_count()) != usize::from(msg.cap_count)
             || usize::from(msg.cap_count) > KERN_IPC_MAX_CAPS
@@ -145,7 +145,7 @@ impl<const CAP: usize> Endpoint<CAP> {
         self.queue.push(msg)
     }
 
-    pub fn recv(&mut self) -> Result<MessageV2, KernelErrorCode> {
+    pub fn recv(&mut self) -> Result<Message, KernelErrorCode> {
         self.queue.pop().ok_or(KernelErrorCode::ResourceNotFound)
     }
 

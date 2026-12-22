@@ -3,7 +3,7 @@
 //! ACPI MADT/MCFG/DMAR parsers, DualMonotonicClock, VT-d IOMMU, and GPR-only hardware CRC32C.
 
 use os_abi::arch_port::{ArchPort, FrameId, IommuDomainId, MonotonicClockKind, PagePerms};
-use os_abi::boot::MemoryMapEntryV2;
+use os_abi::boot::MemoryMapEntry;
 use os_abi::codec::crc32c_abi;
 use os_abi::constants::{
     KERN_MEM_TYPE_RESERVED, KERN_MEM_TYPE_USABLE, KERN_PAGE_PERM_EXEC, KERN_PAGE_PERM_READ,
@@ -91,7 +91,7 @@ fn ostd_gdt_tss_ist_idt_and_syscall_msr_contracts() {
 #[test]
 fn ostd_frame_allocator_pcid_context_and_xsave_contracts() {
     let entries = [
-        MemoryMapEntryV2 {
+        MemoryMapEntry {
             base_phys: 0,
             len_bytes: 0x4000,
             mem_type: KERN_MEM_TYPE_USABLE,
@@ -100,7 +100,7 @@ fn ostd_frame_allocator_pcid_context_and_xsave_contracts() {
             entry_crc32c: 0,
             reserved1: [0; 24],
         },
-        MemoryMapEntryV2 {
+        MemoryMapEntry {
             base_phys: 0x10_0000,
             len_bytes: 0x2000,
             mem_type: KERN_MEM_TYPE_RESERVED,
@@ -603,7 +603,7 @@ fn hybrid_cpuid_topology_x2apic_madt_and_srat_contracts() {
     assert!(synth.has_bmi1() && synth.has_bmi2() && synth.has_clwb());
     assert!(synth.has_rdpid() && synth.has_hybrid() && synth.has_hfi());
 
-    // 2. Hybrid P/E/LP-E topology builder + sealed HwTopologyDescV2 summary.
+    // 2. Hybrid P/E/LP-E topology builder + sealed HwTopologyDesc summary.
     let samples = [
         CpuLeafSample {
             logical_id: 0,

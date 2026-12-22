@@ -5,13 +5,13 @@
 //! - `AsyncTaskScheduler` acyclicity, foreground priority, and transitive subtree cancel
 //! - `CompositorScene` & `subtract_occluder_rect` mathematical Layer 2 non-occlusion invariant
 //! - `TerminalGridSoA` bounded ring scroll & dirty column spans
-//! - `ConsoleShmPortalHeaderV2` & `InitUserProcessDescV2` fail-closed validation
+//! - `ConsoleShmPortalHeader` & `InitUserProcessDesc` fail-closed validation
 
-use os_abi::async_abi::{AsyncEventKind, AsyncPriorityClass, AsyncSqeV2};
+use os_abi::async_abi::{AsyncEventKind, AsyncPriorityClass, AsyncSqe};
 use os_abi::compositor_abi::{
     CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_INTERACTIVE, CompositorLayerKind,
-    ConsoleShmPortalHeaderV2, INIT_USER_FLAG_INTERACTIVE, InitUserProcessDescV2,
-    SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2,
+    ConsoleShmPortalHeader, INIT_USER_FLAG_INTERACTIVE, InitUserProcessDesc,
+    SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDesc,
 };
 use os_abi::constants::{
     DOMAIN_CONSOLE, DOMAIN_GOV, KERN_CONSOLE_SHM_IDL_BUF_BYTES, KERN_CONSOLE_SHM_IDL_REP_OFF,
@@ -19,7 +19,7 @@ use os_abi::constants::{
     KERN_CONSOLE_SHM_SURFACE_OFF, KERN_USER_CONSOLE_BASE_VA, KERN_USER_CONSOLE_SHM_VA,
     KERN_USER_CONSOLE_STACK_GUARD_VA, KERN_USER_CONSOLE_STACK_TOP_VA, UI_PIXEL_FMT_BGRX8888,
 };
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
 use os_console::TerminalGridSoA;
 use os_svc_compositor::{LayerScene, intersect_rect, subtract_occluder_rect};
@@ -130,13 +130,13 @@ pub fn proof_kernel_async_port_domain_isolation_and_teardown() {
     let d1: u32 = kani::any();
     let d2: u32 = kani::any();
     kani::assume(d1 > 0 && d2 > 0 && d1 != d2);
-    let sqe = AsyncSqeV2 {
+    let sqe = AsyncSqe {
         event_kind: AsyncEventKind::DRIVER_IO_SUBMIT.0,
         priority_class: AsyncPriorityClass::ControlPlane as u8,
         domain_id: d1,
         cancel_epoch: 1,
         task_token: 77,
-        ..AsyncSqeV2::EMPTY
+        ..AsyncSqe::EMPTY
     }
     .seal();
     let res = port.submit_batch(&[sqe], &mut wheel, 0);
@@ -225,13 +225,13 @@ pub fn proof_async_task_scheduler_cancel_subtree_complete() {
 #[kani::proof]
 #[kani::unwind(6)]
 pub fn proof_compositor_subtract_occluder_never_intersects() {
-    let src = DirtyRectV2 {
+    let src = DirtyRect {
         x: kani::any(),
         y: kani::any(),
         width: kani::any(),
         height: kani::any(),
     };
-    let occ = DirtyRectV2 {
+    let occ = DirtyRect {
         x: kani::any(),
         y: kani::any(),
         width: kani::any(),
@@ -259,13 +259,13 @@ pub fn proof_compositor_subtract_occluder_never_intersects() {
 )]
 pub fn proof_compositor_layer2_rejects_unprivileged_and_clips_all_client_damage() {
     let mut scene: LayerScene<4> = LayerScene::new();
-    let occ = DirtyRectV2 {
+    let occ = DirtyRect {
         x: 100,
         y: 100,
         width: 200,
         height: 80,
     };
-    let base = SurfaceLayerDescV2 {
+    let base = SurfaceLayerDesc {
         magic: 0,
         abi_version: 0,
         z_layer: CompositorLayerKind::Layer2TrustedApproval as u8,
@@ -289,7 +289,7 @@ pub fn proof_compositor_layer2_rejects_unprivileged_and_clips_all_client_damage(
         Err(KernelErrorCode::PermissionDenied)
     );
 
-    let trusted = SurfaceLayerDescV2 {
+    let trusted = SurfaceLayerDesc {
         owner_domain_id: u32::from(DOMAIN_GOV),
         flags: SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY,
         ..base
@@ -297,14 +297,14 @@ pub fn proof_compositor_layer2_rejects_unprivileged_and_clips_all_client_damage(
     .seal();
     assert!(scene.upsert_layer(trusted).is_ok());
 
-    let client = DirtyRectV2 {
+    let client = DirtyRect {
         x: kani::any(),
         y: kani::any(),
         width: kani::any(),
         height: kani::any(),
     };
     kani::assume(client.right() <= 1024 && client.bottom() <= 768);
-    let mut out = [DirtyRectV2::default(); 4];
+    let mut out = [DirtyRect::default(); 4];
     let n = scene.clip_client_damage(1024, 768, &[client], &mut out);
     let mut i = 0usize;
     while i < n {
@@ -336,7 +336,7 @@ pub fn proof_terminal_grid_soa_ring_scroll_and_dirty_spans_bounded() {
     crate::stub_hasher_write_u32_words
 )]
 pub fn proof_console_shm_portal_rejects_overlap_and_bad_crc() {
-    let mut hdr = ConsoleShmPortalHeaderV2 {
+    let mut hdr = ConsoleShmPortalHeader {
         magic: 0,
         abi_version: 0,
         pixel_format: UI_PIXEL_FMT_BGRX8888,
@@ -391,7 +391,7 @@ pub fn proof_console_shm_portal_rejects_overlap_and_bad_crc() {
 pub fn proof_init_user_process_rejects_higher_half_and_zero_sha() {
     let hi_va: u64 = kani::any();
     kani::assume(hi_va >= 0xFFFF_8000_0000_0000);
-    let desc = InitUserProcessDescV2 {
+    let desc = InitUserProcessDesc {
         magic: 0,
         abi_version: 0,
         flags: INIT_USER_FLAG_INTERACTIVE,
@@ -415,7 +415,7 @@ pub fn proof_init_user_process_rejects_higher_half_and_zero_sha() {
     .seal();
     assert_eq!(desc.validate(), Err(KernelErrorCode::InvalidField));
 
-    let zero_sha = InitUserProcessDescV2 {
+    let zero_sha = InitUserProcessDesc {
         entry_vaddr: KERN_USER_CONSOLE_BASE_VA,
         image_sha256: [0u8; 32],
         ..desc

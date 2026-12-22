@@ -1,4 +1,4 @@
-//! Self-registering per-domain `IdlOpContractV2` descriptors for GateOS core Ring 1 services
+//! Self-registering per-domain `IdlOpContract` descriptors for GateOS core Ring 1 services
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap; same `IdlSchemaRegistry::register` path
 //! as dynamic external services loaded after boot).
 
@@ -17,7 +17,7 @@ use os_abi::constants::{
     OP_USER_JOB_CANCEL, OP_USER_JOBS_LIST, SVC_TIER_T0_READ_ONLY, SVC_TIER_T2_ELEVATED,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlEffectMask, IdlOpContractV2, IdlParamSpecV2, copy_fixed_ascii};
+use os_abi::idl::{IdlEffectMask, IdlOpContract, IdlParamSpec, copy_fixed_ascii};
 use os_abi::native_bus::NativeOpKind;
 
 use crate::idl_registry::IdlSchemaRegistry;
@@ -58,7 +58,7 @@ pub(crate) struct OpDef {
     pub effect_bits: u32,
     pub contract_flags: u16,
     pub required_rights: u32,
-    pub params: &'static [IdlParamSpecV2],
+    pub params: &'static [IdlParamSpec],
     pub value_hints: &'static [(u16, &'static str)],
 }
 
@@ -68,10 +68,10 @@ impl OpDef {
         self
     }
 
-    pub(crate) const fn build_with_sha(&self, schema_sha256: [u8; 32]) -> IdlOpContractV2 {
+    pub(crate) const fn build_with_sha(&self, schema_sha256: [u8; 32]) -> IdlOpContract {
         let (name, name_len) = copy_fixed_ascii::<48>(self.name);
         let (summary, summary_len) = copy_fixed_ascii::<64>(self.summary);
-        let mut params = [IdlParamSpecV2::empty(); IDL_MAX_PARAMS];
+        let mut params = [IdlParamSpec::empty(); IDL_MAX_PARAMS];
         let pcount = if self.params.len() < IDL_MAX_PARAMS {
             self.params.len()
         } else {
@@ -91,7 +91,7 @@ impl OpDef {
             os_abi::constants::DOMAIN_NS => KERN_OBJ_NAMESPACE,
             _ => KERN_OBJ_DEVICE,
         };
-        IdlOpContractV2 {
+        IdlOpContract {
             domain_id: self.domain_id,
             operation_id: self.operation_id,
             contract_version: 1,
@@ -115,7 +115,7 @@ impl OpDef {
         }
     }
 
-    pub(crate) const fn seal(&self) -> IdlOpContractV2 {
+    pub(crate) const fn seal(&self) -> IdlOpContract {
         self.build_with_sha([0; 32]).sealed()
     }
 }
@@ -126,7 +126,7 @@ pub(crate) const fn ro(
     domain_id: u16,
     operation_id: u32,
     op_kind: NativeOpKind,
-    params: &'static [IdlParamSpecV2],
+    params: &'static [IdlParamSpec],
 ) -> OpDef {
     OpDef {
         name,

@@ -10,9 +10,9 @@ use os_abi::constants::{
     SVC_TIER_T2_ELEVATED,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::policy::{PrincipalCeilingV2, StaticNamespaceBindingV2, StaticUriPrefixV2};
-use os_abi::policy_desc::StaticPolicyDescV2;
-use os_abi::uri::CanonicalUriV2;
+use os_abi::policy::{PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
+use os_abi::policy_desc::StaticPolicyDesc;
+use os_abi::uri::CanonicalUri;
 use os_tcb::cspace::{CapEntry, CapSpace, EpochBitmap, NO_CAP};
 use os_tcb::governance::approval::{APPROVAL_EXPIRED, ApprovalQueue};
 use os_tcb::governance::gate::{ChargeVector, GateRequest, evaluate_and_mint};
@@ -118,13 +118,13 @@ impl ArchPort for FaultArch {
     }
 }
 
-fn prefix(raw: &str) -> Option<StaticUriPrefixV2> {
-    let canonical = CanonicalUriV2::from_raw(raw).ok()?;
-    StaticUriPrefixV2::from_canonical(&canonical).ok()
+fn prefix(raw: &str) -> Option<StaticUriPrefix> {
+    let canonical = CanonicalUri::from_raw(raw).ok()?;
+    StaticUriPrefix::from_canonical(&canonical).ok()
 }
 
 fn policy() -> Option<PolicyState> {
-    let mut desc = StaticPolicyDescV2::zeroed();
+    let mut desc = StaticPolicyDesc::zeroed();
     desc.deny_agent_subprocesses = 1;
     desc.fail_closed_ledger = 1;
     desc.default_permit_ttl_secs = 30;
@@ -138,7 +138,7 @@ fn policy() -> Option<PolicyState> {
     desc.allowed_count = 1;
     desc.allowed_mutation_prefixes[0] = prefix("kern.vfs://workspace")?;
     desc.ceiling_count = 1;
-    desc.ceilings[0] = PrincipalCeilingV2 {
+    desc.ceilings[0] = PrincipalCeiling {
         kind: SVC_PRINCIPAL_AI_AGENT,
         max_tier: SVC_TIER_MAX,
         require_elicitation_for_t2: 1,
@@ -150,7 +150,7 @@ fn policy() -> Option<PolicyState> {
         reserved: 0,
     };
     desc.binding_count = 1;
-    desc.bindings[0] = StaticNamespaceBindingV2 {
+    desc.bindings[0] = StaticNamespaceBinding {
         mount_prefix: prefix("kern.vfs://workspace")?,
         provider_scheme: prefix("kern.vfs://")?,
         target_root: prefix("kern.vfs://workspace")?,
@@ -330,7 +330,7 @@ fn epoch_overflow_budget_exhaustion_and_policy_downgrade_fail_closed() {
     );
     // Attempt every downgrade dimension: ttl, delegation depth, protected drop, mutation
     // widening, ceiling relaxation, writable binding widening.
-    let mut cases: Vec<StaticPolicyDescV2> = Vec::new();
+    let mut cases: Vec<StaticPolicyDesc> = Vec::new();
     let mut ttl = baseline;
     ttl.default_permit_ttl_secs = baseline.default_permit_ttl_secs + 1;
     cases.push(ttl);
@@ -360,7 +360,7 @@ fn epoch_overflow_budget_exhaustion_and_policy_downgrade_fail_closed() {
     let mut writable_new = baseline;
     writable_new.binding_count = 2;
     if let Some(extra) = prefix("kern.vfs://") {
-        writable_new.bindings[1] = StaticNamespaceBindingV2 {
+        writable_new.bindings[1] = StaticNamespaceBinding {
             mount_prefix: extra,
             provider_scheme: prefix("kern.vfs://").unwrap_or(binding.bindings[0].provider_scheme),
             target_root: extra,
@@ -395,7 +395,7 @@ fn revoke_in_flight_cap_check_and_dry_run_permit_are_fail_closed() {
     let Some(state) = policy() else {
         return;
     };
-    let Ok(uri) = CanonicalUriV2::from_raw("kern.vfs://workspace/a.log") else {
+    let Ok(uri) = CanonicalUri::from_raw("kern.vfs://workspace/a.log") else {
         return;
     };
     let Some(all) = rights_mask_allowed_for_kind(KERN_OBJ_UNTYPED) else {

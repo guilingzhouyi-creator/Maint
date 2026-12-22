@@ -2,18 +2,18 @@
 
 use os_abi::*;
 
-fn sample_policy() -> Option<StaticPolicyDescV2> {
-    let mut p = StaticPolicyDescV2::zeroed();
+fn sample_policy() -> Option<StaticPolicyDesc> {
+    let mut p = StaticPolicyDesc::zeroed();
     p.profile_id_len = 12;
     p.profile_id[..12].copy_from_slice(b"strict-ring0");
     p.protected_count = 1;
-    let uri = CanonicalUriV2::from_raw("kern.gov://policy").ok()?;
-    p.protected_uri_prefixes[0] = StaticUriPrefixV2::from_canonical(&uri).ok()?;
+    let uri = CanonicalUri::from_raw("kern.gov://policy").ok()?;
+    p.protected_uri_prefixes[0] = StaticUriPrefix::from_canonical(&uri).ok()?;
     p.allowed_count = 1;
-    let ctl = CanonicalUriV2::from_raw("kern.gov://policy/ctl").ok()?;
-    p.allowed_mutation_prefixes[0] = StaticUriPrefixV2::from_canonical(&ctl).ok()?;
+    let ctl = CanonicalUri::from_raw("kern.gov://policy/ctl").ok()?;
+    p.allowed_mutation_prefixes[0] = StaticUriPrefix::from_canonical(&ctl).ok()?;
     p.ceiling_count = 1;
-    p.ceilings[0] = PrincipalCeilingV2 {
+    p.ceilings[0] = PrincipalCeiling {
         kind: SVC_PRINCIPAL_AI_AGENT,
         max_tier: SVC_TIER_T2_ELEVATED,
         require_elicitation_for_t2: 1,
@@ -25,11 +25,11 @@ fn sample_policy() -> Option<StaticPolicyDescV2> {
         reserved: 0,
     };
     p.binding_count = 1;
-    let prov = CanonicalUriV2::from_raw("kern.gov://").ok()?;
-    p.bindings[0] = StaticNamespaceBindingV2 {
-        mount_prefix: StaticUriPrefixV2::from_canonical(&uri).ok()?,
-        provider_scheme: StaticUriPrefixV2::from_canonical(&prov).ok()?,
-        target_root: StaticUriPrefixV2::empty(),
+    let prov = CanonicalUri::from_raw("kern.gov://").ok()?;
+    p.bindings[0] = StaticNamespaceBinding {
+        mount_prefix: StaticUriPrefix::from_canonical(&uri).ok()?,
+        provider_scheme: StaticUriPrefix::from_canonical(&prov).ok()?,
+        target_root: StaticUriPrefix::empty(),
         read_only: 0,
         flags: 0,
         reserved: 0,
@@ -40,51 +40,51 @@ fn sample_policy() -> Option<StaticPolicyDescV2> {
 
 #[test]
 fn v2_descriptor_sizes_and_alignments_are_locked() {
-    assert_eq!(core::mem::size_of::<MemoryMapEntryV2>(), 48);
-    assert_eq!(core::mem::size_of::<BootRingTableV2>(), 32);
-    assert_eq!(core::mem::size_of::<BootCNodeDescV2>(), 32);
-    assert_eq!(core::mem::size_of::<FirmwareAttestV2>(), 128);
-    assert_eq!(core::mem::size_of::<HwTopologyDescV2>(), 64);
-    assert_eq!(core::mem::size_of::<KernelBootInfoV2>(), 192);
-    assert_eq!(core::mem::align_of::<KernelBootInfoV2>(), 8);
+    assert_eq!(core::mem::size_of::<MemoryMapEntry>(), 48);
+    assert_eq!(core::mem::size_of::<BootRingTable>(), 32);
+    assert_eq!(core::mem::size_of::<BootCNodeDesc>(), 32);
+    assert_eq!(core::mem::size_of::<FirmwareAttest>(), 128);
+    assert_eq!(core::mem::size_of::<HwTopologyDesc>(), 64);
+    assert_eq!(core::mem::size_of::<KernelBootInfo>(), 192);
+    assert_eq!(core::mem::align_of::<KernelBootInfo>(), 8);
 
-    assert_eq!(core::mem::size_of::<CapSlotDescV2>(), 128);
-    assert_eq!(core::mem::size_of::<UntypedDescV2>(), 64);
-    assert_eq!(core::mem::size_of::<PageGrantDescV2>(), 128);
-    assert_eq!(core::mem::size_of::<DmaSgEntryV2>(), 64);
-    assert_eq!(core::mem::size_of::<IommuMapDescV2>(), 64);
-    assert_eq!(core::mem::size_of::<NvmeFdpZoneDescV2>(), 64);
-    assert_eq!(core::mem::size_of::<NvmeQueueCapDescV2>(), 64);
-    assert_eq!(core::mem::size_of::<ZnsObjectZoneHintV2>(), 32);
+    assert_eq!(core::mem::size_of::<CapSlotDesc>(), 128);
+    assert_eq!(core::mem::size_of::<UntypedDesc>(), 64);
+    assert_eq!(core::mem::size_of::<PageGrantDesc>(), 128);
+    assert_eq!(core::mem::size_of::<DmaSgEntry>(), 64);
+    assert_eq!(core::mem::size_of::<IommuMapDesc>(), 64);
+    assert_eq!(core::mem::size_of::<NvmeFdpZoneDesc>(), 64);
+    assert_eq!(core::mem::size_of::<NvmeQueueCapDesc>(), 64);
+    assert_eq!(core::mem::size_of::<ZnsObjectZoneHint>(), 32);
 
-    assert_eq!(core::mem::size_of::<BudgetContextDescV2>(), 128);
-    assert_eq!(core::mem::size_of::<NativeRequestV2>(), 896);
-    assert_eq!(core::mem::size_of::<NativeReplyV2>(), 576);
+    assert_eq!(core::mem::size_of::<BudgetContextDesc>(), 128);
+    assert_eq!(core::mem::size_of::<NativeRequest>(), 896);
+    assert_eq!(core::mem::size_of::<NativeReply>(), 576);
 
-    assert_eq!(core::mem::size_of::<BusFrameHeaderV2>(), 64);
-    assert_eq!(core::mem::size_of::<OperationManifestV2>(), 64);
-    assert_eq!(core::mem::align_of::<OperationManifestV2>(), 8);
-    assert_eq!(core::mem::size_of::<CapTransferDescV2>(), 32);
-    assert_eq!(core::mem::size_of::<BusReplyHeaderV2>(), 64);
-    assert_eq!(core::mem::size_of::<ElicitationRespondPayloadV2>(), 184);
+    assert_eq!(core::mem::size_of::<BusFrameHeader>(), 64);
+    assert_eq!(core::mem::size_of::<OperationManifest>(), 64);
+    assert_eq!(core::mem::align_of::<OperationManifest>(), 8);
+    assert_eq!(core::mem::size_of::<CapTransferDesc>(), 32);
+    assert_eq!(core::mem::size_of::<BusReplyHeader>(), 64);
+    assert_eq!(core::mem::size_of::<ElicitationRespondPayload>(), 184);
 
-    assert_eq!(core::mem::size_of::<ShmRingHeaderV2>(), 192);
-    assert_eq!(core::mem::align_of::<ShmRingHeaderV2>(), 64);
-    assert_eq!(core::mem::size_of::<ShmFrameSlotHeaderV2>(), 32);
+    assert_eq!(core::mem::size_of::<ShmRingHeader>(), 192);
+    assert_eq!(core::mem::align_of::<ShmRingHeader>(), 64);
+    assert_eq!(core::mem::size_of::<ShmFrameSlotHeader>(), 32);
 
-    assert_eq!(core::mem::size_of::<GlobalObjectRefV2>(), 64);
-    assert_eq!(core::mem::size_of::<DiagFrameV2>(), 64);
-    assert_eq!(core::mem::size_of::<EndpointDescV2>(), 64);
-    assert_eq!(core::mem::size_of::<NotificationDescV2>(), 64);
-    assert_eq!(core::mem::size_of::<ReplyDescV2>(), 64);
-    assert_eq!(core::mem::size_of::<IpcBufferDescV2>(), 64);
-    assert_eq!(core::mem::size_of::<FaultFrameV2>(), 64);
+    assert_eq!(core::mem::size_of::<GlobalObjectRef>(), 64);
+    assert_eq!(core::mem::size_of::<DiagFrame>(), 64);
+    assert_eq!(core::mem::size_of::<EndpointDesc>(), 64);
+    assert_eq!(core::mem::size_of::<NotificationDesc>(), 64);
+    assert_eq!(core::mem::size_of::<ReplyDesc>(), 64);
+    assert_eq!(core::mem::size_of::<IpcBufferDesc>(), 64);
+    assert_eq!(core::mem::size_of::<FaultFrame>(), 64);
 
-    assert_eq!(core::mem::size_of::<StaticUriPrefixV2>(), 66);
-    assert_eq!(core::mem::size_of::<PrincipalCeilingV2>(), 40);
-    assert_eq!(core::mem::size_of::<StaticNamespaceBindingV2>(), 202);
+    assert_eq!(core::mem::size_of::<StaticUriPrefix>(), 66);
+    assert_eq!(core::mem::size_of::<PrincipalCeiling>(), 40);
+    assert_eq!(core::mem::size_of::<StaticNamespaceBinding>(), 202);
     assert_eq!(
-        core::mem::size_of::<StaticPolicyDescV2>(),
+        core::mem::size_of::<StaticPolicyDesc>(),
         SVC_POLICY_DESC_BYTES
     );
 }
@@ -98,7 +98,7 @@ fn static_policy_roundtrip_and_validation() {
     };
     assert_eq!(policy.validate(), Ok(()));
     let bytes = policy.to_le_bytes();
-    let decoded = StaticPolicyDescV2::from_le_bytes(&bytes);
+    let decoded = StaticPolicyDesc::from_le_bytes(&bytes);
     assert_eq!(decoded, policy);
     assert_eq!(decoded.validate(), Ok(()));
     assert_eq!(policy.compute_policy_sha256(), policy.policy_sha256);
@@ -106,7 +106,7 @@ fn static_policy_roundtrip_and_validation() {
 
 #[test]
 fn mcp_bus_header_crc_tamper_is_rejected() {
-    let hdr = BusFrameHeaderV2 {
+    let hdr = BusFrameHeader {
         magic: ABI_BUS_FRAME_MAGIC,
         abi_version: ABI_VERSION,
         opcode: BUS_OP_PING,
@@ -126,16 +126,16 @@ fn mcp_bus_header_crc_tamper_is_rejected() {
     };
     assert_eq!(hdr.validate_header(), Err(KernelErrorCode::InvalidCrc));
     let mut bytes = hdr.to_le_bytes();
-    let parsed = BusFrameHeaderV2::from_le_bytes(&bytes);
+    let parsed = BusFrameHeader::from_le_bytes(&bytes);
     assert_eq!(parsed.validate_header(), Ok(()));
     bytes[16] ^= 0x01;
-    let tampered = BusFrameHeaderV2::from_le_bytes(&bytes);
+    let tampered = BusFrameHeader::from_le_bytes(&bytes);
     assert_eq!(tampered.validate_header(), Err(KernelErrorCode::InvalidCrc));
 }
 
 #[test]
 fn capability_and_dma_roundtrip() {
-    let cap = CapSlotDescV2 {
+    let cap = CapSlotDesc {
         magic: ABI_CAP_SLOT_MAGIC,
         abi_version: ABI_VERSION,
         cap_kind: KERN_OBJ_FRAME,
@@ -157,11 +157,11 @@ fn capability_and_dma_roundtrip() {
         slot_crc32c: 0,
     };
     let bytes = cap.to_le_bytes();
-    let decoded = CapSlotDescV2::from_le_bytes(&bytes);
+    let decoded = CapSlotDesc::from_le_bytes(&bytes);
     assert_eq!(decoded.validate(), Ok(()));
     assert!(decoded.is_live());
 
-    let dma = DmaSgEntryV2 {
+    let dma = DmaSgEntry {
         magic: ABI_DMA_SG_MAGIC,
         abi_version: ABI_VERSION,
         flags: 0,
@@ -181,13 +181,13 @@ fn capability_and_dma_roundtrip() {
         reserved3: 0,
     };
     let bytes = dma.to_le_bytes();
-    let decoded = DmaSgEntryV2::from_le_bytes(&bytes);
+    let decoded = DmaSgEntry::from_le_bytes(&bytes);
     assert_eq!(decoded.validate(), Ok(()));
 }
 
 #[test]
 fn budget_context_and_native_request_roundtrip() {
-    let mut b = BudgetContextDescV2 {
+    let mut b = BudgetContextDesc {
         magic: ABI_BUDGET_CTX_MAGIC,
         abi_version: ABI_VERSION,
         flags: 0,
@@ -214,10 +214,10 @@ fn budget_context_and_native_request_roundtrip() {
         reserved4: 0,
     };
     let bytes = b.to_le_bytes();
-    b = BudgetContextDescV2::from_le_bytes(&bytes);
+    b = BudgetContextDesc::from_le_bytes(&bytes);
     assert_eq!(b.validate(), Ok(()));
 
-    let mut nvme_bad = NvmeFdpZoneDescV2 {
+    let mut nvme_bad = NvmeFdpZoneDesc {
         magic: ABI_NVME_FDP_MAGIC,
         abi_version: ABI_VERSION,
         flags: 0,
@@ -234,13 +234,13 @@ fn budget_context_and_native_request_roundtrip() {
         reserved2: 0,
     };
     let nvme_bytes = nvme_bad.to_le_bytes();
-    nvme_bad = NvmeFdpZoneDescV2::from_le_bytes(&nvme_bytes);
+    nvme_bad = NvmeFdpZoneDesc::from_le_bytes(&nvme_bytes);
     assert_eq!(nvme_bad.validate(), Err(KernelErrorCode::InvalidLength));
 }
 
 #[test]
 fn boot_and_shm_header_validate() {
-    let mmap0 = MemoryMapEntryV2 {
+    let mmap0 = MemoryMapEntry {
         base_phys: 0x1000,
         len_bytes: 0x10000,
         mem_type: KERN_MEM_TYPE_USABLE,
@@ -249,10 +249,10 @@ fn boot_and_shm_header_validate() {
         entry_crc32c: 0,
         reserved1: [0; 24],
     };
-    let mmap = MemoryMapEntryV2::from_le_bytes(&mmap0.to_le_bytes());
+    let mmap = MemoryMapEntry::from_le_bytes(&mmap0.to_le_bytes());
     assert_eq!(mmap.validate(), Ok(()));
 
-    let ring0 = BootRingTableV2 {
+    let ring0 = BootRingTable {
         ring_table_phys: 0x2000,
         ring_count: 2,
         slot_bytes: 64,
@@ -262,10 +262,10 @@ fn boot_and_shm_header_validate() {
         reserved_pad0: 0,
         reserved1: 0,
     };
-    let ring = BootRingTableV2::from_le_bytes(&ring0.to_le_bytes());
+    let ring = BootRingTable::from_le_bytes(&ring0.to_le_bytes());
     assert_eq!(ring.validate(), Ok(()));
 
-    let cnode0 = BootCNodeDescV2 {
+    let cnode0 = BootCNodeDesc {
         root_cnode_phys: 0x3000,
         radix_bits: 5,
         guard_bits: 0,
@@ -276,17 +276,17 @@ fn boot_and_shm_header_validate() {
         crc32c: 0,
         reserved2: 0,
     };
-    let cnode = BootCNodeDescV2::from_le_bytes(&cnode0.to_le_bytes());
+    let cnode = BootCNodeDesc::from_le_bytes(&cnode0.to_le_bytes());
     assert_eq!(cnode.validate(), Ok(()));
 
-    let shm = ShmRingHeaderV2::new(4, 256, 1024);
+    let shm = ShmRingHeader::new(4, 256, 1024);
     assert_eq!(shm.validate(), Ok(()));
-    let slot = ShmFrameSlotHeaderV2 {
+    let slot = ShmFrameSlotHeader {
         seq: 1,
         payload_len: 64,
         payload_crc32c: crc32c_abi(b"payload"),
         flags: ABI_SHM_SLOT_FLAG_BUS,
-        frame_kind: ABI_FRAME_KIND_BUS_V2,
+        frame_kind: ABI_FRAME_KIND_BUS,
         reserved0: 0,
         reserved1: 0,
     };

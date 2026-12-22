@@ -1,6 +1,6 @@
 //! Stage P4 band-staged blitter fail-closed bounds & exact copy regression contracts.
 
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
 use os_arch_x86_64::blit_dirty_rect_band_slice;
 
@@ -24,7 +24,7 @@ fn band_blit_copies_exact_scanlines_and_rejects_underflow_or_overrun() {
         stride,
         fb_h,
         32,
-        DirtyRectV2 {
+        DirtyRect {
             x: 8,
             y: 36,
             width: 16,
@@ -44,7 +44,7 @@ fn band_blit_copies_exact_scanlines_and_rejects_underflow_or_overrun() {
         stride,
         fb_h,
         32,
-        DirtyRectV2 {
+        DirtyRect {
             x: 0,
             y: 16,
             width: 8,
@@ -62,7 +62,7 @@ fn band_blit_copies_exact_scanlines_and_rejects_underflow_or_overrun() {
         stride,
         fb_h,
         32,
-        DirtyRectV2 {
+        DirtyRect {
             x: 0,
             y: 44,
             width: 8,

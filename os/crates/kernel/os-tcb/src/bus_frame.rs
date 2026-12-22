@@ -1,9 +1,9 @@
 //! Bus frame codec helpers and `Ring0ClientPort` framed dispatcher delegating to `dispatch_native`.
 
 use os_abi::arch_port::ArchPort;
-use os_abi::bus_frame::BusFrameHeaderV2;
-use os_abi::bus_payload::{ActionPayloadViewV2, ElicitationRespondPayloadV2};
-use os_abi::bus_reply::{BusReplyHeaderV2, CapTransferDescV2};
+use os_abi::bus_frame::BusFrameHeader;
+use os_abi::bus_payload::{ActionPayloadView, ElicitationRespondPayload};
+use os_abi::bus_reply::{BusReplyHeader, CapTransferDesc};
 use os_abi::codec::pack_u64_pair;
 use os_abi::constants::{
     ABI_BUS_REPLY_MAGIC, ABI_MAX_BUS_PAYLOAD_BYTES, ABI_NATIVE_INLINE_PAYLOAD_MAX, ABI_VERSION,
@@ -34,16 +34,16 @@ pub struct ReplyFrameMeta {
 }
 
 /// Parse the 64-byte bus header and full frame directly (single header CRC + payload||caps CRC).
-pub fn parse_frame(request: &[u8]) -> Result<(BusFrameHeaderV2, &[u8], usize), KernelErrorCode> {
-    BusFrameHeaderV2::parse_and_validate_frame(request)
+pub fn parse_frame(request: &[u8]) -> Result<(BusFrameHeader, &[u8], usize), KernelErrorCode> {
+    BusFrameHeader::parse_and_validate_frame(request)
 }
 
-/// Decode one out-of-band `CapTransferDescV2` at `caps_offset + index * 32` without re-serializing.
+/// Decode one out-of-band `CapTransferDesc` at `caps_offset + index * 32` without re-serializing.
 pub fn parse_cap_transfer(
     request: &[u8],
     caps_offset: usize,
     index: usize,
-) -> Result<CapTransferDescV2, KernelErrorCode> {
+) -> Result<CapTransferDesc, KernelErrorCode> {
     let start = caps_offset
         .checked_add(
             index
@@ -59,14 +59,14 @@ pub fn parse_cap_transfer(
     };
     let mut buf = [0u8; 32];
     buf.copy_from_slice(slice);
-    CapTransferDescV2::parse_and_validate(&buf)
+    CapTransferDesc::parse_and_validate(&buf)
 }
 
-/// Encode an `BusReplyHeaderV2` (with payload CRC) + payload + optional cap descriptors.
+/// Encode an `BusReplyHeader` (with payload CRC) + payload + optional cap descriptors.
 pub fn encode_reply(
     meta: &ReplyFrameMeta,
     payload: &[u8],
-    caps: &[CapTransferDescV2],
+    caps: &[CapTransferDesc],
     out: &mut [u8],
 ) -> Result<usize, KernelErrorCode> {
     if payload.len() > ABI_MAX_BUS_PAYLOAD_BYTES
@@ -82,7 +82,7 @@ pub fn encode_reply(
         return Err(KernelErrorCode::BufferTooSmall);
     }
     let payload_crc32c = os_abi::codec::crc32c_abi(payload);
-    let hdr = BusReplyHeaderV2 {
+    let hdr = BusReplyHeader {
         magic: ABI_BUS_REPLY_MAGIC,
         abi_version: ABI_VERSION,
         status_code: meta.status_code,
@@ -133,7 +133,7 @@ pub(crate) fn dispatch_elicitation_respond<
     const APPROVALS: usize,
 >(
     state: &mut KernelState<P, CAPS, AUDIT, APPROVALS>,
-    header: &BusFrameHeaderV2,
+    header: &BusFrameHeader,
     payload_bytes: &[u8],
     out_reply: &mut [u8],
 ) -> Result<usize, KernelErrorCode> {
@@ -146,7 +146,7 @@ pub(crate) fn dispatch_elicitation_respond<
     {
         return Err(KernelErrorCode::PermissionDenied);
     }
-    let elicit = ElicitationRespondPayloadV2::parse(payload_bytes)?;
+    let elicit = ElicitationRespondPayload::parse(payload_bytes)?;
     if out_reply.len() < 80 {
         return Err(KernelErrorCode::BufferTooSmall);
     }
@@ -227,7 +227,7 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
         {
             return Err(KernelErrorCode::PermissionDenied);
         }
-        let payload = ActionPayloadViewV2::parse_parts(payload_bytes)?;
+        let payload = ActionPayloadView::parse_parts(payload_bytes)?;
         let meta = parse_dispatch_tlv_meta(payload.args_tlv)?;
         let tool_id = meta.tool_id.unwrap_or_else(|| u32::from(header.opcode));
         let op_mode = meta.op_mode.unwrap_or(SVC_OP_MODE_EXECUTE);

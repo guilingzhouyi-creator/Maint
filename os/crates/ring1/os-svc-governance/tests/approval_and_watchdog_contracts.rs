@@ -1,7 +1,7 @@
 //! Stage 4A Ring 1 Governance contracts: Ring1ApprovalChannel exact power.halt binding
 //! and 3-level RenderLivenessWatchdog escalation & recovery.
 
-use os_abi::bus_payload::ElicitationRespondPayloadV2;
+use os_abi::bus_payload::ElicitationRespondPayload;
 use os_abi::constants::{
     DOMAIN_CONSOLE, DOMAIN_STORAGE, OP_CONSOLE_POWER_HALT, OP_STORAGE_DISK_FORMAT,
     SVC_APPROVAL_DECISION_APPROVE,
@@ -9,7 +9,7 @@ use os_abi::constants::{
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::approval_action_sha256;
 use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm};
-use os_abi::stream_abi::{RenderWatchdogAction, RenderWatchdogState, StreamRenderHeartbeatV2};
+use os_abi::stream_abi::{RenderWatchdogAction, RenderWatchdogState, StreamRenderHeartbeat};
 use os_svc_governance::{
     RenderLivenessWatchdog, RenderWatchdogConfig, Ring1ApprovalChannel, StageApprovalSpec,
 };
@@ -45,7 +45,7 @@ fn approval_channel_prevents_replay_and_blocks_non_halt_t2_from_halting() {
         return;
     };
 
-    let raw = ElicitationRespondPayloadV2 {
+    let raw = ElicitationRespondPayload {
         approval_id: intent.approval_id,
         policy_epoch: 3,
         session_badge: 42,
@@ -59,7 +59,7 @@ fn approval_channel_prevents_replay_and_blocks_non_halt_t2_from_halting() {
         crc32c: 0,
         reserved1: 0,
     };
-    let resp_res = ElicitationRespondPayloadV2::parse(&raw.to_le_bytes());
+    let resp_res = ElicitationRespondPayload::parse(&raw.to_le_bytes());
     assert!(resp_res.is_ok());
     let Ok(resp) = resp_res else {
         return;
@@ -95,12 +95,12 @@ fn approval_channel_prevents_replay_and_blocks_non_halt_t2_from_halting() {
     let Ok(h_intent) = h_intent else {
         return;
     };
-    let h_raw = ElicitationRespondPayloadV2 {
+    let h_raw = ElicitationRespondPayload {
         approval_id: h_intent.approval_id,
         bound_action_sha256: approval_action_sha256(DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT),
         ..raw
     };
-    let h_resp = ElicitationRespondPayloadV2::parse(&h_raw.to_le_bytes());
+    let h_resp = ElicitationRespondPayload::parse(&h_raw.to_le_bytes());
     assert!(h_resp.is_ok());
     let Ok(h_resp) = h_resp else {
         return;
@@ -132,7 +132,7 @@ fn approval_channel_prevents_replay_and_blocks_non_halt_t2_from_halting() {
 
 #[test]
 fn render_watchdog_escalates_l1_l2_l3_and_recovers_on_rerender() {
-    let hb = StreamRenderHeartbeatV2::new();
+    let hb = StreamRenderHeartbeat::new();
     hb.pulse_loop(100, 12);
     hb.record_commit(100, 1, 1, 1);
 

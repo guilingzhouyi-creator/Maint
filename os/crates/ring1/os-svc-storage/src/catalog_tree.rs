@@ -4,7 +4,7 @@
 
 use os_abi::error::KernelErrorCode;
 use os_abi::storage_fs_abi::{
-    STORAGE_ENTRY_FLAG_PINNED_SNAPSHOT, StorageDirEntryV2, StorageEntryKind, StoragePageCursorV2,
+    STORAGE_ENTRY_FLAG_PINNED_SNAPSHOT, StorageDirEntry, StorageEntryKind, StoragePageCursor,
 };
 
 /// Canonical root collection identifier inside every [`CatalogTreeIndex`].
@@ -42,7 +42,7 @@ pub struct CatalogTreeIndex<const CAP: usize = 64> {
     used_mask: [u64; 2],
     quarantine_mask: [u64; 2],
     prev_kind: [u8; CAP],
-    entries: [StorageDirEntryV2; CAP],
+    entries: [StorageDirEntry; CAP],
     next_entry_id: u64,
     catalog_epoch: u32,
 }
@@ -63,7 +63,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
             used_mask: [0; 2],
             quarantine_mask: [0; 2],
             prev_kind: [0; CAP],
-            entries: [StorageDirEntryV2::ZERO; CAP],
+            entries: [StorageDirEntry::ZERO; CAP],
             next_entry_id: 0,
             catalog_epoch: 0,
         }
@@ -74,12 +74,12 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         self.used_mask = [1, 0];
         self.quarantine_mask = [0, 0];
         self.prev_kind = [0; CAP];
-        self.entries = [StorageDirEntryV2::ZERO; CAP];
-        let mut root = StorageDirEntryV2 {
+        self.entries = [StorageDirEntry::ZERO; CAP];
+        let mut root = StorageDirEntry {
             entry_id: CATALOG_ROOT_ENTRY_ID,
             entry_kind: StorageEntryKind::Collection as u8,
             version: 1,
-            ..StorageDirEntryV2::ZERO
+            ..StorageDirEntry::ZERO
         };
         root.set_name("/");
         self.entries[0] = root;
@@ -199,7 +199,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
 
     /// Lookup entry metadata by stable `entry_id`.
     #[must_use]
-    pub fn stat_entry(&self, entry_id: u64) -> Option<&StorageDirEntryV2> {
+    pub fn stat_entry(&self, entry_id: u64) -> Option<&StorageDirEntry> {
         self.find_slot_by_id(entry_id).map(|i| &self.entries[i])
     }
 
@@ -233,7 +233,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         let slot = self.alloc_slot().ok_or(KernelErrorCode::QuotaExceeded)?;
         let eid = self.next_entry_id;
         self.next_entry_id = self.next_entry_id.saturating_add(1);
-        let mut entry = StorageDirEntryV2 {
+        let mut entry = StorageDirEntry {
             entry_id: eid,
             parent_id,
             logical_bytes,
@@ -247,7 +247,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
             } else {
                 0
             },
-            ..StorageDirEntryV2::ZERO
+            ..StorageDirEntry::ZERO
         };
         entry.set_name(name);
         self.entries[slot] = entry;
@@ -355,8 +355,8 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         limit: u16,
         purpose_filter: Option<u16>,
         include_quarantined: bool,
-        out: &mut [StorageDirEntryV2],
-    ) -> (usize, StoragePageCursorV2) {
+        out: &mut [StorageDirEntry],
+    ) -> (usize, StoragePageCursor) {
         let max_take = usize::from(limit.max(1)).min(out.len());
         let (mut total, mut written) = (0u32, 0usize);
         for idx in 0..CAP {
@@ -378,7 +378,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         let next_cursor = cursor.saturating_add(written as u32);
         (
             written,
-            StoragePageCursorV2 {
+            StoragePageCursor {
                 parent_id,
                 offset: cursor,
                 total_rows: total,

@@ -1,9 +1,9 @@
-//! Zero-alloc static policy state (`StaticPolicyDescV2`) with strict partial-order checking.
+//! Zero-alloc static policy state (`StaticPolicyDesc`) with strict partial-order checking.
 
 use os_abi::error::KernelErrorCode;
-use os_abi::policy::{PrincipalCeilingV2, StaticNamespaceBindingV2, StaticUriPrefixV2};
-use os_abi::policy_desc::StaticPolicyDescV2;
-use os_abi::uri::CanonicalUriV2;
+use os_abi::policy::{PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
+use os_abi::policy_desc::StaticPolicyDesc;
+use os_abi::uri::CanonicalUri;
 pub use os_abi::uri::{bytes_eq, prefix_bytes_match as prefix_contains};
 
 /// Strict monotonic result of comparing a candidate policy against the active one.
@@ -16,7 +16,7 @@ pub enum PolicyDelta {
 /// Validated, epoch-stamped active static policy with O(1) principal-kind LUT.
 #[derive(Debug, Clone)]
 pub struct PolicyState {
-    desc: StaticPolicyDescV2,
+    desc: StaticPolicyDesc,
     policy_sha256: [u8; 32],
     epoch: u64,
     ceiling_lut: [u8; 8],
@@ -25,7 +25,7 @@ pub struct PolicyState {
 impl PolicyState {
     /// Validate and install a policy descriptor at `epoch` (Zero-PTY + fail-closed ledger
     /// and non-empty ceilings are hard invariants; any violation fails closed).
-    pub fn from_desc(mut desc: StaticPolicyDescV2, epoch: u64) -> Result<Self, KernelErrorCode> {
+    pub fn from_desc(mut desc: StaticPolicyDesc, epoch: u64) -> Result<Self, KernelErrorCode> {
         desc.seal();
         desc.validate()?;
         if desc.deny_agent_subprocesses != 1 || desc.fail_closed_ledger != 1 {
@@ -63,7 +63,7 @@ impl PolicyState {
     }
 
     #[must_use]
-    pub const fn desc(&self) -> &StaticPolicyDescV2 {
+    pub const fn desc(&self) -> &StaticPolicyDesc {
         &self.desc
     }
 
@@ -79,7 +79,7 @@ impl PolicyState {
 
     /// O(1) lookup of the explicit ceiling for `principal_kind`; missing => `PrincipalDenied`.
     #[inline]
-    pub fn ceiling_for(&self, principal_kind: u8) -> Result<&PrincipalCeilingV2, KernelErrorCode> {
+    pub fn ceiling_for(&self, principal_kind: u8) -> Result<&PrincipalCeiling, KernelErrorCode> {
         let kind_idx = usize::from(principal_kind);
         let count = usize::from(self.desc.ceiling_count.min(8));
         if kind_idx < self.ceiling_lut.len() {
@@ -98,7 +98,7 @@ impl PolicyState {
     }
 
     #[must_use]
-    pub fn is_protected(&self, uri: &CanonicalUriV2) -> bool {
+    pub fn is_protected(&self, uri: &CanonicalUri) -> bool {
         let count = usize::from(self.desc.protected_count.min(8));
         let bytes = uri.as_bytes();
         let mut i = 0usize;
@@ -115,7 +115,7 @@ impl PolicyState {
     }
 
     #[must_use]
-    pub fn mutation_allowed(&self, uri: &CanonicalUriV2) -> bool {
+    pub fn mutation_allowed(&self, uri: &CanonicalUri) -> bool {
         let count = usize::from(self.desc.allowed_count.min(8));
         let bytes = uri.as_bytes();
         let mut i = 0usize;
@@ -133,10 +133,10 @@ impl PolicyState {
 
     /// Find the tightest namespace binding covering `uri` (longest matching prefix).
     #[must_use]
-    pub fn binding_for(&self, uri: &CanonicalUriV2) -> Option<&StaticNamespaceBindingV2> {
+    pub fn binding_for(&self, uri: &CanonicalUri) -> Option<&StaticNamespaceBinding> {
         let count = usize::from(self.desc.binding_count.min(6));
         let bytes = uri.as_bytes();
-        let mut best: Option<(usize, &StaticNamespaceBindingV2)> = None;
+        let mut best: Option<(usize, &StaticNamespaceBinding)> = None;
         let mut i = 0usize;
         while i < 6 {
             if i >= count {
@@ -153,7 +153,7 @@ impl PolicyState {
     }
 }
 
-fn prefix_fits(child: &StaticUriPrefixV2, parent: &StaticUriPrefixV2) -> bool {
+fn prefix_fits(child: &StaticUriPrefix, parent: &StaticUriPrefix) -> bool {
     prefix_contains(parent.as_bytes(), child.as_bytes())
 }
 
@@ -161,7 +161,7 @@ fn prefix_fits(child: &StaticUriPrefixV2, parent: &StaticUriPrefixV2) -> bool {
 /// Returns `PolicyDelta::Equal` / `PolicyDelta::Tightened` or `PolicyDowngradeDenied`.
 pub fn check_anti_downgrade(
     active: &PolicyState,
-    candidate: &StaticPolicyDescV2,
+    candidate: &StaticPolicyDesc,
 ) -> Result<PolicyDelta, KernelErrorCode> {
     let mut sealed = *candidate;
     sealed.seal();
@@ -241,7 +241,7 @@ pub fn check_anti_downgrade(
             break;
         }
         let parent = &a.ceilings[i];
-        let mut matched: Option<&PrincipalCeilingV2> = None;
+        let mut matched: Option<&PrincipalCeiling> = None;
         let mut j = 0usize;
         while j < 8 {
             if j >= candidate_ceilings {

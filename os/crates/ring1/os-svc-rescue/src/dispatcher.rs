@@ -3,9 +3,7 @@
 use os_abi::codec::read_u32_le;
 use os_abi::constants::SVC_TAG_RESCUE_AUTH_OK;
 use os_abi::error::KernelErrorCode;
-use os_abi::rescue_port::{
-    RESCUE_MAX_FRAME_BYTES, RescueFrameV2, RescueOpcode, RescueTransportPort,
-};
+use os_abi::rescue_port::{RESCUE_MAX_FRAME_BYTES, RescueFrame, RescueOpcode, RescueTransportPort};
 
 use crate::auth::OfflineRescueAuth;
 
@@ -61,7 +59,7 @@ impl<T: RescueTransportPort> RescueSession<T> {
         self.auth.is_authenticated()
     }
 
-    /// Read one strongly-typed `RescueFrameV2` from `transport`, dispatch strictly among the
+    /// Read one strongly-typed `RescueFrame` from `transport`, dispatch strictly among the
     /// closed 7 recovery commands + offline auth, and write a CRC32C-sealed reply frame.
     pub fn process_one_frame<B: RescueBackendPort>(
         &mut self,
@@ -76,7 +74,7 @@ impl<T: RescueTransportPort> RescueSession<T> {
         else {
             return Ok(None);
         };
-        let req = RescueFrameV2::decode_from(&rx[..len])?;
+        let req = RescueFrame::decode_from(&rx[..len])?;
         if req.seq <= self.last_seq {
             self.send_error(req.seq, KernelErrorCode::ApprovalConflict)?;
             return Err(KernelErrorCode::ApprovalConflict);
@@ -182,7 +180,7 @@ impl<T: RescueTransportPort> RescueSession<T> {
     }
 
     fn send_ok(&mut self, seq: u32, payload: &[u8]) -> Result<(), KernelErrorCode> {
-        let frame = RescueFrameV2::from_payload(seq, RescueOpcode::ReplyOk, payload)?;
+        let frame = RescueFrame::from_payload(seq, RescueOpcode::ReplyOk, payload)?;
         let mut wire = [0u8; RESCUE_MAX_FRAME_BYTES];
         let n = frame.encode_into(&mut wire)?;
         self.transport
@@ -195,7 +193,7 @@ impl<T: RescueTransportPort> RescueSession<T> {
 
     fn send_error(&mut self, seq: u32, err: KernelErrorCode) -> Result<(), KernelErrorCode> {
         let frame =
-            RescueFrameV2::from_payload(seq, RescueOpcode::ReplyErr, &err.as_u16().to_le_bytes())?;
+            RescueFrame::from_payload(seq, RescueOpcode::ReplyErr, &err.as_u16().to_le_bytes())?;
         let mut wire = [0u8; RESCUE_MAX_FRAME_BYTES];
         let n = frame.encode_into(&mut wire)?;
         self.transport

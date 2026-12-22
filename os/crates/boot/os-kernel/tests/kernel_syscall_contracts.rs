@@ -1,9 +1,9 @@
 //! Host contract tests for `os-kernel` closed 8-primitive syscall dispatcher.
 
 use os_abi::arch_port::{ArchPort, AsidPoolId, FrameId, IommuDomainId, PagePerms, VSpaceId};
-use os_abi::boot::{BootRingTableV2, MemoryMapEntryV2};
-use os_abi::boot_info::KernelBootInfoV2;
-use os_abi::bus_frame::OperationManifestV2;
+use os_abi::boot::{BootRingTable, MemoryMapEntry};
+use os_abi::boot_info::KernelBootInfo;
+use os_abi::bus_frame::OperationManifest;
 use os_abi::codec::crc32c_abi;
 use os_abi::constants::{
     ABI_BOOT_MAGIC, ABI_FAST_IPC_MAGIC, ABI_PAGE_SHIFT_4K, ABI_VERSION, DOMAIN_STORAGE,
@@ -13,14 +13,14 @@ use os_abi::constants::{
     KERN_OBJ_NOTIFICATION, KERN_OBJ_SHM_RING, OP_STORAGE_READ, SVC_MANIFEST_READ_ONLY,
     SVC_PRINCIPAL_AI_AGENT, SVC_PRINCIPAL_HUMAN_CLI, SVC_TIER_MAX, SVC_TIER_T0_READ_ONLY,
 };
-use os_abi::driver_grant::DriverGrantBundleV2;
+use os_abi::driver_grant::DriverGrantBundle;
 use os_abi::error::KernelErrorCode;
-use os_abi::fast_ipc::FastIpcCapCallV2;
+use os_abi::fast_ipc::FastIpcCapCall;
 use os_abi::native_bus::{ApprovalAuthority, FrontendKind, NativePrincipalRole};
-use os_abi::policy::{PrincipalCeilingV2, StaticNamespaceBindingV2, StaticUriPrefixV2};
-use os_abi::policy_desc::StaticPolicyDescV2;
-use os_abi::rescue_port::{RescueFrameV2, RescueOpcode};
-use os_abi::uri::CanonicalUriV2;
+use os_abi::policy::{PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
+use os_abi::policy_desc::StaticPolicyDesc;
+use os_abi::rescue_port::{RescueFrame, RescueOpcode};
+use os_abi::uri::CanonicalUri;
 use os_kernel::{
     ClosedSyscallOp, KernelSyscallArgs, KernelSyscallResult, dispatch_closed_syscall,
     dispatch_driver_syscall,
@@ -106,10 +106,10 @@ impl ArchPort for KernelTestArch {
     }
 }
 
-fn prefix(raw: &str) -> StaticUriPrefixV2 {
-    CanonicalUriV2::from_raw(raw)
-        .and_then(|c| StaticUriPrefixV2::from_canonical(&c))
-        .unwrap_or_else(|_| StaticUriPrefixV2::empty())
+fn prefix(raw: &str) -> StaticUriPrefix {
+    CanonicalUri::from_raw(raw)
+        .and_then(|c| StaticUriPrefix::from_canonical(&c))
+        .unwrap_or_else(|_| StaticUriPrefix::empty())
 }
 
 #[test]
@@ -189,7 +189,7 @@ fn closed_8_primitive_syscall_dispatch_end_to_end() {
     );
     assert_eq!(ClosedSyscallOp::from_u64(25), None);
 
-    let mut desc = StaticPolicyDescV2::zeroed();
+    let mut desc = StaticPolicyDesc::zeroed();
     desc.profile_id[..6].copy_from_slice(b"kernel");
     desc.profile_id_len = 6;
     desc.protected_count = 1;
@@ -197,7 +197,7 @@ fn closed_8_primitive_syscall_dispatch_end_to_end() {
     desc.allowed_count = 1;
     desc.allowed_mutation_prefixes[0] = prefix("kern.storage://pool");
     desc.binding_count = 1;
-    desc.bindings[0] = StaticNamespaceBindingV2 {
+    desc.bindings[0] = StaticNamespaceBinding {
         mount_prefix: prefix("kern.storage://pool"),
         provider_scheme: prefix("kern.storage://"),
         target_root: prefix("kern.storage://pool"),
@@ -210,7 +210,7 @@ fn closed_8_primitive_syscall_dispatch_end_to_end() {
         .into_iter()
         .enumerate()
     {
-        desc.ceilings[idx] = PrincipalCeilingV2 {
+        desc.ceilings[idx] = PrincipalCeiling {
             kind,
             max_tier: SVC_TIER_MAX,
             require_elicitation_for_t2: 1,
@@ -222,7 +222,7 @@ fn closed_8_primitive_syscall_dispatch_end_to_end() {
             reserved: 0,
         };
     }
-    let mut boot = KernelBootInfoV2 {
+    let mut boot = KernelBootInfo {
         magic: ABI_BOOT_MAGIC,
         abi_version: ABI_VERSION,
         arch_id: KERN_ARCH_X86_64,
@@ -244,8 +244,8 @@ fn closed_8_primitive_syscall_dispatch_end_to_end() {
         root_cnode_guard_bits: 0,
         boot_ring_count: 1,
         entropy_seed: [0x29; 32],
-        mem_map_entry_size: core::mem::size_of::<MemoryMapEntryV2>() as u16,
-        boot_ring_entry_size: core::mem::size_of::<BootRingTableV2>() as u16,
+        mem_map_entry_size: core::mem::size_of::<MemoryMapEntry>() as u16,
+        boot_ring_entry_size: core::mem::size_of::<BootRingTable>() as u16,
         reserved1: 0,
         kernel_cmd_ring_phys: 0x7000,
         kernel_cmd_ring_len: 64,
@@ -259,9 +259,9 @@ fn closed_8_primitive_syscall_dispatch_end_to_end() {
     };
     let raw = boot.to_le_bytes();
     boot.header_crc32c = crc32c_abi(&raw[..184]);
-    static MANIFESTS: std::sync::OnceLock<[OperationManifestV2; 1]> = std::sync::OnceLock::new();
+    static MANIFESTS: std::sync::OnceLock<[OperationManifest; 1]> = std::sync::OnceLock::new();
     let manifests = MANIFESTS.get_or_init(|| {
-        let mut m = OperationManifestV2 {
+        let mut m = OperationManifest {
             tool_id: OP_STORAGE_READ,
             domain_id: DOMAIN_STORAGE,
             required_tier: SVC_TIER_T0_READ_ONLY,
@@ -315,7 +315,7 @@ fn closed_8_primitive_syscall_dispatch_end_to_end() {
     }) else {
         std::process::exit(101);
     };
-    let call = FastIpcCapCallV2 {
+    let call = FastIpcCapCall {
         magic: ABI_FAST_IPC_MAGIC,
         abi_version: ABI_VERSION,
         flags: 0,
@@ -335,12 +335,12 @@ fn closed_8_primitive_syscall_dispatch_end_to_end() {
         dispatch_closed_syscall(&mut state, ep, KernelSyscallArgs::ClockRead),
         Ok(KernelSyscallResult::Ticks(555))
     );
-    let probe = RescueFrameV2::empty(1, RescueOpcode::InspectHealth);
+    let probe = RescueFrame::empty(1, RescueOpcode::InspectHealth);
     assert_eq!(
         dispatch_closed_syscall(&mut state, ep, KernelSyscallArgs::RescueProbe(&probe)),
         Ok(KernelSyscallResult::RescueOk(RescueOpcode::ReplyOk))
     );
-    let stop = RescueFrameV2::empty(2, RescueOpcode::StopService);
+    let stop = RescueFrame::empty(2, RescueOpcode::StopService);
     assert_eq!(
         dispatch_closed_syscall(&mut state, ep, KernelSyscallArgs::RescueProbe(&stop)),
         Err(KernelErrorCode::PermissionDenied)
@@ -357,7 +357,7 @@ fn closed_8_primitive_syscall_dispatch_end_to_end() {
         Ok(KernelSyscallResult::Count(1))
     );
 
-    // Stage W5: DriverAuthorityTable + DriverGrantBundleV2 + closed syscalls 9 & 10 + quarantine.
+    // Stage W5: DriverAuthorityTable + DriverGrantBundle + closed syscalls 9 & 10 + quarantine.
     let mut mint_cap = |kind: u16, rights: u32, owner: u32| -> CapEntry {
         state
             .install_root_cap(CapEntry {
@@ -402,7 +402,7 @@ fn closed_8_primitive_syscall_dispatch_end_to_end() {
         77,
     );
 
-    let bundle = DriverGrantBundleV2 {
+    let bundle = DriverGrantBundle {
         magic: 0,
         abi_version: 0,
         pcie_bdf: 0x0100,
@@ -517,8 +517,8 @@ fn unified_16op_kernel_runtime_end_to_end() {
     use os_abi::constants::{
         ABI_SERVICE_CHANNEL_MAGIC, KERN_CAP_RIGHT_READ, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE,
     };
-    use os_abi::service_channel::{ServiceChannelDescV2, ServiceStateV2};
-    use os_abi::thread_abi::{SchedBandV2, TaskPlacementClass, ThreadSpawnDescV2};
+    use os_abi::service_channel::{ServiceChannelDesc, ServiceState};
+    use os_abi::thread_abi::{SchedBand, TaskPlacementClass, ThreadSpawnDesc};
     use os_abi::topology::CoreTopologyTable;
     use os_kernel::{KernelRuntime, MemCommitAction, ThreadSchedAction};
     use os_tcb::mm::{CommitPolicy, MemoryClass, MemoryCommitController};
@@ -526,7 +526,7 @@ fn unified_16op_kernel_runtime_end_to_end() {
     use os_tcb::preauth::PreAuthLaneTable;
     use os_tcb::sched::ThreadArena;
 
-    let mut desc = StaticPolicyDescV2::zeroed();
+    let mut desc = StaticPolicyDesc::zeroed();
     desc.profile_id[..6].copy_from_slice(b"kernel");
     desc.profile_id_len = 6;
     desc.protected_count = 1;
@@ -534,7 +534,7 @@ fn unified_16op_kernel_runtime_end_to_end() {
     desc.allowed_count = 1;
     desc.allowed_mutation_prefixes[0] = prefix("kern.storage://pool");
     desc.binding_count = 1;
-    desc.bindings[0] = StaticNamespaceBindingV2 {
+    desc.bindings[0] = StaticNamespaceBinding {
         mount_prefix: prefix("kern.storage://pool"),
         provider_scheme: prefix("kern.storage://"),
         target_root: prefix("kern.storage://pool"),
@@ -543,7 +543,7 @@ fn unified_16op_kernel_runtime_end_to_end() {
         reserved: 0,
     };
     desc.ceiling_count = 1;
-    desc.ceilings[0] = PrincipalCeilingV2 {
+    desc.ceilings[0] = PrincipalCeiling {
         kind: SVC_PRINCIPAL_AI_AGENT,
         max_tier: SVC_TIER_MAX,
         require_elicitation_for_t2: 1,
@@ -558,7 +558,7 @@ fn unified_16op_kernel_runtime_end_to_end() {
     desc.fail_closed_ledger = 1;
     desc.seal();
 
-    let mut boot = KernelBootInfoV2 {
+    let mut boot = KernelBootInfo {
         magic: ABI_BOOT_MAGIC,
         abi_version: ABI_VERSION,
         arch_id: KERN_ARCH_X86_64,
@@ -580,8 +580,8 @@ fn unified_16op_kernel_runtime_end_to_end() {
         root_cnode_guard_bits: 0,
         boot_ring_count: 1,
         entropy_seed: [0x29; 32],
-        mem_map_entry_size: core::mem::size_of::<MemoryMapEntryV2>() as u16,
-        boot_ring_entry_size: core::mem::size_of::<BootRingTableV2>() as u16,
+        mem_map_entry_size: core::mem::size_of::<MemoryMapEntry>() as u16,
+        boot_ring_entry_size: core::mem::size_of::<BootRingTable>() as u16,
         reserved1: 0,
         kernel_cmd_ring_phys: 0x7000,
         kernel_cmd_ring_len: 64,
@@ -638,14 +638,14 @@ fn unified_16op_kernel_runtime_end_to_end() {
         os_tcb::objects::DeviceInventoryTable::new();
     let mut firmware: os_tcb::objects::FirmwareInventoryTable<4> =
         os_tcb::objects::FirmwareInventoryTable::new();
-    let fw_node = os_abi::firmware_abi::FirmwareNodeDescV2 {
+    let fw_node = os_abi::firmware_abi::FirmwareNodeDesc {
         node_uid: 901,
         node_kind: os_abi::constants::SVC_FW_NODE_TPM2_TIS,
         acpi_sig: *os_abi::constants::ACPI_SIG_TPM2,
         compat_hash: os_abi::constants::SVC_COMPAT_TPM2_TIS,
         reg_base_phys: 0xFED4_0000,
         reg_len: 0x5000,
-        ..os_abi::firmware_abi::FirmwareNodeDescV2::empty()
+        ..os_abi::firmware_abi::FirmwareNodeDesc::empty()
     }
     .seal();
     assert!(firmware.register_boot_node(fw_node).is_ok());
@@ -654,11 +654,11 @@ fn unified_16op_kernel_runtime_end_to_end() {
         firmware.register_boot_node(fw_node),
         Err(KernelErrorCode::PermissionDenied)
     );
-    let sample_dev = os_abi::device_abi::DeviceDescV2 {
+    let sample_dev = os_abi::device_abi::DeviceDesc {
         device_uid: 77,
         bus_kind: os_abi::constants::BUS_KIND_PCIE_ECAM,
         bus_addr_bdf: 0x0010,
-        ..os_abi::device_abi::DeviceDescV2::empty()
+        ..os_abi::device_abi::DeviceDesc::empty()
     }
     .seal();
     assert!(inventory.register_boot_device(sample_dev).is_ok());
@@ -735,7 +735,7 @@ fn unified_16op_kernel_runtime_end_to_end() {
     );
 
     // Op 13: ServiceBindChannel
-    let chan = ServiceChannelDescV2 {
+    let chan = ServiceChannelDesc {
         magic: ABI_SERVICE_CHANNEL_MAGIC,
         abi_version: ABI_VERSION,
         flags: 0,
@@ -751,7 +751,7 @@ fn unified_16op_kernel_runtime_end_to_end() {
         fixed_buf_base_slot: 0,
         fixed_buf_count: 1,
         placement_class: TaskPlacementClass::ThroughputCompute as u8,
-        state: ServiceStateV2::Running as u8,
+        state: ServiceState::Running as u8,
         reserved0: 0,
         reserved1: [0; 3],
         crc32c: 0,
@@ -794,7 +794,7 @@ fn unified_16op_kernel_runtime_end_to_end() {
     );
 
     // Op 15: ThreadSchedOp (Spawn -> BeginDrain -> ReapReady)
-    let tdesc = ThreadSpawnDescV2 {
+    let tdesc = ThreadSpawnDesc {
         entry_rip: 0x40_1000,
         stack_top: 0x7FFF_0000,
         tls_fs_base: 0,
@@ -807,7 +807,7 @@ fn unified_16op_kernel_runtime_end_to_end() {
         prio: 10,
         nice_idx: 20,
         placement_class: TaskPlacementClass::ThroughputCompute as u8,
-        sched_band: SchedBandV2::FairEevdf as u8,
+        sched_band: SchedBand::FairEevdf as u8,
         home_cpu: 0,
         flags: 0,
         reserved0: 0,
@@ -852,22 +852,22 @@ fn unified_16op_kernel_runtime_end_to_end() {
     );
 
     // Op 19: DriverGrantBind (admitted mediated grant + denied verdict fail-closed + teardown revoke)
-    let admitted_verdict = os_abi::driver_ports::DeviceAdmissionVerdictV2 {
+    let admitted_verdict = os_abi::driver_ports::DeviceAdmissionVerdict {
         admitted: 1,
         policy_epoch: 1,
         device_uid: 901,
         approved_dma_mb: 16,
         audit_seq: 1,
-        ..os_abi::driver_ports::DeviceAdmissionVerdictV2::empty()
+        ..os_abi::driver_ports::DeviceAdmissionVerdict::empty()
     }
     .seal();
-    let denied_verdict = os_abi::driver_ports::DeviceAdmissionVerdictV2 {
+    let denied_verdict = os_abi::driver_ports::DeviceAdmissionVerdict {
         admitted: 0,
         deny_reason: os_abi::constants::SVC_DENY_REASON_NO_POLICY_RULE,
         policy_epoch: 1,
         device_uid: 901,
         audit_seq: 2,
-        ..os_abi::driver_ports::DeviceAdmissionVerdictV2::empty()
+        ..os_abi::driver_ports::DeviceAdmissionVerdict::empty()
     }
     .seal();
     assert_eq!(
@@ -900,7 +900,7 @@ fn unified_16op_kernel_runtime_end_to_end() {
     ));
 
     // Op 20: FirmwareQuery (Snapshot + LookupUid)
-    let mut fw_snap = [os_abi::firmware_abi::FirmwareNodeDescV2::empty(); 4];
+    let mut fw_snap = [os_abi::firmware_abi::FirmwareNodeDesc::empty(); 4];
     assert!(matches!(
         rt.dispatch_syscall(
             caller,
@@ -914,7 +914,7 @@ fn unified_16op_kernel_runtime_end_to_end() {
     assert_eq!(fw_snap[0].node_uid, 901);
 
     // Op 17: ProcLifecycleOp (Spawn -> TeardownCascade revokes passthrough too -> Reap)
-    let spawn_req = os_abi::procmgr_abi::ProcSpawnRequestV2 {
+    let spawn_req = os_abi::procmgr_abi::ProcSpawnRequest {
         unit_kind: os_abi::constants::SVC_UNIT_KIND_DRIVER,
         unit_id: 77,
         domain_id: 1,
@@ -928,7 +928,7 @@ fn unified_16op_kernel_runtime_end_to_end() {
         prio: 4,
         placement_class: TaskPlacementClass::RtLatencyPinned as u8,
         policy_epoch: 1,
-        ..os_abi::procmgr_abi::ProcSpawnRequestV2::empty()
+        ..os_abi::procmgr_abi::ProcSpawnRequest::empty()
     }
     .seal();
     let Ok(KernelSyscallResult::ProcSpawned(ph)) = rt.dispatch_syscall(
@@ -958,7 +958,7 @@ fn unified_16op_kernel_runtime_end_to_end() {
     );
 
     // Op 18: DeviceInventoryQuery (Snapshot + LookupUid)
-    let mut snap = [os_abi::device_abi::DeviceDescV2::empty(); 4];
+    let mut snap = [os_abi::device_abi::DeviceDesc::empty(); 4];
     assert!(matches!(
         rt.dispatch_syscall(
             caller,

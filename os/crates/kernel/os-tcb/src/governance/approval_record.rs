@@ -1,7 +1,7 @@
 //! Approval state constants, redacted `ApprovalRecord`, and unforgeable endpoint proof.
 
 use core::fmt;
-use os_abi::bus_payload::ElicitationRespondPayloadV2;
+use os_abi::bus_payload::ElicitationRespondPayload;
 use os_abi::constants::{
     ABI_REDACTED_DEBUG_LABEL, SVC_APPROVAL_APPROVED, SVC_APPROVAL_CANCELLED, SVC_APPROVAL_CONSUMED,
     SVC_APPROVAL_DENIED, SVC_APPROVAL_EXPIRED, SVC_APPROVAL_NONCE_BYTES, SVC_APPROVAL_PENDING,
@@ -123,7 +123,7 @@ impl Default for ApprovalRecord {
 impl ApprovalRecord {
     pub(crate) fn matches_response_payload(
         &self,
-        payload: &ElicitationRespondPayloadV2,
+        payload: &ElicitationRespondPayload,
         expected_profile_sha256: &[u8; 32],
     ) -> bool {
         if self.is_terminal() {

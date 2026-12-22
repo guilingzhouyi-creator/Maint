@@ -3,7 +3,7 @@
 //!
 //! Runs inside Ring 1 (`SYSD.ELF`), woken periodically by Ring 0 timer preemption so a frozen or
 //! flooded Ring 2 console process can NEVER lock up the screen or stall governance monitoring.
-//! Inspects [`StreamRenderHeartbeatV2`] with zero syscalls on healthy frames and escalates cleanly:
+//! Inspects [`StreamRenderHeartbeat`] with zero syscalls on healthy frames and escalates cleanly:
 //! - L1 (`ThrottleAndResync`): switches stream ring to non-blocking `DropOldestWithGapMarker`.
 //! - L2 (`ForceFullRerender`): bumps `watchdog_requested_epoch` and triggers full viewport redraw.
 //! - L3 (`RestartTerminalAndRerender`): restarts `CONSOLE.ELF` via `TerminalLifecycleAnchor` while
@@ -15,7 +15,7 @@ use os_abi::constants::{
     SVC_WATCHDOG_L1_STALL_TICKS, SVC_WATCHDOG_L2_STALL_TICKS, SVC_WATCHDOG_L3_RESTART_TICKS,
     SVC_WATCHDOG_MAX_CONSECUTIVE_L2,
 };
-use os_abi::stream_abi::{RenderWatchdogAction, RenderWatchdogState, StreamRenderHeartbeatV2};
+use os_abi::stream_abi::{RenderWatchdogAction, RenderWatchdogState, StreamRenderHeartbeat};
 
 /// Tunable tick thresholds for the 3-level governance render-liveness watchdog.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,10 +116,10 @@ impl RenderLivenessWatchdog {
         self.stats
     }
 
-    /// Inspect shared atomic [`StreamRenderHeartbeatV2`] and emit a deterministic recovery directive.
+    /// Inspect shared atomic [`StreamRenderHeartbeat`] and emit a deterministic recovery directive.
     pub fn poll_heartbeat(
         &mut self,
-        hb: &StreamRenderHeartbeatV2,
+        hb: &StreamRenderHeartbeat,
         now_tick: u64,
     ) -> RenderWatchdogDirective {
         let loop_tick = hb.loop_heartbeat_tick.load(Ordering::Acquire);
@@ -217,7 +217,7 @@ impl RenderLivenessWatchdog {
     }
 
     /// Reset escalation counters after Ring 1 successfully restarts `CONSOLE.ELF`.
-    pub fn acknowledge_terminal_restart(&mut self, hb: &StreamRenderHeartbeatV2, now_tick: u64) {
+    pub fn acknowledge_terminal_restart(&mut self, hb: &StreamRenderHeartbeat, now_tick: u64) {
         self.state = RenderWatchdogState::Healthy;
         self.consecutive_l2 = 0;
         self.last_progress_tick = now_tick;

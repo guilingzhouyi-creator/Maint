@@ -1,4 +1,4 @@
-//! Benchmarks 77..=84: Ring 0 `UpcallRingV2` + zero-false-sharing `SharedEpochTracker` +
+//! Benchmarks 77..=84: Ring 0 `UpcallRing` + zero-false-sharing `SharedEpochTracker` +
 //! `MemoryCommitController::commit_batch` + Ring 1 O(1) `IdlSchemaRegistry` + Plan 9
 //! `Plan9TypedPipeline` + Ring 2 `UserProcessManager` + `DriverOrchestrator` power SoA +
 //! Ring 2 `parse_plan9_pipeline`.
@@ -12,19 +12,17 @@ use os_abi::constants::{
     SVC_MATCH_BUS, SVC_MATCH_VENDOR, SVC_TIER_MAX,
 };
 use os_abi::device_abi::{
-    DeviceAdmissionPort, DeviceDescV2, DriverBindPlanV2, DriverClassId, DriverClassManagerPort,
-    DriverMatchRuleV2,
+    DeviceAdmissionPort, DeviceDesc, DriverBindPlan, DriverClassId, DriverClassManagerPort,
+    DriverMatchRule,
 };
-use os_abi::driver_ports::DeviceAdmissionVerdictV2;
+use os_abi::driver_ports::DeviceAdmissionVerdict;
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlCellV2, IdlColumnDescV2, IdlResultTableV2};
-use os_abi::pipeline_abi::{PipeCmpOp, UserSessionScopeV2};
-use os_abi::procmgr_abi::{
-    DeviceAdmissionReqV2, ProcControlPort, ProcExitNotifyV2, ProcSpawnRequestV2,
-};
-use os_abi::service_channel::ServiceChannelDescV2;
+use os_abi::idl::{IdlCell, IdlColumnDesc, IdlResultTable};
+use os_abi::pipeline_abi::{PipeCmpOp, UserSessionScope};
+use os_abi::procmgr_abi::{DeviceAdmissionReq, ProcControlPort, ProcExitNotify, ProcSpawnRequest};
+use os_abi::service_channel::ServiceChannelDesc;
 use os_abi::shared_epoch::SharedEpochTracker;
-use os_abi::upcall_abi::{KernelUpcallEventV2, KernelUpcallKind, UpcallRingV2};
+use os_abi::upcall_abi::{KernelUpcallEvent, KernelUpcallKind, UpcallRing};
 use os_console::parse_plan9_pipeline;
 use os_svc_bus::{IdlSchemaRegistry, PipeStageSpec, Plan9TypedPipeline};
 use os_svc_devmgr::{DriverMatchTable, DriverOrchestrator};
@@ -38,14 +36,14 @@ struct BenchGov;
 impl DeviceAdmissionPort for BenchGov {
     fn evaluate_device_admission(
         &mut self,
-        req: &DeviceAdmissionReqV2,
-    ) -> Result<DeviceAdmissionVerdictV2, KernelErrorCode> {
-        Ok(DeviceAdmissionVerdictV2 {
+        req: &DeviceAdmissionReq,
+    ) -> Result<DeviceAdmissionVerdict, KernelErrorCode> {
+        Ok(DeviceAdmissionVerdict {
             admitted: 1,
             policy_epoch: req.policy_epoch,
             device_uid: req.device_uid,
             approved_dma_mb: 16,
-            ..DeviceAdmissionVerdictV2::empty()
+            ..DeviceAdmissionVerdict::empty()
         }
         .seal())
     }
@@ -53,14 +51,14 @@ impl DeviceAdmissionPort for BenchGov {
 
 struct BenchProcCtrl(u16);
 impl ProcControlPort for BenchProcCtrl {
-    fn spawn_process(&mut self, _req: &ProcSpawnRequestV2) -> Result<GenHandle, KernelErrorCode> {
+    fn spawn_process(&mut self, _req: &ProcSpawnRequest) -> Result<GenHandle, KernelErrorCode> {
         self.0 += 1;
         Ok(GenHandle::new(self.0, 1))
     }
     fn bind_channel(
         &mut self,
         _handle: GenHandle,
-        _channel: &ServiceChannelDescV2,
+        _channel: &ServiceChannelDesc,
     ) -> Result<(), KernelErrorCode> {
         Ok(())
     }
@@ -68,10 +66,10 @@ impl ProcControlPort for BenchProcCtrl {
         &mut self,
         _handle: GenHandle,
         exit_code: i32,
-    ) -> Result<ProcExitNotifyV2, KernelErrorCode> {
-        Ok(ProcExitNotifyV2 {
+    ) -> Result<ProcExitNotify, KernelErrorCode> {
+        Ok(ProcExitNotify {
             exit_code,
-            ..ProcExitNotifyV2::default()
+            ..ProcExitNotify::default()
         })
     }
 }
@@ -83,17 +81,17 @@ impl DriverClassManagerPort for BenchBlockMgr {
     }
     fn build_bind_plan(
         &mut self,
-        dev: &DeviceDescV2,
-        rule: &DriverMatchRuleV2,
-    ) -> Result<DriverBindPlanV2, KernelErrorCode> {
-        Ok(DriverBindPlanV2 {
+        dev: &DeviceDesc,
+        rule: &DriverMatchRule,
+    ) -> Result<DriverBindPlan, KernelErrorCode> {
+        Ok(DriverBindPlan {
             device_uid: dev.device_uid,
             rule_id: rule.rule_id,
             class_id: rule.class_id,
             domain_id: 20,
             service_id: 201,
             requested_dma_bytes: 4096,
-            ..DriverBindPlanV2::empty()
+            ..DriverBindPlan::empty()
         }
         .seal())
     }
@@ -101,7 +99,7 @@ impl DriverClassManagerPort for BenchBlockMgr {
         &mut self,
         _device_uid: u32,
         _proc_handle: GenHandle,
-        _channel: ServiceChannelDescV2,
+        _channel: ServiceChannelDesc,
     ) -> Result<(), KernelErrorCode> {
         Ok(())
     }
@@ -115,9 +113,9 @@ impl DriverClassManagerPort for BenchBlockMgr {
 }
 
 pub fn append_unification_pipeline_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), String> {
-    // 77. Ring 0 -> Ring 1 64 B KernelUpcallEventV2 push+pop via UpcallRingV2<64>
-    let mut upcalls: UpcallRingV2<64> = UpcallRingV2::new();
-    let base_ev = KernelUpcallEventV2 {
+    // 77. Ring 0 -> Ring 1 64 B KernelUpcallEvent push+pop via UpcallRing<64>
+    let mut upcalls: UpcallRing<64> = UpcallRing::new();
+    let base_ev = KernelUpcallEvent {
         kind: KernelUpcallKind::DomainFault as u16,
         target_domain_id: u32::from(DOMAIN_PROCMGR),
         source_domain_id: 9,
@@ -125,10 +123,10 @@ pub fn append_unification_pipeline_benchmarks(out: &mut Vec<MetricSample>) -> Re
         detail_code: 42,
         epoch: 1,
         tick: 100,
-        ..KernelUpcallEventV2::empty()
+        ..KernelUpcallEvent::empty()
     };
     out.push(measure_7_rounds(
-        "ring0_upcall_ring_v2_push_pop",
+        "ring0_upcall_ring_push_pop",
         200_000,
         120.0,
         |iters| {
@@ -234,10 +232,10 @@ pub fn append_unification_pipeline_benchmarks(out: &mut Vec<MetricSample>) -> Re
     ));
 
     // 81. Ring 1 Plan9TypedPipeline DOD 64-bit mask where + select over 8-row live table
-    let mut table = IdlResultTableV2::new("BENCH TABLE");
-    let _ = table.add_column(IdlColumnDescV2::new("METRIC", 16));
-    let _ = table.add_column(IdlColumnDescV2::new("VALUE", 10));
-    let _ = table.add_column(IdlColumnDescV2::new("DOMAIN", 14));
+    let mut table = IdlResultTable::new("BENCH TABLE");
+    let _ = table.add_column(IdlColumnDesc::new("METRIC", 16));
+    let _ = table.add_column(IdlColumnDesc::new("VALUE", 10));
+    let _ = table.add_column(IdlColumnDesc::new("DOMAIN", 14));
     for i in 0..8u64 {
         let dom = if (i & 1) == 0 {
             "ring1.devmgr"
@@ -245,9 +243,9 @@ pub fn append_unification_pipeline_benchmarks(out: &mut Vec<MetricSample>) -> Re
             "ring1.procmgr"
         };
         let _ = table.push_row(&[
-            IdlCellV2::text("devices_online"),
-            IdlCellV2::U64(i + 1),
-            IdlCellV2::text(dom),
+            IdlCell::text("devices_online"),
+            IdlCell::U64(i + 1),
+            IdlCell::text(dom),
         ]);
     }
     let mut pipe = Plan9TypedPipeline::new();
@@ -287,7 +285,7 @@ pub fn append_unification_pipeline_benchmarks(out: &mut Vec<MetricSample>) -> Re
 
     // 82. Ring 2 UserProcessManager<16, 4> zero-alloc spawn_job + finish_job roundtrip
     let mut upm: UserProcessManager<16, 4> = UserProcessManager::new();
-    let scope = UserSessionScopeV2 {
+    let scope = UserSessionScope {
         principal_kind: 1,
         max_tier: SVC_TIER_MAX,
         session_id: 1,
@@ -297,7 +295,7 @@ pub fn append_unification_pipeline_benchmarks(out: &mut Vec<MetricSample>) -> Re
         max_mem_pages: 1024,
         max_concurrent_jobs: 8,
         focus_window_id: 1,
-        ..UserSessionScopeV2::empty()
+        ..UserSessionScope::empty()
     }
     .seal();
     upm.register_session(scope)
@@ -337,7 +335,7 @@ pub fn append_unification_pipeline_benchmarks(out: &mut Vec<MetricSample>) -> Re
 
     // 83. Ring 1 DriverOrchestrator<16> hot SoA suspend_device + resume_device power transition
     let mut rules = DriverMatchTable::<8>::new();
-    let rule = DriverMatchRuleV2 {
+    let rule = DriverMatchRule {
         rule_id: 1,
         class_id: DRV_CLASS_BLOCK,
         bus_kind: BUS_KIND_PCIE_ECAM,
@@ -345,18 +343,18 @@ pub fn append_unification_pipeline_benchmarks(out: &mut Vec<MetricSample>) -> Re
         vendor_id: 0x1AF4,
         driver_image_hash_prefix: 7,
         priority: 10,
-        ..DriverMatchRuleV2::empty()
+        ..DriverMatchRule::empty()
     }
     .seal();
     rules
         .register_rule(rule)
         .map_err(|e| format!("devmgr rule: {e:?}"))?;
     let mut orch = DriverOrchestrator::<16>::new(1);
-    let dev = DeviceDescV2 {
+    let dev = DeviceDesc {
         device_uid: 100,
         bus_kind: BUS_KIND_PCIE_ECAM,
         vendor_id: 0x1AF4,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
     let slot = orch
@@ -368,7 +366,7 @@ pub fn append_unification_pipeline_benchmarks(out: &mut Vec<MetricSample>) -> Re
     let mut mgrs: [&mut dyn DriverClassManagerPort; 1] = [&mut blk];
     orch.drive_slot_toward_online(slot, &rules, &mut gov, &mut mgrs, &mut pc)
         .map_err(|e| format!("devmgr online: {e:?}"))?;
-    let hb = os_abi::procmgr_abi::HeartbeatFrameV2::new(20, 1, 2, 1, 0, 0, 1);
+    let hb = os_abi::procmgr_abi::HeartbeatFrame::new(20, 1, 2, 1, 0, 0, 1);
     orch.on_driver_heartbeat(&hb)
         .map_err(|e| format!("devmgr hb: {e:?}"))?;
     out.push(measure_7_rounds(

@@ -9,14 +9,13 @@ use os_abi::constants::{
     KERN_OBJ_INPUT_QUEUE, KERN_OBJ_KIND_MAX, KEY_ENTER, OP_STORAGE_POOL_INSPECT,
     SVC_TIER_T0_READ_ONLY, UI_INPUT_FLAG_PS2_LEGACY, UI_PIXEL_FMT_BGRX8888,
 };
-use os_abi::display_abi::{BootFramebufferDescV2, DirtyRectV2, DisplaySurfaceGrantV2};
+use os_abi::display_abi::{BootFramebufferDesc, DirtyRect, DisplaySurfaceGrant};
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{
-    IdlCellV2, IdlColumnDescV2, IdlEffectMask, IdlFieldValue, IdlMessageHeaderV2, IdlOpContractV2,
-    IdlParamSpecV2, IdlPrimitiveType, IdlResultTableV2, IdlWireReader, IdlWireWriter,
-    copy_fixed_ascii,
+    IdlCell, IdlColumnDesc, IdlEffectMask, IdlFieldValue, IdlMessageHeader, IdlOpContract,
+    IdlParamSpec, IdlPrimitiveType, IdlResultTable, IdlWireReader, IdlWireWriter, copy_fixed_ascii,
 };
-use os_abi::input_abi::{InputQueueGrantV2, KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2};
+use os_abi::input_abi::{InputQueueGrant, KeyAction, KeyCode, KeyEvent, KeyModifiers};
 use os_abi::native_bus::{NativeCapRef, NativeOpKind};
 
 #[test]
@@ -24,8 +23,8 @@ fn idl_contract_seals_and_rejects_unknown_critical_effects() {
     let (name, name_len) = copy_fixed_ascii::<48>("storage.pool.inspect");
     let (summary, summary_len) = copy_fixed_ascii::<64>("Inspect versioned storage pool status");
     let (p_name, p_len) = copy_fixed_ascii::<24>("pool_id");
-    let mut params = [IdlParamSpecV2::empty(); 8];
-    params[0] = IdlParamSpecV2 {
+    let mut params = [IdlParamSpec::empty(); 8];
+    params[0] = IdlParamSpec {
         field_id: 1,
         prim_type: IdlPrimitiveType::U64,
         param_flags: IDL_PARAM_REQUIRED,
@@ -40,7 +39,7 @@ fn idl_contract_seals_and_rejects_unknown_critical_effects() {
         hints_off: 0,
         hints_len: 0,
     };
-    let contract = IdlOpContractV2 {
+    let contract = IdlOpContract {
         domain_id: DOMAIN_STORAGE,
         operation_id: OP_STORAGE_POOL_INSPECT,
         contract_version: 1,
@@ -95,7 +94,7 @@ fn idl_wire_roundtrip_separates_cap_handles_and_rejects_forgery() -> Result<(), 
     assert_eq!(payload_len % 8, 0);
     let handles: [NativeCapRef; 1] = [w.handles()[0]];
 
-    let hdr = IdlMessageHeaderV2 {
+    let hdr = IdlMessageHeader {
         magic: 0,
         abi_version: 0,
         flags: IDL_MSG_FLAG_REQUEST,
@@ -138,7 +137,7 @@ fn display_input_abi_and_result_table_contracts_hold() {
     assert!(rights_mask_allowed_for_kind(KERN_OBJ_INPUT_QUEUE).is_some());
     assert!(rights_mask_allowed_for_kind(KERN_OBJ_KIND_MAX + 1).is_none());
 
-    let fb = BootFramebufferDescV2 {
+    let fb = BootFramebufferDesc {
         magic: 0,
         abi_version: 0,
         pixel_format: UI_PIXEL_FMT_BGRX8888,
@@ -157,7 +156,7 @@ fn display_input_abi_and_result_table_contracts_hold() {
     .seal();
     assert!(fb.validate().is_ok());
 
-    let clipped = DirtyRectV2 {
+    let clipped = DirtyRect {
         x: 1000,
         y: 750,
         width: 100,
@@ -166,7 +165,7 @@ fn display_input_abi_and_result_table_contracts_hold() {
     .clip(1024, 768);
     assert_eq!(
         clipped,
-        DirtyRectV2 {
+        DirtyRect {
             x: 1000,
             y: 750,
             width: 24,
@@ -174,7 +173,7 @@ fn display_input_abi_and_result_table_contracts_hold() {
         }
     );
 
-    let grant = DisplaySurfaceGrantV2 {
+    let grant = DisplaySurfaceGrant {
         magic: 0,
         abi_version: 0,
         pixel_format: UI_PIXEL_FMT_BGRX8888,
@@ -195,17 +194,17 @@ fn display_input_abi_and_result_table_contracts_hold() {
     .seal();
     assert!(grant.validate().is_ok());
 
-    let kev = KeyEventV2::new(
-        KeyCodeV2(KEY_ENTER),
-        KeyActionV2::Press,
-        KeyModifiersV2(0),
+    let kev = KeyEvent::new(
+        KeyCode(KEY_ENTER),
+        KeyAction::Press,
+        KeyModifiers(0),
         b'\n' as u32,
         42,
         1000,
     );
     assert!(kev.validate().is_ok());
 
-    let ig = InputQueueGrantV2 {
+    let ig = InputQueueGrant {
         magic: 0,
         abi_version: 0,
         flags: UI_INPUT_FLAG_PS2_LEGACY,
@@ -224,11 +223,11 @@ fn display_input_abi_and_result_table_contracts_hold() {
     .seal();
     assert!(ig.validate().is_ok());
 
-    let mut tbl = IdlResultTableV2::new("SYSTEM STATUS");
-    assert!(tbl.add_column(IdlColumnDescV2::new("KEY", 12)).is_ok());
-    assert!(tbl.add_column(IdlColumnDescV2::new("VALUE", 12)).is_ok());
+    let mut tbl = IdlResultTable::new("SYSTEM STATUS");
+    assert!(tbl.add_column(IdlColumnDesc::new("KEY", 12)).is_ok());
+    assert!(tbl.add_column(IdlColumnDesc::new("VALUE", 12)).is_ok());
     assert!(
-        tbl.push_row(&[IdlCellV2::text("PROCS"), IdlCellV2::U64(3)])
+        tbl.push_row(&[IdlCell::text("PROCS"), IdlCell::U64(3)])
             .is_ok()
     );
     assert_eq!(tbl.row_count, 1);

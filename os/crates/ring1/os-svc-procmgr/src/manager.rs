@@ -2,14 +2,14 @@
 //! `#![forbid(unsafe_code)]`, hot/cold SoA split, zero duplicate supervisor state).
 //!
 //! Strictly governs Ring 1 system services and isolated CPL3 driver domains via `BitDependencyDag`,
-//! `ZeroAllocCircuitBreaker`, `SERVICE_FSM`, Ring 0 `ProcControlPort`, and `UpcallRingV2`.
+//! `ZeroAllocCircuitBreaker`, `SERVICE_FSM`, Ring 0 `ProcControlPort`, and `UpcallRing`.
 //! Ring 2 user sessions and interactive jobs live strictly in `os-user-procmgr`.
 
 use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::constants::SVC_DEFAULT_HEARTBEAT_TIMEOUT_TICKS;
 use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::ProcessRealm;
-use os_abi::service_channel::ServiceStateV2;
+use os_abi::service_channel::ServiceState;
 use os_abi::state_machine::SERVICE_FSM;
 
 use crate::circuit::{CircuitState, ZeroAllocCircuitBreaker};
@@ -27,7 +27,7 @@ pub struct SystemProcManager<const N: usize = 64> {
     // Hot SoA scan arrays (minimizes cache-line touches during lookup & heartbeat watchdogs).
     pub(crate) hot_unit_ids: [u32; N],
     pub(crate) hot_domain_ids: [u32; N],
-    pub(crate) hot_states: [ServiceStateV2; N],
+    pub(crate) hot_states: [ServiceState; N],
     pub(crate) hot_last_hb: [u64; N],
     pub(crate) hot_hb_timeout: [u64; N],
     pub(crate) dag: BitDependencyDag<N>,
@@ -56,7 +56,7 @@ impl<const N: usize> SystemProcManager<N> {
             revocation_epoch: 1,
             hot_unit_ids: [0u32; N],
             hot_domain_ids: [0u32; N],
-            hot_states: [ServiceStateV2::Unregistered; N],
+            hot_states: [ServiceState::Unregistered; N],
             hot_last_hb: [0u64; N],
             hot_hb_timeout: [SVC_DEFAULT_HEARTBEAT_TIMEOUT_TICKS; N],
             dag: BitDependencyDag::new(),
@@ -141,7 +141,7 @@ impl<const N: usize> SystemProcManager<N> {
     pub(crate) fn set_slot_state(
         &mut self,
         slot: usize,
-        next: ServiceStateV2,
+        next: ServiceState,
     ) -> Result<(), KernelErrorCode> {
         let cur = self.hot_states[slot];
         if cur != next {
@@ -154,18 +154,18 @@ impl<const N: usize> SystemProcManager<N> {
 
     pub(crate) fn step_to_starting(&mut self, slot: usize) -> Result<(), KernelErrorCode> {
         match self.hot_states[slot] {
-            ServiceStateV2::Starting => Ok(()),
-            ServiceStateV2::Unregistered
-            | ServiceStateV2::Quarantined
-            | ServiceStateV2::Stopped => self.set_slot_state(slot, ServiceStateV2::Starting),
-            ServiceStateV2::Running | ServiceStateV2::Degraded => {
-                self.set_slot_state(slot, ServiceStateV2::Draining)?;
-                self.set_slot_state(slot, ServiceStateV2::Stopped)?;
-                self.set_slot_state(slot, ServiceStateV2::Starting)
+            ServiceState::Starting => Ok(()),
+            ServiceState::Unregistered | ServiceState::Quarantined | ServiceState::Stopped => {
+                self.set_slot_state(slot, ServiceState::Starting)
             }
-            ServiceStateV2::Draining => {
-                self.set_slot_state(slot, ServiceStateV2::Stopped)?;
-                self.set_slot_state(slot, ServiceStateV2::Starting)
+            ServiceState::Running | ServiceState::Degraded => {
+                self.set_slot_state(slot, ServiceState::Draining)?;
+                self.set_slot_state(slot, ServiceState::Stopped)?;
+                self.set_slot_state(slot, ServiceState::Starting)
+            }
+            ServiceState::Draining => {
+                self.set_slot_state(slot, ServiceState::Stopped)?;
+                self.set_slot_state(slot, ServiceState::Starting)
             }
         }
     }
@@ -229,7 +229,7 @@ impl<const N: usize> SystemProcManager<N> {
         self.teardown_mask &= !(1u64 << slot);
         self.hot_unit_ids[slot] = spec.unit_id;
         self.hot_domain_ids[slot] = spec.domain_id;
-        self.hot_states[slot] = ServiceStateV2::Unregistered;
+        self.hot_states[slot] = ServiceState::Unregistered;
         self.hot_last_hb[slot] = 0;
         self.hot_hb_timeout[slot] = hb_timeout;
         self.units[slot] = ManagedUnitState {
@@ -243,7 +243,7 @@ impl<const N: usize> SystemProcManager<N> {
             last_spec_fingerprint: spec.spec_fingerprint,
             proc_handle: None,
             bound_channel: spec.default_channel,
-            service_state: ServiceStateV2::Unregistered,
+            service_state: ServiceState::Unregistered,
             circuit: ZeroAllocCircuitBreaker::new(),
             circuit_policy: spec.circuit_policy,
             heartbeat_timeout_ticks: hb_timeout,
@@ -277,8 +277,7 @@ impl<const N: usize> SystemProcManager<N> {
         if cstate == CircuitState::Open {
             return ReconcileDirective::CircuitOpen;
         }
-        if self.hot_states[slot] == ServiceStateV2::Quarantined && cstate != CircuitState::HalfOpen
-        {
+        if self.hot_states[slot] == ServiceState::Quarantined && cstate != CircuitState::HalfOpen {
             return ReconcileDirective::Quarantined;
         }
         if !self.dag.is_ready(slot, self.ready_mask) {

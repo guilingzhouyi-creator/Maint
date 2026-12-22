@@ -1,11 +1,11 @@
-//! Fault endpoint: bounded ring of deterministic `FaultFrameV2` records (no panic paths).
+//! Fault endpoint: bounded ring of deterministic `FaultFrame` records (no panic paths).
 
 use os_abi::constants::{ABI_FAULT_MAGIC, ABI_VERSION};
 use os_abi::error::KernelErrorCode;
 use os_abi::fixed_ring::FixedRing;
-use os_abi::ipc::FaultFrameV2;
+use os_abi::ipc::FaultFrame;
 
-const EMPTY_FAULT_FRAME: FaultFrameV2 = FaultFrameV2 {
+const EMPTY_FAULT_FRAME: FaultFrame = FaultFrame {
     magic: ABI_FAULT_MAGIC,
     abi_version: ABI_VERSION,
     fault_code: 0,
@@ -21,7 +21,7 @@ const EMPTY_FAULT_FRAME: FaultFrameV2 = FaultFrameV2 {
 
 #[derive(Debug, Clone)]
 pub struct FaultEndpoint<const CAP: usize> {
-    ring: FixedRing<FaultFrameV2, CAP>,
+    ring: FixedRing<FaultFrame, CAP>,
     pub bound_tcb_id: u32,
 }
 
@@ -46,7 +46,7 @@ impl<const CAP: usize> FaultEndpoint<CAP> {
     }
 
     /// Queue a fault frame (bounded; returns `BackpressureFull` when saturated).
-    pub fn report(&mut self, mut frame: FaultFrameV2) -> Result<(), KernelErrorCode> {
+    pub fn report(&mut self, mut frame: FaultFrame) -> Result<(), KernelErrorCode> {
         if self.ring.is_full() {
             return Err(KernelErrorCode::BackpressureFull);
         }
@@ -61,7 +61,7 @@ impl<const CAP: usize> FaultEndpoint<CAP> {
         self.ring.push(frame)
     }
 
-    pub fn take(&mut self) -> Option<FaultFrameV2> {
+    pub fn take(&mut self) -> Option<FaultFrame> {
         self.ring.pop()
     }
 }

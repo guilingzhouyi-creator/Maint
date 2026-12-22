@@ -1,13 +1,13 @@
 //! Ring 2 User Process, Foreground/Background Job & Plan 9 Pipeline Job-Group Manager
 //! (`UserProcessManager<N>`, `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, hot/cold SoA).
 //!
-//! Strictly prevents Ring 2 user jobs from escalating beyond their `UserSessionScopeV2` envelope
+//! Strictly prevents Ring 2 user jobs from escalating beyond their `UserSessionScope` envelope
 //! or directly mutating Ring 1 system/driver domains (`1..=DOMAIN_SYSTEM_CEILING`).
 
 use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::constants::{DOMAIN_SYSTEM_CEILING, SVC_MAX_USER_JOBS, SVC_MAX_USER_SESSIONS};
 use os_abi::error::KernelErrorCode;
-use os_abi::pipeline_abi::{UserJobStateV2, UserSessionScopeV2};
+use os_abi::pipeline_abi::{UserJobState, UserSessionScope};
 use os_abi::utf8::floor_char_boundary;
 
 use crate::eviction::{EvictSource, InactiveEvictionTracker};
@@ -120,10 +120,7 @@ impl<const JOBS: usize, const SESSIONS: usize> UserProcessManager<JOBS, SESSIONS
         &self.sessions
     }
 
-    pub fn register_session(
-        &mut self,
-        scope: UserSessionScopeV2,
-    ) -> Result<usize, KernelErrorCode> {
+    pub fn register_session(&mut self, scope: UserSessionScope) -> Result<usize, KernelErrorCode> {
         self.sessions.register_session(scope)
     }
 
@@ -266,9 +263,9 @@ impl<const JOBS: usize, const SESSIONS: usize> UserProcessManager<JOBS, SESSIONS
         rec.kind = spec.kind;
         rec.policy_flags = effective_flags;
         rec.state = if spec.foreground {
-            UserJobStateV2::RunningForeground
+            UserJobState::RunningForeground
         } else {
-            UserJobStateV2::RunningBackground
+            UserJobState::RunningBackground
         };
         rec.target_user_domain = spec.target_user_domain;
         rec.requested_tier = spec.requested_tier;
@@ -302,9 +299,9 @@ impl<const JOBS: usize, const SESSIONS: usize> UserProcessManager<JOBS, SESSIONS
         self.eviction.record_inactive(slot, now_tick);
         let rec = &mut self.jobs[slot];
         rec.state = if exit_code == 0 {
-            UserJobStateV2::Completed
+            UserJobState::Completed
         } else {
-            UserJobStateV2::Failed
+            UserJobState::Failed
         };
         rec.exit_code = exit_code;
         rec.finished_tick = now_tick;
@@ -348,7 +345,7 @@ impl<const JOBS: usize, const SESSIONS: usize> UserProcessManager<JOBS, SESSIONS
         self.fg_mask &= !bit;
         self.eviction.record_inactive(slot, now_tick);
         let rec = &mut self.jobs[slot];
-        rec.state = UserJobStateV2::Cancelled;
+        rec.state = UserJobState::Cancelled;
         rec.exit_code = -1;
         rec.finished_tick = now_tick;
         let _ = backend.on_job_cancelled(rec.job_id, rec.session_id, rec.target_user_domain);

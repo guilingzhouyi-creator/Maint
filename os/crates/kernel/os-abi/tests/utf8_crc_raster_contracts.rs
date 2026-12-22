@@ -1,21 +1,21 @@
 //! Wave W6 regression contracts: UTF-8 SWAR/truncation safety, `Crc32cHasher` exact wire
 //! parity, `serial_byte_to_key_event` SSOT, and 2-pixel LUT `write_glyph_row_8px` parity.
 
-use os_abi::async_abi::{AsyncCqeV2, AsyncEventKind, AsyncSqeV2};
-use os_abi::bus_payload::ElicitationRespondPayloadV2;
+use os_abi::async_abi::{AsyncCqe, AsyncEventKind, AsyncSqe};
+use os_abi::bus_payload::ElicitationRespondPayload;
 use os_abi::codec::{Crc32cHasher, crc32c_abi, is_all_zero_fast};
-use os_abi::console_shm::ConsoleLiveTelemetryV2;
+use os_abi::console_shm::ConsoleLiveTelemetry;
 use os_abi::constants::{
     ABI_DEVICE_DESC_MAGIC, ABI_INPUT_GRANT_MAGIC, ABI_MATCH_RULE_MAGIC, ABI_VERSION, KEY_BACKSPACE,
     KEY_C, KEY_ENTER, KEY_ESC, KEY_L, KEY_MOD_CTRL, KEY_TAB, SVC_APPROVAL_DECISION_APPROVE,
     UI_PIXEL_FMT_BGRX8888,
 };
-use os_abi::device_abi::{BusKind, DeviceDescV2, DriverMatchRuleV2};
-use os_abi::display_geom::encode_pixel_v2;
-use os_abi::idl::{IdlMessageHeaderV2, copy_fixed_ascii};
-use os_abi::input_abi::{InputQueueGrantV2, KeyActionV2, serial_byte_to_key_event};
-use os_abi::stream_abi::StreamChunkHeaderV2;
-use os_abi::upcall_abi::{KernelUpcallEventV2, KernelUpcallKind};
+use os_abi::device_abi::{BusKind, DeviceDesc, DriverMatchRule};
+use os_abi::display_geom::encode_pixel;
+use os_abi::idl::{IdlMessageHeader, copy_fixed_ascii};
+use os_abi::input_abi::{InputQueueGrant, KeyAction, serial_byte_to_key_event};
+use os_abi::stream_abi::StreamChunkHeader;
+use os_abi::upcall_abi::{KernelUpcallEvent, KernelUpcallKind};
 use os_abi::utf8::{
     contains_ascii_ci, copy_bytes_at, copy_fixed_utf8, copy_utf8_at, floor_char_boundary,
     is_ascii_swar, str_from_fixed, trim_nul_swar,
@@ -101,19 +101,19 @@ fn w6_crc32c_hasher_matches_flat_abi_crc_and_seal_roundtrips() {
     flat.extend_from_slice(&[1, 2, 3, 4, 5]);
     assert_eq!(h.finish(), crc32c_abi(&flat));
 
-    let sqe = AsyncSqeV2 {
+    let sqe = AsyncSqe {
         event_kind: AsyncEventKind::TIMER_ARM.0,
         flags: 0,
         domain_id: 4,
         cancel_epoch: 11,
         deadline_or_arg0: 500,
         task_token: 99,
-        ..AsyncSqeV2::EMPTY
+        ..AsyncSqe::EMPTY
     }
     .seal();
     assert!(sqe.validate().is_ok());
 
-    let cqe = AsyncCqeV2 {
+    let cqe = AsyncCqe {
         event_kind: AsyncEventKind::TIMER_ARM.0,
         status_code: 0,
         flags: 0,
@@ -123,12 +123,12 @@ fn w6_crc32c_hasher_matches_flat_abi_crc_and_seal_roundtrips() {
         task_token: 99,
         result_value: 7,
         user_slot_hint: 2,
-        ..AsyncCqeV2::EMPTY
+        ..AsyncCqe::EMPTY
     }
     .seal();
     assert!(cqe.validate().is_ok());
 
-    let hdr = IdlMessageHeaderV2 {
+    let hdr = IdlMessageHeader {
         magic: 0,
         abi_version: ABI_VERSION,
         flags: 0,
@@ -144,28 +144,28 @@ fn w6_crc32c_hasher_matches_flat_abi_crc_and_seal_roundtrips() {
     .seal();
     assert!(hdr.validate().is_ok());
 
-    let upcall = KernelUpcallEventV2 {
+    let upcall = KernelUpcallEvent {
         kind: KernelUpcallKind::ProcExited as u16,
         target_domain_id: 3,
         source_domain_id: 1,
         subject_id: 7,
         seq: 19,
         tick: 500,
-        ..KernelUpcallEventV2::default()
+        ..KernelUpcallEvent::default()
     }
     .seal();
     assert!(upcall.validate().is_ok());
 
-    let chunk = StreamChunkHeaderV2 {
+    let chunk = StreamChunkHeader {
         stream_id: 1,
         req_seq: 2,
         chunk_seq: 3,
-        ..StreamChunkHeaderV2::default()
+        ..StreamChunkHeader::default()
     }
     .seal();
     assert!(chunk.validate().is_ok());
 
-    let raw_resp = ElicitationRespondPayloadV2 {
+    let raw_resp = ElicitationRespondPayload {
         approval_id: 17,
         policy_epoch: 4,
         session_badge: 0xCAFE,
@@ -180,18 +180,18 @@ fn w6_crc32c_hasher_matches_flat_abi_crc_and_seal_roundtrips() {
         reserved1: 0,
     };
     let sealed = raw_resp.seal();
-    let parsed = ElicitationRespondPayloadV2::parse(&raw_resp.to_le_bytes());
+    let parsed = ElicitationRespondPayload::parse(&raw_resp.to_le_bytes());
     assert_eq!(sealed, parsed);
 
-    let tele = ConsoleLiveTelemetryV2 {
+    let tele = ConsoleLiveTelemetry {
         active_procs: 3,
         ticks_executed: 99,
-        ..ConsoleLiveTelemetryV2::default()
+        ..ConsoleLiveTelemetry::default()
     }
     .seal();
     assert!(tele.validate().is_ok());
 
-    let grant = InputQueueGrantV2 {
+    let grant = InputQueueGrant {
         magic: ABI_INPUT_GRANT_MAGIC,
         abi_version: ABI_VERSION,
         flags: 0,
@@ -210,7 +210,7 @@ fn w6_crc32c_hasher_matches_flat_abi_crc_and_seal_roundtrips() {
     .seal();
     assert!(grant.validate().is_ok());
 
-    let mut dev = DeviceDescV2::empty();
+    let mut dev = DeviceDesc::empty();
     dev.magic = ABI_DEVICE_DESC_MAGIC;
     dev.abi_version = ABI_VERSION;
     dev.device_uid = 1;
@@ -222,7 +222,7 @@ fn w6_crc32c_hasher_matches_flat_abi_crc_and_seal_roundtrips() {
     let dev = dev.seal();
     assert!(dev.validate().is_ok());
 
-    let mut rule = DriverMatchRuleV2::empty();
+    let mut rule = DriverMatchRule::empty();
     rule.magic = ABI_MATCH_RULE_MAGIC;
     rule.abi_version = ABI_VERSION;
     rule.match_mask = 1;
@@ -242,7 +242,7 @@ fn w6_serial_key_decoder_and_glyph_row_lut_exhaustive_parity() {
     assert!(ctrl_c.is_some_and(|e| {
         e.keycode == KEY_C
             && (e.modifiers & KEY_MOD_CTRL) != 0
-            && e.action == KeyActionV2::Press as u8
+            && e.action == KeyAction::Press as u8
             && e.focus_generation == 5
     }));
     let ctrl_l = serial_byte_to_key_event(0x0C, 5, 101);
@@ -257,7 +257,7 @@ fn w6_serial_key_decoder_and_glyph_row_lut_exhaustive_parity() {
     assert!(serial_byte_to_key_event(0x00, 1, 1).is_none());
     assert!(serial_byte_to_key_event(0x80, 1, 1).is_none());
     assert_eq!(
-        encode_pixel_v2(0x00AA_BBCC, UI_PIXEL_FMT_BGRX8888),
+        encode_pixel(0x00AA_BBCC, UI_PIXEL_FMT_BGRX8888),
         0x00AA_BBCC
     );
 }
@@ -265,34 +265,34 @@ fn w6_serial_key_decoder_and_glyph_row_lut_exhaustive_parity() {
 #[test]
 fn d4_idl_cell_display_width_surface_lease_mask_and_catalog_lcp() {
     use os_abi::catalog_view::{CatalogProjectionEntry, CatalogProjectionView};
-    use os_abi::compositor_abi::{SurfaceLeaseTable, SurfaceLeaseV2};
-    use os_abi::display_abi::DirtyRectV2;
+    use os_abi::compositor_abi::{SurfaceLease, SurfaceLeaseTable};
+    use os_abi::display_abi::DirtyRect;
     use os_abi::error::KernelErrorCode;
-    use os_abi::idl::IdlCellV2;
+    use os_abi::idl::IdlCell;
     use os_abi::operation_abi::CatalogEntryState;
     use os_abi::utf8::str_from_fixed;
 
     let samples = [
-        IdlCellV2::Empty,
-        IdlCellV2::Bool(true),
-        IdlCellV2::Bool(false),
-        IdlCellV2::U64(0),
-        IdlCellV2::U64(9),
-        IdlCellV2::U64(10),
-        IdlCellV2::U64(999_999),
-        IdlCellV2::U64(u64::MAX),
-        IdlCellV2::Hex32(0),
-        IdlCellV2::Hex32(0xDEAD_BEEF),
-        IdlCellV2::Bytes(0),
-        IdlCellV2::Bytes(4096),
-        IdlCellV2::Bytes(u64::MAX),
-        IdlCellV2::DurationSecs(0),
-        IdlCellV2::DurationSecs(86_400),
-        IdlCellV2::Status(KernelErrorCode::Ok),
-        IdlCellV2::Status(KernelErrorCode::ResourceNotFound),
-        IdlCellV2::text(""),
-        IdlCellV2::text("ring1.devmgr"),
-        IdlCellV2::text("ok✓"),
+        IdlCell::Empty,
+        IdlCell::Bool(true),
+        IdlCell::Bool(false),
+        IdlCell::U64(0),
+        IdlCell::U64(9),
+        IdlCell::U64(10),
+        IdlCell::U64(999_999),
+        IdlCell::U64(u64::MAX),
+        IdlCell::Hex32(0),
+        IdlCell::Hex32(0xDEAD_BEEF),
+        IdlCell::Bytes(0),
+        IdlCell::Bytes(4096),
+        IdlCell::Bytes(u64::MAX),
+        IdlCell::DurationSecs(0),
+        IdlCell::DurationSecs(86_400),
+        IdlCell::Status(KernelErrorCode::Ok),
+        IdlCell::Status(KernelErrorCode::ResourceNotFound),
+        IdlCell::text(""),
+        IdlCell::text("ring1.devmgr"),
+        IdlCell::text("ok✓"),
     ];
     for cell in samples {
         let mut buf = [0u8; 40];
@@ -303,18 +303,18 @@ fn d4_idl_cell_display_width_surface_lease_mask_and_catalog_lcp() {
 
     let mut leases = SurfaceLeaseTable::<4>::new();
     assert!(leases.find_active_for_owner(2).is_none());
-    let mk_lease = |sid: u32, pid: u16| SurfaceLeaseV2 {
+    let mk_lease = |sid: u32, pid: u16| SurfaceLease {
         surface_id: sid,
         owner_pid: pid,
         occluder_count: 0,
         active: 1,
-        clip_rect: DirtyRectV2 {
+        clip_rect: DirtyRect {
             x: 0,
             y: 0,
             width: 640,
             height: 480,
         },
-        occluders: [DirtyRectV2::default(); 4],
+        occluders: [DirtyRect::default(); 4],
     };
     assert_eq!(leases.install_lease(mk_lease(1, 2)), Ok(0));
     assert_eq!(leases.install_lease(mk_lease(2, 3)), Ok(1));

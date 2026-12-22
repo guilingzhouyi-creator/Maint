@@ -77,7 +77,7 @@ pub(crate) fn check_driver_tier_and_hygiene(
             };
             let rel = rel_path(os_root, &file);
             let is_const_ssot = rel.contains("os-abi/src/constants/");
-            let is_codec_ssot = rel.ends_with("os-abi/src/codec.rs");
+            let is_codec_ssot = rel.ends_with("os-abi/src/codec/crc32c.rs");
             for (idx, line) in raw.lines().enumerate() {
                 let t = line.trim();
                 if t.starts_with("//") {

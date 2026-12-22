@@ -7,19 +7,21 @@ use os_abi::constants::{
     ABI_FAULT_MAGIC, ABI_SERVICE_CHANNEL_MAGIC, ABI_VERSION, SVC_UNIT_KIND_SERVICE,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::ipc::FaultFrameV2;
-use os_abi::procmgr_abi::{ManagedUnitKind, ProcControlPort, ProcExitNotifyV2, ProcSpawnRequestV2};
-use os_abi::service_channel::{ServiceChannelDescV2, ServiceStateV2};
+use os_abi::ipc::FaultFrame;
+use os_abi::procmgr_abi::{ManagedUnitKind, ProcControlPort, ProcExitNotify, ProcSpawnRequest};
+use os_abi::service_channel::{ServiceChannelDesc, ServiceState};
 use os_abi::thread_abi::TaskPlacementClass;
 use os_svc_procmgr::{CircuitBreakerPolicy, ManagedUnitSpec, SystemProcManager};
-use os_svc_storage::{OutboxState, PutObjectReq, S0SuperblockV2, StorageEngine, StoragePurposeCap};
+use os_svc_storage::{
+    OutboxState, PutObjectReq, StorageEngine, StoragePurposeCap, SuperblockRecord,
+};
 
 struct StubProcCtrl {
     next_gen: u32,
 }
 
 impl ProcControlPort for StubProcCtrl {
-    fn spawn_process(&mut self, _req: &ProcSpawnRequestV2) -> Result<GenHandle, KernelErrorCode> {
+    fn spawn_process(&mut self, _req: &ProcSpawnRequest) -> Result<GenHandle, KernelErrorCode> {
         let g = self.next_gen;
         self.next_gen += 1;
         Ok(GenHandle::new(1, g))
@@ -27,7 +29,7 @@ impl ProcControlPort for StubProcCtrl {
     fn bind_channel(
         &mut self,
         _handle: GenHandle,
-        _channel: &ServiceChannelDescV2,
+        _channel: &ServiceChannelDesc,
     ) -> Result<(), KernelErrorCode> {
         Ok(())
     }
@@ -35,16 +37,16 @@ impl ProcControlPort for StubProcCtrl {
         &mut self,
         _handle: GenHandle,
         exit_code: i32,
-    ) -> Result<ProcExitNotifyV2, KernelErrorCode> {
-        Ok(ProcExitNotifyV2 {
+    ) -> Result<ProcExitNotify, KernelErrorCode> {
+        Ok(ProcExitNotify {
             exit_code,
-            ..ProcExitNotifyV2::default()
+            ..ProcExitNotify::default()
         })
     }
 }
 
-fn make_fault(code: u16) -> FaultFrameV2 {
-    let mut f = FaultFrameV2 {
+fn make_fault(code: u16) -> FaultFrame {
+    let mut f = FaultFrame {
         magic: ABI_FAULT_MAGIC,
         abi_version: ABI_VERSION,
         fault_code: code,
@@ -65,7 +67,7 @@ fn make_fault(code: u16) -> FaultFrameV2 {
 #[test]
 fn system_procmgr_fault_revocation_and_crash_loop_quarantine() {
     let mut pm: SystemProcManager<8> = SystemProcManager::new();
-    let spawn_req = ProcSpawnRequestV2 {
+    let spawn_req = ProcSpawnRequest {
         unit_kind: SVC_UNIT_KIND_SERVICE,
         unit_id: 10,
         domain_id: 100,
@@ -79,7 +81,7 @@ fn system_procmgr_fault_revocation_and_crash_loop_quarantine() {
         prio: 4,
         placement_class: TaskPlacementClass::BackgroundMaintenance as u8,
         policy_epoch: 1,
-        ..ProcSpawnRequestV2::empty()
+        ..ProcSpawnRequest::empty()
     }
     .seal();
     let spec = ManagedUnitSpec {
@@ -97,7 +99,7 @@ fn system_procmgr_fault_revocation_and_crash_loop_quarantine() {
     let Ok(slot) = pm.register_unit(&spec) else {
         std::process::exit(101);
     };
-    let chan = ServiceChannelDescV2 {
+    let chan = ServiceChannelDesc {
         magic: ABI_SERVICE_CHANNEL_MAGIC,
         abi_version: ABI_VERSION,
         flags: 0,
@@ -113,7 +115,7 @@ fn system_procmgr_fault_revocation_and_crash_loop_quarantine() {
         fixed_buf_base_slot: 0,
         fixed_buf_count: 2,
         placement_class: TaskPlacementClass::BackgroundMaintenance as u8,
-        state: ServiceStateV2::Running as u8,
+        state: ServiceState::Running as u8,
         reserved0: 0,
         reserved1: [0; 3],
         crc32c: 0,
@@ -122,7 +124,7 @@ fn system_procmgr_fault_revocation_and_crash_loop_quarantine() {
     let mut ctrl = StubProcCtrl { next_gen: 1 };
     assert!(pm.reconcile_spawn(slot, &mut ctrl, Some(chan), 1).is_ok());
     assert_eq!(pm.ready_mask() & (1u64 << slot), 0);
-    let hb = os_abi::procmgr_abi::HeartbeatFrameV2::new(100, 1, 1, 1, 0, 0, 2);
+    let hb = os_abi::procmgr_abi::HeartbeatFrame::new(100, 1, 1, 1, 0, 0, 2);
     assert_eq!(pm.ingest_heartbeat(&hb), Ok(slot));
     assert_ne!(pm.ready_mask() & (1u64 << slot), 0);
 
@@ -135,12 +137,12 @@ fn system_procmgr_fault_revocation_and_crash_loop_quarantine() {
     let _ = pm.handle_fault(100, &fault, &mut ctrl, &mut (), 4);
     assert_eq!(
         pm.unit(slot).map(|u| u.service_state),
-        Some(ServiceStateV2::Quarantined)
+        Some(ServiceState::Quarantined)
     );
 }
 
 #[test]
-fn s0_superblock_power_loss_g2_shared_extent_gc_and_b3_outbox_idempotency() {
+fn superblock_power_loss_g2_shared_extent_gc_and_b3_outbox_idempotency() {
     let mut eng = StorageEngine::new();
     let user_cap = StoragePurposeCap::user_data_cap(256).with_owner(1, 0x1111, true);
     let other_cap = user_cap.with_owner(1, 0x2222, true);
@@ -193,12 +195,12 @@ fn s0_superblock_power_loss_g2_shared_extent_gc_and_b3_outbox_idempotency() {
 
     // S0 power-loss recovery: tearing the newer superblock slot recovers cleanly from the intact slot.
     let (slot_a, slot_b) = eng.superblock_slots();
-    let Ok(latest) = S0SuperblockV2::recover_latest(slot_a, slot_b) else {
+    let Ok(latest) = SuperblockRecord::recover_latest(slot_a, slot_b) else {
         std::process::exit(101);
     };
     let mut torn_a = *slot_a;
     torn_a[10] ^= 0xFF;
-    let recovered = S0SuperblockV2::recover_latest(&torn_a, slot_b);
+    let recovered = SuperblockRecord::recover_latest(&torn_a, slot_b);
     assert!(recovered.is_ok());
     assert!(latest.gen_epoch >= recovered.map_or(0, |r| r.gen_epoch));
 }

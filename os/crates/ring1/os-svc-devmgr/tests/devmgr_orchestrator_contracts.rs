@@ -6,15 +6,13 @@ use os_abi::constants::{
     BUS_KIND_PCIE_ECAM, DRV_CLASS_BLOCK, DRV_CLASS_EXT_BASE, SVC_MATCH_BUS, SVC_MATCH_VENDOR,
 };
 use os_abi::device_abi::{
-    DeviceAdmissionPort, DeviceDescV2, DeviceLifecycleState, DriverBindPlanV2, DriverClassId,
-    DriverClassManagerPort, DriverMatchRuleV2,
+    DeviceAdmissionPort, DeviceDesc, DeviceLifecycleState, DriverBindPlan, DriverClassId,
+    DriverClassManagerPort, DriverMatchRule,
 };
-use os_abi::driver_ports::DeviceAdmissionVerdictV2;
+use os_abi::driver_ports::DeviceAdmissionVerdict;
 use os_abi::error::KernelErrorCode;
-use os_abi::procmgr_abi::{
-    DeviceAdmissionReqV2, ProcControlPort, ProcExitNotifyV2, ProcSpawnRequestV2,
-};
-use os_abi::service_channel::ServiceChannelDescV2;
+use os_abi::procmgr_abi::{DeviceAdmissionReq, ProcControlPort, ProcExitNotify, ProcSpawnRequest};
+use os_abi::service_channel::ServiceChannelDesc;
 use os_svc_devmgr::{
     ClassManagerMeta, ClassManagerRegistry, DevicePowerState, DriverMatchTable, DriverOrchestrator,
 };
@@ -23,14 +21,14 @@ struct AllowGov;
 impl DeviceAdmissionPort for AllowGov {
     fn evaluate_device_admission(
         &mut self,
-        req: &DeviceAdmissionReqV2,
-    ) -> Result<DeviceAdmissionVerdictV2, KernelErrorCode> {
-        Ok(DeviceAdmissionVerdictV2 {
+        req: &DeviceAdmissionReq,
+    ) -> Result<DeviceAdmissionVerdict, KernelErrorCode> {
+        Ok(DeviceAdmissionVerdict {
             admitted: 1,
             policy_epoch: req.policy_epoch,
             device_uid: req.device_uid,
             approved_dma_mb: 16,
-            ..DeviceAdmissionVerdictV2::empty()
+            ..DeviceAdmissionVerdict::empty()
         }
         .seal())
     }
@@ -41,14 +39,14 @@ struct StubProcCtrl {
     teardowns: usize,
 }
 impl ProcControlPort for StubProcCtrl {
-    fn spawn_process(&mut self, _req: &ProcSpawnRequestV2) -> Result<GenHandle, KernelErrorCode> {
+    fn spawn_process(&mut self, _req: &ProcSpawnRequest) -> Result<GenHandle, KernelErrorCode> {
         self.next_slot += 1;
         Ok(GenHandle::new(self.next_slot, 1))
     }
     fn bind_channel(
         &mut self,
         _handle: GenHandle,
-        _channel: &ServiceChannelDescV2,
+        _channel: &ServiceChannelDesc,
     ) -> Result<(), KernelErrorCode> {
         Ok(())
     }
@@ -56,11 +54,11 @@ impl ProcControlPort for StubProcCtrl {
         &mut self,
         _handle: GenHandle,
         exit_code: i32,
-    ) -> Result<ProcExitNotifyV2, KernelErrorCode> {
+    ) -> Result<ProcExitNotify, KernelErrorCode> {
         self.teardowns += 1;
-        Ok(ProcExitNotifyV2 {
+        Ok(ProcExitNotify {
             exit_code,
-            ..ProcExitNotifyV2::default()
+            ..ProcExitNotify::default()
         })
     }
 }
@@ -74,17 +72,17 @@ impl DriverClassManagerPort for StubBlockMgr {
     }
     fn build_bind_plan(
         &mut self,
-        dev: &DeviceDescV2,
-        rule: &DriverMatchRuleV2,
-    ) -> Result<DriverBindPlanV2, KernelErrorCode> {
-        Ok(DriverBindPlanV2 {
+        dev: &DeviceDesc,
+        rule: &DriverMatchRule,
+    ) -> Result<DriverBindPlan, KernelErrorCode> {
+        Ok(DriverBindPlan {
             device_uid: dev.device_uid,
             rule_id: rule.rule_id,
             class_id: rule.class_id,
             domain_id: 20,
             service_id: 200 + dev.device_uid,
             requested_dma_bytes: 4096,
-            ..DriverBindPlanV2::empty()
+            ..DriverBindPlan::empty()
         }
         .seal())
     }
@@ -92,7 +90,7 @@ impl DriverClassManagerPort for StubBlockMgr {
         &mut self,
         _device_uid: u32,
         _proc_handle: GenHandle,
-        _channel: ServiceChannelDescV2,
+        _channel: ServiceChannelDesc,
     ) -> Result<(), KernelErrorCode> {
         Ok(())
     }
@@ -132,7 +130,7 @@ fn devmgr_power_states_parent_child_cascade_unplug_and_class_registry() {
     assert_eq!(reg.len(), 1);
 
     let mut rules = DriverMatchTable::<8>::new();
-    let rule = DriverMatchRuleV2 {
+    let rule = DriverMatchRule {
         rule_id: 1,
         class_id: DRV_CLASS_BLOCK,
         bus_kind: BUS_KIND_PCIE_ECAM,
@@ -140,31 +138,31 @@ fn devmgr_power_states_parent_child_cascade_unplug_and_class_registry() {
         vendor_id: 0x1AF4,
         driver_image_hash_prefix: 7,
         priority: 10,
-        ..DriverMatchRuleV2::empty()
+        ..DriverMatchRule::empty()
     }
     .seal();
     assert!(rules.register_rule(rule).is_ok());
 
     let mut orch = DriverOrchestrator::<16>::new(1);
-    let parent = DeviceDescV2 {
+    let parent = DeviceDesc {
         device_uid: 100,
         bus_kind: BUS_KIND_PCIE_ECAM,
         vendor_id: 0x1AF4,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
-    let child_a = DeviceDescV2 {
+    let child_a = DeviceDesc {
         device_uid: 101,
         bus_kind: BUS_KIND_PCIE_ECAM,
         vendor_id: 0x1AF4,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
-    let child_b = DeviceDescV2 {
+    let child_b = DeviceDesc {
         device_uid: 102,
         bus_kind: BUS_KIND_PCIE_ECAM,
         vendor_id: 0x1AF4,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
 
@@ -191,8 +189,8 @@ fn devmgr_power_states_parent_child_cascade_unplug_and_class_registry() {
             Ok(DeviceLifecycleState::Binding)
         );
     }
-    // Promote Binding -> Online strictly via validated driver HeartbeatFrameV2!
-    let hb = os_abi::procmgr_abi::HeartbeatFrameV2::new(20, 1, 2, 1, 0, 0, 10);
+    // Promote Binding -> Online strictly via validated driver HeartbeatFrame!
+    let hb = os_abi::procmgr_abi::HeartbeatFrame::new(20, 1, 2, 1, 0, 0, 10);
     assert_eq!(orch.on_driver_heartbeat(&hb), Ok(3));
     assert_eq!(orch.stats().online, 3);
 
@@ -217,8 +215,8 @@ fn w4a_devmgr_ipc_proxy_parent_uid_heartbeat_and_dynamic_tree_labels() {
     use os_abi::constants::{BUS_KIND_EXT_BASE, SVC_MATCH_BUS};
     use os_abi::device_abi::{BusEnumeratorPort, BusKind};
     use os_abi::driver_ports::DriverIdAllocator;
-    use os_abi::idl::IdlCellV2;
-    use os_abi::procmgr_abi::HeartbeatFrameV2;
+    use os_abi::idl::IdlCell;
+    use os_abi::procmgr_abi::HeartbeatFrame;
     use os_abi::thread_abi::TaskPlacementClass;
     use os_svc_devmgr::{
         ClassManagerIpcTransport, CompositeBindTable, DevMgrLoop, DeviceProber,
@@ -229,7 +227,7 @@ fn w4a_devmgr_ipc_proxy_parent_uid_heartbeat_and_dynamic_tree_labels() {
     const EXT_CLASS: DriverClassId = DriverClassId(DRV_CLASS_EXT_BASE + 9);
 
     struct ExtBus {
-        devs: [DeviceDescV2; 2],
+        devs: [DeviceDesc; 2],
         count: usize,
         epoch: u64,
     }
@@ -243,7 +241,7 @@ fn w4a_devmgr_ipc_proxy_parent_uid_heartbeat_and_dynamic_tree_labels() {
         fn current_epoch(&self) -> u64 {
             self.epoch
         }
-        fn enumerate(&mut self, out: &mut [DeviceDescV2]) -> Result<usize, KernelErrorCode> {
+        fn enumerate(&mut self, out: &mut [DeviceDesc]) -> Result<usize, KernelErrorCode> {
             let n = self.count.min(out.len());
             out[..n].copy_from_slice(&self.devs[..n]);
             Ok(n)
@@ -260,10 +258,10 @@ fn w4a_devmgr_ipc_proxy_parent_uid_heartbeat_and_dynamic_tree_labels() {
         fn rpc_build_bind_plan(
             &mut self,
             _ep: u32,
-            dev: &DeviceDescV2,
-            rule: &DriverMatchRuleV2,
-        ) -> Result<DriverBindPlanV2, KernelErrorCode> {
-            Ok(DriverBindPlanV2 {
+            dev: &DeviceDesc,
+            rule: &DriverMatchRule,
+        ) -> Result<DriverBindPlan, KernelErrorCode> {
+            Ok(DriverBindPlan {
                 device_uid: dev.device_uid,
                 rule_id: rule.rule_id,
                 class_id: EXT_CLASS.0,
@@ -271,7 +269,7 @@ fn w4a_devmgr_ipc_proxy_parent_uid_heartbeat_and_dynamic_tree_labels() {
                 domain_id: self.alloc.alloc_domain_id()?,
                 service_id: self.alloc.alloc_service_id()?,
                 requested_dma_bytes: 0,
-                ..DriverBindPlanV2::empty()
+                ..DriverBindPlan::empty()
             }
             .seal())
         }
@@ -280,7 +278,7 @@ fn w4a_devmgr_ipc_proxy_parent_uid_heartbeat_and_dynamic_tree_labels() {
             _ep: u32,
             _uid: u32,
             _ph: GenHandle,
-            ch: ServiceChannelDescV2,
+            ch: ServiceChannelDesc,
         ) -> Result<(), KernelErrorCode> {
             self.bound_channels += 1;
             self.last_channel_flags = ch.flags;
@@ -297,18 +295,18 @@ fn w4a_devmgr_ipc_proxy_parent_uid_heartbeat_and_dynamic_tree_labels() {
         }
     }
 
-    let parent = DeviceDescV2 {
+    let parent = DeviceDesc {
         device_uid: 500,
         parent_uid: 0,
         bus_kind: EXT_BUS.0,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
-    let child = DeviceDescV2 {
+    let child = DeviceDesc {
         device_uid: 501,
         parent_uid: 500,
         bus_kind: EXT_BUS.0,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
 
@@ -326,14 +324,14 @@ fn w4a_devmgr_ipc_proxy_parent_uid_heartbeat_and_dynamic_tree_labels() {
     let mut proxy = IpcClassManagerProxy::new(EXT_CLASS, "CXL-MEM", 7, &mut ipc);
 
     let mut rules: DriverMatchTable<4> = DriverMatchTable::new();
-    let rule = DriverMatchRuleV2 {
+    let rule = DriverMatchRule {
         rule_id: 9001,
         class_id: EXT_CLASS.0,
         bus_kind: EXT_BUS.0,
         match_mask: SVC_MATCH_BUS,
         driver_image_hash_prefix: 0xDEAD_BEEF,
         priority: 100,
-        ..DriverMatchRuleV2::empty()
+        ..DriverMatchRule::empty()
     }
     .seal();
     assert_eq!(rules.register_rule(rule), Ok(0));
@@ -405,7 +403,7 @@ fn w4a_devmgr_ipc_proxy_parent_uid_heartbeat_and_dynamic_tree_labels() {
         assert_eq!(orch.stats().online, 0);
     }
 
-    // Tick 3: Feed validated HeartbeatFrameV2 for both allocated domains -> promotes to Online.
+    // Tick 3: Feed validated HeartbeatFrame for both allocated domains -> promotes to Online.
     let d0 = orch
         .record(500)
         .and_then(|r| r.bind_plan)
@@ -418,8 +416,8 @@ fn w4a_devmgr_ipc_proxy_parent_uid_heartbeat_and_dynamic_tree_labels() {
         .unwrap_or(0);
     assert_ne!(d0, d1);
     let hbs = [
-        HeartbeatFrameV2::new(d0, 1, 1, 1, 0, 0, 10),
-        HeartbeatFrameV2::new(d1, 1, 1, 1, 0, 0, 10),
+        HeartbeatFrame::new(d0, 1, 1, 1, 0, 0, 10),
+        HeartbeatFrame::new(d1, 1, 1, 1, 0, 0, 10),
     ];
     {
         let mut buses: [&mut dyn BusEnumeratorPort; 1] = [&mut bus];
@@ -447,8 +445,8 @@ fn w4a_devmgr_ipc_proxy_parent_uid_heartbeat_and_dynamic_tree_labels() {
     let tbl = export_device_tree_table(&orch, &[&bus], &[&proxy]);
     assert_eq!(tbl.row_count, 2);
     let r0 = tbl.row_slice(0);
-    assert_eq!(r0.map(|r| r[1]), Some(IdlCellV2::text("CXL-FABRIC")));
-    assert_eq!(r0.map(|r| r[2]), Some(IdlCellV2::text("CXL-MEM")));
+    assert_eq!(r0.map(|r| r[1]), Some(IdlCell::text("CXL-FABRIC")));
+    assert_eq!(r0.map(|r| r[2]), Some(IdlCell::text("CXL-MEM")));
 
     // Parent hot-unplug via desc.parent_uid automatically cascades child 501 too!
     {

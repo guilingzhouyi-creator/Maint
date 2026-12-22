@@ -15,7 +15,7 @@ const IDL_MAGIC_CRC_SEED: u32 = Crc32cHasher::const_seed(&ABI_IDL_MSG_MAGIC.to_l
 /// Strict 32-byte 8-byte aligned binary IDL envelope header (`R0ID` + CRC32C).
 #[repr(C, align(8))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IdlMessageHeaderV2 {
+pub struct IdlMessageHeader {
     pub magic: u32,
     pub abi_version: u16,
     pub flags: u16,
@@ -30,12 +30,12 @@ pub struct IdlMessageHeaderV2 {
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<IdlMessageHeaderV2>() == 32);
-    assert!(core::mem::align_of::<IdlMessageHeaderV2>() == 8);
-    assert!(core::mem::offset_of!(IdlMessageHeaderV2, crc32c) == 28);
+    assert!(core::mem::size_of::<IdlMessageHeader>() == 32);
+    assert!(core::mem::align_of::<IdlMessageHeader>() == 8);
+    assert!(core::mem::offset_of!(IdlMessageHeader, crc32c) == 28);
 };
 
-impl IdlMessageHeaderV2 {
+impl IdlMessageHeader {
     #[inline]
     const fn compute_crc_with_valid_magic(&self) -> u32 {
         let mut h = Crc32cHasher::from_raw_seed(IDL_MAGIC_CRC_SEED);
@@ -294,7 +294,7 @@ pub struct IdlWireReader<'a> {
 
 impl<'a> IdlWireReader<'a> {
     pub fn new(
-        hdr: &IdlMessageHeaderV2,
+        hdr: &IdlMessageHeader,
         buf: &'a [u8],
         handles: &'a [NativeCapRef],
     ) -> Result<Self, KernelErrorCode> {

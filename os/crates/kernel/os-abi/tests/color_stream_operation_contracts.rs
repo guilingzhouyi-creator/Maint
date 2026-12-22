@@ -2,14 +2,14 @@
 
 use os_abi::catalog_view::{CatalogProjectionEntry, CatalogProjectionView};
 use os_abi::color_abi::{
-    CLIENT_COLOR_COUNT, ClientColorResolver, ClientColorSlot, ClientPaletteV2,
+    CLIENT_COLOR_COUNT, ClientColorResolver, ClientColorSlot, ClientPalette,
     ColorIsolationContract, ConsoleThemePreset, MIN_FG_BG_CONTRAST, PAL_BG, PAL_FG,
-    TRUSTED_COLOR_BASE, TRUSTED_COLOR_MIN_DELTA, TrustedColorSlot, TrustedPaletteV2,
-    dim_pixel_half, rgb_manhattan_distance, sanitize_display_byte,
+    TRUSTED_COLOR_BASE, TRUSTED_COLOR_MIN_DELTA, TrustedColorSlot, TrustedPalette, dim_pixel_half,
+    rgb_manhattan_distance, sanitize_display_byte,
 };
 use os_abi::constants::{DOMAIN_DEVMGR, DOMAIN_STORAGE, OP_DEVMGR_PROBE, OP_STORAGE_MOUNT};
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlOpContractV2, IdlParamSpecV2, copy_fixed_ascii};
+use os_abi::idl::{IdlOpContract, IdlParamSpec, copy_fixed_ascii};
 use os_abi::native_bus::NativeOpKind;
 use os_abi::operation_abi::{
     CatalogEntryState, DataFreshness, DependencyNodeState, MountAccessMode, MountLifetime,
@@ -18,16 +18,16 @@ use os_abi::operation_abi::{
 };
 use os_abi::stream_abi::{
     RenderFrameBudget, STREAM_FLAG_FIRST, STREAM_FLAG_RERENDER_EPOCH, StreamBackpressureMode,
-    StreamChunkHeaderV2, StreamOriginBadge, StreamRenderHeartbeatV2,
+    StreamChunkHeader, StreamOriginBadge, StreamRenderHeartbeat,
 };
 
 #[test]
 fn color_isolation_blocks_trusted_slot_leak_and_invisible_fg_bg() {
-    let mut cp = ClientPaletteV2::ZERO;
+    let mut cp = ClientPalette::ZERO;
     cp.colors = [0x00CD_D6F4; CLIENT_COLOR_COUNT];
     cp.colors[PAL_BG as usize] = 0x001E_1E2E;
     cp.colors[PAL_FG as usize] = 0x00CD_D6F4;
-    let tp = TrustedPaletteV2 {
+    let tp = TrustedPalette {
         preset_id: 0,
         reserved0: 0,
         colors: [
@@ -71,7 +71,7 @@ fn color_isolation_blocks_trusted_slot_leak_and_invisible_fg_bg() {
 
 #[test]
 fn stream_chunk_header_crc_validation_origin_badge_and_heartbeat() {
-    let hdr = StreamChunkHeaderV2 {
+    let hdr = StreamChunkHeader {
         flags: STREAM_FLAG_FIRST | STREAM_FLAG_RERENDER_EPOCH,
         stream_id: 7,
         job_id: 3,
@@ -87,7 +87,7 @@ fn stream_chunk_header_crc_validation_origin_badge_and_heartbeat() {
         dropped_chunks_total: 0,
         render_epoch: 2,
         produced_tick: 1000,
-        ..StreamChunkHeaderV2::default()
+        ..StreamChunkHeader::default()
     }
     .seal();
     assert_eq!(hdr.validate(), Ok(()));
@@ -113,7 +113,7 @@ fn stream_chunk_header_crc_validation_origin_badge_and_heartbeat() {
     assert!(budget.allows_more(0, 0, 0));
     assert!(!budget.allows_more(budget.max_chunks_per_tick, 0, 0));
 
-    let hb = StreamRenderHeartbeatV2::new();
+    let hb = StreamRenderHeartbeat::new();
     hb.pulse_loop(500, 4);
     hb.record_commit(505, 11, 9, 2);
     hb.request_rerender_epoch(3);
@@ -215,7 +215,7 @@ fn operation_enums_plan_fsm_and_catalog_projection_lcp() {
     ] {
         let (nb, nl) = copy_fixed_ascii::<48>(name);
         let (sb, sl) = copy_fixed_ascii::<64>("test");
-        let contract = IdlOpContractV2 {
+        let contract = IdlOpContract {
             domain_id: dom,
             operation_id: op,
             contract_version: 1,
@@ -229,7 +229,7 @@ fn operation_enums_plan_fsm_and_catalog_projection_lcp() {
             max_reply_bytes: 64,
             return_schema_id: 1,
             param_count: 0,
-            params: [IdlParamSpecV2::empty(); 8],
+            params: [IdlParamSpec::empty(); 8],
             name: nb,
             name_len: nl,
             summary: sb,
@@ -252,14 +252,14 @@ fn operation_enums_plan_fsm_and_catalog_projection_lcp() {
     assert_eq!(core::str::from_utf8(&lcp[..lcp_len]), Ok("storage."));
 
     // Zero-stack-copy `copy_from_ref` matches cloned catalog entry-for-entry, and `reset_header`
-    // resets ConsoleIpcReplyV2 header cleanly without wiping unused chunk slots.
+    // resets ConsoleIpcReply header cleanly without wiping unused chunk slots.
     let mut dst_view = CatalogProjectionView::<8>::ZERO;
     dst_view.copy_from_ref(&view);
     assert_eq!(dst_view.len(), view.len());
     assert!(dst_view.lookup_by_name("storage.mount").is_some());
     assert!(dst_view.lookup_by_name("dev.list").is_some());
 
-    let mut rep = os_abi::console_shm::ConsoleIpcReplyV2::empty();
+    let mut rep = os_abi::console_shm::ConsoleIpcReply::empty();
     rep.req_seq = 99;
     rep.chunk_count = 3;
     rep.status = 7;

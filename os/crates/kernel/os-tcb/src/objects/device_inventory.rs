@@ -6,7 +6,7 @@
 //! and immutable boot sealing (`seal_boot_inventory`).
 
 use os_abi::bitset_pool::valid_mask_u64;
-use os_abi::device_abi::{BusKind, DeviceDescV2};
+use os_abi::device_abi::{BusKind, DeviceDesc};
 use os_abi::error::KernelErrorCode;
 
 /// Fixed-capacity Ring 0 read-only hardware inventory (`1 <= MAX_DEVS <= 64`, 0 heap).
@@ -17,7 +17,7 @@ pub struct DeviceInventoryTable<const MAX_DEVS: usize = 32> {
     bus_masks: [u64; 8],
     uids: [u32; MAX_DEVS],
     bus_keys: [u64; MAX_DEVS],
-    entries: [DeviceDescV2; MAX_DEVS],
+    entries: [DeviceDesc; MAX_DEVS],
     boot_sealed: bool,
     inventory_epoch: u64,
 }
@@ -42,7 +42,7 @@ impl<const MAX_DEVS: usize> DeviceInventoryTable<MAX_DEVS> {
             bus_masks: [0u64; 8],
             uids: [0u32; MAX_DEVS],
             bus_keys: [0u64; MAX_DEVS],
-            entries: [DeviceDescV2::empty(); MAX_DEVS],
+            entries: [DeviceDesc::empty(); MAX_DEVS],
             boot_sealed: false,
             inventory_epoch: 1,
         }
@@ -103,9 +103,9 @@ impl<const MAX_DEVS: usize> DeviceInventoryTable<MAX_DEVS> {
         None
     }
 
-    /// Register one validated `DeviceDescV2` during boot discovery (rejects duplicates & sealed writes).
+    /// Register one validated `DeviceDesc` during boot discovery (rejects duplicates & sealed writes).
     #[cold]
-    pub fn register_boot_device(&mut self, desc: DeviceDescV2) -> Result<u8, KernelErrorCode> {
+    pub fn register_boot_device(&mut self, desc: DeviceDesc) -> Result<u8, KernelErrorCode> {
         if self.boot_sealed {
             return Err(KernelErrorCode::PermissionDenied);
         }
@@ -113,14 +113,14 @@ impl<const MAX_DEVS: usize> DeviceInventoryTable<MAX_DEVS> {
     }
 
     /// Register one validated hot-plugged device after boot sealing (requires explicit hotplug flag).
-    pub fn register_hotplug_device(&mut self, desc: DeviceDescV2) -> Result<u8, KernelErrorCode> {
+    pub fn register_hotplug_device(&mut self, desc: DeviceDesc) -> Result<u8, KernelErrorCode> {
         if (desc.flags & os_abi::constants::SVC_DEV_FLAG_HOTPLUGGABLE) == 0 {
             return Err(KernelErrorCode::PermissionDenied);
         }
         self.insert_checked(desc)
     }
 
-    fn insert_checked(&mut self, desc: DeviceDescV2) -> Result<u8, KernelErrorCode> {
+    fn insert_checked(&mut self, desc: DeviceDesc) -> Result<u8, KernelErrorCode> {
         desc.validate()?;
         let key = Self::pack_bus_key(desc.bus_kind, desc.segment, desc.bus_addr_bdf);
         if self.find_slot_by_uid(desc.device_uid).is_some()
@@ -147,7 +147,7 @@ impl<const MAX_DEVS: usize> DeviceInventoryTable<MAX_DEVS> {
     pub fn remove_hotplug_device(
         &mut self,
         device_uid: u32,
-    ) -> Result<DeviceDescV2, KernelErrorCode> {
+    ) -> Result<DeviceDesc, KernelErrorCode> {
         let idx = self
             .find_slot_by_uid(device_uid)
             .ok_or(KernelErrorCode::ResourceNotFound)?;
@@ -167,7 +167,7 @@ impl<const MAX_DEVS: usize> DeviceInventoryTable<MAX_DEVS> {
     /// O(live) read-only lookup by unique `device_uid`.
     #[inline]
     #[must_use]
-    pub fn get_by_uid(&self, device_uid: u32) -> Option<&DeviceDescV2> {
+    pub fn get_by_uid(&self, device_uid: u32) -> Option<&DeviceDesc> {
         let idx = self.find_slot_by_uid(device_uid)?;
         Some(&self.entries[idx])
     }
@@ -180,7 +180,7 @@ impl<const MAX_DEVS: usize> DeviceInventoryTable<MAX_DEVS> {
         bus_kind: BusKind,
         segment: u16,
         bus_addr_bdf: u32,
-    ) -> Option<&DeviceDescV2> {
+    ) -> Option<&DeviceDesc> {
         let idx = self.find_slot_by_bus_key(
             bus_kind.0,
             Self::pack_bus_key(bus_kind.0, segment, bus_addr_bdf),
@@ -189,7 +189,7 @@ impl<const MAX_DEVS: usize> DeviceInventoryTable<MAX_DEVS> {
     }
 
     /// Copy read-only snapshot entries (O(bus_live) bitset pre-filter when `bus_filter` is set).
-    pub fn snapshot(&self, bus_filter: Option<BusKind>, out: &mut [DeviceDescV2]) -> usize {
+    pub fn snapshot(&self, bus_filter: Option<BusKind>, out: &mut [DeviceDesc]) -> usize {
         let mut written = 0usize;
         let mut mask = match bus_filter {
             Some(b) => self.live_mask & self.bus_masks[usize::from(b.0 & 7)],

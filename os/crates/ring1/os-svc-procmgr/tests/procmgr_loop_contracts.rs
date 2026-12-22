@@ -1,18 +1,18 @@
 //! Contracts for Ring 1 `os-svc-procmgr`: `BitDependencyDag`, `ZeroAllocCircuitBreaker`,
 //! `ProcessManager`, and 6-stage `ProcMgrLoop` fault/timeout/recovery reconciliation.
 
-use os_abi::async_abi::{AsyncEventKind, AsyncPriorityClass, AsyncSqeV2};
+use os_abi::async_abi::{AsyncEventKind, AsyncPriorityClass, AsyncSqe};
 use os_abi::bitset_pool::GenHandle;
 use os_abi::constants::*;
 use os_abi::error::KernelErrorCode;
-use os_abi::ipc::FaultFrameV2;
+use os_abi::ipc::FaultFrame;
 use os_abi::procmgr_abi::{
-    DomainTeardownHookPort, HeartbeatFrameV2, ManagedUnitKind, ProcControlPort, ProcExitNotifyV2,
-    ProcSpawnRequestV2,
+    DomainTeardownHookPort, HeartbeatFrame, ManagedUnitKind, ProcControlPort, ProcExitNotify,
+    ProcSpawnRequest,
 };
-use os_abi::service_channel::{ServiceChannelDescV2, ServiceStateV2};
+use os_abi::service_channel::{ServiceChannelDesc, ServiceState};
 use os_abi::thread_abi::TaskPlacementClass;
-use os_abi::upcall_abi::{KernelUpcallEventV2, KernelUpcallKind, UpcallRingV2};
+use os_abi::upcall_abi::{KernelUpcallEvent, KernelUpcallKind, UpcallRing};
 use os_svc_procmgr::{
     AsyncTaskScheduler, AsyncTaskSpec, BitDependencyDag, CircuitBreakerPolicy, CircuitState,
     ManagedUnitSpec, ProcMgrLoop, ProcMgrTickInput, ReconcileDirective, SystemProcManager,
@@ -26,7 +26,7 @@ struct MockProcCtrl {
 }
 
 impl ProcControlPort for MockProcCtrl {
-    fn spawn_process(&mut self, req: &ProcSpawnRequestV2) -> Result<GenHandle, KernelErrorCode> {
+    fn spawn_process(&mut self, req: &ProcSpawnRequest) -> Result<GenHandle, KernelErrorCode> {
         req.validate()?;
         self.next_slot = self.next_slot.saturating_add(1);
         self.spawns += 1;
@@ -36,7 +36,7 @@ impl ProcControlPort for MockProcCtrl {
     fn bind_channel(
         &mut self,
         _proc_handle: GenHandle,
-        desc: &ServiceChannelDescV2,
+        desc: &ServiceChannelDesc,
     ) -> Result<(), KernelErrorCode> {
         desc.validate()
     }
@@ -45,16 +45,16 @@ impl ProcControlPort for MockProcCtrl {
         &mut self,
         proc_handle: GenHandle,
         exit_code: i32,
-    ) -> Result<ProcExitNotifyV2, KernelErrorCode> {
+    ) -> Result<ProcExitNotify, KernelErrorCode> {
         self.teardowns += 1;
-        Ok(ProcExitNotifyV2 {
+        Ok(ProcExitNotify {
             pid: proc_handle.slot,
             generation: proc_handle.generation,
             exit_code,
             drivers_quarantined: 1,
             accel_quarantined: 0,
             threads_drained: 1,
-            ..ProcExitNotifyV2::default()
+            ..ProcExitNotify::default()
         })
     }
 }
@@ -68,7 +68,7 @@ fn make_unit(unit_id: u32, domain_id: u32, service_id: u32, dep_mask: u64) -> Ma
         dep_mask,
         heartbeat_timeout_ticks: 10,
         spec_fingerprint: u64::from(unit_id) * 17,
-        spawn_req: ProcSpawnRequestV2 {
+        spawn_req: ProcSpawnRequest {
             unit_kind: SVC_UNIT_KIND_DRIVER,
             unit_id,
             domain_id,
@@ -81,7 +81,7 @@ fn make_unit(unit_id: u32, domain_id: u32, service_id: u32, dep_mask: u64) -> Ma
             prio: 4,
             placement_class: TaskPlacementClass::RtLatencyPinned as u8,
             policy_epoch: 1,
-            ..ProcSpawnRequestV2::default()
+            ..ProcSpawnRequest::default()
         }
         .seal(),
         circuit_policy: CircuitBreakerPolicy {
@@ -126,7 +126,7 @@ fn procmgr_loop_reconciles_dag_order_fault_circuit_open_and_half_open_recovery()
     let s1 = mgr.register_unit(&make_unit(2, u32::from(DOMAIN_STORAGE), 20, 1 << 0));
     assert_eq!(s1, Ok(1));
 
-    // Tick 1: spawns slot 0 in Starting; slot 1 waits until slot 0 publishes first HeartbeatFrameV2!
+    // Tick 1: spawns slot 0 in Starting; slot 1 waits until slot 0 publishes first HeartbeatFrame!
     let rep1 = loop_eng.step_tick::<16, 8, 8, _, _>(
         &mut mgr,
         &mut ctrl,
@@ -144,12 +144,12 @@ fn procmgr_loop_reconciles_dag_order_fault_circuit_open_and_half_open_recovery()
     assert_eq!(mgr.ready_mask(), 0);
     assert_eq!(
         mgr.unit(0).map(|u| u.service_state),
-        Some(ServiceStateV2::Starting)
+        Some(ServiceState::Starting)
     );
     assert_eq!(mgr.evaluate_slot(1, 1), ReconcileDirective::WaitingDeps);
 
     // Tick 2: slot 0 heartbeat promotes slot 0 -> Running + ready_mask -> slot 1 spawns in Starting!
-    let hb0_init = HeartbeatFrameV2::new(u32::from(DOMAIN_GOV), 1, DRV_LOOP_RUNNING, 1, 0, 0, 2);
+    let hb0_init = HeartbeatFrame::new(u32::from(DOMAIN_GOV), 1, DRV_LOOP_RUNNING, 1, 0, 0, 2);
     let rep_hb0 = loop_eng.step_tick::<16, 8, 8, _, _>(
         &mut mgr,
         &mut ctrl,
@@ -165,14 +165,13 @@ fn procmgr_loop_reconciles_dag_order_fault_circuit_open_and_half_open_recovery()
     );
     assert_eq!(rep_hb0.map(|r| r.spawns_dispatched), Ok(1));
     assert_eq!(mgr.ready_mask(), 0b01);
-    let hb1_init =
-        HeartbeatFrameV2::new(u32::from(DOMAIN_STORAGE), 1, DRV_LOOP_RUNNING, 1, 0, 0, 3);
+    let hb1_init = HeartbeatFrame::new(u32::from(DOMAIN_STORAGE), 1, DRV_LOOP_RUNNING, 1, 0, 0, 3);
     assert_eq!(mgr.ingest_heartbeat(&hb1_init), Ok(1));
     assert_eq!(mgr.ready_mask(), 0b11);
     let epoch_before = mgr.revocation_epoch();
 
     // Inject 2 consecutive faults on storage domain -> trips CircuitState::Open!
-    let mut fault = FaultFrameV2 {
+    let mut fault = FaultFrame {
         magic: ABI_FAULT_MAGIC,
         abi_version: ABI_VERSION,
         fault_code: KernelErrorCode::PermissionDenied.as_u16(),
@@ -198,7 +197,7 @@ fn procmgr_loop_reconciles_dag_order_fault_circuit_open_and_half_open_recovery()
     assert_eq!(mgr.evaluate_slot(1, 10), ReconcileDirective::CircuitOpen);
 
     // After cooldown (6 + 8 = 14): circuit enters HalfOpen -> ProcMgrLoop restarts unit 1!
-    let hb0 = HeartbeatFrameV2::new(
+    let hb0 = HeartbeatFrame::new(
         u32::from(DOMAIN_GOV),
         mgr.revocation_epoch() as u32,
         DRV_LOOP_RUNNING,
@@ -223,7 +222,7 @@ fn procmgr_loop_reconciles_dag_order_fault_circuit_open_and_half_open_recovery()
     assert_eq!(rep2.map(|r| r.spawns_dispatched), Ok(1));
 
     // Healthy heartbeat closes HalfOpen -> Closed AND promotes slot 1 -> Running!
-    let hb1 = HeartbeatFrameV2::new(
+    let hb1 = HeartbeatFrame::new(
         u32::from(DOMAIN_STORAGE),
         mgr.revocation_epoch() as u32,
         DRV_LOOP_RUNNING,
@@ -249,52 +248,52 @@ fn procmgr_enforces_service_fsm_transitions_and_blocks_illegal_jumps() {
 
     // Unregistered -> Running directly is illegal under SERVICE_FSM (must go via Starting).
     assert_eq!(
-        mgr.transition_state(0, ServiceStateV2::Running),
+        mgr.transition_state(0, ServiceState::Running),
         Err(KernelErrorCode::InvalidRequest)
     );
     assert_eq!(
         mgr.unit(0).map(|u| u.service_state),
-        Some(ServiceStateV2::Unregistered)
+        Some(ServiceState::Unregistered)
     );
 
     // Spawn enters Starting; first validated heartbeat promotes Starting -> Running.
     assert!(mgr.reconcile_spawn(0, &mut ctrl, None, 1).is_ok());
     assert_eq!(
         mgr.unit(0).map(|u| u.service_state),
-        Some(ServiceStateV2::Starting)
+        Some(ServiceState::Starting)
     );
-    let hb = HeartbeatFrameV2::new(u32::from(DOMAIN_GOV), 1, DRV_LOOP_RUNNING, 1, 0, 0, 2);
+    let hb = HeartbeatFrame::new(u32::from(DOMAIN_GOV), 1, DRV_LOOP_RUNNING, 1, 0, 0, 2);
     assert_eq!(mgr.ingest_heartbeat(&hb), Ok(0));
     assert_eq!(
         mgr.unit(0).map(|u| u.service_state),
-        Some(ServiceStateV2::Running)
+        Some(ServiceState::Running)
     );
 
     // Re-spawning a Running unit steps legally through Draining -> Stopped -> Starting.
     assert!(mgr.reconcile_spawn(0, &mut ctrl, None, 3).is_ok());
     assert_eq!(
         mgr.unit(0).map(|u| u.service_state),
-        Some(ServiceStateV2::Starting)
+        Some(ServiceState::Starting)
     );
     assert_eq!(mgr.ingest_heartbeat(&hb), Ok(0));
 
     // Legal manual transition Running -> Degraded -> Draining -> Stopped.
     assert_eq!(
-        mgr.transition_state(0, ServiceStateV2::Degraded),
-        Ok(ServiceStateV2::Degraded)
+        mgr.transition_state(0, ServiceState::Degraded),
+        Ok(ServiceState::Degraded)
     );
     assert_eq!(
-        mgr.transition_state(0, ServiceStateV2::Draining),
-        Ok(ServiceStateV2::Draining)
+        mgr.transition_state(0, ServiceState::Draining),
+        Ok(ServiceState::Draining)
     );
     // Jumping Draining -> Running directly is rejected.
     assert_eq!(
-        mgr.transition_state(0, ServiceStateV2::Running),
+        mgr.transition_state(0, ServiceState::Running),
         Err(KernelErrorCode::InvalidRequest)
     );
     assert_eq!(
-        mgr.transition_state(0, ServiceStateV2::Stopped),
-        Ok(ServiceStateV2::Stopped)
+        mgr.transition_state(0, ServiceState::Stopped),
+        Ok(ServiceState::Stopped)
     );
 }
 
@@ -319,17 +318,17 @@ fn w3_procmgr_loop_upcall_cascade_teardown_and_async_pump() {
     let mut loop_eng = ProcMgrLoop::new();
     let mut ctrl = MockProcCtrl::default();
     let mut hook = SpyTeardownHook::default();
-    let mut upcalls: UpcallRingV2<8> = UpcallRingV2::new();
+    let mut upcalls: UpcallRing<8> = UpcallRing::new();
     let mut asched: AsyncTaskScheduler<8> = AsyncTaskScheduler::new();
-    let mut sqe_out = [AsyncSqeV2::EMPTY; 4];
+    let mut sqe_out = [AsyncSqe::EMPTY; 4];
 
     assert_eq!(mgr.register_unit(&make_unit(1, 20, 10, 0)), Ok(0));
     assert_eq!(mgr.register_unit(&make_unit(2, 21, 11, 1 << 0)), Ok(1));
     assert!(mgr.reconcile_spawn(0, &mut ctrl, None, 1).is_ok());
-    let hb20 = HeartbeatFrameV2::new(20, 1, DRV_LOOP_RUNNING, 1, 0, 0, 2);
+    let hb20 = HeartbeatFrame::new(20, 1, DRV_LOOP_RUNNING, 1, 0, 0, 2);
     assert_eq!(mgr.ingest_heartbeat(&hb20), Ok(0));
     assert!(mgr.reconcile_spawn(1, &mut ctrl, None, 2).is_ok());
-    let hb21 = HeartbeatFrameV2::new(21, 1, DRV_LOOP_RUNNING, 1, 0, 0, 3);
+    let hb21 = HeartbeatFrame::new(21, 1, DRV_LOOP_RUNNING, 1, 0, 0, 3);
     assert_eq!(mgr.ingest_heartbeat(&hb21), Ok(1));
     assert_eq!(mgr.ready_mask(), 0b11);
 
@@ -350,7 +349,7 @@ fn w3_procmgr_loop_upcall_cascade_teardown_and_async_pump() {
             })
             .is_ok()
     );
-    let ev = KernelUpcallEventV2 {
+    let ev = KernelUpcallEvent {
         kind: KernelUpcallKind::DomainFault as u16,
         severity: 3,
         target_domain_id: u32::from(DOMAIN_PROCMGR),
@@ -358,7 +357,7 @@ fn w3_procmgr_loop_upcall_cascade_teardown_and_async_pump() {
         subject_id: 1,
         detail_code: KernelErrorCode::PermissionDenied.as_u16() as u32,
         tick: 4,
-        ..KernelUpcallEventV2::empty()
+        ..KernelUpcallEvent::empty()
     }
     .seal();
     assert!(upcalls.push(ev).is_ok());

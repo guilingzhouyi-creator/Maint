@@ -1,20 +1,20 @@
 //! Table export projection for [`UserProcessManager`] (`jobs.list`, kept modular `<= 450` lines).
 
-use os_abi::idl::{IdlCellV2, IdlColumnDescV2, IdlResultTableV2};
-use os_abi::pipeline_abi::UserJobStateV2;
+use os_abi::idl::{IdlCell, IdlColumnDesc, IdlResultTable};
+use os_abi::pipeline_abi::UserJobState;
 
 use crate::job_mgr::UserProcessManager;
 
 #[inline]
-const fn job_state_label(state: UserJobStateV2) -> &'static str {
+const fn job_state_label(state: UserJobState) -> &'static str {
     match state {
-        UserJobStateV2::Queued => "queued",
-        UserJobStateV2::RunningForeground => "running_fg",
-        UserJobStateV2::RunningBackground => "running_bg",
-        UserJobStateV2::Suspended => "suspended",
-        UserJobStateV2::Completed => "completed",
-        UserJobStateV2::Cancelled => "cancelled",
-        UserJobStateV2::Failed => "failed",
+        UserJobState::Queued => "queued",
+        UserJobState::RunningForeground => "running_fg",
+        UserJobState::RunningBackground => "running_bg",
+        UserJobState::Suspended => "suspended",
+        UserJobState::Completed => "completed",
+        UserJobState::Cancelled => "cancelled",
+        UserJobState::Failed => "failed",
     }
 }
 
@@ -63,26 +63,26 @@ impl<const JOBS: usize, const SESSIONS: usize> UserProcessManager<JOBS, SESSIONS
         }
     }
 
-    /// Export live Ring 2 jobs into a caller-provided [`IdlResultTableV2`] (zero by-value return copy).
-    pub fn export_jobs_table_into(&self, session_id: u32, t: &mut IdlResultTableV2) {
-        let _ = t.add_column(IdlColumnDescV2::new("JOB_ID", 8));
-        let _ = t.add_column(IdlColumnDescV2::new("STATE", 12));
-        let _ = t.add_column(IdlColumnDescV2::new("STAGES", 8));
-        let _ = t.add_column(IdlColumnDescV2::new("COMMAND", 28));
+    /// Export live Ring 2 jobs into a caller-provided [`IdlResultTable`] (zero by-value return copy).
+    pub fn export_jobs_table_into(&self, session_id: u32, t: &mut IdlResultTable) {
+        let _ = t.add_column(IdlColumnDesc::new("JOB_ID", 8));
+        let _ = t.add_column(IdlColumnDesc::new("STATE", 12));
+        let _ = t.add_column(IdlColumnDesc::new("STAGES", 8));
+        let _ = t.add_column(IdlColumnDesc::new("COMMAND", 28));
         self.for_each_session_job(session_id, |jid, state_str, stages, label| {
             let _ = t.push_row(&[
-                IdlCellV2::U64(u64::from(jid)),
-                IdlCellV2::text(state_str),
-                IdlCellV2::U64(u64::from(stages)),
-                IdlCellV2::text(label),
+                IdlCell::U64(u64::from(jid)),
+                IdlCell::text(state_str),
+                IdlCell::U64(u64::from(stages)),
+                IdlCell::text(label),
             ]);
         });
     }
 
-    /// Export live Ring 2 jobs into a zero-alloc [`IdlResultTableV2`] for `jobs.list`.
+    /// Export live Ring 2 jobs into a zero-alloc [`IdlResultTable`] for `jobs.list`.
     #[must_use]
-    pub fn export_jobs_table(&self, session_id: u32) -> IdlResultTableV2 {
-        let mut t = IdlResultTableV2::new("RING 2 USER JOBS (os-user-procmgr)");
+    pub fn export_jobs_table(&self, session_id: u32) -> IdlResultTable {
+        let mut t = IdlResultTable::new("RING 2 USER JOBS (os-user-procmgr)");
         self.export_jobs_table_into(session_id, &mut t);
         t
     }

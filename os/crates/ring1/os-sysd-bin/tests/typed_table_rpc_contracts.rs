@@ -1,7 +1,7 @@
-//! M2 contracts for single-CRC32C [`ConsoleTypedTableReplyV2`] direct Ring 1 -> Ring 2 delivery.
+//! M2 contracts for single-CRC32C [`ConsoleTypedTableReply`] direct Ring 1 -> Ring 2 delivery.
 
 use os_abi::console_shm::{
-    ConsoleIpcReplyV2, ConsoleIpcRequestV2, ConsoleLiveTelemetryV2, ConsoleTypedTableReplyV2,
+    ConsoleIpcReply, ConsoleIpcRequest, ConsoleLiveTelemetry, ConsoleTypedTableReply,
     REPLY_KIND_TYPED_TABLE,
 };
 use os_abi::error::KernelErrorCode;
@@ -34,24 +34,24 @@ fn sys_status_emits_single_crc_typed_table_without_ring1_ascii_chunks() {
     let Some(spec) = spec else {
         return;
     };
-    let req = ConsoleIpcRequestV2 {
+    let req = ConsoleIpcRequest {
         req_seq: 42,
         domain_id: spec.domain_id,
         operation_id: spec.operation_id,
         schema_fingerprint: spec.schema_fingerprint(),
-        ..ConsoleIpcRequestV2::empty()
+        ..ConsoleIpcRequest::empty()
     };
-    let telem = ConsoleLiveTelemetryV2 {
+    let telem = ConsoleLiveTelemetry {
         active_procs: 6,
         mem_committed_pages: 900,
         mem_total_pages: 65_536,
         policy_epoch: 1,
         freshness: DataFreshness::Live as u8,
-        ..ConsoleLiveTelemetryV2::default()
+        ..ConsoleLiveTelemetry::default()
     }
     .seal();
-    let mut reply = ConsoleIpcReplyV2::empty();
-    let mut typed = ConsoleTypedTableReplyV2::empty();
+    let mut reply = ConsoleIpcReply::empty();
+    let mut typed = ConsoleTypedTableReply::empty();
 
     assert!(state.handle_non_t2_with_typed_table(
         &req,

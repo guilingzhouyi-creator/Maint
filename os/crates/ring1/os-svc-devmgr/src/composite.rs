@@ -4,7 +4,7 @@
 //! Allows a composite driver (e.g., GPU + Audio + Display or NVMe + Platform Power Rail) to declare
 //! up to 4 parent device fragments that must all be satisfied before emitting a composite bind.
 
-use os_abi::device_abi::{DeviceDescV2, DriverClassId, DriverMatchRuleV2};
+use os_abi::device_abi::{DeviceDesc, DriverClassId, DriverMatchRule};
 use os_abi::error::KernelErrorCode;
 
 use crate::matcher::DriverMatchTable;
@@ -130,7 +130,7 @@ impl<const CAP: usize> CompositeBindTable<CAP> {
     /// Evaluate which composite specs have all parent fragments satisfied by `devices` + `rules`.
     pub fn evaluate_ready<const RULES: usize>(
         &self,
-        devices: &[DeviceDescV2],
+        devices: &[DeviceDesc],
         rules: &DriverMatchTable<RULES>,
         out: &mut [ResolvedComposite],
     ) -> usize {
@@ -182,8 +182,8 @@ impl<const CAP: usize> CompositeBindTable<CAP> {
 /// Detect conflicting match rules: identical `(match_mask, key_fields, priority)` mapped to
 /// different `DriverClassId`s violates unambiguous deterministic binding (`ProviderConflict`).
 pub fn has_conflicting_match_rule(
-    existing: &[DriverMatchRuleV2],
-    candidate: &DriverMatchRuleV2,
+    existing: &[DriverMatchRule],
+    candidate: &DriverMatchRule,
 ) -> bool {
     existing.iter().any(|r| {
         r.rule_id == candidate.rule_id

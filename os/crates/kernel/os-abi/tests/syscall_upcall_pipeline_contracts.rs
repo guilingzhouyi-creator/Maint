@@ -1,5 +1,5 @@
 //! Phase N SSOT contract tests: `syscall_abi`, `upcall_abi`, `pipeline_abi`,
-//! unified zero-false-sharing `SharedEpochTracker`, `DirtyRectV2` geometry, and PS/2 LUT.
+//! unified zero-false-sharing `SharedEpochTracker`, `DirtyRect` geometry, and PS/2 LUT.
 
 use os_abi::codec::wrap_ring_index;
 use os_abi::constants::{
@@ -7,16 +7,16 @@ use os_abi::constants::{
     KERN_CAP_RIGHT_WRITE, SVC_PRINCIPAL_HUMAN_CLI, SVC_TIER_T0_READ_ONLY, SVC_TIER_T1_REVERSIBLE,
     SVC_TIER_T2_ELEVATED, UI_PIXEL_FMT_BGRX8888, UI_PIXEL_FMT_RGBX8888,
 };
-use os_abi::display_abi::{DirtyRectV2, encode_pixel_v2};
+use os_abi::display_abi::{DirtyRect, encode_pixel};
 use os_abi::error::KernelErrorCode;
 use os_abi::input_abi::ps2_set1_to_ascii;
-use os_abi::pipeline_abi::{PipeCmpOp, PipeStageOpKind, UserSessionScopeV2};
+use os_abi::pipeline_abi::{PipeCmpOp, PipeStageOpKind, UserSessionScope};
 use os_abi::shared_epoch::SharedEpochTracker;
 use os_abi::syscall_abi::{
     ClosedSyscallOp, KERN_SYS_MAX_OP, RingInteractionClass, pack_dirty_rect_u64,
     unpack_dirty_rect_u64,
 };
-use os_abi::upcall_abi::{KernelUpcallEventV2, KernelUpcallKind, UpcallRingV2};
+use os_abi::upcall_abi::{KernelUpcallEvent, KernelUpcallKind, UpcallRing};
 
 #[test]
 fn closed_syscall_ssot_roundtrips_and_packs_dirty_rects() {
@@ -39,7 +39,7 @@ fn closed_syscall_ssot_roundtrips_and_packs_dirty_rects() {
         RingInteractionClass::ControlPlaneGrant
     );
 
-    let r = DirtyRectV2 {
+    let r = DirtyRect {
         x: 16,
         y: 32,
         width: 640,
@@ -50,13 +50,13 @@ fn closed_syscall_ssot_roundtrips_and_packs_dirty_rects() {
 
 #[test]
 fn upcall_ring_seals_filters_by_domain_and_tracks_overflow() {
-    let mut ring: UpcallRingV2<4> = UpcallRingV2::new();
-    let mk = |target: u16, kind: KernelUpcallKind, subject: u32| KernelUpcallEventV2 {
+    let mut ring: UpcallRing<4> = UpcallRing::new();
+    let mk = |target: u16, kind: KernelUpcallKind, subject: u32| KernelUpcallEvent {
         kind: kind as u16,
         target_domain_id: u32::from(target),
         source_domain_id: 1,
         subject_id: subject,
-        ..KernelUpcallEventV2::empty()
+        ..KernelUpcallEvent::empty()
     };
     assert_eq!(
         ring.push(mk(DOMAIN_PROCMGR, KernelUpcallKind::ProcExited, 10)),
@@ -80,7 +80,7 @@ fn upcall_ring_seals_filters_by_domain_and_tracks_overflow() {
     );
     assert_eq!(ring.dropped_overflow(), 1);
 
-    let mut out = [KernelUpcallEventV2::empty(); 4];
+    let mut out = [KernelUpcallEvent::empty(); 4];
     let n = ring.drain_for_domain(
         u32::from(DOMAIN_PROCMGR),
         KernelUpcallKind::ProcExited.bit() | KernelUpcallKind::DomainFault.bit(),
@@ -117,13 +117,13 @@ fn unified_qsbr_supports_both_rcu_pin_and_cpu_quiescent_epochs() {
 
 #[test]
 fn display_geometry_pixel_ps2_and_user_session_scope_enforce_contracts() {
-    let a = DirtyRectV2 {
+    let a = DirtyRect {
         x: 0,
         y: 0,
         width: 100,
         height: 100,
     };
-    let occ = DirtyRectV2 {
+    let occ = DirtyRect {
         x: 20,
         y: 20,
         width: 40,
@@ -137,11 +137,11 @@ fn display_geometry_pixel_ps2_and_user_session_scope_enforce_contracts() {
     assert!(a.touches_or_overlaps(occ));
     assert_eq!(a.union(occ), a);
     assert_eq!(
-        encode_pixel_v2(0x001E_1E2E, UI_PIXEL_FMT_BGRX8888),
+        encode_pixel(0x001E_1E2E, UI_PIXEL_FMT_BGRX8888),
         0x001E_1E2E
     );
     assert_eq!(
-        encode_pixel_v2(0x0011_2233, UI_PIXEL_FMT_RGBX8888),
+        encode_pixel(0x0011_2233, UI_PIXEL_FMT_RGBX8888),
         0x0033_2211
     );
     assert_eq!(ps2_set1_to_ascii(0x1E, false), Some(b'a'));
@@ -153,7 +153,7 @@ fn display_geometry_pixel_ps2_and_user_session_scope_enforce_contracts() {
     );
     assert_eq!(PipeCmpOp::from_u8(7), Some(PipeCmpOp::Prefix));
 
-    let scope = UserSessionScopeV2 {
+    let scope = UserSessionScope {
         principal_kind: SVC_PRINCIPAL_HUMAN_CLI,
         max_tier: SVC_TIER_T1_REVERSIBLE,
         session_id: 1,
@@ -164,7 +164,7 @@ fn display_geometry_pixel_ps2_and_user_session_scope_enforce_contracts() {
         max_concurrent_jobs: 8,
         focus_window_id: 1,
         created_tick: 1,
-        ..UserSessionScopeV2::empty()
+        ..UserSessionScope::empty()
     }
     .seal();
     assert_eq!(scope.validate(), Ok(()));

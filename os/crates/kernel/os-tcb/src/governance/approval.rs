@@ -3,7 +3,7 @@
 
 use os_abi::arch_port::ArchPort;
 use os_abi::bitset_pool::valid_mask_u64;
-use os_abi::bus_payload::ElicitationRespondPayloadV2;
+use os_abi::bus_payload::ElicitationRespondPayload;
 use os_abi::constants::{
     KERN_MAX_APPROVAL_TTL_TICKS, SVC_APPROVAL_DECISION_APPROVE, SVC_APPROVAL_DECISION_DENY,
     SVC_MAX_APPROVALS_PER_SESSION,
@@ -308,12 +308,12 @@ impl<const N: usize> ApprovalQueue<N> {
         self.apply_decision_at(idx, approve, now_tick)
     }
 
-    /// Full 184-byte `ElicitationRespondPayloadV2` verification in constant time (`ct_eq`
+    /// Full 184-byte `ElicitationRespondPayload` verification in constant time (`ct_eq`
     /// on nonce, action/URI/args/profile hashes, policy epoch, and target session badge).
     pub fn respond_payload(
         &mut self,
         proof: &ApprovalEndpointProof,
-        payload: &ElicitationRespondPayloadV2,
+        payload: &ElicitationRespondPayload,
         expected_profile_sha256: &[u8; 32],
         now_tick: u64,
     ) -> Result<(), KernelErrorCode> {

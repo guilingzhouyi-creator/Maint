@@ -220,7 +220,6 @@ fn is_allowed_dep_in_dag(tier: &str, pkg: &str, dep: &str) -> bool {
             _ => dep == "os-abi",
         },
         "ring2" => match pkg {
-            "os-wire-proto" | "os-user-procmgr" => dep == "os-abi",
             "os-mcp-bridge" => matches!(dep, "os-abi" | "os-wire-proto"),
             "os-console" => matches!(dep, "os-abi" | "os-gfx-raster" | "os-user-procmgr"),
             "os-console-bin" => {
@@ -229,7 +228,7 @@ fn is_allowed_dep_in_dag(tier: &str, pkg: &str, dep: &str) -> bool {
                     "os-abi" | "os-gfx-raster" | "os-console" | "os-user-rt"
                 )
             }
-            _ => matches!(dep, "os-abi" | "os-svc-bus" | "os-svc-compositor"),
+            _ => dep == "os-abi",
         },
         "dev" => true,
         _ => false,
@@ -523,14 +522,14 @@ fn check_crate_sources(
                     file: rel.clone(),
                     line: idx + 1,
                     message:
-                        "Hardcoded `enum DriverDomainKind` forbidden; use open `DriverClassId` + declarative `DriverMatchRuleV2`."
+                        "Hardcoded `enum DriverDomainKind` forbidden; use open `DriverClassId` + declarative `DriverMatchRule`."
                             .to_owned(),
                 });
             }
             if tier == "boot"
                 && (rel.ends_with("os-boot-uefi/src/main.rs")
                     || rel.ends_with("os-kernel/src/main.rs")
-                    || rel.ends_with("os-kernel/src/main_loop.rs"))
+                    || rel.ends_with("os-kernel/src/boot/main_loop.rs"))
             {
                 let code_part = t.split("//").next().unwrap_or("");
                 if code_part.contains("\"OS_BOOT_")

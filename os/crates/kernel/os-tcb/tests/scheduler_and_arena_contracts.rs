@@ -4,7 +4,7 @@
 use os_abi::arch_port::{
     ArchPort, AsidPoolId, FrameId, IommuDomainId, MonotonicClockKind, PagePerms, VSpaceId,
 };
-use os_abi::bus_frame::{OperationManifestV2, valid_bus_opcode};
+use os_abi::bus_frame::{OperationManifest, valid_bus_opcode};
 use os_abi::cap_obj::rights_mask_allowed_for_kind;
 use os_abi::codec::{crc32c_abi, crc32c_const};
 use os_abi::constants::{
@@ -13,7 +13,7 @@ use os_abi::constants::{
     SVC_MANIFEST_READ_ONLY, SVC_TIER_T0_READ_ONLY,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::shm_ring::{LocalSpscConsumer, LocalSpscProducer, ShmRingHeaderV2};
+use os_abi::shm_ring::{LocalSpscConsumer, LocalSpscProducer, ShmRingHeader};
 use os_tcb::cspace::{CapEntry, CapSpace, HotCapSlot, NO_CAP};
 use os_tcb::manifest::ConstManifestIndex;
 use os_tcb::objects::SchedulingContext;
@@ -25,7 +25,7 @@ use os_tcb::sched::{
 
 const fn build_static_manifest_index() -> Result<ConstManifestIndex<4>, KernelErrorCode> {
     let entries = [
-        OperationManifestV2::new_sealed(
+        OperationManifest::new_sealed(
             DOMAIN_STORAGE,
             0x0502,
             SVC_TIER_T0_READ_ONLY,
@@ -34,7 +34,7 @@ const fn build_static_manifest_index() -> Result<ConstManifestIndex<4>, KernelEr
             2,
             [0x22; 32],
         ),
-        OperationManifestV2::new_sealed(
+        OperationManifest::new_sealed(
             DOMAIN_GOV,
             0x0301,
             SVC_TIER_T0_READ_ONLY,
@@ -43,7 +43,7 @@ const fn build_static_manifest_index() -> Result<ConstManifestIndex<4>, KernelEr
             2,
             [0x11; 32],
         ),
-        OperationManifestV2::new_sealed(
+        OperationManifest::new_sealed(
             DOMAIN_STORAGE,
             0x0501,
             SVC_TIER_T0_READ_ONLY,
@@ -52,7 +52,7 @@ const fn build_static_manifest_index() -> Result<ConstManifestIndex<4>, KernelEr
             2,
             [0x33; 32],
         ),
-        OperationManifestV2::new_sealed(
+        OperationManifest::new_sealed(
             DOMAIN_NS,
             0x0201,
             SVC_TIER_T0_READ_ONLY,
@@ -120,7 +120,7 @@ fn stage_w3_local_spsc_and_soa_cnode_bulk_subtree_revoke() {
     assert_eq!(core::mem::align_of::<HotCapSlot>(), 32);
 
     // LocalSpsc batch reserve + commit + wraparound + quarantine fail-closed.
-    let ring = ShmRingHeaderV2::new(64, 256, 16384);
+    let ring = ShmRingHeader::new(64, 256, 16384);
     assert!(ring.validate().is_ok());
     let Ok(mut prod) = LocalSpscProducer::<64>::new(&ring) else {
         std::process::exit(101);
@@ -621,10 +621,9 @@ fn dual_band_mcs_and_eevdf_lite_scheduler_contracts() {
 fn hybrid_topology_capacity_eevdf_thread_arena_qsbr_and_domain_teardown_contracts() {
     use os_abi::arch_port::PagePerms;
     use os_abi::constants::{KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE};
-    use os_abi::thread_abi::{SchedBandV2, TaskPlacementClass, ThreadSpawnDescV2, ThreadStateV2};
+    use os_abi::thread_abi::{SchedBand, TaskPlacementClass, ThreadSpawnDesc, ThreadState};
     use os_abi::topology::{
-        CPU_CORE_FLAG_ONLINE, CoreTopologyTable, CpuCoreClass, CpuCoreDescV2,
-        FULL_CORE_CAPACITY_1024,
+        CPU_CORE_FLAG_ONLINE, CoreTopologyTable, CpuCoreClass, CpuCoreDesc, FULL_CORE_CAPACITY_1024,
     };
     use os_tcb::mm::{CommitPolicy, MemoryClass, MemoryCommitController};
     use os_tcb::objects::FixedBufTable;
@@ -662,7 +661,7 @@ fn hybrid_topology_capacity_eevdf_thread_arena_qsbr_and_domain_teardown_contract
     ];
     for (id, cls, smt, llc, cap) in specs {
         assert!(
-            topo.register_core(CpuCoreDescV2 {
+            topo.register_core(CpuCoreDesc {
                 logical_id: id,
                 flags: CPU_CORE_FLAG_ONLINE,
                 hw_cpu_id: u32::from(id),
@@ -729,7 +728,7 @@ fn hybrid_topology_capacity_eevdf_thread_arena_qsbr_and_domain_teardown_contract
     // 4. ThreadArena + SharedEpochTracker QSBR + zero-ABA retirement.
     let mut threads: ThreadArena<16> = ThreadArena::new();
     let qsbr = SharedEpochTracker::<64>::new();
-    let desc = ThreadSpawnDescV2 {
+    let desc = ThreadSpawnDesc {
         entry_rip: 0x40_1000,
         stack_top: 0x7FFF_0000,
         tls_fs_base: 0x8000_0000,
@@ -742,7 +741,7 @@ fn hybrid_topology_capacity_eevdf_thread_arena_qsbr_and_domain_teardown_contract
         prio: 20,
         nice_idx: NICE_ZERO_IDX,
         placement_class: TaskPlacementClass::InteractiveForeground as u8,
-        sched_band: SchedBandV2::FairEevdf as u8,
+        sched_band: SchedBand::FairEevdf as u8,
         home_cpu: 0,
         flags: 0,
         reserved0: 0,
@@ -753,11 +752,11 @@ fn hybrid_topology_capacity_eevdf_thread_arena_qsbr_and_domain_teardown_contract
     };
     // Ready -> Running -> BlockedIpc allowed; Ready -> Zombie forbidden directly!
     assert_eq!(
-        threads.transition(th, ThreadStateV2::Zombie),
+        threads.transition(th, ThreadState::Zombie),
         Err(KernelErrorCode::InvalidRequest)
     );
-    assert!(threads.transition(th, ThreadStateV2::Running).is_ok());
-    assert!(threads.transition(th, ThreadStateV2::BlockedIpc).is_ok());
+    assert!(threads.transition(th, ThreadState::Running).is_ok());
+    assert!(threads.transition(th, ThreadState::BlockedIpc).is_ok());
 
     let retire_ep = qsbr.advance_global_epoch(); // epoch 2
     assert!(threads.begin_drain(th, retire_ep, 0).is_ok());
@@ -859,7 +858,7 @@ fn hybrid_topology_capacity_eevdf_thread_arena_qsbr_and_domain_teardown_contract
     assert_eq!(report.threads_draining, 1);
     assert_eq!(
         threads.hot(th_next).map(|h| h.state),
-        Some(ThreadStateV2::Ready as u8)
+        Some(ThreadState::Ready as u8)
     );
     assert_eq!(report.memory_pages_freed, 4);
     assert_eq!(
@@ -869,9 +868,9 @@ fn hybrid_topology_capacity_eevdf_thread_arena_qsbr_and_domain_teardown_contract
     assert!(procs.reap(ph).is_ok());
     assert_eq!(procs.live_count(), 0);
 
-    // 6. TieredSlabPool<u64, 128> zero-ABA retirement + MpscBatchRingV2 active-poll fastpath.
-    use os_abi::batch_ipc::BatchSqeV2;
-    use os_abi::mpsc_ring::MpscBatchRingV2;
+    // 6. TieredSlabPool<u64, 128> zero-ABA retirement + MpscBatchRing active-poll fastpath.
+    use os_abi::batch_ipc::BatchSqe;
+    use os_abi::mpsc_ring::MpscBatchRing;
     use os_tcb::slab::TieredSlabPool;
     let mut tiered: TieredSlabPool<u64, 128> = TieredSlabPool::new(0);
     let Ok(sh) = tiered.alloc(0xDEAD_BEEF) else {
@@ -889,13 +888,13 @@ fn hybrid_topology_capacity_eevdf_thread_arena_qsbr_and_domain_teardown_contract
     assert_eq!(tiered.retired_count(), 1);
     assert_eq!(tiered.get(h_max), None);
 
-    let ring: MpscBatchRingV2<16> = MpscBatchRingV2::new();
+    let ring: MpscBatchRing<16> = MpscBatchRing::new();
     ring.enter_active_poll();
     assert!(ring.is_active_poll());
-    let sqe = BatchSqeV2::default();
+    let sqe = BatchSqe::default();
     assert_eq!(ring.try_enqueue(&sqe), Ok(false));
     assert_eq!(ring.wakeups_suppressed(), 1);
-    let mut out_sqes = [BatchSqeV2::default(); 4];
+    let mut out_sqes = [BatchSqe::default(); 4];
     assert_eq!(ring.drain_batch(&mut out_sqes), 1);
     ring.leave_active_poll();
     assert!(!ring.is_active_poll());
@@ -904,10 +903,9 @@ fn hybrid_topology_capacity_eevdf_thread_arena_qsbr_and_domain_teardown_contract
 
 #[test]
 fn w2_numa_multi_donor_steal_eevdf_vlag_rebase_and_4ary_refill_heap() {
-    use os_abi::thread_abi::{SchedBandV2, TaskPlacementClass, ThreadSpawnDescV2};
+    use os_abi::thread_abi::{SchedBand, TaskPlacementClass, ThreadSpawnDesc};
     use os_abi::topology::{
-        CPU_CORE_FLAG_ONLINE, CoreTopologyTable, CpuCoreClass, CpuCoreDescV2,
-        FULL_CORE_CAPACITY_1024,
+        CPU_CORE_FLAG_ONLINE, CoreTopologyTable, CpuCoreClass, CpuCoreDesc, FULL_CORE_CAPACITY_1024,
     };
     use os_tcb::objects::SchedulingContext;
     use os_tcb::sched::{
@@ -918,7 +916,7 @@ fn w2_numa_multi_donor_steal_eevdf_vlag_rebase_and_4ary_refill_heap() {
     let mut topo = CoreTopologyTable::<8>::new();
     for (cpu, llc, numa) in [(0u16, 0u8, 0u8), (1, 0, 0), (2, 1, 0), (3, 2, 1)] {
         assert!(
-            topo.register_core(CpuCoreDescV2 {
+            topo.register_core(CpuCoreDesc {
                 logical_id: cpu,
                 flags: CPU_CORE_FLAG_ONLINE,
                 hw_cpu_id: u32::from(cpu),
@@ -1009,7 +1007,7 @@ fn w2_numa_multi_donor_steal_eevdf_vlag_rebase_and_4ary_refill_heap() {
 
     // 5. Intrusive O(k) ThreadArena::drain_by_owner isolates owners across reaps & slot reuse.
     let mut arena: ThreadArena<16> = ThreadArena::new();
-    let mut desc = ThreadSpawnDescV2 {
+    let mut desc = ThreadSpawnDesc {
         entry_rip: 0x0040_1000,
         stack_top: 0x0050_0000,
         tls_fs_base: 0x0060_0000,
@@ -1022,7 +1020,7 @@ fn w2_numa_multi_donor_steal_eevdf_vlag_rebase_and_4ary_refill_heap() {
         prio: 20,
         nice_idx: 20,
         placement_class: TaskPlacementClass::ThroughputCompute as u8,
-        sched_band: SchedBandV2::FairEevdf as u8,
+        sched_band: SchedBand::FairEevdf as u8,
         home_cpu: 0,
         flags: 0,
         reserved0: 0,

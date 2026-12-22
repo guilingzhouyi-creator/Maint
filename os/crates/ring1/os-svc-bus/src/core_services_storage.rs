@@ -10,7 +10,7 @@ use os_abi::constants::{
     OP_STORAGE_MOUNT, OP_STORAGE_POOL_INSPECT, OP_STORAGE_SNAPSHOT, OP_STORAGE_STAT,
     OP_STORAGE_UNMOUNT, SVC_TIER_T1_REVERSIBLE, SVC_TIER_T2_ELEVATED,
 };
-use os_abi::idl::{IdlParamSpecV2, IdlPrimitiveType as T, copy_fixed_ascii};
+use os_abi::idl::{IdlParamSpec, IdlPrimitiveType as T, copy_fixed_ascii};
 use os_abi::native_bus::NativeOpKind;
 
 use crate::core_services::{CoreDomainDescriptor, F_T1, F_T2, OpDef, ro};
@@ -18,16 +18,16 @@ use crate::core_services::{CoreDomainDescriptor, F_T1, F_T2, OpDef, ro};
 const REQ: u8 = IDL_PARAM_REQUIRED;
 const BND: u8 = IDL_PARAM_HAS_BOUNDS;
 
-const fn p(
+const fn param_spec(
     field_id: u16,
     name: &str,
     prim_type: T,
     flags: u8,
     min_val: u64,
     max_val: u64,
-) -> IdlParamSpecV2 {
+) -> IdlParamSpec {
     let (buf, len) = copy_fixed_ascii::<24>(name);
-    IdlParamSpecV2 {
+    IdlParamSpec {
         field_id,
         prim_type,
         param_flags: flags,
@@ -44,14 +44,15 @@ const fn p(
     }
 }
 
-pub(crate) const P_NAME: &[IdlParamSpecV2] = &[p(1, "name", T::BoundedUtf8, REQ, 0, 48)];
-pub(crate) const P_APPROVAL: &[IdlParamSpecV2] = &[p(1, "approval-id", T::U64, 0, 1, u64::MAX)];
-pub(crate) const P_DEV_OPT: &[IdlParamSpecV2] = &[p(1, "device", T::U16, BND, 1, 1024)];
-pub(crate) const P_JOB_CANCEL: &[IdlParamSpecV2] =
-    &[p(1, "job-id", T::U64, REQ | BND, 1, u64::MAX)];
+pub(crate) const P_NAME: &[IdlParamSpec] = &[param_spec(1, "name", T::BoundedUtf8, REQ, 0, 48)];
+pub(crate) const P_APPROVAL: &[IdlParamSpec] =
+    &[param_spec(1, "approval-id", T::U64, 0, 1, u64::MAX)];
+pub(crate) const P_DEV_OPT: &[IdlParamSpec] = &[param_spec(1, "device", T::U16, BND, 1, 1024)];
+pub(crate) const P_JOB_CANCEL: &[IdlParamSpec] =
+    &[param_spec(1, "job-id", T::U64, REQ | BND, 1, u64::MAX)];
 
 pub(crate) const fn pack_value_hints(
-    params: &mut [IdlParamSpecV2],
+    params: &mut [IdlParamSpec],
     hints: &[(u16, &str)],
 ) -> [u8; 64] {
     let mut pool = [0u8; 64];
@@ -120,44 +121,51 @@ pub(crate) const fn core_domain_base_offset(domain_id: u16) -> Option<usize> {
     None
 }
 
-const P_CACHE_PLAN: &[IdlParamSpecV2] = &[
-    p(1, "older-than", T::DurationSecs, BND, 1, 31_536_000),
-    p(2, "limit", T::ByteSize, BND, 4096, 1 << 40),
+const P_CACHE_PLAN: &[IdlParamSpec] = &[
+    param_spec(1, "older-than", T::DurationSecs, BND, 1, 31_536_000),
+    param_spec(2, "limit", T::ByteSize, BND, 4096, 1 << 40),
 ];
-const P_DISK_FMT: &[IdlParamSpecV2] = &[
-    p(1, "device", T::U16, REQ | BND, 1, 1024),
-    p(2, "approval-id", T::U64, 0, 1, u64::MAX),
+const P_DISK_FMT: &[IdlParamSpec] = &[
+    param_spec(1, "device", T::U16, REQ | BND, 1, 1024),
+    param_spec(2, "approval-id", T::U64, 0, 1, u64::MAX),
 ];
-const P_GROWTH: &[IdlParamSpecV2] = &[p(1, "window", T::DurationSecs, BND, 3600, 31_536_000)];
-const P_NS_STAT: &[IdlParamSpecV2] = &[p(1, "volume-id", T::U64, BND, 1, 1024)];
-const P_MOUNT: &[IdlParamSpecV2] = &[
-    p(1, "volume-id", T::U64, REQ | BND, 1, 1024),
-    p(2, "target", T::BoundedUtf8, REQ, 0, 48),
-    p(3, "mode", T::BoundedUtf8, 0, 0, 16),
-    p(4, "expected-gen", T::U32, BND, 1, u32::MAX as u64),
-    p(5, "approval-id", T::U64, 0, 1, u64::MAX),
-    p(6, "lifetime", T::BoundedUtf8, 0, 0, 16),
+const P_GROWTH: &[IdlParamSpec] = &[param_spec(
+    1,
+    "window",
+    T::DurationSecs,
+    BND,
+    3600,
+    31_536_000,
+)];
+const P_NS_STAT: &[IdlParamSpec] = &[param_spec(1, "volume-id", T::U64, BND, 1, 1024)];
+const P_MOUNT: &[IdlParamSpec] = &[
+    param_spec(1, "volume-id", T::U64, REQ | BND, 1, 1024),
+    param_spec(2, "target", T::BoundedUtf8, REQ, 0, 48),
+    param_spec(3, "mode", T::BoundedUtf8, 0, 0, 16),
+    param_spec(4, "expected-gen", T::U32, BND, 1, u32::MAX as u64),
+    param_spec(5, "approval-id", T::U64, 0, 1, u64::MAX),
+    param_spec(6, "lifetime", T::BoundedUtf8, 0, 0, 16),
 ];
-const P_UNMOUNT: &[IdlParamSpecV2] = &[p(1, "target", T::BoundedUtf8, REQ, 0, 48)];
-const P_STOR_LIST: &[IdlParamSpecV2] = &[
-    p(1, "parent", T::U64, BND, 1, u64::MAX),
-    p(2, "cursor", T::U32, 0, 0, u32::MAX as u64),
-    p(3, "limit", T::U16, BND, 1, 24),
-    p(4, "purpose", T::U16, 0, 0, u16::MAX as u64),
+const P_UNMOUNT: &[IdlParamSpec] = &[param_spec(1, "target", T::BoundedUtf8, REQ, 0, 48)];
+const P_STOR_LIST: &[IdlParamSpec] = &[
+    param_spec(1, "parent", T::U64, BND, 1, u64::MAX),
+    param_spec(2, "cursor", T::U32, 0, 0, u32::MAX as u64),
+    param_spec(3, "limit", T::U16, BND, 1, 24),
+    param_spec(4, "purpose", T::U16, 0, 0, u16::MAX as u64),
 ];
-const P_STOR_STAT: &[IdlParamSpecV2] = &[
-    p(1, "id", T::U64, BND, 1, u64::MAX),
-    p(2, "tree", T::Bool, 0, 0, 1),
+const P_STOR_STAT: &[IdlParamSpec] = &[
+    param_spec(1, "id", T::U64, BND, 1, u64::MAX),
+    param_spec(2, "tree", T::Bool, 0, 0, 1),
 ];
-const P_STOR_CREATE: &[IdlParamSpecV2] = &[
-    p(1, "parent", T::U64, BND, 1, u64::MAX),
-    p(2, "name", T::BoundedUtf8, REQ, 0, 43),
-    p(3, "kind", T::BoundedUtf8, 0, 0, 16),
-    p(4, "purpose", T::U16, 0, 0, u16::MAX as u64),
+const P_STOR_CREATE: &[IdlParamSpec] = &[
+    param_spec(1, "parent", T::U64, BND, 1, u64::MAX),
+    param_spec(2, "name", T::BoundedUtf8, REQ, 0, 43),
+    param_spec(3, "kind", T::BoundedUtf8, 0, 0, 16),
+    param_spec(4, "purpose", T::U16, 0, 0, u16::MAX as u64),
 ];
-const P_STOR_DELETE: &[IdlParamSpecV2] = &[
-    p(1, "id", T::U64, REQ | BND, 2, u64::MAX),
-    p(2, "restore", T::Bool, 0, 0, 1),
+const P_STOR_DELETE: &[IdlParamSpec] = &[
+    param_spec(1, "id", T::U64, REQ | BND, 2, u64::MAX),
+    param_spec(2, "restore", T::Bool, 0, 0, 1),
 ];
 
 const fn t1_storage(
@@ -165,7 +173,7 @@ const fn t1_storage(
     summary: &'static str,
     operation_id: u32,
     required_rights: u32,
-    params: &'static [IdlParamSpecV2],
+    params: &'static [IdlParamSpec],
     value_hints: &'static [(u16, &'static str)],
 ) -> OpDef {
     OpDef {

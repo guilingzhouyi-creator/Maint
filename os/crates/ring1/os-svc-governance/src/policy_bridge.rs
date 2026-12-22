@@ -1,5 +1,5 @@
 //! Policy compilation and monotonic anti-downgrade lowering from `maint-governance-core`
-//! (`SecurityGovernanceProfileV4`) to fixed-width sealed Ring 0 `StaticPolicyDescV2`.
+//! (`SecurityGovernanceProfileV4`) to fixed-width sealed Ring 0 `StaticPolicyDesc`.
 
 use alloc::format;
 use alloc::vec::Vec;
@@ -15,9 +15,9 @@ use os_abi::constants::{
     SVC_TIER_T0_READ_ONLY, SVC_TIER_T1_REVERSIBLE, SVC_TIER_T2_ELEVATED,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::policy::{PrincipalCeilingV2, StaticNamespaceBindingV2, StaticUriPrefixV2};
-use os_abi::policy_desc::StaticPolicyDescV2;
-use os_abi::uri::CanonicalUriV2;
+use os_abi::policy::{PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
+use os_abi::policy_desc::StaticPolicyDesc;
+use os_abi::uri::CanonicalUri;
 
 /// Centralized schema field labels reported in `GovernanceBridgeError::CapacityExceeded`.
 pub const POLICY_FIELD_PROTECTED_URI_PREFIXES: &str = "protected_uri_prefixes";
@@ -51,12 +51,12 @@ const fn map_access_tier(tier: AccessTier) -> u8 {
     }
 }
 
-fn to_static_prefix(raw: &str) -> Result<StaticUriPrefixV2, GovernanceBridgeError> {
-    let canonical = CanonicalUriV2::from_raw(raw).map_err(GovernanceBridgeError::InvalidField)?;
-    StaticUriPrefixV2::from_canonical(&canonical).map_err(GovernanceBridgeError::InvalidField)
+fn to_static_prefix(raw: &str) -> Result<StaticUriPrefix, GovernanceBridgeError> {
+    let canonical = CanonicalUri::from_raw(raw).map_err(GovernanceBridgeError::InvalidField)?;
+    StaticUriPrefix::from_canonical(&canonical).map_err(GovernanceBridgeError::InvalidField)
 }
 
-fn to_provider_scheme(raw_domain: &str) -> Result<StaticUriPrefixV2, GovernanceBridgeError> {
+fn to_provider_scheme(raw_domain: &str) -> Result<StaticUriPrefix, GovernanceBridgeError> {
     let trimmed = raw_domain.trim();
     if trimmed.ends_with("://") {
         to_static_prefix(trimmed)
@@ -68,7 +68,7 @@ fn to_provider_scheme(raw_domain: &str) -> Result<StaticUriPrefixV2, GovernanceB
 
 fn lower_profile_to_desc(
     profile: &SecurityGovernanceProfileV4,
-) -> Result<StaticPolicyDescV2, GovernanceBridgeError> {
+) -> Result<StaticPolicyDesc, GovernanceBridgeError> {
     if profile.protected_uri_prefixes.len() > SVC_MAX_POLICY_PREFIXES {
         return Err(GovernanceBridgeError::CapacityExceeded(
             POLICY_FIELD_PROTECTED_URI_PREFIXES,
@@ -101,7 +101,7 @@ fn lower_profile_to_desc(
         ));
     };
 
-    let mut desc = StaticPolicyDescV2::zeroed();
+    let mut desc = StaticPolicyDesc::zeroed();
     desc.deny_agent_subprocesses = u8::from(profile.deny_agent_subprocesses);
     desc.fail_closed_ledger = u8::from(profile.fail_closed_ledger);
     desc.default_permit_ttl_secs = ttl_u32;
@@ -121,7 +121,7 @@ fn lower_profile_to_desc(
     desc.allowed_count = profile.allowed_mutation_uri_prefixes.len() as u16;
 
     for (idx, c) in profile.principal_ceilings.iter().enumerate() {
-        desc.ceilings[idx] = PrincipalCeilingV2 {
+        desc.ceilings[idx] = PrincipalCeiling {
             kind: map_principal_kind(c.kind),
             max_tier: map_access_tier(c.max_tier),
             require_elicitation_for_t2: u8::from(c.require_elicitation_for_t2),
@@ -138,7 +138,7 @@ fn lower_profile_to_desc(
     for (idx, b) in profile.namespace_bindings.iter().enumerate() {
         let mount_prefix = to_static_prefix(&b.mount_prefix)?;
         let provider_scheme = to_provider_scheme(&b.provider_domain)?;
-        desc.bindings[idx] = StaticNamespaceBindingV2 {
+        desc.bindings[idx] = StaticNamespaceBinding {
             mount_prefix,
             provider_scheme,
             target_root: mount_prefix,
@@ -156,11 +156,11 @@ fn lower_profile_to_desc(
 }
 
 /// Compile a Ring 1 `SecurityGovernanceProfileV4` via `maint-governance-core` and lower it into
-/// a cryptographically sealed fixed-width Ring 0 `StaticPolicyDescV2`.
+/// a cryptographically sealed fixed-width Ring 0 `StaticPolicyDesc`.
 pub fn compile_profile_to_ring0(
     profile: &SecurityGovernanceProfileV4,
     next_epoch: u64,
-) -> Result<(CompiledGovernancePolicy, StaticPolicyDescV2), GovernanceBridgeError> {
+) -> Result<(CompiledGovernancePolicy, StaticPolicyDesc), GovernanceBridgeError> {
     let compiled = GovernancePolicyCompiler::compile(profile, next_epoch)
         .map_err(GovernanceBridgeError::CompileViolations)?;
     let desc = lower_profile_to_desc(&compiled.profile)?;
@@ -168,11 +168,11 @@ pub fn compile_profile_to_ring0(
 }
 
 /// Verify monotonic tightening in `maint-governance-core` BEFORE lowering to a sealed Ring 0
-/// `StaticPolicyDescV2`, ensuring Ring 1 and Ring 0 enforce the exact same anti-downgrade order.
+/// `StaticPolicyDesc`, ensuring Ring 1 and Ring 0 enforce the exact same anti-downgrade order.
 pub fn verify_anti_downgrade_dual(
     active: &CompiledGovernancePolicy,
     candidate: &SecurityGovernanceProfileV4,
-) -> Result<(PolicyChangeVerdict, StaticPolicyDescV2), GovernanceBridgeError> {
+) -> Result<(PolicyChangeVerdict, StaticPolicyDesc), GovernanceBridgeError> {
     let verdict = check_anti_downgrade(active, candidate)
         .map_err(GovernanceBridgeError::CompileViolations)?;
     let desc = lower_profile_to_desc(candidate)?;

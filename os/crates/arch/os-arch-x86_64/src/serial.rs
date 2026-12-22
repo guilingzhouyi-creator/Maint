@@ -1,6 +1,6 @@
 //! x86_64 COM1/UART16550 serial driver implementing arch-neutral `os_abi::RescueTransportPort`.
 //!
-//! Uses strongly-typed length-prefixed binary `RescueFrameV2` framing (zero PTY, zero ANSI).
+//! Uses strongly-typed length-prefixed binary `RescueFrame` framing (zero PTY, zero ANSI).
 
 use os_abi::error::KernelErrorCode;
 use os_abi::rescue_port::{RESCUE_MAX_FRAME_BYTES, RescueTransportPort};

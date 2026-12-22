@@ -1,9 +1,9 @@
-//! SHM ring kernel binding wrapping the ABI `ShmRingHeaderV2` poison/recovery state machine
+//! SHM ring kernel binding wrapping the ABI `ShmRingHeader` poison/recovery state machine
 //! with terminal `CLOSED` irreversibility and capability generation checks.
 
 use os_abi::error::KernelErrorCode;
 use os_abi::shm_ring::{
-    ABI_SHM_STATE_CLOSED, ABI_SHM_STATE_QUARANTINED, ABI_SHM_STATE_READY, ShmRingHeaderV2,
+    ABI_SHM_STATE_CLOSED, ABI_SHM_STATE_QUARANTINED, ABI_SHM_STATE_READY, ShmRingHeader,
 };
 
 /// Kernel binding for one validated SHM SPSC ring header.
@@ -14,13 +14,13 @@ pub struct ShmRingBinding {
     pub consumer_cap_id: u32,
     pub consumer_cap_gen: u32,
     pub state: u8,
-    header: ShmRingHeaderV2,
+    header: ShmRingHeader,
 }
 
 impl ShmRingBinding {
     /// Bind a shared-memory ring after full ABI header validation (default generation 1).
     pub fn bind(
-        header: ShmRingHeaderV2,
+        header: ShmRingHeader,
         owner_domain_id: u32,
         producer_cap_id: u32,
         consumer_cap_id: u32,
@@ -37,7 +37,7 @@ impl ShmRingBinding {
 
     /// Bind a shared-memory ring with explicit `(cap_id, generation)` pairs.
     pub fn bind_with_generations(
-        header: ShmRingHeaderV2,
+        header: ShmRingHeader,
         owner_domain_id: u32,
         producer_cap_id: u32,
         producer_cap_gen: u32,
@@ -65,7 +65,7 @@ impl ShmRingBinding {
     }
 
     #[must_use]
-    pub const fn header(&self) -> &ShmRingHeaderV2 {
+    pub const fn header(&self) -> &ShmRingHeader {
         &self.header
     }
 

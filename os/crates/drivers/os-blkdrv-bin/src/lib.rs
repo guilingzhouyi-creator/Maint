@@ -1,10 +1,10 @@
 //! Zero-unsafe Isolated CPL3 Block Driver Process (`os-blkdrv-bin`, `\EFI\OS\BLKDRV.ELF`).
 //!
 //! Executes strictly in isolated hardware address space `ASID=3` (`ProcessRealm::DriverHost`):
-//! - Zero Ring 1 governance/storage dependencies and zero access to `ConsoleShmPortalV2`.
+//! - Zero Ring 1 governance/storage dependencies and zero access to `ConsoleShmPortal`.
 //! - Drives OASIS VirtIO 1.2 Modern PCI MMIO hardware directly via `os_drv_block::VirtioBlkModernTransport`
 //!   with `VIRTIO_F_ACCESS_PLATFORM` (mandatory VT-d IOVA translation) and `IsolatedBlockDomain`.
-//! - Serves `BlkDrvPortalV2` block requests from Ring 1 `SYSD.ELF` over dedicated 8 KiB SHM.
+//! - Serves `BlkDrvPortal` block requests from Ring 1 `SYSD.ELF` over dedicated 8 KiB SHM.
 
 #![no_std]
 #![forbid(unsafe_code)]

@@ -4,11 +4,11 @@ use os_abi::arch_port::{ArchPort, AsidPoolId, FrameId, IommuDomainId, PagePerms,
 use os_abi::cap_obj::rights_mask_allowed_for_kind;
 use os_abi::constants::{KERN_CAP_FLAG_LIVE, KERN_OBJ_UNTYPED, KERN_PAGE_PERM_READ};
 use os_abi::error::KernelErrorCode;
-use os_abi::ipc::MsgTagV2;
-use os_abi::shm_ring::{ABI_SHM_STATE_QUARANTINED, ShmRingHeaderV2};
-use os_abi::uri::CanonicalUriV2;
+use os_abi::ipc::MsgTag;
+use os_abi::shm_ring::{ABI_SHM_STATE_QUARANTINED, ShmRingHeader};
+use os_abi::uri::CanonicalUri;
 use os_tcb::cspace::{CapEntry, CapSpace, EpochBitmap, NO_CAP};
-use os_tcb::ipc::endpoint::MessageV2;
+use os_tcb::ipc::endpoint::Message;
 use os_tcb::ipc::{Endpoint, FaultEndpoint, IpcBuffer, Notification, ReplyTable};
 use os_tcb::namespace::{
     NS_PERM_CONFIGURE, NS_PERM_READ, NS_PERM_REVOKE, NS_PERM_WRITE, NamespaceTable,
@@ -229,15 +229,15 @@ fn untyped_retype_conservation_and_overflow_fail_closed() {
 
 #[test]
 fn ipc_endpoint_stamps_badge_and_bounds_notifications_replies_faults() {
-    let tag = MsgTagV2::new(7, 2, 0, 0);
+    let tag = MsgTag::new(7, 2, 0, 0);
     let ep_result: Result<Endpoint<2>, _> = Endpoint::new(1, 1, 1, 2, 99);
     let Ok(mut ep) = ep_result else {
         fail_msg("endpoint construction failed");
     };
-    let mut msg = MessageV2 {
+    let mut msg = Message {
         tag,
         sender_badge: 12345,
-        ..MessageV2::default()
+        ..Message::default()
     };
     msg.words[0] = 42;
     assert_eq!(ep.send(777, msg), Ok(()));
@@ -272,7 +272,7 @@ fn ipc_endpoint_stamps_badge_and_bounds_notifications_replies_faults() {
 
     // Fault endpoint bounded ring preserves frames.
     let mut faults: FaultEndpoint<2> = FaultEndpoint::new(9);
-    let frame = os_abi::ipc::FaultFrameV2 {
+    let frame = os_abi::ipc::FaultFrame {
         magic: os_abi::constants::ABI_FAULT_MAGIC,
         abi_version: os_abi::constants::ABI_VERSION,
         fault_code: 7,
@@ -440,7 +440,7 @@ fn vspace_wx_arch_failure_and_tlb_failure_are_conservative() {
     // IOMMU domain rejects malformed descriptor fail-closed.
     let mut iommu: IommuDomain<MockArch, 4> =
         IommuDomain::new(IommuDomainId(1), 1, MockArch::default());
-    let bad_desc = os_abi::dma_nvme::IommuMapDescV2 {
+    let bad_desc = os_abi::dma_nvme::IommuMapDesc {
         magic: 0,
         abi_version: 0,
         flags: 0,
@@ -460,7 +460,7 @@ fn vspace_wx_arch_failure_and_tlb_failure_are_conservative() {
     };
     assert!(iommu.map(&bad_desc).is_err());
     // IOMMU quarantine_report keeps UnmappedPendingFlush and blocks IOVA reuse on IOTLB failure.
-    let mut good_desc = os_abi::dma_nvme::IommuMapDescV2 {
+    let mut good_desc = os_abi::dma_nvme::IommuMapDesc {
         magic: os_abi::constants::ABI_IOMMU_MAP_MAGIC,
         abi_version: os_abi::constants::ABI_VERSION,
         flags: 0,
@@ -478,7 +478,7 @@ fn vspace_wx_arch_failure_and_tlb_failure_are_conservative() {
         crc32c: 0,
         reserved3: 0,
     };
-    good_desc = os_abi::dma_nvme::IommuMapDescV2::from_le_bytes(&good_desc.to_le_bytes());
+    good_desc = os_abi::dma_nvme::IommuMapDesc::from_le_bytes(&good_desc.to_le_bytes());
     assert_eq!(iommu.map(&good_desc), Ok(()));
     iommu.arch_mut().fail_iommu_inv = true;
     let q1 = iommu.quarantine_report();
@@ -498,7 +498,7 @@ fn vspace_wx_arch_failure_and_tlb_failure_are_conservative() {
     // W3 Thunderclap defense: sub-page IOVA/len rejected & PCIe ACS group isolation enforced.
     let mut subpage_desc = good_desc;
     subpage_desc.iova = 0x1080;
-    subpage_desc = os_abi::dma_nvme::IommuMapDescV2::from_le_bytes(&subpage_desc.to_le_bytes());
+    subpage_desc = os_abi::dma_nvme::IommuMapDesc::from_le_bytes(&subpage_desc.to_le_bytes());
     assert_eq!(iommu.map(&subpage_desc), Err(KernelErrorCode::InvalidField));
     assert_eq!(iommu.bind_acs_group(0), Err(KernelErrorCode::InvalidField));
     assert_eq!(iommu.map_with_acs_group(&good_desc, 7), Ok(()));
@@ -506,7 +506,7 @@ fn vspace_wx_arch_failure_and_tlb_failure_are_conservative() {
     // Unauthenticated `map` and conflicting ACS group 8 both fail closed.
     let mut second_desc = good_desc;
     second_desc.iova = 0x2000;
-    second_desc = os_abi::dma_nvme::IommuMapDescV2::from_le_bytes(&second_desc.to_le_bytes());
+    second_desc = os_abi::dma_nvme::IommuMapDesc::from_le_bytes(&second_desc.to_le_bytes());
     assert_eq!(
         iommu.map(&second_desc),
         Err(KernelErrorCode::PermissionDenied)
@@ -558,16 +558,16 @@ fn vspace_wx_arch_failure_and_tlb_failure_are_conservative() {
 
 #[test]
 fn namespace_bind_lookup_rfork_revoke_and_redacted_stat() {
-    let Ok(prefix) = CanonicalUriV2::from_raw("kern.vfs://workspace") else {
+    let Ok(prefix) = CanonicalUri::from_raw("kern.vfs://workspace") else {
         fail_msg("uri parse failed");
     };
-    let Ok(prefix_v) = os_abi::policy::StaticUriPrefixV2::from_canonical(&prefix) else {
+    let Ok(prefix_v) = os_abi::policy::StaticUriPrefix::from_canonical(&prefix) else {
         fail_msg("prefix conversion failed");
     };
-    let Ok(boot) = CanonicalUriV2::from_raw("kern.vfs://boot") else {
+    let Ok(boot) = CanonicalUri::from_raw("kern.vfs://boot") else {
         fail_msg("uri parse failed");
     };
-    let Ok(boot_v) = os_abi::policy::StaticUriPrefixV2::from_canonical(&boot) else {
+    let Ok(boot_v) = os_abi::policy::StaticUriPrefix::from_canonical(&boot) else {
         fail_msg("prefix conversion failed");
     };
     let mut ns: NamespaceTable<4> = NamespaceTable::new(1, 1);
@@ -577,7 +577,7 @@ fn namespace_bind_lookup_rfork_revoke_and_redacted_stat() {
         ns.bind(&boot_v, 11, 6, 1, 1, NS_PERM_READ | NS_PERM_CONFIGURE),
         Ok(())
     );
-    let Ok(target) = CanonicalUriV2::from_raw("kern.vfs://workspace/sub/a.log") else {
+    let Ok(target) = CanonicalUri::from_raw("kern.vfs://workspace/sub/a.log") else {
         fail_msg("uri parse failed");
     };
     assert_eq!(ns.lookup(&target).map(|m| m.provider_domain_id), Some(10));
@@ -598,13 +598,13 @@ fn namespace_bind_lookup_rfork_revoke_and_redacted_stat() {
     assert!(ns.lookup(&target).is_none());
 
     // P0-8: rfork deny-shadowing — deeper read-only mount MUST NOT fall back to wider writable mount!
-    let Ok(secret_uri) = CanonicalUriV2::from_raw("kern.vfs://workspace/secret") else {
+    let Ok(secret_uri) = CanonicalUri::from_raw("kern.vfs://workspace/secret") else {
         fail_msg("uri parse failed");
     };
-    let Ok(secret_p) = os_abi::policy::StaticUriPrefixV2::from_canonical(&secret_uri) else {
+    let Ok(secret_p) = os_abi::policy::StaticUriPrefix::from_canonical(&secret_uri) else {
         fail_msg("prefix conversion failed");
     };
-    let Ok(secret_file) = CanonicalUriV2::from_raw("kern.vfs://workspace/secret/key") else {
+    let Ok(secret_file) = CanonicalUri::from_raw("kern.vfs://workspace/secret/key") else {
         fail_msg("uri parse failed");
     };
     let mut ns2: NamespaceTable<4> = NamespaceTable::new(10, 1);
@@ -676,7 +676,7 @@ fn reply_table_expire_reclaims_expired_and_leaves_live() {
 
 #[test]
 fn shm_binding_validates_and_quarantines() {
-    let header = ShmRingHeaderV2::new(4, 128, 256);
+    let header = ShmRingHeader::new(4, 128, 256);
     let binding = ShmRingBinding::bind(header, 1, 10, 11);
     assert!(binding.is_ok());
     let Ok(mut binding) = binding else {
@@ -700,7 +700,7 @@ fn d4_iommu_soa_bitmask_overlap_pending_flush_and_quarantine() {
     let mut dom: IommuDomain<MockArch, 4> =
         IommuDomain::new(IommuDomainId(1), 42, MockArch::default());
     let mk_map = |iova: u64, len: u64| {
-        let d = os_abi::dma_nvme::IommuMapDescV2 {
+        let d = os_abi::dma_nvme::IommuMapDesc {
             magic: os_abi::constants::ABI_IOMMU_MAP_MAGIC,
             abi_version: os_abi::constants::ABI_VERSION,
             flags: 0,
@@ -718,7 +718,7 @@ fn d4_iommu_soa_bitmask_overlap_pending_flush_and_quarantine() {
             crc32c: 0,
             reserved3: 0,
         };
-        os_abi::dma_nvme::IommuMapDescV2::from_le_bytes(&d.to_le_bytes())
+        os_abi::dma_nvme::IommuMapDesc::from_le_bytes(&d.to_le_bytes())
     };
     assert_eq!(dom.map(&mk_map(0x1000_0000, 4096)), Ok(()));
     assert_eq!(dom.map(&mk_map(0x1000_2000, 8192)), Ok(()));

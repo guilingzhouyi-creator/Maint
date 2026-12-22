@@ -2,7 +2,7 @@
 //! `#![forbid(unsafe_code)]`, zero heap).
 
 use os_abi::error::KernelErrorCode;
-use os_abi::pipeline_abi::UserJobStateV2;
+use os_abi::pipeline_abi::UserJobState;
 
 /// Policy flag forbidding a Ring 2 job (including external `EXT_BASE` kinds) from acquiring foreground focus.
 pub const JOB_FLAG_FORBID_FOREGROUND: u16 = 1 << 0;
@@ -138,7 +138,7 @@ pub struct UserJobRecord {
     pub group_id: u32,
     pub kind: UserJobKind,
     pub policy_flags: u16,
-    pub state: UserJobStateV2,
+    pub state: UserJobState,
     pub target_user_domain: u32,
     pub requested_tier: u8,
     pub stage_count: u8,
@@ -158,7 +158,7 @@ impl UserJobRecord {
         group_id: 0,
         kind: UserJobKind(0),
         policy_flags: 0,
-        state: UserJobStateV2::Queued,
+        state: UserJobState::Queued,
         target_user_domain: 0,
         requested_tier: 0,
         stage_count: 0,
@@ -177,7 +177,7 @@ impl UserJobRecord {
             group_id: 0,
             kind: UserJobKind::INTERACTIVE_COMMAND,
             policy_flags: 0,
-            state: UserJobStateV2::Queued,
+            state: UserJobState::Queued,
             target_user_domain: 0,
             requested_tier: 0,
             stage_count: 1,

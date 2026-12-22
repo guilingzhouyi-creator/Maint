@@ -3,16 +3,16 @@
 
 use os_abi::Ring0ClientPort;
 use os_abi::arch_port::ArchPort;
-use os_abi::bus_payload::ElicitationRespondPayloadV2;
+use os_abi::bus_payload::ElicitationRespondPayload;
 use os_abi::error::KernelErrorCode;
 
 use crate::cspace::{CapEntry, CapSpace};
 use crate::endpoint_ctx::{
-    EndpointRegistry, IsolatedEventQueue, KernelEventV2, RegisteredEndpoint, TrustedEndpointHandle,
+    EndpointRegistry, IsolatedEventQueue, KernelEvent, RegisteredEndpoint, TrustedEndpointHandle,
 };
 use crate::governance::AuditRing;
 use crate::governance::approval::{ApprovalEndpointProof, ApprovalQueue, ApprovalRecord};
-use crate::governance::gate::{GateRequest, KernelPermitV2};
+use crate::governance::gate::{GateRequest, KernelPermit};
 use crate::governance::receipt::{ReceiptKey, ReceiptTable};
 use crate::governance::static_policy::PolicyState;
 use crate::ipc::ReplyTable;
@@ -225,12 +225,12 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
         self.cspace.install_root(entry)
     }
 
-    /// Native full-binding approval response using the 184-byte `ElicitationRespondPayloadV2`
+    /// Native full-binding approval response using the 184-byte `ElicitationRespondPayload`
     /// authenticated strictly through a registered `Approver` endpoint handle.
     pub fn approval_respond_payload(
         &mut self,
         approver: TrustedEndpointHandle,
-        payload: &ElicitationRespondPayloadV2,
+        payload: &ElicitationRespondPayload,
     ) -> Result<(), KernelErrorCode> {
         let ep = *self.endpoints.authenticate(approver)?;
         if !ep.can_approve() {
@@ -272,7 +272,7 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
             self.budget.generation,
         )?;
         self.approval_events
-            .push_event(KernelEventV2::new(1, 0, 0, record.approval_id))?;
+            .push_event(KernelEvent::new(1, 0, 0, record.approval_id))?;
         Ok(record.approval_id)
     }
 
@@ -293,7 +293,7 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
     pub fn evaluate_gate(
         &mut self,
         req: &GateRequest<'_>,
-    ) -> Result<KernelPermitV2, KernelErrorCode> {
+    ) -> Result<KernelPermit, KernelErrorCode> {
         let now = self.tick;
         crate::governance::gate::evaluate_and_mint(
             &self.policy,
@@ -350,7 +350,7 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
         detail: u32,
     ) -> Result<(), KernelErrorCode> {
         self.caller_events
-            .push_event(KernelEventV2::new(kind, 0, detail, subject_id))
+            .push_event(KernelEvent::new(kind, 0, detail, subject_id))
     }
 }
 

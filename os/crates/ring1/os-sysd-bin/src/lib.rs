@@ -12,28 +12,23 @@
 #![forbid(unsafe_code)]
 #![doc(hidden)]
 
-mod blk_persist;
-mod dispatch;
-mod modal;
-pub mod query_providers;
-mod reply_fmt;
-mod route_registry;
-pub mod services;
-mod state_init;
-mod storage_fs_handlers;
-pub mod storage_handlers;
-mod storage_state;
-mod workspace_handler;
+pub mod boot;
+pub mod dispatch;
+pub mod providers;
+pub mod storage;
+pub mod ui;
 
-pub use dispatch::DEFAULT_BOOT_WORKSPACES;
+pub use boot::services;
+pub use dispatch::dispatcher::DEFAULT_BOOT_WORKSPACES;
+pub use providers::{storage_query as storage_handlers, telemetry as query_providers};
 
 use core::sync::atomic::Ordering;
 
 use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::compositor_abi::{
     CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_SELFCHECK, CompositorLayerKind,
-    SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE, SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLayerDescV2,
-    SurfaceLeaseV2,
+    SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE, SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLayerDesc,
+    SurfaceLease,
 };
 use os_abi::console_shm::{
     CONSOLE_IPC_FLAG_PREVIEW, KERN_USER_EXIT_PORTAL_ERR, KERN_USER_EXIT_SELFCHECK_OK,
@@ -44,7 +39,7 @@ use os_abi::constants::{
     DOMAIN_CONSOLE, DOMAIN_GOV, IDL_CONTRACT_REQUIRES_APPROVAL, IDL_MSG_FLAG_PREVIEW,
     KERN_USER_CONSOLE_SHM_VA, UI_FB_MIN_HEIGHT_PX, UI_FB_MIN_WIDTH_PX,
 };
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::display_abi::DirtyRect;
 use os_abi::stream_abi::{
     RenderWatchdogAction, STREAM_FLAG_RERENDER_EPOCH, StreamBackpressureMode,
 };
@@ -102,14 +97,14 @@ impl Default for SysdRuntimeState {
 const RING2_CONSOLE_CLIENT_PID: u16 = 2;
 
 impl SysdRuntimeState {
-    /// Export visible client `SurfaceLeaseV2` records into Domain B so Ring 0 enforces hardware
+    /// Export visible client `SurfaceLease` records into Domain B so Ring 0 enforces hardware
     /// occluder clipping inline on `SurfaceCommitOp` without per-frame Ring 1 hops.
     pub(crate) fn publish_compositor_leases(
         &self,
         portal: &mut Ring1PortalView,
         modal_active: bool,
     ) {
-        let mut buf = [SurfaceLeaseV2::EMPTY; SURFACE_LEASE_SYNC_MAX_SLOTS];
+        let mut buf = [SurfaceLease::EMPTY; SURFACE_LEASE_SYNC_MAX_SLOTS];
         let n = self.compositor.export_surface_leases(&mut buf);
         for lease in buf.iter_mut().take(n) {
             if lease.owner_pid == DOMAIN_CONSOLE {
@@ -174,7 +169,7 @@ pub fn run_sysd(portal_va: u64) -> ! {
 fn run_sysd_loop(
     portal: &mut Ring1PortalView,
     state: &mut SysdRuntimeState,
-    hdr: os_abi::compositor_abi::ConsoleShmPortalHeaderV2,
+    hdr: os_abi::compositor_abi::ConsoleShmPortalHeader,
 ) -> ! {
     if state.init_default().is_err() {
         sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
@@ -184,14 +179,14 @@ fn run_sysd_loop(
     state.color_pipeline.set_preset(preset);
     state.active_theme_id = preset as u16;
 
-    let l0 = SurfaceLayerDescV2 {
+    let l0 = SurfaceLayerDesc {
         magic: 0,
         abi_version: 0,
         z_layer: CompositorLayerKind::Layer0ClientFullscreen as u8,
         visible: 1,
         surface_id: 1,
         owner_domain_id: u32::from(DOMAIN_CONSOLE),
-        clip_rect: DirtyRectV2 {
+        clip_rect: DirtyRect {
             x: 0,
             y: 0,
             width: hdr.fb_width.max(UI_FB_MIN_WIDTH_PX) as u16,
@@ -238,10 +233,12 @@ fn run_sysd_loop(
 
     let selfcheck_mode = (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_SELFCHECK) != 0;
     if selfcheck_mode {
-        blk_persist::run_boot_block_persistence_probe(portal);
-    } else if let Some(rep) =
-        blk_persist::probe_and_seed_online_volumes(portal, &mut state.volumes, &mut state.storage)
-    {
+        storage::blk_transport::run_boot_block_persistence_probe(portal);
+    } else if let Some(rep) = storage::blk_transport::probe_and_seed_online_volumes(
+        portal,
+        &mut state.volumes,
+        &mut state.storage,
+    ) {
         let cap = state.storage.blk_handle.total_4k_blocks();
         state
             .storage
@@ -356,7 +353,8 @@ fn run_sysd_loop(
                     &req.wire_args[..wire_len],
                 );
             let ir_valid =
-                reply_fmt::validate_operation_ir(&state.registry, &req, peer, true).is_ok();
+                dispatch::reply_fmt::validate_operation_ir(&state.registry, &req, peer, true)
+                    .is_ok();
             if !is_preview && (is_t2 || rw_needs_modal) && ir_valid {
                 let _ = state.run_t2_approval_modal(
                     portal,
@@ -386,7 +384,7 @@ fn run_sysd_loop(
                         peer,
                         telem,
                         now_tick,
-                        crate::dispatch::DEFAULT_BOOT_WORKSPACES,
+                        crate::DEFAULT_BOOT_WORKSPACES,
                         Some(r.typed_table),
                         r.ipc_reply,
                     );

@@ -222,13 +222,13 @@ impl<const N: usize> EndpointRegistry<N> {
     }
 }
 
-/// Fixed encoded event frame size (`16 B`, matching `KernelEventV2` wire layout).
+/// Fixed encoded event frame size (`16 B`, matching `KernelEvent` wire layout).
 pub const KERNEL_EVENT_FRAME_BYTES: usize = 16;
 
 /// Exact 16-byte typed kernel event (4 events / 64 B cache line; replaces 128 B raw byte buffers).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct KernelEventV2 {
+pub struct KernelEvent {
     pub kind: u16,
     pub flags: u16,
     pub detail: u32,
@@ -236,11 +236,11 @@ pub struct KernelEventV2 {
 }
 
 const _: () = {
-    assert!(core::mem::size_of::<KernelEventV2>() == KERNEL_EVENT_FRAME_BYTES);
-    assert!(core::mem::align_of::<KernelEventV2>() == 8);
+    assert!(core::mem::size_of::<KernelEvent>() == KERNEL_EVENT_FRAME_BYTES);
+    assert!(core::mem::align_of::<KernelEvent>() == 8);
 };
 
-impl KernelEventV2 {
+impl KernelEvent {
     #[inline(always)]
     #[must_use]
     pub const fn new(kind: u16, flags: u16, detail: u32, subject_id: u64) -> Self {
@@ -283,7 +283,7 @@ impl KernelEventV2 {
 /// Short output buffers fail closed with `BufferTooSmall` without dropping items.
 #[derive(Debug, Clone)]
 pub struct IsolatedEventQueue<const N: usize> {
-    ring: FixedRing<KernelEventV2, N>,
+    ring: FixedRing<KernelEvent, N>,
 }
 
 impl<const N: usize> Default for IsolatedEventQueue<N> {
@@ -296,7 +296,7 @@ impl<const N: usize> IsolatedEventQueue<N> {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            ring: FixedRing::new_filled(KernelEventV2::new(0, 0, 0, 0)),
+            ring: FixedRing::new_filled(KernelEvent::new(0, 0, 0, 0)),
         }
     }
 
@@ -311,7 +311,7 @@ impl<const N: usize> IsolatedEventQueue<N> {
     }
 
     #[inline]
-    pub fn push_event(&mut self, event: KernelEventV2) -> Result<(), KernelErrorCode> {
+    pub fn push_event(&mut self, event: KernelEvent) -> Result<(), KernelErrorCode> {
         self.ring.push(event)
     }
 
@@ -321,7 +321,7 @@ impl<const N: usize> IsolatedEventQueue<N> {
         }
         let mut raw = [0u8; KERNEL_EVENT_FRAME_BYTES];
         raw.copy_from_slice(frame);
-        self.push_event(KernelEventV2::from_le_bytes(&raw))
+        self.push_event(KernelEvent::from_le_bytes(&raw))
     }
 
     /// Pop the next 16 B event into `out_frame`; if `out_frame.len() < 16`, returns
@@ -333,7 +333,7 @@ impl<const N: usize> IsolatedEventQueue<N> {
         if out_frame.len() < KERNEL_EVENT_FRAME_BYTES {
             return Err(KernelErrorCode::BufferTooSmall);
         }
-        let Some(ev) = self.ring.pop_scrub(KernelEventV2::new(0, 0, 0, 0)) else {
+        let Some(ev) = self.ring.pop_scrub(KernelEvent::new(0, 0, 0, 0)) else {
             return Ok(None);
         };
         let bytes = ev.to_le_bytes();

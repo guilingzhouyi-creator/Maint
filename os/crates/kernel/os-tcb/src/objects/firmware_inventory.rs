@@ -6,7 +6,7 @@
 
 use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::error::KernelErrorCode;
-use os_abi::firmware_abi::{FirmwareNodeDescV2, FirmwareNodeKind, FirmwareTablePort};
+use os_abi::firmware_abi::{FirmwareNodeDesc, FirmwareNodeKind, FirmwareTablePort};
 
 /// Fixed-capacity Ring 0 read-only firmware node inventory (`1 <= MAX_NODES <= 32`, 0 heap).
 #[repr(C, align(64))]
@@ -15,7 +15,7 @@ pub struct FirmwareInventoryTable<const MAX_NODES: usize = 16> {
     live_mask: u32,
     kind_masks: [u32; 8],
     uids: [u32; MAX_NODES],
-    entries: [FirmwareNodeDescV2; MAX_NODES],
+    entries: [FirmwareNodeDesc; MAX_NODES],
     boot_sealed: bool,
     firmware_epoch: u64,
 }
@@ -39,7 +39,7 @@ impl<const MAX_NODES: usize> FirmwareInventoryTable<MAX_NODES> {
             live_mask: 0,
             kind_masks: [0u32; 8],
             uids: [0u32; MAX_NODES],
-            entries: [FirmwareNodeDescV2::empty(); MAX_NODES],
+            entries: [FirmwareNodeDesc::empty(); MAX_NODES],
             boot_sealed: false,
             firmware_epoch: 1,
         }
@@ -81,9 +81,9 @@ impl<const MAX_NODES: usize> FirmwareInventoryTable<MAX_NODES> {
         None
     }
 
-    /// Register one validated `FirmwareNodeDescV2` during boot discovery (rejects sealed writes).
+    /// Register one validated `FirmwareNodeDesc` during boot discovery (rejects sealed writes).
     #[cold]
-    pub fn register_boot_node(&mut self, desc: FirmwareNodeDescV2) -> Result<u8, KernelErrorCode> {
+    pub fn register_boot_node(&mut self, desc: FirmwareNodeDesc) -> Result<u8, KernelErrorCode> {
         if self.boot_sealed {
             return Err(KernelErrorCode::PermissionDenied);
         }
@@ -107,7 +107,7 @@ impl<const MAX_NODES: usize> FirmwareInventoryTable<MAX_NODES> {
 
     #[inline]
     #[must_use]
-    pub fn get_by_uid(&self, node_uid: u32) -> Option<&FirmwareNodeDescV2> {
+    pub fn get_by_uid(&self, node_uid: u32) -> Option<&FirmwareNodeDesc> {
         let idx = self.find_slot_by_uid(node_uid)?;
         Some(&self.entries[idx])
     }
@@ -116,7 +116,7 @@ impl<const MAX_NODES: usize> FirmwareInventoryTable<MAX_NODES> {
     pub fn snapshot(
         &self,
         kind_filter: Option<FirmwareNodeKind>,
-        out: &mut [FirmwareNodeDescV2],
+        out: &mut [FirmwareNodeDesc],
     ) -> usize {
         let mut written = 0usize;
         let mut mask = match kind_filter {
@@ -144,7 +144,7 @@ impl<const MAX_NODES: usize> FirmwareTablePort for FirmwareInventoryTable<MAX_NO
     fn snapshot_firmware_nodes(
         &self,
         kind_filter: Option<FirmwareNodeKind>,
-        out: &mut [FirmwareNodeDescV2],
+        out: &mut [FirmwareNodeDesc],
     ) -> Result<usize, KernelErrorCode> {
         Ok(self.snapshot(kind_filter, out))
     }

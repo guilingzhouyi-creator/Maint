@@ -23,12 +23,12 @@ fn main() {
     use os_abi::catalog_view::CatalogProjectionView;
     use os_abi::color_abi::ConsoleThemePreset;
     use os_abi::constants::{KERN_CAP_RIGHT_ALL, SVC_TIER_MAX};
-    use os_abi::display_abi::DirtyRectV2;
-    use os_abi::pipeline_abi::UserSessionScopeV2;
+    use os_abi::display_abi::DirtyRect;
+    use os_abi::pipeline_abi::UserSessionScope;
     use os_console::InteractiveConsole;
 
     assert_ne!(
-        os_user_rt::pack_dirty_rect_arg(DirtyRectV2 {
+        os_user_rt::pack_dirty_rect_arg(DirtyRect {
             x: 1,
             y: 2,
             width: 3,
@@ -36,7 +36,7 @@ fn main() {
         }),
         0
     );
-    let scope = UserSessionScopeV2 {
+    let scope = UserSessionScope {
         principal_kind: 1,
         max_tier: SVC_TIER_MAX,
         session_id: 1,
@@ -46,7 +46,7 @@ fn main() {
         max_mem_pages: 1024,
         max_concurrent_jobs: 8,
         focus_window_id: 1,
-        ..UserSessionScopeV2::empty()
+        ..UserSessionScope::empty()
     }
     .seal();
     let console = InteractiveConsole::<124, 46, 5704>::new(

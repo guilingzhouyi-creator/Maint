@@ -2,11 +2,11 @@
 //! and O(1) epoch-skip `DeviceProber` with single-pass CRC32C enforcement.
 
 use os_abi::constants::*;
-use os_abi::device_abi::{BusKind, DeviceDescV2, DriverMatchRuleV2};
+use os_abi::device_abi::{BusKind, DeviceDesc, DriverMatchRule};
 use os_abi::error::KernelErrorCode;
 use os_svc_devmgr::{DeviceProber, DriverMatchTable, PlatformBusEnumerator, SliceBusEnumerator};
 
-fn brute_force_best(rules: &[DriverMatchRuleV2], dev: &DeviceDescV2) -> Option<u32> {
+fn brute_force_best(rules: &[DriverMatchRule], dev: &DeviceDesc) -> Option<u32> {
     let mut best: Option<(u32, u32)> = None;
     for r in rules {
         if (r.match_mask & SVC_MATCH_BUS) != 0 && r.bus_kind != dev.bus_kind {
@@ -67,7 +67,7 @@ fn three_tier_matcher_matches_exhaustive_reference_across_exact_acs_wildcard_and
     let mut tbl = DriverMatchTable::<64>::new();
     let rules = [
         // Exact rule requiring ACS
-        DriverMatchRuleV2 {
+        DriverMatchRule {
             rule_id: 10,
             class_id: DRV_CLASS_BLOCK,
             bus_kind: BUS_KIND_PCIE_ECAM,
@@ -76,11 +76,11 @@ fn three_tier_matcher_matches_exhaustive_reference_across_exact_acs_wildcard_and
             device_id: 0x1042,
             driver_image_hash_prefix: 1,
             priority: 20,
-            ..DriverMatchRuleV2::empty()
+            ..DriverMatchRule::empty()
         }
         .seal(),
         // Lower-priority exact rule without ACS (must win when dev lacks ACS!)
-        DriverMatchRuleV2 {
+        DriverMatchRule {
             rule_id: 11,
             class_id: DRV_CLASS_BLOCK,
             bus_kind: BUS_KIND_PCIE_ECAM,
@@ -89,11 +89,11 @@ fn three_tier_matcher_matches_exhaustive_reference_across_exact_acs_wildcard_and
             device_id: 0x1042,
             driver_image_hash_prefix: 1,
             priority: 5,
-            ..DriverMatchRuleV2::empty()
+            ..DriverMatchRule::empty()
         }
         .seal(),
         // Wildcard-bus VENDOR|DEVICE rule with higher priority than rule 10!
-        DriverMatchRuleV2 {
+        DriverMatchRule {
             rule_id: 12,
             class_id: DRV_CLASS_ACCEL,
             bus_kind: 0,
@@ -102,11 +102,11 @@ fn three_tier_matcher_matches_exhaustive_reference_across_exact_acs_wildcard_and
             device_id: 0x2204,
             driver_image_hash_prefix: 2,
             priority: 200,
-            ..DriverMatchRuleV2::empty()
+            ..DriverMatchRule::empty()
         }
         .seal(),
         // Class fallback rule
-        DriverMatchRuleV2 {
+        DriverMatchRule {
             rule_id: 20,
             class_id: DRV_CLASS_BLOCK,
             bus_kind: BUS_KIND_PCIE_ECAM,
@@ -115,7 +115,7 @@ fn three_tier_matcher_matches_exhaustive_reference_across_exact_acs_wildcard_and
             subclass: PCI_SPEC_SUBCLASS_NVME,
             driver_image_hash_prefix: 3,
             priority: 100,
-            ..DriverMatchRuleV2::empty()
+            ..DriverMatchRule::empty()
         }
         .seal(),
     ];
@@ -124,40 +124,40 @@ fn three_tier_matcher_matches_exhaustive_reference_across_exact_acs_wildcard_and
     }
 
     let probes = [
-        DeviceDescV2 {
+        DeviceDesc {
             device_uid: 1,
             bus_kind: BUS_KIND_PCIE_ECAM,
             vendor_id: 0x1AF4,
             device_id: 0x1042,
             flags: SVC_DEV_FLAG_ACS_ISOLATED,
-            ..DeviceDescV2::empty()
+            ..DeviceDesc::empty()
         }
         .seal(),
-        DeviceDescV2 {
+        DeviceDesc {
             device_uid: 2,
             bus_kind: BUS_KIND_PCIE_ECAM,
             vendor_id: 0x1AF4,
             device_id: 0x1042,
             flags: 0,
-            ..DeviceDescV2::empty()
+            ..DeviceDesc::empty()
         }
         .seal(),
-        DeviceDescV2 {
+        DeviceDesc {
             device_uid: 3,
             bus_kind: BUS_KIND_PCIE_ECAM,
             vendor_id: 0x10DE,
             device_id: 0x2204,
-            ..DeviceDescV2::empty()
+            ..DeviceDesc::empty()
         }
         .seal(),
-        DeviceDescV2 {
+        DeviceDesc {
             device_uid: 4,
             bus_kind: BUS_KIND_PCIE_ECAM,
             vendor_id: 0x8086,
             device_id: 0x0953,
             class_code: PCI_SPEC_CLASS_MASS_STORAGE,
             subclass: PCI_SPEC_SUBCLASS_NVME,
-            ..DeviceDescV2::empty()
+            ..DeviceDesc::empty()
         }
         .seal(),
     ];
@@ -194,11 +194,11 @@ fn three_tier_matcher_matches_exhaustive_reference_across_exact_acs_wildcard_and
 
 #[test]
 fn prober_skips_unchanged_epoch_and_enforces_single_pass_crc() {
-    let good = DeviceDescV2 {
+    let good = DeviceDesc {
         device_uid: 7,
         bus_kind: BUS_KIND_PCIE_ECAM,
         bus_addr_bdf: 0x0010,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
     let snap = [good];
@@ -215,10 +215,10 @@ fn prober_skips_unchanged_epoch_and_enforces_single_pass_crc() {
     assert_eq!(prober.epoch_skips(), 1);
 
     // PlatformBusEnumerator bumps epoch on push/remove automatically.
-    let fw_dev = DeviceDescV2 {
+    let fw_dev = DeviceDesc {
         device_uid: 88,
         bus_kind: BUS_KIND_FIRMWARE_TABLE,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
     let mut pe = PlatformBusEnumerator::<4>::new(BusKind::FIRMWARE_TABLE);

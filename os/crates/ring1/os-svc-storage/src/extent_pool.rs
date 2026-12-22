@@ -10,25 +10,25 @@ use crate::block_backend::{
 };
 pub use crate::extent_record::{
     BlockBitmapAllocator, EXTENT_BLOCK_BYTES, EXTENT_BLOCK_SECTORS, EXTENT_FLAG_TOMBSTONE,
-    EXTENT_POOL_MAX_EXTENTS, ExtentDescV3, ExtentManifestRecordV3,
+    EXTENT_POOL_MAX_EXTENTS, ExtentDesc, ExtentManifestRecord,
 };
 use crate::extent_record::{EXTENT_MANIFEST_BYTES, EXTENT_MANIFEST_MAGIC};
-use crate::s0_superblock::{S0_FORMAT_VERSION, S0_SUPERBLOCK_MAGIC, S0SuperblockV2};
+use crate::superblock::{S0_FORMAT_VERSION, S0_SUPERBLOCK_MAGIC, SuperblockRecord};
 
 /// Multi-extent CoW durable storage pool (`BlockPoolStore V3`) supporting objects `> 64 KiB`
 /// with 4 KiB streaming I/O, bitmap block allocation, tombstones, and Ping-Pong superblocks.
 #[derive(Debug, Clone)]
-pub struct MultiExtentPoolV3<const MAX_LOGS: usize = 32> {
+pub struct MultiExtentPool<const MAX_LOGS: usize = 32> {
     pool_uuid: u64,
     gen_epoch: u64,
     live_physical_bytes: u64,
     last_log_crc: u32,
     log_count: usize,
     allocator: BlockBitmapAllocator<16>,
-    records: [ExtentManifestRecordV3; MAX_LOGS],
+    records: [ExtentManifestRecord; MAX_LOGS],
 }
 
-impl<const MAX_LOGS: usize> MultiExtentPoolV3<MAX_LOGS> {
+impl<const MAX_LOGS: usize> MultiExtentPool<MAX_LOGS> {
     #[must_use]
     pub const fn new(pool_uuid: u64) -> Self {
         Self {
@@ -38,7 +38,7 @@ impl<const MAX_LOGS: usize> MultiExtentPoolV3<MAX_LOGS> {
             last_log_crc: 0,
             log_count: 0,
             allocator: BlockBitmapAllocator::ZERO,
-            records: [ExtentManifestRecordV3::ZERO; MAX_LOGS],
+            records: [ExtentManifestRecord::ZERO; MAX_LOGS],
         }
     }
 
@@ -62,7 +62,7 @@ impl<const MAX_LOGS: usize> MultiExtentPoolV3<MAX_LOGS> {
         transport: &mut B,
         root_digest_prefix: [u8; 16],
     ) -> Result<(), KernelErrorCode> {
-        let sb = S0SuperblockV2 {
+        let sb = SuperblockRecord {
             magic: S0_SUPERBLOCK_MAGIC,
             format_version: S0_FORMAT_VERSION,
             gen_epoch: self.gen_epoch,
@@ -106,18 +106,18 @@ impl<const MAX_LOGS: usize> MultiExtentPoolV3<MAX_LOGS> {
         self.live_physical_bytes = 0;
         self.last_log_crc = 0;
         self.log_count = 0;
-        self.records = [ExtentManifestRecordV3::ZERO; MAX_LOGS];
+        self.records = [ExtentManifestRecord::ZERO; MAX_LOGS];
         self.write_superblock(transport, [0u8; 16])
     }
 
     /// Persist a multi-extent object (arbitrarily `> 64 KiB`) in 4 KiB CoW streaming chunks:
-    /// `Extents + FLUSH -> ManifestRecord + FLUSH -> Ping-Pong S0SuperblockV2 + FLUSH`.
+    /// `Extents + FLUSH -> ManifestRecord + FLUSH -> Ping-Pong SuperblockRecord + FLUSH`.
     pub fn put_streaming_object<B: BlockTransportPort>(
         &mut self,
         transport: &mut B,
         object_id: u64,
         payload: &[u8],
-    ) -> Result<ExtentManifestRecordV3, KernelErrorCode> {
+    ) -> Result<ExtentManifestRecord, KernelErrorCode> {
         if self.gen_epoch == 0 || object_id == 0 || payload.is_empty() {
             return Err(KernelErrorCode::InvalidField);
         }
@@ -125,7 +125,7 @@ impl<const MAX_LOGS: usize> MultiExtentPoolV3<MAX_LOGS> {
             return Err(KernelErrorCode::QuotaExceeded);
         }
         let blocks_needed = payload.len().div_ceil(EXTENT_BLOCK_BYTES);
-        let mut extents = [ExtentDescV3::ZERO; EXTENT_POOL_MAX_EXTENTS];
+        let mut extents = [ExtentDesc::ZERO; EXTENT_POOL_MAX_EXTENTS];
         let mut ext_count = 0usize;
         let mut remaining_blocks = blocks_needed;
         // Try contiguous allocation first; fall back to multi-extent fragmentation up to 16 extents.
@@ -161,7 +161,7 @@ impl<const MAX_LOGS: usize> MultiExtentPoolV3<MAX_LOGS> {
                 }
                 return Err(KernelErrorCode::QuotaExceeded);
             };
-            extents[ext_count] = ExtentDescV3 {
+            extents[ext_count] = ExtentDesc {
                 start_lba: BLOCK_POOL_DATA_START_LBA + (b0 as u64) * EXTENT_BLOCK_SECTORS,
                 sector_count: (got as u32) * (EXTENT_BLOCK_SECTORS as u32),
                 byte_len: 0,
@@ -195,7 +195,7 @@ impl<const MAX_LOGS: usize> MultiExtentPoolV3<MAX_LOGS> {
         // 2. Append hash-chained V3 manifest record + FLUSH barrier.
         let next_epoch = self.gen_epoch.saturating_add(1);
         let slot_idx = self.log_count;
-        let rec = ExtentManifestRecordV3 {
+        let rec = ExtentManifestRecord {
             magic: EXTENT_MANIFEST_MAGIC,
             slot_index: slot_idx as u32,
             pool_uuid: self.pool_uuid,
@@ -210,12 +210,12 @@ impl<const MAX_LOGS: usize> MultiExtentPoolV3<MAX_LOGS> {
             crc32c: 0,
         };
         let sealed_raw = rec.seal_bytes();
-        let sealed = ExtentManifestRecordV3::decode_and_verify(&sealed_raw)?;
+        let sealed = ExtentManifestRecord::decode_and_verify(&sealed_raw)?;
         let mut sec = [0u8; BLOCK_POOL_SECTOR_BYTES];
         sec[..EXTENT_MANIFEST_BYTES].copy_from_slice(&sealed_raw);
         transport.write_sectors(BLOCK_POOL_LOG_START_LBA + (slot_idx as u64), &sec, true)?;
 
-        // 3. Commit alternating Ping-Pong S0SuperblockV2 + FLUSH barrier.
+        // 3. Commit alternating Ping-Pong SuperblockRecord + FLUSH barrier.
         self.records[slot_idx] = sealed;
         self.log_count += 1;
         self.gen_epoch = next_epoch;
@@ -234,7 +234,7 @@ impl<const MAX_LOGS: usize> MultiExtentPoolV3<MAX_LOGS> {
         &mut self,
         transport: &mut B,
         object_id: u64,
-    ) -> Result<ExtentManifestRecordV3, KernelErrorCode> {
+    ) -> Result<ExtentManifestRecord, KernelErrorCode> {
         if self.gen_epoch == 0 || object_id == 0 {
             return Err(KernelErrorCode::InvalidField);
         }
@@ -243,7 +243,7 @@ impl<const MAX_LOGS: usize> MultiExtentPoolV3<MAX_LOGS> {
         }
         let next_epoch = self.gen_epoch.saturating_add(1);
         let slot_idx = self.log_count;
-        let rec = ExtentManifestRecordV3 {
+        let rec = ExtentManifestRecord {
             magic: EXTENT_MANIFEST_MAGIC,
             slot_index: slot_idx as u32,
             pool_uuid: self.pool_uuid,
@@ -254,11 +254,11 @@ impl<const MAX_LOGS: usize> MultiExtentPoolV3<MAX_LOGS> {
             extent_count: 0,
             flags: EXTENT_FLAG_TOMBSTONE,
             content_sha256: [0; 32],
-            extents: [ExtentDescV3::ZERO; EXTENT_POOL_MAX_EXTENTS],
+            extents: [ExtentDesc::ZERO; EXTENT_POOL_MAX_EXTENTS],
             crc32c: 0,
         };
         let sealed_raw = rec.seal_bytes();
-        let sealed = ExtentManifestRecordV3::decode_and_verify(&sealed_raw)?;
+        let sealed = ExtentManifestRecord::decode_and_verify(&sealed_raw)?;
         let mut sec = [0u8; BLOCK_POOL_SECTOR_BYTES];
         sec[..EXTENT_MANIFEST_BYTES].copy_from_slice(&sealed_raw);
         transport.write_sectors(BLOCK_POOL_LOG_START_LBA + (slot_idx as u64), &sec, true)?;
@@ -286,7 +286,7 @@ impl<const MAX_LOGS: usize> MultiExtentPoolV3<MAX_LOGS> {
         let mut sb_b = [0u8; 64];
         sb_a.copy_from_slice(&sec_a[..64]);
         sb_b.copy_from_slice(&sec_b[..64]);
-        let latest = S0SuperblockV2::recover_latest(&sb_a, &sb_b)?;
+        let latest = SuperblockRecord::recover_latest(&sb_a, &sb_b)?;
         if latest.outbox_commit_seq != self.pool_uuid {
             return Err(KernelErrorCode::OwnerMismatch);
         }
@@ -298,7 +298,7 @@ impl<const MAX_LOGS: usize> MultiExtentPoolV3<MAX_LOGS> {
         self.live_physical_bytes = 0;
         self.last_log_crc = 0;
         self.log_count = 0;
-        self.records = [ExtentManifestRecordV3::ZERO; MAX_LOGS];
+        self.records = [ExtentManifestRecord::ZERO; MAX_LOGS];
 
         let max_slots = MAX_LOGS.min(48);
         let mut truncated = 0usize;
@@ -307,7 +307,7 @@ impl<const MAX_LOGS: usize> MultiExtentPoolV3<MAX_LOGS> {
         for idx in 0..max_slots {
             transport.read_sectors(BLOCK_POOL_LOG_START_LBA + (idx as u64), &mut sec)?;
             raw.copy_from_slice(&sec[..EXTENT_MANIFEST_BYTES]);
-            let Ok(rec) = ExtentManifestRecordV3::decode_and_verify(&raw) else {
+            let Ok(rec) = ExtentManifestRecord::decode_and_verify(&raw) else {
                 if raw.iter().any(|&b| b != 0) {
                     truncated += 1;
                 }

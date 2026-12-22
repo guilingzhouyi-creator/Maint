@@ -38,7 +38,7 @@ pub(crate) fn stub_hasher_write_u32_words(hasher: &mut os_abi::codec::Crc32cHash
     *hasher = os_abi::codec::Crc32cHasher::from_raw_seed(h);
 }
 
-/// Deterministic O(1) zero-loop CRC32C stub for 10-word seeded ABI envelopes (`AsyncCqeV2`).
+/// Deterministic O(1) zero-loop CRC32C stub for 10-word seeded ABI envelopes (`AsyncCqe`).
 #[cfg(kani)]
 pub(crate) fn stub_crc32c_words10_seeded(seed_inv: u32, w: [u32; 10]) -> u32 {
     !(seed_inv
@@ -54,7 +54,7 @@ pub(crate) fn stub_crc32c_words10_seeded(seed_inv: u32, w: [u32; 10]) -> u32 {
         ^ w[9].rotate_left(28))
 }
 
-/// Deterministic O(1) zero-loop CRC32C stub for 14-word seeded ABI envelopes (`AsyncSqeV2`).
+/// Deterministic O(1) zero-loop CRC32C stub for 14-word seeded ABI envelopes (`AsyncSqe`).
 #[cfg(kani)]
 pub(crate) fn stub_crc32c_words14_seeded(seed_inv: u32, w: [u32; 14]) -> u32 {
     !(seed_inv
@@ -77,7 +77,7 @@ pub(crate) fn stub_crc32c_words14_seeded(seed_inv: u32, w: [u32; 14]) -> u32 {
 /// Anchor references so `cargo clippy` keeps Kani-only crate dependencies live on host builds.
 #[must_use]
 pub const fn verified_os_surface_anchors() -> usize {
-    core::mem::size_of::<os_abi::ZnsObjectZoneHintV2>()
+    core::mem::size_of::<os_abi::ZnsObjectZoneHint>()
         + core::mem::size_of::<os_tcb::cspace::CapEntry>()
         + core::mem::size_of::<os_alloc::SlabPageMeta>()
         + core::mem::size_of::<os_svc_bus::QueryProviderRegistry<4>>()

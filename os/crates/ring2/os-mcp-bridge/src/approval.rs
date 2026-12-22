@@ -2,7 +2,7 @@
 //! approval endpoint (never auto-approves; disconnected channel fails closed).
 
 use os_abi::Ring0ClientPort;
-use os_abi::bus_payload::ElicitationRespondPayloadV2;
+use os_abi::bus_payload::ElicitationRespondPayload;
 use os_abi::constants::{
     BUS_FLAG_APPROVAL_CHANNEL, BUS_OP_ELICITATION_RESPOND, SVC_APPROVAL_DECISION_APPROVE,
     SVC_APPROVAL_DECISION_DENY,
@@ -10,8 +10,8 @@ use os_abi::constants::{
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::approval_action_sha256;
 use os_wire_proto::{
-    ApprovalDecisionKind, ApprovalDecisionV2, ApprovalRequestV2, ApprovalTransport,
-    McpBusRequestMeta, ProtoError, encode_mcp_bus_request, invoke_mcp_bus,
+    ApprovalDecision, ApprovalDecisionKind, ApprovalRequest, ApprovalTransport, McpBusRequestMeta,
+    ProtoError, encode_mcp_bus_request, invoke_mcp_bus,
 };
 
 /// Kernel-side approval channel sink (separate credential path from the agent bus).
@@ -22,7 +22,7 @@ pub trait KernelApprovalSink {
     fn submit_approval_decision(
         &mut self,
         template: &ApprovalTemplate,
-        decision: &ApprovalDecisionV2,
+        decision: &ApprovalDecision,
     ) -> Result<(), ProtoError>;
 }
 
@@ -96,7 +96,7 @@ impl<P: Ring0ClientPort> KernelApprovalSink for PortApprovalSink<P> {
     fn submit_approval_decision(
         &mut self,
         template: &ApprovalTemplate,
-        decision: &ApprovalDecisionV2,
+        decision: &ApprovalDecision,
     ) -> Result<(), ProtoError> {
         decision.validate()?;
         if self.approval_session_badge == 0 {
@@ -111,7 +111,7 @@ impl<P: Ring0ClientPort> KernelApprovalSink for PortApprovalSink<P> {
                 ));
             }
         };
-        let elicit = ElicitationRespondPayloadV2 {
+        let elicit = ElicitationRespondPayload {
             approval_id: decision.approval_id,
             policy_epoch: template.policy_epoch,
             session_badge: template.session_badge,
@@ -172,8 +172,8 @@ pub struct ApprovalTemplate {
 
 impl ApprovalTemplate {
     #[must_use]
-    pub fn to_request(&self) -> ApprovalRequestV2 {
-        ApprovalRequestV2 {
+    pub fn to_request(&self) -> ApprovalRequest {
+        ApprovalRequest {
             approval_id: self.approval_id,
             session_badge: self.session_badge,
             domain_id: self.domain_id,

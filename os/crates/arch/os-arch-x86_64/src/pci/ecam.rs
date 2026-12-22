@@ -16,7 +16,7 @@ use os_abi::constants::{
     PCI_SPEC_VENDOR_INVALID, SVC_DEV_FLAG_ACS_ISOLATED, SVC_DEV_FLAG_IOMMU_PROTECTED,
     SVC_DEV_FLAG_MSIX_CAPABLE, SVC_DEV_FLAG_PASID_CAPABLE, SVC_DEV_FLAG_SRIOV_CAPABLE,
 };
-use os_abi::device_abi::DeviceDescV2;
+use os_abi::device_abi::DeviceDesc;
 use os_abi::error::KernelErrorCode;
 
 use crate::acpi::McfgSegment;
@@ -293,7 +293,7 @@ pub fn scan_mcfg_segment_readonly<R: PciEcamReadPort>(
     iommu_unit_idx: u8,
     iommu_protected: bool,
     start_uid: u32,
-    out: &mut [DeviceDescV2],
+    out: &mut [DeviceDesc],
 ) -> Result<usize, KernelErrorCode> {
     if segment.end_bus < segment.start_bus || start_uid == 0 {
         return Err(KernelErrorCode::InvalidField);
@@ -374,7 +374,7 @@ pub fn scan_mcfg_segment_readonly<R: PciEcamReadPort>(
                         flags |= SVC_DEV_FLAG_SRIOV_CAPABLE;
                     }
                     let bdf = encode_bdf(bus, dev, func);
-                    out[count] = DeviceDescV2 {
+                    out[count] = DeviceDesc {
                         device_uid: next_uid,
                         bus_kind: BUS_KIND_PCIE_ECAM,
                         segment: segment.segment_group,
@@ -393,7 +393,7 @@ pub fn scan_mcfg_segment_readonly<R: PciEcamReadPort>(
                         bar0_len: if parsed.bar0_phys != 0 { 4096 } else { 0 },
                         acs_group_id: u32::from(bdf),
                         flags,
-                        ..DeviceDescV2::empty()
+                        ..DeviceDesc::empty()
                     }
                     .seal();
                     count += 1;
@@ -423,7 +423,7 @@ impl<R: PciEcamReadPort> BusRootScanPort for McfgBusScanner<'_, R> {
     fn scan_root_devices(
         &self,
         start_uid: u32,
-        out: &mut [DeviceDescV2],
+        out: &mut [DeviceDesc],
     ) -> Result<usize, KernelErrorCode> {
         scan_mcfg_segment_readonly(
             self.reader,

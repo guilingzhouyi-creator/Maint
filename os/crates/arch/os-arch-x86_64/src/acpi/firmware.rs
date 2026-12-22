@@ -1,5 +1,5 @@
 //! Zero-unsafe read-only ACPI firmware table parsers (`FADT`, `HPET`, `TPM2`) and sealed
-//! `FirmwareNodeDescV2` projection for Ring 1 non-TCB firmware drivers.
+//! `FirmwareNodeDesc` projection for Ring 1 non-TCB firmware drivers.
 
 use os_abi::boot_handoff::validate_acpi_sdt_table;
 use os_abi::codec::{read_u16_le, read_u32_le, read_u64_le};
@@ -10,7 +10,7 @@ use os_abi::constants::{
     SVC_FW_NODE_TPM2_TIS,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::firmware_abi::FirmwareNodeDescV2;
+use os_abi::firmware_abi::FirmwareNodeDesc;
 
 /// Parsed ACPI `FACP` (FADT) power-management & SCI interrupt summary (`0` unsafe).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -102,13 +102,13 @@ pub fn parse_tpm2(raw: &[u8]) -> Result<Tpm2Info, KernelErrorCode> {
     })
 }
 
-/// Project validated ACPI firmware summaries into sealed read-only `FirmwareNodeDescV2` records.
+/// Project validated ACPI firmware summaries into sealed read-only `FirmwareNodeDesc` records.
 pub fn emit_firmware_nodes(
     fadt: Option<&FadtInfo>,
     hpet: Option<&HpetInfo>,
     tpm2: Option<&Tpm2Info>,
     start_uid: u32,
-    out: &mut [FirmwareNodeDescV2],
+    out: &mut [FirmwareNodeDesc],
 ) -> Result<usize, KernelErrorCode> {
     if start_uid == 0 {
         return Err(KernelErrorCode::InvalidField);
@@ -118,7 +118,7 @@ pub fn emit_firmware_nodes(
     if let Some(f) = fadt
         && written < out.len()
     {
-        out[written] = FirmwareNodeDescV2 {
+        out[written] = FirmwareNodeDesc {
             node_uid: next_uid,
             node_kind: SVC_FW_NODE_ACPI_POWER,
             flags: SVC_FW_FLAG_READ_ONLY | SVC_FW_FLAG_NON_TCB_DELEGABLE,
@@ -128,7 +128,7 @@ pub fn emit_firmware_nodes(
             reg_base_phys: u64::from(f.pm1a_cnt_blk),
             reg_len: u64::from(f.pm_tmr_blk != 0) * 4,
             aux_meta: u64::from(f.flags),
-            ..FirmwareNodeDescV2::empty()
+            ..FirmwareNodeDesc::empty()
         }
         .seal();
         written += 1;
@@ -139,7 +139,7 @@ pub fn emit_firmware_nodes(
     if let Some(h) = hpet
         && written < out.len()
     {
-        out[written] = FirmwareNodeDescV2 {
+        out[written] = FirmwareNodeDesc {
             node_uid: next_uid,
             node_kind: SVC_FW_NODE_HPET_TIMER,
             flags: SVC_FW_FLAG_READ_ONLY,
@@ -147,7 +147,7 @@ pub fn emit_firmware_nodes(
             reg_base_phys: h.base_addr_phys,
             reg_len: 4096,
             aux_meta: u64::from(h.comparator_count) | (u64::from(h.min_clock_tick) << 16),
-            ..FirmwareNodeDescV2::empty()
+            ..FirmwareNodeDesc::empty()
         }
         .seal();
         written += 1;
@@ -158,7 +158,7 @@ pub fn emit_firmware_nodes(
     if let Some(t) = tpm2
         && written < out.len()
     {
-        out[written] = FirmwareNodeDescV2 {
+        out[written] = FirmwareNodeDesc {
             node_uid: next_uid,
             node_kind: SVC_FW_NODE_TPM2_TIS,
             flags: SVC_FW_FLAG_READ_ONLY
@@ -169,7 +169,7 @@ pub fn emit_firmware_nodes(
             reg_base_phys: t.control_area_phys,
             reg_len: 4096,
             aux_meta: u64::from(t.start_method) | (u64::from(t.platform_class) << 32),
-            ..FirmwareNodeDescV2::empty()
+            ..FirmwareNodeDesc::empty()
         }
         .seal();
         written += 1;

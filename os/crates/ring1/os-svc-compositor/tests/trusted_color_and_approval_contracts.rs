@@ -5,9 +5,9 @@ use os_abi::color_abi::{ConsoleThemePreset, PAL_BG, PAL_FG};
 use os_abi::constants::{
     DOMAIN_STORAGE, KEY_ENTER, OP_STORAGE_DISK_FORMAT, SVC_APPROVAL_ARM_DELAY_TICKS,
 };
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
-use os_abi::input_abi::{KeyActionV2, KeyEventV2};
+use os_abi::input_abi::{KeyAction, KeyEvent};
 use os_abi::native_bus::ApprovalAuthority;
 use os_abi::stream_abi::RenderWatchdogState;
 use os_svc_compositor::{
@@ -24,7 +24,7 @@ fn trusted_color_pipeline_dims_l0_outside_card_and_paints_watchdog_banner() {
 
     // Half-dim veil dims pixels outside card while leaving pixels inside card untouched.
     let mut pixels = [0x00FE_8040u32; 64 * 32];
-    let card = DirtyRectV2 {
+    let card = DirtyRect {
         x: 16,
         y: 8,
         width: 16,
@@ -78,12 +78,12 @@ fn ring1_approval_overlay_blocks_zero_nonce_stale_focus_and_raw_enter() {
     assert_eq!(overlay.open(prompt, 5, 100), Ok(()));
 
     // Stale focus generation rejected.
-    let stale_ev = KeyEventV2 {
-        action: KeyActionV2::Press as u8,
+    let stale_ev = KeyEvent {
+        action: KeyAction::Press as u8,
         keycode: 0,
         utf8_scalar: u32::from(b'a'),
         focus_generation: 4,
-        ..KeyEventV2::default()
+        ..KeyEvent::default()
     };
     assert_eq!(
         overlay.handle_key_event(
@@ -95,12 +95,12 @@ fn ring1_approval_overlay_blocks_zero_nonce_stale_focus_and_raw_enter() {
     );
 
     // Raw Enter forbidden even after arming delay.
-    let enter_ev = KeyEventV2 {
-        action: KeyActionV2::Press as u8,
+    let enter_ev = KeyEvent {
+        action: KeyAction::Press as u8,
         keycode: KEY_ENTER,
         utf8_scalar: u32::from(b'\n'),
         focus_generation: 5,
-        ..KeyEventV2::default()
+        ..KeyEvent::default()
     };
     assert_eq!(
         overlay.handle_key_event(
@@ -112,12 +112,12 @@ fn ring1_approval_overlay_blocks_zero_nonce_stale_focus_and_raw_enter() {
     );
 
     // Explicit [A] after arming delay decides cleanly.
-    let approve_ev = KeyEventV2 {
-        action: KeyActionV2::Press as u8,
+    let approve_ev = KeyEvent {
+        action: KeyAction::Press as u8,
         keycode: 0,
         utf8_scalar: u32::from(b'a'),
         focus_generation: 5,
-        ..KeyEventV2::default()
+        ..KeyEvent::default()
     };
     assert!(matches!(
         overlay.handle_key_event(

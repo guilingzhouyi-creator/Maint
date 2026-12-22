@@ -4,9 +4,7 @@
 use std::collections::VecDeque;
 
 use os_abi::error::KernelErrorCode;
-use os_abi::rescue_port::{
-    RESCUE_MAX_FRAME_BYTES, RescueFrameV2, RescueOpcode, RescueTransportPort,
-};
+use os_abi::rescue_port::{RESCUE_MAX_FRAME_BYTES, RescueFrame, RescueOpcode, RescueTransportPort};
 use os_svc_rescue::{
     DiskGrowthAttributionLedger, GrowthSample, ImmutablePkgStore, PkgInstallSpec,
     RescueBackendPort, RescueHealthSummary, RescueSession, compute_challenge_response,
@@ -19,7 +17,7 @@ struct LoopbackTransport {
 }
 
 impl LoopbackTransport {
-    fn push_request(&mut self, frame: &RescueFrameV2) {
+    fn push_request(&mut self, frame: &RescueFrame) {
         let mut wire = [0u8; RESCUE_MAX_FRAME_BYTES];
         let Ok(n) = frame.encode_into(&mut wire) else {
             std::process::exit(101);
@@ -27,11 +25,11 @@ impl LoopbackTransport {
         self.rx_queue.push_back(wire[..n].to_vec());
     }
 
-    fn pop_reply(&mut self) -> RescueFrameV2 {
+    fn pop_reply(&mut self) -> RescueFrame {
         let Some(raw) = self.tx_queue.pop_front() else {
             std::process::exit(101);
         };
-        match RescueFrameV2::decode_from(&raw) {
+        match RescueFrame::decode_from(&raw) {
             Ok(f) => f,
             Err(_) => std::process::exit(101),
         }
@@ -149,7 +147,7 @@ fn offline_rescue_auth_and_all_seven_closed_opcodes() {
     // 1. Read-only InspectHealth works unauthenticated; mutating StopService fails closed.
     session
         .transport_mut()
-        .push_request(&RescueFrameV2::empty(1, RescueOpcode::InspectHealth));
+        .push_request(&RescueFrame::empty(1, RescueOpcode::InspectHealth));
     assert_eq!(
         session.process_one_frame(&mut backend, nonce),
         Ok(Some(RescueOpcode::InspectHealth))
@@ -160,7 +158,7 @@ fn offline_rescue_auth_and_all_seven_closed_opcodes() {
     );
 
     let Ok(stop_unauth) =
-        RescueFrameV2::from_payload(2, RescueOpcode::StopService, &101u32.to_le_bytes())
+        RescueFrame::from_payload(2, RescueOpcode::StopService, &101u32.to_le_bytes())
     else {
         std::process::exit(101);
     };
@@ -177,7 +175,7 @@ fn offline_rescue_auth_and_all_seven_closed_opcodes() {
     // 2. Offline Challenge -> Response unlocks all privileged rescue opcodes.
     session
         .transport_mut()
-        .push_request(&RescueFrameV2::empty(3, RescueOpcode::Challenge));
+        .push_request(&RescueFrame::empty(3, RescueOpcode::Challenge));
     assert_eq!(
         session.process_one_frame(&mut backend, nonce),
         Ok(Some(RescueOpcode::Challenge))
@@ -191,7 +189,7 @@ fn offline_rescue_auth_and_all_seven_closed_opcodes() {
         std::process::exit(101);
     };
     let resp_digest = compute_challenge_response(&secret, &rx_nonce, u64::from_le_bytes(rx_cnt));
-    let Ok(auth_frame) = RescueFrameV2::from_payload(4, RescueOpcode::AuthResponse, &resp_digest)
+    let Ok(auth_frame) = RescueFrame::from_payload(4, RescueOpcode::AuthResponse, &resp_digest)
     else {
         std::process::exit(101);
     };
@@ -205,14 +203,14 @@ fn offline_rescue_auth_and_all_seven_closed_opcodes() {
 
     // 3. Execute remaining privileged commands (ListTasks, StopService, FreezeDelegations, ExportEvidence, SwitchBootSlot, RecoverOwnership).
     let ops = [
-        RescueFrameV2::empty(5, RescueOpcode::ListTasks),
-        RescueFrameV2::from_payload(6, RescueOpcode::StopService, &202u32.to_le_bytes())
+        RescueFrame::empty(5, RescueOpcode::ListTasks),
+        RescueFrame::from_payload(6, RescueOpcode::StopService, &202u32.to_le_bytes())
             .unwrap_or_else(|_| std::process::exit(101)),
-        RescueFrameV2::empty(7, RescueOpcode::FreezeDelegations),
-        RescueFrameV2::empty(8, RescueOpcode::ExportEvidence),
-        RescueFrameV2::from_payload(9, RescueOpcode::SwitchBootSlot, &[1])
+        RescueFrame::empty(7, RescueOpcode::FreezeDelegations),
+        RescueFrame::empty(8, RescueOpcode::ExportEvidence),
+        RescueFrame::from_payload(9, RescueOpcode::SwitchBootSlot, &[1])
             .unwrap_or_else(|_| std::process::exit(101)),
-        RescueFrameV2::from_payload(10, RescueOpcode::RecoverOwnership, &77u64.to_le_bytes())
+        RescueFrame::from_payload(10, RescueOpcode::RecoverOwnership, &77u64.to_le_bytes())
             .unwrap_or_else(|_| std::process::exit(101)),
     ];
     for f in &ops {

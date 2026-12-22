@@ -5,7 +5,7 @@
 use os_abi::constants::{
     KERN_FB_BASE_VA, KERN_FB_FLAG_PAT_WC_MAPPED, UI_COLOR_BG, UI_COLOR_FG, UI_PIXEL_FMT_BGRX8888,
 };
-use os_abi::display_abi::{DirtyRectV2, DisplaySurfaceGrantV2};
+use os_abi::display_abi::{DirtyRect, DisplaySurfaceGrant};
 use os_abi::driver_loop::{DriverControlCmd, DriverDomainLoop, DriverLoopState, DriverTickBudget};
 use os_abi::error::KernelErrorCode;
 use os_drv_display::{
@@ -25,7 +25,7 @@ impl ScanoutBlitPort for CountingBlitSink {
         _stride: usize,
         width: usize,
         height: usize,
-        rects: &[DirtyRectV2],
+        rects: &[DirtyRect],
     ) -> Result<usize, KernelErrorCode> {
         for r in rects {
             assert!(r.right() <= width as u32);
@@ -45,13 +45,13 @@ fn display_shadow_surface_dirty_coalescing_and_driver_loop_hold() -> Result<(), 
     assert_eq!(mgr.bound_count(), 0);
 
     let mut coalescer: DamageCoalescer<4> = DamageCoalescer::new(160, 80);
-    coalescer.push(DirtyRectV2 {
+    coalescer.push(DirtyRect {
         x: 10,
         y: 10,
         width: 20,
         height: 16,
     });
-    coalescer.push(DirtyRectV2 {
+    coalescer.push(DirtyRect {
         x: 25,
         y: 10,
         width: 20,
@@ -60,7 +60,7 @@ fn display_shadow_surface_dirty_coalescing_and_driver_loop_hold() -> Result<(), 
     assert_eq!(coalescer.len(), 1);
     assert_eq!(
         coalescer.as_slice()[0],
-        DirtyRectV2 {
+        DirtyRect {
             x: 10,
             y: 10,
             width: 35,
@@ -71,7 +71,7 @@ fn display_shadow_surface_dirty_coalescing_and_driver_loop_hold() -> Result<(), 
     let mut fb = vec![0u32; 160 * 64];
     let mut surface = ShadowFramebuffer::new(&mut fb, 160, 64, 160, UI_PIXEL_FMT_BGRX8888)?;
     surface.fill_rect(
-        DirtyRectV2 {
+        DirtyRect {
             x: 0,
             y: 0,
             width: 160,
@@ -81,7 +81,7 @@ fn display_shadow_surface_dirty_coalescing_and_driver_loop_hold() -> Result<(), 
     );
     let sample_pixels = [UI_COLOR_FG; 8 * 16];
     surface.blit_pixel_rect(
-        DirtyRectV2 {
+        DirtyRect {
             x: 8,
             y: 8,
             width: 8,
@@ -97,7 +97,7 @@ fn display_shadow_surface_dirty_coalescing_and_driver_loop_hold() -> Result<(), 
     assert!(matches!(surface.flush_dirty(&mut sink), Ok(n) if n >= 1));
     assert!(sink.pixels_seen > 0);
 
-    let grant = DisplaySurfaceGrantV2 {
+    let grant = DisplaySurfaceGrant {
         magic: 0,
         abi_version: 0,
         pixel_format: UI_PIXEL_FMT_BGRX8888,
@@ -123,7 +123,7 @@ fn display_shadow_surface_dirty_coalescing_and_driver_loop_hold() -> Result<(), 
     assert!(
         host.enqueue_damage(DisplayDamageReq {
             revocation_epoch: 1,
-            rect: DirtyRectV2 {
+            rect: DirtyRect {
                 x: 0,
                 y: 0,
                 width: 128,

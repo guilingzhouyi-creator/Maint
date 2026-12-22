@@ -4,7 +4,7 @@
 use os_abi::block_abi::BlockTransportPort;
 use os_abi::codec::{read_u32_le, read_u64_le};
 use os_abi::error::KernelErrorCode;
-use os_abi::storage_fs_abi::{PartitionDescV2, PartitionSchemeV2};
+use os_abi::storage_fs_abi::{PartitionDesc, PartitionScheme};
 
 const SECTOR_BYTES: usize = 512;
 const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
@@ -87,14 +87,14 @@ fn is_zero_guid(guid: &[u8]) -> bool {
 
 /// Strictly read-only GPT / MBR partition table probe over any [`BlockTransportPort`].
 ///
-/// - Unpartitioned disks (e.g. raw `S0SuperblockV2` GateOS disks) return `Ok((Raw, 0))`.
+/// - Unpartitioned disks (e.g. raw `SuperblockRecord` GateOS disks) return `Ok((Raw, 0))`.
 /// - Protective MBR (`0xEE`) triggers full GPT header + partition array IEEE CRC32 validation;
 ///   corrupted/truncated GPT headers fail closed with `InvalidMagic` / `InvalidCrc` / `InvalidField`.
 /// - Non-protective MBR returns up to 4 active primary partitions as `Ok((Mbr, count))`.
 pub fn probe_partition_table<B: BlockTransportPort>(
     transport: &mut B,
-    out: &mut [PartitionDescV2],
-) -> Result<(PartitionSchemeV2, usize), KernelErrorCode> {
+    out: &mut [PartitionDesc],
+) -> Result<(PartitionScheme, usize), KernelErrorCode> {
     let geom = transport.geometry();
     geom.validate()?;
     if geom.sector_bytes as usize != SECTOR_BYTES || geom.total_sectors < 2 {
@@ -104,7 +104,7 @@ pub fn probe_partition_table<B: BlockTransportPort>(
     let mut lba0 = [0u8; SECTOR_BYTES];
     transport.read_sectors(0, &mut lba0)?;
     if lba0[510] != 0x55 || lba0[511] != 0xAA {
-        return Ok((PartitionSchemeV2::Raw, 0));
+        return Ok((PartitionScheme::Raw, 0));
     }
 
     let mut has_protective_mbr = false;
@@ -136,13 +136,13 @@ pub fn probe_partition_table<B: BlockTransportPort>(
                 let mut name = [0u8; 32];
                 name[..3].copy_from_slice(b"mbr");
                 name[3] = b'1' + (idx as u8);
-                out[written] = PartitionDescV2 {
+                out[written] = PartitionDesc {
                     start_lba: start,
                     sector_count: count,
                     type_guid_crc32: u32::from(ptype),
                     part_guid_crc32: 0,
                     index: (idx + 1) as u16,
-                    scheme: PartitionSchemeV2::Mbr as u8,
+                    scheme: PartitionScheme::Mbr as u8,
                     flags: lba0[base],
                     name_len: 4,
                     reserved0: [0; 3],
@@ -151,7 +151,7 @@ pub fn probe_partition_table<B: BlockTransportPort>(
                 written += 1;
             }
         }
-        return Ok((PartitionSchemeV2::Mbr, written));
+        return Ok((PartitionScheme::Mbr, written));
     }
 
     // Protective MBR present -> parse and strictly validate UEFI GPT Header at LBA 1.
@@ -236,13 +236,13 @@ pub fn probe_partition_table<B: BlockTransportPort>(
             if written < out.len() {
                 let mut name = [0u8; 32];
                 let name_len = decode_utf16le_name(&raw[56..128], &mut name);
-                out[written] = PartitionDescV2 {
+                out[written] = PartitionDesc {
                     start_lba,
                     sector_count,
                     type_guid_crc32: crc32_ieee(&raw[0..16]),
                     part_guid_crc32: crc32_ieee(&raw[16..32]),
                     index: (cur_idx + 1) as u16,
-                    scheme: PartitionSchemeV2::Gpt as u8,
+                    scheme: PartitionScheme::Gpt as u8,
                     flags: (attrs & 0xFF) as u8,
                     name_len,
                     reserved0: [0; 3],
@@ -256,5 +256,5 @@ pub fn probe_partition_table<B: BlockTransportPort>(
     if running_crc != stored_entries_crc {
         return Err(KernelErrorCode::InvalidCrc);
     }
-    Ok((PartitionSchemeV2::Gpt, written))
+    Ok((PartitionScheme::Gpt, written))
 }

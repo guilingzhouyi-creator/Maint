@@ -1,4 +1,4 @@
-//! Contracts for M1 zero-syscall `KernelFastStatusV2` seqlock & asymmetric 4 KiB SHM domains.
+//! Contracts for M1 zero-syscall `KernelFastStatus` seqlock & asymmetric 4 KiB SHM domains.
 
 use os_abi::constants::{
     KERN_CONSOLE_SHM_CATALOG_OFF, KERN_CONSOLE_SHM_FAST_STATUS_OFF, KERN_CONSOLE_SHM_IDL_REQ_OFF,
@@ -7,14 +7,14 @@ use os_abi::constants::{
     KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE,
 };
 use os_abi::fast_status::{
-    CONSOLE_SHM_CONTROL_DOMAINS, KernelFastStatusSnapshot, KernelFastStatusV2,
+    CONSOLE_SHM_CONTROL_DOMAINS, KernelFastStatus, KernelFastStatusSnapshot,
 };
 
 #[test]
 fn fast_status_seqlock_roundtrip_and_monotonic_sequence() {
-    assert_eq!(core::mem::size_of::<KernelFastStatusV2>(), 64);
-    assert_eq!(core::mem::align_of::<KernelFastStatusV2>(), 64);
-    let cell = KernelFastStatusV2::new();
+    assert_eq!(core::mem::size_of::<KernelFastStatus>(), 64);
+    assert_eq!(core::mem::align_of::<KernelFastStatus>(), 64);
+    let cell = KernelFastStatus::new();
     let initial = cell.read_consistent();
     assert!(initial.is_some());
     assert_eq!(initial.unwrap_or_default().policy_epoch, 1);

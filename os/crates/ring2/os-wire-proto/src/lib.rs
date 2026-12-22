@@ -18,7 +18,7 @@ pub mod rpc;
 pub mod transport;
 
 pub use approval::{
-    APPROVAL_SCHEMA_VERSION, ApprovalDecisionKind, ApprovalDecisionV2, ApprovalRequestV2,
+    APPROVAL_SCHEMA_VERSION, ApprovalDecision, ApprovalDecisionKind, ApprovalRequest,
     ApprovalTransport, parse_fixed_hex,
 };
 pub use error::{

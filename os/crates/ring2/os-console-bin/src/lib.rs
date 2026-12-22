@@ -11,7 +11,7 @@
 #![doc(hidden)]
 
 use os_abi::color_abi::{ConsoleThemePreset, PAL_BG};
-use os_abi::compositor_abi::ConsoleShmPortalHeaderV2;
+use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::console_shm::{
     CONSOLE_IPC_FLAG_NEEDS_TELEMETRY, CONSOLE_IPC_FLAG_PREVIEW, KERN_USER_EXIT_PORTAL_ERR,
     REPLY_KIND_TYPED_TABLE,
@@ -25,12 +25,12 @@ use os_abi::display_abi::{ScrollbarDrawOp, ScrollbarMetrics};
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::{IdlFieldValue, IdlWireReader};
-use os_abi::input_abi::KeyEventV2;
+use os_abi::input_abi::KeyEvent;
 use os_abi::locale_abi::OverlayLocaleCatalog;
 use os_abi::operation_abi::DataFreshness;
-use os_abi::pipeline_abi::UserSessionScopeV2;
-use os_abi::pointer_abi::PointerEventV2;
-use os_abi::stream_abi::StreamRenderHeartbeatV2;
+use os_abi::pipeline_abi::UserSessionScope;
+use os_abi::pointer_abi::PointerEvent;
+use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_console::{ConsoleLoopEvent, InteractiveConsole};
 use os_user_rt::app::{
     FrameBandContext, Ring2AppCore, Ring2LoopHost, Ring2RenderSurface, run_ring2_app_loop,
@@ -187,14 +187,14 @@ impl ConsoleApp {
 impl Ring2AppCore for ConsoleApp {
     fn init(
         &mut self,
-        hdr: ConsoleShmPortalHeaderV2,
+        hdr: ConsoleShmPortalHeader,
         regions: &Ring2PortalRegions<'_>,
     ) -> Result<(), KernelErrorCode> {
         let preset = ConsoleThemePreset::from_u16(hdr.theme_preset_id)
             .unwrap_or(ConsoleThemePreset::SlateDark);
         let fb_w = hdr.fb_width.max(UI_FB_MIN_WIDTH_PX) as u16;
         let fb_h = hdr.fb_height.max(UI_FB_MIN_HEIGHT_PX) as u16;
-        let scope = UserSessionScopeV2 {
+        let scope = UserSessionScope {
             principal_kind: hdr.principal_kind,
             max_tier: hdr.session_max_tier,
             session_id: hdr.session_id.max(1),
@@ -204,7 +204,7 @@ impl Ring2AppCore for ConsoleApp {
             max_mem_pages: 1024,
             max_concurrent_jobs: 8,
             focus_window_id: 1,
-            ..UserSessionScopeV2::empty()
+            ..UserSessionScope::empty()
         }
         .seal();
         self.console
@@ -237,7 +237,7 @@ impl Ring2AppCore for ConsoleApp {
         self.console.end_input_batch();
     }
 
-    fn on_key_event(&mut self, ev: KeyEventV2, now_tick: u64, host: &mut Ring2LoopHost<'_>) {
+    fn on_key_event(&mut self, ev: KeyEvent, now_tick: u64, host: &mut Ring2LoopHost<'_>) {
         match self.console.feed_key_event(ev, now_tick) {
             ConsoleLoopEvent::IdlDispatched(inv) => {
                 self.console.end_input_batch();
@@ -256,7 +256,7 @@ impl Ring2AppCore for ConsoleApp {
         }
     }
 
-    fn on_pointer_event(&mut self, ev: PointerEventV2, now_tick: u64) {
+    fn on_pointer_event(&mut self, ev: PointerEvent, now_tick: u64) {
         let _ = self.console.feed_pointer_event_at(ev, now_tick);
     }
 
@@ -264,7 +264,7 @@ impl Ring2AppCore for ConsoleApp {
         self.console.tick_scrollbar_autohide(now_tick)
     }
 
-    fn check_watchdog_rerender(&mut self, hb: &StreamRenderHeartbeatV2) -> Option<u32> {
+    fn check_watchdog_rerender(&mut self, hb: &StreamRenderHeartbeat) -> Option<u32> {
         self.console.stream_consumer.check_watchdog_epoch(hb)
     }
 
@@ -353,7 +353,7 @@ impl Ring2RenderSurface for ConsoleApp {
         n
     }
 
-    fn on_frame_committed(&mut self, hb: &StreamRenderHeartbeatV2, now_tick: u64, frame_seq: u64) {
+    fn on_frame_committed(&mut self, hb: &StreamRenderHeartbeat, now_tick: u64, frame_seq: u64) {
         self.console
             .stream_consumer
             .record_frame_commit(hb, now_tick, frame_seq);

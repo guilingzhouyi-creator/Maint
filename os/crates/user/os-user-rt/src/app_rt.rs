@@ -2,20 +2,20 @@
 //! `run_ring2_app_loop`, `#![no_std]`, 0 heap, shared by `CONSOLE.ELF` and future Ring 2 apps).
 
 use os_abi::compositor_abi::{
-    CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_SELFCHECK, ConsoleShmPortalHeaderV2,
+    CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_SELFCHECK, ConsoleShmPortalHeader,
 };
 use os_abi::console_shm::{
-    ConsoleIpcReplyV2, ConsoleTypedTableReplyV2, KERN_USER_EXIT_PORTAL_ERR,
+    ConsoleIpcReply, ConsoleTypedTableReply, KERN_USER_EXIT_PORTAL_ERR,
     KERN_USER_EXIT_SELFCHECK_OK, KERN_WAIT_FLAG_COMMIT_DIRTY,
 };
 use os_abi::constants::{KERN_CONSOLE_SHM_LOCALE_BYTES, KERN_USER_CONSOLE_SHM_VA};
-use os_abi::display_abi::DirtyRectV2;
-use os_abi::display_geom::encode_pixel_v2;
+use os_abi::display_abi::DirtyRect;
+use os_abi::display_geom::encode_pixel;
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
-use os_abi::input_abi::KeyEventV2;
-use os_abi::pointer_abi::PointerEventV2;
-use os_abi::stream_abi::StreamRenderHeartbeatV2;
+use os_abi::input_abi::KeyEvent;
+use os_abi::pointer_abi::PointerEvent;
+use os_abi::stream_abi::StreamRenderHeartbeat;
 
 use crate::idl_client::{IdlCallSpec, cancel_ring1_job, invoke_ring1_idl};
 use crate::portal::{Ring2PortalRegions, Ring2PortalView};
@@ -32,14 +32,14 @@ pub struct FrameBandContext<'a> {
     pub band_height_px: u16,
     pub pixel_format: u16,
     pub surface: &'a mut [u32],
-    pub out_rects: &'a mut [DirtyRectV2],
+    pub out_rects: &'a mut [DirtyRect],
 }
 
 /// Core lifecycle, status, and input contract for any Ring 2 CPL3 application (`0` unsafe/alloc).
 pub trait Ring2AppCore {
     fn init(
         &mut self,
-        hdr: ConsoleShmPortalHeaderV2,
+        hdr: ConsoleShmPortalHeader,
         regions: &Ring2PortalRegions<'_>,
     ) -> Result<(), KernelErrorCode>;
     fn on_fast_status(
@@ -50,12 +50,12 @@ pub trait Ring2AppCore {
     );
     fn begin_input_batch(&mut self) {}
     fn end_input_batch(&mut self) {}
-    fn on_key_event(&mut self, ev: KeyEventV2, now_tick: u64, host: &mut Ring2LoopHost<'_>);
-    fn on_pointer_event(&mut self, ev: PointerEventV2, now_tick: u64);
+    fn on_key_event(&mut self, ev: KeyEvent, now_tick: u64, host: &mut Ring2LoopHost<'_>);
+    fn on_pointer_event(&mut self, ev: PointerEvent, now_tick: u64);
     fn on_idle_tick(&mut self, _now_tick: u64) -> bool {
         false
     }
-    fn check_watchdog_rerender(&mut self, _hb: &StreamRenderHeartbeatV2) -> Option<u32> {
+    fn check_watchdog_rerender(&mut self, _hb: &StreamRenderHeartbeat) -> Option<u32> {
         None
     }
     fn run_selfcheck(&mut self, _host: &mut Ring2LoopHost<'_>) -> bool {
@@ -74,7 +74,7 @@ pub trait Ring2RenderSurface {
     fn prepare_dirty_frame(&mut self, fb_width: u16, fb_height: u16, force_full: bool) -> bool;
     fn next_dirty_band(&self, after_y: u16, band_h: u16, fb_height: u16) -> Option<(u16, u16)>;
     fn rasterize_band(&self, ctx: &mut FrameBandContext<'_>) -> usize;
-    fn on_frame_committed(&mut self, hb: &StreamRenderHeartbeatV2, now_tick: u64, frame_seq: u64);
+    fn on_frame_committed(&mut self, hb: &StreamRenderHeartbeat, now_tick: u64, frame_seq: u64);
 }
 
 /// Zero-overhead wrapper allowing headless Ring 2 daemons (implementing only [`Ring2AppCore`])
@@ -84,7 +84,7 @@ pub struct HeadlessApp<A>(pub A);
 impl<A: Ring2AppCore> Ring2AppCore for HeadlessApp<A> {
     fn init(
         &mut self,
-        hdr: ConsoleShmPortalHeaderV2,
+        hdr: ConsoleShmPortalHeader,
         regions: &Ring2PortalRegions<'_>,
     ) -> Result<(), KernelErrorCode> {
         self.0.init(hdr, regions)
@@ -103,16 +103,16 @@ impl<A: Ring2AppCore> Ring2AppCore for HeadlessApp<A> {
     fn end_input_batch(&mut self) {
         self.0.end_input_batch();
     }
-    fn on_key_event(&mut self, ev: KeyEventV2, now_tick: u64, host: &mut Ring2LoopHost<'_>) {
+    fn on_key_event(&mut self, ev: KeyEvent, now_tick: u64, host: &mut Ring2LoopHost<'_>) {
         self.0.on_key_event(ev, now_tick, host);
     }
-    fn on_pointer_event(&mut self, ev: PointerEventV2, now_tick: u64) {
+    fn on_pointer_event(&mut self, ev: PointerEvent, now_tick: u64) {
         self.0.on_pointer_event(ev, now_tick);
     }
     fn on_idle_tick(&mut self, now_tick: u64) -> bool {
         self.0.on_idle_tick(now_tick)
     }
-    fn check_watchdog_rerender(&mut self, hb: &StreamRenderHeartbeatV2) -> Option<u32> {
+    fn check_watchdog_rerender(&mut self, hb: &StreamRenderHeartbeat) -> Option<u32> {
         self.0.check_watchdog_rerender(hb)
     }
     fn run_selfcheck(&mut self, host: &mut Ring2LoopHost<'_>) -> bool {
@@ -139,7 +139,7 @@ impl<A> Ring2RenderSurface for HeadlessApp<A> {
     fn rasterize_band(&self, _ctx: &mut FrameBandContext<'_>) -> usize {
         0
     }
-    fn on_frame_committed(&mut self, hb: &StreamRenderHeartbeatV2, now_tick: u64, frame_seq: u64) {
+    fn on_frame_committed(&mut self, hb: &StreamRenderHeartbeat, now_tick: u64, frame_seq: u64) {
         hb.record_commit(now_tick, frame_seq, 0, 1);
     }
 }
@@ -147,7 +147,7 @@ impl<A> Ring2RenderSurface for HeadlessApp<A> {
 /// Host controller owning the Ring 2 SHM portal, frame counter, and deferred Bug-R2 commit state.
 pub struct Ring2LoopHost<'a> {
     portal: &'a mut Ring2PortalView,
-    hdr: ConsoleShmPortalHeaderV2,
+    hdr: ConsoleShmPortalHeader,
     frame_seq: u64,
     pending_dirty: u16,
     last_fast_status_seq: u32,
@@ -169,7 +169,7 @@ impl<'a> Ring2LoopHost<'a> {
 
     #[inline(always)]
     #[must_use]
-    pub const fn header(&self) -> ConsoleShmPortalHeaderV2 {
+    pub const fn header(&self) -> ConsoleShmPortalHeader {
         self.hdr
     }
 
@@ -221,11 +221,7 @@ impl<'a> Ring2LoopHost<'a> {
     pub fn call_ring1_idl<R>(
         &mut self,
         spec: &IdlCallSpec<'_>,
-        on_reply: impl FnOnce(
-            &ConsoleIpcReplyV2,
-            &ConsoleTypedTableReplyV2,
-            &StreamRenderHeartbeatV2,
-        ) -> R,
+        on_reply: impl FnOnce(&ConsoleIpcReply, &ConsoleTypedTableReply, &StreamRenderHeartbeat) -> R,
     ) -> R {
         self.commit_pending_dirty();
         invoke_ring1_idl(self.portal, spec, on_reply)
@@ -257,13 +253,13 @@ impl<'a> Ring2LoopHost<'a> {
         }
         let stride = self.hdr.fb_stride_pixels as usize;
         let band_h = self.hdr.surface_band_height_px().max(16).min(fb_h);
-        let bg_px = encode_pixel_v2(app.backdrop_color_rgb(), self.hdr.pixel_format);
+        let bg_px = encode_pixel(app.backdrop_color_rgb(), self.hdr.pixel_format);
         self.frame_seq = self.frame_seq.saturating_add(1);
         let mut y = 0u16;
         while y < fb_h {
             let cur_h = band_h.min(fb_h - y);
             let fill_len = usize::from(cur_h).saturating_mul(stride);
-            let band_rect = DirtyRectV2 {
+            let band_rect = DirtyRect {
                 x: 0,
                 y,
                 width: fb_w,

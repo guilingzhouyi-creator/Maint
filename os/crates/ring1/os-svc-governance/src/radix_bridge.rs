@@ -3,7 +3,7 @@
 //! `feature = "alloc-bridge"` so bare-metal `--no-default-features` stays dependency-free).
 //!
 //! - `CompiledUriPrefixPolicy` — `maint_primitives::KleenePrefixPolicy` (`CompactUriRadixTrie`)
-//!   with Forbid-Overrides-Permit semantics and monotonic lowering to Ring 0 `StaticPolicyDescV2`.
+//!   with Forbid-Overrides-Permit semantics and monotonic lowering to Ring 0 `StaticPolicyDesc`.
 //! - `RevocationPrefilter` — `maint_primitives::BinaryFuse8` O(1) revoked-ID / denylist prefilter.
 //! - `AuditInclusionSlab` — `maint_governance_core::FlatMerkleTree` O(log N) RFC 6962 inclusion proofs.
 
@@ -14,12 +14,12 @@ use maint_governance_core::{
 };
 use maint_primitives::{BinaryFuse8, KleenePrefixPolicy, KleeneVerdict, PathStyle};
 use os_abi::error::KernelErrorCode;
-use os_abi::policy_desc::StaticPolicyDescV2;
+use os_abi::policy_desc::StaticPolicyDesc;
 
 use crate::policy_bridge::{GovernanceBridgeError, compile_profile_to_ring0};
 use maint_governance_core::SecurityGovernanceProfileV4;
 
-/// Compiled O(L) Kleene 3-valued URI prefix policy paired with its sealed Ring 0 `StaticPolicyDescV2`.
+/// Compiled O(L) Kleene 3-valued URI prefix policy paired with its sealed Ring 0 `StaticPolicyDesc`.
 #[derive(Debug, Clone)]
 pub struct CompiledUriPrefixPolicy {
     policy: KleenePrefixPolicy,
@@ -35,11 +35,11 @@ impl CompiledUriPrefixPolicy {
     }
 
     /// Compile both a Ring 1 `CompiledUriPrefixPolicy` (`CompactUriRadixTrie`) and a sealed Ring 0
-    /// `StaticPolicyDescV2` from a single `SecurityGovernanceProfileV4` source of truth.
+    /// `StaticPolicyDesc` from a single `SecurityGovernanceProfileV4` source of truth.
     pub fn compile_and_lower(
         profile: &SecurityGovernanceProfileV4,
         next_epoch: u64,
-    ) -> Result<(Self, StaticPolicyDescV2), GovernanceBridgeError> {
+    ) -> Result<(Self, StaticPolicyDesc), GovernanceBridgeError> {
         let (compiled, desc) = compile_profile_to_ring0(profile, next_epoch)?;
         let radix = Self::compile(
             &compiled.profile.protected_uri_prefixes,

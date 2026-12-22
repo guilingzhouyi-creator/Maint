@@ -1,18 +1,18 @@
 //! Bounded dirty-rectangle damage coalescer (`DamageCoalescer`, `0` unsafe, `0` alloc).
 //!
 //! Clips every submitted rect against `(screen_w, screen_h)`, merges overlapping/adjacent
-//! rectangles via `os_abi::display_geom::DirtyRectV2`, and smoothly degrades to bounding-box
+//! rectangles via `os_abi::display_geom::DirtyRect`, and smoothly degrades to bounding-box
 //! union on saturation so every output rectangle is mechanically guaranteed in-bounds.
 
 use os_abi::constants::UI_MAX_DIRTY_RECTS;
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::display_abi::DirtyRect;
 
 /// Zero-heap dirty-rectangle damage coalescer bounded to `N <= UI_MAX_DIRTY_RECTS`.
 #[derive(Debug, Clone, Copy)]
 pub struct DamageCoalescer<const N: usize = UI_MAX_DIRTY_RECTS> {
     screen_w: u16,
     screen_h: u16,
-    rects: [DirtyRectV2; N],
+    rects: [DirtyRect; N],
     len: usize,
     total_merged: u64,
 }
@@ -24,7 +24,7 @@ impl<const N: usize> DamageCoalescer<N> {
         Self {
             screen_w,
             screen_h,
-            rects: [DirtyRectV2 {
+            rects: [DirtyRect {
                 x: 0,
                 y: 0,
                 width: 0,
@@ -54,12 +54,12 @@ impl<const N: usize> DamageCoalescer<N> {
     }
 
     #[must_use]
-    pub fn as_slice(&self) -> &[DirtyRectV2] {
+    pub fn as_slice(&self) -> &[DirtyRect] {
         &self.rects[..self.len]
     }
 
     /// Clip `raw` to screen bounds and coalesce into the pending damage set.
-    pub fn push(&mut self, raw: DirtyRectV2) {
+    pub fn push(&mut self, raw: DirtyRect) {
         let clipped = raw.clip(self.screen_w, self.screen_h);
         if clipped.is_empty() {
             return;
@@ -99,7 +99,7 @@ impl<const N: usize> DamageCoalescer<N> {
     }
 
     /// Drain all pending coalesced dirty rectangles into `out`, returning the count copied.
-    pub fn drain_into(&mut self, out: &mut [DirtyRectV2]) -> usize {
+    pub fn drain_into(&mut self, out: &mut [DirtyRect]) -> usize {
         let take = self.len.min(out.len());
         out[..take].copy_from_slice(&self.rects[..take]);
         self.len = 0;

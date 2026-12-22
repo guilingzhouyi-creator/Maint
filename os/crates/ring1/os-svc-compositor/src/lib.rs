@@ -14,7 +14,7 @@
 
 pub mod clip;
 pub mod color_pipeline;
-pub mod focus_lease;
+pub use os_abi::display::focus_lease;
 pub mod glyph_atlas;
 pub mod pipeline;
 pub mod scene;
@@ -24,7 +24,7 @@ pub use clip::{OcclusionClipper, intersect_rect, subtract_occluder_rect};
 pub use color_pipeline::TrustedColorPipeline;
 pub use glyph_atlas::{
     GLYPH_CHECK, GLYPH_CHEVRON, GLYPH_CROSS, GLYPH_DOT, GLYPH_ELLIPSIS, GLYPH_OS_BADGE,
-    GlyphAtlas8x16, encode_pixel_v2, glyph_8x16,
+    GlyphAtlas8x16, encode_pixel, glyph_8x16,
 };
 pub use pipeline::{
     CompositorEngine, CompositorStatsSnapshot, FocusLeaseTable, RasterGridParams,

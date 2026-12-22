@@ -42,7 +42,7 @@ fn req_u64(value: &JsonValue, key: &'static str) -> Result<u64, ProtoError> {
 
 /// Approval request routed strictly over the supervisor channel (never agent JSON-RPC).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApprovalRequestV2 {
+pub struct ApprovalRequest {
     pub approval_id: u64,
     pub session_badge: u64,
     pub domain_id: u16,
@@ -60,7 +60,7 @@ pub struct ApprovalRequestV2 {
     pub nonce: [u8; 16],
 }
 
-impl ApprovalRequestV2 {
+impl ApprovalRequest {
     pub fn validate(&self) -> Result<(), ProtoError> {
         if self.approval_id == 0
             || self.session_badge == 0
@@ -214,14 +214,14 @@ impl ApprovalDecisionKind {
 
 /// Supervisor decision frame transported only on the approval channel.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApprovalDecisionV2 {
+pub struct ApprovalDecision {
     pub approval_id: u64,
     pub decision: ApprovalDecisionKind,
     pub decision_tick: u64,
     pub approver_badge: u64,
 }
 
-impl ApprovalDecisionV2 {
+impl ApprovalDecision {
     pub fn validate(&self) -> Result<(), ProtoError> {
         if self.approval_id == 0 || self.approver_badge == 0 {
             return Err(ProtoError::ApprovalMalformed("zero id/badge"));
@@ -282,9 +282,9 @@ pub trait ApprovalTransport {
     /// True only when a live authenticated approval channel is actually connected.
     fn is_connected(&self) -> bool;
     /// Submit an approval request to the supervisor channel.
-    fn send_request(&mut self, request: &ApprovalRequestV2) -> Result<(), ProtoError>;
+    fn send_request(&mut self, request: &ApprovalRequest) -> Result<(), ProtoError>;
     /// Poll a pending supervisor decision (never synthesizes an automatic approval).
-    fn poll_decision(&mut self) -> Result<Option<ApprovalDecisionV2>, ProtoError>;
+    fn poll_decision(&mut self) -> Result<Option<ApprovalDecision>, ProtoError>;
     /// Deliver a decision frame on the approval channel.
-    fn send_decision(&mut self, decision: &ApprovalDecisionV2) -> Result<(), ProtoError>;
+    fn send_decision(&mut self, decision: &ApprovalDecision) -> Result<(), ProtoError>;
 }

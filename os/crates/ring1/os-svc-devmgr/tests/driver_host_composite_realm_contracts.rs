@@ -1,15 +1,15 @@
-use os_abi::accel_grant::TimelineFenceV2;
+use os_abi::accel_grant::TimelineFence;
 use os_abi::arch_port::IommuDomainId;
 use os_abi::constants::{
     BUS_KIND_ACPI_PLATFORM, BUS_KIND_PCIE_ECAM, SVC_MATCH_BUS, SVC_MATCH_CLASS, SVC_MATCH_DEVICE,
     SVC_MATCH_VENDOR,
 };
-use os_abi::device_abi::{DeviceDescV2, DriverClassId, DriverMatchRuleV2};
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::device_abi::{DeviceDesc, DriverClassId, DriverMatchRule};
+use os_abi::display_abi::DirtyRect;
 use os_abi::driver_loop::{DriverHostPort, PollBudget};
 use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::ProcessRealm;
-use os_abi::procmgr_abi::{ManagedUnitKind, ProcSpawnRequestV2};
+use os_abi::procmgr_abi::{ManagedUnitKind, ProcSpawnRequest};
 use os_drv_accel::{AccelDriverHost, AccelJobReq};
 use os_drv_block::{BlockDriverHost, DriverBlockIoReq, IsolatedBlockDomain};
 use os_drv_display::{DisplayDamageReq, DisplayDriverHost};
@@ -68,7 +68,7 @@ fn all_five_driver_hosts_implement_unified_napi_driver_host_port() {
     assert!(!blk.handle_irq_or_rearm(1));
     assert!(blk.handle_irq_or_rearm(0));
 
-    let fence = TimelineFenceV2::new(1, 10, 1);
+    let fence = TimelineFence::new(1, 10, 1);
     let mut accel = AccelDriverHost::<16>::new(&fence, 65_536);
     assert!(
         accel
@@ -85,7 +85,7 @@ fn all_five_driver_hosts_implement_unified_napi_driver_host_port() {
     assert!(
         disp.enqueue_damage(DisplayDamageReq {
             revocation_epoch: 1,
-            rect: DirtyRectV2 {
+            rect: DirtyRect {
                 x: 0,
                 y: 0,
                 width: 64,
@@ -119,7 +119,7 @@ fn all_five_driver_hosts_implement_unified_napi_driver_host_port() {
 #[test]
 fn devmgr_rejects_equal_priority_conflict_and_resolves_dfv2_composite() {
     let mut rules = DriverMatchTable::<16>::new();
-    let r_gpu = DriverMatchRuleV2 {
+    let r_gpu = DriverMatchRule {
         rule_id: 1,
         bus_kind: BUS_KIND_PCIE_ECAM,
         class_id: DriverClassId::ACCEL.0,
@@ -128,10 +128,10 @@ fn devmgr_rejects_equal_priority_conflict_and_resolves_dfv2_composite() {
         vendor_id: 0x10DE,
         device_id: 0x2684,
         driver_image_hash_prefix: 0x1001,
-        ..DriverMatchRuleV2::empty()
+        ..DriverMatchRule::empty()
     }
     .seal();
-    let r_conflict = DriverMatchRuleV2 {
+    let r_conflict = DriverMatchRule {
         rule_id: 2,
         bus_kind: BUS_KIND_PCIE_ECAM,
         class_id: DriverClassId::DISPLAY.0,
@@ -140,10 +140,10 @@ fn devmgr_rejects_equal_priority_conflict_and_resolves_dfv2_composite() {
         vendor_id: 0x10DE,
         device_id: 0x2684,
         driver_image_hash_prefix: 0x1002,
-        ..DriverMatchRuleV2::empty()
+        ..DriverMatchRule::empty()
     }
     .seal();
-    let r_power = DriverMatchRuleV2 {
+    let r_power = DriverMatchRule {
         rule_id: 3,
         bus_kind: BUS_KIND_ACPI_PLATFORM,
         class_id: DriverClassId::FIRMWARE_PLATFORM.0,
@@ -151,7 +151,7 @@ fn devmgr_rejects_equal_priority_conflict_and_resolves_dfv2_composite() {
         match_mask: SVC_MATCH_BUS | SVC_MATCH_CLASS,
         class_code: 0x06,
         driver_image_hash_prefix: 0x1003,
-        ..DriverMatchRuleV2::empty()
+        ..DriverMatchRule::empty()
     }
     .seal();
 
@@ -179,19 +179,19 @@ fn devmgr_rejects_equal_priority_conflict_and_resolves_dfv2_composite() {
     };
     assert!(comp.register_spec(spec).is_ok());
 
-    let dev_gpu = DeviceDescV2 {
+    let dev_gpu = DeviceDesc {
         device_uid: 100,
         bus_kind: BUS_KIND_PCIE_ECAM,
         vendor_id: 0x10DE,
         device_id: 0x2684,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
-    let dev_pwr = DeviceDescV2 {
+    let dev_pwr = DeviceDesc {
         device_uid: 200,
         bus_kind: BUS_KIND_ACPI_PLATFORM,
         class_code: 0x06,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
 
@@ -213,7 +213,7 @@ fn devmgr_rejects_equal_priority_conflict_and_resolves_dfv2_composite() {
 #[test]
 fn system_procmgr_rejects_ring0_and_ring2_realms() {
     let mut pm = SystemProcManager::<8>::new();
-    let spawn_req = ProcSpawnRequestV2 {
+    let spawn_req = ProcSpawnRequest {
         unit_kind: ManagedUnitKind::SERVICE.0,
         unit_id: 10,
         domain_id: 20,
@@ -227,7 +227,7 @@ fn system_procmgr_rejects_ring0_and_ring2_realms() {
         prio: 5,
         placement_class: 1,
         policy_epoch: 1,
-        ..ProcSpawnRequestV2::empty()
+        ..ProcSpawnRequest::empty()
     }
     .seal();
     let spec = ManagedUnitSpec {

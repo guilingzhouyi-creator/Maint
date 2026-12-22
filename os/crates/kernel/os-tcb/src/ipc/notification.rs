@@ -1,7 +1,7 @@
 //! Notification object: monotonic signal bitmap with one-shot wait-clear semantics.
 
 use os_abi::error::KernelErrorCode;
-use os_abi::ipc::NotificationDescV2;
+use os_abi::ipc::NotificationDesc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Notification {
@@ -34,7 +34,7 @@ impl Notification {
         })
     }
 
-    pub fn from_desc(desc: &NotificationDescV2) -> Result<Self, KernelErrorCode> {
+    pub fn from_desc(desc: &NotificationDesc) -> Result<Self, KernelErrorCode> {
         desc.validate()?;
         Ok(Self {
             cap_id: desc.cap_id,

@@ -3,15 +3,15 @@
 
 use os_abi::constants::*;
 use os_abi::device_abi::{
-    BusKind, DeviceDescV2, DeviceLifecycleState, DriverBindPlanV2, DriverClassId, DriverMatchRuleV2,
+    BusKind, DeviceDesc, DeviceLifecycleState, DriverBindPlan, DriverClassId, DriverMatchRule,
 };
 use os_abi::driver_loop::{
     DriverControlCmd, DriverDomainLoop, DriverHostPort, DriverLoopState, DriverTickBudget,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::procmgr_abi::{
-    DeviceAdmissionReqV2, DeviceAdmissionVerdictV2, HeartbeatFrameV2, KernelLoopTelemetryV2,
-    ManagedUnitKind, ProcSpawnRequestV2,
+    DeviceAdmissionReq, DeviceAdmissionVerdict, HeartbeatFrame, KernelLoopTelemetry,
+    ManagedUnitKind, ProcSpawnRequest,
 };
 use os_abi::state_machine::{CIRCUIT_FSM, DEVICE_FSM, DRIVER_LOOP_FSM};
 use os_abi::thread_abi::TaskPlacementClass;
@@ -24,7 +24,7 @@ fn open_ids_and_sealed_descriptors_validate_cleanly() {
     assert!(DriverClassId(DRV_CLASS_EXT_BASE + 7).is_external());
     assert!(ManagedUnitKind::DRIVER.is_valid());
 
-    let dev = DeviceDescV2 {
+    let dev = DeviceDesc {
         device_uid: 1,
         bus_kind: BUS_KIND_PCIE_ECAM,
         segment: 0,
@@ -39,7 +39,7 @@ fn open_ids_and_sealed_descriptors_validate_cleanly() {
         bar0_phys: 0xFEB0_0000,
         bar0_len: 4096,
         acs_group_id: 1,
-        ..DeviceDescV2::default()
+        ..DeviceDesc::default()
     }
     .seal();
     assert_eq!(dev.validate(), Ok(()));
@@ -48,7 +48,7 @@ fn open_ids_and_sealed_descriptors_validate_cleanly() {
     tampered.vendor_id ^= 1;
     assert_eq!(tampered.validate(), Err(KernelErrorCode::InvalidCrc));
 
-    let rule = DriverMatchRuleV2 {
+    let rule = DriverMatchRule {
         rule_id: 10,
         class_id: DRV_CLASS_BLOCK,
         bus_kind: BUS_KIND_PCIE_ECAM,
@@ -59,12 +59,12 @@ fn open_ids_and_sealed_descriptors_validate_cleanly() {
         driver_image_hash_prefix: 0xCAFE_BABE_0000_0001,
         priority: 100,
         max_dma_budget_mb: 64,
-        ..DriverMatchRuleV2::default()
+        ..DriverMatchRule::default()
     }
     .seal();
     assert_eq!(rule.validate(), Ok(()));
 
-    let plan = DriverBindPlanV2 {
+    let plan = DriverBindPlan {
         device_uid: 1,
         rule_id: 10,
         class_id: DRV_CLASS_BLOCK,
@@ -75,12 +75,12 @@ fn open_ids_and_sealed_descriptors_validate_cleanly() {
         requested_dma_bytes: 16 * 1024 * 1024,
         bar0_phys: 0xFEB0_0000,
         bar0_len: 4096,
-        ..DriverBindPlanV2::default()
+        ..DriverBindPlan::default()
     }
     .seal();
     assert_eq!(plan.validate(), Ok(()));
 
-    let spawn = ProcSpawnRequestV2 {
+    let spawn = ProcSpawnRequest {
         unit_kind: SVC_UNIT_KIND_DRIVER,
         unit_id: 1,
         domain_id: u32::from(DOMAIN_STORAGE),
@@ -93,12 +93,12 @@ fn open_ids_and_sealed_descriptors_validate_cleanly() {
         prio: 4,
         placement_class: TaskPlacementClass::RtLatencyPinned as u8,
         policy_epoch: 1,
-        ..ProcSpawnRequestV2::default()
+        ..ProcSpawnRequest::default()
     }
     .seal();
     assert_eq!(spawn.validate(), Ok(()));
 
-    let req = DeviceAdmissionReqV2 {
+    let req = DeviceAdmissionReq {
         device_uid: 1,
         rule_id: 10,
         bus_kind: BUS_KIND_PCIE_ECAM,
@@ -106,28 +106,28 @@ fn open_ids_and_sealed_descriptors_validate_cleanly() {
         driver_image_hash_prefix: 0xCAFE_BABE_0000_0001,
         requested_dma_bytes: 16 * 1024 * 1024,
         policy_epoch: 1,
-        ..DeviceAdmissionReqV2::default()
+        ..DeviceAdmissionReq::default()
     }
     .seal();
     assert_eq!(req.validate(), Ok(()));
 
-    let verdict = DeviceAdmissionVerdictV2 {
+    let verdict = DeviceAdmissionVerdict {
         device_uid: 1,
         admitted: 1,
         policy_epoch: 1,
         approved_dma_mb: 64,
         audit_seq: 1,
-        ..DeviceAdmissionVerdictV2::default()
+        ..DeviceAdmissionVerdict::default()
     }
     .seal();
     assert_eq!(verdict.validate(), Ok(()));
     assert!(verdict.is_admitted());
 
-    let tel = KernelLoopTelemetryV2 {
+    let tel = KernelLoopTelemetry {
         ticks_executed: 8,
         active_procs: 3,
         inventory_devs: 2,
-        ..KernelLoopTelemetryV2::default()
+        ..KernelLoopTelemetry::default()
     }
     .seal();
     assert_eq!(tel.validate(), Ok(()));
@@ -202,7 +202,7 @@ impl DriverHostPort for MockDriverHost {
         self.in_flight = 0;
     }
 
-    fn emit_heartbeat(&mut self, frame: HeartbeatFrameV2) {
+    fn emit_heartbeat(&mut self, frame: HeartbeatFrame) {
         assert_eq!(frame.validate(), Ok(()));
         self.heartbeats += 1;
     }
@@ -259,16 +259,16 @@ fn firmware_node_passthrough_grant_dma_window_and_driver_ring_contracts() {
         SVC_PASSTHROUGH_FLAG_PRE_PINNED_IOVA, SVC_PASSTHROUGH_MODE_ZERO_SYSCALL_DOORBELL,
     };
     use os_abi::{
-        BoundDeviceTable, CachePadded, DmaWindowTable, DriverPassthroughGrantV2,
-        FirmwareNodeDescV2, FixedRing, GenHandle, NameBucketIndex128, ServiceChannelDescV2,
-        SlotMask64, inline_prefix4, inline_prefix4_mask,
+        BoundDeviceTable, CachePadded, DmaWindowTable, DriverPassthroughGrant, FirmwareNodeDesc,
+        FixedRing, GenHandle, NameBucketIndex128, ServiceChannelDesc, SlotMask64, inline_prefix4,
+        inline_prefix4_mask,
     };
 
     assert!(ranges_overlap_u64(0x1000, 0x2000, 0x2000, 0x1000));
     assert!(!ranges_overlap_u64(0x1000, 0x1000, 0x2000, 0x1000));
     assert!(ranges_overlap_u64(u64::MAX - 8, 16, 0x1000, 0x1000));
 
-    let fw = FirmwareNodeDescV2 {
+    let fw = FirmwareNodeDesc {
         node_uid: 77,
         node_kind: SVC_FW_NODE_TPM2_TIS,
         flags: SVC_FW_FLAG_READ_ONLY,
@@ -276,7 +276,7 @@ fn firmware_node_passthrough_grant_dma_window_and_driver_ring_contracts() {
         compat_hash: SVC_COMPAT_TPM2_TIS,
         reg_base_phys: 0xFED4_0000,
         reg_len: 0x5000,
-        ..FirmwareNodeDescV2::empty()
+        ..FirmwareNodeDesc::empty()
     }
     .seal();
     assert_eq!(fw.validate(), Ok(()));
@@ -284,7 +284,7 @@ fn firmware_node_passthrough_grant_dma_window_and_driver_ring_contracts() {
     assert_eq!(projected.validate(), Ok(()));
     assert_eq!(projected.device_uid, 77);
 
-    let grant = DriverPassthroughGrantV2 {
+    let grant = DriverPassthroughGrant {
         device_uid: 10,
         domain_id: 500,
         class_id: DRV_CLASS_BLOCK,
@@ -295,7 +295,7 @@ fn firmware_node_passthrough_grant_dma_window_and_driver_ring_contracts() {
         doorbell_page_phys: 0xFEB0_0000,
         fence_page_phys: 0x20_0000,
         dma_budget_bytes: 65536,
-        ..DriverPassthroughGrantV2::empty()
+        ..DriverPassthroughGrant::empty()
     }
     .seal();
     assert_eq!(grant.validate(), Ok(()));
@@ -352,7 +352,7 @@ fn firmware_node_passthrough_grant_dma_window_and_driver_ring_contracts() {
 
     let mut bound = BoundDeviceTable::<u32, 4>::new(0);
     assert_eq!(
-        bound.bind(10, GenHandle::new(1, 1), ServiceChannelDescV2::empty(), 42),
+        bound.bind(10, GenHandle::new(1, 1), ServiceChannelDesc::empty(), 42),
         Ok(0)
     );
     assert_eq!(bound.bound_count(), 1);

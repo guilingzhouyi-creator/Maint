@@ -11,7 +11,7 @@ mod common;
 use common::InMemoryApprovalChannel;
 
 use os_abi::Ring0ClientPort;
-use os_abi::bus_reply::BusReplyHeaderV2;
+use os_abi::bus_reply::BusReplyHeader;
 use os_abi::codec::crc32c_abi;
 use os_abi::constants::{ABI_BUS_REPLY_MAGIC, ABI_VERSION, SVC_PRINCIPAL_AI_AGENT};
 use os_abi::error::KernelErrorCode;
@@ -51,7 +51,7 @@ impl AgentTransport for InMemoryAgentTransport {
     }
 }
 use os_wire_proto::{
-    ApprovalDecisionKind, ApprovalDecisionV2, ApprovalRequestV2, ApprovalTransport, JsonValue,
+    ApprovalDecision, ApprovalDecisionKind, ApprovalRequest, ApprovalTransport, JsonValue,
     MCP_ERR_GOVERNANCE_DENIED, MCP_ERR_NOT_INITIALIZED, MCP_ERR_REQUEST_CANCELLED, ProtoError,
     RPC_ERR_INVALID_PARAMS, parse_json_strict,
 };
@@ -95,7 +95,7 @@ impl Ring0ClientPort for MockKernelPort {
         let domain_id = os_abi::codec::read_u16_le(request, 12);
         let request_id = os_abi::codec::read_u64_le(request, 24);
         let payload = [0xAAu8, 0xBB, 0xCC, 0xDD];
-        let header = BusReplyHeaderV2 {
+        let header = BusReplyHeader {
             magic: ABI_BUS_REPLY_MAGIC,
             abi_version: ABI_VERSION,
             status_code: self.next_status,
@@ -599,7 +599,7 @@ fn approval_channel_isolation_and_real_push_forwarding() {
     assert_eq!(supervisor.pending_request_count(), 1);
 
     // Wrong approver badge rejected at the supervisor channel boundary.
-    let wrong = ApprovalDecisionV2 {
+    let wrong = ApprovalDecision {
         approval_id: 9,
         decision: ApprovalDecisionKind::Approve,
         decision_tick: 1_005,
@@ -608,7 +608,7 @@ fn approval_channel_isolation_and_real_push_forwarding() {
     assert!(supervisor.submit_decision(wrong).is_err());
 
     // Correct badge decision: approved and forwarded via the approval channel port.
-    let decision = ApprovalDecisionV2 {
+    let decision = ApprovalDecision {
         approval_id: 9,
         decision: ApprovalDecisionKind::Approve,
         decision_tick: 1_005,
@@ -627,13 +627,13 @@ fn approval_channel_isolation_and_real_push_forwarding() {
     let first = sink.port().requests[0].clone();
     let mut hdr_buf = [0u8; 64];
     hdr_buf.copy_from_slice(&first[..64]);
-    let hdr = os_abi::bus_frame::BusFrameHeaderV2::from_le_bytes(&hdr_buf);
+    let hdr = os_abi::bus_frame::BusFrameHeader::from_le_bytes(&hdr_buf);
     assert!(hdr.validate_header().is_ok());
     assert_ne!(hdr.flags & os_abi::constants::BUS_FLAG_APPROVAL_CHANNEL, 0);
     assert_eq!(hdr.opcode, os_abi::constants::BUS_OP_ELICITATION_RESPOND);
     assert_eq!(hdr.session_badge, 777);
     assert_eq!(first.len(), 64 + 184);
-    let parsed_elicit = os_abi::bus_payload::ElicitationRespondPayloadV2::parse(&first[64..]);
+    let parsed_elicit = os_abi::bus_payload::ElicitationRespondPayload::parse(&first[64..]);
     assert!(parsed_elicit.is_ok());
     if let Ok(p) = parsed_elicit {
         assert_eq!(p.approval_id, 9);
@@ -641,7 +641,7 @@ fn approval_channel_isolation_and_real_push_forwarding() {
         assert_eq!(p.bound_profile_sha256, [4; 32]);
     }
     // Cancel decision MUST fail closed on elicitation respond instead of sending invalid byte 3.
-    let cancel_dec = ApprovalDecisionV2 {
+    let cancel_dec = ApprovalDecision {
         approval_id: 9,
         decision: ApprovalDecisionKind::Cancel,
         decision_tick: 1_006,
@@ -668,8 +668,7 @@ fn approval_channel_isolation_and_real_push_forwarding() {
     // Trait object usability check.
     let boxed: Box<dyn ApprovalTransport> = Box::new(InMemoryApprovalChannel::new(true));
     assert!(boxed.is_connected());
-    let _ =
-        ApprovalRequestV2::from_json_str(&expect_ok(request.to_json_string(), "request to json"));
+    let _ = ApprovalRequest::from_json_str(&expect_ok(request.to_json_string(), "request to json"));
 }
 
 #[test]

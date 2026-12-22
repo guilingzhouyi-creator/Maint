@@ -6,14 +6,14 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
-use os_abi::accel_grant::AccelQueueGrantV2;
+use os_abi::accel_grant::AccelQueueGrant;
 use os_abi::arch_port::{
     ArchPort, ArchStub, AsidPoolId, FrameId, IommuDomainId, PagePerms, VSpaceId,
 };
-use os_abi::batch_ipc::BatchSqeV2;
-use os_abi::boot::{BootRingTableV2, MemoryMapEntryV2};
-use os_abi::boot_info::KernelBootInfoV2;
-use os_abi::bus_frame::OperationManifestV2;
+use os_abi::batch_ipc::BatchSqe;
+use os_abi::boot::{BootRingTable, MemoryMapEntry};
+use os_abi::boot_info::KernelBootInfo;
+use os_abi::bus_frame::OperationManifest;
 use os_abi::constants::{
     ABI_BOOT_MAGIC, ABI_FAST_IPC_MAGIC, ABI_PAGE_SHIFT_4K, ABI_VERSION, DOMAIN_GOV, DOMAIN_NS,
     DOMAIN_STORAGE, KERN_ARCH_X86_64, KERN_BOOT_FLAG_STRICT_ABI, KERN_BOOT_FLAG_ZERO_PTY,
@@ -23,17 +23,17 @@ use os_abi::constants::{
     OP_STORAGE_READ, SVC_MANIFEST_READ_ONLY, SVC_PRINCIPAL_AI_AGENT, SVC_PRINCIPAL_HUMAN_CLI,
     SVC_TIER_MAX, SVC_TIER_T0_READ_ONLY,
 };
-use os_abi::driver_grant::DriverGrantBundleV2;
+use os_abi::driver_grant::DriverGrantBundle;
 use os_abi::error::KernelErrorCode;
-use os_abi::fast_ipc::FastIpcCapCallV2;
+use os_abi::fast_ipc::FastIpcCapCall;
 use os_abi::lockfree::SeqLockWords;
 use os_abi::native_bus::{
     ApprovalAuthority, FrontendKind, NativePrincipalRole, ObjectId, ObjectVersion,
 };
-use os_abi::policy::{PrincipalCeilingV2, StaticNamespaceBindingV2, StaticUriPrefixV2};
-use os_abi::policy_desc::StaticPolicyDescV2;
-use os_abi::shm_ring::{LocalSpscConsumer, LocalSpscProducer, ShmRingHeaderV2};
-use os_abi::uri::CanonicalUriV2;
+use os_abi::policy::{PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
+use os_abi::policy_desc::StaticPolicyDesc;
+use os_abi::shm_ring::{LocalSpscConsumer, LocalSpscProducer, ShmRingHeader};
+use os_abi::uri::CanonicalUri;
 use os_arch_x86_64::mm::{BuddyFrameAllocator, PerCpuFrameMagazine, PerCpuPcidCache};
 use os_arch_x86_64::{crc32c_gpr, sha256_rfc6962_node_accel};
 use os_console::console::parse_typed_command;
@@ -144,14 +144,14 @@ where
     measure_adaptive_rounds(name, iters, target_max_ns, body)
 }
 
-fn prefix(raw: &str) -> StaticUriPrefixV2 {
-    CanonicalUriV2::from_raw(raw)
-        .and_then(|c| StaticUriPrefixV2::from_canonical(&c))
-        .unwrap_or_else(|_| StaticUriPrefixV2::empty())
+fn prefix(raw: &str) -> StaticUriPrefix {
+    CanonicalUri::from_raw(raw)
+        .and_then(|c| StaticUriPrefix::from_canonical(&c))
+        .unwrap_or_else(|_| StaticUriPrefix::empty())
 }
 
-fn make_boot_policy() -> StaticPolicyDescV2 {
-    let mut desc = StaticPolicyDescV2::zeroed();
+fn make_boot_policy() -> StaticPolicyDesc {
+    let mut desc = StaticPolicyDesc::zeroed();
     desc.profile_id[..5].copy_from_slice(b"bench");
     desc.profile_id_len = 5;
     desc.protected_count = 1;
@@ -159,7 +159,7 @@ fn make_boot_policy() -> StaticPolicyDescV2 {
     desc.allowed_count = 1;
     desc.allowed_mutation_prefixes[0] = prefix("kern.storage://pool");
     desc.binding_count = 1;
-    desc.bindings[0] = StaticNamespaceBindingV2 {
+    desc.bindings[0] = StaticNamespaceBinding {
         mount_prefix: prefix("kern.storage://pool"),
         provider_scheme: prefix("kern.storage://"),
         target_root: prefix("kern.storage://pool"),
@@ -172,7 +172,7 @@ fn make_boot_policy() -> StaticPolicyDescV2 {
         .into_iter()
         .enumerate()
     {
-        desc.ceilings[idx] = PrincipalCeilingV2 {
+        desc.ceilings[idx] = PrincipalCeiling {
             kind,
             max_tier: SVC_TIER_MAX,
             require_elicitation_for_t2: 1,
@@ -188,8 +188,8 @@ fn make_boot_policy() -> StaticPolicyDescV2 {
     desc
 }
 
-fn make_boot_info() -> KernelBootInfoV2 {
-    KernelBootInfoV2 {
+fn make_boot_info() -> KernelBootInfo {
+    KernelBootInfo {
         magic: ABI_BOOT_MAGIC,
         abi_version: ABI_VERSION,
         arch_id: KERN_ARCH_X86_64,
@@ -211,8 +211,8 @@ fn make_boot_info() -> KernelBootInfoV2 {
         root_cnode_guard_bits: 0,
         boot_ring_count: 1,
         entropy_seed: core::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(5)),
-        mem_map_entry_size: core::mem::size_of::<MemoryMapEntryV2>() as u16,
-        boot_ring_entry_size: core::mem::size_of::<BootRingTableV2>() as u16,
+        mem_map_entry_size: core::mem::size_of::<MemoryMapEntry>() as u16,
+        boot_ring_entry_size: core::mem::size_of::<BootRingTable>() as u16,
         reserved1: 0,
         kernel_cmd_ring_phys: 0x7000,
         kernel_cmd_ring_len: 64,
@@ -227,7 +227,7 @@ fn make_boot_info() -> KernelBootInfoV2 {
     .seal_const()
 }
 
-static BENCH_MANIFESTS: [OperationManifestV2; 1] = [OperationManifestV2::new_sealed(
+static BENCH_MANIFESTS: [OperationManifest; 1] = [OperationManifest::new_sealed(
     DOMAIN_STORAGE,
     OP_STORAGE_READ,
     SVC_TIER_T0_READ_ONLY,
@@ -238,7 +238,7 @@ static BENCH_MANIFESTS: [OperationManifestV2; 1] = [OperationManifestV2::new_sea
 )];
 
 const fn build_bench_eytzinger() -> Result<ConstManifestIndex<16>, KernelErrorCode> {
-    let mut entries = [OperationManifestV2::new_sealed(
+    let mut entries = [OperationManifest::new_sealed(
         DOMAIN_STORAGE,
         1,
         SVC_TIER_T0_READ_ONLY,
@@ -256,7 +256,7 @@ const fn build_bench_eytzinger() -> Result<ConstManifestIndex<16>, KernelErrorCo
         } else {
             DOMAIN_STORAGE
         };
-        entries[i] = OperationManifestV2::new_sealed(
+        entries[i] = OperationManifest::new_sealed(
             dom,
             0x0100 + (i as u32),
             SVC_TIER_T0_READ_ONLY,
@@ -284,25 +284,25 @@ pub fn collect_footprints() -> Vec<FootprintCheck> {
             exact_align: Some(32),
         },
         FootprintCheck {
-            name: "FastIpcCapCallV2",
-            actual_bytes: size_of::<FastIpcCapCallV2>(),
-            actual_align: align_of::<FastIpcCapCallV2>(),
+            name: "FastIpcCapCall",
+            actual_bytes: size_of::<FastIpcCapCall>(),
+            actual_align: align_of::<FastIpcCapCall>(),
             exact_bytes: Some(64),
             max_bytes: None,
             exact_align: Some(8),
         },
         FootprintCheck {
-            name: "DriverGrantBundleV2",
-            actual_bytes: size_of::<DriverGrantBundleV2>(),
-            actual_align: align_of::<DriverGrantBundleV2>(),
+            name: "DriverGrantBundle",
+            actual_bytes: size_of::<DriverGrantBundle>(),
+            actual_align: align_of::<DriverGrantBundle>(),
             exact_bytes: Some(96),
             max_bytes: None,
             exact_align: Some(8),
         },
         FootprintCheck {
-            name: "ShmRingHeaderV2",
-            actual_bytes: size_of::<ShmRingHeaderV2>(),
-            actual_align: align_of::<ShmRingHeaderV2>(),
+            name: "ShmRingHeader",
+            actual_bytes: size_of::<ShmRingHeader>(),
+            actual_align: align_of::<ShmRingHeader>(),
             exact_bytes: Some(192),
             max_bytes: None,
             exact_align: Some(64),
@@ -356,17 +356,17 @@ pub fn collect_footprints() -> Vec<FootprintCheck> {
             exact_align: Some(64),
         },
         FootprintCheck {
-            name: "BatchSqeV2",
-            actual_bytes: size_of::<BatchSqeV2>(),
-            actual_align: align_of::<BatchSqeV2>(),
+            name: "BatchSqe",
+            actual_bytes: size_of::<BatchSqe>(),
+            actual_align: align_of::<BatchSqe>(),
             exact_bytes: Some(64),
             max_bytes: None,
             exact_align: Some(64),
         },
         FootprintCheck {
-            name: "AccelQueueGrantV2",
-            actual_bytes: size_of::<AccelQueueGrantV2>(),
-            actual_align: align_of::<AccelQueueGrantV2>(),
+            name: "AccelQueueGrant",
+            actual_bytes: size_of::<AccelQueueGrant>(),
+            actual_align: align_of::<AccelQueueGrant>(),
             exact_bytes: Some(96),
             max_bytes: None,
             exact_align: Some(8),
@@ -388,49 +388,49 @@ pub fn collect_footprints() -> Vec<FootprintCheck> {
             exact_align: Some(32),
         },
         FootprintCheck {
-            name: "ServiceChannelDescV2",
-            actual_bytes: size_of::<os_abi::service_channel::ServiceChannelDescV2>(),
-            actual_align: align_of::<os_abi::service_channel::ServiceChannelDescV2>(),
+            name: "ServiceChannelDesc",
+            actual_bytes: size_of::<os_abi::service_channel::ServiceChannelDesc>(),
+            actual_align: align_of::<os_abi::service_channel::ServiceChannelDesc>(),
             exact_bytes: Some(64),
             max_bytes: None,
             exact_align: Some(64),
         },
         FootprintCheck {
-            name: "FirmwareNodeDescV2",
-            actual_bytes: size_of::<os_abi::firmware_abi::FirmwareNodeDescV2>(),
-            actual_align: align_of::<os_abi::firmware_abi::FirmwareNodeDescV2>(),
+            name: "FirmwareNodeDesc",
+            actual_bytes: size_of::<os_abi::firmware_abi::FirmwareNodeDesc>(),
+            actual_align: align_of::<os_abi::firmware_abi::FirmwareNodeDesc>(),
             exact_bytes: Some(64),
             max_bytes: None,
             exact_align: Some(64),
         },
         FootprintCheck {
-            name: "DriverPassthroughGrantV2",
-            actual_bytes: size_of::<os_abi::passthrough_abi::DriverPassthroughGrantV2>(),
-            actual_align: align_of::<os_abi::passthrough_abi::DriverPassthroughGrantV2>(),
+            name: "DriverPassthroughGrant",
+            actual_bytes: size_of::<os_abi::passthrough_abi::DriverPassthroughGrant>(),
+            actual_align: align_of::<os_abi::passthrough_abi::DriverPassthroughGrant>(),
             exact_bytes: Some(64),
             max_bytes: None,
             exact_align: Some(64),
         },
         FootprintCheck {
-            name: "IdlMessageHeaderV2",
-            actual_bytes: size_of::<os_abi::idl::IdlMessageHeaderV2>(),
-            actual_align: align_of::<os_abi::idl::IdlMessageHeaderV2>(),
+            name: "IdlMessageHeader",
+            actual_bytes: size_of::<os_abi::idl::IdlMessageHeader>(),
+            actual_align: align_of::<os_abi::idl::IdlMessageHeader>(),
             exact_bytes: Some(32),
             max_bytes: None,
             exact_align: Some(8),
         },
         FootprintCheck {
-            name: "BootFramebufferDescV2",
-            actual_bytes: size_of::<os_abi::display_abi::BootFramebufferDescV2>(),
-            actual_align: align_of::<os_abi::display_abi::BootFramebufferDescV2>(),
+            name: "BootFramebufferDesc",
+            actual_bytes: size_of::<os_abi::display_abi::BootFramebufferDesc>(),
+            actual_align: align_of::<os_abi::display_abi::BootFramebufferDesc>(),
             exact_bytes: Some(64),
             max_bytes: None,
             exact_align: Some(8),
         },
         FootprintCheck {
-            name: "KeyEventV2",
-            actual_bytes: size_of::<os_abi::input_abi::KeyEventV2>(),
-            actual_align: align_of::<os_abi::input_abi::KeyEventV2>(),
+            name: "KeyEvent",
+            actual_bytes: size_of::<os_abi::input_abi::KeyEvent>(),
+            actual_align: align_of::<os_abi::input_abi::KeyEvent>(),
             exact_bytes: Some(32),
             max_bytes: None,
             exact_align: Some(8),
@@ -444,73 +444,73 @@ pub fn collect_footprints() -> Vec<FootprintCheck> {
             exact_align: Some(64),
         },
         FootprintCheck {
-            name: "DisplaySurfaceGrantV2",
-            actual_bytes: size_of::<os_abi::display_abi::DisplaySurfaceGrantV2>(),
-            actual_align: align_of::<os_abi::display_abi::DisplaySurfaceGrantV2>(),
+            name: "DisplaySurfaceGrant",
+            actual_bytes: size_of::<os_abi::display_abi::DisplaySurfaceGrant>(),
+            actual_align: align_of::<os_abi::display_abi::DisplaySurfaceGrant>(),
             exact_bytes: Some(64),
             max_bytes: None,
             exact_align: Some(64),
         },
         FootprintCheck {
-            name: "SurfaceLayerDescV2",
-            actual_bytes: size_of::<os_abi::compositor_abi::SurfaceLayerDescV2>(),
-            actual_align: align_of::<os_abi::compositor_abi::SurfaceLayerDescV2>(),
+            name: "SurfaceLayerDesc",
+            actual_bytes: size_of::<os_abi::compositor_abi::SurfaceLayerDesc>(),
+            actual_align: align_of::<os_abi::compositor_abi::SurfaceLayerDesc>(),
             exact_bytes: Some(64),
             max_bytes: None,
             exact_align: Some(64),
         },
         FootprintCheck {
-            name: "ConsoleShmPortalHeaderV2",
-            actual_bytes: size_of::<os_abi::compositor_abi::ConsoleShmPortalHeaderV2>(),
-            actual_align: align_of::<os_abi::compositor_abi::ConsoleShmPortalHeaderV2>(),
+            name: "ConsoleShmPortalHeader",
+            actual_bytes: size_of::<os_abi::compositor_abi::ConsoleShmPortalHeader>(),
+            actual_align: align_of::<os_abi::compositor_abi::ConsoleShmPortalHeader>(),
             exact_bytes: Some(128),
             max_bytes: None,
             exact_align: Some(64),
         },
         FootprintCheck {
-            name: "InitUserProcessDescV2",
-            actual_bytes: size_of::<os_abi::compositor_abi::InitUserProcessDescV2>(),
-            actual_align: align_of::<os_abi::compositor_abi::InitUserProcessDescV2>(),
+            name: "InitUserProcessDesc",
+            actual_bytes: size_of::<os_abi::compositor_abi::InitUserProcessDesc>(),
+            actual_align: align_of::<os_abi::compositor_abi::InitUserProcessDesc>(),
             exact_bytes: Some(128),
             max_bytes: None,
             exact_align: Some(64),
         },
         FootprintCheck {
-            name: "AsyncSqeV2",
-            actual_bytes: size_of::<os_abi::async_abi::AsyncSqeV2>(),
-            actual_align: align_of::<os_abi::async_abi::AsyncSqeV2>(),
+            name: "AsyncSqe",
+            actual_bytes: size_of::<os_abi::async_abi::AsyncSqe>(),
+            actual_align: align_of::<os_abi::async_abi::AsyncSqe>(),
             exact_bytes: Some(64),
             max_bytes: None,
             exact_align: Some(64),
         },
         FootprintCheck {
-            name: "KernelUpcallEventV2",
-            actual_bytes: size_of::<os_abi::upcall_abi::KernelUpcallEventV2>(),
-            actual_align: align_of::<os_abi::upcall_abi::KernelUpcallEventV2>(),
+            name: "KernelUpcallEvent",
+            actual_bytes: size_of::<os_abi::upcall_abi::KernelUpcallEvent>(),
+            actual_align: align_of::<os_abi::upcall_abi::KernelUpcallEvent>(),
             exact_bytes: Some(64),
             max_bytes: None,
             exact_align: Some(64),
         },
         FootprintCheck {
-            name: "UserSessionScopeV2",
-            actual_bytes: size_of::<os_abi::pipeline_abi::UserSessionScopeV2>(),
-            actual_align: align_of::<os_abi::pipeline_abi::UserSessionScopeV2>(),
+            name: "UserSessionScope",
+            actual_bytes: size_of::<os_abi::pipeline_abi::UserSessionScope>(),
+            actual_align: align_of::<os_abi::pipeline_abi::UserSessionScope>(),
             exact_bytes: Some(64),
             max_bytes: None,
             exact_align: Some(64),
         },
         FootprintCheck {
-            name: "StreamChunkHeaderV2",
-            actual_bytes: size_of::<os_abi::stream_abi::StreamChunkHeaderV2>(),
-            actual_align: align_of::<os_abi::stream_abi::StreamChunkHeaderV2>(),
+            name: "StreamChunkHeader",
+            actual_bytes: size_of::<os_abi::stream_abi::StreamChunkHeader>(),
+            actual_align: align_of::<os_abi::stream_abi::StreamChunkHeader>(),
             exact_bytes: Some(64),
             max_bytes: None,
             exact_align: Some(64),
         },
         FootprintCheck {
-            name: "StreamRenderHeartbeatV2",
-            actual_bytes: size_of::<os_abi::stream_abi::StreamRenderHeartbeatV2>(),
-            actual_align: align_of::<os_abi::stream_abi::StreamRenderHeartbeatV2>(),
+            name: "StreamRenderHeartbeat",
+            actual_bytes: size_of::<os_abi::stream_abi::StreamRenderHeartbeat>(),
+            actual_align: align_of::<os_abi::stream_abi::StreamRenderHeartbeat>(),
             exact_bytes: Some(64),
             max_bytes: None,
             exact_align: Some(64),
@@ -532,17 +532,17 @@ pub fn collect_footprints() -> Vec<FootprintCheck> {
             exact_align: Some(4),
         },
         FootprintCheck {
-            name: "ClientPaletteV2",
-            actual_bytes: size_of::<os_abi::color_abi::ClientPaletteV2>(),
-            actual_align: align_of::<os_abi::color_abi::ClientPaletteV2>(),
+            name: "ClientPalette",
+            actual_bytes: size_of::<os_abi::color_abi::ClientPalette>(),
+            actual_align: align_of::<os_abi::color_abi::ClientPalette>(),
             exact_bytes: Some(92),
             max_bytes: None,
             exact_align: Some(4),
         },
         FootprintCheck {
-            name: "TrustedPaletteV2",
-            actual_bytes: size_of::<os_abi::color_abi::TrustedPaletteV2>(),
-            actual_align: align_of::<os_abi::color_abi::TrustedPaletteV2>(),
+            name: "TrustedPalette",
+            actual_bytes: size_of::<os_abi::color_abi::TrustedPalette>(),
+            actual_align: align_of::<os_abi::color_abi::TrustedPalette>(),
             exact_bytes: Some(32),
             max_bytes: None,
             exact_align: Some(4),
@@ -629,7 +629,7 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
         })
         .map_err(|e| format!("install_root_cap: {e:?}"))?;
 
-    let read_call = FastIpcCapCallV2 {
+    let read_call = FastIpcCapCall {
         magic: ABI_FAST_IPC_MAGIC,
         abi_version: ABI_VERSION,
         flags: 0,
@@ -803,7 +803,7 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
     }
 
     // 5. LocalSpsc 1T 64-msg batch (vs 933.25 ns/op Phase 1 regression!)
-    let spsc1 = ShmRingHeaderV2::new(64, 256, 16384);
+    let spsc1 = ShmRingHeader::new(64, 256, 16384);
     let mut prod1 =
         LocalSpscProducer::<64>::new(&spsc1).map_err(|e| format!("spsc1 prod: {e:?}"))?;
     let mut cons1 =
@@ -834,7 +834,7 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
     ));
 
     // 6. LocalSpsc 2T cross-core msg latency (pre-spawned worker -> zero allocs inside timed window!)
-    let spsc2 = ShmRingHeaderV2::new(64, 256, 16384);
+    let spsc2 = ShmRingHeader::new(64, 256, 16384);
     let round_target = AtomicU64::new(0);
     let round_done = AtomicU64::new(0);
     let stop_worker = AtomicBool::new(false);
@@ -977,7 +977,7 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
         KERN_OBJ_NOTIFICATION,
         KERN_CAP_RIGHT_READ | KERN_CAP_RIGHT_WRITE,
     )?;
-    let bundle = DriverGrantBundleV2 {
+    let bundle = DriverGrantBundle {
         magic: 0,
         abi_version: 0,
         pcie_bdf: 0x0100,
@@ -1142,7 +1142,7 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
         .map_err(|e| format!("ns bind: {e:?}"))?;
     }
     let target_uri =
-        CanonicalUriV2::from_raw("kern.dev://nvme/ctrl0/ns1").map_err(|e| format!("uri: {e:?}"))?;
+        CanonicalUri::from_raw("kern.dev://nvme/ctrl0/ns1").map_err(|e| format!("uri: {e:?}"))?;
     out.push(measure_7_rounds(
         "ring0_namespace_table_lookup",
         200_000,

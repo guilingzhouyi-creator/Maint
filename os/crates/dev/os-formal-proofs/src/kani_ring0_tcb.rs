@@ -10,9 +10,9 @@ use os_abi::constants::{
     SVC_PRINCIPAL_AI_AGENT, SVC_TIER_MAX, SVC_TIER_T0_READ_ONLY,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::policy::{PrincipalCeilingV2, StaticNamespaceBindingV2, StaticUriPrefixV2};
-use os_abi::policy_desc::StaticPolicyDescV2;
-use os_abi::uri::CanonicalUriV2;
+use os_abi::policy::{PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
+use os_abi::policy_desc::StaticPolicyDesc;
+use os_abi::uri::CanonicalUri;
 use os_tcb::cspace::{CapEntry, CapSpace, EpochBitmap, NO_CAP};
 use os_tcb::governance::AuditRing;
 use os_tcb::governance::approval::ApprovalQueue;
@@ -251,8 +251,8 @@ impl ArchPort for KaniArch {
 
 /// Zero-loop policy digest/seal stubs for structural TCB anti-downgrade & permit proofs
 /// (avoids copying 2,720-byte `encode_fields()` arrays 15+ times in CBMC while running 100%
-/// of `StaticPolicyDescV2::validate()` structural checks and `check_anti_downgrade()`).
-fn stub_policy_sha256(desc: &StaticPolicyDescV2) -> [u8; 32] {
+/// of `StaticPolicyDesc::validate()` structural checks and `check_anti_downgrade()`).
+fn stub_policy_sha256(desc: &StaticPolicyDesc) -> [u8; 32] {
     let mut out = [0u8; 32];
     out[0..4].copy_from_slice(&desc.default_permit_ttl_secs.to_le_bytes());
     out[4..6].copy_from_slice(&desc.protected_count.to_le_bytes());
@@ -269,12 +269,12 @@ fn stub_policy_sha256(desc: &StaticPolicyDescV2) -> [u8; 32] {
     out
 }
 
-fn stub_policy_seal(desc: &mut StaticPolicyDescV2) {
+fn stub_policy_seal(desc: &mut StaticPolicyDesc) {
     desc.policy_sha256 = stub_policy_sha256(desc);
     desc.crc32c = 0x5EA1_C0DE;
 }
 
-fn stub_policy_verify_seal(desc: &StaticPolicyDescV2) -> Result<(), KernelErrorCode> {
+fn stub_policy_verify_seal(desc: &StaticPolicyDesc) -> Result<(), KernelErrorCode> {
     let expected = stub_policy_sha256(desc);
     if desc.crc32c != 0x5EA1_C0DE
         || u64::from_le_bytes([
@@ -302,7 +302,7 @@ fn stub_policy_verify_seal(desc: &StaticPolicyDescV2) -> Result<(), KernelErrorC
     Ok(())
 }
 
-fn stub_prefix_validate(p: &StaticUriPrefixV2) -> Result<(), KernelErrorCode> {
+fn stub_prefix_validate(p: &StaticUriPrefix) -> Result<(), KernelErrorCode> {
     let len = usize::from(p.len);
     if len == 0 || len > 64 {
         return Err(KernelErrorCode::InvalidUri);
@@ -310,27 +310,27 @@ fn stub_prefix_validate(p: &StaticUriPrefixV2) -> Result<(), KernelErrorCode> {
     Ok(())
 }
 
-const fn const_prefix(raw: &[u8]) -> StaticUriPrefixV2 {
+const fn const_prefix(raw: &[u8]) -> StaticUriPrefix {
     let mut bytes = [0u8; 64];
     let mut i = 0;
     while i < raw.len() {
         bytes[i] = raw[i];
         i += 1;
     }
-    StaticUriPrefixV2 {
+    StaticUriPrefix {
         len: raw.len() as u16,
         bytes,
     }
 }
 
-const P_SYS: StaticUriPrefixV2 = const_prefix(b"vfs://sys");
-const P_SYS_SUB: StaticUriPrefixV2 = const_prefix(b"vfs://sys/x");
-const P_W: StaticUriPrefixV2 = const_prefix(b"vfs://w");
-const P_W_S: StaticUriPrefixV2 = const_prefix(b"vfs://w/s");
-const P_SCHEME: StaticUriPrefixV2 = const_prefix(b"vfs://");
+const P_SYS: StaticUriPrefix = const_prefix(b"vfs://sys");
+const P_SYS_SUB: StaticUriPrefix = const_prefix(b"vfs://sys/x");
+const P_W: StaticUriPrefix = const_prefix(b"vfs://w");
+const P_W_S: StaticUriPrefix = const_prefix(b"vfs://w/s");
+const P_SCHEME: StaticUriPrefix = const_prefix(b"vfs://");
 
-const fn fixed_policy_desc() -> StaticPolicyDescV2 {
-    let mut desc = StaticPolicyDescV2::zeroed();
+const fn fixed_policy_desc() -> StaticPolicyDesc {
+    let mut desc = StaticPolicyDesc::zeroed();
     desc.deny_agent_subprocesses = 1;
     desc.fail_closed_ledger = 1;
     desc.default_permit_ttl_secs = 30;
@@ -344,7 +344,7 @@ const fn fixed_policy_desc() -> StaticPolicyDescV2 {
     desc.allowed_count = 1;
     desc.allowed_mutation_prefixes[0] = P_W;
     desc.ceiling_count = 1;
-    desc.ceilings[0] = PrincipalCeilingV2 {
+    desc.ceilings[0] = PrincipalCeiling {
         kind: SVC_PRINCIPAL_AI_AGENT,
         max_tier: SVC_TIER_MAX,
         require_elicitation_for_t2: 1,
@@ -356,7 +356,7 @@ const fn fixed_policy_desc() -> StaticPolicyDescV2 {
         reserved: 0,
     };
     desc.binding_count = 1;
-    desc.bindings[0] = StaticNamespaceBindingV2 {
+    desc.bindings[0] = StaticNamespaceBinding {
         mount_prefix: P_W,
         provider_scheme: P_SCHEME,
         target_root: P_W,
@@ -367,11 +367,11 @@ const fn fixed_policy_desc() -> StaticPolicyDescV2 {
     desc
 }
 
-const FIXED_POLICY_DESC: StaticPolicyDescV2 = fixed_policy_desc();
+const FIXED_POLICY_DESC: StaticPolicyDesc = fixed_policy_desc();
 
 #[kani::proof]
 #[kani::unwind(4)]
-fn kani_untyped_retype_conservation_v2() {
+fn kani_untyped_retype_conservation() {
     let pages: u8 = kani::any();
     kani::assume(pages >= 1 && pages <= 8);
     let req_pages: u8 = kani::any();
@@ -400,7 +400,7 @@ fn kani_untyped_retype_conservation_v2() {
 
 #[kani::proof]
 #[kani::unwind(6)]
-fn kani_cspace_rights_monotonic_owner_isolation_v2() {
+fn kani_cspace_rights_monotonic_owner_isolation() {
     let Some(all) = rights_mask_allowed_for_kind(KERN_OBJ_UNTYPED) else {
         return;
     };
@@ -493,9 +493,9 @@ fn kani_cspace_clunk_generation_aba_retirement_u32_max() {
 
 #[kani::proof]
 #[kani::unwind(16)]
-#[kani::stub(os_abi::policy::StaticUriPrefixV2::validate, stub_prefix_validate)]
-fn kani_namespace_rfork_attenuation_v2() {
-    let Ok(target) = CanonicalUriV2::from_canonical_bytes(b"vfs://w/s/a") else {
+#[kani::stub(os_abi::policy::StaticUriPrefix::validate, stub_prefix_validate)]
+fn kani_namespace_rfork_attenuation() {
+    let Ok(target) = CanonicalUri::from_canonical_bytes(b"vfs://w/s/a") else {
         return;
     };
     let read = kani::any::<bool>();
@@ -531,7 +531,7 @@ fn kani_namespace_rfork_attenuation_v2() {
 
 #[kani::proof]
 #[kani::unwind(8)]
-fn kani_budget_charge_checked_add_v2() {
+fn kani_budget_charge_checked_add() {
     let max_bytes: u64 = kani::any();
     let bytes: u64 = kani::any();
     let mut budget = BudgetContext {
@@ -577,7 +577,7 @@ fn kani_budget_charge_checked_add_v2() {
 #[kani::proof]
 #[kani::unwind(24)]
 #[kani::stub(os_abi::crypto::domain_hash, stub_domain_hash)]
-fn kani_approval_state_machine_binding_v2() {
+fn kani_approval_state_machine_binding() {
     let mut arch = KaniArch;
     let mut queue: ApprovalQueue<2> = ApprovalQueue::new(9);
     let ttl: u64 = kani::any();
@@ -658,22 +658,22 @@ fn kani_approval_state_machine_binding_v2() {
 
 #[kani::proof]
 #[kani::unwind(16)]
-#[kani::stub(os_abi::policy::StaticUriPrefixV2::validate, stub_prefix_validate)]
+#[kani::stub(os_abi::policy::StaticUriPrefix::validate, stub_prefix_validate)]
 #[kani::stub(
-    os_abi::policy_desc::StaticPolicyDescV2::compute_policy_sha256,
+    os_abi::policy_desc::StaticPolicyDesc::compute_policy_sha256,
     stub_policy_sha256
 )]
-#[kani::stub(os_abi::policy_desc::StaticPolicyDescV2::seal, stub_policy_seal)]
+#[kani::stub(os_abi::policy_desc::StaticPolicyDesc::seal, stub_policy_seal)]
 #[kani::stub(
-    os_abi::policy_desc::StaticPolicyDescV2::verify_seal,
+    os_abi::policy_desc::StaticPolicyDesc::verify_seal,
     stub_policy_verify_seal
 )]
 #[kani::stub(os_abi::crypto::domain_hash, stub_domain_hash)]
-fn kani_permit_linear_consume_epoch_v2() {
+fn kani_permit_linear_consume_epoch() {
     let Ok(policy) = PolicyState::from_desc(FIXED_POLICY_DESC, 1) else {
         return;
     };
-    let Ok(uri) = CanonicalUriV2::from_canonical_bytes(b"vfs://w/a") else {
+    let Ok(uri) = CanonicalUri::from_canonical_bytes(b"vfs://w/a") else {
         return;
     };
     let dry_run: bool = kani::any();
@@ -758,17 +758,17 @@ fn kani_permit_linear_consume_epoch_v2() {
 
 #[kani::proof]
 #[kani::unwind(16)]
-#[kani::stub(os_abi::policy::StaticUriPrefixV2::validate, stub_prefix_validate)]
+#[kani::stub(os_abi::policy::StaticUriPrefix::validate, stub_prefix_validate)]
 #[kani::stub(
-    os_abi::policy_desc::StaticPolicyDescV2::compute_policy_sha256,
+    os_abi::policy_desc::StaticPolicyDesc::compute_policy_sha256,
     stub_policy_sha256
 )]
-#[kani::stub(os_abi::policy_desc::StaticPolicyDescV2::seal, stub_policy_seal)]
+#[kani::stub(os_abi::policy_desc::StaticPolicyDesc::seal, stub_policy_seal)]
 #[kani::stub(
-    os_abi::policy_desc::StaticPolicyDescV2::verify_seal,
+    os_abi::policy_desc::StaticPolicyDesc::verify_seal,
     stub_policy_verify_seal
 )]
-fn kani_policy_anti_downgrade_partial_order_v2() {
+fn kani_policy_anti_downgrade_partial_order() {
     let Ok(state) = PolicyState::from_desc(FIXED_POLICY_DESC, 1) else {
         return;
     };
@@ -797,7 +797,7 @@ fn kani_policy_anti_downgrade_partial_order_v2() {
 
 #[kani::proof]
 #[kani::unwind(36)]
-fn kani_audit_ring_hash_chain_v2() {
+fn kani_audit_ring_hash_chain() {
     let decision: u8 = kani::any();
     let error_code: u16 = 0;
     let mut ring: AuditRing<4> = AuditRing::new([0xAB; 32]);
@@ -822,7 +822,7 @@ fn kani_audit_ring_hash_chain_v2() {
 #[kani::proof]
 #[kani::unwind(24)]
 #[kani::stub(os_abi::crypto::domain_hash, stub_domain_hash)]
-fn kani_approval_reclamation_never_evicts_pending_v2() {
+fn kani_approval_reclamation_never_evicts_pending() {
     let mut arch = KaniArch;
     let mut queue: ApprovalQueue<2> = ApprovalQueue::with_retention_ticks(9, 4);
     let Ok(r1) = queue.request(
@@ -845,9 +845,9 @@ fn kani_approval_reclamation_never_evicts_pending_v2() {
 
 #[kani::proof]
 #[kani::unwind(16)]
-#[kani::stub(os_abi::policy::StaticUriPrefixV2::validate, stub_prefix_validate)]
-fn kani_namespace_rfork_deny_shadow_no_escalation_v2() {
-    let Ok(secret_file) = CanonicalUriV2::from_canonical_bytes(b"vfs://w/s/k") else {
+#[kani::stub(os_abi::policy::StaticUriPrefix::validate, stub_prefix_validate)]
+fn kani_namespace_rfork_deny_shadow_no_escalation() {
+    let Ok(secret_file) = CanonicalUri::from_canonical_bytes(b"vfs://w/s/k") else {
         return;
     };
     let mut ns: NamespaceTable<2> = NamespaceTable::new(1, 1);
@@ -874,7 +874,7 @@ fn kani_namespace_rfork_deny_shadow_no_escalation_v2() {
 
 #[kani::proof]
 #[kani::unwind(24)]
-fn kani_audit_ring_post_wrap_chain_v2() {
+fn kani_audit_ring_post_wrap_chain() {
     let mut ring: AuditRing<1> = AuditRing::new([0x55; 32]);
     assert!(ring.append(1, 100, 1, 0, 1, [0; 16], [7; 16]).is_ok());
     // Fail-closed backpressure before Ring 1 drains unsealed entries.
@@ -896,7 +896,7 @@ fn kani_audit_ring_post_wrap_chain_v2() {
 
 #[kani::proof]
 #[kani::unwind(16)]
-fn kani_vspace_pending_flush_blocks_remap_v2() {
+fn kani_vspace_pending_flush_blocks_remap() {
     struct FailTlbArch {
         fail_tlb: bool,
     }
@@ -1154,7 +1154,7 @@ fn kani_receipt_table_idempotency_and_unconfirmed_preservation() {
 #[kani::stub(os_abi::codec::crc32c_update, stub_crc32c_update)]
 fn kani_iommu_thunderclap_subpage_acs_and_pending_flush() {
     use os_abi::constants::{ABI_IOMMU_MAP_MAGIC, ABI_VERSION, KERN_PAGE_PERM_READ};
-    use os_abi::dma_nvme::IommuMapDescV2;
+    use os_abi::dma_nvme::IommuMapDesc;
     use os_tcb::objects::IommuDomain;
 
     struct IommuArch {
@@ -1235,7 +1235,7 @@ fn kani_iommu_thunderclap_subpage_acs_and_pending_flush() {
         IommuDomain::new(IommuDomainId(1), 1, IommuArch { fail_inv: true });
     let subpage_offset: u64 = kani::any();
     kani::assume(subpage_offset > 0 && subpage_offset < 4096);
-    let mut bad = IommuMapDescV2 {
+    let mut bad = IommuMapDesc {
         magic: ABI_IOMMU_MAP_MAGIC,
         abi_version: ABI_VERSION,
         flags: 0,
@@ -1253,14 +1253,14 @@ fn kani_iommu_thunderclap_subpage_acs_and_pending_flush() {
         crc32c: 0,
         reserved3: 0,
     };
-    bad = IommuMapDescV2::from_le_bytes(&bad.to_le_bytes());
+    bad = IommuMapDesc::from_le_bytes(&bad.to_le_bytes());
     assert_eq!(dom.map(&bad), Err(KernelErrorCode::InvalidField));
 
-    let mut good = IommuMapDescV2 {
+    let mut good = IommuMapDesc {
         iova: 0x2000,
         ..bad
     };
-    good = IommuMapDescV2::from_le_bytes(&good.to_le_bytes());
+    good = IommuMapDesc::from_le_bytes(&good.to_le_bytes());
     assert_eq!(dom.map_with_acs_group(&good, 7), Ok(()));
     let other_group: u16 = kani::any();
     kani::assume(other_group != 0 && other_group != 7);
@@ -1358,7 +1358,7 @@ fn kani_intrusive_cdt_acyclic_and_complete_revocation() {
 #[kani::stub(os_abi::codec::crc32c_abi, stub_crc32c_abi)]
 #[kani::stub(os_abi::codec::crc32c_update, stub_crc32c_update)]
 fn kani_boot_handoff_page0_clip_and_elf_wx() {
-    use os_abi::boot::MemoryMapEntryV2;
+    use os_abi::boot::MemoryMapEntry;
     use os_abi::boot_handoff::{
         BOOT_NULL_PAGE_BYTES, ELF_PF_R, ELF_PF_W, ELF_PF_X, ElfSegmentDesc, normalize_memory_map,
         validate_elf_wx_segments,
@@ -1367,7 +1367,7 @@ fn kani_boot_handoff_page0_clip_and_elf_wx() {
 
     let raw_len: u64 = kani::any();
     kani::assume(raw_len >= 0x2000 && raw_len <= 0x10_0000 && raw_len.is_multiple_of(4096));
-    let mut e0 = MemoryMapEntryV2 {
+    let mut e0 = MemoryMapEntry {
         base_phys: 0,
         len_bytes: raw_len,
         mem_type: KERN_MEM_TYPE_USABLE,
@@ -1376,7 +1376,7 @@ fn kani_boot_handoff_page0_clip_and_elf_wx() {
         entry_crc32c: 0,
         reserved1: [0; 24],
     };
-    e0 = MemoryMapEntryV2::from_le_bytes(&e0.to_le_bytes());
+    e0 = MemoryMapEntry::from_le_bytes(&e0.to_le_bytes());
     let mut out = [e0; 2];
     if let Ok(n) = normalize_memory_map(&[e0], &mut out) {
         assert_eq!(n, 1);
@@ -1531,9 +1531,9 @@ fn kani_cnode_soa_bitset_zero_aba() {
 #[kani::stub(os_abi::codec::crc32c_const, stub_crc32c_abi)]
 #[kani::stub(os_abi::codec::crc32c_abi, stub_crc32c_abi)]
 fn kani_local_spsc_bounds_and_commit() {
-    use os_abi::shm_ring::{LocalSpscConsumer, LocalSpscProducer, ShmRingHeaderV2};
+    use os_abi::shm_ring::{LocalSpscConsumer, LocalSpscProducer, ShmRingHeader};
 
-    let ring = ShmRingHeaderV2::new(4, 64, 512);
+    let ring = ShmRingHeader::new(4, 64, 512);
     let Ok(mut prod) = LocalSpscProducer::<4>::new(&ring) else {
         return;
     };
@@ -1585,7 +1585,7 @@ fn kani_driver_authority_acs_exclusivity() {
         KERN_CAP_RIGHT_WRITE, KERN_OBJ_DEVICE, KERN_OBJ_IOMMU_DOMAIN, KERN_OBJ_IRQ_HANDLER,
         KERN_OBJ_NOTIFICATION, KERN_OBJ_SHM_RING,
     };
-    use os_abi::driver_grant::DriverGrantBundleV2;
+    use os_abi::driver_grant::DriverGrantBundle;
     use os_tcb::objects::DriverAuthorityTable;
 
     let mut cs: CapSpace<12, 12> = CapSpace::new();
@@ -1642,7 +1642,7 @@ fn kani_driver_authority_acs_exclusivity() {
     };
     let shared_acs: u16 = kani::any();
     kani::assume(shared_acs >= 1);
-    let mut d1 = DriverGrantBundleV2 {
+    let mut d1 = DriverGrantBundle {
         magic: os_abi::ABI_DRIVER_GRANT_MAGIC,
         abi_version: os_abi::ABI_VERSION,
         pcie_bdf: 0x0100,
@@ -1669,7 +1669,7 @@ fn kani_driver_authority_acs_exclusivity() {
         bundle_crc32c: 0,
     };
     d1.bundle_crc32c = stub_crc32c_abi(&d1.to_le_bytes_unsealed());
-    let mut d2 = DriverGrantBundleV2 {
+    let mut d2 = DriverGrantBundle {
         pcie_bdf: 0x0200,
         driver_domain_id: 20,
         irq_line: 33,
@@ -1698,9 +1698,9 @@ fn kani_driver_authority_acs_exclusivity() {
 
 #[kani::proof]
 #[kani::unwind(8)]
-fn kani_preauth_epoch_killswitch_and_fixedbuf_bounds_v2() {
+fn kani_preauth_epoch_killswitch_and_fixedbuf_bounds() {
     use os_abi::batch_ipc::{
-        FIXED_BUF_FLAG_PINNED, FIXED_BUF_FLAG_READ, FIXED_BUF_FLAG_WRITE, FixedBufDescV2,
+        FIXED_BUF_FLAG_PINNED, FIXED_BUF_FLAG_READ, FIXED_BUF_FLAG_WRITE, FixedBufDesc,
     };
     use os_abi::constants::{KERN_CAP_RIGHT_READ, KERN_CAP_RIGHT_WRITE, KERN_OBJ_FRAME};
     use os_tcb::objects::FixedBufTable;
@@ -1742,7 +1742,7 @@ fn kani_preauth_epoch_killswitch_and_fixedbuf_bounds_v2() {
         return;
     };
     let mut fbs: FixedBufTable<4> = FixedBufTable::new();
-    let desc = FixedBufDescV2 {
+    let desc = FixedBufDesc {
         base_vaddr: 0x1000_0000,
         len_bytes: 8192,
         owner_domain_id: 7,
@@ -1781,7 +1781,7 @@ fn kani_preauth_epoch_killswitch_and_fixedbuf_bounds_v2() {
 
 #[kani::proof]
 #[kani::unwind(10)]
-fn kani_mm_commit_strict_zero_overcommit_v2() {
+fn kani_mm_commit_strict_zero_overcommit() {
     use os_abi::constants::{KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE};
     use os_tcb::mm::{CommitPolicy, MemoryClass, MemoryCommitController};
 
@@ -1828,7 +1828,7 @@ fn kani_mm_commit_strict_zero_overcommit_v2() {
 
 #[kani::proof]
 #[kani::unwind(10)]
-fn kani_eevdf_pick_bounds_and_monotonic_min_vruntime_v2() {
+fn kani_eevdf_pick_bounds_and_monotonic_min_vruntime() {
     use os_tcb::sched::EevdfRunQueue;
 
     let nice_a: u8 = kani::any();
@@ -1912,13 +1912,12 @@ fn kani_gen_slot_pool_zero_aba_retirement() {
 fn kani_hybrid_smp_placement_respects_affinity_and_p_core_isolation() {
     use os_abi::thread_abi::TaskPlacementClass;
     use os_abi::topology::{
-        CPU_CORE_FLAG_ONLINE, CoreTopologyTable, CpuCoreClass, CpuCoreDescV2,
-        FULL_CORE_CAPACITY_1024,
+        CPU_CORE_FLAG_ONLINE, CoreTopologyTable, CpuCoreClass, CpuCoreDesc, FULL_CORE_CAPACITY_1024,
     };
     use os_tcb::sched::TopologySmpScheduler;
 
     let mut topo: CoreTopologyTable<4> = CoreTopologyTable::new();
-    let _ = topo.register_core(CpuCoreDescV2 {
+    let _ = topo.register_core(CpuCoreDesc {
         logical_id: 0,
         flags: CPU_CORE_FLAG_ONLINE,
         hw_cpu_id: 0,
@@ -1929,7 +1928,7 @@ fn kani_hybrid_smp_placement_respects_affinity_and_p_core_isolation() {
         capacity_1024: FULL_CORE_CAPACITY_1024,
         efficiency_1024: 700,
     });
-    let _ = topo.register_core(CpuCoreDescV2 {
+    let _ = topo.register_core(CpuCoreDesc {
         logical_id: 1,
         flags: CPU_CORE_FLAG_ONLINE,
         hw_cpu_id: 1,
@@ -1940,7 +1939,7 @@ fn kani_hybrid_smp_placement_respects_affinity_and_p_core_isolation() {
         capacity_1024: 576,
         efficiency_1024: 920,
     });
-    let _ = topo.register_core(CpuCoreDescV2 {
+    let _ = topo.register_core(CpuCoreDesc {
         logical_id: 2,
         flags: CPU_CORE_FLAG_ONLINE,
         hw_cpu_id: 2,
@@ -2016,14 +2015,14 @@ fn kani_eevdf_capacity_scaling_monotonic_zero_div() {
 #[kani::stub(os_abi::codec::crc32c_const, stub_crc32c_abi)]
 #[kani::stub(os_abi::codec::crc32c_update_const, stub_crc32c_update)]
 fn kani_teardown_cascade_quarantines_drivers_and_accel() {
-    use os_abi::accel_grant::AccelQueueGrantV2;
+    use os_abi::accel_grant::AccelQueueGrant;
     use os_abi::arch_port::ArchStub;
     use os_abi::constants::{
         ABI_ACCEL_GRANT_MAGIC, ABI_DRIVER_GRANT_MAGIC, ABI_VERSION, KERN_CAP_FLAG_LIVE,
         KERN_OBJ_DEVICE, KERN_OBJ_FRAME, KERN_OBJ_IOMMU_DOMAIN, KERN_OBJ_IRQ_HANDLER,
         KERN_OBJ_NOTIFICATION, KERN_OBJ_SHM_RING,
     };
-    use os_abi::driver_grant::DriverGrantBundleV2;
+    use os_abi::driver_grant::DriverGrantBundle;
     use os_tcb::cspace::{CapEntry, CapSpace};
     use os_tcb::mm::{CommitPolicy, MemoryCommitController};
     use os_tcb::objects::{AccelAuthorityTable, DriverAuthorityTable, FixedBufTable};
@@ -2078,7 +2077,7 @@ fn kani_teardown_cascade_quarantines_drivers_and_accel() {
     let mut accel = AccelAuthorityTable::<1>::new();
     let mut arch = ArchStub;
 
-    let dgrant = DriverGrantBundleV2 {
+    let dgrant = DriverGrantBundle {
         magic: ABI_DRIVER_GRANT_MAGIC,
         abi_version: ABI_VERSION,
         pcie_bdf: 0x0010,
@@ -2107,7 +2106,7 @@ fn kani_teardown_cascade_quarantines_drivers_and_accel() {
     .new_sealed();
     assert!(drivers.register_driver(&dgrant, 0, &cspace, &[]).is_ok());
 
-    let agrant = AccelQueueGrantV2 {
+    let agrant = AccelQueueGrant {
         magic: ABI_ACCEL_GRANT_MAGIC,
         abi_version: ABI_VERSION,
         pcie_bdf: 0x0020,
@@ -2188,26 +2187,26 @@ fn kani_teardown_cascade_quarantines_drivers_and_accel() {
 )]
 fn kani_device_inventory_bdf_uniqueness_and_seal() {
     use os_abi::constants::BUS_KIND_PCIE_ECAM;
-    use os_abi::device_abi::DeviceDescV2;
+    use os_abi::device_abi::DeviceDesc;
     use os_abi::error::KernelErrorCode;
     use os_tcb::objects::DeviceInventoryTable;
 
     let bdf: u32 = kani::any();
     kani::assume(bdf <= 0xFFFF);
     let mut inv = DeviceInventoryTable::<4>::new();
-    let d1 = DeviceDescV2 {
+    let d1 = DeviceDesc {
         device_uid: 1,
         bus_kind: BUS_KIND_PCIE_ECAM,
         bus_addr_bdf: bdf,
-        ..DeviceDescV2::default()
+        ..DeviceDesc::default()
     }
     .seal();
     assert!(inv.register_boot_device(d1).is_ok());
-    let dup = DeviceDescV2 {
+    let dup = DeviceDesc {
         device_uid: 2,
         bus_kind: BUS_KIND_PCIE_ECAM,
         bus_addr_bdf: bdf,
-        ..DeviceDescV2::default()
+        ..DeviceDesc::default()
     }
     .seal();
     assert_eq!(
@@ -2215,11 +2214,11 @@ fn kani_device_inventory_bdf_uniqueness_and_seal() {
         Err(KernelErrorCode::ProviderConflict)
     );
     inv.seal_boot_inventory();
-    let d3 = DeviceDescV2 {
+    let d3 = DeviceDesc {
         device_uid: 3,
         bus_kind: BUS_KIND_PCIE_ECAM,
         bus_addr_bdf: bdf ^ 1,
-        ..DeviceDescV2::default()
+        ..DeviceDesc::default()
     }
     .seal();
     assert_eq!(
@@ -2233,7 +2232,7 @@ fn kani_device_inventory_bdf_uniqueness_and_seal() {
 #[kani::stub(os_abi::codec::crc32c_abi, stub_crc32c_abi)]
 fn kani_passthrough_grant_admission_and_owner_revoke() {
     use os_abi::device_abi::DriverClassId;
-    use os_abi::driver_ports::DeviceAdmissionVerdictV2;
+    use os_abi::driver_ports::DeviceAdmissionVerdict;
     use os_abi::error::KernelErrorCode;
     use os_abi::passthrough_abi::PassthroughMode;
     use os_tcb::cspace::CapSpace;
@@ -2253,13 +2252,13 @@ fn kani_passthrough_grant_admission_and_owner_revoke() {
         admitted <= 1 && v_epoch >= 1 && v_epoch <= 4 && active_epoch >= 1 && active_epoch <= 4,
     );
 
-    let verdict = DeviceAdmissionVerdictV2 {
+    let verdict = DeviceAdmissionVerdict {
         admitted,
         policy_epoch: v_epoch,
         device_uid: 90,
         approved_dma_mb: 8,
         audit_seq: 1,
-        ..DeviceAdmissionVerdictV2::empty()
+        ..DeviceAdmissionVerdict::empty()
     }
     .seal();
     let mut pt = DriverPassthroughTable::<2>::new();
@@ -2345,7 +2344,7 @@ fn kani_passthrough_grant_admission_and_owner_revoke() {
 fn kani_firmware_inventory_boot_seal_immutable() {
     use os_abi::constants::{ACPI_SIG_TPM2, SVC_FW_NODE_TPM2_TIS};
     use os_abi::error::KernelErrorCode;
-    use os_abi::firmware_abi::FirmwareNodeDescV2;
+    use os_abi::firmware_abi::FirmwareNodeDesc;
     use os_tcb::objects::FirmwareInventoryTable;
 
     let uid1: u32 = kani::any();
@@ -2353,11 +2352,11 @@ fn kani_firmware_inventory_boot_seal_immutable() {
     kani::assume(uid1 >= 1 && uid1 <= 16 && uid2 >= 1 && uid2 <= 16 && uid1 != uid2);
 
     let mut fw = FirmwareInventoryTable::<4>::new();
-    let n1 = FirmwareNodeDescV2 {
+    let n1 = FirmwareNodeDesc {
         node_uid: uid1,
         node_kind: SVC_FW_NODE_TPM2_TIS,
         acpi_sig: *ACPI_SIG_TPM2,
-        ..FirmwareNodeDescV2::empty()
+        ..FirmwareNodeDesc::empty()
     }
     .seal();
     assert!(fw.register_boot_node(n1).is_ok());
@@ -2365,11 +2364,11 @@ fn kani_firmware_inventory_boot_seal_immutable() {
     fw.seal_boot_firmware();
     assert!(fw.is_boot_sealed());
 
-    let n2 = FirmwareNodeDescV2 {
+    let n2 = FirmwareNodeDesc {
         node_uid: uid2,
         node_kind: SVC_FW_NODE_TPM2_TIS,
         acpi_sig: *ACPI_SIG_TPM2,
-        ..FirmwareNodeDescV2::empty()
+        ..FirmwareNodeDesc::empty()
     }
     .seal();
     assert_eq!(

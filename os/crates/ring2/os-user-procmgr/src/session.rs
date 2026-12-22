@@ -2,13 +2,13 @@
 //! `#![forbid(unsafe_code)]`, zero heap, hot/cold SoA lookup).
 //!
 //! Enforces monotonic capability attenuation: every Ring 2 job spawned inside a session
-//! MUST stay strictly within the session's sealed `UserSessionScopeV2` (`tier <= max_tier`,
+//! MUST stay strictly within the session's sealed `UserSessionScope` (`tier <= max_tier`,
 //! `rights <= max_rights_mask`, memory & concurrency quotas).
 
 use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::constants::SVC_MAX_USER_SESSIONS;
 use os_abi::error::KernelErrorCode;
-use os_abi::pipeline_abi::UserSessionScopeV2;
+use os_abi::pipeline_abi::UserSessionScope;
 
 /// Fixed-capacity Ring 2 user session registry (`1 <= N <= 64`, 0 heap).
 #[repr(C, align(64))]
@@ -17,7 +17,7 @@ pub struct UserSessionTable<const N: usize = SVC_MAX_USER_SESSIONS> {
     active_mask: u64,
     hot_session_ids: [u32; N],
     hot_badges: [u64; N],
-    scopes: [UserSessionScopeV2; N],
+    scopes: [UserSessionScope; N],
     used_mem_pages: [u64; N],
     active_job_counts: [u16; N],
 }
@@ -41,7 +41,7 @@ impl<const N: usize> UserSessionTable<N> {
             active_mask: 0,
             hot_session_ids: [0u32; N],
             hot_badges: [0u64; N],
-            scopes: [const { UserSessionScopeV2::empty() }; N],
+            scopes: [const { UserSessionScope::empty() }; N],
             used_mem_pages: [0u64; N],
             active_job_counts: [0u16; N],
         }
@@ -67,11 +67,8 @@ impl<const N: usize> UserSessionTable<N> {
         None
     }
 
-    /// Register a sealed [`UserSessionScopeV2`] (rejects duplicate session IDs or badges).
-    pub fn register_session(
-        &mut self,
-        scope: UserSessionScopeV2,
-    ) -> Result<usize, KernelErrorCode> {
+    /// Register a sealed [`UserSessionScope`] (rejects duplicate session IDs or badges).
+    pub fn register_session(&mut self, scope: UserSessionScope) -> Result<usize, KernelErrorCode> {
         scope.validate()?;
         let mut mask = self.active_mask;
         while mask != 0 {
@@ -105,14 +102,14 @@ impl<const N: usize> UserSessionTable<N> {
         self.active_mask &= !(1u64 << slot);
         self.hot_session_ids[slot] = 0;
         self.hot_badges[slot] = 0;
-        self.scopes[slot] = UserSessionScopeV2::empty();
+        self.scopes[slot] = UserSessionScope::empty();
         self.used_mem_pages[slot] = 0;
         self.active_job_counts[slot] = 0;
         Ok(())
     }
 
     #[must_use]
-    pub fn scope(&self, session_id: u32) -> Option<&UserSessionScopeV2> {
+    pub fn scope(&self, session_id: u32) -> Option<&UserSessionScope> {
         let slot = self.find_slot(session_id)?;
         Some(&self.scopes[slot])
     }

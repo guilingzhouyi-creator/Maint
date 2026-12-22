@@ -2,7 +2,7 @@
 
 use os_abi::async_abi::{
     ASYNC_CQE_FLAG_CANCELLED, ASYNC_SQE_FLAG_CANCEL_ON_EPOCH, ASYNC_SQE_FLAG_DOORBELL_COALESCE,
-    AsyncCqeV2, AsyncEventKind, AsyncPriorityClass, AsyncSqeV2,
+    AsyncCqe, AsyncEventKind, AsyncPriorityClass, AsyncSqe,
 };
 use os_abi::error::KernelErrorCode;
 use os_tcb::async_port::KernelAsyncPort;
@@ -118,7 +118,7 @@ fn async_port_batch_submit_complete_and_domain_teardown() {
     assert!(port.arm_doorbell_if_empty());
 
     let sqes = [
-        AsyncSqeV2 {
+        AsyncSqe {
             event_kind: AsyncEventKind::TIMER_ARM.0,
             priority_class: AsyncPriorityClass::InteractiveForeground as u8,
             domain_id: 5,
@@ -126,10 +126,10 @@ fn async_port_batch_submit_complete_and_domain_teardown() {
             task_token: 501,
             deadline_or_arg0: 25,
             flags: ASYNC_SQE_FLAG_DOORBELL_COALESCE,
-            ..AsyncSqeV2::EMPTY
+            ..AsyncSqe::EMPTY
         }
         .seal(),
-        AsyncSqeV2 {
+        AsyncSqe {
             event_kind: AsyncEventKind::DRIVER_IO_SUBMIT.0,
             priority_class: AsyncPriorityClass::ControlPlane as u8,
             domain_id: 5,
@@ -137,17 +137,17 @@ fn async_port_batch_submit_complete_and_domain_teardown() {
             task_token: 502,
             target_cap_slot: 1,
             target_cap_gen: 1,
-            ..AsyncSqeV2::EMPTY
+            ..AsyncSqe::EMPTY
         }
         .seal(),
-        AsyncSqeV2 {
+        AsyncSqe {
             event_kind: AsyncEventKind::TIMER_ARM.0,
             priority_class: AsyncPriorityClass::BackgroundBatch as u8,
             domain_id: 9,
             cancel_epoch: 1,
             task_token: 901,
             deadline_or_arg0: 500,
-            ..AsyncSqeV2::EMPTY
+            ..AsyncSqe::EMPTY
         }
         .seal(),
     ];
@@ -164,7 +164,7 @@ fn async_port_batch_submit_complete_and_domain_teardown() {
     assert_eq!(port.complete_by_token(5, 502, 4096, 0, 12), Ok(()));
     assert_eq!(port.poll_timer_completions(&mut wheel, 25), 1);
 
-    let mut cqes = [AsyncCqeV2::EMPTY; 4];
+    let mut cqes = [AsyncCqe::EMPTY; 4];
     let n = port.drain_cqes(&mut cqes);
     assert_eq!(n, 2);
     assert_eq!(cqes[0].validate(), Ok(()));
@@ -183,46 +183,46 @@ fn w3_full_cqe_ring_preserves_timers_and_epoch_cancel_sqe_cancels_inflight() {
 
     // 1. Arm 3 timers due at tick 20, then saturate the 4-slot CQE ring with inline expired timers.
     let armed = [
-        AsyncSqeV2 {
+        AsyncSqe {
             event_kind: AsyncEventKind::TIMER_ARM.0,
             domain_id: 3,
             cancel_epoch: 1,
             task_token: 101,
             deadline_or_arg0: 20,
             arg1: 0,
-            ..AsyncSqeV2::EMPTY
+            ..AsyncSqe::EMPTY
         }
         .seal(),
-        AsyncSqeV2 {
+        AsyncSqe {
             event_kind: AsyncEventKind::TIMER_ARM.0,
             domain_id: 3,
             cancel_epoch: 1,
             task_token: 102,
             deadline_or_arg0: 20,
             arg1: 1,
-            ..AsyncSqeV2::EMPTY
+            ..AsyncSqe::EMPTY
         }
         .seal(),
-        AsyncSqeV2 {
+        AsyncSqe {
             event_kind: AsyncEventKind::TIMER_ARM.0,
             domain_id: 3,
             cancel_epoch: 1,
             task_token: 103,
             deadline_or_arg0: 20,
             arg1: 2,
-            ..AsyncSqeV2::EMPTY
+            ..AsyncSqe::EMPTY
         }
         .seal(),
     ];
     assert_eq!(port.submit_batch(&armed, &mut wheel, 10).accepted, 3);
     for tok in 201..=204u64 {
-        let imm = AsyncSqeV2 {
+        let imm = AsyncSqe {
             event_kind: AsyncEventKind::TIMER_ARM.0,
             domain_id: 4,
             cancel_epoch: 1,
             task_token: tok,
             deadline_or_arg0: 5,
-            ..AsyncSqeV2::EMPTY
+            ..AsyncSqe::EMPTY
         }
         .seal();
         assert_eq!(
@@ -237,14 +237,14 @@ fn w3_full_cqe_ring_preserves_timers_and_epoch_cancel_sqe_cancels_inflight() {
     assert_eq!(wheel.active_count(), 3);
 
     // Drain 2 CQEs -> exactly 2 of the 3 due timers materialize; 1 remains safely armed!
-    let mut drain2 = [AsyncCqeV2::EMPTY; 2];
+    let mut drain2 = [AsyncCqe::EMPTY; 2];
     assert_eq!(port.drain_cqes(&mut drain2), 2);
     assert_eq!(port.poll_timer_completions(&mut wheel, 20), 2);
     assert_eq!(port.pending_count(), 1);
     assert_eq!(wheel.active_count(), 1);
 
     // Drain all remaining CQEs -> final due timer fires with zero loss!
-    let mut drain4 = [AsyncCqeV2::EMPTY; 4];
+    let mut drain4 = [AsyncCqe::EMPTY; 4];
     assert_eq!(port.drain_cqes(&mut drain4), 4);
     assert_eq!(port.poll_timer_completions(&mut wheel, 20), 1);
     assert_eq!(port.pending_count(), 0);
@@ -256,34 +256,34 @@ fn w3_full_cqe_ring_preserves_timers_and_epoch_cancel_sqe_cancels_inflight() {
     // 2. Open EXT_BASE event kind + ASYNC_SQE_FLAG_CANCEL_ON_EPOCH cancels only epoch <= 1.
     let ext_kind = AsyncEventKind(AsyncEventKind::EXT_BASE + 7);
     let ops = [
-        AsyncSqeV2 {
+        AsyncSqe {
             event_kind: ext_kind.0,
             domain_id: 5,
             cancel_epoch: 1,
             task_token: 301,
             arg1: 11,
-            ..AsyncSqeV2::EMPTY
+            ..AsyncSqe::EMPTY
         }
         .seal(),
-        AsyncSqeV2 {
+        AsyncSqe {
             event_kind: ext_kind.0,
             domain_id: 5,
             cancel_epoch: 2,
             task_token: 302,
             arg1: 12,
-            ..AsyncSqeV2::EMPTY
+            ..AsyncSqe::EMPTY
         }
         .seal(),
     ];
     assert_eq!(port.submit_batch(&ops, &mut wheel, 25).accepted, 2);
-    let cancel_sqe = AsyncSqeV2 {
+    let cancel_sqe = AsyncSqe {
         event_kind: ext_kind.0,
         domain_id: 5,
         cancel_epoch: 1,
         task_token: 301,
         arg2: 1,
         flags: ASYNC_SQE_FLAG_CANCEL_ON_EPOCH,
-        ..AsyncSqeV2::EMPTY
+        ..AsyncSqe::EMPTY
     }
     .seal();
     let res = port.submit_batch(&[cancel_sqe], &mut wheel, 26);
@@ -334,22 +334,22 @@ fn d4_reply_bitmask_and_async_slot_hint_contracts() {
     let mut port: KernelAsyncPort<4> = KernelAsyncPort::new();
     let ext = AsyncEventKind(AsyncEventKind::EXT_BASE + 1);
     let sqes = [
-        AsyncSqeV2 {
+        AsyncSqe {
             event_kind: ext.0,
             domain_id: 7,
             cancel_epoch: 1,
             task_token: 901,
             arg1: 11,
-            ..AsyncSqeV2::EMPTY
+            ..AsyncSqe::EMPTY
         }
         .seal(),
-        AsyncSqeV2 {
+        AsyncSqe {
             event_kind: ext.0,
             domain_id: 7,
             cancel_epoch: 1,
             task_token: 902,
             arg1: 12,
-            ..AsyncSqeV2::EMPTY
+            ..AsyncSqe::EMPTY
         }
         .seal(),
     ];
@@ -362,7 +362,7 @@ fn d4_reply_bitmask_and_async_slot_hint_contracts() {
         Err(KernelErrorCode::OwnerMismatch)
     );
     assert_eq!(port.complete_by_slot_hint(7, 0, 902, 43, 0, 12), Ok(()));
-    let mut cqes = [AsyncCqeV2::EMPTY; 4];
+    let mut cqes = [AsyncCqe::EMPTY; 4];
     assert_eq!(port.drain_cqes(&mut cqes), 2);
     assert_eq!(cqes[0].result_value, 42);
     assert_eq!(cqes[1].result_value, 43);

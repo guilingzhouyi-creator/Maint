@@ -5,15 +5,15 @@ use core::hint::black_box;
 
 use os_abi::arch_port::ArchStub;
 use os_abi::audit::MacAuditEntry;
-use os_abi::batch_ipc::BatchSqeV2;
+use os_abi::batch_ipc::BatchSqe;
 use os_abi::constants::SVC_UNIT_KIND_SERVICE;
-use os_abi::mpsc_ring::MpscBatchRingV2;
-use os_abi::procmgr_abi::{ManagedUnitKind, ProcSpawnRequestV2};
-use os_abi::service_channel::ServiceStateV2;
+use os_abi::mpsc_ring::MpscBatchRing;
+use os_abi::procmgr_abi::{ManagedUnitKind, ProcSpawnRequest};
+use os_abi::service_channel::ServiceState;
 use os_abi::state_machine::THREAD_FSM;
-use os_abi::thread_abi::{SchedBandV2, TaskPlacementClass, ThreadSpawnDescV2, ThreadStateV2};
+use os_abi::thread_abi::{SchedBand, TaskPlacementClass, ThreadSpawnDesc, ThreadState};
 use os_abi::topology::{
-    CPU_CORE_FLAG_ONLINE, CoreTopologyTable, CpuCoreClass, CpuCoreDescV2, FULL_CORE_CAPACITY_1024,
+    CPU_CORE_FLAG_ONLINE, CoreTopologyTable, CpuCoreClass, CpuCoreDesc, FULL_CORE_CAPACITY_1024,
 };
 use os_arch_x86_64::HwSha256Accel;
 use os_svc_governance::audit_seal::AuditBatchSealer;
@@ -41,7 +41,7 @@ pub fn append_hybrid_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), Strin
         (7, CpuCoreClass::LowPowerEfficiency, 0, 1, 384),
     ];
     for (id, cls, smt, llc, cap) in specs {
-        topo.register_core(CpuCoreDescV2 {
+        topo.register_core(CpuCoreDesc {
             logical_id: id,
             flags: CPU_CORE_FLAG_ONLINE,
             hw_cpu_id: u32::from(id),
@@ -109,7 +109,7 @@ pub fn append_hybrid_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), Strin
     // 35. ThreadArena<64> + SharedEpochTracker QSBR spawn -> transition -> drain -> reap
     let mut threads: ThreadArena<64> = ThreadArena::new();
     let qsbr = SharedEpochTracker::<64>::new();
-    let tdesc = ThreadSpawnDescV2 {
+    let tdesc = ThreadSpawnDesc {
         entry_rip: 0x40_1000,
         stack_top: 0x7FFF_0000,
         tls_fs_base: 0,
@@ -122,7 +122,7 @@ pub fn append_hybrid_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), Strin
         prio: 20,
         nice_idx: NICE_ZERO_IDX,
         placement_class: TaskPlacementClass::InteractiveForeground as u8,
-        sched_band: SchedBandV2::FairEevdf as u8,
+        sched_band: SchedBand::FairEevdf as u8,
         home_cpu: 0,
         flags: 0,
         reserved0: 0,
@@ -137,7 +137,7 @@ pub fn append_hybrid_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), Strin
             for _ in 0..iters {
                 let ep = qsbr.current_epoch();
                 if let Ok(h) = threads.spawn(&tdesc)
-                    && threads.transition(h, ThreadStateV2::Running).is_ok()
+                    && threads.transition(h, ThreadState::Running).is_ok()
                     && threads.begin_drain(h, ep, 0).is_ok()
                     && threads.reap_ready(ep) == 1
                 {
@@ -194,10 +194,10 @@ pub fn append_hybrid_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), Strin
         },
     ));
 
-    // 38. MpscBatchRingV2<64> active-poll enqueue + drain (0 SeqCst fence fastpath)
-    let mpsc: MpscBatchRingV2<64> = MpscBatchRingV2::new();
+    // 38. MpscBatchRing<64> active-poll enqueue + drain (0 SeqCst fence fastpath)
+    let mpsc: MpscBatchRing<64> = MpscBatchRing::new();
     mpsc.enter_active_poll();
-    let sqe = BatchSqeV2 {
+    let sqe = BatchSqe {
         lane_handle: 1,
         lane_gen: 1,
         buf_slot: 0,
@@ -209,7 +209,7 @@ pub fn append_hybrid_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), Strin
         words: [1, 2, 3],
         reserved: 0,
     };
-    let mut drain_one = [BatchSqeV2::default(); 1];
+    let mut drain_one = [BatchSqe::default(); 1];
     out.push(measure_7_rounds(
         "ring0_mpsc_active_poll_enqueue_drain",
         300_000,
@@ -232,7 +232,7 @@ pub fn append_hybrid_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), Strin
 
     // 39. Ring 1 SystemProcManager<16> SERVICE_FSM transition round-trip
     let mut pm: SystemProcManager<16> = SystemProcManager::new();
-    let spawn_req = ProcSpawnRequestV2 {
+    let spawn_req = ProcSpawnRequest {
         unit_kind: SVC_UNIT_KIND_SERVICE,
         unit_id: 10,
         domain_id: 100,
@@ -246,7 +246,7 @@ pub fn append_hybrid_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), Strin
         prio: 4,
         placement_class: TaskPlacementClass::BackgroundMaintenance as u8,
         policy_epoch: 1,
-        ..ProcSpawnRequestV2::empty()
+        ..ProcSpawnRequest::empty()
     }
     .seal();
     let slot = pm
@@ -263,8 +263,8 @@ pub fn append_hybrid_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), Strin
             default_channel: None,
         })
         .map_err(|e| format!("pm reg: {e:?}"))?;
-    let _ = pm.transition_state(slot, ServiceStateV2::Starting);
-    let _ = pm.transition_state(slot, ServiceStateV2::Running);
+    let _ = pm.transition_state(slot, ServiceState::Starting);
+    let _ = pm.transition_state(slot, ServiceState::Running);
     out.push(measure_7_rounds(
         "ring1_service_supervisor_fsm_transition",
         300_000,
@@ -273,8 +273,8 @@ pub fn append_hybrid_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), Strin
             let (mut ok, mut err) = (0u64, 0u64);
             for _ in 0..iters {
                 let s = black_box(slot);
-                if let Ok(r1) = pm.transition_state(s, black_box(ServiceStateV2::Degraded))
-                    && let Ok(r2) = pm.transition_state(s, black_box(ServiceStateV2::Running))
+                if let Ok(r1) = pm.transition_state(s, black_box(ServiceState::Degraded))
+                    && let Ok(r2) = pm.transition_state(s, black_box(ServiceState::Running))
                 {
                     black_box((r1 as u8) ^ (r2 as u8));
                     ok += 1;

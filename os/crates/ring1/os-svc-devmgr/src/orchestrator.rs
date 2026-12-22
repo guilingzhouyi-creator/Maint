@@ -12,14 +12,12 @@ use os_abi::constants::{
     SVC_UNIT_KIND_DRIVER,
 };
 use os_abi::device_abi::{
-    DeviceAdmissionPort, DeviceDescV2, DeviceLifecycleState, DriverClassId, DriverClassManagerPort,
+    DeviceAdmissionPort, DeviceDesc, DeviceLifecycleState, DriverClassId, DriverClassManagerPort,
 };
 use os_abi::driver_ports::DriverIdAllocator;
 use os_abi::error::KernelErrorCode;
-use os_abi::procmgr_abi::{DeviceAdmissionReqV2, ProcControlPort, ProcSpawnRequestV2};
-use os_abi::service_channel::{
-    SERVICE_CHAN_FLAG_ISOLATED_DMA, ServiceChannelDescV2, ServiceStateV2,
-};
+use os_abi::procmgr_abi::{DeviceAdmissionReq, ProcControlPort, ProcSpawnRequest};
+use os_abi::service_channel::{SERVICE_CHAN_FLAG_ISOLATED_DMA, ServiceChannelDesc, ServiceState};
 use os_abi::state_machine::DEVICE_FSM;
 
 use crate::matcher::DriverMatchTable;
@@ -186,14 +184,14 @@ impl<const N: usize> DriverOrchestrator<N> {
 
     /// Register a newly probed hardware device in `Discovered` state (validates CRC32C and honors
     /// `desc.parent_uid` for automatic parent-child cascade hot-unplug).
-    pub fn on_discovered(&mut self, desc: DeviceDescV2) -> Result<usize, KernelErrorCode> {
+    pub fn on_discovered(&mut self, desc: DeviceDesc) -> Result<usize, KernelErrorCode> {
         self.on_discovered_with_parent(desc, desc.parent_uid)
     }
 
     /// Register a newly probed hardware device attached under `parent_uid` (`0` = root bus).
     pub fn on_discovered_with_parent(
         &mut self,
-        desc: DeviceDescV2,
+        desc: DeviceDesc,
         parent_uid: u32,
     ) -> Result<usize, KernelErrorCode> {
         desc.validate()?;
@@ -203,14 +201,14 @@ impl<const N: usize> DriverOrchestrator<N> {
     /// Single-pass CRC handoff used internally by `DevMgrLoop` after `DeviceProber` validated `desc`.
     pub(crate) fn on_discovered_verified(
         &mut self,
-        desc: DeviceDescV2,
+        desc: DeviceDesc,
     ) -> Result<usize, KernelErrorCode> {
         self.on_discovered_verified_with_parent(desc, desc.parent_uid)
     }
 
     fn on_discovered_verified_with_parent(
         &mut self,
-        desc: DeviceDescV2,
+        desc: DeviceDesc,
         parent_uid: u32,
     ) -> Result<usize, KernelErrorCode> {
         if let Some(existing) = self.find_slot(desc.device_uid) {
@@ -289,7 +287,7 @@ impl<const N: usize> DriverOrchestrator<N> {
             };
             let plan = class_managers[mgr_idx].build_bind_plan(&dev, &rule)?;
             plan.validate()?;
-            let req = DeviceAdmissionReqV2 {
+            let req = DeviceAdmissionReq {
                 device_uid: dev.device_uid,
                 rule_id: rule.rule_id,
                 bus_kind: dev.bus_kind,
@@ -306,7 +304,7 @@ impl<const N: usize> DriverOrchestrator<N> {
                 },
                 dev_flags: dev.flags,
                 policy_epoch: self.policy_epoch,
-                ..DeviceAdmissionReqV2::empty()
+                ..DeviceAdmissionReq::empty()
             }
             .seal();
             let verdict = gov.evaluate_device_admission(&req)?;
@@ -334,7 +332,7 @@ impl<const N: usize> DriverOrchestrator<N> {
             let next_gen = self.slots[slot].bind_generation.saturating_add(1);
             let slot_id = (slot as u32).saturating_add(1);
             let has_dma = plan.requested_dma_bytes > 0;
-            let spawn_req = ProcSpawnRequestV2 {
+            let spawn_req = ProcSpawnRequest {
                 unit_kind: SVC_UNIT_KIND_DRIVER,
                 unit_id: dev.device_uid,
                 domain_id: plan.domain_id,
@@ -349,7 +347,7 @@ impl<const N: usize> DriverOrchestrator<N> {
                 prio: KERN_DEFAULT_DRIVER_PRIO,
                 placement_class: plan.placement_class,
                 policy_epoch: self.slots[slot].policy_epoch as u32,
-                ..ProcSpawnRequestV2::empty()
+                ..ProcSpawnRequest::empty()
             }
             .seal();
             let proc_handle = match proc_ctrl.spawn_process(&spawn_req) {
@@ -360,7 +358,7 @@ impl<const N: usize> DriverOrchestrator<N> {
                     return Ok(DeviceLifecycleState::Quarantined);
                 }
             };
-            let channel = ServiceChannelDescV2 {
+            let channel = ServiceChannelDesc {
                 magic: ABI_SERVICE_CHANNEL_MAGIC,
                 abi_version: ABI_VERSION,
                 flags: if has_dma {
@@ -388,8 +386,8 @@ impl<const N: usize> DriverOrchestrator<N> {
                     0
                 },
                 placement_class: plan.placement_class,
-                state: ServiceStateV2::Running as u8,
-                ..ServiceChannelDescV2::empty()
+                state: ServiceState::Running as u8,
+                ..ServiceChannelDesc::empty()
             }
             .seal();
             if let Err(err) = proc_ctrl.bind_channel(proc_handle, &channel) {

@@ -1,0 +1,289 @@
+//! Hardware-neutral strongly-typed input events and focus-generation-bound queue grants
+//! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero POSIX tty/pty/evdev leakage).
+
+use crate::codec::Crc32cHasher;
+use crate::constants::{
+    ABI_INPUT_GRANT_MAGIC, ABI_KEY_EVENT_MAGIC, ABI_VERSION, KEY_ACTION_PRESS, KEY_ACTION_RELEASE,
+    KEY_ACTION_REPEAT, KEY_BACKSPACE, KEY_C, KEY_ENTER, KEY_ESC, KEY_L, KEY_MOD_ALL, KEY_MOD_CTRL,
+    KEY_MOD_SHIFT, KEY_NONE, KEY_TAB, UI_INPUT_FLAG_ALL,
+};
+use crate::error::KernelErrorCode;
+
+const INPUT_GRANT_MAGIC_SEED: u32 = Crc32cHasher::const_seed(&ABI_INPUT_GRANT_MAGIC.to_le_bytes());
+
+/// Hardware-neutral logical keycode wrapper.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct KeyCode(pub u16);
+
+/// Key modifier bitmask wrapper (`SHIFT | CTRL | ALT | SUPER | CAPS`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct KeyModifiers(pub u8);
+
+impl KeyModifiers {
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_shift(self) -> bool {
+        (self.0 & KEY_MOD_SHIFT) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn has_ctrl(self) -> bool {
+        (self.0 & KEY_MOD_CTRL) != 0
+    }
+}
+
+/// Key event transition action.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum KeyAction {
+    #[default]
+    Release = KEY_ACTION_RELEASE,
+    Press = KEY_ACTION_PRESS,
+    Repeat = KEY_ACTION_REPEAT,
+}
+
+impl KeyAction {
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            KEY_ACTION_RELEASE => Some(Self::Release),
+            KEY_ACTION_PRESS => Some(Self::Press),
+            KEY_ACTION_REPEAT => Some(Self::Repeat),
+            _ => None,
+        }
+    }
+}
+
+/// 32-byte strongly-typed keyboard event stamped with compositor `focus_generation`.
+#[repr(C, align(8))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyEvent {
+    pub magic: u32,
+    pub abi_version: u16,
+    pub keycode: u16,
+    pub action: u8,
+    pub modifiers: u8,
+    pub reserved0: u16,
+    pub utf8_scalar: u32,
+    pub focus_generation: u64,
+    pub timestamp_ticks: u64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<KeyEvent>() == 32);
+    assert!(core::mem::align_of::<KeyEvent>() == 8);
+};
+
+impl Default for KeyEvent {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl KeyEvent {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            magic: 0,
+            abi_version: 0,
+            keycode: 0,
+            action: 0,
+            modifiers: 0,
+            reserved0: 0,
+            utf8_scalar: 0,
+            focus_generation: 0,
+            timestamp_ticks: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn new(
+        keycode: KeyCode,
+        action: KeyAction,
+        modifiers: KeyModifiers,
+        utf8_scalar: u32,
+        focus_generation: u64,
+        timestamp_ticks: u64,
+    ) -> Self {
+        Self {
+            magic: ABI_KEY_EVENT_MAGIC,
+            abi_version: ABI_VERSION,
+            keycode: keycode.0,
+            action: action as u8,
+            modifiers: modifiers.0,
+            reserved0: 0,
+            utf8_scalar,
+            focus_generation,
+            timestamp_ticks,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), KernelErrorCode> {
+        if self.magic != ABI_KEY_EVENT_MAGIC {
+            return Err(KernelErrorCode::InvalidMagic);
+        }
+        if self.abi_version != ABI_VERSION {
+            return Err(KernelErrorCode::UnsupportedVersion);
+        }
+        if KeyAction::from_u8(self.action).is_none() {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if (self.modifiers & !KEY_MOD_ALL) != 0 {
+            return Err(KernelErrorCode::UnknownFlag);
+        }
+        if self.reserved0 != 0 {
+            return Err(KernelErrorCode::ReservedNonZero);
+        }
+        if self.utf8_scalar != 0 && char::from_u32(self.utf8_scalar).is_none() {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        Ok(())
+    }
+}
+
+/// 64-byte exclusive input queue grant issued by Ring 0 to `os-drv-input`.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputQueueGrant {
+    pub magic: u32,
+    pub abi_version: u16,
+    pub flags: u16,
+    pub owner_domain_id: u32,
+    pub queue_cap_slot: u32,
+    pub queue_cap_gen: u32,
+    pub revocation_epoch: u32,
+    pub device_uid: u32,
+    pub irq_line: u16,
+    pub ring_capacity: u16,
+    pub focus_generation: u64,
+    pub reserved0: [u64; 2],
+    pub reserved1: u32,
+    pub crc32c: u32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<InputQueueGrant>() == 64);
+    assert!(core::mem::align_of::<InputQueueGrant>() == 64);
+    assert!(core::mem::offset_of!(InputQueueGrant, crc32c) == 60);
+};
+
+impl InputQueueGrant {
+    #[inline]
+    const fn compute_crc_with_valid_magic(&self) -> u32 {
+        let words = [
+            (self.abi_version as u32) | ((self.flags as u32) << 16),
+            self.owner_domain_id,
+            self.queue_cap_slot,
+            self.queue_cap_gen,
+            self.revocation_epoch,
+            self.device_uid,
+            (self.irq_line as u32) | ((self.ring_capacity as u32) << 16),
+            self.focus_generation as u32,
+            (self.focus_generation >> 32) as u32,
+            self.reserved0[0] as u32,
+            (self.reserved0[0] >> 32) as u32,
+            self.reserved0[1] as u32,
+            (self.reserved0[1] >> 32) as u32,
+            self.reserved1,
+        ];
+        let mut h = Crc32cHasher::from_raw_seed(INPUT_GRANT_MAGIC_SEED);
+        h.write_u32_words(&words);
+        h.finish()
+    }
+
+    #[must_use]
+    pub const fn seal(mut self) -> Self {
+        self.magic = ABI_INPUT_GRANT_MAGIC;
+        self.abi_version = ABI_VERSION;
+        self.crc32c = self.compute_crc_with_valid_magic();
+        self
+    }
+
+    pub fn validate(&self) -> Result<(), KernelErrorCode> {
+        if self.magic != ABI_INPUT_GRANT_MAGIC {
+            return Err(KernelErrorCode::InvalidMagic);
+        }
+        if self.abi_version != ABI_VERSION {
+            return Err(KernelErrorCode::UnsupportedVersion);
+        }
+        if (self.flags & !UI_INPUT_FLAG_ALL) != 0 {
+            return Err(KernelErrorCode::UnknownFlag);
+        }
+        if self.reserved0 != [0, 0] || self.reserved1 != 0 {
+            return Err(KernelErrorCode::ReservedNonZero);
+        }
+        if self.owner_domain_id == 0
+            || self.queue_cap_slot == 0
+            || self.device_uid == 0
+            || self.ring_capacity == 0
+            || !self.ring_capacity.is_power_of_two()
+        {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if self.compute_crc_with_valid_magic() != self.crc32c {
+            return Err(KernelErrorCode::InvalidCrc);
+        }
+        Ok(())
+    }
+}
+
+/// Canonical COM1 / UART serial byte to [`KeyEvent`] projection (SSOT across Ring 0 & Ring 2).
+#[inline]
+#[must_use]
+pub const fn serial_byte_to_key_event(byte: u8, focus_gen: u64, tick: u64) -> Option<KeyEvent> {
+    const CTRL_MAP: [(u8, u16, u8, u8); 8] = [
+        (b'\r', KEY_ENTER, 0, b'\n'),
+        (b'\n', KEY_ENTER, 0, b'\n'),
+        (0x08, KEY_BACKSPACE, 0, 0),
+        (0x7F, KEY_BACKSPACE, 0, 0),
+        (b'\t', KEY_TAB, 0, b'\t'),
+        (0x03, KEY_C, KEY_MOD_CTRL, b'c'),
+        (0x0C, KEY_L, KEY_MOD_CTRL, b'l'),
+        (0x1B, KEY_ESC, 0, 0),
+    ];
+    let mut i = 0usize;
+    let mut kc = KEY_NONE;
+    let mut mods = 0u8;
+    let mut ch = byte;
+    let mut matched = byte >= 0x20 && byte <= 0x7E;
+    while !matched && i < CTRL_MAP.len() {
+        if CTRL_MAP[i].0 == byte {
+            kc = CTRL_MAP[i].1;
+            mods = CTRL_MAP[i].2;
+            ch = CTRL_MAP[i].3;
+            matched = true;
+        }
+        i += 1;
+    }
+    if !matched {
+        return None;
+    }
+    Some(KeyEvent::new(
+        KeyCode(kc),
+        KeyAction::Press,
+        KeyModifiers(mods),
+        ch as u32,
+        focus_gen,
+        tick,
+    ))
+}
+
+/// Canonical PS/2 Set-1 scancode (`0x00..=0x39`) to printable ASCII lookup (SSOT across Ring 0 & input driver).
+#[inline]
+#[must_use]
+pub const fn ps2_set1_to_ascii(code: u8, shift: bool) -> Option<u8> {
+    const LOWER: &[u8; 58] =
+        b"\x00\x1b1234567890-=\x08\tqwertyuiop[]\n\x00asdfghjkl;'`\x00\\zxcvbnm,./\x00*\x00 ";
+    const UPPER: &[u8; 58] =
+        b"\x00\x1b!@#$%^&*()_+\x08\tQWERTYUIOP{}\n\x00ASDFGHJKL:\"~\x00|ZXCVBNM<>?\x00*\x00 ";
+    let idx = code as usize;
+    if idx >= 58 {
+        return None;
+    }
+    let b = if shift { UPPER[idx] } else { LOWER[idx] };
+    if b >= 0x20 && b < 0x7F { Some(b) } else { None }
+}

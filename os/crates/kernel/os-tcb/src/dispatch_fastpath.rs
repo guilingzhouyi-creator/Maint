@@ -11,7 +11,7 @@ use os_abi::arch_port::ArchPort;
 use os_abi::codec::pack_u64_pair;
 use os_abi::constants::SVC_TIER_T1_REVERSIBLE;
 use os_abi::error::KernelErrorCode;
-use os_abi::fast_ipc::{FastIpcCapCallV2, FastIpcReplyV2};
+use os_abi::fast_ipc::{FastIpcCapCall, FastIpcReply};
 
 use crate::cspace::CapEntry;
 use crate::endpoint_ctx::TrustedEndpointHandle;
@@ -25,9 +25,9 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
     pub fn invoke_fast_cap_call(
         &mut self,
         caller: TrustedEndpointHandle,
-        call: &FastIpcCapCallV2,
+        call: &FastIpcCapCall,
         exec_fn: impl FnOnce(&CapEntry) -> Result<[u64; 2], KernelErrorCode>,
-    ) -> Result<FastIpcReplyV2, KernelErrorCode> {
+    ) -> Result<FastIpcReply, KernelErrorCode> {
         call.validate()?;
         let endpoint = *self.endpoints.authenticate(caller)?;
         if endpoint.can_approve() {
@@ -61,7 +61,7 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
                     return Err(self.audit_fast_reject(call, err, policy_epoch));
                 }
             };
-            return Ok(FastIpcReplyV2::ok(call.request_id, policy_epoch, 0, words));
+            return Ok(FastIpcReply::ok(call.request_id, policy_epoch, 0, words));
         }
 
         // Path 1: mutating state transition — tier ceiling + budget pre-charge + 1x SipHash-128.
@@ -99,12 +99,7 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
             args_prefix,
             uri_prefix,
         })?;
-        Ok(FastIpcReplyV2::ok(
-            call.request_id,
-            policy_epoch,
-            seq,
-            words,
-        ))
+        Ok(FastIpcReply::ok(call.request_id, policy_epoch, seq, words))
     }
 
     /// Amortized single-trap vectorized capability batch dispatcher:
@@ -114,9 +109,9 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
     pub fn invoke_fast_cap_batch(
         &mut self,
         caller: TrustedEndpointHandle,
-        calls: &[FastIpcCapCallV2],
-        replies_out: &mut [FastIpcReplyV2],
-        mut exec_fn: impl FnMut(&CapEntry, &FastIpcCapCallV2) -> Result<[u64; 2], KernelErrorCode>,
+        calls: &[FastIpcCapCall],
+        replies_out: &mut [FastIpcReply],
+        mut exec_fn: impl FnMut(&CapEntry, &FastIpcCapCall) -> Result<[u64; 2], KernelErrorCode>,
     ) -> Result<usize, KernelErrorCode> {
         if calls.is_empty() || replies_out.len() < calls.len() {
             return Err(KernelErrorCode::InvalidLength);
@@ -139,7 +134,7 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
         let mut i = 0usize;
         while i < calls.len() {
             let call = &calls[i];
-            let err_reply = |code: KernelErrorCode| FastIpcReplyV2 {
+            let err_reply = |code: KernelErrorCode| FastIpcReply {
                 magic: os_abi::constants::ABI_FAST_REPLY_MAGIC,
                 abi_version: os_abi::constants::ABI_VERSION,
                 status: code as u16,
@@ -173,8 +168,7 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
             if !call.is_mutating() {
                 match exec_fn(&entry, call) {
                     Ok(words) => {
-                        replies_out[i] =
-                            FastIpcReplyV2::ok(call.request_id, policy_epoch, 0, words);
+                        replies_out[i] = FastIpcReply::ok(call.request_id, policy_epoch, 0, words);
                         succeeded += 1;
                     }
                     Err(err) => {
@@ -228,7 +222,7 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
                     last_mut_domain = call.domain_id;
                     last_mut_op = call.operation_id;
                     mutated_count = mutated_count.saturating_add(1);
-                    replies_out[i] = FastIpcReplyV2::ok(call.request_id, policy_epoch, 0, words);
+                    replies_out[i] = FastIpcReply::ok(call.request_id, policy_epoch, 0, words);
                     succeeded += 1;
                 }
                 Err(err) => {
@@ -261,7 +255,7 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
     #[cold]
     fn audit_batch_reject(
         &mut self,
-        call: &FastIpcCapCallV2,
+        call: &FastIpcCapCall,
         err: KernelErrorCode,
         policy_epoch: u64,
         reserve_folded_slot: bool,
@@ -275,7 +269,7 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
     #[cold]
     fn audit_fast_reject(
         &mut self,
-        call: &FastIpcCapCallV2,
+        call: &FastIpcCapCall,
         err: KernelErrorCode,
         policy_epoch: u64,
     ) -> KernelErrorCode {

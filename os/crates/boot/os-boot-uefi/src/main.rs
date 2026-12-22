@@ -6,7 +6,7 @@
 //! 3. Verify SHA-256 + ELF64 W^X PHDRs + entry-in-`.text` -> emit `OS_BOOT_UEFI_ELF_LOADED`
 //! 4. Build 4-level higher-half PML4 (unmapped null `0x0`, unmapped stack guard, strict W^X)
 //!    and verify via independent `audit_page_tables_strict` -> emit `OS_BOOT_UEFI_PT_AUDITED`
-//! 5. Run `GetMemoryMap` -> `ExitBootServices` MapKey retry -> seal `KernelBootInfoV2`
+//! 5. Run `GetMemoryMap` -> `ExitBootServices` MapKey retry -> seal `KernelBootInfo`
 //! 6. Enable `CR0.WP`/`EFER.NXE`, switch `CR3`, and jump to `os-kernel::_start`!
 
 #![cfg_attr(target_os = "uefi", no_std)]
@@ -33,10 +33,10 @@ mod uefi_runtime {
     use core::ffi::c_void;
 
     use os_abi::arch_port::PagePerms;
-    use os_abi::boot::{BootRingTableV2, MemoryMapEntryV2};
+    use os_abi::boot::{BootRingTable, MemoryMapEntry};
     use os_abi::boot_handoff::normalize_memory_map;
-    use os_abi::boot_info::{FirmwareAttestV2, KernelBootInfoV2};
-    use os_abi::compositor_abi::InitUserProcessDescV2;
+    use os_abi::boot_info::{FirmwareAttest, KernelBootInfo};
+    use os_abi::compositor_abi::InitUserProcessDesc;
     use os_abi::constants::{
         ABI_BOOT_MAGIC, ABI_CRLF, ABI_FW_ATTEST_MAGIC, ABI_PAGE_BYTES, ABI_PAGE_SHIFT_4K,
         ABI_VERSION, KERN_ARCH_X86_64, KERN_BOOT_FLAG_HAS_BLKDRV, KERN_BOOT_FLAG_HAS_FRAMEBUFFER,
@@ -60,7 +60,7 @@ mod uefi_runtime {
         KERN_TAG_BOOT_SYSD_LOADED, KERN_UEFI_DEFAULT_POLICY_LABEL,
     };
     use os_abi::crypto::sha256;
-    use os_abi::display_abi::BootFramebufferDescV2;
+    use os_abi::display_abi::BootFramebufferDesc;
     use os_arch_x86_64::{CpuFeatures, Uart16550};
     use os_boot_uefi::{PageTableBuilder, audit_page_tables_strict, parse_and_validate_elf64};
 
@@ -151,7 +151,7 @@ mod uefi_runtime {
         else {
             fail_tag(&serial, KERN_TAG_BOOT_ERR_ALLOC, KERN_EXIT_CODE_ALLOC_FAIL);
         };
-        // SAFETY: Allocate 1 page holding `KernelBootInfoV2` + `FirmwareAttestV2`.
+        // SAFETY: Allocate 1 page holding `KernelBootInfo` + `FirmwareAttest`.
         let Ok(boot_info_phys) = (unsafe { alloc_zeroed_pages(bs, 1, false) }) else {
             fail_tag(&serial, KERN_TAG_BOOT_ERR_ALLOC, KERN_EXIT_CODE_ALLOC_FAIL);
         };
@@ -264,7 +264,7 @@ mod uefi_runtime {
         serial.write_str(KERN_TAG_BOOT_PT_AUDITED);
 
         // 4. Fetch UEFI memory map + ExitBootServices MapKey retry loop.
-        let mut raw_mm = [MemoryMapEntryV2 {
+        let mut raw_mm = [MemoryMapEntry {
             base_phys: 0,
             len_bytes: 0,
             mem_type: 0,
@@ -288,12 +288,12 @@ mod uefi_runtime {
         let mut norm_mm = raw_mm;
         let norm_count = normalize_memory_map(&raw_mm[..raw_count], &mut norm_mm).unwrap_or(1);
 
-        // 5. Seal `FirmwareAttestV2` & `KernelBootInfoV2` inside `boot_info_phys`.
+        // 5. Seal `FirmwareAttest` & `KernelBootInfo` inside `boot_info_phys`.
         let policy_sha = sha256(KERN_UEFI_DEFAULT_POLICY_LABEL);
         let mut pcr_in = [0u8; 64];
         pcr_in[..32].copy_from_slice(&kernel_sha256);
         pcr_in[32..64].copy_from_slice(&policy_sha);
-        let attest = FirmwareAttestV2 {
+        let attest = FirmwareAttest {
             magic: ABI_FW_ATTEST_MAGIC,
             abi_version: ABI_VERSION,
             flags: 1,
@@ -311,7 +311,7 @@ mod uefi_runtime {
         let (init_desc_phys, init_desc_len) = init_console_desc.map_or((0, 0), |_| {
             (
                 boot_info_phys + KERN_BOOT_INFO_INIT_OFF,
-                core::mem::size_of::<InitUserProcessDescV2>() as u32,
+                core::mem::size_of::<InitUserProcessDesc>() as u32,
             )
         });
         let mut boot_flags = KERN_BOOT_FLAG_ZERO_PTY | KERN_BOOT_FLAG_STRICT_ABI;
@@ -332,7 +332,7 @@ mod uefi_runtime {
         if init_blkdrv_desc.is_some() {
             boot_flags |= KERN_BOOT_FLAG_HAS_BLKDRV;
         }
-        let boot_info = KernelBootInfoV2 {
+        let boot_info = KernelBootInfo {
             magic: ABI_BOOT_MAGIC,
             abi_version: ABI_VERSION,
             arch_id: KERN_ARCH_X86_64,
@@ -355,8 +355,8 @@ mod uefi_runtime {
             root_cnode_guard_bits: 0,
             boot_ring_count: 1,
             entropy_seed: kernel_sha256,
-            mem_map_entry_size: core::mem::size_of::<MemoryMapEntryV2>() as u16,
-            boot_ring_entry_size: core::mem::size_of::<BootRingTableV2>() as u16,
+            mem_map_entry_size: core::mem::size_of::<MemoryMapEntry>() as u16,
+            boot_ring_entry_size: core::mem::size_of::<BootRingTable>() as u16,
             reserved1: 0,
             kernel_cmd_ring_phys: boot_info_phys + KERN_BOOT_INFO_CMD_RING_OFF,
             kernel_cmd_ring_len: 64,
@@ -373,26 +373,26 @@ mod uefi_runtime {
         unsafe {
             core::ptr::copy_nonoverlapping(
                 norm_mm.as_ptr(),
-                mm_scratch_phys as *mut MemoryMapEntryV2,
+                mm_scratch_phys as *mut MemoryMapEntry,
                 norm_count,
             );
-            core::ptr::write(boot_info_phys as *mut KernelBootInfoV2, boot_info);
-            core::ptr::write(attest_phys as *mut FirmwareAttestV2, attest);
+            core::ptr::write(boot_info_phys as *mut KernelBootInfo, boot_info);
+            core::ptr::write(attest_phys as *mut FirmwareAttest, attest);
             if let Some(fb) = gop_fb {
-                core::ptr::write(fb_desc_phys as *mut BootFramebufferDescV2, fb);
+                core::ptr::write(fb_desc_phys as *mut BootFramebufferDesc, fb);
             }
             if let Some(init_desc) = init_console_desc {
-                core::ptr::write(init_desc_phys as *mut InitUserProcessDescV2, init_desc);
+                core::ptr::write(init_desc_phys as *mut InitUserProcessDesc, init_desc);
             }
             if let Some(sysd_desc) = init_sysd_desc {
                 core::ptr::write(
-                    (boot_info_phys + KERN_BOOT_INFO_SYSD_OFF) as *mut InitUserProcessDescV2,
+                    (boot_info_phys + KERN_BOOT_INFO_SYSD_OFF) as *mut InitUserProcessDesc,
                     sysd_desc,
                 );
             }
             if let Some(blkdrv_desc) = init_blkdrv_desc {
                 core::ptr::write(
-                    (boot_info_phys + KERN_BOOT_INFO_BLKDRV_OFF) as *mut InitUserProcessDescV2,
+                    (boot_info_phys + KERN_BOOT_INFO_BLKDRV_OFF) as *mut InitUserProcessDesc,
                     blkdrv_desc,
                 );
             }

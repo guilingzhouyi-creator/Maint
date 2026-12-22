@@ -1,10 +1,10 @@
 //! Zero-heap isolated CPL3 block driver domain enforcing IOMMU `DmaWindowTable<16>` bounds
-//! and optional Ring 0 `DriverPassthroughGrantV2` epoch checks (`#![no_std]`, `#![forbid(unsafe_code)]`).
+//! and optional Ring 0 `DriverPassthroughGrant` epoch checks (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
 use os_abi::arch_port::IommuDomainId;
 use os_abi::device_abi::DriverClassId;
 use os_abi::error::KernelErrorCode;
-use os_abi::passthrough_abi::{DmaWindowTable, DriverPassthroughGrantV2};
+use os_abi::passthrough_abi::{DmaWindowTable, DriverPassthroughGrant};
 
 /// Bounded block I/O submission request validated against IOMMU DMA grants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -40,7 +40,7 @@ pub struct IsolatedBlockDomain<const MAX_WINS: usize = 16> {
     block_size: u32,
     total_blocks: u64,
     dma_windows: DmaWindowTable<MAX_WINS>,
-    passthrough_grant: Option<DriverPassthroughGrantV2>,
+    passthrough_grant: Option<DriverPassthroughGrant>,
     submitted_ops: u64,
     flushed_ops: u64,
 }
@@ -106,14 +106,14 @@ impl<const MAX_WINS: usize> IsolatedBlockDomain<MAX_WINS> {
 
     #[inline(always)]
     #[must_use]
-    pub const fn passthrough_grant(&self) -> Option<&DriverPassthroughGrantV2> {
+    pub const fn passthrough_grant(&self) -> Option<&DriverPassthroughGrant> {
         self.passthrough_grant.as_ref()
     }
 
-    /// Attach a Ring 0 sealed `DriverPassthroughGrantV2` matching this block device & class.
+    /// Attach a Ring 0 sealed `DriverPassthroughGrant` matching this block device & class.
     pub fn attach_passthrough_grant(
         &mut self,
-        grant: DriverPassthroughGrantV2,
+        grant: DriverPassthroughGrant,
     ) -> Result<(), KernelErrorCode> {
         grant.validate()?;
         if grant.device_uid != self.device_uid || grant.class_id != self.class_id.0 {

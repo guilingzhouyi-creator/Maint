@@ -9,9 +9,9 @@ use os_abi::constants::{
     PCI_SPEC_STATUS_CAP_LIST, PCI_SPEC_SUBCLASS_NVME, SVC_DEV_FLAG_ACS_ISOLATED,
     SVC_DEV_FLAG_IOMMU_PROTECTED, SVC_DEV_FLAG_MSIX_CAPABLE, SVC_DEV_FLAG_PASID_CAPABLE,
 };
-use os_abi::device_abi::DeviceDescV2;
+use os_abi::device_abi::DeviceDesc;
 use os_abi::error::KernelErrorCode;
-use os_abi::firmware_abi::FirmwareNodeDescV2;
+use os_abi::firmware_abi::FirmwareNodeDesc;
 use os_arch_x86_64::acpi::{McfgSegment, emit_firmware_nodes, parse_fadt, parse_hpet, parse_tpm2};
 use os_arch_x86_64::pci::{
     EcamReadWindow, PciEcamReadPort, encode_bdf, parse_pcie_config_function,
@@ -109,7 +109,7 @@ fn ecam_window_bounds_and_readonly_scan_verify_cleanly() {
         func_cfg: cfg,
         present_dev: 4,
     };
-    let mut out = [DeviceDescV2::default(); 4];
+    let mut out = [DeviceDesc::default(); 4];
     let scanned = scan_mcfg_segment_readonly(&reader, seg, 0, true, 100, &mut out);
     assert_eq!(scanned, Ok(1));
     assert_eq!(out[0].validate(), Ok(()));
@@ -179,7 +179,7 @@ fn bridge_pruned_ecam_scan_skips_unpopulated_buses_and_firmware_acpi_parses() {
         start_bus: 0,
         end_bus: 255,
     };
-    let mut out = [DeviceDescV2::empty(); 8];
+    let mut out = [DeviceDesc::empty(); 8];
     let n = scan_mcfg_segment_readonly(&reader, full_seg, 0, true, 1, &mut out);
     assert_eq!(n, Ok(2));
     assert_eq!(out[0].bus_addr_bdf, u32::from(encode_bdf(0, 1, 0)));
@@ -189,7 +189,7 @@ fn bridge_pruned_ecam_scan_skips_unpopulated_buses_and_firmware_acpi_parses() {
     // Pruned scan skips 254 unpopulated buses (<< 8,192 unpruned MMIO reads).
     assert!(reader.mmio_reads.load(Ordering::Relaxed) < 300);
 
-    // ACPI FADT + HPET + TPM2 read-only parsing and FirmwareNodeDescV2 projection.
+    // ACPI FADT + HPET + TPM2 read-only parsing and FirmwareNodeDesc projection.
     fn finish_sdt(raw: &mut [u8], sig: &[u8; 4]) {
         let len = raw.len() as u32;
         raw[0..4].copy_from_slice(sig);
@@ -225,7 +225,7 @@ fn bridge_pruned_ecam_scan_skips_unpopulated_buses_and_firmware_acpi_parses() {
     let tpm = parse_tpm2(&tpm_raw);
     assert!(tpm.is_ok());
 
-    let mut fw_nodes = [FirmwareNodeDescV2::empty(); 4];
+    let mut fw_nodes = [FirmwareNodeDesc::empty(); 4];
     let fw_n = emit_firmware_nodes(
         fadt.as_ref().ok(),
         hpet.as_ref().ok(),

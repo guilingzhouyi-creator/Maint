@@ -5,7 +5,7 @@ use os_abi::bitset_pool::SlotMask64;
 use os_abi::constants::{SVC_MAX_PLUMB_ATTR_BYTES, SVC_MAX_PLUMB_HOPS};
 use os_abi::error::KernelErrorCode;
 use os_abi::fixed_ring::FixedRing;
-use os_abi::tlv::validate_args_tlv_v2;
+use os_abi::tlv::validate_args_tlv;
 
 pub const PLUMBER_MAX_HOPS: u8 = SVC_MAX_PLUMB_HOPS;
 pub const PLUMBER_MAX_ATTRS_BYTES: usize = SVC_MAX_PLUMB_ATTR_BYTES;
@@ -33,7 +33,7 @@ pub fn validate_attrs(bytes: &[u8]) -> Result<usize, KernelErrorCode> {
     if bytes.len() > PLUMBER_MAX_ATTRS_BYTES {
         return Err(KernelErrorCode::InvalidLength);
     }
-    let count = validate_args_tlv_v2(bytes)?;
+    let count = validate_args_tlv(bytes)?;
     if count > 16 {
         return Err(KernelErrorCode::InvalidLength);
     }

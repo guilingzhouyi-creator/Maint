@@ -7,7 +7,7 @@ use os_abi::color_abi::{
     PAL_PATH_FG, PAL_PROMPT_OK, TRUSTED_COLOR_MIN_DELTA, rgb_manhattan_distance,
 };
 use os_abi::constants::{UI_PIXEL_FMT_BGRX8888, UI_PIXEL_FMT_RGBX8888};
-use os_abi::display_geom::encode_pixel_v2;
+use os_abi::display_geom::encode_pixel;
 use os_abi::locale_abi::FontAtlasPort;
 use os_gfx_raster::{
     Ascii8x16FontAtlas, BandPaletteCache, client_palette_by_preset, slate_dark_palette,
@@ -38,7 +38,7 @@ fn f3_palettes_band_cache_glyph_atlas_and_2px_lut_parity() {
                     let (ref_fg, ref_bg) = ClientColorResolver::resolve_pair(cp, fg, bg);
                     assert_eq!(
                         cache.resolve_pair(fg, bg),
-                        (encode_pixel_v2(ref_fg, fmt), encode_pixel_v2(ref_bg, fmt))
+                        (encode_pixel(ref_fg, fmt), encode_pixel(ref_bg, fmt))
                     );
                 }
             }
@@ -57,8 +57,8 @@ fn f3_palettes_band_cache_glyph_atlas_and_2px_lut_parity() {
     assert!(font.lookup_glyph_8x16(u32::from('A')).is_some());
     assert_eq!(font.lookup_glyph_16x16(0x4E2D), None);
 
-    let fg = encode_pixel_v2(0x00AA_BBCC, UI_PIXEL_FMT_BGRX8888);
-    let bg = encode_pixel_v2(0x0011_2233, UI_PIXEL_FMT_BGRX8888);
+    let fg = encode_pixel(0x00AA_BBCC, UI_PIXEL_FMT_BGRX8888);
+    let bg = encode_pixel(0x0011_2233, UI_PIXEL_FMT_BGRX8888);
     for mask in 0u8..=u8::MAX {
         let mut actual = [0u32; 8];
         write_glyph_row_8px(&mut actual, mask, bg, fg);

@@ -2,12 +2,12 @@
 //! (`#![no_std]`, zero-alloc, `#![forbid(unsafe_code)]`).
 
 use os_abi::arch_port::ArchPort;
-use os_abi::bus_frame::OperationManifestV2;
+use os_abi::bus_frame::OperationManifest;
 use os_abi::constants::{ABI_DOM_ARGS_V1, ABI_DOM_INTENT_V1, SVC_TIER_T0_READ_ONLY};
 use os_abi::crypto::{domain_hash, sha256_one_block};
 use os_abi::error::KernelErrorCode;
-use os_abi::native_bus::{NativeCapRef, NativeOpKind, NativeReplyV2, OperationPhase};
-use os_abi::uri::CanonicalUriV2;
+use os_abi::native_bus::{NativeCapRef, NativeOpKind, NativeReply, OperationPhase};
+use os_abi::uri::CanonicalUri;
 
 use crate::cspace::CapSpace;
 use crate::governance::receipt::{ReceiptEntry, ReceiptKey};
@@ -70,7 +70,7 @@ pub(crate) fn validate_all_cap_slots<const CAPS: usize>(
     cspace: &CapSpace<CAPS, CAPS>,
     caps: &[NativeCapRef],
     expected_owner_domain: Option<u32>,
-    manifest: &OperationManifestV2,
+    manifest: &OperationManifest,
 ) -> Result<bool, KernelErrorCode> {
     if caps.len() > usize::from(manifest.max_cap_slots) {
         return Err(KernelErrorCode::InvalidTransfer);
@@ -121,7 +121,7 @@ pub(crate) struct NativeRequestView<'a> {
     pub(crate) idempotency_key: u64,
     pub(crate) expected_version: u64,
     pub(crate) approval_id: u64,
-    pub(crate) target_uri: &'a CanonicalUriV2,
+    pub(crate) target_uri: &'a CanonicalUri,
     pub(crate) caps: &'a [NativeCapRef],
     pub(crate) args_slice: &'a [u8],
 }
@@ -141,8 +141,8 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
         &self,
         req: &NativeRequestView<'_>,
         session_badge: u64,
-        mut reply: NativeReplyV2,
-    ) -> Result<NativeReplyV2, KernelErrorCode> {
+        mut reply: NativeReply,
+    ) -> Result<NativeReply, KernelErrorCode> {
         if req.idempotency_key == 0 {
             return Err(KernelErrorCode::InvalidField);
         }
@@ -177,8 +177,8 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
         &mut self,
         req: &NativeRequestView<'_>,
         ctx: NativeCancelCtx,
-        mut reply: NativeReplyV2,
-    ) -> Result<NativeReplyV2, KernelErrorCode> {
+        mut reply: NativeReply,
+    ) -> Result<NativeReply, KernelErrorCode> {
         if req.idempotency_key != 0 {
             if let Some(existing) = self.receipts.lookup(&ctx.key).copied() {
                 if existing.phase != OperationPhase::Cancelled {

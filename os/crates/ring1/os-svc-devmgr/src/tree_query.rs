@@ -3,10 +3,10 @@
 
 use os_abi::device_abi::{
     BusEnumeratorPort, BusKind, DeviceLifecycleState, DriverClassId, DriverClassManagerPort,
-    DriverMatchRuleV2,
+    DriverMatchRule,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlCellV2, IdlColumnDescV2, IdlResultTableV2};
+use os_abi::idl::{IdlCell, IdlColumnDesc, IdlResultTable};
 
 use crate::matcher::DriverMatchTable;
 use crate::orchestrator::DriverOrchestrator;
@@ -51,20 +51,20 @@ pub fn resolve_class_label<'a>(
 }
 
 /// Export live device & bound driver topology from `DriverOrchestrator` using self-reported
-/// bus/class display names (`IdlResultTableV2`, zero hardcoded bus or class match arms).
+/// bus/class display names (`IdlResultTable`, zero hardcoded bus or class match arms).
 #[must_use]
 pub fn export_device_tree_table<const N: usize>(
     orch: &DriverOrchestrator<N>,
     enumerators: &[&dyn BusEnumeratorPort],
     class_managers: &[&dyn DriverClassManagerPort],
-) -> IdlResultTableV2 {
-    let mut table = IdlResultTableV2::new("UNIFIED DEVICE MANAGER TOPOLOGY (dev.tree)");
-    let _ = table.add_column(IdlColumnDescV2::new("UID", 5));
-    let _ = table.add_column(IdlColumnDescV2::new("BUS", 10));
-    let _ = table.add_column(IdlColumnDescV2::new("CLASS", 8));
-    let _ = table.add_column(IdlColumnDescV2::new("STATE", 12));
-    let _ = table.add_column(IdlColumnDescV2::new("VENDOR", 10));
-    let _ = table.add_column(IdlColumnDescV2::new("FAULTS", 6));
+) -> IdlResultTable {
+    let mut table = IdlResultTable::new("UNIFIED DEVICE MANAGER TOPOLOGY (dev.tree)");
+    let _ = table.add_column(IdlColumnDesc::new("UID", 5));
+    let _ = table.add_column(IdlColumnDesc::new("BUS", 10));
+    let _ = table.add_column(IdlColumnDesc::new("CLASS", 8));
+    let _ = table.add_column(IdlColumnDesc::new("STATE", 12));
+    let _ = table.add_column(IdlColumnDesc::new("VENDOR", 10));
+    let _ = table.add_column(IdlColumnDesc::new("FAULTS", 6));
 
     let mut mask = orch.occupied_mask();
     while mask != 0 {
@@ -76,12 +76,12 @@ pub fn export_device_tree_table<const N: usize>(
                 .map(|r| resolve_class_label(DriverClassId(r.class_id), class_managers))
                 .unwrap_or("UNBOUND");
             let row = [
-                IdlCellV2::U64(u64::from(rec.device.device_uid)),
-                IdlCellV2::text(resolve_bus_label(BusKind(rec.device.bus_kind), enumerators)),
-                IdlCellV2::text(class_lbl),
-                IdlCellV2::text(lifecycle_state_label(rec.state)),
-                IdlCellV2::Hex32(u32::from(rec.device.vendor_id)),
-                IdlCellV2::U64(u64::from(rec.fault_count)),
+                IdlCell::U64(u64::from(rec.device.device_uid)),
+                IdlCell::text(resolve_bus_label(BusKind(rec.device.bus_kind), enumerators)),
+                IdlCell::text(class_lbl),
+                IdlCell::text(lifecycle_state_label(rec.state)),
+                IdlCell::Hex32(u32::from(rec.device.vendor_id)),
+                IdlCell::U64(u64::from(rec.fault_count)),
             ];
             if table.push_row(&row).is_err() {
                 break;
@@ -91,10 +91,10 @@ pub fn export_device_tree_table<const N: usize>(
     table
 }
 
-/// Register a batch of open declarative `DriverMatchRuleV2` slices across all 5+ driver classes.
+/// Register a batch of open declarative `DriverMatchRule` slices across all 5+ driver classes.
 pub fn register_class_rules_batch<const CAP: usize>(
     table: &mut DriverMatchTable<CAP>,
-    rule_sets: &[&[DriverMatchRuleV2]],
+    rule_sets: &[&[DriverMatchRule]],
 ) -> Result<usize, KernelErrorCode> {
     let mut registered = 0usize;
     for rules in rule_sets {
