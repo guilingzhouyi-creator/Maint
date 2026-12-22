@@ -29,14 +29,14 @@ use os_user_procmgr::UserProcessManager;
 use crate::console_history::ConsoleHistory;
 use crate::draft_drawer::{ActiveDrawer, DraftState};
 use crate::headless_session::ConsoleLoopEvent;
-use crate::param_complete::{CompletionKind, compute_schema_completion};
+use crate::param_complete::{CompletionKind, CompletionPlan};
 use crate::scrollback::ScrollbackRing;
 use crate::stream_consumer::StreamOutputConsumer;
 use crate::syntax_predict::{PredictionViewMode, compute_predictions};
 use crate::terminal_grid::{
     DEFAULT_GRID_CELLS, DEFAULT_GRID_COLS, DEFAULT_GRID_ROWS, TerminalGridSoA,
 };
-use crate::viewport_scroll::{BssOption, ScrollbarVisibility};
+use crate::viewport_scroll::{BssOption, BssSlotOption, ScrollbarVisibility};
 
 /// Fullscreen frameless unprivileged Ring 2 interactive console engine (`0` unsafe, `0` alloc).
 pub struct InteractiveConsole<
@@ -44,7 +44,7 @@ pub struct InteractiveConsole<
     const ROWS: usize = DEFAULT_GRID_ROWS,
     const CELLS: usize = DEFAULT_GRID_CELLS,
 > {
-    pub catalog: BssOption<CatalogProjectionView<32>>,
+    pub catalog: BssSlotOption<CatalogProjectionView<32>>,
     pub user_procmgr: UserProcessManager<16, 4>,
     pub grid: TerminalGridSoA<COLS, ROWS, CELLS>,
     pub scrollback: ScrollbackRing,
@@ -53,6 +53,7 @@ pub struct InteractiveConsole<
     pub stream_consumer: StreamOutputConsumer,
     pub predict_mode: PredictionViewMode,
     pub draft: DraftState,
+    pub(crate) completion_scratch: CompletionPlan,
     pub(crate) wire_scratch: [u8; 512],
     pub(crate) history_nav: Option<usize>,
     pub(crate) active_pipe_stages: BssOption<PipeStageList>,
@@ -155,11 +156,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         catalog: &CatalogProjectionView<32>,
     ) -> Result<(), KernelErrorCode> {
         scope.validate()?;
-        if let Some(dst) = self.catalog.as_mut() {
-            dst.clone_from(catalog);
-        } else {
-            self.catalog = BssOption::Some(catalog.clone());
-        }
+        self.catalog.emplace_with(|dst| dst.copy_from_ref(catalog));
         self.principal_kind = scope.principal_kind;
         self.principal_max_tier = scope.max_tier.min(SVC_TIER_MAX);
         self.held_rights = scope.max_rights_mask & KERN_CAP_RIGHT_ALL;
@@ -196,24 +193,6 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         catalog: CatalogProjectionView<32>,
     ) -> Result<(), KernelErrorCode> {
         self.switch_session_ref(scope, &catalog)
-    }
-
-    fn refresh_candidate_drawer(&mut self) {
-        if self.predict_mode == PredictionViewMode::ListView
-            && self.draft.len > 0
-            && let Some(cat) = self.catalog.as_ref()
-        {
-            let plan = compute_schema_completion(
-                self.draft.as_str(),
-                cat,
-                self.principal_max_tier,
-                self.held_rights,
-                false,
-            );
-            self.draft.open_completion_plan(&plan);
-        } else if matches!(self.draft.drawer, ActiveDrawer::CandidateList { .. }) {
-            self.draft.drawer = ActiveDrawer::None;
-        }
     }
 
     /// Process one [`KeyEventV2`] inside unprivileged Ring 2 (zero supervisor authority).
@@ -322,33 +301,39 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             if self.draft.len == 0 {
                 return ConsoleLoopEvent::NoOp;
             }
-            let Some(cat) = self.catalog.as_ref() else {
+            if !self.fill_completion_scratch(false) {
                 return ConsoleLoopEvent::NoOp;
+            }
+            let n = {
+                let Self {
+                    draft,
+                    catalog,
+                    history,
+                    completion_scratch,
+                    principal_max_tier,
+                    held_rights,
+                    ..
+                } = self;
+                let pred = if completion_scratch.kind == CompletionKind::Verb
+                    && let Some(cat) = catalog.as_ref()
+                {
+                    compute_predictions(
+                        draft.as_str(),
+                        cat,
+                        history,
+                        *principal_max_tier,
+                        *held_rights,
+                    )
+                } else {
+                    crate::syntax_predict::PredictionResult::empty()
+                };
+                let ghost = if !pred.ghost_suffix().is_empty() {
+                    pred.ghost_suffix()
+                } else {
+                    completion_scratch.ghost_suffix()
+                };
+                draft.append_suffix(ghost)
             };
-            let plan = compute_schema_completion(
-                self.draft.as_str(),
-                cat,
-                self.principal_max_tier,
-                self.held_rights,
-                false,
-            );
-            let pred = if plan.kind == CompletionKind::Verb {
-                compute_predictions(
-                    self.draft.as_str(),
-                    cat,
-                    &self.history,
-                    self.principal_max_tier,
-                    self.held_rights,
-                )
-            } else {
-                crate::syntax_predict::PredictionResult::empty()
-            };
-            let ghost = if !pred.ghost_suffix().is_empty() {
-                pred.ghost_suffix()
-            } else {
-                plan.ghost_suffix()
-            };
-            let n = self.draft.append_suffix(ghost);
             if n > 0 {
                 self.refresh_candidate_drawer();
                 self.redraw_active_prompt();
@@ -371,40 +356,42 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             return ConsoleLoopEvent::Edited;
         }
         if ev.keycode == KEY_TAB {
-            let Some(cat) = self.catalog.as_ref() else {
+            if !self.fill_completion_scratch(true) {
                 return ConsoleLoopEvent::Completed(0);
-            };
-            let plan = compute_schema_completion(
-                self.draft.as_str(),
-                cat,
-                self.principal_max_tier,
-                self.held_rights,
-                true,
-            );
-            let n = usize::from(plan.match_count);
+            }
+            let n = usize::from(self.completion_scratch.match_count);
             if n == 1 {
-                let _ = self.draft.replace_token(
-                    usize::from(plan.replace_start),
-                    plan.lcp_str(),
-                    plan.unique_append_space,
+                let Self {
+                    draft,
+                    completion_scratch,
+                    ..
+                } = self;
+                let _ = draft.replace_token(
+                    usize::from(completion_scratch.replace_start),
+                    completion_scratch.lcp_str(),
+                    completion_scratch.unique_append_space,
                 );
-                self.draft.drawer = ActiveDrawer::None;
+                draft.drawer = ActiveDrawer::None;
                 self.predict_mode = PredictionViewMode::Inline;
                 self.redraw_active_prompt();
             } else if n > 1 {
-                let tok_len = self
-                    .draft
+                let Self {
+                    draft,
+                    completion_scratch,
+                    ..
+                } = self;
+                let tok_len = draft
                     .len
-                    .saturating_sub(usize::from(plan.replace_start));
-                if usize::from(plan.lcp_len) > tok_len {
-                    let _ = self.draft.replace_token(
-                        usize::from(plan.replace_start),
-                        plan.lcp_str(),
+                    .saturating_sub(usize::from(completion_scratch.replace_start));
+                if usize::from(completion_scratch.lcp_len) > tok_len {
+                    let _ = draft.replace_token(
+                        usize::from(completion_scratch.replace_start),
+                        completion_scratch.lcp_str(),
                         false,
                     );
                 }
+                draft.open_completion_plan(completion_scratch);
                 self.predict_mode = PredictionViewMode::ListView;
-                self.draft.open_completion_plan(&plan);
                 self.redraw_active_prompt();
             }
             return ConsoleLoopEvent::Completed(n);

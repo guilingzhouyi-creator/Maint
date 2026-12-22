@@ -221,7 +221,7 @@ pub fn parse_idl_command<const CAP: usize>(
         header,
         payload_len,
         req_seq: 0,
-        op_kind: contract.op_kind,
+        op_kind: contract.op_kind(),
         required_tier: contract.required_tier,
         contract_flags: contract.contract_flags,
         effect_bits: contract.effect_mask.bits(),

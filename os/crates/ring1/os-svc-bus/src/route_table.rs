@@ -34,6 +34,16 @@ pub(crate) struct RouteTable<const CAP: usize> {
 }
 
 impl<const CAP: usize> RouteTable<CAP> {
+    pub(crate) const ZERO: Self = Self {
+        occupied: SlotMask64::new(),
+        slots: [const { RouteSlot::empty() }; CAP],
+        epoch: 0,
+    };
+
+    pub(crate) fn init_zeroed(&mut self) {
+        self.epoch = 1;
+    }
+
     pub(crate) const fn new() -> Self {
         Self {
             occupied: SlotMask64::new(),

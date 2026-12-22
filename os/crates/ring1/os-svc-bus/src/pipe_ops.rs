@@ -1,7 +1,8 @@
 //! Strongly-typed Plan 9 pipeline stage spec & zero-copy cell comparison helpers
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap).
 
-use os_abi::idl::{IdlCellV2, IdlResultTableV2};
+use os_abi::constants::{IDL_MAX_TABLE_COLS, IDL_MAX_TABLE_ROWS};
+use os_abi::idl::{IdlCellV2, IdlColumnDescV2, IdlResultTableV2};
 pub use os_abi::pipe_stage_abi::{MAX_SELECT_COLS, PipeStageSpec};
 use os_abi::pipeline_abi::PipeCmpOp;
 use os_abi::utf8::contains_ascii_ci;
@@ -79,4 +80,70 @@ pub(crate) fn cmp_cells(a: &IdlCellV2, b: &IdlCellV2) -> core::cmp::Ordering {
     let sa = a.as_text_bytes().unwrap_or(&[]);
     let sb = b.as_text_bytes().unwrap_or(&[]);
     sa.cmp(sb)
+}
+
+/// Compact evaluated Plan 9 row/column schedule (`<= 56 B` stack).
+pub(crate) struct PipeStagePlan {
+    pub order: [u8; IDL_MAX_TABLE_ROWS],
+    pub active_len: usize,
+    pub col_map: [u8; IDL_MAX_TABLE_COLS],
+    pub out_cols: usize,
+    pub is_count_agg: bool,
+}
+
+/// Apply a precomputed Plan 9 row/column plan directly onto `table` in place using 48 B of
+/// `orig_at`/`cur_at` permutation tracking (zero 7.8 KiB temporary `IdlResultTableV2` on stack).
+pub(crate) fn apply_plan_in_place(table: &mut IdlResultTableV2, plan: &PipeStagePlan) {
+    if plan.is_count_agg {
+        table.columns[0] = IdlColumnDescV2::new("COUNT", 10);
+        table.col_count = 1;
+        table.rows[0][0] = IdlCellV2::U64(plan.active_len as u64);
+        table.row_count = 1;
+        return;
+    }
+    let total_rows = usize::from(table.row_count).min(IDL_MAX_TABLE_ROWS);
+    let mut orig_at = [0u8; IDL_MAX_TABLE_ROWS];
+    let mut cur_at = [0u8; IDL_MAX_TABLE_ROWS];
+    let mut idx = 0usize;
+    while idx < total_rows {
+        orig_at[idx] = idx as u8;
+        cur_at[idx] = idx as u8;
+        idx += 1;
+    }
+    let mut dst = 0usize;
+    while dst < plan.active_len {
+        let want_orig = usize::from(plan.order[dst]);
+        let src = usize::from(cur_at[want_orig]);
+        if src != dst {
+            table.rows.swap(dst, src);
+            let moved_orig = usize::from(orig_at[dst]);
+            orig_at[dst] = want_orig as u8;
+            orig_at[src] = moved_orig as u8;
+            cur_at[want_orig] = dst as u8;
+            cur_at[moved_orig] = src as u8;
+        }
+        dst += 1;
+    }
+    let orig_cols = usize::from(table.col_count).min(IDL_MAX_TABLE_COLS);
+    let col_changed = plan.out_cols != orig_cols
+        || plan.col_map[..plan.out_cols]
+            .iter()
+            .enumerate()
+            .any(|(i, &c)| usize::from(c) != i);
+    if col_changed {
+        let mut cols_tmp = [IdlColumnDescV2::empty(); IDL_MAX_TABLE_COLS];
+        for (d, &s) in plan.col_map[..plan.out_cols].iter().enumerate() {
+            cols_tmp[d] = table.columns[usize::from(s)];
+        }
+        table.columns[..plan.out_cols].copy_from_slice(&cols_tmp[..plan.out_cols]);
+        for row in table.rows.iter_mut().take(plan.active_len) {
+            let mut row_tmp = [IdlCellV2::Empty; IDL_MAX_TABLE_COLS];
+            for (d, &s) in plan.col_map[..plan.out_cols].iter().enumerate() {
+                row_tmp[d] = row[usize::from(s)];
+            }
+            row[..plan.out_cols].copy_from_slice(&row_tmp[..plan.out_cols]);
+        }
+    }
+    table.col_count = plan.out_cols as u8;
+    table.row_count = plan.active_len as u8;
 }

@@ -41,7 +41,9 @@ pub use l0_renderer::{
     coalesce_dirty_rects, coalesce_dirty_rects_exact, next_dirty_band_span,
     rasterize_l0_packed_band, rasterize_l0_scrollbar_op,
 };
-pub use param_complete::{CompletionKind, CompletionPlan, compute_schema_completion};
+pub use param_complete::{
+    CompletionKind, CompletionPlan, compute_schema_completion, compute_schema_completion_into,
+};
 pub use pipe_parse::{ParsedPlan9Line, parse_plan9_pipeline};
 pub use screen_model::{ConsoleScreenModel, StyledRow};
 pub use scrollback::{SCROLLBACK_ARENA_BYTES, SCROLLBACK_MAX_LINES, ScrollbackRing};

@@ -133,25 +133,26 @@ pub fn init_kv_table(title: &str) -> IdlResultTableV2 {
     t
 }
 
-/// Helper building the capability-scoped `console.help` / `idl.list` table from [`IdlSchemaRegistry`].
-#[must_use]
-pub fn build_scoped_idl_list_table<const CAP: usize>(
+/// Fill a caller-owned `out` table with the capability-scoped `console.help` / `idl.list` table
+/// (eliminates a 7.8 KiB by-value stack return copy on Ring 1's bounded stack).
+pub fn build_scoped_idl_list_table_into<const CAP: usize>(
     registry: &IdlSchemaRegistry<CAP>,
     principal_max_tier: u8,
     held_rights_mask: u32,
-) -> IdlResultTableV2 {
-    let mut t = IdlResultTableV2::new("CAPABILITY-SCOPED NATIVE IDL COMMANDS");
-    let _ = t.add_column(IdlColumnDescV2::new("VERB", 24));
-    let _ = t.add_column(IdlColumnDescV2::new("TIER", 5));
-    let _ = t.add_column(IdlColumnDescV2::new("DOMAIN", 7));
-    let _ = t.add_column(IdlColumnDescV2::new("SUMMARY", 32));
+    out: &mut IdlResultTableV2,
+) {
+    out.reset_with_title_bytes(b"CAPABILITY-SCOPED NATIVE IDL COMMANDS");
+    let _ = out.add_column(IdlColumnDescV2::new("VERB", 24));
+    let _ = out.add_column(IdlColumnDescV2::new("TIER", 5));
+    let _ = out.add_column(IdlColumnDescV2::new("DOMAIN", 7));
+    let _ = out.add_column(IdlColumnDescV2::new("SUMMARY", 32));
     registry.for_each_scoped(principal_max_tier, held_rights_mask, "", |c| {
         let tier = match c.required_tier {
             0 => "T0",
             1 => "T1",
             _ => "T2",
         };
-        t.push_row(&[
+        out.push_row(&[
             IdlCellV2::text(c.name_str()),
             IdlCellV2::text(tier),
             IdlCellV2::U64(u64::from(c.domain_id)),
@@ -159,6 +160,17 @@ pub fn build_scoped_idl_list_table<const CAP: usize>(
         ])
         .is_ok()
     });
+}
+
+/// Helper building the capability-scoped `console.help` / `idl.list` table from [`IdlSchemaRegistry`].
+#[must_use]
+pub fn build_scoped_idl_list_table<const CAP: usize>(
+    registry: &IdlSchemaRegistry<CAP>,
+    principal_max_tier: u8,
+    held_rights_mask: u32,
+) -> IdlResultTableV2 {
+    let mut t = IdlResultTableV2::new("");
+    build_scoped_idl_list_table_into(registry, principal_max_tier, held_rights_mask, &mut t);
     t
 }
 
@@ -173,6 +185,12 @@ impl<const CAP: usize> Default for QueryProviderRegistry<CAP> {
 }
 
 impl<const CAP: usize> QueryProviderRegistry<CAP> {
+    pub const ZERO: Self = Self(RouteTable::ZERO);
+
+    pub fn init_zeroed(&mut self) {
+        self.0.init_zeroed();
+    }
+
     #[must_use]
     pub const fn new() -> Self {
         Self(RouteTable::new())
@@ -211,6 +229,19 @@ impl<const CAP: usize> QueryProviderRegistry<CAP> {
         self.0.resolve(domain_id, operation_id)
     }
 
+    pub fn dispatch_resolved(
+        &self,
+        pidx: usize,
+        ctx: &QueryContext<'_>,
+        providers: &[&dyn QueryProviderPort],
+        out: &mut IdlResultTableV2,
+    ) -> Result<bool, KernelErrorCode> {
+        let Some(provider) = providers.get(pidx) else {
+            return Err(KernelErrorCode::ToolNotFound);
+        };
+        provider.query(ctx, out)
+    }
+
     pub fn dispatch(
         &self,
         domain_id: u16,
@@ -221,10 +252,7 @@ impl<const CAP: usize> QueryProviderRegistry<CAP> {
         let Some(pidx) = self.resolve(domain_id, ctx.operation_id) else {
             return Ok(false);
         };
-        let Some(provider) = providers.get(pidx) else {
-            return Err(KernelErrorCode::ToolNotFound);
-        };
-        provider.query(ctx, out)
+        self.dispatch_resolved(pidx, ctx, providers, out)
     }
 }
 
@@ -240,6 +268,12 @@ impl<const CAP: usize> Default for ServiceHandlerRegistry<CAP> {
 }
 
 impl<const CAP: usize> ServiceHandlerRegistry<CAP> {
+    pub const ZERO: Self = Self(RouteTable::ZERO);
+
+    pub fn init_zeroed(&mut self) {
+        self.0.init_zeroed();
+    }
+
     #[must_use]
     pub const fn new() -> Self {
         Self(RouteTable::new())
@@ -302,6 +336,12 @@ impl<const CAP: usize> Default for T2ActionExecutorRegistry<CAP> {
 }
 
 impl<const CAP: usize> T2ActionExecutorRegistry<CAP> {
+    pub const ZERO: Self = Self(RouteTable::ZERO);
+
+    pub fn init_zeroed(&mut self) {
+        self.0.init_zeroed();
+    }
+
     #[must_use]
     pub const fn new() -> Self {
         Self(RouteTable::new())

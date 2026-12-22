@@ -168,17 +168,15 @@ impl DraftState {
         prefix.chars().count()
     }
 
-    /// Scrub all draft bytes, cursor, overflow flag, staged paste, and drawer state.
+    /// Scrub active draft bytes, cursor, overflow flag, staged paste, and drawer state.
     pub fn clear(&mut self) {
-        self.buf = [0u8; MAX_CONSOLE_LINE_BYTES];
+        self.buf[..self.len.min(MAX_CONSOLE_LINE_BYTES)].fill(0);
         self.len = 0;
         self.cursor = 0;
         self.overflowed = false;
-        self.paste_buf = [0u8; MAX_CONSOLE_LINE_BYTES];
+        self.paste_buf[..self.paste_len.min(MAX_CONSOLE_LINE_BYTES)].fill(0);
         self.paste_len = 0;
-        self.cand_items = [[0u8; 48]; 6];
         self.cand_lens = [0u8; 6];
-        self.cand_meta = [[0u8; 64]; 6];
         self.cand_meta_lens = [0u8; 6];
         self.cand_kind = CompletionKind::Verb;
         self.cand_replace_start = 0;

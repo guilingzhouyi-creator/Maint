@@ -240,6 +240,13 @@ pub struct TrustedPaletteV2 {
 }
 
 impl TrustedPaletteV2 {
+    /// All-zero sentinel allowing `.bss` (`SHT_NOBITS`) placement before runtime preset init.
+    pub const ZERO: Self = Self {
+        preset_id: 0,
+        reserved0: 0,
+        colors: [0u32; TRUSTED_COLOR_COUNT],
+    };
+
     #[inline(always)]
     #[must_use]
     pub const fn color(self, slot: TrustedColorSlot) -> u32 {

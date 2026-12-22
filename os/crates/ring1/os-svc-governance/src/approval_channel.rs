@@ -93,6 +93,15 @@ impl<const N: usize> Default for Ring1ApprovalChannel<N> {
 }
 
 impl<const N: usize> Ring1ApprovalChannel<N> {
+    pub const ZERO: Self = Self {
+        next_approval_id: 0,
+        slots: [const { StagedApprovalIntent::empty() }; N],
+    };
+
+    pub fn init_zeroed(&mut self) {
+        self.next_approval_id = 1;
+    }
+
     #[must_use]
     pub const fn new() -> Self {
         Self {

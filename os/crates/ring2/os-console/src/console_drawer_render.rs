@@ -13,18 +13,13 @@ use os_abi::utf8::str_from_fixed;
 use crate::console_table::{access_badge_for_entry, format_entry_params, write_fitted};
 use crate::draft_drawer::ActiveDrawer;
 use crate::interactive_console::InteractiveConsole;
-use crate::param_complete::{CompletionKind, CompletionPlan};
+use crate::param_complete::CompletionKind;
 use crate::syntax_predict::PredictionViewMode;
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
 {
-    pub(crate) fn paint_active_drawer(
-        &mut self,
-        r: usize,
-        vr: usize,
-        plan: &CompletionPlan,
-    ) -> usize {
+    pub(crate) fn paint_active_drawer(&mut self, r: usize, vr: usize) -> usize {
         match self.draft.drawer {
             ActiveDrawer::CandidateList { selected, count } => {
                 let kind = self.draft.cand_kind;
@@ -64,18 +59,23 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 "] Enter=load line 1 | Esc=discard",
             ),
             _ if self.predict_mode == PredictionViewMode::ListView => {
+                let kind = self.completion_scratch.kind;
+                let count = usize::from(self.completion_scratch.list_count).min(6);
                 let mut drawn = 0usize;
-                for i in 0..usize::from(plan.list_count).min(6) {
+                for i in 0..count {
                     if r + 1 + i >= vr {
                         break;
                     }
-                    let ilen = usize::from(plan.list_lens[i]).min(48);
-                    let mlen = usize::from(plan.list_meta_lens[i]).min(64);
+                    let (mut ic, mut mc) = ([0u8; 48], [0u8; 64]);
+                    let ilen = usize::from(self.completion_scratch.list_lens[i]).min(48);
+                    let mlen = usize::from(self.completion_scratch.list_meta_lens[i]).min(64);
+                    ic[..ilen].copy_from_slice(&self.completion_scratch.list_items[i][..ilen]);
+                    mc[..mlen].copy_from_slice(&self.completion_scratch.list_meta[i][..mlen]);
                     self.paint_enriched_candidate_row(
                         r + 1 + i,
-                        plan.kind,
-                        str_from_fixed(&plan.list_items[i], ilen),
-                        str_from_fixed(&plan.list_meta[i], mlen),
+                        kind,
+                        str_from_fixed(&ic, ilen),
+                        str_from_fixed(&mc, mlen),
                         i == 0,
                     );
                     drawn = i + 1;

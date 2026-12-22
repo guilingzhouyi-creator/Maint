@@ -110,7 +110,7 @@ impl ActiveMount {
                 resource_id: 0,
             },
             mode: MountAccessMode::ReadOnly,
-            lifetime: MountLifetime::Session,
+            lifetime: MountLifetime::Task,
             session_id: 0,
             active_refs: 0,
             draining: false,
@@ -134,6 +134,18 @@ impl<const VOLS: usize, const MOUNTS: usize> Default for MemoryVolumeTable<VOLS,
 }
 
 impl<const VOLS: usize, const MOUNTS: usize> MemoryVolumeTable<VOLS, MOUNTS> {
+    pub const ZERO: Self = Self {
+        volumes: [const { MemoryVolume::empty() }; VOLS],
+        mounts: [const { ActiveMount::empty() }; MOUNTS],
+        ns_version: 0,
+        next_mount_id: 0,
+    };
+
+    pub fn init_zeroed(&mut self) {
+        self.ns_version = 1;
+        self.next_mount_id = 1;
+    }
+
     #[must_use]
     pub const fn new() -> Self {
         Self {

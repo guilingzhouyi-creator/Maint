@@ -111,6 +111,7 @@ pub struct Ring2LoopHost<'a> {
     hdr: ConsoleShmPortalHeaderV2,
     frame_seq: u64,
     pending_dirty: u16,
+    last_fast_status_seq: u32,
 }
 
 impl<'a> Ring2LoopHost<'a> {
@@ -123,6 +124,7 @@ impl<'a> Ring2LoopHost<'a> {
             hdr,
             frame_seq: 0,
             pending_dirty: 0,
+            last_fast_status_seq: 0,
         }
     }
 
@@ -159,14 +161,21 @@ impl<'a> Ring2LoopHost<'a> {
         }
     }
 
-    /// Zero-syscall Domain A fast-status sync into `app`.
+    /// Zero-syscall Domain A fast-status sync into `app` (O(1) early-return when sequence unchanged).
     pub fn sync_fast_status<A: Ring2App>(&mut self, app: &mut A) {
-        self.portal.with_regions(|r| {
+        let prev_seq = self.last_fast_status_seq;
+        let next_seq = self.portal.with_regions(|r| {
             let seq = r.fast_status.sequence();
+            if seq != 0 && seq == prev_seq {
+                return prev_seq;
+            }
             if let Some(snap) = r.fast_status.read_consistent() {
                 app.on_fast_status(seq, snap, r.locale_bytes);
+                return seq;
             }
+            prev_seq
         });
+        self.last_fast_status_seq = next_seq;
     }
 
     /// Commit pending dirty rects, invoke Ring 1 over Domain C3/D, and pass zero-copy reply views.
@@ -272,10 +281,10 @@ impl<'a> Ring2LoopHost<'a> {
         let stride = self.hdr.fb_stride_pixels as usize;
         let band_h = self.hdr.surface_band_height_px().max(16).min(fb_h);
         self.frame_seq = self.frame_seq.saturating_add(1);
-        let mut cursor_y = 0u16;
-        while let Some((y, cur_h)) = app.next_dirty_band(cursor_y, band_h, fb_h) {
-            let next_after = y.saturating_add(cur_h);
-            let is_last = app.next_dirty_band(next_after, band_h, fb_h).is_none();
+        let mut cur_band = app.next_dirty_band(0, band_h, fb_h);
+        while let Some((y, cur_h)) = cur_band {
+            let next_band = app.next_dirty_band(y.saturating_add(cur_h), band_h, fb_h);
+            let is_last = next_band.is_none();
             let staged = self.portal.with_regions(|r| {
                 let mut ctx = FrameBandContext {
                     fb_width: fb_w,
@@ -300,7 +309,7 @@ impl<'a> Ring2LoopHost<'a> {
                     let _ = sys_surface_commit_batch(staged, self.frame_seq);
                 }
             }
-            cursor_y = next_after;
+            cur_band = next_band;
         }
         self.portal.with_regions(|r| {
             app.on_frame_committed(r.heartbeat, now_tick, self.frame_seq);

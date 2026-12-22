@@ -15,10 +15,7 @@ use os_abi::constants::{
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlCellV2, IdlColumnDescV2, IdlResultTableV2};
 use os_abi::operation_abi::DataFreshness;
-use os_svc_bus::{
-    IdlSchemaRegistry, QueryContext, QueryProviderPort, QueryProviderRegistry,
-    build_scoped_idl_list_table,
-};
+use os_svc_bus::{IdlSchemaRegistry, QueryContext, QueryProviderPort, QueryProviderRegistry};
 use os_svc_compositor::CompositorStatsSnapshot;
 
 /// Declarative route table for live Ring 0/Ring 1 telemetry queries (`provider_idx = 0`).
@@ -414,10 +411,11 @@ impl<const CAP: usize> QueryProviderPort for IdlCatalogQueryProvider<'_, CAP> {
         if !matches!(ctx.operation_id, OP_CONSOLE_HELP | OP_IDL_SCHEMA_LIST) {
             return Ok(false);
         }
-        *out = build_scoped_idl_list_table(
+        os_svc_bus::build_scoped_idl_list_table_into(
             self.registry,
             ctx.peer.session_max_tier,
             ctx.peer.session_rights_mask,
+            out,
         );
         Ok(true)
     }

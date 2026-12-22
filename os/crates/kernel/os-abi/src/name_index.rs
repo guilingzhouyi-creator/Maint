@@ -58,6 +58,9 @@ impl Default for NameBucketIndex128 {
 }
 
 impl NameBucketIndex128 {
+    /// All-zero sentinel allowing `.bss` (`SHT_NOBITS`) placement before `clear()` at startup.
+    pub const ZERO: Self = Self { buckets: [0; 128] };
+
     #[must_use]
     pub const fn new() -> Self {
         Self {

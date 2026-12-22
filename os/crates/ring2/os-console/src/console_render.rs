@@ -18,9 +18,10 @@ use os_abi::locale_abi::{
 use os_abi::utf8::str_from_fixed;
 
 use crate::console::{ConsoleParseError, ConsoleParseErrorKind, MAX_CONSOLE_LINE_BYTES};
+use crate::console_table::{ViewportColumnLayout, write_fitted};
 use crate::draft_drawer::{ActiveDrawer, escape_display_text};
 use crate::interactive_console::InteractiveConsole;
-use crate::param_complete::{CompletionKind, CompletionPlan, compute_schema_completion};
+use crate::param_complete::{CompletionKind, compute_schema_completion_into};
 use crate::syntax_predict::{
     PredictionViewMode, StyledTokenSpan, compute_predictions, format_epoch_tag,
     highlight_input_line, principal_label, tier_envelope_label,
@@ -85,25 +86,56 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.grid.clear_row_tail(r, end_c, PAL_BG);
     }
 
+    pub(crate) fn fill_completion_scratch(&mut self, allow_empty_verb: bool) -> bool {
+        let Self {
+            draft,
+            catalog,
+            completion_scratch,
+            principal_max_tier,
+            held_rights,
+            ..
+        } = self;
+        let Some(cat) = catalog.as_ref() else {
+            completion_scratch.reset();
+            return false;
+        };
+        compute_schema_completion_into(
+            draft.as_str(),
+            cat,
+            *principal_max_tier,
+            *held_rights,
+            allow_empty_verb,
+            completion_scratch,
+        );
+        true
+    }
+
+    pub(crate) fn refresh_candidate_drawer(&mut self) {
+        if self.predict_mode == PredictionViewMode::ListView
+            && self.draft.len > 0
+            && self.fill_completion_scratch(false)
+        {
+            let Self {
+                draft,
+                completion_scratch,
+                ..
+            } = self;
+            draft.open_completion_plan(completion_scratch);
+        } else if matches!(self.draft.drawer, ActiveDrawer::CandidateList { .. }) {
+            self.draft.drawer = ActiveDrawer::None;
+        }
+    }
+
     pub(crate) fn redraw_active_prompt(&mut self) {
         let vr = self.grid.scroll_rows();
-        let plan = if !self.draft.overflowed
-            && self.draft.len > 0
-            && let Some(cat) = self.catalog.as_ref()
-        {
-            compute_schema_completion(
-                self.draft.as_str(),
-                cat,
-                self.principal_max_tier,
-                self.held_rights,
-                false,
-            )
+        if !self.draft.overflowed && self.draft.len > 0 {
+            let _ = self.fill_completion_scratch(false);
         } else {
-            CompletionPlan::empty()
-        };
+            self.completion_scratch.reset();
+        }
         let hist_pred = if !self.draft.overflowed
             && self.draft.len > 0
-            && plan.kind == CompletionKind::Verb
+            && self.completion_scratch.kind == CompletionKind::Verb
             && let Some(cat) = self.catalog.as_ref()
         {
             compute_predictions(
@@ -126,7 +158,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 | ActiveDrawer::PreviewConfirm { .. }
                 | ActiveDrawer::PasteStaging { .. } => 1,
                 ActiveDrawer::None if self.predict_mode == PredictionViewMode::ListView => {
-                    usize::from(plan.list_count).min(6)
+                    usize::from(self.completion_scratch.list_count).min(6)
                 }
                 ActiveDrawer::None => 0,
             }
@@ -181,7 +213,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             let ghost = if !hist_pred.ghost_suffix().is_empty() {
                 hist_pred.ghost_suffix()
             } else {
-                plan.ghost_suffix()
+                self.completion_scratch.ghost_suffix()
             };
             if !ghost.is_empty() {
                 tail_col = self
@@ -207,7 +239,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             self.grid.clear_row_tail(r + 1, e, PAL_BG);
             1
         } else {
-            self.paint_active_drawer(r, vr, &plan)
+            self.paint_active_drawer(r, vr)
         };
         let mut clear_i = next_drawn;
         while clear_i < prev_drawn && r + 1 + clear_i < vr {
@@ -215,6 +247,26 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             clear_i += 1;
         }
         self.listview_drawn_rows = next_drawn as u8;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn paint_escaped_input(
+        &mut self,
+        row: usize,
+        start_col: usize,
+        raw_input: &str,
+    ) -> Option<usize> {
+        let mut esc_buf = [0u8; MAX_CONSOLE_LINE_BYTES * 2];
+        let esc_len = escape_display_text(raw_input, &mut esc_buf);
+        if esc_len == raw_input.len() {
+            return None;
+        }
+        let display_str = str_from_fixed(&esc_buf, esc_len);
+        let _ = self
+            .grid
+            .write_str_at(row, start_col, display_str, PAL_FG, PAL_BG);
+        Some(start_col + display_str.chars().count())
     }
 
     pub(crate) fn paint_highlighted_input(&mut self, row: usize, start_col: usize) -> usize {
@@ -225,14 +277,11 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let mut copy = [0u8; MAX_CONSOLE_LINE_BYTES];
         copy[..n].copy_from_slice(&self.draft.buf[..n]);
         let raw_input = str_from_fixed(&copy, n);
-        let mut esc_buf = [0u8; MAX_CONSOLE_LINE_BYTES * 2];
-        let esc_len = escape_display_text(raw_input, &mut esc_buf);
-        let display_str = str_from_fixed(&esc_buf, esc_len);
-        if esc_len != n {
-            let _ = self
-                .grid
-                .write_str_at(row, start_col, display_str, PAL_FG, PAL_BG);
-            return start_col + display_str.chars().count();
+        let all_printable_ascii = copy[..n].iter().all(|&b| (0x20..=0x7E).contains(&b));
+        if !all_printable_ascii
+            && let Some(end_col) = self.paint_escaped_input(row, start_col, raw_input)
+        {
+            return end_col;
         }
         let mut spans = [StyledTokenSpan::default(); 24];
         let span_n = self.catalog.as_ref().map_or(0, |cat| {
@@ -299,5 +348,90 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         };
         let msg = locale.resolve(id, english_default_message(id));
         self.push_status_line(msg, PAL_TOK_ERROR);
+    }
+
+    /// Stream live Ring 2 session jobs directly onto `TerminalGridSoA` (zero 7.7 KiB stack table).
+    #[inline(never)]
+    pub(crate) fn render_local_jobs_stream(&mut self) {
+        let mut nat = [8usize, 12, 8, 28];
+        self.user_procmgr
+            .for_each_session_job(self.active_session_id, |_jid, st, _sc, lbl| {
+                nat[1] = nat[1].max(st.len());
+                nat[3] = nat[3].max(lbl.chars().count());
+            });
+        let layout = ViewportColumnLayout::compute(
+            self.grid.visible_cols(),
+            2,
+            &[8, 12, 8, 28],
+            &nat,
+            0b1000,
+        );
+        self.push_status_line(
+            "RING 2 USER JOBS (os-user-procmgr)",
+            os_abi::color_abi::PAL_TOK_COMMAND,
+        );
+        let hdr_row = self.newline_scrolled();
+        for (i, label) in ["JOB_ID", "STATE", "STAGES", "COMMAND"].iter().enumerate() {
+            write_fitted(
+                &mut self.grid,
+                hdr_row,
+                layout.starts[i],
+                layout.widths[i],
+                label,
+                PAL_TOK_TYPE,
+                PAL_BG,
+            );
+        }
+        let Self {
+            user_procmgr,
+            grid,
+            scrollback,
+            active_session_id,
+            ..
+        } = self;
+        user_procmgr.for_each_session_job(*active_session_id, |jid, st, sc, lbl| {
+            let vr = grid.newline_with(PAL_BG, |ev| scrollback.push_row(ev, PAL_BG));
+            let mut b1 = [0u8; 24];
+            let l1 = write_u64_dec(&mut b1, 0, u64::from(jid));
+            write_fitted(
+                grid,
+                vr,
+                layout.starts[0],
+                layout.widths[0],
+                str_from_fixed(&b1, l1),
+                os_abi::color_abi::PAL_TOK_NUMBER,
+                PAL_BG,
+            );
+            write_fitted(
+                grid,
+                vr,
+                layout.starts[1],
+                layout.widths[1],
+                st,
+                os_abi::color_abi::PAL_TOK_STRING,
+                PAL_BG,
+            );
+            let mut b2 = [0u8; 16];
+            let l2 = write_u64_dec(&mut b2, 0, u64::from(sc));
+            write_fitted(
+                grid,
+                vr,
+                layout.starts[2],
+                layout.widths[2],
+                str_from_fixed(&b2, l2),
+                os_abi::color_abi::PAL_TOK_NUMBER,
+                PAL_BG,
+            );
+            write_fitted(
+                grid,
+                vr,
+                layout.starts[3],
+                layout.widths[3],
+                lbl,
+                os_abi::color_abi::PAL_TOK_STRING,
+                PAL_BG,
+            );
+        });
+        self.advance_to_new_prompt();
     }
 }

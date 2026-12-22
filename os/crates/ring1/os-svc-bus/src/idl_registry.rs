@@ -27,7 +27,7 @@ pub struct IdlSchemaRegistry<const CAP: usize = 32> {
     occupied: SlotMask64<CAP>,
     name_index: NameBucketIndex128,
     registry_epoch: u64,
-    slots: [IdlOpContractV2; CAP],
+    slots: [Option<IdlOpContractV2>; CAP],
 }
 
 impl<const CAP: usize> Default for IdlSchemaRegistry<CAP> {
@@ -37,6 +37,26 @@ impl<const CAP: usize> Default for IdlSchemaRegistry<CAP> {
 }
 
 impl<const CAP: usize> IdlSchemaRegistry<CAP> {
+    /// All-zero sentinel for `SHT_NOBITS` `.bss` placement; call [`Self::init_zeroed`] before use.
+    pub const ZERO: Self = Self {
+        hot_prefix4: [0; CAP],
+        hot_tier: [0; CAP],
+        hot_rights: [0; CAP],
+        hot_domain: [0; CAP],
+        hot_op_id: [0; CAP],
+        occupied: SlotMask64::new(),
+        name_index: NameBucketIndex128::ZERO,
+        registry_epoch: 0,
+        slots: [None; CAP],
+    };
+
+    /// Initialize an all-zero `.bss` instance in-place without staging ~32 KiB on the stack.
+    pub fn init_zeroed(&mut self) {
+        self.hot_tier.fill(u8::MAX);
+        self.name_index.clear();
+        self.registry_epoch = 1;
+    }
+
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -48,16 +68,18 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
             occupied: SlotMask64::new(),
             name_index: NameBucketIndex128::new(),
             registry_epoch: 1,
-            slots: [const { IdlOpContractV2::empty() }; CAP],
+            slots: [None; CAP],
         }
     }
 
     fn rebuild_name_index(&mut self) {
         self.name_index.clear();
         for i in self.occupied.iter() {
-            let len = usize::from(self.slots[i].name_len).min(self.slots[i].name.len());
-            let name_copy = self.slots[i].name;
-            self.name_index.insert(i, &name_copy[..len]);
+            if let Some(slot) = &self.slots[i] {
+                let len = usize::from(slot.name_len).min(slot.name.len());
+                let name_copy = slot.name;
+                self.name_index.insert(i, &name_copy[..len]);
+            }
         }
     }
 
@@ -92,7 +114,10 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         for i in self.occupied.iter() {
             if (self.hot_domain[i] == contract.domain_id
                 && self.hot_op_id[i] == contract.operation_id)
-                || (self.hot_prefix4[i] == p4 && self.slots[i].name_bytes() == new_name)
+                || (self.hot_prefix4[i] == p4
+                    && self.slots[i]
+                        .as_ref()
+                        .is_some_and(|s| s.name_bytes() == new_name))
             {
                 return Err(KernelErrorCode::ProviderConflict);
             }
@@ -105,9 +130,9 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         self.hot_rights[free] = contract.required_cap_rights;
         self.hot_domain[free] = contract.domain_id;
         self.hot_op_id[free] = contract.operation_id;
-        self.slots[free] = contract;
         let name_len = usize::from(contract.name_len).min(contract.name.len());
         self.name_index.insert(free, &contract.name[..name_len]);
+        self.slots[free] = Some(contract);
         self.registry_epoch = self.registry_epoch.saturating_add(1);
         Ok(free)
     }
@@ -140,7 +165,9 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
             if self.hot_domain[i] == contract.domain_id
                 && self.hot_op_id[i] == contract.operation_id
             {
-                let old = &self.slots[i];
+                let Some(old) = self.slots[i].as_ref() else {
+                    continue;
+                };
                 Self::verify_upgrade_monotonic(old, &contract)?;
                 let name_changed = old.name_bytes() != contract.name_bytes();
                 if name_changed && self.lookup_by_name(contract.name_str()).is_some() {
@@ -149,7 +176,7 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
                 self.hot_prefix4[i] = inline_prefix4(contract.name_bytes());
                 self.hot_tier[i] = contract.required_tier;
                 self.hot_rights[i] = contract.required_cap_rights;
-                self.slots[i] = contract;
+                self.slots[i] = Some(contract);
                 if name_changed {
                     self.rebuild_name_index();
                 }
@@ -171,7 +198,7 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
                 self.hot_rights[i] = 0;
                 self.hot_domain[i] = 0;
                 self.hot_op_id[i] = 0;
-                self.slots[i] = IdlOpContractV2::empty();
+                self.slots[i] = None;
                 removed += 1;
             }
         }
@@ -208,16 +235,16 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         let idx = self.name_index.lookup(nb, |i| {
             self.occupied.is_occupied(i)
                 && self.hot_prefix4[i] == p4
-                && self.slots[i].name_bytes() == nb
+                && self.slots[i].as_ref().is_some_and(|s| s.name_bytes() == nb)
         })?;
-        Some(&self.slots[idx])
+        self.slots[idx].as_ref()
     }
 
     #[must_use]
     pub fn lookup_by_id(&self, domain_id: u16, operation_id: u32) -> Option<&IdlOpContractV2> {
         for i in self.occupied.iter() {
             if self.hot_domain[i] == domain_id && self.hot_op_id[i] == operation_id {
-                return Some(&self.slots[i]);
+                return self.slots[i].as_ref();
             }
         }
         None
@@ -229,7 +256,9 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         F: FnMut(&IdlOpContractV2) -> bool,
     {
         for i in self.occupied.iter() {
-            if !f(&self.slots[i]) {
+            if let Some(c) = self.slots[i].as_ref()
+                && !f(c)
+            {
                 break;
             }
         }
@@ -257,8 +286,10 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
             {
                 continue;
             }
-            let c = &self.slots[i];
-            if c.name_bytes().starts_with(pbytes) && !f(c) {
+            if let Some(c) = self.slots[i].as_ref()
+                && c.name_bytes().starts_with(pbytes)
+                && !f(c)
+            {
                 break;
             }
         }

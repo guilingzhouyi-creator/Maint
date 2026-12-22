@@ -237,4 +237,23 @@ fn operation_enums_plan_fsm_and_catalog_projection_lcp() {
     let (cnt, lcp_len) = view.complete_with_lcp("storage.", 2, u32::MAX, &mut cands, &mut lcp);
     assert_eq!(cnt, 2);
     assert_eq!(core::str::from_utf8(&lcp[..lcp_len]), Ok("storage."));
+
+    // Zero-stack-copy `copy_from_ref` matches cloned catalog entry-for-entry, and `reset_header`
+    // resets ConsoleIpcReplyV2 header cleanly without wiping unused chunk slots.
+    let mut dst_view = CatalogProjectionView::<8>::ZERO;
+    dst_view.copy_from_ref(&view);
+    assert_eq!(dst_view.len(), view.len());
+    assert!(dst_view.lookup_by_name("storage.mount").is_some());
+    assert!(dst_view.lookup_by_name("dev.list").is_some());
+
+    let mut rep = os_abi::console_shm::ConsoleIpcReplyV2::empty();
+    rep.req_seq = 99;
+    rep.chunk_count = 3;
+    rep.status = 7;
+    rep.chunks[0].payload[0] = 0xAA;
+    rep.reset_header();
+    assert_eq!(rep.req_seq, 0);
+    assert_eq!(rep.chunk_count, 0);
+    assert_eq!(rep.status, 0);
+    assert_eq!(rep.chunks[0].payload[0], 0xAA);
 }

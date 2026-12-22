@@ -86,6 +86,16 @@ impl<const CAP: usize> Default for OperationReceiptLedger<CAP> {
 }
 
 impl<const CAP: usize> OperationReceiptLedger<CAP> {
+    pub const ZERO: Self = Self {
+        occupied_mask: 0,
+        next_receipt_id: 0,
+        entries: [const { ExecutionReceipt::empty() }; CAP],
+    };
+
+    pub fn init_zeroed(&mut self) {
+        self.next_receipt_id = 1;
+    }
+
     #[must_use]
     pub const fn new() -> Self {
         assert!(CAP > 0 && CAP <= 64);

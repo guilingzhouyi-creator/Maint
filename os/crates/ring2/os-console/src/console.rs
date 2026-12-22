@@ -227,7 +227,7 @@ pub fn parse_typed_command<const CAP: usize>(
     let mut out = ParsedConsoleCommand {
         domain_id: entry.domain_id,
         operation_id: entry.operation_id,
-        op_kind: entry.op_kind,
+        op_kind: entry.op_kind(),
         older_than_secs: None,
         limit_bytes: None,
         device_id: None,

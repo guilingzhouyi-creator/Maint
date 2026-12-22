@@ -95,6 +95,31 @@ pub enum NativeOpKind {
     ApprovalRespond = 11,
 }
 
+impl NativeOpKind {
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        const ALL: [NativeOpKind; 11] = [
+            NativeOpKind::Discover,
+            NativeOpKind::Open,
+            NativeOpKind::Read,
+            NativeOpKind::Preview,
+            NativeOpKind::Execute,
+            NativeOpKind::Cancel,
+            NativeOpKind::QueryReceipt,
+            NativeOpKind::Subscribe,
+            NativeOpKind::Unsubscribe,
+            NativeOpKind::Clunk,
+            NativeOpKind::ApprovalRespond,
+        ];
+        if raw >= 1 && (raw as usize) <= ALL.len() {
+            Some(ALL[(raw - 1) as usize])
+        } else {
+            None
+        }
+    }
+}
+
 /// Authoritative kernel-side operation lifecycle phase for atomic commit & receipt queries.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

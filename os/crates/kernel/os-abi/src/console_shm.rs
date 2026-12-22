@@ -7,18 +7,13 @@ use crate::error::KernelErrorCode;
 
 const TELEM_MAGIC_CRC_SEED: u32 = Crc32cHasher::const_seed(&ABI_CONSOLE_PORTAL_MAGIC.to_le_bytes());
 
-/// Flag on [`ConsoleIpcRequestV2::request_flags`] indicating the callee consumes a fresh
-/// Ring 0 `ConsoleLiveTelemetryV2` snapshot (replaces Ring 0 business-opcode hardcoding).
+/// Request flag: callee consumes fresh Ring 0 `ConsoleLiveTelemetryV2`.
 pub const CONSOLE_IPC_FLAG_NEEDS_TELEMETRY: u16 = 1 << 0;
-/// Flag on [`ConsoleIpcRequestV2::request_flags`] requesting zero-side-effect `Preview` mode
-/// (mirrors `IDL_MSG_FLAG_PREVIEW`, strictly 0 business writes or mount mutations).
+/// Request flag: zero-side-effect `Preview` mode (`IDL_MSG_FLAG_PREVIEW`, 0 writes).
 pub const CONSOLE_IPC_FLAG_PREVIEW: u16 = 1 << 1;
-/// Flag on [`ConsoleIpcRequestV2::request_flags`] requesting scoped `CancelRequested` on an
-/// explicitly selected same-principal job/receipt (`Ctrl+C`).
+/// Request flag: scoped `CancelRequested` on an explicit same-principal job/receipt (`Ctrl+C`).
 pub const CONSOLE_IPC_FLAG_CANCEL_JOB: u16 = 1 << 2;
-
-/// Bit 63 flag passed to `ClosedSyscallOp::UserWaitNotify` to atomically commit staged
-/// `ConsoleDirtyBatchV2` rects before waiting for input (eliminates 1 Ring 2 -> Ring 0 trap/frame).
+/// Bit 63 flag on `UserWaitNotify`: atomically commit staged dirty rects before waiting.
 pub const KERN_WAIT_FLAG_COMMIT_DIRTY: u64 = 1u64 << 63;
 
 pub use crate::typed_table_reply::{
@@ -143,6 +138,20 @@ impl Default for ConsoleIpcReplyV2 {
 }
 
 impl ConsoleIpcReplyV2 {
+    /// Reset only the 64 B reply header in-place (skips zeroing 3,072 B of `chunks` on every IPC).
+    #[inline]
+    pub fn reset_header(&mut self) {
+        self.req_seq = 0;
+        self.status = 0;
+        self.chunk_count = 0;
+        self.freshness = crate::operation_abi::DataFreshness::Unavailable as u8;
+        self.stream_complete = 1;
+        self.approval_applied = 0;
+        self.reply_kind = REPLY_KIND_STREAM_CHUNKS;
+        self.render_epoch = 1;
+        self.origin_badge = ZERO_BADGE;
+    }
+
     #[must_use]
     pub const fn empty() -> Self {
         Self {
@@ -154,16 +163,18 @@ impl ConsoleIpcReplyV2 {
             approval_applied: 0,
             reply_kind: REPLY_KIND_STREAM_CHUNKS,
             render_epoch: 1,
-            origin_badge: crate::stream_abi::StreamOriginBadge {
-                origin_domain_id: 0,
-                origin_realm: 0,
-                freshness: 0,
-                job_id: 0,
-            },
+            origin_badge: ZERO_BADGE,
             chunks: [const { ConsoleStreamChunkInlineV2::empty() }; 16],
         }
     }
 }
+
+const ZERO_BADGE: crate::stream_abi::StreamOriginBadge = crate::stream_abi::StreamOriginBadge {
+    origin_domain_id: 0,
+    origin_realm: 0,
+    freshness: 0,
+    job_id: 0,
+};
 
 /// Batched dirty-rectangle commit descriptor at `KERN_CONSOLE_SHM_DIRTY_BATCH_OFF` (1 trap/frame).
 #[repr(C, align(64))]

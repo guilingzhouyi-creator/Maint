@@ -82,6 +82,18 @@ impl CompletionPlan {
         }
     }
 
+    /// Reset active lengths/headers in place without zeroing 672 B of unused item/meta arrays.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.kind = CompletionKind::Verb;
+        self.replace_start = 0;
+        self.unique_append_space = false;
+        self.match_count = 0;
+        self.ghost_len = 0;
+        self.lcp_len = 0;
+        self.list_count = 0;
+    }
+
     #[must_use]
     pub fn ghost_suffix(&self) -> &str {
         str_from_fixed(&self.ghost_buf, usize::from(self.ghost_len))
@@ -163,17 +175,16 @@ fn format_flag_meta<const CAP: usize>(
     p
 }
 
-/// Analyze `input` and build a zero-heap schema-driven completion plan for verb, `--flag`,
-/// flag value, or `|>` pipeline stage.
-#[must_use]
-pub fn compute_schema_completion<const CAP: usize>(
+/// Analyze `input` and populate `out` in place (zero 808 B stack return copy on Ring 2 CPL3 stack).
+pub fn compute_schema_completion_into<const CAP: usize>(
     input: &str,
     catalog: &CatalogProjectionView<CAP>,
     max_tier: u8,
     held_rights: u32,
     allow_empty_verb: bool,
-) -> CompletionPlan {
-    let mut plan = CompletionPlan::empty();
+    plan: &mut CompletionPlan,
+) {
+    plan.reset();
     let bytes = input.as_bytes();
     if bytes.is_empty() {
         if allow_empty_verb {
@@ -183,12 +194,12 @@ pub fn compute_schema_completion<const CAP: usize>(
                 true
             });
         }
-        return plan;
+        return;
     }
     let trailing_space = bytes[bytes.len() - 1] == b' ';
     let mut cursor = 0usize;
     let Some((v_off, v_bytes)) = next_token_span(bytes, &mut cursor) else {
-        return plan;
+        return;
     };
     // State 1: still editing the initial command verb (no space after verb yet).
     if !trailing_space && cursor >= bytes.len() {
@@ -204,7 +215,7 @@ pub fn compute_schema_completion<const CAP: usize>(
             true
         });
         plan.unique_append_space = plan.match_count == 1 && unique_has_params;
-        return plan;
+        return;
     }
 
     // Collect remaining tokens to detect pipeline `|>`, seen `--flags`, and active token.
@@ -223,34 +234,36 @@ pub fn compute_schema_completion<const CAP: usize>(
         let (last_off, last_len) = toks[tok_n - 1];
         let last_bytes = &bytes[last_off..last_off + last_len];
         if trailing_space && last_bytes == b"|>" {
-            return complete_pipe_stage(bytes.len(), "");
+            complete_pipe_stage_into(bytes.len(), "", plan);
+            return;
         }
         if !trailing_space && tok_n >= 2 {
             let (prev_off, prev_len) = toks[tok_n - 2];
             if &bytes[prev_off..prev_off + prev_len] == b"|>" {
                 let pfx = &input[last_off..last_off + last_len];
-                return complete_pipe_stage(last_off, pfx);
+                complete_pipe_stage_into(last_off, pfx, plan);
+                return;
             }
         }
     }
     // If already past a `|>` pipe operator, do not suggest source-verb flags.
     for &(off, len) in &toks[..tok_n] {
         if &bytes[off..off + len] == b"|>" {
-            return plan;
+            return;
         }
     }
 
     let Some(entry) = catalog.lookup_by_name(verb_str) else {
-        return plan;
+        return;
     };
     if entry.required_tier > max_tier
         || (held_rights & entry.required_cap_rights) != entry.required_cap_rights
     {
-        return plan;
+        return;
     }
     let params = entry.active_params();
     if params.is_empty() {
-        return plan;
+        return;
     }
 
     // Walk completed pairs `(flag, val)` before the active token to build `seen_mask` and detect
@@ -307,7 +320,7 @@ pub fn compute_schema_completion<const CAP: usize>(
                 }
             }
         }
-        return plan;
+        return;
     }
 
     // State 2: Completing an unused `--flag` (required parameters listed first).
@@ -335,11 +348,32 @@ pub fn compute_schema_completion<const CAP: usize>(
             }
         }
     }
+}
+
+/// Analyze `input` and build a zero-heap schema-driven completion plan for verb, `--flag`,
+/// flag value, or `|>` pipeline stage.
+#[must_use]
+pub fn compute_schema_completion<const CAP: usize>(
+    input: &str,
+    catalog: &CatalogProjectionView<CAP>,
+    max_tier: u8,
+    held_rights: u32,
+    allow_empty_verb: bool,
+) -> CompletionPlan {
+    let mut plan = CompletionPlan::empty();
+    compute_schema_completion_into(
+        input,
+        catalog,
+        max_tier,
+        held_rights,
+        allow_empty_verb,
+        &mut plan,
+    );
     plan
 }
 
-fn complete_pipe_stage(replace_start: usize, prefix: &str) -> CompletionPlan {
-    let mut plan = CompletionPlan::empty();
+fn complete_pipe_stage_into(replace_start: usize, prefix: &str, plan: &mut CompletionPlan) {
+    plan.reset();
     plan.kind = CompletionKind::PipeStage;
     plan.replace_start = replace_start as u16;
     plan.unique_append_space = true;
@@ -351,5 +385,4 @@ fn complete_pipe_stage(replace_start: usize, prefix: &str) -> CompletionPlan {
             plan.push_candidate(op, prefix.len(), str_from_fixed(&mbuf, mp));
         }
     }
-    plan
 }

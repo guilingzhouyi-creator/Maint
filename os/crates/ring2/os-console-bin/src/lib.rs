@@ -195,8 +195,16 @@ impl Ring2App for ConsoleApp {
         snap: KernelFastStatusSnapshot,
         locale_bytes: &[u8; KERN_CONSOLE_SHM_LOCALE_BYTES],
     ) {
-        let loc = OverlayLocaleCatalog::from_staged_bytes(locale_bytes);
-        self.console.update_fast_status_with(seq, snap, &loc);
+        if locale_bytes[0] == 0 && locale_bytes[1] == 0 {
+            self.console.update_fast_status_with(
+                seq,
+                snap,
+                &os_abi::locale_abi::EnglishDefaultLocale,
+            );
+        } else {
+            let loc = OverlayLocaleCatalog::from_staged_bytes(locale_bytes);
+            self.console.update_fast_status_with(seq, snap, &loc);
+        }
     }
 
     fn begin_input_batch(&mut self) {

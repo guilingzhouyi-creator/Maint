@@ -17,7 +17,9 @@ use os_abi::operation_abi::DataFreshness;
 
 use crate::graph::{TypedGraphEdge, TypedGraphNode, TypedOpGraph};
 pub use crate::pipe_ops::{MAX_SELECT_COLS, PipeStageSpec};
-use crate::pipe_ops::{bounded_bytes, cell_matches, cmp_cells, find_col_ci};
+use crate::pipe_ops::{
+    PipeStagePlan, apply_plan_in_place, bounded_bytes, cell_matches, cmp_cells, find_col_ci,
+};
 use crate::plumber::{PlumberDispatch, PlumberRouter};
 
 const PIPE_TABLE_SCHEMA_ID: u16 = 1;
@@ -199,15 +201,31 @@ impl Plan9TypedPipeline {
         Ok(())
     }
 
-    /// Execute all stages over `input` into a caller-owned `out` table buffer (zero 7.8 KiB return copy).
-    pub fn execute_table_into<const R: usize, const E: usize>(
+    /// Guarded in-place execution avoiding a 7.8 KiB temporary `IdlResultTableV2` on Ring 1's stack
+    /// across all Plan 9 stages (`where`, `sort`, `select`, `limit`, `count`, `plumb`).
+    pub fn execute_table_in_place_with_freshness<const R: usize, const E: usize>(
+        &self,
+        table: &mut IdlResultTableV2,
+        freshness: DataFreshness,
+        plumber: Option<&mut PlumberRouter<R, E>>,
+        caller_domain_id: u32,
+        policy_epoch: u64,
+    ) -> Result<(), KernelErrorCode> {
+        if !freshness.is_computable() && self.stage_count > 0 {
+            return Err(KernelErrorCode::StalePolicyEpoch);
+        }
+        let plan = self.eval_stage_plan(table, plumber, caller_domain_id, policy_epoch)?;
+        apply_plan_in_place(table, &plan);
+        Ok(())
+    }
+
+    fn eval_stage_plan<const R: usize, const E: usize>(
         &self,
         input: &IdlResultTableV2,
         mut plumber: Option<&mut PlumberRouter<R, E>>,
         auth_domain: u32,
         sender_badge: u64,
-        out: &mut IdlResultTableV2,
-    ) -> Result<(), KernelErrorCode> {
+    ) -> Result<PipeStagePlan, KernelErrorCode> {
         self.ensure_runnable()?;
         let total_rows = usize::from(input.row_count).min(IDL_MAX_TABLE_ROWS);
         let total_cols = usize::from(input.col_count).min(IDL_MAX_TABLE_COLS);
@@ -344,27 +362,45 @@ impl Plan9TypedPipeline {
                 }
             }
         }
+        Ok(PipeStagePlan {
+            order,
+            active_len,
+            col_map,
+            out_cols,
+            is_count_agg,
+        })
+    }
 
+    /// Execute all stages over `input` into a caller-owned `out` table buffer (zero 7.8 KiB return copy).
+    pub fn execute_table_into<const R: usize, const E: usize>(
+        &self,
+        input: &IdlResultTableV2,
+        plumber: Option<&mut PlumberRouter<R, E>>,
+        auth_domain: u32,
+        sender_badge: u64,
+        out: &mut IdlResultTableV2,
+    ) -> Result<(), KernelErrorCode> {
+        let plan = self.eval_stage_plan(input, plumber, auth_domain, sender_badge)?;
         out.reset_with_title_bytes(input.title_bytes());
-        if is_count_agg {
+        if plan.is_count_agg {
             out.columns[0] = IdlColumnDescV2::new("COUNT", 10);
             out.col_count = 1;
-            out.rows[0][0] = IdlCellV2::U64(active_len as u64);
+            out.rows[0][0] = IdlCellV2::U64(plan.active_len as u64);
             out.row_count = 1;
             return Ok(());
         }
-        for (dst_c, &src_c) in col_map[..out_cols].iter().enumerate() {
+        for (dst_c, &src_c) in plan.col_map[..plan.out_cols].iter().enumerate() {
             out.columns[dst_c] = input.columns[usize::from(src_c)];
         }
-        out.col_count = out_cols as u8;
-        for (dst_r, &src_r) in order[..active_len].iter().enumerate() {
+        out.col_count = plan.out_cols as u8;
+        for (dst_r, &src_r) in plan.order[..plan.active_len].iter().enumerate() {
             let src_row = &input.rows[usize::from(src_r)];
             let dst_row = &mut out.rows[dst_r];
-            for (dst_c, &src_c) in col_map[..out_cols].iter().enumerate() {
+            for (dst_c, &src_c) in plan.col_map[..plan.out_cols].iter().enumerate() {
                 dst_row[dst_c] = src_row[usize::from(src_c)];
             }
         }
-        out.row_count = active_len as u8;
+        out.row_count = plan.active_len as u8;
         Ok(())
     }
 

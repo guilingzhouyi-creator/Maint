@@ -78,6 +78,17 @@ impl Default for RenderLivenessWatchdog {
 }
 
 impl RenderLivenessWatchdog {
+    pub const ZERO: Self = Self::new(RenderWatchdogConfig {
+        l1_stall_ticks: 0,
+        l2_stall_ticks: 0,
+        l3_stall_ticks: 0,
+        max_consecutive_l2: 0,
+    });
+
+    pub fn set_config(&mut self, cfg: RenderWatchdogConfig) {
+        self.cfg = cfg;
+    }
+
     #[must_use]
     pub const fn new(cfg: RenderWatchdogConfig) -> Self {
         Self {

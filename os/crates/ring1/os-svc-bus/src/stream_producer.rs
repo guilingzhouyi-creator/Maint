@@ -22,6 +22,34 @@ pub struct StreamChunkSlot {
 }
 
 impl StreamChunkSlot {
+    /// All-zero sentinel for `SHT_NOBITS` `.bss` placement (active slots stamp `render_epoch` on emit).
+    pub const ZERO: Self = Self {
+        header: StreamChunkHeaderV2 {
+            magic: 0,
+            abi_version: 0,
+            flags: 0,
+            stream_id: 0,
+            job_id: 0,
+            req_seq: 0,
+            chunk_seq: 0,
+            origin_domain_id: 0,
+            origin_realm: 0,
+            freshness: 0,
+            backpressure_mode: 0,
+            payload_len: 0,
+            row_offset: 0,
+            row_count: 0,
+            reserved0: 0,
+            dropped_chunks_total: 0,
+            render_epoch: 0,
+            reserved1: 0,
+            produced_tick: 0,
+            reserved2: 0,
+            crc32c: 0,
+        },
+        payload: [0; STREAM_CHUNK_MAX_BYTES],
+    };
+
     #[must_use]
     pub const fn empty() -> Self {
         Self {
@@ -92,6 +120,20 @@ impl<const SLOTS: usize> Default for OutputStreamRing<SLOTS> {
 }
 
 impl<const SLOTS: usize> OutputStreamRing<SLOTS> {
+    pub const ZERO: Self = Self {
+        next_chunk_seq: 0,
+        dropped_chunks_total: 0,
+        render_epoch: 0,
+        mode: StreamBackpressureMode::BlockBounded,
+        ring: FixedRing::new_filled(StreamChunkSlot::ZERO),
+    };
+
+    pub fn init_zeroed(&mut self, mode: StreamBackpressureMode) {
+        self.next_chunk_seq = 1;
+        self.render_epoch = 1;
+        self.mode = mode;
+    }
+
     #[must_use]
     pub const fn new(mode: StreamBackpressureMode) -> Self {
         Self {

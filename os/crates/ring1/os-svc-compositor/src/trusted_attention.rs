@@ -60,6 +60,18 @@ pub struct ApprovalPromptSpec {
 }
 
 impl ApprovalPromptView {
+    pub(crate) const ZERO: Self = Self {
+        approval_id: 0,
+        policy_epoch: 0,
+        session_badge: 0,
+        domain_id: 0,
+        operation_id: 0,
+        bound_uri_sha256: [0; 32],
+        bound_args_sha256: [0; 32],
+        bound_profile_sha256: [0; 32],
+        nonce: [0; 16],
+    };
+
     /// Construct a redacted prompt; fails closed if hardware entropy nonce is unhealthy.
     pub fn try_from_spec(spec: ApprovalPromptSpec) -> Result<Self, KernelErrorCode> {
         if spec.approval_id == 0 || spec.session_badge == 0 || spec.domain_id == 0 {
@@ -219,7 +231,8 @@ pub enum ApprovalKeyOutcome {
 /// Ring 1 isolated modal state for a single active Layer 2 trusted human T2 approval card.
 #[derive(Debug, Clone, Copy)]
 pub struct ApprovalCardOverlay {
-    active_prompt: Option<ApprovalPromptView>,
+    has_active: bool,
+    active_prompt: ApprovalPromptView,
     armed_focus_gen: u64,
     armed_after_tick: u64,
     stale_focus_rejections: u64,
@@ -236,7 +249,8 @@ impl ApprovalCardOverlay {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            active_prompt: None,
+            has_active: false,
+            active_prompt: ApprovalPromptView::ZERO,
             armed_focus_gen: 0,
             armed_after_tick: 0,
             stale_focus_rejections: 0,
@@ -247,12 +261,16 @@ impl ApprovalCardOverlay {
     #[inline(always)]
     #[must_use]
     pub const fn is_active(&self) -> bool {
-        self.active_prompt.is_some()
+        self.has_active
     }
 
     #[must_use]
     pub const fn active_prompt(&self) -> Option<&ApprovalPromptView> {
-        self.active_prompt.as_ref()
+        if self.has_active {
+            Some(&self.active_prompt)
+        } else {
+            None
+        }
     }
 
     #[must_use]
@@ -280,14 +298,15 @@ impl ApprovalCardOverlay {
         if new_focus_gen <= self.armed_focus_gen {
             return Err(KernelErrorCode::InvalidGeneration);
         }
-        self.active_prompt = Some(prompt);
+        self.active_prompt = prompt;
+        self.has_active = true;
         self.armed_focus_gen = new_focus_gen;
         self.armed_after_tick = now_tick.saturating_add(SVC_APPROVAL_ARM_DELAY_TICKS);
         Ok(())
     }
 
     pub fn dismiss(&mut self) {
-        self.active_prompt = None;
+        self.has_active = false;
     }
 
     /// Process one focus-tagged keyboard event exclusively inside Ring 1 (`SYSD.ELF`).
@@ -297,7 +316,7 @@ impl ApprovalCardOverlay {
         now_tick: u64,
         authority: ApprovalAuthority,
     ) -> ApprovalKeyOutcome {
-        if self.active_prompt.is_none() {
+        if !self.has_active {
             return ApprovalKeyOutcome::Inactive;
         }
         if ev.action != KeyActionV2::Press as u8 {
@@ -327,12 +346,9 @@ impl ApprovalCardOverlay {
         let Some(approve) = decision else {
             return ApprovalKeyOutcome::IgnoredNonDecisionKey;
         };
-        let Some(prompt) = self.active_prompt.as_ref() else {
-            return ApprovalKeyOutcome::Inactive;
-        };
-        match prompt.build_response(authority, approve) {
+        match self.active_prompt.build_response(authority, approve) {
             Ok(resp) => {
-                self.active_prompt = None;
+                self.has_active = false;
                 ApprovalKeyOutcome::Decided(resp)
             }
             Err(err) => ApprovalKeyOutcome::AuthorityDenied(err),

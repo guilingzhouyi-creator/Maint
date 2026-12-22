@@ -8,6 +8,47 @@ use os_abi::pipe_stage_abi::PipeStageList;
 use crate::headless_session::ConsoleLoopEvent;
 use crate::interactive_console::InteractiveConsole;
 
+/// Zero-copy `.bss`-safe optional slot (`present: false` + all-zero `value` stays `SHT_NOBITS`,
+/// and `emplace_with` mutates `value` in place without constructing a stack temporary).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BssSlotOption<T> {
+    present: bool,
+    value: T,
+}
+
+impl<T> BssSlotOption<T> {
+    #[inline(always)]
+    #[must_use]
+    pub const fn none(zero: T) -> Self {
+        Self {
+            present: false,
+            value: zero,
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_some(&self) -> bool {
+        self.present
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn as_ref(&self) -> Option<&T> {
+        if self.present {
+            Some(&self.value)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn emplace_with(&mut self, f: impl FnOnce(&mut T)) {
+        f(&mut self.value);
+        self.present = true;
+    }
+}
+
 /// `#[repr(u8)]` Option with guaranteed `0x00` `None` tag so large `.bss` statics stay `SHT_NOBITS`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,18 +65,6 @@ impl<T> BssOption<T> {
             Self::None => None,
             Self::Some(v) => Some(v),
         }
-    }
-    #[inline(always)]
-    pub fn as_mut(&mut self) -> Option<&mut T> {
-        match self {
-            Self::None => None,
-            Self::Some(v) => Some(v),
-        }
-    }
-    #[inline(always)]
-    #[must_use]
-    pub const fn is_some(&self) -> bool {
-        matches!(self, Self::Some(_))
     }
     #[inline(always)]
     pub fn take(&mut self) -> Option<T> {

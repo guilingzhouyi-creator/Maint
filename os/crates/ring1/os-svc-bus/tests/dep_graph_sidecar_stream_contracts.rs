@@ -390,3 +390,111 @@ fn output_stream_ring_backpressure_watchdog_resync_and_pipeline_freshness() {
             .is_ok()
     );
 }
+
+#[test]
+fn plan9_in_place_pipeline_matches_copying_executor_on_partial_scrambled_subsets() {
+    use os_abi::pipeline_abi::PipeCmpOp;
+    let mut src = IdlResultTableV2::new("JOBS");
+    assert!(src.add_column(IdlColumnDescV2::new("ID", 8)).is_ok());
+    assert!(src.add_column(IdlColumnDescV2::new("SCORE", 8)).is_ok());
+    assert!(src.add_column(IdlColumnDescV2::new("TAG", 12)).is_ok());
+    for (id, score, tag) in [
+        (10u64, 50u64, "keep"),
+        (11, 10, "drop"),
+        (12, 90, "keep"),
+        (13, 20, "keep"),
+        (14, 70, "drop"),
+        (15, 30, "keep"),
+        (16, 80, "keep"),
+    ] {
+        assert!(
+            src.push_row(&[
+                IdlCellV2::U64(id),
+                IdlCellV2::U64(score),
+                IdlCellV2::text(tag)
+            ])
+            .is_ok()
+        );
+    }
+
+    // 1. where + sort(desc) + select(reordered cols) + limit (tests partial subset + scrambled permutation).
+    let mut pipe = Plan9TypedPipeline::new();
+    assert_eq!(
+        pipe.push_stage(PipeStageSpec::filter_where(
+            "TAG",
+            PipeCmpOp::Eq,
+            "keep",
+            None
+        )),
+        Ok(())
+    );
+    assert_eq!(
+        pipe.push_stage(PipeStageSpec::sort_by("SCORE", true)),
+        Ok(())
+    );
+    assert_eq!(
+        pipe.push_stage(PipeStageSpec::project_select(&["TAG", "ID"])),
+        Ok(())
+    );
+    assert_eq!(
+        pipe.push_stage(PipeStageSpec::LimitHead { max_rows: 4 }),
+        Ok(())
+    );
+
+    let Ok(expected) =
+        pipe.execute_table_with_freshness::<4, 4>(&src, DataFreshness::Live, None, 1, 1)
+    else {
+        assert_eq!(1, 0, "expected copying pipeline to succeed");
+        return;
+    };
+    let mut actual = src.clone();
+    assert_eq!(
+        pipe.execute_table_in_place_with_freshness::<4, 4>(
+            &mut actual,
+            DataFreshness::Live,
+            None,
+            1,
+            1
+        ),
+        Ok(())
+    );
+    assert_eq!(actual.col_count, expected.col_count);
+    assert_eq!(actual.row_count, expected.row_count);
+    assert_eq!(actual.columns(), expected.columns());
+    for r in 0..usize::from(expected.row_count) {
+        assert_eq!(actual.row_slice(r), expected.row_slice(r));
+    }
+
+    // 2. count aggregation matches bit-for-bit.
+    let mut pipe_cnt = Plan9TypedPipeline::new();
+    assert_eq!(
+        pipe_cnt.push_stage(PipeStageSpec::filter_where(
+            "SCORE",
+            PipeCmpOp::Ge,
+            "",
+            Some(50)
+        )),
+        Ok(())
+    );
+    assert_eq!(pipe_cnt.push_stage(PipeStageSpec::CountAgg), Ok(()));
+    let Ok(exp_cnt) =
+        pipe_cnt.execute_table_with_freshness::<4, 4>(&src, DataFreshness::Live, None, 1, 1)
+    else {
+        assert_eq!(1, 0, "expected count pipeline to succeed");
+        return;
+    };
+    let mut act_cnt = src;
+    assert_eq!(
+        pipe_cnt.execute_table_in_place_with_freshness::<4, 4>(
+            &mut act_cnt,
+            DataFreshness::Live,
+            None,
+            1,
+            1
+        ),
+        Ok(())
+    );
+    assert_eq!(act_cnt.row_count, 1);
+    assert_eq!(act_cnt.col_count, 1);
+    assert_eq!(act_cnt.row_slice(0), exp_cnt.row_slice(0));
+}

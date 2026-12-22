@@ -162,25 +162,25 @@ fn hash_cell(h: &mut Crc32cHasher, cell: IdlCellV2) {
     match cell {
         IdlCellV2::Empty => h.write_bytes(&[0]),
         IdlCellV2::U64(v) => {
-            h.write_bytes(&[1]);
-            h.write_u64(v);
+            let b = v.to_le_bytes();
+            h.write_bytes(&[1, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
         }
         IdlCellV2::Hex32(v) => {
-            h.write_bytes(&[2]);
-            h.write_u32(v);
+            let b = v.to_le_bytes();
+            h.write_bytes(&[2, b[0], b[1], b[2], b[3]]);
         }
         IdlCellV2::Bytes(v) => {
-            h.write_bytes(&[3]);
-            h.write_u64(v);
+            let b = v.to_le_bytes();
+            h.write_bytes(&[3, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
         }
         IdlCellV2::DurationSecs(v) => {
-            h.write_bytes(&[4]);
-            h.write_u64(v);
+            let b = v.to_le_bytes();
+            h.write_bytes(&[4, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
         }
         IdlCellV2::Bool(b) => h.write_bytes(&[5, u8::from(b)]),
         IdlCellV2::Status(st) => {
-            h.write_bytes(&[6]);
-            h.write_bytes(&st.as_u16().to_le_bytes());
+            let b = st.as_u16().to_le_bytes();
+            h.write_bytes(&[6, b[0], b[1]]);
         }
         IdlCellV2::Text(buf, len) => {
             let end = usize::from(len).min(buf.len());

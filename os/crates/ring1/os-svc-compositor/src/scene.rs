@@ -4,7 +4,6 @@ use os_abi::compositor_abi::{
     CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
     SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2, SurfaceLeaseV2,
 };
-use os_abi::constants::UI_PIXEL_FMT_BGRX8888;
 use os_abi::display_abi::DirtyRectV2;
 use os_abi::error::KernelErrorCode;
 
@@ -27,7 +26,7 @@ const EMPTY_LAYER: SurfaceLayerDescV2 = SurfaceLayerDescV2 {
     width: 0,
     height: 0,
     stride_pixels: 0,
-    pixel_format: UI_PIXEL_FMT_BGRX8888,
+    pixel_format: 0,
     flags: 0,
     generation: 0,
     reserved0: 0,

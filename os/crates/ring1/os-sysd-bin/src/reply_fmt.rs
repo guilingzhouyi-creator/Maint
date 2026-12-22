@@ -351,8 +351,7 @@ pub fn stream_table_into_reply(
     }
 }
 
-/// Apply Plan 9 typed pipeline stages in place in an isolated stack frame (`#[inline(never)]`)
-/// so non-piped queries never pay an `IdlResultTableV2` stack reservation on Ring 1's bounded stack.
+/// Apply Plan 9 typed pipeline stages in place (zero 7.8 KiB temporary `IdlResultTableV2` on Ring 1 stack).
 #[inline(never)]
 pub fn apply_pipe_stages_in_place(
     stages: &os_abi::pipe_stage_abi::PipeStageList,
@@ -362,18 +361,17 @@ pub fn apply_pipe_stages_in_place(
     policy_epoch: u64,
 ) -> Result<(), KernelErrorCode> {
     let pipe = Plan9TypedPipeline::from_stage_list(stages);
-    let filtered = pipe.execute_table_with_freshness::<1, 1>(
+    pipe.execute_table_in_place_with_freshness::<1, 1>(
         target_tbl,
         freshness,
         None,
         caller_domain_id,
         policy_epoch,
-    )?;
-    *target_tbl = filtered;
-    Ok(())
+    )
 }
 
 /// Cold stack-table fallback used only when callers omit Domain D `typed_table` (host tests).
+#[cold]
 #[inline(never)]
 pub fn with_fallback_table<R>(f: impl FnOnce(&mut IdlResultTableV2) -> R) -> R {
     let mut tmp = IdlResultTableV2::new("");

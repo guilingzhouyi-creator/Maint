@@ -54,8 +54,8 @@ use os_svc_governance::{
 use os_svc_procmgr::ProcMgrLoop;
 use os_svc_storage::MemoryVolumeTable;
 use os_user_rt::{
-    Ring1PortalView, sys_exit_console, sys_service_bind_channel, sys_surface_commit_batch,
-    sys_wait_notify, user_monotonic_ticks,
+    Ring1PortalView, StaticBssSlot, sys_exit_console, sys_service_bind_channel,
+    sys_surface_commit_batch, sys_wait_notify, user_monotonic_ticks,
 };
 
 pub use services::{BootVolumeSpec, SysdBootManifest};
@@ -237,6 +237,8 @@ impl SysdRuntimeState {
     }
 }
 
+static SYSD_STATE: StaticBssSlot<SysdRuntimeState> = StaticBssSlot::new(SysdRuntimeState::ZERO);
+
 /// Safe entry point executed by `_start(portal_va)` inside Ring 1 CPL3 (`CR3 #1 / ASID=1`).
 pub fn run_sysd(portal_va: u64) -> ! {
     let va = if portal_va != 0 {
@@ -248,7 +250,11 @@ pub fn run_sysd(portal_va: u64) -> ! {
         sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
     };
     let hdr = *portal.header();
-    SysdRuntimeState::with_empty(|state| run_sysd_loop(&mut portal, state, hdr))
+    let _ = SYSD_STATE.with_exclusive(|state| {
+        state.init_zeroed_runtime();
+        run_sysd_loop(&mut portal, state, hdr);
+    });
+    sys_exit_console(KERN_USER_EXIT_PORTAL_ERR);
 }
 
 #[inline(never)]

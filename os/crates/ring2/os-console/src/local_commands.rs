@@ -217,13 +217,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         Ok(outcome)
     }
 
-    /// Cold isolated handler for `jobs.list` so its `IdlResultTableV2` local never bloats `submit_line`.
+    /// Stream `jobs.list` directly into `TerminalGridSoA` (0 B `IdlResultTableV2` on Ring 2 stack).
     #[inline(never)]
     fn handle_local_jobs_list(&mut self) {
-        let mut tbl = os_abi::idl::IdlResultTableV2::new("RING 2 USER JOBS (os-user-procmgr)");
-        self.user_procmgr
-            .export_jobs_table_into(self.active_session_id, &mut tbl);
-        self.render_result_table(&tbl);
+        self.render_local_jobs_stream();
         self.finish_active_job(0);
     }
 

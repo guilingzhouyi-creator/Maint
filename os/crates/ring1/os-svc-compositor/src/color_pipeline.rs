@@ -31,6 +31,15 @@ impl Default for TrustedColorPipeline {
 }
 
 impl TrustedColorPipeline {
+    /// All-zero sentinel for `SHT_NOBITS` `.bss` placement; call [`Self::set_preset`] before use.
+    pub const ZERO: Self = Self {
+        preset: ConsoleThemePreset::SlateDark,
+        client: ClientPaletteV2::ZERO,
+        trusted: TrustedPaletteV2::ZERO,
+        veil_applications: 0,
+        watchdog_banners_drawn: 0,
+    };
+
     #[must_use]
     pub const fn from_preset(preset: ConsoleThemePreset) -> Self {
         let client = ClientPaletteV2::by_preset(preset);

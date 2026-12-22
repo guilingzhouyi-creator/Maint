@@ -18,7 +18,7 @@ pub struct CatalogProjectionEntry {
     pub domain_id: u16,
     pub operation_id: u32,
     pub contract_version: u16,
-    pub op_kind: NativeOpKind,
+    pub op_kind_raw: u8,
     pub required_tier: u8,
     pub entry_state: CatalogEntryState,
     pub contract_flags: u16,
@@ -36,13 +36,35 @@ pub struct CatalogProjectionEntry {
 }
 
 impl CatalogProjectionEntry {
+    /// All-zero sentinel ensuring `.bss` (`SHT_NOBITS`) placement when wrapped in `BssSlotOption`.
+    pub const ZERO: Self = Self {
+        domain_id: 0,
+        operation_id: 0,
+        contract_version: 0,
+        op_kind_raw: 0,
+        required_tier: 0,
+        entry_state: CatalogEntryState::Declared,
+        contract_flags: 0,
+        required_cap_rights: 0,
+        effect_mask: IdlEffectMask(0),
+        schema_fingerprint: 0,
+        schema_sha256: [0; 32],
+        name: [0; 48],
+        name_len: 0,
+        summary: [0; IDL_SUMMARY_BYTES],
+        summary_len: 0,
+        param_count: 0,
+        hints_base: 0,
+        params: [const { IdlParamSpecV2::empty() }; IDL_MAX_PARAMS],
+    };
+
     #[must_use]
     pub const fn empty() -> Self {
         Self {
             domain_id: 0,
             operation_id: 0,
             contract_version: 0,
-            op_kind: NativeOpKind::Read,
+            op_kind_raw: NativeOpKind::Read as u8,
             required_tier: u8::MAX,
             entry_state: CatalogEntryState::Declared,
             contract_flags: 0,
@@ -60,13 +82,22 @@ impl CatalogProjectionEntry {
         }
     }
 
+    #[inline(always)]
+    #[must_use]
+    pub const fn op_kind(&self) -> NativeOpKind {
+        match NativeOpKind::from_u8(self.op_kind_raw) {
+            Some(k) => k,
+            None => NativeOpKind::Read,
+        }
+    }
+
     #[must_use]
     pub fn from_contract(c: &IdlOpContractV2, entry_state: CatalogEntryState) -> Self {
         Self {
             domain_id: c.domain_id,
             operation_id: c.operation_id,
             contract_version: c.contract_version,
-            op_kind: c.op_kind,
+            op_kind_raw: c.op_kind as u8,
             required_tier: c.required_tier,
             entry_state,
             contract_flags: c.contract_flags,
@@ -132,6 +163,39 @@ impl<const CAP: usize> Default for CatalogProjectionView<CAP> {
 }
 
 impl<const CAP: usize> CatalogProjectionView<CAP> {
+    /// All-zero sentinel for `.bss` (`SHT_NOBITS`) slots; populate via `copy_from_ref` or `clear`.
+    pub const ZERO: Self = {
+        assert!(CAP > 0 && CAP <= 64);
+        Self {
+            hot_prefix4: [0; CAP],
+            hot_tier: [0; CAP],
+            hot_rights: [0; CAP],
+            hot_domain: [0; CAP],
+            hot_op_id: [0; CAP],
+            name_index: NameBucketIndex128::ZERO,
+            count: 0,
+            catalog_epoch: 0,
+            hints_used: 0,
+            hints_pool: [0; 512],
+            entries: [const { CatalogProjectionEntry::ZERO }; CAP],
+        }
+    };
+
+    /// Direct field-by-field copy avoiding Rust's default `Clone::clone_from` 23.5 KiB stack temporary.
+    pub fn copy_from_ref(&mut self, src: &Self) {
+        self.hot_prefix4.copy_from_slice(&src.hot_prefix4);
+        self.hot_tier.copy_from_slice(&src.hot_tier);
+        self.hot_rights.copy_from_slice(&src.hot_rights);
+        self.hot_domain.copy_from_slice(&src.hot_domain);
+        self.hot_op_id.copy_from_slice(&src.hot_op_id);
+        self.name_index = src.name_index;
+        self.count = src.count;
+        self.catalog_epoch = src.catalog_epoch;
+        self.hints_used = src.hints_used;
+        self.hints_pool.copy_from_slice(&src.hints_pool);
+        self.entries.copy_from_slice(&src.entries);
+    }
+
     #[inline(always)]
     #[must_use]
     pub const fn new() -> Self {

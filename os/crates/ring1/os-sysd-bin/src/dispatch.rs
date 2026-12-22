@@ -93,7 +93,7 @@ impl SysdRuntimeState {
         mut typed_table: Option<&mut ConsoleTypedTableReplyV2>,
         reply: &mut ConsoleIpcReplyV2,
     ) -> bool {
-        *reply = ConsoleIpcReplyV2::empty();
+        reply.reset_header();
         reply.req_seq = req.req_seq;
         let render_epoch = self.stream_ring.render_epoch();
         reply.render_epoch = render_epoch;
@@ -166,11 +166,7 @@ impl SysdRuntimeState {
                 .max(self.discovered_disk_blocks);
             live_telem.disks_online = live_telem.disks_online.max(1);
         }
-        if self
-            .query_routes
-            .resolve(req.domain_id, req.operation_id)
-            .is_some()
-        {
+        if let Some(pidx) = self.query_routes.resolve(req.domain_id, req.operation_id) {
             let mut comp = self.compositor.snapshot_stats();
             comp.frames_committed = comp.frames_committed.max(self.observed_l0_frames);
             comp.direct_blit_hits = comp.direct_blit_hits.max(self.observed_l0_frames);
@@ -191,7 +187,7 @@ impl SysdRuntimeState {
             };
             let qroutes = &self.query_routes;
             let run_query = |target_tbl: &mut IdlResultTableV2| -> Result<bool, KernelErrorCode> {
-                match qroutes.dispatch(req.domain_id, &qctx, &providers, target_tbl) {
+                match qroutes.dispatch_resolved(pidx, &qctx, &providers, target_tbl) {
                     Ok(true) => {
                         if !req.pipe_stages.is_empty() {
                             apply_pipe_stages_in_place(

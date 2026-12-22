@@ -258,7 +258,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     pub const ZERO: Self = {
         assert!(COLS > 0 && COLS <= 255 && ROWS > 0 && ROWS <= 128 && COLS * ROWS == CELLS);
         Self {
-            catalog: crate::viewport_scroll::BssOption::None,
+            catalog: crate::viewport_scroll::BssSlotOption::none(
+                os_abi::catalog_view::CatalogProjectionView::ZERO,
+            ),
             user_procmgr: os_user_procmgr::UserProcessManager::ZERO,
             grid: TerminalGridSoA::ZERO,
             scrollback: crate::scrollback::ScrollbackRing::ZERO,
@@ -267,6 +269,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             stream_consumer: crate::stream_consumer::StreamOutputConsumer::ZERO,
             predict_mode: crate::syntax_predict::PredictionViewMode::Inline,
             draft: crate::draft_drawer::DraftState::new_const(),
+            completion_scratch: crate::param_complete::CompletionPlan::empty(),
             wire_scratch: [0u8; 512],
             history_nav: None,
             active_pipe_stages: crate::viewport_scroll::BssOption::None,
@@ -303,7 +306,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     pub fn with_empty<R>(f: impl FnOnce(&mut Self) -> R) -> R {
         assert!(COLS > 0 && COLS <= 255 && ROWS > 0 && ROWS <= 128 && COLS * ROWS == CELLS);
         let mut this = Self {
-            catalog: crate::viewport_scroll::BssOption::None,
+            catalog: crate::viewport_scroll::BssSlotOption::none(
+                os_abi::catalog_view::CatalogProjectionView::ZERO,
+            ),
             user_procmgr: os_user_procmgr::UserProcessManager::new(),
             grid: TerminalGridSoA::ZERO,
             scrollback: crate::scrollback::ScrollbackRing::ZERO,
@@ -314,6 +319,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             ),
             predict_mode: crate::syntax_predict::PredictionViewMode::Inline,
             draft: crate::draft_drawer::DraftState::new_const(),
+            completion_scratch: crate::param_complete::CompletionPlan::empty(),
             wire_scratch: [0u8; 512],
             history_nav: None,
             active_pipe_stages: crate::viewport_scroll::BssOption::None,
@@ -361,7 +367,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     pub const fn new_const() -> Self {
         assert!(COLS > 0 && COLS <= 255 && ROWS > 0 && ROWS <= 128 && COLS * ROWS == CELLS);
         Self {
-            catalog: crate::viewport_scroll::BssOption::None,
+            catalog: crate::viewport_scroll::BssSlotOption::none(
+                os_abi::catalog_view::CatalogProjectionView::ZERO,
+            ),
             user_procmgr: os_user_procmgr::UserProcessManager::new(),
             grid: TerminalGridSoA {
                 ring_top: 0,
@@ -405,6 +413,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             ),
             predict_mode: crate::syntax_predict::PredictionViewMode::Inline,
             draft: crate::draft_drawer::DraftState::new_const(),
+            completion_scratch: crate::param_complete::CompletionPlan::empty(),
             wire_scratch: [0u8; 512],
             history_nav: None,
             active_pipe_stages: crate::viewport_scroll::BssOption::None,
