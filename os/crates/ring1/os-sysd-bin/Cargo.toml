@@ -10,7 +10,7 @@ description = "Ring 1 CPL3 system & governance authority daemon ELF64 (EFI/OS/SY
 workspace = true
 
 [dependencies]
-os-abi = { workspace = true }
+os-abi = { workspace = true, features = ["compact-crc"] }
 os-svc-bus = { workspace = true }
 os-svc-compositor = { workspace = true }
 os-svc-devmgr = { workspace = true }

@@ -10,7 +10,7 @@ description = "Isolated CPL3 VirtIO-blk 1.2 driver process ELF64 (EFI/OS/BLKDRV.
 workspace = true
 
 [dependencies]
-os-abi = { workspace = true }
+os-abi = { workspace = true, features = ["compact-crc"] }
 os-arch-x86_64 = { workspace = true }
 os-drv-block = { workspace = true }
 os-user-rt = { workspace = true }

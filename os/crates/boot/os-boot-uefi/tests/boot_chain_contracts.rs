@@ -406,3 +406,59 @@ fn asymmetric_shm_domains_enforce_ring1_ring2_pte_isolation() {
     assert_ro(&sink2, pml4_2, KERN_CONSOLE_SHM_CATALOG_OFF as u64);
     assert_ro(&sink2, pml4_2, KERN_CONSOLE_SHM_LOCALE_OFF as u64);
 }
+
+#[test]
+fn two_phdr_static_blkdrv_elf64_without_writable_data_passes_strict_wx_parse() {
+    use os_abi::boot_handoff::{ELF_PF_R, ELF_PF_X};
+    use os_abi::constants::KERN_DRV_BLK_BASE_VA;
+    use os_boot_uefi::parse_and_validate_blkdrv_elf64;
+
+    // Minimal valid 2-PHDR ELF64 image (PF_R|PF_X `.text` + PF_R `.rodata`, zero `.data`/`.bss`).
+    let mut elf = vec![0u8; 0x3000];
+    elf[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+    elf[4] = 2; // ELFCLASS64
+    elf[5] = 1; // ELFDATA2LSB
+    elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    elf[24..32].copy_from_slice(&KERN_DRV_BLK_BASE_VA.to_le_bytes()); // e_entry
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
+
+    let write_phdr = |buf: &mut [u8], idx: usize, flags: u32, off: u64, va: u64, len: u64| {
+        let b = 64 + idx * 56;
+        buf[b..b + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        buf[b + 4..b + 8].copy_from_slice(&flags.to_le_bytes());
+        buf[b + 8..b + 16].copy_from_slice(&off.to_le_bytes());
+        buf[b + 16..b + 24].copy_from_slice(&va.to_le_bytes());
+        buf[b + 32..b + 40].copy_from_slice(&len.to_le_bytes());
+        buf[b + 40..b + 48].copy_from_slice(&len.to_le_bytes());
+    };
+    write_phdr(
+        &mut elf,
+        0,
+        ELF_PF_R | ELF_PF_X,
+        0x1000,
+        KERN_DRV_BLK_BASE_VA,
+        0x1000,
+    );
+    write_phdr(
+        &mut elf,
+        1,
+        ELF_PF_R,
+        0x2000,
+        KERN_DRV_BLK_BASE_VA + 0x1000,
+        0x1000,
+    );
+
+    let parsed = parse_and_validate_blkdrv_elf64(&elf);
+    assert!(
+        parsed.is_ok(),
+        "2-PHDR static BLKDRV ELF must parse cleanly"
+    );
+    if let Ok(img) = parsed {
+        assert_eq!(img.load_count, 2);
+        assert_eq!(img.entry_vaddr, KERN_DRV_BLK_BASE_VA);
+        assert_eq!(img.load_segments[0].flags, ELF_PF_R | ELF_PF_X);
+        assert_eq!(img.load_segments[1].flags, ELF_PF_R);
+    }
+}

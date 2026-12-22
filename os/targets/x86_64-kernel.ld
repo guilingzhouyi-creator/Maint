@@ -23,6 +23,7 @@ SECTIONS
     .rodata : AT(ADDR(.rodata) - KERNEL_VMA)
     {
         *(.rodata .rodata.*)
+        *(.data.rel.ro .data.rel.ro.*)
         *(.got .got.*)
     } :rodata
     . = ALIGN(4096);

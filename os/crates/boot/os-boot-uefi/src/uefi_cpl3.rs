@@ -129,8 +129,8 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
 
     let (fb_w, fb_h, fb_stride, px_fmt, surf_bytes, has_gop) = match gop_fb {
         Some(fb) => {
-            // Allocate L2-cache-hot 128px (8 text rows) band staging buffer (`512 KiB` @ 1024px)
-            // instead of a 3.00 MiB full-screen shadow framebuffer (-83.3% surface RAM).
+            // Allocate L2-cache-hot 64px (4 text rows) band staging buffer (`256 KiB` @ 1024px /
+            // `320 KiB` @ 1280px) instead of a 3.00 MiB full-screen shadow framebuffer.
             let band_h = fb.height.min(KERN_CONSOLE_SHM_BAND_MAX_HEIGHT_PX);
             (
                 fb.width,
@@ -144,7 +144,14 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
                 true,
             )
         }
-        None => (0, 0, 0, UI_PIXEL_FMT_BGRX8888, 65_536, false),
+        None => (
+            0,
+            0,
+            0,
+            UI_PIXEL_FMT_BGRX8888,
+            KERN_CONSOLE_SHM_SURFACE_OFF,
+            false,
+        ),
     };
     let raw_total = KERN_CONSOLE_SHM_SURFACE_OFF
         .checked_add(surf_bytes)
@@ -247,6 +254,29 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
         interactive_mode,
     };
 
+    const CON_LAYOUT: Cpl3ImageLayout = Cpl3ImageLayout {
+        stack_guard_va: KERN_USER_CONSOLE_STACK_GUARD_VA,
+        stack_pages: KERN_USER_CONSOLE_STACK_PAGES as u16,
+        domain_id: DOMAIN_CONSOLE,
+        asid: 2,
+        realm: ProcessRealm::UserSession,
+        pid: 2,
+        map_ring1_private: false,
+        map_console_shm: true,
+        map_blkdrv_shm: false,
+    };
+    const BLK_LAYOUT: Cpl3ImageLayout = Cpl3ImageLayout {
+        stack_guard_va: KERN_DRV_BLK_STACK_GUARD_VA,
+        stack_pages: KERN_DRV_BLK_STACK_PAGES as u16,
+        domain_id: DOMAIN_STORAGE,
+        asid: 3,
+        realm: ProcessRealm::DriverHost,
+        pid: 3,
+        map_ring1_private: false,
+        map_console_shm: false,
+        map_blkdrv_shm: true,
+    };
+
     let sysd_desc = if let Some((s_bytes, s_parsed)) = sysd_loaded {
         let s_layout = Cpl3ImageLayout {
             stack_guard_va: KERN_RING1_SYSD_STACK_GUARD_VA,
@@ -267,37 +297,15 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
         None
     };
 
-    let con_layout = Cpl3ImageLayout {
-        stack_guard_va: KERN_USER_CONSOLE_STACK_GUARD_VA,
-        stack_pages: KERN_USER_CONSOLE_STACK_PAGES as u16,
-        domain_id: DOMAIN_CONSOLE,
-        asid: 2,
-        realm: ProcessRealm::UserSession,
-        pid: 2,
-        map_ring1_private: false,
-        map_console_shm: true,
-        map_blkdrv_shm: false,
-    };
     // SAFETY: `bs` valid; builds isolated Ring 2 PML4 #2 (zero SYSD/BLKDRV mappings!).
     let console_desc = unsafe {
-        build_isolated_cpl3_desc(bs, sink, &build_ctx, con_bytes, &con_parsed, &con_layout)?
+        build_isolated_cpl3_desc(bs, sink, &build_ctx, con_bytes, &con_parsed, &CON_LAYOUT)?
     };
 
     let blkdrv_desc = if let Some((b_bytes, b_parsed)) = blk_loaded {
-        let b_layout = Cpl3ImageLayout {
-            stack_guard_va: KERN_DRV_BLK_STACK_GUARD_VA,
-            stack_pages: KERN_DRV_BLK_STACK_PAGES as u16,
-            domain_id: DOMAIN_STORAGE,
-            asid: 3,
-            realm: ProcessRealm::DriverHost,
-            pid: 3,
-            map_ring1_private: false,
-            map_console_shm: false,
-            map_blkdrv_shm: true,
-        };
         // SAFETY: `bs` valid; builds isolated CPL3 driver PML4 #3 (zero SYSD/CONSOLE mappings!).
         Some(unsafe {
-            build_isolated_cpl3_desc(bs, sink, &build_ctx, b_bytes, &b_parsed, &b_layout)?
+            build_isolated_cpl3_desc(bs, sink, &build_ctx, b_bytes, &b_parsed, &BLK_LAYOUT)?
         })
     } else {
         None

@@ -27,13 +27,14 @@ SECTIONS
     .rodata ALIGN(4096) :
     {
         *(.rodata .rodata.*)
+        *(.data.rel.ro .data.rel.ro.*)
+        *(.got .got.*)
         . = ALIGN(4096);
     } :rodata
 
     .data ALIGN(4096) :
     {
         *(.data .data.*)
-        *(.got .got.*)
         . = ALIGN(4096);
     } :data
 

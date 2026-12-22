@@ -10,6 +10,6 @@ description = "Standard CPL3 Ring 2 unprivileged fullscreen interactive console 
 workspace = true
 
 [dependencies]
-os-abi = { workspace = true }
+os-abi = { workspace = true, features = ["compact-crc"] }
 os-console = { workspace = true }
 os-user-rt = { workspace = true }
