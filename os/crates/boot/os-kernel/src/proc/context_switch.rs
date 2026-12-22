@@ -4,6 +4,7 @@
 
 #![cfg(target_os = "none")]
 
+use os_abi::async_abi::{WaitInterestMask, WaitWakeReason};
 use os_abi::compositor_abi::InitUserProcessDesc;
 use os_abi::console_shm::{
     KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_SYSCALL_OP, KERN_WAIT_FLAG_COMMIT_DIRTY,
@@ -19,17 +20,19 @@ use os_abi::operation_abi::ProcessRealm;
 use os_abi::proc_snapshot::{PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotEntry};
 use os_abi::syscall_abi::ClosedSyscallOp;
 use os_arch_x86_64::cpu::{CpuFeatures, PerCpuArea, write_cr3_with_pcid};
-use os_arch_x86_64::trap::{TrapFrame, halt_until_irq, signal_cpl3_selftest_complete};
+use os_arch_x86_64::trap::{TrapFrame, signal_cpl3_selftest_complete};
 use os_tcb::ipc::SyscallRealmPolicy;
 
-use crate::boot::arch_bringup::{self, log_com1};
-use crate::drivers::driver_slots::{crash_driver_slot, handle_driver_grant_bind};
-use crate::drivers::vtd_blk;
+use crate::boot::arch_bringup::log_com1;
+use crate::drivers::driver_slots::{
+    crash_driver_slot, handle_driver_grant_bind, register_boot_drivers, revoke_all_drivers,
+};
 use crate::ipc::portal_bridge as console_bridge;
 use crate::proc::cpl3_table::{
     Cpl3ProcessTable, Cpl3SlotState, MAX_CPL3_SLOTS, SLOT_BLKDRV, SLOT_CONSOLE, SLOT_SYSD,
     WAKE_KEEP_RAX, stamp_percpu_slot,
 };
+use crate::proc::waitset::{self, IDLE_WATCHDOG_DEADLINE_TICKS};
 
 static mut PROC_TABLE: Cpl3ProcessTable<MAX_CPL3_SLOTS> = Cpl3ProcessTable::new_empty();
 
@@ -94,6 +97,8 @@ pub unsafe fn prepare_dual_cpl3(
                 Cpl3SlotState::Empty,
             );
         }
+        register_boot_drivers(st);
+        waitset::reset_all();
         stamp_percpu_slot(percpu, &st.slots[SLOT_SYSD]);
     }
     true
@@ -102,7 +107,8 @@ pub unsafe fn prepare_dual_cpl3(
 /// Tear down CPL3 process table after returning cleanly to Ring 0 `_start`.
 #[cold]
 pub fn finish_dual_cpl3(percpu: &mut PerCpuArea) {
-    vtd_blk::quiesce_and_revoke_driver_grant();
+    revoke_all_drivers();
+    waitset::reset_all();
     let ptr = &raw mut PROC_TABLE;
     // SAFETY: Single-BSP teardown after CPL3 exit.
     let k_pml4 = unsafe {
@@ -156,26 +162,6 @@ fn reject_escalation(
     frame.rax = u64::MAX;
 }
 
-#[inline(never)]
-fn coalesce_idle_input_wait() -> u64 {
-    let mut pushed = console_bridge::pump_input_events();
-    if pushed == 0 && arch_bringup::is_timer_armed() {
-        arch_bringup::set_timer_idle_backoff(true);
-        let mut spins = 0u8;
-        while pushed == 0 && spins < 16 {
-            if console_bridge::has_pending_ring1_upcalls() {
-                break;
-            }
-            // SAFETY: CPL0 syscall handler has `IF=0`, IDT loaded, and LAPIC timer armed.
-            unsafe { halt_until_irq() };
-            pushed = console_bridge::pump_input_events();
-            spins += 1;
-        }
-        arch_bringup::set_timer_idle_backoff(false);
-    }
-    pushed
-}
-
 /// Handle a CPL3 syscall under hardware-isolated Multi-CPL3 (`SYSD` / `CONSOLE` / `BLKDRV`).
 pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bool {
     let ptr = &raw mut PROC_TABLE;
@@ -204,12 +190,14 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
         if st.is_user_session_slot(active) {
             maybe_log_watchdog_rerender(st);
             let _ = console_bridge::teardown_ring2_terminal(caller_pid);
+            waitset::clear_slot(active);
             st.slots[active].state = Cpl3SlotState::Empty;
             st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_RING2_EXITED, percpu);
             return true;
         }
         if st.is_driver_slot(active) {
-            crash_driver_slot(st, active);
+            crash_driver_slot(st, active, 0);
+            waitset::clear_slot(active);
             st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_DRIVER_FAULT, percpu);
             return true;
         }
@@ -274,6 +262,7 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
                 );
                 frame.rax = rc;
                 if rc == 0 {
+                    let _ = waitset::signal_slot(SLOT_SYSD, WaitInterestMask::IPC);
                     st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_IDL_REQUEST, percpu);
                 }
             } else {
@@ -283,14 +272,25 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
         ClosedSyscallOp::UserWaitNotify => match st.active_slot {
             SLOT_SYSD => {
                 if frame.rdi == 0 {
-                    frame.rax = coalesce_idle_input_wait();
+                    let interest = WaitInterestMask::INPUT
+                        .union(WaitInterestMask::IPC)
+                        .union(WaitInterestMask::UPCALL)
+                        .union(WaitInterestMask::TIMER);
+                    let (pushed, _) = waitset::wait_until_event_or_deadline(
+                        SLOT_SYSD,
+                        interest,
+                        IDLE_WATCHDOG_DEADLINE_TICKS,
+                    );
+                    frame.rax = pushed;
                 } else {
                     let target = st.resolve_resume_user_slot(frame.rdi as usize);
+                    waitset::clear_slot(target);
                     st.switch_to_slot(frame, target, WAKE_KEEP_RAX, percpu);
                 }
             }
             s if st.is_driver_slot(s) => {
                 frame.rax = 0;
+                let _ = waitset::signal_slot(SLOT_SYSD, WaitInterestMask::DRIVER_IRQ);
                 st.switch_to_slot(frame, SLOT_SYSD, 0, percpu);
             }
             active => {
@@ -298,12 +298,20 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
                     let _ = console_bridge::handle_surface_commit(caller_pid, u64::MAX);
                 }
                 maybe_log_watchdog_rerender(st);
-                let pushed = coalesce_idle_input_wait();
+                let interest = WaitInterestMask::INPUT
+                    .union(WaitInterestMask::UPCALL)
+                    .union(WaitInterestMask::STORAGE_WATCH)
+                    .union(WaitInterestMask::TIMER);
+                let (pushed, outcome) = waitset::wait_until_event_or_deadline(
+                    active,
+                    interest,
+                    IDLE_WATCHDOG_DEADLINE_TICKS,
+                );
                 st.slots[active].slice_ticks = 0;
-                st.ring2_wait_polls = st.ring2_wait_polls.wrapping_add(1);
-                if console_bridge::has_pending_ring1_upcalls()
+                if outcome.reason == WaitWakeReason::UpcallReady
+                    || console_bridge::has_pending_ring1_upcalls()
                     || console_bridge::is_trusted_modal_active()
-                    || (pushed == 0 && (st.ring2_wait_polls & 0x0F) == 0)
+                    || (pushed == 0 && outcome.reason == WaitWakeReason::TimerExpired)
                 {
                     frame.rax = 0;
                     st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_WATCHDOG_TICK, percpu);
@@ -325,7 +333,8 @@ pub fn on_hardware_timer_irq(frame: &mut TrapFrame, percpu: &mut PerCpuArea) {
     if !st.active {
         return;
     }
-    let _ = console_bridge::pump_input_events();
+    let pushed = console_bridge::pump_input_events();
+    let _ = waitset::on_timer_tick(pushed);
     let active = st.active_slot;
     if st.is_user_session_slot(active) && st.slots[active].sched_class != 0 {
         st.slots[active].vtime_ticks = st.slots[active].vtime_ticks.saturating_add(1);
@@ -369,7 +378,8 @@ pub fn contain_cpl3_fault(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> boo
     st.boot_meta[active].fault_count = st.boot_meta[active].fault_count.saturating_add(1);
     let wake = if st.is_driver_slot(active) && percpu.active_realm == ProcessRealm::DriverHost as u8
     {
-        crash_driver_slot(st, active);
+        crash_driver_slot(st, active, frame.vector as u32);
+        waitset::clear_slot(active);
         console_bridge::record_driver_fault(
             percpu.active_domain_id,
             percpu.active_pid,
@@ -404,6 +414,7 @@ pub fn contain_cpl3_fault(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> boo
         );
         log_com1(KERN_TAG_KERNEL_RING2_FAULT_RECOVERED);
         let _ = console_bridge::teardown_ring2_terminal(percpu.active_pid);
+        waitset::clear_slot(active);
         st.reset_slot_frame(active, Cpl3SlotState::Runnable);
         SYSD_WAKE_RING2_FAULTED
     } else {

@@ -31,7 +31,7 @@ pub use display::{
 pub(crate) use driver::driver_id;
 pub use driver::{
     accel_grant, blkdrv_shm, block_abi, device_abi, dma_nvme, driver_grant, driver_loop,
-    driver_ports, nvme, passthrough_abi,
+    driver_ports, inputdrv_shm, nvme, passthrough_abi,
 };
 pub use idl::{catalog_view, typed_table_reply};
 pub use input::{input_abi, pointer_abi};
@@ -62,7 +62,8 @@ pub use async_abi::{
     ASYNC_CQE_FLAG_ALL, ASYNC_CQE_FLAG_CANCELLED, ASYNC_SLOT_HINT_NONE, ASYNC_SQE_FLAG_ALL,
     ASYNC_SQE_FLAG_CANCEL_ON_EPOCH, ASYNC_SQE_FLAG_DOORBELL_COALESCE, AsyncCqe, AsyncEventKind,
     AsyncPriorityClass, AsyncSqe, KERN_TIMER_WHEEL_LEVELS, KERN_TIMER_WHEEL_MAX_SPAN_TICKS,
-    KERN_TIMER_WHEEL_SHIFT_PER_LEVEL, KERN_TIMER_WHEEL_SLOTS_PER_LEVEL,
+    KERN_TIMER_WHEEL_SHIFT_PER_LEVEL, KERN_TIMER_WHEEL_SLOTS_PER_LEVEL, WaitInterestMask,
+    WaitWakeOutcome, WaitWakeReason,
 };
 pub use audit::{MacAuditEntry, fast_summary16, siphash24_128};
 pub use batch_ipc::{

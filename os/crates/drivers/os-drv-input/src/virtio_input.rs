@@ -1,0 +1,333 @@
+//! OASIS VirtIO 1.2 Input (`0x1AF4:0x1052`) zero-alloc event stream decoder (`#![no_std]`,
+//! `#![forbid(unsafe_code)]`, zero heap).
+//!
+//! Decodes raw 8-byte `virtio_input_event` packets (`EV_SYN`, `EV_KEY`, `EV_REL`, `EV_ABS`) into
+//! typed `KeyEvent` and `PointerEvent` frames with modifier tracking, button bitmask state,
+//! relative/wheel delta coalescing, and tablet absolute coordinate clamping (`0..=32767`).
+
+use os_abi::constants::{
+    KEY_CAPSLOCK, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_HOME, KEY_LALT, KEY_LCTRL,
+    KEY_LEFT, KEY_LSHIFT, KEY_MOD_ALT, KEY_MOD_CAPS, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_PGDN,
+    KEY_PGUP, KEY_RIGHT, KEY_RSHIFT, KEY_UP,
+};
+use os_abi::input_abi::{KeyAction, KeyCode, KeyEvent, KeyModifiers};
+use os_abi::pointer_abi::{
+    PTR_BTN_LEFT, PTR_BTN_MIDDLE, PTR_BTN_RIGHT, PTR_BTN_SIDE4, PTR_BTN_SIDE5,
+    PTR_FLAG_HIGH_RES_WHEEL, PTR_FLAG_RELATIVE, PointerEvent, PointerEventKind, PointerSeatRole,
+};
+
+use crate::scancode_fsm::{VirtioInputEventRaw, keycode_to_ascii};
+
+pub const VIRTIO_EV_SYN: u16 = 0x00;
+pub const VIRTIO_EV_KEY: u16 = 0x01;
+pub const VIRTIO_EV_REL: u16 = 0x02;
+pub const VIRTIO_EV_ABS: u16 = 0x03;
+
+pub const VIRTIO_SYN_REPORT: u16 = 0;
+
+pub const VIRTIO_REL_X: u16 = 0x00;
+pub const VIRTIO_REL_Y: u16 = 0x01;
+pub const VIRTIO_REL_HWHEEL: u16 = 0x06;
+pub const VIRTIO_REL_WHEEL: u16 = 0x08;
+pub const VIRTIO_REL_WHEEL_HI_RES: u16 = 0x0B;
+
+pub const VIRTIO_ABS_X: u16 = 0x00;
+pub const VIRTIO_ABS_Y: u16 = 0x01;
+
+pub const VIRTIO_BTN_LEFT: u16 = 0x110;
+pub const VIRTIO_BTN_RIGHT: u16 = 0x111;
+pub const VIRTIO_BTN_MIDDLE: u16 = 0x112;
+pub const VIRTIO_BTN_SIDE: u16 = 0x113;
+pub const VIRTIO_BTN_EXTRA: u16 = 0x114;
+
+/// Decoded output frame emitted by [`VirtioInputDecoder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodedInputEvent {
+    Key(KeyEvent),
+    Pointer(PointerEvent),
+}
+
+/// Pure safe VirtIO-Input (`EV_KEY` / `EV_REL` / `EV_ABS` / `EV_SYN`) stateful frame decoder.
+#[derive(Debug, Clone, Copy)]
+pub struct VirtioInputDecoder {
+    device_uid: u32,
+    pointer_slot: u8,
+    modifiers: u8,
+    buttons: u8,
+    acc_dx: i16,
+    acc_dy: i16,
+    acc_wheel_v: i16,
+    acc_wheel_h: i16,
+    abs_x: i16,
+    abs_y: i16,
+    has_rel_pending: bool,
+    has_abs_pending: bool,
+    has_btn_pending: bool,
+    has_hi_res_wheel: bool,
+    malformed_drops: u64,
+}
+
+impl Default for VirtioInputDecoder {
+    fn default() -> Self {
+        Self::new(0x0105_2001, 0)
+    }
+}
+
+impl VirtioInputDecoder {
+    #[must_use]
+    pub const fn new(device_uid: u32, pointer_slot: u8) -> Self {
+        Self {
+            device_uid,
+            pointer_slot,
+            modifiers: 0,
+            buttons: 0,
+            acc_dx: 0,
+            acc_dy: 0,
+            acc_wheel_v: 0,
+            acc_wheel_h: 0,
+            abs_x: 0,
+            abs_y: 0,
+            has_rel_pending: false,
+            has_abs_pending: false,
+            has_btn_pending: false,
+            has_hi_res_wheel: false,
+            malformed_drops: 0,
+        }
+    }
+
+    #[must_use]
+    pub const fn modifiers(&self) -> KeyModifiers {
+        KeyModifiers(self.modifiers)
+    }
+
+    #[must_use]
+    pub const fn buttons(&self) -> u8 {
+        self.buttons
+    }
+
+    #[must_use]
+    pub const fn malformed_drops(&self) -> u64 {
+        self.malformed_drops
+    }
+
+    /// Parse raw 8-byte little-endian `virtio_input_event` bytes into a typed struct.
+    #[inline]
+    #[must_use]
+    pub const fn parse_raw_bytes(bytes: [u8; 8]) -> VirtioInputEventRaw {
+        VirtioInputEventRaw {
+            ev_type: u16::from_le_bytes([bytes[0], bytes[1]]),
+            code: u16::from_le_bytes([bytes[2], bytes[3]]),
+            value: u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        }
+    }
+
+    /// Feed one raw 8-byte `virtio_input_event` packet.
+    pub fn feed_raw(
+        &mut self,
+        raw: VirtioInputEventRaw,
+        focus_generation: u64,
+        now_tick: u64,
+    ) -> Option<DecodedInputEvent> {
+        match raw.ev_type {
+            VIRTIO_EV_KEY => {
+                self.handle_key_or_btn(raw.code, raw.value, focus_generation, now_tick)
+            }
+            VIRTIO_EV_REL => {
+                let v = (raw.value as i32).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+                match raw.code {
+                    VIRTIO_REL_X => {
+                        self.acc_dx = self.acc_dx.saturating_add(v);
+                        self.has_rel_pending = true;
+                    }
+                    VIRTIO_REL_Y => {
+                        self.acc_dy = self.acc_dy.saturating_add(v);
+                        self.has_rel_pending = true;
+                    }
+                    VIRTIO_REL_WHEEL => {
+                        self.acc_wheel_v = self.acc_wheel_v.saturating_add(v);
+                        self.has_rel_pending = true;
+                    }
+                    VIRTIO_REL_WHEEL_HI_RES => {
+                        self.acc_wheel_v = self.acc_wheel_v.saturating_add(v);
+                        self.has_rel_pending = true;
+                        self.has_hi_res_wheel = true;
+                    }
+                    VIRTIO_REL_HWHEEL => {
+                        self.acc_wheel_h = self.acc_wheel_h.saturating_add(v);
+                        self.has_rel_pending = true;
+                    }
+                    _ => {
+                        self.malformed_drops = self.malformed_drops.saturating_add(1);
+                    }
+                }
+                None
+            }
+            VIRTIO_EV_ABS => {
+                let clamped = raw.value.min(32_767) as i16;
+                match raw.code {
+                    VIRTIO_ABS_X => {
+                        self.abs_x = clamped;
+                        self.has_abs_pending = true;
+                    }
+                    VIRTIO_ABS_Y => {
+                        self.abs_y = clamped;
+                        self.has_abs_pending = true;
+                    }
+                    _ => {
+                        self.malformed_drops = self.malformed_drops.saturating_add(1);
+                    }
+                }
+                None
+            }
+            VIRTIO_EV_SYN if raw.code == VIRTIO_SYN_REPORT => {
+                self.flush_pointer_syn(focus_generation)
+            }
+            VIRTIO_EV_SYN => None,
+            _ => {
+                self.malformed_drops = self.malformed_drops.saturating_add(1);
+                None
+            }
+        }
+    }
+
+    fn handle_key_or_btn(
+        &mut self,
+        code: u16,
+        value: u32,
+        focus_generation: u64,
+        now_tick: u64,
+    ) -> Option<DecodedInputEvent> {
+        let btn_bit = match code {
+            VIRTIO_BTN_LEFT => PTR_BTN_LEFT,
+            VIRTIO_BTN_RIGHT => PTR_BTN_RIGHT,
+            VIRTIO_BTN_MIDDLE => PTR_BTN_MIDDLE,
+            VIRTIO_BTN_SIDE => PTR_BTN_SIDE4,
+            VIRTIO_BTN_EXTRA => PTR_BTN_SIDE5,
+            _ => 0,
+        };
+        if btn_bit != 0 {
+            if value == 0 {
+                self.buttons &= !btn_bit;
+            } else {
+                self.buttons |= btn_bit;
+            }
+            self.has_btn_pending = true;
+            return None;
+        }
+        let action = match value {
+            0 => KeyAction::Release,
+            1 => KeyAction::Press,
+            2 => KeyAction::Repeat,
+            _ => {
+                self.malformed_drops = self.malformed_drops.saturating_add(1);
+                return None;
+            }
+        };
+        let kc = map_evdev_to_keycode(code);
+        if kc == 0 {
+            self.malformed_drops = self.malformed_drops.saturating_add(1);
+            return None;
+        }
+        self.update_modifiers(kc, action == KeyAction::Release);
+        let scalar = if action == KeyAction::Release {
+            0
+        } else {
+            u32::from(keycode_to_ascii(kc, self.modifiers))
+        };
+        Some(DecodedInputEvent::Key(KeyEvent::new(
+            KeyCode(kc),
+            action,
+            KeyModifiers(self.modifiers),
+            scalar,
+            focus_generation,
+            now_tick,
+        )))
+    }
+
+    fn flush_pointer_syn(&mut self, focus_generation: u64) -> Option<DecodedInputEvent> {
+        if !self.has_rel_pending && !self.has_abs_pending && !self.has_btn_pending {
+            return None;
+        }
+        let is_abs = self.has_abs_pending && !self.has_rel_pending;
+        let kind = if self.acc_wheel_v != 0 || self.acc_wheel_h != 0 {
+            PointerEventKind::Wheel
+        } else if self.has_btn_pending && self.acc_dx == 0 && self.acc_dy == 0 && !is_abs {
+            PointerEventKind::Button
+        } else {
+            PointerEventKind::Move
+        };
+        let mut flags = if is_abs { 0 } else { PTR_FLAG_RELATIVE };
+        if self.has_hi_res_wheel {
+            flags |= PTR_FLAG_HIGH_RES_WHEEL;
+        }
+        let (dx, dy) = if is_abs {
+            (self.abs_x, self.abs_y)
+        } else {
+            (self.acc_dx, self.acc_dy)
+        };
+        let ev = PointerEvent::new(
+            kind,
+            flags,
+            self.device_uid,
+            self.buttons,
+            self.pointer_slot,
+            dx,
+            dy,
+            self.acc_wheel_v,
+            self.acc_wheel_h,
+            PointerSeatRole::Primary,
+            focus_generation,
+        );
+        self.acc_dx = 0;
+        self.acc_dy = 0;
+        self.acc_wheel_v = 0;
+        self.acc_wheel_h = 0;
+        self.has_rel_pending = false;
+        self.has_abs_pending = false;
+        self.has_btn_pending = false;
+        self.has_hi_res_wheel = false;
+        Some(DecodedInputEvent::Pointer(ev))
+    }
+
+    fn update_modifiers(&mut self, kc: u16, released: bool) {
+        let bit = match kc {
+            KEY_LSHIFT | KEY_RSHIFT => KEY_MOD_SHIFT,
+            KEY_LCTRL => KEY_MOD_CTRL,
+            KEY_LALT => KEY_MOD_ALT,
+            KEY_CAPSLOCK => {
+                if !released {
+                    self.modifiers ^= KEY_MOD_CAPS;
+                }
+                return;
+            }
+            _ => return,
+        };
+        if released {
+            self.modifiers &= !bit;
+        } else {
+            self.modifiers |= bit;
+        }
+    }
+}
+
+/// Translate Linux evdev / VirtIO-Input key codes to GateOS logical keycodes.
+#[inline]
+#[must_use]
+pub const fn map_evdev_to_keycode(code: u16) -> u16 {
+    match code {
+        1..=88 => code,
+        96 => KEY_ENTER,
+        97 => KEY_LCTRL,
+        100 => KEY_LALT,
+        102 => KEY_HOME,
+        103 => KEY_UP,
+        104 => KEY_PGUP,
+        105 => KEY_LEFT,
+        106 => KEY_RIGHT,
+        107 => KEY_END,
+        108 => KEY_DOWN,
+        109 => KEY_PGDN,
+        111 => KEY_DELETE,
+        _ => 0,
+    }
+}

@@ -28,6 +28,7 @@ mod mm {
 mod proc {
     pub mod context_switch;
     pub mod cpl3_table;
+    pub mod waitset;
 }
 
 #[cfg(target_os = "none")]

@@ -266,6 +266,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-inputdrv-bin"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+ "os-arch-x86_64",
+ "os-drv-input",
+ "os-user-rt",
+]
+
+[[package]]
 name = "os-kernel"
 version = "0.1.0"
 dependencies = [

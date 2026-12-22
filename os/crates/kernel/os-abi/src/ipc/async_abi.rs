@@ -14,6 +14,92 @@ pub const KERN_TIMER_WHEEL_SLOTS_PER_LEVEL: usize = 64;
 pub const KERN_TIMER_WHEEL_SHIFT_PER_LEVEL: u32 = 6;
 pub const KERN_TIMER_WHEEL_MAX_SPAN_TICKS: u64 = 1u64 << 24;
 
+/// Unified Ring 0 waitset interest bitmask (eliminates busy-spin polling across rings).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WaitInterestMask(pub u32);
+
+impl WaitInterestMask {
+    pub const NONE: Self = Self(0);
+    pub const INPUT: Self = Self(1 << 0);
+    pub const IPC: Self = Self(1 << 1);
+    pub const UPCALL: Self = Self(1 << 2);
+    pub const TIMER: Self = Self(1 << 3);
+    pub const DRIVER_IRQ: Self = Self(1 << 4);
+    pub const STORAGE_WATCH: Self = Self(1 << 5);
+    pub const ALL: Self = Self(0x003F);
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn sanitized(self) -> Self {
+        Self(self.0 & Self::ALL.0)
+    }
+}
+
+/// Priority-ordered wakeup cause reported by `KernelWaitsetTable`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WaitWakeReason {
+    #[default]
+    None = 0,
+    InputReady = 1,
+    IpcReady = 2,
+    UpcallReady = 3,
+    TimerExpired = 4,
+    DriverIrq = 5,
+    StorageWatch = 6,
+    Preempted = 7,
+}
+
+impl WaitWakeReason {
+    /// Resolve highest-priority wake reason from a ready interest bitmask.
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_ready_mask(mask: WaitInterestMask) -> Self {
+        if mask.intersects(WaitInterestMask::UPCALL) {
+            Self::UpcallReady
+        } else if mask.intersects(WaitInterestMask::IPC) {
+            Self::IpcReady
+        } else if mask.intersects(WaitInterestMask::INPUT) {
+            Self::InputReady
+        } else if mask.intersects(WaitInterestMask::DRIVER_IRQ) {
+            Self::DriverIrq
+        } else if mask.intersects(WaitInterestMask::STORAGE_WATCH) {
+            Self::StorageWatch
+        } else if mask.intersects(WaitInterestMask::TIMER) {
+            Self::TimerExpired
+        } else {
+            Self::None
+        }
+    }
+}
+
+/// Wake outcome returned when an armed waitset slot becomes ready.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WaitWakeOutcome {
+    pub reason: WaitWakeReason,
+    pub ready_mask: WaitInterestMask,
+}
+
 /// Cooperative priority classes for Ring 1 `AsyncTaskScheduler` and Ring 0 `KernelAsyncPort`.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

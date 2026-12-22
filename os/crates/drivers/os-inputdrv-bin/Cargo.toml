@@ -1,0 +1,16 @@
+[package]
+name = "os-inputdrv-bin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Isolated CPL3 VirtIO-Input & xHCI HID driver process ELF64 (EFI/OS/INPUTDRV.ELF, CR3 #5 / ASID=5)"
+
+[lints]
+workspace = true
+
+[dependencies]
+os-abi = { workspace = true, features = ["compact-crc"] }
+os-arch-x86_64 = { workspace = true }
+os-drv-input = { workspace = true }
+os-user-rt = { workspace = true }

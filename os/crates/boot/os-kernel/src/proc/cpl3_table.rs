@@ -25,6 +25,8 @@ pub const MAX_CPL3_SLOTS: usize = 8;
 pub const SLOT_SYSD: usize = 0;
 pub const SLOT_CONSOLE: usize = 1;
 pub const SLOT_BLKDRV: usize = 2;
+pub const SLOT_EXPLORER: usize = 3;
+pub const SLOT_INPUTDRV: usize = 4;
 pub const WAKE_KEEP_RAX: u64 = u64::MAX;
 
 #[repr(u8)]
@@ -103,7 +105,6 @@ pub struct Cpl3ProcessTable<const N: usize = MAX_CPL3_SLOTS> {
     pub slots: [Cpl3ProcessSlot; N],
     pub saved_frames: [TrapFrame; N],
     pub boot_meta: [Cpl3BootMeta; N],
-    pub ring2_wait_polls: u32,
     pub logged_escalation_blocked: bool,
     pub logged_watchdog_ok: bool,
     pub logged_timer_preempt_ok: bool,
@@ -123,7 +124,6 @@ impl<const N: usize> Cpl3ProcessTable<N> {
             slots: [EMPTY_SLOT; N],
             saved_frames: [TrapFrame::ZERO; N],
             boot_meta: [EMPTY_BOOT_META; N],
-            ring2_wait_polls: 0,
             logged_escalation_blocked: false,
             logged_watchdog_ok: false,
             logged_timer_preempt_ok: false,
@@ -330,8 +330,8 @@ fn default_slot_name(idx: usize, ring: u8) -> &'static str {
         SLOT_SYSD => "SYSD.ELF",
         SLOT_CONSOLE => "CONSOLE.ELF",
         SLOT_BLKDRV => "BLKDRV.ELF",
-        3 => "EXPLORER.ELF",
-        4 => "INPUTDRV.ELF",
+        SLOT_EXPLORER => "EXPLORER.ELF",
+        SLOT_INPUTDRV => "INPUTDRV.ELF",
         _ if ring == 3 => "DRV.ELF",
         _ => "USERAPP.ELF",
     }
