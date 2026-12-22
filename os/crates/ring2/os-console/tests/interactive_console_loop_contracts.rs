@@ -73,8 +73,8 @@ fn ring2_headless_console_and_ring1_approval_overlay_separation() -> Result<(), 
     let bad_ev = type_line(&mut ctl, "sys.status | sh", &mut tick);
     assert!(matches!(bad_ev, ConsoleLoopEvent::ParseRejected(_)));
 
-    // 5. Ring 2 dispatches T2 `storage.disk.format --device 1` to Ring 1; Ring 1 opens Layer 2 overlay.
-    let t2_ev = type_line(&mut ctl, "storage.disk.format --device 1", &mut tick);
+    // 5. Ring 2 dispatches T2 `storage.disk.format --device-id 1` to Ring 1; Ring 1 opens Layer 2 overlay.
+    let t2_ev = type_line(&mut ctl, "storage.disk.format --device-id 1", &mut tick);
     let ConsoleLoopEvent::IdlDispatched(inv) = t2_ev else {
         return Err(format!("expected IdlDispatched, got {t2_ev:?}"));
     };

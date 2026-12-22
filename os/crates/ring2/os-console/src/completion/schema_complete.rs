@@ -10,7 +10,7 @@
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::catalog_view::{CatalogProjectionEntry, CatalogProjectionView};
-use os_abi::constants::IDL_PARAM_REQUIRED;
+use os_abi::constants::{DOMAIN_IDL_REGISTRY, IDL_PARAM_REQUIRED, OP_IDL_SCHEMA_INSPECT};
 use os_abi::idl::{IdlParamSpec, IdlPrimitiveType};
 use os_abi::utf8::{floor_char_boundary, str_from_fixed};
 
@@ -159,26 +159,38 @@ fn format_flag_meta<const CAP: usize>(
         "[OPT] "
     };
     let mut p = copy_ascii_at(out, 0, req);
-    let ty = spec.prim_type.type_label();
-    p = copy_ascii_at(out, p, ty);
-    while p < 15 {
-        p = copy_ascii_at(out, p, " ");
-    }
+    p = copy_ascii_at(out, p, spec.prim_type.type_label());
+    p = copy_ascii_at(out, p, " ");
     let hints = catalog.param_value_hints(entry, spec);
-    if !hints.is_empty() {
-        p = copy_ascii_at(out, p, "choices: ");
+    let has_constraint = if !hints.is_empty() {
         p = copy_ascii_at(out, p, hints);
+        true
     } else if spec.prim_type == IdlPrimitiveType::Bool {
-        p = copy_ascii_at(out, p, "choices: true|false");
+        p = copy_ascii_at(out, p, "true|false");
+        true
     } else if spec.max_val > 0 && spec.max_val < u64::MAX {
-        p = copy_ascii_at(out, p, "range: ");
         p = write_u64_dec(out, p, spec.min_val);
         p = copy_ascii_at(out, p, "..=");
         p = write_u64_dec(out, p, spec.max_val);
+        true
+    } else if spec.min_val > 0 && spec.max_val == u64::MAX {
+        p = copy_ascii_at(out, p, ">=");
+        p = write_u64_dec(out, p, spec.min_val);
+        true
     } else if spec.max_inline_len > 0 {
-        p = copy_ascii_at(out, p, "max: ");
+        p = copy_ascii_at(out, p, "max:");
         p = write_u64_dec(out, p, u64::from(spec.max_inline_len));
         p = copy_ascii_at(out, p, "B");
+        true
+    } else {
+        false
+    };
+    let desc = catalog.param_description(entry, spec);
+    if !desc.is_empty() {
+        if has_constraint {
+            p = copy_ascii_at(out, p, " | ");
+        }
+        p = copy_ascii_at(out, p, desc);
     }
     p
 }
@@ -327,6 +339,19 @@ pub fn compute_schema_completion_into<const CAP: usize>(
                     plan.push_candidate(choice, active_prefix.len(), meta);
                 }
             }
+        } else if entry.domain_id == DOMAIN_IDL_REGISTRY
+            && entry.operation_id == OP_IDL_SCHEMA_INSPECT
+            && spec.field_id == 1
+        {
+            // Dynamic capability-scoped verb completion for `idl.inspect --name <verb>`.
+            catalog.for_each_scoped(max_tier, held_rights, active_prefix, |verb_entry| {
+                plan.push_candidate(
+                    verb_entry.name_str(),
+                    active_prefix.len(),
+                    verb_entry.summary_str(),
+                );
+                true
+            });
         }
         return;
     }

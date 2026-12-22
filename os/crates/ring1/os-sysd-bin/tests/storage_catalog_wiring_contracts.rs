@@ -213,7 +213,7 @@ fn s2_storage_list_pagination_and_stat_with_tree_aggregation() {
     assert_eq!(tt.table.row_count, 1);
     assert_eq!(tt.table.rows[0][2], IdlCell::text("volumes"));
 
-    // `storage.stat --id 1 --tree true` includes iterative subtree metrics.
+    // `storage.stat --entry-id 1 --tree true` includes iterative subtree metrics.
     let mut sw = [0u8; 32];
     let mut sw_w = IdlWireWriter::new(&mut sw);
     assert!(sw_w.write_scalar(1, IdlPrimitiveType::U64, 1).is_ok());

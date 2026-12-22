@@ -6,8 +6,7 @@ use os_abi::color_abi::{
     PAL_BG, PAL_LIST_FG, PAL_LIST_SEL_BG, PAL_PROMPT_OK, PAL_TOK_COMMAND, PAL_TOK_ERROR,
     PAL_TOK_MUTED, PAL_TOK_PARAM, PAL_TOK_STRING, PAL_TOK_TYPE,
 };
-use os_abi::constants::IDL_PARAM_REQUIRED;
-use os_abi::locale_abi::{MSG_F1_DEFAULT_HELP, MSG_OVERFLOW_WARN, english_default_message};
+use os_abi::locale_abi::{MSG_OVERFLOW_WARN, english_default_message};
 use os_abi::utf8::str_from_fixed;
 
 use crate::completion::draft_drawer::ActiveDrawer;
@@ -249,7 +248,11 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         if kind != CompletionKind::Verb {
             let rem = vc.saturating_sub(col);
             if rem >= 8 && !meta.is_empty() {
-                write_fitted(&mut self.grid, draw_r, col, rem, meta, PAL_TOK_TYPE, bg);
+                if kind == CompletionKind::FlagName {
+                    self.paint_colored_flag_meta(draw_r, col, vc, meta, bg);
+                } else {
+                    write_fitted(&mut self.grid, draw_r, col, rem, meta, PAL_TOK_TYPE, bg);
+                }
             }
             return;
         }
@@ -306,50 +309,6 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             .grid
             .write_str_at(row, 2, str_from_fixed(&b, p), PAL_TOK_PARAM, PAL_BG);
         self.grid.clear_row_tail(row, e, PAL_BG);
-        1
-    }
-
-    fn paint_field_help_drawer(&mut self, base_row: usize, row_end: usize) -> usize {
-        if base_row >= row_end {
-            return 0;
-        }
-        self.grid.clear_row(base_row, PAL_BG);
-        let verb = self
-            .draft
-            .as_str()
-            .split_ascii_whitespace()
-            .next()
-            .unwrap_or("");
-        let Some(entry) = self
-            .catalog
-            .as_ref()
-            .and_then(|cat| cat.lookup_by_name(verb))
-        else {
-            let msg = english_default_message(MSG_F1_DEFAULT_HELP);
-            let _ = self
-                .grid
-                .write_str_at(base_row, 2, msg, PAL_TOK_TYPE, PAL_BG);
-            return 1;
-        };
-        let mut b = [0u8; 112];
-        let mut p = copy_ascii_at(&mut b, 0, "[F1] ");
-        p = copy_ascii_at(&mut b, p, entry.name_str());
-        p = copy_ascii_at(&mut b, p, ": ");
-        for spec in entry.active_params() {
-            let nm = core::str::from_utf8(spec.name_bytes()).unwrap_or("");
-            let suf = if (spec.param_flags & IDL_PARAM_REQUIRED) != 0 {
-                "* "
-            } else {
-                " "
-            };
-            p = copy_ascii_at(&mut b, p, "--");
-            p = copy_ascii_at(&mut b, p, nm);
-            p = copy_ascii_at(&mut b, p, suf);
-        }
-        let e = self
-            .grid
-            .write_str_at(base_row, 2, str_from_fixed(&b, p), PAL_TOK_TYPE, PAL_BG);
-        self.grid.clear_row_tail(base_row, e, PAL_BG);
         1
     }
 }

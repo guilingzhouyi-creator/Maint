@@ -12,6 +12,10 @@ pub const IDL_MAX_PAYLOAD_BYTES: usize = 512;
 pub const IDL_PARAM_NAME_BYTES: usize = 24;
 /// Maximum UTF-8 bytes in an `IdlOpContract` human/agent summary.
 pub const IDL_SUMMARY_BYTES: usize = 64;
+/// Inline byte pool per `IdlOpContract` packing `<choices>\x1F<short_desc>` across params.
+pub const IDL_VALUE_HINTS_POOL_BYTES: usize = 192;
+/// ASCII Unit Separator dividing choice hints (`a|b|c`) from short parameter description.
+pub const IDL_HINT_DESC_SEP: u8 = 0x1F;
 /// Maximum columns in a zero-heap `IdlResultTable`.
 pub const IDL_MAX_TABLE_COLS: usize = 8;
 /// Maximum rows in a zero-heap `IdlResultTable`.

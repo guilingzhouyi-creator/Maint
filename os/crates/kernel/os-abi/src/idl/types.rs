@@ -2,9 +2,10 @@
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, zero architecture tokens).
 
 use crate::constants::{
-    ABI_DOM_IDL_CONTRACT_V2, ABI_MAX_CANONICAL_ARGS_BYTES, IDL_CONTRACT_FLAG_ALL, IDL_MAX_PARAMS,
-    IDL_PARAM_FLAG_ALL, IDL_PARAM_NAME_BYTES, IDL_SUMMARY_BYTES, KERN_CAP_RIGHT_ALL,
-    KERN_OBJ_KIND_MAX, SVC_TIER_MAX, SVC_TIER_T0_READ_ONLY,
+    ABI_DOM_IDL_CONTRACT_V2, ABI_MAX_CANONICAL_ARGS_BYTES, IDL_CONTRACT_FLAG_ALL,
+    IDL_HINT_DESC_SEP, IDL_MAX_PARAMS, IDL_PARAM_FLAG_ALL, IDL_PARAM_NAME_BYTES, IDL_SUMMARY_BYTES,
+    IDL_VALUE_HINTS_POOL_BYTES, KERN_CAP_RIGHT_ALL, KERN_OBJ_KIND_MAX, SVC_TIER_MAX,
+    SVC_TIER_T0_READ_ONLY,
 };
 use crate::crypto::Sha256;
 use crate::error::KernelErrorCode;
@@ -110,7 +111,7 @@ pub struct IdlOpContract {
     pub name_len: u8,
     pub summary: [u8; IDL_SUMMARY_BYTES],
     pub summary_len: u8,
-    pub value_hints_pool: [u8; 64],
+    pub value_hints_pool: [u8; IDL_VALUE_HINTS_POOL_BYTES],
     pub schema_sha256: [u8; 32],
 }
 
@@ -136,7 +137,7 @@ impl IdlOpContract {
             name_len: 0,
             summary: [0u8; IDL_SUMMARY_BYTES],
             summary_len: 0,
-            value_hints_pool: [0u8; 64],
+            value_hints_pool: [0u8; IDL_VALUE_HINTS_POOL_BYTES],
             schema_sha256: [0u8; 32],
         }
     }
@@ -184,7 +185,28 @@ impl IdlOpContract {
 
     #[must_use]
     pub const fn param_value_hints(&self, p: &IdlParamSpec) -> &str {
-        match core::str::from_utf8(self.param_value_hints_bytes(p)) {
+        let raw = self.param_value_hints_bytes(p);
+        let mut sep = 0usize;
+        while sep < raw.len() && raw[sep] != IDL_HINT_DESC_SEP {
+            sep += 1;
+        }
+        match core::str::from_utf8(raw.split_at(sep).0) {
+            Ok(s) => s,
+            Err(_) => "",
+        }
+    }
+
+    #[must_use]
+    pub const fn param_description(&self, p: &IdlParamSpec) -> &str {
+        let raw = self.param_value_hints_bytes(p);
+        let mut sep = 0usize;
+        while sep < raw.len() && raw[sep] != IDL_HINT_DESC_SEP {
+            sep += 1;
+        }
+        if sep >= raw.len() {
+            return "";
+        }
+        match core::str::from_utf8(raw.split_at(sep + 1).1) {
             Ok(s) => s,
             Err(_) => "",
         }

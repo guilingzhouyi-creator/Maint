@@ -152,9 +152,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         } else {
             match self.draft.drawer {
                 ActiveDrawer::CandidateList { count, .. } => usize::from(count).min(6),
-                ActiveDrawer::FieldHelp
-                | ActiveDrawer::PreviewConfirm { .. }
-                | ActiveDrawer::PasteStaging { .. } => 1,
+                ActiveDrawer::FieldHelp => self.field_help_needed_rows(),
+                ActiveDrawer::PreviewConfirm { .. } | ActiveDrawer::PasteStaging { .. } => 1,
                 ActiveDrawer::None if self.predict_mode == PredictionViewMode::ListView => {
                     usize::from(self.completion_scratch.list_count).min(6)
                 }

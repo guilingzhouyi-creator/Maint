@@ -252,7 +252,7 @@ pub const CONSOLE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             contract_flags: IDL_CONTRACT_IDEMPOTENT | IDL_CONTRACT_LOCAL_RING2,
             required_rights: KERN_CAP_RIGHT_INVOKE,
             params: P_NAME,
-            value_hints: &[(1, "slate-dark|midnight|high-contrast")],
+            value_hints: &[(1, "slate-dark|midnight|high-contrast\x1FTheme preset name")],
         },
         OpDef {
             name: "power.halt",
@@ -265,7 +265,7 @@ pub const CONSOLE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             contract_flags: F_T2,
             required_rights: KERN_CAP_RIGHT_CONFIGURE | KERN_CAP_RIGHT_INVOKE,
             params: P_APPROVAL,
-            value_hints: &[],
+            value_hints: &[(1, "\x1FPre-issued T2 approval token")],
         },
         ro(
             "sys.status",
@@ -338,7 +338,8 @@ pub const IDL_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             OP_IDL_SCHEMA_INSPECT,
             NativeOpKind::Read,
             P_NAME,
-        ),
+        )
+        .with_hints(&[(1, "\x1FRegistered IDL verb name")]),
         OpDef {
             name: "idl.list",
             summary: "Enumerate registered Native OS IDL schemas and fingerprints",
@@ -372,7 +373,7 @@ pub const USER_PROCMGR_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor
                 | IDL_CONTRACT_LOCAL_RING2,
             required_rights: KERN_CAP_RIGHT_INVOKE,
             params: P_JOB_CANCEL,
-            value_hints: &[],
+            value_hints: &[(1, "\x1FActive Ring 2 user job ID")],
         },
         OpDef {
             name: "jobs.list",

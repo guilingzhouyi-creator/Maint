@@ -58,7 +58,7 @@ fn idl_contract_seals_and_rejects_unknown_critical_effects() {
         name_len,
         summary,
         summary_len,
-        value_hints_pool: [0; 64],
+        value_hints_pool: [0; os_abi::constants::IDL_VALUE_HINTS_POOL_BYTES],
         schema_sha256: [0; 32],
     }
     .sealed();

@@ -5,7 +5,7 @@
 //! perform local syntax highlighting, LCP Tab completion, and `Draft -> Invocation` encoding
 //! with ZERO dependency on Ring 1 execution crates (`os-svc-bus` / `os-svc-compositor`).
 
-use crate::constants::{IDL_MAX_PARAMS, IDL_SUMMARY_BYTES};
+use crate::constants::{IDL_HINT_DESC_SEP, IDL_MAX_PARAMS, IDL_SUMMARY_BYTES};
 use crate::error::KernelErrorCode;
 use crate::idl::{IdlEffectMask, IdlOpContract, IdlParamSpec};
 use crate::name_index::{NameBucketIndex128, inline_prefix4, inline_prefix4_mask};
@@ -152,7 +152,7 @@ pub struct CatalogProjectionView<const CAP: usize = 32> {
     count: usize,
     catalog_epoch: u64,
     hints_used: u16,
-    hints_pool: [u8; 512],
+    hints_pool: [u8; 1536],
     entries: [CatalogProjectionEntry; CAP],
 }
 
@@ -176,7 +176,7 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
             count: 0,
             catalog_epoch: 0,
             hints_used: 0,
-            hints_pool: [0; 512],
+            hints_pool: [0; 1536],
             entries: [const { CatalogProjectionEntry::ZERO }; CAP],
         }
     };
@@ -210,7 +210,7 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
             count: 0,
             catalog_epoch: 1,
             hints_used: 0,
-            hints_pool: [0; 512],
+            hints_pool: [0; 1536],
             entries: [const { CatalogProjectionEntry::empty() }; CAP],
         }
     }
@@ -275,7 +275,7 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
         let mut rel = 0usize;
         let pcount = usize::from(entry.param_count).min(IDL_MAX_PARAMS);
         for p in &mut entry.params[..pcount] {
-            let h = c.param_value_hints(p).as_bytes();
+            let h = c.param_value_hints_bytes(p);
             if h.is_empty() {
                 p.hints_off = 0;
                 p.hints_len = 0;
@@ -300,7 +300,7 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
     }
 
     #[must_use]
-    pub fn param_value_hints(&self, entry: &CatalogProjectionEntry, p: &IdlParamSpec) -> &str {
+    pub fn param_hints_raw(&self, entry: &CatalogProjectionEntry, p: &IdlParamSpec) -> &str {
         if p.hints_len == 0 {
             return "";
         }
@@ -310,6 +310,24 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
             .get(start..end)
             .and_then(|s| core::str::from_utf8(s).ok())
             .unwrap_or("")
+    }
+
+    #[must_use]
+    pub fn param_value_hints(&self, entry: &CatalogProjectionEntry, p: &IdlParamSpec) -> &str {
+        let raw = self.param_hints_raw(entry, p);
+        match raw.as_bytes().iter().position(|&b| b == IDL_HINT_DESC_SEP) {
+            Some(pos) => &raw[..pos],
+            None => raw,
+        }
+    }
+
+    #[must_use]
+    pub fn param_description(&self, entry: &CatalogProjectionEntry, p: &IdlParamSpec) -> &str {
+        let raw = self.param_hints_raw(entry, p);
+        match raw.as_bytes().iter().position(|&b| b == IDL_HINT_DESC_SEP) {
+            Some(pos) => &raw[pos + 1..],
+            None => "",
+        }
     }
 
     #[must_use]

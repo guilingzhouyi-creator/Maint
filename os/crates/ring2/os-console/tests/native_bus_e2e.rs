@@ -182,7 +182,7 @@ fn make_op_contract(
         name_len: n,
         summary: sbuf,
         summary_len: sn,
-        value_hints_pool: [0; 64],
+        value_hints_pool: [0; os_abi::constants::IDL_VALUE_HINTS_POOL_BYTES],
         schema_sha256: [0; 32],
     }
     .sealed()
