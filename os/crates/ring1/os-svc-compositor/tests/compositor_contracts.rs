@@ -156,3 +156,132 @@ fn glyph_8x16_distinguishes_case_and_rasterizes_dirty_span_only() {
     let expected_path_px = encode_pixel_v2(theme.color(PAL_PATH_FG), UI_PIXEL_FMT_BGRX8888);
     assert!(fb.contains(&expected_path_px));
 }
+
+#[test]
+fn d4_layer_scene_three_bitmasks_and_focus_lease_table_contracts() {
+    use os_abi::compositor_abi::{
+        CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
+        SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2,
+    };
+    use os_abi::error::KernelErrorCode;
+    use os_svc_compositor::{FocusLeaseTable, LayerScene};
+
+    let mk =
+        |sid: u32, dom: u32, z: CompositorLayerKind, vis: u8, rect: DirtyRectV2, flags: u16| {
+            SurfaceLayerDescV2 {
+                magic: 0,
+                abi_version: 0,
+                z_layer: z as u8,
+                visible: vis,
+                surface_id: sid,
+                owner_domain_id: dom,
+                clip_rect: rect,
+                shm_va_or_phys: 0x1000,
+                width: 1280,
+                height: 720,
+                stride_pixels: 1280,
+                pixel_format: UI_PIXEL_FMT_BGRX8888,
+                flags,
+                generation: 1,
+                reserved0: 0,
+                crc32c: 0,
+            }
+            .seal()
+        };
+
+    let full = DirtyRectV2 {
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 720,
+    };
+    let card = DirtyRectV2 {
+        x: 380,
+        y: 304,
+        width: 520,
+        height: 112,
+    };
+    let mut scene = LayerScene::<8>::new();
+    assert!(!scene.is_direct_blit_eligible());
+    assert_eq!(scene.active_trusted_approval_rect(), None);
+
+    // Single visible L0 direct-blit layer -> eligible.
+    assert!(
+        scene
+            .upsert_layer(mk(
+                1,
+                2,
+                CompositorLayerKind::Layer0ClientFullscreen,
+                1,
+                full,
+                SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE
+            ))
+            .is_ok()
+    );
+    assert!(scene.is_direct_blit_eligible());
+
+    // Toggle L0 invisible -> ineligible.
+    assert!(
+        scene
+            .upsert_layer(mk(
+                1,
+                2,
+                CompositorLayerKind::Layer0ClientFullscreen,
+                0,
+                full,
+                SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE
+            ))
+            .is_ok()
+    );
+    assert!(!scene.is_direct_blit_eligible());
+
+    // Restore L0 visible + add L2 approval card -> occluded, not direct-blit.
+    assert!(
+        scene
+            .upsert_layer(mk(
+                1,
+                2,
+                CompositorLayerKind::Layer0ClientFullscreen,
+                1,
+                full,
+                SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE
+            ))
+            .is_ok()
+    );
+    assert!(
+        scene
+            .upsert_layer(mk(
+                2,
+                1,
+                CompositorLayerKind::Layer2TrustedApproval,
+                1,
+                card,
+                SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY
+            ))
+            .is_ok()
+    );
+    assert!(!scene.is_direct_blit_eligible());
+    assert_eq!(scene.active_trusted_approval_rect(), Some(card));
+
+    // Removing L2 restores O(1) direct-blit eligibility.
+    assert_eq!(scene.remove_layer(2, 1), Ok(()));
+    assert_eq!(scene.active_trusted_approval_rect(), None);
+    assert!(scene.is_direct_blit_eligible());
+
+    let mut fl = FocusLeaseTable::<4>::new();
+    assert_eq!(fl.acquire_background_agent_edit(1, 100), Ok(()));
+    assert_eq!(fl.acquire_background_agent_edit(1, 100), Ok(()));
+    assert_eq!(
+        fl.acquire_background_agent_edit(2, 100),
+        Err(KernelErrorCode::ProviderConflict)
+    );
+    assert_eq!(fl.acquire_background_agent_edit(2, 200), Ok(()));
+    assert_eq!(fl.acquire_background_agent_edit(3, 300), Ok(()));
+    assert_eq!(fl.acquire_background_agent_edit(4, 400), Ok(()));
+    assert_eq!(
+        fl.acquire_background_agent_edit(5, 500),
+        Err(KernelErrorCode::BackpressureFull)
+    );
+    fl.release_background_agent_edit(2, 200);
+    assert_eq!(fl.acquire_background_agent_edit(5, 500), Ok(()));
+}

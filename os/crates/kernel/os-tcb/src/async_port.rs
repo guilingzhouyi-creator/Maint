@@ -73,57 +73,46 @@ impl<const N: usize> KernelAsyncPort<N> {
         }
     }
 
-    #[inline(always)]
     #[must_use]
     pub const fn pending_count(&self) -> usize {
         self.pending_mask.count_ones() as usize
     }
-    #[inline(always)]
     #[must_use]
     pub const fn ready_cqe_count(&self) -> usize {
         self.cqe_ring.len()
     }
-    #[inline(always)]
     #[must_use]
     pub const fn total_submitted(&self) -> u64 {
         self.total_submitted
     }
-    #[inline(always)]
     #[must_use]
     pub const fn total_completed(&self) -> u64 {
         self.total_completed
     }
-    #[inline(always)]
     #[must_use]
     pub const fn total_cancelled(&self) -> u64 {
         self.total_cancelled
     }
-    #[inline]
     pub fn arm_doorbell_if_empty(&mut self) -> bool {
         self.doorbell_armed = self.cqe_ring.is_empty();
         self.doorbell_armed
     }
-    #[inline]
     #[must_use]
     pub const fn doorbell_armed(&self) -> bool {
         self.doorbell_armed
     }
 
-    fn push_cqe(&mut self, cqe: AsyncCqeV2) -> bool {
-        if self.cqe_ring.push(cqe).is_err() {
-            return false;
-        }
-        self.total_completed = self.total_completed.saturating_add(1);
-        true
-    }
-
     #[inline]
-    fn seal_cqe(
+    fn push_cqe_in_place(
+        &mut self,
         kind_status_flags: (u16, u16, u16),
         dom_epoch_tick: (u32, u32, u64),
         tok_res_hint: (u64, u64, u32),
-    ) -> AsyncCqeV2 {
-        AsyncCqeV2 {
+    ) -> bool {
+        let Ok(slot) = self.cqe_ring.push_slot_mut() else {
+            return false;
+        };
+        *slot = AsyncCqeV2 {
             magic: ABI_ASYNC_CQE_MAGIC,
             abi_version: ABI_VERSION,
             event_kind: kind_status_flags.0,
@@ -136,8 +125,10 @@ impl<const N: usize> KernelAsyncPort<N> {
             result_value: tok_res_hint.1,
             user_slot_hint: tok_res_hint.2,
             crc32c: 0,
-        }
-        .seal()
+        };
+        slot.seal_in_place();
+        self.total_completed = self.total_completed.saturating_add(1);
+        true
     }
 
     #[inline]
@@ -174,26 +165,29 @@ impl<const N: usize> KernelAsyncPort<N> {
             if self.domains[idx] != domain_id || self.cancel_epochs[idx] > max_epoch {
                 continue;
             }
-            if let Some(tok) = only_token
-                && self.task_tokens[idx] != tok
-            {
+            if only_token.is_some_and(|tok| self.task_tokens[idx] != tok) {
                 continue;
             }
             let th = self.timer_handles[idx];
             if th.is_valid() {
                 let _ = wheel.cancel(th, domain_id);
             }
-            let cqe = Self::seal_cqe(
+            let (ek, ep, tok, hint) = (
+                self.event_kinds[idx],
+                self.cancel_epochs[idx],
+                self.task_tokens[idx],
+                self.user_slot_hints[idx],
+            );
+            self.clear_pending_slot(idx);
+            let _ = self.push_cqe_in_place(
                 (
-                    self.event_kinds[idx],
+                    ek,
                     KernelErrorCode::Cancelled.as_u16(),
                     ASYNC_CQE_FLAG_CANCELLED,
                 ),
-                (domain_id, self.cancel_epochs[idx], now_tick),
-                (self.task_tokens[idx], 0, self.user_slot_hints[idx]),
+                (domain_id, ep, now_tick),
+                (tok, 0, hint),
             );
-            self.clear_pending_slot(idx);
-            let _ = self.push_cqe(cqe);
             cancelled += 1;
         }
         self.total_cancelled = self.total_cancelled.saturating_add(cancelled as u64);
@@ -214,7 +208,6 @@ impl<const N: usize> KernelAsyncPort<N> {
         let mut coalesce = false;
         let valid_mask = valid_mask_u64(N);
         let mut added_sub = 0u64;
-        let mut added_comp = 0u64;
         for sqe in sqes {
             if sqe.validate().is_err() {
                 out.rejected += 1;
@@ -224,12 +217,8 @@ impl<const N: usize> KernelAsyncPort<N> {
                 coalesce = true;
             }
             if (sqe.flags & ASYNC_SQE_FLAG_CANCEL_ON_EPOCH) != 0 {
-                let only_tok = if sqe.arg2 != 0 {
-                    Some(sqe.task_token)
-                } else {
-                    None
-                };
-                let n = self.cancel_by_epoch(
+                let only_tok = (sqe.arg2 != 0).then_some(sqe.task_token);
+                out.cancelled_inline += self.cancel_by_epoch(
                     sqe.domain_id,
                     sqe.cancel_epoch,
                     only_tok,
@@ -237,31 +226,18 @@ impl<const N: usize> KernelAsyncPort<N> {
                     now_tick,
                 );
                 out.accepted += 1;
-                out.cancelled_inline += n;
                 continue;
             }
             let kind = AsyncEventKind(sqe.event_kind);
             let hint = sqe.arg1 as u32;
             // Immediate completion path for already-expired timers avoids table pressure.
             if kind == AsyncEventKind::TIMER_ARM && sqe.deadline_or_arg0 <= now_tick {
-                if let Ok(slot) = self.cqe_ring.push_slot_mut() {
-                    *slot = AsyncCqeV2 {
-                        magic: ABI_ASYNC_CQE_MAGIC,
-                        abi_version: ABI_VERSION,
-                        event_kind: sqe.event_kind,
-                        status_code: 0,
-                        flags: 0,
-                        domain_id: sqe.domain_id,
-                        cancel_epoch: sqe.cancel_epoch,
-                        completed_tick_low: now_tick as u32,
-                        task_token: sqe.task_token,
-                        result_value: now_tick,
-                        user_slot_hint: hint,
-                        crc32c: 0,
-                    };
-                    slot.seal_in_place();
+                if self.push_cqe_in_place(
+                    (sqe.event_kind, 0, 0),
+                    (sqe.domain_id, sqe.cancel_epoch, now_tick),
+                    (sqe.task_token, now_tick, hint),
+                ) {
                     added_sub += 1;
-                    added_comp += 1;
                     out.accepted += 1;
                     out.completed_inline += 1;
                 } else {
@@ -303,7 +279,6 @@ impl<const N: usize> KernelAsyncPort<N> {
             out.accepted += 1;
         }
         self.total_submitted = self.total_submitted.saturating_add(added_sub);
-        self.total_completed = self.total_completed.saturating_add(added_comp);
         out.doorbell_coalesced = coalesce && !self.cqe_ring.is_empty() && self.doorbell_armed;
         if out.doorbell_coalesced {
             self.doorbell_armed = false;
@@ -327,31 +302,28 @@ impl<const N: usize> KernelAsyncPort<N> {
         let count = wheel.advance_to(now_tick, &mut expired[..free_cqes]);
         let mut emitted = 0usize;
         for item in expired.iter().take(count) {
-            let mut epoch = 0u32;
-            let mut hint = ASYNC_SLOT_HINT_NONE;
+            let (mut epoch, mut hint) = (0u32, ASYNC_SLOT_HINT_NONE);
             let tslot = usize::from(item.handle.slot);
-            if tslot < N {
-                let mapped = self.timer_slot_to_pending[tslot];
-                if mapped != NO_PENDING_SLOT {
-                    let idx = usize::from(mapped);
-                    if idx < N
-                        && (self.pending_mask & (1u64 << idx)) != 0
-                        && self.domains[idx] == item.owner_domain_id
-                        && self.task_tokens[idx] == item.notif_token
-                        && self.timer_handles[idx] == item.handle
-                    {
-                        epoch = self.cancel_epochs[idx];
-                        hint = self.user_slot_hints[idx];
-                        self.clear_pending_slot(idx);
-                    }
+            if let Some(&mapped) = self.timer_slot_to_pending.get(tslot)
+                && mapped != NO_PENDING_SLOT
+            {
+                let idx = usize::from(mapped);
+                if idx < N
+                    && (self.pending_mask & (1u64 << idx)) != 0
+                    && self.domains[idx] == item.owner_domain_id
+                    && self.task_tokens[idx] == item.notif_token
+                    && self.timer_handles[idx] == item.handle
+                {
+                    epoch = self.cancel_epochs[idx];
+                    hint = self.user_slot_hints[idx];
+                    self.clear_pending_slot(idx);
                 }
             }
-            let cqe = Self::seal_cqe(
+            if self.push_cqe_in_place(
                 (AsyncEventKind::TIMER_ARM.0, 0, 0),
                 (item.owner_domain_id, epoch, now_tick),
                 (item.notif_token, item.deadline_tick, hint),
-            );
-            if self.push_cqe(cqe) {
+            ) {
                 emitted += 1;
             }
         }
@@ -361,8 +333,34 @@ impl<const N: usize> KernelAsyncPort<N> {
         emitted
     }
 
+    fn complete_slot_checked(
+        &mut self,
+        idx: usize,
+        dom_tok: (u32, u64),
+        res_st_tick: (u64, u16, u64),
+    ) -> Result<(), KernelErrorCode> {
+        if self.domains[idx] != dom_tok.0 {
+            return Err(KernelErrorCode::OwnerMismatch);
+        }
+        if self.cqe_ring.is_full() {
+            return Err(KernelErrorCode::BackpressureFull);
+        }
+        let (ek, ep, hint) = (
+            self.event_kinds[idx],
+            self.cancel_epochs[idx],
+            self.user_slot_hints[idx],
+        );
+        self.clear_pending_slot(idx);
+        let _ = self.push_cqe_in_place(
+            (ek, res_st_tick.1, 0),
+            (dom_tok.0, ep, res_st_tick.2),
+            (dom_tok.1, res_st_tick.0, hint),
+        );
+        self.doorbell_armed = false;
+        Ok(())
+    }
+
     /// Complete a pending non-timer async operation for `(domain_id, task_token)`.
-    /// Checks CQE ring headroom BEFORE clearing the pending slot so backpressure never drops state.
     pub fn complete_by_token(
         &mut self,
         domain_id: u32,
@@ -379,33 +377,47 @@ impl<const N: usize> KernelAsyncPort<N> {
             let idx = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             if self.task_tokens[idx] == task_token {
-                if self.domains[idx] != domain_id {
-                    return Err(KernelErrorCode::OwnerMismatch);
-                }
-                if self.cqe_ring.is_full() {
-                    return Err(KernelErrorCode::BackpressureFull);
-                }
-                let cqe = Self::seal_cqe(
-                    (self.event_kinds[idx], status_code, 0),
-                    (domain_id, self.cancel_epochs[idx], now_tick),
-                    (task_token, result_value, self.user_slot_hints[idx]),
+                return self.complete_slot_checked(
+                    idx,
+                    (domain_id, task_token),
+                    (result_value, status_code, now_tick),
                 );
-                self.clear_pending_slot(idx);
-                let _ = self.push_cqe(cqe);
-                self.doorbell_armed = false;
-                return Ok(());
             }
         }
         Err(KernelErrorCode::ResourceNotFound)
     }
 
-    /// Drain sealed completions into `out` in FIFO order (batch zero-syscall consumer read).
-    #[inline]
+    /// O(1) slot-hinted completion verifying `(slot_hint, domain_id, task_token)` with fallback.
+    pub fn complete_by_slot_hint(
+        &mut self,
+        domain_id: u32,
+        slot_hint: u32,
+        task_token: u64,
+        result_value: u64,
+        status_code: u16,
+        now_tick: u64,
+    ) -> Result<(), KernelErrorCode> {
+        if domain_id == 0 || task_token == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let idx = slot_hint as usize;
+        if idx < N
+            && (self.pending_mask & (1u64 << idx)) != 0
+            && self.task_tokens[idx] == task_token
+        {
+            return self.complete_slot_checked(
+                idx,
+                (domain_id, task_token),
+                (result_value, status_code, now_tick),
+            );
+        }
+        self.complete_by_token(domain_id, task_token, result_value, status_code, now_tick)
+    }
+
     pub fn drain_cqes(&mut self, out: &mut [AsyncCqeV2]) -> usize {
         self.cqe_ring.drain_into(out)
     }
 
-    /// Cascade-cancel every pending async submission and armed timer owned by `domain_id`.
     pub fn teardown_domain(
         &mut self,
         domain_id: u32,
@@ -420,9 +432,8 @@ impl<const N: usize> KernelAsyncPort<N> {
             let idx = mask.trailing_zeros() as usize;
             mask &= mask - 1;
             if self.domains[idx] == domain_id {
-                let h = self.timer_handles[idx];
-                if h.is_valid() {
-                    let _ = wheel.cancel(h, domain_id);
+                if self.timer_handles[idx].is_valid() {
+                    let _ = wheel.cancel(self.timer_handles[idx], domain_id);
                 }
                 self.clear_pending_slot(idx);
                 removed += 1;

@@ -18,6 +18,7 @@ use os_abi::console_shm::{
 };
 use os_abi::constants::{
     IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_NEEDS_TELEMETRY, KERN_CONSOLE_SHM_LOCALE_BYTES,
+    UI_GRID_DEFAULT_CELLS, UI_GRID_DEFAULT_COLS, UI_GRID_DEFAULT_ROWS,
 };
 use os_abi::display_abi::{ScrollbarDrawOp, ScrollbarMetrics};
 use os_abi::error::KernelErrorCode;
@@ -37,7 +38,7 @@ use os_user_rt::{
 };
 
 struct ConsoleApp {
-    console: InteractiveConsole<160, 50, 8000>,
+    console: InteractiveConsole<UI_GRID_DEFAULT_COLS, UI_GRID_DEFAULT_ROWS, UI_GRID_DEFAULT_CELLS>,
     frame_sb: ScrollbarMetrics,
     frame_sb_op: ScrollbarDrawOp,
 }

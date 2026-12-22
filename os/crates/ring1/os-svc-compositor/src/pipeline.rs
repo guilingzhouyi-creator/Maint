@@ -1,13 +1,16 @@
 //! Compositor rasterization engine (`CompositorEngine`, `TextSurfaceRasterizer`),
 //! Direct-Blit fastpath, Layer 2 T2 Approval overlay rasterizer, and zero-alloc `FocusLeaseTable`.
 
+use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::color_abi::{ClientPaletteV2, ConsoleThemePreset, TrustedColorSlot, TrustedPaletteV2};
 use os_abi::constants::{
     UI_CONSOLE_APPROVAL_HINT, UI_CONSOLE_APPROVAL_TITLE, UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX,
 };
 use os_abi::display_abi::DirtyRectV2;
 pub use os_abi::display_abi::RasterGridParams;
-use os_abi::display_geom::{draw_ascii_clipped, encode_pixel_v2, rasterize_soa_grid_diff_raw};
+use os_abi::display_geom::{
+    draw_ascii_clipped, encode_pixel_v2, rasterize_soa_grid_diff_raw, write_glyph_row_8px,
+};
 use os_abi::error::KernelErrorCode;
 
 use crate::scene::LayerScene;
@@ -153,7 +156,7 @@ pub fn rasterize_approval_card_band(
             } else {
                 0x3F
             };
-            let bits = os_abi::glyph_font::glyph_8x16(g);
+            let bits = os_abi::glyph_font::glyph_8x16_ref(g);
             for (gr, &row_bits) in bits.iter().enumerate() {
                 let py = ly + gr;
                 if py < y0 || py >= y1 {
@@ -161,13 +164,7 @@ pub fn rasterize_approval_card_band(
                 }
                 let off = (py - band_y0) * fb_stride + cx;
                 if let Some(dst) = pixels.get_mut(off..off + 8) {
-                    for (bit_i, px) in dst.iter_mut().enumerate() {
-                        *px = if (row_bits & (0x80u8 >> bit_i)) != 0 {
-                            fg
-                        } else {
-                            bg
-                        };
-                    }
+                    write_glyph_row_8px(dst, row_bits, bg, fg);
                 }
             }
             cx += usize::from(UI_GLYPH_WIDTH_PX);
@@ -353,10 +350,11 @@ impl<const LAYERS: usize> CompositorEngine<LAYERS> {
     }
 }
 
-/// Zero-alloc fixed-capacity focus-free background edit lease table (`FocusLeaseTable`).
+/// Zero-alloc fixed-capacity focus-free background edit lease table (`FocusLeaseTable`, `1 <= N <= 64`).
 #[derive(Debug, Clone)]
 pub struct FocusLeaseTable<const N: usize = 16> {
     human_focused_window: Option<u32>,
+    occupied_mask: u64,
     object_ids: [u64; N],
     agent_ids: [u32; N],
 }
@@ -370,8 +368,10 @@ impl<const N: usize> Default for FocusLeaseTable<N> {
 impl<const N: usize> FocusLeaseTable<N> {
     #[must_use]
     pub const fn new() -> Self {
+        assert!(N > 0 && N <= 64);
         Self {
             human_focused_window: None,
+            occupied_mask: 0,
             object_ids: [0u64; N],
             agent_ids: [0u32; N],
         }
@@ -394,29 +394,35 @@ impl<const N: usize> FocusLeaseTable<N> {
         if agent_id == 0 || object_id == 0 {
             return Err(KernelErrorCode::InvalidField);
         }
-        let mut free_idx = None;
-        for i in 0..N {
+        let mut m = self.occupied_mask;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
             if self.object_ids[i] == object_id {
                 if self.agent_ids[i] != agent_id {
                     return Err(KernelErrorCode::ProviderConflict);
                 }
                 return Ok(());
             }
-            if self.object_ids[i] == 0 && free_idx.is_none() {
-                free_idx = Some(i);
-            }
         }
-        let Some(slot) = free_idx else {
+        let free = (!self.occupied_mask) & valid_mask_u64(N);
+        if free == 0 {
             return Err(KernelErrorCode::BackpressureFull);
-        };
+        }
+        let slot = free.trailing_zeros() as usize;
+        self.occupied_mask |= 1u64 << slot;
         self.object_ids[slot] = object_id;
         self.agent_ids[slot] = agent_id;
         Ok(())
     }
 
     pub fn release_background_agent_edit(&mut self, agent_id: u32, object_id: u64) {
-        for i in 0..N {
+        let mut m = self.occupied_mask;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
             if self.object_ids[i] == object_id && self.agent_ids[i] == agent_id {
+                self.occupied_mask &= !(1u64 << i);
                 self.object_ids[i] = 0;
                 self.agent_ids[i] = 0;
                 return;

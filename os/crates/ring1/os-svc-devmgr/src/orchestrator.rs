@@ -164,7 +164,6 @@ impl<const N: usize> DriverOrchestrator<N> {
             self.online_mask &= !bit;
             self.suspended_mask &= !bit;
             self.power_states[slot] = DevicePowerState::D0Active;
-            self.slots[slot].power_state = DevicePowerState::D0Active;
         }
         if next == DeviceLifecycleState::Quarantined {
             self.faulted_mask |= bit;
@@ -237,11 +236,8 @@ impl<const N: usize> DriverOrchestrator<N> {
         self.states[slot] = DeviceLifecycleState::Discovered;
         self.power_states[slot] = DevicePowerState::D0Active;
         self.slots[slot] = DeviceSlotRecord {
-            occupied: true,
-            parent_uid,
             device: desc,
             state: DeviceLifecycleState::Discovered,
-            power_state: DevicePowerState::D0Active,
             matched_rule: None,
             bind_plan: None,
             proc_handle: None,
@@ -267,7 +263,7 @@ impl<const N: usize> DriverOrchestrator<N> {
         class_managers: &mut [&mut dyn DriverClassManagerPort],
         proc_ctrl: &mut C,
     ) -> Result<DeviceLifecycleState, KernelErrorCode> {
-        if slot >= N || !self.slots[slot].occupied {
+        if slot >= N || ((self.occupied_mask >> slot) & 1) == 0 {
             return Err(KernelErrorCode::ResourceNotFound);
         }
 

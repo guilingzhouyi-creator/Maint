@@ -292,9 +292,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 break;
             };
             for (i, cell) in cells.iter().enumerate().take(n_cols) {
-                let mut tmp = [0u8; 40];
-                let len = cell.format_plain_into(&mut tmp, 0);
-                let chars = str_from_fixed(&tmp, len).chars().count();
+                let chars = cell.display_width();
                 if chars > nat_w[i] {
                     nat_w[i] = chars;
                 }

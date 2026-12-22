@@ -304,3 +304,66 @@ fn w3_full_cqe_ring_preserves_timers_and_epoch_cancel_sqe_cancels_inflight() {
     assert_eq!(drain4[0].status_code, KernelErrorCode::Overrun.as_u16());
     assert_eq!(drain4[0].user_slot_hint, 12);
 }
+
+#[test]
+fn d4_reply_bitmask_and_async_slot_hint_contracts() {
+    use os_tcb::ipc::ReplyTable;
+
+    // 1. ReplyTable bitmask O(1) mint / expire / one-shot.
+    let mut replies: ReplyTable<4> = ReplyTable::new();
+    let Ok(h1) = replies.mint(10, 0xAA, 50) else {
+        assert_eq!(1, 0, "mint h1 failed");
+        return;
+    };
+    let Ok(h2) = replies.mint(10, 0xBB, 200) else {
+        assert_eq!(1, 0, "mint h2 failed");
+        return;
+    };
+    assert_eq!(replies.live_count(), 2);
+    assert_eq!(replies.expire(100), 1);
+    assert_eq!(replies.live_count(), 1);
+    assert_eq!(
+        replies.reply_once(h1, 10, 100),
+        Err(KernelErrorCode::ReplyConsumed)
+    );
+    assert_eq!(replies.reply_once(h2, 10, 100), Ok(0xBB));
+    assert_eq!(replies.live_count(), 0);
+
+    // 2. KernelAsyncPort::complete_by_slot_hint (O(1) hit + miss fallback + owner check).
+    let mut wheel: HierarchicalTimerWheel<4> = HierarchicalTimerWheel::new(0);
+    let mut port: KernelAsyncPort<4> = KernelAsyncPort::new();
+    let ext = AsyncEventKind(AsyncEventKind::EXT_BASE + 1);
+    let sqes = [
+        AsyncSqeV2 {
+            event_kind: ext.0,
+            domain_id: 7,
+            cancel_epoch: 1,
+            task_token: 901,
+            arg1: 11,
+            ..AsyncSqeV2::EMPTY
+        }
+        .seal(),
+        AsyncSqeV2 {
+            event_kind: ext.0,
+            domain_id: 7,
+            cancel_epoch: 1,
+            task_token: 902,
+            arg1: 12,
+            ..AsyncSqeV2::EMPTY
+        }
+        .seal(),
+    ];
+    assert_eq!(port.submit_batch(&sqes, &mut wheel, 10).accepted, 2);
+    // Exact O(1) slot hint hit on slot 0.
+    assert_eq!(port.complete_by_slot_hint(7, 0, 901, 42, 0, 11), Ok(()));
+    // Stale slot hint (0) falls back cleanly to token scan finding slot 1.
+    assert_eq!(
+        port.complete_by_slot_hint(99, 0, 902, 43, 0, 12),
+        Err(KernelErrorCode::OwnerMismatch)
+    );
+    assert_eq!(port.complete_by_slot_hint(7, 0, 902, 43, 0, 12), Ok(()));
+    let mut cqes = [AsyncCqeV2::EMPTY; 4];
+    assert_eq!(port.drain_cqes(&mut cqes), 2);
+    assert_eq!(cqes[0].result_value, 42);
+    assert_eq!(cqes[1].result_value, 43);
+}

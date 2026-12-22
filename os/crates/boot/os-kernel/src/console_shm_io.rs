@@ -41,7 +41,7 @@ pub fn request_needs_live_telemetry(portal_hhdm_va: u64) -> bool {
 }
 
 #[inline]
-const fn compute_attached_domains_mask(f: &BridgeInitFacts) -> u32 {
+pub const fn compute_attached_domains_mask(f: &BridgeInitFacts) -> u32 {
     (1u32 << DOMAIN_CONSOLE)
         | (1u32 << DOMAIN_GOV)
         | (1u32 << DOMAIN_IDL_REGISTRY)
@@ -110,24 +110,52 @@ pub fn blit_dirty_batch_from_shm(
         height_px: fb.height as usize,
         band_y_origin: usize::from(band_y_origin),
     };
-    let active_lease = leases.find_active_for_owner(caller_pid);
     let mut total_px = 0u64;
     let mut err = false;
     let mut i = 0usize;
-    while i < n {
-        // SAFETY: `i < n <= KERN_CONSOLE_SHM_MAX_DIRTY_RECTS` is in-bounds of `batch_ptr.rects`.
-        let rect = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*batch_ptr).rects[i])) };
+    if let Some(lease) = leases.find_active_for_owner(caller_pid) {
         let mut strips = [os_abi::display_abi::DirtyRectV2::default(); 8];
-        let strip_n = if let Some(lease) = active_lease {
-            clip_rect_against_lease(lease, fb.width as u16, fb.height as u16, rect, &mut strips)
-        } else {
-            strips[0] = rect;
-            1
-        };
-        for s in strips.iter().take(strip_n) {
+        while i < n {
+            // SAFETY: `i < n <= KERN_CONSOLE_SHM_MAX_DIRTY_RECTS` is in-bounds of `batch_ptr.rects`.
+            let rect =
+                unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*batch_ptr).rects[i])) };
+            let strip_n = clip_rect_against_lease(
+                lease,
+                fb.width as u16,
+                fb.height as u16,
+                rect,
+                &mut strips,
+            );
+            for s in strips.iter().take(strip_n) {
+                // SAFETY: `target` and `src_pixels` are validated disjoint WB-RAM -> PAT-WC VRAM mappings.
+                match unsafe {
+                    blit_dirty_rect_wc_nofence(
+                        target,
+                        src_pixels,
+                        hdr.fb_stride_pixels as usize,
+                        *s,
+                    )
+                } {
+                    Ok(px) => total_px = total_px.saturating_add(px as u64),
+                    Err(_) => {
+                        err = true;
+                        break;
+                    }
+                }
+            }
+            if err {
+                break;
+            }
+            i += 1;
+        }
+    } else {
+        while i < n {
+            // SAFETY: `i < n <= KERN_CONSOLE_SHM_MAX_DIRTY_RECTS` is in-bounds of `batch_ptr.rects`.
+            let rect =
+                unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*batch_ptr).rects[i])) };
             // SAFETY: `target` and `src_pixels` are validated disjoint WB-RAM -> PAT-WC VRAM mappings.
             match unsafe {
-                blit_dirty_rect_wc_nofence(target, src_pixels, hdr.fb_stride_pixels as usize, *s)
+                blit_dirty_rect_wc_nofence(target, src_pixels, hdr.fb_stride_pixels as usize, rect)
             } {
                 Ok(px) => total_px = total_px.saturating_add(px as u64),
                 Err(_) => {
@@ -135,11 +163,8 @@ pub fn blit_dirty_batch_from_shm(
                     break;
                 }
             }
+            i += 1;
         }
-        if err {
-            break;
-        }
-        i += 1;
     }
     if !err {
         // SAFETY: Domain C2 Page 3 holds validated `ConsoleDirtyBatchV2` under HHDM; clear count post-blit.
@@ -227,6 +252,7 @@ pub struct LiveTelemDyn {
     pub domain_id: u16,
     pub op_id: u32,
     pub req_seq: u32,
+    pub attached_domains_mask: u32,
 }
 
 /// Seal and publish a 128-byte `ConsoleLiveTelemetryV2` snapshot into HHDM SHM `idl_rep_offset`.
@@ -277,7 +303,7 @@ pub fn write_live_telemetry(f: &BridgeInitFacts, hdr: &ConsoleShmPortalHeaderV2,
         freshness,
         provider_ready_flags: u8::from(f.dual_cpl3_active),
         snapshot_seq: d.snapshot_seq,
-        attached_domains_mask: compute_attached_domains_mask(f),
+        attached_domains_mask: d.attached_domains_mask,
         reserved0: 0,
         crc32c: 0,
     }

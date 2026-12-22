@@ -10,10 +10,10 @@ use os_abi::constants::{
     UI_CONSOLE_GLYPH_CHEVRON, UI_CONSOLE_GLYPH_OS_BADGE, UI_CONSOLE_HEADER_LINE,
 };
 use os_abi::locale_abi::{
-    EnglishDefaultLocale, LocaleCatalogPort, MSG_ERR_DUPLICATE_FLAG, MSG_ERR_INVALID_SYNTAX,
-    MSG_ERR_INVALID_VALUE, MSG_ERR_LINE_TOO_LONG, MSG_ERR_MISSING_FLAG, MSG_ERR_MISSING_VALUE,
-    MSG_ERR_OUT_OF_RANGE, MSG_ERR_SHELL_META, MSG_ERR_TRAILING_ARGS, MSG_ERR_UNKNOWN_FLAG,
-    MSG_ERR_UNKNOWN_VERB, MSG_OVERFLOW_WARN, english_default_message,
+    EnglishDefaultLocale, LocaleCatalogPort, LocaleMessageId, MSG_ERR_DUPLICATE_FLAG,
+    MSG_ERR_INVALID_SYNTAX, MSG_ERR_INVALID_VALUE, MSG_ERR_LINE_TOO_LONG, MSG_ERR_MISSING_FLAG,
+    MSG_ERR_MISSING_VALUE, MSG_ERR_OUT_OF_RANGE, MSG_ERR_SHELL_META, MSG_ERR_TRAILING_ARGS,
+    MSG_ERR_UNKNOWN_FLAG, MSG_ERR_UNKNOWN_VERB, MSG_OVERFLOW_WARN, english_default_message,
 };
 use os_abi::utf8::str_from_fixed;
 
@@ -329,23 +329,26 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         err: ConsoleParseError,
         locale: &dyn LocaleCatalogPort,
     ) {
-        let id = match err.kind {
-            ConsoleParseErrorKind::ShellMetacharForbidden
-            | ConsoleParseErrorKind::ControlCharForbidden => MSG_ERR_SHELL_META,
-            ConsoleParseErrorKind::UnknownCommand => MSG_ERR_UNKNOWN_VERB,
-            ConsoleParseErrorKind::UnknownFlag => MSG_ERR_UNKNOWN_FLAG,
-            ConsoleParseErrorKind::MissingRequiredFlag => MSG_ERR_MISSING_FLAG,
-            ConsoleParseErrorKind::MissingFlagValue => MSG_ERR_MISSING_VALUE,
-            ConsoleParseErrorKind::DuplicateFlag => MSG_ERR_DUPLICATE_FLAG,
-            ConsoleParseErrorKind::InvalidDuration
-            | ConsoleParseErrorKind::InvalidByteSize
-            | ConsoleParseErrorKind::InvalidInteger
-            | ConsoleParseErrorKind::InvalidBool => MSG_ERR_INVALID_VALUE,
-            ConsoleParseErrorKind::ValueOutOfRange => MSG_ERR_OUT_OF_RANGE,
-            ConsoleParseErrorKind::LineTooLong => MSG_ERR_LINE_TOO_LONG,
-            ConsoleParseErrorKind::TrailingArgs => MSG_ERR_TRAILING_ARGS,
-            _ => MSG_ERR_INVALID_SYNTAX,
-        };
+        const PARSE_ERR_MSG_IDS: [LocaleMessageId; 16] = [
+            MSG_ERR_INVALID_SYNTAX, // 0: EmptyInput
+            MSG_ERR_LINE_TOO_LONG,  // 1: LineTooLong
+            MSG_ERR_SHELL_META,     // 2: ShellMetacharForbidden
+            MSG_ERR_SHELL_META,     // 3: ControlCharForbidden
+            MSG_ERR_UNKNOWN_VERB,   // 4: UnknownCommand
+            MSG_ERR_UNKNOWN_FLAG,   // 5: UnknownFlag
+            MSG_ERR_DUPLICATE_FLAG, // 6: DuplicateFlag
+            MSG_ERR_MISSING_VALUE,  // 7: MissingFlagValue
+            MSG_ERR_MISSING_FLAG,   // 8: MissingRequiredFlag
+            MSG_ERR_INVALID_VALUE,  // 9: InvalidDuration
+            MSG_ERR_INVALID_VALUE,  // 10: InvalidByteSize
+            MSG_ERR_INVALID_VALUE,  // 11: InvalidInteger
+            MSG_ERR_INVALID_VALUE,  // 12: InvalidBool
+            MSG_ERR_OUT_OF_RANGE,   // 13: ValueOutOfRange
+            MSG_ERR_TRAILING_ARGS,  // 14: TrailingArgs
+            MSG_ERR_INVALID_SYNTAX, // 15: WireEncodeFailed
+        ];
+        const _: () = assert!(ConsoleParseErrorKind::WireEncodeFailed as usize == 15);
+        let id = PARSE_ERR_MSG_IDS[err.kind as usize];
         let msg = locale.resolve(id, english_default_message(id));
         self.push_status_line(msg, PAL_TOK_ERROR);
     }

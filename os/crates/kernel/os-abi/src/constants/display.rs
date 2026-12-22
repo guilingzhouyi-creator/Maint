@@ -31,5 +31,10 @@ pub const UI_GLYPH_HEIGHT_PX: u16 = 16;
 
 /// OASIS VirtIO 1.2 standard PCI transport identifiers for declarative matching.
 pub const VIRTIO_SPEC_PCI_VENDOR_ID: u16 = 0x1AF4;
+pub const VIRTIO_SPEC_DEV_BLK_TRANSITIONAL: u16 = 0x1001;
+pub const VIRTIO_SPEC_DEV_BLK_MODERN: u16 = 0x1042;
 pub const VIRTIO_SPEC_DEV_GPU: u16 = 0x1050;
 pub const VIRTIO_SPEC_DEV_INPUT: u16 = 0x1052;
+/// Standard hardware block sector size (512 B).
+pub const BLK_SECTOR_BYTES: usize = 512;
+pub const BLK_SECTOR_BYTES_U64: u64 = 512;

@@ -30,37 +30,49 @@ pub enum Cpl3SlotState {
     Quarantined = 3,
 }
 
+/// Hot 32-byte CPL3 scheduling/switching slot (`8 slots = 256 B = 4 cache lines`).
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct Cpl3ProcessSlot {
+    pub pml4_phys: u64,
+    pub vtime_ticks: u64,
+    pub slice_ticks: u32,
+    pub domain_id: u32,
+    pub asid: u16,
+    pub pid: u16,
     pub state: Cpl3SlotState,
     pub sched_class: u8,
     pub quantum_ticks: u8,
-    pub pml4_phys: u64,
-    pub entry_vaddr: u64,
-    pub stack_top_vaddr: u64,
-    pub shm_portal_vaddr: u64,
-    pub vtime_ticks: u64,
-    pub slice_ticks: u32,
-    pub asid: u16,
-    pub pid: u16,
-    pub domain_id: u32,
     pub realm: u8,
 }
 
+const _: () = assert!(core::mem::size_of::<Cpl3ProcessSlot>() == 32);
+
+/// Cold boot/reset metadata read only on `install_slot` and fault `reset_slot_frame`.
+#[derive(Clone, Copy)]
+pub struct Cpl3BootMeta {
+    pub entry_vaddr: u64,
+    pub stack_top_vaddr: u64,
+    pub shm_portal_vaddr: u64,
+}
+
 pub const EMPTY_SLOT: Cpl3ProcessSlot = Cpl3ProcessSlot {
+    pml4_phys: 0,
+    vtime_ticks: 0,
+    slice_ticks: 0,
+    domain_id: 0,
+    asid: 0,
+    pid: 0,
     state: Cpl3SlotState::Empty,
     sched_class: 0,
     quantum_ticks: 0,
-    pml4_phys: 0,
+    realm: 0,
+};
+
+pub const EMPTY_BOOT_META: Cpl3BootMeta = Cpl3BootMeta {
     entry_vaddr: 0,
     stack_top_vaddr: 0,
     shm_portal_vaddr: 0,
-    vtime_ticks: 0,
-    slice_ticks: 0,
-    asid: 0,
-    pid: 0,
-    domain_id: 0,
-    realm: 0,
 };
 
 pub struct Cpl3ProcessTable<const N: usize = MAX_CPL3_SLOTS> {
@@ -74,6 +86,7 @@ pub struct Cpl3ProcessTable<const N: usize = MAX_CPL3_SLOTS> {
     pub kernel_pml4_phys: u64,
     pub slots: [Cpl3ProcessSlot; N],
     pub saved_frames: [TrapFrame; N],
+    pub boot_meta: [Cpl3BootMeta; N],
     pub ring2_wait_polls: u32,
     pub logged_escalation_blocked: bool,
     pub logged_watchdog_ok: bool,
@@ -93,6 +106,7 @@ impl<const N: usize> Cpl3ProcessTable<N> {
             kernel_pml4_phys: 0,
             slots: [EMPTY_SLOT; N],
             saved_frames: [TrapFrame::ZERO; N],
+            boot_meta: [EMPTY_BOOT_META; N],
             ring2_wait_polls: 0,
             logged_escalation_blocked: false,
             logged_watchdog_ok: false,
@@ -154,8 +168,10 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         initial_state: Cpl3SlotState,
     ) {
         if idx < N {
-            self.slots[idx] = slot_from_desc(d, default_id, default_realm, initial_state);
-            write_initial_user_frame(&mut self.saved_frames[idx], &self.slots[idx]);
+            let (slot, meta) = slot_from_desc(d, default_id, default_realm, initial_state);
+            self.slots[idx] = slot;
+            self.boot_meta[idx] = meta;
+            write_initial_user_frame(&mut self.saved_frames[idx], &self.boot_meta[idx]);
         }
     }
 
@@ -164,7 +180,7 @@ impl<const N: usize> Cpl3ProcessTable<N> {
     pub fn reset_slot_frame(&mut self, idx: usize, new_state: Cpl3SlotState) {
         if idx < N && self.slots[idx].pml4_phys != 0 {
             self.slots[idx].state = new_state;
-            write_initial_user_frame(&mut self.saved_frames[idx], &self.slots[idx]);
+            write_initial_user_frame(&mut self.saved_frames[idx], &self.boot_meta[idx]);
             self.flush_slot_mask |= 1u8 << (idx as u8);
         }
     }
@@ -220,14 +236,14 @@ impl<const N: usize> Cpl3ProcessTable<N> {
 
 #[cold]
 #[inline(never)]
-pub fn write_initial_user_frame(dst: &mut TrapFrame, slot: &Cpl3ProcessSlot) {
+pub fn write_initial_user_frame(dst: &mut TrapFrame, meta: &Cpl3BootMeta) {
     *dst = TrapFrame::ZERO;
-    dst.rdi = slot.shm_portal_vaddr;
+    dst.rdi = meta.shm_portal_vaddr;
     dst.vector = TRAP_VECTOR_SYSCALL_SWITCH;
-    dst.rip = slot.entry_vaddr;
+    dst.rip = meta.entry_vaddr;
     dst.cs = USER_CS_SEL as u64;
     dst.rflags = KERN_USER_RFLAGS_IRQ_ENABLED;
-    dst.rsp = slot.stack_top_vaddr;
+    dst.rsp = meta.stack_top_vaddr;
     dst.ss = USER_DS_SEL as u64;
 }
 
@@ -244,30 +260,34 @@ pub fn slot_from_desc(
     default_id: u8,
     default_realm: ProcessRealm,
     initial_state: Cpl3SlotState,
-) -> Cpl3ProcessSlot {
+) -> (Cpl3ProcessSlot, Cpl3BootMeta) {
     let realm = ProcessRealm::from_u8(d.realm).unwrap_or(default_realm);
     let (sched_class, quantum_ticks) = match realm {
         ProcessRealm::GovernanceControl => (0u8, 2u8),
         ProcessRealm::DriverHost => (2u8, 1u8),
         _ => (1u8, 2u8),
     };
-    Cpl3ProcessSlot {
-        state: initial_state,
-        sched_class,
-        quantum_ticks,
-        pml4_phys: d.page_table_root_phys,
-        entry_vaddr: d.entry_vaddr,
-        stack_top_vaddr: d.stack_top_vaddr,
-        shm_portal_vaddr: d.shm_portal_vaddr,
-        vtime_ticks: 0,
-        slice_ticks: 0,
-        asid: if d.asid != 0 {
-            d.asid
-        } else {
-            u16::from(default_id)
+    (
+        Cpl3ProcessSlot {
+            pml4_phys: d.page_table_root_phys,
+            vtime_ticks: 0,
+            slice_ticks: 0,
+            domain_id: d.domain_id,
+            asid: if d.asid != 0 {
+                d.asid
+            } else {
+                u16::from(default_id)
+            },
+            pid: u16::from(if d.pid != 0 { d.pid } else { default_id }),
+            state: initial_state,
+            sched_class,
+            quantum_ticks,
+            realm: realm as u8,
         },
-        pid: u16::from(if d.pid != 0 { d.pid } else { default_id }),
-        domain_id: d.domain_id,
-        realm: realm as u8,
-    }
+        Cpl3BootMeta {
+            entry_vaddr: d.entry_vaddr,
+            stack_top_vaddr: d.stack_top_vaddr,
+            shm_portal_vaddr: d.shm_portal_vaddr,
+        },
+    )
 }

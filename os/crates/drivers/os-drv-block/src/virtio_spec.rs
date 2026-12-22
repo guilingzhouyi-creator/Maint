@@ -1,9 +1,14 @@
 //! OASIS VirtIO 1.2 PCI Modern block specification constants & BAR region layout (`#![no_std]`).
 
-/// Standard OASIS VirtIO PCI identifiers & capability types (VirtIO 1.2 §4.1.2 / §4.1.4).
-pub const VIRTIO_PCI_VENDOR_ID: u16 = 0x1AF4;
-pub const VIRTIO_PCI_DEVICE_BLK_TRANSITIONAL: u16 = 0x1001;
-pub const VIRTIO_PCI_DEVICE_BLK_MODERN: u16 = 0x1042;
+use os_abi::constants::{
+    ABI_PAGE_BYTES, BLK_SECTOR_BYTES, VIRTIO_SPEC_DEV_BLK_MODERN, VIRTIO_SPEC_DEV_BLK_TRANSITIONAL,
+    VIRTIO_SPEC_PCI_VENDOR_ID,
+};
+
+/// Standard OASIS VirtIO PCI identifiers & capability types (VirtIO 1.2 §4.1.2 / §4.1.4; SSOT in `os-abi`).
+pub const VIRTIO_PCI_VENDOR_ID: u16 = VIRTIO_SPEC_PCI_VENDOR_ID;
+pub const VIRTIO_PCI_DEVICE_BLK_TRANSITIONAL: u16 = VIRTIO_SPEC_DEV_BLK_TRANSITIONAL;
+pub const VIRTIO_PCI_DEVICE_BLK_MODERN: u16 = VIRTIO_SPEC_DEV_BLK_MODERN;
 pub const VIRTIO_PCI_CAP_COMMON_CFG: u8 = 1;
 pub const VIRTIO_PCI_CAP_NOTIFY_CFG: u8 = 2;
 pub const VIRTIO_PCI_CAP_ISR_CFG: u8 = 3;
@@ -44,10 +49,10 @@ pub const VIRTQ_MIN_DMA_BYTES: usize = 8192;
 pub(crate) const DESC_TABLE_OFF: usize = 0; // 8 * 16 B = 128 B
 pub(crate) const AVAIL_RING_OFF: usize = 128; // flags(2) + idx(2) + ring[8](16) + used_ev(2)
 pub(crate) const USED_RING_OFF: usize = 256; // flags(2) + idx(2) + ring[8](64) + avail_ev(2)
-pub(crate) const REQ_HDR_OFF: usize = 512; // 16 B VirtioBlkReqHdr
-pub(crate) const REQ_STATUS_OFF: usize = 528; // 1 B status byte
-pub(crate) const DATA_BUF_OFF: usize = 4096; // 4096 B sector bounce buffer
-pub(crate) const MAX_XFER_BYTES: usize = 4096;
+pub(crate) const REQ_HDR_OFF: usize = BLK_SECTOR_BYTES; // 16 B VirtioBlkReqHdr
+pub(crate) const REQ_STATUS_OFF: usize = BLK_SECTOR_BYTES + 16; // 1 B status byte
+pub(crate) const DATA_BUF_OFF: usize = ABI_PAGE_BYTES; // 4096 B sector bounce buffer
+pub(crate) const MAX_XFER_BYTES: usize = ABI_PAGE_BYTES;
 
 pub(crate) const VRING_DESC_F_NEXT: u16 = 1;
 pub(crate) const VRING_DESC_F_WRITE: u16 = 2;

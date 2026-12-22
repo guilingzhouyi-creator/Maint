@@ -1,6 +1,7 @@
 //! Kernel-authoritative `ReplyTable`: global one-shot consumption keyed by `(slot, generation)`
 //! so copied handles can never double-reply.
 
+use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::error::KernelErrorCode;
 
 /// Copyable unprivileged reply handle referencing one kernel-owned slot in [`ReplyTable`].
@@ -10,13 +11,6 @@ pub struct ReplyHandle {
     pub generation: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReplySlotState {
-    Free,
-    Live,
-    Retired,
-}
-
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReplySlot {
@@ -24,13 +18,11 @@ struct ReplySlot {
     expires_tick: u64,
     generation: u32,
     owner_domain_id: u32,
-    state: ReplySlotState,
 }
 
 impl ReplySlot {
     const fn empty() -> Self {
         Self {
-            state: ReplySlotState::Free,
             generation: 0,
             owner_domain_id: 0,
             badge: 0,
@@ -39,9 +31,13 @@ impl ReplySlot {
     }
 }
 
-/// Kernel-authoritative bounded reply capability table (zero heap, zero ABA, global one-shot).
+/// Kernel-authoritative bounded reply capability table (`1 <= N <= 64`, O(1) bitmask alloc).
+/// Slot states (`Free` / `Live` / `Retired`) live in disjoint `live_mask`/`retired_mask` bitsets,
+/// packing `ReplySlot` to 24 B (eliminating 8 B/slot enum padding).
 #[derive(Debug, Clone)]
 pub struct ReplyTable<const N: usize> {
+    live_mask: u64,
+    retired_mask: u64,
     slots: [ReplySlot; N],
 }
 
@@ -54,20 +50,21 @@ impl<const N: usize> Default for ReplyTable<N> {
 impl<const N: usize> ReplyTable<N> {
     #[must_use]
     pub const fn new() -> Self {
+        assert!(N > 0 && N <= 64);
         Self {
+            live_mask: 0,
+            retired_mask: 0,
             slots: [const { ReplySlot::empty() }; N],
         }
     }
 
+    #[inline(always)]
     #[must_use]
-    pub fn live_count(&self) -> usize {
-        self.slots
-            .iter()
-            .filter(|s| s.state == ReplySlotState::Live)
-            .count()
+    pub const fn live_count(&self) -> usize {
+        self.live_mask.count_ones() as usize
     }
 
-    /// Mint a fresh one-shot reply capability in the kernel table.
+    /// Mint a fresh one-shot reply capability in the kernel table (`O(1)` `tzcnt` slot alloc).
     pub fn mint(
         &mut self,
         owner_domain_id: u32,
@@ -77,22 +74,23 @@ impl<const N: usize> ReplyTable<N> {
         if owner_domain_id == 0 {
             return Err(KernelErrorCode::InvalidField);
         }
-        for (idx, slot) in self.slots.iter_mut().enumerate() {
-            if slot.state != ReplySlotState::Free {
-                continue;
-            }
+        let mut free = (!(self.live_mask | self.retired_mask)) & valid_mask_u64(N);
+        while free != 0 {
+            let idx = free.trailing_zeros() as usize;
+            free &= free - 1;
+            let slot = &mut self.slots[idx];
             let Some(next_gen) = slot.generation.checked_add(1) else {
-                slot.state = ReplySlotState::Retired;
+                self.retired_mask |= 1u64 << idx;
                 continue;
             };
             let Ok(slot_u16) = u16::try_from(idx + 1) else {
                 return Err(KernelErrorCode::QuotaExceeded);
             };
-            slot.state = ReplySlotState::Live;
             slot.generation = next_gen;
             slot.owner_domain_id = owner_domain_id;
             slot.badge = badge;
             slot.expires_tick = expires_tick;
+            self.live_mask |= 1u64 << idx;
             return Ok(ReplyHandle {
                 slot: slot_u16,
                 generation: next_gen,
@@ -115,10 +113,11 @@ impl<const N: usize> ReplyTable<N> {
         let Some(slot) = self.slots.get_mut(idx) else {
             return Err(KernelErrorCode::SlotNotFound);
         };
-        if slot.state == ReplySlotState::Retired {
+        let bit = 1u64 << idx;
+        if (self.retired_mask & bit) != 0 {
             return Err(KernelErrorCode::CapRetired);
         }
-        if slot.state != ReplySlotState::Live {
+        if (self.live_mask & bit) == 0 {
             return if slot.generation == handle.generation {
                 Err(KernelErrorCode::ReplyConsumed)
             } else {
@@ -133,11 +132,10 @@ impl<const N: usize> ReplyTable<N> {
         }
         let expired = slot.expires_tick != 0 && now_tick > slot.expires_tick;
         let badge = slot.badge;
-        slot.state = if slot.generation == u32::MAX {
-            ReplySlotState::Retired
-        } else {
-            ReplySlotState::Free
-        };
+        self.live_mask &= !bit;
+        if slot.generation == u32::MAX {
+            self.retired_mask |= bit;
+        }
         slot.owner_domain_id = 0;
         slot.badge = 0;
         slot.expires_tick = 0;
@@ -147,19 +145,20 @@ impl<const N: usize> ReplyTable<N> {
         Ok(badge)
     }
 
-    /// Reclaim all expired live reply slots.
+    /// Reclaim all expired live reply slots (scans set bits in `live_mask` only).
     pub fn expire(&mut self, now_tick: u64) -> usize {
         let mut count = 0usize;
-        for slot in &mut self.slots {
-            if slot.state == ReplySlotState::Live
-                && slot.expires_tick != 0
-                && now_tick > slot.expires_tick
-            {
-                slot.state = if slot.generation == u32::MAX {
-                    ReplySlotState::Retired
-                } else {
-                    ReplySlotState::Free
-                };
+        let mut m = self.live_mask;
+        while m != 0 {
+            let idx = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let slot = &mut self.slots[idx];
+            if slot.expires_tick != 0 && now_tick > slot.expires_tick {
+                let bit = 1u64 << idx;
+                self.live_mask &= !bit;
+                if slot.generation == u32::MAX {
+                    self.retired_mask |= bit;
+                }
                 slot.owner_domain_id = 0;
                 slot.badge = 0;
                 slot.expires_tick = 0;

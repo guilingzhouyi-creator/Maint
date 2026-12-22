@@ -5,7 +5,17 @@ use crate::ascii_fmt::{copy_ascii_at, write_hex32_upper, write_u64_dec};
 use crate::constants::{IDL_MAX_TABLE_COLS, IDL_MAX_TABLE_ROWS};
 use crate::error::KernelErrorCode;
 use crate::idl::types::copy_fixed_ascii;
-use crate::utf8::{copy_bytes_at, floor_char_boundary, str_from_fixed};
+use crate::utf8::{copy_bytes_at, floor_char_boundary, is_ascii_swar, str_from_fixed};
+
+#[inline]
+const fn u64_dec_len(mut v: u64) -> usize {
+    let mut n = 1usize;
+    while v >= 10 {
+        v /= 10;
+        n += 1;
+    }
+    n
+}
 
 /// Compact typed cell stored inside [`IdlResultTableV2`] (zero heap, Copy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +52,33 @@ impl IdlCellV2 {
     pub fn as_text(&self) -> Option<&str> {
         self.as_text_bytes()
             .and_then(|b| core::str::from_utf8(b).ok())
+    }
+
+    /// Exact Unicode scalar display width matching [`Self::format_plain_into`] without formatting into a scratch buffer.
+    #[must_use]
+    pub fn display_width(&self) -> usize {
+        match self {
+            Self::Empty => 1,
+            Self::Bool(b) => {
+                if *b {
+                    4
+                } else {
+                    5
+                }
+            }
+            Self::U64(v) => u64_dec_len(*v),
+            Self::Bytes(v) | Self::DurationSecs(v) => u64_dec_len(*v) + 1,
+            Self::Hex32(_) => 10,
+            Self::Status(st) => u64_dec_len(u64::from(st.as_u16())),
+            Self::Text(bytes, len) => {
+                let end = usize::from(*len).min(bytes.len());
+                if is_ascii_swar(&bytes[..end]) {
+                    end
+                } else {
+                    str_from_fixed(bytes, end).chars().count()
+                }
+            }
+        }
     }
 
     /// Format this cell into `dst[pos..]` as canonical plain UTF-8/ASCII, returning the new cursor.

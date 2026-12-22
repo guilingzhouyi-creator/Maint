@@ -59,7 +59,7 @@ impl<const N: usize> DriverOrchestrator<N> {
 
     #[must_use]
     pub fn record_by_slot(&self, slot: usize) -> Option<&DeviceSlotRecord> {
-        if slot < N && self.slots[slot].occupied {
+        if slot < N && ((self.occupied_mask >> slot) & 1) != 0 {
             Some(&self.slots[slot])
         } else {
             None
@@ -169,7 +169,6 @@ impl<const N: usize> DriverOrchestrator<N> {
             return Err(KernelErrorCode::InvalidRequest);
         }
         self.power_states[slot] = DevicePowerState::D3Suspended;
-        self.slots[slot].power_state = DevicePowerState::D3Suspended;
         self.suspended_mask |= 1u64 << slot;
         Ok(DevicePowerState::D3Suspended)
     }
@@ -183,7 +182,6 @@ impl<const N: usize> DriverOrchestrator<N> {
             return Err(KernelErrorCode::InvalidRequest);
         }
         self.power_states[slot] = DevicePowerState::D0Active;
-        self.slots[slot].power_state = DevicePowerState::D0Active;
         self.suspended_mask &= !(1u64 << slot);
         Ok(DevicePowerState::D0Active)
     }
@@ -267,7 +265,6 @@ impl<const N: usize> DriverOrchestrator<N> {
         self.uids[slot] = 0;
         self.parent_uids[slot] = 0;
         self.class_ids[slot] = 0;
-        self.slots[slot].occupied = false;
         self.rebuild_uid_lut();
         self.topology_epoch = self.topology_epoch.saturating_add(1);
     }

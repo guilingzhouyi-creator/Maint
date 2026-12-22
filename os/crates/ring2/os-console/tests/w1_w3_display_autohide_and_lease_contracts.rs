@@ -333,3 +333,65 @@ fn w3_compositor_surface_lease_exports_l2_occluder_and_clips_zero_leak() {
     assert_eq!(tbl.revoke_owner(2), 1);
     assert!(tbl.find_active_for_owner(2).is_none());
 }
+
+#[test]
+fn d4_terminal_grid_fill_span_and_parse_err_lut_contracts() {
+    use os_abi::color_abi::{PAL_BG, PAL_FG, PAL_LIST_SEL_BG};
+    use os_console::console::{ConsoleParseError, ConsoleParseErrorKind};
+
+    let mut g = TerminalGridSoA::<40, 8, 320>::new(40, 8);
+    g.clear_dirty();
+    assert!(!g.has_dirty_rows());
+
+    g.fill_span(2, 5, 12, u16::from(b'='), PAL_FG, PAL_LIST_SEL_BG);
+    assert!(g.has_dirty_rows());
+    assert_eq!(g.dirty_span(2), Some((5, 11)));
+    assert_eq!(
+        g.cell_at(2, 5),
+        Some((u16::from(b'='), PAL_FG, PAL_LIST_SEL_BG))
+    );
+    assert_eq!(
+        g.cell_at(2, 11),
+        Some((u16::from(b'='), PAL_FG, PAL_LIST_SEL_BG))
+    );
+    assert_eq!(g.cell_at(2, 12), Some((0x20, PAL_FG, PAL_BG)));
+
+    // Identical fill_span is a zero-dirty no-op.
+    g.clear_dirty();
+    g.fill_span(2, 5, 12, u16::from(b'='), PAL_FG, PAL_LIST_SEL_BG);
+    assert!(!g.has_dirty_rows());
+
+    // Exhaustive ConsoleParseErrorKind LUT check across all 16 variants.
+    let mut c = Box::new(InteractiveConsole::<160, 50, 8000>::new_const());
+    let cat = build_catalog();
+    assert!(c.switch_session_ref(human_scope(), &cat).is_ok());
+    let kinds = [
+        ConsoleParseErrorKind::EmptyInput,
+        ConsoleParseErrorKind::LineTooLong,
+        ConsoleParseErrorKind::ShellMetacharForbidden,
+        ConsoleParseErrorKind::ControlCharForbidden,
+        ConsoleParseErrorKind::UnknownCommand,
+        ConsoleParseErrorKind::UnknownFlag,
+        ConsoleParseErrorKind::DuplicateFlag,
+        ConsoleParseErrorKind::MissingFlagValue,
+        ConsoleParseErrorKind::MissingRequiredFlag,
+        ConsoleParseErrorKind::InvalidDuration,
+        ConsoleParseErrorKind::InvalidByteSize,
+        ConsoleParseErrorKind::InvalidInteger,
+        ConsoleParseErrorKind::InvalidBool,
+        ConsoleParseErrorKind::ValueOutOfRange,
+        ConsoleParseErrorKind::TrailingArgs,
+        ConsoleParseErrorKind::WireEncodeFailed,
+    ];
+    for kind in kinds {
+        c.render_parse_err_with(
+            ConsoleParseError {
+                kind,
+                offset: 0,
+                len: 1,
+            },
+            &os_abi::locale_abi::EnglishDefaultLocale,
+        );
+    }
+    assert!(c.grid.has_dirty_rows());
+}

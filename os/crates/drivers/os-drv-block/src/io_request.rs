@@ -1,6 +1,7 @@
 //! Fixed-capacity single-completer `IoRequest` table (`SYSTEM_ARCHITECTURE.md §6.2`).
 //! `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, driven strictly by `os_abi::IO_REQUEST_FSM`.
 
+use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::block_abi::{IO_REQUEST_FSM, IoRequestPhase};
 use os_abi::error::KernelErrorCode;
 
@@ -34,12 +35,12 @@ impl IoRequestSlot {
     }
 }
 
-/// Fixed-capacity `IoRequest` state-machine table (`Q <= 64`, 0 heap, 0 unsafe).
+/// Fixed-capacity `IoRequest` state-machine table (`1 <= Q <= 64`, O(1) bitmask alloc, 0 heap).
 #[derive(Debug, Clone)]
 pub struct IoRequestTable<const Q: usize = 32> {
+    active_mask: u64,
     slots: [IoRequestSlot; Q],
     next_req_id: u32,
-    active_count: usize,
     completed_total: u64,
     cancelled_total: u64,
     recovered_total: u64,
@@ -54,19 +55,21 @@ impl<const Q: usize> Default for IoRequestTable<Q> {
 impl<const Q: usize> IoRequestTable<Q> {
     #[must_use]
     pub const fn new() -> Self {
+        assert!(Q > 0 && Q <= 64);
         Self {
+            active_mask: 0,
             slots: [const { IoRequestSlot::empty() }; Q],
             next_req_id: 1,
-            active_count: 0,
             completed_total: 0,
             cancelled_total: 0,
             recovered_total: 0,
         }
     }
 
+    #[inline(always)]
     #[must_use]
     pub const fn active_count(&self) -> usize {
-        self.active_count
+        self.active_mask.count_ones() as usize
     }
 
     #[must_use]
@@ -83,7 +86,7 @@ impl<const Q: usize> IoRequestTable<Q> {
         self.slots.get(idx).filter(|s| s.active)
     }
 
-    /// Allocate a new request slot in `IoRequestPhase::Created`.
+    /// Allocate a new request slot in `IoRequestPhase::Created` (`O(1)` `tzcnt` alloc).
     pub fn create(
         &mut self,
         lba: u64,
@@ -92,11 +95,14 @@ impl<const Q: usize> IoRequestTable<Q> {
         is_write: bool,
         flush_fua: bool,
     ) -> Result<usize, KernelErrorCode> {
-        let Some(idx) = self.slots.iter().position(|s| !s.active) else {
+        let free = (!self.active_mask) & valid_mask_u64(Q);
+        if free == 0 {
             return Err(KernelErrorCode::QuotaExceeded);
-        };
+        }
+        let idx = free.trailing_zeros() as usize;
         let req_id = self.next_req_id;
         self.next_req_id = self.next_req_id.wrapping_add(1).max(1);
+        self.active_mask |= 1u64 << idx;
         self.slots[idx] = IoRequestSlot {
             active: true,
             req_id,
@@ -108,7 +114,6 @@ impl<const Q: usize> IoRequestTable<Q> {
             phase: IoRequestPhase::Created,
             completed_once: false,
         };
-        self.active_count = self.active_count.saturating_add(1);
         Ok(idx)
     }
 
@@ -175,17 +180,18 @@ impl<const Q: usize> IoRequestTable<Q> {
         }
         let terminal = slot.phase;
         *slot = IoRequestSlot::empty();
-        self.active_count = self.active_count.saturating_sub(1);
+        self.active_mask &= !(1u64 << idx);
         Ok(terminal)
     }
 
     /// Force every non-terminal active request through `Quiescing -> Recovered` during device reset.
     pub fn quiesce_and_recover_all(&mut self) -> usize {
         let mut recovered = 0usize;
-        for slot in &mut self.slots {
-            if !slot.active {
-                continue;
-            }
+        let mut m = self.active_mask;
+        while m != 0 {
+            let idx = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let slot = &mut self.slots[idx];
             if !IO_REQUEST_FSM.is_terminal(slot.phase as u8) {
                 if slot.phase != IoRequestPhase::Quiescing
                     && IO_REQUEST_FSM
@@ -200,8 +206,8 @@ impl<const Q: usize> IoRequestTable<Q> {
                 recovered += 1;
             }
             *slot = IoRequestSlot::empty();
-            self.active_count = self.active_count.saturating_sub(1);
         }
+        self.active_mask = 0;
         recovered
     }
 }

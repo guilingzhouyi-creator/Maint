@@ -24,8 +24,8 @@ use os_tcb::ipc::{
 };
 
 use crate::console_shm_io::{
-    LiveTelemDyn, blit_dirty_batch_from_shm, has_pending_upcalls, publish_fast_status,
-    push_shm_upcall_event, request_needs_live_telemetry, write_live_telemetry,
+    LiveTelemDyn, blit_dirty_batch_from_shm, compute_attached_domains_mask, has_pending_upcalls,
+    publish_fast_status, push_shm_upcall_event, request_needs_live_telemetry, write_live_telemetry,
 };
 use crate::input_decode::{InputDecoderState, pump_shm_input_events};
 
@@ -37,6 +37,7 @@ struct ConsoleBridgeState {
     async_completed_count: u64,
     upcall_seq: u64,
     snapshot_seq: u32,
+    attached_domains_mask: u32,
     focus_generation: u64,
     active_channel_id: u32,
     active_proc_gen: u32,
@@ -113,6 +114,7 @@ pub unsafe fn init_bridge(facts_in: &BridgeInitFacts) -> bool {
         (*p).facts.policy_epoch = (*p).facts.policy_epoch.max(1);
         (*p).portal_hdr = *hdr;
         (*p).tick_seq = tick_seq;
+        (*p).attached_domains_mask = compute_attached_domains_mask(&(*p).facts);
         (*p).upcall_seq = 1;
         (*p).focus_generation = 1;
         (*p).active_proc_gen = 1;
@@ -130,6 +132,7 @@ pub unsafe fn init_bridge(facts_in: &BridgeInitFacts) -> bool {
                 domain_id: 0,
                 op_id: 0,
                 req_seq: 0,
+                attached_domains_mask: st.attached_domains_mask,
             },
         );
     }
@@ -383,6 +386,7 @@ pub fn prepare_idl_handoff(
                 domain_id,
                 op_id,
                 req_seq,
+                attached_domains_mask: st.attached_domains_mask,
             },
         );
     } else {

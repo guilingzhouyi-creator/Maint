@@ -694,3 +694,56 @@ fn shm_binding_validates_and_quarantines() {
     assert_eq!(binding.recover(), Err(KernelErrorCode::CapRetired));
     let _ = os_abi::constants::KERN_OBJ_ENDPOINT;
 }
+
+#[test]
+fn d4_iommu_soa_bitmask_overlap_pending_flush_and_quarantine() {
+    let mut dom: IommuDomain<MockArch, 4> =
+        IommuDomain::new(IommuDomainId(1), 42, MockArch::default());
+    let mk_map = |iova: u64, len: u64| {
+        let d = os_abi::dma_nvme::IommuMapDescV2 {
+            magic: os_abi::constants::ABI_IOMMU_MAP_MAGIC,
+            abi_version: os_abi::constants::ABI_VERSION,
+            flags: 0,
+            domain_cap_id: 1,
+            domain_cap_generation: 1,
+            frame_cap_id: 7,
+            frame_cap_generation: 1,
+            iova,
+            len,
+            pcie_bdf: 0x0018,
+            reserved0: 0,
+            perms: PagePerms::READ.0 | PagePerms::WRITE.0,
+            reserved1: [0; 3],
+            reserved2: 0,
+            crc32c: 0,
+            reserved3: 0,
+        };
+        os_abi::dma_nvme::IommuMapDescV2::from_le_bytes(&d.to_le_bytes())
+    };
+    assert_eq!(dom.map(&mk_map(0x1000_0000, 4096)), Ok(()));
+    assert_eq!(dom.map(&mk_map(0x1000_2000, 8192)), Ok(()));
+    assert_eq!(dom.live_mappings(), 2);
+    assert_eq!(
+        dom.map(&mk_map(0x1000_3000, 4096)),
+        Err(KernelErrorCode::PermissionDenied)
+    );
+    // Simulate IOTLB invalidate failure on unmap: entry stays pending_flush and blocks overlap reuse.
+    dom.arch_mut().fail_iommu_inv = true;
+    assert_eq!(
+        dom.unmap(0x1000_0000, 4096),
+        Err(KernelErrorCode::InternalCorruption)
+    );
+    assert_eq!(dom.live_mappings(), 1);
+    assert_eq!(dom.pending_flush_mappings(), 1);
+    assert_eq!(
+        dom.map(&mk_map(0x1000_0000, 4096)),
+        Err(KernelErrorCode::PermissionDenied)
+    );
+    // Retry after IOTLB recovery completes cleanly and frees both slots via quarantine.
+    dom.arch_mut().fail_iommu_inv = false;
+    assert_eq!(dom.unmap(0x1000_0000, 4096), Ok(()));
+    assert_eq!(dom.pending_flush_mappings(), 0);
+    assert_eq!(dom.live_mappings(), 1);
+    assert_eq!(dom.quarantine(), 1);
+    assert_eq!(dom.live_mappings(), 0);
+}

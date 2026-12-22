@@ -53,15 +53,21 @@ pub fn register_core_query_routes<const CAP: usize>(
     Ok(())
 }
 
-#[inline]
+const KV_COLS: [IdlColumnDescV2; 3] = [
+    IdlColumnDescV2::new("METRIC", 22),
+    IdlColumnDescV2::new("VALUE", 20),
+    IdlColumnDescV2::new("DOMAIN", 16),
+];
+
+#[inline(never)]
 fn reset_kv_table(t: &mut IdlResultTableV2, title: &str) {
     t.reset_with_title_bytes(title.as_bytes());
-    let _ = t.add_column(IdlColumnDescV2::new("METRIC", 22));
-    let _ = t.add_column(IdlColumnDescV2::new("VALUE", 20));
-    let _ = t.add_column(IdlColumnDescV2::new("DOMAIN", 16));
+    for col in KV_COLS {
+        let _ = t.add_column(col);
+    }
 }
 
-#[inline]
+#[inline(never)]
 fn push_rows(t: &mut IdlResultTableV2, rows: &[(&str, IdlCellV2, &str)]) {
     for &(k, v, d) in rows {
         let _ = t.push_row(&[IdlCellV2::text(k), v, IdlCellV2::text(d)]);

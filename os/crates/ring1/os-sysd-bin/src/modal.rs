@@ -7,7 +7,8 @@ use os_abi::compositor_abi::{
 };
 use os_abi::constants::{
     DOMAIN_CONSOLE, DOMAIN_GOV, DOMAIN_STORAGE, OP_CONSOLE_POWER_HALT, OP_STORAGE_DISK_FORMAT,
-    SVC_APPROVAL_DECISION_APPROVE, UI_CONSOLE_APPROVAL_HINT,
+    SVC_APPROVAL_DECISION_APPROVE, UI_APPROVAL_CARD_HEIGHT_PX, UI_APPROVAL_CARD_WIDTH_PX,
+    UI_CONSOLE_APPROVAL_HINT,
 };
 use os_abi::crypto::{Sha256, sha256_one_block};
 use os_abi::display_abi::{DirtyRectV2, encode_pixel_v2};
@@ -171,10 +172,10 @@ impl SysdRuntimeState {
         let fb_w = hdr.fb_width as u16;
         let fb_h = hdr.fb_height as u16;
         let card = DirtyRectV2 {
-            x: fb_w.saturating_sub(520) / 2,
-            y: fb_h.saturating_sub(112) / 2,
-            width: 520.min(fb_w),
-            height: 112.min(fb_h),
+            x: fb_w.saturating_sub(UI_APPROVAL_CARD_WIDTH_PX) / 2,
+            y: fb_h.saturating_sub(UI_APPROVAL_CARD_HEIGHT_PX) / 2,
+            width: UI_APPROVAL_CARD_WIDTH_PX.min(fb_w),
+            height: UI_APPROVAL_CARD_HEIGHT_PX.min(fb_h),
         };
         let l2 = SurfaceLayerDescV2 {
             magic: 0,

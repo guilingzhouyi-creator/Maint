@@ -1,8 +1,5 @@
 //! Pure Ring 2 Layer 0 client cell-grid rasterizer (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
-//!
-//! Strictly restricted to [`ClientPaletteV2`] (`0..=20`) resolved through pre-encoded LUTs
-//! matching [`ClientColorResolver::resolve_pair`] — NEVER references [`os_abi::TrustedPaletteV2`],
-//! Layer 2 approval overlays, or Ring 1 `os-svc-compositor`.
+//! Strictly restricted to [`ClientPaletteV2`] (`0..=20`); NEVER touches `TrustedPaletteV2` or Layer 2.
 
 use os_abi::color_abi::ClientPaletteV2;
 use os_abi::display_abi::{
@@ -10,22 +7,18 @@ use os_abi::display_abi::{
     ScrollbarMetrics, viewport_row_y_bounds,
 };
 use os_abi::display_geom::{
-    coalesce_dirty_rects as abi_coalesce_dirty_rects,
-    coalesce_dirty_rects_exact as abi_coalesce_dirty_rects_exact, erase_rect_band,
-    rasterize_packed_grid_band, rasterize_scrollbar_band,
+    coalesce_dirty_rects as abi_coalesce, coalesce_dirty_rects_exact as abi_coalesce_exact,
+    erase_rect_band, rasterize_packed_grid_band, rasterize_scrollbar_band,
 };
 
 use crate::terminal_grid::TerminalGridSoA;
 use crate::viewport_scroll::{DEFAULT_SCROLLBAR_AUTOHIDE_TICKS, ScrollbarVisibility};
 
-/// Coalesce dirty row rectangles into a bounded set of frame blits (merges adjacent matching spans).
 pub fn coalesce_dirty_rects(src: &[DirtyRectV2], out: &mut [DirtyRectV2]) -> usize {
-    abi_coalesce_dirty_rects(src, out)
+    abi_coalesce(src, out)
 }
-
-/// Lossless exact coalescer for ephemeral band-staged surfaces (0 unrasterized pixel leakage).
 pub fn coalesce_dirty_rects_exact(src: &[DirtyRectV2], out: &mut [DirtyRectV2]) -> usize {
-    abi_coalesce_dirty_rects_exact(src, out).0
+    abi_coalesce_exact(src, out).0
 }
 
 /// Dirty-row band clustering jump: find next band `(y0, h)` >= `after_y` covering dirty rows/scrollbar.
@@ -219,6 +212,38 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
             }
         }
         skipped
+    }
+
+    /// Fill `start_col..end_col` with one `PackedCell`, updating dirty span once.
+    pub fn fill_span(
+        &mut self,
+        vis_row: usize,
+        start_col: usize,
+        end_col: usize,
+        glyph: u16,
+        fg: u8,
+        bg: u8,
+    ) {
+        let Some(row_slice) = self.row_cells_mut(vis_row) else {
+            return;
+        };
+        let lim = end_col.min(row_slice.len());
+        if start_col >= lim {
+            return;
+        }
+        let fill = PackedCell::new(glyph, fg, bg, 0);
+        let (mut lo, mut hi) = (usize::MAX, 0usize);
+        for (i, dst) in row_slice[start_col..lim].iter_mut().enumerate() {
+            if *dst != fill {
+                *dst = fill;
+                lo = lo.min(start_col + i);
+                hi = hi.max(start_col + i);
+            }
+        }
+        if lo <= hi {
+            self.bump_row_used(vis_row, hi + 1);
+            self.mark_dirty_span(vis_row, lo, hi);
+        }
     }
 
     // ALLOW_REASON: zero-alloc viewport parameter builder forwards scalar framebuffer geometry.

@@ -5,6 +5,7 @@
 //! open/close/focus/Layer-2 approval card activation). Ring 0 enforces `clip_rect \ occluders`
 //! inline during `SurfaceCommitOp` PAT-WC blits with **0** per-frame Ring 1 hops.
 
+use crate::bitset_pool::valid_mask_u64;
 use crate::display_abi::DirtyRectV2;
 use crate::error::KernelErrorCode;
 
@@ -119,6 +120,7 @@ pub fn clip_rect_against_lease(
 /// Fixed-capacity Ring 0 data-plane surface lease table (`1 <= N <= 16`, 0 heap).
 #[derive(Debug, Clone)]
 pub struct SurfaceLeaseTable<const N: usize = 8> {
+    active_mask: u16,
     slots: [SurfaceLeaseV2; N],
 }
 
@@ -133,6 +135,7 @@ impl<const N: usize> SurfaceLeaseTable<N> {
     pub const fn new() -> Self {
         assert!(N > 0 && N <= 16);
         Self {
+            active_mask: 0,
             slots: [SurfaceLeaseV2::EMPTY; N],
         }
     }
@@ -142,32 +145,39 @@ impl<const N: usize> SurfaceLeaseTable<N> {
         if !lease.is_active() || usize::from(lease.occluder_count) > SURFACE_LEASE_MAX_OCCLUDERS {
             return Err(KernelErrorCode::InvalidField);
         }
-        let mut free_idx = None;
-        for (i, slot) in self.slots.iter_mut().enumerate() {
-            if slot.active != 0 && slot.surface_id == lease.surface_id {
+        let mut m = self.active_mask;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            let slot = &mut self.slots[i];
+            if slot.surface_id == lease.surface_id {
                 if slot.owner_pid != lease.owner_pid {
                     return Err(KernelErrorCode::OwnerMismatch);
                 }
                 *slot = lease;
                 return Ok(i);
             }
-            if slot.active == 0 && free_idx.is_none() {
-                free_idx = Some(i);
-            }
         }
-        let Some(idx) = free_idx else {
+        let free = (!self.active_mask) & (valid_mask_u64(N) as u16);
+        if free == 0 {
             return Err(KernelErrorCode::BackpressureFull);
-        };
+        }
+        let idx = free.trailing_zeros() as usize;
         self.slots[idx] = lease;
+        self.active_mask |= 1u16 << idx;
         Ok(idx)
     }
 
     /// Revoke all leases owned by `owner_pid` (called on Ring 2 exit/fault teardown).
     pub fn revoke_owner(&mut self, owner_pid: u16) -> usize {
         let mut revoked = 0usize;
-        for slot in &mut self.slots {
-            if slot.active != 0 && slot.owner_pid == owner_pid {
-                *slot = SurfaceLeaseV2::EMPTY;
+        let mut m = self.active_mask;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.slots[i].owner_pid == owner_pid {
+                self.slots[i] = SurfaceLeaseV2::EMPTY;
+                self.active_mask &= !(1u16 << i);
                 revoked += 1;
             }
         }
@@ -178,12 +188,18 @@ impl<const N: usize> SurfaceLeaseTable<N> {
     #[inline]
     #[must_use]
     pub fn find_active_for_owner(&self, owner_pid: u16) -> Option<&SurfaceLeaseV2> {
-        if owner_pid == 0 {
+        if self.active_mask == 0 || owner_pid == 0 {
             return None;
         }
-        self.slots
-            .iter()
-            .find(|s| s.active != 0 && s.owner_pid == owner_pid)
+        let mut m = self.active_mask;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.slots[i].owner_pid == owner_pid {
+                return Some(&self.slots[i]);
+            }
+        }
+        None
     }
 
     /// Clip `raw` for `owner_pid`: enforces active `SurfaceLeaseV2` clip + occluders when present,

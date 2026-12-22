@@ -16,14 +16,12 @@ pub enum DevicePowerState {
     D3Suspended = 3,
 }
 
-/// Stateful record tracking one discovered hardware device across `DEVICE_FSM`.
+/// Stateful cold record tracking one discovered hardware device across `DEVICE_FSM`
+/// (hot occupancy/parent/power-state live solely in `DriverOrchestrator` SoA arrays/bitmasks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceSlotRecord {
-    pub occupied: bool,
-    pub parent_uid: u32,
     pub device: DeviceDescV2,
     pub state: DeviceLifecycleState,
-    pub power_state: DevicePowerState,
     pub matched_rule: Option<DriverMatchRuleV2>,
     pub bind_plan: Option<DriverBindPlanV2>,
     pub proc_handle: Option<GenHandle>,
@@ -36,11 +34,8 @@ pub struct DeviceSlotRecord {
 impl DeviceSlotRecord {
     pub(crate) const fn empty() -> Self {
         Self {
-            occupied: false,
-            parent_uid: 0,
             device: DeviceDescV2::empty(),
             state: DeviceLifecycleState::Discovered,
-            power_state: DevicePowerState::D0Active,
             matched_rule: None,
             bind_plan: None,
             proc_handle: None,

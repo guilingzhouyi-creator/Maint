@@ -1,5 +1,6 @@
 //! DOD 3-layer compositor scene graph enforcing Layer 2 Trusted Approval non-occlusion.
 
+use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::compositor_abi::{
     CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
     SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2, SurfaceLeaseV2,
@@ -38,8 +39,17 @@ const EMPTY_LAYER: SurfaceLayerDescV2 = SurfaceLayerDescV2 {
 #[derive(Debug, Clone)]
 pub struct LayerScene<const LAYERS: usize = 8> {
     occupied_mask: u8,
+    visible_mask: u8,
+    l0_direct_mask: u8,
+    l2_approval_mask: u8,
     layers: [SurfaceLayerDescV2; LAYERS],
 }
+
+const _: () = assert!(
+    core::mem::size_of::<LayerScene<8>>() == 64 + 8 * core::mem::size_of::<SurfaceLayerDescV2>()
+        || core::mem::size_of::<LayerScene<8>>()
+            == ((8 + 8 * core::mem::size_of::<SurfaceLayerDescV2>() + 63) & !63)
+);
 
 impl<const LAYERS: usize> Default for LayerScene<LAYERS> {
     fn default() -> Self {
@@ -53,7 +63,36 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
         assert!(LAYERS > 0 && LAYERS <= 8);
         Self {
             occupied_mask: 0,
+            visible_mask: 0,
+            l0_direct_mask: 0,
+            l2_approval_mask: 0,
             layers: [EMPTY_LAYER; LAYERS],
+        }
+    }
+
+    #[inline(always)]
+    fn sync_slot_masks(&mut self, i: usize, desc: &SurfaceLayerDescV2) {
+        let bit = 1u8 << i;
+        if desc.visible == 1 {
+            self.visible_mask |= bit;
+            if desc.z_layer == CompositorLayerKind::Layer0ClientFullscreen as u8
+                && (desc.flags & SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE) != 0
+            {
+                self.l0_direct_mask |= bit;
+            } else {
+                self.l0_direct_mask &= !bit;
+            }
+            if desc.z_layer == CompositorLayerKind::Layer2TrustedApproval as u8
+                && !desc.clip_rect.is_empty()
+            {
+                self.l2_approval_mask |= bit;
+            } else {
+                self.l2_approval_mask &= !bit;
+            }
+        } else {
+            self.visible_mask &= !bit;
+            self.l0_direct_mask &= !bit;
+            self.l2_approval_mask &= !bit;
         }
     }
 
@@ -78,25 +117,28 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
             }
         }
         // Update existing surface if owned by the same domain.
-        for i in 0..LAYERS {
-            if (self.occupied_mask & (1u8 << i)) != 0
-                && self.layers[i].surface_id == desc.surface_id
-            {
+        let mut m = self.occupied_mask;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.layers[i].surface_id == desc.surface_id {
                 if self.layers[i].owner_domain_id != desc.owner_domain_id {
                     return Err(KernelErrorCode::OwnerMismatch);
                 }
                 self.layers[i] = desc;
+                self.sync_slot_masks(i, &desc);
                 return Ok(i);
             }
         }
-        for i in 0..LAYERS {
-            if (self.occupied_mask & (1u8 << i)) == 0 {
-                self.layers[i] = desc;
-                self.occupied_mask |= 1u8 << i;
-                return Ok(i);
-            }
+        let free = (!self.occupied_mask) & (valid_mask_u64(LAYERS) as u8);
+        if free == 0 {
+            return Err(KernelErrorCode::BackpressureFull);
         }
-        Err(KernelErrorCode::BackpressureFull)
+        let i = free.trailing_zeros() as usize;
+        self.layers[i] = desc;
+        self.occupied_mask |= 1u8 << i;
+        self.sync_slot_masks(i, &desc);
+        Ok(i)
     }
 
     /// Remove a layer with strict owner-domain verification.
@@ -105,12 +147,19 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
         surface_id: u32,
         caller_domain_id: u32,
     ) -> Result<(), KernelErrorCode> {
-        for i in 0..LAYERS {
-            if (self.occupied_mask & (1u8 << i)) != 0 && self.layers[i].surface_id == surface_id {
+        let mut m = self.occupied_mask;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if self.layers[i].surface_id == surface_id {
                 if self.layers[i].owner_domain_id != caller_domain_id {
                     return Err(KernelErrorCode::OwnerMismatch);
                 }
-                self.occupied_mask &= !(1u8 << i);
+                let inv = !(1u8 << i);
+                self.occupied_mask &= inv;
+                self.visible_mask &= inv;
+                self.l0_direct_mask &= inv;
+                self.l2_approval_mask &= inv;
                 self.layers[i] = EMPTY_LAYER;
                 return Ok(());
             }
@@ -118,39 +167,21 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
         Err(KernelErrorCode::ResourceNotFound)
     }
 
-    /// Return the active Layer 2 Trusted Approval occlusion rectangle, if visible.
+    /// Return the active Layer 2 Trusted Approval occlusion rectangle, if visible (`O(1)` bitmask).
+    #[inline(always)]
     #[must_use]
-    pub fn active_trusted_approval_rect(&self) -> Option<DirtyRectV2> {
-        for i in 0..LAYERS {
-            if (self.occupied_mask & (1u8 << i)) != 0 {
-                let l = &self.layers[i];
-                if l.visible == 1
-                    && l.z_layer == CompositorLayerKind::Layer2TrustedApproval as u8
-                    && !l.clip_rect.is_empty()
-                {
-                    return Some(l.clip_rect);
-                }
-            }
+    pub const fn active_trusted_approval_rect(&self) -> Option<DirtyRectV2> {
+        if self.l2_approval_mask == 0 {
+            return None;
         }
-        None
+        Some(self.layers[self.l2_approval_mask.trailing_zeros() as usize].clip_rect)
     }
 
-    /// True iff exactly one visible Layer 0 direct-blit surface exists with zero overlays.
+    /// True iff exactly one visible Layer 0 direct-blit surface exists with zero overlays (`O(1)`).
+    #[inline(always)]
     #[must_use]
-    pub fn is_direct_blit_eligible(&self) -> bool {
-        let mut visible_count = 0usize;
-        let mut l0_direct = false;
-        for i in 0..LAYERS {
-            if (self.occupied_mask & (1u8 << i)) != 0 && self.layers[i].visible == 1 {
-                visible_count += 1;
-                if self.layers[i].z_layer == CompositorLayerKind::Layer0ClientFullscreen as u8
-                    && (self.layers[i].flags & SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE) != 0
-                {
-                    l0_direct = true;
-                }
-            }
-        }
-        visible_count == 1 && l0_direct
+    pub const fn is_direct_blit_eligible(&self) -> bool {
+        self.visible_mask.count_ones() == 1 && self.l0_direct_mask == self.visible_mask
     }
 
     /// Clip all untrusted client (Layer 0 / Layer 1) dirty rectangles against any visible
@@ -195,16 +226,12 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
     /// occluders enforced in Ring 0 with 0 per-frame Ring 1 hops.
     pub fn export_surface_leases(&self, out: &mut [SurfaceLeaseV2]) -> usize {
         let mut written = 0usize;
-        for i in 0..LAYERS {
-            if written >= out.len() {
-                break;
-            }
-            if (self.occupied_mask & (1u8 << i)) == 0 {
-                continue;
-            }
+        let mut vis = self.visible_mask & !self.l2_approval_mask;
+        while vis != 0 && written < out.len() {
+            let i = vis.trailing_zeros() as usize;
+            vis &= vis - 1;
             let l = &self.layers[i];
-            if l.visible == 0
-                || l.z_layer >= CompositorLayerKind::Layer2TrustedApproval as u8
+            if l.z_layer >= CompositorLayerKind::Layer2TrustedApproval as u8
                 || l.clip_rect.is_empty()
             {
                 continue;
@@ -217,12 +244,12 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
                 clip_rect: l.clip_rect,
                 occluders: [DirtyRectV2::default(); 4],
             };
-            for j in 0..LAYERS {
-                if i == j || (self.occupied_mask & (1u8 << j)) == 0 {
-                    continue;
-                }
+            let mut up = self.visible_mask & !(1u8 << i);
+            while up != 0 {
+                let j = up.trailing_zeros() as usize;
+                up &= up - 1;
                 let upper = &self.layers[j];
-                if upper.visible == 1 && upper.z_layer > l.z_layer && !upper.clip_rect.is_empty() {
+                if upper.z_layer > l.z_layer && !upper.clip_rect.is_empty() {
                     let _ = lease.push_occluder(upper.clip_rect);
                 }
             }

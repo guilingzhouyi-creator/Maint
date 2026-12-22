@@ -3,6 +3,13 @@
 /// Default console character grid dimensions for 1024x768 @ 8x16 font.
 pub const UI_CONSOLE_DEFAULT_COLS: usize = 128;
 pub const UI_CONSOLE_DEFAULT_ROWS: usize = 48;
+/// Default full-viewport terminal grid geometry (`160x50 = 8,000` cells covering 1280x720 & 1280x800).
+pub const UI_GRID_DEFAULT_COLS: usize = 160;
+pub const UI_GRID_DEFAULT_ROWS: usize = 50;
+pub const UI_GRID_DEFAULT_CELLS: usize = UI_GRID_DEFAULT_COLS * UI_GRID_DEFAULT_ROWS;
+/// Canonical Layer 2 Trusted Human Approval Card dimensions (pixels).
+pub const UI_APPROVAL_CARD_WIDTH_PX: u16 = 520;
+pub const UI_APPROVAL_CARD_HEIGHT_PX: u16 = 112;
 /// Reserved rows for trusted top status bar (never writable by untrusted apps).
 pub const UI_CONSOLE_STATUS_ROWS: usize = 2;
 /// Reserved rows for bottom typed command input and capability completion drawer.

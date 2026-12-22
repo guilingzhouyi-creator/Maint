@@ -276,3 +276,103 @@ fn w6_serial_key_decoder_and_glyph_row_lut_exhaustive_parity() {
         );
     }
 }
+
+#[test]
+fn d4_idl_cell_display_width_surface_lease_mask_and_catalog_lcp() {
+    use os_abi::catalog_view::{CatalogProjectionEntry, CatalogProjectionView};
+    use os_abi::compositor_abi::{SurfaceLeaseTable, SurfaceLeaseV2};
+    use os_abi::display_abi::DirtyRectV2;
+    use os_abi::error::KernelErrorCode;
+    use os_abi::idl::IdlCellV2;
+    use os_abi::operation_abi::CatalogEntryState;
+    use os_abi::utf8::str_from_fixed;
+
+    let samples = [
+        IdlCellV2::Empty,
+        IdlCellV2::Bool(true),
+        IdlCellV2::Bool(false),
+        IdlCellV2::U64(0),
+        IdlCellV2::U64(9),
+        IdlCellV2::U64(10),
+        IdlCellV2::U64(999_999),
+        IdlCellV2::U64(u64::MAX),
+        IdlCellV2::Hex32(0),
+        IdlCellV2::Hex32(0xDEAD_BEEF),
+        IdlCellV2::Bytes(0),
+        IdlCellV2::Bytes(4096),
+        IdlCellV2::Bytes(u64::MAX),
+        IdlCellV2::DurationSecs(0),
+        IdlCellV2::DurationSecs(86_400),
+        IdlCellV2::Status(KernelErrorCode::Ok),
+        IdlCellV2::Status(KernelErrorCode::ResourceNotFound),
+        IdlCellV2::text(""),
+        IdlCellV2::text("ring1.devmgr"),
+        IdlCellV2::text("ok✓"),
+    ];
+    for cell in samples {
+        let mut buf = [0u8; 40];
+        let n = cell.format_plain_into(&mut buf, 0);
+        let expected = str_from_fixed(&buf, n).chars().count();
+        assert_eq!(cell.display_width(), expected, "mismatch for {cell:?}");
+    }
+
+    let mut leases = SurfaceLeaseTable::<4>::new();
+    assert!(leases.find_active_for_owner(2).is_none());
+    let mk_lease = |sid: u32, pid: u16| SurfaceLeaseV2 {
+        surface_id: sid,
+        owner_pid: pid,
+        occluder_count: 0,
+        active: 1,
+        clip_rect: DirtyRectV2 {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 480,
+        },
+        occluders: [DirtyRectV2::default(); 4],
+    };
+    assert_eq!(leases.install_lease(mk_lease(1, 2)), Ok(0));
+    assert_eq!(leases.install_lease(mk_lease(2, 3)), Ok(1));
+    assert_eq!(
+        leases.install_lease(mk_lease(1, 9)),
+        Err(KernelErrorCode::OwnerMismatch)
+    );
+    assert_eq!(leases.install_lease(mk_lease(1, 2)), Ok(0));
+    assert_eq!(leases.install_lease(mk_lease(3, 4)), Ok(2));
+    assert_eq!(leases.install_lease(mk_lease(4, 5)), Ok(3));
+    assert_eq!(
+        leases.install_lease(mk_lease(5, 6)),
+        Err(KernelErrorCode::BackpressureFull)
+    );
+    assert_eq!(
+        leases.find_active_for_owner(3).map(|l| l.surface_id),
+        Some(2)
+    );
+    assert_eq!(leases.revoke_owner(3), 1);
+    assert!(leases.find_active_for_owner(3).is_none());
+    assert_eq!(leases.install_lease(mk_lease(5, 6)), Ok(1));
+
+    let mut cat = CatalogProjectionView::<8>::new();
+    for (op_id, name, tier) in [
+        (1u32, "storage.mount", 1u8),
+        (2, "storage.unmount", 1),
+        (3, "storage.disk.format", 2),
+        (4, "sys.status", 0),
+    ] {
+        let mut e = CatalogProjectionEntry::empty();
+        e.domain_id = 1;
+        e.operation_id = op_id;
+        e.required_tier = tier;
+        e.entry_state = CatalogEntryState::ExecutableNow;
+        let nb = name.as_bytes();
+        e.name[..nb.len()].copy_from_slice(nb);
+        e.name_len = nb.len() as u8;
+        assert!(cat.push(e).is_ok());
+    }
+    let mut idxs = [0u8; 8];
+    let mut lcp = [0u8; 32];
+    let (m, l) = cat.complete_with_lcp("storage.", 1, 0, &mut idxs, &mut lcp);
+    assert_eq!(m, 2);
+    assert_eq!(&idxs[..2], &[0, 1]);
+    assert_eq!(&lcp[..l], b"storage.");
+}

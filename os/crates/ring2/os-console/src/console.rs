@@ -16,24 +16,25 @@ pub const MAX_CONSOLE_LINE_BYTES: usize = 256;
 pub const MAX_FLAG_VALUE_BYTES: usize = 32;
 
 /// Concrete parse error with exact byte span inside the user's input line.
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsoleParseErrorKind {
-    EmptyInput,
-    LineTooLong,
-    ShellMetacharForbidden,
-    ControlCharForbidden,
-    UnknownCommand,
-    UnknownFlag,
-    DuplicateFlag,
-    MissingFlagValue,
-    MissingRequiredFlag,
-    InvalidDuration,
-    InvalidByteSize,
-    InvalidInteger,
-    InvalidBool,
-    ValueOutOfRange,
-    TrailingArgs,
-    WireEncodeFailed,
+    EmptyInput = 0,
+    LineTooLong = 1,
+    ShellMetacharForbidden = 2,
+    ControlCharForbidden = 3,
+    UnknownCommand = 4,
+    UnknownFlag = 5,
+    DuplicateFlag = 6,
+    MissingFlagValue = 7,
+    MissingRequiredFlag = 8,
+    InvalidDuration = 9,
+    InvalidByteSize = 10,
+    InvalidInteger = 11,
+    InvalidBool = 12,
+    ValueOutOfRange = 13,
+    TrailingArgs = 14,
+    WireEncodeFailed = 15,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -139,10 +139,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let hints_cols = hints.chars().count();
         if vc > left_end + hints_cols + 2 {
             let start_c = vc - hints_cols;
-            for c in left_end..start_c {
-                self.grid
-                    .put_cell(bar_row, c, 0x20, PAL_FG, PAL_LIST_SEL_BG, 0);
-            }
+            self.grid
+                .fill_span(bar_row, left_end, start_c, 0x20, PAL_FG, PAL_LIST_SEL_BG);
             let end_c =
                 self.grid
                     .write_str_at(bar_row, start_c, hints, PAL_CONTEXT_FG, PAL_LIST_SEL_BG);

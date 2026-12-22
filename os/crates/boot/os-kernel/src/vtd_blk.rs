@@ -19,7 +19,8 @@ use os_abi::constants::{
     KERN_TAG_BLK_PERSIST_RECOVER_OK, KERN_TAG_BLK_PERSIST_WRITE_OK, KERN_TAG_KERNEL_BLKDRV_BOUND,
     KERN_TAG_KERNEL_VTD_DENY_OK, KERN_TAG_KERNEL_VTD_DMA_ENFORCED_OK,
     KERN_TAG_SYSD_DRIVER_RESTART_OK, PCI_SPEC_CMD_BUS_MASTER, PCI_SPEC_CMD_INTX_DISABLE,
-    PCI_SPEC_CMD_MEM_SPACE,
+    PCI_SPEC_CMD_MEM_SPACE, VIRTIO_SPEC_DEV_BLK_MODERN, VIRTIO_SPEC_DEV_BLK_TRANSITIONAL,
+    VIRTIO_SPEC_PCI_VENDOR_ID,
 };
 use os_abi::device_abi::DeviceDescV2;
 use os_abi::error::KernelErrorCode;
@@ -33,9 +34,6 @@ use crate::arch_bringup::log_com1;
 use crate::boot_discovery::find_virtio_blk_caps;
 use crate::mem_domain::{alloc_zeroed_frame_for, free_and_scrub_frame_for};
 
-const VIRTIO_PCI_VENDOR: u16 = 0x1AF4;
-const VIRTIO_PCI_DEV_BLK_MODERN: u16 = 0x1042;
-const VIRTIO_PCI_DEV_BLK_TRANS: u16 = 0x1001;
 const VTD_BLK_DOMAIN_ID: u16 = 1;
 const MAX_BAR_MAP_PAGES: usize = 16;
 const IOVA_QUEUE_PAGE: u64 = 0x0000_0000_1000_0000;
@@ -151,8 +149,9 @@ pub fn init_vtd_blk_authority(
     };
     let Some(blk_dev) = devs.iter().find(|d| {
         d.bus_kind == BUS_KIND_PCIE_ECAM
-            && d.vendor_id == VIRTIO_PCI_VENDOR
-            && (d.device_id == VIRTIO_PCI_DEV_BLK_MODERN || d.device_id == VIRTIO_PCI_DEV_BLK_TRANS)
+            && d.vendor_id == VIRTIO_SPEC_PCI_VENDOR_ID
+            && (d.device_id == VIRTIO_SPEC_DEV_BLK_MODERN
+                || d.device_id == VIRTIO_SPEC_DEV_BLK_TRANSITIONAL)
     }) else {
         return 0;
     };

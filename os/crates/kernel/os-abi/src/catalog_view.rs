@@ -332,10 +332,10 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
         None
     }
 
-    /// Capability-scoped zero-copy visitor (matches only verbs authorized for the session).
-    pub fn for_each_scoped<F>(&self, max_tier: u8, held_rights: u32, prefix: &str, mut f: F)
+    /// Capability-scoped zero-copy indexed visitor (matches only verbs authorized for the session).
+    pub fn for_each_scoped_indexed<F>(&self, max_tier: u8, held_rights: u32, prefix: &str, mut f: F)
     where
-        F: FnMut(&CatalogProjectionEntry) -> bool,
+        F: FnMut(usize, &CatalogProjectionEntry) -> bool,
     {
         let pbytes = prefix.as_bytes();
         let pmask = inline_prefix4_mask(pbytes.len());
@@ -350,13 +350,21 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
                 continue;
             }
             let e = &self.entries[i];
-            if e.name_bytes().starts_with(pbytes) && !f(e) {
+            if e.name_bytes().starts_with(pbytes) && !f(i, e) {
                 break;
             }
         }
     }
 
-    /// Compute capability-scoped prefix matches and their longest common prefix (LCP) length.
+    /// Capability-scoped zero-copy visitor (matches only verbs authorized for the session).
+    pub fn for_each_scoped<F>(&self, max_tier: u8, held_rights: u32, prefix: &str, mut f: F)
+    where
+        F: FnMut(&CatalogProjectionEntry) -> bool,
+    {
+        self.for_each_scoped_indexed(max_tier, held_rights, prefix, |_, e| f(e));
+    }
+
+    /// Compute capability-scoped prefix matches and their longest common prefix (LCP) length (`O(N)`).
     ///
     /// Guarantees multi-candidate Tab completion NEVER silently selects candidate 0.
     pub fn complete_with_lcp(
@@ -369,7 +377,7 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
     ) -> (usize, usize) {
         let mut matched = 0usize;
         let mut lcp_len = 0usize;
-        self.for_each_scoped(max_tier, held_rights, prefix, |e| {
+        self.for_each_scoped_indexed(max_tier, held_rights, prefix, |idx, e| {
             let nb = e.name_bytes();
             if matched == 0 {
                 let n = nb.len().min(lcp_out.len());
@@ -383,11 +391,7 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
                 }
                 lcp_len = k;
             }
-            if matched < out_indices.len()
-                && let Some(idx) = self.entries[..self.count]
-                    .iter()
-                    .position(|x| x.operation_id == e.operation_id && x.domain_id == e.domain_id)
-            {
+            if matched < out_indices.len() {
                 out_indices[matched] = idx as u8;
             }
             matched += 1;
