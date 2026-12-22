@@ -1,0 +1,105 @@
+name: Fork PR Safe Governance Commenter
+
+on:
+  # zizmor: ignore[dangerous-triggers] -- Never checks out or executes PR code; consumes only schema-validated JSON artifact (`maint.pr_digest.v1`).
+  workflow_run:
+    workflows: ["PR Automated Review"]
+    types: [completed]
+
+permissions: read-all
+
+concurrency:
+  group: pr-fork-commenter-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  comment-from-digest-artifact:
+    name: Post Dual-Surface Digest & Labels from Read-Only Artifact
+    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Download read-only pr-digest artifact (never checks out or runs PR code)
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+            const { execFileSync } = require('node:child_process');
+            const { owner, repo } = context.repo;
+            const runId = context.payload.workflow_run.id;
+
+            const arts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, {
+              owner, repo, run_id: runId, per_page: 50
+            });
+            const digestArt = arts.find(a => a.name && a.name.startsWith('pr-digest-'));
+            if (!digestArt || digestArt.expired) {
+              core.info('No active pr-digest-* artifact attached to this workflow run; skipping.');
+              return;
+            }
+
+            const zipResp = await github.rest.actions.downloadArtifact({
+              owner, repo, artifact_id: digestArt.id, archive_format: 'zip'
+            });
+            const tmpDir = path.join(process.env.RUNNER_TEMP || '/tmp', `digest-${runId}`);
+            fs.mkdirSync(tmpDir, { recursive: true });
+            const zipPath = path.join(tmpDir, 'digest.zip');
+            fs.writeFileSync(zipPath, Buffer.from(zipResp.data));
+            execFileSync('unzip', ['-o', '-q', zipPath, '-d', tmpDir]);
+
+            const mdPath = path.join(tmpDir, 'pr-digest.md');
+            const jsonPath = path.join(tmpDir, 'pr-digest.json');
+            if (!fs.existsSync(mdPath) || !fs.existsSync(jsonPath)) {
+              core.info('Artifact missing pr-digest.md or pr-digest.json; skipping safely.');
+              return;
+            }
+            const digest = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+            if (digest.schema !== 'maint.pr_digest.v1' || !Number.isInteger(digest.pr) || digest.pr <= 0) {
+              core.setFailed(`Unexpected pr-digest schema or PR number: ${digest.schema} / ${digest.pr}`);
+              return;
+            }
+            const pull_number = digest.pr;
+            const body = fs.readFileSync(mdPath, 'utf8');
+            const marker = '<!-- maint-pr-review-bot -->';
+            if (!body.includes(marker)) {
+              core.setFailed('pr-digest.md missing expected sticky marker.');
+              return;
+            }
+
+            // Reconcile size/* and derived governance labels strictly against known allowlist.
+            const KNOWN_LABELS = new Set([
+              'enhancement', 'bug', 'performance', 'documentation', 'refactor',
+              'security-boundary', 'unsafe-review', 'gate-touched', 'harm-stop', 'breaking-change',
+              'size/XS', 'size/S', 'size/M', 'size/L', 'size/XL'
+            ]);
+            const allowedLabels = Array.isArray(digest.labels)
+              ? digest.labels.filter(l => typeof l === 'string' && KNOWN_LABELS.has(l))
+              : [];
+            if (allowedLabels.length > 0) {
+              const prData = (await github.rest.pulls.get({ owner, repo, pull_number })).data;
+              const sizeLabel = allowedLabels.find(l => l.startsWith('size/'));
+              for (const cur of (prData.labels || []).map(l => l.name)) {
+                if (cur.startsWith('size/') && sizeLabel && cur !== sizeLabel) {
+                  await github.rest.issues.removeLabel({ owner, repo, issue_number: pull_number, name: cur });
+                }
+              }
+              await github.rest.issues.addLabels({
+                owner, repo, issue_number: pull_number, labels: allowedLabels
+              });
+            }
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner, repo, issue_number: pull_number, per_page: 100
+            });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+            } else {
+              await github.rest.issues.createComment({ owner, repo, issue_number: pull_number, body });
+            }
+            core.info(`Updated Dual-Surface digest comment & labels on PR #${pull_number} (head=${digest.headSha}).`);

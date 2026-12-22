@@ -177,10 +177,12 @@ jobs:
         env:
           REVIEWDOG_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BASE_REF: ${{ github.base_ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          PR_CROSS_REPO: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           $ErrorActionPreference = 'Stop'
           cargo build --profile release-dev --locked -p maint-dev --bin maint-dev --features mimalloc-alloc
@@ -193,7 +195,21 @@ jobs:
           if (-not [string]::IsNullOrWhiteSpace($env:BASE_REF)) {
             # Checkout uses fetch-depth: 0; avoid --depth=1 which grafts origin/<base> and breaks merge-base ranges.
             git fetch --no-tags origin $env:BASE_REF | Out-Null
-            .\target\release-dev\maint-dev.exe review --base "origin/$($env:BASE_REF)" --sarif review-results.sarif --md review-summary.md --format json | Out-Null
+            $digestArgs = @(
+              'review', '--base', "origin/$($env:BASE_REF)",
+              '--harm-first',
+              '--sarif', 'review-results.sarif',
+              '--md', 'review-summary.md',
+              '--pr-digest', 'pr-digest.md',
+              '--pr-digest-json', 'pr-digest.json',
+              '--pr', $env:PR_NUMBER,
+              '--pr-title', $env:PR_TITLE,
+              '--base-sha', $env:PR_BASE_SHA,
+              '--head-sha', $env:PR_HEAD_SHA,
+              '--format', 'json'
+            )
+            if ($env:PR_CROSS_REPO -eq 'true') { $digestArgs += '--cross-repo' }
+            .\target\release-dev\maint-dev.exe @digestArgs | Out-Null
             $revRc = $LASTEXITCODE
           }
           $specRc = 0
@@ -238,6 +254,16 @@ jobs:
           if ($gateRc -ne 0) { exit $gateRc }
           if ($specRc -ne 0) { exit $specRc }
           exit $revRc
+
+      - name: Upload read-only Dual-Surface pr-digest artifact
+        if: always() && hashFiles('pr-digest.json') != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: pr-digest-${{ github.event.pull_request.number }}
+          path: |
+            pr-digest.md
+            pr-digest.json
+          retention-days: 7
 
   pr-governance-summary:
     name: Contracts, Bilingual Parity & Risk Labels

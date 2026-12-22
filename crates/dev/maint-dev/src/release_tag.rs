@@ -87,28 +87,7 @@ fn query_main_ci_status(repo_root: &Path, head_oid: &str) -> String {
     let Ok(runs) = serde_json::from_slice::<Vec<Value>>(&out.stdout) else {
         return "unknown".to_owned();
     };
-    if runs.is_empty() {
-        return "missing".to_owned();
-    }
-    let mut pending = false;
-    let mut failed = Vec::new();
-    for run in &runs {
-        let name = run.get("name").and_then(Value::as_str).unwrap_or("run");
-        let status = run.get("status").and_then(Value::as_str).unwrap_or("");
-        let conclusion = run.get("conclusion").and_then(Value::as_str).unwrap_or("");
-        if status != "completed" {
-            pending = true;
-        } else if conclusion != "success" && conclusion != "neutral" && conclusion != "skipped" {
-            failed.push(format!("{name}:{conclusion}"));
-        }
-    }
-    if !failed.is_empty() {
-        format!("failed({})", failed.join(","))
-    } else if pending {
-        "in_progress".to_owned()
-    } else {
-        "success".to_owned()
-    }
+    crate::release_verify::evaluate_required_main_runs(&runs)
 }
 
 fn resolve_target_semver(repo_root: &Path, version_opt: Option<&str>) -> anyhow::Result<SemVer3> {

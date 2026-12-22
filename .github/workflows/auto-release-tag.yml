@@ -1,0 +1,137 @@
+name: Auto Release Readiness & Candidate Tag
+
+on:
+  # zizmor: ignore[dangerous-triggers] -- Only runs on trusted `branches: [main]`; never checks out or executes PR code.
+  workflow_run:
+    workflows: ["CI", "Benchmarks", "CodeQL SAST", "Security & Repo Hygiene"]
+    branches: [main]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry-run | candidate-pr | cut-tag"
+        required: true
+        default: "dry-run"
+        type: choice
+        options:
+          - dry-run
+          - candidate-pr
+          - cut-tag
+      confirm_cut_tag:
+        description: "Must be true when mode=cut-tag to push an immutable vX.Y.Z tag"
+        required: true
+        default: false
+        type: boolean
+
+permissions: read-all
+
+concurrency:
+  group: auto-release-tag
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  evaluate-release:
+    name: Evaluate Main Green Status, SemVer & Host Release Impact
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout main with full tags
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify required main workflows are green & compute next host version
+        id: eval
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'dry-run' }}
+          CONFIRM_TAG: ${{ inputs.confirm_cut_tag || 'false' }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const { execFileSync } = require('node:child_process');
+            const { owner, repo } = context.repo;
+            const headSha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+            execFileSync('git', ['fetch', '--tags', '--force', 'origin']);
+
+            const required = ['CI', 'Benchmarks', 'CodeQL SAST', 'Security & Repo Hygiene'];
+            const runsResp = await github.rest.actions.listWorkflowRunsForRepo({
+              owner, repo, branch: 'main', head_sha: headSha, per_page: 50
+            });
+            const byName = new Map();
+            for (const r of runsResp.data.workflow_runs || []) {
+              const prev = byName.get(r.name);
+              if (!prev || r.id > prev.id) byName.set(r.name, r);
+            }
+            const missing = [];
+            for (const req of required) {
+              const r = byName.get(req);
+              if (!r || r.status !== 'completed' || r.conclusion !== 'success') {
+                missing.push(`${req}:${r ? (r.status === 'completed' ? r.conclusion : r.status) : 'missing'}`);
+              }
+            }
+            if (missing.length > 0) {
+              core.info(`Skipping release evaluation; main workflows not all green at ${headSha.slice(0, 8)}: ${missing.join(', ')}`);
+              core.setOutput('ready', 'false');
+              core.summary
+                .addHeading('Auto Release Evaluation (Waiting)')
+                .addRaw(`Head \`${headSha.slice(0, 8)}\` is not yet green across all required workflows: \`${missing.join(', ')}\`.`)
+                .write();
+              return;
+            }
+
+            const existingTagsAtHead = execFileSync('git', ['tag', '--points-at', 'HEAD', '--list', 'v*'], { encoding: 'utf8' }).trim();
+            if (existingTagsAtHead) {
+              core.info(`HEAD already tagged: ${existingTagsAtHead}`);
+              core.setOutput('ready', 'false');
+              return;
+            }
+
+            const tags = execFileSync('git', ['tag', '--list', 'v[0-9]*.[0-9]*.[0-9]*', '--sort=-v:refname'], { encoding: 'utf8' })
+              .trim().split('\n').filter(Boolean);
+            const lastTag = tags[0] || '';
+            const range = lastTag ? `${lastTag}..HEAD` : 'HEAD';
+            const commits = execFileSync('git', ['log', '--no-merges', '--format=%s', range, '--', '.', ':!os/', ':!fuzz/'], { encoding: 'utf8' })
+              .trim().split('\n').filter(Boolean);
+
+            let bump = 'none';
+            for (const subj of commits) {
+              const m = subj.match(/^(feat|fix|perf|security|refactor|docs|style|test|build|ci|chore)\([^)]+\)(!)?:/);
+              if (!m) continue;
+              if (m[2] === '!') { bump = 'major'; break; }
+              if (m[1] === 'feat' && bump !== 'major') bump = 'minor';
+              if (['fix', 'perf', 'security', 'refactor'].includes(m[1]) && bump === 'none') bump = 'patch';
+            }
+
+            const cargoRaw = fs.readFileSync('Cargo.toml', 'utf8');
+            const curVer = (cargoRaw.match(/^version\s*=\s*"([^"]+)"/m) || [])[1] || '0.0.0';
+            core.setOutput('ready', bump === 'none' ? 'false' : 'true');
+            core.setOutput('bump', bump);
+            core.setOutput('head_sha', headSha);
+            core.setOutput('last_tag', lastTag || 'none');
+            core.setOutput('current_version', curVer);
+            core.setOutput('host_commits', String(commits.length));
+
+            core.summary
+              .addHeading('Auto Release Evaluation')
+              .addRaw([
+                `- **Head**: \`${headSha.slice(0, 8)}\` (all ${required.length} required workflows green)`,
+                `- **Last Host Tag**: \`${lastTag || 'none'}\` | **Cargo Version**: \`${curVer}\``,
+                `- **Host Commits Since Tag**: ${commits.length} (\`os/\` & \`fuzz/\` excluded)`,
+                `- **Recommended Bump**: \`${bump}\` | **Mode**: \`${process.env.MODE}\``,
+                bump === 'none'
+                  ? '- **Decision**: No releasable host changes (docs/test/ci/chore only); skipping release.'
+                  : `- **Next Command**: \`maint-dev release cut-tag --version ${curVer} --dry-run\``
+              ].join('\n'))
+              .write();

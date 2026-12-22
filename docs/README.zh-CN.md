@@ -23,8 +23,8 @@
 | 读者角色 | 第一站入口 | 深入参考 |
 | :--- | :--- | :--- |
 | **桌面用户与系统管理员** | [`../README.zh-CN.md`](../README.zh-CN.md) | [`migrations/v4-to-v5.zh-CN.md`](migrations/v4-to-v5.zh-CN.md) · [`../CHANGELOG.zh-CN.md`](../CHANGELOG.zh-CN.md) · [`../SUPPORT.zh-CN.md`](../SUPPORT.zh-CN.md) · [`../SECURITY.zh-CN.md`](../SECURITY.zh-CN.md) |
-| **AI Coding Agent 与 MCP 客户端** | [`../AGENTS.md`](../AGENTS.md) · [`agent-guide.zh-CN.md`](agent-guide.zh-CN.md) | [`interface-contract-standard.zh-CN.md`](interface-contract-standard.zh-CN.md) · [`agent-telemetry-contract.zh-CN.md`](agent-telemetry-contract.zh-CN.md) |
-| **核心贡献者与 Win32 研发** | [`config-driven-architecture.zh-CN.md`](config-driven-architecture.zh-CN.md) | [`win32-kernel-internals.zh-CN.md`](win32-kernel-internals.zh-CN.md) · [`../CONTRIBUTING.zh-CN.md`](../CONTRIBUTING.zh-CN.md) |
+| **AI Coding Agent 与 MCP 客户端** | [`../AGENTS.md`](../AGENTS.md) · [`agent-guide.zh-CN.md`](agent-guide.zh-CN.md) · [`subsystems/README.zh-CN.md`](subsystems/README.zh-CN.md) | [`interface-contract-standard.zh-CN.md`](interface-contract-standard.zh-CN.md) · [`agent-telemetry-contract.zh-CN.md`](agent-telemetry-contract.zh-CN.md) · [`lessons.zh-CN.md`](lessons.zh-CN.md) |
+| **核心贡献者与 Win32 研发** | [`config-driven-architecture.zh-CN.md`](config-driven-architecture.zh-CN.md) · [`contributors.zh-CN.md`](contributors.zh-CN.md) | [`win32-kernel-internals.zh-CN.md`](win32-kernel-internals.zh-CN.md) · [`../CONTRIBUTING.zh-CN.md`](../CONTRIBUTING.zh-CN.md) |
 | **性能、兼容性与发版维护者** | [`benchmarking.zh-CN.md`](benchmarking.zh-CN.md) · [`compat-policy.zh-CN.md`](compat-policy.zh-CN.md) | [`evolution-and-architecture.zh-CN.md`](evolution-and-architecture.zh-CN.md) · [`releases/v4.x/v4.0.0.md`](releases/v4.x/v4.0.0.md) |
 
 ---
@@ -53,6 +53,9 @@ Maint/
     ├── win32-kernel-internals.{md,zh-CN.md}     # 分权守护进程、NT/MFT/USN、WOF、VHDX、icu.dll 与 SIMD
     ├── compat-policy.{md,zh-CN.md}              # v5.0.0-strict-governance 兼容、模块体积与隔离门禁
     ├── commit-and-release-standard.{md,zh-CN.md} # 统一 CS001-CS012 提交、双轨合入路由与打标发布规范
+    ├── contributors.{md,zh-CN.md}              # Harm-First 停审红线、Co-authored-by 与审查深度分级
+    ├── lessons.{md,zh-CN.md}                   # 历史合入复盘台账（3 次复现升格门禁规则）
+    ├── subsystems/README.{md,zh-CN.md}         # 21 宿主 crate 子系统速查索引表（Agent 与审查者导航）
     ├── benchmarking.{md,zh-CN.md}               # 112 项六维 Schema v3 本机参考基线与防退化 SLA 门禁
     ├── migrations/v4-to-v5.{md,zh-CN.md}        # v4.x -> v5.0.0 完整词汇、MCP 与配置迁移对照表
     └── releases/                                # 各版本不可变发版清单与基准档案（v0.x .. v4.x）

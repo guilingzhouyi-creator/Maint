@@ -1,6 +1,8 @@
 ## Summary
 
 <!-- Replace this comment with concise factual bullets explaining what changed, why, and affected binaries/crates. -->
+<!-- Optional semantic details: Subsystem ID (see docs/subsystems/README.md), Trigger & Before/After, Sibling Check, Red->Green test evidence, Unrun checks. -->
+<!-- Attribution trailer for ported patches/fixtures: Co-authored-by: <login> <id+login@users.noreply.github.com> -->
 <!-- Example breaking trailer (only when title uses `!`): BREAKING CHANGE: <migration steps> -->
 
 ## Scope

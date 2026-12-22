@@ -23,8 +23,8 @@
 | Audience | Start Here | Go Deeper |
 | :--- | :--- | :--- |
 | **Workstation Users & Admins** | [`../README.md`](../README.md) | [`migrations/v4-to-v5.md`](migrations/v4-to-v5.md) · [`../CHANGELOG.md`](../CHANGELOG.md) · [`../SUPPORT.md`](../SUPPORT.md) · [`../SECURITY.md`](../SECURITY.md) |
-| **AI Coding Agents & MCP Clients** | [`../AGENTS.md`](../AGENTS.md) · [`agent-guide.md`](agent-guide.md) | [`interface-contract-standard.md`](interface-contract-standard.md) · [`agent-telemetry-contract.md`](agent-telemetry-contract.md) |
-| **Systems & Win32 Contributors** | [`config-driven-architecture.md`](config-driven-architecture.md) | [`win32-kernel-internals.md`](win32-kernel-internals.md) · [`../CONTRIBUTING.md`](../CONTRIBUTING.md) |
+| **AI Coding Agents & MCP Clients** | [`../AGENTS.md`](../AGENTS.md) · [`agent-guide.md`](agent-guide.md) · [`subsystems/README.md`](subsystems/README.md) | [`interface-contract-standard.md`](interface-contract-standard.md) · [`agent-telemetry-contract.md`](agent-telemetry-contract.md) · [`lessons.md`](lessons.md) |
+| **Systems & Win32 Contributors** | [`config-driven-architecture.md`](config-driven-architecture.md) · [`contributors.md`](contributors.md) | [`win32-kernel-internals.md`](win32-kernel-internals.md) · [`../CONTRIBUTING.md`](../CONTRIBUTING.md) |
 | **Release, Compat & Perf Maintainers** | [`benchmarking.md`](benchmarking.md) · [`compat-policy.md`](compat-policy.md) | [`evolution-and-architecture.md`](evolution-and-architecture.md) · [`releases/v4.x/v4.0.0.md`](releases/v4.x/v4.0.0.md) |
 
 ---
@@ -53,6 +53,9 @@ Maint/
     ├── win32-kernel-internals.{md,zh-CN.md}    # Split-privilege daemons, NT/MFT/USN, WOF, VHDX, icu.dll & SIMD
     ├── compat-policy.{md,zh-CN.md}             # v5.0.0-strict-governance Compat, ModuleSize & Isolation Gate
     ├── commit-and-release-standard.{md,zh-CN.md} # Unified CS001-CS012 commit, dual-track routing & release tags
+    ├── contributors.{md,zh-CN.md}              # Harm-First stop gate, Co-authored-by & review depth tiers
+    ├── lessons.{md,zh-CN.md}                   # Post-merge lessons ledger (3x recurrence -> gate promotion)
+    ├── subsystems/README.{md,zh-CN.md}         # Single-table 21-crate subsystem fast map for agents & reviewers
     ├── benchmarking.{md,zh-CN.md}              # 112-metric 6D Schema v3 reference baseline & regression SLA suite
     ├── migrations/v4-to-v5.{md,zh-CN.md}       # Complete v4.x -> v5.0.0 vocabulary, MCP & config migration map
     └── releases/                               # Immutable SemVer release manifests & dossiers (v0.x .. v4.x)

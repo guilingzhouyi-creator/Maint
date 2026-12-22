@@ -269,7 +269,22 @@ jobs:
             (Get-Item "dist/RELEASE-REPORT-$($env:TAG_NAME).md").FullName
           )
           $notesFile = "dist/RELEASE-NOTES-$($env:TAG_NAME).md"
-          gh release create $env:TAG_NAME @assets --draft --verify-tag --title $env:TAG_NAME --notes-file $notesFile
+          if (-not (Test-Path -LiteralPath $notesFile) -or (Get-Item -LiteralPath $notesFile).Length -lt 20) {
+            throw "Release notes file '$notesFile' is missing or unexpectedly empty"
+          }
+          $notesText = Get-Content -Raw -Encoding utf8 $notesFile
+          if ($notesText -match '\b(TODO|TBD|FIXME)\b') {
+            throw "Release notes '$notesFile' contains placeholder tokens"
+          }
+          # Highest-SemVer Latest guard: never steal Latest when publishing an older patch tag.
+          $allTagsRaw = gh release list --limit 100 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName'
+          $stableTags = @($allTagsRaw | Where-Object { $_ -match '^v\d+\.\d+\.\d+$' })
+          $stableTags += $env:TAG_NAME
+          $highest = ($stableTags | Sort-Object -Unique { [version]($_.Substring(1)) } | Select-Object -Last 1)
+          $isLatest = ($highest -eq $env:TAG_NAME)
+          $latestFlag = if ($isLatest) { '--latest=true' } else { '--latest=false' }
+          Write-Output "Release Latest guard: tag=$($env:TAG_NAME) highest=$highest isLatest=$isLatest"
+          gh release create $env:TAG_NAME @assets --draft --verify-tag --title $env:TAG_NAME --notes-file $notesFile $latestFlag
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Generate SLSA build provenance attestations
@@ -321,15 +336,46 @@ jobs:
           }
           gh release edit $env:TAG_NAME --draft=false
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $relJson = gh release view $env:TAG_NAME --json tagName,isDraft,assets | ConvertFrom-Json
+          # Re-check Highest-SemVer Latest mark after publishing (prevents concurrent race).
+          $allPub = gh release list --limit 100 --exclude-drafts --exclude-pre-releases --json tagName,isLatest | ConvertFrom-Json
+          $pubStable = @($allPub | Where-Object { $_.tagName -match '^v\d+\.\d+\.\d+$' })
+          $highestPub = ($pubStable | Sort-Object { [version]($_.tagName.Substring(1)) } | Select-Object -Last 1).tagName
+          $curLatest = ($pubStable | Where-Object { $_.isLatest } | Select-Object -First 1).tagName
+          if ($highestPub -and $curLatest -ne $highestPub) {
+            Write-Output "Restoring Latest mark from '$curLatest' to highest SemVer '$highestPub'"
+            gh release edit $highestPub --latest=true
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $relJson = gh release view $env:TAG_NAME --json tagName,isDraft,isLatest,assets | ConvertFrom-Json
           if ($relJson.isDraft -or $relJson.assets.Count -lt 5) {
             throw "Release verification failed: isDraft=$($relJson.isDraft) assets=$($relJson.assets.Count)"
           }
           if (Test-Path env:GITHUB_STEP_SUMMARY) {
             "### Published Release $($env:TAG_NAME)`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-            "- Assets verified: $($relJson.assets.Count) (``draft=false``)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            "- Assets verified: $($relJson.assets.Count) (``draft=false``, ``latest=$($relJson.isLatest)``, highest=``$highestPub``)" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
             "- Immutable tags: do **not** delete or force-move ``$($env:TAG_NAME)``; ship fixes via a new patch tag." | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
             "" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
             "#### SHA-256 Checksums" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
             "``````text`n$(Get-Content -LiteralPath $sumsFile -Raw)`n``````" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           }
+
+      - name: Alert single tracking issue on release failure
+        if: failure() && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const title = 'Release pipeline attention needed';
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const body = `Release workflow failed for \`${process.env.TAG_NAME}\`: ${runUrl}\n\nPlease inspect logs before cutting a replacement patch tag. Existing immutable tags must not be force-moved.`;
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, state: 'open', per_page: 50
+            });
+            const hit = issues.find(i => !i.pull_request && i.title === title);
+            if (hit) {
+              await github.rest.issues.createComment({ owner, repo, issue_number: hit.number, body });
+            } else {
+              await github.rest.issues.create({ owner, repo, title, body });
+            }
