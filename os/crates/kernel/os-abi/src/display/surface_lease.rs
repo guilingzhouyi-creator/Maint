@@ -87,12 +87,6 @@ pub fn clip_rect_against_lease(
         out[0] = base;
         return 1;
     }
-    if occ_n == 1 {
-        let (strips, sn) = base.subtract_occluder(lease.occluders[0]);
-        let n = sn.min(out.len());
-        out[..n].copy_from_slice(&strips[..n]);
-        return n;
-    }
     let mut cur = [DirtyRect::default(); 16];
     let mut next = [DirtyRect::default(); 16];
     cur[0] = base;

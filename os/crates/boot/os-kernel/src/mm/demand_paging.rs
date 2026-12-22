@@ -9,22 +9,14 @@
 use os_abi::arch_port::PagePerms;
 use os_abi::constants::{KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE};
 use os_arch_x86_64::mm::pcid::{INVPCID_TYPE_SINGLE_CTX, invpcid_hw};
-use os_arch_x86_64::paging::{map_page_4k_alloc, unmap_page_4k};
 use os_tcb::mm::DemandPagingController;
 
+use crate::drivers::vtd_blk::{map_4k_with_alloc, unmap_4k_page};
 use crate::mm::mem_domain;
 use crate::proc::cpl3_table::{Cpl3ProcessTable, MAX_CPL3_SLOTS};
 
-static mut DEMAND_CTRL: DemandPagingController<MAX_CPL3_SLOTS, 8, 64> =
+static mut DEMAND_CTRL: DemandPagingController<MAX_CPL3_SLOTS, 4, 64> =
     DemandPagingController::new();
-
-/// Reset demand paging controller state on single-BSP boot or teardown.
-#[cold]
-pub fn reset_all() {
-    let ptr = &raw mut DEMAND_CTRL;
-    // SAFETY: Single-BSP Ring 0 initialization/teardown with interrupts masked.
-    unsafe { *ptr = DemandPagingController::new() };
-}
 
 /// Register a lazy-backed RW+NX user VMA (e.g. Ring 2 scratch heap) for `slot`.
 #[cold]
@@ -40,6 +32,7 @@ pub fn register_user_rw_vma(slot: usize, start_va: u64, len_bytes: u64, mem_doma
 /// Attempt to satisfy a CPL3 `#PF` (`vector == 14`) via VMA-checked Zero-on-Alloc demand paging.
 /// Returns `true` if mapped cleanly (caller resumes CPL3 immediately); returns `false` on any
 /// W^X violation, out-of-VMA access, present-page fault, or quota breach (fail-closed!).
+#[cold]
 #[inline(never)]
 pub fn try_handle_user_page_fault(
     st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>,
@@ -61,18 +54,7 @@ pub fn try_handle_user_page_fault(
     let Ok(frame) = mem_domain::alloc_zeroed_frame_for(action.mem_domain_id) else {
         return false;
     };
-    let mut pt_alloc = || mem_domain::alloc_zeroed_frame_for(action.mem_domain_id);
-    if map_page_4k_alloc(
-        hhdm,
-        pml4_phys,
-        action.page_va,
-        frame,
-        action.perms,
-        false,
-        &mut pt_alloc,
-    )
-    .is_err()
-    {
+    if map_4k_with_alloc(hhdm, pml4_phys, action.page_va, frame, action.perms, false).is_err() {
         let _ = mem_domain::free_and_scrub_frame_for(action.mem_domain_id, frame);
         return false;
     }
@@ -80,7 +62,7 @@ pub fn try_handle_user_page_fault(
         .record_mapped_page(slot, action.page_va, frame, action.mem_domain_id)
         .is_err()
     {
-        let _ = unmap_page_4k(hhdm, pml4_phys, action.page_va);
+        let _ = unmap_4k_page(hhdm, pml4_phys, action.page_va);
         let _ = mem_domain::free_and_scrub_frame_for(action.mem_domain_id, frame);
         return false;
     }
@@ -104,7 +86,7 @@ pub fn teardown_slot(st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>, slot: usize) {
     let freed = unsafe {
         (*ptr).teardown_slot(slot, |page_va, domain_id, frame| {
             if hhdm != 0 && pml4_phys != 0 {
-                let _ = unmap_page_4k(hhdm, pml4_phys, page_va);
+                let _ = unmap_4k_page(hhdm, pml4_phys, page_va);
             }
             let _ = mem_domain::free_and_scrub_frame_for(domain_id, frame);
         })

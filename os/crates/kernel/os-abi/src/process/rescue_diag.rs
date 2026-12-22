@@ -5,12 +5,9 @@
 //! and `#![forbid(unsafe_code)]` so both offline UART/rescue agents and online `rescue.diag` queries
 //! can pinpoint root causes deterministically without parsing prose logs.
 
-use crate::ascii_fmt::{copy_ascii_at, write_hex32_upper, write_u64_dec};
-use crate::codec::crc32c_abi;
-use crate::error::KernelErrorCode;
-use crate::utf8::str_from_fixed;
+use crate::codec::Crc32cHasher;
 
-pub use crate::process::rescue_ring::RescueDiagnosticRing;
+pub use crate::process::rescue_ring::{RescueDiagnosticRing, RescueErrorPayload};
 
 pub const RESCUE_DIAG_RING_SLOTS: usize = 8;
 pub const RESCUE_ERR_PAYLOAD_BYTES: usize = 24;
@@ -268,145 +265,122 @@ impl RescueDiagnosticRecord {
     pub fn decode_bytes(raw: &[u8; 64]) -> Self {
         let mut w = [0u64; 8];
         for (i, slot) in w.iter_mut().enumerate() {
-            let mut b = [0u8; 8];
-            b.copy_from_slice(&raw[i * 8..i * 8 + 8]);
-            *slot = u64::from_le_bytes(b);
+            *slot = crate::codec::read_u64_le(raw, i * 8);
         }
         Self::from_words(w)
     }
 
+    /// Compact zero-copy 32-bit CRC32C over the first 52 payload bytes (zero 64 B stack staging).
     #[must_use]
-    pub fn seal(mut self) -> Self {
+    pub const fn compute_crc(&self) -> u32 {
+        let mut h = Crc32cHasher::new();
+        let w = [
+            self.seq,
+            (self.layer as u32) | ((self.diag_class as u32) << 8) | ((self.domain_id as u32) << 16),
+            (self.pid as u32) | ((self.asid as u32) << 16),
+            (self.err_code as u32)
+                | ((self.fault_vector as u32) << 16)
+                | ((self.flags as u32) << 24),
+            self.tick as u32,
+            (self.tick >> 32) as u32,
+            self.stage_id,
+            self.detail_code,
+            self.subject_id as u32,
+            (self.subject_id >> 32) as u32,
+            self.fault_addr as u32,
+            (self.fault_addr >> 32) as u32,
+            (self.hint_code as u32) | ((self.reserved0 as u32) << 16),
+        ];
+        h.write_u32_words(&w);
+        h.finish()
+    }
+
+    #[must_use]
+    pub const fn seal(mut self) -> Self {
         self.crc32c = 0;
-        let mut buf = [0u8; 64];
-        self.encode_bytes(&mut buf);
-        self.crc32c = crc32c_abi(&buf[..52]);
+        self.crc32c = self.compute_crc();
         self
     }
 
     #[must_use]
-    pub fn validate(&self) -> bool {
-        if self.seq == 0 {
-            return false;
-        }
-        let mut copy = *self;
-        copy.crc32c = 0;
-        let mut buf = [0u8; 64];
-        copy.encode_bytes(&mut buf);
-        crc32c_abi(&buf[..52]) == self.crc32c
+    pub const fn validate(&self) -> bool {
+        self.seq != 0 && self.compute_crc() == self.crc32c
     }
 
     /// Format a deterministic single-line machine-parseable `RESCUE_EVT ...` record for COM1/agents.
+    #[cold]
     pub fn format_rescue_event_line(&self, out: &mut [u8]) -> usize {
-        let mut p = copy_ascii_at(out, 0, "RESCUE_EVT seq=");
-        p = write_u64_dec(out, p, u64::from(self.seq));
-        p = copy_ascii_at(out, p, " layer=");
-        p = copy_ascii_at(out, p, RescueLayer::from_u8(self.layer).label());
-        p = copy_ascii_at(out, p, " dom=");
-        p = write_u64_dec(out, p, u64::from(self.domain_id));
-        p = copy_ascii_at(out, p, " pid=");
-        p = write_u64_dec(out, p, u64::from(self.pid));
-        p = copy_ascii_at(out, p, " asid=");
-        p = write_u64_dec(out, p, u64::from(self.asid));
-        p = copy_ascii_at(out, p, " cls=");
-        p = copy_ascii_at(out, p, RescueDiagClass::from_u8(self.diag_class).label());
-        p = copy_ascii_at(out, p, " err=");
-        p = write_u64_dec(out, p, u64::from(self.err_code));
-        p = copy_ascii_at(out, p, " stage=");
-        p = write_u64_dec(out, p, u64::from(self.stage_id));
-        p = copy_ascii_at(out, p, " vec=");
-        p = write_u64_dec(out, p, u64::from(self.fault_vector));
-        p = copy_ascii_at(out, p, " subj=0x");
-        p = write_hex32_upper(out, p, self.subject_id as u32);
-        p = copy_ascii_at(out, p, " addr=0x");
-        p = write_hex32_upper(out, p, (self.fault_addr >> 32) as u32);
-        p = write_hex32_upper(out, p, self.fault_addr as u32);
-        p = copy_ascii_at(out, p, " detail=");
-        p = write_u64_dec(out, p, u64::from(self.detail_code));
-        p = copy_ascii_at(out, p, " flags=0x");
-        p = write_hex32_upper(out, p, u32::from(self.flags));
-        p = copy_ascii_at(out, p, " hint=");
-        p = copy_ascii_at(out, p, RescueHintCode::from_u16(self.hint_code).label());
-        p = copy_ascii_at(out, p, "\n");
-        let _ = str_from_fixed(out, p);
-        p
+        let mut p = put_b(out, 0, b"RESCUE_EVT seq=");
+        p = put_num(out, p, u64::from(self.seq), 0);
+        p = put_b(out, p, b" layer=");
+        p = put_b(out, p, RescueLayer::from_u8(self.layer).label().as_bytes());
+        for (k, v, h) in [
+            (&b" dom="[..], u64::from(self.domain_id), 0u8),
+            (b" pid=", u64::from(self.pid), 0),
+            (b" asid=", u64::from(self.asid), 0),
+        ] {
+            p = put_b(out, p, k);
+            p = put_num(out, p, v, h);
+        }
+        p = put_b(out, p, b" cls=");
+        p = put_b(
+            out,
+            p,
+            RescueDiagClass::from_u8(self.diag_class).label().as_bytes(),
+        );
+        for (k, v, h) in [
+            (&b" err="[..], u64::from(self.err_code), 0u8),
+            (b" stage=", u64::from(self.stage_id), 0),
+            (b" vec=", u64::from(self.fault_vector), 0),
+            (b" subj=0x", u64::from(self.subject_id as u32), 8),
+            (b" addr=0x", self.fault_addr, 16),
+            (b" detail=", u64::from(self.detail_code), 0),
+            (b" flags=0x", u64::from(self.flags), 8),
+        ] {
+            p = put_b(out, p, k);
+            p = put_num(out, p, v, h);
+        }
+        p = put_b(out, p, b" hint=");
+        p = put_b(
+            out,
+            p,
+            RescueHintCode::from_u16(self.hint_code).label().as_bytes(),
+        );
+        put_b(out, p, b"\n")
     }
 }
 
-/// 24-byte structured `ReplyErr` payload preserving `err_code` at bytes `0..2`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct RescueErrorPayload {
-    pub err_code: u16,
-    pub layer: u8,
-    pub diag_class: u8,
-    pub domain_id: u16,
-    pub hint_code: u16,
-    pub stage_id: u32,
-    pub detail_code: u32,
-    pub fault_seq: u32,
-    pub reserved: u32,
+fn put_b(dst: &mut [u8], pos: usize, src: &[u8]) -> usize {
+    let n = src.len().min(dst.len().saturating_sub(pos));
+    dst[pos..pos + n].copy_from_slice(&src[..n]);
+    pos + n
 }
 
-const _: () = assert!(core::mem::size_of::<RescueErrorPayload>() == RESCUE_ERR_PAYLOAD_BYTES);
-
-impl RescueErrorPayload {
-    // ALLOW_REASON: bare-metal zero-heap error frame packs fixed scalar diagnostic fields.
-    #[allow(clippy::too_many_arguments)]
-    #[must_use]
-    pub const fn from_error(
-        err: KernelErrorCode,
-        layer: RescueLayer,
-        diag_class: RescueDiagClass,
-        domain_id: u16,
-        stage_id: u32,
-        detail_code: u32,
-        fault_seq: u32,
-        hint: RescueHintCode,
-    ) -> Self {
-        Self {
-            err_code: err.as_u16(),
-            layer: layer as u8,
-            diag_class: diag_class as u8,
-            domain_id,
-            hint_code: hint as u16,
-            stage_id,
-            detail_code,
-            fault_seq,
-            reserved: 0,
+fn put_num(dst: &mut [u8], pos: usize, mut v: u64, hex_digits: u8) -> usize {
+    let mut tmp = [0u8; 20];
+    let mut n = 0usize;
+    if hex_digits > 0 {
+        let mut i = usize::from(hex_digits);
+        while i > 0 {
+            i -= 1;
+            let nib = ((v >> (i * 4)) & 0xF) as u8;
+            tmp[n] = if nib < 10 {
+                b'0' + nib
+            } else {
+                b'A' + nib - 10
+            };
+            n += 1;
+        }
+        return put_b(dst, pos, &tmp[..n]);
+    }
+    loop {
+        tmp[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+        if v == 0 || n >= tmp.len() {
+            break;
         }
     }
-
-    #[must_use]
-    pub fn encode_le(&self) -> [u8; RESCUE_ERR_PAYLOAD_BYTES] {
-        let mut out = [0u8; RESCUE_ERR_PAYLOAD_BYTES];
-        out[0..2].copy_from_slice(&self.err_code.to_le_bytes());
-        out[2] = self.layer;
-        out[3] = self.diag_class;
-        out[4..6].copy_from_slice(&self.domain_id.to_le_bytes());
-        out[6..8].copy_from_slice(&self.hint_code.to_le_bytes());
-        out[8..12].copy_from_slice(&self.stage_id.to_le_bytes());
-        out[12..16].copy_from_slice(&self.detail_code.to_le_bytes());
-        out[16..20].copy_from_slice(&self.fault_seq.to_le_bytes());
-        out[20..24].copy_from_slice(&self.reserved.to_le_bytes());
-        out
-    }
-
-    #[must_use]
-    pub fn decode_le(raw: &[u8]) -> Option<Self> {
-        if raw.len() < RESCUE_ERR_PAYLOAD_BYTES {
-            return None;
-        }
-        Some(Self {
-            err_code: u16::from_le_bytes([raw[0], raw[1]]),
-            layer: raw[2],
-            diag_class: raw[3],
-            domain_id: u16::from_le_bytes([raw[4], raw[5]]),
-            hint_code: u16::from_le_bytes([raw[6], raw[7]]),
-            stage_id: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
-            detail_code: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
-            fault_seq: u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]),
-            reserved: u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]),
-        })
-    }
+    tmp[..n].reverse();
+    put_b(dst, pos, &tmp[..n])
 }

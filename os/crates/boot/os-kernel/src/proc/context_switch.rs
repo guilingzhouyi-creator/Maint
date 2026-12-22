@@ -17,7 +17,7 @@ use os_abi::constants::{
     KERN_TAG_KERNEL_WATCHDOG_RERENDER_OK, KERN_TAG_SYSD_HALT_AUTHORIZED,
 };
 use os_abi::operation_abi::ProcessRealm;
-use os_abi::proc_snapshot::{PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotEntry};
+use os_abi::proc_snapshot::KernelProcessTableSnapshot;
 use os_abi::syscall_abi::ClosedSyscallOp;
 use os_arch_x86_64::cpu::{CpuFeatures, PerCpuArea, write_cr3_with_pcid};
 use os_arch_x86_64::trap::{TrapFrame, signal_cpl3_selftest_complete};
@@ -100,7 +100,6 @@ pub unsafe fn prepare_dual_cpl3(
         }
         register_boot_drivers(st);
         waitset::reset_all();
-        demand_paging::reset_all();
         // Register lazy-backed 256 KiB RW+NX user scratch VMA above CONSOLE stack (`0x80_0064_0000`).
         demand_paging::register_user_rw_vma(
             SLOT_CONSOLE,
@@ -369,19 +368,14 @@ pub fn on_hardware_timer_irq(frame: &mut TrapFrame, percpu: &mut PerCpuArea) {
     }
 }
 
-/// Snapshot installed Ring 0 + CPL3 slots for Domain A `KernelProcessTableSnapshot`.
-pub fn snapshot_process_table(
-    tick_seq: u64,
-    out: &mut [ProcessSnapshotEntry; PROC_SNAPSHOT_MAX_ENTRIES],
-) -> (usize, u8, u8) {
+/// Publish installed Ring 0 + CPL3 slots directly into Domain A `KernelProcessTableSnapshot`.
+pub fn publish_process_table_snapshot(tick_seq: u64, dst: &KernelProcessTableSnapshot) {
     let ptr = &raw const PROC_TABLE;
     // SAFETY: Single-BSP Ring 0 read of static `.bss` process table.
     let st = unsafe { &*ptr };
-    if !st.active {
-        return (0, 0, 0);
+    if st.active {
+        st.publish_process_snapshot(tick_seq, dst);
     }
-    let n = st.build_process_snapshot(tick_seq, out);
-    (n, st.active_slot as u8, st.focused_user_slot as u8)
 }
 
 #[cold]
@@ -412,16 +406,12 @@ pub fn contain_cpl3_fault(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> boo
     if !is_drv && !is_usr {
         return false;
     }
-    crate::ipc::shm_io::publish_cpl3_fault_diag(
+    crate::ipc::rescue_io::publish_cpl3_fault_diag(
         console_bridge::portal_hhdm_va(),
         is_drv,
-        percpu.active_domain_id,
-        percpu.active_pid,
-        percpu.active_asid,
+        percpu,
         active,
-        frame.vector,
-        frame.error_code,
-        frame.rip,
+        frame,
     );
     let wake = if is_drv {
         crash_driver_slot(st, active, frame.vector as u32);

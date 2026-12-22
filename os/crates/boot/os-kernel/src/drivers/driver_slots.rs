@@ -27,8 +27,7 @@ pub fn register_boot_drivers(st: &Cpl3ProcessTable<MAX_CPL3_SLOTS>) {
     // SAFETY: Single-BSP Ring 0 boot initialization prior to entering CPL3.
     let reg = unsafe { &mut *ptr };
     reg.clear_all();
-    for slot_idx in 0..MAX_CPL3_SLOTS {
-        let s = st.slots[slot_idx];
+    for (slot_idx, &s) in st.slots.iter().enumerate() {
         if s.pml4_phys == 0 || s.realm != ProcessRealm::DriverHost as u8 {
             continue;
         }
@@ -109,14 +108,14 @@ pub fn handle_driver_grant_bind(
             frame.rax = u64::from(pml4 != 0 && hw_ok && desc.state != DriverSlotState::Quarantined);
         }
         DRV_GRANT_CMD_BIND if pml4 != 0 => {
-            if reg.bind_slot(slot_idx).is_err() {
+            let Ok(reg_epoch) = reg.bind_slot(slot_idx) else {
                 st.slots[slot_idx].state = Cpl3SlotState::Quarantined;
                 return;
-            }
+            };
             let hw_res = if is_blk {
                 vtd_blk::bind_driver_grant()
             } else {
-                Ok(reg.lookup(slot_idx).map_or(1, |d| d.grant_epoch))
+                Ok(reg_epoch)
             };
             match hw_res {
                 Ok(epoch) => {

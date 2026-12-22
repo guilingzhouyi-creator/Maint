@@ -14,15 +14,13 @@ use os_abi::blkdrv_shm::{
     BlkDrvPortal, MAX_DRIVER_RESTARTS,
 };
 use os_abi::constants::{
-    ABI_PAGE_BYTES_U64, ABI_VERSION, BUS_KIND_PCIE_ECAM, DOMAIN_STORAGE, KERN_DRV_BLK_BAR_VA,
-    KERN_DRV_BLK_DMA_VA, KERN_PAGE_PERM_DEVICE, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE,
+    ABI_PAGE_BYTES_U64, ABI_VERSION, DOMAIN_STORAGE, KERN_DRV_BLK_BAR_VA, KERN_DRV_BLK_DMA_VA,
+    KERN_PAGE_PERM_DEVICE, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE,
     KERN_TAG_BLK_PERSIST_RECOVER_OK, KERN_TAG_BLK_PERSIST_WRITE_OK, KERN_TAG_KERNEL_BLKDRV_BOUND,
     KERN_TAG_KERNEL_VTD_DENY_OK, KERN_TAG_KERNEL_VTD_DMA_ENFORCED_OK,
     KERN_TAG_SYSD_DRIVER_RESTART_OK, PCI_SPEC_CMD_BUS_MASTER, PCI_SPEC_CMD_INTX_DISABLE,
-    PCI_SPEC_CMD_MEM_SPACE, VIRTIO_SPEC_DEV_BLK_MODERN, VIRTIO_SPEC_DEV_BLK_TRANSITIONAL,
-    VIRTIO_SPEC_PCI_VENDOR_ID,
+    PCI_SPEC_CMD_MEM_SPACE,
 };
-use os_abi::device_abi::DeviceDesc;
 use os_abi::error::KernelErrorCode;
 use os_arch_x86_64::acpi::{AcpiDiscoveryReport, McfgSegment};
 use os_arch_x86_64::iommu::VtdHwController;
@@ -117,7 +115,7 @@ pub fn init_vtd_blk_authority(
     blkdrv_pml4: u64,
     blkdrv_shm_hhdm: u64,
     acpi: &AcpiDiscoveryReport,
-    devs: &[DeviceDesc],
+    virtio_blk_bdf: Option<u16>,
 ) -> u16 {
     let Some(dmar) = acpi.dmar_info else {
         return 0;
@@ -147,15 +145,9 @@ pub fn init_vtd_blk_authority(
     let Ok(ecam) = EcamReadWindow::new(hhdm, seg) else {
         return 0;
     };
-    let Some(blk_dev) = devs.iter().find(|d| {
-        d.bus_kind == BUS_KIND_PCIE_ECAM
-            && d.vendor_id == VIRTIO_SPEC_PCI_VENDOR_ID
-            && (d.device_id == VIRTIO_SPEC_DEV_BLK_MODERN
-                || d.device_id == VIRTIO_SPEC_DEV_BLK_TRANSITIONAL)
-    }) else {
+    let Some(bdf) = virtio_blk_bdf else {
         return 0;
     };
-    let bdf = blk_dev.bus_addr_bdf as u16;
     let bus = (bdf >> 8) as u8;
     let slot = ((bdf >> 3) & 0x1F) as u8;
     let func = (bdf & 0x07) as u8;

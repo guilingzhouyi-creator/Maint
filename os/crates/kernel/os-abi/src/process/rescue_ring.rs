@@ -3,7 +3,11 @@
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use crate::rescue_diag::{RESCUE_DIAG_RING_SLOTS, RescueDiagnosticRecord};
+use crate::error::KernelErrorCode;
+use crate::rescue_diag::{
+    RESCUE_DIAG_RING_SLOTS, RESCUE_ERR_PAYLOAD_BYTES, RescueDiagClass, RescueDiagnosticRecord,
+    RescueHintCode, RescueLayer,
+};
 
 #[repr(C, align(64))]
 struct AtomicDiagSlot {
@@ -56,6 +60,8 @@ impl RescueDiagnosticRing {
     }
 
     /// Append a structured diagnostic record, assigning monotonic `seq` and sealing CRC32C.
+    #[cold]
+    #[inline(never)]
     pub fn push_record(&self, mut rec: RescueDiagnosticRecord) -> RescueDiagnosticRecord {
         let next_seq = self
             .write_seq
@@ -111,5 +117,83 @@ impl RescueDiagnosticRing {
             }
         }
         written
+    }
+}
+
+/// 24-byte structured `ReplyErr` payload preserving `err_code` at bytes `0..2`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RescueErrorPayload {
+    pub err_code: u16,
+    pub layer: u8,
+    pub diag_class: u8,
+    pub domain_id: u16,
+    pub hint_code: u16,
+    pub stage_id: u32,
+    pub detail_code: u32,
+    pub fault_seq: u32,
+    pub reserved: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<RescueErrorPayload>() == RESCUE_ERR_PAYLOAD_BYTES);
+
+impl RescueErrorPayload {
+    // ALLOW_REASON: bare-metal zero-heap error frame packs fixed scalar diagnostic fields.
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub const fn from_error(
+        err: KernelErrorCode,
+        layer: RescueLayer,
+        diag_class: RescueDiagClass,
+        domain_id: u16,
+        stage_id: u32,
+        detail_code: u32,
+        fault_seq: u32,
+        hint: RescueHintCode,
+    ) -> Self {
+        Self {
+            err_code: err.as_u16(),
+            layer: layer as u8,
+            diag_class: diag_class as u8,
+            domain_id,
+            hint_code: hint as u16,
+            stage_id,
+            detail_code,
+            fault_seq,
+            reserved: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn encode_le(&self) -> [u8; RESCUE_ERR_PAYLOAD_BYTES] {
+        let mut out = [0u8; RESCUE_ERR_PAYLOAD_BYTES];
+        out[0..2].copy_from_slice(&self.err_code.to_le_bytes());
+        out[2] = self.layer;
+        out[3] = self.diag_class;
+        out[4..6].copy_from_slice(&self.domain_id.to_le_bytes());
+        out[6..8].copy_from_slice(&self.hint_code.to_le_bytes());
+        out[8..12].copy_from_slice(&self.stage_id.to_le_bytes());
+        out[12..16].copy_from_slice(&self.detail_code.to_le_bytes());
+        out[16..20].copy_from_slice(&self.fault_seq.to_le_bytes());
+        out[20..24].copy_from_slice(&self.reserved.to_le_bytes());
+        out
+    }
+
+    #[must_use]
+    pub fn decode_le(raw: &[u8]) -> Option<Self> {
+        if raw.len() < RESCUE_ERR_PAYLOAD_BYTES {
+            return None;
+        }
+        Some(Self {
+            err_code: u16::from_le_bytes([raw[0], raw[1]]),
+            layer: raw[2],
+            diag_class: raw[3],
+            domain_id: u16::from_le_bytes([raw[4], raw[5]]),
+            hint_code: u16::from_le_bytes([raw[6], raw[7]]),
+            stage_id: u32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]),
+            detail_code: u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]),
+            fault_seq: u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]),
+            reserved: u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]),
+        })
     }
 }

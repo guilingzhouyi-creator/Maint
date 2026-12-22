@@ -15,7 +15,8 @@ use os_abi::constants::{
 };
 use os_abi::operation_abi::ProcessRealm;
 use os_abi::proc_snapshot::{
-    PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotEntry, ProcessSnapshotState,
+    KernelProcessTableSnapshot, PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotEntry,
+    ProcessSnapshotState,
 };
 use os_arch_x86_64::cpu::{PerCpuArea, USER_CS_SEL, USER_DS_SEL, write_cr3_with_pcid};
 use os_arch_x86_64::mm::pcid::{INVPCID_TYPE_SINGLE_CTX, invpcid_hw};
@@ -223,7 +224,15 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         initial_state: Cpl3SlotState,
     ) {
         if idx < N {
-            let (slot, meta) = slot_from_desc(d, default_id, default_realm, initial_state);
+            let (slot, mut meta) = slot_from_desc(d, default_id, default_realm, initial_state);
+            let ring = realm_ring(slot.realm);
+            let s = default_slot_name(idx, ring);
+            let mut k = 0usize;
+            while k < s.len() && k < 24 {
+                meta.name[k] = s[k];
+                k += 1;
+            }
+            meta.name_len = k as u8;
             self.slots[idx] = slot;
             self.boot_meta[idx] = meta;
             write_initial_user_frame(&mut self.saved_frames[idx], &self.boot_meta[idx]);
@@ -288,33 +297,21 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         self.activate_slot(frame, next_slot, wake_rax, percpu);
     }
 
-    /// Build live Domain A process table entries (PID 0 `kernel` + installed CPL3 slots 0..7).
-    pub fn build_process_snapshot(
-        &self,
-        kernel_ticks: u64,
-        out: &mut [ProcessSnapshotEntry; PROC_SNAPSHOT_MAX_ENTRIES],
-    ) -> usize {
-        let mut count = 0usize;
-        out[0] = ProcessSnapshotEntry {
-            pid: 0,
-            asid: 0,
-            domain_id: 0,
-            ring: 0,
-            realm: ProcessRealm::KernelCore as u8,
+    /// Publish live Domain A process table directly into `dst` (zero 512 B stack staging).
+    #[inline(never)]
+    pub fn publish_process_snapshot(&self, kernel_ticks: u64, dst: &KernelProcessTableSnapshot) {
+        let odd = dst.begin_publish();
+        let mut row = ProcessSnapshotEntry {
             state: ProcessSnapshotState::Running as u8,
-            sched_class: 0,
             slot_idx: 0xFF,
-            name_len: 0,
-            fault_count: 0,
-            reserved0: 0,
+            name_len: 6,
             committed_pages: KERN_KERNEL_STACK_PAGES as u32,
-            quota_pages: 0,
             vtime_ticks: kernel_ticks,
-            name: [0; 24],
-            reserved1: 0,
-        }
-        .with_name("kernel");
-        count += 1;
+            name: *b"kernel\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+            ..ProcessSnapshotEntry::EMPTY
+        };
+        dst.write_slot_entry(0, &row);
+        let mut count = 1usize;
         for idx in 0..N {
             if count >= PROC_SNAPSHOT_MAX_ENTRIES {
                 break;
@@ -324,55 +321,56 @@ impl<const N: usize> Cpl3ProcessTable<N> {
                 continue;
             }
             let m = self.boot_meta[idx];
-            let ring = match ProcessRealm::from_u8(s.realm) {
-                Some(ProcessRealm::GovernanceControl | ProcessRealm::SystemDaemon) => 1u8,
-                Some(ProcessRealm::DriverHost) => 3u8,
-                _ => 2u8,
-            };
-            let state = match s.state {
-                Cpl3SlotState::Empty => ProcessSnapshotState::Empty,
+            row.pid = s.pid;
+            row.asid = s.asid;
+            row.domain_id = s.domain_id as u16;
+            row.ring = realm_ring(s.realm);
+            row.realm = s.realm;
+            row.state = match s.state {
                 Cpl3SlotState::Runnable if idx == self.active_slot => ProcessSnapshotState::Running,
                 Cpl3SlotState::Runnable => ProcessSnapshotState::Runnable,
                 Cpl3SlotState::Crashed => ProcessSnapshotState::Crashed,
                 Cpl3SlotState::Quarantined => ProcessSnapshotState::Quarantined,
-            };
-            let mut row = ProcessSnapshotEntry {
-                pid: s.pid,
-                asid: s.asid,
-                domain_id: s.domain_id as u16,
-                ring,
-                realm: s.realm,
-                state: state as u8,
-                sched_class: s.sched_class,
-                slot_idx: idx as u8,
-                name_len: m.name_len,
-                fault_count: m.fault_count,
-                reserved0: 0,
-                committed_pages: m.committed_pages,
-                quota_pages: m.quota_pages,
-                vtime_ticks: s.vtime_ticks,
-                name: m.name,
-                reserved1: 0,
-            };
-            if row.name_len == 0 {
-                row = row.with_name(default_slot_name(idx, ring));
-            }
-            out[count] = row;
+                Cpl3SlotState::Empty => ProcessSnapshotState::Empty,
+            } as u8;
+            row.sched_class = s.sched_class;
+            row.slot_idx = idx as u8;
+            row.name_len = m.name_len;
+            row.fault_count = m.fault_count;
+            row.committed_pages = m.committed_pages;
+            row.quota_pages = m.quota_pages;
+            row.vtime_ticks = s.vtime_ticks;
+            row.name = m.name;
+            dst.write_slot_entry(count, &row);
             count += 1;
         }
-        count
+        dst.finish_publish(
+            odd,
+            count as u8,
+            self.active_slot as u8,
+            self.focused_user_slot as u8,
+            kernel_ticks,
+        );
     }
 }
 
-fn default_slot_name(idx: usize, ring: u8) -> &'static str {
+fn realm_ring(realm: u8) -> u8 {
+    match ProcessRealm::from_u8(realm) {
+        Some(ProcessRealm::GovernanceControl | ProcessRealm::SystemDaemon) => 1,
+        Some(ProcessRealm::DriverHost) => 3,
+        _ => 2,
+    }
+}
+
+fn default_slot_name(idx: usize, ring: u8) -> &'static [u8] {
     match idx {
-        SLOT_SYSD => "SYSD.ELF",
-        SLOT_CONSOLE => "CONSOLE.ELF",
-        SLOT_BLKDRV => "BLKDRV.ELF",
-        SLOT_EXPLORER => "EXPLORER.ELF",
-        SLOT_INPUTDRV => "INPUTDRV.ELF",
-        _ if ring == 3 => "DRV.ELF",
-        _ => "USERAPP.ELF",
+        SLOT_SYSD => b"SYSD.ELF",
+        SLOT_CONSOLE => b"CONSOLE.ELF",
+        SLOT_BLKDRV => b"BLKDRV.ELF",
+        SLOT_EXPLORER => b"EXPLORER.ELF",
+        SLOT_INPUTDRV => b"INPUTDRV.ELF",
+        _ if ring == 3 => b"DRV.ELF",
+        _ => b"USERAPP.ELF",
     }
 }
 

@@ -88,9 +88,14 @@ const TEMP_GDT: [u64; 4] = [
     0x00AF_9A00_0000_FFFF,
 ];
 
-#[inline]
+#[cold]
+#[inline(never)]
 fn put_bytes(dst: &mut [u8; 4096], off: usize, src: &[u8]) {
-    dst[off..off + src.len()].copy_from_slice(src);
+    let mut i = 0usize;
+    while i < src.len() && off + i < dst.len() {
+        dst[off + i] = src[i];
+        i += 1;
+    }
 }
 
 /// Emit a position-linked 16-bit Real -> 32-bit Protected -> 64-bit Long Mode AP trampoline into

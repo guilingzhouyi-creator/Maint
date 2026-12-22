@@ -334,6 +334,8 @@ impl KernelProcessTableSnapshot {
     }
 
     /// Ring 0 single-writer seqlock publication of live process rows.
+    #[cold]
+    #[inline(never)]
     pub fn publish(
         &self,
         active_slot: u8,
@@ -341,23 +343,51 @@ impl KernelProcessTableSnapshot {
         total_ticks: u64,
         entries: &[ProcessSnapshotEntry],
     ) {
-        let cur = self.seq.load(Ordering::Relaxed);
-        let odd = (cur & !1u32).wrapping_add(1);
-        self.seq.store(odd, Ordering::Release);
+        let odd = self.begin_publish();
         let n = entries.len().min(PROC_SNAPSHOT_MAX_ENTRIES);
+        for (idx, entry) in entries.iter().take(n).enumerate() {
+            self.write_slot_entry(idx, entry);
+        }
+        self.finish_publish(odd, n as u8, active_slot, focused_slot, total_ticks);
+    }
+
+    /// Begin a Ring 0 seqlock write transaction (returns the odd sequence number).
+    #[inline]
+    pub fn begin_publish(&self) -> u32 {
+        let odd = (self.seq.load(Ordering::Relaxed) & !1u32).wrapping_add(1);
+        self.seq.store(odd, Ordering::Release);
+        odd
+    }
+
+    /// Write one 64-byte process snapshot entry directly into slot `idx` (0 stack staging).
+    #[inline(never)]
+    pub fn write_slot_entry(&self, idx: usize, entry: &ProcessSnapshotEntry) {
+        if idx < PROC_SNAPSHOT_MAX_ENTRIES {
+            let words = entry.to_words();
+            for (wi, &val) in words.iter().enumerate() {
+                self.slots[idx].words[wi].store(val, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Complete a Ring 0 seqlock write transaction, publishing header counters and even `seq`.
+    #[inline]
+    pub fn finish_publish(
+        &self,
+        odd_seq: u32,
+        entry_count: u8,
+        active_slot: u8,
+        focused_slot: u8,
+        total_ticks: u64,
+    ) {
+        let n = usize::from(entry_count).min(PROC_SNAPSHOT_MAX_ENTRIES);
         self.entry_count.store(n as u32, Ordering::Relaxed);
         self.active_slot
             .store(u32::from(active_slot), Ordering::Relaxed);
         self.focused_slot
             .store(u32::from(focused_slot), Ordering::Relaxed);
         self.total_ticks.store(total_ticks, Ordering::Relaxed);
-        for (idx, entry) in entries.iter().take(n).enumerate() {
-            let words = entry.to_words();
-            for (wi, &val) in words.iter().enumerate() {
-                self.slots[idx].words[wi].store(val, Ordering::Relaxed);
-            }
-        }
-        self.seq.store(odd.wrapping_add(1), Ordering::Release);
+        self.seq.store(odd_seq.wrapping_add(1), Ordering::Release);
     }
 
     /// Zero-syscall bounded seqlock reader usable from hardware-RO Ring 1/Ring 2 pages.

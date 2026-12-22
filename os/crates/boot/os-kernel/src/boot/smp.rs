@@ -197,7 +197,7 @@ fn shootdown_probe_va(arch: &mut X86_64Arch, active: VSpaceActiveMask) -> bool {
 
 /// Bring up real AP cores via ACPI MADT + dynamic `< 1 MiB` trampoline, verify Vector `0xFE`
 /// cross-core TLB shootdown (`os_tcb::sched::tlb_shootdown`), and execute hybrid work-stealing.
-/// Returns the real hardware `CoreTopologyTable<4>` populated from live `CPUID` leaves.
+/// Returns the live online logical CPU count (`>= 1`).
 #[cold]
 #[inline(never)]
 pub fn bringup_smp_and_verify(
@@ -206,7 +206,7 @@ pub fn bringup_smp_and_verify(
     bsp_features: CpuFeatures,
     acpi: &AcpiDiscoveryReport,
     arch: &mut X86_64Arch,
-) -> CoreTopologyTable<MAX_SMP_CPUS> {
+) -> u8 {
     BSP_FEATURES_BITS.store(bsp_features.bits(), Ordering::Release);
     let (bsp_apic_id, bsp_core_type) = sample_cpu_id_and_type(0, bsp_features.has_hybrid());
     CPU_APIC_IDS[0].store(bsp_apic_id, Ordering::Relaxed);
@@ -276,19 +276,19 @@ pub fn bringup_smp_and_verify(
         }
         let _ = unmap_4k_page(hhdm, kernel_pml4, tramp_phys);
     }
-    let table = build_live_topology(online_cpus);
     if online_cpus < 2 {
-        return table;
+        return online_cpus.max(1) as u8;
     }
+    let table = build_live_topology(online_cpus);
     log_com1(KERN_TAG_KERNEL_SMP_AP_ONLINE_OK);
     if verify_cross_cpu_tlb_shootdown(hhdm, kernel_pml4, arch) {
         log_com1(KERN_TAG_KERNEL_TLB_SHOOTDOWN_OK);
     }
-    if verify_cross_cpu_hybrid_steal(&table) {
+    if verify_cross_cpu_hybrid_steal(table) {
         log_com1(KERN_TAG_KERNEL_SMP_STEAL_OK);
     }
     SMP_PHASE.store(PHASE_PARKED, Ordering::Release);
-    table
+    online_cpus as u8
 }
 
 #[cold]
@@ -362,11 +362,11 @@ fn build_live_topology(online_cpus: usize) -> CoreTopologyTable<MAX_SMP_CPUS> {
 }
 
 #[cold]
-fn verify_cross_cpu_hybrid_steal(table: &CoreTopologyTable<MAX_SMP_CPUS>) -> bool {
+fn verify_cross_cpu_hybrid_steal(table: CoreTopologyTable<MAX_SMP_CPUS>) -> bool {
     // SAFETY: `RQ_LOCK` not yet contended by AP (AP awaits `PHASE_STEAL_WORK`).
     unsafe {
         let sched = (&raw mut SMP_SCHED).cast::<MaybeUninit<TopologySmpScheduler<MAX_SMP_CPUS>>>();
-        (*sched).write(TopologySmpScheduler::new(table.clone()));
+        (*sched).write(TopologySmpScheduler::new(table));
         let rqs_ptr = (&raw mut SMP_RQS).cast::<PerCpuRunQueue<4>>();
         for i in 0..2usize {
             core::ptr::write(rqs_ptr.add(i), PerCpuRunQueue::new(i as u16));

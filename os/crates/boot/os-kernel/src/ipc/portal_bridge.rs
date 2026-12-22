@@ -12,7 +12,6 @@ use core::sync::atomic::Ordering;
 use os_abi::batch_ipc::KERN_MAX_BATCH_OPS;
 use os_abi::compositor_abi::{
     ConsoleShmPortalHeader, SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLease, SurfaceLeaseSyncSlot,
-    SurfaceLeaseTable,
 };
 use os_abi::constants::{
     DOMAIN_CONSOLE, DOMAIN_GOV, KERN_CONSOLE_SHM_INPUT_CONS_OFF, KERN_CONSOLE_SHM_PEER_OFF,
@@ -47,7 +46,8 @@ struct ConsoleBridgeState {
     channels: PinnedChannelTable<4>,
     leases: IpcLeaseTable<1>,
     anchors: TerminalLifecycleAnchorTable<4>,
-    surface_leases: SurfaceLeaseTable<8>,
+    surface_leases: [SurfaceLease; SURFACE_LEASE_SYNC_MAX_SLOTS],
+    surface_lease_count: u8,
     last_lease_epoch: u32,
 }
 
@@ -103,20 +103,29 @@ pub struct BridgeInitFacts {
 #[cold]
 #[inline(never)]
 pub unsafe fn init_bridge(facts_in: &BridgeInitFacts) -> bool {
-    // SAFETY: `portal_hhdm_va` is HHDM-mapped WB-RAM by `os-boot-uefi` with a sealed `ConsoleShmPortalHeader`.
-    let hdr = unsafe { &*(facts_in.portal_hhdm_va as *const ConsoleShmPortalHeader) };
-    if hdr.validate().is_err() {
+    // SAFETY: `portal_hhdm_va` is HHDM-mapped WB-RAM with a sealed `ConsoleShmPortalHeader` (`crc32c` @ 124).
+    let (hdr, hdr_crc) = unsafe {
+        let h = &*(facts_in.portal_hhdm_va as *const ConsoleShmPortalHeader);
+        let c = crate::ipc::shm_io::crc32c_raw_prefix(
+            core::ptr::from_ref(h).cast::<u8>(),
+            core::mem::offset_of!(ConsoleShmPortalHeader, crc32c),
+        );
+        (h, c)
+    };
+    if hdr.magic != os_abi::constants::ABI_CONSOLE_PORTAL_MAGIC
+        || hdr.abi_version != os_abi::constants::ABI_VERSION
+        || !hdr.input_ring_slots.is_power_of_two()
+        || hdr_crc != hdr.crc32c
+    {
         return false;
     }
-    let tick_seq = facts_in.ticks_executed.max(1);
     let p = (&raw mut BRIDGE).cast::<ConsoleBridgeState>();
-    // SAFETY: Single-BSP initialization prior to entering CPL3; `.bss` is already zeroed by boot loader,
-    // so only non-zero fields need initialization before publishing `BRIDGE_READY = true`.
+    // SAFETY: Single-BSP init prior to CPL3 entry; `.bss` is zeroed, initialize non-zero fields only.
     unsafe {
         (*p).facts = *facts_in;
         (*p).facts.policy_epoch = (*p).facts.policy_epoch.max(1);
         (*p).portal_hdr = *hdr;
-        (*p).tick_seq = tick_seq;
+        (*p).tick_seq = facts_in.ticks_executed.max(1);
         (*p).attached_domains_mask = compute_attached_domains_mask(&(*p).facts);
         (*p).upcall_seq = 1;
         (*p).focus_generation = 1;
@@ -153,19 +162,19 @@ pub fn handle_surface_commit(caller_pid: u16, rect_count: u64) -> u64 {
         return 0;
     };
     let slot = lease_sync_slot(st.facts.portal_hhdm_va);
-    let ep = slot.lease_epoch.load(Ordering::Acquire);
-    if ep != st.last_lease_epoch {
-        let mut buf = [SurfaceLease::EMPTY; SURFACE_LEASE_SYNC_MAX_SLOTS];
-        let (snap_ep, count, _) = slot.read_snapshot(&mut buf);
-        st.surface_leases.replace_all(&buf[..count]);
+    if slot.lease_epoch.load(Ordering::Acquire) != st.last_lease_epoch {
+        let (snap_ep, count, _) = slot.read_snapshot(&mut st.surface_leases);
+        st.surface_lease_count = count as u8;
         st.last_lease_epoch = snap_ep;
     }
+    let active_lease = st.surface_leases[..usize::from(st.surface_lease_count)]
+        .iter()
+        .find(|l| l.is_active() && l.owner_pid == caller_pid);
     blit_dirty_batch_from_shm(
         st.facts.portal_hhdm_va,
         &st.portal_hdr,
         fb,
-        caller_pid,
-        &st.surface_leases,
+        active_lease,
         rect_count,
     )
 }
@@ -201,9 +210,7 @@ pub fn handle_input_focus_bump(new_gen: u64) -> u64 {
     let Some(st) = bridge_mut() else {
         return u64::MAX;
     };
-    if new_gen > st.focus_generation {
-        st.focus_generation = new_gen;
-    }
+    st.focus_generation = st.focus_generation.max(new_gen);
     st.focus_generation
 }
 
@@ -282,24 +289,14 @@ fn push_domain_upcall(
 
 /// Publish an isolated CPL3 driver fault into the lock-free SHM `UpcallRing` for Ring 1.
 #[inline]
-pub fn record_driver_fault(driver_domain_id: u32, driver_pid: u16, fault_vector: u32) {
-    push_domain_upcall(
-        KernelUpcallKind::DomainFault,
-        driver_domain_id,
-        driver_pid,
-        fault_vector,
-    );
+pub fn record_driver_fault(dom: u32, pid: u16, vec: u32) {
+    push_domain_upcall(KernelUpcallKind::DomainFault, dom, pid, vec);
 }
 
 /// Publish a Ring 2 privilege escalation block into the lock-free SHM `UpcallRing` for Ring 1.
 #[inline]
-pub fn record_security_violation(caller_domain_id: u32, caller_pid: u16, op_code: u32) {
-    push_domain_upcall(
-        KernelUpcallKind::SecurityViolation,
-        caller_domain_id,
-        caller_pid,
-        op_code,
-    );
+pub fn record_security_violation(dom: u32, pid: u16, op: u32) {
+    push_domain_upcall(KernelUpcallKind::SecurityViolation, dom, pid, op);
 }
 
 /// Atomically tear down a Ring 2 terminal anchor, revoking all its pinned channels & IPC leases.
@@ -312,7 +309,11 @@ pub fn teardown_ring2_terminal(pid: u16) -> bool {
         .anchors
         .teardown_terminal_anchor(pid, st.active_proc_gen, &mut st.channels, &mut st.leases)
         .is_ok();
-    let _ = st.surface_leases.revoke_owner(pid);
+    for l in &mut st.surface_leases {
+        if l.owner_pid == pid {
+            *l = SurfaceLease::EMPTY;
+        }
+    }
     st.active_channel_id = 0;
     st.active_proc_gen = st.active_proc_gen.saturating_add(1);
     ok
@@ -345,6 +346,7 @@ pub fn is_watchdog_rerender_acked() -> bool {
 }
 
 /// Stamp kernel-verified `AuthenticatedPeer` and truthful live telemetry before Ring 2 -> Ring 1 handoff.
+#[inline(never)]
 pub fn prepare_idl_handoff(
     domain_id: u16,
     op_id: u32,

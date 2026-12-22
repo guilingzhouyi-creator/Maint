@@ -18,6 +18,7 @@ mod drivers {
 #[cfg(target_os = "none")]
 mod ipc {
     pub mod portal_bridge;
+    pub mod rescue_io;
     pub mod shm_io;
 }
 #[cfg(target_os = "none")]
@@ -56,12 +57,9 @@ mod baremetal_entry {
         KERN_TAG_KERNEL_LOOP_OK, KERN_TAG_KERNEL_PANIC, KERN_TAG_KERNEL_TSC_NONMONOTONIC,
         KERN_TAG_KERNEL_USER_CONSOLE_LAUNCH, KERN_TAG_KERNEL_WX_FAIL,
         KERN_TAG_USER_CONSOLE_HALT_REQ, KERN_TAG_USER_CONSOLE_SELFCHECK_OK,
-        KERN_USER_RFLAGS_DEFAULT,
     };
-    use os_abi::device_abi::DeviceDesc;
     use os_arch_x86_64::acpi::discover_acpi_boot_tables_hhdm;
     use os_arch_x86_64::cpu::{X86_CR0_WP, X86_EFER_NXE, X86_MSR_IA32_EFER};
-    use os_arch_x86_64::trap::enter_cpl3_user_process;
     use os_arch_x86_64::{CpuFeatures, Uart16550};
 
     use crate::boot::arch_bringup::{bringup_x86_64_and_verify_cpl3, launch_dual_cpl3, log_com1};
@@ -141,9 +139,23 @@ mod baremetal_entry {
     #[cold]
     #[inline(never)]
     fn read_validated_user_desc(va: u64) -> &'static InitUserProcessDesc {
-        // SAFETY: Bootloader sealed immutable `InitUserProcessDesc` inside HHDM-mapped `boot_info` page.
+        // SAFETY: Bootloader sealed immutable `InitUserProcessDesc` (`#[repr(C)]`, 128 B, `crc32c` @ 124).
         let d = unsafe { &*(va as *const InitUserProcessDesc) };
-        if d.validate().is_err() {
+        // SAFETY: `d` is valid initialized 128 B `#[repr(C)]` memory; prefix `[0..124)` precedes `crc32c`.
+        let crc_ok = unsafe {
+            crate::ipc::shm_io::crc32c_raw_prefix(
+                (d as *const InitUserProcessDesc).cast::<u8>(),
+                core::mem::offset_of!(InitUserProcessDesc, crc32c),
+            )
+        } == d.crc32c;
+        if d.magic != os_abi::constants::ABI_INIT_USER_MAGIC
+            || d.abi_version != os_abi::constants::ABI_VERSION
+            || d.entry_vaddr == 0
+            || d.shm_portal_vaddr == 0
+            || d.shm_portal_phys == 0
+            || d.image_bytes == 0
+            || !crc_ok
+        {
             qemu_debug_exit(KERN_EXIT_CODE_KERNEL_USER_CONSOLE_FAIL);
         }
         d
@@ -172,7 +184,25 @@ mod baremetal_entry {
         }
         // SAFETY: Bootloader passes a non-null aligned pointer to a validated `KernelBootInfo`.
         let boot_info = unsafe { &*boot_info_ptr };
-        if boot_info.validate().is_err() {
+        // SAFETY: `KernelBootInfo` is `#[repr(C)]` 192 B with `header_crc32c` at offset 184.
+        let boot_crc = unsafe {
+            crate::ipc::shm_io::crc32c_raw_prefix(
+                boot_info_ptr.cast::<u8>(),
+                core::mem::offset_of!(KernelBootInfo, header_crc32c),
+            )
+        };
+        let valid = boot_info.magic == os_abi::constants::ABI_BOOT_MAGIC
+            && boot_info.abi_version == os_abi::constants::ABI_VERSION
+            && (boot_info.boot_flags
+                & (os_abi::constants::KERN_BOOT_FLAG_ZERO_PTY
+                    | os_abi::constants::KERN_BOOT_FLAG_STRICT_ABI))
+                == (os_abi::constants::KERN_BOOT_FLAG_ZERO_PTY
+                    | os_abi::constants::KERN_BOOT_FLAG_STRICT_ABI)
+            && boot_info.mem_map_phys_addr != 0
+            && boot_info.mem_map_entries != 0
+            && !os_abi::codec::is_all_zero(&boot_info.entropy_seed)
+            && boot_crc == boot_info.header_crc32c;
+        if !valid {
             fail_boot(
                 KERN_TAG_KERNEL_BOOT_INVALID,
                 KERN_EXIT_CODE_KERNEL_INVALID_INFO,
@@ -225,9 +255,8 @@ mod baremetal_entry {
         }
 
         // Populate real hardware inventory from live ACPI MCFG PCIe ECAM scan + active platform drivers.
-        let mut boot_devs = [DeviceDesc::empty(); 16];
-        let (dev_count, online_devs, pcie_found) =
-            discover_platform_and_pcie(boot_info, fb_desc, &acpi, &mut boot_devs);
+        let (verified_devs, online_devs, pcie_found, virtio_blk_bdf) =
+            discover_platform_and_pcie(boot_info.hhdm_offset, fb_desc.is_some(), &acpi);
         if acpi.rsdp_valid && acpi.xsdt_valid && pcie_found > 0 {
             log_com1(KERN_TAG_KERNEL_ACPI_PCIE_OK);
         }
@@ -240,24 +269,13 @@ mod baremetal_entry {
             frame_end,
             usable_pages,
         );
-        let live_topo = crate::boot::smp::bringup_smp_and_verify(
+        let online_cpus = crate::boot::smp::bringup_smp_and_verify(
             boot_info.hhdm_offset,
             tramp_phys,
             features,
             &acpi,
             &mut arch,
         );
-        let online_cpus = live_topo.online_mask().count_ones().max(1) as u8;
-
-        // Validate discovered hardware descriptors (throwaway 4-tick KernelMainLoop retired from
-        // bare-metal `_start` to reclaim ~3-4 KiB `.text`; `KernelMainLoop` remains tested in lib).
-        let valid_devs = dev_count.min(boot_devs.len());
-        let mut verified_devs = 0u16;
-        for dev in &boot_devs[..valid_devs] {
-            if dev.validate().is_ok() {
-                verified_devs = verified_devs.saturating_add(1);
-            }
-        }
         let boot_ticks = u64::from(KERN_SELFCHECK_LOOP_TICKS);
 
         // Handoff to measured Ring 2 CPL3 fullscreen console (`\EFI\OS\CONSOLE.ELF`) if staged!
@@ -269,12 +287,17 @@ mod baremetal_entry {
                     .hhdm_offset
                     .wrapping_add(boot_info.init_bundle_phys),
             );
-            let read_opt = |flag: u64, off: u64| -> Option<&'static InitUserProcessDesc> {
-                ((boot_info.boot_flags & flag) != 0)
-                    .then(|| read_validated_user_desc((boot_info_ptr as u64).wrapping_add(off)))
-            };
-            let sysd_desc = read_opt(KERN_BOOT_FLAG_HAS_SYSD, KERN_BOOT_INFO_SYSD_OFF);
-            let blkdrv_desc = read_opt(KERN_BOOT_FLAG_HAS_BLKDRV, KERN_BOOT_INFO_BLKDRV_OFF);
+            let sysd_desc = ((boot_info.boot_flags & KERN_BOOT_FLAG_HAS_SYSD) != 0).then(|| {
+                read_validated_user_desc(
+                    (boot_info_ptr as u64).wrapping_add(KERN_BOOT_INFO_SYSD_OFF),
+                )
+            });
+            let blkdrv_desc =
+                ((boot_info.boot_flags & KERN_BOOT_FLAG_HAS_BLKDRV) != 0).then(|| {
+                    read_validated_user_desc(
+                        (boot_info_ptr as u64).wrapping_add(KERN_BOOT_INFO_BLKDRV_OFF),
+                    )
+                });
             let dual_active = sysd_desc.is_some();
             let sysd_bytes = sysd_desc.map_or(0u64, |d| u64::from(d.image_bytes));
             let blk_bytes = blkdrv_desc.map_or(0u64, |d| u64::from(d.image_bytes));
@@ -294,7 +317,7 @@ mod baremetal_entry {
                 blkdrv_desc.map_or(0, |d| d.page_table_root_phys),
                 blk_shm_hhdm,
                 &acpi,
-                &boot_devs[..valid_devs],
+                virtio_blk_bdf,
             );
             // Truthful live process count: Ring 0 kernel (1) + staged CPL3 domains (SYSD/CONSOLE/BLKDRV).
             let live_procs = 1u16 + u16::from(dual_active) + u16::from(blkdrv_desc.is_some()) + 1;
@@ -333,15 +356,7 @@ mod baremetal_entry {
                 // SAFETY: `sysd`, `init_desc`, and optional `blkdrv_desc` were W^X audited by UEFI.
                 unsafe { launch_dual_cpl3(sysd, init_desc, blkdrv_desc, features) }
             } else {
-                // SAFETY: `init_desc` was SHA-256 measured, W^X audited, and mapped `PTE_USER=1`.
-                unsafe {
-                    enter_cpl3_user_process(
-                        init_desc.entry_vaddr,
-                        init_desc.stack_top_vaddr,
-                        KERN_USER_RFLAGS_DEFAULT,
-                        init_desc.shm_portal_vaddr,
-                    )
-                }
+                u64::MAX
             };
             if exit_reason == KERN_USER_EXIT_SELFCHECK_OK {
                 log_com1(KERN_TAG_USER_CONSOLE_SELFCHECK_OK);

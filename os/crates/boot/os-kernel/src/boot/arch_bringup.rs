@@ -233,16 +233,6 @@ fn baremetal_syscall_handler(frame: &mut TrapFrame) {
     frame.rax = u64::MAX;
 }
 
-#[cold]
-fn write_hex_u64(serial: &Uart16550, mut v: u64) {
-    log_com1(" 0x");
-    for _ in 0..16 {
-        let n = ((v >> 60) & 0xF) as u8;
-        v <<= 4;
-        serial.write_byte(if n < 10 { b'0' + n } else { b'A' + (n - 10) });
-    }
-}
-
 fn baremetal_trap_handler(frame: &mut TrapFrame) {
     if frame.vector == 255 {
         return;
@@ -287,7 +277,6 @@ fn baremetal_trap_handler(frame: &mut TrapFrame) {
 
 #[cold]
 fn unhandled_trap_halt(frame: &TrapFrame) -> ! {
-    let serial = Uart16550::com1();
     let cr2: u64;
     // SAFETY: Reading `CR2` at CPL0 inside exception handler has no side effects.
     unsafe {
@@ -295,7 +284,7 @@ fn unhandled_trap_halt(frame: &TrapFrame) -> ! {
     }
     log_com1(KERN_TAG_KERNEL_TRAP_UNHANDLED);
     for val in [frame.vector, frame.error_code, frame.rip, frame.rsp, cr2] {
-        write_hex_u64(&serial, val);
+        crate::ipc::rescue_io::write_com1_u64(" 0x", val, 16);
     }
     log_com1("\r\n");
     loop {

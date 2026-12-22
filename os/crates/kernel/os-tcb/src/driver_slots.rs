@@ -100,6 +100,7 @@ impl<const MAX_DRIVERS: usize> DriverSlotRegistry<MAX_DRIVERS> {
     }
 
     /// Register (or re-register on boot) an isolated driver slot with an explicit restart ceiling.
+    #[cold]
     pub fn register_driver(
         &mut self,
         slot_idx: u8,
@@ -111,43 +112,38 @@ impl<const MAX_DRIVERS: usize> DriverSlotRegistry<MAX_DRIVERS> {
         if kind == DriverSlotKind::None || domain_id == 0 {
             return Err(KernelErrorCode::InvalidField);
         }
-        if let Some(idx) = self.find_index(usize::from(slot_idx)) {
-            self.entries[idx] = DriverSlotDesc {
-                slot_idx,
-                kind,
-                state: DriverSlotState::Unbound,
-                restart_count: 0,
-                max_restarts: max_restarts.max(1),
-                requires_iommu: u8::from(requires_iommu),
-                reserved0: 0,
-                domain_id,
-                grant_epoch: 0,
-                total_faults: 0,
-                last_fault_vector: 0,
-                reserved1: 0,
-            };
-            return Ok(());
-        }
-        for e in &mut self.entries {
-            if e.state == DriverSlotState::Unregistered {
-                *e = DriverSlotDesc {
-                    slot_idx,
-                    kind,
-                    state: DriverSlotState::Unbound,
-                    restart_count: 0,
-                    max_restarts: max_restarts.max(1),
-                    requires_iommu: u8::from(requires_iommu),
-                    reserved0: 0,
-                    domain_id,
-                    grant_epoch: 0,
-                    total_faults: 0,
-                    last_fault_vector: 0,
-                    reserved1: 0,
-                };
-                return Ok(());
+        let slot_i = if let Some(idx) = self.find_index(usize::from(slot_idx)) {
+            idx
+        } else {
+            let mut free = MAX_DRIVERS;
+            let mut i = 0usize;
+            while i < MAX_DRIVERS {
+                if self.entries[i].state == DriverSlotState::Unregistered {
+                    free = i;
+                    break;
+                }
+                i += 1;
             }
-        }
-        Err(KernelErrorCode::CapTableFull)
+            if free >= MAX_DRIVERS {
+                return Err(KernelErrorCode::CapTableFull);
+            }
+            free
+        };
+        self.entries[slot_i] = DriverSlotDesc {
+            slot_idx,
+            kind,
+            state: DriverSlotState::Unbound,
+            restart_count: 0,
+            max_restarts: max_restarts.max(1),
+            requires_iommu: u8::from(requires_iommu),
+            reserved0: 0,
+            domain_id,
+            grant_epoch: 0,
+            total_faults: 0,
+            last_fault_vector: 0,
+            reserved1: 0,
+        };
+        Ok(())
     }
 
     #[must_use]
@@ -156,6 +152,7 @@ impl<const MAX_DRIVERS: usize> DriverSlotRegistry<MAX_DRIVERS> {
     }
 
     /// Bind (or rebind after crash within restart budget), returning the new monotonic grant epoch.
+    #[cold]
     pub fn bind_slot(&mut self, slot_idx: usize) -> Result<u32, KernelErrorCode> {
         let Some(idx) = self.find_index(slot_idx) else {
             return Err(KernelErrorCode::SlotNotFound);
@@ -178,6 +175,7 @@ impl<const MAX_DRIVERS: usize> DriverSlotRegistry<MAX_DRIVERS> {
 
     /// Record a hardware/protocol fault on one isolated driver slot without affecting any other slot.
     /// Transitions automatically to `Quarantined` once `restart_count >= max_restarts`.
+    #[cold]
     pub fn record_fault(
         &mut self,
         slot_idx: usize,

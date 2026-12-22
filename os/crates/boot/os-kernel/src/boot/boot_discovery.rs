@@ -6,13 +6,13 @@
 use os_abi::boot::MemoryMapEntry;
 use os_abi::boot_info::KernelBootInfo;
 use os_abi::constants::{
-    ABI_PAGE_BYTES, BUS_KIND_ACPI_PLATFORM, BUS_KIND_FIRMWARE_TABLE, KERN_MEM_TYPE_USABLE,
+    ABI_PAGE_BYTES, KERN_MEM_TYPE_USABLE, PCI_SPEC_HEADER_MULTIFUNC, PCI_SPEC_HEADER_TYPE_BRIDGE,
+    PCI_SPEC_VENDOR_INVALID, VIRTIO_SPEC_DEV_BLK_MODERN, VIRTIO_SPEC_DEV_BLK_TRANSITIONAL,
+    VIRTIO_SPEC_PCI_VENDOR_ID,
 };
-use os_abi::device_abi::DeviceDesc;
-use os_abi::display_abi::BootFramebufferDesc;
 use os_arch_x86_64::acpi::AcpiDiscoveryReport;
 use os_arch_x86_64::pci::{
-    EcamReadWindow, PciVendorCapInfo, scan_mcfg_segment_readonly, scan_pci_vendor_caps,
+    EcamReadWindow, PciEcamReadPort, PciVendorCapInfo, scan_pci_vendor_caps,
 };
 
 pub const HHDM_MAPPED_PHYS_LIMIT: u64 = 4u64 << 30;
@@ -81,72 +81,100 @@ pub fn scan_usable_mem(boot_info: &KernelBootInfo) -> (u64, u64, u64, u64) {
     }
 }
 
-/// Populate Ring 0 read-only hardware inventory from platform devices and live ACPI MCFG PCIe scan.
+#[cold]
+#[inline(never)]
+fn ecam_u32(win: &EcamReadWindow, bus: u8, dev: u8, func: u8, off: u16) -> u32 {
+    win.read_u32(bus, dev, func, off).unwrap_or(0)
+}
+
+/// Scan platform devices + live ACPI MCFG PCIe ECAM inventory without 1 KiB `DeviceDesc` staging.
+/// Returns `(total_devices, online_platform_devices, pcie_devices_found, virtio_blk_bdf)`.
 #[cold]
 #[inline(never)]
 pub fn discover_platform_and_pcie(
-    boot_info: &KernelBootInfo,
-    fb_desc: Option<BootFramebufferDesc>,
+    hhdm: u64,
+    has_fb: bool,
     acpi: &AcpiDiscoveryReport,
-    out: &mut [DeviceDesc; 16],
-) -> (usize, u16, usize) {
-    let mut dev_count = 0usize;
-    let mut online_count = 0u16;
-    out[0] = DeviceDesc {
-        device_uid: 1,
-        bus_kind: BUS_KIND_ACPI_PLATFORM,
-        bus_addr_bdf: 1,
-        class_code: 0x07,
-        subclass: 0x00,
-        bar0_phys: 0x3F8,
-        bar0_len: 8,
-        ..DeviceDesc::empty()
-    }
-    .seal();
-    dev_count += 1;
-    online_count += 1;
-    if let Some(fb) = fb_desc {
-        out[1] = DeviceDesc {
-            device_uid: 2,
-            bus_kind: BUS_KIND_FIRMWARE_TABLE,
-            bus_addr_bdf: 2,
-            class_code: 0x03,
-            subclass: 0x00,
-            bar0_phys: fb.phys_base,
-            bar0_len: fb.size_bytes.min(u64::from(u32::MAX)) as u32,
-            ..DeviceDesc::empty()
-        }
-        .seal();
-        dev_count += 1;
-        online_count += 1;
-    }
+) -> (u16, u16, usize, Option<u16>) {
+    let base_devs = 1u16 + u16::from(has_fb);
+    let mut dev_count = usize::from(base_devs);
     let mut pcie_found = 0usize;
+    let mut virtio_blk_bdf = None;
     for seg in acpi.mcfg_segments.iter().take(acpi.mcfg_count) {
         let bus_span = u64::from(seg.end_bus.saturating_sub(seg.start_bus)) + 1;
-        let ecam_bytes = bus_span << 20;
-        let Some(ecam_end) = seg.ecam_base_phys.checked_add(ecam_bytes) else {
+        let Some(ecam_end) = seg.ecam_base_phys.checked_add(bus_span << 20) else {
             continue;
         };
-        if ecam_end > HHDM_MAPPED_PHYS_LIMIT || dev_count >= out.len() {
+        if ecam_end > HHDM_MAPPED_PHYS_LIMIT || dev_count >= 16 {
             continue;
         }
-        let Ok(win) = EcamReadWindow::new(boot_info.hhdm_offset, *seg) else {
+        let Ok(win) = EcamReadWindow::new(hhdm, *seg) else {
             continue;
         };
-        let start_uid = (dev_count as u32) + 1;
-        if let Ok(n) = scan_mcfg_segment_readonly(
-            &win,
-            *seg,
-            0,
-            acpi.dmar_present,
-            start_uid,
-            &mut out[dev_count..],
-        ) {
-            dev_count = dev_count.saturating_add(n);
-            pcie_found = pcie_found.saturating_add(n);
+        let mut active_buses = [0u64; 4];
+        active_buses[usize::from(seg.start_bus >> 6)] |= 1u64 << (seg.start_bus & 63);
+        let mut bus = seg.start_bus;
+        loop {
+            if ((active_buses[usize::from(bus >> 6)] >> (bus & 63)) & 1) != 0 {
+                for dev in 0u8..32 {
+                    let v0 = (ecam_u32(&win, bus, dev, 0, 0) & 0xFFFF) as u16;
+                    if v0 == PCI_SPEC_VENDOR_INVALID || v0 == 0 {
+                        continue;
+                    }
+                    let hdr0 = ((ecam_u32(&win, bus, dev, 0, 0x0C) >> 16) & 0xFF) as u8;
+                    let max_fn = if (hdr0 & PCI_SPEC_HEADER_MULTIFUNC) != 0 {
+                        8u8
+                    } else {
+                        1u8
+                    };
+                    for func in 0u8..max_fn {
+                        if dev_count >= 16 {
+                            break;
+                        }
+                        let id = ecam_u32(&win, bus, dev, func, 0);
+                        let vendor_id = (id & 0xFFFF) as u16;
+                        if vendor_id == PCI_SPEC_VENDOR_INVALID || vendor_id == 0 {
+                            continue;
+                        }
+                        let device_id = (id >> 16) as u16;
+                        if virtio_blk_bdf.is_none()
+                            && vendor_id == VIRTIO_SPEC_PCI_VENDOR_ID
+                            && (device_id == VIRTIO_SPEC_DEV_BLK_MODERN
+                                || device_id == VIRTIO_SPEC_DEV_BLK_TRANSITIONAL)
+                        {
+                            virtio_blk_bdf = Some(
+                                (u16::from(bus) << 8) | (u16::from(dev) << 3) | u16::from(func),
+                            );
+                        }
+                        let hdr = ((ecam_u32(&win, bus, dev, func, 0x0C) >> 16) & 0x7F) as u8;
+                        if hdr == PCI_SPEC_HEADER_TYPE_BRIDGE {
+                            let bn = ecam_u32(&win, bus, dev, func, 0x18);
+                            let sec = ((bn >> 8) & 0xFF) as u8;
+                            let sub = ((bn >> 16) & 0xFF) as u8;
+                            if sec > bus && sec <= sub {
+                                let mut b = sec.max(seg.start_bus);
+                                let hi = sub.min(seg.end_bus);
+                                while b <= hi {
+                                    active_buses[usize::from(b >> 6)] |= 1u64 << (b & 63);
+                                    if b == u8::MAX {
+                                        break;
+                                    }
+                                    b += 1;
+                                }
+                            }
+                        }
+                        dev_count += 1;
+                        pcie_found += 1;
+                    }
+                }
+            }
+            if bus == seg.end_bus || dev_count >= 16 {
+                break;
+            }
+            bus = bus.wrapping_add(1);
         }
     }
-    (dev_count, online_count, pcie_found)
+    (dev_count as u16, base_devs, pcie_found, virtio_blk_bdf)
 }
 
 /// Extract Modern VirtIO 1.2 PCI capability offsets (`common`, `notify`, `notify_mult`, `device`)
