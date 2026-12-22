@@ -1,21 +1,21 @@
 //! Ring 0 authoritative 3-tier driver passthrough grant table (`DriverPassthroughTable<MAX_GRANTS>`,
 //! `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap).
 //!
-//! Converts a validated governance admission verdict (`DeviceAdmissionVerdictV2`) plus CSpace &
-//! hardware authority checks into a sealed 64 B `DriverPassthroughGrantV2`, and revokes all
+//! Converts a validated governance admission verdict (`DeviceAdmissionVerdict`) plus CSpace &
+//! hardware authority checks into a sealed 64 B `DriverPassthroughGrant`, and revokes all
 //! owner grants atomically on `teardown_domain_cascade` or policy/fault revocation.
 
-use os_abi::accel_grant::AccelQueueGrantV2;
+use os_abi::accel_grant::AccelQueueGrant;
 use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::constants::{
     KERN_MAX_DMA_XFER_BYTES, SVC_PASSTHROUGH_FLAG_FENCE_ENABLED, SVC_PASSTHROUGH_FLAG_PASID_BOUND,
     SVC_PASSTHROUGH_FLAG_PRE_PINNED_IOVA,
 };
 use os_abi::device_abi::DriverClassId;
-use os_abi::driver_grant::DriverGrantBundleV2;
-use os_abi::driver_ports::DeviceAdmissionVerdictV2;
+use os_abi::driver_grant::DriverGrantBundle;
+use os_abi::driver_ports::DeviceAdmissionVerdict;
 use os_abi::error::KernelErrorCode;
-use os_abi::passthrough_abi::{DriverPassthroughGrantV2, PassthroughMode};
+use os_abi::passthrough_abi::{DriverPassthroughGrant, PassthroughMode};
 
 use crate::cspace::CapSpace;
 use crate::objects::accel_port::AccelAuthorityTable;
@@ -33,7 +33,7 @@ pub struct DriverPassthroughTable<const MAX_GRANTS: usize = 16> {
     device_uids: [u32; MAX_GRANTS],
     owner_domains: [u32; MAX_GRANTS],
     generations: [u32; MAX_GRANTS],
-    grants: [DriverPassthroughGrantV2; MAX_GRANTS],
+    grants: [DriverPassthroughGrant; MAX_GRANTS],
 }
 
 impl<const MAX_GRANTS: usize> Default for DriverPassthroughTable<MAX_GRANTS> {
@@ -57,7 +57,7 @@ impl<const MAX_GRANTS: usize> DriverPassthroughTable<MAX_GRANTS> {
             device_uids: [0u32; MAX_GRANTS],
             owner_domains: [0u32; MAX_GRANTS],
             generations: [0u32; MAX_GRANTS],
-            grants: [DriverPassthroughGrantV2::empty(); MAX_GRANTS],
+            grants: [DriverPassthroughGrant::empty(); MAX_GRANTS],
         }
     }
 
@@ -92,7 +92,7 @@ impl<const MAX_GRANTS: usize> DriverPassthroughTable<MAX_GRANTS> {
         &self,
         device_uid: u32,
         class_id: DriverClassId,
-        verdict: &DeviceAdmissionVerdictV2,
+        verdict: &DeviceAdmissionVerdict,
         active_policy_epoch: u64,
         requested_dma_bytes: u64,
     ) -> Result<usize, KernelErrorCode> {
@@ -126,8 +126,8 @@ impl<const MAX_GRANTS: usize> DriverPassthroughTable<MAX_GRANTS> {
     fn store_grant(
         &mut self,
         slot: usize,
-        mut grant: DriverPassthroughGrantV2,
-    ) -> Result<DriverPassthroughGrantV2, KernelErrorCode> {
+        mut grant: DriverPassthroughGrant,
+    ) -> Result<DriverPassthroughGrant, KernelErrorCode> {
         let next_gen = self.generations[slot].saturating_add(1).max(1);
         grant.grant_gen = next_gen;
         grant.revocation_epoch = self.revocation_epoch;
@@ -148,15 +148,15 @@ impl<const MAX_GRANTS: usize> DriverPassthroughTable<MAX_GRANTS> {
         &mut self,
         device_uid: u32,
         class_id: DriverClassId,
-        verdict: &DeviceAdmissionVerdictV2,
+        verdict: &DeviceAdmissionVerdict,
         active_policy_epoch: u64,
-        bundle: &DriverGrantBundleV2,
+        bundle: &DriverGrantBundle,
         notif_index: u8,
         requested_mode: PassthroughMode,
         drivers: &mut DriverAuthorityTable<D>,
         cspace: &CapSpace<N, E>,
         kernel_reserved_ranges: &[(u64, u64)],
-    ) -> Result<DriverPassthroughGrantV2, KernelErrorCode> {
+    ) -> Result<DriverPassthroughGrant, KernelErrorCode> {
         let slot = self.check_verdict_and_alloc_slot(
             device_uid,
             class_id,
@@ -187,7 +187,7 @@ impl<const MAX_GRANTS: usize> DriverPassthroughTable<MAX_GRANTS> {
                 SVC_PASSTHROUGH_FLAG_PRE_PINNED_IOVA,
             ),
         };
-        let grant = DriverPassthroughGrantV2 {
+        let grant = DriverPassthroughGrant {
             flags,
             device_uid,
             domain_id: bundle.driver_domain_id,
@@ -198,7 +198,7 @@ impl<const MAX_GRANTS: usize> DriverPassthroughTable<MAX_GRANTS> {
             fence_page_phys: 0,
             dma_budget_bytes: bundle.dma_budget_bytes,
             irq_notif_slot: u16::from(notif_index),
-            ..DriverPassthroughGrantV2::empty()
+            ..DriverPassthroughGrant::empty()
         };
         self.store_grant(slot, grant)
     }
@@ -210,13 +210,13 @@ impl<const MAX_GRANTS: usize> DriverPassthroughTable<MAX_GRANTS> {
         &mut self,
         device_uid: u32,
         class_id: DriverClassId,
-        verdict: &DeviceAdmissionVerdictV2,
+        verdict: &DeviceAdmissionVerdict,
         active_policy_epoch: u64,
-        queue_grant: &AccelQueueGrantV2,
+        queue_grant: &AccelQueueGrant,
         accel: &mut AccelAuthorityTable<A>,
         cspace: &CapSpace<N, E>,
         kernel_reserved_ranges: &[(u64, u64)],
-    ) -> Result<DriverPassthroughGrantV2, KernelErrorCode> {
+    ) -> Result<DriverPassthroughGrant, KernelErrorCode> {
         if verdict.approved_pasid_flag == 0 {
             return Err(KernelErrorCode::PermissionDenied);
         }
@@ -228,7 +228,7 @@ impl<const MAX_GRANTS: usize> DriverPassthroughTable<MAX_GRANTS> {
             queue_grant.vram_dma_budget_bytes,
         )?;
         let _ = accel.register_accel_queue(queue_grant, cspace, kernel_reserved_ranges)?;
-        let grant = DriverPassthroughGrantV2 {
+        let grant = DriverPassthroughGrant {
             flags: SVC_PASSTHROUGH_FLAG_PRE_PINNED_IOVA
                 | SVC_PASSTHROUGH_FLAG_FENCE_ENABLED
                 | SVC_PASSTHROUGH_FLAG_PASID_BOUND,
@@ -241,7 +241,7 @@ impl<const MAX_GRANTS: usize> DriverPassthroughTable<MAX_GRANTS> {
             fence_page_phys: queue_grant.fence_page_phys,
             dma_budget_bytes: queue_grant.vram_dma_budget_bytes,
             irq_notif_slot: 0,
-            ..DriverPassthroughGrantV2::empty()
+            ..DriverPassthroughGrant::empty()
         };
         self.store_grant(slot, grant)
     }
@@ -254,11 +254,11 @@ impl<const MAX_GRANTS: usize> DriverPassthroughTable<MAX_GRANTS> {
         device_uid: u32,
         domain_id: u32,
         class_id: DriverClassId,
-        verdict: &DeviceAdmissionVerdictV2,
+        verdict: &DeviceAdmissionVerdict,
         active_policy_epoch: u64,
         mode: PassthroughMode,
         irq_notif_slot: u16,
-    ) -> Result<DriverPassthroughGrantV2, KernelErrorCode> {
+    ) -> Result<DriverPassthroughGrant, KernelErrorCode> {
         if domain_id == 0 || mode == PassthroughMode::ZeroSyscallDoorbell {
             return Err(KernelErrorCode::InvalidField);
         }
@@ -269,7 +269,7 @@ impl<const MAX_GRANTS: usize> DriverPassthroughTable<MAX_GRANTS> {
             active_policy_epoch,
             0,
         )?;
-        let grant = DriverPassthroughGrantV2 {
+        let grant = DriverPassthroughGrant {
             flags: 0,
             device_uid,
             domain_id,
@@ -280,7 +280,7 @@ impl<const MAX_GRANTS: usize> DriverPassthroughTable<MAX_GRANTS> {
             fence_page_phys: 0,
             dma_budget_bytes: 0,
             irq_notif_slot,
-            ..DriverPassthroughGrantV2::empty()
+            ..DriverPassthroughGrant::empty()
         };
         self.store_grant(slot, grant)
     }
@@ -288,7 +288,7 @@ impl<const MAX_GRANTS: usize> DriverPassthroughTable<MAX_GRANTS> {
     /// Lookup a live passthrough grant by `device_uid`.
     #[inline]
     #[must_use]
-    pub fn lookup_live(&self, device_uid: u32) -> Option<&DriverPassthroughGrantV2> {
+    pub fn lookup_live(&self, device_uid: u32) -> Option<&DriverPassthroughGrant> {
         let slot = self.find_slot_by_device(device_uid)?;
         Some(&self.grants[slot])
     }
@@ -301,7 +301,7 @@ impl<const MAX_GRANTS: usize> DriverPassthroughTable<MAX_GRANTS> {
         self.live_mask &= !(1u32 << slot);
         self.device_uids[slot] = 0;
         self.owner_domains[slot] = 0;
-        self.grants[slot] = DriverPassthroughGrantV2::empty();
+        self.grants[slot] = DriverPassthroughGrant::empty();
         self.revocation_epoch = self.revocation_epoch.saturating_add(1);
         Ok(self.revocation_epoch)
     }
@@ -319,7 +319,7 @@ impl<const MAX_GRANTS: usize> DriverPassthroughTable<MAX_GRANTS> {
                 self.live_mask &= !(1u32 << slot);
                 self.device_uids[slot] = 0;
                 self.owner_domains[slot] = 0;
-                self.grants[slot] = DriverPassthroughGrantV2::empty();
+                self.grants[slot] = DriverPassthroughGrant::empty();
                 count += 1;
             }
         }

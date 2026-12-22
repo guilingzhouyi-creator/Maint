@@ -3,17 +3,17 @@
 
 use core::hint::black_box;
 
-use os_abi::accel_grant::TimelineFenceV2;
+use os_abi::accel_grant::TimelineFence;
 use os_abi::arch_port::{ArchStub, IommuDomainId};
 use os_abi::bitset_pool::GenHandle;
 use os_abi::constants::*;
 use os_abi::device_abi::{
-    BusKind, DeviceDescV2, DriverClassId, DriverClassManagerPort, DriverMatchRuleV2,
+    BusKind, DeviceDesc, DriverClassId, DriverClassManagerPort, DriverMatchRule,
 };
 use os_abi::driver_loop::{DriverDomainLoop, DriverTickBudget};
 use os_abi::error::KernelErrorCode;
-use os_abi::procmgr_abi::{ProcControlPort, ProcExitNotifyV2, ProcSpawnRequestV2};
-use os_abi::service_channel::ServiceChannelDescV2;
+use os_abi::procmgr_abi::{ProcControlPort, ProcExitNotify, ProcSpawnRequest};
+use os_abi::service_channel::ServiceChannelDesc;
 use os_abi::topology::CpuCoreClass;
 use os_drv_accel::{AccelClassManager, AccelDriverHost, AccelJobReq, default_accel_match_rules};
 use os_drv_block::{BlockDriverHost, DriverBlockIoReq, IsolatedBlockDomain};
@@ -30,13 +30,13 @@ use crate::suites::measure_7_rounds;
 struct BenchProcCtrl;
 
 impl ProcControlPort for BenchProcCtrl {
-    fn spawn_process(&mut self, _: &ProcSpawnRequestV2) -> Result<GenHandle, KernelErrorCode> {
+    fn spawn_process(&mut self, _: &ProcSpawnRequest) -> Result<GenHandle, KernelErrorCode> {
         Ok(GenHandle::new(1, 1))
     }
     fn bind_channel(
         &mut self,
         _: GenHandle,
-        _: &ServiceChannelDescV2,
+        _: &ServiceChannelDesc,
     ) -> Result<(), KernelErrorCode> {
         Ok(())
     }
@@ -44,12 +44,12 @@ impl ProcControlPort for BenchProcCtrl {
         &mut self,
         h: GenHandle,
         ec: i32,
-    ) -> Result<ProcExitNotifyV2, KernelErrorCode> {
-        Ok(ProcExitNotifyV2 {
+    ) -> Result<ProcExitNotify, KernelErrorCode> {
+        Ok(ProcExitNotify {
             pid: h.slot,
             generation: h.generation,
             exit_code: ec,
-            ..ProcExitNotifyV2::default()
+            ..ProcExitNotify::default()
         })
     }
 }
@@ -149,12 +149,12 @@ pub fn append_closed_loop_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), 
     // 43. Ring 0 DeviceInventoryTable<32>::get_by_uid O(live) read-only lookup
     let mut inv: DeviceInventoryTable<32> = DeviceInventoryTable::new();
     for i in 1..=16u32 {
-        let dev = DeviceDescV2 {
+        let dev = DeviceDesc {
             device_uid: i,
             bus_kind: BUS_KIND_PCIE_ECAM,
             bus_addr_bdf: i << 3,
             class_code: PCI_SPEC_CLASS_MASS_STORAGE,
-            ..DeviceDescV2::default()
+            ..DeviceDesc::default()
         }
         .seal();
         let _ = inv.register_boot_device(dev);
@@ -208,7 +208,7 @@ pub fn append_closed_loop_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), 
     // 45. Ring 1 SoA DriverMatchTable<64>::match_device specificity scan across 64 rules
     let mut match_tbl: DriverMatchTable<64> = DriverMatchTable::new();
     for idx in 0..64u32 {
-        let rule = DriverMatchRuleV2 {
+        let rule = DriverMatchRule {
             rule_id: idx + 1,
             class_id: DRV_CLASS_BLOCK,
             bus_kind: BUS_KIND_PCIE_ECAM,
@@ -224,12 +224,12 @@ pub fn append_closed_loop_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), 
             driver_image_hash_prefix: 0xAA00_0001,
             priority: (idx as u16) & 0x7F,
             max_dma_budget_mb: 64,
-            ..DriverMatchRuleV2::default()
+            ..DriverMatchRule::default()
         }
         .seal();
         let _ = match_tbl.register_rule(rule);
     }
-    let probe_dev = DeviceDescV2 {
+    let probe_dev = DeviceDesc {
         device_uid: 1,
         bus_kind: BUS_KIND_PCIE_ECAM,
         vendor_id: 0x1AF4,
@@ -237,7 +237,7 @@ pub fn append_closed_loop_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), 
         class_code: PCI_SPEC_CLASS_MASS_STORAGE,
         subclass: PCI_SPEC_SUBCLASS_NVME,
         flags: SVC_DEV_FLAG_ACS_ISOLATED,
-        ..DeviceDescV2::default()
+        ..DeviceDesc::default()
     }
     .seal();
     out.push(measure_7_rounds(
@@ -277,14 +277,14 @@ pub fn append_closed_loop_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), 
     for r in default_accel_match_rules(0xACCE_0001) {
         let _ = arules.register_rule(r);
     }
-    let adev = DeviceDescV2 {
+    let adev = DeviceDesc {
         device_uid: 9,
         bus_kind: BUS_KIND_PCIE_ECAM,
         class_code: PCI_SPEC_CLASS_PROCESSING_ACCEL,
         bar0_phys: 0xFEC0_0000,
         bar0_len: 4096,
         flags: SVC_DEV_FLAG_ACS_ISOLATED,
-        ..DeviceDescV2::default()
+        ..DeviceDesc::default()
     }
     .seal();
     let slot = orch
@@ -359,8 +359,8 @@ pub fn append_closed_loop_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), 
         },
     ));
 
-    // 48. Ring 1 CPL3 AccelDriverHost zero-syscall doorbell + TimelineFenceV2 tick
-    let fence = TimelineFenceV2::new(7, 801, 1);
+    // 48. Ring 1 CPL3 AccelDriverHost zero-syscall doorbell + TimelineFence tick
+    let fence = TimelineFence::new(7, 801, 1);
     let mut ahost = AccelDriverHost::<16>::new(&fence, 64 * 1024 * 1024);
     let mut aloop = DriverDomainLoop::new(801, 1, DriverTickBudget::default());
     aloop.arm_and_start().map_err(|e| format!("aloop: {e:?}"))?;

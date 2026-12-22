@@ -1,13 +1,13 @@
-//! JSON <-> canonical ABI `McpPayloadV2` conversion with strict hex/TLV validation.
+//! JSON <-> canonical ABI `McpPayload` conversion with strict hex/TLV validation.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use os_abi::bus_payload::{ActionPayloadViewV2, PayloadCursorV2, validate_args_tlv_v2};
+use os_abi::bus_payload::{ActionPayloadView, PayloadCursor, validate_args_tlv};
 use os_abi::constants::ABI_MAX_BUS_PAYLOAD_BYTES;
 use os_abi::crypto::hex_nibble;
 use os_abi::error::KernelErrorCode;
-use os_abi::uri::CanonicalUriV2;
+use os_abi::uri::CanonicalUri;
 
 use crate::error::ProtoError;
 use crate::json::JsonValue;
@@ -71,15 +71,15 @@ pub fn encode_tlv_items(items: &[(u16, &[u8])]) -> Result<Vec<u8>, ProtoError> {
         out.extend_from_slice(value);
         prev_tag = *tag;
     }
-    validate_args_tlv_v2(&out).map_err(ProtoError::PayloadEncode)?;
+    validate_args_tlv(&out).map_err(ProtoError::PayloadEncode)?;
     Ok(out)
 }
 
 /// Decode canonical args TLV bytes into `(tag, value)` pairs.
 pub fn decode_tlv_items(bytes: &[u8]) -> Result<Vec<(u16, Vec<u8>)>, ProtoError> {
-    validate_args_tlv_v2(bytes).map_err(ProtoError::PayloadDecode)?;
+    validate_args_tlv(bytes).map_err(ProtoError::PayloadDecode)?;
     let mut out = Vec::new();
-    let mut cursor = PayloadCursorV2::new(bytes);
+    let mut cursor = PayloadCursor::new(bytes);
     while cursor.remaining() > 0 {
         let tag = cursor.read_u16_le().map_err(ProtoError::PayloadDecode)?;
         let len = usize::from(cursor.read_u16_le().map_err(ProtoError::PayloadDecode)?);
@@ -90,14 +90,14 @@ pub fn decode_tlv_items(bytes: &[u8]) -> Result<Vec<(u16, Vec<u8>)>, ProtoError>
 }
 
 /// Convert strict JSON object `{uri, preEtagHash, idempotencyKey, argsTlvHex}` into
-/// canonical binary `ActionPayloadViewV2`.
+/// canonical binary `ActionPayloadView`.
 pub fn action_payload_from_json(value: &JsonValue) -> Result<Vec<u8>, ProtoError> {
     value.reject_unknown_keys(&["uri", "preEtagHash", "idempotencyKey", "argsTlvHex"])?;
     let uri_raw = value
         .get("uri")
         .and_then(JsonValue::as_str)
         .ok_or(ProtoError::JsonMissingField("uri"))?;
-    let uri = CanonicalUriV2::from_raw(uri_raw).map_err(ProtoError::Kernel)?;
+    let uri = CanonicalUri::from_raw(uri_raw).map_err(ProtoError::Kernel)?;
     let pre_etag_hash = value
         .get("preEtagHash")
         .and_then(JsonValue::as_u64)
@@ -111,8 +111,8 @@ pub fn action_payload_from_json(value: &JsonValue) -> Result<Vec<u8>, ProtoError
         .and_then(JsonValue::as_str)
         .ok_or(ProtoError::JsonMissingField("argsTlvHex"))?;
     let args_tlv = hex_decode(args_hex)?;
-    validate_args_tlv_v2(&args_tlv).map_err(ProtoError::PayloadEncode)?;
-    let view = ActionPayloadViewV2 {
+    validate_args_tlv(&args_tlv).map_err(ProtoError::PayloadEncode)?;
+    let view = ActionPayloadView {
         uri,
         pre_etag_hash,
         idempotency_key,
@@ -127,9 +127,9 @@ pub fn action_payload_from_json(value: &JsonValue) -> Result<Vec<u8>, ProtoError
         .ok_or(ProtoError::PayloadEncode(KernelErrorCode::InvalidLength))
 }
 
-/// Decode canonical binary `ActionPayloadViewV2` back to strict JSON.
+/// Decode canonical binary `ActionPayloadView` back to strict JSON.
 pub fn action_payload_to_json(bytes: &[u8]) -> Result<JsonValue, ProtoError> {
-    let view = ActionPayloadViewV2::parse(bytes).map_err(ProtoError::PayloadDecode)?;
+    let view = ActionPayloadView::parse(bytes).map_err(ProtoError::PayloadDecode)?;
     Ok(JsonValue::object(alloc::vec![
         ("uri", JsonValue::string(view.uri.as_str())),
         ("preEtagHash", JsonValue::u64(view.pre_etag_hash)),

@@ -1,8 +1,8 @@
 //! 256-entry x86_64 64-bit Interrupt Descriptor Table (`IdtTable256`) with IST binding
-//! and structured hardware exception -> `KernelErrorCode` / `FaultFrameV2` mapping.
+//! and structured hardware exception -> `KernelErrorCode` / `FaultFrame` mapping.
 
 use os_abi::error::KernelErrorCode;
-use os_abi::ipc::FaultFrameV2;
+use os_abi::ipc::FaultFrame;
 
 use super::gdt_tss::{IST_DOUBLE_FAULT, IST_MACHINE_CHECK, IST_NMI, KERNEL_CS_SEL};
 
@@ -152,7 +152,7 @@ pub const fn fault_vector_to_error_code(vector: u8) -> KernelErrorCode {
     }
 }
 
-/// Build an ABI-sealed `FaultFrameV2` from a trapped CPL3 CPU exception for Ring 1 supervisor
+/// Build an ABI-sealed `FaultFrame` from a trapped CPL3 CPU exception for Ring 1 supervisor
 /// delivery (hashes raw address/IP/error into `addr_or_detail_hash`, never exposing raw phys addrs).
 #[must_use]
 pub fn build_fault_frame(
@@ -163,7 +163,7 @@ pub fn build_fault_frame(
     fault_addr: u64,
     fault_ip: u64,
     error_bits: u64,
-) -> FaultFrameV2 {
+) -> FaultFrame {
     let mut raw_detail = [0u8; 24];
     raw_detail[0..8].copy_from_slice(&fault_addr.to_le_bytes());
     raw_detail[8..16].copy_from_slice(&fault_ip.to_le_bytes());
@@ -174,7 +174,7 @@ pub fn build_fault_frame(
         summary[0], summary[1], summary[2], summary[3], summary[4], summary[5], summary[6],
         summary[7],
     ]);
-    let mut frame = FaultFrameV2 {
+    let mut frame = FaultFrame {
         magic: os_abi::constants::ABI_FAULT_MAGIC,
         abi_version: os_abi::constants::ABI_VERSION,
         fault_code: u16::from(vector).max(1),

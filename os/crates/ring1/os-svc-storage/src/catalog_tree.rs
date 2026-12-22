@@ -4,7 +4,7 @@
 
 use os_abi::error::KernelErrorCode;
 use os_abi::storage_fs_abi::{
-    STORAGE_ENTRY_FLAG_PINNED_SNAPSHOT, StorageDirEntryV2, StorageEntryKind, StoragePageCursorV2,
+    STORAGE_ENTRY_FLAG_PINNED_SNAPSHOT, StorageDirEntry, StorageEntryKind,
 };
 
 /// Canonical root collection identifier inside every [`CatalogTreeIndex`].
@@ -39,12 +39,14 @@ pub fn validate_entry_name(name: &str) -> Result<(), KernelErrorCode> {
 /// Fixed-capacity bitmap-indexed hierarchical catalog tree (`1 <= CAP <= 128`, `.bss` safe).
 #[derive(Debug, Clone)]
 pub struct CatalogTreeIndex<const CAP: usize = 64> {
-    used_mask: [u64; 2],
-    quarantine_mask: [u64; 2],
-    prev_kind: [u8; CAP],
-    entries: [StorageDirEntryV2; CAP],
-    next_entry_id: u64,
-    catalog_epoch: u32,
+    pub(crate) used_mask: [u64; 2],
+    pub(crate) quarantine_mask: [u64; 2],
+    pub(crate) prev_kind: [u8; CAP],
+    pub(crate) subtree_logical_bytes: [u64; CAP],
+    pub(crate) subtree_physical_bytes: [u64; CAP],
+    pub(crate) entries: [StorageDirEntry; CAP],
+    pub(crate) next_entry_id: u64,
+    pub(crate) catalog_epoch: u32,
 }
 
 impl<const CAP: usize> Default for CatalogTreeIndex<CAP> {
@@ -63,7 +65,9 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
             used_mask: [0; 2],
             quarantine_mask: [0; 2],
             prev_kind: [0; CAP],
-            entries: [StorageDirEntryV2::ZERO; CAP],
+            subtree_logical_bytes: [0; CAP],
+            subtree_physical_bytes: [0; CAP],
+            entries: [StorageDirEntry::ZERO; CAP],
             next_entry_id: 0,
             catalog_epoch: 0,
         }
@@ -74,12 +78,14 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         self.used_mask = [1, 0];
         self.quarantine_mask = [0, 0];
         self.prev_kind = [0; CAP];
-        self.entries = [StorageDirEntryV2::ZERO; CAP];
-        let mut root = StorageDirEntryV2 {
+        self.subtree_logical_bytes = [0; CAP];
+        self.subtree_physical_bytes = [0; CAP];
+        self.entries = [StorageDirEntry::ZERO; CAP];
+        let mut root = StorageDirEntry {
             entry_id: CATALOG_ROOT_ENTRY_ID,
             entry_kind: StorageEntryKind::Collection as u8,
             version: 1,
-            ..StorageDirEntryV2::ZERO
+            ..StorageDirEntry::ZERO
         };
         root.set_name("/");
         self.entries[0] = root;
@@ -117,12 +123,71 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         (self.used_mask[0].count_ones() + self.used_mask[1].count_ones()) as usize
     }
     #[inline(always)]
-    fn is_used(&self, idx: usize) -> bool {
+    pub(crate) fn is_used(&self, idx: usize) -> bool {
         idx < CAP && (self.used_mask[idx >> 6] & (1u64 << (idx & 63))) != 0
     }
     #[inline(always)]
-    fn is_quarantined_slot(&self, idx: usize) -> bool {
+    pub(crate) fn is_quarantined_slot(&self, idx: usize) -> bool {
         idx < CAP && (self.quarantine_mask[idx >> 6] & (1u64 << (idx & 63))) != 0
+    }
+    /// O(1) read of pre-aggregated subtree logical bytes for any live collection or object.
+    #[must_use]
+    pub fn subtree_logical_bytes(&self, entry_id: u64) -> u64 {
+        self.find_slot_by_id(entry_id)
+            .map_or(0, |i| self.subtree_logical_bytes[i])
+    }
+    /// Lookup a live direct child by `(parent_id, name)`.
+    #[must_use]
+    pub fn find_child_id_by_name(&self, parent_id: u64, name: &str) -> Option<u64> {
+        Self::find_slot_matching(self.live_mask(), |i| {
+            let e = &self.entries[i];
+            e.parent_id == parent_id && e.name_str() == name
+        })
+        .map(|i| self.entries[i].entry_id)
+    }
+    pub(crate) fn propagate_ancestors(
+        &mut self,
+        start_parent_id: u64,
+        d_log: i128,
+        d_phys: i128,
+        bump_ver: bool,
+    ) {
+        let mut cur = start_parent_id;
+        for _ in 0..16 {
+            if cur == 0 {
+                break;
+            }
+            let Some(p_idx) = self.find_slot_by_id(cur) else {
+                break;
+            };
+            self.subtree_logical_bytes[p_idx] =
+                (self.subtree_logical_bytes[p_idx] as i128 + d_log).max(0) as u64;
+            self.subtree_physical_bytes[p_idx] =
+                (self.subtree_physical_bytes[p_idx] as i128 + d_phys).max(0) as u64;
+            if bump_ver {
+                self.entries[p_idx].version = self.entries[p_idx].version.saturating_add(1);
+            }
+            cur = self.entries[p_idx].parent_id;
+        }
+    }
+    pub(crate) fn rebuild_subtree_totals(&mut self) {
+        self.subtree_logical_bytes = [0; CAP];
+        self.subtree_physical_bytes = [0; CAP];
+        for idx in 0..CAP {
+            if !self.is_used(idx) || self.is_quarantined_slot(idx) {
+                continue;
+            }
+            let lb = self.entries[idx].logical_bytes;
+            let pb = self.entries[idx].physical_bytes;
+            self.subtree_logical_bytes[idx] = self.subtree_logical_bytes[idx].saturating_add(lb);
+            self.subtree_physical_bytes[idx] = self.subtree_physical_bytes[idx].saturating_add(pb);
+            self.propagate_ancestors(
+                self.entries[idx].parent_id,
+                i128::from(lb),
+                i128::from(pb),
+                false,
+            );
+        }
     }
 
     #[inline(always)]
@@ -172,7 +237,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         ]
     }
 
-    fn find_slot_by_id(&self, entry_id: u64) -> Option<usize> {
+    pub(crate) fn find_slot_by_id(&self, entry_id: u64) -> Option<usize> {
         if entry_id == 0 {
             return None;
         }
@@ -199,7 +264,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
 
     /// Lookup entry metadata by stable `entry_id`.
     #[must_use]
-    pub fn stat_entry(&self, entry_id: u64) -> Option<&StorageDirEntryV2> {
+    pub fn stat_entry(&self, entry_id: u64) -> Option<&StorageDirEntry> {
         self.find_slot_by_id(entry_id).map(|i| &self.entries[i])
     }
 
@@ -233,7 +298,7 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         let slot = self.alloc_slot().ok_or(KernelErrorCode::QuotaExceeded)?;
         let eid = self.next_entry_id;
         self.next_entry_id = self.next_entry_id.saturating_add(1);
-        let mut entry = StorageDirEntryV2 {
+        let mut entry = StorageDirEntry {
             entry_id: eid,
             parent_id,
             logical_bytes,
@@ -247,11 +312,19 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
             } else {
                 0
             },
-            ..StorageDirEntryV2::ZERO
+            ..StorageDirEntry::ZERO
         };
         entry.set_name(name);
         self.entries[slot] = entry;
         self.prev_kind[slot] = kind as u8;
+        self.subtree_logical_bytes[slot] = logical_bytes;
+        self.subtree_physical_bytes[slot] = physical_bytes;
+        self.propagate_ancestors(
+            parent_id,
+            i128::from(logical_bytes),
+            i128::from(physical_bytes),
+            true,
+        );
         self.catalog_epoch = self.catalog_epoch.saturating_add(1);
         Ok(eid)
     }
@@ -288,11 +361,23 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         now_tick: u64,
     ) -> Result<(), KernelErrorCode> {
         let idx = self.find_live_slot(entry_id)?;
+        let (old_lb, old_pb, parent_id) = (
+            self.entries[idx].logical_bytes,
+            self.entries[idx].physical_bytes,
+            self.entries[idx].parent_id,
+        );
         let e = &mut self.entries[idx];
         e.logical_bytes = logical_bytes;
         e.physical_bytes = physical_bytes;
         e.version = version.max(e.version.saturating_add(1));
         e.modified_tick = now_tick;
+        let dl = i128::from(logical_bytes) - i128::from(old_lb);
+        let dp = i128::from(physical_bytes) - i128::from(old_pb);
+        self.subtree_logical_bytes[idx] =
+            (self.subtree_logical_bytes[idx] as i128 + dl).max(0) as u64;
+        self.subtree_physical_bytes[idx] =
+            (self.subtree_physical_bytes[idx] as i128 + dp).max(0) as u64;
+        self.propagate_ancestors(parent_id, dl, dp, true);
         self.catalog_epoch = self.catalog_epoch.saturating_add(1);
         Ok(())
     }
@@ -315,10 +400,16 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         {
             return Err(KernelErrorCode::BackpressureFull);
         }
+        let parent_id = self.entries[idx].parent_id;
+        let (slb, spb) = (
+            self.subtree_logical_bytes[idx],
+            self.subtree_physical_bytes[idx],
+        );
         self.prev_kind[idx] = self.entries[idx].entry_kind;
         self.entries[idx].entry_kind = StorageEntryKind::Quarantined as u8;
         self.entries[idx].modified_tick = now_tick;
         self.quarantine_mask[idx >> 6] |= 1u64 << (idx & 63);
+        self.propagate_ancestors(parent_id, -i128::from(slb), -i128::from(spb), true);
         self.catalog_epoch = self.catalog_epoch.saturating_add(1);
         Ok(entry_id)
     }
@@ -343,108 +434,12 @@ impl<const CAP: usize> CatalogTreeIndex<CAP> {
         self.quarantine_mask[idx >> 6] &= !(1u64 << (idx & 63));
         self.entries[idx].entry_kind = self.prev_kind[idx];
         self.entries[idx].modified_tick = now_tick;
+        let (slb, spb) = (
+            self.subtree_logical_bytes[idx],
+            self.subtree_physical_bytes[idx],
+        );
+        self.propagate_ancestors(parent_id, i128::from(slb), i128::from(spb), true);
         self.catalog_epoch = self.catalog_epoch.saturating_add(1);
         Ok(())
-    }
-
-    /// Cursor-paginated child listing for Ring 2 virtual-scroll file/directory views.
-    pub fn list_children_page(
-        &self,
-        parent_id: u64,
-        cursor: u32,
-        limit: u16,
-        purpose_filter: Option<u16>,
-        include_quarantined: bool,
-        out: &mut [StorageDirEntryV2],
-    ) -> (usize, StoragePageCursorV2) {
-        let max_take = usize::from(limit.max(1)).min(out.len());
-        let (mut total, mut written) = (0u32, 0usize);
-        for idx in 0..CAP {
-            if !self.is_used(idx) || (!include_quarantined && self.is_quarantined_slot(idx)) {
-                continue;
-            }
-            let e = &self.entries[idx];
-            if e.parent_id != parent_id
-                || purpose_filter.is_some_and(|pf| pf != 0 && e.purpose_id != pf)
-            {
-                continue;
-            }
-            if total >= cursor && written < max_take {
-                out[written] = *e;
-                written += 1;
-            }
-            total = total.saturating_add(1);
-        }
-        let next_cursor = cursor.saturating_add(written as u32);
-        (
-            written,
-            StoragePageCursorV2 {
-                parent_id,
-                offset: cursor,
-                total_rows: total,
-                next_cursor,
-                limit: max_take as u16,
-                has_more: u8::from(next_cursor < total),
-                reserved0: 0,
-            },
-        )
-    }
-
-    /// Zero-recursion bounded-stack subtree byte aggregation (`storage.stat --tree`).
-    pub fn size_tree_for(&self, root_id: u64) -> Result<CatalogTreeSizeSummary, KernelErrorCode> {
-        let root_idx = self
-            .find_slot_by_id(root_id)
-            .ok_or(KernelErrorCode::ResourceNotFound)?;
-        let mut summary = CatalogTreeSizeSummary {
-            root_id,
-            ..Default::default()
-        };
-        let (mut queue, mut q_head, mut q_tail) = ([0u64; 32], 0usize, 1usize);
-        queue[0] = root_id;
-        let mut visited = [0u64; 2];
-        visited[root_idx >> 6] |= 1u64 << (root_idx & 63);
-
-        while q_head < q_tail {
-            let cur_id = queue[q_head];
-            q_head += 1;
-            let Some(c_idx) = self.find_slot_by_id(cur_id) else {
-                continue;
-            };
-            let e = &self.entries[c_idx];
-            summary.total_entries = summary.total_entries.saturating_add(1);
-            if self.is_quarantined_slot(c_idx) {
-                summary.quarantined_count = summary.quarantined_count.saturating_add(1);
-                continue;
-            }
-            summary.logical_bytes = summary.logical_bytes.saturating_add(e.logical_bytes);
-            if (e.flags & STORAGE_ENTRY_FLAG_PINNED_SNAPSHOT) != 0
-                || e.kind() == StorageEntryKind::Snapshot
-            {
-                summary.shared_snapshot_bytes = summary
-                    .shared_snapshot_bytes
-                    .saturating_add(e.physical_bytes);
-            } else {
-                summary.exclusive_physical_bytes = summary
-                    .exclusive_physical_bytes
-                    .saturating_add(e.physical_bytes);
-            }
-            if e.kind() == StorageEntryKind::Collection {
-                summary.collection_count = summary.collection_count.saturating_add(1);
-                let _ = Self::find_slot_matching(self.used_mask, |ci| {
-                    if self.entries[ci].parent_id == cur_id
-                        && (visited[ci >> 6] & (1u64 << (ci & 63))) == 0
-                        && q_tail < queue.len()
-                    {
-                        visited[ci >> 6] |= 1u64 << (ci & 63);
-                        queue[q_tail] = self.entries[ci].entry_id;
-                        q_tail += 1;
-                    }
-                    false
-                });
-            } else {
-                summary.object_count = summary.object_count.saturating_add(1);
-            }
-        }
-        Ok(summary)
     }
 }

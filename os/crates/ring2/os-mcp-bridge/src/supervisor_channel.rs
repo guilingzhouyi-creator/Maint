@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use os_wire_proto::{ApprovalDecisionV2, ApprovalRequestV2, ApprovalTransport, ProtoError};
+use os_wire_proto::{ApprovalDecision, ApprovalRequest, ApprovalTransport, ProtoError};
 
 /// Supervisor-side approval channel. Requests submitted by the bridge land in
 /// `pending_for_supervisor`; supervisor decisions arrive via `submit_decision` and are
@@ -14,9 +14,9 @@ use os_wire_proto::{ApprovalDecisionV2, ApprovalRequestV2, ApprovalTransport, Pr
 pub struct HostSupervisorChannel {
     connected: bool,
     approval_endpoint_badge: u64,
-    pending_for_supervisor: VecDeque<ApprovalRequestV2>,
-    supervisor_decisions: VecDeque<ApprovalDecisionV2>,
-    outbound_decisions: VecDeque<ApprovalDecisionV2>,
+    pending_for_supervisor: VecDeque<ApprovalRequest>,
+    supervisor_decisions: VecDeque<ApprovalDecision>,
+    outbound_decisions: VecDeque<ApprovalDecision>,
     max_queue: usize,
 }
 
@@ -45,13 +45,13 @@ impl HostSupervisorChannel {
     }
 
     /// Supervisor UI consumes the next pending approval request.
-    pub fn next_pending_request(&mut self) -> Option<ApprovalRequestV2> {
+    pub fn next_pending_request(&mut self) -> Option<ApprovalRequest> {
         self.pending_for_supervisor.pop_front()
     }
 
     /// Supervisor UI submits a decision on the approval channel (requires live channel +
     /// matching approver badge; agent callers cannot reach this method).
-    pub fn submit_decision(&mut self, decision: ApprovalDecisionV2) -> Result<(), ProtoError> {
+    pub fn submit_decision(&mut self, decision: ApprovalDecision) -> Result<(), ProtoError> {
         decision.validate()?;
         if !self.connected || self.approval_endpoint_badge == 0 {
             return Err(ProtoError::NotInitialized);
@@ -67,7 +67,7 @@ impl HostSupervisorChannel {
     }
 
     /// Drain decisions forwarded by the bridge to the kernel approval endpoint.
-    pub fn take_outbound_decisions(&mut self) -> Vec<ApprovalDecisionV2> {
+    pub fn take_outbound_decisions(&mut self) -> Vec<ApprovalDecision> {
         self.outbound_decisions.drain(..).collect()
     }
 
@@ -82,7 +82,7 @@ impl ApprovalTransport for HostSupervisorChannel {
         self.connected && self.approval_endpoint_badge != 0
     }
 
-    fn send_request(&mut self, request: &ApprovalRequestV2) -> Result<(), ProtoError> {
+    fn send_request(&mut self, request: &ApprovalRequest) -> Result<(), ProtoError> {
         request.validate()?;
         if !self.is_connected() {
             return Err(ProtoError::NotInitialized);
@@ -94,11 +94,11 @@ impl ApprovalTransport for HostSupervisorChannel {
         Ok(())
     }
 
-    fn poll_decision(&mut self) -> Result<Option<ApprovalDecisionV2>, ProtoError> {
+    fn poll_decision(&mut self) -> Result<Option<ApprovalDecision>, ProtoError> {
         Ok(self.supervisor_decisions.pop_front())
     }
 
-    fn send_decision(&mut self, decision: &ApprovalDecisionV2) -> Result<(), ProtoError> {
+    fn send_decision(&mut self, decision: &ApprovalDecision) -> Result<(), ProtoError> {
         decision.validate()?;
         if !self.is_connected() {
             return Err(ProtoError::NotInitialized);

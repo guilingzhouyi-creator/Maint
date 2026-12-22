@@ -14,7 +14,7 @@ pub use approval::{
     DEFAULT_APPROVAL_RETENTION_TICKS,
 };
 pub use gate::{
-    ChargeVector, GateRequest, KernelPermitV2, PermitPurpose, PermitReceipt, evaluate_and_mint,
+    ChargeVector, GateRequest, KernelPermit, PermitPurpose, PermitReceipt, evaluate_and_mint,
     unconsumed_permit_drops,
 };
 pub use receipt::{IdempotencyCheck, ReceiptEntry, ReceiptKey, ReceiptTable};

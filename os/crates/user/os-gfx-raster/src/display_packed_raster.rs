@@ -2,14 +2,14 @@
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, pre-encoded 21-color LUT, space fast-path).
 
 use os_abi::color_abi::{
-    CLIENT_COLOR_COUNT, ClientPaletteV2, ConsoleThemePreset, MIN_FG_BG_CONTRAST, PAL_BG,
+    CLIENT_COLOR_COUNT, ClientPalette, ConsoleThemePreset, MIN_FG_BG_CONTRAST, PAL_BG,
     PAL_CONTEXT_FG, PAL_CURSOR, PAL_FG, PAL_LIST_SEL_BG, rgb_manhattan_distance,
 };
 use os_abi::constants::{
     UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX, UI_PIXEL_FMT_BGRX8888, UI_PIXEL_FMT_RGBX8888,
 };
 use os_abi::display_abi::{PackedCell, PackedGridBandParams};
-use os_abi::display_geom::{DirtyRectV2, encode_pixel_v2};
+use os_abi::display_geom::{DirtyRect, encode_pixel};
 
 use crate::display_raster::write_glyph_row_8px;
 use crate::glyph_font::glyph_8x16_ref;
@@ -60,7 +60,7 @@ pub const CONTRAST_OK_MASK: [[u32; CLIENT_COLOR_COUNT]; 3] = {
 /// Band-level hoisted palette & contrast cache (computed once per band, shared by live & scrolled paths).
 #[derive(Debug, Clone, Copy)]
 pub struct BandPaletteCache {
-    pub theme: ClientPaletteV2,
+    pub theme: ClientPalette,
     pub pal_lut: [u32; CLIENT_COLOR_COUNT],
     pub contrast_mask: Option<[u32; CLIENT_COLOR_COUNT]>,
 }
@@ -77,7 +77,7 @@ const fn clamp_slot(slot: u8, fallback: u8) -> usize {
 impl BandPaletteCache {
     #[inline]
     #[must_use]
-    pub fn build(theme: ClientPaletteV2, pixel_format: u16) -> Self {
+    pub fn build(theme: ClientPalette, pixel_format: u16) -> Self {
         let std_preset = ConsoleThemePreset::from_u16(theme.preset_id)
             .filter(|&p| theme.colors == client_palette_by_preset(p).colors);
         let (pal_lut, contrast_mask) = match std_preset {
@@ -118,17 +118,17 @@ impl BandPaletteCache {
     }
 }
 
-/// Pre-encode all 21 [`ClientPaletteV2`] entries into native framebuffer pixels once per frame.
+/// Pre-encode all 21 [`ClientPalette`] entries into native framebuffer pixels once per frame.
 #[inline]
 #[must_use]
 pub const fn encode_palette_lut(
-    theme: ClientPaletteV2,
+    theme: ClientPalette,
     pixel_format: u16,
 ) -> [u32; CLIENT_COLOR_COUNT] {
     let mut lut = [0u32; CLIENT_COLOR_COUNT];
     let mut i = 0usize;
     while i < CLIENT_COLOR_COUNT {
-        lut[i] = encode_pixel_v2(theme.colors[i], pixel_format);
+        lut[i] = encode_pixel(theme.colors[i], pixel_format);
         i += 1;
     }
     lut
@@ -185,7 +185,7 @@ fn raster_glyph_clipped_band(
 pub fn rasterize_packed_grid_band(
     params: &PackedGridBandParams<'_>,
     pixels: &mut [u32],
-    out_rects: &mut [DirtyRectV2],
+    out_rects: &mut [DirtyRect],
 ) -> (usize, u64) {
     let pal_cache = BandPaletteCache::build(params.theme, params.pixel_format);
     rasterize_packed_grid_band_with_cache(params, &pal_cache, pixels, out_rects)
@@ -197,7 +197,7 @@ pub fn rasterize_packed_grid_band_with_cache(
     params: &PackedGridBandParams<'_>,
     pal_cache: &BandPaletteCache,
     pixels: &mut [u32],
-    out_rects: &mut [DirtyRectV2],
+    out_rects: &mut [DirtyRect],
 ) -> (usize, u64) {
     if params.cols == 0
         || params.visible_cols == 0
@@ -324,7 +324,7 @@ pub fn rasterize_packed_grid_band_with_cache(
                 }
             }
             if fb_w > 0 && clip_y1 > clip_y0 && rects_written < out_rects.len() {
-                out_rects[rects_written] = DirtyRectV2 {
+                out_rects[rects_written] = DirtyRect {
                     x: 0,
                     y: clip_y0 as u16,
                     width: fb_w as u16,
@@ -434,7 +434,7 @@ pub fn rasterize_packed_grid_band_with_cache(
         let rect_w = ((c1 - c0 + 1) * gw).min(fb_w.saturating_sub(usize::from(rect_x))) as u16;
         let rect_h = (clip_y1 - clip_y0) as u16;
         if rect_w > 0 && rect_h > 0 && rects_written < out_rects.len() {
-            out_rects[rects_written] = DirtyRectV2 {
+            out_rects[rects_written] = DirtyRect {
                 x: rect_x,
                 y: clip_y0 as u16,
                 width: rect_w,

@@ -2,7 +2,7 @@
 
 use super::KERN_IPC_MAX_WORDS;
 use os_abi::error::KernelErrorCode;
-use os_abi::ipc::IpcBufferDescV2;
+use os_abi::ipc::IpcBufferDesc;
 
 /// Fixed word+cap buffer exposed to a TCB (bounded writes only).
 #[derive(Debug, Clone)]
@@ -38,7 +38,7 @@ impl<const WORDS: usize> IpcBuffer<WORDS> {
         })
     }
 
-    pub fn from_desc(desc: &IpcBufferDescV2) -> Result<Self, KernelErrorCode> {
+    pub fn from_desc(desc: &IpcBufferDesc) -> Result<Self, KernelErrorCode> {
         desc.validate()?;
         if desc.buffer_bytes == 0 {
             return Err(KernelErrorCode::InvalidField);

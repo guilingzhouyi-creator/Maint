@@ -3,7 +3,7 @@
 
 use os_abi::constants::{KERN_CAP_RIGHT_READ, KERN_CAP_RIGHT_WRITE};
 use os_abi::error::KernelErrorCode;
-use os_abi::rescue_port::{RescueFrameV2, RescueOpcode, RescueTransportPort};
+use os_abi::rescue_port::{RescueFrame, RescueOpcode, RescueTransportPort};
 use os_native_runtime::{
     ApprovalGesture, DegradationLevel, DegradationSignals, FlatProvenanceGraph, FocusFreeWorkspace,
     GopRescueTransport, HygieneCheckId, HygieneReconciler, MemoryEntry, OperationIrLayer,
@@ -92,7 +92,7 @@ fn trusted_path_anti_enter_trap_focus_free_and_gop_rescue_frontend() {
     // GOP Rescue frontend implements arch-neutral RescueTransportPort.
     let mut gop = GopRescueTransport::new(1920, 1080);
     assert_eq!(gop.resolution(), (1920, 1080));
-    let frame = RescueFrameV2::empty(1, RescueOpcode::InspectHealth);
+    let frame = RescueFrame::empty(1, RescueOpcode::InspectHealth);
     let mut wire = [0u8; 64];
     let Ok(n) = frame.encode_into(&mut wire) else {
         std::process::exit(101);
@@ -100,7 +100,7 @@ fn trusted_path_anti_enter_trap_focus_free_and_gop_rescue_frontend() {
     gop.enqueue_user_frame(&wire[..n]);
     let mut rx = [0u8; 64];
     assert_eq!(gop.read_frame(&mut rx), Ok(Some(n)));
-    assert_eq!(RescueFrameV2::decode_from(&rx[..n]), Ok(frame));
+    assert_eq!(RescueFrame::decode_from(&rx[..n]), Ok(frame));
 }
 
 #[test]

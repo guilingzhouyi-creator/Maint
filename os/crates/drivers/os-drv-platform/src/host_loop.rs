@@ -8,8 +8,8 @@ use os_abi::driver_loop::{
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::fixed_ring::FixedRing;
-use os_abi::passthrough_abi::{DriverPassthroughGrantV2, PassthroughMode};
-use os_abi::procmgr_abi::HeartbeatFrameV2;
+use os_abi::passthrough_abi::{DriverPassthroughGrant, PassthroughMode};
+use os_abi::procmgr_abi::HeartbeatFrame;
 
 /// Open non-TCB firmware/platform operation ID (`1..=4` built-in; `>= EXT_BASE` extensible OEM ops).
 #[repr(transparent)]
@@ -62,7 +62,7 @@ impl FirmwarePlatformReq {
 pub struct PlatformDriverHost<const Q: usize = 16> {
     thermal_alert_threshold_mc: u32,
     max_capsule_bytes: u32,
-    passthrough_grant: Option<DriverPassthroughGrantV2>,
+    passthrough_grant: Option<DriverPassthroughGrant>,
     ctrl: DriverHostControlState,
     queue: FixedRing<FirmwarePlatformReq, Q>,
     in_flight: u16,
@@ -94,7 +94,7 @@ impl<const Q: usize> PlatformDriverHost<Q> {
     /// Attach a sealed Ring 0 P1/P2 mediated grant (explicitly rejects P0 raw doorbell passthrough).
     pub fn attach_passthrough_grant(
         &mut self,
-        grant: DriverPassthroughGrantV2,
+        grant: DriverPassthroughGrant,
     ) -> Result<(), KernelErrorCode> {
         grant.validate()?;
         let Some(mode) = PassthroughMode::from_u8(grant.mode) else {
@@ -162,7 +162,7 @@ impl<const Q: usize> PlatformDriverHost<Q> {
 
     #[inline(always)]
     #[must_use]
-    pub const fn last_heartbeat(&self) -> Option<HeartbeatFrameV2> {
+    pub const fn last_heartbeat(&self) -> Option<HeartbeatFrame> {
         self.ctrl.last_heartbeat()
     }
 }
@@ -253,7 +253,7 @@ impl<const Q: usize> DriverHostPort for PlatformDriverHost<Q> {
         self.in_flight = 0;
     }
 
-    fn emit_heartbeat(&mut self, frame: HeartbeatFrameV2) {
+    fn emit_heartbeat(&mut self, frame: HeartbeatFrame) {
         self.ctrl.emit_heartbeat(frame);
     }
 

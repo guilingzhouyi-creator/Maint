@@ -1,6 +1,6 @@
 //! Host contract tests for Stage Q4 LAPIC IPI encoding & dynamic `< 1 MiB` AP trampoline builder.
 
-use os_abi::boot::MemoryMapEntryV2;
+use os_abi::boot::MemoryMapEntry;
 use os_abi::codec::{read_u16_le, read_u32_le, read_u64_le};
 use os_abi::constants::{KERN_MEM_TYPE_RESERVED, KERN_MEM_TYPE_USABLE};
 use os_abi::error::KernelErrorCode;
@@ -30,8 +30,8 @@ fn lapic_ipi_kind_encodes_fixed_init_and_sipi_fail_closed() {
     );
 }
 
-fn sealed_mem_entry(base_phys: u64, len_bytes: u64, mem_type: u8) -> MemoryMapEntryV2 {
-    let raw = MemoryMapEntryV2 {
+fn sealed_mem_entry(base_phys: u64, len_bytes: u64, mem_type: u8) -> MemoryMapEntry {
+    let raw = MemoryMapEntry {
         base_phys,
         len_bytes,
         mem_type,
@@ -40,7 +40,7 @@ fn sealed_mem_entry(base_phys: u64, len_bytes: u64, mem_type: u8) -> MemoryMapEn
         entry_crc32c: 0,
         reserved1: [0u8; 24],
     };
-    MemoryMapEntryV2::from_le_bytes(&raw.to_le_bytes())
+    MemoryMapEntry::from_le_bytes(&raw.to_le_bytes())
 }
 
 #[test]

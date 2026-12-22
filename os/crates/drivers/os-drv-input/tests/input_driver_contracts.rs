@@ -4,7 +4,7 @@
 
 use os_abi::constants::{KEY_ENTER, KEY_UP, UI_INPUT_FLAG_PS2_LEGACY};
 use os_abi::driver_loop::{DriverControlCmd, DriverDomainLoop, DriverLoopState, DriverTickBudget};
-use os_abi::input_abi::{InputQueueGrantV2, KeyActionV2};
+use os_abi::input_abi::{InputQueueGrant, KeyAction};
 use os_drv_input::{
     InputClassManager, InputDriverHost, ScancodeSet1Fsm, VirtioInputEventRaw,
     default_input_match_rules,
@@ -26,9 +26,9 @@ fn input_scancode_virtio_and_driver_loop_contracts_hold() -> Result<(), String> 
     assert!(fsm.feed_byte(0xE0, 7, 3).is_none());
     let ev_up = fsm.feed_byte(0x48, 7, 4).ok_or("missing Up")?;
     assert_eq!(ev_up.keycode, KEY_UP);
-    assert_eq!(ev_up.action, KeyActionV2::Press as u8);
+    assert_eq!(ev_up.action, KeyAction::Press as u8);
 
-    // VirtIO-Input EV_KEY Enter maps to identical KeyEventV2.
+    // VirtIO-Input EV_KEY Enter maps to identical KeyEvent.
     let vev = fsm
         .feed_virtio_event(
             VirtioInputEventRaw {
@@ -45,7 +45,7 @@ fn input_scancode_virtio_and_driver_loop_contracts_hold() -> Result<(), String> 
     assert_eq!(vev.focus_generation, 9);
 
     // DriverDomainLoop + focus_gen flush + HotUnplug quarantine.
-    let grant = InputQueueGrantV2 {
+    let grant = InputQueueGrant {
         magic: 0,
         abi_version: 0,
         flags: UI_INPUT_FLAG_PS2_LEGACY,

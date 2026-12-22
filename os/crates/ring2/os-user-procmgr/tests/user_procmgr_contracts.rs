@@ -6,14 +6,14 @@ use os_abi::constants::{
     SVC_PRINCIPAL_HUMAN_CLI, SVC_TIER_T0_READ_ONLY, SVC_TIER_T1_REVERSIBLE, SVC_TIER_T2_ELEVATED,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::pipeline_abi::{UserJobStateV2, UserSessionScopeV2};
+use os_abi::pipeline_abi::{UserJobState, UserSessionScope};
 use os_user_procmgr::{
     JOB_FLAG_FORBID_FOREGROUND, SessionDrainReceipt, UserJobKind, UserJobSpawnSpec,
     UserProcBackendPort, UserProcessManager,
 };
 
-fn make_session(id: u32, badge: u64) -> UserSessionScopeV2 {
-    UserSessionScopeV2 {
+fn make_session(id: u32, badge: u64) -> UserSessionScope {
+    UserSessionScope {
         principal_kind: SVC_PRINCIPAL_HUMAN_CLI,
         max_tier: SVC_TIER_T1_REVERSIBLE,
         session_id: id,
@@ -24,7 +24,7 @@ fn make_session(id: u32, badge: u64) -> UserSessionScopeV2 {
         max_concurrent_jobs: 4,
         focus_window_id: 1,
         created_tick: 1,
-        ..UserSessionScopeV2::empty()
+        ..UserSessionScope::empty()
     }
     .seal()
 }
@@ -171,7 +171,7 @@ fn pipeline_job_group_interrupt_and_session_teardown_release_quotas() {
     assert_eq!(mgr.sessions().used_mem_pages(1), Some(0));
     assert_eq!(
         j1.ok().and_then(|id| mgr.job(id)).map(|r| r.state),
-        Some(UserJobStateV2::Cancelled)
+        Some(UserJobState::Cancelled)
     );
     let table = mgr.export_jobs_table(1);
     assert_eq!(table.row_count, 2);

@@ -3,7 +3,7 @@
 
 use os_abi::bitset_pool::{GenHandle, valid_mask_u64};
 use os_abi::device_abi::{
-    DeviceDescV2, DeviceLifecycleState, DriverBindPlanV2, DriverClassId, DriverMatchRuleV2,
+    DeviceDesc, DeviceLifecycleState, DriverBindPlan, DriverClassId, DriverMatchRule,
 };
 use os_abi::error::KernelErrorCode;
 
@@ -20,10 +20,10 @@ pub enum DevicePowerState {
 /// (hot occupancy/parent/power-state live solely in `DriverOrchestrator` SoA arrays/bitmasks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceSlotRecord {
-    pub device: DeviceDescV2,
+    pub device: DeviceDesc,
     pub state: DeviceLifecycleState,
-    pub matched_rule: Option<DriverMatchRuleV2>,
-    pub bind_plan: Option<DriverBindPlanV2>,
+    pub matched_rule: Option<DriverMatchRule>,
+    pub bind_plan: Option<DriverBindPlan>,
     pub proc_handle: Option<GenHandle>,
     pub policy_epoch: u64,
     pub fault_count: u16,
@@ -34,7 +34,7 @@ pub struct DeviceSlotRecord {
 impl DeviceSlotRecord {
     pub(crate) const fn empty() -> Self {
         Self {
-            device: DeviceDescV2::empty(),
+            device: DeviceDesc::empty(),
             state: DeviceLifecycleState::Discovered,
             matched_rule: None,
             bind_plan: None,
@@ -181,16 +181,16 @@ pub trait ClassManagerIpcTransport {
     fn rpc_build_bind_plan(
         &mut self,
         endpoint_slot: u32,
-        dev: &DeviceDescV2,
-        rule: &DriverMatchRuleV2,
-    ) -> Result<DriverBindPlanV2, KernelErrorCode>;
+        dev: &DeviceDesc,
+        rule: &DriverMatchRule,
+    ) -> Result<DriverBindPlan, KernelErrorCode>;
 
     fn rpc_on_bound(
         &mut self,
         endpoint_slot: u32,
         device_uid: u32,
         proc_handle: GenHandle,
-        channel: os_abi::service_channel::ServiceChannelDescV2,
+        channel: os_abi::service_channel::ServiceChannelDesc,
     ) -> Result<(), KernelErrorCode>;
 
     fn rpc_on_fault_or_unplug(
@@ -239,9 +239,9 @@ impl<T: ClassManagerIpcTransport> os_abi::device_abi::DriverClassManagerPort
 
     fn build_bind_plan(
         &mut self,
-        dev: &DeviceDescV2,
-        rule: &DriverMatchRuleV2,
-    ) -> Result<DriverBindPlanV2, KernelErrorCode> {
+        dev: &DeviceDesc,
+        rule: &DriverMatchRule,
+    ) -> Result<DriverBindPlan, KernelErrorCode> {
         self.transport
             .rpc_build_bind_plan(self.endpoint_slot, dev, rule)
     }
@@ -250,7 +250,7 @@ impl<T: ClassManagerIpcTransport> os_abi::device_abi::DriverClassManagerPort
         &mut self,
         device_uid: u32,
         proc_handle: GenHandle,
-        channel: os_abi::service_channel::ServiceChannelDescV2,
+        channel: os_abi::service_channel::ServiceChannelDesc,
     ) -> Result<(), KernelErrorCode> {
         self.transport
             .rpc_on_bound(self.endpoint_slot, device_uid, proc_handle, channel)

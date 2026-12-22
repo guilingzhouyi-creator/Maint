@@ -3,7 +3,7 @@
 //! All manifest flag bit positions are unified directly onto `os_abi::constants::RING0_MANIFEST_*`
 //! (single source of truth — zero divergence between ABI wire bits and TCB enforcement).
 
-use os_abi::bus_frame::OperationManifestV2;
+use os_abi::bus_frame::OperationManifest;
 use os_abi::codec::{crc32c_const, is_all_zero};
 use os_abi::constants::{
     ABI_MAX_CANONICAL_ARGS_BYTES, KERN_CAP_RIGHT_CONFIGURE, KERN_CAP_RIGHT_DELETE,
@@ -15,28 +15,28 @@ use os_abi::constants::{
 use os_abi::error::KernelErrorCode;
 
 #[must_use]
-pub const fn manifest_is_read_only(manifest: &OperationManifestV2) -> bool {
+pub const fn manifest_is_read_only(manifest: &OperationManifest) -> bool {
     (manifest.manifest_flags & SVC_MANIFEST_READ_ONLY) != 0
         || manifest.required_tier == SVC_TIER_T0_READ_ONLY
 }
 
 #[must_use]
-pub const fn manifest_is_destructive(manifest: &OperationManifestV2) -> bool {
+pub const fn manifest_is_destructive(manifest: &OperationManifest) -> bool {
     (manifest.manifest_flags & SVC_MANIFEST_DESTRUCTIVE) != 0
 }
 
 #[must_use]
-pub const fn manifest_requires_elicitation(manifest: &OperationManifestV2) -> bool {
+pub const fn manifest_requires_elicitation(manifest: &OperationManifest) -> bool {
     (manifest.manifest_flags & SVC_MANIFEST_REQUIRES_ELICITATION) != 0
 }
 
 #[must_use]
-pub const fn manifest_requires_gov_admin(manifest: &OperationManifestV2) -> bool {
+pub const fn manifest_requires_gov_admin(manifest: &OperationManifest) -> bool {
     (manifest.manifest_flags & SVC_MANIFEST_REQUIRES_GOV_ADMIN) != 0
 }
 
 #[must_use]
-pub const fn manifest_is_public_discovery(manifest: &OperationManifestV2) -> bool {
+pub const fn manifest_is_public_discovery(manifest: &OperationManifest) -> bool {
     manifest.required_tier == SVC_TIER_T0_READ_ONLY
         && (manifest.manifest_flags & SVC_MANIFEST_PUBLIC_DISCOVERY) != 0
 }
@@ -44,7 +44,7 @@ pub const fn manifest_is_public_discovery(manifest: &OperationManifestV2) -> boo
 /// Authoritative minimum capability rights required by the operation manifest (caller masks
 /// can only narrow rights, never relax this minimum).
 #[must_use]
-pub const fn manifest_required_cap_rights(manifest: &OperationManifestV2) -> u32 {
+pub const fn manifest_required_cap_rights(manifest: &OperationManifest) -> u32 {
     if manifest.required_tier == SVC_TIER_T0_READ_ONLY {
         return KERN_CAP_RIGHT_READ;
     }
@@ -61,13 +61,13 @@ pub const fn manifest_required_cap_rights(manifest: &OperationManifestV2) -> u32
 /// Static manifest lookup table bound at boot (no heap, linear bounded scan).
 #[derive(Debug, Clone, Copy)]
 pub struct ManifestTable<'a> {
-    entries: &'a [OperationManifestV2],
+    entries: &'a [OperationManifest],
 }
 
 impl<'a> ManifestTable<'a> {
     /// Validate every manifest at boot; any invalid, contradictory, subprocess-allowing, or
     /// duplicate `(domain_id, tool_id)` entry fails closed.
-    pub fn new(entries: &'a [OperationManifestV2]) -> Result<Self, KernelErrorCode> {
+    pub fn new(entries: &'a [OperationManifest]) -> Result<Self, KernelErrorCode> {
         for (idx, manifest) in entries.iter().enumerate() {
             manifest.validate()?;
             // Zero-PTY / No-Shell hard invariant: subprocess execution is forbidden in Ring 0.
@@ -124,7 +124,7 @@ impl<'a> ManifestTable<'a> {
         &self,
         domain_id: u16,
         tool_id: u32,
-    ) -> Result<&'a OperationManifestV2, KernelErrorCode> {
+    ) -> Result<&'a OperationManifest, KernelErrorCode> {
         for manifest in self.entries {
             if manifest.domain_id == domain_id && manifest.tool_id == tool_id {
                 return Ok(manifest);
@@ -141,7 +141,7 @@ pub const fn pack_manifest_key(domain_id: u16, op_id: u32) -> u64 {
     ((domain_id as u64) << 32) | (op_id as u64)
 }
 
-const fn validate_manifest_const(manifest: &OperationManifestV2) -> Result<(), KernelErrorCode> {
+const fn validate_manifest_const(manifest: &OperationManifest) -> Result<(), KernelErrorCode> {
     if manifest.tool_id == 0 || manifest.domain_id == 0 {
         return Err(KernelErrorCode::InvalidField);
     }
@@ -207,13 +207,13 @@ const fn fill_eytzinger<const N: usize>(
 pub struct ConstManifestIndex<const N: usize> {
     keys: [u64; N],
     idx_map: [u16; N],
-    manifests: [OperationManifestV2; N],
+    manifests: [OperationManifest; N],
 }
 
 impl<const N: usize> ConstManifestIndex<N> {
     /// Validate, sort, reject duplicates, and pack into 1-based Eytzinger layout at compile time.
     pub const fn from_entries(
-        mut entries: [OperationManifestV2; N],
+        mut entries: [OperationManifest; N],
     ) -> Result<Self, KernelErrorCode> {
         if N > u16::MAX as usize {
             return Err(KernelErrorCode::QuotaExceeded);
@@ -276,7 +276,7 @@ impl<const N: usize> ConstManifestIndex<N> {
 
     /// Expose the sorted manifest slice (for compatibility with slice-based `ManifestTable`).
     #[must_use]
-    pub const fn as_slice(&self) -> &[OperationManifestV2] {
+    pub const fn as_slice(&self) -> &[OperationManifest] {
         &self.manifests
     }
 
@@ -286,7 +286,7 @@ impl<const N: usize> ConstManifestIndex<N> {
         &self,
         domain_id: u16,
         op_id: u32,
-    ) -> Result<&OperationManifestV2, KernelErrorCode> {
+    ) -> Result<&OperationManifest, KernelErrorCode> {
         if N == 0 {
             return Err(KernelErrorCode::UnknownOpcode);
         }

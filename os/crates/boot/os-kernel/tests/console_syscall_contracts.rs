@@ -3,9 +3,9 @@
 //! `IdlChannelCall`, `UserWaitNotify`) including focus-generation anti-stale-Enter enforcement.
 
 use os_abi::arch_port::{ArchPort, AsidPoolId, FrameId, IommuDomainId, PagePerms, VSpaceId};
-use os_abi::boot::{BootRingTableV2, MemoryMapEntryV2};
-use os_abi::boot_info::KernelBootInfoV2;
-use os_abi::bus_frame::OperationManifestV2;
+use os_abi::boot::{BootRingTable, MemoryMapEntry};
+use os_abi::boot_info::KernelBootInfo;
+use os_abi::bus_frame::OperationManifest;
 use os_abi::codec::crc32c_abi;
 use os_abi::constants::{
     ABI_BOOT_MAGIC, ABI_PAGE_SHIFT_4K, ABI_VERSION, DOMAIN_CONSOLE, DOMAIN_DISPLAY, DOMAIN_INPUT,
@@ -16,13 +16,13 @@ use os_abi::constants::{
     OP_STORAGE_READ, SVC_MANIFEST_READ_ONLY, SVC_PRINCIPAL_AI_AGENT, SVC_PRINCIPAL_HUMAN_CLI,
     SVC_TIER_MAX, SVC_TIER_T0_READ_ONLY, UI_INPUT_FLAG_PS2_LEGACY, UI_PIXEL_FMT_BGRX8888,
 };
-use os_abi::display_abi::{DirtyRectV2, DisplaySurfaceGrantV2, SurfaceCommitReqV2};
+use os_abi::display_abi::{DirtyRect, DisplaySurfaceGrant, SurfaceCommitReq};
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlMessageHeaderV2, IdlPrimitiveType, IdlWireWriter};
-use os_abi::input_abi::{InputQueueGrantV2, KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2};
+use os_abi::idl::{IdlMessageHeader, IdlPrimitiveType, IdlWireWriter};
+use os_abi::input_abi::{InputQueueGrant, KeyAction, KeyCode, KeyEvent, KeyModifiers};
 use os_abi::native_bus::{ApprovalAuthority, FrontendKind, NativeCapRef, NativePrincipalRole};
-use os_abi::policy::{PrincipalCeilingV2, StaticNamespaceBindingV2, StaticUriPrefixV2};
-use os_abi::policy_desc::StaticPolicyDescV2;
+use os_abi::policy::{PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
+use os_abi::policy_desc::StaticPolicyDesc;
 use os_kernel::{
     InputQueueAction, KernelSyscallArgs, KernelSyscallResult, SurfaceCommitAction,
     dispatch_closed_syscall, dispatch_surface_input_syscall,
@@ -32,11 +32,11 @@ use os_tcb::cspace::{CapEntry, NO_CAP};
 use os_tcb::endpoint_ctx::{EndpointRole, RegisteredEndpoint};
 use os_tcb::objects::{DisplaySurfaceTable, InputFocusRouter};
 
-fn prefix(s: &str) -> StaticUriPrefixV2 {
+fn prefix(s: &str) -> StaticUriPrefix {
     let mut bytes = [0u8; 64];
     let n = s.len().min(64);
     bytes[..n].copy_from_slice(&s.as_bytes()[..n]);
-    StaticUriPrefixV2 {
+    StaticUriPrefix {
         len: n as u16,
         bytes,
     }
@@ -118,7 +118,7 @@ impl ArchPort for TestArch {
 }
 
 fn boot_state() -> Result<KernelState<TestArch, 32, 32, 8>, KernelErrorCode> {
-    let mut desc = StaticPolicyDescV2::zeroed();
+    let mut desc = StaticPolicyDesc::zeroed();
     desc.profile_id[..4].copy_from_slice(b"test");
     desc.profile_id_len = 4;
     desc.protected_count = 1;
@@ -126,7 +126,7 @@ fn boot_state() -> Result<KernelState<TestArch, 32, 32, 8>, KernelErrorCode> {
     desc.allowed_count = 1;
     desc.allowed_mutation_prefixes[0] = prefix("kern.storage://pool");
     desc.binding_count = 1;
-    desc.bindings[0] = StaticNamespaceBindingV2 {
+    desc.bindings[0] = StaticNamespaceBinding {
         mount_prefix: prefix("kern.storage://pool"),
         provider_scheme: prefix("kern.storage://"),
         target_root: prefix("kern.storage://pool"),
@@ -139,7 +139,7 @@ fn boot_state() -> Result<KernelState<TestArch, 32, 32, 8>, KernelErrorCode> {
         .into_iter()
         .enumerate()
     {
-        desc.ceilings[idx] = PrincipalCeilingV2 {
+        desc.ceilings[idx] = PrincipalCeiling {
             kind,
             max_tier: SVC_TIER_MAX,
             require_elicitation_for_t2: 1,
@@ -151,7 +151,7 @@ fn boot_state() -> Result<KernelState<TestArch, 32, 32, 8>, KernelErrorCode> {
             reserved: 0,
         };
     }
-    let boot = KernelBootInfoV2 {
+    let boot = KernelBootInfo {
         magic: ABI_BOOT_MAGIC,
         abi_version: ABI_VERSION,
         arch_id: KERN_ARCH_X86_64,
@@ -177,8 +177,8 @@ fn boot_state() -> Result<KernelState<TestArch, 32, 32, 8>, KernelErrorCode> {
             0xF0, 0x0F, 0x13, 0x27, 0x3B, 0x4F, 0x53, 0x67, 0x7B, 0x8F, 0x91, 0xA5, 0xB9, 0xCD,
             0xE1, 0xF5, 0x09, 0x1D,
         ],
-        mem_map_entry_size: core::mem::size_of::<MemoryMapEntryV2>() as u16,
-        boot_ring_entry_size: core::mem::size_of::<BootRingTableV2>() as u16,
+        mem_map_entry_size: core::mem::size_of::<MemoryMapEntry>() as u16,
+        boot_ring_entry_size: core::mem::size_of::<BootRingTable>() as u16,
         reserved1: 0,
         kernel_cmd_ring_phys: 0,
         kernel_cmd_ring_len: 0,
@@ -191,9 +191,9 @@ fn boot_state() -> Result<KernelState<TestArch, 32, 32, 8>, KernelErrorCode> {
         reserved4: 0,
     }
     .seal_const();
-    static MANIFESTS: std::sync::OnceLock<[OperationManifestV2; 1]> = std::sync::OnceLock::new();
+    static MANIFESTS: std::sync::OnceLock<[OperationManifest; 1]> = std::sync::OnceLock::new();
     let manifests = MANIFESTS.get_or_init(|| {
-        let mut m = OperationManifestV2 {
+        let mut m = OperationManifest {
             tool_id: OP_STORAGE_READ,
             domain_id: DOMAIN_STORAGE,
             required_tier: SVC_TIER_T0_READ_ONLY,
@@ -268,7 +268,7 @@ fn syscalls_21_to_24_enforce_caps_focus_gen_and_idl_handles() -> Result<(), Kern
     // 21 = SurfaceCommitOp
     let mut surfaces: DisplaySurfaceTable<4> = DisplaySurfaceTable::new();
     let mut input: InputFocusRouter<64> = InputFocusRouter::new();
-    let grant = DisplaySurfaceGrantV2 {
+    let grant = DisplaySurfaceGrant {
         magic: 0,
         abi_version: 0,
         pixel_format: UI_PIXEL_FMT_BGRX8888,
@@ -293,14 +293,14 @@ fn syscalls_21_to_24_enforce_caps_focus_gen_and_idl_handles() -> Result<(), Kern
         &mut input,
         KernelSyscallArgs::SurfaceCommitOp(SurfaceCommitAction::BindSurface(&grant)),
     )?;
-    let mut rects = [DirtyRectV2::default(); 16];
-    rects[0] = DirtyRectV2 {
+    let mut rects = [DirtyRect::default(); 16];
+    rects[0] = DirtyRect {
         x: 0,
         y: 0,
         width: 128,
         height: 16,
     };
-    let req = SurfaceCommitReqV2 {
+    let req = SurfaceCommitReq {
         surface_cap_slot: surf_cap.cap_id,
         surface_cap_gen: surf_cap.generation,
         frame_seq: 1,
@@ -325,7 +325,7 @@ fn syscalls_21_to_24_enforce_caps_focus_gen_and_idl_handles() -> Result<(), Kern
     );
 
     // 22 = InputQueueOp: verify stale Enter is flushed on Approval Modal focus switch!
-    let igrant = InputQueueGrantV2 {
+    let igrant = InputQueueGrant {
         magic: 0,
         abi_version: 0,
         flags: UI_INPUT_FLAG_PS2_LEGACY,
@@ -351,10 +351,10 @@ fn syscalls_21_to_24_enforce_caps_focus_gen_and_idl_handles() -> Result<(), Kern
             initial_focus_domain: u32::from(DOMAIN_CONSOLE),
         }),
     )?;
-    input.push_event(KeyEventV2::new(
-        KeyCodeV2(KEY_ENTER),
-        KeyActionV2::Press,
-        KeyModifiersV2(0),
+    input.push_event(KeyEvent::new(
+        KeyCode(KEY_ENTER),
+        KeyAction::Press,
+        KeyModifiers(0),
         b'\n' as u32,
         1,
         100,
@@ -369,7 +369,7 @@ fn syscalls_21_to_24_enforce_caps_focus_gen_and_idl_handles() -> Result<(), Kern
         }),
     )?;
     assert_eq!(modal_res, KernelSyscallResult::Count(2));
-    let mut polled = [KeyEventV2::empty(); 4];
+    let mut polled = [KeyEvent::empty(); 4];
     let poll_res = dispatch_surface_input_syscall(
         &state,
         &mut surfaces,
@@ -402,7 +402,7 @@ fn syscalls_21_to_24_enforce_caps_focus_gen_and_idl_handles() -> Result<(), Kern
     writer.write_cap_handle(2, cap_ref)?;
     let plen = writer.bytes_written();
     let handles = [writer.handles()[0]];
-    let hdr = IdlMessageHeaderV2 {
+    let hdr = IdlMessageHeader {
         magic: 0,
         abi_version: 0,
         flags: IDL_MSG_FLAG_REQUEST,

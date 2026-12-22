@@ -27,9 +27,9 @@ pub const KERN_BOOT_FLAG_ZERO_ON_ALLOC: u64 = 1 << 2;
 pub const KERN_BOOT_FLAG_SELFCHECK_EXIT: u64 = 1 << 3;
 /// Enter live dual-channel interactive console (COM1 + UEFI GOP graphical terminal).
 pub const KERN_BOOT_FLAG_INTERACTIVE_CONSOLE: u64 = 1 << 4;
-/// Indicates a verified `BootFramebufferDescV2` is attached at `framebuffer_desc_phys`.
+/// Indicates a verified `BootFramebufferDesc` is attached at `framebuffer_desc_phys`.
 pub const KERN_BOOT_FLAG_HAS_FRAMEBUFFER: u64 = 1 << 5;
-/// Indicates a measured CPL3 init console (`InitUserProcessDescV2`) is attached at `init_bundle_phys`.
+/// Indicates a measured CPL3 init console (`InitUserProcessDesc`) is attached at `init_bundle_phys`.
 pub const KERN_BOOT_FLAG_HAS_INIT_CONSOLE: u64 = 1 << 6;
 /// Indicates a measured Ring 1 CPL3 system daemon (`\EFI\OS\SYSD.ELF`) is attached at `KERN_BOOT_INFO_SYSD_OFF`.
 pub const KERN_BOOT_FLAG_HAS_SYSD: u64 = 1 << 7;
@@ -108,20 +108,35 @@ pub const KERN_DRV_BLK_BAR_VA: u64 = 0x0000_0080_00A0_0000;
 /// Ring 0-granted 8 KiB RW+NX DMA Split-Virtqueue + bounce pages mapped ONLY into `BLKDRV.ELF`.
 pub const KERN_DRV_BLK_DMA_VA: u64 = 0x0000_0080_00B0_0000;
 
+/// Lower-half isolated CPL3 input driver layout (`\EFI\OS\INPUTDRV.ELF`, `CR3 #5 / ASID=5`).
+pub const KERN_DRV_INPUT_BASE_VA: u64 = 0x0000_0080_00C0_0000;
+pub const KERN_DRV_INPUT_MAX_IMAGE_BYTES: usize = 128 * 1024;
+pub const KERN_DRV_INPUT_STACK_GUARD_VA: u64 = 0x0000_0080_00C4_0000;
+pub const KERN_DRV_INPUT_STACK_BASE_VA: u64 = 0x0000_0080_00C4_1000;
+pub const KERN_DRV_INPUT_STACK_PAGES: usize = 4;
+pub const KERN_DRV_INPUT_STACK_TOP_VA: u64 =
+    KERN_DRV_INPUT_STACK_BASE_VA + (KERN_DRV_INPUT_STACK_PAGES as u64 * ABI_PAGE_BYTES_U64) - 16;
+/// Dedicated 4 KiB SHM portal mapped ONLY into Ring 0/1 and `INPUTDRV.ELF` (unmapped in Ring 2).
+pub const KERN_DRV_INPUT_SHM_VA: u64 = 0x0000_0080_00D0_0000;
+
 pub const KERN_USER_CONSOLE_SHM_VA: u64 = 0x0000_0080_0100_0000;
 /// Page 0 (`0x0000..0x1000`, Domain A: R0 RW | R1 RO | R2 RO).
 pub const KERN_CONSOLE_SHM_FAST_STATUS_OFF: usize = 128;
 pub const KERN_CONSOLE_SHM_LIVE_TELEM_OFF: usize = 256;
+/// Live Ring 0 process snapshot table (576 B @ Page 0 `512..1088`, R0 RW | R1 RO | R2 RO).
+pub const KERN_CONSOLE_SHM_PROC_TABLE_OFF: usize = 512;
+/// Structured offline/online rescue diagnostic ring (576 B @ Page 0 `1088..1664`, R0 RW | R1 RO | R2 RO).
+pub const KERN_CONSOLE_SHM_RESCUE_DIAG_OFF: usize = 1_088;
 /// Page 1 (`0x1000..0x2000`, Domain B: R0 RW | R1 RW | R2 UNMAPPED).
 pub const KERN_CONSOLE_SHM_PEER_OFF: usize = 4_096;
 pub const KERN_CONSOLE_SHM_UPCALL_RING_OFF: usize = 4_224;
 pub const KERN_CONSOLE_SHM_UPCALL_SLOTS: usize = 16;
-/// Ring 1 -> Ring 0 compositor `SurfaceLeaseSyncSlotV2` (256 B @ Page 1 `6144..6400`, R2 UNMAPPED).
+/// Ring 1 -> Ring 0 compositor `SurfaceLeaseSyncSlot` (256 B @ Page 1 `6144..6400`, R2 UNMAPPED).
 pub const KERN_CONSOLE_SHM_SURFACE_LEASES_OFF: usize = 6_144;
-/// Page 2 (`0x2000..0x3000`, Domain C1: R0 RW | R1 RO | R2 RO) — KeyEventV2 + PointerEventV2 SPSC rings.
+/// Page 2 (`0x2000..0x3000`, Domain C1: R0 RW | R1 RO | R2 RO) — KeyEvent + PointerEvent SPSC rings.
 pub const KERN_CONSOLE_SHM_INPUT_RING_OFF: u32 = 8_192;
 pub const KERN_CONSOLE_SHM_INPUT_SLOTS: u16 = 64;
-/// PointerRing producer head + 32 x 32 B `PointerEventV2` slots inside Page 2 free tail (0 extra RAM!).
+/// PointerRing producer head + 32 x 32 B `PointerEvent` slots inside Page 2 free tail (0 extra RAM!).
 pub const KERN_CONSOLE_SHM_POINTER_RING_OFF: usize = 8_192 + 2_304;
 pub const KERN_CONSOLE_SHM_POINTER_SLOTS: usize = 32;
 /// Page 3 (`0x3000..0x4000`, Domain C2: R0 RW | R1 RW | R2 RW) — cons_tails + Heartbeat + DirtyBatch.
@@ -135,7 +150,7 @@ pub const KERN_CONSOLE_SHM_IDL_REQ_OFF: u32 = 16_384;
 /// Pages 5..15 (`0x5000..0x10000`, Domain D: R0 RW | R1 RW | R2 RO) — Reply + WatchRing + Catalog + Locale.
 pub const KERN_CONSOLE_SHM_IDL_REP_OFF: u32 = 20_480;
 pub const KERN_CONSOLE_SHM_IPC_REPLY_OFF: usize = 20_480;
-/// Lock-free Ring 1 -> Ring 2 broadcast `StorageWatchRingV2` (576 B in Page 5 free tail `23680..24256`, +0 B RAM).
+/// Lock-free Ring 1 -> Ring 2 broadcast `StorageWatchRing` (576 B in Page 5 free tail `23680..24256`, +0 B RAM).
 pub const KERN_CONSOLE_SHM_STORAGE_WATCH_OFF: usize = 23_680;
 pub const KERN_CONSOLE_SHM_STORAGE_WATCH_SLOTS: usize = 16;
 pub const KERN_CONSOLE_SHM_TYPED_TABLE_OFF: usize = 24_576;

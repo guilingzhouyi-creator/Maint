@@ -4,14 +4,14 @@
 //! keeping 100% of table checksum validation and dispatch pure safe Rust (`PhysMemReader`).
 
 use os_abi::boot_handoff::{validate_acpi_rsdp_v2, validate_acpi_sdt_table};
-use os_abi::codec::{read_u32_le, read_u64_le};
+use os_abi::codec::{read_u16_le, read_u32_le, read_u64_le};
 use os_abi::constants::{
     ACPI_SDT_HEADER_BYTES, ACPI_SIG_DMAR, ACPI_SIG_FADT, ACPI_SIG_HPET, ACPI_SIG_MADT,
     ACPI_SIG_MCFG, ACPI_SIG_SRAT, ACPI_SIG_XSDT,
 };
 
 use super::firmware::{FadtInfo, HpetInfo, parse_fadt, parse_hpet};
-use super::tables::{DmarInfo, McfgSegment, parse_dmar, parse_madt, parse_mcfg};
+use super::tables::{DmarDrhdUnit, DmarInfo, McfgSegment, parse_dmar, parse_madt, parse_mcfg};
 
 const MAX_ACPI_TABLE_BYTES: usize = 4096;
 const MAX_XSDT_BYTES: usize = 1024;
@@ -45,27 +45,29 @@ impl HhdmPhysReader {
             max_phys_excl,
         }
     }
+
+    #[cold]
+    fn slice(&self, phys: u64, len: usize) -> Option<&[u8]> {
+        if len == 0 || phys < MIN_VALID_PHYS_ADDR {
+            return None;
+        }
+        let end = phys.checked_add(len as u64)?;
+        if end > self.max_phys_excl {
+            return None;
+        }
+        let va = self.hhdm_offset.checked_add(phys)?;
+        // SAFETY: `HhdmPhysReader::new` guarantees `[hhdm_offset + 4096, hhdm_offset + max_phys_excl)`
+        // is mapped readable; `phys >= 4096` and `end <= max_phys_excl` prevent null/overflow reads.
+        Some(unsafe { core::slice::from_raw_parts(va as *const u8, len) })
+    }
 }
 
 impl PhysMemReader for HhdmPhysReader {
     fn read_bytes(&self, phys: u64, dst: &mut [u8]) -> bool {
-        if dst.is_empty() || phys < MIN_VALID_PHYS_ADDR {
-            return false;
-        }
-        let Some(end) = phys.checked_add(dst.len() as u64) else {
+        let Some(src) = self.slice(phys, dst.len()) else {
             return false;
         };
-        if end > self.max_phys_excl {
-            return false;
-        }
-        let Some(va) = self.hhdm_offset.checked_add(phys) else {
-            return false;
-        };
-        // SAFETY: `HhdmPhysReader::new` guarantees `[hhdm_offset + 4096, hhdm_offset + max_phys_excl)`
-        // is mapped readable; `phys >= 4096` and `end <= max_phys_excl` prevent null/overflow reads.
-        unsafe {
-            core::ptr::copy_nonoverlapping(va as *const u8, dst.as_mut_ptr(), dst.len());
-        }
+        dst.copy_from_slice(src);
         true
     }
 }
@@ -250,7 +252,102 @@ pub unsafe fn discover_acpi_tables_hhdm(
     discover_acpi_tables(&reader, rsdp_phys)
 }
 
-/// Compact Ring 0 boot HHDM walker parsing `MADT`, `MCFG`, `DMAR`, and `SRAT` (skips FADT/HPET).
+#[cold]
+fn parse_boot_sdt_inplace(report: &mut AcpiDiscoveryReport, raw: &[u8]) {
+    if raw.len() < ACPI_SDT_HEADER_BYTES {
+        return;
+    }
+    let sig = [raw[0], raw[1], raw[2], raw[3]];
+    if validate_acpi_sdt_table(raw, &sig).is_err() {
+        return;
+    }
+    let ok = if sig == *ACPI_SIG_MADT && raw.len() >= ACPI_SDT_HEADER_BYTES + 8 {
+        report.lapic_phys_base = u64::from(read_u32_le(raw, ACPI_SDT_HEADER_BYTES));
+        let mut off = ACPI_SDT_HEADER_BYTES + 8;
+        let mut cnt = 0usize;
+        while off + 2 <= raw.len() {
+            let ty = raw[off];
+            let rl = usize::from(raw[off + 1]);
+            if rl < 2 || off + rl > raw.len() {
+                return;
+            }
+            if ty == 0 && rl >= 8 && (read_u32_le(raw, off + 4) & 1) != 0 && cnt < 8 {
+                report.lapic_ids[cnt] = u32::from(raw[off + 3]);
+                cnt += 1;
+            } else if ty == 5 && rl >= 12 {
+                report.lapic_phys_base = read_u64_le(raw, off + 4);
+            } else if ty == 9 && rl >= 16 && (read_u32_le(raw, off + 8) & 1) != 0 && cnt < 8 {
+                report.lapic_ids[cnt] = read_u32_le(raw, off + 4);
+                cnt += 1;
+                report.x2apic_present = true;
+            }
+            off += rl;
+        }
+        report.lapic_count = cnt as u16;
+        true
+    } else if sig == *ACPI_SIG_MCFG && raw.len() >= ACPI_SDT_HEADER_BYTES + 8 {
+        let mut off = ACPI_SDT_HEADER_BYTES + 8;
+        while off + 16 <= raw.len() && report.mcfg_count < report.mcfg_segments.len() {
+            let base = read_u64_le(raw, off);
+            let sb = raw[off + 10];
+            let eb = raw[off + 11];
+            if base == 0 || eb < sb {
+                return;
+            }
+            report.mcfg_segments[report.mcfg_count] = McfgSegment {
+                ecam_base_phys: base,
+                segment_group: read_u16_le(raw, off + 8),
+                start_bus: sb,
+                end_bus: eb,
+            };
+            report.mcfg_count += 1;
+            off += 16;
+        }
+        true
+    } else if sig == *ACPI_SIG_DMAR && raw.len() >= ACPI_SDT_HEADER_BYTES + 12 {
+        let mut dmar = DmarInfo {
+            host_addr_width_bits: raw[ACPI_SDT_HEADER_BYTES].saturating_add(1),
+            flags: raw[ACPI_SDT_HEADER_BYTES + 1],
+            units: [DmarDrhdUnit::default(); 8],
+            unit_count: 0,
+        };
+        let mut off = ACPI_SDT_HEADER_BYTES + 12;
+        while off + 4 <= raw.len() {
+            let ty = read_u16_le(raw, off);
+            let rl = usize::from(read_u16_le(raw, off + 2));
+            if rl < 4 || off + rl > raw.len() {
+                return;
+            }
+            if ty == 0 && rl >= 16 && dmar.unit_count < 8 {
+                let reg = read_u64_le(raw, off + 8);
+                if reg == 0 || !reg.is_multiple_of(4096) {
+                    return;
+                }
+                dmar.units[dmar.unit_count] = DmarDrhdUnit {
+                    flags: raw[off + 4],
+                    segment: read_u16_le(raw, off + 6),
+                    register_base_phys: reg,
+                };
+                dmar.unit_count += 1;
+            }
+            off += rl;
+        }
+        report.dmar_present = true;
+        report.dmar_info = Some(dmar);
+        true
+    } else if sig == *ACPI_SIG_SRAT {
+        report.srat_present = true;
+        true
+    } else {
+        false
+    };
+    if ok {
+        report.tables_verified = report.tables_verified.saturating_add(1);
+    }
+}
+
+/// Compact zero-copy Ring 0 boot HHDM walker parsing `MADT`, `MCFG`, `DMAR`, and `SRAT`
+/// directly into `AcpiDiscoveryReport` (zero intermediate `MadtInfo` / 5 KiB stack copies).
 ///
 /// # Safety
 /// Caller guarantees `[hhdm_offset + 4096, hhdm_offset + max_phys_excl)` is HHDM-mapped readable.
@@ -263,7 +360,45 @@ pub unsafe fn discover_acpi_boot_tables_hhdm(
     hhdm_offset: u64,
     max_phys_excl: u64,
 ) -> AcpiDiscoveryReport {
+    let mut report = AcpiDiscoveryReport::empty();
     // SAFETY: Caller guarantees HHDM mapping over `[4096, max_phys_excl)`.
     let reader = unsafe { HhdmPhysReader::new(hhdm_offset, max_phys_excl) };
-    discover_acpi_tables_mode::<HhdmPhysReader, false>(&reader, rsdp_phys)
+    let Some(rsdp) = reader.slice(rsdp_phys, 36) else {
+        return report;
+    };
+    let Ok(xsdt_phys) = validate_acpi_rsdp_v2(rsdp) else {
+        return report;
+    };
+    report.rsdp_valid = true;
+    let Some(xsdt_hdr) = reader.slice(xsdt_phys, ACPI_SDT_HEADER_BYTES) else {
+        return report;
+    };
+    let xsdt_len = read_u32_le(xsdt_hdr, 4) as usize;
+    if !(ACPI_SDT_HEADER_BYTES..=MAX_XSDT_BYTES).contains(&xsdt_len) {
+        return report;
+    }
+    let Some(xsdt) = reader.slice(xsdt_phys, xsdt_len) else {
+        return report;
+    };
+    if validate_acpi_sdt_table(xsdt, ACPI_SIG_XSDT).is_err() {
+        return report;
+    }
+    report.xsdt_valid = true;
+    report.tables_verified = 1;
+    let mut off = ACPI_SDT_HEADER_BYTES;
+    while off + 8 <= xsdt_len {
+        let entry_phys = read_u64_le(xsdt, off);
+        off += 8;
+        let Some(hdr) = reader.slice(entry_phys, ACPI_SDT_HEADER_BYTES) else {
+            continue;
+        };
+        let len = read_u32_le(hdr, 4) as usize;
+        if !(ACPI_SDT_HEADER_BYTES..=MAX_ACPI_TABLE_BYTES).contains(&len) {
+            continue;
+        }
+        if let Some(raw) = reader.slice(entry_phys, len) {
+            parse_boot_sdt_inplace(&mut report, raw);
+        }
+    }
+    report
 }

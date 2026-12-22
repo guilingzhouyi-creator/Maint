@@ -69,7 +69,7 @@ fn two_phase_reserve_commit_cow_shared_and_reclaim_contracts() {
     let Ok(sh_v1) = ctrl.attach_shared_vma(sh, 10, 0x30_0000, ro) else {
         std::process::exit(101);
     };
-    let Ok(sh_v2) = ctrl.attach_shared_vma(sh, 20, 0x30_0000, ro) else {
+    let Ok(sh) = ctrl.attach_shared_vma(sh, 20, 0x30_0000, ro) else {
         std::process::exit(101);
     };
     // Still only 16 shared pages globally; domain 20 private_committed remains 0!
@@ -83,12 +83,12 @@ fn two_phase_reserve_commit_cow_shared_and_reclaim_contracts() {
         Some(16)
     );
 
-    // Release domain 10: shared backing stays alive because domain 20 still holds `sh_v2`!
+    // Release domain 10: shared backing stays alive because domain 20 still holds `sh`!
     assert!(ctrl.release_vma(sh_v1).is_ok());
     assert!(ctrl.release_domain_all(10).is_ok());
     assert_eq!(ctrl.snapshot_accounting().total_shared_pages, 16);
     // Releasing domain 20 drops last shared ref -> 100% physical conservation!
-    assert_eq!(ctrl.release_vma(sh_v2), Ok(16));
+    assert_eq!(ctrl.release_vma(sh), Ok(16));
     assert!(ctrl.release_domain_all(20).is_ok());
     let snap = ctrl.snapshot_accounting();
     assert!(snap.is_conserved());

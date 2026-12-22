@@ -7,18 +7,18 @@ use os_abi::constants::{
     SVC_COMPAT_TPM2_TIS, SVC_MATCH_BUS, SVC_MATCH_COMPAT_HASH,
 };
 use os_abi::device_abi::{
-    DeviceDescV2, DriverBindPlanV2, DriverClassId, DriverClassManagerPort, DriverMatchRuleV2,
+    DeviceDesc, DriverBindPlan, DriverClassId, DriverClassManagerPort, DriverMatchRule,
 };
 use os_abi::driver_ports::{BoundDeviceTable, ClassBindProfile, DriverIdAllocator};
 use os_abi::error::KernelErrorCode;
-use os_abi::service_channel::ServiceChannelDescV2;
+use os_abi::service_channel::ServiceChannelDesc;
 use os_abi::thread_abi::TaskPlacementClass;
 
 /// Declarative match rules for non-TCB firmware nodes projected onto `BusKind::FIRMWARE_TABLE`.
 #[must_use]
-pub const fn default_fw_platform_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 3] {
+pub const fn default_fw_platform_match_rules(image_hash_prefix: u64) -> [DriverMatchRule; 3] {
     [
-        DriverMatchRuleV2 {
+        DriverMatchRule {
             rule_id: 3001,
             class_id: DRV_CLASS_FIRMWARE_PLATFORM,
             bus_kind: BUS_KIND_FIRMWARE_TABLE,
@@ -28,10 +28,10 @@ pub const fn default_fw_platform_match_rules(image_hash_prefix: u64) -> [DriverM
             priority: 120,
             max_dma_budget_mb: 0,
             service_id_hint: 1000,
-            ..DriverMatchRuleV2::empty()
+            ..DriverMatchRule::empty()
         }
         .seal(),
-        DriverMatchRuleV2 {
+        DriverMatchRule {
             rule_id: 3002,
             class_id: DRV_CLASS_FIRMWARE_PLATFORM,
             bus_kind: BUS_KIND_FIRMWARE_TABLE,
@@ -41,10 +41,10 @@ pub const fn default_fw_platform_match_rules(image_hash_prefix: u64) -> [DriverM
             priority: 110,
             max_dma_budget_mb: 0,
             service_id_hint: 1001,
-            ..DriverMatchRuleV2::empty()
+            ..DriverMatchRule::empty()
         }
         .seal(),
-        DriverMatchRuleV2 {
+        DriverMatchRule {
             rule_id: 3003,
             class_id: DRV_CLASS_FIRMWARE_PLATFORM,
             bus_kind: BUS_KIND_FIRMWARE_TABLE,
@@ -53,7 +53,7 @@ pub const fn default_fw_platform_match_rules(image_hash_prefix: u64) -> [DriverM
             priority: 60,
             max_dma_budget_mb: 0,
             service_id_hint: 1002,
-            ..DriverMatchRuleV2::empty()
+            ..DriverMatchRule::empty()
         }
         .seal(),
     ]
@@ -103,7 +103,7 @@ impl<const MAX_DEVS: usize> PlatformClassManager<MAX_DEVS> {
     }
 
     #[must_use]
-    pub fn channel_for(&self, device_uid: u32) -> Option<(u16, GenHandle, ServiceChannelDescV2)> {
+    pub fn channel_for(&self, device_uid: u32) -> Option<(u16, GenHandle, ServiceChannelDesc)> {
         self.bound.get(device_uid)
     }
 }
@@ -128,9 +128,9 @@ impl<const MAX_DEVS: usize> DriverClassManagerPort for PlatformClassManager<MAX_
 
     fn build_bind_plan(
         &mut self,
-        dev: &DeviceDescV2,
-        rule: &DriverMatchRuleV2,
-    ) -> Result<DriverBindPlanV2, KernelErrorCode> {
+        dev: &DeviceDesc,
+        rule: &DriverMatchRule,
+    ) -> Result<DriverBindPlan, KernelErrorCode> {
         // Least privilege: firmware/platform drivers run on E-cores with ZERO DMA & ZERO PASID.
         self.id_alloc
             .build_standard_bind_plan(&PLATFORM_BIND_PROFILE, dev, rule, 0)
@@ -140,7 +140,7 @@ impl<const MAX_DEVS: usize> DriverClassManagerPort for PlatformClassManager<MAX_
         &mut self,
         device_uid: u32,
         proc_handle: GenHandle,
-        channel: ServiceChannelDescV2,
+        channel: ServiceChannelDesc,
     ) -> Result<(), KernelErrorCode> {
         let kind_hint = (device_uid & 0xFFFF) as u16;
         let _ = self

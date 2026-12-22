@@ -1,0 +1,410 @@
+//! Scrollback navigation, pixel-exact right-margin scrollbar metrics, and band-staged
+//! history/live viewport rasterization for [`InteractiveConsole`] (`<= 450` lines, 0 heap).
+
+use os_abi::color_abi::PAL_BG;
+use os_abi::display_abi::PackedCell;
+use os_abi::pipe_stage_abi::PipeStageList;
+
+use crate::session::headless_session::ConsoleLoopEvent;
+use crate::session::interactive_console::InteractiveConsole;
+
+/// Zero-copy `.bss`-safe optional slot (`present: false` + all-zero `value` stays `SHT_NOBITS`,
+/// and `emplace_with` mutates `value` in place without constructing a stack temporary).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BssSlotOption<T> {
+    present: bool,
+    value: T,
+}
+
+impl<T> BssSlotOption<T> {
+    #[inline(always)]
+    #[must_use]
+    pub const fn none(zero: T) -> Self {
+        Self {
+            present: false,
+            value: zero,
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_some(&self) -> bool {
+        self.present
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn as_ref(&self) -> Option<&T> {
+        if self.present {
+            Some(&self.value)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    pub fn emplace_with(&mut self, f: impl FnOnce(&mut T)) {
+        f(&mut self.value);
+        self.present = true;
+    }
+}
+
+/// `#[repr(u8)]` Option with guaranteed `0x00` `None` tag so large `.bss` statics stay `SHT_NOBITS`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BssOption<T> {
+    None = 0,
+    Some(T) = 1,
+}
+
+impl<T> BssOption<T> {
+    #[inline(always)]
+    #[must_use]
+    pub const fn as_ref(&self) -> Option<&T> {
+        match self {
+            Self::None => None,
+            Self::Some(v) => Some(v),
+        }
+    }
+    #[inline(always)]
+    pub fn take(&mut self) -> Option<T> {
+        match core::mem::replace(self, Self::None) {
+            Self::None => None,
+            Self::Some(v) => Some(v),
+        }
+    }
+}
+
+/// Default transient auto-hide dwell (~1.2 s on ~1 GHz TSC) after scrolling back to live bottom.
+pub const DEFAULT_SCROLLBAR_AUTOHIDE_TICKS: u64 = 1_200_000_000;
+
+/// Zero-idle-wakeup auto-hide visibility state (`#[repr(u8)]` so `Hidden = 0` stays `.bss`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollbarVisibility {
+    /// Completely hidden (`0 px` on right gutter; zero timer wakeups).
+    Hidden = 0,
+    /// Returned to live bottom (`scroll_offset == 0`): brief muted feedback until `hide_at_tick`.
+    Transient { hide_at_tick: u64 } = 1,
+    /// Actively viewing scrollback history (`scroll_offset > 0`): pinned active blue thumb.
+    PinnedHistory = 2,
+}
+
+impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
+    InteractiveConsole<COLS, ROWS, CELLS>
+{
+    pub fn set_last_cmd_ok(&mut self, ok: bool) {
+        self.last_cmd_ok = ok;
+    }
+
+    pub fn update_fast_status(
+        &mut self,
+        seq: u32,
+        snap: os_abi::fast_status::KernelFastStatusSnapshot,
+    ) {
+        self.update_fast_status_with(seq, snap, &os_abi::locale_abi::EnglishDefaultLocale);
+    }
+
+    #[must_use]
+    pub const fn focus_generation(&self) -> u64 {
+        self.focus_generation
+    }
+
+    #[must_use]
+    pub const fn active_req_seq(&self) -> u32 {
+        self.active_req_seq
+    }
+
+    #[must_use]
+    pub const fn active_pipe_stages(&self) -> Option<&PipeStageList> {
+        self.active_pipe_stages.as_ref()
+    }
+
+    pub fn take_active_pipe_stages(&mut self) -> Option<PipeStageList> {
+        self.active_pipe_stages.take()
+    }
+
+    #[must_use]
+    pub fn wire_payload(&self, len: usize) -> &[u8] {
+        &self.wire_scratch[..len.min(self.wire_scratch.len())]
+    }
+
+    #[must_use]
+    pub fn input_str(&self) -> &str {
+        self.draft.as_str()
+    }
+
+    /// Update active session workspace name displayed in the OCap prompt URI (`kern.ns://s{id}/{ws}`).
+    pub fn set_active_workspace(&mut self, name: &str) {
+        let trimmed = name.trim();
+        let src = if trimmed.is_empty() {
+            b"workspace".as_slice()
+        } else {
+            trimmed.as_bytes()
+        };
+        let n = os_abi::utf8::floor_char_boundary(src, self.active_workspace.len());
+        self.active_workspace.fill(0);
+        self.active_workspace[..n].copy_from_slice(&src[..n]);
+        self.active_workspace_len = n as u8;
+    }
+
+    #[must_use]
+    pub fn active_workspace_str(&self) -> &str {
+        os_abi::utf8::str_from_fixed(
+            &self.active_workspace,
+            usize::from(self.active_workspace_len),
+        )
+    }
+
+    /// Stage clipboard/paste input into `DraftState` safely (multi-line never auto-executes).
+    pub fn feed_paste_text(&mut self, text: &str) -> crate::completion::draft_drawer::PasteOutcome {
+        let out = self.draft.stage_paste(text);
+        self.redraw_active_prompt();
+        out
+    }
+
+    /// Explicitly select a job owned by the active session for `Ctrl+C` cancellation.
+    pub fn select_job_for_cancel(&mut self, job_id: Option<u32>) {
+        self.selected_job_id = job_id;
+    }
+
+    /// Switch client theme preset live at runtime and schedule a full-screen backdrop flush.
+    pub fn set_theme_preset(&mut self, preset: os_abi::color_abi::ConsoleThemePreset) {
+        self.theme = os_gfx_raster::client_palette_by_preset(preset);
+        self.needs_backdrop_flush = true;
+        self.grid.mark_all_dirty();
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn theme_preset_id(&self) -> u16 {
+        self.theme.preset_id
+    }
+
+    /// Consume the one-shot full-screen backdrop repaint flag (e.g. after runtime theme change).
+    pub fn take_needs_backdrop_flush(&mut self) -> bool {
+        core::mem::replace(&mut self.needs_backdrop_flush, false)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn scrollbar_visibility(&self) -> ScrollbarVisibility {
+        self.scrollbar_vis
+    }
+
+    pub fn set_scrollbar_autohide_ticks(&mut self, ticks: u64) {
+        self.scrollbar_autohide_ticks = ticks.max(1);
+    }
+
+    /// Optional timer deadline ONLY while `Transient` (`None` in `Hidden`/`PinnedHistory` -> 0 wakeups).
+    #[inline(always)]
+    #[must_use]
+    pub const fn next_scrollbar_deadline_tick(&self) -> Option<u64> {
+        match self.scrollbar_vis {
+            ScrollbarVisibility::Transient { hide_at_tick } => Some(hide_at_tick),
+            ScrollbarVisibility::Hidden | ScrollbarVisibility::PinnedHistory => None,
+        }
+    }
+
+    /// Advance transient scrollbar auto-hide state; returns `true` when transitioning to `Hidden`.
+    pub fn tick_scrollbar_autohide(&mut self, now_tick: u64) -> bool {
+        if let ScrollbarVisibility::Transient { hide_at_tick } = self.scrollbar_vis
+            && now_tick >= hide_at_tick
+        {
+            self.scrollbar_vis = ScrollbarVisibility::Hidden;
+            return true;
+        }
+        false
+    }
+
+    /// Process one [`os_abi::pointer_abi::PointerEvent`] with explicit monotonic tick for auto-hide.
+    pub fn feed_pointer_event_at(
+        &mut self,
+        ev: os_abi::pointer_abi::PointerEvent,
+        now_tick: u64,
+    ) -> ConsoleLoopEvent {
+        self.last_tick = now_tick;
+        if ev.validate().is_err()
+            || (ev.focus_generation != 0 && ev.focus_generation < self.focus_generation)
+        {
+            return ConsoleLoopEvent::NoOp;
+        }
+        if ev.wheel_v != 0 && self.scroll_by_delta_at(ev.wheel_v.saturating_mul(3), now_tick) {
+            return ConsoleLoopEvent::Edited;
+        }
+        ConsoleLoopEvent::NoOp
+    }
+
+    /// Process one [`os_abi::pointer_abi::PointerEvent`] using the last observed console tick.
+    pub fn feed_pointer_event(
+        &mut self,
+        ev: os_abi::pointer_abi::PointerEvent,
+    ) -> ConsoleLoopEvent {
+        self.feed_pointer_event_at(ev, self.last_tick)
+    }
+
+    /// Defer redundant per-keystroke prompt repaints while draining an `InputRing` burst.
+    pub fn begin_input_batch(&mut self) {
+        self.in_input_batch = true;
+    }
+
+    /// Flush any deferred prompt repaint once at the end of an `InputRing` burst.
+    pub fn end_input_batch(&mut self) {
+        self.in_input_batch = false;
+        if self.prompt_dirty {
+            self.prompt_dirty = false;
+            self.redraw_active_prompt();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn schedule_prompt_redraw(&mut self) {
+        if self.in_input_batch {
+            self.prompt_dirty = true;
+        } else {
+            self.redraw_active_prompt();
+        }
+    }
+
+    /// Handle scroll navigation keys (`PageUp`/`PageDown`/`Shift+Up/Down`/`Ctrl+Home/End`).
+    pub(crate) fn try_handle_scroll_key(
+        &mut self,
+        ev: os_abi::input_abi::KeyEvent,
+        now_tick: u64,
+    ) -> Option<ConsoleLoopEvent> {
+        use os_abi::constants::{
+            KEY_DOWN, KEY_END, KEY_HOME, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_PGDN, KEY_PGUP, KEY_UP,
+        };
+        let half = (self.grid.scroll_rows() / 2).max(1) as i16;
+        let changed = if ev.keycode == KEY_PGUP {
+            self.scroll_by_delta_at(half, now_tick)
+        } else if ev.keycode == KEY_PGDN {
+            self.scroll_by_delta_at(-half, now_tick)
+        } else if (ev.modifiers & KEY_MOD_SHIFT) != 0 && ev.keycode == KEY_UP {
+            self.scroll_by_delta_at(1, now_tick)
+        } else if (ev.modifiers & KEY_MOD_SHIFT) != 0 && ev.keycode == KEY_DOWN {
+            self.scroll_by_delta_at(-1, now_tick)
+        } else if (ev.modifiers & KEY_MOD_CTRL) != 0 && ev.keycode == KEY_HOME {
+            self.set_scroll_offset_at(usize::MAX, now_tick)
+        } else if ((ev.modifiers & KEY_MOD_CTRL) != 0 && ev.keycode == KEY_END)
+            || (self.scroll_offset > 0 && ev.keycode == KEY_END)
+        {
+            self.snap_to_bottom()
+        } else {
+            return None;
+        };
+        Some(if changed {
+            ConsoleLoopEvent::Edited
+        } else {
+            ConsoleLoopEvent::NoOp
+        })
+    }
+
+    /// Current scrollback offset (`0` = live bottom view, `> 0` = lines scrolled up into history).
+    #[inline(always)]
+    #[must_use]
+    pub const fn scroll_offset(&self) -> usize {
+        self.scroll_offset
+    }
+
+    /// Number of compressed lines currently retained in [`ScrollbackRing`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn scrollback_len(&self) -> usize {
+        self.scrollback.len()
+    }
+
+    /// Advance the live grid by one line, archiving any evicted top row into `self.scrollback`.
+    pub(crate) fn newline_scrolled(&mut self) -> usize {
+        let Self {
+            grid, scrollback, ..
+        } = self;
+        grid.newline_with(PAL_BG, |evicted| scrollback.push_row(evicted, PAL_BG))
+    }
+
+    /// Scroll history viewport by `delta` lines with explicit tick for transient auto-hide.
+    pub fn scroll_by_delta_at(&mut self, delta: i16, now_tick: u64) -> bool {
+        let max_off = self.scrollback.len();
+        let next = if delta >= 0 {
+            self.scroll_offset
+                .saturating_add(delta as usize)
+                .min(max_off)
+        } else {
+            self.scroll_offset
+                .saturating_sub(delta.unsigned_abs() as usize)
+        };
+        self.set_scroll_offset_at(next, now_tick)
+    }
+
+    /// Scroll history viewport by `delta` lines (`> 0` up into history, `< 0` down toward live).
+    pub fn scroll_by_delta(&mut self, delta: i16) -> bool {
+        self.scroll_by_delta_at(delta, self.last_tick)
+    }
+
+    /// Jump to `offset` lines back in history, updating auto-hide visibility (`PinnedHistory`/`Transient`).
+    pub fn set_scroll_offset_at(&mut self, offset: usize, now_tick: u64) -> bool {
+        let clamped = offset.min(self.scrollback.len());
+        if clamped == self.scroll_offset {
+            return false;
+        }
+        if clamped > 0 && self.drawer_overlay_rows > 0 {
+            self.restore_drawer_overlay();
+        }
+        let was_scrolled = self.scroll_offset > 0;
+        self.scroll_offset = clamped;
+        self.scrollbar_vis = if clamped > 0 {
+            ScrollbarVisibility::PinnedHistory
+        } else if was_scrolled {
+            ScrollbarVisibility::Transient {
+                hide_at_tick: now_tick.saturating_add(self.scrollbar_autohide_ticks),
+            }
+        } else {
+            ScrollbarVisibility::Hidden
+        };
+        self.grid.cursor_visible = clamped == 0;
+        self.grid.mark_scroll_region_dirty();
+        self.paint_pinned_status_bar();
+        true
+    }
+
+    /// Jump directly to `offset` lines back in history (`0` = live bottom, `usize::MAX` = oldest top).
+    pub fn set_scroll_offset(&mut self, offset: usize) -> bool {
+        self.set_scroll_offset_at(offset, self.last_tick)
+    }
+
+    /// Snap immediately back to live bottom (`scroll_offset = 0`) and hide scrollbar immediately.
+    pub fn snap_to_bottom(&mut self) -> bool {
+        let changed = self.set_scroll_offset_at(0, self.last_tick);
+        self.scrollbar_vis = ScrollbarVisibility::Hidden;
+        changed
+    }
+
+    /// Read cell `(glyph, fg, bg)` from the currently visible viewport (respecting `scroll_offset`).
+    #[must_use]
+    pub fn cell_at_view(&self, vis_row: usize, col: usize) -> Option<(u16, u8, u8)> {
+        let sr = self.grid.scroll_rows();
+        if self.scroll_offset == 0 || vis_row >= sr {
+            return self.grid.cell_at(vis_row, col);
+        }
+        if col >= self.grid.visible_cols() {
+            return None;
+        }
+        let sb_len = self.scrollback.len();
+        let logical = sb_len
+            .saturating_add(vis_row)
+            .saturating_sub(self.scroll_offset);
+        if logical < sb_len {
+            let mut row_buf = [PackedCell::SPACE_DEFAULT; COLS];
+            if self
+                .scrollback
+                .decode_line(logical, &mut row_buf[..self.grid.visible_cols()])
+            {
+                let c = row_buf[col];
+                return Some((c.glyph(), c.fg(), c.bg()));
+            }
+            None
+        } else {
+            self.grid.cell_at(logical - sb_len, col)
+        }
+    }
+}

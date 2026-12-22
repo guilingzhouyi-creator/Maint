@@ -2,7 +2,7 @@
 //! `#![forbid(unsafe_code)]`, zero heap, Zero-PTY columnar DOD execution).
 //!
 //! Replaces UNIX byte-stream text piping (`cmd1 | cmd2`) with schema-checked, acyclic
-//! `TypedOpGraph`-verified stages over `IdlResultTableV2`:
+//! `TypedOpGraph`-verified stages over `IdlResultTable`:
 //! - `where <col> <op> <val>`: 64-bit row selection mask (zero row copies!)
 //! - `sort <col> [asc|desc]`: in-place `[u8; 24]` index permutation (zero row moves!)
 //! - `select <col1> ...`: zero-copy column projection mask
@@ -12,7 +12,7 @@
 
 use os_abi::constants::{DOMAIN_PLUMBER, IDL_MAX_TABLE_COLS, IDL_MAX_TABLE_ROWS, PIPE_MAX_STAGES};
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlCellV2, IdlColumnDescV2, IdlOpContractV2, IdlResultTableV2};
+use os_abi::idl::{IdlCell, IdlColumnDesc, IdlOpContract, IdlResultTable};
 use os_abi::operation_abi::DataFreshness;
 
 use crate::graph::{TypedGraphEdge, TypedGraphNode, TypedOpGraph};
@@ -118,12 +118,12 @@ impl Plan9TypedPipeline {
     /// Guarded execution refusing non-computable (`Unavailable` / `Stale`) sources in math/filter stages.
     pub fn execute_table_with_freshness<const R: usize, const E: usize>(
         &self,
-        source: &IdlResultTableV2,
+        source: &IdlResultTable,
         freshness: DataFreshness,
         plumber: Option<&mut PlumberRouter<R, E>>,
         caller_domain_id: u32,
         policy_epoch: u64,
-    ) -> Result<IdlResultTableV2, KernelErrorCode> {
+    ) -> Result<IdlResultTable, KernelErrorCode> {
         if !freshness.is_computable() && self.stage_count > 0 {
             return Err(KernelErrorCode::StalePolicyEpoch);
         }
@@ -133,7 +133,7 @@ impl Plan9TypedPipeline {
     /// Compile this pipeline into an acyclic schema-validated [`TypedOpGraph`] before execution.
     pub fn compile_into_graph(
         &self,
-        source: &IdlOpContractV2,
+        source: &IdlOpContract,
         max_targets: u64,
         max_bytes: u64,
     ) -> Result<TypedOpGraph<9, 16>, KernelErrorCode> {
@@ -201,11 +201,11 @@ impl Plan9TypedPipeline {
         Ok(())
     }
 
-    /// Guarded in-place execution avoiding a 7.8 KiB temporary `IdlResultTableV2` on Ring 1's stack
+    /// Guarded in-place execution avoiding a 7.8 KiB temporary `IdlResultTable` on Ring 1's stack
     /// across all Plan 9 stages (`where`, `sort`, `select`, `limit`, `count`, `plumb`).
     pub fn execute_table_in_place_with_freshness<const R: usize, const E: usize>(
         &self,
-        table: &mut IdlResultTableV2,
+        table: &mut IdlResultTable,
         freshness: DataFreshness,
         plumber: Option<&mut PlumberRouter<R, E>>,
         caller_domain_id: u32,
@@ -221,7 +221,7 @@ impl Plan9TypedPipeline {
 
     fn eval_stage_plan<const R: usize, const E: usize>(
         &self,
-        input: &IdlResultTableV2,
+        input: &IdlResultTable,
         mut plumber: Option<&mut PlumberRouter<R, E>>,
         auth_domain: u32,
         sender_badge: u64,
@@ -375,18 +375,18 @@ impl Plan9TypedPipeline {
     /// Execute all stages over `input` into a caller-owned `out` table buffer (zero 7.8 KiB return copy).
     pub fn execute_table_into<const R: usize, const E: usize>(
         &self,
-        input: &IdlResultTableV2,
+        input: &IdlResultTable,
         plumber: Option<&mut PlumberRouter<R, E>>,
         auth_domain: u32,
         sender_badge: u64,
-        out: &mut IdlResultTableV2,
+        out: &mut IdlResultTable,
     ) -> Result<(), KernelErrorCode> {
         let plan = self.eval_stage_plan(input, plumber, auth_domain, sender_badge)?;
         out.reset_with_title_bytes(input.title_bytes());
         if plan.is_count_agg {
-            out.columns[0] = IdlColumnDescV2::new("COUNT", 10);
+            out.columns[0] = IdlColumnDesc::new("COUNT", 10);
             out.col_count = 1;
-            out.rows[0][0] = IdlCellV2::U64(plan.active_len as u64);
+            out.rows[0][0] = IdlCell::U64(plan.active_len as u64);
             out.row_count = 1;
             return Ok(());
         }
@@ -408,12 +408,12 @@ impl Plan9TypedPipeline {
     /// Execute all stages over `input` using DOD index permutation and single-pass compaction.
     pub fn execute_table<const R: usize, const E: usize>(
         &self,
-        input: &IdlResultTableV2,
+        input: &IdlResultTable,
         plumber: Option<&mut PlumberRouter<R, E>>,
         auth_domain: u32,
         sender_badge: u64,
-    ) -> Result<IdlResultTableV2, KernelErrorCode> {
-        let mut out = IdlResultTableV2::new_from_title_bytes(input.title_bytes());
+    ) -> Result<IdlResultTable, KernelErrorCode> {
+        let mut out = IdlResultTable::new_from_title_bytes(input.title_bytes());
         self.execute_table_into(input, plumber, auth_domain, sender_badge, &mut out)?;
         Ok(out)
     }

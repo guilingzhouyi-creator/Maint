@@ -4,11 +4,11 @@
 
 use core::ffi::c_void;
 
-use os_abi::blkdrv_shm::{BLKDRV_SHM_BYTES, BlkDrvPortalV2};
+use os_abi::blkdrv_shm::{BLKDRV_SHM_BYTES, BlkDrvPortal};
 use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::compositor_abi::{
     CONSOLE_PORTAL_FLAG_BAND_STAGING, CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_INTERACTIVE,
-    CONSOLE_PORTAL_FLAG_SELFCHECK, ConsoleShmPortalHeaderV2, InitUserProcessDescV2,
+    CONSOLE_PORTAL_FLAG_SELFCHECK, ConsoleShmPortalHeader, InitUserProcessDesc,
 };
 use os_abi::constants::{
     ABI_PAGE_BYTES, DOMAIN_CONSOLE, DOMAIN_GOV, DOMAIN_STORAGE, KERN_CAP_RIGHT_ALL,
@@ -22,10 +22,10 @@ use os_abi::constants::{
     SVC_TIER_MAX, UI_PIXEL_FMT_BGRX8888,
 };
 use os_abi::crypto::sha256;
-use os_abi::display_abi::BootFramebufferDescV2;
+use os_abi::display_abi::BootFramebufferDesc;
 use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::ProcessRealm;
-use os_abi::stream_abi::StreamRenderHeartbeatV2;
+use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_boot_uefi::{
     PageFrameSink, PageTableBuilder, parse_and_validate_blkdrv_elf64,
     parse_and_validate_sysd_elf64, parse_and_validate_user_elf64,
@@ -39,9 +39,9 @@ use super::uefi_fs::{
 
 /// Result of staging optional Ring 1 `SYSD.ELF`, Ring 2 `CONSOLE.ELF`, and isolated `BLKDRV.ELF`.
 pub struct DualCpl3Staged {
-    pub sysd: Option<InitUserProcessDescV2>,
-    pub console: Option<InitUserProcessDescV2>,
-    pub blkdrv: Option<InitUserProcessDescV2>,
+    pub sysd: Option<InitUserProcessDesc>,
+    pub console: Option<InitUserProcessDesc>,
+    pub blkdrv: Option<InitUserProcessDesc>,
 }
 
 struct EspPagesGuard {
@@ -57,7 +57,7 @@ impl Drop for EspPagesGuard {
     }
 }
 
-/// Stage shared `ConsoleShmPortalV2` & optional `BlkDrvShm` into kernel HHDM, then load & isolate
+/// Stage shared `ConsoleShmPortal` & optional `BlkDrvShm` into kernel HHDM, then load & isolate
 /// `SYSD.ELF` (`PML4 #1`), `CONSOLE.ELF` (`PML4 #2`), and optional `BLKDRV.ELF` (`PML4 #3`).
 ///
 /// # Safety
@@ -72,7 +72,7 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
     kernel_pml4_phys: u64,
     kernel_entry_vaddr: u64,
     kernel_sha256: &[u8; 32],
-    gop_fb: Option<&BootFramebufferDescV2>,
+    gop_fb: Option<&BootFramebufferDesc>,
     interactive_mode: bool,
 ) -> Result<DualCpl3Staged, KernelErrorCode> {
     const CONSOLE_PATH: [u16; 20] = ascii_to_utf16z(b"\\EFI\\OS\\CONSOLE.ELF");
@@ -163,13 +163,13 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
             .ok_or(KernelErrorCode::InvalidLength)?,
     )
     .map_err(|_| KernelErrorCode::InvalidLength)?;
-    // SAFETY: Allocate contiguous zeroed WB-RAM pages for `ConsoleShmPortalV2` & optional `BlkDrvShm`.
+    // SAFETY: Allocate contiguous zeroed WB-RAM pages for `ConsoleShmPortal` & optional `BlkDrvShm`.
     let shm_phys = unsafe { alloc_zeroed_pages(bs, shm_pages, false)? };
     let blkdrv_shm_phys = if blk_loaded.is_some() {
         // SAFETY: Dedicated 2-page SHM mapped ONLY into `SYSD.ELF` & `BLKDRV.ELF` (never Ring 2).
         let p = unsafe { alloc_zeroed_pages(bs, BLKDRV_SHM_BYTES / ABI_PAGE_BYTES, false)? };
         // SAFETY: `p` is an exclusive zeroed 8 KiB physical region before ExitBootServices.
-        unsafe { core::ptr::write(p as *mut BlkDrvPortalV2, BlkDrvPortalV2::empty()) };
+        unsafe { core::ptr::write(p as *mut BlkDrvPortal, BlkDrvPortal::empty()) };
         p
     } else {
         0
@@ -199,7 +199,7 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
     if has_gop {
         portal_flags |= CONSOLE_PORTAL_FLAG_HAS_GOP | CONSOLE_PORTAL_FLAG_BAND_STAGING;
     }
-    let portal_hdr = ConsoleShmPortalHeaderV2 {
+    let portal_hdr = ConsoleShmPortalHeader {
         magic: 0,
         abi_version: 0,
         pixel_format: px_fmt,
@@ -238,10 +238,10 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
     .seal();
     // SAFETY: `shm_phys` is our exclusive zeroed page-aligned WB-RAM portal before ExitBootServices.
     unsafe {
-        core::ptr::write(shm_phys as *mut ConsoleShmPortalHeaderV2, portal_hdr);
+        core::ptr::write(shm_phys as *mut ConsoleShmPortalHeader, portal_hdr);
         core::ptr::write(
-            (shm_phys as usize + KERN_CONSOLE_SHM_HEARTBEAT_OFF) as *mut StreamRenderHeartbeatV2,
-            StreamRenderHeartbeatV2::new(),
+            (shm_phys as usize + KERN_CONSOLE_SHM_HEARTBEAT_OFF) as *mut StreamRenderHeartbeat,
+            StreamRenderHeartbeat::new(),
         );
     }
 

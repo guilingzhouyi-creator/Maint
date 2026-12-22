@@ -2,10 +2,10 @@
 //!
 //! Enables decoupled Ring 2 visual disk/file manager applications (e.g. `StorageExplorerApp`)
 //! to query GPT/MBR partitions, browse cursor-paginated collections, inspect subtree byte totals,
-//! create/soft-delete/restore entries, and observe live Domain D `StorageWatchRingV2` events
+//! create/soft-delete/restore entries, and observe live Domain D `StorageWatchRing` events
 //! without depending on Ring 1 crates or bloating `os-console-bin`.
 
-use os_abi::console_shm::{ConsoleIpcReplyV2, ConsoleTypedTableReplyV2, REPLY_KIND_TYPED_TABLE};
+use os_abi::console_shm::{ConsoleIpcReply, ConsoleTypedTableReply, REPLY_KIND_TYPED_TABLE};
 use os_abi::constants::{
     DOMAIN_STORAGE, OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_DELETE, OP_STORAGE_DISK_PARTITIONS,
     OP_STORAGE_LIST, OP_STORAGE_STAT,
@@ -13,7 +13,7 @@ use os_abi::constants::{
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlPrimitiveType, IdlWireWriter};
 use os_abi::pipe_stage_abi::PipeStageList;
-use os_abi::storage_fs_abi::{StorageEntryKind, StorageWatchEventV2};
+use os_abi::storage_fs_abi::{StorageEntryKind, StorageWatchEvent};
 
 use crate::app_rt::Ring2LoopHost;
 use crate::idl_client::IdlCallSpec;
@@ -60,7 +60,7 @@ pub fn query_partitions<R>(
     host: &mut Ring2LoopHost<'_>,
     req_seq: u32,
     device_id: Option<u16>,
-    on_table: impl FnOnce(&ConsoleTypedTableReplyV2) -> R,
+    on_table: impl FnOnce(&ConsoleTypedTableReply) -> R,
 ) -> Result<R, KernelErrorCode> {
     let fp = lookup_fingerprint(host, OP_STORAGE_DISK_PARTITIONS)?;
     let mut wire = [0u8; 64];
@@ -95,7 +95,7 @@ pub fn list_entries_page<R>(
     host: &mut Ring2LoopHost<'_>,
     req_seq: u32,
     q: StorageListQuery,
-    on_table: impl FnOnce(&ConsoleTypedTableReplyV2) -> R,
+    on_table: impl FnOnce(&ConsoleTypedTableReply) -> R,
 ) -> Result<R, KernelErrorCode> {
     let fp = lookup_fingerprint(host, OP_STORAGE_LIST)?;
     let mut wire = [0u8; 64];
@@ -134,7 +134,7 @@ pub fn stat_entry<R>(
     req_seq: u32,
     entry_id: u64,
     include_tree: bool,
-    on_table: impl FnOnce(&ConsoleTypedTableReplyV2) -> R,
+    on_table: impl FnOnce(&ConsoleTypedTableReply) -> R,
 ) -> Result<R, KernelErrorCode> {
     let fp = lookup_fingerprint(host, OP_STORAGE_STAT)?;
     let mut wire = [0u8; 48];
@@ -168,7 +168,7 @@ pub fn create_entry<R>(
     host: &mut Ring2LoopHost<'_>,
     req_seq: u32,
     create: &StorageCreateSpec<'_>,
-    on_reply: impl FnOnce(&ConsoleIpcReplyV2) -> R,
+    on_reply: impl FnOnce(&ConsoleIpcReply) -> R,
 ) -> Result<R, KernelErrorCode> {
     let fp = lookup_fingerprint(host, OP_STORAGE_COLLECTION_CREATE)?;
     let mut wire = [0u8; 128];
@@ -202,7 +202,7 @@ pub fn delete_or_restore_entry<R>(
     req_seq: u32,
     entry_id: u64,
     restore: bool,
-    on_reply: impl FnOnce(&ConsoleIpcReplyV2) -> R,
+    on_reply: impl FnOnce(&ConsoleIpcReply) -> R,
 ) -> Result<R, KernelErrorCode> {
     let fp = lookup_fingerprint(host, OP_STORAGE_DELETE)?;
     let mut wire = [0u8; 48];
@@ -222,11 +222,11 @@ pub fn delete_or_restore_entry<R>(
     Ok(host.call_ring1_idl(&spec, |rep, _, _| on_reply(rep)))
 }
 
-/// Zero-syscall poll of Domain D `StorageWatchRingV2` change notifications.
+/// Zero-syscall poll of Domain D `StorageWatchRing` change notifications.
 pub fn poll_watch_events(
     host: &mut Ring2LoopHost<'_>,
     last_seq: &mut u32,
-    out: &mut [StorageWatchEventV2],
+    out: &mut [StorageWatchEvent],
 ) -> (usize, u32) {
     host.portal_mut().poll_storage_watch(last_seq, out)
 }

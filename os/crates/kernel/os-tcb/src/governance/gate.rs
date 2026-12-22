@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use os_abi::constants::{SVC_MIN_PERMIT_TTL_SECS, SVC_TIER_T0_READ_ONLY, SVC_TIER_T2_ELEVATED};
 use os_abi::crypto::ct_eq;
 use os_abi::error::KernelErrorCode;
-use os_abi::uri::CanonicalUriV2;
+use os_abi::uri::CanonicalUri;
 
 use super::approval::ApprovalQueue;
 use super::static_policy::PolicyState;
@@ -44,7 +44,7 @@ pub struct GateRequest<'a> {
     pub required_tier: u8,
     pub destructive: bool,
     pub requires_elicitation: bool,
-    pub target_uri: &'a CanonicalUriV2,
+    pub target_uri: &'a CanonicalUri,
     pub args_sha256: [u8; 32],
     pub charge: ChargeVector,
     pub cap_live: bool,
@@ -53,10 +53,10 @@ pub struct GateRequest<'a> {
 }
 
 /// Linear (non-Clone) kernel permit bound to policy epoch, domain, manifest, args, and URI hash
-/// (stores 32B `target_uri_sha256` instead of 258B `CanonicalUriV2` -> -224 B Ring 0 stack).
+/// (stores 32B `target_uri_sha256` instead of 258B `CanonicalUri` -> -224 B Ring 0 stack).
 #[derive(Debug)]
-#[must_use = "KernelPermitV2 must be consumed via consume_for_execution_checked() before side effects"]
-pub struct KernelPermitV2 {
+#[must_use = "KernelPermit must be consumed via consume_for_execution_checked() before side effects"]
+pub struct KernelPermit {
     pub permit_id: u64,
     pub session_badge: u64,
     pub domain_id: u16,
@@ -82,7 +82,7 @@ pub struct PermitReceipt {
     pub consumed_tick: u64,
 }
 
-impl Drop for KernelPermitV2 {
+impl Drop for KernelPermit {
     fn drop(&mut self) {
         if !self.consumed {
             UNCONSUMED_PERMIT_DROPS.fetch_add(1, Ordering::Relaxed);
@@ -90,7 +90,7 @@ impl Drop for KernelPermitV2 {
     }
 }
 
-impl KernelPermitV2 {
+impl KernelPermit {
     #[must_use]
     pub const fn is_dry_run(&self) -> bool {
         matches!(self.purpose, PermitPurpose::PlanOnly)
@@ -109,7 +109,7 @@ impl KernelPermitV2 {
         expected_domain_id: u16,
         expected_manifest_id: u32,
         expected_args_sha256: &[u8; 32],
-        expected_uri: &CanonicalUriV2,
+        expected_uri: &CanonicalUri,
         expected_policy_epoch: u64,
         now_tick: u64,
         cap_live: bool,
@@ -185,7 +185,7 @@ pub fn evaluate_and_mint<const A: usize>(
     now_tick: u64,
     next_permit_id: &mut u64,
     req: &GateRequest<'_>,
-) -> Result<KernelPermitV2, KernelErrorCode> {
+) -> Result<KernelPermit, KernelErrorCode> {
     let uri_sha256 = req.target_uri.sha256();
     evaluate_and_mint_with_uri_hash(
         policy,
@@ -207,7 +207,7 @@ pub fn evaluate_and_mint_with_uri_hash<const A: usize>(
     next_permit_id: &mut u64,
     req: &GateRequest<'_>,
     uri_sha256: [u8; 32],
-) -> Result<KernelPermitV2, KernelErrorCode> {
+) -> Result<KernelPermit, KernelErrorCode> {
     if req.session_badge == 0 || req.manifest_id == 0 || req.domain_id == 0 {
         return Err(KernelErrorCode::InvalidField);
     }
@@ -244,7 +244,7 @@ pub fn evaluate_and_mint_with_uri_hash<const A: usize>(
         *next_permit_id = next_permit_id
             .checked_add(1)
             .ok_or(KernelErrorCode::ReceiptSeqOverflow)?;
-        return Ok(KernelPermitV2 {
+        return Ok(KernelPermit {
             permit_id,
             session_badge: req.session_badge,
             domain_id: req.domain_id,
@@ -308,7 +308,7 @@ pub fn evaluate_and_mint_with_uri_hash<const A: usize>(
         req.charge.subprocesses,
     )?;
     *next_permit_id = next_pid;
-    Ok(KernelPermitV2 {
+    Ok(KernelPermit {
         permit_id,
         session_badge: req.session_badge,
         domain_id: req.domain_id,

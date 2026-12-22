@@ -2,8 +2,8 @@
 //! intersection, capability-revocation linkage, and redacted `ns.stat`.
 
 use os_abi::error::KernelErrorCode;
-use os_abi::policy::StaticUriPrefixV2;
-use os_abi::uri::{CanonicalUriV2, bytes_eq, prefix_bytes_match as prefix_contains};
+use os_abi::policy::StaticUriPrefix;
+use os_abi::uri::{CanonicalUri, bytes_eq, prefix_bytes_match as prefix_contains};
 
 /// Namespace permission bits (closed set; unknown bits rejected).
 pub const NS_PERM_READ: u8 = 1 << 0;
@@ -13,8 +13,8 @@ pub const NS_PERM_REVOKE: u8 = 1 << 3;
 pub const NS_PERM_ALL: u8 = NS_PERM_READ | NS_PERM_WRITE | NS_PERM_CONFIGURE | NS_PERM_REVOKE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MountEntryV2 {
-    pub mount_prefix: StaticUriPrefixV2,
+pub struct MountEntry {
+    pub mount_prefix: StaticUriPrefix,
     pub provider_domain_id: u32,
     pub cap_id: u32,
     pub cap_generation: u32,
@@ -23,7 +23,7 @@ pub struct MountEntryV2 {
     pub live: bool,
 }
 
-impl MountEntryV2 {
+impl MountEntry {
     /// True iff this live mount is a `perms == 0` deny-shadow blocking fallback to a
     /// wider parent prefix (prevents privilege escalation after `rfork` or cap revoke).
     #[must_use]
@@ -67,13 +67,13 @@ pub struct NamespaceTable<const N: usize> {
     prefix_head8: [u64; N],
     prefix_mask8: [u64; N],
     live_len: usize,
-    mounts: [MountEntryV2; N],
+    mounts: [MountEntry; N],
 }
 
 impl<const N: usize> NamespaceTable<N> {
-    const fn empty_entry() -> MountEntryV2 {
-        MountEntryV2 {
-            mount_prefix: StaticUriPrefixV2::empty(),
+    const fn empty_entry() -> MountEntry {
+        MountEntry {
+            mount_prefix: StaticUriPrefix::empty(),
             provider_domain_id: 0,
             cap_id: 0,
             cap_generation: 0,
@@ -97,7 +97,7 @@ impl<const N: usize> NamespaceTable<N> {
     }
 
     #[inline]
-    fn set_slot(&mut self, idx: usize, entry: MountEntryV2) {
+    fn set_slot(&mut self, idx: usize, entry: MountEntry) {
         let p = entry.mount_prefix.as_bytes();
         let (head8, mask8) = pack_head8_and_mask(p);
         self.prefix_lens[idx] = p.len() as u8;
@@ -134,7 +134,7 @@ impl<const N: usize> NamespaceTable<N> {
     #[allow(clippy::too_many_arguments)]
     pub fn bind(
         &mut self,
-        prefix: &StaticUriPrefixV2,
+        prefix: &StaticUriPrefix,
         provider_domain_id: u32,
         cap_id: u32,
         cap_generation: u32,
@@ -184,7 +184,7 @@ impl<const N: usize> NamespaceTable<N> {
                 }
                 self.set_slot(
                     idx,
-                    MountEntryV2 {
+                    MountEntry {
                         mount_prefix: *prefix,
                         provider_domain_id,
                         cap_id,
@@ -223,7 +223,7 @@ impl<const N: usize> NamespaceTable<N> {
         }
         self.set_slot(
             insert_at,
-            MountEntryV2 {
+            MountEntry {
                 mount_prefix: *prefix,
                 provider_domain_id,
                 cap_id,
@@ -239,7 +239,7 @@ impl<const N: usize> NamespaceTable<N> {
 
     pub fn unbind(
         &mut self,
-        prefix: &StaticUriPrefixV2,
+        prefix: &StaticUriPrefix,
         caller_domain_id: u32,
     ) -> Result<(), KernelErrorCode> {
         let prefix_bytes = prefix.as_bytes();
@@ -278,10 +278,10 @@ impl<const N: usize> NamespaceTable<N> {
     }
 
     /// Longest-prefix mount lookup including `perms == 0` deny-shadow sentinels.
-    /// Uses compact 8-byte head/mask pre-filter to skip non-matching cold `MountEntryV2` records.
+    /// Uses compact 8-byte head/mask pre-filter to skip non-matching cold `MountEntry` records.
     #[inline]
     #[must_use]
-    pub fn lookup_raw(&self, uri: &CanonicalUriV2) -> Option<&MountEntryV2> {
+    pub fn lookup_raw(&self, uri: &CanonicalUri) -> Option<&MountEntry> {
         let bytes = uri.as_bytes();
         let (uri_head8, _) = pack_head8_and_mask(bytes);
         let uri_len = bytes.len();
@@ -309,7 +309,7 @@ impl<const N: usize> NamespaceTable<N> {
     /// If the longest matching entry is a `perms == 0` deny-shadow sentinel, lookup returns
     /// `None` (access denied) and NEVER falls back to a broader parent mount.
     #[must_use]
-    pub fn lookup(&self, uri: &CanonicalUriV2) -> Option<&MountEntryV2> {
+    pub fn lookup(&self, uri: &CanonicalUri) -> Option<&MountEntry> {
         match self.lookup_raw(uri) {
             Some(entry) if !entry.is_deny_shadow() => Some(entry),
             _ => None,
@@ -345,7 +345,7 @@ impl<const N: usize> NamespaceTable<N> {
             child.prefix_lens[i] = self.prefix_lens[i];
             child.prefix_head8[i] = self.prefix_head8[i];
             child.prefix_mask8[i] = self.prefix_mask8[i];
-            child.mounts[i] = MountEntryV2 {
+            child.mounts[i] = MountEntry {
                 mount_prefix: entry.mount_prefix,
                 provider_domain_id: entry.provider_domain_id,
                 cap_id: entry.cap_id,

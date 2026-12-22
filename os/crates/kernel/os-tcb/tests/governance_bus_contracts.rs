@@ -2,9 +2,9 @@
 
 use os_abi::Ring0ClientPort;
 use os_abi::arch_port::{ArchPort, AsidPoolId, FrameId, IommuDomainId, PagePerms, VSpaceId};
-use os_abi::boot_info::KernelBootInfoV2;
-use os_abi::bus_frame::{BusFrameHeaderV2, OperationManifestV2};
-use os_abi::bus_payload::{ActionPayloadViewV2, ElicitationRespondPayloadV2};
+use os_abi::boot_info::KernelBootInfo;
+use os_abi::bus_frame::{BusFrameHeader, OperationManifest};
+use os_abi::bus_payload::{ActionPayloadView, ElicitationRespondPayload};
 use os_abi::codec::crc32c_abi;
 use os_abi::constants::{
     ABI_BOOT_MAGIC, ABI_BUS_FRAME_MAGIC, ABI_PAGE_SHIFT_4K, ABI_VERSION, BUS_FLAG_CANCEL,
@@ -17,10 +17,10 @@ use os_abi::constants::{
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::approval_action_sha256;
 use os_abi::native_bus::{ApprovalAuthority, FrontendKind, NativePrincipalRole};
-use os_abi::policy::{PrincipalCeilingV2, StaticNamespaceBindingV2, StaticUriPrefixV2};
-use os_abi::policy_desc::StaticPolicyDescV2;
-use os_abi::uri::CanonicalUriV2;
-use os_abi::{BootRingTableV2, MemoryMapEntryV2};
+use os_abi::policy::{PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
+use os_abi::policy_desc::StaticPolicyDesc;
+use os_abi::uri::CanonicalUri;
+use os_abi::{BootRingTable, MemoryMapEntry};
 use os_tcb::KernelState;
 use os_tcb::endpoint_ctx::{EndpointRole, RegisteredEndpoint, TrustedEndpointHandle};
 use os_tcb::governance::AuditRing;
@@ -57,11 +57,11 @@ fn build_elicit_payload<const C: usize, const A: usize, const AP: usize>(
     approver: TrustedEndpointHandle,
     approval_id: u64,
     approve: bool,
-) -> ElicitationRespondPayloadV2 {
+) -> ElicitationRespondPayload {
     let rec = *state
         .approval_record(approver, approval_id)
         .unwrap_or_else(|e| fail(e));
-    let raw = ElicitationRespondPayloadV2 {
+    let raw = ElicitationRespondPayload {
         approval_id,
         policy_epoch: rec.policy_epoch,
         session_badge: rec.session_badge,
@@ -82,7 +82,7 @@ fn build_elicit_payload<const C: usize, const A: usize, const AP: usize>(
         reserved1: 0,
     };
     let bytes = raw.to_le_bytes();
-    ElicitationRespondPayloadV2::parse(&bytes).unwrap_or_else(|e| fail(e))
+    ElicitationRespondPayload::parse(&bytes).unwrap_or_else(|e| fail(e))
 }
 
 #[derive(Debug, Default)]
@@ -196,16 +196,16 @@ impl ArchPort for MockArch {
     }
 }
 
-fn uri(raw: &str) -> Result<CanonicalUriV2, KernelErrorCode> {
-    CanonicalUriV2::from_raw(raw)
+fn uri(raw: &str) -> Result<CanonicalUri, KernelErrorCode> {
+    CanonicalUri::from_raw(raw)
 }
 
-fn prefix(raw: &str) -> Result<StaticUriPrefixV2, KernelErrorCode> {
-    StaticUriPrefixV2::from_canonical(&CanonicalUriV2::from_raw(raw)?)
+fn prefix(raw: &str) -> Result<StaticUriPrefix, KernelErrorCode> {
+    StaticUriPrefix::from_canonical(&CanonicalUri::from_raw(raw)?)
 }
 
-fn policy_desc() -> Result<StaticPolicyDescV2, KernelErrorCode> {
-    let mut desc = StaticPolicyDescV2::zeroed();
+fn policy_desc() -> Result<StaticPolicyDesc, KernelErrorCode> {
+    let mut desc = StaticPolicyDesc::zeroed();
     desc.deny_agent_subprocesses = 1;
     desc.fail_closed_ledger = 1;
     desc.default_permit_ttl_secs = 30;
@@ -221,7 +221,7 @@ fn policy_desc() -> Result<StaticPolicyDescV2, KernelErrorCode> {
     desc.allowed_count = 1;
     desc.allowed_mutation_prefixes[0] = prefix("kern.vfs://workspace").unwrap_or_else(|e| fail(e));
     desc.ceiling_count = 1;
-    desc.ceilings[0] = PrincipalCeilingV2 {
+    desc.ceilings[0] = PrincipalCeiling {
         kind: SVC_PRINCIPAL_AI_AGENT,
         max_tier: SVC_TIER_MAX,
         require_elicitation_for_t2: 1,
@@ -233,7 +233,7 @@ fn policy_desc() -> Result<StaticPolicyDescV2, KernelErrorCode> {
         reserved: 0,
     };
     desc.binding_count = 1;
-    desc.bindings[0] = StaticNamespaceBindingV2 {
+    desc.bindings[0] = StaticNamespaceBinding {
         mount_prefix: prefix("kern.vfs://workspace")?,
         provider_scheme: prefix("kern.vfs://")?,
         target_root: prefix("kern.vfs://workspace")?,
@@ -244,8 +244,8 @@ fn policy_desc() -> Result<StaticPolicyDescV2, KernelErrorCode> {
     Ok(desc)
 }
 
-fn boot_info() -> Result<KernelBootInfoV2, KernelErrorCode> {
-    let mut boot = KernelBootInfoV2 {
+fn boot_info() -> Result<KernelBootInfo, KernelErrorCode> {
+    let mut boot = KernelBootInfo {
         magic: ABI_BOOT_MAGIC,
         abi_version: ABI_VERSION,
         arch_id: KERN_ARCH_X86_64,
@@ -267,8 +267,8 @@ fn boot_info() -> Result<KernelBootInfoV2, KernelErrorCode> {
         root_cnode_guard_bits: 0,
         boot_ring_count: 1,
         entropy_seed: [0x11; 32],
-        mem_map_entry_size: core::mem::size_of::<MemoryMapEntryV2>() as u16,
-        boot_ring_entry_size: core::mem::size_of::<BootRingTableV2>() as u16,
+        mem_map_entry_size: core::mem::size_of::<MemoryMapEntry>() as u16,
+        boot_ring_entry_size: core::mem::size_of::<BootRingTable>() as u16,
         reserved1: 0,
         kernel_cmd_ring_phys: 0x7000,
         kernel_cmd_ring_len: 64,
@@ -285,8 +285,8 @@ fn boot_info() -> Result<KernelBootInfoV2, KernelErrorCode> {
     Ok(boot)
 }
 
-fn manifest(opcode: u16, domain_id: u16, tier: u8, flags: u16) -> OperationManifestV2 {
-    let mut m = OperationManifestV2 {
+fn manifest(opcode: u16, domain_id: u16, tier: u8, flags: u16) -> OperationManifest {
+    let mut m = OperationManifest {
         tool_id: u32::from(opcode),
         domain_id,
         required_tier: tier,
@@ -338,7 +338,7 @@ fn policy_state_enforces_zero_pty_and_anti_downgrade_partial_order() {
 
     let mut removed_protection = desc;
     removed_protection.protected_count = 1;
-    removed_protection.protected_uri_prefixes[1] = StaticUriPrefixV2::empty();
+    removed_protection.protected_uri_prefixes[1] = StaticUriPrefix::empty();
     assert_eq!(
         check_anti_downgrade(&active, &removed_protection),
         Err(KernelErrorCode::PolicyDowngradeDenied)
@@ -366,7 +366,7 @@ fn policy_state_enforces_zero_pty_and_anti_downgrade_partial_order() {
     );
 }
 
-fn spec_with_zero_pty_off() -> Result<StaticPolicyDescV2, KernelErrorCode> {
+fn spec_with_zero_pty_off() -> Result<StaticPolicyDesc, KernelErrorCode> {
     let mut d = policy_desc().unwrap_or_else(|e| fail(e));
     d.deny_agent_subprocesses = 0;
     Ok(d)
@@ -629,7 +629,7 @@ fn build_mcp_frame(
 ) -> Result<([u8; 512], usize), KernelErrorCode> {
     let target = uri("kern.vfs://workspace/a.log").unwrap_or_else(|e| fail(e));
     let args_tlv = [0x01u8, 0x00, 0x01, 0x00, 0xAA];
-    let view = ActionPayloadViewV2 {
+    let view = ActionPayloadView {
         uri: target,
         pre_etag_hash: 0,
         idempotency_key: 9,
@@ -637,7 +637,7 @@ fn build_mcp_frame(
     };
     let mut payload = [0u8; 256];
     let payload_len = view.encode_into(&mut payload).unwrap_or_else(|e| fail(e));
-    let mut header = BusFrameHeaderV2 {
+    let mut header = BusFrameHeader {
         magic: ABI_BUS_FRAME_MAGIC,
         abi_version: ABI_VERSION,
         opcode,
@@ -671,8 +671,8 @@ fn mcp_invoke_end_to_end_audits_and_rejects_tamper_and_cancel() {
     let Ok(desc) = policy_desc() else {
         fail_msg("policy invalid");
     };
-    static MANIFESTS: std::sync::OnceLock<[OperationManifestV2; 1]> = std::sync::OnceLock::new();
-    let manifests: &'static [OperationManifestV2] = MANIFESTS
+    static MANIFESTS: std::sync::OnceLock<[OperationManifest; 1]> = std::sync::OnceLock::new();
+    let manifests: &'static [OperationManifest] = MANIFESTS
         .get_or_init(|| {
             [manifest(
                 BUS_OP_TOOLS_CALL,
@@ -816,8 +816,8 @@ fn audit_ring_verifies_post_wrap_chain_and_backpressure() {
 
 #[test]
 fn approval_reclamation_cycles_2_slot_queue_and_verifies_184b_payload() {
-    use os_abi::bus_payload::{ElicitationRespondPayloadV2, encode_args_tlv_v2};
-    use os_abi::bus_reply::CapTransferDescV2;
+    use os_abi::bus_payload::{ElicitationRespondPayload, encode_args_tlv};
+    use os_abi::bus_reply::CapTransferDesc;
     use os_abi::constants::{
         ABI_TLV_TAG_APPROVAL_ID, ABI_TLV_TAG_OP_MODE, ABI_TLV_TAG_TOOL_ID,
         BUS_FLAG_APPROVAL_CHANNEL, DOMAIN_VFS, KERN_CAP_FLAG_LIVE, KERN_CAP_RIGHT_CONFIGURE,
@@ -883,10 +883,10 @@ fn approval_reclamation_cycles_2_slot_queue_and_verifies_184b_payload() {
     }
     assert_eq!(last_id, 10);
 
-    // 3. Full 184B ElicitationRespondPayloadV2 + multi-slot cap check + pre-check BufferTooSmall + Preview.
+    // 3. Full 184B ElicitationRespondPayload + multi-slot cap check + pre-check BufferTooSmall + Preview.
     let boot = boot_info().unwrap_or_else(|e| fail(e));
     let desc = policy_desc().unwrap_or_else(|e| fail(e));
-    let mut t2_manifest = OperationManifestV2 {
+    let mut t2_manifest = OperationManifest {
         tool_id: OP_VFS_DELETE,
         domain_id: DOMAIN_VFS,
         required_tier: SVC_TIER_T2_ELEVATED,
@@ -902,8 +902,8 @@ fn approval_reclamation_cycles_2_slot_queue_and_verifies_184b_payload() {
     };
     let mb = t2_manifest.to_le_bytes();
     t2_manifest.manifest_crc32c = crc32c_abi(&mb[..60]);
-    static MANIFESTS: std::sync::OnceLock<[OperationManifestV2; 1]> = std::sync::OnceLock::new();
-    let manifests: &'static [OperationManifestV2] =
+    static MANIFESTS: std::sync::OnceLock<[OperationManifest; 1]> = std::sync::OnceLock::new();
+    let manifests: &'static [OperationManifest] =
         MANIFESTS.get_or_init(|| [t2_manifest]).as_slice();
     let mut state: KernelState<MockArch, 32, 32, 8> =
         KernelState::from_boot_info(&boot, desc, manifests, MockArch::default(), 777)
@@ -933,7 +933,7 @@ fn approval_reclamation_cycles_2_slot_queue_and_verifies_184b_payload() {
 
     // Preview does NOT consume budget or approval.
     let mut preview_tlv = [0u8; 64];
-    let p_len = encode_args_tlv_v2(
+    let p_len = encode_args_tlv(
         &[
             (1, b"x"),
             (ABI_TLV_TAG_TOOL_ID, &OP_VFS_DELETE.to_le_bytes()),
@@ -942,7 +942,7 @@ fn approval_reclamation_cycles_2_slot_queue_and_verifies_184b_payload() {
         &mut preview_tlv,
     )
     .unwrap_or_else(|e| fail(e));
-    let p_view = ActionPayloadViewV2 {
+    let p_view = ActionPayloadView {
         uri: target,
         pre_etag_hash: 0,
         idempotency_key: 11,
@@ -952,7 +952,7 @@ fn approval_reclamation_cycles_2_slot_queue_and_verifies_184b_payload() {
     let pp_len = p_view
         .encode_into(&mut p_payload)
         .unwrap_or_else(|e| fail(e));
-    let mut cap_desc0 = CapTransferDescV2 {
+    let mut cap_desc0 = CapTransferDesc {
         src_cspace_slot: cap0.cap_id,
         src_generation: cap0.generation,
         dst_cspace_slot: 1,
@@ -962,11 +962,11 @@ fn approval_reclamation_cycles_2_slot_queue_and_verifies_184b_payload() {
         flags: KERN_CAP_FLAG_LIVE,
         transfer_crc32c: 0,
     };
-    cap_desc0 = CapTransferDescV2::from_le_bytes(&cap_desc0.to_le_bytes());
+    cap_desc0 = CapTransferDesc::from_le_bytes(&cap_desc0.to_le_bytes());
     let mut frame_preview = vec![0u8; 64 + pp_len + 32];
     frame_preview[64..64 + pp_len].copy_from_slice(&p_payload[..pp_len]);
     frame_preview[64 + pp_len..].copy_from_slice(&cap_desc0.to_le_bytes());
-    let mut hdr = BusFrameHeaderV2 {
+    let mut hdr = BusFrameHeader {
         magic: ABI_BUS_FRAME_MAGIC,
         abi_version: ABI_VERSION,
         opcode: BUS_OP_TOOLS_CALL,
@@ -994,7 +994,7 @@ fn approval_reclamation_cycles_2_slot_queue_and_verifies_184b_payload() {
     // Multi-slot rejection: slot 0 valid + slot 1 stale generation MUST reject entire frame!
     let mut cap_bad = cap_desc0;
     cap_bad.src_generation = 999;
-    cap_bad = CapTransferDescV2::from_le_bytes(&cap_bad.to_le_bytes());
+    cap_bad = CapTransferDesc::from_le_bytes(&cap_bad.to_le_bytes());
     let mut frame_two_caps = vec![0u8; 64 + pp_len + 64];
     frame_two_caps[64..64 + pp_len].copy_from_slice(&p_payload[..pp_len]);
     frame_two_caps[64 + pp_len..64 + pp_len + 32].copy_from_slice(&cap_desc0.to_le_bytes());
@@ -1009,9 +1009,9 @@ fn approval_reclamation_cycles_2_slot_queue_and_verifies_184b_payload() {
         Err(KernelErrorCode::InvalidGeneration)
     );
 
-    // Request approval and answer via 184B ElicitationRespondPayloadV2 over Approver channel.
+    // Request approval and answer via 184B ElicitationRespondPayload over Approver channel.
     let mut exec_tlv = [0u8; 64];
-    let aid_preview_len = encode_args_tlv_v2(
+    let aid_preview_len = encode_args_tlv(
         &[
             (1, b"x"),
             (ABI_TLV_TAG_TOOL_ID, &OP_VFS_DELETE.to_le_bytes()),
@@ -1040,7 +1040,7 @@ fn approval_reclamation_cycles_2_slot_queue_and_verifies_184b_payload() {
     let rec = *state
         .approval_record(approver, aid)
         .unwrap_or_else(|e| fail(e));
-    let mut elicit = ElicitationRespondPayloadV2 {
+    let mut elicit = ElicitationRespondPayload {
         approval_id: aid,
         policy_epoch: 1,
         session_badge: 42,
@@ -1057,11 +1057,11 @@ fn approval_reclamation_cycles_2_slot_queue_and_verifies_184b_payload() {
         reserved1: 0,
     };
     let eb = elicit.to_le_bytes();
-    elicit = ElicitationRespondPayloadV2::parse(&eb).unwrap_or_else(|e| fail(e));
+    elicit = ElicitationRespondPayload::parse(&eb).unwrap_or_else(|e| fail(e));
     let mut bad_elicit = elicit;
     bad_elicit.nonce[0] ^= 0xFF;
     let bad_eb = bad_elicit.to_le_bytes();
-    let mut e_hdr = BusFrameHeaderV2 {
+    let mut e_hdr = BusFrameHeader {
         magic: ABI_BUS_FRAME_MAGIC,
         abi_version: ABI_VERSION,
         opcode: BUS_OP_ELICITATION_RESPOND,
@@ -1097,7 +1097,7 @@ fn approval_reclamation_cycles_2_slot_queue_and_verifies_184b_payload() {
     assert!(state.invoke(&good_eframe, &mut reply).is_ok());
 
     // Pre-check BufferTooSmall MUST NOT charge budget or consume approval!
-    let exec_view = ActionPayloadViewV2 {
+    let exec_view = ActionPayloadView {
         uri: target,
         pre_etag_hash: 17,
         idempotency_key: 55,
@@ -1110,7 +1110,7 @@ fn approval_reclamation_cycles_2_slot_queue_and_verifies_184b_payload() {
     let mut exec_frame = vec![0u8; 64 + ep_len + 32];
     exec_frame[64..64 + ep_len].copy_from_slice(&exec_payload[..ep_len]);
     exec_frame[64 + ep_len..].copy_from_slice(&cap_desc0.to_le_bytes());
-    let mut x_hdr = BusFrameHeaderV2 {
+    let mut x_hdr = BusFrameHeader {
         magic: ABI_BUS_FRAME_MAGIC,
         abi_version: ABI_VERSION,
         opcode: BUS_OP_TOOLS_CALL,
@@ -1144,7 +1144,7 @@ fn approval_reclamation_cycles_2_slot_queue_and_verifies_184b_payload() {
 
     // 4. Symmetric approval binding: swapping BudgetContext generation after approval MUST fail!
     let mut b_tlv = [0u8; 64];
-    let b_len = encode_args_tlv_v2(
+    let b_len = encode_args_tlv(
         &[
             (1, b"budget-swap"),
             (ABI_TLV_TAG_TOOL_ID, &OP_VFS_DELETE.to_le_bytes()),
@@ -1200,7 +1200,7 @@ fn approval_record_redacts_terminal_nonce_and_gate_is_atomic_on_overflow() {
     let Some(approver) = state.approver_handle() else {
         fail_msg("approver handle missing");
     };
-    let Ok(target) = CanonicalUriV2::from_raw("kern.vfs://workspace/atomic.log") else {
+    let Ok(target) = CanonicalUri::from_raw("kern.vfs://workspace/atomic.log") else {
         fail_msg("invalid target uri");
     };
     let aid = state

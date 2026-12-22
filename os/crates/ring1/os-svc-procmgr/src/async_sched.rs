@@ -9,7 +9,7 @@
 
 use os_abi::async_abi::{
     ASYNC_CQE_FLAG_CANCELLED, ASYNC_SQE_FLAG_CANCEL_ON_EPOCH, ASYNC_SQE_FLAG_DOORBELL_COALESCE,
-    AsyncCqeV2, AsyncPriorityClass, AsyncSqeV2,
+    AsyncCqe, AsyncPriorityClass, AsyncSqe,
 };
 use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::error::KernelErrorCode;
@@ -198,17 +198,17 @@ impl<const TASKS: usize> AsyncTaskScheduler<TASKS> {
     }
 
     /// Stage pending Ring 0 cancel directives first, then up to remaining `out.len()` ready tasks
-    /// into one batched `AsyncSqeV2` slice. Zero-budget tasks fail-closed via `cancel_subtree`
+    /// into one batched `AsyncSqe` slice. Zero-budget tasks fail-closed via `cancel_subtree`
     /// without leaking slots.
     #[inline]
-    pub fn stage_sqe_batch(&mut self, out: &mut [AsyncSqeV2]) -> usize {
+    pub fn stage_sqe_batch(&mut self, out: &mut [AsyncSqe]) -> usize {
         let mut staged = 0usize;
         while staged < out.len() {
             let Some(pc) = self.pop_pending_cancel() else {
                 break;
             };
             let slot = &mut out[staged];
-            *slot = AsyncSqeV2 {
+            *slot = AsyncSqe {
                 event_kind: pc.event_kind,
                 domain_id: pc.domain_id,
                 cancel_epoch: pc.cancel_epoch,
@@ -217,7 +217,7 @@ impl<const TASKS: usize> AsyncTaskScheduler<TASKS> {
                 arg2: 1,
                 flags: ASYNC_SQE_FLAG_CANCEL_ON_EPOCH | ASYNC_SQE_FLAG_DOORBELL_COALESCE,
                 priority_class: AsyncPriorityClass::ControlPlane as u8,
-                ..AsyncSqeV2::EMPTY
+                ..AsyncSqe::EMPTY
             };
             slot.seal_in_place();
             staged += 1;
@@ -233,7 +233,7 @@ impl<const TASKS: usize> AsyncTaskScheduler<TASKS> {
             self.budget_tokens[idx] -= 1;
             self.waiting_mask |= 1u64 << idx;
             let slot = &mut out[staged];
-            *slot = AsyncSqeV2 {
+            *slot = AsyncSqe {
                 event_kind: self.event_kinds[idx],
                 domain_id: self.domains[idx],
                 cancel_epoch: self.cancel_epochs[idx],
@@ -245,7 +245,7 @@ impl<const TASKS: usize> AsyncTaskScheduler<TASKS> {
                 arg2: self.arg2s[idx],
                 flags: ASYNC_SQE_FLAG_DOORBELL_COALESCE,
                 priority_class: self.priorities[idx],
-                ..AsyncSqeV2::EMPTY
+                ..AsyncSqe::EMPTY
             };
             slot.seal_in_place();
             staged += 1;
@@ -257,7 +257,7 @@ impl<const TASKS: usize> AsyncTaskScheduler<TASKS> {
     }
 
     #[inline]
-    fn locate_waiting_slot(&self, cqe: &AsyncCqeV2) -> Option<usize> {
+    fn locate_waiting_slot(&self, cqe: &AsyncCqe) -> Option<usize> {
         let hint = cqe.user_slot_hint as usize;
         if hint < TASKS
             && (self.waiting_mask & (1u64 << hint)) != 0
@@ -281,7 +281,7 @@ impl<const TASKS: usize> AsyncTaskScheduler<TASKS> {
     /// - `status_code == 0` (non-cancelled): marks task completed and wakes ready DAG children.
     /// - `status_code != 0` or `ASYNC_CQE_FLAG_CANCELLED`: fail-closed cascades cancellation down
     ///   all transitive DAG dependents without waking children as succeeded.
-    pub fn on_cqe_batch(&mut self, cqes: &[AsyncCqeV2]) -> usize {
+    pub fn on_cqe_batch(&mut self, cqes: &[AsyncCqe]) -> usize {
         let mut woken = 0usize;
         for cqe in cqes {
             if cqe.validate().is_err() {

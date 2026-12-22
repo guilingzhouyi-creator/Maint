@@ -2,7 +2,7 @@
 //! `#![forbid(unsafe_code)]`, zero heap).
 
 use os_abi::error::KernelErrorCode;
-use os_abi::pipeline_abi::UserJobStateV2;
+use os_abi::pipeline_abi::UserJobState;
 
 /// Policy flag forbidding a Ring 2 job (including external `EXT_BASE` kinds) from acquiring foreground focus.
 pub const JOB_FLAG_FORBID_FOREGROUND: u16 = 1 << 0;
@@ -138,7 +138,7 @@ pub struct UserJobRecord {
     pub group_id: u32,
     pub kind: UserJobKind,
     pub policy_flags: u16,
-    pub state: UserJobStateV2,
+    pub state: UserJobState,
     pub target_user_domain: u32,
     pub requested_tier: u8,
     pub stage_count: u8,
@@ -146,7 +146,9 @@ pub struct UserJobRecord {
     pub started_tick: u64,
     pub finished_tick: u64,
     pub exit_code: i32,
-    pub label: [u8; 32],
+    pub receipt_id: u64,
+    pub completed_stages: u8,
+    pub label: [u8; 96],
     pub label_len: u8,
 }
 
@@ -158,7 +160,7 @@ impl UserJobRecord {
         group_id: 0,
         kind: UserJobKind(0),
         policy_flags: 0,
-        state: UserJobStateV2::Queued,
+        state: UserJobState::Queued,
         target_user_domain: 0,
         requested_tier: 0,
         stage_count: 0,
@@ -166,7 +168,9 @@ impl UserJobRecord {
         started_tick: 0,
         finished_tick: 0,
         exit_code: 0,
-        label: [0u8; 32],
+        receipt_id: 0,
+        completed_stages: 0,
+        label: [0u8; 96],
         label_len: 0,
     };
 
@@ -177,7 +181,7 @@ impl UserJobRecord {
             group_id: 0,
             kind: UserJobKind::INTERACTIVE_COMMAND,
             policy_flags: 0,
-            state: UserJobStateV2::Queued,
+            state: UserJobState::Queued,
             target_user_domain: 0,
             requested_tier: 0,
             stage_count: 1,
@@ -185,7 +189,9 @@ impl UserJobRecord {
             started_tick: 0,
             finished_tick: 0,
             exit_code: 0,
-            label: [0u8; 32],
+            receipt_id: 0,
+            completed_stages: 0,
+            label: [0u8; 96],
             label_len: 0,
         }
     }

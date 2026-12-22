@@ -10,7 +10,7 @@ use os_abi::constants::{
     KERN_OBJ_DEVICE, KERN_OBJ_IOMMU_DOMAIN, KERN_OBJ_IRQ_HANDLER, KERN_OBJ_NOTIFICATION,
     KERN_OBJ_SHM_RING,
 };
-use os_abi::driver_grant::DriverGrantBundleV2;
+use os_abi::driver_grant::DriverGrantBundle;
 use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::ProcessRealm;
 
@@ -23,7 +23,7 @@ pub(crate) const NO_DRIVER_SLOT: u8 = u8::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DriverRecord {
-    pub(crate) bundle: DriverGrantBundleV2,
+    pub(crate) bundle: DriverGrantBundle,
     pub(crate) notif_index: u8,
     pub(crate) dma_allocated_bytes: u64,
 }
@@ -129,7 +129,7 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
         device_uid: u32,
         driver_image_hash_prefix: u64,
         policy_epoch: u64,
-        bundle: &DriverGrantBundleV2,
+        bundle: &DriverGrantBundle,
         notif_index: u8,
         cspace: &CapSpace<N, E>,
         kernel_reserved_ranges: &[(u64, u64)],
@@ -196,7 +196,7 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
     /// non-overlapping MMIO BAR, optional IRQ/DMA caps, and mandatory SHM/Notification CNode caps.
     pub fn register_driver<const N: usize, const E: usize>(
         &mut self,
-        bundle: &DriverGrantBundleV2,
+        bundle: &DriverGrantBundle,
         notif_index: u8,
         cspace: &CapSpace<N, E>,
         kernel_reserved_ranges: &[(u64, u64)],

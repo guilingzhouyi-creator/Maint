@@ -11,7 +11,7 @@ use os_abi::constants::{
     KERN_PAGE_PERM_EXEC, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE, KERN_PAGE_PERM_WRITE_COMBINE,
     UI_PIXEL_FMT_BGRX8888, UI_PIXEL_FMT_RGBX8888,
 };
-use os_abi::display_abi::BootFramebufferDescV2;
+use os_abi::display_abi::BootFramebufferDesc;
 use os_abi::error::KernelErrorCode;
 use os_boot_uefi::{HUGE_PAGE_2M_BYTES, PageFrameSink, PageTableBuilder};
 
@@ -54,11 +54,12 @@ fn gop_mode_score(w: u32, h: u32) -> u8 {
 }
 
 /// Acquire the active UEFI GOP 32bpp linear framebuffer (preferring 16:9 1280x720) and seal a 64 B
-/// [`BootFramebufferDescV2`]. Returns `None` gracefully on pure-headless firmware without GOP.
+/// [`BootFramebufferDesc`]. Returns `None` gracefully on pure-headless firmware without GOP.
 ///
 /// # Safety
 /// `bs` must be valid before `ExitBootServices`.
-pub unsafe fn acquire_uefi_gop(bs: *mut EfiBootServices) -> Option<BootFramebufferDescV2> {
+// SAFETY: UEFI Boot Services pointer validity is enforced by the caller before ExitBootServices and checked via validate_uefi_ptr.
+pub unsafe fn acquire_uefi_gop(bs: *mut EfiBootServices) -> Option<BootFramebufferDesc> {
     let bs_nn = validate_uefi_ptr::<EfiBootServices>(bs.cast())?;
     let mut gop_out = MaybeUninit::<*mut c_void>::uninit();
     // SAFETY: Standard UEFI `LocateProtocol` query for `EFI_GRAPHICS_OUTPUT_PROTOCOL`.
@@ -133,7 +134,7 @@ pub unsafe fn acquire_uefi_gop(bs: *mut EfiBootServices) -> Option<BootFramebuff
         return None;
     }
     Some(
-        BootFramebufferDescV2 {
+        BootFramebufferDesc {
             magic: 0,
             abi_version: 0,
             pixel_format,
@@ -156,7 +157,7 @@ pub unsafe fn acquire_uefi_gop(bs: *mut EfiBootServices) -> Option<BootFramebuff
 /// Map a validated linear framebuffer at `KERN_FB_BASE_VA` with PAT Write-Combining (`WC + NX`).
 pub fn map_framebuffer_wc<S: PageFrameSink>(
     ptb: &mut PageTableBuilder<'_, S>,
-    fb: &BootFramebufferDescV2,
+    fb: &BootFramebufferDesc,
 ) -> Result<(), KernelErrorCode> {
     let aligned_bytes =
         (fb.size_bytes.saturating_add(ABI_PAGE_BYTES_U64 - 1)) & !(ABI_PAGE_BYTES_U64 - 1);

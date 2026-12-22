@@ -17,6 +17,8 @@ pub const DOMAIN_CONSOLE: u16 = 13;
 pub const DOMAIN_IDL_REGISTRY: u16 = 14;
 pub const DOMAIN_COMPOSITOR: u16 = 15;
 pub const DOMAIN_USER_PROCMGR: u16 = 16;
+pub const DOMAIN_MEMORY: u16 = 17;
+pub const DOMAIN_SCHED: u16 = 18;
 
 /// Canonical typed native operation IDs (`u32`, clustered by domain high byte).
 pub const OP_VFS_READ: u32 = 0x0101;
@@ -67,6 +69,7 @@ pub const OP_DEVMGR_QUARANTINE: u32 = 0x0703;
 pub const OP_DEVMGR_TREE: u32 = 0x0704;
 pub const OP_ACCEL_SUBMIT: u32 = 0x0801;
 pub const OP_ACCEL_FENCE_WAIT: u32 = 0x0802;
+pub const OP_RESCUE_DIAG: u32 = 0x0901;
 pub const OP_FW_TELEMETRY_READ: u32 = 0x0A01;
 pub const OP_FW_ATTEST_PROXY: u32 = 0x0A02;
 pub const OP_DISPLAY_SURFACE_INFO: u32 = 0x0B01;
@@ -84,6 +87,7 @@ pub const OP_CONSOLE_THEME: u32 = 0x0D06;
 pub const OP_IDL_SCHEMA_LIST: u32 = 0x0E01;
 pub const OP_IDL_SCHEMA_INSPECT: u32 = 0x0E02;
 pub const OP_COMPOSITOR_STATS: u32 = 0x0F01;
+pub const OP_COMPOSITOR_FOCUS_SWITCH: u32 = 0x0F02;
 pub const OP_USER_JOBS_LIST: u32 = 0x1001;
 pub const OP_USER_JOB_CANCEL: u32 = 0x1002;
 

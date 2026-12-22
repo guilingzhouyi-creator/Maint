@@ -8,11 +8,11 @@ use os_abi::cap_obj::rights_mask_allowed_for_kind;
 use os_abi::constants::{
     ABI_IOMMU_MAP_MAGIC, ABI_VERSION, KERN_CAP_FLAG_LIVE, KERN_OBJ_UNTYPED, KERN_PAGE_PERM_READ,
 };
-use os_abi::dma_nvme::IommuMapDescV2;
+use os_abi::dma_nvme::IommuMapDesc;
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::{ApprovalAuthority, FrontendKind, NativePrincipalRole, OperationPhase};
-use os_abi::policy::StaticUriPrefixV2;
-use os_abi::uri::CanonicalUriV2;
+use os_abi::policy::StaticUriPrefix;
+use os_abi::uri::CanonicalUri;
 use os_tcb::cspace::{CapEntry, CapSpace, NO_CAP};
 use os_tcb::endpoint_ctx::{
     EndpointRegistry, EndpointRole, RegisteredEndpoint, TrustedEndpointHandle,
@@ -125,18 +125,18 @@ impl ArchPort for VoprArch {
     }
 }
 
-fn make_prefix(raw: &str) -> StaticUriPrefixV2 {
-    let Ok(u) = CanonicalUriV2::from_raw(raw) else {
-        return StaticUriPrefixV2::empty();
+fn make_prefix(raw: &str) -> StaticUriPrefix {
+    let Ok(u) = CanonicalUri::from_raw(raw) else {
+        return StaticUriPrefix::empty();
     };
-    StaticUriPrefixV2::from_canonical(&u).unwrap_or_else(|_| StaticUriPrefixV2::empty())
+    StaticUriPrefix::from_canonical(&u).unwrap_or_else(|_| StaticUriPrefix::empty())
 }
 
 #[test]
 fn ring0_tcb_vopr_interleaved_state_machine_200_seeds() {
     let p_ws = make_prefix("kern.vfs://workspace");
     let p_sec = make_prefix("kern.vfs://workspace/secret");
-    let Ok(sec_file) = CanonicalUriV2::from_raw("kern.vfs://workspace/secret/key") else {
+    let Ok(sec_file) = CanonicalUri::from_raw("kern.vfs://workspace/secret/key") else {
         return;
     };
     let Some(untyped_rights) = rights_mask_allowed_for_kind(KERN_OBJ_UNTYPED) else {
@@ -315,7 +315,7 @@ fn ring0_tcb_vopr_interleaved_state_machine_200_seeds() {
                         assert!(vs.map_page(va, FrameId(va + 0x1000), 12, ro, 2, 1).is_err());
                         assert_eq!(vs.ack_tlb_flush(va, 2), Ok(true));
                     }
-                    let mut desc = IommuMapDescV2 {
+                    let mut desc = IommuMapDesc {
                         magic: ABI_IOMMU_MAP_MAGIC,
                         abi_version: ABI_VERSION,
                         flags: 0,
@@ -333,7 +333,7 @@ fn ring0_tcb_vopr_interleaved_state_machine_200_seeds() {
                         crc32c: 0,
                         reserved3: 0,
                     };
-                    desc = IommuMapDescV2::from_le_bytes(&desc.to_le_bytes());
+                    desc = IommuMapDesc::from_le_bytes(&desc.to_le_bytes());
                     assert_eq!(
                         iommu.map_with_acs_group(&desc, 6),
                         Err(KernelErrorCode::PermissionDenied)

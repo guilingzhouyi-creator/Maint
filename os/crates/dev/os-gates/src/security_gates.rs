@@ -30,7 +30,7 @@ const FORBIDDEN_DUMMY_SECRETS: &[(&str, &str)] = &[
 ];
 
 const FORBIDDEN_IN_RING2_CONSOLE: &[(&str, &str)] = &[
-    ("TrustedPaletteV2", "Ring 1 exclusive `TrustedPaletteV2`"),
+    ("TrustedPalette", "Ring 1 exclusive `TrustedPalette`"),
     ("TrustedColorSlot", "Ring 1 exclusive `TrustedColorSlot`"),
     (
         "ApprovalCardOverlay",
@@ -106,6 +106,95 @@ pub(crate) fn check_jargon_secrets_and_color_isolation(
                                 ),
                             });
                         }
+                    }
+                }
+            }
+        }
+    }
+    check_no_versioned_type_suffix_or_phase_files(os_root, crates, out);
+}
+
+fn is_phase_prefixed_filename(name: &str) -> bool {
+    let b = name.as_bytes();
+    if b.len() < 3 {
+        return false;
+    }
+    let prefix_ok = matches!(b[0], b'm' | b'p' | b'q' | b'v' | b'w');
+    if !prefix_ok || !b[1].is_ascii_digit() {
+        return false;
+    }
+    let mut i = 2usize;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    i < b.len() && b[i] == b'_'
+}
+
+fn has_forbidden_version_type_def(code: &str) -> bool {
+    for kw in ["struct ", "enum ", "trait ", "type "] {
+        if let Some(pos) = code.find(kw) {
+            let rest = &code[pos + kw.len()..];
+            let ident: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if (ident.ends_with("V2") || ident.ends_with("V3")) && ident.len() > 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Gate #22 `OS_NO_VERSIONED_TYPE_SUFFIX`: forbids reintroducing legacy `*V2`/`*V3` type
+/// definitions or phase-prefixed source/test filenames (`m3_*`, `v6_*`, `q5_*`, `v9_*`, etc.).
+fn check_no_versioned_type_suffix_or_phase_files(
+    os_root: &Path,
+    crates: &[(String, String, std::path::PathBuf)],
+    out: &mut Vec<GateViolation>,
+) {
+    for (tier, _pkg, dir) in crates {
+        if tier == "dev" {
+            continue;
+        }
+        for sub in ["src", "tests"] {
+            let sub_dir = dir.join(sub);
+            if !sub_dir.is_dir() {
+                continue;
+            }
+            for file in collect_rs_files(&sub_dir) {
+                let rel = rel_path(os_root, &file);
+                if let Some(fname) = file.file_name().and_then(|s| s.to_str())
+                    && is_phase_prefixed_filename(fname)
+                {
+                    out.push(GateViolation {
+                        code: "OS_NO_VERSIONED_TYPE_SUFFIX",
+                        file: rel.clone(),
+                        line: 1,
+                        message: format!(
+                            "Phase-prefixed filename `{fname}` forbidden; name files strictly by subsystem responsibility."
+                        ),
+                    });
+                }
+                if sub != "src" {
+                    continue;
+                }
+                let Ok(raw) = fs::read_to_string(&file) else {
+                    continue;
+                };
+                for (idx, line) in raw.lines().enumerate() {
+                    let t = line.trim();
+                    if t.starts_with("//") {
+                        continue;
+                    }
+                    let code = t.split("//").next().unwrap_or("");
+                    if has_forbidden_version_type_def(code) {
+                        out.push(GateViolation {
+                            code: "OS_NO_VERSIONED_TYPE_SUFFIX",
+                            file: rel.clone(),
+                            line: idx + 1,
+                            message: "Legacy `*V2`/`*V3` type suffix forbidden; express wire version via `abi_version`/`format_version`.".to_owned(),
+                        });
                     }
                 }
             }

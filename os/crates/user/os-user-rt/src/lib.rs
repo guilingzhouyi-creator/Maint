@@ -9,6 +9,7 @@
 
 pub mod app_rt;
 pub mod bss_slot;
+pub mod headless;
 pub mod idl_client;
 pub mod portal;
 pub mod storage;
@@ -70,6 +71,6 @@ pub use syscall::{
 };
 #[cfg(feature = "ring1-broker")]
 pub use syscall::{
-    sys_driver_dma_control, sys_driver_grant_bind, sys_input_focus_bump, sys_power_halt_request,
-    sys_preauth_batch_submit, sys_service_bind_channel,
+    sys_driver_dma_control, sys_driver_grant_bind, sys_input_focus_bump, sys_input_focus_switch,
+    sys_power_halt_request, sys_preauth_batch_submit, sys_service_bind_channel,
 };

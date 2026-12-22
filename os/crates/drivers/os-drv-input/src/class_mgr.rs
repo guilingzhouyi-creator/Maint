@@ -7,18 +7,18 @@ use os_abi::constants::{
     SVC_MATCH_SUBCLASS, SVC_MATCH_VENDOR, VIRTIO_SPEC_DEV_INPUT, VIRTIO_SPEC_PCI_VENDOR_ID,
 };
 use os_abi::device_abi::{
-    DeviceDescV2, DriverBindPlanV2, DriverClassId, DriverClassManagerPort, DriverMatchRuleV2,
+    DeviceDesc, DriverBindPlan, DriverClassId, DriverClassManagerPort, DriverMatchRule,
 };
 use os_abi::driver_ports::{BoundDeviceTable, ClassBindProfile, DriverIdAllocator};
 use os_abi::error::KernelErrorCode;
-use os_abi::service_channel::ServiceChannelDescV2;
+use os_abi::service_channel::ServiceChannelDesc;
 use os_abi::thread_abi::TaskPlacementClass;
 
 /// Declarative match rules for PCIe `virtio-input` and ACPI PS/2 i8042 keyboards.
 #[must_use]
-pub const fn default_input_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 2] {
+pub const fn default_input_match_rules(image_hash_prefix: u64) -> [DriverMatchRule; 2] {
     [
-        DriverMatchRuleV2 {
+        DriverMatchRule {
             rule_id: 5001,
             class_id: DRV_CLASS_INPUT,
             bus_kind: BUS_KIND_PCIE_ECAM,
@@ -29,10 +29,10 @@ pub const fn default_input_match_rules(image_hash_prefix: u64) -> [DriverMatchRu
             priority: 120,
             max_dma_budget_mb: 1,
             service_id_hint: 1200,
-            ..DriverMatchRuleV2::empty()
+            ..DriverMatchRule::empty()
         }
         .seal(),
-        DriverMatchRuleV2 {
+        DriverMatchRule {
             rule_id: 5002,
             class_id: DRV_CLASS_INPUT,
             bus_kind: BUS_KIND_ACPI_PLATFORM,
@@ -42,7 +42,7 @@ pub const fn default_input_match_rules(image_hash_prefix: u64) -> [DriverMatchRu
             priority: 100,
             max_dma_budget_mb: 0,
             service_id_hint: 1201,
-            ..DriverMatchRuleV2::empty()
+            ..DriverMatchRule::empty()
         }
         .seal(),
     ]
@@ -51,12 +51,12 @@ pub const fn default_input_match_rules(image_hash_prefix: u64) -> [DriverMatchRu
 /// Declarative multi-input match rules supporting PCIe VirtIO-Input, ACPI PS/2 keyboard,
 /// ACPI PS/2 IntelliMouse (subclass `0x02`), and USB-xHCI-HID dual/multi-mouse devices (`0` hardcoding).
 #[must_use]
-pub const fn default_multi_input_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 4] {
+pub const fn default_multi_input_match_rules(image_hash_prefix: u64) -> [DriverMatchRule; 4] {
     let base = default_input_match_rules(image_hash_prefix);
     [
         base[0],
         base[1],
-        DriverMatchRuleV2 {
+        DriverMatchRule {
             rule_id: 5003,
             class_id: DRV_CLASS_INPUT,
             bus_kind: BUS_KIND_ACPI_PLATFORM,
@@ -67,10 +67,10 @@ pub const fn default_multi_input_match_rules(image_hash_prefix: u64) -> [DriverM
             priority: 110,
             max_dma_budget_mb: 0,
             service_id_hint: 1202,
-            ..DriverMatchRuleV2::empty()
+            ..DriverMatchRule::empty()
         }
         .seal(),
-        DriverMatchRuleV2 {
+        DriverMatchRule {
             rule_id: 5004,
             class_id: DRV_CLASS_INPUT,
             bus_kind: BUS_KIND_USB_XHCI_HID,
@@ -80,7 +80,7 @@ pub const fn default_multi_input_match_rules(image_hash_prefix: u64) -> [DriverM
             priority: 130,
             max_dma_budget_mb: 1,
             service_id_hint: 1203,
-            ..DriverMatchRuleV2::empty()
+            ..DriverMatchRule::empty()
         }
         .seal(),
     ]
@@ -123,7 +123,7 @@ impl<const MAX_DEVS: usize> InputClassManager<MAX_DEVS> {
     }
 
     #[must_use]
-    pub fn channel_for(&self, device_uid: u32) -> Option<(u16, GenHandle, ServiceChannelDescV2)> {
+    pub fn channel_for(&self, device_uid: u32) -> Option<(u16, GenHandle, ServiceChannelDesc)> {
         self.bound.get(device_uid)
     }
 }
@@ -148,9 +148,9 @@ impl<const MAX_DEVS: usize> DriverClassManagerPort for InputClassManager<MAX_DEV
 
     fn build_bind_plan(
         &mut self,
-        dev: &DeviceDescV2,
-        rule: &DriverMatchRuleV2,
-    ) -> Result<DriverBindPlanV2, KernelErrorCode> {
+        dev: &DeviceDesc,
+        rule: &DriverMatchRule,
+    ) -> Result<DriverBindPlan, KernelErrorCode> {
         self.id_alloc
             .build_standard_bind_plan(&INPUT_BIND_PROFILE, dev, rule, 0)
     }
@@ -159,7 +159,7 @@ impl<const MAX_DEVS: usize> DriverClassManagerPort for InputClassManager<MAX_DEV
         &mut self,
         device_uid: u32,
         proc_handle: GenHandle,
-        channel: ServiceChannelDescV2,
+        channel: ServiceChannelDesc,
     ) -> Result<(), KernelErrorCode> {
         let _ = self.bound.bind(device_uid, proc_handle, channel, 1)?;
         Ok(())

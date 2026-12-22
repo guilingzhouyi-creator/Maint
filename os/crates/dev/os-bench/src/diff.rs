@@ -176,6 +176,30 @@ pub fn load_baseline_from_git(
     parse_baseline_snapshot(&text).map(Some)
 }
 
+fn strip_legacy_version_tag(name: &str) -> &str {
+    if let Some(base) = name.strip_suffix("V2").or_else(|| name.strip_suffix("V3")) {
+        base
+    } else if let Some(base) = name
+        .strip_suffix("_v2")
+        .or_else(|| name.strip_suffix("_v3"))
+    {
+        base
+    } else {
+        name
+    }
+}
+
+fn names_match_canonical(old_name: &str, new_name: &str) -> bool {
+    if old_name == new_name {
+        return true;
+    }
+    let norm_old = strip_legacy_version_tag(old_name);
+    if norm_old == new_name {
+        return true;
+    }
+    old_name.replace("_v2_", "_") == new_name
+}
+
 pub fn check_baseline_contract_vs_base(
     cur: &ParsedBaselineSnapshot,
     prev: &ParsedBaselineSnapshot,
@@ -185,7 +209,11 @@ pub fn check_baseline_contract_vs_base(
     let mut tightened = 0usize;
 
     for old_m in &prev.metrics {
-        let Some(new_m) = cur.metrics.iter().find(|m| m.name == old_m.name) else {
+        let Some(new_m) = cur
+            .metrics
+            .iter()
+            .find(|m| names_match_canonical(&old_m.name, &m.name))
+        else {
             violations.push(format!(
                 "[CONTRACT] metric `{}` removed vs `{base_ref}`",
                 old_m.name
@@ -216,7 +244,11 @@ pub fn check_baseline_contract_vs_base(
         }
     }
     for old_f in &prev.footprints {
-        let Some(new_f) = cur.footprints.iter().find(|f| f.name == old_f.name) else {
+        let Some(new_f) = cur
+            .footprints
+            .iter()
+            .find(|f| names_match_canonical(&old_f.name, &f.name))
+        else {
             violations.push(format!(
                 "[CONTRACT] footprint `{}` removed vs `{base_ref}`",
                 old_f.name

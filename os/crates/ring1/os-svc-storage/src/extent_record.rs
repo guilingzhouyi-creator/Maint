@@ -20,17 +20,20 @@ pub const EXTENT_FLAG_TOMBSTONE: u16 = 1 << 0;
 pub struct BlockBitmapAllocator<const WORDS: usize = 16> {
     words: [u64; WORDS],
     total_blocks: usize,
+    next_free_word_hint: usize,
 }
 
 impl<const WORDS: usize> BlockBitmapAllocator<WORDS> {
     pub const ZERO: Self = Self {
         words: [0; WORDS],
         total_blocks: 0,
+        next_free_word_hint: 0,
     };
 
     pub fn init(&mut self, total_blocks: usize) {
         self.words = [0; WORDS];
         self.total_blocks = total_blocks.min(WORDS * 64);
+        self.next_free_word_hint = 0;
     }
 
     #[inline(always)]
@@ -64,9 +67,34 @@ impl<const WORDS: usize> BlockBitmapAllocator<WORDS> {
         }
     }
 
-    /// Allocate `count` contiguous 4 KiB blocks; returns first block index on success.
+    /// Allocate `count` contiguous 4 KiB blocks; fast-paths `count == 1` via `next_free_word_hint`.
     pub fn alloc_contiguous(&mut self, count: usize) -> Option<usize> {
         if count == 0 || count > self.total_blocks {
+            return None;
+        }
+        if count == 1 && WORDS > 0 {
+            let start_w = self.next_free_word_hint % WORDS;
+            for step in 0..WORDS {
+                let w = (start_w + step) % WORDS;
+                let base = w * 64;
+                if base >= self.total_blocks {
+                    continue;
+                }
+                let rem = (self.total_blocks - base).min(64);
+                let valid = if rem == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << rem) - 1
+                };
+                let free = (!self.words[w]) & valid;
+                if free != 0 {
+                    let bit = free.trailing_zeros() as usize;
+                    let idx = base + bit;
+                    self.words[w] |= 1u64 << bit;
+                    self.next_free_word_hint = w;
+                    return Some(idx);
+                }
+            }
             return None;
         }
         let (mut run_start, mut run_len) = (0usize, 0usize);
@@ -80,6 +108,7 @@ impl<const WORDS: usize> BlockBitmapAllocator<WORDS> {
                     for b in run_start..run_start + count {
                         self.set(b, true);
                     }
+                    self.next_free_word_hint = (run_start + count).min(self.total_blocks) >> 6;
                     return Some(run_start);
                 }
             } else {
@@ -101,18 +130,21 @@ impl<const WORDS: usize> BlockBitmapAllocator<WORDS> {
         for b in start..start.saturating_add(count).min(self.total_blocks) {
             self.set(b, false);
         }
+        if count > 0 {
+            self.next_free_word_hint = self.next_free_word_hint.min(start >> 6);
+        }
     }
 }
 
 /// One contiguous on-disk extent (`start_lba`, `sector_count`, `byte_len`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ExtentDescV3 {
+pub struct ExtentDesc {
     pub start_lba: u64,
     pub sector_count: u32,
     pub byte_len: u32,
 }
 
-impl ExtentDescV3 {
+impl ExtentDesc {
     pub const ZERO: Self = Self {
         start_lba: 0,
         sector_count: 0,
@@ -122,7 +154,7 @@ impl ExtentDescV3 {
 
 /// Hash-chained, CRC32C-sealed on-disk V3 multi-extent object or tombstone record (`352 B`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExtentManifestRecordV3 {
+pub struct ExtentManifestRecord {
     pub magic: u32,
     pub slot_index: u32,
     pub pool_uuid: u64,
@@ -133,11 +165,11 @@ pub struct ExtentManifestRecordV3 {
     pub extent_count: u16,
     pub flags: u16,
     pub content_sha256: [u8; 32],
-    pub extents: [ExtentDescV3; EXTENT_POOL_MAX_EXTENTS],
+    pub extents: [ExtentDesc; EXTENT_POOL_MAX_EXTENTS],
     pub crc32c: u32,
 }
 
-impl ExtentManifestRecordV3 {
+impl ExtentManifestRecord {
     pub const ZERO: Self = Self {
         magic: 0,
         slot_index: 0,
@@ -149,7 +181,7 @@ impl ExtentManifestRecordV3 {
         extent_count: 0,
         flags: 0,
         content_sha256: [0; 32],
-        extents: [ExtentDescV3::ZERO; EXTENT_POOL_MAX_EXTENTS],
+        extents: [ExtentDesc::ZERO; EXTENT_POOL_MAX_EXTENTS],
         crc32c: 0,
     };
 
@@ -192,10 +224,10 @@ impl ExtentManifestRecordV3 {
         }
         let mut sha = [0u8; 32];
         sha.copy_from_slice(&raw[48..80]);
-        let mut extents = [ExtentDescV3::ZERO; EXTENT_POOL_MAX_EXTENTS];
+        let mut extents = [ExtentDesc::ZERO; EXTENT_POOL_MAX_EXTENTS];
         for (i, ext) in extents.iter_mut().enumerate() {
             let base = 80 + i * 16;
-            *ext = ExtentDescV3 {
+            *ext = ExtentDesc {
                 start_lba: read_u64_le(raw, base),
                 sector_count: read_u32_le(raw, base + 8),
                 byte_len: read_u32_le(raw, base + 12),

@@ -2,13 +2,13 @@
 
 use os_abi::constants::{DRV_MAX_BATCH_SQE, UI_MAX_DIRTY_RECTS};
 use os_abi::device_abi::DriverClassId;
-use os_abi::display_abi::{DirtyRectV2, DisplaySurfaceGrantV2};
+use os_abi::display_abi::{DirtyRect, DisplaySurfaceGrant};
 use os_abi::driver_loop::{
     DriverControlCmd, DriverHostControlState, DriverHostHealth, DriverHostPort, PollBudget,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::fixed_ring::FixedRing;
-use os_abi::procmgr_abi::HeartbeatFrameV2;
+use os_abi::procmgr_abi::HeartbeatFrame;
 
 use crate::dirty_rect::DamageCoalescer;
 
@@ -16,7 +16,7 @@ use crate::dirty_rect::DamageCoalescer;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DisplayDamageReq {
     pub revocation_epoch: u32,
-    pub rect: DirtyRectV2,
+    pub rect: DirtyRect,
 }
 
 impl DisplayDamageReq {
@@ -24,7 +24,7 @@ impl DisplayDamageReq {
     pub const fn empty() -> Self {
         Self {
             revocation_epoch: 0,
-            rect: DirtyRectV2 {
+            rect: DirtyRect {
                 x: 0,
                 y: 0,
                 width: 0,
@@ -37,7 +37,7 @@ impl DisplayDamageReq {
 /// CPL3 Display Driver Domain Loop Host aligned 1:1 with `DriverDomainLoop` `D0..=D5`.
 #[derive(Debug, Clone)]
 pub struct DisplayDriverHost<const Q: usize = 32> {
-    grant: Option<DisplaySurfaceGrantV2>,
+    grant: Option<DisplaySurfaceGrant>,
     ctrl: DriverHostControlState,
     queue: FixedRing<DisplayDamageReq, Q>,
     coalescer: DamageCoalescer,
@@ -62,7 +62,7 @@ impl<const Q: usize> DisplayDriverHost<Q> {
 
     pub fn attach_surface_grant(
         &mut self,
-        grant: DisplaySurfaceGrantV2,
+        grant: DisplaySurfaceGrant,
     ) -> Result<(), KernelErrorCode> {
         grant.validate()?;
         self.grant = Some(grant);
@@ -96,7 +96,7 @@ impl<const Q: usize> DisplayDriverHost<Q> {
     }
 
     #[must_use]
-    pub const fn last_heartbeat(&self) -> Option<HeartbeatFrameV2> {
+    pub const fn last_heartbeat(&self) -> Option<HeartbeatFrame> {
         self.ctrl.last_heartbeat()
     }
 }
@@ -143,7 +143,7 @@ impl<const Q: usize> DriverHostPort for DisplayDriverHost<Q> {
             self.in_flight_rects = 0;
             return Ok(0);
         }
-        let mut out = [DirtyRectV2::default(); UI_MAX_DIRTY_RECTS];
+        let mut out = [DirtyRect::default(); UI_MAX_DIRTY_RECTS];
         let n = self.coalescer.drain_into(&mut out);
         self.in_flight_rects = 0;
         self.frames_committed = self.frames_committed.saturating_add(1);
@@ -159,12 +159,12 @@ impl<const Q: usize> DriverHostPort for DisplayDriverHost<Q> {
         self.ctrl.mark_quarantined();
         self.grant = None;
         self.queue.clear();
-        let mut dump = [DirtyRectV2::default(); UI_MAX_DIRTY_RECTS];
+        let mut dump = [DirtyRect::default(); UI_MAX_DIRTY_RECTS];
         let _ = self.coalescer.drain_into(&mut dump);
         self.in_flight_rects = 0;
     }
 
-    fn emit_heartbeat(&mut self, frame: HeartbeatFrameV2) {
+    fn emit_heartbeat(&mut self, frame: HeartbeatFrame) {
         self.ctrl.emit_heartbeat(frame);
     }
 

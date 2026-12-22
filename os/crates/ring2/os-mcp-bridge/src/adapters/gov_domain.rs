@@ -3,7 +3,7 @@
 
 use os_abi::Ring0ClientPort;
 use os_abi::constants::{DOMAIN_GOV, OP_GOV_APPLY, OP_GOV_INSPECT};
-use os_abi::uri::CanonicalUriV2;
+use os_abi::uri::CanonicalUri;
 use os_wire_proto::{
     JsonValue, ProtoError, encode_tlv_items, parse_json_strict, static_policy_from_json,
     to_json_string_strict,
@@ -79,7 +79,7 @@ pub fn call<P: Ring0ClientPort>(
             (1u16, b"policy_apply".as_slice()),
             (2u16, canonical.as_bytes()),
         ])?;
-        let uri = CanonicalUriV2::from_raw("kern.gov://policy/ctl").map_err(ProtoError::Kernel)?;
+        let uri = CanonicalUri::from_raw("kern.gov://policy/ctl").map_err(ProtoError::Kernel)?;
         return invoke_kernel_tool_outcome_tlv(
             port,
             &KernelToolCallCtx {

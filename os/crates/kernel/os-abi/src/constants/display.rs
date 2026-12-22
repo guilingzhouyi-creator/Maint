@@ -14,16 +14,16 @@ pub const UI_STATUS_BAR_TEXT_OFF_Y: u16 = 4;
 /// Symmetrical top viewport padding (`10 px`: `720-22-10=43*16`, `768-22-10=46*16`, `800-22-10=48*16`).
 pub const UI_VIEWPORT_PAD_TOP_PX: u16 = 10;
 
-/// Pixel format identifiers (`BootFramebufferDescV2::pixel_format`).
+/// Pixel format identifiers (`BootFramebufferDesc::pixel_format`).
 pub const UI_PIXEL_FMT_BGRX8888: u16 = 1;
 pub const UI_PIXEL_FMT_RGBX8888: u16 = 2;
 
-/// Framebuffer descriptor flags (`BootFramebufferDescV2::flags`).
+/// Framebuffer descriptor flags (`BootFramebufferDesc::flags`).
 pub const KERN_FB_FLAG_PAT_WC_MAPPED: u16 = 1 << 0;
 pub const KERN_FB_FLAG_VIRTIO_GPU: u16 = 1 << 1;
 pub const KERN_FB_FLAG_ALL: u16 = 0x0003;
 
-/// Maximum dirty rectangles batched into one `SurfaceCommitReqV2`.
+/// Maximum dirty rectangles batched into one `SurfaceCommitReq`.
 pub const UI_MAX_DIRTY_RECTS: usize = 16;
 /// Fixed bitmap glyph cell size in pixels (8x16 monospace).
 pub const UI_GLYPH_WIDTH_PX: u16 = 8;

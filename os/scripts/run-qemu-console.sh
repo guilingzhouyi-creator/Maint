@@ -23,7 +23,9 @@ BOOT_EFI="${OS_DIR}/target/x86_64-unknown-uefi/release/os-boot-uefi.efi"
 KERNEL_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-kernel"
 SYSD_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-sysd-bin"
 CONSOLE_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-console-bin"
+EXPLORER_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-explorer-bin"
 BLKDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-blkdrv-bin"
+INPUTDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-inputdrv-bin"
 
 if [[ ! -f "${BOOT_EFI}" || ! -f "${KERNEL_ELF}" || ! -f "${SYSD_ELF}" || ! -f "${CONSOLE_ELF}" || ! -f "${BLKDRV_ELF}" ]]; then
     echo "ERROR: Build release artifacts first (os-boot-uefi.efi, os-kernel, os-sysd-bin, os-console-bin, os-blkdrv-bin)." >&2
@@ -42,6 +44,12 @@ stage_esp() {
     cp "${CONSOLE_ELF}" "${esp_dir}/EFI/OS/CONSOLE.ELF"
     if [[ "${include_blkdrv}" == "yes" ]]; then
         cp "${BLKDRV_ELF}" "${esp_dir}/EFI/OS/BLKDRV.ELF"
+    fi
+    if [[ -f "${INPUTDRV_ELF}" ]]; then
+        cp "${INPUTDRV_ELF}" "${esp_dir}/EFI/OS/INPUTDRV.ELF"
+    fi
+    if [[ -f "${EXPLORER_ELF}" ]]; then
+        cp "${EXPLORER_ELF}" "${esp_dir}/EFI/OS/EXPLORER.ELF"
     fi
     if [[ "${boot_mode}" == "INTERACTIVE" ]]; then
         printf "INTERACTIVE\n" > "${esp_dir}/EFI/OS/BOOTMODE.CFG"
@@ -80,6 +88,8 @@ if [[ "${MODE}" == "gui" ]]; then
         -drive if=pflash,format=raw,readonly=on,file="${OVMF_CODE}" \
         -drive format=raw,file="fat:rw:${ESP_DIR}" \
         "${QEMU_DISK_ARGS[@]}" \
+        -device virtio-keyboard-pci \
+        -device virtio-mouse-pci \
         -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
         -serial stdio \
         -no-reboot
@@ -190,9 +200,9 @@ try:
             time.sleep(0.015)
         time.sleep(0.25)
 
-    # Verify non-halt T2 approval (`storage.disk.format --device 1`) opens Ring 1 Layer 2 card,
+    # Verify non-halt T2 approval (`storage.disk.format --device-id 1`) opens Ring 1 Layer 2 card,
     # accepts 'a', and DOES NOT HALT!
-    for ch in b"storage.disk.format --device 1\n":
+    for ch in b"storage.disk.format --device-id 1\n":
         ser.sendall(bytes([ch]))
         time.sleep(0.015)
     time.sleep(0.25)

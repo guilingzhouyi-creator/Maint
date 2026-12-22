@@ -95,7 +95,7 @@ pub struct CancelledParams {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceReadParams {
     pub uri_raw: String,
-    pub canonical_uri: os_abi::uri::CanonicalUriV2,
+    pub canonical_uri: os_abi::uri::CanonicalUri,
 }
 
 /// Negotiate an MCP protocol revision; unsupported client versions fail closed.
@@ -268,8 +268,7 @@ pub fn parse_resource_read_params(
     if uri_raw.is_empty() || uri_raw.len() > MAX_APPROVAL_SUMMARY_BYTES {
         return Err(ProtoError::InvalidParams("uri bounds"));
     }
-    let canonical_uri =
-        os_abi::uri::CanonicalUriV2::from_raw(uri_raw).map_err(ProtoError::Kernel)?;
+    let canonical_uri = os_abi::uri::CanonicalUri::from_raw(uri_raw).map_err(ProtoError::Kernel)?;
     Ok(ResourceReadParams {
         uri_raw: String::from(uri_raw),
         canonical_uri,

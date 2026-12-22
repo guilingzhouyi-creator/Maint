@@ -6,10 +6,10 @@
 
 use os_abi::Ring0ClientPort;
 use os_abi::arch_port::{ArchPort, AsidPoolId, FrameId, IommuDomainId, PagePerms, VSpaceId};
-use os_abi::boot::{BootRingTableV2, MemoryMapEntryV2};
-use os_abi::boot_info::KernelBootInfoV2;
-use os_abi::bus_frame::OperationManifestV2;
-use os_abi::bus_payload::{ElicitationRespondPayloadV2, encode_args_tlv_v2};
+use os_abi::boot::{BootRingTable, MemoryMapEntry};
+use os_abi::boot_info::KernelBootInfo;
+use os_abi::bus_frame::OperationManifest;
+use os_abi::bus_payload::{ElicitationRespondPayload, encode_args_tlv};
 use os_abi::codec::crc32c_abi;
 use os_abi::constants::{
     ABI_BOOT_MAGIC, ABI_NATIVE_INLINE_PAYLOAD_MAX, ABI_PAGE_SHIFT_4K, ABI_VERSION, DOMAIN_STORAGE,
@@ -21,15 +21,15 @@ use os_abi::constants::{
     SVC_TIER_T0_READ_ONLY, SVC_TIER_T2_ELEVATED,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlEffectMask, IdlOpContractV2, IdlParamSpecV2, copy_fixed_ascii};
+use os_abi::idl::{IdlEffectMask, IdlOpContract, IdlParamSpec, copy_fixed_ascii};
 use os_abi::native_bus::approval_action_sha256;
 use os_abi::native_bus::{
     ApprovalAuthority, FrontendKind, NativeCapRef, NativeOpKind, NativePrincipalRole,
-    NativeRequestV2, ObjectId, ObjectVersion, OperationPhase,
+    NativeRequest, ObjectId, ObjectVersion, OperationPhase,
 };
-use os_abi::policy::{PrincipalCeilingV2, StaticNamespaceBindingV2, StaticUriPrefixV2};
-use os_abi::policy_desc::StaticPolicyDescV2;
-use os_abi::uri::CanonicalUriV2;
+use os_abi::policy::{PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
+use os_abi::policy_desc::StaticPolicyDesc;
+use os_abi::uri::CanonicalUri;
 use os_console::user_iface::{HandleBinding, Ring2Session};
 use os_svc_bus::IdlSchemaRegistry;
 use os_svc_compositor::{ApprovalPromptSpec, ApprovalPromptView, ApprovalProxyQueue};
@@ -127,15 +127,15 @@ impl ArchPort for TestArch {
     }
 }
 
-fn prefix(raw: &str) -> StaticUriPrefixV2 {
-    match CanonicalUriV2::from_raw(raw).and_then(|c| StaticUriPrefixV2::from_canonical(&c)) {
+fn prefix(raw: &str) -> StaticUriPrefix {
+    match CanonicalUri::from_raw(raw).and_then(|c| StaticUriPrefix::from_canonical(&c)) {
         Ok(p) => p,
-        Err(_) => StaticUriPrefixV2::empty(),
+        Err(_) => StaticUriPrefix::empty(),
     }
 }
 
-fn make_manifest(domain_id: u16, tool_id: u32, tier: u8, flags: u16) -> OperationManifestV2 {
-    let mut m = OperationManifestV2 {
+fn make_manifest(domain_id: u16, tool_id: u32, tier: u8, flags: u16) -> OperationManifest {
+    let mut m = OperationManifest {
         tool_id,
         domain_id,
         required_tier: tier,
@@ -160,10 +160,10 @@ fn make_op_contract(
     tier: u8,
     rights: u32,
     name: &str,
-) -> IdlOpContractV2 {
+) -> IdlOpContract {
     let (buf, n) = copy_fixed_ascii::<48>(name);
     let (sbuf, sn) = copy_fixed_ascii::<64>("test contract");
-    IdlOpContractV2 {
+    IdlOpContract {
         domain_id,
         operation_id,
         contract_version: 1,
@@ -177,19 +177,19 @@ fn make_op_contract(
         max_reply_bytes: 512,
         return_schema_id: 1,
         param_count: 0,
-        params: [IdlParamSpecV2::empty(); os_abi::constants::IDL_MAX_PARAMS],
+        params: [IdlParamSpec::empty(); os_abi::constants::IDL_MAX_PARAMS],
         name: buf,
         name_len: n,
         summary: sbuf,
         summary_len: sn,
-        value_hints_pool: [0; 64],
+        value_hints_pool: [0; os_abi::constants::IDL_VALUE_HINTS_POOL_BYTES],
         schema_sha256: [0; 32],
     }
     .sealed()
 }
 
 fn build_kernel() -> KernelState<TestArch, 32, 32, 8> {
-    let mut desc = StaticPolicyDescV2::zeroed();
+    let mut desc = StaticPolicyDesc::zeroed();
     desc.deny_agent_subprocesses = 1;
     desc.fail_closed_ledger = 1;
     desc.default_permit_ttl_secs = 60;
@@ -211,7 +211,7 @@ fn build_kernel() -> KernelState<TestArch, 32, 32, 8> {
     .into_iter()
     .enumerate()
     {
-        desc.ceilings[idx] = PrincipalCeilingV2 {
+        desc.ceilings[idx] = PrincipalCeiling {
             kind,
             max_tier: SVC_TIER_MAX,
             require_elicitation_for_t2: 1,
@@ -224,7 +224,7 @@ fn build_kernel() -> KernelState<TestArch, 32, 32, 8> {
         };
     }
     desc.binding_count = 1;
-    desc.bindings[0] = StaticNamespaceBindingV2 {
+    desc.bindings[0] = StaticNamespaceBinding {
         mount_prefix: prefix("kern.storage://pool"),
         provider_scheme: prefix("kern.storage://"),
         target_root: prefix("kern.storage://pool"),
@@ -232,7 +232,7 @@ fn build_kernel() -> KernelState<TestArch, 32, 32, 8> {
         flags: 0,
         reserved: 0,
     };
-    let mut boot = KernelBootInfoV2 {
+    let mut boot = KernelBootInfo {
         magic: ABI_BOOT_MAGIC,
         abi_version: ABI_VERSION,
         arch_id: KERN_ARCH_X86_64,
@@ -254,8 +254,8 @@ fn build_kernel() -> KernelState<TestArch, 32, 32, 8> {
         root_cnode_guard_bits: 0,
         boot_ring_count: 1,
         entropy_seed: [0x33; 32],
-        mem_map_entry_size: core::mem::size_of::<MemoryMapEntryV2>() as u16,
-        boot_ring_entry_size: core::mem::size_of::<BootRingTableV2>() as u16,
+        mem_map_entry_size: core::mem::size_of::<MemoryMapEntry>() as u16,
+        boot_ring_entry_size: core::mem::size_of::<BootRingTable>() as u16,
         reserved1: 0,
         kernel_cmd_ring_phys: 0x7000,
         kernel_cmd_ring_len: 64,
@@ -269,8 +269,8 @@ fn build_kernel() -> KernelState<TestArch, 32, 32, 8> {
     };
     let raw = boot.to_le_bytes();
     boot.header_crc32c = crc32c_abi(&raw[..184]);
-    static MANIFESTS: std::sync::OnceLock<[OperationManifestV2; 2]> = std::sync::OnceLock::new();
-    let manifests: &'static [OperationManifestV2] = MANIFESTS
+    static MANIFESTS: std::sync::OnceLock<[OperationManifest; 2]> = std::sync::OnceLock::new();
+    let manifests: &'static [OperationManifest] = MANIFESTS
         .get_or_init(|| {
             [
                 make_manifest(
@@ -348,7 +348,7 @@ fn trace1_native_ring0_ring1_ring2_closed_loop_with_reply_drop_recovery() {
     assert!(!session.can_approve());
 
     // Capability-filtered discovery: T0 read-only caller sees ONLY list, not T2 write!
-    let mut page = [IdlOpContractV2::empty(); 4];
+    let mut page = [IdlOpContract::empty(); 4];
     let cnt_t0 = catalog.discover_scoped(SVC_TIER_T0_READ_ONLY, KERN_CAP_RIGHT_READ, "", &mut page);
     assert_eq!(cnt_t0, 1);
     assert_eq!(page[0].operation_id, OP_STORAGE_LIST);
@@ -370,7 +370,7 @@ fn trace1_native_ring0_ring1_ring2_closed_loop_with_reply_drop_recovery() {
     }) else {
         std::process::exit(101);
     };
-    let Ok(target_uri) = CanonicalUriV2::from_raw("kern.storage://pool/doc42") else {
+    let Ok(target_uri) = CanonicalUri::from_raw("kern.storage://pool/doc42") else {
         std::process::exit(101);
     };
     let Ok(local_handle) = session.open_handle(HandleBinding {
@@ -391,9 +391,9 @@ fn trace1_native_ring0_ring1_ring2_closed_loop_with_reply_drop_recovery() {
     };
     assert!(session.resolve_handle(local_handle, svc_gen).is_ok());
 
-    // Build typed NativeRequestV2 (no JSON, no MCP).
+    // Build typed NativeRequest (no JSON, no MCP).
     let mut args_tlv = [0u8; ABI_NATIVE_INLINE_PAYLOAD_MAX];
-    let Ok(args_len) = encode_args_tlv_v2(&[(1, b"v18-content")], &mut args_tlv) else {
+    let Ok(args_len) = encode_args_tlv(&[(1, b"v18-content")], &mut args_tlv) else {
         std::process::exit(101);
     };
     let mut caps = [NativeCapRef::default(); 4];
@@ -403,7 +403,7 @@ fn trace1_native_ring0_ring1_ring2_closed_loop_with_reply_drop_recovery() {
         rights_mask: full_rights,
         object_kind: KERN_OBJ_DEVICE,
     };
-    let mut req = NativeRequestV2 {
+    let mut req = NativeRequest {
         domain_id: DOMAIN_STORAGE,
         operation_id: OP_STORAGE_WRITE_NEW_VERSION,
         op_kind: NativeOpKind::Preview,
@@ -522,7 +522,7 @@ fn trace1_native_ring0_ring1_ring2_closed_loop_with_reply_drop_recovery() {
     assert_eq!(commit_count, 1);
 
     // 5. Caller recovers from dropped reply via QueryReceipt WITHOUT re-executing!
-    let query_req = NativeRequestV2 {
+    let query_req = NativeRequest {
         op_kind: NativeOpKind::QueryReceipt,
         request_id: 2,
         ..req
@@ -549,16 +549,16 @@ fn trace1_native_ring0_ring1_ring2_closed_loop_with_reply_drop_recovery() {
     assert_eq!(replay.version_after, 18);
     assert_eq!(commit_count, 1);
     let mut bad_args = [0u8; ABI_NATIVE_INLINE_PAYLOAD_MAX];
-    let Ok(bad_len) = encode_args_tlv_v2(&[(1, b"tampered")], &mut bad_args) else {
+    let Ok(bad_len) = encode_args_tlv(&[(1, b"tampered")], &mut bad_args) else {
         std::process::exit(101);
     };
-    let _conflict_req = NativeRequestV2 {
+    let _conflict_req = NativeRequest {
         args_tlv: bad_args,
         args_len: bad_len as u16,
         ..req
     };
     // 7. Cancel on an already Applied key NEVER flips receipt or reports Cancelled.
-    let cancel_applied = NativeRequestV2 {
+    let cancel_applied = NativeRequest {
         op_kind: NativeOpKind::Cancel,
         request_id: 3,
         ..req
@@ -575,7 +575,7 @@ fn trace1_native_ring0_ring1_ring2_closed_loop_with_reply_drop_recovery() {
     assert_eq!(cancel_conflict.receipt_seq, exec_reply.receipt_seq);
 
     // 8. Cancel on a fresh idempotency_key fences future Execute & replays idempotently.
-    let fresh_cancel = NativeRequestV2 {
+    let fresh_cancel = NativeRequest {
         op_kind: NativeOpKind::Cancel,
         request_id: 4,
         idempotency_key: 0xDEAD_BEEF_9901,
@@ -589,7 +589,7 @@ fn trace1_native_ring0_ring1_ring2_closed_loop_with_reply_drop_recovery() {
     assert_eq!(cancelled_once.phase, OperationPhase::Cancelled);
     let Ok(cancelled_replay) = kernel.invoke_native_with_commit(
         human_ep,
-        &NativeRequestV2 {
+        &NativeRequest {
             request_id: 5,
             ..fresh_cancel
         },
@@ -602,7 +602,7 @@ fn trace1_native_ring0_ring1_ring2_closed_loop_with_reply_drop_recovery() {
     assert_eq!(
         kernel.invoke_native_with_commit(
             human_ep,
-            &NativeRequestV2 {
+            &NativeRequest {
                 op_kind: NativeOpKind::Execute,
                 request_id: 6,
                 ..fresh_cancel
@@ -651,7 +651,7 @@ fn trace1_native_ring0_ring1_ring2_closed_loop_with_reply_drop_recovery() {
         rights_mask: KERN_CAP_RIGHT_READ,
         object_kind: KERN_OBJ_DEVICE,
     };
-    let mut read_req = NativeRequestV2 {
+    let mut read_req = NativeRequest {
         operation_id: OP_STORAGE_LIST,
         op_kind: NativeOpKind::Execute,
         approval_id: 0,
@@ -753,7 +753,7 @@ fn trace2_post_approval_cap_revoke_and_service_restart_invalidation() {
     }) else {
         std::process::exit(101);
     };
-    let Ok(uri) = CanonicalUriV2::from_raw("kern.storage://pool/doc99") else {
+    let Ok(uri) = CanonicalUri::from_raw("kern.storage://pool/doc99") else {
         std::process::exit(101);
     };
     let Ok(h) = session.open_handle(HandleBinding {
@@ -773,7 +773,7 @@ fn trace2_post_approval_cap_revoke_and_service_restart_invalidation() {
         std::process::exit(101);
     };
     // Single IdlSchemaRegistry exposes both contracts under full_rights.
-    let mut one = [IdlOpContractV2::empty(); 1];
+    let mut one = [IdlOpContract::empty(); 1];
     assert_eq!(
         catalog.discover_scoped(SVC_TIER_MAX, full_rights, "", &mut one),
         1
@@ -781,7 +781,7 @@ fn trace2_post_approval_cap_revoke_and_service_restart_invalidation() {
 
     // Approve operation, then REVOKE capability before execution!
     let mut args_tlv = [0u8; ABI_NATIVE_INLINE_PAYLOAD_MAX];
-    let Ok(args_len) = encode_args_tlv_v2(&[(1, b"del")], &mut args_tlv) else {
+    let Ok(args_len) = encode_args_tlv(&[(1, b"del")], &mut args_tlv) else {
         std::process::exit(101);
     };
     let Ok(aid) = kernel.request_approval(
@@ -805,7 +805,7 @@ fn trace2_post_approval_cap_revoke_and_service_restart_invalidation() {
     let Some(nonce) = rec.nonce() else {
         std::process::exit(101);
     };
-    let approve_payload = ElicitationRespondPayloadV2 {
+    let approve_payload = ElicitationRespondPayload {
         approval_id: aid,
         policy_epoch: rec.policy_epoch,
         session_badge: rec.session_badge,
@@ -843,7 +843,7 @@ fn trace2_post_approval_cap_revoke_and_service_restart_invalidation() {
         rights_mask: full_rights,
         object_kind: KERN_OBJ_DEVICE,
     };
-    let req = NativeRequestV2 {
+    let req = NativeRequest {
         domain_id: DOMAIN_STORAGE,
         operation_id: OP_STORAGE_WRITE_NEW_VERSION,
         op_kind: NativeOpKind::Execute,
@@ -901,7 +901,7 @@ fn plan_d1_unmapped_principals_and_c1_mutating_idempotency_and_unknown_phase() {
     }) else {
         std::process::exit(101);
     };
-    let Ok(uri) = CanonicalUriV2::from_raw("kern.storage://pool/doc_indet") else {
+    let Ok(uri) = CanonicalUri::from_raw("kern.storage://pool/doc_indet") else {
         std::process::exit(101);
     };
     let mut caps = [NativeCapRef::default(); 4];
@@ -912,7 +912,7 @@ fn plan_d1_unmapped_principals_and_c1_mutating_idempotency_and_unknown_phase() {
         object_kind: KERN_OBJ_DEVICE,
     };
     let mut args_tlv = [0u8; ABI_NATIVE_INLINE_PAYLOAD_MAX];
-    let Ok(args_len) = encode_args_tlv_v2(&[(1, b"indet")], &mut args_tlv) else {
+    let Ok(args_len) = encode_args_tlv(&[(1, b"indet")], &mut args_tlv) else {
         std::process::exit(101);
     };
 
@@ -927,7 +927,7 @@ fn plan_d1_unmapped_principals_and_c1_mutating_idempotency_and_unknown_phase() {
     }) else {
         std::process::exit(101);
     };
-    let read_req = NativeRequestV2 {
+    let read_req = NativeRequest {
         domain_id: DOMAIN_STORAGE,
         operation_id: OP_STORAGE_LIST,
         op_kind: NativeOpKind::Read,
@@ -959,7 +959,7 @@ fn plan_d1_unmapped_principals_and_c1_mutating_idempotency_and_unknown_phase() {
     }) else {
         std::process::exit(101);
     };
-    let zero_key_mut = NativeRequestV2 {
+    let zero_key_mut = NativeRequest {
         domain_id: DOMAIN_STORAGE,
         operation_id: OP_STORAGE_WRITE_NEW_VERSION,
         op_kind: NativeOpKind::Execute,
@@ -1003,7 +1003,7 @@ fn plan_d1_unmapped_principals_and_c1_mutating_idempotency_and_unknown_phase() {
     let Some(nonce) = rec.nonce() else {
         std::process::exit(101);
     };
-    let approve_payload = ElicitationRespondPayloadV2 {
+    let approve_payload = ElicitationRespondPayload {
         approval_id: aid,
         policy_epoch: rec.policy_epoch,
         session_badge: rec.session_badge,
@@ -1022,7 +1022,7 @@ fn plan_d1_unmapped_principals_and_c1_mutating_idempotency_and_unknown_phase() {
             .approval_respond_payload(approver, &approve_payload)
             .is_ok()
     );
-    let mut_req = NativeRequestV2 {
+    let mut_req = NativeRequest {
         idempotency_key: 4242,
         approval_id: aid,
         ..zero_key_mut
@@ -1036,7 +1036,7 @@ fn plan_d1_unmapped_principals_and_c1_mutating_idempotency_and_unknown_phase() {
         Err(KernelErrorCode::Suspended)
     );
     assert_eq!(commits, 1);
-    let q_req = NativeRequestV2 {
+    let q_req = NativeRequest {
         op_kind: NativeOpKind::QueryReceipt,
         request_id: 3,
         ..mut_req

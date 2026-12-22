@@ -7,7 +7,7 @@ use os_abi::constants::{
     OP_STORAGE_UNMOUNT, SVC_TIER_T2_ELEVATED,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlCellV2, IdlColumnDescV2, IdlResultTableV2};
+use os_abi::idl::{IdlCell, IdlColumnDesc, IdlResultTable};
 use os_abi::operation_abi::{
     CatalogEntryState, DataFreshness, DependencyNodeState, PlanLifecyclePhase, ProcessRealm,
     ResourceKind,
@@ -20,12 +20,12 @@ use os_svc_bus::{
     CORE_DOMAIN_CONTRACT_COUNT, ContractSidecarTable, DepNode, DependencyGraph,
     IdempotencyScopeKey, IdlSchemaRegistry, LedgerRegisterOutcome, OperationReceiptLedger,
     OutputStreamRing, PipeStageSpec, Plan9TypedPipeline, PresentationMeta, SemanticDepProfile,
-    StreamEmitSpec, WorkspaceDepSpec, WorkspaceManifestV2, project_registry_to_view,
+    StreamEmitSpec, WorkspaceDepSpec, WorkspaceManifest, project_registry_to_view,
 };
 
 #[test]
 fn builtins_include_mount_unmount_and_workspace_activate_with_projection() {
-    assert_eq!(CORE_DOMAIN_CONTRACT_COUNT, 32);
+    assert_eq!(CORE_DOMAIN_CONTRACT_COUNT, 37);
     let reg_res = IdlSchemaRegistry::<64>::with_builtins();
     assert!(reg_res.is_ok());
     let Ok(reg) = reg_res else {
@@ -45,7 +45,7 @@ fn builtins_include_mount_unmount_and_workspace_activate_with_projection() {
             .map(|c| c.operation_id),
         Some(OP_NS_WORKSPACE_ACTIVATE)
     );
-    let mut view = CatalogProjectionView::<32>::new();
+    let mut view = CatalogProjectionView::<48>::new();
     let attached = 1u32 << DOMAIN_STORAGE;
     let projected = project_registry_to_view(
         &reg,
@@ -68,7 +68,7 @@ fn builtins_include_mount_unmount_and_workspace_activate_with_projection() {
 
 #[test]
 fn dependency_graph_enforces_acyclicity_depth_visibility_and_workspace_profiles() {
-    // 1. Data-driven WorkspaceManifestV2 build-only vs vm-debug
+    // 1. Data-driven WorkspaceManifest build-only vs vm-debug
     const BUILD_DEPS: &[WorkspaceDepSpec] = &[
         WorkspaceDepSpec {
             kind: ResourceKind::Service,
@@ -118,7 +118,7 @@ fn dependency_graph_enforces_acyclicity_depth_visibility_and_workspace_profiles(
             label: "cap:hw-virt",
         },
     ];
-    let build_m = WorkspaceManifestV2 {
+    let build_m = WorkspaceManifest {
         name: "workspace:build-only",
         root_resource_id: 1,
         deps: BUILD_DEPS,
@@ -136,7 +136,7 @@ fn dependency_graph_enforces_acyclicity_depth_visibility_and_workspace_profiles(
     assert!(rep_build.runnable);
     assert_eq!(rep_build.blocker_count, 0);
 
-    let vm_m = WorkspaceManifestV2 {
+    let vm_m = WorkspaceManifest {
         name: "workspace:vm-debug",
         root_resource_id: 2,
         deps: VM_DEPS,
@@ -376,9 +376,9 @@ fn output_stream_ring_backpressure_watchdog_resync_and_pipeline_freshness() {
     assert!(saw_gap);
 
     // Plan 9 pipeline rejects DataFreshness::Unavailable before computing.
-    let mut tbl = IdlResultTableV2::new("T");
-    let _ = tbl.add_column(IdlColumnDescV2::new("K", 8));
-    let _ = tbl.push_row(&[IdlCellV2::U64(1)]);
+    let mut tbl = IdlResultTable::new("T");
+    let _ = tbl.add_column(IdlColumnDesc::new("K", 8));
+    let _ = tbl.push_row(&[IdlCell::U64(1)]);
     let mut pipe = Plan9TypedPipeline::new();
     assert_eq!(pipe.push_stage(PipeStageSpec::sort_by("K", false)), Ok(()));
     assert!(matches!(
@@ -394,10 +394,10 @@ fn output_stream_ring_backpressure_watchdog_resync_and_pipeline_freshness() {
 #[test]
 fn plan9_in_place_pipeline_matches_copying_executor_on_partial_scrambled_subsets() {
     use os_abi::pipeline_abi::PipeCmpOp;
-    let mut src = IdlResultTableV2::new("JOBS");
-    assert!(src.add_column(IdlColumnDescV2::new("ID", 8)).is_ok());
-    assert!(src.add_column(IdlColumnDescV2::new("SCORE", 8)).is_ok());
-    assert!(src.add_column(IdlColumnDescV2::new("TAG", 12)).is_ok());
+    let mut src = IdlResultTable::new("JOBS");
+    assert!(src.add_column(IdlColumnDesc::new("ID", 8)).is_ok());
+    assert!(src.add_column(IdlColumnDesc::new("SCORE", 8)).is_ok());
+    assert!(src.add_column(IdlColumnDesc::new("TAG", 12)).is_ok());
     for (id, score, tag) in [
         (10u64, 50u64, "keep"),
         (11, 10, "drop"),
@@ -408,12 +408,8 @@ fn plan9_in_place_pipeline_matches_copying_executor_on_partial_scrambled_subsets
         (16, 80, "keep"),
     ] {
         assert!(
-            src.push_row(&[
-                IdlCellV2::U64(id),
-                IdlCellV2::U64(score),
-                IdlCellV2::text(tag)
-            ])
-            .is_ok()
+            src.push_row(&[IdlCell::U64(id), IdlCell::U64(score), IdlCell::text(tag)])
+                .is_ok()
         );
     }
 

@@ -2,18 +2,19 @@
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, zero architecture tokens).
 
 use crate::constants::{
-    ABI_DOM_IDL_CONTRACT_V2, ABI_MAX_CANONICAL_ARGS_BYTES, IDL_CONTRACT_FLAG_ALL, IDL_MAX_PARAMS,
-    IDL_PARAM_FLAG_ALL, IDL_PARAM_NAME_BYTES, IDL_SUMMARY_BYTES, KERN_CAP_RIGHT_ALL,
-    KERN_OBJ_KIND_MAX, SVC_TIER_MAX, SVC_TIER_T0_READ_ONLY,
+    ABI_DOM_IDL_CONTRACT_V2, ABI_MAX_CANONICAL_ARGS_BYTES, IDL_CONTRACT_FLAG_ALL,
+    IDL_HINT_DESC_SEP, IDL_MAX_PARAMS, IDL_PARAM_FLAG_ALL, IDL_PARAM_NAME_BYTES, IDL_SUMMARY_BYTES,
+    IDL_VALUE_HINTS_POOL_BYTES, KERN_CAP_RIGHT_ALL, KERN_OBJ_KIND_MAX, SVC_TIER_MAX,
+    SVC_TIER_T0_READ_ONLY,
 };
 use crate::crypto::Sha256;
 use crate::error::KernelErrorCode;
 pub use crate::idl::prim::{IdlEffectMask, IdlPrimitiveType, copy_fixed_ascii};
 use crate::native_bus::{NativeOpKind, NativeOperationSpec};
 
-/// Fixed-size parameter contract embedded in [`IdlOpContractV2`].
+/// Fixed-size parameter contract embedded in [`IdlOpContract`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IdlParamSpecV2 {
+pub struct IdlParamSpec {
     pub field_id: u16,
     pub prim_type: IdlPrimitiveType,
     pub param_flags: u8,
@@ -29,7 +30,7 @@ pub struct IdlParamSpecV2 {
     pub hints_len: u8,
 }
 
-impl IdlParamSpecV2 {
+impl IdlParamSpec {
     #[must_use]
     pub const fn empty() -> Self {
         Self {
@@ -91,7 +92,7 @@ impl IdlParamSpecV2 {
 /// Complete machine-readable Native OS IDL operation contract (shared by human console,
 /// Ring 1 services, AI agents, and offline multi-language SDK generators).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IdlOpContractV2 {
+pub struct IdlOpContract {
     pub domain_id: u16,
     pub operation_id: u32,
     pub contract_version: u16,
@@ -105,16 +106,16 @@ pub struct IdlOpContractV2 {
     pub max_reply_bytes: u16,
     pub return_schema_id: u16,
     pub param_count: u8,
-    pub params: [IdlParamSpecV2; IDL_MAX_PARAMS],
+    pub params: [IdlParamSpec; IDL_MAX_PARAMS],
     pub name: [u8; 48],
     pub name_len: u8,
     pub summary: [u8; IDL_SUMMARY_BYTES],
     pub summary_len: u8,
-    pub value_hints_pool: [u8; 64],
+    pub value_hints_pool: [u8; IDL_VALUE_HINTS_POOL_BYTES],
     pub schema_sha256: [u8; 32],
 }
 
-impl IdlOpContractV2 {
+impl IdlOpContract {
     #[must_use]
     pub const fn empty() -> Self {
         Self {
@@ -131,12 +132,12 @@ impl IdlOpContractV2 {
             max_reply_bytes: 0,
             return_schema_id: 0,
             param_count: 0,
-            params: [const { IdlParamSpecV2::empty() }; IDL_MAX_PARAMS],
+            params: [const { IdlParamSpec::empty() }; IDL_MAX_PARAMS],
             name: [0u8; 48],
             name_len: 0,
             summary: [0u8; IDL_SUMMARY_BYTES],
             summary_len: 0,
-            value_hints_pool: [0u8; 64],
+            value_hints_pool: [0u8; IDL_VALUE_HINTS_POOL_BYTES],
             schema_sha256: [0u8; 32],
         }
     }
@@ -163,7 +164,7 @@ impl IdlOpContractV2 {
     }
 
     #[must_use]
-    pub const fn active_params(&self) -> &[IdlParamSpecV2] {
+    pub const fn active_params(&self) -> &[IdlParamSpec] {
         let mut end = self.param_count as usize;
         if end > IDL_MAX_PARAMS {
             end = IDL_MAX_PARAMS;
@@ -173,7 +174,7 @@ impl IdlOpContractV2 {
 
     #[inline]
     #[must_use]
-    pub const fn param_value_hints_bytes(&self, p: &IdlParamSpecV2) -> &[u8] {
+    pub const fn param_value_hints_bytes(&self, p: &IdlParamSpec) -> &[u8] {
         let o = p.hints_off as usize;
         let l = p.hints_len as usize;
         if o > self.value_hints_pool.len() || l > self.value_hints_pool.len() - o {
@@ -183,8 +184,29 @@ impl IdlOpContractV2 {
     }
 
     #[must_use]
-    pub const fn param_value_hints(&self, p: &IdlParamSpecV2) -> &str {
-        match core::str::from_utf8(self.param_value_hints_bytes(p)) {
+    pub const fn param_value_hints(&self, p: &IdlParamSpec) -> &str {
+        let raw = self.param_value_hints_bytes(p);
+        let mut sep = 0usize;
+        while sep < raw.len() && raw[sep] != IDL_HINT_DESC_SEP {
+            sep += 1;
+        }
+        match core::str::from_utf8(raw.split_at(sep).0) {
+            Ok(s) => s,
+            Err(_) => "",
+        }
+    }
+
+    #[must_use]
+    pub const fn param_description(&self, p: &IdlParamSpec) -> &str {
+        let raw = self.param_value_hints_bytes(p);
+        let mut sep = 0usize;
+        while sep < raw.len() && raw[sep] != IDL_HINT_DESC_SEP {
+            sep += 1;
+        }
+        if sep >= raw.len() {
+            return "";
+        }
+        match core::str::from_utf8(raw.split_at(sep + 1).1) {
             Ok(s) => s,
             Err(_) => "",
         }

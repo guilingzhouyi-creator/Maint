@@ -1,6 +1,6 @@
 //! Zero-VRAM-readback 64-bit streaming Write-Combining dirty-rectangle framebuffer blitter.
 
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
 
 /// Pure safe slice dirty-rectangle copy with optional band Y origin (0 reads from dst).
@@ -14,7 +14,7 @@ pub fn blit_dirty_rect_band_slice(
     width_px: usize,
     height_px: usize,
     band_y_origin: usize,
-    rect: DirtyRectV2,
+    rect: DirtyRect,
 ) -> Result<usize, KernelErrorCode> {
     let clipped = rect.clip(width_px as u16, height_px as u16);
     if clipped.is_empty() {
@@ -59,7 +59,7 @@ pub fn blit_dirty_rect_slice(
     src_stride_px: usize,
     width_px: usize,
     height_px: usize,
-    rect: DirtyRectV2,
+    rect: DirtyRect,
 ) -> Result<usize, KernelErrorCode> {
     blit_dirty_rect_band_slice(
         dst_pixels,
@@ -109,7 +109,7 @@ pub unsafe fn blit_dirty_rect_wc_nofence(
     target: WcBlitTarget,
     src_pixels: &[u32],
     src_stride_px: usize,
-    rect: DirtyRectV2,
+    rect: DirtyRect,
 ) -> Result<usize, KernelErrorCode> {
     let WcBlitTarget {
         dst_fb_va,
@@ -180,7 +180,7 @@ pub unsafe fn blit_dirty_rect_wc(
     target: WcBlitTarget,
     src_pixels: &[u32],
     src_stride_px: usize,
-    rect: DirtyRectV2,
+    rect: DirtyRect,
 ) -> Result<usize, KernelErrorCode> {
     // SAFETY: Forwarded from caller's identical framebuffer mapping precondition.
     let copied = unsafe { blit_dirty_rect_wc_nofence(target, src_pixels, src_stride_px, rect)? };

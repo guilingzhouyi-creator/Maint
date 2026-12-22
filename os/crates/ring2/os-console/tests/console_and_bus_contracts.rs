@@ -15,11 +15,11 @@ use os_console::console::{
 use os_svc_bus::graph::{TypedGraphEdge, TypedGraphNode, TypedOpGraph};
 use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view};
 
-fn full_catalog() -> CatalogProjectionView<32> {
-    let reg = IdlSchemaRegistry::<32>::with_builtins()
+fn full_catalog() -> CatalogProjectionView {
+    let reg = IdlSchemaRegistry::<48>::with_builtins()
         .ok()
         .unwrap_or_default();
-    let mut cat = CatalogProjectionView::<32>::new();
+    let mut cat = CatalogProjectionView::new();
     let _ = project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut cat);
     cat
 }
@@ -204,7 +204,7 @@ fn dod_hot_cold_soa_sizes_eytzinger_lookup_and_bitsets() {
         OP_STORAGE_SNAPSHOT, SVC_TIER_T0_READ_ONLY,
     };
     use os_abi::native_bus::{FrontendKind, NativePrincipalRole, ObjectId, ObjectVersion};
-    use os_abi::uri::CanonicalUriV2;
+    use os_abi::uri::CanonicalUri;
     use os_console::user_iface::{HandleBinding, HandleHotSlot, Ring2Session};
 
     assert!(size_of::<HandleHotSlot>() <= 24);
@@ -244,7 +244,7 @@ fn dod_hot_cold_soa_sizes_eytzinger_lookup_and_bitsets() {
         Ring2Session::new_caller(7, 1, NativePrincipalRole::Human, FrontendKind::TypedConsole)
             .ok()
             .unwrap_or_else(|| std::process::exit(101));
-    let Ok(uri) = CanonicalUriV2::from_raw("kern.vfs://workspace/a.log") else {
+    let Ok(uri) = CanonicalUri::from_raw("kern.vfs://workspace/a.log") else {
         std::process::exit(101);
     };
     let h1 = sess

@@ -1,16 +1,16 @@
 //! Zero-unsafe Ring 2 -> Ring 1 typed IDL channel client (`#![no_std]`, 0 heap).
 
 use os_abi::console_shm::{
-    CONSOLE_IPC_FLAG_CANCEL_JOB, ConsoleIpcReplyV2, ConsoleIpcRequestV2, ConsoleTypedTableReplyV2,
+    CONSOLE_IPC_FLAG_CANCEL_JOB, ConsoleIpcReply, ConsoleIpcRequest, ConsoleTypedTableReply,
 };
 use os_abi::constants::{DOMAIN_CONSOLE, OP_CONSOLE_STATUS};
 use os_abi::pipe_stage_abi::PipeStageList;
-use os_abi::stream_abi::StreamRenderHeartbeatV2;
+use os_abi::stream_abi::StreamRenderHeartbeat;
 
 use crate::portal::Ring2PortalView;
 use crate::syscall::sys_idl_channel_call;
 
-/// Typed invocation envelope staged into Domain C3 (`ConsoleIpcRequestV2`) for a Ring 1 call.
+/// Typed invocation envelope staged into Domain C3 (`ConsoleIpcRequest`) for a Ring 1 call.
 #[derive(Debug, Clone, Copy)]
 pub struct IdlCallSpec<'a> {
     pub domain_id: u16,
@@ -27,13 +27,13 @@ pub struct IdlCallSpec<'a> {
 pub fn invoke_ring1_idl<R>(
     portal: &mut Ring2PortalView,
     spec: &IdlCallSpec<'_>,
-    on_reply: impl FnOnce(&ConsoleIpcReplyV2, &ConsoleTypedTableReplyV2, &StreamRenderHeartbeatV2) -> R,
+    on_reply: impl FnOnce(&ConsoleIpcReply, &ConsoleTypedTableReply, &StreamRenderHeartbeat) -> R,
 ) -> R {
     let wire_len = spec.wire_args.len().min(256);
     let mut wire_buf = [0u8; 256];
     wire_buf[..wire_len].copy_from_slice(&spec.wire_args[..wire_len]);
     portal.with_regions(|r| {
-        *r.ipc_req = ConsoleIpcRequestV2 {
+        *r.ipc_req = ConsoleIpcRequest {
             req_seq: spec.req_seq,
             domain_id: spec.domain_id,
             wire_len: wire_len as u16,

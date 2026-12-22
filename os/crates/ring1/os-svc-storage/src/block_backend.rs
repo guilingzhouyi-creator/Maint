@@ -1,12 +1,12 @@
 //! Zero-heap, `#![no_std]`, `#![forbid(unsafe_code)]` crash-durable block storage backend
-//! over any [`BlockTransportPort`] (Ping-Pong `S0SuperblockV2` + hash-chained `CommitLog` + SHA-256).
+//! over any [`BlockTransportPort`] (Ping-Pong `SuperblockRecord` + hash-chained `CommitLog` + SHA-256).
 
 use os_abi::block_abi::BlockTransportPort;
 use os_abi::codec::{crc32c_abi, read_u32_le, read_u64_le, write_bytes};
 use os_abi::crypto::{Sha256, ct_eq};
 use os_abi::error::KernelErrorCode;
 
-use crate::s0_superblock::{S0_FORMAT_VERSION, S0_SUPERBLOCK_MAGIC, S0SuperblockV2};
+use crate::superblock::{S0_FORMAT_VERSION, S0_SUPERBLOCK_MAGIC, SuperblockRecord};
 
 pub const BLOCK_POOL_SECTOR_BYTES: usize = 512;
 pub const BLOCK_POOL_MAX_OBJECT_BYTES: usize = 4096;
@@ -19,7 +19,7 @@ const COMMIT_LOG_REC_BYTES: usize = 96;
 
 /// On-disk CRC32C-sealed, hash-chained commit-log entry for one durable object version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PersistedLogRecordV2 {
+pub struct PersistedLogRecord {
     pub magic: u32,
     pub slot_index: u32,
     pub pool_uuid: u64,
@@ -33,7 +33,7 @@ pub struct PersistedLogRecordV2 {
     pub crc32c: u32,
 }
 
-impl PersistedLogRecordV2 {
+impl PersistedLogRecord {
     const fn empty() -> Self {
         Self {
             magic: 0,
@@ -115,7 +115,7 @@ pub struct BlockPoolStore<const MAX_LOGS: usize = 32> {
     last_log_crc: u32,
     next_data_lba: u64,
     log_count: usize,
-    records: [PersistedLogRecordV2; MAX_LOGS],
+    records: [PersistedLogRecord; MAX_LOGS],
 }
 
 impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
@@ -127,7 +127,7 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
         last_log_crc: 0,
         next_data_lba: 0,
         log_count: 0,
-        records: [const { PersistedLogRecordV2::empty() }; MAX_LOGS],
+        records: [const { PersistedLogRecord::empty() }; MAX_LOGS],
     };
 
     /// Initialize an all-zero `.bss` pool store in-place.
@@ -145,7 +145,7 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
             last_log_crc: 0,
             next_data_lba: BLOCK_POOL_DATA_START_LBA,
             log_count: 0,
-            records: [const { PersistedLogRecordV2::empty() }; MAX_LOGS],
+            records: [const { PersistedLogRecord::empty() }; MAX_LOGS],
         }
     }
 
@@ -174,7 +174,7 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
         transport: &mut B,
         root_digest_prefix: [u8; 16],
     ) -> Result<(), KernelErrorCode> {
-        let sb = S0SuperblockV2 {
+        let sb = SuperblockRecord {
             magic: S0_SUPERBLOCK_MAGIC,
             format_version: S0_FORMAT_VERSION,
             gen_epoch: self.gen_epoch,
@@ -217,7 +217,7 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
         self.last_log_crc = 0;
         self.next_data_lba = BLOCK_POOL_DATA_START_LBA;
         self.log_count = 0;
-        self.records = [const { PersistedLogRecordV2::empty() }; MAX_LOGS];
+        self.records = [const { PersistedLogRecord::empty() }; MAX_LOGS];
         self.write_superblock(transport, [0u8; 16])
     }
 
@@ -227,7 +227,7 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
         transport: &mut B,
         object_id: u64,
         payload: &[u8],
-    ) -> Result<PersistedLogRecordV2, KernelErrorCode> {
+    ) -> Result<PersistedLogRecord, KernelErrorCode> {
         if self.gen_epoch == 0
             || object_id == 0
             || payload.is_empty()
@@ -261,7 +261,7 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
         let digest = h.finalize();
         let next_epoch = self.gen_epoch.saturating_add(1);
         let slot_idx = self.log_count;
-        let raw_rec = PersistedLogRecordV2 {
+        let raw_rec = PersistedLogRecord {
             magic: COMMIT_LOG_REC_MAGIC,
             slot_index: slot_idx as u32,
             pool_uuid: self.pool_uuid,
@@ -275,12 +275,12 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
             crc32c: 0,
         };
         let sealed_bytes = raw_rec.seal_bytes();
-        let sealed = PersistedLogRecordV2::decode_and_verify(&sealed_bytes)?;
+        let sealed = PersistedLogRecord::decode_and_verify(&sealed_bytes)?;
         let mut log_sec = [0u8; BLOCK_POOL_SECTOR_BYTES];
         log_sec[..COMMIT_LOG_REC_BYTES].copy_from_slice(&sealed_bytes);
         transport.write_sectors(BLOCK_POOL_LOG_START_LBA + (slot_idx as u64), &log_sec, true)?;
 
-        // 3. Advance state and commit alternating Ping-Pong S0SuperblockV2 + FLUSH barrier.
+        // 3. Advance state and commit alternating Ping-Pong SuperblockRecord + FLUSH barrier.
         self.records[slot_idx] = sealed;
         self.log_count += 1;
         self.gen_epoch = next_epoch;
@@ -294,7 +294,7 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
         Ok(sealed)
     }
 
-    /// Cold-reboot / power-loss recovery: recover latest Ping-Pong `S0SuperblockV2`, replay valid
+    /// Cold-reboot / power-loss recovery: recover latest Ping-Pong `SuperblockRecord`, replay valid
     /// hash-chained commit-log entries up to `sb.gen_epoch`, and ignore/truncate any torn tail.
     pub fn recover_from_disk<B: BlockTransportPort>(
         &mut self,
@@ -308,7 +308,7 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
         let mut sb_b = [0u8; 64];
         sb_a.copy_from_slice(&sec_a[..64]);
         sb_b.copy_from_slice(&sec_b[..64]);
-        let latest = S0SuperblockV2::recover_latest(&sb_a, &sb_b)?;
+        let latest = SuperblockRecord::recover_latest(&sb_a, &sb_b)?;
         if latest.outbox_commit_seq != self.pool_uuid {
             return Err(KernelErrorCode::OwnerMismatch);
         }
@@ -318,7 +318,7 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
         self.last_log_crc = 0;
         self.next_data_lba = BLOCK_POOL_DATA_START_LBA;
         self.log_count = 0;
-        self.records = [const { PersistedLogRecordV2::empty() }; MAX_LOGS];
+        self.records = [const { PersistedLogRecord::empty() }; MAX_LOGS];
 
         let max_slots = MAX_LOGS.min(32);
         let mut truncated = 0usize;
@@ -327,7 +327,7 @@ impl<const MAX_LOGS: usize> BlockPoolStore<MAX_LOGS> {
         for idx in 0..max_slots {
             transport.read_sectors(BLOCK_POOL_LOG_START_LBA + (idx as u64), &mut sec)?;
             raw.copy_from_slice(&sec[..COMMIT_LOG_REC_BYTES]);
-            let Ok(rec) = PersistedLogRecordV2::decode_and_verify(&raw) else {
+            let Ok(rec) = PersistedLogRecord::decode_and_verify(&raw) else {
                 if raw.iter().any(|&b| b != 0) {
                     truncated += 1;
                 }

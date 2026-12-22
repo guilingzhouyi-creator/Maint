@@ -1,10 +1,10 @@
 //! Trusted Path anti-enter-trap approval dialog, Focus-Free parallel edit locks, and
 //! zero-heap fixed-ring GOP rescue frontend (`trusted_ui`).
 
+use os_abi::FocusLeaseTable;
 use os_abi::error::KernelErrorCode;
 use os_abi::fixed_ring::FixedRing;
 use os_abi::rescue_port::{RESCUE_MAX_FRAME_BYTES, RescueTransportPort};
-use os_svc_compositor::FocusLeaseTable;
 
 /// Minimum human deliberation window (600 ms) rejecting accidental Enter/Space keystrokes.
 pub const ANTI_ENTER_TRAP_COOLDOWN_MS: u64 = 600;

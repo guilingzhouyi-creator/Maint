@@ -6,7 +6,7 @@ use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
 
-use os_abi::boot::MemoryMapEntryV2;
+use os_abi::boot::MemoryMapEntry;
 use os_abi::boot_handoff::{UefiExitBootServicesMachine, UefiExitState};
 use os_abi::constants::{
     ABI_PAGE_BYTES, KERN_MEM_TYPE_ACPI_RECLAIM, KERN_MEM_TYPE_FW_RESERVED, KERN_MEM_TYPE_MMIO,
@@ -320,7 +320,7 @@ pub unsafe fn check_interactive_boot_cfg(
     res
 }
 
-/// Convert UEFI memory map into `MemoryMapEntryV2` and complete `ExitBootServices` MapKey retry.
+/// Convert UEFI memory map into `MemoryMapEntry` and complete `ExitBootServices` MapKey retry.
 ///
 /// # Safety
 /// Must be called once as the final UEFI BootServices action; `scratch_phys` must hold `scratch_len`
@@ -330,7 +330,7 @@ pub unsafe fn fetch_memmap_and_exit_boot_services(
     bs: *mut EfiBootServices,
     scratch_phys: u64,
     scratch_len: usize,
-    out_entries: &mut [MemoryMapEntryV2],
+    out_entries: &mut [MemoryMapEntry],
 ) -> Result<usize, KernelErrorCode> {
     let bs_nn =
         validate_uefi_ptr::<EfiBootServices>(bs.cast()).ok_or(KernelErrorCode::InvalidField)?;
@@ -373,7 +373,7 @@ fn parse_efi_memmap(
     scratch_phys: u64,
     map_size: usize,
     desc_size: usize,
-    out: &mut [MemoryMapEntryV2],
+    out: &mut [MemoryMapEntry],
 ) -> usize {
     let mut written = 0usize;
     let mut off = 0usize;
@@ -393,7 +393,7 @@ fn parse_efi_memmap(
                 1..=6 => KERN_MEM_TYPE_FW_RESERVED,
                 _ => KERN_MEM_TYPE_RESERVED,
             };
-            let mut entry = MemoryMapEntryV2 {
+            let mut entry = MemoryMapEntry {
                 base_phys: d.phys_start,
                 len_bytes: len,
                 mem_type,

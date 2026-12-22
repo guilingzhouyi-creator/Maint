@@ -13,6 +13,7 @@ pub mod cspace;
 pub mod dispatch_fastpath;
 pub mod dispatch_native;
 mod dispatch_native_receipt;
+pub mod driver_slots;
 pub mod endpoint_ctx;
 pub mod governance;
 pub mod ipc;
@@ -28,6 +29,7 @@ pub mod slab;
 pub mod state;
 pub mod state_boot;
 pub mod untyped;
+pub mod waitset;
 
 pub use os_abi::error::KernelErrorCode;
 pub use state::KernelState;

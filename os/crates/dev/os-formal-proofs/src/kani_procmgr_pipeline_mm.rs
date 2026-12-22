@@ -1,6 +1,6 @@
 //! Shard 5 Kani bounded symbolic proofs (12 proofs -> 90 total across 5 shards):
 //! - `os-abi::syscall_abi` closed syscall bijection + dirty-rect u64 packing roundtrip
-//! - `os-abi::upcall_abi` `UpcallRingV2` bounded FIFO & backpressure
+//! - `os-abi::upcall_abi` `UpcallRing` bounded FIFO & backpressure
 //! - `os-abi::shared_epoch` zero-false-sharing `SharedEpochTracker` monotonicity & min_active bound
 //! - `os-tcb::mm` `MemoryCommitController::commit_batch` atomic rollback on quota exceed
 //! - `os-alloc` O(1) active-page hint + `active_page_mask`/`empty_page_mask` no double-alloc
@@ -8,7 +8,7 @@
 //! - `os-user-procmgr` Ring 1 domain isolation + anti-escalation + Focus-Free + quota release
 //! - `os-svc-bus` `IdlSchemaRegistry::upgrade_contract` anti-escalation + `Plan9TypedPipeline` bounds
 //! - `os-svc-devmgr` `DriverOrchestrator::on_hot_unplug_cascade` clears all descendants & masks
-//! - `os-abi::display_geom` `DirtyRectV2::subtract_occluder` mathematical disjointness
+//! - `os-abi::display_geom` `DirtyRect::subtract_occluder` mathematical disjointness
 
 use os_abi::arch_port::PagePerms;
 use os_abi::bitset_pool::GenHandle;
@@ -16,17 +16,17 @@ use os_abi::constants::{
     BUS_KIND_PCIE_ECAM, DOMAIN_SYSTEM_CEILING, DOMAIN_USER_PROCMGR, KERN_CAP_RIGHT_ALL,
     KERN_CAP_RIGHT_READ, KERN_CAP_RIGHT_WRITE, SVC_TIER_T0_READ_ONLY, SVC_TIER_T1_REVERSIBLE,
 };
-use os_abi::device_abi::{DeviceDescV2, DriverClassManagerPort};
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::device_abi::{DeviceDesc, DriverClassManagerPort};
+use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlEffectMask, IdlOpContractV2};
+use os_abi::idl::{IdlEffectMask, IdlOpContract};
 use os_abi::native_bus::NativeOpKind;
-use os_abi::pipeline_abi::UserSessionScopeV2;
-use os_abi::procmgr_abi::{ManagedUnitKind, ProcControlPort, ProcExitNotifyV2, ProcSpawnRequestV2};
-use os_abi::service_channel::ServiceChannelDescV2;
+use os_abi::pipeline_abi::UserSessionScope;
+use os_abi::procmgr_abi::{ManagedUnitKind, ProcControlPort, ProcExitNotify, ProcSpawnRequest};
+use os_abi::service_channel::ServiceChannelDesc;
 use os_abi::shared_epoch::SharedEpochTracker;
 use os_abi::syscall_abi::{ClosedSyscallOp, pack_dirty_rect_u64, unpack_dirty_rect_u64};
-use os_abi::upcall_abi::{KernelUpcallEventV2, KernelUpcallKind, UpcallRingV2};
+use os_abi::upcall_abi::{KernelUpcallEvent, KernelUpcallKind, UpcallRing};
 use os_alloc::{ArenaTag, BoundedMockTreasury, ShardedSlabCore};
 use os_svc_bus::{IdlSchemaRegistry, PipeStageSpec, Plan9TypedPipeline};
 use os_svc_devmgr::DriverOrchestrator;
@@ -47,13 +47,13 @@ fn stub_crc32c_fast(data: &[u8]) -> u32 {
 
 struct KaniProcCtrl;
 impl ProcControlPort for KaniProcCtrl {
-    fn spawn_process(&mut self, _req: &ProcSpawnRequestV2) -> Result<GenHandle, KernelErrorCode> {
+    fn spawn_process(&mut self, _req: &ProcSpawnRequest) -> Result<GenHandle, KernelErrorCode> {
         Ok(GenHandle::new(1, 1))
     }
     fn bind_channel(
         &mut self,
         _handle: GenHandle,
-        _channel: &ServiceChannelDescV2,
+        _channel: &ServiceChannelDesc,
     ) -> Result<(), KernelErrorCode> {
         Ok(())
     }
@@ -61,15 +61,15 @@ impl ProcControlPort for KaniProcCtrl {
         &mut self,
         _handle: GenHandle,
         exit_code: i32,
-    ) -> Result<ProcExitNotifyV2, KernelErrorCode> {
-        Ok(ProcExitNotifyV2 {
+    ) -> Result<ProcExitNotify, KernelErrorCode> {
+        Ok(ProcExitNotify {
             exit_code,
-            ..ProcExitNotifyV2::default()
+            ..ProcExitNotify::default()
         })
     }
 }
 
-// 1. ClosedSyscallOp 1..=24 exact bijection and DirtyRectV2 64-bit register packing roundtrip.
+// 1. ClosedSyscallOp 1..=24 exact bijection and DirtyRect 64-bit register packing roundtrip.
 #[kani::proof]
 #[kani::unwind(4)]
 pub fn proof_syscall_abi_closed_op_bijection_and_dirty_rect_pack_roundtrip() {
@@ -82,7 +82,7 @@ pub fn proof_syscall_abi_closed_op_bijection_and_dirty_rect_pack_roundtrip() {
     } else {
         assert_eq!(ClosedSyscallOp::from_u64(raw), None);
     }
-    let rect = DirtyRectV2 {
+    let rect = DirtyRect {
         x: kani::any(),
         y: kani::any(),
         width: kani::any(),
@@ -91,21 +91,21 @@ pub fn proof_syscall_abi_closed_op_bijection_and_dirty_rect_pack_roundtrip() {
     assert_eq!(unpack_dirty_rect_u64(pack_dirty_rect_u64(rect)), rect);
 }
 
-// 2. UpcallRingV2<4> maintains FIFO ordering, monotonic seq, and fails closed when full.
+// 2. UpcallRing<4> maintains FIFO ordering, monotonic seq, and fails closed when full.
 #[kani::proof]
 #[kani::unwind(12)]
 #[kani::stub(os_abi::codec::crc32c_abi, stub_crc32c_fast)]
 pub fn proof_upcall_ring_v2_fifo_bounded_and_full_reject() {
-    let mut ring: UpcallRingV2<4> = UpcallRingV2::new();
+    let mut ring: UpcallRing<4> = UpcallRing::new();
     let d0: u32 = kani::any();
     let d1: u32 = kani::any();
     kani::assume(d0 > 0 && d1 > 0);
-    let make = |src: u32| KernelUpcallEventV2 {
+    let make = |src: u32| KernelUpcallEvent {
         kind: KernelUpcallKind::DomainFault as u16,
         target_domain_id: 2,
         source_domain_id: src,
         subject_id: 1,
-        ..KernelUpcallEventV2::empty()
+        ..KernelUpcallEvent::empty()
     };
     let s1 = ring.push(make(d0));
     let s2 = ring.push(make(d1));
@@ -200,7 +200,7 @@ pub fn proof_system_procmgr_soa_register_and_reconcile_bounds() {
     let mut pm = SystemProcManager::<4>::new();
     let uid: u32 = kani::any();
     let dom: u32 = kani::any();
-    let spawn_req = ProcSpawnRequestV2 {
+    let spawn_req = ProcSpawnRequest {
         unit_kind: os_abi::constants::SVC_UNIT_KIND_DRIVER,
         unit_id: uid.max(1),
         domain_id: dom.max(1),
@@ -214,7 +214,7 @@ pub fn proof_system_procmgr_soa_register_and_reconcile_bounds() {
         prio: 4,
         placement_class: 1,
         policy_epoch: 1,
-        ..ProcSpawnRequestV2::empty()
+        ..ProcSpawnRequest::empty()
     }
     .seal();
     let spec = ManagedUnitSpec {
@@ -241,7 +241,7 @@ pub fn proof_system_procmgr_soa_register_and_reconcile_bounds() {
         let mut ctrl = KaniProcCtrl;
         assert!(pm.reconcile_spawn(slot, &mut ctrl, None, 1).is_ok());
         assert_eq!(pm.ready_mask() & (1u64 << slot), 0);
-        let hb = os_abi::procmgr_abi::HeartbeatFrameV2::new(dom, 1, 1, 1, 0, 0, 2);
+        let hb = os_abi::procmgr_abi::HeartbeatFrame::new(dom, 1, 1, 1, 0, 0, 2);
         assert_eq!(pm.ingest_heartbeat(&hb), Ok(slot));
         assert_ne!(pm.ready_mask() & (1u64 << slot), 0);
     }
@@ -253,7 +253,7 @@ pub fn proof_system_procmgr_soa_register_and_reconcile_bounds() {
 #[kani::stub(os_abi::codec::crc32c_abi, stub_crc32c_fast)]
 pub fn proof_user_procmgr_blocks_ring1_system_domains_and_escalation() {
     let mut upm: UserProcessManager<4, 2> = UserProcessManager::new();
-    let scope = UserSessionScopeV2 {
+    let scope = UserSessionScope {
         principal_kind: 1,
         max_tier: SVC_TIER_T0_READ_ONLY,
         session_id: 1,
@@ -263,7 +263,7 @@ pub fn proof_user_procmgr_blocks_ring1_system_domains_and_escalation() {
         max_mem_pages: 64,
         max_concurrent_jobs: 4,
         focus_window_id: 1,
-        ..UserSessionScopeV2::empty()
+        ..UserSessionScope::empty()
     }
     .seal();
     assert!(upm.register_session(scope).is_ok());
@@ -304,7 +304,7 @@ pub fn proof_user_procmgr_blocks_ring1_system_domains_and_escalation() {
 #[kani::stub(os_abi::codec::crc32c_abi, stub_crc32c_fast)]
 pub fn proof_user_procmgr_focus_free_and_group_cancel_releases_quota() {
     let mut upm: UserProcessManager<4, 2> = UserProcessManager::new();
-    let scope = UserSessionScopeV2 {
+    let scope = UserSessionScope {
         principal_kind: 1,
         max_tier: SVC_TIER_T1_REVERSIBLE,
         session_id: 1,
@@ -314,7 +314,7 @@ pub fn proof_user_procmgr_focus_free_and_group_cancel_releases_quota() {
         max_mem_pages: 16,
         max_concurrent_jobs: 4,
         focus_window_id: 1,
-        ..UserSessionScopeV2::empty()
+        ..UserSessionScope::empty()
     }
     .seal();
     assert!(upm.register_session(scope).is_ok());
@@ -360,16 +360,16 @@ pub fn proof_idl_dynamic_upgrade_forbids_privilege_escalation() {
     let old_eff: u32 = kani::any();
     let new_eff: u32 = kani::any();
     kani::assume(old_ver > 0 && old_tier <= 2 && new_tier <= 2);
-    let v1 = IdlOpContractV2 {
+    let v1 = IdlOpContract {
         domain_id: 50,
         operation_id: 0x5001,
         contract_version: old_ver,
         op_kind: NativeOpKind::Read,
         required_tier: old_tier,
         effect_mask: IdlEffectMask(old_eff),
-        ..IdlOpContractV2::empty()
+        ..IdlOpContract::empty()
     };
-    let v2 = IdlOpContractV2 {
+    let v2 = IdlOpContract {
         contract_version: new_ver,
         required_tier: new_tier,
         effect_mask: IdlEffectMask(new_eff),
@@ -427,10 +427,10 @@ pub fn proof_plan9_pipeline_rejects_cancelled_and_preserves_row_bound() {
 pub fn proof_devmgr_cascade_unplug_clears_all_descendants_and_masks() {
     let mut orch: DriverOrchestrator<4> = DriverOrchestrator::new(1);
     let make = |uid: u32| {
-        DeviceDescV2 {
+        DeviceDesc {
             device_uid: uid,
             bus_kind: BUS_KIND_PCIE_ECAM,
-            ..DeviceDescV2::empty()
+            ..DeviceDesc::empty()
         }
         .seal()
     };
@@ -445,17 +445,17 @@ pub fn proof_devmgr_cascade_unplug_clears_all_descendants_and_masks() {
     assert_eq!(orch.suspended_mask(), 0);
 }
 
-// 12. os_abi::display_geom::DirtyRectV2::subtract_occluder emits strictly disjoint strips outside `occ`.
+// 12. os_abi::display_geom::DirtyRect::subtract_occluder emits strictly disjoint strips outside `occ`.
 #[kani::proof]
 #[kani::unwind(6)]
 pub fn proof_display_geom_subtract_occluder_always_disjoint() {
-    let src = DirtyRectV2 {
+    let src = DirtyRect {
         x: kani::any(),
         y: kani::any(),
         width: kani::any(),
         height: kani::any(),
     };
-    let occ = DirtyRectV2 {
+    let occ = DirtyRect {
         x: kani::any(),
         y: kani::any(),
         width: kani::any(),

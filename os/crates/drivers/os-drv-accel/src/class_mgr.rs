@@ -7,18 +7,18 @@ use os_abi::constants::{
     PCI_SPEC_CLASS_PROCESSING_ACCEL, SVC_MATCH_BUS, SVC_MATCH_CLASS, SVC_MATCH_REQUIRE_ACS,
 };
 use os_abi::device_abi::{
-    DeviceDescV2, DriverBindPlanV2, DriverClassId, DriverClassManagerPort, DriverMatchRuleV2,
+    DeviceDesc, DriverBindPlan, DriverClassId, DriverClassManagerPort, DriverMatchRule,
 };
 use os_abi::driver_ports::{BoundDeviceTable, ClassBindProfile, DriverIdAllocator};
 use os_abi::error::KernelErrorCode;
-use os_abi::service_channel::ServiceChannelDescV2;
+use os_abi::service_channel::ServiceChannelDesc;
 use os_abi::thread_abi::TaskPlacementClass;
 
 /// Standard declarative match rules for PCI-SIG Processing Accelerator & Display classes.
 #[must_use]
-pub const fn default_accel_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 2] {
+pub const fn default_accel_match_rules(image_hash_prefix: u64) -> [DriverMatchRule; 2] {
     [
-        DriverMatchRuleV2 {
+        DriverMatchRule {
             rule_id: 2001,
             class_id: DRV_CLASS_ACCEL,
             bus_kind: BUS_KIND_PCIE_ECAM,
@@ -28,10 +28,10 @@ pub const fn default_accel_match_rules(image_hash_prefix: u64) -> [DriverMatchRu
             priority: 120,
             max_dma_budget_mb: 512,
             service_id_hint: 800,
-            ..DriverMatchRuleV2::empty()
+            ..DriverMatchRule::empty()
         }
         .seal(),
-        DriverMatchRuleV2 {
+        DriverMatchRule {
             rule_id: 2002,
             class_id: DRV_CLASS_ACCEL,
             bus_kind: BUS_KIND_PCIE_ECAM,
@@ -41,7 +41,7 @@ pub const fn default_accel_match_rules(image_hash_prefix: u64) -> [DriverMatchRu
             priority: 110,
             max_dma_budget_mb: 512,
             service_id_hint: 801,
-            ..DriverMatchRuleV2::empty()
+            ..DriverMatchRule::empty()
         }
         .seal(),
     ]
@@ -152,7 +152,7 @@ impl<const MAX_DEVS: usize> AccelClassManager<MAX_DEVS> {
     }
 
     #[must_use]
-    pub fn channel_for(&self, device_uid: u32) -> Option<(u32, GenHandle, ServiceChannelDescV2)> {
+    pub fn channel_for(&self, device_uid: u32) -> Option<(u32, GenHandle, ServiceChannelDesc)> {
         self.bound.get(device_uid)
     }
 }
@@ -177,9 +177,9 @@ impl<const MAX_DEVS: usize> DriverClassManagerPort for AccelClassManager<MAX_DEV
 
     fn build_bind_plan(
         &mut self,
-        dev: &DeviceDescV2,
-        rule: &DriverMatchRuleV2,
-    ) -> Result<DriverBindPlanV2, KernelErrorCode> {
+        dev: &DeviceDesc,
+        rule: &DriverMatchRule,
+    ) -> Result<DriverBindPlan, KernelErrorCode> {
         let pasid = self.reserve_pasid(dev.device_uid)?;
         self.id_alloc
             .build_standard_bind_plan(&ACCEL_BIND_PROFILE, dev, rule, pasid)
@@ -189,7 +189,7 @@ impl<const MAX_DEVS: usize> DriverClassManagerPort for AccelClassManager<MAX_DEV
         &mut self,
         device_uid: u32,
         proc_handle: GenHandle,
-        channel: ServiceChannelDescV2,
+        channel: ServiceChannelDesc,
     ) -> Result<(), KernelErrorCode> {
         let pasid = match self.take_pending_pasid(device_uid) {
             Some(p) => p,

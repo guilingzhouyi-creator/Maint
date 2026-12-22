@@ -1,8 +1,8 @@
-//! Preset palette data tables for [`ClientPaletteV2`] and [`TrustedPaletteV2`] (`#![no_std]`).
+//! Preset palette data tables for [`ClientPalette`] and [`TrustedPalette`] (`#![no_std]`).
 
 use os_abi::color_abi::{
-    CLIENT_COLOR_COUNT, ClientPaletteV2, ColorIsolationContract, ConsoleThemePreset,
-    TRUSTED_COLOR_COUNT, TrustedPaletteV2,
+    CLIENT_COLOR_COUNT, ClientPalette, ColorIsolationContract, ConsoleThemePreset,
+    TRUSTED_COLOR_COUNT, TrustedPalette,
 };
 
 pub(crate) const SLATE_DARK_CLIENT_COLORS: [u32; CLIENT_COLOR_COUNT] = [
@@ -98,8 +98,8 @@ pub(crate) const HIGH_CONTRAST_TRUSTED_COLORS: [u32; TRUSTED_COLOR_COUNT] = [
 ];
 
 #[must_use]
-pub const fn slate_dark_palette() -> ClientPaletteV2 {
-    ClientPaletteV2 {
+pub const fn slate_dark_palette() -> ClientPalette {
+    ClientPalette {
         preset_id: ConsoleThemePreset::SlateDark as u16,
         pad_x_px: 16,
         pad_y_px: 10,
@@ -110,8 +110,8 @@ pub const fn slate_dark_palette() -> ClientPaletteV2 {
 }
 
 #[must_use]
-pub const fn midnight_blue_palette() -> ClientPaletteV2 {
-    ClientPaletteV2 {
+pub const fn midnight_blue_palette() -> ClientPalette {
+    ClientPalette {
         preset_id: ConsoleThemePreset::MidnightBlue as u16,
         pad_x_px: 16,
         pad_y_px: 10,
@@ -122,8 +122,8 @@ pub const fn midnight_blue_palette() -> ClientPaletteV2 {
 }
 
 #[must_use]
-pub const fn high_contrast_palette() -> ClientPaletteV2 {
-    ClientPaletteV2 {
+pub const fn high_contrast_palette() -> ClientPalette {
+    ClientPalette {
         preset_id: ConsoleThemePreset::HighContrast as u16,
         pad_x_px: 16,
         pad_y_px: 10,
@@ -134,7 +134,7 @@ pub const fn high_contrast_palette() -> ClientPaletteV2 {
 }
 
 #[must_use]
-pub const fn client_palette_by_preset(preset: ConsoleThemePreset) -> ClientPaletteV2 {
+pub const fn client_palette_by_preset(preset: ConsoleThemePreset) -> ClientPalette {
     match preset {
         ConsoleThemePreset::SlateDark => slate_dark_palette(),
         ConsoleThemePreset::MidnightBlue => midnight_blue_palette(),
@@ -143,14 +143,14 @@ pub const fn client_palette_by_preset(preset: ConsoleThemePreset) -> ClientPalet
 }
 
 #[must_use]
-pub const fn trusted_palette_by_preset(preset: ConsoleThemePreset) -> TrustedPaletteV2 {
+pub const fn trusted_palette_by_preset(preset: ConsoleThemePreset) -> TrustedPalette {
     match preset {
-        ConsoleThemePreset::SlateDark | ConsoleThemePreset::MidnightBlue => TrustedPaletteV2 {
+        ConsoleThemePreset::SlateDark | ConsoleThemePreset::MidnightBlue => TrustedPalette {
             preset_id: preset as u16,
             reserved0: 0,
             colors: DARK_TRUSTED_COLORS,
         },
-        ConsoleThemePreset::HighContrast => TrustedPaletteV2 {
+        ConsoleThemePreset::HighContrast => TrustedPalette {
             preset_id: preset as u16,
             reserved0: 0,
             colors: HIGH_CONTRAST_TRUSTED_COLORS,

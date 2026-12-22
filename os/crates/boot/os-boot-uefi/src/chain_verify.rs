@@ -2,11 +2,11 @@
 //!
 //! Combines A/B anti-rollback slot selection, live SHA-256 measurement of `KERNEL.ELF`,
 //! strict ELF64 W^X validation, normalized memory map verification, and CRC32C sealing of
-//! `FirmwareAttestV2` and `KernelBootInfoV2`.
+//! `FirmwareAttest` and `KernelBootInfo`.
 
-use os_abi::boot::{BootRingTableV2, MemoryMapEntryV2};
+use os_abi::boot::{BootRingTable, MemoryMapEntry};
 use os_abi::boot_handoff::normalize_memory_map;
-use os_abi::boot_info::{FirmwareAttestV2, KernelBootInfoV2};
+use os_abi::boot_info::{FirmwareAttest, KernelBootInfo};
 use os_abi::constants::{
     ABI_BOOT_MAGIC, ABI_FW_ATTEST_MAGIC, ABI_PAGE_SHIFT_4K, ABI_VERSION, KERN_ARCH_X86_64,
     KERN_BOOT_FLAG_STRICT_ABI, KERN_BOOT_FLAG_ZERO_PTY,
@@ -27,7 +27,7 @@ pub struct BootChainInput<'a> {
     pub min_security_version: u32,
     pub kernel_elf_bytes: &'a [u8],
     pub expected_kernel_sha256: Option<[u8; 32]>,
-    pub raw_memmap: &'a [MemoryMapEntryV2],
+    pub raw_memmap: &'a [MemoryMapEntry],
     pub hhdm_offset: u64,
     pub boot_epoch_secs: u64,
     pub entropy_seed: [u8; 32],
@@ -48,18 +48,18 @@ pub struct VerifiedBootArtifacts {
     pub kernel_sha256: [u8; 32],
     pub elf: Elf64ParsedImage,
     pub normalized_memmap_count: usize,
-    pub attest: FirmwareAttestV2,
-    pub boot_info: KernelBootInfoV2,
+    pub attest: FirmwareAttest,
+    pub boot_info: KernelBootInfo,
 }
 
 /// Stateless measured-boot chain verifier.
 pub struct BootChainVerifier;
 
 impl BootChainVerifier {
-    /// Execute full measured boot verification and emit sealed `FirmwareAttestV2` & `KernelBootInfoV2`.
+    /// Execute full measured boot verification and emit sealed `FirmwareAttest` & `KernelBootInfo`.
     pub fn verify_and_seal(
         input: &BootChainInput<'_>,
-        normalized_memmap_out: &mut [MemoryMapEntryV2],
+        normalized_memmap_out: &mut [MemoryMapEntry],
     ) -> Result<VerifiedBootArtifacts, KernelErrorCode> {
         if !is_entropy_healthy(&input.entropy_seed) {
             return Err(KernelErrorCode::EntropyUnavailable);
@@ -89,7 +89,7 @@ impl BootChainVerifier {
         pcr_input[32..64].copy_from_slice(&input.boot_policy_sha256);
         let tpm2_pcr_root = sha256(&pcr_input);
 
-        let attest = FirmwareAttestV2 {
+        let attest = FirmwareAttest {
             magic: ABI_FW_ATTEST_MAGIC,
             abi_version: ABI_VERSION,
             flags: 1,
@@ -104,7 +104,7 @@ impl BootChainVerifier {
         .seal_const();
         attest.validate()?;
 
-        let boot_info = KernelBootInfoV2 {
+        let boot_info = KernelBootInfo {
             magic: ABI_BOOT_MAGIC,
             abi_version: ABI_VERSION,
             arch_id: KERN_ARCH_X86_64,
@@ -126,8 +126,8 @@ impl BootChainVerifier {
             root_cnode_guard_bits: 0,
             boot_ring_count: 1,
             entropy_seed: input.entropy_seed,
-            mem_map_entry_size: core::mem::size_of::<MemoryMapEntryV2>() as u16,
-            boot_ring_entry_size: core::mem::size_of::<BootRingTableV2>() as u16,
+            mem_map_entry_size: core::mem::size_of::<MemoryMapEntry>() as u16,
+            boot_ring_entry_size: core::mem::size_of::<BootRingTable>() as u16,
             reserved1: 0,
             kernel_cmd_ring_phys: input.kernel_cmd_ring_phys,
             kernel_cmd_ring_len: 64,

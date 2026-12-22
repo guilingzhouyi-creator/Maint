@@ -1,13 +1,13 @@
 //! Compositor rasterization engine (`CompositorEngine`, `TextSurfaceRasterizer`),
 //! Direct-Blit fastpath, Layer 2 T2 Approval overlay rasterizer, and zero-alloc `FocusLeaseTable`.
 
-use os_abi::color_abi::{ClientPaletteV2, ConsoleThemePreset, TrustedColorSlot, TrustedPaletteV2};
+use os_abi::color_abi::{ClientPalette, ConsoleThemePreset, TrustedColorSlot, TrustedPalette};
 use os_abi::constants::{
     UI_CONSOLE_APPROVAL_HINT, UI_CONSOLE_APPROVAL_TITLE, UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX,
 };
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::display_abi::DirtyRect;
 pub use os_abi::display_abi::RasterGridParams;
-use os_abi::display_geom::encode_pixel_v2;
+use os_abi::display_geom::encode_pixel;
 use os_gfx_raster::{
     draw_ascii_clipped, glyph_8x16_ref, rasterize_soa_grid_diff_raw, trusted_palette_by_preset,
     write_glyph_row_8px,
@@ -23,7 +23,7 @@ impl TextSurfaceRasterizer {
     pub fn rasterize_grid_diff(
         params: &RasterGridParams<'_>,
         pixels: &mut [u32],
-        out_rects: &mut [DirtyRectV2],
+        out_rects: &mut [DirtyRect],
     ) -> (usize, u64) {
         rasterize_soa_grid_diff(params, pixels, out_rects)
     }
@@ -31,9 +31,9 @@ impl TextSurfaceRasterizer {
     pub fn rasterize_approval_card(
         pixels: &mut [u32],
         fb_stride: usize,
-        card: DirtyRectV2,
+        card: DirtyRect,
         pixel_format: u16,
-        theme: ClientPaletteV2,
+        theme: ClientPalette,
         summary_line: &str,
     ) -> u64 {
         let trusted = trusted_palette_by_preset(
@@ -67,7 +67,7 @@ pub struct CompositorStatsSnapshot {
 pub fn rasterize_soa_grid_diff(
     params: &RasterGridParams<'_>,
     pixels: &mut [u32],
-    out_rects: &mut [DirtyRectV2],
+    out_rects: &mut [DirtyRect],
 ) -> (usize, u64) {
     rasterize_soa_grid_diff_raw(params, pixels, out_rects)
 }
@@ -79,13 +79,13 @@ pub fn rasterize_soa_grid_diff(
 pub fn rasterize_approval_card_band(
     pixels: &mut [u32],
     fb_stride: usize,
-    card: DirtyRectV2,
+    card: DirtyRect,
     band_y_origin: u16,
     band_height_px: u16,
     pixel_format: u16,
-    trusted: TrustedPaletteV2,
+    trusted: TrustedPalette,
     summary_line: &str,
-) -> Option<DirtyRectV2> {
+) -> Option<DirtyRect> {
     let band_y0 = usize::from(band_y_origin);
     let band_y1 = band_y0.saturating_add(usize::from(band_height_px));
     let card_y0 = usize::from(card.y);
@@ -95,13 +95,13 @@ pub fn rasterize_approval_card_band(
     if card.is_empty() || y0 >= y1 {
         return None;
     }
-    let bg = encode_pixel_v2(trusted.color(TrustedColorSlot::ApprovalBg), pixel_format);
-    let border = encode_pixel_v2(
+    let bg = encode_pixel(trusted.color(TrustedColorSlot::ApprovalBg), pixel_format);
+    let border = encode_pixel(
         trusted.color(TrustedColorSlot::ApprovalBorder),
         pixel_format,
     );
-    let title_fg = encode_pixel_v2(trusted.color(TrustedColorSlot::ApprovalTitle), pixel_format);
-    let body_fg = encode_pixel_v2(
+    let title_fg = encode_pixel(trusted.color(TrustedColorSlot::ApprovalTitle), pixel_format);
+    let body_fg = encode_pixel(
         trusted.color(TrustedColorSlot::WatchdogBannerFg),
         pixel_format,
     );
@@ -170,7 +170,7 @@ pub fn rasterize_approval_card_band(
             cx += usize::from(UI_GLYPH_WIDTH_PX);
         }
     }
-    Some(DirtyRectV2 {
+    Some(DirtyRect {
         x: card.x,
         y: y0 as u16,
         width: card.width,
@@ -182,21 +182,21 @@ pub fn rasterize_approval_card_band(
 pub fn rasterize_approval_card_overlay(
     pixels: &mut [u32],
     fb_stride: usize,
-    card: DirtyRectV2,
+    card: DirtyRect,
     pixel_format: u16,
-    trusted: TrustedPaletteV2,
+    trusted: TrustedPalette,
     summary_line: &str,
 ) -> u64 {
     if card.is_empty() {
         return 0;
     }
-    let bg = encode_pixel_v2(trusted.color(TrustedColorSlot::ApprovalBg), pixel_format);
-    let border = encode_pixel_v2(
+    let bg = encode_pixel(trusted.color(TrustedColorSlot::ApprovalBg), pixel_format);
+    let border = encode_pixel(
         trusted.color(TrustedColorSlot::ApprovalBorder),
         pixel_format,
     );
-    let title_fg = encode_pixel_v2(trusted.color(TrustedColorSlot::ApprovalTitle), pixel_format);
-    let body_fg = encode_pixel_v2(
+    let title_fg = encode_pixel(trusted.color(TrustedColorSlot::ApprovalTitle), pixel_format);
+    let body_fg = encode_pixel(
         trusted.color(TrustedColorSlot::WatchdogBannerFg),
         pixel_format,
     );
@@ -305,9 +305,9 @@ impl<const LAYERS: usize> CompositorEngine<LAYERS> {
         &mut self,
         fb_w: u16,
         fb_h: u16,
-        client_rects: &[DirtyRectV2],
+        client_rects: &[DirtyRect],
         pixels_touched: u64,
-        out_rects: &mut [DirtyRectV2],
+        out_rects: &mut [DirtyRect],
     ) -> usize {
         self.stats.frames_committed = self.stats.frames_committed.saturating_add(1);
         self.stats.pixels_rasterized = self.stats.pixels_rasterized.saturating_add(pixels_touched);
@@ -367,12 +367,9 @@ impl<const LAYERS: usize> CompositorEngine<LAYERS> {
     }
 
     /// Export active client surface clipping leases for Ring 0 data-plane enforcement.
-    pub fn export_surface_leases(
-        &self,
-        out: &mut [os_abi::compositor_abi::SurfaceLeaseV2],
-    ) -> usize {
+    pub fn export_surface_leases(&self, out: &mut [os_abi::compositor_abi::SurfaceLease]) -> usize {
         self.scene.export_surface_leases(out)
     }
 }
 
-pub use crate::focus_lease::FocusLeaseTable;
+pub use os_abi::FocusLeaseTable;

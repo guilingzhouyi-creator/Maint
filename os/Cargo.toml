@@ -23,8 +23,10 @@ members = [
     "crates/drivers/os-drv-platform",
     "crates/drivers/os-drv-display",
     "crates/drivers/os-drv-input",
+    "crates/drivers/os-inputdrv-bin",
     "crates/ring2/os-console",
     "crates/ring2/os-console-bin",
+    "crates/ring2/os-explorer-bin",
     "crates/ring2/os-user-procmgr",
     "crates/ring2/os-wire-proto",
     "crates/ring2/os-mcp-bridge",
@@ -135,10 +137,16 @@ opt-level = "z"
 [profile.release.package.os-console-bin]
 opt-level = "z"
 
+[profile.release.package.os-explorer-bin]
+opt-level = "z"
+
 [profile.release.package.os-sysd-bin]
 opt-level = "z"
 
 [profile.release.package.os-blkdrv-bin]
+opt-level = "z"
+
+[profile.release.package.os-inputdrv-bin]
 opt-level = "z"
 
 [profile.release-dev]

@@ -4,7 +4,7 @@
 //! Responsibilities:
 //! - A/B signed boot slot selection with monotonic `min_security_version` anti-rollback
 //! - Pure-Rust ELF64 `PT_LOAD` segment parser enforcing strict W^X via `os_abi::validate_elf_wx_segments`
-//! - `ExitBootServices` MapKey retry state machine & `KernelBootInfoV2` sealing
+//! - `ExitBootServices` MapKey retry state machine & `KernelBootInfo` sealing
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -32,7 +32,7 @@ pub use slot_select::{BootSlotId, BootSlotMeta, SlotSelection, select_boot_slot}
 pub fn run_boot_loader_selftest() -> bool {
     use os_abi::boot_handoff::{UefiExitBootServicesMachine, UefiExitState};
     use os_abi::constants::KERN_UEFI_SELFTEST_TAG;
-    use os_abi::rescue_port::{RescueFrameV2, RescueOpcode};
+    use os_abi::rescue_port::{RescueFrame, RescueOpcode};
     use os_arch_x86_64::crc32c_gpr;
 
     let digest = [0x5Au8; 32];
@@ -82,7 +82,7 @@ pub fn run_boot_loader_selftest() -> bool {
         return false;
     }
     let Ok(frame) =
-        RescueFrameV2::from_payload(1, RescueOpcode::InspectHealth, KERN_UEFI_SELFTEST_TAG)
+        RescueFrame::from_payload(1, RescueOpcode::InspectHealth, KERN_UEFI_SELFTEST_TAG)
     else {
         return false;
     };
@@ -90,5 +90,5 @@ pub fn run_boot_loader_selftest() -> bool {
     let Ok(len) = frame.encode_into(&mut wire) else {
         return false;
     };
-    RescueFrameV2::decode_from(&wire[..len]) == Ok(frame)
+    RescueFrame::decode_from(&wire[..len]) == Ok(frame)
 }

@@ -3,8 +3,8 @@
 use alloc::vec::Vec;
 
 use os_abi::Ring0ClientPort;
-use os_abi::bus_frame::BusFrameHeaderV2;
-use os_abi::bus_reply::{BusReplyHeaderV2, CapTransferDescV2};
+use os_abi::bus_frame::BusFrameHeader;
+use os_abi::bus_reply::{BusReplyHeader, CapTransferDesc};
 use os_abi::codec::{crc32c_abi, crc32c_update, read_u16_le, read_u64_le};
 use os_abi::constants::{
     ABI_BUS_FRAME_MAGIC, ABI_MAX_BUS_PAYLOAD_BYTES, ABI_VERSION, KERN_MAX_CAP_TRANSFER_SLOTS,
@@ -30,7 +30,7 @@ pub struct McpBusRequestMeta {
 pub fn encode_mcp_bus_request(
     meta: &McpBusRequestMeta,
     payload: &[u8],
-    caps: &[CapTransferDescV2],
+    caps: &[CapTransferDesc],
 ) -> Result<Vec<u8>, ProtoError> {
     if payload.len() > ABI_MAX_BUS_PAYLOAD_BYTES
         || caps.len() > usize::from(KERN_MAX_CAP_TRANSFER_SLOTS)
@@ -47,9 +47,9 @@ pub fn encode_mcp_bus_request(
     for cap in caps {
         out.extend_from_slice(&cap.to_le_bytes());
     }
-    // Match `BusFrameHeaderV2::validate_frame`: `payload_crc32c` covers `payload || caps`.
+    // Match `BusFrameHeader::validate_frame`: `payload_crc32c` covers `payload || caps`.
     let payload_crc32c = crc32c_update(crc32c_abi(payload), &out[caps_start..]);
-    let header = BusFrameHeaderV2 {
+    let header = BusFrameHeader {
         magic: ABI_BUS_FRAME_MAGIC,
         abi_version: ABI_VERSION,
         opcode: meta.opcode,
@@ -84,7 +84,7 @@ pub struct DecodedMcpReply {
     pub receipt_seq: u64,
     pub audit_chain_prefix: u32,
     pub payload: Vec<u8>,
-    pub caps: Vec<CapTransferDescV2>,
+    pub caps: Vec<CapTransferDesc>,
 }
 
 impl DecodedMcpReply {
@@ -109,8 +109,7 @@ pub fn decode_mcp_bus_reply(bytes: &[u8]) -> Result<DecodedMcpReply, ProtoError>
     };
     let mut header_buf = [0u8; 64];
     header_buf.copy_from_slice(header_slice);
-    let header =
-        BusReplyHeaderV2::parse_and_validate(&header_buf).map_err(ProtoError::Transport)?;
+    let header = BusReplyHeader::parse_and_validate(&header_buf).map_err(ProtoError::Transport)?;
     let payload_len = usize::try_from(header.payload_len)
         .map_err(|_| ProtoError::Transport(KernelErrorCode::InvalidLength))?;
     if payload_len > ABI_MAX_BUS_PAYLOAD_BYTES {
@@ -146,8 +145,7 @@ pub fn decode_mcp_bus_reply(bytes: &[u8]) -> Result<DecodedMcpReply, ProtoError>
         };
         let mut cap_buf = [0u8; 32];
         cap_buf.copy_from_slice(slice);
-        let desc =
-            CapTransferDescV2::parse_and_validate(&cap_buf).map_err(ProtoError::Transport)?;
+        let desc = CapTransferDesc::parse_and_validate(&cap_buf).map_err(ProtoError::Transport)?;
         caps.push(desc);
     }
     Ok(DecodedMcpReply {

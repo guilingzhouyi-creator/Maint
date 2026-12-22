@@ -9,7 +9,7 @@ use os_svc_governance::{AuditInclusionSlab, CompiledUriPrefixPolicy, RevocationP
 
 #[test]
 fn w5_governance_kleene_radix_revocation_fuse_and_flat_merkle_contracts() {
-    // 1. Kleene Forbid-Overrides-Permit + compile_and_lower to Ring 0 StaticPolicyDescV2.
+    // 1. Kleene Forbid-Overrides-Permit + compile_and_lower to Ring 0 StaticPolicyDesc.
     let mut profile =
         SecurityGovernanceProfileV4::from_preset(GovernancePresetId::MicrokernelMinimal);
     profile

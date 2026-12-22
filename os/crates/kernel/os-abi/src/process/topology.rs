@@ -1,0 +1,450 @@
+//! Architecture-neutral heterogeneous multi-core topology ABI (`CpuCoreDesc`, `CoreTopologyTable`).
+//!
+//! Captures P-core / E-core / LP-E core classes, SMT sibling rank, L3 LLC cluster masks,
+//! NUMA node masks, and normalized compute capacity (`capacity_1024`) with `O(1)` bitmask queries.
+
+use crate::codec::{crc32c_abi, crc32c_update, read_u16_le, read_u32_le, read_u64_le, write_bytes};
+use crate::constants::{
+    ABI_HW_TOPO_MAGIC, ABI_VERSION, KERN_ARCH_AARCH64, KERN_ARCH_RISCV64, KERN_ARCH_X86_64,
+    KERN_HW_CAP_ALL,
+};
+use crate::error::KernelErrorCode;
+
+/// Maximum logical CPUs represented in one 64-bit hardware topology table.
+pub const MAX_TOPOLOGY_CPUS: usize = 64;
+/// Maximum distinct LLC (last-level cache) clusters tracked in O(1) bitmasks.
+pub const MAX_LLC_CLUSTERS: usize = 8;
+/// Maximum distinct NUMA proximity domains tracked in O(1) bitmasks.
+pub const MAX_NUMA_NODES: usize = 4;
+/// Reference full P-core normalized compute capacity (fixed-point `1024 == 1.0`).
+pub const FULL_CORE_CAPACITY_1024: u16 = 1024;
+
+/// Heterogeneous processor core microarchitecture class (arch-neutral).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CpuCoreClass {
+    #[default]
+    Unknown = 0,
+    Performance = 1,
+    Efficiency = 2,
+    LowPowerEfficiency = 3,
+}
+
+impl CpuCoreClass {
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Option<Self> {
+        match raw {
+            0 => Some(Self::Unknown),
+            1 => Some(Self::Performance),
+            2 => Some(Self::Efficiency),
+            3 => Some(Self::LowPowerEfficiency),
+            _ => None,
+        }
+    }
+}
+
+/// Core descriptor flags.
+pub const CPU_CORE_FLAG_ONLINE: u16 = 1 << 0;
+pub const CPU_CORE_FLAG_HAS_HFI: u16 = 1 << 1;
+pub const CPU_CORE_FLAG_HAS_WAITPKG: u16 = 1 << 2;
+pub const CPU_CORE_FLAG_ALL: u16 = 0x0007;
+
+/// 16-byte per-logical-CPU topology descriptor (4 cores per 64 B cache line).
+#[repr(C, align(16))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CpuCoreDesc {
+    pub logical_id: u16,
+    pub flags: u16,
+    pub hw_cpu_id: u32,
+    pub core_class: u8,
+    pub smt_rank: u8,
+    pub llc_cluster_id: u8,
+    pub numa_node_id: u8,
+    pub capacity_1024: u16,
+    pub efficiency_1024: u16,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<CpuCoreDesc>() == 16);
+    assert!(core::mem::align_of::<CpuCoreDesc>() == 16);
+};
+
+impl CpuCoreDesc {
+    pub const fn validate(&self) -> Result<(), KernelErrorCode> {
+        if (self.logical_id as usize) >= MAX_TOPOLOGY_CPUS {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if CpuCoreClass::from_u8(self.core_class).is_none() {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if (self.llc_cluster_id as usize) >= MAX_LLC_CLUSTERS
+            || (self.numa_node_id as usize) >= MAX_NUMA_NODES
+        {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if self.capacity_1024 == 0 || self.capacity_1024 > FULL_CORE_CAPACITY_1024 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if (self.flags & !CPU_CORE_FLAG_ALL) != 0 {
+            return Err(KernelErrorCode::UnknownFlag);
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn class(&self) -> CpuCoreClass {
+        match CpuCoreClass::from_u8(self.core_class) {
+            Some(c) => c,
+            None => CpuCoreClass::Unknown,
+        }
+    }
+}
+
+/// Cache-line-aligned precomputed O(1) heterogeneous core topology table (zero heap).
+#[repr(C, align(64))]
+#[derive(Debug, Clone)]
+pub struct CoreTopologyTable<const MAX_CPUS: usize = 64> {
+    online_mask: u64,
+    p_core_mask: u64,
+    e_core_mask: u64,
+    lpe_core_mask: u64,
+    primary_smt_mask: u64,
+    llc_cluster_masks: [u64; MAX_LLC_CLUSTERS],
+    numa_node_masks: [u64; MAX_NUMA_NODES],
+    cores: [CpuCoreDesc; MAX_CPUS],
+}
+
+const _: () = {
+    assert!(core::mem::align_of::<CoreTopologyTable<64>>() == 64);
+};
+
+impl<const MAX_CPUS: usize> Default for CoreTopologyTable<MAX_CPUS> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const MAX_CPUS: usize> CoreTopologyTable<MAX_CPUS> {
+    #[must_use]
+    pub const fn new() -> Self {
+        assert!(MAX_CPUS > 0 && MAX_CPUS <= MAX_TOPOLOGY_CPUS);
+        Self {
+            online_mask: 0,
+            p_core_mask: 0,
+            e_core_mask: 0,
+            lpe_core_mask: 0,
+            primary_smt_mask: 0,
+            llc_cluster_masks: [0u64; MAX_LLC_CLUSTERS],
+            numa_node_masks: [0u64; MAX_NUMA_NODES],
+            cores: [const {
+                CpuCoreDesc {
+                    logical_id: 0,
+                    flags: 0,
+                    hw_cpu_id: 0,
+                    core_class: 0,
+                    smt_rank: 0,
+                    llc_cluster_id: 0,
+                    numa_node_id: 0,
+                    capacity_1024: FULL_CORE_CAPACITY_1024,
+                    efficiency_1024: FULL_CORE_CAPACITY_1024,
+                }
+            }; MAX_CPUS],
+        }
+    }
+
+    /// Construct a symmetric multi-core topology where all `count` cores are full P-cores.
+    #[must_use]
+    pub const fn new_symmetric(count: usize) -> Self {
+        let mut tbl = Self::new();
+        let n = if count > MAX_CPUS { MAX_CPUS } else { count };
+        let mut i = 0usize;
+        while i < n {
+            let bit = 1u64 << i;
+            tbl.online_mask |= bit;
+            tbl.p_core_mask |= bit;
+            tbl.primary_smt_mask |= bit;
+            tbl.llc_cluster_masks[0] |= bit;
+            tbl.numa_node_masks[0] |= bit;
+            tbl.cores[i] = CpuCoreDesc {
+                logical_id: i as u16,
+                flags: CPU_CORE_FLAG_ONLINE,
+                hw_cpu_id: i as u32,
+                core_class: CpuCoreClass::Performance as u8,
+                smt_rank: 0,
+                llc_cluster_id: 0,
+                numa_node_id: 0,
+                capacity_1024: FULL_CORE_CAPACITY_1024,
+                efficiency_1024: FULL_CORE_CAPACITY_1024,
+            };
+            i += 1;
+        }
+        tbl
+    }
+
+    /// Register or update a logical CPU descriptor and refresh all precomputed bitmasks.
+    #[cold]
+    pub fn register_core(&mut self, desc: CpuCoreDesc) -> Result<(), KernelErrorCode> {
+        desc.validate()?;
+        let idx = usize::from(desc.logical_id);
+        if idx >= MAX_CPUS {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let bit = 1u64 << idx;
+        // Clear any prior cluster/class bits for this slot before applying new descriptor.
+        self.online_mask &= !bit;
+        self.p_core_mask &= !bit;
+        self.e_core_mask &= !bit;
+        self.lpe_core_mask &= !bit;
+        self.primary_smt_mask &= !bit;
+        for m in &mut self.llc_cluster_masks {
+            *m &= !bit;
+        }
+        for m in &mut self.numa_node_masks {
+            *m &= !bit;
+        }
+        self.cores[idx] = desc;
+        if (desc.flags & CPU_CORE_FLAG_ONLINE) != 0 {
+            self.online_mask |= bit;
+            match desc.class() {
+                CpuCoreClass::Performance | CpuCoreClass::Unknown => self.p_core_mask |= bit,
+                CpuCoreClass::Efficiency => self.e_core_mask |= bit,
+                CpuCoreClass::LowPowerEfficiency => self.lpe_core_mask |= bit,
+            }
+            if desc.smt_rank == 0 {
+                self.primary_smt_mask |= bit;
+            }
+            self.llc_cluster_masks[usize::from(desc.llc_cluster_id)] |= bit;
+            self.numa_node_masks[usize::from(desc.numa_node_id)] |= bit;
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn online_mask(&self) -> u64 {
+        self.online_mask
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn p_core_mask(&self) -> u64 {
+        self.p_core_mask
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn e_core_mask(&self) -> u64 {
+        self.e_core_mask
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn lpe_core_mask(&self) -> u64 {
+        self.lpe_core_mask
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn primary_smt_mask(&self) -> u64 {
+        self.primary_smt_mask
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn llc_cluster_mask(&self, cluster_id: u8) -> u64 {
+        let idx = cluster_id as usize;
+        if idx < MAX_LLC_CLUSTERS {
+            self.llc_cluster_masks[idx]
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn numa_node_mask(&self, node_id: u8) -> u64 {
+        let idx = node_id as usize;
+        if idx < MAX_NUMA_NODES {
+            self.numa_node_masks[idx]
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn core(&self, cpu_id: u16) -> Option<&CpuCoreDesc> {
+        let idx = cpu_id as usize;
+        if idx < MAX_CPUS && ((self.online_mask >> idx) & 1) != 0 {
+            Some(&self.cores[idx])
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn core_capacity_1024(&self, cpu_id: u16) -> u16 {
+        let idx = cpu_id as usize;
+        if idx < MAX_CPUS && ((self.online_mask >> idx) & 1) != 0 {
+            self.cores[idx].capacity_1024
+        } else {
+            FULL_CORE_CAPACITY_1024
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn llc_cluster_of(&self, cpu_id: u16) -> u8 {
+        let idx = cpu_id as usize;
+        if idx < MAX_CPUS {
+            self.cores[idx].llc_cluster_id
+        } else {
+            0
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn is_heterogeneous(&self) -> bool {
+        (self.e_core_mask | self.lpe_core_mask) != 0 && self.p_core_mask != 0
+    }
+}
+
+/// 64 B hardware topology descriptor (reuses prior reserved bytes for hybrid P/E/LP-E counts).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HwTopologyDesc {
+    pub magic: u32,
+    pub abi_version: u16,
+    pub arch_id: u16,
+    pub cpu_count: u16,
+    pub p_core_count: u16,
+    pub hw_caps_flags: u32,
+    pub base_freq_khz: u64,
+    pub total_ram_bytes: u64,
+    pub iommu_count: u16,
+    pub e_core_count: u16,
+    pub lpe_core_count: u16,
+    pub llc_cluster_count: u8,
+    pub numa_node_count: u8,
+    pub crc32c: u32,
+    pub reserved0: u32,
+    pub cpu_table_phys: u64,
+    pub reserved1: u64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<HwTopologyDesc>() == 64);
+    assert!(core::mem::align_of::<HwTopologyDesc>() == 8);
+    assert!(core::mem::offset_of!(HwTopologyDesc, crc32c) == 40);
+};
+
+impl HwTopologyDesc {
+    #[must_use]
+    const fn encode_raw_unsealed(&self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
+        let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
+        let _ = write_bytes(&mut out, 6, &self.arch_id.to_le_bytes());
+        let _ = write_bytes(&mut out, 8, &self.cpu_count.to_le_bytes());
+        let _ = write_bytes(&mut out, 10, &self.p_core_count.to_le_bytes());
+        let _ = write_bytes(&mut out, 12, &self.hw_caps_flags.to_le_bytes());
+        let _ = write_bytes(&mut out, 16, &self.base_freq_khz.to_le_bytes());
+        let _ = write_bytes(&mut out, 24, &self.total_ram_bytes.to_le_bytes());
+        let _ = write_bytes(&mut out, 32, &self.iommu_count.to_le_bytes());
+        let _ = write_bytes(&mut out, 34, &self.e_core_count.to_le_bytes());
+        let _ = write_bytes(&mut out, 36, &self.lpe_core_count.to_le_bytes());
+        let _ = write_bytes(
+            &mut out,
+            38,
+            &[self.llc_cluster_count, self.numa_node_count],
+        );
+        let _ = write_bytes(&mut out, 44, &self.reserved0.to_le_bytes());
+        let _ = write_bytes(&mut out, 48, &self.cpu_table_phys.to_le_bytes());
+        let _ = write_bytes(&mut out, 56, &self.reserved1.to_le_bytes());
+        out
+    }
+
+    #[inline]
+    const fn compute_crc(raw: &[u8; 64]) -> u32 {
+        let (head, rest) = raw.split_at(40);
+        crc32c_update(crc32c_abi(head), rest.split_at(4).1)
+    }
+
+    #[must_use]
+    pub const fn seal(mut self) -> Self {
+        let raw = self.encode_raw_unsealed();
+        self.crc32c = Self::compute_crc(&raw);
+        self
+    }
+
+    #[must_use]
+    pub fn to_le_bytes(&self) -> [u8; 64] {
+        let mut out = self.encode_raw_unsealed();
+        let crc = Self::compute_crc(&out);
+        let _ = write_bytes(&mut out, 40, &crc.to_le_bytes());
+        out
+    }
+
+    #[must_use]
+    pub fn from_le_bytes(buf: &[u8; 64]) -> Self {
+        Self {
+            magic: read_u32_le(buf, 0),
+            abi_version: read_u16_le(buf, 4),
+            arch_id: read_u16_le(buf, 6),
+            cpu_count: read_u16_le(buf, 8),
+            p_core_count: read_u16_le(buf, 10),
+            hw_caps_flags: read_u32_le(buf, 12),
+            base_freq_khz: read_u64_le(buf, 16),
+            total_ram_bytes: read_u64_le(buf, 24),
+            iommu_count: read_u16_le(buf, 32),
+            e_core_count: read_u16_le(buf, 34),
+            lpe_core_count: read_u16_le(buf, 36),
+            llc_cluster_count: buf[38],
+            numa_node_count: buf[39],
+            crc32c: read_u32_le(buf, 40),
+            reserved0: read_u32_le(buf, 44),
+            cpu_table_phys: read_u64_le(buf, 48),
+            reserved1: read_u64_le(buf, 56),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), KernelErrorCode> {
+        if self.magic != ABI_HW_TOPO_MAGIC {
+            return Err(KernelErrorCode::InvalidMagic);
+        }
+        if self.abi_version != ABI_VERSION {
+            return Err(KernelErrorCode::UnsupportedVersion);
+        }
+        if !matches!(
+            self.arch_id,
+            KERN_ARCH_X86_64 | KERN_ARCH_AARCH64 | KERN_ARCH_RISCV64
+        ) {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let hybrid_sum = u32::from(self.p_core_count)
+            + u32::from(self.e_core_count)
+            + u32::from(self.lpe_core_count);
+        if self.cpu_count == 0
+            || hybrid_sum > u32::from(self.cpu_count)
+            || self.base_freq_khz == 0
+            || self.total_ram_bytes == 0
+        {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if (self.hw_caps_flags & !KERN_HW_CAP_ALL) != 0 {
+            return Err(KernelErrorCode::UnknownFlag);
+        }
+        if self.reserved0 != 0 || self.reserved1 != 0 {
+            return Err(KernelErrorCode::ReservedNonZero);
+        }
+        let raw = self.encode_raw_unsealed();
+        if Self::compute_crc(&raw) != self.crc32c {
+            return Err(KernelErrorCode::InvalidCrc);
+        }
+        Ok(())
+    }
+}

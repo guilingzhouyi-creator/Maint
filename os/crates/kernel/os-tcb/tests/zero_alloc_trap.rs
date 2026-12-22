@@ -9,9 +9,9 @@ use std::cell::Cell;
 
 use os_abi::Ring0ClientPort;
 use os_abi::arch_port::{ArchPort, AsidPoolId, FrameId, IommuDomainId, PagePerms, VSpaceId};
-use os_abi::boot_info::KernelBootInfoV2;
-use os_abi::bus_frame::{BusFrameHeaderV2, OperationManifestV2};
-use os_abi::bus_payload::{ActionPayloadViewV2, ElicitationRespondPayloadV2};
+use os_abi::boot_info::KernelBootInfo;
+use os_abi::bus_frame::{BusFrameHeader, OperationManifest};
+use os_abi::bus_payload::{ActionPayloadView, ElicitationRespondPayload};
 use os_abi::codec::crc32c_abi;
 use os_abi::constants::{
     ABI_BOOT_MAGIC, ABI_BUS_FRAME_MAGIC, ABI_PAGE_SHIFT_4K, ABI_VERSION, BUS_OP_TOOLS_CALL,
@@ -22,10 +22,10 @@ use os_abi::constants::{
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::approval_action_sha256;
 use os_abi::native_bus::{ApprovalAuthority, FrontendKind, NativePrincipalRole};
-use os_abi::policy::{PrincipalCeilingV2, StaticNamespaceBindingV2, StaticUriPrefixV2};
-use os_abi::policy_desc::StaticPolicyDescV2;
-use os_abi::uri::CanonicalUriV2;
-use os_abi::{BootRingTableV2, MemoryMapEntryV2};
+use os_abi::policy::{PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
+use os_abi::policy_desc::StaticPolicyDesc;
+use os_abi::uri::CanonicalUri;
+use os_abi::{BootRingTable, MemoryMapEntry};
 use os_tcb::KernelState;
 use os_tcb::cspace::{CapEntry, CapSpace, EpochBitmap, NO_CAP};
 use os_tcb::endpoint_ctx::{EndpointRole, RegisteredEndpoint};
@@ -183,15 +183,15 @@ impl ArchPort for NullArch {
     }
 }
 
-fn prefix(raw: &str) -> StaticUriPrefixV2 {
-    match CanonicalUriV2::from_raw(raw).and_then(|c| StaticUriPrefixV2::from_canonical(&c)) {
+fn prefix(raw: &str) -> StaticUriPrefix {
+    match CanonicalUri::from_raw(raw).and_then(|c| StaticUriPrefix::from_canonical(&c)) {
         Ok(p) => p,
-        Err(_) => StaticUriPrefixV2::empty(),
+        Err(_) => StaticUriPrefix::empty(),
     }
 }
 
 fn build_state() -> Box<KernelState<NullArch, 32, 32, 8>> {
-    let mut desc = StaticPolicyDescV2::zeroed();
+    let mut desc = StaticPolicyDesc::zeroed();
     desc.deny_agent_subprocesses = 1;
     desc.fail_closed_ledger = 1;
     desc.default_permit_ttl_secs = 30;
@@ -205,7 +205,7 @@ fn build_state() -> Box<KernelState<NullArch, 32, 32, 8>> {
     desc.allowed_count = 1;
     desc.allowed_mutation_prefixes[0] = prefix("kern.vfs://workspace");
     desc.ceiling_count = 1;
-    desc.ceilings[0] = PrincipalCeilingV2 {
+    desc.ceilings[0] = PrincipalCeiling {
         kind: SVC_PRINCIPAL_AI_AGENT,
         max_tier: SVC_TIER_MAX,
         require_elicitation_for_t2: 1,
@@ -217,7 +217,7 @@ fn build_state() -> Box<KernelState<NullArch, 32, 32, 8>> {
         reserved: 0,
     };
     desc.binding_count = 1;
-    desc.bindings[0] = StaticNamespaceBindingV2 {
+    desc.bindings[0] = StaticNamespaceBinding {
         mount_prefix: prefix("kern.vfs://workspace"),
         provider_scheme: prefix("kern.vfs://"),
         target_root: prefix("kern.vfs://workspace"),
@@ -225,7 +225,7 @@ fn build_state() -> Box<KernelState<NullArch, 32, 32, 8>> {
         flags: 0,
         reserved: 0,
     };
-    let mut boot = KernelBootInfoV2 {
+    let mut boot = KernelBootInfo {
         magic: ABI_BOOT_MAGIC,
         abi_version: ABI_VERSION,
         arch_id: KERN_ARCH_X86_64,
@@ -247,8 +247,8 @@ fn build_state() -> Box<KernelState<NullArch, 32, 32, 8>> {
         root_cnode_guard_bits: 0,
         boot_ring_count: 1,
         entropy_seed: [0x11; 32],
-        mem_map_entry_size: core::mem::size_of::<MemoryMapEntryV2>() as u16,
-        boot_ring_entry_size: core::mem::size_of::<BootRingTableV2>() as u16,
+        mem_map_entry_size: core::mem::size_of::<MemoryMapEntry>() as u16,
+        boot_ring_entry_size: core::mem::size_of::<BootRingTable>() as u16,
         reserved1: 0,
         kernel_cmd_ring_phys: 0x7000,
         kernel_cmd_ring_len: 64,
@@ -262,7 +262,7 @@ fn build_state() -> Box<KernelState<NullArch, 32, 32, 8>> {
     };
     let raw = boot.to_le_bytes();
     boot.header_crc32c = crc32c_abi(&raw[..184]);
-    let mut manifest = OperationManifestV2 {
+    let mut manifest = OperationManifest {
         tool_id: u32::from(BUS_OP_TOOLS_CALL),
         domain_id: 1,
         required_tier: SVC_TIER_T0_READ_ONLY,
@@ -278,14 +278,14 @@ fn build_state() -> Box<KernelState<NullArch, 32, 32, 8>> {
     };
     let mraw = manifest.to_le_bytes();
     manifest.manifest_crc32c = crc32c_abi(&mraw[..60]);
-    static MANIFESTS: std::sync::OnceLock<[OperationManifestV2; 1]> = std::sync::OnceLock::new();
-    let manifests: &'static [OperationManifestV2] = MANIFESTS.get_or_init(|| [manifest]).as_slice();
+    static MANIFESTS: std::sync::OnceLock<[OperationManifest; 1]> = std::sync::OnceLock::new();
+    let manifests: &'static [OperationManifest] = MANIFESTS.get_or_init(|| [manifest]).as_slice();
     let mut state = match KernelState::from_boot_info(&boot, desc, manifests, NullArch, 777) {
         Ok(state) => Box::new(state),
         Err(_) => Box::new(
             match KernelState::from_boot_info(
                 &boot,
-                StaticPolicyDescV2::zeroed(),
+                StaticPolicyDesc::zeroed(),
                 manifests,
                 NullArch,
                 777,
@@ -310,12 +310,12 @@ fn build_state() -> Box<KernelState<NullArch, 32, 32, 8>> {
 }
 
 fn build_bus_frame() -> ([u8; 512], usize) {
-    let Ok(uri) = CanonicalUriV2::from_raw("kern.vfs://workspace/a.log") else {
+    let Ok(uri) = CanonicalUri::from_raw("kern.vfs://workspace/a.log") else {
         eprintln!("uri parse failed");
         std::process::exit(101);
     };
     let args_tlv = [0x01u8, 0x00, 0x01, 0x00, 0xAA];
-    let Ok(payload_len) = (ActionPayloadViewV2 {
+    let Ok(payload_len) = (ActionPayloadView {
         uri,
         pre_etag_hash: 0,
         idempotency_key: 7,
@@ -325,7 +325,7 @@ fn build_bus_frame() -> ([u8; 512], usize) {
         eprintln!("payload encode failed");
         std::process::exit(101);
     };
-    let view = ActionPayloadViewV2 {
+    let view = ActionPayloadView {
         uri,
         pre_etag_hash: 0,
         idempotency_key: 7,
@@ -333,7 +333,7 @@ fn build_bus_frame() -> ([u8; 512], usize) {
     };
     let mut payload = [0u8; 256];
     let _ = view.encode_into(&mut payload);
-    let mut header = BusFrameHeaderV2 {
+    let mut header = BusFrameHeader {
         magic: ABI_BUS_FRAME_MAGIC,
         abi_version: ABI_VERSION,
         opcode: BUS_OP_TOOLS_CALL,
@@ -407,7 +407,7 @@ fn tcb_hot_paths_allocate_zero_heap() {
             1,
             NS_PERM_READ | NS_PERM_WRITE | NS_PERM_CONFIGURE,
         );
-        if let Ok(uri) = CanonicalUriV2::from_raw("kern.vfs://workspace/x.log") {
+        if let Ok(uri) = CanonicalUri::from_raw("kern.vfs://workspace/x.log") {
             let _ = ns.lookup(&uri);
         }
         let _ = ns.rfork(2, 2, NS_PERM_READ | NS_PERM_CONFIGURE);
@@ -472,7 +472,7 @@ fn tcb_hot_paths_allocate_zero_heap() {
         };
         if let Some(approver) = state.approver_handle() {
             if let Ok(rec) = state.approval_record(approver, id) {
-                let payload = ElicitationRespondPayloadV2 {
+                let payload = ElicitationRespondPayload {
                     approval_id: id,
                     policy_epoch: rec.policy_epoch,
                     session_badge: rec.session_badge,
@@ -499,7 +499,7 @@ fn tcb_hot_paths_allocate_zero_heap() {
             let _ = state.replies_mut().reply_once(copy, 1, 1000);
         }
         // Gate evaluate + linear permit consume.
-        let Ok(uri) = CanonicalUriV2::from_raw("kern.vfs://workspace/b.log") else {
+        let Ok(uri) = CanonicalUri::from_raw("kern.vfs://workspace/b.log") else {
             return;
         };
         let req = GateRequest {
@@ -543,14 +543,14 @@ fn tcb_hot_paths_allocate_zero_heap() {
         let _ = sched.advance_timers(25, &mut exp);
         let mut port: os_tcb::async_port::KernelAsyncPort<16> =
             os_tcb::async_port::KernelAsyncPort::new();
-        let sqe = os_abi::async_abi::AsyncSqeV2 {
+        let sqe = os_abi::async_abi::AsyncSqe {
             event_kind: os_abi::async_abi::AsyncEventKind::TIMER_ARM.0,
             priority_class: os_abi::async_abi::AsyncPriorityClass::InteractiveForeground as u8,
             domain_id: 1,
             cancel_epoch: 1,
             task_token: 88,
             deadline_or_arg0: 40,
-            ..os_abi::async_abi::AsyncSqeV2::EMPTY
+            ..os_abi::async_abi::AsyncSqe::EMPTY
         }
         .seal();
         let _ = port.submit_batch(&[sqe], sched.timer_wheel_mut(), 25);

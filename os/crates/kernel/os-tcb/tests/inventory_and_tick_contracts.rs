@@ -1,13 +1,13 @@
 //! Ring 0 `DeviceInventoryTable`, full hardware `teardown_domain_cascade` (DMA/IRQ + PASID),
 //! and 7-stage `KernelTickCoordinator` contracts.
 
-use os_abi::accel_grant::AccelQueueGrantV2;
+use os_abi::accel_grant::AccelQueueGrant;
 use os_abi::arch_port::{ArchPort, AsidPoolId, FrameId, IommuDomainId, PagePerms, VSpaceId};
 use os_abi::constants::*;
-use os_abi::device_abi::{BusKind, DeviceDescV2};
-use os_abi::driver_grant::DriverGrantBundleV2;
+use os_abi::device_abi::{BusKind, DeviceDesc};
+use os_abi::driver_grant::DriverGrantBundle;
 use os_abi::error::KernelErrorCode;
-use os_abi::thread_abi::{SchedBandV2, TaskPlacementClass, ThreadSpawnDescV2};
+use os_abi::thread_abi::{SchedBand, TaskPlacementClass, ThreadSpawnDesc};
 use os_abi::topology::CpuCoreClass;
 use os_tcb::cspace::{CapEntry, CapSpace};
 use os_tcb::mm::{CommitPolicy, MemoryCommitController};
@@ -101,14 +101,14 @@ impl ArchPort for MockArch {
 #[test]
 fn device_inventory_enforces_bdf_uniqueness_and_boot_seal() {
     let mut inv = DeviceInventoryTable::<16>::new();
-    let d1 = DeviceDescV2 {
+    let d1 = DeviceDesc {
         device_uid: 1,
         bus_kind: BUS_KIND_PCIE_ECAM,
         segment: 0,
         bus_addr_bdf: 0x0020,
         vendor_id: 0x1AF4,
         device_id: 0x1042,
-        ..DeviceDescV2::default()
+        ..DeviceDesc::default()
     }
     .seal();
     assert_eq!(inv.register_boot_device(d1), Ok(0));
@@ -132,7 +132,7 @@ fn device_inventory_enforces_bdf_uniqueness_and_boot_seal() {
         Err(KernelErrorCode::PermissionDenied)
     );
 
-    let mut snap = [DeviceDescV2::empty(); 4];
+    let mut snap = [DeviceDesc::empty(); 4];
     assert_eq!(inv.snapshot(Some(BusKind::PCIE_ECAM), &mut snap), 1);
     assert_eq!(snap[0].device_uid, 1);
     assert_eq!(inv.snapshot(Some(BusKind::FIRMWARE_TABLE), &mut snap), 0);
@@ -141,28 +141,28 @@ fn device_inventory_enforces_bdf_uniqueness_and_boot_seal() {
 #[test]
 fn firmware_inventory_and_passthrough_grant_binding_and_cascade_revocation() {
     use os_abi::device_abi::DriverClassId;
-    use os_abi::driver_ports::DeviceAdmissionVerdictV2;
-    use os_abi::firmware_abi::{FirmwareNodeDescV2, FirmwareNodeKind, FirmwareTablePort};
+    use os_abi::driver_ports::DeviceAdmissionVerdict;
+    use os_abi::firmware_abi::{FirmwareNodeDesc, FirmwareNodeKind, FirmwareTablePort};
     use os_abi::passthrough_abi::PassthroughMode;
     use os_tcb::objects::{DriverPassthroughTable, FirmwareInventoryTable};
 
     let mut fw = FirmwareInventoryTable::<8>::new();
-    let tpm = FirmwareNodeDescV2 {
+    let tpm = FirmwareNodeDesc {
         node_uid: 101,
         node_kind: SVC_FW_NODE_TPM2_TIS,
         acpi_sig: *ACPI_SIG_TPM2,
         compat_hash: SVC_COMPAT_TPM2_TIS,
         reg_base_phys: 0xFED4_0000,
         reg_len: 0x5000,
-        ..FirmwareNodeDescV2::empty()
+        ..FirmwareNodeDesc::empty()
     }
     .seal();
-    let therm = FirmwareNodeDescV2 {
+    let therm = FirmwareNodeDesc {
         node_uid: 102,
         node_kind: SVC_FW_NODE_ACPI_THERMAL,
         acpi_sig: *ACPI_SIG_FADT,
         compat_hash: SVC_COMPAT_ACPI_THERMAL,
-        ..FirmwareNodeDescV2::empty()
+        ..FirmwareNodeDesc::empty()
     }
     .seal();
     assert_eq!(fw.register_boot_node(tpm), Ok(0));
@@ -173,7 +173,7 @@ fn firmware_inventory_and_passthrough_grant_binding_and_cascade_revocation() {
     );
     fw.seal_boot_firmware();
     assert!(fw.is_boot_sealed());
-    let mut out = [FirmwareNodeDescV2::empty(); 4];
+    let mut out = [FirmwareNodeDesc::empty(); 4];
     assert_eq!(
         fw.snapshot_firmware_nodes(Some(FirmwareNodeKind::TPM2_TIS), &mut out),
         Ok(1)
@@ -183,13 +183,13 @@ fn firmware_inventory_and_passthrough_grant_binding_and_cascade_revocation() {
 
     // DriverPassthroughTable fail-closed admission & owner-wide cascade revocation.
     let mut pt = DriverPassthroughTable::<8>::new();
-    let stale_v = DeviceAdmissionVerdictV2 {
+    let stale_v = DeviceAdmissionVerdict {
         admitted: 1,
         policy_epoch: 1,
         device_uid: 501,
         approved_dma_mb: 8,
         audit_seq: 1,
-        ..DeviceAdmissionVerdictV2::empty()
+        ..DeviceAdmissionVerdict::empty()
     }
     .seal();
     assert_eq!(
@@ -204,13 +204,13 @@ fn firmware_inventory_and_passthrough_grant_binding_and_cascade_revocation() {
         ),
         Err(KernelErrorCode::InvalidGeneration)
     );
-    let ok_v = DeviceAdmissionVerdictV2 {
+    let ok_v = DeviceAdmissionVerdict {
         admitted: 1,
         policy_epoch: 2,
         device_uid: 501,
         approved_dma_mb: 8,
         audit_seq: 2,
-        ..DeviceAdmissionVerdictV2::empty()
+        ..DeviceAdmissionVerdict::empty()
     }
     .seal();
     let granted = pt.bind_mediated_passthrough(
@@ -277,7 +277,7 @@ fn teardown_domain_cascade_atomically_quarantines_driver_and_accel_authorities()
             && notif_cap.is_ok()
     );
 
-    let grant = DriverGrantBundleV2 {
+    let grant = DriverGrantBundle {
         magic: ABI_DRIVER_GRANT_MAGIC,
         abi_version: ABI_VERSION,
         pcie_bdf: 0x0020,
@@ -306,7 +306,7 @@ fn teardown_domain_cascade_atomically_quarantines_driver_and_accel_authorities()
     .new_sealed();
     assert!(drivers.register_driver(&grant, 0, &cspace, &[]).is_ok());
 
-    let agrant = AccelQueueGrantV2 {
+    let agrant = AccelQueueGrant {
         magic: ABI_ACCEL_GRANT_MAGIC,
         abi_version: ABI_VERSION,
         pcie_bdf: 0x0030,
@@ -350,7 +350,7 @@ fn teardown_domain_cascade_atomically_quarantines_driver_and_accel_authorities()
         .ok();
     assert!(ph.is_some());
     if let Some(handle) = ph {
-        let _ = threads.spawn(&ThreadSpawnDescV2 {
+        let _ = threads.spawn(&ThreadSpawnDesc {
             entry_rip: 0x4000_1000,
             stack_top: 0x7FFF_0000,
             tls_fs_base: 0,
@@ -363,7 +363,7 @@ fn teardown_domain_cascade_atomically_quarantines_driver_and_accel_authorities()
             prio: 4,
             nice_idx: 20,
             placement_class: TaskPlacementClass::RtLatencyPinned as u8,
-            sched_band: SchedBandV2::FairEevdf as u8,
+            sched_band: SchedBand::FairEevdf as u8,
             home_cpu: 0,
             flags: 0,
             reserved0: 0,
@@ -550,7 +550,7 @@ fn w4a_non_pcie_zero_dma_poll_only_driver_grant_registers_and_quarantines() {
 
     let mut drivers: DriverAuthorityTable<4> = DriverAuthorityTable::new();
     // Non-PCIe, 0-DMA, poll-only firmware MMIO grant (no IRQ cap, no IOMMU cap, bus_kind=FIRMWARE_TABLE).
-    let fw_grant = DriverGrantBundleV2 {
+    let fw_grant = DriverGrantBundle {
         magic: ABI_DRIVER_GRANT_MAGIC,
         abi_version: ABI_VERSION,
         pcie_bdf: 0,
@@ -587,7 +587,7 @@ fn w4a_non_pcie_zero_dma_poll_only_driver_grant_registers_and_quarantines() {
     assert_eq!(drivers.live_count(), 0);
 
     // Fail-closed: PCIe DMA grant without iommu_domain_id MUST be rejected.
-    let bad_dma = DriverGrantBundleV2 {
+    let bad_dma = DriverGrantBundle {
         bus_kind: os_abi::constants::BUS_KIND_PCIE_ECAM,
         grant_flags: os_abi::driver_grant::DRIVER_GRANT_FLAG_HAS_DMA,
         iommu_domain_id: 0,

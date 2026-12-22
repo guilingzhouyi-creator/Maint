@@ -11,13 +11,13 @@ use os_abi::constants::{
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{
-    IdlEffectMask, IdlFieldValue, IdlMessageHeaderV2, IdlOpContractV2, IdlPrimitiveType,
-    IdlWireReader, IdlWireWriter,
+    IdlEffectMask, IdlFieldValue, IdlMessageHeader, IdlOpContract, IdlPrimitiveType, IdlWireReader,
+    IdlWireWriter,
 };
 use os_abi::native_bus::NativeCapRef;
 use os_svc_bus::{IdlSchemaRegistry, register_core_domain_services};
 
-fn collect_core_contracts() -> Result<Vec<IdlOpContractV2>, String> {
+fn collect_core_contracts() -> Result<Vec<IdlOpContract>, String> {
     let mut reg = IdlSchemaRegistry::<64>::new();
     register_core_domain_services(&mut reg)
         .map_err(|e| format!("failed to register core contracts: {e:?}"))?;
@@ -30,7 +30,7 @@ fn collect_core_contracts() -> Result<Vec<IdlOpContractV2>, String> {
 }
 
 /// Generate a C11 ABI header (`os_idl_abi.h`) with static size asserts and operation IDs.
-pub fn emit_c_header(contracts: &[IdlOpContractV2]) -> String {
+pub fn emit_c_header(contracts: &[IdlOpContract]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -45,7 +45,7 @@ pub fn emit_c_header(contracts: &[IdlOpContractV2]) -> String {
     let _ = writeln!(out, "#define OS_IDL_EFFECT_ALL 0x{IDL_EFFECT_ALL:08X}u\n");
     let _ = writeln!(
         out,
-        "typedef struct __attribute__((aligned(8))) {{\n    uint32_t magic;\n    uint16_t abi_version;\n    uint16_t flags;\n    uint16_t domain_id;\n    uint16_t payload_len;\n    uint32_t operation_id;\n    uint64_t schema_fingerprint;\n    uint8_t handle_count;\n    uint8_t depth;\n    uint16_t reserved0;\n    uint32_t crc32c;\n}} OsIdlMessageHeaderV2;\n_Static_assert(sizeof(OsIdlMessageHeaderV2) == 32, \"IDL header must be 32B\");\n"
+        "typedef struct __attribute__((aligned(8))) {{\n    uint32_t magic;\n    uint16_t abi_version;\n    uint16_t flags;\n    uint16_t domain_id;\n    uint16_t payload_len;\n    uint32_t operation_id;\n    uint64_t schema_fingerprint;\n    uint8_t handle_count;\n    uint8_t depth;\n    uint16_t reserved0;\n    uint32_t crc32c;\n}} OsIdlMessageHeader;\n_Static_assert(sizeof(OsIdlMessageHeader) == 32, \"IDL header must be 32B\");\n"
     );
     for c in contracts {
         let sym = c.name_str().replace('.', "_").to_ascii_uppercase();
@@ -62,7 +62,7 @@ pub fn emit_c_header(contracts: &[IdlOpContractV2]) -> String {
 }
 
 /// Generate a typed Python 3.12+ stub module directly from SSOT contracts.
-pub fn emit_python_stub(contracts: &[IdlOpContractV2]) -> String {
+pub fn emit_python_stub(contracts: &[IdlOpContract]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -110,7 +110,7 @@ pub fn emit_python_stub(contracts: &[IdlOpContractV2]) -> String {
 }
 
 /// Generate a TypeScript declaration & schema projection from SSOT contracts.
-pub fn emit_typescript_stub(contracts: &[IdlOpContractV2]) -> String {
+pub fn emit_typescript_stub(contracts: &[IdlOpContract]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -156,7 +156,7 @@ pub fn emit_typescript_stub(contracts: &[IdlOpContractV2]) -> String {
 }
 
 /// Generate a Draft 2020-12 JSON Schema projection of every SSOT IDL contract (shared with MCP/AI tools).
-pub fn emit_json_schema(contracts: &[IdlOpContractV2]) -> String {
+pub fn emit_json_schema(contracts: &[IdlOpContract]) -> String {
     let mut out = String::from(
         "{\n  \"$schema\": \"https://json-schema.org/draft/2020-12/schema\",\n  \"abiVersion\": ",
     );
@@ -195,7 +195,7 @@ pub fn emit_json_schema(contracts: &[IdlOpContractV2]) -> String {
 }
 
 /// Generate typed `#![no_std]` Rust Ring 2 operation descriptors directly from SSOT contracts.
-pub fn emit_rust_client(contracts: &[IdlOpContractV2]) -> String {
+pub fn emit_rust_client(contracts: &[IdlOpContract]) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -246,7 +246,7 @@ pub fn verify_golden_vectors() -> Result<usize, String> {
     w.write_scalar(2, IdlPrimitiveType::ByteSize, 65_536)
         .map_err(|e| format!("write f2: {e:?}"))?;
     let plen = w.bytes_written();
-    let hdr = IdlMessageHeaderV2 {
+    let hdr = IdlMessageHeader {
         magic: 0,
         abi_version: 0,
         flags: IDL_MSG_FLAG_REQUEST,
@@ -294,7 +294,7 @@ pub fn verify_golden_vectors() -> Result<usize, String> {
     bw.write_scalar(2, IdlPrimitiveType::ByteSize, 1)
         .map_err(|e| format!("bad_buf write: {e:?}"))?;
     let blen = bw.bytes_written();
-    let bhdr = IdlMessageHeaderV2 {
+    let bhdr = IdlMessageHeader {
         payload_len: blen as u16,
         ..hdr
     }
@@ -316,7 +316,7 @@ pub fn verify_golden_vectors() -> Result<usize, String> {
     hw.write_cap_handle(1, cap)
         .map_err(|e| format!("cap write: {e:?}"))?;
     let hlen = hw.bytes_written();
-    let hhdr = IdlMessageHeaderV2 {
+    let hhdr = IdlMessageHeader {
         payload_len: hlen as u16,
         handle_count: 1,
         ..hdr
@@ -351,7 +351,7 @@ pub fn verify_golden_vectors() -> Result<usize, String> {
             return Err(format!("emitter omitted contract {}", c.name_str()));
         }
     }
-    if !c_hdr.contains("_Static_assert(sizeof(OsIdlMessageHeaderV2) == 32") {
+    if !c_hdr.contains("_Static_assert(sizeof(OsIdlMessageHeader) == 32") {
         return Err("C header missing 32B static_assert".to_owned());
     }
     checks += 1;

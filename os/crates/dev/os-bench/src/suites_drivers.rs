@@ -5,10 +5,10 @@
 use core::hint::black_box;
 
 use os_abi::constants::*;
-use os_abi::device_abi::{BusKind, DeviceDescV2, DriverClassId, DriverMatchRuleV2};
+use os_abi::device_abi::{BusKind, DeviceDesc, DriverClassId, DriverMatchRule};
 use os_abi::driver_loop::{DriverDomainLoop, DriverTickBudget};
-use os_abi::driver_ports::DeviceAdmissionVerdictV2;
-use os_abi::firmware_abi::{FirmwareNodeDescV2, FirmwareNodeKind};
+use os_abi::driver_ports::DeviceAdmissionVerdict;
+use os_abi::firmware_abi::{FirmwareNodeDesc, FirmwareNodeKind};
 use os_abi::passthrough_abi::{DmaWindowTable, PassthroughMode};
 use os_arch_x86_64::acpi::{McfgSegment, emit_firmware_nodes, parse_fadt, parse_hpet, parse_tpm2};
 use os_arch_x86_64::pci::{PciEcamReadPort, scan_mcfg_segment_readonly};
@@ -96,7 +96,7 @@ pub fn append_driver_tier_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), 
         start_bus: 0,
         end_bus: 255,
     };
-    let mut ecam_out = [DeviceDescV2::empty(); 8];
+    let mut ecam_out = [DeviceDesc::empty(); 8];
     out.push(measure_7_rounds(
         "arch_pcie_ecam_pruned_scan_256bus",
         50_000,
@@ -118,7 +118,7 @@ pub fn append_driver_tier_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), 
         },
     ));
 
-    // 50. Zero-unsafe ACPI FADT + HPET + TPM2 parse + emit sealed FirmwareNodeDescV2
+    // 50. Zero-unsafe ACPI FADT + HPET + TPM2 parse + emit sealed FirmwareNodeDesc
     let mut fadt_raw = [0u8; 116];
     fadt_raw[46..48].copy_from_slice(&9u16.to_le_bytes());
     fadt_raw[64..68].copy_from_slice(&0x0604u32.to_le_bytes());
@@ -136,7 +136,7 @@ pub fn append_driver_tier_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), 
     tpm2_raw[48..52].copy_from_slice(&6u32.to_le_bytes());
     seal_acpi_table(ACPI_SIG_TPM2, &mut tpm2_raw);
 
-    let mut fw_out = [FirmwareNodeDescV2::empty(); 4];
+    let mut fw_out = [FirmwareNodeDesc::empty(); 4];
     out.push(measure_7_rounds(
         "arch_acpi_firmware_emit_nodes",
         50_000,
@@ -168,7 +168,7 @@ pub fn append_driver_tier_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), 
         let _ = fw_inv.register_boot_node(*node);
     }
     fw_inv.seal_boot_firmware();
-    let mut fw_snap = [FirmwareNodeDescV2::empty(); 4];
+    let mut fw_snap = [FirmwareNodeDesc::empty(); 4];
     out.push(measure_7_rounds(
         "ring0_firmware_inventory_snapshot",
         300_000,
@@ -190,13 +190,13 @@ pub fn append_driver_tier_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), 
 
     // 52. Ring 0 DriverPassthroughTable<16> bind_mediated + revoke_device cycle
     let mut pt = DriverPassthroughTable::<16>::new();
-    let verdict = DeviceAdmissionVerdictV2 {
+    let verdict = DeviceAdmissionVerdict {
         admitted: 1,
         policy_epoch: 1,
         device_uid: 901,
         approved_dma_mb: 16,
         audit_seq: 1,
-        ..DeviceAdmissionVerdictV2::empty()
+        ..DeviceAdmissionVerdict::empty()
     }
     .seal();
     out.push(measure_7_rounds(
@@ -250,11 +250,11 @@ pub fn append_driver_tier_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), 
     ));
 
     // 54. Ring 1 DeviceProber<32> O(1) unchanged-epoch fast skip
-    let sample_dev = DeviceDescV2 {
+    let sample_dev = DeviceDesc {
         device_uid: 1,
         bus_kind: BUS_KIND_PCIE_ECAM,
         bus_addr_bdf: 0x0010,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
     let snap_arr = [sample_dev];
@@ -289,7 +289,7 @@ pub fn append_driver_tier_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), 
         } else {
             BUS_KIND_VIRTIO_MMIO
         };
-        let rule = DriverMatchRuleV2 {
+        let rule = DriverMatchRule {
             rule_id: idx + 1,
             class_id: DRV_CLASS_BLOCK,
             bus_kind: bus,
@@ -303,19 +303,19 @@ pub fn append_driver_tier_benchmarks(out: &mut Vec<MetricSample>) -> Result<(), 
             driver_image_hash_prefix: 0xBB00_0001,
             priority: (idx as u16) & 0x7F,
             max_dma_budget_mb: 64,
-            ..DriverMatchRuleV2::empty()
+            ..DriverMatchRule::empty()
         }
         .seal();
         let _ = class_tbl.register_rule(rule);
     }
-    let nvme_probe = DeviceDescV2 {
+    let nvme_probe = DeviceDesc {
         device_uid: 2,
         bus_kind: BUS_KIND_PCIE_ECAM,
         vendor_id: 0x144D,
         device_id: 0xA80A,
         class_code: PCI_SPEC_CLASS_MASS_STORAGE,
         subclass: PCI_SPEC_SUBCLASS_NVME,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
     out.push(measure_7_rounds(

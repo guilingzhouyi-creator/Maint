@@ -4,8 +4,8 @@
 use os_abi::block_abi::BlockTransportPort;
 use os_abi::error::KernelErrorCode;
 
-use crate::extent_pool::MultiExtentPoolV3;
-use crate::extent_record::ExtentManifestRecordV3;
+use crate::extent_pool::MultiExtentPool;
+use crate::extent_record::ExtentManifestRecord;
 use crate::storage_views::{STORAGE_CAP_CONTENT_READ, STORAGE_CAP_CONTENT_WRITE};
 
 /// Controlled streaming data window enforcing `StorageControlBus` content capability bits.
@@ -56,7 +56,7 @@ impl<const WIN_BYTES: usize> StorageDataWindow<WIN_BYTES> {
 
     pub fn open_for_read<B: BlockTransportPort, const N: usize>(
         &mut self,
-        pool: &MultiExtentPoolV3<N>,
+        pool: &MultiExtentPool<N>,
         transport: &mut B,
         object_id: u64,
         held_caps: u32,
@@ -98,9 +98,9 @@ impl<const WIN_BYTES: usize> StorageDataWindow<WIN_BYTES> {
 
     pub fn commit_cow<B: BlockTransportPort, const N: usize>(
         &mut self,
-        pool: &mut MultiExtentPoolV3<N>,
+        pool: &mut MultiExtentPool<N>,
         transport: &mut B,
-    ) -> Result<ExtentManifestRecordV3, KernelErrorCode> {
+    ) -> Result<ExtentManifestRecord, KernelErrorCode> {
         if !self.open || (self.held_caps & STORAGE_CAP_CONTENT_WRITE) == 0 {
             return Err(KernelErrorCode::PermissionDenied);
         }

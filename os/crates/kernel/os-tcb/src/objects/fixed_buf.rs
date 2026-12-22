@@ -4,7 +4,7 @@
 //! so Ring 0/1 batch data planes resolve `(slot, offset, len)` in `O(1)` (~1.5 ns) without
 //! per-request VSpace scans or page pinning.
 
-use os_abi::batch_ipc::{FIXED_BUF_FLAG_READ, FIXED_BUF_FLAG_WRITE, FixedBufDescV2};
+use os_abi::batch_ipc::{FIXED_BUF_FLAG_READ, FIXED_BUF_FLAG_WRITE, FixedBufDesc};
 use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::error::KernelErrorCode;
 
@@ -60,7 +60,7 @@ impl<const SLOTS: usize> FixedBufTable<SLOTS> {
     /// Enforces `desc.flags` (read/write) against live CNode capability rights (no privilege escalation).
     pub fn register<const N: usize, const E: usize>(
         &mut self,
-        desc: &FixedBufDescV2,
+        desc: &FixedBufDesc,
         cspace: &CapSpace<N, E>,
     ) -> Result<u16, KernelErrorCode> {
         desc.validate()?;

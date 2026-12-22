@@ -8,7 +8,7 @@ use os_abi::driver_loop::{
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::fixed_ring::FixedRing;
-use os_abi::procmgr_abi::HeartbeatFrameV2;
+use os_abi::procmgr_abi::HeartbeatFrame;
 
 use crate::block_domain::{DriverBlockIoReq, IsolatedBlockDomain};
 
@@ -86,7 +86,7 @@ impl<const Q: usize, const MAX_WINS: usize> BlockDriverHost<Q, MAX_WINS> {
 
     #[inline(always)]
     #[must_use]
-    pub const fn last_heartbeat(&self) -> Option<HeartbeatFrameV2> {
+    pub const fn last_heartbeat(&self) -> Option<HeartbeatFrame> {
         self.ctrl.last_heartbeat()
     }
 }
@@ -164,7 +164,7 @@ impl<const Q: usize, const MAX_WINS: usize> DriverHostPort for BlockDriverHost<Q
         self.ctrl.mark_quarantined();
     }
 
-    fn emit_heartbeat(&mut self, frame: HeartbeatFrameV2) {
+    fn emit_heartbeat(&mut self, frame: HeartbeatFrame) {
         self.ctrl.emit_heartbeat(frame);
     }
 

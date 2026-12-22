@@ -1,0 +1,15 @@
+[package]
+name = "os-explorer-bin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Second concurrent CPL3 Ring 2 Storage Explorer app ELF64 (EFI/OS/EXPLORER.ELF, CR3 #4 / ASID=4)"
+
+[lints]
+workspace = true
+
+[dependencies]
+os-abi = { workspace = true, features = ["compact-crc"] }
+os-gfx-raster = { workspace = true }
+os-user-rt = { workspace = true }

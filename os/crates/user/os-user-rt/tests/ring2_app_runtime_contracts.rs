@@ -6,8 +6,8 @@ use core::sync::atomic::Ordering;
 
 use os_abi::color_abi::ConsoleThemePreset;
 use os_abi::compositor_abi::{
-    CONSOLE_PORTAL_FLAG_BAND_STAGING, CONSOLE_PORTAL_FLAG_HAS_GOP, ConsoleShmPortalHeaderV2,
-    SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLeaseSyncSlotV2, SurfaceLeaseTable, SurfaceLeaseV2,
+    CONSOLE_PORTAL_FLAG_BAND_STAGING, CONSOLE_PORTAL_FLAG_HAS_GOP, ConsoleShmPortalHeader,
+    SURFACE_LEASE_SYNC_MAX_SLOTS, SurfaceLease, SurfaceLeaseSyncSlot, SurfaceLeaseTable,
 };
 use os_abi::console_shm::{SHM_INPUT_RING_PROD_HEAD_OFF, SHM_INPUT_RING_SLOTS_OFF};
 use os_abi::constants::{
@@ -16,12 +16,12 @@ use os_abi::constants::{
     KERN_CONSOLE_SHM_INPUT_RING_OFF, KERN_CONSOLE_SHM_INPUT_SLOTS, KERN_CONSOLE_SHM_LOCALE_BYTES,
     KERN_CONSOLE_SHM_SURFACE_OFF, KERN_USER_CONSOLE_SHM_VA, UI_PIXEL_FMT_BGRX8888,
 };
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
-use os_abi::fast_status::{KernelFastStatusSnapshot, KernelFastStatusV2};
-use os_abi::input_abi::{KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2};
-use os_abi::pointer_abi::PointerEventV2;
-use os_abi::stream_abi::StreamRenderHeartbeatV2;
+use os_abi::fast_status::{KernelFastStatus, KernelFastStatusSnapshot};
+use os_abi::input_abi::{KeyAction, KeyCode, KeyEvent, KeyModifiers};
+use os_abi::pointer_abi::PointerEvent;
+use os_abi::stream_abi::StreamRenderHeartbeat;
 use os_user_rt::app::{
     FrameBandContext, HeadlessApp, Ring2AppCore, Ring2LoopHost, Ring2RenderSurface,
 };
@@ -61,7 +61,7 @@ impl StatusMonitorApp {
 impl Ring2AppCore for StatusMonitorApp {
     fn init(
         &mut self,
-        hdr: ConsoleShmPortalHeaderV2,
+        hdr: ConsoleShmPortalHeader,
         _regions: &Ring2PortalRegions<'_>,
     ) -> Result<(), KernelErrorCode> {
         self.initialized = true;
@@ -81,7 +81,7 @@ impl Ring2AppCore for StatusMonitorApp {
         }
     }
 
-    fn on_key_event(&mut self, ev: KeyEventV2, _now_tick: u64, _host: &mut Ring2LoopHost<'_>) {
+    fn on_key_event(&mut self, ev: KeyEvent, _now_tick: u64, _host: &mut Ring2LoopHost<'_>) {
         self.keys_seen += 1;
         if ev.utf8_scalar == u32::from(b't') {
             self.theme_id = ConsoleThemePreset::MidnightBlue as u16;
@@ -91,7 +91,7 @@ impl Ring2AppCore for StatusMonitorApp {
         }
     }
 
-    fn on_pointer_event(&mut self, _ev: PointerEventV2, _now_tick: u64) {
+    fn on_pointer_event(&mut self, _ev: PointerEvent, _now_tick: u64) {
         self.pointers_seen += 1;
         self.dirty = true;
     }
@@ -129,7 +129,7 @@ impl Ring2RenderSurface for StatusMonitorApp {
     fn rasterize_band(&self, ctx: &mut FrameBandContext<'_>) -> usize {
         if ctx.surface.len() >= 16 && !ctx.out_rects.is_empty() {
             ctx.surface[..16].fill(0x0011_2233);
-            ctx.out_rects[0] = DirtyRectV2 {
+            ctx.out_rects[0] = DirtyRect {
                 x: 0,
                 y: ctx.band_y_origin,
                 width: 16,
@@ -141,7 +141,7 @@ impl Ring2RenderSurface for StatusMonitorApp {
         }
     }
 
-    fn on_frame_committed(&mut self, hb: &StreamRenderHeartbeatV2, now_tick: u64, frame_seq: u64) {
+    fn on_frame_committed(&mut self, hb: &StreamRenderHeartbeat, now_tick: u64, frame_seq: u64) {
         self.dirty = false;
         self.committed_frames = frame_seq;
         hb.record_commit(now_tick, frame_seq, 0, 1);
@@ -169,7 +169,7 @@ fn second_heterogeneous_ring2_app_runs_on_generic_loop_host() {
     let pages = (KERN_CONSOLE_SHM_SURFACE_OFF as usize + 64 * 64 * 4).div_ceil(4096);
     let mut shm = vec![Page4K([0u8; 4096]); pages];
     let base_va = shm[0].0.as_mut_ptr() as u64;
-    let hdr = ConsoleShmPortalHeaderV2 {
+    let hdr = ConsoleShmPortalHeader {
         magic: 0,
         abi_version: 0,
         pixel_format: UI_PIXEL_FMT_BGRX8888,
@@ -209,22 +209,22 @@ fn second_heterogeneous_ring2_app_runs_on_generic_loop_host() {
     // SAFETY: `shm.0` is 4 KiB-aligned and sized >= `total_shm_bytes`; writing sealed header,
     // fast-status snapshot, and 1 input event simulates Ring 0 HHDM producer writes.
     unsafe {
-        core::ptr::write(base_va as *mut ConsoleShmPortalHeaderV2, hdr);
+        core::ptr::write(base_va as *mut ConsoleShmPortalHeader, hdr);
         let fast =
-            &*((base_va as usize + KERN_CONSOLE_SHM_FAST_STATUS_OFF) as *const KernelFastStatusV2);
+            &*((base_va as usize + KERN_CONSOLE_SHM_FAST_STATUS_OFF) as *const KernelFastStatus);
         fast.publish(&KernelFastStatusSnapshot {
             active_procs: 5,
             online_cpus: 2,
             ..KernelFastStatusSnapshot::EMPTY
         });
         let ring_base = base_va as usize + KERN_CONSOLE_SHM_INPUT_RING_OFF as usize;
-        let slot0 = (ring_base + SHM_INPUT_RING_SLOTS_OFF) as *mut KeyEventV2;
+        let slot0 = (ring_base + SHM_INPUT_RING_SLOTS_OFF) as *mut KeyEvent;
         core::ptr::write(
             slot0,
-            KeyEventV2::new(
-                KeyCodeV2(0x14),
-                KeyActionV2::Press,
-                KeyModifiersV2(0),
+            KeyEvent::new(
+                KeyCode(0x14),
+                KeyAction::Press,
+                KeyModifiers(0),
                 u32::from(b't'),
                 1,
                 10,
@@ -258,7 +258,7 @@ fn second_heterogeneous_ring2_app_runs_on_generic_loop_host() {
     // Verify raw Domain C2 heartbeat memory reflects the theme preset directly.
     // SAFETY: `KERN_CONSOLE_SHM_HEARTBEAT_OFF` lies in validated `shm.0`.
     let raw_hb = unsafe {
-        &*((base_va as usize + KERN_CONSOLE_SHM_HEARTBEAT_OFF) as *const StreamRenderHeartbeatV2)
+        &*((base_va as usize + KERN_CONSOLE_SHM_HEARTBEAT_OFF) as *const StreamRenderHeartbeat)
     };
     assert_eq!(
         raw_hb.active_theme(0),
@@ -274,7 +274,7 @@ struct HeadlessMetricsWatcher {
 impl Ring2AppCore for HeadlessMetricsWatcher {
     fn init(
         &mut self,
-        _hdr: ConsoleShmPortalHeaderV2,
+        _hdr: ConsoleShmPortalHeader,
         _regions: &Ring2PortalRegions<'_>,
     ) -> Result<(), KernelErrorCode> {
         Ok(())
@@ -289,11 +289,11 @@ impl Ring2AppCore for HeadlessMetricsWatcher {
         self.seen_procs = snap.active_procs;
     }
 
-    fn on_key_event(&mut self, _ev: KeyEventV2, _now_tick: u64, _host: &mut Ring2LoopHost<'_>) {
+    fn on_key_event(&mut self, _ev: KeyEvent, _now_tick: u64, _host: &mut Ring2LoopHost<'_>) {
         self.seen_keys += 1;
     }
 
-    fn on_pointer_event(&mut self, _ev: PointerEventV2, _now_tick: u64) {}
+    fn on_pointer_event(&mut self, _ev: PointerEvent, _now_tick: u64) {}
 }
 
 #[test]
@@ -301,7 +301,7 @@ fn headless_app_implements_only_core_trait_without_touching_pixel_surface() {
     let pages = (KERN_CONSOLE_SHM_SURFACE_OFF as usize + 64 * 64 * 4).div_ceil(4096);
     let mut shm = vec![Page4K([0u8; 4096]); pages];
     let base_va = shm[0].0.as_mut_ptr() as u64;
-    let hdr = ConsoleShmPortalHeaderV2 {
+    let hdr = ConsoleShmPortalHeader {
         magic: 0,
         abi_version: 0,
         pixel_format: UI_PIXEL_FMT_BGRX8888,
@@ -340,9 +340,9 @@ fn headless_app_implements_only_core_trait_without_touching_pixel_surface() {
     .seal();
     // SAFETY: `shm` is 4 KiB-aligned and covers `total_shm_bytes`.
     unsafe {
-        core::ptr::write(base_va as *mut ConsoleShmPortalHeaderV2, hdr);
+        core::ptr::write(base_va as *mut ConsoleShmPortalHeader, hdr);
         let fast =
-            &*((base_va as usize + KERN_CONSOLE_SHM_FAST_STATUS_OFF) as *const KernelFastStatusV2);
+            &*((base_va as usize + KERN_CONSOLE_SHM_FAST_STATUS_OFF) as *const KernelFastStatus);
         fast.publish(&KernelFastStatusSnapshot {
             active_procs: 9,
             ..KernelFastStatusSnapshot::EMPTY
@@ -371,25 +371,25 @@ fn headless_app_implements_only_core_trait_without_touching_pixel_surface() {
 
 #[test]
 fn surface_lease_sync_slot_excludes_ring1_l2_modal_pixels_from_ring2_blits() {
-    let mut slot = SurfaceLeaseSyncSlotV2::new_zeroed();
-    let modal_card = DirtyRectV2 {
+    let mut slot = SurfaceLeaseSyncSlot::new_zeroed();
+    let modal_card = DirtyRect {
         x: 320,
         y: 200,
         width: 400,
         height: 220,
     };
-    let mut l0_lease = SurfaceLeaseV2 {
+    let mut l0_lease = SurfaceLease {
         surface_id: 1,
         owner_pid: 2,
         occluder_count: 0,
         active: 1,
-        clip_rect: DirtyRectV2 {
+        clip_rect: DirtyRect {
             x: 0,
             y: 0,
             width: 1280,
             height: 720,
         },
-        occluders: [DirtyRectV2::default(); 4],
+        occluders: [DirtyRect::default(); 4],
     };
     assert!(l0_lease.push_occluder(modal_card));
     let ep = slot.publish_leases(&[l0_lease], true);
@@ -401,19 +401,19 @@ fn surface_lease_sync_slot_excludes_ring1_l2_modal_pixels_from_ring2_blits() {
 
     // Simulate Ring 0 syncing Domain B slot into SurfaceLeaseTable and clipping a malicious
     // fullscreen Ring 2 blit (`pid = 2`).
-    let mut snap = [SurfaceLeaseV2::EMPTY; SURFACE_LEASE_SYNC_MAX_SLOTS];
+    let mut snap = [SurfaceLease::EMPTY; SURFACE_LEASE_SYNC_MAX_SLOTS];
     let (snap_ep, count, modal) = slot.read_snapshot(&mut snap);
     assert_eq!((snap_ep, count, modal), (1, 1, true));
     let mut table = SurfaceLeaseTable::<8>::new();
     table.replace_all(&snap[..count]);
 
-    let malicious_full = DirtyRectV2 {
+    let malicious_full = DirtyRect {
         x: 0,
         y: 0,
         width: 1280,
         height: 720,
     };
-    let mut strips = [DirtyRectV2::default(); 8];
+    let mut strips = [DirtyRect::default(); 8];
     let n = table.clip_owner_rect(2, 1280, 720, malicious_full, &mut strips);
     assert_eq!(
         n, 4,

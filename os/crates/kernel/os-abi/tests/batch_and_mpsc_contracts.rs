@@ -5,17 +5,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use os_abi::batch_ipc::{
-    BatchCqeV2, BatchSqeV2, FIXED_BUF_FLAG_PINNED, FIXED_BUF_FLAG_READ, FIXED_BUF_FLAG_WRITE,
-    FixedBufDescV2, KERN_BATCH_SQE_FLAG_FIXED_BUF, KERN_BATCH_SQE_FLAG_MUTATING,
+    BatchCqe, BatchSqe, FIXED_BUF_FLAG_PINNED, FIXED_BUF_FLAG_READ, FIXED_BUF_FLAG_WRITE,
+    FixedBufDesc, KERN_BATCH_SQE_FLAG_FIXED_BUF, KERN_BATCH_SQE_FLAG_MUTATING,
     KERN_BATCH_SQE_FLAG_WRITE_BUF,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::mpsc_ring::MpscBatchRingV2;
+use os_abi::mpsc_ring::MpscBatchRing;
 use os_abi::shared_epoch::SharedEpochTracker;
 
 #[test]
 fn batch_sqe_cqe_pack_roundtrip_and_fixed_buf_validation() {
-    let sqe = BatchSqeV2 {
+    let sqe = BatchSqe {
         lane_handle: 7,
         lane_gen: 3,
         buf_slot: 12,
@@ -30,16 +30,16 @@ fn batch_sqe_cqe_pack_roundtrip_and_fixed_buf_validation() {
         reserved: 0,
     };
     assert_eq!(sqe.validate(), Ok(()));
-    assert_eq!(BatchSqeV2::unpack_words7(sqe.pack_words7()), sqe);
+    assert_eq!(BatchSqe::unpack_words7(sqe.pack_words7()), sqe);
 
     let mut bad = sqe;
     bad.op_flags = KERN_BATCH_SQE_FLAG_WRITE_BUF; // missing FIXED_BUF
     assert_eq!(bad.validate(), Err(KernelErrorCode::InvalidField));
 
-    let cqe = BatchCqeV2::ok(sqe.request_id, 99, [1, 2]);
+    let cqe = BatchCqe::ok(sqe.request_id, 99, [1, 2]);
     assert_eq!(cqe.status_code(), Some(KernelErrorCode::Ok));
 
-    let fb = FixedBufDescV2 {
+    let fb = FixedBufDesc {
         base_vaddr: 0x20_0000,
         len_bytes: 0x20_0000,
         owner_domain_id: 5,
@@ -57,10 +57,10 @@ fn batch_sqe_cqe_pack_roundtrip_and_fixed_buf_validation() {
 
 #[test]
 fn mpsc_batch_ring_4_thread_fanin_zero_loss_and_doorbell_suppression() {
-    let ring = Arc::new(MpscBatchRingV2::<256>::new());
+    let ring = Arc::new(MpscBatchRing::<256>::new());
     // Doorbell arm when empty succeeds; once producer enqueues, doorbell hint is true and re-arm fails.
     assert!(ring.arm_sleep_if_empty());
-    let probe = BatchSqeV2 {
+    let probe = BatchSqe {
         lane_handle: 1,
         lane_gen: 1,
         buf_slot: 0,
@@ -74,7 +74,7 @@ fn mpsc_batch_ring_4_thread_fanin_zero_loss_and_doorbell_suppression() {
     };
     assert_eq!(ring.try_enqueue(&probe), Ok(true));
     assert!(!ring.arm_sleep_if_empty());
-    let mut tmp = [BatchSqeV2::default(); 4];
+    let mut tmp = [BatchSqe::default(); 4];
     assert_eq!(ring.drain_batch(&mut tmp), 1);
     assert_eq!(tmp[0], probe);
 
@@ -90,7 +90,7 @@ fn mpsc_batch_ring_4_thread_fanin_zero_loss_and_doorbell_suppression() {
 
     let consumer = std::thread::spawn(move || {
         let mut count = 0usize;
-        let mut batch = [BatchSqeV2::default(); 32];
+        let mut batch = [BatchSqe::default(); 32];
         while count < TOTAL {
             let n = ring_c.drain_batch(&mut batch);
             if n == 0 {
@@ -115,10 +115,10 @@ fn mpsc_batch_ring_4_thread_fanin_zero_loss_and_doorbell_suppression() {
             let mut sent = 0usize;
             while sent < PER_PROD {
                 let take = (PER_PROD - sent).min(8);
-                let mut chunk = [BatchSqeV2::default(); 8];
+                let mut chunk = [BatchSqe::default(); 8];
                 for (k, slot) in chunk.iter_mut().enumerate().take(take) {
                     let seq = (p * PER_PROD + sent + k + 1) as u64;
-                    *slot = BatchSqeV2 {
+                    *slot = BatchSqe {
                         lane_handle: (p + 1) as u32,
                         lane_gen: 1,
                         buf_slot: 0,

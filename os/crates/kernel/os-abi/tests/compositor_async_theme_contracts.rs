@@ -1,14 +1,14 @@
 //! Unit contract tests for Phase H ABI descriptors (`compositor_abi`, `async_abi`, `theme_abi`).
 
 use os_abi::{
-    ASYNC_SQE_FLAG_DOORBELL_COALESCE, AsyncCqeV2, AsyncEventKind, AsyncPriorityClass, AsyncSqeV2,
+    ASYNC_SQE_FLAG_DOORBELL_COALESCE, AsyncCqe, AsyncEventKind, AsyncPriorityClass, AsyncSqe,
     CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_INTERACTIVE, CompositorLayerKind,
-    ConsoleShmPortalHeaderV2, ConsoleThemePreset, DOMAIN_CONSOLE, DirtyRectV2,
-    INIT_USER_FLAG_INTERACTIVE, InitUserProcessDescV2, KERN_CONSOLE_SHM_IDL_BUF_BYTES,
+    ConsoleShmPortalHeader, ConsoleThemePreset, DOMAIN_CONSOLE, DirtyRect,
+    INIT_USER_FLAG_INTERACTIVE, InitUserProcessDesc, KERN_CONSOLE_SHM_IDL_BUF_BYTES,
     KERN_CONSOLE_SHM_IDL_REP_OFF, KERN_CONSOLE_SHM_IDL_REQ_OFF, KERN_CONSOLE_SHM_INPUT_RING_OFF,
     KERN_CONSOLE_SHM_INPUT_SLOTS, KERN_CONSOLE_SHM_SURFACE_OFF, KERN_USER_CONSOLE_BASE_VA,
     KERN_USER_CONSOLE_SHM_VA, KERN_USER_CONSOLE_STACK_GUARD_VA, KERN_USER_CONSOLE_STACK_TOP_VA,
-    KernelErrorCode, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE, SurfaceLayerDescV2,
+    KernelErrorCode, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE, SurfaceLayerDesc,
     UI_PIXEL_FMT_BGRX8888,
 };
 
@@ -16,7 +16,7 @@ use os_abi::{
 fn console_shm_portal_validates_and_rejects_tamper() {
     let fb_bytes = 1024 * 768 * 4;
     let total = KERN_CONSOLE_SHM_SURFACE_OFF + fb_bytes;
-    let portal = ConsoleShmPortalHeaderV2 {
+    let portal = ConsoleShmPortalHeader {
         magic: 0,
         abi_version: 0,
         pixel_format: UI_PIXEL_FMT_BGRX8888,
@@ -67,7 +67,7 @@ fn console_shm_portal_validates_and_rejects_tamper() {
 
 #[test]
 fn init_user_process_rejects_higher_half_or_zero_hash() {
-    let valid = InitUserProcessDescV2 {
+    let valid = InitUserProcessDesc {
         magic: 0,
         abi_version: 0,
         flags: INIT_USER_FLAG_INTERACTIVE,
@@ -105,14 +105,14 @@ fn init_user_process_rejects_higher_half_or_zero_hash() {
 
 #[test]
 fn surface_layer_async_sqe_cqe_and_themes_validate() {
-    let layer = SurfaceLayerDescV2 {
+    let layer = SurfaceLayerDesc {
         magic: 0,
         abi_version: 0,
         z_layer: CompositorLayerKind::Layer0ClientFullscreen as u8,
         visible: 1,
         surface_id: 1,
         owner_domain_id: u32::from(DOMAIN_CONSOLE),
-        clip_rect: DirtyRectV2 {
+        clip_rect: DirtyRect {
             x: 0,
             y: 0,
             width: 1024,
@@ -131,7 +131,7 @@ fn surface_layer_async_sqe_cqe_and_themes_validate() {
     .seal();
     assert_eq!(layer.validate(), Ok(()));
 
-    let sqe = AsyncSqeV2 {
+    let sqe = AsyncSqe {
         magic: 0,
         abi_version: 0,
         event_kind: AsyncEventKind::TIMER_ARM.0,
@@ -151,7 +151,7 @@ fn surface_layer_async_sqe_cqe_and_themes_validate() {
     .seal();
     assert_eq!(sqe.validate(), Ok(()));
 
-    let cqe = AsyncCqeV2 {
+    let cqe = AsyncCqe {
         magic: 0,
         abi_version: 0,
         event_kind: AsyncEventKind::TIMER_ARM.0,

@@ -5,12 +5,12 @@ use os_abi::bitset_pool::GenHandle;
 use os_abi::codec::read_u32_le;
 use os_abi::constants::{ABI_FAULT_MAGIC, ABI_VERSION, DOMAIN_PROCMGR};
 use os_abi::error::KernelErrorCode;
-use os_abi::ipc::FaultFrameV2;
+use os_abi::ipc::FaultFrame;
 use os_abi::procmgr_abi::{
-    DomainTeardownHookPort, HeartbeatFrameV2, ProcControlPort, ProcExitNotifyV2,
+    DomainTeardownHookPort, HeartbeatFrame, ProcControlPort, ProcExitNotify,
 };
-use os_abi::service_channel::{ServiceChannelDescV2, ServiceStateV2};
-use os_abi::upcall_abi::{KernelUpcallEventV2, KernelUpcallKind, UpcallRingV2};
+use os_abi::service_channel::{ServiceChannelDesc, ServiceState};
+use os_abi::upcall_abi::{KernelUpcallEvent, KernelUpcallKind, UpcallRing};
 
 use crate::circuit::CircuitState;
 use crate::manager::SystemProcManager;
@@ -20,7 +20,7 @@ use crate::unit_types::ManagedUnitState;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FaultHandleOutcome {
     pub slot: usize,
-    pub exit_notify: Option<ProcExitNotifyV2>,
+    pub exit_notify: Option<ProcExitNotify>,
     pub circuit_state: CircuitState,
     pub cascaded_dependents: usize,
     pub cascaded_domain_mask: u64,
@@ -28,13 +28,13 @@ pub struct FaultHandleOutcome {
 
 impl<const N: usize> SystemProcManager<N> {
     /// Spawn or restart `slot` via Ring 0 `ProcControlPort`.
-    /// Transitions strictly to `ServiceStateV2::Starting` and leaves `ready_mask` cleared until
-    /// the spawned domain publishes its first validated [`HeartbeatFrameV2`].
+    /// Transitions strictly to `ServiceState::Starting` and leaves `ready_mask` cleared until
+    /// the spawned domain publishes its first validated [`HeartbeatFrame`].
     pub fn reconcile_spawn<C: ProcControlPort>(
         &mut self,
         slot: usize,
         ctrl: &mut C,
-        channel: Option<ServiceChannelDescV2>,
+        channel: Option<ServiceChannelDesc>,
         now_tick: u64,
     ) -> Result<GenHandle, KernelErrorCode> {
         if slot >= N || (self.occupied_mask & (1u64 << slot)) == 0 {
@@ -72,7 +72,7 @@ impl<const N: usize> SystemProcManager<N> {
         slot: usize,
         ctrl: &mut C,
         hook: &mut H,
-    ) -> Result<Option<ProcExitNotifyV2>, KernelErrorCode> {
+    ) -> Result<Option<ProcExitNotify>, KernelErrorCode> {
         if slot >= N || (self.occupied_mask & (1u64 << slot)) == 0 {
             return Err(KernelErrorCode::ResourceNotFound);
         }
@@ -84,16 +84,14 @@ impl<const N: usize> SystemProcManager<N> {
             None
         };
         match self.hot_states[slot] {
-            ServiceStateV2::Running | ServiceStateV2::Degraded => {
-                self.set_slot_state(slot, ServiceStateV2::Draining)?;
-                self.set_slot_state(slot, ServiceStateV2::Stopped)?;
+            ServiceState::Running | ServiceState::Degraded => {
+                self.set_slot_state(slot, ServiceState::Draining)?;
+                self.set_slot_state(slot, ServiceState::Stopped)?;
             }
-            ServiceStateV2::Starting | ServiceStateV2::Draining => {
-                self.set_slot_state(slot, ServiceStateV2::Stopped)?;
+            ServiceState::Starting | ServiceState::Draining => {
+                self.set_slot_state(slot, ServiceState::Stopped)?;
             }
-            ServiceStateV2::Unregistered
-            | ServiceStateV2::Stopped
-            | ServiceStateV2::Quarantined => {}
+            ServiceState::Unregistered | ServiceState::Stopped | ServiceState::Quarantined => {}
         }
         let bit = 1u64 << slot;
         self.ready_mask &= !bit;
@@ -101,7 +99,7 @@ impl<const N: usize> SystemProcManager<N> {
         self.occupied_mask &= !bit;
         self.hot_unit_ids[slot] = 0;
         self.hot_domain_ids[slot] = 0;
-        self.hot_states[slot] = ServiceStateV2::Unregistered;
+        self.hot_states[slot] = ServiceState::Unregistered;
         self.hot_last_hb[slot] = 0;
         self.units[slot] = ManagedUnitState::empty();
         let _ = self.dag.remove_node(slot);
@@ -110,9 +108,9 @@ impl<const N: usize> SystemProcManager<N> {
         Ok(notify)
     }
 
-    /// Record a validated `HeartbeatFrameV2`: advances healthy circuit breaker state and promotes
-    /// `Starting` (or recovered `Degraded`) units to `ServiceStateV2::Running` + `ready_mask`.
-    pub fn ingest_heartbeat(&mut self, hb: &HeartbeatFrameV2) -> Result<usize, KernelErrorCode> {
+    /// Record a validated `HeartbeatFrame`: advances healthy circuit breaker state and promotes
+    /// `Starting` (or recovered `Degraded`) units to `ServiceState::Running` + `ready_mask`.
+    pub fn ingest_heartbeat(&mut self, hb: &HeartbeatFrame) -> Result<usize, KernelErrorCode> {
         hb.validate()?;
         let slot = self
             .find_slot_by_domain(hb.domain_id)
@@ -127,9 +125,9 @@ impl<const N: usize> SystemProcManager<N> {
             let _ = self.units[slot].circuit.record_success(hb.tick, &pol);
             if matches!(
                 self.hot_states[slot],
-                ServiceStateV2::Starting | ServiceStateV2::Degraded
+                ServiceState::Starting | ServiceState::Degraded
             ) {
-                self.set_slot_state(slot, ServiceStateV2::Running)?;
+                self.set_slot_state(slot, ServiceState::Running)?;
                 self.ready_mask |= 1u64 << slot;
             }
         }
@@ -161,8 +159,8 @@ impl<const N: usize> SystemProcManager<N> {
                     let _ = ctrl.teardown_cascade(ph, fault_code);
                 }
                 let next_st = match self.hot_states[dep] {
-                    ServiceStateV2::Running | ServiceStateV2::Degraded => ServiceStateV2::Degraded,
-                    ServiceStateV2::Starting | ServiceStateV2::Draining => ServiceStateV2::Stopped,
+                    ServiceState::Running | ServiceState::Degraded => ServiceState::Degraded,
+                    ServiceState::Starting | ServiceState::Draining => ServiceState::Stopped,
                     other => other,
                 };
                 let _ = self.set_slot_state(dep, next_st);
@@ -175,13 +173,13 @@ impl<const N: usize> SystemProcManager<N> {
         (cascaded, cascaded_mask)
     }
 
-    /// Handle a verified Ring 0 `FaultFrameV2`: trigger Ring 0 cascade teardown (incl. DMA/PASID),
+    /// Handle a verified Ring 0 `FaultFrame`: trigger Ring 0 cascade teardown (incl. DMA/PASID),
     /// cascade-degrade/stop transitive DAG dependents, invoke `hook` for bus/plumber revocation,
     /// bump monotonic `revocation_epoch`, advance circuit breaker, and clear `ready_mask`.
     pub fn handle_fault<C: ProcControlPort, H: DomainTeardownHookPort>(
         &mut self,
         domain_id: u32,
-        fault: &FaultFrameV2,
+        fault: &FaultFrame,
         ctrl: &mut C,
         hook: &mut H,
         now_tick: u64,
@@ -207,13 +205,13 @@ impl<const N: usize> SystemProcManager<N> {
             .circuit
             .record_failure(now_tick, seed, &pol);
         let next_state = if cstate == CircuitState::Open {
-            ServiceStateV2::Quarantined
+            ServiceState::Quarantined
         } else {
             match self.hot_states[slot] {
-                ServiceStateV2::Running | ServiceStateV2::Degraded => ServiceStateV2::Degraded,
-                ServiceStateV2::Starting | ServiceStateV2::Draining => ServiceStateV2::Stopped,
-                ServiceStateV2::Quarantined => ServiceStateV2::Quarantined,
-                ServiceStateV2::Unregistered | ServiceStateV2::Stopped => self.hot_states[slot],
+                ServiceState::Running | ServiceState::Degraded => ServiceState::Degraded,
+                ServiceState::Starting | ServiceState::Draining => ServiceState::Stopped,
+                ServiceState::Quarantined => ServiceState::Quarantined,
+                ServiceState::Unregistered | ServiceState::Stopped => self.hot_states[slot],
             }
         };
         self.set_slot_state(slot, next_state)?;
@@ -229,15 +227,15 @@ impl<const N: usize> SystemProcManager<N> {
         })
     }
 
-    /// Consume Ring 0 -> Ring 1 `ProcExited` / `DomainFault` upcall events directly from `UpcallRingV2`.
+    /// Consume Ring 0 -> Ring 1 `ProcExited` / `DomainFault` upcall events directly from `UpcallRing`.
     pub fn ingest_upcalls<const CAP: usize, C: ProcControlPort, H: DomainTeardownHookPort>(
         &mut self,
-        upcalls: &mut UpcallRingV2<CAP>,
+        upcalls: &mut UpcallRing<CAP>,
         ctrl: &mut C,
         hook: &mut H,
         now_tick: u64,
     ) -> usize {
-        let mut buf = [KernelUpcallEventV2::empty(); 8];
+        let mut buf = [KernelUpcallEvent::empty(); 8];
         let kind_mask = KernelUpcallKind::ProcExited.bit() | KernelUpcallKind::DomainFault.bit();
         let n = upcalls.drain_for_domain(u32::from(DOMAIN_PROCMGR), kind_mask, &mut buf);
         let mut handled = 0usize;
@@ -246,7 +244,7 @@ impl<const N: usize> SystemProcManager<N> {
                 continue;
             }
             let dom_id = ev.source_domain_id;
-            let mut f = FaultFrameV2 {
+            let mut f = FaultFrame {
                 magic: ABI_FAULT_MAGIC,
                 abi_version: ABI_VERSION,
                 fault_code: (ev.detail_code & 0xFFFF) as u16,
@@ -273,13 +271,13 @@ impl<const N: usize> SystemProcManager<N> {
     pub fn transition_state(
         &mut self,
         slot: usize,
-        to: ServiceStateV2,
-    ) -> Result<ServiceStateV2, KernelErrorCode> {
+        to: ServiceState,
+    ) -> Result<ServiceState, KernelErrorCode> {
         if slot >= N || (self.occupied_mask & (1u64 << slot)) == 0 {
             return Err(KernelErrorCode::ResourceNotFound);
         }
         self.set_slot_state(slot, to)?;
-        if to == ServiceStateV2::Running {
+        if to == ServiceState::Running {
             self.ready_mask |= 1u64 << slot;
         } else {
             self.ready_mask &= !(1u64 << slot);
@@ -298,7 +296,7 @@ impl<const N: usize> SystemProcManager<N> {
             mask &= mask - 1;
             if matches!(
                 self.hot_states[slot],
-                ServiceStateV2::Running | ServiceStateV2::Starting
+                ServiceState::Running | ServiceState::Starting
             ) && now_tick.saturating_sub(self.hot_last_hb[slot]) > self.hot_hb_timeout[slot]
             {
                 timed_out |= 1u64 << slot;

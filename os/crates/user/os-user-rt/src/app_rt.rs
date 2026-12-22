@@ -2,20 +2,20 @@
 //! `run_ring2_app_loop`, `#![no_std]`, 0 heap, shared by `CONSOLE.ELF` and future Ring 2 apps).
 
 use os_abi::compositor_abi::{
-    CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_SELFCHECK, ConsoleShmPortalHeaderV2,
+    CONSOLE_PORTAL_FLAG_HAS_GOP, CONSOLE_PORTAL_FLAG_SELFCHECK, ConsoleShmPortalHeader,
 };
 use os_abi::console_shm::{
-    ConsoleIpcReplyV2, ConsoleTypedTableReplyV2, KERN_USER_EXIT_PORTAL_ERR,
+    ConsoleIpcReply, ConsoleTypedTableReply, KERN_USER_EXIT_PORTAL_ERR,
     KERN_USER_EXIT_SELFCHECK_OK, KERN_WAIT_FLAG_COMMIT_DIRTY,
 };
 use os_abi::constants::{KERN_CONSOLE_SHM_LOCALE_BYTES, KERN_USER_CONSOLE_SHM_VA};
-use os_abi::display_abi::DirtyRectV2;
-use os_abi::display_geom::encode_pixel_v2;
+use os_abi::display_abi::DirtyRect;
+use os_abi::display_geom::encode_pixel;
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
-use os_abi::input_abi::KeyEventV2;
-use os_abi::pointer_abi::PointerEventV2;
-use os_abi::stream_abi::StreamRenderHeartbeatV2;
+use os_abi::input_abi::KeyEvent;
+use os_abi::pointer_abi::PointerEvent;
+use os_abi::stream_abi::StreamRenderHeartbeat;
 
 use crate::idl_client::{IdlCallSpec, cancel_ring1_job, invoke_ring1_idl};
 use crate::portal::{Ring2PortalRegions, Ring2PortalView};
@@ -32,14 +32,14 @@ pub struct FrameBandContext<'a> {
     pub band_height_px: u16,
     pub pixel_format: u16,
     pub surface: &'a mut [u32],
-    pub out_rects: &'a mut [DirtyRectV2],
+    pub out_rects: &'a mut [DirtyRect],
 }
 
 /// Core lifecycle, status, and input contract for any Ring 2 CPL3 application (`0` unsafe/alloc).
 pub trait Ring2AppCore {
     fn init(
         &mut self,
-        hdr: ConsoleShmPortalHeaderV2,
+        hdr: ConsoleShmPortalHeader,
         regions: &Ring2PortalRegions<'_>,
     ) -> Result<(), KernelErrorCode>;
     fn on_fast_status(
@@ -50,12 +50,12 @@ pub trait Ring2AppCore {
     );
     fn begin_input_batch(&mut self) {}
     fn end_input_batch(&mut self) {}
-    fn on_key_event(&mut self, ev: KeyEventV2, now_tick: u64, host: &mut Ring2LoopHost<'_>);
-    fn on_pointer_event(&mut self, ev: PointerEventV2, now_tick: u64);
+    fn on_key_event(&mut self, ev: KeyEvent, now_tick: u64, host: &mut Ring2LoopHost<'_>);
+    fn on_pointer_event(&mut self, ev: PointerEvent, now_tick: u64);
     fn on_idle_tick(&mut self, _now_tick: u64) -> bool {
         false
     }
-    fn check_watchdog_rerender(&mut self, _hb: &StreamRenderHeartbeatV2) -> Option<u32> {
+    fn check_watchdog_rerender(&mut self, _hb: &StreamRenderHeartbeat) -> Option<u32> {
         None
     }
     fn run_selfcheck(&mut self, _host: &mut Ring2LoopHost<'_>) -> bool {
@@ -73,83 +73,22 @@ pub trait Ring2RenderSurface {
     fn has_pending_dirty(&self) -> bool;
     fn prepare_dirty_frame(&mut self, fb_width: u16, fb_height: u16, force_full: bool) -> bool;
     fn next_dirty_band(&self, after_y: u16, band_h: u16, fb_height: u16) -> Option<(u16, u16)>;
+    fn dirty_covers_rect(&self, _rect: DirtyRect) -> bool {
+        false
+    }
     fn rasterize_band(&self, ctx: &mut FrameBandContext<'_>) -> usize;
-    fn on_frame_committed(&mut self, hb: &StreamRenderHeartbeatV2, now_tick: u64, frame_seq: u64);
+    fn on_frame_committed(&mut self, hb: &StreamRenderHeartbeat, now_tick: u64, frame_seq: u64);
 }
 
-/// Zero-overhead wrapper allowing headless Ring 2 daemons (implementing only [`Ring2AppCore`])
-/// to run on [`Ring2LoopHost`] / [`run_ring2_app_loop`] without touching L0 pixel surfaces.
-pub struct HeadlessApp<A>(pub A);
-
-impl<A: Ring2AppCore> Ring2AppCore for HeadlessApp<A> {
-    fn init(
-        &mut self,
-        hdr: ConsoleShmPortalHeaderV2,
-        regions: &Ring2PortalRegions<'_>,
-    ) -> Result<(), KernelErrorCode> {
-        self.0.init(hdr, regions)
-    }
-    fn on_fast_status(
-        &mut self,
-        seq: u32,
-        snap: KernelFastStatusSnapshot,
-        locale_bytes: &[u8; KERN_CONSOLE_SHM_LOCALE_BYTES],
-    ) {
-        self.0.on_fast_status(seq, snap, locale_bytes);
-    }
-    fn begin_input_batch(&mut self) {
-        self.0.begin_input_batch();
-    }
-    fn end_input_batch(&mut self) {
-        self.0.end_input_batch();
-    }
-    fn on_key_event(&mut self, ev: KeyEventV2, now_tick: u64, host: &mut Ring2LoopHost<'_>) {
-        self.0.on_key_event(ev, now_tick, host);
-    }
-    fn on_pointer_event(&mut self, ev: PointerEventV2, now_tick: u64) {
-        self.0.on_pointer_event(ev, now_tick);
-    }
-    fn on_idle_tick(&mut self, now_tick: u64) -> bool {
-        self.0.on_idle_tick(now_tick)
-    }
-    fn check_watchdog_rerender(&mut self, hb: &StreamRenderHeartbeatV2) -> Option<u32> {
-        self.0.check_watchdog_rerender(hb)
-    }
-    fn run_selfcheck(&mut self, host: &mut Ring2LoopHost<'_>) -> bool {
-        self.0.run_selfcheck(host)
-    }
-}
-
-impl<A> Ring2RenderSurface for HeadlessApp<A> {
-    fn backdrop_color_rgb(&self) -> u32 {
-        0
-    }
-    fn active_theme_preset(&self) -> u16 {
-        0
-    }
-    fn has_pending_dirty(&self) -> bool {
-        false
-    }
-    fn prepare_dirty_frame(&mut self, _fb_width: u16, _fb_height: u16, _force_full: bool) -> bool {
-        false
-    }
-    fn next_dirty_band(&self, _after_y: u16, _band_h: u16, _fb_height: u16) -> Option<(u16, u16)> {
-        None
-    }
-    fn rasterize_band(&self, _ctx: &mut FrameBandContext<'_>) -> usize {
-        0
-    }
-    fn on_frame_committed(&mut self, hb: &StreamRenderHeartbeatV2, now_tick: u64, frame_seq: u64) {
-        hb.record_commit(now_tick, frame_seq, 0, 1);
-    }
-}
+pub use crate::headless::HeadlessApp;
 
 /// Host controller owning the Ring 2 SHM portal, frame counter, and deferred Bug-R2 commit state.
 pub struct Ring2LoopHost<'a> {
     portal: &'a mut Ring2PortalView,
-    hdr: ConsoleShmPortalHeaderV2,
+    hdr: ConsoleShmPortalHeader,
     frame_seq: u64,
     pending_dirty: u16,
+    pending_dirty_rect: DirtyRect,
     last_fast_status_seq: u32,
 }
 
@@ -163,13 +102,14 @@ impl<'a> Ring2LoopHost<'a> {
             hdr,
             frame_seq: 0,
             pending_dirty: 0,
+            pending_dirty_rect: DirtyRect::default(),
             last_fast_status_seq: 0,
         }
     }
 
     #[inline(always)]
     #[must_use]
-    pub const fn header(&self) -> ConsoleShmPortalHeaderV2 {
+    pub const fn header(&self) -> ConsoleShmPortalHeader {
         self.hdr
     }
 
@@ -196,8 +136,15 @@ impl<'a> Ring2LoopHost<'a> {
         if self.pending_dirty > 0 {
             let n = self.pending_dirty;
             self.pending_dirty = 0;
+            self.pending_dirty_rect = DirtyRect::default();
             let _ = sys_surface_commit_batch(n, self.frame_seq);
         }
+    }
+
+    #[inline]
+    pub(crate) fn discard_pending_dirty(&mut self) {
+        self.pending_dirty = 0;
+        self.pending_dirty_rect = DirtyRect::default();
     }
 
     /// Zero-syscall Domain A fast-status sync into `app` (O(1) early-return when sequence unchanged).
@@ -221,11 +168,7 @@ impl<'a> Ring2LoopHost<'a> {
     pub fn call_ring1_idl<R>(
         &mut self,
         spec: &IdlCallSpec<'_>,
-        on_reply: impl FnOnce(
-            &ConsoleIpcReplyV2,
-            &ConsoleTypedTableReplyV2,
-            &StreamRenderHeartbeatV2,
-        ) -> R,
+        on_reply: impl FnOnce(&ConsoleIpcReply, &ConsoleTypedTableReply, &StreamRenderHeartbeat) -> R,
     ) -> R {
         self.commit_pending_dirty();
         invoke_ring1_idl(self.portal, spec, on_reply)
@@ -239,7 +182,6 @@ impl<'a> Ring2LoopHost<'a> {
 
     /// Edge-to-edge full-screen backdrop repaint + theme atomic sync to Domain C2.
     pub fn fill_backdrop_and_flush<A: Ring2RenderSurface>(&mut self, app: &mut A) {
-        self.commit_pending_dirty();
         let preset = app.active_theme_preset();
         let now_tick = user_monotonic_ticks();
         let fb_w = self.hdr.fb_width as u16;
@@ -247,6 +189,7 @@ impl<'a> Ring2LoopHost<'a> {
         if (self.hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_HAS_GOP) == 0
             || !app.prepare_dirty_frame(fb_w, fb_h, true)
         {
+            self.commit_pending_dirty();
             self.frame_seq = self.frame_seq.saturating_add(1);
             self.portal.with_regions(|r| {
                 r.heartbeat.set_active_theme(preset);
@@ -255,15 +198,17 @@ impl<'a> Ring2LoopHost<'a> {
             });
             return;
         }
+        // Full-screen repaint supersedes any deferred single-band commit without double-blitting.
+        self.discard_pending_dirty();
         let stride = self.hdr.fb_stride_pixels as usize;
         let band_h = self.hdr.surface_band_height_px().max(16).min(fb_h);
-        let bg_px = encode_pixel_v2(app.backdrop_color_rgb(), self.hdr.pixel_format);
+        let bg_px = encode_pixel(app.backdrop_color_rgb(), self.hdr.pixel_format);
         self.frame_seq = self.frame_seq.saturating_add(1);
         let mut y = 0u16;
         while y < fb_h {
             let cur_h = band_h.min(fb_h - y);
             let fill_len = usize::from(cur_h).saturating_mul(stride);
-            let band_rect = DirtyRectV2 {
+            let band_rect = DirtyRect {
                 x: 0,
                 y,
                 width: fb_w,
@@ -321,7 +266,14 @@ impl<'a> Ring2LoopHost<'a> {
                 .with_regions(|r| r.heartbeat.pulse_loop(now_tick, 0));
             return;
         }
-        self.commit_pending_dirty();
+        if self.pending_dirty == 1
+            && !self.pending_dirty_rect.is_empty()
+            && app.dirty_covers_rect(self.pending_dirty_rect)
+        {
+            self.discard_pending_dirty();
+        } else {
+            self.commit_pending_dirty();
+        }
         let stride = self.hdr.fb_stride_pixels as usize;
         let band_h = self.hdr.surface_band_height_px().max(16).min(fb_h);
         self.frame_seq = self.frame_seq.saturating_add(1);
@@ -329,7 +281,7 @@ impl<'a> Ring2LoopHost<'a> {
         while let Some((y, cur_h)) = cur_band {
             let next_band = app.next_dirty_band(y.saturating_add(cur_h), band_h, fb_h);
             let is_last = next_band.is_none();
-            let staged = self.portal.with_regions(|r| {
+            let (staged, first_rect) = self.portal.with_regions(|r| {
                 let mut ctx = FrameBandContext {
                     fb_width: fb_w,
                     fb_height: fb_h,
@@ -344,11 +296,17 @@ impl<'a> Ring2LoopHost<'a> {
                 r.dirty_batch.count = n as u16;
                 r.dirty_batch.band_y_origin = y;
                 r.dirty_batch.frame_seq = self.frame_seq as u32;
-                n as u16
+                let r0 = if n == 1 {
+                    r.dirty_batch.rects[0]
+                } else {
+                    DirtyRect::default()
+                };
+                (n as u16, r0)
             });
             if staged > 0 {
                 if is_last && defer_commit {
                     self.pending_dirty = staged;
+                    self.pending_dirty_rect = first_rect;
                 } else {
                     let _ = sys_surface_commit_batch(staged, self.frame_seq);
                 }
@@ -424,16 +382,20 @@ pub fn run_ring2_app_loop<A: Ring2AppCore + Ring2RenderSurface>(portal_va: u64, 
         let drained = host.step_once(app, now);
         if !drained {
             let sleep_now = user_monotonic_ticks();
-            host.portal
-                .with_regions(|r| r.heartbeat.pulse_loop(sleep_now, 0));
+            host.portal.with_regions(|r| {
+                r.heartbeat.pulse_loop(sleep_now, 0);
+                r.heartbeat.set_idle_sleeping(true);
+            });
             let wait_arg = sleep_now.saturating_add(1)
                 | if host.pending_dirty > 0 {
                     KERN_WAIT_FLAG_COMMIT_DIRTY
                 } else {
                     0
                 };
-            host.pending_dirty = 0;
+            host.discard_pending_dirty();
             let _ = sys_wait_notify(wait_arg);
+            host.portal
+                .with_regions(|r| r.heartbeat.set_idle_sleeping(false));
         }
     }
 }

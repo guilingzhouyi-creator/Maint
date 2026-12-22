@@ -1,0 +1,111 @@
+//! Dedicated 4 KiB SHM portal between Ring 0/1 and isolated CPL3 `INPUTDRV.ELF` (`CR3 #5 / ASID=5`).
+//!
+//! Strictly `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, and completely unmapped from
+//! Ring 2 `CONSOLE.ELF` / `EXPLORER.ELF`. Tier 0 emergency COM1 + PS/2 fallback stays in Ring 0
+//! so an `INPUTDRV.ELF` crash never locks out the operator.
+
+use crate::constants::ABI_VERSION;
+use crate::input_abi::KeyEvent;
+use crate::pointer_abi::PointerEvent;
+
+/// 4-byte portal magic (`0x494E_5054`) for [`InputDrvPortal`].
+pub const INPUTDRV_PORTAL_MAGIC: u32 = 0x494E_5054;
+/// Total mapped SHM portal size (single 4 KiB page).
+pub const INPUTDRV_SHM_BYTES: usize = 4096;
+
+/// Lifecycle state constants for `InputDrvPortal::state`.
+pub const INPUTDRV_STATE_UNBOUND: u16 = 0;
+pub const INPUTDRV_STATE_READY: u16 = 1;
+pub const INPUTDRV_STATE_FAULTED: u16 = 2;
+pub const INPUTDRV_STATE_QUARANTINED: u16 = 3;
+
+/// Input transport protocol selector for raw 8-byte packets in `raw_packets`.
+pub const INPUTDRV_TRANSPORT_VIRTIO_INPUT: u16 = 1;
+pub const INPUTDRV_TRANSPORT_XHCI_HID_KBD: u16 = 2;
+pub const INPUTDRV_TRANSPORT_XHCI_HID_MOUSE: u16 = 3;
+
+/// Fixed bounded ring capacities inside the single 4 KiB portal page.
+pub const INPUTDRV_RAW_RING_SLOTS: usize = 64;
+pub const INPUTDRV_KEY_RING_SLOTS: usize = 32;
+pub const INPUTDRV_PTR_RING_SLOTS: usize = 32;
+
+/// Canonical byte offsets for zero-unsafe `CheckedMmioWindow` access in `os-inputdrv-bin`.
+pub const INPUTPORTAL_OFF_MAGIC: usize = 0;
+pub const INPUTPORTAL_OFF_ABI_VER: usize = 4;
+pub const INPUTPORTAL_OFF_STATE: usize = 6;
+pub const INPUTPORTAL_OFF_GRANT_EPOCH: usize = 8;
+pub const INPUTPORTAL_OFF_TRANSPORT_KIND: usize = 12;
+pub const INPUTPORTAL_OFF_DRIVER_READY: usize = 14;
+pub const INPUTPORTAL_OFF_RAW_PROD_HEAD: usize = 16;
+pub const INPUTPORTAL_OFF_RAW_CONS_TAIL: usize = 20;
+pub const INPUTPORTAL_OFF_KEY_PROD_HEAD: usize = 24;
+pub const INPUTPORTAL_OFF_KEY_CONS_TAIL: usize = 28;
+pub const INPUTPORTAL_OFF_PTR_PROD_HEAD: usize = 32;
+pub const INPUTPORTAL_OFF_PTR_CONS_TAIL: usize = 36;
+pub const INPUTPORTAL_OFF_PROCESSED_EVENTS: usize = 40;
+pub const INPUTPORTAL_OFF_MALFORMED_DROPS: usize = 48;
+pub const INPUTPORTAL_OFF_FOCUS_GEN: usize = 56;
+pub const INPUTPORTAL_OFF_RAW_RING: usize = 64;
+pub const INPUTPORTAL_OFF_KEY_RING: usize = 576;
+pub const INPUTPORTAL_OFF_PTR_RING: usize = 1600;
+
+/// Single-page (4 KiB) portal for isolated Tier 1 `INPUTDRV.ELF` (VirtIO-Input / xHCI HID).
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy)]
+pub struct InputDrvPortal {
+    pub magic: u32,
+    pub abi_version: u16,
+    pub state: u16,
+    pub grant_epoch: u32,
+    pub transport_kind: u16,
+    pub driver_ready: u8,
+    pub reserved0: u8,
+    pub raw_prod_head: u32,
+    pub raw_cons_tail: u32,
+    pub key_prod_head: u32,
+    pub key_cons_tail: u32,
+    pub ptr_prod_head: u32,
+    pub ptr_cons_tail: u32,
+    pub processed_events: u64,
+    pub malformed_drops: u64,
+    pub focus_generation: u64,
+    pub raw_packets: [[u8; 8]; INPUTDRV_RAW_RING_SLOTS],
+    pub key_events: [KeyEvent; INPUTDRV_KEY_RING_SLOTS],
+    pub ptr_events: [PointerEvent; INPUTDRV_PTR_RING_SLOTS],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<KeyEvent>() == 32);
+    assert!(core::mem::size_of::<PointerEvent>() == 32);
+    assert!(core::mem::offset_of!(InputDrvPortal, raw_packets) == INPUTPORTAL_OFF_RAW_RING);
+    assert!(core::mem::offset_of!(InputDrvPortal, key_events) == INPUTPORTAL_OFF_KEY_RING);
+    assert!(core::mem::offset_of!(InputDrvPortal, ptr_events) == INPUTPORTAL_OFF_PTR_RING);
+    assert!(core::mem::size_of::<InputDrvPortal>() <= INPUTDRV_SHM_BYTES);
+};
+
+impl InputDrvPortal {
+    #[must_use]
+    pub const fn new_empty(transport_kind: u16, grant_epoch: u32) -> Self {
+        Self {
+            magic: INPUTDRV_PORTAL_MAGIC,
+            abi_version: ABI_VERSION,
+            state: INPUTDRV_STATE_UNBOUND,
+            grant_epoch,
+            transport_kind,
+            driver_ready: 0,
+            reserved0: 0,
+            raw_prod_head: 0,
+            raw_cons_tail: 0,
+            key_prod_head: 0,
+            key_cons_tail: 0,
+            ptr_prod_head: 0,
+            ptr_cons_tail: 0,
+            processed_events: 0,
+            malformed_drops: 0,
+            focus_generation: 1,
+            raw_packets: [[0u8; 8]; INPUTDRV_RAW_RING_SLOTS],
+            key_events: [KeyEvent::empty(); INPUTDRV_KEY_RING_SLOTS],
+            ptr_events: [PointerEvent::empty(); INPUTDRV_PTR_RING_SLOTS],
+        }
+    }
+}

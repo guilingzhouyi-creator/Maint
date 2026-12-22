@@ -1,4 +1,4 @@
-//! Strict JSON <-> `StaticPolicyDescV2` conversion with deny-unknown-key semantics.
+//! Strict JSON <-> `StaticPolicyDesc` conversion with deny-unknown-key semantics.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -10,9 +10,9 @@ use os_abi::constants::{
     SVC_PRINCIPAL_KERNEL_SERVICE, SVC_TIER_MAX,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::policy::{PrincipalCeilingV2, StaticNamespaceBindingV2, StaticUriPrefixV2};
-use os_abi::policy_desc::StaticPolicyDescV2;
-use os_abi::uri::CanonicalUriV2;
+use os_abi::policy::{PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
+use os_abi::policy_desc::StaticPolicyDesc;
+use os_abi::uri::CanonicalUri;
 
 use crate::error::ProtoError;
 use crate::json::JsonValue;
@@ -57,13 +57,10 @@ fn parse_tier(value: &JsonValue) -> Result<u8, ProtoError> {
     }
 }
 
-fn parse_uri_prefix(
-    value: &JsonValue,
-    field: &'static str,
-) -> Result<StaticUriPrefixV2, ProtoError> {
+fn parse_uri_prefix(value: &JsonValue, field: &'static str) -> Result<StaticUriPrefix, ProtoError> {
     let raw = value.as_str().ok_or(ProtoError::JsonTypeMismatch(field))?;
-    let canonical = CanonicalUriV2::from_raw(raw).map_err(ProtoError::Kernel)?;
-    StaticUriPrefixV2::from_canonical(&canonical).map_err(ProtoError::Kernel)
+    let canonical = CanonicalUri::from_raw(raw).map_err(ProtoError::Kernel)?;
+    StaticUriPrefix::from_canonical(&canonical).map_err(ProtoError::Kernel)
 }
 
 fn parse_bool_flag(value: &JsonValue, field: &'static str) -> Result<u8, ProtoError> {
@@ -74,7 +71,7 @@ fn parse_bool_flag(value: &JsonValue, field: &'static str) -> Result<u8, ProtoEr
     }
 }
 
-fn parse_ceiling(value: &JsonValue) -> Result<PrincipalCeilingV2, ProtoError> {
+fn parse_ceiling(value: &JsonValue) -> Result<PrincipalCeiling, ProtoError> {
     value.reject_unknown_keys(&[
         "kind",
         "maxTier",
@@ -133,7 +130,7 @@ fn parse_ceiling(value: &JsonValue) -> Result<PrincipalCeilingV2, ProtoError> {
     if max_targets == 0 || max_bytes == 0 || max_targets > (1 << 20) || max_bytes > (1 << 40) {
         return Err(ProtoError::JsonOutOfRange("ceiling budget"));
     }
-    Ok(PrincipalCeilingV2 {
+    Ok(PrincipalCeiling {
         kind,
         max_tier,
         require_elicitation_for_t2,
@@ -146,7 +143,7 @@ fn parse_ceiling(value: &JsonValue) -> Result<PrincipalCeilingV2, ProtoError> {
     })
 }
 
-fn parse_binding(value: &JsonValue) -> Result<StaticNamespaceBindingV2, ProtoError> {
+fn parse_binding(value: &JsonValue) -> Result<StaticNamespaceBinding, ProtoError> {
     value.reject_unknown_keys(&["mountPrefix", "providerScheme", "targetRoot", "readOnly"])?;
     let mount_prefix = parse_uri_prefix(
         value
@@ -172,7 +169,7 @@ fn parse_binding(value: &JsonValue) -> Result<StaticNamespaceBindingV2, ProtoErr
             .ok_or(ProtoError::JsonMissingField("readOnly"))?,
         "readOnly",
     )?;
-    Ok(StaticNamespaceBindingV2 {
+    Ok(StaticNamespaceBinding {
         mount_prefix,
         provider_scheme,
         target_root,
@@ -182,8 +179,8 @@ fn parse_binding(value: &JsonValue) -> Result<StaticNamespaceBindingV2, ProtoErr
     })
 }
 
-/// Strictly parse a policy JSON document into a sealed + validated `StaticPolicyDescV2`.
-pub fn static_policy_from_json(value: &JsonValue) -> Result<StaticPolicyDescV2, ProtoError> {
+/// Strictly parse a policy JSON document into a sealed + validated `StaticPolicyDesc`.
+pub fn static_policy_from_json(value: &JsonValue) -> Result<StaticPolicyDesc, ProtoError> {
     value.reject_unknown_keys(&[
         "schemaVersion",
         "profileId",
@@ -278,7 +275,7 @@ pub fn static_policy_from_json(value: &JsonValue) -> Result<StaticPolicyDescV2, 
         return Err(ProtoError::JsonOutOfRange("namespaceBindings"));
     }
 
-    let mut desc = StaticPolicyDescV2::zeroed();
+    let mut desc = StaticPolicyDesc::zeroed();
     desc.schema_version = schema_version;
     desc.default_permit_ttl_secs = default_permit_ttl_secs;
     desc.max_delegation_depth = max_delegation_depth;
@@ -319,8 +316,8 @@ pub fn static_policy_from_json(value: &JsonValue) -> Result<StaticPolicyDescV2, 
     Ok(desc)
 }
 
-/// Convert a validated `StaticPolicyDescV2` into strict JSON (round-trip canonical form).
-pub fn static_policy_to_json(desc: &StaticPolicyDescV2) -> Result<JsonValue, ProtoError> {
+/// Convert a validated `StaticPolicyDesc` into strict JSON (round-trip canonical form).
+pub fn static_policy_to_json(desc: &StaticPolicyDesc) -> Result<JsonValue, ProtoError> {
     desc.validate().map_err(ProtoError::PolicyReject)?;
     let id_len = usize::from(desc.profile_id_len.min(SVC_POLICY_ID_BYTES as u16));
     let id_slice = desc

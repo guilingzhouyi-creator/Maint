@@ -2,7 +2,7 @@
 //! `IdlSchemaRegistry`, `QueryProviderRegistry`, `ServiceHandlerRegistry`,
 //! `T2ActionExecutorRegistry`, and `ClassManagerRegistry` — zero edits to core dispatch!
 
-use os_abi::console_shm::{ConsoleIpcReplyV2, ConsoleIpcRequestV2, ConsoleLiveTelemetryV2};
+use os_abi::console_shm::{ConsoleIpcReply, ConsoleIpcRequest, ConsoleLiveTelemetry};
 use os_abi::constants::{
     DOMAIN_NS, DOMAIN_STORAGE, DRV_CLASS_EXT_BASE, IDL_CONTRACT_IDEMPOTENT,
     IDL_CONTRACT_REQUIRES_APPROVAL, IDL_EFFECT_PRIVILEGED_POLICY, IDL_EFFECT_READ_ONLY,
@@ -14,7 +14,7 @@ use os_abi::constants::{
 use os_abi::device_abi::DriverClassId;
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{
-    IdlCellV2, IdlEffectMask, IdlOpContractV2, IdlParamSpecV2, IdlPrimitiveType, IdlResultTableV2,
+    IdlCell, IdlEffectMask, IdlOpContract, IdlParamSpec, IdlPrimitiveType, IdlResultTable,
     IdlWireWriter, copy_fixed_ascii,
 };
 use os_abi::native_bus::NativeOpKind;
@@ -22,7 +22,7 @@ use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm, ResourceKind};
 use os_svc_bus::{
     ApprovedActionBinding, HandlerContext, QueryContext, QueryProviderPort, Ring1ServicePort,
     ServiceDispatchOutcome, ServiceHandlerPort, T2ActionExecutorPort, WorkspaceDepSpec,
-    WorkspaceManifestV2, init_kv_table,
+    WorkspaceManifest, init_kv_table,
 };
 use os_svc_devmgr::{ClassManagerMeta, ClassManagerRegistry};
 use os_sysd_bin::{BootVolumeSpec, SysdBootManifest, SysdRuntimeState};
@@ -39,10 +39,10 @@ fn make_ext_contract(
     flags: u16,
     effects: u32,
     rights: u32,
-) -> IdlOpContractV2 {
+) -> IdlOpContract {
     let (nb, nl) = copy_fixed_ascii::<48>(name);
     let (sb, sl) = copy_fixed_ascii::<64>("External telemetry extension");
-    IdlOpContractV2 {
+    IdlOpContract {
         domain_id: EXT_DOMAIN,
         operation_id: op_id,
         contract_version: 1,
@@ -60,12 +60,12 @@ fn make_ext_contract(
         max_reply_bytes: 256,
         return_schema_id: 1,
         param_count: 0,
-        params: [IdlParamSpecV2::empty(); IDL_MAX_PARAMS],
+        params: [IdlParamSpec::empty(); IDL_MAX_PARAMS],
         name: nb,
         name_len: nl,
         summary: sb,
         summary_len: sl,
-        value_hints_pool: [0; 64],
+        value_hints_pool: [0; os_abi::constants::IDL_VALUE_HINTS_POOL_BYTES],
         schema_sha256: [0; 32],
     }
     .sealed()
@@ -122,16 +122,16 @@ impl QueryProviderPort for ExtTelemetryPlugin {
     fn query(
         &self,
         ctx: &QueryContext<'_>,
-        out: &mut IdlResultTableV2,
+        out: &mut IdlResultTable,
     ) -> Result<bool, KernelErrorCode> {
         if ctx.operation_id != EXT_OP_QUERY {
             return Ok(false);
         }
         let mut t = init_kv_table("EXT SENSOR TELEMETRY");
         let _ = t.push_row(&[
-            IdlCellV2::text("temp_mc"),
-            IdlCellV2::U64(41_250),
-            IdlCellV2::text("ext.sensor"),
+            IdlCell::text("temp_mc"),
+            IdlCell::U64(41_250),
+            IdlCell::text("ext.sensor"),
         ]);
         *out = t;
         Ok(true)
@@ -145,7 +145,7 @@ impl ServiceHandlerPort for ExtTelemetryPlugin {
     fn handle(
         &mut self,
         ctx: &HandlerContext<'_>,
-        _out_table: &mut IdlResultTableV2,
+        _out_table: &mut IdlResultTable,
     ) -> Result<Option<ServiceDispatchOutcome>, KernelErrorCode> {
         if ctx.operation_id != EXT_OP_HANDLE {
             return Ok(None);
@@ -203,13 +203,13 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
         optional: false,
         label: "svc:compiler",
     }];
-    const WORKSPACES: &[WorkspaceManifestV2<'_>] = &[
-        WorkspaceManifestV2 {
+    const WORKSPACES: &[WorkspaceManifest<'_>] = &[
+        WorkspaceManifest {
             name: "empty-ws",
             root_resource_id: 1,
             deps: &[],
         },
-        WorkspaceManifestV2 {
+        WorkspaceManifest {
             name: "blocked-ws",
             root_resource_id: 2,
             deps: WS_DEPS,
@@ -228,17 +228,17 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
     );
 
     // 1. Unknown operation MUST fail closed with ToolNotFound (zero fake "OK" fallback!).
-    let mut reply = ConsoleIpcReplyV2::empty();
-    let unknown_req = ConsoleIpcRequestV2 {
+    let mut reply = ConsoleIpcReply::empty();
+    let unknown_req = ConsoleIpcRequest {
         req_seq: 1,
         domain_id: 0x9999,
         operation_id: 0xDEAD_BEEF,
-        ..ConsoleIpcRequestV2::empty()
+        ..ConsoleIpcRequest::empty()
     };
     assert!(!state.handle_non_t2_request(
         &unknown_req,
         test_peer(),
-        ConsoleLiveTelemetryV2::default(),
+        ConsoleLiveTelemetry::default(),
         10,
         &mut reply,
     ));
@@ -250,35 +250,35 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
         .registry
         .lookup_by_id(os_abi::constants::DOMAIN_CONSOLE, OP_CONSOLE_STATUS)
         .map_or(1, |c| c.schema_fingerprint());
-    let zero_fp_req = ConsoleIpcRequestV2 {
+    let zero_fp_req = ConsoleIpcRequest {
         req_seq: 20,
         domain_id: os_abi::constants::DOMAIN_CONSOLE,
         operation_id: OP_CONSOLE_STATUS,
         schema_fingerprint: 0,
-        ..ConsoleIpcRequestV2::empty()
+        ..ConsoleIpcRequest::empty()
     };
     assert!(!state.handle_non_t2_request(
         &zero_fp_req,
         test_peer(),
-        ConsoleLiveTelemetryV2::default(),
+        ConsoleLiveTelemetry::default(),
         10,
         &mut reply,
     ));
     assert_eq!(reply.status, KernelErrorCode::StalePolicyEpoch.as_u16());
 
-    let status_req = ConsoleIpcRequestV2 {
+    let status_req = ConsoleIpcRequest {
         req_seq: 2,
         domain_id: os_abi::constants::DOMAIN_CONSOLE,
         operation_id: OP_CONSOLE_STATUS,
         schema_fingerprint: status_fp,
-        ..ConsoleIpcRequestV2::empty()
+        ..ConsoleIpcRequest::empty()
     };
     assert!(state.handle_non_t2_request(
         &status_req,
         test_peer(),
-        ConsoleLiveTelemetryV2 {
+        ConsoleLiveTelemetry {
             ticks_executed: 123,
-            ..ConsoleLiveTelemetryV2::default()
+            ..ConsoleLiveTelemetry::default()
         },
         11,
         &mut reply,
@@ -291,17 +291,17 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
         .registry
         .lookup_by_id(DOMAIN_STORAGE, OP_STORAGE_MOUNT)
         .map_or(1, |c| c.schema_fingerprint());
-    let empty_mount = ConsoleIpcRequestV2 {
+    let empty_mount = ConsoleIpcRequest {
         req_seq: 3,
         domain_id: DOMAIN_STORAGE,
         operation_id: OP_STORAGE_MOUNT,
         schema_fingerprint: mount_fp,
-        ..ConsoleIpcRequestV2::empty()
+        ..ConsoleIpcRequest::empty()
     };
     assert!(!state.handle_non_t2_request(
         &empty_mount,
         test_peer(),
-        ConsoleLiveTelemetryV2::default(),
+        ConsoleLiveTelemetry::default(),
         12,
         &mut reply,
     ));
@@ -315,19 +315,19 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
             .is_ok()
     );
     let wlen = w.bytes_written();
-    let mount_req = ConsoleIpcRequestV2 {
+    let mount_req = ConsoleIpcRequest {
         req_seq: 4,
         domain_id: DOMAIN_STORAGE,
         operation_id: OP_STORAGE_MOUNT,
         schema_fingerprint: mount_fp,
         wire_len: wlen as u16,
         wire_args: wbuf,
-        ..ConsoleIpcRequestV2::empty()
+        ..ConsoleIpcRequest::empty()
     };
     assert!(state.handle_non_t2_request(
         &mount_req,
         test_peer(),
-        ConsoleLiveTelemetryV2::default(),
+        ConsoleLiveTelemetry::default(),
         13,
         &mut reply,
     ));
@@ -349,19 +349,19 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
         uw.write_bytes_field(1, IdlPrimitiveType::BoundedUtf8, b"/scratch")
             .is_ok()
     );
-    let unmount_req = ConsoleIpcRequestV2 {
+    let unmount_req = ConsoleIpcRequest {
         req_seq: 5,
         domain_id: DOMAIN_STORAGE,
         operation_id: OP_STORAGE_UNMOUNT,
         schema_fingerprint: unmount_fp,
         wire_len: uw.bytes_written() as u16,
         wire_args: ubuf,
-        ..ConsoleIpcRequestV2::empty()
+        ..ConsoleIpcRequest::empty()
     };
     assert!(state.handle_non_t2_request(
         &unmount_req,
         test_peer(),
-        ConsoleLiveTelemetryV2::default(),
+        ConsoleLiveTelemetry::default(),
         14,
         &mut reply,
     ));
@@ -379,19 +379,19 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
         .registry
         .lookup_by_id(DOMAIN_NS, OP_NS_WORKSPACE_ACTIVATE)
         .map_or(1, |c| c.schema_fingerprint());
-    let ws_req = ConsoleIpcRequestV2 {
+    let ws_req = ConsoleIpcRequest {
         req_seq: 6,
         domain_id: DOMAIN_NS,
         operation_id: OP_NS_WORKSPACE_ACTIVATE,
         schema_fingerprint: ws_fp,
         wire_len: wslen as u16,
         wire_args: wsbuf,
-        ..ConsoleIpcRequestV2::empty()
+        ..ConsoleIpcRequest::empty()
     };
     assert!(state.handle_non_t2_with_manifests(
         &ws_req,
         test_peer(),
-        ConsoleLiveTelemetryV2::default(),
+        ConsoleLiveTelemetry::default(),
         15,
         WORKSPACES,
         &mut reply,
@@ -411,19 +411,19 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
         ww2.write_bytes_field(1, IdlPrimitiveType::BoundedUtf8, b"workspace")
             .is_ok()
     );
-    let ws_ok_req = ConsoleIpcRequestV2 {
+    let ws_ok_req = ConsoleIpcRequest {
         req_seq: 61,
         domain_id: DOMAIN_NS,
         operation_id: OP_NS_WORKSPACE_ACTIVATE,
         schema_fingerprint: ws_fp,
         wire_len: ww2.bytes_written() as u16,
         wire_args: wsbuf2,
-        ..ConsoleIpcRequestV2::empty()
+        ..ConsoleIpcRequest::empty()
     };
     assert!(state.handle_non_t2_with_manifests(
         &ws_ok_req,
         test_peer(),
-        ConsoleLiveTelemetryV2::default(),
+        ConsoleLiveTelemetry::default(),
         16,
         os_sysd_bin::DEFAULT_BOOT_WORKSPACES,
         &mut reply,
@@ -441,19 +441,19 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
         ww3.write_bytes_field(1, IdlPrimitiveType::BoundedUtf8, b"nonexistent")
             .is_ok()
     );
-    let ws_err_req = ConsoleIpcRequestV2 {
+    let ws_err_req = ConsoleIpcRequest {
         req_seq: 62,
         domain_id: DOMAIN_NS,
         operation_id: OP_NS_WORKSPACE_ACTIVATE,
         schema_fingerprint: ws_fp,
         wire_len: ww3.bytes_written() as u16,
         wire_args: wsbuf3,
-        ..ConsoleIpcRequestV2::empty()
+        ..ConsoleIpcRequest::empty()
     };
     assert!(!state.handle_non_t2_with_manifests(
         &ws_err_req,
         test_peer(),
-        ConsoleLiveTelemetryV2::default(),
+        ConsoleLiveTelemetry::default(),
         17,
         os_sysd_bin::DEFAULT_BOOT_WORKSPACES,
         &mut reply,
@@ -500,7 +500,7 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
     );
     assert!(cls_reg.get(ext_cls).is_some());
 
-    let mut qout = IdlResultTableV2::new("");
+    let mut qout = IdlResultTable::new("");
     let qctx = QueryContext {
         operation_id: EXT_OP_QUERY,
         peer: test_peer(),

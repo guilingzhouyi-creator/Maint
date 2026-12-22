@@ -1,13 +1,13 @@
 //! Boot-time kernel state initialization helpers (CSPRNG key derivation, default budget/TCB).
 
 use os_abi::arch_port::ArchPort;
-use os_abi::boot_info::KernelBootInfoV2;
-use os_abi::bus_frame::OperationManifestV2;
+use os_abi::boot_info::KernelBootInfo;
+use os_abi::bus_frame::OperationManifest;
 use os_abi::constants::{ABI_DOM_AUDIT_KEY1, ABI_DOM_BOOT_GEN1};
 use os_abi::crypto::{domain_hash, is_entropy_healthy};
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::{ApprovalAuthority, FrontendKind, NativePrincipalRole};
-use os_abi::policy_desc::StaticPolicyDescV2;
+use os_abi::policy_desc::StaticPolicyDesc;
 
 use crate::cspace::CapSpace;
 use crate::endpoint_ctx::{EndpointRegistry, EndpointRole, IsolatedEventQueue, RegisteredEndpoint};
@@ -50,9 +50,9 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
     /// Strict boot initialization returning `Result`: validates boot info, policy, manifests,
     /// and derives the audit MAC key from arch CSPRNG + boot entropy seed (weak entropy fails).
     pub fn from_boot_info(
-        boot: &KernelBootInfoV2,
-        policy_desc: StaticPolicyDescV2,
-        manifests: &'static [OperationManifestV2],
+        boot: &KernelBootInfo,
+        policy_desc: StaticPolicyDesc,
+        manifests: &'static [OperationManifest],
         mut arch: P,
         approval_endpoint_badge: u64,
     ) -> Result<Self, KernelErrorCode> {

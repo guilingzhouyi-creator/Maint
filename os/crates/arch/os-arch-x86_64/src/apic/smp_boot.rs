@@ -1,7 +1,7 @@
 //! Pure-safe dynamic `< 1 MiB` x86_64 AP trampoline page selector & Real->Protected->Long Mode
 //! image builder (`0` `unsafe` blocks, zero hardcoded `0x8000` addresses, strict W^X compatible).
 
-use os_abi::boot::MemoryMapEntryV2;
+use os_abi::boot::MemoryMapEntry;
 use os_abi::constants::{ABI_PAGE_BYTES_U64, KERN_MEM_TYPE_USABLE};
 use os_abi::error::KernelErrorCode;
 
@@ -18,10 +18,10 @@ const TRAMP_LOW_MAX_EXCL: u64 = 0x0009_0000;
 const HIGHER_HALF_MIN: u64 = 0xFFFF_8000_0000_0000;
 
 /// Dynamically pick a free 4 KiB physical page strictly below `1 MiB` from validated UEFI
-/// `MemoryMapEntryV2` entries (prefers `[0x10000, 0x90000)`, falls back to `[0x8000, 0x10000)`).
+/// `MemoryMapEntry` entries (prefers `[0x10000, 0x90000)`, falls back to `[0x8000, 0x10000)`).
 #[cold]
 #[must_use]
-pub fn select_ap_trampoline_page(entries: &[MemoryMapEntryV2]) -> Option<u64> {
+pub fn select_ap_trampoline_page(entries: &[MemoryMapEntry]) -> Option<u64> {
     let mut fallback: Option<u64> = None;
     for entry in entries {
         if entry.validate().is_err() || entry.mem_type != KERN_MEM_TYPE_USABLE {
@@ -88,9 +88,14 @@ const TEMP_GDT: [u64; 4] = [
     0x00AF_9A00_0000_FFFF,
 ];
 
-#[inline]
+#[cold]
+#[inline(never)]
 fn put_bytes(dst: &mut [u8; 4096], off: usize, src: &[u8]) {
-    dst[off..off + src.len()].copy_from_slice(src);
+    let mut i = 0usize;
+    while i < src.len() && off + i < dst.len() {
+        dst[off + i] = src[i];
+        i += 1;
+    }
 }
 
 /// Emit a position-linked 16-bit Real -> 32-bit Protected -> 64-bit Long Mode AP trampoline into

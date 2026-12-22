@@ -2,13 +2,13 @@
 
 use std::collections::VecDeque;
 
-use os_wire_proto::{ApprovalDecisionV2, ApprovalRequestV2, ApprovalTransport, ProtoError};
+use os_wire_proto::{ApprovalDecision, ApprovalRequest, ApprovalTransport, ProtoError};
 
 #[derive(Debug, Default)]
 pub struct InMemoryApprovalChannel {
     connected: bool,
-    requests: Vec<ApprovalRequestV2>,
-    decisions: VecDeque<ApprovalDecisionV2>,
+    requests: Vec<ApprovalRequest>,
+    decisions: VecDeque<ApprovalDecision>,
 }
 
 impl InMemoryApprovalChannel {
@@ -27,7 +27,7 @@ impl ApprovalTransport for InMemoryApprovalChannel {
         self.connected
     }
 
-    fn send_request(&mut self, request: &ApprovalRequestV2) -> Result<(), ProtoError> {
+    fn send_request(&mut self, request: &ApprovalRequest) -> Result<(), ProtoError> {
         request.validate()?;
         if !self.connected {
             return Err(ProtoError::NotInitialized);
@@ -36,11 +36,11 @@ impl ApprovalTransport for InMemoryApprovalChannel {
         Ok(())
     }
 
-    fn poll_decision(&mut self) -> Result<Option<ApprovalDecisionV2>, ProtoError> {
+    fn poll_decision(&mut self) -> Result<Option<ApprovalDecision>, ProtoError> {
         Ok(self.decisions.pop_front())
     }
 
-    fn send_decision(&mut self, decision: &ApprovalDecisionV2) -> Result<(), ProtoError> {
+    fn send_decision(&mut self, decision: &ApprovalDecision) -> Result<(), ProtoError> {
         decision.validate()?;
         Ok(())
     }

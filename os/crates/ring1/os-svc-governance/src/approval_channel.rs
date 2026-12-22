@@ -8,7 +8,7 @@
 //! - Exact `power.halt` binding (`DOMAIN_CONSOLE` + `OP_CONSOLE_POWER_HALT` + Ring 1 realm):
 //!   approving any non-halt T2 action can NEVER trigger machine power-halt.
 
-use os_abi::bus_payload::ElicitationRespondPayloadV2;
+use os_abi::bus_payload::ElicitationRespondPayload;
 use os_abi::codec::is_all_zero;
 use os_abi::constants::SVC_APPROVAL_DECISION_APPROVE;
 use os_abi::crypto::{ct_eq, is_entropy_healthy};
@@ -205,7 +205,7 @@ impl<const N: usize> Ring1ApprovalChannel<N> {
     /// Constant-time verification and one-shot consumption of a signed Ring 1 approval response.
     pub fn verify_and_consume(
         &mut self,
-        resp: &ElicitationRespondPayloadV2,
+        resp: &ElicitationRespondPayload,
         expected_domain_id: u16,
         expected_operation_id: u32,
         current_policy_epoch: u64,

@@ -1,4 +1,4 @@
-//! Zero-heap strongly-typed structured result table (`IdlResultTableV2`) shared identically
+//! Zero-heap strongly-typed structured result table (`IdlResultTable`) shared identically
 //! by the human interactive console, COM1 rescue terminal, and AI agent/SDK consumers.
 
 use crate::ascii_fmt::{
@@ -9,9 +9,9 @@ use crate::error::KernelErrorCode;
 use crate::idl::types::copy_fixed_ascii;
 use crate::utf8::{copy_bytes_at, floor_char_boundary, is_ascii_swar, str_from_fixed};
 
-/// Compact typed cell stored inside [`IdlResultTableV2`] (zero heap, Copy).
+/// Compact typed cell stored inside [`IdlResultTable`] (zero heap, Copy).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IdlCellV2 {
+pub enum IdlCell {
     Empty,
     U64(u64),
     Hex32(u32),
@@ -22,7 +22,7 @@ pub enum IdlCellV2 {
     Text([u8; 32], u8),
 }
 
-impl IdlCellV2 {
+impl IdlCell {
     #[must_use]
     pub const fn text(s: &str) -> Self {
         let (buf, len) = copy_fixed_ascii::<32>(s);
@@ -101,15 +101,15 @@ impl IdlCellV2 {
     }
 }
 
-/// Column header metadata for [`IdlResultTableV2`].
+/// Column header metadata for [`IdlResultTable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IdlColumnDescV2 {
+pub struct IdlColumnDesc {
     pub title: [u8; 16],
     pub title_len: u8,
     pub min_width: u8,
 }
 
-impl IdlColumnDescV2 {
+impl IdlColumnDesc {
     #[must_use]
     pub const fn empty() -> Self {
         Self {
@@ -144,17 +144,17 @@ impl IdlColumnDescV2 {
 
 /// Bounded zero-heap structured result table (`<= 8` cols x `<= 24` rows).
 #[derive(Debug, Clone)]
-pub struct IdlResultTableV2 {
+pub struct IdlResultTable {
     pub title: [u8; 48],
     pub title_len: u8,
     pub col_count: u8,
     pub row_count: u8,
     pub truncated: bool,
-    pub columns: [IdlColumnDescV2; IDL_MAX_TABLE_COLS],
-    pub rows: [[IdlCellV2; IDL_MAX_TABLE_COLS]; IDL_MAX_TABLE_ROWS],
+    pub columns: [IdlColumnDesc; IDL_MAX_TABLE_COLS],
+    pub rows: [[IdlCell; IDL_MAX_TABLE_COLS]; IDL_MAX_TABLE_ROWS],
 }
 
-impl IdlResultTableV2 {
+impl IdlResultTable {
     #[must_use]
     pub const fn new(title: &str) -> Self {
         let (buf, len) = copy_fixed_ascii::<48>(title);
@@ -164,8 +164,8 @@ impl IdlResultTableV2 {
             col_count: 0,
             row_count: 0,
             truncated: false,
-            columns: [const { IdlColumnDescV2::empty() }; IDL_MAX_TABLE_COLS],
-            rows: [[IdlCellV2::Empty; IDL_MAX_TABLE_COLS]; IDL_MAX_TABLE_ROWS],
+            columns: [const { IdlColumnDesc::empty() }; IDL_MAX_TABLE_COLS],
+            rows: [[IdlCell::Empty; IDL_MAX_TABLE_COLS]; IDL_MAX_TABLE_ROWS],
         }
     }
 
@@ -181,8 +181,8 @@ impl IdlResultTableV2 {
             col_count: 0,
             row_count: 0,
             truncated: false,
-            columns: [const { IdlColumnDescV2::empty() }; IDL_MAX_TABLE_COLS],
-            rows: [[IdlCellV2::Empty; IDL_MAX_TABLE_COLS]; IDL_MAX_TABLE_ROWS],
+            columns: [const { IdlColumnDesc::empty() }; IDL_MAX_TABLE_COLS],
+            rows: [[IdlCell::Empty; IDL_MAX_TABLE_COLS]; IDL_MAX_TABLE_ROWS],
         }
     }
 
@@ -209,7 +209,7 @@ impl IdlResultTableV2 {
         str_from_fixed(&self.title, usize::from(self.title_len))
     }
 
-    pub fn add_column(&mut self, col: IdlColumnDescV2) -> Result<usize, KernelErrorCode> {
+    pub fn add_column(&mut self, col: IdlColumnDesc) -> Result<usize, KernelErrorCode> {
         let idx = usize::from(self.col_count);
         if idx >= IDL_MAX_TABLE_COLS {
             return Err(KernelErrorCode::QuotaExceeded);
@@ -219,7 +219,7 @@ impl IdlResultTableV2 {
         Ok(idx)
     }
 
-    pub fn push_row(&mut self, cells: &[IdlCellV2]) -> Result<(), KernelErrorCode> {
+    pub fn push_row(&mut self, cells: &[IdlCell]) -> Result<(), KernelErrorCode> {
         let r = usize::from(self.row_count);
         if r >= IDL_MAX_TABLE_ROWS {
             self.truncated = true;
@@ -237,12 +237,12 @@ impl IdlResultTableV2 {
     }
 
     #[must_use]
-    pub fn columns(&self) -> &[IdlColumnDescV2] {
+    pub fn columns(&self) -> &[IdlColumnDesc] {
         &self.columns[..usize::from(self.col_count).min(IDL_MAX_TABLE_COLS)]
     }
 
     #[must_use]
-    pub fn row_slice(&self, row: usize) -> Option<&[IdlCellV2]> {
+    pub fn row_slice(&self, row: usize) -> Option<&[IdlCell]> {
         if row >= usize::from(self.row_count) {
             return None;
         }

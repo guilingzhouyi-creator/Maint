@@ -1,9 +1,9 @@
-//! Zero-Syscall Doorbell + `TimelineFenceV2` CPL3 Accelerator Driver Loop Host (`AccelDriverHost`,
+//! Zero-Syscall Doorbell + `TimelineFence` CPL3 Accelerator Driver Loop Host (`AccelDriverHost`,
 //! `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, zero runtime `%` division).
 
 use core::sync::atomic::Ordering;
 
-use os_abi::accel_grant::TimelineFenceV2;
+use os_abi::accel_grant::TimelineFence;
 use os_abi::constants::{DRV_ACCEL_TDR_TIMEOUT_TICKS, DRV_MAX_BATCH_SQE};
 use os_abi::device_abi::DriverClassId;
 use os_abi::driver_loop::{
@@ -11,8 +11,8 @@ use os_abi::driver_loop::{
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::fixed_ring::FixedRing;
-use os_abi::passthrough_abi::{DriverPassthroughGrantV2, PassthroughMode};
-use os_abi::procmgr_abi::HeartbeatFrameV2;
+use os_abi::passthrough_abi::{DriverPassthroughGrant, PassthroughMode};
+use os_abi::procmgr_abi::HeartbeatFrame;
 
 /// Zero-syscall GPU/NPU compute batch request queued to an isolated `AccelDriverHost`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -34,12 +34,12 @@ impl AccelJobReq {
 }
 
 /// Specialized CPL3 Accelerator/GPU PASID driver loop host (`CLASS_ACCEL`, P0 0-syscall doorbell,
-/// monotonic `TimelineFenceV2`, and `ActiveOnly` TDR hang timeout -> atomic fence poison).
+/// monotonic `TimelineFence`, and `ActiveOnly` TDR hang timeout -> atomic fence poison).
 pub struct AccelDriverHost<'a, const Q: usize = 32> {
-    fence: &'a TimelineFenceV2,
+    fence: &'a TimelineFence,
     vram_budget_bytes: u64,
     tdr_timeout_ticks: u64,
-    passthrough_grant: Option<DriverPassthroughGrantV2>,
+    passthrough_grant: Option<DriverPassthroughGrant>,
     ctrl: DriverHostControlState,
     queue: FixedRing<AccelJobReq, Q>,
     submitted_seq: u64,
@@ -49,7 +49,7 @@ pub struct AccelDriverHost<'a, const Q: usize = 32> {
 
 impl<'a, const Q: usize> AccelDriverHost<'a, Q> {
     #[must_use]
-    pub const fn new(fence: &'a TimelineFenceV2, vram_budget_bytes: u64) -> Self {
+    pub const fn new(fence: &'a TimelineFence, vram_budget_bytes: u64) -> Self {
         Self {
             fence,
             vram_budget_bytes,
@@ -63,10 +63,10 @@ impl<'a, const Q: usize> AccelDriverHost<'a, Q> {
         }
     }
 
-    /// Attach a sealed Ring 0 P0 `DriverPassthroughGrantV2` (`ZeroSyscallDoorbell` + PASID).
+    /// Attach a sealed Ring 0 P0 `DriverPassthroughGrant` (`ZeroSyscallDoorbell` + PASID).
     pub fn attach_passthrough_grant(
         &mut self,
-        grant: DriverPassthroughGrantV2,
+        grant: DriverPassthroughGrant,
     ) -> Result<(), KernelErrorCode> {
         grant.validate()?;
         if grant.class_id != DriverClassId::ACCEL.0
@@ -101,7 +101,7 @@ impl<'a, const Q: usize> AccelDriverHost<'a, Q> {
 
     #[inline(always)]
     #[must_use]
-    pub const fn last_heartbeat(&self) -> Option<HeartbeatFrameV2> {
+    pub const fn last_heartbeat(&self) -> Option<HeartbeatFrame> {
         self.ctrl.last_heartbeat()
     }
 }
@@ -165,7 +165,7 @@ impl<const Q: usize> DriverHostPort for AccelDriverHost<'_, Q> {
         if self.oldest_inflight_tick > 0
             && now_tick.saturating_sub(self.oldest_inflight_tick) >= self.tdr_timeout_ticks
         {
-            // GPU hang / TDR timeout detected -> atomically poison TimelineFenceV2!
+            // GPU hang / TDR timeout detected -> atomically poison TimelineFence!
             self.fence.poison();
             return Err(KernelErrorCode::Overrun);
         }
@@ -186,7 +186,7 @@ impl<const Q: usize> DriverHostPort for AccelDriverHost<'_, Q> {
         self.ctrl.mark_quarantined();
     }
 
-    fn emit_heartbeat(&mut self, frame: HeartbeatFrameV2) {
+    fn emit_heartbeat(&mut self, frame: HeartbeatFrame) {
         self.ctrl.emit_heartbeat(frame);
     }
 

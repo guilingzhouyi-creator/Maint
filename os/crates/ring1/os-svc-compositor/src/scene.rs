@@ -3,21 +3,21 @@
 use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::compositor_abi::{
     CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
-    SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2, SurfaceLeaseV2,
+    SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDesc, SurfaceLease,
 };
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
 
 use crate::clip::subtract_occluder_rect;
 
-const EMPTY_LAYER: SurfaceLayerDescV2 = SurfaceLayerDescV2 {
+const EMPTY_LAYER: SurfaceLayerDesc = SurfaceLayerDesc {
     magic: 0,
     abi_version: 0,
     z_layer: 0,
     visible: 0,
     surface_id: 0,
     owner_domain_id: 0,
-    clip_rect: DirtyRectV2 {
+    clip_rect: DirtyRect {
         x: 0,
         y: 0,
         width: 0,
@@ -42,13 +42,13 @@ pub struct LayerScene<const LAYERS: usize = 8> {
     visible_mask: u8,
     l0_direct_mask: u8,
     l2_approval_mask: u8,
-    layers: [SurfaceLayerDescV2; LAYERS],
+    layers: [SurfaceLayerDesc; LAYERS],
 }
 
 const _: () = assert!(
-    core::mem::size_of::<LayerScene<8>>() == 64 + 8 * core::mem::size_of::<SurfaceLayerDescV2>()
+    core::mem::size_of::<LayerScene<8>>() == 64 + 8 * core::mem::size_of::<SurfaceLayerDesc>()
         || core::mem::size_of::<LayerScene<8>>()
-            == ((8 + 8 * core::mem::size_of::<SurfaceLayerDescV2>() + 63) & !63)
+            == ((8 + 8 * core::mem::size_of::<SurfaceLayerDesc>() + 63) & !63)
 );
 
 impl<const LAYERS: usize> Default for LayerScene<LAYERS> {
@@ -71,7 +71,7 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
     }
 
     #[inline(always)]
-    fn sync_slot_masks(&mut self, i: usize, desc: &SurfaceLayerDescV2) {
+    fn sync_slot_masks(&mut self, i: usize, desc: &SurfaceLayerDesc) {
         let bit = 1u8 << i;
         if desc.visible == 1 {
             self.visible_mask |= bit;
@@ -106,7 +106,7 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
     /// Layer 2 Trusted Approval overlays require capability-bit authorization
     /// (`SURFACE_LAYER_FLAG_TRUSTED_OVERLAY | SURFACE_CAP_TRUSTED_OVERLAY`) rather than hardcoded
     /// domain IDs, so unprivileged clients fail closed while any delegated trusted overlay domain works.
-    pub fn upsert_layer(&mut self, desc: SurfaceLayerDescV2) -> Result<usize, KernelErrorCode> {
+    pub fn upsert_layer(&mut self, desc: SurfaceLayerDesc) -> Result<usize, KernelErrorCode> {
         desc.validate()?;
         let kind =
             CompositorLayerKind::from_u8(desc.z_layer).ok_or(KernelErrorCode::InvalidField)?;
@@ -170,7 +170,7 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
     /// Return the active Layer 2 Trusted Approval occlusion rectangle, if visible (`O(1)` bitmask).
     #[inline(always)]
     #[must_use]
-    pub const fn active_trusted_approval_rect(&self) -> Option<DirtyRectV2> {
+    pub const fn active_trusted_approval_rect(&self) -> Option<DirtyRect> {
         if self.l2_approval_mask == 0 {
             return None;
         }
@@ -190,8 +190,8 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
         &self,
         fb_w: u16,
         fb_h: u16,
-        input: &[DirtyRectV2],
-        out: &mut [DirtyRectV2],
+        input: &[DirtyRect],
+        out: &mut [DirtyRect],
     ) -> usize {
         let approval_occ = self.active_trusted_approval_rect();
         let mut written = 0usize;
@@ -221,10 +221,10 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
         written
     }
 
-    /// Export control-plane `SurfaceLeaseV2` records for every visible client surface (`z < L2`),
+    /// Export control-plane `SurfaceLease` records for every visible client surface (`z < L2`),
     /// attaching all higher-Z visible overlays (including Layer 2 Trusted Approval cards) as hardware
     /// occluders enforced in Ring 0 with 0 per-frame Ring 1 hops.
-    pub fn export_surface_leases(&self, out: &mut [SurfaceLeaseV2]) -> usize {
+    pub fn export_surface_leases(&self, out: &mut [SurfaceLease]) -> usize {
         let mut written = 0usize;
         let mut vis = self.visible_mask & !self.l2_approval_mask;
         while vis != 0 && written < out.len() {
@@ -236,13 +236,13 @@ impl<const LAYERS: usize> LayerScene<LAYERS> {
             {
                 continue;
             }
-            let mut lease = SurfaceLeaseV2 {
+            let mut lease = SurfaceLease {
                 surface_id: l.surface_id,
                 owner_pid: (l.owner_domain_id as u16).max(1),
                 occluder_count: 0,
                 active: 1,
                 clip_rect: l.clip_rect,
-                occluders: [DirtyRectV2::default(); 4],
+                occluders: [DirtyRect::default(); 4],
             };
             let mut up = self.visible_mask & !(1u8 << i);
             while up != 0 {

@@ -3,13 +3,13 @@
 
 use os_abi::arch_port::{ArchPort, AsidPoolId, FrameId, IommuDomainId, PagePerms, VSpaceId};
 use os_abi::batch_ipc::{
-    BatchCqeV2, BatchSqeV2, FIXED_BUF_FLAG_PINNED, FIXED_BUF_FLAG_READ, FIXED_BUF_FLAG_WRITE,
-    FixedBufDescV2, KERN_BATCH_SQE_FLAG_FIXED_BUF, KERN_BATCH_SQE_FLAG_MUTATING,
+    BatchCqe, BatchSqe, FIXED_BUF_FLAG_PINNED, FIXED_BUF_FLAG_READ, FIXED_BUF_FLAG_WRITE,
+    FixedBufDesc, KERN_BATCH_SQE_FLAG_FIXED_BUF, KERN_BATCH_SQE_FLAG_MUTATING,
     KERN_BATCH_SQE_FLAG_WRITE_BUF,
 };
-use os_abi::boot::{BootRingTableV2, MemoryMapEntryV2};
-use os_abi::boot_info::KernelBootInfoV2;
-use os_abi::bus_frame::OperationManifestV2;
+use os_abi::boot::{BootRingTable, MemoryMapEntry};
+use os_abi::boot_info::KernelBootInfo;
+use os_abi::bus_frame::OperationManifest;
 use os_abi::constants::{
     ABI_BOOT_MAGIC, ABI_PAGE_SHIFT_4K, ABI_VERSION, DOMAIN_STORAGE, KERN_ARCH_X86_64,
     KERN_BOOT_FLAG_STRICT_ABI, KERN_BOOT_FLAG_ZERO_PTY, KERN_CAP_FLAG_LIVE, KERN_CAP_RIGHT_READ,
@@ -18,16 +18,16 @@ use os_abi::constants::{
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::{ApprovalAuthority, FrontendKind, NativePrincipalRole};
-use os_abi::policy::{PrincipalCeilingV2, StaticNamespaceBindingV2, StaticUriPrefixV2};
-use os_abi::policy_desc::StaticPolicyDescV2;
-use os_abi::uri::CanonicalUriV2;
+use os_abi::policy::{PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
+use os_abi::policy_desc::StaticPolicyDesc;
+use os_abi::uri::CanonicalUri;
 use os_tcb::KernelState;
 use os_tcb::cspace::{CapEntry, NO_CAP};
 use os_tcb::endpoint_ctx::{EndpointRole, RegisteredEndpoint};
 use os_tcb::objects::FixedBufTable;
 use os_tcb::preauth::{PreAuthLaneTable, PreAuthOpenSpec};
 
-static MANIFESTS: [OperationManifestV2; 1] = [OperationManifestV2::new_sealed(
+static MANIFESTS: [OperationManifest; 1] = [OperationManifest::new_sealed(
     DOMAIN_STORAGE,
     OP_STORAGE_READ,
     SVC_TIER_T0_READ_ONLY,
@@ -37,10 +37,10 @@ static MANIFESTS: [OperationManifestV2; 1] = [OperationManifestV2::new_sealed(
     [0x11; 32],
 )];
 
-fn prefix(raw: &str) -> StaticUriPrefixV2 {
-    CanonicalUriV2::from_raw(raw)
-        .and_then(|c| StaticUriPrefixV2::from_canonical(&c))
-        .unwrap_or_else(|_| StaticUriPrefixV2::empty())
+fn prefix(raw: &str) -> StaticUriPrefix {
+    CanonicalUri::from_raw(raw)
+        .and_then(|c| StaticUriPrefix::from_canonical(&c))
+        .unwrap_or_else(|_| StaticUriPrefix::empty())
 }
 
 #[derive(Debug, Default)]
@@ -119,7 +119,7 @@ impl ArchPort for TestArch {
 }
 
 fn boot_kernel_state() -> KernelState<TestArch, 64, 64, 16> {
-    let mut desc = StaticPolicyDescV2::zeroed();
+    let mut desc = StaticPolicyDesc::zeroed();
     desc.profile_id[..4].copy_from_slice(b"test");
     desc.profile_id_len = 4;
     desc.protected_count = 1;
@@ -127,7 +127,7 @@ fn boot_kernel_state() -> KernelState<TestArch, 64, 64, 16> {
     desc.allowed_count = 1;
     desc.allowed_mutation_prefixes[0] = prefix("kern.storage://pool");
     desc.binding_count = 1;
-    desc.bindings[0] = StaticNamespaceBindingV2 {
+    desc.bindings[0] = StaticNamespaceBinding {
         mount_prefix: prefix("kern.storage://pool"),
         provider_scheme: prefix("kern.storage://"),
         target_root: prefix("kern.storage://pool"),
@@ -140,7 +140,7 @@ fn boot_kernel_state() -> KernelState<TestArch, 64, 64, 16> {
         .into_iter()
         .enumerate()
     {
-        desc.ceilings[idx] = PrincipalCeilingV2 {
+        desc.ceilings[idx] = PrincipalCeiling {
             kind,
             max_tier: SVC_TIER_MAX,
             require_elicitation_for_t2: 1,
@@ -154,7 +154,7 @@ fn boot_kernel_state() -> KernelState<TestArch, 64, 64, 16> {
     }
     desc.seal();
 
-    let boot = KernelBootInfoV2 {
+    let boot = KernelBootInfo {
         magic: ABI_BOOT_MAGIC,
         abi_version: ABI_VERSION,
         arch_id: KERN_ARCH_X86_64,
@@ -176,8 +176,8 @@ fn boot_kernel_state() -> KernelState<TestArch, 64, 64, 16> {
         root_cnode_guard_bits: 0,
         boot_ring_count: 1,
         entropy_seed: core::array::from_fn(|i| (i as u8).wrapping_mul(31).wrapping_add(7)),
-        mem_map_entry_size: core::mem::size_of::<MemoryMapEntryV2>() as u16,
-        boot_ring_entry_size: core::mem::size_of::<BootRingTableV2>() as u16,
+        mem_map_entry_size: core::mem::size_of::<MemoryMapEntry>() as u16,
+        boot_ring_entry_size: core::mem::size_of::<BootRingTable>() as u16,
         reserved1: 0,
         kernel_cmd_ring_phys: 0x7000,
         kernel_cmd_ring_len: 64,
@@ -231,7 +231,7 @@ fn preauth_lane_batch_folded_audit_fixed_buf_and_instant_epoch_kill_switch() {
 
     // Register a pinned zero-copy FixedBufTable slot bound to `cap`.
     let mut fixed_bufs: FixedBufTable<16> = FixedBufTable::new();
-    let fb_desc = FixedBufDescV2 {
+    let fb_desc = FixedBufDesc {
         base_vaddr: 0x2000_0000,
         len_bytes: 65_536,
         owner_domain_id: 7,
@@ -274,9 +274,9 @@ fn preauth_lane_batch_folded_audit_fixed_buf_and_instant_epoch_kill_switch() {
     };
 
     // Submit 16 Path 0B read ops -> 0 audit appends!
-    let mut read_sqes = [BatchSqeV2::default(); 16];
+    let mut read_sqes = [BatchSqe::default(); 16];
     for (i, sqe) in read_sqes.iter_mut().enumerate() {
-        *sqe = BatchSqeV2 {
+        *sqe = BatchSqe {
             lane_handle: u32::from(handle.lane_id),
             lane_gen: handle.generation,
             buf_slot,
@@ -289,7 +289,7 @@ fn preauth_lane_batch_folded_audit_fixed_buf_and_instant_epoch_kill_switch() {
             reserved: 0,
         };
     }
-    let mut cqes = [BatchCqeV2::default(); 16];
+    let mut cqes = [BatchCqe::default(); 16];
     let audit_before = kstate.audit().next_seq();
     let Ok(r_sum) = lanes.execute_preauth_batch(
         &mut kstate,
@@ -361,7 +361,7 @@ fn preauth_lane_batch_folded_audit_fixed_buf_and_instant_epoch_kill_switch() {
     }) else {
         std::process::exit(101);
     };
-    let escalated_fb = FixedBufDescV2 {
+    let escalated_fb = FixedBufDesc {
         cap_slot: ro_cap.cap_id,
         cap_gen: ro_cap.generation,
         flags: FIXED_BUF_FLAG_READ | FIXED_BUF_FLAG_WRITE | FIXED_BUF_FLAG_PINNED,

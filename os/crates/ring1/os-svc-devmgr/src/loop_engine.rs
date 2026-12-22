@@ -7,7 +7,7 @@ use os_abi::device_abi::{
     DriverClassManagerPort,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::procmgr_abi::{HeartbeatFrameV2, ProcControlPort};
+use os_abi::procmgr_abi::{HeartbeatFrame, ProcControlPort};
 
 use crate::composite::{CompositeBindTable, ResolvedComposite};
 use crate::matcher::DriverMatchTable;
@@ -77,7 +77,7 @@ impl DevMgrLoop {
         composites: Option<&CompositeBindTable<COMP>>,
         gov: &mut A,
         proc_ctrl: &mut C,
-        driver_heartbeats: &[HeartbeatFrameV2],
+        driver_heartbeats: &[HeartbeatFrame],
         rebind_uids: &[u32],
     ) -> Result<DevMgrTickReport, KernelErrorCode> {
         self.ticks_executed = self.ticks_executed.saturating_add(1);
@@ -116,7 +116,7 @@ impl DevMgrLoop {
             && orch.topology_epoch() != self.last_composite_epoch
         {
             self.last_composite_epoch = orch.topology_epoch();
-            let mut devs = [os_abi::device_abi::DeviceDescV2::empty(); MAX_DEVS];
+            let mut devs = [os_abi::device_abi::DeviceDesc::empty(); MAX_DEVS];
             let mut dev_n = 0usize;
             let mut mask = orch.occupied_mask();
             while mask != 0 && dev_n < MAX_DEVS {

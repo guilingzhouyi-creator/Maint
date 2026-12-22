@@ -5,12 +5,12 @@
 
 use os_abi::arch_port::ArchPort;
 use os_abi::audit::fast_summary16;
-use os_abi::bus_frame::OperationManifestV2;
+use os_abi::bus_frame::OperationManifest;
 use os_abi::constants::{
     ABI_DOM_ARG_LN, ABI_DOM_ARG_T0, ABI_DOM_URI_LN, ABI_DOM_URI_T0, SVC_TIER_T0_READ_ONLY,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::native_bus::{NativeOpKind, NativeReplyV2, NativeRequestV2, OperationPhase};
+use os_abi::native_bus::{NativeOpKind, NativeReply, NativeRequest, OperationPhase};
 
 pub(crate) use crate::dispatch_native_receipt::{
     NativeDispatchOpts, NativeRequestView, validate_all_cap_slots,
@@ -36,9 +36,9 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
     pub fn invoke_native_with_commit(
         &mut self,
         caller: TrustedEndpointHandle,
-        req: &NativeRequestV2,
+        req: &NativeRequest,
         commit_fn: impl FnOnce(&PermitReceipt) -> Result<(u64, u64, [u8; 16], usize), KernelErrorCode>,
-    ) -> Result<NativeReplyV2, KernelErrorCode> {
+    ) -> Result<NativeReply, KernelErrorCode> {
         req.validate()?;
         let endpoint = *self.endpoints.authenticate(caller)?;
         if endpoint.can_approve() {
@@ -77,9 +77,9 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
         req: &NativeRequestView<'_>,
         commit_fn: impl FnOnce(
             &PermitReceipt,
-            &OperationManifestV2,
+            &OperationManifest,
         ) -> Result<(u64, u64, [u8; 16], usize), KernelErrorCode>,
-    ) -> Result<NativeReplyV2, KernelErrorCode> {
+    ) -> Result<NativeReply, KernelErrorCode> {
         let manifest = match self.manifests.lookup(req.domain_id, req.operation_id) {
             Ok(m) => *m,
             Err(err) => {
@@ -106,7 +106,7 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
                 fast_summary16(ABI_DOM_URI_LN, req.target_uri.as_bytes()),
             ));
         }
-        let mut reply = NativeReplyV2::empty(req.domain_id, req.operation_id, req.request_id);
+        let mut reply = NativeReply::empty(req.domain_id, req.operation_id, req.request_id);
         reply.policy_epoch = self.policy.epoch();
 
         // QueryReceipt: read-only, never consumes budget/approval or re-executes side effects.

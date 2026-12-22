@@ -7,7 +7,7 @@ use os_abi::constants::{
 use os_abi::error::KernelErrorCode;
 use os_abi::topology::{
     CPU_CORE_FLAG_HAS_HFI, CPU_CORE_FLAG_HAS_WAITPKG, CPU_CORE_FLAG_ONLINE, CoreTopologyTable,
-    CpuCoreClass, CpuCoreDescV2, FULL_CORE_CAPACITY_1024, HwTopologyDescV2, MAX_LLC_CLUSTERS,
+    CpuCoreClass, CpuCoreDesc, FULL_CORE_CAPACITY_1024, HwTopologyDesc, MAX_LLC_CLUSTERS,
     MAX_NUMA_NODES, MAX_TOPOLOGY_CPUS,
 };
 
@@ -183,7 +183,7 @@ pub fn build_hybrid_topology_from_samples(
             default_eff
         };
 
-        table.register_core(CpuCoreDescV2 {
+        table.register_core(CpuCoreDesc {
             logical_id: s.logical_id,
             flags,
             hw_cpu_id: s.x2apic_id,
@@ -206,7 +206,7 @@ pub fn detect_current_topology_single_cpu() -> CoreTopologyTable<64> {
         .unwrap_or_else(|_| CoreTopologyTable::new_symmetric(1))
 }
 
-/// Produce a sealed 64 B `HwTopologyDescV2` header summarizing `table` for boot handoff / syscall query.
+/// Produce a sealed 64 B `HwTopologyDesc` header summarizing `table` for boot handoff / syscall query.
 #[must_use]
 pub fn summarize_hw_topology(
     table: &CoreTopologyTable<64>,
@@ -215,7 +215,7 @@ pub fn summarize_hw_topology(
     iommu_count: u16,
     base_hw_caps: u32,
     cpu_table_phys: u64,
-) -> HwTopologyDescV2 {
+) -> HwTopologyDesc {
     let cpu_count = (table.online_mask().count_ones() as u16).max(1);
     let p_core_count = table.p_core_mask().count_ones() as u16;
     let e_core_count = table.e_core_mask().count_ones() as u16;
@@ -247,7 +247,7 @@ pub fn summarize_hw_topology(
         hw_caps_flags |= KERN_HW_CAP_HFI;
     }
 
-    HwTopologyDescV2 {
+    HwTopologyDesc {
         magic: ABI_HW_TOPO_MAGIC,
         abi_version: ABI_VERSION,
         arch_id: KERN_ARCH_X86_64,

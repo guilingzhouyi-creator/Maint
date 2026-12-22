@@ -6,14 +6,14 @@ use os_abi::constants::{
     KERN_CAP_RIGHT_INVOKE, KERN_CAP_RIGHT_READ, KERN_CAP_RIGHT_WRITE, KERN_OBJ_DISPLAY_SURFACE,
     KERN_OBJ_INPUT_QUEUE, UI_MAX_DIRTY_RECTS,
 };
-use os_abi::display_abi::{DirtyRectV2, DisplaySurfaceGrantV2, SurfaceCommitReqV2};
+use os_abi::display_abi::{DirtyRect, DisplaySurfaceGrant, SurfaceCommitReq};
 use os_abi::error::KernelErrorCode;
 use os_abi::fixed_ring::FixedRing;
-use os_abi::input_abi::{InputQueueGrantV2, KeyEventV2};
+use os_abi::input_abi::{InputQueueGrant, KeyEvent};
 
 use crate::cspace::CapSpace;
 
-const EMPTY_GRANT: DisplaySurfaceGrantV2 = DisplaySurfaceGrantV2 {
+const EMPTY_GRANT: DisplaySurfaceGrant = DisplaySurfaceGrant {
     magic: 0,
     abi_version: 0,
     pixel_format: 0,
@@ -37,7 +37,7 @@ const EMPTY_GRANT: DisplaySurfaceGrantV2 = DisplaySurfaceGrantV2 {
 #[derive(Debug, Clone)]
 pub struct DisplaySurfaceTable<const N: usize = 4> {
     active_mask: u64,
-    grants: [DisplaySurfaceGrantV2; N],
+    grants: [DisplaySurfaceGrant; N],
     committed_frames: [u64; N],
     committed_rects: [u64; N],
 }
@@ -60,7 +60,7 @@ impl<const N: usize> DisplaySurfaceTable<N> {
         }
     }
 
-    pub fn bind_surface(&mut self, grant: DisplaySurfaceGrantV2) -> Result<usize, KernelErrorCode> {
+    pub fn bind_surface(&mut self, grant: DisplaySurfaceGrant) -> Result<usize, KernelErrorCode> {
         grant.validate()?;
         let mut m = self.active_mask;
         while m != 0 {
@@ -87,8 +87,8 @@ impl<const N: usize> DisplaySurfaceTable<N> {
         &mut self,
         cspace: &CapSpace<CAPS>,
         caller_domain_id: u32,
-        req: &SurfaceCommitReqV2,
-    ) -> Result<(DisplaySurfaceGrantV2, usize), KernelErrorCode> {
+        req: &SurfaceCommitReq,
+    ) -> Result<(DisplaySurfaceGrant, usize), KernelErrorCode> {
         let count = usize::from(req.rect_count);
         if count == 0 || count > UI_MAX_DIRTY_RECTS {
             return Err(KernelErrorCode::InvalidLength);
@@ -122,7 +122,7 @@ impl<const N: usize> DisplaySurfaceTable<N> {
         let max_h = grant.height.min(u32::from(u16::MAX)) as u16;
         let mut valid_rects = 0usize;
         for rect in &req.rects[..count] {
-            let clipped: DirtyRectV2 = rect.clip(max_w, max_h);
+            let clipped: DirtyRect = rect.clip(max_w, max_h);
             if !clipped.is_empty() {
                 valid_rects += 1;
             }
@@ -166,8 +166,8 @@ impl<const N: usize> DisplaySurfaceTable<N> {
 /// stale-Enter accidental approvals; memory blueprint D1 #102).
 #[derive(Debug, Clone)]
 pub struct InputFocusRouter<const Q: usize = 64> {
-    grant: Option<InputQueueGrantV2>,
-    queue: FixedRing<KeyEventV2, Q>,
+    grant: Option<InputQueueGrant>,
+    queue: FixedRing<KeyEvent, Q>,
     focus_generation: u64,
     focused_domain_id: u32,
     approval_modal_domain_id: Option<u32>,
@@ -185,7 +185,7 @@ impl<const Q: usize> InputFocusRouter<Q> {
     pub const fn new() -> Self {
         Self {
             grant: None,
-            queue: FixedRing::new_filled(KeyEventV2::empty()),
+            queue: FixedRing::new_filled(KeyEvent::empty()),
             focus_generation: 1,
             focused_domain_id: 0,
             approval_modal_domain_id: None,
@@ -207,7 +207,7 @@ impl<const Q: usize> InputFocusRouter<Q> {
 
     pub fn bind_queue(
         &mut self,
-        grant: InputQueueGrantV2,
+        grant: InputQueueGrant,
         initial_focus_domain: u32,
     ) -> Result<(), KernelErrorCode> {
         grant.validate()?;
@@ -243,7 +243,7 @@ impl<const Q: usize> InputFocusRouter<Q> {
     }
 
     /// Enqueue a hardware-decoded event stamped with the live `focus_generation`.
-    pub fn push_event(&mut self, mut ev: KeyEventV2) -> Result<(), KernelErrorCode> {
+    pub fn push_event(&mut self, mut ev: KeyEvent) -> Result<(), KernelErrorCode> {
         ev.focus_generation = self.focus_generation;
         ev.validate()?;
         if self.queue.push(ev).is_err() {
@@ -260,7 +260,7 @@ impl<const Q: usize> InputFocusRouter<Q> {
         caller_domain_id: u32,
         queue_cap_slot: u32,
         queue_cap_gen: u32,
-        out: &mut [KeyEventV2],
+        out: &mut [KeyEvent],
     ) -> Result<(usize, u64), KernelErrorCode> {
         let _ = cspace.verify_hot_access(
             queue_cap_slot,

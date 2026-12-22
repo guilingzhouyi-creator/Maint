@@ -23,12 +23,12 @@ fn panic_halt(_info: &core::panic::PanicInfo<'_>) -> ! {
 fn main() {
     let mut state = os_sysd_bin::SysdRuntimeState::new();
     assert!(state.init_default().is_ok());
-    let mut reply = os_abi::ConsoleIpcReplyV2::empty();
-    let req = os_abi::ConsoleIpcRequestV2 {
+    let mut reply = os_abi::ConsoleIpcReply::empty();
+    let req = os_abi::ConsoleIpcRequest {
         req_seq: 1,
         domain_id: os_abi::constants::DOMAIN_CONSOLE,
         operation_id: os_abi::constants::OP_CONSOLE_STATUS,
-        ..os_abi::ConsoleIpcRequestV2::empty()
+        ..os_abi::ConsoleIpcRequest::empty()
     };
     let peer = os_abi::operation_abi::AuthenticatedPeer {
         caller_pid: 2,
@@ -42,7 +42,7 @@ fn main() {
     let _ = state.handle_non_t2_request(
         &req,
         peer,
-        os_abi::ConsoleLiveTelemetryV2::default(),
+        os_abi::ConsoleLiveTelemetry::default(),
         10,
         &mut reply,
     );

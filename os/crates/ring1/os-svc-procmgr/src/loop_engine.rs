@@ -1,13 +1,13 @@
 //! Standardized 6-stage Ring 1 Process Manager Execution Loop (`ProcMgrLoop`, `#![no_std]`,
 //! `#![forbid(unsafe_code)]`, zero heap, bounded per-tick work quanta).
 
-use os_abi::async_abi::{AsyncCqeV2, AsyncSqeV2};
+use os_abi::async_abi::{AsyncCqe, AsyncSqe};
 use os_abi::codec::read_u32_le;
 use os_abi::constants::{ABI_FAULT_MAGIC, ABI_VERSION, SVC_MAX_PROCMGR_ACTIONS};
 use os_abi::error::KernelErrorCode;
-use os_abi::ipc::FaultFrameV2;
-use os_abi::procmgr_abi::{DomainTeardownHookPort, HeartbeatFrameV2, ProcControlPort};
-use os_abi::upcall_abi::UpcallRingV2;
+use os_abi::ipc::FaultFrame;
+use os_abi::procmgr_abi::{DomainTeardownHookPort, HeartbeatFrame, ProcControlPort};
+use os_abi::upcall_abi::UpcallRing;
 
 use crate::async_sched::AsyncTaskScheduler;
 use crate::circuit::CircuitState;
@@ -17,9 +17,9 @@ use crate::manager::{ReconcileDirective, SystemProcManager};
 #[derive(Debug, Clone, Copy)]
 pub struct ProcMgrTickInput<'a> {
     pub now_tick: u64,
-    pub heartbeats: &'a [HeartbeatFrameV2],
-    pub faults: &'a [(u32, FaultFrameV2)],
-    pub async_cqes: &'a [AsyncCqeV2],
+    pub heartbeats: &'a [HeartbeatFrame],
+    pub faults: &'a [(u32, FaultFrame)],
+    pub async_cqes: &'a [AsyncCqe],
 }
 
 /// Telemetry summary produced by one bounded `ProcMgrLoop` reconciliation tick.
@@ -77,8 +77,8 @@ impl ProcMgrLoop {
         mgr: &mut SystemProcManager<N>,
         ctrl: &mut C,
         hook: &mut H,
-        upcalls: Option<&mut UpcallRingV2<UPCALL_CAP>>,
-        mut async_pump: Option<(&mut AsyncTaskScheduler<ASYNC_TASKS>, &mut [AsyncSqeV2])>,
+        upcalls: Option<&mut UpcallRing<UPCALL_CAP>>,
+        mut async_pump: Option<(&mut AsyncTaskScheduler<ASYNC_TASKS>, &mut [AsyncSqe])>,
         input: &ProcMgrTickInput<'_>,
     ) -> Result<ProcMgrLoopStats, KernelErrorCode> {
         self.ticks_executed = self.ticks_executed.saturating_add(1);
@@ -87,7 +87,7 @@ impl ProcMgrLoop {
             ..ProcMgrLoopStats::default()
         };
 
-        // P0: Drain Ring 0 upcalls, HeartbeatFrameV2, FaultFrameV2, and Ring 0 AsyncCqeV2 completions.
+        // P0: Drain Ring 0 upcalls, HeartbeatFrame, FaultFrame, and Ring 0 AsyncCqe completions.
         if let Some(ring) = upcalls {
             stats.upcalls_ingested = mgr.ingest_upcalls(ring, ctrl, hook, input.now_tick);
         }
@@ -123,7 +123,7 @@ impl ProcMgrLoop {
             budget -= 1;
             if let Some(u) = mgr.unit(slot) {
                 let dom_id = u.domain_id;
-                let mut timeout_fault = FaultFrameV2 {
+                let mut timeout_fault = FaultFrame {
                     magic: ABI_FAULT_MAGIC,
                     abi_version: ABI_VERSION,
                     fault_code: KernelErrorCode::Overrun.as_u16(),

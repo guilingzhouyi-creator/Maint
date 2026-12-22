@@ -7,18 +7,18 @@ use os_abi::driver_loop::{
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::fixed_ring::FixedRing;
-use os_abi::input_abi::{InputQueueGrantV2, KeyEventV2};
-use os_abi::procmgr_abi::HeartbeatFrameV2;
+use os_abi::input_abi::{InputQueueGrant, KeyEvent};
+use os_abi::procmgr_abi::HeartbeatFrame;
 
 use crate::scancode_fsm::ScancodeSet1Fsm;
 
 /// CPL3 Input Driver Domain Loop Host aligned 1:1 with `DriverDomainLoop` `D0..=D5`.
 #[derive(Debug, Clone)]
 pub struct InputDriverHost<const Q: usize = UI_INPUT_RING_CAPACITY> {
-    grant: Option<InputQueueGrantV2>,
+    grant: Option<InputQueueGrant>,
     ctrl: DriverHostControlState,
     raw_bytes: FixedRing<u8, Q>,
-    events_out: FixedRing<KeyEventV2, Q>,
+    events_out: FixedRing<KeyEvent, Q>,
     fsm: ScancodeSet1Fsm,
     focus_generation: u64,
     in_flight_raw: u16,
@@ -39,7 +39,7 @@ impl<const Q: usize> InputDriverHost<Q> {
             grant: None,
             ctrl: DriverHostControlState::new(),
             raw_bytes: FixedRing::new_filled(0),
-            events_out: FixedRing::new_filled(KeyEventV2::empty()),
+            events_out: FixedRing::new_filled(KeyEvent::empty()),
             fsm: ScancodeSet1Fsm::new(),
             focus_generation: 1,
             in_flight_raw: 0,
@@ -48,7 +48,7 @@ impl<const Q: usize> InputDriverHost<Q> {
         }
     }
 
-    pub fn attach_queue_grant(&mut self, grant: InputQueueGrantV2) -> Result<(), KernelErrorCode> {
+    pub fn attach_queue_grant(&mut self, grant: InputQueueGrant) -> Result<(), KernelErrorCode> {
         grant.validate()?;
         self.focus_generation = grant.focus_generation.max(1);
         self.grant = Some(grant);
@@ -75,7 +75,7 @@ impl<const Q: usize> InputDriverHost<Q> {
     }
 
     #[must_use]
-    pub fn pop_key_event(&mut self) -> Option<KeyEventV2> {
+    pub fn pop_key_event(&mut self) -> Option<KeyEvent> {
         self.events_out.pop()
     }
 
@@ -95,7 +95,7 @@ impl<const Q: usize> InputDriverHost<Q> {
     }
 
     #[must_use]
-    pub const fn last_heartbeat(&self) -> Option<HeartbeatFrameV2> {
+    pub const fn last_heartbeat(&self) -> Option<HeartbeatFrame> {
         self.ctrl.last_heartbeat()
     }
 }
@@ -160,7 +160,7 @@ impl<const Q: usize> DriverHostPort for InputDriverHost<Q> {
         self.in_flight_raw = 0;
     }
 
-    fn emit_heartbeat(&mut self, frame: HeartbeatFrameV2) {
+    fn emit_heartbeat(&mut self, frame: HeartbeatFrame) {
         self.ctrl.emit_heartbeat(frame);
     }
 

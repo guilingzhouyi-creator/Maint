@@ -10,12 +10,12 @@ use os_abi::constants::{
     IDL_MSG_FLAG_REQUEST, KERN_CAP_RIGHT_ALL, KEY_ENTER, SVC_TIER_MAX, UI_COLOR_BG, UI_COLOR_FG,
     UI_PIXEL_FMT_BGRX8888,
 };
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::display_abi::DirtyRect;
 use os_abi::idl::{
-    IdlCellV2, IdlColumnDescV2, IdlMessageHeaderV2, IdlOpContractV2, IdlPrimitiveType,
-    IdlResultTableV2, IdlWireReader, IdlWireWriter,
+    IdlCell, IdlColumnDesc, IdlMessageHeader, IdlOpContract, IdlPrimitiveType, IdlResultTable,
+    IdlWireReader, IdlWireWriter,
 };
-use os_abi::input_abi::{KeyActionV2, KeyCodeV2, KeyEventV2, KeyModifiersV2};
+use os_abi::input_abi::{KeyAction, KeyCode, KeyEvent, KeyModifiers};
 use os_abi::native_bus::ApprovalAuthority;
 use os_alloc::{ArenaTag, BoundedMockTreasury, ShardedSlabCore};
 use os_console::ConsoleScreenModel;
@@ -34,7 +34,7 @@ pub fn append_cpl3_idl_alloc_benchmarks(out: &mut Vec<MetricSample>) -> Result<(
     // 57. Native OS IDL binary wire v2 encode + CRC32C seal + decode roundtrip
     let mut wire_buf = [0u8; 128];
     out.push(measure_7_rounds(
-        "idl_wire_encode_decode_v2",
+        "idl_wire_encode_decode",
         200_000,
         120.0,
         |iters| {
@@ -47,7 +47,7 @@ pub fn append_cpl3_idl_alloc_benchmarks(out: &mut Vec<MetricSample>) -> Result<(
                         .is_ok()
                 {
                     let len = w.bytes_written();
-                    let hdr = IdlMessageHeaderV2 {
+                    let hdr = IdlMessageHeader {
                         magic: 0,
                         abi_version: 0,
                         flags: IDL_MSG_FLAG_REQUEST,
@@ -76,8 +76,8 @@ pub fn append_cpl3_idl_alloc_benchmarks(out: &mut Vec<MetricSample>) -> Result<(
     ));
 
     // 58. Ring 1 IdlSchemaRegistry capability-scoped prefix discovery
-    let reg = IdlSchemaRegistry::<32>::with_builtins().map_err(|e| format!("idl reg: {e:?}"))?;
-    let mut disc_out = [IdlOpContractV2::empty(); 16];
+    let reg = IdlSchemaRegistry::<48>::with_builtins().map_err(|e| format!("idl reg: {e:?}"))?;
+    let mut disc_out = [IdlOpContract::empty(); 16];
     out.push(measure_7_rounds(
         "idl_registry_discover_scoped",
         200_000,
@@ -230,7 +230,7 @@ pub fn append_cpl3_idl_alloc_benchmarks(out: &mut Vec<MetricSample>) -> Result<(
 
     // 62. Isolated display driver DamageCoalescer<16> coalescing 16 adjacent glyph rects
     let mut coalescer = DamageCoalescer::<16>::new(1024, 768);
-    let mut drained = [DirtyRectV2::default(); 16];
+    let mut drained = [DirtyRect::default(); 16];
     out.push(measure_7_rounds(
         "drv_display_dirty_rect_coalesce_16",
         100_000,
@@ -239,7 +239,7 @@ pub fn append_cpl3_idl_alloc_benchmarks(out: &mut Vec<MetricSample>) -> Result<(
             let (mut ok, mut err) = (0u64, 0u64);
             for _ in 0..iters {
                 for g in 0..16u16 {
-                    coalescer.push(black_box(DirtyRectV2 {
+                    coalescer.push(black_box(DirtyRect {
                         x: g * 8,
                         y: 32,
                         width: 8,
@@ -267,7 +267,7 @@ pub fn append_cpl3_idl_alloc_benchmarks(out: &mut Vec<MetricSample>) -> Result<(
             _stride_px: usize,
             _width_px: usize,
             _height_px: usize,
-            rects: &[DirtyRectV2],
+            rects: &[DirtyRect],
         ) -> Result<usize, os_abi::error::KernelErrorCode> {
             Ok(rects.len())
         }
@@ -277,8 +277,8 @@ pub fn append_cpl3_idl_alloc_benchmarks(out: &mut Vec<MetricSample>) -> Result<(
     let mut surf = ShadowFramebuffer::new(&mut fb_ram, 256, 32, 256, UI_PIXEL_FMT_BGRX8888)
         .map_err(|e| format!("shadow surf: {e:?}"))?;
     let mut sink = NoopBlitSink;
-    let fg_px = os_abi::display_geom::encode_pixel_v2(UI_COLOR_FG, UI_PIXEL_FMT_BGRX8888);
-    let bg_px = os_abi::display_geom::encode_pixel_v2(UI_COLOR_BG, UI_PIXEL_FMT_BGRX8888);
+    let fg_px = os_abi::display_geom::encode_pixel(UI_COLOR_FG, UI_PIXEL_FMT_BGRX8888);
+    let bg_px = os_abi::display_geom::encode_pixel(UI_COLOR_BG, UI_PIXEL_FMT_BGRX8888);
     out.push(measure_7_rounds(
         "drv_display_glyph_8x16_raster_line",
         20_000,
@@ -303,7 +303,7 @@ pub fn append_cpl3_idl_alloc_benchmarks(out: &mut Vec<MetricSample>) -> Result<(
                     drawn += 1;
                 }
                 surf.blit_pixel_rect(
-                    DirtyRectV2 {
+                    DirtyRect {
                         x: 0,
                         y: 0,
                         width: 256,
@@ -356,14 +356,14 @@ pub fn append_cpl3_idl_alloc_benchmarks(out: &mut Vec<MetricSample>) -> Result<(
         },
     ));
 
-    // 65. Ring 2 console dynamic IDL parse + structured IdlResultTableV2 render
-    let mut cat65 = CatalogProjectionView::<32>::new();
+    // 65. Ring 2 console dynamic IDL parse + structured IdlResultTable render
+    let mut cat65 = CatalogProjectionView::<48>::new();
     let _ = project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut cat65);
     let mut screen = ConsoleScreenModel::<80, 24>::new();
-    let mut tbl = IdlResultTableV2::new("BENCH");
-    let _ = tbl.add_column(IdlColumnDescV2::new("OP", 20));
-    let _ = tbl.add_column(IdlColumnDescV2::new("TIER", 6));
-    let _ = tbl.push_row(&[IdlCellV2::text("storage.cache.plan"), IdlCellV2::U64(1)]);
+    let mut tbl = IdlResultTable::new("BENCH");
+    let _ = tbl.add_column(IdlColumnDesc::new("OP", 20));
+    let _ = tbl.add_column(IdlColumnDesc::new("TIER", 6));
+    let _ = tbl.push_row(&[IdlCell::text("storage.cache.plan"), IdlCell::U64(1)]);
     let mut cmd_wire = [0u8; 128];
     out.push(measure_7_rounds(
         "console_idl_parse_and_render_table",
@@ -411,26 +411,26 @@ pub fn append_cpl3_idl_alloc_benchmarks(out: &mut Vec<MetricSample>) -> Result<(
             for _ in 0..iters {
                 fgen += 1;
                 if overlay.open(prompt, fgen, 100).is_ok() {
-                    let stale = KeyEventV2::new(
-                        KeyCodeV2(KEY_ENTER),
-                        KeyActionV2::Press,
-                        KeyModifiersV2(0),
+                    let stale = KeyEvent::new(
+                        KeyCode(KEY_ENTER),
+                        KeyAction::Press,
+                        KeyModifiers(0),
                         u32::from(b'\n'),
                         fgen - 1,
                         500,
                     );
-                    let enter_same = KeyEventV2::new(
-                        KeyCodeV2(KEY_ENTER),
-                        KeyActionV2::Press,
-                        KeyModifiersV2(0),
+                    let enter_same = KeyEvent::new(
+                        KeyCode(KEY_ENTER),
+                        KeyAction::Press,
+                        KeyModifiers(0),
                         u32::from(b'\n'),
                         fgen,
                         500,
                     );
-                    let approve_a = KeyEventV2::new(
-                        KeyCodeV2(30),
-                        KeyActionV2::Press,
-                        KeyModifiersV2(0),
+                    let approve_a = KeyEvent::new(
+                        KeyCode(30),
+                        KeyAction::Press,
+                        KeyModifiers(0),
                         u32::from(b'a'),
                         fgen,
                         500,

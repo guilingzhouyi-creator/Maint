@@ -2,25 +2,25 @@
 //! rasterizer (`TrustedColorPipeline`, `#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
 
 use os_abi::color_abi::{
-    ClientColorResolver, ClientPaletteV2, ColorIsolationContract, ConsoleThemePreset,
-    TrustedColorSlot, TrustedPaletteV2, dim_pixel_half,
+    ClientColorResolver, ClientPalette, ColorIsolationContract, ConsoleThemePreset,
+    TrustedColorSlot, TrustedPalette, dim_pixel_half,
 };
 use os_abi::constants::UI_GLYPH_HEIGHT_PX;
-use os_abi::display_abi::DirtyRectV2;
-use os_abi::display_geom::encode_pixel_v2;
+use os_abi::display_abi::DirtyRect;
+use os_abi::display_geom::encode_pixel;
 use os_abi::stream_abi::RenderWatchdogState;
 use os_gfx_raster::{client_palette_by_preset, draw_ascii_clipped, trusted_palette_by_preset};
 
 /// Ring 1 color-isolation & trusted surface pipeline.
 ///
-/// Enforces physical separation between Ring 2 [`ClientPaletteV2`] (`0..=20`) and Ring 1
-/// [`TrustedPaletteV2`] (`240..=246`), dims Layer 0 backdrop by 50% when Layer 2 opens,
+/// Enforces physical separation between Ring 2 [`ClientPalette`] (`0..=20`) and Ring 1
+/// [`TrustedPalette`] (`240..=246`), dims Layer 0 backdrop by 50% when Layer 2 opens,
 /// and renders governance watchdog recovery banners strictly in trusted slots.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TrustedColorPipeline {
     preset: ConsoleThemePreset,
-    client: ClientPaletteV2,
-    trusted: TrustedPaletteV2,
+    client: ClientPalette,
+    trusted: TrustedPalette,
     veil_applications: u64,
     watchdog_banners_drawn: u64,
 }
@@ -35,8 +35,8 @@ impl TrustedColorPipeline {
     /// All-zero sentinel for `SHT_NOBITS` `.bss` placement; call [`Self::set_preset`] before use.
     pub const ZERO: Self = Self {
         preset: ConsoleThemePreset::SlateDark,
-        client: ClientPaletteV2::ZERO,
-        trusted: TrustedPaletteV2::ZERO,
+        client: ClientPalette::ZERO,
+        trusted: TrustedPalette::ZERO,
         veil_applications: 0,
         watchdog_banners_drawn: 0,
     };
@@ -67,12 +67,12 @@ impl TrustedColorPipeline {
     }
 
     #[must_use]
-    pub const fn client_palette(&self) -> ClientPaletteV2 {
+    pub const fn client_palette(&self) -> ClientPalette {
         self.client
     }
 
     #[must_use]
-    pub const fn trusted_palette(&self) -> TrustedPaletteV2 {
+    pub const fn trusted_palette(&self) -> TrustedPalette {
         self.trusted
     }
 
@@ -101,7 +101,7 @@ impl TrustedColorPipeline {
         fb_stride: usize,
         fb_w: u16,
         fb_h: u16,
-        exclude_card: DirtyRectV2,
+        exclude_card: DirtyRect,
     ) -> u64 {
         let w = usize::from(fb_w);
         let h = usize::from(fb_h);
@@ -142,7 +142,7 @@ impl TrustedColorPipeline {
         dimmed
     }
 
-    /// Paint a Ring 1-only Layer 2 governance render-watchdog status banner using [`TrustedPaletteV2`].
+    /// Paint a Ring 1-only Layer 2 governance render-watchdog status banner using [`TrustedPalette`].
     pub fn rasterize_watchdog_banner(
         &mut self,
         pixels: &mut [u32],
@@ -150,14 +150,14 @@ impl TrustedColorPipeline {
         fb_w: u16,
         pixel_format: u16,
         state: RenderWatchdogState,
-    ) -> DirtyRectV2 {
+    ) -> DirtyRect {
         let w = usize::from(fb_w);
         let banner_h = usize::from(UI_GLYPH_HEIGHT_PX) + 4;
         if w < 16 || fb_stride < w {
-            return DirtyRectV2::default();
+            return DirtyRect::default();
         }
         let (bg_slot, text) = match state {
-            RenderWatchdogState::Healthy => return DirtyRectV2::default(),
+            RenderWatchdogState::Healthy => return DirtyRect::default(),
             RenderWatchdogState::L1Throttled => (
                 TrustedColorSlot::WatchdogBannerBg,
                 "[RING1 WATCHDOG L1] STREAM THROTTLED + RESYNC",
@@ -171,8 +171,8 @@ impl TrustedColorPipeline {
                 "[RING1 WATCHDOG L3] TERMINAL RESTARTED -> SESSION PRESERVED",
             ),
         };
-        let bg = encode_pixel_v2(self.trusted.color(bg_slot), pixel_format);
-        let fg = encode_pixel_v2(
+        let bg = encode_pixel(self.trusted.color(bg_slot), pixel_format);
+        let fg = encode_pixel(
             self.trusted.color(TrustedColorSlot::WatchdogBannerFg),
             pixel_format,
         );
@@ -184,7 +184,7 @@ impl TrustedColorPipeline {
         }
         draw_ascii_clipped(pixels, fb_stride, 8, 2, w.saturating_sub(8), text, fg, bg);
         self.watchdog_banners_drawn = self.watchdog_banners_drawn.saturating_add(1);
-        DirtyRectV2 {
+        DirtyRect {
             x: 0,
             y: 0,
             width: fb_w,

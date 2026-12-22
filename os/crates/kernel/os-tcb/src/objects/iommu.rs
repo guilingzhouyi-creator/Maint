@@ -4,7 +4,7 @@
 use os_abi::arch_port::{ArchPort, FrameId, IommuDomainId, PagePerms};
 use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::constants::ABI_PAGE_BYTES;
-use os_abi::dma_nvme::IommuMapDescV2;
+use os_abi::dma_nvme::IommuMapDesc;
 use os_abi::error::KernelErrorCode;
 
 use super::vspace::{BatchUnmapReport, MapState};
@@ -153,7 +153,7 @@ impl<P: ArchPort, const MAX_MAPS: usize> IommuDomain<P, MAX_MAPS> {
         false
     }
 
-    fn map_inner(&mut self, desc: &IommuMapDescV2) -> Result<(), KernelErrorCode> {
+    fn map_inner(&mut self, desc: &IommuMapDesc) -> Result<(), KernelErrorCode> {
         desc.validate()?;
         // Thunderclap (NDSS '19): strictly enforce 4 KiB IOVA and length page granularity.
         if desc.iova == 0
@@ -195,7 +195,7 @@ impl<P: ArchPort, const MAX_MAPS: usize> IommuDomain<P, MAX_MAPS> {
 
     /// Map a DMA window after validating the ABI descriptor, 4 KiB page alignment, and W^X /
     /// overlap checks. Fails closed if the domain is already locked to an ACS isolation group.
-    pub fn map(&mut self, desc: &IommuMapDescV2) -> Result<(), KernelErrorCode> {
+    pub fn map(&mut self, desc: &IommuMapDesc) -> Result<(), KernelErrorCode> {
         if self.acs_group_id != 0 {
             return Err(KernelErrorCode::PermissionDenied);
         }
@@ -205,7 +205,7 @@ impl<P: ArchPort, const MAX_MAPS: usize> IommuDomain<P, MAX_MAPS> {
     /// Map a DMA window verifying the device belongs to this domain's PCIe ACS isolation group.
     pub fn map_with_acs_group(
         &mut self,
-        desc: &IommuMapDescV2,
+        desc: &IommuMapDesc,
         device_acs_group_id: u16,
     ) -> Result<(), KernelErrorCode> {
         self.bind_acs_group(device_acs_group_id)?;

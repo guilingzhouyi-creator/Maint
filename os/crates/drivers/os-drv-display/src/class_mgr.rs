@@ -7,18 +7,18 @@ use os_abi::constants::{
     VIRTIO_SPEC_DEV_GPU, VIRTIO_SPEC_PCI_VENDOR_ID,
 };
 use os_abi::device_abi::{
-    DeviceDescV2, DriverBindPlanV2, DriverClassId, DriverClassManagerPort, DriverMatchRuleV2,
+    DeviceDesc, DriverBindPlan, DriverClassId, DriverClassManagerPort, DriverMatchRule,
 };
 use os_abi::driver_ports::{BoundDeviceTable, ClassBindProfile, DriverIdAllocator};
 use os_abi::error::KernelErrorCode;
-use os_abi::service_channel::ServiceChannelDescV2;
+use os_abi::service_channel::ServiceChannelDesc;
 use os_abi::thread_abi::TaskPlacementClass;
 
 /// Declarative match rules for UEFI GOP linear framebuffers and PCIe VirtIO-GPU devices.
 #[must_use]
-pub const fn default_display_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 2] {
+pub const fn default_display_match_rules(image_hash_prefix: u64) -> [DriverMatchRule; 2] {
     [
-        DriverMatchRuleV2 {
+        DriverMatchRule {
             rule_id: 4001,
             class_id: DRV_CLASS_DISPLAY,
             bus_kind: BUS_KIND_PCIE_ECAM,
@@ -29,10 +29,10 @@ pub const fn default_display_match_rules(image_hash_prefix: u64) -> [DriverMatch
             priority: 120,
             max_dma_budget_mb: 32,
             service_id_hint: 1100,
-            ..DriverMatchRuleV2::empty()
+            ..DriverMatchRule::empty()
         }
         .seal(),
-        DriverMatchRuleV2 {
+        DriverMatchRule {
             rule_id: 4002,
             class_id: DRV_CLASS_DISPLAY,
             bus_kind: BUS_KIND_FIRMWARE_TABLE,
@@ -42,7 +42,7 @@ pub const fn default_display_match_rules(image_hash_prefix: u64) -> [DriverMatch
             priority: 100,
             max_dma_budget_mb: 32,
             service_id_hint: 1101,
-            ..DriverMatchRuleV2::empty()
+            ..DriverMatchRule::empty()
         }
         .seal(),
     ]
@@ -85,7 +85,7 @@ impl<const MAX_DEVS: usize> DisplayClassManager<MAX_DEVS> {
     }
 
     #[must_use]
-    pub fn channel_for(&self, device_uid: u32) -> Option<(u16, GenHandle, ServiceChannelDescV2)> {
+    pub fn channel_for(&self, device_uid: u32) -> Option<(u16, GenHandle, ServiceChannelDesc)> {
         self.bound.get(device_uid)
     }
 }
@@ -110,9 +110,9 @@ impl<const MAX_DEVS: usize> DriverClassManagerPort for DisplayClassManager<MAX_D
 
     fn build_bind_plan(
         &mut self,
-        dev: &DeviceDescV2,
-        rule: &DriverMatchRuleV2,
-    ) -> Result<DriverBindPlanV2, KernelErrorCode> {
+        dev: &DeviceDesc,
+        rule: &DriverMatchRule,
+    ) -> Result<DriverBindPlan, KernelErrorCode> {
         self.id_alloc
             .build_standard_bind_plan(&DISPLAY_BIND_PROFILE, dev, rule, 0)
     }
@@ -121,7 +121,7 @@ impl<const MAX_DEVS: usize> DriverClassManagerPort for DisplayClassManager<MAX_D
         &mut self,
         device_uid: u32,
         proc_handle: GenHandle,
-        channel: ServiceChannelDescV2,
+        channel: ServiceChannelDesc,
     ) -> Result<(), KernelErrorCode> {
         let _ = self.bound.bind(device_uid, proc_handle, channel, 1)?;
         Ok(())

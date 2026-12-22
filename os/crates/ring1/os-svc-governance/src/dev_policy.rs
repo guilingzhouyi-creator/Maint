@@ -11,7 +11,7 @@ use os_abi::constants::{
 };
 use os_abi::device_abi::{BusKind, DeviceAdmissionPort, DriverClassId};
 use os_abi::error::KernelErrorCode;
-use os_abi::procmgr_abi::{DeviceAdmissionReqV2, DeviceAdmissionVerdictV2};
+use os_abi::procmgr_abi::{DeviceAdmissionReq, DeviceAdmissionVerdict};
 
 /// Deterministic rejection reason codes sourced directly from `os_abi::constants::device`.
 pub const DENY_REASON_NONE: u8 = SVC_DENY_REASON_NONE;
@@ -50,7 +50,7 @@ pub struct DeviceClassPolicyRule {
     pub allow_dma: bool,
     pub allow_pasid: bool,
     pub max_dma_mb: u16,
-    /// If non-zero, requires exact match against `DeviceAdmissionReqV2::driver_image_hash_prefix`.
+    /// If non-zero, requires exact match against `DeviceAdmissionReq::driver_image_hash_prefix`.
     pub required_image_hash_prefix: u64,
 }
 
@@ -149,7 +149,7 @@ impl<const RULES: usize> DevicePolicyAdmission<RULES> {
         deny_reason: u8,
         approved_dma_mb: u16,
         approved_pasid: bool,
-    ) -> DeviceAdmissionVerdictV2 {
+    ) -> DeviceAdmissionVerdict {
         let seq = self.next_audit_seq;
         self.next_audit_seq = self.next_audit_seq.saturating_add(1);
         if admitted {
@@ -157,7 +157,7 @@ impl<const RULES: usize> DevicePolicyAdmission<RULES> {
         } else {
             self.denied_count = self.denied_count.saturating_add(1);
         }
-        DeviceAdmissionVerdictV2 {
+        DeviceAdmissionVerdict {
             device_uid,
             admitted: u8::from(admitted),
             deny_reason,
@@ -165,7 +165,7 @@ impl<const RULES: usize> DevicePolicyAdmission<RULES> {
             approved_dma_mb,
             approved_pasid_flag: u8::from(approved_pasid),
             audit_seq: seq,
-            ..DeviceAdmissionVerdictV2::default()
+            ..DeviceAdmissionVerdict::default()
         }
         .seal()
     }
@@ -174,8 +174,8 @@ impl<const RULES: usize> DevicePolicyAdmission<RULES> {
 impl<const RULES: usize> DeviceAdmissionPort for DevicePolicyAdmission<RULES> {
     fn evaluate_device_admission(
         &mut self,
-        req: &DeviceAdmissionReqV2,
-    ) -> Result<DeviceAdmissionVerdictV2, KernelErrorCode> {
+        req: &DeviceAdmissionReq,
+    ) -> Result<DeviceAdmissionVerdict, KernelErrorCode> {
         req.validate()?;
         if req.policy_epoch < self.policy_epoch {
             return Ok(self.make_verdict(

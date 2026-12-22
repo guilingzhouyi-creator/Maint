@@ -2,7 +2,7 @@
 //! `audit_page_tables_strict` security verifier, and `BootChainVerifier`.
 
 use os_abi::arch_port::PagePerms;
-use os_abi::boot::MemoryMapEntryV2;
+use os_abi::boot::MemoryMapEntry;
 use os_abi::boot_handoff::{ELF_PF_R, ELF_PF_W, ELF_PF_X};
 use os_abi::constants::{
     KERN_MEM_TYPE_USABLE, KERN_PAGE_PERM_EXEC, KERN_PAGE_PERM_READ, KERN_PAGE_PERM_WRITE,
@@ -258,7 +258,7 @@ fn boot_chain_verifier_validates_sha256_anti_rollback_and_seals_descriptors() {
         boot_attempts_left: 2,
         marked_good: true,
     };
-    let mut e0 = MemoryMapEntryV2 {
+    let mut e0 = MemoryMapEntry {
         base_phys: 0x0010_0000,
         len_bytes: 0x0400_0000,
         mem_type: KERN_MEM_TYPE_USABLE,

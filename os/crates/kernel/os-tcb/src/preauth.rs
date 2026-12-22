@@ -2,7 +2,7 @@
 //!
 //! - **Control Plane** (`preauth_ctrl.rs`): `open_lane`, `refill_lane_quota`, `revoke_lane`,
 //!   `revoke_domain_lanes`.
-//! - **Data Plane (`execute_preauth_batch`)**: executes up to 64 `BatchSqeV2` entries in one Ring 0
+//! - **Data Plane (`execute_preauth_batch`)**: executes up to 64 `BatchSqe` entries in one Ring 0
 //!   entry with 1× `O(1)` epoch/generation + live CNode capability check, 1× bulk budget deduction,
 //!   optional O(1) `FixedBufTable` resolution, and Path 0B (0-hash) / Path 1B (single-pass CQE
 //!   batch-id + single folded SipHash-128 audit entry).
@@ -12,7 +12,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use os_abi::arch_port::ArchPort;
 use os_abi::batch_ipc::{
-    BatchCqeV2, BatchSqeV2, KERN_BATCH_SQE_FLAG_ALL, KERN_BATCH_SQE_FLAG_FIXED_BUF,
+    BatchCqe, BatchSqe, KERN_BATCH_SQE_FLAG_ALL, KERN_BATCH_SQE_FLAG_FIXED_BUF,
     KERN_BATCH_SQE_FLAG_MUTATING, KERN_BATCH_SQE_FLAG_WRITE_BUF, KERN_MAX_BATCH_OPS,
 };
 use os_abi::bitset_pool::valid_mask_u64;
@@ -28,7 +28,7 @@ use crate::state::{AuditRecordInput, KernelState};
 
 #[inline(always)]
 fn resolve_sqe_buf<const B: usize>(
-    sqe: &BatchSqeV2,
+    sqe: &BatchSqe,
     allow_fb: bool,
     owner_domain_id: u32,
     fixed_bufs: Option<&FixedBufTable<B>>,
@@ -118,12 +118,12 @@ impl<const MAX_LANES: usize> PreAuthLaneTable<MAX_LANES> {
         &mut self,
         state: &mut KernelState<P, C, A, Q>,
         handle: PreAuthHandle,
-        sqes: &[BatchSqeV2],
+        sqes: &[BatchSqe],
         fixed_bufs: Option<&FixedBufTable<B>>,
-        cqes_out: &mut [BatchCqeV2],
+        cqes_out: &mut [BatchCqe],
         mut exec_fn: impl FnMut(
             &HotPreAuthLane,
-            &BatchSqeV2,
+            &BatchSqe,
             Option<u64>,
         ) -> Result<[u64; 2], KernelErrorCode>,
     ) -> Result<PreAuthBatchSummary, KernelErrorCode> {
@@ -207,18 +207,18 @@ impl<const MAX_LANES: usize> PreAuthLaneTable<MAX_LANES> {
                     match resolve_sqe_buf(sqe, allow_fb, lane_snap.owner_domain_id, fixed_bufs) {
                         Ok(va) => va,
                         Err(err) => {
-                            *cqe_slot = BatchCqeV2::err(sqe.request_id, err);
+                            *cqe_slot = BatchCqe::err(sqe.request_id, err);
                             failed += 1;
                             continue;
                         }
                     };
                 match exec_fn(&lane_snap, sqe, resolved_va) {
                     Ok(res) => {
-                        *cqe_slot = BatchCqeV2::ok(sqe.request_id, 0, res);
+                        *cqe_slot = BatchCqe::ok(sqe.request_id, 0, res);
                         succeeded += 1;
                     }
                     Err(err) => {
-                        *cqe_slot = BatchCqeV2::err(sqe.request_id, err);
+                        *cqe_slot = BatchCqe::err(sqe.request_id, err);
                         let _ = state.audit_reject_raw(
                             lane_snap.domain_id,
                             sqe.operation_id,
@@ -258,14 +258,14 @@ impl<const MAX_LANES: usize> PreAuthLaneTable<MAX_LANES> {
                     match resolve_sqe_buf(sqe, allow_fb, lane_snap.owner_domain_id, fixed_bufs) {
                         Ok(va) => va,
                         Err(err) => {
-                            *cqe_slot = BatchCqeV2::err(sqe.request_id, err);
+                            *cqe_slot = BatchCqe::err(sqe.request_id, err);
                             failed += 1;
                             continue;
                         }
                     };
                 match exec_fn(&lane_snap, sqe, resolved_va) {
                     Ok(res) => {
-                        *cqe_slot = BatchCqeV2::ok(sqe.request_id, predicted_batch_id, res);
+                        *cqe_slot = BatchCqe::ok(sqe.request_id, predicted_batch_id, res);
                         succeeded += 1;
                         mut_ok += 1;
                         last_mut_op = sqe.operation_id;
@@ -278,7 +278,7 @@ impl<const MAX_LANES: usize> PreAuthLaneTable<MAX_LANES> {
                         fold_b = fold_b.rotate_left(11) ^ sqe.words[0] ^ res[0];
                     }
                     Err(err) => {
-                        *cqe_slot = BatchCqeV2::err(sqe.request_id, err);
+                        *cqe_slot = BatchCqe::err(sqe.request_id, err);
                         let _ = state.audit_reject_raw(
                             lane_snap.domain_id,
                             sqe.operation_id,
@@ -294,14 +294,14 @@ impl<const MAX_LANES: usize> PreAuthLaneTable<MAX_LANES> {
         } else {
             for (sqe, cqe_slot) in sqes.iter().zip(cqes_slice.iter_mut()) {
                 if let Err(err) = sqe.validate() {
-                    *cqe_slot = BatchCqeV2::err(sqe.request_id, err);
+                    *cqe_slot = BatchCqe::err(sqe.request_id, err);
                     failed += 1;
                     continue;
                 }
                 let is_mut = sqe.is_mutating();
                 let charge = u64::from(sqe.buf_len);
                 if is_mut && bytes_used.saturating_add(charge) > lane_snap.remaining_bytes {
-                    *cqe_slot = BatchCqeV2::err(sqe.request_id, KernelErrorCode::BudgetExhausted);
+                    *cqe_slot = BatchCqe::err(sqe.request_id, KernelErrorCode::BudgetExhausted);
                     let _ = state.audit_reject_raw(
                         lane_snap.domain_id,
                         sqe.operation_id,
@@ -317,14 +317,14 @@ impl<const MAX_LANES: usize> PreAuthLaneTable<MAX_LANES> {
                     match resolve_sqe_buf(sqe, allow_fb, lane_snap.owner_domain_id, fixed_bufs) {
                         Ok(va) => va,
                         Err(err) => {
-                            *cqe_slot = BatchCqeV2::err(sqe.request_id, err);
+                            *cqe_slot = BatchCqe::err(sqe.request_id, err);
                             failed += 1;
                             continue;
                         }
                     };
                 match exec_fn(&lane_snap, sqe, resolved_va) {
                     Ok(res) => {
-                        *cqe_slot = BatchCqeV2::ok(sqe.request_id, 0, res);
+                        *cqe_slot = BatchCqe::ok(sqe.request_id, 0, res);
                         succeeded += 1;
                         if is_mut {
                             mut_ok += 1;
@@ -338,7 +338,7 @@ impl<const MAX_LANES: usize> PreAuthLaneTable<MAX_LANES> {
                         }
                     }
                     Err(err) => {
-                        *cqe_slot = BatchCqeV2::err(sqe.request_id, err);
+                        *cqe_slot = BatchCqe::err(sqe.request_id, err);
                         let _ = state.audit_reject_raw(
                             lane_snap.domain_id,
                             sqe.operation_id,

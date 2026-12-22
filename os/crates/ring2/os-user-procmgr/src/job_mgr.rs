@@ -1,13 +1,13 @@
 //! Ring 2 User Process, Foreground/Background Job & Plan 9 Pipeline Job-Group Manager
 //! (`UserProcessManager<N>`, `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, hot/cold SoA).
 //!
-//! Strictly prevents Ring 2 user jobs from escalating beyond their `UserSessionScopeV2` envelope
+//! Strictly prevents Ring 2 user jobs from escalating beyond their `UserSessionScope` envelope
 //! or directly mutating Ring 1 system/driver domains (`1..=DOMAIN_SYSTEM_CEILING`).
 
 use os_abi::bitset_pool::valid_mask_u64;
 use os_abi::constants::{DOMAIN_SYSTEM_CEILING, SVC_MAX_USER_JOBS, SVC_MAX_USER_SESSIONS};
 use os_abi::error::KernelErrorCode;
-use os_abi::pipeline_abi::{UserJobStateV2, UserSessionScopeV2};
+use os_abi::pipeline_abi::{UserJobState, UserSessionScope};
 use os_abi::utf8::floor_char_boundary;
 
 use crate::eviction::{EvictSource, InactiveEvictionTracker};
@@ -120,10 +120,7 @@ impl<const JOBS: usize, const SESSIONS: usize> UserProcessManager<JOBS, SESSIONS
         &self.sessions
     }
 
-    pub fn register_session(
-        &mut self,
-        scope: UserSessionScopeV2,
-    ) -> Result<usize, KernelErrorCode> {
+    pub fn register_session(&mut self, scope: UserSessionScope) -> Result<usize, KernelErrorCode> {
         self.sessions.register_session(scope)
     }
 
@@ -266,9 +263,9 @@ impl<const JOBS: usize, const SESSIONS: usize> UserProcessManager<JOBS, SESSIONS
         rec.kind = spec.kind;
         rec.policy_flags = effective_flags;
         rec.state = if spec.foreground {
-            UserJobStateV2::RunningForeground
+            UserJobState::RunningForeground
         } else {
-            UserJobStateV2::RunningBackground
+            UserJobState::RunningBackground
         };
         rec.target_user_domain = spec.target_user_domain;
         rec.requested_tier = spec.requested_tier;
@@ -277,12 +274,24 @@ impl<const JOBS: usize, const SESSIONS: usize> UserProcessManager<JOBS, SESSIONS
         rec.started_tick = now_tick;
         rec.finished_tick = 0;
         rec.exit_code = 0;
+        rec.receipt_id = 0;
+        rec.completed_stages = 0;
         let lb = spec.label.as_bytes();
-        let ln = floor_char_boundary(lb, 32);
+        let ln = floor_char_boundary(lb, rec.label.len());
+        rec.label.fill(0);
         rec.label[..ln].copy_from_slice(&lb[..ln]);
         rec.label_len = ln as u8;
         self.total_spawned = self.total_spawned.saturating_add(1);
         Ok(job_id)
+    }
+
+    /// Attach Ring 1's `OperationReceiptLedger` `receipt_id` to an existing Ring 2 job.
+    pub fn bind_job_receipt(&mut self, job_id: u32, receipt_id: u64) {
+        if receipt_id != 0
+            && let Some(slot) = self.find_job_in_mask(self.occupied_mask, job_id)
+        {
+            self.jobs[slot].receipt_id = receipt_id;
+        }
     }
 
     /// Mark an active job finished (or failed) and release its session memory/concurrency quota.
@@ -302,11 +311,16 @@ impl<const JOBS: usize, const SESSIONS: usize> UserProcessManager<JOBS, SESSIONS
         self.eviction.record_inactive(slot, now_tick);
         let rec = &mut self.jobs[slot];
         rec.state = if exit_code == 0 {
-            UserJobStateV2::Completed
+            UserJobState::Completed
         } else {
-            UserJobStateV2::Failed
+            UserJobState::Failed
         };
         rec.exit_code = exit_code;
+        rec.completed_stages = if exit_code == 0 {
+            rec.stage_count
+        } else {
+            rec.completed_stages
+        };
         rec.finished_tick = now_tick;
         self.sessions.release_job_quota_hint(
             usize::from(self.hot_session_slots[slot]),
@@ -348,7 +362,7 @@ impl<const JOBS: usize, const SESSIONS: usize> UserProcessManager<JOBS, SESSIONS
         self.fg_mask &= !bit;
         self.eviction.record_inactive(slot, now_tick);
         let rec = &mut self.jobs[slot];
-        rec.state = UserJobStateV2::Cancelled;
+        rec.state = UserJobState::Cancelled;
         rec.exit_code = -1;
         rec.finished_tick = now_tick;
         let _ = backend.on_job_cancelled(rec.job_id, rec.session_id, rec.target_user_domain);

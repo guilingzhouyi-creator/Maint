@@ -4,11 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Phase 5 Native OS IDL/App SDK, TaskSystemView, Trusted Path anti-enter-trap compositor, L3-L0 degradation, provenance memory, and H1-H12 hygiene"
+description = "Native OS IDL/App SDK, TaskSystemView, Trusted Path anti-enter-trap dialog, L3-L0 degradation, provenance memory, and hygiene"
 
 [lints]
 workspace = true
 
 [dependencies]
 os-abi.workspace = true
-os-svc-compositor.workspace = true

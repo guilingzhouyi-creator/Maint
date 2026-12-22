@@ -4,8 +4,8 @@
 //! glyph rasterization lives exclusively in `os-gfx-raster`). Writes pixel fills/blits into
 //! regular WB system RAM and records coalesced damage for zero-VRAM-read PAT-WC scanout commits.
 
-use os_abi::display_abi::DirtyRectV2;
-use os_abi::display_geom::encode_pixel_v2;
+use os_abi::display_abi::DirtyRect;
+use os_abi::display_geom::encode_pixel;
 use os_abi::error::KernelErrorCode;
 
 use crate::dirty_rect::DamageCoalescer;
@@ -18,7 +18,7 @@ pub trait ScanoutBlitPort {
         stride_px: usize,
         width_px: usize,
         height_px: usize,
-        rects: &[DirtyRectV2],
+        rects: &[DirtyRect],
     ) -> Result<usize, KernelErrorCode>;
 }
 
@@ -62,12 +62,12 @@ impl<'a> ShadowFramebuffer<'a> {
     }
 
     /// Fill a clipped pixel rectangle in RAM and mark it dirty.
-    pub fn fill_rect(&mut self, rect: DirtyRectV2, rgb: u32) {
+    pub fn fill_rect(&mut self, rect: DirtyRect, rgb: u32) {
         let c = rect.clip(self.width, self.height);
         if c.is_empty() {
             return;
         }
-        let px = encode_pixel_v2(rgb, self.pixel_format);
+        let px = encode_pixel(rgb, self.pixel_format);
         let x0 = usize::from(c.x);
         let y0 = usize::from(c.y);
         let w = usize::from(c.width);
@@ -82,7 +82,7 @@ impl<'a> ShadowFramebuffer<'a> {
     }
 
     /// Blit a caller-supplied ARGB/BGRX pixel rectangle into RAM shadow memory and mark dirty.
-    pub fn blit_pixel_rect(&mut self, rect: DirtyRectV2, src: &[u32], src_stride: usize) {
+    pub fn blit_pixel_rect(&mut self, rect: DirtyRect, src: &[u32], src_stride: usize) {
         let c = rect.clip(self.width, self.height);
         if c.is_empty() || src_stride < usize::from(c.width) {
             return;
@@ -111,7 +111,7 @@ impl<'a> ShadowFramebuffer<'a> {
         if self.dirty.is_empty() {
             return Ok(0);
         }
-        let mut batch = [DirtyRectV2::default(); 16];
+        let mut batch = [DirtyRect::default(); 16];
         let n = self.dirty.drain_into(&mut batch);
         sink.commit_dirty_rects(
             self.pixels,

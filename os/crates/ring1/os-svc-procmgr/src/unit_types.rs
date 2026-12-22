@@ -8,8 +8,8 @@ use os_abi::constants::{
     SVC_DEFAULT_CB_HALF_OPEN_SUCCESSES, SVC_DEFAULT_CB_JITTER_PCT,
     SVC_DEFAULT_CB_SUCCESS_RESET_TICKS, SVC_DEFAULT_HEARTBEAT_TIMEOUT_TICKS,
 };
-use os_abi::procmgr_abi::{ManagedUnitKind, ProcSpawnRequestV2};
-use os_abi::service_channel::{ServiceChannelDescV2, ServiceStateV2};
+use os_abi::procmgr_abi::{ManagedUnitKind, ProcSpawnRequest};
+use os_abi::service_channel::{ServiceChannelDesc, ServiceState};
 
 use crate::circuit::{CircuitBreakerPolicy, ZeroAllocCircuitBreaker};
 
@@ -23,9 +23,9 @@ pub struct ManagedUnitSpec {
     pub dep_mask: u64,
     pub heartbeat_timeout_ticks: u64,
     pub spec_fingerprint: u64,
-    pub spawn_req: ProcSpawnRequestV2,
+    pub spawn_req: ProcSpawnRequest,
     pub circuit_policy: CircuitBreakerPolicy,
-    pub default_channel: Option<ServiceChannelDescV2>,
+    pub default_channel: Option<ServiceChannelDesc>,
 }
 
 /// Level-triggered reconciliation directive emitted for a managed slot.
@@ -52,13 +52,13 @@ pub struct ManagedUnitState {
     pub observed_generation: u32,
     pub last_spec_fingerprint: u64,
     pub proc_handle: Option<GenHandle>,
-    pub bound_channel: Option<ServiceChannelDescV2>,
-    pub service_state: ServiceStateV2,
+    pub bound_channel: Option<ServiceChannelDesc>,
+    pub service_state: ServiceState,
     pub circuit: ZeroAllocCircuitBreaker,
     pub circuit_policy: CircuitBreakerPolicy,
     pub heartbeat_timeout_ticks: u64,
     pub last_heartbeat_tick: u64,
-    pub spawn_req: ProcSpawnRequestV2,
+    pub spawn_req: ProcSpawnRequest,
     pub restart_count: u32,
     pub last_fault_code: u16,
 }
@@ -76,7 +76,7 @@ impl ManagedUnitState {
             last_spec_fingerprint: 0,
             proc_handle: None,
             bound_channel: None,
-            service_state: ServiceStateV2::Unregistered,
+            service_state: ServiceState::Unregistered,
             circuit: ZeroAllocCircuitBreaker::new(),
             circuit_policy: CircuitBreakerPolicy {
                 failure_threshold: SVC_DEFAULT_CB_FAILURE_THRESHOLD,
@@ -89,7 +89,7 @@ impl ManagedUnitState {
             },
             heartbeat_timeout_ticks: SVC_DEFAULT_HEARTBEAT_TIMEOUT_TICKS,
             last_heartbeat_tick: 0,
-            spawn_req: ProcSpawnRequestV2::empty(),
+            spawn_req: ProcSpawnRequest::empty(),
             restart_count: 0,
             last_fault_code: 0,
         }

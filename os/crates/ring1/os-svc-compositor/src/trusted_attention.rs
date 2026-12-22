@@ -8,14 +8,14 @@
 
 use core::fmt;
 
-use os_abi::bus_payload::ElicitationRespondPayloadV2;
+use os_abi::bus_payload::ElicitationRespondPayload;
 use os_abi::constants::{
     KEY_ENTER, KEY_ESC, SVC_APPROVAL_ARM_DELAY_TICKS, SVC_APPROVAL_DECISION_APPROVE,
     SVC_APPROVAL_DECISION_DENY,
 };
 use os_abi::crypto::is_entropy_healthy;
 use os_abi::error::KernelErrorCode;
-use os_abi::input_abi::{KeyActionV2, KeyEventV2};
+use os_abi::input_abi::{KeyAction, KeyEvent};
 use os_abi::native_bus::{ApprovalAuthority, approval_action_sha256};
 
 /// Redacted structured prompt delivered exclusively to Ring 1 trusted supervisor attention UI.
@@ -108,12 +108,12 @@ impl ApprovalPromptView {
         }
     }
 
-    /// Build a CRC32C-sealed 184-byte `ElicitationRespondPayloadV2` for Ring 0/1 governance.
+    /// Build a CRC32C-sealed 184-byte `ElicitationRespondPayload` for Ring 0/1 governance.
     pub fn build_response(
         &self,
         authority: ApprovalAuthority,
         approve: bool,
-    ) -> Result<ElicitationRespondPayloadV2, KernelErrorCode> {
+    ) -> Result<ElicitationRespondPayload, KernelErrorCode> {
         if authority == ApprovalAuthority::None {
             return Err(KernelErrorCode::PermissionDenied);
         }
@@ -123,7 +123,7 @@ impl ApprovalPromptView {
         if !is_entropy_healthy(&self.nonce) {
             return Err(KernelErrorCode::EntropyUnavailable);
         }
-        let raw = ElicitationRespondPayloadV2 {
+        let raw = ElicitationRespondPayload {
             approval_id: self.approval_id,
             policy_epoch: self.policy_epoch,
             session_badge: self.session_badge,
@@ -194,7 +194,7 @@ impl<const N: usize> ApprovalProxyQueue<N> {
         authority: ApprovalAuthority,
         approval_id: u64,
         approve: bool,
-    ) -> Result<ElicitationRespondPayloadV2, KernelErrorCode> {
+    ) -> Result<ElicitationRespondPayload, KernelErrorCode> {
         if authority == ApprovalAuthority::None {
             return Err(KernelErrorCode::PermissionDenied);
         }
@@ -215,7 +215,7 @@ impl<const N: usize> ApprovalProxyQueue<N> {
 }
 
 /// Result of routing a hardware keyboard event into Ring 1 [`ApprovalCardOverlay`].
-// ALLOW_REASON: `#![no_std]` zero-alloc Ring 1 return enum cannot `Box` the 184B `ElicitationRespondPayloadV2` payload.
+// ALLOW_REASON: `#![no_std]` zero-alloc Ring 1 return enum cannot `Box` the 184B `ElicitationRespondPayload` payload.
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ApprovalKeyOutcome {
@@ -224,7 +224,7 @@ pub enum ApprovalKeyOutcome {
     IgnoredArmingDelay,
     IgnoredEnterForbidden,
     IgnoredNonDecisionKey,
-    Decided(ElicitationRespondPayloadV2),
+    Decided(ElicitationRespondPayload),
     AuthorityDenied(KernelErrorCode),
 }
 
@@ -312,14 +312,14 @@ impl ApprovalCardOverlay {
     /// Process one focus-tagged keyboard event exclusively inside Ring 1 (`SYSD.ELF`).
     pub fn handle_key_event(
         &mut self,
-        ev: KeyEventV2,
+        ev: KeyEvent,
         now_tick: u64,
         authority: ApprovalAuthority,
     ) -> ApprovalKeyOutcome {
         if !self.has_active {
             return ApprovalKeyOutcome::Inactive;
         }
-        if ev.action != KeyActionV2::Press as u8 {
+        if ev.action != KeyAction::Press as u8 {
             return ApprovalKeyOutcome::IgnoredNonDecisionKey;
         }
         if ev.focus_generation != self.armed_focus_gen {

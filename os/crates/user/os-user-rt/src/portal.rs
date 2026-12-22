@@ -6,26 +6,27 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(feature = "ring1-broker")]
-use os_abi::blkdrv_shm::{BLKDRV_SHM_DATA_OFF, BlkDrvPortalV2};
+use os_abi::blkdrv_shm::{BLKDRV_SHM_DATA_OFF, BlkDrvPortal};
 use os_abi::catalog_view::CatalogProjectionView;
-use os_abi::compositor_abi::ConsoleShmPortalHeaderV2;
+use os_abi::compositor_abi::ConsoleShmPortalHeader;
 #[cfg(feature = "ring1-broker")]
-use os_abi::compositor_abi::SurfaceLeaseSyncSlotV2;
+use os_abi::compositor_abi::SurfaceLeaseSyncSlot;
 use os_abi::console_shm::{
-    ConsoleDirtyBatchV2, ConsoleIpcReplyV2, ConsoleIpcRequestV2, ConsoleTypedTableReplyV2,
+    ConsoleDirtyBatch, ConsoleIpcReply, ConsoleIpcRequest, ConsoleTypedTableReply,
     SHM_INPUT_RING_PROD_HEAD_OFF, SHM_INPUT_RING_SLOTS_OFF,
 };
 #[cfg(feature = "ring1-broker")]
 use os_abi::console_shm::{
-    ConsoleLiveTelemetryV2, SHM_UPCALL_RING_CONS_TAIL_OFF, SHM_UPCALL_RING_PROD_HEAD_OFF,
+    ConsoleLiveTelemetry, SHM_UPCALL_RING_CONS_TAIL_OFF, SHM_UPCALL_RING_PROD_HEAD_OFF,
     SHM_UPCALL_RING_SLOTS_OFF,
 };
 use os_abi::constants::{
-    KERN_CONSOLE_SHM_CATALOG_OFF, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF,
+    CONSOLE_CATALOG_CAP, KERN_CONSOLE_SHM_CATALOG_OFF, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF,
     KERN_CONSOLE_SHM_FAST_STATUS_OFF, KERN_CONSOLE_SHM_HEARTBEAT_OFF,
     KERN_CONSOLE_SHM_INPUT_CONS_OFF, KERN_CONSOLE_SHM_IPC_REPLY_OFF, KERN_CONSOLE_SHM_LOCALE_BYTES,
     KERN_CONSOLE_SHM_LOCALE_OFF, KERN_CONSOLE_SHM_POINTER_CONS_OFF,
     KERN_CONSOLE_SHM_POINTER_RING_OFF, KERN_CONSOLE_SHM_POINTER_SLOTS,
+    KERN_CONSOLE_SHM_PROC_TABLE_OFF, KERN_CONSOLE_SHM_RESCUE_DIAG_OFF,
     KERN_CONSOLE_SHM_STORAGE_WATCH_OFF, KERN_CONSOLE_SHM_TYPED_TABLE_OFF,
 };
 #[cfg(feature = "ring1-broker")]
@@ -34,61 +35,71 @@ use os_abi::constants::{
     KERN_CONSOLE_SHM_SURFACE_LEASES_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
     KERN_CONSOLE_SHM_UPCALL_SLOTS,
 };
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
-use os_abi::fast_status::{KernelFastStatusSnapshot, KernelFastStatusV2};
-use os_abi::input_abi::KeyEventV2;
+use os_abi::fast_status::{KernelFastStatus, KernelFastStatusSnapshot};
+use os_abi::input_abi::KeyEvent;
 #[cfg(feature = "ring1-broker")]
 use os_abi::operation_abi::AuthenticatedPeer;
-use os_abi::pointer_abi::PointerEventV2;
-use os_abi::storage_fs_abi::{StorageWatchEventV2, StorageWatchRingV2};
-use os_abi::stream_abi::StreamRenderHeartbeatV2;
+use os_abi::pointer_abi::PointerEvent;
+use os_abi::proc_snapshot::KernelProcessTableSnapshot;
 #[cfg(feature = "ring1-broker")]
-use os_abi::upcall_abi::KernelUpcallEventV2;
+use os_abi::proc_snapshot::ProcessTableView;
+#[cfg(feature = "ring1-broker")]
+use os_abi::rescue_diag::RescueDiagnosticRecord;
+use os_abi::rescue_diag::RescueDiagnosticRing;
+use os_abi::storage_fs_abi::{StorageWatchEvent, StorageWatchRing};
+use os_abi::stream_abi::StreamRenderHeartbeat;
+#[cfg(feature = "ring1-broker")]
+use os_abi::upcall_abi::KernelUpcallEvent;
 
 /// Ring 1 (`CR3 #1`, `ProcessRealm::GovernanceControl`) asymmetric SHM projection.
 #[cfg(feature = "ring1-broker")]
 pub struct Ring1PortalRegions<'a> {
-    pub fast_status: &'a KernelFastStatusV2,
+    pub fast_status: &'a KernelFastStatus,
+    pub proc_table: &'a KernelProcessTableSnapshot,
+    pub rescue_diag: &'a RescueDiagnosticRing,
     pub peer: &'a AuthenticatedPeer,
     pub upcall_prod: &'a AtomicU32,
     pub upcall_cons: &'a AtomicU32,
-    pub upcall_slots: &'a [KernelUpcallEventV2],
-    pub surface_leases: &'a mut SurfaceLeaseSyncSlotV2,
+    pub upcall_slots: &'a [KernelUpcallEvent],
+    pub surface_leases: &'a mut SurfaceLeaseSyncSlot,
     pub input_prod: &'a AtomicU32,
     pub input_cons: &'a AtomicU32,
-    pub input_slots: &'a [KeyEventV2],
+    pub input_slots: &'a [KeyEvent],
     pub ptr_prod: &'a AtomicU32,
     pub ptr_cons: &'a AtomicU32,
-    pub ptr_slots: &'a [PointerEventV2],
-    pub heartbeat: &'a StreamRenderHeartbeatV2,
-    pub dirty_batch: &'a mut ConsoleDirtyBatchV2,
-    pub ipc_req: &'a ConsoleIpcRequestV2,
-    pub ipc_reply: &'a mut ConsoleIpcReplyV2,
-    pub storage_watch: &'a mut StorageWatchRingV2,
-    pub typed_table: &'a mut ConsoleTypedTableReplyV2,
-    pub catalog: &'a mut CatalogProjectionView<32>,
+    pub ptr_slots: &'a [PointerEvent],
+    pub heartbeat: &'a StreamRenderHeartbeat,
+    pub dirty_batch: &'a mut ConsoleDirtyBatch,
+    pub ipc_req: &'a ConsoleIpcRequest,
+    pub ipc_reply: &'a mut ConsoleIpcReply,
+    pub storage_watch: &'a mut StorageWatchRing,
+    pub typed_table: &'a mut ConsoleTypedTableReply,
+    pub catalog: &'a mut CatalogProjectionView<CONSOLE_CATALOG_CAP>,
     pub locale_staging: &'a mut [u8; KERN_CONSOLE_SHM_LOCALE_BYTES],
     pub surface: &'a mut [u32],
-    pub blkdrv_shm: Option<(&'a mut BlkDrvPortalV2, &'a mut [u8; 4096])>,
+    pub blkdrv_shm: Option<(&'a mut BlkDrvPortal, &'a mut [u8; 4096])>,
 }
 
 /// Ring 2 (`CR3 #2`, `ProcessRealm::UserSession`) asymmetric SHM projection (Domain B absent).
 pub struct Ring2PortalRegions<'a> {
-    pub fast_status: &'a KernelFastStatusV2,
+    pub fast_status: &'a KernelFastStatus,
+    pub proc_table: &'a KernelProcessTableSnapshot,
+    pub rescue_diag: &'a RescueDiagnosticRing,
     pub input_prod: &'a AtomicU32,
     pub input_cons: &'a AtomicU32,
-    pub input_slots: &'a [KeyEventV2],
+    pub input_slots: &'a [KeyEvent],
     pub ptr_prod: &'a AtomicU32,
     pub ptr_cons: &'a AtomicU32,
-    pub ptr_slots: &'a [PointerEventV2],
-    pub heartbeat: &'a StreamRenderHeartbeatV2,
-    pub dirty_batch: &'a mut ConsoleDirtyBatchV2,
-    pub ipc_req: &'a mut ConsoleIpcRequestV2,
-    pub ipc_reply: &'a ConsoleIpcReplyV2,
-    pub storage_watch: &'a StorageWatchRingV2,
-    pub typed_table: &'a ConsoleTypedTableReplyV2,
-    pub catalog: &'a CatalogProjectionView<32>,
+    pub ptr_slots: &'a [PointerEvent],
+    pub heartbeat: &'a StreamRenderHeartbeat,
+    pub dirty_batch: &'a mut ConsoleDirtyBatch,
+    pub ipc_req: &'a mut ConsoleIpcRequest,
+    pub ipc_reply: &'a ConsoleIpcReply,
+    pub storage_watch: &'a StorageWatchRing,
+    pub typed_table: &'a ConsoleTypedTableReply,
+    pub catalog: &'a CatalogProjectionView<CONSOLE_CATALOG_CAP>,
     pub locale_bytes: &'a [u8; KERN_CONSOLE_SHM_LOCALE_BYTES],
     pub surface: &'a mut [u32],
 }
@@ -104,9 +115,9 @@ enum PortalMode {
 }
 
 enum ProjectedPortal<'a> {
-    Header(ConsoleShmPortalHeaderV2),
+    Header(ConsoleShmPortalHeader),
     #[cfg(feature = "ring1-broker")]
-    Telemetry(Option<ConsoleLiveTelemetryV2>),
+    Telemetry(Option<ConsoleLiveTelemetry>),
     #[cfg(feature = "ring1-broker")]
     Ring1(Ring1PortalRegions<'a>),
     Ring2(Ring2PortalRegions<'a>),
@@ -116,7 +127,7 @@ struct PortalInner {
     base_va: usize,
     #[cfg(feature = "ring1-broker")]
     blkdrv_va: usize,
-    header: ConsoleShmPortalHeaderV2,
+    header: ConsoleShmPortalHeader,
 }
 
 impl PortalInner {
@@ -128,7 +139,7 @@ impl PortalInner {
             base_va: portal_va as usize,
             #[cfg(feature = "ring1-broker")]
             blkdrv_va: 0,
-            header: ConsoleShmPortalHeaderV2::default(),
+            header: ConsoleShmPortalHeader::default(),
         };
         let ProjectedPortal::Header(header) = probe.project(PortalMode::ReadHeader) else {
             return Err(KernelErrorCode::InternalCorruption);
@@ -141,7 +152,7 @@ impl PortalInner {
     #[inline(never)]
     fn project(&mut self, mode: PortalMode) -> ProjectedPortal<'_> {
         let base = self.base_va;
-        let fast_ptr = (base + KERN_CONSOLE_SHM_FAST_STATUS_OFF) as *const KernelFastStatusV2;
+        let fast_ptr = (base + KERN_CONSOLE_SHM_FAST_STATUS_OFF) as *const KernelFastStatus;
         let ring_base = base + (self.header.input_ring_offset as usize);
         let ring_slots = usize::from(self.header.input_ring_slots);
         let ptr_ring_base = base + KERN_CONSOLE_SHM_POINTER_RING_OFF;
@@ -152,12 +163,12 @@ impl PortalInner {
         unsafe {
             match mode {
                 PortalMode::ReadHeader => ProjectedPortal::Header(core::ptr::read_volatile(
-                    base as *const ConsoleShmPortalHeaderV2,
+                    base as *const ConsoleShmPortalHeader,
                 )),
                 #[cfg(feature = "ring1-broker")]
                 PortalMode::ReadTelemetry => {
                     let raw_t = core::ptr::read_volatile(
-                        (base + KERN_CONSOLE_SHM_LIVE_TELEM_OFF) as *const ConsoleLiveTelemetryV2,
+                        (base + KERN_CONSOLE_SHM_LIVE_TELEM_OFF) as *const ConsoleLiveTelemetry,
                     );
                     ProjectedPortal::Telemetry(raw_t.validate().ok().map(|()| raw_t))
                 }
@@ -166,23 +177,27 @@ impl PortalInner {
                     let upcall_base = base + KERN_CONSOLE_SHM_UPCALL_RING_OFF;
                     ProjectedPortal::Ring1(Ring1PortalRegions {
                         fast_status: &*fast_ptr,
+                        proc_table: &*((base + KERN_CONSOLE_SHM_PROC_TABLE_OFF)
+                            as *const KernelProcessTableSnapshot),
+                        rescue_diag: &*((base + KERN_CONSOLE_SHM_RESCUE_DIAG_OFF)
+                            as *const RescueDiagnosticRing),
                         peer: &*((base + KERN_CONSOLE_SHM_PEER_OFF) as *const AuthenticatedPeer),
                         upcall_prod: &*((upcall_base + SHM_UPCALL_RING_PROD_HEAD_OFF)
                             as *const AtomicU32),
                         upcall_cons: &*((upcall_base + SHM_UPCALL_RING_CONS_TAIL_OFF)
                             as *const AtomicU32),
                         upcall_slots: core::slice::from_raw_parts(
-                            (upcall_base + SHM_UPCALL_RING_SLOTS_OFF) as *const KernelUpcallEventV2,
+                            (upcall_base + SHM_UPCALL_RING_SLOTS_OFF) as *const KernelUpcallEvent,
                             KERN_CONSOLE_SHM_UPCALL_SLOTS,
                         ),
                         surface_leases: &mut *((base + KERN_CONSOLE_SHM_SURFACE_LEASES_OFF)
-                            as *mut SurfaceLeaseSyncSlotV2),
+                            as *mut SurfaceLeaseSyncSlot),
                         input_prod: &*((ring_base + SHM_INPUT_RING_PROD_HEAD_OFF)
                             as *const AtomicU32),
                         input_cons: &*((base + KERN_CONSOLE_SHM_INPUT_CONS_OFF)
                             as *const AtomicU32),
                         input_slots: core::slice::from_raw_parts(
-                            (ring_base + SHM_INPUT_RING_SLOTS_OFF) as *const KeyEventV2,
+                            (ring_base + SHM_INPUT_RING_SLOTS_OFF) as *const KeyEvent,
                             ring_slots,
                         ),
                         ptr_prod: &*((ptr_ring_base + SHM_INPUT_RING_PROD_HEAD_OFF)
@@ -190,29 +205,29 @@ impl PortalInner {
                         ptr_cons: &*((base + KERN_CONSOLE_SHM_POINTER_CONS_OFF)
                             as *const AtomicU32),
                         ptr_slots: core::slice::from_raw_parts(
-                            (ptr_ring_base + SHM_INPUT_RING_SLOTS_OFF) as *const PointerEventV2,
+                            (ptr_ring_base + SHM_INPUT_RING_SLOTS_OFF) as *const PointerEvent,
                             KERN_CONSOLE_SHM_POINTER_SLOTS,
                         ),
                         heartbeat: &*((base + KERN_CONSOLE_SHM_HEARTBEAT_OFF)
-                            as *const StreamRenderHeartbeatV2),
+                            as *const StreamRenderHeartbeat),
                         dirty_batch: &mut *((base + KERN_CONSOLE_SHM_DIRTY_BATCH_OFF)
-                            as *mut ConsoleDirtyBatchV2),
+                            as *mut ConsoleDirtyBatch),
                         ipc_req: &*((base + (self.header.idl_req_offset as usize))
-                            as *const ConsoleIpcRequestV2),
+                            as *const ConsoleIpcRequest),
                         ipc_reply: &mut *((base + KERN_CONSOLE_SHM_IPC_REPLY_OFF)
-                            as *mut ConsoleIpcReplyV2),
+                            as *mut ConsoleIpcReply),
                         storage_watch: &mut *((base + KERN_CONSOLE_SHM_STORAGE_WATCH_OFF)
-                            as *mut StorageWatchRingV2),
+                            as *mut StorageWatchRing),
                         typed_table: &mut *((base + KERN_CONSOLE_SHM_TYPED_TABLE_OFF)
-                            as *mut ConsoleTypedTableReplyV2),
+                            as *mut ConsoleTypedTableReply),
                         catalog: &mut *((base + KERN_CONSOLE_SHM_CATALOG_OFF)
-                            as *mut CatalogProjectionView<32>),
+                            as *mut CatalogProjectionView<CONSOLE_CATALOG_CAP>),
                         locale_staging: &mut *((base + KERN_CONSOLE_SHM_LOCALE_OFF)
                             as *mut [u8; KERN_CONSOLE_SHM_LOCALE_BYTES]),
                         surface: core::slice::from_raw_parts_mut(surf_ptr, surf_len),
                         blkdrv_shm: if self.blkdrv_va != 0 {
                             Some((
-                                &mut *(self.blkdrv_va as *mut BlkDrvPortalV2),
+                                &mut *(self.blkdrv_va as *mut BlkDrvPortal),
                                 &mut *((self.blkdrv_va + BLKDRV_SHM_DATA_OFF) as *mut [u8; 4096]),
                             ))
                         } else {
@@ -222,33 +237,37 @@ impl PortalInner {
                 }
                 PortalMode::Ring2 => ProjectedPortal::Ring2(Ring2PortalRegions {
                     fast_status: &*fast_ptr,
+                    proc_table: &*((base + KERN_CONSOLE_SHM_PROC_TABLE_OFF)
+                        as *const KernelProcessTableSnapshot),
+                    rescue_diag: &*((base + KERN_CONSOLE_SHM_RESCUE_DIAG_OFF)
+                        as *const RescueDiagnosticRing),
                     input_prod: &*((ring_base + SHM_INPUT_RING_PROD_HEAD_OFF) as *const AtomicU32),
                     input_cons: &*((base + KERN_CONSOLE_SHM_INPUT_CONS_OFF) as *const AtomicU32),
                     input_slots: core::slice::from_raw_parts(
-                        (ring_base + SHM_INPUT_RING_SLOTS_OFF) as *const KeyEventV2,
+                        (ring_base + SHM_INPUT_RING_SLOTS_OFF) as *const KeyEvent,
                         ring_slots,
                     ),
                     ptr_prod: &*((ptr_ring_base + SHM_INPUT_RING_PROD_HEAD_OFF)
                         as *const AtomicU32),
                     ptr_cons: &*((base + KERN_CONSOLE_SHM_POINTER_CONS_OFF) as *const AtomicU32),
                     ptr_slots: core::slice::from_raw_parts(
-                        (ptr_ring_base + SHM_INPUT_RING_SLOTS_OFF) as *const PointerEventV2,
+                        (ptr_ring_base + SHM_INPUT_RING_SLOTS_OFF) as *const PointerEvent,
                         KERN_CONSOLE_SHM_POINTER_SLOTS,
                     ),
                     heartbeat: &*((base + KERN_CONSOLE_SHM_HEARTBEAT_OFF)
-                        as *const StreamRenderHeartbeatV2),
+                        as *const StreamRenderHeartbeat),
                     dirty_batch: &mut *((base + KERN_CONSOLE_SHM_DIRTY_BATCH_OFF)
-                        as *mut ConsoleDirtyBatchV2),
+                        as *mut ConsoleDirtyBatch),
                     ipc_req: &mut *((base + (self.header.idl_req_offset as usize))
-                        as *mut ConsoleIpcRequestV2),
+                        as *mut ConsoleIpcRequest),
                     ipc_reply: &*((base + KERN_CONSOLE_SHM_IPC_REPLY_OFF)
-                        as *const ConsoleIpcReplyV2),
+                        as *const ConsoleIpcReply),
                     storage_watch: &*((base + KERN_CONSOLE_SHM_STORAGE_WATCH_OFF)
-                        as *const StorageWatchRingV2),
+                        as *const StorageWatchRing),
                     typed_table: &*((base + KERN_CONSOLE_SHM_TYPED_TABLE_OFF)
-                        as *const ConsoleTypedTableReplyV2),
+                        as *const ConsoleTypedTableReply),
                     catalog: &*((base + KERN_CONSOLE_SHM_CATALOG_OFF)
-                        as *const CatalogProjectionView<32>),
+                        as *const CatalogProjectionView<CONSOLE_CATALOG_CAP>),
                     locale_bytes: &*((base + KERN_CONSOLE_SHM_LOCALE_OFF)
                         as *const [u8; KERN_CONSOLE_SHM_LOCALE_BYTES]),
                     surface: core::slice::from_raw_parts_mut(surf_ptr, surf_len),
@@ -273,7 +292,7 @@ impl Ring1PortalView {
         })
     }
 
-    /// Attach Ring 1-only `BlkDrvPortalV2` SHM VA (`KERN_DRV_BLK_SHM_VA`).
+    /// Attach Ring 1-only `BlkDrvPortal` SHM VA (`KERN_DRV_BLK_SHM_VA`).
     pub fn attach_blkdrv_shm(&mut self, blkdrv_va: u64) -> Result<(), KernelErrorCode> {
         if blkdrv_va == 0
             || !blkdrv_va.is_multiple_of(4096)
@@ -287,7 +306,7 @@ impl Ring1PortalView {
 
     #[inline]
     #[must_use]
-    pub const fn header(&self) -> &ConsoleShmPortalHeaderV2 {
+    pub const fn header(&self) -> &ConsoleShmPortalHeader {
         &self.inner.header
     }
 
@@ -300,30 +319,30 @@ impl Ring1PortalView {
             core::hint::spin_loop();
         }
     }
-
-    /// On-demand volatile read + CRC32C validation of Domain A `ConsoleLiveTelemetryV2`.
     #[inline]
-    pub fn read_live_telemetry(&mut self) -> Option<ConsoleLiveTelemetryV2> {
+    pub fn read_live_telemetry(&mut self) -> Option<ConsoleLiveTelemetry> {
         match self.inner.project(PortalMode::ReadTelemetry) {
             ProjectedPortal::Telemetry(t) => t,
             _ => None,
         }
     }
-
-    /// Zero-syscall Domain A seqlock status read.
     pub fn read_fast_status(&mut self) -> Option<KernelFastStatusSnapshot> {
         self.with_regions(|r| r.fast_status.read_consistent())
     }
-
-    /// Stage up to 48 dirty rectangles in Domain C2 for batched PAT-WC blit.
-    pub fn stage_dirty_rects(&mut self, rects: &[DirtyRectV2], frame_seq: u64) -> u16 {
+    pub fn read_process_table(&mut self) -> Option<ProcessTableView> {
+        self.with_regions(|r| r.proc_table.read_consistent())
+    }
+    pub fn read_rescue_diagnostics(&mut self, out: &mut [RescueDiagnosticRecord]) -> usize {
+        self.with_regions(|r| r.rescue_diag.snapshot_latest(out))
+    }
+    pub fn stage_dirty_rects(&mut self, rects: &[DirtyRect], frame_seq: u64) -> u16 {
         self.with_regions(|r| r.dirty_batch.stage_rects(rects, frame_seq))
     }
 
     /// Stage up to 48 band-relative dirty rectangles in Domain C2 for batched PAT-WC blit.
     pub fn stage_band_dirty_rects(
         &mut self,
-        rects: &[DirtyRectV2],
+        rects: &[DirtyRect],
         band_y_origin: u16,
         frame_seq: u64,
     ) -> u16 {
@@ -333,14 +352,12 @@ impl Ring1PortalView {
         })
     }
 
-    /// Zero-syscall lock-free SPSC pop from Ring 0 -> Ring 1 Domain B `UpcallRing`.
-    pub fn poll_upcall_event(&mut self) -> Option<KernelUpcallEventV2> {
+    pub fn poll_upcall_event(&mut self) -> Option<KernelUpcallEvent> {
         let mask = (KERN_CONSOLE_SHM_UPCALL_SLOTS as u32) - 1;
         self.with_regions(|r| pop_spsc_ring(r.upcall_prod, r.upcall_cons, r.upcall_slots, mask))
     }
 
-    /// Zero-syscall SPSC consumer pop from `InputRing` (Page 2 RO prod + Page 3 RW cons).
-    pub fn poll_key_event(&mut self) -> Option<KeyEventV2> {
+    pub fn poll_key_event(&mut self) -> Option<KeyEvent> {
         let mask = u32::from(self.inner.header.input_ring_slots) - 1;
         self.with_regions(|r| pop_spsc_ring(r.input_prod, r.input_cons, r.input_slots, mask))
     }
@@ -352,7 +369,6 @@ pub struct Ring2PortalView {
 }
 
 impl Ring2PortalView {
-    /// Validate and bind to the Ring 2 SHM portal mapping at `portal_va`.
     pub fn from_user_va(portal_va: u64) -> Result<Self, KernelErrorCode> {
         Ok(Self {
             inner: PortalInner::from_user_va(portal_va)?,
@@ -361,7 +377,7 @@ impl Ring2PortalView {
 
     #[inline]
     #[must_use]
-    pub const fn header(&self) -> &ConsoleShmPortalHeaderV2 {
+    pub const fn header(&self) -> &ConsoleShmPortalHeader {
         &self.inner.header
     }
 
@@ -375,20 +391,17 @@ impl Ring2PortalView {
         }
     }
 
-    /// Zero-syscall Domain A seqlock status read for the pinned engineering status bar.
     pub fn read_fast_status(&mut self) -> Option<KernelFastStatusSnapshot> {
         self.with_regions(|r| r.fast_status.read_consistent())
     }
 
-    /// Stage up to 48 dirty rectangles in Domain C2 for batched PAT-WC blit.
-    pub fn stage_dirty_rects(&mut self, rects: &[DirtyRectV2], frame_seq: u64) -> u16 {
+    pub fn stage_dirty_rects(&mut self, rects: &[DirtyRect], frame_seq: u64) -> u16 {
         self.with_regions(|r| r.dirty_batch.stage_rects(rects, frame_seq))
     }
 
-    /// Stage up to 48 band-relative dirty rectangles in Domain C2 for batched PAT-WC blit.
     pub fn stage_band_dirty_rects(
         &mut self,
-        rects: &[DirtyRectV2],
+        rects: &[DirtyRect],
         band_y_origin: u16,
         frame_seq: u64,
     ) -> u16 {
@@ -398,23 +411,20 @@ impl Ring2PortalView {
         })
     }
 
-    /// Zero-syscall SPSC consumer pop from `InputRing` (Page 2 RO prod + Page 3 RW cons).
-    pub fn poll_key_event(&mut self) -> Option<KeyEventV2> {
+    pub fn poll_key_event(&mut self) -> Option<KeyEvent> {
         let mask = u32::from(self.inner.header.input_ring_slots) - 1;
         self.with_regions(|r| pop_spsc_ring(r.input_prod, r.input_cons, r.input_slots, mask))
     }
 
-    /// Zero-syscall SPSC consumer pop from `PointerRing` (Page 2 RO prod + Page 3 RW cons).
-    pub fn poll_pointer_event(&mut self) -> Option<PointerEventV2> {
+    pub fn poll_pointer_event(&mut self) -> Option<PointerEvent> {
         let mask = (KERN_CONSOLE_SHM_POINTER_SLOTS as u32) - 1;
         self.with_regions(|r| pop_spsc_ring(r.ptr_prod, r.ptr_cons, r.ptr_slots, mask))
     }
 
-    /// Zero-syscall multi-reader drain from Domain D `StorageWatchRingV2` (`R2:RO`).
     pub fn poll_storage_watch(
         &mut self,
         last_seq: &mut u32,
-        out: &mut [StorageWatchEventV2],
+        out: &mut [StorageWatchEvent],
     ) -> (usize, u32) {
         self.with_regions(|r| r.storage_watch.drain_since(last_seq, out))
     }

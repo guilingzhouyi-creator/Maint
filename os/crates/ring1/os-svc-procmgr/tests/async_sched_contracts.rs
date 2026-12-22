@@ -1,7 +1,7 @@
 //! Contract tests for Ring 1 cooperative `AsyncTaskScheduler`.
 
 use os_abi::async_abi::{
-    ASYNC_SQE_FLAG_CANCEL_ON_EPOCH, AsyncCqeV2, AsyncEventKind, AsyncPriorityClass, AsyncSqeV2,
+    ASYNC_SQE_FLAG_CANCEL_ON_EPOCH, AsyncCqe, AsyncEventKind, AsyncPriorityClass, AsyncSqe,
 };
 use os_abi::error::KernelErrorCode;
 use os_svc_procmgr::{AsyncTaskScheduler, AsyncTaskSpec};
@@ -71,7 +71,7 @@ fn async_task_scheduler_priority_dag_wakeup_and_cancel_subtree() {
     assert_ne!(t_bg, usize::MAX);
     assert_ne!(t_child, usize::MAX);
 
-    let mut batch = [AsyncSqeV2::EMPTY; 4];
+    let mut batch = [AsyncSqe::EMPTY; 4];
     // Foreground task MUST be staged before background task; child waits for parent completion.
     let staged = sched.stage_sqe_batch(&mut batch);
     assert_eq!(staged, 2);
@@ -82,7 +82,7 @@ fn async_task_scheduler_priority_dag_wakeup_and_cancel_subtree() {
     assert_eq!(batch[1].task_token, 201);
 
     // Complete parent foreground task via O(1) user_slot_hint -> wakes dependent child zero-syscall.
-    let cqe = AsyncCqeV2 {
+    let cqe = AsyncCqe {
         event_kind: AsyncEventKind::TIMER_ARM.0,
         status_code: 0,
         flags: 0,
@@ -92,7 +92,7 @@ fn async_task_scheduler_priority_dag_wakeup_and_cancel_subtree() {
         task_token: 101,
         result_value: 50,
         user_slot_hint: t_fg as u32,
-        ..AsyncCqeV2::EMPTY
+        ..AsyncCqe::EMPTY
     }
     .seal();
     assert_eq!(sched.on_cqe_batch(&[cqe]), 1);
@@ -164,12 +164,12 @@ fn w3_async_sched_failed_cqe_cascades_dag_and_emits_ring0_cancel_sqe() {
         .ok()
         .unwrap_or(usize::MAX);
 
-    let mut batch = [AsyncSqeV2::EMPTY; 4];
+    let mut batch = [AsyncSqe::EMPTY; 4];
     assert_eq!(sched.stage_sqe_batch(&mut batch), 1);
     assert_eq!(batch[0].task_token, 701);
 
     // Non-zero status CQE MUST cascade-cancel Child & Grandchild instead of waking them!
-    let fail_cqe = AsyncCqeV2 {
+    let fail_cqe = AsyncCqe {
         event_kind: AsyncEventKind::DRIVER_IO_SUBMIT.0,
         status_code: KernelErrorCode::Overrun.as_u16(),
         flags: 0,
@@ -179,7 +179,7 @@ fn w3_async_sched_failed_cqe_cascades_dag_and_emits_ring0_cancel_sqe() {
         task_token: 701,
         result_value: 0,
         user_slot_hint: p as u32,
-        ..AsyncCqeV2::EMPTY
+        ..AsyncCqe::EMPTY
     }
     .seal();
     assert_eq!(sched.on_cqe_batch(&[fail_cqe]), 0);

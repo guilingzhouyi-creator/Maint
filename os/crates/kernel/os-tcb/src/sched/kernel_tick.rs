@@ -1,8 +1,8 @@
 //! Architecture-neutral deterministic 7-stage Ring 0 Kernel Tick Coordinator
 //! (`KernelTickCoordinator`, `#![no_std]`, `#![forbid(unsafe_code)]`, zero heap).
 //!
-//! Coordinates per-tick hardware IRQ capture, `FaultFrameV2` routing to Ring 1 `procmgr`,
-//! `BatchPumpV2` quanta, dual monotonic clock & MCS refill, hybrid P/E-core scheduling,
+//! Coordinates per-tick hardware IRQ capture, `FaultFrame` routing to Ring 1 `procmgr`,
+//! `BatchPump` quanta, dual monotonic clock & MCS refill, hybrid P/E-core scheduling,
 //! QSBR reaping, E-core frame scrubbing, and `procmgr` watchdog / energy-aware idle parking.
 
 use os_abi::arch_port::ArchPort;
@@ -11,7 +11,7 @@ use os_abi::constants::{
     SVC_PROCMGR_WATCHDOG_MISS_LIMIT,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::procmgr_abi::KernelLoopTelemetryV2;
+use os_abi::procmgr_abi::KernelLoopTelemetry;
 use os_abi::topology::CpuCoreClass;
 
 use crate::ipc::notification::Notification;
@@ -154,7 +154,7 @@ impl KernelTickCoordinator {
             i += 1;
         }
 
-        // S1 & S2: Account routed faults & bounded BatchPumpV2 SQE volume.
+        // S1 & S2: Account routed faults & bounded BatchPump SQE volume.
         let faults_routed = input.faults_pending;
         let sqes_accounted = input.sqes_pumped.min(KERN_MAX_TICK_SQE as u32);
 
@@ -237,11 +237,11 @@ impl KernelTickCoordinator {
         })
     }
 
-    /// Export a CRC32C-sealed 64-byte telemetry snapshot (`KernelLoopTelemetryV2`).
+    /// Export a CRC32C-sealed 64-byte telemetry snapshot (`KernelLoopTelemetry`).
     #[cold]
     #[must_use]
-    pub fn snapshot_telemetry(&self, flags: u16) -> KernelLoopTelemetryV2 {
-        KernelLoopTelemetryV2 {
+    pub fn snapshot_telemetry(&self, flags: u16) -> KernelLoopTelemetry {
+        KernelLoopTelemetry {
             flags,
             ticks_executed: self.ticks_executed,
             irqs_captured: self.irqs_captured,
@@ -254,7 +254,7 @@ impl KernelTickCoordinator {
             inventory_devs: self.last_inventory_devs,
             watchdog_misses: self.watchdog_misses.min(u32::from(u16::MAX)) as u16,
             rescue_alerts: self.rescue_alerts,
-            ..KernelLoopTelemetryV2::default()
+            ..KernelLoopTelemetry::default()
         }
         .seal()
     }

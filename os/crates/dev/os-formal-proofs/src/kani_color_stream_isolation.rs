@@ -8,7 +8,7 @@
 //! - Ring 1 `Ring1ApprovalChannel` one-shot/non-halt isolation, DFv2 `CompositeBindTable` + conflict
 //!   rejection, and `SystemProcManager` Ring 1 realm guard.
 
-use os_abi::bus_payload::ElicitationRespondPayloadV2;
+use os_abi::bus_payload::ElicitationRespondPayload;
 use os_abi::color_abi::{
     ClientColorResolver, ConsoleThemePreset, MIN_FG_BG_CONTRAST, TRUSTED_COLOR_COUNT,
     TRUSTED_COLOR_MIN_DELTA, dim_pixel_half, rgb_manhattan_distance,
@@ -19,11 +19,11 @@ use os_abi::constants::{
     OP_NS_WORKSPACE_ACTIVATE, SVC_APPROVAL_DECISION_APPROVE, SVC_MATCH_BUS, SVC_MATCH_CLASS,
     SVC_MATCH_DEVICE, SVC_MATCH_VENDOR,
 };
-use os_abi::device_abi::{DeviceDescV2, DriverClassId, DriverMatchRuleV2};
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::device_abi::{DeviceDesc, DriverClassId, DriverMatchRule};
+use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::CONSOLE_SHM_CONTROL_DOMAINS;
-use os_abi::lease::{CallScopedLeaseV2, LEASE_FLAG_READ, LEASE_FLAG_WRITE};
+use os_abi::lease::{CallScopedLease, LEASE_FLAG_READ, LEASE_FLAG_WRITE};
 use os_abi::locale_abi::{
     ABI_LOCALE_PACK_MAGIC, BinaryLocalePackView, LOCALE_PACK_VERSION, LocaleMessageId,
     encode_locale_pack_v1,
@@ -33,11 +33,10 @@ use os_abi::operation_abi::{
     PLAN_LIFECYCLE_FSM, PlanLifecyclePhase, PrivilegeRing, ProcessRealm, ResourceKind,
     TerminalLifecycleAnchor,
 };
-use os_abi::procmgr_abi::{ManagedUnitKind, ProcSpawnRequestV2};
+use os_abi::procmgr_abi::{ManagedUnitKind, ProcSpawnRequest};
 use os_abi::stream_abi::{
     RenderFrameBudget, RenderWatchdogAction, RenderWatchdogState, STREAM_FLAG_FIRST,
-    STREAM_FLAG_RERENDER_EPOCH, StreamBackpressureMode, StreamChunkHeaderV2,
-    StreamRenderHeartbeatV2,
+    STREAM_FLAG_RERENDER_EPOCH, StreamBackpressureMode, StreamChunkHeader, StreamRenderHeartbeat,
 };
 use os_abi::syscall_abi::ClosedSyscallOp;
 use os_console::{StreamConsumeOutcome, StreamOutputConsumer};
@@ -170,7 +169,7 @@ pub fn proof_l0_half_dim_veil_preserves_excluded_card_and_halves_outside() {
     let mut pipe = INIT_PIPE;
     let orig: u32 = kani::any();
     let mut fb = [orig; 16]; // 4x4 framebuffer
-    let card = DirtyRectV2 {
+    let card = DirtyRect {
         x: 1,
         y: 1,
         width: 2,
@@ -248,8 +247,9 @@ pub fn proof_stream_ring_block_bounded_vs_drop_oldest_gap() {
 pub fn proof_render_watchdog_l1_l2_l3_escalation_and_recovery() {
     let base: u64 = kani::any();
     kani::assume(base < 10_000);
-    let mut wd = RenderLivenessWatchdog::new(RenderWatchdogConfig::DEFAULT_INTERACTIVE);
-    let hb = StreamRenderHeartbeatV2::new();
+    let cfg = RenderWatchdogConfig::DEFAULT_INTERACTIVE;
+    let mut wd = RenderLivenessWatchdog::new(cfg);
+    let hb = StreamRenderHeartbeat::new();
     hb.pulse_loop(base, 2);
     hb.record_commit(base, 1, 1, 1);
 
@@ -257,22 +257,22 @@ pub fn proof_render_watchdog_l1_l2_l3_escalation_and_recovery() {
     assert_eq!(d0.state, RenderWatchdogState::Healthy);
     assert_eq!(d0.action, RenderWatchdogAction::None);
 
-    let d1 = wd.poll_heartbeat(&hb, base + 25);
+    let d1 = wd.poll_heartbeat(&hb, base + cfg.l1_stall_ticks + 10);
     assert_eq!(d1.state, RenderWatchdogState::L1Throttled);
     assert_eq!(d1.action, RenderWatchdogAction::ThrottleAndResync);
 
-    let d2 = wd.poll_heartbeat(&hb, base + 50);
+    let d2 = wd.poll_heartbeat(&hb, base + cfg.l2_stall_ticks + 10);
     assert_eq!(d2.state, RenderWatchdogState::L2RerenderForced);
     assert_eq!(d2.action, RenderWatchdogAction::ForceFullRerender);
     assert_eq!(d2.target_render_epoch, 2);
 
-    let d3 = wd.poll_heartbeat(&hb, base + 150);
+    let d3 = wd.poll_heartbeat(&hb, base + cfg.l3_stall_ticks + 10);
     assert_eq!(d3.state, RenderWatchdogState::L3RestartRequired);
     assert_eq!(d3.action, RenderWatchdogAction::RestartTerminalAndRerender);
     assert_eq!(d3.target_render_epoch, 3);
 
-    wd.acknowledge_terminal_restart(&hb, base + 151);
-    let d4 = wd.poll_heartbeat(&hb, base + 155);
+    wd.acknowledge_terminal_restart(&hb, base + cfg.l3_stall_ticks + 11);
+    let d4 = wd.poll_heartbeat(&hb, base + cfg.l3_stall_ticks + 15);
     assert_eq!(d4.state, RenderWatchdogState::Healthy);
     assert_eq!(d4.action, RenderWatchdogAction::None);
 }
@@ -295,7 +295,7 @@ pub fn proof_stream_consumer_ignores_stale_req_seq_and_honors_budget() {
     consumer.bind_request(7);
 
     let make_hdr = |req_seq: u32, chunk_seq: u32| {
-        StreamChunkHeaderV2 {
+        StreamChunkHeader {
             stream_id: 1,
             job_id: 1,
             req_seq,
@@ -308,7 +308,7 @@ pub fn proof_stream_consumer_ignores_stale_req_seq_and_honors_budget() {
             row_count: 1,
             render_epoch: 1,
             produced_tick: 10,
-            ..StreamChunkHeaderV2::default()
+            ..StreamChunkHeader::default()
         }
         .seal()
     };
@@ -333,7 +333,7 @@ pub fn proof_stream_consumer_ignores_stale_req_seq_and_honors_budget() {
         Ok(StreamConsumeOutcome::BudgetYielded)
     );
 
-    let hb = StreamRenderHeartbeatV2::new();
+    let hb = StreamRenderHeartbeat::new();
     hb.request_rerender_epoch(3);
     assert_eq!(
         consumer.accept_chunk(&live2, 1, Some(&hb)),
@@ -720,7 +720,7 @@ pub fn proof_vma_range_index_matches_linear_reference() {
 #[kani::unwind(8)]
 pub fn proof_ipc_lease_table_no_writable_aliasing_and_bulk_revoke() {
     let mut leases = IpcLeaseTable::<4>::new();
-    let rd = CallScopedLeaseV2 {
+    let rd = CallScopedLease {
         caller_domain_id: u32::from(DOMAIN_CONSOLE),
         caller_generation: 5,
         revocation_epoch: 1,
@@ -909,7 +909,7 @@ pub fn proof_terminal_lifecycle_anchor_teardown_cleans_channels_and_leases() {
             .is_ok()
     );
 
-    let rd = CallScopedLeaseV2 {
+    let rd = CallScopedLease {
         caller_domain_id: u32::from(DOMAIN_CONSOLE),
         caller_generation: 7,
         revocation_epoch: 1,
@@ -1012,7 +1012,7 @@ pub fn proof_ring1_approval_channel_one_shot_and_non_halt_isolation() {
     let Ok(intent) = ch.stage_t2_plan(ok_spec) else {
         return;
     };
-    let resp = ElicitationRespondPayloadV2 {
+    let resp = ElicitationRespondPayload {
         approval_id: intent.approval_id,
         policy_epoch: 1,
         session_badge: 7,
@@ -1054,7 +1054,7 @@ pub fn proof_ring1_approval_channel_one_shot_and_non_halt_isolation() {
     let Ok(h_intent) = ch.stage_t2_plan(halt_spec) else {
         return;
     };
-    let h_resp = ElicitationRespondPayloadV2 {
+    let h_resp = ElicitationRespondPayload {
         approval_id: h_intent.approval_id,
         bound_action_sha256: stub_approval_action_sha256(DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT),
         ..resp
@@ -1096,7 +1096,7 @@ pub fn proof_ring1_approval_channel_one_shot_and_non_halt_isolation() {
 )]
 pub fn proof_composite_device_and_rule_conflict_rejection() {
     let mut rules = DriverMatchTable::<4>::new();
-    let r_gpu = DriverMatchRuleV2 {
+    let r_gpu = DriverMatchRule {
         rule_id: 1,
         bus_kind: BUS_KIND_PCIE_ECAM,
         class_id: DriverClassId::ACCEL.0,
@@ -1105,10 +1105,10 @@ pub fn proof_composite_device_and_rule_conflict_rejection() {
         vendor_id: 0x10DE,
         device_id: 0x2684,
         driver_image_hash_prefix: 0x1001,
-        ..DriverMatchRuleV2::empty()
+        ..DriverMatchRule::empty()
     }
     .seal();
-    let r_conflict = DriverMatchRuleV2 {
+    let r_conflict = DriverMatchRule {
         rule_id: 2,
         bus_kind: BUS_KIND_PCIE_ECAM,
         class_id: DriverClassId::DISPLAY.0,
@@ -1117,10 +1117,10 @@ pub fn proof_composite_device_and_rule_conflict_rejection() {
         vendor_id: 0x10DE,
         device_id: 0x2684,
         driver_image_hash_prefix: 0x1002,
-        ..DriverMatchRuleV2::empty()
+        ..DriverMatchRule::empty()
     }
     .seal();
-    let r_pwr = DriverMatchRuleV2 {
+    let r_pwr = DriverMatchRule {
         rule_id: 3,
         bus_kind: BUS_KIND_ACPI_PLATFORM,
         class_id: DriverClassId::FIRMWARE_PLATFORM.0,
@@ -1128,7 +1128,7 @@ pub fn proof_composite_device_and_rule_conflict_rejection() {
         match_mask: SVC_MATCH_BUS | SVC_MATCH_CLASS,
         class_code: 0x06,
         driver_image_hash_prefix: 0x1003,
-        ..DriverMatchRuleV2::empty()
+        ..DriverMatchRule::empty()
     }
     .seal();
     assert!(rules.register_rule(r_gpu).is_ok());
@@ -1155,19 +1155,19 @@ pub fn proof_composite_device_and_rule_conflict_rejection() {
     };
     assert!(comp.register_spec(spec).is_ok());
 
-    let dev_gpu = DeviceDescV2 {
+    let dev_gpu = DeviceDesc {
         device_uid: 100,
         bus_kind: BUS_KIND_PCIE_ECAM,
         vendor_id: 0x10DE,
         device_id: 0x2684,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
-    let dev_pwr = DeviceDescV2 {
+    let dev_pwr = DeviceDesc {
         device_uid: 200,
         bus_kind: BUS_KIND_ACPI_PLATFORM,
         class_code: 0x06,
-        ..DeviceDescV2::empty()
+        ..DeviceDesc::empty()
     }
     .seal();
     let mut resolved = [ResolvedComposite {
@@ -1198,7 +1198,7 @@ pub fn proof_system_procmgr_rejects_non_ring1_realms() {
         return;
     };
     let mut pm = SystemProcManager::<4>::new();
-    let spawn_req = ProcSpawnRequestV2 {
+    let spawn_req = ProcSpawnRequest {
         unit_kind: ManagedUnitKind::SERVICE.0,
         unit_id: 10,
         domain_id: 20,
@@ -1212,7 +1212,7 @@ pub fn proof_system_procmgr_rejects_non_ring1_realms() {
         prio: 5,
         placement_class: 1,
         policy_epoch: 1,
-        ..ProcSpawnRequestV2::empty()
+        ..ProcSpawnRequest::empty()
     }
     .seal();
     let spec = ManagedUnitSpec {
@@ -1407,13 +1407,13 @@ pub fn proof_eevdf_vlag_and_timer_next_expiry_bounds() {
     assert_eq!(wheel.next_expiry_tick(), Some(expected));
 }
 
-// 27. Stage V1/V3: Exact dirty-rect coalescer leaks 0 unrasterized pixels & PointerEventV2 bounds.
+// 27. Stage V1/V3: Exact dirty-rect coalescer leaks 0 unrasterized pixels & PointerEvent bounds.
 #[kani::proof]
 #[kani::unwind(6)]
 pub fn proof_exact_coalesce_zero_pixel_leak_and_pointer_event_bounds() {
-    use os_abi::display_abi::DirtyRectV2;
+    use os_abi::display_abi::DirtyRect;
     use os_abi::pointer_abi::{
-        PTR_BTN_ALL, PTR_FLAG_ALL, PointerEventKind, PointerEventV2, PointerSeatRole,
+        PTR_BTN_ALL, PTR_FLAG_ALL, PointerEvent, PointerEventKind, PointerSeatRole,
     };
     use os_gfx_raster::coalesce_dirty_rects_exact;
 
@@ -1428,20 +1428,20 @@ pub fn proof_exact_coalesce_zero_pixel_leak_and_pointer_event_bounds() {
     kani::assume(x0 <= 128 && y0 <= 128 && w0 > 0 && w0 <= 64 && h0 > 0 && h0 <= 16);
     kani::assume(x1 <= 128 && y1 <= 128 && w1 > 0 && w1 <= 64 && h1 > 0 && h1 <= 16);
     let src = [
-        DirtyRectV2 {
+        DirtyRect {
             x: x0,
             y: y0,
             width: w0,
             height: h0,
         },
-        DirtyRectV2 {
+        DirtyRect {
             x: x1,
             y: y1,
             width: w1,
             height: h1,
         },
     ];
-    let mut out = [DirtyRectV2::default(); 2];
+    let mut out = [DirtyRect::default(); 2];
     let (n, consumed) = coalesce_dirty_rects_exact(&src, &mut out);
     assert_eq!(consumed, 2);
     assert!(n >= 1 && n <= 2);
@@ -1453,11 +1453,11 @@ pub fn proof_exact_coalesce_zero_pixel_leak_and_pointer_event_bounds() {
     }
     assert_eq!(out_area, src_area);
 
-    // PointerEventV2 validation fails closed on bad flags/buttons/uid=0.
+    // PointerEvent validation fails closed on bad flags/buttons/uid=0.
     let flags: u8 = kani::any();
     let buttons: u8 = kani::any();
     let uid: u32 = kani::any();
-    let pev = PointerEventV2::new(
+    let pev = PointerEvent::new(
         PointerEventKind::Wheel,
         flags,
         uid,
@@ -1480,7 +1480,7 @@ pub fn proof_exact_coalesce_zero_pixel_leak_and_pointer_event_bounds() {
 // ALLOW_REASON: O(1) deterministic CRC32C stubs isolate Ring 0 anti-bypass realm & uid uniqueness invariant.
 #[kani::stub(os_abi::codec::crc32c_abi, stub_fast_crc32c)]
 #[kani::stub(os_abi::codec::crc32c_const, stub_fast_crc32c)]
-// ALLOW_REASON: O(1) deterministic CRC32C update stubs keep symbolic DriverGrantBundleV2 seal bounded.
+// ALLOW_REASON: O(1) deterministic CRC32C update stubs keep symbolic DriverGrantBundle seal bounded.
 #[kani::stub(os_abi::codec::crc32c_update, stub_fast_crc32c_update)]
 #[kani::stub(os_abi::codec::crc32c_update_const, stub_fast_crc32c_update)]
 pub fn proof_driver_authority_non_pcie_uid_exclusivity_and_realm_gate() {
@@ -1488,7 +1488,7 @@ pub fn proof_driver_authority_non_pcie_uid_exclusivity_and_realm_gate() {
     use os_abi::constants::{
         BUS_KIND_USB_XHCI_HID, KERN_CAP_FLAG_LIVE, KERN_OBJ_NOTIFICATION, KERN_OBJ_SHM_RING,
     };
-    use os_abi::driver_grant::DriverGrantBundleV2;
+    use os_abi::driver_grant::DriverGrantBundle;
     use os_tcb::cspace::{CapEntry, CapSpace};
     use os_tcb::objects::DriverAuthorityTable;
 
@@ -1524,7 +1524,7 @@ pub fn proof_driver_authority_non_pcie_uid_exclusivity_and_realm_gate() {
     let n2 = cs
         .install_root(make_cap(4, KERN_OBJ_NOTIFICATION, 20))
         .map_or(0, |c| c.cap_id);
-    let b1 = DriverGrantBundleV2 {
+    let b1 = DriverGrantBundle {
         magic: 0,
         abi_version: 0,
         pcie_bdf: 0,
@@ -1551,7 +1551,7 @@ pub fn proof_driver_authority_non_pcie_uid_exclusivity_and_realm_gate() {
         bundle_crc32c: 0,
     }
     .new_sealed();
-    let b2 = DriverGrantBundleV2 {
+    let b2 = DriverGrantBundle {
         driver_domain_id: 20,
         shm_cap_slot: s2,
         notif_cap_slot: n2,
@@ -1574,13 +1574,13 @@ pub fn proof_driver_authority_non_pcie_uid_exclusivity_and_realm_gate() {
     }
 }
 
-// 29. Stage W1/W3: Seamless viewport dock bounds & Ring 0 SurfaceLeaseV2 L2 occluder clipping
+// 29. Stage W1/W3: Seamless viewport dock bounds & Ring 0 SurfaceLease L2 occluder clipping
 // guarantee zero out-of-bounds Y coordinates and zero pixel overlap with Layer 2 approval cards.
 #[kani::proof]
 #[kani::unwind(6)]
 pub fn proof_seamless_statusbar_and_surface_lease_zero_oob() {
-    use os_abi::compositor_abi::{SurfaceLeaseV2, clip_rect_against_lease};
-    use os_abi::display_abi::DirtyRectV2;
+    use os_abi::compositor_abi::{SurfaceLease, clip_rect_against_lease};
+    use os_abi::display_abi::DirtyRect;
     use os_gfx_raster::viewport_row_y_bounds;
 
     let fb_w: u16 = kani::any();
@@ -1606,18 +1606,18 @@ pub fn proof_seamless_statusbar_and_surface_lease_zero_oob() {
     kani::assume(ox < fb_w && oy < fb_h && ow >= 1 && oh >= 1);
     kani::assume(u32::from(ox) + u32::from(ow) <= u32::from(fb_w));
     kani::assume(u32::from(oy) + u32::from(oh) <= u32::from(fb_h));
-    let occ = DirtyRectV2 {
+    let occ = DirtyRect {
         x: ox,
         y: oy,
         width: ow,
         height: oh,
     };
-    let lease = SurfaceLeaseV2 {
+    let lease = SurfaceLease {
         surface_id: 1,
         owner_pid: 2,
         occluder_count: 1,
         active: 1,
-        clip_rect: DirtyRectV2 {
+        clip_rect: DirtyRect {
             x: 0,
             y: 0,
             width: fb_w,
@@ -1625,17 +1625,17 @@ pub fn proof_seamless_statusbar_and_surface_lease_zero_oob() {
         },
         occluders: [
             occ,
-            DirtyRectV2::default(),
-            DirtyRectV2::default(),
-            DirtyRectV2::default(),
+            DirtyRect::default(),
+            DirtyRect::default(),
+            DirtyRect::default(),
         ],
     };
-    let mut out = [DirtyRectV2::default(); 4];
+    let mut out = [DirtyRect::default(); 4];
     let n = clip_rect_against_lease(
         &lease,
         fb_w,
         fb_h,
-        DirtyRectV2 {
+        DirtyRect {
             x: 0,
             y: 0,
             width: fb_w,

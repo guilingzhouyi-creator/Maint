@@ -8,9 +8,9 @@
 
 use os_abi::arch_port::{ArchPort, AsidPoolId, FrameId, IommuDomainId, PagePerms, VSpaceId};
 use os_abi::audit::MacAuditEntry;
-use os_abi::boot::{BootRingTableV2, MemoryMapEntryV2};
-use os_abi::boot_info::KernelBootInfoV2;
-use os_abi::bus_frame::OperationManifestV2;
+use os_abi::boot::{BootRingTable, MemoryMapEntry};
+use os_abi::boot_info::KernelBootInfo;
+use os_abi::bus_frame::OperationManifest;
 use os_abi::codec::crc32c_abi;
 use os_abi::constants::{
     ABI_BOOT_MAGIC, ABI_FAST_IPC_MAGIC, ABI_NATIVE_INLINE_PAYLOAD_MAX, ABI_PAGE_SHIFT_4K,
@@ -22,14 +22,13 @@ use os_abi::constants::{
     SVC_TIER_T0_READ_ONLY, SVC_TIER_T1_REVERSIBLE,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::fast_ipc::FastIpcCapCallV2;
+use os_abi::fast_ipc::FastIpcCapCall;
 use os_abi::native_bus::{
-    ApprovalAuthority, FrontendKind, NativeCapRef, NativeOpKind, NativePrincipalRole,
-    NativeRequestV2,
+    ApprovalAuthority, FrontendKind, NativeCapRef, NativeOpKind, NativePrincipalRole, NativeRequest,
 };
-use os_abi::policy::{PrincipalCeilingV2, StaticNamespaceBindingV2, StaticUriPrefixV2};
-use os_abi::policy_desc::StaticPolicyDescV2;
-use os_abi::uri::CanonicalUriV2;
+use os_abi::policy::{PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
+use os_abi::policy_desc::StaticPolicyDesc;
+use os_abi::uri::CanonicalUri;
 use os_tcb::KernelState;
 use os_tcb::cspace::{CapEntry, NO_CAP};
 use os_tcb::endpoint_ctx::{EndpointRole, RegisteredEndpoint};
@@ -114,14 +113,14 @@ impl ArchPort for TestArch {
     }
 }
 
-fn prefix(raw: &str) -> StaticUriPrefixV2 {
-    CanonicalUriV2::from_raw(raw)
-        .and_then(|c| StaticUriPrefixV2::from_canonical(&c))
-        .unwrap_or_else(|_| StaticUriPrefixV2::empty())
+fn prefix(raw: &str) -> StaticUriPrefix {
+    CanonicalUri::from_raw(raw)
+        .and_then(|c| StaticUriPrefix::from_canonical(&c))
+        .unwrap_or_else(|_| StaticUriPrefix::empty())
 }
 
-fn make_manifest(tool_id: u32, flags: u16) -> OperationManifestV2 {
-    let mut m = OperationManifestV2 {
+fn make_manifest(tool_id: u32, flags: u16) -> OperationManifest {
+    let mut m = OperationManifest {
         tool_id,
         domain_id: DOMAIN_STORAGE,
         required_tier: SVC_TIER_T0_READ_ONLY,
@@ -141,7 +140,7 @@ fn make_manifest(tool_id: u32, flags: u16) -> OperationManifestV2 {
 }
 
 fn build_kernel(grant_user_app: bool) -> KernelState<TestArch, 32, 16, 8> {
-    let mut desc = StaticPolicyDescV2::zeroed();
+    let mut desc = StaticPolicyDesc::zeroed();
     desc.profile_id[..6].copy_from_slice(b"phase1");
     desc.profile_id_len = 6;
     desc.protected_count = 1;
@@ -149,7 +148,7 @@ fn build_kernel(grant_user_app: bool) -> KernelState<TestArch, 32, 16, 8> {
     desc.allowed_count = 1;
     desc.allowed_mutation_prefixes[0] = prefix("kern.storage://pool");
     desc.binding_count = 1;
-    desc.bindings[0] = StaticNamespaceBindingV2 {
+    desc.bindings[0] = StaticNamespaceBinding {
         mount_prefix: prefix("kern.storage://pool"),
         provider_scheme: prefix("kern.storage://"),
         target_root: prefix("kern.storage://pool"),
@@ -157,7 +156,7 @@ fn build_kernel(grant_user_app: bool) -> KernelState<TestArch, 32, 16, 8> {
         flags: 0,
         reserved: 0,
     };
-    let base_ceiling = |kind: u8, tier: u8| PrincipalCeilingV2 {
+    let base_ceiling = |kind: u8, tier: u8| PrincipalCeiling {
         kind,
         max_tier: tier,
         require_elicitation_for_t2: 1,
@@ -176,7 +175,7 @@ fn build_kernel(grant_user_app: bool) -> KernelState<TestArch, 32, 16, 8> {
         desc.ceilings[3] = base_ceiling(SVC_PRINCIPAL_AUTOMATION, SVC_TIER_T1_REVERSIBLE);
         desc.ceiling_count = 4;
     }
-    let mut boot = KernelBootInfoV2 {
+    let mut boot = KernelBootInfo {
         magic: ABI_BOOT_MAGIC,
         abi_version: ABI_VERSION,
         arch_id: KERN_ARCH_X86_64,
@@ -198,8 +197,8 @@ fn build_kernel(grant_user_app: bool) -> KernelState<TestArch, 32, 16, 8> {
         root_cnode_guard_bits: 0,
         boot_ring_count: 1,
         entropy_seed: [0x42; 32],
-        mem_map_entry_size: core::mem::size_of::<MemoryMapEntryV2>() as u16,
-        boot_ring_entry_size: core::mem::size_of::<BootRingTableV2>() as u16,
+        mem_map_entry_size: core::mem::size_of::<MemoryMapEntry>() as u16,
+        boot_ring_entry_size: core::mem::size_of::<BootRingTable>() as u16,
         reserved1: 0,
         kernel_cmd_ring_phys: 0x7000,
         kernel_cmd_ring_len: 64,
@@ -213,7 +212,7 @@ fn build_kernel(grant_user_app: bool) -> KernelState<TestArch, 32, 16, 8> {
     };
     let raw = boot.to_le_bytes();
     boot.header_crc32c = crc32c_abi(&raw[..184]);
-    static MANIFESTS: std::sync::OnceLock<[OperationManifestV2; 2]> = std::sync::OnceLock::new();
+    static MANIFESTS: std::sync::OnceLock<[OperationManifest; 2]> = std::sync::OnceLock::new();
     let manifests = MANIFESTS.get_or_init(|| {
         [
             make_manifest(
@@ -263,7 +262,7 @@ fn path0_zero_hash_fastpath_and_path1_transition_contracts() {
     };
 
     // Path 0 read: 100 consecutive calls succeed with zero audit ring growth.
-    let read_call = FastIpcCapCallV2 {
+    let read_call = FastIpcCapCall {
         magic: ABI_FAST_IPC_MAGIC,
         abi_version: ABI_VERSION,
         flags: 0,
@@ -288,7 +287,7 @@ fn path0_zero_hash_fastpath_and_path1_transition_contracts() {
     assert_eq!(k.audit().len(), 0);
 
     // Denied Path 0 call (stale generation) MUST fail closed AND record 1 denial audit entry.
-    let bad_call = FastIpcCapCallV2 {
+    let bad_call = FastIpcCapCall {
         cap_generation: cap.generation + 1,
         ..read_call
     };
@@ -299,7 +298,7 @@ fn path0_zero_hash_fastpath_and_path1_transition_contracts() {
     assert_eq!(k.audit().len(), 1);
 
     // Path 1 mutating call: pre-charges budget and appends exactly 1 keyed MAC audit record.
-    let write_call = FastIpcCapCallV2 {
+    let write_call = FastIpcCapCall {
         flags: KERN_FAST_IPC_FLAG_MUTATING,
         required_rights: KERN_CAP_RIGHT_WRITE,
         budget_charge_bytes: 256,
@@ -330,10 +329,10 @@ fn b1_protected_read_vs_public_discovery_and_a4_explicit_principals() {
     }) else {
         std::process::exit(101);
     };
-    let Ok(uri) = CanonicalUriV2::from_raw("kern.storage://pool/doc1") else {
+    let Ok(uri) = CanonicalUri::from_raw("kern.storage://pool/doc1") else {
         std::process::exit(101);
     };
-    let base_req = NativeRequestV2 {
+    let base_req = NativeRequest {
         domain_id: DOMAIN_STORAGE,
         operation_id: OP_STORAGE_READ,
         op_kind: NativeOpKind::Read,
@@ -353,7 +352,7 @@ fn b1_protected_read_vs_public_discovery_and_a4_explicit_principals() {
         k.invoke_native_with_commit(human_ep, &base_req, |_| Ok((0, 0, [0; 16], 0))),
         Err(KernelErrorCode::PermissionDenied)
     );
-    let public_req = NativeRequestV2 {
+    let public_req = NativeRequest {
         operation_id: OP_STORAGE_LIST,
         request_id: 2,
         ..base_req
@@ -498,7 +497,7 @@ fn mcs_scheduling_caller_grants_and_affine_tokens_contracts() {
 
 #[test]
 fn w2_amortized_fast_cap_batch_folds_audit_and_preserves_fail_closed() {
-    use os_abi::fast_ipc::FastIpcReplyV2;
+    use os_abi::fast_ipc::FastIpcReply;
 
     let mut k = build_kernel(false);
     let Ok(ep) = k.register_endpoint(RegisteredEndpoint {
@@ -528,7 +527,7 @@ fn w2_amortized_fast_cap_batch_folds_audit_and_preserves_fail_closed() {
         std::process::exit(101);
     };
 
-    let read_call = FastIpcCapCallV2 {
+    let read_call = FastIpcCapCall {
         magic: ABI_FAST_IPC_MAGIC,
         abi_version: ABI_VERSION,
         flags: 0,
@@ -542,7 +541,7 @@ fn w2_amortized_fast_cap_batch_folds_audit_and_preserves_fail_closed() {
         request_id: 10,
         words: [1, 2, 3],
     };
-    let write1 = FastIpcCapCallV2 {
+    let write1 = FastIpcCapCall {
         flags: KERN_FAST_IPC_FLAG_MUTATING,
         required_rights: KERN_CAP_RIGHT_WRITE,
         budget_charge_bytes: 128,
@@ -550,12 +549,12 @@ fn w2_amortized_fast_cap_batch_folds_audit_and_preserves_fail_closed() {
         words: [4, 5, 6],
         ..read_call
     };
-    let bad_gen = FastIpcCapCallV2 {
+    let bad_gen = FastIpcCapCall {
         cap_generation: cap.generation + 9,
         request_id: 12,
         ..write1
     };
-    let write2 = FastIpcCapCallV2 {
+    let write2 = FastIpcCapCall {
         budget_charge_bytes: 64,
         request_id: 13,
         words: [7, 8, 9],
@@ -563,7 +562,7 @@ fn w2_amortized_fast_cap_batch_folds_audit_and_preserves_fail_closed() {
     };
 
     let calls = [read_call, write1, bad_gen, write2];
-    let mut replies = [FastIpcReplyV2::ok(0, 0, 0, [0, 0]); 4];
+    let mut replies = [FastIpcReply::ok(0, 0, 0, [0, 0]); 4];
     let mut executed_reqs = 0usize;
     let ok_count = k.invoke_fast_cap_batch(ep, &calls, &mut replies, |entry, call| {
         executed_reqs += 1;
@@ -592,7 +591,7 @@ fn w2_amortized_fast_cap_batch_folds_audit_and_preserves_fail_closed() {
     }
     assert_eq!(k.audit().remaining_normal_slots(), 1);
     let edge_calls = [write1, bad_gen, write2];
-    let mut edge_replies = [FastIpcReplyV2::ok(0, 0, 0, [0, 0]); 3];
+    let mut edge_replies = [FastIpcReply::ok(0, 0, 0, [0, 0]); 3];
     let edge_ok = k.invoke_fast_cap_batch(ep, &edge_calls, &mut edge_replies, |_, c| {
         Ok([c.request_id, 0])
     });

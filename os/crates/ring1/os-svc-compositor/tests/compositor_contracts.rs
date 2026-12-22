@@ -3,27 +3,27 @@
 use os_abi::color_abi::{PAL_BG, PAL_FG, PAL_PATH_FG};
 use os_abi::compositor_abi::{
     CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
-    SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2,
+    SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDesc,
 };
 use os_abi::constants::{DOMAIN_CONSOLE, DOMAIN_GOV, UI_PIXEL_FMT_BGRX8888};
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
 use os_svc_compositor::{
     CompositorEngine, GLYPH_CHEVRON, GlyphAtlas8x16, OcclusionClipper, RasterGridParams,
-    TextSurfaceRasterizer, encode_pixel_v2, glyph_8x16,
+    TextSurfaceRasterizer, encode_pixel, glyph_8x16,
 };
 
 #[test]
 fn layer2_approval_mathematically_occludes_client_damage() {
     let mut pipe: CompositorEngine<8> = CompositorEngine::new();
-    let l0 = SurfaceLayerDescV2 {
+    let l0 = SurfaceLayerDesc {
         magic: 0,
         abi_version: 0,
         z_layer: CompositorLayerKind::Layer0ClientFullscreen as u8,
         visible: 1,
         surface_id: 1,
         owner_domain_id: u32::from(DOMAIN_CONSOLE),
-        clip_rect: DirtyRectV2 {
+        clip_rect: DirtyRect {
             x: 0,
             y: 0,
             width: 1024,
@@ -44,7 +44,7 @@ fn layer2_approval_mathematically_occludes_client_damage() {
     assert!(pipe.scene().is_direct_blit_eligible());
 
     // Untrusted console domain without SURFACE_CAP_TRUSTED_OVERLAY CANNOT register Layer 2.
-    let forged_l2 = SurfaceLayerDescV2 {
+    let forged_l2 = SurfaceLayerDesc {
         z_layer: CompositorLayerKind::Layer2TrustedApproval as u8,
         surface_id: 99,
         owner_domain_id: u32::from(DOMAIN_CONSOLE),
@@ -58,13 +58,13 @@ fn layer2_approval_mathematically_occludes_client_damage() {
     );
 
     // Capability-authorized domain registers trusted Layer 2 approval card at center.
-    let occ = DirtyRectV2 {
+    let occ = DirtyRect {
         x: 200,
         y: 200,
         width: 400,
         height: 160,
     };
-    let trusted_l2 = SurfaceLayerDescV2 {
+    let trusted_l2 = SurfaceLayerDesc {
         z_layer: CompositorLayerKind::Layer2TrustedApproval as u8,
         surface_id: 2,
         owner_domain_id: u32::from(DOMAIN_GOV),
@@ -75,7 +75,7 @@ fn layer2_approval_mathematically_occludes_client_damage() {
     .seal();
     assert!(pipe.scene_mut().upsert_layer(trusted_l2).is_ok());
     // Any delegated external domain carrying SURFACE_CAP_TRUSTED_OVERLAY is also accepted!
-    let ext_trusted_l2 = SurfaceLayerDescV2 {
+    let ext_trusted_l2 = SurfaceLayerDesc {
         surface_id: 3,
         owner_domain_id: 999,
         ..trusted_l2
@@ -85,11 +85,11 @@ fn layer2_approval_mathematically_occludes_client_damage() {
     assert!(pipe.scene_mut().remove_layer(3, 999).is_ok());
     assert!(!pipe.scene().is_direct_blit_eligible());
 
-    let mut out = [DirtyRectV2::default(); 8];
+    let mut out = [DirtyRect::default(); 8];
     let n = pipe.plan_frame_blits(
         1024,
         768,
-        &[DirtyRectV2 {
+        &[DirtyRect {
             x: 0,
             y: 0,
             width: 1024,
@@ -147,13 +147,13 @@ fn glyph_8x16_distinguishes_case_and_rasterizes_dirty_span_only() {
         pixel_format: UI_PIXEL_FMT_BGRX8888,
         theme,
     };
-    let mut rects = [DirtyRectV2::default(); 4];
+    let mut rects = [DirtyRect::default(); 4];
     let (n, px) = TextSurfaceRasterizer::rasterize_grid_diff(&params, &mut fb, &mut rects);
     assert_eq!(n, 1);
     assert_eq!(rects[0].width, 16);
     assert_eq!(rects[0].height, 16);
     assert_eq!(px, 256);
-    let expected_path_px = encode_pixel_v2(theme.color(PAL_PATH_FG), UI_PIXEL_FMT_BGRX8888);
+    let expected_path_px = encode_pixel(theme.color(PAL_PATH_FG), UI_PIXEL_FMT_BGRX8888);
     assert!(fb.contains(&expected_path_px));
 }
 
@@ -161,41 +161,40 @@ fn glyph_8x16_distinguishes_case_and_rasterizes_dirty_span_only() {
 fn d4_layer_scene_three_bitmasks_and_focus_lease_table_contracts() {
     use os_abi::compositor_abi::{
         CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_DIRECT_BLIT_ELIGIBLE,
-        SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2,
+        SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDesc,
     };
     use os_abi::error::KernelErrorCode;
     use os_svc_compositor::{FocusLeaseTable, LayerScene};
 
-    let mk =
-        |sid: u32, dom: u32, z: CompositorLayerKind, vis: u8, rect: DirtyRectV2, flags: u16| {
-            SurfaceLayerDescV2 {
-                magic: 0,
-                abi_version: 0,
-                z_layer: z as u8,
-                visible: vis,
-                surface_id: sid,
-                owner_domain_id: dom,
-                clip_rect: rect,
-                shm_va_or_phys: 0x1000,
-                width: 1280,
-                height: 720,
-                stride_pixels: 1280,
-                pixel_format: UI_PIXEL_FMT_BGRX8888,
-                flags,
-                generation: 1,
-                reserved0: 0,
-                crc32c: 0,
-            }
-            .seal()
-        };
+    let mk = |sid: u32, dom: u32, z: CompositorLayerKind, vis: u8, rect: DirtyRect, flags: u16| {
+        SurfaceLayerDesc {
+            magic: 0,
+            abi_version: 0,
+            z_layer: z as u8,
+            visible: vis,
+            surface_id: sid,
+            owner_domain_id: dom,
+            clip_rect: rect,
+            shm_va_or_phys: 0x1000,
+            width: 1280,
+            height: 720,
+            stride_pixels: 1280,
+            pixel_format: UI_PIXEL_FMT_BGRX8888,
+            flags,
+            generation: 1,
+            reserved0: 0,
+            crc32c: 0,
+        }
+        .seal()
+    };
 
-    let full = DirtyRectV2 {
+    let full = DirtyRect {
         x: 0,
         y: 0,
         width: 1280,
         height: 720,
     };
-    let card = DirtyRectV2 {
+    let card = DirtyRect {
         x: 380,
         y: 304,
         width: 520,

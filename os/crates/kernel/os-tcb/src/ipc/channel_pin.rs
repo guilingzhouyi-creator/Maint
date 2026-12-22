@@ -13,7 +13,7 @@ use os_abi::bitset_pool::SlotMask64;
 use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm, TerminalLifecycleAnchor};
 use os_abi::syscall_abi::ClosedSyscallOp;
-use os_abi::upcall_abi::{KernelUpcallEventV2, KernelUpcallKind, UpcallRingV2};
+use os_abi::upcall_abi::{KernelUpcallEvent, KernelUpcallKind, UpcallRing};
 
 use super::lease_table::IpcLeaseTable;
 
@@ -74,14 +74,14 @@ impl SyscallRealmPolicy {
 
     /// Emit a Ring 0 -> Ring 1 `SecurityViolation` upcall whenever an escalation attempt is blocked.
     pub fn emit_violation_upcall<const CAP: usize>(
-        upcalls: &mut UpcallRingV2<CAP>,
+        upcalls: &mut UpcallRing<CAP>,
         gov_domain_id: u32,
         caller_domain_id: u32,
         caller_pid: u16,
         op_code: u32,
         tick: u64,
     ) -> Result<u64, KernelErrorCode> {
-        upcalls.push(KernelUpcallEventV2 {
+        upcalls.push(KernelUpcallEvent {
             kind: KernelUpcallKind::SecurityViolation as u16,
             severity: 3,
             target_domain_id: gov_domain_id,
@@ -89,7 +89,7 @@ impl SyscallRealmPolicy {
             subject_id: u32::from(caller_pid),
             detail_code: op_code,
             tick,
-            ..KernelUpcallEventV2::empty()
+            ..KernelUpcallEvent::empty()
         })
     }
 }

@@ -221,6 +221,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-explorer-bin"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+ "os-gfx-raster",
+ "os-user-rt",
+]
+
+[[package]]
 name = "os-formal-proofs"
 version = "0.1.0"
 dependencies = [
@@ -266,6 +275,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-inputdrv-bin"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+ "os-arch-x86_64",
+ "os-drv-input",
+ "os-user-rt",
+]
+
+[[package]]
 name = "os-kernel"
 version = "0.1.0"
 dependencies = [
@@ -289,7 +308,6 @@ name = "os-native-runtime"
 version = "0.1.0"
 dependencies = [
  "os-abi",
- "os-svc-compositor",
 ]
 
 [[package]]

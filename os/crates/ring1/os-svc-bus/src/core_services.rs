@@ -1,23 +1,24 @@
-//! Self-registering per-domain `IdlOpContractV2` descriptors for GateOS core Ring 1 services
+//! Self-registering per-domain `IdlOpContract` descriptors for GateOS core Ring 1 services
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap; same `IdlSchemaRegistry::register` path
 //! as dynamic external services loaded after boot).
 
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_FIRMWARE, DOMAIN_GOV,
-    DOMAIN_IDL_REGISTRY, DOMAIN_PROCMGR, DOMAIN_USER_PROCMGR, IDL_CONTRACT_CANCELLABLE,
-    IDL_CONTRACT_IDEMPOTENT, IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_NEEDS_TELEMETRY,
-    IDL_CONTRACT_REQUIRES_APPROVAL, IDL_CONTRACT_REVERSIBLE, IDL_CONTRACT_SUPPORTS_PREVIEW,
-    IDL_EFFECT_DESTRUCTIVE, IDL_EFFECT_PRIVILEGED_POLICY, IDL_EFFECT_READ_ONLY,
-    IDL_EFFECT_WRITE_EPHEMERAL, IDL_MAX_PARAMS, KERN_CAP_RIGHT_CONFIGURE, KERN_CAP_RIGHT_INVOKE,
-    KERN_CAP_RIGHT_READ, KERN_OBJ_DEVICE, KERN_OBJ_DISPLAY_SURFACE, KERN_OBJ_ENDPOINT,
-    KERN_OBJ_GOV_ADMIN, KERN_OBJ_NAMESPACE, KERN_OBJ_TCB, OP_COMPOSITOR_STATS, OP_CONSOLE_CLEAR,
-    OP_CONSOLE_HELP, OP_CONSOLE_POWER_HALT, OP_CONSOLE_STATUS, OP_CONSOLE_THEME, OP_DEVMGR_PROBE,
-    OP_DEVMGR_TREE, OP_FW_TELEMETRY_READ, OP_GOV_INSPECT, OP_IDL_SCHEMA_INSPECT,
-    OP_IDL_SCHEMA_LIST, OP_PROCMGR_INSPECT, OP_PROCMGR_MEM_STATS, OP_PROCMGR_SCHED_STATS,
-    OP_USER_JOB_CANCEL, OP_USER_JOBS_LIST, SVC_TIER_T0_READ_ONLY, SVC_TIER_T2_ELEVATED,
+    DOMAIN_IDL_REGISTRY, DOMAIN_MEMORY, DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED,
+    DOMAIN_USER_PROCMGR, IDL_CONTRACT_CANCELLABLE, IDL_CONTRACT_IDEMPOTENT,
+    IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_NEEDS_TELEMETRY, IDL_CONTRACT_REQUIRES_APPROVAL,
+    IDL_CONTRACT_REVERSIBLE, IDL_CONTRACT_SUPPORTS_PREVIEW, IDL_EFFECT_DESTRUCTIVE,
+    IDL_EFFECT_PRIVILEGED_POLICY, IDL_EFFECT_READ_ONLY, IDL_EFFECT_WRITE_EPHEMERAL, IDL_MAX_PARAMS,
+    IDL_PARAM_HAS_BOUNDS, KERN_CAP_RIGHT_CONFIGURE, KERN_CAP_RIGHT_INVOKE, KERN_CAP_RIGHT_READ,
+    KERN_OBJ_DEVICE, KERN_OBJ_DISPLAY_SURFACE, KERN_OBJ_ENDPOINT, KERN_OBJ_GOV_ADMIN,
+    KERN_OBJ_NAMESPACE, KERN_OBJ_TCB, OP_COMPOSITOR_FOCUS_SWITCH, OP_COMPOSITOR_STATS,
+    OP_CONSOLE_CLEAR, OP_CONSOLE_HELP, OP_CONSOLE_POWER_HALT, OP_CONSOLE_STATUS, OP_CONSOLE_THEME,
+    OP_DEVMGR_PROBE, OP_DEVMGR_TREE, OP_FW_TELEMETRY_READ, OP_GOV_INSPECT, OP_IDL_SCHEMA_INSPECT,
+    OP_IDL_SCHEMA_LIST, OP_USER_JOB_CANCEL, OP_USER_JOBS_LIST, SVC_TIER_T0_READ_ONLY,
+    SVC_TIER_T1_REVERSIBLE, SVC_TIER_T2_ELEVATED,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlEffectMask, IdlOpContractV2, IdlParamSpecV2, copy_fixed_ascii};
+use os_abi::idl::{IdlEffectMask, IdlOpContract, IdlParamSpec, copy_fixed_ascii};
 use os_abi::native_bus::NativeOpKind;
 
 use crate::idl_registry::IdlSchemaRegistry;
@@ -27,7 +28,10 @@ pub use crate::core_services_storage::{
     CORE_CONTRACT_SHA256S, NS_SERVICE_DESC, STORAGE_SERVICE_DESC,
 };
 use crate::core_services_storage::{
-    P_APPROVAL, P_JOB_CANCEL, P_NAME, core_domain_base_offset, pack_value_hints,
+    P_APPROVAL, P_JOB_CANCEL, P_NAME, core_domain_base_offset, pack_value_hints, param_spec,
+};
+pub use crate::core_services_sys::{
+    MEMORY_SERVICE_DESC, PROCMGR_SERVICE_DESC, RESCUE_SERVICE_DESC, SCHED_SERVICE_DESC,
 };
 
 /// Total count of standard core contracts self-registered across the 10 core domain descriptors.
@@ -58,7 +62,7 @@ pub(crate) struct OpDef {
     pub effect_bits: u32,
     pub contract_flags: u16,
     pub required_rights: u32,
-    pub params: &'static [IdlParamSpecV2],
+    pub params: &'static [IdlParamSpec],
     pub value_hints: &'static [(u16, &'static str)],
 }
 
@@ -68,10 +72,10 @@ impl OpDef {
         self
     }
 
-    pub(crate) const fn build_with_sha(&self, schema_sha256: [u8; 32]) -> IdlOpContractV2 {
+    pub(crate) const fn build_with_sha(&self, schema_sha256: [u8; 32]) -> IdlOpContract {
         let (name, name_len) = copy_fixed_ascii::<48>(self.name);
         let (summary, summary_len) = copy_fixed_ascii::<64>(self.summary);
-        let mut params = [IdlParamSpecV2::empty(); IDL_MAX_PARAMS];
+        let mut params = [IdlParamSpec::empty(); IDL_MAX_PARAMS];
         let pcount = if self.params.len() < IDL_MAX_PARAMS {
             self.params.len()
         } else {
@@ -85,13 +89,13 @@ impl OpDef {
         let value_hints_pool = pack_value_hints(params.split_at_mut(pcount).0, self.value_hints);
         let cap_kind = match self.domain_id {
             DOMAIN_COMPOSITOR => KERN_OBJ_DISPLAY_SURFACE,
-            DOMAIN_GOV => KERN_OBJ_GOV_ADMIN,
-            DOMAIN_PROCMGR | DOMAIN_USER_PROCMGR => KERN_OBJ_TCB,
+            DOMAIN_GOV | DOMAIN_RESCUE => KERN_OBJ_GOV_ADMIN,
+            DOMAIN_PROCMGR | DOMAIN_USER_PROCMGR | DOMAIN_MEMORY | DOMAIN_SCHED => KERN_OBJ_TCB,
             DOMAIN_CONSOLE | DOMAIN_IDL_REGISTRY => KERN_OBJ_ENDPOINT,
             os_abi::constants::DOMAIN_NS => KERN_OBJ_NAMESPACE,
             _ => KERN_OBJ_DEVICE,
         };
-        IdlOpContractV2 {
+        IdlOpContract {
             domain_id: self.domain_id,
             operation_id: self.operation_id,
             contract_version: 1,
@@ -115,7 +119,7 @@ impl OpDef {
         }
     }
 
-    pub(crate) const fn seal(&self) -> IdlOpContractV2 {
+    pub(crate) const fn seal(&self) -> IdlOpContract {
         self.build_with_sha([0; 32]).sealed()
     }
 }
@@ -126,7 +130,7 @@ pub(crate) const fn ro(
     domain_id: u16,
     operation_id: u32,
     op_kind: NativeOpKind,
-    params: &'static [IdlParamSpecV2],
+    params: &'static [IdlParamSpec],
 ) -> OpDef {
     OpDef {
         name,
@@ -198,17 +202,41 @@ impl Ring1ServicePort for CoreDomainDescriptor {
     }
 }
 
+const P_FOCUS_SWITCH: &[IdlParamSpec] = &[param_spec(
+    1,
+    "slot",
+    os_abi::idl::IdlPrimitiveType::U16,
+    IDL_PARAM_HAS_BOUNDS,
+    1,
+    7,
+)];
+
 pub const COMPOSITOR_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
     domain_id: DOMAIN_COMPOSITOR,
     service_name: "ring1.compositor",
-    ops: &[ro(
-        "compositor.stats",
-        "Inspect compositor direct-blit hits, layers, and occlusions",
-        DOMAIN_COMPOSITOR,
-        OP_COMPOSITOR_STATS,
-        NativeOpKind::Read,
-        &[],
-    )],
+    ops: &[
+        ro(
+            "compositor.stats",
+            "Inspect compositor direct-blit hits, layers, and occlusions",
+            DOMAIN_COMPOSITOR,
+            OP_COMPOSITOR_STATS,
+            NativeOpKind::Read,
+            &[],
+        ),
+        OpDef {
+            name: "focus.switch",
+            summary: "Switch hardware input focus across active Ring 2 slots",
+            domain_id: DOMAIN_COMPOSITOR,
+            operation_id: OP_COMPOSITOR_FOCUS_SWITCH,
+            op_kind: NativeOpKind::Execute,
+            required_tier: SVC_TIER_T1_REVERSIBLE,
+            effect_bits: IDL_EFFECT_WRITE_EPHEMERAL,
+            contract_flags: F_T1,
+            required_rights: KERN_CAP_RIGHT_CONFIGURE,
+            params: P_FOCUS_SWITCH,
+            value_hints: &[(1, "1|3\x1FTarget Ring 2 slot (omit to cycle)")],
+        },
+    ],
 };
 
 pub const CONSOLE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
@@ -252,7 +280,7 @@ pub const CONSOLE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             contract_flags: IDL_CONTRACT_IDEMPOTENT | IDL_CONTRACT_LOCAL_RING2,
             required_rights: KERN_CAP_RIGHT_INVOKE,
             params: P_NAME,
-            value_hints: &[(1, "slate-dark|midnight|high-contrast")],
+            value_hints: &[(1, "slate-dark|midnight|high-contrast\x1FTheme preset name")],
         },
         OpDef {
             name: "power.halt",
@@ -265,7 +293,7 @@ pub const CONSOLE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             contract_flags: F_T2,
             required_rights: KERN_CAP_RIGHT_CONFIGURE | KERN_CAP_RIGHT_INVOKE,
             params: P_APPROVAL,
-            value_hints: &[],
+            value_hints: &[(1, "\x1FPre-issued T2 approval token")],
         },
         ro(
             "sys.status",
@@ -338,7 +366,8 @@ pub const IDL_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             OP_IDL_SCHEMA_INSPECT,
             NativeOpKind::Read,
             P_NAME,
-        ),
+        )
+        .with_hints(&[(1, "\x1FRegistered IDL verb name")]),
         OpDef {
             name: "idl.list",
             summary: "Enumerate registered Native OS IDL schemas and fingerprints",
@@ -372,7 +401,7 @@ pub const USER_PROCMGR_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor
                 | IDL_CONTRACT_LOCAL_RING2,
             required_rights: KERN_CAP_RIGHT_INVOKE,
             params: P_JOB_CANCEL,
-            value_hints: &[],
+            value_hints: &[(1, "\x1FActive Ring 2 user job ID")],
         },
         OpDef {
             name: "jobs.list",
@@ -390,37 +419,6 @@ pub const USER_PROCMGR_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor
     ],
 };
 
-pub const PROCMGR_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
-    domain_id: DOMAIN_PROCMGR,
-    service_name: "ring1.procmgr",
-    ops: &[
-        ro(
-            "mem.stats",
-            "Inspect Ring 0 private/shared memory commit and slab stats",
-            DOMAIN_PROCMGR,
-            OP_PROCMGR_MEM_STATS,
-            NativeOpKind::Read,
-            &[],
-        ),
-        ro(
-            "proc.list",
-            "Inspect active Ring 1 services, isolated drivers, and health",
-            DOMAIN_PROCMGR,
-            OP_PROCMGR_INSPECT,
-            NativeOpKind::Read,
-            &[],
-        ),
-        ro(
-            "sched.stats",
-            "Inspect Ring 0 CpuCoreScheduler and Ring 1 AsyncTaskScheduler",
-            DOMAIN_PROCMGR,
-            OP_PROCMGR_SCHED_STATS,
-            NativeOpKind::Read,
-            &[],
-        ),
-    ],
-};
-
 /// Default ordered list of core domain descriptors for manifest-driven boot registration.
 pub const CORE_DOMAIN_SERVICES: &[&CoreDomainDescriptor] = &[
     &COMPOSITOR_SERVICE_DESC,
@@ -431,6 +429,9 @@ pub const CORE_DOMAIN_SERVICES: &[&CoreDomainDescriptor] = &[
     &IDL_SERVICE_DESC,
     &USER_PROCMGR_SERVICE_DESC,
     &PROCMGR_SERVICE_DESC,
+    &MEMORY_SERVICE_DESC,
+    &SCHED_SERVICE_DESC,
+    &RESCUE_SERVICE_DESC,
     &NS_SERVICE_DESC,
     &STORAGE_SERVICE_DESC,
 ];

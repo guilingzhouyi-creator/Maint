@@ -6,7 +6,7 @@
 //! Once authorized, Ring 1/2 compute domains submit batches directly to their doorbell with
 //! zero Ring 0 syscalls on the hot data path.
 
-use os_abi::accel_grant::{AccelQueueGrantV2, TimelineFenceV2};
+use os_abi::accel_grant::{AccelQueueGrant, TimelineFence};
 use os_abi::codec::ranges_overlap_u64;
 use os_abi::constants::{
     KERN_OBJ_DEVICE, KERN_OBJ_FRAME, KERN_OBJ_IOMMU_DOMAIN, KERN_OBJ_SHM_RING,
@@ -131,7 +131,7 @@ impl<const MAX_QUEUES: usize> AccelAuthorityTable<MAX_QUEUES> {
     /// and kernel reserved physical ranges.
     pub fn register_accel_queue<const N: usize, const E: usize>(
         &mut self,
-        grant: &AccelQueueGrantV2,
+        grant: &AccelQueueGrant,
         cspace: &CapSpace<N, E>,
         kernel_reserved_ranges: &[(u64, u64)],
     ) -> Result<u8, KernelErrorCode> {
@@ -248,12 +248,12 @@ impl<const MAX_QUEUES: usize> AccelAuthorityTable<MAX_QUEUES> {
         Ok(self.records[slot].vram_dma_budget_bytes - next)
     }
 
-    /// Single-call atomic quarantine: poisons the userspace `TimelineFenceV2`, revokes doorbell,
+    /// Single-call atomic quarantine: poisons the userspace `TimelineFence`, revokes doorbell,
     /// IOMMU, and fence capabilities in `cspace`, clears PASID/BAR registration, and bumps gen.
     pub fn quarantine_accel_queue<const N: usize, const E: usize>(
         &mut self,
         pasid: u32,
-        fence: &TimelineFenceV2,
+        fence: &TimelineFence,
         cspace: &mut CapSpace<N, E>,
     ) -> Result<AccelQuarantineReport, KernelErrorCode> {
         let Some(slot) = self.slot_for_pasid(pasid) else {

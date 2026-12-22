@@ -2,7 +2,7 @@
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, depends strictly on `os-abi`).
 //!
 //! Reference Open Driver Class Manager #3 (`DriverClassId::FIRMWARE_PLATFORM`), managing
-//! non-TCB platform firmware nodes exported read-only by Ring 0 via `FirmwareNodeDescV2`:
+//! non-TCB platform firmware nodes exported read-only by Ring 0 via `FirmwareNodeDesc`:
 //! ACPI Thermal/Power telemetry, SMBIOS inventory, TPM2 attestation proxy, and UEFI Capsule
 //! staging — strictly in `PassthroughMode::KernelMediated` / `PreAuthBatch` with ZERO Ring 0
 //! privilege and ZERO direct register writes.

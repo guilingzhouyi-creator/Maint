@@ -1,0 +1,437 @@
+//! Unified Ring 2 command draft buffer (`DraftState`), interactive drawers (`ActiveDrawer`),
+//! UTF-8 scalar-boundary cursor editing, 256-byte hard-cap invalidation, multi-line paste
+//! isolation, and ANSI + Unicode Bidi visible escaping (`#![no_std]`, `#![forbid(unsafe_code)]`).
+
+use os_abi::ascii_fmt::{copy_ascii_at, write_hex_byte_upper};
+use os_abi::utf8::{floor_char_boundary, str_from_fixed};
+
+use crate::completion::schema_complete::{CompletionKind, CompletionPlan};
+use crate::completion::syntax_predict::PredictionResult;
+use crate::parse::command::MAX_CONSOLE_LINE_BYTES;
+
+/// Active Ring 2 non-authoritative interactive drawer (`#[repr(u8)]` so `None = 0` stays `.bss`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActiveDrawer {
+    #[default]
+    None = 0,
+    /// Multi-candidate completion drawer: Up/Down moves `selected`; Enter fills draft (never auto-submits).
+    CandidateList { selected: u8, count: u8 } = 1,
+    /// `F1` inline field help showing parameter types, bounds, required flags, and canonical usage.
+    FieldHelp = 2,
+    /// `Ctrl+P` zero-write preview drawer awaiting explicit operator confirmation.
+    PreviewConfirm { req_seq: u32 } = 3,
+    /// Multi-line paste staging drawer: isolates pasted lines without auto-executing newlines.
+    PasteStaging { line_count: u8, first_line_len: u16 } = 4,
+}
+
+/// Outcome of staging pasted text into [`DraftState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteOutcome {
+    Inserted,
+    StagedMultiLine { lines: u8 },
+    OverflowInvalidated,
+}
+
+/// Returns `true` for Unicode Bidirectional control/override characters that could spoof visual order.
+#[inline]
+#[must_use]
+pub const fn is_bidi_override(cp: u32) -> bool {
+    matches!(
+        cp,
+        0x202A..=0x202E | 0x2066..=0x2069 | 0x200E..=0x200F | 0x061C
+    )
+}
+
+/// Visibly escape ASCII control bytes (`< 0x20` / `0x7F` -> `\xHH`) and Unicode Bidi override
+/// codepoints (`\u{HHHH}`) into `out` without splitting UTF-8 codepoints.
+#[must_use]
+pub fn escape_display_text(input: &str, out: &mut [u8]) -> usize {
+    let mut pos = 0usize;
+    let mut enc = [0u8; 4];
+    for ch in input.chars() {
+        let cp = u32::from(ch);
+        if cp < 0x20 || cp == 0x7F {
+            if pos + 4 > out.len() {
+                break;
+            }
+            out[pos] = b'\\';
+            out[pos + 1] = b'x';
+            pos = write_hex_byte_upper(out, pos + 2, cp as u8);
+        } else if is_bidi_override(cp) {
+            if pos + 8 > out.len() {
+                break;
+            }
+            pos = copy_ascii_at(out, pos, "\\u{");
+            pos = write_hex_byte_upper(out, pos, ((cp >> 8) & 0xFF) as u8);
+            pos = write_hex_byte_upper(out, pos, (cp & 0xFF) as u8);
+            pos = copy_ascii_at(out, pos, "}");
+        } else {
+            let s = ch.encode_utf8(&mut enc).as_bytes();
+            if pos + s.len() > out.len() {
+                break;
+            }
+            out[pos..pos + s.len()].copy_from_slice(s);
+            pos += s.len();
+        }
+    }
+    floor_char_boundary(out, pos)
+}
+
+#[inline]
+const fn prev_char_boundary(bytes: &[u8], pos: usize) -> usize {
+    if pos == 0 {
+        return 0;
+    }
+    let mut i = pos - 1;
+    while i > 0 && (bytes[i] & 0xC0) == 0x80 {
+        i -= 1;
+    }
+    i
+}
+
+#[inline]
+const fn next_char_boundary(bytes: &[u8], len: usize, pos: usize) -> usize {
+    if pos >= len {
+        return len;
+    }
+    let mut i = pos + 1;
+    while i < len && (bytes[i] & 0xC0) == 0x80 {
+        i += 1;
+    }
+    i
+}
+
+/// Shared Ring 2 canonical draft state (`<= 256 B` hard cap, UTF-8 scalar cursor, drawer state).
+#[derive(Debug, Clone)]
+pub struct DraftState {
+    pub buf: [u8; MAX_CONSOLE_LINE_BYTES],
+    pub len: usize,
+    pub cursor: usize,
+    /// When `true`, input exceeded `256 B` and the ENTIRE draft is invalid (never truncate-execute!).
+    pub overflowed: bool,
+    pub paste_buf: [u8; MAX_CONSOLE_LINE_BYTES],
+    pub paste_len: usize,
+    pub cand_items: [[u8; 48]; 6],
+    pub cand_lens: [u8; 6],
+    pub cand_meta: [[u8; 64]; 6],
+    pub cand_meta_lens: [u8; 6],
+    pub cand_kind: CompletionKind,
+    pub cand_replace_start: u16,
+    pub cand_append_space: bool,
+    pub drawer: ActiveDrawer,
+}
+
+impl Default for DraftState {
+    fn default() -> Self {
+        Self::new_const()
+    }
+}
+
+impl DraftState {
+    #[must_use]
+    pub const fn new_const() -> Self {
+        Self {
+            buf: [0u8; MAX_CONSOLE_LINE_BYTES],
+            len: 0,
+            cursor: 0,
+            overflowed: false,
+            paste_buf: [0u8; MAX_CONSOLE_LINE_BYTES],
+            paste_len: 0,
+            cand_items: [[0u8; 48]; 6],
+            cand_lens: [0u8; 6],
+            cand_meta: [[0u8; 64]; 6],
+            cand_meta_lens: [0u8; 6],
+            cand_kind: CompletionKind::Verb,
+            cand_replace_start: 0,
+            cand_append_space: false,
+            drawer: ActiveDrawer::None,
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0 && !self.overflowed
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        str_from_fixed(&self.buf, self.len)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn cursor_char_col(&self) -> usize {
+        let prefix = str_from_fixed(&self.buf, self.cursor.min(self.len));
+        prefix.chars().count()
+    }
+
+    /// Scrub active draft bytes, cursor, overflow flag, staged paste, and drawer state.
+    pub fn clear(&mut self) {
+        self.buf[..self.len.min(MAX_CONSOLE_LINE_BYTES)].fill(0);
+        self.len = 0;
+        self.cursor = 0;
+        self.overflowed = false;
+        self.paste_buf[..self.paste_len.min(MAX_CONSOLE_LINE_BYTES)].fill(0);
+        self.paste_len = 0;
+        self.cand_lens = [0u8; 6];
+        self.cand_meta_lens = [0u8; 6];
+        self.cand_kind = CompletionKind::Verb;
+        self.cand_replace_start = 0;
+        self.cand_append_space = false;
+        self.drawer = ActiveDrawer::None;
+    }
+
+    /// Replace the entire draft with UTF-8 string `s`, marking `overflowed` if `s.len() > 256`.
+    pub fn set_text(&mut self, s: &str) -> bool {
+        let b = s.as_bytes();
+        if b.len() > MAX_CONSOLE_LINE_BYTES {
+            self.overflowed = true;
+            return false;
+        }
+        self.buf[..b.len()].copy_from_slice(b);
+        self.len = b.len();
+        self.cursor = b.len();
+        self.overflowed = false;
+        true
+    }
+
+    /// Insert one Unicode scalar at `self.cursor` (UTF-8 boundary safe).
+    /// Exceeding `256 B` invalidates the whole draft (`overflowed = true`) instead of truncating.
+    pub fn insert_scalar(&mut self, scalar: u32) -> bool {
+        let Some(ch) = char::from_u32(scalar) else {
+            return false;
+        };
+        if scalar < 0x20 || scalar == 0x7F {
+            return false;
+        }
+        let mut enc = [0u8; 4];
+        let eb = ch.encode_utf8(&mut enc).as_bytes();
+        let clen = eb.len();
+        if self.len.saturating_add(clen) > MAX_CONSOLE_LINE_BYTES {
+            self.overflowed = true;
+            return false;
+        }
+        let pos = self.cursor.min(self.len);
+        if pos < self.len {
+            self.buf.copy_within(pos..self.len, pos + clen);
+        }
+        self.buf[pos..pos + clen].copy_from_slice(eb);
+        self.len += clen;
+        self.cursor = pos + clen;
+        true
+    }
+
+    /// Append suffix bytes at the end of draft (e.g., inline ghost completion).
+    pub fn append_suffix(&mut self, suffix: &str) -> usize {
+        let sb = suffix.as_bytes();
+        if self.len.saturating_add(sb.len()) > MAX_CONSOLE_LINE_BYTES {
+            self.overflowed = true;
+            return 0;
+        }
+        let n = sb.len();
+        if n > 0 {
+            self.buf[self.len..self.len + n].copy_from_slice(sb);
+            self.len += n;
+            self.cursor = self.len;
+        }
+        n
+    }
+
+    /// Delete one complete UTF-8 scalar immediately preceding `self.cursor`.
+    pub fn backspace_scalar(&mut self) -> bool {
+        if self.overflowed {
+            self.overflowed = false;
+            return true;
+        }
+        if self.cursor == 0 || self.len == 0 {
+            return false;
+        }
+        let cur = self.cursor.min(self.len);
+        let prev = prev_char_boundary(&self.buf[..self.len], cur);
+        if cur < self.len {
+            self.buf.copy_within(cur..self.len, prev);
+        }
+        self.len -= cur - prev;
+        self.cursor = prev;
+        true
+    }
+
+    pub fn move_left(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        self.cursor = prev_char_boundary(&self.buf[..self.len], self.cursor.min(self.len));
+        true
+    }
+
+    pub fn move_right(&mut self) -> bool {
+        if self.cursor >= self.len {
+            return false;
+        }
+        self.cursor = next_char_boundary(&self.buf[..self.len], self.len, self.cursor);
+        true
+    }
+
+    /// Stage pasted text safely: multi-line paste NEVER auto-executes newlines; `> 256 B` marks overflow.
+    pub fn stage_paste(&mut self, raw: &str) -> PasteOutcome {
+        if raw.len() > MAX_CONSOLE_LINE_BYTES {
+            self.overflowed = true;
+            self.drawer = ActiveDrawer::None;
+            return PasteOutcome::OverflowInvalidated;
+        }
+        let has_nl = raw.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r');
+        if !has_nl {
+            let mut ok = true;
+            for ch in raw.chars() {
+                if !self.insert_scalar(u32::from(ch)) {
+                    ok = false;
+                    break;
+                }
+            }
+            return if ok {
+                PasteOutcome::Inserted
+            } else {
+                PasteOutcome::OverflowInvalidated
+            };
+        }
+        let mut lines = 0u8;
+        let mut first: &str = "";
+        for part in raw.split(['\n', '\r']) {
+            let trimmed = part.trim();
+            if !trimmed.is_empty() {
+                if first.is_empty() {
+                    first = trimmed;
+                }
+                lines = lines.saturating_add(1);
+            }
+        }
+        let fb = first.as_bytes();
+        let flen = floor_char_boundary(fb, MAX_CONSOLE_LINE_BYTES);
+        self.paste_buf[..flen].copy_from_slice(&fb[..flen]);
+        self.paste_len = flen;
+        self.drawer = ActiveDrawer::PasteStaging {
+            line_count: lines.max(1),
+            first_line_len: flen as u16,
+        };
+        PasteOutcome::StagedMultiLine {
+            lines: lines.max(1),
+        }
+    }
+
+    /// Copy the staged first line into the editable draft without submitting.
+    pub fn accept_staged_paste(&mut self) -> bool {
+        if !matches!(self.drawer, ActiveDrawer::PasteStaging { .. }) {
+            return false;
+        }
+        let n = self.paste_len.min(MAX_CONSOLE_LINE_BYTES);
+        self.buf[..n].copy_from_slice(&self.paste_buf[..n]);
+        self.len = n;
+        self.cursor = n;
+        self.overflowed = false;
+        self.paste_len = 0;
+        self.drawer = ActiveDrawer::None;
+        true
+    }
+
+    /// Replace active token slice `start..self.len` with `token` (optionally appending `' '`).
+    pub fn replace_token(&mut self, start: usize, token: &str, append_space: bool) -> bool {
+        let base = start.min(self.len);
+        let tb = token.as_bytes();
+        let extra = usize::from(append_space);
+        let new_len = base.saturating_add(tb.len()).saturating_add(extra);
+        if new_len > MAX_CONSOLE_LINE_BYTES {
+            self.overflowed = true;
+            return false;
+        }
+        self.buf[base..base + tb.len()].copy_from_slice(tb);
+        if append_space {
+            self.buf[base + tb.len()] = b' ';
+        }
+        self.len = new_len;
+        self.cursor = new_len;
+        self.overflowed = false;
+        true
+    }
+
+    /// Populate `ActiveDrawer::CandidateList` from a 4-state [`CompletionPlan`].
+    pub fn open_completion_plan(&mut self, plan: &CompletionPlan) {
+        if plan.list_count == 0 {
+            self.drawer = ActiveDrawer::None;
+            return;
+        }
+        self.cand_items = plan.list_items;
+        self.cand_lens = plan.list_lens;
+        self.cand_meta = plan.list_meta;
+        self.cand_meta_lens = plan.list_meta_lens;
+        self.cand_kind = plan.kind;
+        self.cand_replace_start = plan.replace_start;
+        self.cand_append_space = plan.kind != CompletionKind::Verb;
+        self.drawer = ActiveDrawer::CandidateList {
+            selected: 0,
+            count: plan.list_count.min(6),
+        };
+    }
+
+    /// Populate `ActiveDrawer::CandidateList` from predictions and reset cursor to index 0.
+    pub fn open_candidates(&mut self, pred: &PredictionResult) {
+        let mut plan = CompletionPlan::empty();
+        plan.list_count = pred.list_count;
+        plan.list_items = pred.list_items;
+        plan.list_lens = pred.list_lens;
+        self.open_completion_plan(&plan);
+    }
+
+    pub fn move_candidate_selection(&mut self, up: bool) -> bool {
+        if let ActiveDrawer::CandidateList {
+            ref mut selected,
+            count,
+        } = self.drawer
+            && count > 0
+        {
+            if up {
+                *selected = if *selected == 0 {
+                    count - 1
+                } else {
+                    *selected - 1
+                };
+            } else {
+                *selected = (*selected + 1) % count;
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Replace active token with currently highlighted candidate and close drawer (NEVER auto-submits).
+    pub fn apply_selected_candidate(&mut self) -> bool {
+        let ActiveDrawer::CandidateList { selected, count } = self.drawer else {
+            return false;
+        };
+        let idx = usize::from(selected);
+        if idx >= usize::from(count) || idx >= 6 {
+            self.drawer = ActiveDrawer::None;
+            return false;
+        }
+        let n = usize::from(self.cand_lens[idx])
+            .min(48)
+            .min(MAX_CONSOLE_LINE_BYTES);
+        let start = usize::from(self.cand_replace_start).min(self.len);
+        if start == 0
+            && self.cand_kind == CompletionKind::Verb
+            && n == self.len
+            && self.buf[..n] == self.cand_items[idx][..n]
+        {
+            self.drawer = ActiveDrawer::None;
+            return false;
+        }
+        let mut tok_copy = [0u8; 48];
+        tok_copy[..n].copy_from_slice(&self.cand_items[idx][..n]);
+        let tok = str_from_fixed(&tok_copy, n);
+        let ok = self.replace_token(start, tok, self.cand_append_space);
+        self.drawer = ActiveDrawer::None;
+        ok
+    }
+}

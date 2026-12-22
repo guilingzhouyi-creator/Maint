@@ -69,7 +69,10 @@ fn storage_crashmonkey_vopr_200_seeds() {
         Err(KernelErrorCode::PermissionDenied)
     );
 
-    for seed in 1u64..=200 {
+    // Under Miri's interpreter, bound to 16 seeds so the 25m CI budget has >3m headroom while
+    // retaining full Tree-Borrows UB coverage; native cargo test runs all 200 seeds.
+    const VOPR_SEEDS: u64 = if cfg!(miri) { 16 } else { 200 };
+    for seed in 1u64..=VOPR_SEEDS {
         let mut rng = XorShift64::new(seed);
         let mut pool: NativeStoragePool<4, 16, 48> =
             NativeStoragePool::with_pool_uuid(0xABCD_0000_0000_0000 | seed);

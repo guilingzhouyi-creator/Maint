@@ -21,13 +21,13 @@ pub const SVC_FW_NODE_UEFI_CAPSULE: u16 = 5;
 pub const SVC_FW_NODE_HPET_TIMER: u16 = 6;
 pub const SVC_FW_NODE_EXT_BASE: u16 = 0x8000;
 
-/// Firmware node descriptor flags (`FirmwareNodeDescV2::flags`).
+/// Firmware node descriptor flags (`FirmwareNodeDesc::flags`).
 pub const SVC_FW_FLAG_READ_ONLY: u16 = 1 << 0;
 pub const SVC_FW_FLAG_REQUIRES_ATTEST: u16 = 1 << 1;
 pub const SVC_FW_FLAG_NON_TCB_DELEGABLE: u16 = 1 << 2;
 pub const SVC_FW_FLAG_ALL: u16 = 0x0007;
 
-/// Standard declarative compatibility hashes (`DriverMatchRuleV2::compat_hash`, data not enum).
+/// Standard declarative compatibility hashes (`DriverMatchRule::compat_hash`, data not enum).
 pub const SVC_COMPAT_VIRTIO_BLK: u64 = 0x7669_7274_696F_626C;
 pub const SVC_COMPAT_ACPI_THERMAL: u64 = 0x6163_7069_7468_726D;
 pub const SVC_COMPAT_ACPI_POWER: u64 = 0x6163_7069_706F_7772;

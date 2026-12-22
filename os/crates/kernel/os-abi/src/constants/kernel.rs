@@ -101,7 +101,7 @@ pub const SVC_OP_MODE_EXECUTE: u8 = 0;
 pub const SVC_OP_MODE_PREVIEW: u8 = 1;
 pub const SVC_OP_MODE_QUERY_RECEIPT: u8 = 2;
 
-/// Inline structured payload cap for `NativeRequestV2` / `NativeReplyV2` (bytes).
+/// Inline structured payload cap for `NativeRequest` / `NativeReply` (bytes).
 pub const ABI_NATIVE_INLINE_PAYLOAD_MAX: usize = 512;
 
 /// Native bus frame flags.
@@ -122,7 +122,7 @@ pub const SVC_MANIFEST_FLAG_ALL: u16 = 0x007F;
 /// SHM Ring v2 flags and frame kinds.
 pub const ABI_SHM_SLOT_FLAG_BUS: u16 = 1 << 0;
 pub const ABI_SHM_SLOT_FLAG_ALL: u16 = 0x0003;
-pub const ABI_FRAME_KIND_BUS_V2: u16 = 4;
+pub const ABI_FRAME_KIND_BUS: u16 = 4;
 pub const ABI_FRAME_KIND_MAX: u16 = 8;
 pub const ABI_SCHEMA_ID_NONE: u16 = 0;
 

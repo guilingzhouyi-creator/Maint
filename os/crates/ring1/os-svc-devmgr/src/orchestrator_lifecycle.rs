@@ -94,11 +94,11 @@ impl<const N: usize> DriverOrchestrator<N> {
         }
     }
 
-    /// Confirm a `Binding` driver host has booted and emitted its first healthy `HeartbeatFrameV2`,
+    /// Confirm a `Binding` driver host has booted and emitted its first healthy `HeartbeatFrame`,
     /// promoting `Binding -> Online` (fail-closed if domain does not match the bound plan).
     pub fn on_driver_heartbeat(
         &mut self,
-        hb: &os_abi::procmgr_abi::HeartbeatFrameV2,
+        hb: &os_abi::procmgr_abi::HeartbeatFrame,
     ) -> Result<usize, KernelErrorCode> {
         hb.validate()?;
         let mut mask = self.occupied_mask;

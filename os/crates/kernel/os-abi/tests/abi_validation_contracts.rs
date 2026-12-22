@@ -2,8 +2,8 @@
 
 use os_abi::*;
 
-fn uri(s: &str) -> Option<CanonicalUriV2> {
-    CanonicalUriV2::from_raw(s).ok()
+fn uri(s: &str) -> Option<CanonicalUri> {
+    CanonicalUri::from_raw(s).ok()
 }
 
 #[test]
@@ -31,9 +31,9 @@ fn sha256_nist_vectors_and_incremental_match() {
 #[test]
 fn ascii_fmt_and_idl_cell_hex32_render_canonical_hex() {
     let mut buf = [0u8; 32];
-    let n = IdlCellV2::Hex32(0xDEAD_BEEF).format_plain_into(&mut buf, 0);
+    let n = IdlCell::Hex32(0xDEAD_BEEF).format_plain_into(&mut buf, 0);
     assert_eq!(&buf[..n], b"0xDEADBEEF");
-    let n2 = IdlCellV2::Bytes(4096).format_plain_into(&mut buf, 0);
+    let n2 = IdlCell::Bytes(4096).format_plain_into(&mut buf, 0);
     assert_eq!(&buf[..n2], b"4096B");
     let n3 = ascii_fmt::write_hex64_upper(&mut buf, 0, 0x0123_4567_89AB_CDEF);
     assert_eq!(&buf[..n3], b"0123456789ABCDEF");
@@ -68,13 +68,10 @@ fn canonical_uri_rules_and_prefix_boundaries() {
         "not-a-uri",
         "kern.gov://policy/ctl\u{0001}",
     ] {
-        assert!(
-            CanonicalUriV2::from_raw(bad).is_err(),
-            "must reject {bad:?}"
-        );
+        assert!(CanonicalUri::from_raw(bad).is_err(), "must reject {bad:?}");
     }
     assert_eq!(
-        CanonicalUriV2::from_raw("kern.gov://policy//ctl").map(|u| u.as_str().to_owned()),
+        CanonicalUri::from_raw("kern.gov://policy//ctl").map(|u| u.as_str().to_owned()),
         Ok("kern.gov://policy/ctl".to_owned())
     );
     let rewritten = rewrite_uri_for_binding(&u, &policy, &root, &root);
@@ -89,7 +86,7 @@ fn cap_rights_kind_whitelist_enforced() {
     assert!(rights_mask_allowed_for_kind(KERN_OBJ_FRAME).is_some());
     assert!(rights_mask_allowed_for_kind(0).is_none());
     assert!(rights_mask_allowed_for_kind(99).is_none());
-    let cap0 = CapSlotDescV2 {
+    let cap0 = CapSlotDesc {
         magic: ABI_CAP_SLOT_MAGIC,
         abi_version: ABI_VERSION,
         cap_kind: KERN_OBJ_REPLY,
@@ -113,7 +110,7 @@ fn cap_rights_kind_whitelist_enforced() {
     assert_eq!(cap0.validate(), Err(KernelErrorCode::InvalidRights));
     let mut cap = cap0;
     cap.rights_mask = KERN_CAP_RIGHT_WRITE;
-    let cap = CapSlotDescV2::from_le_bytes(&cap.to_le_bytes());
+    let cap = CapSlotDesc::from_le_bytes(&cap.to_le_bytes());
     assert_eq!(cap.validate(), Ok(()));
     let mut cap_bad = cap;
     cap_bad.reserved0 = 1;
@@ -136,7 +133,7 @@ fn entropy_health_prefix_match_and_budget_ctx_validation() {
         b"kern.vfs://pool2/a"
     ));
 
-    let bad = BudgetContextDescV2 {
+    let bad = BudgetContextDesc {
         magic: ABI_BUDGET_CTX_MAGIC,
         abi_version: ABI_VERSION,
         flags: 0,
@@ -162,13 +159,13 @@ fn entropy_health_prefix_match_and_budget_ctx_validation() {
         crc32c: 0,
         reserved4: 0,
     };
-    let decoded = BudgetContextDescV2::from_le_bytes(&bad.to_le_bytes());
+    let decoded = BudgetContextDesc::from_le_bytes(&bad.to_le_bytes());
     assert_eq!(decoded.validate(), Err(KernelErrorCode::BudgetExhausted));
 }
 
 #[test]
 fn boot_and_dma_reject_weak_entropy_and_bad_bdf() {
-    let attest0 = FirmwareAttestV2 {
+    let attest0 = FirmwareAttest {
         magic: ABI_FW_ATTEST_MAGIC,
         abi_version: ABI_VERSION,
         flags: 0,
@@ -183,10 +180,10 @@ fn boot_and_dma_reject_weak_entropy_and_bad_bdf() {
     assert_eq!(attest0.validate(), Err(KernelErrorCode::InvalidField));
     let mut ok_attest = attest0;
     ok_attest.tpm2_pcr_root = [3u8; 32];
-    let ok_attest = FirmwareAttestV2::from_le_bytes(&ok_attest.to_le_bytes());
+    let ok_attest = FirmwareAttest::from_le_bytes(&ok_attest.to_le_bytes());
     assert_eq!(ok_attest.validate(), Ok(()));
 
-    let dma0 = DmaSgEntryV2 {
+    let dma0 = DmaSgEntry {
         magic: ABI_DMA_SG_MAGIC,
         abi_version: ABI_VERSION,
         flags: 0,
@@ -208,13 +205,13 @@ fn boot_and_dma_reject_weak_entropy_and_bad_bdf() {
     assert_eq!(dma0.validate(), Err(KernelErrorCode::InvalidField));
     let mut dma = dma0;
     dma.pcie_bdf = 0x0001;
-    let dma = DmaSgEntryV2::from_le_bytes(&dma.to_le_bytes());
+    let dma = DmaSgEntry::from_le_bytes(&dma.to_le_bytes());
     assert_eq!(dma.validate(), Ok(()));
 }
 
 #[test]
 fn static_policy_rejects_zero_pty_off_and_tampering() {
-    let mut p = StaticPolicyDescV2::zeroed();
+    let mut p = StaticPolicyDesc::zeroed();
     assert_eq!(p.validate(), Err(KernelErrorCode::InvalidPolicy));
     p.profile_id_len = 4;
     p.profile_id[..4].copy_from_slice(b"test");
@@ -222,12 +219,12 @@ fn static_policy_rejects_zero_pty_off_and_tampering() {
     let Some(prot) = uri("kern.gov://policy") else {
         return;
     };
-    let Some(prot_prefix) = StaticUriPrefixV2::from_canonical(&prot).ok() else {
+    let Some(prot_prefix) = StaticUriPrefix::from_canonical(&prot).ok() else {
         return;
     };
     p.protected_uri_prefixes[0] = prot_prefix;
     p.ceiling_count = 1;
-    p.ceilings[0] = PrincipalCeilingV2 {
+    p.ceilings[0] = PrincipalCeiling {
         kind: SVC_PRINCIPAL_AI_AGENT,
         max_tier: SVC_TIER_T1_REVERSIBLE,
         require_elicitation_for_t2: 1,
@@ -247,11 +244,11 @@ fn static_policy_rejects_zero_pty_off_and_tampering() {
     let mut raw = p.to_le_bytes();
     raw[0] ^= 1;
     assert_eq!(
-        StaticPolicyDescV2::from_le_bytes(&raw).validate(),
+        StaticPolicyDesc::from_le_bytes(&raw).validate(),
         Err(KernelErrorCode::InvalidMagic)
     );
-    assert_eq!(validate_args_tlv_v2(&[]), Ok(0));
-    assert!(validate_args_tlv_v2(&[0, 0, 0, 0]).is_err());
+    assert_eq!(validate_args_tlv(&[]), Ok(0));
+    assert!(validate_args_tlv(&[0, 0, 0, 0]).is_err());
 }
 
 #[test]
@@ -276,12 +273,12 @@ fn golden_little_endian_manifest_elicitation_and_native_bus_vectors() {
         raw[12] = 1;
         let crc = crc32c_abi(&raw[..60]);
         raw[60..64].copy_from_slice(&crc.to_le_bytes());
-        let decoded = OperationManifestV2::from_le_bytes(&raw);
+        let decoded = OperationManifest::from_le_bytes(&raw);
         assert_eq!(decoded.validate(), Ok(()));
         assert_eq!(decoded.manifest_flags, flag);
     }
 
-    // Independent 184-byte little-endian golden vector for ElicitationRespondPayloadV2.
+    // Independent 184-byte little-endian golden vector for ElicitationRespondPayload.
     let mut raw_elicit = [0u8; 184];
     raw_elicit[0..8].copy_from_slice(&42u64.to_le_bytes());
     raw_elicit[8..16].copy_from_slice(&3u64.to_le_bytes());
@@ -294,7 +291,7 @@ fn golden_little_endian_manifest_elicitation_and_native_bus_vectors() {
     raw_elicit[160..176].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]);
     let crc = crc32c_abi(&raw_elicit[..176]);
     raw_elicit[176..180].copy_from_slice(&crc.to_le_bytes());
-    let parsed = ElicitationRespondPayloadV2::parse(&raw_elicit);
+    let parsed = ElicitationRespondPayload::parse(&raw_elicit);
     assert!(parsed.is_ok());
     if let Ok(p) = parsed {
         assert_eq!(p.approval_id, 42);
@@ -308,7 +305,7 @@ fn golden_little_endian_manifest_elicitation_and_native_bus_vectors() {
     let bad_crc = crc32c_abi(&raw_elicit[..176]);
     raw_elicit[176..180].copy_from_slice(&bad_crc.to_le_bytes());
     assert_eq!(
-        ElicitationRespondPayloadV2::parse(&raw_elicit),
+        ElicitationRespondPayload::parse(&raw_elicit),
         Err(KernelErrorCode::InvalidField)
     );
 
@@ -317,7 +314,7 @@ fn golden_little_endian_manifest_elicitation_and_native_bus_vectors() {
     let tool_bytes = OP_STORAGE_WRITE_NEW_VERSION.to_le_bytes();
     let mode_bytes = [SVC_OP_MODE_PREVIEW];
     let approval_bytes = 99u64.to_le_bytes();
-    let encoded_len = encode_args_tlv_v2(
+    let encoded_len = encode_args_tlv(
         &[
             (1, b"arg"),
             (ABI_TLV_TAG_TOOL_ID, &tool_bytes),
@@ -366,8 +363,8 @@ fn golden_little_endian_manifest_elicitation_and_native_bus_vectors() {
     assert_ne!(SVC_PRINCIPAL_USER_APP, SVC_PRINCIPAL_DAEMON_USER);
     assert_ne!(SVC_PRINCIPAL_AUTOMATION, SVC_PRINCIPAL_KERNEL_SERVICE);
 
-    // Phase 1 ABI primitives: FastIpcCapCallV2, CallScopedLeaseV2, RescueFrameV2, single-pass SipHash-128.
-    let fast = os_abi::FastIpcCapCallV2 {
+    // Phase 1 ABI primitives: FastIpcCapCall, CallScopedLease, RescueFrame, single-pass SipHash-128.
+    let fast = os_abi::FastIpcCapCall {
         magic: ABI_FAST_IPC_MAGIC,
         abi_version: ABI_VERSION,
         flags: 0,
@@ -382,7 +379,7 @@ fn golden_little_endian_manifest_elicitation_and_native_bus_vectors() {
         words: [1, 2, 3],
     };
     assert_eq!(fast.validate(), Ok(()));
-    let lease = os_abi::CallScopedLeaseV2 {
+    let lease = os_abi::CallScopedLease {
         caller_domain_id: 2,
         caller_generation: 1,
         revocation_epoch: 5,
@@ -401,16 +398,16 @@ fn golden_little_endian_manifest_elicitation_and_native_bus_vectors() {
     );
     assert!(!lease.is_live(2, 5));
     assert!(!lease.is_live(1, 6));
-    let rframe = os_abi::RescueFrameV2::from_payload(1, os_abi::RescueOpcode::InspectHealth, b"ok");
+    let rframe = os_abi::RescueFrame::from_payload(1, os_abi::RescueOpcode::InspectHealth, b"ok");
     assert!(rframe.is_ok());
     if let Ok(frame) = rframe {
         let mut wire = [0u8; 64];
         let enc = frame.encode_into(&mut wire);
         assert_eq!(enc, Ok(18));
-        assert_eq!(os_abi::RescueFrameV2::decode_from(&wire[..18]), Ok(frame));
+        assert_eq!(os_abi::RescueFrame::decode_from(&wire[..18]), Ok(frame));
         wire[13] ^= 0xFF;
         assert_eq!(
-            os_abi::RescueFrameV2::decode_from(&wire[..18]),
+            os_abi::RescueFrame::decode_from(&wire[..18]),
             Err(KernelErrorCode::InvalidCrc)
         );
     }
@@ -449,7 +446,7 @@ fn golden_little_endian_manifest_elicitation_and_native_bus_vectors() {
 #[test]
 fn trace6_and_7_boot_handoff_memmap_acpi_uefi_and_elf_wx_contracts() {
     // 1. Memory map normalizer clips physical page 0 instead of exposing null-page RAM.
-    let mut raw0 = MemoryMapEntryV2 {
+    let mut raw0 = MemoryMapEntry {
         base_phys: 0,
         len_bytes: 0x10_0000,
         mem_type: KERN_MEM_TYPE_USABLE,
@@ -458,8 +455,8 @@ fn trace6_and_7_boot_handoff_memmap_acpi_uefi_and_elf_wx_contracts() {
         entry_crc32c: 0,
         reserved1: [0; 24],
     };
-    raw0 = MemoryMapEntryV2::from_le_bytes(&raw0.to_le_bytes());
-    let mut raw1 = MemoryMapEntryV2 {
+    raw0 = MemoryMapEntry::from_le_bytes(&raw0.to_le_bytes());
+    let mut raw1 = MemoryMapEntry {
         base_phys: 0x20_0000,
         len_bytes: 0x10_0000,
         mem_type: KERN_MEM_TYPE_USABLE,
@@ -468,7 +465,7 @@ fn trace6_and_7_boot_handoff_memmap_acpi_uefi_and_elf_wx_contracts() {
         entry_crc32c: 0,
         reserved1: [0; 24],
     };
-    raw1 = MemoryMapEntryV2::from_le_bytes(&raw1.to_le_bytes());
+    raw1 = MemoryMapEntry::from_le_bytes(&raw1.to_le_bytes());
     let mut normalized = [raw1; 4];
     let n = normalize_memory_map(&[raw1, raw0], &mut normalized);
     assert_eq!(n, Ok(2));
@@ -477,7 +474,7 @@ fn trace6_and_7_boot_handoff_memmap_acpi_uefi_and_elf_wx_contracts() {
     assert_eq!(normalized[1].base_phys, 0x20_0000);
 
     // Overlapping memory map entries fail closed.
-    let mut overlap = MemoryMapEntryV2 {
+    let mut overlap = MemoryMapEntry {
         base_phys: 0x08_0000,
         len_bytes: 0x10_0000,
         mem_type: KERN_MEM_TYPE_RESERVED,
@@ -486,14 +483,14 @@ fn trace6_and_7_boot_handoff_memmap_acpi_uefi_and_elf_wx_contracts() {
         entry_crc32c: 0,
         reserved1: [0; 24],
     };
-    overlap = MemoryMapEntryV2::from_le_bytes(&overlap.to_le_bytes());
+    overlap = MemoryMapEntry::from_le_bytes(&overlap.to_le_bytes());
     assert_eq!(
         normalize_memory_map(&[raw0, overlap], &mut normalized),
         Err(KernelErrorCode::InvalidField)
     );
 
     // Boot info pointer coverage against normalized memory map.
-    let mut boot = KernelBootInfoV2 {
+    let mut boot = KernelBootInfo {
         magic: ABI_BOOT_MAGIC,
         abi_version: ABI_VERSION,
         arch_id: KERN_ARCH_X86_64,
@@ -515,8 +512,8 @@ fn trace6_and_7_boot_handoff_memmap_acpi_uefi_and_elf_wx_contracts() {
         root_cnode_guard_bits: 0,
         boot_ring_count: 1,
         entropy_seed: [0x22; 32],
-        mem_map_entry_size: core::mem::size_of::<MemoryMapEntryV2>() as u16,
-        boot_ring_entry_size: core::mem::size_of::<BootRingTableV2>() as u16,
+        mem_map_entry_size: core::mem::size_of::<MemoryMapEntry>() as u16,
+        boot_ring_entry_size: core::mem::size_of::<BootRingTable>() as u16,
         reserved1: 0,
         kernel_cmd_ring_phys: 0xB000,
         kernel_cmd_ring_len: 64,
@@ -627,7 +624,7 @@ fn trace6_and_7_boot_handoff_memmap_acpi_uefi_and_elf_wx_contracts() {
 #[test]
 fn shm_ring_shadow_head_tail_fast_path_and_quarantine_fail_closed() {
     use core::sync::atomic::Ordering;
-    let ring = ShmRingHeaderV2::new(4, 256, 1024);
+    let ring = ShmRingHeader::new(4, 256, 1024);
     assert_eq!(ring.validate(), Ok(()));
     assert_eq!(ring.try_acquire_consume_slot(), None);
     // Produce 4 slots without touching consumer line until full.
@@ -762,20 +759,17 @@ fn bitset_pool_const_fsm_topology_thread_and_service_channel_contracts() {
     assert_eq!(bs.count_ones(), 130);
 
     // 2. ConstFsm transition & terminal absorption checks.
-    assert!(THREAD_FSM.can_transition(ThreadStateV2::Free as u8, ThreadStateV2::Ready as u8));
-    assert!(!THREAD_FSM.can_transition(ThreadStateV2::Free as u8, ThreadStateV2::Running as u8));
-    assert!(THREAD_FSM.is_terminal(ThreadStateV2::Retired as u8));
+    assert!(THREAD_FSM.can_transition(ThreadState::Free as u8, ThreadState::Ready as u8));
+    assert!(!THREAD_FSM.can_transition(ThreadState::Free as u8, ThreadState::Running as u8));
+    assert!(THREAD_FSM.is_terminal(ThreadState::Retired as u8));
     assert!(APPROVAL_FSM.is_terminal(SVC_APPROVAL_CONSUMED));
     assert!(!APPROVAL_FSM.can_transition(SVC_APPROVAL_CONSUMED, SVC_APPROVAL_APPROVED));
-    assert!(SERVICE_FSM.can_transition(
-        ServiceStateV2::Starting as u8,
-        ServiceStateV2::Running as u8
-    ));
+    assert!(SERVICE_FSM.can_transition(ServiceState::Starting as u8, ServiceState::Running as u8));
 
-    // 3. Hybrid CoreTopologyTable + HwTopologyDescV2 single-pass CRC.
+    // 3. Hybrid CoreTopologyTable + HwTopologyDesc single-pass CRC.
     let mut topo: CoreTopologyTable<16> = CoreTopologyTable::new();
     assert_eq!(
-        topo.register_core(CpuCoreDescV2 {
+        topo.register_core(CpuCoreDesc {
             logical_id: 0,
             flags: CPU_CORE_FLAG_ONLINE,
             hw_cpu_id: 0,
@@ -789,7 +783,7 @@ fn bitset_pool_const_fsm_topology_thread_and_service_channel_contracts() {
         Ok(())
     );
     assert_eq!(
-        topo.register_core(CpuCoreDescV2 {
+        topo.register_core(CpuCoreDesc {
             logical_id: 4,
             flags: CPU_CORE_FLAG_ONLINE | CPU_CORE_FLAG_HAS_HFI,
             hw_cpu_id: 8,
@@ -807,7 +801,7 @@ fn bitset_pool_const_fsm_topology_thread_and_service_channel_contracts() {
     assert_eq!(topo.e_core_mask(), 1 << 4);
     assert_eq!(topo.core_capacity_1024(4), 640);
 
-    let hw = HwTopologyDescV2 {
+    let hw = HwTopologyDesc {
         magic: ABI_HW_TOPO_MAGIC,
         abi_version: ABI_VERSION,
         arch_id: KERN_ARCH_X86_64,
@@ -832,8 +826,8 @@ fn bitset_pool_const_fsm_topology_thread_and_service_channel_contracts() {
     bad_hw.cpu_table_phys ^= 0x1000;
     assert_eq!(bad_hw.validate(), Err(KernelErrorCode::InvalidCrc));
 
-    // 4. ThreadSpawnDescV2 & ServiceChannelDescV2 validation.
-    let ts = ThreadSpawnDescV2 {
+    // 4. ThreadSpawnDesc & ServiceChannelDesc validation.
+    let ts = ThreadSpawnDesc {
         entry_rip: 0x40_1000,
         stack_top: 0x80_0000,
         tls_fs_base: 0x90_0000,
@@ -845,7 +839,7 @@ fn bitset_pool_const_fsm_topology_thread_and_service_channel_contracts() {
         prio: 10,
         nice_idx: 20,
         placement_class: TaskPlacementClass::InteractiveForeground as u8,
-        sched_band: SchedBandV2::FairEevdf as u8,
+        sched_band: SchedBand::FairEevdf as u8,
         home_cpu: 0,
         flags: 0,
         reserved0: 0,
@@ -854,7 +848,7 @@ fn bitset_pool_const_fsm_topology_thread_and_service_channel_contracts() {
     };
     assert_eq!(ts.validate(), Ok(()));
 
-    let sc = ServiceChannelDescV2 {
+    let sc = ServiceChannelDesc {
         magic: ABI_SERVICE_CHANNEL_MAGIC,
         abi_version: ABI_VERSION,
         flags: SERVICE_CHAN_FLAG_MUTATING | SERVICE_CHAN_FLAG_FIXED_BUF,
@@ -870,14 +864,14 @@ fn bitset_pool_const_fsm_topology_thread_and_service_channel_contracts() {
         fixed_buf_base_slot: 0,
         fixed_buf_count: 4,
         placement_class: TaskPlacementClass::BackgroundMaintenance as u8,
-        state: ServiceStateV2::Running as u8,
+        state: ServiceState::Running as u8,
         reserved0: 0,
         reserved1: [0; 3],
         crc32c: 0,
     }
     .seal();
     assert_eq!(sc.validate(), Ok(()));
-    assert_eq!(ServiceChannelDescV2::from_le_bytes(&sc.to_le_bytes()), sc);
+    assert_eq!(ServiceChannelDesc::from_le_bytes(&sc.to_le_bytes()), sc);
     assert_eq!(
         pack_u64_pair(0x0102_0304_0506_0708, 0x1112_1314_1516_1718)[0],
         0x08

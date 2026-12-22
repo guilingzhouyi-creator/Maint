@@ -1,7 +1,7 @@
 //! Audited bare-metal x86_64 CPL3 `SYSCALL` primitive (1 audited `unsafe` block total).
 
 use os_abi::console_shm::{KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_SYSCALL_OP};
-use os_abi::display_abi::DirtyRectV2;
+use os_abi::display_abi::DirtyRect;
 use os_abi::syscall_abi::{
     KERN_SYS_CLOCK_READ, KERN_SYS_IDL_CHANNEL_CALL, KERN_SYS_INPUT_QUEUE_OP,
     KERN_SYS_SERVICE_BIND_CHANNEL, KERN_SYS_SURFACE_COMMIT_OP, KERN_SYS_USER_WAIT_NOTIFY,
@@ -12,10 +12,10 @@ use os_abi::syscall_abi::{
     KERN_SYS_DRIVER_DMA_CONTROL, KERN_SYS_DRIVER_GRANT_BIND, KERN_SYS_PREAUTH_BATCH_SUBMIT,
 };
 
-/// Pack a `DirtyRectV2` into one 64-bit register via `os-abi` SSOT (`x | y<<16 | w<<32 | h<<48`).
+/// Pack a `DirtyRect` into one 64-bit register via `os-abi` SSOT (`x | y<<16 | w<<32 | h<<48`).
 #[inline(always)]
 #[must_use]
-pub const fn pack_dirty_rect_arg(rect: DirtyRectV2) -> u64 {
+pub const fn pack_dirty_rect_arg(rect: DirtyRect) -> u64 {
     pack_dirty_rect_u64(rect)
 }
 
@@ -72,7 +72,7 @@ pub fn user_monotonic_ticks() -> u64 {
     1
 }
 
-/// Commit a batched list of up to 48 dirty rectangles staged in SHM `ConsoleDirtyBatchV2` in
+/// Commit a batched list of up to 48 dirty rectangles staged in SHM `ConsoleDirtyBatch` in
 /// ONE Ring 0 `ClosedSyscallOp::SurfaceCommitOp` (21) trap.
 #[inline]
 #[must_use]
@@ -108,6 +108,14 @@ pub fn sys_preauth_batch_submit(lane_slot: u32, lane_gen: u32, sqe_count: u32) -
 #[must_use]
 pub fn sys_input_focus_bump(new_focus_gen: u64) -> u64 {
     raw_syscall5(KERN_SYS_INPUT_QUEUE_OP, new_focus_gen, 0, 0, 0, 0)
+}
+
+/// Switch Ring 0 active Ring 2 input focus to `target_slot` (`u64::MAX` cycles to next runnable slot).
+#[cfg(feature = "ring1-broker")]
+#[inline]
+#[must_use]
+pub fn sys_input_focus_switch(new_focus_gen: u64, target_slot: u64) -> u64 {
+    raw_syscall5(KERN_SYS_INPUT_QUEUE_OP, new_focus_gen, target_slot, 0, 0, 0)
 }
 
 /// Invoke Ring 1 over the pinned IDL channel with explicit request sequence correlation.

@@ -1,25 +1,33 @@
 //! Centralized Native OS IDL wire magics, effect flags, primitive tags, and strict limits.
 
-/// Maximum parameter descriptors embedded in a single `IdlOpContractV2`.
+/// Maximum parameter descriptors embedded in a single `IdlOpContract`.
 pub const IDL_MAX_PARAMS: usize = 8;
+/// Default projected IDL operation capacity in `CatalogProjectionView`.
+pub const CONSOLE_CATALOG_CAP: usize = 48;
+/// DOD flat SoA parameter pool capacity shared across all projected catalog entries.
+pub const CATALOG_PARAM_POOL_CAP: usize = 128;
 /// Maximum out-of-band capability handles carried in a single IDL message.
 pub const IDL_MAX_HANDLES: usize = 4;
 /// Maximum nested container depth accepted by `IdlWireReader`.
 pub const IDL_MAX_DEPTH: u8 = 4;
 /// Maximum inline binary payload size for a single IDL frame (bytes, 8-byte aligned).
 pub const IDL_MAX_PAYLOAD_BYTES: usize = 512;
-/// Maximum UTF-8 bytes in a single `IdlParamSpecV2` name.
-pub const IDL_PARAM_NAME_BYTES: usize = 24;
-/// Maximum UTF-8 bytes in an `IdlOpContractV2` human/agent summary.
+/// Maximum UTF-8 bytes in a single `IdlParamSpec` name.
+pub const IDL_PARAM_NAME_BYTES: usize = 16;
+/// Maximum UTF-8 bytes in an `IdlOpContract` human/agent summary.
 pub const IDL_SUMMARY_BYTES: usize = 64;
-/// Maximum columns in a zero-heap `IdlResultTableV2`.
+/// Inline byte pool per `IdlOpContract` packing `<choices>\x1F<short_desc>` across params.
+pub const IDL_VALUE_HINTS_POOL_BYTES: usize = 144;
+/// ASCII Unit Separator dividing choice hints (`a|b|c`) from short parameter description.
+pub const IDL_HINT_DESC_SEP: u8 = 0x1F;
+/// Maximum columns in a zero-heap `IdlResultTable`.
 pub const IDL_MAX_TABLE_COLS: usize = 8;
-/// Maximum rows in a zero-heap `IdlResultTableV2`.
+/// Maximum rows in a zero-heap `IdlResultTable`.
 pub const IDL_MAX_TABLE_ROWS: usize = 24;
 /// Inline presence marker written in IDL wire payload for an out-of-band capability handle.
 pub const IDL_HANDLE_PRESENT_SENTINEL: u32 = 0xFFFF_FFFF;
 
-/// Canonical IDL message header flags (`IdlMessageHeaderV2::flags`).
+/// Canonical IDL message header flags (`IdlMessageHeader::flags`).
 pub const IDL_MSG_FLAG_REQUEST: u16 = 1 << 0;
 pub const IDL_MSG_FLAG_REPLY: u16 = 1 << 1;
 pub const IDL_MSG_FLAG_PREVIEW: u16 = 1 << 2;
@@ -37,7 +45,7 @@ pub const IDL_EFFECT_DEVICE_MMIO: u32 = 1 << 6;
 pub const IDL_EFFECT_MEMORY_REMAP: u32 = 1 << 7;
 pub const IDL_EFFECT_ALL: u32 = 0x00FF;
 
-/// IDL contract capability/execution flags (`IdlOpContractV2::contract_flags`).
+/// IDL contract capability/execution flags (`IdlOpContract::contract_flags`).
 pub const IDL_CONTRACT_SUPPORTS_PREVIEW: u16 = 1 << 0;
 pub const IDL_CONTRACT_IDEMPOTENT: u16 = 1 << 1;
 pub const IDL_CONTRACT_CANCELLABLE: u16 = 1 << 2;
@@ -47,7 +55,7 @@ pub const IDL_CONTRACT_LOCAL_RING2: u16 = 1 << 5;
 pub const IDL_CONTRACT_NEEDS_TELEMETRY: u16 = 1 << 6;
 pub const IDL_CONTRACT_FLAG_ALL: u16 = 0x007F;
 
-/// IDL parameter constraint flags (`IdlParamSpecV2::param_flags`).
+/// IDL parameter constraint flags (`IdlParamSpec::param_flags`).
 pub const IDL_PARAM_REQUIRED: u8 = 1 << 0;
 pub const IDL_PARAM_HAS_BOUNDS: u8 = 1 << 1;
 pub const IDL_PARAM_SECRET_REDACT: u8 = 1 << 2;
