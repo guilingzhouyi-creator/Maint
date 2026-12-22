@@ -7,8 +7,8 @@ mod release_report_tests {
     };
     use maint_dev::release_report::{
         CheckStatus, ReleaseBenchSummary, ReleaseChangeSummary, ReleaseDossier,
-        VerificationGateEntry, compute_artifact_delta, parse_cargo_test_summary, parse_git_numstat,
-        render_release_dossier_markdown,
+        VerificationGateEntry, classify_repo_area, compute_artifact_delta,
+        parse_cargo_test_summary, parse_git_numstat, render_release_dossier_markdown,
     };
     use std::collections::BTreeMap;
 
@@ -26,6 +26,14 @@ mod release_report_tests {
         assert_eq!(sum.areas[0].area, "maint-cli");
         assert_eq!(sum.areas[1].area, "maint-core");
         assert_eq!(sum.areas[2].area, "docs");
+    }
+
+    #[test]
+    fn classify_repo_area_registers_maint_desk() {
+        assert_eq!(
+            classify_repo_area("crates/apps/maint-desk/src/lib.rs"),
+            "maint-desk"
+        );
     }
 
     #[test]
