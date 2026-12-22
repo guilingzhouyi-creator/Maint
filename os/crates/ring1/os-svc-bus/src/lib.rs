@@ -26,10 +26,11 @@ pub use contract_sidecar::{
     project_registry_to_view,
 };
 pub use core_services::{
-    COMPOSITOR_SERVICE_DESC, CONSOLE_SERVICE_DESC, CORE_DOMAIN_CONTRACT_COUNT,
-    CORE_DOMAIN_SERVICES, CoreDomainDescriptor, DEVMGR_SERVICE_DESC, FIRMWARE_SERVICE_DESC,
-    GOV_SERVICE_DESC, IDL_SERVICE_DESC, NS_SERVICE_DESC, PROCMGR_SERVICE_DESC,
-    STORAGE_SERVICE_DESC, USER_PROCMGR_SERVICE_DESC, register_core_domain_services,
+    COMPOSITOR_SERVICE_DESC, CONSOLE_SERVICE_DESC, CORE_CONTRACT_SHA256S,
+    CORE_DOMAIN_CONTRACT_COUNT, CORE_DOMAIN_SERVICES, CoreDomainDescriptor, DEVMGR_SERVICE_DESC,
+    FIRMWARE_SERVICE_DESC, GOV_SERVICE_DESC, IDL_SERVICE_DESC, NS_SERVICE_DESC,
+    PROCMGR_SERVICE_DESC, STORAGE_SERVICE_DESC, USER_PROCMGR_SERVICE_DESC,
+    register_core_domain_services,
 };
 pub use dep_graph::{DepBlocker, DepEdge, DepNode, DependencyGraph, DependencyResolutionReport};
 pub use idl_registry::IdlSchemaRegistry;

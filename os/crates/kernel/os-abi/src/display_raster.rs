@@ -8,8 +8,8 @@ use crate::color_abi::{
 use crate::constants::{UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX};
 use crate::display_abi::{RasterGridParams, ScrollbarMetrics};
 use crate::display_geom::{DirtyRectV2, encode_pixel_v2};
-use crate::display_packed_raster::{encode_palette_lut, resolve_pair_from_lut};
-use crate::glyph_font::glyph_8x16;
+use crate::display_packed_raster::BandPaletteCache;
+use crate::glyph_font::glyph_8x16_ref;
 
 /// Write one 8-pixel monochrome glyph row into `dst` using a 4-entry 2-pixel pair LUT
 /// with fast paths for empty (`0x00`) and solid (`0xFF`) scanlines.
@@ -46,12 +46,12 @@ fn rasterize_glyph_clipped(
     stride: usize,
     px: usize,
     py: usize,
-    bits: [u8; 16],
+    bits: &[u8; 16],
     bg: u32,
     fg: u32,
 ) -> u64 {
     let mut drawn = 0u64;
-    for (r, row_mask) in bits.into_iter().enumerate() {
+    for (r, &row_mask) in bits.iter().enumerate() {
         let off = (py + r) * stride + px;
         if let Some(dst) = pixels.get_mut(off..off + 8) {
             write_glyph_row_8px_outlined(dst, row_mask, bg, fg);
@@ -80,8 +80,8 @@ pub fn draw_ascii_clipped(
         if px + gw > max_x {
             break;
         }
-        let bits = glyph_8x16(u16::from(b));
-        for (r, mask) in bits.into_iter().enumerate() {
+        let bits = glyph_8x16_ref(u16::from(b));
+        for (r, &mask) in bits.iter().enumerate() {
             let off = (py + r) * fb_stride + px;
             if let Some(dst) = pixels.get_mut(off..off + gw) {
                 write_glyph_row_8px_outlined(dst, mask, bg, fg);
@@ -164,8 +164,8 @@ pub fn rasterize_soa_grid_diff_raw(
     let fb_h = usize::from(params.fb_height);
     let stride = params.fb_stride;
     let bar_w = usize::from(params.theme.cursor_bar_width_px).clamp(1, 3);
-    let pal_lut = encode_palette_lut(params.theme, params.pixel_format);
-    let cur_px = pal_lut[PAL_CURSOR as usize];
+    let pal_cache = BandPaletteCache::build(params.theme, params.pixel_format);
+    let cur_px = pal_cache.pal_lut[PAL_CURSOR as usize];
 
     let mut last_fg_slot = u8::MAX;
     let mut last_bg_slot = u8::MAX;
@@ -205,7 +205,7 @@ pub fn rasterize_soa_grid_diff_raw(
             let fg_slot = params.cells_fg.get(idx).copied().unwrap_or(PAL_FG);
             let bg_slot = params.cells_bg.get(idx).copied().unwrap_or(PAL_BG);
             if fg_slot != last_fg_slot || bg_slot != last_bg_slot {
-                let (r_fg, r_bg) = resolve_pair_from_lut(params.theme, &pal_lut, fg_slot, bg_slot);
+                let (r_fg, r_bg) = pal_cache.resolve_pair(fg_slot, bg_slot);
                 fg = r_fg;
                 bg = r_bg;
                 last_fg_slot = fg_slot;
@@ -222,10 +222,10 @@ pub fn rasterize_soa_grid_diff_raw(
                 }
                 px_count = px_count.saturating_add(128);
             } else {
-                let bits = glyph_8x16(cp);
+                let bits = glyph_8x16_ref(cp);
                 if fast_end.is_some_and(|e| e <= pixels.len()) {
                     let mut off = py * stride + px;
-                    for row_mask in bits {
+                    for &row_mask in bits {
                         write_glyph_row_8px(&mut pixels[off..off + 8], row_mask, bg, fg);
                         off += stride;
                     }

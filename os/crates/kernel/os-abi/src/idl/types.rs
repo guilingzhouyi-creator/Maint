@@ -2,152 +2,14 @@
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap, zero architecture tokens).
 
 use crate::constants::{
-    ABI_DOM_IDL_CONTRACT_V2, ABI_MAX_CANONICAL_ARGS_BYTES, IDL_CONTRACT_FLAG_ALL, IDL_EFFECT_ALL,
-    IDL_EFFECT_DESTRUCTIVE, IDL_EFFECT_READ_ONLY, IDL_MAX_PARAMS, IDL_PARAM_FLAG_ALL,
-    IDL_PARAM_NAME_BYTES, IDL_SUMMARY_BYTES, KERN_CAP_RIGHT_ALL, KERN_OBJ_KIND_MAX, SVC_TIER_MAX,
-    SVC_TIER_T0_READ_ONLY,
+    ABI_DOM_IDL_CONTRACT_V2, ABI_MAX_CANONICAL_ARGS_BYTES, IDL_CONTRACT_FLAG_ALL, IDL_MAX_PARAMS,
+    IDL_PARAM_FLAG_ALL, IDL_PARAM_NAME_BYTES, IDL_SUMMARY_BYTES, KERN_CAP_RIGHT_ALL,
+    KERN_OBJ_KIND_MAX, SVC_TIER_MAX, SVC_TIER_T0_READ_ONLY,
 };
 use crate::crypto::Sha256;
 use crate::error::KernelErrorCode;
+pub use crate::idl::prim::{IdlEffectMask, IdlPrimitiveType, copy_fixed_ascii};
 use crate::native_bus::{NativeOpKind, NativeOperationSpec};
-
-/// Canonical language-neutral IDL primitive types (WIT / FIDL aligned, zero C width ambiguity).
-#[repr(u8)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum IdlPrimitiveType {
-    #[default]
-    Unit = 0,
-    Bool = 1,
-    U8 = 2,
-    U16 = 3,
-    U32 = 4,
-    U64 = 5,
-    I64 = 6,
-    DurationSecs = 7,
-    ByteSize = 8,
-    ObjectId128 = 9,
-    BoundedUtf8 = 10,
-    BoundedBytes = 11,
-    CanonicalUri = 12,
-    EnumU16 = 13,
-    FlagsU32 = 14,
-    CapHandle = 15,
-    PageLease = 16,
-}
-
-impl IdlPrimitiveType {
-    #[inline]
-    #[must_use]
-    pub const fn from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            0 => Some(Self::Unit),
-            1 => Some(Self::Bool),
-            2 => Some(Self::U8),
-            3 => Some(Self::U16),
-            4 => Some(Self::U32),
-            5 => Some(Self::U64),
-            6 => Some(Self::I64),
-            7 => Some(Self::DurationSecs),
-            8 => Some(Self::ByteSize),
-            9 => Some(Self::ObjectId128),
-            10 => Some(Self::BoundedUtf8),
-            11 => Some(Self::BoundedBytes),
-            12 => Some(Self::CanonicalUri),
-            13 => Some(Self::EnumU16),
-            14 => Some(Self::FlagsU32),
-            15 => Some(Self::CapHandle),
-            16 => Some(Self::PageLease),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn type_label(self) -> &'static str {
-        match self {
-            Self::Unit => "unit",
-            Self::Bool => "bool",
-            Self::U8 => "u8",
-            Self::U16 => "u16",
-            Self::U32 => "u32",
-            Self::U64 => "u64",
-            Self::I64 => "i64",
-            Self::DurationSecs => "duration",
-            Self::ByteSize => "bytes",
-            Self::ObjectId128 => "object_id",
-            Self::BoundedUtf8 => "utf8",
-            Self::BoundedBytes => "blob",
-            Self::CanonicalUri => "uri",
-            Self::EnumU16 => "enum16",
-            Self::FlagsU32 => "flags32",
-            Self::CapHandle => "cap",
-            Self::PageLease => "lease",
-        }
-    }
-}
-
-/// Explicit operation effect bitmask; unknown critical effect bits MUST fail closed.
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct IdlEffectMask(pub u32);
-
-impl IdlEffectMask {
-    pub const READ_ONLY: Self = Self(IDL_EFFECT_READ_ONLY);
-    pub const DESTRUCTIVE: Self = Self(IDL_EFFECT_DESTRUCTIVE);
-
-    #[inline(always)]
-    #[must_use]
-    pub const fn bits(self) -> u32 {
-        self.0
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub const fn has_unknown_bits(self) -> bool {
-        (self.0 & !IDL_EFFECT_ALL) != 0
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub const fn is_read_only(self) -> bool {
-        self.0 == IDL_EFFECT_READ_ONLY
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub const fn is_destructive(self) -> bool {
-        (self.0 & IDL_EFFECT_DESTRUCTIVE) != 0
-    }
-
-    pub const fn validate(self) -> Result<(), KernelErrorCode> {
-        if self.0 == 0 {
-            return Err(KernelErrorCode::InvalidField);
-        }
-        if self.has_unknown_bits() {
-            return Err(KernelErrorCode::UnknownFlag);
-        }
-        if (self.0 & IDL_EFFECT_READ_ONLY) != 0 && self.0 != IDL_EFFECT_READ_ONLY {
-            return Err(KernelErrorCode::InvalidField);
-        }
-        Ok(())
-    }
-}
-
-/// Compile-time helper copying UTF-8/ASCII bytes into a fixed buffer without splitting multi-byte
-/// UTF-8 scalars or panicking.
-#[must_use]
-pub const fn copy_fixed_ascii<const N: usize>(src: &str) -> ([u8; N], u8) {
-    let bytes = src.as_bytes();
-    let mut out = [0u8; N];
-    let cap = if N <= 255 { N } else { 255 };
-    let len = crate::utf8::floor_char_boundary(bytes, cap);
-    let mut i = 0usize;
-    while i < len {
-        out[i] = bytes[i];
-        i += 1;
-    }
-    (out, len as u8)
-}
 
 /// Fixed-size parameter contract embedded in [`IdlOpContractV2`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,9 +51,12 @@ impl IdlParamSpecV2 {
 
     #[inline(always)]
     #[must_use]
-    pub fn name_bytes(&self) -> &[u8] {
-        let end = usize::from(self.name_len).min(self.name.len());
-        &self.name[..end]
+    pub const fn name_bytes(&self) -> &[u8] {
+        let mut end = self.name_len as usize;
+        if end > self.name.len() {
+            end = self.name.len();
+        }
+        self.name.split_at(end).0
     }
 
     #[must_use]
@@ -278,9 +143,12 @@ impl IdlOpContractV2 {
 
     #[inline(always)]
     #[must_use]
-    pub fn name_bytes(&self) -> &[u8] {
-        let end = usize::from(self.name_len).min(self.name.len());
-        &self.name[..end]
+    pub const fn name_bytes(&self) -> &[u8] {
+        let mut end = self.name_len as usize;
+        if end > self.name.len() {
+            end = self.name.len();
+        }
+        self.name.split_at(end).0
     }
 
     #[must_use]
@@ -295,22 +163,36 @@ impl IdlOpContractV2 {
     }
 
     #[must_use]
-    pub fn active_params(&self) -> &[IdlParamSpecV2] {
-        &self.params[..usize::from(self.param_count).min(IDL_MAX_PARAMS)]
+    pub const fn active_params(&self) -> &[IdlParamSpecV2] {
+        let mut end = self.param_count as usize;
+        if end > IDL_MAX_PARAMS {
+            end = IDL_MAX_PARAMS;
+        }
+        self.params.split_at(end).0
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn param_value_hints_bytes(&self, p: &IdlParamSpecV2) -> &[u8] {
+        let o = p.hints_off as usize;
+        let l = p.hints_len as usize;
+        if o > self.value_hints_pool.len() || l > self.value_hints_pool.len() - o {
+            return &[];
+        }
+        self.value_hints_pool.split_at(o + l).0.split_at(o).1
     }
 
     #[must_use]
-    pub fn param_value_hints(&self, p: &IdlParamSpecV2) -> &str {
-        let (o, l) = (usize::from(p.hints_off), usize::from(p.hints_len));
-        self.value_hints_pool
-            .get(o..o + l)
-            .and_then(|s| core::str::from_utf8(s).ok())
-            .unwrap_or("")
+    pub const fn param_value_hints(&self, p: &IdlParamSpecV2) -> &str {
+        match core::str::from_utf8(self.param_value_hints_bytes(p)) {
+            Ok(s) => s,
+            Err(_) => "",
+        }
     }
 
-    /// Compute canonical domain-separated SHA-256 over the full contract definition.
+    /// Compute canonical domain-separated SHA-256 over the full contract definition (`const fn`).
     #[must_use]
-    pub fn compute_schema_sha256(&self) -> [u8; 32] {
+    pub const fn compute_schema_sha256(&self) -> [u8; 32] {
         let mut h = Sha256::new();
         h.update(ABI_DOM_IDL_CONTRACT_V2);
         h.update(&self.domain_id.to_le_bytes());
@@ -325,7 +207,10 @@ impl IdlOpContractV2 {
         h.update(&self.max_reply_bytes.to_le_bytes());
         h.update(&self.return_schema_id.to_le_bytes());
         h.update(self.name_bytes());
-        for p in self.active_params() {
+        let params = self.active_params();
+        let mut i = 0usize;
+        while i < params.len() {
+            let p = &params[i];
             h.update(&p.field_id.to_le_bytes());
             h.update(&[p.prim_type as u8, p.param_flags]);
             h.update(&p.cap_object_kind.to_le_bytes());
@@ -334,10 +219,11 @@ impl IdlOpContractV2 {
             h.update(&p.min_val.to_le_bytes());
             h.update(&p.max_val.to_le_bytes());
             h.update(p.name_bytes());
-            let hints = self.param_value_hints(p).as_bytes();
+            let hints = self.param_value_hints_bytes(p);
             if !hints.is_empty() {
                 h.update(hints);
             }
+            i += 1;
         }
         h.finalize()
     }
@@ -350,9 +236,9 @@ impl IdlOpContractV2 {
         u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
     }
 
-    /// Seal `schema_sha256` from the complete contract definition.
+    /// Seal `schema_sha256` from the complete contract definition (`const fn`).
     #[must_use]
-    pub fn sealed(mut self) -> Self {
+    pub const fn sealed(mut self) -> Self {
         self.schema_sha256 = self.compute_schema_sha256();
         self
     }

@@ -214,18 +214,18 @@ impl DeviceDescV2 {
     }
 
     #[inline]
-    fn compute_crc_with_valid_magic(&self) -> u32 {
+    const fn compute_crc_with_valid_magic(&self) -> u32 {
         let words = [
-            u32::from(self.abi_version) | (u32::from(self.flags) << 16),
+            (self.abi_version as u32) | ((self.flags as u32) << 16),
             self.device_uid,
             self.parent_uid,
-            u32::from(self.bus_kind) | (u32::from(self.segment) << 16),
+            (self.bus_kind as u32) | ((self.segment as u32) << 16),
             self.bus_addr_bdf,
-            u32::from(self.vendor_id) | (u32::from(self.device_id) << 16),
+            (self.vendor_id as u32) | ((self.device_id as u32) << 16),
             u32::from_le_bytes([self.class_code, self.subclass, self.prog_if, self.revision]),
-            u32::from(self.bar_count)
-                | (u32::from(self.iommu_unit_idx) << 8)
-                | (u32::from(self.irq_hint) << 16),
+            (self.bar_count as u32)
+                | ((self.iommu_unit_idx as u32) << 8)
+                | ((self.irq_hint as u32) << 16),
             self.acs_group_id,
             self.compat_hash as u32,
             (self.compat_hash >> 32) as u32,
@@ -239,7 +239,7 @@ impl DeviceDescV2 {
     }
 
     #[must_use]
-    pub fn seal(mut self) -> Self {
+    pub const fn seal(mut self) -> Self {
         self.magic = ABI_DEVICE_DESC_MAGIC;
         self.abi_version = ABI_VERSION;
         self.crc32c = self.compute_crc_with_valid_magic();
@@ -295,18 +295,18 @@ impl DriverMatchRuleV2 {
     }
 
     #[inline]
-    fn compute_crc_with_valid_magic(&self) -> u32 {
+    const fn compute_crc_with_valid_magic(&self) -> u32 {
         let words = [
-            u32::from(self.abi_version) | (u32::from(self.match_mask) << 16),
+            (self.abi_version as u32) | ((self.match_mask as u32) << 16),
             self.rule_id,
-            u32::from(self.class_id) | (u32::from(self.bus_kind) << 16),
+            (self.class_id as u32) | ((self.bus_kind as u32) << 16),
             self.driver_image_hash_prefix as u32,
             (self.driver_image_hash_prefix >> 32) as u32,
             self.compat_hash as u32,
             (self.compat_hash >> 32) as u32,
-            u32::from(self.vendor_id) | (u32::from(self.device_id) << 16),
+            (self.vendor_id as u32) | ((self.device_id as u32) << 16),
             u32::from_le_bytes([self.class_code, self.subclass, self.prog_if, self.reserved0]),
-            u32::from(self.priority) | (u32::from(self.max_dma_budget_mb) << 16),
+            (self.priority as u32) | ((self.max_dma_budget_mb as u32) << 16),
             self.required_caps,
             self.service_id_hint,
             self.reserved1[0],
@@ -318,7 +318,7 @@ impl DriverMatchRuleV2 {
     }
 
     #[must_use]
-    pub fn seal(mut self) -> Self {
+    pub const fn seal(mut self) -> Self {
         self.magic = ABI_MATCH_RULE_MAGIC;
         self.abi_version = ABI_VERSION;
         self.crc32c = self.compute_crc_with_valid_magic();

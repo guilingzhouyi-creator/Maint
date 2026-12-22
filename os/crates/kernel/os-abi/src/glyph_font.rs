@@ -287,43 +287,91 @@ impl GlyphAtlas8x16 {
     }
 }
 
-/// Return a crisp 16-row x 8-column bitmap (MSB = leftmost pixel) for `codepoint`.
-#[must_use]
-pub const fn glyph_8x16(cp: u16) -> [u8; 16] {
-    if cp >= 0x20 && cp <= 0x7E {
-        return ASCII_GLYPHS_8X16[(cp - 0x20) as usize];
-    }
-    match cp {
-        GLYPH_CHEVRON => [
+static SPECIAL_GLYPHS: [(u16, [u8; 16]); 12] = [
+    (
+        GLYPH_CHEVRON,
+        [
             0, 0, 0x60, 0x30, 0x18, 0x0C, 0x06, 0x0C, 0x18, 0x30, 0x60, 0, 0, 0, 0, 0,
         ],
-        GLYPH_OS_BADGE => [
+    ),
+    (
+        GLYPH_OS_BADGE,
+        [
             0, 0, 0x18, 0x3C, 0x66, 0x5A, 0x5A, 0x66, 0x3C, 0x18, 0, 0, 0, 0, 0, 0,
         ],
-        GLYPH_CHECK => [
+    ),
+    (
+        GLYPH_CHECK,
+        [
             0, 0, 0, 0x02, 0x04, 0x08, 0x50, 0x70, 0x20, 0, 0, 0, 0, 0, 0, 0,
         ],
-        GLYPH_CROSS => [
+    ),
+    (
+        GLYPH_CROSS,
+        [
             0, 0, 0, 0x66, 0x3C, 0x18, 0x3C, 0x66, 0, 0, 0, 0, 0, 0, 0, 0,
         ],
-        GLYPH_DOT => [0, 0, 0, 0, 0x18, 0x3C, 0x3C, 0x18, 0, 0, 0, 0, 0, 0, 0, 0],
-        GLYPH_ELLIPSIS => [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x55, 0x55, 0, 0, 0, 0],
-        0x2500 => [0, 0, 0, 0, 0, 0, 0, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0],
-        0x2502 => [0x18; 16],
-        0x256D => [
+    ),
+    (
+        GLYPH_DOT,
+        [0, 0, 0, 0, 0x18, 0x3C, 0x3C, 0x18, 0, 0, 0, 0, 0, 0, 0, 0],
+    ),
+    (
+        GLYPH_ELLIPSIS,
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x55, 0x55, 0, 0, 0, 0],
+    ),
+    (0x2500, [0, 0, 0, 0, 0, 0, 0, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0]),
+    (0x2502, [0x18; 16]),
+    (
+        0x256D,
+        [
             0, 0, 0, 0, 0, 0, 0, 0x0F, 0x10, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18,
         ],
-        0x256E => [
+    ),
+    (
+        0x256E,
+        [
             0, 0, 0, 0, 0, 0, 0, 0xF0, 0x08, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18,
         ],
-        0x256F => [
+    ),
+    (
+        0x256F,
+        [
             0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x08, 0xF0, 0, 0, 0, 0, 0, 0, 0, 0,
         ],
-        0x2570 => [
+    ),
+    (
+        0x2570,
+        [
             0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x10, 0x0F, 0, 0, 0, 0, 0, 0, 0, 0,
         ],
-        _ => [
-            0, 0, 0x7E, 0x42, 0x5A, 0x5A, 0x5A, 0x5A, 0x42, 0x7E, 0, 0, 0, 0, 0, 0,
-        ],
+    ),
+];
+
+static FALLBACK_GLYPH: [u8; 16] = [
+    0, 0, 0x7E, 0x42, 0x5A, 0x5A, 0x5A, 0x5A, 0x42, 0x7E, 0, 0, 0, 0, 0, 0,
+];
+
+/// Zero-copy static reference to the 16-byte 8x16 bitmap for `cp` (`0` stack copy).
+#[inline]
+#[must_use]
+pub const fn glyph_8x16_ref(cp: u16) -> &'static [u8; 16] {
+    if cp >= 0x20 && cp <= 0x7E {
+        return &ASCII_GLYPHS_8X16[(cp - 0x20) as usize];
     }
+    let mut i = 0usize;
+    while i < SPECIAL_GLYPHS.len() {
+        if SPECIAL_GLYPHS[i].0 == cp {
+            return &SPECIAL_GLYPHS[i].1;
+        }
+        i += 1;
+    }
+    &FALLBACK_GLYPH
+}
+
+/// Return a crisp 16-row x 8-column bitmap (MSB = leftmost pixel) for `codepoint`.
+#[inline]
+#[must_use]
+pub const fn glyph_8x16(cp: u16) -> [u8; 16] {
+    *glyph_8x16_ref(cp)
 }

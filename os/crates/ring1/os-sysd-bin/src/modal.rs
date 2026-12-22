@@ -5,8 +5,11 @@ use os_abi::compositor_abi::{
     CONSOLE_PORTAL_FLAG_BAND_STAGING, CONSOLE_PORTAL_FLAG_HAS_GOP, CompositorLayerKind,
     SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDescV2,
 };
-use os_abi::constants::{DOMAIN_GOV, SVC_APPROVAL_DECISION_APPROVE, UI_CONSOLE_APPROVAL_HINT};
-use os_abi::crypto::Sha256;
+use os_abi::constants::{
+    DOMAIN_CONSOLE, DOMAIN_GOV, DOMAIN_STORAGE, OP_CONSOLE_POWER_HALT, OP_STORAGE_DISK_FORMAT,
+    SVC_APPROVAL_DECISION_APPROVE, UI_CONSOLE_APPROVAL_HINT,
+};
+use os_abi::crypto::{Sha256, sha256_one_block};
 use os_abi::display_abi::{DirtyRectV2, encode_pixel_v2};
 use os_abi::native_bus::ApprovalAuthority;
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, ProcessRealm};
@@ -24,6 +27,17 @@ use os_user_rt::{
 use crate::SysdRuntimeState;
 use crate::dispatch::{finalize_reply_eof, push_reply_line};
 use crate::services::PowerHaltT2Executor;
+
+const fn t2_uri_sha256(domain_id: u16, operation_id: u32) -> [u8; 32] {
+    let d = domain_id.to_le_bytes();
+    let o = operation_id.to_le_bytes();
+    sha256_one_block(&[
+        b'O', b'S', b'-', b'U', b'R', b'I', b'-', b'V', b'2', d[0], d[1], o[0], o[1], o[2], o[3],
+    ])
+}
+
+const URI_SHA_POWER_HALT: [u8; 32] = t2_uri_sha256(DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT);
+const URI_SHA_DISK_FORMAT: [u8; 32] = t2_uri_sha256(DOMAIN_STORAGE, OP_STORAGE_DISK_FORMAT);
 
 impl SysdRuntimeState {
     /// All-zero sentinel ensuring `SYSD_STATE` lives in `SHT_NOBITS` `.bss` (`0 B` `.data`, 0 stack copy).
@@ -73,13 +87,13 @@ impl SysdRuntimeState {
 
     fn derive_hw_nonce(&mut self, lo: u32, hi: u32, tick: u64) -> [u8; 16] {
         self.nonce_counter = self.nonce_counter.saturating_add(1);
-        let mut h = Sha256::new();
-        h.update(b"OS-RING1-NONCE-V2");
-        h.update(&lo.to_le_bytes());
-        h.update(&hi.to_le_bytes());
-        h.update(&tick.to_le_bytes());
-        h.update(&self.nonce_counter.to_le_bytes());
-        let d = h.finalize();
+        let mut pre = [0u8; 41];
+        pre[0..17].copy_from_slice(b"OS-RING1-NONCE-V2");
+        pre[17..21].copy_from_slice(&lo.to_le_bytes());
+        pre[21..25].copy_from_slice(&hi.to_le_bytes());
+        pre[25..33].copy_from_slice(&tick.to_le_bytes());
+        pre[33..41].copy_from_slice(&self.nonce_counter.to_le_bytes());
+        let d = sha256_one_block(&pre);
         let mut out = [0u8; 16];
         out.copy_from_slice(&d[..16]);
         out
@@ -99,23 +113,27 @@ impl SysdRuntimeState {
         now_tick: u64,
     ) -> Option<DirtyRectV2> {
         let nonce = self.derive_hw_nonce(hdr.session_entropy_lo, hdr.session_entropy_hi, now_tick);
-
-        let mut uh = Sha256::new();
-        uh.update(b"OS-URI-V2");
-        uh.update(&domain_id.to_le_bytes());
-        uh.update(&operation_id.to_le_bytes());
-        let uri_sha = uh.finalize();
-
-        let mut ah = Sha256::new();
-        ah.update(b"OS-ARGS-V2");
-        ah.update(wire_args);
-        let args_sha = ah.finalize();
-
-        let mut ph = Sha256::new();
-        ph.update(b"OS-PROFILE-V2");
-        ph.update(&policy_epoch.to_le_bytes());
-        ph.update(&peer.session_id.to_le_bytes());
-        let profile_sha = ph.finalize();
+        let uri_sha = match (domain_id, operation_id) {
+            (DOMAIN_CONSOLE, OP_CONSOLE_POWER_HALT) => URI_SHA_POWER_HALT,
+            (DOMAIN_STORAGE, OP_STORAGE_DISK_FORMAT) => URI_SHA_DISK_FORMAT,
+            _ => t2_uri_sha256(domain_id, operation_id),
+        };
+        let args_sha = if wire_args.len() <= 45 {
+            let mut pre = [0u8; 55];
+            pre[0..10].copy_from_slice(b"OS-ARGS-V2");
+            pre[10..10 + wire_args.len()].copy_from_slice(wire_args);
+            sha256_one_block(&pre[..10 + wire_args.len()])
+        } else {
+            let mut ah = Sha256::new();
+            ah.update(b"OS-ARGS-V2");
+            ah.update(wire_args);
+            ah.finalize()
+        };
+        let mut ppre = [0u8; 25];
+        ppre[0..13].copy_from_slice(b"OS-PROFILE-V2");
+        ppre[13..21].copy_from_slice(&policy_epoch.to_le_bytes());
+        ppre[21..25].copy_from_slice(&peer.session_id.to_le_bytes());
+        let profile_sha = sha256_one_block(&ppre);
 
         let intent = self
             .approvals

@@ -498,3 +498,28 @@ fn plan9_in_place_pipeline_matches_copying_executor_on_partial_scrambled_subsets
     assert_eq!(act_cnt.col_count, 1);
     assert_eq!(act_cnt.row_slice(0), exp_cnt.row_slice(0));
 }
+
+#[test]
+fn const_core_contract_sha256s_and_sidecar_profile_match_runtime_validation() {
+    use os_abi::operation_abi::ResourceKind;
+    use os_svc_bus::{CORE_CONTRACT_SHA256S, IdlSchemaRegistry, SemanticDepProfile};
+
+    const CONST_PROFILE: SemanticDepProfile =
+        SemanticDepProfile::build(&[ResourceKind::Volume, ResourceKind::Namespace], 2, 0xFF);
+    const { assert!(CONST_PROFILE.requires_mandatory_semantics) };
+    assert_ne!(CONST_PROFILE.semantic_digest, [0u8; 32]);
+
+    let reg = IdlSchemaRegistry::<40>::with_builtins();
+    assert!(reg.is_ok());
+    if let Ok(r) = reg {
+        assert_eq!(r.count(), CORE_CONTRACT_SHA256S.len());
+        let mut checked = 0usize;
+        r.for_each_contract(|c| {
+            assert_eq!(c.schema_sha256, c.compute_schema_sha256());
+            assert!(c.validate().is_ok());
+            checked += 1;
+            true
+        });
+        assert_eq!(checked, CORE_CONTRACT_SHA256S.len());
+    }
+}

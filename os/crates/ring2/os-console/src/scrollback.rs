@@ -228,43 +228,73 @@ impl ScrollbackRing {
     }
 
     /// Decode logical history line `idx` (`0` = oldest retained, `len - 1` = most recently evicted)
-    /// into `out` in O(line_len), padding the tail with spaces using the row's default background.
+    /// into `out` in O(line_len), padding ONLY the undecoded tail with default-bg spaces.
     pub fn decode_line(&self, logical_idx: usize, out: &mut [PackedCell]) -> bool {
         if logical_idx >= self.len() {
             return false;
         }
         let slot = (self.head.wrapping_add(logical_idx as u32) as usize) & SCROLLBACK_LINE_MASK;
         let desc = self.descs[slot];
-        out.fill(PackedCell::new(0x20, PAL_FG, desc.default_bg, 0));
         let total = usize::from(desc.byte_len);
         let max_col = out.len().min(usize::from(desc.cell_len));
         let mut pos = 0usize;
         let mut col = 0usize;
         let base = desc.arena_off as usize;
-        while pos + 3 <= total && col < max_col {
-            let fg = self.read_byte_at(base + pos);
-            let bg = self.read_byte_at(base + pos + 1);
-            let run_len = usize::from(self.read_byte_at(base + pos + 2));
-            pos += 3;
-            for _ in 0..run_len {
-                if pos >= total || col >= max_col {
-                    break;
+        if base.saturating_add(total) <= SCROLLBACK_ARENA_BYTES {
+            let src = &self.arena[base..base + total];
+            while pos + 3 <= total && col < max_col {
+                let fg = src[pos];
+                let bg = src[pos + 1];
+                let run_len = usize::from(src[pos + 2]);
+                pos += 3;
+                for _ in 0..run_len {
+                    if pos >= total || col >= max_col {
+                        break;
+                    }
+                    let b0 = src[pos];
+                    pos += 1;
+                    let glyph = if b0 != 0 {
+                        u16::from(b0)
+                    } else if pos + 2 <= total {
+                        let g = u16::from_le_bytes([src[pos], src[pos + 1]]);
+                        pos += 2;
+                        g
+                    } else {
+                        break;
+                    };
+                    out[col] = PackedCell::new(glyph, fg, bg, 0);
+                    col += 1;
                 }
-                let b0 = self.read_byte_at(base + pos);
-                pos += 1;
-                let glyph = if b0 != 0 {
-                    u16::from(b0)
-                } else if pos + 2 <= total {
-                    let lo = self.read_byte_at(base + pos);
-                    let hi = self.read_byte_at(base + pos + 1);
-                    pos += 2;
-                    u16::from_le_bytes([lo, hi])
-                } else {
-                    break;
-                };
-                out[col] = PackedCell::new(glyph, fg, bg, 0);
-                col += 1;
             }
+        } else {
+            while pos + 3 <= total && col < max_col {
+                let fg = self.read_byte_at(base + pos);
+                let bg = self.read_byte_at(base + pos + 1);
+                let run_len = usize::from(self.read_byte_at(base + pos + 2));
+                pos += 3;
+                for _ in 0..run_len {
+                    if pos >= total || col >= max_col {
+                        break;
+                    }
+                    let b0 = self.read_byte_at(base + pos);
+                    pos += 1;
+                    let glyph = if b0 != 0 {
+                        u16::from(b0)
+                    } else if pos + 2 <= total {
+                        let lo = self.read_byte_at(base + pos);
+                        let hi = self.read_byte_at(base + pos + 1);
+                        pos += 2;
+                        u16::from_le_bytes([lo, hi])
+                    } else {
+                        break;
+                    };
+                    out[col] = PackedCell::new(glyph, fg, bg, 0);
+                    col += 1;
+                }
+            }
+        }
+        if col < out.len() {
+            out[col..].fill(PackedCell::new(0x20, PAL_FG, desc.default_bg, 0));
         }
         true
     }

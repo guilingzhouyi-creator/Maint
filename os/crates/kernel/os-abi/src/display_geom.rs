@@ -6,7 +6,10 @@ use crate::constants::{
     UI_GLYPH_HEIGHT_PX, UI_GLYPH_WIDTH_PX, UI_PIXEL_FMT_RGBX8888, UI_STATUS_BAR_HEIGHT_PX,
     UI_STATUS_BAR_TEXT_OFF_Y,
 };
-pub use crate::display_packed_raster::{encode_palette_lut, rasterize_packed_grid_band};
+pub use crate::display_packed_raster::{
+    BandPaletteCache, CONTRAST_OK_MASK, ENCODED_CLIENT_PALETTES, encode_palette_lut,
+    rasterize_packed_grid_band, rasterize_packed_grid_band_with_cache,
+};
 pub use crate::display_raster::{
     coalesce_dirty_rects, coalesce_dirty_rects_exact, draw_ascii_clipped, erase_rect_band,
     rasterize_scrollbar_band, rasterize_soa_grid_diff_raw, write_glyph_row_8px,

@@ -1,81 +1,21 @@
 //! Pure `#![no_std]`, zero-allocation SHA-256 (FIPS 180-4) and constant-time equality.
 
+#[rustfmt::skip]
 const K: [u32; 64] = [
-    0x428a_2f98,
-    0x7137_4491,
-    0xb5c0_fbcf,
-    0xe9b5_dba5,
-    0x3956_c25b,
-    0x59f1_11f1,
-    0x923f_82a4,
-    0xab1c_5ed5,
-    0xd807_aa98,
-    0x1283_5b01,
-    0x2431_85be,
-    0x550c_7dc3,
-    0x72be_5d74,
-    0x80de_b1fe,
-    0x9bdc_06a7,
-    0xc19b_f174,
-    0xe49b_69c1,
-    0xefbe_4786,
-    0x0fc1_9dc6,
-    0x240c_a1cc,
-    0x2de9_2c6f,
-    0x4a74_84aa,
-    0x5cb0_a9dc,
-    0x76f9_88da,
-    0x983e_5152,
-    0xa831_c66d,
-    0xb003_27c8,
-    0xbf59_7fc7,
-    0xc6e0_0bf3,
-    0xd5a7_9147,
-    0x06ca_6351,
-    0x1429_2967,
-    0x27b7_0a85,
-    0x2e1b_2138,
-    0x4d2c_6dfc,
-    0x5338_0d13,
-    0x650a_7354,
-    0x766a_0abb,
-    0x81c2_c92e,
-    0x9272_2c85,
-    0xa2bf_e8a1,
-    0xa81a_664b,
-    0xc24b_8b70,
-    0xc76c_51a3,
-    0xd192_e819,
-    0xd699_0624,
-    0xf40e_3585,
-    0x106a_a070,
-    0x19a4_c116,
-    0x1e37_6c08,
-    0x2748_774c,
-    0x34b0_bcb5,
-    0x391c_0cb3,
-    0x4ed8_aa4a,
-    0x5b9c_ca4f,
-    0x682e_6ff3,
-    0x748f_82ee,
-    0x78a5_636f,
-    0x84c8_7814,
-    0x8cc7_0208,
-    0x90be_fffa,
-    0xa450_6ceb,
-    0xbef9_a3f7,
-    0xc671_78f2,
+    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
+    0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
+    0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+    0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
+    0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
+    0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+    0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+    0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
 ];
 
+#[rustfmt::skip]
 const H0: [u32; 8] = [
-    0x6a09_e667,
-    0xbb67_ae85,
-    0x3c6e_f372,
-    0xa54f_f53a,
-    0x510e_527f,
-    0x9b05_688c,
-    0x1f83_d9ab,
-    0x5be0_cd19,
+    0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+    0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
 ];
 
 /// Pure `#![no_std]` incremental SHA-256 hasher (zero allocations, zero `unsafe`).
@@ -104,74 +44,93 @@ impl Sha256 {
         }
     }
 
-    pub fn update(&mut self, mut data: &[u8]) {
+    pub const fn update(&mut self, data: &[u8]) {
         self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        let mut off = 0usize;
+        let len = data.len();
         if self.buf_len > 0 {
             let need = 64 - self.buf_len;
-            if data.len() < need {
-                let Some(dst) = self.buf.get_mut(self.buf_len..self.buf_len + data.len()) else {
-                    return;
-                };
-                dst.copy_from_slice(data);
-                self.buf_len += data.len();
+            if len < need {
+                let mut i = 0usize;
+                while i < len {
+                    self.buf[self.buf_len + i] = data[i];
+                    i += 1;
+                }
+                self.buf_len += len;
                 return;
             }
-            let Some((head, rest)) = data.split_at_checked(need) else {
-                return;
-            };
-            let Some(dst) = self.buf.get_mut(self.buf_len..64) else {
-                return;
-            };
-            dst.copy_from_slice(head);
+            let mut i = 0usize;
+            while i < need {
+                self.buf[self.buf_len + i] = data[i];
+                i += 1;
+            }
             let block = self.buf;
             sha256_compress_block(&mut self.state, &block);
             self.buf_len = 0;
-            data = rest;
+            off = need;
         }
-        let (blocks, rem) = data.as_chunks::<64>();
-        for block in blocks {
-            sha256_compress_block(&mut self.state, block);
+        while off + 64 <= len {
+            let mut block = [0u8; 64];
+            let mut i = 0usize;
+            while i < 64 {
+                block[i] = data[off + i];
+                i += 1;
+            }
+            sha256_compress_block(&mut self.state, &block);
+            off += 64;
         }
-        if !rem.is_empty() {
-            let Some(dst) = self.buf.get_mut(..rem.len()) else {
-                return;
-            };
-            dst.copy_from_slice(rem);
-            self.buf_len = rem.len();
+        let rem = len - off;
+        if rem > 0 {
+            let mut i = 0usize;
+            while i < rem {
+                self.buf[i] = data[off + i];
+                i += 1;
+            }
+            self.buf_len = rem;
         }
     }
 
     #[must_use]
-    pub fn finalize(mut self) -> [u8; 32] {
+    pub const fn finalize(mut self) -> [u8; 32] {
         let bit_len = self.total_bytes.wrapping_mul(8);
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
         if self.buf_len > 56 {
-            self.buf[self.buf_len..64].fill(0);
+            let mut i = self.buf_len;
+            while i < 64 {
+                self.buf[i] = 0;
+                i += 1;
+            }
             let block = self.buf;
             sha256_compress_block(&mut self.state, &block);
             self.buf_len = 0;
         }
-        self.buf[self.buf_len..56].fill(0);
-        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let mut i = self.buf_len;
+        while i < 56 {
+            self.buf[i] = 0;
+            i += 1;
+        }
+        let bl = bit_len.to_be_bytes();
+        let mut k = 0usize;
+        while k < 8 {
+            self.buf[56 + k] = bl[k];
+            k += 1;
+        }
         let block = self.buf;
         sha256_compress_block(&mut self.state, &block);
-        let mut out = [0u8; 32];
-        let (chunks, _) = out.as_chunks_mut::<4>();
-        for (chunk, word) in chunks.iter_mut().zip(self.state) {
-            chunk.copy_from_slice(&word.to_be_bytes());
-        }
-        out
+        state_to_bytes(self.state)
     }
 }
 
 /// Single 64-byte FIPS 180-4 SHA-256 block compression function (`#![no_std]`, zero `unsafe`).
 /// Uses a compact 16-word rolling schedule (zero heap, ~350 B `.text` for UEFI/Ring 0 footprint).
-pub fn sha256_compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
+pub const fn sha256_compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 16];
-    let (chunks, _) = block.as_chunks::<4>();
-    for i in 0..16 {
-        w[i] = u32::from_be_bytes(chunks[i]);
+    let mut j = 0usize;
+    while j < 16 {
+        let o = j * 4;
+        w[j] = u32::from_be_bytes([block[o], block[o + 1], block[o + 2], block[o + 3]]);
+        j += 1;
     }
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
 
@@ -231,32 +190,72 @@ pub const SHA256_EMPTY: [u8; 32] = [
 ];
 
 #[inline(always)]
-fn state_to_bytes(state: [u32; 8]) -> [u8; 32] {
+const fn state_to_bytes(state: [u32; 8]) -> [u8; 32] {
     let mut out = [0u8; 32];
-    let (chunks, _) = out.as_chunks_mut::<4>();
-    for (chunk, word) in chunks.iter_mut().zip(state) {
-        chunk.copy_from_slice(&word.to_be_bytes());
+    let mut i = 0usize;
+    while i < 8 {
+        let b = state[i].to_be_bytes();
+        let o = i * 4;
+        out[o] = b[0];
+        out[o + 1] = b[1];
+        out[o + 2] = b[2];
+        out[o + 3] = b[3];
+        i += 1;
     }
     out
 }
 
-/// One-shot SHA-256 over `data`.
+/// One-shot SHA-256 over `data` (usable in `const` evaluation and runtime).
 #[must_use]
-pub fn sha256(data: &[u8]) -> [u8; 32] {
+pub const fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(data);
     h.finalize()
 }
 
+/// Single-block SHA-256 fastpath for `<= 55 B` inputs (0 `Sha256` framing/padding struct on stack;
+/// automatically falls back to `sha256` for `> 55 B`).
+#[inline]
+#[must_use]
+pub const fn sha256_one_block(data: &[u8]) -> [u8; 32] {
+    if data.len() > 55 {
+        return sha256(data);
+    }
+    let mut block = [0u8; 64];
+    let mut i = 0usize;
+    while i < data.len() {
+        block[i] = data[i];
+        i += 1;
+    }
+    block[data.len()] = 0x80;
+    let bl = ((data.len() as u64) * 8).to_be_bytes();
+    let mut k = 0usize;
+    while k < 8 {
+        block[56 + k] = bl[k];
+        k += 1;
+    }
+    let mut state = H0;
+    sha256_compress_block(&mut state, &block);
+    state_to_bytes(state)
+}
+
 /// Direct 2-block RFC 6962 internal node hash (`SHA-256(0x01 || left[32] || right[32])`),
 /// bypassing `Sha256` framing/padding state overhead (100% bit-identical to `sha256`).
 #[must_use]
-pub fn sha256_rfc6962_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+pub const fn sha256_rfc6962_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
     let mut state = H0;
     let mut b0 = [0u8; 64];
     b0[0] = 0x01;
-    b0[1..33].copy_from_slice(left);
-    b0[33..64].copy_from_slice(&right[..31]);
+    let mut i = 0usize;
+    while i < 32 {
+        b0[1 + i] = left[i];
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < 31 {
+        b0[33 + j] = right[j];
+        j += 1;
+    }
     sha256_compress_block(&mut state, &b0);
 
     let mut b1 = [0u8; 64];
@@ -271,15 +270,23 @@ pub fn sha256_rfc6962_node(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
 
 /// Direct 2-block RFC 6962 leaf hash over a 96-byte audit record (`SHA-256(0x00 || raw[96])`).
 #[must_use]
-pub fn sha256_rfc6962_leaf_96(raw: &[u8; 96]) -> [u8; 32] {
+pub const fn sha256_rfc6962_leaf_96(raw: &[u8; 96]) -> [u8; 32] {
     let mut state = H0;
     let mut b0 = [0u8; 64];
     b0[0] = 0x00;
-    b0[1..64].copy_from_slice(&raw[..63]);
+    let mut i = 0usize;
+    while i < 63 {
+        b0[1 + i] = raw[i];
+        i += 1;
+    }
     sha256_compress_block(&mut state, &b0);
 
     let mut b1 = [0u8; 64];
-    b1[0..33].copy_from_slice(&raw[63..96]);
+    let mut j = 0usize;
+    while j < 33 {
+        b1[j] = raw[63 + j];
+        j += 1;
+    }
     b1[33] = 0x80;
     // 97 bytes = 776 bits = 0x0308.
     b1[62] = 0x03;
@@ -290,24 +297,32 @@ pub fn sha256_rfc6962_leaf_96(raw: &[u8; 96]) -> [u8; 32] {
 
 /// Domain-separated SHA-256 (`H(domain || 0x00 || data)`).
 #[must_use]
-pub fn domain_hash(domain: &[u8], data: &[u8]) -> [u8; 32] {
+pub const fn domain_hash(domain: &[u8], data: &[u8]) -> [u8; 32] {
     let total = domain.len().saturating_add(1).saturating_add(data.len());
     if total <= 55 {
         let mut block = [0u8; 64];
-        block[..domain.len()].copy_from_slice(domain);
+        let mut i = 0usize;
+        while i < domain.len() {
+            block[i] = domain[i];
+            i += 1;
+        }
         block[domain.len()] = 0;
         let data_start = domain.len() + 1;
-        block[data_start..total].copy_from_slice(data);
+        let mut j = 0usize;
+        while j < data.len() {
+            block[data_start + j] = data[j];
+            j += 1;
+        }
         block[total] = 0x80;
-        block[56..64].copy_from_slice(&((total as u64) * 8).to_be_bytes());
+        let bl = ((total as u64) * 8).to_be_bytes();
+        let mut k = 0usize;
+        while k < 8 {
+            block[56 + k] = bl[k];
+            k += 1;
+        }
         let mut state = H0;
         sha256_compress_block(&mut state, &block);
-        let mut out = [0u8; 32];
-        let (chunks, _) = out.as_chunks_mut::<4>();
-        for (chunk, word) in chunks.iter_mut().zip(state) {
-            chunk.copy_from_slice(&word.to_be_bytes());
-        }
-        return out;
+        return state_to_bytes(state);
     }
     let mut h = Sha256::new();
     h.update(domain);
@@ -319,7 +334,7 @@ pub fn domain_hash(domain: &[u8], data: &[u8]) -> [u8; 32] {
 /// Constant-time equality for secrets (nonces, MAC comparisons).
 /// Uses branch-free 8-byte word accumulation followed by tail byte accumulation.
 #[must_use]
-pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub const fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
@@ -359,15 +374,19 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Reject all-zero or single-byte-repeated entropy/nonce buffers.
 #[must_use]
-pub fn is_entropy_healthy(bytes: &[u8]) -> bool {
-    let Some(&first) = bytes.first() else {
+pub const fn is_entropy_healthy(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
         return false;
-    };
+    }
+    let first = bytes[0];
     let mut any_nonzero = false;
     let mut any_diff = false;
-    for &b in bytes {
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
         any_nonzero |= b != 0;
         any_diff |= b != first;
+        i += 1;
     }
     any_nonzero && any_diff
 }

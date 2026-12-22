@@ -96,32 +96,38 @@ pub enum ClientColorSlot {
 }
 
 impl ClientColorSlot {
+    const ALL: [Self; CLIENT_COLOR_COUNT] = [
+        Self::Bg,
+        Self::Fg,
+        Self::Cursor,
+        Self::SelectionBg,
+        Self::OsBadge,
+        Self::PathFg,
+        Self::ContextFg,
+        Self::ElapsedFg,
+        Self::PromptOk,
+        Self::PromptErr,
+        Self::TokCommand,
+        Self::TokParam,
+        Self::TokString,
+        Self::TokNumber,
+        Self::TokDuration,
+        Self::TokType,
+        Self::TokError,
+        Self::TokMuted,
+        Self::GhostPredict,
+        Self::ListFg,
+        Self::ListSelBg,
+    ];
+
     #[inline(always)]
     #[must_use]
     pub const fn from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            0 => Some(Self::Bg),
-            1 => Some(Self::Fg),
-            2 => Some(Self::Cursor),
-            3 => Some(Self::SelectionBg),
-            4 => Some(Self::OsBadge),
-            5 => Some(Self::PathFg),
-            6 => Some(Self::ContextFg),
-            7 => Some(Self::ElapsedFg),
-            8 => Some(Self::PromptOk),
-            9 => Some(Self::PromptErr),
-            10 => Some(Self::TokCommand),
-            11 => Some(Self::TokParam),
-            12 => Some(Self::TokString),
-            13 => Some(Self::TokNumber),
-            14 => Some(Self::TokDuration),
-            15 => Some(Self::TokType),
-            16 => Some(Self::TokError),
-            17 => Some(Self::TokMuted),
-            18 => Some(Self::GhostPredict),
-            19 => Some(Self::ListFg),
-            20 => Some(Self::ListSelBg),
-            _ => None,
+        let idx = raw as usize;
+        if idx < Self::ALL.len() {
+            Some(Self::ALL[idx])
+        } else {
+            None
         }
     }
 }
@@ -163,19 +169,26 @@ pub enum TrustedColorSlot {
 }
 
 impl TrustedColorSlot {
+    const ALL: [Self; TRUSTED_COLOR_COUNT] = [
+        Self::ApprovalBg,
+        Self::ApprovalBorder,
+        Self::ApprovalTitle,
+        Self::AttentionBadge,
+        Self::WatchdogBannerBg,
+        Self::WatchdogBannerFg,
+        Self::RecoveryBackdropBg,
+    ];
+
     #[inline(always)]
     #[must_use]
     pub const fn from_u8(raw: u8) -> Option<Self> {
-        match raw {
-            240 => Some(Self::ApprovalBg),
-            241 => Some(Self::ApprovalBorder),
-            242 => Some(Self::ApprovalTitle),
-            243 => Some(Self::AttentionBadge),
-            244 => Some(Self::WatchdogBannerBg),
-            245 => Some(Self::WatchdogBannerFg),
-            246 => Some(Self::RecoveryBackdropBg),
-            _ => None,
+        if raw >= TRUSTED_COLOR_BASE {
+            let idx = (raw - TRUSTED_COLOR_BASE) as usize;
+            if idx < Self::ALL.len() {
+                return Some(Self::ALL[idx]);
+            }
         }
+        None
     }
 
     #[inline(always)]

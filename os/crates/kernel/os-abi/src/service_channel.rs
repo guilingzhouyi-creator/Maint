@@ -101,7 +101,7 @@ impl ServiceChannelDescV2 {
     }
 
     #[inline]
-    fn encode_body(&self) -> [u8; 60] {
+    const fn encode_body(&self) -> [u8; 60] {
         let mut out = [0u8; 60];
         let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
         let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
@@ -126,7 +126,7 @@ impl ServiceChannelDescV2 {
     }
 
     #[must_use]
-    pub fn seal(mut self) -> Self {
+    pub const fn seal(mut self) -> Self {
         let body = self.encode_body();
         self.crc32c = crc32c_abi(&body);
         self

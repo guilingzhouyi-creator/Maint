@@ -16,7 +16,7 @@ use os_abi::thread_abi::TaskPlacementClass;
 
 /// Declarative match rules for non-TCB firmware nodes projected onto `BusKind::FIRMWARE_TABLE`.
 #[must_use]
-pub fn default_fw_platform_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 3] {
+pub const fn default_fw_platform_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 3] {
     [
         DriverMatchRuleV2 {
             rule_id: 3001,

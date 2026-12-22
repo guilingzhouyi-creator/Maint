@@ -18,7 +18,7 @@ use os_abi::thread_abi::TaskPlacementClass;
 
 /// Declarative match rules registered by `BlockClassManager` into `os-svc-devmgr::DriverMatchTable`.
 #[must_use]
-pub fn default_block_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 2] {
+pub const fn default_block_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 2] {
     [
         DriverMatchRuleV2 {
             rule_id: 1001,

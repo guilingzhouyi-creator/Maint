@@ -384,9 +384,11 @@ impl NativeOperationSpec {
 /// Canonical domain-separated action hash used to bind `(domain_id, operation_id)` inside
 /// [`crate::bus_payload::ElicitationRespondPayloadV2::bound_action_sha256`].
 #[must_use]
-pub fn approval_action_sha256(domain_id: u16, operation_id: u32) -> [u8; 32] {
-    let mut raw = [0u8; 6];
-    raw[0..2].copy_from_slice(&domain_id.to_le_bytes());
-    raw[2..6].copy_from_slice(&operation_id.to_le_bytes());
-    domain_hash(crate::constants::ABI_DOM_ACTION_V1, &raw)
+pub const fn approval_action_sha256(domain_id: u16, operation_id: u32) -> [u8; 32] {
+    let d = domain_id.to_le_bytes();
+    let o = operation_id.to_le_bytes();
+    domain_hash(
+        crate::constants::ABI_DOM_ACTION_V1,
+        &[d[0], d[1], o[0], o[1], o[2], o[3]],
+    )
 }

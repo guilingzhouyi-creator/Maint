@@ -4,7 +4,7 @@
 use os_abi::arch_port::ArchPort;
 use os_abi::bus_frame::OperationManifestV2;
 use os_abi::constants::{ABI_DOM_ARGS_V1, ABI_DOM_INTENT_V1, SVC_TIER_T0_READ_ONLY};
-use os_abi::crypto::{Sha256, domain_hash};
+use os_abi::crypto::{domain_hash, sha256_one_block};
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::{NativeCapRef, NativeOpKind, NativeReplyV2, OperationPhase};
 use os_abi::uri::CanonicalUriV2;
@@ -38,15 +38,30 @@ pub(crate) struct NativeDispatchOpts {
 
 /// Compute deterministic intent hash binding args, expected CAS version, and mode (1 SHA-256 block).
 #[must_use]
-pub fn compute_intent_sha256(args_hash: &[u8; 32], expected_version: u64, mode: u8) -> [u8; 32] {
+pub const fn compute_intent_sha256(
+    args_hash: &[u8; 32],
+    expected_version: u64,
+    mode: u8,
+) -> [u8; 32] {
     let mut buf = [0u8; 50];
-    buf[0..9].copy_from_slice(ABI_DOM_INTENT_V1);
-    buf[9..41].copy_from_slice(args_hash);
-    buf[41..49].copy_from_slice(&expected_version.to_le_bytes());
+    let mut i = 0usize;
+    while i < 9 {
+        buf[i] = ABI_DOM_INTENT_V1[i];
+        i += 1;
+    }
+    let mut j = 0usize;
+    while j < 32 {
+        buf[9 + j] = args_hash[j];
+        j += 1;
+    }
+    let vb = expected_version.to_le_bytes();
+    let mut k = 0usize;
+    while k < 8 {
+        buf[41 + k] = vb[k];
+        k += 1;
+    }
     buf[49] = mode;
-    let mut h = Sha256::new();
-    h.update(&buf);
-    h.finalize()
+    sha256_one_block(&buf)
 }
 
 /// Validate EVERY capability reference carried by a request; if ANY slot fails (including

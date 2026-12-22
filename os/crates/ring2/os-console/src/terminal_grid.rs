@@ -55,6 +55,7 @@ pub struct TerminalGridSoA<
     pub(crate) dirty_spans: [(u8, u8); ROWS],
     pub(crate) row_used_len: [u8; ROWS],
     pub(crate) committed_row_hashes: [u32; ROWS],
+    pub(crate) staged_row_hashes: [u32; ROWS],
     pub(crate) row_hash_skips: u64,
     pub(crate) status_bar: [PackedCell; COLS],
     pub(crate) cells: [PackedCell; CELLS],
@@ -83,6 +84,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         dirty_spans: [(0, 0); ROWS],
         row_used_len: [0u8; ROWS],
         committed_row_hashes: [0u32; ROWS],
+        staged_row_hashes: [0u32; ROWS],
         row_hash_skips: 0,
         status_bar: [PackedCell(0); COLS],
         cells: [PackedCell(0); CELLS],
@@ -197,6 +199,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
             self.dirty_rows.set(r);
             self.dirty_spans[r] = (0, last_col);
             self.committed_row_hashes[r] = 0;
+            self.staged_row_hashes[r] = 0;
         }
     }
 
@@ -208,17 +211,24 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize> TerminalGridSoA<C
         self.mark_range_dirty(self.scroll_rows());
     }
 
-    /// Clear dirty tracking after flush, latching row hashes and committed cursor coordinates.
+    /// Clear dirty tracking after flush, latching staged row hashes in a single pass and clearing
+    /// only popped `dirty_spans` slots.
     pub fn clear_dirty(&mut self) {
         let mut m = self.dirty_rows;
         while let Some(r) = m.pop_next() {
             if r < ROWS {
-                self.committed_row_hashes[r] = self.compute_row_hash(r);
+                let staged = self.staged_row_hashes[r];
+                self.committed_row_hashes[r] = if staged != 0 {
+                    staged
+                } else {
+                    self.compute_row_hash(r)
+                };
+                self.staged_row_hashes[r] = 0;
+                self.dirty_spans[r] = (0xFF, 0);
             }
         }
         self.last_committed_cursor = self.active_cursor_pos();
         self.dirty_rows = DirtyRowMask128::EMPTY;
-        self.dirty_spans.fill((0xFF, 0));
     }
 
     #[inline]

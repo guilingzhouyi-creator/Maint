@@ -76,67 +76,74 @@ pub enum ClosedSyscallOp {
 }
 
 impl ClosedSyscallOp {
+    const ALL: [Self; 24] = [
+        Self::CapInvokeFast,
+        Self::CapAttenuate,
+        Self::CapRevoke,
+        Self::BudgetDerive,
+        Self::AuditDrain,
+        Self::AuditAck,
+        Self::ClockRead,
+        Self::RescueProbe,
+        Self::DriverDmaControl,
+        Self::IrqAckWait,
+        Self::CapInvokeBatch,
+        Self::PreAuthBatchSubmit,
+        Self::ServiceBindChannel,
+        Self::MemCommitOp,
+        Self::ThreadSchedOp,
+        Self::TopologyQuery,
+        Self::ProcLifecycleOp,
+        Self::DeviceInventoryQuery,
+        Self::DriverGrantBind,
+        Self::FirmwareQuery,
+        Self::SurfaceCommitOp,
+        Self::InputQueueOp,
+        Self::IdlChannelCall,
+        Self::UserWaitNotify,
+    ];
+
+    const CLASSES: [RingInteractionClass; 24] = [
+        RingInteractionClass::FastRegister,      // 1 CapInvokeFast
+        RingInteractionClass::ControlPlaneGrant, // 2 CapAttenuate
+        RingInteractionClass::ControlPlaneGrant, // 3 CapRevoke
+        RingInteractionClass::ControlPlaneGrant, // 4 BudgetDerive
+        RingInteractionClass::ControlPlaneGrant, // 5 AuditDrain
+        RingInteractionClass::ControlPlaneGrant, // 6 AuditAck
+        RingInteractionClass::FastRegister,      // 7 ClockRead
+        RingInteractionClass::ControlPlaneGrant, // 8 RescueProbe
+        RingInteractionClass::ControlPlaneGrant, // 9 DriverDmaControl
+        RingInteractionClass::ControlPlaneGrant, // 10 IrqAckWait
+        RingInteractionClass::BatchedShmRing,    // 11 CapInvokeBatch
+        RingInteractionClass::BatchedShmRing,    // 12 PreAuthBatchSubmit
+        RingInteractionClass::ControlPlaneGrant, // 13 ServiceBindChannel
+        RingInteractionClass::ControlPlaneGrant, // 14 MemCommitOp
+        RingInteractionClass::ControlPlaneGrant, // 15 ThreadSchedOp
+        RingInteractionClass::FastRegister,      // 16 TopologyQuery
+        RingInteractionClass::ControlPlaneGrant, // 17 ProcLifecycleOp
+        RingInteractionClass::ControlPlaneGrant, // 18 DeviceInventoryQuery
+        RingInteractionClass::ControlPlaneGrant, // 19 DriverGrantBind
+        RingInteractionClass::ControlPlaneGrant, // 20 FirmwareQuery
+        RingInteractionClass::FastRegister,      // 21 SurfaceCommitOp
+        RingInteractionClass::FastRegister,      // 22 InputQueueOp
+        RingInteractionClass::BatchedShmRing,    // 23 IdlChannelCall
+        RingInteractionClass::FastRegister,      // 24 UserWaitNotify
+    ];
+
     #[inline(always)]
     #[must_use]
     pub const fn from_u64(raw: u64) -> Option<Self> {
-        match raw {
-            KERN_SYS_CAP_INVOKE_FAST => Some(Self::CapInvokeFast),
-            KERN_SYS_CAP_ATTENUATE => Some(Self::CapAttenuate),
-            KERN_SYS_CAP_REVOKE => Some(Self::CapRevoke),
-            KERN_SYS_BUDGET_DERIVE => Some(Self::BudgetDerive),
-            KERN_SYS_AUDIT_DRAIN => Some(Self::AuditDrain),
-            KERN_SYS_AUDIT_ACK => Some(Self::AuditAck),
-            KERN_SYS_CLOCK_READ => Some(Self::ClockRead),
-            KERN_SYS_RESCUE_PROBE => Some(Self::RescueProbe),
-            KERN_SYS_DRIVER_DMA_CONTROL => Some(Self::DriverDmaControl),
-            KERN_SYS_IRQ_ACK_WAIT => Some(Self::IrqAckWait),
-            KERN_SYS_CAP_INVOKE_BATCH => Some(Self::CapInvokeBatch),
-            KERN_SYS_PREAUTH_BATCH_SUBMIT => Some(Self::PreAuthBatchSubmit),
-            KERN_SYS_SERVICE_BIND_CHANNEL => Some(Self::ServiceBindChannel),
-            KERN_SYS_MEM_COMMIT_OP => Some(Self::MemCommitOp),
-            KERN_SYS_THREAD_SCHED_OP => Some(Self::ThreadSchedOp),
-            KERN_SYS_TOPOLOGY_QUERY => Some(Self::TopologyQuery),
-            KERN_SYS_PROC_LIFECYCLE_OP => Some(Self::ProcLifecycleOp),
-            KERN_SYS_DEVICE_INVENTORY_QUERY => Some(Self::DeviceInventoryQuery),
-            KERN_SYS_DRIVER_GRANT_BIND => Some(Self::DriverGrantBind),
-            KERN_SYS_FIRMWARE_QUERY => Some(Self::FirmwareQuery),
-            KERN_SYS_SURFACE_COMMIT_OP => Some(Self::SurfaceCommitOp),
-            KERN_SYS_INPUT_QUEUE_OP => Some(Self::InputQueueOp),
-            KERN_SYS_IDL_CHANNEL_CALL => Some(Self::IdlChannelCall),
-            KERN_SYS_USER_WAIT_NOTIFY => Some(Self::UserWaitNotify),
-            _ => None,
+        if raw >= 1 && raw <= KERN_SYS_MAX_OP {
+            Some(Self::ALL[(raw - 1) as usize])
+        } else {
+            None
         }
     }
 
     #[inline(always)]
     #[must_use]
     pub const fn interaction_class(self) -> RingInteractionClass {
-        match self {
-            Self::CapInvokeFast
-            | Self::ClockRead
-            | Self::TopologyQuery
-            | Self::SurfaceCommitOp
-            | Self::InputQueueOp
-            | Self::UserWaitNotify => RingInteractionClass::FastRegister,
-            Self::CapInvokeBatch | Self::PreAuthBatchSubmit | Self::IdlChannelCall => {
-                RingInteractionClass::BatchedShmRing
-            }
-            Self::CapAttenuate
-            | Self::CapRevoke
-            | Self::BudgetDerive
-            | Self::AuditDrain
-            | Self::AuditAck
-            | Self::RescueProbe
-            | Self::DriverDmaControl
-            | Self::IrqAckWait
-            | Self::ServiceBindChannel
-            | Self::MemCommitOp
-            | Self::ThreadSchedOp
-            | Self::ProcLifecycleOp
-            | Self::DeviceInventoryQuery
-            | Self::DriverGrantBind
-            | Self::FirmwareQuery => RingInteractionClass::ControlPlaneGrant,
-        }
+        Self::CLASSES[(self as u64 - 1) as usize]
     }
 }
 

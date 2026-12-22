@@ -35,12 +35,12 @@ const _: () = {
 };
 
 impl BootFramebufferDescV2 {
-    fn compute_crc(&self) -> u32 {
+    const fn compute_crc(&self) -> u32 {
         let mut h = Crc32cHasher::new();
         let w = [
             self.magic,
-            u32::from(self.abi_version) | (u32::from(self.pixel_format) << 16),
-            u32::from(self.flags) | (u32::from(self.reserved0) << 16),
+            (self.abi_version as u32) | ((self.pixel_format as u32) << 16),
+            (self.flags as u32) | ((self.reserved0 as u32) << 16),
             self.width,
             self.height,
             self.stride_pixels,
@@ -59,7 +59,7 @@ impl BootFramebufferDescV2 {
     }
 
     #[must_use]
-    pub fn seal(mut self) -> Self {
+    pub const fn seal(mut self) -> Self {
         self.magic = ABI_FB_DESC_MAGIC;
         self.abi_version = ABI_VERSION;
         self.crc32c = self.compute_crc();

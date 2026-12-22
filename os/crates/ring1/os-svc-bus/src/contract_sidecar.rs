@@ -5,7 +5,7 @@
 //! execution, and changes invalidate previously resolved plans).
 
 use os_abi::catalog_view::CatalogProjectionView;
-use os_abi::crypto::Sha256;
+use os_abi::crypto::sha256_one_block;
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::copy_fixed_ascii;
 use os_abi::operation_abi::{CatalogEntryState, ResourceKind};
@@ -71,26 +71,41 @@ pub struct SemanticDepProfile {
 
 impl SemanticDepProfile {
     #[must_use]
-    pub fn build(
+    pub const fn build(
         required_kinds: &[ResourceKind],
         min_provider_version: u16,
         effect_ceiling_mask: u32,
     ) -> Self {
         let mut mask = 0u16;
-        for &k in required_kinds {
-            mask |= 1u16 << (k as u8);
+        let mut i = 0usize;
+        while i < required_kinds.len() {
+            mask |= 1u16 << (required_kinds[i] as u8);
+            i += 1;
         }
-        let mut h = Sha256::new();
-        h.update(b"OS-SIDECAR-SEM-V1");
-        h.update(&mask.to_le_bytes());
-        h.update(&min_provider_version.to_le_bytes());
-        h.update(&effect_ceiling_mask.to_le_bytes());
+        let mut pre = [0u8; 25];
+        let tag = b"OS-SIDECAR-SEM-V1";
+        let mut j = 0usize;
+        while j < 17 {
+            pre[j] = tag[j];
+            j += 1;
+        }
+        let mb = mask.to_le_bytes();
+        let vb = min_provider_version.to_le_bytes();
+        let eb = effect_ceiling_mask.to_le_bytes();
+        pre[17] = mb[0];
+        pre[18] = mb[1];
+        pre[19] = vb[0];
+        pre[20] = vb[1];
+        pre[21] = eb[0];
+        pre[22] = eb[1];
+        pre[23] = eb[2];
+        pre[24] = eb[3];
         Self {
             required_kind_mask: mask,
             min_provider_version,
             effect_ceiling_mask,
             requires_mandatory_semantics: true,
-            semantic_digest: h.finalize(),
+            semantic_digest: sha256_one_block(&pre),
         }
     }
 }

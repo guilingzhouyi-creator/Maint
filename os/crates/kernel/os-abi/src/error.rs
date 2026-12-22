@@ -70,6 +70,249 @@ pub enum KernelErrorCode {
 }
 
 impl KernelErrorCode {
+    const ALL: [Self; 63] = [
+        Self::Ok,
+        Self::InvalidMagic,
+        Self::UnsupportedVersion,
+        Self::InvalidLength,
+        Self::InvalidField,
+        Self::InvalidCrc,
+        Self::ReservedNonZero,
+        Self::UnknownFlag,
+        Self::UnknownOpcode,
+        Self::InvalidUri,
+        Self::UriTooLong,
+        Self::InvalidPolicy,
+        Self::PolicyDowngradeDenied,
+        Self::PolicyNoOp,
+        Self::PolicyEpochOverflow,
+        Self::ReceiptSeqOverflow,
+        Self::StalePolicyEpoch,
+        Self::IdentityMismatch,
+        Self::PrincipalDenied,
+        Self::TierDenied,
+        Self::ApprovalRequired,
+        Self::ApprovalConflict,
+        Self::ApprovalExpired,
+        Self::ApprovalConsumed,
+        Self::ApprovalQueueFull,
+        Self::CapTableFull,
+        Self::OwnerMismatch,
+        Self::InvalidGeneration,
+        Self::CapRetired,
+        Self::PermissionDenied,
+        Self::CorruptCdt,
+        Self::CdtQueueFull,
+        Self::EpochBitmapFull,
+        Self::ReplyConsumed,
+        Self::BudgetExhausted,
+        Self::BudgetContextRevoked,
+        Self::NamespaceDenied,
+        Self::MountCapRevoked,
+        Self::InvalidMountFlags,
+        Self::ResourceNotFound,
+        Self::ToolNotFound,
+        Self::ProviderConflict,
+        Self::BackpressureFull,
+        Self::ShmPoisoned,
+        Self::ProtocolError,
+        Self::NotInitialized,
+        Self::UnsupportedOpcode,
+        Self::UnsupportedArch,
+        Self::Unsupported,
+        Self::InternalCorruption,
+        Self::InvalidTransfer,
+        Self::EntropyUnavailable,
+        Self::QuotaExceeded,
+        Self::InvalidCdtParent,
+        Self::SlotNotFound,
+        Self::InvalidObjectKind,
+        Self::InvalidRights,
+        Self::BufferTooSmall,
+        Self::Suspended,
+        Self::InvalidRequest,
+        Self::Overrun,
+        Self::Cancelled,
+        Self::Busy,
+    ];
+
+    const NAME_LIST: [&'static str; 63] = [
+        "Ok",
+        "InvalidMagic",
+        "UnsupportedVersion",
+        "InvalidLength",
+        "InvalidField",
+        "InvalidCrc",
+        "ReservedNonZero",
+        "UnknownFlag",
+        "UnknownOpcode",
+        "InvalidUri",
+        "UriTooLong",
+        "InvalidPolicy",
+        "PolicyDowngradeDenied",
+        "PolicyNoOp",
+        "PolicyEpochOverflow",
+        "ReceiptSeqOverflow",
+        "StalePolicyEpoch",
+        "IdentityMismatch",
+        "PrincipalDenied",
+        "TierDenied",
+        "ApprovalRequired",
+        "ApprovalConflict",
+        "ApprovalExpired",
+        "ApprovalConsumed",
+        "ApprovalQueueFull",
+        "CapTableFull",
+        "OwnerMismatch",
+        "InvalidGeneration",
+        "CapRetired",
+        "PermissionDenied",
+        "CorruptCdt",
+        "CdtQueueFull",
+        "EpochBitmapFull",
+        "ReplyConsumed",
+        "BudgetExhausted",
+        "BudgetContextRevoked",
+        "NamespaceDenied",
+        "MountCapRevoked",
+        "InvalidMountFlags",
+        "ResourceNotFound",
+        "ToolNotFound",
+        "ProviderConflict",
+        "BackpressureFull",
+        "ShmPoisoned",
+        "ProtocolError",
+        "NotInitialized",
+        "UnsupportedOpcode",
+        "UnsupportedArch",
+        "Unsupported",
+        "InternalCorruption",
+        "InvalidTransfer",
+        "EntropyUnavailable",
+        "QuotaExceeded",
+        "InvalidCdtParent",
+        "SlotNotFound",
+        "InvalidObjectKind",
+        "InvalidRights",
+        "BufferTooSmall",
+        "Suspended",
+        "InvalidRequest",
+        "Overrun",
+        "Cancelled",
+        "Busy",
+    ];
+
+    const NAME_TOTAL: usize = {
+        let mut s = 0usize;
+        let mut i = 0usize;
+        while i < Self::NAME_LIST.len() {
+            s += Self::NAME_LIST[i].len();
+            i += 1;
+        }
+        s
+    };
+
+    const NAME_PACKED: ([u8; Self::NAME_TOTAL], [u16; 64]) = {
+        let mut buf = [0u8; Self::NAME_TOTAL];
+        let mut offs = [0u16; 64];
+        let mut pos = 0usize;
+        let mut i = 0usize;
+        while i < Self::NAME_LIST.len() {
+            offs[i] = pos as u16;
+            let b = Self::NAME_LIST[i].as_bytes();
+            let mut j = 0usize;
+            while j < b.len() {
+                buf[pos + j] = b[j];
+                j += 1;
+            }
+            pos += b.len();
+            i += 1;
+        }
+        offs[Self::NAME_LIST.len()] = pos as u16;
+        (buf, offs)
+    };
+
+    const HINT_LIST: [&'static str; 15] = [
+        "ok",
+        "target resource not found or offline",
+        "operation not registered in Ring 1 sysd",
+        "T2 approval required (confirm Layer 2 card)",
+        "approval token invalid or already consumed",
+        "insufficient session tier or capability rights",
+        "stale generation or policy epoch; refresh and retry",
+        "resource already bound or mounted",
+        "invalid argument value or flag combination (press F1 for schema)",
+        "quota, budget, or queue capacity exceeded",
+        "subsystem or driver not initialized",
+        "unsupported operation or ABI version",
+        "operation cancelled",
+        "target busy; retry shortly",
+        "request rejected by Ring 1 service contract",
+    ];
+
+    const HINT_TOTAL: usize = {
+        let mut s = 0usize;
+        let mut i = 0usize;
+        while i < Self::HINT_LIST.len() {
+            s += Self::HINT_LIST[i].len();
+            i += 1;
+        }
+        s
+    };
+
+    const HINT_PACKED: ([u8; Self::HINT_TOTAL], [u16; 16]) = {
+        let mut buf = [0u8; Self::HINT_TOTAL];
+        let mut offs = [0u16; 16];
+        let mut pos = 0usize;
+        let mut i = 0usize;
+        while i < Self::HINT_LIST.len() {
+            offs[i] = pos as u16;
+            let b = Self::HINT_LIST[i].as_bytes();
+            let mut j = 0usize;
+            while j < b.len() {
+                buf[pos + j] = b[j];
+                j += 1;
+            }
+            pos += b.len();
+            i += 1;
+        }
+        offs[Self::HINT_LIST.len()] = pos as u16;
+        (buf, offs)
+    };
+
+    const HINT_MAP: [u8; 63] = {
+        let mut m = [14u8; 63];
+        m[Self::Ok as usize] = 0;
+        m[Self::ResourceNotFound as usize] = 1;
+        m[Self::ToolNotFound as usize] = 2;
+        m[Self::ApprovalRequired as usize] = 3;
+        m[Self::ApprovalExpired as usize] = 4;
+        m[Self::ApprovalConsumed as usize] = 4;
+        m[Self::ApprovalConflict as usize] = 4;
+        m[Self::PermissionDenied as usize] = 5;
+        m[Self::TierDenied as usize] = 5;
+        m[Self::PrincipalDenied as usize] = 5;
+        m[Self::NamespaceDenied as usize] = 5;
+        m[Self::InvalidRights as usize] = 5;
+        m[Self::InvalidGeneration as usize] = 6;
+        m[Self::StalePolicyEpoch as usize] = 6;
+        m[Self::CapRetired as usize] = 6;
+        m[Self::ProviderConflict as usize] = 7;
+        m[Self::InvalidField as usize] = 8;
+        m[Self::InvalidMountFlags as usize] = 8;
+        m[Self::InvalidRequest as usize] = 8;
+        m[Self::QuotaExceeded as usize] = 9;
+        m[Self::BudgetExhausted as usize] = 9;
+        m[Self::BackpressureFull as usize] = 9;
+        m[Self::NotInitialized as usize] = 10;
+        m[Self::Unsupported as usize] = 11;
+        m[Self::UnsupportedOpcode as usize] = 11;
+        m[Self::UnsupportedVersion as usize] = 11;
+        m[Self::Cancelled as usize] = 12;
+        m[Self::Busy as usize] = 13;
+        m
+    };
+
     #[inline]
     #[must_use]
     pub const fn as_u16(self) -> u16 {
@@ -79,71 +322,11 @@ impl KernelErrorCode {
     #[inline]
     #[must_use]
     pub const fn from_u16(raw: u16) -> Option<Self> {
-        match raw {
-            0 => Some(Self::Ok),
-            1 => Some(Self::InvalidMagic),
-            2 => Some(Self::UnsupportedVersion),
-            3 => Some(Self::InvalidLength),
-            4 => Some(Self::InvalidField),
-            5 => Some(Self::InvalidCrc),
-            6 => Some(Self::ReservedNonZero),
-            7 => Some(Self::UnknownFlag),
-            8 => Some(Self::UnknownOpcode),
-            9 => Some(Self::InvalidUri),
-            10 => Some(Self::UriTooLong),
-            11 => Some(Self::InvalidPolicy),
-            12 => Some(Self::PolicyDowngradeDenied),
-            13 => Some(Self::PolicyNoOp),
-            14 => Some(Self::PolicyEpochOverflow),
-            15 => Some(Self::ReceiptSeqOverflow),
-            16 => Some(Self::StalePolicyEpoch),
-            17 => Some(Self::IdentityMismatch),
-            18 => Some(Self::PrincipalDenied),
-            19 => Some(Self::TierDenied),
-            20 => Some(Self::ApprovalRequired),
-            21 => Some(Self::ApprovalConflict),
-            22 => Some(Self::ApprovalExpired),
-            23 => Some(Self::ApprovalConsumed),
-            24 => Some(Self::ApprovalQueueFull),
-            25 => Some(Self::CapTableFull),
-            26 => Some(Self::OwnerMismatch),
-            27 => Some(Self::InvalidGeneration),
-            28 => Some(Self::CapRetired),
-            29 => Some(Self::PermissionDenied),
-            30 => Some(Self::CorruptCdt),
-            31 => Some(Self::CdtQueueFull),
-            32 => Some(Self::EpochBitmapFull),
-            33 => Some(Self::ReplyConsumed),
-            34 => Some(Self::BudgetExhausted),
-            35 => Some(Self::BudgetContextRevoked),
-            36 => Some(Self::NamespaceDenied),
-            37 => Some(Self::MountCapRevoked),
-            38 => Some(Self::InvalidMountFlags),
-            39 => Some(Self::ResourceNotFound),
-            40 => Some(Self::ToolNotFound),
-            41 => Some(Self::ProviderConflict),
-            42 => Some(Self::BackpressureFull),
-            43 => Some(Self::ShmPoisoned),
-            44 => Some(Self::ProtocolError),
-            45 => Some(Self::NotInitialized),
-            46 => Some(Self::UnsupportedOpcode),
-            47 => Some(Self::UnsupportedArch),
-            48 => Some(Self::Unsupported),
-            49 => Some(Self::InternalCorruption),
-            50 => Some(Self::InvalidTransfer),
-            51 => Some(Self::EntropyUnavailable),
-            52 => Some(Self::QuotaExceeded),
-            53 => Some(Self::InvalidCdtParent),
-            54 => Some(Self::SlotNotFound),
-            55 => Some(Self::InvalidObjectKind),
-            56 => Some(Self::InvalidRights),
-            57 => Some(Self::BufferTooSmall),
-            58 => Some(Self::Suspended),
-            59 => Some(Self::InvalidRequest),
-            60 => Some(Self::Overrun),
-            61 => Some(Self::Cancelled),
-            62 => Some(Self::Busy),
-            _ => None,
+        let idx = raw as usize;
+        if idx < Self::ALL.len() {
+            Some(Self::ALL[idx])
+        } else {
+            None
         }
     }
 
@@ -153,109 +336,27 @@ impl KernelErrorCode {
         matches!(self, Self::Ok)
     }
 
-    /// Canonical neutral English symbolic name for Ring 1 / Ring 2 diagnostics (0 heap).
+    /// Canonical neutral English symbolic name for Ring 1 / Ring 2 diagnostics (0 reloc, 0 heap).
     #[must_use]
     pub const fn name(self) -> &'static str {
-        match self {
-            Self::Ok => "Ok",
-            Self::InvalidMagic => "InvalidMagic",
-            Self::UnsupportedVersion => "UnsupportedVersion",
-            Self::InvalidLength => "InvalidLength",
-            Self::InvalidField => "InvalidField",
-            Self::InvalidCrc => "InvalidCrc",
-            Self::ReservedNonZero => "ReservedNonZero",
-            Self::UnknownFlag => "UnknownFlag",
-            Self::UnknownOpcode => "UnknownOpcode",
-            Self::InvalidUri => "InvalidUri",
-            Self::UriTooLong => "UriTooLong",
-            Self::InvalidPolicy => "InvalidPolicy",
-            Self::PolicyDowngradeDenied => "PolicyDowngradeDenied",
-            Self::PolicyNoOp => "PolicyNoOp",
-            Self::PolicyEpochOverflow => "PolicyEpochOverflow",
-            Self::ReceiptSeqOverflow => "ReceiptSeqOverflow",
-            Self::StalePolicyEpoch => "StalePolicyEpoch",
-            Self::IdentityMismatch => "IdentityMismatch",
-            Self::PrincipalDenied => "PrincipalDenied",
-            Self::TierDenied => "TierDenied",
-            Self::ApprovalRequired => "ApprovalRequired",
-            Self::ApprovalConflict => "ApprovalConflict",
-            Self::ApprovalExpired => "ApprovalExpired",
-            Self::ApprovalConsumed => "ApprovalConsumed",
-            Self::ApprovalQueueFull => "ApprovalQueueFull",
-            Self::CapTableFull => "CapTableFull",
-            Self::OwnerMismatch => "OwnerMismatch",
-            Self::InvalidGeneration => "InvalidGeneration",
-            Self::CapRetired => "CapRetired",
-            Self::PermissionDenied => "PermissionDenied",
-            Self::CorruptCdt => "CorruptCdt",
-            Self::CdtQueueFull => "CdtQueueFull",
-            Self::EpochBitmapFull => "EpochBitmapFull",
-            Self::ReplyConsumed => "ReplyConsumed",
-            Self::BudgetExhausted => "BudgetExhausted",
-            Self::BudgetContextRevoked => "BudgetContextRevoked",
-            Self::NamespaceDenied => "NamespaceDenied",
-            Self::MountCapRevoked => "MountCapRevoked",
-            Self::InvalidMountFlags => "InvalidMountFlags",
-            Self::ResourceNotFound => "ResourceNotFound",
-            Self::ToolNotFound => "ToolNotFound",
-            Self::ProviderConflict => "ProviderConflict",
-            Self::BackpressureFull => "BackpressureFull",
-            Self::ShmPoisoned => "ShmPoisoned",
-            Self::ProtocolError => "ProtocolError",
-            Self::NotInitialized => "NotInitialized",
-            Self::UnsupportedOpcode => "UnsupportedOpcode",
-            Self::UnsupportedArch => "UnsupportedArch",
-            Self::Unsupported => "Unsupported",
-            Self::InternalCorruption => "InternalCorruption",
-            Self::InvalidTransfer => "InvalidTransfer",
-            Self::EntropyUnavailable => "EntropyUnavailable",
-            Self::QuotaExceeded => "QuotaExceeded",
-            Self::InvalidCdtParent => "InvalidCdtParent",
-            Self::SlotNotFound => "SlotNotFound",
-            Self::InvalidObjectKind => "InvalidObjectKind",
-            Self::InvalidRights => "InvalidRights",
-            Self::BufferTooSmall => "BufferTooSmall",
-            Self::Suspended => "Suspended",
-            Self::InvalidRequest => "InvalidRequest",
-            Self::Overrun => "Overrun",
-            Self::Cancelled => "Cancelled",
-            Self::Busy => "Busy",
+        let idx = self as usize;
+        let start = Self::NAME_PACKED.1[idx] as usize;
+        let end = Self::NAME_PACKED.1[idx + 1] as usize;
+        match core::str::from_utf8(Self::NAME_PACKED.0.split_at(end).0.split_at(start).1) {
+            Ok(s) => s,
+            Err(_) => "",
         }
     }
 
-    /// Concise neutral remediation hint for operator-facing diagnostics (0 heap).
+    /// Concise neutral remediation hint for operator-facing diagnostics (0 reloc, 0 heap).
     #[must_use]
     pub const fn default_hint(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::ResourceNotFound => "target resource not found or offline",
-            Self::ToolNotFound => "operation not registered in Ring 1 sysd",
-            Self::ApprovalRequired => "T2 approval required (confirm Layer 2 card)",
-            Self::ApprovalExpired | Self::ApprovalConsumed | Self::ApprovalConflict => {
-                "approval token invalid or already consumed"
-            }
-            Self::PermissionDenied
-            | Self::TierDenied
-            | Self::PrincipalDenied
-            | Self::NamespaceDenied
-            | Self::InvalidRights => "insufficient session tier or capability rights",
-            Self::InvalidGeneration | Self::StalePolicyEpoch | Self::CapRetired => {
-                "stale generation or policy epoch; refresh and retry"
-            }
-            Self::ProviderConflict => "resource already bound or mounted",
-            Self::InvalidField | Self::InvalidMountFlags | Self::InvalidRequest => {
-                "invalid argument value or flag combination (press F1 for schema)"
-            }
-            Self::QuotaExceeded | Self::BudgetExhausted | Self::BackpressureFull => {
-                "quota, budget, or queue capacity exceeded"
-            }
-            Self::NotInitialized => "subsystem or driver not initialized",
-            Self::Unsupported | Self::UnsupportedOpcode | Self::UnsupportedVersion => {
-                "unsupported operation or ABI version"
-            }
-            Self::Cancelled => "operation cancelled",
-            Self::Busy => "target busy; retry shortly",
-            _ => "request rejected by Ring 1 service contract",
+        let hidx = Self::HINT_MAP[self as usize] as usize;
+        let start = Self::HINT_PACKED.1[hidx] as usize;
+        let end = Self::HINT_PACKED.1[hidx + 1] as usize;
+        match core::str::from_utf8(Self::HINT_PACKED.0.split_at(end).0.split_at(start).1) {
+            Ok(s) => s,
+            Err(_) => "",
         }
     }
 }

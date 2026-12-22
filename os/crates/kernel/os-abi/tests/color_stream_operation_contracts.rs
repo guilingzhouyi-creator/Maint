@@ -257,3 +257,76 @@ fn operation_enums_plan_fsm_and_catalog_projection_lcp() {
     assert_eq!(rep.status, 0);
     assert_eq!(rep.chunks[0].payload[0], 0xAA);
 }
+
+#[test]
+fn const_palette_contrast_luts_packed_rodata_and_const_crypto_match_reference() {
+    use os_abi::color_abi::{
+        CLIENT_COLOR_COUNT, ClientColorResolver, ClientPaletteV2, ConsoleThemePreset,
+    };
+    use os_abi::constants::{UI_PIXEL_FMT_BGRX8888, UI_PIXEL_FMT_RGBX8888};
+    use os_abi::crypto::{sha256, sha256_one_block};
+    use os_abi::display_geom::{BandPaletteCache, encode_pixel_v2};
+    use os_abi::error::KernelErrorCode;
+    use os_abi::idl::IdlPrimitiveType;
+    use os_abi::locale_abi::{MSG_ERR_TRAILING_ARGS, MSG_HELP_TITLE, english_default_message};
+    use os_abi::syscall_abi::ClosedSyscallOp;
+
+    // 1. Exhaustive 3 presets x 2 formats x 21 fg x 21 bg BandPaletteCache vs ClientColorResolver.
+    for preset in [
+        ConsoleThemePreset::SlateDark,
+        ConsoleThemePreset::MidnightBlue,
+        ConsoleThemePreset::HighContrast,
+    ] {
+        let pal = ClientPaletteV2::by_preset(preset);
+        for fmt in [UI_PIXEL_FMT_BGRX8888, UI_PIXEL_FMT_RGBX8888] {
+            let cache = BandPaletteCache::build(pal, fmt);
+            assert!(cache.contrast_mask.is_some());
+            for bg in 0..(CLIENT_COLOR_COUNT as u8) {
+                for fg in 0..(CLIENT_COLOR_COUNT as u8) {
+                    let (ref_fg, ref_bg) = ClientColorResolver::resolve_pair(pal, fg, bg);
+                    assert_eq!(
+                        cache.resolve_pair(fg, bg),
+                        (encode_pixel_v2(ref_fg, fmt), encode_pixel_v2(ref_bg, fmt))
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Packed .rodata tables resolve all valid discriminants cleanly without relocations.
+    for code in 0..=62u16 {
+        let e = KernelErrorCode::from_u16(code);
+        assert!(e.is_some());
+        if let Some(err) = e {
+            assert!(!err.name().is_empty());
+            assert!(!err.default_hint().is_empty());
+        }
+    }
+    assert_eq!(KernelErrorCode::from_u16(63), None);
+    for raw in 0..=16u8 {
+        let p = IdlPrimitiveType::from_u8(raw);
+        assert!(p.is_some());
+        if let Some(pt) = p {
+            assert!(!pt.type_label().is_empty());
+        }
+    }
+    assert_eq!(IdlPrimitiveType::from_u8(17), None);
+    assert_eq!(
+        english_default_message(MSG_HELP_TITLE),
+        "CAPABILITY-SCOPED NATIVE IDL COMMANDS"
+    );
+    assert!(!english_default_message(MSG_ERR_TRAILING_ARGS).is_empty());
+    for op in 1..=24u64 {
+        assert!(ClosedSyscallOp::from_u64(op).is_some());
+    }
+    assert_eq!(ClosedSyscallOp::from_u64(0), None);
+    assert_eq!(ClosedSyscallOp::from_u64(25), None);
+
+    // 3. Compile-time `const fn` SHA-256 one-block & multi-block equivalence.
+    const EMPTY_1B: [u8; 32] = sha256_one_block(b"");
+    const SHORT_1B: [u8; 32] = sha256_one_block(b"GateOS-const-fn-sha256-fastpath");
+    assert_eq!(EMPTY_1B, os_abi::crypto::SHA256_EMPTY);
+    assert_eq!(SHORT_1B, sha256(b"GateOS-const-fn-sha256-fastpath"));
+    let long = [0x5Au8; 64];
+    assert_eq!(sha256_one_block(&long), sha256(&long));
+}

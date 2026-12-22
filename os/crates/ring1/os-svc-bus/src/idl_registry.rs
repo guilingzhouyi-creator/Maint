@@ -109,6 +109,19 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
     /// Register a validated [`IdlOpContractV2`] (rejects unknown effects, duplicate IDs or names).
     pub fn register(&mut self, contract: IdlOpContractV2) -> Result<usize, KernelErrorCode> {
         contract.validate()?;
+        self.insert_validated(&contract)
+    }
+
+    /// Fast-path registration for compile-time SHA-256-sealed built-in core contracts (skips
+    /// redundant runtime `compute_schema_sha256`, while keeping conflict/capacity checks intact).
+    pub(crate) fn register_verified_builtin(
+        &mut self,
+        contract: &IdlOpContractV2,
+    ) -> Result<usize, KernelErrorCode> {
+        self.insert_validated(contract)
+    }
+
+    fn insert_validated(&mut self, contract: &IdlOpContractV2) -> Result<usize, KernelErrorCode> {
         let new_name = contract.name_bytes();
         let p4 = inline_prefix4(new_name);
         for i in self.occupied.iter() {
@@ -132,7 +145,7 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         self.hot_op_id[free] = contract.operation_id;
         let name_len = usize::from(contract.name_len).min(contract.name.len());
         self.name_index.insert(free, &contract.name[..name_len]);
-        self.slots[free] = Some(contract);
+        self.slots[free] = Some(*contract);
         self.registry_epoch = self.registry_epoch.saturating_add(1);
         Ok(free)
     }

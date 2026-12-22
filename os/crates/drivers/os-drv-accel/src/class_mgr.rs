@@ -16,7 +16,7 @@ use os_abi::thread_abi::TaskPlacementClass;
 
 /// Standard declarative match rules for PCI-SIG Processing Accelerator & Display classes.
 #[must_use]
-pub fn default_accel_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 2] {
+pub const fn default_accel_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 2] {
     [
         DriverMatchRuleV2 {
             rule_id: 2001,

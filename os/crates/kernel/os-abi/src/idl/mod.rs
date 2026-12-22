@@ -1,5 +1,6 @@
 //! Language-neutral Native OS IDL module (`os-abi::idl`, zero-dep, `#![no_std]`, zero unsafe).
 
+pub mod prim;
 pub mod table;
 pub mod types;
 pub mod wire;

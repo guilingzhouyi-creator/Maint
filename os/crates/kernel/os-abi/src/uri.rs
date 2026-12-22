@@ -231,12 +231,12 @@ impl CanonicalUriV2 {
 
     /// Borrow canonical bytes.
     #[must_use]
-    pub fn as_bytes(&self) -> &[u8] {
-        let len = usize::from(self.len).min(self.bytes.len());
-        match self.bytes.get(..len) {
-            Some(s) => s,
-            None => &[],
+    pub const fn as_bytes(&self) -> &[u8] {
+        let mut len = self.len as usize;
+        if len > self.bytes.len() {
+            len = self.bytes.len();
         }
+        self.bytes.split_at(len).0
     }
 
     /// Borrow canonical URI string.
@@ -257,9 +257,9 @@ impl CanonicalUriV2 {
         self.len == 0
     }
 
-    /// Domain-separated SHA-256 of the canonical URI.
+    /// Domain-separated SHA-256 of the canonical URI (usable at compile time and runtime).
     #[must_use]
-    pub fn sha256(&self) -> [u8; 32] {
+    pub const fn sha256(&self) -> [u8; 32] {
         domain_hash(crate::constants::ABI_DOM_URI_V2, self.as_bytes())
     }
 

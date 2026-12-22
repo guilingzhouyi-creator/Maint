@@ -16,7 +16,7 @@ use os_abi::thread_abi::TaskPlacementClass;
 
 /// Declarative match rules for PCIe `virtio-input` and ACPI PS/2 i8042 keyboards.
 #[must_use]
-pub fn default_input_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 2] {
+pub const fn default_input_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 2] {
     [
         DriverMatchRuleV2 {
             rule_id: 5001,
@@ -51,7 +51,7 @@ pub fn default_input_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 
 /// Declarative multi-input match rules supporting PCIe VirtIO-Input, ACPI PS/2 keyboard,
 /// ACPI PS/2 IntelliMouse (subclass `0x02`), and USB-xHCI-HID dual/multi-mouse devices (`0` hardcoding).
 #[must_use]
-pub fn default_multi_input_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 4] {
+pub const fn default_multi_input_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 4] {
     let base = default_input_match_rules(image_hash_prefix);
     [
         base[0],

@@ -102,12 +102,12 @@ impl KernelUpcallEventV2 {
     }
 
     #[inline(always)]
-    fn compute_crc_with_valid_magic(&self) -> u32 {
+    const fn compute_crc_with_valid_magic(&self) -> u32 {
         crc32c_words14_seeded(
             UPCALL_MAGIC_CRC_SEED,
             [
-                u32::from(self.abi_version) | (u32::from(self.kind) << 16),
-                u32::from(self.flags) | (u32::from(self.severity) << 16),
+                (self.abi_version as u32) | ((self.kind as u32) << 16),
+                (self.flags as u32) | ((self.severity as u32) << 16),
                 self.target_domain_id,
                 self.source_domain_id,
                 self.subject_id,
@@ -126,7 +126,7 @@ impl KernelUpcallEventV2 {
 
     #[inline]
     #[must_use]
-    pub fn seal(mut self) -> Self {
+    pub const fn seal(mut self) -> Self {
         self.magic = ABI_UPCALL_EVENT_MAGIC;
         self.abi_version = ABI_VERSION;
         self.crc32c = self.compute_crc_with_valid_magic();

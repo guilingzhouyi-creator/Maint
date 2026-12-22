@@ -79,23 +79,23 @@ const _: () = {
 };
 
 impl SurfaceLayerDescV2 {
-    fn compute_crc(&self) -> u32 {
+    const fn compute_crc(&self) -> u32 {
         let mut h = Crc32cHasher::new();
         let w = [
             self.magic,
-            u32::from(self.abi_version)
-                | (u32::from(self.z_layer) << 16)
-                | (u32::from(self.visible) << 24),
+            (self.abi_version as u32)
+                | ((self.z_layer as u32) << 16)
+                | ((self.visible as u32) << 24),
             self.surface_id,
             self.owner_domain_id,
-            u32::from(self.clip_rect.x) | (u32::from(self.clip_rect.y) << 16),
-            u32::from(self.clip_rect.width) | (u32::from(self.clip_rect.height) << 16),
+            (self.clip_rect.x as u32) | ((self.clip_rect.y as u32) << 16),
+            (self.clip_rect.width as u32) | ((self.clip_rect.height as u32) << 16),
             self.shm_va_or_phys as u32,
             (self.shm_va_or_phys >> 32) as u32,
             self.width,
             self.height,
             self.stride_pixels,
-            u32::from(self.pixel_format) | (u32::from(self.flags) << 16),
+            (self.pixel_format as u32) | ((self.flags as u32) << 16),
             self.generation as u32,
             (self.generation >> 32) as u32,
             self.reserved0,
@@ -105,7 +105,7 @@ impl SurfaceLayerDescV2 {
     }
 
     #[must_use]
-    pub fn seal(mut self) -> Self {
+    pub const fn seal(mut self) -> Self {
         self.magic = ABI_COMPOSITOR_LAYER_MAGIC;
         self.abi_version = ABI_VERSION;
         self.crc32c = self.compute_crc();

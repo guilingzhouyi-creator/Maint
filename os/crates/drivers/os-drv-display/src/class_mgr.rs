@@ -16,7 +16,7 @@ use os_abi::thread_abi::TaskPlacementClass;
 
 /// Declarative match rules for UEFI GOP linear framebuffers and PCIe VirtIO-GPU devices.
 #[must_use]
-pub fn default_display_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 2] {
+pub const fn default_display_match_rules(image_hash_prefix: u64) -> [DriverMatchRuleV2; 2] {
     [
         DriverMatchRuleV2 {
             rule_id: 4001,

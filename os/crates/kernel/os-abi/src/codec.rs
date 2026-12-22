@@ -113,7 +113,7 @@ const fn shift_nib(tbl: &[[u32; 16]; 8], s: u32) -> u32 {
 
 #[cfg(not(feature = "compact-crc"))]
 #[inline(always)]
-fn step_u32_inline(crc_inv: u32, word_le: u32) -> u32 {
+const fn step_u32_inline(crc_inv: u32, word_le: u32) -> u32 {
     let x = crc_inv ^ word_le;
     CRC32C_TABLES[3][(x & 0xFF) as usize]
         ^ CRC32C_TABLES[2][((x >> 8) & 0xFF) as usize]
@@ -125,7 +125,7 @@ fn step_u32_inline(crc_inv: u32, word_le: u32) -> u32 {
 #[cfg_attr(not(feature = "compact-crc"), inline)]
 #[cfg_attr(feature = "compact-crc", inline(never))]
 #[must_use]
-pub fn crc32c_words10_seeded(seed_inv: u32, w: [u32; 10]) -> u32 {
+pub const fn crc32c_words10_seeded(seed_inv: u32, w: [u32; 10]) -> u32 {
     #[cfg(feature = "compact-crc")]
     {
         let mut h = Crc32cHasher::from_raw_seed(seed_inv);
@@ -139,9 +139,11 @@ pub fn crc32c_words10_seeded(seed_inv: u32, w: [u32; 10]) -> u32 {
             step_u32_inline(step_u32_inline(seed_inv, w[0]), w[1]),
         );
         let (mut b, mut c) = (0u32, 0u32);
-        for i in 0..4 {
+        let mut i = 0usize;
+        while i < 4 {
             b = step_u32_inline(b, w[2 + i]);
             c = step_u32_inline(c, w[6 + i]);
+            i += 1;
         }
         !(a_s ^ shift_nib(&CRC32C_SHIFT16_NIB, b) ^ c)
     }
@@ -151,7 +153,7 @@ pub fn crc32c_words10_seeded(seed_inv: u32, w: [u32; 10]) -> u32 {
 #[cfg_attr(not(feature = "compact-crc"), inline)]
 #[cfg_attr(feature = "compact-crc", inline(never))]
 #[must_use]
-pub fn crc32c_words14_seeded(seed_inv: u32, w: [u32; 14]) -> u32 {
+pub const fn crc32c_words14_seeded(seed_inv: u32, w: [u32; 14]) -> u32 {
     #[cfg(feature = "compact-crc")]
     {
         let mut h = Crc32cHasher::from_raw_seed(seed_inv);
@@ -165,10 +167,12 @@ pub fn crc32c_words14_seeded(seed_inv: u32, w: [u32; 14]) -> u32 {
             step_u32_inline(step_u32_inline(seed_inv, w[0]), w[1]),
         );
         let (mut b, mut c, mut d) = (0u32, 0u32, 0u32);
-        for i in 0..4 {
+        let mut i = 0usize;
+        while i < 4 {
             b = step_u32_inline(b, w[2 + i]);
             c = step_u32_inline(c, w[6 + i]);
             d = step_u32_inline(d, w[10 + i]);
+            i += 1;
         }
         !(shift_nib(&CRC32C_SHIFT32_NIB, a_s ^ b) ^ shift_nib(&CRC32C_SHIFT16_NIB, c) ^ d)
     }
@@ -178,12 +182,14 @@ pub fn crc32c_words14_seeded(seed_inv: u32, w: [u32; 14]) -> u32 {
 #[cfg_attr(not(feature = "compact-crc"), inline)]
 #[cfg_attr(feature = "compact-crc", inline(never))]
 #[must_use]
-pub fn crc32c_update(crc_in: u32, bytes: &[u8]) -> u32 {
+pub const fn crc32c_update(crc_in: u32, bytes: &[u8]) -> u32 {
     let mut crc = !crc_in;
     #[cfg(feature = "compact-crc")]
     {
-        for &b in bytes {
-            crc = compact_step_byte(crc, b);
+        let mut i = 0usize;
+        while i < bytes.len() {
+            crc = compact_step_byte(crc, bytes[i]);
+            i += 1;
         }
         !crc
     }
@@ -195,16 +201,18 @@ pub fn crc32c_update(crc_in: u32, bytes: &[u8]) -> u32 {
             &CRC32C_TABLES[2],
             &CRC32C_TABLES[3],
         );
-        let (chunks4, rem) = bytes.as_chunks::<4>();
-        for chunk in chunks4 {
-            crc ^= u32::from_le_bytes(*chunk);
+        let mut i = 0usize;
+        while i + 4 <= bytes.len() {
+            crc ^= u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
             crc = t3[(crc & 0xFF) as usize]
                 ^ t2[((crc >> 8) & 0xFF) as usize]
                 ^ t1[((crc >> 16) & 0xFF) as usize]
                 ^ t0[(crc >> 24) as usize];
+            i += 4;
         }
-        for &b in rem {
-            crc = (crc >> 8) ^ t0[((crc ^ u32::from(b)) & 0xFF) as usize];
+        while i < bytes.len() {
+            crc = (crc >> 8) ^ t0[((crc ^ (bytes[i] as u32)) & 0xFF) as usize];
+            i += 1;
         }
         !crc
     }
@@ -213,7 +221,7 @@ pub fn crc32c_update(crc_in: u32, bytes: &[u8]) -> u32 {
 /// Pure `#![no_std]` Castagnoli CRC32C (`0x82F6_3B78`, zero `unsafe`, zero FPU/SIMD).
 #[inline]
 #[must_use]
-pub fn crc32c_abi(bytes: &[u8]) -> u32 {
+pub const fn crc32c_abi(bytes: &[u8]) -> u32 {
     crc32c_update(0, bytes)
 }
 
@@ -221,7 +229,7 @@ pub fn crc32c_abi(bytes: &[u8]) -> u32 {
 #[cfg_attr(not(feature = "compact-crc"), inline)]
 #[cfg_attr(feature = "compact-crc", inline(never))]
 #[must_use]
-pub fn crc32c_step_u32(crc_inv: u32, word_le: u32) -> u32 {
+pub const fn crc32c_step_u32(crc_inv: u32, word_le: u32) -> u32 {
     #[cfg(feature = "compact-crc")]
     {
         !crc32c_update(!crc_inv, &word_le.to_le_bytes())
@@ -239,7 +247,7 @@ pub fn crc32c_step_u32(crc_inv: u32, word_le: u32) -> u32 {
 /// Fold one little-endian `u64` word (two `u32` steps) into an inverted CRC32C accumulator.
 #[inline]
 #[must_use]
-pub fn crc32c_step_u64(crc_inv: u32, word_le: u64) -> u32 {
+pub const fn crc32c_step_u64(crc_inv: u32, word_le: u64) -> u32 {
     let lo = crc32c_step_u32(crc_inv, word_le as u32);
     crc32c_step_u32(lo, (word_le >> 32) as u32)
 }
@@ -278,42 +286,44 @@ impl Crc32cHasher {
     }
 
     #[inline]
-    pub fn write_u32(&mut self, word_le: u32) {
+    pub const fn write_u32(&mut self, word_le: u32) {
         self.0 = crc32c_step_u32(self.0, word_le);
     }
 
     #[inline]
-    pub fn write_u64(&mut self, word_le: u64) {
+    pub const fn write_u64(&mut self, word_le: u64) {
         self.0 = crc32c_step_u64(self.0, word_le);
     }
 
     /// Compact shared loop over `u32` words (keeps bare-metal `.text` small for large descriptors).
     #[inline(never)]
-    pub fn write_u32_words(&mut self, words: &[u32]) {
+    pub const fn write_u32_words(&mut self, words: &[u32]) {
         let mut crc = self.0;
-        for &word_le in words {
-            crc = crc32c_step_u32(crc, word_le);
+        let mut i = 0usize;
+        while i < words.len() {
+            crc = crc32c_step_u32(crc, words[i]);
+            i += 1;
         }
         self.0 = crc;
     }
 
     #[inline(always)]
-    pub fn write_u16_pair(&mut self, lo: u16, hi: u16) {
-        self.write_u32(u32::from(lo) | (u32::from(hi) << 16));
+    pub const fn write_u16_pair(&mut self, lo: u16, hi: u16) {
+        self.write_u32((lo as u32) | ((hi as u32) << 16));
     }
 
     #[inline(always)]
-    pub fn write_u16_u8_u8(&mut self, lo: u16, b2: u8, b3: u8) {
-        self.write_u32(u32::from(lo) | (u32::from(b2) << 16) | (u32::from(b3) << 24));
+    pub const fn write_u16_u8_u8(&mut self, lo: u16, b2: u8, b3: u8) {
+        self.write_u32((lo as u32) | ((b2 as u32) << 16) | ((b3 as u32) << 24));
     }
 
     #[inline(always)]
-    pub fn write_u8_u8_u16(&mut self, b0: u8, b1: u8, hi: u16) {
-        self.write_u32(u32::from(b0) | (u32::from(b1) << 8) | (u32::from(hi) << 16));
+    pub const fn write_u8_u8_u16(&mut self, b0: u8, b1: u8, hi: u16) {
+        self.write_u32((b0 as u32) | ((b1 as u32) << 8) | ((hi as u32) << 16));
     }
 
     #[inline]
-    pub fn write_bytes(&mut self, bytes: &[u8]) {
+    pub const fn write_bytes(&mut self, bytes: &[u8]) {
         self.0 = !crc32c_update(!self.0, bytes);
     }
 
