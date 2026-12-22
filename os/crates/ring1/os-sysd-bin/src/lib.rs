@@ -100,6 +100,31 @@ impl Default for SysdRuntimeState {
 const RING2_CONSOLE_CLIENT_PID: u16 = 2;
 
 impl SysdRuntimeState {
+    /// Execute a T0/T1 request via `ServiceHandlerRegistry` -> `QueryProviderRegistry`.
+    pub fn handle_non_t2_request(
+        &mut self,
+        req: &os_abi::console_shm::ConsoleIpcRequest,
+        peer: os_abi::operation_abi::AuthenticatedPeer,
+        telem: os_abi::console_shm::ConsoleLiveTelemetry,
+        now_tick: u64,
+        reply: &mut os_abi::console_shm::ConsoleIpcReply,
+    ) -> bool {
+        self.handle_non_t2_with_typed_table(req, peer, telem, now_tick, &[], None, reply)
+    }
+
+    /// Execute a T0/T1 request with an explicit declarative workspace manifest slice.
+    pub fn handle_non_t2_with_manifests(
+        &mut self,
+        req: &os_abi::console_shm::ConsoleIpcRequest,
+        peer: os_abi::operation_abi::AuthenticatedPeer,
+        telem: os_abi::console_shm::ConsoleLiveTelemetry,
+        now_tick: u64,
+        workspaces: &[os_svc_bus::WorkspaceManifest<'_>],
+        reply: &mut os_abi::console_shm::ConsoleIpcReply,
+    ) -> bool {
+        self.handle_non_t2_with_typed_table(req, peer, telem, now_tick, workspaces, None, reply)
+    }
+
     /// Export visible client `SurfaceLease` records into Domain B so Ring 0 enforces hardware
     /// occluder clipping inline on `SurfaceCommitOp` without per-frame Ring 1 hops.
     pub(crate) fn publish_compositor_leases(

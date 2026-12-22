@@ -232,6 +232,9 @@ fn is_allowed_dep_in_dag(tier: &str, pkg: &str, dep: &str) -> bool {
                     "os-abi" | "os-gfx-raster" | "os-console" | "os-user-rt"
                 )
             }
+            "os-explorer-bin" => {
+                matches!(dep, "os-abi" | "os-gfx-raster" | "os-user-rt")
+            }
             _ => dep == "os-abi",
         },
         "dev" => true,

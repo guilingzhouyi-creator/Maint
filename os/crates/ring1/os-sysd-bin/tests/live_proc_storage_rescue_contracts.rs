@@ -7,10 +7,10 @@ use os_abi::console_shm::{
     ConsoleIpcReply, ConsoleIpcRequest, ConsoleLiveTelemetry, ConsoleTypedTableReply,
 };
 use os_abi::constants::{
-    DOMAIN_MEMORY, DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED, DOMAIN_STORAGE, KERN_CAP_RIGHT_ALL,
-    OP_PROCMGR_INSPECT, OP_PROCMGR_MEM_STATS, OP_PROCMGR_SCHED_STATS, OP_RESCUE_DIAG,
-    OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_LIST, OP_STORAGE_READ, OP_STORAGE_RENAME,
-    OP_STORAGE_WRITE_NEW_VERSION, SVC_TIER_MAX,
+    DOMAIN_COMPOSITOR, DOMAIN_MEMORY, DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED, DOMAIN_STORAGE,
+    KERN_CAP_RIGHT_ALL, OP_COMPOSITOR_FOCUS_SWITCH, OP_PROCMGR_INSPECT, OP_PROCMGR_MEM_STATS,
+    OP_PROCMGR_SCHED_STATS, OP_RESCUE_DIAG, OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_LIST,
+    OP_STORAGE_READ, OP_STORAGE_RENAME, OP_STORAGE_WRITE_NEW_VERSION, SVC_TIER_MAX,
 };
 use os_abi::idl::{IdlCell, IdlPrimitiveType, IdlWireWriter};
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, ProcessRealm};
@@ -378,4 +378,29 @@ fn storage_list_real_aggregation_object_rw_rename_and_journal_roundtrip() {
         recovered.subtree_logical_bytes(1),
         state.storage.catalog.subtree_logical_bytes(1)
     );
+
+    // 4. `focus.switch --slot 3` bumps monotonic focus_gen and returns receipt_id.
+    let before_gen = state.focus_gen;
+    let mut wf_buf = [0u8; 32];
+    let mut wf = IdlWireWriter::new(&mut wf_buf);
+    assert!(wf.write_scalar(1, IdlPrimitiveType::U16, 3).is_ok());
+    let wfl = wf.bytes_written();
+    let focus_req = make_req(
+        &state,
+        25,
+        DOMAIN_COMPOSITOR,
+        OP_COMPOSITOR_FOCUS_SWITCH,
+        &wf_buf[..wfl],
+    );
+    assert!(state.handle_non_t2_with_typed_table(
+        &focus_req,
+        peer(),
+        ConsoleLiveTelemetry::default(),
+        205,
+        &[],
+        Some(&mut tt),
+        &mut reply,
+    ));
+    assert_eq!(state.focus_gen, before_gen + 1);
+    assert!(reply.receipt_id > 0);
 }

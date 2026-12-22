@@ -87,6 +87,7 @@ pub const OP_CONSOLE_THEME: u32 = 0x0D06;
 pub const OP_IDL_SCHEMA_LIST: u32 = 0x0E01;
 pub const OP_IDL_SCHEMA_INSPECT: u32 = 0x0E02;
 pub const OP_COMPOSITOR_STATS: u32 = 0x0F01;
+pub const OP_COMPOSITOR_FOCUS_SWITCH: u32 = 0x0F02;
 pub const OP_USER_JOBS_LIST: u32 = 0x1001;
 pub const OP_USER_JOB_CANCEL: u32 = 0x1002;
 

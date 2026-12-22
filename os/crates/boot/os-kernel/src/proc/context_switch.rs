@@ -28,6 +28,7 @@ use crate::drivers::driver_slots::{
     crash_driver_slot, handle_driver_grant_bind, register_boot_drivers, revoke_all_drivers,
 };
 use crate::ipc::portal_bridge as console_bridge;
+use crate::mm::demand_paging;
 use crate::proc::cpl3_table::{
     Cpl3ProcessTable, Cpl3SlotState, MAX_CPL3_SLOTS, SLOT_BLKDRV, SLOT_CONSOLE, SLOT_SYSD,
     WAKE_KEEP_RAX, stamp_percpu_slot,
@@ -99,6 +100,14 @@ pub unsafe fn prepare_dual_cpl3(
         }
         register_boot_drivers(st);
         waitset::reset_all();
+        demand_paging::reset_all();
+        // Register lazy-backed 256 KiB RW+NX user scratch VMA above CONSOLE stack (`0x80_0064_0000`).
+        demand_paging::register_user_rw_vma(
+            SLOT_CONSOLE,
+            0x0000_0080_0064_0000,
+            64 * 4096,
+            st.slots[SLOT_CONSOLE].domain_id as u16,
+        );
         stamp_percpu_slot(percpu, &st.slots[SLOT_SYSD]);
     }
     true
@@ -113,6 +122,9 @@ pub fn finish_dual_cpl3(percpu: &mut PerCpuArea) {
     // SAFETY: Single-BSP teardown after CPL3 exit.
     let k_pml4 = unsafe {
         let st = &mut *ptr;
+        for s in 1..MAX_CPL3_SLOTS {
+            demand_paging::teardown_slot(st, s);
+        }
         st.active = false;
         st.kernel_pml4_phys
     };
@@ -190,6 +202,7 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
         if st.is_user_session_slot(active) {
             maybe_log_watchdog_rerender(st);
             let _ = console_bridge::teardown_ring2_terminal(caller_pid);
+            demand_paging::teardown_slot(st, active);
             waitset::clear_slot(active);
             st.slots[active].state = Cpl3SlotState::Empty;
             st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_RING2_EXITED, percpu);
@@ -232,7 +245,9 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
             frame.rax = console_bridge::handle_surface_commit(caller_pid, frame.rdi);
         }
         ClosedSyscallOp::InputQueueOp => {
-            if frame.rsi != 0 {
+            if frame.rsi == u64::MAX {
+                let _ = st.cycle_focused_user_slot();
+            } else if frame.rsi != 0 {
                 let _ = st.set_focused_user_slot(frame.rsi as usize);
             }
             frame.rax = console_bridge::handle_input_focus_bump(frame.rdi);
@@ -345,7 +360,11 @@ pub fn on_hardware_timer_irq(frame: &mut TrapFrame, percpu: &mut PerCpuArea) {
                 st.logged_timer_preempt_ok = true;
                 log_com1(KERN_TAG_KERNEL_TIMER_PREEMPT_OK);
             }
-            st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_WATCHDOG_TICK, percpu);
+            if let Some(next_user) = st.pick_next_eevdf_user_slot(active) {
+                st.switch_to_slot(frame, next_user, WAKE_KEEP_RAX, percpu);
+            } else {
+                st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_WATCHDOG_TICK, percpu);
+            }
         }
     }
 }
@@ -375,9 +394,36 @@ pub fn contain_cpl3_fault(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> boo
         return false;
     }
     let active = st.active_slot;
+    // Vector 14 (`#PF`): attempt controlled VMA-checked Zero-on-Alloc demand paging first.
+    if frame.vector == 14 && st.is_user_session_slot(active) {
+        let cr2: u64;
+        // SAFETY: Reading `CR2` inside CPL0 `#PF` exception handler has no side effects.
+        unsafe {
+            core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+        }
+        if demand_paging::try_handle_user_page_fault(st, active, cr2, frame.error_code) {
+            return true;
+        }
+    }
     st.boot_meta[active].fault_count = st.boot_meta[active].fault_count.saturating_add(1);
-    let wake = if st.is_driver_slot(active) && percpu.active_realm == ProcessRealm::DriverHost as u8
-    {
+    let is_drv = st.is_driver_slot(active) && percpu.active_realm == ProcessRealm::DriverHost as u8;
+    let is_usr =
+        st.is_user_session_slot(active) && percpu.active_realm == ProcessRealm::UserSession as u8;
+    if !is_drv && !is_usr {
+        return false;
+    }
+    crate::ipc::shm_io::publish_cpl3_fault_diag(
+        console_bridge::portal_hhdm_va(),
+        is_drv,
+        percpu.active_domain_id,
+        percpu.active_pid,
+        percpu.active_asid,
+        active,
+        frame.vector,
+        frame.error_code,
+        frame.rip,
+    );
+    let wake = if is_drv {
         crash_driver_slot(st, active, frame.vector as u32);
         waitset::clear_slot(active);
         console_bridge::record_driver_fault(
@@ -385,40 +431,15 @@ pub fn contain_cpl3_fault(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> boo
             percpu.active_pid,
             frame.vector as u32,
         );
-        crate::ipc::shm_io::publish_cpl3_fault_diag(
-            console_bridge::portal_hhdm_va(),
-            true,
-            percpu.active_domain_id,
-            percpu.active_pid,
-            percpu.active_asid,
-            active,
-            frame.vector,
-            frame.error_code,
-            frame.rip,
-        );
         log_com1(KERN_TAG_KERNEL_DRIVER_FAULT_CONTAINED);
         SYSD_WAKE_DRIVER_FAULT
-    } else if st.is_user_session_slot(active)
-        && percpu.active_realm == ProcessRealm::UserSession as u8
-    {
-        crate::ipc::shm_io::publish_cpl3_fault_diag(
-            console_bridge::portal_hhdm_va(),
-            false,
-            percpu.active_domain_id,
-            percpu.active_pid,
-            percpu.active_asid,
-            active,
-            frame.vector,
-            frame.error_code,
-            frame.rip,
-        );
+    } else {
         log_com1(KERN_TAG_KERNEL_RING2_FAULT_RECOVERED);
         let _ = console_bridge::teardown_ring2_terminal(percpu.active_pid);
+        demand_paging::teardown_slot(st, active);
         waitset::clear_slot(active);
         st.reset_slot_frame(active, Cpl3SlotState::Runnable);
         SYSD_WAKE_RING2_FAULTED
-    } else {
-        return false;
     };
     st.activate_slot(frame, SLOT_SYSD, wake, percpu);
     true

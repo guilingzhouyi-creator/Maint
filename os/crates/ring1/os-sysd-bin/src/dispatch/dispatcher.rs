@@ -26,7 +26,7 @@ pub use crate::dispatch::reply_fmt::{
     diagnostic_reason_for_op, finalize_reply_eof, push_error_reply, push_reply_line,
     seal_typed_table_reply, stream_table_into_reply, validate_operation_ir, with_fallback_table,
 };
-use crate::providers::proc_provider::ProcAndRescueQueryProvider;
+use crate::providers::proc_provider::{FocusSwitchHandler, ProcAndRescueQueryProvider};
 use crate::providers::storage_fs::StorageFsHandler;
 use crate::providers::storage_query::{StorageQueryProvider, StorageSnapshotHandler};
 
@@ -56,32 +56,6 @@ fn fail_reply(
 }
 
 impl SysdRuntimeState {
-    /// Execute a T0/T1 request via `ServiceHandlerRegistry` -> `QueryProviderRegistry`.
-    /// Unknown operations strictly fail closed with `KernelErrorCode::ToolNotFound`.
-    pub fn handle_non_t2_request(
-        &mut self,
-        req: &ConsoleIpcRequest,
-        peer: AuthenticatedPeer,
-        telem: ConsoleLiveTelemetry,
-        now_tick: u64,
-        reply: &mut ConsoleIpcReply,
-    ) -> bool {
-        self.handle_non_t2_with_typed_table(req, peer, telem, now_tick, &[], None, reply)
-    }
-
-    /// Execute a T0/T1 request with an explicit declarative workspace manifest slice.
-    pub fn handle_non_t2_with_manifests(
-        &mut self,
-        req: &ConsoleIpcRequest,
-        peer: AuthenticatedPeer,
-        telem: ConsoleLiveTelemetry,
-        now_tick: u64,
-        workspaces: &[WorkspaceManifest<'_>],
-        reply: &mut ConsoleIpcReply,
-    ) -> bool {
-        self.handle_non_t2_with_typed_table(req, peer, telem, now_tick, workspaces, None, reply)
-    }
-
     /// Execute a T0/T1 request, writing structured tables directly into `typed_table` (1 CRC32C)
     /// when provided or falling back to streamed chunks otherwise.
     // ALLOW_REASON: bare-metal Ring 1 dispatcher borrows disjoint SHM reply slots without heap wrappers.
@@ -351,6 +325,12 @@ impl SysdRuntimeState {
             .and_then(|opt| opt.ok_or(KernelErrorCode::ToolNotFound)),
             Some(3) => StorageFsHandler {
                 storage: &mut self.storage,
+                schema_fingerprint: req.schema_fingerprint,
+            }
+            .handle(&hctx, target_tbl)
+            .and_then(|opt| opt.ok_or(KernelErrorCode::ToolNotFound)),
+            Some(4) => FocusSwitchHandler {
+                focus_gen: &mut self.focus_gen,
                 schema_fingerprint: req.schema_fingerprint,
             }
             .handle(&hctx, target_tbl)

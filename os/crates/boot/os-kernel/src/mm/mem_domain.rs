@@ -172,3 +172,11 @@ pub fn live_used_pages() -> u64 {
     // SAFETY: Single-core BSP read of `.bss` counter updated under `MEM_DOMAIN_LOCK`.
     unsafe { u64::from((*p).used_pages) }
 }
+
+/// Active HHDM offset initialized during BSP boot (used by Ring 0 demand paging).
+#[inline]
+pub fn hhdm_offset() -> u64 {
+    let p = &raw const MEM_DOMAIN;
+    // SAFETY: Single-core BSP read of boot-immutable `.bss` HHDM base.
+    unsafe { (*p).hhdm }
+}

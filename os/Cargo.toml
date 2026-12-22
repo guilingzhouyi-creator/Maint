@@ -26,6 +26,7 @@ members = [
     "crates/drivers/os-inputdrv-bin",
     "crates/ring2/os-console",
     "crates/ring2/os-console-bin",
+    "crates/ring2/os-explorer-bin",
     "crates/ring2/os-user-procmgr",
     "crates/ring2/os-wire-proto",
     "crates/ring2/os-mcp-bridge",
@@ -134,6 +135,9 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.os-console-bin]
+opt-level = "z"
+
+[profile.release.package.os-explorer-bin]
 opt-level = "z"
 
 [profile.release.package.os-sysd-bin]

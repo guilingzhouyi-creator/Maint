@@ -81,8 +81,8 @@ fn build_req(
 fn s2_all_32_core_ops_project_online_into_catalog_view_32() {
     let mut state = SysdRuntimeState::new();
     assert_eq!(state.init_default(), Ok(()));
-    assert_eq!(CORE_DOMAIN_CONTRACT_COUNT, 36);
-    assert_eq!(state.registry.count(), 36);
+    assert_eq!(CORE_DOMAIN_CONTRACT_COUNT, 37);
+    assert_eq!(state.registry.count(), 37);
 
     let mut view: CatalogProjectionView = CatalogProjectionView::new();
     let projected = project_registry_to_view_checked(
@@ -97,7 +97,7 @@ fn s2_all_32_core_ops_project_online_into_catalog_view_32() {
         },
         &mut view,
     );
-    assert_eq!(projected, 36);
+    assert_eq!(projected, 37);
     for verb in [
         "disk.partitions",
         "storage.list",

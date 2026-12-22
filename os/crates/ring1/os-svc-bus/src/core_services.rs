@@ -9,12 +9,13 @@ use os_abi::constants::{
     IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_NEEDS_TELEMETRY, IDL_CONTRACT_REQUIRES_APPROVAL,
     IDL_CONTRACT_REVERSIBLE, IDL_CONTRACT_SUPPORTS_PREVIEW, IDL_EFFECT_DESTRUCTIVE,
     IDL_EFFECT_PRIVILEGED_POLICY, IDL_EFFECT_READ_ONLY, IDL_EFFECT_WRITE_EPHEMERAL, IDL_MAX_PARAMS,
-    KERN_CAP_RIGHT_CONFIGURE, KERN_CAP_RIGHT_INVOKE, KERN_CAP_RIGHT_READ, KERN_OBJ_DEVICE,
-    KERN_OBJ_DISPLAY_SURFACE, KERN_OBJ_ENDPOINT, KERN_OBJ_GOV_ADMIN, KERN_OBJ_NAMESPACE,
-    KERN_OBJ_TCB, OP_COMPOSITOR_STATS, OP_CONSOLE_CLEAR, OP_CONSOLE_HELP, OP_CONSOLE_POWER_HALT,
-    OP_CONSOLE_STATUS, OP_CONSOLE_THEME, OP_DEVMGR_PROBE, OP_DEVMGR_TREE, OP_FW_TELEMETRY_READ,
-    OP_GOV_INSPECT, OP_IDL_SCHEMA_INSPECT, OP_IDL_SCHEMA_LIST, OP_USER_JOB_CANCEL,
-    OP_USER_JOBS_LIST, SVC_TIER_T0_READ_ONLY, SVC_TIER_T2_ELEVATED,
+    IDL_PARAM_HAS_BOUNDS, KERN_CAP_RIGHT_CONFIGURE, KERN_CAP_RIGHT_INVOKE, KERN_CAP_RIGHT_READ,
+    KERN_OBJ_DEVICE, KERN_OBJ_DISPLAY_SURFACE, KERN_OBJ_ENDPOINT, KERN_OBJ_GOV_ADMIN,
+    KERN_OBJ_NAMESPACE, KERN_OBJ_TCB, OP_COMPOSITOR_FOCUS_SWITCH, OP_COMPOSITOR_STATS,
+    OP_CONSOLE_CLEAR, OP_CONSOLE_HELP, OP_CONSOLE_POWER_HALT, OP_CONSOLE_STATUS, OP_CONSOLE_THEME,
+    OP_DEVMGR_PROBE, OP_DEVMGR_TREE, OP_FW_TELEMETRY_READ, OP_GOV_INSPECT, OP_IDL_SCHEMA_INSPECT,
+    OP_IDL_SCHEMA_LIST, OP_USER_JOB_CANCEL, OP_USER_JOBS_LIST, SVC_TIER_T0_READ_ONLY,
+    SVC_TIER_T1_REVERSIBLE, SVC_TIER_T2_ELEVATED,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlEffectMask, IdlOpContract, IdlParamSpec, copy_fixed_ascii};
@@ -27,7 +28,7 @@ pub use crate::core_services_storage::{
     CORE_CONTRACT_SHA256S, NS_SERVICE_DESC, STORAGE_SERVICE_DESC,
 };
 use crate::core_services_storage::{
-    P_APPROVAL, P_JOB_CANCEL, P_NAME, core_domain_base_offset, pack_value_hints,
+    P_APPROVAL, P_JOB_CANCEL, P_NAME, core_domain_base_offset, pack_value_hints, param_spec,
 };
 pub use crate::core_services_sys::{
     MEMORY_SERVICE_DESC, PROCMGR_SERVICE_DESC, RESCUE_SERVICE_DESC, SCHED_SERVICE_DESC,
@@ -201,17 +202,41 @@ impl Ring1ServicePort for CoreDomainDescriptor {
     }
 }
 
+const P_FOCUS_SWITCH: &[IdlParamSpec] = &[param_spec(
+    1,
+    "slot",
+    os_abi::idl::IdlPrimitiveType::U16,
+    IDL_PARAM_HAS_BOUNDS,
+    1,
+    7,
+)];
+
 pub const COMPOSITOR_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
     domain_id: DOMAIN_COMPOSITOR,
     service_name: "ring1.compositor",
-    ops: &[ro(
-        "compositor.stats",
-        "Inspect compositor direct-blit hits, layers, and occlusions",
-        DOMAIN_COMPOSITOR,
-        OP_COMPOSITOR_STATS,
-        NativeOpKind::Read,
-        &[],
-    )],
+    ops: &[
+        ro(
+            "compositor.stats",
+            "Inspect compositor direct-blit hits, layers, and occlusions",
+            DOMAIN_COMPOSITOR,
+            OP_COMPOSITOR_STATS,
+            NativeOpKind::Read,
+            &[],
+        ),
+        OpDef {
+            name: "focus.switch",
+            summary: "Switch hardware input focus across active Ring 2 slots",
+            domain_id: DOMAIN_COMPOSITOR,
+            operation_id: OP_COMPOSITOR_FOCUS_SWITCH,
+            op_kind: NativeOpKind::Execute,
+            required_tier: SVC_TIER_T1_REVERSIBLE,
+            effect_bits: IDL_EFFECT_WRITE_EPHEMERAL,
+            contract_flags: F_T1,
+            required_rights: KERN_CAP_RIGHT_CONFIGURE,
+            params: P_FOCUS_SWITCH,
+            value_hints: &[(1, "1|3\x1FTarget Ring 2 slot (omit to cycle)")],
+        },
+    ],
 };
 
 pub const CONSOLE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {

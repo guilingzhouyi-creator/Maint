@@ -23,6 +23,7 @@ BOOT_EFI="${OS_DIR}/target/x86_64-unknown-uefi/release/os-boot-uefi.efi"
 KERNEL_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-kernel"
 SYSD_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-sysd-bin"
 CONSOLE_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-console-bin"
+EXPLORER_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-explorer-bin"
 BLKDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-blkdrv-bin"
 INPUTDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-inputdrv-bin"
 
@@ -46,6 +47,9 @@ stage_esp() {
     fi
     if [[ -f "${INPUTDRV_ELF}" ]]; then
         cp "${INPUTDRV_ELF}" "${esp_dir}/EFI/OS/INPUTDRV.ELF"
+    fi
+    if [[ -f "${EXPLORER_ELF}" ]]; then
+        cp "${EXPLORER_ELF}" "${esp_dir}/EFI/OS/EXPLORER.ELF"
     fi
     if [[ "${boot_mode}" == "INTERACTIVE" ]]; then
         printf "INTERACTIVE\n" > "${esp_dir}/EFI/OS/BOOTMODE.CFG"

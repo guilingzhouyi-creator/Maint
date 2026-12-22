@@ -156,6 +156,45 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         }
     }
 
+    /// Cycle focus to the next runnable Ring 2 `UserSession` slot (`Alt+Tab` / `focus.switch`).
+    pub fn cycle_focused_user_slot(&mut self) -> Option<usize> {
+        let start = self.focused_user_slot;
+        for step in 1..N {
+            let cand = (start + step) % N;
+            if self.is_user_session_slot(cand) && self.slots[cand].state == Cpl3SlotState::Runnable
+            {
+                self.focused_user_slot = cand;
+                return Some(cand);
+            }
+        }
+        None
+    }
+
+    /// Pick next runnable Ring 2 user slot using EEVDF minimum `vtime_ticks` (tie-breaking on focus).
+    #[must_use]
+    pub fn pick_next_eevdf_user_slot(&self, exclude_slot: usize) -> Option<usize> {
+        let mut best: Option<(usize, u64)> = None;
+        for idx in 1..N {
+            if idx == exclude_slot
+                || !self.is_user_session_slot(idx)
+                || self.slots[idx].state != Cpl3SlotState::Runnable
+            {
+                continue;
+            }
+            let vt = self.slots[idx].vtime_ticks;
+            let better = match best {
+                None => true,
+                Some((bi, bvt)) => {
+                    vt < bvt || (vt == bvt && idx == self.focused_user_slot && bi != idx)
+                }
+            };
+            if better {
+                best = Some((idx, vt));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
     /// Resolve which runnable Ring 2 user slot Ring 1's `UserWaitNotify(hint_slot)` resumes.
     #[must_use]
     pub fn resolve_resume_user_slot(&self, hint_slot: usize) -> usize {

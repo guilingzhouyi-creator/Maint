@@ -4,7 +4,6 @@
 //! Replaces hardcoded `slot == SLOT_BLKDRV` branching with per-driver lifecycle tracking,
 //! independent restart budgets, monotonic grant epochs, and automatic fail-closed quarantine.
 
-use os_abi::blkdrv_shm::MAX_DRIVER_RESTARTS;
 use os_abi::error::KernelErrorCode;
 
 /// Isolated Tier 1 user-space driver class handled by `DriverSlotRegistry`.
@@ -57,7 +56,7 @@ impl DriverSlotDesc {
         kind: DriverSlotKind::None,
         state: DriverSlotState::Unregistered,
         restart_count: 0,
-        max_restarts: MAX_DRIVER_RESTARTS as u8,
+        max_restarts: 0,
         requires_iommu: 0,
         reserved0: 0,
         domain_id: 0,

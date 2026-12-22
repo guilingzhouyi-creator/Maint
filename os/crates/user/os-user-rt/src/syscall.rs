@@ -110,6 +110,14 @@ pub fn sys_input_focus_bump(new_focus_gen: u64) -> u64 {
     raw_syscall5(KERN_SYS_INPUT_QUEUE_OP, new_focus_gen, 0, 0, 0, 0)
 }
 
+/// Switch Ring 0 active Ring 2 input focus to `target_slot` (`u64::MAX` cycles to next runnable slot).
+#[cfg(feature = "ring1-broker")]
+#[inline]
+#[must_use]
+pub fn sys_input_focus_switch(new_focus_gen: u64, target_slot: u64) -> u64 {
+    raw_syscall5(KERN_SYS_INPUT_QUEUE_OP, new_focus_gen, target_slot, 0, 0, 0)
+}
+
 /// Invoke Ring 1 over the pinned IDL channel with explicit request sequence correlation.
 #[inline]
 #[must_use]

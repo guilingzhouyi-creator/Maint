@@ -4,7 +4,8 @@
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::console_shm::ConsoleLiveTelemetry;
 use os_abi::constants::{
-    DOMAIN_PROCMGR, DOMAIN_RESCUE, IDL_MSG_FLAG_REQUEST, OP_PROCMGR_INSPECT, OP_RESCUE_DIAG,
+    DOMAIN_COMPOSITOR, DOMAIN_PROCMGR, DOMAIN_RESCUE, IDL_MSG_FLAG_REQUEST,
+    OP_COMPOSITOR_FOCUS_SWITCH, OP_PROCMGR_INSPECT, OP_RESCUE_DIAG,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{
@@ -16,7 +17,9 @@ use os_abi::proc_snapshot::{
 };
 use os_abi::rescue_diag::{RescueDiagClass, RescueDiagnosticRecord, RescueHintCode, RescueLayer};
 use os_abi::utf8::str_from_fixed;
-use os_svc_bus::{QueryContext, QueryProviderPort};
+use os_svc_bus::{
+    HandlerContext, QueryContext, QueryProviderPort, ServiceDispatchOutcome, ServiceHandlerPort,
+};
 
 const PROC_COLS: [IdlColumnDesc; 8] = [
     IdlColumnDesc::new("PID", 4),
@@ -336,4 +339,79 @@ fn build_fallback_rows(
         .with_name(name);
     }
     n
+}
+
+/// T1 handler for `focus.switch [--slot <1..=7>]` bumping monotonic `focus_generation`
+/// and notifying Ring 0 hardware focus arbitration via `InputQueueOp`.
+pub struct FocusSwitchHandler<'a> {
+    pub focus_gen: &'a mut u64,
+    pub schema_fingerprint: u64,
+}
+
+impl ServiceHandlerPort for FocusSwitchHandler<'_> {
+    fn domain_id(&self) -> u16 {
+        DOMAIN_COMPOSITOR
+    }
+
+    fn handle(
+        &mut self,
+        ctx: &HandlerContext<'_>,
+        _out: &mut IdlResultTable,
+    ) -> Result<Option<ServiceDispatchOutcome>, KernelErrorCode> {
+        if ctx.operation_id != OP_COMPOSITOR_FOCUS_SWITCH {
+            return Ok(None);
+        }
+        let mut target_slot: Option<u64> = None;
+        if !ctx.wire_args.is_empty() {
+            let hdr = IdlMessageHeader {
+                magic: 0,
+                abi_version: 0,
+                flags: IDL_MSG_FLAG_REQUEST,
+                domain_id: DOMAIN_COMPOSITOR,
+                payload_len: ctx.wire_args.len() as u16,
+                operation_id: OP_COMPOSITOR_FOCUS_SWITCH,
+                schema_fingerprint: self.schema_fingerprint,
+                handle_count: 0,
+                depth: 1,
+                reserved0: 0,
+                crc32c: 0,
+            }
+            .seal();
+            let mut rdr = IdlWireReader::new(&hdr, ctx.wire_args, &[])?;
+            while let Some(f) = rdr.next_field()? {
+                if f.field_id == 1
+                    && let IdlFieldValue::U64(v) = f.value
+                {
+                    target_slot = Some(v);
+                }
+            }
+        }
+        let raw_slot = target_slot.unwrap_or(u64::MAX);
+        if raw_slot != u64::MAX && !(1..=7).contains(&raw_slot) {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let mut buf = [0u8; 96];
+        let mut p = 0usize;
+        if ctx.is_preview() {
+            p = copy_ascii_at(&mut buf, p, "PREVIEW focus.switch slot=");
+            p = if raw_slot == u64::MAX {
+                copy_ascii_at(&mut buf, p, "next")
+            } else {
+                write_u64_dec(&mut buf, p, raw_slot)
+            };
+            return Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..p])));
+        }
+        *self.focus_gen = self.focus_gen.saturating_add(1).max(1);
+        let new_gen = *self.focus_gen;
+        let _ = os_user_rt::sys_input_focus_switch(new_gen, raw_slot);
+        p = copy_ascii_at(&mut buf, p, "FOCUSED slot=");
+        p = if raw_slot == u64::MAX {
+            copy_ascii_at(&mut buf, p, "next")
+        } else {
+            write_u64_dec(&mut buf, p, raw_slot)
+        };
+        p = copy_ascii_at(&mut buf, p, " gen=");
+        p = write_u64_dec(&mut buf, p, new_gen);
+        Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..p])))
+    }
 }

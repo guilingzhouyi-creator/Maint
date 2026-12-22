@@ -22,6 +22,7 @@ mod ipc {
 }
 #[cfg(target_os = "none")]
 mod mm {
+    pub mod demand_paging;
     pub mod mem_domain;
 }
 #[cfg(target_os = "none")]
