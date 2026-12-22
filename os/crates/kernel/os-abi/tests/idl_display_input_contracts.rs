@@ -22,7 +22,8 @@ use os_abi::native_bus::{NativeCapRef, NativeOpKind};
 fn idl_contract_seals_and_rejects_unknown_critical_effects() {
     let (name, name_len) = copy_fixed_ascii::<48>("storage.pool.inspect");
     let (summary, summary_len) = copy_fixed_ascii::<64>("Inspect versioned storage pool status");
-    let (p_name, p_len) = copy_fixed_ascii::<24>("pool_id");
+    let (p_name, p_len) =
+        copy_fixed_ascii::<{ os_abi::constants::IDL_PARAM_NAME_BYTES }>("pool_id");
     let mut params = [IdlParamSpec::empty(); 8];
     params[0] = IdlParamSpec {
         field_id: 1,

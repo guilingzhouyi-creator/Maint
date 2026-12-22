@@ -45,6 +45,45 @@ pub const fn inline_prefix4_mask(prefix_len: usize) -> u32 {
     }
 }
 
+/// 6-bit Fibonacci multiplicative bucket index (`0..64`) for a 4-byte ASCII prefix.
+#[inline(always)]
+#[must_use]
+pub const fn prefix4_bucket(p4: u32) -> usize {
+    (p4.wrapping_mul(0x9E37_79B1) >> 26) as usize
+}
+
+/// Pack up to the first 8 bytes of `bytes` into a big-endian `u64` for exact `<= 8` byte prefix matching.
+#[inline(always)]
+#[must_use]
+pub const fn inline_prefix8(bytes: &[u8]) -> u64 {
+    let b0 = if !bytes.is_empty() { bytes[0] } else { 0 };
+    let b1 = if bytes.len() > 1 { bytes[1] } else { 0 };
+    let b2 = if bytes.len() > 2 { bytes[2] } else { 0 };
+    let b3 = if bytes.len() > 3 { bytes[3] } else { 0 };
+    let b4 = if bytes.len() > 4 { bytes[4] } else { 0 };
+    let b5 = if bytes.len() > 5 { bytes[5] } else { 0 };
+    let b6 = if bytes.len() > 6 { bytes[6] } else { 0 };
+    let b7 = if bytes.len() > 7 { bytes[7] } else { 0 };
+    u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
+}
+
+/// Build the matching bitmask for `prefix.len().min(8)` leading bytes of [`inline_prefix8`].
+#[inline(always)]
+#[must_use]
+pub const fn inline_prefix8_mask(prefix_len: usize) -> u64 {
+    match prefix_len {
+        0 => 0x0000_0000_0000_0000,
+        1 => 0xFF00_0000_0000_0000,
+        2 => 0xFFFF_0000_0000_0000,
+        3 => 0xFFFF_FF00_0000_0000,
+        4 => 0xFFFF_FFFF_0000_0000,
+        5 => 0xFFFF_FFFF_FF00_0000,
+        6 => 0xFFFF_FFFF_FFFF_0000,
+        7 => 0xFFFF_FFFF_FFFF_FF00,
+        _ => 0xFFFF_FFFF_FFFF_FFFF,
+    }
+}
+
 /// 128-bucket linear-probing name hash table mapping ASCII names to `0..64` slot indices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NameBucketIndex128 {

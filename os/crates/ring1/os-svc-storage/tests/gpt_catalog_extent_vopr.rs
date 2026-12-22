@@ -348,13 +348,18 @@ fn s1_multi_extent_over_64k_streaming_window_and_200_seed_crash_vopr() {
         Ok(big_payload.len())
     );
 
-    // 4. Deterministic 200-seed power-loss crash VOPR DST across arbitrary sector write cut points.
+    // 4. Deterministic power-loss crash VOPR DST across arbitrary sector write cut points.
+    // Under Miri's interpreter, bound to 8 seeds over 256 sectors so the 25m CI budget is preserved
+    // while retaining full Tree-Borrows UB coverage across every recovery branch; native tests run
+    // all 200 seeds over 1024 sectors.
+    const CRASH_VOPR_SEEDS: u64 = if cfg!(miri) { 8 } else { 200 };
+    const CRASH_DISK_SECTORS: usize = if cfg!(miri) { 256 } else { 1024 };
     let mut rng = 0xD1B5_4A32_D192_ED03u64;
-    for seed in 0..200u64 {
+    for seed in 0..CRASH_VOPR_SEEDS {
         rng = rng
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407 ^ seed);
-        let mut d = CrashSimDisk::new(1024);
+        let mut d = CrashSimDisk::new(CRASH_DISK_SECTORS);
         let mut p = MultiExtentPool::<32>::new(0x1000 + seed);
         assert!(p.format_fresh(&mut d).is_ok());
         let base_data = [((seed & 0xFF) as u8) ^ 0xA5; 5000];

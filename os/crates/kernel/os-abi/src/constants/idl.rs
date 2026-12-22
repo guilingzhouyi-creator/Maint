@@ -13,11 +13,11 @@ pub const IDL_MAX_DEPTH: u8 = 4;
 /// Maximum inline binary payload size for a single IDL frame (bytes, 8-byte aligned).
 pub const IDL_MAX_PAYLOAD_BYTES: usize = 512;
 /// Maximum UTF-8 bytes in a single `IdlParamSpec` name.
-pub const IDL_PARAM_NAME_BYTES: usize = 24;
+pub const IDL_PARAM_NAME_BYTES: usize = 16;
 /// Maximum UTF-8 bytes in an `IdlOpContract` human/agent summary.
 pub const IDL_SUMMARY_BYTES: usize = 64;
 /// Inline byte pool per `IdlOpContract` packing `<choices>\x1F<short_desc>` across params.
-pub const IDL_VALUE_HINTS_POOL_BYTES: usize = 192;
+pub const IDL_VALUE_HINTS_POOL_BYTES: usize = 144;
 /// ASCII Unit Separator dividing choice hints (`a|b|c`) from short parameter description.
 pub const IDL_HINT_DESC_SEP: u8 = 0x1F;
 /// Maximum columns in a zero-heap `IdlResultTable`.
