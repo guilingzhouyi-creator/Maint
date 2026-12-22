@@ -104,7 +104,7 @@ fn stream_chunk_header_crc_validation_origin_badge_and_heartbeat() {
     // Non-color-only origin badges distinguish Ring 1 domain from Ring 2 user job.
     let mut tag = [0u8; 16];
     let n1 = hdr.origin_badge().format_prefix(&mut tag);
-    assert_eq!(core::str::from_utf8(&tag[..n1]), Ok("[R1:d7]"));
+    assert_eq!(core::str::from_utf8(&tag[..n1]), Ok("[R1:dev]"));
     let u_badge = StreamOriginBadge::new(9, ProcessRealm::UserApplication, DataFreshness::Live, 3);
     let n2 = u_badge.format_prefix(&mut tag);
     assert_eq!(core::str::from_utf8(&tag[..n2]), Ok("[R2:j3]"));

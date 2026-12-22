@@ -1247,9 +1247,9 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
     ));
 
     // 16. Ring 2 console::parse_typed_command (CatalogProjectionView-backed typed parser)
-    let idl_reg_16 = os_svc_bus::IdlSchemaRegistry::<32>::with_builtins()
+    let idl_reg_16 = os_svc_bus::IdlSchemaRegistry::<48>::with_builtins()
         .map_err(|e| format!("idl16: {e:?}"))?;
-    let mut cat_16 = os_abi::catalog_view::CatalogProjectionView::<32>::new();
+    let mut cat_16 = os_abi::catalog_view::CatalogProjectionView::<48>::new();
     let _ = os_svc_bus::project_registry_to_view(
         &idl_reg_16,
         SVC_TIER_MAX,

@@ -5,7 +5,10 @@
 //! perform local syntax highlighting, LCP Tab completion, and `Draft -> Invocation` encoding
 //! with ZERO dependency on Ring 1 execution crates (`os-svc-bus` / `os-svc-compositor`).
 
-use crate::constants::{IDL_HINT_DESC_SEP, IDL_MAX_PARAMS, IDL_SUMMARY_BYTES};
+use crate::constants::{
+    CATALOG_PARAM_POOL_CAP, CONSOLE_CATALOG_CAP, IDL_HINT_DESC_SEP, IDL_MAX_PARAMS,
+    IDL_SUMMARY_BYTES,
+};
 use crate::error::KernelErrorCode;
 use crate::idl::{IdlEffectMask, IdlOpContract, IdlParamSpec};
 use crate::name_index::{NameBucketIndex128, inline_prefix4, inline_prefix4_mask};
@@ -31,8 +34,8 @@ pub struct CatalogProjectionEntry {
     pub summary: [u8; IDL_SUMMARY_BYTES],
     pub summary_len: u8,
     pub param_count: u8,
+    pub param_base: u16,
     pub hints_base: u16,
-    pub params: [IdlParamSpec; IDL_MAX_PARAMS],
 }
 
 impl CatalogProjectionEntry {
@@ -54,8 +57,8 @@ impl CatalogProjectionEntry {
         summary: [0; IDL_SUMMARY_BYTES],
         summary_len: 0,
         param_count: 0,
+        param_base: 0,
         hints_base: 0,
-        params: [const { IdlParamSpec::empty() }; IDL_MAX_PARAMS],
     };
 
     #[must_use]
@@ -77,8 +80,8 @@ impl CatalogProjectionEntry {
             summary: [0; IDL_SUMMARY_BYTES],
             summary_len: 0,
             param_count: 0,
+            param_base: 0,
             hints_base: 0,
-            params: [const { IdlParamSpec::empty() }; IDL_MAX_PARAMS],
         }
     }
 
@@ -109,9 +112,9 @@ impl CatalogProjectionEntry {
             name_len: c.name_len,
             summary: c.summary,
             summary_len: c.summary_len,
-            param_count: c.param_count,
+            param_count: 0,
+            param_base: 0,
             hints_base: 0,
-            params: c.params,
         }
     }
 
@@ -132,17 +135,11 @@ impl CatalogProjectionEntry {
         let end = usize::from(self.summary_len).min(self.summary.len());
         core::str::from_utf8(&self.summary[..end]).unwrap_or("")
     }
-
-    #[must_use]
-    pub fn active_params(&self) -> &[IdlParamSpec] {
-        let end = usize::from(self.param_count).min(IDL_MAX_PARAMS);
-        &self.params[..end]
-    }
 }
 
-/// Fixed-capacity zero-heap read-only catalog projection (`CAP <= 64`, O(1) name lookup + SoA filter).
+/// Fixed-capacity zero-heap DOD SoA read-only catalog projection (`CAP <= 64`, flat `param_pool`).
 #[derive(Debug, Clone)]
-pub struct CatalogProjectionView<const CAP: usize = 32> {
+pub struct CatalogProjectionView<const CAP: usize = CONSOLE_CATALOG_CAP> {
     hot_prefix4: [u32; CAP],
     hot_tier: [u8; CAP],
     hot_rights: [u32; CAP],
@@ -151,8 +148,10 @@ pub struct CatalogProjectionView<const CAP: usize = 32> {
     name_index: NameBucketIndex128,
     count: usize,
     catalog_epoch: u64,
+    params_used: u16,
     hints_used: u16,
-    hints_pool: [u8; 1536],
+    param_pool: [IdlParamSpec; CATALOG_PARAM_POOL_CAP],
+    hints_pool: [u8; 2048],
     entries: [CatalogProjectionEntry; CAP],
 }
 
@@ -175,13 +174,15 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
             name_index: NameBucketIndex128::ZERO,
             count: 0,
             catalog_epoch: 0,
+            params_used: 0,
             hints_used: 0,
-            hints_pool: [0; 1536],
+            param_pool: [const { IdlParamSpec::empty() }; CATALOG_PARAM_POOL_CAP],
+            hints_pool: [0; 2048],
             entries: [const { CatalogProjectionEntry::ZERO }; CAP],
         }
     };
 
-    /// Direct field-by-field copy avoiding Rust's default `Clone::clone_from` 23.5 KiB stack temporary.
+    /// Direct field-by-field copy avoiding Rust's default `Clone::clone_from` large stack temporary.
     pub fn copy_from_ref(&mut self, src: &Self) {
         self.hot_prefix4.copy_from_slice(&src.hot_prefix4);
         self.hot_tier.copy_from_slice(&src.hot_tier);
@@ -191,7 +192,9 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
         self.name_index = src.name_index;
         self.count = src.count;
         self.catalog_epoch = src.catalog_epoch;
+        self.params_used = src.params_used;
         self.hints_used = src.hints_used;
+        self.param_pool.copy_from_slice(&src.param_pool);
         self.hints_pool.copy_from_slice(&src.hints_pool);
         self.entries.copy_from_slice(&src.entries);
     }
@@ -209,8 +212,10 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
             name_index: NameBucketIndex128::new(),
             count: 0,
             catalog_epoch: 1,
+            params_used: 0,
             hints_used: 0,
-            hints_pool: [0; 1536],
+            param_pool: [const { IdlParamSpec::empty() }; CATALOG_PARAM_POOL_CAP],
+            hints_pool: [0; 2048],
             entries: [const { CatalogProjectionEntry::empty() }; CAP],
         }
     }
@@ -224,6 +229,7 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
         self.name_index.clear();
         self.count = 0;
         self.catalog_epoch = next_epoch.max(1);
+        self.params_used = 0;
         self.hints_used = 0;
         self.hints_pool.fill(0);
     }
@@ -232,12 +238,10 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
     pub const fn len(&self) -> usize {
         self.count
     }
-
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.count == 0
     }
-
     #[must_use]
     pub const fn catalog_epoch(&self) -> u64 {
         self.catalog_epoch
@@ -263,40 +267,61 @@ impl<const CAP: usize> CatalogProjectionView<CAP> {
         Ok(slot)
     }
 
-    /// Project a contract directly, packing any declarative parameter value hints into the
-    /// shared zero-heap `hints_pool` without inflating per-entry footprint.
+    /// Project a contract directly, packing active parameters into the flat SoA `param_pool`
+    /// and declarative value hints/descriptions into `hints_pool` without AoS empty-slot bloat.
     pub fn push_contract(
         &mut self,
         c: &IdlOpContract,
         entry_state: CatalogEntryState,
     ) -> Result<usize, KernelErrorCode> {
         let mut entry = CatalogProjectionEntry::from_contract(c, entry_state);
-        let base = usize::from(self.hints_used);
-        let mut rel = 0usize;
-        let pcount = usize::from(entry.param_count).min(IDL_MAX_PARAMS);
-        for p in &mut entry.params[..pcount] {
-            let h = c.param_value_hints_bytes(p);
+        let pcount = usize::from(c.param_count).min(IDL_MAX_PARAMS);
+        let pbase = usize::from(self.params_used);
+        if pbase.saturating_add(pcount) > self.param_pool.len() {
+            return Err(KernelErrorCode::QuotaExceeded);
+        }
+        let hbase = usize::from(self.hints_used);
+        let mut hrel = 0usize;
+        for (i, src_p) in c.params.iter().take(pcount).enumerate() {
+            let mut p = *src_p;
+            let h = c.param_value_hints_bytes(src_p);
             if h.is_empty() {
                 p.hints_off = 0;
                 p.hints_len = 0;
-                continue;
-            }
-            let dst = base.saturating_add(rel);
-            if rel <= usize::from(u8::MAX) && dst.saturating_add(h.len()) <= self.hints_pool.len() {
-                self.hints_pool[dst..dst + h.len()].copy_from_slice(h);
-                p.hints_off = rel as u8;
-                p.hints_len = h.len() as u8;
-                rel += h.len();
             } else {
-                p.hints_off = 0;
-                p.hints_len = 0;
+                let dst = hbase.saturating_add(hrel);
+                if hrel <= usize::from(u8::MAX)
+                    && dst.saturating_add(h.len()) <= self.hints_pool.len()
+                {
+                    self.hints_pool[dst..dst + h.len()].copy_from_slice(h);
+                    p.hints_off = hrel as u8;
+                    p.hints_len = h.len() as u8;
+                    hrel += h.len();
+                } else {
+                    p.hints_off = 0;
+                    p.hints_len = 0;
+                }
             }
+            self.param_pool[pbase + i] = p;
         }
-        if rel > 0 {
-            entry.hints_base = base as u16;
-            self.hints_used = (base + rel) as u16;
+        entry.param_base = pbase as u16;
+        entry.param_count = pcount as u8;
+        self.params_used = (pbase + pcount) as u16;
+        if hrel > 0 {
+            entry.hints_base = hbase as u16;
+            self.hints_used = (hbase + hrel) as u16;
         }
         self.push(entry)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn entry_params(&self, entry: &CatalogProjectionEntry) -> &[IdlParamSpec] {
+        let start = usize::from(entry.param_base);
+        let len = usize::from(entry.param_count).min(IDL_MAX_PARAMS);
+        self.param_pool
+            .get(start..start.saturating_add(len))
+            .unwrap_or(&[])
     }
 
     #[must_use]

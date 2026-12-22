@@ -7,7 +7,7 @@ use os_abi::constants::{
     KERN_DRV_BLK_STACK_PAGES, KERN_KERNEL_STACK_PAGES, KERN_RING1_PRIVATE_PAGES,
     KERN_RING1_SYSD_STACK_PAGES, KERN_USER_CONSOLE_STACK_PAGES, OP_COMPOSITOR_STATS,
     OP_CONSOLE_STATUS, OP_DEVMGR_PROBE, OP_DEVMGR_TREE, OP_FW_TELEMETRY_READ, OP_GOV_INSPECT,
-    OP_PROCMGR_INSPECT, OP_PROCMGR_MEM_STATS, OP_PROCMGR_SCHED_STATS,
+    OP_PROCMGR_MEM_STATS, OP_PROCMGR_SCHED_STATS,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlCell, IdlColumnDesc, IdlResultTable};
@@ -330,24 +330,6 @@ impl QueryProviderPort for LiveTelemetryQueryProvider {
                             const { IdlCell::text("freshness") },
                             IdlCell::text(freshness.label()),
                             DOM_BRIDGE,
-                        ),
-                    ],
-                );
-            }
-            OP_PROCMGR_INSPECT => {
-                reset_kv_table(out, "ACTIVE PROCESS & SERVICE SUMMARY");
-                push_const_rows(
-                    out,
-                    &[
-                        (
-                            const { IdlCell::text("active_processes") },
-                            IdlCell::U64(u64::from(s.active_procs)),
-                            DOM_PROCMGR,
-                        ),
-                        (
-                            const { IdlCell::text("async_pending") },
-                            IdlCell::U64(u64::from(s.async_pending)),
-                            DOM_PROCMGR,
                         ),
                     ],
                 );

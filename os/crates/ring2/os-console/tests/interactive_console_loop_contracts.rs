@@ -30,8 +30,8 @@ fn type_line(
 
 #[test]
 fn ring2_headless_console_and_ring1_approval_overlay_separation() -> Result<(), String> {
-    let reg = IdlSchemaRegistry::<32>::with_builtins().map_err(|e| format!("{e:?}"))?;
-    let mut cat = CatalogProjectionView::<32>::new();
+    let reg = IdlSchemaRegistry::<48>::with_builtins().map_err(|e| format!("{e:?}"))?;
+    let mut cat = CatalogProjectionView::new();
     let _ = project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut cat);
     let mut ctl = HeadlessConsoleSession::<80, 24>::new(
         cat,

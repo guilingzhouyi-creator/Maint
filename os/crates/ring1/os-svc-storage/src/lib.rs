@@ -12,6 +12,7 @@
 extern crate alloc;
 
 pub mod block_backend;
+pub mod catalog_journal;
 pub mod catalog_tree;
 #[cfg(feature = "alloc-bridge")]
 pub mod core_index;

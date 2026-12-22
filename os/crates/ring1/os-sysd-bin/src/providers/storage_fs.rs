@@ -5,7 +5,7 @@
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::constants::{
     DOMAIN_STORAGE, OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_DELETE, OP_STORAGE_DISK_PARTITIONS,
-    OP_STORAGE_LIST, OP_STORAGE_STAT,
+    OP_STORAGE_LIST, OP_STORAGE_READ, OP_STORAGE_STAT,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlCell, IdlColumnDesc, IdlFieldValue, IdlResultTable};
@@ -14,7 +14,10 @@ use os_svc_bus::{HandlerContext, QueryContext, ServiceDispatchOutcome, ServiceHa
 use os_svc_storage::CATALOG_ROOT_ENTRY_ID;
 
 use crate::boot::services::open_wire_reader;
-use crate::storage::state::SysdStorageState;
+use crate::providers::storage_objects::{
+    handle_storage_object_mutation, handle_storage_object_read,
+};
+use crate::storage::state::{PendingBlkOp, SysdStorageState};
 
 /// Read-only `disk.partitions`, `storage.list`, and `storage.stat` query dispatch helper.
 #[inline(never)]
@@ -70,8 +73,8 @@ pub(crate) fn handle_storage_fs_query(
             Ok(true)
         }
         OP_STORAGE_LIST => {
-            let (mut parent_id, mut cursor, mut limit, mut purpose) =
-                (CATALOG_ROOT_ENTRY_ID, 0u32, 16u16, 0u16);
+            let (mut parent_id, mut cursor, mut limit, mut purpose, mut include_self) =
+                (CATALOG_ROOT_ENTRY_ID, 0u32, 16u16, 0u16, false);
             if let Some(mut rdr) = open_wire_reader(
                 DOMAIN_STORAGE,
                 ctx.operation_id,
@@ -84,25 +87,49 @@ pub(crate) fn handle_storage_fs_query(
                         (2, IdlFieldValue::U64(v)) => cursor = v.min(u64::from(u32::MAX)) as u32,
                         (3, IdlFieldValue::U64(v)) => limit = (v.clamp(1, 20)) as u16,
                         (4, IdlFieldValue::U64(v)) => purpose = v.min(u64::from(u16::MAX)) as u16,
+                        (5, IdlFieldValue::Bool(v)) => include_self = v,
                         _ => {}
                     }
                 }
-            }
-            out.reset_with_title_bytes(b"STORAGE CATALOG LIST (storage.list)");
-            for col in [
-                IdlColumnDesc::new("ID", 5),
-                IdlColumnDesc::new("KIND", 11),
-                IdlColumnDesc::new("NAME", 20),
-                IdlColumnDesc::new("SIZE", 22),
-                IdlColumnDesc::new("VER", 5),
-            ] {
-                let _ = out.add_column(col);
             }
             let mut page = [StorageDirEntry::ZERO; 20];
             let pf = if purpose == 0 { None } else { Some(purpose) };
             let (n, cur) = storage
                 .catalog
                 .list_children_page(parent_id, cursor, limit, pf, false, &mut page);
+            let parent_entry = storage.catalog.stat_entry(parent_id);
+            let mut tbuf = [0u8; 64];
+            let mut tp = copy_ascii_at(&mut tbuf, 0, "STORAGE CATALOG [id=");
+            tp = write_u64_dec(&mut tbuf, tp, parent_id);
+            tp = copy_ascii_at(&mut tbuf, tp, " name=");
+            tp = copy_ascii_at(&mut tbuf, tp, parent_entry.map_or("/", |e| e.name_str()));
+            tp = copy_ascii_at(&mut tbuf, tp, " entries=");
+            tp = write_u64_dec(&mut tbuf, tp, u64::from(cur.total_rows));
+            tp = copy_ascii_at(&mut tbuf, tp, "]");
+            out.reset_with_title_bytes(&tbuf[..tp]);
+            for col in [
+                IdlColumnDesc::new("ID", 5),
+                IdlColumnDesc::new("KIND", 11),
+                IdlColumnDesc::new("NAME", 20),
+                IdlColumnDesc::new("SIZE", 14),
+                IdlColumnDesc::new("VER", 5),
+            ] {
+                let _ = out.add_column(col);
+            }
+            if include_self && let Some(pe) = parent_entry {
+                let sz = if pe.kind() == StorageEntryKind::Collection {
+                    storage.catalog.subtree_logical_bytes(pe.entry_id)
+                } else {
+                    pe.logical_bytes
+                };
+                let _ = out.push_row(&[
+                    IdlCell::U64(pe.entry_id),
+                    IdlCell::text("self"),
+                    IdlCell::text(pe.name_str()),
+                    IdlCell::Bytes(sz),
+                    IdlCell::U64(pe.version),
+                ]);
+            }
             for e in page.iter().take(n) {
                 let _ = out.push_row(&[
                     IdlCell::U64(e.entry_id),
@@ -112,7 +139,7 @@ pub(crate) fn handle_storage_fs_query(
                     IdlCell::U64(e.version),
                 ]);
             }
-            if n == 0 {
+            if n == 0 && !include_self {
                 let _ = out.push_row(&[
                     IdlCell::U64(parent_id),
                     IdlCell::text("empty"),
@@ -123,6 +150,7 @@ pub(crate) fn handle_storage_fs_query(
             }
             Ok(true)
         }
+        OP_STORAGE_READ => handle_storage_object_read(storage, ctx, schema_fingerprint, out),
         OP_STORAGE_STAT => {
             let (mut entry_id, mut include_tree) = (CATALOG_ROOT_ENTRY_ID, false);
             if let Some(mut rdr) = open_wire_reader(
@@ -247,6 +275,7 @@ impl ServiceHandlerPort for StorageFsHandler<'_> {
                     0,
                     ctx.now_tick,
                 )?;
+                self.storage.pending_op = PendingBlkOp::PersistCatalogJournal;
                 self.storage
                     .record_watch(StorageWatchKind::EntryCreated, 1, parent_id, eid);
                 let mut p = copy_ascii_at(&mut buf, 0, "CREATED id=");
@@ -292,6 +321,7 @@ impl ServiceHandlerPort for StorageFsHandler<'_> {
                     self.storage
                         .catalog
                         .restore_quarantined(entry_id, ctx.now_tick)?;
+                    self.storage.pending_op = PendingBlkOp::PersistCatalogJournal;
                     self.storage.record_watch(
                         StorageWatchKind::EntryRestored,
                         1,
@@ -306,6 +336,7 @@ impl ServiceHandlerPort for StorageFsHandler<'_> {
                         .storage
                         .catalog
                         .quarantine_delete(entry_id, ctx.now_tick)?;
+                    self.storage.pending_op = PendingBlkOp::PersistCatalogJournal;
                     self.storage.record_watch(
                         StorageWatchKind::EntryQuarantined,
                         1,
@@ -317,7 +348,7 @@ impl ServiceHandlerPort for StorageFsHandler<'_> {
                     Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..p])))
                 }
             }
-            _ => Ok(None),
+            _ => handle_storage_object_mutation(self.storage, ctx, rdr),
         }
     }
 }

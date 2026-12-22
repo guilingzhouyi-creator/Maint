@@ -76,7 +76,7 @@ pub fn append_cpl3_idl_alloc_benchmarks(out: &mut Vec<MetricSample>) -> Result<(
     ));
 
     // 58. Ring 1 IdlSchemaRegistry capability-scoped prefix discovery
-    let reg = IdlSchemaRegistry::<32>::with_builtins().map_err(|e| format!("idl reg: {e:?}"))?;
+    let reg = IdlSchemaRegistry::<48>::with_builtins().map_err(|e| format!("idl reg: {e:?}"))?;
     let mut disc_out = [IdlOpContract::empty(); 16];
     out.push(measure_7_rounds(
         "idl_registry_discover_scoped",
@@ -357,7 +357,7 @@ pub fn append_cpl3_idl_alloc_benchmarks(out: &mut Vec<MetricSample>) -> Result<(
     ));
 
     // 65. Ring 2 console dynamic IDL parse + structured IdlResultTable render
-    let mut cat65 = CatalogProjectionView::<32>::new();
+    let mut cat65 = CatalogProjectionView::<48>::new();
     let _ = project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut cat65);
     let mut screen = ConsoleScreenModel::<80, 24>::new();
     let mut tbl = IdlResultTable::new("BENCH");

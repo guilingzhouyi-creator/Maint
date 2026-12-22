@@ -75,8 +75,38 @@ impl StreamOriginBadge {
         }
     }
 
-    /// Format a compact, unforgeable ASCII origin tag (e.g. `[R1:d7]`, `[R2:j3]`, `[SYS:wd]`).
+    /// Format a compact, unforgeable ASCII origin tag (e.g. `[R1:proc]`, `[R1:mm]`, `[R2:j3]`).
     pub fn format_prefix(&self, out: &mut [u8]) -> usize {
+        use crate::constants::{
+            DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_FIRMWARE, DOMAIN_GOV,
+            DOMAIN_IDL_REGISTRY, DOMAIN_MEMORY, DOMAIN_NS, DOMAIN_PROCMGR, DOMAIN_RESCUE,
+            DOMAIN_SCHED, DOMAIN_STORAGE,
+        };
+        if matches!(
+            ProcessRealm::from_u8(self.origin_realm),
+            Some(ProcessRealm::GovernanceControl | ProcessRealm::SystemDaemon)
+        ) {
+            let named: Option<&[u8]> = match self.origin_domain_id {
+                DOMAIN_NS => Some(b"[R1:ns]"),
+                DOMAIN_GOV => Some(b"[R1:gov]"),
+                DOMAIN_STORAGE => Some(b"[R1:stor]"),
+                DOMAIN_PROCMGR => Some(b"[R1:proc]"),
+                DOMAIN_DEVMGR => Some(b"[R1:dev]"),
+                DOMAIN_RESCUE => Some(b"[R1:resc]"),
+                DOMAIN_FIRMWARE => Some(b"[R1:fw]"),
+                DOMAIN_CONSOLE => Some(b"[R1:sys]"),
+                DOMAIN_IDL_REGISTRY => Some(b"[R1:idl]"),
+                DOMAIN_COMPOSITOR => Some(b"[R1:comp]"),
+                DOMAIN_MEMORY => Some(b"[R1:mm]"),
+                DOMAIN_SCHED => Some(b"[R1:sched]"),
+                _ => None,
+            };
+            if let Some(tag) = named {
+                let n = tag.len().min(out.len());
+                out[..n].copy_from_slice(&tag[..n]);
+                return n;
+            }
+        }
         let tag: &[u8] = match ProcessRealm::from_u8(self.origin_realm) {
             Some(ProcessRealm::KernelCore) => b"[R0:d",
             Some(ProcessRealm::GovernanceControl | ProcessRealm::SystemDaemon) => b"[R1:d",

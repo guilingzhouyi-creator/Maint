@@ -64,7 +64,7 @@ use storage_handlers::SysdStorageState;
 
 /// Aggregated zero-heap Ring 1 daemon runtime state (`0` unsafe, `0` alloc).
 pub struct SysdRuntimeState {
-    pub registry: IdlSchemaRegistry<40>,
+    pub registry: IdlSchemaRegistry<48>,
     pub query_routes: QueryProviderRegistry<32>,
     pub handler_routes: ServiceHandlerRegistry<32>,
     pub t2_routes: T2ActionExecutorRegistry<16>,
@@ -86,6 +86,9 @@ pub struct SysdRuntimeState {
     pub upcalls_drained: u64,
     pub observed_l0_frames: u64,
     pub active_theme_id: u16,
+    pub proc_snapshot: os_abi::proc_snapshot::ProcessTableView,
+    pub rescue_diags: [os_abi::rescue_diag::RescueDiagnosticRecord; 8],
+    pub rescue_diag_count: u8,
 }
 
 impl Default for SysdRuntimeState {
@@ -141,6 +144,9 @@ impl SysdRuntimeState {
             upcalls_drained: 0,
             observed_l0_frames: 0,
             active_theme_id: ConsoleThemePreset::SlateDark as u16,
+            proc_snapshot: os_abi::proc_snapshot::ProcessTableView::EMPTY,
+            rescue_diags: [os_abi::rescue_diag::RescueDiagnosticRecord::EMPTY; 8],
+            rescue_diag_count: 0,
         }
     }
 }
@@ -379,6 +385,11 @@ fn run_sysd_loop(
                     });
                 }
                 portal.with_regions(|r| {
+                    if let Some(pv) = r.proc_table.read_consistent() {
+                        state.proc_snapshot = pv;
+                    }
+                    state.rescue_diag_count =
+                        r.rescue_diag.snapshot_latest(&mut state.rescue_diags) as u8;
                     let _ = state.handle_non_t2_with_typed_table(
                         &req,
                         peer,

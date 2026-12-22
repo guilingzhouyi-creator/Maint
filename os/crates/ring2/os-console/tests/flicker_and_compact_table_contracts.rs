@@ -29,10 +29,10 @@ fn row_text<const C: usize, const R: usize, const N: usize>(
     s
 }
 
-fn build_projected_catalog() -> CatalogProjectionView<32> {
+fn build_projected_catalog() -> CatalogProjectionView {
     let mut reg: IdlSchemaRegistry<64> = IdlSchemaRegistry::new();
     assert!(register_core_domain_services(&mut reg).is_ok());
-    let mut view = CatalogProjectionView::<32>::new();
+    let mut view = CatalogProjectionView::new();
     assert!(
         project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut view) > 0
     );

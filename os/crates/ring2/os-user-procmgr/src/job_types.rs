@@ -146,7 +146,9 @@ pub struct UserJobRecord {
     pub started_tick: u64,
     pub finished_tick: u64,
     pub exit_code: i32,
-    pub label: [u8; 32],
+    pub receipt_id: u64,
+    pub completed_stages: u8,
+    pub label: [u8; 96],
     pub label_len: u8,
 }
 
@@ -166,7 +168,9 @@ impl UserJobRecord {
         started_tick: 0,
         finished_tick: 0,
         exit_code: 0,
-        label: [0u8; 32],
+        receipt_id: 0,
+        completed_stages: 0,
+        label: [0u8; 96],
         label_len: 0,
     };
 
@@ -185,7 +189,9 @@ impl UserJobRecord {
             started_tick: 0,
             finished_tick: 0,
             exit_code: 0,
-            label: [0u8; 32],
+            receipt_id: 0,
+            completed_stages: 0,
+            label: [0u8; 96],
             label_len: 0,
         }
     }

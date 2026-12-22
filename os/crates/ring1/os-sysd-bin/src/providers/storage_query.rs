@@ -261,6 +261,8 @@ impl ServiceHandlerPort for StorageSnapshotHandler<'_> {
             return Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..p])));
         }
         self.storage.snapshot_count = next_snap;
+        self.storage
+            .project_snapshot_into_catalog(next_snap, ABI_PAGE_BYTES as u64, ctx.now_tick);
         self.storage.record_watch(
             StorageWatchKind::SnapshotCreated,
             1,

@@ -12,7 +12,7 @@ use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view, register_core_doma
 fn make_console() -> InteractiveConsole<160, 45, 7200> {
     let mut reg: IdlSchemaRegistry<40> = IdlSchemaRegistry::new();
     let _ = register_core_domain_services(&mut reg);
-    let mut view: CatalogProjectionView<32> = CatalogProjectionView::new();
+    let mut view: CatalogProjectionView = CatalogProjectionView::new();
     let _ = project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut view);
     let scope = UserSessionScope {
         principal_kind: 1,

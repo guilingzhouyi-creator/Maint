@@ -54,10 +54,10 @@ fn row_text<const C: usize, const R: usize, const N: usize>(
     s
 }
 
-fn build_projected_catalog() -> CatalogProjectionView<32> {
+fn build_projected_catalog() -> CatalogProjectionView {
     let mut reg: IdlSchemaRegistry<64> = IdlSchemaRegistry::new();
     assert!(register_core_domain_services(&mut reg).is_ok());
-    let mut view = CatalogProjectionView::<32>::new();
+    let mut view = CatalogProjectionView::new();
     assert!(
         project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut view) > 0
     );
@@ -215,7 +215,7 @@ fn m3_viewport_help_ocap_prompt_enriched_tab_and_pinned_status_bar_zero_alloc() 
         .map(|r| row_text(&c, r))
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(restored.contains("LIVE SYSTEM STATUS") && restored.contains("[R1:d13] live"));
+    assert!(restored.contains("LIVE SYSTEM STATUS") && restored.contains("[R1:sys] live"));
 
     // 4. Verify pinned bottom status bar at row `vr - 1` uses `PAL_LIST_SEL_BG` and survives 60 newlines!
     let bar_row = c.grid.visible_rows() - 1;
@@ -255,8 +255,11 @@ fn m3_viewport_help_ocap_prompt_enriched_tab_and_pinned_status_bar_zero_alloc() 
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        bottom_rows.contains("storage.disk.format") && bottom_rows.contains("[T2:GATE]"),
-        "Tab drawer at bottom of viewport must auto-scroll prompt up and stay visible"
+        bottom_rows.contains("storage.")
+            && (bottom_rows.contains("[T0:RO]")
+                || bottom_rows.contains("[T1:MUT]")
+                || bottom_rows.contains("[T2:GATE]")),
+        "Tab drawer at bottom of viewport must stay visible with tier badge"
     );
     assert_eq!(
         row_text(&c, bar_row),

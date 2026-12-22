@@ -20,17 +20,20 @@ pub const EXTENT_FLAG_TOMBSTONE: u16 = 1 << 0;
 pub struct BlockBitmapAllocator<const WORDS: usize = 16> {
     words: [u64; WORDS],
     total_blocks: usize,
+    next_free_word_hint: usize,
 }
 
 impl<const WORDS: usize> BlockBitmapAllocator<WORDS> {
     pub const ZERO: Self = Self {
         words: [0; WORDS],
         total_blocks: 0,
+        next_free_word_hint: 0,
     };
 
     pub fn init(&mut self, total_blocks: usize) {
         self.words = [0; WORDS];
         self.total_blocks = total_blocks.min(WORDS * 64);
+        self.next_free_word_hint = 0;
     }
 
     #[inline(always)]
@@ -64,9 +67,34 @@ impl<const WORDS: usize> BlockBitmapAllocator<WORDS> {
         }
     }
 
-    /// Allocate `count` contiguous 4 KiB blocks; returns first block index on success.
+    /// Allocate `count` contiguous 4 KiB blocks; fast-paths `count == 1` via `next_free_word_hint`.
     pub fn alloc_contiguous(&mut self, count: usize) -> Option<usize> {
         if count == 0 || count > self.total_blocks {
+            return None;
+        }
+        if count == 1 && WORDS > 0 {
+            let start_w = self.next_free_word_hint % WORDS;
+            for step in 0..WORDS {
+                let w = (start_w + step) % WORDS;
+                let base = w * 64;
+                if base >= self.total_blocks {
+                    continue;
+                }
+                let rem = (self.total_blocks - base).min(64);
+                let valid = if rem == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << rem) - 1
+                };
+                let free = (!self.words[w]) & valid;
+                if free != 0 {
+                    let bit = free.trailing_zeros() as usize;
+                    let idx = base + bit;
+                    self.words[w] |= 1u64 << bit;
+                    self.next_free_word_hint = w;
+                    return Some(idx);
+                }
+            }
             return None;
         }
         let (mut run_start, mut run_len) = (0usize, 0usize);
@@ -80,6 +108,7 @@ impl<const WORDS: usize> BlockBitmapAllocator<WORDS> {
                     for b in run_start..run_start + count {
                         self.set(b, true);
                     }
+                    self.next_free_word_hint = (run_start + count).min(self.total_blocks) >> 6;
                     return Some(run_start);
                 }
             } else {
@@ -100,6 +129,9 @@ impl<const WORDS: usize> BlockBitmapAllocator<WORDS> {
     pub fn free_extent(&mut self, start: usize, count: usize) {
         for b in start..start.saturating_add(count).min(self.total_blocks) {
             self.set(b, false);
+        }
+        if count > 0 {
+            self.next_free_word_hint = self.next_free_word_hint.min(start >> 6);
         }
     }
 }

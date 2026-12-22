@@ -50,15 +50,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         }
     }
 
-    /// Record last command execution outcome for prompt status coloring.
-    #[inline]
-    pub fn set_last_cmd_ok(&mut self, ok: bool) {
-        self.last_cmd_ok = ok;
-    }
-
-    /// Update pinned bottom engineering status bar from zero-syscall Domain A `KernelFastStatus`.
-    pub fn update_fast_status(&mut self, seq: u32, snap: KernelFastStatusSnapshot) {
-        self.update_fast_status_with(seq, snap, &EnglishDefaultLocale);
+    pub fn bind_active_job_receipt(&mut self, receipt_id: u64) {
+        if let Some(jid) = self.active_job_id {
+            self.user_procmgr.bind_job_receipt(jid, receipt_id);
+        }
     }
 
     /// Update pinned bottom engineering status bar with an optional read-only [`LocaleCatalogPort`].
@@ -397,8 +392,17 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             return ConsoleLoopEvent::IdlDispatched(inv);
         }
 
+        let mut summary_buf = [0u8; 96];
+        let summary_len =
+            crate::parse::idl_codec::format_redacted_command_summary(line, cat, &mut summary_buf);
+        let summary_str = if summary_len > 0 {
+            str_from_fixed(&summary_buf, summary_len)
+        } else {
+            inv.verb_name_str()
+        };
+
         if !line.is_empty() && !is_sensitive_history_line(line) {
-            self.history.record_redacted_head(inv.verb_name_str());
+            self.history.record_redacted_head(summary_str);
         }
         self.stream_consumer.bind_request(inv.req_seq);
 
@@ -422,7 +426,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             requested_rights: 0,
             mem_pages_quota: 4,
             stage_count: 1u8.saturating_add(parsed_pipe.stages.stage_count() as u8),
-            label: inv.verb_name_str(),
+            label: summary_str,
         };
         self.active_job_id = self.user_procmgr.spawn_job(&spec, &mut (), now_tick).ok();
         self.active_byte_format = parsed_pipe.stages.active_byte_format();

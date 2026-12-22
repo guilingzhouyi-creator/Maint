@@ -128,6 +128,8 @@ pub struct ConsoleIpcReply {
     pub reply_kind: u8,
     pub render_epoch: u32,
     pub origin_badge: crate::stream_abi::StreamOriginBadge,
+    /// Optional Ring 1 `OperationReceiptLedger` receipt ID correlated to the active Ring 2 job.
+    pub receipt_id: u64,
     pub chunks: [ConsoleStreamChunkInline; 16],
 }
 
@@ -150,6 +152,7 @@ impl ConsoleIpcReply {
         self.reply_kind = REPLY_KIND_STREAM_CHUNKS;
         self.render_epoch = 1;
         self.origin_badge = ZERO_BADGE;
+        self.receipt_id = 0;
     }
 
     #[must_use]
@@ -164,6 +167,7 @@ impl ConsoleIpcReply {
             reply_kind: REPLY_KIND_STREAM_CHUNKS,
             render_epoch: 1,
             origin_badge: ZERO_BADGE,
+            receipt_id: 0,
             chunks: [const { ConsoleStreamChunkInline::empty() }; 16],
         }
     }
@@ -243,19 +247,30 @@ pub const SHM_UPCALL_RING_BYTES: usize = SHM_UPCALL_RING_SLOTS_OFF
 
 const _: () = {
     use crate::constants::{
-        KERN_CONSOLE_SHM_CATALOG_OFF, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF,
+        CONSOLE_CATALOG_CAP, KERN_CONSOLE_SHM_CATALOG_OFF, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF,
         KERN_CONSOLE_SHM_FAST_STATUS_OFF, KERN_CONSOLE_SHM_HEARTBEAT_OFF,
         KERN_CONSOLE_SHM_IDL_REQ_OFF, KERN_CONSOLE_SHM_INPUT_CONS_OFF,
         KERN_CONSOLE_SHM_INPUT_RING_OFF, KERN_CONSOLE_SHM_INPUT_SLOTS,
         KERN_CONSOLE_SHM_IPC_REPLY_OFF, KERN_CONSOLE_SHM_LIVE_TELEM_OFF,
         KERN_CONSOLE_SHM_LOCALE_BYTES, KERN_CONSOLE_SHM_LOCALE_OFF, KERN_CONSOLE_SHM_PEER_OFF,
         KERN_CONSOLE_SHM_POINTER_CONS_OFF, KERN_CONSOLE_SHM_POINTER_RING_OFF,
-        KERN_CONSOLE_SHM_POINTER_SLOTS, KERN_CONSOLE_SHM_STORAGE_WATCH_OFF,
+        KERN_CONSOLE_SHM_POINTER_SLOTS, KERN_CONSOLE_SHM_PROC_TABLE_OFF,
+        KERN_CONSOLE_SHM_RESCUE_DIAG_OFF, KERN_CONSOLE_SHM_STORAGE_WATCH_OFF,
         KERN_CONSOLE_SHM_SURFACE_OFF, KERN_CONSOLE_SHM_TYPED_TABLE_OFF,
         KERN_CONSOLE_SHM_UPCALL_RING_OFF,
     };
     assert!(KERN_CONSOLE_SHM_FAST_STATUS_OFF + 64 <= KERN_CONSOLE_SHM_LIVE_TELEM_OFF);
-    assert!(KERN_CONSOLE_SHM_LIVE_TELEM_OFF + 128 <= 4_096);
+    assert!(KERN_CONSOLE_SHM_LIVE_TELEM_OFF + 128 <= KERN_CONSOLE_SHM_PROC_TABLE_OFF);
+    assert!(
+        KERN_CONSOLE_SHM_PROC_TABLE_OFF
+            + core::mem::size_of::<crate::proc_snapshot::KernelProcessTableSnapshot>()
+            <= KERN_CONSOLE_SHM_RESCUE_DIAG_OFF
+    );
+    assert!(
+        KERN_CONSOLE_SHM_RESCUE_DIAG_OFF
+            + core::mem::size_of::<crate::rescue_diag::RescueDiagnosticRing>()
+            <= 4_096
+    );
     assert!(
         KERN_CONSOLE_SHM_PEER_OFF == 4_096
             && KERN_CONSOLE_SHM_PEER_OFF + 32 <= KERN_CONSOLE_SHM_UPCALL_RING_OFF
@@ -299,7 +314,8 @@ const _: () = {
     );
     assert!(
         KERN_CONSOLE_SHM_CATALOG_OFF
-            + core::mem::size_of::<crate::catalog_view::CatalogProjectionView<32>>()
+            + core::mem::size_of::<crate::catalog_view::CatalogProjectionView<CONSOLE_CATALOG_CAP>>(
+            )
             <= KERN_CONSOLE_SHM_LOCALE_OFF
     );
     assert!(

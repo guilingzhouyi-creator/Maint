@@ -2,6 +2,10 @@
 
 /// Maximum parameter descriptors embedded in a single `IdlOpContract`.
 pub const IDL_MAX_PARAMS: usize = 8;
+/// Default projected IDL operation capacity in `CatalogProjectionView`.
+pub const CONSOLE_CATALOG_CAP: usize = 48;
+/// DOD flat SoA parameter pool capacity shared across all projected catalog entries.
+pub const CATALOG_PARAM_POOL_CAP: usize = 128;
 /// Maximum out-of-band capability handles carried in a single IDL message.
 pub const IDL_MAX_HANDLES: usize = 4;
 /// Maximum nested container depth accepted by `IdlWireReader`.

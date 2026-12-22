@@ -199,7 +199,7 @@ pub fn parse_typed_command<const CAP: usize>(
         device_id: None,
         approval_id: None,
     };
-    let params = entry.active_params();
+    let params = catalog.entry_params(entry);
     let mut seen_flags = 0u16;
 
     while let Some((flag_off, flag)) = next_token_span(bytes, &mut cursor) {

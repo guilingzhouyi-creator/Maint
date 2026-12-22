@@ -328,25 +328,28 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     /// Stream live Ring 2 session jobs directly onto `TerminalGridSoA` (zero 7.7 KiB stack table).
     #[inline(never)]
     pub(crate) fn render_local_jobs_stream(&mut self) {
-        let mut nat = [8usize, 12, 8, 28];
+        let mut nat = [6usize, 10, 6, 4, 7, 16];
         self.user_procmgr
-            .for_each_session_job(self.active_session_id, |_jid, st, _sc, lbl| {
+            .for_each_session_job_record(self.active_session_id, |r, st| {
                 nat[1] = nat[1].max(st.len());
-                nat[3] = nat[3].max(lbl.chars().count());
+                nat[5] = nat[5].max(r.label_str().chars().count());
             });
         let layout = ViewportColumnLayout::compute(
             self.grid.visible_cols(),
             2,
-            &[8, 12, 8, 28],
+            &[6, 10, 6, 4, 7, 24],
             &nat,
-            0b1000,
+            0b10_0000,
         );
         self.push_status_line(
             "RING 2 USER JOBS (os-user-procmgr)",
             os_abi::color_abi::PAL_TOK_COMMAND,
         );
         let hdr_row = self.newline_scrolled();
-        for (i, label) in ["JOB_ID", "STATE", "STAGES", "COMMAND"].iter().enumerate() {
+        for (i, label) in ["JOB_ID", "STATE", "STAGES", "EXIT", "RECEIPT", "COMMAND"]
+            .iter()
+            .enumerate()
+        {
             write_fitted(
                 &mut self.grid,
                 hdr_row,
@@ -364,10 +367,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             active_session_id,
             ..
         } = self;
-        user_procmgr.for_each_session_job(*active_session_id, |jid, st, sc, lbl| {
+        user_procmgr.for_each_session_job_record(*active_session_id, |r, st| {
             let vr = grid.newline_with(PAL_BG, |ev| scrollback.push_row(ev, PAL_BG));
-            let mut b1 = [0u8; 24];
-            let l1 = write_u64_dec(&mut b1, 0, u64::from(jid));
+            let (mut b1, mut b2, mut b3, mut b4) = ([0u8; 16], [0u8; 16], [0u8; 16], [0u8; 24]);
+            let l1 = write_u64_dec(&mut b1, 0, u64::from(r.job_id));
             write_fitted(
                 grid,
                 vr,
@@ -386,8 +389,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 os_abi::color_abi::PAL_TOK_STRING,
                 PAL_BG,
             );
-            let mut b2 = [0u8; 16];
-            let l2 = write_u64_dec(&mut b2, 0, u64::from(sc));
+            let l2 = write_u64_dec(&mut b2, 0, u64::from(r.stage_count));
             write_fitted(
                 grid,
                 vr,
@@ -397,12 +399,37 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 os_abi::color_abi::PAL_TOK_NUMBER,
                 PAL_BG,
             );
+            let l3 = write_u64_dec(&mut b3, 0, r.exit_code.unsigned_abs() as u64);
             write_fitted(
                 grid,
                 vr,
                 layout.starts[3],
                 layout.widths[3],
-                lbl,
+                str_from_fixed(&b3, l3),
+                os_abi::color_abi::PAL_TOK_NUMBER,
+                PAL_BG,
+            );
+            let rec_s = if r.receipt_id > 0 {
+                let l4 = write_u64_dec(&mut b4, 0, r.receipt_id);
+                str_from_fixed(&b4, l4)
+            } else {
+                "-"
+            };
+            write_fitted(
+                grid,
+                vr,
+                layout.starts[4],
+                layout.widths[4],
+                rec_s,
+                os_abi::color_abi::PAL_TOK_TYPE,
+                PAL_BG,
+            );
+            write_fitted(
+                grid,
+                vr,
+                layout.starts[5],
+                layout.widths[5],
+                r.label_str(),
                 os_abi::color_abi::PAL_TOK_STRING,
                 PAL_BG,
             );

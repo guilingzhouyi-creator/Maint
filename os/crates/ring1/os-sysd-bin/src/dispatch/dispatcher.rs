@@ -26,6 +26,7 @@ pub use crate::dispatch::reply_fmt::{
     diagnostic_reason_for_op, finalize_reply_eof, push_error_reply, push_reply_line,
     seal_typed_table_reply, stream_table_into_reply, validate_operation_ir, with_fallback_table,
 };
+use crate::providers::proc_provider::ProcAndRescueQueryProvider;
 use crate::providers::storage_fs::StorageFsHandler;
 use crate::providers::storage_query::{StorageQueryProvider, StorageSnapshotHandler};
 
@@ -159,7 +160,15 @@ impl SysdRuntimeState {
                 volumes: &self.volumes,
                 schema_fingerprint: req.schema_fingerprint,
             };
-            let providers: [&dyn QueryProviderPort; 3] = [&telem_prov, &idl_prov, &stor_prov];
+            let diag_n = usize::from(self.rescue_diag_count).min(self.rescue_diags.len());
+            let proc_prov = ProcAndRescueQueryProvider {
+                telem,
+                proc_view: &self.proc_snapshot,
+                rescue_diags: &self.rescue_diags[..diag_n],
+                schema_fingerprint: req.schema_fingerprint,
+            };
+            let providers: [&dyn QueryProviderPort; 4] =
+                [&telem_prov, &idl_prov, &stor_prov, &proc_prov];
             let qctx = QueryContext {
                 operation_id: req.operation_id,
                 peer,
@@ -264,8 +273,10 @@ impl SysdRuntimeState {
                         now_tick,
                     );
                     active_receipt_id = Some(rec.receipt_id);
+                    reply.receipt_id = rec.receipt_id;
                 }
                 Ok(LedgerRegisterOutcome::ReplayedExisting(rec)) => {
+                    reply.receipt_id = rec.receipt_id;
                     let mut buf = [0u8; 128];
                     let mut pos = copy_ascii_at(&mut buf, 0, "REPLAYED RECEIPT id=");
                     pos = write_u64_dec(&mut buf, pos, rec.receipt_id);

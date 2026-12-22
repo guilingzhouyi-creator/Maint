@@ -9,8 +9,14 @@
 #![cfg(target_os = "none")]
 
 use os_abi::compositor_abi::InitUserProcessDesc;
-use os_abi::constants::KERN_USER_RFLAGS_IRQ_ENABLED;
+use os_abi::constants::{
+    KERN_DRV_BLK_STACK_PAGES, KERN_KERNEL_STACK_PAGES, KERN_RING1_PRIVATE_PAGES,
+    KERN_RING1_SYSD_STACK_PAGES, KERN_USER_CONSOLE_STACK_PAGES, KERN_USER_RFLAGS_IRQ_ENABLED,
+};
 use os_abi::operation_abi::ProcessRealm;
+use os_abi::proc_snapshot::{
+    PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotEntry, ProcessSnapshotState,
+};
 use os_arch_x86_64::cpu::{PerCpuArea, USER_CS_SEL, USER_DS_SEL, write_cr3_with_pcid};
 use os_arch_x86_64::mm::pcid::{INVPCID_TYPE_SINGLE_CTX, invpcid_hw};
 use os_arch_x86_64::trap::{TRAP_VECTOR_SYSCALL_SWITCH, TrapFrame};
@@ -48,12 +54,17 @@ pub struct Cpl3ProcessSlot {
 
 const _: () = assert!(core::mem::size_of::<Cpl3ProcessSlot>() == 32);
 
-/// Cold boot/reset metadata read only on `install_slot` and fault `reset_slot_frame`.
+/// Cold boot/reset metadata read only on `install_slot`, fault reset, and process snapshots.
 #[derive(Clone, Copy)]
 pub struct Cpl3BootMeta {
     pub entry_vaddr: u64,
     pub stack_top_vaddr: u64,
     pub shm_portal_vaddr: u64,
+    pub committed_pages: u32,
+    pub quota_pages: u32,
+    pub fault_count: u16,
+    pub name_len: u8,
+    pub name: [u8; 24],
 }
 
 pub const EMPTY_SLOT: Cpl3ProcessSlot = Cpl3ProcessSlot {
@@ -73,6 +84,11 @@ pub const EMPTY_BOOT_META: Cpl3BootMeta = Cpl3BootMeta {
     entry_vaddr: 0,
     stack_top_vaddr: 0,
     shm_portal_vaddr: 0,
+    committed_pages: 0,
+    quota_pages: 0,
+    fault_count: 0,
+    name_len: 0,
+    name: [0; 24],
 };
 
 pub struct Cpl3ProcessTable<const N: usize = MAX_CPL3_SLOTS> {
@@ -232,6 +248,93 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         self.saved_frames[cur] = *frame;
         self.activate_slot(frame, next_slot, wake_rax, percpu);
     }
+
+    /// Build live Domain A process table entries (PID 0 `kernel` + installed CPL3 slots 0..7).
+    pub fn build_process_snapshot(
+        &self,
+        kernel_ticks: u64,
+        out: &mut [ProcessSnapshotEntry; PROC_SNAPSHOT_MAX_ENTRIES],
+    ) -> usize {
+        let mut count = 0usize;
+        out[0] = ProcessSnapshotEntry {
+            pid: 0,
+            asid: 0,
+            domain_id: 0,
+            ring: 0,
+            realm: ProcessRealm::KernelCore as u8,
+            state: ProcessSnapshotState::Running as u8,
+            sched_class: 0,
+            slot_idx: 0xFF,
+            name_len: 0,
+            fault_count: 0,
+            reserved0: 0,
+            committed_pages: KERN_KERNEL_STACK_PAGES as u32,
+            quota_pages: 0,
+            vtime_ticks: kernel_ticks,
+            name: [0; 24],
+            reserved1: 0,
+        }
+        .with_name("kernel");
+        count += 1;
+        for idx in 0..N {
+            if count >= PROC_SNAPSHOT_MAX_ENTRIES {
+                break;
+            }
+            let s = self.slots[idx];
+            if s.pml4_phys == 0 || s.state == Cpl3SlotState::Empty {
+                continue;
+            }
+            let m = self.boot_meta[idx];
+            let ring = match ProcessRealm::from_u8(s.realm) {
+                Some(ProcessRealm::GovernanceControl | ProcessRealm::SystemDaemon) => 1u8,
+                Some(ProcessRealm::DriverHost) => 3u8,
+                _ => 2u8,
+            };
+            let state = match s.state {
+                Cpl3SlotState::Empty => ProcessSnapshotState::Empty,
+                Cpl3SlotState::Runnable if idx == self.active_slot => ProcessSnapshotState::Running,
+                Cpl3SlotState::Runnable => ProcessSnapshotState::Runnable,
+                Cpl3SlotState::Crashed => ProcessSnapshotState::Crashed,
+                Cpl3SlotState::Quarantined => ProcessSnapshotState::Quarantined,
+            };
+            let mut row = ProcessSnapshotEntry {
+                pid: s.pid,
+                asid: s.asid,
+                domain_id: s.domain_id as u16,
+                ring,
+                realm: s.realm,
+                state: state as u8,
+                sched_class: s.sched_class,
+                slot_idx: idx as u8,
+                name_len: m.name_len,
+                fault_count: m.fault_count,
+                reserved0: 0,
+                committed_pages: m.committed_pages,
+                quota_pages: m.quota_pages,
+                vtime_ticks: s.vtime_ticks,
+                name: m.name,
+                reserved1: 0,
+            };
+            if row.name_len == 0 {
+                row = row.with_name(default_slot_name(idx, ring));
+            }
+            out[count] = row;
+            count += 1;
+        }
+        count
+    }
+}
+
+fn default_slot_name(idx: usize, ring: u8) -> &'static str {
+    match idx {
+        SLOT_SYSD => "SYSD.ELF",
+        SLOT_CONSOLE => "CONSOLE.ELF",
+        SLOT_BLKDRV => "BLKDRV.ELF",
+        3 => "EXPLORER.ELF",
+        4 => "INPUTDRV.ELF",
+        _ if ring == 3 => "DRV.ELF",
+        _ => "USERAPP.ELF",
+    }
 }
 
 #[cold]
@@ -288,6 +391,21 @@ pub fn slot_from_desc(
             entry_vaddr: d.entry_vaddr,
             stack_top_vaddr: d.stack_top_vaddr,
             shm_portal_vaddr: d.shm_portal_vaddr,
+            committed_pages: match realm {
+                ProcessRealm::GovernanceControl => {
+                    (KERN_RING1_SYSD_STACK_PAGES + KERN_RING1_PRIVATE_PAGES) as u32
+                }
+                ProcessRealm::DriverHost => KERN_DRV_BLK_STACK_PAGES as u32,
+                _ => KERN_USER_CONSOLE_STACK_PAGES as u32,
+            },
+            quota_pages: match realm {
+                ProcessRealm::GovernanceControl => 512,
+                ProcessRealm::DriverHost => 128,
+                _ => 256,
+            },
+            fault_count: 0,
+            name_len: 0,
+            name: [0; 24],
         },
     )
 }

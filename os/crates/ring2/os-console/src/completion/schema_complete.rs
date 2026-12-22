@@ -281,7 +281,7 @@ pub fn compute_schema_completion_into<const CAP: usize>(
     {
         return;
     }
-    let params = entry.active_params();
+    let params = catalog.entry_params(entry);
     if params.is_empty() {
         return;
     }

@@ -11,6 +11,7 @@ mod boot {
 }
 #[cfg(target_os = "none")]
 mod drivers {
+    pub mod driver_slots;
     pub mod input_decode;
     pub mod vtd_blk;
 }

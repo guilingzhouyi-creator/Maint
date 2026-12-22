@@ -95,7 +95,7 @@ fn f1_all_core_ops_have_live_routes_and_checked_catalog_marks_unrouted_offline()
     assert_eq!(checked, os_svc_bus::CORE_DOMAIN_CONTRACT_COUNT);
 
     // Checked projection marks routed ops ExecutableNow, and marks an unrouted op Discoverable.
-    let mut view: CatalogProjectionView<32> = CatalogProjectionView::new();
+    let mut view: CatalogProjectionView = CatalogProjectionView::new();
     let _ = project_registry_to_view_checked(
         &state.registry,
         SVC_TIER_MAX,

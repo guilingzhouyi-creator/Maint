@@ -259,6 +259,16 @@ pub fn probe_and_seed_online_volumes(
         storage.partition_count = count as u8;
     }
     let report = storage.blk_store.recover_from_disk(&mut blk).ok();
+    if report.is_some() {
+        let mut jbuf = [0u8; 4096];
+        if let Ok(jn) = storage.blk_store.read_verified_object(
+            &mut blk,
+            crate::storage::state::CATALOG_JOURNAL_OBJ_ID,
+            &mut jbuf,
+        ) {
+            let _ = storage.catalog.deserialize_journal(&jbuf[..jn]);
+        }
+    }
     let sb_gen = report.map_or(1u32, |rep| (rep.recovered_records as u32).saturating_add(1));
     storage.blk_handle = BlkDrvHandle {
         attached: true,

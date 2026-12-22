@@ -49,10 +49,10 @@ fn thread_alloc_count() -> usize {
     ALLOC_COUNT.with(Cell::get)
 }
 
-fn make_catalog() -> CatalogProjectionView<32> {
+fn make_catalog() -> CatalogProjectionView {
     let mut reg = IdlSchemaRegistry::<64>::new();
     let _ = register_core_domain_services(&mut reg);
-    let mut view = CatalogProjectionView::<32>::new();
+    let mut view = CatalogProjectionView::new();
     let _ = project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut view);
     view
 }

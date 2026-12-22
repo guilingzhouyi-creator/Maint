@@ -12,10 +12,10 @@ use os_console::completion::schema_complete::{CompletionKind, compute_schema_com
 use os_console::parse::idl_codec::parse_idl_command;
 use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view, register_core_domain_services};
 
-fn build_catalog() -> CatalogProjectionView<32> {
+fn build_catalog() -> CatalogProjectionView {
     let mut reg: IdlSchemaRegistry<64> = IdlSchemaRegistry::new();
     assert!(register_core_domain_services(&mut reg).is_ok());
-    let mut view = CatalogProjectionView::<32>::new();
+    let mut view = CatalogProjectionView::new();
     assert!(
         project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut view) > 0
     );

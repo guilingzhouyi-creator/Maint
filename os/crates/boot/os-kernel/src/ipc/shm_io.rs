@@ -13,14 +13,23 @@ use os_abi::console_shm::{
 };
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_FIRMWARE, DOMAIN_GOV,
-    DOMAIN_IDL_REGISTRY, DOMAIN_PROCMGR, DOMAIN_STORAGE, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF,
-    KERN_CONSOLE_SHM_FAST_STATUS_OFF, KERN_CONSOLE_SHM_IDL_REQ_OFF,
-    KERN_CONSOLE_SHM_LIVE_TELEM_OFF, KERN_CONSOLE_SHM_MAX_DIRTY_RECTS,
-    KERN_CONSOLE_SHM_UPCALL_RING_OFF, KERN_CONSOLE_SHM_UPCALL_SLOTS,
+    DOMAIN_IDL_REGISTRY, DOMAIN_MEMORY, DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED,
+    DOMAIN_STORAGE, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF, KERN_CONSOLE_SHM_FAST_STATUS_OFF,
+    KERN_CONSOLE_SHM_IDL_REQ_OFF, KERN_CONSOLE_SHM_LIVE_TELEM_OFF,
+    KERN_CONSOLE_SHM_MAX_DIRTY_RECTS, KERN_CONSOLE_SHM_PROC_TABLE_OFF,
+    KERN_CONSOLE_SHM_RESCUE_DIAG_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
+    KERN_CONSOLE_SHM_UPCALL_SLOTS,
 };
 use os_abi::display_abi::BootFramebufferDesc;
 use os_abi::fast_status::{KernelFastStatus, KernelFastStatusSnapshot};
 use os_abi::operation_abi::DataFreshness;
+use os_abi::proc_snapshot::{
+    KernelProcessTableSnapshot, PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotEntry,
+};
+use os_abi::rescue_diag::{
+    RESCUE_FLAG_QUARANTINED, RESCUE_FLAG_RECOVERABLE, RESCUE_FLAG_RESTARTED, RescueDiagClass,
+    RescueDiagnosticRecord, RescueDiagnosticRing, RescueHintCode, RescueLayer,
+};
 use os_abi::upcall_abi::KernelUpcallEvent;
 use os_arch_x86_64::fb_blit::{WcBlitTarget, blit_dirty_rect_wc_nofence, flush_wc_write_buffers};
 
@@ -43,6 +52,9 @@ pub const fn compute_attached_domains_mask(f: &BridgeInitFacts) -> u32 {
     (1u32 << DOMAIN_CONSOLE)
         | (1u32 << DOMAIN_GOV)
         | (1u32 << DOMAIN_IDL_REGISTRY)
+        | (1u32 << DOMAIN_MEMORY)
+        | (1u32 << DOMAIN_SCHED)
+        | (1u32 << DOMAIN_RESCUE)
         | (if f.active_procs > 0 {
             1u32 << DOMAIN_PROCMGR
         } else {
@@ -334,4 +346,89 @@ pub fn publish_fast_status(f: &BridgeInitFacts, tick_seq: u64, ipc_switch_count:
         storage_epoch: 0,
         locale_ready: false,
     });
+    let mut rows = [ProcessSnapshotEntry::EMPTY; PROC_SNAPSHOT_MAX_ENTRIES];
+    let (n, active_slot, focused_slot) =
+        crate::proc::context_switch::snapshot_process_table(tick_seq, &mut rows);
+    if n > 0 {
+        let pt_va = f
+            .portal_hhdm_va
+            .wrapping_add(KERN_CONSOLE_SHM_PROC_TABLE_OFF as u64);
+        // SAFETY: Domain A Page 0 (`512..1088`) holds `KernelProcessTableSnapshot` under HHDM RW.
+        let pt = unsafe { &*(pt_va as *const KernelProcessTableSnapshot) };
+        pt.publish(active_slot, focused_slot, tick_seq, &rows[..n]);
+    }
+}
+
+/// Record a CRC32C-sealed Ring 0 diagnostic into Domain A `RescueDiagnosticRing` and emit a
+/// deterministic single-line `RESCUE_EVT ...` record on COM1 for AI-agent root-cause triage.
+#[cold]
+#[inline(never)]
+pub fn publish_rescue_diagnostic(portal_hhdm_va: u64, rec: RescueDiagnosticRecord) {
+    let sealed = if portal_hhdm_va != 0 {
+        let diag_va = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_RESCUE_DIAG_OFF as u64);
+        // SAFETY: Domain A Page 0 (`1088..1664`) holds `RescueDiagnosticRing` under HHDM RW.
+        let ring = unsafe { &*(diag_va as *const RescueDiagnosticRing) };
+        ring.push_record(rec)
+    } else {
+        rec.seal()
+    };
+    let mut line = [0u8; 224];
+    let n = sealed.format_rescue_event_line(&mut line);
+    crate::boot::arch_bringup::log_com1(os_abi::utf8::str_from_fixed(&line, n));
+}
+
+/// Build and emit a structured CPL3 fault diagnostic (driver crash or Ring 2 exception).
+// ALLOW_REASON: bare-metal fault path passes scalar CPU exception registers directly.
+#[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+pub fn publish_cpl3_fault_diag(
+    portal_hhdm_va: u64,
+    is_driver: bool,
+    domain_id: u32,
+    pid: u16,
+    asid: u16,
+    slot_idx: usize,
+    vector: u64,
+    err_code: u64,
+    rip: u64,
+) {
+    let (layer, diag_class, kerr, flags, stage_id, hint) = if is_driver {
+        (
+            RescueLayer::Driver,
+            RescueDiagClass::DriverCrash,
+            os_abi::KernelErrorCode::InternalCorruption,
+            RESCUE_FLAG_RECOVERABLE | RESCUE_FLAG_QUARANTINED,
+            0x01,
+            RescueHintCode::RestartDriverSlot,
+        )
+    } else {
+        (
+            RescueLayer::Ring2,
+            RescueDiagClass::CpuFault,
+            os_abi::KernelErrorCode::InvalidRequest,
+            RESCUE_FLAG_RECOVERABLE | RESCUE_FLAG_RESTARTED,
+            0x02,
+            RescueHintCode::InspectFaultAddr,
+        )
+    };
+    publish_rescue_diagnostic(
+        portal_hhdm_va,
+        RescueDiagnosticRecord {
+            layer: layer as u8,
+            diag_class: diag_class as u8,
+            domain_id: domain_id as u16,
+            pid,
+            asid,
+            err_code: kerr.as_u16(),
+            fault_vector: vector as u8,
+            flags,
+            stage_id,
+            detail_code: err_code as u32,
+            subject_id: slot_idx as u64,
+            fault_addr: rip,
+            hint_code: hint as u16,
+            ..RescueDiagnosticRecord::EMPTY
+        },
+    );
 }

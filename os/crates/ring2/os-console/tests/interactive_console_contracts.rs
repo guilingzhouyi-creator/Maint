@@ -28,11 +28,11 @@ use os_svc_bus::{
     init_kv_table, project_registry_to_view,
 };
 
-fn build_catalog(max_tier: u8, rights: u32) -> CatalogProjectionView<32> {
-    let reg = IdlSchemaRegistry::<32>::with_builtins()
+fn build_catalog(max_tier: u8, rights: u32) -> CatalogProjectionView {
+    let reg = IdlSchemaRegistry::<48>::with_builtins()
         .ok()
         .unwrap_or_default();
-    let mut view = CatalogProjectionView::<32>::new();
+    let mut view = CatalogProjectionView::new();
     let _ = project_registry_to_view(&reg, max_tier, rights, u32::MAX, &mut view);
     view
 }

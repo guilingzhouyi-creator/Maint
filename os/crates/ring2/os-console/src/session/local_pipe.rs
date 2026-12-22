@@ -101,7 +101,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let mut matched_total = 0usize;
         cat.for_each_scoped(self.principal_max_tier, self.held_rights, "", |c| {
             let mut pbuf = [0u8; 48];
-            let plen = format_entry_params(c, &mut pbuf);
+            let plen = format_entry_params(cat, c, &mut pbuf);
             let p_str = str_from_fixed(&pbuf, plen);
             let badge = access_badge_for_entry(c).0;
             if !catalog_row_matches_pipe(stages, c.name_str(), badge, p_str, c.summary_str()) {
@@ -162,7 +162,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             }
             let (badge, bpal) = access_badge_for_entry(entry);
             let mut pbuf = [0u8; 48];
-            let plen = format_entry_params(entry, &mut pbuf);
+            let plen = format_entry_params(cat, entry, &mut pbuf);
             let p_str = str_from_fixed(&pbuf, plen);
             if !catalog_row_matches_pipe(
                 stages,

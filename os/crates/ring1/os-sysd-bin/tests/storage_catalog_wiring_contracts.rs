@@ -1,5 +1,5 @@
 //! Stage S2 Ring 1 visual storage & catalog tree wiring contracts:
-//! proves all 32/32 core IDL ops project online into `CatalogProjectionView<32>`, and verifies
+//! proves all 32/32 core IDL ops project online into `CatalogProjectionView`, and verifies
 //! `disk.partitions`, `storage.list`, `storage.stat --tree`, `storage.collection.create`,
 //! `storage.delete` / `--restore`, `Ctrl+P` preview zero-write semantics, and watch events.
 
@@ -81,10 +81,10 @@ fn build_req(
 fn s2_all_32_core_ops_project_online_into_catalog_view_32() {
     let mut state = SysdRuntimeState::new();
     assert_eq!(state.init_default(), Ok(()));
-    assert_eq!(CORE_DOMAIN_CONTRACT_COUNT, 32);
-    assert_eq!(state.registry.count(), 32);
+    assert_eq!(CORE_DOMAIN_CONTRACT_COUNT, 36);
+    assert_eq!(state.registry.count(), 36);
 
-    let mut view: CatalogProjectionView<32> = CatalogProjectionView::new();
+    let mut view: CatalogProjectionView = CatalogProjectionView::new();
     let projected = project_registry_to_view_checked(
         &state.registry,
         SVC_TIER_MAX,
@@ -97,7 +97,7 @@ fn s2_all_32_core_ops_project_online_into_catalog_view_32() {
         },
         &mut view,
     );
-    assert_eq!(projected, 32);
+    assert_eq!(projected, 36);
     for verb in [
         "disk.partitions",
         "storage.list",
@@ -231,14 +231,14 @@ fn s2_storage_list_pagination_and_stat_with_tree_aggregation() {
     ));
     assert_eq!(tt.table.row_count, 12, "7 base rows + 5 tree rows");
     assert_eq!(tt.table.rows[7][0], IdlCell::text("tree_entries"));
-    assert_eq!(tt.table.rows[7][1], IdlCell::U64(4));
+    assert_eq!(tt.table.rows[7][1], IdlCell::U64(5));
 }
 
 #[test]
 fn s2_storage_create_quarantine_restore_preview_and_watch_events() {
     let mut state = SysdRuntimeState::new();
     assert_eq!(state.init_default(), Ok(()));
-    assert_eq!(state.storage.catalog.live_count(), 4);
+    assert_eq!(state.storage.catalog.live_count(), 5);
 
     let mut reply = ConsoleIpcReply::empty();
     let mut wire = [0u8; 96];
@@ -255,6 +255,11 @@ fn s2_storage_create_quarantine_restore_preview_and_watch_events() {
     let len = w.bytes_written();
 
     // 1. Ctrl+P preview performs 0 mutations and emits 0 watch events.
+    let initial_live = state.storage.catalog.live_count();
+    assert!(
+        initial_live >= 5,
+        "root + 3 collections + system/boot.manifest"
+    );
     let req_prev = build_req(
         &state,
         10,
@@ -264,14 +269,20 @@ fn s2_storage_create_quarantine_restore_preview_and_watch_events() {
     );
     assert!(state.handle_non_t2_request(&req_prev, admin_peer(), live_telem(), 30, &mut reply));
     assert!(first_chunk_str(&reply).contains("PREVIEW"));
-    assert_eq!(state.storage.catalog.live_count(), 4);
+    assert_eq!(state.storage.catalog.live_count(), initial_live);
     assert_eq!(state.storage.pending_watch_kind, 0);
 
-    // 2. Commit creates entry id=5 and queues EntryCreated watch event.
+    // 2. Commit creates `projects` and queues EntryCreated watch event.
     let req_create = build_req(&state, 11, OP_STORAGE_COLLECTION_CREATE, 0, &wire[..len]);
     assert!(state.handle_non_t2_request(&req_create, admin_peer(), live_telem(), 31, &mut reply));
-    assert!(first_chunk_str(&reply).contains("CREATED id=5"));
-    assert_eq!(state.storage.catalog.live_count(), 5);
+    let created_id = state
+        .storage
+        .catalog
+        .find_child_id_by_name(1, "projects")
+        .unwrap_or(0);
+    assert!(created_id >= 5);
+    assert!(first_chunk_str(&reply).contains("CREATED id="));
+    assert_eq!(state.storage.catalog.live_count(), initial_live + 1);
     assert_eq!(
         state.storage.pending_watch_kind,
         StorageWatchKind::EntryCreated as u8
@@ -309,10 +320,13 @@ fn s2_storage_create_quarantine_restore_preview_and_watch_events() {
     ));
     assert_eq!(reply.status, KernelErrorCode::Overrun.as_u16());
 
-    // 5. Quarantine delete (id=5) is reversible and queues EntryQuarantined -> EntryRestored.
+    // 5. Quarantine delete is reversible and queues EntryQuarantined -> EntryRestored.
     let mut del_w = [0u8; 32];
     let mut dw = IdlWireWriter::new(&mut del_w);
-    assert!(dw.write_scalar(1, IdlPrimitiveType::U64, 5).is_ok());
+    assert!(
+        dw.write_scalar(1, IdlPrimitiveType::U64, created_id)
+            .is_ok()
+    );
     let dlen = dw.bytes_written();
     let req_del = build_req(&state, 15, OP_STORAGE_DELETE, 0, &del_w[..dlen]);
     assert!(state.handle_non_t2_request(&req_del, admin_peer(), live_telem(), 35, &mut reply));
@@ -324,7 +338,10 @@ fn s2_storage_create_quarantine_restore_preview_and_watch_events() {
 
     let mut res_w = [0u8; 32];
     let mut rw = IdlWireWriter::new(&mut res_w);
-    assert!(rw.write_scalar(1, IdlPrimitiveType::U64, 5).is_ok());
+    assert!(
+        rw.write_scalar(1, IdlPrimitiveType::U64, created_id)
+            .is_ok()
+    );
     assert!(rw.write_scalar(2, IdlPrimitiveType::Bool, 1).is_ok());
     let rlen = rw.bytes_written();
     let req_res = build_req(&state, 16, OP_STORAGE_DELETE, 0, &res_w[..rlen]);

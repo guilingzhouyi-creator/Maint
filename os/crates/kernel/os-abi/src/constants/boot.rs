@@ -112,6 +112,10 @@ pub const KERN_USER_CONSOLE_SHM_VA: u64 = 0x0000_0080_0100_0000;
 /// Page 0 (`0x0000..0x1000`, Domain A: R0 RW | R1 RO | R2 RO).
 pub const KERN_CONSOLE_SHM_FAST_STATUS_OFF: usize = 128;
 pub const KERN_CONSOLE_SHM_LIVE_TELEM_OFF: usize = 256;
+/// Live Ring 0 process snapshot table (576 B @ Page 0 `512..1088`, R0 RW | R1 RO | R2 RO).
+pub const KERN_CONSOLE_SHM_PROC_TABLE_OFF: usize = 512;
+/// Structured offline/online rescue diagnostic ring (576 B @ Page 0 `1088..1664`, R0 RW | R1 RO | R2 RO).
+pub const KERN_CONSOLE_SHM_RESCUE_DIAG_OFF: usize = 1_088;
 /// Page 1 (`0x1000..0x2000`, Domain B: R0 RW | R1 RW | R2 UNMAPPED).
 pub const KERN_CONSOLE_SHM_PEER_OFF: usize = 4_096;
 pub const KERN_CONSOLE_SHM_UPCALL_RING_OFF: usize = 4_224;

@@ -147,9 +147,9 @@ pub fn append_color_stream_isolation_benchmarks(out: &mut Vec<MetricSample>) -> 
         },
     ));
 
-    // 89. Ring 2 CatalogProjectionView<32> read-only O(log N) lookup
-    let reg = IdlSchemaRegistry::<32>::with_builtins().map_err(|e| format!("reg: {e:?}"))?;
-    let mut view = os_abi::catalog_view::CatalogProjectionView::<32>::new();
+    // 89. Ring 2 CatalogProjectionView<48> read-only O(log N) lookup
+    let reg = IdlSchemaRegistry::<48>::with_builtins().map_err(|e| format!("reg: {e:?}"))?;
+    let mut view = os_abi::catalog_view::CatalogProjectionView::<48>::new();
     let _ = project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut view);
     out.push(measure_7_rounds(
         "catalog_projection_lookup",

@@ -3,13 +3,14 @@
 
 use os_abi::constants::{
     DOMAIN_NS, DOMAIN_STORAGE, IDL_EFFECT_DESTRUCTIVE, IDL_EFFECT_MUTATE_PERSISTENT,
-    IDL_EFFECT_WRITE_EPHEMERAL, IDL_PARAM_HAS_BOUNDS, IDL_PARAM_REQUIRED,
+    IDL_EFFECT_WRITE_EPHEMERAL, IDL_PARAM_HAS_BOUNDS, IDL_PARAM_REQUIRED, IDL_PARAM_SECRET_REDACT,
     IDL_VALUE_HINTS_POOL_BYTES, KERN_CAP_RIGHT_CONFIGURE, KERN_CAP_RIGHT_INVOKE,
     KERN_CAP_RIGHT_WRITE, OP_NS_STAT, OP_NS_WORKSPACE_ACTIVATE, OP_STORAGE_CACHE_PLAN,
     OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_DELETE, OP_STORAGE_DISK_FORMAT, OP_STORAGE_DISK_LIST,
     OP_STORAGE_DISK_PARTITIONS, OP_STORAGE_GROWTH_QUERY, OP_STORAGE_LIST, OP_STORAGE_MOUNT,
-    OP_STORAGE_POOL_INSPECT, OP_STORAGE_SNAPSHOT, OP_STORAGE_STAT, OP_STORAGE_UNMOUNT,
-    SVC_TIER_T1_REVERSIBLE, SVC_TIER_T2_ELEVATED,
+    OP_STORAGE_POOL_INSPECT, OP_STORAGE_READ, OP_STORAGE_RENAME, OP_STORAGE_SNAPSHOT,
+    OP_STORAGE_STAT, OP_STORAGE_UNMOUNT, OP_STORAGE_WRITE_NEW_VERSION, SVC_TIER_T1_REVERSIBLE,
+    SVC_TIER_T2_ELEVATED,
 };
 use os_abi::idl::{IdlParamSpec, IdlPrimitiveType as T, copy_fixed_ascii};
 use os_abi::native_bus::NativeOpKind;
@@ -18,8 +19,9 @@ use crate::core_services::{CoreDomainDescriptor, F_T1, F_T2, OpDef, ro};
 
 const REQ: u8 = IDL_PARAM_REQUIRED;
 const BND: u8 = IDL_PARAM_HAS_BOUNDS;
+const SEC: u8 = IDL_PARAM_SECRET_REDACT;
 
-const fn param_spec(
+pub(crate) const fn param_spec(
     field_id: u16,
     name: &str,
     prim_type: T,
@@ -57,7 +59,7 @@ const fn param_spec(
 
 pub(crate) const P_NAME: &[IdlParamSpec] = &[param_spec(1, "name", T::BoundedUtf8, REQ, 0, 48)];
 pub(crate) const P_APPROVAL: &[IdlParamSpec] =
-    &[param_spec(1, "approval-id", T::U64, 0, 1, u64::MAX)];
+    &[param_spec(1, "approval-id", T::U64, SEC, 1, u64::MAX)];
 pub(crate) const P_DEV_OPT: &[IdlParamSpec] = &[param_spec(1, "device-id", T::U16, BND, 1, 1024)];
 pub(crate) const P_JOB_CANCEL: &[IdlParamSpec] =
     &[param_spec(1, "job-id", T::U64, REQ | BND, 1, u64::MAX)];
@@ -138,7 +140,7 @@ const P_CACHE_PLAN: &[IdlParamSpec] = &[
 ];
 const P_DISK_FMT: &[IdlParamSpec] = &[
     param_spec(1, "device-id", T::U16, REQ | BND, 1, 1024),
-    param_spec(2, "approval-id", T::U64, 0, 1, u64::MAX),
+    param_spec(2, "approval-id", T::U64, SEC, 1, u64::MAX),
 ];
 const P_GROWTH: &[IdlParamSpec] = &[param_spec(
     1,
@@ -154,7 +156,7 @@ const P_MOUNT: &[IdlParamSpec] = &[
     param_spec(2, "target", T::BoundedUtf8, REQ, 0, 48),
     param_spec(3, "mode", T::BoundedUtf8, 0, 0, 16),
     param_spec(4, "expected-gen", T::U32, BND, 1, u32::MAX as u64),
-    param_spec(5, "approval-id", T::U64, 0, 1, u64::MAX),
+    param_spec(5, "approval-id", T::U64, SEC, 1, u64::MAX),
     param_spec(6, "lifetime", T::BoundedUtf8, 0, 0, 16),
 ];
 const P_UNMOUNT: &[IdlParamSpec] = &[param_spec(1, "target", T::BoundedUtf8, REQ, 0, 48)];
@@ -163,6 +165,7 @@ const P_STOR_LIST: &[IdlParamSpec] = &[
     param_spec(2, "cursor", T::U32, 0, 0, u32::MAX as u64),
     param_spec(3, "limit", T::U16, BND, 1, 24),
     param_spec(4, "purpose", T::U16, 0, 0, u16::MAX as u64),
+    param_spec(5, "include-self", T::Bool, 0, 0, 1),
 ];
 const P_STOR_STAT: &[IdlParamSpec] = &[
     param_spec(1, "entry-id", T::U64, BND, 1, u64::MAX),
@@ -178,6 +181,15 @@ const P_STOR_DELETE: &[IdlParamSpec] = &[
     param_spec(1, "entry-id", T::U64, REQ | BND, 2, u64::MAX),
     param_spec(2, "restore", T::Bool, 0, 0, 1),
 ];
+const P_STOR_RENAME: &[IdlParamSpec] = &[
+    param_spec(1, "entry-id", T::U64, REQ | BND, 2, u64::MAX),
+    param_spec(2, "name", T::BoundedUtf8, REQ, 0, 43),
+];
+const P_STOR_WRITE: &[IdlParamSpec] = &[
+    param_spec(1, "entry-id", T::U64, REQ | BND, 2, u64::MAX),
+    param_spec(2, "data", T::BoundedUtf8, REQ | SEC, 0, 200),
+];
+const P_STOR_READ: &[IdlParamSpec] = &[param_spec(1, "entry-id", T::U64, REQ | BND, 2, u64::MAX)];
 
 const fn t1_storage(
     name: &'static str,
@@ -265,6 +277,7 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             (2, "\x1FPagination cursor offset"),
             (3, "\x1FMax entries returned"),
             (4, "\x1FPurpose tag filter"),
+            (5, "true|false\x1FInclude parent entry itself"),
         ]),
         ro(
             "storage.stat",
@@ -278,6 +291,37 @@ pub const STORAGE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             (1, "\x1FCatalog entry ID (default 1)"),
             (2, "true|false\x1FInclude subtree totals"),
         ]),
+        ro(
+            "storage.object.read",
+            "Read and SHA-256 verify durable CoW object payload by entry ID",
+            DOMAIN_STORAGE,
+            OP_STORAGE_READ,
+            NativeOpKind::Read,
+            P_STOR_READ,
+        )
+        .with_hints(&[(1, "\x1FTarget object entry ID")]),
+        t1_storage(
+            "storage.object.write",
+            "Write new CoW object version to storage pool (T1; rw mount)",
+            OP_STORAGE_WRITE_NEW_VERSION,
+            KERN_CAP_RIGHT_WRITE,
+            P_STOR_WRITE,
+            &[
+                (1, "\x1FTarget object entry ID"),
+                (2, "\x1FUTF-8 payload to commit"),
+            ],
+        ),
+        t1_storage(
+            "storage.entry.rename",
+            "Rename a live catalog collection or object by entry ID (T1)",
+            OP_STORAGE_RENAME,
+            KERN_CAP_RIGHT_WRITE,
+            P_STOR_RENAME,
+            &[
+                (1, "\x1FTarget entry ID (root 1 protected)"),
+                (2, "\x1FNew UTF-8 entry name"),
+            ],
+        ),
         t1_storage(
             "storage.collection.create",
             "Create a typed collection or object in the storage catalog (T1)",

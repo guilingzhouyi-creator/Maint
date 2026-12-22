@@ -45,8 +45,12 @@ pub const fn access_badge_for_entry(entry: &CatalogProjectionEntry) -> (&'static
 /// Format compact `--flag* --opt` parameter signature for a projected catalog entry,
 /// collapsing overflow optional flags into `+N` so long multi-flag specs never clip mid-word.
 #[must_use]
-pub fn format_entry_params(entry: &CatalogProjectionEntry, dst: &mut [u8]) -> usize {
-    let params = entry.active_params();
+pub fn format_entry_params<const CAP: usize>(
+    catalog: &os_abi::catalog_view::CatalogProjectionView<CAP>,
+    entry: &CatalogProjectionEntry,
+    dst: &mut [u8],
+) -> usize {
+    let params = catalog.entry_params(entry);
     if params.is_empty() {
         return copy_ascii_at(dst, 0, "-");
     }

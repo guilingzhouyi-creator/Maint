@@ -115,6 +115,9 @@ impl ConsoleApp {
                     return (-1, redraw, false, false);
                 }
                 let mut saw_blocked = false;
+                if reply.receipt_id > 0 {
+                    self.console.bind_active_job_receipt(reply.receipt_id);
+                }
                 let chunk_n = usize::from(reply.chunk_count).min(reply.chunks.len());
                 for chunk in reply.chunks.iter().take(chunk_n) {
                     let plen = usize::from(chunk.header.payload_len).min(chunk.payload.len());

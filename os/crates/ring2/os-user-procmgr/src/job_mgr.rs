@@ -274,12 +274,24 @@ impl<const JOBS: usize, const SESSIONS: usize> UserProcessManager<JOBS, SESSIONS
         rec.started_tick = now_tick;
         rec.finished_tick = 0;
         rec.exit_code = 0;
+        rec.receipt_id = 0;
+        rec.completed_stages = 0;
         let lb = spec.label.as_bytes();
-        let ln = floor_char_boundary(lb, 32);
+        let ln = floor_char_boundary(lb, rec.label.len());
+        rec.label.fill(0);
         rec.label[..ln].copy_from_slice(&lb[..ln]);
         rec.label_len = ln as u8;
         self.total_spawned = self.total_spawned.saturating_add(1);
         Ok(job_id)
+    }
+
+    /// Attach Ring 1's `OperationReceiptLedger` `receipt_id` to an existing Ring 2 job.
+    pub fn bind_job_receipt(&mut self, job_id: u32, receipt_id: u64) {
+        if receipt_id != 0
+            && let Some(slot) = self.find_job_in_mask(self.occupied_mask, job_id)
+        {
+            self.jobs[slot].receipt_id = receipt_id;
+        }
     }
 
     /// Mark an active job finished (or failed) and release its session memory/concurrency quota.
@@ -304,6 +316,11 @@ impl<const JOBS: usize, const SESSIONS: usize> UserProcessManager<JOBS, SESSIONS
             UserJobState::Failed
         };
         rec.exit_code = exit_code;
+        rec.completed_stages = if exit_code == 0 {
+            rec.stage_count
+        } else {
+            rec.completed_stages
+        };
         rec.finished_tick = now_tick;
         self.sessions.release_job_quota_hint(
             usize::from(self.hot_session_slots[slot]),

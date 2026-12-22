@@ -14,8 +14,9 @@
 use os_abi::catalog_view::CatalogProjectionView;
 use os_abi::color_abi::{ClientPalette, ConsoleThemePreset, PAL_TOK_ERROR};
 use os_abi::constants::{
-    KERN_CAP_RIGHT_ALL, KEY_BACKSPACE, KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_F1, KEY_F2, KEY_LEFT,
-    KEY_MOD_CTRL, KEY_RIGHT, KEY_TAB, KEY_UP, SVC_TIER_MAX, UI_CONSOLE_CANCEL_MSG,
+    CONSOLE_CATALOG_CAP, KERN_CAP_RIGHT_ALL, KEY_BACKSPACE, KEY_DOWN, KEY_ENTER, KEY_ESC, KEY_F1,
+    KEY_F2, KEY_LEFT, KEY_MOD_CTRL, KEY_RIGHT, KEY_TAB, KEY_UP, SVC_TIER_MAX,
+    UI_CONSOLE_CANCEL_MSG,
 };
 use os_abi::display_abi::ScrollbarMetrics;
 use os_abi::error::KernelErrorCode;
@@ -45,7 +46,7 @@ pub struct InteractiveConsole<
     const ROWS: usize = DEFAULT_GRID_ROWS,
     const CELLS: usize = DEFAULT_GRID_CELLS,
 > {
-    pub catalog: BssSlotOption<CatalogProjectionView<32>>,
+    pub catalog: BssSlotOption<CatalogProjectionView<CONSOLE_CATALOG_CAP>>,
     pub user_procmgr: UserProcessManager<16, 4>,
     pub grid: TerminalGridSoA<COLS, ROWS, CELLS>,
     pub scrollback: ScrollbackRing,
@@ -100,7 +101,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         fb_height: u16,
         preset: ConsoleThemePreset,
         scope: UserSessionScope,
-        catalog: &CatalogProjectionView<32>,
+        catalog: &CatalogProjectionView<CONSOLE_CATALOG_CAP>,
     ) -> Result<(), KernelErrorCode> {
         scope.validate()?;
         self.theme = os_gfx_raster::client_palette_by_preset(preset);
@@ -139,7 +140,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         fb_height: u16,
         preset: ConsoleThemePreset,
         scope: UserSessionScope,
-        catalog: CatalogProjectionView<32>,
+        catalog: CatalogProjectionView<CONSOLE_CATALOG_CAP>,
     ) -> Result<(), KernelErrorCode> {
         self.init_in_place_ref(fb_width, fb_height, preset, scope, &catalog)
     }
@@ -149,7 +150,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         fb_height: u16,
         preset: ConsoleThemePreset,
         scope: UserSessionScope,
-        catalog: CatalogProjectionView<32>,
+        catalog: CatalogProjectionView<CONSOLE_CATALOG_CAP>,
     ) -> Result<Self, KernelErrorCode> {
         let mut this = Self::new_const();
         this.init_in_place_ref(fb_width, fb_height, preset, scope, &catalog)?;
@@ -160,7 +161,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     pub fn switch_session_ref(
         &mut self,
         scope: UserSessionScope,
-        catalog: &CatalogProjectionView<32>,
+        catalog: &CatalogProjectionView<CONSOLE_CATALOG_CAP>,
     ) -> Result<(), KernelErrorCode> {
         scope.validate()?;
         self.catalog.emplace_with(|dst| dst.copy_from_ref(catalog));
@@ -201,7 +202,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     pub fn switch_session(
         &mut self,
         scope: UserSessionScope,
-        catalog: CatalogProjectionView<32>,
+        catalog: CatalogProjectionView<CONSOLE_CATALOG_CAP>,
     ) -> Result<(), KernelErrorCode> {
         self.switch_session_ref(scope, &catalog)
     }

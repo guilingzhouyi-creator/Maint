@@ -35,7 +35,7 @@ pub enum ConsoleLoopEvent {
 
 /// Slim headless Ring 2 session loop driven solely by Ring 1-projected [`CatalogProjectionView`].
 pub struct HeadlessConsoleSession<const COLS: usize = 80, const ROWS: usize = 24> {
-    pub catalog: CatalogProjectionView<32>,
+    pub catalog: CatalogProjectionView,
     pub screen: ConsoleScreenModel<COLS, ROWS>,
     pub history: ConsoleHistory<16>,
     input_buf: [u8; MAX_CONSOLE_LINE_BYTES],
@@ -50,7 +50,7 @@ pub struct HeadlessConsoleSession<const COLS: usize = 80, const ROWS: usize = 24
 impl<const COLS: usize, const ROWS: usize> HeadlessConsoleSession<COLS, ROWS> {
     #[must_use]
     pub fn new(
-        catalog: CatalogProjectionView<32>,
+        catalog: CatalogProjectionView,
         principal_label: &str,
         principal_max_tier: u8,
         held_rights: u32,

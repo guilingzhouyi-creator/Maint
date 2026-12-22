@@ -1,8 +1,12 @@
 //! Strictly arch-neutral 7-opcode offline rescue session dispatcher over `RescueTransportPort`.
 
 use os_abi::codec::read_u32_le;
-use os_abi::constants::SVC_TAG_RESCUE_AUTH_OK;
+use os_abi::constants::{DOMAIN_RESCUE, SVC_TAG_RESCUE_AUTH_OK};
 use os_abi::error::KernelErrorCode;
+use os_abi::proc_snapshot::ProcessSnapshotEntry;
+use os_abi::rescue_diag::{
+    RescueDiagClass, RescueDiagnosticRecord, RescueErrorPayload, RescueHintCode, RescueLayer,
+};
 use os_abi::rescue_port::{RESCUE_MAX_FRAME_BYTES, RescueFrame, RescueOpcode, RescueTransportPort};
 
 use crate::auth::OfflineRescueAuth;
@@ -25,6 +29,12 @@ pub trait RescueBackendPort {
     fn export_evidence_digest(&self) -> [u8; 32];
     fn switch_boot_slot(&mut self, target_slot: u8) -> Result<(), KernelErrorCode>;
     fn recover_ownership(&mut self, owner_epoch: u64) -> Result<(), KernelErrorCode>;
+    fn read_diagnostics(&self, _out: &mut [RescueDiagnosticRecord]) -> usize {
+        0
+    }
+    fn dump_process_table(&self, _out: &mut [ProcessSnapshotEntry]) -> usize {
+        0
+    }
 }
 
 /// Architecture-neutral offline rescue protocol handler driving any `RescueTransportPort`.
@@ -170,6 +180,32 @@ impl<T: RescueTransportPort> RescueSession<T> {
                     Err(e) => self.send_error(req.seq, e).and(Err(e)),
                 }
             }
+            RescueOpcode::ReadDiagnostics => {
+                let mut recs = [RescueDiagnosticRecord::EMPTY; 7];
+                let count = backend.read_diagnostics(&mut recs).min(7);
+                let mut body = [0u8; 2 + 7 * 64];
+                body[0..2].copy_from_slice(&(count as u16).to_le_bytes());
+                for (i, rec) in recs.iter().take(count).enumerate() {
+                    let mut raw = [0u8; 64];
+                    rec.encode_bytes(&mut raw);
+                    let off = 2 + i * 64;
+                    body[off..off + 64].copy_from_slice(&raw);
+                }
+                self.send_ok(req.seq, &body[..2 + count * 64])
+            }
+            RescueOpcode::DumpProcessTable => {
+                let mut procs = [ProcessSnapshotEntry::EMPTY; 7];
+                let count = backend.dump_process_table(&mut procs).min(7);
+                let mut body = [0u8; 2 + 7 * 64];
+                body[0..2].copy_from_slice(&(count as u16).to_le_bytes());
+                for (i, proc_row) in procs.iter().take(count).enumerate() {
+                    let mut raw = [0u8; 64];
+                    proc_row.encode_bytes(&mut raw);
+                    let off = 2 + i * 64;
+                    body[off..off + 64].copy_from_slice(&raw);
+                }
+                self.send_ok(req.seq, &body[..2 + count * 64])
+            }
             RescueOpcode::ReplyOk | RescueOpcode::ReplyErr => {
                 self.send_error(req.seq, KernelErrorCode::InvalidRequest)?;
                 return Err(KernelErrorCode::InvalidRequest);
@@ -192,8 +228,28 @@ impl<T: RescueTransportPort> RescueSession<T> {
     }
 
     fn send_error(&mut self, seq: u32, err: KernelErrorCode) -> Result<(), KernelErrorCode> {
-        let frame =
-            RescueFrame::from_payload(seq, RescueOpcode::ReplyErr, &err.as_u16().to_le_bytes())?;
+        let (cls, hint) = match err {
+            KernelErrorCode::PermissionDenied => {
+                (RescueDiagClass::CapDenied, RescueHintCode::VerifyAuthToken)
+            }
+            KernelErrorCode::QuotaExceeded => (
+                RescueDiagClass::QuotaExceeded,
+                RescueHintCode::RaiseMemQuota,
+            ),
+            _ => (RescueDiagClass::ProtocolErr, RescueHintCode::InspectHealth),
+        };
+        let payload = RescueErrorPayload::from_error(
+            err,
+            RescueLayer::Ring1,
+            cls,
+            DOMAIN_RESCUE,
+            0,
+            seq,
+            seq,
+            hint,
+        )
+        .encode_le();
+        let frame = RescueFrame::from_payload(seq, RescueOpcode::ReplyErr, &payload)?;
         let mut wire = [0u8; RESCUE_MAX_FRAME_BYTES];
         let n = frame.encode_into(&mut wire)?;
         self.transport

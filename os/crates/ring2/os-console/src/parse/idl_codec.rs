@@ -40,6 +40,62 @@ impl ParsedIdlInvocation {
     }
 }
 
+/// Format a schema-redacted command summary (up to 96 B) preserving verb, normal `--flag val`
+/// pairs, and `|>` pipeline stages while masking `IDL_PARAM_SECRET_REDACT` / sensitive values.
+#[must_use]
+pub fn format_redacted_command_summary<const CAP: usize>(
+    line: &str,
+    catalog: &CatalogProjectionView<CAP>,
+    out: &mut [u8; 96],
+) -> usize {
+    use os_abi::ascii_fmt::copy_ascii_at;
+    use os_abi::constants::IDL_PARAM_SECRET_REDACT;
+    let bytes = line.as_bytes();
+    let mut cursor = 0usize;
+    let Some((v_off, v_bytes)) = next_token_span(bytes, &mut cursor) else {
+        return 0;
+    };
+    let verb = &line[v_off..v_off + v_bytes.len()];
+    let entry = catalog.lookup_by_name(verb);
+    let mut pos = copy_ascii_at(out, 0, verb);
+    let mut redact_next = false;
+    let mut in_pipe = false;
+    while let Some((off, tb)) = next_token_span(bytes, &mut cursor) {
+        let tok = &line[off..off + tb.len()];
+        if pos + 2 >= out.len() {
+            break;
+        }
+        pos = copy_ascii_at(out, pos, " ");
+        if tok == "|>" {
+            in_pipe = true;
+            redact_next = false;
+            pos = copy_ascii_at(out, pos, "|>");
+            continue;
+        }
+        if redact_next {
+            pos = copy_ascii_at(out, pos, "***");
+            redact_next = false;
+            continue;
+        }
+        if !in_pipe && tb.len() > 2 && tb[0] == b'-' && tb[1] == b'-' {
+            let fname = &tb[2..];
+            let schema_secret = entry.is_some_and(|e| {
+                catalog.entry_params(e).iter().any(|p| {
+                    p.name_bytes() == fname && (p.param_flags & IDL_PARAM_SECRET_REDACT) != 0
+                })
+            });
+            let name_secret = fname.eq_ignore_ascii_case(b"approval-id")
+                || fname.eq_ignore_ascii_case(b"token")
+                || fname.eq_ignore_ascii_case(b"secret")
+                || fname.eq_ignore_ascii_case(b"password")
+                || fname.eq_ignore_ascii_case(b"data");
+            redact_next = schema_secret || name_secret;
+        }
+        pos = copy_ascii_at(out, pos, tok);
+    }
+    pos
+}
+
 /// Full dynamic IDL command parser driven strictly by read-only [`CatalogProjectionView`]:
 /// validates verb, named `--param` flags, primitive types, numeric bounds, required params,
 /// and encodes directly into an 8-byte aligned [`IdlMessageHeader`] binary frame.
@@ -75,7 +131,7 @@ pub fn parse_idl_command<const CAP: usize>(
         });
     };
 
-    let params = contract.active_params();
+    let params = catalog.entry_params(contract);
     let mut seen_mask = 0u16;
     let mut writer = IdlWireWriter::new(wire_out);
 

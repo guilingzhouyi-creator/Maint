@@ -4,15 +4,16 @@
 use os_abi::ascii_fmt::{copy_ascii_at, write_hex_byte_upper, write_hex32_upper, write_u64_dec};
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_FIRMWARE, DOMAIN_GOV,
-    DOMAIN_IDL_REGISTRY, DOMAIN_NS, DOMAIN_PROCMGR, DOMAIN_STORAGE, IDL_CONTRACT_LOCAL_RING2,
-    IDL_CONTRACT_REQUIRES_APPROVAL, IDL_MSG_FLAG_REQUEST, IDL_PARAM_REQUIRED, OP_COMPOSITOR_STATS,
-    OP_CONSOLE_HELP, OP_CONSOLE_POWER_HALT, OP_CONSOLE_STATUS, OP_DEVMGR_PROBE, OP_DEVMGR_TREE,
-    OP_FW_TELEMETRY_READ, OP_GOV_INSPECT, OP_IDL_SCHEMA_INSPECT, OP_IDL_SCHEMA_LIST, OP_NS_STAT,
-    OP_NS_WORKSPACE_ACTIVATE, OP_PROCMGR_INSPECT, OP_PROCMGR_MEM_STATS, OP_PROCMGR_SCHED_STATS,
+    DOMAIN_IDL_REGISTRY, DOMAIN_MEMORY, DOMAIN_NS, DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED,
+    DOMAIN_STORAGE, IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_REQUIRES_APPROVAL, IDL_MSG_FLAG_REQUEST,
+    IDL_PARAM_REQUIRED, OP_COMPOSITOR_STATS, OP_CONSOLE_HELP, OP_CONSOLE_POWER_HALT,
+    OP_CONSOLE_STATUS, OP_DEVMGR_PROBE, OP_DEVMGR_TREE, OP_FW_TELEMETRY_READ, OP_GOV_INSPECT,
+    OP_IDL_SCHEMA_INSPECT, OP_IDL_SCHEMA_LIST, OP_NS_STAT, OP_NS_WORKSPACE_ACTIVATE,
+    OP_PROCMGR_INSPECT, OP_PROCMGR_MEM_STATS, OP_PROCMGR_SCHED_STATS, OP_RESCUE_DIAG,
     OP_STORAGE_CACHE_PLAN, OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_DELETE, OP_STORAGE_DISK_FORMAT,
     OP_STORAGE_DISK_LIST, OP_STORAGE_DISK_PARTITIONS, OP_STORAGE_GROWTH_QUERY, OP_STORAGE_LIST,
-    OP_STORAGE_MOUNT, OP_STORAGE_POOL_INSPECT, OP_STORAGE_SNAPSHOT, OP_STORAGE_STAT,
-    OP_STORAGE_UNMOUNT,
+    OP_STORAGE_MOUNT, OP_STORAGE_POOL_INSPECT, OP_STORAGE_READ, OP_STORAGE_RENAME,
+    OP_STORAGE_SNAPSHOT, OP_STORAGE_STAT, OP_STORAGE_UNMOUNT, OP_STORAGE_WRITE_NEW_VERSION,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{
@@ -27,14 +28,19 @@ use os_svc_bus::{
 /// Declarative route table for live Ring 0/Ring 1 telemetry queries (`provider_idx = 0`).
 pub const CORE_TELEMETRY_ROUTES: &[(u16, u32)] = &[
     (DOMAIN_CONSOLE, OP_CONSOLE_STATUS),
-    (DOMAIN_PROCMGR, OP_PROCMGR_SCHED_STATS),
-    (DOMAIN_PROCMGR, OP_PROCMGR_MEM_STATS),
-    (DOMAIN_PROCMGR, OP_PROCMGR_INSPECT),
+    (DOMAIN_SCHED, OP_PROCMGR_SCHED_STATS),
+    (DOMAIN_MEMORY, OP_PROCMGR_MEM_STATS),
     (DOMAIN_DEVMGR, OP_DEVMGR_PROBE),
     (DOMAIN_DEVMGR, OP_DEVMGR_TREE),
     (DOMAIN_FIRMWARE, OP_FW_TELEMETRY_READ),
     (DOMAIN_GOV, OP_GOV_INSPECT),
     (DOMAIN_COMPOSITOR, OP_COMPOSITOR_STATS),
+];
+
+/// Declarative route table for live process table & structured rescue diagnostics (`provider_idx = 3`).
+pub const CORE_PROC_RESCUE_ROUTES: &[(u16, u32)] = &[
+    (DOMAIN_PROCMGR, OP_PROCMGR_INSPECT),
+    (DOMAIN_RESCUE, OP_RESCUE_DIAG),
 ];
 
 /// Declarative route table for capability-scoped IDL catalog queries (`provider_idx = 1`).
@@ -53,6 +59,7 @@ pub const CORE_STORAGE_QUERY_ROUTES: &[(u16, u32)] = &[
     (DOMAIN_STORAGE, OP_STORAGE_CACHE_PLAN),
     (DOMAIN_STORAGE, OP_STORAGE_LIST),
     (DOMAIN_STORAGE, OP_STORAGE_STAT),
+    (DOMAIN_STORAGE, OP_STORAGE_READ),
     (DOMAIN_NS, OP_NS_STAT),
 ];
 
@@ -64,6 +71,8 @@ pub const CORE_HANDLER_ROUTES: &[(u16, u32, usize)] = &[
     (DOMAIN_STORAGE, OP_STORAGE_SNAPSHOT, 2),
     (DOMAIN_STORAGE, OP_STORAGE_COLLECTION_CREATE, 3),
     (DOMAIN_STORAGE, OP_STORAGE_DELETE, 3),
+    (DOMAIN_STORAGE, OP_STORAGE_RENAME, 3),
+    (DOMAIN_STORAGE, OP_STORAGE_WRITE_NEW_VERSION, 3),
 ];
 
 /// Declarative post-approval T2 action executor route table (`(domain_id, op_id, executor_idx)`).
@@ -106,7 +115,8 @@ const _: () = {
             if (flags & IDL_CONTRACT_LOCAL_RING2) == 0 {
                 let in_q = slice_has_route(CORE_TELEMETRY_ROUTES, dom, op)
                     || slice_has_route(CORE_CATALOG_ROUTES, dom, op)
-                    || slice_has_route(CORE_STORAGE_QUERY_ROUTES, dom, op);
+                    || slice_has_route(CORE_STORAGE_QUERY_ROUTES, dom, op)
+                    || slice_has_route(CORE_PROC_RESCUE_ROUTES, dom, op);
                 let in_h = idx_slice_has_route(CORE_HANDLER_ROUTES, dom, op);
                 let in_t2 = idx_slice_has_route(CORE_T2_ROUTES, dom, op);
                 assert!(in_q || in_h || in_t2, "unrouted core IDL operation");
@@ -132,6 +142,9 @@ pub fn register_core_query_routes<const CAP: usize>(
     }
     for &(dom, op) in CORE_STORAGE_QUERY_ROUTES {
         let _ = qreg.register(dom, op, 2)?;
+    }
+    for &(dom, op) in CORE_PROC_RESCUE_ROUTES {
+        let _ = qreg.register(dom, op, 3)?;
     }
     Ok(())
 }

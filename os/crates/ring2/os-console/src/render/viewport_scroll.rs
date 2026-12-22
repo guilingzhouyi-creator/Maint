@@ -93,6 +93,18 @@ pub enum ScrollbarVisibility {
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
 {
+    pub fn set_last_cmd_ok(&mut self, ok: bool) {
+        self.last_cmd_ok = ok;
+    }
+
+    pub fn update_fast_status(
+        &mut self,
+        seq: u32,
+        snap: os_abi::fast_status::KernelFastStatusSnapshot,
+    ) {
+        self.update_fast_status_with(seq, snap, &os_abi::locale_abi::EnglishDefaultLocale);
+    }
+
     #[must_use]
     pub const fn focus_generation(&self) -> u64 {
         self.focus_generation

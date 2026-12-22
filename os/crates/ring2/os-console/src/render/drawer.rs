@@ -280,7 +280,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             return;
         }
         let mut pbuf = [0u8; 40];
-        let plen = format_entry_params(&entry, &mut pbuf);
+        let plen = self
+            .catalog
+            .as_ref()
+            .map_or(0, |cat| format_entry_params(cat, &entry, &mut pbuf));
         let p_str = str_from_fixed(&pbuf, plen);
         if p_str != "-" && col + 22 < vc {
             write_fitted(&mut self.grid, draw_r, col, 20, p_str, PAL_TOK_PARAM, bg);

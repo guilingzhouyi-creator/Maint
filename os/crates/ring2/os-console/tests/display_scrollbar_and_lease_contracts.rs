@@ -25,10 +25,10 @@ use os_svc_compositor::CompositorEngine;
 
 const POISON_PX: u32 = 0xDEAD_BEEF;
 
-fn build_catalog() -> CatalogProjectionView<32> {
+fn build_catalog() -> CatalogProjectionView {
     let mut reg: IdlSchemaRegistry<40> = IdlSchemaRegistry::new();
     assert!(register_core_domain_services(&mut reg).is_ok());
-    let mut view = CatalogProjectionView::<32>::new();
+    let mut view = CatalogProjectionView::new();
     assert!(
         project_registry_to_view(&reg, SVC_TIER_MAX, KERN_CAP_RIGHT_ALL, u32::MAX, &mut view) > 0
     );

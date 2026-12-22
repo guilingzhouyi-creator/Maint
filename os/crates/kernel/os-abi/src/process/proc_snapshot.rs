@@ -1,0 +1,399 @@
+//! Zero-unsafe Domain A live kernel process table snapshot (`ProcessSnapshotEntry`,
+//! `KernelProcessTableSnapshot`, `#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
+//!
+//! Published lock-free by Ring 0 into Domain A Page 0 (`offset 512..1088`, 576 B, R0 RW | R1 RO | R2 RO)
+//! so `proc.list` and offline rescue (`RescueOpcode::DumpProcessTable`) inspect real live per-process
+//! PID, image name, ring, realm, state, committed pages, quota, and ticks with zero syscalls.
+
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use crate::constants::ABI_PAGE_BYTES;
+use crate::operation_abi::ProcessRealm;
+use crate::utf8::str_from_fixed;
+
+pub const PROC_SNAPSHOT_MAX_ENTRIES: usize = 8;
+
+/// Process scheduling/lifecycle state reported in [`ProcessSnapshotEntry`].
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ProcessSnapshotState {
+    #[default]
+    Empty = 0,
+    Running = 1,
+    Runnable = 2,
+    Blocked = 3,
+    Crashed = 4,
+    Quarantined = 5,
+}
+
+impl ProcessSnapshotState {
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Running,
+            2 => Self::Runnable,
+            3 => Self::Blocked,
+            4 => Self::Crashed,
+            5 => Self::Quarantined,
+            _ => Self::Empty,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Running => "running",
+            Self::Runnable => "runnable",
+            Self::Blocked => "blocked",
+            Self::Crashed => "crashed",
+            Self::Quarantined => "quarantined",
+        }
+    }
+}
+
+/// 64-byte cache-line-aligned per-process live kernel telemetry descriptor.
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessSnapshotEntry {
+    pub pid: u16,
+    pub asid: u16,
+    pub domain_id: u16,
+    pub ring: u8,
+    pub realm: u8,
+    pub state: u8,
+    pub sched_class: u8,
+    pub slot_idx: u8,
+    pub name_len: u8,
+    pub fault_count: u16,
+    pub reserved0: u16,
+    pub committed_pages: u32,
+    pub quota_pages: u32,
+    pub vtime_ticks: u64,
+    pub name: [u8; 24],
+    pub reserved1: u64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<ProcessSnapshotEntry>() == 64);
+    assert!(core::mem::align_of::<ProcessSnapshotEntry>() == 64);
+};
+
+impl Default for ProcessSnapshotEntry {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl ProcessSnapshotEntry {
+    pub const EMPTY: Self = Self {
+        pid: 0,
+        asid: 0,
+        domain_id: 0,
+        ring: 0,
+        realm: 0,
+        state: ProcessSnapshotState::Empty as u8,
+        sched_class: 0,
+        slot_idx: 0,
+        name_len: 0,
+        fault_count: 0,
+        reserved0: 0,
+        committed_pages: 0,
+        quota_pages: 0,
+        vtime_ticks: 0,
+        name: [0; 24],
+        reserved1: 0,
+    };
+
+    #[must_use]
+    pub fn with_name(mut self, name: &str) -> Self {
+        let b = name.as_bytes();
+        let n = b.len().min(self.name.len());
+        self.name = [0; 24];
+        self.name[..n].copy_from_slice(&b[..n]);
+        self.name_len = n as u8;
+        self
+    }
+
+    #[must_use]
+    pub fn name_str(&self) -> &str {
+        let n = usize::from(self.name_len).min(self.name.len());
+        str_from_fixed(&self.name, n)
+    }
+
+    #[must_use]
+    pub const fn state_enum(&self) -> ProcessSnapshotState {
+        ProcessSnapshotState::from_u8(self.state)
+    }
+
+    #[must_use]
+    pub const fn realm_label(&self) -> &'static str {
+        match ProcessRealm::from_u8(self.realm) {
+            Some(ProcessRealm::KernelCore) => "kernel",
+            Some(ProcessRealm::GovernanceControl) => "gov_ctrl",
+            Some(ProcessRealm::SystemDaemon) => "sys_daemon",
+            Some(ProcessRealm::DriverHost) => "driver",
+            Some(ProcessRealm::UserSession) => "user_sess",
+            Some(ProcessRealm::UserApplication) => "user_app",
+            None => "unknown",
+        }
+    }
+
+    #[must_use]
+    pub const fn ring_label(&self) -> &'static str {
+        match self.ring {
+            0 => "R0",
+            1 => "R1",
+            2 => "R2",
+            3 => "DR",
+            _ => "??",
+        }
+    }
+
+    #[must_use]
+    pub const fn committed_bytes(&self) -> u64 {
+        (self.committed_pages as u64).saturating_mul(ABI_PAGE_BYTES as u64)
+    }
+
+    #[must_use]
+    pub const fn to_words(&self) -> [u64; 8] {
+        let w0 = (self.pid as u64)
+            | ((self.asid as u64) << 16)
+            | ((self.domain_id as u64) << 32)
+            | ((self.ring as u64) << 48)
+            | ((self.realm as u64) << 56);
+        let w1 = (self.state as u64)
+            | ((self.sched_class as u64) << 8)
+            | ((self.slot_idx as u64) << 16)
+            | ((self.name_len as u64) << 24)
+            | ((self.fault_count as u64) << 32)
+            | ((self.reserved0 as u64) << 48);
+        let w2 = (self.committed_pages as u64) | ((self.quota_pages as u64) << 32);
+        let w3 = self.vtime_ticks;
+        let w4 = u64::from_le_bytes([
+            self.name[0],
+            self.name[1],
+            self.name[2],
+            self.name[3],
+            self.name[4],
+            self.name[5],
+            self.name[6],
+            self.name[7],
+        ]);
+        let w5 = u64::from_le_bytes([
+            self.name[8],
+            self.name[9],
+            self.name[10],
+            self.name[11],
+            self.name[12],
+            self.name[13],
+            self.name[14],
+            self.name[15],
+        ]);
+        let w6 = u64::from_le_bytes([
+            self.name[16],
+            self.name[17],
+            self.name[18],
+            self.name[19],
+            self.name[20],
+            self.name[21],
+            self.name[22],
+            self.name[23],
+        ]);
+        [w0, w1, w2, w3, w4, w5, w6, self.reserved1]
+    }
+
+    #[must_use]
+    pub const fn from_words(w: [u64; 8]) -> Self {
+        let b4 = w[4].to_le_bytes();
+        let b5 = w[5].to_le_bytes();
+        let b6 = w[6].to_le_bytes();
+        Self {
+            pid: (w[0] & 0xFFFF) as u16,
+            asid: ((w[0] >> 16) & 0xFFFF) as u16,
+            domain_id: ((w[0] >> 32) & 0xFFFF) as u16,
+            ring: ((w[0] >> 48) & 0xFF) as u8,
+            realm: ((w[0] >> 56) & 0xFF) as u8,
+            state: (w[1] & 0xFF) as u8,
+            sched_class: ((w[1] >> 8) & 0xFF) as u8,
+            slot_idx: ((w[1] >> 16) & 0xFF) as u8,
+            name_len: ((w[1] >> 24) & 0xFF) as u8,
+            fault_count: ((w[1] >> 32) & 0xFFFF) as u16,
+            reserved0: ((w[1] >> 48) & 0xFFFF) as u16,
+            committed_pages: (w[2] & 0xFFFF_FFFF) as u32,
+            quota_pages: ((w[2] >> 32) & 0xFFFF_FFFF) as u32,
+            vtime_ticks: w[3],
+            name: [
+                b4[0], b4[1], b4[2], b4[3], b4[4], b4[5], b4[6], b4[7], b5[0], b5[1], b5[2], b5[3],
+                b5[4], b5[5], b5[6], b5[7], b6[0], b6[1], b6[2], b6[3], b6[4], b6[5], b6[6], b6[7],
+            ],
+            reserved1: w[7],
+        }
+    }
+
+    pub fn encode_bytes(&self, out: &mut [u8; 64]) {
+        for (i, w) in self.to_words().iter().enumerate() {
+            out[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
+        }
+    }
+
+    #[must_use]
+    pub fn decode_bytes(raw: &[u8; 64]) -> Self {
+        let mut w = [0u64; 8];
+        for (i, slot) in w.iter_mut().enumerate() {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&raw[i * 8..i * 8 + 8]);
+            *slot = u64::from_le_bytes(b);
+        }
+        Self::from_words(w)
+    }
+}
+
+/// Consistent value copy returned by [`KernelProcessTableSnapshot::read_consistent`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProcessTableView {
+    pub seq: u32,
+    pub entry_count: u8,
+    pub active_slot: u8,
+    pub focused_slot: u8,
+    pub total_ticks: u64,
+    pub entries: [ProcessSnapshotEntry; PROC_SNAPSHOT_MAX_ENTRIES],
+}
+
+impl Default for ProcessTableView {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl ProcessTableView {
+    pub const EMPTY: Self = Self {
+        seq: 0,
+        entry_count: 0,
+        active_slot: 0,
+        focused_slot: 0,
+        total_ticks: 0,
+        entries: [ProcessSnapshotEntry::EMPTY; PROC_SNAPSHOT_MAX_ENTRIES],
+    };
+
+    #[must_use]
+    pub fn active_entries(&self) -> &[ProcessSnapshotEntry] {
+        let n = usize::from(self.entry_count).min(PROC_SNAPSHOT_MAX_ENTRIES);
+        &self.entries[..n]
+    }
+}
+
+#[repr(C, align(64))]
+struct AtomicSlot64 {
+    words: [AtomicU64; 8],
+}
+
+impl AtomicSlot64 {
+    const fn zero() -> Self {
+        Self {
+            words: [const { AtomicU64::new(0) }; 8],
+        }
+    }
+}
+
+/// 576-byte seqlock-protected Ring 0 -> Ring 1/2 live process snapshot block in Domain A Page 0.
+#[repr(C, align(64))]
+pub struct KernelProcessTableSnapshot {
+    seq: AtomicU32,
+    entry_count: AtomicU32,
+    active_slot: AtomicU32,
+    focused_slot: AtomicU32,
+    total_ticks: AtomicU64,
+    reserved: [AtomicU64; 5],
+    slots: [AtomicSlot64; PROC_SNAPSHOT_MAX_ENTRIES],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<KernelProcessTableSnapshot>() == 576);
+    assert!(core::mem::align_of::<KernelProcessTableSnapshot>() == 64);
+};
+
+impl Default for KernelProcessTableSnapshot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KernelProcessTableSnapshot {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            seq: AtomicU32::new(0),
+            entry_count: AtomicU32::new(0),
+            active_slot: AtomicU32::new(0),
+            focused_slot: AtomicU32::new(0),
+            total_ticks: AtomicU64::new(0),
+            reserved: [const { AtomicU64::new(0) }; 5],
+            slots: [const { AtomicSlot64::zero() }; PROC_SNAPSHOT_MAX_ENTRIES],
+        }
+    }
+
+    /// Ring 0 single-writer seqlock publication of live process rows.
+    pub fn publish(
+        &self,
+        active_slot: u8,
+        focused_slot: u8,
+        total_ticks: u64,
+        entries: &[ProcessSnapshotEntry],
+    ) {
+        let cur = self.seq.load(Ordering::Relaxed);
+        let odd = (cur & !1u32).wrapping_add(1);
+        self.seq.store(odd, Ordering::Release);
+        let n = entries.len().min(PROC_SNAPSHOT_MAX_ENTRIES);
+        self.entry_count.store(n as u32, Ordering::Relaxed);
+        self.active_slot
+            .store(u32::from(active_slot), Ordering::Relaxed);
+        self.focused_slot
+            .store(u32::from(focused_slot), Ordering::Relaxed);
+        self.total_ticks.store(total_ticks, Ordering::Relaxed);
+        for (idx, entry) in entries.iter().take(n).enumerate() {
+            let words = entry.to_words();
+            for (wi, &val) in words.iter().enumerate() {
+                self.slots[idx].words[wi].store(val, Ordering::Relaxed);
+            }
+        }
+        self.seq.store(odd.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Zero-syscall bounded seqlock reader usable from hardware-RO Ring 1/Ring 2 pages.
+    #[must_use]
+    pub fn read_consistent(&self) -> Option<ProcessTableView> {
+        for _ in 0..4 {
+            let s0 = self.seq.load(Ordering::Acquire);
+            if s0 == 0 || (s0 & 1) != 0 {
+                if s0 == 0 {
+                    return None;
+                }
+                core::hint::spin_loop();
+                continue;
+            }
+            let count =
+                (self.entry_count.load(Ordering::Relaxed) as usize).min(PROC_SNAPSHOT_MAX_ENTRIES);
+            let mut out = ProcessTableView {
+                seq: s0,
+                entry_count: count as u8,
+                active_slot: self.active_slot.load(Ordering::Relaxed) as u8,
+                focused_slot: self.focused_slot.load(Ordering::Relaxed) as u8,
+                total_ticks: self.total_ticks.load(Ordering::Relaxed),
+                entries: [ProcessSnapshotEntry::EMPTY; PROC_SNAPSHOT_MAX_ENTRIES],
+            };
+            for idx in 0..count {
+                let mut words = [0u64; 8];
+                for (wi, w) in words.iter_mut().enumerate() {
+                    *w = self.slots[idx].words[wi].load(Ordering::Relaxed);
+                }
+                out.entries[idx] = ProcessSnapshotEntry::from_words(words);
+            }
+            let s1 = self.seq.load(Ordering::Acquire);
+            if s0 == s1 {
+                return Some(out);
+            }
+        }
+        None
+    }
+}

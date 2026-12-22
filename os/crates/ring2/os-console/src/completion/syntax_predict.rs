@@ -156,7 +156,8 @@ pub fn highlight_input_line<const CAP: usize>(
         } else if tok.starts_with(b"--") {
             let fbytes = &tok[2..];
             let valid_param = active_contract.is_some_and(|c| {
-                c.active_params()
+                catalog
+                    .entry_params(c)
                     .iter()
                     .any(|p| p.name_bytes().starts_with(fbytes))
             });

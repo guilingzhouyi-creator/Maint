@@ -4,17 +4,17 @@
 
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_FIRMWARE, DOMAIN_GOV,
-    DOMAIN_IDL_REGISTRY, DOMAIN_PROCMGR, DOMAIN_USER_PROCMGR, IDL_CONTRACT_CANCELLABLE,
-    IDL_CONTRACT_IDEMPOTENT, IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_NEEDS_TELEMETRY,
-    IDL_CONTRACT_REQUIRES_APPROVAL, IDL_CONTRACT_REVERSIBLE, IDL_CONTRACT_SUPPORTS_PREVIEW,
-    IDL_EFFECT_DESTRUCTIVE, IDL_EFFECT_PRIVILEGED_POLICY, IDL_EFFECT_READ_ONLY,
-    IDL_EFFECT_WRITE_EPHEMERAL, IDL_MAX_PARAMS, KERN_CAP_RIGHT_CONFIGURE, KERN_CAP_RIGHT_INVOKE,
-    KERN_CAP_RIGHT_READ, KERN_OBJ_DEVICE, KERN_OBJ_DISPLAY_SURFACE, KERN_OBJ_ENDPOINT,
-    KERN_OBJ_GOV_ADMIN, KERN_OBJ_NAMESPACE, KERN_OBJ_TCB, OP_COMPOSITOR_STATS, OP_CONSOLE_CLEAR,
-    OP_CONSOLE_HELP, OP_CONSOLE_POWER_HALT, OP_CONSOLE_STATUS, OP_CONSOLE_THEME, OP_DEVMGR_PROBE,
-    OP_DEVMGR_TREE, OP_FW_TELEMETRY_READ, OP_GOV_INSPECT, OP_IDL_SCHEMA_INSPECT,
-    OP_IDL_SCHEMA_LIST, OP_PROCMGR_INSPECT, OP_PROCMGR_MEM_STATS, OP_PROCMGR_SCHED_STATS,
-    OP_USER_JOB_CANCEL, OP_USER_JOBS_LIST, SVC_TIER_T0_READ_ONLY, SVC_TIER_T2_ELEVATED,
+    DOMAIN_IDL_REGISTRY, DOMAIN_MEMORY, DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED,
+    DOMAIN_USER_PROCMGR, IDL_CONTRACT_CANCELLABLE, IDL_CONTRACT_IDEMPOTENT,
+    IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_NEEDS_TELEMETRY, IDL_CONTRACT_REQUIRES_APPROVAL,
+    IDL_CONTRACT_REVERSIBLE, IDL_CONTRACT_SUPPORTS_PREVIEW, IDL_EFFECT_DESTRUCTIVE,
+    IDL_EFFECT_PRIVILEGED_POLICY, IDL_EFFECT_READ_ONLY, IDL_EFFECT_WRITE_EPHEMERAL, IDL_MAX_PARAMS,
+    KERN_CAP_RIGHT_CONFIGURE, KERN_CAP_RIGHT_INVOKE, KERN_CAP_RIGHT_READ, KERN_OBJ_DEVICE,
+    KERN_OBJ_DISPLAY_SURFACE, KERN_OBJ_ENDPOINT, KERN_OBJ_GOV_ADMIN, KERN_OBJ_NAMESPACE,
+    KERN_OBJ_TCB, OP_COMPOSITOR_STATS, OP_CONSOLE_CLEAR, OP_CONSOLE_HELP, OP_CONSOLE_POWER_HALT,
+    OP_CONSOLE_STATUS, OP_CONSOLE_THEME, OP_DEVMGR_PROBE, OP_DEVMGR_TREE, OP_FW_TELEMETRY_READ,
+    OP_GOV_INSPECT, OP_IDL_SCHEMA_INSPECT, OP_IDL_SCHEMA_LIST, OP_USER_JOB_CANCEL,
+    OP_USER_JOBS_LIST, SVC_TIER_T0_READ_ONLY, SVC_TIER_T2_ELEVATED,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlEffectMask, IdlOpContract, IdlParamSpec, copy_fixed_ascii};
@@ -28,6 +28,9 @@ pub use crate::core_services_storage::{
 };
 use crate::core_services_storage::{
     P_APPROVAL, P_JOB_CANCEL, P_NAME, core_domain_base_offset, pack_value_hints,
+};
+pub use crate::core_services_sys::{
+    MEMORY_SERVICE_DESC, PROCMGR_SERVICE_DESC, RESCUE_SERVICE_DESC, SCHED_SERVICE_DESC,
 };
 
 /// Total count of standard core contracts self-registered across the 10 core domain descriptors.
@@ -85,8 +88,8 @@ impl OpDef {
         let value_hints_pool = pack_value_hints(params.split_at_mut(pcount).0, self.value_hints);
         let cap_kind = match self.domain_id {
             DOMAIN_COMPOSITOR => KERN_OBJ_DISPLAY_SURFACE,
-            DOMAIN_GOV => KERN_OBJ_GOV_ADMIN,
-            DOMAIN_PROCMGR | DOMAIN_USER_PROCMGR => KERN_OBJ_TCB,
+            DOMAIN_GOV | DOMAIN_RESCUE => KERN_OBJ_GOV_ADMIN,
+            DOMAIN_PROCMGR | DOMAIN_USER_PROCMGR | DOMAIN_MEMORY | DOMAIN_SCHED => KERN_OBJ_TCB,
             DOMAIN_CONSOLE | DOMAIN_IDL_REGISTRY => KERN_OBJ_ENDPOINT,
             os_abi::constants::DOMAIN_NS => KERN_OBJ_NAMESPACE,
             _ => KERN_OBJ_DEVICE,
@@ -391,37 +394,6 @@ pub const USER_PROCMGR_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor
     ],
 };
 
-pub const PROCMGR_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
-    domain_id: DOMAIN_PROCMGR,
-    service_name: "ring1.procmgr",
-    ops: &[
-        ro(
-            "mem.stats",
-            "Inspect Ring 0 private/shared memory commit and slab stats",
-            DOMAIN_PROCMGR,
-            OP_PROCMGR_MEM_STATS,
-            NativeOpKind::Read,
-            &[],
-        ),
-        ro(
-            "proc.list",
-            "Inspect active Ring 1 services, isolated drivers, and health",
-            DOMAIN_PROCMGR,
-            OP_PROCMGR_INSPECT,
-            NativeOpKind::Read,
-            &[],
-        ),
-        ro(
-            "sched.stats",
-            "Inspect Ring 0 CpuCoreScheduler and Ring 1 AsyncTaskScheduler",
-            DOMAIN_PROCMGR,
-            OP_PROCMGR_SCHED_STATS,
-            NativeOpKind::Read,
-            &[],
-        ),
-    ],
-};
-
 /// Default ordered list of core domain descriptors for manifest-driven boot registration.
 pub const CORE_DOMAIN_SERVICES: &[&CoreDomainDescriptor] = &[
     &COMPOSITOR_SERVICE_DESC,
@@ -432,6 +404,9 @@ pub const CORE_DOMAIN_SERVICES: &[&CoreDomainDescriptor] = &[
     &IDL_SERVICE_DESC,
     &USER_PROCMGR_SERVICE_DESC,
     &PROCMGR_SERVICE_DESC,
+    &MEMORY_SERVICE_DESC,
+    &SCHED_SERVICE_DESC,
+    &RESCUE_SERVICE_DESC,
     &NS_SERVICE_DESC,
     &STORAGE_SERVICE_DESC,
 ];

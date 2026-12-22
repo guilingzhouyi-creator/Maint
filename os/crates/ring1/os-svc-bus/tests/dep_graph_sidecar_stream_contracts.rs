@@ -25,7 +25,7 @@ use os_svc_bus::{
 
 #[test]
 fn builtins_include_mount_unmount_and_workspace_activate_with_projection() {
-    assert_eq!(CORE_DOMAIN_CONTRACT_COUNT, 32);
+    assert_eq!(CORE_DOMAIN_CONTRACT_COUNT, 36);
     let reg_res = IdlSchemaRegistry::<64>::with_builtins();
     assert!(reg_res.is_ok());
     let Ok(reg) = reg_res else {
@@ -45,7 +45,7 @@ fn builtins_include_mount_unmount_and_workspace_activate_with_projection() {
             .map(|c| c.operation_id),
         Some(OP_NS_WORKSPACE_ACTIVATE)
     );
-    let mut view = CatalogProjectionView::<32>::new();
+    let mut view = CatalogProjectionView::<48>::new();
     let attached = 1u32 << DOMAIN_STORAGE;
     let projected = project_registry_to_view(
         &reg,

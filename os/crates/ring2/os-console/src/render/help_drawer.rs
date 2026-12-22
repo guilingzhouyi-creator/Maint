@@ -24,14 +24,13 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             .split_ascii_whitespace()
             .next()
             .unwrap_or("");
-        let Some(entry) = self
-            .catalog
-            .as_ref()
-            .and_then(|cat| cat.lookup_by_name(verb))
-        else {
+        let Some(cat) = self.catalog.as_ref() else {
             return 1;
         };
-        (1 + entry.active_params().len().clamp(1, 5)).min(6)
+        let Some(entry) = cat.lookup_by_name(verb) else {
+            return 1;
+        };
+        (1 + cat.entry_params(entry).len().clamp(1, 5)).min(6)
     }
 
     pub(crate) fn paint_colored_flag_meta(
@@ -142,8 +141,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             );
         }
         let mut drawn = 1usize;
-        let params = entry.active_params();
-        if params.is_empty() {
+        let pcount = usize::from(entry.param_count).min(os_abi::constants::IDL_MAX_PARAMS);
+        if pcount == 0 {
             if base_row + 1 < row_end {
                 self.grid.clear_row(base_row + 1, PAL_BG);
                 let _ = self.grid.write_str_at(
@@ -157,10 +156,18 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             }
             return drawn;
         }
-        for spec in params {
+        for pidx in 0..pcount {
             if base_row + drawn >= row_end {
                 break;
             }
+            let Some(spec) = self
+                .catalog
+                .as_ref()
+                .and_then(|cat| cat.entry_params(&entry).get(pidx))
+                .copied()
+            else {
+                break;
+            };
             let row = base_row + drawn;
             self.grid.clear_row(row, PAL_BG);
             let mut fbuf = [0u8; 28];
@@ -194,8 +201,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             );
             let (mut cbuf, mut dbuf) = ([0u8; 40], [0u8; 64]);
             let (clen, dlen, is_choice) = if let Some(cat) = self.catalog.as_ref() {
-                let hints = cat.param_value_hints(&entry, spec);
-                let desc = cat.param_description(&entry, spec);
+                let hints = cat.param_value_hints(&entry, &spec);
+                let desc = cat.param_description(&entry, &spec);
                 let dl = copy_ascii_at(&mut dbuf, 0, desc);
                 if !hints.is_empty() {
                     (copy_ascii_at(&mut cbuf, 0, hints), dl, true)

@@ -33,6 +33,9 @@ impl SysdRuntimeState {
         upcalls_drained: 0,
         observed_l0_frames: 0,
         active_theme_id: 0,
+        proc_snapshot: os_abi::proc_snapshot::ProcessTableView::EMPTY,
+        rescue_diags: [os_abi::rescue_diag::RescueDiagnosticRecord::EMPTY; 8],
+        rescue_diag_count: 0,
     };
 
     /// Initialize an all-zero `.bss` `SysdRuntimeState` in-place (zero stack copy).

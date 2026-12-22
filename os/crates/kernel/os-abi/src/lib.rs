@@ -43,7 +43,8 @@ pub use ipc::{
 pub(crate) use process::init_proc_abi;
 pub use process::{
     addressing, arch_port, boot, boot_handoff, boot_info, cap_obj, fast_status, firmware_abi,
-    page_grant, procmgr_abi, rescue_port, syscall_abi, thread_abi, topology,
+    page_grant, proc_snapshot, procmgr_abi, rescue_diag, rescue_port, syscall_abi, thread_abi,
+    topology,
 };
 pub use storage::storage_fs_abi;
 pub use sync::{
@@ -208,9 +209,18 @@ pub use pointer_abi::{
 };
 pub use policy::{BudgetContextDesc, PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
 pub use policy_desc::{SVC_POLICY_DESC_BYTES, StaticPolicyDesc};
+pub use proc_snapshot::{
+    KernelProcessTableSnapshot, PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotEntry,
+    ProcessSnapshotState, ProcessTableView,
+};
 pub use procmgr_abi::{
     DeviceAdmissionReq, DeviceAdmissionVerdict, DomainTeardownHookPort, HeartbeatFrame,
     KernelLoopTelemetry, ManagedUnitKind, ProcControlPort, ProcExitNotify, ProcSpawnRequest,
+};
+pub use rescue_diag::{
+    RESCUE_DIAG_RING_SLOTS, RESCUE_ERR_PAYLOAD_BYTES, RESCUE_FLAG_QUARANTINED,
+    RESCUE_FLAG_RECOVERABLE, RESCUE_FLAG_RESTARTED, RescueDiagClass, RescueDiagnosticRecord,
+    RescueDiagnosticRing, RescueErrorPayload, RescueHintCode, RescueLayer,
 };
 pub use rescue_port::{
     RESCUE_FRAME_HEADER_BYTES, RESCUE_FRAME_TRAILER_BYTES, RESCUE_MAX_FRAME_BYTES,

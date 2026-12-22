@@ -413,6 +413,11 @@ pub fn prepare_idl_handoff(
     0
 }
 
+/// Return validated HHDM VA of the active ConsoleShmPortal (or `0` prior to bridge init).
+pub fn portal_hhdm_va() -> u64 {
+    bridge_mut().map_or(0, |st| st.facts.portal_hhdm_va)
+}
+
 /// Pump COM1 + PS/2 Set 1 keys into `InputRing` (does NOT fabricate IPC counters).
 #[inline(never)]
 pub fn pump_input_events() -> u64 {
