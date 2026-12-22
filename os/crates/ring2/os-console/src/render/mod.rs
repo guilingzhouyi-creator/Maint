@@ -6,6 +6,7 @@ pub mod prompt;
 pub mod screen_model;
 pub mod scrollback;
 pub mod table;
+pub mod table_layout;
 pub mod terminal_grid;
 pub mod viewport_band;
 pub mod viewport_scroll;

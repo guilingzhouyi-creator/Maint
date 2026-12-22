@@ -20,116 +20,7 @@ use os_abi::utf8::{copy_bytes_at, str_from_fixed};
 use crate::render::terminal_grid::TerminalGridSoA;
 use crate::session::interactive_console::InteractiveConsole;
 
-/// Two-pass zero-heap viewport column width allocator (`<= 8` columns).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ViewportColumnLayout {
-    pub col_count: usize,
-    pub widths: [usize; 8],
-    pub starts: [usize; 8],
-}
-
-impl ViewportColumnLayout {
-    /// Allocate widths across `viewport_cols` using natural column widths and elastic expansion/shrinking.
-    #[must_use]
-    pub fn compute(
-        viewport_cols: usize,
-        gap: usize,
-        min_w: &[usize],
-        nat_w: &[usize],
-        elastic_mask: u8,
-    ) -> Self {
-        let n = min_w.len().min(nat_w.len()).min(8);
-        let mut widths = [0usize; 8];
-        let mut starts = [0usize; 8];
-        if n == 0 {
-            return Self {
-                col_count: 0,
-                widths,
-                starts,
-            };
-        }
-        let total_gaps = gap.saturating_mul(n.saturating_sub(1));
-        let budget = viewport_cols.saturating_sub(total_gaps).max(n);
-        let mut used = 0usize;
-        for i in 0..n {
-            let w = nat_w[i].max(min_w[i]).max(2);
-            widths[i] = w;
-            used = used.saturating_add(w);
-        }
-        let effective_mask = if elastic_mask != 0 {
-            elastic_mask
-        } else {
-            1u8 << (n - 1)
-        };
-        if used < budget {
-            let mut rem = budget - used;
-            let mut e_cnt = 0usize;
-            for i in 0..n {
-                if (effective_mask & (1u8 << i)) != 0 {
-                    e_cnt += 1;
-                }
-            }
-            if let Some(share) = rem.checked_div(e_cnt) {
-                for (i, w) in widths.iter_mut().enumerate().take(n) {
-                    if (effective_mask & (1u8 << i)) != 0 {
-                        let add = if e_cnt == 1 { rem } else { share };
-                        *w = w.saturating_add(add);
-                        rem = rem.saturating_sub(add);
-                        e_cnt -= 1;
-                    }
-                }
-            }
-        } else if used > budget {
-            let mut over = used - budget;
-            // First shrink elastic columns down to their floor `min_w[i]`.
-            while over > 0 {
-                let mut best = None;
-                let mut best_slack = 0usize;
-                for i in 0..n {
-                    if (effective_mask & (1u8 << i)) != 0 {
-                        let slack = widths[i].saturating_sub(min_w[i].max(4));
-                        if slack > best_slack {
-                            best_slack = slack;
-                            best = Some(i);
-                        }
-                    }
-                }
-                let Some(idx) = best else {
-                    break;
-                };
-                let cut = over.min(best_slack);
-                widths[idx] -= cut;
-                over -= cut;
-            }
-            // If still over budget on narrow viewports, trim widest remaining columns to >= 4.
-            while over > 0 {
-                let mut best = None;
-                let mut best_w = 4usize;
-                for (i, &w) in widths.iter().enumerate().take(n) {
-                    if w > best_w {
-                        best_w = w;
-                        best = Some(i);
-                    }
-                }
-                let Some(idx) = best else {
-                    break;
-                };
-                widths[idx] -= 1;
-                over -= 1;
-            }
-        }
-        let mut cursor = 0usize;
-        for i in 0..n {
-            starts[i] = cursor;
-            cursor = cursor.saturating_add(widths[i]).saturating_add(gap);
-        }
-        Self {
-            col_count: n,
-            widths,
-            starts,
-        }
-    }
-}
+pub use crate::render::table_layout::ViewportColumnLayout;
 
 /// Semantic colored access badge replacing repetitive `STATE = exec` in `console.help` & `Tab` drawer.
 #[must_use]
@@ -350,10 +241,14 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         }
         let mut min_w = [4usize; 8];
         let mut nat_w = [4usize; 8];
+        let mut text_mask = 0u8;
         for (i, col_desc) in cols.iter().enumerate().take(n_cols) {
             let title_len = col_desc.title_str().chars().count();
             min_w[i] = usize::from(col_desc.min_width).max(title_len).max(4);
             nat_w[i] = min_w[i];
+            if col_desc.min_width >= 16 {
+                text_mask |= 1u8 << i;
+            }
         }
         let byte_style = self.active_byte_format;
         for r in 0..usize::from(table.row_count) {
@@ -361,39 +256,67 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
                 break;
             };
             for (i, cell) in cells.iter().enumerate().take(n_cols) {
+                if matches!(cell, IdlCell::Text(_, _)) {
+                    text_mask |= 1u8 << i;
+                }
                 let chars = cell_display_width(*cell, byte_style);
                 if chars > nat_w[i] {
                     nat_w[i] = chars;
                 }
             }
         }
-        // Keep 3-column KV tables visually compact instead of stretching VALUE across 45 blank cols.
-        let mut layout = ViewportColumnLayout::compute(
-            self.grid.visible_cols(),
-            2,
-            &min_w[..n_cols],
-            &nat_w[..n_cols],
-            if n_cols == 3 {
-                0b100
-            } else if n_cols >= 2 {
-                (1u8 << (n_cols - 1)) | (1u8 << (n_cols - 2))
+        let vc = self.grid.visible_cols();
+        let total_nat = nat_w[..n_cols].iter().sum::<usize>() + 2 * n_cols.saturating_sub(1);
+        let layout = if n_cols == 3 {
+            let w0 = nat_w[0].max(min_w[0]).saturating_add(4).min(34);
+            let w1 = nat_w[1].max(min_w[1]).saturating_add(4).min(40);
+            let s1 = w0 + 2;
+            let s2 = s1 + w1 + 2;
+            let w2 = vc.saturating_sub(s2).max(8);
+            ViewportColumnLayout {
+                col_count: 3,
+                widths: [w0, w1, w2, 0, 0, 0, 0, 0],
+                starts: [0, s1, s2, 0, 0, 0, 0, 0],
+            }
+        } else if total_nat >= vc {
+            let mask = if text_mask != 0 {
+                text_mask
             } else {
-                1u8
-            },
-        );
-        if n_cols == 3 {
-            let cap_mid = nat_w[1].max(min_w[1]).saturating_add(4).min(40);
-            layout.widths[0] = nat_w[0].max(min_w[0]).saturating_add(4).min(34);
-            layout.widths[1] = cap_mid;
-            layout.starts[0] = 0;
-            layout.starts[1] = layout.widths[0] + 2;
-            layout.starts[2] = layout.starts[1] + layout.widths[1] + 2;
-            layout.widths[2] = self
-                .grid
-                .visible_cols()
-                .saturating_sub(layout.starts[2])
-                .max(8);
-        }
+                1u8 << (n_cols - 1)
+            };
+            ViewportColumnLayout::compute(vc, 2, &min_w[..n_cols], &nat_w[..n_cols], mask)
+        } else {
+            let (mut widths, mut starts) = ([0usize; 8], [0usize; 8]);
+            let (mut rem, last) = (vc.saturating_sub(total_nat), n_cols - 1);
+            for i in 0..n_cols {
+                let add = if i < last {
+                    (if (text_mask & (1u8 << i)) != 0 { 3 } else { 2 }).min(rem)
+                } else {
+                    0
+                };
+                rem = rem.saturating_sub(add);
+                widths[i] = nat_w[i].saturating_add(add);
+            }
+            if (text_mask & (1u8 << last)) != 0
+                && (nat_w[last] >= 18
+                    || matches!(
+                        cols[last].title_str(),
+                        "SUMMARY" | "COMMAND" | "DETAILS" | "PATH" | "DOMAIN" | "MESSAGE"
+                    ))
+            {
+                widths[last] = widths[last].saturating_add(rem);
+            }
+            let mut cur = 0usize;
+            for i in 0..n_cols {
+                starts[i] = cur;
+                cur = cur.saturating_add(widths[i]).saturating_add(2);
+            }
+            ViewportColumnLayout {
+                col_count: n_cols,
+                widths,
+                starts,
+            }
+        };
 
         let hdr_row = self.newline_scrolled();
         for (i, col_desc) in cols.iter().enumerate().take(n_cols) {

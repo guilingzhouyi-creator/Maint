@@ -310,14 +310,6 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         grid.newline_with(PAL_BG, |evicted| scrollback.push_row(evicted, PAL_BG))
     }
 
-    /// Scroll the live grid up by one row, archiving the evicted top row into `self.scrollback`.
-    pub(crate) fn scroll_up_one_scrolled(&mut self) {
-        let Self {
-            grid, scrollback, ..
-        } = self;
-        grid.scroll_up_one_with(PAL_BG, |evicted| scrollback.push_row(evicted, PAL_BG));
-    }
-
     /// Scroll history viewport by `delta` lines with explicit tick for transient auto-hide.
     pub fn scroll_by_delta_at(&mut self, delta: i16, now_tick: u64) -> bool {
         let max_off = self.scrollback.len();
@@ -342,6 +334,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let clamped = offset.min(self.scrollback.len());
         if clamped == self.scroll_offset {
             return false;
+        }
+        if clamped > 0 && self.drawer_overlay_rows > 0 {
+            self.restore_drawer_overlay();
         }
         let was_scrolled = self.scroll_offset > 0;
         self.scroll_offset = clamped;

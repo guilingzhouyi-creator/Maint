@@ -17,11 +17,12 @@ use os_abi::console_shm::{
     REPLY_KIND_TYPED_TABLE,
 };
 use os_abi::constants::{
-    IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_NEEDS_TELEMETRY, KERN_CONSOLE_SHM_LOCALE_BYTES,
+    DOMAIN_STORAGE, IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_NEEDS_TELEMETRY,
+    IDL_CONTRACT_REQUIRES_APPROVAL, KERN_CONSOLE_SHM_LOCALE_BYTES, OP_STORAGE_MOUNT,
     UI_FB_MIN_HEIGHT_PX, UI_FB_MIN_WIDTH_PX, UI_GRID_DEFAULT_CELLS, UI_GRID_DEFAULT_COLS,
     UI_GRID_DEFAULT_ROWS,
 };
-use os_abi::display_abi::{ScrollbarDrawOp, ScrollbarMetrics};
+use os_abi::display_abi::{DirtyRect, ScrollbarDrawOp, ScrollbarMetrics};
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::{IdlFieldValue, IdlWireReader};
@@ -45,6 +46,8 @@ struct ConsoleApp {
     console: InteractiveConsole<UI_GRID_DEFAULT_COLS, UI_GRID_DEFAULT_ROWS, UI_GRID_DEFAULT_CELLS>,
     frame_sb: ScrollbarMetrics,
     frame_sb_op: ScrollbarDrawOp,
+    last_fb_w: u16,
+    last_fb_h: u16,
 }
 
 impl ConsoleApp {
@@ -52,6 +55,8 @@ impl ConsoleApp {
         console: InteractiveConsole::ZERO,
         frame_sb: ScrollbarMetrics::EMPTY,
         frame_sb_op: ScrollbarDrawOp::None,
+        last_fb_w: 0,
+        last_fb_h: 0,
     };
 
     fn dispatch_to_ring1(
@@ -241,7 +246,12 @@ impl Ring2AppCore for ConsoleApp {
         match self.console.feed_key_event(ev, now_tick) {
             ConsoleLoopEvent::IdlDispatched(inv) => {
                 self.console.end_input_batch();
-                if (inv.contract_flags & IDL_CONTRACT_LOCAL_RING2) == 0 {
+                let needs_pre_modal_flush = (inv.contract_flags & IDL_CONTRACT_LOCAL_RING2) == 0
+                    && !inv.is_preview()
+                    && ((inv.contract_flags & IDL_CONTRACT_REQUIRES_APPROVAL) != 0
+                        || (inv.header.domain_id == DOMAIN_STORAGE
+                            && inv.header.operation_id == OP_STORAGE_MOUNT));
+                if needs_pre_modal_flush {
                     host.flush_dirty_now(self, false);
                 }
                 self.dispatch_to_ring1(inv, host);
@@ -311,6 +321,8 @@ impl Ring2RenderSurface for ConsoleApp {
     }
 
     fn prepare_dirty_frame(&mut self, fb_width: u16, fb_height: u16, force_full: bool) -> bool {
+        self.last_fb_w = fb_width;
+        self.last_fb_h = fb_height;
         if force_full {
             self.console.grid.mark_all_dirty();
             let sb = self.console.compute_scrollbar_metrics(fb_width, fb_height);
@@ -336,6 +348,11 @@ impl Ring2RenderSurface for ConsoleApp {
     fn next_dirty_band(&self, after_y: u16, band_h: u16, fb_height: u16) -> Option<(u16, u16)> {
         self.console
             .next_dirty_band(after_y, band_h, fb_height, self.frame_sb_op)
+    }
+
+    fn dirty_covers_rect(&self, rect: DirtyRect) -> bool {
+        self.console
+            .dirty_covers_pixel_rect(rect, self.last_fb_w, self.last_fb_h)
     }
 
     fn rasterize_band(&self, ctx: &mut FrameBandContext<'_>) -> usize {

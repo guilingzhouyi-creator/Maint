@@ -143,6 +143,57 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.last_scrollbar = sb;
     }
 
+    /// Return `true` iff every pixel inside `rect` is guaranteed to be overwritten by the current
+    /// pending dirty rows (so a superseded single-rect deferred commit can be discarded safely).
+    #[must_use]
+    pub fn dirty_covers_pixel_rect(&self, rect: DirtyRect, fb_width: u16, fb_height: u16) -> bool {
+        if rect.is_empty() || self.scroll_offset > 0 || fb_width == 0 || fb_height == 0 {
+            return false;
+        }
+        let vc = self.grid.visible_cols();
+        let vr = self.grid.visible_rows();
+        let has_bar = self.grid.reserved_bottom_rows() >= 1;
+        let pad_x = viewport_pad_x(fb_width, vc, self.theme.pad_x_px);
+        let pad_y = self.theme.pad_y_px;
+        let gw = usize::from(UI_GLYPH_WIDTH_PX);
+        let rx0 = usize::from(rect.x);
+        let rx1 = rx0.saturating_add(usize::from(rect.width));
+        let ry0 = rect.y;
+        let ry1 = rect.y.saturating_add(rect.height);
+        let mut cov_top = u16::MAX;
+        let mut cov_bot = 0u16;
+        let dirty = self.grid.dirty_rows();
+        for r in 0..vr {
+            let (y0, y1, _) = viewport_row_y_bounds(r, vr, has_bar, pad_y, fb_height);
+            if y1 <= ry0 || y0 >= ry1 {
+                continue;
+            }
+            if !dirty.contains(r) {
+                return false;
+            }
+            let (px0, px1) = if self.grid.is_status_bar_row(r) {
+                (0usize, usize::from(fb_width))
+            } else {
+                let Some((c0, c1)) = self.grid.dirty_span(r) else {
+                    return false;
+                };
+                if c0 > c1 {
+                    return false;
+                }
+                (
+                    pad_x.saturating_add(usize::from(c0) * gw),
+                    pad_x.saturating_add((usize::from(c1) + 1) * gw),
+                )
+            };
+            if px0 > rx0 || px1 < rx1 {
+                return false;
+            }
+            cov_top = cov_top.min(y0);
+            cov_bot = cov_bot.max(y1);
+        }
+        cov_top <= ry0 && cov_bot >= ry1
+    }
+
     /// Rasterize dirty grid rows + optional scrollbar draw/erase into a Domain E band buffer.
     // ALLOW_REASON: bare-metal band rasterizer forwards scalar framebuffer geometry without heap wrappers.
     #[allow(clippy::too_many_arguments)]

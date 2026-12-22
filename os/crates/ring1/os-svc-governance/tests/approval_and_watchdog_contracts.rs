@@ -174,3 +174,24 @@ fn render_watchdog_escalates_l1_l2_l3_and_recovers_on_rerender() {
     wd.acknowledge_terminal_restart(&hb, 355);
     assert_eq!(wd.state(), RenderWatchdogState::Healthy);
 }
+
+#[test]
+fn render_watchdog_ignores_voluntary_idle_sleep_even_across_large_tsc_gaps() {
+    let hb = StreamRenderHeartbeat::new();
+    hb.pulse_loop(1_000_000, 0);
+    hb.record_commit(1_000_000, 1, 1, 1);
+    hb.set_idle_sleeping(true);
+
+    let mut wd = RenderLivenessWatchdog::new(RenderWatchdogConfig::DEFAULT_INTERACTIVE);
+    // Even after 100 billion TSC cycles (~50s), voluntary idle sleep with pending == 0 is Healthy.
+    let d_idle = wd.poll_heartbeat(&hb, 100_001_000_000);
+    assert_eq!(d_idle.state, RenderWatchdogState::Healthy);
+    assert_eq!(d_idle.action, RenderWatchdogAction::None);
+    assert_eq!(hb.requested_rerender_epoch(), 1);
+
+    // Once active (`idle_sleeping = false`) and genuinely frozen past L2 threshold, it escalates.
+    hb.set_idle_sleeping(false);
+    let d_frozen = wd.poll_heartbeat(&hb, 1_000_000 + 6_000_000_000);
+    assert_eq!(d_frozen.state, RenderWatchdogState::L2RerenderForced);
+    assert_eq!(d_frozen.action, RenderWatchdogAction::ForceFullRerender);
+}

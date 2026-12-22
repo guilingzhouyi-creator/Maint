@@ -268,7 +268,9 @@ pub struct StreamRenderHeartbeat {
     pub stall_flags: AtomicU16,
     /// Active Ring 2 client theme preset ID (`0` = boot header default) synced atomically to Ring 0/1.
     pub active_theme_preset: AtomicU32,
-    pub reserved: [u32; 5],
+    /// `1` while Ring 2 is voluntarily blocked inside `sys_wait_notify` (idle, not frozen).
+    pub idle_sleep_state: AtomicU32,
+    pub reserved: [u32; 4],
 }
 
 const _: () = {
@@ -295,8 +297,21 @@ impl StreamRenderHeartbeat {
             pending_stream_depth: AtomicU16::new(0),
             stall_flags: AtomicU16::new(0),
             active_theme_preset: AtomicU32::new(0),
-            reserved: [0; 5],
+            idle_sleep_state: AtomicU32::new(0),
+            reserved: [0; 4],
         }
+    }
+
+    #[inline(always)]
+    pub fn set_idle_sleeping(&self, sleeping: bool) {
+        self.idle_sleep_state
+            .store(u32::from(sleeping), Ordering::Release);
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn is_idle_sleeping(&self) -> bool {
+        self.idle_sleep_state.load(Ordering::Acquire) != 0
     }
 
     #[inline(always)]

@@ -137,7 +137,8 @@ impl RenderLivenessWatchdog {
 
         let loop_age = now_tick.saturating_sub(loop_tick);
         let commit_age = now_tick.saturating_sub(commit_tick.max(self.last_progress_tick));
-        let stalled_loop = loop_age >= self.cfg.l1_stall_ticks;
+        let stalled_loop =
+            !hb.is_idle_sleeping() && loop_tick > 0 && loop_age >= self.cfg.l1_stall_ticks;
         let stalled_stream = pending > 0 && commit_age >= self.cfg.l1_stall_ticks;
 
         if !stalled_loop && !stalled_stream {

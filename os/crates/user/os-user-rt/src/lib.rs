@@ -9,6 +9,7 @@
 
 pub mod app_rt;
 pub mod bss_slot;
+pub mod headless;
 pub mod idl_client;
 pub mod portal;
 pub mod storage;

@@ -72,6 +72,10 @@ pub struct InteractiveConsole<
     pub(crate) last_cmd_ok: bool,
     pub(crate) prompt_row: usize,
     pub(crate) listview_drawn_rows: u8,
+    pub(crate) drawer_upward: bool,
+    pub(crate) drawer_overlay_start: u16,
+    pub(crate) drawer_overlay_rows: u8,
+    pub(crate) saved_overlay_rows: [[os_abi::display_abi::PackedCell; COLS]; 6],
     pub(crate) active_workspace: [u8; 24],
     pub(crate) active_workspace_len: u8,
     pub(crate) last_fast_status_seq: u32,
@@ -174,6 +178,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.draft.clear();
         self.predict_mode = PredictionViewMode::Inline;
         self.listview_drawn_rows = 0;
+        self.drawer_upward = false;
+        self.drawer_overlay_start = 0;
+        self.drawer_overlay_rows = 0;
         self.history.clear();
         self.history_nav = None;
         self.scrollback.clear();

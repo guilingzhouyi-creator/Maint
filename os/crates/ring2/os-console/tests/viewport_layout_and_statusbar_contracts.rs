@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use os_abi::catalog_view::CatalogProjectionView;
 use os_abi::color_abi::{ConsoleThemePreset, PAL_LIST_SEL_BG};
-use os_abi::constants::{KERN_CAP_RIGHT_ALL, KEY_TAB, SVC_PRINCIPAL_HUMAN_CLI, SVC_TIER_MAX};
+use os_abi::constants::{
+    KERN_CAP_RIGHT_ALL, KEY_ESC, KEY_TAB, SVC_PRINCIPAL_HUMAN_CLI, SVC_TIER_MAX,
+};
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::{IdlCell, IdlColumnDesc, IdlResultTable};
 use os_abi::input_abi::{KeyAction, KeyCode, KeyEvent, KeyModifiers};
@@ -195,9 +197,25 @@ fn m3_viewport_help_ocap_prompt_enriched_tab_and_pinned_status_bar_zero_alloc() 
     );
     assert!(joined.contains("T0..T2"), "Prompt must show tier envelope");
 
-    // 3. Verify aligned `LIVE SYSTEM STATUS` header provenance & enriched Tab drawer.
-    assert!(joined.contains("LIVE SYSTEM STATUS") && joined.contains("[R1:d13] live"));
+    // 3. Verify enriched Tab drawer (rendered as upward overlay when near bottom) & restoration of
+    //    `LIVE SYSTEM STATUS` header provenance after closing the overlay with Esc.
     assert!(joined.contains("[T1:MUT]") || joined.contains("[T2:GATE]"));
+    let _ = c.feed_key_event(
+        KeyEvent::new(
+            KeyCode(KEY_ESC),
+            KeyAction::Press,
+            KeyModifiers(0),
+            0x1B,
+            1,
+            102,
+        ),
+        102,
+    );
+    let restored: String = (0..c.grid.visible_rows())
+        .map(|r| row_text(&c, r))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(restored.contains("LIVE SYSTEM STATUS") && restored.contains("[R1:d13] live"));
 
     // 4. Verify pinned bottom status bar at row `vr - 1` uses `PAL_LIST_SEL_BG` and survives 60 newlines!
     let bar_row = c.grid.visible_rows() - 1;

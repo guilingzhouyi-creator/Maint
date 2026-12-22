@@ -13,7 +13,7 @@ use os_abi::locale_abi::{
     EnglishDefaultLocale, LocaleCatalogPort, LocaleMessageId, MSG_ERR_DUPLICATE_FLAG,
     MSG_ERR_INVALID_SYNTAX, MSG_ERR_INVALID_VALUE, MSG_ERR_LINE_TOO_LONG, MSG_ERR_MISSING_FLAG,
     MSG_ERR_MISSING_VALUE, MSG_ERR_OUT_OF_RANGE, MSG_ERR_SHELL_META, MSG_ERR_TRAILING_ARGS,
-    MSG_ERR_UNKNOWN_FLAG, MSG_ERR_UNKNOWN_VERB, MSG_OVERFLOW_WARN, english_default_message,
+    MSG_ERR_UNKNOWN_FLAG, MSG_ERR_UNKNOWN_VERB, english_default_message,
 };
 use os_abi::utf8::str_from_fixed;
 
@@ -37,6 +37,9 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.scroll_offset = 0;
         self.scrollbar_vis = crate::render::viewport_scroll::ScrollbarVisibility::Hidden;
         self.listview_drawn_rows = 0;
+        self.drawer_upward = false;
+        self.drawer_overlay_start = 0;
+        self.drawer_overlay_rows = 0;
         let _ = self
             .grid
             .write_str_at(0, 0, UI_CONSOLE_HEADER_LINE, PAL_FG, PAL_BG);
@@ -65,15 +68,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.prompt_dirty = false;
         self.grid.cursor_visible = false;
         let r = self.prompt_row;
-        let prev_drawn = usize::from(self.listview_drawn_rows);
-        if prev_drawn > 0 {
-            let vr = self.grid.scroll_rows();
-            let mut i = 0usize;
-            while i < prev_drawn && r + 1 + i < vr {
-                self.grid.clear_row(r + 1 + i, PAL_BG);
-                i += 1;
-            }
-            self.listview_drawn_rows = 0;
+        if self.drawer_upward || self.drawer_overlay_rows > 0 {
+            self.restore_drawer_overlay();
+        } else {
+            self.clear_downward_drawer(r);
         }
         if self.theme.transient_prompt_enabled == 0 {
             return;
@@ -164,13 +162,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             }
         };
         let avail = vr.saturating_sub(self.prompt_row + 1);
-        if need_rows > avail && self.prompt_row > 1 {
-            let shift = (need_rows - avail).min(self.prompt_row - 1);
-            for _ in 0..shift {
-                self.scroll_up_one_scrolled();
-            }
-            self.prompt_row -= shift;
-        }
+        let use_upward = need_rows > avail && self.prompt_row >= 1;
 
         let r = self.prompt_row;
         self.grid
@@ -227,26 +219,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.grid.cursor_col = cur_col.min(self.grid.visible_cols().saturating_sub(1)) as u16;
         self.grid.cursor_visible = self.scroll_offset == 0;
 
-        let prev_drawn = usize::from(self.listview_drawn_rows);
-        let next_drawn = if self.draft.overflowed && r + 1 < vr {
-            let e = self.grid.write_str_at(
-                r + 1,
-                2,
-                english_default_message(MSG_OVERFLOW_WARN),
-                PAL_TOK_ERROR,
-                PAL_BG,
-            );
-            self.grid.clear_row_tail(r + 1, e, PAL_BG);
-            1
-        } else {
-            self.paint_active_drawer(r, vr)
-        };
-        let mut clear_i = next_drawn;
-        while clear_i < prev_drawn && r + 1 + clear_i < vr {
-            self.grid.clear_row(r + 1 + clear_i, PAL_BG);
-            clear_i += 1;
-        }
-        self.listview_drawn_rows = next_drawn as u8;
+        self.paint_prompt_drawer_overlay(r, vr, need_rows, use_upward);
     }
 
     #[cold]
