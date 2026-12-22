@@ -20,7 +20,6 @@ use os_abi::constants::{
     OP_NS_WORKSPACE_ACTIVATE, SVC_APPROVAL_DECISION_APPROVE, SVC_MATCH_BUS, SVC_MATCH_CLASS,
     SVC_MATCH_DEVICE, SVC_MATCH_VENDOR,
 };
-use os_abi::crypto::Sha256;
 use os_abi::device_abi::{DeviceDescV2, DriverClassId, DriverMatchRuleV2};
 use os_abi::display_abi::DirtyRectV2;
 use os_abi::error::KernelErrorCode;
@@ -91,10 +90,8 @@ fn stub_fast_crc32c(bytes: &[u8]) -> u32 {
     h
 }
 
-/// Deterministic O(1) SHA-256 stubs for structural Kani harnesses.
-fn stub_sha256_update(_hasher: &mut Sha256, _data: &[u8]) {}
-
-fn stub_sha256_finalize(_hasher: Sha256) -> [u8; 32] {
+/// Deterministic O(1) single-block SHA-256 stub for structural Kani harnesses.
+fn stub_sha256_one_block(_data: &[u8]) -> [u8; 32] {
     [
         0x13, 0x27, 0x3B, 0x4F, 0x51, 0x65, 0x79, 0x8D, 0x91, 0xA5, 0xB9, 0xCD, 0xD1, 0xE5, 0xF9,
         0x0D, 0x17, 0x2B, 0x3F, 0x53, 0x67, 0x7B, 0x8F, 0x93, 0xA7, 0xBB, 0xCF, 0xE3, 0xF7, 0x0B,
@@ -530,10 +527,8 @@ pub fn proof_receipt_ledger_per_target_monotonicity() {
 //     and tears down session-scoped mounts on terminal session exit.
 #[kani::proof]
 #[kani::unwind(8)]
-// ALLOW_REASON: Deterministic SHA-256 stub isolates mount generation/session-teardown state-machine invariants; real FIPS 180-4 SHA-256 is verified by golden vectors.
-#[kani::stub(os_abi::crypto::Sha256::update, stub_sha256_update)]
-// ALLOW_REASON: Paired deterministic SHA-256 finalize stub matching `stub_sha256_update` above.
-#[kani::stub(os_abi::crypto::Sha256::finalize, stub_sha256_finalize)]
+// ALLOW_REASON: Deterministic single-block SHA-256 stub isolates mount generation/session-teardown state-machine invariants; real FIPS 180-4 SHA-256 is verified by golden vectors.
+#[kani::stub(os_abi::crypto::sha256_one_block, stub_sha256_one_block)]
 pub fn proof_volume_mount_generation_drift_and_session_teardown() {
     let session_a: u32 = kani::any();
     let session_b: u32 = kani::any();
