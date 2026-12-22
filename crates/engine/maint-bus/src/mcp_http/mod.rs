@@ -269,7 +269,7 @@ pub(super) fn handle_mcp_http_post(
             let body = serde_json::to_string(&build_rpc_protocol_err(
                 req_id,
                 maint_protocol::strings::ERROR_CODE_MCP_HEADER_MISMATCH,
-                "MCP-Protocol-Version header disagrees with params._meta.protocolVersion",
+                "MCP-Protocol-Version header disagrees with params._meta[\"io.modelcontextprotocol/protocolVersion\"]",
                 &ctx,
             ))
             .unwrap_or_default()

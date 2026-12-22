@@ -6,6 +6,18 @@
 
 ## [Unreleased]
 
+## [5.1.1] - 2026-12-22
+
+### Fixed
+- `maint-protocol`、`maint-bus`、`maint-ops` 与 `maint-cli`：将严格无状态 MCP `2026-07-28` 线协议一步到位对齐官方终版规范（零旧字段兼容别名），原生直连 Magpie 等 `2026-07-28` 网关：
+  - `server/discover`：将非标 `protocolVersions` / `defaultProtocolVersion` / 顶层 `serverInfo` 替换为官方 `supportedVersions`、`resultType: "complete"`、顶层 `ttlMs`/`cacheScope` 与 `_meta["io.modelcontextprotocol/serverInfo"]`。
+  - 单请求元数据（`stateless.rs`）：`extract_mcp_request_meta` 严格读取官方命名空间键 `params._meta["io.modelcontextprotocol/{protocolVersion,clientCapabilities,clientInfo,extensions}"]` 与顶层 MRTR `params.{requestState,inputResponses}`。
+  - MRTR `input_required`：`handle_tools_call` 直接返回顶层 `input_required`（含 `inputRequests.confirm` `elicitation/create` 与 `requestState`），不再错误包裹在 `structuredContent` 内；`mrtr_confirm.rs` 校验官方 `params.inputResponses.confirm`（`action == "accept"` 且 `content.approve == true`）。
+  - 协议错误与订阅监听：将 `-32022` 错误载荷对齐为官方 `error.data.supported`，新增 `subscriptions/listen` 处理器返回 `notifications/subscriptions/acknowledged`（附 `_meta["io.modelcontextprotocol/subscriptionId"]`），并在 `verify-prod` 中强制断言 `supportedVersions` 与 `_meta["io.modelcontextprotocol/serverInfo"]`。
+
+### Added
+- `maint-dev` 与 `.github/workflows/`：新增 Magpie 风格 Harm-First 静态审校（`review_harm.rs`，`HARM001`–`HARM006`）、双面 PR 摘要（`pr_digest.rs`）、Head-SHA 锁定合入（`maint-dev git merge-pr`）、在线发布核验（`maint-dev release verify-live`）、安全 Fork 评论工作流 `pr-fork-commenter.yml`、`auto-release-tag.yml` 以及双语贡献者/子系统/经验索引（`docs/{contributors,lessons,subsystems/README}.{md,zh-CN.md}`）。
+
 ## [5.1.0] - 2026-12-20
 
 ### Added

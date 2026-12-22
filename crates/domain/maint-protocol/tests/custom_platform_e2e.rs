@@ -181,7 +181,7 @@ fn custom_non_win_non_posix_rust_os_runs_full_mcp_and_path_guards() {
                 "params":{
                     "name":"maint_observe",
                     "arguments":{},
-                    "_meta":{"protocolVersion": SUPPORTED_MCP_VERSIONS[0]}
+                    "_meta":{"io.modelcontextprotocol/protocolVersion": SUPPORTED_MCP_VERSIONS[0]}
                 }
             }),
             json!({"jsonrpc":"2.0","id":4,"method":"resources/read","params":{"uri":"maint://runtime/daemons"}}),
@@ -196,13 +196,13 @@ fn custom_non_win_non_posix_rust_os_runs_full_mcp_and_path_guards() {
     assert_eq!(responses.len(), 4);
     assert_eq!(
         responses[0]
-            .pointer("/result/defaultProtocolVersion")
+            .pointer("/result/supportedVersions/0")
             .and_then(Value::as_str),
         Some("2026-07-28")
     );
     assert_eq!(
         responses[0]
-            .pointer("/result/_meta/cacheScope")
+            .pointer("/result/cacheScope")
             .and_then(Value::as_str),
         Some("public")
     );

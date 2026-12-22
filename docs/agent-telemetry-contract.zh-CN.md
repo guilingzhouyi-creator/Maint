@@ -70,9 +70,9 @@
 - **6 个物理正交聚类工具（`maint_protocol::mcp_contract`）**：`maint_observe`、`maint_telemetry`、`maint_remediate`、`maint_storage_policy`、`maint_control_plane`、`maint_extensions`。
 
 - **严格无状态 `2026-07-28` 线协议规则**：
-  - **免握手服务发现**：仅支持 `SUPPORTED_MCP_VERSIONS = ["2026-07-28"]`。彻底移除有状态初始化握手、服务端会话 ID 表与 `DELETE /mcp`（已退役的握手与日志级别方法返回 `-32601`；`DELETE /mcp` 返回 `405`）。客户端调用 `server/discover`，并在每次请求的 `params._meta` 自描述 `protocolVersion`、`clientInfo`、`capabilities`、`extensions`、`requestState` 与 `logLevel`。
-  - **HTTP 路由请求头与错误码**：`POST /mcp` 强校验 `MCP-Protocol-Version`、`Mcp-Method` 与可选 `Mcp-Name`，返回 `-32020`（`E_MCP_HEADER_MISMATCH`）、`-32021`（`E_MCP_MISSING_CAPABILITY`）、`-32022`（`E_MCP_UNSUPPORTED_VERSION`，附带 `supportedVersions`）或 `-32004`（`E_NOT_FOUND`）。`cacheScope` 严格为 `"public"` 或 `"private"`（绝不输出 `"session"`）。
-  - **零重复载荷与多轮确认**：`tools/call` 的 `content[0].text` 仅放单行摘要（`<= 120 B`），完整强类型 JSON 仅放 `structuredContent`。响应标注 `resultType: "complete" | "task" | "input_required"`，支持 `tasks/update` 与 HMAC-SHA256 `requestState`（`mrtr_confirm.rs`）。
+  - **免握手服务发现**：仅支持 `SUPPORTED_MCP_VERSIONS = ["2026-07-28"]`。彻底移除有状态初始化握手、服务端会话 ID 表与 `DELETE /mcp`（已退役的握手与日志级别方法返回 `-32601`；`DELETE /mcp` 返回 `405`）。客户端调用 `server/discover`（返回 `supportedVersions`、`resultType: "complete"`、`ttlMs`、`cacheScope` 与 `_meta["io.modelcontextprotocol/serverInfo"]`），可按需发起 `subscriptions/listen`（回发 `notifications/subscriptions/acknowledged`），并在每次请求的 `params._meta` 中携带官方命名空间字段 `io.modelcontextprotocol/{protocolVersion,clientCapabilities,clientInfo,extensions}`。
+  - **HTTP 路由请求头与错误码**：`POST /mcp` 强校验 `MCP-Protocol-Version`、`Mcp-Method` 与可选 `Mcp-Name`，返回 `-32020`（`E_MCP_HEADER_MISMATCH`）、`-32021`（`E_MCP_MISSING_CAPABILITY`）、`-32022`（`E_MCP_UNSUPPORTED_VERSION`，附带 `supported`）或 `-32004`（`E_NOT_FOUND`）。`cacheScope` 严格为 `"public"` 或 `"private"`（绝不输出 `"session"`）。
+  - **零重复载荷与多轮确认**：`tools/call` 的 `content[0].text` 仅放单行摘要（`<= 120 B`），完整强类型 JSON 仅放 `structuredContent`。响应标注 `resultType: "complete" | "task" | "input_required"`（`input_required` 在顶层返回 `inputRequests.confirm` 与 `requestState`，续传通过 `params.requestState` 与 `params.inputResponses.confirm`），支持 `tasks/update` 与 HMAC-SHA256 `requestState`（`mrtr_confirm.rs`）。
   - **按策略裁剪强类型 `$defs` Schema**：零裸 `{"type":"object"}` 参数（`expose_mutations=false` 时 `maint_remediate` 仅暴露 `plan` 参数；`OpenBusReadOnly` 时 `maint_control_plane` 仅暴露 `config.domains`/`config.get`）。`LimitedStringWriter` 仅校验一次 UTF-8（`1 MiB` stdio 行上限、`1.5 MiB` 载荷上限）。
 
 ### 各 Profile 暴露工具列表（6 大正交聚类）

@@ -26,6 +26,14 @@ pub const MCP_HEADER_PROTOCOL_VERSION: &str = "MCP-Protocol-Version";
 pub const MCP_HEADER_METHOD: &str = "Mcp-Method";
 pub const MCP_HEADER_NAME: &str = "Mcp-Name";
 
+/// Official MCP `2026-07-28` namespaced `_meta` keys.
+pub const MCP_META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+pub const MCP_META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
+pub const MCP_META_CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
+pub const MCP_META_SERVER_INFO: &str = "io.modelcontextprotocol/serverInfo";
+pub const MCP_META_EXTENSIONS: &str = "io.modelcontextprotocol/extensions";
+pub const MCP_META_SUBSCRIPTION_ID: &str = "io.modelcontextprotocol/subscriptionId";
+
 /// MCP `2026-07-28` stateless cache scopes (`session` is forbidden).
 pub const CACHE_SCOPE_PUBLIC: &str = "public";
 pub const CACHE_SCOPE_PRIVATE: &str = "private";
@@ -60,7 +68,5 @@ pub const HINT_RPC_CANCELLED: &str = "Operation was cooperatively cancelled; ret
 pub const HINT_RPC_INTERNAL: &str = "Inspect runtime logs via `maint_telemetry(kind='logs')`.";
 pub const HINT_MCP_HEADER_MISMATCH: &str =
     "Send matching MCP-Protocol-Version, Mcp-Method, and Mcp-Name request headers.";
-pub const HINT_MCP_MISSING_CAPABILITY: &str =
-    "Declare required client capabilities in params._meta.capabilities on every request.";
-pub const HINT_MCP_UNSUPPORTED_VERSION: &str =
-    "Specify supported protocol version `2026-07-28` in MCP-Protocol-Version or params._meta.";
+pub const HINT_MCP_MISSING_CAPABILITY: &str = "Declare required client capabilities in params._meta[\"io.modelcontextprotocol/clientCapabilities\"] on every request.";
+pub const HINT_MCP_UNSUPPORTED_VERSION: &str = "Specify supported protocol version `2026-07-28` in MCP-Protocol-Version or params._meta[\"io.modelcontextprotocol/protocolVersion\"].";

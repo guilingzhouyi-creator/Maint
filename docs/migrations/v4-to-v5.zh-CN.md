@@ -107,8 +107,8 @@ maint --home <MAINT_HOME> config validate --format json
 | 维度 | `v4.x` 行为 | `v5.0.0` 严格无状态契约 |
 | :--- | :--- | :--- |
 | **会话握手** | `initialize`、`Mcp-Session-Id` 会话表、`DELETE /mcp` | 彻底移除（`initialize` 返回 `-32601`；`DELETE /mcp` 返回 `405`） |
-| **服务发现** | 依赖握手缓存能力 | 无状态 `server/discover`，返回 `protocolVersions`、`capabilities`、`extensions` 与 `stateless: true` |
-| **单请求元数据** | 进程全局会话能力与日志级别缓存 | 每次请求通过 `params._meta` 自描述 `protocolVersion`、`clientInfo`、`capabilities`、`extensions`、`requestState`、`logLevel` |
+| **服务发现** | 依赖握手缓存能力 | 无状态 `server/discover`，返回 `supportedVersions`、`resultType: "complete"`、`capabilities`、`extensions`、`_meta["io.modelcontextprotocol/serverInfo"]` 与 `stateless: true` |
+| **单请求元数据** | 进程全局会话能力与日志级别缓存 | 每次请求通过 `params._meta["io.modelcontextprotocol/{protocolVersion,clientCapabilities,clientInfo,extensions}"]` 与 `params.{requestState,inputResponses}` 自描述 |
 | **日志级别控制** | 有状态 `logging/setLevel` RPC | 彻底移除（`-32601`）；改为随请求传入 `params._meta.logLevel` |
 | **HTTP 路由请求头** | 可选 `MCP-Protocol-Version` | `POST /mcp` 强校验 `MCP-Protocol-Version`、`Mcp-Method` 与可选 `Mcp-Name` |
 | **协议错误码** | 通用 `-32600` / `-32602` | `-32020`（`E_MCP_HEADER_MISMATCH`）、`-32021`（`E_MCP_MISSING_CAPABILITY`）、`-32022`（`E_MCP_UNSUPPORTED_VERSION`）、`-32004`（`E_NOT_FOUND`） |

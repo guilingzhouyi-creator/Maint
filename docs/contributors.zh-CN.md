@@ -2,7 +2,7 @@
 
 > [English](contributors.md) · [简体中文](contributors.zh-CN.md) · [文档中心](README.zh-CN.md) · [贡献指南](../CONTRIBUTING.zh-CN.md) · [子系统索引](subsystems/README.zh-CN.md) · [复盘台账](lessons.zh-CN.md)
 >
-> 最后验证：2026-12-22（`v5.1.0`）
+> 最后验证：2026-12-22（`v5.1.1`）
 
 `Maint` 欢迎符合 [`LICENSE`](../LICENSE)（`MITNC-1.0`）条款的外部贡献。由于本仓同时承担双权限 Windows 维护内核与 AI Agent 控制平面职责，且由人类与 Agent 协同审查，所有 PR 在本地执行或深度审查前均须通过 **Harm-First 前置静态筛查**。
 

@@ -164,7 +164,12 @@ impl McpBackendEngine for McpControlBackend<'_> {
                 "instructions".to_owned(),
                 json!("Maint exposes stateless host telemetry, audits, remediation planning, and optional safe mutations. All mutating tools default to dryRun=true and require explicit dryRun=false + approve=true (or stateless MRTR elicitation confirmation) to modify host state."),
             );
-            if let Some(si) = obj.get_mut("serverInfo").and_then(Value::as_object_mut) {
+            if let Some(si) = obj
+                .get_mut("_meta")
+                .and_then(Value::as_object_mut)
+                .and_then(|m| m.get_mut(maint_protocol::strings::MCP_META_SERVER_INFO))
+                .and_then(Value::as_object_mut)
+            {
                 si.insert("title".to_owned(), json!("Maint Host Governance Kernel"));
                 si.insert(
                     "_meta".to_owned(),
@@ -223,9 +228,13 @@ impl McpBackendEngine for McpControlBackend<'_> {
         args: &Value,
     ) -> McpToolCallResult {
         if let Some(token) = meta.request_state.as_deref() {
-            let confirmed_args =
-                mrtr_confirm::verify_and_apply_mrtr(self.out_dir, token, name, args)
-                    .map_err(|(code, msg)| McpToolCallErr::Protocol(code, msg))?;
+            let confirmed_args = mrtr_confirm::verify_and_apply_mrtr(
+                self.out_dir,
+                token,
+                &meta.input_responses,
+                name,
+            )
+            .map_err(|(code, msg)| McpToolCallErr::Protocol(code, msg))?;
             return self.call_tool_with_ctx(exec_ctx, name, &confirmed_args);
         }
 

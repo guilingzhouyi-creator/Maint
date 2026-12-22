@@ -421,7 +421,12 @@ mod tests {
 
         // Verify -32021 missing capability enforcement via stateless meta check & CORS OPTIONS
         let meta = maint_protocol::extract_mcp_request_meta(&serde_json::json!({
-            "params": { "_meta": { "protocolVersion": "2026-07-28", "capabilities": {} } }
+            "params": {
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {}
+                }
+            }
         }));
         assert_eq!(
             maint_protocol::require_client_capability(&meta, "elicitation.form")
