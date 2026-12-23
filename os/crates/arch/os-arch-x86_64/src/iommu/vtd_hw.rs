@@ -51,7 +51,7 @@ pub struct VtdHwController {
     hhdm_offset: u64,
     drhd_va: u64,
     iotlb_reg_off: usize,
-    aw: VtdAddressWidth,
+    aw_is_48: bool,
     root_table_phys: u64,
     domains: [DomainSlptSlot; MAX_DOMAINS],
     enabled: bool,
@@ -85,53 +85,61 @@ fn vtd_mmio_write(drhd_va: u64, off: usize, val: u64, is_64: bool) {
 }
 
 #[cold]
-fn slpt_ptr(
-    hhdm_offset: u64,
-    table_phys: u64,
-    qword_idx: usize,
-) -> Result<*mut u64, KernelErrorCode> {
-    if qword_idx >= 512 {
+fn slpt_ptr(hhdm: u64, table_phys: u64, idx: usize) -> Result<*mut u64, KernelErrorCode> {
+    if idx >= 512 {
         return Err(KernelErrorCode::InvalidField);
     }
-    let addr = phys_to_hhdm(hhdm_offset, table_phys)?
-        .checked_add((qword_idx as u64) * 8)
+    let addr = phys_to_hhdm(hhdm, table_phys)?
+        .checked_add((idx as u64) * 8)
         .ok_or(KernelErrorCode::InternalCorruption)?;
     Ok(addr as *mut u64)
 }
 
 #[cold]
 #[inline(never)]
-fn slpt_read_u64(hhdm: u64, table_phys: u64, qword_idx: usize) -> Result<u64, KernelErrorCode> {
-    let ptr = slpt_ptr(hhdm, table_phys, qword_idx)?;
+fn slpt_read_u64(hhdm: u64, table_phys: u64, idx: usize) -> Result<u64, KernelErrorCode> {
+    let ptr = slpt_ptr(hhdm, table_phys, idx)?;
     // SAFETY: `table_phys` is a validated 4 KiB physical VT-d table frame mapped via HHDM.
     Ok(unsafe { core::ptr::read_volatile(ptr) })
 }
 
 #[cold]
 #[inline(never)]
-fn slpt_write_u64(
-    hhdm: u64,
-    table_phys: u64,
-    qword_idx: usize,
-    val: u64,
-) -> Result<(), KernelErrorCode> {
-    let ptr = slpt_ptr(hhdm, table_phys, qword_idx)?;
+fn slpt_write_u64(hhdm: u64, table_phys: u64, idx: usize, val: u64) -> Result<(), KernelErrorCode> {
+    let ptr = slpt_ptr(hhdm, table_phys, idx)?;
     // SAFETY: `table_phys` is a validated 4 KiB physical VT-d table frame mapped via HHDM.
     unsafe { core::ptr::write_volatile(ptr, val) };
     Ok(())
 }
 
 impl VtdHwController {
-    /// Probe a live ACPI DMAR DRHD unit via UC HHDM and allocate its empty default-deny Root Table.
+    /// All-zero `.bss` initializer (`0 B` `.data`); call [`Self::init_from_drhd_in_place`] before use.
+    #[must_use]
+    pub const fn new_zeroed() -> Self {
+        const EMPTY_SLOT: DomainSlptSlot = DomainSlptSlot {
+            domain_id: 0,
+            slpt_root_phys: 0,
+        };
+        Self {
+            hhdm_offset: 0,
+            drhd_va: 0,
+            iotlb_reg_off: 0,
+            aw_is_48: false,
+            root_table_phys: 0,
+            domains: [EMPTY_SLOT; MAX_DOMAINS],
+            enabled: false,
+            iotlb_flushes: 0,
+        }
+    }
+
+    /// Probe a live ACPI DMAR DRHD unit in place (zero 192 B stack copy).
     #[cold]
-    pub fn init_from_drhd<F>(
+    pub fn init_from_drhd_in_place<F: FnMut() -> Result<FrameId, KernelErrorCode>>(
+        &mut self,
         hhdm_offset: u64,
         drhd_reg_base_phys: u64,
         alloc_frame: &mut F,
-    ) -> Result<Self, KernelErrorCode>
-    where
-        F: FnMut() -> Result<FrameId, KernelErrorCode>,
-    {
+    ) -> Result<(), KernelErrorCode> {
         if hhdm_offset == 0
             || !hhdm_offset.is_multiple_of(PAGE_BYTES)
             || drhd_reg_base_phys == 0
@@ -146,40 +154,49 @@ impl VtdHwController {
             return Err(KernelErrorCode::Unsupported);
         }
         let sagaw = (cap >> 8) & 0x1F;
-        let aw = if (sagaw & (1 << 2)) != 0 {
-            VtdAddressWidth::Bits48Level4
+        let aw_is_48 = if (sagaw & (1 << 2)) != 0 {
+            true
         } else if (sagaw & (1 << 1)) != 0 {
-            VtdAddressWidth::Bits39Level3
+            false
         } else {
             return Err(KernelErrorCode::Unsupported);
         };
-        let iro = ((ecap >> 8) & 0x3FF) as usize;
-        let iotlb_reg_off = iro
-            .checked_mul(16)
-            .and_then(|v| v.checked_add(0x08))
-            .ok_or(KernelErrorCode::InternalCorruption)?;
+        let iotlb_reg_off = (((ecap >> 8) & 0x3FF) as usize) * 16 + 0x08;
         if iotlb_reg_off + 8 > PAGE_BYTES as usize {
             return Err(KernelErrorCode::Unsupported);
         }
-
         let root_frame = alloc_frame()?;
         zero_frame(hhdm_offset, root_frame)?;
+        *self = Self::new_zeroed();
+        (
+            self.hhdm_offset,
+            self.drhd_va,
+            self.iotlb_reg_off,
+            self.aw_is_48,
+        ) = (hhdm_offset, drhd_va, iotlb_reg_off, aw_is_48);
+        self.root_table_phys = root_frame.0;
+        Ok(())
+    }
 
-        Ok(Self {
-            hhdm_offset,
-            drhd_va,
-            iotlb_reg_off,
-            aw,
-            root_table_phys: root_frame.0,
-            domains: [DomainSlptSlot::default(); MAX_DOMAINS],
-            enabled: false,
-            iotlb_flushes: 0,
-        })
+    /// Probe a live ACPI DMAR DRHD unit via UC HHDM and allocate its empty default-deny Root Table.
+    #[cold]
+    pub fn init_from_drhd<F: FnMut() -> Result<FrameId, KernelErrorCode>>(
+        hhdm_offset: u64,
+        drhd_reg_base_phys: u64,
+        alloc_frame: &mut F,
+    ) -> Result<Self, KernelErrorCode> {
+        let mut ctrl = Self::new_zeroed();
+        ctrl.init_from_drhd_in_place(hhdm_offset, drhd_reg_base_phys, alloc_frame)?;
+        Ok(ctrl)
     }
 
     #[must_use]
     pub const fn address_width(&self) -> VtdAddressWidth {
-        self.aw
+        if self.aw_is_48 {
+            VtdAddressWidth::Bits48Level4
+        } else {
+            VtdAddressWidth::Bits39Level3
+        }
     }
     #[must_use]
     pub const fn is_enabled(&self) -> bool {
@@ -229,20 +246,14 @@ impl VtdHwController {
 
     /// Attach a PCIe `(bus, dev, func)` BDF exclusively to `domain_id`'s Second-Level Page Table.
     #[cold]
-    pub fn attach_bdf_domain<F>(
+    pub fn attach_bdf_domain<F: FnMut() -> Result<FrameId, KernelErrorCode>>(
         &mut self,
         bdf: u16,
         domain_id: u16,
         alloc_frame: &mut F,
-    ) -> Result<(), KernelErrorCode>
-    where
-        F: FnMut() -> Result<FrameId, KernelErrorCode>,
-    {
+    ) -> Result<(), KernelErrorCode> {
         let slpt_root_phys = self.find_or_alloc_domain_slpt(domain_id, Some(alloc_frame))?;
-        let bus = usize::from((bdf >> 8) & 0xFF);
-        let devfn = usize::from(bdf & 0xFF);
-
-        // Root table has 256 16-byte entries -> 2 qwords per bus.
+        let (bus, devfn) = (usize::from((bdf >> 8) & 0xFF), usize::from(bdf & 0xFF));
         let root_lo = slpt_read_u64(self.hhdm_offset, self.root_table_phys, bus * 2)?;
         let ctx_phys = if (root_lo & 1) != 0 {
             root_lo & VTD_ADDR_MASK
@@ -258,13 +269,10 @@ impl VtdHwController {
             )?;
             ctx_frame.0
         };
-
-        // Context table has 256 16-byte entries -> 2 qwords per devfn.
-        let ctx_lo = (slpt_root_phys & VTD_ADDR_MASK) | 1; // Present=1, T=00 (multi-level)
-        let ctx_hi = (u64::from(domain_id) << 8) | u64::from(self.aw as u8);
+        let ctx_lo = (slpt_root_phys & VTD_ADDR_MASK) | 1;
+        let ctx_hi = (u64::from(domain_id) << 8) | u64::from(self.address_width() as u8);
         slpt_write_u64(self.hhdm_offset, ctx_phys, devfn * 2 + 1, ctx_hi)?;
         slpt_write_u64(self.hhdm_offset, ctx_phys, devfn * 2, ctx_lo)?;
-
         if self.enabled {
             self.invalidate_global_context_and_iotlb()?;
         }
@@ -301,7 +309,7 @@ impl VtdHwController {
         if domain_id == 0
             || iova == 0
             || !iova.is_multiple_of(PAGE_BYTES)
-            || iova >= self.aw.max_iova_excl()
+            || iova >= self.address_width().max_iova_excl()
         {
             return Err(KernelErrorCode::InvalidField);
         }
@@ -309,10 +317,7 @@ impl VtdHwController {
             Some(ref mut af) => self.find_or_alloc_domain_slpt(domain_id, Some(*af)),
             None => self.find_or_alloc_domain_slpt(domain_id, None),
         }?;
-        let mut sh = match self.aw {
-            VtdAddressWidth::Bits48Level4 => 39u8,
-            VtdAddressWidth::Bits39Level3 => 30u8,
-        };
+        let mut sh = if self.aw_is_48 { 39u8 } else { 30u8 };
         while sh >= 21 {
             let idx = ((iova >> sh) & 0x1FF) as usize;
             table = if let Some(ref mut af) = alloc_frame {
@@ -352,17 +357,14 @@ impl VtdHwController {
 
     /// Map one 4 KiB IOVA page -> `frame_phys` inside `domain_id` (no EXEC, rejects overlap).
     #[cold]
-    pub fn map_domain_4k<F>(
+    pub fn map_domain_4k<F: FnMut() -> Result<FrameId, KernelErrorCode>>(
         &mut self,
         domain_id: u16,
         iova: u64,
         frame_phys: u64,
         writable: bool,
         alloc_frame: &mut F,
-    ) -> Result<(), KernelErrorCode>
-    where
-        F: FnMut() -> Result<FrameId, KernelErrorCode>,
-    {
+    ) -> Result<(), KernelErrorCode> {
         if frame_phys == 0 || !frame_phys.is_multiple_of(PAGE_BYTES) {
             return Err(KernelErrorCode::InvalidField);
         }
@@ -413,12 +415,8 @@ impl VtdHwController {
     #[cold]
     #[inline(never)]
     fn invalidate_global_context_and_iotlb(&mut self) -> Result<(), KernelErrorCode> {
-        vtd_mmio_write(
-            self.drhd_va,
-            VTD_REG_CCMD,
-            VTD_CCMD_ICC | VTD_CCMD_GLOBAL,
-            true,
-        );
+        let gcmd = VTD_CCMD_ICC | VTD_CCMD_GLOBAL;
+        vtd_mmio_write(self.drhd_va, VTD_REG_CCMD, gcmd, true);
         self.wait_reg64_clear(VTD_REG_CCMD, VTD_CCMD_ICC)?;
         self.issue_iotlb_inv(VTD_IOTLB_IVT | VTD_IOTLB_GLOBAL | VTD_IOTLB_DR | VTD_IOTLB_DW)
     }
@@ -428,12 +426,8 @@ impl VtdHwController {
         if domain_id == 0 {
             return Err(KernelErrorCode::InvalidField);
         }
-        let cmd = VTD_IOTLB_IVT
-            | VTD_IOTLB_DOMAIN
-            | VTD_IOTLB_DR
-            | VTD_IOTLB_DW
-            | (u64::from(domain_id) << 32);
-        self.issue_iotlb_inv(cmd)
+        let base = VTD_IOTLB_IVT | VTD_IOTLB_DOMAIN | VTD_IOTLB_DR | VTD_IOTLB_DW;
+        self.issue_iotlb_inv(base | (u64::from(domain_id) << 32))
     }
 
     /// Program `RTADDR_REG`, flush context & IOTLB caches, and enable VT-d DMA Remapping (`GCMD.TE`).

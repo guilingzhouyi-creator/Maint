@@ -170,7 +170,8 @@ pub fn handle_surface_commit(caller_pid: u16, rect_count: u64) -> u64 {
         st.surface_lease_count = count as u8;
         st.last_lease_epoch = snap_ep;
     }
-    let active_lease = st.surface_leases[..usize::from(st.surface_lease_count)]
+    let lease_n = usize::from(st.surface_lease_count).min(SURFACE_LEASE_SYNC_MAX_SLOTS);
+    let active_lease = st.surface_leases[..lease_n]
         .iter()
         .find(|l| l.is_active() && l.owner_pid == caller_pid);
     blit_dirty_batch_from_shm(

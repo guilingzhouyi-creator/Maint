@@ -292,7 +292,7 @@ fn unhandled_trap_halt(frame: &TrapFrame) -> ! {
         asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
     }
     log_com1(KERN_TAG_KERNEL_TRAP_UNHANDLED);
-    for val in [frame.vector, frame.error_code, frame.rip, frame.rsp, cr2] {
+    for &val in &[frame.vector, frame.error_code, frame.rip, frame.rsp, cr2] {
         crate::ipc::rescue_io::write_com1_u64(" 0x", val, 16);
     }
     log_com1("\r\n");

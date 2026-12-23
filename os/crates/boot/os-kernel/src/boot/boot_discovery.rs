@@ -19,7 +19,7 @@ use os_abi::display_abi::BootFramebufferDesc;
 use os_abi::hw_inventory_snapshot::{
     HW_INVENTORY_DEFAULT_MAX_DEVS, HardwareInventorySnapshot, stable_device_uid,
 };
-use os_arch_x86_64::acpi::AcpiDiscoveryReport;
+use os_arch_x86_64::acpi::BootAcpiSummary;
 use os_arch_x86_64::pci::{EcamReadWindow, PciEcamReadPort};
 
 pub const HHDM_MAPPED_PHYS_LIMIT: u64 = BOOT_HHDM_MAPPED_PHYS_LIMIT;
@@ -207,15 +207,15 @@ const fn pack_hw_meta(bus: u16, seg: u16, irq: u16, flags: u16) -> u64 {
 #[inline(never)]
 pub fn discover_platform_and_pcie(
     hhdm: u64,
-    fb_desc: Option<BootFramebufferDesc>,
-    acpi: &AcpiDiscoveryReport,
+    fb_desc: Option<&BootFramebufferDesc>,
+    acpi: &BootAcpiSummary,
     hw_out: *mut HardwareInventorySnapshot<KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS>,
 ) -> (u16, u16, usize, Option<u16>, u32) {
     let base_devs = 1u16 + u16::from(fb_desc.is_some());
     let mut dev_count = usize::from(base_devs);
     let mut pcie_found = 0usize;
     let mut virtio_blk_bdf = None;
-    let iommu_units = acpi.dmar_info.map_or(0u8, |d| d.unit_count as u8);
+    let iommu_units = acpi.dmar_unit_count;
     emit_hw_desc(
         hw_out,
         pack_hw_meta(BUS_KIND_ACPI_PLATFORM, 0, 4, 0),
@@ -235,7 +235,7 @@ pub fn discover_platform_and_pcie(
             fb.phys_base,
         );
     }
-    for seg in acpi.mcfg_segments.iter().take(acpi.mcfg_count) {
+    for seg in acpi.mcfg_segments.iter().take(usize::from(acpi.mcfg_count)) {
         let bus_span = u64::from(seg.end_bus.saturating_sub(seg.start_bus)) + 1;
         let Some(ecam_end) = seg.ecam_base_phys.checked_add(bus_span << 20) else {
             continue;

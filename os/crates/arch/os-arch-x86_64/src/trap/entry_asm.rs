@@ -322,19 +322,16 @@ pub fn syscall_entry_addr() -> u64 {
 #[cold]
 #[cfg(target_os = "none")]
 pub fn install_default_isr_stubs(idt: &mut crate::cpu::IdtTable256) {
+    const ISR_VECS: [u8; 27] = [
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 32, 33, 36,
+        254, 255,
+    ];
     let base = os_arch_isr_base as *const () as usize as u64;
     // SAFETY: `os_arch_isr_offsets` is a relocation-free PIE `.rodata` array of 27 offsets from `base`.
     let offsets = unsafe { &os_arch_isr_offsets };
-    let mut vec = 0u8;
-    while vec <= 21 {
-        let _ = idt.set_handler(vec, base + u64::from(offsets[usize::from(vec)]));
-        vec += 1;
+    for (idx, &vec) in ISR_VECS.iter().enumerate() {
+        let _ = idt.set_handler(vec, base + u64::from(offsets[idx]));
     }
-    let _ = idt.set_handler(32, base + u64::from(offsets[22]));
-    let _ = idt.set_handler(33, base + u64::from(offsets[23]));
-    let _ = idt.set_handler(36, base + u64::from(offsets[24]));
-    let _ = idt.set_handler(254, base + u64::from(offsets[25]));
-    let _ = idt.set_handler(255, base + u64::from(offsets[26]));
 }
 
 /// Signal from inside a Rust `SYSCALL` handler to resume the kernel caller of `enter_cpl3_selftest`.

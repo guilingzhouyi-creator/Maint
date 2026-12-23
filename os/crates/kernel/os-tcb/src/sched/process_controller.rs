@@ -155,9 +155,12 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
     #[inline]
     #[must_use]
     fn is_workload_runnable(&self, slot_idx: usize) -> bool {
-        self.is_user_workload_slot(slot_idx)
-            && self.hot[slot_idx].state == ProcessSlotState::Runnable
-            && !self.exit_latch.has_pending_exit(slot_idx)
+        self.hot.get(slot_idx).is_some_and(|slot| {
+            slot.root_table_phys != 0
+                && is_user_workload_realm(slot.realm)
+                && slot.state == ProcessSlotState::Runnable
+                && !self.exit_latch.has_pending_exit(slot_idx)
+        })
     }
 
     #[inline]

@@ -55,6 +55,25 @@ impl<const CPUS: usize> TopologySmpScheduler<CPUS> {
         }
     }
 
+    /// All-zero `.bss` constructor (`0 B` `.data`); call [`Self::init_symmetric_in_place`] before use.
+    #[must_use]
+    pub const fn new_zeroed() -> Self {
+        Self {
+            topology: CoreTopologyTable::new_zeroed(),
+            idle_cpu_mask: CachePadded::new(AtomicU64::new(0)),
+            per_cpu: [const { CachePadded::new(PerCpuSchedSlot::new()) }; CPUS],
+            inboxes: [const { PerCpuWakeupInbox::new() }; CPUS],
+        }
+    }
+
+    /// Initialize an existing zeroed scheduler in place for `online_cpus` symmetric P-cores.
+    #[cold]
+    pub fn init_symmetric_in_place(&mut self, online_cpus: usize) {
+        self.topology.init_symmetric(online_cpus);
+        self.idle_cpu_mask
+            .store(self.topology.online_mask(), Ordering::Relaxed);
+    }
+
     /// Construct a symmetric SMP scheduler with `online_cpus` homogeneous performance cores.
     #[must_use]
     pub fn new_symmetric(online_cpus: usize) -> Self {

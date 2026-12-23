@@ -231,10 +231,10 @@ impl InputQueueGrant {
     }
 }
 
-/// Canonical COM1 / UART serial byte to [`KeyEvent`] projection (SSOT across Ring 0 & Ring 2).
+/// Decode a COM1 / UART serial byte into `(keycode, modifiers, ascii)` (SSOT across Ring 0 & Ring 2).
 #[inline]
 #[must_use]
-pub const fn serial_byte_to_key_event(byte: u8, focus_gen: u64, tick: u64) -> Option<KeyEvent> {
+pub const fn serial_byte_to_key_tuple(byte: u8) -> Option<(u16, u8, u8)> {
     const CTRL_MAP: [(u8, u16, u8, u8); 8] = [
         (b'\r', KEY_ENTER, 0, b'\n'),
         (b'\n', KEY_ENTER, 0, b'\n'),
@@ -245,23 +245,26 @@ pub const fn serial_byte_to_key_event(byte: u8, focus_gen: u64, tick: u64) -> Op
         (0x0C, KEY_L, KEY_MOD_CTRL, b'l'),
         (0x1B, KEY_ESC, 0, 0),
     ];
+    if byte >= 0x20 && byte <= 0x7E {
+        return Some((KEY_NONE, 0, byte));
+    }
     let mut i = 0usize;
-    let mut kc = KEY_NONE;
-    let mut mods = 0u8;
-    let mut ch = byte;
-    let mut matched = byte >= 0x20 && byte <= 0x7E;
-    while !matched && i < CTRL_MAP.len() {
+    while i < CTRL_MAP.len() {
         if CTRL_MAP[i].0 == byte {
-            kc = CTRL_MAP[i].1;
-            mods = CTRL_MAP[i].2;
-            ch = CTRL_MAP[i].3;
-            matched = true;
+            return Some((CTRL_MAP[i].1, CTRL_MAP[i].2, CTRL_MAP[i].3));
         }
         i += 1;
     }
-    if !matched {
+    None
+}
+
+/// Canonical COM1 / UART serial byte to [`KeyEvent`] projection (SSOT across Ring 0 & Ring 2).
+#[inline]
+#[must_use]
+pub const fn serial_byte_to_key_event(byte: u8, focus_gen: u64, tick: u64) -> Option<KeyEvent> {
+    let Some((kc, mods, ch)) = serial_byte_to_key_tuple(byte) else {
         return None;
-    }
+    };
     Some(KeyEvent::new(
         KeyCode(kc),
         KeyAction::Press,

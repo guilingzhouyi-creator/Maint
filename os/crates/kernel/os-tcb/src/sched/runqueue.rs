@@ -23,12 +23,10 @@ const PRIO_VALUE_MASK: u8 = 0x3F;
 const fn pack_links(prev: u16, next: u16) -> u32 {
     ((prev as u32) << 16) | (next as u32)
 }
-
 #[inline(always)]
 const fn link_prev(packed: u32) -> u16 {
     (packed >> 16) as u16
 }
-
 #[inline(always)]
 const fn link_next(packed: u32) -> u16 {
     (packed & 0xFFFF) as u16
@@ -60,20 +58,47 @@ const _: () = {
 impl<const MAX_TCBS: usize> PerCpuRunQueue<MAX_TCBS> {
     #[must_use]
     pub const fn new(cpu_id: u16) -> Self {
-        assert!(cpu_id < 64);
-        assert!(MAX_TCBS <= (NO_TCB as usize));
+        assert!(cpu_id < 64 && MAX_TCBS <= (NO_TCB as usize));
         Self {
-            ready_mask: 0,
             cpu_id,
-            runnable_count: 0,
             current_tcb: NO_TCB,
-            _pad0: 0,
             heads: [NO_TCB; 64],
             tails: [NO_TCB; 64],
             links: [LINK_EMPTY; MAX_TCBS],
-            prio_queued: [0u8; MAX_TCBS],
             sc_indices: [NO_TCB; MAX_TCBS],
+            ..Self::new_zeroed()
         }
+    }
+
+    /// All-zero `.bss` constructor (`0 B` `.data`); call [`Self::init_empty`] before use.
+    #[must_use]
+    pub const fn new_zeroed() -> Self {
+        Self {
+            ready_mask: 0,
+            cpu_id: 0,
+            runnable_count: 0,
+            current_tcb: 0,
+            _pad0: 0,
+            heads: [0; 64],
+            tails: [0; 64],
+            links: [0; MAX_TCBS],
+            prio_queued: [0u8; MAX_TCBS],
+            sc_indices: [0; MAX_TCBS],
+        }
+    }
+
+    /// Initialize an existing runqueue in place for `cpu_id` (zero stack staging).
+    #[cold]
+    pub fn init_empty(&mut self, cpu_id: u16) {
+        self.ready_mask = 0;
+        self.cpu_id = cpu_id & 63;
+        self.runnable_count = 0;
+        self.current_tcb = NO_TCB;
+        self.heads.fill(NO_TCB);
+        self.tails.fill(NO_TCB);
+        self.links.fill(LINK_EMPTY);
+        self.prio_queued.fill(0);
+        self.sc_indices.fill(NO_TCB);
     }
 
     #[inline(always)]
@@ -81,19 +106,16 @@ impl<const MAX_TCBS: usize> PerCpuRunQueue<MAX_TCBS> {
     pub const fn cpu_id(&self) -> u16 {
         self.cpu_id
     }
-
     #[inline(always)]
     #[must_use]
     pub const fn ready_mask(&self) -> u64 {
         self.ready_mask
     }
-
     #[inline(always)]
     #[must_use]
     pub const fn runnable_count(&self) -> usize {
         self.runnable_count as usize
     }
-
     #[inline(always)]
     #[must_use]
     pub const fn current_tcb(&self) -> Option<u16> {
@@ -103,7 +125,6 @@ impl<const MAX_TCBS: usize> PerCpuRunQueue<MAX_TCBS> {
             Some(self.current_tcb)
         }
     }
-
     #[inline(always)]
     #[must_use]
     pub const fn highest_ready_priority(&self) -> Option<u8> {
@@ -141,14 +162,12 @@ impl<const MAX_TCBS: usize> PerCpuRunQueue<MAX_TCBS> {
         self.sc_indices[idx] = sc_idx;
         if old_tail == NO_TCB {
             self.heads[p] = tcb_idx;
-            self.tails[p] = tcb_idx;
             self.ready_mask |= 1u64 << p;
         } else {
-            let prev_idx = usize::from(old_tail);
-            let prev_prev = link_prev(self.links[prev_idx]);
-            self.links[prev_idx] = pack_links(prev_prev, tcb_idx);
-            self.tails[p] = tcb_idx;
+            let pi = usize::from(old_tail);
+            self.links[pi] = pack_links(link_prev(self.links[pi]), tcb_idx);
         }
+        self.tails[p] = tcb_idx;
         self.runnable_count = self.runnable_count.saturating_add(1);
         Ok(())
     }
@@ -241,11 +260,14 @@ impl<const MAX_TCBS: usize> PerCpuRunQueue<MAX_TCBS> {
         let mut mask = self.ready_mask;
         // Scan highest-priority non-empty buckets via bit-scan.
         while mask != 0 {
-            let prio = 63 - (mask.leading_zeros() as usize);
+            let prio = (63 - (mask.leading_zeros() as usize)) & 63;
             mask &= !(1u64 << prio);
             let mut cursor = self.tails[prio];
             while cursor != NO_TCB {
                 let idx = usize::from(cursor);
+                if idx >= MAX_TCBS {
+                    break;
+                }
                 let prev = link_prev(self.links[idx]);
                 let affinity = affinity_masks.get(idx).copied().unwrap_or(0);
                 if cursor != self.current_tcb && (affinity & target_bit) != 0 && allow_tcb(idx) {
@@ -320,17 +342,14 @@ impl<const R: usize> RefillQueue<R> {
             len: 0,
         }
     }
-
     #[must_use]
     pub const fn len(&self) -> usize {
         self.len
     }
-
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
-
     #[inline(always)]
     #[must_use]
     pub const fn peek_earliest_tick(&self) -> Option<u64> {
@@ -376,24 +395,17 @@ impl<const R: usize> RefillQueue<R> {
             return Some(min_entry);
         }
         let mut pos = 0usize;
-        loop {
-            let first_child = (pos << 2) + 1;
-            if first_child >= self.len {
-                break;
-            }
-            let end_child = (first_child + 4).min(self.len);
-            let mut best = first_child;
-            let mut best_tick = self.entries[best].next_refill_tick;
-            let mut c = first_child + 1;
-            while c < end_child {
-                let t = self.entries[c].next_refill_tick;
-                if t < best_tick {
-                    best_tick = t;
+        while let first = (pos << 2) + 1
+            && first < self.len
+        {
+            let end = (first + 4).min(self.len);
+            let mut best = first;
+            for c in (first + 1)..end {
+                if self.entries[c].next_refill_tick < self.entries[best].next_refill_tick {
                     best = c;
                 }
-                c += 1;
             }
-            if best_tick >= last.next_refill_tick {
+            if self.entries[best].next_refill_tick >= last.next_refill_tick {
                 break;
             }
             self.entries[pos] = self.entries[best];
@@ -412,9 +424,7 @@ impl<const R: usize> RefillQueue<R> {
     ) -> usize {
         let mut due = 0usize;
         while self.len > 0 && self.entries[0].next_refill_tick <= active_tick {
-            let Some(e) = self.pop_min() else {
-                break;
-            };
+            let Some(e) = self.pop_min() else { break };
             if let Some(sc) = sc_table.get_mut(usize::from(e.sc_idx)) {
                 sc.refill_if_elapsed(active_tick);
                 if !sc.revoked && sc.remaining_ticks > 0 {
@@ -433,7 +443,7 @@ impl<const R: usize> RefillQueue<R> {
         rq: &mut PerCpuRunQueue<MAX_TCBS>,
         sc_table: &mut [SchedulingContext],
     ) -> usize {
-        let active_tick = arch.monotonic_ticks_kind(MonotonicClockKind::ActiveOnly);
-        self.drain_due_refills(active_tick, rq, sc_table)
+        let t = arch.monotonic_ticks_kind(MonotonicClockKind::ActiveOnly);
+        self.drain_due_refills(t, rq, sc_table)
     }
 }

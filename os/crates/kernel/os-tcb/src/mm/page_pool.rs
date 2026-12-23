@@ -298,6 +298,9 @@ impl<const WORDS: usize, const MAX_DOMAINS: usize> PagePoolController<WORDS, MAX
             return false;
         }
         let word_idx = page_index >> 6;
+        if word_idx >= WORDS {
+            return false;
+        }
         let bit_mask = 1u64 << (page_index & 63);
         if (self.free_bits[word_idx] & bit_mask) != 0 {
             self.double_free_rejects = self.double_free_rejects.saturating_add(1);

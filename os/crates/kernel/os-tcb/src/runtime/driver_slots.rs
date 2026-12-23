@@ -148,16 +148,18 @@ impl<const MAX_DRIVERS: usize> DriverSlotRegistry<MAX_DRIVERS> {
 
     #[must_use]
     pub fn lookup(&self, slot_idx: usize) -> Option<&DriverSlotDesc> {
-        self.find_index(slot_idx).map(|i| &self.entries[i])
+        self.find_index(slot_idx).and_then(|i| self.entries.get(i))
     }
 
     /// Bind (or rebind after crash within restart budget), returning the new monotonic grant epoch.
     #[cold]
     pub fn bind_slot(&mut self, slot_idx: usize) -> Result<u32, KernelErrorCode> {
-        let Some(idx) = self.find_index(slot_idx) else {
+        let Some(e) = self
+            .find_index(slot_idx)
+            .and_then(|i| self.entries.get_mut(i))
+        else {
             return Err(KernelErrorCode::SlotNotFound);
         };
-        let e = &mut self.entries[idx];
         if e.state == DriverSlotState::Quarantined {
             return Err(KernelErrorCode::Suspended);
         }
@@ -181,10 +183,12 @@ impl<const MAX_DRIVERS: usize> DriverSlotRegistry<MAX_DRIVERS> {
         slot_idx: usize,
         fault_vector: u32,
     ) -> Result<DriverSlotState, KernelErrorCode> {
-        let Some(idx) = self.find_index(slot_idx) else {
+        let Some(e) = self
+            .find_index(slot_idx)
+            .and_then(|i| self.entries.get_mut(i))
+        else {
             return Err(KernelErrorCode::SlotNotFound);
         };
-        let e = &mut self.entries[idx];
         e.total_faults = e.total_faults.saturating_add(1);
         e.last_fault_vector = fault_vector;
         e.state = if e.restart_count >= e.max_restarts {
@@ -197,10 +201,12 @@ impl<const MAX_DRIVERS: usize> DriverSlotRegistry<MAX_DRIVERS> {
 
     /// Revoke an active grant and transition the slot back to `Unbound` (unless quarantined).
     pub fn revoke_slot(&mut self, slot_idx: usize) -> Result<(), KernelErrorCode> {
-        let Some(idx) = self.find_index(slot_idx) else {
+        let Some(e) = self
+            .find_index(slot_idx)
+            .and_then(|i| self.entries.get_mut(i))
+        else {
             return Err(KernelErrorCode::SlotNotFound);
         };
-        let e = &mut self.entries[idx];
         if e.state != DriverSlotState::Quarantined {
             e.state = DriverSlotState::Unbound;
         }

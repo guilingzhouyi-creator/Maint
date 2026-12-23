@@ -190,7 +190,9 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
             let _ = console_bridge::teardown_ring2_terminal(caller_pid);
             demand_paging::teardown_slot(st, active);
             waitset::clear_slot(active);
-            st.hot[active].state = ProcessSlotState::Empty;
+            if let Some(slot) = st.hot.get_mut(active) {
+                slot.state = ProcessSlotState::Empty;
+            }
             st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_RING2_EXITED, percpu);
         } else if st.is_driver_slot(active) {
             crash_driver_slot(st, active, 0);
@@ -311,7 +313,9 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                     interest,
                     IDLE_WATCHDOG_DEADLINE_TICKS,
                 );
-                st.hot[active].slice_ticks = 0;
+                if let Some(slot) = st.hot.get_mut(active) {
+                    slot.slice_ticks = 0;
+                }
                 if outcome.reason == WaitWakeReason::UpcallReady
                     || console_bridge::has_pending_ring1_upcall_or_modal()
                     || (pushed == 0 && outcome.reason == WaitWakeReason::TimerExpired)

@@ -102,6 +102,9 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         wake_rax: u64,
         percpu: &mut PerCpuArea,
     ) {
+        if next_slot >= N {
+            return;
+        }
         let needs_flush = self.ctrl.record_switch_to(next_slot);
         let target = self.ctrl.hot[next_slot];
         stamp_percpu_slot(percpu, &target);
@@ -133,7 +136,9 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         percpu: &mut PerCpuArea,
     ) {
         let current_slot = self.ctrl.active_slot;
-        self.saved_frames[current_slot] = *frame;
+        if let Some(saved) = self.saved_frames.get_mut(current_slot) {
+            *saved = *frame;
+        }
         self.activate_slot(frame, next_slot, wake_rax, percpu);
     }
 }

@@ -9,8 +9,8 @@ pub use firmware::{
     FadtInfo, HpetInfo, Tpm2Info, emit_firmware_nodes, parse_fadt, parse_hpet, parse_tpm2,
 };
 pub use hhdm_walk::{
-    AcpiDiscoveryReport, HhdmPhysReader, PhysMemReader, discover_acpi_boot_tables_hhdm,
-    discover_acpi_tables, discover_acpi_tables_hhdm,
+    AcpiDiscoveryReport, BootAcpiSummary, HhdmPhysReader, PhysMemReader,
+    discover_acpi_boot_tables_hhdm, discover_acpi_tables, discover_acpi_tables_hhdm,
 };
 pub use tables::{
     DmarDeviceScope, DmarDrhdUnit, DmarInfo, MadtInfo, McfgSegment, SratCpuAffinity, SratInfo,

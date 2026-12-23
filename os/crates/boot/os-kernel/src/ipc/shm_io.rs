@@ -125,6 +125,7 @@ pub fn blit_dirty_batch_from_shm(
         let rect = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*batch_ptr).rects[i])) };
         let strip_n = if let Some(l) = lease {
             clip_rect_against_lease(l, fb.width as u16, fb.height as u16, rect, &mut strips)
+                .min(strips.len())
         } else {
             strips[0] = rect;
             1

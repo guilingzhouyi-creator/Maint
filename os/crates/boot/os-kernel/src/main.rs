@@ -282,7 +282,7 @@ mod baremetal_entry {
         let (verified_devs, online_devs, pcie_found, virtio_blk_bdf, hw_topology_epoch) =
             crate::boot::boot_discovery::discover_platform_and_pcie(
                 boot_info.hhdm_offset,
-                fb_desc,
+                fb_desc.as_ref(),
                 &acpi,
                 hw_ptr,
             );
@@ -360,7 +360,7 @@ mod baremetal_entry {
                 disks_online,
                 pcie_devices_found: pcie_found as u16,
                 online_cpus,
-                iommu_units: acpi.dmar_info.map_or(0, |d| d.unit_count as u8),
+                iommu_units: acpi.dmar_unit_count,
                 acpi_flags,
                 cpu_sec_flags,
                 hw_topology_epoch,

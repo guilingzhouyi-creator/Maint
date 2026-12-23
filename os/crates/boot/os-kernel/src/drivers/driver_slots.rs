@@ -118,7 +118,9 @@ pub fn handle_driver_grant_bind(
         }
         DRV_GRANT_CMD_BIND if pml4 != 0 => {
             let Ok(reg_epoch) = reg.bind_slot(slot_idx) else {
-                st.hot[slot_idx].state = ProcessSlotState::Quarantined;
+                if let Some(s) = st.hot.get_mut(slot_idx) {
+                    s.state = ProcessSlotState::Quarantined;
+                }
                 return;
             };
             let hw_res = if is_blk {
@@ -133,7 +135,9 @@ pub fn handle_driver_grant_bind(
                 }
                 Err(_) => {
                     let _ = reg.record_fault(slot_idx, 0);
-                    st.hot[slot_idx].state = ProcessSlotState::Quarantined;
+                    if let Some(s) = st.hot.get_mut(slot_idx) {
+                        s.state = ProcessSlotState::Quarantined;
+                    }
                 }
             }
         }

@@ -23,6 +23,7 @@ static mut WAITSET_TICK: u64 = 0;
 
 /// Reset waitset state on single-BSP boot or teardown.
 #[cold]
+#[inline(never)]
 pub fn reset_all() {
     let ptr = &raw mut WAITSET;
     let tptr = &raw mut WAITSET_TICK;

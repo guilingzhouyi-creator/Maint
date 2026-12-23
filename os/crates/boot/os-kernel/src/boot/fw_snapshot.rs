@@ -10,7 +10,7 @@ use os_abi::runtime_telemetry::{
     RT_ACPI_FLAG_DMAR, RT_ACPI_FLAG_MADT, RT_ACPI_FLAG_MCFG, RT_ACPI_FLAG_RSDP, RT_ACPI_FLAG_SRAT,
     RT_ACPI_FLAG_XSDT,
 };
-use os_arch_x86_64::acpi::AcpiDiscoveryReport;
+use os_arch_x86_64::acpi::BootAcpiSummary;
 
 #[cold]
 #[inline(never)]
@@ -52,7 +52,7 @@ fn push_fw_node(
 #[cold]
 #[inline(never)]
 pub fn populate_firmware_snapshot(
-    acpi: &AcpiDiscoveryReport,
+    acpi: &BootAcpiSummary,
     fw_out: *mut KernelFirmwareSnapshot<KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES>,
 ) -> u8 {
     const fn pk(bit: u8, uid: u8, kind: FirmwareNodeKind) -> u32 {
@@ -80,19 +80,14 @@ pub fn populate_firmware_snapshot(
             acpi.mcfg_count as u64,
         );
     }
-    if let Some(d) = acpi.dmar_info {
-        let base = if d.unit_count > 0 {
-            d.units[0].register_base_phys
-        } else {
-            0
-        };
+    if acpi.dmar_present {
         push_fw_node(
             fw_out,
             &mut flags,
             pk(RT_ACPI_FLAG_DMAR, 3, FirmwareNodeKind::TPM2_TIS),
             u32::from_le_bytes(*b"DMAR"),
-            base,
-            d.unit_count as u64,
+            acpi.dmar_unit0_base,
+            u64::from(acpi.dmar_unit_count),
         );
     }
     if acpi.srat_present {

@@ -248,9 +248,6 @@ where
         return Ok(existing & PTE_ADDR_MASK);
     }
     let child = alloc_frame()?;
-    if child.0 == 0 || !child.0.is_multiple_of(PAGE_BYTES) {
-        return Err(KernelErrorCode::InvalidField);
-    }
     zero_frame(hhdm_offset, child)?;
     let mut flags = PTE_PRESENT | PTE_WRITE;
     if user_accessible {
@@ -285,14 +282,15 @@ where
         || !frame.0.is_multiple_of(PAGE_BYTES)
         || vaddr == 0
         || !vaddr.is_multiple_of(PAGE_BYTES)
-        || !is_canonical_range(vaddr, PAGE_BYTES)
+        || !is_canonical_vaddr(vaddr)
     {
         return Err(KernelErrorCode::InvalidField);
     }
-    let mut leaf = leaf_pte_for_vaddr(vaddr, perms, frame)?;
-    if allow_user_mmio && is_user_canonical_vaddr(vaddr) {
-        // Explicit Ring 0 grant of uncached non-exec BAR MMIO into an isolated CPL3 driver space.
-        leaf |= PTE_USER | PTE_NX;
+    let mut leaf = leaf_pte(perms, frame)?;
+    if is_user_canonical_vaddr(vaddr)
+        && ((perms.bits() & KERN_PAGE_PERM_DEVICE) == 0 || allow_user_mmio)
+    {
+        leaf |= PTE_USER;
     }
     let user_mid = (leaf & PTE_USER) != 0;
     let mut table = pml4_phys;
