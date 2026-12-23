@@ -8,6 +8,7 @@ pub struct MetricSample {
     pub p50_ns: f64,
     pub p95_ns: f64,
     pub p99_ns: f64,
+    pub cycles_per_op: f64,
     pub iqr_ratio: f64,
     pub ok_count: u64,
     pub err_count: u64,
@@ -42,6 +43,9 @@ pub struct BinaryCheck {
     pub rel_path: &'static str,
     pub max_bytes: u64,
     pub actual_bytes: Option<u64>,
+    pub is_elf: bool,
+    pub elf_data_bytes: Option<u64>,
+    pub elf_wx_violations: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +232,22 @@ pub fn check_against_baseline(
                 ));
             }
             _ => {}
+        }
+        if bin.actual_bytes.is_some() && bin.is_elf {
+            if bin.elf_wx_violations > 0 {
+                failures.push(format!(
+                    "[ELF_WX_VIOLATION] {}: {} PT_LOAD segment(s) are simultaneously writable and executable",
+                    bin.name, bin.elf_wx_violations
+                ));
+            }
+            if let Some(data_sz) = bin.elf_data_bytes
+                && data_sz > 0
+            {
+                failures.push(format!(
+                    "[ELF_NONZERO_DATA] {}: .data section is {} B (must be 0 B for DOD zero-initialized .bss layout)",
+                    bin.name, data_sz
+                ));
+            }
         }
     }
     (warnings, failures)

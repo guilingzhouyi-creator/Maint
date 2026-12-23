@@ -28,6 +28,7 @@ pub fn run_all_gates(os_root: &Path) -> Vec<GateViolation> {
     crate::driver_hygiene::check_driver_tier_and_hygiene(os_root, &crates, &mut out);
     crate::user_idl_gates::check_user_alloc_idl_and_arch_literals(os_root, &crates, &mut out);
     crate::security_gates::check_jargon_secrets_and_color_isolation(os_root, &crates, &mut out);
+    crate::isolation_dod::check_data_driver_isolation_and_dod(os_root, &crates, &mut out);
     crate::arch_kani::check_arch_submodule_unsafe_budgets(os_root, &mut out);
     crate::arch_kani::check_kani_unwind_and_shards(os_root, &mut out);
     out
@@ -66,6 +67,7 @@ fn check_os_baseline_invariants(os_root: &Path, out: &mut Vec<GateViolation>) {
     let mut section = "";
     let mut metric_count = 0usize;
     let mut footprint_count = 0usize;
+    let mut binary_count = 0usize;
     let mut schema_ver = 0u64;
     for (idx, line) in raw.lines().enumerate() {
         let t = line.trim();
@@ -79,7 +81,10 @@ fn check_os_baseline_invariants(os_root: &Path, out: &mut Vec<GateViolation>) {
         } else if t.starts_with("\"footprints\"") {
             section = "footprints";
             continue;
-        } else if t.starts_with("\"binaries\"") || (!section.is_empty() && t.starts_with(']')) {
+        } else if t.starts_with("\"binaries\"") {
+            section = "binaries";
+            continue;
+        } else if !section.is_empty() && t.starts_with(']') {
             section = "";
             continue;
         }
@@ -102,6 +107,8 @@ fn check_os_baseline_invariants(os_root: &Path, out: &mut Vec<GateViolation>) {
             }
         } else if section == "footprints" && t.starts_with('{') {
             footprint_count += 1;
+        } else if section == "binaries" && t.starts_with('{') {
+            binary_count += 1;
         }
     }
     if schema_ver < 2 {
@@ -112,20 +119,28 @@ fn check_os_baseline_invariants(os_root: &Path, out: &mut Vec<GateViolation>) {
             message: format!("Expected baseline schemaVersion >= 2, found {schema_ver}."),
         });
     }
-    if metric_count < 97 {
+    if metric_count < 107 {
         out.push(GateViolation {
             code: "OS_BASELINE_CONTRACT",
             file: "benches/baseline.json".to_owned(),
             line: 1,
-            message: format!("Expected >= 97 baseline metrics, found {metric_count}."),
+            message: format!("Expected >= 107 baseline metrics, found {metric_count}."),
         });
     }
-    if footprint_count < 34 {
+    if footprint_count < 39 {
         out.push(GateViolation {
             code: "OS_BASELINE_CONTRACT",
             file: "benches/baseline.json".to_owned(),
             line: 1,
-            message: format!("Expected >= 34 struct footprints, found {footprint_count}."),
+            message: format!("Expected >= 39 struct footprints, found {footprint_count}."),
+        });
+    }
+    if binary_count < 8 {
+        out.push(GateViolation {
+            code: "OS_BASELINE_CONTRACT",
+            file: "benches/baseline.json".to_owned(),
+            line: 1,
+            message: format!("Expected >= 8 bare-metal binary ceilings, found {binary_count}."),
         });
     }
 }

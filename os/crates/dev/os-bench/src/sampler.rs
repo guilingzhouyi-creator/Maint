@@ -14,6 +14,19 @@ const HEAVY_BATCH_NS: u128 = 2_000_000;
 const FAST_ROUNDS: usize = 31;
 const HEAVY_ROUNDS: usize = 15;
 
+#[inline]
+pub(crate) fn read_tsc() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: `RDTSC` is universally supported on x86_64 and has no memory side effects.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        0
+    }
+}
+
 pub(crate) fn measure_adaptive_rounds<F>(
     name: &'static str,
     base_iters: u64,
@@ -44,16 +57,20 @@ where
     };
 
     let mut samples = [0.0f64; FAST_ROUNDS];
+    let mut cycles_samples = [0.0f64; FAST_ROUNDS];
     let mut total_ok = 0u64;
     let mut total_err = 0u64;
     let mut total_allocs = 0u64;
-    for slot in samples.iter_mut().take(rounds) {
+    for r in 0..rounds {
         begin_zero_alloc_window();
+        let c0 = read_tsc();
         let t0 = Instant::now();
         let (ok, err) = body(eff_iters);
         let dt = t0.elapsed().as_nanos() as f64;
+        let dc = read_tsc().wrapping_sub(c0) as f64;
         let allocs = end_zero_alloc_window();
-        *slot = dt / (eff_iters as f64);
+        samples[r] = dt / (eff_iters as f64);
+        cycles_samples[r] = dc / (eff_iters as f64);
         total_ok += ok;
         total_err += err;
         total_allocs += allocs;
@@ -61,6 +78,8 @@ where
 
     let slice = &mut samples[..rounds];
     slice.sort_by(f64::total_cmp);
+    let cyc_slice = &mut cycles_samples[..rounds];
+    cyc_slice.sort_by(f64::total_cmp);
     let p25 = slice[rounds / 4];
     let p50 = slice[rounds / 2];
     let p75 = slice[(rounds * 3) / 4];
@@ -73,6 +92,7 @@ where
         p50_ns: p50,
         p95_ns: p95,
         p99_ns: p99,
+        cycles_per_op: cyc_slice[rounds / 2],
         iqr_ratio,
         ok_count: total_ok,
         err_count: total_err,

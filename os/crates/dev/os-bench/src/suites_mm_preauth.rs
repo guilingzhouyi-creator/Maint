@@ -66,6 +66,7 @@ where
         p50_ns: samples[3],
         p95_ns: samples[5],
         p99_ns: samples[6],
+        cycles_per_op: 0.0,
         iqr_ratio: (samples[5] - samples[1]) / samples[3].max(0.01),
         ok_count: total_ok,
         err_count: total_err,
