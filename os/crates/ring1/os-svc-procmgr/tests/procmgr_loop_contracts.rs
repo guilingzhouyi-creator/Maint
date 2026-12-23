@@ -91,6 +91,7 @@ fn make_unit(unit_id: u32, domain_id: u32, service_id: u32, dep_mask: u64) -> Ma
             backoff_shift_max: 3,
             jitter_pct: 0,
             half_open_success_threshold: 1,
+            quarantine_trip_limit: 0,
             success_reset_ticks: 32,
         },
         default_channel: None,

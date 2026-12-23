@@ -10,9 +10,11 @@ pub mod hybrid_smp;
 pub mod job_tree;
 pub mod kernel_tick;
 pub mod process;
+pub mod process_controller;
 pub mod runqueue;
 pub mod smp_steal;
 pub mod thread_arena;
+pub mod thread_controller;
 pub mod thread_optimizer;
 pub mod timer_wheel;
 pub mod tlb_shootdown;
@@ -34,8 +36,14 @@ pub use process::{
     ProcLifecycleState, ProcSpawnSpec, ProcSwitchPlan, ProcessArena, ProcessHandle,
     teardown_domain_cascade,
 };
+pub use process_controller::{
+    MAX_PROCESS_SLOTS, ProcessSlotCold, ProcessSlotController, ProcessSlotHot, ProcessSlotState,
+    SLOT_BLKDRV, SLOT_CONSOLE, SLOT_EXPLORER, SLOT_INPUTDRV, SLOT_SYSD, default_slot_label,
+    realm_to_ring,
+};
 pub use runqueue::{MAX_PRIORITY, NO_TCB, PerCpuRunQueue, RefillEntry, RefillQueue};
 pub use thread_arena::{ColdTcbMeta, HotTcbState, ThreadArena};
+pub use thread_controller::{CpuDispatchPick, SpawnPlacementResult, ThreadController};
 pub use thread_optimizer::{
     MIGRATION_HYSTERESIS_LOAD, MIN_CACHE_HOT_TICKS, ThreadPlacementOptimizer,
 };

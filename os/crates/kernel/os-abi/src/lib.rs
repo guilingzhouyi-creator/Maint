@@ -49,8 +49,8 @@ pub use process::{
 };
 pub use storage::storage_fs_abi;
 pub use sync::{
-    bitset_pool, fixed_ring, lockfree, mpsc_ring, shared_epoch, shm_ring, shm_slot, shm_spsc,
-    slot_mask, state_machine,
+    bitset_pool, circuit_breaker, fixed_ring, lockfree, mpsc_ring, shared_epoch, shm_ring,
+    shm_slot, shm_spsc, slot_mask, state_machine,
 };
 
 pub use accel_grant::{AccelQueueGrant, TimelineFence};

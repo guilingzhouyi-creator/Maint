@@ -1,6 +1,7 @@
 //! Zero-heap fixed rings, SPSC/MPSC shared rings, bitsets, epoch trackers, and const FSMs.
 
 pub mod bitset_pool;
+pub mod circuit_breaker;
 pub mod fixed_ring;
 pub mod lockfree;
 pub mod mpsc_ring;

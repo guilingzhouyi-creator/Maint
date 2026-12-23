@@ -2,6 +2,7 @@
 
 pub mod async_port;
 pub mod driver_slots;
+pub mod fault_circuit;
 pub mod manifest;
 pub mod namespace;
 pub mod slab;

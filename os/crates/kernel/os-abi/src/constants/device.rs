@@ -80,6 +80,8 @@ pub const SVC_DEV_STATE_DETACHED: u8 = 7;
 pub const SVC_CIRCUIT_CLOSED: u8 = 0;
 pub const SVC_CIRCUIT_OPEN: u8 = 1;
 pub const SVC_CIRCUIT_HALF_OPEN: u8 = 2;
+pub const SVC_CIRCUIT_QUARANTINED: u8 = 3;
+pub const SVC_DEFAULT_CB_QUARANTINE_TRIP_LIMIT: u8 = 5;
 
 /// Isolated CPL3 driver domain loop states aligned 1:1 with `state_machine::DRIVER_LOOP_FSM`.
 pub const DRV_LOOP_INIT: u8 = 0;
