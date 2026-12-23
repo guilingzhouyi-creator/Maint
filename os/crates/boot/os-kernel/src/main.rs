@@ -324,7 +324,7 @@ mod baremetal_entry {
             let facts = BridgeInitFacts {
                 fb_desc,
                 portal_hhdm_va: portal_hhdm,
-                dual_cpl3_active: dual_active,
+                multi_cpl3_active: dual_active,
                 ticks_executed: boot_ticks,
                 active_procs: live_procs,
                 runnable_rt: 0,
@@ -336,9 +336,6 @@ mod baremetal_entry {
                 online_cpus,
                 mem_committed_pages: committed_pages,
                 mem_total_pages: usable_pages,
-                // Storage pool counters belong strictly to Ring 1 storage (never alias RAM pages).
-                pool_used_blocks: 0,
-                pool_total_blocks: 0,
                 policy_epoch: 1,
             };
             // SAFETY: Single-BSP initialization before launching CPL3 user processes.

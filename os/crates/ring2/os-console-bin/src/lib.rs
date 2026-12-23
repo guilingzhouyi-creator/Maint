@@ -13,14 +13,12 @@
 use os_abi::color_abi::{ConsoleThemePreset, PAL_BG};
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
 use os_abi::console_shm::{
-    CONSOLE_IPC_FLAG_NEEDS_TELEMETRY, CONSOLE_IPC_FLAG_PREVIEW, KERN_USER_EXIT_PORTAL_ERR,
-    REPLY_KIND_TYPED_TABLE,
+    CONSOLE_IPC_FLAG_PREVIEW, KERN_USER_EXIT_PORTAL_ERR, REPLY_KIND_TYPED_TABLE,
 };
 use os_abi::constants::{
-    DOMAIN_STORAGE, IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_NEEDS_TELEMETRY,
-    IDL_CONTRACT_REQUIRES_APPROVAL, KERN_CONSOLE_SHM_LOCALE_BYTES, OP_STORAGE_MOUNT,
-    UI_FB_MIN_HEIGHT_PX, UI_FB_MIN_WIDTH_PX, UI_GRID_DEFAULT_CELLS, UI_GRID_DEFAULT_COLS,
-    UI_GRID_DEFAULT_ROWS,
+    DOMAIN_STORAGE, IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_REQUIRES_APPROVAL,
+    KERN_CONSOLE_SHM_LOCALE_BYTES, OP_STORAGE_MOUNT, UI_FB_MIN_HEIGHT_PX, UI_FB_MIN_WIDTH_PX,
+    UI_GRID_DEFAULT_CELLS, UI_GRID_DEFAULT_COLS, UI_GRID_DEFAULT_ROWS,
 };
 use os_abi::display_abi::{DirtyRect, ScrollbarDrawOp, ScrollbarMetrics};
 use os_abi::error::KernelErrorCode;
@@ -71,14 +69,11 @@ impl ConsoleApp {
         let wire_len = inv.payload_len.min(256);
         let mut wire_args = [0u8; 256];
         wire_args[..wire_len].copy_from_slice(self.console.wire_payload(wire_len));
-        let mut request_flags = if (inv.contract_flags & IDL_CONTRACT_NEEDS_TELEMETRY) != 0 {
-            CONSOLE_IPC_FLAG_NEEDS_TELEMETRY
+        let request_flags = if inv.is_preview() {
+            CONSOLE_IPC_FLAG_PREVIEW
         } else {
             0
         };
-        if inv.is_preview() {
-            request_flags |= CONSOLE_IPC_FLAG_PREVIEW;
-        }
         let spec = IdlCallSpec {
             domain_id: inv.header.domain_id,
             operation_id: inv.header.operation_id,

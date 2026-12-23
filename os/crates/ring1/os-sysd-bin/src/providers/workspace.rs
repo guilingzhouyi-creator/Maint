@@ -1,11 +1,11 @@
 //! Namespace workspace activation handler and post-approval T2 power-halt executor (`<= 450` lines).
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
-use os_abi::console_shm::ConsoleLiveTelemetry;
 use os_abi::constants::{
     DOMAIN_CONSOLE, DOMAIN_NS, OP_CONSOLE_POWER_HALT, OP_NS_WORKSPACE_ACTIVATE,
 };
 use os_abi::error::KernelErrorCode;
+use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::IdlResultTable;
 use os_abi::operation_abi::{DependencyNodeState, ResourceKind};
 use os_svc_bus::{
@@ -26,7 +26,7 @@ pub struct WorkspaceActivateHandler<'a, const CAP: usize = 64> {
     pub registry: &'a IdlSchemaRegistry<CAP>,
     pub approvals: &'a Ring1ApprovalChannel<8>,
     pub dev_loop: &'a DevMgrLoop,
-    pub telem: ConsoleLiveTelemetry,
+    pub status: KernelFastStatusSnapshot,
     pub schema_fingerprint: u64,
 }
 
@@ -67,7 +67,7 @@ impl<const CAP: usize> WorkspaceActivateHandler<'_, CAP> {
                         DependencyNodeState::Ready
                     }
                 } else if dep.resource_id <= 31
-                    && (self.telem.attached_domains_mask & (1u32 << (dep.resource_id as u32))) != 0
+                    && (self.status.attached_domains_mask & (1u32 << (dep.resource_id as u32))) != 0
                 {
                     DependencyNodeState::Ready
                 } else {
@@ -75,13 +75,13 @@ impl<const CAP: usize> WorkspaceActivateHandler<'_, CAP> {
                 }
             }
             ResourceKind::Device
-                if self.telem.devices_online == 0 && self.telem.devices_discovered > 0 =>
+                if self.status.devices_online == 0 && self.status.devices_discovered > 0 =>
             {
                 DependencyNodeState::Pending
             }
             ResourceKind::Device
-                if self.telem.devices_online > 0
-                    && (u64::from(self.telem.devices_online) >= dep.resource_id
+                if self.status.devices_online > 0
+                    && (u64::from(self.status.devices_online) >= dep.resource_id
                         || self.dev_loop.ticks_executed() > 0) =>
             {
                 DependencyNodeState::Ready
@@ -92,7 +92,7 @@ impl<const CAP: usize> WorkspaceActivateHandler<'_, CAP> {
                 DependencyNodeState::Ready
             }
             ResourceKind::Namespace => DependencyNodeState::Stale,
-            ResourceKind::Surface if self.telem.fb_width > 0 && self.telem.fb_height > 0 => {
+            ResourceKind::Surface if self.status.fb_width > 0 && self.status.fb_height > 0 => {
                 DependencyNodeState::Ready
             }
             _ => DependencyNodeState::Missing,

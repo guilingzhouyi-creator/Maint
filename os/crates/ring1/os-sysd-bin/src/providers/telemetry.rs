@@ -1,7 +1,6 @@
 //! Read-only live telemetry query provider (`LiveTelemetryQueryProvider`) for `os-sysd-bin` (`<= 450` lines).
 
 use os_abi::color_abi::ConsoleThemePreset;
-use os_abi::console_shm::ConsoleLiveTelemetry;
 use os_abi::constants::{
     ABI_PAGE_BYTES, DOMAIN_CONSOLE, KERN_BOOT_INFRA_EXTRA_PAGES, KERN_BOOT_PT_POOL_PAGES,
     KERN_DRV_BLK_STACK_PAGES, KERN_KERNEL_STACK_PAGES, KERN_RING1_PRIVATE_PAGES,
@@ -10,6 +9,7 @@ use os_abi::constants::{
     OP_PROCMGR_MEM_STATS, OP_PROCMGR_SCHED_STATS,
 };
 use os_abi::error::KernelErrorCode;
+use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::{IdlCell, IdlColumnDesc, IdlResultTable};
 use os_abi::operation_abi::DataFreshness;
 use os_svc_bus::{QueryContext, QueryProviderPort};
@@ -68,9 +68,9 @@ fn push_const_rows(t: &mut IdlResultTable, rows: &[(IdlCell, IdlCell, IdlCell)])
     }
 }
 
-/// Read-only query provider projecting live Ring 0/Ring 1 telemetry & compositor counters.
+/// Read-only query provider projecting single-source Domain A `KernelFastStatusSnapshot` & compositor counters.
 pub struct LiveTelemetryQueryProvider {
-    pub telem: ConsoleLiveTelemetry,
+    pub status: KernelFastStatusSnapshot,
     pub comp: CompositorStatsSnapshot,
     pub active_theme_id: u16,
     pub disks_online: u16,
@@ -86,7 +86,7 @@ impl QueryProviderPort for LiveTelemetryQueryProvider {
         ctx: &QueryContext<'_>,
         out: &mut IdlResultTable,
     ) -> Result<bool, KernelErrorCode> {
-        let s = self.telem;
+        let s = self.status;
         let pgb = ABI_PAGE_BYTES as u64;
         let freshness = DataFreshness::from_u8(s.freshness).unwrap_or(DataFreshness::Unavailable);
         let devices_online_cell = if s.provider_ready_flags == 0 && s.devices_online == 0 {
@@ -94,7 +94,7 @@ impl QueryProviderPort for LiveTelemetryQueryProvider {
         } else {
             IdlCell::U64(u64::from(s.devices_online))
         };
-        let disks_online = s.disks_online.max(self.disks_online);
+        let disks_online = u16::from(s.disks_online).max(self.disks_online);
         match ctx.operation_id {
             OP_CONSOLE_STATUS => {
                 reset_kv_table(out, "GATEOS LIVE SYSTEM STATUS (sys.status)");
@@ -180,7 +180,7 @@ impl QueryProviderPort for LiveTelemetryQueryProvider {
                         ),
                         (
                             const { IdlCell::text("direct_ipc_switches") },
-                            IdlCell::U64(s.direct_ipc_switches),
+                            IdlCell::U64(s.ipc_switches),
                             DOM_SCHED,
                         ),
                         (

@@ -105,11 +105,11 @@ impl SysdRuntimeState {
         &mut self,
         req: &os_abi::console_shm::ConsoleIpcRequest,
         peer: os_abi::operation_abi::AuthenticatedPeer,
-        telem: os_abi::console_shm::ConsoleLiveTelemetry,
+        status: os_abi::fast_status::KernelFastStatusSnapshot,
         now_tick: u64,
         reply: &mut os_abi::console_shm::ConsoleIpcReply,
     ) -> bool {
-        self.handle_non_t2_with_typed_table(req, peer, telem, now_tick, &[], None, reply)
+        self.handle_non_t2_with_typed_table(req, peer, status, now_tick, &[], None, reply)
     }
 
     /// Execute a T0/T1 request with an explicit declarative workspace manifest slice.
@@ -117,12 +117,12 @@ impl SysdRuntimeState {
         &mut self,
         req: &os_abi::console_shm::ConsoleIpcRequest,
         peer: os_abi::operation_abi::AuthenticatedPeer,
-        telem: os_abi::console_shm::ConsoleLiveTelemetry,
+        status: os_abi::fast_status::KernelFastStatusSnapshot,
         now_tick: u64,
         workspaces: &[os_svc_bus::WorkspaceManifest<'_>],
         reply: &mut os_abi::console_shm::ConsoleIpcReply,
     ) -> bool {
-        self.handle_non_t2_with_typed_table(req, peer, telem, now_tick, workspaces, None, reply)
+        self.handle_non_t2_with_typed_table(req, peer, status, now_tick, workspaces, None, reply)
     }
 
     /// Export visible client `SurfaceLease` records into Domain B so Ring 0 enforces hardware
@@ -238,8 +238,8 @@ fn run_sysd_loop(
     state.publish_compositor_leases(portal, false);
 
     let boot_domains_mask = portal
-        .read_live_telemetry()
-        .map_or(0, |t| t.attached_domains_mask);
+        .read_fast_status()
+        .map_or(0, |status| status.attached_domains_mask);
     // Project capability-scoped read-only catalog checked against real online domains & routes.
     portal.with_regions(|r| {
         let _ = project_registry_to_view_checked(
@@ -349,7 +349,9 @@ fn run_sysd_loop(
         }
 
         if wake == SYSD_WAKE_IDL_REQUEST {
-            let telem = portal.read_live_telemetry().unwrap_or_default();
+            let status = portal
+                .read_fast_status()
+                .unwrap_or(os_abi::fast_status::KernelFastStatusSnapshot::EMPTY);
             let (req, peer, live_theme_id, l0_frames) = portal.with_regions(|r| {
                 if r.heartbeat.render_epoch.load(Ordering::Acquire) >= 2 {
                     r.surface_leases.mark_watchdog_rerender_acked();
@@ -395,7 +397,7 @@ fn run_sysd_loop(
                     req.req_seq,
                     req.schema_fingerprint,
                     &req.wire_args[..wire_len],
-                    telem.policy_epoch.max(1),
+                    status.policy_epoch.max(1),
                 );
                 state.storage.flush_pending_watch(portal);
             } else {
@@ -418,7 +420,7 @@ fn run_sysd_loop(
                     let _ = state.handle_non_t2_with_typed_table(
                         &req,
                         peer,
-                        telem,
+                        status,
                         now_tick,
                         crate::DEFAULT_BOOT_WORKSPACES,
                         Some(r.typed_table),

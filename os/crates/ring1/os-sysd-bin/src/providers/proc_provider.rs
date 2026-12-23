@@ -2,7 +2,6 @@
 //! (`rescue.diag`) for Ring 1 `SYSD.ELF` (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
-use os_abi::console_shm::ConsoleLiveTelemetry;
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_PROCMGR, DOMAIN_RESCUE, IDL_MSG_FLAG_REQUEST,
     OP_COMPOSITOR_FOCUS_SWITCH, OP_PROCMGR_INSPECT, OP_RESCUE_DIAG,
@@ -11,10 +10,7 @@ use os_abi::error::KernelErrorCode;
 use os_abi::idl::{
     IdlCell, IdlColumnDesc, IdlFieldValue, IdlMessageHeader, IdlResultTable, IdlWireReader,
 };
-use os_abi::operation_abi::ProcessRealm;
-use os_abi::proc_snapshot::{
-    PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotEntry, ProcessSnapshotState, ProcessTableView,
-};
+use os_abi::proc_snapshot::{ProcessSnapshotState, ProcessTableView};
 use os_abi::rescue_diag::{RescueDiagClass, RescueDiagnosticRecord, RescueHintCode, RescueLayer};
 use os_abi::utf8::str_from_fixed;
 use os_svc_bus::{
@@ -44,9 +40,8 @@ const RESCUE_COLS: [IdlColumnDesc; 8] = [
 ];
 
 /// Read-only query provider projecting live Domain A process table (`proc.list`) and
-/// structured rescue diagnostic ring (`rescue.diag`).
+/// structured rescue diagnostic ring (`rescue.diag`) with zero fabricated fallback rows.
 pub struct ProcAndRescueQueryProvider<'a> {
-    pub telem: ConsoleLiveTelemetry,
     pub proc_view: &'a ProcessTableView,
     pub rescue_diags: &'a [RescueDiagnosticRecord],
     pub schema_fingerprint: u64,
@@ -108,14 +103,7 @@ impl ProcAndRescueQueryProvider<'_> {
         for col in PROC_COLS {
             let _ = out.add_column(col);
         }
-        let mut fallback = [ProcessSnapshotEntry::EMPTY; PROC_SNAPSHOT_MAX_ENTRIES];
-        let rows: &[ProcessSnapshotEntry] = if self.proc_view.entry_count > 0 {
-            self.proc_view.active_entries()
-        } else {
-            let n = build_fallback_rows(&self.telem, &mut fallback);
-            &fallback[..n]
-        };
-        for p in rows {
+        for p in self.proc_view.active_entries() {
             if let Some(rf) = ring_filter
                 && p.ring != rf
             {
@@ -307,38 +295,6 @@ fn format_domain_short(dom: u16, buf: &mut [u8; 16]) -> &str {
             str_from_fixed(buf, p)
         }
     }
-}
-
-fn build_fallback_rows(
-    telem: &ConsoleLiveTelemetry,
-    out: &mut [ProcessSnapshotEntry; PROC_SNAPSHOT_MAX_ENTRIES],
-) -> usize {
-    let n = usize::from(telem.active_procs).clamp(1, 4);
-    let defs: [(u16, &str, u8, ProcessRealm, u16, u32); 4] = [
-        (0, "kernel", 0, ProcessRealm::KernelCore, 0, 16),
-        (1, "SYSD.ELF", 1, ProcessRealm::GovernanceControl, 3, 24),
-        (2, "CONSOLE.ELF", 2, ProcessRealm::UserSession, 13, 12),
-        (3, "BLKDRV.ELF", 3, ProcessRealm::DriverHost, 5, 8),
-    ];
-    for (i, &(pid, name, ring, realm, dom, pages)) in defs.iter().take(n).enumerate() {
-        out[i] = ProcessSnapshotEntry {
-            pid,
-            asid: pid,
-            domain_id: dom,
-            ring,
-            realm: realm as u8,
-            state: if pid <= 1 {
-                ProcessSnapshotState::Running as u8
-            } else {
-                ProcessSnapshotState::Runnable as u8
-            },
-            committed_pages: pages,
-            vtime_ticks: telem.ticks_executed,
-            ..ProcessSnapshotEntry::EMPTY
-        }
-        .with_name(name);
-    }
-    n
 }
 
 /// T1 handler for `focus.switch [--slot <1..=7>]` bumping monotonic `focus_generation`

@@ -26,8 +26,8 @@ use os_tcb::ipc::{
 
 use crate::drivers::input_decode::{InputDecoderState, pump_shm_input_events};
 use crate::ipc::shm_io::{
-    LiveTelemDyn, blit_dirty_batch_from_shm, compute_attached_domains_mask, has_pending_upcalls,
-    publish_fast_status, push_shm_upcall_event, request_needs_live_telemetry, write_live_telemetry,
+    FastStatusDyn, blit_dirty_batch_from_shm, compute_attached_domains_mask, has_pending_upcalls,
+    publish_fast_status, push_shm_upcall_event,
 };
 
 struct ConsoleBridgeState {
@@ -76,7 +76,7 @@ fn bridge_ref() -> Option<&'static ConsoleBridgeState> {
 pub struct BridgeInitFacts {
     pub fb_desc: Option<BootFramebufferDesc>,
     pub portal_hhdm_va: u64,
-    pub dual_cpl3_active: bool,
+    pub multi_cpl3_active: bool,
     pub ticks_executed: u64,
     pub active_procs: u16,
     pub runnable_rt: u16,
@@ -88,8 +88,6 @@ pub struct BridgeInitFacts {
     pub online_cpus: u8,
     pub mem_committed_pages: u64,
     pub mem_total_pages: u64,
-    pub pool_used_blocks: u64,
-    pub pool_total_blocks: u64,
     pub policy_epoch: u64,
 }
 
@@ -133,15 +131,14 @@ pub unsafe fn init_bridge(facts_in: &BridgeInitFacts) -> bool {
         (*p).decoder.init_ps2_mouse();
         BRIDGE_READY = true;
         let st = &*p;
-        write_live_telemetry(
+        publish_fast_status(
             &st.facts,
             &st.portal_hdr,
-            &LiveTelemDyn {
+            &FastStatusDyn {
                 tick_seq: st.tick_seq,
                 ipc_switch_count: 0,
                 async_completed_count: 0,
                 snapshot_seq: 0,
-                domain_id: 0,
                 op_id: 0,
                 req_seq: 0,
                 attached_domains_mask: st.attached_domains_mask,
@@ -348,7 +345,7 @@ pub fn is_watchdog_rerender_acked() -> bool {
 /// Stamp kernel-verified `AuthenticatedPeer` and truthful live telemetry before Ring 2 -> Ring 1 handoff.
 #[inline(never)]
 pub fn prepare_idl_handoff(
-    domain_id: u16,
+    _domain_id: u16,
     op_id: u32,
     req_seq: u32,
     caller_pid: u16,
@@ -394,24 +391,19 @@ pub fn prepare_idl_handoff(
         core::ptr::write_volatile(peer_va as *mut AuthenticatedPeer, peer);
     }
 
-    if req_seq == 0 || request_needs_live_telemetry(st.facts.portal_hhdm_va) {
-        write_live_telemetry(
-            &st.facts,
-            &st.portal_hdr,
-            &LiveTelemDyn {
-                tick_seq: st.tick_seq,
-                ipc_switch_count: st.ipc_switch_count,
-                async_completed_count: st.async_completed_count,
-                snapshot_seq: st.snapshot_seq,
-                domain_id,
-                op_id,
-                req_seq,
-                attached_domains_mask: st.attached_domains_mask,
-            },
-        );
-    } else {
-        publish_fast_status(&st.facts, st.tick_seq, st.ipc_switch_count);
-    }
+    publish_fast_status(
+        &st.facts,
+        &st.portal_hdr,
+        &FastStatusDyn {
+            tick_seq: st.tick_seq,
+            ipc_switch_count: st.ipc_switch_count,
+            async_completed_count: st.async_completed_count,
+            snapshot_seq: st.snapshot_seq,
+            op_id,
+            req_seq,
+            attached_domains_mask: st.attached_domains_mask,
+        },
+    );
     0
 }
 

@@ -2,7 +2,7 @@
 //! `IdlSchemaRegistry`, `QueryProviderRegistry`, `ServiceHandlerRegistry`,
 //! `T2ActionExecutorRegistry`, and `ClassManagerRegistry` — zero edits to core dispatch!
 
-use os_abi::console_shm::{ConsoleIpcReply, ConsoleIpcRequest, ConsoleLiveTelemetry};
+use os_abi::console_shm::{ConsoleIpcReply, ConsoleIpcRequest};
 use os_abi::constants::{
     DOMAIN_NS, DOMAIN_STORAGE, DRV_CLASS_EXT_BASE, IDL_CONTRACT_IDEMPOTENT,
     IDL_CONTRACT_REQUIRES_APPROVAL, IDL_EFFECT_PRIVILEGED_POLICY, IDL_EFFECT_READ_ONLY,
@@ -13,6 +13,7 @@ use os_abi::constants::{
 };
 use os_abi::device_abi::DriverClassId;
 use os_abi::error::KernelErrorCode;
+use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::{
     IdlCell, IdlEffectMask, IdlOpContract, IdlParamSpec, IdlPrimitiveType, IdlResultTable,
     IdlWireWriter, copy_fixed_ascii,
@@ -238,7 +239,7 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
     assert!(!state.handle_non_t2_request(
         &unknown_req,
         test_peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         10,
         &mut reply,
     ));
@@ -260,7 +261,7 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
     assert!(!state.handle_non_t2_request(
         &zero_fp_req,
         test_peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         10,
         &mut reply,
     ));
@@ -276,9 +277,9 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
     assert!(state.handle_non_t2_request(
         &status_req,
         test_peer(),
-        ConsoleLiveTelemetry {
+        KernelFastStatusSnapshot {
             ticks_executed: 123,
-            ..ConsoleLiveTelemetry::default()
+            ..KernelFastStatusSnapshot::EMPTY
         },
         11,
         &mut reply,
@@ -301,7 +302,7 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
     assert!(!state.handle_non_t2_request(
         &empty_mount,
         test_peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         12,
         &mut reply,
     ));
@@ -327,7 +328,7 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
     assert!(state.handle_non_t2_request(
         &mount_req,
         test_peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         13,
         &mut reply,
     ));
@@ -361,7 +362,7 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
     assert!(state.handle_non_t2_request(
         &unmount_req,
         test_peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         14,
         &mut reply,
     ));
@@ -391,7 +392,7 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
     assert!(state.handle_non_t2_with_manifests(
         &ws_req,
         test_peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         15,
         WORKSPACES,
         &mut reply,
@@ -423,7 +424,7 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
     assert!(state.handle_non_t2_with_manifests(
         &ws_ok_req,
         test_peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         16,
         os_sysd_bin::DEFAULT_BOOT_WORKSPACES,
         &mut reply,
@@ -453,7 +454,7 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
     assert!(!state.handle_non_t2_with_manifests(
         &ws_err_req,
         test_peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         17,
         os_sysd_bin::DEFAULT_BOOT_WORKSPACES,
         &mut reply,

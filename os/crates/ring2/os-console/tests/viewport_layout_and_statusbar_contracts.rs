@@ -104,6 +104,7 @@ fn m3_viewport_help_ocap_prompt_enriched_tab_and_pinned_status_bar_zero_alloc() 
         disks_online: 1,
         storage_epoch: 0,
         locale_ready: false,
+        ..KernelFastStatusSnapshot::default()
     };
 
     // Measure strictly zero heap allocation across all M3 rendering paths!

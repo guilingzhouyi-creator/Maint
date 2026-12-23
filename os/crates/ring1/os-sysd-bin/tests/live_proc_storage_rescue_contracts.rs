@@ -3,15 +3,14 @@
 //! real `storage.list` subtree aggregation + `--include-self` + `storage.object.write/read`
 //! + `storage.entry.rename` + `<4 KiB` CRC32C catalog journal round-trip.
 
-use os_abi::console_shm::{
-    ConsoleIpcReply, ConsoleIpcRequest, ConsoleLiveTelemetry, ConsoleTypedTableReply,
-};
+use os_abi::console_shm::{ConsoleIpcReply, ConsoleIpcRequest, ConsoleTypedTableReply};
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_MEMORY, DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED, DOMAIN_STORAGE,
     KERN_CAP_RIGHT_ALL, OP_COMPOSITOR_FOCUS_SWITCH, OP_PROCMGR_INSPECT, OP_PROCMGR_MEM_STATS,
     OP_PROCMGR_SCHED_STATS, OP_RESCUE_DIAG, OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_LIST,
     OP_STORAGE_READ, OP_STORAGE_RENAME, OP_STORAGE_WRITE_NEW_VERSION, SVC_TIER_MAX,
 };
+use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::{IdlCell, IdlPrimitiveType, IdlWireWriter};
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, ProcessRealm};
 use os_abi::proc_snapshot::{
@@ -117,10 +116,10 @@ fn proc_list_renders_real_per_process_rows_and_distinct_domain_badges() {
     pt.publish(1, 1, 1000, &entries);
     state.proc_snapshot = pt.read_consistent().unwrap_or_default();
 
-    let telem = ConsoleLiveTelemetry {
+    let telem = KernelFastStatusSnapshot {
         active_procs: 4,
         freshness: DataFreshness::Live as u8,
-        ..ConsoleLiveTelemetry::default()
+        ..KernelFastStatusSnapshot::EMPTY
     };
 
     let mut reply = Box::new(ConsoleIpcReply::empty());
@@ -205,7 +204,7 @@ fn rescue_diag_ring_and_online_query_emit_agent_parseable_records() {
     assert!(state.handle_non_t2_with_typed_table(
         &req,
         peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         1000,
         &[],
         Some(&mut tt),
@@ -234,7 +233,7 @@ fn storage_list_real_aggregation_object_rw_rename_and_journal_roundtrip() {
     assert!(state.handle_non_t2_with_typed_table(
         &req,
         peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         200,
         &[],
         Some(&mut tt),
@@ -268,7 +267,7 @@ fn storage_list_real_aggregation_object_rw_rename_and_journal_roundtrip() {
     assert!(state.handle_non_t2_with_typed_table(
         &create_req,
         peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         201,
         &[],
         Some(&mut tt),
@@ -303,7 +302,7 @@ fn storage_list_real_aggregation_object_rw_rename_and_journal_roundtrip() {
     assert!(state.handle_non_t2_with_typed_table(
         &write_req,
         peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         202,
         &[],
         Some(&mut tt),
@@ -318,7 +317,7 @@ fn storage_list_real_aggregation_object_rw_rename_and_journal_roundtrip() {
     assert!(state.handle_non_t2_with_typed_table(
         &read_req,
         peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         203,
         &[],
         Some(&mut tt),
@@ -348,7 +347,7 @@ fn storage_list_real_aggregation_object_rw_rename_and_journal_roundtrip() {
     assert!(state.handle_non_t2_with_typed_table(
         &ren_req,
         peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         204,
         &[],
         Some(&mut tt),
@@ -395,7 +394,7 @@ fn storage_list_real_aggregation_object_rw_rename_and_journal_roundtrip() {
     assert!(state.handle_non_t2_with_typed_table(
         &focus_req,
         peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         205,
         &[],
         Some(&mut tt),

@@ -42,7 +42,7 @@ fn main() {
     let _ = state.handle_non_t2_request(
         &req,
         peer,
-        os_abi::ConsoleLiveTelemetry::default(),
+        os_abi::fast_status::KernelFastStatusSnapshot::EMPTY,
         10,
         &mut reply,
     );

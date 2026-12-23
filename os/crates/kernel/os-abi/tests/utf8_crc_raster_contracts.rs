@@ -4,7 +4,6 @@
 use os_abi::async_abi::{AsyncCqe, AsyncEventKind, AsyncSqe};
 use os_abi::bus_payload::ElicitationRespondPayload;
 use os_abi::codec::{Crc32cHasher, crc32c_abi, is_all_zero_fast};
-use os_abi::console_shm::ConsoleLiveTelemetry;
 use os_abi::constants::{
     ABI_DEVICE_DESC_MAGIC, ABI_INPUT_GRANT_MAGIC, ABI_MATCH_RULE_MAGIC, ABI_VERSION, KEY_BACKSPACE,
     KEY_C, KEY_ENTER, KEY_ESC, KEY_L, KEY_MOD_CTRL, KEY_TAB, SVC_APPROVAL_DECISION_APPROVE,
@@ -182,14 +181,6 @@ fn w6_crc32c_hasher_matches_flat_abi_crc_and_seal_roundtrips() {
     let sealed = raw_resp.seal();
     let parsed = ElicitationRespondPayload::parse(&raw_resp.to_le_bytes());
     assert_eq!(sealed, parsed);
-
-    let tele = ConsoleLiveTelemetry {
-        active_procs: 3,
-        ticks_executed: 99,
-        ..ConsoleLiveTelemetry::default()
-    }
-    .seal();
-    assert!(tele.validate().is_ok());
 
     let grant = InputQueueGrant {
         magic: ABI_INPUT_GRANT_MAGIC,

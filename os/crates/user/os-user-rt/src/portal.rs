@@ -17,8 +17,7 @@ use os_abi::console_shm::{
 };
 #[cfg(feature = "ring1-broker")]
 use os_abi::console_shm::{
-    ConsoleLiveTelemetry, SHM_UPCALL_RING_CONS_TAIL_OFF, SHM_UPCALL_RING_PROD_HEAD_OFF,
-    SHM_UPCALL_RING_SLOTS_OFF,
+    SHM_UPCALL_RING_CONS_TAIL_OFF, SHM_UPCALL_RING_PROD_HEAD_OFF, SHM_UPCALL_RING_SLOTS_OFF,
 };
 use os_abi::constants::{
     CONSOLE_CATALOG_CAP, KERN_CONSOLE_SHM_CATALOG_OFF, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF,
@@ -31,9 +30,8 @@ use os_abi::constants::{
 };
 #[cfg(feature = "ring1-broker")]
 use os_abi::constants::{
-    KERN_CONSOLE_SHM_LIVE_TELEM_OFF, KERN_CONSOLE_SHM_PEER_OFF,
-    KERN_CONSOLE_SHM_SURFACE_LEASES_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
-    KERN_CONSOLE_SHM_UPCALL_SLOTS,
+    KERN_CONSOLE_SHM_PEER_OFF, KERN_CONSOLE_SHM_SURFACE_LEASES_OFF,
+    KERN_CONSOLE_SHM_UPCALL_RING_OFF, KERN_CONSOLE_SHM_UPCALL_SLOTS,
 };
 use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
@@ -108,16 +106,12 @@ pub struct Ring2PortalRegions<'a> {
 enum PortalMode {
     ReadHeader,
     #[cfg(feature = "ring1-broker")]
-    ReadTelemetry,
-    #[cfg(feature = "ring1-broker")]
     Ring1,
     Ring2,
 }
 
 enum ProjectedPortal<'a> {
     Header(ConsoleShmPortalHeader),
-    #[cfg(feature = "ring1-broker")]
-    Telemetry(Option<ConsoleLiveTelemetry>),
     #[cfg(feature = "ring1-broker")]
     Ring1(Ring1PortalRegions<'a>),
     Ring2(Ring2PortalRegions<'a>),
@@ -165,13 +159,6 @@ impl PortalInner {
                 PortalMode::ReadHeader => ProjectedPortal::Header(core::ptr::read_volatile(
                     base as *const ConsoleShmPortalHeader,
                 )),
-                #[cfg(feature = "ring1-broker")]
-                PortalMode::ReadTelemetry => {
-                    let raw_t = core::ptr::read_volatile(
-                        (base + KERN_CONSOLE_SHM_LIVE_TELEM_OFF) as *const ConsoleLiveTelemetry,
-                    );
-                    ProjectedPortal::Telemetry(raw_t.validate().ok().map(|()| raw_t))
-                }
                 #[cfg(feature = "ring1-broker")]
                 PortalMode::Ring1 => {
                     let upcall_base = base + KERN_CONSOLE_SHM_UPCALL_RING_OFF;
@@ -317,13 +304,6 @@ impl Ring1PortalView {
         }
         loop {
             core::hint::spin_loop();
-        }
-    }
-    #[inline]
-    pub fn read_live_telemetry(&mut self) -> Option<ConsoleLiveTelemetry> {
-        match self.inner.project(PortalMode::ReadTelemetry) {
-            ProjectedPortal::Telemetry(t) => t,
-            _ => None,
         }
     }
     pub fn read_fast_status(&mut self) -> Option<KernelFastStatusSnapshot> {

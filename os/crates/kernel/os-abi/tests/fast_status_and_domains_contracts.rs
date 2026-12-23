@@ -12,7 +12,7 @@ use os_abi::fast_status::{
 
 #[test]
 fn fast_status_seqlock_roundtrip_and_monotonic_sequence() {
-    assert_eq!(core::mem::size_of::<KernelFastStatus>(), 64);
+    assert_eq!(core::mem::size_of::<KernelFastStatus>(), 128);
     assert_eq!(core::mem::align_of::<KernelFastStatus>(), 64);
     let cell = KernelFastStatus::new();
     let initial = cell.read_consistent();
@@ -26,13 +26,27 @@ fn fast_status_seqlock_roundtrip_and_monotonic_sequence() {
         mem_free_pages: 64_512,
         ipc_switches: 42,
         ticks_executed: 9_999,
+        async_completed: 17,
+        attached_domains_mask: 0x05FF,
+        snapshot_seq: 11,
+        req_seq: 9,
+        last_op_id: 3,
         active_procs: 6,
         active_timers: 2,
         devices_discovered: 11,
         devices_online: 9,
+        fw_nodes_verified: 4,
+        runnable_rt: 1,
+        runnable_fair: 5,
+        async_pending: 0,
+        fb_width: 1280,
+        fb_height: 720,
+        theme_preset_id: 2,
         online_cpus: 2,
         disks_online: 1,
         storage_epoch: 3,
+        freshness: 1,
+        provider_ready_flags: 1,
         locale_ready: true,
     };
     cell.publish(&snap);

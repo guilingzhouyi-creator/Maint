@@ -6,7 +6,6 @@
 use os_abi::bus_payload::ElicitationRespondPayload;
 use os_abi::console_shm::{
     CONSOLE_IPC_FLAG_CANCEL_JOB, CONSOLE_IPC_FLAG_PREVIEW, ConsoleIpcReply, ConsoleIpcRequest,
-    ConsoleLiveTelemetry,
 };
 use os_abi::constants::{
     DOMAIN_CONSOLE, DOMAIN_NS, DOMAIN_STORAGE, KERN_CAP_RIGHT_ALL, OP_CONSOLE_STATUS,
@@ -14,6 +13,7 @@ use os_abi::constants::{
     SVC_TIER_T0_READ_ONLY,
 };
 use os_abi::error::KernelErrorCode;
+use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::{IdlPrimitiveType, IdlWireWriter};
 use os_abi::native_bus::approval_action_sha256;
 use os_abi::operation_abi::{
@@ -99,11 +99,11 @@ fn q5_storage_mount_preview_zero_writes_stale_gen_and_rw_independent_approval() 
         .lookup_by_id(DOMAIN_STORAGE, OP_STORAGE_MOUNT)
         .map_or(0, |c| c.schema_fingerprint());
     let peer = peer_for(11, SVC_TIER_MAX);
-    let telem = ConsoleLiveTelemetry {
+    let telem = KernelFastStatusSnapshot {
         policy_epoch: 3,
         freshness: DataFreshness::Live as u8,
         provider_ready_flags: 1,
-        ..ConsoleLiveTelemetry::default()
+        ..KernelFastStatusSnapshot::EMPTY
     };
     let mut reply = ConsoleIpcReply::empty();
 
@@ -281,7 +281,7 @@ fn q5_workspace_live_dependency_probes_honest_telemetry_and_scoped_cancel() {
     let mut reply = ConsoleIpcReply::empty();
 
     // 1. Live telemetry with 1 online device + matching volume gen=2 -> READY!
-    let live_telem = ConsoleLiveTelemetry {
+    let live_telem = KernelFastStatusSnapshot {
         devices_discovered: 2,
         devices_online: 1,
         provider_ready_flags: 1,
@@ -289,7 +289,7 @@ fn q5_workspace_live_dependency_probes_honest_telemetry_and_scoped_cancel() {
         req_seq: 1,
         freshness: DataFreshness::Live as u8,
         policy_epoch: 1,
-        ..ConsoleLiveTelemetry::default()
+        ..KernelFastStatusSnapshot::EMPTY
     };
     let req = ConsoleIpcRequest {
         req_seq: 1,
@@ -321,14 +321,14 @@ fn q5_workspace_live_dependency_probes_honest_telemetry_and_scoped_cancel() {
         schema_fingerprint: status_fp,
         ..ConsoleIpcRequest::empty()
     };
-    let offline_telem = ConsoleLiveTelemetry {
+    let offline_telem = KernelFastStatusSnapshot {
         devices_discovered: 5,
         devices_online: 0,
         provider_ready_flags: 0,
         snapshot_seq: 42,
         req_seq: 2,
         freshness: DataFreshness::BootSnapshot as u8,
-        ..ConsoleLiveTelemetry::default()
+        ..KernelFastStatusSnapshot::EMPTY
     };
     assert!(state.handle_non_t2_request(&status_req, peer, offline_telem, 12, &mut reply));
     let mut saw_unavail = false;

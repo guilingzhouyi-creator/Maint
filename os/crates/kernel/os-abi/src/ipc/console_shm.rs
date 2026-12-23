@@ -1,14 +1,6 @@
-//! Zero-copy shared-memory console telemetry & SPSC input ring layout (`#![no_std]`,
-//! `#![forbid(unsafe_code)]`, 128 B CRC32C-sealed `ConsoleLiveTelemetry`).
+//! Zero-copy shared-memory console IPC, dirty-batch, and SPSC input ring layout
+//! (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
-use crate::codec::Crc32cHasher;
-use crate::constants::{ABI_CONSOLE_PORTAL_MAGIC, ABI_VERSION};
-use crate::error::KernelErrorCode;
-
-const TELEM_MAGIC_CRC_SEED: u32 = Crc32cHasher::const_seed(&ABI_CONSOLE_PORTAL_MAGIC.to_le_bytes());
-
-/// Request flag: callee consumes fresh Ring 0 `ConsoleLiveTelemetry`.
-pub const CONSOLE_IPC_FLAG_NEEDS_TELEMETRY: u16 = 1 << 0;
 /// Request flag: zero-side-effect `Preview` mode (`IDL_MSG_FLAG_PREVIEW`, 0 writes).
 pub const CONSOLE_IPC_FLAG_PREVIEW: u16 = 1 << 1;
 /// Request flag: scoped `CancelRequested` on an explicit same-principal job/receipt (`Ctrl+C`).
@@ -251,16 +243,18 @@ const _: () = {
         KERN_CONSOLE_SHM_FAST_STATUS_OFF, KERN_CONSOLE_SHM_HEARTBEAT_OFF,
         KERN_CONSOLE_SHM_IDL_REQ_OFF, KERN_CONSOLE_SHM_INPUT_CONS_OFF,
         KERN_CONSOLE_SHM_INPUT_RING_OFF, KERN_CONSOLE_SHM_INPUT_SLOTS,
-        KERN_CONSOLE_SHM_IPC_REPLY_OFF, KERN_CONSOLE_SHM_LIVE_TELEM_OFF,
-        KERN_CONSOLE_SHM_LOCALE_BYTES, KERN_CONSOLE_SHM_LOCALE_OFF, KERN_CONSOLE_SHM_PEER_OFF,
-        KERN_CONSOLE_SHM_POINTER_CONS_OFF, KERN_CONSOLE_SHM_POINTER_RING_OFF,
-        KERN_CONSOLE_SHM_POINTER_SLOTS, KERN_CONSOLE_SHM_PROC_TABLE_OFF,
-        KERN_CONSOLE_SHM_RESCUE_DIAG_OFF, KERN_CONSOLE_SHM_STORAGE_WATCH_OFF,
-        KERN_CONSOLE_SHM_SURFACE_OFF, KERN_CONSOLE_SHM_TYPED_TABLE_OFF,
-        KERN_CONSOLE_SHM_UPCALL_RING_OFF,
+        KERN_CONSOLE_SHM_IPC_REPLY_OFF, KERN_CONSOLE_SHM_LOCALE_BYTES, KERN_CONSOLE_SHM_LOCALE_OFF,
+        KERN_CONSOLE_SHM_PEER_OFF, KERN_CONSOLE_SHM_POINTER_CONS_OFF,
+        KERN_CONSOLE_SHM_POINTER_RING_OFF, KERN_CONSOLE_SHM_POINTER_SLOTS,
+        KERN_CONSOLE_SHM_PROC_TABLE_OFF, KERN_CONSOLE_SHM_RESCUE_DIAG_OFF,
+        KERN_CONSOLE_SHM_STORAGE_WATCH_OFF, KERN_CONSOLE_SHM_SURFACE_OFF,
+        KERN_CONSOLE_SHM_TYPED_TABLE_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
     };
-    assert!(KERN_CONSOLE_SHM_FAST_STATUS_OFF + 64 <= KERN_CONSOLE_SHM_LIVE_TELEM_OFF);
-    assert!(KERN_CONSOLE_SHM_LIVE_TELEM_OFF + 128 <= KERN_CONSOLE_SHM_PROC_TABLE_OFF);
+    assert!(
+        KERN_CONSOLE_SHM_FAST_STATUS_OFF
+            + core::mem::size_of::<crate::fast_status::KernelFastStatus>()
+            <= KERN_CONSOLE_SHM_PROC_TABLE_OFF
+    );
     assert!(
         KERN_CONSOLE_SHM_PROC_TABLE_OFF
             + core::mem::size_of::<crate::proc_snapshot::KernelProcessTableSnapshot>()
@@ -328,121 +322,3 @@ const _: () = {
 pub const SHM_INPUT_RING_PROD_HEAD_OFF: usize = 0;
 pub const SHM_INPUT_RING_CONS_TAIL_OFF: usize = 64;
 pub const SHM_INPUT_RING_SLOTS_OFF: usize = 128;
-
-/// 128-byte CRC32C-sealed live Ring 0 + Ring 1 telemetry snapshot written by Ring 0 into
-/// `portal.idl_rep_offset` on `IdlChannelCall` (zero hardcoded numbers in Ring 2).
-#[repr(C, align(64))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ConsoleLiveTelemetry {
-    pub magic: u32,
-    pub abi_version: u16,
-    pub active_procs: u16,
-    pub ticks_executed: u64,
-    pub runnable_rt: u16,
-    pub runnable_fair: u16,
-    pub active_timers: u16,
-    pub async_pending: u16,
-    pub direct_ipc_switches: u64,
-    pub async_completed: u64,
-    pub devices_discovered: u16,
-    pub devices_online: u16,
-    pub fw_nodes_verified: u16,
-    pub disks_online: u16,
-    pub mem_committed_pages: u64,
-    pub mem_total_pages: u64,
-    pub fb_width: u32,
-    pub fb_height: u32,
-    pub policy_epoch: u64,
-    pub pool_used_blocks: u64,
-    pub pool_total_blocks: u64,
-    pub last_op_id: u32,
-    pub last_status: u16,
-    pub theme_preset_id: u16,
-    /// Echoed caller request correlation sequence (rejects out-of-order/stale replies).
-    pub req_seq: u32,
-    /// Responding service domain ID (validated against caller request domain).
-    pub response_domain_id: u16,
-    /// Explicit provenance (`DataFreshness`: Live / BootSnapshot / Stale / Unavailable).
-    pub freshness: u8,
-    /// Bitmask of provider readiness flags for this snapshot.
-    pub provider_ready_flags: u8,
-    /// Monotonic kernel fact snapshot sequence (read-only replays never inflate activity).
-    pub snapshot_seq: u32,
-    /// Bitmask of domains actually attached and live in Ring 0/Ring 1.
-    pub attached_domains_mask: u32,
-    pub reserved0: u32,
-    pub crc32c: u32,
-}
-
-const _: () = {
-    assert!(core::mem::size_of::<ConsoleLiveTelemetry>() == 128);
-    assert!(core::mem::align_of::<ConsoleLiveTelemetry>() == 64);
-    assert!(core::mem::offset_of!(ConsoleLiveTelemetry, crc32c) == 124);
-};
-
-impl ConsoleLiveTelemetry {
-    #[inline]
-    const fn compute_crc_with_valid_magic(&self) -> u32 {
-        let words = [
-            (self.abi_version as u32) | ((self.active_procs as u32) << 16),
-            self.ticks_executed as u32,
-            (self.ticks_executed >> 32) as u32,
-            (self.runnable_rt as u32) | ((self.runnable_fair as u32) << 16),
-            (self.active_timers as u32) | ((self.async_pending as u32) << 16),
-            self.direct_ipc_switches as u32,
-            (self.direct_ipc_switches >> 32) as u32,
-            self.async_completed as u32,
-            (self.async_completed >> 32) as u32,
-            (self.devices_discovered as u32) | ((self.devices_online as u32) << 16),
-            (self.fw_nodes_verified as u32) | ((self.disks_online as u32) << 16),
-            self.mem_committed_pages as u32,
-            (self.mem_committed_pages >> 32) as u32,
-            self.mem_total_pages as u32,
-            (self.mem_total_pages >> 32) as u32,
-            self.fb_width,
-            self.fb_height,
-            self.policy_epoch as u32,
-            (self.policy_epoch >> 32) as u32,
-            self.pool_used_blocks as u32,
-            (self.pool_used_blocks >> 32) as u32,
-            self.pool_total_blocks as u32,
-            (self.pool_total_blocks >> 32) as u32,
-            self.last_op_id,
-            (self.last_status as u32) | ((self.theme_preset_id as u32) << 16),
-            self.req_seq,
-            (self.response_domain_id as u32)
-                | ((self.freshness as u32) << 16)
-                | ((self.provider_ready_flags as u32) << 24),
-            self.snapshot_seq,
-            self.attached_domains_mask,
-            self.reserved0,
-        ];
-        let mut h = Crc32cHasher::from_raw_seed(TELEM_MAGIC_CRC_SEED);
-        h.write_u32_words(&words);
-        h.finish()
-    }
-
-    #[must_use]
-    pub const fn seal(mut self) -> Self {
-        self.magic = ABI_CONSOLE_PORTAL_MAGIC;
-        self.abi_version = ABI_VERSION;
-        self.crc32c = self.compute_crc_with_valid_magic();
-        self
-    }
-
-    pub fn validate(&self) -> Result<(), KernelErrorCode> {
-        if self.magic != ABI_CONSOLE_PORTAL_MAGIC {
-            return Err(KernelErrorCode::InvalidMagic);
-        }
-        if self.abi_version != ABI_VERSION {
-            return Err(KernelErrorCode::UnsupportedVersion);
-        }
-        if self.reserved0 != 0 {
-            return Err(KernelErrorCode::ReservedNonZero);
-        }
-        if self.compute_crc_with_valid_magic() != self.crc32c {
-            return Err(KernelErrorCode::InvalidCrc);
-        }
-        Ok(())
-    }
-}

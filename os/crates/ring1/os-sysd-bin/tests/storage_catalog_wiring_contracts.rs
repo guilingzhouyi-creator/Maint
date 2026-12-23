@@ -5,8 +5,8 @@
 
 use os_abi::catalog_view::CatalogProjectionView;
 use os_abi::console_shm::{
-    CONSOLE_IPC_FLAG_PREVIEW, ConsoleIpcReply, ConsoleIpcRequest, ConsoleLiveTelemetry,
-    ConsoleTypedTableReply, REPLY_KIND_TYPED_TABLE,
+    CONSOLE_IPC_FLAG_PREVIEW, ConsoleIpcReply, ConsoleIpcRequest, ConsoleTypedTableReply,
+    REPLY_KIND_TYPED_TABLE,
 };
 use os_abi::constants::{
     DOMAIN_STORAGE, KERN_CAP_RIGHT_ALL, OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_DELETE,
@@ -14,6 +14,7 @@ use os_abi::constants::{
     SVC_TIER_MAX,
 };
 use os_abi::error::KernelErrorCode;
+use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::{IdlCell, IdlPrimitiveType, IdlWireWriter};
 use os_abi::operation_abi::{AuthenticatedPeer, CatalogEntryState, DataFreshness, ProcessRealm};
 use os_abi::storage_fs_abi::{PartitionDesc, PartitionScheme, StorageWatchKind};
@@ -32,17 +33,16 @@ fn admin_peer() -> AuthenticatedPeer {
     }
 }
 
-fn live_telem() -> ConsoleLiveTelemetry {
-    ConsoleLiveTelemetry {
+fn live_telem() -> KernelFastStatusSnapshot {
+    KernelFastStatusSnapshot {
         active_procs: 5,
         mem_committed_pages: 128,
         mem_total_pages: 65_536,
         policy_epoch: 1,
         freshness: DataFreshness::Live as u8,
         provider_ready_flags: 1,
-        ..ConsoleLiveTelemetry::default()
+        ..KernelFastStatusSnapshot::EMPTY
     }
-    .seal()
 }
 
 fn first_chunk_str(reply: &ConsoleIpcReply) -> &str {

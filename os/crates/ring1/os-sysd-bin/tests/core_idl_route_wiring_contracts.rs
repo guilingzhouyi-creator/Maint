@@ -6,8 +6,8 @@
 
 use os_abi::catalog_view::CatalogProjectionView;
 use os_abi::console_shm::{
-    CONSOLE_IPC_FLAG_PREVIEW, ConsoleIpcReply, ConsoleIpcRequest, ConsoleLiveTelemetry,
-    ConsoleTypedTableReply, REPLY_KIND_TYPED_TABLE,
+    CONSOLE_IPC_FLAG_PREVIEW, ConsoleIpcReply, ConsoleIpcRequest, ConsoleTypedTableReply,
+    REPLY_KIND_TYPED_TABLE,
 };
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_IDL_REGISTRY, DOMAIN_NS, DOMAIN_STORAGE, IDL_CONTRACT_LOCAL_RING2,
@@ -16,6 +16,7 @@ use os_abi::constants::{
     OP_STORAGE_MOUNT, OP_STORAGE_POOL_INSPECT, OP_STORAGE_SNAPSHOT, OP_STORAGE_UNMOUNT,
     SVC_TIER_MAX,
 };
+use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::{IdlCell, IdlPrimitiveType, IdlWireWriter};
 use os_abi::operation_abi::{AuthenticatedPeer, CatalogEntryState, DataFreshness, ProcessRealm};
 use os_svc_bus::project_registry_to_view_checked;
@@ -35,17 +36,16 @@ fn admin_peer() -> AuthenticatedPeer {
     }
 }
 
-fn live_telem() -> ConsoleLiveTelemetry {
-    ConsoleLiveTelemetry {
+fn live_telem() -> KernelFastStatusSnapshot {
+    KernelFastStatusSnapshot {
         active_procs: 5,
         mem_committed_pages: 128,
         mem_total_pages: 65_536,
         policy_epoch: 1,
         freshness: DataFreshness::Live as u8,
         provider_ready_flags: 1,
-        ..ConsoleLiveTelemetry::default()
+        ..KernelFastStatusSnapshot::EMPTY
     }
-    .seal()
 }
 
 fn first_chunk_str(reply: &ConsoleIpcReply) -> &str {

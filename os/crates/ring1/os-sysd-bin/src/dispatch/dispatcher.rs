@@ -4,10 +4,11 @@
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::console_shm::{
     CONSOLE_IPC_FLAG_CANCEL_JOB, CONSOLE_IPC_FLAG_PREVIEW, ConsoleIpcReply, ConsoleIpcRequest,
-    ConsoleLiveTelemetry, ConsoleTypedTableReply,
+    ConsoleTypedTableReply,
 };
 use os_abi::constants::{IDL_MSG_FLAG_PREVIEW, SVC_RECEIPT_DEFAULT_TTL_TICKS};
 use os_abi::error::KernelErrorCode;
+use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::IdlResultTable;
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, PlanLifecyclePhase, ProcessRealm};
 use os_abi::stream_abi::StreamOriginBadge;
@@ -65,7 +66,7 @@ impl SysdRuntimeState {
         &mut self,
         req: &ConsoleIpcRequest,
         peer: AuthenticatedPeer,
-        telem: ConsoleLiveTelemetry,
+        status: KernelFastStatusSnapshot,
         now_tick: u64,
         workspaces: &[WorkspaceManifest<'_>],
         mut typed_table: Option<&mut ConsoleTypedTableReply>,
@@ -75,11 +76,11 @@ impl SysdRuntimeState {
         reply.req_seq = req.req_seq;
         let render_epoch = self.stream_ring.render_epoch();
         reply.render_epoch = render_epoch;
-        let freshness = DataFreshness::from_u8(telem.freshness).unwrap_or(DataFreshness::Live);
+        let freshness = DataFreshness::from_u8(status.freshness).unwrap_or(DataFreshness::Live);
         reply.freshness = freshness as u8;
         reply.origin_badge =
             StreamOriginBadge::new(req.domain_id, ProcessRealm::GovernanceControl, freshness, 0);
-        let policy_epoch = telem.policy_epoch.max(1);
+        let policy_epoch = status.policy_epoch.max(1);
 
         // 0. Scoped Ring 2 `Ctrl+C` remote cancellation request (`CancelRequested`, same principal only).
         if (req.request_flags & CONSOLE_IPC_FLAG_CANCEL_JOB) != 0 {
@@ -120,7 +121,7 @@ impl SysdRuntimeState {
         // 1. Registered read-only QueryProviderRegistry dispatch.
         if let Some(pidx) = self.query_routes.resolve(req.domain_id, req.operation_id) {
             let telem_prov = LiveTelemetryQueryProvider {
-                telem,
+                status,
                 comp: self.compositor.snapshot_stats(),
                 active_theme_id: self.active_theme_id,
                 disks_online: u16::from(self.storage.device_count),
@@ -136,7 +137,6 @@ impl SysdRuntimeState {
             };
             let diag_n = usize::from(self.rescue_diag_count).min(self.rescue_diags.len());
             let proc_prov = ProcAndRescueQueryProvider {
-                telem,
                 proc_view: &self.proc_snapshot,
                 rescue_diags: &self.rescue_diags[..diag_n],
                 schema_fingerprint: req.schema_fingerprint,
@@ -312,7 +312,7 @@ impl SysdRuntimeState {
                     registry: &self.registry,
                     approvals: &self.approvals,
                     dev_loop: &self.dev_loop,
-                    telem,
+                    status,
                     schema_fingerprint: req.schema_fingerprint,
                 };
                 ws_h.handle(&hctx, target_tbl)

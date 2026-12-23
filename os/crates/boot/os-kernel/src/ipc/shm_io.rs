@@ -7,15 +7,13 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use os_abi::compositor_abi::{ConsoleShmPortalHeader, SurfaceLease, clip_rect_against_lease};
 use os_abi::console_shm::{
-    CONSOLE_IPC_FLAG_NEEDS_TELEMETRY, ConsoleDirtyBatch, ConsoleIpcRequest, ConsoleLiveTelemetry,
-    SHM_UPCALL_RING_CONS_TAIL_OFF, SHM_UPCALL_RING_DROPPED_OFF, SHM_UPCALL_RING_PROD_HEAD_OFF,
-    SHM_UPCALL_RING_SLOTS_OFF,
+    ConsoleDirtyBatch, SHM_UPCALL_RING_CONS_TAIL_OFF, SHM_UPCALL_RING_DROPPED_OFF,
+    SHM_UPCALL_RING_PROD_HEAD_OFF, SHM_UPCALL_RING_SLOTS_OFF,
 };
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_FIRMWARE, DOMAIN_GOV,
     DOMAIN_IDL_REGISTRY, DOMAIN_MEMORY, DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED,
     DOMAIN_STORAGE, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF, KERN_CONSOLE_SHM_FAST_STATUS_OFF,
-    KERN_CONSOLE_SHM_IDL_REQ_OFF, KERN_CONSOLE_SHM_LIVE_TELEM_OFF,
     KERN_CONSOLE_SHM_MAX_DIRTY_RECTS, KERN_CONSOLE_SHM_PROC_TABLE_OFF,
     KERN_CONSOLE_SHM_UPCALL_RING_OFF, KERN_CONSOLE_SHM_UPCALL_SLOTS,
 };
@@ -43,18 +41,6 @@ pub unsafe fn crc32c_raw_prefix(ptr: *const u8, prefix_len: usize) -> u32 {
     os_abi::codec::crc32c_abi(bytes)
 }
 
-/// Inspect Ring 2's SHM `ConsoleIpcRequest::request_flags` to determine whether the callee
-/// consumes a freshly sealed 128 B `ConsoleLiveTelemetry` snapshot (zero Ring 1 op hardcoding).
-#[inline]
-pub fn request_needs_live_telemetry(portal_hhdm_va: u64) -> bool {
-    let req_ptr = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_IDL_REQ_OFF as u64)
-        as *const ConsoleIpcRequest;
-    // SAFETY: `KERN_CONSOLE_SHM_IDL_REQ_OFF + sizeof(ConsoleIpcRequest)` lies inside the
-    // validated HHDM SHM portal mapped RW+NX (`PTE_USER = 0`).
-    let flags = unsafe { core::ptr::read_volatile(core::ptr::addr_of!((*req_ptr).request_flags)) };
-    (flags & CONSOLE_IPC_FLAG_NEEDS_TELEMETRY) != 0
-}
-
 #[inline]
 pub const fn compute_attached_domains_mask(f: &BridgeInitFacts) -> u32 {
     (1u32 << DOMAIN_CONSOLE)
@@ -78,7 +64,7 @@ pub const fn compute_attached_domains_mask(f: &BridgeInitFacts) -> u32 {
         } else {
             0
         })
-        | (if (f.disks_online as u64 | f.pool_total_blocks) > 0 {
+        | (if f.disks_online > 0 {
             1u32 << DOMAIN_STORAGE
         } else {
             0
@@ -242,103 +228,74 @@ fn live_committed_pages(f: &BridgeInitFacts) -> u64 {
         .saturating_add(crate::mm::mem_domain::live_used_pages())
 }
 
-/// Dynamic counters passed by reference into [`write_live_telemetry`] (3 register args, 0 stack spills).
-pub struct LiveTelemDyn {
+/// Dynamic counters passed by reference into [`publish_fast_status`] (single authoritative
+/// Domain A 128 B Seqlock publication, zero CRC32C overhead).
+pub struct FastStatusDyn {
     pub tick_seq: u64,
     pub ipc_switch_count: u64,
     pub async_completed_count: u64,
     pub snapshot_seq: u32,
-    pub domain_id: u16,
     pub op_id: u32,
     pub req_seq: u32,
     pub attached_domains_mask: u32,
 }
 
-/// Seal and publish a 128-byte `ConsoleLiveTelemetry` snapshot into HHDM SHM `idl_rep_offset`.
+/// Publish the single authoritative Domain A 128 B `KernelFastStatus` seqlock + live
+/// `KernelProcessTableSnapshot` (zero CRC32C overhead).
 #[inline(never)]
-pub fn write_live_telemetry(f: &BridgeInitFacts, hdr: &ConsoleShmPortalHeader, d: &LiveTelemDyn) {
-    let (fb_w, fb_h) = f.fb_desc.map_or((0, 0), |b| (b.width, b.height));
-    let freshness = if f.dual_cpl3_active {
+pub fn publish_fast_status(
+    facts: &BridgeInitFacts,
+    hdr: &ConsoleShmPortalHeader,
+    dyn_vals: &FastStatusDyn,
+) {
+    let total_committed = live_committed_pages(facts);
+    let (fb_w, fb_h) = facts
+        .fb_desc
+        .map_or((0u16, 0u16), |desc| (desc.width as u16, desc.height as u16));
+    let freshness = if facts.multi_cpl3_active {
         DataFreshness::Live as u8
     } else {
         DataFreshness::BootSnapshot as u8
     };
-    let total_committed = live_committed_pages(f);
-    let telem = ConsoleLiveTelemetry {
-        magic: 0,
-        abi_version: 0,
-        active_procs: f.active_procs,
-        ticks_executed: d.tick_seq,
-        runnable_rt: f.runnable_rt,
-        runnable_fair: f.active_procs,
-        active_timers: f.active_timers,
-        async_pending: 0,
-        direct_ipc_switches: d.ipc_switch_count,
-        async_completed: d.async_completed_count,
-        devices_discovered: f.devices_discovered,
-        devices_online: f.devices_online,
-        fw_nodes_verified: f.fw_nodes_verified,
-        disks_online: f.disks_online,
-        mem_committed_pages: total_committed,
-        mem_total_pages: f.mem_total_pages,
-        fb_width: fb_w,
-        fb_height: fb_h,
-        policy_epoch: f.policy_epoch,
-        pool_used_blocks: f.pool_used_blocks,
-        pool_total_blocks: f.pool_total_blocks,
-        last_op_id: d.op_id,
-        last_status: 0,
-        theme_preset_id: hdr.theme_preset_id,
-        req_seq: d.req_seq,
-        response_domain_id: d.domain_id,
-        freshness,
-        provider_ready_flags: u8::from(f.dual_cpl3_active),
-        snapshot_seq: d.snapshot_seq,
-        attached_domains_mask: d.attached_domains_mask,
-        reserved0: 0,
-        crc32c: 0,
-    }
-    .seal();
-    let rep_va = f
-        .portal_hhdm_va
-        .wrapping_add(KERN_CONSOLE_SHM_LIVE_TELEM_OFF as u64);
-    // SAFETY: Domain A Page 0 (`256..384`) holds `ConsoleLiveTelemetry` under HHDM RW (`PTE_USER = 0`).
-    unsafe {
-        core::ptr::write(rep_va as *mut ConsoleLiveTelemetry, telem);
-    }
-    publish_fast_status(f, d.tick_seq, d.ipc_switch_count);
-    core::sync::atomic::fence(Ordering::Release);
-}
-
-/// Publish lightweight Domain A seqlock status update without recomputing full 128 B CRC32C.
-#[inline(never)]
-pub fn publish_fast_status(f: &BridgeInitFacts, tick_seq: u64, ipc_switch_count: u64) {
-    let total_committed = live_committed_pages(f);
-    let fast_va = f
+    let fast_va = facts
         .portal_hhdm_va
         .wrapping_add(KERN_CONSOLE_SHM_FAST_STATUS_OFF as u64);
-    // SAFETY: Domain A Page 0 (`128..192`) holds initialized `KernelFastStatus` under HHDM.
+    // SAFETY: Domain A Page 0 (`128..256`) holds initialized 128 B `KernelFastStatus` under HHDM.
     let fast = unsafe { &*(fast_va as *const KernelFastStatus) };
     fast.publish(&KernelFastStatusSnapshot {
-        policy_epoch: f.policy_epoch,
+        policy_epoch: facts.policy_epoch,
         mem_committed_pages: total_committed,
-        mem_total_pages: f.mem_total_pages,
-        mem_free_pages: f.mem_total_pages.saturating_sub(total_committed),
-        ipc_switches: ipc_switch_count,
-        ticks_executed: tick_seq,
-        active_procs: f.active_procs,
-        active_timers: f.active_timers,
-        devices_discovered: f.devices_discovered,
-        devices_online: f.devices_online,
-        online_cpus: f.online_cpus,
-        disks_online: f.disks_online as u8,
+        mem_total_pages: facts.mem_total_pages,
+        mem_free_pages: facts.mem_total_pages.saturating_sub(total_committed),
+        ipc_switches: dyn_vals.ipc_switch_count,
+        ticks_executed: dyn_vals.tick_seq,
+        async_completed: dyn_vals.async_completed_count,
+        attached_domains_mask: dyn_vals.attached_domains_mask,
+        snapshot_seq: dyn_vals.snapshot_seq,
+        req_seq: dyn_vals.req_seq,
+        last_op_id: dyn_vals.op_id,
+        active_procs: facts.active_procs,
+        active_timers: facts.active_timers,
+        devices_discovered: facts.devices_discovered,
+        devices_online: facts.devices_online,
+        fw_nodes_verified: facts.fw_nodes_verified,
+        runnable_rt: facts.runnable_rt,
+        runnable_fair: facts.active_procs,
+        async_pending: 0,
+        fb_width: fb_w,
+        fb_height: fb_h,
+        theme_preset_id: hdr.theme_preset_id,
+        online_cpus: facts.online_cpus,
+        disks_online: facts.disks_online as u8,
         storage_epoch: 0,
+        freshness,
+        provider_ready_flags: u8::from(facts.multi_cpl3_active),
         locale_ready: false,
     });
-    let pt_va = f
+    let pt_va = facts
         .portal_hhdm_va
         .wrapping_add(KERN_CONSOLE_SHM_PROC_TABLE_OFF as u64);
     // SAFETY: Domain A Page 0 (`512..1088`) holds `KernelProcessTableSnapshot` under HHDM RW.
     let pt = unsafe { &*(pt_va as *const KernelProcessTableSnapshot) };
-    crate::proc::context_switch::publish_process_table_snapshot(tick_seq, pt);
+    crate::proc::context_switch::publish_process_table_snapshot(dyn_vals.tick_seq, pt);
 }
