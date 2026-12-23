@@ -10,10 +10,8 @@ updates:
     commit-message:
       prefix: "build(deps)"
     ignore:
-      # `winreg 0.56` and `tempfile 3.27` still depend on `windows-sys ^0.61`;
-      # jumping `windows`/`windows-sys` to >=0.100 triggers duplicate-crate bans and breaking BSTR API shifts.
-      - dependency-name: "windows"
-        versions: [">= 0.100.0"]
+      # `winreg 0.56`, `libloading 0.9`, and `tempfile 3.27` still depend on `windows-sys ^0.61`;
+      # jumping `windows-sys` to >=0.100 would duplicate `windows-sys` itself until they upgrade.
       - dependency-name: "windows-sys"
         versions: [">= 0.100.0"]
     groups:
