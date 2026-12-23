@@ -117,17 +117,41 @@ impl SysdRuntimeState {
         rescue_diags: [os_abi::rescue_diag::RescueDiagnosticRecord::EMPTY; 8],
         rescue_diag_count: 0,
         source_freshness: SourceFreshnessTracker::ZERO,
+        pending_modal: crate::ui::pending_modal::PendingT2Modal::ZERO,
     };
 
     /// Handle a single Ring 2 client instance exit/fault without wiping unrelated session mounts or receipts.
     pub fn on_ring2_instance_terminated(&mut self, portal: &mut os_user_rt::Ring1PortalView) {
-        self.focus_gen = self.focus_gen.saturating_add(1);
-        let _ = os_user_rt::sys_input_focus_bump(self.focus_gen);
-        let _ = self
-            .compositor
-            .scene_mut()
-            .remove_layer(2, u32::from(os_abi::constants::DOMAIN_GOV));
-        self.publish_compositor_leases(portal, false);
+        self.release_t2_modal_layer(portal);
+    }
+
+    /// Route one validated Ring 0 `KernelUpcallEvent` to the owning Ring 1 supervisor loop.
+    pub fn route_kernel_upcall(&mut self, ev: &os_abi::upcall_abi::KernelUpcallEvent) -> bool {
+        if ev.validate().is_err() {
+            return false;
+        }
+        self.upcalls_drained = self.upcalls_drained.saturating_add(1);
+        match os_abi::upcall_abi::KernelUpcallKind::from_u16(ev.kind) {
+            Some(
+                os_abi::upcall_abi::KernelUpcallKind::ProcExited
+                | os_abi::upcall_abi::KernelUpcallKind::DomainFault
+                | os_abi::upcall_abi::KernelUpcallKind::WatchdogAlert
+                | os_abi::upcall_abi::KernelUpcallKind::MemoryPressure,
+            ) => self.proc_loop.record_watchdog_tick(),
+            Some(
+                os_abi::upcall_abi::KernelUpcallKind::DeviceHotplug
+                | os_abi::upcall_abi::KernelUpcallKind::DeviceUnplug
+                | os_abi::upcall_abi::KernelUpcallKind::IrqTriggered,
+            ) => self.dev_loop.record_watchdog_tick(),
+            Some(
+                os_abi::upcall_abi::KernelUpcallKind::SecurityViolation
+                | os_abi::upcall_abi::KernelUpcallKind::CapRevoked,
+            ) => {
+                self.gov_loop.record_watchdog_tick();
+            }
+            _ => {}
+        }
+        true
     }
 
     /// Explicit session logout teardown: revokes session mounts, pending approvals, and pending receipts.

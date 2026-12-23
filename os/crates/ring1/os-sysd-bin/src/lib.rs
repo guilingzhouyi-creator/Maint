@@ -99,6 +99,7 @@ pub struct SysdRuntimeState {
     pub rescue_diags: [os_abi::rescue_diag::RescueDiagnosticRecord; 8],
     pub rescue_diag_count: u8,
     pub source_freshness: boot::state_init::SourceFreshnessTracker,
+    pub pending_modal: ui::pending_modal::PendingT2Modal,
 }
 
 impl Default for SysdRuntimeState {
@@ -167,6 +168,7 @@ impl SysdRuntimeState {
             rescue_diags: [os_abi::rescue_diag::RescueDiagnosticRecord::EMPTY; 8],
             rescue_diag_count: 0,
             source_freshness: boot::state_init::SourceFreshnessTracker::ZERO,
+            pending_modal: ui::pending_modal::PendingT2Modal::ZERO,
         }
     }
 }
@@ -273,12 +275,11 @@ fn run_sysd_loop(
     let mut selfcheck_watchdog_injected = false;
 
     loop {
-        let wake = sys_wait_notify(1);
+        let wait_hint = u64::from(!state.pending_modal.active);
+        let wake = sys_wait_notify(wait_hint);
         let now_tick = user_monotonic_ticks();
         while let Some(ev) = portal.poll_upcall_event() {
-            if ev.validate().is_ok() {
-                state.upcalls_drained = state.upcalls_drained.saturating_add(1);
-            }
+            let _ = state.route_kernel_upcall(&ev);
         }
 
         if wake == SYSD_WAKE_RING2_EXITED || wake == SYSD_WAKE_RING2_FAULTED {
@@ -288,6 +289,10 @@ fn run_sysd_loop(
                 sys_exit_console(KERN_USER_EXIT_SELFCHECK_OK);
             }
             continue;
+        }
+
+        if state.pending_modal.active {
+            let _ = state.step_pending_t2_modal(portal, now_tick);
         }
 
         if wake == SYSD_WAKE_WATCHDOG_TICK {
@@ -381,7 +386,7 @@ fn run_sysd_loop(
                 dispatch::reply_fmt::validate_operation_ir(&state.registry, &req, peer, true)
                     .is_ok();
             if !is_preview && (is_t2 || rw_needs_modal) && ir_valid {
-                let _ = state.run_t2_approval_modal(
+                if !state.begin_t2_approval_modal(
                     portal,
                     peer,
                     req.domain_id,
@@ -390,8 +395,21 @@ fn run_sysd_loop(
                     req.schema_fingerprint,
                     &req.wire_args[..wire_len],
                     status.policy_epoch.max(1),
-                );
-                state.storage.flush_pending_watch(portal);
+                ) {
+                    let render_ep = state.stream_ring.render_epoch();
+                    portal.with_regions(|r| {
+                        dispatch::reply_fmt::seal_error_table_reply(
+                            r.ipc_reply,
+                            r.typed_table,
+                            req.req_seq,
+                            req.domain_id,
+                            os_abi::operation_abi::DataFreshness::Live,
+                            render_ep,
+                            os_abi::error::KernelErrorCode::Busy,
+                            "failed to stage Layer 2 T2 approval modal",
+                        );
+                    });
+                }
             } else {
                 let inject_rerender = selfcheck_mode && !selfcheck_watchdog_injected;
                 if inject_rerender {

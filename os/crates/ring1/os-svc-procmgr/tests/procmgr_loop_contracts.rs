@@ -270,13 +270,27 @@ fn procmgr_enforces_service_fsm_transitions_and_blocks_illegal_jumps() {
         Some(ServiceState::Running)
     );
 
-    // Re-spawning a Running unit steps legally through Draining -> Stopped -> Starting.
+    // Re-spawning a Running unit steps legally through Draining -> Stopped -> Starting,
+    // bumps revocation_epoch, and MUST reject stale pre-respawn heartbeats!
     assert!(mgr.reconcile_spawn(0, &mut ctrl, None, 3).is_ok());
     assert_eq!(
         mgr.unit(0).map(|u| u.service_state),
         Some(ServiceState::Starting)
     );
-    assert_eq!(mgr.ingest_heartbeat(&hb), Ok(0));
+    assert_eq!(
+        mgr.ingest_heartbeat(&hb),
+        Err(KernelErrorCode::InvalidGeneration)
+    );
+    let hb_gen2 = HeartbeatFrame::new(
+        u32::from(DOMAIN_GOV),
+        mgr.revocation_epoch() as u32,
+        DRV_LOOP_RUNNING,
+        2,
+        0,
+        0,
+        4,
+    );
+    assert_eq!(mgr.ingest_heartbeat(&hb_gen2), Ok(0));
 
     // Legal manual transition Running -> Degraded -> Draining -> Stopped.
     assert_eq!(

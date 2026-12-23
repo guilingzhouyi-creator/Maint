@@ -240,6 +240,8 @@ impl<const N: usize> SystemProcManager<N> {
             service_id: spec.service_id,
             spec_generation: 1,
             observed_generation: 0,
+            spawned_epoch: 0,
+            spawned_tick: 0,
             last_spec_fingerprint: spec.spec_fingerprint,
             proc_handle: None,
             bound_channel: spec.default_channel,

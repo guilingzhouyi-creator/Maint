@@ -1,33 +1,28 @@
 //! Ring 1 exclusive Layer 2 T2 human approval modal & 50% L0 dim veil (`os-sysd-bin`, `CR3 #1`).
 
 use os_abi::ascii_fmt::copy_ascii_at;
-use os_abi::color_abi::{PAL_BG, dim_pixel_half};
 use os_abi::compositor_abi::{
-    CONSOLE_PORTAL_FLAG_BAND_STAGING, CONSOLE_PORTAL_FLAG_HAS_GOP, CompositorLayerKind,
-    SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDesc,
+    CompositorLayerKind, SURFACE_CAP_TRUSTED_OVERLAY, SURFACE_LAYER_FLAG_TRUSTED_OVERLAY,
+    SurfaceLayerDesc,
 };
 use os_abi::constants::{
     ABI_DOM_RING1_ARGS_V2, ABI_DOM_RING1_NONCE_V2, ABI_DOM_RING1_PROFILE_V2, ABI_DOM_RING1_URI_V2,
     DOMAIN_CONSOLE, DOMAIN_GOV, DOMAIN_STORAGE, OP_CONSOLE_POWER_HALT, OP_STORAGE_DISK_FORMAT,
     OP_STORAGE_MOUNT, SVC_APPROVAL_DECISION_APPROVE, SVC_MODAL_APPROVAL_TTL_TICKS,
-    UI_APPROVAL_CARD_HEIGHT_PX, UI_APPROVAL_CARD_WIDTH_PX, UI_CONSOLE_APPROVAL_HINT,
+    UI_APPROVAL_CARD_HEIGHT_PX, UI_APPROVAL_CARD_WIDTH_PX,
 };
 use os_abi::crypto::{Sha256, sha256_one_block};
-use os_abi::display_abi::{DirtyRect, encode_pixel};
+use os_abi::display_abi::DirtyRect;
 use os_abi::native_bus::ApprovalAuthority;
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, ProcessRealm};
 use os_svc_bus::{
     ApprovedActionBinding, HandlerContext, ServiceDispatchOutcome, ServiceHandlerPort,
     T2ActionExecutorPort,
 };
-use os_svc_compositor::{
-    ApprovalKeyOutcome, ApprovalPromptSpec, ApprovalPromptView, rasterize_approval_card_band,
-    rasterize_approval_card_overlay,
-};
+use os_svc_compositor::{ApprovalKeyOutcome, ApprovalPromptSpec, ApprovalPromptView};
 use os_svc_governance::StageApprovalSpec;
 use os_user_rt::{
-    Ring1PortalView, sys_input_focus_bump, sys_power_halt_request, sys_surface_commit_batch,
-    sys_wait_notify, user_monotonic_ticks,
+    Ring1PortalView, sys_input_focus_bump, sys_power_halt_request, user_monotonic_ticks,
 };
 
 use crate::SysdRuntimeState;
@@ -165,92 +160,6 @@ impl SysdRuntimeState {
         Some(card)
     }
 
-    #[inline(never)]
-    fn render_t2_modal_overlay(
-        &mut self,
-        portal: &mut Ring1PortalView,
-        hdr: &os_abi::compositor_abi::ConsoleShmPortalHeader,
-        domain_id: u16,
-        operation_id: u32,
-        card: DirtyRect,
-    ) {
-        if (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_HAS_GOP) == 0 {
-            return;
-        }
-        let fb_w = hdr.fb_width as u16;
-        let fb_h = hdr.fb_height as u16;
-        let summary = self
-            .registry
-            .lookup_by_id(domain_id, operation_id)
-            .map_or(UI_CONSOLE_APPROVAL_HINT, |c| c.summary_str());
-        let trusted = self.color_pipeline.trusted_palette();
-        let stride = hdr.fb_stride_pixels as usize;
-        if (hdr.boot_mode_flags & CONSOLE_PORTAL_FLAG_BAND_STAGING) != 0 {
-            let band_h = hdr.surface_band_height_px().max(16).min(fb_h);
-            let veil_px = dim_pixel_half(encode_pixel(
-                self.color_pipeline.client_palette().color(PAL_BG),
-                hdr.pixel_format,
-            ));
-            self.frame_seq = self.frame_seq.saturating_add(1);
-            let mut y = 0u16;
-            while y < fb_h {
-                let cur_h = band_h.min(fb_h - y);
-                let fill_len = usize::from(cur_h).saturating_mul(stride);
-                portal.with_regions(|r| {
-                    let lim = fill_len.min(r.surface.len());
-                    r.surface[..lim].fill(veil_px);
-                    let _ = rasterize_approval_card_band(
-                        r.surface,
-                        stride,
-                        card,
-                        y,
-                        cur_h,
-                        hdr.pixel_format,
-                        trusted,
-                        summary,
-                    );
-                });
-                let n = portal.stage_band_dirty_rects(
-                    &[DirtyRect {
-                        x: 0,
-                        y,
-                        width: fb_w,
-                        height: cur_h,
-                    }],
-                    y,
-                    self.frame_seq,
-                );
-                let _ = sys_surface_commit_batch(n, self.frame_seq);
-                y = y.saturating_add(cur_h);
-            }
-        } else {
-            portal.with_regions(|r| {
-                let _ = self
-                    .color_pipeline
-                    .apply_l0_half_dim_veil(r.surface, stride, fb_w, fb_h, card);
-                let _ = rasterize_approval_card_overlay(
-                    r.surface,
-                    stride,
-                    card,
-                    hdr.pixel_format,
-                    trusted,
-                    summary,
-                );
-            });
-            self.frame_seq = self.frame_seq.saturating_add(1);
-            let n = portal.stage_dirty_rects(
-                &[DirtyRect {
-                    x: 0,
-                    y: 0,
-                    width: fb_w,
-                    height: fb_h,
-                }],
-                self.frame_seq,
-            );
-            let _ = sys_surface_commit_batch(n, self.frame_seq);
-        }
-    }
-
     // ALLOW_REASON: bare-metal sibling stage helper keeps T2 modal decision frame shallow & non-overlapping.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
@@ -352,13 +261,7 @@ impl SysdRuntimeState {
             reply_status = os_abi::error::KernelErrorCode::PermissionDenied.as_u16();
             reply_len = copy_ascii_at(&mut reply_buf, 0, "RING1 T2 DENIED BY HUMAN SUPERVISOR");
         }
-        self.focus_gen = self.focus_gen.saturating_add(1);
-        let _ = sys_input_focus_bump(self.focus_gen);
-        let _ = self
-            .compositor
-            .scene_mut()
-            .remove_layer(2, u32::from(DOMAIN_GOV));
-        self.publish_compositor_leases(portal, false);
+        self.release_t2_modal_layer(portal);
         let render_ep = self.stream_ring.render_epoch();
         let pid = decided_permit_id.unwrap_or(0);
         portal.with_regions(|r| {
@@ -392,9 +295,22 @@ impl SysdRuntimeState {
         decided_permit_id
     }
 
-    // ALLOW_REASON: bare-metal Ring 1 modal passes scalar IPC args without heap struct overhead.
+    /// Release Layer 2 modal occlusion, bump focus generation, and restore Ring 0 lease table.
+    pub(crate) fn release_t2_modal_layer(&mut self, portal: &mut Ring1PortalView) {
+        self.overlay.dismiss();
+        self.pending_modal.clear();
+        self.focus_gen = self.focus_gen.saturating_add(1);
+        let _ = sys_input_focus_bump(self.focus_gen);
+        let _ = self
+            .compositor
+            .scene_mut()
+            .remove_layer(2, u32::from(DOMAIN_GOV));
+        self.publish_compositor_leases(portal, false);
+    }
+
+    // ALLOW_REASON: bare-metal Ring 1 modal stages scalar IPC args without heap struct overhead.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn run_t2_approval_modal(
+    pub(crate) fn begin_t2_approval_modal(
         &mut self,
         portal: &mut Ring1PortalView,
         peer: AuthenticatedPeer,
@@ -404,10 +320,10 @@ impl SysdRuntimeState {
         schema_fingerprint: u64,
         wire_args: &[u8],
         policy_epoch: u64,
-    ) -> Option<u64> {
+    ) -> bool {
         let hdr = *portal.header();
         let now_tick = user_monotonic_ticks();
-        let card = self.stage_t2_approval_intent(
+        let Some(card) = self.stage_t2_approval_intent(
             &hdr,
             peer,
             domain_id,
@@ -415,35 +331,82 @@ impl SysdRuntimeState {
             wire_args,
             policy_epoch,
             now_tick,
-        )?;
+        ) else {
+            return false;
+        };
         self.publish_compositor_leases(portal, true);
         self.render_t2_modal_overlay(portal, &hdr, domain_id, operation_id, card);
+        self.pending_modal.arm(
+            peer,
+            domain_id,
+            operation_id,
+            req_seq,
+            schema_fingerprint,
+            wire_args,
+            policy_epoch,
+            now_tick,
+            SVC_MODAL_APPROVAL_TTL_TICKS,
+        );
+        true
+    }
 
-        // Isolated Ring 1 modal decision loop: Ring 2 NEVER receives [A]/[D] keystrokes.
-        let mut modal_tick = now_tick;
-        loop {
-            while let Some(key) = portal.poll_key_event() {
-                modal_tick = user_monotonic_ticks().max(modal_tick.saturating_add(10));
-                if let ApprovalKeyOutcome::Decided(resp) = self.overlay.handle_key_event(
-                    key,
-                    modal_tick,
-                    ApprovalAuthority::HumanSupervisor,
-                ) {
-                    return self.commit_t2_modal_decision(
-                        portal,
-                        peer,
-                        &resp,
-                        domain_id,
-                        operation_id,
-                        req_seq,
-                        schema_fingerprint,
-                        wire_args,
-                        policy_epoch,
-                        modal_tick,
-                    );
-                }
-            }
-            let _ = sys_wait_notify(0);
+    /// Non-blocking single-pump poll for an active Layer 2 T2 modal (drains keys or auto-denies on TTL).
+    pub(crate) fn step_pending_t2_modal(
+        &mut self,
+        portal: &mut Ring1PortalView,
+        now_tick: u64,
+    ) -> bool {
+        if !self.pending_modal.active {
+            return false;
         }
+        while let Some(key) = portal.poll_key_event() {
+            let tick = now_tick.max(self.pending_modal.last_tick.saturating_add(10));
+            self.pending_modal.last_tick = tick;
+            if let ApprovalKeyOutcome::Decided(resp) =
+                self.overlay
+                    .handle_key_event(key, tick, ApprovalAuthority::HumanSupervisor)
+            {
+                let snap = self.pending_modal;
+                self.pending_modal.clear();
+                let wlen = usize::from(snap.wire_len).min(snap.wire_args.len());
+                let _ = self.commit_t2_modal_decision(
+                    portal,
+                    snap.peer,
+                    &resp,
+                    snap.domain_id,
+                    snap.operation_id,
+                    snap.req_seq,
+                    snap.schema_fingerprint,
+                    &snap.wire_args[..wlen],
+                    snap.policy_epoch,
+                    tick,
+                );
+                self.storage.flush_pending_watch(portal);
+                return true;
+            }
+        }
+        if now_tick >= self.pending_modal.deadline_tick {
+            let req_seq = self.pending_modal.req_seq;
+            let domain_id = self.pending_modal.domain_id;
+            self.release_t2_modal_layer(portal);
+            let render_ep = self.stream_ring.render_epoch();
+            portal.with_regions(|r| {
+                r.ipc_reply.reset_header();
+                seal_notice_table_reply(
+                    r.ipc_reply,
+                    r.typed_table,
+                    os_abi::error::KernelErrorCode::PermissionDenied.as_u16(),
+                    req_seq,
+                    domain_id,
+                    DataFreshness::Live,
+                    render_ep,
+                    b"RING1 T2 APPROVAL TIMED OUT",
+                    0,
+                );
+                r.ipc_reply.approval_applied = 1;
+            });
+            return true;
+        }
+        false
     }
 }

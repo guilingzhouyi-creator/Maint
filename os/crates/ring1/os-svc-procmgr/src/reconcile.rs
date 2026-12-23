@@ -27,6 +27,12 @@ pub struct FaultHandleOutcome {
 }
 
 impl<const N: usize> SystemProcManager<N> {
+    fn quarantine_slot_after_teardown_failure(&mut self, slot: usize) {
+        self.ready_mask &= !(1u64 << slot);
+        self.hot_states[slot] = ServiceState::Quarantined;
+        self.units[slot].service_state = ServiceState::Quarantined;
+    }
+
     /// Spawn or restart `slot` via Ring 0 `ProcControlPort`.
     /// Transitions strictly to `ServiceState::Starting` and leaves `ready_mask` cleared until
     /// the spawned domain publishes its first validated [`HeartbeatFrame`].
@@ -44,21 +50,44 @@ impl<const N: usize> SystemProcManager<N> {
         {
             return Err(KernelErrorCode::PermissionDenied);
         }
-        if let Some(old) = self.units[slot].proc_handle.take() {
-            let _ = ctrl.teardown_cascade(old, 0);
+        if let Some(old) = self.units[slot].proc_handle {
             self.ready_mask &= !(1u64 << slot);
+            if let Err(err) = ctrl.teardown_cascade(old, 0) {
+                self.quarantine_slot_after_teardown_failure(slot);
+                return Err(err);
+            }
+            self.units[slot].proc_handle = None;
+            self.revocation_epoch = self.revocation_epoch.saturating_add(1);
         }
         let req = self.units[slot].spawn_req;
         let handle = ctrl.spawn_process(&req)?;
         let effective_chan = channel.or(self.units[slot].bound_channel);
-        if let Some(desc) = effective_chan {
-            ctrl.bind_channel(handle, &desc)?;
-            self.units[slot].bound_channel = Some(desc);
+        let setup_res = if let Some(desc) = effective_chan {
+            match ctrl.bind_channel(handle, &desc) {
+                Ok(()) => {
+                    self.units[slot].bound_channel = Some(desc);
+                    self.step_to_starting(slot)
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            self.step_to_starting(slot)
+        };
+        if let Err(err) = setup_res {
+            if ctrl.teardown_cascade(handle, -1).is_err() {
+                self.units[slot].proc_handle = Some(handle);
+                self.quarantine_slot_after_teardown_failure(slot);
+            } else {
+                self.ready_mask &= !(1u64 << slot);
+            }
+            return Err(err);
         }
-        self.step_to_starting(slot)?;
+        let spawned_epoch = self.revocation_epoch as u32;
         let u = &mut self.units[slot];
         u.proc_handle = Some(handle);
         u.observed_generation = u.spec_generation;
+        u.spawned_epoch = spawned_epoch;
+        u.spawned_tick = now_tick;
         u.last_heartbeat_tick = now_tick;
         self.hot_last_hb[slot] = now_tick;
         self.ready_mask &= !(1u64 << slot);
@@ -117,6 +146,11 @@ impl<const N: usize> SystemProcManager<N> {
             .ok_or(KernelErrorCode::ResourceNotFound)?;
         if self.units[slot].proc_handle.is_none() {
             return Err(KernelErrorCode::InvalidRequest);
+        }
+        if hb.revocation_epoch < self.units[slot].spawned_epoch
+            || hb.tick < self.units[slot].spawned_tick
+        {
+            return Err(KernelErrorCode::InvalidGeneration);
         }
         let pol = self.units[slot].circuit_policy;
         self.units[slot].last_heartbeat_tick = hb.tick;
