@@ -40,8 +40,7 @@ struct ConsoleBridgeState {
     snapshot_seq: u32,
     attached_domains_mask: u32,
     focus_generation: u64,
-    active_channel_id: u32,
-    active_proc_gen: u32,
+    next_proc_gen: u32,
     decoder: InputDecoderState,
     channels: PinnedChannelTable<4>,
     anchors: TerminalLifecycleAnchorTable<4>,
@@ -127,7 +126,7 @@ pub unsafe fn init_bridge(facts_in: &BridgeInitFacts) -> bool {
         (*p).attached_domains_mask = compute_attached_domains_mask(&(*p).facts);
         (*p).upcall_seq = 1;
         (*p).focus_generation = 1;
-        (*p).active_proc_gen = 1;
+        (*p).next_proc_gen = 1;
         (*p).decoder.init_ps2_mouse();
         BRIDGE_READY.store(true, Ordering::Release);
         let st = &*p;
@@ -232,9 +231,11 @@ pub fn handle_service_bind_channel(
         return u64::MAX;
     };
     let sid = session_id.max(1);
+    let proc_gen = st.next_proc_gen;
+    st.next_proc_gen = st.next_proc_gen.saturating_add(1).max(1);
     let spec = ChannelPinSpec {
         client_pid,
-        client_proc_gen: st.active_proc_gen,
+        client_proc_gen: proc_gen,
         client_domain_id: DOMAIN_CONSOLE,
         client_realm: ProcessRealm::UserSession,
         service_domain_id: DOMAIN_GOV,
@@ -253,7 +254,7 @@ pub fn handle_service_bind_channel(
         job_slot: 0,
         active: 1,
         realm: ProcessRealm::UserSession as u8,
-        proc_gen: st.active_proc_gen,
+        proc_gen,
         session_id: sid,
         surface_cap_slot: st.portal_hdr.surface_cap_slot,
         input_cap_slot: st.portal_hdr.input_cap_slot,
@@ -261,9 +262,9 @@ pub fn handle_service_bind_channel(
         stream_id: 1,
     };
     if st.anchors.register_anchor(broker_realm, anchor).is_err() {
+        let _ = st.channels.revoke_by_process(client_pid, proc_gen);
         return u64::MAX;
     }
-    st.active_channel_id = cid;
     u64::from(cid)
 }
 
@@ -311,23 +312,19 @@ pub fn record_proc_exited(dom: u32, pid: u16, reason: u32) {
 pub fn record_security_violation(dom: u32, pid: u16, op: u32) {
     push_domain_upcall(KernelUpcallKind::SecurityViolation, dom, pid, op);
 }
-/// Atomically tear down a Ring 2 terminal anchor, revoking all its pinned channels & IPC leases.
+/// Atomically tear down ONLY `pid`'s Ring 2 terminal anchor, pinned channels & surface leases.
 #[cold]
 pub fn teardown_ring2_terminal(pid: u16) -> bool {
     let Some(st) = bridge_mut() else {
         return false;
     };
-    let ok = st
-        .anchors
-        .teardown_terminal_channels(pid, st.active_proc_gen, &mut st.channels);
+    let ok = st.anchors.teardown_by_pid(pid, &mut st.channels);
     for l in &mut st.surface_leases {
         if l.owner_pid == pid {
             l.active = 0;
             l.owner_pid = 0;
         }
     }
-    st.active_channel_id = 0;
-    st.active_proc_gen = st.active_proc_gen.saturating_add(1);
     ok
 }
 #[inline(always)]
@@ -366,13 +363,11 @@ pub fn prepare_idl_handoff(
     st.ipc_switch_count = st.ipc_switch_count.saturating_add(1);
     st.snapshot_seq = st.snapshot_seq.saturating_add(1);
 
-    let peer = if st.active_channel_id != 0 {
-        match st.channels.authenticate_call(
-            st.active_channel_id,
-            caller_pid,
-            st.active_proc_gen,
-            caller_realm,
-        ) {
+    let peer = if st.channels.active_count() > 0 {
+        match st
+            .channels
+            .authenticate_client_call(caller_pid, caller_realm)
+        {
             Ok((_, p)) => p,
             Err(_) => return u64::MAX,
         }
@@ -384,7 +379,7 @@ pub fn prepare_idl_handoff(
             principal_kind: st.portal_hdr.principal_kind,
             session_max_tier: st.portal_hdr.session_max_tier,
             reserved0: 0,
-            caller_proc_gen: st.active_proc_gen,
+            caller_proc_gen: st.next_proc_gen,
             session_id: st.portal_hdr.session_id.max(1),
             session_rights_mask: st.portal_hdr.session_rights_mask,
             channel_id: 0,
