@@ -57,10 +57,19 @@ static RQ_LOCK: AtomicBool = AtomicBool::new(false);
 
 static CPU_APIC_IDS: [AtomicU32; MAX_SMP_CPUS] = [const { AtomicU32::new(0) }; MAX_SMP_CPUS];
 static CPU_CORE_TYPES: [AtomicU8; MAX_SMP_CPUS] = [const { AtomicU8::new(0) }; MAX_SMP_CPUS];
-static mut SMP_SCHED: MaybeUninit<TopologySmpScheduler<MAX_SMP_CPUS>> = MaybeUninit::zeroed();
-static mut SMP_RQS: MaybeUninit<[PerCpuRunQueue<4>; 2]> = MaybeUninit::zeroed();
-static mut SMP_AFFINITIES: [u64; 4] = [0; 4];
-static mut SMP_CLASSES: [TaskPlacementClass; 4] = [TaskPlacementClass::ThroughputCompute; 4];
+struct SmpWorkState {
+    sched: MaybeUninit<TopologySmpScheduler<MAX_SMP_CPUS>>,
+    rqs: MaybeUninit<[PerCpuRunQueue<4>; 2]>,
+    affinities: [u64; 4],
+    classes: MaybeUninit<[TaskPlacementClass; 4]>,
+}
+
+static mut SMP_WORK: SmpWorkState = SmpWorkState {
+    sched: MaybeUninit::zeroed(),
+    rqs: MaybeUninit::zeroed(),
+    affinities: [0; 4],
+    classes: MaybeUninit::zeroed(),
+};
 
 /// Hardware IDT Vector `0xFE` TLB shootdown handler (zero heap, zero locks, zero serial I/O).
 pub fn on_tlb_shootdown_ipi(cpu_id: u16) {
@@ -150,14 +159,15 @@ extern "sysv64" fn ap_rust_entry(cpu_id: u32) -> ! {
                     {
                         core::hint::spin_loop();
                     }
-                    // SAFETY: Protected by `RQ_LOCK` (`Acquire`/`Release`); BSP initialized `SMP_SCHED`/`SMP_RQS`.
+                    // SAFETY: Protected by `RQ_LOCK` (`Acquire`/`Release`); BSP initialized `SMP_WORK`.
                     let stolen = unsafe {
-                        let sched =
-                            &*(&raw const SMP_SCHED).cast::<TopologySmpScheduler<MAX_SMP_CPUS>>();
-                        let rqs = &mut *(&raw mut SMP_RQS).cast::<[PerCpuRunQueue<4>; 2]>();
-                        let aff_ptr = &raw const SMP_AFFINITIES;
-                        let cls_ptr = &raw const SMP_CLASSES;
-                        sched.try_steal_work_hybrid(idx as u16, rqs, &*aff_ptr, &*cls_ptr)
+                        let work = &mut *(&raw mut SMP_WORK);
+                        work.sched.assume_init_ref().try_steal_work_hybrid(
+                            idx as u16,
+                            work.rqs.assume_init_mut(),
+                            &work.affinities,
+                            work.classes.assume_init_ref(),
+                        )
                     };
                     RQ_LOCK.store(false, Ordering::Release);
                     if let Some((tcb_idx, _, _, _)) = stolen {
@@ -361,18 +371,18 @@ fn verify_cross_cpu_hybrid_steal(online_cpus: usize) -> bool {
     }
     // SAFETY: `RQ_LOCK` not yet contended by AP (AP awaits `PHASE_STEAL_WORK`).
     unsafe {
-        let sched = (&raw mut SMP_SCHED).cast::<MaybeUninit<TopologySmpScheduler<MAX_SMP_CPUS>>>();
-        (*sched).write(TopologySmpScheduler::new(table));
-        let rqs_ptr = (&raw mut SMP_RQS).cast::<PerCpuRunQueue<4>>();
+        let work = &mut *(&raw mut SMP_WORK);
+        work.sched.write(TopologySmpScheduler::new(table));
+        let rqs_ptr = work.rqs.as_mut_ptr().cast::<PerCpuRunQueue<4>>();
         for i in 0..2usize {
             core::ptr::write(rqs_ptr.add(i), PerCpuRunQueue::new(i as u16));
         }
-        let aff_ptr = &raw mut SMP_AFFINITIES;
-        let aff = &mut *aff_ptr;
-        aff[1] = 0b01;
-        aff[2] = 0b11;
-        let _ = (*rqs_ptr).enqueue(1, 20, aff[1], 0);
-        let _ = (*rqs_ptr).enqueue(2, 10, aff[2], 1);
+        work.affinities[1] = 0b01;
+        work.affinities[2] = 0b11;
+        work.classes
+            .write([TaskPlacementClass::ThroughputCompute; 4]);
+        let _ = (*rqs_ptr).enqueue(1, 20, work.affinities[1], 0);
+        let _ = (*rqs_ptr).enqueue(2, 10, work.affinities[2], 1);
     }
     SMP_PHASE.store(PHASE_STEAL_WORK, Ordering::Release);
     if !wait_ap_ack(PHASE_STEAL_WORK) {
@@ -381,7 +391,10 @@ fn verify_cross_cpu_hybrid_steal(online_cpus: usize) -> bool {
     let packed = AP_STOLEN_PACKED.load(Ordering::Acquire);
     // SAFETY: AP finished stealing and released `RQ_LOCK` prior to `SMP_AP_ACK == PHASE_STEAL_WORK`.
     let epoch = unsafe {
-        (&*(&raw const SMP_SCHED).cast::<TopologySmpScheduler<MAX_SMP_CPUS>>()).steal_epoch(1)
+        (*(&raw const SMP_WORK))
+            .sched
+            .assume_init_ref()
+            .steal_epoch(1)
     };
     (packed >> 32) == 1 && (packed & 0xFFFF) == 2 && epoch >= 1
 }

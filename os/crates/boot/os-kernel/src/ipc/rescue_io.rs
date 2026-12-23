@@ -51,21 +51,21 @@ pub fn publish_rescue_diagnostic(portal_hhdm_va: u64, rec: &RescueDiagnosticReco
     }
     let diag_va = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_RESCUE_DIAG_OFF as u64);
     // SAFETY: Domain A Page 0 (`1088..1664`) holds `RescueDiagnosticRing` under HHDM RW.
-    let r = unsafe { &*(diag_va as *const RescueDiagnosticRing) }.push_record(*rec);
-    write_com1_u64("RESCUE_EVT seq=", u64::from(r.seq), 0);
-    emit_kv_str(" layer=", RescueLayer::from_u8(r.layer).label());
-    write_com1_u64(" dom=", u64::from(r.domain_id), 0);
-    write_com1_u64(" pid=", u64::from(r.pid), 0);
-    write_com1_u64(" asid=", u64::from(r.asid), 0);
-    emit_kv_str(" cls=", RescueDiagClass::from_u8(r.diag_class).label());
-    write_com1_u64(" err=", u64::from(r.err_code), 0);
-    write_com1_u64(" stage=", u64::from(r.stage_id), 0);
-    write_com1_u64(" vec=", u64::from(r.fault_vector), 0);
-    write_com1_u64(" subj=0x", u64::from(r.subject_id as u32), 8);
-    write_com1_u64(" addr=0x", r.fault_addr, 16);
-    write_com1_u64(" detail=", u64::from(r.detail_code), 0);
-    write_com1_u64(" flags=0x", u64::from(r.flags), 8);
-    emit_kv_str(" hint=", RescueHintCode::from_u16(r.hint_code).label());
+    let record = unsafe { &*(diag_va as *const RescueDiagnosticRing) }.push_record(*rec);
+    write_com1_u64("RESCUE_EVT seq=", u64::from(record.seq), 0);
+    emit_kv_str(" layer=", RescueLayer::from_u8(record.layer).label());
+    write_com1_u64(" dom=", u64::from(record.domain_id), 0);
+    write_com1_u64(" pid=", u64::from(record.pid), 0);
+    write_com1_u64(" asid=", u64::from(record.asid), 0);
+    emit_kv_str(" cls=", RescueDiagClass::from_u8(record.diag_class).label());
+    write_com1_u64(" err=", u64::from(record.err_code), 0);
+    write_com1_u64(" stage=", u64::from(record.stage_id), 0);
+    write_com1_u64(" vec=", u64::from(record.fault_vector), 0);
+    write_com1_u64(" subj=0x", u64::from(record.subject_id as u32), 8);
+    write_com1_u64(" addr=0x", record.fault_addr, 16);
+    write_com1_u64(" detail=", u64::from(record.detail_code), 0);
+    write_com1_u64(" flags=0x", u64::from(record.flags), 8);
+    emit_kv_str(" hint=", RescueHintCode::from_u16(record.hint_code).label());
     log_com1("\n");
 }
 

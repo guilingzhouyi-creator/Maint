@@ -33,7 +33,7 @@ const FORBIDDEN_RAW_HW_IN_DATA_SERVICES: &[(&str, &str)] = &[
     ("Uart16550", "raw UART hardware port driver"),
 ];
 
-const MAX_KERNEL_STATIC_MUT: usize = 30;
+const MAX_KERNEL_STATIC_MUT: usize = 16;
 
 const FORBIDDEN_SCATTERED_ARCH_LITERALS: &[(&str, &str)] = &[
     (

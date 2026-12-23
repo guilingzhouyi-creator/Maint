@@ -35,7 +35,7 @@ pub use driver::{
     driver_ports, gpudrv_shm, hw_inventory_snapshot, inputdrv_shm, nvme, passthrough_abi,
 };
 pub use idl::{catalog_view, typed_table_reply};
-pub use input::{input_abi, pointer_abi};
+pub use input::{input_abi, pointer_abi, ps2_emergency};
 pub(crate) use ipc::plan_fsm;
 pub use ipc::{
     async_abi, batch_ipc, bus_frame, bus_payload, bus_reply, console_shm, descriptors, fast_ipc,

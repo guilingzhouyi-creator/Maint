@@ -105,9 +105,9 @@ pub unsafe fn prepare_dual_cpl3(
             SLOT_CONSOLE,
             os_abi::constants::USER_CONSOLE_LAZY_SCRATCH_VA,
             os_abi::constants::USER_CONSOLE_LAZY_SCRATCH_BYTES,
-            st.slots[SLOT_CONSOLE].domain_id as u16,
+            st.hot[SLOT_CONSOLE].domain_id as u16,
         );
-        stamp_percpu_slot(percpu, &st.slots[SLOT_SYSD]);
+        stamp_percpu_slot(percpu, &st.hot[SLOT_SYSD]);
     }
     true
 }
@@ -203,7 +203,7 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
             let _ = console_bridge::teardown_ring2_terminal(caller_pid);
             demand_paging::teardown_slot(st, active);
             waitset::clear_slot(active);
-            st.slots[active].state = Cpl3SlotState::Empty;
+            st.hot[active].state = Cpl3SlotState::Empty;
             st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_RING2_EXITED, percpu);
             return true;
         }
@@ -321,7 +321,7 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
                     interest,
                     IDLE_WATCHDOG_DEADLINE_TICKS,
                 );
-                st.slots[active].slice_ticks = 0;
+                st.hot[active].slice_ticks = 0;
                 if outcome.reason == WaitWakeReason::UpcallReady
                     || console_bridge::has_pending_ring1_upcalls()
                     || console_bridge::is_trusted_modal_active()
@@ -350,11 +350,11 @@ pub fn on_hardware_timer_irq(frame: &mut TrapFrame, percpu: &mut PerCpuArea) {
     let pushed = console_bridge::pump_input_events();
     let _ = waitset::on_timer_tick(pushed);
     let active = st.active_slot;
-    if st.is_user_session_slot(active) && st.slots[active].sched_class != 0 {
-        st.slots[active].vtime_ticks = st.slots[active].vtime_ticks.saturating_add(1);
-        st.slots[active].slice_ticks = st.slots[active].slice_ticks.saturating_add(1);
-        let q = u32::from(st.slots[active].quantum_ticks.max(1));
-        if st.slots[active].slice_ticks >= q {
+    if st.is_user_session_slot(active) && st.hot[active].sched_class != 0 {
+        st.hot[active].vtime_ticks = st.hot[active].vtime_ticks.saturating_add(1);
+        st.hot[active].slice_ticks = st.hot[active].slice_ticks.saturating_add(1);
+        let quantum = u32::from(st.hot[active].quantum_ticks.max(1));
+        if st.hot[active].slice_ticks >= quantum {
             if !st.logged_timer_preempt_ok {
                 st.logged_timer_preempt_ok = true;
                 log_com1(KERN_TAG_KERNEL_TIMER_PREEMPT_OK);
@@ -401,7 +401,7 @@ pub fn contain_cpl3_fault(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> boo
             return true;
         }
     }
-    st.boot_meta[active].fault_count = st.boot_meta[active].fault_count.saturating_add(1);
+    st.cold[active].fault_count = st.cold[active].fault_count.saturating_add(1);
     let is_drv = st.is_driver_slot(active) && percpu.active_realm == ProcessRealm::DriverHost as u8;
     let is_usr =
         st.is_user_session_slot(active) && percpu.active_realm == ProcessRealm::UserSession as u8;

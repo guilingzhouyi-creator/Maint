@@ -2,3 +2,4 @@
 
 pub mod input_abi;
 pub mod pointer_abi;
+pub mod ps2_emergency;
