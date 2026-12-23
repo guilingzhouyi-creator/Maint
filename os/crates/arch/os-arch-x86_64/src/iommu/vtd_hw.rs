@@ -377,6 +377,7 @@ impl VtdHwController {
     }
 
     #[cold]
+    #[inline(never)]
     fn set_gcmd_bit(&self, cmd_bit: u32, sts_bit: u32) -> Result<(), KernelErrorCode> {
         let cur = (vtd_mmio_read(self.drhd_va, VTD_REG_GSTS, false) as u32) & VTD_GSTS_CMD_MASK;
         vtd_mmio_write(self.drhd_va, VTD_REG_GCMD, u64::from(cur | cmd_bit), false);
@@ -390,6 +391,7 @@ impl VtdHwController {
     }
 
     #[cold]
+    #[inline(never)]
     fn wait_reg64_clear(&self, off: usize, mask: u64) -> Result<(), KernelErrorCode> {
         for _ in 0..VTD_POLL_SPINS {
             if (vtd_mmio_read(self.drhd_va, off, true) & mask) == 0 {
@@ -409,6 +411,7 @@ impl VtdHwController {
     }
 
     #[cold]
+    #[inline(never)]
     fn invalidate_global_context_and_iotlb(&mut self) -> Result<(), KernelErrorCode> {
         vtd_mmio_write(
             self.drhd_va,

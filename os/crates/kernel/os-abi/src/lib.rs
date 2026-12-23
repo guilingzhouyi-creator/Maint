@@ -44,8 +44,8 @@ pub use ipc::{
 pub(crate) use process::init_proc_abi;
 pub use process::{
     addressing, arch_port, boot, boot_handoff, boot_info, cap_obj, fast_status, firmware_abi,
-    page_grant, proc_snapshot, procmgr_abi, pt_xray, rescue_diag, rescue_port, sys_log,
-    syscall_abi, thread_abi, topology,
+    page_grant, proc_snapshot, procmgr_abi, pt_xray, rescue_diag, rescue_port, runtime_telemetry,
+    sys_log, syscall_abi, thread_abi, topology,
 };
 pub use storage::storage_fs_abi;
 pub use sync::{
@@ -158,7 +158,10 @@ pub use driver_loop::{
 pub use driver_ports::{BoundDeviceTable, ClassBindProfile, DriverIdAllocator};
 pub use error::KernelErrorCode;
 pub use fast_ipc::{FastIpcCapCall, FastIpcReply};
-pub use firmware_abi::{FirmwareNodeDesc, FirmwareNodeKind, FirmwareTablePort};
+pub use firmware_abi::{
+    FW_SNAPSHOT_DEFAULT_MAX_NODES, FirmwareNodeDesc, FirmwareNodeKind, FirmwareTablePort,
+    KernelFirmwareSnapshot,
+};
 pub use fixed_ring::FixedRing;
 pub use gpudrv_shm::{
     GPUDRV_CMD_RING_SLOTS, GPUDRV_PORTAL_MAGIC, GPUDRV_SHM_BYTES, GPUDRV_STATE_QUARANTINED,
@@ -243,6 +246,12 @@ pub use rescue_diag::{
 pub use rescue_port::{
     RESCUE_FRAME_HEADER_BYTES, RESCUE_FRAME_TRAILER_BYTES, RESCUE_MAX_FRAME_BYTES,
     RESCUE_MAX_PAYLOAD_BYTES, RescueFrame, RescueOpcode, RescueTransportPort,
+};
+pub use runtime_telemetry::{
+    KernelRuntimeTelemetry, KernelRuntimeTelemetrySnapshot, RT_ACPI_FLAG_DMAR, RT_ACPI_FLAG_FADT,
+    RT_ACPI_FLAG_HPET, RT_ACPI_FLAG_MADT, RT_ACPI_FLAG_MCFG, RT_ACPI_FLAG_RSDP, RT_ACPI_FLAG_SRAT,
+    RT_ACPI_FLAG_XSDT, RT_CPU_FLAG_HYBRID, RT_CPU_FLAG_INVPCID, RT_CPU_FLAG_PCID, RT_CPU_FLAG_SMAP,
+    RT_CPU_FLAG_SMEP, RT_CPU_FLAG_WAITPKG,
 };
 pub use service_channel::{
     CachePersistPort, DigestAccelPort, NoopCachePersist, SERVICE_CHAN_FLAG_ALL,

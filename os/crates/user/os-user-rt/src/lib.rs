@@ -12,6 +12,7 @@ pub mod bss_slot;
 pub mod headless;
 pub mod idl_client;
 pub mod portal;
+mod portal_views;
 pub mod storage;
 pub mod syscall;
 

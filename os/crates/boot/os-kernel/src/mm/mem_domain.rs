@@ -15,12 +15,16 @@ use os_tcb::mm::PagePoolController;
 
 struct KernelMemoryDomainGlue {
     hhdm_offset: u64,
+    peak_pages: u32,
+    scrubbed_pages: u32,
     pool: PagePoolController<8, 16>,
 }
 
 static MEM_DOMAIN_LOCK: AtomicBool = AtomicBool::new(false);
 static mut MEM_DOMAIN: KernelMemoryDomainGlue = KernelMemoryDomainGlue {
     hhdm_offset: 0,
+    peak_pages: 0,
+    scrubbed_pages: 0,
     pool: PagePoolController::new_zero(),
 };
 
@@ -60,6 +64,10 @@ pub fn alloc_zeroed_frame_for(domain_id: u16) -> Result<FrameId, KernelErrorCode
     let state = acquire_mem_domain();
     let result = match state.pool.alloc_frame_for(domain_id) {
         Ok((frame, _needs_scrub)) => {
+            let used = u32::from(state.pool.used_pages());
+            if used > state.peak_pages {
+                state.peak_pages = used;
+            }
             let _ = zero_frame(state.hhdm_offset, frame);
             Ok(frame)
         }
@@ -77,6 +85,7 @@ pub fn free_and_scrub_frame_for(domain_id: u16, frame: FrameId) -> bool {
     let hhdm = state.hhdm_offset;
     let released = state.pool.free_frame_for(domain_id, frame, true);
     if released {
+        state.scrubbed_pages = state.scrubbed_pages.saturating_add(1);
         let _ = zero_frame(hhdm, frame);
     }
     MEM_DOMAIN_LOCK.store(false, Ordering::Release);
@@ -89,6 +98,37 @@ pub fn live_used_pages() -> u64 {
     let ptr = &raw const MEM_DOMAIN;
     // SAFETY: Single-core BSP read of `.bss` counter updated under `MEM_DOMAIN_LOCK`.
     unsafe { u64::from((*ptr).pool.used_pages()) }
+}
+
+/// Store live page-pool telemetry directly into `KernelRuntimeTelemetry` words `11..15`.
+#[inline]
+pub fn store_pool_telemetry(
+    rt: &os_abi::runtime_telemetry::KernelRuntimeTelemetry,
+    iommu_units: u8,
+) {
+    let ptr = &raw const MEM_DOMAIN;
+    // SAFETY: Single-core BSP read of `.bss` pool accounting updated under `MEM_DOMAIN_LOCK`.
+    unsafe {
+        let st = &*ptr;
+        let ps = st.pool.stats();
+        let peak = st.peak_pages.max(u32::from(ps.used_pages));
+        rt.store_word(
+            11,
+            u64::from(ps.total_pages) | (u64::from(ps.used_pages) << 32),
+        );
+        rt.store_word(12, u64::from(ps.free_pages) | (u64::from(peak) << 32));
+        rt.store_word(
+            13,
+            u64::from(ps.double_free_rejects) | (u64::from(ps.quota_rejects) << 32),
+        );
+        rt.store_word(
+            14,
+            u64::from(st.scrubbed_pages)
+                | (u64::from(st.pool.rescue_reserve_pages()) << 32)
+                | (u64::from(ps.pressure as u8) << 48)
+                | (u64::from(iommu_units) << 56),
+        );
+    }
 }
 
 /// Active HHDM offset initialized during BSP boot (used by Ring 0 demand paging).

@@ -7,7 +7,7 @@
 #![cfg(target_os = "none")]
 
 use core::mem::MaybeUninit;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use os_abi::batch_ipc::KERN_MAX_BATCH_OPS;
 use os_abi::compositor_abi::{
@@ -37,6 +37,8 @@ struct ConsoleBridgeState {
     ipc_switch_count: u64,
     async_completed_count: u64,
     upcall_seq: u64,
+    upcalls_published: u32,
+    security_violations: u32,
     snapshot_seq: u32,
     attached_domains_mask: u32,
     focus_generation: u64,
@@ -51,19 +53,16 @@ struct ConsoleBridgeState {
     last_lease_epoch: u32,
 }
 
-static mut BRIDGE_READY: bool = false;
+static BRIDGE_READY: AtomicBool = AtomicBool::new(false);
 static mut BRIDGE: MaybeUninit<ConsoleBridgeState> = MaybeUninit::zeroed();
 
 #[inline(never)]
 fn bridge_mut() -> Option<&'static mut ConsoleBridgeState> {
-    let ready = &raw const BRIDGE_READY;
-    // SAFETY: Single-core BSP syscall/trap handler has exclusive access once `BRIDGE_READY` is `true`.
-    unsafe {
-        if !*ready {
-            return None;
-        }
-        Some(&mut *(&raw mut BRIDGE).cast::<ConsoleBridgeState>())
+    if !BRIDGE_READY.load(Ordering::Acquire) {
+        return None;
     }
+    // SAFETY: Single-core BSP syscall/trap handler has exclusive access once `BRIDGE_READY` is `true`.
+    Some(unsafe { &mut *(&raw mut BRIDGE).cast::<ConsoleBridgeState>() })
 }
 
 #[inline]
@@ -79,13 +78,17 @@ pub struct BridgeInitFacts {
     pub multi_cpl3_active: bool,
     pub ticks_executed: u64,
     pub active_procs: u16,
-    pub runnable_rt: u16,
     pub active_timers: u16,
     pub devices_discovered: u16,
     pub devices_online: u16,
     pub fw_nodes_verified: u16,
     pub disks_online: u16,
+    pub pcie_devices_found: u16,
     pub online_cpus: u8,
+    pub iommu_units: u8,
+    pub acpi_flags: u8,
+    pub cpu_sec_flags: u8,
+    pub hw_topology_epoch: u32,
     pub mem_committed_pages: u64,
     pub mem_total_pages: u64,
     pub policy_epoch: u64,
@@ -129,23 +132,30 @@ pub unsafe fn init_bridge(facts_in: &BridgeInitFacts) -> bool {
         (*p).focus_generation = 1;
         (*p).active_proc_gen = 1;
         (*p).decoder.init_ps2_mouse();
-        BRIDGE_READY = true;
+        BRIDGE_READY.store(true, Ordering::Release);
         let st = &*p;
-        publish_fast_status(
-            &st.facts,
-            &st.portal_hdr,
-            &FastStatusDyn {
-                tick_seq: st.tick_seq,
-                ipc_switch_count: 0,
-                async_completed_count: 0,
-                snapshot_seq: 0,
-                op_id: 0,
-                req_seq: 0,
-                attached_domains_mask: st.attached_domains_mask,
-            },
-        );
+        publish_bridge_status(st, 0, 0);
     }
     true
+}
+
+#[inline(never)]
+fn publish_bridge_status(st: &ConsoleBridgeState, op_id: u32, req_seq: u32) {
+    publish_fast_status(
+        &st.facts,
+        &st.portal_hdr,
+        &FastStatusDyn {
+            tick_seq: st.tick_seq,
+            ipc_switch_count: st.ipc_switch_count,
+            async_completed_count: st.async_completed_count,
+            snapshot_seq: st.snapshot_seq,
+            op_id,
+            req_seq,
+            attached_domains_mask: st.attached_domains_mask,
+            security_violations: st.security_violations,
+            upcalls_published: st.upcalls_published,
+        },
+    );
 }
 
 /// Handle `ClosedSyscallOp::SurfaceCommitOp` (21): single-trap batched PAT-WC blit from SHM
@@ -273,7 +283,7 @@ fn push_domain_upcall(
     };
     let seq = st.upcall_seq;
     st.upcall_seq = st.upcall_seq.saturating_add(1);
-    let _ = push_shm_upcall_event(
+    if push_shm_upcall_event(
         st.facts.portal_hhdm_va,
         seq,
         kind as u16,
@@ -281,7 +291,12 @@ fn push_domain_upcall(
         u32::from(subject_id),
         detail_code,
         st.tick_seq,
-    );
+    ) {
+        st.upcalls_published = st.upcalls_published.saturating_add(1);
+    }
+    if kind == KernelUpcallKind::SecurityViolation {
+        st.security_violations = st.security_violations.saturating_add(1);
+    }
 }
 
 /// Publish an isolated CPL3 driver fault into the lock-free SHM `UpcallRing` for Ring 1.
@@ -289,13 +304,11 @@ fn push_domain_upcall(
 pub fn record_driver_fault(dom: u32, pid: u16, vec: u32) {
     push_domain_upcall(KernelUpcallKind::DomainFault, dom, pid, vec);
 }
-
 /// Publish a Ring 2 privilege escalation block into the lock-free SHM `UpcallRing` for Ring 1.
 #[inline]
 pub fn record_security_violation(dom: u32, pid: u16, op: u32) {
     push_domain_upcall(KernelUpcallKind::SecurityViolation, dom, pid, op);
 }
-
 /// Atomically tear down a Ring 2 terminal anchor, revoking all its pinned channels & IPC leases.
 #[cold]
 pub fn teardown_ring2_terminal(pid: u16) -> bool {
@@ -315,26 +328,22 @@ pub fn teardown_ring2_terminal(pid: u16) -> bool {
     st.active_proc_gen = st.active_proc_gen.saturating_add(1);
     ok
 }
-
 /// Returns `true` iff Ring 1's Domain B `UpcallRing` has pending kernel-published events.
 pub fn has_pending_ring1_upcalls() -> bool {
     bridge_ref().is_some_and(|st| has_pending_upcalls(st.facts.portal_hhdm_va))
 }
-
 #[inline(always)]
 fn lease_sync_slot(portal_hhdm_va: u64) -> &'static SurfaceLeaseSyncSlot {
     let va = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_SURFACE_LEASES_OFF as u64);
     // SAFETY: Domain B Page 1 (`6144..6400`, R2 UNMAPPED) holds `SurfaceLeaseSyncSlot` under HHDM.
     unsafe { &*(va as *const SurfaceLeaseSyncSlot) }
 }
-
 /// True iff Ring 1's Domain B slot marks Layer 2 Trusted Approval modal active (0 Ring 2 reads).
 #[inline]
 pub fn is_trusted_modal_active() -> bool {
     bridge_ref()
         .is_some_and(|st| lease_sync_slot(st.facts.portal_hhdm_va).is_trusted_modal_active())
 }
-
 /// True iff Ring 1's watchdog confirmed Ring 2 acknowledged a forced rerender epoch (Domain B).
 #[inline]
 pub fn is_watchdog_rerender_acked() -> bool {
@@ -391,19 +400,7 @@ pub fn prepare_idl_handoff(
         core::ptr::write_volatile(peer_va as *mut AuthenticatedPeer, peer);
     }
 
-    publish_fast_status(
-        &st.facts,
-        &st.portal_hdr,
-        &FastStatusDyn {
-            tick_seq: st.tick_seq,
-            ipc_switch_count: st.ipc_switch_count,
-            async_completed_count: st.async_completed_count,
-            snapshot_seq: st.snapshot_seq,
-            op_id,
-            req_seq,
-            attached_domains_mask: st.attached_domains_mask,
-        },
-    );
+    publish_bridge_status(st, op_id, req_seq);
     0
 }
 

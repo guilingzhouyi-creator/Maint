@@ -41,6 +41,14 @@ pub fn signal_slot(slot: usize, events: WaitInterestMask) -> bool {
     unsafe { (*ptr).signal_interest(slot, events) }
 }
 
+/// Current waitset waiting-slot bitmask for truthful Domain A `Blocked` telemetry.
+#[inline]
+pub fn waiting_bitmap() -> u64 {
+    let ptr = &raw const WAITSET;
+    // SAFETY: Single-BSP Ring 0 read of `.bss` waitset bitmap (`IF=0`).
+    unsafe { (*ptr).waiting_bitmap() }
+}
+
 /// Clear armed/pending wait state when a CPL3 slot is torn down or reset.
 #[inline]
 pub fn clear_slot(slot: usize) {

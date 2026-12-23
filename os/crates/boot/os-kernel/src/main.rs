@@ -7,6 +7,7 @@
 mod boot {
     pub mod arch_bringup;
     pub mod boot_discovery;
+    pub mod fw_snapshot;
     pub mod smp;
 }
 #[cfg(target_os = "none")]
@@ -63,9 +64,7 @@ mod baremetal_entry {
     use os_arch_x86_64::{CpuFeatures, Uart16550};
 
     use crate::boot::arch_bringup::{bringup_x86_64_and_verify_cpl3, launch_multi_cpl3, log_com1};
-    use crate::boot::boot_discovery::{
-        HHDM_MAPPED_PHYS_LIMIT, discover_platform_and_pcie, scan_usable_mem,
-    };
+    use crate::boot::boot_discovery::{HHDM_MAPPED_PHYS_LIMIT, scan_usable_mem};
     use crate::ipc::portal_bridge::{BridgeInitFacts, init_bridge};
 
     unsafe extern "C" {
@@ -254,9 +253,40 @@ mod baremetal_entry {
             log_com1(KERN_TAG_KERNEL_GOP_READY);
         }
 
-        // Populate real hardware inventory from live ACPI MCFG PCIe ECAM scan + active platform drivers.
-        let (verified_devs, online_devs, pcie_found, virtio_blk_bdf) =
-            discover_platform_and_pcie(boot_info.hhdm_offset, fb_desc.is_some(), &acpi);
+        // Read validated init console descriptor early so PCIe/ACPI discovery populates Domain A Page 0 in 1 pass.
+        let init_desc_opt = ((boot_info.boot_flags & KERN_BOOT_FLAG_HAS_INIT_CONSOLE) != 0
+            && boot_info.init_bundle_phys != 0)
+            .then(|| {
+                read_validated_user_desc(
+                    boot_info
+                        .hhdm_offset
+                        .wrapping_add(boot_info.init_bundle_phys),
+                )
+            });
+        let portal_hhdm_opt =
+            init_desc_opt.map(|d| boot_info.hhdm_offset.wrapping_add(d.shm_portal_phys));
+
+        // Populate real hardware & firmware inventories directly into Domain A Page 0 (`+0 B` RAM).
+        let hw_ptr = portal_hhdm_opt.map_or(core::ptr::null_mut(), |p_va| {
+            p_va.wrapping_add(os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_OFF as u64)
+                as *mut os_abi::hw_inventory_snapshot::HardwareInventorySnapshot<
+                    { os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS },
+                >
+        });
+        let fw_ptr = portal_hhdm_opt.map_or(core::ptr::null_mut(), |p_va| {
+            p_va.wrapping_add(os_abi::constants::KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF as u64)
+                as *mut os_abi::firmware_abi::KernelFirmwareSnapshot<
+                    { os_abi::constants::KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES },
+                >
+        });
+        let (verified_devs, online_devs, pcie_found, virtio_blk_bdf, hw_topology_epoch) =
+            crate::boot::boot_discovery::discover_platform_and_pcie(
+                boot_info.hhdm_offset,
+                fb_desc,
+                &acpi,
+                hw_ptr,
+            );
+        let acpi_flags = crate::boot::fw_snapshot::populate_firmware_snapshot(&acpi, fw_ptr);
         if acpi.rsdp_valid && acpi.xsdt_valid && pcie_found > 0 {
             log_com1(KERN_TAG_KERNEL_ACPI_PCIE_OK);
         }
@@ -279,14 +309,7 @@ mod baremetal_entry {
         let boot_ticks = u64::from(KERN_SELFCHECK_LOOP_TICKS);
 
         // Handoff to measured Ring 2 CPL3 fullscreen console (`\EFI\OS\CONSOLE.ELF`) if staged!
-        if (boot_info.boot_flags & KERN_BOOT_FLAG_HAS_INIT_CONSOLE) != 0
-            && boot_info.init_bundle_phys != 0
-        {
-            let init_desc = read_validated_user_desc(
-                boot_info
-                    .hhdm_offset
-                    .wrapping_add(boot_info.init_bundle_phys),
-            );
+        if let (Some(init_desc), Some(portal_hhdm)) = (init_desc_opt, portal_hhdm_opt) {
             let sysd_desc = ((boot_info.boot_flags & KERN_BOOT_FLAG_HAS_SYSD) != 0).then(|| {
                 read_validated_user_desc(
                     (boot_info_ptr as u64).wrapping_add(KERN_BOOT_INFO_SYSD_OFF),
@@ -301,9 +324,6 @@ mod baremetal_entry {
             let dual_active = sysd_desc.is_some();
             let sysd_bytes = sysd_desc.map_or(0u64, |d| u64::from(d.image_bytes));
             let blk_bytes = blkdrv_desc.map_or(0u64, |d| u64::from(d.image_bytes));
-            let portal_hhdm = boot_info
-                .hhdm_offset
-                .wrapping_add(init_desc.shm_portal_phys);
             let blk_shm_hhdm = blkdrv_desc.map_or(0u64, |d| {
                 boot_info.hhdm_offset.wrapping_add(d.shm_portal_phys)
             });
@@ -319,6 +339,12 @@ mod baremetal_entry {
                 &acpi,
                 virtio_blk_bdf,
             );
+            let cpu_sec_flags = u8::from(features.has_pcid()) * os_abi::RT_CPU_FLAG_PCID
+                | u8::from(features.has_invpcid()) * os_abi::RT_CPU_FLAG_INVPCID
+                | u8::from(features.has_smep()) * os_abi::RT_CPU_FLAG_SMEP
+                | u8::from(features.has_smap()) * os_abi::RT_CPU_FLAG_SMAP
+                | u8::from(features.has_waitpkg()) * os_abi::RT_CPU_FLAG_WAITPKG
+                | u8::from(features.has_hybrid()) * os_abi::RT_CPU_FLAG_HYBRID;
             // Truthful live process count: Ring 0 kernel (1) + staged CPL3 domains (SYSD/CONSOLE/BLKDRV).
             let live_procs = 1u16 + u16::from(dual_active) + u16::from(blkdrv_desc.is_some()) + 1;
             let facts = BridgeInitFacts {
@@ -327,13 +353,17 @@ mod baremetal_entry {
                 multi_cpl3_active: dual_active,
                 ticks_executed: boot_ticks,
                 active_procs: live_procs,
-                runnable_rt: 0,
                 active_timers: 1,
                 devices_discovered: verified_devs,
                 devices_online: online_devs.saturating_add(disks_online),
                 fw_nodes_verified: acpi.tables_verified,
                 disks_online,
+                pcie_devices_found: pcie_found as u16,
                 online_cpus,
+                iommu_units: acpi.dmar_info.map_or(0, |d| d.unit_count as u8),
+                acpi_flags,
+                cpu_sec_flags,
+                hw_topology_epoch,
                 mem_committed_pages: committed_pages,
                 mem_total_pages: usable_pages,
                 policy_epoch: 1,

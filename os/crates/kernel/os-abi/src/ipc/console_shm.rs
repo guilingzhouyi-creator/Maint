@@ -200,19 +200,27 @@ pub const SHM_UPCALL_RING_BYTES: usize = SHM_UPCALL_RING_SLOTS_OFF
 const _: () = {
     use crate::constants::{
         CONSOLE_CATALOG_CAP, KERN_CONSOLE_SHM_CATALOG_OFF, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF,
-        KERN_CONSOLE_SHM_FAST_STATUS_OFF, KERN_CONSOLE_SHM_HEARTBEAT_OFF,
+        KERN_CONSOLE_SHM_FAST_STATUS_OFF, KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES,
+        KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF, KERN_CONSOLE_SHM_HEARTBEAT_OFF,
+        KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS, KERN_CONSOLE_SHM_HW_INVENTORY_OFF,
         KERN_CONSOLE_SHM_IDL_REQ_OFF, KERN_CONSOLE_SHM_INPUT_CONS_OFF,
         KERN_CONSOLE_SHM_INPUT_RING_OFF, KERN_CONSOLE_SHM_INPUT_SLOTS,
         KERN_CONSOLE_SHM_IPC_REPLY_OFF, KERN_CONSOLE_SHM_LOCALE_BYTES, KERN_CONSOLE_SHM_LOCALE_OFF,
         KERN_CONSOLE_SHM_PEER_OFF, KERN_CONSOLE_SHM_POINTER_CONS_OFF,
         KERN_CONSOLE_SHM_POINTER_RING_OFF, KERN_CONSOLE_SHM_POINTER_SLOTS,
         KERN_CONSOLE_SHM_PROC_TABLE_OFF, KERN_CONSOLE_SHM_RESCUE_DIAG_OFF,
-        KERN_CONSOLE_SHM_STORAGE_WATCH_OFF, KERN_CONSOLE_SHM_SURFACE_OFF,
-        KERN_CONSOLE_SHM_TYPED_TABLE_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
+        KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF, KERN_CONSOLE_SHM_STORAGE_WATCH_OFF,
+        KERN_CONSOLE_SHM_SURFACE_OFF, KERN_CONSOLE_SHM_TYPED_TABLE_OFF,
+        KERN_CONSOLE_SHM_UPCALL_RING_OFF,
     };
     assert!(
         KERN_CONSOLE_SHM_FAST_STATUS_OFF
             + core::mem::size_of::<crate::fast_status::KernelFastStatus>()
+            <= KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF
+    );
+    assert!(
+        KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF
+            + core::mem::size_of::<crate::runtime_telemetry::KernelRuntimeTelemetry>()
             <= KERN_CONSOLE_SHM_PROC_TABLE_OFF
     );
     assert!(
@@ -223,6 +231,22 @@ const _: () = {
     assert!(
         KERN_CONSOLE_SHM_RESCUE_DIAG_OFF
             + core::mem::size_of::<crate::rescue_diag::RescueDiagnosticRing>()
+            <= KERN_CONSOLE_SHM_HW_INVENTORY_OFF
+    );
+    assert!(
+        KERN_CONSOLE_SHM_HW_INVENTORY_OFF
+            + core::mem::size_of::<
+                crate::hw_inventory_snapshot::HardwareInventorySnapshot<
+                    KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS,
+                >,
+            >()
+            <= KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF
+    );
+    assert!(
+        KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF
+            + core::mem::size_of::<
+                crate::firmware_abi::KernelFirmwareSnapshot<KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES>,
+            >()
             <= 4_096
     );
     assert!(

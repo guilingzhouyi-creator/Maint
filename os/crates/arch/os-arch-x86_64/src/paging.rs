@@ -157,6 +157,7 @@ fn pte_ptr(hhdm_offset: u64, table_phys: u64, index: usize) -> Result<*mut u64, 
     Ok(addr as *mut u64)
 }
 
+#[inline(never)]
 fn read_pte(hhdm_offset: u64, table_phys: u64, index: usize) -> Result<u64, KernelErrorCode> {
     let ptr = pte_ptr(hhdm_offset, table_phys, index)?;
     // SAFETY: `ptr` lies in the HHDM-mapped page-table memory and is 8-byte aligned; the
@@ -164,6 +165,7 @@ fn read_pte(hhdm_offset: u64, table_phys: u64, index: usize) -> Result<u64, Kern
     Ok(unsafe { core::ptr::read_volatile(ptr) })
 }
 
+#[inline(never)]
 fn write_pte(
     hhdm_offset: u64,
     table_phys: u64,
@@ -420,6 +422,7 @@ pub fn invalidate_range(pml4_phys: u64, vaddr: u64, len: u64) -> Result<(), Kern
 
 /// Zero one 4 KiB physical frame through the HHDM (volatile stores, no accidental elision).
 #[cold]
+#[inline(never)]
 pub fn zero_frame(hhdm_offset: u64, frame: FrameId) -> Result<(), KernelErrorCode> {
     if frame.0 == 0
         || !frame.0.is_multiple_of(PAGE_BYTES)
@@ -441,9 +444,5 @@ pub fn zero_frame(hhdm_offset: u64, frame: FrameId) -> Result<(), KernelErrorCod
     Ok(())
 }
 
-const _: () = {
-    // Layout sanity for the paging walker indices.
-    assert!(PAGE_SHIFT == 12);
-    assert!(PAGE_BYTES == 4096);
-    assert!(PTE_ADDR_MASK == 0x000F_FFFF_FFFF_F000);
-};
+const _: () =
+    assert!(PAGE_SHIFT == 12 && PAGE_BYTES == 4096 && PTE_ADDR_MASK == 0x000F_FFFF_FFFF_F000);

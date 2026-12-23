@@ -153,6 +153,17 @@ impl<const MAX_SLOTS: usize, const MAX_VMAS: usize, const MAX_PAGES: usize>
         self.slots.get(slot).map_or(0, |s| s.rejected_faults)
     }
 
+    /// Aggregate `(total_mapped_pages, total_rejected_faults)` across all CPL3 slots.
+    #[must_use]
+    pub fn summary(&self) -> (u32, u32) {
+        let (mut mapped, mut rejected) = (0u32, 0u32);
+        for slot in &self.slots {
+            mapped = mapped.saturating_add(slot.committed_pages);
+            rejected = rejected.saturating_add(slot.rejected_faults);
+        }
+        (mapped, rejected)
+    }
+
     /// Register a non-overlapping, page-aligned, strictly W^X VMA for `slot`.
     #[cold]
     pub fn register_vma(

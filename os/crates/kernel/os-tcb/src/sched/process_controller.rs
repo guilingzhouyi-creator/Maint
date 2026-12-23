@@ -123,6 +123,9 @@ pub struct ProcessSlotController<const SLOTS: usize = MAX_PROCESS_SLOTS> {
     pub focused_user_slot: usize,
     pub last_user_slot: usize,
     pub flush_slot_mask: u8,
+    pub timer_irq_count: u64,
+    pub preempt_switches: u64,
+    pub voluntary_yields: u64,
     pub hot: [ProcessSlotHot; SLOTS],
     pub cold: [ProcessSlotCold; SLOTS],
 }
@@ -142,6 +145,9 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             focused_user_slot: 0,
             last_user_slot: 0,
             flush_slot_mask: 0,
+            timer_irq_count: 0,
+            preempt_switches: 0,
+            voluntary_yields: 0,
             hot: [ProcessSlotHot::EMPTY; SLOTS],
             cold: [ProcessSlotCold::EMPTY; SLOTS],
         }
@@ -345,6 +351,19 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
 
     /// Publish live Domain A process table directly into `dst` (zero 512 B stack staging).
     pub fn publish_process_snapshot(&self, kernel_ticks: u64, dst: &KernelProcessTableSnapshot) {
+        let _ = self.publish_process_snapshot_with_waitset(kernel_ticks, 0, dst);
+    }
+
+    /// Publish live Domain A process table with real waitset `Blocked` state and `(slice, quantum)`,
+    /// returning packed `(counts_u64, slot_meta_u32)`:
+    /// - `counts_u64` bytes `[0..6]` = `[count, rt, fair, blocked, quarantined, 0]`
+    /// - `slot_meta_u32` = `active_slot | (focused_user_slot << 8) | (running << 16) | (runnable << 24)`.
+    pub fn publish_process_snapshot_with_waitset(
+        &self,
+        kernel_ticks: u64,
+        waitset_blocked_mask: u64,
+        dst: &KernelProcessTableSnapshot,
+    ) -> (u64, u32) {
         let odd_seq = dst.begin_publish();
         let mut row = ProcessSnapshotEntry {
             state: ProcessSnapshotState::Running as u8,
@@ -356,40 +375,55 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             ..ProcessSnapshotEntry::EMPTY
         };
         dst.write_slot_entry(0, &row);
-        let mut count = 1usize;
-        for slot_idx in 0..SLOTS {
-            if count >= PROC_SNAPSHOT_MAX_ENTRIES {
-                break;
-            }
+        let (mut count, mut rt, mut fair) = (1usize, 0u8, 0u8);
+        // Branchless packed per-state counters: byte k = count of slots with ProcessSnapshotState == k.
+        let mut st_packed = 1u64 << ((ProcessSnapshotState::Running as u32) * 8);
+        let mut slot_idx = 0usize;
+        while slot_idx < SLOTS && count < PROC_SNAPSHOT_MAX_ENTRIES {
             let hot = self.hot[slot_idx];
-            if hot.root_table_phys == 0 || hot.state == ProcessSlotState::Empty {
-                continue;
+            if hot.root_table_phys != 0 && hot.state != ProcessSlotState::Empty {
+                let is_blk = slot_idx != self.active_slot
+                    && ((waitset_blocked_mask >> (slot_idx & 63)) & 1) != 0;
+                let st_u8 = match hot.state {
+                    ProcessSlotState::Runnable if is_blk => ProcessSnapshotState::Blocked as u8,
+                    ProcessSlotState::Runnable => {
+                        if hot.sched_class == 0 {
+                            rt += 1;
+                        } else {
+                            fair += 1;
+                        }
+                        if slot_idx == self.active_slot {
+                            ProcessSnapshotState::Running as u8
+                        } else {
+                            ProcessSnapshotState::Runnable as u8
+                        }
+                    }
+                    ProcessSlotState::Crashed => ProcessSnapshotState::Crashed as u8,
+                    ProcessSlotState::Quarantined => ProcessSnapshotState::Quarantined as u8,
+                    ProcessSlotState::Empty => ProcessSnapshotState::Empty as u8,
+                };
+                st_packed += 1u64 << (u32::from(st_u8) * 8);
+                let cold = self.cold[slot_idx];
+                row.pid = hot.pid;
+                row.asid = hot.asid;
+                row.domain_id = hot.domain_id as u16;
+                row.ring = realm_to_ring(hot.realm);
+                row.realm = hot.realm;
+                row.state = st_u8;
+                row.sched_class = hot.sched_class;
+                row.slot_idx = slot_idx as u8;
+                row.name_len = cold.name_len;
+                row.fault_count = cold.fault_count;
+                row.reserved0 =
+                    (hot.slice_ticks.min(255) as u16) | (u16::from(hot.quantum_ticks) << 8);
+                row.committed_pages = cold.committed_pages;
+                row.quota_pages = cold.quota_pages;
+                row.vtime_ticks = hot.vtime_ticks;
+                row.name = cold.name;
+                dst.write_slot_entry(count, &row);
+                count += 1;
             }
-            let cold = self.cold[slot_idx];
-            row.pid = hot.pid;
-            row.asid = hot.asid;
-            row.domain_id = hot.domain_id as u16;
-            row.ring = realm_to_ring(hot.realm);
-            row.realm = hot.realm;
-            row.state = match hot.state {
-                ProcessSlotState::Runnable if slot_idx == self.active_slot => {
-                    ProcessSnapshotState::Running
-                }
-                ProcessSlotState::Runnable => ProcessSnapshotState::Runnable,
-                ProcessSlotState::Crashed => ProcessSnapshotState::Crashed,
-                ProcessSlotState::Quarantined => ProcessSnapshotState::Quarantined,
-                ProcessSlotState::Empty => ProcessSnapshotState::Empty,
-            } as u8;
-            row.sched_class = hot.sched_class;
-            row.slot_idx = slot_idx as u8;
-            row.name_len = cold.name_len;
-            row.fault_count = cold.fault_count;
-            row.committed_pages = cold.committed_pages;
-            row.quota_pages = cold.quota_pages;
-            row.vtime_ticks = hot.vtime_ticks;
-            row.name = cold.name;
-            dst.write_slot_entry(count, &row);
-            count += 1;
+            slot_idx += 1;
         }
         dst.finish_publish(
             odd_seq,
@@ -398,5 +432,19 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             self.focused_user_slot as u8,
             kernel_ticks,
         );
+        let running = ((st_packed >> 8) & 0xFF) as u8;
+        let runnable = ((st_packed >> 16) & 0xFF) as u8;
+        let blocked = ((st_packed >> 24) & 0xFF) as u8;
+        let quarantined = ((st_packed >> 40) & 0xFF) as u8;
+        let counts = u64::from(count as u8)
+            | (u64::from(rt) << 8)
+            | (u64::from(fair) << 16)
+            | (u64::from(blocked) << 24)
+            | (u64::from(quarantined) << 32);
+        let slot_meta = u32::from(self.active_slot as u8)
+            | (u32::from(self.focused_user_slot as u8) << 8)
+            | (u32::from(running) << 16)
+            | (u32::from(runnable) << 24);
+        (counts, slot_meta)
     }
 }

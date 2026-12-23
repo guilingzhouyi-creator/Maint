@@ -382,3 +382,57 @@ pub fn proof_thread_controller_and_optimizer_hfi_bounds() {
         MemoryPressureLevel::Normal,
     );
 }
+
+/// 7. `KernelRuntimeTelemetry` (256 B) and `KernelFirmwareSnapshot<8>` (576 B) Seqlock
+///    roundtrip preserves every packed scheduler/memory/driver/firmware field with zero loss.
+#[kani::proof]
+#[kani::unwind(24)]
+pub fn proof_runtime_telemetry_and_firmware_snapshot_seqlock() {
+    let rt = os_abi::runtime_telemetry::KernelRuntimeTelemetry::new_zero();
+    let timer_irqs: u64 = kani::any();
+    let blocked_mask: u64 = kani::any();
+    let pool_total: u32 = kani::any();
+    let pool_used: u32 = kani::any();
+    let vtd: u8 = kani::any();
+    let acpi: u8 = kani::any();
+    let blk_ep: u32 = kani::any();
+    let snap_in = os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot {
+        timer_irq_count: timer_irqs,
+        waitset_blocked_mask: blocked_mask,
+        online_cpu_mask: 0b11,
+        pool_total_pages: pool_total,
+        pool_used_pages: pool_used,
+        pool_free_pages: pool_total.saturating_sub(pool_used),
+        acpi_flags: acpi,
+        vtd_enforced: vtd,
+        blk_grant_epoch: blk_ep,
+        slots_running: 2,
+        slots_blocked: 1,
+        ..os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot::ZERO
+    };
+    rt.publish(&snap_in);
+    assert_eq!(rt.sequence() & 1, 0);
+    let snap_out = rt.read_consistent().unwrap();
+    assert_eq!(snap_out, snap_in);
+
+    let mut fw = os_abi::firmware_abi::KernelFirmwareSnapshot::<8>::new_zero();
+    let node_base: u64 = kani::any();
+    let mut node = os_abi::firmware_abi::FirmwareNodeDesc {
+        node_uid: 1,
+        node_kind: os_abi::firmware_abi::FirmwareNodeKind::SMBIOS_SYS.0,
+        acpi_sig: *b"APIC",
+        reg_base_phys: node_base,
+        aux_meta: 2,
+        ..os_abi::firmware_abi::FirmwareNodeDesc::empty()
+    };
+    node.magic = os_abi::constants::ABI_FW_NODE_MAGIC;
+    node.abi_version = os_abi::constants::ABI_VERSION;
+    assert!(fw.push_boot_node(node));
+    fw.seal_boot_nodes(u32::from(acpi));
+    let mut out = [os_abi::firmware_abi::FirmwareNodeDesc::empty(); 2];
+    let (cnt, flags) = fw.read_consistent(&mut out).unwrap();
+    assert_eq!(cnt, 1);
+    assert_eq!(flags, u32::from(acpi));
+    assert_eq!(out[0].reg_base_phys, node_base);
+    assert_eq!(out[0].acpi_sig, *b"APIC");
+}

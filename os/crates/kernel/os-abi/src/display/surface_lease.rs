@@ -68,6 +68,7 @@ impl SurfaceLease {
 
 /// Clip `raw` against framebuffer bounds, `lease.clip_rect`, and all active higher-Z occluders.
 /// Writes non-overlapping visible strips into `out` and returns exact strip count (`0..=out.len()`).
+#[inline(never)]
 pub fn clip_rect_against_lease(
     lease: &SurfaceLease,
     fb_w: u16,

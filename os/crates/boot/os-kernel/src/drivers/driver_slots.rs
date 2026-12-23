@@ -47,6 +47,14 @@ pub fn register_boot_drivers(table: &Cpl3ProcessTable<MAX_CPL3_SLOTS>) {
     }
 }
 
+/// Live isolated driver slot summary `(registered, bound, quarantined, total_restarts)`.
+#[inline]
+pub fn telemetry() -> (u8, u8, u8, u32) {
+    let ptr = &raw const DRIVER_REG;
+    // SAFETY: Single-BSP Ring 0 read of `.bss` driver slot registry (`IF=0`).
+    unsafe { (*ptr).summary() }
+}
+
 /// Revoke all active hardware grants during orderly Ring 0 teardown.
 #[cold]
 pub fn revoke_all_drivers() {

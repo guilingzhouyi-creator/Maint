@@ -385,6 +385,17 @@ fn write_portal_state(st: &VtdBlkAuthorityState, state: u16) {
     core::sync::atomic::fence(Ordering::Release);
 }
 
+/// Live VT-d & isolated block driver authority counters `(vtd_enforced, grant_epoch, restart_count)`.
+#[inline]
+pub fn telemetry() -> (u8, u32, u32) {
+    let ptr = &raw const AUTH_STATE;
+    // SAFETY: Single-BSP Ring 0 read of `.bss` VT-d authority state.
+    unsafe {
+        let st = &*ptr;
+        (u8::from(st.vtd_ready), st.grant_epoch, st.restart_count)
+    }
+}
+
 /// Emit Ring 1 authorized block persistence / driver restart telemetry marker.
 pub fn log_blkdrv_marker(code: u64) -> u64 {
     let tag = match code {

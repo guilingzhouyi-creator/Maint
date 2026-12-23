@@ -301,12 +301,14 @@ pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea)
                 } else {
                     let target = st.resolve_resume_user_slot(frame.rdi as usize);
                     waitset::clear_slot(target);
+                    st.voluntary_yields = st.voluntary_yields.saturating_add(1);
                     st.switch_to_slot(frame, target, WAKE_KEEP_RAX, percpu);
                 }
             }
             s if st.is_driver_slot(s) => {
                 frame.rax = 0;
                 let _ = waitset::signal_slot(SLOT_SYSD, WaitInterestMask::DRIVER_IRQ);
+                st.voluntary_yields = st.voluntary_yields.saturating_add(1);
                 st.switch_to_slot(frame, SLOT_SYSD, 0, percpu);
             }
             active => {
@@ -351,6 +353,7 @@ pub fn on_hardware_timer_irq(frame: &mut TrapFrame, percpu: &mut PerCpuArea) {
     }
     let pushed = console_bridge::pump_input_events();
     let _ = waitset::on_timer_tick(pushed);
+    st.timer_irq_count = st.timer_irq_count.saturating_add(1);
     let active = st.active_slot;
     if st.is_user_session_slot(active) && st.hot[active].sched_class != 0 {
         st.hot[active].vtime_ticks = st.hot[active].vtime_ticks.saturating_add(1);
@@ -361,22 +364,35 @@ pub fn on_hardware_timer_irq(frame: &mut TrapFrame, percpu: &mut PerCpuArea) {
                 st.logged_timer_preempt_ok = true;
                 log_com1(KERN_TAG_KERNEL_TIMER_PREEMPT_OK);
             }
-            if let Some(next_user) = st.pick_next_eevdf_user_slot(active) {
-                st.switch_to_slot(frame, next_user, WAKE_KEEP_RAX, percpu);
+            st.preempt_switches = st.preempt_switches.saturating_add(1);
+            let next = st.pick_next_eevdf_user_slot(active);
+            let wake = if next.is_some() {
+                WAKE_KEEP_RAX
             } else {
-                st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_WATCHDOG_TICK, percpu);
-            }
+                SYSD_WAKE_WATCHDOG_TICK
+            };
+            st.switch_to_slot(frame, next.unwrap_or(SLOT_SYSD), wake, percpu);
         }
     }
 }
 
-/// Publish installed Ring 0 + CPL3 slots directly into Domain A `KernelProcessTableSnapshot`.
-pub fn publish_process_table_snapshot(tick_seq: u64, dst: &KernelProcessTableSnapshot) {
-    let ptr = &raw const PROC_TABLE;
-    // SAFETY: Single-BSP Ring 0 read of static `.bss` process table.
-    let st = unsafe { &*ptr };
+/// Publish installed Ring 0 + CPL3 slots into Domain A `KernelProcessTableSnapshot` and store
+/// live scheduler counters directly into `rt` words `0..3`. Returns `Some((counts_u64, slot_meta_u32))`.
+#[inline(never)]
+pub fn publish_process_table_snapshot(
+    tick_seq: u64,
+    blocked_mask: u64,
+    dst: &KernelProcessTableSnapshot,
+    rt: &os_abi::runtime_telemetry::KernelRuntimeTelemetry,
+) -> Option<(u64, u32)> {
+    let st = unsafe { &*(&raw const PROC_TABLE) };
     if st.active {
-        st.publish_process_snapshot(tick_seq, dst);
+        rt.store_word(0, st.timer_irq_count);
+        rt.store_word(1, st.preempt_switches);
+        rt.store_word(2, st.voluntary_yields);
+        Some(st.publish_process_snapshot_with_waitset(tick_seq, blocked_mask, dst))
+    } else {
+        None
     }
 }
 

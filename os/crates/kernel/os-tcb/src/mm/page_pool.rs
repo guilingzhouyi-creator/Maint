@@ -173,6 +173,12 @@ impl<const WORDS: usize, const MAX_DOMAINS: usize> PagePoolController<WORDS, MAX
         self.total_pages.saturating_sub(self.used_pages)
     }
 
+    #[inline(always)]
+    #[must_use]
+    pub const fn rescue_reserve_pages(&self) -> u16 {
+        self.rescue_reserve_pages
+    }
+
     /// Compute the live 3-tier `MemoryPressureLevel` from remaining free pages (0 floats, 0 div).
     #[inline]
     #[must_use]

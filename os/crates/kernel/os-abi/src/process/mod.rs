@@ -16,6 +16,7 @@ pub mod pt_xray;
 pub mod rescue_diag;
 pub mod rescue_port;
 pub mod rescue_ring;
+pub mod runtime_telemetry;
 pub mod sys_log;
 pub mod syscall_abi;
 pub mod thread_abi;

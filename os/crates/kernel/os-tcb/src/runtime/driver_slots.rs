@@ -207,7 +207,21 @@ impl<const MAX_DRIVERS: usize> DriverSlotRegistry<MAX_DRIVERS> {
         Ok(())
     }
 
-    /// Clear all registered slots (called during orderly shutdown).
+    /// Aggregate `(registered, bound, quarantined, total_restarts)` across isolated driver slots.
+    #[must_use]
+    pub fn summary(&self) -> (u8, u8, u8, u32) {
+        let (mut reg, mut bound, mut quar, mut restarts) = (0u8, 0u8, 0u8, 0u32);
+        for e in &self.entries {
+            if e.state != DriverSlotState::Unregistered {
+                reg += 1;
+                restarts += u32::from(e.restart_count);
+                bound += u8::from(e.state == DriverSlotState::Bound);
+                quar += u8::from(e.state == DriverSlotState::Quarantined);
+            }
+        }
+        (reg, bound, quar, restarts)
+    }
+
     pub fn clear_all(&mut self) {
         self.entries = [DriverSlotDesc::EMPTY; MAX_DRIVERS];
     }

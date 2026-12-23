@@ -133,10 +133,18 @@ pub const KERN_DRV_GPU_SHM_VA: u64 = 0x0000_0080_00F0_0000;
 pub const KERN_USER_CONSOLE_SHM_VA: u64 = 0x0000_0080_0100_0000;
 /// Page 0 (`0x0000..0x1000`, Domain A: R0 RW | R1 RO | R2 RO).
 pub const KERN_CONSOLE_SHM_FAST_STATUS_OFF: usize = 128;
+/// Live Ring 0 extended runtime telemetry (256 B @ Page 0 `256..512`, R0 RW | R1 RO | R2 RO).
+pub const KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF: usize = 256;
 /// Live Ring 0 process snapshot table (576 B @ Page 0 `512..1088`, R0 RW | R1 RO | R2 RO).
 pub const KERN_CONSOLE_SHM_PROC_TABLE_OFF: usize = 512;
 /// Structured offline/online rescue diagnostic ring (576 B @ Page 0 `1088..1664`, R0 RW | R1 RO | R2 RO).
 pub const KERN_CONSOLE_SHM_RESCUE_DIAG_OFF: usize = 1_088;
+/// Lock-free hardware inventory snapshot (1,600 B @ Page 0 `1664..3264`, 24 devices, R0 RW | R1 RO | R2 RO).
+pub const KERN_CONSOLE_SHM_HW_INVENTORY_OFF: usize = 1_664;
+pub const KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS: usize = 24;
+/// Lock-free validated firmware node snapshot (576 B @ Page 0 `3264..3840`, 8 nodes, R0 RW | R1 RO | R2 RO).
+pub const KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF: usize = 3_264;
+pub const KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES: usize = 8;
 /// Page 1 (`0x1000..0x2000`, Domain B: R0 RW | R1 RW | R2 UNMAPPED).
 pub const KERN_CONSOLE_SHM_PEER_OFF: usize = 4_096;
 pub const KERN_CONSOLE_SHM_UPCALL_RING_OFF: usize = 4_224;

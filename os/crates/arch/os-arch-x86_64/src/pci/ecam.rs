@@ -87,7 +87,8 @@ impl EcamReadWindow {
 }
 
 impl PciEcamReadPort for EcamReadWindow {
-    #[inline]
+    #[cold]
+    #[inline(never)]
     fn read_u32(&self, bus: u8, dev: u8, func: u8, offset: u16) -> Result<u32, KernelErrorCode> {
         let addr = self.checked_addr(bus, dev, func, offset)?;
         // SAFETY: `checked_addr` verified `bus` lies in validated ACPI `MCFG` `[start_bus..=end_bus]`,

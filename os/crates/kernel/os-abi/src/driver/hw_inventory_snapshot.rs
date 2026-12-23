@@ -117,18 +117,28 @@ impl<const MAX_DEVS: usize> HardwareInventorySnapshot<MAX_DEVS> {
         Ok(next_epoch)
     }
 
+    /// Reserve and zero-initialize the next boot device slot in place (zero 64 B stack staging).
+    #[cold]
+    pub fn alloc_boot_slot(&mut self) -> Option<&mut DeviceDesc> {
+        let cur = self.device_count.load(Ordering::Relaxed) as usize;
+        if cur >= MAX_DEVS {
+            return None;
+        }
+        self.device_count.store((cur + 1) as u32, Ordering::Relaxed);
+        self.devices[cur] = DeviceDesc::empty();
+        Some(&mut self.devices[cur])
+    }
+
     /// Append an already-sealed `DeviceDesc` directly during boot discovery (single-writer Ring 0).
     /// Zero CRC re-validation overhead on the cold boot path since callers pass `.seal()`.
     #[cold]
-    #[inline(never)]
     pub fn push_sealed_boot_device(&mut self, desc: DeviceDesc) -> bool {
-        let cur = (self.device_count.load(Ordering::Relaxed) as usize).min(MAX_DEVS);
-        if cur >= MAX_DEVS {
-            return false;
+        if let Some(slot) = self.alloc_boot_slot() {
+            *slot = desc;
+            true
+        } else {
+            false
         }
-        self.devices[cur] = desc;
-        self.device_count.store((cur + 1) as u32, Ordering::Relaxed);
-        true
     }
 
     /// Finalize boot discovery by publishing the IOMMU unit count and bumping `topology_epoch`.

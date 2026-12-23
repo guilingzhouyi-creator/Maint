@@ -15,12 +15,14 @@ use os_abi::constants::{
     DOMAIN_IDL_REGISTRY, DOMAIN_MEMORY, DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED,
     DOMAIN_STORAGE, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF, KERN_CONSOLE_SHM_FAST_STATUS_OFF,
     KERN_CONSOLE_SHM_MAX_DIRTY_RECTS, KERN_CONSOLE_SHM_PROC_TABLE_OFF,
-    KERN_CONSOLE_SHM_UPCALL_RING_OFF, KERN_CONSOLE_SHM_UPCALL_SLOTS,
+    KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
+    KERN_CONSOLE_SHM_UPCALL_SLOTS,
 };
 use os_abi::display_abi::BootFramebufferDesc;
 use os_abi::fast_status::{KernelFastStatus, KernelFastStatusSnapshot};
 use os_abi::operation_abi::DataFreshness;
 use os_abi::proc_snapshot::KernelProcessTableSnapshot;
+use os_abi::runtime_telemetry::KernelRuntimeTelemetry;
 use os_abi::upcall_abi::KernelUpcallEvent;
 use os_arch_x86_64::fb_blit::{WcBlitTarget, blit_dirty_rect_wc_nofence, flush_wc_write_buffers};
 
@@ -202,7 +204,9 @@ pub fn push_shm_upcall_event(
             dropped.fetch_add(1, Ordering::Relaxed);
             return false;
         }
-        let sealed = KernelUpcallEvent {
+        let mut sealed = KernelUpcallEvent {
+            magic: os_abi::constants::ABI_UPCALL_EVENT_MAGIC,
+            abi_version: os_abi::constants::ABI_VERSION,
             seq,
             kind,
             severity: 3,
@@ -212,8 +216,11 @@ pub fn push_shm_upcall_event(
             detail_code,
             tick,
             ..KernelUpcallEvent::empty()
-        }
-        .seal();
+        };
+        sealed.crc32c = crc32c_raw_prefix(
+            core::ptr::from_ref(&sealed).cast::<u8>(),
+            core::mem::offset_of!(KernelUpcallEvent, crc32c),
+        );
         let slot_idx = (head & mask) as usize;
         let dst = ((base + SHM_UPCALL_RING_SLOTS_OFF) as *mut KernelUpcallEvent).add(slot_idx);
         core::ptr::write(dst, sealed);
@@ -229,7 +236,7 @@ fn live_committed_pages(f: &BridgeInitFacts) -> u64 {
 }
 
 /// Dynamic counters passed by reference into [`publish_fast_status`] (single authoritative
-/// Domain A 128 B Seqlock publication, zero CRC32C overhead).
+/// Domain A 128 B Seqlock + 256 B runtime telemetry publication, zero CRC32C overhead).
 pub struct FastStatusDyn {
     pub tick_seq: u64,
     pub ipc_switch_count: u64,
@@ -238,11 +245,19 @@ pub struct FastStatusDyn {
     pub op_id: u32,
     pub req_seq: u32,
     pub attached_domains_mask: u32,
+    pub security_violations: u32,
+    pub upcalls_published: u32,
 }
 
-/// Publish the single authoritative Domain A 128 B `KernelFastStatus` seqlock + live
-/// `KernelProcessTableSnapshot` (zero CRC32C overhead).
-#[inline(never)]
+#[inline]
+fn upcall_dropped_count(portal_hhdm_va: u64) -> u32 {
+    let base = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_UPCALL_RING_OFF as u64) as usize;
+    // SAFETY: Domain B Page 1 holds initialized SPSC `UpcallRing` atomics under HHDM.
+    unsafe { (*((base + SHM_UPCALL_RING_DROPPED_OFF) as *const AtomicU32)).load(Ordering::Relaxed) }
+}
+
+/// Publish Domain A 128 B `KernelFastStatus`, 256 B `KernelRuntimeTelemetry`, and 576 B
+/// `KernelProcessTableSnapshot` strictly from live Ring 0 subsystem state (zero mocks).
 pub fn publish_fast_status(
     facts: &BridgeInitFacts,
     hdr: &ConsoleShmPortalHeader,
@@ -257,6 +272,35 @@ pub fn publish_fast_status(
     } else {
         DataFreshness::BootSnapshot as u8
     };
+    let blocked_mask = crate::proc::waitset::waiting_bitmap();
+    let rt_va = facts
+        .portal_hhdm_va
+        .wrapping_add(KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF as u64);
+    let pt_va = facts
+        .portal_hhdm_va
+        .wrapping_add(KERN_CONSOLE_SHM_PROC_TABLE_OFF as u64);
+    // SAFETY: Domain A Page 0 (`256..1088`) holds `KernelRuntimeTelemetry` + `KernelProcessTableSnapshot`.
+    let (rt, pt) = unsafe {
+        (
+            &*(rt_va as *const KernelRuntimeTelemetry),
+            &*(pt_va as *const KernelProcessTableSnapshot),
+        )
+    };
+    let rt_odd = rt.begin_publish();
+    let (counts, slot_meta) = crate::proc::context_switch::publish_process_table_snapshot(
+        dyn_vals.tick_seq,
+        blocked_mask,
+        pt,
+        rt,
+    )
+    .unwrap_or((u64::from(facts.active_procs), 0));
+    let active_procs = (counts & 0xFF) as u16;
+    let runnable_rt = ((counts >> 8) & 0xFF) as u16;
+    let runnable_fair = ((counts >> 16) & 0xFF) as u16;
+    let waiters_pending = ((counts >> 24) & 0xFF) as u16;
+    let slots_quar = ((counts >> 32) & 0xFF) as u8;
+    let (vtd_enforced, blk_grant_epoch, vtd_restarts) = crate::drivers::vtd_blk::telemetry();
+
     let fast_va = facts
         .portal_hhdm_va
         .wrapping_add(KERN_CONSOLE_SHM_FAST_STATUS_OFF as u64);
@@ -274,28 +318,63 @@ pub fn publish_fast_status(
         snapshot_seq: dyn_vals.snapshot_seq,
         req_seq: dyn_vals.req_seq,
         last_op_id: dyn_vals.op_id,
-        active_procs: facts.active_procs,
-        active_timers: facts.active_timers,
+        active_procs,
+        active_timers: facts.active_timers.saturating_add(waiters_pending),
         devices_discovered: facts.devices_discovered,
         devices_online: facts.devices_online,
         fw_nodes_verified: facts.fw_nodes_verified,
-        runnable_rt: facts.runnable_rt,
-        runnable_fair: facts.active_procs,
-        async_pending: 0,
+        runnable_rt,
+        runnable_fair,
+        async_pending: waiters_pending,
         fb_width: fb_w,
         fb_height: fb_h,
         theme_preset_id: hdr.theme_preset_id,
         online_cpus: facts.online_cpus,
         disks_online: facts.disks_online as u8,
-        storage_epoch: 0,
+        storage_epoch: blk_grant_epoch.min(u32::from(u8::MAX)) as u8,
         freshness,
         provider_ready_flags: u8::from(facts.multi_cpl3_active),
         locale_ready: false,
     });
-    let pt_va = facts
-        .portal_hhdm_va
-        .wrapping_add(KERN_CONSOLE_SHM_PROC_TABLE_OFF as u64);
-    // SAFETY: Domain A Page 0 (`512..1088`) holds `KernelProcessTableSnapshot` under HHDM RW.
-    let pt = unsafe { &*(pt_va as *const KernelProcessTableSnapshot) };
-    crate::proc::context_switch::publish_process_table_snapshot(dyn_vals.tick_seq, pt);
+
+    crate::boot::smp::store_smp_telemetry(rt);
+    rt.store_word(6, blocked_mask);
+    crate::mm::mem_domain::store_pool_telemetry(rt, facts.iommu_units);
+    let (demand_mapped, demand_resolved, demand_rejected) = crate::mm::demand_paging::telemetry();
+    let (drv_reg, drv_bound, drv_quar, slot_restarts) = crate::drivers::driver_slots::telemetry();
+    rt.store_word(
+        15,
+        u64::from(demand_mapped) | (u64::from(demand_resolved) << 32),
+    );
+    rt.store_word(
+        16,
+        u64::from(demand_rejected) | (u64::from(dyn_vals.security_violations) << 32),
+    );
+    rt.store_word(
+        17,
+        u64::from(waiters_pending as u8)
+            | (u64::from(slots_quar) << 8)
+            | (u64::from(drv_reg) << 16)
+            | (u64::from(drv_bound) << 24)
+            | (u64::from(drv_quar) << 32)
+            | (u64::from(facts.acpi_flags) << 40)
+            | (u64::from(vtd_enforced) << 48)
+            | (u64::from(facts.cpu_sec_flags) << 56),
+    );
+    rt.store_word(
+        18,
+        u64::from(dyn_vals.upcalls_published)
+            | (u64::from(upcall_dropped_count(facts.portal_hhdm_va)) << 32),
+    );
+    rt.store_word(
+        19,
+        u64::from(facts.hw_topology_epoch)
+            | (u64::from(facts.fw_nodes_verified) << 32)
+            | (u64::from(facts.pcie_devices_found) << 48),
+    );
+    rt.store_word(
+        20,
+        u64::from(slot_restarts.max(vtd_restarts)) | (u64::from(blk_grant_epoch) << 32),
+    );
+    rt.finish_publish(rt_odd, slot_meta);
 }

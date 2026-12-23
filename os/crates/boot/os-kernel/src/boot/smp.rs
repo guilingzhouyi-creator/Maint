@@ -17,11 +17,11 @@ use os_abi::constants::{
     KERN_TAG_KERNEL_TLB_SHOOTDOWN_OK,
 };
 use os_abi::thread_abi::TaskPlacementClass;
-use os_abi::topology::{CPU_CORE_FLAG_ONLINE, CoreTopologyTable, CpuCoreDesc};
+use os_abi::topology::CoreTopologyTable;
 use os_arch_x86_64::X86_64Arch;
 use os_arch_x86_64::acpi::AcpiDiscoveryReport;
 use os_arch_x86_64::apic::{LapicIpiKind, build_ap_trampoline_page};
-use os_arch_x86_64::cpu::{CpuFeatures, classify_core_type};
+use os_arch_x86_64::cpu::CpuFeatures;
 use os_arch_x86_64::mm::pcid::{INVPCID_TYPE_INDIVIDUAL_ADDR, invpcid_hw};
 use os_arch_x86_64::paging::invalidate_page;
 use os_tcb::sched::{
@@ -356,22 +356,8 @@ fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64, arch: &mut X86_64
 
 #[cold]
 fn verify_cross_cpu_hybrid_steal(online_cpus: usize) -> bool {
-    let mut table: CoreTopologyTable<MAX_SMP_CPUS> = CoreTopologyTable::new();
-    for cpu in 0..online_cpus.min(MAX_SMP_CPUS) {
-        let (class, cap, eff) =
-            classify_core_type(CPU_CORE_TYPES[cpu].load(Ordering::Acquire), false);
-        let _ = table.register_core(CpuCoreDesc {
-            logical_id: cpu as u16,
-            flags: CPU_CORE_FLAG_ONLINE,
-            hw_cpu_id: CPU_APIC_IDS[cpu].load(Ordering::Acquire),
-            core_class: class as u8,
-            smt_rank: 0,
-            llc_cluster_id: 0,
-            numa_node_id: 0,
-            capacity_1024: cap,
-            efficiency_1024: eff,
-        });
-    }
+    let table: CoreTopologyTable<MAX_SMP_CPUS> =
+        CoreTopologyTable::new_symmetric(online_cpus.min(MAX_SMP_CPUS));
     // SAFETY: `RQ_LOCK` not yet contended by AP (AP awaits `PHASE_STEAL_WORK`).
     unsafe {
         let work = &mut *(&raw mut SMP_WORK);
@@ -400,4 +386,37 @@ fn verify_cross_cpu_hybrid_steal(online_cpus: usize) -> bool {
             .steal_epoch(1)
     };
     (packed >> 32) == 1 && (packed & 0xFFFF) == 2 && epoch >= 1
+}
+
+/// Fill live SMP telemetry words directly into `KernelRuntimeTelemetry` (zero stack buffer).
+#[inline]
+pub fn store_smp_telemetry(rt: &os_abi::runtime_telemetry::KernelRuntimeTelemetry) {
+    let online = AP_ONLINE_MASK.load(Ordering::Relaxed) | 1u64;
+    let (mut p_mask, mut e_mask, mut apics, mut types) = (0u64, 0u64, 0u64, 0u64);
+    let mut cpu = 0usize;
+    while cpu < MAX_SMP_CPUS {
+        if ((online >> cpu) & 1) != 0 {
+            let shift = cpu * 8;
+            let apic = u64::from(CPU_APIC_IDS[cpu].load(Ordering::Relaxed) & 0xFF);
+            let raw_t = CPU_CORE_TYPES[cpu].load(Ordering::Relaxed);
+            // Intel CPUID.1AH: 0x20 = Atom (Efficiency=2), 0x40 = Core (Performance=1), 0 = Symmetric.
+            let class_u8: u8 = if raw_t == 0x20 {
+                e_mask |= 1u64 << cpu;
+                2
+            } else {
+                p_mask |= 1u64 << cpu;
+                u8::from(raw_t == 0x40)
+            };
+            apics |= apic << shift;
+            types |= u64::from(class_u8) << shift;
+        }
+        cpu += 1;
+    }
+    rt.store_word(3, TLB_SHOOTDOWN_HITS.load(Ordering::Relaxed));
+    rt.store_word(4, AP_ACTIVE_SCHED_TICKS.load(Ordering::Relaxed));
+    rt.store_word(5, online);
+    rt.store_word(7, p_mask);
+    rt.store_word(8, e_mask);
+    rt.store_word(9, apics);
+    rt.store_word(10, types);
 }

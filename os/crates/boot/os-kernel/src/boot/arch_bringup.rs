@@ -80,27 +80,23 @@ static mut BOOT_TIMER: BootApicTimerState = BootApicTimerState {
     lapic: MaybeUninit::zeroed(),
 };
 
-/// Emit a kernel serial diagnostic tag on COM1 via one shared cold stub (saves per-site stack setup).
+/// Emit a kernel serial diagnostic tag on COM1 via one shared cold stub.
 #[cold]
 #[inline(never)]
 pub fn log_com1(msg: &str) {
     Uart16550::com1().write_str(msg);
 }
 
-/// Returns `true` iff the hardware LAPIC preemption timer is currently armed.
 #[inline]
 pub fn is_timer_armed() -> bool {
-    let state_ptr = &raw const BOOT_TIMER;
     // SAFETY: CPL0 read of `.bss` timer state flag.
-    unsafe { (*state_ptr).timer_armed }
+    unsafe { (*(&raw const BOOT_TIMER)).timer_armed }
 }
 
-/// Enable/disable 3x TSC-Deadline Tickless idle backoff (`5 ms <-> 15 ms`) when Ring 2 is voluntarily idle.
 #[inline]
 pub fn set_timer_idle_backoff(idle: bool) {
-    let state_ptr = &raw mut BOOT_TIMER;
     // SAFETY: Single-BSP CPL0 write to `.bss` timer backoff toggle.
-    unsafe { (*state_ptr).idle_backoff = idle };
+    unsafe { (*(&raw mut BOOT_TIMER)).idle_backoff = idle };
 }
 
 /// Read the active CPU's logical ID directly from `GS:[32]` (`PerCpuArea::cpu_id`).
@@ -358,13 +354,23 @@ pub fn bringup_x86_64_and_verify_cpl3(
         let fb_va = boot_info
             .hhdm_offset
             .wrapping_add(boot_info.framebuffer_desc_phys);
-        // SAFETY: Bootloader sealed `BootFramebufferDesc` inside HHDM-mapped `boot_info` page.
-        let candidate = unsafe { core::ptr::read(fb_va as *const BootFramebufferDesc) };
-        if candidate.validate().is_ok() && candidate.virt_base == KERN_FB_BASE_VA {
-            Some(candidate)
-        } else {
-            None
-        }
+        // SAFETY: Bootloader sealed 64 B `BootFramebufferDesc` (`crc32c` @ 60) inside HHDM `boot_info`.
+        let (c, crc) = unsafe {
+            let c = core::ptr::read(fb_va as *const BootFramebufferDesc);
+            let crc = crate::ipc::shm_io::crc32c_raw_prefix(
+                core::ptr::from_ref(&c).cast::<u8>(),
+                core::mem::offset_of!(BootFramebufferDesc, crc32c),
+            );
+            (c, crc)
+        };
+        (c.magic == os_abi::constants::ABI_FB_DESC_MAGIC
+            && c.abi_version == os_abi::constants::ABI_VERSION
+            && c.width != 0
+            && c.height != 0
+            && c.stride_pixels >= c.width
+            && c.virt_base == KERN_FB_BASE_VA
+            && crc == c.crc32c)
+            .then_some(c)
     } else {
         None
     };
