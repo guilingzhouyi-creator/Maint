@@ -334,7 +334,8 @@ impl SysdRuntimeState {
                 self.t2_routes.dispatch(&binding, &mut execs)
             };
             match exec_res {
-                Ok(ServiceDispatchOutcome::Message { buf, len }) => {
+                Ok(ServiceDispatchOutcome::Message { buf, len })
+                | Ok(ServiceDispatchOutcome::CommittedMessage { buf, len }) => {
                     reply_len = usize::from(len).min(reply_buf.len());
                     reply_buf[..reply_len].copy_from_slice(&buf[..reply_len]);
                 }

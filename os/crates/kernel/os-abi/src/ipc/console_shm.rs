@@ -9,7 +9,8 @@ pub const CONSOLE_IPC_FLAG_CANCEL_JOB: u16 = 1 << 2;
 pub const KERN_WAIT_FLAG_COMMIT_DIRTY: u64 = 1u64 << 63;
 
 pub use crate::typed_table_reply::{
-    ABI_TYPED_TABLE_REPLY_MAGIC, ConsoleTypedTableReply, TYPED_TABLE_NOTICE_MAX_BYTES,
+    ABI_TYPED_TABLE_REPLY_MAGIC, ConsoleTypedTableReply, REPLY_FLAG_ACTION_COMMITTED,
+    REPLY_FLAG_HAS_MORE_PAGES, REPLY_FLAG_TRUNCATED, TYPED_TABLE_NOTICE_MAX_BYTES,
 };
 
 /// Syscall completion op code returned by CPL3 console to exit back to Ring 0 cleanly.

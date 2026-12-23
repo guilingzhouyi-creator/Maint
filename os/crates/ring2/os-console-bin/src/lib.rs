@@ -107,8 +107,8 @@ impl ConsoleApp {
                 let freshness = DataFreshness::from_u8(typed_table.freshness)
                     .unwrap_or(DataFreshness::Unavailable);
                 let ok = typed_table.status == 0;
-                let saw_blocked = typed_table.notice_len > 0
-                    && os_abi::utf8::contains_ascii_ci(typed_table.notice_bytes(), b"BLOCKED:");
+                let action_committed = ok
+                    && (typed_table.flags & os_abi::console_shm::REPLY_FLAG_ACTION_COMMITTED) != 0;
                 if typed_table.table.col_count > 0 {
                     self.console.render_table_with_status_and_provenance(
                         &typed_table.table,
@@ -128,7 +128,7 @@ impl ConsoleApp {
                     i32::from(typed_table.status),
                     redraw,
                     true,
-                    ok && !saw_blocked,
+                    action_committed,
                 )
             });
         if ws_ready

@@ -4,7 +4,8 @@
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::console_shm::{
     CONSOLE_IPC_FLAG_CANCEL_JOB, CONSOLE_IPC_FLAG_PREVIEW, ConsoleIpcReply, ConsoleIpcRequest,
-    ConsoleTypedTableReply,
+    ConsoleTypedTableReply, REPLY_FLAG_ACTION_COMMITTED, REPLY_FLAG_HAS_MORE_PAGES,
+    REPLY_FLAG_TRUNCATED,
 };
 use os_abi::constants::{IDL_MSG_FLAG_PREVIEW, SVC_RECEIPT_DEFAULT_TTL_TICKS};
 use os_abi::error::KernelErrorCode;
@@ -24,7 +25,8 @@ use crate::boot::services::{
 pub use crate::dispatch::reply_fmt::{
     DEFAULT_BOOT_WORKSPACES, apply_pipe_stages_in_place, compute_op_plan_digest,
     diagnostic_reason_for_op, seal_error_table_reply, seal_notice_table_reply,
-    seal_t2_preview_reply, seal_typed_table_reply, validate_operation_ir,
+    seal_notice_table_reply_flagged, seal_t2_preview_reply, seal_typed_table_reply,
+    validate_operation_ir,
 };
 use crate::providers::hw_fw_provider::HwAndFirmwareQueryProvider;
 use crate::providers::proc_provider::{FocusSwitchHandler, ProcAndRescueQueryProvider};
@@ -189,6 +191,9 @@ impl SysdRuntimeState {
                 wire_args,
             };
             typed_table.table.reset_with_title_bytes(b"");
+            let query_freshness = self
+                .source_freshness
+                .effective_for_domain(req.domain_id, freshness);
             let outcome = match self.query_routes.dispatch_resolved(
                 pidx,
                 &qctx,
@@ -200,7 +205,7 @@ impl SysdRuntimeState {
                         apply_pipe_stages_in_place(
                             &req.pipe_stages,
                             &mut typed_table.table,
-                            freshness,
+                            query_freshness,
                             u32::from(peer.caller_domain_id),
                             policy_epoch,
                         )
@@ -213,14 +218,19 @@ impl SysdRuntimeState {
             };
             match outcome {
                 Ok(true) => {
+                    let tflags = if typed_table.table.truncated {
+                        REPLY_FLAG_TRUNCATED | REPLY_FLAG_HAS_MORE_PAGES
+                    } else {
+                        0
+                    };
                     seal_typed_table_reply(
                         reply,
                         typed_table,
                         req.req_seq,
                         req.domain_id,
-                        freshness,
+                        query_freshness,
                         render_epoch,
-                        0,
+                        tflags,
                         0,
                     );
                     return true;
@@ -231,7 +241,7 @@ impl SysdRuntimeState {
                         reply,
                         typed_table,
                         req,
-                        freshness,
+                        query_freshness,
                         render_epoch,
                         err,
                         "query provider or pipeline rejected request",
@@ -385,7 +395,16 @@ impl SysdRuntimeState {
                 );
                 true
             }
-            Ok(ServiceDispatchOutcome::Message { buf, len }) => {
+            Ok(ServiceDispatchOutcome::Message { buf, len })
+            | Ok(ServiceDispatchOutcome::CommittedMessage { buf, len }) => {
+                let nflags = if matches!(
+                    dispatch_res,
+                    Ok(ServiceDispatchOutcome::CommittedMessage { .. })
+                ) {
+                    REPLY_FLAG_ACTION_COMMITTED
+                } else {
+                    0
+                };
                 self.storage
                     .record_mount_watch(req.operation_id, is_preview);
                 if let Some(rid) = active_receipt_id {
@@ -398,7 +417,7 @@ impl SysdRuntimeState {
                         now_tick,
                     );
                 }
-                seal_notice_table_reply(
+                seal_notice_table_reply_flagged(
                     reply,
                     typed_table,
                     0,
@@ -406,6 +425,7 @@ impl SysdRuntimeState {
                     req.domain_id,
                     DataFreshness::Live,
                     render_epoch,
+                    nflags,
                     &buf[..usize::from(len).min(buf.len())],
                     receipt_id,
                 );

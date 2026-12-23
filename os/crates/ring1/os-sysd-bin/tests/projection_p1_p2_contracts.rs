@@ -1,0 +1,295 @@
+//! Wave A1 / CONSOLE_PROJECTION.md P1–P2 contracts:
+//! - Machine `REPLY_FLAG_ACTION_COMMITTED` governs workspace activation (independent of notice wording/language)
+//! - Per-source Domain A read failures degrade accurately to `Unavailable` (never seen) or `Stale` (seen once)
+//! - `storage.list` returns 0 rows on empty collections (no fake `(no entries)` row), supports limit up to 24
+//!   including `--include-self`, and sets `REPLY_FLAG_HAS_MORE_PAGES` when more children remain.
+
+use os_abi::console_shm::{
+    CONSOLE_IPC_FLAG_PREVIEW, ConsoleIpcReply, ConsoleIpcRequest, ConsoleTypedTableReply,
+    REPLY_FLAG_ACTION_COMMITTED, REPLY_FLAG_HAS_MORE_PAGES,
+};
+use os_abi::constants::{
+    DOMAIN_CONSOLE, DOMAIN_NS, DOMAIN_PROCMGR, DOMAIN_STORAGE, KERN_CAP_RIGHT_ALL,
+    OP_NS_WORKSPACE_ACTIVATE, OP_PROCMGR_INSPECT, OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_LIST,
+    SVC_TIER_MAX,
+};
+use os_abi::fast_status::KernelFastStatusSnapshot;
+use os_abi::idl::{IdlPrimitiveType, IdlWireWriter};
+use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, ProcessRealm, ResourceKind};
+use os_svc_bus::{WorkspaceDepSpec, WorkspaceManifest};
+use os_sysd_bin::{BootVolumeSpec, SysdBootManifest, SysdRuntimeState};
+
+fn peer() -> AuthenticatedPeer {
+    AuthenticatedPeer {
+        caller_pid: 2,
+        caller_domain_id: DOMAIN_CONSOLE,
+        caller_realm: ProcessRealm::UserSession as u8,
+        session_id: 1,
+        session_max_tier: SVC_TIER_MAX,
+        session_rights_mask: KERN_CAP_RIGHT_ALL,
+        ..AuthenticatedPeer::default()
+    }
+}
+
+fn live_telem() -> KernelFastStatusSnapshot {
+    KernelFastStatusSnapshot {
+        devices_discovered: 2,
+        devices_online: 1,
+        provider_ready_flags: 1,
+        freshness: DataFreshness::Live as u8,
+        policy_epoch: 1,
+        ..KernelFastStatusSnapshot::EMPTY
+    }
+}
+
+fn req_for(
+    state: &SysdRuntimeState,
+    seq: u32,
+    dom: u16,
+    op: u32,
+    flags: u16,
+    wire: &[u8],
+) -> ConsoleIpcRequest {
+    let fp = state
+        .registry
+        .lookup_by_id(dom, op)
+        .map_or(0, |c| c.schema_fingerprint());
+    let mut r = ConsoleIpcRequest {
+        req_seq: seq,
+        domain_id: dom,
+        operation_id: op,
+        request_flags: flags,
+        schema_fingerprint: fp,
+        wire_len: wire.len() as u16,
+        ..ConsoleIpcRequest::empty()
+    };
+    r.wire_args[..wire.len()].copy_from_slice(wire);
+    r
+}
+
+#[test]
+fn workspace_activation_sets_machine_committed_flag_only_when_non_preview_and_runnable() {
+    const VOLS: &[BootVolumeSpec] = &[BootVolumeSpec {
+        volume_id: 20,
+        generation: 2,
+        alias: "dev-vol",
+        read_only_media: false,
+        needs_journal_replay: false,
+    }];
+    const DEPS: &[WorkspaceDepSpec] = &[WorkspaceDepSpec {
+        kind: ResourceKind::Volume,
+        resource_id: 20,
+        generation: 2,
+        requirement_tag: 1,
+        required_interface_ver: 1,
+        optional: false,
+        label: "vol:dev",
+    }];
+    const WS: &[WorkspaceManifest<'_>] = &[WorkspaceManifest {
+        name: "build-only",
+        root_resource_id: 100,
+        deps: DEPS,
+    }];
+    let mut state = Box::new(SysdRuntimeState::new());
+    assert_eq!(
+        state.init_from_manifest(&SysdBootManifest {
+            volumes: VOLS,
+            workspaces: WS,
+        }),
+        Ok(())
+    );
+    let mut wbuf = [0u8; 48];
+    let mut w = IdlWireWriter::new(&mut wbuf);
+    assert!(
+        w.write_bytes_field(1, IdlPrimitiveType::BoundedUtf8, b"build-only")
+            .is_ok()
+    );
+    let wlen = w.bytes_written();
+    let mut reply = Box::new(ConsoleIpcReply::empty());
+    let mut tt = Box::new(ConsoleTypedTableReply::empty());
+
+    // 1. Preview ready MUST NOT set REPLY_FLAG_ACTION_COMMITTED.
+    let preview_req = req_for(
+        &state,
+        1,
+        DOMAIN_NS,
+        OP_NS_WORKSPACE_ACTIVATE,
+        CONSOLE_IPC_FLAG_PREVIEW,
+        &wbuf[..wlen],
+    );
+    assert!(state.dispatch_request(
+        &preview_req,
+        peer(),
+        live_telem(),
+        10,
+        WS,
+        &mut tt,
+        &mut reply
+    ));
+    assert_eq!(tt.flags & REPLY_FLAG_ACTION_COMMITTED, 0);
+
+    // 2. Non-preview ready MUST set REPLY_FLAG_ACTION_COMMITTED.
+    let commit_req = req_for(
+        &state,
+        2,
+        DOMAIN_NS,
+        OP_NS_WORKSPACE_ACTIVATE,
+        0,
+        &wbuf[..wlen],
+    );
+    assert!(state.dispatch_request(
+        &commit_req,
+        peer(),
+        live_telem(),
+        11,
+        WS,
+        &mut tt,
+        &mut reply
+    ));
+    assert_ne!(tt.flags & REPLY_FLAG_ACTION_COMMITTED, 0);
+
+    // 3. Replugging volume 20 bumps gen 2 -> 3: non-preview blocked MUST clear ACTION_COMMITTED.
+    assert_eq!(state.volumes.replug_volume(20), Ok(3));
+    let blocked_req = req_for(
+        &state,
+        3,
+        DOMAIN_NS,
+        OP_NS_WORKSPACE_ACTIVATE,
+        0,
+        &wbuf[..wlen],
+    );
+    assert!(state.dispatch_request(
+        &blocked_req,
+        peer(),
+        live_telem(),
+        12,
+        WS,
+        &mut tt,
+        &mut reply
+    ));
+    assert_eq!(tt.flags & REPLY_FLAG_ACTION_COMMITTED, 0);
+}
+
+#[test]
+fn per_source_freshness_degrades_to_unavailable_or_stale_and_storage_list_has_zero_fake_rows() {
+    let mut state = Box::new(SysdRuntimeState::new());
+    assert_eq!(state.init_default(), Ok(()));
+    let mut reply = Box::new(ConsoleIpcReply::empty());
+    let mut tt = Box::new(ConsoleTypedTableReply::empty());
+
+    // 1. Proc table fails on first read -> reply freshness MUST be Unavailable even when fast_status is Live.
+    state.source_freshness.proc_table.record(false);
+    let proc_req = req_for(&state, 10, DOMAIN_PROCMGR, OP_PROCMGR_INSPECT, 0, &[]);
+    assert!(state.dispatch_request(
+        &proc_req,
+        peer(),
+        live_telem(),
+        20,
+        &[],
+        &mut tt,
+        &mut reply
+    ));
+    assert_eq!(tt.freshness, DataFreshness::Unavailable as u8);
+
+    // 2. Proc table succeeds once then fails -> reply freshness MUST be Stale (never faked Live).
+    state.source_freshness.proc_table.record(true);
+    state.source_freshness.proc_table.record(false);
+    assert!(state.dispatch_request(
+        &proc_req,
+        peer(),
+        live_telem(),
+        21,
+        &[],
+        &mut tt,
+        &mut reply
+    ));
+    assert_eq!(tt.freshness, DataFreshness::Stale as u8);
+
+    // 3. Empty collection returns strictly 0 data rows (no fake `(no entries)` placeholder).
+    let mut cbuf = [0u8; 64];
+    let mut cw = IdlWireWriter::new(&mut cbuf);
+    assert!(cw.write_scalar(1, IdlPrimitiveType::U64, 1).is_ok());
+    assert!(
+        cw.write_bytes_field(2, IdlPrimitiveType::BoundedUtf8, b"empty_dir")
+            .is_ok()
+    );
+    assert!(
+        cw.write_bytes_field(3, IdlPrimitiveType::BoundedUtf8, b"collection")
+            .is_ok()
+    );
+    let clen = cw.bytes_written();
+    let create_req = req_for(
+        &state,
+        11,
+        DOMAIN_STORAGE,
+        OP_STORAGE_COLLECTION_CREATE,
+        0,
+        &cbuf[..clen],
+    );
+    assert!(state.dispatch_request(
+        &create_req,
+        peer(),
+        live_telem(),
+        22,
+        &[],
+        &mut tt,
+        &mut reply
+    ));
+    let dir_id = state
+        .storage
+        .catalog
+        .find_child_id_by_name(1, "empty_dir")
+        .unwrap_or(0);
+    assert!(dir_id >= 2);
+
+    let mut lbuf = [0u8; 32];
+    let mut lw = IdlWireWriter::new(&mut lbuf);
+    assert!(lw.write_scalar(1, IdlPrimitiveType::U64, dir_id).is_ok());
+    let llen = lw.bytes_written();
+    let list_empty = req_for(
+        &state,
+        12,
+        DOMAIN_STORAGE,
+        OP_STORAGE_LIST,
+        0,
+        &lbuf[..llen],
+    );
+    assert!(state.dispatch_request(
+        &list_empty,
+        peer(),
+        live_telem(),
+        23,
+        &[],
+        &mut tt,
+        &mut reply
+    ));
+    assert_eq!(tt.table.row_count, 0, "empty collection must emit 0 rows");
+    assert_eq!(tt.flags & REPLY_FLAG_HAS_MORE_PAGES, 0);
+
+    // 4. Root collection with limit=2 & include_self=true emits 1 self + 1 child and sets HAS_MORE_PAGES.
+    let mut pbuf = [0u8; 48];
+    let mut pw = IdlWireWriter::new(&mut pbuf);
+    assert!(pw.write_scalar(1, IdlPrimitiveType::U64, 1).is_ok());
+    assert!(pw.write_scalar(3, IdlPrimitiveType::U16, 2).is_ok());
+    assert!(pw.write_scalar(5, IdlPrimitiveType::Bool, 1).is_ok());
+    let plen = pw.bytes_written();
+    let list_paged = req_for(
+        &state,
+        13,
+        DOMAIN_STORAGE,
+        OP_STORAGE_LIST,
+        0,
+        &pbuf[..plen],
+    );
+    assert!(state.dispatch_request(
+        &list_paged,
+        peer(),
+        live_telem(),
+        24,
+        &[],
+        &mut tt,
+        &mut reply
+    ));
+    assert_eq!(tt.table.row_count, 2);
+    assert_ne!(tt.flags & REPLY_FLAG_HAS_MORE_PAGES, 0);
+}

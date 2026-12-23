@@ -242,13 +242,41 @@ pub fn seal_notice_table_reply(
     notice: &[u8],
     receipt_id: u64,
 ) {
+    seal_notice_table_reply_flagged(
+        reply,
+        dst,
+        status,
+        req_seq,
+        domain_id,
+        freshness,
+        render_epoch,
+        0,
+        notice,
+        receipt_id,
+    );
+}
+
+// ALLOW_REASON: bare-metal scalar notice sealer with explicit machine reply flags avoids heap wrappers.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_notice_table_reply_flagged(
+    reply: &mut ConsoleIpcReply,
+    dst: &mut ConsoleTypedTableReply,
+    status: u16,
+    req_seq: u32,
+    domain_id: u16,
+    freshness: DataFreshness,
+    render_epoch: u32,
+    flags: u32,
+    notice: &[u8],
+    receipt_id: u64,
+) {
     let badge = StreamOriginBadge::new(domain_id, ProcessRealm::GovernanceControl, freshness, 0);
     dst.status = status;
     dst.req_seq = req_seq;
     dst.domain_id = domain_id;
     dst.freshness = freshness as u8;
     dst.render_epoch = render_epoch;
-    dst.flags = 0;
+    dst.flags = flags;
     dst.origin_badge = badge;
     dst.receipt_id = receipt_id;
     dst.set_notice_bytes(notice);

@@ -85,18 +85,28 @@ pub(crate) fn handle_storage_fs_query(
                     match (f.field_id, f.value) {
                         (1, IdlFieldValue::U64(v)) => parent_id = v.max(1),
                         (2, IdlFieldValue::U64(v)) => cursor = v.min(u64::from(u32::MAX)) as u32,
-                        (3, IdlFieldValue::U64(v)) => limit = (v.clamp(1, 20)) as u16,
+                        (3, IdlFieldValue::U64(v)) => limit = (v.clamp(1, 24)) as u16,
                         (4, IdlFieldValue::U64(v)) => purpose = v.min(u64::from(u16::MAX)) as u16,
                         (5, IdlFieldValue::Bool(v)) => include_self = v,
                         _ => {}
                     }
                 }
             }
-            let mut page = [StorageDirEntry::ZERO; 20];
+            let mut page = [StorageDirEntry::ZERO; 24];
+            let child_limit = if include_self {
+                limit.saturating_sub(1)
+            } else {
+                limit
+            };
             let pf = if purpose == 0 { None } else { Some(purpose) };
-            let (n, cur) = storage
-                .catalog
-                .list_children_page(parent_id, cursor, limit, pf, false, &mut page);
+            let (n, cur) = storage.catalog.list_children_page(
+                parent_id,
+                cursor,
+                child_limit,
+                pf,
+                false,
+                &mut page,
+            );
             let parent_entry = storage.catalog.stat_entry(parent_id);
             let mut tbuf = [0u8; 64];
             let mut tp = copy_ascii_at(&mut tbuf, 0, "STORAGE CATALOG [id=");
@@ -139,15 +149,7 @@ pub(crate) fn handle_storage_fs_query(
                     IdlCell::U64(e.version),
                 ]);
             }
-            if n == 0 && !include_self {
-                let _ = out.push_row(&[
-                    IdlCell::U64(parent_id),
-                    IdlCell::from_str_trunc("empty"),
-                    IdlCell::from_str_trunc("(no entries)"),
-                    IdlCell::Bytes(0),
-                    IdlCell::U64(u64::from(cur.total_rows)),
-                ]);
-            }
+            out.truncated = cur.has_more != 0;
             Ok(true)
         }
         OP_STORAGE_READ => handle_storage_object_read(storage, ctx, schema_fingerprint, out),

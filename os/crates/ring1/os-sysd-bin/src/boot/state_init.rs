@@ -1,12 +1,83 @@
 //! Zero-`.data` `.bss` initialization and bounded subsystem loop orchestration for `SysdRuntimeState`
 //! (`os-sysd-bin`, `#![no_std]`, `#![forbid(unsafe_code)]`, `<= 450` lines).
 
+use os_abi::constants::{
+    DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_FIRMWARE, DOMAIN_MEMORY, DOMAIN_PROCMGR, DOMAIN_SCHED,
+};
 use os_abi::error::KernelErrorCode;
+use os_abi::operation_abi::DataFreshness;
 use os_svc_bus::register_core_domain_services;
 
 use crate::boot::services;
 use crate::providers::storage_query::SysdStorageState;
 use crate::{SysdBootManifest, SysdRuntimeState};
+
+/// Per-source Domain A read validity state (distinguishes `Live` vs `Stale` vs `Unavailable`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SourceFreshnessSlot {
+    pub attempted: bool,
+    pub seen_ok: bool,
+    pub last_ok: bool,
+}
+
+impl SourceFreshnessSlot {
+    pub const ZERO: Self = Self {
+        attempted: false,
+        seen_ok: false,
+        last_ok: false,
+    };
+
+    #[inline]
+    pub fn record(&mut self, ok: bool) {
+        self.attempted = true;
+        self.last_ok = ok;
+        if ok {
+            self.seen_ok = true;
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn resolve(self, base: DataFreshness) -> DataFreshness {
+        if !self.attempted || self.last_ok {
+            base
+        } else if self.seen_ok {
+            DataFreshness::Stale
+        } else {
+            DataFreshness::Unavailable
+        }
+    }
+}
+
+/// Aggregated per-source Domain A snapshot freshness tracker (`12 B`, all-zero `.bss` compatible).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SourceFreshnessTracker {
+    pub proc_table: SourceFreshnessSlot,
+    pub runtime_telem: SourceFreshnessSlot,
+    pub hw_inventory: SourceFreshnessSlot,
+    pub fw_snapshot: SourceFreshnessSlot,
+}
+
+impl SourceFreshnessTracker {
+    pub const ZERO: Self = Self {
+        proc_table: SourceFreshnessSlot::ZERO,
+        runtime_telem: SourceFreshnessSlot::ZERO,
+        hw_inventory: SourceFreshnessSlot::ZERO,
+        fw_snapshot: SourceFreshnessSlot::ZERO,
+    };
+
+    #[inline]
+    #[must_use]
+    pub const fn effective_for_domain(self, domain_id: u16, base: DataFreshness) -> DataFreshness {
+        match domain_id {
+            DOMAIN_PROCMGR => self.proc_table.resolve(base),
+            DOMAIN_SCHED | DOMAIN_MEMORY | DOMAIN_CONSOLE => self.runtime_telem.resolve(base),
+            DOMAIN_DEVMGR => self.hw_inventory.resolve(base),
+            DOMAIN_FIRMWARE => self.fw_snapshot.resolve(base),
+            _ => base,
+        }
+    }
+}
 
 impl SysdRuntimeState {
     /// All-zero sentinel ensuring `SYSD_STATE` lives in `SHT_NOBITS` `.bss` (`0 B` `.data`, 0 stack copy).
@@ -45,7 +116,45 @@ impl SysdRuntimeState {
         fw_acpi_flags: 0,
         rescue_diags: [os_abi::rescue_diag::RescueDiagnosticRecord::EMPTY; 8],
         rescue_diag_count: 0,
+        source_freshness: SourceFreshnessTracker::ZERO,
     };
+
+    /// Refresh all Domain A snapshots with per-source validity tracking (`Live`/`Stale`/`Unavailable`).
+    #[inline(never)]
+    pub(crate) fn refresh_domain_a_snapshots(&mut self, r: &os_user_rt::Ring1PortalRegions<'_>) {
+        let proc_ok = if let Some(pv) = r.proc_table.read_consistent() {
+            self.proc_snapshot = pv;
+            true
+        } else {
+            false
+        };
+        self.source_freshness.proc_table.record(proc_ok);
+        let rt_ok = if let Some(rt) = r.runtime_telem.read_consistent() {
+            self.runtime_telem = rt;
+            true
+        } else {
+            false
+        };
+        self.source_freshness.runtime_telem.record(rt_ok);
+        let hw_ok = if let Ok((n, ep)) = r.hw_inventory.read_consistent(None, &mut self.hw_devices)
+        {
+            self.hw_device_count = n as u8;
+            self.hw_topology_epoch = ep;
+            true
+        } else {
+            false
+        };
+        self.source_freshness.hw_inventory.record(hw_ok);
+        let fw_ok = if let Ok((fn_cnt, flags)) = r.fw_snapshot.read_consistent(&mut self.fw_nodes) {
+            self.fw_node_count = fn_cnt as u8;
+            self.fw_acpi_flags = flags;
+            true
+        } else {
+            false
+        };
+        self.source_freshness.fw_snapshot.record(fw_ok);
+        self.rescue_diag_count = r.rescue_diag.snapshot_latest(&mut self.rescue_diags) as u8;
+    }
 
     /// Initialize an all-zero `.bss` `SysdRuntimeState` in-place (zero stack copy).
     #[inline(never)]

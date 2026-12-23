@@ -164,7 +164,13 @@ impl<const CAP: usize> ServiceHandlerPort for WorkspaceActivateHandler<'_, CAP> 
             pos = copy_ascii_at(&mut buf, pos, dep_state_tag(rep.blockers[0].state));
         }
         pos = copy_ascii_at(&mut buf, pos, ")");
-        Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..pos])))
+        if !ctx.is_preview() && rep.runnable {
+            Ok(Some(ServiceDispatchOutcome::committed_message_bytes(
+                &buf[..pos],
+            )))
+        } else {
+            Ok(Some(ServiceDispatchOutcome::message_bytes(&buf[..pos])))
+        }
     }
 }
 

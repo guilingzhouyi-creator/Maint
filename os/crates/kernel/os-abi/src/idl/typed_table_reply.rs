@@ -17,6 +17,13 @@ pub const ABI_TYPED_TABLE_REPLY_MAGIC: u32 = 0x5442_4C32;
 /// Maximum UTF-8 byte capacity for single-line notice/error replies in [`ConsoleTypedTableReply`].
 pub const TYPED_TABLE_NOTICE_MAX_BYTES: usize = 128;
 
+/// Machine confirmation flag: non-preview action committed cleanly (replaces text substring parsing).
+pub const REPLY_FLAG_ACTION_COMMITTED: u32 = 1 << 4;
+/// Structured table/pagination flag: rows were truncated at page/table capacity.
+pub const REPLY_FLAG_TRUNCATED: u32 = 1 << 5;
+/// Structured pagination flag: additional catalog pages follow the returned page cursor.
+pub const REPLY_FLAG_HAS_MORE_PAGES: u32 = 1 << 6;
+
 /// Single authoritative Ring 1 -> Ring 2 reply written into Domain D
 /// (`KERN_CONSOLE_SHM_TYPED_TABLE_OFF`) and read directly by Ring 2 (`R1:RW, R2:RO`) with
 /// ONE CRC32C pass (covers structured `table` OR single-line `notice`/error replies).

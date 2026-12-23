@@ -98,6 +98,7 @@ pub struct SysdRuntimeState {
     pub fw_acpi_flags: u32,
     pub rescue_diags: [os_abi::rescue_diag::RescueDiagnosticRecord; 8],
     pub rescue_diag_count: u8,
+    pub source_freshness: boot::state_init::SourceFreshnessTracker,
 }
 
 impl Default for SysdRuntimeState {
@@ -165,6 +166,7 @@ impl SysdRuntimeState {
             fw_acpi_flags: 0,
             rescue_diags: [os_abi::rescue_diag::RescueDiagnosticRecord::EMPTY; 8],
             rescue_diag_count: 0,
+            source_freshness: boot::state_init::SourceFreshnessTracker::ZERO,
         }
     }
 }
@@ -405,24 +407,7 @@ fn run_sysd_loop(
                     });
                 }
                 portal.with_regions(|r| {
-                    if let Some(pv) = r.proc_table.read_consistent() {
-                        state.proc_snapshot = pv;
-                    }
-                    if let Some(rt) = r.runtime_telem.read_consistent() {
-                        state.runtime_telem = rt;
-                    }
-                    if let Ok((n, ep)) = r.hw_inventory.read_consistent(None, &mut state.hw_devices)
-                    {
-                        state.hw_device_count = n as u8;
-                        state.hw_topology_epoch = ep;
-                    }
-                    if let Ok((fn_cnt, flags)) = r.fw_snapshot.read_consistent(&mut state.fw_nodes)
-                    {
-                        state.fw_node_count = fn_cnt as u8;
-                        state.fw_acpi_flags = flags;
-                    }
-                    state.rescue_diag_count =
-                        r.rescue_diag.snapshot_latest(&mut state.rescue_diags) as u8;
+                    state.refresh_domain_a_snapshots(&r);
                     let _ = state.dispatch_request(
                         &req,
                         peer,
