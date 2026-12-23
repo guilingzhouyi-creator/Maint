@@ -27,9 +27,10 @@ CONSOLE_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-console-bin"
 EXPLORER_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-explorer-bin"
 BLKDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-blkdrv-bin"
 INPUTDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-inputdrv-bin"
+GPUDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-gpudrv-bin"
 
-if [[ ! -f "${BOOT_EFI}" || ! -f "${KERNEL_ELF}" || ! -f "${SYSD_ELF}" || ! -f "${CONSOLE_ELF}" || ! -f "${BLKDRV_ELF}" ]]; then
-    echo "ERROR: Build release artifacts first (os-boot-uefi.efi, os-kernel, os-sysd-bin, os-console-bin, os-blkdrv-bin)." >&2
+if [[ ! -f "${BOOT_EFI}" || ! -f "${KERNEL_ELF}" || ! -f "${SYSD_ELF}" || ! -f "${CONSOLE_ELF}" || ! -f "${EXPLORER_ELF}" || ! -f "${BLKDRV_ELF}" || ! -f "${INPUTDRV_ELF}" || ! -f "${GPUDRV_ELF}" ]]; then
+    echo "ERROR: Build all 8 release-baremetal artifacts first (os-boot-uefi.efi, os-kernel, os-sysd-bin, os-console-bin, os-explorer-bin, os-blkdrv-bin, os-inputdrv-bin, os-gpudrv-bin)." >&2
     exit 1
 fi
 
@@ -187,19 +188,30 @@ try:
             time.sleep(0.05)
     assert b"OS_KERNEL_INTERACTIVE_READY" in buf, f"Never reached interactive ready: {buf!r}"
 
-    # Wait briefly for Dual-CPL3 initial SlateDark fullscreen paint, then run real typed workflows!
+    # Wait briefly for Dual-CPL3 initial SlateDark fullscreen paint, then run real zero-mock production IDL workflows!
     time.sleep(0.8)
     for line in [
         b"sys.status\n",
-        b"dev.list |> where metric == devices_online |> select metric value\n",
+        b"dev.list\n",
+        b"dev.list |> where bus == pcie\n",
+        b"dev.tree\n",
+        b"sched.stats --view cpus\n",
+        b"sched.stats --view slots\n",
+        b"proc.list\n",
+        b"mem.stats --detail true\n",
+        b"fw.list\n",
+        b"gov.policy.inspect --section isolation\n",
+        b"rescue.diag\n",
+        b"idl.inspect --name dev.list\n",
+        b"storage.list --include-self true\n",
         b"storage.mount --volume-id 10 --target /mnt/data --mode ro\n",
         b"workspace.activate --name build-only\n",
         b"jobs.list\n",
     ]:
         for ch in line:
             ser.sendall(bytes([ch]))
-            time.sleep(0.015)
-        time.sleep(0.25)
+            time.sleep(0.010)
+        time.sleep(0.18)
 
     # Verify non-halt T2 approval (`storage.disk.format --device-id 1`) opens Ring 1 Layer 2 card,
     # accepts 'a', and DOES NOT HALT!
