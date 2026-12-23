@@ -4,11 +4,12 @@
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::console_shm::{
     CONSOLE_IPC_FLAG_CANCEL_JOB, CONSOLE_IPC_FLAG_PREVIEW, ConsoleIpcReply, ConsoleIpcRequest,
-    ConsoleLiveTelemetry, ConsoleTypedTableReply,
+    ConsoleTypedTableReply, REPLY_FLAG_ACTION_COMMITTED, REPLY_FLAG_HAS_MORE_PAGES,
+    REPLY_FLAG_TRUNCATED,
 };
 use os_abi::constants::{IDL_MSG_FLAG_PREVIEW, SVC_RECEIPT_DEFAULT_TTL_TICKS};
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::IdlResultTable;
+use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, PlanLifecyclePhase, ProcessRealm};
 use os_abi::stream_abi::StreamOriginBadge;
 use os_svc_bus::{
@@ -23,9 +24,11 @@ use crate::boot::services::{
 };
 pub use crate::dispatch::reply_fmt::{
     DEFAULT_BOOT_WORKSPACES, apply_pipe_stages_in_place, compute_op_plan_digest,
-    diagnostic_reason_for_op, finalize_reply_eof, push_error_reply, push_reply_line,
-    seal_typed_table_reply, stream_table_into_reply, validate_operation_ir, with_fallback_table,
+    diagnostic_reason_for_op, seal_error_table_reply, seal_notice_table_reply,
+    seal_notice_table_reply_flagged, seal_t2_preview_reply, seal_typed_table_reply,
+    validate_operation_ir,
 };
+use crate::providers::hw_fw_provider::HwAndFirmwareQueryProvider;
 use crate::providers::proc_provider::{FocusSwitchHandler, ProcAndRescueQueryProvider};
 use crate::providers::storage_fs::StorageFsHandler;
 use crate::providers::storage_query::{StorageQueryProvider, StorageSnapshotHandler};
@@ -34,56 +37,63 @@ use crate::providers::storage_query::{StorageQueryProvider, StorageSnapshotHandl
 #[allow(clippy::too_many_arguments)]
 fn fail_reply(
     reply: &mut ConsoleIpcReply,
+    typed_table: &mut ConsoleTypedTableReply,
     req: &ConsoleIpcRequest,
     freshness: DataFreshness,
     render_epoch: u32,
-    now_tick: u64,
     err: KernelErrorCode,
     label: &str,
 ) -> bool {
-    push_error_reply(
+    seal_error_table_reply(
         reply,
+        typed_table,
         req.req_seq,
         req.domain_id,
         freshness,
         render_epoch,
-        now_tick,
         err,
         label,
     );
-    finalize_reply_eof(reply);
     false
 }
 
 impl SysdRuntimeState {
-    /// Execute a T0/T1 request, writing structured tables directly into `typed_table` (1 CRC32C)
-    /// when provided or falling back to streamed chunks otherwise.
+    /// Execute a T0/T1 request and seal the single authoritative Domain D [`ConsoleTypedTableReply`]
+    /// (1 CRC32C pass covering structured tables or single-line notices/errors; zero stack fallback).
     // ALLOW_REASON: bare-metal Ring 1 dispatcher borrows disjoint SHM reply slots without heap wrappers.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    pub fn handle_non_t2_with_typed_table(
+    pub fn dispatch_request(
         &mut self,
         req: &ConsoleIpcRequest,
         peer: AuthenticatedPeer,
-        telem: ConsoleLiveTelemetry,
+        status: KernelFastStatusSnapshot,
         now_tick: u64,
         workspaces: &[WorkspaceManifest<'_>],
-        mut typed_table: Option<&mut ConsoleTypedTableReply>,
+        typed_table: &mut ConsoleTypedTableReply,
         reply: &mut ConsoleIpcReply,
     ) -> bool {
         reply.reset_header();
         reply.req_seq = req.req_seq;
         let render_epoch = self.stream_ring.render_epoch();
         reply.render_epoch = render_epoch;
-        let freshness = DataFreshness::from_u8(telem.freshness).unwrap_or(DataFreshness::Live);
+        let freshness =
+            DataFreshness::from_u8(status.freshness).unwrap_or(DataFreshness::Unavailable);
         reply.freshness = freshness as u8;
         reply.origin_badge =
             StreamOriginBadge::new(req.domain_id, ProcessRealm::GovernanceControl, freshness, 0);
-        let policy_epoch = telem.policy_epoch.max(1);
+        let policy_epoch = status.policy_epoch.max(1);
 
         // 0. Scoped Ring 2 `Ctrl+C` remote cancellation request (`CancelRequested`, same principal only).
         if (req.request_flags & CONSOLE_IPC_FLAG_CANCEL_JOB) != 0 {
-            return self.handle_cancel_job_request(req, peer, render_epoch, now_tick, reply);
+            return self.handle_cancel_job_request(
+                req,
+                peer,
+                render_epoch,
+                now_tick,
+                typed_table,
+                reply,
+            );
         }
 
         let is_preview =
@@ -97,7 +107,15 @@ impl SysdRuntimeState {
                     } else {
                         "Operation IR validation rejected request"
                     };
-                    return fail_reply(reply, req, freshness, render_epoch, now_tick, err, label);
+                    return fail_reply(
+                        reply,
+                        typed_table,
+                        req,
+                        freshness,
+                        render_epoch,
+                        err,
+                        label,
+                    );
                 }
             };
         let wire_args = &req.wire_args[..wire_len];
@@ -106,12 +124,12 @@ impl SysdRuntimeState {
                 .registry
                 .lookup_by_id(req.domain_id, req.operation_id)
                 .map_or("t2.op", |c| c.name_str());
-            crate::dispatch::reply_fmt::push_t2_preview_reply(
+            seal_t2_preview_reply(
                 reply,
+                typed_table,
                 req.req_seq,
                 req.domain_id,
                 render_epoch,
-                now_tick,
                 verb,
             );
             return true;
@@ -119,11 +137,24 @@ impl SysdRuntimeState {
 
         // 1. Registered read-only QueryProviderRegistry dispatch.
         if let Some(pidx) = self.query_routes.resolve(req.domain_id, req.operation_id) {
+            let wd_lbl = match self.watchdog.state() {
+                os_abi::stream_abi::RenderWatchdogState::Healthy => "healthy",
+                os_abi::stream_abi::RenderWatchdogState::L1Throttled => "l1_throttle",
+                os_abi::stream_abi::RenderWatchdogState::L2RerenderForced => "l2_rerender",
+                os_abi::stream_abi::RenderWatchdogState::L3RestartRequired => "l3_restart",
+            };
             let telem_prov = LiveTelemetryQueryProvider {
-                telem,
+                status,
+                rt: self.runtime_telem,
+                proc_view: &self.proc_snapshot,
                 comp: self.compositor.snapshot_stats(),
                 active_theme_id: self.active_theme_id,
-                disks_online: u16::from(self.storage.device_count),
+                storage_epoch: self.storage.blk_store.gen_epoch(),
+                approvals_pending: self.approvals.pending_count() as u64,
+                receipts_active: self.receipts.count() as u64,
+                upcalls_drained: self.upcalls_drained,
+                watchdog_state: wd_lbl,
+                schema_fingerprint: req.schema_fingerprint,
             };
             let idl_prov = IdlCatalogQueryProvider {
                 registry: &self.registry,
@@ -136,13 +167,22 @@ impl SysdRuntimeState {
             };
             let diag_n = usize::from(self.rescue_diag_count).min(self.rescue_diags.len());
             let proc_prov = ProcAndRescueQueryProvider {
-                telem,
                 proc_view: &self.proc_snapshot,
                 rescue_diags: &self.rescue_diags[..diag_n],
                 schema_fingerprint: req.schema_fingerprint,
             };
-            let providers: [&dyn QueryProviderPort; 4] =
-                [&telem_prov, &idl_prov, &stor_prov, &proc_prov];
+            let hw_n = usize::from(self.hw_device_count).min(self.hw_devices.len());
+            let fw_n = usize::from(self.fw_node_count).min(self.fw_nodes.len());
+            let hw_fw_prov = HwAndFirmwareQueryProvider {
+                hw_devices: &self.hw_devices[..hw_n],
+                hw_epoch: self.hw_topology_epoch,
+                fw_nodes: &self.fw_nodes[..fw_n],
+                runtime_telem: self.runtime_telem,
+                disks_online: u16::from(self.storage.device_count),
+                schema_fingerprint: req.schema_fingerprint,
+            };
+            let providers: [&dyn QueryProviderPort; 5] =
+                [&telem_prov, &idl_prov, &stor_prov, &proc_prov, &hw_fw_prov];
             let qctx = QueryContext {
                 operation_id: req.operation_id,
                 peer,
@@ -150,67 +190,59 @@ impl SysdRuntimeState {
                 policy_epoch,
                 wire_args,
             };
-            let qroutes = &self.query_routes;
-            let run_query = |target_tbl: &mut IdlResultTable| -> Result<bool, KernelErrorCode> {
-                match qroutes.dispatch_resolved(pidx, &qctx, &providers, target_tbl) {
-                    Ok(true) => {
-                        if !req.pipe_stages.is_empty() {
-                            apply_pipe_stages_in_place(
-                                &req.pipe_stages,
-                                target_tbl,
-                                freshness,
-                                u32::from(peer.caller_domain_id),
-                                policy_epoch,
-                            )?;
-                        }
+            typed_table.table.reset_with_title_bytes(b"");
+            let query_freshness = self
+                .source_freshness
+                .effective_for_domain(req.domain_id, freshness);
+            let outcome = match self.query_routes.dispatch_resolved(
+                pidx,
+                &qctx,
+                &providers,
+                &mut typed_table.table,
+            ) {
+                Ok(true) => {
+                    if !req.pipe_stages.is_empty() {
+                        apply_pipe_stages_in_place(
+                            &req.pipe_stages,
+                            &mut typed_table.table,
+                            query_freshness,
+                            u32::from(peer.caller_domain_id),
+                            policy_epoch,
+                        )
+                        .map(|()| true)
+                    } else {
                         Ok(true)
                     }
-                    other => other,
                 }
-            };
-            let outcome = if let Some(tt) = typed_table.as_deref_mut() {
-                tt.table.reset_with_title_bytes(b"");
-                let r = run_query(&mut tt.table);
-                if matches!(r, Ok(true)) {
-                    seal_typed_table_reply(
-                        reply,
-                        tt,
-                        req.req_seq,
-                        req.domain_id,
-                        freshness,
-                        render_epoch,
-                        0,
-                    );
-                }
-                r
-            } else {
-                with_fallback_table(|tbl| {
-                    let r = run_query(tbl);
-                    if matches!(r, Ok(true)) {
-                        stream_table_into_reply(
-                            tbl,
-                            req.req_seq,
-                            req.domain_id,
-                            freshness,
-                            render_epoch,
-                            now_tick,
-                            reply,
-                        );
-                        finalize_reply_eof(reply);
-                    }
-                    r
-                })
+                other => other,
             };
             match outcome {
-                Ok(true) => return true,
+                Ok(true) => {
+                    let tflags = if typed_table.table.truncated {
+                        REPLY_FLAG_TRUNCATED | REPLY_FLAG_HAS_MORE_PAGES
+                    } else {
+                        0
+                    };
+                    seal_typed_table_reply(
+                        reply,
+                        typed_table,
+                        req.req_seq,
+                        req.domain_id,
+                        query_freshness,
+                        render_epoch,
+                        tflags,
+                        0,
+                    );
+                    return true;
+                }
                 Ok(false) => {}
                 Err(err) => {
                     return fail_reply(
                         reply,
+                        typed_table,
                         req,
-                        freshness,
+                        query_freshness,
                         render_epoch,
-                        now_tick,
                         err,
                         "query provider or pipeline rejected request",
                     );
@@ -250,29 +282,29 @@ impl SysdRuntimeState {
                     reply.receipt_id = rec.receipt_id;
                 }
                 Ok(LedgerRegisterOutcome::ReplayedExisting(rec)) => {
-                    reply.receipt_id = rec.receipt_id;
                     let mut buf = [0u8; 128];
                     let mut pos = copy_ascii_at(&mut buf, 0, "REPLAYED RECEIPT id=");
                     pos = write_u64_dec(&mut buf, pos, rec.receipt_id);
-                    push_reply_line(
+                    seal_notice_table_reply(
                         reply,
+                        typed_table,
+                        0,
                         req.req_seq,
                         req.domain_id,
                         DataFreshness::Live,
                         render_epoch,
-                        now_tick,
                         &buf[..pos],
+                        rec.receipt_id,
                     );
-                    finalize_reply_eof(reply);
                     return true;
                 }
                 Err(err) => {
                     return fail_reply(
                         reply,
+                        typed_table,
                         req,
                         DataFreshness::Live,
                         render_epoch,
-                        now_tick,
                         err,
                         "receipt idempotency conflict or ledger full",
                     );
@@ -292,7 +324,8 @@ impl SysdRuntimeState {
             wire_args,
         };
         let route = self.handler_routes.resolve(req.domain_id, req.operation_id);
-        let mut run_handler = |target_tbl: &mut IdlResultTable| match route {
+        typed_table.table.reset_with_title_bytes(b"");
+        let dispatch_res = match route {
             Some(0) => {
                 let mut storage_h = StorageMountHandler {
                     volumes: &mut self.volumes,
@@ -302,7 +335,7 @@ impl SysdRuntimeState {
                     approved_rw_override: None,
                 };
                 storage_h
-                    .handle(&hctx, target_tbl)
+                    .handle(&hctx, &mut typed_table.table)
                     .and_then(|opt| opt.ok_or(KernelErrorCode::ToolNotFound))
             }
             Some(1) => {
@@ -312,64 +345,32 @@ impl SysdRuntimeState {
                     registry: &self.registry,
                     approvals: &self.approvals,
                     dev_loop: &self.dev_loop,
-                    telem,
+                    status,
                     schema_fingerprint: req.schema_fingerprint,
                 };
-                ws_h.handle(&hctx, target_tbl)
+                ws_h.handle(&hctx, &mut typed_table.table)
                     .and_then(|opt| opt.ok_or(KernelErrorCode::ToolNotFound))
             }
             Some(2) => StorageSnapshotHandler {
                 storage: &mut self.storage,
             }
-            .handle(&hctx, target_tbl)
+            .handle(&hctx, &mut typed_table.table)
             .and_then(|opt| opt.ok_or(KernelErrorCode::ToolNotFound)),
             Some(3) => StorageFsHandler {
                 storage: &mut self.storage,
                 schema_fingerprint: req.schema_fingerprint,
             }
-            .handle(&hctx, target_tbl)
+            .handle(&hctx, &mut typed_table.table)
             .and_then(|opt| opt.ok_or(KernelErrorCode::ToolNotFound)),
             Some(4) => FocusSwitchHandler {
                 focus_gen: &mut self.focus_gen,
                 schema_fingerprint: req.schema_fingerprint,
             }
-            .handle(&hctx, target_tbl)
+            .handle(&hctx, &mut typed_table.table)
             .and_then(|opt| opt.ok_or(KernelErrorCode::ToolNotFound)),
             _ => Err(KernelErrorCode::ToolNotFound),
         };
-        let dispatch_res = if let Some(tt) = typed_table {
-            tt.table.reset_with_title_bytes(b"");
-            let r = run_handler(&mut tt.table);
-            if matches!(r, Ok(ServiceDispatchOutcome::TableWritten)) {
-                seal_typed_table_reply(
-                    reply,
-                    tt,
-                    req.req_seq,
-                    req.domain_id,
-                    freshness,
-                    render_epoch,
-                    0,
-                );
-            }
-            r
-        } else {
-            with_fallback_table(|tbl| {
-                let r = run_handler(tbl);
-                if matches!(r, Ok(ServiceDispatchOutcome::TableWritten)) {
-                    stream_table_into_reply(
-                        tbl,
-                        req.req_seq,
-                        req.domain_id,
-                        freshness,
-                        render_epoch,
-                        now_tick,
-                        reply,
-                    );
-                    finalize_reply_eof(reply);
-                }
-                r
-            })
-        };
+        let receipt_id = active_receipt_id.unwrap_or(0);
         match dispatch_res {
             Ok(ServiceDispatchOutcome::TableWritten) => {
                 if let Some(rid) = active_receipt_id {
@@ -382,9 +383,28 @@ impl SysdRuntimeState {
                         now_tick,
                     );
                 }
+                seal_typed_table_reply(
+                    reply,
+                    typed_table,
+                    req.req_seq,
+                    req.domain_id,
+                    freshness,
+                    render_epoch,
+                    0,
+                    receipt_id,
+                );
                 true
             }
-            Ok(ServiceDispatchOutcome::Message { buf, len }) => {
+            Ok(ServiceDispatchOutcome::Message { buf, len })
+            | Ok(ServiceDispatchOutcome::CommittedMessage { buf, len }) => {
+                let nflags = if matches!(
+                    dispatch_res,
+                    Ok(ServiceDispatchOutcome::CommittedMessage { .. })
+                ) {
+                    REPLY_FLAG_ACTION_COMMITTED
+                } else {
+                    0
+                };
                 self.storage
                     .record_mount_watch(req.operation_id, is_preview);
                 if let Some(rid) = active_receipt_id {
@@ -397,16 +417,18 @@ impl SysdRuntimeState {
                         now_tick,
                     );
                 }
-                push_reply_line(
+                seal_notice_table_reply_flagged(
                     reply,
+                    typed_table,
+                    0,
                     req.req_seq,
                     req.domain_id,
                     DataFreshness::Live,
                     render_epoch,
-                    now_tick,
+                    nflags,
                     &buf[..usize::from(len).min(buf.len())],
+                    receipt_id,
                 );
-                finalize_reply_eof(reply);
                 true
             }
             Err(err) => {
@@ -421,7 +443,7 @@ impl SysdRuntimeState {
                     );
                 }
                 let label = diagnostic_reason_for_op(req.operation_id, err);
-                fail_reply(reply, req, freshness, render_epoch, now_tick, err, label)
+                fail_reply(reply, typed_table, req, freshness, render_epoch, err, label)
             }
         }
     }

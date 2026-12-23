@@ -1,6 +1,7 @@
 //! Hardware-neutral PS/2 IntelliMouse (3-byte / 4-byte wheel) and VirtIO-Input pointer/wheel
 //! decoders (`#![no_std]`, `#![forbid(unsafe_code)]`, zero heap).
 
+use os_abi::input::ps2_emergency::{ps2_aux_decode_wheel, ps2_aux_packet_valid_header};
 use os_abi::pointer_abi::{
     PTR_BTN_LEFT, PTR_BTN_MIDDLE, PTR_BTN_RIGHT, PTR_BTN_SIDE4, PTR_BTN_SIDE5,
 };
@@ -65,12 +66,9 @@ impl Ps2IntelliMouseFsm {
 
     /// Feed one raw PS/2 AUX data byte; returns a complete [`PointerSample`] once synced.
     pub fn feed_byte(&mut self, byte: u8) -> Option<PointerSample> {
-        if self.idx == 0 {
-            // Byte 0 MUST have sync bit 3 (`0x08`) set and neither X/Y overflow bit (`0xC0`) set.
-            if (byte & 0x08) == 0 || (byte & 0xC0) != 0 {
-                self.resync_drops = self.resync_drops.saturating_add(1);
-                return None;
-            }
+        if self.idx == 0 && !ps2_aux_packet_valid_header(byte) {
+            self.resync_drops = self.resync_drops.saturating_add(1);
+            return None;
         }
         let pos = usize::from(self.idx);
         self.buf[pos] = byte;
@@ -86,26 +84,9 @@ impl Ps2IntelliMouseFsm {
         let dy = dy_raw.saturating_neg();
         let mut buttons = b0 & (PTR_BTN_LEFT | PTR_BTN_RIGHT | PTR_BTN_MIDDLE);
         let (wheel_v, wheel_h) = if self.packet_len >= 4 {
-            let b3 = self.buf[3];
-            if self.has_5btn_ext {
-                if (b3 & 0x10) != 0 {
-                    buttons |= PTR_BTN_SIDE4;
-                }
-                if (b3 & 0x20) != 0 {
-                    buttons |= PTR_BTN_SIDE5;
-                }
-                match b3 & 0x0F {
-                    0x01 => (-1, 0),
-                    0x0F => (1, 0),
-                    0x02 => (0, 1),
-                    0x0E => (0, -1),
-                    _ => (0, 0),
-                }
-            } else {
-                // Standard IntelliMouse (ID=3): signed 8-bit Z where -1 = wheel up -> invert to +1.
-                let z = (b3 as i8) as i16;
-                (z.saturating_neg(), 0)
-            }
+            let (wv, wh, side_btns) = ps2_aux_decode_wheel(self.buf[3], self.has_5btn_ext);
+            buttons |= side_btns;
+            (wv, wh)
         } else {
             (0, 0)
         };

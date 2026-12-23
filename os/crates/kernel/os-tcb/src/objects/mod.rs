@@ -19,8 +19,9 @@ pub mod vspace;
 
 pub use accel_port::{AccelAuthorityTable, AccelQuarantineReport};
 pub use affine_tokens::{
-    DmaGrantToken, IrqToken, ReplyToken, unacked_irq_drops, unconsumed_reply_drops,
-    unreleased_dma_drops,
+    DmaGrantToken, IrqToken, PassthroughDoorbellToken, ReplyToken, SurfaceLeaseToken,
+    unacked_irq_drops, unconsumed_reply_drops, unreleased_dma_drops, unreleased_doorbell_drops,
+    unreleased_surface_lease_drops,
 };
 pub use budget::{BudgetContext, MAX_IPC_DONATION_DEPTH, SchedulingContext};
 pub use caller_grant::{CallerGrantEntry, CallerGrantRegion};

@@ -5,8 +5,7 @@
 
 use os_abi::catalog_view::CatalogProjectionView;
 use os_abi::console_shm::{
-    CONSOLE_IPC_FLAG_PREVIEW, ConsoleIpcReply, ConsoleIpcRequest, ConsoleLiveTelemetry,
-    ConsoleTypedTableReply, REPLY_KIND_TYPED_TABLE,
+    CONSOLE_IPC_FLAG_PREVIEW, ConsoleIpcReply, ConsoleIpcRequest, ConsoleTypedTableReply,
 };
 use os_abi::constants::{
     DOMAIN_STORAGE, KERN_CAP_RIGHT_ALL, OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_DELETE,
@@ -14,6 +13,7 @@ use os_abi::constants::{
     SVC_TIER_MAX,
 };
 use os_abi::error::KernelErrorCode;
+use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::{IdlCell, IdlPrimitiveType, IdlWireWriter};
 use os_abi::operation_abi::{AuthenticatedPeer, CatalogEntryState, DataFreshness, ProcessRealm};
 use os_abi::storage_fs_abi::{PartitionDesc, PartitionScheme, StorageWatchKind};
@@ -32,25 +32,16 @@ fn admin_peer() -> AuthenticatedPeer {
     }
 }
 
-fn live_telem() -> ConsoleLiveTelemetry {
-    ConsoleLiveTelemetry {
+fn live_telem() -> KernelFastStatusSnapshot {
+    KernelFastStatusSnapshot {
         active_procs: 5,
         mem_committed_pages: 128,
         mem_total_pages: 65_536,
         policy_epoch: 1,
         freshness: DataFreshness::Live as u8,
         provider_ready_flags: 1,
-        ..ConsoleLiveTelemetry::default()
+        ..KernelFastStatusSnapshot::EMPTY
     }
-    .seal()
-}
-
-fn first_chunk_str(reply: &ConsoleIpcReply) -> &str {
-    if reply.chunk_count == 0 {
-        return "";
-    }
-    let len = usize::from(reply.chunks[0].header.payload_len).min(128);
-    core::str::from_utf8(&reply.chunks[0].payload[..len]).unwrap_or("")
 }
 
 fn build_req(
@@ -123,16 +114,16 @@ fn s2_disk_partitions_returns_raw_fallback_and_probed_gpt_rows() {
     let req = build_req(&state, 1, OP_STORAGE_DISK_PARTITIONS, 0, &[]);
     let mut reply = ConsoleIpcReply::empty();
     let mut tt = ConsoleTypedTableReply::empty();
-    assert!(state.handle_non_t2_with_typed_table(
+    assert!(state.dispatch_request(
         &req,
         admin_peer(),
         live_telem(),
         10,
         &[],
-        Some(&mut tt),
-        &mut reply,
+        &mut tt,
+        &mut reply
     ));
-    assert_eq!(reply.reply_kind, REPLY_KIND_TYPED_TABLE);
+    assert_eq!(tt.validate(1), Ok(()));
     assert_eq!(tt.table.row_count, 1);
     assert_eq!(tt.table.rows[0][1], IdlCell::text("raw-s0"));
     assert_eq!(tt.table.rows[0][4], IdlCell::text("no-disk"));
@@ -153,14 +144,14 @@ fn s2_disk_partitions_returns_raw_fallback_and_probed_gpt_rows() {
     state.storage.partition_scheme = PartitionScheme::Gpt;
 
     let req2 = build_req(&state, 2, OP_STORAGE_DISK_PARTITIONS, 0, &[]);
-    assert!(state.handle_non_t2_with_typed_table(
+    assert!(state.dispatch_request(
         &req2,
         admin_peer(),
         live_telem(),
         11,
         &[],
-        Some(&mut tt),
-        &mut reply,
+        &mut tt,
+        &mut reply
     ));
     assert_eq!(tt.table.row_count, 1);
     assert_eq!(tt.table.rows[0][0], IdlCell::U64(1));
@@ -178,16 +169,16 @@ fn s2_storage_list_pagination_and_stat_with_tree_aggregation() {
     let mut reply = ConsoleIpcReply::empty();
     let mut tt = ConsoleTypedTableReply::empty();
     let req_list = build_req(&state, 1, OP_STORAGE_LIST, 0, &[]);
-    assert!(state.handle_non_t2_with_typed_table(
+    assert!(state.dispatch_request(
         &req_list,
         admin_peer(),
         live_telem(),
         20,
         &[],
-        Some(&mut tt),
+        &mut tt,
         &mut reply,
     ));
-    assert_eq!(reply.reply_kind, REPLY_KIND_TYPED_TABLE);
+    assert_eq!(tt.validate(1), Ok(()));
     assert_eq!(tt.table.row_count, 3, "seeded system, volumes, snapshots");
     assert_eq!(tt.table.rows[0][2], IdlCell::text("system"));
     assert_eq!(tt.table.rows[1][2], IdlCell::text("volumes"));
@@ -201,13 +192,13 @@ fn s2_storage_list_pagination_and_stat_with_tree_aggregation() {
     assert!(w.write_scalar(3, IdlPrimitiveType::U16, 1).is_ok());
     let len = w.bytes_written();
     let req_page = build_req(&state, 2, OP_STORAGE_LIST, 0, &wire[..len]);
-    assert!(state.handle_non_t2_with_typed_table(
+    assert!(state.dispatch_request(
         &req_page,
         admin_peer(),
         live_telem(),
         21,
         &[],
-        Some(&mut tt),
+        &mut tt,
         &mut reply,
     ));
     assert_eq!(tt.table.row_count, 1);
@@ -220,13 +211,13 @@ fn s2_storage_list_pagination_and_stat_with_tree_aggregation() {
     assert!(sw_w.write_scalar(2, IdlPrimitiveType::Bool, 1).is_ok());
     let sw_len = sw_w.bytes_written();
     let req_stat = build_req(&state, 3, OP_STORAGE_STAT, 0, &sw[..sw_len]);
-    assert!(state.handle_non_t2_with_typed_table(
+    assert!(state.dispatch_request(
         &req_stat,
         admin_peer(),
         live_telem(),
         22,
         &[],
-        Some(&mut tt),
+        &mut tt,
         &mut reply,
     ));
     assert_eq!(tt.table.row_count, 12, "7 base rows + 5 tree rows");
@@ -241,6 +232,7 @@ fn s2_storage_create_quarantine_restore_preview_and_watch_events() {
     assert_eq!(state.storage.catalog.live_count(), 5);
 
     let mut reply = ConsoleIpcReply::empty();
+    let mut tt = ConsoleTypedTableReply::empty();
     let mut wire = [0u8; 96];
     let mut w = IdlWireWriter::new(&mut wire);
     assert!(w.write_scalar(1, IdlPrimitiveType::U64, 1).is_ok());
@@ -267,21 +259,37 @@ fn s2_storage_create_quarantine_restore_preview_and_watch_events() {
         CONSOLE_IPC_FLAG_PREVIEW,
         &wire[..len],
     );
-    assert!(state.handle_non_t2_request(&req_prev, admin_peer(), live_telem(), 30, &mut reply));
-    assert!(first_chunk_str(&reply).contains("PREVIEW"));
+    assert!(state.dispatch_request(
+        &req_prev,
+        admin_peer(),
+        live_telem(),
+        30,
+        &[],
+        &mut tt,
+        &mut reply
+    ));
+    assert!(tt.notice_str().contains("PREVIEW"));
     assert_eq!(state.storage.catalog.live_count(), initial_live);
     assert_eq!(state.storage.pending_watch_kind, 0);
 
     // 2. Commit creates `projects` and queues EntryCreated watch event.
     let req_create = build_req(&state, 11, OP_STORAGE_COLLECTION_CREATE, 0, &wire[..len]);
-    assert!(state.handle_non_t2_request(&req_create, admin_peer(), live_telem(), 31, &mut reply));
+    assert!(state.dispatch_request(
+        &req_create,
+        admin_peer(),
+        live_telem(),
+        31,
+        &[],
+        &mut tt,
+        &mut reply
+    ));
     let created_id = state
         .storage
         .catalog
         .find_child_id_by_name(1, "projects")
         .unwrap_or(0);
     assert!(created_id >= 5);
-    assert!(first_chunk_str(&reply).contains("CREATED id="));
+    assert!(tt.notice_str().contains("CREATED id="));
     assert_eq!(state.storage.catalog.live_count(), initial_live + 1);
     assert_eq!(
         state.storage.pending_watch_kind,
@@ -290,7 +298,15 @@ fn s2_storage_create_quarantine_restore_preview_and_watch_events() {
 
     // 3. Duplicate name and path traversal both fail closed.
     let req_dup = build_req(&state, 12, OP_STORAGE_COLLECTION_CREATE, 0, &wire[..len]);
-    assert!(!state.handle_non_t2_request(&req_dup, admin_peer(), live_telem(), 32, &mut reply));
+    assert!(!state.dispatch_request(
+        &req_dup,
+        admin_peer(),
+        live_telem(),
+        32,
+        &[],
+        &mut tt,
+        &mut reply
+    ));
     assert_eq!(reply.status, KernelErrorCode::ProviderConflict.as_u16());
 
     let mut bad_w = [0u8; 64];
@@ -302,7 +318,15 @@ fn s2_storage_create_quarantine_restore_preview_and_watch_events() {
     );
     let blen = bw.bytes_written();
     let req_bad = build_req(&state, 13, OP_STORAGE_COLLECTION_CREATE, 0, &bad_w[..blen]);
-    assert!(!state.handle_non_t2_request(&req_bad, admin_peer(), live_telem(), 33, &mut reply));
+    assert!(!state.dispatch_request(
+        &req_bad,
+        admin_peer(),
+        live_telem(),
+        33,
+        &[],
+        &mut tt,
+        &mut reply
+    ));
     assert_eq!(reply.status, KernelErrorCode::InvalidUri.as_u16());
 
     // 4. Root deletion (id=1 < min_val=2) is strictly rejected before mutation.
@@ -311,11 +335,13 @@ fn s2_storage_create_quarantine_restore_preview_and_watch_events() {
     assert!(rdw.write_scalar(1, IdlPrimitiveType::U64, 1).is_ok());
     let rd_len = rdw.bytes_written();
     let req_root_del = build_req(&state, 14, OP_STORAGE_DELETE, 0, &root_del[..rd_len]);
-    assert!(!state.handle_non_t2_request(
+    assert!(!state.dispatch_request(
         &req_root_del,
         admin_peer(),
         live_telem(),
         34,
+        &[],
+        &mut tt,
         &mut reply
     ));
     assert_eq!(reply.status, KernelErrorCode::Overrun.as_u16());
@@ -329,8 +355,16 @@ fn s2_storage_create_quarantine_restore_preview_and_watch_events() {
     );
     let dlen = dw.bytes_written();
     let req_del = build_req(&state, 15, OP_STORAGE_DELETE, 0, &del_w[..dlen]);
-    assert!(state.handle_non_t2_request(&req_del, admin_peer(), live_telem(), 35, &mut reply));
-    assert!(first_chunk_str(&reply).contains("QUARANTINED"));
+    assert!(state.dispatch_request(
+        &req_del,
+        admin_peer(),
+        live_telem(),
+        35,
+        &[],
+        &mut tt,
+        &mut reply
+    ));
+    assert!(tt.notice_str().contains("QUARANTINED"));
     assert_eq!(
         state.storage.pending_watch_kind,
         StorageWatchKind::EntryQuarantined as u8
@@ -345,8 +379,16 @@ fn s2_storage_create_quarantine_restore_preview_and_watch_events() {
     assert!(rw.write_scalar(2, IdlPrimitiveType::Bool, 1).is_ok());
     let rlen = rw.bytes_written();
     let req_res = build_req(&state, 16, OP_STORAGE_DELETE, 0, &res_w[..rlen]);
-    assert!(state.handle_non_t2_request(&req_res, admin_peer(), live_telem(), 36, &mut reply));
-    assert!(first_chunk_str(&reply).contains("RESTORED"));
+    assert!(state.dispatch_request(
+        &req_res,
+        admin_peer(),
+        live_telem(),
+        36,
+        &[],
+        &mut tt,
+        &mut reply
+    ));
+    assert!(tt.notice_str().contains("RESTORED"));
     assert_eq!(
         state.storage.pending_watch_kind,
         StorageWatchKind::EntryRestored as u8
@@ -354,7 +396,15 @@ fn s2_storage_create_quarantine_restore_preview_and_watch_events() {
 
     // 6. Snapshot queues SnapshotCreated watch event.
     let req_snap = build_req(&state, 17, OP_STORAGE_SNAPSHOT, 0, &[]);
-    assert!(state.handle_non_t2_request(&req_snap, admin_peer(), live_telem(), 37, &mut reply));
+    assert!(state.dispatch_request(
+        &req_snap,
+        admin_peer(),
+        live_telem(),
+        37,
+        &[],
+        &mut tt,
+        &mut reply
+    ));
     assert_eq!(
         state.storage.pending_watch_kind,
         StorageWatchKind::SnapshotCreated as u8

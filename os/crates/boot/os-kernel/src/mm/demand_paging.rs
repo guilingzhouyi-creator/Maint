@@ -17,6 +17,21 @@ use crate::proc::cpl3_table::{Cpl3ProcessTable, MAX_CPL3_SLOTS};
 
 static mut DEMAND_CTRL: DemandPagingController<MAX_CPL3_SLOTS, 4, 64> =
     DemandPagingController::new();
+static DEMAND_FAULTS_RESOLVED: core::sync::atomic::AtomicU32 =
+    core::sync::atomic::AtomicU32::new(0);
+
+/// Live demand-paging counters `(mapped_pages, faults_resolved, faults_rejected)`.
+#[inline]
+pub fn telemetry() -> (u32, u32, u32) {
+    let ptr = &raw const DEMAND_CTRL;
+    // SAFETY: Single-BSP Ring 0 read of `.bss` demand paging state (`IF=0`).
+    let (mapped, rejected) = unsafe { (*ptr).summary() };
+    (
+        mapped,
+        DEMAND_FAULTS_RESOLVED.load(core::sync::atomic::Ordering::Relaxed),
+        rejected,
+    )
+}
 
 /// Register a lazy-backed RW+NX user VMA (e.g. Ring 2 scratch heap) for `slot`.
 #[cold]
@@ -41,7 +56,7 @@ pub fn try_handle_user_page_fault(
     err_code: u64,
 ) -> bool {
     let hhdm = mem_domain::hhdm_offset();
-    let pml4_phys = st.slots.get(slot).map_or(0, |s| s.pml4_phys);
+    let pml4_phys = st.hot.get(slot).map_or(0, |s| s.root_table_phys);
     if hhdm == 0 || pml4_phys == 0 {
         return false;
     }
@@ -66,11 +81,12 @@ pub fn try_handle_user_page_fault(
         let _ = mem_domain::free_and_scrub_frame_for(action.mem_domain_id, frame);
         return false;
     }
-    st.boot_meta[slot].committed_pages = st.boot_meta[slot].committed_pages.saturating_add(1);
+    st.cold[slot].committed_pages = st.cold[slot].committed_pages.saturating_add(1);
+    DEMAND_FAULTS_RESOLVED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     if st.pcid_enabled && st.invpcid_enabled {
         // SAFETY: Single-context INVPCID invalidation at CPL0 for this slot's ASID.
         unsafe {
-            let _ = invpcid_hw(INVPCID_TYPE_SINGLE_CTX, st.slots[slot].asid, 0);
+            let _ = invpcid_hw(INVPCID_TYPE_SINGLE_CTX, st.hot[slot].asid, 0);
         }
     }
     true
@@ -80,7 +96,7 @@ pub fn try_handle_user_page_fault(
 #[cold]
 pub fn teardown_slot(st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>, slot: usize) {
     let hhdm = mem_domain::hhdm_offset();
-    let pml4_phys = st.slots.get(slot).map_or(0, |s| s.pml4_phys);
+    let pml4_phys = st.hot.get(slot).map_or(0, |s| s.root_table_phys);
     let ptr = &raw mut DEMAND_CTRL;
     // SAFETY: Single-BSP Ring 0 teardown (`IF=0`).
     let freed = unsafe {
@@ -92,8 +108,6 @@ pub fn teardown_slot(st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>, slot: usize) {
         })
     };
     if freed > 0 && slot < MAX_CPL3_SLOTS {
-        st.boot_meta[slot].committed_pages = st.boot_meta[slot]
-            .committed_pages
-            .saturating_sub(freed as u32);
+        st.cold[slot].committed_pages = st.cold[slot].committed_pages.saturating_sub(freed as u32);
     }
 }

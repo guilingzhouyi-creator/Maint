@@ -45,7 +45,7 @@ impl<M: MmioWindowPort, D: DmaRegionPort, const MAX_WINS: usize>
         domain: IsolatedBlockDomain<MAX_WINS>,
         require_access_platform: bool,
     ) -> Result<Self, KernelErrorCode> {
-        if dma.len() < VIRTQ_MIN_DMA_BYTES || !dma.iova_base().is_multiple_of(4096) {
+        if dma.len() < VIRTQ_MIN_DMA_BYTES || !os_abi::constants::is_page_aligned(dma.iova_base()) {
             return Err(KernelErrorCode::InvalidField);
         }
 

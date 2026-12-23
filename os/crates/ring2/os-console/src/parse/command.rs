@@ -158,6 +158,78 @@ pub(crate) fn next_token_span<'a>(
     Some((start, &bytes[start..pos]))
 }
 
+#[cold]
+#[inline(never)]
+fn forbidden_char_err(cls: u8, offset: usize) -> ConsoleParseError {
+    ConsoleParseError {
+        kind: if cls == CHAR_SHELL_META {
+            ConsoleParseErrorKind::ShellMetacharForbidden
+        } else {
+            ConsoleParseErrorKind::ControlCharForbidden
+        },
+        offset,
+        len: 1,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn finalize_err_with_tail_scan(
+    bytes: &[u8],
+    cursor: usize,
+    semantic_err: ConsoleParseError,
+) -> ConsoleParseError {
+    let mut idx = cursor;
+    while idx < bytes.len() {
+        let cls = CHAR_CLASS_LUT[usize::from(bytes[idx])];
+        if cls != CHAR_OK {
+            return forbidden_char_err(cls, idx);
+        }
+        idx += 1;
+    }
+    semantic_err
+}
+
+/// Single-pass fused tokenizer + forbidden-char LUT scanner (zero double scan on happy path).
+#[inline(always)]
+fn next_token_checked<'a>(
+    bytes: &'a [u8],
+    cursor: &mut usize,
+) -> Result<Option<(usize, &'a [u8])>, ConsoleParseError> {
+    let len = bytes.len();
+    let mut pos = *cursor;
+    while pos < len {
+        let b = bytes[pos];
+        if b == b' ' {
+            pos += 1;
+            continue;
+        }
+        let cls = CHAR_CLASS_LUT[usize::from(b)];
+        if cls != CHAR_OK {
+            *cursor = pos;
+            return Err(forbidden_char_err(cls, pos));
+        }
+        let start = pos;
+        pos += 1;
+        while pos < len {
+            let nb = bytes[pos];
+            if nb == b' ' {
+                break;
+            }
+            let ncls = CHAR_CLASS_LUT[usize::from(nb)];
+            if ncls != CHAR_OK {
+                *cursor = pos;
+                return Err(forbidden_char_err(ncls, pos));
+            }
+            pos += 1;
+        }
+        *cursor = pos;
+        return Ok(Some((start, &bytes[start..pos])));
+    }
+    *cursor = pos;
+    Ok(None)
+}
+
 /// Fast-path Ring 2 typed command parser backed strictly by Ring 1-projected
 /// [`CatalogProjectionView`] (zero hardcoded command table, zero Ring 1 crate dependency).
 pub fn parse_typed_command<const CAP: usize, const PARAMS: usize, const HINTS: usize>(
@@ -171,10 +243,9 @@ pub fn parse_typed_command<const CAP: usize, const PARAMS: usize, const HINTS: u
             len: input.len() - MAX_CONSOLE_LINE_BYTES,
         });
     }
-    scan_forbidden_chars(input)?;
     let bytes = input.as_bytes();
     let mut cursor = 0usize;
-    let Some((cmd_off, cmd_verb)) = next_token_span(bytes, &mut cursor) else {
+    let Some((cmd_off, cmd_verb)) = next_token_checked(bytes, &mut cursor)? else {
         return Err(ConsoleParseError {
             kind: ConsoleParseErrorKind::EmptyInput,
             offset: 0,
@@ -183,11 +254,15 @@ pub fn parse_typed_command<const CAP: usize, const PARAMS: usize, const HINTS: u
     };
     let verb_str = &input[cmd_off..cmd_off + cmd_verb.len()];
     let Some(entry) = catalog.lookup_by_name(verb_str) else {
-        return Err(ConsoleParseError {
-            kind: ConsoleParseErrorKind::UnknownCommand,
-            offset: cmd_off,
-            len: cmd_verb.len(),
-        });
+        return Err(finalize_err_with_tail_scan(
+            bytes,
+            cursor,
+            ConsoleParseError {
+                kind: ConsoleParseErrorKind::UnknownCommand,
+                offset: cmd_off,
+                len: cmd_verb.len(),
+            },
+        ));
     };
 
     let mut out = ParsedConsoleCommand {
@@ -202,73 +277,111 @@ pub fn parse_typed_command<const CAP: usize, const PARAMS: usize, const HINTS: u
     let params = catalog.entry_params(entry);
     let mut seen_flags = 0u16;
 
-    while let Some((flag_off, flag)) = next_token_span(bytes, &mut cursor) {
+    while let Some((flag_off, flag)) = next_token_checked(bytes, &mut cursor)? {
         if flag.len() <= 2 || flag[0] != b'-' || flag[1] != b'-' {
-            return Err(ConsoleParseError {
-                kind: ConsoleParseErrorKind::TrailingArgs,
-                offset: flag_off,
-                len: flag.len(),
-            });
+            return Err(finalize_err_with_tail_scan(
+                bytes,
+                cursor,
+                ConsoleParseError {
+                    kind: ConsoleParseErrorKind::TrailingArgs,
+                    offset: flag_off,
+                    len: flag.len(),
+                },
+            ));
         }
-        let flag_name = &input[flag_off + 2..flag_off + flag.len()];
-        let flag_bytes = flag_name.as_bytes();
+        let flag_bytes = &flag[2..];
         let Some((p_idx, pspec)) = params
             .iter()
             .enumerate()
             .find(|(_, p)| p.name_bytes() == flag_bytes)
         else {
-            return Err(ConsoleParseError {
-                kind: ConsoleParseErrorKind::UnknownFlag,
-                offset: flag_off,
-                len: flag.len(),
-            });
+            return Err(finalize_err_with_tail_scan(
+                bytes,
+                cursor,
+                ConsoleParseError {
+                    kind: ConsoleParseErrorKind::UnknownFlag,
+                    offset: flag_off,
+                    len: flag.len(),
+                },
+            ));
         };
         let bit = 1u16 << p_idx;
         if (seen_flags & bit) != 0 {
-            return Err(ConsoleParseError {
-                kind: ConsoleParseErrorKind::DuplicateFlag,
-                offset: flag_off,
-                len: flag.len(),
-            });
+            return Err(finalize_err_with_tail_scan(
+                bytes,
+                cursor,
+                ConsoleParseError {
+                    kind: ConsoleParseErrorKind::DuplicateFlag,
+                    offset: flag_off,
+                    len: flag.len(),
+                },
+            ));
         }
         seen_flags |= bit;
 
-        let Some((val_off, val_bytes)) = next_token_span(bytes, &mut cursor) else {
+        let Some((val_off, val_bytes)) = next_token_checked(bytes, &mut cursor)? else {
             return Err(ConsoleParseError {
                 kind: ConsoleParseErrorKind::MissingFlagValue,
                 offset: flag_off,
                 len: flag.len(),
             });
         };
-        let val = &input[val_off..val_off + val_bytes.len()];
         match pspec.prim_type {
             IdlPrimitiveType::DurationSecs => {
-                out.older_than_secs = Some(parse_duration_secs(val).ok_or(ConsoleParseError {
-                    kind: ConsoleParseErrorKind::InvalidDuration,
-                    offset: val_off,
-                    len: val_bytes.len(),
-                })?);
+                let Some(v) = os_abi::units::parse_duration_secs(val_bytes) else {
+                    return Err(finalize_err_with_tail_scan(
+                        bytes,
+                        cursor,
+                        ConsoleParseError {
+                            kind: ConsoleParseErrorKind::InvalidDuration,
+                            offset: val_off,
+                            len: val_bytes.len(),
+                        },
+                    ));
+                };
+                out.older_than_secs = Some(v);
             }
             IdlPrimitiveType::ByteSize => {
-                out.limit_bytes = Some(parse_byte_size(val).ok_or(ConsoleParseError {
-                    kind: ConsoleParseErrorKind::InvalidByteSize,
-                    offset: val_off,
-                    len: val_bytes.len(),
-                })?);
+                let Some(v) = os_abi::units::parse_byte_size(val_bytes) else {
+                    return Err(finalize_err_with_tail_scan(
+                        bytes,
+                        cursor,
+                        ConsoleParseError {
+                            kind: ConsoleParseErrorKind::InvalidByteSize,
+                            offset: val_off,
+                            len: val_bytes.len(),
+                        },
+                    ));
+                };
+                out.limit_bytes = Some(v);
             }
             IdlPrimitiveType::U16 => {
-                out.device_id = Some(parse_ascii_u16(val_bytes).ok_or(ConsoleParseError {
-                    kind: ConsoleParseErrorKind::InvalidInteger,
-                    offset: val_off,
-                    len: val_bytes.len(),
-                })?);
+                let Some(v) = parse_ascii_u16(val_bytes) else {
+                    return Err(finalize_err_with_tail_scan(
+                        bytes,
+                        cursor,
+                        ConsoleParseError {
+                            kind: ConsoleParseErrorKind::InvalidInteger,
+                            offset: val_off,
+                            len: val_bytes.len(),
+                        },
+                    ));
+                };
+                out.device_id = Some(v);
             }
             IdlPrimitiveType::U64 => {
-                out.approval_id = Some(parse_ascii_u64(val_bytes).ok_or(ConsoleParseError {
-                    kind: ConsoleParseErrorKind::InvalidInteger,
-                    offset: val_off,
-                    len: val_bytes.len(),
-                })?);
+                let Some(v) = parse_ascii_u64(val_bytes) else {
+                    return Err(finalize_err_with_tail_scan(
+                        bytes,
+                        cursor,
+                        ConsoleParseError {
+                            kind: ConsoleParseErrorKind::InvalidInteger,
+                            offset: val_off,
+                            len: val_bytes.len(),
+                        },
+                    ));
+                };
+                out.approval_id = Some(v);
             }
             _ => {}
         }

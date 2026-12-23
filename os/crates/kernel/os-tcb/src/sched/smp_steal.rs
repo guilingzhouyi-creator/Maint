@@ -81,16 +81,31 @@ impl<const CPUS: usize> TopologySmpScheduler<CPUS> {
                 let mut best_score = 0u32;
                 let mut i = 0usize;
                 while i < max_q {
-                    if i != thief_idx
-                        && (tried_mask & (1u64 << i)) == 0
-                        && self.donor_in_tier(i as u16, thief_llc, thief_numa, tier)
-                    {
+                    if i != thief_idx && (tried_mask & (1u64 << i)) == 0 {
                         let load = queues[i].runnable_count();
                         if load >= 2 {
-                            let score = self.donor_score(i as u16, load, thief_is_eff);
-                            if score > best_score {
-                                best_score = score;
-                                best_donor = Some(i);
+                            let (d_llc, d_numa, d_cap) = self
+                                .topology
+                                .core(i as u16)
+                                .map_or((0, 0, FULL_CORE_CAPACITY_1024), |c| {
+                                    (c.llc_cluster_id, c.numa_node_id, c.capacity_1024)
+                                });
+                            let in_tier = match tier {
+                                0 => d_llc == thief_llc,
+                                1 => d_llc != thief_llc && d_numa == thief_numa,
+                                _ => d_numa != thief_numa,
+                            };
+                            if in_tier {
+                                let bonus = if !thief_is_eff && d_cap < FULL_CORE_CAPACITY_1024 {
+                                    2u32
+                                } else {
+                                    1u32
+                                };
+                                let score = (load as u32).saturating_mul(bonus);
+                                if score > best_score {
+                                    best_score = score;
+                                    best_donor = Some(i);
+                                }
                             }
                         }
                     }

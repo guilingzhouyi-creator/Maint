@@ -32,7 +32,7 @@ use os_abi::compositor_abi::{
 };
 use os_abi::console_shm::{
     CONSOLE_IPC_FLAG_PREVIEW, KERN_USER_EXIT_PORTAL_ERR, KERN_USER_EXIT_SELFCHECK_OK,
-    REPLY_KIND_TYPED_TABLE, SYSD_WAKE_IDL_REQUEST, SYSD_WAKE_RING2_EXITED, SYSD_WAKE_RING2_FAULTED,
+    SYSD_WAKE_IDL_REQUEST, SYSD_WAKE_RING2_EXITED, SYSD_WAKE_RING2_FAULTED,
     SYSD_WAKE_WATCHDOG_TICK,
 };
 use os_abi::constants::{
@@ -87,8 +87,19 @@ pub struct SysdRuntimeState {
     pub observed_l0_frames: u64,
     pub active_theme_id: u16,
     pub proc_snapshot: os_abi::proc_snapshot::ProcessTableView,
+    pub runtime_telem: os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot,
+    pub hw_devices:
+        [os_abi::device_abi::DeviceDesc; os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS],
+    pub hw_device_count: u8,
+    pub hw_topology_epoch: u32,
+    pub fw_nodes: [os_abi::firmware_abi::FirmwareNodeDesc;
+        os_abi::constants::KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES],
+    pub fw_node_count: u8,
+    pub fw_acpi_flags: u32,
     pub rescue_diags: [os_abi::rescue_diag::RescueDiagnosticRecord; 8],
     pub rescue_diag_count: u8,
+    pub source_freshness: boot::state_init::SourceFreshnessTracker,
+    pub pending_modal: ui::pending_modal::PendingT2Modal,
 }
 
 impl Default for SysdRuntimeState {
@@ -100,31 +111,6 @@ impl Default for SysdRuntimeState {
 const RING2_CONSOLE_CLIENT_PID: u16 = 2;
 
 impl SysdRuntimeState {
-    /// Execute a T0/T1 request via `ServiceHandlerRegistry` -> `QueryProviderRegistry`.
-    pub fn handle_non_t2_request(
-        &mut self,
-        req: &os_abi::console_shm::ConsoleIpcRequest,
-        peer: os_abi::operation_abi::AuthenticatedPeer,
-        telem: os_abi::console_shm::ConsoleLiveTelemetry,
-        now_tick: u64,
-        reply: &mut os_abi::console_shm::ConsoleIpcReply,
-    ) -> bool {
-        self.handle_non_t2_with_typed_table(req, peer, telem, now_tick, &[], None, reply)
-    }
-
-    /// Execute a T0/T1 request with an explicit declarative workspace manifest slice.
-    pub fn handle_non_t2_with_manifests(
-        &mut self,
-        req: &os_abi::console_shm::ConsoleIpcRequest,
-        peer: os_abi::operation_abi::AuthenticatedPeer,
-        telem: os_abi::console_shm::ConsoleLiveTelemetry,
-        now_tick: u64,
-        workspaces: &[os_svc_bus::WorkspaceManifest<'_>],
-        reply: &mut os_abi::console_shm::ConsoleIpcReply,
-    ) -> bool {
-        self.handle_non_t2_with_typed_table(req, peer, telem, now_tick, workspaces, None, reply)
-    }
-
     /// Export visible client `SurfaceLease` records into Domain B so Ring 0 enforces hardware
     /// occluder clipping inline on `SurfaceCommitOp` without per-frame Ring 1 hops.
     pub(crate) fn publish_compositor_leases(
@@ -170,8 +156,19 @@ impl SysdRuntimeState {
             observed_l0_frames: 0,
             active_theme_id: ConsoleThemePreset::SlateDark as u16,
             proc_snapshot: os_abi::proc_snapshot::ProcessTableView::EMPTY,
+            runtime_telem: os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot::ZERO,
+            hw_devices: [os_abi::device_abi::DeviceDesc::empty();
+                os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS],
+            hw_device_count: 0,
+            hw_topology_epoch: 0,
+            fw_nodes: [os_abi::firmware_abi::FirmwareNodeDesc::empty();
+                os_abi::constants::KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES],
+            fw_node_count: 0,
+            fw_acpi_flags: 0,
             rescue_diags: [os_abi::rescue_diag::RescueDiagnosticRecord::EMPTY; 8],
             rescue_diag_count: 0,
+            source_freshness: boot::state_init::SourceFreshnessTracker::ZERO,
+            pending_modal: ui::pending_modal::PendingT2Modal::ZERO,
         }
     }
 }
@@ -238,8 +235,8 @@ fn run_sysd_loop(
     state.publish_compositor_leases(portal, false);
 
     let boot_domains_mask = portal
-        .read_live_telemetry()
-        .map_or(0, |t| t.attached_domains_mask);
+        .read_fast_status()
+        .map_or(0, |status| status.attached_domains_mask);
     // Project capability-scoped read-only catalog checked against real online domains & routes.
     portal.with_regions(|r| {
         let _ = project_registry_to_view_checked(
@@ -278,21 +275,22 @@ fn run_sysd_loop(
     let mut selfcheck_watchdog_injected = false;
 
     loop {
-        let wake = sys_wait_notify(1);
+        let modal_was_active = state.pending_modal.active;
+        let wake = sys_wait_notify(u64::from(!modal_was_active));
         let now_tick = user_monotonic_ticks();
         while let Some(ev) = portal.poll_upcall_event() {
-            if ev.validate().is_ok() {
-                state.upcalls_drained = state.upcalls_drained.saturating_add(1);
-            }
+            let _ = state.route_kernel_upcall(&ev);
+        }
+
+        if modal_was_active {
+            let _ = state.step_pending_t2_modal(portal, now_tick);
+            continue;
         }
 
         if wake == SYSD_WAKE_RING2_EXITED || wake == SYSD_WAKE_RING2_FAULTED {
-            let _ = state.volumes.teardown_session_mounts(hdr.session_id.max(1));
-            let _ = state.approvals.expire_for_session(hdr.session_id.max(1));
-            let _ = state
-                .receipts
-                .expire_pending_for_principal(hdr.session_id.max(1), now_tick);
+            state.on_ring2_instance_terminated(portal);
             if selfcheck_mode && wake == SYSD_WAKE_RING2_EXITED {
+                state.teardown_explicit_session_logout(hdr.session_id.max(1), now_tick);
                 sys_exit_console(KERN_USER_EXIT_SELFCHECK_OK);
             }
             continue;
@@ -349,7 +347,9 @@ fn run_sysd_loop(
         }
 
         if wake == SYSD_WAKE_IDL_REQUEST {
-            let telem = portal.read_live_telemetry().unwrap_or_default();
+            let status = portal
+                .read_fast_status()
+                .unwrap_or(os_abi::fast_status::KernelFastStatusSnapshot::EMPTY);
             let (req, peer, live_theme_id, l0_frames) = portal.with_regions(|r| {
                 if r.heartbeat.render_epoch.load(Ordering::Acquire) >= 2 {
                     r.surface_leases.mark_watchdog_rerender_acked();
@@ -387,7 +387,7 @@ fn run_sysd_loop(
                 dispatch::reply_fmt::validate_operation_ir(&state.registry, &req, peer, true)
                     .is_ok();
             if !is_preview && (is_t2 || rw_needs_modal) && ir_valid {
-                let _ = state.run_t2_approval_modal(
+                if !state.begin_t2_approval_modal(
                     portal,
                     peer,
                     req.domain_id,
@@ -395,9 +395,22 @@ fn run_sysd_loop(
                     req.req_seq,
                     req.schema_fingerprint,
                     &req.wire_args[..wire_len],
-                    telem.policy_epoch.max(1),
-                );
-                state.storage.flush_pending_watch(portal);
+                    status.policy_epoch.max(1),
+                ) {
+                    let render_ep = state.stream_ring.render_epoch();
+                    portal.with_regions(|r| {
+                        dispatch::reply_fmt::seal_error_table_reply(
+                            r.ipc_reply,
+                            r.typed_table,
+                            req.req_seq,
+                            req.domain_id,
+                            os_abi::operation_abi::DataFreshness::Live,
+                            render_ep,
+                            os_abi::error::KernelErrorCode::Busy,
+                            "failed to stage Layer 2 T2 approval modal",
+                        );
+                    });
+                }
             } else {
                 let inject_rerender = selfcheck_mode && !selfcheck_watchdog_injected;
                 if inject_rerender {
@@ -410,28 +423,19 @@ fn run_sysd_loop(
                     });
                 }
                 portal.with_regions(|r| {
-                    if let Some(pv) = r.proc_table.read_consistent() {
-                        state.proc_snapshot = pv;
-                    }
-                    state.rescue_diag_count =
-                        r.rescue_diag.snapshot_latest(&mut state.rescue_diags) as u8;
-                    let _ = state.handle_non_t2_with_typed_table(
+                    state.refresh_domain_a_snapshots(&r);
+                    let _ = state.dispatch_request(
                         &req,
                         peer,
-                        telem,
+                        status,
                         now_tick,
                         crate::DEFAULT_BOOT_WORKSPACES,
-                        Some(r.typed_table),
+                        r.typed_table,
                         r.ipc_reply,
                     );
                     if inject_rerender {
-                        if r.ipc_reply.reply_kind == REPLY_KIND_TYPED_TABLE {
-                            r.typed_table.flags |= u32::from(STREAM_FLAG_RERENDER_EPOCH);
-                            r.typed_table.seal_in_place();
-                        } else if r.ipc_reply.chunk_count > 0 {
-                            r.ipc_reply.chunks[0].header.flags |= STREAM_FLAG_RERENDER_EPOCH;
-                            r.ipc_reply.chunks[0].header = r.ipc_reply.chunks[0].header.seal();
-                        }
+                        r.typed_table.flags |= u32::from(STREAM_FLAG_RERENDER_EPOCH);
+                        r.typed_table.seal_in_place();
                     }
                 });
                 state.storage.drain_pending_blk_op(portal);

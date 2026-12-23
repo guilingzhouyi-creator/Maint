@@ -104,6 +104,7 @@ fn m3_viewport_help_ocap_prompt_enriched_tab_and_pinned_status_bar_zero_alloc() 
         disks_online: 1,
         storage_epoch: 0,
         locale_ready: false,
+        ..KernelFastStatusSnapshot::default()
     };
 
     // Measure strictly zero heap allocation across all M3 rendering paths!
@@ -221,7 +222,7 @@ fn m3_viewport_help_ocap_prompt_enriched_tab_and_pinned_status_bar_zero_alloc() 
     let bar_row = c.grid.visible_rows() - 1;
     let bar_before = row_text(&c, bar_row);
     assert!(
-        bar_before.contains("GateOS 0.1.0 | ep:1 | mem:3.5MiB/256MiB | procs:6 | cpus:2 | disks:1")
+        bar_before.contains("GateOS 0.1.0 | ep:1 | commit:3.5MiB/256MiB | procs:6 | cpu:2 | dsk:1")
     );
     assert!(bar_before.contains("Tab:complete"));
     assert_eq!(

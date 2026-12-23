@@ -1,5 +1,5 @@
-//! `os-svc-storage`: CPL3 Ring 1 pure logical 6-layer object storage pool and crash-durable
-//! S0/G2/B3 object storage engine (`#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, arch-neutral).
+//! `os-svc-storage`: CPL3 Ring 1 layered object storage architecture
+//! (`contract` -> `catalog` -> `cache` -> `pool` -> `media`, `#![no_std]`, `#![forbid(unsafe_code)]`).
 //!
 //! Whitelisted Ring 1 consumer of read-only `maint-data-core` (`ObjectMetaV1` / `ReplicaTier`).
 //! Hardware block drivers live strictly in isolated `crates/drivers/os-drv-block`.
@@ -11,55 +11,37 @@
 #[cfg(feature = "alloc-bridge")]
 extern crate alloc;
 
-pub mod block_backend;
-pub mod catalog_journal;
-pub mod catalog_tree;
-#[cfg(feature = "alloc-bridge")]
-pub mod core_index;
-pub mod data_window;
-pub mod extent_pool;
-pub mod extent_record;
-pub mod gpt_probe;
-pub mod mount_table;
-mod mount_types;
-pub mod query_service;
-pub mod storage_contract;
-#[cfg(feature = "alloc-bridge")]
-pub mod storage_engine;
-pub mod storage_pool;
-pub mod storage_recovery;
-pub mod storage_types;
-pub mod storage_views;
-pub mod superblock;
+pub mod cache;
+pub mod catalog;
+pub mod contract;
+pub mod media;
+pub mod pool;
 
-pub use block_backend::{
+pub use cache::{
+    CACHE_TIER_R1_RECLAIMABLE, CACHE_TIER_R2_DURABLE, S3FifoBlockCache, S3FifoStats,
+    StorageDataWindow,
+};
+pub use catalog::{
+    ActiveMount, CATALOG_ROOT_ENTRY_ID, CatalogTreeIndex, CatalogTreeSizeSummary,
+    DiskStorageQueryService, MemoryVolume, MemoryVolumeTable, MountPlan,
+    StorageGrowthAttributionEntry, journal as catalog_journal, validate_entry_name,
+};
+pub use contract::{LegacyFatVolume, StorageControlBus, StoragePurposeCap, StoragePurposeId};
+pub use media::{
     BLOCK_POOL_DATA_START_LBA, BLOCK_POOL_LOG_START_LBA, BLOCK_POOL_MAX_OBJECT_BYTES,
     BLOCK_POOL_SB_SLOT_A_LBA, BLOCK_POOL_SB_SLOT_B_LBA, BLOCK_POOL_SECTOR_BYTES, BlockPoolStore,
-    BlockRecoveryReport, PersistedLogRecord,
-};
-pub use catalog_tree::{
-    CATALOG_ROOT_ENTRY_ID, CatalogTreeIndex, CatalogTreeSizeSummary, validate_entry_name,
+    BlockRecoveryReport, PersistedLogRecord, crc32_ieee, crc32_ieee_update, probe_partition_table,
 };
 #[cfg(feature = "alloc-bridge")]
-pub use core_index::{
+pub use media::{GcReclaimReport, OutboxEntry, OutboxState, PutObjectReq, StorageEngine};
+pub use pool::{
+    BlockBitmapAllocator, BlockMediaProfileId, CommitLogEntry, DEFAULT_POOL_UUID,
+    EXTENT_BLOCK_BYTES, EXTENT_FLAG_TOMBSTONE, EXTENT_POOL_MAX_EXTENTS, ExtentDesc,
+    ExtentManifestRecord, LogicalObjectRecord, MultiExtentPool, NativeStoragePool, PhysicalDevice,
+    PoolCapacitySummary, PowerCutPoint, ReconnectReport, S0_FORMAT_VERSION, S0_SUPERBLOCK_MAGIC,
+    StorageClass, StorageCommitSpec, SuperblockRecord,
+};
+#[cfg(feature = "alloc-bridge")]
+pub use pool::{
     ExtentEytzingerMap, MappedExtent, Mfr1WalCodec, OidFuseFilter, StorageSchemaUpcaster,
 };
-pub use data_window::StorageDataWindow;
-pub use extent_pool::MultiExtentPool;
-pub use extent_record::{
-    BlockBitmapAllocator, EXTENT_BLOCK_BYTES, EXTENT_FLAG_TOMBSTONE, EXTENT_POOL_MAX_EXTENTS,
-    ExtentDesc, ExtentManifestRecord,
-};
-pub use gpt_probe::{crc32_ieee, crc32_ieee_update, probe_partition_table};
-pub use mount_table::{ActiveMount, MemoryVolume, MemoryVolumeTable, MountPlan};
-pub use query_service::{DiskStorageQueryService, StorageGrowthAttributionEntry};
-pub use storage_contract::{StoragePurposeCap, StoragePurposeId};
-#[cfg(feature = "alloc-bridge")]
-pub use storage_engine::{GcReclaimReport, OutboxEntry, OutboxState, PutObjectReq, StorageEngine};
-pub use storage_pool::NativeStoragePool;
-pub use storage_types::{
-    BlockMediaProfileId, CommitLogEntry, DEFAULT_POOL_UUID, LogicalObjectRecord, PhysicalDevice,
-    PoolCapacitySummary, PowerCutPoint, ReconnectReport, StorageClass, StorageCommitSpec,
-};
-pub use storage_views::{LegacyFatVolume, StorageControlBus};
-pub use superblock::{S0_FORMAT_VERSION, S0_SUPERBLOCK_MAGIC, SuperblockRecord};

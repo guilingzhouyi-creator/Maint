@@ -68,7 +68,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "maint-data-core"
-version = "5.1.0"
+version = "5.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -76,7 +76,7 @@ dependencies = [
 
 [[package]]
 name = "maint-governance-core"
-version = "5.1.0"
+version = "5.1.1"
 dependencies = [
  "maint-primitives",
  "serde",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "maint-primitives"
-version = "5.1.0"
+version = "5.1.1"
 dependencies = [
  "serde",
 ]
@@ -125,6 +125,7 @@ dependencies = [
  "os-console",
  "os-drv-accel",
  "os-drv-block",
+ "os-drv-core",
  "os-drv-display",
  "os-drv-input",
  "os-drv-platform",
@@ -184,6 +185,7 @@ name = "os-drv-accel"
 version = "0.1.0"
 dependencies = [
  "os-abi",
+ "os-drv-core",
 ]
 
 [[package]]
@@ -192,6 +194,7 @@ version = "0.1.0"
 dependencies = [
  "os-abi",
  "os-drv-accel",
+ "os-drv-core",
  "os-drv-platform",
  "os-svc-bus",
  "os-svc-devmgr",
@@ -200,10 +203,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-drv-core"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+]
+
+[[package]]
 name = "os-drv-display"
 version = "0.1.0"
 dependencies = [
  "os-abi",
+ "os-drv-core",
 ]
 
 [[package]]
@@ -211,6 +222,7 @@ name = "os-drv-input"
 version = "0.1.0"
 dependencies = [
  "os-abi",
+ "os-drv-core",
 ]
 
 [[package]]
@@ -218,6 +230,7 @@ name = "os-drv-platform"
 version = "0.1.0"
 dependencies = [
  "os-abi",
+ "os-drv-core",
 ]
 
 [[package]]
@@ -239,6 +252,7 @@ dependencies = [
  "os-console",
  "os-drv-accel",
  "os-drv-block",
+ "os-drv-core",
  "os-drv-display",
  "os-drv-input",
  "os-drv-platform",
@@ -264,6 +278,16 @@ name = "os-gfx-raster"
 version = "0.1.0"
 dependencies = [
  "os-abi",
+]
+
+[[package]]
+name = "os-gpudrv-bin"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+ "os-arch-x86_64",
+ "os-drv-accel",
+ "os-user-rt",
 ]
 
 [[package]]
@@ -322,6 +346,7 @@ name = "os-svc-compositor"
 version = "0.1.0"
 dependencies = [
  "os-abi",
+ "os-drv-accel",
  "os-gfx-raster",
 ]
 

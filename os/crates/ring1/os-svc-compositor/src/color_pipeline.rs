@@ -122,18 +122,21 @@ impl TrustedColorPipeline {
             let right_start = ex_x1.min(w);
 
             dimmed = dimmed.saturating_add(dim_full_band(pixels, fb_stride, w, 0, top_end));
-            for y in top_end..mid_end {
-                let row_off = y * fb_stride;
-                let Some(row) = pixels.get_mut(row_off..row_off + w) else {
-                    break;
-                };
-                if left_end > 0 {
-                    dim_row_slice(&mut row[..left_end]);
-                    dimmed = dimmed.saturating_add(left_end as u64);
-                }
-                if right_start < w {
-                    dim_row_slice(&mut row[right_start..]);
-                    dimmed = dimmed.saturating_add((w - right_start) as u64);
+            if top_end < mid_end {
+                let mid_off = top_end.saturating_mul(fb_stride);
+                let mid_bytes_end = mid_end.saturating_mul(fb_stride).min(pixels.len());
+                if let Some(mid_band) = pixels.get_mut(mid_off..mid_bytes_end) {
+                    let row_dimmed = (left_end + (w - right_start)) as u64;
+                    for stride_row in mid_band.chunks_exact_mut(fb_stride) {
+                        let row = &mut stride_row[..w];
+                        if left_end > 0 {
+                            dim_row_slice(&mut row[..left_end]);
+                        }
+                        if right_start < w {
+                            dim_row_slice(&mut row[right_start..]);
+                        }
+                        dimmed = dimmed.saturating_add(row_dimmed);
+                    }
                 }
             }
             dimmed = dimmed.saturating_add(dim_full_band(pixels, fb_stride, w, mid_end, h));

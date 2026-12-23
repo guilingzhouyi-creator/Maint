@@ -128,7 +128,40 @@ pub struct PerClusterFramePool<const SMALL_CAP: usize = 64, const HUGE_CAP: usiz
     e_core_scrub_runs: u64,
 }
 
+/// Read-only physical zone utilization & scrubbing telemetry for memory pressure coordination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PhysicalZoneStats {
+    pub llc_cluster_id: u8,
+    pub numa_node_id: u8,
+    pub clean_4k_frames: usize,
+    pub dirty_4k_frames: usize,
+    pub cached_2m_frames: usize,
+    pub e_core_scrub_runs: u64,
+}
+
 impl<const SMALL_CAP: usize, const HUGE_CAP: usize> PerClusterFramePool<SMALL_CAP, HUGE_CAP> {
+    /// Snapshot physical cluster magazine utilization without mutating pool state.
+    #[must_use]
+    pub const fn zone_stats(&self) -> PhysicalZoneStats {
+        PhysicalZoneStats {
+            llc_cluster_id: self.llc_cluster_id,
+            numa_node_id: self.numa_node_id,
+            clean_4k_frames: self.small_pool.clean_count(),
+            dirty_4k_frames: self.small_pool.dirty_count(),
+            cached_2m_frames: self.huge_mag.len(),
+            e_core_scrub_runs: self.e_core_scrub_runs,
+        }
+    }
+
+    /// Trim excess clean frames back into `buddy` under elevated memory pressure.
+    pub fn trim_clean_under_pressure(
+        &mut self,
+        buddy: &mut BuddyFrameAllocator,
+        keep_clean: usize,
+    ) -> Result<usize, KernelErrorCode> {
+        self.small_pool.drain_clean_to_target(buddy, keep_clean)
+    }
+
     pub const fn new(llc_cluster_id: u8, numa_node_id: u8) -> Result<Self, KernelErrorCode> {
         if (llc_cluster_id as usize) >= MAX_LLC_CLUSTERS
             || (numa_node_id as usize) >= MAX_NUMA_NODES

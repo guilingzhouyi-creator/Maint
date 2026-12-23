@@ -198,6 +198,7 @@ fn names_match_canonical(old_name: &str, new_name: &str) -> bool {
         return true;
     }
     old_name.replace("_v2_", "_") == new_name
+        || old_name.replace("_catppuccin_", "_palette_") == new_name
 }
 
 pub fn check_baseline_contract_vs_base(

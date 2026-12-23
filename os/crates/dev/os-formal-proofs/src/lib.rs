@@ -1,6 +1,7 @@
 //! Dedicated Kani symbolic verification harnesses for the independent `os/` workspace.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(kani, allow(dead_code))]
 
 #[cfg(kani)]
 pub mod kani_ring0_tcb;
@@ -20,6 +21,15 @@ pub mod kani_procmgr_pipeline_mm;
 #[cfg(kani)]
 pub mod kani_color_stream_isolation;
 
+#[cfg(kani)]
+pub mod kani_core_mm_sched;
+
+#[cfg(kani)]
+pub mod kani_core_drv_log;
+
+#[cfg(kani)]
+pub mod kani_lifecycle_activation;
+
 /// Deterministic O(1) zero-loop CRC32C word-slice stub for structural Kani harnesses
 /// that already stub `os_abi::codec::crc32c_abi`; real Castagnoli CRC32C is verified
 /// by `os-abi` unit suites and golden vectors.
@@ -36,6 +46,12 @@ pub(crate) fn stub_hasher_write_u32_words(hasher: &mut os_abi::codec::Crc32cHash
         h ^= w_last.rotate_left(13);
     }
     *hasher = os_abi::codec::Crc32cHasher::from_raw_seed(h);
+}
+
+/// Deterministic O(1) zero-loop CRC32C single-word step stub for `Crc32cHasher` harnesses.
+#[cfg(kani)]
+pub(crate) fn stub_crc32c_step_u32(crc_inv: u32, word_le: u32) -> u32 {
+    crc_inv.rotate_left(5) ^ word_le
 }
 
 /// Deterministic O(1) zero-loop CRC32C stub for 10-word seeded ABI envelopes (`AsyncCqe`).
@@ -84,8 +100,9 @@ pub const fn verified_os_surface_anchors() -> usize {
         + core::mem::size_of::<os_svc_procmgr::BitDependencyDag<4>>()
         + core::mem::size_of::<os_svc_governance::audit_seal::AuditBatchSealer>()
         + core::mem::size_of::<os_svc_devmgr::DriverMatchTable<4>>()
-        + core::mem::size_of::<os_svc_storage::storage_contract::StoragePurposeCap>()
+        + core::mem::size_of::<os_svc_storage::contract::StoragePurposeCap>()
         + core::mem::size_of::<os_svc_compositor::LayerScene<4>>()
+        + core::mem::size_of::<os_drv_core::DriverTelemetrySnapshot>()
         + core::mem::size_of::<os_drv_block::IsolatedBlockDomain<4>>()
         + core::mem::size_of::<os_drv_accel::AccelClassManager<4>>()
         + core::mem::size_of::<os_drv_platform::PlatformDriverHost<4>>()

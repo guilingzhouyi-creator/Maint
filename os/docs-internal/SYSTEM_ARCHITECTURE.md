@@ -83,15 +83,21 @@ Ring1 拥有对象、服务、驱动策略、策略解释、设备发现、存�
 
 Ring1 服务使用强类型请求和固定容量结构。长数据通过受控共享页传输。每个外部效果必须绑定主体、操作、对象版本、预算、批准范围、幂等键和回执。
 
+按启动模式确定必需职责。首版建议 `sysd` 作为唯一必驻控制根，监督、撤权、治理和目录各有状态所有者，共用一次等待。目前多个服务库与控制根共址，共享故障范围。持久卷、图形和设备按实际硬依赖增加提供者。可能阻塞的 I/O 和不可信解析须离开监督路径，独立运行前必须验证隔离和回收。
+
 ### 3.4 Ring2
 
 Ring2 负责交互、SDK、应用和托管 AI 桥接。它可以提供人类友好的路径、表单、搜索、自然语言和可视化，但不能把界面状态作为权限来源。所有入口最终转化为同一份 `Operation IR` 和同一套服务端检查。
+
+目标登录会话由 Ring1 监督，Ring2 桌面独立常驻，终端按需启动并可完全退出。当前全屏直启仅证明控制台客户端路径。共享 `run_ring2_app_loop` 供各进程复用，桌面主循环与动态激活仍待接通。普通终端退出只能回收对应实例，显式注销才清理会话。详见[进程生命周期](TERMINAL_LIFECYCLE.md)。
+
+业务服务默认在独立 `UserApplication` 实例中按需运行。系统根据受信登记选择提供者，应用仅获限定操作的租约。共享、委托与后台存活分别授权。会话、桌面、终端、服务以及已提交效果分别回收或对账。
 
 ## 4. 现代人的操作与交互习惯
 
 ### 4.1 同一操作契约，多种入口
 
-用户可以从命令面板、表单、资源树、快捷操作、SDK 或 AI 助手发起动作。它们都必须生成相同的规范化请求。
+按需终端提供命令行。桌面和独立应用可以提供快捷操作、表单或资源树。SDK 与 AI 助手可以直接提交有界请求。各入口对同一领域操作生成同语义请求，分别校验实际主体和授权。下述呈现要求按客户端能力适配，终端通过提示符、顺序输出和查询实现。
 
 ```text
 意图 -> 事实查询 -> 计划草案 -> 影响预览 -> 用户批准 -> 执行 -> 回执 -> 结果与恢复
@@ -332,15 +338,23 @@ Any non-terminal state -> Failed -> Quiescing -> Recovered
 
 ## 11. 与现有文档的关系
 
+- [进程分级与循环](PROCESS_TOPOLOGY.md)定义各模式的最低就绪条件、执行位置、事件消费、容量与故障范围。
+- [服务申请与回收](SERVICE_ACTIVATION.md)定义系统和业务装载分支、租约、共享、限额与撤销。
+- [成熟实现参考](REFERENCE_IMPLEMENTATIONS.md)列出各机制的本地落点、迁移风险和反例。
+
 - [Ring0 边界审计](RING0_BOUNDARY_AUDIT.md)定义 TCB、依赖和审核证据。
-- [现代化命令控制台](CONSOLE_ARCHITECTURE.md)定义同一操作契约、预览、批准和人类交互。
+- [常驻桌面与按需终端](TERMINAL_LIFECYCLE.md)规定启动、隔离、输入、作业和回收的实施顺序。
+- [终端操作契约](CONSOLE_ARCHITECTURE.md)定义 REPL、类型管道和服务调用。
+- [命令输出与验收](CONSOLE_PROJECTION.md)从查询、空表、依赖和回执反推各层职责。
 - [共享分发完整架构](FANOUT_ARCHITECTURE.md)定义快照、规划、分支复制、逐目标回执和未来代价模型。
 - [共享分发路线图](FANOUT_ROADMAP.md)定义可交接的 A0–A5 实施阶段。
 - [仓库工作区指南](../AGENTS.md)定义代码边界、构建和验证要求。
 
 ## 12. 现阶段交接
 
-下一位实现者按以下顺序推进。
+进程和服务工作按[进程分级第 5 节](PROCESS_TOPOLOGY.md)的四阶段推进，先验证最后一个前端退出后的系统进展。桌面与终端的 L0–L4 按[终端生命周期](TERMINAL_LIFECYCLE.md)接入各阶段。无头业务可在隔离和激活通过后单独验收。
+
+以下顺序仅适用于设备与共享分发优化。
 
 1. 在 Ring1 设备服务中找出权威拓扑、能力代次和驱动域所有者。没有权威来源就记录缺口，不用测试替身冒充生产事实。
 2. 把驱动请求状态机和目标级回执扩展为固定容量、可对账的状态结构。先覆盖设备取消、复位和未知完成。
@@ -364,7 +378,9 @@ Any non-terminal state -> Failed -> Quiescing -> Recovered
 
 ## 14. 非对称 4 KiB 共享内存域隔离与可插拔本地化配置包契约（M1–M4 已落地）
 
-### 14.1 非对称 4 KiB SHM PTE 内存域矩阵（已实现并经实机 PTE 审计）
+### 14.1 单前端共享页权限矩阵（历史配置）
+
+下表保留旧版名称和尺寸供迁移对照。当前布局以[控制域定义](../crates/kernel/os-abi/src/process/fast_status.rs)、[遥测](../crates/kernel/os-abi/src/process/runtime_telemetry.rs)、[消息](../crates/kernel/os-abi/src/ipc/console_shm.rs)、[目录](../crates/kernel/os-abi/src/idl/catalog_view.rs)及实际映射为准。单前端审计不覆盖并存客户端。桌面与终端不得互读输入或回包，也不得共用可写游标、请求槽、心跳和暂存页。
 
 `ConsoleShmPortalV2` 顶部 64 KiB 控制窗口按 4 KiB 页对齐划分为 6 个硬件强制内存域（SSOT 定义于 `os-abi/src/fast_status.rs::CONSOLE_SHM_CONTROL_DOMAINS`，由 `os-boot-uefi` 在启动期建页并逐页审计 `PML4 #1`/`PML4 #2`，`os-user-rt` 通过 `Ring1PortalView` / `Ring2PortalView` 在编译期镜像同一非对称权限）：
 
@@ -440,3 +456,55 @@ Any non-terminal state -> Failed -> Quiescing -> Recovered
   - **W5 泛化多驱动隔离与真实输入驱动**：`os-tcb::driver_slots::DriverSlotRegistry<4>` 取代硬编码 `SLOT_BLKDRV` 分支，独立追踪每驱动重启预算、单调 grant epoch 与自动隔离；`os-drv-input` 新增零堆 `VirtioInputDecoder`（`EV_KEY`/`EV_REL`/`EV_ABS`/`EV_SYN`）与 `XhciHidKeyboardDecoder`/`XhciHidMouseDecoder`（USB HID Boot Protocol）；新建隔离 Tier 1 `os-inputdrv-bin`（`INPUTDRV.ELF`，`CR3 #5 / ASID=5`），同时保留 Ring 0 COM1 + PS/2 Tier 0 紧急输入通道。
   - **W6 多 Ring 2 并发、硬件焦点仲裁与受控 `#PF` 按需分页**：新建第二并发 Ring 2 应用 `os-explorer-bin`（`EXPLORER.ELF`，`CR3 #4 / ASID=4`，仅依赖 `os-abi` + `os-gfx-raster` + `os-user-rt`），新增 `focus.switch`（全量 `37/37` 核心算子）与 EEVDF 多 Ring 2 抢占调度；`os-tcb::mm::DemandPagingController` + `os-kernel::mm::demand_paging` 实现 VMA 校验、严格 W^X、配额门控、Zero-on-Alloc、单上下文 `INVPCID` 与退出/崩溃 Zero-on-Free 擦除。
   - **7 个裸机发布产物实测（全部 `.data == 0 B`、严格 W^X `wx_fail = 0`）**：`os-boot-uefi.efi = 28,672 B`、`os-kernel = 45,480 B`（`.text = 40,671 B <= 40,960 B`，低于 `49,152 B` 红线 `3,672 B`）、`os-sysd-bin = 139,688 B`、`os-console-bin = 123,304 B`、`os-explorer-bin = 20,904 B`、`os-blkdrv-bin = 16,808 B`、`os-inputdrv-bin = 16,808 B`。
+
+### 14.9 底层架构深化：跨环静态端口、DMAR 硬件枚举、异构 SMP/GPU/合成器、S3-FIFO 存储、页表 X-Ray 与多维 DOD 基线（T0–T6 已落地）
+
+- **跨环接口化与目录/命名规范化（T0）**：新增 `os-abi::ports`（9 项零 `unsafe` 静态分发跨环端口 Trait：`HardwareEnumeratorPort`、`CpuTopologyProbePort`、`SchedulerPolicyPort`、`GpuQueuePort`、`RenderBackendPort`、`BlockCachePort`、`PurposeEnforcerPort`、`PageTableInspectorPort`、`EventLogSinkPort`）；重组 `os-tcb`（`dispatch/`、`preauth/`、`runtime/`）与 `os-svc-storage`（`contract/`、`catalog/`、`pool/`、`cache/`、`media/`）并清零所有遗留品牌/迭代后缀。
+- **DMAR 绑定统一 PCIe ECAM 硬件枚举器（T1）**：新增 `HardwareInventorySnapshot<32>`（`.bss` 无锁 Seqlock + 确定性 `stable_device_uid`）、`DmarInfo::resolve_iommu_unit_for_bdf`（显式 `DeviceScope` + `INCLUDE_PCI_ALL` 回退）、`EcamTopologyEnumerator` 与 Ring 1 `SnapshotBusEnumerator`（`O(1)` 拓扑 epoch 跳过），并将 `os-kernel` 启动期发现上限自 16 扩至 32。
+- **大小核（P/E/LP-E）+ HFI + SMT 线程优化与多核活跃调度（T2）**：在 `os-tcb::sched::thread_optimizer` 实现 `ThreadPlacementOptimizer<CPUS>`（物理核 SMT 兄弟空闲避让、实时 HFI 热容量迁移、缓存亲和滞回与 `BudgetContext` 守恒防超售）；新增 `os-arch-x86_64::sync::PreemptDisabledGuard` 并将 `os-kernel` AP 从死停转为 `PHASE_ACTIVE_SCHED` 活跃事件唤醒循环。
+- **多引擎 GPU 调度、隔离 `GPUDRV.ELF` 与截止期合成器（T3）**：在 `os-drv-accel` 实现 `MultiEngineGpuScheduler<MAX_CTX>`（ACS + PASID 默认拒绝、显存配额与按域隔离 TDR 复位）与 `VirtioGpu2dEncoder`；新建严格隔离 Tier 1 裸机驱动 `os-gpudrv-bin`（`GPUDRV.ELF`，实测 **`12,712 B`**、`.data == 0 B`、严格 W^X）；在 `os-svc-compositor` 新增 `FramePacer` 截止期帧合并与多窗口 Z 序遮挡裁剪。
+- **零堆 SoA S3-FIFO 块缓存与精确 256 槽离线重连恢复（T4）**：在 `os-svc-storage::cache::s3_fifo` 实现抗顺序扫描 `S3FifoBlockCache<CAP>`（零堆 SoA、LBA 排序脏页批刷、内存压力分级回收并保护脏 `R2` 持久化块）；为 `StoragePurposeCap` 实现 `PurposeEnforcerPort`；以精确 `dirty_extents_256: [u64; 4]` 彻底消除离线脏区段 `slot % 64` 哈希回绕碰撞。
+- **4 级只读页表 X-Ray 故障快照与双层自淘汰日志（T5）**：新增 `PageTableFaultSnapshot`（`128 B / align 64` CRC32C）、`X86PageTableInspector`（零 `unsafe` 4 级页表只读遍历与 `VmaFaultVerdict` 根因判定）及 `DualTierSystemLog`（正常日志自然滚转/TTL 淘汰，异常日志按站址哈希去重常驻防风暴）；在 `os-kernel` `#PF` 路径捕获真实 `CR2`/`CR3` 并输出 `RESCUE_PT cr3=0x... pte=0x...`，同时将 `os-kernel` 严格压回 **`45,480 B`**（`.text = 0x9fcf <= 0xA000`）。
+- **24 项机械边界门禁、仿射硬件租约与 8 产物多维 DOD 基线（T6）**：`os-gates` 升级至 **24/24** 门禁（新增 `OS_DATA_DRIVER_STRICT_ISOLATION`、`OS_STATIC_MUT_AUDIT_BUDGET`、`OS_ZERO_DATA_AND_CACHELINE_DOD`）；`os-tcb::objects::affine_tokens` 新增 `PassthroughDoorbellToken` 与 `SurfaceLeaseToken`；`os-bench` 升级覆盖 **107 项零堆指标**（含 `cyc/op`）、**39 项结构布局锁**与全部 **8 个裸机产物**体积 + ELF `.data == 0 B` + 严格 W^X 自动审计（`os-boot-uefi.efi = 28,672 B`、`os-kernel = 45,480 B`、`os-sysd-bin = 139,688 B`、`os-console-bin = 123,304 B`、`os-explorer-bin = 20,904 B`、`os-blkdrv-bin = 16,808 B`、`os-inputdrv-bin = 16,808 B`、`os-gpudrv-bin = 12,712 B`）。
+
+### 14.10 常量化治理、内核深层下沉、核心控制器统一与零堆驱动适配 SDK（P0–P5 已落地）
+
+- **内存/地址常量 SSOT 与 26/26 门禁锁死（P0）**：在 `os-abi::constants::memory` 集中定义 52 位页帧掩码、2 MiB 大页常量、高半核边界、MMIO UC 窗口、SplitMix64/CRC32C 规范常量及 `is_page_aligned`/`align_up_page`（x86 专用 `LAPIC_DEFAULT_PHYS_BASE` 收口于 `os-arch-x86_64::apic::lapic` 以保持架构中立）；新增 `os-gates` **Gate #25（`OS_NO_SCATTERED_ARCH_OR_PAGE_LITERALS`）** 与 **Gate #26（`OS_ZERO_HEAP_STRICT_RING0_DRIVERS`）**，彻底消除跨层散落魔数与 Ring 0 / Tier 1 / 核心 Ring 1 堆分配回潮。
+- **页池控制器与内存协调器（P1）**：在 `os-tcb::mm` 新增全零 `.bss` 的 `PagePoolController<WORDS, MAX_DOMAINS>`（2 级 TZCNT O(1) 位图分配/回收、按域配额、16 页救援保留水位、重复释放审计、脏页擦除队列与 3 级内存压力判定，`PagePoolController<8, 16> = 256 B`）与 `MemoryCoordinator`（串联按需分页 `#PF` 分配、按压力回收 `BlockCachePort` 干净 `R1` 块并保护脏 `R2` 块、以及域退出/崩溃 Zero-on-Free 原子回收）；在 `os-arch-x86_64` 补齐 `PreZeroedFramePool::drain_clean_to_target` 与 `ClusterFramePool::trim_clean_under_pressure`。
+- **跨环熔断器 SSOT、线程控制器与进程槽控制器（P2）**：将 `CIRCUIT_FSM` 升级为四态（`Closed -> Open -> HalfOpen -> Quarantined`），在 `os-abi::sync::circuit_breaker` 建立唯一跨环 64 B / align 64 `CircuitBreakerCell` SSOT（直接取代 `os-svc-procmgr/src/circuit.rs` 224 行重复实现，零旧别名）；新增 `os-tcb::runtime::fault_circuit::FaultCircuitController`（自动升级 `RescueDiagnosticRecord` 与 `DualTierSystemLog` 异常记录）、`os-tcb::sched::ThreadController`（组合 `ThreadArena` + `ThreadPlacementOptimizer` + Per-CPU `PerCpuRunQueue` + `KernelWaitsetTable`，含唤醒后 `take_ready` 与 `BlockedIpc -> Ready -> Running` 状态同步）与 `os-tcb::sched::ProcessSlotController`（热 32 B / 冷 56 B DOD 拆分、EEVDF `vtime_ticks` 选槽、焦点切换与 Domain A 快照投影）。
+- **Ring 0 `os-kernel` 纯机制下沉与 `static mut` 收紧（P3）**：将 PS/2 Set-1 & AUX 滚轮解码下沉至 `os-abi::ps2_emergency` 并与 `os-arch-x86_64::ps2_port` 去重；`os-kernel/src/mm/mem_domain.rs` 与 `proc/cpl3_table.rs` 全面委托给 `PagePoolController` 与 `ProcessSlotController`（累计从 `os-kernel` 剥离 500+ 行可宿主机单测纯逻辑）；将 `arch_bringup`/`smp` 散落全局状态收拢为 `BootApicTimerState`/`CpuStaticStorage`/`SmpWorkState`（`os-kernel` `static mut` 自 27 压降至 **15**，`MAX_KERNEL_STATIC_MUT` 门禁自 30 锁紧至 **16**），并启用 `--icf=all`，使 `os-kernel` 稳守 **`45,480 B`**（`.text = 0x9f2f <= 0xA000`，`.data = 0 B`）。
+- **零堆零 `unsafe` 驱动适配框架 `os-drv-core`（P4）**：在 `os/crates/drivers/os-drv-core` 新建统一 Tier 1 驱动适配 SDK（`#![no_std]`、`#![forbid(unsafe_code)]`、仅依赖 `os-abi`、纳入 `os-gates` Gate #10/#11 白名单），提供 `MmioRegisterPort`、`DmaTransferPort`（含 `DmaCoherencyPolicy`）、`IrqDispatcherPort`、`DriverCapabilityManifest`、`InterruptModerationController`（零 `%` NAPI Poll/IRQ 滞回）、`DmaWindowTable<MAX_WINS>`、`DriverTelemetrySnapshot`（`64 B / align 64`）与泛型 `DriverAdapterHost<A, Q>`；全部 5 个驱动库（`os-drv-{block,accel,display,input,platform}`）接入声明式 `MANIFEST`（`os-drv-block` 已复用 `InterruptModerationController`），并以 `< 120` 行 `ReferenceVirtioNetAdapter` 合同测试验证完整绑定/DMA 越界拒绝/NAPI/熔断隔离闭环。
+- **行业标准命名收口与 115 项零堆基线门禁（P5）**：清理 `os-kernel` 晦涩局部变量缩写并保持架构标准术语；`os-bench` 扩展至 **115 项零分配指标**（新增 8 项控制器/SDK/PS2 微基准，实测 `0.20–140.68 ns`）、**42 项 DOD 布局锁**（新增 `CircuitBreakerCell = 64 B`、`DriverTelemetrySnapshot = 64 B`、`PagePoolController<8, 16> = 256 B`）与 **8 裸机二进制**全绿校验，Gate #14 同步收紧至 `>= 115` 指标 / `>= 42` 布局锁，Gate #24 新增 `CircuitBreakerCell` 与 `DriverTelemetrySnapshot` 编译期 64 B 布局断言检查。
+
+### 14.11 单层权威统一、双轨兼容清零、裸机减容与热路径消除告警（R0–R5 已落地）
+
+- **裸机专用 `release-baremetal` 轮廓与全 ELF ICF 折叠（R0）**：在 `os/Cargo.toml` 新增 `[profile.release-baremetal]`（`inherits = "release"`、`opt-level = "z"`），使 `os-abi`/`os-tcb`/`os-arch-x86_64`/`os-svc-*`/`os-console` 等所有依赖库在 LTO 前同样按体积最优编译（宿主机 `os-bench` 保持 `--release` `opt-level = 3` 零性能退化）；全部 7 个裸机 ELF `build.rs` 统一启用 `--icf=all`、`--strip-all`、`--gc-sections`。
+- **遥测单层权威：128 B 无锁 Seqlock `KernelFastStatus`（R1）**：将 Domain A `KernelFastStatus` 扩展至精确 **`128 B / align 64`**（零 SHM 膨胀、零 CRC32C、零系统调用），合并 `attached_domains_mask`/`snapshot_seq`/`req_seq`/`last_op_id`/`fw_nodes_verified`/`runnable_rt`/`fb_width`/`fb_height`/`theme_preset_id`/`freshness`/`provider_ready_flags`；彻底删除 `ConsoleLiveTelemetry`、`write_live_telemetry`、`read_live_telemetry`、`CONSOLE_IPC_FLAG_NEEDS_TELEMETRY`、`IDL_CONTRACT_NEEDS_TELEMETRY` 与 `proc_provider::build_fallback_rows`。
+- **Ring 1 -> Ring 2 单层权威：`ConsoleTypedTableReply`（R2）**：为 Domain D `ConsoleTypedTableReply` 增加 `receipt_id: u64` 与 128 B `notice` 单行负载（仍严守 `<= 8,192 B` 与单次 CRC32C），将 `ConsoleIpcReply` 从 `3,136 B` 压降至 **`64 B` 单缓存行**；彻底删除 `ConsoleStreamChunkInline`、`REPLY_KIND_STREAM_CHUNKS`、`REPLY_KIND_TYPED_TABLE`、`stream_table_into_reply`、`with_fallback_table`、`push_reply_line`、`finalize_reply_eof` 及双轨包装，全链路收敛至 `SysdRuntimeState::dispatch_request`（Ring 1 `os-sysd-bin` 保留 Layer 2 审批弹窗以维持 Gate #21 颜色与安全隔离）。
+- **跨 Crate 重复实现清零（R3）**：将 `DmaWindowTable` 提取为 `os-abi::driver::dma_window` 唯一 SoA 实现（支持 `grant_with_epoch`/`revoke_epoch`/`granted_bytes`），`os-drv-core::DmaWindowGuard` 组合复用；统一 PS/2 `0xE0` 与 IntelliMouse 解码原语至 `os-abi::input::ps2_emergency`；删除 `os-svc-procmgr/src/circuit.rs` 薄壳、`CircuitBreakerCell::record_failure` 旧包装与 `cpl3_table.rs` 旧别名，将 `dual_cpl3` 统一更名为 `multi_cpl3`；`os-kernel/src/ipc/rescue_io.rs` 改用共享 `os_arch_x86_64::mm::pt_xray::walk_leaf_pte_with`。
+- **热路径优化与 3 项 `LATENCY_WARN` 清零（R4）**：`DriverPassthroughGrant`/`DriverBindPlan` 升级 4-lane GF(2) `crc32c_words14_seeded`（`ring0_passthrough_grant_bind_revoke` 降至 ~49.8 ns，`-30.5%`）；`IdlSchemaRegistry` 新增 `tier_masks`/`all_rights_or`/`bucket_uniform_p8` O(1) 桶快速路径并拆分 `idl_registry_wire.rs`，收紧 `IDL_MAX_PARAMS = 6` 与 `IDL_VALUE_HINTS_POOL_BYTES = 96`，`name_index` 启用 4B/8B 整字加载；`write_glyph_row_8px` 采用空行快跳 + 无分支算术光栅化，`ShadowFramebuffer::blit_pixel_rect` 增加全宽整块快路径；`clip_rect_against_lease` 通过 `mem::swap` + `zip` 消除边界 panic 调用。
+- **28/28 机械门禁锁死与 8 产物实测体积（R5）**：`os-gates` 升级至 **28/28**（新增 Gate #27 `OS_SINGLE_AUTHORITY_NO_DUAL_COMPAT`、Gate #28 `OS_BAREMETAL_ICF_AND_SIZE_RATCHET` 及 Gate #24 `KernelFastStatus == 128 B` / `ConsoleIpcReply == 64 B` 锁）；全部 8 个 `release-baremetal` 产物 `.data == 0 B` 且严格 W^X（`wx_fail = 0`）：`os-boot-uefi.efi = 27,136 B`（`-1,536 B`）、`os-kernel = 45,480 B`（`.text = 0x9a2f / 39,471 B`，较前压降 `-1,280 B`，距 `0xA000` 页界余量 `1,489 B`）、`os-sysd-bin = 131,496 B`（`-8,192 B`）、`os-console-bin = 102,824 B`（`-20,480 B`）、`os-explorer-bin = 20,904 B`、`os-blkdrv-bin = 20,904 B`、`os-inputdrv-bin = 16,808 B`、`os-gpudrv-bin = 12,712 B`（总体积净降 `-26,112 B`），并在 `os-bench` 与 `baseline.json` 中全面收紧二进制上限红线。
+
+### 14.12 WSL2 形式化验证闭环、Domain A 零膨胀实景遥测、零 Mock 生产 IDL 与 DOD 热点收口（V0–V5 已落地）
+
+- **WSL2 Kani 有界模型检验稳定化与 133 项核心证明（V0–V1）**：建立 `just os-kani` 入口与 `.github/workflows/os-formal-vopr.yml` 分片矩阵（`RUSTFLAGS='--cfg sha2_backend="soft"' -Z stubbing -j 2`），验证存量 **120/120** 证明并新增 **13 项 T0–R5 核心子系统 Kani 形式化证明**（总计 **133/133 PASS**），覆盖 `PagePoolController`（无重复释放/配额守恒/16 页救援保留水位）、`MemoryCoordinator`（按需分页与 Zero-on-Free 域回收）、`CircuitBreakerCell`（四态 FSM 单调退避）、`ThreadController`（阻塞/唤醒就绪队列一致性）、`ProcessSlotController`（EEVDF 选槽与快照投影）、`DmaWindowTable`（Epoch 撤销与 IOVA 越界拒绝）、`S3FifoBlockCache`（脏 R2 保护）、`DualTierSystemLog`（异常去重保底）及 Domain A `KernelRuntimeTelemetry`/`KernelFirmwareSnapshot<8>` Seqlock 一致性。
+- **Domain A Page 0 零 RAM 膨胀实景投影（V2）**：复用原 Page 0 空洞布局新增三个严格对齐的只读投影块（总共享页占用 `+0 B`）：`KernelRuntimeTelemetry`（`256 B / align 64` @ `+256..+512`，原子 Seqlock 投影真实时钟中断、抢占、主动让出、TLB shootdown、AP 调度计数、P/E 核掩码与 APIC/核型编码、Waitset 阻塞掩码、页池/按需分页计数、Upcall 与 VT-d/CPU 隔离位）、`HardwareInventorySnapshot<24>`（`1,600 B / align 64` @ `+1664..+3264`，CRC32C 零拷贝 `alloc_boot_slot()` 启动期写入真实 COM1/GOP/PCIe ECAM 设备清单）与 `KernelFirmwareSnapshot<8>`（`576 B / align 64` @ `+3264..+3840`，真实 ACPI `APIC`/`MCFG`/`DMAR`/`SRAT`/`FACP`/`HPET` 表地址与校验属性）；将 `BRIDGE_READY` 收敛为 `AtomicBool` 并保持 `os-kernel` 稳守 **`45,480 B`**（`.text = 0x9f4f <= 0xA000`，`.data = 0 B`）。
+- **零 Mock 生产内置 IDL 与 Gate #29 机械锁死（V3）**：彻底移除 `dev.list`/`dev.tree`/`fw.list` 中的静态硬编码总线字符串，新增 `HwAndFirmwareQueryProvider`（`dev.list` 8 列 + `--bus`/`--bound`、`dev.tree` 7 列 + `--bus`、`fw.list` 6 列 + `--sig`）并将 `sched.stats`（`--view summary|cpus|slots`）、`mem.stats`（`--detail`）、`gov.policy.inspect`（`--section`）与 `sys.status` 全部接入 Domain A Page 0 实景数据；在 `os-gates` 新增 **Gate #29（`OS_NO_MOCK_TELEMETRY_OR_HARDCODED_BUS`）**，通过 `#[cfg_attr(target_os = "none", inline(never))]` 与统一表格构建器将 `os-sysd-bin` 压回 **`135,592 B`**（`.data = 0 B`，低于 `139,264 B` 上限 `3,672 B`）。
+- **DOD 热点优化、`os-blkdrv-bin` 降页与 119 项多维基线（V4）**：消除 `UserProcessManager::spawn_job` 每次 96 B 冗余 `label.fill(0)`；将 `parse_typed_command` 禁止字符 256 B LUT 扫描与分词融合成单遍热路径（`ring2_console_parse_typed_command` 自 `62.65 ns` 降至 **`46.23 ns` / `-26.2%`**）；消除 `TrustedColorPipeline::apply_l0_half_dim_veil` 中段每行边界检查；为 `CNode` 新增批量退休 `retire_slots_batch`（`ring0_cspace_revoke_32_descendants` 降至 `174.61 ns`）；压缩 `os-blkdrv-bin` 扇区循环与 DMA 窗口传输，将其裸机体积从 `20,904 B` 压降至 **`16,808 B`**（节省整 4 KiB 页，天花板同步收紧至 `20,480 B`）；`os-bench` 扩展至 **119 项零堆指标**、**45 项结构体布局锁**与 **8 个裸机二进制**全绿通过。
+- **WSL2 QEMU 生产级实机回归闭环（V5）**：升级 `os/scripts/run-qemu-console.sh` 强制校验全部 8 个 `release-baremetal` 产物存在，Mode 2 全面覆盖 16 条真实零 Mock IDL 工作流（`sys.status`、`dev.list`、`dev.list |> where bus == pcie`、`dev.tree`、`sched.stats --view cpus|slots`、`proc.list`、`mem.stats --detail true`、`fw.list`、`gov.policy.inspect --section isolation`、`rescue.diag`、`idl.inspect --name dev.list`、`storage.list --include-self true`、`storage.mount`、`workspace.activate`、`jobs.list`），Mode 1 / Mode 2（1280x720 SlateDark GOP 像素审计）/ Mode 4+5（Intel VT-d + 16,808 B `BLKDRV.ELF` 冷重启落盘 + `#PF` 故障自愈）/ Mode 6（`-smp 2` AP 唤醒与 TLB shootdown）全部 `exit=33` 一次性通过。
+
+### 14.13 架构对齐、命令投影修复、L0–L1 生命周期隔离、非阻塞事件泵与按需会话激活（A0–A5 已落地）
+
+- **命令层 P0–P2 投影修复与零膨胀机器标志（A0–A1）**：
+  - `os-console` 在 `MissingFlagValue` 时精确保留草稿并标出缺失标志名；`os-console-bin` 修复错误表仍记 `ok` 的作业状态，收紧状态栏 `commit:` 语义标签，`DataFreshness` 未知值 fail-closed 至 `Unavailable`。
+  - Domain D `ConsoleTypedTableReply` 复用既有 `flags` 预留位定义 `REPLY_FLAG_ACTION_COMMITTED`（`1 << 4`）、`REPLY_FLAG_TRUNCATED`（`1 << 5`）、`REPLY_FLAG_HAS_MORE_PAGES`（`1 << 6`）（`+0 B` ABI 增长），彻底移除 Ring 2 `"BLOCKED:"` 字符串判定；新增 `SourceFreshnessTracker` 按 Domain A 各子源独立区分 `Live`/`Stale`/`Unavailable`；`storage.list` 统一 24 行分页上限并消除空集合伪 `(no entries)` 行。
+- **L0 严格槽位回收、未知域 Fail-Closed 与无用户态存活（A2）**：
+  - `os-tcb::sched::process_lifecycle` 新增 `validate_cpl3_caller_realm`（拒绝未知值与 `KernelCore`）、`is_user_workload_realm` 及 `SlotExitLatch<SLOTS>`（未确认退出前禁止槽位复用、代际单调防回绕）；`resolve_resume_user_slot` 升级为 `Option<usize>`（零用户进程时返回 `None` 退回 `SLOT_SYSD` waitset，绝不回落死 `SLOT_CONSOLE`），支持无焦点后台 `UserApplication` 独立调度；`os-kernel` `IdlChannelCall` 非法槽位返回 `u64::MAX`，`os-sysd-bin` 拆分单实例退出（`on_ring2_instance_terminated`）与显式会话登出（`teardown_explicit_session_logout`），并通过 `BootAcpiSummary`、就地初始化（`TopologySmpScheduler`/`PerCpuRunQueue`/`VtdHwController`）、统一 IDT 桩循环、紧凑 AP 跳板写入与冗余边界检查清理将 `os-kernel` 稳守 **`45,480 B`**（`.text = 0x98cf <= 0xA000`，留出 **1,841 B** 页界余量，`.data = 0 B`）。
+- **单一非阻塞 `sysd` 事件泵、可暂停 T2 弹窗与 `os-svc-procmgr` 事务修复（A3）**：
+  - 移除 `os-sysd-bin/src/ui/approval_modal.rs` 中的阻塞 `sys_wait_notify(0)` 循环，引入全零 `.bss` `PendingT2Modal` 可暂停状态机（支持超时自动拒绝与 Layer 2 遮罩/焦点释放），在顶层事件泵中区分 `modal_was_active` 唤醒源（避免 `sys_wait_notify(0)` 键数返回值与 `SYSD_WAKE_IDL_REQUEST == 1` 冲突）并将 `UpcallRing` 按事件类型分发至 `proc_loop`/`dev_loop`/`gov_loop`。
+  - `os-svc-procmgr::reconcile_spawn` 在 `bind_channel`/`step_to_starting` 失败时立即执行 `teardown_cascade` 回滚，旧实例或回滚 teardown 失败时保留句柄并隔离槽位（`ServiceState::Quarantined`）；`ingest_heartbeat` 强制校验 `revocation_epoch` 与 `spawned_tick` 拦截迟到旧代际心跳。
+- **L1 多客户端物理隔离与三键分离 `SessionActivationTable`（A4）**：
+  - 在 `os-svc-procmgr` 新增与系统单元表严格分离的零堆 `SessionActivationTable`（`session_activation{,_types,_drain}.rs`），强制分离创建请求去重键、进程实例语义键与业务效果键，覆盖 `SERVICE_ACTIVATION.md §5` 全部 8 条反例（并发去重与冲突拒绝、全等待者取消中止、范围收窄即时驱逐共享代际、`(instance_gen, idle_gen)` 空闲排空防误杀、等待队列背压与会话登出清理）。
+  - Ring 0 `PinnedChannelTable::authenticate_client_call` 与 `TerminalLifecycleAnchorTable::teardown_by_pid`（拆入 `terminal_anchor.rs`）取代 `portal_bridge.rs` 单一全局 `active_channel_id` 假设，支持多并发 Ring 2 客户端独立认证与按 PID 隔离回收且 `os-kernel` 零字节增长（`45,480 B`）。
+- **Gate #30、140/140 Kani 形式化证明、122 项零堆基线与全模式 QEMU 闭环（A5）**：
+  - `os-gates` 升级至 **30/30** 边界门禁（新增 **Gate #30 `OS_NO_BLOCKING_MODAL_OR_STRING_DECISION`**）；`os-formal-proofs` 新增 `kani_lifecycle_activation`（7 条 Kani 证明并接入 `.github/workflows/os-formal-vopr.yml`，累计 **140/140 PASS**）；`os-bench` 扩展至 **122 项零堆指标**（新增 `ring1_session_activation_dedup_lease_cycle = 32.54 ns`、`ring1_procmgr_reconcile_heartbeat_gen_check = 2.55 ns`、`ring0_process_slot_l0_exit_latch_and_ack = 0.31 ns`）、**45 项布局锁**与 **8 个裸机二进制**全绿通过；WSL2 QEMU Mode 1 / Mode 2（含非阻塞 T2 拒绝 `'d'` -> 批准 `'a'` -> `power.halt` `'a'` 与 GOP 像素审计）/ Mode 4+5 / Mode 6 全部 `exit=33` 通过。

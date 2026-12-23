@@ -17,7 +17,7 @@ pub struct WindowDmaRegion {
 
 impl WindowDmaRegion {
     pub const fn new(iova_base: u64, win: CheckedMmioWindow) -> Result<Self, KernelErrorCode> {
-        if iova_base == 0 || !iova_base.is_multiple_of(4096) {
+        if iova_base == 0 || !os_abi::constants::is_page_aligned(iova_base) {
             return Err(KernelErrorCode::InvalidField);
         }
         Ok(Self { iova_base, win })
@@ -49,10 +49,6 @@ impl DmaRegionPort for WindowDmaRegion {
                 let w = self.win.read(off, MmioWidth::U64)?;
                 dst[i..i + 8].copy_from_slice(&w.to_le_bytes());
                 i += 8;
-            } else if (off & 3) == 0 && (dst.len() - i) >= 4 {
-                let w = self.win.read(off, MmioWidth::U32)? as u32;
-                dst[i..i + 4].copy_from_slice(&w.to_le_bytes());
-                i += 4;
             } else {
                 dst[i] = self.win.read(off, MmioWidth::U8)? as u8;
                 i += 1;
@@ -84,10 +80,6 @@ impl DmaRegionPort for WindowDmaRegion {
                 ]);
                 self.win.write(off, MmioWidth::U64, w)?;
                 i += 8;
-            } else if (off & 3) == 0 && (src.len() - i) >= 4 {
-                let w = u32::from_le_bytes([src[i], src[i + 1], src[i + 2], src[i + 3]]);
-                self.win.write(off, MmioWidth::U32, u64::from(w))?;
-                i += 4;
             } else {
                 self.win.write(off, MmioWidth::U8, u64::from(src[i]))?;
                 i += 1;

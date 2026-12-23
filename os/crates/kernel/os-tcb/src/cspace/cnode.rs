@@ -298,6 +298,52 @@ impl<const N: usize> CNode<N> {
         Ok(entry)
     }
 
+    /// Batch-retire collected descendant capability slots, updating `live_count` once at exit.
+    #[inline]
+    pub(crate) fn retire_slots_batch(&mut self, slot_cap_ids: &[u32], epoch: u64) -> usize {
+        let mut retired = 0usize;
+        for &slot_cap_id in slot_cap_ids {
+            let Ok(idx) = Self::index_of(slot_cap_id) else {
+                continue;
+            };
+            let hot = &mut self.hot[idx];
+            if !hot.is_live() {
+                continue;
+            }
+            let cold = &mut self.cold[idx];
+            let eff_epoch = epoch.max(cold.revocation_epoch);
+            if cold.epochs.mark(eff_epoch).is_err() {
+                continue;
+            }
+            let Some(next_gen) = hot.generation.checked_add(1) else {
+                continue;
+            };
+            let permanently_retired = next_gen == CAP_ID_RETIRED || cold.epochs.saturated();
+            let next_state = if permanently_retired {
+                STATE_RETIRED
+            } else {
+                self.free_mask[idx >> 6] |= 1u64 << (idx & 63);
+                STATE_EMPTY
+            };
+            *hot = HotCapSlot {
+                generation: next_gen,
+                owner_domain_id: 0,
+                rights: 0,
+                kind: 0,
+                flags_state: HotCapSlot::pack_flags_state(0, next_state),
+                badge: 0,
+                object_ref: 0,
+            };
+            cold.parent_cap_id = NO_CAP;
+            cold.parent_generation = 0;
+            cold.revocation_epoch = 0;
+            cold.uri_sha256_prefix = 0;
+            retired += 1;
+        }
+        self.live_count = self.live_count.saturating_sub(retired);
+        retired
+    }
+
     /// Fast internal slot retirement used by bulk subtree revocation (zero `CapEntry` copy).
     #[inline(always)]
     pub(crate) fn retire_slot_with_min_epoch(

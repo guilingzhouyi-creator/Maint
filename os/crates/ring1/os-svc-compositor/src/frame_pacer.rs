@@ -1,0 +1,205 @@
+//! Frame-deadline pacer, multi-window occlusion subtraction pass, and dual-backend
+//! scanout coordinator (`FramePacer`, `RenderGraphCoordinator`, `#![no_std]`, `#![forbid(unsafe_code)]`).
+//!
+//! Eliminates idle wakeups when surfaces are clean, coalesces backpressured commits to the
+//! next vblank deadline, subtracts upper opaque occluders before raster/upload, and dispatches
+//! scanout cleanly across `RenderBackendPort` (GOP WC-RAM or isolated VirtIO-GPU 2D).
+
+use os_abi::display_abi::DirtyRect;
+use os_abi::error::KernelErrorCode;
+use os_abi::ports::RenderBackendPort;
+
+use crate::clip::OcclusionClipper;
+
+/// Decision emitted by `FramePacer::evaluate_tick` on each compositor tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FramePaceDecision {
+    /// No pending dirty surfaces; stay asleep (0 CPU wakeup, 0 blit).
+    SleepClean,
+    /// Pending damage exists, waiting for the target vblank deadline window.
+    DeferToDeadline { remaining_ticks: u64 },
+    /// Deadline reached or urgent Layer 2 trusted overlay requires immediate present.
+    PresentNow {
+        frame_seq: u64,
+        deadline_missed: bool,
+    },
+}
+
+/// Zero-heap TSC-tick frame deadline pacer with coalesced backpressure telemetry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FramePacer {
+    frame_period_ticks: u64,
+    next_deadline_tick: u64,
+    frame_seq: u64,
+    pending_commits: u32,
+    urgent_overlay: bool,
+    frames_presented: u64,
+    coalesced_commits: u64,
+    deadline_misses: u64,
+    occluded_pixels_saved: u64,
+}
+
+impl FramePacer {
+    /// Construct a pacer with `frame_period_ticks` (e.g. calibrated 60 Hz = 16.67 ms in ticks).
+    #[must_use]
+    pub const fn new(frame_period_ticks: u64) -> Self {
+        Self {
+            frame_period_ticks: if frame_period_ticks == 0 {
+                1
+            } else {
+                frame_period_ticks
+            },
+            next_deadline_tick: 0,
+            frame_seq: 0,
+            pending_commits: 0,
+            urgent_overlay: false,
+            frames_presented: 0,
+            coalesced_commits: 0,
+            deadline_misses: 0,
+            occluded_pixels_saved: 0,
+        }
+    }
+
+    /// Record a surface commit arrival; multiple commits before vblank coalesce cleanly.
+    #[inline]
+    pub fn mark_surface_dirty(&mut self, now_tick: u64, is_trusted_overlay: bool) {
+        if self.pending_commits > 0 {
+            self.coalesced_commits = self.coalesced_commits.saturating_add(1);
+        } else {
+            self.next_deadline_tick = now_tick.saturating_add(self.frame_period_ticks);
+        }
+        self.pending_commits = self.pending_commits.saturating_add(1);
+        if is_trusted_overlay {
+            self.urgent_overlay = true;
+        }
+    }
+
+    /// Evaluate whether the compositor should sleep, defer, or present at `now_tick`.
+    #[inline]
+    pub fn evaluate_tick(&mut self, now_tick: u64) -> FramePaceDecision {
+        if self.pending_commits == 0 {
+            return FramePaceDecision::SleepClean;
+        }
+        if !self.urgent_overlay && now_tick < self.next_deadline_tick {
+            return FramePaceDecision::DeferToDeadline {
+                remaining_ticks: self.next_deadline_tick.saturating_sub(now_tick),
+            };
+        }
+        let missed = !self.urgent_overlay
+            && now_tick.saturating_sub(self.next_deadline_tick) >= self.frame_period_ticks;
+        if missed {
+            self.deadline_misses = self.deadline_misses.saturating_add(1);
+        }
+        self.frame_seq = self.frame_seq.saturating_add(1);
+        self.frames_presented = self.frames_presented.saturating_add(1);
+        self.pending_commits = 0;
+        self.urgent_overlay = false;
+        self.next_deadline_tick = now_tick.saturating_add(self.frame_period_ticks);
+        FramePaceDecision::PresentNow {
+            frame_seq: self.frame_seq,
+            deadline_missed: missed,
+        }
+    }
+
+    /// Clip `damage` against an ordered list of upper opaque `occluders` (Z-order subtraction),
+    /// writing visible dirty rectangles into `out_visible` and accounting saved pixels.
+    pub fn clip_damage_against_occluders(
+        &mut self,
+        damage: &[DirtyRect],
+        occluders: &[DirtyRect],
+        out_visible: &mut [DirtyRect],
+    ) -> usize {
+        let mut raw_px = 0u64;
+        for d in damage {
+            raw_px = raw_px.saturating_add(u64::from(d.width) * u64::from(d.height));
+        }
+        let mut cur_buf = [DirtyRect::default(); 32];
+        let mut next_buf = [DirtyRect::default(); 32];
+        let mut cur_len = 0usize;
+        for d in damage {
+            if !d.is_empty() && cur_len < cur_buf.len() {
+                cur_buf[cur_len] = *d;
+                cur_len += 1;
+            }
+        }
+        for occ in occluders {
+            if occ.is_empty() || cur_len == 0 {
+                continue;
+            }
+            let mut next_len = 0usize;
+            let mut i = 0usize;
+            while i < cur_len {
+                let (frags, n) = OcclusionClipper::subtract_occluder(cur_buf[i], *occ);
+                for f in &frags[..n] {
+                    if !f.is_empty() && next_len < next_buf.len() {
+                        next_buf[next_len] = *f;
+                        next_len += 1;
+                    }
+                }
+                i += 1;
+            }
+            cur_buf[..next_len].copy_from_slice(&next_buf[..next_len]);
+            cur_len = next_len;
+        }
+        let take = cur_len.min(out_visible.len());
+        out_visible[..take].copy_from_slice(&cur_buf[..take]);
+        let mut vis_px = 0u64;
+        for v in &out_visible[..take] {
+            vis_px = vis_px.saturating_add(u64::from(v.width) * u64::from(v.height));
+        }
+        self.occluded_pixels_saved = self
+            .occluded_pixels_saved
+            .saturating_add(raw_px.saturating_sub(vis_px));
+        take
+    }
+
+    /// Execute the 4-stage render graph present step over any `RenderBackendPort` (GOP or VirtIO-GPU).
+    // ALLOW_REASON: zero-heap bare-metal render graph passes band slices directly without heap structs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_band_if_due<B: RenderBackendPort>(
+        &mut self,
+        now_tick: u64,
+        band_y_origin: u16,
+        stride_px: u16,
+        pixels: &[u32],
+        damage: &[DirtyRect],
+        occluders: &[DirtyRect],
+        backend: &mut B,
+    ) -> Result<u64, KernelErrorCode> {
+        let FramePaceDecision::PresentNow { frame_seq, .. } = self.evaluate_tick(now_tick) else {
+            return Ok(0);
+        };
+        let mut visible = [DirtyRect::default(); 32];
+        let n = self.clip_damage_against_occluders(damage, occluders, &mut visible);
+        if n == 0 {
+            return Ok(0);
+        }
+        let px = backend.present_dirty_rects(band_y_origin, stride_px, pixels, &visible[..n])?;
+        backend.flush_frame(frame_seq)?;
+        Ok(px)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn frames_presented(&self) -> u64 {
+        self.frames_presented
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn coalesced_commits(&self) -> u64 {
+        self.coalesced_commits
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn deadline_misses(&self) -> u64 {
+        self.deadline_misses
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub const fn occluded_pixels_saved(&self) -> u64 {
+        self.occluded_pixels_saved
+    }
+}

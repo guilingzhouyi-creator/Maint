@@ -1,0 +1,110 @@
+//! Isolated CPL3 GPU / Accelerator Driver Portal SHM ABI (`GpuDrvPortal`, 4 KiB, `#![no_std]`,
+//! `#![forbid(unsafe_code)]`, zero heap).
+//!
+//! Shared exclusively between Ring 1 compositor/scheduler and isolated `GPUDRV.ELF` (`CR3 #6 / ASID=6`).
+//! Supports both VirtIO-GPU 2D scanout commands (`RESOURCE_CREATE_2D`, `TRANSFER_TO_HOST_2D`,
+//! `RESOURCE_FLUSH`) and multi-engine PASID compute/copy submissions with atomic TDR poisoning.
+
+pub const GPUDRV_PORTAL_MAGIC: u32 = u32::from_le_bytes(*b"GPUD");
+pub const GPUDRV_SHM_BYTES: usize = 4096;
+pub const GPUDRV_CMD_RING_SLOTS: usize = 32;
+
+pub const GPUDRV_STATE_UNBOUND: u16 = 0;
+pub const GPUDRV_STATE_READY: u16 = 1;
+pub const GPUDRV_STATE_TDR_RESET: u16 = 2;
+pub const GPUDRV_STATE_QUARANTINED: u16 = 3;
+
+/// GPU hardware execution engine classes for fair multi-engine EEVDF arbitration.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GpuEngineClass {
+    #[default]
+    Render = 0,
+    Compute = 1,
+    CopyDma = 2,
+}
+
+impl GpuEngineClass {
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Render),
+            1 => Some(Self::Compute),
+            2 => Some(Self::CopyDma),
+            _ => None,
+        }
+    }
+}
+
+/// VirtIO-GPU 2D specification command opcodes (VirtIO 1.2 §5.7).
+pub const VIRTIO_GPU_CMD_GET_DISPLAY_INFO: u32 = 0x0100;
+pub const VIRTIO_GPU_CMD_RESOURCE_CREATE_2D: u32 = 0x0101;
+pub const VIRTIO_GPU_CMD_RESOURCE_UNREF: u32 = 0x0102;
+pub const VIRTIO_GPU_CMD_SET_SCANOUT: u32 = 0x0103;
+pub const VIRTIO_GPU_CMD_RESOURCE_FLUSH: u32 = 0x0104;
+pub const VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D: u32 = 0x0105;
+pub const VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING: u32 = 0x0106;
+pub const VIRTIO_GPU_RESP_OK_NODATA: u32 = 0x1100;
+
+/// Portal header field byte offsets inside the 4 KiB `GpuDrvPortal` page.
+pub const GPUPORTAL_OFF_MAGIC: usize = 0;
+pub const GPUPORTAL_OFF_ABI_VER: usize = 4;
+pub const GPUPORTAL_OFF_STATE: usize = 6;
+pub const GPUPORTAL_OFF_DRIVER_READY: usize = 8;
+pub const GPUPORTAL_OFF_BACKEND_KIND: usize = 9;
+pub const GPUPORTAL_OFF_CMD_PROD_HEAD: usize = 16;
+pub const GPUPORTAL_OFF_CMD_CONS_TAIL: usize = 20;
+pub const GPUPORTAL_OFF_COMPLETED_FENCE: usize = 24;
+pub const GPUPORTAL_OFF_TDR_RESETS: usize = 32;
+pub const GPUPORTAL_OFF_FRAMES_FLUSHED: usize = 40;
+pub const GPUPORTAL_OFF_CMD_RING: usize = 64;
+
+/// 64-byte cache-line-aligned GPU submission command entry (`32 slots = 2,048 B`).
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GpuCommandDesc {
+    pub opcode: u32,
+    pub domain_id: u32,
+    pub pasid: u32,
+    pub resource_id: u32,
+    pub rect_x: u16,
+    pub rect_y: u16,
+    pub rect_w: u16,
+    pub rect_h: u16,
+    pub engine_class: u8,
+    pub flags: u8,
+    pub reserved0: u16,
+    pub revocation_epoch: u32,
+    pub vram_bytes: u64,
+    pub fence_seq: u64,
+    pub submit_tick: u64,
+    pub backing_phys: u64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<GpuCommandDesc>() == 64);
+    assert!(core::mem::align_of::<GpuCommandDesc>() == 64);
+    assert!(GPUPORTAL_OFF_CMD_RING + GPUDRV_CMD_RING_SLOTS * 64 <= GPUDRV_SHM_BYTES);
+};
+
+impl GpuCommandDesc {
+    pub const ZERO: Self = Self {
+        opcode: 0,
+        domain_id: 0,
+        pasid: 0,
+        resource_id: 0,
+        rect_x: 0,
+        rect_y: 0,
+        rect_w: 0,
+        rect_h: 0,
+        engine_class: 0,
+        flags: 0,
+        reserved0: 0,
+        revocation_epoch: 0,
+        vram_bytes: 0,
+        fence_seq: 0,
+        submit_tick: 0,
+        backing_phys: 0,
+    };
+}

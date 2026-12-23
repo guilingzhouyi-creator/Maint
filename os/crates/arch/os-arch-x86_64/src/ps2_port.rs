@@ -16,7 +16,6 @@ pub enum Ps2PortByte {
 
 /// Bounded single-instruction i8042 port I/O restricted strictly to status/command (`0x64`)
 /// or data (`0x60`) ports (`is_cmd == true` -> `0x64`, `false` -> `0x60`).
-#[inline(never)]
 #[must_use]
 pub fn ps2_io_port(is_cmd: bool, write_val: Option<u8>) -> u8 {
     #[cfg(target_os = "none")]
@@ -89,62 +88,54 @@ pub fn try_read_ps2_scancode() -> Option<u8> {
 
 #[cfg(target_os = "none")]
 #[cold]
-fn ps2_wait_status(mask: u8, want: u8) -> bool {
+fn ps2_io_wait(is_cmd: bool, write_val: Option<u8>) -> u8 {
+    let (mask, want) = if write_val.is_some() {
+        (PS2_STATUS_IBF, 0)
+    } else {
+        (
+            PS2_STATUS_OBF | PS2_STATUS_AUX_DATA,
+            PS2_STATUS_OBF | PS2_STATUS_AUX_DATA,
+        )
+    };
     for _ in 0..256u16 {
         if (ps2_io_port(true, None) & mask) == want {
-            return true;
+            let reply = ps2_io_port(is_cmd, write_val);
+            return if write_val.is_some() { 1 } else { reply };
         }
     }
-    false
+    0
 }
 
 #[cfg(target_os = "none")]
 #[cold]
 fn send_ps2_aux(val: u8) -> u8 {
-    if !ps2_wait_status(PS2_STATUS_IBF, 0) {
+    if ps2_io_wait(true, Some(0xD4)) == 0 || ps2_io_wait(false, Some(val)) == 0 {
         return 0;
     }
-    let _ = ps2_io_port(true, Some(0xD4));
-    if !ps2_wait_status(PS2_STATUS_IBF, 0) {
-        return 0;
-    }
-    let _ = ps2_io_port(false, Some(val));
-    let want = PS2_STATUS_OBF | PS2_STATUS_AUX_DATA;
-    if ps2_wait_status(want, want) {
-        ps2_io_port(false, None)
-    } else {
-        0
-    }
+    ps2_io_wait(false, None)
 }
 
 /// Bounded non-blocking i8042 AUX mouse + IntelliMouse scroll-wheel (ID=3/4) enable probe.
 /// Returns `true` when 4-byte wheel packets are active, `false` for 3-byte fallback or absent AUX.
 #[cold]
-#[inline(never)]
 #[must_use]
 pub fn init_ps2_intellimouse_nonblocking() -> bool {
     #[cfg(target_os = "none")]
     {
-        static MAGIC_SEQ: [u8; 6] = [0xF3, 200, 0xF3, 100, 0xF3, 80];
-        if !ps2_wait_status(PS2_STATUS_IBF, 0) {
-            return false;
-        }
-        let _ = ps2_io_port(true, Some(0xA8));
-        for &b in &MAGIC_SEQ {
-            let _ = send_ps2_aux(b);
-        }
-        let dev_id = if send_ps2_aux(0xF2) == 0xFA {
-            let want = PS2_STATUS_OBF | PS2_STATUS_AUX_DATA;
-            if ps2_wait_status(want, want) {
-                ps2_io_port(false, None)
-            } else {
-                0
+        static PROBE_SEQ: [u8; 7] = [0xF3, 200, 0xF3, 100, 0xF3, 80, 0xF2];
+        let mut has_wheel = false;
+        if ps2_io_wait(true, Some(0xA8)) != 0 {
+            let mut last_ack = 0u8;
+            for &cmd_byte in &PROBE_SEQ {
+                last_ack = send_ps2_aux(cmd_byte);
             }
-        } else {
-            0
-        };
-        let _ = send_ps2_aux(0xF4);
-        dev_id == 3 || dev_id == 4
+            if last_ack == 0xFA {
+                let mouse_id = ps2_io_wait(false, None);
+                has_wheel = mouse_id == 3 || mouse_id == 4;
+            }
+            let _ = send_ps2_aux(0xF4);
+        }
+        has_wheel
     }
     #[cfg(not(target_os = "none"))]
     {

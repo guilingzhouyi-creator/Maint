@@ -6,7 +6,7 @@
 use os_abi::bus_payload::ElicitationRespondPayload;
 use os_abi::console_shm::{
     CONSOLE_IPC_FLAG_CANCEL_JOB, CONSOLE_IPC_FLAG_PREVIEW, ConsoleIpcReply, ConsoleIpcRequest,
-    ConsoleLiveTelemetry,
+    ConsoleTypedTableReply,
 };
 use os_abi::constants::{
     DOMAIN_CONSOLE, DOMAIN_NS, DOMAIN_STORAGE, KERN_CAP_RIGHT_ALL, OP_CONSOLE_STATUS,
@@ -14,7 +14,8 @@ use os_abi::constants::{
     SVC_TIER_T0_READ_ONLY,
 };
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlPrimitiveType, IdlWireWriter};
+use os_abi::fast_status::KernelFastStatusSnapshot;
+use os_abi::idl::{IdlCell, IdlPrimitiveType, IdlWireWriter};
 use os_abi::native_bus::approval_action_sha256;
 use os_abi::operation_abi::{
     AuthenticatedPeer, DataFreshness, PlanLifecyclePhase, ProcessRealm, ResourceKind,
@@ -33,14 +34,6 @@ fn peer_for(session_id: u32, max_tier: u8) -> AuthenticatedPeer {
         session_rights_mask: KERN_CAP_RIGHT_ALL,
         ..AuthenticatedPeer::default()
     }
-}
-
-fn first_line(reply: &ConsoleIpcReply) -> &str {
-    if reply.chunk_count == 0 {
-        return "";
-    }
-    let len = usize::from(reply.chunks[0].header.payload_len).min(128);
-    core::str::from_utf8(&reply.chunks[0].payload[..len]).unwrap_or("")
 }
 
 fn encode_mount_args(
@@ -99,13 +92,14 @@ fn q5_storage_mount_preview_zero_writes_stale_gen_and_rw_independent_approval() 
         .lookup_by_id(DOMAIN_STORAGE, OP_STORAGE_MOUNT)
         .map_or(0, |c| c.schema_fingerprint());
     let peer = peer_for(11, SVC_TIER_MAX);
-    let telem = ConsoleLiveTelemetry {
+    let telem = KernelFastStatusSnapshot {
         policy_epoch: 3,
         freshness: DataFreshness::Live as u8,
         provider_ready_flags: 1,
-        ..ConsoleLiveTelemetry::default()
+        ..KernelFastStatusSnapshot::EMPTY
     };
     let mut reply = ConsoleIpcReply::empty();
+    let mut typed = ConsoleTypedTableReply::empty();
 
     // 1. Preview (`CONSOLE_IPC_FLAG_PREVIEW`) performs STRICTLY 0 writes & 0 receipt creation.
     let (wargs, wlen) = encode_mount_args(10, "/work", "rw", Some(7), None);
@@ -119,10 +113,14 @@ fn q5_storage_mount_preview_zero_writes_stale_gen_and_rw_independent_approval() 
         wire_args: wargs,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(state.handle_non_t2_request(&preview_req, peer, telem, 100, &mut reply));
+    assert!(state.dispatch_request(&preview_req, peer, telem, 100, &[], &mut typed, &mut reply));
     assert_eq!(state.volumes.active_mount_count(), 0);
     assert_eq!(state.receipts.count(), 0);
-    assert!(first_line(&reply).contains("storage.mount PREVIEW: work-vol gen=7 mode=rw rw_req=1"));
+    assert!(
+        typed
+            .notice_str()
+            .contains("storage.mount PREVIEW: work-vol gen=7 mode=rw rw_req=1")
+    );
 
     // 2. Operation IR Layer 2/3 checks: wrong fingerprint or insufficient tier rejected before mount.
     let bad_fp_req = ConsoleIpcRequest {
@@ -131,18 +129,20 @@ fn q5_storage_mount_preview_zero_writes_stale_gen_and_rw_independent_approval() 
         request_flags: 0,
         ..preview_req
     };
-    assert!(!state.handle_non_t2_request(&bad_fp_req, peer, telem, 101, &mut reply));
+    assert!(!state.dispatch_request(&bad_fp_req, peer, telem, 101, &[], &mut typed, &mut reply));
     assert_eq!(reply.status, KernelErrorCode::StalePolicyEpoch.as_u16());
     let low_tier_req = ConsoleIpcRequest {
         req_seq: 3,
         request_flags: 0,
         ..preview_req
     };
-    assert!(!state.handle_non_t2_request(
+    assert!(!state.dispatch_request(
         &low_tier_req,
         peer_for(11, SVC_TIER_T0_READ_ONLY),
         telem,
         102,
+        &[],
+        &mut typed,
         &mut reply,
     ));
     assert_eq!(reply.status, KernelErrorCode::PermissionDenied.as_u16());
@@ -154,7 +154,15 @@ fn q5_storage_mount_preview_zero_writes_stale_gen_and_rw_independent_approval() 
         request_flags: 0,
         ..preview_req
     };
-    assert!(!state.handle_non_t2_request(&unapproved_rw, peer, telem, 103, &mut reply));
+    assert!(!state.dispatch_request(
+        &unapproved_rw,
+        peer,
+        telem,
+        103,
+        &[],
+        &mut typed,
+        &mut reply
+    ));
     assert_eq!(reply.status, KernelErrorCode::ApprovalRequired.as_u16());
     assert_eq!(state.volumes.active_mount_count(), 0);
 
@@ -165,7 +173,7 @@ fn q5_storage_mount_preview_zero_writes_stale_gen_and_rw_independent_approval() 
         request_flags: 0,
         ..preview_req
     };
-    assert!(!state.handle_non_t2_request(&stale_req, peer, telem, 104, &mut reply));
+    assert!(!state.dispatch_request(&stale_req, peer, telem, 104, &[], &mut typed, &mut reply));
     assert_eq!(reply.status, KernelErrorCode::StalePolicyEpoch.as_u16());
     assert_eq!(state.volumes.active_mount_count(), 0);
 
@@ -214,14 +222,18 @@ fn q5_storage_mount_preview_zero_writes_stale_gen_and_rw_independent_approval() 
         wire_args: rw_args,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(state.handle_non_t2_request(&commit_req, peer, telem, 107, &mut reply));
+    assert!(state.dispatch_request(&commit_req, peer, telem, 107, &[], &mut typed, &mut reply));
     assert_eq!(state.volumes.active_mount_count(), 1);
-    assert!(first_line(&reply).contains("storage.mount COMMITTED: work-vol (gen=8)"));
+    assert!(
+        typed
+            .notice_str()
+            .contains("storage.mount COMMITTED: work-vol (gen=8)")
+    );
 
     // 6. Replay with same idempotency key (`req_seq=6`) & digest shares receipt without double mount.
-    assert!(state.handle_non_t2_request(&commit_req, peer, telem, 108, &mut reply));
+    assert!(state.dispatch_request(&commit_req, peer, telem, 108, &[], &mut typed, &mut reply));
     assert_eq!(state.volumes.active_mount_count(), 1);
-    assert!(first_line(&reply).contains("REPLAYED RECEIPT"));
+    assert!(typed.notice_str().contains("REPLAYED RECEIPT"));
 }
 
 #[test]
@@ -279,9 +291,10 @@ fn q5_workspace_live_dependency_probes_honest_telemetry_and_scoped_cancel() {
     );
     let wslen = w.bytes_written() as u16;
     let mut reply = ConsoleIpcReply::empty();
+    let mut typed = ConsoleTypedTableReply::empty();
 
     // 1. Live telemetry with 1 online device + matching volume gen=2 -> READY!
-    let live_telem = ConsoleLiveTelemetry {
+    let live_telem = KernelFastStatusSnapshot {
         devices_discovered: 2,
         devices_online: 1,
         provider_ready_flags: 1,
@@ -289,7 +302,7 @@ fn q5_workspace_live_dependency_probes_honest_telemetry_and_scoped_cancel() {
         req_seq: 1,
         freshness: DataFreshness::Live as u8,
         policy_epoch: 1,
-        ..ConsoleLiveTelemetry::default()
+        ..KernelFastStatusSnapshot::EMPTY
     };
     let req = ConsoleIpcRequest {
         req_seq: 1,
@@ -301,13 +314,21 @@ fn q5_workspace_live_dependency_probes_honest_telemetry_and_scoped_cancel() {
         wire_args: wsbuf,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(state.handle_non_t2_with_manifests(&req, peer, live_telem, 10, WORKSPACES, &mut reply));
-    assert!(first_line(&reply).contains("PREVIEW READY: rust-ws"));
+    assert!(state.dispatch_request(
+        &req, peer, live_telem, 10, WORKSPACES, &mut typed, &mut reply
+    ));
+    assert!(typed.notice_str().contains("PREVIEW READY: rust-ws"));
 
     // 2. Replugging volume 20 bumps gen 2 -> 3: live probe MUST report BLOCKED with `first=stale`!
     assert_eq!(state.volumes.replug_volume(20), Ok(3));
-    assert!(state.handle_non_t2_with_manifests(&req, peer, live_telem, 11, WORKSPACES, &mut reply));
-    assert!(first_line(&reply).contains("PREVIEW BLOCKED: rust-ws (blockers=1 first=stale)"));
+    assert!(state.dispatch_request(
+        &req, peer, live_telem, 11, WORKSPACES, &mut typed, &mut reply
+    ));
+    assert!(
+        typed
+            .notice_str()
+            .contains("PREVIEW BLOCKED: rust-ws (blockers=1 first=stale)")
+    );
 
     // 3. Unconnected device driver table (`provider_ready_flags=0, devices_online=0`) reports `unavailable`.
     let status_fp = state
@@ -321,24 +342,34 @@ fn q5_workspace_live_dependency_probes_honest_telemetry_and_scoped_cancel() {
         schema_fingerprint: status_fp,
         ..ConsoleIpcRequest::empty()
     };
-    let offline_telem = ConsoleLiveTelemetry {
+    let offline_telem = KernelFastStatusSnapshot {
         devices_discovered: 5,
         devices_online: 0,
         provider_ready_flags: 0,
         snapshot_seq: 42,
         req_seq: 2,
         freshness: DataFreshness::BootSnapshot as u8,
-        ..ConsoleLiveTelemetry::default()
+        ..KernelFastStatusSnapshot::EMPTY
     };
-    assert!(state.handle_non_t2_request(&status_req, peer, offline_telem, 12, &mut reply));
+    assert!(state.dispatch_request(
+        &status_req,
+        peer,
+        offline_telem,
+        12,
+        &[],
+        &mut typed,
+        &mut reply
+    ));
     let mut saw_unavail = false;
     let mut saw_snap = false;
-    for c in reply.chunks.iter().take(usize::from(reply.chunk_count)) {
-        let s = core::str::from_utf8(&c.payload[..usize::from(c.header.payload_len)]).unwrap_or("");
-        if s.contains("devices_online") && s.contains("unavailable") {
+    for r in 0..usize::from(typed.table.row_count) {
+        let Some(row) = typed.table.row_slice(r) else {
+            break;
+        };
+        if row[0].as_text() == Some("devices_online") && row[1].as_text() == Some("unavailable") {
             saw_unavail = true;
         }
-        if s.contains("snapshot_seq") && s.contains("42") {
+        if row[0].as_text() == Some("snapshot_seq") && row[1] == IdlCell::U64(42) {
             saw_snap = true;
         }
     }
@@ -380,16 +411,26 @@ fn q5_workspace_live_dependency_probes_honest_telemetry_and_scoped_cancel() {
         ..ConsoleIpcRequest::empty()
     };
     // Different principal (session 99) MUST be rejected with PermissionDenied!
-    assert!(!state.handle_non_t2_request(
+    assert!(!state.dispatch_request(
         &cancel_req,
         peer_for(99, SVC_TIER_MAX),
         live_telem,
         17,
+        &[],
+        &mut typed,
         &mut reply
     ));
     assert_eq!(reply.status, KernelErrorCode::PermissionDenied.as_u16());
     // Same principal (session 21) transitions Running -> CancelRequested!
-    assert!(state.handle_non_t2_request(&cancel_req, peer, live_telem, 18, &mut reply));
+    assert!(state.dispatch_request(
+        &cancel_req,
+        peer,
+        live_telem,
+        18,
+        &[],
+        &mut typed,
+        &mut reply
+    ));
     assert_eq!(reply.status, 0);
     assert_eq!(
         state

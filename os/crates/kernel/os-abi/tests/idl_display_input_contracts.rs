@@ -24,7 +24,7 @@ fn idl_contract_seals_and_rejects_unknown_critical_effects() {
     let (summary, summary_len) = copy_fixed_ascii::<64>("Inspect versioned storage pool status");
     let (p_name, p_len) =
         copy_fixed_ascii::<{ os_abi::constants::IDL_PARAM_NAME_BYTES }>("pool_id");
-    let mut params = [IdlParamSpec::empty(); 8];
+    let mut params = [IdlParamSpec::empty(); os_abi::constants::IDL_MAX_PARAMS];
     params[0] = IdlParamSpec {
         field_id: 1,
         prim_type: IdlPrimitiveType::U64,

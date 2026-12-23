@@ -1,24 +1,15 @@
 //! Zero-unsafe x86_64 4-level page-table builder & independent strict W^X/security auditor.
-//!
-//! Abstracted over [`PageFrameSink`] so both bare-metal UEFI physical frames and host unit tests
-//! execute the exact same 4-level PML4 -> PDPT -> PD -> PT construction and audit logic.
 
 use os_abi::arch_port::{FrameId, PagePerms};
-use os_abi::constants::{KERN_PAGE_PERM_EXEC, KERN_PAGE_PERM_READ};
+use os_abi::constants::*;
 use os_abi::error::KernelErrorCode;
 use os_arch_x86_64::paging::{
-    PAGE_BYTES, PTE_NX, PTE_PCD, PTE_PRESENT, PTE_PWT, PTE_USER, PTE_WRITE, is_canonical_vaddr,
-    leaf_pte, leaf_pte_for_vaddr,
+    PAGE_BYTES, PTE_HUGE, PTE_NX, PTE_PCD, PTE_PRESENT, PTE_PWT, PTE_USER, PTE_WRITE,
+    is_canonical_vaddr, leaf_pte, leaf_pte_for_vaddr,
 };
 
-const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
-const PTE_HUGE_2M_ADDR_MASK: u64 = 0x000F_FFFF_FFE0_0000;
-const PTE_HUGE_2M_RESERVED_BITS: u64 = 0x0000_0000_001F_F000;
-const PTE_HUGE: u64 = 1 << 7;
-const HIGHER_HALF_MIN: u64 = 0xFFFF_8000_0000_0000;
-
 /// 2 MiB x86_64 PD huge-page size (`512 * 4 KiB`).
-pub const HUGE_PAGE_2M_BYTES: u64 = 2 * 1024 * 1024;
+pub const HUGE_PAGE_2M_BYTES: u64 = ABI_HUGE_2M_BYTES;
 
 /// Abstract physical 4 KiB page-table backing store (zero unsafe in builder/auditor).
 pub trait PageFrameSink {
@@ -141,15 +132,18 @@ impl<'a, S: PageFrameSink> PageTableBuilder<'a, S> {
                 self.sink
                     .write_entry(table_phys, index, existing | PTE_USER)?;
             }
-            return Ok(existing & PTE_ADDR_MASK);
+            return Ok(existing & ABI_PAGE_FRAME_MASK_52);
         }
         let child_phys = self.sink.alloc_zeroed_table()?;
         let mut flags = PTE_PRESENT | PTE_WRITE;
         if allow_user {
             flags |= PTE_USER;
         }
-        self.sink
-            .write_entry(table_phys, index, (child_phys & PTE_ADDR_MASK) | flags)?;
+        self.sink.write_entry(
+            table_phys,
+            index,
+            (child_phys & ABI_PAGE_FRAME_MASK_52) | flags,
+        )?;
         Ok(child_phys)
     }
 
@@ -210,11 +204,11 @@ impl<'a, S: PageFrameSink> PageTableBuilder<'a, S> {
         extra_flags: u64,
         allow_existing: bool,
     ) -> Result<(), KernelErrorCode> {
-        if vaddr < HIGHER_HALF_MIN
+        if vaddr < KERN_HIGHER_HALF_MIN
             || !is_canonical_vaddr(vaddr)
             || !vaddr.is_multiple_of(HUGE_PAGE_2M_BYTES)
             || !phys.is_multiple_of(HUGE_PAGE_2M_BYTES)
-            || (phys & !PTE_HUGE_2M_ADDR_MASK) != 0
+            || (phys & !ABI_HUGE_2M_MASK_52) != 0
         {
             return Err(KernelErrorCode::InvalidField);
         }
@@ -228,7 +222,7 @@ impl<'a, S: PageFrameSink> PageTableBuilder<'a, S> {
                 Err(KernelErrorCode::InvalidRequest)
             };
         }
-        let leaf = (phys & PTE_HUGE_2M_ADDR_MASK) | PTE_PRESENT | PTE_HUGE | PTE_NX | extra_flags;
+        let leaf = (phys & ABI_HUGE_2M_MASK_52) | PTE_PRESENT | PTE_HUGE | PTE_NX | extra_flags;
         self.sink.write_entry(pd, idx, leaf)?;
         self.mapped_pages = self.mapped_pages.saturating_add(1);
         Ok(())
@@ -262,7 +256,7 @@ impl<'a, S: PageFrameSink> PageTableBuilder<'a, S> {
         let mut cur = phys_start & !(HUGE_PAGE_2M_BYTES - 1);
         let end = phys_start.saturating_add(len_bytes.max(1));
         while cur < end {
-            let uc = if (0xFEC0_0000..0xFF00_0000).contains(&cur) {
+            let uc = if (KERN_MMIO_UC_WINDOW_START..KERN_MMIO_UC_WINDOW_END).contains(&cur) {
                 PTE_PCD | PTE_PWT
             } else {
                 0
@@ -323,21 +317,21 @@ pub fn lookup_leaf_pte<S: PageFrameSink>(
     if (e4 & PTE_PRESENT) == 0 {
         return Ok(None);
     }
-    let e3 = sink.read_entry(e4 & PTE_ADDR_MASK, pdpt_idx(vaddr))?;
+    let e3 = sink.read_entry(e4 & ABI_PAGE_FRAME_MASK_52, pdpt_idx(vaddr))?;
     if (e3 & PTE_PRESENT) == 0 {
         return Ok(None);
     }
     if (e3 & PTE_HUGE) != 0 {
         return Ok(Some(e3));
     }
-    let e2 = sink.read_entry(e3 & PTE_ADDR_MASK, pd_idx(vaddr))?;
+    let e2 = sink.read_entry(e3 & ABI_PAGE_FRAME_MASK_52, pd_idx(vaddr))?;
     if (e2 & PTE_PRESENT) == 0 {
         return Ok(None);
     }
     if (e2 & PTE_HUGE) != 0 {
         return Ok(Some(e2));
     }
-    let e1 = sink.read_entry(e2 & PTE_ADDR_MASK, pt_idx(vaddr))?;
+    let e1 = sink.read_entry(e2 & ABI_PAGE_FRAME_MASK_52, pt_idx(vaddr))?;
     Ok(((e1 & PTE_PRESENT) != 0).then_some(e1))
 }
 
@@ -345,7 +339,7 @@ pub fn lookup_leaf_pte<S: PageFrameSink>(
 const fn canonical_va(i4: usize, i3: usize, i2: usize, i1: usize) -> u64 {
     let raw = ((i4 as u64) << 39) | ((i3 as u64) << 30) | ((i2 as u64) << 21) | ((i1 as u64) << 12);
     if i4 >= 256 {
-        raw | 0xFFFF_0000_0000_0000
+        raw | ABI_CANONICAL_UPPER_SIGN_BITS
     } else {
         raw
     }
@@ -381,7 +375,7 @@ pub fn audit_page_tables_strict<S: PageFrameSink>(
         if (e4 & PTE_PRESENT) == 0 {
             continue;
         }
-        let pdpt_phys = e4 & PTE_ADDR_MASK;
+        let pdpt_phys = e4 & ABI_PAGE_FRAME_MASK_52;
         summary.tables_walked += 1;
         for i3 in 0..512usize {
             let e3 = sink.read_entry(pdpt_phys, i3)?;
@@ -391,7 +385,7 @@ pub fn audit_page_tables_strict<S: PageFrameSink>(
             if (e3 & PTE_HUGE) != 0 {
                 return Err(KernelErrorCode::Unsupported);
             }
-            let pd_phys = e3 & PTE_ADDR_MASK;
+            let pd_phys = e3 & ABI_PAGE_FRAME_MASK_52;
             summary.tables_walked += 1;
             for i2 in 0..512usize {
                 let e2 = sink.read_entry(pd_phys, i2)?;
@@ -401,10 +395,10 @@ pub fn audit_page_tables_strict<S: PageFrameSink>(
                 if (e2 & PTE_HUGE) != 0 {
                     let va = canonical_va(i4, i3, i2, 0);
                     // 2 MiB huge pages are permitted ONLY for higher-half supervisor NX mappings.
-                    if va < HIGHER_HALF_MIN
+                    if va < KERN_HIGHER_HALF_MIN
                         || (e2 & PTE_NX) == 0
                         || (e2 & PTE_USER) != 0
-                        || (e2 & PTE_HUGE_2M_RESERVED_BITS) != 0
+                        || (e2 & ABI_HUGE_2M_RESERVED_MASK) != 0
                         || (stack_guard_vaddr != 0
                             && stack_guard_vaddr >= va
                             && stack_guard_vaddr < va.saturating_add(HUGE_PAGE_2M_BYTES))
@@ -419,7 +413,7 @@ pub fn audit_page_tables_strict<S: PageFrameSink>(
                     }
                     continue;
                 }
-                let pt_phys = e2 & PTE_ADDR_MASK;
+                let pt_phys = e2 & ABI_PAGE_FRAME_MASK_52;
                 summary.tables_walked += 1;
                 for i1 in 0..512usize {
                     let e1 = sink.read_entry(pt_phys, i1)?;
@@ -430,7 +424,7 @@ pub fn audit_page_tables_strict<S: PageFrameSink>(
                     let (writable, nx) = ((e1 & PTE_WRITE) != 0, (e1 & PTE_NX) != 0);
                     if va == 0
                         || (writable && !nx)
-                        || (va >= HIGHER_HALF_MIN && (e1 & PTE_USER) != 0)
+                        || (va >= KERN_HIGHER_HALF_MIN && (e1 & PTE_USER) != 0)
                     {
                         return Err(KernelErrorCode::PermissionDenied);
                     }

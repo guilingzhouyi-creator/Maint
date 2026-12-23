@@ -278,6 +278,21 @@ impl<const MAX_THREADS: usize> ThreadArena<MAX_THREADS> {
         }
     }
 
+    /// Transition a live thread slot by index through `THREAD_FSM` (used by `ThreadController`).
+    #[inline]
+    pub fn transition_slot(
+        &mut self,
+        tcb_idx: usize,
+        next_state: ThreadState,
+    ) -> Result<ThreadState, KernelErrorCode> {
+        if tcb_idx >= MAX_THREADS || !self.live_bits.contains(tcb_idx) {
+            return Err(KernelErrorCode::SlotNotFound);
+        }
+        let next = THREAD_FSM.transition(self.hot[tcb_idx].state, next_state as u8)?;
+        self.hot[tcb_idx].state = next;
+        Ok(next_state)
+    }
+
     /// Enter deferred QSBR drain (`* -> Draining`) recording `retire_epoch`.
     pub fn begin_drain(
         &mut self,

@@ -4,13 +4,11 @@
 //! provides capability-scoped discovery & prefix completion, and enforces wire parameter bounds.
 
 use os_abi::bitset_pool::SlotMask64;
-use os_abi::constants::{IDL_PARAM_HAS_BOUNDS, IDL_PARAM_REQUIRED};
 use os_abi::error::KernelErrorCode;
-use os_abi::idl::{IdlFieldValue, IdlMessageHeader, IdlOpContract, IdlWireReader};
+use os_abi::idl::IdlOpContract;
 use os_abi::name_index::{
     NameBucketIndex128, inline_prefix4, inline_prefix8, inline_prefix8_mask, prefix4_bucket,
 };
-use os_abi::native_bus::NativeCapRef;
 
 use crate::core_services::register_core_domain_services;
 
@@ -28,6 +26,9 @@ pub struct IdlSchemaRegistry<const CAP: usize = 32> {
     hot_domain: [u16; CAP],
     hot_op_id: [u32; CAP],
     prefix4_buckets: [u64; 64],
+    bucket_uniform_p8: [u64; 64],
+    tier_masks: [u64; 3],
+    all_rights_or: u32,
     occupied: SlotMask64<CAP>,
     name_index: NameBucketIndex128,
     registry_epoch: u64,
@@ -50,6 +51,9 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         hot_domain: [0; CAP],
         hot_op_id: [0; CAP],
         prefix4_buckets: [0; 64],
+        bucket_uniform_p8: [0; 64],
+        tier_masks: [0; 3],
+        all_rights_or: 0,
         occupied: SlotMask64::new(),
         name_index: NameBucketIndex128::ZERO,
         registry_epoch: 0,
@@ -60,6 +64,9 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
     pub fn init_zeroed(&mut self) {
         self.hot_tier.fill(u8::MAX);
         self.prefix4_buckets.fill(0);
+        self.bucket_uniform_p8.fill(0);
+        self.tier_masks = [0; 3];
+        self.all_rights_or = 0;
         self.name_index.clear();
         self.registry_epoch = 1;
     }
@@ -74,21 +81,42 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         }
     }
 
-    fn index_prefix4(&mut self, slot: usize, name: &[u8]) {
+    fn index_slot_meta(&mut self, slot: usize, name: &[u8], tier: u8, rights: u32) {
+        let bit = 1u64 << slot;
+        self.all_rights_or |= rights;
+        let t_min = usize::from(tier).min(2);
+        for mask in &mut self.tier_masks[t_min..] {
+            *mask |= bit;
+        }
         if name.len() >= 4 {
-            self.prefix4_buckets[prefix4_bucket(inline_prefix4(name))] |= 1u64 << slot;
+            let b = prefix4_bucket(inline_prefix4(name));
+            let p8 = if name.len() >= 8 {
+                inline_prefix8(name)
+            } else {
+                u64::MAX
+            };
+            if self.prefix4_buckets[b] == 0 {
+                self.bucket_uniform_p8[b] = p8;
+            } else if self.bucket_uniform_p8[b] != p8 {
+                self.bucket_uniform_p8[b] = u64::MAX;
+            }
+            self.prefix4_buckets[b] |= bit;
         }
     }
 
     fn rebuild_name_index(&mut self) {
         self.name_index.clear();
         self.prefix4_buckets.fill(0);
+        self.bucket_uniform_p8.fill(0);
+        self.tier_masks = [0; 3];
+        self.all_rights_or = 0;
         for i in self.occupied.iter() {
             if let Some(slot) = &self.slots[i] {
                 let len = usize::from(slot.name_len).min(slot.name.len());
-                let name_copy = slot.name;
+                let (name_copy, tier, rights) =
+                    (slot.name, slot.required_tier, slot.required_cap_rights);
                 self.name_index.insert(i, &name_copy[..len]);
-                self.index_prefix4(i, &name_copy[..len]);
+                self.index_slot_meta(i, &name_copy[..len], tier, rights);
             }
         }
     }
@@ -156,7 +184,12 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         self.hot_op_id[free] = contract.operation_id;
         let name_len = usize::from(contract.name_len).min(contract.name.len());
         self.name_index.insert(free, &contract.name[..name_len]);
-        self.index_prefix4(free, &contract.name[..name_len]);
+        self.index_slot_meta(
+            free,
+            &contract.name[..name_len],
+            contract.required_tier,
+            contract.required_cap_rights,
+        );
         self.slots[free] = Some(*contract);
         self.registry_epoch = self.registry_epoch.saturating_add(1);
         Ok(free)
@@ -192,6 +225,9 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
                 };
                 Self::verify_upgrade_monotonic(old, &contract)?;
                 let name_changed = old.name_bytes() != contract.name_bytes();
+                let meta_changed = name_changed
+                    || old.required_tier != contract.required_tier
+                    || old.required_cap_rights != contract.required_cap_rights;
                 if name_changed && self.lookup_by_name(contract.name_str()).is_some() {
                     return Err(KernelErrorCode::ProviderConflict);
                 }
@@ -200,7 +236,7 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
                 self.hot_name_len[i] = contract.name_len;
                 self.hot_rights[i] = contract.required_cap_rights;
                 self.slots[i] = Some(contract);
-                if name_changed {
+                if meta_changed {
                     self.rebuild_name_index();
                 }
                 self.registry_epoch = self.registry_epoch.saturating_add(1);
@@ -282,8 +318,6 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         }
     }
 
-    /// O(1) prefix-bucketed hot-SoA prefilter returning the bitmask of occupied slots whose
-    /// inline 8-byte prefix, name length, tier, and capability rights satisfy the query.
     #[inline]
     fn scoped_match_mask(
         &self,
@@ -291,9 +325,26 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         held_rights_mask: u32,
         pbytes: &[u8],
     ) -> u64 {
-        let mut cand = self.occupied.raw();
+        let tier_mask = self.tier_masks[usize::from(principal_max_tier).min(2)];
+        let all_rights = (held_rights_mask & self.all_rights_or) == self.all_rights_or;
+        let mut cand = self.occupied.raw() & tier_mask;
         if pbytes.len() >= 4 {
-            cand &= self.prefix4_buckets[prefix4_bucket(inline_prefix4(pbytes))];
+            let b = prefix4_bucket(inline_prefix4(pbytes));
+            cand &= self.prefix4_buckets[b];
+            if cand == 0 {
+                return 0;
+            }
+            if all_rights && pbytes.len() <= 8 {
+                let up8 = self.bucket_uniform_p8[b];
+                if up8 != u64::MAX {
+                    let pmask = inline_prefix8_mask(pbytes.len());
+                    return if (up8 & pmask) == (inline_prefix8(pbytes) & pmask) {
+                        cand
+                    } else {
+                        0
+                    };
+                }
+            }
         }
         if cand == 0 {
             return 0;
@@ -307,8 +358,7 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
             cand &= cand - 1;
             if (self.hot_prefix8[i] & pmask) == pval
                 && self.hot_name_len[i] >= min_len
-                && self.hot_tier[i] <= principal_max_tier
-                && (held_rights_mask & self.hot_rights[i]) == self.hot_rights[i]
+                && (all_rights || (held_rights_mask & self.hot_rights[i]) == self.hot_rights[i])
             {
                 hits |= 1u64 << i;
             }
@@ -361,14 +411,13 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
         if short_prefix && mask != 0 {
             let (start, count) = (mask.trailing_zeros() as usize, mask.count_ones() as usize);
             if count == 64 || (mask >> start) == (1u64 << count) - 1 {
-                let n = count.min(out.len());
-                for (dst, src) in out[..n].iter_mut().zip(&self.slots[start..]) {
+                let n = count.min(out.len()).min(CAP.saturating_sub(start));
+                for (dst, src) in out[..n].iter_mut().zip(&self.slots[start..start + n]) {
                     if let Some(c) = src {
                         *dst = *c;
-                        matched += 1;
                     }
                 }
-                return matched;
+                return n;
             }
         }
         while mask != 0 && matched < out.len() {
@@ -382,65 +431,5 @@ impl<const CAP: usize> IdlSchemaRegistry<CAP> {
             }
         }
         matched
-    }
-
-    /// Validate an incoming binary IDL wire call against its registered [`IdlOpContract`]:
-    /// checks schema fingerprint, unknown fields, duplicate fields, type match, bounds, and required params.
-    pub fn validate_wire_call(
-        &self,
-        header: &IdlMessageHeader,
-        payload: &[u8],
-        handles: &[NativeCapRef],
-    ) -> Result<&IdlOpContract, KernelErrorCode> {
-        let contract = self
-            .lookup_by_id(header.domain_id, header.operation_id)
-            .ok_or(KernelErrorCode::ToolNotFound)?;
-        if header.schema_fingerprint != contract.schema_fingerprint() {
-            return Err(KernelErrorCode::StalePolicyEpoch);
-        }
-        let mut reader = IdlWireReader::new(header, payload, handles)?;
-        let params = contract.active_params();
-        let mut seen_mask = 0u16;
-        while let Some(field) = reader.next_field()? {
-            let Some((p_idx, spec)) = params
-                .iter()
-                .enumerate()
-                .find(|(_, p)| p.field_id == field.field_id)
-            else {
-                return Err(KernelErrorCode::InvalidField);
-            };
-            let bit = 1u16 << p_idx;
-            if (seen_mask & bit) != 0 {
-                return Err(KernelErrorCode::InvalidRequest);
-            }
-            seen_mask |= bit;
-            if field.prim_type != spec.prim_type {
-                return Err(KernelErrorCode::InvalidField);
-            }
-            if (spec.param_flags & IDL_PARAM_HAS_BOUNDS) != 0 {
-                let numeric = match field.value {
-                    IdlFieldValue::U64(v)
-                    | IdlFieldValue::DurationSecs(v)
-                    | IdlFieldValue::ByteSize(v) => Some(v),
-                    _ => None,
-                };
-                if let Some(v) = numeric
-                    && (v < spec.min_val || (spec.max_val != 0 && v > spec.max_val))
-                {
-                    return Err(KernelErrorCode::Overrun);
-                }
-            }
-            if let IdlFieldValue::Utf8(s) = field.value
-                && s.len() > usize::from(spec.max_inline_len)
-            {
-                return Err(KernelErrorCode::InvalidLength);
-            }
-        }
-        if params.iter().enumerate().any(|(i, s)| {
-            (s.param_flags & IDL_PARAM_REQUIRED) != 0 && (seen_mask & (1u16 << i)) == 0
-        }) {
-            return Err(KernelErrorCode::InvalidField);
-        }
-        Ok(contract)
     }
 }

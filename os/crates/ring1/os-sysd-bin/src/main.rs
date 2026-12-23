@@ -24,6 +24,7 @@ fn main() {
     let mut state = os_sysd_bin::SysdRuntimeState::new();
     assert!(state.init_default().is_ok());
     let mut reply = os_abi::ConsoleIpcReply::empty();
+    let mut typed_table = os_abi::ConsoleTypedTableReply::empty();
     let req = os_abi::ConsoleIpcRequest {
         req_seq: 1,
         domain_id: os_abi::constants::DOMAIN_CONSOLE,
@@ -39,12 +40,15 @@ fn main() {
         session_rights_mask: os_abi::constants::KERN_CAP_RIGHT_ALL,
         ..os_abi::operation_abi::AuthenticatedPeer::default()
     };
-    let _ = state.handle_non_t2_request(
+    let _ = state.dispatch_request(
         &req,
         peer,
-        os_abi::ConsoleLiveTelemetry::default(),
+        os_abi::fast_status::KernelFastStatusSnapshot::EMPTY,
         10,
+        &[],
+        &mut typed_table,
         &mut reply,
     );
-    assert!(reply.chunk_count >= 1);
+    assert!(typed_table.validate(1).is_ok());
+    assert!(typed_table.table.row_count >= 1);
 }

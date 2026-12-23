@@ -4,10 +4,10 @@
 //! (`Shift/Ctrl/Alt/CapsLock`), and emits focus-generation-stamped [`KeyEvent`] frames.
 
 use os_abi::constants::{
-    KEY_CAPSLOCK, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_HOME, KEY_LALT, KEY_LCTRL,
-    KEY_LEFT, KEY_LSHIFT, KEY_MOD_ALT, KEY_MOD_CAPS, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_PGDN,
-    KEY_PGUP, KEY_RIGHT, KEY_RSHIFT, KEY_TAB, KEY_UP,
+    KEY_CAPSLOCK, KEY_ENTER, KEY_LALT, KEY_LCTRL, KEY_LSHIFT, KEY_MOD_ALT, KEY_MOD_CAPS,
+    KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_RSHIFT, KEY_TAB,
 };
+use os_abi::input::ps2_emergency::ps2_e0_scancode_to_keycode;
 use os_abi::input_abi::{KeyAction, KeyCode, KeyEvent, KeyModifiers, ps2_set1_to_ascii};
 
 /// Raw VirtIO 1.2 `virtio_input_event` wire record (8 B, `EV_KEY = 1`).
@@ -23,18 +23,11 @@ const VIRTIO_EV_KEY: u16 = 1;
 
 const fn build_e0_keycode_lut() -> [u16; 128] {
     let mut lut = [0u16; 128];
-    lut[0x47] = KEY_HOME;
-    lut[0x48] = KEY_UP;
-    lut[0x49] = KEY_PGUP;
-    lut[0x4B] = KEY_LEFT;
-    lut[0x4D] = KEY_RIGHT;
-    lut[0x4F] = KEY_END;
-    lut[0x50] = KEY_DOWN;
-    lut[0x51] = KEY_PGDN;
-    lut[0x53] = KEY_DELETE;
-    lut[0x1C] = KEY_ENTER;
-    lut[0x1D] = KEY_LCTRL;
-    lut[0x38] = KEY_LALT;
+    let mut code = 0usize;
+    while code < 128 {
+        lut[code] = ps2_e0_scancode_to_keycode(code as u8);
+        code += 1;
+    }
     lut
 }
 

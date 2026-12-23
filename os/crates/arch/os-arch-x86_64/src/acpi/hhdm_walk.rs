@@ -11,7 +11,7 @@ use os_abi::constants::{
 };
 
 use super::firmware::{FadtInfo, HpetInfo, parse_fadt, parse_hpet};
-use super::tables::{DmarDrhdUnit, DmarInfo, McfgSegment, parse_dmar, parse_madt, parse_mcfg};
+use super::tables::{DmarInfo, McfgSegment, parse_dmar, parse_madt, parse_mcfg};
 
 const MAX_ACPI_TABLE_BYTES: usize = 4096;
 const MAX_XSDT_BYTES: usize = 1024;
@@ -252,8 +252,50 @@ pub unsafe fn discover_acpi_tables_hhdm(
     discover_acpi_tables(&reader, rsdp_phys)
 }
 
+/// Minimal Ring 0 boot ACPI summary (`~136 B`, zero `DmarInfo::scopes[32]` / FADT / HPET copies).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootAcpiSummary {
+    pub rsdp_valid: bool,
+    pub xsdt_valid: bool,
+    pub tables_verified: u16,
+    pub lapic_phys_base: u64,
+    pub lapic_ids: [u32; 8],
+    pub lapic_count: u16,
+    pub mcfg_segments: [McfgSegment; 4],
+    pub mcfg_count: u8,
+    pub dmar_present: bool,
+    pub dmar_unit_count: u8,
+    pub dmar_unit0_base: u64,
+    pub srat_present: bool,
+}
+
+impl BootAcpiSummary {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            rsdp_valid: false,
+            xsdt_valid: false,
+            tables_verified: 0,
+            lapic_phys_base: 0,
+            lapic_ids: [0; 8],
+            lapic_count: 0,
+            mcfg_segments: [McfgSegment {
+                ecam_base_phys: 0,
+                segment_group: 0,
+                start_bus: 0,
+                end_bus: 0,
+            }; 4],
+            mcfg_count: 0,
+            dmar_present: false,
+            dmar_unit_count: 0,
+            dmar_unit0_base: 0,
+            srat_present: false,
+        }
+    }
+}
+
 #[cold]
-fn parse_boot_sdt_inplace(report: &mut AcpiDiscoveryReport, raw: &[u8]) {
+fn parse_boot_sdt_inplace(report: &mut BootAcpiSummary, raw: &[u8]) {
     if raw.len() < ACPI_SDT_HEADER_BYTES {
         return;
     }
@@ -279,7 +321,6 @@ fn parse_boot_sdt_inplace(report: &mut AcpiDiscoveryReport, raw: &[u8]) {
             } else if ty == 9 && rl >= 16 && (read_u32_le(raw, off + 8) & 1) != 0 && cnt < 8 {
                 report.lapic_ids[cnt] = read_u32_le(raw, off + 4);
                 cnt += 1;
-                report.x2apic_present = true;
             }
             off += rl;
         }
@@ -287,53 +328,49 @@ fn parse_boot_sdt_inplace(report: &mut AcpiDiscoveryReport, raw: &[u8]) {
         true
     } else if sig == *ACPI_SIG_MCFG && raw.len() >= ACPI_SDT_HEADER_BYTES + 8 {
         let mut off = ACPI_SDT_HEADER_BYTES + 8;
-        while off + 16 <= raw.len() && report.mcfg_count < report.mcfg_segments.len() {
+        let mut cnt = usize::from(report.mcfg_count);
+        while off + 16 <= raw.len() && cnt < report.mcfg_segments.len() {
             let base = read_u64_le(raw, off);
             let sb = raw[off + 10];
             let eb = raw[off + 11];
             if base == 0 || eb < sb {
                 return;
             }
-            report.mcfg_segments[report.mcfg_count] = McfgSegment {
+            report.mcfg_segments[cnt] = McfgSegment {
                 ecam_base_phys: base,
                 segment_group: read_u16_le(raw, off + 8),
                 start_bus: sb,
                 end_bus: eb,
             };
-            report.mcfg_count += 1;
+            cnt += 1;
             off += 16;
         }
+        report.mcfg_count = cnt as u8;
         true
     } else if sig == *ACPI_SIG_DMAR && raw.len() >= ACPI_SDT_HEADER_BYTES + 12 {
-        let mut dmar = DmarInfo {
-            host_addr_width_bits: raw[ACPI_SDT_HEADER_BYTES].saturating_add(1),
-            flags: raw[ACPI_SDT_HEADER_BYTES + 1],
-            units: [DmarDrhdUnit::default(); 8],
-            unit_count: 0,
-        };
         let mut off = ACPI_SDT_HEADER_BYTES + 12;
+        let mut units = 0u8;
+        let mut unit0_base = 0u64;
         while off + 4 <= raw.len() {
-            let ty = read_u16_le(raw, off);
-            let rl = usize::from(read_u16_le(raw, off + 2));
-            if rl < 4 || off + rl > raw.len() {
+            let rlen = usize::from(read_u16_le(raw, off + 2));
+            if rlen < 4 || off + rlen > raw.len() {
                 return;
             }
-            if ty == 0 && rl >= 16 && dmar.unit_count < 8 {
-                let reg = read_u64_le(raw, off + 8);
-                if reg == 0 || !reg.is_multiple_of(4096) {
+            if read_u16_le(raw, off) == 0 && rlen >= 16 && units < 8 {
+                let base = read_u64_le(raw, off + 8);
+                if base == 0 || !base.is_multiple_of(4096) {
                     return;
                 }
-                dmar.units[dmar.unit_count] = DmarDrhdUnit {
-                    flags: raw[off + 4],
-                    segment: read_u16_le(raw, off + 6),
-                    register_base_phys: reg,
-                };
-                dmar.unit_count += 1;
+                if units == 0 {
+                    unit0_base = base;
+                }
+                units += 1;
             }
-            off += rl;
+            off += rlen;
         }
         report.dmar_present = true;
-        report.dmar_info = Some(dmar);
+        report.dmar_unit_count = units;
+        report.dmar_unit0_base = unit0_base;
         true
     } else if sig == *ACPI_SIG_SRAT {
         report.srat_present = true;
@@ -347,7 +384,7 @@ fn parse_boot_sdt_inplace(report: &mut AcpiDiscoveryReport, raw: &[u8]) {
 }
 
 /// Compact zero-copy Ring 0 boot HHDM walker parsing `MADT`, `MCFG`, `DMAR`, and `SRAT`
-/// directly into `AcpiDiscoveryReport` (zero intermediate `MadtInfo` / 5 KiB stack copies).
+/// directly into [`BootAcpiSummary`] (zero `DmarInfo` / 5 KiB stack copies).
 ///
 /// # Safety
 /// Caller guarantees `[hhdm_offset + 4096, hhdm_offset + max_phys_excl)` is HHDM-mapped readable.
@@ -359,8 +396,8 @@ pub unsafe fn discover_acpi_boot_tables_hhdm(
     rsdp_phys: u64,
     hhdm_offset: u64,
     max_phys_excl: u64,
-) -> AcpiDiscoveryReport {
-    let mut report = AcpiDiscoveryReport::empty();
+) -> BootAcpiSummary {
+    let mut report = BootAcpiSummary::empty();
     // SAFETY: Caller guarantees HHDM mapping over `[4096, max_phys_excl)`.
     let reader = unsafe { HhdmPhysReader::new(hhdm_offset, max_phys_excl) };
     let Some(rsdp) = reader.slice(rsdp_phys, 36) else {
@@ -374,7 +411,7 @@ pub unsafe fn discover_acpi_boot_tables_hhdm(
         return report;
     };
     let xsdt_len = read_u32_le(xsdt_hdr, 4) as usize;
-    if !(ACPI_SDT_HEADER_BYTES..=MAX_XSDT_BYTES).contains(&xsdt_len) {
+    if xsdt_len.wrapping_sub(ACPI_SDT_HEADER_BYTES) > (MAX_XSDT_BYTES - ACPI_SDT_HEADER_BYTES) {
         return report;
     }
     let Some(xsdt) = reader.slice(xsdt_phys, xsdt_len) else {
@@ -393,7 +430,8 @@ pub unsafe fn discover_acpi_boot_tables_hhdm(
             continue;
         };
         let len = read_u32_le(hdr, 4) as usize;
-        if !(ACPI_SDT_HEADER_BYTES..=MAX_ACPI_TABLE_BYTES).contains(&len) {
+        if len.wrapping_sub(ACPI_SDT_HEADER_BYTES) > (MAX_ACPI_TABLE_BYTES - ACPI_SDT_HEADER_BYTES)
+        {
             continue;
         }
         if let Some(raw) = reader.slice(entry_phys, len) {

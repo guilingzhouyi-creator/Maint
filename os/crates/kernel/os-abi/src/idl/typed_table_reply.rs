@@ -9,16 +9,24 @@ use crate::idl::{IdlCell, IdlResultTable};
 use crate::operation_abi::{DataFreshness, ProcessRealm};
 use crate::stream_abi::StreamOriginBadge;
 
+use crate::utf8::{floor_char_boundary, str_from_fixed};
+
 /// Magic identifying a sealed [`ConsoleTypedTableReply`] (`"TBL2"`).
 pub const ABI_TYPED_TABLE_REPLY_MAGIC: u32 = 0x5442_4C32;
 
-/// `ConsoleIpcReply::reply_kind` value indicating legacy/text `chunks[..chunk_count]` stream.
-pub const REPLY_KIND_STREAM_CHUNKS: u8 = 0;
-/// `ConsoleIpcReply::reply_kind` value indicating single-CRC32C structured [`ConsoleTypedTableReply`].
-pub const REPLY_KIND_TYPED_TABLE: u8 = 1;
+/// Maximum UTF-8 byte capacity for single-line notice/error replies in [`ConsoleTypedTableReply`].
+pub const TYPED_TABLE_NOTICE_MAX_BYTES: usize = 128;
 
-/// Single-CRC32C typed table reply written by Ring 1 into Domain D (`KERN_CONSOLE_SHM_TYPED_TABLE_OFF`)
-/// and read directly by Ring 2 (`R1:RW, R2:RO`) without ASCII formatting or per-row stream chunking.
+/// Machine confirmation flag: non-preview action committed cleanly (replaces text substring parsing).
+pub const REPLY_FLAG_ACTION_COMMITTED: u32 = 1 << 4;
+/// Structured table/pagination flag: rows were truncated at page/table capacity.
+pub const REPLY_FLAG_TRUNCATED: u32 = 1 << 5;
+/// Structured pagination flag: additional catalog pages follow the returned page cursor.
+pub const REPLY_FLAG_HAS_MORE_PAGES: u32 = 1 << 6;
+
+/// Single authoritative Ring 1 -> Ring 2 reply written into Domain D
+/// (`KERN_CONSOLE_SHM_TYPED_TABLE_OFF`) and read directly by Ring 2 (`R1:RW, R2:RO`) with
+/// ONE CRC32C pass (covers structured `table` OR single-line `notice`/error replies).
 #[repr(C, align(64))]
 #[derive(Debug, Clone)]
 pub struct ConsoleTypedTableReply {
@@ -28,12 +36,15 @@ pub struct ConsoleTypedTableReply {
     pub req_seq: u32,
     pub domain_id: u16,
     pub freshness: u8,
-    pub reserved0: u8,
+    pub notice_len: u8,
     pub render_epoch: u32,
     pub flags: u32,
     pub origin_badge: StreamOriginBadge,
-    pub table: IdlResultTable,
+    pub receipt_id: u64,
+    pub notice: [u8; TYPED_TABLE_NOTICE_MAX_BYTES],
+    pub reserved0: u32,
     pub crc32c: u32,
+    pub table: IdlResultTable,
 }
 
 impl Default for ConsoleTypedTableReply {
@@ -52,7 +63,7 @@ impl ConsoleTypedTableReply {
             req_seq: 0,
             domain_id: 0,
             freshness: DataFreshness::Unavailable as u8,
-            reserved0: 0,
+            notice_len: 0,
             render_epoch: 1,
             flags: 0,
             origin_badge: StreamOriginBadge {
@@ -61,8 +72,11 @@ impl ConsoleTypedTableReply {
                 freshness: 0,
                 job_id: 0,
             },
-            table: IdlResultTable::new(""),
+            receipt_id: 0,
+            notice: [0; TYPED_TABLE_NOTICE_MAX_BYTES],
+            reserved0: 0,
             crc32c: 0,
+            table: IdlResultTable::new(""),
         }
     }
 
@@ -82,13 +96,39 @@ impl ConsoleTypedTableReply {
         self.req_seq = req_seq;
         self.domain_id = domain_id;
         self.freshness = freshness as u8;
-        self.reserved0 = 0;
+        self.notice_len = 0;
         self.render_epoch = render_epoch;
         self.flags = flags;
         self.origin_badge =
             StreamOriginBadge::new(domain_id, ProcessRealm::GovernanceControl, freshness, 0);
+        self.receipt_id = 0;
+        self.reserved0 = 0;
         self.table.reset_with_title_bytes(b"");
         self.crc32c = 0;
+    }
+
+    /// Populate bounded UTF-8 single-line notice/error text (clears any previous table rows).
+    #[inline]
+    pub fn set_notice_bytes(&mut self, bytes: &[u8]) {
+        let len = floor_char_boundary(bytes, self.notice.len());
+        self.notice[..len].copy_from_slice(&bytes[..len]);
+        self.notice_len = len as u8;
+        self.table.reset_with_title_bytes(b"");
+    }
+
+    /// Active notice byte slice (`&[]` for structured table replies).
+    #[inline]
+    #[must_use]
+    pub fn notice_bytes(&self) -> &[u8] {
+        let end = usize::from(self.notice_len).min(self.notice.len());
+        &self.notice[..end]
+    }
+
+    /// Active UTF-8 notice string (`""` for structured table replies).
+    #[inline]
+    #[must_use]
+    pub fn notice_str(&self) -> &str {
+        str_from_fixed(&self.notice, usize::from(self.notice_len))
     }
 
     fn compute_crc(&self) -> u32 {
@@ -99,20 +139,28 @@ impl ConsoleTypedTableReply {
             self.req_seq,
             u32::from(self.domain_id)
                 | (u32::from(self.freshness) << 16)
-                | (u32::from(self.reserved0) << 24),
+                | (u32::from(self.notice_len) << 24),
             self.render_epoch,
             self.flags,
             u32::from(self.origin_badge.origin_domain_id)
                 | (u32::from(self.origin_badge.origin_realm) << 16)
                 | (u32::from(self.origin_badge.freshness) << 24),
             self.origin_badge.job_id,
+            self.receipt_id as u32,
+            (self.receipt_id >> 32) as u32,
+            self.reserved0,
             u32::from(self.table.col_count)
                 | (u32::from(self.table.row_count) << 8)
                 | (u32::from(self.table.truncated) << 16)
                 | (u32::from(self.table.title_len) << 24),
         ];
         h.write_u32_words(&hdr);
-        h.write_bytes(self.table.title_bytes());
+        if self.notice_len > 0 {
+            h.write_bytes(self.notice_bytes());
+        }
+        if self.table.title_len > 0 {
+            h.write_bytes(self.table.title_bytes());
+        }
         for col in self.table.columns() {
             h.write_bytes(&[col.title_len, col.min_width]);
             h.write_bytes(col.title_bytes());

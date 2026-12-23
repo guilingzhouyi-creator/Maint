@@ -89,7 +89,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         let mut left = [0u8; 112];
         let mut p = copy_ascii_at(&mut left, 0, " GateOS 0.1.0 | ep:");
         p = write_u64_dec(&mut left, p, epoch);
-        p = copy_ascii_at(&mut left, p, " | mem:");
+        p = copy_ascii_at(&mut left, p, " | commit:");
         let used_bytes = snap
             .mem_committed_pages
             .saturating_mul(ABI_PAGE_BYTES as u64);
@@ -101,10 +101,10 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         }
         p = copy_ascii_at(&mut left, p, " | procs:");
         p = write_u64_dec(&mut left, p, u64::from(snap.active_procs));
-        p = copy_ascii_at(&mut left, p, " | cpus:");
+        p = copy_ascii_at(&mut left, p, " | cpu:");
         p = write_u64_dec(&mut left, p, u64::from(snap.online_cpus.max(1)));
         if snap.disks_online > 0 {
-            p = copy_ascii_at(&mut left, p, " | disks:");
+            p = copy_ascii_at(&mut left, p, " | dsk:");
             p = write_u64_dec(&mut left, p, u64::from(snap.disks_online));
         }
         let left_s = str_from_fixed(&left, p);
@@ -146,15 +146,6 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.last_cmd_ok = exit_code == 0;
         self.finish_active_job(exit_code);
         self.advance_to_new_prompt();
-    }
-
-    pub(crate) fn reject_parse_err(&mut self, err: ConsoleParseError) -> ConsoleLoopEvent {
-        self.fold_prompt_transient(false);
-        self.draft.clear();
-        self.last_cmd_ok = false;
-        self.render_parse_err(err);
-        self.advance_to_new_prompt();
-        ConsoleLoopEvent::ParseRejected(err)
     }
 
     /// Ingest one sealed Ring 1 streaming output chunk, enforcing frame pacing, origin badges,
@@ -358,16 +349,21 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
 
         let parsed_pipe = match parse_plan9_pipeline(line) {
             Ok(p) => p,
-            Err(err) => return self.reject_parse_err(err),
+            Err(err) => return self.reject_or_keep_missing_value(line, err),
         };
-        let source_line = line[..parsed_pipe.source_end].trim();
+        let raw_source = &line[..parsed_pipe.source_end];
+        let leading_ws = raw_source.len() - raw_source.trim_start().len();
+        let source_line = raw_source.trim();
 
         let Some(cat) = self.catalog.as_ref() else {
             return ConsoleLoopEvent::NoOp;
         };
         let mut inv = match parse_idl_command(source_line, cat, &mut self.wire_scratch) {
             Ok(inv) => inv,
-            Err(err) => return self.reject_parse_err(err),
+            Err(mut err) => {
+                err.offset = err.offset.saturating_add(leading_ws);
+                return self.reject_or_keep_missing_value(line, err);
+            }
         };
 
         self.active_req_seq = self.active_req_seq.saturating_add(1).max(1);

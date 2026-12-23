@@ -1,14 +1,6 @@
-//! Zero-copy shared-memory console telemetry & SPSC input ring layout (`#![no_std]`,
-//! `#![forbid(unsafe_code)]`, 128 B CRC32C-sealed `ConsoleLiveTelemetry`).
+//! Zero-copy shared-memory console IPC, dirty-batch, and SPSC input ring layout
+//! (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
-use crate::codec::Crc32cHasher;
-use crate::constants::{ABI_CONSOLE_PORTAL_MAGIC, ABI_VERSION};
-use crate::error::KernelErrorCode;
-
-const TELEM_MAGIC_CRC_SEED: u32 = Crc32cHasher::const_seed(&ABI_CONSOLE_PORTAL_MAGIC.to_le_bytes());
-
-/// Request flag: callee consumes fresh Ring 0 `ConsoleLiveTelemetry`.
-pub const CONSOLE_IPC_FLAG_NEEDS_TELEMETRY: u16 = 1 << 0;
 /// Request flag: zero-side-effect `Preview` mode (`IDL_MSG_FLAG_PREVIEW`, 0 writes).
 pub const CONSOLE_IPC_FLAG_PREVIEW: u16 = 1 << 1;
 /// Request flag: scoped `CancelRequested` on an explicit same-principal job/receipt (`Ctrl+C`).
@@ -17,8 +9,8 @@ pub const CONSOLE_IPC_FLAG_CANCEL_JOB: u16 = 1 << 2;
 pub const KERN_WAIT_FLAG_COMMIT_DIRTY: u64 = 1u64 << 63;
 
 pub use crate::typed_table_reply::{
-    ABI_TYPED_TABLE_REPLY_MAGIC, ConsoleTypedTableReply, REPLY_KIND_STREAM_CHUNKS,
-    REPLY_KIND_TYPED_TABLE,
+    ABI_TYPED_TABLE_REPLY_MAGIC, ConsoleTypedTableReply, REPLY_FLAG_ACTION_COMMITTED,
+    REPLY_FLAG_HAS_MORE_PAGES, REPLY_FLAG_TRUNCATED, TYPED_TABLE_NOTICE_MAX_BYTES,
 };
 
 /// Syscall completion op code returned by CPL3 console to exit back to Ring 0 cleanly.
@@ -29,53 +21,13 @@ pub const KERN_USER_EXIT_POWER_HALT: u64 = 2;
 pub const KERN_USER_EXIT_PORTAL_ERR: u64 = 3;
 pub const KERN_USER_EXIT_RING2_TERMINATED: u64 = 4;
 
-/// Wakeup reason returned to Ring 1 `SYSD.ELF` from `UserWaitNotify` on Dual-CPL3 IPC handoff.
+/// Wakeup reason returned to Ring 1 `SYSD.ELF` from `UserWaitNotify` on Multi-CPL3 IPC handoff.
 pub const SYSD_WAKE_IDLE_TICK: u64 = 0;
 pub const SYSD_WAKE_IDL_REQUEST: u64 = 1;
 pub const SYSD_WAKE_RING2_EXITED: u64 = 2;
 pub const SYSD_WAKE_RING2_FAULTED: u64 = 3;
 pub const SYSD_WAKE_WATCHDOG_TICK: u64 = 4;
 pub const SYSD_WAKE_DRIVER_FAULT: u64 = 5;
-
-/// Compact inline stream chunk (`64 B` header + `128 B` sanitized UTF-8 row line = `192 B`).
-#[repr(C, align(64))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConsoleStreamChunkInline {
-    pub header: crate::stream_abi::StreamChunkHeader,
-    pub payload: [u8; 128],
-}
-
-impl ConsoleStreamChunkInline {
-    #[must_use]
-    pub const fn empty() -> Self {
-        Self {
-            header: crate::stream_abi::StreamChunkHeader {
-                magic: 0,
-                abi_version: 0,
-                flags: 0,
-                stream_id: 0,
-                job_id: 0,
-                req_seq: 0,
-                chunk_seq: 0,
-                origin_domain_id: 0,
-                origin_realm: 0,
-                freshness: 0,
-                backpressure_mode: 0,
-                payload_len: 0,
-                row_offset: 0,
-                row_count: 0,
-                reserved0: 0,
-                dropped_chunks_total: 0,
-                render_epoch: 1,
-                reserved1: 0,
-                produced_tick: 0,
-                reserved2: 0,
-                crc32c: 0,
-            },
-            payload: [0; 128],
-        }
-    }
-}
 
 /// Strongly-typed Ring 2 -> Ring 1 request frame written at `KERN_CONSOLE_SHM_IDL_REQ_OFF`.
 #[repr(C, align(64))]
@@ -115,22 +67,24 @@ impl ConsoleIpcRequest {
     }
 }
 
-/// Strongly-typed Ring 1 -> Ring 2 streaming reply batch written at `KERN_CONSOLE_SHM_IPC_REPLY_OFF`.
+/// Compact 64 B Ring 1 -> Ring 2 reply completion header at `KERN_CONSOLE_SHM_IPC_REPLY_OFF`.
+///
+/// All structured table payloads and single-line notices/errors are carried exclusively in the
+/// single-CRC32C Domain D [`ConsoleTypedTableReply`] at `KERN_CONSOLE_SHM_TYPED_TABLE_OFF`.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConsoleIpcReply {
     pub req_seq: u32,
     pub status: u16,
-    pub chunk_count: u16,
+    pub reserved0: u16,
     pub freshness: u8,
     pub stream_complete: u8,
     pub approval_applied: u8,
-    pub reply_kind: u8,
+    pub reserved1: u8,
     pub render_epoch: u32,
     pub origin_badge: crate::stream_abi::StreamOriginBadge,
     /// Optional Ring 1 `OperationReceiptLedger` receipt ID correlated to the active Ring 2 job.
     pub receipt_id: u64,
-    pub chunks: [ConsoleStreamChunkInline; 16],
 }
 
 impl Default for ConsoleIpcReply {
@@ -140,16 +94,16 @@ impl Default for ConsoleIpcReply {
 }
 
 impl ConsoleIpcReply {
-    /// Reset only the 64 B reply header in-place (skips zeroing 3,072 B of `chunks` on every IPC).
+    /// Reset the 64 B reply header in-place.
     #[inline]
     pub fn reset_header(&mut self) {
         self.req_seq = 0;
         self.status = 0;
-        self.chunk_count = 0;
+        self.reserved0 = 0;
         self.freshness = crate::operation_abi::DataFreshness::Unavailable as u8;
         self.stream_complete = 1;
         self.approval_applied = 0;
-        self.reply_kind = REPLY_KIND_STREAM_CHUNKS;
+        self.reserved1 = 0;
         self.render_epoch = 1;
         self.origin_badge = ZERO_BADGE;
         self.receipt_id = 0;
@@ -160,15 +114,14 @@ impl ConsoleIpcReply {
         Self {
             req_seq: 0,
             status: 0,
-            chunk_count: 0,
+            reserved0: 0,
             freshness: crate::operation_abi::DataFreshness::Unavailable as u8,
             stream_complete: 1,
             approval_applied: 0,
-            reply_kind: REPLY_KIND_STREAM_CHUNKS,
+            reserved1: 0,
             render_epoch: 1,
             origin_badge: ZERO_BADGE,
             receipt_id: 0,
-            chunks: [const { ConsoleStreamChunkInline::empty() }; 16],
         }
     }
 }
@@ -248,19 +201,29 @@ pub const SHM_UPCALL_RING_BYTES: usize = SHM_UPCALL_RING_SLOTS_OFF
 const _: () = {
     use crate::constants::{
         CONSOLE_CATALOG_CAP, KERN_CONSOLE_SHM_CATALOG_OFF, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF,
-        KERN_CONSOLE_SHM_FAST_STATUS_OFF, KERN_CONSOLE_SHM_HEARTBEAT_OFF,
+        KERN_CONSOLE_SHM_FAST_STATUS_OFF, KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES,
+        KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF, KERN_CONSOLE_SHM_HEARTBEAT_OFF,
+        KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS, KERN_CONSOLE_SHM_HW_INVENTORY_OFF,
         KERN_CONSOLE_SHM_IDL_REQ_OFF, KERN_CONSOLE_SHM_INPUT_CONS_OFF,
         KERN_CONSOLE_SHM_INPUT_RING_OFF, KERN_CONSOLE_SHM_INPUT_SLOTS,
-        KERN_CONSOLE_SHM_IPC_REPLY_OFF, KERN_CONSOLE_SHM_LIVE_TELEM_OFF,
-        KERN_CONSOLE_SHM_LOCALE_BYTES, KERN_CONSOLE_SHM_LOCALE_OFF, KERN_CONSOLE_SHM_PEER_OFF,
-        KERN_CONSOLE_SHM_POINTER_CONS_OFF, KERN_CONSOLE_SHM_POINTER_RING_OFF,
-        KERN_CONSOLE_SHM_POINTER_SLOTS, KERN_CONSOLE_SHM_PROC_TABLE_OFF,
-        KERN_CONSOLE_SHM_RESCUE_DIAG_OFF, KERN_CONSOLE_SHM_STORAGE_WATCH_OFF,
+        KERN_CONSOLE_SHM_IPC_REPLY_OFF, KERN_CONSOLE_SHM_LOCALE_BYTES, KERN_CONSOLE_SHM_LOCALE_OFF,
+        KERN_CONSOLE_SHM_PEER_OFF, KERN_CONSOLE_SHM_POINTER_CONS_OFF,
+        KERN_CONSOLE_SHM_POINTER_RING_OFF, KERN_CONSOLE_SHM_POINTER_SLOTS,
+        KERN_CONSOLE_SHM_PROC_TABLE_OFF, KERN_CONSOLE_SHM_RESCUE_DIAG_OFF,
+        KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF, KERN_CONSOLE_SHM_STORAGE_WATCH_OFF,
         KERN_CONSOLE_SHM_SURFACE_OFF, KERN_CONSOLE_SHM_TYPED_TABLE_OFF,
         KERN_CONSOLE_SHM_UPCALL_RING_OFF,
     };
-    assert!(KERN_CONSOLE_SHM_FAST_STATUS_OFF + 64 <= KERN_CONSOLE_SHM_LIVE_TELEM_OFF);
-    assert!(KERN_CONSOLE_SHM_LIVE_TELEM_OFF + 128 <= KERN_CONSOLE_SHM_PROC_TABLE_OFF);
+    assert!(
+        KERN_CONSOLE_SHM_FAST_STATUS_OFF
+            + core::mem::size_of::<crate::fast_status::KernelFastStatus>()
+            <= KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF
+    );
+    assert!(
+        KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF
+            + core::mem::size_of::<crate::runtime_telemetry::KernelRuntimeTelemetry>()
+            <= KERN_CONSOLE_SHM_PROC_TABLE_OFF
+    );
     assert!(
         KERN_CONSOLE_SHM_PROC_TABLE_OFF
             + core::mem::size_of::<crate::proc_snapshot::KernelProcessTableSnapshot>()
@@ -269,6 +232,22 @@ const _: () = {
     assert!(
         KERN_CONSOLE_SHM_RESCUE_DIAG_OFF
             + core::mem::size_of::<crate::rescue_diag::RescueDiagnosticRing>()
+            <= KERN_CONSOLE_SHM_HW_INVENTORY_OFF
+    );
+    assert!(
+        KERN_CONSOLE_SHM_HW_INVENTORY_OFF
+            + core::mem::size_of::<
+                crate::hw_inventory_snapshot::HardwareInventorySnapshot<
+                    KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS,
+                >,
+            >()
+            <= KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF
+    );
+    assert!(
+        KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF
+            + core::mem::size_of::<
+                crate::firmware_abi::KernelFirmwareSnapshot<KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES>,
+            >()
             <= 4_096
     );
     assert!(
@@ -298,6 +277,7 @@ const _: () = {
         KERN_CONSOLE_SHM_IDL_REQ_OFF as usize == 16_384
             && core::mem::size_of::<ConsoleIpcRequest>() <= 4_096
     );
+    assert!(core::mem::size_of::<ConsoleIpcReply>() == 64);
     assert!(KERN_CONSOLE_SHM_IPC_REPLY_OFF == 20_480);
     assert!(
         KERN_CONSOLE_SHM_IPC_REPLY_OFF + core::mem::size_of::<ConsoleIpcReply>()
@@ -328,121 +308,3 @@ const _: () = {
 pub const SHM_INPUT_RING_PROD_HEAD_OFF: usize = 0;
 pub const SHM_INPUT_RING_CONS_TAIL_OFF: usize = 64;
 pub const SHM_INPUT_RING_SLOTS_OFF: usize = 128;
-
-/// 128-byte CRC32C-sealed live Ring 0 + Ring 1 telemetry snapshot written by Ring 0 into
-/// `portal.idl_rep_offset` on `IdlChannelCall` (zero hardcoded numbers in Ring 2).
-#[repr(C, align(64))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ConsoleLiveTelemetry {
-    pub magic: u32,
-    pub abi_version: u16,
-    pub active_procs: u16,
-    pub ticks_executed: u64,
-    pub runnable_rt: u16,
-    pub runnable_fair: u16,
-    pub active_timers: u16,
-    pub async_pending: u16,
-    pub direct_ipc_switches: u64,
-    pub async_completed: u64,
-    pub devices_discovered: u16,
-    pub devices_online: u16,
-    pub fw_nodes_verified: u16,
-    pub disks_online: u16,
-    pub mem_committed_pages: u64,
-    pub mem_total_pages: u64,
-    pub fb_width: u32,
-    pub fb_height: u32,
-    pub policy_epoch: u64,
-    pub pool_used_blocks: u64,
-    pub pool_total_blocks: u64,
-    pub last_op_id: u32,
-    pub last_status: u16,
-    pub theme_preset_id: u16,
-    /// Echoed caller request correlation sequence (rejects out-of-order/stale replies).
-    pub req_seq: u32,
-    /// Responding service domain ID (validated against caller request domain).
-    pub response_domain_id: u16,
-    /// Explicit provenance (`DataFreshness`: Live / BootSnapshot / Stale / Unavailable).
-    pub freshness: u8,
-    /// Bitmask of provider readiness flags for this snapshot.
-    pub provider_ready_flags: u8,
-    /// Monotonic kernel fact snapshot sequence (read-only replays never inflate activity).
-    pub snapshot_seq: u32,
-    /// Bitmask of domains actually attached and live in Ring 0/Ring 1.
-    pub attached_domains_mask: u32,
-    pub reserved0: u32,
-    pub crc32c: u32,
-}
-
-const _: () = {
-    assert!(core::mem::size_of::<ConsoleLiveTelemetry>() == 128);
-    assert!(core::mem::align_of::<ConsoleLiveTelemetry>() == 64);
-    assert!(core::mem::offset_of!(ConsoleLiveTelemetry, crc32c) == 124);
-};
-
-impl ConsoleLiveTelemetry {
-    #[inline]
-    const fn compute_crc_with_valid_magic(&self) -> u32 {
-        let words = [
-            (self.abi_version as u32) | ((self.active_procs as u32) << 16),
-            self.ticks_executed as u32,
-            (self.ticks_executed >> 32) as u32,
-            (self.runnable_rt as u32) | ((self.runnable_fair as u32) << 16),
-            (self.active_timers as u32) | ((self.async_pending as u32) << 16),
-            self.direct_ipc_switches as u32,
-            (self.direct_ipc_switches >> 32) as u32,
-            self.async_completed as u32,
-            (self.async_completed >> 32) as u32,
-            (self.devices_discovered as u32) | ((self.devices_online as u32) << 16),
-            (self.fw_nodes_verified as u32) | ((self.disks_online as u32) << 16),
-            self.mem_committed_pages as u32,
-            (self.mem_committed_pages >> 32) as u32,
-            self.mem_total_pages as u32,
-            (self.mem_total_pages >> 32) as u32,
-            self.fb_width,
-            self.fb_height,
-            self.policy_epoch as u32,
-            (self.policy_epoch >> 32) as u32,
-            self.pool_used_blocks as u32,
-            (self.pool_used_blocks >> 32) as u32,
-            self.pool_total_blocks as u32,
-            (self.pool_total_blocks >> 32) as u32,
-            self.last_op_id,
-            (self.last_status as u32) | ((self.theme_preset_id as u32) << 16),
-            self.req_seq,
-            (self.response_domain_id as u32)
-                | ((self.freshness as u32) << 16)
-                | ((self.provider_ready_flags as u32) << 24),
-            self.snapshot_seq,
-            self.attached_domains_mask,
-            self.reserved0,
-        ];
-        let mut h = Crc32cHasher::from_raw_seed(TELEM_MAGIC_CRC_SEED);
-        h.write_u32_words(&words);
-        h.finish()
-    }
-
-    #[must_use]
-    pub const fn seal(mut self) -> Self {
-        self.magic = ABI_CONSOLE_PORTAL_MAGIC;
-        self.abi_version = ABI_VERSION;
-        self.crc32c = self.compute_crc_with_valid_magic();
-        self
-    }
-
-    pub fn validate(&self) -> Result<(), KernelErrorCode> {
-        if self.magic != ABI_CONSOLE_PORTAL_MAGIC {
-            return Err(KernelErrorCode::InvalidMagic);
-        }
-        if self.abi_version != ABI_VERSION {
-            return Err(KernelErrorCode::UnsupportedVersion);
-        }
-        if self.reserved0 != 0 {
-            return Err(KernelErrorCode::ReservedNonZero);
-        }
-        if self.compute_crc_with_valid_magic() != self.crc32c {
-            return Err(KernelErrorCode::InvalidCrc);
-        }
-        Ok(())
-    }
-}

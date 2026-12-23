@@ -9,7 +9,14 @@ use os_abi::storage_fs_abi::{StorageEntryKind, StorageWatchKind};
 use os_svc_bus::{HandlerContext, QueryContext, ServiceDispatchOutcome};
 
 use crate::boot::services::open_wire_reader;
+use crate::providers::telemetry::{DOM_STORAGE, push_kv_row};
 use crate::storage::state::{PendingBlkOp, SysdStorageState};
+
+const OBJ_READ_COLS: [IdlColumnDesc; 3] = [
+    IdlColumnDesc::new("FIELD", 16),
+    IdlColumnDesc::new("VALUE", 32),
+    IdlColumnDesc::new("DOMAIN", 14),
+];
 
 pub(crate) fn handle_storage_object_read(
     storage: &SysdStorageState,
@@ -48,26 +55,19 @@ pub(crate) fn handle_storage_object_read(
     for &b in sha.iter().take(8) {
         sp = write_hex_byte_upper(&mut sha_hex, sp, b);
     }
-    out.reset_with_title_bytes(b"STORAGE OBJECT READ (SHA-256 VERIFIED)");
-    for col in [
-        IdlColumnDesc::new("FIELD", 16),
-        IdlColumnDesc::new("VALUE", 32),
-        IdlColumnDesc::new("DOMAIN", 14),
-    ] {
-        let _ = out.add_column(col);
-    }
+    out.reset_with_columns(b"STORAGE OBJECT READ (SHA-256 VERIFIED)", &OBJ_READ_COLS);
     for &(k, v) in &[
         ("entry_id", IdlCell::U64(e.entry_id)),
-        ("name", IdlCell::text(e.name_str())),
+        ("name", IdlCell::from_str_trunc(e.name_str())),
         ("version", IdlCell::U64(e.version)),
         ("bytes", IdlCell::Bytes(bytes.len() as u64)),
         (
             "sha256_prefix",
-            IdlCell::text(os_abi::utf8::str_from_fixed(&sha_hex, sp)),
+            IdlCell::from_str_trunc(os_abi::utf8::str_from_fixed(&sha_hex, sp)),
         ),
-        ("data", IdlCell::text(preview_str)),
+        ("data", IdlCell::from_str_trunc(preview_str)),
     ] {
-        let _ = out.push_row(&[IdlCell::text(k), v, IdlCell::text("ring1.storage")]);
+        push_kv_row(out, k, v, DOM_STORAGE);
     }
     Ok(true)
 }

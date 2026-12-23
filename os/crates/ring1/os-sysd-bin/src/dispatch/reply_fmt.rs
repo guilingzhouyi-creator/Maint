@@ -2,10 +2,7 @@
 //! (`#![no_std]`, `#![forbid(unsafe_code)]`, `<= 450` lines).
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
-use os_abi::console_shm::{
-    ConsoleIpcReply, ConsoleIpcRequest, ConsoleStreamChunkInline, ConsoleTypedTableReply,
-    REPLY_KIND_TYPED_TABLE,
-};
+use os_abi::console_shm::{ConsoleIpcReply, ConsoleIpcRequest, ConsoleTypedTableReply};
 use os_abi::constants::{
     ABI_DOM_RING1_OP_IR_V1, DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_GOV,
     IDL_CONTRACT_REQUIRES_APPROVAL, IDL_MSG_FLAG_REQUEST, OP_CONSOLE_STATUS, OP_DEVMGR_PROBE,
@@ -16,9 +13,7 @@ use os_abi::crypto::{Sha256, sha256_one_block};
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlMessageHeader, IdlResultTable};
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, ProcessRealm, ResourceKind};
-use os_abi::stream_abi::{
-    STREAM_FLAG_EOF, STREAM_FLAG_FIRST, StreamBackpressureMode, StreamChunkHeader,
-};
+use os_abi::stream_abi::StreamOriginBadge;
 use os_svc_bus::{IdlSchemaRegistry, Plan9TypedPipeline, WorkspaceDepSpec, WorkspaceManifest};
 
 const SVC_DEP_STATUS: u64 = (DOMAIN_CONSOLE as u64) << 32 | (OP_CONSOLE_STATUS as u64);
@@ -199,58 +194,9 @@ pub fn validate_operation_ir<const CAP: usize>(
     Ok((contract.required_tier, wire_len, is_t2))
 }
 
-pub fn push_reply_line(
-    reply: &mut ConsoleIpcReply,
-    req_seq: u32,
-    domain_id: u16,
-    freshness: DataFreshness,
-    render_epoch: u32,
-    tick: u64,
-    text: &[u8],
-) {
-    let idx = usize::from(reply.chunk_count);
-    if idx >= reply.chunks.len() {
-        return;
-    }
-    let len = text.len().min(128);
-    let mut payload = [0u8; 128];
-    payload[..len].copy_from_slice(&text[..len]);
-    let flags = if idx == 0 { STREAM_FLAG_FIRST } else { 0 };
-    let header = StreamChunkHeader {
-        flags,
-        stream_id: 1,
-        job_id: 0,
-        req_seq,
-        chunk_seq: (idx as u32) + 1,
-        origin_domain_id: domain_id,
-        origin_realm: ProcessRealm::GovernanceControl as u8,
-        freshness: freshness as u8,
-        backpressure_mode: StreamBackpressureMode::DropOldestWithGapMarker as u8,
-        payload_len: len as u8,
-        row_offset: idx as u16,
-        row_count: 1,
-        dropped_chunks_total: 0,
-        render_epoch,
-        produced_tick: tick,
-        ..StreamChunkHeader::default()
-    }
-    .seal();
-    reply.chunks[idx] = ConsoleStreamChunkInline { header, payload };
-    reply.chunk_count = reply.chunk_count.saturating_add(1);
-}
-
-pub fn finalize_reply_eof(reply: &mut ConsoleIpcReply) {
-    let cnt = usize::from(reply.chunk_count);
-    if cnt > 0 && cnt <= reply.chunks.len() {
-        let last = &mut reply.chunks[cnt - 1];
-        last.header.flags |= STREAM_FLAG_EOF;
-        last.header = last.header.seal();
-    }
-    reply.stream_complete = 1;
-}
-
-/// Seal a populated Domain D [`ConsoleTypedTableReply`] with ONE CRC32C pass and switch
-/// `reply.reply_kind = REPLY_KIND_TYPED_TABLE` (zero Ring 1 ASCII table formatting).
+/// Seal a populated Domain D [`ConsoleTypedTableReply`] with ONE CRC32C pass.
+// ALLOW_REASON: bare-metal scalar reply sealer avoids heap wrapper boilerplate.
+#[allow(clippy::too_many_arguments)]
 pub fn seal_typed_table_reply(
     reply: &mut ConsoleIpcReply,
     dst: &mut ConsoleTypedTableReply,
@@ -259,39 +205,103 @@ pub fn seal_typed_table_reply(
     freshness: DataFreshness,
     render_epoch: u32,
     flags: u32,
+    receipt_id: u64,
 ) {
+    let badge = StreamOriginBadge::new(domain_id, ProcessRealm::GovernanceControl, freshness, 0);
     dst.status = 0;
+    dst.req_seq = req_seq;
+    dst.domain_id = domain_id;
+    dst.freshness = freshness as u8;
+    dst.notice_len = 0;
+    dst.render_epoch = render_epoch;
+    dst.flags = flags;
+    dst.origin_badge = badge;
+    dst.receipt_id = receipt_id;
+    dst.seal_in_place();
+    reply.req_seq = req_seq;
+    reply.status = 0;
+    reply.freshness = freshness as u8;
+    reply.render_epoch = render_epoch;
+    reply.origin_badge = badge;
+    reply.receipt_id = receipt_id;
+    reply.stream_complete = 1;
+}
+
+/// Seal a single-line notice, confirmation, or error into Domain D [`ConsoleTypedTableReply`]
+/// with ONE CRC32C pass (eliminating legacy text chunk streams and Ring 1 ASCII table formatting).
+// ALLOW_REASON: bare-metal scalar notice sealer avoids heap wrapper boilerplate.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_notice_table_reply(
+    reply: &mut ConsoleIpcReply,
+    dst: &mut ConsoleTypedTableReply,
+    status: u16,
+    req_seq: u32,
+    domain_id: u16,
+    freshness: DataFreshness,
+    render_epoch: u32,
+    notice: &[u8],
+    receipt_id: u64,
+) {
+    seal_notice_table_reply_flagged(
+        reply,
+        dst,
+        status,
+        req_seq,
+        domain_id,
+        freshness,
+        render_epoch,
+        0,
+        notice,
+        receipt_id,
+    );
+}
+
+// ALLOW_REASON: bare-metal scalar notice sealer with explicit machine reply flags avoids heap wrappers.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_notice_table_reply_flagged(
+    reply: &mut ConsoleIpcReply,
+    dst: &mut ConsoleTypedTableReply,
+    status: u16,
+    req_seq: u32,
+    domain_id: u16,
+    freshness: DataFreshness,
+    render_epoch: u32,
+    flags: u32,
+    notice: &[u8],
+    receipt_id: u64,
+) {
+    let badge = StreamOriginBadge::new(domain_id, ProcessRealm::GovernanceControl, freshness, 0);
+    dst.status = status;
     dst.req_seq = req_seq;
     dst.domain_id = domain_id;
     dst.freshness = freshness as u8;
     dst.render_epoch = render_epoch;
     dst.flags = flags;
-    dst.origin_badge = os_abi::stream_abi::StreamOriginBadge::new(
-        domain_id,
-        ProcessRealm::GovernanceControl,
-        freshness,
-        0,
-    );
+    dst.origin_badge = badge;
+    dst.receipt_id = receipt_id;
+    dst.set_notice_bytes(notice);
     dst.seal_in_place();
-    reply.status = 0;
-    reply.chunk_count = 0;
-    reply.reply_kind = REPLY_KIND_TYPED_TABLE;
+    reply.req_seq = req_seq;
+    reply.status = status;
+    reply.freshness = freshness as u8;
+    reply.render_epoch = render_epoch;
+    reply.origin_badge = badge;
+    reply.receipt_id = receipt_id;
     reply.stream_complete = 1;
 }
 
 // ALLOW_REASON: bare-metal scalar reply formatter avoids heap wrapper boilerplate.
 #[allow(clippy::too_many_arguments)]
-pub fn push_error_reply(
+pub fn seal_error_table_reply(
     reply: &mut ConsoleIpcReply,
+    dst: &mut ConsoleTypedTableReply,
     req_seq: u32,
     domain_id: u16,
     freshness: DataFreshness,
     render_epoch: u32,
-    tick: u64,
     err: KernelErrorCode,
     label: &str,
 ) {
-    reply.status = err.as_u16();
     let mut buf = [0u8; 128];
     let mut pos = copy_ascii_at(&mut buf, 0, "ERR(");
     pos = write_u64_dec(&mut buf, pos, u64::from(err.as_u16()));
@@ -299,81 +309,17 @@ pub fn push_error_reply(
     pos = copy_ascii_at(&mut buf, pos, err.name());
     pos = copy_ascii_at(&mut buf, pos, "): ");
     pos = copy_ascii_at(&mut buf, pos, label);
-    push_reply_line(
+    seal_notice_table_reply(
         reply,
+        dst,
+        err.as_u16(),
         req_seq,
         domain_id,
         freshness,
         render_epoch,
-        tick,
         &buf[..pos],
+        reply.receipt_id,
     );
-}
-
-pub fn stream_table_into_reply(
-    table: &IdlResultTable,
-    req_seq: u32,
-    domain_id: u16,
-    freshness: DataFreshness,
-    render_epoch: u32,
-    tick: u64,
-    reply: &mut ConsoleIpcReply,
-) {
-    let mut title_buf = [0u8; 128];
-    let mut tp = copy_ascii_at(&mut title_buf, 0, table.title_str());
-    tp = copy_ascii_at(&mut title_buf, tp, " [");
-    tp = copy_ascii_at(&mut title_buf, tp, freshness.label());
-    tp = copy_ascii_at(&mut title_buf, tp, "]");
-    push_reply_line(
-        reply,
-        req_seq,
-        domain_id,
-        freshness,
-        render_epoch,
-        tick,
-        &title_buf[..tp],
-    );
-
-    let mut hdr_buf = [0u8; 128];
-    let mut hp = 0usize;
-    for c in table.columns() {
-        if hp > 0 {
-            hp = copy_ascii_at(&mut hdr_buf, hp, " | ");
-        }
-        hp = copy_ascii_at(&mut hdr_buf, hp, c.title_str());
-    }
-    push_reply_line(
-        reply,
-        req_seq,
-        domain_id,
-        freshness,
-        render_epoch,
-        tick,
-        &hdr_buf[..hp],
-    );
-
-    for r in 0..usize::from(table.row_count) {
-        let Some(cells) = table.row_slice(r) else {
-            break;
-        };
-        let mut row_buf = [0u8; 128];
-        let mut rp = 0usize;
-        for (ci, cell) in cells.iter().enumerate() {
-            if ci > 0 {
-                rp = copy_ascii_at(&mut row_buf, rp, " | ");
-            }
-            rp = cell.format_plain_into(&mut row_buf, rp);
-        }
-        push_reply_line(
-            reply,
-            req_seq,
-            domain_id,
-            freshness,
-            render_epoch,
-            tick,
-            &row_buf[..rp],
-        );
-    }
 }
 
 /// Apply Plan 9 typed pipeline stages in place (zero 7.8 KiB temporary `IdlResultTable` on Ring 1 stack).
@@ -395,21 +341,13 @@ pub fn apply_pipe_stages_in_place(
     )
 }
 
-/// Cold stack-table fallback used only when callers omit Domain D `typed_table` (host tests).
-#[cold]
-#[inline(never)]
-pub fn with_fallback_table<R>(f: impl FnOnce(&mut IdlResultTable) -> R) -> R {
-    let mut tmp = IdlResultTable::new("");
-    f(&mut tmp)
-}
-
 /// Emit a zero-write preview notice for T2 elevated operations (`Ctrl+P` without opening modal).
-pub fn push_t2_preview_reply(
+pub fn seal_t2_preview_reply(
     reply: &mut ConsoleIpcReply,
+    dst: &mut ConsoleTypedTableReply,
     req_seq: u32,
     domain_id: u16,
     render_epoch: u32,
-    now_tick: u64,
     verb: &str,
 ) {
     let mut pbuf = [0u8; 128];
@@ -419,14 +357,15 @@ pub fn push_t2_preview_reply(
         p,
         " PREVIEW (0 writes; Layer 2 human [A] approval required)",
     );
-    push_reply_line(
+    seal_notice_table_reply(
         reply,
+        dst,
+        0,
         req_seq,
         domain_id,
         DataFreshness::Live,
         render_epoch,
-        now_tick,
         &pbuf[..p],
+        0,
     );
-    finalize_reply_eof(reply);
 }

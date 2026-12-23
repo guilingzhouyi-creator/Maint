@@ -4,7 +4,6 @@
 
 #![cfg(target_os = "none")]
 
-use core::mem::MaybeUninit;
 use core::sync::atomic::Ordering;
 
 use os_abi::arch_port::{FrameId, PagePerms};
@@ -22,7 +21,7 @@ use os_abi::constants::{
     PCI_SPEC_CMD_MEM_SPACE,
 };
 use os_abi::error::KernelErrorCode;
-use os_arch_x86_64::acpi::{AcpiDiscoveryReport, McfgSegment};
+use os_arch_x86_64::acpi::{BootAcpiSummary, McfgSegment};
 use os_arch_x86_64::iommu::VtdHwController;
 use os_arch_x86_64::paging::{map_page_4k_alloc, unmap_page_4k};
 use os_arch_x86_64::pci::{EcamControlWindow, EcamReadWindow, read_bar64_phys};
@@ -56,7 +55,7 @@ struct VtdBlkAuthorityState {
     grant_epoch: u32,
     restart_count: u32,
     vtd_ready: bool,
-    vtd: MaybeUninit<VtdHwController>,
+    vtd: VtdHwController,
 }
 
 impl VtdBlkAuthorityState {
@@ -84,7 +83,7 @@ impl VtdBlkAuthorityState {
         grant_epoch: 0,
         restart_count: 0,
         vtd_ready: false,
-        vtd: MaybeUninit::zeroed(),
+        vtd: VtdHwController::new_zeroed(),
     };
 }
 
@@ -114,27 +113,29 @@ pub fn init_vtd_blk_authority(
     hhdm: u64,
     blkdrv_pml4: u64,
     blkdrv_shm_hhdm: u64,
-    acpi: &AcpiDiscoveryReport,
+    acpi: &BootAcpiSummary,
     virtio_blk_bdf: Option<u16>,
 ) -> u16 {
-    let Some(dmar) = acpi.dmar_info else {
-        return 0;
-    };
-    if dmar.unit_count == 0 || blkdrv_pml4 == 0 || blkdrv_shm_hhdm == 0 || acpi.mcfg_count == 0 {
-        return 0;
-    }
-    let Ok(mut vtd) = VtdHwController::init_from_drhd(
-        hhdm,
-        dmar.units[0].register_base_phys,
-        &mut alloc_kernel_frame,
-    ) else {
-        return 0;
-    };
-    if vtd.enable_translation().is_err() {
+    if !acpi.dmar_present
+        || acpi.dmar_unit_count == 0
+        || blkdrv_pml4 == 0
+        || blkdrv_shm_hhdm == 0
+        || acpi.mcfg_count == 0
+    {
         return 0;
     }
-    for (dom, iova) in [(0u16, IOVA_QUEUE_PAGE), (VTD_BLK_DOMAIN_ID, 0x123)] {
-        if vtd_map_4k_rw(&mut vtd, dom, iova, 0x0100_0000).is_ok() {
+    // SAFETY: Single-BSP initialization prior to CPL3 entry; mutates `.bss` `AUTH_STATE` directly.
+    let st = unsafe { &mut *(&raw mut AUTH_STATE) };
+    if st
+        .vtd
+        .init_from_drhd_in_place(hhdm, acpi.dmar_unit0_base, &mut alloc_kernel_frame)
+        .is_err()
+        || st.vtd.enable_translation().is_err()
+    {
+        return 0;
+    }
+    for &(dom, iova) in &[(0u16, IOVA_QUEUE_PAGE), (VTD_BLK_DOMAIN_ID, 0x123)] {
+        if vtd_map_4k_rw(&mut st.vtd, dom, iova, 0x0100_0000).is_ok() {
             return 0;
         }
     }
@@ -166,32 +167,27 @@ pub fn init_vtd_blk_authority(
         .saturating_add(0x1000) as usize;
     let bar_pages = max_off.div_ceil(4096).clamp(1, MAX_BAR_MAP_PAGES);
 
-    if vtd
+    if st
+        .vtd
         .attach_bdf_domain(bdf, VTD_BLK_DOMAIN_ID, &mut alloc_kernel_frame)
         .is_err()
     {
         return 0;
     }
 
-    let p = &raw mut AUTH_STATE;
-    // SAFETY: Single-BSP initialization prior to CPL3 entry; writes fields directly into zeroed `.bss`.
-    unsafe {
-        let st = &mut *p;
-        st.discovered = true;
-        st.hhdm = hhdm;
-        st.blkdrv_pml4 = blkdrv_pml4;
-        st.blkdrv_shm_hhdm = blkdrv_shm_hhdm;
-        st.mcfg_seg = seg;
-        st.bdf = bdf;
-        st.bar_phys = bar_phys;
-        st.bar_pages = bar_pages;
-        st.common_off = common_off;
-        st.notify_off = notify_off;
-        st.notify_mult = notify_mult;
-        st.device_off = device_off;
-        st.vtd_ready = true;
-        st.vtd.write(vtd);
-    }
+    st.discovered = true;
+    st.hhdm = hhdm;
+    st.blkdrv_pml4 = blkdrv_pml4;
+    st.blkdrv_shm_hhdm = blkdrv_shm_hhdm;
+    st.mcfg_seg = seg;
+    st.bdf = bdf;
+    st.bar_phys = bar_phys;
+    st.bar_pages = bar_pages;
+    st.common_off = common_off;
+    st.notify_off = notify_off;
+    st.notify_mult = notify_mult;
+    st.device_off = device_off;
+    st.vtd_ready = true;
     1
 }
 
@@ -279,10 +275,8 @@ pub fn bind_driver_grant() -> Result<u32, KernelErrorCode> {
         free_dma_frames(&mut st.dma);
         return Err(KernelErrorCode::InvalidField);
     }
-    // SAFETY: `vtd_ready == true` guarantees `st.vtd` was initialized in `init_vtd_blk_authority`.
-    let vtd = unsafe { st.vtd.assume_init_mut() };
-    for (iova, frame) in [(IOVA_QUEUE_PAGE, st.dma[0]), (IOVA_DATA_PAGE, st.dma[1])] {
-        vtd_map_4k_rw(vtd, VTD_BLK_DOMAIN_ID, iova, frame.0)?;
+    for &(iova, frame) in &[(IOVA_QUEUE_PAGE, st.dma[0]), (IOVA_DATA_PAGE, st.dma[1])] {
+        vtd_map_4k_rw(&mut st.vtd, VTD_BLK_DOMAIN_ID, iova, frame.0)?;
     }
 
     let bar_perms = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE | KERN_PAGE_PERM_DEVICE);
@@ -293,7 +287,7 @@ pub fn bind_driver_grant() -> Result<u32, KernelErrorCode> {
         map_4k_with_alloc(st.hhdm, st.blkdrv_pml4, va, pa, bar_perms, true)?;
     }
     let dma_perms = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE);
-    for (idx, frame) in st.dma.into_iter().enumerate() {
+    for (idx, &frame) in st.dma.iter().enumerate() {
         let va = KERN_DRV_BLK_DMA_VA.wrapping_add((idx as u64) * ABI_PAGE_BYTES_U64);
         map_4k_with_alloc(st.hhdm, st.blkdrv_pml4, va, frame, dma_perms, false)?;
     }
@@ -344,13 +338,11 @@ pub fn quiesce_and_revoke_driver_grant() {
     }
     let _ = set_pci_cmd(st, 0, PCI_SPEC_CMD_BUS_MASTER);
     if st.vtd_ready {
-        // SAFETY: `vtd_ready == true` guarantees `st.vtd` was initialized in `init_vtd_blk_authority`.
-        let vtd = unsafe { st.vtd.assume_init_mut() };
-        for iova in [IOVA_QUEUE_PAGE, IOVA_DATA_PAGE] {
-            let _ = vtd.unmap_domain_4k(VTD_BLK_DOMAIN_ID, iova);
+        for &iova in &[IOVA_QUEUE_PAGE, IOVA_DATA_PAGE] {
+            let _ = st.vtd.unmap_domain_4k(VTD_BLK_DOMAIN_ID, iova);
         }
     }
-    for (base, count) in [
+    for &(base, count) in &[
         (KERN_DRV_BLK_BAR_VA, st.bar_pages),
         (KERN_DRV_BLK_DMA_VA, 2),
     ] {
@@ -383,6 +375,17 @@ fn write_portal_state(st: &VtdBlkAuthorityState, state: u16) {
         (*ptr).restart_count = st.restart_count;
     }
     core::sync::atomic::fence(Ordering::Release);
+}
+
+/// Live VT-d & isolated block driver authority counters `(vtd_enforced, grant_epoch, restart_count)`.
+#[inline]
+pub fn telemetry() -> (u8, u32, u32) {
+    let ptr = &raw const AUTH_STATE;
+    // SAFETY: Single-BSP Ring 0 read of `.bss` VT-d authority state.
+    unsafe {
+        let st = &*ptr;
+        (u8::from(st.vtd_ready), st.grant_epoch, st.restart_count)
+    }
 }
 
 /// Emit Ring 1 authorized block persistence / driver restart telemetry marker.

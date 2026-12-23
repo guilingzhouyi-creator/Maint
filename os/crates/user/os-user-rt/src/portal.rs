@@ -3,7 +3,7 @@
 //! Enforces Rust-level + hardware-PTE 4 KiB memory-domain asymmetry across Ring 1 (`CR3 #1`)
 //! and Ring 2 (`CR3 #2`) using **1** audited `unsafe` block total (`<= 4` crate unsafe budget).
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::AtomicU32;
 
 #[cfg(feature = "ring1-broker")]
 use os_abi::blkdrv_shm::{BLKDRV_SHM_DATA_OFF, BlkDrvPortal};
@@ -17,8 +17,7 @@ use os_abi::console_shm::{
 };
 #[cfg(feature = "ring1-broker")]
 use os_abi::console_shm::{
-    ConsoleLiveTelemetry, SHM_UPCALL_RING_CONS_TAIL_OFF, SHM_UPCALL_RING_PROD_HEAD_OFF,
-    SHM_UPCALL_RING_SLOTS_OFF,
+    SHM_UPCALL_RING_CONS_TAIL_OFF, SHM_UPCALL_RING_PROD_HEAD_OFF, SHM_UPCALL_RING_SLOTS_OFF,
 };
 use os_abi::constants::{
     CONSOLE_CATALOG_CAP, KERN_CONSOLE_SHM_CATALOG_OFF, KERN_CONSOLE_SHM_DIRTY_BATCH_OFF,
@@ -31,34 +30,44 @@ use os_abi::constants::{
 };
 #[cfg(feature = "ring1-broker")]
 use os_abi::constants::{
-    KERN_CONSOLE_SHM_LIVE_TELEM_OFF, KERN_CONSOLE_SHM_PEER_OFF,
+    KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES, KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF,
+    KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS, KERN_CONSOLE_SHM_HW_INVENTORY_OFF,
+    KERN_CONSOLE_SHM_PEER_OFF, KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF,
     KERN_CONSOLE_SHM_SURFACE_LEASES_OFF, KERN_CONSOLE_SHM_UPCALL_RING_OFF,
     KERN_CONSOLE_SHM_UPCALL_SLOTS,
 };
-use os_abi::display_abi::DirtyRect;
 use os_abi::error::KernelErrorCode;
-use os_abi::fast_status::{KernelFastStatus, KernelFastStatusSnapshot};
+use os_abi::fast_status::KernelFastStatus;
+#[cfg(feature = "ring1-broker")]
+use os_abi::firmware_abi::KernelFirmwareSnapshot;
+#[cfg(feature = "ring1-broker")]
+use os_abi::hw_inventory_snapshot::HardwareInventorySnapshot;
 use os_abi::input_abi::KeyEvent;
 #[cfg(feature = "ring1-broker")]
 use os_abi::operation_abi::AuthenticatedPeer;
 use os_abi::pointer_abi::PointerEvent;
 use os_abi::proc_snapshot::KernelProcessTableSnapshot;
-#[cfg(feature = "ring1-broker")]
-use os_abi::proc_snapshot::ProcessTableView;
-#[cfg(feature = "ring1-broker")]
-use os_abi::rescue_diag::RescueDiagnosticRecord;
 use os_abi::rescue_diag::RescueDiagnosticRing;
-use os_abi::storage_fs_abi::{StorageWatchEvent, StorageWatchRing};
+#[cfg(feature = "ring1-broker")]
+use os_abi::runtime_telemetry::KernelRuntimeTelemetry;
+use os_abi::storage_fs_abi::StorageWatchRing;
 use os_abi::stream_abi::StreamRenderHeartbeat;
 #[cfg(feature = "ring1-broker")]
 use os_abi::upcall_abi::KernelUpcallEvent;
+
+#[cfg(feature = "ring1-broker")]
+pub use crate::portal_views::Ring1PortalView;
+pub use crate::portal_views::Ring2PortalView;
 
 /// Ring 1 (`CR3 #1`, `ProcessRealm::GovernanceControl`) asymmetric SHM projection.
 #[cfg(feature = "ring1-broker")]
 pub struct Ring1PortalRegions<'a> {
     pub fast_status: &'a KernelFastStatus,
+    pub runtime_telem: &'a KernelRuntimeTelemetry,
     pub proc_table: &'a KernelProcessTableSnapshot,
     pub rescue_diag: &'a RescueDiagnosticRing,
+    pub hw_inventory: &'a HardwareInventorySnapshot<KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS>,
+    pub fw_snapshot: &'a KernelFirmwareSnapshot<KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES>,
     pub peer: &'a AuthenticatedPeer,
     pub upcall_prod: &'a AtomicU32,
     pub upcall_cons: &'a AtomicU32,
@@ -105,33 +114,29 @@ pub struct Ring2PortalRegions<'a> {
 }
 
 #[derive(Clone, Copy)]
-enum PortalMode {
+pub(crate) enum PortalMode {
     ReadHeader,
-    #[cfg(feature = "ring1-broker")]
-    ReadTelemetry,
     #[cfg(feature = "ring1-broker")]
     Ring1,
     Ring2,
 }
 
-enum ProjectedPortal<'a> {
+pub(crate) enum ProjectedPortal<'a> {
     Header(ConsoleShmPortalHeader),
-    #[cfg(feature = "ring1-broker")]
-    Telemetry(Option<ConsoleLiveTelemetry>),
     #[cfg(feature = "ring1-broker")]
     Ring1(Ring1PortalRegions<'a>),
     Ring2(Ring2PortalRegions<'a>),
 }
 
-struct PortalInner {
-    base_va: usize,
+pub(crate) struct PortalInner {
+    pub(crate) base_va: usize,
     #[cfg(feature = "ring1-broker")]
-    blkdrv_va: usize,
-    header: ConsoleShmPortalHeader,
+    pub(crate) blkdrv_va: usize,
+    pub(crate) header: ConsoleShmPortalHeader,
 }
 
 impl PortalInner {
-    fn from_user_va(portal_va: u64) -> Result<Self, KernelErrorCode> {
+    pub(crate) fn from_user_va(portal_va: u64) -> Result<Self, KernelErrorCode> {
         if portal_va == 0 || !portal_va.is_multiple_of(4096) {
             return Err(KernelErrorCode::InvalidField);
         }
@@ -150,7 +155,7 @@ impl PortalInner {
     }
 
     #[inline(never)]
-    fn project(&mut self, mode: PortalMode) -> ProjectedPortal<'_> {
+    pub(crate) fn project(&mut self, mode: PortalMode) -> ProjectedPortal<'_> {
         let base = self.base_va;
         let fast_ptr = (base + KERN_CONSOLE_SHM_FAST_STATUS_OFF) as *const KernelFastStatus;
         let ring_base = base + (self.header.input_ring_offset as usize);
@@ -166,21 +171,24 @@ impl PortalInner {
                     base as *const ConsoleShmPortalHeader,
                 )),
                 #[cfg(feature = "ring1-broker")]
-                PortalMode::ReadTelemetry => {
-                    let raw_t = core::ptr::read_volatile(
-                        (base + KERN_CONSOLE_SHM_LIVE_TELEM_OFF) as *const ConsoleLiveTelemetry,
-                    );
-                    ProjectedPortal::Telemetry(raw_t.validate().ok().map(|()| raw_t))
-                }
-                #[cfg(feature = "ring1-broker")]
                 PortalMode::Ring1 => {
                     let upcall_base = base + KERN_CONSOLE_SHM_UPCALL_RING_OFF;
                     ProjectedPortal::Ring1(Ring1PortalRegions {
                         fast_status: &*fast_ptr,
+                        runtime_telem: &*((base + KERN_CONSOLE_SHM_RUNTIME_TELEM_OFF)
+                            as *const KernelRuntimeTelemetry),
                         proc_table: &*((base + KERN_CONSOLE_SHM_PROC_TABLE_OFF)
                             as *const KernelProcessTableSnapshot),
                         rescue_diag: &*((base + KERN_CONSOLE_SHM_RESCUE_DIAG_OFF)
                             as *const RescueDiagnosticRing),
+                        hw_inventory: &*((base + KERN_CONSOLE_SHM_HW_INVENTORY_OFF)
+                            as *const HardwareInventorySnapshot<
+                                KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS,
+                            >),
+                        fw_snapshot: &*((base + KERN_CONSOLE_SHM_FW_SNAPSHOT_OFF)
+                            as *const KernelFirmwareSnapshot<
+                                KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES,
+                            >),
                         peer: &*((base + KERN_CONSOLE_SHM_PEER_OFF) as *const AuthenticatedPeer),
                         upcall_prod: &*((upcall_base + SHM_UPCALL_RING_PROD_HEAD_OFF)
                             as *const AtomicU32),
@@ -275,170 +283,4 @@ impl PortalInner {
             }
         }
     }
-}
-
-/// Validated Ring 1 (`SYSD.ELF`, `CR3 #1`) zero-copy SHM portal handle.
-#[cfg(feature = "ring1-broker")]
-pub struct Ring1PortalView {
-    inner: PortalInner,
-}
-
-#[cfg(feature = "ring1-broker")]
-impl Ring1PortalView {
-    /// Validate and bind to the Ring 1 SHM portal mapping at `portal_va`.
-    pub fn from_user_va(portal_va: u64) -> Result<Self, KernelErrorCode> {
-        Ok(Self {
-            inner: PortalInner::from_user_va(portal_va)?,
-        })
-    }
-
-    /// Attach Ring 1-only `BlkDrvPortal` SHM VA (`KERN_DRV_BLK_SHM_VA`).
-    pub fn attach_blkdrv_shm(&mut self, blkdrv_va: u64) -> Result<(), KernelErrorCode> {
-        if blkdrv_va == 0
-            || !blkdrv_va.is_multiple_of(4096)
-            || blkdrv_va as usize == self.inner.base_va
-        {
-            return Err(KernelErrorCode::InvalidField);
-        }
-        self.inner.blkdrv_va = blkdrv_va as usize;
-        Ok(())
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn header(&self) -> &ConsoleShmPortalHeader {
-        &self.inner.header
-    }
-
-    #[inline]
-    pub fn with_regions<R>(&mut self, f: impl FnOnce(Ring1PortalRegions<'_>) -> R) -> R {
-        if let ProjectedPortal::Ring1(r) = self.inner.project(PortalMode::Ring1) {
-            return f(r);
-        }
-        loop {
-            core::hint::spin_loop();
-        }
-    }
-    #[inline]
-    pub fn read_live_telemetry(&mut self) -> Option<ConsoleLiveTelemetry> {
-        match self.inner.project(PortalMode::ReadTelemetry) {
-            ProjectedPortal::Telemetry(t) => t,
-            _ => None,
-        }
-    }
-    pub fn read_fast_status(&mut self) -> Option<KernelFastStatusSnapshot> {
-        self.with_regions(|r| r.fast_status.read_consistent())
-    }
-    pub fn read_process_table(&mut self) -> Option<ProcessTableView> {
-        self.with_regions(|r| r.proc_table.read_consistent())
-    }
-    pub fn read_rescue_diagnostics(&mut self, out: &mut [RescueDiagnosticRecord]) -> usize {
-        self.with_regions(|r| r.rescue_diag.snapshot_latest(out))
-    }
-    pub fn stage_dirty_rects(&mut self, rects: &[DirtyRect], frame_seq: u64) -> u16 {
-        self.with_regions(|r| r.dirty_batch.stage_rects(rects, frame_seq))
-    }
-
-    /// Stage up to 48 band-relative dirty rectangles in Domain C2 for batched PAT-WC blit.
-    pub fn stage_band_dirty_rects(
-        &mut self,
-        rects: &[DirtyRect],
-        band_y_origin: u16,
-        frame_seq: u64,
-    ) -> u16 {
-        self.with_regions(|r| {
-            r.dirty_batch
-                .stage_band_rects(rects, band_y_origin, frame_seq)
-        })
-    }
-
-    pub fn poll_upcall_event(&mut self) -> Option<KernelUpcallEvent> {
-        let mask = (KERN_CONSOLE_SHM_UPCALL_SLOTS as u32) - 1;
-        self.with_regions(|r| pop_spsc_ring(r.upcall_prod, r.upcall_cons, r.upcall_slots, mask))
-    }
-
-    pub fn poll_key_event(&mut self) -> Option<KeyEvent> {
-        let mask = u32::from(self.inner.header.input_ring_slots) - 1;
-        self.with_regions(|r| pop_spsc_ring(r.input_prod, r.input_cons, r.input_slots, mask))
-    }
-}
-
-/// Validated Ring 2 (`CONSOLE.ELF`, `CR3 #2`) zero-copy SHM portal handle.
-pub struct Ring2PortalView {
-    inner: PortalInner,
-}
-
-impl Ring2PortalView {
-    pub fn from_user_va(portal_va: u64) -> Result<Self, KernelErrorCode> {
-        Ok(Self {
-            inner: PortalInner::from_user_va(portal_va)?,
-        })
-    }
-
-    #[inline]
-    #[must_use]
-    pub const fn header(&self) -> &ConsoleShmPortalHeader {
-        &self.inner.header
-    }
-
-    #[inline]
-    pub fn with_regions<R>(&mut self, f: impl FnOnce(Ring2PortalRegions<'_>) -> R) -> R {
-        if let ProjectedPortal::Ring2(r) = self.inner.project(PortalMode::Ring2) {
-            return f(r);
-        }
-        loop {
-            core::hint::spin_loop();
-        }
-    }
-
-    pub fn read_fast_status(&mut self) -> Option<KernelFastStatusSnapshot> {
-        self.with_regions(|r| r.fast_status.read_consistent())
-    }
-
-    pub fn stage_dirty_rects(&mut self, rects: &[DirtyRect], frame_seq: u64) -> u16 {
-        self.with_regions(|r| r.dirty_batch.stage_rects(rects, frame_seq))
-    }
-
-    pub fn stage_band_dirty_rects(
-        &mut self,
-        rects: &[DirtyRect],
-        band_y_origin: u16,
-        frame_seq: u64,
-    ) -> u16 {
-        self.with_regions(|r| {
-            r.dirty_batch
-                .stage_band_rects(rects, band_y_origin, frame_seq)
-        })
-    }
-
-    pub fn poll_key_event(&mut self) -> Option<KeyEvent> {
-        let mask = u32::from(self.inner.header.input_ring_slots) - 1;
-        self.with_regions(|r| pop_spsc_ring(r.input_prod, r.input_cons, r.input_slots, mask))
-    }
-
-    pub fn poll_pointer_event(&mut self) -> Option<PointerEvent> {
-        let mask = (KERN_CONSOLE_SHM_POINTER_SLOTS as u32) - 1;
-        self.with_regions(|r| pop_spsc_ring(r.ptr_prod, r.ptr_cons, r.ptr_slots, mask))
-    }
-
-    pub fn poll_storage_watch(
-        &mut self,
-        last_seq: &mut u32,
-        out: &mut [StorageWatchEvent],
-    ) -> (usize, u32) {
-        self.with_regions(|r| r.storage_watch.drain_since(last_seq, out))
-    }
-}
-
-#[inline]
-fn pop_spsc_ring<T: Copy>(prod: &AtomicU32, cons: &AtomicU32, slots: &[T], mask: u32) -> Option<T> {
-    let tail = cons.load(Ordering::Relaxed);
-    let head = prod.load(Ordering::Acquire);
-    if tail == head {
-        return None;
-    }
-    let slot_idx = (tail & mask) as usize;
-    let ev = slots.get(slot_idx).copied()?;
-    cons.store(tail.wrapping_add(1), Ordering::Release);
-    Some(ev)
 }

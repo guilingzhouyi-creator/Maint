@@ -7,7 +7,7 @@
 #![cfg(target_os = "none")]
 
 use core::mem::MaybeUninit;
-use core::sync::atomic::Ordering;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use os_abi::batch_ipc::KERN_MAX_BATCH_OPS;
 use os_abi::compositor_abi::{
@@ -20,14 +20,12 @@ use os_abi::constants::{
 use os_abi::display_abi::BootFramebufferDesc;
 use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm, TerminalLifecycleAnchor};
 use os_abi::upcall_abi::KernelUpcallKind;
-use os_tcb::ipc::{
-    ChannelPinSpec, IpcLeaseTable, PinnedChannelTable, TerminalLifecycleAnchorTable,
-};
+use os_tcb::ipc::{ChannelPinSpec, PinnedChannelTable, TerminalLifecycleAnchorTable};
 
 use crate::drivers::input_decode::{InputDecoderState, pump_shm_input_events};
 use crate::ipc::shm_io::{
-    LiveTelemDyn, blit_dirty_batch_from_shm, compute_attached_domains_mask, has_pending_upcalls,
-    publish_fast_status, push_shm_upcall_event, request_needs_live_telemetry, write_live_telemetry,
+    FastStatusDyn, blit_dirty_batch_from_shm, compute_attached_domains_mask, has_pending_upcalls,
+    publish_fast_status, push_shm_upcall_event,
 };
 
 struct ConsoleBridgeState {
@@ -37,33 +35,30 @@ struct ConsoleBridgeState {
     ipc_switch_count: u64,
     async_completed_count: u64,
     upcall_seq: u64,
+    upcalls_published: u32,
+    security_violations: u32,
     snapshot_seq: u32,
     attached_domains_mask: u32,
     focus_generation: u64,
-    active_channel_id: u32,
-    active_proc_gen: u32,
+    next_proc_gen: u32,
     decoder: InputDecoderState,
     channels: PinnedChannelTable<4>,
-    leases: IpcLeaseTable<1>,
     anchors: TerminalLifecycleAnchorTable<4>,
     surface_leases: [SurfaceLease; SURFACE_LEASE_SYNC_MAX_SLOTS],
     surface_lease_count: u8,
     last_lease_epoch: u32,
 }
 
-static mut BRIDGE_READY: bool = false;
+static BRIDGE_READY: AtomicBool = AtomicBool::new(false);
 static mut BRIDGE: MaybeUninit<ConsoleBridgeState> = MaybeUninit::zeroed();
 
 #[inline(never)]
 fn bridge_mut() -> Option<&'static mut ConsoleBridgeState> {
-    let ready = &raw const BRIDGE_READY;
-    // SAFETY: Single-core BSP syscall/trap handler has exclusive access once `BRIDGE_READY` is `true`.
-    unsafe {
-        if !*ready {
-            return None;
-        }
-        Some(&mut *(&raw mut BRIDGE).cast::<ConsoleBridgeState>())
+    if !BRIDGE_READY.load(Ordering::Acquire) {
+        return None;
     }
+    // SAFETY: Single-core BSP syscall/trap handler has exclusive access once `BRIDGE_READY` is `true`.
+    Some(unsafe { &mut *(&raw mut BRIDGE).cast::<ConsoleBridgeState>() })
 }
 
 #[inline]
@@ -76,20 +71,22 @@ fn bridge_ref() -> Option<&'static ConsoleBridgeState> {
 pub struct BridgeInitFacts {
     pub fb_desc: Option<BootFramebufferDesc>,
     pub portal_hhdm_va: u64,
-    pub dual_cpl3_active: bool,
+    pub multi_cpl3_active: bool,
     pub ticks_executed: u64,
     pub active_procs: u16,
-    pub runnable_rt: u16,
     pub active_timers: u16,
     pub devices_discovered: u16,
     pub devices_online: u16,
     pub fw_nodes_verified: u16,
     pub disks_online: u16,
+    pub pcie_devices_found: u16,
     pub online_cpus: u8,
+    pub iommu_units: u8,
+    pub acpi_flags: u8,
+    pub cpu_sec_flags: u8,
+    pub hw_topology_epoch: u32,
     pub mem_committed_pages: u64,
     pub mem_total_pages: u64,
-    pub pool_used_blocks: u64,
-    pub pool_total_blocks: u64,
     pub policy_epoch: u64,
 }
 
@@ -129,26 +126,32 @@ pub unsafe fn init_bridge(facts_in: &BridgeInitFacts) -> bool {
         (*p).attached_domains_mask = compute_attached_domains_mask(&(*p).facts);
         (*p).upcall_seq = 1;
         (*p).focus_generation = 1;
-        (*p).active_proc_gen = 1;
+        (*p).next_proc_gen = 1;
         (*p).decoder.init_ps2_mouse();
-        BRIDGE_READY = true;
+        BRIDGE_READY.store(true, Ordering::Release);
         let st = &*p;
-        write_live_telemetry(
-            &st.facts,
-            &st.portal_hdr,
-            &LiveTelemDyn {
-                tick_seq: st.tick_seq,
-                ipc_switch_count: 0,
-                async_completed_count: 0,
-                snapshot_seq: 0,
-                domain_id: 0,
-                op_id: 0,
-                req_seq: 0,
-                attached_domains_mask: st.attached_domains_mask,
-            },
-        );
+        publish_bridge_status(st, 0, 0);
     }
     true
+}
+
+#[inline(never)]
+fn publish_bridge_status(st: &ConsoleBridgeState, op_id: u32, req_seq: u32) {
+    publish_fast_status(
+        &st.facts,
+        &st.portal_hdr,
+        &FastStatusDyn {
+            tick_seq: st.tick_seq,
+            ipc_switch_count: st.ipc_switch_count,
+            async_completed_count: st.async_completed_count,
+            snapshot_seq: st.snapshot_seq,
+            op_id,
+            req_seq,
+            attached_domains_mask: st.attached_domains_mask,
+            security_violations: st.security_violations,
+            upcalls_published: st.upcalls_published,
+        },
+    );
 }
 
 /// Handle `ClosedSyscallOp::SurfaceCommitOp` (21): single-trap batched PAT-WC blit from SHM
@@ -167,7 +170,8 @@ pub fn handle_surface_commit(caller_pid: u16, rect_count: u64) -> u64 {
         st.surface_lease_count = count as u8;
         st.last_lease_epoch = snap_ep;
     }
-    let active_lease = st.surface_leases[..usize::from(st.surface_lease_count)]
+    let lease_n = usize::from(st.surface_lease_count).min(SURFACE_LEASE_SYNC_MAX_SLOTS);
+    let active_lease = st.surface_leases[..lease_n]
         .iter()
         .find(|l| l.is_active() && l.owner_pid == caller_pid);
     blit_dirty_batch_from_shm(
@@ -228,9 +232,11 @@ pub fn handle_service_bind_channel(
         return u64::MAX;
     };
     let sid = session_id.max(1);
+    let proc_gen = st.next_proc_gen;
+    st.next_proc_gen = st.next_proc_gen.saturating_add(1).max(1);
     let spec = ChannelPinSpec {
         client_pid,
-        client_proc_gen: st.active_proc_gen,
+        client_proc_gen: proc_gen,
         client_domain_id: DOMAIN_CONSOLE,
         client_realm: ProcessRealm::UserSession,
         service_domain_id: DOMAIN_GOV,
@@ -249,7 +255,7 @@ pub fn handle_service_bind_channel(
         job_slot: 0,
         active: 1,
         realm: ProcessRealm::UserSession as u8,
-        proc_gen: st.active_proc_gen,
+        proc_gen,
         session_id: sid,
         surface_cap_slot: st.portal_hdr.surface_cap_slot,
         input_cap_slot: st.portal_hdr.input_cap_slot,
@@ -257,9 +263,9 @@ pub fn handle_service_bind_channel(
         stream_id: 1,
     };
     if st.anchors.register_anchor(broker_realm, anchor).is_err() {
+        let _ = st.channels.revoke_by_process(client_pid, proc_gen);
         return u64::MAX;
     }
-    st.active_channel_id = cid;
     u64::from(cid)
 }
 
@@ -276,7 +282,7 @@ fn push_domain_upcall(
     };
     let seq = st.upcall_seq;
     st.upcall_seq = st.upcall_seq.saturating_add(1);
-    let _ = push_shm_upcall_event(
+    if push_shm_upcall_event(
         st.facts.portal_hhdm_va,
         seq,
         kind as u16,
@@ -284,7 +290,12 @@ fn push_domain_upcall(
         u32::from(subject_id),
         detail_code,
         st.tick_seq,
-    );
+    ) {
+        st.upcalls_published = st.upcalls_published.saturating_add(1);
+    }
+    if kind == KernelUpcallKind::SecurityViolation {
+        st.security_violations = st.security_violations.saturating_add(1);
+    }
 }
 
 /// Publish an isolated CPL3 driver fault into the lock-free SHM `UpcallRing` for Ring 1.
@@ -292,52 +303,45 @@ fn push_domain_upcall(
 pub fn record_driver_fault(dom: u32, pid: u16, vec: u32) {
     push_domain_upcall(KernelUpcallKind::DomainFault, dom, pid, vec);
 }
-
+/// Publish an isolated user/service process exit into the lock-free SHM `UpcallRing` for Ring 1.
+#[inline]
+pub fn record_proc_exited(dom: u32, pid: u16, reason: u32) {
+    push_domain_upcall(KernelUpcallKind::ProcExited, dom, pid, reason);
+}
 /// Publish a Ring 2 privilege escalation block into the lock-free SHM `UpcallRing` for Ring 1.
 #[inline]
 pub fn record_security_violation(dom: u32, pid: u16, op: u32) {
     push_domain_upcall(KernelUpcallKind::SecurityViolation, dom, pid, op);
 }
-
-/// Atomically tear down a Ring 2 terminal anchor, revoking all its pinned channels & IPC leases.
+/// Atomically tear down ONLY `pid`'s Ring 2 terminal anchor, pinned channels & surface leases.
 #[cold]
 pub fn teardown_ring2_terminal(pid: u16) -> bool {
     let Some(st) = bridge_mut() else {
         return false;
     };
-    let ok = st
-        .anchors
-        .teardown_terminal_anchor(pid, st.active_proc_gen, &mut st.channels, &mut st.leases)
-        .is_ok();
+    let ok = st.anchors.teardown_by_pid(pid, &mut st.channels);
     for l in &mut st.surface_leases {
         if l.owner_pid == pid {
-            *l = SurfaceLease::EMPTY;
+            l.active = 0;
+            l.owner_pid = 0;
         }
     }
-    st.active_channel_id = 0;
-    st.active_proc_gen = st.active_proc_gen.saturating_add(1);
     ok
 }
-
-/// Returns `true` iff Ring 1's Domain B `UpcallRing` has pending kernel-published events.
-pub fn has_pending_ring1_upcalls() -> bool {
-    bridge_ref().is_some_and(|st| has_pending_upcalls(st.facts.portal_hhdm_va))
-}
-
 #[inline(always)]
 fn lease_sync_slot(portal_hhdm_va: u64) -> &'static SurfaceLeaseSyncSlot {
     let va = portal_hhdm_va.wrapping_add(KERN_CONSOLE_SHM_SURFACE_LEASES_OFF as u64);
     // SAFETY: Domain B Page 1 (`6144..6400`, R2 UNMAPPED) holds `SurfaceLeaseSyncSlot` under HHDM.
     unsafe { &*(va as *const SurfaceLeaseSyncSlot) }
 }
-
-/// True iff Ring 1's Domain B slot marks Layer 2 Trusted Approval modal active (0 Ring 2 reads).
-#[inline]
-pub fn is_trusted_modal_active() -> bool {
-    bridge_ref()
-        .is_some_and(|st| lease_sync_slot(st.facts.portal_hhdm_va).is_trusted_modal_active())
+/// True iff Domain B `UpcallRing` has pending kernel events or Layer 2 Trusted Modal is active.
+#[inline(never)]
+pub fn has_pending_ring1_upcall_or_modal() -> bool {
+    bridge_ref().is_some_and(|st| {
+        let va = st.facts.portal_hhdm_va;
+        has_pending_upcalls(va) || lease_sync_slot(va).is_trusted_modal_active()
+    })
 }
-
 /// True iff Ring 1's watchdog confirmed Ring 2 acknowledged a forced rerender epoch (Domain B).
 #[inline]
 pub fn is_watchdog_rerender_acked() -> bool {
@@ -348,7 +352,7 @@ pub fn is_watchdog_rerender_acked() -> bool {
 /// Stamp kernel-verified `AuthenticatedPeer` and truthful live telemetry before Ring 2 -> Ring 1 handoff.
 #[inline(never)]
 pub fn prepare_idl_handoff(
-    domain_id: u16,
+    _domain_id: u16,
     op_id: u32,
     req_seq: u32,
     caller_pid: u16,
@@ -360,13 +364,11 @@ pub fn prepare_idl_handoff(
     st.ipc_switch_count = st.ipc_switch_count.saturating_add(1);
     st.snapshot_seq = st.snapshot_seq.saturating_add(1);
 
-    let peer = if st.active_channel_id != 0 {
-        match st.channels.authenticate_call(
-            st.active_channel_id,
-            caller_pid,
-            st.active_proc_gen,
-            caller_realm,
-        ) {
+    let peer = if st.channels.active_count() > 0 {
+        match st
+            .channels
+            .authenticate_client_call(caller_pid, caller_realm)
+        {
             Ok((_, p)) => p,
             Err(_) => return u64::MAX,
         }
@@ -378,7 +380,7 @@ pub fn prepare_idl_handoff(
             principal_kind: st.portal_hdr.principal_kind,
             session_max_tier: st.portal_hdr.session_max_tier,
             reserved0: 0,
-            caller_proc_gen: st.active_proc_gen,
+            caller_proc_gen: st.next_proc_gen,
             session_id: st.portal_hdr.session_id.max(1),
             session_rights_mask: st.portal_hdr.session_rights_mask,
             channel_id: 0,
@@ -394,24 +396,7 @@ pub fn prepare_idl_handoff(
         core::ptr::write_volatile(peer_va as *mut AuthenticatedPeer, peer);
     }
 
-    if req_seq == 0 || request_needs_live_telemetry(st.facts.portal_hhdm_va) {
-        write_live_telemetry(
-            &st.facts,
-            &st.portal_hdr,
-            &LiveTelemDyn {
-                tick_seq: st.tick_seq,
-                ipc_switch_count: st.ipc_switch_count,
-                async_completed_count: st.async_completed_count,
-                snapshot_seq: st.snapshot_seq,
-                domain_id,
-                op_id,
-                req_seq,
-                attached_domains_mask: st.attached_domains_mask,
-            },
-        );
-    } else {
-        publish_fast_status(&st.facts, st.tick_seq, st.ipc_switch_count);
-    }
+    publish_bridge_status(st, op_id, req_seq);
     0
 }
 

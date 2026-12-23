@@ -9,6 +9,7 @@ pub mod fault;
 pub mod lease_table;
 pub mod notification;
 pub mod reply;
+pub mod terminal_anchor;
 
 pub use buffer::IpcBuffer;
 pub use channel_pin::{

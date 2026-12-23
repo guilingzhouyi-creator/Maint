@@ -9,6 +9,30 @@ pub struct AtomicMode {
     _not_send: PhantomData<*const ()>,
 }
 
+/// RAII guard preventing thread preemption in atomic scheduler sections (`0` unsafe).
+#[derive(Debug)]
+pub struct PreemptDisabledGuard {
+    mode: AtomicMode,
+}
+
+impl PreemptDisabledGuard {
+    #[inline]
+    #[must_use]
+    pub const fn enter() -> Self {
+        Self {
+            mode: AtomicMode {
+                _not_send: PhantomData,
+            },
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn atomic_mode(&self) -> &AtomicMode {
+        &self.mode
+    }
+}
+
 /// RAII guard disabling local maskable interrupts (`cli`) and restoring prior IF on drop.
 #[derive(Debug)]
 pub struct DisableLocalIrqGuard {

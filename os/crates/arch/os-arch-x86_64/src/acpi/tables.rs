@@ -118,15 +118,61 @@ pub struct DmarDrhdUnit {
     pub register_base_phys: u64,
 }
 
+/// One Intel VT-d DRHD `DeviceScope` binding a specific PCI endpoint/bridge BDF to a DRHD unit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DmarDeviceScope {
+    pub unit_idx: u8,
+    pub scope_type: u8,
+    pub segment: u16,
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DmarInfo {
     pub host_addr_width_bits: u8,
     pub flags: u8,
     pub units: [DmarDrhdUnit; 8],
     pub unit_count: usize,
+    pub scopes: [DmarDeviceScope; 32],
+    pub scope_count: usize,
 }
 
-/// Parse Intel VT-d `DMAR` table and extract up to 8 `DRHD` hardware remapping units.
+impl DmarInfo {
+    /// Resolve the authoritative VT-d DRHD unit index owning PCI `(segment, bus, dev, func)`.
+    ///
+    /// Checks explicit `DeviceScope` endpoint/bridge matches first, then falls back to any DRHD
+    /// unit on the same PCI segment with `INCLUDE_PCI_ALL` (`flags & 1 != 0`).
+    #[must_use]
+    pub const fn resolve_iommu_unit_for_bdf(
+        &self,
+        segment: u16,
+        bus: u8,
+        dev: u8,
+        func: u8,
+    ) -> Option<u8> {
+        let mut i = 0usize;
+        while i < self.scope_count && i < self.scopes.len() {
+            let sc = self.scopes[i];
+            if sc.segment == segment && sc.bus == bus && sc.dev == dev && sc.func == func {
+                return Some(sc.unit_idx);
+            }
+            i += 1;
+        }
+        let mut u = 0usize;
+        while u < self.unit_count && u < self.units.len() {
+            let unit = self.units[u];
+            if unit.segment == segment && (unit.flags & 1) != 0 {
+                return Some(u as u8);
+            }
+            u += 1;
+        }
+        None
+    }
+}
+
+/// Parse Intel VT-d `DMAR` table and extract up to 8 `DRHD` units and 32 `DeviceScope` entries.
 #[cold]
 pub fn parse_dmar(raw: &[u8]) -> Result<DmarInfo, KernelErrorCode> {
     validate_acpi_sdt_table(raw, ACPI_SIG_DMAR)?;
@@ -138,6 +184,8 @@ pub fn parse_dmar(raw: &[u8]) -> Result<DmarInfo, KernelErrorCode> {
         flags: raw[ACPI_SDT_HEADER_BYTES + 1],
         units: [DmarDrhdUnit::default(); 8],
         unit_count: 0,
+        scopes: [DmarDeviceScope::default(); 32],
+        scope_count: 0,
     };
     let mut off = ACPI_SDT_HEADER_BYTES + 12;
     while off + 4 <= raw.len() {
@@ -151,12 +199,36 @@ pub fn parse_dmar(raw: &[u8]) -> Result<DmarInfo, KernelErrorCode> {
             if register_base_phys == 0 || !register_base_phys.is_multiple_of(4096) {
                 return Err(KernelErrorCode::InvalidField);
             }
+            let unit_idx = info.unit_count as u8;
+            let seg = read_u16_le(raw, off + 6);
             info.units[info.unit_count] = DmarDrhdUnit {
                 flags: raw[off + 4],
-                segment: read_u16_le(raw, off + 6),
+                segment: seg,
                 register_base_phys,
             };
             info.unit_count += 1;
+            let mut s_off = off + 16;
+            let end_off = off + remapping_len;
+            while s_off + 8 <= end_off && info.scope_count < info.scopes.len() {
+                let s_type = raw[s_off];
+                let s_len = usize::from(raw[s_off + 1]);
+                if s_len < 8 || s_off + s_len > end_off {
+                    break;
+                }
+                let start_bus = raw[s_off + 5];
+                let dev = raw[s_off + 6];
+                let func = raw[s_off + 7];
+                info.scopes[info.scope_count] = DmarDeviceScope {
+                    unit_idx,
+                    scope_type: s_type,
+                    segment: seg,
+                    bus: start_bus,
+                    dev,
+                    func,
+                };
+                info.scope_count += 1;
+                s_off += s_len;
+            }
         }
         off += remapping_len;
     }

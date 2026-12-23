@@ -20,8 +20,6 @@ use crate::preauth::PreAuthLaneTable;
 use super::runqueue::MAX_PRIORITY;
 use super::thread_arena::ThreadArena;
 
-const PAGE_ALIGN_BYTES: u64 = 4096;
-
 /// Flag inside `HotProcState::flags` marking a process as currently running on a CPU.
 pub const PROC_FLAG_RUNNING: u8 = 1 << 0;
 
@@ -215,7 +213,7 @@ impl<const MAX_PROCS: usize> ProcessArena<MAX_PROCS> {
     pub fn spawn(&mut self, spec: &ProcSpawnSpec) -> Result<ProcessHandle, KernelErrorCode> {
         if spec.vspace_id == 0
             || spec.page_table_root_phys == 0
-            || !spec.page_table_root_phys.is_multiple_of(PAGE_ALIGN_BYTES)
+            || !os_abi::constants::is_page_aligned(spec.page_table_root_phys)
             || spec.prio > MAX_PRIORITY
             || spec.home_cpu >= 64
             || spec.affinity_mask == 0

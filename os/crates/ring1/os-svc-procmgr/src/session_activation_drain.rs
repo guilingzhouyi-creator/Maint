@@ -1,0 +1,184 @@
+//! Lease release/renewal, `(instance_gen, idle_gen)` drain timers, scope-narrowing eviction
+//! (`SERVICE_ACTIVATION.md §4.1`), reaping, and session logout for [`SessionActivationTable`].
+
+use os_abi::error::KernelErrorCode;
+
+use crate::session_activation::SessionActivationTable;
+use crate::session_activation_types::{SessionInstanceState, SessionLeaseHandle};
+
+impl<const INSTANCES: usize, const LEASES: usize, const WAITERS: usize>
+    SessionActivationTable<INSTANCES, LEASES, WAITERS>
+{
+    /// Idempotent single-release per `(lease_slot, lease_gen)`; arms idle timer when last lease drops.
+    pub fn release_lease(
+        &mut self,
+        handle: SessionLeaseHandle,
+        now_tick: u64,
+    ) -> Result<u32, KernelErrorCode> {
+        let idx = usize::from(handle.lease_slot);
+        let Some(l) = self.leases.get_mut(idx) else {
+            return Err(KernelErrorCode::SlotNotFound);
+        };
+        if !l.active || l.lease_gen != handle.lease_gen || l.instance_gen != handle.instance_gen {
+            return Err(KernelErrorCode::InvalidGeneration);
+        }
+        let inst_slot = usize::from(l.instance_slot);
+        l.active = false;
+        let inst = &mut self.instances[inst_slot];
+        inst.active_leases = inst.active_leases.saturating_sub(1);
+        self.arm_idle_if_unused(inst_slot, now_tick);
+        Ok(self.instances[inst_slot].idle_gen)
+    }
+
+    /// Renew an active lease before expiration, invalidating any pending idle timer generation.
+    pub fn renew_lease(
+        &mut self,
+        handle: SessionLeaseHandle,
+        extra_ttl_ticks: u64,
+        now_tick: u64,
+    ) -> Result<u64, KernelErrorCode> {
+        if extra_ttl_ticks == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        let idx = usize::from(handle.lease_slot);
+        let Some(l) = self.leases.get_mut(idx) else {
+            return Err(KernelErrorCode::SlotNotFound);
+        };
+        if !l.active || l.lease_gen != handle.lease_gen || l.instance_gen != handle.instance_gen {
+            return Err(KernelErrorCode::InvalidGeneration);
+        }
+        let inst_slot = usize::from(l.instance_slot);
+        if self.instances[inst_slot].state != SessionInstanceState::Ready {
+            return Err(KernelErrorCode::InvalidRequest);
+        }
+        let new_exp = now_tick.saturating_add(extra_ttl_ticks);
+        l.expires_tick = new_exp;
+        self.instances[inst_slot].idle_deadline_tick = 0;
+        self.instances[inst_slot].idle_gen = self.instances[inst_slot].idle_gen.saturating_add(1);
+        Ok(new_exp)
+    }
+
+    pub(crate) fn arm_idle_if_unused(&mut self, inst_slot: usize, now_tick: u64) {
+        let inst = &mut self.instances[inst_slot];
+        if inst.state == SessionInstanceState::Ready
+            && inst.active_leases == 0
+            && inst.inflight_calls == 0
+            && inst.waiter_count == 0
+        {
+            inst.idle_gen = inst.idle_gen.saturating_add(1);
+            inst.idle_deadline_tick = now_tick.saturating_add(inst.idle_ttl_ticks);
+        }
+    }
+
+    /// Fire an idle drain timer strictly matching `(inst_slot, instance_gen, idle_gen)`.
+    pub fn fire_idle_timer(
+        &mut self,
+        inst_slot: usize,
+        expected_instance_gen: u32,
+        expected_idle_gen: u32,
+        now_tick: u64,
+    ) -> Result<(), KernelErrorCode> {
+        let Some(inst) = self.instances.get_mut(inst_slot) else {
+            return Err(KernelErrorCode::SlotNotFound);
+        };
+        if inst.state != SessionInstanceState::Ready
+            || inst.instance_gen != expected_instance_gen
+            || inst.idle_gen != expected_idle_gen
+            || inst.active_leases > 0
+            || inst.inflight_calls > 0
+            || inst.idle_deadline_tick == 0
+            || now_tick < inst.idle_deadline_tick
+        {
+            return Err(KernelErrorCode::InvalidGeneration);
+        }
+        inst.state = SessionInstanceState::Closing;
+        Ok(())
+    }
+
+    /// Handle scope narrowing (`SERVICE_ACTIVATION.md §4.1`): revokes `principal_id`'s leases and,
+    /// when `shared_data_tainted` is true, immediately evicts the shared generation (`Closing`).
+    pub fn narrow_principal_scope(
+        &mut self,
+        inst_slot: usize,
+        expected_gen: u32,
+        principal_id: u32,
+        shared_data_tainted: bool,
+        now_tick: u64,
+    ) -> Result<usize, KernelErrorCode> {
+        let Some(inst) = self.instances.get(inst_slot) else {
+            return Err(KernelErrorCode::SlotNotFound);
+        };
+        if inst.instance_gen != expected_gen || inst.state != SessionInstanceState::Ready {
+            return Err(KernelErrorCode::InvalidGeneration);
+        }
+        let mut revoked = 0usize;
+        for l in &mut self.leases {
+            if l.active
+                && usize::from(l.instance_slot) == inst_slot
+                && l.instance_gen == expected_gen
+                && (shared_data_tainted || l.principal_id == principal_id)
+            {
+                l.active = false;
+                revoked += 1;
+            }
+        }
+        let inst = &mut self.instances[inst_slot];
+        inst.active_leases = inst.active_leases.saturating_sub(revoked as u16);
+        if shared_data_tainted {
+            inst.state = SessionInstanceState::Closing;
+        } else {
+            self.arm_idle_if_unused(inst_slot, now_tick);
+        }
+        Ok(revoked)
+    }
+
+    /// Complete physical teardown (`Closing -> Reaped`) or quarantine on teardown failure.
+    pub fn complete_reap(
+        &mut self,
+        inst_slot: usize,
+        expected_gen: u32,
+        teardown_ok: bool,
+    ) -> Result<SessionInstanceState, KernelErrorCode> {
+        let Some(inst) = self.instances.get_mut(inst_slot) else {
+            return Err(KernelErrorCode::SlotNotFound);
+        };
+        if inst.instance_gen != expected_gen || inst.state != SessionInstanceState::Closing {
+            return Err(KernelErrorCode::InvalidGeneration);
+        }
+        inst.state = if teardown_ok {
+            SessionInstanceState::Reaped
+        } else {
+            SessionInstanceState::Quarantined
+        };
+        Ok(inst.state)
+    }
+
+    /// Explicit session logout: revoke all leases/waiters in `session_gen` and close its instances.
+    pub fn logout_session(&mut self, session_gen: u32) -> usize {
+        let mut closed = 0usize;
+        for (idx, inst) in self.instances.iter_mut().enumerate() {
+            if inst.key.session_gen == session_gen
+                && matches!(
+                    inst.state,
+                    SessionInstanceState::Starting | SessionInstanceState::Ready
+                )
+            {
+                inst.state = SessionInstanceState::Closing;
+                inst.active_leases = 0;
+                inst.waiter_count = 0;
+                closed += 1;
+                for l in &mut self.leases {
+                    if l.active && usize::from(l.instance_slot) == idx {
+                        l.active = false;
+                    }
+                }
+                for w in &mut self.waiters {
+                    if w.active && usize::from(w.instance_slot) == idx {
+                        w.active = false;
+                    }
+                }
+            }
+        }
+        closed
+    }
+}

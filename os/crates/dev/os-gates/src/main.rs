@@ -1,6 +1,6 @@
 //! Entry point for `os-gates`: independent mechanical boundary verification for `os/`.
 //!
-//! Enforces all 21 locked gates (LD-1 through LD-7 + LD-W1/LD-W2 + Driver Isolation + Hygiene + Baseline v2 + User/IDL/Arch/NoHardcoded/Anti-Dup/NoJargon/ColorIsolation SSOT):
+//! Enforces all 29 locked gates (LD-1 through LD-7 + LD-W1/LD-W2 + Driver Isolation + Hygiene + Baseline v2 + User/IDL/Arch/NoHardcoded/Anti-Dup/NoJargon/ColorIsolation/DataDriverIsolation/StaticMutBudget/ZeroDataDOD/NoScatteredLiterals/ZeroHeapStrict/SingleAuthority/BaremetalIcf/NoMockTelemetry SSOT):
 //! 1. `OS_RING0_NO_CORE_OR_ALLOC`
 //! 2. `OS_RING1_CORE_WHITELIST`
 //! 3. `OS_MODULE_SIZE` (<= 450 lines/file, 0 unconditional dead_code, mandatory ALLOW_REASON)
@@ -14,7 +14,7 @@
 //! 11. `OS_DRIVER_TIER_ISOLATION`
 //! 12. `OS_NO_SCATTERED_DOMAIN_OR_ACPI_STRINGS`
 //! 13. `OS_NO_DUPLICATE_UTIL_OR_MODULO_RING`
-//! 14. `OS_BASELINE_CONTRACT` (Schema v2: >= 97 metrics, >= 34 footprints, 0-alloc invariant)
+//! 14. `OS_BASELINE_CONTRACT` (Schema v2: >= 115 metrics, >= 42 footprints, >= 8 binaries, 0-alloc invariant)
 //! 15. `OS_USER_ALLOC_ISOLATION` (CPL3 `os-alloc`/`os-user-rt` isolated from Ring 0/drivers/Ring 1 libs; audited unsafe budgets)
 //! 16. `OS_IDL_SSOT_NO_HARDCODED_COMMANDS` (`os-console` zero hardcoded `COMMAND_SPECS`)
 //! 17. `OS_ARCH_NO_RAW_MSR_OR_PORT_LITERALS` (MSR/PIC/PS2 hex literals centralized in `cpu/msr.rs`/`cpu/syscall.rs`)
@@ -22,13 +22,24 @@
 //! 19. `OS_NO_CROSS_LAYER_DUPLICATION` (zero duplicate `SharedEpochTracker`/`SmpScheduler`/`encode_pixel`/`wrap_idx`/`SYSCALL_*`/display fonts)
 //! 20. `OS_NO_JARGON_OR_DUMMY_SECRETS` (zero third-party theme brands, jargon buzzwords, or dummy hex secrets in prod `src/`)
 //! 21. `OS_COLOR_ISOLATION_STRICT` (zero trusted palette/approval/supervisor authority tokens in Ring 2 `os-console`/`os-console-bin`)
+//! 22. `OS_DATA_DRIVER_STRICT_ISOLATION` (zero driver/MMIO leaks in Ring 1 data services; zero service deps in Tier 1 drivers)
+//! 23. `OS_STATIC_MUT_AUDIT_BUDGET` (zero `static mut` outside `os-kernel`; strict ratchet inside `os-kernel`)
+//! 24. `OS_ZERO_DATA_AND_CACHELINE_DOD` (strict W^X PHDRS on all bare-metal `.ld` scripts + compile-time ABI cache-line locks)
+//! 25. `OS_NO_SCATTERED_ARCH_OR_PAGE_LITERALS` (52-bit page masks, LAPIC/higher-half bases centralized in `os-abi::constants::memory`)
+//! 26. `OS_ZERO_HEAP_STRICT_RING0_DRIVERS` (zero `alloc`/heap containers across Ring 0, Arch, Boot, Drivers, and core Ring 1)
+//! 27. `OS_SINGLE_AUTHORITY_NO_DUAL_COMPAT` (zero dual-read/dual-write telemetry/reply shims or duplicate `DmaWindowTable`)
+//! 28. `OS_BAREMETAL_ICF_AND_SIZE_RATCHET` (`[profile.release-baremetal]` `opt-level = "z"` + `--icf=all`/`--strip-all` on all 7 ELFs)
+//! 29. `OS_NO_MOCK_TELEMETRY_OR_HARDCODED_BUS` (zero hardcoded bus/policy mocks or static zero Ring 0 telemetry + Page 0 DOD locks)
+//! 30. `OS_NO_BLOCKING_MODAL_OR_STRING_DECISION` (zero blocking `sys_wait_notify` inside `sysd` UI/dispatch, zero `"BLOCKED:"` string decision in Ring 2, zero unknown-realm `UserSession` fallback in Ring 0)
 
 #![forbid(unsafe_code)]
 
 mod arch_kani;
 mod checks;
 mod driver_hygiene;
+mod isolation_dod;
 mod security_gates;
+mod telemetry_gates;
 mod user_idl_gates;
 
 use std::env;
@@ -59,7 +70,7 @@ fn main() -> ExitCode {
     };
     let violations = checks::run_all_gates(&os_root);
     if violations.is_empty() {
-        println!("os-gates: PASS (0 violations across all 21 boundary gates)");
+        println!("os-gates: PASS (0 violations across all 30 boundary gates)");
         ExitCode::SUCCESS
     } else {
         for v in &violations {

@@ -38,7 +38,7 @@ use super::uefi_fs::{
 };
 
 /// Result of staging optional Ring 1 `SYSD.ELF`, Ring 2 `CONSOLE.ELF`, and isolated `BLKDRV.ELF`.
-pub struct DualCpl3Staged {
+pub struct MultiCpl3Staged {
     pub sysd: Option<InitUserProcessDesc>,
     pub console: Option<InitUserProcessDesc>,
     pub blkdrv: Option<InitUserProcessDesc>,
@@ -65,7 +65,7 @@ impl Drop for EspPagesGuard {
 // ALLOW_REASON: bare-metal UEFI staging helper passes explicit physical/UEFI descriptors without heap and satisfies `REV001_UNSAFE_SAFETY`.
 #[allow(clippy::too_many_arguments, clippy::unnecessary_safety_comment)]
 // SAFETY: Caller invokes before `ExitBootServices` after higher-half kernel/ACPI/FB mappings exist.
-pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
+pub unsafe fn stage_multi_cpl3_bundle<S: PageFrameSink>(
     image_handle: *mut c_void,
     bs: *mut EfiBootServices,
     sink: &mut S,
@@ -74,7 +74,7 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
     kernel_sha256: &[u8; 32],
     gop_fb: Option<&BootFramebufferDesc>,
     interactive_mode: bool,
-) -> Result<DualCpl3Staged, KernelErrorCode> {
+) -> Result<MultiCpl3Staged, KernelErrorCode> {
     const CONSOLE_PATH: [u16; 20] = ascii_to_utf16z(b"\\EFI\\OS\\CONSOLE.ELF");
     const SYSD_PATH: [u16; 17] = ascii_to_utf16z(b"\\EFI\\OS\\SYSD.ELF");
     const BLKDRV_PATH: [u16; 19] = ascii_to_utf16z(b"\\EFI\\OS\\BLKDRV.ELF");
@@ -97,7 +97,7 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
         &CONSOLE_PATH,
         KERN_USER_CONSOLE_MAX_IMAGE_BYTES / ABI_PAGE_BYTES,
     ) else {
-        return Ok(DualCpl3Staged {
+        return Ok(MultiCpl3Staged {
             sysd: None,
             console: None,
             blkdrv: None,
@@ -311,7 +311,7 @@ pub unsafe fn stage_dual_cpl3_bundle<S: PageFrameSink>(
         None
     };
 
-    Ok(DualCpl3Staged {
+    Ok(MultiCpl3Staged {
         sysd: sysd_desc,
         console: Some(console_desc),
         blkdrv: blkdrv_desc,

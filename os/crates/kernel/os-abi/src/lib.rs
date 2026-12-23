@@ -1,8 +1,8 @@
 //! Zero-dependency bare-metal `#![no_std]`, `#![forbid(unsafe_code)]` strict ABI
 //! for non-POSIX, Zero-PTY, capability-governed native Rust kernels (`os-abi`).
 //!
-//! Organized into 10 layered domain submodules (`codec`, `constants`, `display`, `driver`, `idl`,
-//! `input`, `ipc`, `process`, `storage`, `sync`) with flat module aliases re-exported at root.
+//! Organized into 11 layered domain submodules (`codec`, `constants`, `display`, `driver`, `idl`,
+//! `input`, `ipc`, `ports`, `process`, `storage`, `sync`) with flat module aliases re-exported at root.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -15,6 +15,7 @@ pub mod driver;
 pub mod idl;
 pub mod input;
 pub mod ipc;
+pub mod ports;
 pub mod process;
 pub mod storage;
 pub mod sync;
@@ -31,10 +32,10 @@ pub use display::{
 pub(crate) use driver::driver_id;
 pub use driver::{
     accel_grant, blkdrv_shm, block_abi, device_abi, dma_nvme, driver_grant, driver_loop,
-    driver_ports, inputdrv_shm, nvme, passthrough_abi,
+    driver_ports, gpudrv_shm, hw_inventory_snapshot, inputdrv_shm, nvme, passthrough_abi,
 };
 pub use idl::{catalog_view, typed_table_reply};
-pub use input::{input_abi, pointer_abi};
+pub use input::{input_abi, pointer_abi, ps2_emergency};
 pub(crate) use ipc::plan_fsm;
 pub use ipc::{
     async_abi, batch_ipc, bus_frame, bus_payload, bus_reply, console_shm, descriptors, fast_ipc,
@@ -43,13 +44,13 @@ pub use ipc::{
 pub(crate) use process::init_proc_abi;
 pub use process::{
     addressing, arch_port, boot, boot_handoff, boot_info, cap_obj, fast_status, firmware_abi,
-    page_grant, proc_snapshot, procmgr_abi, rescue_diag, rescue_port, syscall_abi, thread_abi,
-    topology,
+    page_grant, proc_snapshot, procmgr_abi, pt_xray, rescue_diag, rescue_port, runtime_telemetry,
+    sys_log, syscall_abi, thread_abi, topology,
 };
 pub use storage::storage_fs_abi;
 pub use sync::{
-    bitset_pool, fixed_ring, lockfree, mpsc_ring, shared_epoch, shm_ring, shm_slot, shm_spsc,
-    slot_mask, state_machine,
+    bitset_pool, circuit_breaker, fixed_ring, lockfree, mpsc_ring, shared_epoch, shm_ring,
+    shm_slot, shm_spsc, slot_mask, state_machine,
 };
 
 pub use accel_grant::{AccelQueueGrant, TimelineFence};
@@ -126,8 +127,7 @@ pub use compositor_abi::{
     SURFACE_LAYER_FLAG_TRUSTED_OVERLAY, SurfaceLayerDesc,
 };
 pub use console_shm::{
-    CONSOLE_IPC_FLAG_NEEDS_TELEMETRY, ConsoleDirtyBatch, ConsoleIpcReply, ConsoleIpcRequest,
-    ConsoleLiveTelemetry, ConsoleStreamChunkInline, KERN_USER_EXIT_PORTAL_ERR,
+    ConsoleDirtyBatch, ConsoleIpcReply, ConsoleIpcRequest, KERN_USER_EXIT_PORTAL_ERR,
     KERN_USER_EXIT_POWER_HALT, KERN_USER_EXIT_RING2_TERMINATED, KERN_USER_EXIT_SELFCHECK_OK,
     KERN_USER_EXIT_SYSCALL_OP, KERN_WAIT_FLAG_COMMIT_DIRTY, SHM_INPUT_RING_CONS_TAIL_OFF,
     SHM_INPUT_RING_PROD_HEAD_OFF, SHM_INPUT_RING_SLOTS_OFF, SHM_UPCALL_RING_BYTES,
@@ -158,8 +158,22 @@ pub use driver_loop::{
 pub use driver_ports::{BoundDeviceTable, ClassBindProfile, DriverIdAllocator};
 pub use error::KernelErrorCode;
 pub use fast_ipc::{FastIpcCapCall, FastIpcReply};
-pub use firmware_abi::{FirmwareNodeDesc, FirmwareNodeKind, FirmwareTablePort};
+pub use firmware_abi::{
+    FW_SNAPSHOT_DEFAULT_MAX_NODES, FirmwareNodeDesc, FirmwareNodeKind, FirmwareTablePort,
+    KernelFirmwareSnapshot,
+};
 pub use fixed_ring::FixedRing;
+pub use gpudrv_shm::{
+    GPUDRV_CMD_RING_SLOTS, GPUDRV_PORTAL_MAGIC, GPUDRV_SHM_BYTES, GPUDRV_STATE_QUARANTINED,
+    GPUDRV_STATE_READY, GPUDRV_STATE_TDR_RESET, GPUDRV_STATE_UNBOUND, GpuCommandDesc,
+    GpuEngineClass, VIRTIO_GPU_CMD_GET_DISPLAY_INFO, VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
+    VIRTIO_GPU_CMD_RESOURCE_CREATE_2D, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+    VIRTIO_GPU_CMD_RESOURCE_UNREF, VIRTIO_GPU_CMD_SET_SCANOUT, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
+    VIRTIO_GPU_RESP_OK_NODATA,
+};
+pub use hw_inventory_snapshot::{
+    HW_INVENTORY_DEFAULT_MAX_DEVS, HardwareInventorySnapshot, stable_device_uid,
+};
 pub use idl::{
     IdlCell, IdlColumnDesc, IdlDecodedField, IdlEffectMask, IdlFieldValue, IdlMessageHeader,
     IdlOpContract, IdlParamSpec, IdlPrimitiveType, IdlResultTable, IdlWireReader, IdlWireWriter,
@@ -210,6 +224,11 @@ pub use pointer_abi::{
 };
 pub use policy::{BudgetContextDesc, PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
 pub use policy_desc::{SVC_POLICY_DESC_BYTES, StaticPolicyDesc};
+pub use ports::{
+    BlockCachePort, CpuTopologyProbePort, EventLogSinkPort, GpuQueuePort, HardwareEnumeratorPort,
+    LogSeverity, MemoryPressureLevel, PageTableInspectorPort, PageTableWalkTrace,
+    PurposeEnforcerPort, RenderBackendPort, SchedulerPolicyPort,
+};
 pub use proc_snapshot::{
     KernelProcessTableSnapshot, PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotEntry,
     ProcessSnapshotState, ProcessTableView,
@@ -218,6 +237,7 @@ pub use procmgr_abi::{
     DeviceAdmissionReq, DeviceAdmissionVerdict, DomainTeardownHookPort, HeartbeatFrame,
     KernelLoopTelemetry, ManagedUnitKind, ProcControlPort, ProcExitNotify, ProcSpawnRequest,
 };
+pub use pt_xray::{ABI_PT_XRAY_MAGIC, PageTableFaultSnapshot, VmaFaultVerdict, classify_pt_fault};
 pub use rescue_diag::{
     RESCUE_DIAG_RING_SLOTS, RESCUE_ERR_PAYLOAD_BYTES, RESCUE_FLAG_QUARANTINED,
     RESCUE_FLAG_RECOVERABLE, RESCUE_FLAG_RESTARTED, RescueDiagClass, RescueDiagnosticRecord,
@@ -226,6 +246,12 @@ pub use rescue_diag::{
 pub use rescue_port::{
     RESCUE_FRAME_HEADER_BYTES, RESCUE_FRAME_TRAILER_BYTES, RESCUE_MAX_FRAME_BYTES,
     RESCUE_MAX_PAYLOAD_BYTES, RescueFrame, RescueOpcode, RescueTransportPort,
+};
+pub use runtime_telemetry::{
+    KernelRuntimeTelemetry, KernelRuntimeTelemetrySnapshot, RT_ACPI_FLAG_DMAR, RT_ACPI_FLAG_FADT,
+    RT_ACPI_FLAG_HPET, RT_ACPI_FLAG_MADT, RT_ACPI_FLAG_MCFG, RT_ACPI_FLAG_RSDP, RT_ACPI_FLAG_SRAT,
+    RT_ACPI_FLAG_XSDT, RT_CPU_FLAG_HYBRID, RT_CPU_FLAG_INVPCID, RT_CPU_FLAG_PCID, RT_CPU_FLAG_SMAP,
+    RT_CPU_FLAG_SMEP, RT_CPU_FLAG_WAITPKG,
 };
 pub use service_channel::{
     CachePersistPort, DigestAccelPort, NoopCachePersist, SERVICE_CHAN_FLAG_ALL,
@@ -247,6 +273,9 @@ pub use stream_abi::{
     STREAM_RING_DEFAULT_SLOTS, StreamBackpressureMode, StreamChunkHeader, StreamOriginBadge,
     StreamRenderHeartbeat,
 };
+pub use sys_log::{
+    ABI_ANOMALY_LOG_MAGIC, AnomalyLogRecord, DualLogStats, DualTierSystemLog, NormalLogEntry,
+};
 pub use syscall_abi::{
     ClosedSyscallOp, KERN_SYS_AUDIT_ACK, KERN_SYS_AUDIT_DRAIN, KERN_SYS_BUDGET_DERIVE,
     KERN_SYS_CAP_ATTENUATE, KERN_SYS_CAP_INVOKE_BATCH, KERN_SYS_CAP_INVOKE_FAST,
@@ -265,8 +294,7 @@ pub use topology::{
     MAX_NUMA_NODES, MAX_TOPOLOGY_CPUS,
 };
 pub use typed_table_reply::{
-    ABI_TYPED_TABLE_REPLY_MAGIC, ConsoleTypedTableReply, REPLY_KIND_STREAM_CHUNKS,
-    REPLY_KIND_TYPED_TABLE,
+    ABI_TYPED_TABLE_REPLY_MAGIC, ConsoleTypedTableReply, TYPED_TABLE_NOTICE_MAX_BYTES,
 };
 pub use units::{
     ByteFormatStyle, bytes_styled_width, duration_human_width, format_bytes_dual_parts,

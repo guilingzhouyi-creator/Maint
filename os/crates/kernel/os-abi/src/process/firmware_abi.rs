@@ -2,6 +2,8 @@
 //! arch-neutral `FirmwareTablePort` bridging Ring 0 read-only ACPI/UEFI/SMBIOS/TPM2 tables
 //! into Ring 1 control-plane & unprivileged firmware drivers (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use crate::codec::{crc32c_abi, write_bytes};
 use crate::constants::{
     ABI_FW_NODE_MAGIC, ABI_VERSION, BUS_KIND_FIRMWARE_TABLE, SVC_DEV_FLAG_ACS_ISOLATED,
@@ -180,4 +182,139 @@ pub trait FirmwareTablePort {
         kind_filter: Option<FirmwareNodeKind>,
         out: &mut [FirmwareNodeDesc],
     ) -> Result<usize, KernelErrorCode>;
+}
+
+/// Default firmware node capacity inside Domain A Page 0 (`64 + 8 * 64 = 576 B`).
+pub const FW_SNAPSHOT_DEFAULT_MAX_NODES: usize = 8;
+
+/// Lock-free Seqlock firmware node snapshot (`64 + MAX_NODES * 64` bytes; `576 B` for `MAX_NODES=8`)
+/// published by Ring 0 at Domain A Page 0 (`offset 3264..3840`, R0 RW | R1 RO | R2 RO).
+#[repr(C, align(64))]
+pub struct KernelFirmwareSnapshot<const MAX_NODES: usize = FW_SNAPSHOT_DEFAULT_MAX_NODES> {
+    seqlock: AtomicU32,
+    node_count: AtomicU32,
+    acpi_flags: AtomicU32,
+    _pad: [u32; 13],
+    nodes: [FirmwareNodeDesc; MAX_NODES],
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<KernelFirmwareSnapshot<8>>() == 576);
+    assert!(core::mem::align_of::<KernelFirmwareSnapshot<8>>() == 64);
+};
+
+impl<const MAX_NODES: usize> Default for KernelFirmwareSnapshot<MAX_NODES> {
+    fn default() -> Self {
+        Self::new_zero()
+    }
+}
+
+impl<const MAX_NODES: usize> KernelFirmwareSnapshot<MAX_NODES> {
+    #[must_use]
+    pub const fn new_zero() -> Self {
+        Self {
+            seqlock: AtomicU32::new(0),
+            node_count: AtomicU32::new(0),
+            acpi_flags: AtomicU32::new(0),
+            _pad: [0; 13],
+            nodes: [FirmwareNodeDesc::empty(); MAX_NODES],
+        }
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        (self.node_count.load(Ordering::Acquire) as usize).min(MAX_NODES)
+    }
+
+    #[inline(always)]
+    #[must_use]
+    pub fn acpi_flags(&self) -> u32 {
+        self.acpi_flags.load(Ordering::Acquire)
+    }
+
+    /// Reserve and zero-initialize the next boot firmware slot in place (zero 64 B stack staging).
+    #[cold]
+    pub fn alloc_boot_slot(&mut self) -> Option<&mut FirmwareNodeDesc> {
+        let cur = (self.node_count.load(Ordering::Relaxed) as usize).min(MAX_NODES);
+        if cur >= MAX_NODES {
+            return None;
+        }
+        self.node_count.store((cur + 1) as u32, Ordering::Relaxed);
+        self.nodes[cur] = FirmwareNodeDesc::empty();
+        Some(&mut self.nodes[cur])
+    }
+
+    /// Append a sealed `FirmwareNodeDesc` during single-writer Ring 0 boot discovery.
+    #[cold]
+    pub fn push_boot_node(&mut self, node: FirmwareNodeDesc) -> bool {
+        if let Some(slot) = self.alloc_boot_slot() {
+            *slot = node;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Finalize boot firmware publication under Seqlock ordering.
+    #[cold]
+    pub fn seal_boot_nodes(&mut self, acpi_flags: u32) {
+        let s0 = self.seqlock.load(Ordering::Relaxed);
+        let odd = (s0 & !1u32).wrapping_add(1);
+        self.seqlock.store(odd, Ordering::Release);
+        self.acpi_flags.store(acpi_flags, Ordering::Relaxed);
+        self.seqlock.store(odd.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Publish a validated batch atomically under Seqlock ordering (host/unit tests & runtime).
+    pub fn publish_batch(
+        &mut self,
+        entries: &[FirmwareNodeDesc],
+        acpi_flags: u32,
+    ) -> Result<usize, KernelErrorCode> {
+        if entries.len() > MAX_NODES {
+            return Err(KernelErrorCode::QuotaExceeded);
+        }
+        for n in entries {
+            n.validate()?;
+        }
+        let s0 = self.seqlock.load(Ordering::Relaxed);
+        let odd = (s0 & !1u32).wrapping_add(1);
+        self.seqlock.store(odd, Ordering::Release);
+        let count = entries.len();
+        self.nodes[..count].copy_from_slice(entries);
+        let mut idx = count;
+        while idx < MAX_NODES {
+            self.nodes[idx] = FirmwareNodeDesc::empty();
+            idx += 1;
+        }
+        self.node_count.store(count as u32, Ordering::Relaxed);
+        self.acpi_flags.store(acpi_flags, Ordering::Relaxed);
+        self.seqlock.store(odd.wrapping_add(1), Ordering::Release);
+        Ok(count)
+    }
+
+    /// Lock-free consistent read of all published firmware nodes.
+    /// Returns `(copied_count, acpi_flags)` or `Err(Busy)` on bounded retry exhaustion.
+    pub fn read_consistent(
+        &self,
+        out: &mut [FirmwareNodeDesc],
+    ) -> Result<(usize, u32), KernelErrorCode> {
+        for _ in 0..8 {
+            let s1 = self.seqlock.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let cnt = (self.node_count.load(Ordering::Acquire) as usize).min(MAX_NODES);
+            let flags = self.acpi_flags.load(Ordering::Acquire);
+            let copy_len = cnt.min(out.len());
+            out[..copy_len].copy_from_slice(&self.nodes[..copy_len]);
+            core::sync::atomic::fence(Ordering::Acquire);
+            if self.seqlock.load(Ordering::Acquire) == s1 {
+                return Ok((copy_len, flags));
+            }
+        }
+        Err(KernelErrorCode::Busy)
+    }
 }

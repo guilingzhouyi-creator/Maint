@@ -12,8 +12,8 @@ use os_abi::display_geom::{DirtyRect, encode_pixel};
 use crate::display_packed_raster::BandPaletteCache;
 use crate::glyph_font::glyph_8x16_ref;
 
-/// Write one 8-pixel monochrome glyph row into `dst` using a 4-entry 2-pixel pair LUT
-/// with fast paths for empty (`0x00`) and solid (`0xFF`) scanlines.
+/// Write one 8-pixel monochrome glyph row into `dst` (fast blank-row skip + branchless
+/// sign-mask arithmetic for inked scanlines; auto-vectorizes cleanly on x86_64).
 #[inline(always)]
 pub fn write_glyph_row_8px(dst: &mut [u32], mask: u8, bg: u32, fg: u32) {
     let Some(out) = dst.first_chunk_mut::<8>() else {
@@ -23,16 +23,18 @@ pub fn write_glyph_row_8px(dst: &mut [u32], mask: u8, bg: u32, fg: u32) {
         out.fill(bg);
         return;
     }
-    if mask == 0xFF {
-        out.fill(fg);
-        return;
-    }
-    let pairs = [[bg, bg], [bg, fg], [fg, bg], [fg, fg]];
-    let p0 = pairs[usize::from(mask >> 6)];
-    let p1 = pairs[usize::from((mask >> 4) & 0x03)];
-    let p2 = pairs[usize::from((mask >> 2) & 0x03)];
-    let p3 = pairs[usize::from(mask & 0x03)];
-    *out = [p0[0], p0[1], p1[0], p1[1], p2[0], p2[1], p3[0], p3[1]];
+    let diff = fg ^ bg;
+    let m = i32::from(mask) << 24;
+    *out = [
+        bg ^ (diff & ((m >> 31) as u32)),
+        bg ^ (diff & (((m << 1) >> 31) as u32)),
+        bg ^ (diff & (((m << 2) >> 31) as u32)),
+        bg ^ (diff & (((m << 3) >> 31) as u32)),
+        bg ^ (diff & (((m << 4) >> 31) as u32)),
+        bg ^ (diff & (((m << 5) >> 31) as u32)),
+        bg ^ (diff & (((m << 6) >> 31) as u32)),
+        bg ^ (diff & (((m << 7) >> 31) as u32)),
+    ];
 }
 
 #[inline(never)]

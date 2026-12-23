@@ -16,6 +16,44 @@ const fn uid_hash(uid: u32) -> usize {
     ((uid.wrapping_mul(0x9E37_79B1)) >> 26) as usize & 63
 }
 
+/// Lock-free bus enumerator reading directly from Ring 0's `HardwareInventorySnapshot<MAX_DEVS>`.
+///
+/// Features O(1) epoch skip via `HardwareInventorySnapshot::topology_epoch()` and zero-copy
+/// bus-filtered snapshots into `DeviceProber`.
+pub struct SnapshotBusEnumerator<'a, const MAX_DEVS: usize = 32> {
+    bus_kind: BusKind,
+    snapshot: &'a os_abi::HardwareInventorySnapshot<MAX_DEVS>,
+}
+
+impl<'a, const MAX_DEVS: usize> SnapshotBusEnumerator<'a, MAX_DEVS> {
+    #[must_use]
+    pub const fn new(
+        bus_kind: BusKind,
+        snapshot: &'a os_abi::HardwareInventorySnapshot<MAX_DEVS>,
+    ) -> Self {
+        Self { bus_kind, snapshot }
+    }
+}
+
+impl<const MAX_DEVS: usize> BusEnumeratorPort for SnapshotBusEnumerator<'_, MAX_DEVS> {
+    fn bus_kind(&self) -> BusKind {
+        self.bus_kind
+    }
+
+    fn display_name(&self) -> &'static str {
+        self.bus_kind.default_label()
+    }
+
+    fn current_epoch(&self) -> u64 {
+        u64::from(self.snapshot.topology_epoch())
+    }
+
+    fn enumerate(&mut self, out: &mut [DeviceDesc]) -> Result<usize, KernelErrorCode> {
+        let (n, _) = self.snapshot.read_consistent(Some(self.bus_kind), out)?;
+        Ok(n)
+    }
+}
+
 /// Read-only bus enumerator wrapping a snapshot slice exported from Ring 0 `DeviceInventoryQuery`.
 #[derive(Debug, Clone, Copy)]
 pub struct SliceBusEnumerator<'a> {

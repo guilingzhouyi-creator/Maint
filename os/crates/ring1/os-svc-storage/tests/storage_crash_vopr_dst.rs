@@ -4,12 +4,12 @@
 
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::{ObjectId, ObjectVersion};
-use os_svc_storage::storage_contract::{StoragePurposeCap, StoragePurposeId};
-use os_svc_storage::storage_pool::{
-    BlockMediaProfileId, NativeStoragePool, PowerCutPoint, StorageClass, StorageCommitSpec,
+use os_svc_storage::contract::{
+    STORAGE_CAP_CONTENT_WRITE, StorageControlBus, StoragePurposeCap, StoragePurposeId,
+    StorageWriteSpec,
 };
-use os_svc_storage::storage_views::{
-    STORAGE_CAP_CONTENT_WRITE, StorageControlBus, StorageWriteSpec,
+use os_svc_storage::pool::{
+    BlockMediaProfileId, NativeStoragePool, PowerCutPoint, StorageClass, StorageCommitSpec,
 };
 
 struct XorShift64(u64);

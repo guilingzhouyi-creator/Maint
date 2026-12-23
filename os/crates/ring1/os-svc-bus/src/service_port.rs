@@ -18,8 +18,10 @@ pub use crate::route_table::{WorkspaceDepSpec, WorkspaceManifest};
 pub enum ServiceDispatchOutcome {
     /// Structured zero-heap table written into the caller-supplied `out_table`.
     TableWritten,
-    /// Short bounded ASCII status line (`buf[..len]`).
+    /// Short bounded ASCII status line (`buf[..len]`, preview/blocked/informational).
     Message { buf: [u8; 128], len: u8 },
+    /// Short bounded ASCII status line with machine `REPLY_FLAG_ACTION_COMMITTED` confirmation.
+    CommittedMessage { buf: [u8; 128], len: u8 },
 }
 
 impl ServiceDispatchOutcome {
@@ -30,22 +32,30 @@ impl ServiceDispatchOutcome {
 
     #[must_use]
     pub const fn message_bytes(bytes: &[u8]) -> Self {
-        let mut buf = [0u8; 128];
-        let len = if bytes.len() < buf.len() {
-            bytes.len()
-        } else {
-            buf.len()
-        };
-        let mut i = 0usize;
-        while i < len {
-            buf[i] = bytes[i];
-            i += 1;
-        }
-        Self::Message {
-            buf,
-            len: len as u8,
-        }
+        let (buf, len) = copy_outcome_bytes(bytes);
+        Self::Message { buf, len }
     }
+
+    #[must_use]
+    pub const fn committed_message_bytes(bytes: &[u8]) -> Self {
+        let (buf, len) = copy_outcome_bytes(bytes);
+        Self::CommittedMessage { buf, len }
+    }
+}
+
+const fn copy_outcome_bytes(bytes: &[u8]) -> ([u8; 128], u8) {
+    let mut buf = [0u8; 128];
+    let len = if bytes.len() < buf.len() {
+        bytes.len()
+    } else {
+        buf.len()
+    };
+    let mut i = 0usize;
+    while i < len {
+        buf[i] = bytes[i];
+        i += 1;
+    }
+    (buf, len as u8)
 }
 
 /// Read-only context supplied to a [`QueryProviderPort`] invocation.

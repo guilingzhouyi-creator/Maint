@@ -7,7 +7,6 @@
 #![cfg(target_os = "none")]
 
 use core::arch::asm;
-use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use os_abi::arch_port::{FrameId, PagePerms, VSpaceId};
@@ -17,11 +16,10 @@ use os_abi::constants::{
     KERN_TAG_KERNEL_TLB_SHOOTDOWN_OK,
 };
 use os_abi::thread_abi::TaskPlacementClass;
-use os_abi::topology::{CPU_CORE_FLAG_ONLINE, CoreTopologyTable, CpuCoreDesc};
 use os_arch_x86_64::X86_64Arch;
-use os_arch_x86_64::acpi::AcpiDiscoveryReport;
+use os_arch_x86_64::acpi::BootAcpiSummary;
 use os_arch_x86_64::apic::{LapicIpiKind, build_ap_trampoline_page};
-use os_arch_x86_64::cpu::{CpuFeatures, classify_core_type};
+use os_arch_x86_64::cpu::CpuFeatures;
 use os_arch_x86_64::mm::pcid::{INVPCID_TYPE_INDIVIDUAL_ADDR, invpcid_hw};
 use os_arch_x86_64::paging::invalidate_page;
 use os_tcb::sched::{
@@ -40,9 +38,10 @@ const TLB_SENTINEL_POST: u64 = 0xA5A5_544C_4200_0002;
 const PHASE_LOAD_TLB: u32 = 1;
 const PHASE_VERIFY_TLB: u32 = 2;
 const PHASE_STEAL_WORK: u32 = 3;
-const PHASE_PARKED: u32 = 4;
+const PHASE_ACTIVE_SCHED: u32 = 4;
 
 static AP_ONLINE_MASK: AtomicU64 = AtomicU64::new(0);
+static AP_ACTIVE_SCHED_TICKS: AtomicU64 = AtomicU64::new(0);
 static BSP_FEATURES_BITS: AtomicU64 = AtomicU64::new(0);
 static SMP_PHASE: AtomicU32 = AtomicU32::new(0);
 static SMP_AP_ACK: AtomicU32 = AtomicU32::new(0);
@@ -56,10 +55,19 @@ static RQ_LOCK: AtomicBool = AtomicBool::new(false);
 
 static CPU_APIC_IDS: [AtomicU32; MAX_SMP_CPUS] = [const { AtomicU32::new(0) }; MAX_SMP_CPUS];
 static CPU_CORE_TYPES: [AtomicU8; MAX_SMP_CPUS] = [const { AtomicU8::new(0) }; MAX_SMP_CPUS];
-static mut SMP_SCHED: MaybeUninit<TopologySmpScheduler<MAX_SMP_CPUS>> = MaybeUninit::zeroed();
-static mut SMP_RQS: MaybeUninit<[PerCpuRunQueue<4>; 2]> = MaybeUninit::zeroed();
-static mut SMP_AFFINITIES: [u64; 4] = [0; 4];
-static mut SMP_CLASSES: [TaskPlacementClass; 4] = [TaskPlacementClass::ThroughputCompute; 4];
+struct SmpWorkState {
+    sched: TopologySmpScheduler<MAX_SMP_CPUS>,
+    rqs: [PerCpuRunQueue<4>; 2],
+    affinities: [u64; 4],
+    classes: [TaskPlacementClass; 4],
+}
+
+static mut SMP_WORK: SmpWorkState = SmpWorkState {
+    sched: TopologySmpScheduler::new_zeroed(),
+    rqs: [const { PerCpuRunQueue::new_zeroed() }; 2],
+    affinities: [0; 4],
+    classes: [TaskPlacementClass::RtLatencyPinned; 4],
+};
 
 /// Hardware IDT Vector `0xFE` TLB shootdown handler (zero heap, zero locks, zero serial I/O).
 pub fn on_tlb_shootdown_ipi(cpu_id: u16) {
@@ -149,14 +157,15 @@ extern "sysv64" fn ap_rust_entry(cpu_id: u32) -> ! {
                     {
                         core::hint::spin_loop();
                     }
-                    // SAFETY: Protected by `RQ_LOCK` (`Acquire`/`Release`); BSP initialized `SMP_SCHED`/`SMP_RQS`.
+                    // SAFETY: Protected by `RQ_LOCK` (`Acquire`/`Release`); BSP initialized `SMP_WORK`.
                     let stolen = unsafe {
-                        let sched =
-                            &*(&raw const SMP_SCHED).cast::<TopologySmpScheduler<MAX_SMP_CPUS>>();
-                        let rqs = &mut *(&raw mut SMP_RQS).cast::<[PerCpuRunQueue<4>; 2]>();
-                        let aff_ptr = &raw const SMP_AFFINITIES;
-                        let cls_ptr = &raw const SMP_CLASSES;
-                        sched.try_steal_work_hybrid(idx as u16, rqs, &*aff_ptr, &*cls_ptr)
+                        let work = &mut *(&raw mut SMP_WORK);
+                        work.sched.try_steal_work_hybrid(
+                            idx as u16,
+                            &mut work.rqs,
+                            &work.affinities,
+                            &work.classes,
+                        )
                     };
                     RQ_LOCK.store(false, Ordering::Release);
                     if let Some((tcb_idx, _, _, _)) = stolen {
@@ -166,11 +175,12 @@ extern "sysv64" fn ap_rust_entry(cpu_id: u32) -> ! {
                     last_done = PHASE_STEAL_WORK;
                     SMP_AP_ACK.store(PHASE_STEAL_WORK, Ordering::Release);
                 }
-                _ => last_done = PHASE_PARKED,
+                _ => last_done = PHASE_ACTIVE_SCHED,
             }
         }
-        if phase >= PHASE_PARKED {
-            // SAFETY: AP parked cleanly with `IF=1`, waking only on future hardware IPIs.
+        if phase >= PHASE_ACTIVE_SCHED {
+            AP_ACTIVE_SCHED_TICKS.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: AP sleeps cleanly with `IF=1`, waking immediately on timer/wakeup/TLB IPIs.
             unsafe { asm!("hlt", options(nomem, nostack)) };
         } else {
             core::hint::spin_loop();
@@ -204,7 +214,7 @@ pub fn bringup_smp_and_verify(
     hhdm: u64,
     tramp_phys: u64,
     bsp_features: CpuFeatures,
-    acpi: &AcpiDiscoveryReport,
+    acpi: &BootAcpiSummary,
     arch: &mut X86_64Arch,
 ) -> u8 {
     BSP_FEATURES_BITS.store(bsp_features.bits(), Ordering::Release);
@@ -279,15 +289,14 @@ pub fn bringup_smp_and_verify(
     if online_cpus < 2 {
         return online_cpus.max(1) as u8;
     }
-    let table = build_live_topology(online_cpus);
     log_com1(KERN_TAG_KERNEL_SMP_AP_ONLINE_OK);
     if verify_cross_cpu_tlb_shootdown(hhdm, kernel_pml4, arch) {
         log_com1(KERN_TAG_KERNEL_TLB_SHOOTDOWN_OK);
     }
-    if verify_cross_cpu_hybrid_steal(table) {
+    if verify_cross_cpu_hybrid_steal(online_cpus) {
         log_com1(KERN_TAG_KERNEL_SMP_STEAL_OK);
     }
-    SMP_PHASE.store(PHASE_PARKED, Ordering::Release);
+    SMP_PHASE.store(PHASE_ACTIVE_SCHED, Ordering::Release);
     online_cpus as u8
 }
 
@@ -305,16 +314,19 @@ fn wait_ap_ack(expected: u32) -> bool {
 
 #[cold]
 fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64, arch: &mut X86_64Arch) -> bool {
-    let (Ok(f1), Ok(f2)) = (alloc_kernel_frame(), alloc_kernel_frame()) else {
+    let (Ok(frame_pre), Ok(frame_post)) = (alloc_kernel_frame(), alloc_kernel_frame()) else {
         return false;
     };
-    let rw = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE);
-    // SAFETY: `f1` and `f2` are freshly allocated WB-RAM frames accessed via HHDM.
+    let rw_perms = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE);
+    // SAFETY: `frame_pre` and `frame_post` are freshly allocated WB-RAM frames accessed via HHDM.
     unsafe {
-        core::ptr::write_volatile(hhdm.wrapping_add(f1.0) as *mut u64, TLB_SENTINEL_PRE);
-        core::ptr::write_volatile(hhdm.wrapping_add(f2.0) as *mut u64, TLB_SENTINEL_POST);
+        core::ptr::write_volatile(hhdm.wrapping_add(frame_pre.0) as *mut u64, TLB_SENTINEL_PRE);
+        core::ptr::write_volatile(
+            hhdm.wrapping_add(frame_post.0) as *mut u64,
+            TLB_SENTINEL_POST,
+        );
     }
-    if !map_kpage(hhdm, kernel_pml4, SMP_TLB_PROBE_VA, f1, rw) {
+    if !map_kpage(hhdm, kernel_pml4, SMP_TLB_PROBE_VA, frame_pre, rw_perms) {
         return false;
     }
     SMP_PHASE.store(PHASE_LOAD_TLB, Ordering::Release);
@@ -325,7 +337,7 @@ fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64, arch: &mut X86_64
     if wait_ap_ack(PHASE_LOAD_TLB)
         && AP_TLB_PRE_VAL.load(Ordering::Acquire) == TLB_SENTINEL_PRE
         && unmap_4k_page(hhdm, kernel_pml4, SMP_TLB_PROBE_VA)
-        && map_kpage(hhdm, kernel_pml4, SMP_TLB_PROBE_VA, f2, rw)
+        && map_kpage(hhdm, kernel_pml4, SMP_TLB_PROBE_VA, frame_post, rw_perms)
     {
         TLB_TARGET_VA.store(SMP_TLB_PROBE_VA, Ordering::Release);
         let flush_ok = shootdown_probe_va(arch, active);
@@ -341,42 +353,20 @@ fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64, arch: &mut X86_64
 }
 
 #[cold]
-fn build_live_topology(online_cpus: usize) -> CoreTopologyTable<MAX_SMP_CPUS> {
-    let mut table: CoreTopologyTable<MAX_SMP_CPUS> = CoreTopologyTable::new();
-    for cpu in 0..online_cpus {
-        let (class, cap, eff) =
-            classify_core_type(CPU_CORE_TYPES[cpu].load(Ordering::Acquire), false);
-        let _ = table.register_core(CpuCoreDesc {
-            logical_id: cpu as u16,
-            flags: CPU_CORE_FLAG_ONLINE,
-            hw_cpu_id: CPU_APIC_IDS[cpu].load(Ordering::Acquire),
-            core_class: class as u8,
-            smt_rank: 0,
-            llc_cluster_id: 0,
-            numa_node_id: 0,
-            capacity_1024: cap,
-            efficiency_1024: eff,
-        });
-    }
-    table
-}
-
-#[cold]
-fn verify_cross_cpu_hybrid_steal(table: CoreTopologyTable<MAX_SMP_CPUS>) -> bool {
+fn verify_cross_cpu_hybrid_steal(online_cpus: usize) -> bool {
     // SAFETY: `RQ_LOCK` not yet contended by AP (AP awaits `PHASE_STEAL_WORK`).
     unsafe {
-        let sched = (&raw mut SMP_SCHED).cast::<MaybeUninit<TopologySmpScheduler<MAX_SMP_CPUS>>>();
-        (*sched).write(TopologySmpScheduler::new(table));
-        let rqs_ptr = (&raw mut SMP_RQS).cast::<PerCpuRunQueue<4>>();
-        for i in 0..2usize {
-            core::ptr::write(rqs_ptr.add(i), PerCpuRunQueue::new(i as u16));
+        let work = &mut *(&raw mut SMP_WORK);
+        work.sched
+            .init_symmetric_in_place(online_cpus.min(MAX_SMP_CPUS));
+        for (i, rq) in work.rqs.iter_mut().enumerate() {
+            rq.init_empty(i as u16);
         }
-        let aff_ptr = &raw mut SMP_AFFINITIES;
-        let aff = &mut *aff_ptr;
-        aff[1] = 0b01;
-        aff[2] = 0b11;
-        let _ = (*rqs_ptr).enqueue(1, 20, aff[1], 0);
-        let _ = (*rqs_ptr).enqueue(2, 10, aff[2], 1);
+        work.affinities[1] = 0b01;
+        work.affinities[2] = 0b11;
+        work.classes.fill(TaskPlacementClass::ThroughputCompute);
+        let _ = work.rqs[0].enqueue(1, 20, work.affinities[1], 0);
+        let _ = work.rqs[0].enqueue(2, 10, work.affinities[2], 1);
     }
     SMP_PHASE.store(PHASE_STEAL_WORK, Ordering::Release);
     if !wait_ap_ack(PHASE_STEAL_WORK) {
@@ -384,8 +374,39 @@ fn verify_cross_cpu_hybrid_steal(table: CoreTopologyTable<MAX_SMP_CPUS>) -> bool
     }
     let packed = AP_STOLEN_PACKED.load(Ordering::Acquire);
     // SAFETY: AP finished stealing and released `RQ_LOCK` prior to `SMP_AP_ACK == PHASE_STEAL_WORK`.
-    let epoch = unsafe {
-        (&*(&raw const SMP_SCHED).cast::<TopologySmpScheduler<MAX_SMP_CPUS>>()).steal_epoch(1)
-    };
+    let epoch = unsafe { (*(&raw const SMP_WORK)).sched.steal_epoch(1) };
     (packed >> 32) == 1 && (packed & 0xFFFF) == 2 && epoch >= 1
+}
+
+/// Fill live SMP telemetry words directly into `KernelRuntimeTelemetry` (zero stack buffer).
+#[inline]
+pub fn store_smp_telemetry(rt: &os_abi::runtime_telemetry::KernelRuntimeTelemetry) {
+    let online = AP_ONLINE_MASK.load(Ordering::Relaxed) | 1u64;
+    let (mut p_mask, mut e_mask, mut apics, mut types) = (0u64, 0u64, 0u64, 0u64);
+    let mut cpu = 0usize;
+    while cpu < MAX_SMP_CPUS {
+        if ((online >> cpu) & 1) != 0 {
+            let shift = cpu * 8;
+            let apic = u64::from(CPU_APIC_IDS[cpu].load(Ordering::Relaxed) & 0xFF);
+            let raw_t = CPU_CORE_TYPES[cpu].load(Ordering::Relaxed);
+            // Intel CPUID.1AH: 0x20 = Atom (Efficiency=2), 0x40 = Core (Performance=1), 0 = Symmetric.
+            let class_u8: u8 = if raw_t == 0x20 {
+                e_mask |= 1u64 << cpu;
+                2
+            } else {
+                p_mask |= 1u64 << cpu;
+                u8::from(raw_t == 0x40)
+            };
+            apics |= apic << shift;
+            types |= u64::from(class_u8) << shift;
+        }
+        cpu += 1;
+    }
+    rt.store_word(3, TLB_SHOOTDOWN_HITS.load(Ordering::Relaxed));
+    rt.store_word(4, AP_ACTIVE_SCHED_TICKS.load(Ordering::Relaxed));
+    rt.store_word(5, online);
+    rt.store_word(7, p_mask);
+    rt.store_word(8, e_mask);
+    rt.store_word(9, apics);
+    rt.store_word(10, types);
 }

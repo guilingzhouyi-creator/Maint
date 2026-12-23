@@ -1,7 +1,7 @@
 //! Centralized Native OS IDL wire magics, effect flags, primitive tags, and strict limits.
 
-/// Maximum parameter descriptors embedded in a single `IdlOpContract`.
-pub const IDL_MAX_PARAMS: usize = 8;
+/// Maximum parameter descriptors embedded in a single `IdlOpContract` (compact DOD bound; max core op uses 5).
+pub const IDL_MAX_PARAMS: usize = 6;
 /// Default projected IDL operation capacity in `CatalogProjectionView`.
 pub const CONSOLE_CATALOG_CAP: usize = 48;
 /// DOD flat SoA parameter pool capacity shared across all projected catalog entries.
@@ -17,7 +17,7 @@ pub const IDL_PARAM_NAME_BYTES: usize = 16;
 /// Maximum UTF-8 bytes in an `IdlOpContract` human/agent summary.
 pub const IDL_SUMMARY_BYTES: usize = 64;
 /// Inline byte pool per `IdlOpContract` packing `<choices>\x1F<short_desc>` across params.
-pub const IDL_VALUE_HINTS_POOL_BYTES: usize = 144;
+pub const IDL_VALUE_HINTS_POOL_BYTES: usize = 96;
 /// ASCII Unit Separator dividing choice hints (`a|b|c`) from short parameter description.
 pub const IDL_HINT_DESC_SEP: u8 = 0x1F;
 /// Maximum columns in a zero-heap `IdlResultTable`.
@@ -52,8 +52,7 @@ pub const IDL_CONTRACT_CANCELLABLE: u16 = 1 << 2;
 pub const IDL_CONTRACT_REVERSIBLE: u16 = 1 << 3;
 pub const IDL_CONTRACT_REQUIRES_APPROVAL: u16 = 1 << 4;
 pub const IDL_CONTRACT_LOCAL_RING2: u16 = 1 << 5;
-pub const IDL_CONTRACT_NEEDS_TELEMETRY: u16 = 1 << 6;
-pub const IDL_CONTRACT_FLAG_ALL: u16 = 0x007F;
+pub const IDL_CONTRACT_FLAG_ALL: u16 = 0x003F;
 
 /// IDL parameter constraint flags (`IdlParamSpec::param_flags`).
 pub const IDL_PARAM_REQUIRED: u8 = 1 << 0;

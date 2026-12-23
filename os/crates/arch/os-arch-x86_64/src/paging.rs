@@ -2,21 +2,22 @@
 
 use os_abi::arch_port::{FrameId, PagePerms, VSpaceId};
 use os_abi::constants::{
-    KERN_PAGE_PERM_DEVICE, KERN_PAGE_PERM_EXEC, KERN_PAGE_PERM_UNCACHED, KERN_PAGE_PERM_WRITE,
+    ABI_PAGE_BYTES_U64, ABI_PAGE_FRAME_MASK_52, ABI_PAGE_SHIFT_4K, KERN_PAGE_PERM_DEVICE,
+    KERN_PAGE_PERM_EXEC, KERN_PAGE_PERM_UNCACHED, KERN_PAGE_PERM_WRITE,
     KERN_PAGE_PERM_WRITE_COMBINE,
 };
 use os_abi::error::KernelErrorCode;
 
-pub const PAGE_SHIFT: u8 = 12;
-pub const PAGE_BYTES: u64 = 4096;
+pub const PAGE_SHIFT: u8 = ABI_PAGE_SHIFT_4K;
+pub const PAGE_BYTES: u64 = ABI_PAGE_BYTES_U64;
 
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITE: u64 = 1 << 1;
 pub const PTE_USER: u64 = 1 << 2;
 pub const PTE_PWT: u64 = 1 << 3;
 pub const PTE_PCD: u64 = 1 << 4;
-const PTE_HUGE: u64 = 1 << 7;
-const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+pub const PTE_HUGE: u64 = 1 << 7;
+pub const PTE_ADDR_MASK: u64 = ABI_PAGE_FRAME_MASK_52;
 pub const PTE_NX: u64 = 1 << 63;
 
 /// Validate that `hhdm_offset`/`pml4_phys` form a usable 4-level paging configuration.
@@ -156,6 +157,7 @@ fn pte_ptr(hhdm_offset: u64, table_phys: u64, index: usize) -> Result<*mut u64, 
     Ok(addr as *mut u64)
 }
 
+#[inline(never)]
 fn read_pte(hhdm_offset: u64, table_phys: u64, index: usize) -> Result<u64, KernelErrorCode> {
     let ptr = pte_ptr(hhdm_offset, table_phys, index)?;
     // SAFETY: `ptr` lies in the HHDM-mapped page-table memory and is 8-byte aligned; the
@@ -163,6 +165,7 @@ fn read_pte(hhdm_offset: u64, table_phys: u64, index: usize) -> Result<u64, Kern
     Ok(unsafe { core::ptr::read_volatile(ptr) })
 }
 
+#[inline(never)]
 fn write_pte(
     hhdm_offset: u64,
     table_phys: u64,
@@ -245,9 +248,6 @@ where
         return Ok(existing & PTE_ADDR_MASK);
     }
     let child = alloc_frame()?;
-    if child.0 == 0 || !child.0.is_multiple_of(PAGE_BYTES) {
-        return Err(KernelErrorCode::InvalidField);
-    }
     zero_frame(hhdm_offset, child)?;
     let mut flags = PTE_PRESENT | PTE_WRITE;
     if user_accessible {
@@ -282,14 +282,15 @@ where
         || !frame.0.is_multiple_of(PAGE_BYTES)
         || vaddr == 0
         || !vaddr.is_multiple_of(PAGE_BYTES)
-        || !is_canonical_range(vaddr, PAGE_BYTES)
+        || !is_canonical_vaddr(vaddr)
     {
         return Err(KernelErrorCode::InvalidField);
     }
-    let mut leaf = leaf_pte_for_vaddr(vaddr, perms, frame)?;
-    if allow_user_mmio && is_user_canonical_vaddr(vaddr) {
-        // Explicit Ring 0 grant of uncached non-exec BAR MMIO into an isolated CPL3 driver space.
-        leaf |= PTE_USER | PTE_NX;
+    let mut leaf = leaf_pte(perms, frame)?;
+    if is_user_canonical_vaddr(vaddr)
+        && ((perms.bits() & KERN_PAGE_PERM_DEVICE) == 0 || allow_user_mmio)
+    {
+        leaf |= PTE_USER;
     }
     let user_mid = (leaf & PTE_USER) != 0;
     let mut table = pml4_phys;
@@ -419,6 +420,7 @@ pub fn invalidate_range(pml4_phys: u64, vaddr: u64, len: u64) -> Result<(), Kern
 
 /// Zero one 4 KiB physical frame through the HHDM (volatile stores, no accidental elision).
 #[cold]
+#[inline(never)]
 pub fn zero_frame(hhdm_offset: u64, frame: FrameId) -> Result<(), KernelErrorCode> {
     if frame.0 == 0
         || !frame.0.is_multiple_of(PAGE_BYTES)
@@ -440,9 +442,5 @@ pub fn zero_frame(hhdm_offset: u64, frame: FrameId) -> Result<(), KernelErrorCod
     Ok(())
 }
 
-const _: () = {
-    // Layout sanity for the paging walker indices.
-    assert!(PAGE_SHIFT == 12);
-    assert!(PAGE_BYTES == 4096);
-    assert!(PTE_ADDR_MASK == 0x000F_FFFF_FFFF_F000);
-};
+const _: () =
+    assert!(PAGE_SHIFT == 12 && PAGE_BYTES == 4096 && PTE_ADDR_MASK == 0x000F_FFFF_FFFF_F000);

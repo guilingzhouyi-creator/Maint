@@ -2,7 +2,10 @@
 //! image builder (`0` `unsafe` blocks, zero hardcoded `0x8000` addresses, strict W^X compatible).
 
 use os_abi::boot::MemoryMapEntry;
-use os_abi::constants::{ABI_PAGE_BYTES_U64, KERN_MEM_TYPE_USABLE};
+use os_abi::constants::{
+    ABI_PAGE_BYTES_U64, BOOT_AP_TRAMPOLINE_FALLBACK_PHYS, BOOT_AP_TRAMPOLINE_PREF_PHYS,
+    BOOT_LOW_MEM_TRAMPOLINE_LIMIT, KERN_HIGHER_HALF_MIN, KERN_MEM_TYPE_USABLE,
+};
 use os_abi::error::KernelErrorCode;
 
 /// Page-local offset of the 6-byte Real Mode GDTR (`limit: u16`, `base: u32`).
@@ -12,10 +15,10 @@ pub const AP_TRAMP_OFF_GDT: usize = 0x0110;
 /// Page-local offset of the read-only `ApBootParams` block (`cr3`, `stack_top`, `entry_rip`, `cpu_id`).
 pub const AP_TRAMP_OFF_PARAMS: usize = 0x0140;
 
-const TRAMP_LOW_PREFERRED_MIN: u64 = 0x0001_0000;
-const TRAMP_LOW_FALLBACK_MIN: u64 = 0x0000_8000;
-const TRAMP_LOW_MAX_EXCL: u64 = 0x0009_0000;
-const HIGHER_HALF_MIN: u64 = 0xFFFF_8000_0000_0000;
+const TRAMP_LOW_PREFERRED_MIN: u64 = BOOT_AP_TRAMPOLINE_PREF_PHYS;
+const TRAMP_LOW_FALLBACK_MIN: u64 = BOOT_AP_TRAMPOLINE_FALLBACK_PHYS;
+const TRAMP_LOW_MAX_EXCL: u64 = BOOT_LOW_MEM_TRAMPOLINE_LIMIT;
+const HIGHER_HALF_MIN: u64 = KERN_HIGHER_HALF_MIN;
 
 /// Dynamically pick a free 4 KiB physical page strictly below `1 MiB` from validated UEFI
 /// `MemoryMapEntry` entries (prefers `[0x10000, 0x90000)`, falls back to `[0x8000, 0x10000)`).
@@ -98,6 +101,17 @@ fn put_bytes(dst: &mut [u8; 4096], off: usize, src: &[u8]) {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn put_le(dst: &mut [u8; 4096], off: usize, mut val: u64, n: usize) {
+    let mut i = 0usize;
+    while i < n && off + i < dst.len() {
+        dst[off + i] = val as u8;
+        val >>= 8;
+        i += 1;
+    }
+}
+
 /// Emit a position-linked 16-bit Real -> 32-bit Protected -> 64-bit Long Mode AP trampoline into
 /// `out_page` for physical page `tramp_phys < 1 MiB` and return the SIPI `vector_page` byte.
 #[cold]
@@ -111,38 +125,38 @@ pub fn build_ap_trampoline_page(
 ) -> Result<u8, KernelErrorCode> {
     if !(0x1000..0x0010_0000).contains(&tramp_phys)
         || !tramp_phys.is_multiple_of(ABI_PAGE_BYTES_U64)
+        || cr3_phys == 0
+        || cr3_phys >= (1u64 << 32)
+        || !cr3_phys.is_multiple_of(ABI_PAGE_BYTES_U64)
+        || stack_top < HIGHER_HALF_MIN
+        || (stack_top & 0xF) != 0
+        || entry_rip < HIGHER_HALF_MIN
     {
-        return Err(KernelErrorCode::InvalidField);
-    }
-    if cr3_phys == 0 || cr3_phys >= (1u64 << 32) || !cr3_phys.is_multiple_of(ABI_PAGE_BYTES_U64) {
-        return Err(KernelErrorCode::InvalidField);
-    }
-    if stack_top < HIGHER_HALF_MIN || (stack_top & 0xF) != 0 || entry_rip < HIGHER_HALF_MIN {
         return Err(KernelErrorCode::InvalidField);
     }
 
     out_page.fill(0);
     let b = tramp_phys as u32;
-    let params = b + (AP_TRAMP_OFF_PARAMS as u32);
+    let params = u64::from(b + (AP_TRAMP_OFF_PARAMS as u32));
     put_bytes(out_page, 0x0000, &RM_STUB);
-    put_bytes(out_page, 0x001A, &(b + 0x0040).to_le_bytes());
+    put_le(out_page, 0x001A, u64::from(b + 0x0040), 4);
     put_bytes(out_page, 0x0040, &PM_STUB);
-    put_bytes(out_page, 0x0054, &params.to_le_bytes());
-    put_bytes(out_page, 0x0075, &(b + 0x0090).to_le_bytes());
+    put_le(out_page, 0x0054, params, 4);
+    put_le(out_page, 0x0075, u64::from(b + 0x0090), 4);
     put_bytes(out_page, 0x0090, &LM_STUB);
-    put_bytes(out_page, 0x00A2, &u64::from(params).to_le_bytes());
-    put_bytes(out_page, AP_TRAMP_OFF_GDTR, &31u16.to_le_bytes());
-    put_bytes(
+    put_le(out_page, 0x00A2, params, 8);
+    put_le(
         out_page,
-        AP_TRAMP_OFF_GDTR + 2,
-        &(b + AP_TRAMP_OFF_GDT as u32).to_le_bytes(),
+        AP_TRAMP_OFF_GDTR,
+        31 | (u64::from(b + AP_TRAMP_OFF_GDT as u32) << 16),
+        6,
     );
-    for (i, d) in TEMP_GDT.into_iter().enumerate() {
-        put_bytes(out_page, AP_TRAMP_OFF_GDT + i * 8, &d.to_le_bytes());
+    for (i, &d) in TEMP_GDT.iter().enumerate() {
+        put_le(out_page, AP_TRAMP_OFF_GDT + i * 8, d, 8);
     }
-    put_bytes(out_page, AP_TRAMP_OFF_PARAMS, &cr3_phys.to_le_bytes());
-    put_bytes(out_page, AP_TRAMP_OFF_PARAMS + 8, &stack_top.to_le_bytes());
-    put_bytes(out_page, AP_TRAMP_OFF_PARAMS + 16, &entry_rip.to_le_bytes());
-    put_bytes(out_page, AP_TRAMP_OFF_PARAMS + 24, &cpu_id.to_le_bytes());
+    let pwords = [cr3_phys, stack_top, entry_rip, u64::from(cpu_id)];
+    for (i, &w) in pwords.iter().enumerate() {
+        put_le(out_page, AP_TRAMP_OFF_PARAMS + i * 8, w, 8);
+    }
     Ok((tramp_phys >> 12) as u8)
 }

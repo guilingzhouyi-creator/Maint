@@ -30,7 +30,7 @@ pub const UI_COLOR_DANGER_FG: u32 = 0x00FF_7B72;
 pub const UI_COLOR_BORDER: u32 = 0x0030_363D;
 
 /// Centralized static UI chrome strings (zero scattered literals in console code).
-pub const UI_CONSOLE_BANNER: &str = "NATIVE-OS ZERO-PTY TYPED CONSOLE v2";
+pub const UI_CONSOLE_BANNER: &str = "GATEOS ZERO-PTY TYPED CONSOLE";
 pub const UI_CONSOLE_HEADER_LINE: &str = "GateOS Native Console 0.1.0";
 pub const UI_CONSOLE_PROMPT: &str = "os> ";
 pub const UI_CONSOLE_GLYPH_CHEVRON: u16 = 0x276F; // '❯'

@@ -3,13 +3,13 @@
 
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::{ObjectId, ObjectVersion};
-use os_svc_storage::storage_pool::{
-    BlockMediaProfileId, NativeStoragePool, PowerCutPoint, StorageClass, StorageCommitSpec,
-};
-use os_svc_storage::storage_views::{
+use os_svc_storage::contract::views::{
     LegacyFatVolume, STORAGE_CAP_CONTENT_READ, STORAGE_CAP_CONTENT_WRITE,
     STORAGE_CAP_DESTRUCTIVE_FORMAT, STORAGE_CAP_POOL_ADMIN, STORAGE_CAP_POOL_INSPECT,
     STORAGE_CAP_SNAPSHOT, StorageControlBus,
+};
+use os_svc_storage::pool::{
+    BlockMediaProfileId, NativeStoragePool, PowerCutPoint, StorageClass, StorageCommitSpec,
 };
 
 #[test]

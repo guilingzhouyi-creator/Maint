@@ -6,6 +6,7 @@ pub mod cache_ops;
 pub mod cluster_pool;
 pub mod pcid;
 pub mod prezero_pool;
+pub mod pt_xray;
 pub mod remote_inbox;
 
 pub use buddy_alloc::{

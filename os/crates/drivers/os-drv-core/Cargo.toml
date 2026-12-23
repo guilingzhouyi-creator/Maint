@@ -1,0 +1,18 @@
+[package]
+name = "os-drv-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Zero-heap, zero-unsafe Driver Adapter SDK for isolated Tier 1 GateOS drivers"
+
+[lib]
+bench = false
+
+[lints]
+workspace = true
+
+[dependencies]
+os-abi.workspace = true

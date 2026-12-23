@@ -27,3 +27,20 @@ pub use virtio_spec::{
     VIRTIO_PCI_CAP_NOTIFY_CFG, VIRTIO_PCI_DEVICE_BLK_MODERN, VIRTIO_PCI_DEVICE_BLK_TRANSITIONAL,
     VIRTIO_PCI_VENDOR_ID, VIRTQ_MIN_DMA_BYTES, VIRTQ_QUEUE_SIZE, VirtioBlkBarLayout,
 };
+
+/// Declarative capability manifest for the Tier 1 isolated block driver domain.
+pub const BLOCK_DRIVER_MANIFEST: os_drv_core::DriverCapabilityManifest =
+    os_drv_core::DriverCapabilityManifest {
+        class_id: os_abi::device_abi::DriverClassId::BLOCK,
+        bus_kind: os_abi::device_abi::BusKind::PCIE_ECAM,
+        abi_version: os_abi::constants::ABI_VERSION,
+        max_queue_depth: 32,
+        max_dma_windows: 16,
+        required_grant_flags: os_abi::driver_grant::DRIVER_GRANT_FLAG_HAS_MMIO
+            | os_abi::driver_grant::DRIVER_GRANT_FLAG_HAS_DMA,
+        coherency: os_drv_core::DmaCoherencyPolicy::HardwareCoherent,
+        supports_polling: true,
+        supports_irq: true,
+        poll_spins_budget: os_abi::constants::DRV_BLOCK_POLL_SPINS,
+        driver_name: "os-drv-block",
+    };

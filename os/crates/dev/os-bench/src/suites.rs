@@ -37,7 +37,7 @@ use os_abi::uri::CanonicalUri;
 use os_arch_x86_64::mm::{BuddyFrameAllocator, PerCpuFrameMagazine, PerCpuPcidCache};
 use os_arch_x86_64::{crc32c_gpr, sha256_rfc6962_node_accel};
 use os_console::console::parse_typed_command;
-use os_svc_storage::storage_pool::{BlockMediaProfileId, NativeStoragePool, StorageClass};
+use os_svc_storage::pool::{BlockMediaProfileId, NativeStoragePool, StorageClass};
 use os_tcb::KernelState;
 use os_tcb::cspace::{CapEntry, CapSpace, HotCapSlot, NO_CAP};
 use os_tcb::endpoint_ctx::{EndpointRole, RegisteredEndpoint};
@@ -547,42 +547,233 @@ pub fn collect_footprints() -> Vec<FootprintCheck> {
             max_bytes: None,
             exact_align: Some(4),
         },
+        FootprintCheck {
+            name: "DeviceDesc",
+            actual_bytes: size_of::<os_abi::device_abi::DeviceDesc>(),
+            actual_align: align_of::<os_abi::device_abi::DeviceDesc>(),
+            exact_bytes: Some(64),
+            max_bytes: None,
+            exact_align: Some(64),
+        },
+        FootprintCheck {
+            name: "GpuCommandDesc",
+            actual_bytes: size_of::<os_abi::gpudrv_shm::GpuCommandDesc>(),
+            actual_align: align_of::<os_abi::gpudrv_shm::GpuCommandDesc>(),
+            exact_bytes: Some(64),
+            max_bytes: None,
+            exact_align: Some(64),
+        },
+        FootprintCheck {
+            name: "PageTableFaultSnapshot",
+            actual_bytes: size_of::<os_abi::pt_xray::PageTableFaultSnapshot>(),
+            actual_align: align_of::<os_abi::pt_xray::PageTableFaultSnapshot>(),
+            exact_bytes: Some(128),
+            max_bytes: None,
+            exact_align: Some(64),
+        },
+        FootprintCheck {
+            name: "NormalLogEntry",
+            actual_bytes: size_of::<os_abi::sys_log::NormalLogEntry>(),
+            actual_align: align_of::<os_abi::sys_log::NormalLogEntry>(),
+            exact_bytes: Some(64),
+            max_bytes: None,
+            exact_align: Some(64),
+        },
+        FootprintCheck {
+            name: "AnomalyLogRecord",
+            actual_bytes: size_of::<os_abi::sys_log::AnomalyLogRecord>(),
+            actual_align: align_of::<os_abi::sys_log::AnomalyLogRecord>(),
+            exact_bytes: Some(96),
+            max_bytes: None,
+            exact_align: Some(32),
+        },
+        FootprintCheck {
+            name: "CircuitBreakerCell",
+            actual_bytes: size_of::<os_abi::circuit_breaker::CircuitBreakerCell>(),
+            actual_align: align_of::<os_abi::circuit_breaker::CircuitBreakerCell>(),
+            exact_bytes: Some(64),
+            max_bytes: None,
+            exact_align: Some(64),
+        },
+        FootprintCheck {
+            name: "DriverTelemetrySnapshot",
+            actual_bytes: size_of::<os_drv_core::DriverTelemetrySnapshot>(),
+            actual_align: align_of::<os_drv_core::DriverTelemetrySnapshot>(),
+            exact_bytes: Some(64),
+            max_bytes: None,
+            exact_align: Some(64),
+        },
+        FootprintCheck {
+            name: "PagePoolController8x16",
+            actual_bytes: size_of::<os_tcb::mm::PagePoolController<8, 16>>(),
+            actual_align: align_of::<os_tcb::mm::PagePoolController<8, 16>>(),
+            exact_bytes: None,
+            max_bytes: Some(256),
+            exact_align: None,
+        },
+        FootprintCheck {
+            name: "KernelRuntimeTelemetry",
+            actual_bytes: size_of::<os_abi::runtime_telemetry::KernelRuntimeTelemetry>(),
+            actual_align: align_of::<os_abi::runtime_telemetry::KernelRuntimeTelemetry>(),
+            exact_bytes: Some(256),
+            max_bytes: None,
+            exact_align: Some(64),
+        },
+        FootprintCheck {
+            name: "HardwareInventorySnapshot24",
+            actual_bytes: size_of::<os_abi::hw_inventory_snapshot::HardwareInventorySnapshot<24>>(),
+            actual_align: align_of::<os_abi::hw_inventory_snapshot::HardwareInventorySnapshot<24>>(
+            ),
+            exact_bytes: Some(1600),
+            max_bytes: None,
+            exact_align: Some(64),
+        },
+        FootprintCheck {
+            name: "KernelFirmwareSnapshot8",
+            actual_bytes: size_of::<os_abi::firmware_abi::KernelFirmwareSnapshot<8>>(),
+            actual_align: align_of::<os_abi::firmware_abi::KernelFirmwareSnapshot<8>>(),
+            exact_bytes: Some(576),
+            max_bytes: None,
+            exact_align: Some(64),
+        },
     ]
+}
+
+fn inspect_elf64_wx_and_data(bytes: &[u8]) -> (Option<u64>, u32) {
+    if bytes.len() < 64 || &bytes[0..4] != b"\x7fELF" || bytes[4] != 2 {
+        return (None, 0);
+    }
+    let rd16 = |off: usize| -> Option<u16> {
+        bytes
+            .get(off..off + 2)
+            .and_then(|s| s.try_into().ok())
+            .map(u16::from_le_bytes)
+    };
+    let rd32 = |off: usize| -> Option<u32> {
+        bytes
+            .get(off..off + 4)
+            .and_then(|s| s.try_into().ok())
+            .map(u32::from_le_bytes)
+    };
+    let rd64 = |off: usize| -> Option<u64> {
+        bytes
+            .get(off..off + 8)
+            .and_then(|s| s.try_into().ok())
+            .map(u64::from_le_bytes)
+    };
+
+    let e_phoff = rd64(32).unwrap_or(0) as usize;
+    let e_shoff = rd64(40).unwrap_or(0) as usize;
+    let e_phentsize = usize::from(rd16(54).unwrap_or(0));
+    let e_phnum = usize::from(rd16(56).unwrap_or(0));
+    let e_shentsize = usize::from(rd16(58).unwrap_or(0));
+    let e_shnum = usize::from(rd16(60).unwrap_or(0));
+    let e_shstrndx = usize::from(rd16(62).unwrap_or(0));
+
+    let mut wx_violations = 0u32;
+    for i in 0..e_phnum {
+        let base = e_phoff.saturating_add(i.saturating_mul(e_phentsize));
+        let p_type = rd32(base).unwrap_or(0);
+        let p_flags = rd32(base + 4).unwrap_or(0);
+        // PT_LOAD == 1, PF_X == 1, PF_W == 2
+        if p_type == 1 && (p_flags & 3) == 3 {
+            wx_violations += 1;
+        }
+    }
+
+    let mut data_bytes = Some(0u64);
+    if e_shoff > 0 && e_shentsize >= 64 && e_shstrndx < e_shnum {
+        let str_sh = e_shoff.saturating_add(e_shstrndx.saturating_mul(e_shentsize));
+        let str_off = rd64(str_sh + 24).unwrap_or(0) as usize;
+        let str_len = rd64(str_sh + 32).unwrap_or(0) as usize;
+        if let Some(strtab) = bytes.get(str_off..str_off.saturating_add(str_len)) {
+            for i in 0..e_shnum {
+                let sh = e_shoff.saturating_add(i.saturating_mul(e_shentsize));
+                let name_off = rd32(sh).unwrap_or(0) as usize;
+                let sh_size = rd64(sh + 32).unwrap_or(0);
+                if let Some(rest) = strtab.get(name_off..) {
+                    let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                    if &rest[..end] == b".data" {
+                        data_bytes = Some(sh_size);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (data_bytes, wx_violations)
 }
 
 pub fn collect_binaries(os_root: &Path) -> Vec<BinaryCheck> {
     let defs = [
         (
             "os-boot-uefi.efi",
-            "target/x86_64-unknown-uefi/release/os-boot-uefi.efi",
-            32_768u64,
+            "target/x86_64-unknown-uefi/release-baremetal/os-boot-uefi.efi",
+            30_720u64,
+            false,
         ),
         (
             "os-kernel",
-            "target/x86_64-unknown-none/release/os-kernel",
-            49_152u64,
+            "target/x86_64-unknown-none/release-baremetal/os-kernel",
+            47_104u64,
+            true,
         ),
         (
             "os-sysd-bin",
-            "target/x86_64-unknown-none/release/os-sysd-bin",
-            163_840u64,
+            "target/x86_64-unknown-none/release-baremetal/os-sysd-bin",
+            139_264u64,
+            true,
         ),
         (
             "os-console-bin",
-            "target/x86_64-unknown-none/release/os-console-bin",
-            131_072u64,
+            "target/x86_64-unknown-none/release-baremetal/os-console-bin",
+            114_688u64,
+            true,
+        ),
+        (
+            "os-explorer-bin",
+            "target/x86_64-unknown-none/release-baremetal/os-explorer-bin",
+            24_576u64,
+            true,
+        ),
+        (
+            "os-blkdrv-bin",
+            "target/x86_64-unknown-none/release-baremetal/os-blkdrv-bin",
+            20_480u64,
+            true,
+        ),
+        (
+            "os-inputdrv-bin",
+            "target/x86_64-unknown-none/release-baremetal/os-inputdrv-bin",
+            20_480u64,
+            true,
+        ),
+        (
+            "os-gpudrv-bin",
+            "target/x86_64-unknown-none/release-baremetal/os-gpudrv-bin",
+            16_384u64,
+            true,
         ),
     ];
     defs.into_iter()
-        .map(|(name, rel_path, max_bytes)| {
-            let actual_bytes = std::fs::metadata(os_root.join(rel_path))
-                .ok()
-                .map(|m| m.len());
+        .map(|(name, rel_path, max_bytes, is_elf)| {
+            let full = os_root.join(rel_path);
+            let actual_bytes = std::fs::metadata(&full).ok().map(|m| m.len());
+            let (elf_data_bytes, elf_wx_violations) = if is_elf && actual_bytes.is_some() {
+                std::fs::read(&full)
+                    .map(|b| inspect_elf64_wx_and_data(&b))
+                    .unwrap_or((None, 0))
+            } else {
+                (None, 0)
+            };
             BinaryCheck {
                 name,
                 rel_path,
                 max_bytes,
                 actual_bytes,
+                is_elf,
+                elf_data_bytes,
+                elf_wx_violations,
             }
         })
         .collect()
@@ -794,6 +985,7 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
             p50_ns: samples_ns[3],
             p95_ns: samples_ns[5],
             p99_ns: samples_ns[6],
+            cycles_per_op: 0.0,
             iqr_ratio: (samples_ns[5] - samples_ns[1]) / samples_ns[3].max(0.01),
             ok_count: total_ok,
             err_count: total_err,
@@ -1447,7 +1639,7 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
         },
     ));
 
-    crate::suites_mm_preauth::append_nextgen_benchmarks(&mut out, &mut kstate, ep, cap)?;
+    crate::suites_mm_preauth::append_mm_preauth_benchmarks(&mut out, &mut kstate, ep, cap)?;
     crate::suites_smp_pools::append_hybrid_benchmarks(&mut out)?;
     crate::suites_control_plane::append_closed_loop_benchmarks(&mut out)?;
     crate::suites_drivers::append_driver_tier_benchmarks(&mut out)?;
@@ -1455,6 +1647,8 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
     crate::suites_compositor_sched::append_compositor_sched_benchmarks(&mut out)?;
     crate::suites_pipeline_procmgr::append_unification_pipeline_benchmarks(&mut out)?;
     crate::suites_color_stream::append_color_stream_isolation_benchmarks(&mut out)?;
+    crate::suites_arch_subsystems::append_arch_subsystem_benchmarks(&mut out)?;
+    crate::suites_controllers_sdk::append_controllers_sdk_benchmarks(&mut out)?;
 
     Ok(out)
 }

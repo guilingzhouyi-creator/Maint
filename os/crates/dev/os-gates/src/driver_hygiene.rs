@@ -18,20 +18,27 @@ pub(crate) fn check_driver_tier_and_hygiene(
             let rel = rel_path(os_root, &cargo_p);
             for (line, dep, full) in parse_normal_deps(&raw) {
                 let is_drv_bin = tier == "drivers" && pkg.ends_with("-bin");
+                let allowed_drv_lib_dep = if pkg == "os-drv-core" {
+                    dep == "os-abi"
+                } else {
+                    dep == "os-abi" || dep == "os-drv-core"
+                };
                 if tier == "drivers"
                     && !is_drv_bin
-                    && (dep != "os-abi" || full.contains("../crates/"))
+                    && (!allowed_drv_lib_dep || full.contains("../crates/"))
                 {
                     out.push(GateViolation {
                         code: "OS_DRIVER_TIER_ISOLATION",
                         file: rel.clone(),
                         line,
                         message: format!(
-                            "Driver crate `{pkg}` may ONLY depend on `os-abi`, found `{dep}`."
+                            "Driver crate `{pkg}` may ONLY depend on `os-abi` (or `os-drv-core` SDK), found `{dep}`."
                         ),
                     });
                 }
-                if tier != "dev" && !is_drv_bin && dep.starts_with("os-drv-") {
+                let allowed_sdk_dep =
+                    tier == "drivers" && pkg != "os-drv-core" && dep == "os-drv-core";
+                if tier != "dev" && !is_drv_bin && !allowed_sdk_dep && dep.starts_with("os-drv-") {
                     out.push(GateViolation {
                         code: "OS_DRIVER_TIER_ISOLATION",
                         file: rel.clone(),

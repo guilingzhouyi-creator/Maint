@@ -7,15 +7,22 @@
 
 pub mod async_sched;
 mod async_sched_types;
-pub mod circuit;
 pub mod dag;
 pub mod loop_engine;
 pub mod manager;
 pub mod reconcile;
+pub mod session_activation;
+mod session_activation_drain;
+mod session_activation_types;
 pub mod unit_types;
 
 pub use async_sched::{AsyncSchedStats, AsyncTaskScheduler, AsyncTaskSpec};
-pub use circuit::{CircuitBreakerPolicy, CircuitState, ZeroAllocCircuitBreaker};
 pub use dag::BitDependencyDag;
 pub use loop_engine::{ProcMgrLoop, ProcMgrLoopStats, ProcMgrTickInput};
 pub use manager::{ManagedUnitSpec, ManagedUnitState, ReconcileDirective, SystemProcManager};
+pub use os_abi::circuit_breaker::{CircuitBreakerCell, CircuitBreakerPolicy, CircuitState};
+pub use session_activation::{
+    ACT_FLAG_ALLOW_SHARED, ACT_FLAG_PREVIEW_ONLY, ACT_FLAG_PRIVILEGED_UI, ActivationOutcome,
+    ActivationRequest, CreateReqDedupKey, SessionActivationTable, SessionInstanceKey,
+    SessionInstanceRecord, SessionInstanceState, SessionLeaseHandle, SessionLeaseRecord,
+};

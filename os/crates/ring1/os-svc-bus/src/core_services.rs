@@ -3,19 +3,17 @@
 //! as dynamic external services loaded after boot).
 
 use os_abi::constants::{
-    DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_DEVMGR, DOMAIN_FIRMWARE, DOMAIN_GOV,
-    DOMAIN_IDL_REGISTRY, DOMAIN_MEMORY, DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED,
-    DOMAIN_USER_PROCMGR, IDL_CONTRACT_CANCELLABLE, IDL_CONTRACT_IDEMPOTENT,
-    IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_NEEDS_TELEMETRY, IDL_CONTRACT_REQUIRES_APPROVAL,
+    DOMAIN_COMPOSITOR, DOMAIN_CONSOLE, DOMAIN_GOV, DOMAIN_IDL_REGISTRY, DOMAIN_MEMORY,
+    DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED, DOMAIN_USER_PROCMGR, IDL_CONTRACT_CANCELLABLE,
+    IDL_CONTRACT_IDEMPOTENT, IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_REQUIRES_APPROVAL,
     IDL_CONTRACT_REVERSIBLE, IDL_CONTRACT_SUPPORTS_PREVIEW, IDL_EFFECT_DESTRUCTIVE,
     IDL_EFFECT_PRIVILEGED_POLICY, IDL_EFFECT_READ_ONLY, IDL_EFFECT_WRITE_EPHEMERAL, IDL_MAX_PARAMS,
     IDL_PARAM_HAS_BOUNDS, KERN_CAP_RIGHT_CONFIGURE, KERN_CAP_RIGHT_INVOKE, KERN_CAP_RIGHT_READ,
     KERN_OBJ_DEVICE, KERN_OBJ_DISPLAY_SURFACE, KERN_OBJ_ENDPOINT, KERN_OBJ_GOV_ADMIN,
     KERN_OBJ_NAMESPACE, KERN_OBJ_TCB, OP_COMPOSITOR_FOCUS_SWITCH, OP_COMPOSITOR_STATS,
     OP_CONSOLE_CLEAR, OP_CONSOLE_HELP, OP_CONSOLE_POWER_HALT, OP_CONSOLE_STATUS, OP_CONSOLE_THEME,
-    OP_DEVMGR_PROBE, OP_DEVMGR_TREE, OP_FW_TELEMETRY_READ, OP_GOV_INSPECT, OP_IDL_SCHEMA_INSPECT,
-    OP_IDL_SCHEMA_LIST, OP_USER_JOB_CANCEL, OP_USER_JOBS_LIST, SVC_TIER_T0_READ_ONLY,
-    SVC_TIER_T1_REVERSIBLE, SVC_TIER_T2_ELEVATED,
+    OP_IDL_SCHEMA_INSPECT, OP_IDL_SCHEMA_LIST, OP_USER_JOB_CANCEL, OP_USER_JOBS_LIST,
+    SVC_TIER_T0_READ_ONLY, SVC_TIER_T1_REVERSIBLE, SVC_TIER_T2_ELEVATED,
 };
 use os_abi::error::KernelErrorCode;
 use os_abi::idl::{IdlEffectMask, IdlOpContract, IdlParamSpec, copy_fixed_ascii};
@@ -31,7 +29,8 @@ use crate::core_services_storage::{
     P_APPROVAL, P_JOB_CANCEL, P_NAME, core_domain_base_offset, pack_value_hints, param_spec,
 };
 pub use crate::core_services_sys::{
-    MEMORY_SERVICE_DESC, PROCMGR_SERVICE_DESC, RESCUE_SERVICE_DESC, SCHED_SERVICE_DESC,
+    DEVMGR_SERVICE_DESC, FIRMWARE_SERVICE_DESC, GOV_SERVICE_DESC, MEMORY_SERVICE_DESC,
+    PROCMGR_SERVICE_DESC, RESCUE_SERVICE_DESC, SCHED_SERVICE_DESC,
 };
 
 /// Total count of standard core contracts self-registered across the 10 core domain descriptors.
@@ -44,8 +43,7 @@ pub const CORE_DOMAIN_CONTRACT_COUNT: usize = {
     sum
 };
 
-const F_RO: u16 =
-    IDL_CONTRACT_IDEMPOTENT | IDL_CONTRACT_SUPPORTS_PREVIEW | IDL_CONTRACT_NEEDS_TELEMETRY;
+const F_RO: u16 = IDL_CONTRACT_IDEMPOTENT | IDL_CONTRACT_SUPPORTS_PREVIEW;
 const F_RO_LOCAL: u16 = F_RO | IDL_CONTRACT_LOCAL_RING2;
 pub(crate) const F_T1: u16 =
     IDL_CONTRACT_SUPPORTS_PREVIEW | IDL_CONTRACT_CANCELLABLE | IDL_CONTRACT_REVERSIBLE;
@@ -304,55 +302,6 @@ pub const CONSOLE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
             &[],
         ),
     ],
-};
-
-pub const DEVMGR_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
-    domain_id: DOMAIN_DEVMGR,
-    service_name: "ring1.devmgr",
-    ops: &[
-        ro(
-            "dev.list",
-            "Snapshot sealed Ring 0 read-only hardware device inventory",
-            DOMAIN_DEVMGR,
-            OP_DEVMGR_PROBE,
-            NativeOpKind::Read,
-            &[],
-        ),
-        ro(
-            "dev.tree",
-            "Inspect unified open device manager driver binding topology",
-            DOMAIN_DEVMGR,
-            OP_DEVMGR_TREE,
-            NativeOpKind::Read,
-            &[],
-        ),
-    ],
-};
-
-pub const FIRMWARE_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
-    domain_id: DOMAIN_FIRMWARE,
-    service_name: "drv.firmware",
-    ops: &[ro(
-        "fw.list",
-        "Snapshot validated ACPI/SMBIOS/TPM2 firmware inventory nodes",
-        DOMAIN_FIRMWARE,
-        OP_FW_TELEMETRY_READ,
-        NativeOpKind::Read,
-        &[],
-    )],
-};
-
-pub const GOV_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {
-    domain_id: DOMAIN_GOV,
-    service_name: "ring1.governance",
-    ops: &[ro(
-        "gov.policy.inspect",
-        "Inspect active Ring 1 governance policy epoch and ceilings",
-        DOMAIN_GOV,
-        OP_GOV_INSPECT,
-        NativeOpKind::Read,
-        &[],
-    )],
 };
 
 pub const IDL_SERVICE_DESC: CoreDomainDescriptor = CoreDomainDescriptor {

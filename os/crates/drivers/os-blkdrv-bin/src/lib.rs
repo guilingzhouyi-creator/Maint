@@ -41,51 +41,39 @@ use crate::dma_window::WindowDmaRegion;
 
 const UNMAPPED_FAULT_PROBE_VA: u64 = 0x0000_0000_0000_1000;
 
-fn copy_shm_to_buf(
+fn copy_sector_shm_to_buf(
     shm: &CheckedMmioWindow,
     base_off: usize,
-    dst: &mut [u8],
+    dst: &mut [u8; 512],
 ) -> Result<(), KernelErrorCode> {
     let mut i = 0usize;
-    while i < dst.len() {
-        let off = BLKDRV_SHM_DATA_OFF + base_off + i;
-        if (dst.len() - i) >= 8 {
-            let w = shm.read(off, MmioWidth::U64)?;
-            dst[i..i + 8].copy_from_slice(&w.to_le_bytes());
-            i += 8;
-        } else {
-            dst[i] = shm.read(off, MmioWidth::U8)? as u8;
-            i += 1;
-        }
+    while i < 512 {
+        let w = shm.read(BLKDRV_SHM_DATA_OFF + base_off + i, MmioWidth::U64)?;
+        dst[i..i + 8].copy_from_slice(&w.to_le_bytes());
+        i += 8;
     }
     Ok(())
 }
 
-fn copy_buf_to_shm(
+fn copy_sector_buf_to_shm(
     shm: &CheckedMmioWindow,
     base_off: usize,
-    src: &[u8],
+    src: &[u8; 512],
 ) -> Result<(), KernelErrorCode> {
     let mut i = 0usize;
-    while i < src.len() {
-        let off = BLKDRV_SHM_DATA_OFF + base_off + i;
-        if (src.len() - i) >= 8 {
-            let w = u64::from_le_bytes([
-                src[i],
-                src[i + 1],
-                src[i + 2],
-                src[i + 3],
-                src[i + 4],
-                src[i + 5],
-                src[i + 6],
-                src[i + 7],
-            ]);
-            shm.write(off, MmioWidth::U64, w)?;
-            i += 8;
-        } else {
-            shm.write(off, MmioWidth::U8, u64::from(src[i]))?;
-            i += 1;
-        }
+    while i < 512 {
+        let w = u64::from_le_bytes([
+            src[i],
+            src[i + 1],
+            src[i + 2],
+            src[i + 3],
+            src[i + 4],
+            src[i + 5],
+            src[i + 6],
+            src[i + 7],
+        ]);
+        shm.write(BLKDRV_SHM_DATA_OFF + base_off + i, MmioWidth::U64, w)?;
+        i += 8;
     }
     Ok(())
 }
@@ -202,36 +190,31 @@ pub fn run_blkdrv(shm_va: u64) -> ! {
             Err(KernelErrorCode::OwnerMismatch)
         } else {
             match req_op {
-                BLKDRV_REQ_READ => {
+                BLKDRV_REQ_READ | BLKDRV_REQ_WRITE => {
                     if req_len == 0 || req_len > 4096 || !req_len.is_multiple_of(512) {
                         Err(KernelErrorCode::InvalidLength)
                     } else {
-                        let sectors = req_len / 512;
+                        let is_write = req_op == BLKDRV_REQ_WRITE;
                         let mut ok = Ok(());
-                        for s in 0..sectors {
-                            if let Err(e) = transport
-                                .read_sectors(req_lba + s as u64, &mut sector_buf)
-                                .and_then(|()| copy_buf_to_shm(&shm, s * 512, &sector_buf))
-                            {
-                                ok = Err(e);
-                                break;
-                            }
-                        }
-                        ok
-                    }
-                }
-                BLKDRV_REQ_WRITE => {
-                    if req_len == 0 || req_len > 4096 || !req_len.is_multiple_of(512) {
-                        Err(KernelErrorCode::InvalidLength)
-                    } else {
-                        let sectors = req_len / 512;
-                        let mut ok = Ok(());
-                        for s in 0..sectors {
-                            if let Err(e) = copy_shm_to_buf(&shm, s * 512, &mut sector_buf)
-                                .and_then(|()| {
-                                    transport.write_sectors(req_lba + s as u64, &sector_buf, false)
-                                })
-                            {
+                        for s in 0..(req_len / 512) {
+                            let step = if is_write {
+                                copy_sector_shm_to_buf(&shm, s * 512, &mut sector_buf).and_then(
+                                    |()| {
+                                        transport.write_sectors(
+                                            req_lba + s as u64,
+                                            &sector_buf,
+                                            false,
+                                        )
+                                    },
+                                )
+                            } else {
+                                transport
+                                    .read_sectors(req_lba + s as u64, &mut sector_buf)
+                                    .and_then(|()| {
+                                        copy_sector_buf_to_shm(&shm, s * 512, &sector_buf)
+                                    })
+                            };
+                            if let Err(e) = step {
                                 ok = Err(e);
                                 break;
                             }

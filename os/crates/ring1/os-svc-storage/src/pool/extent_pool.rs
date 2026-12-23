@@ -1,0 +1,391 @@
+//! BlockPoolStore V3 multi-extent CoW engine (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap).
+
+use os_abi::block_abi::BlockTransportPort;
+use os_abi::crypto::{Sha256, ct_eq};
+use os_abi::error::KernelErrorCode;
+
+use crate::media::block_backend::{
+    BLOCK_POOL_DATA_START_LBA, BLOCK_POOL_LOG_START_LBA, BLOCK_POOL_SB_SLOT_A_LBA,
+    BLOCK_POOL_SB_SLOT_B_LBA, BLOCK_POOL_SECTOR_BYTES, BlockRecoveryReport,
+};
+pub use crate::pool::extent_record::{
+    BlockBitmapAllocator, EXTENT_BLOCK_BYTES, EXTENT_BLOCK_SECTORS, EXTENT_FLAG_TOMBSTONE,
+    EXTENT_POOL_MAX_EXTENTS, ExtentDesc, ExtentManifestRecord,
+};
+use crate::pool::extent_record::{EXTENT_MANIFEST_BYTES, EXTENT_MANIFEST_MAGIC};
+use crate::pool::superblock::{S0_FORMAT_VERSION, S0_SUPERBLOCK_MAGIC, SuperblockRecord};
+
+/// Multi-extent CoW durable storage pool (`BlockPoolStore V3`) supporting objects `> 64 KiB`
+/// with 4 KiB streaming I/O, bitmap block allocation, tombstones, and Ping-Pong superblocks.
+#[derive(Debug, Clone)]
+pub struct MultiExtentPool<const MAX_LOGS: usize = 32> {
+    pool_uuid: u64,
+    gen_epoch: u64,
+    live_physical_bytes: u64,
+    last_log_crc: u32,
+    log_count: usize,
+    allocator: BlockBitmapAllocator<16>,
+    records: [ExtentManifestRecord; MAX_LOGS],
+}
+
+impl<const MAX_LOGS: usize> MultiExtentPool<MAX_LOGS> {
+    #[must_use]
+    pub const fn new(pool_uuid: u64) -> Self {
+        Self {
+            pool_uuid,
+            gen_epoch: 0,
+            live_physical_bytes: 0,
+            last_log_crc: 0,
+            log_count: 0,
+            allocator: BlockBitmapAllocator::ZERO,
+            records: [ExtentManifestRecord::ZERO; MAX_LOGS],
+        }
+    }
+
+    #[must_use]
+    pub const fn gen_epoch(&self) -> u64 {
+        self.gen_epoch
+    }
+
+    #[must_use]
+    pub const fn live_physical_bytes(&self) -> u64 {
+        self.live_physical_bytes
+    }
+
+    #[must_use]
+    pub fn used_blocks(&self) -> usize {
+        self.allocator.used_blocks()
+    }
+
+    fn write_superblock<B: BlockTransportPort>(
+        &self,
+        transport: &mut B,
+        root_digest_prefix: [u8; 16],
+    ) -> Result<(), KernelErrorCode> {
+        let sb = SuperblockRecord {
+            magic: S0_SUPERBLOCK_MAGIC,
+            format_version: S0_FORMAT_VERSION,
+            gen_epoch: self.gen_epoch,
+            active_extent_count: self.log_count as u64,
+            live_physical_bytes: self.live_physical_bytes,
+            outbox_commit_seq: self.pool_uuid,
+            root_digest_prefix,
+            reserved0: 0,
+            crc32c: 0,
+        };
+        let mut sec = [0u8; BLOCK_POOL_SECTOR_BYTES];
+        sec[..64].copy_from_slice(&sb.seal_bytes());
+        let lba = if (self.gen_epoch & 1) == 1 {
+            BLOCK_POOL_SB_SLOT_A_LBA
+        } else {
+            BLOCK_POOL_SB_SLOT_B_LBA
+        };
+        transport.write_sectors(lba, &sec, true)
+    }
+
+    /// Format disk for V3 multi-extent CoW operation (`gen_epoch = 1`, zeroed log & bitmap).
+    pub fn format_fresh<B: BlockTransportPort>(
+        &mut self,
+        transport: &mut B,
+    ) -> Result<(), KernelErrorCode> {
+        let geom = transport.geometry();
+        geom.validate()?;
+        if geom.read_only || geom.sector_bytes as usize != BLOCK_POOL_SECTOR_BYTES {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        if geom.total_sectors < BLOCK_POOL_DATA_START_LBA + EXTENT_BLOCK_SECTORS * 2 {
+            return Err(KernelErrorCode::QuotaExceeded);
+        }
+        let zero_sec = [0u8; BLOCK_POOL_SECTOR_BYTES];
+        transport.write_sectors(BLOCK_POOL_SB_SLOT_B_LBA, &zero_sec, false)?;
+        transport.write_sectors(BLOCK_POOL_LOG_START_LBA, &zero_sec, true)?;
+        let data_blocks =
+            ((geom.total_sectors - BLOCK_POOL_DATA_START_LBA) / EXTENT_BLOCK_SECTORS) as usize;
+        self.allocator.init(data_blocks);
+        self.gen_epoch = 1;
+        self.live_physical_bytes = 0;
+        self.last_log_crc = 0;
+        self.log_count = 0;
+        self.records = [ExtentManifestRecord::ZERO; MAX_LOGS];
+        self.write_superblock(transport, [0u8; 16])
+    }
+
+    /// Persist a multi-extent object (arbitrarily `> 64 KiB`) in 4 KiB CoW streaming chunks:
+    /// `Extents + FLUSH -> ManifestRecord + FLUSH -> Ping-Pong SuperblockRecord + FLUSH`.
+    pub fn put_streaming_object<B: BlockTransportPort>(
+        &mut self,
+        transport: &mut B,
+        object_id: u64,
+        payload: &[u8],
+    ) -> Result<ExtentManifestRecord, KernelErrorCode> {
+        if self.gen_epoch == 0 || object_id == 0 || payload.is_empty() {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if self.log_count >= MAX_LOGS.min(48) {
+            return Err(KernelErrorCode::QuotaExceeded);
+        }
+        let blocks_needed = payload.len().div_ceil(EXTENT_BLOCK_BYTES);
+        let mut extents = [ExtentDesc::ZERO; EXTENT_POOL_MAX_EXTENTS];
+        let mut ext_count = 0usize;
+        let mut remaining_blocks = blocks_needed;
+        // Try contiguous allocation first; fall back to multi-extent fragmentation up to 16 extents.
+        while remaining_blocks > 0 {
+            if ext_count >= EXTENT_POOL_MAX_EXTENTS {
+                for e in extents.iter().take(ext_count) {
+                    let b0 =
+                        ((e.start_lba - BLOCK_POOL_DATA_START_LBA) / EXTENT_BLOCK_SECTORS) as usize;
+                    self.allocator.free_extent(
+                        b0,
+                        (e.sector_count as usize) / (EXTENT_BLOCK_SECTORS as usize),
+                    );
+                }
+                return Err(KernelErrorCode::QuotaExceeded);
+            }
+            let mut try_blocks = remaining_blocks;
+            let mut allocated = None;
+            while try_blocks > 0 {
+                if let Some(b0) = self.allocator.alloc_contiguous(try_blocks) {
+                    allocated = Some((b0, try_blocks));
+                    break;
+                }
+                try_blocks /= 2;
+            }
+            let Some((b0, got)) = allocated else {
+                for e in extents.iter().take(ext_count) {
+                    let s0 =
+                        ((e.start_lba - BLOCK_POOL_DATA_START_LBA) / EXTENT_BLOCK_SECTORS) as usize;
+                    self.allocator.free_extent(
+                        s0,
+                        (e.sector_count as usize) / (EXTENT_BLOCK_SECTORS as usize),
+                    );
+                }
+                return Err(KernelErrorCode::QuotaExceeded);
+            };
+            extents[ext_count] = ExtentDesc {
+                start_lba: BLOCK_POOL_DATA_START_LBA + (b0 as u64) * EXTENT_BLOCK_SECTORS,
+                sector_count: (got as u32) * (EXTENT_BLOCK_SECTORS as u32),
+                byte_len: 0,
+            };
+            ext_count += 1;
+            remaining_blocks -= got;
+        }
+
+        // 1. Stream 4 KiB blocks to each extent + incremental SHA-256 + final FLUSH barrier.
+        let mut h = Sha256::new();
+        let mut off = 0usize;
+        let mut chunk_buf = [0u8; EXTENT_BLOCK_BYTES];
+        for ext in extents.iter_mut().take(ext_count) {
+            let ext_blocks = (ext.sector_count as usize) / (EXTENT_BLOCK_SECTORS as usize);
+            let mut ext_bytes = 0usize;
+            for b in 0..ext_blocks {
+                let take = (payload.len() - off).min(EXTENT_BLOCK_BYTES);
+                chunk_buf.fill(0);
+                chunk_buf[..take].copy_from_slice(&payload[off..off + take]);
+                h.update(&payload[off..off + take]);
+                let lba = ext.start_lba + (b as u64) * EXTENT_BLOCK_SECTORS;
+                let flush = off + take == payload.len();
+                transport.write_sectors(lba, &chunk_buf, flush)?;
+                off += take;
+                ext_bytes += take;
+            }
+            ext.byte_len = ext_bytes as u32;
+        }
+        let digest = h.finalize();
+
+        // 2. Append hash-chained V3 manifest record + FLUSH barrier.
+        let next_epoch = self.gen_epoch.saturating_add(1);
+        let slot_idx = self.log_count;
+        let rec = ExtentManifestRecord {
+            magic: EXTENT_MANIFEST_MAGIC,
+            slot_index: slot_idx as u32,
+            pool_uuid: self.pool_uuid,
+            gen_epoch: next_epoch,
+            object_id,
+            total_bytes: payload.len() as u64,
+            prev_crc32c: self.last_log_crc,
+            extent_count: ext_count as u16,
+            flags: 0,
+            content_sha256: digest,
+            extents,
+            crc32c: 0,
+        };
+        let sealed_raw = rec.seal_bytes();
+        let sealed = ExtentManifestRecord::decode_and_verify(&sealed_raw)?;
+        let mut sec = [0u8; BLOCK_POOL_SECTOR_BYTES];
+        sec[..EXTENT_MANIFEST_BYTES].copy_from_slice(&sealed_raw);
+        transport.write_sectors(BLOCK_POOL_LOG_START_LBA + (slot_idx as u64), &sec, true)?;
+
+        // 3. Commit alternating Ping-Pong SuperblockRecord + FLUSH barrier.
+        self.records[slot_idx] = sealed;
+        self.log_count += 1;
+        self.gen_epoch = next_epoch;
+        self.last_log_crc = sealed.crc32c;
+        self.live_physical_bytes = self
+            .live_physical_bytes
+            .saturating_add((blocks_needed * EXTENT_BLOCK_BYTES) as u64);
+        let mut prefix = [0u8; 16];
+        prefix.copy_from_slice(&digest[..16]);
+        self.write_superblock(transport, prefix)?;
+        Ok(sealed)
+    }
+
+    /// Persist a CoW tombstone record marking `object_id` deleted without destroying prior history.
+    pub fn tombstone_delete<B: BlockTransportPort>(
+        &mut self,
+        transport: &mut B,
+        object_id: u64,
+    ) -> Result<ExtentManifestRecord, KernelErrorCode> {
+        if self.gen_epoch == 0 || object_id == 0 {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        if self.log_count >= MAX_LOGS.min(48) {
+            return Err(KernelErrorCode::QuotaExceeded);
+        }
+        let next_epoch = self.gen_epoch.saturating_add(1);
+        let slot_idx = self.log_count;
+        let rec = ExtentManifestRecord {
+            magic: EXTENT_MANIFEST_MAGIC,
+            slot_index: slot_idx as u32,
+            pool_uuid: self.pool_uuid,
+            gen_epoch: next_epoch,
+            object_id,
+            total_bytes: 0,
+            prev_crc32c: self.last_log_crc,
+            extent_count: 0,
+            flags: EXTENT_FLAG_TOMBSTONE,
+            content_sha256: [0; 32],
+            extents: [ExtentDesc::ZERO; EXTENT_POOL_MAX_EXTENTS],
+            crc32c: 0,
+        };
+        let sealed_raw = rec.seal_bytes();
+        let sealed = ExtentManifestRecord::decode_and_verify(&sealed_raw)?;
+        let mut sec = [0u8; BLOCK_POOL_SECTOR_BYTES];
+        sec[..EXTENT_MANIFEST_BYTES].copy_from_slice(&sealed_raw);
+        transport.write_sectors(BLOCK_POOL_LOG_START_LBA + (slot_idx as u64), &sec, true)?;
+        self.records[slot_idx] = sealed;
+        self.log_count += 1;
+        self.gen_epoch = next_epoch;
+        self.last_log_crc = sealed.crc32c;
+        self.write_superblock(transport, [0; 16])?;
+        Ok(sealed)
+    }
+
+    /// Cold-reboot recovery: replay valid V3 manifest chain up to Ping-Pong `sb.gen_epoch` and
+    /// rebuild the bitmap block allocator while truncating any torn tail records.
+    pub fn recover_from_disk<B: BlockTransportPort>(
+        &mut self,
+        transport: &mut B,
+    ) -> Result<BlockRecoveryReport, KernelErrorCode> {
+        let geom = transport.geometry();
+        geom.validate()?;
+        let mut sec_a = [0u8; BLOCK_POOL_SECTOR_BYTES];
+        let mut sec_b = [0u8; BLOCK_POOL_SECTOR_BYTES];
+        transport.read_sectors(BLOCK_POOL_SB_SLOT_A_LBA, &mut sec_a)?;
+        transport.read_sectors(BLOCK_POOL_SB_SLOT_B_LBA, &mut sec_b)?;
+        let mut sb_a = [0u8; 64];
+        let mut sb_b = [0u8; 64];
+        sb_a.copy_from_slice(&sec_a[..64]);
+        sb_b.copy_from_slice(&sec_b[..64]);
+        let latest = SuperblockRecord::recover_latest(&sb_a, &sb_b)?;
+        if latest.outbox_commit_seq != self.pool_uuid {
+            return Err(KernelErrorCode::OwnerMismatch);
+        }
+
+        let data_blocks = ((geom.total_sectors.saturating_sub(BLOCK_POOL_DATA_START_LBA))
+            / EXTENT_BLOCK_SECTORS) as usize;
+        self.allocator.init(data_blocks);
+        self.gen_epoch = latest.gen_epoch;
+        self.live_physical_bytes = 0;
+        self.last_log_crc = 0;
+        self.log_count = 0;
+        self.records = [ExtentManifestRecord::ZERO; MAX_LOGS];
+
+        let max_slots = MAX_LOGS.min(48);
+        let mut truncated = 0usize;
+        let mut sec = [0u8; BLOCK_POOL_SECTOR_BYTES];
+        let mut raw = [0u8; EXTENT_MANIFEST_BYTES];
+        for idx in 0..max_slots {
+            transport.read_sectors(BLOCK_POOL_LOG_START_LBA + (idx as u64), &mut sec)?;
+            raw.copy_from_slice(&sec[..EXTENT_MANIFEST_BYTES]);
+            let Ok(rec) = ExtentManifestRecord::decode_and_verify(&raw) else {
+                if raw.iter().any(|&b| b != 0) {
+                    truncated += 1;
+                }
+                break;
+            };
+            if rec.pool_uuid != self.pool_uuid
+                || rec.slot_index as usize != idx
+                || rec.prev_crc32c != self.last_log_crc
+                || rec.gen_epoch > latest.gen_epoch
+            {
+                truncated += 1;
+                break;
+            }
+            for ext in rec.extents.iter().take(usize::from(rec.extent_count)) {
+                let b0 = ((ext.start_lba.saturating_sub(BLOCK_POOL_DATA_START_LBA))
+                    / EXTENT_BLOCK_SECTORS) as usize;
+                let nb = (ext.sector_count as usize) / (EXTENT_BLOCK_SECTORS as usize);
+                self.allocator.mark_allocated(b0, nb);
+                self.live_physical_bytes = self
+                    .live_physical_bytes
+                    .saturating_add((nb * EXTENT_BLOCK_BYTES) as u64);
+            }
+            self.records[idx] = rec;
+            self.log_count += 1;
+            self.last_log_crc = rec.crc32c;
+        }
+        Ok(BlockRecoveryReport {
+            gen_epoch: self.gen_epoch,
+            recovered_records: self.log_count,
+            truncated_tail_slots: truncated,
+            live_physical_bytes: self.live_physical_bytes,
+        })
+    }
+
+    /// Stream back the latest live multi-extent version of `object_id` and verify full SHA-256.
+    pub fn read_verified_streaming<B: BlockTransportPort>(
+        &self,
+        transport: &mut B,
+        object_id: u64,
+        dst: &mut [u8],
+    ) -> Result<usize, KernelErrorCode> {
+        let Some(rec) = self.records[..self.log_count]
+            .iter()
+            .rev()
+            .find(|r| r.object_id == object_id)
+        else {
+            return Err(KernelErrorCode::ResourceNotFound);
+        };
+        if (rec.flags & EXTENT_FLAG_TOMBSTONE) != 0 {
+            return Err(KernelErrorCode::ResourceNotFound);
+        }
+        let total = rec.total_bytes as usize;
+        if dst.len() < total {
+            return Err(KernelErrorCode::BufferTooSmall);
+        }
+        let mut h = Sha256::new();
+        let mut off = 0usize;
+        let mut chunk = [0u8; EXTENT_BLOCK_BYTES];
+        for ext in rec.extents.iter().take(usize::from(rec.extent_count)) {
+            let ext_blocks = (ext.sector_count as usize) / (EXTENT_BLOCK_SECTORS as usize);
+            let mut ext_rem = ext.byte_len as usize;
+            for b in 0..ext_blocks {
+                if ext_rem == 0 {
+                    break;
+                }
+                let lba = ext.start_lba + (b as u64) * EXTENT_BLOCK_SECTORS;
+                transport.read_sectors(lba, &mut chunk)?;
+                let take = ext_rem.min(EXTENT_BLOCK_BYTES).min(total - off);
+                dst[off..off + take].copy_from_slice(&chunk[..take]);
+                h.update(&chunk[..take]);
+                off += take;
+                ext_rem -= take;
+            }
+        }
+        let actual = h.finalize();
+        if off != total || !ct_eq(&actual, &rec.content_sha256) {
+            return Err(KernelErrorCode::InvalidCrc);
+        }
+        Ok(total)
+    }
+}

@@ -160,6 +160,22 @@ impl<const CAP: usize> PreZeroedFramePool<CAP> {
         Ok(seeded)
     }
 
+    /// Drain clean frames down to `keep_clean` back into `buddy` when memory pressure rises.
+    pub fn drain_clean_to_target(
+        &mut self,
+        buddy: &mut BuddyFrameAllocator,
+        keep_clean: usize,
+    ) -> Result<usize, KernelErrorCode> {
+        let mut drained = 0usize;
+        while self.clean_len > keep_clean {
+            let frame = self.clean_frames[self.clean_len - 1];
+            buddy.free_order(frame, 0)?;
+            self.clean_len -= 1;
+            drained += 1;
+        }
+        Ok(drained)
+    }
+
     /// Drain both clean and dirty stacks back to `buddy` (teardown / conservation verification).
     pub fn drain_all(&mut self, buddy: &mut BuddyFrameAllocator) -> Result<usize, KernelErrorCode> {
         let mut n = 0usize;

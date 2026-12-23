@@ -1,0 +1,214 @@
+//! Safe Ring 1 & Ring 2 typed SHM portal accessors (`#![forbid(unsafe_code)]`).
+
+#![forbid(unsafe_code)]
+
+use core::sync::atomic::{AtomicU32, Ordering};
+
+use os_abi::compositor_abi::ConsoleShmPortalHeader;
+use os_abi::constants::KERN_CONSOLE_SHM_POINTER_SLOTS;
+#[cfg(feature = "ring1-broker")]
+use os_abi::constants::KERN_CONSOLE_SHM_UPCALL_SLOTS;
+#[cfg(feature = "ring1-broker")]
+use os_abi::device_abi::{BusKind, DeviceDesc};
+use os_abi::display_abi::DirtyRect;
+use os_abi::error::KernelErrorCode;
+use os_abi::fast_status::KernelFastStatusSnapshot;
+#[cfg(feature = "ring1-broker")]
+use os_abi::firmware_abi::FirmwareNodeDesc;
+use os_abi::input_abi::KeyEvent;
+use os_abi::pointer_abi::PointerEvent;
+#[cfg(feature = "ring1-broker")]
+use os_abi::proc_snapshot::ProcessTableView;
+#[cfg(feature = "ring1-broker")]
+use os_abi::rescue_diag::RescueDiagnosticRecord;
+#[cfg(feature = "ring1-broker")]
+use os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot;
+use os_abi::storage_fs_abi::StorageWatchEvent;
+#[cfg(feature = "ring1-broker")]
+use os_abi::upcall_abi::KernelUpcallEvent;
+
+#[cfg(feature = "ring1-broker")]
+use crate::portal::Ring1PortalRegions;
+use crate::portal::{PortalInner, PortalMode, ProjectedPortal, Ring2PortalRegions};
+
+/// Validated Ring 1 (`SYSD.ELF`, `CR3 #1`) zero-copy SHM portal handle.
+#[cfg(feature = "ring1-broker")]
+pub struct Ring1PortalView {
+    inner: PortalInner,
+}
+
+#[cfg(feature = "ring1-broker")]
+impl Ring1PortalView {
+    /// Validate and bind to the Ring 1 SHM portal mapping at `portal_va`.
+    pub fn from_user_va(portal_va: u64) -> Result<Self, KernelErrorCode> {
+        Ok(Self {
+            inner: PortalInner::from_user_va(portal_va)?,
+        })
+    }
+
+    /// Attach Ring 1-only `BlkDrvPortal` SHM VA (`KERN_DRV_BLK_SHM_VA`).
+    pub fn attach_blkdrv_shm(&mut self, blkdrv_va: u64) -> Result<(), KernelErrorCode> {
+        if blkdrv_va == 0
+            || !blkdrv_va.is_multiple_of(4096)
+            || blkdrv_va as usize == self.inner.base_va
+        {
+            return Err(KernelErrorCode::InvalidField);
+        }
+        self.inner.blkdrv_va = blkdrv_va as usize;
+        Ok(())
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn header(&self) -> &ConsoleShmPortalHeader {
+        &self.inner.header
+    }
+
+    #[inline]
+    pub fn with_regions<R>(&mut self, f: impl FnOnce(Ring1PortalRegions<'_>) -> R) -> R {
+        if let ProjectedPortal::Ring1(r) = self.inner.project(PortalMode::Ring1) {
+            return f(r);
+        }
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    pub fn read_fast_status(&mut self) -> Option<KernelFastStatusSnapshot> {
+        self.with_regions(|r| r.fast_status.read_consistent())
+    }
+
+    pub fn read_runtime_telemetry(&mut self) -> Option<KernelRuntimeTelemetrySnapshot> {
+        self.with_regions(|r| r.runtime_telem.read_consistent())
+    }
+
+    pub fn read_process_table(&mut self) -> Option<ProcessTableView> {
+        self.with_regions(|r| r.proc_table.read_consistent())
+    }
+
+    pub fn read_rescue_diagnostics(&mut self, out: &mut [RescueDiagnosticRecord]) -> usize {
+        self.with_regions(|r| r.rescue_diag.snapshot_latest(out))
+    }
+
+    pub fn read_hw_inventory(
+        &mut self,
+        bus_filter: Option<BusKind>,
+        out: &mut [DeviceDesc],
+    ) -> Result<(usize, u32), KernelErrorCode> {
+        self.with_regions(|r| r.hw_inventory.read_consistent(bus_filter, out))
+    }
+
+    pub fn read_fw_snapshot(
+        &mut self,
+        out: &mut [FirmwareNodeDesc],
+    ) -> Result<(usize, u32), KernelErrorCode> {
+        self.with_regions(|r| r.fw_snapshot.read_consistent(out))
+    }
+
+    pub fn stage_dirty_rects(&mut self, rects: &[DirtyRect], frame_seq: u64) -> u16 {
+        self.with_regions(|r| r.dirty_batch.stage_rects(rects, frame_seq))
+    }
+
+    /// Stage up to 48 band-relative dirty rectangles in Domain C2 for batched PAT-WC blit.
+    pub fn stage_band_dirty_rects(
+        &mut self,
+        rects: &[DirtyRect],
+        band_y_origin: u16,
+        frame_seq: u64,
+    ) -> u16 {
+        self.with_regions(|r| {
+            r.dirty_batch
+                .stage_band_rects(rects, band_y_origin, frame_seq)
+        })
+    }
+
+    pub fn poll_upcall_event(&mut self) -> Option<KernelUpcallEvent> {
+        let mask = (KERN_CONSOLE_SHM_UPCALL_SLOTS as u32) - 1;
+        self.with_regions(|r| pop_spsc_ring(r.upcall_prod, r.upcall_cons, r.upcall_slots, mask))
+    }
+
+    pub fn poll_key_event(&mut self) -> Option<KeyEvent> {
+        let mask = u32::from(self.inner.header.input_ring_slots) - 1;
+        self.with_regions(|r| pop_spsc_ring(r.input_prod, r.input_cons, r.input_slots, mask))
+    }
+}
+
+/// Validated Ring 2 (`CONSOLE.ELF`, `CR3 #2`) zero-copy SHM portal handle.
+pub struct Ring2PortalView {
+    inner: PortalInner,
+}
+
+impl Ring2PortalView {
+    pub fn from_user_va(portal_va: u64) -> Result<Self, KernelErrorCode> {
+        Ok(Self {
+            inner: PortalInner::from_user_va(portal_va)?,
+        })
+    }
+
+    #[inline]
+    #[must_use]
+    pub const fn header(&self) -> &ConsoleShmPortalHeader {
+        &self.inner.header
+    }
+
+    #[inline]
+    pub fn with_regions<R>(&mut self, f: impl FnOnce(Ring2PortalRegions<'_>) -> R) -> R {
+        if let ProjectedPortal::Ring2(r) = self.inner.project(PortalMode::Ring2) {
+            return f(r);
+        }
+        loop {
+            core::hint::spin_loop();
+        }
+    }
+
+    pub fn read_fast_status(&mut self) -> Option<KernelFastStatusSnapshot> {
+        self.with_regions(|r| r.fast_status.read_consistent())
+    }
+
+    pub fn stage_dirty_rects(&mut self, rects: &[DirtyRect], frame_seq: u64) -> u16 {
+        self.with_regions(|r| r.dirty_batch.stage_rects(rects, frame_seq))
+    }
+
+    pub fn stage_band_dirty_rects(
+        &mut self,
+        rects: &[DirtyRect],
+        band_y_origin: u16,
+        frame_seq: u64,
+    ) -> u16 {
+        self.with_regions(|r| {
+            r.dirty_batch
+                .stage_band_rects(rects, band_y_origin, frame_seq)
+        })
+    }
+
+    pub fn poll_key_event(&mut self) -> Option<KeyEvent> {
+        let mask = u32::from(self.inner.header.input_ring_slots) - 1;
+        self.with_regions(|r| pop_spsc_ring(r.input_prod, r.input_cons, r.input_slots, mask))
+    }
+
+    pub fn poll_pointer_event(&mut self) -> Option<PointerEvent> {
+        let mask = (KERN_CONSOLE_SHM_POINTER_SLOTS as u32) - 1;
+        self.with_regions(|r| pop_spsc_ring(r.ptr_prod, r.ptr_cons, r.ptr_slots, mask))
+    }
+
+    pub fn poll_storage_watch(
+        &mut self,
+        last_seq: &mut u32,
+        out: &mut [StorageWatchEvent],
+    ) -> (usize, u32) {
+        self.with_regions(|r| r.storage_watch.drain_since(last_seq, out))
+    }
+}
+
+#[inline]
+fn pop_spsc_ring<T: Copy>(prod: &AtomicU32, cons: &AtomicU32, slots: &[T], mask: u32) -> Option<T> {
+    let tail = cons.load(Ordering::Relaxed);
+    let head = prod.load(Ordering::Acquire);
+    if tail == head {
+        return None;
+    }
+    let slot_idx = (tail & mask) as usize;
+    let ev = slots.get(slot_idx).copied()?;
+    cons.store(tail.wrapping_add(1), Ordering::Release);
+    Some(ev)
+}

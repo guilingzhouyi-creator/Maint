@@ -2,7 +2,7 @@
 //! `IdlSchemaRegistry`, `QueryProviderRegistry`, `ServiceHandlerRegistry`,
 //! `T2ActionExecutorRegistry`, and `ClassManagerRegistry` — zero edits to core dispatch!
 
-use os_abi::console_shm::{ConsoleIpcReply, ConsoleIpcRequest, ConsoleLiveTelemetry};
+use os_abi::console_shm::{ConsoleIpcReply, ConsoleIpcRequest, ConsoleTypedTableReply};
 use os_abi::constants::{
     DOMAIN_NS, DOMAIN_STORAGE, DRV_CLASS_EXT_BASE, IDL_CONTRACT_IDEMPOTENT,
     IDL_CONTRACT_REQUIRES_APPROVAL, IDL_EFFECT_PRIVILEGED_POLICY, IDL_EFFECT_READ_ONLY,
@@ -13,6 +13,7 @@ use os_abi::constants::{
 };
 use os_abi::device_abi::DriverClassId;
 use os_abi::error::KernelErrorCode;
+use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::{
     IdlCell, IdlEffectMask, IdlOpContract, IdlParamSpec, IdlPrimitiveType, IdlResultTable,
     IdlWireWriter, copy_fixed_ascii,
@@ -229,17 +230,20 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
 
     // 1. Unknown operation MUST fail closed with ToolNotFound (zero fake "OK" fallback!).
     let mut reply = ConsoleIpcReply::empty();
+    let mut typed = ConsoleTypedTableReply::empty();
     let unknown_req = ConsoleIpcRequest {
         req_seq: 1,
         domain_id: 0x9999,
         operation_id: 0xDEAD_BEEF,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(!state.handle_non_t2_request(
+    assert!(!state.dispatch_request(
         &unknown_req,
         test_peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         10,
+        &[],
+        &mut typed,
         &mut reply,
     ));
     assert_eq!(reply.status, KernelErrorCode::ToolNotFound.as_u16());
@@ -257,11 +261,13 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
         schema_fingerprint: 0,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(!state.handle_non_t2_request(
+    assert!(!state.dispatch_request(
         &zero_fp_req,
         test_peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         10,
+        &[],
+        &mut typed,
         &mut reply,
     ));
     assert_eq!(reply.status, KernelErrorCode::StalePolicyEpoch.as_u16());
@@ -273,18 +279,21 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
         schema_fingerprint: status_fp,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(state.handle_non_t2_request(
+    assert!(state.dispatch_request(
         &status_req,
         test_peer(),
-        ConsoleLiveTelemetry {
+        KernelFastStatusSnapshot {
             ticks_executed: 123,
-            ..ConsoleLiveTelemetry::default()
+            ..KernelFastStatusSnapshot::EMPTY
         },
         11,
+        &[],
+        &mut typed,
         &mut reply,
     ));
     assert_eq!(reply.status, 0);
-    assert!(reply.chunk_count >= 4);
+    assert_eq!(typed.validate(2), Ok(()));
+    assert!(typed.table.row_count >= 4);
 
     // 3. `storage.mount` strictly requires wire volume-id (U64) + target and mounts manifest volume.
     let mount_fp = state
@@ -298,11 +307,13 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
         schema_fingerprint: mount_fp,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(!state.handle_non_t2_request(
+    assert!(!state.dispatch_request(
         &empty_mount,
         test_peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         12,
+        &[],
+        &mut typed,
         &mut reply,
     ));
     assert_eq!(reply.status, KernelErrorCode::InvalidField.as_u16());
@@ -324,20 +335,17 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
         wire_args: wbuf,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(state.handle_non_t2_request(
+    assert!(state.dispatch_request(
         &mount_req,
         test_peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         13,
+        &[],
+        &mut typed,
         &mut reply,
     ));
     assert_eq!(state.volumes.active_mount_count(), 1);
-    let len0 = usize::from(reply.chunks[0].header.payload_len);
-    assert!(
-        core::str::from_utf8(&reply.chunks[0].payload[..len0])
-            .unwrap_or("")
-            .contains("scratch-pool")
-    );
+    assert!(typed.notice_str().contains("scratch-pool"));
 
     let unmount_fp = state
         .registry
@@ -358,11 +366,13 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
         wire_args: ubuf,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(state.handle_non_t2_request(
+    assert!(state.dispatch_request(
         &unmount_req,
         test_peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         14,
+        &[],
+        &mut typed,
         &mut reply,
     ));
     assert_eq!(state.volumes.active_mount_count(), 0);
@@ -388,20 +398,16 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
         wire_args: wsbuf,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(state.handle_non_t2_with_manifests(
+    assert!(state.dispatch_request(
         &ws_req,
         test_peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         15,
         WORKSPACES,
+        &mut typed,
         &mut reply,
     ));
-    let wlen0 = usize::from(reply.chunks[0].header.payload_len);
-    assert!(
-        core::str::from_utf8(&reply.chunks[0].payload[..wlen0])
-            .unwrap_or("")
-            .contains("READY: empty-ws")
-    );
+    assert!(typed.notice_str().contains("READY: empty-ws"));
 
     // 4b. Default boot workspaces (`DEFAULT_BOOT_WORKSPACES`) resolve `workspace` AND
     // unknown names return structured `ERR(39:ResourceNotFound): unknown workspace manifest ...`.
@@ -420,20 +426,16 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
         wire_args: wsbuf2,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(state.handle_non_t2_with_manifests(
+    assert!(state.dispatch_request(
         &ws_ok_req,
         test_peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         16,
         os_sysd_bin::DEFAULT_BOOT_WORKSPACES,
+        &mut typed,
         &mut reply,
     ));
-    let ok_len = usize::from(reply.chunks[0].header.payload_len);
-    assert!(
-        core::str::from_utf8(&reply.chunks[0].payload[..ok_len])
-            .unwrap_or("")
-            .contains("READY: workspace")
-    );
+    assert!(typed.notice_str().contains("READY: workspace"));
 
     let mut wsbuf3 = [0u8; 256];
     let mut ww3 = IdlWireWriter::new(&mut wsbuf3);
@@ -450,16 +452,16 @@ fn w4b_dynamic_external_domain_registers_across_all_five_registries_and_unknown_
         wire_args: wsbuf3,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(!state.handle_non_t2_with_manifests(
+    assert!(!state.dispatch_request(
         &ws_err_req,
         test_peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         17,
         os_sysd_bin::DEFAULT_BOOT_WORKSPACES,
+        &mut typed,
         &mut reply,
     ));
-    let err_len = usize::from(reply.chunks[0].header.payload_len);
-    let err_txt = core::str::from_utf8(&reply.chunks[0].payload[..err_len]).unwrap_or("");
+    let err_txt = typed.notice_str();
     assert!(
         err_txt.contains("ERR(39:ResourceNotFound)")
             && err_txt.contains("unknown workspace manifest"),

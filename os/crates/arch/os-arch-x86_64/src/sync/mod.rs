@@ -2,4 +2,4 @@
 
 pub mod atomic_guard;
 
-pub use atomic_guard::{AtomicMode, DisableLocalIrqGuard};
+pub use atomic_guard::{AtomicMode, DisableLocalIrqGuard, PreemptDisabledGuard};

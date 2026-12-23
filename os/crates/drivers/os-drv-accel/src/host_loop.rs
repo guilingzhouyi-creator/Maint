@@ -75,7 +75,11 @@ impl<'a, const Q: usize> AccelDriverHost<'a, Q> {
         {
             return Err(KernelErrorCode::InvalidField);
         }
-        self.vram_budget_bytes = self.vram_budget_bytes.min(grant.dma_budget_bytes.max(4096));
+        self.vram_budget_bytes = self.vram_budget_bytes.min(
+            grant
+                .dma_budget_bytes
+                .max(os_abi::constants::ABI_PAGE_BYTES_U64),
+        );
         self.passthrough_grant = Some(grant);
         Ok(())
     }

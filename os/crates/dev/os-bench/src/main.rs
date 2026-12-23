@@ -7,9 +7,11 @@ mod fanout_ab;
 mod fanout_ab_atg;
 mod sampler;
 mod suites;
+mod suites_arch_subsystems;
 mod suites_color_stream;
 mod suites_compositor_sched;
 mod suites_control_plane;
+mod suites_controllers_sdk;
 mod suites_drivers;
 mod suites_idl_alloc;
 mod suites_mm_preauth;
@@ -294,14 +296,21 @@ fn print_table(
     binaries: &[envelope::BinaryCheck],
 ) {
     println!(
-        "{:<38} {:>9} {:>9} {:>9} {:>8} {:>6} {:>6}",
-        "Metric", "p50(ns)", "p95(ns)", "p99(ns)", "ok", "err", "alloc"
+        "{:<42} {:>8} {:>8} {:>8} {:>7} {:>8} {:>5} {:>5}",
+        "Metric", "p50(ns)", "p95(ns)", "p99(ns)", "cyc/op", "ok", "err", "alloc"
     );
-    println!("{}", "-".repeat(92));
+    println!("{}", "-".repeat(100));
     for s in samples {
         println!(
-            "{:<38} {:>9.2} {:>9.2} {:>9.2} {:>8} {:>6} {:>6}",
-            s.name, s.p50_ns, s.p95_ns, s.p99_ns, s.ok_count, s.err_count, s.alloc_calls
+            "{:<42} {:>8.2} {:>8.2} {:>8.2} {:>7.1} {:>8} {:>5} {:>5}",
+            s.name,
+            s.p50_ns,
+            s.p95_ns,
+            s.p99_ns,
+            s.cycles_per_op,
+            s.ok_count,
+            s.err_count,
+            s.alloc_calls
         );
     }
     println!("\nStruct Footprints:");
@@ -314,8 +323,20 @@ fn print_table(
     println!("Bare-Metal Binaries:");
     for b in binaries {
         match b.actual_bytes {
+            Some(sz) if b.is_elf => println!(
+                "  {:<24} size={:>6} B / ceiling {} B  .data={} B  W^X={}",
+                b.name,
+                sz,
+                b.max_bytes,
+                b.elf_data_bytes.unwrap_or(0),
+                if b.elf_wx_violations == 0 {
+                    "OK"
+                } else {
+                    "FAIL"
+                }
+            ),
             Some(sz) => println!(
-                "  {:<24} size={:>6} B / ceiling {} B",
+                "  {:<24} size={:>6} B / ceiling {} B  (PE/UEFI)",
                 b.name, sz, b.max_bytes
             ),
             None => println!("  {:<24} not built (ceiling {} B)", b.name, b.max_bytes),

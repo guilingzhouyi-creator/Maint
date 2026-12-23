@@ -23,6 +23,7 @@ static mut WAITSET_TICK: u64 = 0;
 
 /// Reset waitset state on single-BSP boot or teardown.
 #[cold]
+#[inline(never)]
 pub fn reset_all() {
     let ptr = &raw mut WAITSET;
     let tptr = &raw mut WAITSET_TICK;
@@ -39,6 +40,14 @@ pub fn signal_slot(slot: usize, events: WaitInterestMask) -> bool {
     let ptr = &raw mut WAITSET;
     // SAFETY: Single-BSP Ring 0 syscall/IRQ context (`IF=0`).
     unsafe { (*ptr).signal_interest(slot, events) }
+}
+
+/// Current waitset waiting-slot bitmask for truthful Domain A `Blocked` telemetry.
+#[inline]
+pub fn waiting_bitmap() -> u64 {
+    let ptr = &raw const WAITSET;
+    // SAFETY: Single-BSP Ring 0 read of `.bss` waitset bitmap (`IF=0`).
+    unsafe { (*ptr).waiting_bitmap() }
 }
 
 /// Clear armed/pending wait state when a CPL3 slot is torn down or reset.
@@ -66,6 +75,18 @@ pub fn on_timer_tick(pushed_input: u64) -> u64 {
     }
 }
 
+#[inline(never)]
+fn poll_and_signal(slot: usize, pushed: &mut u64) {
+    let delta = console_bridge::pump_input_events();
+    if delta > 0 {
+        *pushed = pushed.saturating_add(delta);
+        let _ = signal_slot(slot, WaitInterestMask::INPUT);
+    }
+    if console_bridge::has_pending_ring1_upcall_or_modal() {
+        let _ = signal_slot(slot, WaitInterestMask::UPCALL);
+    }
+}
+
 /// Event-driven idle wait for `slot`: drains live input immediately, or arms the kernel waitset
 /// with `deadline_delta_ticks` and enters low-power `HLT` until any interested event arrives.
 #[inline(never)]
@@ -74,13 +95,8 @@ pub fn wait_until_event_or_deadline(
     interest: WaitInterestMask,
     deadline_delta_ticks: u64,
 ) -> (u64, WaitWakeOutcome) {
-    let mut pushed = console_bridge::pump_input_events();
-    if pushed > 0 {
-        let _ = signal_slot(slot, WaitInterestMask::INPUT);
-    }
-    if console_bridge::has_pending_ring1_upcalls() || console_bridge::is_trusted_modal_active() {
-        let _ = signal_slot(slot, WaitInterestMask::UPCALL);
-    }
+    let mut pushed = 0u64;
+    poll_and_signal(slot, &mut pushed);
 
     let ptr = &raw mut WAITSET;
     let tptr = &raw mut WAITSET_TICK;
@@ -108,15 +124,7 @@ pub fn wait_until_event_or_deadline(
     loop {
         // SAFETY: Single-BSP Ring 0 syscall handler (`IF=0`, IDT & LAPIC timer armed).
         unsafe { halt_until_irq() };
-        let delta = console_bridge::pump_input_events();
-        if delta > 0 {
-            pushed = pushed.saturating_add(delta);
-            let _ = signal_slot(slot, WaitInterestMask::INPUT);
-        }
-        if console_bridge::has_pending_ring1_upcalls() || console_bridge::is_trusted_modal_active()
-        {
-            let _ = signal_slot(slot, WaitInterestMask::UPCALL);
-        }
+        poll_and_signal(slot, &mut pushed);
         // SAFETY: Single-BSP Ring 0 syscall handler (`IF=0`).
         if !unsafe { (*ptr).is_waiting(slot) } {
             break;

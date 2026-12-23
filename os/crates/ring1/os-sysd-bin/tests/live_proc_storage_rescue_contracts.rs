@@ -3,15 +3,14 @@
 //! real `storage.list` subtree aggregation + `--include-self` + `storage.object.write/read`
 //! + `storage.entry.rename` + `<4 KiB` CRC32C catalog journal round-trip.
 
-use os_abi::console_shm::{
-    ConsoleIpcReply, ConsoleIpcRequest, ConsoleLiveTelemetry, ConsoleTypedTableReply,
-};
+use os_abi::console_shm::{ConsoleIpcReply, ConsoleIpcRequest, ConsoleTypedTableReply};
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_MEMORY, DOMAIN_PROCMGR, DOMAIN_RESCUE, DOMAIN_SCHED, DOMAIN_STORAGE,
     KERN_CAP_RIGHT_ALL, OP_COMPOSITOR_FOCUS_SWITCH, OP_PROCMGR_INSPECT, OP_PROCMGR_MEM_STATS,
     OP_PROCMGR_SCHED_STATS, OP_RESCUE_DIAG, OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_LIST,
     OP_STORAGE_READ, OP_STORAGE_RENAME, OP_STORAGE_WRITE_NEW_VERSION, SVC_TIER_MAX,
 };
+use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::idl::{IdlCell, IdlPrimitiveType, IdlWireWriter};
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, ProcessRealm};
 use os_abi::proc_snapshot::{
@@ -117,24 +116,16 @@ fn proc_list_renders_real_per_process_rows_and_distinct_domain_badges() {
     pt.publish(1, 1, 1000, &entries);
     state.proc_snapshot = pt.read_consistent().unwrap_or_default();
 
-    let telem = ConsoleLiveTelemetry {
+    let telem = KernelFastStatusSnapshot {
         active_procs: 4,
         freshness: DataFreshness::Live as u8,
-        ..ConsoleLiveTelemetry::default()
+        ..KernelFastStatusSnapshot::EMPTY
     };
 
     let mut reply = Box::new(ConsoleIpcReply::empty());
     let mut tt = Box::new(ConsoleTypedTableReply::empty());
     let req = make_req(&state, 1, DOMAIN_PROCMGR, OP_PROCMGR_INSPECT, &[]);
-    assert!(state.handle_non_t2_with_typed_table(
-        &req,
-        peer(),
-        telem,
-        100,
-        &[],
-        Some(&mut tt),
-        &mut reply,
-    ));
+    assert!(state.dispatch_request(&req, peer(), telem, 100, &[], &mut tt, &mut reply,));
     assert_eq!(tt.table.row_count, 4);
     assert_eq!(tt.table.col_count, 8);
     let mut badge_buf = [0u8; 32];
@@ -143,28 +134,12 @@ fn proc_list_renders_real_per_process_rows_and_distinct_domain_badges() {
 
     // Verify mem.stats and sched.stats emit distinct domain badges ([R1:mm], [R1:sched]).
     let mem_req = make_req(&state, 2, DOMAIN_MEMORY, OP_PROCMGR_MEM_STATS, &[]);
-    assert!(state.handle_non_t2_with_typed_table(
-        &mem_req,
-        peer(),
-        telem,
-        101,
-        &[],
-        Some(&mut tt),
-        &mut reply,
-    ));
+    assert!(state.dispatch_request(&mem_req, peer(), telem, 101, &[], &mut tt, &mut reply,));
     let n = reply.origin_badge.format_prefix(&mut badge_buf);
     assert_eq!(&badge_buf[..n], b"[R1:mm]");
 
     let sched_req = make_req(&state, 3, DOMAIN_SCHED, OP_PROCMGR_SCHED_STATS, &[]);
-    assert!(state.handle_non_t2_with_typed_table(
-        &sched_req,
-        peer(),
-        telem,
-        102,
-        &[],
-        Some(&mut tt),
-        &mut reply,
-    ));
+    assert!(state.dispatch_request(&sched_req, peer(), telem, 102, &[], &mut tt, &mut reply,));
     let n = reply.origin_badge.format_prefix(&mut badge_buf);
     assert_eq!(&badge_buf[..n], b"[R1:sched]");
 }
@@ -202,13 +177,13 @@ fn rescue_diag_ring_and_online_query_emit_agent_parseable_records() {
     let mut reply = Box::new(ConsoleIpcReply::empty());
     let mut tt = Box::new(ConsoleTypedTableReply::empty());
     let req = make_req(&state, 10, DOMAIN_RESCUE, OP_RESCUE_DIAG, &[]);
-    assert!(state.handle_non_t2_with_typed_table(
+    assert!(state.dispatch_request(
         &req,
         peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         1000,
         &[],
-        Some(&mut tt),
+        &mut tt,
         &mut reply,
     ));
     assert_eq!(tt.table.row_count, 1);
@@ -231,13 +206,13 @@ fn storage_list_real_aggregation_object_rw_rename_and_journal_roundtrip() {
     let req = make_req(&state, 20, DOMAIN_STORAGE, OP_STORAGE_LIST, &wire[..wl]);
     let mut reply = Box::new(ConsoleIpcReply::empty());
     let mut tt = Box::new(ConsoleTypedTableReply::empty());
-    assert!(state.handle_non_t2_with_typed_table(
+    assert!(state.dispatch_request(
         &req,
         peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         200,
         &[],
-        Some(&mut tt),
+        &mut tt,
         &mut reply,
     ));
     assert!(tt.table.title_str().contains("[id=1 name=/ entries=3]"));
@@ -265,13 +240,13 @@ fn storage_list_real_aggregation_object_rw_rename_and_journal_roundtrip() {
         OP_STORAGE_COLLECTION_CREATE,
         &w2_buf[..w2l],
     );
-    assert!(state.handle_non_t2_with_typed_table(
+    assert!(state.dispatch_request(
         &create_req,
         peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         201,
         &[],
-        Some(&mut tt),
+        &mut tt,
         &mut reply,
     ));
     assert!(
@@ -300,13 +275,13 @@ fn storage_list_real_aggregation_object_rw_rename_and_journal_roundtrip() {
         OP_STORAGE_WRITE_NEW_VERSION,
         &w3_buf[..w3l],
     );
-    assert!(state.handle_non_t2_with_typed_table(
+    assert!(state.dispatch_request(
         &write_req,
         peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         202,
         &[],
-        Some(&mut tt),
+        &mut tt,
         &mut reply,
     ));
 
@@ -315,13 +290,13 @@ fn storage_list_real_aggregation_object_rw_rename_and_journal_roundtrip() {
     assert!(w4.write_scalar(1, IdlPrimitiveType::U64, obj_id).is_ok());
     let w4l = w4.bytes_written();
     let read_req = make_req(&state, 23, DOMAIN_STORAGE, OP_STORAGE_READ, &w4_buf[..w4l]);
-    assert!(state.handle_non_t2_with_typed_table(
+    assert!(state.dispatch_request(
         &read_req,
         peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         203,
         &[],
-        Some(&mut tt),
+        &mut tt,
         &mut reply,
     ));
     assert_eq!(tt.table.row_count, 6);
@@ -345,13 +320,13 @@ fn storage_list_real_aggregation_object_rw_rename_and_journal_roundtrip() {
         OP_STORAGE_RENAME,
         &w5_buf[..w5l],
     );
-    assert!(state.handle_non_t2_with_typed_table(
+    assert!(state.dispatch_request(
         &ren_req,
         peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         204,
         &[],
-        Some(&mut tt),
+        &mut tt,
         &mut reply,
     ));
     assert_eq!(
@@ -392,13 +367,13 @@ fn storage_list_real_aggregation_object_rw_rename_and_journal_roundtrip() {
         OP_COMPOSITOR_FOCUS_SWITCH,
         &wf_buf[..wfl],
     );
-    assert!(state.handle_non_t2_with_typed_table(
+    assert!(state.dispatch_request(
         &focus_req,
         peer(),
-        ConsoleLiveTelemetry::default(),
+        KernelFastStatusSnapshot::EMPTY,
         205,
         &[],
-        Some(&mut tt),
+        &mut tt,
         &mut reply,
     ));
     assert_eq!(state.focus_gen, before_gen + 1);
