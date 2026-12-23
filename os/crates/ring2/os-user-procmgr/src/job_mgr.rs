@@ -277,8 +277,11 @@ impl<const JOBS: usize, const SESSIONS: usize> UserProcessManager<JOBS, SESSIONS
         rec.receipt_id = 0;
         rec.completed_stages = 0;
         let lb = spec.label.as_bytes();
-        let ln = floor_char_boundary(lb, rec.label.len());
-        rec.label.fill(0);
+        let ln = if lb.len() <= rec.label.len() {
+            lb.len()
+        } else {
+            floor_char_boundary(lb, rec.label.len())
+        };
         rec.label[..ln].copy_from_slice(&lb[..ln]);
         rec.label_len = ln as u8;
         self.total_spawned = self.total_spawned.saturating_add(1);

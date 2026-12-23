@@ -29,8 +29,8 @@ impl IdlCell {
         Self::Text(buf, len)
     }
 
-    /// Outlined runtime constructor avoiding per-call-site 32-byte `copy_fixed_ascii` inlining.
-    #[inline(never)]
+    /// Outlined runtime constructor avoiding per-call-site 32-byte `copy_fixed_ascii` inlining on bare-metal.
+    #[cfg_attr(target_os = "none", inline(never))]
     #[must_use]
     pub fn from_str_trunc(s: &str) -> Self {
         Self::text(s)
@@ -194,7 +194,7 @@ impl IdlResultTable {
     }
 
     /// Reset table metadata and add columns in-place (shared across all Ring 1 providers).
-    #[inline(never)]
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn reset_with_columns(&mut self, title: &[u8], cols: &[IdlColumnDesc]) {
         self.reset_with_title_bytes(title);
         for &c in cols {
@@ -202,7 +202,7 @@ impl IdlResultTable {
         }
     }
 
-    #[inline(never)]
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn reset_with_title_bytes(&mut self, title: &[u8]) {
         let len = floor_char_boundary(title, self.title.len());
         self.title[..len].copy_from_slice(&title[..len]);
@@ -224,7 +224,7 @@ impl IdlResultTable {
         str_from_fixed(&self.title, usize::from(self.title_len))
     }
 
-    #[inline(never)]
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn add_column(&mut self, col: IdlColumnDesc) -> Result<usize, KernelErrorCode> {
         let idx = usize::from(self.col_count);
         if idx >= IDL_MAX_TABLE_COLS {
@@ -235,7 +235,7 @@ impl IdlResultTable {
         Ok(idx)
     }
 
-    #[inline(never)]
+    #[cfg_attr(target_os = "none", inline(never))]
     pub fn push_row(&mut self, cells: &[IdlCell]) -> Result<(), KernelErrorCode> {
         let r = usize::from(self.row_count);
         if r >= IDL_MAX_TABLE_ROWS {

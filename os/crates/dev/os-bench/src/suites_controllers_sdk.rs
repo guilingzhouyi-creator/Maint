@@ -554,5 +554,188 @@ pub fn append_controllers_sdk_benchmarks(out: &mut Vec<MetricSample>) -> Result<
         },
     ));
 
+    // 9. Ring 0 Domain A KernelRuntimeTelemetry lock-free Seqlock consistent read
+    let rt_telem = os_abi::runtime_telemetry::KernelRuntimeTelemetry::new_zero();
+    let rt_init = os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot {
+        timer_irq_count: 1024,
+        online_cpu_mask: 0b0011,
+        p_core_mask: 0b0001,
+        e_core_mask: 0b0010,
+        pool_total_pages: 4096,
+        pool_free_pages: 3584,
+        vtd_enforced: 1,
+        ..os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot::default()
+    };
+    rt_telem.publish(&rt_init);
+    out.push(measure_7_rounds(
+        "ring0_runtime_telemetry_seqlock_read",
+        250_000,
+        80.0,
+        |iters| {
+            let (mut ok, mut err) = (0u64, 0u64);
+            for _ in 0..iters {
+                if let Some(snap) = black_box(&rt_telem).read_consistent() {
+                    black_box(snap.timer_irq_count ^ snap.online_cpu_mask);
+                    ok += 1;
+                } else {
+                    err += 1;
+                }
+            }
+            (ok, err)
+        },
+    ));
+
+    // 10. Ring 0 Domain A HardwareInventorySnapshot<24> CRC32C consistent read
+    let mut hw_inv = os_abi::hw_inventory_snapshot::HardwareInventorySnapshot::<24>::new_zero();
+    let sample_devs = [
+        os_abi::device_abi::DeviceDesc {
+            device_uid: 0x0001_03F8,
+            bus_kind: os_abi::constants::BUS_KIND_ACPI_PLATFORM,
+            bus_addr_bdf: 0x03F8,
+            class_code: 0x07,
+            irq_hint: 4,
+            ..os_abi::device_abi::DeviceDesc::default()
+        },
+        os_abi::device_abi::DeviceDesc {
+            device_uid: 0x0010_0020,
+            bus_kind: os_abi::constants::BUS_KIND_PCIE_ECAM,
+            bus_addr_bdf: 0x0020,
+            vendor_id: os_abi::constants::VIRTIO_SPEC_PCI_VENDOR_ID,
+            device_id: os_abi::constants::VIRTIO_SPEC_DEV_BLK_MODERN,
+            class_code: 0x01,
+            irq_hint: 11,
+            flags: os_abi::constants::SVC_DEV_FLAG_IOMMU_PROTECTED,
+            ..os_abi::device_abi::DeviceDesc::default()
+        },
+    ];
+    let _ = hw_inv.publish_batch(&sample_devs, 2);
+    let mut hw_out = [os_abi::device_abi::DeviceDesc::default(); 24];
+    out.push(measure_7_rounds(
+        "ring0_hw_inventory_24_read_consistent",
+        150_000,
+        250.0,
+        |iters| {
+            let (mut ok, mut err) = (0u64, 0u64);
+            for _ in 0..iters {
+                if let Ok((cnt, ep)) = black_box(&hw_inv).read_consistent(None, &mut hw_out) {
+                    black_box((cnt, ep, hw_out[0].device_uid));
+                    ok += 1;
+                } else {
+                    err += 1;
+                }
+            }
+            (ok, err)
+        },
+    ));
+
+    // 11. Ring 1 real hardware inventory projection (`dev.list` 8-column IdlResultTable build)
+    let dev_cols = [
+        os_abi::idl::IdlColumnDesc::new("UID", 10),
+        os_abi::idl::IdlColumnDesc::new("BUS", 6),
+        os_abi::idl::IdlColumnDesc::new("ADDR", 10),
+        os_abi::idl::IdlColumnDesc::new("VID:DID", 10),
+        os_abi::idl::IdlColumnDesc::new("CLASS", 10),
+        os_abi::idl::IdlColumnDesc::new("IRQ", 4),
+        os_abi::idl::IdlColumnDesc::new("IOMMU", 9),
+        os_abi::idl::IdlColumnDesc::new("STATE", 10),
+    ];
+    let mut dev_tbl = os_abi::idl::IdlResultTable::new("");
+    out.push(measure_7_rounds(
+        "ring1_dev_list_real_inventory_query",
+        50_000,
+        1_200.0,
+        |iters| {
+            let (mut ok, mut err) = (0u64, 0u64);
+            for _ in 0..iters {
+                dev_tbl.reset_with_columns(b"LIVE HARDWARE DEVICE INVENTORY (dev.list)", &dev_cols);
+                for dev in black_box(&sample_devs) {
+                    let bus = if dev.bus_kind == os_abi::constants::BUS_KIND_PCIE_ECAM {
+                        "pcie"
+                    } else {
+                        "acpi"
+                    };
+                    let mut ab = [0u8; 16];
+                    let ap = os_abi::ascii_fmt::write_hex32_upper(&mut ab, 0, dev.bus_addr_bdf);
+                    let _ = dev_tbl.push_row(&[
+                        os_abi::idl::IdlCell::Hex32(dev.device_uid),
+                        os_abi::idl::IdlCell::from_str_trunc(bus),
+                        os_abi::idl::IdlCell::from_str_trunc(os_abi::utf8::str_from_fixed(&ab, ap)),
+                        os_abi::idl::IdlCell::Hex32(
+                            (u32::from(dev.vendor_id) << 16) | u32::from(dev.device_id),
+                        ),
+                        os_abi::idl::IdlCell::from_str_trunc("storage"),
+                        os_abi::idl::IdlCell::U64(u64::from(dev.irq_hint)),
+                        os_abi::idl::IdlCell::from_str_trunc("vtd"),
+                        os_abi::idl::IdlCell::from_str_trunc("bound"),
+                    ]);
+                }
+                if dev_tbl.row_count == 2 {
+                    black_box(dev_tbl.row_count);
+                    ok += 1;
+                } else {
+                    err += 1;
+                }
+            }
+            (ok, err)
+        },
+    ));
+
+    // 12. Ring 1 live `sched.stats --view cpus` real SMP telemetry projection
+    let cpu_cols = [
+        os_abi::idl::IdlColumnDesc::new("CPU", 4),
+        os_abi::idl::IdlColumnDesc::new("APIC", 6),
+        os_abi::idl::IdlColumnDesc::new("CLASS", 12),
+        os_abi::idl::IdlColumnDesc::new("ROLE", 8),
+        os_abi::idl::IdlColumnDesc::new("STATUS", 8),
+    ];
+    let mut sched_tbl = os_abi::idl::IdlResultTable::new("");
+    out.push(measure_7_rounds(
+        "ring1_sched_stats_real_telemetry_query",
+        50_000,
+        800.0,
+        |iters| {
+            let (mut ok, mut err) = (0u64, 0u64);
+            for _ in 0..iters {
+                if let Some(snap) = black_box(&rt_telem).read_consistent() {
+                    sched_tbl.reset_with_columns(
+                        b"ONLINE SMP CPU TOPOLOGY (sched.stats --view cpus)",
+                        &cpu_cols,
+                    );
+                    let mask = snap.online_cpu_mask.max(1);
+                    for cpu in 0..8usize {
+                        if ((mask >> cpu) & 1) == 0 {
+                            continue;
+                        }
+                        let cls = match snap.core_type_for_cpu(cpu) {
+                            1 => "performance",
+                            2 => "efficiency",
+                            _ => "symmetric",
+                        };
+                        let _ = sched_tbl.push_row(&[
+                            os_abi::idl::IdlCell::U64(cpu as u64),
+                            os_abi::idl::IdlCell::U64(u64::from(snap.apic_id_for_cpu(cpu))),
+                            os_abi::idl::IdlCell::from_str_trunc(cls),
+                            os_abi::idl::IdlCell::from_str_trunc(if cpu == 0 {
+                                "bsp"
+                            } else {
+                                "ap"
+                            }),
+                            os_abi::idl::IdlCell::from_str_trunc("online"),
+                        ]);
+                    }
+                    if sched_tbl.row_count == 2 {
+                        black_box(sched_tbl.row_count);
+                        ok += 1;
+                    } else {
+                        err += 1;
+                    }
+                } else {
+                    err += 1;
+                }
+            }
+            (ok, err)
+        },
+    ));
+
     Ok(())
 }

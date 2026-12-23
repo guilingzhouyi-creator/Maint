@@ -611,6 +611,31 @@ pub fn collect_footprints() -> Vec<FootprintCheck> {
             max_bytes: Some(256),
             exact_align: None,
         },
+        FootprintCheck {
+            name: "KernelRuntimeTelemetry",
+            actual_bytes: size_of::<os_abi::runtime_telemetry::KernelRuntimeTelemetry>(),
+            actual_align: align_of::<os_abi::runtime_telemetry::KernelRuntimeTelemetry>(),
+            exact_bytes: Some(256),
+            max_bytes: None,
+            exact_align: Some(64),
+        },
+        FootprintCheck {
+            name: "HardwareInventorySnapshot24",
+            actual_bytes: size_of::<os_abi::hw_inventory_snapshot::HardwareInventorySnapshot<24>>(),
+            actual_align: align_of::<os_abi::hw_inventory_snapshot::HardwareInventorySnapshot<24>>(
+            ),
+            exact_bytes: Some(1600),
+            max_bytes: None,
+            exact_align: Some(64),
+        },
+        FootprintCheck {
+            name: "KernelFirmwareSnapshot8",
+            actual_bytes: size_of::<os_abi::firmware_abi::KernelFirmwareSnapshot<8>>(),
+            actual_align: align_of::<os_abi::firmware_abi::KernelFirmwareSnapshot<8>>(),
+            exact_bytes: Some(576),
+            max_bytes: None,
+            exact_align: Some(64),
+        },
     ]
 }
 
@@ -714,7 +739,7 @@ pub fn collect_binaries(os_root: &Path) -> Vec<BinaryCheck> {
         (
             "os-blkdrv-bin",
             "target/x86_64-unknown-none/release-baremetal/os-blkdrv-bin",
-            24_576u64,
+            20_480u64,
             true,
         ),
         (

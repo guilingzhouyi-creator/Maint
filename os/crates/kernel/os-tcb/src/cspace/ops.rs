@@ -162,15 +162,7 @@ impl<const N: usize, const E: usize> CapSpace<N, E> {
                 descendants.len().min(N - 1),
                 &mut descendants,
             )?;
-            for &child_id in &descendants[..count] {
-                if self
-                    .cnode
-                    .retire_slot_with_min_epoch(child_id, epoch)
-                    .is_ok()
-                {
-                    revoked += 1;
-                }
-            }
+            revoked = self.cnode.retire_slots_batch(&descendants[..count], epoch);
             self.cnode.retire_slot_with_min_epoch(cap_id, epoch)?;
             let _ = self
                 .cdt

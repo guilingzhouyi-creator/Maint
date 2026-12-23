@@ -115,7 +115,11 @@
     {"name": "ring0_thread_controller_spawn_block_wake_pick", "baselineNs": 18.16, "warnNs": 26.33, "maxNs": 200.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
     {"name": "ring0_process_slot_controller_eevdf_snapshot", "baselineNs": 24.26, "warnNs": 35.17, "maxNs": 350.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
     {"name": "drv_core_adapter_host_submit_harvest_napi", "baselineNs": 9.66, "warnNs": 15.66, "maxNs": 120.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
-    {"name": "abi_ps2_emergency_decoder_scancode_wheel", "baselineNs": 5.84, "warnNs": 11.84, "maxNs": 60.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0}
+    {"name": "abi_ps2_emergency_decoder_scancode_wheel", "baselineNs": 5.84, "warnNs": 11.84, "maxNs": 60.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
+    {"name": "ring0_runtime_telemetry_seqlock_read", "baselineNs": 1.89, "warnNs": 8.00, "maxNs": 80.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
+    {"name": "ring0_hw_inventory_24_read_consistent", "baselineNs": 1.02, "warnNs": 7.00, "maxNs": 250.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
+    {"name": "ring1_dev_list_real_inventory_query", "baselineNs": 56.31, "warnNs": 81.65, "maxNs": 1200.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
+    {"name": "ring1_sched_stats_real_telemetry_query", "baselineNs": 42.40, "warnNs": 61.48, "maxNs": 800.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0}
   ],
   "footprints": [
     {"name": "HotCapSlot", "actualBytes": 32, "actualAlign": 32, "exactBytes": 32, "maxBytes": 0, "exactAlign": 32},
@@ -159,7 +163,10 @@
     {"name": "AnomalyLogRecord", "actualBytes": 96, "actualAlign": 32, "exactBytes": 96, "maxBytes": 0, "exactAlign": 32},
     {"name": "CircuitBreakerCell", "actualBytes": 64, "actualAlign": 64, "exactBytes": 64, "maxBytes": 0, "exactAlign": 64},
     {"name": "DriverTelemetrySnapshot", "actualBytes": 64, "actualAlign": 64, "exactBytes": 64, "maxBytes": 0, "exactAlign": 64},
-    {"name": "PagePoolController8x16", "actualBytes": 256, "actualAlign": 8, "exactBytes": 0, "maxBytes": 256, "exactAlign": 0}
+    {"name": "PagePoolController8x16", "actualBytes": 256, "actualAlign": 8, "exactBytes": 0, "maxBytes": 256, "exactAlign": 0},
+    {"name": "KernelRuntimeTelemetry", "actualBytes": 256, "actualAlign": 64, "exactBytes": 256, "maxBytes": 0, "exactAlign": 64},
+    {"name": "HardwareInventorySnapshot24", "actualBytes": 1600, "actualAlign": 64, "exactBytes": 1600, "maxBytes": 0, "exactAlign": 64},
+    {"name": "KernelFirmwareSnapshot8", "actualBytes": 576, "actualAlign": 64, "exactBytes": 576, "maxBytes": 0, "exactAlign": 64}
   ],
   "binaries": [
     {"name": "os-boot-uefi.efi", "relPath": "target/x86_64-unknown-uefi/release-baremetal/os-boot-uefi.efi", "maxBytes": 30720, "recordedBytes": 27136},
@@ -167,7 +174,7 @@
     {"name": "os-sysd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-sysd-bin", "maxBytes": 139264, "recordedBytes": 131496},
     {"name": "os-console-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-console-bin", "maxBytes": 114688, "recordedBytes": 102824},
     {"name": "os-explorer-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-explorer-bin", "maxBytes": 24576, "recordedBytes": 20904},
-    {"name": "os-blkdrv-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-blkdrv-bin", "maxBytes": 24576, "recordedBytes": 20904},
+    {"name": "os-blkdrv-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-blkdrv-bin", "maxBytes": 20480, "recordedBytes": 16808},
     {"name": "os-inputdrv-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-inputdrv-bin", "maxBytes": 20480, "recordedBytes": 16808},
     {"name": "os-gpudrv-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-gpudrv-bin", "maxBytes": 16384, "recordedBytes": 12712}
   ]
