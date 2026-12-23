@@ -684,31 +684,31 @@ pub fn collect_binaries(os_root: &Path) -> Vec<BinaryCheck> {
         (
             "os-boot-uefi.efi",
             "target/x86_64-unknown-uefi/release-baremetal/os-boot-uefi.efi",
-            32_768u64,
+            30_720u64,
             false,
         ),
         (
             "os-kernel",
             "target/x86_64-unknown-none/release-baremetal/os-kernel",
-            49_152u64,
+            47_104u64,
             true,
         ),
         (
             "os-sysd-bin",
             "target/x86_64-unknown-none/release-baremetal/os-sysd-bin",
-            163_840u64,
+            139_264u64,
             true,
         ),
         (
             "os-console-bin",
             "target/x86_64-unknown-none/release-baremetal/os-console-bin",
-            131_072u64,
+            114_688u64,
             true,
         ),
         (
             "os-explorer-bin",
             "target/x86_64-unknown-none/release-baremetal/os-explorer-bin",
-            32_768u64,
+            24_576u64,
             true,
         ),
         (
@@ -720,13 +720,13 @@ pub fn collect_binaries(os_root: &Path) -> Vec<BinaryCheck> {
         (
             "os-inputdrv-bin",
             "target/x86_64-unknown-none/release-baremetal/os-inputdrv-bin",
-            24_576u64,
+            20_480u64,
             true,
         ),
         (
             "os-gpudrv-bin",
             "target/x86_64-unknown-none/release-baremetal/os-gpudrv-bin",
-            24_576u64,
+            16_384u64,
             true,
         ),
     ];

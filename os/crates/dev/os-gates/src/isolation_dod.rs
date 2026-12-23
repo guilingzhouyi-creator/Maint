@@ -1,14 +1,18 @@
-//! Gates #22–#26:
+//! Gates #22–#28:
 //! - #22 `OS_DATA_DRIVER_STRICT_ISOLATION`: enforces strict separation between Ring 1 data/service
 //!   crates and isolated hardware driver crates (zero cross-layer deps or raw MMIO leakage).
 //! - #23 `OS_STATIC_MUT_AUDIT_BUDGET`: forbids `static mut` outside `os-kernel` and ratchets the
-//!   existing `os-kernel` `static mut` count strictly at `<= 30`.
+//!   existing `os-kernel` `static mut` count strictly at `<= 16`.
 //! - #24 `OS_ZERO_DATA_AND_CACHELINE_DOD`: verifies strict W^X `PHDRS` across all bare-metal
 //!   linker scripts and compile-time size/alignment locks on hot cross-ring ABI structs.
 //! - #25 `OS_NO_SCATTERED_ARCH_OR_PAGE_LITERALS`: forbids duplicating raw 52-bit page masks,
 //!   LAPIC/higher-half base addresses, or private `PAGE_ALIGN_BYTES` outside `os-abi::constants::memory`.
 //! - #26 `OS_ZERO_HEAP_STRICT_RING0_DRIVERS`: enforces zero heap containers (`extern crate alloc`,
 //!   `Vec`, `Box`, `String`, `BTreeMap`, `HashMap`) across Ring 0, Arch, Boot, Drivers, and core Ring 1.
+//! - #27 `OS_SINGLE_AUTHORITY_NO_DUAL_COMPAT`: forbids re-introducing deleted dual-read/dual-write
+//!   telemetry/reply paths, legacy compatibility shims, or duplicate `DmaWindowTable` structs.
+//! - #28 `OS_BAREMETAL_ICF_AND_SIZE_RATCHET`: enforces `[profile.release-baremetal]` `opt-level = "z"`
+//!   and `--icf=all` + `--strip-all` across all 7 bare-metal ELF `build.rs` scripts.
 
 use std::fs;
 use std::path::Path;
@@ -73,6 +77,47 @@ const FORBIDDEN_HEAP_TOKENS: &[&str] = &[
     "alloc::string::",
     "BTreeMap",
     "HashMap",
+];
+
+const FORBIDDEN_DUAL_COMPAT_TOKENS: &[(&str, &str)] = &[
+    (
+        "ConsoleLiveTelemetry",
+        "use 128 B Seqlock `KernelFastStatus`",
+    ),
+    ("read_live_telemetry", "use `read_fast_status`"),
+    ("write_live_telemetry", "use `publish_fast_status`"),
+    (
+        "REPLY_KIND_STREAM_CHUNKS",
+        "use single Domain D `ConsoleTypedTableReply`",
+    ),
+    (
+        "ConsoleStreamChunkInline",
+        "use single Domain D `ConsoleTypedTableReply`",
+    ),
+    ("stream_table_into_reply", "use `seal_typed_table_reply`"),
+    (
+        "with_fallback_table",
+        "write directly into Domain D `ConsoleTypedTableReply`",
+    ),
+    (
+        "build_fallback_rows",
+        "read live Ring 0 `KernelProcessTableSnapshot`",
+    ),
+    (
+        "ZeroAllocCircuitBreaker",
+        "use `os_abi::circuit_breaker::CircuitBreakerCell`",
+    ),
+    ("Cpl3SlotState", "use `os_tcb::sched::ProcessSlotState`"),
+];
+
+const BAREMETAL_ELF_BUILD_SCRIPTS: &[&str] = &[
+    "crates/boot/os-kernel/build.rs",
+    "crates/ring1/os-sysd-bin/build.rs",
+    "crates/ring2/os-console-bin/build.rs",
+    "crates/ring2/os-explorer-bin/build.rs",
+    "crates/drivers/os-blkdrv-bin/build.rs",
+    "crates/drivers/os-inputdrv-bin/build.rs",
+    "crates/drivers/os-gpudrv-bin/build.rs",
 ];
 
 fn check_manifest_prod_deps(
@@ -188,6 +233,28 @@ pub(crate) fn check_data_driver_isolation_and_dod(
                         }
                     }
                 }
+                for (tok, hint) in FORBIDDEN_DUAL_COMPAT_TOKENS {
+                    if code.contains(tok) {
+                        out.push(GateViolation {
+                            code: "OS_SINGLE_AUTHORITY_NO_DUAL_COMPAT",
+                            file: rel.clone(),
+                            line: idx + 1,
+                            message: format!(
+                                "Forbidden legacy dual-compat/shim token `{tok}` in `{pkg}`; {hint}."
+                            ),
+                        });
+                    }
+                }
+                if code.contains("struct DmaWindowTable")
+                    && rel != "crates/kernel/os-abi/src/driver/dma_window.rs"
+                {
+                    out.push(GateViolation {
+                        code: "OS_SINGLE_AUTHORITY_NO_DUAL_COMPAT",
+                        file: rel.clone(),
+                        line: idx + 1,
+                        message: "Duplicate `struct DmaWindowTable`; reuse `os_abi::DmaWindowTable` SSOT.".to_owned(),
+                    });
+                }
                 if is_pure_service {
                     for (pat, desc) in FORBIDDEN_RAW_HW_IN_DATA_SERVICES {
                         if code.contains(pat) {
@@ -296,6 +363,14 @@ pub(crate) fn check_data_driver_isolation_and_dod(
             "crates/drivers/os-drv-core/src/host_engine.rs",
             "size_of::<DriverTelemetrySnapshot>() == 64",
         ),
+        (
+            "crates/kernel/os-abi/src/process/fast_status.rs",
+            "size_of::<KernelFastStatus>() == 128",
+        ),
+        (
+            "crates/kernel/os-abi/src/ipc/console_shm.rs",
+            "size_of::<ConsoleIpcReply>() == 64",
+        ),
     ];
     for (rel_file, lock_expr) in required_abi_locks {
         let p = os_root.join(rel_file);
@@ -306,6 +381,45 @@ pub(crate) fn check_data_driver_isolation_and_dod(
                 file: rel_file.to_owned(),
                 line: 1,
                 message: format!("Missing compile-time ABI DOD layout lock `{lock_expr}`."),
+            });
+        }
+    }
+
+    // Gate #27: Deleted compatibility shim files must stay deleted.
+    if os_root
+        .join("crates/ring1/os-svc-procmgr/src/circuit.rs")
+        .exists()
+    {
+        out.push(GateViolation {
+            code: "OS_SINGLE_AUTHORITY_NO_DUAL_COMPAT",
+            file: "crates/ring1/os-svc-procmgr/src/circuit.rs".to_owned(),
+            line: 1,
+            message: "Deleted circuit breaker re-export shim must not be recreated; import `os_abi::circuit_breaker`.".to_owned(),
+        });
+    }
+
+    // Gate #28: Bare-metal release profile (`opt-level = "z"`) and `--icf=all`/`--strip-all` on all 7 ELFs.
+    let cargo_raw = fs::read_to_string(os_root.join("Cargo.toml")).unwrap_or_default();
+    if !cargo_raw.contains("[profile.release-baremetal]")
+        || !cargo_raw.contains("opt-level = \"z\"")
+    {
+        out.push(GateViolation {
+            code: "OS_BAREMETAL_ICF_AND_SIZE_RATCHET",
+            file: "Cargo.toml".to_owned(),
+            line: 1,
+            message:
+                "Missing `[profile.release-baremetal]` with `opt-level = \"z\"` in `os/Cargo.toml`."
+                    .to_owned(),
+        });
+    }
+    for rel_build in BAREMETAL_ELF_BUILD_SCRIPTS {
+        let raw = fs::read_to_string(os_root.join(rel_build)).unwrap_or_default();
+        if !raw.contains("--icf=all") || !raw.contains("--strip-all") {
+            out.push(GateViolation {
+                code: "OS_BAREMETAL_ICF_AND_SIZE_RATCHET",
+                file: (*rel_build).to_owned(),
+                line: 1,
+                message: "Bare-metal ELF `build.rs` must pass both `--icf=all` and `--strip-all` in release builds.".to_owned(),
             });
         }
     }

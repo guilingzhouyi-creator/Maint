@@ -1,6 +1,6 @@
 //! Entry point for `os-gates`: independent mechanical boundary verification for `os/`.
 //!
-//! Enforces all 26 locked gates (LD-1 through LD-7 + LD-W1/LD-W2 + Driver Isolation + Hygiene + Baseline v2 + User/IDL/Arch/NoHardcoded/Anti-Dup/NoJargon/ColorIsolation/DataDriverIsolation/StaticMutBudget/ZeroDataDOD/NoScatteredLiterals/ZeroHeapStrict SSOT):
+//! Enforces all 28 locked gates (LD-1 through LD-7 + LD-W1/LD-W2 + Driver Isolation + Hygiene + Baseline v2 + User/IDL/Arch/NoHardcoded/Anti-Dup/NoJargon/ColorIsolation/DataDriverIsolation/StaticMutBudget/ZeroDataDOD/NoScatteredLiterals/ZeroHeapStrict/SingleAuthority/BaremetalIcf SSOT):
 //! 1. `OS_RING0_NO_CORE_OR_ALLOC`
 //! 2. `OS_RING1_CORE_WHITELIST`
 //! 3. `OS_MODULE_SIZE` (<= 450 lines/file, 0 unconditional dead_code, mandatory ALLOW_REASON)
@@ -27,6 +27,8 @@
 //! 24. `OS_ZERO_DATA_AND_CACHELINE_DOD` (strict W^X PHDRS on all bare-metal `.ld` scripts + compile-time ABI cache-line locks)
 //! 25. `OS_NO_SCATTERED_ARCH_OR_PAGE_LITERALS` (52-bit page masks, LAPIC/higher-half bases centralized in `os-abi::constants::memory`)
 //! 26. `OS_ZERO_HEAP_STRICT_RING0_DRIVERS` (zero `alloc`/heap containers across Ring 0, Arch, Boot, Drivers, and core Ring 1)
+//! 27. `OS_SINGLE_AUTHORITY_NO_DUAL_COMPAT` (zero dual-read/dual-write telemetry/reply shims or duplicate `DmaWindowTable`)
+//! 28. `OS_BAREMETAL_ICF_AND_SIZE_RATCHET` (`[profile.release-baremetal]` `opt-level = "z"` + `--icf=all`/`--strip-all` on all 7 ELFs)
 
 #![forbid(unsafe_code)]
 
@@ -65,7 +67,7 @@ fn main() -> ExitCode {
     };
     let violations = checks::run_all_gates(&os_root);
     if violations.is_empty() {
-        println!("os-gates: PASS (0 violations across all 26 boundary gates)");
+        println!("os-gates: PASS (0 violations across all 28 boundary gates)");
         ExitCode::SUCCESS
     } else {
         for v in &violations {

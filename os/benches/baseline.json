@@ -162,13 +162,13 @@
     {"name": "PagePoolController8x16", "actualBytes": 256, "actualAlign": 8, "exactBytes": 0, "maxBytes": 256, "exactAlign": 0}
   ],
   "binaries": [
-    {"name": "os-boot-uefi.efi", "relPath": "target/x86_64-unknown-uefi/release/os-boot-uefi.efi", "maxBytes": 32768, "recordedBytes": 28672},
-    {"name": "os-kernel", "relPath": "target/x86_64-unknown-none/release/os-kernel", "maxBytes": 49152, "recordedBytes": 45480},
-    {"name": "os-sysd-bin", "relPath": "target/x86_64-unknown-none/release/os-sysd-bin", "maxBytes": 163840, "recordedBytes": 139688},
-    {"name": "os-console-bin", "relPath": "target/x86_64-unknown-none/release/os-console-bin", "maxBytes": 131072, "recordedBytes": 123304},
-    {"name": "os-explorer-bin", "relPath": "target/x86_64-unknown-none/release/os-explorer-bin", "maxBytes": 32768, "recordedBytes": 20904},
-    {"name": "os-blkdrv-bin", "relPath": "target/x86_64-unknown-none/release/os-blkdrv-bin", "maxBytes": 24576, "recordedBytes": 16808},
-    {"name": "os-inputdrv-bin", "relPath": "target/x86_64-unknown-none/release/os-inputdrv-bin", "maxBytes": 24576, "recordedBytes": 16808},
-    {"name": "os-gpudrv-bin", "relPath": "target/x86_64-unknown-none/release/os-gpudrv-bin", "maxBytes": 24576, "recordedBytes": 12712}
+    {"name": "os-boot-uefi.efi", "relPath": "target/x86_64-unknown-uefi/release-baremetal/os-boot-uefi.efi", "maxBytes": 30720, "recordedBytes": 27136},
+    {"name": "os-kernel", "relPath": "target/x86_64-unknown-none/release-baremetal/os-kernel", "maxBytes": 47104, "recordedBytes": 45480},
+    {"name": "os-sysd-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-sysd-bin", "maxBytes": 139264, "recordedBytes": 131496},
+    {"name": "os-console-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-console-bin", "maxBytes": 114688, "recordedBytes": 102824},
+    {"name": "os-explorer-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-explorer-bin", "maxBytes": 24576, "recordedBytes": 20904},
+    {"name": "os-blkdrv-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-blkdrv-bin", "maxBytes": 24576, "recordedBytes": 20904},
+    {"name": "os-inputdrv-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-inputdrv-bin", "maxBytes": 20480, "recordedBytes": 16808},
+    {"name": "os-gpudrv-bin", "relPath": "target/x86_64-unknown-none/release-baremetal/os-gpudrv-bin", "maxBytes": 16384, "recordedBytes": 12712}
   ]
 }
