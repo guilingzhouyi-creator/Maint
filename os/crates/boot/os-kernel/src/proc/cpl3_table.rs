@@ -24,10 +24,6 @@ pub use os_tcb::sched::{SLOT_BLKDRV, SLOT_CONSOLE, SLOT_INPUTDRV, SLOT_SYSD};
 pub const MAX_CPL3_SLOTS: usize = MAX_PROCESS_SLOTS;
 pub const WAKE_KEEP_RAX: u64 = u64::MAX;
 
-pub type Cpl3SlotState = ProcessSlotState;
-pub type Cpl3ProcessSlot = ProcessSlotHot;
-pub type Cpl3BootMeta = ProcessSlotCold;
-
 pub struct Cpl3ProcessTable<const N: usize = MAX_CPL3_SLOTS> {
     pub active: bool,
     pub pcid_enabled: bool,
@@ -78,7 +74,7 @@ impl<const N: usize> Cpl3ProcessTable<N> {
         desc: &InitUserProcessDesc,
         default_id: u8,
         default_realm: ProcessRealm,
-        initial_state: Cpl3SlotState,
+        initial_state: ProcessSlotState,
     ) {
         if self
             .ctrl
@@ -90,7 +86,7 @@ impl<const N: usize> Cpl3ProcessTable<N> {
 
     #[cold]
     #[inline(never)]
-    pub fn reset_slot_frame(&mut self, slot_idx: usize, new_state: Cpl3SlotState) {
+    pub fn reset_slot_frame(&mut self, slot_idx: usize, new_state: ProcessSlotState) {
         if slot_idx < N && self.ctrl.hot[slot_idx].root_table_phys != 0 {
             self.ctrl.hot[slot_idx].state = new_state;
             write_initial_user_frame(&mut self.saved_frames[slot_idx], &self.ctrl.cold[slot_idx]);
@@ -144,7 +140,7 @@ impl<const N: usize> Cpl3ProcessTable<N> {
 
 #[cold]
 #[inline(never)]
-pub fn write_initial_user_frame(dst: &mut TrapFrame, meta: &Cpl3BootMeta) {
+pub fn write_initial_user_frame(dst: &mut TrapFrame, meta: &ProcessSlotCold) {
     *dst = TrapFrame::ZERO;
     dst.rdi = meta.shm_portal_vaddr;
     dst.vector = TRAP_VECTOR_SYSCALL_SWITCH;
@@ -155,7 +151,7 @@ pub fn write_initial_user_frame(dst: &mut TrapFrame, meta: &Cpl3BootMeta) {
     dst.ss = USER_DS_SEL as u64;
 }
 
-pub fn stamp_percpu_slot(percpu: &mut PerCpuArea, slot: &Cpl3ProcessSlot) {
+pub fn stamp_percpu_slot(percpu: &mut PerCpuArea, slot: &ProcessSlotHot) {
     percpu.active_pml4_phys = slot.root_table_phys;
     percpu.active_asid = slot.asid;
     percpu.active_pid = slot.pid;

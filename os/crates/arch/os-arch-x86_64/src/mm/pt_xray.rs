@@ -76,6 +76,35 @@ pub fn walk_4level_readonly<R: PhysMemReader>(
     trace
 }
 
+/// Walk 4-level x86_64 page tables rooted at `pml4_phys` for `vaddr` using `read_u64(phys)` and
+/// return the raw leaf or terminating PTE (`0` on invalid root/address or out-of-range read).
+#[must_use]
+pub fn walk_leaf_pte_with(
+    pml4_phys: u64,
+    vaddr: u64,
+    mut read_u64: impl FnMut(u64) -> Option<u64>,
+) -> u64 {
+    if pml4_phys == 0 || !pml4_phys.is_multiple_of(PAGE_BYTES) || !is_canonical_vaddr(vaddr) {
+        return 0;
+    }
+    let mut table_phys = pml4_phys & PTE_PHYS_MASK;
+    let mut shift = 39u8;
+    loop {
+        let Some(entry_phys) = table_phys.checked_add(((vaddr >> shift) & 0x1FF) << 3) else {
+            return 0;
+        };
+        let Some(entry) = read_u64(entry_phys) else {
+            return 0;
+        };
+        if (entry & PTE_PRESENT) == 0 || shift == 12 || (shift < 39 && (entry & PTE_HUGE_BIT) != 0)
+        {
+            return entry;
+        }
+        table_phys = entry & PTE_PHYS_MASK;
+        shift -= 9;
+    }
+}
+
 /// Zero-unsafe adapter implementing `PageTableInspectorPort` over any `PhysMemReader`.
 pub struct X86PageTableInspector<'a, R: PhysMemReader> {
     reader: &'a R,

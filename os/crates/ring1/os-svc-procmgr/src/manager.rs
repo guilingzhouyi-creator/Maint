@@ -2,17 +2,17 @@
 //! `#![forbid(unsafe_code)]`, hot/cold SoA split, zero duplicate supervisor state).
 //!
 //! Strictly governs Ring 1 system services and isolated CPL3 driver domains via `BitDependencyDag`,
-//! `ZeroAllocCircuitBreaker`, `SERVICE_FSM`, Ring 0 `ProcControlPort`, and `UpcallRing`.
+//! `CircuitBreakerCell`, `SERVICE_FSM`, Ring 0 `ProcControlPort`, and `UpcallRing`.
 //! Ring 2 user sessions and interactive jobs live strictly in `os-user-procmgr`.
 
 use os_abi::bitset_pool::valid_mask_u64;
+use os_abi::circuit_breaker::{CircuitBreakerCell, CircuitState};
 use os_abi::constants::SVC_DEFAULT_HEARTBEAT_TIMEOUT_TICKS;
 use os_abi::error::KernelErrorCode;
 use os_abi::operation_abi::ProcessRealm;
 use os_abi::service_channel::ServiceState;
 use os_abi::state_machine::SERVICE_FSM;
 
-use crate::circuit::{CircuitState, ZeroAllocCircuitBreaker};
 use crate::dag::BitDependencyDag;
 pub use crate::unit_types::{ManagedUnitSpec, ManagedUnitState, ReconcileDirective};
 
@@ -244,7 +244,7 @@ impl<const N: usize> SystemProcManager<N> {
             proc_handle: None,
             bound_channel: spec.default_channel,
             service_state: ServiceState::Unregistered,
-            circuit: ZeroAllocCircuitBreaker::new(),
+            circuit: CircuitBreakerCell::new(),
             circuit_policy: spec.circuit_policy,
             heartbeat_timeout_ticks: hb_timeout,
             last_heartbeat_tick: 0,

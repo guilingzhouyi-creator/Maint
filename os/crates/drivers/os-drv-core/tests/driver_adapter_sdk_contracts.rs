@@ -14,7 +14,7 @@ use os_abi::driver_loop::{
 use os_abi::error::KernelErrorCode;
 use os_abi::fixed_ring::FixedRing;
 use os_drv_core::{
-    DmaCoherencyPolicy, DmaTransferPort, DmaWindowTable, DriverAdapterHost,
+    DmaCoherencyPolicy, DmaTransferPort, DmaWindowGuard, DriverAdapterHost,
     DriverCapabilityManifest, DriverTelemetrySnapshot, HardwareDriverAdapter,
 };
 
@@ -34,7 +34,7 @@ struct NetFrameDone {
 
 /// Complete reference VirtIO-Net adapter implemented in < 95 lines using `os-drv-core` SDK.
 struct ReferenceVirtioNetAdapter {
-    dma: DmaWindowTable<8>,
+    dma: DmaWindowGuard<8>,
     ready_done: FixedRing<NetFrameDone, 16>,
     bar_phys: u64,
     bar_len: u64,
@@ -45,7 +45,7 @@ struct ReferenceVirtioNetAdapter {
 impl ReferenceVirtioNetAdapter {
     const fn new() -> Self {
         Self {
-            dma: DmaWindowTable::new(DmaCoherencyPolicy::StreamingExplicitSync, 65_536),
+            dma: DmaWindowGuard::new(DmaCoherencyPolicy::StreamingExplicitSync, 65_536),
             ready_done: FixedRing::new_filled(NetFrameDone {
                 bytes_transferred: 0,
                 completed_tick: 0,

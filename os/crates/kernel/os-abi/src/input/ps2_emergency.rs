@@ -5,16 +5,67 @@
 
 use crate::constants::{
     KEY_BACKSPACE, KEY_DELETE, KEY_DOWN, KEY_END, KEY_ENTER, KEY_ESC, KEY_F1, KEY_F2, KEY_HOME,
-    KEY_LEFT, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_PGDN, KEY_PGUP, KEY_RIGHT, KEY_TAB, KEY_UP,
+    KEY_LALT, KEY_LCTRL, KEY_LEFT, KEY_MOD_CTRL, KEY_MOD_SHIFT, KEY_PGDN, KEY_PGUP, KEY_RIGHT,
+    KEY_TAB, KEY_UP,
 };
 use crate::input_abi::ps2_set1_to_ascii;
-use crate::pointer_abi::PointerEventKind;
+use crate::pointer_abi::{PTR_BTN_SIDE4, PTR_BTN_SIDE5, PointerEventKind};
 
 /// Compact 13-entry LUT for PS/2 Set-1 `0xE0` navigation scancodes `0x47..=0x53`.
 const EXT_NAV_LUT: [u16; 13] = [
     KEY_HOME, KEY_UP, KEY_PGUP, 0, KEY_LEFT, 0, KEY_RIGHT, 0, KEY_END, KEY_DOWN, KEY_PGDN, 0,
     KEY_DELETE,
 ];
+
+/// Canonical PS/2 Set-1 `0xE0` extended make-code -> logical keycode mapping (SSOT shared by
+/// Ring 0 emergency recovery and Tier 1 `os-drv-input`).
+#[inline]
+#[must_use]
+pub const fn ps2_e0_scancode_to_keycode(make: u8) -> u16 {
+    if make >= 0x47 && make <= 0x53 {
+        return EXT_NAV_LUT[(make - 0x47) as usize];
+    }
+    match make {
+        0x1C => KEY_ENTER,
+        0x1D => KEY_LCTRL,
+        0x38 => KEY_LALT,
+        _ => 0,
+    }
+}
+
+/// Validate PS/2 AUX packet byte 0 framing (sync bit 3 set, X/Y overflow bits 6..7 clear).
+#[inline(always)]
+#[must_use]
+pub const fn ps2_aux_packet_valid_header(byte0: u8) -> bool {
+    (byte0 & 0xC8) == 0x08
+}
+
+/// Decode PS/2 IntelliMouse byte 3 into `(wheel_v, wheel_h, side_btn_mask)` (SSOT shared by
+/// Ring 0 emergency recovery and Tier 1 `os-drv-input`).
+#[inline]
+#[must_use]
+pub const fn ps2_aux_decode_wheel(byte3: u8, has_5btn_ext: bool) -> (i16, i16, u8) {
+    if has_5btn_ext {
+        let mut side_btns = 0u8;
+        if (byte3 & 0x10) != 0 {
+            side_btns |= PTR_BTN_SIDE4;
+        }
+        if (byte3 & 0x20) != 0 {
+            side_btns |= PTR_BTN_SIDE5;
+        }
+        let (wv, wh) = match byte3 & 0x0F {
+            0x01 => (-1, 0),
+            0x0F => (1, 0),
+            0x02 => (0, 1),
+            0x0E => (0, -1),
+            _ => (0, 0),
+        };
+        (wv, wh, side_btns)
+    } else {
+        let z = (byte3 as i8) as i16;
+        (z.saturating_neg(), 0, 0)
+    }
+}
 
 /// Compact Set-1 non-printable / control keys (`(scancode, keycode, ascii)`).
 const SPECIAL_KEYS: [(u8, u16, u8); 6] = [
@@ -62,7 +113,7 @@ impl Ps2EmergencyDecoder {
     /// Decode one PS/2 AUX byte into `(kind, buttons, wheel_vertical)` when scroll or buttons change.
     pub fn decode_aux_byte(&mut self, byte: u8) -> Option<(PointerEventKind, u8, i16)> {
         let packet_len = 3 + u8::from(self.aux_has_wheel);
-        if self.aux_idx == 0 && (byte & 0xC8) != 0x08 {
+        if self.aux_idx == 0 && !ps2_aux_packet_valid_header(byte) {
             return None;
         }
         self.aux_buf[usize::from(self.aux_idx & 3)] = byte;
@@ -73,7 +124,7 @@ impl Ps2EmergencyDecoder {
         self.aux_idx = 0;
         let buttons = self.aux_buf[0] & 0x07;
         let wheel_vertical = if self.aux_has_wheel {
-            -i16::from(self.aux_buf[3] as i8)
+            ps2_aux_decode_wheel(self.aux_buf[3], false).0
         } else {
             0
         };
@@ -114,8 +165,8 @@ impl Ps2EmergencyDecoder {
         let modifiers = (if self.shift_held { KEY_MOD_SHIFT } else { 0 })
             | (if self.ctrl_held { KEY_MOD_CTRL } else { 0 });
         let (keycode, ascii) = if extended {
-            let &mapped = EXT_NAV_LUT.get(usize::from(code.wrapping_sub(0x47)))?;
-            if mapped == 0 {
+            let mapped = ps2_e0_scancode_to_keycode(code);
+            if mapped == 0 || mapped == KEY_ENTER || mapped == KEY_LCTRL || mapped == KEY_LALT {
                 return None;
             }
             (mapped, 0u8)

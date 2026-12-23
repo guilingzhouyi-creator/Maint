@@ -62,7 +62,7 @@ mod baremetal_entry {
     use os_arch_x86_64::cpu::{X86_CR0_WP, X86_EFER_NXE, X86_MSR_IA32_EFER};
     use os_arch_x86_64::{CpuFeatures, Uart16550};
 
-    use crate::boot::arch_bringup::{bringup_x86_64_and_verify_cpl3, launch_dual_cpl3, log_com1};
+    use crate::boot::arch_bringup::{bringup_x86_64_and_verify_cpl3, launch_multi_cpl3, log_com1};
     use crate::boot::boot_discovery::{
         HHDM_MAPPED_PHYS_LIMIT, discover_platform_and_pcie, scan_usable_mem,
     };
@@ -351,7 +351,7 @@ mod baremetal_entry {
             }
             let exit_reason = if let Some(sysd) = sysd_desc {
                 // SAFETY: `sysd`, `init_desc`, and optional `blkdrv_desc` were W^X audited by UEFI.
-                unsafe { launch_dual_cpl3(sysd, init_desc, blkdrv_desc, features) }
+                unsafe { launch_multi_cpl3(sysd, init_desc, blkdrv_desc, features) }
             } else {
                 u64::MAX
             };

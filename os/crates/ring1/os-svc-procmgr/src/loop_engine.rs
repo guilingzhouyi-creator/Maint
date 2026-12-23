@@ -10,8 +10,8 @@ use os_abi::procmgr_abi::{DomainTeardownHookPort, HeartbeatFrame, ProcControlPor
 use os_abi::upcall_abi::UpcallRing;
 
 use crate::async_sched::AsyncTaskScheduler;
-use crate::circuit::CircuitState;
 use crate::manager::{ReconcileDirective, SystemProcManager};
+use os_abi::circuit_breaker::CircuitState;
 
 /// Non-blocking inputs drained at the start of one `ProcMgrLoop::step_tick` pass.
 #[derive(Debug, Clone, Copy)]

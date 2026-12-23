@@ -1,4 +1,4 @@
-//! Contracts for Ring 1 `os-svc-procmgr`: `BitDependencyDag`, `ZeroAllocCircuitBreaker`,
+//! Contracts for Ring 1 `os-svc-procmgr`: `BitDependencyDag`, `CircuitBreakerCell`,
 //! `ProcessManager`, and 6-stage `ProcMgrLoop` fault/timeout/recovery reconciliation.
 
 use os_abi::async_abi::{AsyncEventKind, AsyncPriorityClass, AsyncSqe};

@@ -12,9 +12,9 @@ use os_abi::procmgr_abi::{
 use os_abi::service_channel::{ServiceChannelDesc, ServiceState};
 use os_abi::upcall_abi::{KernelUpcallEvent, KernelUpcallKind, UpcallRing};
 
-use crate::circuit::CircuitState;
 use crate::manager::SystemProcManager;
 use crate::unit_types::ManagedUnitState;
+use os_abi::circuit_breaker::CircuitState;
 
 /// Fault handling outcome including cascaded transitive dependent domains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,9 +201,10 @@ impl<const N: usize> SystemProcManager<N> {
         self.revocation_epoch = self.revocation_epoch.saturating_add(1);
         let pol = self.units[slot].circuit_policy;
         let seed = now_tick ^ (u64::from(domain_id) << 16) ^ u64::from(fault.fault_code);
-        let cstate = self.units[slot]
+        let _ = self.units[slot]
             .circuit
-            .record_failure(now_tick, seed, &pol);
+            .record_fault(now_tick, fault.fault_code, seed, &pol);
+        let cstate = self.units[slot].circuit.state();
         let next_state = if cstate == CircuitState::Open {
             ServiceState::Quarantined
         } else {

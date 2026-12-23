@@ -31,7 +31,7 @@ use os_arch_x86_64::trap::{
 use os_arch_x86_64::{Uart16550, X86_64Arch};
 use os_kernel::ClosedSyscallOp;
 
-use crate::proc::context_switch as dual_cpl3;
+use crate::proc::context_switch as multi_cpl3;
 
 pub const MAX_SMP_CPUS: usize = 4;
 
@@ -229,7 +229,7 @@ fn percpu_slot_mut(cpu_idx: usize) -> &'static mut PerCpuArea {
 fn baremetal_syscall_handler(frame: &mut TrapFrame) {
     let cpu_idx = (current_cpu_id() as usize).min(MAX_SMP_CPUS - 1);
     let percpu = percpu_slot_mut(cpu_idx);
-    if dual_cpl3::handle_dual_syscall(frame, percpu) {
+    if multi_cpl3::handle_multi_cpl3_syscall(frame, percpu) {
         return;
     }
     let op = frame.rax;
@@ -278,11 +278,11 @@ fn baremetal_trap_handler(frame: &mut TrapFrame) {
             }
         }
         if frame.from_user_mode() {
-            dual_cpl3::on_hardware_timer_irq(frame, percpu);
+            multi_cpl3::on_hardware_timer_irq(frame, percpu);
         }
         return;
     }
-    if dual_cpl3::contain_cpl3_fault(frame, percpu) {
+    if multi_cpl3::contain_cpl3_fault(frame, percpu) {
         return;
     }
     unhandled_trap_halt(frame);
@@ -383,7 +383,7 @@ pub fn bringup_x86_64_and_verify_cpl3(
 #[cold]
 #[inline(never)]
 // SAFETY: Caller passes SHA-256 measured, W^X-audited PML4 descriptors on single-BSP boot.
-pub unsafe fn launch_dual_cpl3(
+pub unsafe fn launch_multi_cpl3(
     sysd_desc: &InitUserProcessDesc,
     console_desc: &InitUserProcessDesc,
     blkdrv_desc: Option<&InitUserProcessDesc>,
@@ -394,7 +394,7 @@ pub unsafe fn launch_dual_cpl3(
     unsafe {
         let percpu =
             &mut *core::ptr::addr_of_mut!((*(&raw mut CPU_HW)).percpu).cast::<PerCpuArea>();
-        if !dual_cpl3::prepare_dual_cpl3(
+        if !multi_cpl3::prepare_multi_cpl3(
             kernel_pml4,
             sysd_desc,
             console_desc,
@@ -438,7 +438,7 @@ pub unsafe fn launch_dual_cpl3(
         if let Some(lapic) = boot_lapic() {
             let _ = lapic.configure_timer(LapicTimerConfig::Disarmed);
         }
-        dual_cpl3::finish_dual_cpl3(percpu);
+        multi_cpl3::finish_multi_cpl3(percpu);
         exit_reason
     }
 }

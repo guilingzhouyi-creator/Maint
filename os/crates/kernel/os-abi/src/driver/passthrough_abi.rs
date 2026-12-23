@@ -1,18 +1,21 @@
 //! Ring 0 <-> Ring 1 3-tier driver passthrough grant ABI (`DriverPassthroughGrant`, 64 B)
 //! and zero-heap SoA `DmaWindowTable` (`#![no_std]`, `#![forbid(unsafe_code)]`).
 
-use crate::bitset_pool::valid_mask_u64;
-use crate::codec::{crc32c_abi, ranges_overlap_u64, write_bytes};
+use crate::codec::{Crc32cHasher, crc32c_words14_seeded};
 use crate::constants::{
     ABI_BIND_PLAN_MAGIC, ABI_MAX_PASID, ABI_PASSTHROUGH_GRANT_MAGIC, ABI_VERSION,
     KERN_MAX_DMA_XFER_BYTES, SVC_PASSTHROUGH_FLAG_ALL, SVC_PASSTHROUGH_MODE_KERNEL_MEDIATED,
     SVC_PASSTHROUGH_MODE_PREAUTH_BATCH, SVC_PASSTHROUGH_MODE_ZERO_SYSCALL_DOORBELL,
 };
 use crate::device_abi::DriverClassId;
+pub use crate::driver::dma_window::DmaWindowTable;
 use crate::error::KernelErrorCode;
 use crate::thread_abi::TaskPlacementClass;
 
 const PAGE_BYTES: u64 = 4096;
+const PASSTHROUGH_GRANT_MAGIC_SEED: u32 =
+    Crc32cHasher::const_seed(&ABI_PASSTHROUGH_GRANT_MAGIC.to_le_bytes());
+const BIND_PLAN_MAGIC_SEED: u32 = Crc32cHasher::const_seed(&ABI_BIND_PLAN_MAGIC.to_le_bytes());
 
 /// 3-tier Ring 0 <-> Ring 1 driver data-plane passthrough modes.
 #[repr(u8)]
@@ -93,32 +96,36 @@ impl DriverPassthroughGrant {
         }
     }
 
-    #[inline]
-    fn encode_body(&self) -> [u8; 60] {
-        let mut out = [0u8; 60];
-        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
-        let _ = write_bytes(&mut out, 6, &self.flags.to_le_bytes());
-        let _ = write_bytes(&mut out, 8, &self.device_uid.to_le_bytes());
-        let _ = write_bytes(&mut out, 12, &self.domain_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 16, &self.class_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 18, &[self.mode, self.reserved0]);
-        let _ = write_bytes(&mut out, 20, &self.grant_gen.to_le_bytes());
-        let _ = write_bytes(&mut out, 24, &self.revocation_epoch.to_le_bytes());
-        let _ = write_bytes(&mut out, 28, &self.pasid.to_le_bytes());
-        let _ = write_bytes(&mut out, 32, &self.doorbell_page_phys.to_le_bytes());
-        let _ = write_bytes(&mut out, 40, &self.fence_page_phys.to_le_bytes());
-        let _ = write_bytes(&mut out, 48, &self.dma_budget_bytes.to_le_bytes());
-        let _ = write_bytes(&mut out, 56, &self.irq_notif_slot.to_le_bytes());
-        let _ = write_bytes(&mut out, 58, &self.reserved1.to_le_bytes());
-        out
+    #[inline(always)]
+    fn compute_crc_with_valid_magic(&self) -> u32 {
+        crc32c_words14_seeded(
+            PASSTHROUGH_GRANT_MAGIC_SEED,
+            [
+                u32::from(self.abi_version) | (u32::from(self.flags) << 16),
+                self.device_uid,
+                self.domain_id,
+                u32::from(self.class_id)
+                    | (u32::from(self.mode) << 16)
+                    | (u32::from(self.reserved0) << 24),
+                self.grant_gen,
+                self.revocation_epoch,
+                self.pasid,
+                self.doorbell_page_phys as u32,
+                (self.doorbell_page_phys >> 32) as u32,
+                self.fence_page_phys as u32,
+                (self.fence_page_phys >> 32) as u32,
+                self.dma_budget_bytes as u32,
+                (self.dma_budget_bytes >> 32) as u32,
+                u32::from(self.irq_notif_slot) | (u32::from(self.reserved1) << 16),
+            ],
+        )
     }
 
     #[must_use]
     pub fn seal(mut self) -> Self {
         self.magic = ABI_PASSTHROUGH_GRANT_MAGIC;
         self.abi_version = ABI_VERSION;
-        self.crc32c = crc32c_abi(&self.encode_body());
+        self.crc32c = self.compute_crc_with_valid_magic();
         self
     }
 
@@ -162,139 +169,10 @@ impl DriverPassthroughGrant {
                 return Err(KernelErrorCode::InvalidField);
             }
         }
-        if crc32c_abi(&self.encode_body()) != self.crc32c {
+        if self.compute_crc_with_valid_magic() != self.crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())
-    }
-}
-
-/// Zero-heap SoA IOMMU DMA window authorization table (`1 <= N <= 32`, O(live) bitset scan).
-#[repr(C, align(64))]
-#[derive(Debug, Clone, Copy)]
-pub struct DmaWindowTable<const N: usize = 16> {
-    live_mask: u32,
-    writable_mask: u32,
-    iovas: [u64; N],
-    ends: [u64; N],
-}
-
-impl<const N: usize> Default for DmaWindowTable<N> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<const N: usize> DmaWindowTable<N> {
-    const VALID_MASK: u32 = {
-        assert!(N > 0 && N <= 32);
-        valid_mask_u64(N) as u32
-    };
-
-    #[must_use]
-    pub const fn new() -> Self {
-        let _ = Self::VALID_MASK;
-        Self {
-            live_mask: 0,
-            writable_mask: 0,
-            iovas: [0u64; N],
-            ends: [0u64; N],
-        }
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub const fn live_count(&self) -> usize {
-        self.live_mask.count_ones() as usize
-    }
-
-    pub fn grant(
-        &mut self,
-        iova: u64,
-        len_bytes: u64,
-        writable: bool,
-    ) -> Result<usize, KernelErrorCode> {
-        if iova == 0
-            || len_bytes == 0
-            || !iova.is_multiple_of(PAGE_BYTES)
-            || !len_bytes.is_multiple_of(PAGE_BYTES)
-        {
-            return Err(KernelErrorCode::InvalidField);
-        }
-        let end = iova
-            .checked_add(len_bytes)
-            .ok_or(KernelErrorCode::InvalidField)?;
-        let mut scan = self.live_mask & Self::VALID_MASK;
-        while scan != 0 {
-            let idx = scan.trailing_zeros() as usize;
-            scan &= scan - 1;
-            let w_len = self.ends[idx].saturating_sub(self.iovas[idx]);
-            if ranges_overlap_u64(iova, len_bytes, self.iovas[idx], w_len) {
-                return Err(KernelErrorCode::ProviderConflict);
-            }
-        }
-        let free = (!self.live_mask) & Self::VALID_MASK;
-        if free == 0 {
-            return Err(KernelErrorCode::QuotaExceeded);
-        }
-        let slot = free.trailing_zeros() as usize;
-        let bit = 1u32 << slot;
-        self.live_mask |= bit;
-        if writable {
-            self.writable_mask |= bit;
-        } else {
-            self.writable_mask &= !bit;
-        }
-        self.iovas[slot] = iova;
-        self.ends[slot] = end;
-        Ok(slot)
-    }
-
-    pub fn revoke(&mut self, iova: u64) -> Result<(), KernelErrorCode> {
-        let mut scan = self.live_mask & Self::VALID_MASK;
-        while scan != 0 {
-            let idx = scan.trailing_zeros() as usize;
-            scan &= scan - 1;
-            if self.iovas[idx] == iova {
-                let bit = 1u32 << idx;
-                self.live_mask &= !bit;
-                self.writable_mask &= !bit;
-                self.iovas[idx] = 0;
-                self.ends[idx] = 0;
-                return Ok(());
-            }
-        }
-        Err(KernelErrorCode::ResourceNotFound)
-    }
-
-    #[inline(always)]
-    pub fn revoke_all(&mut self) {
-        self.live_mask = 0;
-        self.writable_mask = 0;
-    }
-
-    /// Hot-path zero-alloc DMA authorization check (`need_device_write`: device writes RAM on read).
-    #[inline]
-    #[must_use]
-    pub fn is_authorized(&self, dma_iova: u64, len_bytes: u64, require_writable: bool) -> bool {
-        if len_bytes == 0 {
-            return false;
-        }
-        let Some(dma_end) = dma_iova.checked_add(len_bytes) else {
-            return false;
-        };
-        let mut scan = self.live_mask & Self::VALID_MASK;
-        if require_writable {
-            scan &= self.writable_mask;
-        }
-        while scan != 0 {
-            let idx = scan.trailing_zeros() as usize;
-            scan &= scan - 1;
-            if dma_iova >= self.iovas[idx] && dma_end <= self.ends[idx] {
-                return true;
-            }
-        }
-        false
     }
 }
 
@@ -351,36 +229,36 @@ impl DriverBindPlan {
         }
     }
 
-    #[inline]
-    fn encode_body(&self) -> [u8; 60] {
-        let mut out = [0u8; 60];
-        let _ = write_bytes(&mut out, 0, &self.magic.to_le_bytes());
-        let _ = write_bytes(&mut out, 4, &self.abi_version.to_le_bytes());
-        let _ = write_bytes(&mut out, 6, &self.flags.to_le_bytes());
-        let _ = write_bytes(&mut out, 8, &self.device_uid.to_le_bytes());
-        let _ = write_bytes(&mut out, 12, &self.rule_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 16, &self.class_id.to_le_bytes());
-        let _ = write_bytes(
-            &mut out,
-            18,
-            &[self.placement_class, self.requested_pasid_flag],
-        );
-        let _ = write_bytes(&mut out, 20, &self.domain_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 24, &self.service_id.to_le_bytes());
-        let _ = write_bytes(&mut out, 28, &self.irq_line.to_le_bytes());
-        let _ = write_bytes(&mut out, 30, &self.reserved0.to_le_bytes());
-        let _ = write_bytes(&mut out, 32, &self.requested_dma_bytes.to_le_bytes());
-        let _ = write_bytes(&mut out, 40, &self.bar0_phys.to_le_bytes());
-        let _ = write_bytes(&mut out, 48, &self.bar0_len.to_le_bytes());
-        let _ = write_bytes(&mut out, 56, &self.requested_pasid.to_le_bytes());
-        out
+    #[inline(always)]
+    fn compute_crc_with_valid_magic(&self) -> u32 {
+        crc32c_words14_seeded(
+            BIND_PLAN_MAGIC_SEED,
+            [
+                u32::from(self.abi_version) | (u32::from(self.flags) << 16),
+                self.device_uid,
+                self.rule_id,
+                u32::from(self.class_id)
+                    | (u32::from(self.placement_class) << 16)
+                    | (u32::from(self.requested_pasid_flag) << 24),
+                self.domain_id,
+                self.service_id,
+                u32::from(self.irq_line) | (u32::from(self.reserved0) << 16),
+                self.requested_dma_bytes as u32,
+                (self.requested_dma_bytes >> 32) as u32,
+                self.bar0_phys as u32,
+                (self.bar0_phys >> 32) as u32,
+                self.bar0_len as u32,
+                (self.bar0_len >> 32) as u32,
+                self.requested_pasid,
+            ],
+        )
     }
 
     #[must_use]
     pub fn seal(mut self) -> Self {
         self.magic = ABI_BIND_PLAN_MAGIC;
         self.abi_version = ABI_VERSION;
-        self.crc32c = crc32c_abi(&self.encode_body());
+        self.crc32c = self.compute_crc_with_valid_magic();
         self
     }
 
@@ -408,7 +286,7 @@ impl DriverBindPlan {
         if self.reserved0 != 0 {
             return Err(KernelErrorCode::ReservedNonZero);
         }
-        if crc32c_abi(&self.encode_body()) != self.crc32c {
+        if self.compute_crc_with_valid_magic() != self.crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())

@@ -23,6 +23,8 @@ use os_arch_x86_64::cpu::{CpuFeatures, PerCpuArea, write_cr3_with_pcid};
 use os_arch_x86_64::trap::{TrapFrame, signal_cpl3_selftest_complete};
 use os_tcb::ipc::SyscallRealmPolicy;
 
+use os_tcb::sched::ProcessSlotState;
+
 use crate::boot::arch_bringup::log_com1;
 use crate::drivers::driver_slots::{
     crash_driver_slot, handle_driver_grant_bind, register_boot_drivers, revoke_all_drivers,
@@ -30,8 +32,8 @@ use crate::drivers::driver_slots::{
 use crate::ipc::portal_bridge as console_bridge;
 use crate::mm::demand_paging;
 use crate::proc::cpl3_table::{
-    Cpl3ProcessTable, Cpl3SlotState, MAX_CPL3_SLOTS, SLOT_BLKDRV, SLOT_CONSOLE, SLOT_SYSD,
-    WAKE_KEEP_RAX, stamp_percpu_slot,
+    Cpl3ProcessTable, MAX_CPL3_SLOTS, SLOT_BLKDRV, SLOT_CONSOLE, SLOT_SYSD, WAKE_KEEP_RAX,
+    stamp_percpu_slot,
 };
 use crate::proc::waitset::{self, IDLE_WATCHDOG_DEADLINE_TICKS};
 
@@ -45,7 +47,7 @@ static mut PROC_TABLE: Cpl3ProcessTable<MAX_CPL3_SLOTS> = Cpl3ProcessTable::new_
 #[allow(clippy::unnecessary_safety_comment)]
 #[cold]
 // SAFETY: Caller invokes once on single-BSP boot with validated disjoint Ring 1/2/Driver PML4 roots.
-pub unsafe fn prepare_dual_cpl3(
+pub unsafe fn prepare_multi_cpl3(
     kernel_pml4_phys: u64,
     sysd_desc: &InitUserProcessDesc,
     console_desc: &InitUserProcessDesc,
@@ -76,14 +78,14 @@ pub unsafe fn prepare_dual_cpl3(
             sysd_desc,
             1,
             ProcessRealm::GovernanceControl,
-            Cpl3SlotState::Runnable,
+            ProcessSlotState::Runnable,
         );
         st.install_slot(
             SLOT_CONSOLE,
             console_desc,
             2,
             ProcessRealm::UserSession,
-            Cpl3SlotState::Runnable,
+            ProcessSlotState::Runnable,
         );
         if let Some(bd) = blkdrv_desc
             && bd.page_table_root_phys != 0
@@ -95,7 +97,7 @@ pub unsafe fn prepare_dual_cpl3(
                 bd,
                 3,
                 ProcessRealm::DriverHost,
-                Cpl3SlotState::Empty,
+                ProcessSlotState::Empty,
             );
         }
         register_boot_drivers(st);
@@ -114,7 +116,7 @@ pub unsafe fn prepare_dual_cpl3(
 
 /// Tear down CPL3 process table after returning cleanly to Ring 0 `_start`.
 #[cold]
-pub fn finish_dual_cpl3(percpu: &mut PerCpuArea) {
+pub fn finish_multi_cpl3(percpu: &mut PerCpuArea) {
     revoke_all_drivers();
     waitset::reset_all();
     let ptr = &raw mut PROC_TABLE;
@@ -174,7 +176,7 @@ fn reject_escalation(
 }
 
 /// Handle a CPL3 syscall under hardware-isolated Multi-CPL3 (`SYSD` / `CONSOLE` / `BLKDRV`).
-pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bool {
+pub fn handle_multi_cpl3_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bool {
     let ptr = &raw mut PROC_TABLE;
     // SAFETY: Single-core BSP syscall handler.
     let st = unsafe { &mut *ptr };
@@ -203,7 +205,7 @@ pub fn handle_dual_syscall(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> bo
             let _ = console_bridge::teardown_ring2_terminal(caller_pid);
             demand_paging::teardown_slot(st, active);
             waitset::clear_slot(active);
-            st.hot[active].state = Cpl3SlotState::Empty;
+            st.hot[active].state = ProcessSlotState::Empty;
             st.switch_to_slot(frame, SLOT_SYSD, SYSD_WAKE_RING2_EXITED, percpu);
             return true;
         }
@@ -424,7 +426,7 @@ pub fn contain_cpl3_fault(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> boo
         let _ = console_bridge::teardown_ring2_terminal(percpu.active_pid);
         demand_paging::teardown_slot(st, active);
         waitset::clear_slot(active);
-        st.reset_slot_frame(active, Cpl3SlotState::Runnable);
+        st.reset_slot_frame(active, ProcessSlotState::Runnable);
         SYSD_WAKE_RING2_FAULTED
     };
     st.activate_slot(frame, SLOT_SYSD, wake, percpu);

@@ -295,17 +295,6 @@ impl CircuitBreakerCell {
         }
     }
 
-    /// Record a crash/fault (legacy supervisor signature delegating to `record_fault`).
-    pub fn record_failure(
-        &mut self,
-        now_tick: u64,
-        entropy_seed: u64,
-        policy: &CircuitBreakerPolicy,
-    ) -> CircuitState {
-        let _ = self.record_fault(now_tick, 0, entropy_seed, policy);
-        self.state
-    }
-
     /// Record a healthy heartbeat or successful probe; closes `HalfOpen -> Closed` on threshold.
     pub fn record_success(&mut self, now_tick: u64, policy: &CircuitBreakerPolicy) -> CircuitState {
         if self.state == CircuitState::Quarantined {

@@ -12,9 +12,10 @@ pub mod host_engine;
 pub mod moderation;
 pub mod traits;
 
-pub use dma_guard::{DmaWindowGrant, DmaWindowTable};
+pub use dma_guard::DmaWindowGuard;
 pub use host_engine::{DriverAdapterHost, DriverTelemetrySnapshot};
 pub use moderation::InterruptModerationController;
+pub use os_abi::passthrough_abi::DmaWindowTable;
 pub use traits::{
     DmaCoherencyPolicy, DmaTransferPort, DriverCapabilityManifest, HardwareDriverAdapter,
     IrqDispatcherPort, MmioRegisterPort,

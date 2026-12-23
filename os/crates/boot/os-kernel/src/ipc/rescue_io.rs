@@ -112,24 +112,20 @@ pub fn publish_cpl3_fault_diag(
         let hhdm = crate::mm::mem_domain::hhdm_offset();
         let active_pml4 = crate::boot::arch_bringup::read_cr3_phys();
         if hhdm != 0 && active_pml4 != 0 {
-            let mut table_phys = active_pml4;
-            let mut shift = 39u8;
-            let leaf = loop {
-                if table_phys < 4096
-                    || table_phys >= crate::boot::boot_discovery::HHDM_MAPPED_PHYS_LIMIT
-                {
-                    break 0u64;
-                }
-                let entry_va =
-                    hhdm.wrapping_add(table_phys + (((fault_cr2 >> shift) & 0x1FF) << 3));
-                // SAFETY: `table_phys` is a validated HHDM-mapped 4 KiB page-table frame.
-                let entry = unsafe { core::ptr::read_volatile(entry_va as *const u64) };
-                if (entry & 1) == 0 || shift == 12 || (shift < 39 && (entry & 0x80) != 0) {
-                    break entry;
-                }
-                table_phys = entry & os_abi::constants::ABI_PAGE_FRAME_MASK_52;
-                shift -= 9;
-            };
+            let leaf = os_arch_x86_64::mm::pt_xray::walk_leaf_pte_with(
+                active_pml4,
+                fault_cr2,
+                |entry_phys| {
+                    if entry_phys < 4096
+                        || entry_phys >= crate::boot::boot_discovery::HHDM_MAPPED_PHYS_LIMIT
+                    {
+                        return None;
+                    }
+                    let entry_va = hhdm.wrapping_add(entry_phys);
+                    // SAFETY: `entry_phys` is a validated HHDM-mapped 4 KiB page-table entry.
+                    Some(unsafe { core::ptr::read_volatile(entry_va as *const u64) })
+                },
+            );
             write_com1_u64("RESCUE_PT cr3=0x", active_pml4, 16);
             write_com1_u64(" pte=0x", leaf, 16);
             log_com1("\n");

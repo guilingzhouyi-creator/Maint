@@ -2,11 +2,10 @@
 //! `#![forbid(unsafe_code)]`, zero heap).
 
 use os_abi::bitset_pool::GenHandle;
+use os_abi::circuit_breaker::{CircuitBreakerCell, CircuitBreakerPolicy};
 use os_abi::constants::SVC_DEFAULT_HEARTBEAT_TIMEOUT_TICKS;
 use os_abi::procmgr_abi::{ManagedUnitKind, ProcSpawnRequest};
 use os_abi::service_channel::{ServiceChannelDesc, ServiceState};
-
-use crate::circuit::{CircuitBreakerPolicy, ZeroAllocCircuitBreaker};
 
 /// Declarative registration specification for one managed Ring 1 service or isolated driver unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +48,7 @@ pub struct ManagedUnitState {
     pub proc_handle: Option<GenHandle>,
     pub bound_channel: Option<ServiceChannelDesc>,
     pub service_state: ServiceState,
-    pub circuit: ZeroAllocCircuitBreaker,
+    pub circuit: CircuitBreakerCell,
     pub circuit_policy: CircuitBreakerPolicy,
     pub heartbeat_timeout_ticks: u64,
     pub last_heartbeat_tick: u64,
@@ -72,7 +71,7 @@ impl ManagedUnitState {
             proc_handle: None,
             bound_channel: None,
             service_state: ServiceState::Unregistered,
-            circuit: ZeroAllocCircuitBreaker::new(),
+            circuit: CircuitBreakerCell::new(),
             circuit_policy: CircuitBreakerPolicy::STANDARD,
             heartbeat_timeout_ticks: SVC_DEFAULT_HEARTBEAT_TIMEOUT_TICKS,
             last_heartbeat_tick: 0,

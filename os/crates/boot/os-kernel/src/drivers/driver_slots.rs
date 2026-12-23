@@ -12,10 +12,11 @@ use os_abi::operation_abi::ProcessRealm;
 use os_arch_x86_64::cpu::PerCpuArea;
 use os_arch_x86_64::trap::TrapFrame;
 use os_tcb::driver_slots::{DriverSlotKind, DriverSlotRegistry, DriverSlotState};
+use os_tcb::sched::ProcessSlotState;
 
 use crate::drivers::vtd_blk;
 use crate::proc::cpl3_table::{
-    Cpl3ProcessTable, Cpl3SlotState, MAX_CPL3_SLOTS, SLOT_BLKDRV, SLOT_INPUTDRV, WAKE_KEEP_RAX,
+    Cpl3ProcessTable, MAX_CPL3_SLOTS, SLOT_BLKDRV, SLOT_INPUTDRV, WAKE_KEEP_RAX,
 };
 
 static mut DRIVER_REG: DriverSlotRegistry<4> = DriverSlotRegistry::new();
@@ -71,8 +72,8 @@ pub fn crash_driver_slot(
         vtd_blk::quiesce_and_revoke_driver_grant();
     }
     let next_cpl3_state = match reg.record_fault(slot, fault_vector) {
-        Ok(DriverSlotState::Quarantined) => Cpl3SlotState::Quarantined,
-        _ => Cpl3SlotState::Crashed,
+        Ok(DriverSlotState::Quarantined) => ProcessSlotState::Quarantined,
+        _ => ProcessSlotState::Crashed,
     };
     st.reset_slot_frame(slot, next_cpl3_state);
 }
@@ -109,7 +110,7 @@ pub fn handle_driver_grant_bind(
         }
         DRV_GRANT_CMD_BIND if pml4 != 0 => {
             let Ok(reg_epoch) = reg.bind_slot(slot_idx) else {
-                st.hot[slot_idx].state = Cpl3SlotState::Quarantined;
+                st.hot[slot_idx].state = ProcessSlotState::Quarantined;
                 return;
             };
             let hw_res = if is_blk {
@@ -119,16 +120,16 @@ pub fn handle_driver_grant_bind(
             };
             match hw_res {
                 Ok(epoch) => {
-                    st.reset_slot_frame(slot_idx, Cpl3SlotState::Runnable);
+                    st.reset_slot_frame(slot_idx, ProcessSlotState::Runnable);
                     frame.rax = u64::from(epoch);
                 }
                 Err(_) => {
                     let _ = reg.record_fault(slot_idx, 0);
-                    st.hot[slot_idx].state = Cpl3SlotState::Quarantined;
+                    st.hot[slot_idx].state = ProcessSlotState::Quarantined;
                 }
             }
         }
-        DRV_GRANT_CMD_STEP if state == Cpl3SlotState::Runnable => {
+        DRV_GRANT_CMD_STEP if state == ProcessSlotState::Runnable => {
             frame.rax = 0;
             st.switch_to_slot(frame, slot_idx, WAKE_KEEP_RAX, percpu);
         }
@@ -137,7 +138,7 @@ pub fn handle_driver_grant_bind(
                 vtd_blk::quiesce_and_revoke_driver_grant();
             }
             let _ = reg.revoke_slot(slot_idx);
-            st.reset_slot_frame(slot_idx, Cpl3SlotState::Empty);
+            st.reset_slot_frame(slot_idx, ProcessSlotState::Empty);
             frame.rax = 0;
         }
         DRV_GRANT_CMD_LOG_MARKER if is_blk => {

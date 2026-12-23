@@ -36,7 +36,7 @@ use os_abi::topology::{
     CPU_CORE_FLAG_ONLINE, CoreTopologyTable, CpuCoreClass, CpuCoreDesc, FULL_CORE_CAPACITY_1024,
 };
 use os_drv_core::{
-    DmaCoherencyPolicy, DmaTransferPort, DmaWindowTable, DriverAdapterHost,
+    DmaCoherencyPolicy, DmaTransferPort, DmaWindowGuard, DriverAdapterHost,
     DriverCapabilityManifest, HardwareDriverAdapter,
 };
 use os_tcb::mm::{MemoryCoordinator, PagePoolController};
@@ -85,14 +85,14 @@ struct BenchNetReq {
 }
 
 struct BenchNetAdapter {
-    dma: DmaWindowTable<8>,
+    dma: DmaWindowGuard<8>,
     completions: FixedRing<u32, 16>,
 }
 
 impl BenchNetAdapter {
     const fn new() -> Self {
         Self {
-            dma: DmaWindowTable::new(DmaCoherencyPolicy::HardwareCoherent, 65_536),
+            dma: DmaWindowGuard::new(DmaCoherencyPolicy::HardwareCoherent, 65_536),
             completions: FixedRing::new_filled(0),
         }
     }

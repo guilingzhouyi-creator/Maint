@@ -65,7 +65,7 @@ mod uefi_runtime {
     use os_boot_uefi::{PageTableBuilder, audit_page_tables_strict, parse_and_validate_elf64};
 
     use super::run_boot_loader_selftest;
-    use super::uefi_cpl3::{map_parsed_elf_segments, stage_dual_cpl3_bundle};
+    use super::uefi_cpl3::{map_parsed_elf_segments, stage_multi_cpl3_bundle};
     use super::uefi_fs::{
         EfiSystemTable, alloc_zeroed_pages, check_interactive_boot_cfg,
         fetch_memmap_and_exit_boot_services, find_acpi20_rsdp, load_kernel_elf_from_esp,
@@ -218,8 +218,8 @@ mod uefi_runtime {
 
         // Stage isolated Ring 1 `\EFI\OS\SYSD.ELF` (PML4 #1) and Ring 2 `\EFI\OS\CONSOLE.ELF` (PML4 #2).
         // SAFETY: Runs before `ExitBootServices` after higher-half kernel/ACPI/FB mappings exist.
-        let dual_cpl3 = match unsafe {
-            stage_dual_cpl3_bundle(
+        let multi_cpl3 = match unsafe {
+            stage_multi_cpl3_bundle(
                 image_handle,
                 bs,
                 &mut sink,
@@ -244,9 +244,9 @@ mod uefi_runtime {
             }
             Err(_) => fail_tag(&serial, KERN_TAG_BOOT_ERR_PT, KERN_EXIT_CODE_PT_FAIL),
         };
-        let init_sysd_desc = dual_cpl3.sysd;
-        let init_console_desc = dual_cpl3.console;
-        let init_blkdrv_desc = dual_cpl3.blkdrv;
+        let init_sysd_desc = multi_cpl3.sysd;
+        let init_console_desc = multi_cpl3.console;
+        let init_blkdrv_desc = multi_cpl3.blkdrv;
         if audit_page_tables_strict(
             &sink,
             pml4_phys,
