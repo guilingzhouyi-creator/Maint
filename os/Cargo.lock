@@ -184,6 +184,7 @@ name = "os-drv-accel"
 version = "0.1.0"
 dependencies = [
  "os-abi",
+ "os-drv-core",
 ]
 
 [[package]]
@@ -192,6 +193,7 @@ version = "0.1.0"
 dependencies = [
  "os-abi",
  "os-drv-accel",
+ "os-drv-core",
  "os-drv-platform",
  "os-svc-bus",
  "os-svc-devmgr",
@@ -200,10 +202,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-drv-core"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+]
+
+[[package]]
 name = "os-drv-display"
 version = "0.1.0"
 dependencies = [
  "os-abi",
+ "os-drv-core",
 ]
 
 [[package]]
@@ -211,6 +221,7 @@ name = "os-drv-input"
 version = "0.1.0"
 dependencies = [
  "os-abi",
+ "os-drv-core",
 ]
 
 [[package]]
@@ -218,6 +229,7 @@ name = "os-drv-platform"
 version = "0.1.0"
 dependencies = [
  "os-abi",
+ "os-drv-core",
 ]
 
 [[package]]

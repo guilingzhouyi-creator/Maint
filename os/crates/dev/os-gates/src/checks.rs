@@ -208,19 +208,20 @@ fn is_allowed_dep_in_dag(tier: &str, pkg: &str, dep: &str) -> bool {
         "kernel" => pkg != "os-abi" && dep == "os-abi",
         "arch" | "user" => dep == "os-abi",
         "drivers" => match pkg {
+            "os-drv-core" => dep == "os-abi",
             "os-blkdrv-bin" => matches!(
                 dep,
-                "os-abi" | "os-drv-block" | "os-user-rt" | "os-arch-x86_64"
+                "os-abi" | "os-drv-core" | "os-drv-block" | "os-user-rt" | "os-arch-x86_64"
             ),
             "os-inputdrv-bin" => matches!(
                 dep,
-                "os-abi" | "os-drv-input" | "os-user-rt" | "os-arch-x86_64"
+                "os-abi" | "os-drv-core" | "os-drv-input" | "os-user-rt" | "os-arch-x86_64"
             ),
             "os-gpudrv-bin" => matches!(
                 dep,
-                "os-abi" | "os-drv-accel" | "os-user-rt" | "os-arch-x86_64"
+                "os-abi" | "os-drv-core" | "os-drv-accel" | "os-user-rt" | "os-arch-x86_64"
             ),
-            _ => dep == "os-abi",
+            _ => matches!(dep, "os-abi" | "os-drv-core"),
         },
         "boot" => matches!(dep, "os-abi" | "os-tcb" | "os-arch-x86_64"),
         "ring1" => match pkg {

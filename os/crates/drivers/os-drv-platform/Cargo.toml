@@ -11,3 +11,4 @@ workspace = true
 
 [dependencies]
 os-abi.workspace = true
+os-drv-core.workspace = true

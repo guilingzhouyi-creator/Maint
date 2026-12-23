@@ -17,6 +17,7 @@ members = [
     "crates/ring1/os-svc-compositor",
     "crates/ring1/os-svc-rescue",
     "crates/ring1/os-sysd-bin",
+    "crates/drivers/os-drv-core",
     "crates/drivers/os-drv-block",
     "crates/drivers/os-blkdrv-bin",
     "crates/drivers/os-drv-accel",
@@ -103,6 +104,7 @@ os-svc-governance = { path = "crates/ring1/os-svc-governance" }
 os-svc-devmgr = { path = "crates/ring1/os-svc-devmgr" }
 os-svc-storage = { path = "crates/ring1/os-svc-storage" }
 os-svc-compositor = { path = "crates/ring1/os-svc-compositor" }
+os-drv-core = { path = "crates/drivers/os-drv-core" }
 os-drv-block = { path = "crates/drivers/os-drv-block" }
 os-drv-accel = { path = "crates/drivers/os-drv-accel" }
 os-drv-platform = { path = "crates/drivers/os-drv-platform" }

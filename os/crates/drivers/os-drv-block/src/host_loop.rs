@@ -9,24 +9,21 @@ use os_abi::driver_loop::{
 use os_abi::error::KernelErrorCode;
 use os_abi::fixed_ring::FixedRing;
 use os_abi::procmgr_abi::HeartbeatFrame;
+use os_drv_core::InterruptModerationController;
 
 use crate::block_domain::{DriverBlockIoReq, IsolatedBlockDomain};
 
 /// Hybrid Poll/IRQ CPL3 block driver loop host implementing `os_abi::DriverHostPort`.
 ///
 /// Cold start and idle cooldown (`idle_spins >= poll_spins_budget`) park in IRQ-armed mode;
-/// sustained bursts stay in zero-IRQ poll mode (`poll_completions_harvested`) to avoid trap overhead.
+/// sustained bursts stay in zero-IRQ poll mode (`poll_completions`) to avoid trap overhead.
 #[derive(Debug)]
 pub struct BlockDriverHost<const Q: usize = 32, const MAX_WINS: usize = 16> {
     domain: IsolatedBlockDomain<MAX_WINS>,
     ctrl: DriverHostControlState,
     queue: FixedRing<(u32, DriverBlockIoReq), Q>,
     in_flight: u16,
-    poll_spins_budget: u32,
-    idle_spins: u32,
-    irq_armed: bool,
-    poll_completions: u64,
-    irq_acks_issued: u64,
+    moderation: InterruptModerationController,
 }
 
 impl<const Q: usize, const MAX_WINS: usize> BlockDriverHost<Q, MAX_WINS> {
@@ -37,11 +34,7 @@ impl<const Q: usize, const MAX_WINS: usize> BlockDriverHost<Q, MAX_WINS> {
             ctrl: DriverHostControlState::new(),
             queue: FixedRing::new_filled((0, DriverBlockIoReq::empty())),
             in_flight: 0,
-            poll_spins_budget: DRV_BLOCK_POLL_SPINS,
-            idle_spins: 0,
-            irq_armed: true,
-            poll_completions: 0,
-            irq_acks_issued: 0,
+            moderation: InterruptModerationController::new(DRV_BLOCK_POLL_SPINS),
         }
     }
 
@@ -50,7 +43,7 @@ impl<const Q: usize, const MAX_WINS: usize> BlockDriverHost<Q, MAX_WINS> {
     }
 
     pub fn set_poll_spins_budget(&mut self, spins: u32) {
-        self.poll_spins_budget = spins.max(1);
+        self.moderation.set_poll_spins_budget(spins);
     }
 
     pub fn push_control(&mut self, cmd: DriverControlCmd) {
@@ -69,19 +62,19 @@ impl<const Q: usize, const MAX_WINS: usize> BlockDriverHost<Q, MAX_WINS> {
     #[inline(always)]
     #[must_use]
     pub const fn irq_acks_issued(&self) -> u64 {
-        self.irq_acks_issued
+        self.moderation.irq_acks_issued()
     }
 
     #[inline(always)]
     #[must_use]
     pub const fn poll_completions(&self) -> u64 {
-        self.poll_completions
+        self.moderation.poll_completions()
     }
 
     #[inline(always)]
     #[must_use]
     pub const fn is_irq_armed(&self) -> bool {
-        self.irq_armed
+        self.moderation.is_irq_armed()
     }
 
     #[inline(always)]
@@ -130,23 +123,12 @@ impl<const Q: usize, const MAX_WINS: usize> DriverHostPort for BlockDriverHost<Q
 
     fn harvest_completions(&mut self, _now_tick: u64) -> Result<usize, KernelErrorCode> {
         if self.in_flight == 0 {
-            self.idle_spins = self.idle_spins.saturating_add(1);
-            if self.idle_spins >= self.poll_spins_budget {
-                self.irq_armed = true;
-            }
+            let _ = self.moderation.on_idle_spin();
             return Ok(0);
         }
         let done = usize::from(self.in_flight);
         self.in_flight = 0;
-        self.idle_spins = 0;
-        if self.irq_armed {
-            // Wakeup completion after cold/idle park acknowledges hardware IRQ and enters burst poll.
-            self.irq_acks_issued = self.irq_acks_issued.saturating_add(1);
-            self.irq_armed = false;
-        } else {
-            // Hot burst stays zero-IRQ via adaptive short-poll window.
-            self.poll_completions = self.poll_completions.saturating_add(done as u64);
-        }
+        self.moderation.on_completion_wake(done);
         Ok(done)
     }
 
@@ -159,8 +141,7 @@ impl<const Q: usize, const MAX_WINS: usize> DriverHostPort for BlockDriverHost<Q
         self.domain.revoke_passthrough();
         self.queue.clear();
         self.in_flight = 0;
-        self.idle_spins = 0;
-        self.irq_armed = true;
+        self.moderation.reset_on_quarantine();
         self.ctrl.mark_quarantined();
     }
 
@@ -176,25 +157,23 @@ impl<const Q: usize, const MAX_WINS: usize> DriverHostPort for BlockDriverHost<Q
     }
 
     fn handle_irq_or_rearm(&mut self, serviced_items: u16) -> bool {
-        if self
+        let should_arm = self
             .poll_budget()
-            .should_rearm_irq(serviced_items, self.in_flight)
-        {
-            self.irq_armed = true;
-            true
-        } else {
-            self.irq_armed = false;
-            false
-        }
+            .should_rearm_irq(serviced_items, self.in_flight);
+        self.moderation.set_irq_armed(should_arm);
+        should_arm
     }
 
     fn health_snapshot(&self) -> DriverHostHealth {
         DriverHostHealth {
             class_id: self.domain.class_id(),
             in_flight: self.in_flight,
-            irq_armed: self.irq_armed,
+            irq_armed: self.moderation.is_irq_armed(),
             quarantined: self.ctrl.is_quarantined(),
-            completed_total: self.poll_completions.saturating_add(self.irq_acks_issued),
+            completed_total: self
+                .moderation
+                .poll_completions()
+                .saturating_add(self.moderation.irq_acks_issued()),
         }
     }
 }

@@ -25,3 +25,19 @@ pub use xhci_hid::{
     XHCI_HID_MAX_EVENTS_PER_REPORT, XhciHidKeyboardDecoder, XhciHidMouseDecoder,
     hid_usage_to_keycode,
 };
+
+/// Declarative capability manifest for the Tier 1 isolated multi-source input driver domain.
+pub const INPUT_DRIVER_MANIFEST: os_drv_core::DriverCapabilityManifest =
+    os_drv_core::DriverCapabilityManifest {
+        class_id: os_abi::device_abi::DriverClassId::INPUT,
+        bus_kind: os_abi::device_abi::BusKind::USB_XHCI_HID,
+        abi_version: os_abi::constants::ABI_VERSION,
+        max_queue_depth: 64,
+        max_dma_windows: 8,
+        required_grant_flags: os_abi::driver_grant::DRIVER_GRANT_FLAG_HAS_IRQ,
+        coherency: os_drv_core::DmaCoherencyPolicy::HardwareCoherent,
+        supports_polling: true,
+        supports_irq: true,
+        poll_spins_budget: 4,
+        driver_name: "os-drv-input",
+    };
