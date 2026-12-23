@@ -1,6 +1,6 @@
 //! Contract tests for `DiskStorageQueryService` (`disk.list`, `storage.pool.inspect`, `storage.growth`).
 
-use os_svc_storage::storage_pool::{BlockMediaProfileId, NativeStoragePool};
+use os_svc_storage::pool::{BlockMediaProfileId, NativeStoragePool};
 use os_svc_storage::{DiskStorageQueryService, StorageGrowthAttributionEntry};
 
 #[test]

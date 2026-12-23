@@ -10,8 +10,8 @@ use os_abi::idl::{IdlOpContract, IdlParamSpec, IdlPrimitiveType};
 use os_abi::native_bus::{ObjectId, ObjectVersion};
 use os_abi::operation_abi::CatalogEntryState;
 use os_console::console::{ConsoleParseErrorKind, parse_typed_command, scan_forbidden_chars};
-use os_svc_storage::storage_contract::{StoragePurposeCap, StoragePurposeId};
-use os_svc_storage::storage_pool::{
+use os_svc_storage::contract::{StoragePurposeCap, StoragePurposeId};
+use os_svc_storage::pool::{
     BlockMediaProfileId, NativeStoragePool, PowerCutPoint, StorageClass, StorageCommitSpec,
 };
 

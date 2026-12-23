@@ -4,7 +4,7 @@
 
 use os_abi::error::KernelErrorCode;
 
-use crate::storage_types::StorageClass;
+use crate::pool::types::StorageClass;
 
 /// Canonical logical block size used when translating block quotas to byte quotas (`4 KiB`).
 pub const STORAGE_BLOCK_BYTES: u64 = 4096;

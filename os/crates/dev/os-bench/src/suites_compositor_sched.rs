@@ -24,7 +24,7 @@ use os_console::{InteractiveConsole, StyledTokenSpan, compute_predictions, highl
 use os_svc_bus::{IdlSchemaRegistry, project_registry_to_view};
 use os_svc_compositor::{CompositorEngine, RasterGridParams, rasterize_soa_grid_diff};
 use os_svc_procmgr::{AsyncTaskScheduler, AsyncTaskSpec};
-use os_svc_storage::storage_pool::{BlockMediaProfileId, NativeStoragePool};
+use os_svc_storage::pool::{BlockMediaProfileId, NativeStoragePool};
 use os_svc_storage::{DiskStorageQueryService, StorageGrowthAttributionEntry};
 use os_tcb::async_port::KernelAsyncPort;
 use os_tcb::objects::SchedulingContext;
@@ -388,7 +388,7 @@ pub fn append_compositor_sched_benchmarks(out: &mut Vec<MetricSample>) -> Result
     let mut spans_out = [StyledTokenSpan::default(); 8];
     let sample_line = "storage.cache.plan --older-than 30d --limit 256MiB";
     out.push(measure_7_rounds(
-        "ring2_console_catppuccin_syntax_highlight_line",
+        "ring2_console_palette_syntax_highlight_line",
         100_000,
         350.0,
         |iters| {

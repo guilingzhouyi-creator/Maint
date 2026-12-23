@@ -14,7 +14,7 @@ use os_abi::error::KernelErrorCode;
 use os_abi::idl::copy_fixed_ascii;
 use os_abi::operation_abi::{MountAccessMode, MountLifetime, ResourceKind, TypedResourceRef};
 
-pub use crate::mount_types::{ActiveMount, MemoryVolume, MountPlan};
+pub use crate::catalog::mount_types::{ActiveMount, MemoryVolume, MountPlan};
 
 /// Bounded zero-heap Ring 1 memory volume & atomic mount table.
 #[derive(Debug, Clone)]

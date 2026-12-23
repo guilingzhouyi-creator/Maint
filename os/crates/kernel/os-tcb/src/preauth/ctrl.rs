@@ -8,8 +8,8 @@ use os_abi::constants::{KERN_CAP_RIGHT_WRITE, SVC_TIER_T1_REVERSIBLE};
 use os_abi::error::KernelErrorCode;
 
 use crate::endpoint_ctx::TrustedEndpointHandle;
-use crate::preauth::PreAuthLaneTable;
-use crate::preauth_types::{
+use crate::preauth::lane_table::PreAuthLaneTable;
+use crate::preauth::types::{
     HotPreAuthLane, PREAUTH_FLAG_ALLOW_FIXED_BUF, PREAUTH_FLAG_ALLOW_MUTATING, PreAuthHandle,
     PreAuthOpenSpec,
 };

@@ -4,8 +4,8 @@
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::ObjectId;
 
-use crate::storage_pool::NativeStoragePool;
-use crate::storage_types::{CommitLogEntry, LogicalObjectRecord, ReconnectReport, StorageClass};
+use crate::pool::asymmetric_pool::NativeStoragePool;
+use crate::pool::types::{CommitLogEntry, LogicalObjectRecord, ReconnectReport, StorageClass};
 
 impl<const DEVS: usize, const OBJS: usize, const LOG: usize> NativeStoragePool<DEVS, OBJS, LOG> {
     #[inline]

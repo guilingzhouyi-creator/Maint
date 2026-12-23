@@ -4,9 +4,9 @@
 use os_abi::block_abi::BlockTransportPort;
 use os_abi::error::KernelErrorCode;
 
-use crate::extent_pool::MultiExtentPool;
-use crate::extent_record::ExtentManifestRecord;
-use crate::storage_views::{STORAGE_CAP_CONTENT_READ, STORAGE_CAP_CONTENT_WRITE};
+use crate::contract::views::{STORAGE_CAP_CONTENT_READ, STORAGE_CAP_CONTENT_WRITE};
+use crate::pool::extent_pool::MultiExtentPool;
+use crate::pool::extent_record::ExtentManifestRecord;
 
 /// Controlled streaming data window enforcing `StorageControlBus` content capability bits.
 #[derive(Debug, Clone)]

@@ -7,7 +7,7 @@ use os_abi::storage_fs_abi::{
     STORAGE_ENTRY_FLAG_PINNED_SNAPSHOT, StorageDirEntry, StorageEntryKind, StoragePageCursor,
 };
 
-use crate::catalog_tree::{CatalogTreeIndex, CatalogTreeSizeSummary};
+use crate::catalog::tree::{CatalogTreeIndex, CatalogTreeSizeSummary};
 
 pub const CATALOG_JOURNAL_MAGIC: u32 = 0x4743_4A31; // "GCJ1"
 pub const CATALOG_JOURNAL_HDR_BYTES: usize = 24;

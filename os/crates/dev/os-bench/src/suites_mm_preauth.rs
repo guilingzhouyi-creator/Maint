@@ -74,7 +74,7 @@ where
     }
 }
 
-pub fn append_nextgen_benchmarks<P: ArchPort>(
+pub fn append_mm_preauth_benchmarks<P: ArchPort>(
     out: &mut Vec<MetricSample>,
     kstate: &mut KernelState<P, 64, 64, 16>,
     ep: TrustedEndpointHandle,

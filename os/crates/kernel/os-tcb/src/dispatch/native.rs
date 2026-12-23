@@ -12,10 +12,10 @@ use os_abi::constants::{
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::{NativeOpKind, NativeReply, NativeRequest, OperationPhase};
 
-pub(crate) use crate::dispatch_native_receipt::{
+pub(crate) use crate::dispatch::native_receipt::{
     NativeDispatchOpts, NativeRequestView, validate_all_cap_slots,
 };
-pub use crate::dispatch_native_receipt::{args_sha256, compute_intent_sha256, prefix16};
+pub use crate::dispatch::native_receipt::{args_sha256, compute_intent_sha256, prefix16};
 use crate::endpoint_ctx::{RegisteredEndpoint, TrustedEndpointHandle};
 use crate::governance::gate::{
     ChargeVector, GateRequest, PermitReceipt, evaluate_and_mint_with_uri_hash,
@@ -146,7 +146,7 @@ impl<P: ArchPort, const CAPS: usize, const AUDIT: usize, const APPROVALS: usize>
         if is_cancel {
             return self.handle_native_cancel(
                 req,
-                crate::dispatch_native_receipt::NativeCancelCtx {
+                crate::dispatch::native_receipt::NativeCancelCtx {
                     key,
                     args_hash,
                     args_pfx,

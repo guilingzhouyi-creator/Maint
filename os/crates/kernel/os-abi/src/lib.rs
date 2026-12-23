@@ -1,8 +1,8 @@
 //! Zero-dependency bare-metal `#![no_std]`, `#![forbid(unsafe_code)]` strict ABI
 //! for non-POSIX, Zero-PTY, capability-governed native Rust kernels (`os-abi`).
 //!
-//! Organized into 10 layered domain submodules (`codec`, `constants`, `display`, `driver`, `idl`,
-//! `input`, `ipc`, `process`, `storage`, `sync`) with flat module aliases re-exported at root.
+//! Organized into 11 layered domain submodules (`codec`, `constants`, `display`, `driver`, `idl`,
+//! `input`, `ipc`, `ports`, `process`, `storage`, `sync`) with flat module aliases re-exported at root.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -15,6 +15,7 @@ pub mod driver;
 pub mod idl;
 pub mod input;
 pub mod ipc;
+pub mod ports;
 pub mod process;
 pub mod storage;
 pub mod sync;
@@ -31,7 +32,7 @@ pub use display::{
 pub(crate) use driver::driver_id;
 pub use driver::{
     accel_grant, blkdrv_shm, block_abi, device_abi, dma_nvme, driver_grant, driver_loop,
-    driver_ports, inputdrv_shm, nvme, passthrough_abi,
+    driver_ports, hw_inventory_snapshot, inputdrv_shm, nvme, passthrough_abi,
 };
 pub use idl::{catalog_view, typed_table_reply};
 pub use input::{input_abi, pointer_abi};
@@ -160,6 +161,9 @@ pub use error::KernelErrorCode;
 pub use fast_ipc::{FastIpcCapCall, FastIpcReply};
 pub use firmware_abi::{FirmwareNodeDesc, FirmwareNodeKind, FirmwareTablePort};
 pub use fixed_ring::FixedRing;
+pub use hw_inventory_snapshot::{
+    HW_INVENTORY_DEFAULT_MAX_DEVS, HardwareInventorySnapshot, stable_device_uid,
+};
 pub use idl::{
     IdlCell, IdlColumnDesc, IdlDecodedField, IdlEffectMask, IdlFieldValue, IdlMessageHeader,
     IdlOpContract, IdlParamSpec, IdlPrimitiveType, IdlResultTable, IdlWireReader, IdlWireWriter,
@@ -210,6 +214,11 @@ pub use pointer_abi::{
 };
 pub use policy::{BudgetContextDesc, PrincipalCeiling, StaticNamespaceBinding, StaticUriPrefix};
 pub use policy_desc::{SVC_POLICY_DESC_BYTES, StaticPolicyDesc};
+pub use ports::{
+    BlockCachePort, CpuTopologyProbePort, EventLogSinkPort, GpuQueuePort, HardwareEnumeratorPort,
+    LogSeverity, MemoryPressureLevel, PageTableInspectorPort, PageTableWalkTrace,
+    PurposeEnforcerPort, RenderBackendPort, SchedulerPolicyPort,
+};
 pub use proc_snapshot::{
     KernelProcessTableSnapshot, PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotEntry,
     ProcessSnapshotState, ProcessTableView,

@@ -20,7 +20,7 @@ use os_abi::codec::pack_u64_pair;
 use os_abi::error::KernelErrorCode;
 
 use crate::objects::FixedBufTable;
-pub use crate::preauth_types::{
+pub use crate::preauth::types::{
     HotPreAuthLane, PREAUTH_FLAG_ALLOW_FIXED_BUF, PREAUTH_FLAG_ALLOW_MUTATING, PreAuthBatchSummary,
     PreAuthHandle, PreAuthOpenSpec,
 };

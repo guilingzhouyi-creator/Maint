@@ -33,7 +33,10 @@ pub use orchestrator_types::{
     ClassManagerIpcTransport, ClassManagerMeta, ClassManagerRegistry, DevMgrStats,
     DevicePowerState, DeviceSlotRecord, DriverIdAllocator, IpcClassManagerProxy,
 };
-pub use prober::{DeviceProber, PlatformBusEnumerator, ProbeDeltaReport, SliceBusEnumerator};
+pub use prober::{
+    DeviceProber, PlatformBusEnumerator, ProbeDeltaReport, SliceBusEnumerator,
+    SnapshotBusEnumerator,
+};
 pub use tree_query::{
     export_device_tree_table, lifecycle_state_label, register_class_rules_batch, resolve_bus_label,
     resolve_class_label,

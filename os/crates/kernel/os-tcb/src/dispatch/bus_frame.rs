@@ -15,8 +15,8 @@ use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::{NativeCapRef, NativeOpKind, OperationPhase};
 use os_abi::tlv::parse_dispatch_tlv_meta;
 
-use crate::dispatch_native::{NativeDispatchOpts, prefix16};
-use crate::dispatch_native_receipt::NativeRequestView;
+use crate::dispatch::native::{NativeDispatchOpts, prefix16};
+use crate::dispatch::native_receipt::NativeRequestView;
 use crate::governance::approval::ApprovalEndpointProof;
 use crate::state::{AuditRecordInput, KernelState};
 

@@ -13,9 +13,9 @@ use alloc::vec::Vec;
 use maint_data_core::{ObjectMetaV1, ObjectMutability, ReplicaTier, ZnsPlacementHint};
 use os_abi::error::KernelErrorCode;
 
-use crate::storage_contract::{StoragePurposeCap, StoragePurposeId};
-use crate::storage_types::StorageClass;
-pub use crate::superblock::{S0_FORMAT_VERSION, S0_SUPERBLOCK_MAGIC, SuperblockRecord};
+use crate::contract::purpose::{StoragePurposeCap, StoragePurposeId};
+pub use crate::pool::superblock::{S0_FORMAT_VERSION, S0_SUPERBLOCK_MAGIC, SuperblockRecord};
+use crate::pool::types::StorageClass;
 
 /// G2 honest physical reclamation accounting distinguishing logical vs physical net savings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

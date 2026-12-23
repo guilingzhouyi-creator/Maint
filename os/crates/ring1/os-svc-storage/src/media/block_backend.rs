@@ -6,7 +6,7 @@ use os_abi::codec::{crc32c_abi, read_u32_le, read_u64_le, write_bytes};
 use os_abi::crypto::{Sha256, ct_eq};
 use os_abi::error::KernelErrorCode;
 
-use crate::superblock::{S0_FORMAT_VERSION, S0_SUPERBLOCK_MAGIC, SuperblockRecord};
+use crate::pool::superblock::{S0_FORMAT_VERSION, S0_SUPERBLOCK_MAGIC, SuperblockRecord};
 
 pub const BLOCK_POOL_SECTOR_BYTES: usize = 512;
 pub const BLOCK_POOL_MAX_OBJECT_BYTES: usize = 4096;

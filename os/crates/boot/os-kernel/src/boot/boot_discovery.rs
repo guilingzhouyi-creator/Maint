@@ -10,6 +10,7 @@ use os_abi::constants::{
     PCI_SPEC_VENDOR_INVALID, VIRTIO_SPEC_DEV_BLK_MODERN, VIRTIO_SPEC_DEV_BLK_TRANSITIONAL,
     VIRTIO_SPEC_PCI_VENDOR_ID,
 };
+use os_abi::hw_inventory_snapshot::HW_INVENTORY_DEFAULT_MAX_DEVS;
 use os_arch_x86_64::acpi::AcpiDiscoveryReport;
 use os_arch_x86_64::pci::{
     EcamReadWindow, PciEcamReadPort, PciVendorCapInfo, scan_pci_vendor_caps,
@@ -105,7 +106,7 @@ pub fn discover_platform_and_pcie(
         let Some(ecam_end) = seg.ecam_base_phys.checked_add(bus_span << 20) else {
             continue;
         };
-        if ecam_end > HHDM_MAPPED_PHYS_LIMIT || dev_count >= 16 {
+        if ecam_end > HHDM_MAPPED_PHYS_LIMIT || dev_count >= HW_INVENTORY_DEFAULT_MAX_DEVS {
             continue;
         }
         let Ok(win) = EcamReadWindow::new(hhdm, *seg) else {
@@ -128,7 +129,7 @@ pub fn discover_platform_and_pcie(
                         1u8
                     };
                     for func in 0u8..max_fn {
-                        if dev_count >= 16 {
+                        if dev_count >= HW_INVENTORY_DEFAULT_MAX_DEVS {
                             break;
                         }
                         let id = ecam_u32(&win, bus, dev, func, 0);
@@ -137,14 +138,13 @@ pub fn discover_platform_and_pcie(
                             continue;
                         }
                         let device_id = (id >> 16) as u16;
+                        let bdf = (u16::from(bus) << 8) | (u16::from(dev) << 3) | u16::from(func);
                         if virtio_blk_bdf.is_none()
                             && vendor_id == VIRTIO_SPEC_PCI_VENDOR_ID
                             && (device_id == VIRTIO_SPEC_DEV_BLK_MODERN
                                 || device_id == VIRTIO_SPEC_DEV_BLK_TRANSITIONAL)
                         {
-                            virtio_blk_bdf = Some(
-                                (u16::from(bus) << 8) | (u16::from(dev) << 3) | u16::from(func),
-                            );
+                            virtio_blk_bdf = Some(bdf);
                         }
                         let hdr = ((ecam_u32(&win, bus, dev, func, 0x0C) >> 16) & 0x7F) as u8;
                         if hdr == PCI_SPEC_HEADER_TYPE_BRIDGE {
@@ -168,7 +168,7 @@ pub fn discover_platform_and_pcie(
                     }
                 }
             }
-            if bus == seg.end_bus || dev_count >= 16 {
+            if bus == seg.end_bus || dev_count >= HW_INVENTORY_DEFAULT_MAX_DEVS {
                 break;
             }
             bus = bus.wrapping_add(1);

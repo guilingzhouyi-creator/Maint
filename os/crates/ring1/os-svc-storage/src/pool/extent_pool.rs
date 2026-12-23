@@ -4,16 +4,16 @@ use os_abi::block_abi::BlockTransportPort;
 use os_abi::crypto::{Sha256, ct_eq};
 use os_abi::error::KernelErrorCode;
 
-use crate::block_backend::{
+use crate::media::block_backend::{
     BLOCK_POOL_DATA_START_LBA, BLOCK_POOL_LOG_START_LBA, BLOCK_POOL_SB_SLOT_A_LBA,
     BLOCK_POOL_SB_SLOT_B_LBA, BLOCK_POOL_SECTOR_BYTES, BlockRecoveryReport,
 };
-pub use crate::extent_record::{
+pub use crate::pool::extent_record::{
     BlockBitmapAllocator, EXTENT_BLOCK_BYTES, EXTENT_BLOCK_SECTORS, EXTENT_FLAG_TOMBSTONE,
     EXTENT_POOL_MAX_EXTENTS, ExtentDesc, ExtentManifestRecord,
 };
-use crate::extent_record::{EXTENT_MANIFEST_BYTES, EXTENT_MANIFEST_MAGIC};
-use crate::superblock::{S0_FORMAT_VERSION, S0_SUPERBLOCK_MAGIC, SuperblockRecord};
+use crate::pool::extent_record::{EXTENT_MANIFEST_BYTES, EXTENT_MANIFEST_MAGIC};
+use crate::pool::superblock::{S0_FORMAT_VERSION, S0_SUPERBLOCK_MAGIC, SuperblockRecord};
 
 /// Multi-extent CoW durable storage pool (`BlockPoolStore V3`) supporting objects `> 64 KiB`
 /// with 4 KiB streaming I/O, bitmap block allocation, tombstones, and Ping-Pong superblocks.

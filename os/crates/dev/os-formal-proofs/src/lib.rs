@@ -84,7 +84,7 @@ pub const fn verified_os_surface_anchors() -> usize {
         + core::mem::size_of::<os_svc_procmgr::BitDependencyDag<4>>()
         + core::mem::size_of::<os_svc_governance::audit_seal::AuditBatchSealer>()
         + core::mem::size_of::<os_svc_devmgr::DriverMatchTable<4>>()
-        + core::mem::size_of::<os_svc_storage::storage_contract::StoragePurposeCap>()
+        + core::mem::size_of::<os_svc_storage::contract::StoragePurposeCap>()
         + core::mem::size_of::<os_svc_compositor::LayerScene<4>>()
         + core::mem::size_of::<os_drv_block::IsolatedBlockDomain<4>>()
         + core::mem::size_of::<os_drv_accel::AccelClassManager<4>>()

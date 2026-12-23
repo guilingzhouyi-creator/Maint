@@ -4,7 +4,7 @@
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::{ObjectId, ObjectVersion};
 
-pub use crate::storage_types::{
+pub use crate::pool::types::{
     BlockMediaProfileId, CommitLogEntry, DEFAULT_POOL_UUID, DEFAULT_ZNS_MAX_OPEN_ZONES,
     LogicalObjectRecord, PhysicalDevice, PoolCapacitySummary, PowerCutPoint, ReconnectReport,
     StorageClass, StorageCommitSpec,

@@ -37,7 +37,7 @@ use os_abi::uri::CanonicalUri;
 use os_arch_x86_64::mm::{BuddyFrameAllocator, PerCpuFrameMagazine, PerCpuPcidCache};
 use os_arch_x86_64::{crc32c_gpr, sha256_rfc6962_node_accel};
 use os_console::console::parse_typed_command;
-use os_svc_storage::storage_pool::{BlockMediaProfileId, NativeStoragePool, StorageClass};
+use os_svc_storage::pool::{BlockMediaProfileId, NativeStoragePool, StorageClass};
 use os_tcb::KernelState;
 use os_tcb::cspace::{CapEntry, CapSpace, HotCapSlot, NO_CAP};
 use os_tcb::endpoint_ctx::{EndpointRole, RegisteredEndpoint};
@@ -1447,7 +1447,7 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
         },
     ));
 
-    crate::suites_mm_preauth::append_nextgen_benchmarks(&mut out, &mut kstate, ep, cap)?;
+    crate::suites_mm_preauth::append_mm_preauth_benchmarks(&mut out, &mut kstate, ep, cap)?;
     crate::suites_smp_pools::append_hybrid_benchmarks(&mut out)?;
     crate::suites_control_plane::append_closed_loop_benchmarks(&mut out)?;
     crate::suites_drivers::append_driver_tier_benchmarks(&mut out)?;

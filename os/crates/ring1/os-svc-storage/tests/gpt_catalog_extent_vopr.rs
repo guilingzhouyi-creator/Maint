@@ -6,7 +6,7 @@
 use os_abi::block_abi::{BlockGeometry, BlockTransportPort};
 use os_abi::error::KernelErrorCode;
 use os_abi::storage_fs_abi::{PartitionDesc, PartitionScheme, StorageDirEntry, StorageEntryKind};
-use os_svc_storage::storage_views::{
+use os_svc_storage::contract::views::{
     STORAGE_CAP_CONTENT_READ, STORAGE_CAP_CONTENT_WRITE, STORAGE_CAP_POOL_INSPECT,
 };
 use os_svc_storage::{

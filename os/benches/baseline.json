@@ -75,7 +75,7 @@
     {"name": "ring1_compositor_layer2_approval_occluder_clip", "baselineNs": 20.85, "warnNs": 20.85, "maxNs": 40.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
     {"name": "ring1_compositor_glyph_8x16_soa_dirty_line", "baselineNs": 748.42, "warnNs": 748.42, "maxNs": 1290.38, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
     {"name": "ring1_storage_disk_growth_attribution_query", "baselineNs": 278.93, "warnNs": 307.85, "maxNs": 1800.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
-    {"name": "ring2_console_catppuccin_syntax_highlight_line", "baselineNs": 116.86, "warnNs": 169.45, "maxNs": 350.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
+    {"name": "ring2_console_palette_syntax_highlight_line", "baselineNs": 116.86, "warnNs": 169.45, "maxNs": 350.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
     {"name": "ring2_console_transient_fold_and_predict_list", "baselineNs": 473.11, "warnNs": 595.07, "maxNs": 3500.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
     {"name": "ring0_upcall_ring_push_pop", "baselineNs": 31.04, "warnNs": 38.21, "maxNs": 120.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
     {"name": "ring0_shared_epoch_pin_unpin_uncontended", "baselineNs": 1.61, "warnNs": 7.54, "maxNs": 35.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},

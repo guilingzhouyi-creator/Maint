@@ -9,6 +9,7 @@ pub mod driver_grant;
 pub(crate) mod driver_id;
 pub mod driver_loop;
 pub mod driver_ports;
+pub mod hw_inventory_snapshot;
 pub mod inputdrv_shm;
 pub mod nvme;
 pub mod passthrough_abi;

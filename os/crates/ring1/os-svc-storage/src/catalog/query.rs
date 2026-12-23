@@ -6,8 +6,8 @@
 use os_abi::constants::ABI_PAGE_BYTES;
 use os_abi::idl::{IdlCell, IdlColumnDesc, IdlResultTable};
 
-use crate::storage_pool::NativeStoragePool;
-use crate::storage_types::{BlockMediaProfileId, PhysicalDevice, PoolCapacitySummary};
+use crate::pool::asymmetric_pool::NativeStoragePool;
+use crate::pool::types::{BlockMediaProfileId, PhysicalDevice, PoolCapacitySummary};
 
 /// Structured storage growth attribution record for time-window auditing (`storage.growth`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

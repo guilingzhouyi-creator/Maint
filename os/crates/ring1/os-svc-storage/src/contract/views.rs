@@ -4,8 +4,8 @@
 use os_abi::error::KernelErrorCode;
 use os_abi::native_bus::{ObjectId, ObjectVersion};
 
-use crate::storage_contract::StoragePurposeCap;
-use crate::storage_pool::{
+use crate::contract::purpose::StoragePurposeCap;
+use crate::pool::asymmetric_pool::{
     BlockMediaProfileId, LogicalObjectRecord, NativeStoragePool, PoolCapacitySummary,
     ReconnectReport, StorageClass, StorageCommitSpec,
 };

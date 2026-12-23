@@ -13,6 +13,6 @@ pub use hhdm_walk::{
     discover_acpi_tables, discover_acpi_tables_hhdm,
 };
 pub use tables::{
-    DmarDrhdUnit, DmarInfo, MadtInfo, McfgSegment, SratCpuAffinity, SratInfo, SratMemAffinity,
-    parse_dmar, parse_madt, parse_mcfg, parse_srat,
+    DmarDeviceScope, DmarDrhdUnit, DmarInfo, MadtInfo, McfgSegment, SratCpuAffinity, SratInfo,
+    SratMemAffinity, parse_dmar, parse_madt, parse_mcfg, parse_srat,
 };

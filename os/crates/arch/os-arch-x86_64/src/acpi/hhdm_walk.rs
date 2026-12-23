@@ -11,7 +11,7 @@ use os_abi::constants::{
 };
 
 use super::firmware::{FadtInfo, HpetInfo, parse_fadt, parse_hpet};
-use super::tables::{DmarDrhdUnit, DmarInfo, McfgSegment, parse_dmar, parse_madt, parse_mcfg};
+use super::tables::{DmarInfo, McfgSegment, parse_dmar, parse_madt, parse_mcfg};
 
 const MAX_ACPI_TABLE_BYTES: usize = 4096;
 const MAX_XSDT_BYTES: usize = 1024;
@@ -304,34 +304,10 @@ fn parse_boot_sdt_inplace(report: &mut AcpiDiscoveryReport, raw: &[u8]) {
             off += 16;
         }
         true
-    } else if sig == *ACPI_SIG_DMAR && raw.len() >= ACPI_SDT_HEADER_BYTES + 12 {
-        let mut dmar = DmarInfo {
-            host_addr_width_bits: raw[ACPI_SDT_HEADER_BYTES].saturating_add(1),
-            flags: raw[ACPI_SDT_HEADER_BYTES + 1],
-            units: [DmarDrhdUnit::default(); 8],
-            unit_count: 0,
+    } else if sig == *ACPI_SIG_DMAR {
+        let Ok(dmar) = parse_dmar(raw) else {
+            return;
         };
-        let mut off = ACPI_SDT_HEADER_BYTES + 12;
-        while off + 4 <= raw.len() {
-            let ty = read_u16_le(raw, off);
-            let rl = usize::from(read_u16_le(raw, off + 2));
-            if rl < 4 || off + rl > raw.len() {
-                return;
-            }
-            if ty == 0 && rl >= 16 && dmar.unit_count < 8 {
-                let reg = read_u64_le(raw, off + 8);
-                if reg == 0 || !reg.is_multiple_of(4096) {
-                    return;
-                }
-                dmar.units[dmar.unit_count] = DmarDrhdUnit {
-                    flags: raw[off + 4],
-                    segment: read_u16_le(raw, off + 6),
-                    register_base_phys: reg,
-                };
-                dmar.unit_count += 1;
-            }
-            off += rl;
-        }
         report.dmar_present = true;
         report.dmar_info = Some(dmar);
         true
