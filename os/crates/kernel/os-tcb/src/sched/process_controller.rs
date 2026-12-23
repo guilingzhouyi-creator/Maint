@@ -14,6 +14,10 @@ use os_abi::proc_snapshot::{
     KernelProcessTableSnapshot, PROC_SNAPSHOT_MAX_ENTRIES, ProcessSnapshotEntry,
     ProcessSnapshotState,
 };
+use os_abi::procmgr_abi::ProcExitNotify;
+
+pub use super::process_lifecycle::{ProcessSlotCold, default_slot_label, realm_to_ring};
+use super::process_lifecycle::{SlotExitLatch, is_user_workload_realm};
 
 /// Canonical fixed CPL3 boot slot indices shared across Ring 0 and Ring 1.
 pub const MAX_PROCESS_SLOTS: usize = 8;
@@ -67,55 +71,6 @@ impl ProcessSlotHot {
     };
 }
 
-/// Cold boot/reset metadata read only on `install_slot`, fault reset, and process snapshots.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProcessSlotCold {
-    pub entry_vaddr: u64,
-    pub stack_top_vaddr: u64,
-    pub shm_portal_vaddr: u64,
-    pub committed_pages: u32,
-    pub quota_pages: u32,
-    pub fault_count: u16,
-    pub name_len: u8,
-    pub name: [u8; 24],
-}
-
-impl ProcessSlotCold {
-    pub const EMPTY: Self = Self {
-        entry_vaddr: 0,
-        stack_top_vaddr: 0,
-        shm_portal_vaddr: 0,
-        committed_pages: 0,
-        quota_pages: 0,
-        fault_count: 0,
-        name_len: 0,
-        name: [0; 24],
-    };
-}
-
-#[inline]
-#[must_use]
-pub const fn realm_to_ring(realm: u8) -> u8 {
-    match ProcessRealm::from_u8(realm) {
-        Some(ProcessRealm::GovernanceControl | ProcessRealm::SystemDaemon) => 1,
-        Some(ProcessRealm::DriverHost) => 3,
-        _ => 2,
-    }
-}
-
-#[must_use]
-pub const fn default_slot_label(slot_idx: usize, ring: u8) -> &'static [u8] {
-    match slot_idx {
-        SLOT_SYSD => b"SYSD.ELF",
-        SLOT_CONSOLE => b"CONSOLE.ELF",
-        SLOT_BLKDRV => b"BLKDRV.ELF",
-        SLOT_EXPLORER => b"EXPLORER.ELF",
-        SLOT_INPUTDRV => b"INPUTDRV.ELF",
-        _ if ring == 3 => b"DRV.ELF",
-        _ => b"USERAPP.ELF",
-    }
-}
-
 /// Arch-neutral zero-heap CPL3 process-slot controller (`new_zero()` safe for `.bss`).
 #[derive(Debug, Clone)]
 pub struct ProcessSlotController<const SLOTS: usize = MAX_PROCESS_SLOTS> {
@@ -128,6 +83,7 @@ pub struct ProcessSlotController<const SLOTS: usize = MAX_PROCESS_SLOTS> {
     pub voluntary_yields: u64,
     pub hot: [ProcessSlotHot; SLOTS],
     pub cold: [ProcessSlotCold; SLOTS],
+    pub exit_latch: SlotExitLatch<SLOTS>,
 }
 
 impl<const SLOTS: usize> Default for ProcessSlotController<SLOTS> {
@@ -150,6 +106,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
             voluntary_yields: 0,
             hot: [ProcessSlotHot::EMPTY; SLOTS],
             cold: [ProcessSlotCold::EMPTY; SLOTS],
+            exit_latch: SlotExitLatch::new_zero(),
         }
     }
 
@@ -159,6 +116,48 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         self.hot.get(slot_idx).is_some_and(|slot| {
             slot.root_table_phys != 0 && slot.realm == ProcessRealm::UserSession as u8
         })
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_user_workload_slot(&self, slot_idx: usize) -> bool {
+        self.hot
+            .get(slot_idx)
+            .is_some_and(|slot| slot.root_table_phys != 0 && is_user_workload_realm(slot.realm))
+    }
+
+    pub fn latch_slot_exit_flag(
+        &mut self,
+        slot_idx: usize,
+        pid: u16,
+        domain_id: u32,
+        reason_code: u16,
+        exit_code: i32,
+        tick: u64,
+    ) -> bool {
+        self.exit_latch
+            .latch_exit_flag(slot_idx, pid, domain_id, reason_code, exit_code, tick)
+    }
+
+    pub fn latch_slot_exit(
+        &mut self,
+        slot_idx: usize,
+        pid: u16,
+        domain_id: u32,
+        reason_code: u16,
+        exit_code: i32,
+        tick: u64,
+    ) -> Option<ProcExitNotify> {
+        self.exit_latch
+            .latch_exit(slot_idx, pid, domain_id, reason_code, exit_code, tick)
+    }
+
+    #[inline]
+    #[must_use]
+    fn is_workload_runnable(&self, slot_idx: usize) -> bool {
+        self.is_user_workload_slot(slot_idx)
+            && self.hot[slot_idx].state == ProcessSlotState::Runnable
+            && !self.exit_latch.has_pending_exit(slot_idx)
     }
 
     #[inline]
@@ -178,7 +177,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         default_realm: ProcessRealm,
         initial_state: ProcessSlotState,
     ) -> bool {
-        if slot_idx >= SLOTS {
+        if slot_idx >= SLOTS || self.exit_latch.arm_slot_generation(slot_idx).is_none() {
             return false;
         }
         let realm = ProcessRealm::from_u8(desc.realm).unwrap_or(default_realm);
@@ -266,10 +265,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
     pub fn pick_next_eevdf_user_slot(&self, exclude_slot: usize) -> Option<usize> {
         let mut best: Option<(usize, u64)> = None;
         for slot_idx in 1..SLOTS {
-            if slot_idx == exclude_slot
-                || !self.is_user_session_slot(slot_idx)
-                || self.hot[slot_idx].state != ProcessSlotState::Runnable
-            {
+            if slot_idx == exclude_slot || !self.is_workload_runnable(slot_idx) {
                 continue;
             }
             let candidate_vtime = self.hot[slot_idx].vtime_ticks;
@@ -289,21 +285,20 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         best.map(|(slot_idx, _)| slot_idx)
     }
 
-    /// Resolve which runnable Ring 2 user slot Ring 1's `UserWaitNotify(hint_slot)` resumes.
+    /// Resolve which runnable user/service workload slot `UserWaitNotify(hint_slot)` resumes.
+    /// Returns `None` when zero eligible slots exist (never silently falls back to dead `SLOT_CONSOLE`).
     #[must_use]
-    pub fn resolve_resume_user_slot(&self, hint_slot: usize) -> usize {
-        if hint_slot > 0
-            && self.is_user_session_slot(hint_slot)
-            && self.hot[hint_slot].state == ProcessSlotState::Runnable
-        {
-            return hint_slot;
+    pub fn resolve_resume_user_slot(&self, hint_slot: usize) -> Option<usize> {
+        if hint_slot > 0 && self.is_workload_runnable(hint_slot) {
+            return Some(hint_slot);
         }
-        if self.is_user_session_slot(self.focused_user_slot)
-            && self.hot[self.focused_user_slot].state == ProcessSlotState::Runnable
+        let focused = self.focused_user_slot;
+        if self.is_workload_runnable(focused)
+            && self.hot[focused].realm == ProcessRealm::UserSession as u8
         {
-            return self.focused_user_slot;
+            return Some(focused);
         }
-        SLOT_CONSOLE
+        self.pick_next_eevdf_user_slot(SLOT_SYSD)
     }
 
     /// Advance active slot virtual runtime and record target slot activation.
@@ -380,7 +375,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
         let mut st_packed = 1u64 << ((ProcessSnapshotState::Running as u32) * 8);
         let mut slot_idx = 0usize;
         while slot_idx < SLOTS && count < PROC_SNAPSHOT_MAX_ENTRIES {
-            let hot = self.hot[slot_idx];
+            let hot = &self.hot[slot_idx];
             if hot.root_table_phys != 0 && hot.state != ProcessSlotState::Empty {
                 let is_blk = slot_idx != self.active_slot
                     && ((waitset_blocked_mask >> (slot_idx & 63)) & 1) != 0;
@@ -403,7 +398,7 @@ impl<const SLOTS: usize> ProcessSlotController<SLOTS> {
                     ProcessSlotState::Empty => ProcessSnapshotState::Empty as u8,
                 };
                 st_packed += 1u64 << (u32::from(st_u8) * 8);
-                let cold = self.cold[slot_idx];
+                let cold = &self.cold[slot_idx];
                 row.pid = hot.pid;
                 row.asid = hot.asid;
                 row.domain_id = hot.domain_id as u16;

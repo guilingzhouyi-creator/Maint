@@ -11,6 +11,7 @@ pub mod job_tree;
 pub mod kernel_tick;
 pub mod process;
 pub mod process_controller;
+pub mod process_lifecycle;
 pub mod runqueue;
 pub mod smp_steal;
 pub mod thread_arena;
@@ -40,6 +41,9 @@ pub use process_controller::{
     MAX_PROCESS_SLOTS, ProcessSlotCold, ProcessSlotController, ProcessSlotHot, ProcessSlotState,
     SLOT_BLKDRV, SLOT_CONSOLE, SLOT_EXPLORER, SLOT_INPUTDRV, SLOT_SYSD, default_slot_label,
     realm_to_ring,
+};
+pub use process_lifecycle::{
+    EMPTY_PROC_EXIT_NOTIFY, SlotExitLatch, is_user_workload_realm, validate_cpl3_caller_realm,
 };
 pub use runqueue::{MAX_PRIORITY, NO_TCB, PerCpuRunQueue, RefillEntry, RefillQueue};
 pub use thread_arena::{ColdTcbMeta, HotTcbState, ThreadArena};

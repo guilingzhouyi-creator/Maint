@@ -66,6 +66,27 @@ impl SurfaceLease {
     }
 }
 
+#[inline(never)]
+fn push_clipped_strip(
+    dst: &mut [DirtyRect; 16],
+    next_n: &mut usize,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+) {
+    let idx = *next_n;
+    if w != 0 && h != 0 && idx < 16 {
+        dst[idx] = DirtyRect {
+            x: x as u16,
+            y: y as u16,
+            width: w as u16,
+            height: h as u16,
+        };
+        *next_n = idx + 1;
+    }
+}
+
 /// Clip `raw` against framebuffer bounds, `lease.clip_rect`, and all active higher-Z occluders.
 /// Writes non-overlapping visible strips into `out` and returns exact strip count (`0..=out.len()`).
 #[inline(never)]
@@ -85,17 +106,14 @@ pub fn clip_rect_against_lease(
     }
     let occ_n = usize::from(lease.occluder_count).min(SURFACE_LEASE_MAX_OCCLUDERS);
     if occ_n == 0 {
-        if let Some(first) = out.first_mut() {
-            *first = base;
-            return 1;
-        }
-        return 0;
+        out[0] = base;
+        return 1;
     }
     let mut bufs = [[DirtyRect::default(); 16]; 2];
     let mut active_buf = 0usize;
     bufs[0][0] = base;
     let mut cur_n = 1usize;
-    for occ in lease.occluders.iter().take(occ_n) {
+    for occ in &lease.occluders[..occ_n] {
         if occ.is_empty() {
             continue;
         }
@@ -103,15 +121,51 @@ pub fn clip_rect_against_lease(
         let mut next_n = 0usize;
         let mut rect_idx = 0usize;
         while rect_idx < cur_n {
-            let rect = bufs[active_buf][rect_idx];
-            let (strips, sn) = rect.subtract_occluder(*occ);
-            let mut strip_idx = 0usize;
-            while strip_idx < sn {
-                if next_n < 16 {
-                    bufs[next_buf][next_n] = strips[strip_idx];
-                    next_n += 1;
-                }
-                strip_idx += 1;
+            let r = bufs[active_buf][rect_idx & 15];
+            let inter = r.intersect(*occ);
+            let dst_buf = &mut bufs[next_buf];
+            if inter.is_empty() {
+                push_clipped_strip(
+                    dst_buf,
+                    &mut next_n,
+                    r.x as u32,
+                    r.y as u32,
+                    r.width as u32,
+                    r.height as u32,
+                );
+            } else {
+                let (sx0, sy0, sx1, sy1) = (r.x as u32, r.y as u32, r.right(), r.bottom());
+                let (ix0, inter_y0, ix1, inter_y1) = (
+                    inter.x as u32,
+                    inter.y as u32,
+                    inter.right(),
+                    inter.bottom(),
+                );
+                push_clipped_strip(dst_buf, &mut next_n, sx0, sy0, sx1 - sx0, inter_y0 - sy0);
+                push_clipped_strip(
+                    dst_buf,
+                    &mut next_n,
+                    sx0,
+                    inter_y1,
+                    sx1 - sx0,
+                    sy1 - inter_y1,
+                );
+                push_clipped_strip(
+                    dst_buf,
+                    &mut next_n,
+                    sx0,
+                    inter_y0,
+                    ix0 - sx0,
+                    inter_y1 - inter_y0,
+                );
+                push_clipped_strip(
+                    dst_buf,
+                    &mut next_n,
+                    ix1,
+                    inter_y0,
+                    sx1 - ix1,
+                    inter_y1 - inter_y0,
+                );
             }
             rect_idx += 1;
         }
@@ -124,7 +178,7 @@ pub fn clip_rect_against_lease(
     let n = cur_n.min(out.len());
     let mut out_idx = 0usize;
     while out_idx < n {
-        out[out_idx] = bufs[active_buf][out_idx];
+        out[out_idx] = bufs[active_buf][out_idx & 15];
         out_idx += 1;
     }
     n

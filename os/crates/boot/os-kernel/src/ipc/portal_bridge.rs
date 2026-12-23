@@ -20,9 +20,7 @@ use os_abi::constants::{
 use os_abi::display_abi::BootFramebufferDesc;
 use os_abi::operation_abi::{AuthenticatedPeer, ProcessRealm, TerminalLifecycleAnchor};
 use os_abi::upcall_abi::KernelUpcallKind;
-use os_tcb::ipc::{
-    ChannelPinSpec, IpcLeaseTable, PinnedChannelTable, TerminalLifecycleAnchorTable,
-};
+use os_tcb::ipc::{ChannelPinSpec, PinnedChannelTable, TerminalLifecycleAnchorTable};
 
 use crate::drivers::input_decode::{InputDecoderState, pump_shm_input_events};
 use crate::ipc::shm_io::{
@@ -46,7 +44,6 @@ struct ConsoleBridgeState {
     active_proc_gen: u32,
     decoder: InputDecoderState,
     channels: PinnedChannelTable<4>,
-    leases: IpcLeaseTable<1>,
     anchors: TerminalLifecycleAnchorTable<4>,
     surface_leases: [SurfaceLease; SURFACE_LEASE_SYNC_MAX_SLOTS],
     surface_lease_count: u8,
@@ -304,6 +301,11 @@ fn push_domain_upcall(
 pub fn record_driver_fault(dom: u32, pid: u16, vec: u32) {
     push_domain_upcall(KernelUpcallKind::DomainFault, dom, pid, vec);
 }
+/// Publish an isolated user/service process exit into the lock-free SHM `UpcallRing` for Ring 1.
+#[inline]
+pub fn record_proc_exited(dom: u32, pid: u16, reason: u32) {
+    push_domain_upcall(KernelUpcallKind::ProcExited, dom, pid, reason);
+}
 /// Publish a Ring 2 privilege escalation block into the lock-free SHM `UpcallRing` for Ring 1.
 #[inline]
 pub fn record_security_violation(dom: u32, pid: u16, op: u32) {
@@ -317,20 +319,16 @@ pub fn teardown_ring2_terminal(pid: u16) -> bool {
     };
     let ok = st
         .anchors
-        .teardown_terminal_anchor(pid, st.active_proc_gen, &mut st.channels, &mut st.leases)
-        .is_ok();
+        .teardown_terminal_channels(pid, st.active_proc_gen, &mut st.channels);
     for l in &mut st.surface_leases {
         if l.owner_pid == pid {
-            *l = SurfaceLease::EMPTY;
+            l.active = 0;
+            l.owner_pid = 0;
         }
     }
     st.active_channel_id = 0;
     st.active_proc_gen = st.active_proc_gen.saturating_add(1);
     ok
-}
-/// Returns `true` iff Ring 1's Domain B `UpcallRing` has pending kernel-published events.
-pub fn has_pending_ring1_upcalls() -> bool {
-    bridge_ref().is_some_and(|st| has_pending_upcalls(st.facts.portal_hhdm_va))
 }
 #[inline(always)]
 fn lease_sync_slot(portal_hhdm_va: u64) -> &'static SurfaceLeaseSyncSlot {
@@ -338,11 +336,13 @@ fn lease_sync_slot(portal_hhdm_va: u64) -> &'static SurfaceLeaseSyncSlot {
     // SAFETY: Domain B Page 1 (`6144..6400`, R2 UNMAPPED) holds `SurfaceLeaseSyncSlot` under HHDM.
     unsafe { &*(va as *const SurfaceLeaseSyncSlot) }
 }
-/// True iff Ring 1's Domain B slot marks Layer 2 Trusted Approval modal active (0 Ring 2 reads).
-#[inline]
-pub fn is_trusted_modal_active() -> bool {
-    bridge_ref()
-        .is_some_and(|st| lease_sync_slot(st.facts.portal_hhdm_va).is_trusted_modal_active())
+/// True iff Domain B `UpcallRing` has pending kernel events or Layer 2 Trusted Modal is active.
+#[inline(never)]
+pub fn has_pending_ring1_upcall_or_modal() -> bool {
+    bridge_ref().is_some_and(|st| {
+        let va = st.facts.portal_hhdm_va;
+        has_pending_upcalls(va) || lease_sync_slot(va).is_trusted_modal_active()
+    })
 }
 /// True iff Ring 1's watchdog confirmed Ring 2 acknowledged a forced rerender epoch (Domain B).
 #[inline]

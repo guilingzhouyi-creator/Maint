@@ -160,7 +160,7 @@ fn process_slot_controller_schedules_eevdf_cycles_focus_and_publishes_snapshot()
 
     assert!(procs.set_focused_user_slot(SLOT_CONSOLE));
     assert_eq!(procs.cycle_focused_user_slot(), Some(SLOT_EXPLORER));
-    assert_eq!(procs.resolve_resume_user_slot(0), SLOT_EXPLORER);
+    assert_eq!(procs.resolve_resume_user_slot(0), Some(SLOT_EXPLORER));
 
     // Advance CONSOLE vtime so EEVDF strictly prefers lower-vtime EXPLORER
     procs.hot[SLOT_CONSOLE].vtime_ticks = 10;

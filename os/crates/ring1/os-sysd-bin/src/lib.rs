@@ -282,12 +282,9 @@ fn run_sysd_loop(
         }
 
         if wake == SYSD_WAKE_RING2_EXITED || wake == SYSD_WAKE_RING2_FAULTED {
-            let _ = state.volumes.teardown_session_mounts(hdr.session_id.max(1));
-            let _ = state.approvals.expire_for_session(hdr.session_id.max(1));
-            let _ = state
-                .receipts
-                .expire_pending_for_principal(hdr.session_id.max(1), now_tick);
+            state.on_ring2_instance_terminated(portal);
             if selfcheck_mode && wake == SYSD_WAKE_RING2_EXITED {
+                state.teardown_explicit_session_logout(hdr.session_id.max(1), now_tick);
                 sys_exit_console(KERN_USER_EXIT_SELFCHECK_OK);
             }
             continue;

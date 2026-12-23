@@ -270,7 +270,8 @@ impl<const CAP: usize> PinnedChannelTable<CAP> {
         for i in self.active.iter() {
             if self.slots[i].client_pid == pid && self.slots[i].client_proc_gen == proc_gen {
                 self.active.clear(i);
-                self.slots[i] = PinnedChannelEntry::empty();
+                self.slots[i].active = false;
+                self.slots[i].channel_id = 0;
                 revoked += 1;
             }
         }
@@ -372,6 +373,29 @@ impl<const CAP: usize> TerminalLifecycleAnchorTable<CAP> {
         self.active_mask |= 1u32 << slot;
         self.anchors[slot] = anchor;
         Ok(slot)
+    }
+
+    /// Compact teardown predicate for Ring 0 callers with pinned channels (zero 40 B report copy).
+    #[cold]
+    pub fn teardown_terminal_channels<const CH: usize>(
+        &mut self,
+        pid: u16,
+        proc_gen: u32,
+        channels: &mut PinnedChannelTable<CH>,
+    ) -> bool {
+        let mut scan = self.active_mask;
+        while scan != 0 {
+            let i = scan.trailing_zeros() as usize;
+            scan &= scan - 1;
+            let a = &self.anchors[i];
+            if a.pid == pid && a.proc_gen == proc_gen {
+                self.active_mask &= !(1u32 << i);
+                self.anchors[i].active = 0;
+                let _ = channels.revoke_by_process(pid, proc_gen);
+                return true;
+            }
+        }
+        false
     }
 
     /// Atomically tear down a Ring 2 terminal anchor, revoking all its pinned channels & IPC leases.

@@ -10,11 +10,11 @@
 use core::ops::{Deref, DerefMut};
 
 use os_abi::compositor_abi::InitUserProcessDesc;
-use os_abi::constants::KERN_USER_RFLAGS_IRQ_ENABLED;
+use os_abi::constants::{KERN_TAG_KERNEL_RING2_ESCALATION_BLOCKED, KERN_USER_RFLAGS_IRQ_ENABLED};
 use os_abi::operation_abi::ProcessRealm;
 use os_arch_x86_64::cpu::{PerCpuArea, USER_CS_SEL, USER_DS_SEL, write_cr3_with_pcid};
 use os_arch_x86_64::mm::pcid::{INVPCID_TYPE_SINGLE_CTX, invpcid_hw};
-use os_arch_x86_64::trap::{TRAP_VECTOR_SYSCALL_SWITCH, TrapFrame};
+use os_arch_x86_64::trap::{TRAP_VECTOR_SYSCALL_SWITCH, TrapFrame, signal_cpl3_selftest_complete};
 use os_tcb::sched::{
     MAX_PROCESS_SLOTS, ProcessSlotCold, ProcessSlotController, ProcessSlotHot, ProcessSlotState,
 };
@@ -157,4 +157,31 @@ pub fn stamp_percpu_slot(percpu: &mut PerCpuArea, slot: &ProcessSlotHot) {
     percpu.active_pid = slot.pid;
     percpu.active_realm = slot.realm;
     percpu.active_domain_id = slot.domain_id;
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn exit_to_kernel_start(k_pml4: u64, code: u64) {
+    // SAFETY: Restoring validated kernel higher-half PML4 at CPL0 and returning cleanly to `_start`.
+    unsafe {
+        write_cr3_with_pcid(k_pml4, 0, false);
+        signal_cpl3_selftest_complete(code);
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn reject_escalation(
+    st: &mut Cpl3ProcessTable<MAX_CPL3_SLOTS>,
+    frame: &mut TrapFrame,
+    caller_domain: u32,
+    caller_pid: u16,
+    op_code: u32,
+) {
+    crate::ipc::portal_bridge::record_security_violation(caller_domain, caller_pid, op_code);
+    if !st.logged_escalation_blocked {
+        st.logged_escalation_blocked = true;
+        crate::boot::arch_bringup::log_com1(KERN_TAG_KERNEL_RING2_ESCALATION_BLOCKED);
+    }
+    frame.rax = u64::MAX;
 }

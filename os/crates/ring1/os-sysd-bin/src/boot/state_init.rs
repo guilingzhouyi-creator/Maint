@@ -119,6 +119,25 @@ impl SysdRuntimeState {
         source_freshness: SourceFreshnessTracker::ZERO,
     };
 
+    /// Handle a single Ring 2 client instance exit/fault without wiping unrelated session mounts or receipts.
+    pub fn on_ring2_instance_terminated(&mut self, portal: &mut os_user_rt::Ring1PortalView) {
+        self.focus_gen = self.focus_gen.saturating_add(1);
+        let _ = os_user_rt::sys_input_focus_bump(self.focus_gen);
+        let _ = self
+            .compositor
+            .scene_mut()
+            .remove_layer(2, u32::from(os_abi::constants::DOMAIN_GOV));
+        self.publish_compositor_leases(portal, false);
+    }
+
+    /// Explicit session logout teardown: revokes session mounts, pending approvals, and pending receipts.
+    pub fn teardown_explicit_session_logout(&mut self, session_id: u32, now_tick: u64) {
+        let sid = session_id.max(1);
+        let _ = self.volumes.teardown_session_mounts(sid);
+        let _ = self.approvals.expire_for_session(sid);
+        let _ = self.receipts.expire_pending_for_principal(sid, now_tick);
+    }
+
     /// Refresh all Domain A snapshots with per-source validity tracking (`Live`/`Stale`/`Unavailable`).
     #[inline(never)]
     pub(crate) fn refresh_domain_a_snapshots(&mut self, r: &os_user_rt::Ring1PortalRegions<'_>) {
