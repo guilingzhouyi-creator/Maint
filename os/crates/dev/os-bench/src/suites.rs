@@ -587,6 +587,30 @@ pub fn collect_footprints() -> Vec<FootprintCheck> {
             max_bytes: None,
             exact_align: Some(32),
         },
+        FootprintCheck {
+            name: "CircuitBreakerCell",
+            actual_bytes: size_of::<os_abi::circuit_breaker::CircuitBreakerCell>(),
+            actual_align: align_of::<os_abi::circuit_breaker::CircuitBreakerCell>(),
+            exact_bytes: Some(64),
+            max_bytes: None,
+            exact_align: Some(64),
+        },
+        FootprintCheck {
+            name: "DriverTelemetrySnapshot",
+            actual_bytes: size_of::<os_drv_core::DriverTelemetrySnapshot>(),
+            actual_align: align_of::<os_drv_core::DriverTelemetrySnapshot>(),
+            exact_bytes: Some(64),
+            max_bytes: None,
+            exact_align: Some(64),
+        },
+        FootprintCheck {
+            name: "PagePoolController8x16",
+            actual_bytes: size_of::<os_tcb::mm::PagePoolController<8, 16>>(),
+            actual_align: align_of::<os_tcb::mm::PagePoolController<8, 16>>(),
+            exact_bytes: None,
+            max_bytes: Some(256),
+            exact_align: None,
+        },
     ]
 }
 
@@ -1599,6 +1623,7 @@ pub fn run_all_benchmarks() -> Result<Vec<MetricSample>, String> {
     crate::suites_pipeline_procmgr::append_unification_pipeline_benchmarks(&mut out)?;
     crate::suites_color_stream::append_color_stream_isolation_benchmarks(&mut out)?;
     crate::suites_arch_subsystems::append_arch_subsystem_benchmarks(&mut out)?;
+    crate::suites_controllers_sdk::append_controllers_sdk_benchmarks(&mut out)?;
 
     Ok(out)
 }

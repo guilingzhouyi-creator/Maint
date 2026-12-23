@@ -316,16 +316,19 @@ fn wait_ap_ack(expected: u32) -> bool {
 
 #[cold]
 fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64, arch: &mut X86_64Arch) -> bool {
-    let (Ok(f1), Ok(f2)) = (alloc_kernel_frame(), alloc_kernel_frame()) else {
+    let (Ok(frame_pre), Ok(frame_post)) = (alloc_kernel_frame(), alloc_kernel_frame()) else {
         return false;
     };
-    let rw = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE);
-    // SAFETY: `f1` and `f2` are freshly allocated WB-RAM frames accessed via HHDM.
+    let rw_perms = PagePerms(KERN_PAGE_PERM_READ | KERN_PAGE_PERM_WRITE);
+    // SAFETY: `frame_pre` and `frame_post` are freshly allocated WB-RAM frames accessed via HHDM.
     unsafe {
-        core::ptr::write_volatile(hhdm.wrapping_add(f1.0) as *mut u64, TLB_SENTINEL_PRE);
-        core::ptr::write_volatile(hhdm.wrapping_add(f2.0) as *mut u64, TLB_SENTINEL_POST);
+        core::ptr::write_volatile(hhdm.wrapping_add(frame_pre.0) as *mut u64, TLB_SENTINEL_PRE);
+        core::ptr::write_volatile(
+            hhdm.wrapping_add(frame_post.0) as *mut u64,
+            TLB_SENTINEL_POST,
+        );
     }
-    if !map_kpage(hhdm, kernel_pml4, SMP_TLB_PROBE_VA, f1, rw) {
+    if !map_kpage(hhdm, kernel_pml4, SMP_TLB_PROBE_VA, frame_pre, rw_perms) {
         return false;
     }
     SMP_PHASE.store(PHASE_LOAD_TLB, Ordering::Release);
@@ -336,7 +339,7 @@ fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64, arch: &mut X86_64
     if wait_ap_ack(PHASE_LOAD_TLB)
         && AP_TLB_PRE_VAL.load(Ordering::Acquire) == TLB_SENTINEL_PRE
         && unmap_4k_page(hhdm, kernel_pml4, SMP_TLB_PROBE_VA)
-        && map_kpage(hhdm, kernel_pml4, SMP_TLB_PROBE_VA, f2, rw)
+        && map_kpage(hhdm, kernel_pml4, SMP_TLB_PROBE_VA, frame_post, rw_perms)
     {
         TLB_TARGET_VA.store(SMP_TLB_PROBE_VA, Ordering::Release);
         let flush_ok = shootdown_probe_va(arch, active);

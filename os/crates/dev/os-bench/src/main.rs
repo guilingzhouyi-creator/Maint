@@ -11,6 +11,7 @@ mod suites_arch_subsystems;
 mod suites_color_stream;
 mod suites_compositor_sched;
 mod suites_control_plane;
+mod suites_controllers_sdk;
 mod suites_drivers;
 mod suites_idl_alloc;
 mod suites_mm_preauth;

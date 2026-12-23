@@ -14,7 +14,7 @@
 //! 11. `OS_DRIVER_TIER_ISOLATION`
 //! 12. `OS_NO_SCATTERED_DOMAIN_OR_ACPI_STRINGS`
 //! 13. `OS_NO_DUPLICATE_UTIL_OR_MODULO_RING`
-//! 14. `OS_BASELINE_CONTRACT` (Schema v2: >= 107 metrics, >= 39 footprints, >= 8 binaries, 0-alloc invariant)
+//! 14. `OS_BASELINE_CONTRACT` (Schema v2: >= 115 metrics, >= 42 footprints, >= 8 binaries, 0-alloc invariant)
 //! 15. `OS_USER_ALLOC_ISOLATION` (CPL3 `os-alloc`/`os-user-rt` isolated from Ring 0/drivers/Ring 1 libs; audited unsafe budgets)
 //! 16. `OS_IDL_SSOT_NO_HARDCODED_COMMANDS` (`os-console` zero hardcoded `COMMAND_SPECS`)
 //! 17. `OS_ARCH_NO_RAW_MSR_OR_PORT_LITERALS` (MSR/PIC/PS2 hex literals centralized in `cpu/msr.rs`/`cpu/syscall.rs`)

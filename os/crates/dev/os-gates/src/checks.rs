@@ -119,20 +119,20 @@ fn check_os_baseline_invariants(os_root: &Path, out: &mut Vec<GateViolation>) {
             message: format!("Expected baseline schemaVersion >= 2, found {schema_ver}."),
         });
     }
-    if metric_count < 107 {
+    if metric_count < 115 {
         out.push(GateViolation {
             code: "OS_BASELINE_CONTRACT",
             file: "benches/baseline.json".to_owned(),
             line: 1,
-            message: format!("Expected >= 107 baseline metrics, found {metric_count}."),
+            message: format!("Expected >= 115 baseline metrics, found {metric_count}."),
         });
     }
-    if footprint_count < 39 {
+    if footprint_count < 42 {
         out.push(GateViolation {
             code: "OS_BASELINE_CONTRACT",
             file: "benches/baseline.json".to_owned(),
             line: 1,
-            message: format!("Expected >= 39 struct footprints, found {footprint_count}."),
+            message: format!("Expected >= 42 struct footprints, found {footprint_count}."),
         });
     }
     if binary_count < 8 {

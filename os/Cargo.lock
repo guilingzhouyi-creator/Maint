@@ -125,6 +125,7 @@ dependencies = [
  "os-console",
  "os-drv-accel",
  "os-drv-block",
+ "os-drv-core",
  "os-drv-display",
  "os-drv-input",
  "os-drv-platform",

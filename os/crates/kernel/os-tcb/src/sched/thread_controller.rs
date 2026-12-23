@@ -134,6 +134,9 @@ impl<const CPUS: usize, const MAX_THREADS: usize, const MAX_TCBS: usize>
         if tcb_idx == NO_TCB {
             return None;
         }
+        let _ = self
+            .arena
+            .transition_slot(usize::from(tcb_idx), ThreadState::Running);
         let remaining = self.run_queues[cpu_idx]
             .runnable_count()
             .min(u8::MAX as usize) as u8;
@@ -189,6 +192,8 @@ impl<const CPUS: usize, const MAX_THREADS: usize, const MAX_TCBS: usize>
                 )
                 .unwrap_or(0);
             let cpu_idx = usize::from(target_cpu).min(CPUS - 1);
+            let _ = self.waitset.take_ready(slot);
+            let _ = self.arena.transition_slot(slot, ThreadState::Ready);
             if self.run_queues[cpu_idx]
                 .enqueue(slot as u16, 16, affinity, 0)
                 .is_ok()

@@ -288,6 +288,14 @@ pub(crate) fn check_data_driver_isolation_and_dod(
             "crates/kernel/os-abi/src/process/sys_log.rs",
             "size_of::<AnomalyLogRecord>() == 96",
         ),
+        (
+            "crates/kernel/os-abi/src/sync/circuit_breaker.rs",
+            "size_of::<CircuitBreakerCell>() == 64",
+        ),
+        (
+            "crates/drivers/os-drv-core/src/host_engine.rs",
+            "size_of::<DriverTelemetrySnapshot>() == 64",
+        ),
     ];
     for (rel_file, lock_expr) in required_abi_locks {
         let p = os_root.join(rel_file);

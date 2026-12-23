@@ -48,63 +48,63 @@ pub fn scan_usable_mem(boot_info: &KernelBootInfo) -> (u64, u64, u64, u64) {
     let ptr = boot_info
         .hhdm_offset
         .wrapping_add(boot_info.mem_map_phys_addr) as *const MemoryMapEntry;
-    let (mut total, mut z_base, mut z_end, mut fb_base, mut fb_end) =
+    let (mut total_pages, mut primary_base, mut primary_end, mut fallback_base, mut fallback_end) =
         (0u64, 0u64, 0u64, 0u64, 0u64);
-    let (mut tramp_pref, mut tramp_fb) = (0u64, 0u64);
-    let page = ABI_PAGE_BYTES as u64;
+    let (mut tramp_preferred, mut tramp_fallback) = (0u64, 0u64);
+    let page_bytes = ABI_PAGE_BYTES as u64;
     for i in 0..count {
         // SAFETY: `os-boot-uefi` copied `count <= 64` validated entries into HHDM `mem_map_phys_addr`.
         let entry = unsafe { core::ptr::read_volatile(ptr.add(i)) };
         if entry.mem_type == KERN_MEM_TYPE_USABLE && entry.validate().is_ok() {
-            total = total.saturating_add(entry.len_bytes / page);
+            total_pages = total_pages.saturating_add(entry.len_bytes / page_bytes);
             let Some(raw_end) = entry.base_phys.checked_add(entry.len_bytes) else {
                 continue;
             };
-            let end = raw_end.min(HHDM_MAPPED_PHYS_LIMIT) & !(page - 1);
-            let low_end = raw_end.min(BOOT_LOW_MEM_TRAMPOLINE_LIMIT) & !(page - 1);
+            let aligned_end = raw_end.min(HHDM_MAPPED_PHYS_LIMIT) & !(page_bytes - 1);
+            let low_mem_end = raw_end.min(BOOT_LOW_MEM_TRAMPOLINE_LIMIT) & !(page_bytes - 1);
             let _ = pick_into(
-                &mut tramp_pref,
+                &mut tramp_preferred,
                 entry.base_phys,
-                low_end,
+                low_mem_end,
                 BOOT_AP_TRAMPOLINE_PREF_PHYS,
-                page,
+                page_bytes,
             );
             let _ = pick_into(
-                &mut tramp_fb,
+                &mut tramp_fallback,
                 entry.base_phys,
-                low_end,
+                low_mem_end,
                 BOOT_AP_TRAMPOLINE_FALLBACK_PHYS,
-                page,
+                page_bytes,
             );
             if pick_into(
-                &mut z_base,
+                &mut primary_base,
                 entry.base_phys,
-                end,
+                aligned_end,
                 BOOT_PRIMARY_ZONE_MIN_PHYS,
-                BOOT_MIN_USABLE_ZONE_PAGES * page,
+                BOOT_MIN_USABLE_ZONE_PAGES * page_bytes,
             ) {
-                z_end = end;
+                primary_end = aligned_end;
             }
             if pick_into(
-                &mut fb_base,
+                &mut fallback_base,
                 entry.base_phys,
-                end,
+                aligned_end,
                 BOOT_FALLBACK_ZONE_MIN_PHYS,
-                BOOT_MIN_USABLE_ZONE_PAGES * page,
+                BOOT_MIN_USABLE_ZONE_PAGES * page_bytes,
             ) {
-                fb_end = end;
+                fallback_end = aligned_end;
             }
         }
     }
-    let tramp = if tramp_pref != 0 {
-        tramp_pref
+    let trampoline_phys = if tramp_preferred != 0 {
+        tramp_preferred
     } else {
-        tramp_fb
+        tramp_fallback
     };
-    if z_base != 0 {
-        (total, z_base, z_end, tramp)
+    if primary_base != 0 {
+        (total_pages, primary_base, primary_end, trampoline_phys)
     } else {
-        (total, fb_base, fb_end, tramp)
+        (total_pages, fallback_base, fallback_end, trampoline_phys)
     }
 }
 
@@ -171,18 +171,19 @@ pub fn discover_platform_and_pcie(
                             max_fn = 8;
                         }
                         if (hdr_raw & 0x7F) == PCI_SPEC_HEADER_TYPE_BRIDGE {
-                            let bn = ecam_u32(&win, bus, dev, func, 0x18);
-                            let sec = ((bn >> 8) & 0xFF) as u8;
-                            let sub = ((bn >> 16) & 0xFF) as u8;
-                            if sec > bus && sec <= sub {
-                                let mut b = sec.max(seg.start_bus);
-                                let hi = sub.min(seg.end_bus);
-                                while b <= hi {
-                                    active_buses[usize::from(b >> 6)] |= 1u64 << (b & 63);
-                                    if b == u8::MAX {
+                            let bus_numbers = ecam_u32(&win, bus, dev, func, 0x18);
+                            let secondary_bus = ((bus_numbers >> 8) & 0xFF) as u8;
+                            let subordinate_bus = ((bus_numbers >> 16) & 0xFF) as u8;
+                            if secondary_bus > bus && secondary_bus <= subordinate_bus {
+                                let mut scan_bus = secondary_bus.max(seg.start_bus);
+                                let end_bus = subordinate_bus.min(seg.end_bus);
+                                while scan_bus <= end_bus {
+                                    active_buses[usize::from(scan_bus >> 6)] |=
+                                        1u64 << (scan_bus & 63);
+                                    if scan_bus == u8::MAX {
                                         break;
                                     }
-                                    b += 1;
+                                    scan_bus += 1;
                                 }
                             }
                         }

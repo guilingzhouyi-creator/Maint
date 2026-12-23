@@ -30,6 +30,7 @@ os-svc-governance.workspace = true
 os-svc-devmgr.workspace = true
 os-svc-storage.workspace = true
 os-svc-compositor.workspace = true
+os-drv-core.workspace = true
 os-drv-block.workspace = true
 os-drv-accel.workspace = true
 os-drv-platform.workspace = true
