@@ -39,8 +39,9 @@ wildcards = "deny"
 allow-wildcard-paths = true
 highlight = "all"
 skip = [
-    # windows-core 0.62 proc-macros pull syn 2.0 while serde/thiserror use syn 3.0
-    { crate = "syn", version = "=2.0.119", reason = "Required by windows-core 0.62 proc-macros while serde/thiserror use syn 3.0" },
+    # windows 0.101 uses windows-link 0.101 while libloading/tempfile/winreg/windows-sys 0.61 use windows-link 0.2.1.
+    # Dropping windows-core proc-macros eliminated the far heavier syn 2.0.119 duplicate (plus windows-implement/windows-interface).
+    { crate = "windows-link", version = "=0.2.1", reason = "Required by windows-sys 0.61 / libloading / tempfile / winreg while windows 0.101 uses windows-link 0.101" },
 ]
 deny = [
     { name = "openssl-sys", reason = "Use WinHTTP / native Windows TLS rather than OpenSSL C bindings" },

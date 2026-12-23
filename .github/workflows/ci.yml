@@ -78,7 +78,7 @@ jobs:
           cargo tree --locked -p maintd-sys --features mimalloc-alloc --edges normal | (! grep -E -q '(^| )(maint-protocol|maint-observe|maint-remediate|maint-sessions|rusqlite|rayon|zstd|ruzstd|blake3|regex|flate2|zlib-rs|parking_lot|tempfile|chrono) ')
           cargo tree --locked -p maint-ops --edges normal | (! grep -E -q '(^| )(maint-cli|maint-dev|parking_lot|ruzstd|tempfile|chrono) ')
           cargo tree --locked -p maint-cli --features mimalloc-alloc --edges normal | (! grep -E -q '(^| )(maint-dev|parking_lot|ruzstd|tempfile|chrono) ')
-          dup_crates="$(cargo tree -d --locked --edges normal --depth 0 --prefix none --format '{p}' | awk '{print $1}' | sort -u | grep -Ev '^syn$' || true)"
+          dup_crates="$(cargo tree -d --locked --edges normal --depth 0 --prefix none --format '{p}' | awk '{print $1}' | sort -u | grep -Ev '^windows-link$' || true)"
           if [ -n "$dup_crates" ]; then
             echo "::error::Unexpected duplicate crate versions in Cargo.lock: $dup_crates"
             exit 1

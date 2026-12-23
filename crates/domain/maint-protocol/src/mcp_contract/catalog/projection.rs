@@ -5,42 +5,69 @@ use super::{
     MCP_TOOL_CATALOG, McpToolCatalogEntry, McpToolProjection, control_ext_defs, tool_defs,
 };
 use crate::strings::ACCESS_TIER_READ_ONLY;
-use maint_core::json_val::mcp_ro_annotations;
-use serde::Serialize;
 use serde_json::{Map, Value};
+use std::sync::OnceLock;
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct McpMutAnnotations {
-    read_only_hint: bool,
-    destructive_hint: bool,
-    idempotent_hint: bool,
-    open_world_hint: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct McpToolMeta<'a> {
-    cluster: &'a str,
-    tier: &'a str,
-    min_profile: &'a str,
-    transports: &'a [&'a str],
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct McpToolExecution {
-    task_support: &'static str,
-}
-
-fn mcp_mut_annotations(destructive: bool, idempotent: bool) -> Value {
-    maint_core::to_json_value(McpMutAnnotations {
-        read_only_hint: false,
-        destructive_hint: destructive,
-        idempotent_hint: idempotent,
-        open_world_hint: false,
+fn cached_ro_annotations() -> Value {
+    static RO: OnceLock<Value> = OnceLock::new();
+    RO.get_or_init(|| {
+        let mut m = Map::with_capacity(4);
+        m.insert("readOnlyHint".to_owned(), Value::Bool(true));
+        m.insert("destructiveHint".to_owned(), Value::Bool(false));
+        m.insert("idempotentHint".to_owned(), Value::Bool(true));
+        m.insert("openWorldHint".to_owned(), Value::Bool(false));
+        Value::Object(m)
     })
-    .unwrap_or(Value::Null)
+    .clone()
+}
+
+fn cached_mut_annotations(destructive: bool, idempotent: bool) -> Value {
+    static MUT_DD: OnceLock<Value> = OnceLock::new();
+    static MUT_DI: OnceLock<Value> = OnceLock::new();
+    static MUT_ND: OnceLock<Value> = OnceLock::new();
+    static MUT_NI: OnceLock<Value> = OnceLock::new();
+    let build = |d: bool, i: bool| {
+        let mut m = Map::with_capacity(4);
+        m.insert("readOnlyHint".to_owned(), Value::Bool(false));
+        m.insert("destructiveHint".to_owned(), Value::Bool(d));
+        m.insert("idempotentHint".to_owned(), Value::Bool(i));
+        m.insert("openWorldHint".to_owned(), Value::Bool(false));
+        Value::Object(m)
+    };
+    match (destructive, idempotent) {
+        (true, true) => MUT_DD.get_or_init(|| build(true, true)).clone(),
+        (true, false) => MUT_DI.get_or_init(|| build(true, false)).clone(),
+        (false, true) => MUT_NI.get_or_init(|| build(false, true)).clone(),
+        (false, false) => MUT_ND.get_or_init(|| build(false, false)).clone(),
+    }
+}
+
+fn cached_task_execution_optional() -> Value {
+    static EXEC: OnceLock<Value> = OnceLock::new();
+    EXEC.get_or_init(|| {
+        let mut m = Map::with_capacity(1);
+        m.insert(
+            "taskSupport".to_owned(),
+            Value::String("optional".to_owned()),
+        );
+        Value::Object(m)
+    })
+    .clone()
+}
+
+fn build_tool_meta(cluster: &str, tier: &str, min_profile: &str, transports: &[&str]) -> Value {
+    let mut m = Map::with_capacity(4);
+    m.insert("cluster".to_owned(), Value::String(cluster.to_owned()));
+    m.insert("tier".to_owned(), Value::String(tier.to_owned()));
+    m.insert(
+        "minProfile".to_owned(),
+        Value::String(min_profile.to_owned()),
+    );
+    m.insert(
+        "transports".to_owned(),
+        tool_defs::str_enum_array(transports),
+    );
+    Value::Object(m)
 }
 
 fn assemble_tool_value(
@@ -70,27 +97,24 @@ fn assemble_tool_value(
     }
     obj.insert(
         "annotations".to_owned(),
-        mut_ann.map_or_else(mcp_ro_annotations, |(d, i)| mcp_mut_annotations(d, i)),
+        mut_ann.map_or_else(cached_ro_annotations, |(d, i)| cached_mut_annotations(d, i)),
     );
     let default_transports: &[&str] = if entry.http_open_bus {
         &["stdio", "http"]
     } else {
         &["stdio"]
     };
-    if let Ok(meta) = maint_core::to_json_value(McpToolMeta {
-        cluster: entry.cluster.as_str(),
-        tier: tier_override.unwrap_or(entry.tier),
-        min_profile: entry.min_profile,
-        transports: transports_override.unwrap_or(default_transports),
-    }) {
-        obj.insert("_meta".to_owned(), meta);
-    }
-    if task_support
-        && let Ok(exec) = maint_core::to_json_value(McpToolExecution {
-            task_support: "optional",
-        })
-    {
-        obj.insert("execution".to_owned(), exec);
+    obj.insert(
+        "_meta".to_owned(),
+        build_tool_meta(
+            entry.cluster.as_str(),
+            tier_override.unwrap_or(entry.tier),
+            entry.min_profile,
+            transports_override.unwrap_or(default_transports),
+        ),
+    );
+    if task_support {
+        obj.insert("execution".to_owned(), cached_task_execution_optional());
     }
     Value::Object(obj)
 }

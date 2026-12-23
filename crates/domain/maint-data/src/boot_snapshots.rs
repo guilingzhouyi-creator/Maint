@@ -376,7 +376,7 @@ pub fn save_boot_snapshot_entry(
                 }
             });
             if let Some(ent) = new_entry
-                && let Ok(parsed) = serde_json::from_value::<BootSnapshotRow>(ent.clone())
+                && let Ok(parsed) = BootSnapshotRow::deserialize(ent)
             {
                 insert_row(parsed);
             }
