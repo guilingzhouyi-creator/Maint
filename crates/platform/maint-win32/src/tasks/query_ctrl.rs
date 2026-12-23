@@ -95,10 +95,13 @@ fn resolve_task(svc: &ITaskService, task_path: &str) -> Result<IRegisteredTask> 
 fn extract_registered_task_info(t: &IRegisteredTask, read_xml: bool) -> Option<ScheduledTaskInfo> {
     // SAFETY: COM getters operate on valid `IRegisteredTask` interface pointer and release wrappers on Drop.
     unsafe {
-        let name = t.Name().map(|b| b.to_string()).unwrap_or_default();
+        let name = t
+            .Name()
+            .map(|b| b.display().to_string())
+            .unwrap_or_default();
         let uri = t
             .Path()
-            .map(|b| b.to_string())
+            .map(|b| b.display().to_string())
             .unwrap_or_else(|_| name.clone());
         if uri.is_empty() {
             return None;
@@ -128,7 +131,7 @@ fn extract_registered_task_info(t: &IRegisteredTask, read_xml: bool) -> Option<S
             t.Xml()
                 .ok()
                 .map(|b| {
-                    let xml = b.to_string();
+                    let xml = b.display().to_string();
                     (
                         extract_xml_tag_value(&xml, "Command"),
                         extract_xml_tag_value(&xml, "Arguments"),
@@ -185,7 +188,10 @@ fn collect_folder_tasks_filtered(
                 let idx = VARIANT::from(i);
                 if let Ok(sub) = subs.get_Item(&idx) {
                     if let Some(allowed_ms) = extra_ms_prefixes {
-                        let sub_path = sub.Path().map(|b| b.to_string()).unwrap_or_default();
+                        let sub_path = sub
+                            .Path()
+                            .map(|b| b.display().to_string())
+                            .unwrap_or_default();
                         if sub_path
                             .get(..10)
                             .is_some_and(|p| p.eq_ignore_ascii_case(r"\microsoft"))

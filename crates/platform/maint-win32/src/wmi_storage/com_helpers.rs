@@ -163,6 +163,7 @@ pub(super) fn get_prop_opt_i64(obj: &IWbemClassObject, name: &str) -> Option<i64
                 .Anonymous
                 .Anonymous
                 .bstrVal
+                .display()
                 .to_string()
                 .trim()
                 .parse::<i64>()
@@ -191,7 +192,7 @@ pub(super) fn read_prop_bstr_vec(obj: &IWbemClassObject, name: &str) -> Option<V
             return None;
         }
         if vt == VT_BSTR {
-            return Some(vec![inner.Anonymous.bstrVal.to_string()]);
+            return Some(vec![inner.Anonymous.bstrVal.display().to_string()]);
         }
         if vt.0 != (VT_ARRAY.0 | VT_BSTR.0) {
             return None;
@@ -234,7 +235,13 @@ fn bstr_or_empty(v: &VARIANT) -> String {
     // SAFETY: `VARIANT` union read guarded strictly by `vt == VT_BSTR` tag check.
     unsafe {
         if v.Anonymous.Anonymous.vt == VT_BSTR {
-            return v.Anonymous.Anonymous.Anonymous.bstrVal.to_string();
+            return v
+                .Anonymous
+                .Anonymous
+                .Anonymous
+                .bstrVal
+                .display()
+                .to_string();
         }
     }
     String::new()
@@ -261,6 +268,7 @@ fn i64_or_default(v: &VARIANT, default: i64) -> i64 {
                 .Anonymous
                 .Anonymous
                 .bstrVal
+                .display()
                 .to_string()
                 .parse::<i64>()
                 .unwrap_or(default)
