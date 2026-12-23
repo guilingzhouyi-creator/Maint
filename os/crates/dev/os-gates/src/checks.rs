@@ -201,6 +201,10 @@ fn is_allowed_dep_in_dag(tier: &str, pkg: &str, dep: &str) -> bool {
                 dep,
                 "os-abi" | "os-drv-input" | "os-user-rt" | "os-arch-x86_64"
             ),
+            "os-gpudrv-bin" => matches!(
+                dep,
+                "os-abi" | "os-drv-accel" | "os-user-rt" | "os-arch-x86_64"
+            ),
             _ => dep == "os-abi",
         },
         "boot" => matches!(dep, "os-abi" | "os-tcb" | "os-arch-x86_64"),

@@ -24,6 +24,7 @@ members = [
     "crates/drivers/os-drv-display",
     "crates/drivers/os-drv-input",
     "crates/drivers/os-inputdrv-bin",
+    "crates/drivers/os-gpudrv-bin",
     "crates/ring2/os-console",
     "crates/ring2/os-console-bin",
     "crates/ring2/os-explorer-bin",
@@ -147,6 +148,9 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.os-inputdrv-bin]
+opt-level = "z"
+
+[profile.release.package.os-gpudrv-bin]
 opt-level = "z"
 
 [profile.release-dev]

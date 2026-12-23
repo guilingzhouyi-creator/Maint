@@ -32,7 +32,7 @@ pub use display::{
 pub(crate) use driver::driver_id;
 pub use driver::{
     accel_grant, blkdrv_shm, block_abi, device_abi, dma_nvme, driver_grant, driver_loop,
-    driver_ports, hw_inventory_snapshot, inputdrv_shm, nvme, passthrough_abi,
+    driver_ports, gpudrv_shm, hw_inventory_snapshot, inputdrv_shm, nvme, passthrough_abi,
 };
 pub use idl::{catalog_view, typed_table_reply};
 pub use input::{input_abi, pointer_abi};
@@ -44,8 +44,8 @@ pub use ipc::{
 pub(crate) use process::init_proc_abi;
 pub use process::{
     addressing, arch_port, boot, boot_handoff, boot_info, cap_obj, fast_status, firmware_abi,
-    page_grant, proc_snapshot, procmgr_abi, rescue_diag, rescue_port, syscall_abi, thread_abi,
-    topology,
+    page_grant, proc_snapshot, procmgr_abi, pt_xray, rescue_diag, rescue_port, sys_log,
+    syscall_abi, thread_abi, topology,
 };
 pub use storage::storage_fs_abi;
 pub use sync::{
@@ -161,6 +161,14 @@ pub use error::KernelErrorCode;
 pub use fast_ipc::{FastIpcCapCall, FastIpcReply};
 pub use firmware_abi::{FirmwareNodeDesc, FirmwareNodeKind, FirmwareTablePort};
 pub use fixed_ring::FixedRing;
+pub use gpudrv_shm::{
+    GPUDRV_CMD_RING_SLOTS, GPUDRV_PORTAL_MAGIC, GPUDRV_SHM_BYTES, GPUDRV_STATE_QUARANTINED,
+    GPUDRV_STATE_READY, GPUDRV_STATE_TDR_RESET, GPUDRV_STATE_UNBOUND, GpuCommandDesc,
+    GpuEngineClass, VIRTIO_GPU_CMD_GET_DISPLAY_INFO, VIRTIO_GPU_CMD_RESOURCE_ATTACH_BACKING,
+    VIRTIO_GPU_CMD_RESOURCE_CREATE_2D, VIRTIO_GPU_CMD_RESOURCE_FLUSH,
+    VIRTIO_GPU_CMD_RESOURCE_UNREF, VIRTIO_GPU_CMD_SET_SCANOUT, VIRTIO_GPU_CMD_TRANSFER_TO_HOST_2D,
+    VIRTIO_GPU_RESP_OK_NODATA,
+};
 pub use hw_inventory_snapshot::{
     HW_INVENTORY_DEFAULT_MAX_DEVS, HardwareInventorySnapshot, stable_device_uid,
 };
@@ -227,6 +235,7 @@ pub use procmgr_abi::{
     DeviceAdmissionReq, DeviceAdmissionVerdict, DomainTeardownHookPort, HeartbeatFrame,
     KernelLoopTelemetry, ManagedUnitKind, ProcControlPort, ProcExitNotify, ProcSpawnRequest,
 };
+pub use pt_xray::{ABI_PT_XRAY_MAGIC, PageTableFaultSnapshot, VmaFaultVerdict, classify_pt_fault};
 pub use rescue_diag::{
     RESCUE_DIAG_RING_SLOTS, RESCUE_ERR_PAYLOAD_BYTES, RESCUE_FLAG_QUARANTINED,
     RESCUE_FLAG_RECOVERABLE, RESCUE_FLAG_RESTARTED, RescueDiagClass, RescueDiagnosticRecord,
@@ -255,6 +264,9 @@ pub use stream_abi::{
     STREAM_FLAG_PAGE_SCOPED, STREAM_FLAG_RECOVERED, STREAM_FLAG_RERENDER_EPOCH,
     STREAM_RING_DEFAULT_SLOTS, StreamBackpressureMode, StreamChunkHeader, StreamOriginBadge,
     StreamRenderHeartbeat,
+};
+pub use sys_log::{
+    ABI_ANOMALY_LOG_MAGIC, AnomalyLogRecord, DualLogStats, DualTierSystemLog, NormalLogEntry,
 };
 pub use syscall_abi::{
     ClosedSyscallOp, KERN_SYS_AUDIT_ACK, KERN_SYS_AUDIT_DRAIN, KERN_SYS_BUDGET_DERIVE,

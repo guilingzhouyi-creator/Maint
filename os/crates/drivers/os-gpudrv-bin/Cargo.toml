@@ -1,0 +1,16 @@
+[package]
+name = "os-gpudrv-bin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Isolated CPL3 VirtIO-GPU 2D & Multi-Engine PASID Accelerator Driver ELF64 (EFI/OS/GPUDRV.ELF, CR3 #6 / ASID=6)"
+
+[lints]
+workspace = true
+
+[dependencies]
+os-abi = { workspace = true, features = ["compact-crc"] }
+os-arch-x86_64 = { workspace = true }
+os-drv-accel = { workspace = true }
+os-user-rt = { workspace = true }

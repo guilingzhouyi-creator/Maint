@@ -267,6 +267,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "os-gpudrv-bin"
+version = "0.1.0"
+dependencies = [
+ "os-abi",
+ "os-arch-x86_64",
+ "os-drv-accel",
+ "os-user-rt",
+]
+
+[[package]]
 name = "os-idl-gen"
 version = "0.1.0"
 dependencies = [
@@ -322,6 +332,7 @@ name = "os-svc-compositor"
 version = "0.1.0"
 dependencies = [
  "os-abi",
+ "os-drv-accel",
  "os-gfx-raster",
 ]
 

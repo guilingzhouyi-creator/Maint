@@ -78,7 +78,7 @@ fn check_user_alloc_isolation(
                 for (line, dep, _) in parse_normal_deps(&raw) {
                     let allowed_cpl3_rt = matches!(
                         pkg.as_str(),
-                        "os-sysd-bin" | "os-blkdrv-bin" | "os-inputdrv-bin"
+                        "os-sysd-bin" | "os-blkdrv-bin" | "os-inputdrv-bin" | "os-gpudrv-bin"
                     ) && dep == "os-user-rt";
                     if (dep == "os-alloc" || dep == "os-user-rt") && !allowed_cpl3_rt {
                         out.push(GateViolation {

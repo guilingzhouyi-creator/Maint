@@ -3,6 +3,7 @@
 //! policy, and NVMe FDP Reclaim Unit Handle (RUH) lifetime segregation (`#![no_std]`, zero alloc).
 
 use os_abi::error::KernelErrorCode;
+use os_abi::ports::PurposeEnforcerPort;
 
 use crate::pool::types::StorageClass;
 
@@ -293,5 +294,26 @@ impl StoragePurposeCap {
             reclaimable: self.reclaimable_on_pressure,
             fdp_ruh_id: self.fdp_ruh_id,
         })
+    }
+}
+
+impl PurposeEnforcerPort for StoragePurposeCap {
+    fn authorize_write(
+        &self,
+        purpose_id: u16,
+        current_used_blocks: u64,
+        write_blocks: u64,
+        trusted_now_tick: u64,
+    ) -> Result<(u8, u64), KernelErrorCode> {
+        if purpose_id != self.purpose.0 {
+            return Err(KernelErrorCode::PermissionDenied);
+        }
+        let placed = self.validate_write(
+            self.allowed_class,
+            write_blocks,
+            current_used_blocks,
+            (trusted_now_tick > 0).then_some(trusted_now_tick),
+        )?;
+        Ok((placed.storage_class as u8, placed.ttl_expires_tick))
     }
 }

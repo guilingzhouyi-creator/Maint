@@ -119,6 +119,17 @@ pub const KERN_DRV_INPUT_STACK_TOP_VA: u64 =
 /// Dedicated 4 KiB SHM portal mapped ONLY into Ring 0/1 and `INPUTDRV.ELF` (unmapped in Ring 2).
 pub const KERN_DRV_INPUT_SHM_VA: u64 = 0x0000_0080_00D0_0000;
 
+/// Lower-half isolated CPL3 GPU/Accel driver layout (`\EFI\OS\GPUDRV.ELF`, `CR3 #6 / ASID=6`).
+pub const KERN_DRV_GPU_BASE_VA: u64 = 0x0000_0080_00E0_0000;
+pub const KERN_DRV_GPU_MAX_IMAGE_BYTES: usize = 128 * 1024;
+pub const KERN_DRV_GPU_STACK_GUARD_VA: u64 = 0x0000_0080_00E4_0000;
+pub const KERN_DRV_GPU_STACK_BASE_VA: u64 = 0x0000_0080_00E4_1000;
+pub const KERN_DRV_GPU_STACK_PAGES: usize = 4;
+pub const KERN_DRV_GPU_STACK_TOP_VA: u64 =
+    KERN_DRV_GPU_STACK_BASE_VA + (KERN_DRV_GPU_STACK_PAGES as u64 * ABI_PAGE_BYTES_U64) - 16;
+/// Dedicated 4 KiB SHM portal mapped ONLY into Ring 0/1 and `GPUDRV.ELF` (unmapped in Ring 2).
+pub const KERN_DRV_GPU_SHM_VA: u64 = 0x0000_0080_00F0_0000;
+
 pub const KERN_USER_CONSOLE_SHM_VA: u64 = 0x0000_0080_0100_0000;
 /// Page 0 (`0x0000..0x1000`, Domain A: R0 RW | R1 RO | R2 RO).
 pub const KERN_CONSOLE_SHM_FAST_STATUS_OFF: usize = 128;

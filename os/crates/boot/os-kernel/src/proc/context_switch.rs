@@ -388,14 +388,16 @@ pub fn contain_cpl3_fault(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> boo
         return false;
     }
     let active = st.active_slot;
-    // Vector 14 (`#PF`): attempt controlled VMA-checked Zero-on-Alloc demand paging first.
-    if frame.vector == 14 && st.is_user_session_slot(active) {
-        let cr2: u64;
+    let mut fault_cr2 = 0u64;
+    // Vector 14 (`#PF`): read CR2 once and attempt controlled VMA-checked Zero-on-Alloc demand paging.
+    if frame.vector == 14 {
         // SAFETY: Reading `CR2` inside CPL0 `#PF` exception handler has no side effects.
         unsafe {
-            core::arch::asm!("mov {}, cr2", out(reg) cr2, options(nomem, nostack, preserves_flags));
+            core::arch::asm!("mov {}, cr2", out(reg) fault_cr2, options(nomem, nostack, preserves_flags));
         }
-        if demand_paging::try_handle_user_page_fault(st, active, cr2, frame.error_code) {
+        if st.is_user_session_slot(active)
+            && demand_paging::try_handle_user_page_fault(st, active, fault_cr2, frame.error_code)
+        {
             return true;
         }
     }
@@ -406,13 +408,7 @@ pub fn contain_cpl3_fault(frame: &mut TrapFrame, percpu: &mut PerCpuArea) -> boo
     if !is_drv && !is_usr {
         return false;
     }
-    crate::ipc::rescue_io::publish_cpl3_fault_diag(
-        console_bridge::portal_hhdm_va(),
-        is_drv,
-        percpu,
-        active,
-        frame,
-    );
+    crate::ipc::rescue_io::publish_cpl3_fault_diag(is_drv, percpu, active, frame, fault_cr2);
     let wake = if is_drv {
         crash_driver_slot(st, active, frame.vector as u32);
         waitset::clear_slot(active);

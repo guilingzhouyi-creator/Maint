@@ -13,6 +13,7 @@ pub mod process;
 pub mod runqueue;
 pub mod smp_steal;
 pub mod thread_arena;
+pub mod thread_optimizer;
 pub mod timer_wheel;
 pub mod tlb_shootdown;
 pub mod wakeup_inbox;
@@ -35,6 +36,9 @@ pub use process::{
 };
 pub use runqueue::{MAX_PRIORITY, NO_TCB, PerCpuRunQueue, RefillEntry, RefillQueue};
 pub use thread_arena::{ColdTcbMeta, HotTcbState, ThreadArena};
+pub use thread_optimizer::{
+    MIGRATION_HYSTERESIS_LOAD, MIN_CACHE_HOT_TICKS, ThreadPlacementOptimizer,
+};
 pub use timer_wheel::{ExpiredTimer, HierarchicalTimerWheel, TimerHandle};
 pub use tlb_shootdown::{TlbFlushReport, TlbShootdownAck, TlbShootdownBatcher, VSpaceActiveMask};
 pub use wakeup_inbox::PerCpuWakeupInbox;

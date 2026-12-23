@@ -10,7 +10,9 @@
 #![doc(hidden)]
 
 pub mod class_mgr;
+pub mod gpu_sched;
 pub mod host_loop;
 
 pub use class_mgr::{AccelClassManager, default_accel_match_rules};
+pub use gpu_sched::{GpuContextSlot, MultiEngineGpuScheduler, VirtioGpu2dEncoder};
 pub use host_loop::{AccelDriverHost, AccelJobReq};

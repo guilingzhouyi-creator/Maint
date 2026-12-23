@@ -112,18 +112,14 @@ impl<const DEVS: usize, const OBJS: usize, const LOG: usize> NativeStoragePool<D
             fault_domain_id,
             kind,
             capacity_blocks,
-            used_blocks: 0,
             online: true,
             gen_epoch: 1,
-            dirty_bitmap: 0,
-            zns_write_pointer: 0,
-            zns_open_zones: 0,
             zns_max_open_zones: if kind.is_zns() {
                 DEFAULT_ZNS_MAX_OPEN_ZONES
             } else {
                 0
             },
-            fdp_placement_hint: 0,
+            ..PhysicalDevice::empty()
         };
         self.device_count += 1;
         self.pool_epoch = self.pool_epoch.saturating_add(1);

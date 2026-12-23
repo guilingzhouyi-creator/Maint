@@ -118,23 +118,17 @@ pub fn discover_platform_and_pcie(
         loop {
             if ((active_buses[usize::from(bus >> 6)] >> (bus & 63)) & 1) != 0 {
                 for dev in 0u8..32 {
-                    let v0 = (ecam_u32(&win, bus, dev, 0, 0) & 0xFFFF) as u16;
-                    if v0 == PCI_SPEC_VENDOR_INVALID || v0 == 0 {
-                        continue;
-                    }
-                    let hdr0 = ((ecam_u32(&win, bus, dev, 0, 0x0C) >> 16) & 0xFF) as u8;
-                    let max_fn = if (hdr0 & PCI_SPEC_HEADER_MULTIFUNC) != 0 {
-                        8u8
-                    } else {
-                        1u8
-                    };
-                    for func in 0u8..max_fn {
-                        if dev_count >= HW_INVENTORY_DEFAULT_MAX_DEVS {
+                    let mut max_fn = 1u8;
+                    for func in 0u8..8 {
+                        if func >= max_fn || dev_count >= HW_INVENTORY_DEFAULT_MAX_DEVS {
                             break;
                         }
                         let id = ecam_u32(&win, bus, dev, func, 0);
                         let vendor_id = (id & 0xFFFF) as u16;
                         if vendor_id == PCI_SPEC_VENDOR_INVALID || vendor_id == 0 {
+                            if func == 0 {
+                                break;
+                            }
                             continue;
                         }
                         let device_id = (id >> 16) as u16;
@@ -146,8 +140,11 @@ pub fn discover_platform_and_pcie(
                         {
                             virtio_blk_bdf = Some(bdf);
                         }
-                        let hdr = ((ecam_u32(&win, bus, dev, func, 0x0C) >> 16) & 0x7F) as u8;
-                        if hdr == PCI_SPEC_HEADER_TYPE_BRIDGE {
+                        let hdr_raw = ((ecam_u32(&win, bus, dev, func, 0x0C) >> 16) & 0xFF) as u8;
+                        if func == 0 && (hdr_raw & PCI_SPEC_HEADER_MULTIFUNC) != 0 {
+                            max_fn = 8;
+                        }
+                        if (hdr_raw & 0x7F) == PCI_SPEC_HEADER_TYPE_BRIDGE {
                             let bn = ecam_u32(&win, bus, dev, func, 0x18);
                             let sec = ((bn >> 8) & 0xFF) as u8;
                             let sub = ((bn >> 16) & 0xFF) as u8;

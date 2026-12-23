@@ -117,16 +117,14 @@ impl<const DEVS: usize, const OBJS: usize, const LOG: usize> NativeStoragePool<D
             return Ok(());
         }
         dev.online = false;
-        let mut dirty = dev.dirty_bitmap;
         for obj in &self.objects {
             if obj.live
                 && obj.storage_class == StorageClass::R2Dual
                 && (obj.primary_device == device_id || obj.replica_device == device_id)
             {
-                dirty |= 1u64 << (obj.extent_slot % 64);
+                dev.mark_dirty_extent_exact(obj.extent_slot);
             }
         }
-        dev.dirty_bitmap = dirty;
         self.pool_epoch = self.pool_epoch.saturating_add(1);
         Ok(())
     }
@@ -143,12 +141,12 @@ impl<const DEVS: usize, const OBJS: usize, const LOG: usize> NativeStoragePool<D
         else {
             return Err(KernelErrorCode::ResourceNotFound);
         };
-        dev.dirty_bitmap |= 1u64 << (extent_slot % 64);
+        dev.mark_dirty_extent_exact(extent_slot);
         Ok(())
     }
 
-    /// Reconnect a previously offline device: detects stale `gen_epoch`, performs delta resync
-    /// strictly over `dirty_bitmap`, bumps `gen_epoch`, and restores online status.
+    /// Reconnect a previously offline device: detects stale `gen_epoch`, performs exact 256-slot
+    /// delta resync (zero `slot % 64` collision), bumps `gen_epoch`, and restores online status.
     pub fn reconnect_device(
         &mut self,
         device_id: u16,
@@ -161,9 +159,12 @@ impl<const DEVS: usize, const OBJS: usize, const LOG: usize> NativeStoragePool<D
             return Err(KernelErrorCode::ResourceNotFound);
         };
         let previous = dev.gen_epoch;
-        let stale_detected = presented_gen_epoch <= previous || dev.dirty_bitmap != 0;
-        let resynced_extents = dev.dirty_bitmap.count_ones();
+        let resynced_extents = dev.exact_dirty_extent_count();
+        let stale_detected =
+            presented_gen_epoch <= previous || resynced_extents != 0 || dev.dirty_overflow;
         dev.dirty_bitmap = 0;
+        dev.dirty_extents_256 = [0; 4];
+        dev.dirty_overflow = false;
         dev.online = true;
         dev.gen_epoch = previous
             .checked_add(1)

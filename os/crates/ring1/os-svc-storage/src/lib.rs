@@ -17,7 +17,10 @@ pub mod contract;
 pub mod media;
 pub mod pool;
 
-pub use cache::StorageDataWindow;
+pub use cache::{
+    CACHE_TIER_R1_RECLAIMABLE, CACHE_TIER_R2_DURABLE, S3FifoBlockCache, S3FifoStats,
+    StorageDataWindow,
+};
 pub use catalog::{
     ActiveMount, CATALOG_ROOT_ENTRY_ID, CatalogTreeIndex, CatalogTreeSizeSummary,
     DiskStorageQueryService, MemoryVolume, MemoryVolumeTable, MountPlan,

@@ -295,11 +295,7 @@ impl SysdStorageState {
             used_blocks: used_bytes.div_ceil(ABI_PAGE_BYTES as u64),
             online: true,
             gen_epoch: gen_epoch.max(1),
-            dirty_bitmap: 0,
-            zns_write_pointer: 0,
-            zns_open_zones: 0,
-            zns_max_open_zones: 0,
-            fdp_placement_hint: 0,
+            ..PhysicalDevice::empty()
         };
         if self.device_count == 0 {
             self.device_count = 1;
@@ -432,18 +428,5 @@ impl SysdStorageState {
 }
 
 const fn empty_phys_device() -> PhysicalDevice {
-    PhysicalDevice {
-        device_id: 0,
-        fault_domain_id: 0,
-        kind: BlockMediaProfileId::CONVENTIONAL,
-        capacity_blocks: 0,
-        used_blocks: 0,
-        online: false,
-        gen_epoch: 0,
-        dirty_bitmap: 0,
-        zns_write_pointer: 0,
-        zns_open_zones: 0,
-        zns_max_open_zones: 0,
-        fdp_placement_hint: 0,
-    }
+    PhysicalDevice::empty()
 }

@@ -86,6 +86,11 @@ pub struct PhysicalDevice {
     pub online: bool,
     pub gen_epoch: u64,
     pub dirty_bitmap: u64,
+    /// Exact 256-slot segmented dirty extent bitmap eliminating `slot % 64` wraparound collisions.
+    pub dirty_extents_256: [u64; 4],
+    pub dirty_overflow: bool,
+    pub logical_written_bytes: u64,
+    pub host_issued_bytes: u64,
     pub zns_write_pointer: u64,
     pub zns_open_zones: u16,
     pub zns_max_open_zones: u16,
@@ -93,7 +98,8 @@ pub struct PhysicalDevice {
 }
 
 impl PhysicalDevice {
-    pub(crate) const fn empty() -> Self {
+    #[must_use]
+    pub const fn empty() -> Self {
         Self {
             device_id: 0,
             fault_domain_id: 0,
@@ -103,11 +109,34 @@ impl PhysicalDevice {
             online: false,
             gen_epoch: 0,
             dirty_bitmap: 0,
+            dirty_extents_256: [0; 4],
+            dirty_overflow: false,
+            logical_written_bytes: 0,
+            host_issued_bytes: 0,
             zns_write_pointer: 0,
             zns_open_zones: 0,
             zns_max_open_zones: 0,
             fdp_placement_hint: 0,
         }
+    }
+
+    /// Record exact extent `slot` (`0..=255`) in the 256-bit non-overlapping dirty extent bitmap.
+    #[inline]
+    pub fn mark_dirty_extent_exact(&mut self, slot: u8) {
+        let idx = usize::from(slot >> 6);
+        let bit = 1u64 << (slot & 63);
+        self.dirty_extents_256[idx] |= bit;
+        self.dirty_bitmap |= bit;
+    }
+
+    /// Count exact distinct dirty extents tracked across all 256 slots.
+    #[inline]
+    #[must_use]
+    pub const fn exact_dirty_extent_count(&self) -> u32 {
+        self.dirty_extents_256[0].count_ones()
+            + self.dirty_extents_256[1].count_ones()
+            + self.dirty_extents_256[2].count_ones()
+            + self.dirty_extents_256[3].count_ones()
     }
 }
 

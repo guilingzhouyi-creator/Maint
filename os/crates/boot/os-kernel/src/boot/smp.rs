@@ -40,9 +40,10 @@ const TLB_SENTINEL_POST: u64 = 0xA5A5_544C_4200_0002;
 const PHASE_LOAD_TLB: u32 = 1;
 const PHASE_VERIFY_TLB: u32 = 2;
 const PHASE_STEAL_WORK: u32 = 3;
-const PHASE_PARKED: u32 = 4;
+const PHASE_ACTIVE_SCHED: u32 = 4;
 
 static AP_ONLINE_MASK: AtomicU64 = AtomicU64::new(0);
+static AP_ACTIVE_SCHED_TICKS: AtomicU64 = AtomicU64::new(0);
 static BSP_FEATURES_BITS: AtomicU64 = AtomicU64::new(0);
 static SMP_PHASE: AtomicU32 = AtomicU32::new(0);
 static SMP_AP_ACK: AtomicU32 = AtomicU32::new(0);
@@ -166,11 +167,12 @@ extern "sysv64" fn ap_rust_entry(cpu_id: u32) -> ! {
                     last_done = PHASE_STEAL_WORK;
                     SMP_AP_ACK.store(PHASE_STEAL_WORK, Ordering::Release);
                 }
-                _ => last_done = PHASE_PARKED,
+                _ => last_done = PHASE_ACTIVE_SCHED,
             }
         }
-        if phase >= PHASE_PARKED {
-            // SAFETY: AP parked cleanly with `IF=1`, waking only on future hardware IPIs.
+        if phase >= PHASE_ACTIVE_SCHED {
+            AP_ACTIVE_SCHED_TICKS.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: AP sleeps cleanly with `IF=1`, waking immediately on timer/wakeup/TLB IPIs.
             unsafe { asm!("hlt", options(nomem, nostack)) };
         } else {
             core::hint::spin_loop();
@@ -279,15 +281,14 @@ pub fn bringup_smp_and_verify(
     if online_cpus < 2 {
         return online_cpus.max(1) as u8;
     }
-    let table = build_live_topology(online_cpus);
     log_com1(KERN_TAG_KERNEL_SMP_AP_ONLINE_OK);
     if verify_cross_cpu_tlb_shootdown(hhdm, kernel_pml4, arch) {
         log_com1(KERN_TAG_KERNEL_TLB_SHOOTDOWN_OK);
     }
-    if verify_cross_cpu_hybrid_steal(table) {
+    if verify_cross_cpu_hybrid_steal(online_cpus) {
         log_com1(KERN_TAG_KERNEL_SMP_STEAL_OK);
     }
-    SMP_PHASE.store(PHASE_PARKED, Ordering::Release);
+    SMP_PHASE.store(PHASE_ACTIVE_SCHED, Ordering::Release);
     online_cpus as u8
 }
 
@@ -341,9 +342,9 @@ fn verify_cross_cpu_tlb_shootdown(hhdm: u64, kernel_pml4: u64, arch: &mut X86_64
 }
 
 #[cold]
-fn build_live_topology(online_cpus: usize) -> CoreTopologyTable<MAX_SMP_CPUS> {
+fn verify_cross_cpu_hybrid_steal(online_cpus: usize) -> bool {
     let mut table: CoreTopologyTable<MAX_SMP_CPUS> = CoreTopologyTable::new();
-    for cpu in 0..online_cpus {
+    for cpu in 0..online_cpus.min(MAX_SMP_CPUS) {
         let (class, cap, eff) =
             classify_core_type(CPU_CORE_TYPES[cpu].load(Ordering::Acquire), false);
         let _ = table.register_core(CpuCoreDesc {
@@ -358,11 +359,6 @@ fn build_live_topology(online_cpus: usize) -> CoreTopologyTable<MAX_SMP_CPUS> {
             efficiency_1024: eff,
         });
     }
-    table
-}
-
-#[cold]
-fn verify_cross_cpu_hybrid_steal(table: CoreTopologyTable<MAX_SMP_CPUS>) -> bool {
     // SAFETY: `RQ_LOCK` not yet contended by AP (AP awaits `PHASE_STEAL_WORK`).
     unsafe {
         let sched = (&raw mut SMP_SCHED).cast::<MaybeUninit<TopologySmpScheduler<MAX_SMP_CPUS>>>();
