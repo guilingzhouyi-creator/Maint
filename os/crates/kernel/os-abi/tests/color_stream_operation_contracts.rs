@@ -229,7 +229,7 @@ fn operation_enums_plan_fsm_and_catalog_projection_lcp() {
             max_reply_bytes: 64,
             return_schema_id: 1,
             param_count: 0,
-            params: [IdlParamSpec::empty(); 8],
+            params: [IdlParamSpec::empty(); os_abi::constants::IDL_MAX_PARAMS],
             name: nb,
             name_len: nl,
             summary: sb,

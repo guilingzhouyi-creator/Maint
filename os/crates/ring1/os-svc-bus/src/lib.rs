@@ -12,6 +12,7 @@ mod core_services_sys;
 pub mod dep_graph;
 pub mod graph;
 pub mod idl_registry;
+mod idl_registry_wire;
 mod kahn;
 mod pipe_ops;
 pub mod plumber;

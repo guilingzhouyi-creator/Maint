@@ -25,11 +25,13 @@ pub const fn fnv1a32_bucket_128(bytes: &[u8]) -> usize {
 #[inline(always)]
 #[must_use]
 pub const fn inline_prefix4(bytes: &[u8]) -> u32 {
+    if bytes.len() >= 4 {
+        return u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    }
     let b0 = if !bytes.is_empty() { bytes[0] } else { 0 };
     let b1 = if bytes.len() > 1 { bytes[1] } else { 0 };
     let b2 = if bytes.len() > 2 { bytes[2] } else { 0 };
-    let b3 = if bytes.len() > 3 { bytes[3] } else { 0 };
-    u32::from_be_bytes([b0, b1, b2, b3])
+    u32::from_be_bytes([b0, b1, b2, 0])
 }
 
 /// Build the matching bitmask for `prefix.len().min(4)` leading bytes of [`inline_prefix4`].
@@ -56,6 +58,11 @@ pub const fn prefix4_bucket(p4: u32) -> usize {
 #[inline(always)]
 #[must_use]
 pub const fn inline_prefix8(bytes: &[u8]) -> u64 {
+    if bytes.len() >= 8 {
+        return u64::from_be_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+    }
     let b0 = if !bytes.is_empty() { bytes[0] } else { 0 };
     let b1 = if bytes.len() > 1 { bytes[1] } else { 0 };
     let b2 = if bytes.len() > 2 { bytes[2] } else { 0 };
@@ -63,8 +70,7 @@ pub const fn inline_prefix8(bytes: &[u8]) -> u64 {
     let b4 = if bytes.len() > 4 { bytes[4] } else { 0 };
     let b5 = if bytes.len() > 5 { bytes[5] } else { 0 };
     let b6 = if bytes.len() > 6 { bytes[6] } else { 0 };
-    let b7 = if bytes.len() > 7 { bytes[7] } else { 0 };
-    u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
+    u64::from_be_bytes([b0, b1, b2, b3, b4, b5, b6, 0])
 }
 
 /// Build the matching bitmask for `prefix.len().min(8)` leading bytes of [`inline_prefix8`].

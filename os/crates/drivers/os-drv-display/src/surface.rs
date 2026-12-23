@@ -91,13 +91,24 @@ impl<'a> ShadowFramebuffer<'a> {
         let y0 = usize::from(c.y);
         let w = usize::from(c.width);
         let h = usize::from(c.height);
-        for row in 0..h {
-            let soff = row.saturating_mul(src_stride);
-            let doff = (y0 + row).saturating_mul(self.stride) + x0;
-            if let (Some(srow), Some(drow)) =
-                (src.get(soff..soff + w), self.pixels.get_mut(doff..doff + w))
+        if x0 == 0 && w == self.stride && w == src_stride {
+            let total = h.saturating_mul(w);
+            let doff = y0.saturating_mul(self.stride);
+            if let (Some(sall), Some(dall)) =
+                (src.get(..total), self.pixels.get_mut(doff..doff + total))
             {
-                drow.copy_from_slice(srow);
+                dall.copy_from_slice(sall);
+                self.dirty.push(c);
+                return;
+            }
+        }
+        let src_rows = src.chunks_exact(src_stride).take(h);
+        let dst_start = y0.saturating_mul(self.stride);
+        if let Some(dst_band) = self.pixels.get_mut(dst_start..) {
+            for (srow, drow) in src_rows.zip(dst_band.chunks_exact_mut(self.stride)) {
+                if let (Some(s), Some(d)) = (srow.get(..w), drow.get_mut(x0..x0 + w)) {
+                    d.copy_from_slice(s);
+                }
             }
         }
         self.dirty.push(c);

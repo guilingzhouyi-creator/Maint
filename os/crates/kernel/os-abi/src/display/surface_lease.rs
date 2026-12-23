@@ -84,8 +84,11 @@ pub fn clip_rect_against_lease(
     }
     let occ_n = usize::from(lease.occluder_count).min(SURFACE_LEASE_MAX_OCCLUDERS);
     if occ_n == 0 {
-        out[0] = base;
-        return 1;
+        if let Some(first) = out.first_mut() {
+            *first = base;
+            return 1;
+        }
+        return 0;
     }
     let mut cur = [DirtyRect::default(); 16];
     let mut next = [DirtyRect::default(); 16];
@@ -99,20 +102,22 @@ pub fn clip_rect_against_lease(
         for rect in cur.iter().take(cur_n) {
             let (strips, sn) = rect.subtract_occluder(*occ);
             for s in strips.iter().take(sn) {
-                if next_n < next.len() {
-                    next[next_n] = *s;
+                if let Some(slot) = next.get_mut(next_n) {
+                    *slot = *s;
                     next_n += 1;
                 }
             }
         }
-        cur[..next_n].copy_from_slice(&next[..next_n]);
+        core::mem::swap(&mut cur, &mut next);
         cur_n = next_n;
         if cur_n == 0 {
             return 0;
         }
     }
     let n = cur_n.min(out.len());
-    out[..n].copy_from_slice(&cur[..n]);
+    for (dst, &src) in out.iter_mut().zip(cur.iter().take(n)) {
+        *dst = src;
+    }
     n
 }
 
