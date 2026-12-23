@@ -737,5 +737,221 @@ pub fn append_controllers_sdk_benchmarks(out: &mut Vec<MetricSample>) -> Result<
         },
     ));
 
+    // 13. Ring 1 SessionActivationTable 3-key dedup + lease issue + release hot cycle
+    let mut act_table = os_svc_procmgr::SessionActivationTable::<4, 8, 4>::new();
+    let act_key = os_svc_procmgr::SessionInstanceKey {
+        service_id: 101,
+        image_sha256_prefix: 0xAA55,
+        session_gen: 1,
+        workspace_gen: 1,
+        scope_hash: 0xCAFE,
+        policy_epoch: 1,
+        isolation_owner_or_group: 7,
+        shared: true,
+    };
+    let init_req = os_svc_procmgr::ActivationRequest {
+        dedup: os_svc_procmgr::CreateReqDedupKey {
+            caller_channel_gen: 1,
+            req_seq: 1,
+            canonical_args_hash: 1,
+        },
+        instance_key: act_key,
+        target_realm: os_abi::operation_abi::ProcessRealm::UserApplication,
+        principal_id: 10,
+        allowed_ops_mask: 1,
+        lease_ttl_ticks: 100,
+        idle_ttl_ticks: 50,
+        common_budget_pages: 64,
+        flags: os_svc_procmgr::ACT_FLAG_ALLOW_SHARED,
+        now_tick: 1,
+    };
+    if let Ok(os_svc_procmgr::ActivationOutcome::WaiterQueued {
+        instance_slot,
+        instance_gen,
+        ..
+    }) = act_table.request_activation(&init_req)
+    {
+        let mut init_leases = [os_svc_procmgr::SessionLeaseHandle::default(); 2];
+        let _ = act_table.mark_ready(
+            usize::from(instance_slot),
+            instance_gen,
+            2,
+            &mut init_leases,
+        );
+    }
+    out.push(measure_7_rounds(
+        "ring1_session_activation_dedup_lease_cycle",
+        200_000,
+        250.0,
+        |iters| {
+            let (mut ok, mut err) = (0u64, 0u64);
+            let mut req = init_req;
+            for i in 0..iters {
+                req.dedup.req_seq = ((i & 0xFFFF) as u32).saturating_add(10);
+                req.now_tick = i + 10;
+                if let Ok(os_svc_procmgr::ActivationOutcome::LeaseIssued { lease, .. }) =
+                    act_table.request_activation(black_box(&req))
+                    && act_table.release_lease(lease, i + 11).is_ok()
+                {
+                    ok += 1;
+                } else {
+                    err += 1;
+                }
+            }
+            (ok, err)
+        },
+    ));
+
+    // 14. Ring 1 SystemProcManager stale vs live generation HeartbeatFrame ingest check
+    struct BenchNoopCtrl(u16);
+    impl os_abi::procmgr_abi::ProcControlPort for BenchNoopCtrl {
+        fn spawn_process(
+            &mut self,
+            _req: &os_abi::procmgr_abi::ProcSpawnRequest,
+        ) -> Result<os_abi::bitset_pool::GenHandle, os_abi::error::KernelErrorCode> {
+            self.0 = self.0.saturating_add(1);
+            Ok(os_abi::bitset_pool::GenHandle::new(self.0, 1))
+        }
+        fn bind_channel(
+            &mut self,
+            _proc_handle: os_abi::bitset_pool::GenHandle,
+            _desc: &os_abi::service_channel::ServiceChannelDesc,
+        ) -> Result<(), os_abi::error::KernelErrorCode> {
+            Ok(())
+        }
+        fn teardown_cascade(
+            &mut self,
+            proc_handle: os_abi::bitset_pool::GenHandle,
+            exit_code: i32,
+        ) -> Result<os_abi::procmgr_abi::ProcExitNotify, os_abi::error::KernelErrorCode> {
+            Ok(os_abi::procmgr_abi::ProcExitNotify {
+                pid: proc_handle.slot,
+                generation: proc_handle.generation,
+                exit_code,
+                ..os_abi::procmgr_abi::ProcExitNotify::default()
+            })
+        }
+    }
+    let mut pm = os_svc_procmgr::SystemProcManager::<8>::new();
+    let mut pctrl = BenchNoopCtrl(0);
+    let _ = pm.register_unit(&os_svc_procmgr::ManagedUnitSpec {
+        unit_id: 1,
+        unit_kind: os_abi::procmgr_abi::ManagedUnitKind::DRIVER,
+        domain_id: u32::from(DOMAIN_STORAGE),
+        service_id: 10,
+        dep_mask: 0,
+        heartbeat_timeout_ticks: 100,
+        spec_fingerprint: 1,
+        spawn_req: os_abi::procmgr_abi::ProcSpawnRequest {
+            unit_kind: os_abi::constants::SVC_UNIT_KIND_DRIVER,
+            unit_id: 1,
+            domain_id: u32::from(DOMAIN_STORAGE),
+            service_id: 10,
+            vspace_id: 1,
+            page_table_root_phys: 0x0010_0000,
+            affinity_mask: 1,
+            asid: 1,
+            home_cpu: 0,
+            prio: 4,
+            placement_class: os_abi::thread_abi::TaskPlacementClass::RtLatencyPinned as u8,
+            policy_epoch: 1,
+            ..os_abi::procmgr_abi::ProcSpawnRequest::default()
+        }
+        .seal(),
+        circuit_policy: CircuitBreakerPolicy::STANDARD,
+        default_channel: None,
+    });
+    let _ = pm.reconcile_spawn(0, &mut pctrl, None, 10);
+    let live_hb = os_abi::procmgr_abi::HeartbeatFrame::new(
+        u32::from(DOMAIN_STORAGE),
+        1,
+        os_abi::constants::DRV_LOOP_RUNNING,
+        1,
+        0,
+        0,
+        12,
+    );
+    out.push(measure_7_rounds(
+        "ring1_procmgr_reconcile_heartbeat_gen_check",
+        300_000,
+        120.0,
+        |iters| {
+            let (mut ok, mut err) = (0u64, 0u64);
+            for _ in 0..iters {
+                if pm.ingest_heartbeat(black_box(&live_hb)).is_ok() {
+                    ok += 1;
+                } else {
+                    err += 1;
+                }
+            }
+            (ok, err)
+        },
+    ));
+
+    // 15. Ring 0 ProcessSlotController L0 exit latch + exact-gen ack + re-arm cycle
+    let mut l0_ctrl = ProcessSlotController::<8>::new_zero();
+    let l0_desc = os_abi::compositor_abi::InitUserProcessDesc {
+        magic: os_abi::constants::ABI_INIT_USER_MAGIC,
+        abi_version: os_abi::constants::ABI_VERSION,
+        flags: 0,
+        entry_vaddr: 0x0040_0000,
+        stack_top_vaddr: 0x0050_0000,
+        stack_guard_vaddr: 0x004E_0000,
+        shm_portal_vaddr: 0x0060_0000,
+        shm_portal_phys: 0x0200_0000,
+        shm_total_bytes: 65_536,
+        image_bytes: 32_768,
+        domain_id: u32::from(os_abi::constants::DOMAIN_CONSOLE),
+        reserved0: 0,
+        image_sha256: [0; 32],
+        page_table_root_phys: 0x0040_0000,
+        asid: 2,
+        realm: os_abi::operation_abi::ProcessRealm::UserSession as u8,
+        pid: 2,
+        reserved1: [0; 4],
+        crc32c: 0,
+    };
+    let _ = l0_ctrl.install_slot(
+        os_tcb::sched::SLOT_CONSOLE,
+        &l0_desc,
+        2,
+        os_abi::operation_abi::ProcessRealm::UserSession,
+        os_tcb::sched::ProcessSlotState::Runnable,
+    );
+    out.push(measure_7_rounds(
+        "ring0_process_slot_l0_exit_latch_and_ack",
+        300_000,
+        100.0,
+        |iters| {
+            let (mut ok, mut err) = (0u64, 0u64);
+            for i in 0..iters {
+                let g = l0_ctrl
+                    .exit_latch
+                    .slot_generation(os_tcb::sched::SLOT_CONSOLE);
+                if l0_ctrl.latch_slot_exit_flag(
+                    os_tcb::sched::SLOT_CONSOLE,
+                    2,
+                    u32::from(os_abi::constants::DOMAIN_CONSOLE),
+                    0,
+                    0,
+                    black_box(i),
+                ) && l0_ctrl
+                    .exit_latch
+                    .ack_exit(os_tcb::sched::SLOT_CONSOLE, g)
+                    .is_some()
+                    && l0_ctrl
+                        .exit_latch
+                        .arm_slot_generation(os_tcb::sched::SLOT_CONSOLE)
+                        .is_some()
+                {
+                    ok += 1;
+                } else {
+                    err += 1;
+                }
+            }
+            (ok, err)
+        },
+    ));
+
     Ok(())
 }

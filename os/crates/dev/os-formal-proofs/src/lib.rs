@@ -27,6 +27,9 @@ pub mod kani_core_mm_sched;
 #[cfg(kani)]
 pub mod kani_core_drv_log;
 
+#[cfg(kani)]
+pub mod kani_lifecycle_activation;
+
 /// Deterministic O(1) zero-loop CRC32C word-slice stub for structural Kani harnesses
 /// that already stub `os_abi::codec::crc32c_abi`; real Castagnoli CRC32C is verified
 /// by `os-abi` unit suites and golden vectors.

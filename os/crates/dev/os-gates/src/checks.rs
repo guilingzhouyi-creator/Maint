@@ -30,6 +30,7 @@ pub fn run_all_gates(os_root: &Path) -> Vec<GateViolation> {
     crate::security_gates::check_jargon_secrets_and_color_isolation(os_root, &crates, &mut out);
     crate::isolation_dod::check_data_driver_isolation_and_dod(os_root, &crates, &mut out);
     crate::telemetry_gates::check_no_mock_telemetry_and_page0_locks(os_root, &crates, &mut out);
+    crate::telemetry_gates::check_no_blocking_modal_or_string_decision(os_root, &crates, &mut out);
     crate::arch_kani::check_arch_submodule_unsafe_budgets(os_root, &mut out);
     crate::arch_kani::check_kani_unwind_and_shards(os_root, &mut out);
     out
@@ -120,12 +121,12 @@ fn check_os_baseline_invariants(os_root: &Path, out: &mut Vec<GateViolation>) {
             message: format!("Expected baseline schemaVersion >= 2, found {schema_ver}."),
         });
     }
-    if metric_count < 115 {
+    if metric_count < 118 {
         out.push(GateViolation {
             code: "OS_BASELINE_CONTRACT",
             file: "benches/baseline.json".to_owned(),
             line: 1,
-            message: format!("Expected >= 115 baseline metrics, found {metric_count}."),
+            message: format!("Expected >= 118 baseline metrics, found {metric_count}."),
         });
     }
     if footprint_count < 42 {

@@ -110,3 +110,63 @@ pub(crate) fn check_no_mock_telemetry_and_page0_locks(
         }
     }
 }
+
+/// Gate #30 (`OS_NO_BLOCKING_MODAL_OR_STRING_DECISION`):
+/// - Forbids nested blocking `sys_wait_notify` inside `os-sysd-bin/src/ui/` and `src/dispatch/`.
+/// - Forbids string-matching `"BLOCKED:"` in `os-console-bin/src/` (use `REPLY_FLAG_ACTION_COMMITTED`).
+/// - Forbids `unwrap_or(ProcessRealm::UserSession)` in `os-kernel/src/proc/context_switch.rs`.
+pub(crate) fn check_no_blocking_modal_or_string_decision(
+    os_root: &Path,
+    crates: &[(String, String, std::path::PathBuf)],
+    out: &mut Vec<GateViolation>,
+) {
+    for (_, pkg, dir) in crates {
+        if !matches!(pkg.as_str(), "os-sysd-bin" | "os-console-bin" | "os-kernel") {
+            continue;
+        }
+        let src_dir = dir.join("src");
+        if !src_dir.is_dir() {
+            continue;
+        }
+        for file in collect_rs_files(&src_dir) {
+            let Ok(raw) = fs::read_to_string(&file) else {
+                continue;
+            };
+            let rel = rel_path(os_root, &file);
+            for (idx, line) in raw.lines().enumerate() {
+                let code = line.trim().split("//").next().unwrap_or("");
+                if (rel.starts_with("crates/ring1/os-sysd-bin/src/ui/")
+                    || rel.starts_with("crates/ring1/os-sysd-bin/src/dispatch/"))
+                    && code.contains("sys_wait_notify")
+                {
+                    out.push(GateViolation {
+                        code: "OS_NO_BLOCKING_MODAL_OR_STRING_DECISION",
+                        file: rel.clone(),
+                        line: idx + 1,
+                        message: "Nested blocking `sys_wait_notify` forbidden in `os-sysd-bin/src/{ui,dispatch}/`; use pauseable `PendingT2Modal` in the single top-level event pump.".to_owned(),
+                    });
+                }
+                if rel.starts_with("crates/ring2/os-console-bin/src/")
+                    && code.contains("\"BLOCKED:\"")
+                {
+                    out.push(GateViolation {
+                        code: "OS_NO_BLOCKING_MODAL_OR_STRING_DECISION",
+                        file: rel.clone(),
+                        line: idx + 1,
+                        message: "Substring decision on `\"BLOCKED:\"` forbidden in `os-console-bin`; check `REPLY_FLAG_ACTION_COMMITTED`.".to_owned(),
+                    });
+                }
+                if rel == "crates/boot/os-kernel/src/proc/context_switch.rs"
+                    && code.contains("unwrap_or(ProcessRealm::UserSession)")
+                {
+                    out.push(GateViolation {
+                        code: "OS_NO_BLOCKING_MODAL_OR_STRING_DECISION",
+                        file: rel.clone(),
+                        line: idx + 1,
+                        message: "Unknown CPL3 realm MUST fail closed via `validate_cpl3_caller_realm` (never fall back to `UserSession`).".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+}

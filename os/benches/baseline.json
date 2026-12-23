@@ -119,7 +119,10 @@
     {"name": "ring0_runtime_telemetry_seqlock_read", "baselineNs": 1.89, "warnNs": 8.00, "maxNs": 80.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
     {"name": "ring0_hw_inventory_24_read_consistent", "baselineNs": 1.02, "warnNs": 7.00, "maxNs": 250.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
     {"name": "ring1_dev_list_real_inventory_query", "baselineNs": 56.31, "warnNs": 81.65, "maxNs": 1200.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
-    {"name": "ring1_sched_stats_real_telemetry_query", "baselineNs": 42.40, "warnNs": 61.48, "maxNs": 800.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0}
+    {"name": "ring1_sched_stats_real_telemetry_query", "baselineNs": 42.40, "warnNs": 61.48, "maxNs": 800.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
+    {"name": "ring1_session_activation_dedup_lease_cycle", "baselineNs": 32.54, "warnNs": 50.00, "maxNs": 250.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
+    {"name": "ring1_procmgr_reconcile_heartbeat_gen_check", "baselineNs": 2.55, "warnNs": 8.55, "maxNs": 120.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0},
+    {"name": "ring0_process_slot_l0_exit_latch_and_ack", "baselineNs": 0.31, "warnNs": 6.31, "maxNs": 100.00, "p95RatioWarn": 3.00, "p99RatioWarn": 4.00, "maxAllocs": 0}
   ],
   "footprints": [
     {"name": "HotCapSlot", "actualBytes": 32, "actualAlign": 32, "exactBytes": 32, "maxBytes": 0, "exactAlign": 32},

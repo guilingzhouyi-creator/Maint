@@ -204,6 +204,7 @@ try:
         b"rescue.diag\n",
         b"idl.inspect --name dev.list\n",
         b"storage.list --include-self true\n",
+        b"storage.list --parent-id 2\n",
         b"storage.mount --volume-id 10 --target /mnt/data --mode ro\n",
         b"workspace.activate --name build-only\n",
         b"jobs.list\n",
@@ -213,8 +214,15 @@ try:
             time.sleep(0.010)
         time.sleep(0.18)
 
-    # Verify non-halt T2 approval (`storage.disk.format --device-id 1`) opens Ring 1 Layer 2 card,
-    # accepts 'a', and DOES NOT HALT!
+    # Verify non-blocking T2 approval modal: deny first ('d'), then approve ('a'), OS stays alive!
+    for ch in b"storage.disk.format --device-id 1\n":
+        ser.sendall(bytes([ch]))
+        time.sleep(0.015)
+    time.sleep(0.25)
+    ser.sendall(b"d")
+    time.sleep(0.25)
+    assert proc.poll() is None, "Denied T2 approval (`storage.disk.format`) erroneously exited the OS!"
+
     for ch in b"storage.disk.format --device-id 1\n":
         ser.sendall(bytes([ch]))
         time.sleep(0.015)

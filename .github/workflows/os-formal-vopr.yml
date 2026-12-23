@@ -77,6 +77,8 @@ jobs:
             filter: "kani_core_mm_sched::"
           - shard: core-drv-log
             filter: "kani_core_drv_log::"
+          - shard: lifecycle-activation
+            filter: "kani_lifecycle_activation::"
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

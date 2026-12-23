@@ -275,11 +275,16 @@ fn run_sysd_loop(
     let mut selfcheck_watchdog_injected = false;
 
     loop {
-        let wait_hint = u64::from(!state.pending_modal.active);
-        let wake = sys_wait_notify(wait_hint);
+        let modal_was_active = state.pending_modal.active;
+        let wake = sys_wait_notify(u64::from(!modal_was_active));
         let now_tick = user_monotonic_ticks();
         while let Some(ev) = portal.poll_upcall_event() {
             let _ = state.route_kernel_upcall(&ev);
+        }
+
+        if modal_was_active {
+            let _ = state.step_pending_t2_modal(portal, now_tick);
+            continue;
         }
 
         if wake == SYSD_WAKE_RING2_EXITED || wake == SYSD_WAKE_RING2_FAULTED {
@@ -289,10 +294,6 @@ fn run_sysd_loop(
                 sys_exit_console(KERN_USER_EXIT_SELFCHECK_OK);
             }
             continue;
-        }
-
-        if state.pending_modal.active {
-            let _ = state.step_pending_t2_modal(portal, now_tick);
         }
 
         if wake == SYSD_WAKE_WATCHDOG_TICK {

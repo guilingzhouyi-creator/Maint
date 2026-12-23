@@ -30,6 +30,7 @@
 //! 27. `OS_SINGLE_AUTHORITY_NO_DUAL_COMPAT` (zero dual-read/dual-write telemetry/reply shims or duplicate `DmaWindowTable`)
 //! 28. `OS_BAREMETAL_ICF_AND_SIZE_RATCHET` (`[profile.release-baremetal]` `opt-level = "z"` + `--icf=all`/`--strip-all` on all 7 ELFs)
 //! 29. `OS_NO_MOCK_TELEMETRY_OR_HARDCODED_BUS` (zero hardcoded bus/policy mocks or static zero Ring 0 telemetry + Page 0 DOD locks)
+//! 30. `OS_NO_BLOCKING_MODAL_OR_STRING_DECISION` (zero blocking `sys_wait_notify` inside `sysd` UI/dispatch, zero `"BLOCKED:"` string decision in Ring 2, zero unknown-realm `UserSession` fallback in Ring 0)
 
 #![forbid(unsafe_code)]
 
@@ -69,7 +70,7 @@ fn main() -> ExitCode {
     };
     let violations = checks::run_all_gates(&os_root);
     if violations.is_empty() {
-        println!("os-gates: PASS (0 violations across all 29 boundary gates)");
+        println!("os-gates: PASS (0 violations across all 30 boundary gates)");
         ExitCode::SUCCESS
     } else {
         for v in &violations {
