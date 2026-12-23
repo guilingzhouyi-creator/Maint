@@ -93,10 +93,10 @@ impl ContextFrame {
 #[cfg(target_os = "none")]
 pub unsafe fn write_cr3_with_pcid(pml4_phys: u64, pcid: u16, no_flush: bool) {
     let encoded = if pcid == 0 {
-        pml4_phys & 0x000F_FFFF_FFFF_F000
+        pml4_phys & os_abi::constants::ABI_PAGE_FRAME_MASK_52
     } else {
         crate::mm::encode_cr3_with_pcid(pml4_phys, pcid, no_flush)
-            .unwrap_or(pml4_phys & 0x000F_FFFF_FFFF_F000)
+            .unwrap_or(pml4_phys & os_abi::constants::ABI_PAGE_FRAME_MASK_52)
     };
     // SAFETY: `encoded` packs validated 4 KiB-aligned `pml4_phys` and optional PCID/NOFLUSH bits.
     unsafe {

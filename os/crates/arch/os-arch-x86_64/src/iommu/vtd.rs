@@ -33,7 +33,7 @@ pub(crate) const VTD_IOTLB_GLOBAL: u64 = 1 << 60;
 pub(crate) const VTD_IOTLB_DOMAIN: u64 = 2 << 60;
 pub(crate) const VTD_IOTLB_DR: u64 = 1 << 49;
 pub(crate) const VTD_IOTLB_DW: u64 = 1 << 48;
-pub(crate) const VTD_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+pub(crate) const VTD_ADDR_MASK: u64 = os_abi::constants::ABI_PAGE_FRAME_MASK_52;
 pub(crate) const VTD_POLL_SPINS: usize = 100_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,7 +199,7 @@ impl<const MAX_MAPS: usize, const MAX_DEVS: usize> VtdHardwareUnit<MAX_MAPS, MAX
             iova,
             frame_phys: frame.0,
             len_bytes: len,
-            sl_pte_bits: (frame.0 & 0x000F_FFFF_FFFF_F000) | sl_bits,
+            sl_pte_bits: (frame.0 & VTD_ADDR_MASK) | sl_bits,
         };
         Ok(())
     }

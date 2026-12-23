@@ -18,7 +18,7 @@ pub const PASID_ENTRY_AW_48BIT: u64 = 0b010 << 2;
 /// VT-d Scalable-Mode `PGTT = 0b010` (Second-Stage Translation Only, QWORD0 bits `8:6`).
 pub const PASID_ENTRY_PGTT_SL_ONLY: u64 = 0b010 << 6;
 /// VT-d Scalable-Mode second-stage execute disabled and `SRE = 0` (user DMA only).
-const PASID_SLPTPTR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+const PASID_SLPTPTR_MASK: u64 = os_abi::constants::ABI_PAGE_FRAME_MASK_52;
 
 /// 64-byte hardware-layout Intel VT-d Scalable-Mode PASID Table Entry.
 #[repr(C, align(64))]

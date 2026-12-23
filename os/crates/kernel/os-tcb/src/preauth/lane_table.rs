@@ -243,7 +243,7 @@ impl<const MAX_LANES: usize> PreAuthLaneTable<MAX_LANES> {
 
         let (mut succeeded, mut failed, mut mut_ok) = (0usize, 0usize, 0usize);
         let mut bytes_used = 0u64;
-        let mut fold_a = 0x9E37_79B9_7F4A_7C15u64 ^ lane_snap.object_ref;
+        let mut fold_a = os_abi::constants::HASH_SPLITMIX64_GAMMA ^ lane_snap.object_ref;
         let mut fold_b = ((sqes.len() as u64) << 32) | u64::from(lane_snap.cap_slot);
         let mut last_mut_op = 0u32;
         let predicted_batch_id = state.audit.next_seq() as u32;

@@ -78,7 +78,7 @@ pub fn run_boot_loader_selftest() -> bool {
     {
         return false;
     }
-    if crc32c_gpr(b"123456789") != 0xE306_9283 {
+    if crc32c_gpr(b"123456789") != os_abi::constants::CRC32C_RFC3720_CHECK_VALUE {
         return false;
     }
     let Ok(frame) =

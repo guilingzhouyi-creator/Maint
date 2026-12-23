@@ -222,7 +222,9 @@ impl<const MAX_SLOTS: usize, const MAX_VMAS: usize, const MAX_PAGES: usize>
         };
         let res = (|| {
             // Present-page fault (protection violation) or non-user fault is never demand-paged.
-            if (err_code & PF_ERR_PRESENT) != 0 || (err_code & PF_ERR_USER) == 0 || fault_va < 4096
+            if (err_code & PF_ERR_PRESENT) != 0
+                || (err_code & PF_ERR_USER) == 0
+                || fault_va < ABI_PAGE_BYTES_U64
             {
                 return Err(KernelErrorCode::PermissionDenied);
             }

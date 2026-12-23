@@ -100,11 +100,11 @@ pub unsafe fn prepare_dual_cpl3(
         }
         register_boot_drivers(st);
         waitset::reset_all();
-        // Register lazy-backed 256 KiB RW+NX user scratch VMA above CONSOLE stack (`0x80_0064_0000`).
+        // Register lazy-backed 256 KiB RW+NX user scratch VMA above CONSOLE stack.
         demand_paging::register_user_rw_vma(
             SLOT_CONSOLE,
-            0x0000_0080_0064_0000,
-            64 * 4096,
+            os_abi::constants::USER_CONSOLE_LAZY_SCRATCH_VA,
+            os_abi::constants::USER_CONSOLE_LAZY_SCRATCH_BYTES,
             st.slots[SLOT_CONSOLE].domain_id as u16,
         );
         stamp_percpu_slot(percpu, &st.slots[SLOT_SYSD]);

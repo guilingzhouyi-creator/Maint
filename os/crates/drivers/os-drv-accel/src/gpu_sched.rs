@@ -87,7 +87,11 @@ impl<const MAX_CTX: usize> MultiEngineGpuScheduler<MAX_CTX> {
         engine_class: GpuEngineClass,
         vram_quota_bytes: u64,
     ) -> Result<usize, KernelErrorCode> {
-        if domain_id == 0 || pasid == 0 || !acs_verified || vram_quota_bytes < 4096 {
+        if domain_id == 0
+            || pasid == 0
+            || !acs_verified
+            || vram_quota_bytes < os_abi::constants::ABI_PAGE_BYTES_U64
+        {
             return Err(KernelErrorCode::PermissionDenied);
         }
         for s in &self.slots {
@@ -212,7 +216,7 @@ impl<const MAX_CTX: usize> GpuQueuePort for MultiEngineGpuScheduler<MAX_CTX> {
         slot.submitted_fence = self.global_fence_seq;
         slot.gpu_vtime_ticks = slot
             .gpu_vtime_ticks
-            .saturating_add((vram_bytes / 4096).max(1));
+            .saturating_add((vram_bytes / os_abi::constants::ABI_PAGE_BYTES_U64).max(1));
         if slot.oldest_inflight_tick == 0 {
             slot.oldest_inflight_tick = now_tick.max(1);
         }

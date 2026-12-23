@@ -1,10 +1,14 @@
-//! Gates #22, #23, & #24:
+//! Gates #22–#26:
 //! - #22 `OS_DATA_DRIVER_STRICT_ISOLATION`: enforces strict separation between Ring 1 data/service
 //!   crates and isolated hardware driver crates (zero cross-layer deps or raw MMIO leakage).
 //! - #23 `OS_STATIC_MUT_AUDIT_BUDGET`: forbids `static mut` outside `os-kernel` and ratchets the
 //!   existing `os-kernel` `static mut` count strictly at `<= 30`.
 //! - #24 `OS_ZERO_DATA_AND_CACHELINE_DOD`: verifies strict W^X `PHDRS` across all bare-metal
 //!   linker scripts and compile-time size/alignment locks on hot cross-ring ABI structs.
+//! - #25 `OS_NO_SCATTERED_ARCH_OR_PAGE_LITERALS`: forbids duplicating raw 52-bit page masks,
+//!   LAPIC/higher-half base addresses, or private `PAGE_ALIGN_BYTES` outside `os-abi::constants::memory`.
+//! - #26 `OS_ZERO_HEAP_STRICT_RING0_DRIVERS`: enforces zero heap containers (`extern crate alloc`,
+//!   `Vec`, `Box`, `String`, `BTreeMap`, `HashMap`) across Ring 0, Arch, Boot, Drivers, and core Ring 1.
 
 use std::fs;
 use std::path::Path;
@@ -30,6 +34,46 @@ const FORBIDDEN_RAW_HW_IN_DATA_SERVICES: &[(&str, &str)] = &[
 ];
 
 const MAX_KERNEL_STATIC_MUT: usize = 30;
+
+const FORBIDDEN_SCATTERED_ARCH_LITERALS: &[(&str, &str)] = &[
+    (
+        "0x000F_FFFF_FFFF_F000",
+        "use `os_abi::constants::ABI_PAGE_FRAME_MASK_52`",
+    ),
+    (
+        "0xFEE0_0000",
+        "use `os_arch_x86_64::apic::LAPIC_DEFAULT_PHYS_BASE`",
+    ),
+    (
+        "0xFFFF_8000_0000_0000",
+        "use `os_abi::constants::KERN_HIGHER_HALF_MIN`",
+    ),
+    (
+        "0xFFFF_FFFF_8000_0000",
+        "use `os_abi::constants::KERN_HIGHER_HALF_VMA`",
+    ),
+    (
+        "const PAGE_ALIGN_BYTES",
+        "use `os_abi::constants::ABI_PAGE_BYTES_U64`",
+    ),
+];
+
+const STRICT_ZERO_HEAP_RING1_CRATES: &[&str] = &[
+    "os-svc-bus",
+    "os-svc-compositor",
+    "os-svc-devmgr",
+    "os-svc-procmgr",
+    "os-sysd-bin",
+];
+
+const FORBIDDEN_HEAP_TOKENS: &[&str] = &[
+    "extern crate alloc",
+    "alloc::vec::",
+    "alloc::boxed::",
+    "alloc::string::",
+    "BTreeMap",
+    "HashMap",
+];
 
 fn check_manifest_prod_deps(
     os_root: &Path,
@@ -106,13 +150,44 @@ pub(crate) fn check_data_driver_isolation_and_dod(
         }
         let is_pure_service = PURE_DATA_SERVICE_CRATES.contains(&pkg.as_str());
         let is_driver_crate = tier == "drivers";
+        let is_strict_zero_heap = matches!(tier.as_str(), "kernel" | "arch" | "boot" | "drivers")
+            || STRICT_ZERO_HEAP_RING1_CRATES.contains(&pkg.as_str());
         for file in collect_rs_files(&src_dir) {
             let Ok(raw) = fs::read_to_string(&file) else {
                 continue;
             };
             let rel = rel_path(os_root, &file);
+            let is_memory_const_ssot = rel == "crates/kernel/os-abi/src/constants/memory.rs"
+                || rel == "crates/arch/os-arch-x86_64/src/paging.rs"
+                || rel == "crates/arch/os-arch-x86_64/src/apic/lapic.rs";
             for (idx, line) in raw.lines().enumerate() {
                 let code = line.trim().split("//").next().unwrap_or("");
+                if !is_memory_const_ssot {
+                    for (lit, hint) in FORBIDDEN_SCATTERED_ARCH_LITERALS {
+                        if code.contains(lit) {
+                            out.push(GateViolation {
+                                code: "OS_NO_SCATTERED_ARCH_OR_PAGE_LITERALS",
+                                file: rel.clone(),
+                                line: idx + 1,
+                                message: format!(
+                                    "Scattered arch/page literal `{lit}` in `{pkg}`; {hint}."
+                                ),
+                            });
+                        }
+                    }
+                }
+                if is_strict_zero_heap {
+                    for tok in FORBIDDEN_HEAP_TOKENS {
+                        if code.contains(tok) {
+                            out.push(GateViolation {
+                                code: "OS_ZERO_HEAP_STRICT_RING0_DRIVERS",
+                                file: rel.clone(),
+                                line: idx + 1,
+                                message: format!("Forbidden heap allocation token `{tok}` in zero-heap crate `{pkg}`."),
+                            });
+                        }
+                    }
+                }
                 if is_pure_service {
                     for (pat, desc) in FORBIDDEN_RAW_HW_IN_DATA_SERVICES {
                         if code.contains(pat) {

@@ -17,7 +17,7 @@ pub struct WindowDmaRegion {
 
 impl WindowDmaRegion {
     pub const fn new(iova_base: u64, win: CheckedMmioWindow) -> Result<Self, KernelErrorCode> {
-        if iova_base == 0 || !iova_base.is_multiple_of(4096) {
+        if iova_base == 0 || !os_abi::constants::is_page_aligned(iova_base) {
             return Err(KernelErrorCode::InvalidField);
         }
         Ok(Self { iova_base, win })

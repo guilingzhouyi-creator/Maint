@@ -206,7 +206,7 @@ pub fn read_cr3_phys() -> u64 {
     unsafe {
         asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack, preserves_flags));
     }
-    cr3 & 0x000F_FFFF_FFFF_F000
+    cr3 & os_abi::constants::ABI_PAGE_FRAME_MASK_52
 }
 
 fn baremetal_syscall_handler(frame: &mut TrapFrame) {

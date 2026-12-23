@@ -2,7 +2,10 @@
 //! image builder (`0` `unsafe` blocks, zero hardcoded `0x8000` addresses, strict W^X compatible).
 
 use os_abi::boot::MemoryMapEntry;
-use os_abi::constants::{ABI_PAGE_BYTES_U64, KERN_MEM_TYPE_USABLE};
+use os_abi::constants::{
+    ABI_PAGE_BYTES_U64, BOOT_AP_TRAMPOLINE_FALLBACK_PHYS, BOOT_AP_TRAMPOLINE_PREF_PHYS,
+    BOOT_LOW_MEM_TRAMPOLINE_LIMIT, KERN_HIGHER_HALF_MIN, KERN_MEM_TYPE_USABLE,
+};
 use os_abi::error::KernelErrorCode;
 
 /// Page-local offset of the 6-byte Real Mode GDTR (`limit: u16`, `base: u32`).
@@ -12,10 +15,10 @@ pub const AP_TRAMP_OFF_GDT: usize = 0x0110;
 /// Page-local offset of the read-only `ApBootParams` block (`cr3`, `stack_top`, `entry_rip`, `cpu_id`).
 pub const AP_TRAMP_OFF_PARAMS: usize = 0x0140;
 
-const TRAMP_LOW_PREFERRED_MIN: u64 = 0x0001_0000;
-const TRAMP_LOW_FALLBACK_MIN: u64 = 0x0000_8000;
-const TRAMP_LOW_MAX_EXCL: u64 = 0x0009_0000;
-const HIGHER_HALF_MIN: u64 = 0xFFFF_8000_0000_0000;
+const TRAMP_LOW_PREFERRED_MIN: u64 = BOOT_AP_TRAMPOLINE_PREF_PHYS;
+const TRAMP_LOW_FALLBACK_MIN: u64 = BOOT_AP_TRAMPOLINE_FALLBACK_PHYS;
+const TRAMP_LOW_MAX_EXCL: u64 = BOOT_LOW_MEM_TRAMPOLINE_LIMIT;
+const HIGHER_HALF_MIN: u64 = KERN_HIGHER_HALF_MIN;
 
 /// Dynamically pick a free 4 KiB physical page strictly below `1 MiB` from validated UEFI
 /// `MemoryMapEntry` entries (prefers `[0x10000, 0x90000)`, falls back to `[0x8000, 0x10000)`).

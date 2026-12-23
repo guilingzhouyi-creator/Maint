@@ -365,7 +365,7 @@ impl<const MAX_DRIVERS: usize> DriverAuthorityTable<MAX_DRIVERS> {
         driver_domain_id: u32,
         len_bytes: u64,
     ) -> Result<u64, KernelErrorCode> {
-        if len_bytes == 0 || !len_bytes.is_multiple_of(4096) {
+        if len_bytes == 0 || !os_abi::constants::is_page_aligned(len_bytes) {
             return Err(KernelErrorCode::InvalidField);
         }
         let Some(slot) = self.slot_for_domain(driver_domain_id) else {

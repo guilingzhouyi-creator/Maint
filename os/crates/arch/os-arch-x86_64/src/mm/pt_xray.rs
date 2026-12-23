@@ -7,10 +7,13 @@
 use os_abi::ports::{PageTableInspectorPort, PageTableWalkTrace};
 
 use crate::acpi::PhysMemReader;
-use crate::paging::{PAGE_BYTES, PTE_NX, PTE_PRESENT, PTE_USER, PTE_WRITE, is_canonical_vaddr};
+use crate::paging::{
+    PAGE_BYTES, PTE_ADDR_MASK, PTE_HUGE, PTE_NX, PTE_PRESENT, PTE_USER, PTE_WRITE,
+    is_canonical_vaddr,
+};
 
-const PTE_HUGE_BIT: u64 = 1 << 7;
-const PTE_PHYS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+const PTE_HUGE_BIT: u64 = PTE_HUGE;
+const PTE_PHYS_MASK: u64 = PTE_ADDR_MASK;
 
 fn read_u64_phys<R: PhysMemReader>(reader: &R, phys: u64) -> Option<u64> {
     let mut buf = [0u8; 8];

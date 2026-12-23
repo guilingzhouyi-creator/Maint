@@ -22,7 +22,7 @@ pub const fn encode_cr3_with_pcid(
     if pml4_phys == 0 || !pml4_phys.is_multiple_of(PAGE_BYTES) || pcid > MAX_PCID {
         return Err(KernelErrorCode::InvalidField);
     }
-    let mut val = (pml4_phys & 0x000F_FFFF_FFFF_F000) | (pcid as u64);
+    let mut val = (pml4_phys & os_abi::constants::ABI_PAGE_FRAME_MASK_52) | (pcid as u64);
     if no_flush {
         val |= CR3_PCID_NO_FLUSH;
     }

@@ -96,7 +96,11 @@ pub struct DmaGrantToken {
 
 impl DmaGrantToken {
     pub fn issue(iommu_domain_id: u64, iova: u64, len_bytes: u64) -> Result<Self, KernelErrorCode> {
-        if iommu_domain_id == 0 || iova == 0 || len_bytes == 0 || !len_bytes.is_multiple_of(4096) {
+        if iommu_domain_id == 0
+            || iova == 0
+            || len_bytes == 0
+            || !os_abi::constants::is_page_aligned(len_bytes)
+        {
             return Err(KernelErrorCode::InvalidField);
         }
         Ok(Self {
@@ -186,7 +190,7 @@ pub struct PassthroughDoorbellToken {
 
 impl PassthroughDoorbellToken {
     pub fn issue(device_bdf: u16, pasid: u32, doorbell_va: u64) -> Result<Self, KernelErrorCode> {
-        if pasid == 0 || doorbell_va == 0 || !doorbell_va.is_multiple_of(4096) {
+        if pasid == 0 || doorbell_va == 0 || !os_abi::constants::is_page_aligned(doorbell_va) {
             return Err(KernelErrorCode::InvalidField);
         }
         Ok(Self {

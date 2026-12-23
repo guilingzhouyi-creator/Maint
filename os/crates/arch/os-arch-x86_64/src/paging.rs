@@ -2,21 +2,22 @@
 
 use os_abi::arch_port::{FrameId, PagePerms, VSpaceId};
 use os_abi::constants::{
-    KERN_PAGE_PERM_DEVICE, KERN_PAGE_PERM_EXEC, KERN_PAGE_PERM_UNCACHED, KERN_PAGE_PERM_WRITE,
+    ABI_PAGE_BYTES_U64, ABI_PAGE_FRAME_MASK_52, ABI_PAGE_SHIFT_4K, KERN_PAGE_PERM_DEVICE,
+    KERN_PAGE_PERM_EXEC, KERN_PAGE_PERM_UNCACHED, KERN_PAGE_PERM_WRITE,
     KERN_PAGE_PERM_WRITE_COMBINE,
 };
 use os_abi::error::KernelErrorCode;
 
-pub const PAGE_SHIFT: u8 = 12;
-pub const PAGE_BYTES: u64 = 4096;
+pub const PAGE_SHIFT: u8 = ABI_PAGE_SHIFT_4K;
+pub const PAGE_BYTES: u64 = ABI_PAGE_BYTES_U64;
 
 pub const PTE_PRESENT: u64 = 1 << 0;
 pub const PTE_WRITE: u64 = 1 << 1;
 pub const PTE_USER: u64 = 1 << 2;
 pub const PTE_PWT: u64 = 1 << 3;
 pub const PTE_PCD: u64 = 1 << 4;
-const PTE_HUGE: u64 = 1 << 7;
-const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+pub const PTE_HUGE: u64 = 1 << 7;
+pub const PTE_ADDR_MASK: u64 = ABI_PAGE_FRAME_MASK_52;
 pub const PTE_NX: u64 = 1 << 63;
 
 /// Validate that `hhdm_offset`/`pml4_phys` form a usable 4-level paging configuration.

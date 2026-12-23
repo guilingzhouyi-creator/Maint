@@ -113,7 +113,7 @@ mod baremetal_entry {
         let be = (&raw const __bss_end) as u64;
         let mask = (ABI_PAGE_BYTES as u64) - 1;
         let aligned = ((ts | te | rs | re | ds | be) & mask) == 0;
-        let higher_half = rs >= 0xFFFF_FFFF_8000_0000;
+        let higher_half = rs >= os_abi::constants::KERN_HIGHER_HALF_VMA;
         aligned && higher_half && rs < re && re <= ts && ts < te && te <= ds && ds <= be
     }
 
@@ -240,7 +240,7 @@ mod baremetal_entry {
             if acpi.lapic_phys_base != 0 && acpi.lapic_phys_base < HHDM_MAPPED_PHYS_LIMIT {
                 acpi.lapic_phys_base
             } else {
-                0xFEE0_0000
+                os_arch_x86_64::apic::LAPIC_DEFAULT_PHYS_BASE
             };
 
         // Bring up real GDT/TSS/IST/IDT/PAT-WC/SMEP/SMAP/APIC/SYSCALL + verify real CPL3 roundtrip!

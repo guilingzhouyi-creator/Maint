@@ -6,9 +6,11 @@
 use os_abi::boot::MemoryMapEntry;
 use os_abi::boot_info::KernelBootInfo;
 use os_abi::constants::{
-    ABI_PAGE_BYTES, KERN_MEM_TYPE_USABLE, PCI_SPEC_HEADER_MULTIFUNC, PCI_SPEC_HEADER_TYPE_BRIDGE,
-    PCI_SPEC_VENDOR_INVALID, VIRTIO_SPEC_DEV_BLK_MODERN, VIRTIO_SPEC_DEV_BLK_TRANSITIONAL,
-    VIRTIO_SPEC_PCI_VENDOR_ID,
+    ABI_PAGE_BYTES, BOOT_AP_TRAMPOLINE_FALLBACK_PHYS, BOOT_AP_TRAMPOLINE_PREF_PHYS,
+    BOOT_FALLBACK_ZONE_MIN_PHYS, BOOT_HHDM_MAPPED_PHYS_LIMIT, BOOT_LOW_MEM_TRAMPOLINE_LIMIT,
+    BOOT_MIN_USABLE_ZONE_PAGES, BOOT_PRIMARY_ZONE_MIN_PHYS, KERN_MEM_TYPE_USABLE,
+    PCI_SPEC_HEADER_MULTIFUNC, PCI_SPEC_HEADER_TYPE_BRIDGE, PCI_SPEC_VENDOR_INVALID,
+    VIRTIO_SPEC_DEV_BLK_MODERN, VIRTIO_SPEC_DEV_BLK_TRANSITIONAL, VIRTIO_SPEC_PCI_VENDOR_ID,
 };
 use os_abi::hw_inventory_snapshot::HW_INVENTORY_DEFAULT_MAX_DEVS;
 use os_arch_x86_64::acpi::AcpiDiscoveryReport;
@@ -16,7 +18,7 @@ use os_arch_x86_64::pci::{
     EcamReadWindow, PciEcamReadPort, PciVendorCapInfo, scan_pci_vendor_caps,
 };
 
-pub const HHDM_MAPPED_PHYS_LIMIT: u64 = 4u64 << 30;
+pub const HHDM_MAPPED_PHYS_LIMIT: u64 = BOOT_HHDM_MAPPED_PHYS_LIMIT;
 
 #[cold]
 fn pick_range(base: u64, end: u64, min: u64, need: u64) -> Option<u64> {
@@ -59,13 +61,37 @@ pub fn scan_usable_mem(boot_info: &KernelBootInfo) -> (u64, u64, u64, u64) {
                 continue;
             };
             let end = raw_end.min(HHDM_MAPPED_PHYS_LIMIT) & !(page - 1);
-            let low_end = raw_end.min(0x0009_0000) & !(page - 1);
-            let _ = pick_into(&mut tramp_pref, entry.base_phys, low_end, 0x10000, page);
-            let _ = pick_into(&mut tramp_fb, entry.base_phys, low_end, 0x8000, page);
-            if pick_into(&mut z_base, entry.base_phys, end, 16u64 << 20, 64 * page) {
+            let low_end = raw_end.min(BOOT_LOW_MEM_TRAMPOLINE_LIMIT) & !(page - 1);
+            let _ = pick_into(
+                &mut tramp_pref,
+                entry.base_phys,
+                low_end,
+                BOOT_AP_TRAMPOLINE_PREF_PHYS,
+                page,
+            );
+            let _ = pick_into(
+                &mut tramp_fb,
+                entry.base_phys,
+                low_end,
+                BOOT_AP_TRAMPOLINE_FALLBACK_PHYS,
+                page,
+            );
+            if pick_into(
+                &mut z_base,
+                entry.base_phys,
+                end,
+                BOOT_PRIMARY_ZONE_MIN_PHYS,
+                BOOT_MIN_USABLE_ZONE_PAGES * page,
+            ) {
                 z_end = end;
             }
-            if pick_into(&mut fb_base, entry.base_phys, end, 2u64 << 20, 64 * page) {
+            if pick_into(
+                &mut fb_base,
+                entry.base_phys,
+                end,
+                BOOT_FALLBACK_ZONE_MIN_PHYS,
+                BOOT_MIN_USABLE_ZONE_PAGES * page,
+            ) {
                 fb_end = end;
             }
         }

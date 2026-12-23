@@ -124,7 +124,7 @@ pub fn publish_cpl3_fault_diag(
                 if (entry & 1) == 0 || shift == 12 || (shift < 39 && (entry & 0x80) != 0) {
                     break entry;
                 }
-                tbl = entry & 0x000F_FFFF_FFFF_F000;
+                tbl = entry & os_abi::constants::ABI_PAGE_FRAME_MASK_52;
                 shift -= 9;
             };
             write_com1_u64("RESCUE_PT cr3=0x", active_pml4, 16);

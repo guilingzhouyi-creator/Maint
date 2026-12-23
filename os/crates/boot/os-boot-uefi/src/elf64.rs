@@ -3,8 +3,8 @@
 use os_abi::boot_handoff::{ELF_PF_W, ELF_PF_X, ElfSegmentDesc, validate_elf_wx_segments};
 use os_abi::codec::{read_u16_le, read_u32_le, read_u64_le};
 use os_abi::constants::{
-    ABI_PAGE_BYTES_U64, KERN_DRV_BLK_BASE_VA, KERN_DRV_BLK_STACK_GUARD_VA, KERN_RING1_SYSD_BASE_VA,
-    KERN_USER_CONSOLE_BASE_VA,
+    ABI_PAGE_BYTES_U64, KERN_DRV_BLK_BASE_VA, KERN_DRV_BLK_STACK_GUARD_VA, KERN_HIGHER_HALF_MIN,
+    KERN_RING1_SYSD_BASE_VA, KERN_USER_CONSOLE_BASE_VA, USER_LOWER_HALF_MAX,
 };
 use os_abi::error::KernelErrorCode;
 
@@ -13,8 +13,7 @@ const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const EM_X86_64: u16 = 62;
 const PT_LOAD: u32 = 1;
-const HIGHER_HALF_MIN: u64 = 0xFFFF_8000_0000_0000;
-const USER_LOWER_HALF_MAX: u64 = 0x0000_7FFF_FFFF_F000;
+const HIGHER_HALF_MIN: u64 = KERN_HIGHER_HALF_MIN;
 
 /// Validated ELF64 image summary ready for UEFI loader W^X mapping.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
