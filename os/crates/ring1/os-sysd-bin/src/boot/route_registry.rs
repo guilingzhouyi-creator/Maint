@@ -31,11 +31,15 @@ pub const CORE_TELEMETRY_ROUTES: &[(u16, u32)] = &[
     (DOMAIN_CONSOLE, OP_CONSOLE_STATUS),
     (DOMAIN_SCHED, OP_PROCMGR_SCHED_STATS),
     (DOMAIN_MEMORY, OP_PROCMGR_MEM_STATS),
+    (DOMAIN_GOV, OP_GOV_INSPECT),
+    (DOMAIN_COMPOSITOR, OP_COMPOSITOR_STATS),
+];
+
+/// Declarative route table for live hardware inventory & ACPI firmware queries (`provider_idx = 4`).
+pub const CORE_HW_FW_ROUTES: &[(u16, u32)] = &[
     (DOMAIN_DEVMGR, OP_DEVMGR_PROBE),
     (DOMAIN_DEVMGR, OP_DEVMGR_TREE),
     (DOMAIN_FIRMWARE, OP_FW_TELEMETRY_READ),
-    (DOMAIN_GOV, OP_GOV_INSPECT),
-    (DOMAIN_COMPOSITOR, OP_COMPOSITOR_STATS),
 ];
 
 /// Declarative route table for live process table & structured rescue diagnostics (`provider_idx = 3`).
@@ -118,7 +122,8 @@ const _: () = {
                 let in_q = slice_has_route(CORE_TELEMETRY_ROUTES, dom, op)
                     || slice_has_route(CORE_CATALOG_ROUTES, dom, op)
                     || slice_has_route(CORE_STORAGE_QUERY_ROUTES, dom, op)
-                    || slice_has_route(CORE_PROC_RESCUE_ROUTES, dom, op);
+                    || slice_has_route(CORE_PROC_RESCUE_ROUTES, dom, op)
+                    || slice_has_route(CORE_HW_FW_ROUTES, dom, op);
                 let in_h = idx_slice_has_route(CORE_HANDLER_ROUTES, dom, op);
                 let in_t2 = idx_slice_has_route(CORE_T2_ROUTES, dom, op);
                 assert!(in_q || in_h || in_t2, "unrouted core IDL operation");
@@ -147,6 +152,9 @@ pub fn register_core_query_routes<const CAP: usize>(
     }
     for &(dom, op) in CORE_PROC_RESCUE_ROUTES {
         let _ = qreg.register(dom, op, 3)?;
+    }
+    for &(dom, op) in CORE_HW_FW_ROUTES {
+        let _ = qreg.register(dom, op, 4)?;
     }
     Ok(())
 }
@@ -232,14 +240,14 @@ impl<const CAP: usize> QueryProviderPort for IdlCatalogQueryProvider<'_, CAP> {
         {
             return Err(KernelErrorCode::PermissionDenied);
         }
-        out.reset_with_title_bytes(b"IDL CONTRACT SPECIFICATION (idl.inspect)");
-        for col in [
-            IdlColumnDesc::new("FIELD", 20),
-            IdlColumnDesc::new("VALUE", 28),
-            IdlColumnDesc::new("SCOPE", 14),
-        ] {
-            let _ = out.add_column(col);
-        }
+        out.reset_with_columns(
+            b"IDL CONTRACT SPECIFICATION (idl.inspect)",
+            &[
+                IdlColumnDesc::new("FIELD", 20),
+                IdlColumnDesc::new("VALUE", 28),
+                IdlColumnDesc::new("SCOPE", 14),
+            ],
+        );
         let mut sha_buf = [0u8; 32];
         let mut sp = 0usize;
         for &b in c.schema_sha256.iter().take(12) {
@@ -251,10 +259,10 @@ impl<const CAP: usize> QueryProviderPort for IdlCatalogQueryProvider<'_, CAP> {
         dp = copy_ascii_at(&mut dom_op, dp, ":0x");
         dp = write_hex32_upper(&mut dom_op, dp, c.operation_id);
         let rows = [
-            ("verb", IdlCell::text(c.name_str()), "ring1.idl"),
+            ("verb", IdlCell::from_str_trunc(c.name_str()), "ring1.idl"),
             (
                 "route_id",
-                IdlCell::text(str_from_fixed(&dom_op, dp)),
+                IdlCell::from_str_trunc(str_from_fixed(&dom_op, dp)),
                 "ring1.idl",
             ),
             (
@@ -274,12 +282,12 @@ impl<const CAP: usize> QueryProviderPort for IdlCatalogQueryProvider<'_, CAP> {
             ),
             (
                 "schema_sha256",
-                IdlCell::text(str_from_fixed(&sha_buf, sp)),
+                IdlCell::from_str_trunc(str_from_fixed(&sha_buf, sp)),
                 "ring1.idl",
             ),
         ];
         for &(k, v, sc) in &rows {
-            let _ = out.push_row(&[IdlCell::text(k), v, IdlCell::text(sc)]);
+            crate::providers::telemetry::push_kv_row(out, k, v, sc);
         }
         for ps in c.active_params() {
             let mut pk = [0u8; 32];
@@ -290,11 +298,12 @@ impl<const CAP: usize> QueryProviderPort for IdlCatalogQueryProvider<'_, CAP> {
             } else {
                 "optional"
             };
-            let _ = out.push_row(&[
-                IdlCell::text(str_from_fixed(&pk, kp)),
-                IdlCell::text(ps.prim_type.type_label()),
-                IdlCell::text(req),
-            ]);
+            crate::providers::telemetry::push_kv_text(
+                out,
+                str_from_fixed(&pk, kp),
+                ps.prim_type.type_label(),
+                req,
+            );
         }
         Ok(true)
     }

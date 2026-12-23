@@ -83,6 +83,7 @@ pub fn mount_args_need_rw_approval(
     is_rw && !has_approval
 }
 
+#[inline(never)]
 pub(crate) fn open_wire_reader<'a>(
     domain_id: u16,
     operation_id: u32,

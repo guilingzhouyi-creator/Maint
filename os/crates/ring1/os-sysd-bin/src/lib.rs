@@ -87,6 +87,15 @@ pub struct SysdRuntimeState {
     pub observed_l0_frames: u64,
     pub active_theme_id: u16,
     pub proc_snapshot: os_abi::proc_snapshot::ProcessTableView,
+    pub runtime_telem: os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot,
+    pub hw_devices:
+        [os_abi::device_abi::DeviceDesc; os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS],
+    pub hw_device_count: u8,
+    pub hw_topology_epoch: u32,
+    pub fw_nodes: [os_abi::firmware_abi::FirmwareNodeDesc;
+        os_abi::constants::KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES],
+    pub fw_node_count: u8,
+    pub fw_acpi_flags: u32,
     pub rescue_diags: [os_abi::rescue_diag::RescueDiagnosticRecord; 8],
     pub rescue_diag_count: u8,
 }
@@ -145,6 +154,15 @@ impl SysdRuntimeState {
             observed_l0_frames: 0,
             active_theme_id: ConsoleThemePreset::SlateDark as u16,
             proc_snapshot: os_abi::proc_snapshot::ProcessTableView::EMPTY,
+            runtime_telem: os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot::ZERO,
+            hw_devices: [os_abi::device_abi::DeviceDesc::empty();
+                os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS],
+            hw_device_count: 0,
+            hw_topology_epoch: 0,
+            fw_nodes: [os_abi::firmware_abi::FirmwareNodeDesc::empty();
+                os_abi::constants::KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES],
+            fw_node_count: 0,
+            fw_acpi_flags: 0,
             rescue_diags: [os_abi::rescue_diag::RescueDiagnosticRecord::EMPTY; 8],
             rescue_diag_count: 0,
         }
@@ -389,6 +407,19 @@ fn run_sysd_loop(
                 portal.with_regions(|r| {
                     if let Some(pv) = r.proc_table.read_consistent() {
                         state.proc_snapshot = pv;
+                    }
+                    if let Some(rt) = r.runtime_telem.read_consistent() {
+                        state.runtime_telem = rt;
+                    }
+                    if let Ok((n, ep)) = r.hw_inventory.read_consistent(None, &mut state.hw_devices)
+                    {
+                        state.hw_device_count = n as u8;
+                        state.hw_topology_epoch = ep;
+                    }
+                    if let Ok((fn_cnt, flags)) = r.fw_snapshot.read_consistent(&mut state.fw_nodes)
+                    {
+                        state.fw_node_count = fn_cnt as u8;
+                        state.fw_acpi_flags = flags;
                     }
                     state.rescue_diag_count =
                         r.rescue_diag.snapshot_latest(&mut state.rescue_diags) as u8;

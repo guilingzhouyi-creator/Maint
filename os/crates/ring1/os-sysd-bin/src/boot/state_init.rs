@@ -34,6 +34,15 @@ impl SysdRuntimeState {
         observed_l0_frames: 0,
         active_theme_id: 0,
         proc_snapshot: os_abi::proc_snapshot::ProcessTableView::EMPTY,
+        runtime_telem: os_abi::runtime_telemetry::KernelRuntimeTelemetrySnapshot::ZERO,
+        hw_devices: [os_abi::device_abi::DeviceDesc::empty();
+            os_abi::constants::KERN_CONSOLE_SHM_HW_INVENTORY_MAX_DEVS],
+        hw_device_count: 0,
+        hw_topology_epoch: 0,
+        fw_nodes: [os_abi::firmware_abi::FirmwareNodeDesc::empty();
+            os_abi::constants::KERN_CONSOLE_SHM_FW_SNAPSHOT_MAX_NODES],
+        fw_node_count: 0,
+        fw_acpi_flags: 0,
         rescue_diags: [os_abi::rescue_diag::RescueDiagnosticRecord::EMPTY; 8],
         rescue_diag_count: 0,
     };

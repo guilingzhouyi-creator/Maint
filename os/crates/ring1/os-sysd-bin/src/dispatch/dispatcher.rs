@@ -26,6 +26,7 @@ pub use crate::dispatch::reply_fmt::{
     diagnostic_reason_for_op, seal_error_table_reply, seal_notice_table_reply,
     seal_t2_preview_reply, seal_typed_table_reply, validate_operation_ir,
 };
+use crate::providers::hw_fw_provider::HwAndFirmwareQueryProvider;
 use crate::providers::proc_provider::{FocusSwitchHandler, ProcAndRescueQueryProvider};
 use crate::providers::storage_fs::StorageFsHandler;
 use crate::providers::storage_query::{StorageQueryProvider, StorageSnapshotHandler};
@@ -133,11 +134,24 @@ impl SysdRuntimeState {
 
         // 1. Registered read-only QueryProviderRegistry dispatch.
         if let Some(pidx) = self.query_routes.resolve(req.domain_id, req.operation_id) {
+            let wd_lbl = match self.watchdog.state() {
+                os_abi::stream_abi::RenderWatchdogState::Healthy => "healthy",
+                os_abi::stream_abi::RenderWatchdogState::L1Throttled => "l1_throttle",
+                os_abi::stream_abi::RenderWatchdogState::L2RerenderForced => "l2_rerender",
+                os_abi::stream_abi::RenderWatchdogState::L3RestartRequired => "l3_restart",
+            };
             let telem_prov = LiveTelemetryQueryProvider {
                 status,
+                rt: self.runtime_telem,
+                proc_view: &self.proc_snapshot,
                 comp: self.compositor.snapshot_stats(),
                 active_theme_id: self.active_theme_id,
-                disks_online: u16::from(self.storage.device_count),
+                storage_epoch: self.storage.blk_store.gen_epoch(),
+                approvals_pending: self.approvals.pending_count() as u64,
+                receipts_active: self.receipts.count() as u64,
+                upcalls_drained: self.upcalls_drained,
+                watchdog_state: wd_lbl,
+                schema_fingerprint: req.schema_fingerprint,
             };
             let idl_prov = IdlCatalogQueryProvider {
                 registry: &self.registry,
@@ -154,8 +168,18 @@ impl SysdRuntimeState {
                 rescue_diags: &self.rescue_diags[..diag_n],
                 schema_fingerprint: req.schema_fingerprint,
             };
-            let providers: [&dyn QueryProviderPort; 4] =
-                [&telem_prov, &idl_prov, &stor_prov, &proc_prov];
+            let hw_n = usize::from(self.hw_device_count).min(self.hw_devices.len());
+            let fw_n = usize::from(self.fw_node_count).min(self.fw_nodes.len());
+            let hw_fw_prov = HwAndFirmwareQueryProvider {
+                hw_devices: &self.hw_devices[..hw_n],
+                hw_epoch: self.hw_topology_epoch,
+                fw_nodes: &self.fw_nodes[..fw_n],
+                runtime_telem: self.runtime_telem,
+                disks_online: u16::from(self.storage.device_count),
+                schema_fingerprint: req.schema_fingerprint,
+            };
+            let providers: [&dyn QueryProviderPort; 5] =
+                [&telem_prov, &idl_prov, &stor_prov, &proc_prov, &hw_fw_prov];
             let qctx = QueryContext {
                 operation_id: req.operation_id,
                 peer,

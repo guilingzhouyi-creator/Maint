@@ -50,11 +50,11 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                 if devs.is_empty() {
                     let _ = out.push_row(&[
                         IdlCell::U64(0),
-                        IdlCell::text("none"),
+                        IdlCell::from_str_trunc("none"),
                         IdlCell::Bytes(0),
                         IdlCell::Bytes(0),
                         IdlCell::U64(0),
-                        IdlCell::text("NO-DISK"),
+                        IdlCell::from_str_trunc("NO-DISK"),
                     ]);
                 }
                 Ok(true)
@@ -127,14 +127,14 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                     }
                 }
                 let reclaimable = self.storage.r1_reclaimable_bytes.min(limit_bytes);
-                out.reset_with_title_bytes(b"CACHE RECLAIM PREVIEW (storage.cache.plan)");
-                for col in [
-                    IdlColumnDesc::new("METRIC", 22),
-                    IdlColumnDesc::new("VALUE", 22),
-                    IdlColumnDesc::new("POLICY", 16),
-                ] {
-                    let _ = out.add_column(col);
-                }
+                out.reset_with_columns(
+                    b"CACHE RECLAIM PREVIEW (storage.cache.plan)",
+                    &[
+                        IdlColumnDesc::new("METRIC", 22),
+                        IdlColumnDesc::new("VALUE", 22),
+                        IdlColumnDesc::new("POLICY", 16),
+                    ],
+                );
                 let rows = [
                     (
                         "ttl_threshold",
@@ -150,7 +150,8 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                     ),
                 ];
                 for &(k, v, p) in &rows {
-                    let _ = out.push_row(&[IdlCell::text(k), v, IdlCell::text(p)]);
+                    let _ =
+                        out.push_row(&[IdlCell::from_str_trunc(k), v, IdlCell::from_str_trunc(p)]);
                 }
                 Ok(true)
             }
@@ -170,17 +171,17 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                         }
                     }
                 }
-                out.reset_with_title_bytes(b"SESSION NAMESPACE MOUNTS (ns.mounts.stat)");
-                for col in [
-                    IdlColumnDesc::new("MOUNT", 6),
-                    IdlColumnDesc::new("VOL", 6),
-                    IdlColumnDesc::new("TARGET", 20),
-                    IdlColumnDesc::new("MODE", 6),
-                    IdlColumnDesc::new("LIFETIME", 10),
-                    IdlColumnDesc::new("NS_VER", 7),
-                ] {
-                    let _ = out.add_column(col);
-                }
+                out.reset_with_columns(
+                    b"SESSION NAMESPACE MOUNTS (ns.mounts.stat)",
+                    &[
+                        IdlColumnDesc::new("MOUNT", 6),
+                        IdlColumnDesc::new("VOL", 6),
+                        IdlColumnDesc::new("TARGET", 20),
+                        IdlColumnDesc::new("MODE", 6),
+                        IdlColumnDesc::new("LIFETIME", 10),
+                        IdlColumnDesc::new("NS_VER", 7),
+                    ],
+                );
                 let ns_ver = u64::from(self.volumes.namespace_version());
                 let mut count = 0usize;
                 self.volumes.for_each_mount(|m| {
@@ -204,9 +205,9 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                     let _ = out.push_row(&[
                         IdlCell::U64(m.mount_id),
                         IdlCell::U64(m.volume_ref.resource_id),
-                        IdlCell::text(target),
-                        IdlCell::text(mode_s),
-                        IdlCell::text(life_s),
+                        IdlCell::from_str_trunc(target),
+                        IdlCell::from_str_trunc(mode_s),
+                        IdlCell::from_str_trunc(life_s),
                         IdlCell::U64(ns_ver),
                     ]);
                     count += 1;
@@ -215,9 +216,9 @@ impl QueryProviderPort for StorageQueryProvider<'_> {
                     let _ = out.push_row(&[
                         IdlCell::U64(0),
                         IdlCell::U64(0),
-                        IdlCell::text("(no active mounts)"),
-                        IdlCell::text("-"),
-                        IdlCell::text("session"),
+                        IdlCell::from_str_trunc("(no active mounts)"),
+                        IdlCell::from_str_trunc("-"),
+                        IdlCell::from_str_trunc("session"),
                         IdlCell::U64(ns_ver),
                     ]);
                 }

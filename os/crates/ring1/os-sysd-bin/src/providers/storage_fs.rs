@@ -29,26 +29,26 @@ pub(crate) fn handle_storage_fs_query(
 ) -> Result<bool, KernelErrorCode> {
     match ctx.operation_id {
         OP_STORAGE_DISK_PARTITIONS => {
-            out.reset_with_title_bytes(b"BLOCK PARTITION TABLE (disk.partitions)");
-            for col in [
-                IdlColumnDesc::new("PART", 6),
-                IdlColumnDesc::new("SCHEME", 8),
-                IdlColumnDesc::new("START_LBA", 11),
-                IdlColumnDesc::new("SIZE", 22),
-                IdlColumnDesc::new("NAME", 18),
-            ] {
-                let _ = out.add_column(col);
-            }
+            out.reset_with_columns(
+                b"BLOCK PARTITION TABLE (disk.partitions)",
+                &[
+                    IdlColumnDesc::new("PART", 6),
+                    IdlColumnDesc::new("SCHEME", 8),
+                    IdlColumnDesc::new("START_LBA", 11),
+                    IdlColumnDesc::new("SIZE", 22),
+                    IdlColumnDesc::new("NAME", 18),
+                ],
+            );
             let parts = storage.active_partitions();
             let scheme_lbl = storage.partition_scheme.label();
             if parts.is_empty() {
                 let total_b = storage.blk_handle.total_sectors.saturating_mul(512);
                 let _ = out.push_row(&[
                     IdlCell::U64(0),
-                    IdlCell::text(scheme_lbl),
+                    IdlCell::from_str_trunc(scheme_lbl),
                     IdlCell::U64(0),
                     IdlCell::Bytes(total_b),
-                    IdlCell::text(if storage.blk_handle.attached {
+                    IdlCell::from_str_trunc(if storage.blk_handle.attached {
                         "raw-s0-pool"
                     } else {
                         "no-disk"
@@ -63,10 +63,10 @@ pub(crate) fn handle_storage_fs_query(
                     };
                     let _ = out.push_row(&[
                         IdlCell::U64(u64::from(p.index)),
-                        IdlCell::text(p.scheme_kind().label()),
+                        IdlCell::from_str_trunc(p.scheme_kind().label()),
                         IdlCell::U64(p.start_lba),
                         IdlCell::Bytes(p.byte_len(512)),
-                        IdlCell::text(name),
+                        IdlCell::from_str_trunc(name),
                     ]);
                 }
             }
@@ -106,16 +106,16 @@ pub(crate) fn handle_storage_fs_query(
             tp = copy_ascii_at(&mut tbuf, tp, " entries=");
             tp = write_u64_dec(&mut tbuf, tp, u64::from(cur.total_rows));
             tp = copy_ascii_at(&mut tbuf, tp, "]");
-            out.reset_with_title_bytes(&tbuf[..tp]);
-            for col in [
-                IdlColumnDesc::new("ID", 5),
-                IdlColumnDesc::new("KIND", 11),
-                IdlColumnDesc::new("NAME", 20),
-                IdlColumnDesc::new("SIZE", 14),
-                IdlColumnDesc::new("VER", 5),
-            ] {
-                let _ = out.add_column(col);
-            }
+            out.reset_with_columns(
+                &tbuf[..tp],
+                &[
+                    IdlColumnDesc::new("ID", 5),
+                    IdlColumnDesc::new("KIND", 11),
+                    IdlColumnDesc::new("NAME", 20),
+                    IdlColumnDesc::new("SIZE", 14),
+                    IdlColumnDesc::new("VER", 5),
+                ],
+            );
             if include_self && let Some(pe) = parent_entry {
                 let sz = if pe.kind() == StorageEntryKind::Collection {
                     storage.catalog.subtree_logical_bytes(pe.entry_id)
@@ -124,8 +124,8 @@ pub(crate) fn handle_storage_fs_query(
                 };
                 let _ = out.push_row(&[
                     IdlCell::U64(pe.entry_id),
-                    IdlCell::text("self"),
-                    IdlCell::text(pe.name_str()),
+                    IdlCell::from_str_trunc("self"),
+                    IdlCell::from_str_trunc(pe.name_str()),
                     IdlCell::Bytes(sz),
                     IdlCell::U64(pe.version),
                 ]);
@@ -133,8 +133,8 @@ pub(crate) fn handle_storage_fs_query(
             for e in page.iter().take(n) {
                 let _ = out.push_row(&[
                     IdlCell::U64(e.entry_id),
-                    IdlCell::text(e.kind().label()),
-                    IdlCell::text(e.name_str()),
+                    IdlCell::from_str_trunc(e.kind().label()),
+                    IdlCell::from_str_trunc(e.name_str()),
                     IdlCell::Bytes(e.logical_bytes),
                     IdlCell::U64(e.version),
                 ]);
@@ -142,8 +142,8 @@ pub(crate) fn handle_storage_fs_query(
             if n == 0 && !include_self {
                 let _ = out.push_row(&[
                     IdlCell::U64(parent_id),
-                    IdlCell::text("empty"),
-                    IdlCell::text("(no entries)"),
+                    IdlCell::from_str_trunc("empty"),
+                    IdlCell::from_str_trunc("(no entries)"),
                     IdlCell::Bytes(0),
                     IdlCell::U64(u64::from(cur.total_rows)),
                 ]);
@@ -171,25 +171,25 @@ pub(crate) fn handle_storage_fs_query(
                 .catalog
                 .stat_entry(entry_id)
                 .ok_or(KernelErrorCode::ResourceNotFound)?;
-            out.reset_with_title_bytes(b"STORAGE ENTRY METADATA (storage.stat)");
-            for col in [
-                IdlColumnDesc::new("METRIC", 22),
-                IdlColumnDesc::new("VALUE", 26),
-                IdlColumnDesc::new("DOMAIN", 14),
-            ] {
-                let _ = out.add_column(col);
-            }
+            out.reset_with_columns(
+                b"STORAGE ENTRY METADATA (storage.stat)",
+                &[
+                    IdlColumnDesc::new("METRIC", 22),
+                    IdlColumnDesc::new("VALUE", 26),
+                    IdlColumnDesc::new("DOMAIN", 14),
+                ],
+            );
             let base_rows = [
                 ("entry_id", IdlCell::U64(e.entry_id)),
                 ("parent_id", IdlCell::U64(e.parent_id)),
-                ("kind", IdlCell::text(e.kind().label())),
-                ("name", IdlCell::text(e.name_str())),
+                ("kind", IdlCell::from_str_trunc(e.kind().label())),
+                ("name", IdlCell::from_str_trunc(e.name_str())),
                 ("logical_bytes", IdlCell::Bytes(e.logical_bytes)),
                 ("physical_bytes", IdlCell::Bytes(e.physical_bytes)),
                 ("version", IdlCell::U64(e.version)),
             ];
             for &(k, v) in &base_rows {
-                let _ = out.push_row(&[IdlCell::text(k), v, IdlCell::text("ring1.storage")]);
+                crate::providers::telemetry::push_kv_row(out, k, v, "ring1.storage");
             }
             if include_tree && let Ok(sz) = storage.catalog.size_tree_for(entry_id) {
                 let tree_rows = [
@@ -206,7 +206,7 @@ pub(crate) fn handle_storage_fs_query(
                     ),
                 ];
                 for &(k, v) in &tree_rows {
-                    let _ = out.push_row(&[IdlCell::text(k), v, IdlCell::text("ring1.tree")]);
+                    crate::providers::telemetry::push_kv_row(out, k, v, "ring1.tree");
                 }
             }
             Ok(true)

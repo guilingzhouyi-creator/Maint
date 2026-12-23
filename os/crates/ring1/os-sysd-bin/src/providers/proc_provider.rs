@@ -99,10 +99,7 @@ impl ProcAndRescueQueryProvider<'_> {
                 }
             }
         }
-        out.reset_with_title_bytes(b"ACTIVE KERNEL & USER PROCESSES (proc.list)");
-        for col in PROC_COLS {
-            let _ = out.add_column(col);
-        }
+        out.reset_with_columns(b"ACTIVE KERNEL & USER PROCESSES (proc.list)", &PROC_COLS);
         for p in self.proc_view.active_entries() {
             if let Some(rf) = ring_filter
                 && p.ring != rf
@@ -118,13 +115,13 @@ impl ProcAndRescueQueryProvider<'_> {
             let dom_str = format_domain_short(p.domain_id, &mut dbuf);
             let _ = out.push_row(&[
                 IdlCell::U64(u64::from(p.pid)),
-                IdlCell::text(p.name_str()),
-                IdlCell::text(p.ring_label()),
-                IdlCell::text(p.realm_label()),
-                IdlCell::text(p.state_enum().label()),
+                IdlCell::from_str_trunc(p.name_str()),
+                IdlCell::from_str_trunc(p.ring_label()),
+                IdlCell::from_str_trunc(p.realm_label()),
+                IdlCell::from_str_trunc(p.state_enum().label()),
                 IdlCell::Bytes(p.committed_bytes()),
                 IdlCell::U64(p.vtime_ticks),
-                IdlCell::text(dom_str),
+                IdlCell::from_str_trunc(dom_str),
             ]);
         }
         Ok(true)
@@ -160,10 +157,7 @@ impl ProcAndRescueQueryProvider<'_> {
                 }
             }
         }
-        out.reset_with_title_bytes(b"RESCUE DIAGNOSTIC RING (rescue.diag)");
-        for col in RESCUE_COLS {
-            let _ = out.add_column(col);
-        }
+        out.reset_with_columns(b"RESCUE DIAGNOSTIC RING (rescue.diag)", &RESCUE_COLS);
         let mut pushed = 0usize;
         for rec in self.rescue_diags {
             if pushed >= limit {
@@ -180,26 +174,26 @@ impl ProcAndRescueQueryProvider<'_> {
             }
             let _ = out.push_row(&[
                 IdlCell::U64(u64::from(rec.seq)),
-                IdlCell::text(layer.label()),
-                IdlCell::text(RescueDiagClass::from_u8(rec.diag_class).label()),
+                IdlCell::from_str_trunc(layer.label()),
+                IdlCell::from_str_trunc(RescueDiagClass::from_u8(rec.diag_class).label()),
                 IdlCell::U64(u64::from(rec.pid)),
                 IdlCell::U64(u64::from(rec.err_code)),
                 IdlCell::U64(u64::from(rec.stage_id)),
                 IdlCell::U64(u64::from(rec.detail_code)),
-                IdlCell::text(RescueHintCode::from_u16(rec.hint_code).label()),
+                IdlCell::from_str_trunc(RescueHintCode::from_u16(rec.hint_code).label()),
             ]);
             pushed += 1;
         }
         if pushed == 0 {
             let _ = out.push_row(&[
                 IdlCell::U64(0),
-                IdlCell::text("R0"),
-                IdlCell::text("healthy"),
+                IdlCell::from_str_trunc("R0"),
+                IdlCell::from_str_trunc("healthy"),
                 IdlCell::U64(0),
                 IdlCell::U64(0),
                 IdlCell::U64(0),
                 IdlCell::U64(0),
-                IdlCell::text("no_faults"),
+                IdlCell::from_str_trunc("no_faults"),
             ]);
         }
         Ok(true)

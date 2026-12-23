@@ -29,6 +29,7 @@ pub fn run_all_gates(os_root: &Path) -> Vec<GateViolation> {
     crate::user_idl_gates::check_user_alloc_idl_and_arch_literals(os_root, &crates, &mut out);
     crate::security_gates::check_jargon_secrets_and_color_isolation(os_root, &crates, &mut out);
     crate::isolation_dod::check_data_driver_isolation_and_dod(os_root, &crates, &mut out);
+    crate::telemetry_gates::check_no_mock_telemetry_and_page0_locks(os_root, &crates, &mut out);
     crate::arch_kani::check_arch_submodule_unsafe_budgets(os_root, &mut out);
     crate::arch_kani::check_kani_unwind_and_shards(os_root, &mut out);
     out
