@@ -4,7 +4,7 @@
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::catalog_view::CatalogProjectionEntry;
 use os_abi::color_abi::{
-    PAL_BG, PAL_PROMPT_OK, PAL_TOK_COMMAND, PAL_TOK_DURATION, PAL_TOK_ERROR, PAL_TOK_MUTED,
+    PAL_BG, PAL_FG, PAL_PROMPT_OK, PAL_TOK_COMMAND, PAL_TOK_DURATION, PAL_TOK_ERROR, PAL_TOK_MUTED,
     PAL_TOK_NUMBER, PAL_TOK_PARAM, PAL_TOK_STRING, PAL_TOK_TYPE,
 };
 use os_abi::constants::{IDL_CONTRACT_LOCAL_RING2, IDL_PARAM_REQUIRED};
@@ -208,6 +208,37 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     ) {
         self.render_table_inner(table, Some((freshness, badge)));
         self.finish_active_job(0);
+        self.advance_to_new_prompt();
+    }
+
+    /// Render a Ring 1-delivered single-line notice or error with its provenance badge.
+    pub fn render_notice_with_provenance(
+        &mut self,
+        text: &str,
+        status: u16,
+        freshness: DataFreshness,
+        badge: StreamOriginBadge,
+    ) {
+        let row = self.newline_scrolled();
+        let mut pfx = [0u8; 32];
+        let pfx_len = badge.format_prefix(&mut pfx);
+        let pfx_col = self.grid.write_str_at(
+            row,
+            0,
+            str_from_fixed(&pfx, pfx_len),
+            if freshness.is_computable() {
+                PAL_TOK_MUTED
+            } else {
+                PAL_TOK_ERROR
+            },
+            PAL_BG,
+        );
+        let msg_fg = if status == 0 { PAL_FG } else { PAL_TOK_ERROR };
+        let _ = self
+            .grid
+            .write_str_at(row, pfx_col.saturating_add(1), text, msg_fg, PAL_BG);
+        self.set_last_cmd_ok(status == 0);
+        self.finish_active_job(i32::from(status));
         self.advance_to_new_prompt();
     }
 

@@ -178,6 +178,7 @@ impl SysdRuntimeState {
         peer: os_abi::operation_abi::AuthenticatedPeer,
         render_epoch: u32,
         now_tick: u64,
+        typed_table: &mut os_abi::console_shm::ConsoleTypedTableReply,
         reply: &mut os_abi::console_shm::ConsoleIpcReply,
     ) -> bool {
         let target_rid = if req.wire_len >= 8 {
@@ -192,30 +193,30 @@ impl SysdRuntimeState {
             .request_cancel_for_principal(peer.session_id, target_rid, now_tick)
         {
             Ok(_) => {
-                crate::dispatch::reply_fmt::push_reply_line(
+                crate::dispatch::reply_fmt::seal_notice_table_reply(
                     reply,
+                    typed_table,
+                    0,
                     req.req_seq,
                     req.domain_id,
                     os_abi::operation_abi::DataFreshness::Live,
                     render_epoch,
-                    now_tick,
                     b"RING1 CANCEL_REQUESTED (same-principal)",
+                    target_rid,
                 );
-                crate::dispatch::reply_fmt::finalize_reply_eof(reply);
                 true
             }
             Err(err) => {
-                crate::dispatch::reply_fmt::push_error_reply(
+                crate::dispatch::reply_fmt::seal_error_table_reply(
                     reply,
+                    typed_table,
                     req.req_seq,
                     req.domain_id,
                     os_abi::operation_abi::DataFreshness::Live,
                     render_epoch,
-                    now_tick,
                     err,
                     "cancel denied or receipt not cancellable",
                 );
-                crate::dispatch::reply_fmt::finalize_reply_eof(reply);
                 false
             }
         }

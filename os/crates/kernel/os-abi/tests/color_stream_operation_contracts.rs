@@ -260,15 +260,17 @@ fn operation_enums_plan_fsm_and_catalog_projection_lcp() {
     assert!(dst_view.lookup_by_name("dev.list").is_some());
 
     let mut rep = os_abi::console_shm::ConsoleIpcReply::empty();
+    assert_eq!(
+        core::mem::size_of::<os_abi::console_shm::ConsoleIpcReply>(),
+        64
+    );
     rep.req_seq = 99;
-    rep.chunk_count = 3;
     rep.status = 7;
-    rep.chunks[0].payload[0] = 0xAA;
+    rep.receipt_id = 42;
     rep.reset_header();
     assert_eq!(rep.req_seq, 0);
-    assert_eq!(rep.chunk_count, 0);
     assert_eq!(rep.status, 0);
-    assert_eq!(rep.chunks[0].payload[0], 0xAA);
+    assert_eq!(rep.receipt_id, 0);
 }
 
 #[test]

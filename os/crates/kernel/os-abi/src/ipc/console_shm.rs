@@ -9,8 +9,7 @@ pub const CONSOLE_IPC_FLAG_CANCEL_JOB: u16 = 1 << 2;
 pub const KERN_WAIT_FLAG_COMMIT_DIRTY: u64 = 1u64 << 63;
 
 pub use crate::typed_table_reply::{
-    ABI_TYPED_TABLE_REPLY_MAGIC, ConsoleTypedTableReply, REPLY_KIND_STREAM_CHUNKS,
-    REPLY_KIND_TYPED_TABLE,
+    ABI_TYPED_TABLE_REPLY_MAGIC, ConsoleTypedTableReply, TYPED_TABLE_NOTICE_MAX_BYTES,
 };
 
 /// Syscall completion op code returned by CPL3 console to exit back to Ring 0 cleanly.
@@ -21,53 +20,13 @@ pub const KERN_USER_EXIT_POWER_HALT: u64 = 2;
 pub const KERN_USER_EXIT_PORTAL_ERR: u64 = 3;
 pub const KERN_USER_EXIT_RING2_TERMINATED: u64 = 4;
 
-/// Wakeup reason returned to Ring 1 `SYSD.ELF` from `UserWaitNotify` on Dual-CPL3 IPC handoff.
+/// Wakeup reason returned to Ring 1 `SYSD.ELF` from `UserWaitNotify` on Multi-CPL3 IPC handoff.
 pub const SYSD_WAKE_IDLE_TICK: u64 = 0;
 pub const SYSD_WAKE_IDL_REQUEST: u64 = 1;
 pub const SYSD_WAKE_RING2_EXITED: u64 = 2;
 pub const SYSD_WAKE_RING2_FAULTED: u64 = 3;
 pub const SYSD_WAKE_WATCHDOG_TICK: u64 = 4;
 pub const SYSD_WAKE_DRIVER_FAULT: u64 = 5;
-
-/// Compact inline stream chunk (`64 B` header + `128 B` sanitized UTF-8 row line = `192 B`).
-#[repr(C, align(64))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ConsoleStreamChunkInline {
-    pub header: crate::stream_abi::StreamChunkHeader,
-    pub payload: [u8; 128],
-}
-
-impl ConsoleStreamChunkInline {
-    #[must_use]
-    pub const fn empty() -> Self {
-        Self {
-            header: crate::stream_abi::StreamChunkHeader {
-                magic: 0,
-                abi_version: 0,
-                flags: 0,
-                stream_id: 0,
-                job_id: 0,
-                req_seq: 0,
-                chunk_seq: 0,
-                origin_domain_id: 0,
-                origin_realm: 0,
-                freshness: 0,
-                backpressure_mode: 0,
-                payload_len: 0,
-                row_offset: 0,
-                row_count: 0,
-                reserved0: 0,
-                dropped_chunks_total: 0,
-                render_epoch: 1,
-                reserved1: 0,
-                produced_tick: 0,
-                reserved2: 0,
-                crc32c: 0,
-            },
-            payload: [0; 128],
-        }
-    }
-}
 
 /// Strongly-typed Ring 2 -> Ring 1 request frame written at `KERN_CONSOLE_SHM_IDL_REQ_OFF`.
 #[repr(C, align(64))]
@@ -107,22 +66,24 @@ impl ConsoleIpcRequest {
     }
 }
 
-/// Strongly-typed Ring 1 -> Ring 2 streaming reply batch written at `KERN_CONSOLE_SHM_IPC_REPLY_OFF`.
+/// Compact 64 B Ring 1 -> Ring 2 reply completion header at `KERN_CONSOLE_SHM_IPC_REPLY_OFF`.
+///
+/// All structured table payloads and single-line notices/errors are carried exclusively in the
+/// single-CRC32C Domain D [`ConsoleTypedTableReply`] at `KERN_CONSOLE_SHM_TYPED_TABLE_OFF`.
 #[repr(C, align(64))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConsoleIpcReply {
     pub req_seq: u32,
     pub status: u16,
-    pub chunk_count: u16,
+    pub reserved0: u16,
     pub freshness: u8,
     pub stream_complete: u8,
     pub approval_applied: u8,
-    pub reply_kind: u8,
+    pub reserved1: u8,
     pub render_epoch: u32,
     pub origin_badge: crate::stream_abi::StreamOriginBadge,
     /// Optional Ring 1 `OperationReceiptLedger` receipt ID correlated to the active Ring 2 job.
     pub receipt_id: u64,
-    pub chunks: [ConsoleStreamChunkInline; 16],
 }
 
 impl Default for ConsoleIpcReply {
@@ -132,16 +93,16 @@ impl Default for ConsoleIpcReply {
 }
 
 impl ConsoleIpcReply {
-    /// Reset only the 64 B reply header in-place (skips zeroing 3,072 B of `chunks` on every IPC).
+    /// Reset the 64 B reply header in-place.
     #[inline]
     pub fn reset_header(&mut self) {
         self.req_seq = 0;
         self.status = 0;
-        self.chunk_count = 0;
+        self.reserved0 = 0;
         self.freshness = crate::operation_abi::DataFreshness::Unavailable as u8;
         self.stream_complete = 1;
         self.approval_applied = 0;
-        self.reply_kind = REPLY_KIND_STREAM_CHUNKS;
+        self.reserved1 = 0;
         self.render_epoch = 1;
         self.origin_badge = ZERO_BADGE;
         self.receipt_id = 0;
@@ -152,15 +113,14 @@ impl ConsoleIpcReply {
         Self {
             req_seq: 0,
             status: 0,
-            chunk_count: 0,
+            reserved0: 0,
             freshness: crate::operation_abi::DataFreshness::Unavailable as u8,
             stream_complete: 1,
             approval_applied: 0,
-            reply_kind: REPLY_KIND_STREAM_CHUNKS,
+            reserved1: 0,
             render_epoch: 1,
             origin_badge: ZERO_BADGE,
             receipt_id: 0,
-            chunks: [const { ConsoleStreamChunkInline::empty() }; 16],
         }
     }
 }
@@ -292,6 +252,7 @@ const _: () = {
         KERN_CONSOLE_SHM_IDL_REQ_OFF as usize == 16_384
             && core::mem::size_of::<ConsoleIpcRequest>() <= 4_096
     );
+    assert!(core::mem::size_of::<ConsoleIpcReply>() == 64);
     assert!(KERN_CONSOLE_SHM_IPC_REPLY_OFF == 20_480);
     assert!(
         KERN_CONSOLE_SHM_IPC_REPLY_OFF + core::mem::size_of::<ConsoleIpcReply>()

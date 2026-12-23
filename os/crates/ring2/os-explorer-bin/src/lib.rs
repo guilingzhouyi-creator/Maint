@@ -13,9 +13,7 @@
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
 use os_abi::color_abi::{ConsoleThemePreset, PAL_BG, PAL_FG, PAL_LIST_SEL_BG, PAL_TOK_COMMAND};
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
-use os_abi::console_shm::{
-    KERN_USER_EXIT_PORTAL_ERR, KERN_USER_EXIT_SELFCHECK_OK, REPLY_KIND_TYPED_TABLE,
-};
+use os_abi::console_shm::{KERN_USER_EXIT_PORTAL_ERR, KERN_USER_EXIT_SELFCHECK_OK};
 use os_abi::constants::{
     DOMAIN_STORAGE, KERN_CONSOLE_SHM_LOCALE_BYTES, KEY_DOWN, KEY_ESC, KEY_UP, OP_STORAGE_LIST,
     UI_FB_MIN_HEIGHT_PX, UI_FB_MIN_WIDTH_PX,
@@ -101,7 +99,7 @@ impl ExplorerApp {
             wire_args: &[],
         };
         let _ = host.call_ring1_idl(&spec, |reply, tt, _hb| {
-            if reply.reply_kind == REPLY_KIND_TYPED_TABLE && tt.validate(seq).is_ok() {
+            if tt.validate(seq).is_ok() && tt.table.col_count > 0 {
                 let n = usize::from(tt.table.row_count).min(MAX_ROWS);
                 self.row_count = n as u8;
                 for i in 0..n {

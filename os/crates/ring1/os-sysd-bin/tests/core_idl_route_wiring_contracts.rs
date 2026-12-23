@@ -7,7 +7,6 @@
 use os_abi::catalog_view::CatalogProjectionView;
 use os_abi::console_shm::{
     CONSOLE_IPC_FLAG_PREVIEW, ConsoleIpcReply, ConsoleIpcRequest, ConsoleTypedTableReply,
-    REPLY_KIND_TYPED_TABLE,
 };
 use os_abi::constants::{
     DOMAIN_COMPOSITOR, DOMAIN_IDL_REGISTRY, DOMAIN_NS, DOMAIN_STORAGE, IDL_CONTRACT_LOCAL_RING2,
@@ -46,14 +45,6 @@ fn live_telem() -> KernelFastStatusSnapshot {
         provider_ready_flags: 1,
         ..KernelFastStatusSnapshot::EMPTY
     }
-}
-
-fn first_chunk_str(reply: &ConsoleIpcReply) -> &str {
-    if reply.chunk_count == 0 {
-        return "";
-    }
-    let len = usize::from(reply.chunks[0].header.payload_len).min(128);
-    core::str::from_utf8(&reply.chunks[0].payload[..len]).unwrap_or("")
 }
 
 #[test]
@@ -158,28 +149,12 @@ fn f1_missing_5_ops_honest_disk_targeted_unmount_and_compositor_stats() {
         schema_fingerprint: disk_fp,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(state.handle_non_t2_with_typed_table(
-        &disk_req,
-        peer,
-        telem,
-        10,
-        &[],
-        Some(&mut typed),
-        &mut reply,
-    ));
-    assert_eq!(reply.reply_kind, REPLY_KIND_TYPED_TABLE);
+    assert!(state.dispatch_request(&disk_req, peer, telem, 10, &[], &mut typed, &mut reply));
+    assert_eq!(typed.validate(1), Ok(()));
     assert_eq!(typed.table.rows[0][2], IdlCell::Bytes(0));
 
     state.storage.sync_online_blk0(4096, 8192, 5);
-    assert!(state.handle_non_t2_with_typed_table(
-        &disk_req,
-        peer,
-        telem,
-        11,
-        &[],
-        Some(&mut typed),
-        &mut reply,
-    ));
+    assert!(state.dispatch_request(&disk_req, peer, telem, 11, &[], &mut typed, &mut reply));
     assert_eq!(typed.table.rows[0][2], IdlCell::Bytes(8192));
     assert_eq!(typed.table.rows[0][3], IdlCell::Bytes(4096 * 4096));
 
@@ -203,15 +178,7 @@ fn f1_missing_5_ops_honest_disk_targeted_unmount_and_compositor_stats() {
         wire_args: ibuf,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(state.handle_non_t2_with_typed_table(
-        &idl_req,
-        peer,
-        telem,
-        12,
-        &[],
-        Some(&mut typed),
-        &mut reply,
-    ));
+    assert!(state.dispatch_request(&idl_req, peer, telem, 12, &[], &mut typed, &mut reply));
     assert_eq!(reply.status, 0);
     assert!(typed.table.row_count >= 5);
 
@@ -232,13 +199,13 @@ fn f1_missing_5_ops_honest_disk_targeted_unmount_and_compositor_stats() {
             schema_fingerprint: fp,
             ..ConsoleIpcRequest::empty()
         };
-        assert!(state.handle_non_t2_with_typed_table(
+        assert!(state.dispatch_request(
             &req,
             peer,
             telem,
             13 + u64::from(seq),
             &[],
-            Some(&mut typed),
+            &mut typed,
             &mut reply,
         ));
         assert_eq!(reply.status, 0);
@@ -258,18 +225,18 @@ fn f1_missing_5_ops_honest_disk_targeted_unmount_and_compositor_stats() {
         schema_fingerprint: snap_fp,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(state.handle_non_t2_request(&snap_preview, peer, telem, 20, &mut reply));
+    assert!(state.dispatch_request(&snap_preview, peer, telem, 20, &[], &mut typed, &mut reply));
     assert_eq!(state.storage.snapshot_count, 0);
-    assert!(first_chunk_str(&reply).contains("PREVIEW"));
+    assert!(typed.notice_str().contains("PREVIEW"));
 
     let snap_commit = ConsoleIpcRequest {
         req_seq: 7,
         request_flags: 0,
         ..snap_preview
     };
-    assert!(state.handle_non_t2_request(&snap_commit, peer, telem, 21, &mut reply));
+    assert!(state.dispatch_request(&snap_commit, peer, telem, 21, &[], &mut typed, &mut reply));
     assert_eq!(state.storage.snapshot_count, 1);
-    assert!(first_chunk_str(&reply).contains("COMMITTED"));
+    assert!(typed.notice_str().contains("COMMITTED"));
 
     // 5. `storage.disk.format` with `CONSOLE_IPC_FLAG_PREVIEW` returns safe T2 preview (0 side effects).
     let fmt_fp = state
@@ -289,8 +256,8 @@ fn f1_missing_5_ops_honest_disk_targeted_unmount_and_compositor_stats() {
         wire_args: fbuf,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(state.handle_non_t2_request(&fmt_preview, peer, telem, 22, &mut reply));
-    assert!(first_chunk_str(&reply).contains("PREVIEW (0 writes"));
+    assert!(state.dispatch_request(&fmt_preview, peer, telem, 22, &[], &mut typed, &mut reply));
+    assert!(typed.notice_str().contains("PREVIEW (0 writes"));
 
     // 6. Targeted `storage.unmount --target` only removes matching mount, leaves sibling intact, and queues flush.
     let mount_fp = state
@@ -314,7 +281,15 @@ fn f1_missing_5_ops_honest_disk_targeted_unmount_and_compositor_stats() {
             wire_args: mbuf,
             ..ConsoleIpcRequest::empty()
         };
-        assert!(state.handle_non_t2_request(&mreq, peer, telem, 25 + u64::from(seq), &mut reply));
+        assert!(state.dispatch_request(
+            &mreq,
+            peer,
+            telem,
+            25 + u64::from(seq),
+            &[],
+            &mut typed,
+            &mut reply,
+        ));
     }
     assert_eq!(state.volumes.active_mount_count(), 2);
 
@@ -357,7 +332,7 @@ fn f1_missing_5_ops_honest_disk_targeted_unmount_and_compositor_stats() {
         wire_args: ubuf,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(state.handle_non_t2_request(&ureq, peer, telem, 40, &mut reply));
+    assert!(state.dispatch_request(&ureq, peer, telem, 40, &[], &mut typed, &mut reply));
     assert_eq!(state.volumes.active_mount_count(), 1);
     assert_eq!(state.storage.pending_op, PendingBlkOp::FlushBlk0);
 
@@ -373,15 +348,7 @@ fn f1_missing_5_ops_honest_disk_targeted_unmount_and_compositor_stats() {
         schema_fingerprint: ns_fp,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(state.handle_non_t2_with_typed_table(
-        &ns_req,
-        peer,
-        telem,
-        41,
-        &[],
-        Some(&mut typed),
-        &mut reply,
-    ));
+    assert!(state.dispatch_request(&ns_req, peer, telem, 41, &[], &mut typed, &mut reply));
     assert_eq!(typed.table.row_count, 1);
     assert_eq!(typed.table.rows[0][1], IdlCell::U64(2));
 
@@ -399,15 +366,7 @@ fn f1_missing_5_ops_honest_disk_targeted_unmount_and_compositor_stats() {
         schema_fingerprint: comp_fp,
         ..ConsoleIpcRequest::empty()
     };
-    assert!(state.handle_non_t2_with_typed_table(
-        &comp_req,
-        peer,
-        telem,
-        42,
-        &[],
-        Some(&mut typed),
-        &mut reply,
-    ));
+    assert!(state.dispatch_request(&comp_req, peer, telem, 42, &[], &mut typed, &mut reply));
     assert_eq!(typed.table.row_count, 4);
     assert_eq!(typed.table.rows[0][1], IdlCell::U64(4)); // 3 direct + 1 occlusion
     assert_eq!(typed.table.rows[2][1], IdlCell::U64(1)); // layer2_occlusions == 1

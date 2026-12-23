@@ -32,7 +32,7 @@ use os_abi::compositor_abi::{
 };
 use os_abi::console_shm::{
     CONSOLE_IPC_FLAG_PREVIEW, KERN_USER_EXIT_PORTAL_ERR, KERN_USER_EXIT_SELFCHECK_OK,
-    REPLY_KIND_TYPED_TABLE, SYSD_WAKE_IDL_REQUEST, SYSD_WAKE_RING2_EXITED, SYSD_WAKE_RING2_FAULTED,
+    SYSD_WAKE_IDL_REQUEST, SYSD_WAKE_RING2_EXITED, SYSD_WAKE_RING2_FAULTED,
     SYSD_WAKE_WATCHDOG_TICK,
 };
 use os_abi::constants::{
@@ -100,31 +100,6 @@ impl Default for SysdRuntimeState {
 const RING2_CONSOLE_CLIENT_PID: u16 = 2;
 
 impl SysdRuntimeState {
-    /// Execute a T0/T1 request via `ServiceHandlerRegistry` -> `QueryProviderRegistry`.
-    pub fn handle_non_t2_request(
-        &mut self,
-        req: &os_abi::console_shm::ConsoleIpcRequest,
-        peer: os_abi::operation_abi::AuthenticatedPeer,
-        status: os_abi::fast_status::KernelFastStatusSnapshot,
-        now_tick: u64,
-        reply: &mut os_abi::console_shm::ConsoleIpcReply,
-    ) -> bool {
-        self.handle_non_t2_with_typed_table(req, peer, status, now_tick, &[], None, reply)
-    }
-
-    /// Execute a T0/T1 request with an explicit declarative workspace manifest slice.
-    pub fn handle_non_t2_with_manifests(
-        &mut self,
-        req: &os_abi::console_shm::ConsoleIpcRequest,
-        peer: os_abi::operation_abi::AuthenticatedPeer,
-        status: os_abi::fast_status::KernelFastStatusSnapshot,
-        now_tick: u64,
-        workspaces: &[os_svc_bus::WorkspaceManifest<'_>],
-        reply: &mut os_abi::console_shm::ConsoleIpcReply,
-    ) -> bool {
-        self.handle_non_t2_with_typed_table(req, peer, status, now_tick, workspaces, None, reply)
-    }
-
     /// Export visible client `SurfaceLease` records into Domain B so Ring 0 enforces hardware
     /// occluder clipping inline on `SurfaceCommitOp` without per-frame Ring 1 hops.
     pub(crate) fn publish_compositor_leases(
@@ -417,23 +392,18 @@ fn run_sysd_loop(
                     }
                     state.rescue_diag_count =
                         r.rescue_diag.snapshot_latest(&mut state.rescue_diags) as u8;
-                    let _ = state.handle_non_t2_with_typed_table(
+                    let _ = state.dispatch_request(
                         &req,
                         peer,
                         status,
                         now_tick,
                         crate::DEFAULT_BOOT_WORKSPACES,
-                        Some(r.typed_table),
+                        r.typed_table,
                         r.ipc_reply,
                     );
                     if inject_rerender {
-                        if r.ipc_reply.reply_kind == REPLY_KIND_TYPED_TABLE {
-                            r.typed_table.flags |= u32::from(STREAM_FLAG_RERENDER_EPOCH);
-                            r.typed_table.seal_in_place();
-                        } else if r.ipc_reply.chunk_count > 0 {
-                            r.ipc_reply.chunks[0].header.flags |= STREAM_FLAG_RERENDER_EPOCH;
-                            r.ipc_reply.chunks[0].header = r.ipc_reply.chunks[0].header.seal();
-                        }
+                        r.typed_table.flags |= u32::from(STREAM_FLAG_RERENDER_EPOCH);
+                        r.typed_table.seal_in_place();
                     }
                 });
                 state.storage.drain_pending_blk_op(portal);

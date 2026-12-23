@@ -10,8 +10,7 @@ pub mod wire;
 pub use catalog_view::{CatalogProjectionEntry, CatalogProjectionView};
 pub use table::{IdlCell, IdlColumnDesc, IdlResultTable};
 pub use typed_table_reply::{
-    ABI_TYPED_TABLE_REPLY_MAGIC, ConsoleTypedTableReply, REPLY_KIND_STREAM_CHUNKS,
-    REPLY_KIND_TYPED_TABLE,
+    ABI_TYPED_TABLE_REPLY_MAGIC, ConsoleTypedTableReply, TYPED_TABLE_NOTICE_MAX_BYTES,
 };
 pub use types::{IdlEffectMask, IdlOpContract, IdlParamSpec, IdlPrimitiveType, copy_fixed_ascii};
 pub use wire::{IdlDecodedField, IdlFieldValue, IdlMessageHeader, IdlWireReader, IdlWireWriter};

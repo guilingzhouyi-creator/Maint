@@ -1,5 +1,6 @@
 //! Ring 1 exclusive Layer 2 T2 human approval modal & 50% L0 dim veil (`os-sysd-bin`, `CR3 #1`).
 
+use os_abi::ascii_fmt::copy_ascii_at;
 use os_abi::color_abi::{PAL_BG, dim_pixel_half};
 use os_abi::compositor_abi::{
     CONSOLE_PORTAL_FLAG_BAND_STAGING, CONSOLE_PORTAL_FLAG_HAS_GOP, CompositorLayerKind,
@@ -31,7 +32,7 @@ use os_user_rt::{
 
 use crate::SysdRuntimeState;
 use crate::boot::services::{PowerHaltT2Executor, StorageMountHandler};
-use crate::dispatch::dispatcher::{finalize_reply_eof, push_reply_line, with_fallback_table};
+use crate::dispatch::dispatcher::{seal_notice_table_reply, seal_typed_table_reply};
 use crate::providers::storage_query::DiskFormatT2Executor;
 
 const fn t2_uri_sha256(domain_id: u16, operation_id: u32) -> [u8; 32] {
@@ -276,10 +277,21 @@ impl SysdRuntimeState {
         let mut decided_permit_id = None;
         let mut reply_buf = [0u8; 128];
         let reply_len: usize;
+        let mut reply_status = 0u16;
+        let mut table_written = false;
         if let Ok(permit) = verified
             && resp.decision == SVC_APPROVAL_DECISION_APPROVE
         {
             decided_permit_id = Some(permit.approval_id);
+            let binding = ApprovedActionBinding {
+                approval_id: permit.approval_id,
+                session_id: permit.session_id,
+                domain_id: permit.domain_id,
+                operation_id: permit.operation_id,
+                policy_epoch: permit.policy_epoch,
+                caller_realm: ProcessRealm::GovernanceControl,
+                wire_args,
+            };
             let exec_res = if domain_id == DOMAIN_STORAGE && operation_id == OP_STORAGE_MOUNT {
                 let hctx = HandlerContext {
                     domain_id,
@@ -291,7 +303,8 @@ impl SysdRuntimeState {
                     policy_epoch,
                     wire_args,
                 };
-                with_fallback_table(|tbl| {
+                portal.with_regions(|r| {
+                    r.typed_table.table.reset_with_title_bytes(b"");
                     let mut mh = StorageMountHandler {
                         volumes: &mut self.volumes,
                         approvals: &self.approvals,
@@ -299,35 +312,17 @@ impl SysdRuntimeState {
                         schema_fingerprint,
                         approved_rw_override: Some(permit.approval_id),
                     };
-                    mh.handle(&hctx, tbl)
+                    mh.handle(&hctx, &mut r.typed_table.table)
                         .and_then(|o| o.ok_or(os_abi::error::KernelErrorCode::ToolNotFound))
                 })
             } else if domain_id == DOMAIN_STORAGE && operation_id == OP_STORAGE_DISK_FORMAT {
-                let binding = ApprovedActionBinding {
-                    approval_id: permit.approval_id,
-                    session_id: permit.session_id,
-                    domain_id: permit.domain_id,
-                    operation_id: permit.operation_id,
-                    policy_epoch: permit.policy_epoch,
-                    caller_realm: ProcessRealm::GovernanceControl,
-                    wire_args,
-                };
-                let mut fmt_exec = DiskFormatT2Executor {
+                DiskFormatT2Executor {
                     storage: &mut self.storage,
                     volumes: &mut self.volumes,
                     portal: Some(portal),
-                };
-                fmt_exec.execute_approved(&binding)
+                }
+                .execute_approved(&binding)
             } else {
-                let binding = ApprovedActionBinding {
-                    approval_id: permit.approval_id,
-                    session_id: permit.session_id,
-                    domain_id: permit.domain_id,
-                    operation_id: permit.operation_id,
-                    policy_epoch: permit.policy_epoch,
-                    caller_realm: ProcessRealm::GovernanceControl,
-                    wire_args,
-                };
                 let mut halt_exec = PowerHaltT2Executor {
                     volumes: &mut self.volumes,
                     approvals: &mut self.approvals,
@@ -344,20 +339,17 @@ impl SysdRuntimeState {
                     reply_buf[..reply_len].copy_from_slice(&buf[..reply_len]);
                 }
                 Ok(ServiceDispatchOutcome::TableWritten) => {
-                    let s = b"RING1 T2 APPROVED AND EXECUTED";
-                    reply_len = s.len();
-                    reply_buf[..reply_len].copy_from_slice(s);
+                    table_written = true;
+                    reply_len = copy_ascii_at(&mut reply_buf, 0, "RING1 T2 APPROVED AND EXECUTED");
                 }
                 Err(err) => {
-                    let s = err.default_hint().as_bytes();
-                    reply_len = s.len().min(reply_buf.len());
-                    reply_buf[..reply_len].copy_from_slice(&s[..reply_len]);
+                    reply_status = err.as_u16();
+                    reply_len = copy_ascii_at(&mut reply_buf, 0, err.default_hint());
                 }
             }
         } else {
-            let s = b"RING1 T2 DENIED BY HUMAN SUPERVISOR";
-            reply_len = s.len();
-            reply_buf[..reply_len].copy_from_slice(s);
+            reply_status = os_abi::error::KernelErrorCode::PermissionDenied.as_u16();
+            reply_len = copy_ascii_at(&mut reply_buf, 0, "RING1 T2 DENIED BY HUMAN SUPERVISOR");
         }
         self.focus_gen = self.focus_gen.saturating_add(1);
         let _ = sys_input_focus_bump(self.focus_gen);
@@ -367,21 +359,34 @@ impl SysdRuntimeState {
             .remove_layer(2, u32::from(DOMAIN_GOV));
         self.publish_compositor_leases(portal, false);
         let render_ep = self.stream_ring.render_epoch();
+        let pid = decided_permit_id.unwrap_or(0);
         portal.with_regions(|r| {
             r.ipc_reply.reset_header();
-            r.ipc_reply.req_seq = req_seq;
+            if table_written && r.typed_table.table.col_count > 0 {
+                seal_typed_table_reply(
+                    r.ipc_reply,
+                    r.typed_table,
+                    req_seq,
+                    domain_id,
+                    DataFreshness::Live,
+                    render_ep,
+                    0,
+                    pid,
+                );
+            } else {
+                seal_notice_table_reply(
+                    r.ipc_reply,
+                    r.typed_table,
+                    reply_status,
+                    req_seq,
+                    domain_id,
+                    DataFreshness::Live,
+                    render_ep,
+                    &reply_buf[..reply_len],
+                    pid,
+                );
+            }
             r.ipc_reply.approval_applied = 1;
-            r.ipc_reply.render_epoch = render_ep;
-            push_reply_line(
-                r.ipc_reply,
-                req_seq,
-                domain_id,
-                DataFreshness::Live,
-                render_ep,
-                modal_tick,
-                &reply_buf[..reply_len],
-            );
-            finalize_reply_eof(r.ipc_reply);
         });
         decided_permit_id
     }

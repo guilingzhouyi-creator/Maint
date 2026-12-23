@@ -1,8 +1,6 @@
 //! M2 contracts for single-CRC32C [`ConsoleTypedTableReply`] direct Ring 1 -> Ring 2 delivery.
 
-use os_abi::console_shm::{
-    ConsoleIpcReply, ConsoleIpcRequest, ConsoleTypedTableReply, REPLY_KIND_TYPED_TABLE,
-};
+use os_abi::console_shm::{ConsoleIpcReply, ConsoleIpcRequest, ConsoleTypedTableReply};
 use os_abi::error::KernelErrorCode;
 use os_abi::fast_status::KernelFastStatusSnapshot;
 use os_abi::operation_abi::{AuthenticatedPeer, DataFreshness, ProcessRealm};
@@ -52,17 +50,15 @@ fn sys_status_emits_single_crc_typed_table_without_ring1_ascii_chunks() {
     let mut reply = ConsoleIpcReply::empty();
     let mut typed = ConsoleTypedTableReply::empty();
 
-    assert!(state.handle_non_t2_with_typed_table(
+    assert!(state.dispatch_request(
         &req,
         human_peer(),
         telem,
         1_000,
         &[],
-        Some(&mut typed),
+        &mut typed,
         &mut reply,
     ));
-    assert_eq!(reply.reply_kind, REPLY_KIND_TYPED_TABLE);
-    assert_eq!(reply.chunk_count, 0);
     assert_eq!(reply.status, 0);
     assert_eq!(typed.validate(42), Ok(()));
     assert_eq!(typed.table.col_count, 3);

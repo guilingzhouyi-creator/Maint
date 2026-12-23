@@ -5,7 +5,7 @@
 //! create/soft-delete/restore entries, and observe live Domain D `StorageWatchRing` events
 //! without depending on Ring 1 crates or bloating `os-console-bin`.
 
-use os_abi::console_shm::{ConsoleIpcReply, ConsoleTypedTableReply, REPLY_KIND_TYPED_TABLE};
+use os_abi::console_shm::{ConsoleIpcReply, ConsoleTypedTableReply};
 use os_abi::constants::{
     DOMAIN_STORAGE, OP_STORAGE_COLLECTION_CREATE, OP_STORAGE_DELETE, OP_STORAGE_DISK_PARTITIONS,
     OP_STORAGE_LIST, OP_STORAGE_STAT,
@@ -82,9 +82,6 @@ pub fn query_partitions<R>(
         if rep.status != 0 {
             return Err(KernelErrorCode::InvalidRequest);
         }
-        if rep.reply_kind != REPLY_KIND_TYPED_TABLE {
-            return Err(KernelErrorCode::ProtocolError);
-        }
         tt.validate(req_seq)?;
         Ok(on_table(tt))
     })
@@ -120,9 +117,6 @@ pub fn list_entries_page<R>(
         if rep.status != 0 {
             return Err(KernelErrorCode::InvalidRequest);
         }
-        if rep.reply_kind != REPLY_KIND_TYPED_TABLE {
-            return Err(KernelErrorCode::ProtocolError);
-        }
         tt.validate(req_seq)?;
         Ok(on_table(tt))
     })
@@ -154,9 +148,6 @@ pub fn stat_entry<R>(
     host.call_ring1_idl(&spec, |rep, tt, _| {
         if rep.status != 0 {
             return Err(KernelErrorCode::InvalidRequest);
-        }
-        if rep.reply_kind != REPLY_KIND_TYPED_TABLE {
-            return Err(KernelErrorCode::ProtocolError);
         }
         tt.validate(req_seq)?;
         Ok(on_table(tt))

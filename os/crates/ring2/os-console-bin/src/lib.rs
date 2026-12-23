@@ -12,9 +12,7 @@
 
 use os_abi::color_abi::{ConsoleThemePreset, PAL_BG};
 use os_abi::compositor_abi::ConsoleShmPortalHeader;
-use os_abi::console_shm::{
-    CONSOLE_IPC_FLAG_PREVIEW, KERN_USER_EXIT_PORTAL_ERR, REPLY_KIND_TYPED_TABLE,
-};
+use os_abi::console_shm::{CONSOLE_IPC_FLAG_PREVIEW, KERN_USER_EXIT_PORTAL_ERR};
 use os_abi::constants::{
     DOMAIN_STORAGE, IDL_CONTRACT_LOCAL_RING2, IDL_CONTRACT_REQUIRES_APPROVAL,
     KERN_CONSOLE_SHM_LOCALE_BYTES, OP_STORAGE_MOUNT, UI_FB_MIN_HEIGHT_PX, UI_FB_MIN_WIDTH_PX,
@@ -87,73 +85,50 @@ impl ConsoleApp {
         let (reply_status, force_full_redraw, prompt_already_advanced, ws_ready) = host
             .call_ring1_idl(&spec, |reply, typed_table, heartbeat| {
                 let mut redraw = reply.approval_applied != 0;
-                if reply.reply_kind == REPLY_KIND_TYPED_TABLE {
-                    if typed_table.validate(inv.req_seq).is_ok() {
-                        if self.console.stream_consumer.accept_typed_table_epoch(
-                            typed_table.render_epoch,
-                            typed_table.flags,
-                            Some(heartbeat),
-                        ) {
-                            redraw = true;
-                            self.console.grid.mark_all_dirty();
-                        }
-                        let freshness = DataFreshness::from_u8(typed_table.freshness)
-                            .unwrap_or(DataFreshness::Live);
-                        self.console.set_last_cmd_ok(reply.status == 0);
-                        self.console.render_table_with_provenance(
-                            &typed_table.table,
-                            freshness,
-                            typed_table.origin_badge,
-                        );
-                        return (i32::from(reply.status), redraw, true, reply.status == 0);
-                    }
+                if typed_table.validate(inv.req_seq).is_err() {
                     return (-1, redraw, false, false);
                 }
-                let mut saw_blocked = false;
-                if reply.receipt_id > 0 {
-                    self.console.bind_active_job_receipt(reply.receipt_id);
+                let receipt_id = if typed_table.receipt_id > 0 {
+                    typed_table.receipt_id
+                } else {
+                    reply.receipt_id
+                };
+                if receipt_id > 0 {
+                    self.console.bind_active_job_receipt(receipt_id);
                 }
-                let chunk_n = usize::from(reply.chunk_count).min(reply.chunks.len());
-                for chunk in reply.chunks.iter().take(chunk_n) {
-                    let plen = usize::from(chunk.header.payload_len).min(chunk.payload.len());
-                    if os_abi::utf8::contains_ascii_ci(&chunk.payload[..plen], b"BLOCKED:") {
-                        saw_blocked = true;
-                    }
-                    let mut out = self.console.apply_stream_chunk(
-                        &chunk.header,
-                        &chunk.payload,
-                        0,
-                        Some(heartbeat),
+                if self.console.stream_consumer.accept_typed_table_epoch(
+                    typed_table.render_epoch,
+                    typed_table.flags,
+                    Some(heartbeat),
+                ) {
+                    redraw = true;
+                    self.console.grid.mark_all_dirty();
+                }
+                let freshness =
+                    DataFreshness::from_u8(typed_table.freshness).unwrap_or(DataFreshness::Live);
+                let ok = typed_table.status == 0;
+                let saw_blocked = typed_table.notice_len > 0
+                    && os_abi::utf8::contains_ascii_ci(typed_table.notice_bytes(), b"BLOCKED:");
+                if typed_table.table.col_count > 0 {
+                    self.console.set_last_cmd_ok(ok);
+                    self.console.render_table_with_provenance(
+                        &typed_table.table,
+                        freshness,
+                        typed_table.origin_badge,
                     );
-                    if matches!(
-                        out,
-                        Ok(os_console::StreamConsumeOutcome::WatchdogRerenderRequested(
-                            _
-                        ))
-                    ) {
-                        redraw = true;
-                        out = self.console.apply_stream_chunk(
-                            &chunk.header,
-                            &chunk.payload,
-                            0,
-                            Some(heartbeat),
-                        );
-                    }
-                    if matches!(
-                        out,
-                        Ok(os_console::StreamConsumeOutcome::Accepted {
-                            rerender_triggered: true,
-                            ..
-                        })
-                    ) {
-                        redraw = true;
-                    }
+                } else {
+                    self.console.render_notice_with_provenance(
+                        typed_table.notice_str(),
+                        typed_table.status,
+                        freshness,
+                        typed_table.origin_badge,
+                    );
                 }
                 (
-                    i32::from(reply.status),
+                    i32::from(typed_table.status),
                     redraw,
-                    false,
-                    reply.status == 0 && !saw_blocked,
+                    true,
+                    ok && !saw_blocked,
                 )
             });
         if ws_ready
