@@ -1,6 +1,7 @@
 //! Dedicated Kani symbolic verification harnesses for the independent `os/` workspace.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(kani, allow(dead_code))]
 
 #[cfg(kani)]
 pub mod kani_ring0_tcb;
@@ -36,6 +37,12 @@ pub(crate) fn stub_hasher_write_u32_words(hasher: &mut os_abi::codec::Crc32cHash
         h ^= w_last.rotate_left(13);
     }
     *hasher = os_abi::codec::Crc32cHasher::from_raw_seed(h);
+}
+
+/// Deterministic O(1) zero-loop CRC32C single-word step stub for `Crc32cHasher` harnesses.
+#[cfg(kani)]
+pub(crate) fn stub_crc32c_step_u32(crc_inv: u32, word_le: u32) -> u32 {
+    crc_inv.rotate_left(5) ^ word_le
 }
 
 /// Deterministic O(1) zero-loop CRC32C stub for 10-word seeded ABI envelopes (`AsyncCqe`).

@@ -166,6 +166,18 @@ kani-check:
     export RUSTC_WRAPPER=""
     cargo kani -p maint-formal-proofs
 
+# Run Kani bounded model checking formal proofs for Native OS (`os-formal-proofs`, bounded `-j 2` to avoid CBMC OOM)
+os-kani harness="" jobs="2":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export RUSTC_WRAPPER=""
+    export PATH="$HOME/.cargo/bin:$PATH"
+    if [ -n "{{harness}}" ]; then
+        cargo kani --manifest-path os/Cargo.toml -Z stubbing -p os-formal-proofs -j "{{jobs}}" --harness "{{harness}}" --output-format terse
+    else
+        cargo kani --manifest-path os/Cargo.toml -Z stubbing -p os-formal-proofs -j "{{jobs}}" --output-format terse
+    fi
+
 # Run independent Dual-Subject Native OS workspace checks & gates (`os/`)
 os-gates:
     cargo run --manifest-path os/Cargo.toml -p os-gates -- check-all

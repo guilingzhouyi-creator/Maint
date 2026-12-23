@@ -27,6 +27,15 @@ const _: () = {
 };
 
 impl MemoryMapEntry {
+    #[inline]
+    const fn compute_crc(&self) -> u32 {
+        let mut h = Crc32cHasher::new();
+        h.write_u64(self.base_phys);
+        h.write_u64(self.len_bytes);
+        h.write_u8_u8_u16(self.mem_type, self.flags, self.reserved0);
+        h.finish()
+    }
+
     #[must_use]
     pub fn to_le_bytes(&self) -> [u8; 48] {
         let mut out = [0u8; 48];
@@ -35,7 +44,7 @@ impl MemoryMapEntry {
         let _ = write_bytes(&mut out, 16, &[self.mem_type, self.flags]);
         let _ = write_bytes(&mut out, 18, &self.reserved0.to_le_bytes());
         let _ = write_bytes(&mut out, 24, &self.reserved1);
-        let crc = crc32c_abi(&out[..20]);
+        let crc = self.compute_crc();
         let _ = write_bytes(&mut out, 20, &crc.to_le_bytes());
         out
     }
@@ -74,14 +83,14 @@ impl MemoryMapEntry {
         ) {
             return Err(KernelErrorCode::InvalidField);
         }
-        if self.reserved1.iter().any(|b| *b != 0) {
+        let r = &self.reserved1;
+        let nonzero_r = u64::from_le_bytes([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]])
+            | u64::from_le_bytes([r[8], r[9], r[10], r[11], r[12], r[13], r[14], r[15]])
+            | u64::from_le_bytes([r[16], r[17], r[18], r[19], r[20], r[21], r[22], r[23]]);
+        if nonzero_r != 0 {
             return Err(KernelErrorCode::ReservedNonZero);
         }
-        let mut h = Crc32cHasher::new();
-        h.write_u64(self.base_phys);
-        h.write_u64(self.len_bytes);
-        h.write_u8_u8_u16(self.mem_type, self.flags, self.reserved0);
-        if h.finish() != self.entry_crc32c {
+        if self.compute_crc() != self.entry_crc32c {
             return Err(KernelErrorCode::InvalidCrc);
         }
         Ok(())

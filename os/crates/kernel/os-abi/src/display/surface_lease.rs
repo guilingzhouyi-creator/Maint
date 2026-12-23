@@ -90,33 +90,41 @@ pub fn clip_rect_against_lease(
         }
         return 0;
     }
-    let mut cur = [DirtyRect::default(); 16];
-    let mut next = [DirtyRect::default(); 16];
-    cur[0] = base;
+    let mut bufs = [[DirtyRect::default(); 16]; 2];
+    let mut active_buf = 0usize;
+    bufs[0][0] = base;
     let mut cur_n = 1usize;
     for occ in lease.occluders.iter().take(occ_n) {
         if occ.is_empty() {
             continue;
         }
+        let next_buf = active_buf ^ 1;
         let mut next_n = 0usize;
-        for rect in cur.iter().take(cur_n) {
+        let mut rect_idx = 0usize;
+        while rect_idx < cur_n {
+            let rect = bufs[active_buf][rect_idx];
             let (strips, sn) = rect.subtract_occluder(*occ);
-            for s in strips.iter().take(sn) {
-                if let Some(slot) = next.get_mut(next_n) {
-                    *slot = *s;
+            let mut strip_idx = 0usize;
+            while strip_idx < sn {
+                if next_n < 16 {
+                    bufs[next_buf][next_n] = strips[strip_idx];
                     next_n += 1;
                 }
+                strip_idx += 1;
             }
+            rect_idx += 1;
         }
-        core::mem::swap(&mut cur, &mut next);
+        active_buf = next_buf;
         cur_n = next_n;
         if cur_n == 0 {
             return 0;
         }
     }
     let n = cur_n.min(out.len());
-    for (dst, &src) in out.iter_mut().zip(cur.iter().take(n)) {
-        *dst = src;
+    let mut out_idx = 0usize;
+    while out_idx < n {
+        out[out_idx] = bufs[active_buf][out_idx];
+        out_idx += 1;
     }
     n
 }

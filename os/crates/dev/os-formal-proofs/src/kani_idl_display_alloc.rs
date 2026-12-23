@@ -46,8 +46,9 @@ fn stub_idl_crc32c(bytes: &[u8]) -> u32 {
 
 // 1. Sealed IdlMessageHeader rejects arbitrary single-bit tamper in CRC32C / magic / version.
 #[kani::proof]
-#[kani::unwind(34)]
+#[kani::unwind(10)]
 #[kani::stub(os_abi::codec::crc32c_abi, stub_idl_crc32c)]
+#[kani::stub(os_abi::codec::crc32c_step_u32, crate::stub_crc32c_step_u32)]
 pub fn proof_idl_header_seal_tamper_fails_closed() {
     let domain_id: u16 = kani::any();
     let op_id: u32 = kani::any();
@@ -77,8 +78,9 @@ pub fn proof_idl_header_seal_tamper_fails_closed() {
 
 // 2. IdlWireReader enforces hard depth ceiling (`depth > IDL_MAX_DEPTH` fails closed).
 #[kani::proof]
-#[kani::unwind(34)]
+#[kani::unwind(10)]
 #[kani::stub(os_abi::codec::crc32c_abi, stub_idl_crc32c)]
+#[kani::stub(os_abi::codec::crc32c_step_u32, crate::stub_crc32c_step_u32)]
 pub fn proof_idl_wire_depth_cap_enforced() {
     let depth: u8 = kani::any();
     kani::assume(depth > IDL_MAX_DEPTH);
@@ -101,8 +103,9 @@ pub fn proof_idl_wire_depth_cap_enforced() {
 
 // 3. IdlWireReader rejects missing or out-of-bounds out-of-band capability handles.
 #[kani::proof]
-#[kani::unwind(34)]
+#[kani::unwind(10)]
 #[kani::stub(os_abi::codec::crc32c_abi, stub_idl_crc32c)]
+#[kani::stub(os_abi::codec::crc32c_step_u32, crate::stub_crc32c_step_u32)]
 pub fn proof_idl_wire_handle_oob_fail_closed() {
     let slot: u32 = kani::any();
     let cap_gen: u32 = kani::any();
@@ -157,8 +160,9 @@ pub fn proof_idl_contract_unknown_critical_effect_rejected() {
 
 // 5. IdlWireReader rejects scalar payload when declared payload_len exceeds backing buffer.
 #[kani::proof]
-#[kani::unwind(34)]
+#[kani::unwind(10)]
 #[kani::stub(os_abi::codec::crc32c_abi, stub_idl_crc32c)]
+#[kani::stub(os_abi::codec::crc32c_step_u32, crate::stub_crc32c_step_u32)]
 pub fn proof_idl_wire_truncated_payload_rejected() {
     let val: u64 = kani::any();
     let mut buf = [0u8; 24];
