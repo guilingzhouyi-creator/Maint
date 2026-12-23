@@ -155,6 +155,10 @@ opt-level = "z"
 [profile.release.package.os-gpudrv-bin]
 opt-level = "z"
 
+[profile.release-baremetal]
+inherits = "release"
+opt-level = "z"
+
 [profile.release-dev]
 inherits = "release"
 lto = "thin"

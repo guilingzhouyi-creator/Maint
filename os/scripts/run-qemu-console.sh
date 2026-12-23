@@ -19,13 +19,14 @@ if [[ ! -f "${OVMF_CODE}" ]]; then
     exit 1
 fi
 
-BOOT_EFI="${OS_DIR}/target/x86_64-unknown-uefi/release/os-boot-uefi.efi"
-KERNEL_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-kernel"
-SYSD_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-sysd-bin"
-CONSOLE_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-console-bin"
-EXPLORER_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-explorer-bin"
-BLKDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-blkdrv-bin"
-INPUTDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/release/os-inputdrv-bin"
+PROFILE_DIR="release-baremetal"
+BOOT_EFI="${OS_DIR}/target/x86_64-unknown-uefi/${PROFILE_DIR}/os-boot-uefi.efi"
+KERNEL_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-kernel"
+SYSD_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-sysd-bin"
+CONSOLE_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-console-bin"
+EXPLORER_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-explorer-bin"
+BLKDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-blkdrv-bin"
+INPUTDRV_ELF="${OS_DIR}/target/x86_64-unknown-none/${PROFILE_DIR}/os-inputdrv-bin"
 
 if [[ ! -f "${BOOT_EFI}" || ! -f "${KERNEL_ELF}" || ! -f "${SYSD_ELF}" || ! -f "${CONSOLE_ELF}" || ! -f "${BLKDRV_ELF}" ]]; then
     echo "ERROR: Build release artifacts first (os-boot-uefi.efi, os-kernel, os-sysd-bin, os-console-bin, os-blkdrv-bin)." >&2

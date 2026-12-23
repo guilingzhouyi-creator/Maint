@@ -20,8 +20,9 @@ fn main() {
     println!("cargo:rerun-if-changed={}", ld_path.display());
     println!("cargo:rustc-link-arg-bin=os-kernel=-T{}", ld_path.display());
     println!("cargo:rustc-link-arg-bin=os-kernel=--no-pie");
-    if std::env::var("PROFILE").as_deref() == Ok("release") {
+    if std::env::var("OPT_LEVEL").as_deref() != Ok("0") {
         println!("cargo:rustc-link-arg-bin=os-kernel=--strip-all");
         println!("cargo:rustc-link-arg-bin=os-kernel=--icf=all");
+        println!("cargo:rustc-link-arg-bin=os-kernel=--gc-sections");
     }
 }

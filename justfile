@@ -177,14 +177,14 @@ os-check:
     cargo test --manifest-path os/Cargo.toml --workspace --exclude os-kernel --exclude os-boot-uefi
 
 os-bench base="HEAD":
-    cargo rustc --manifest-path os/Cargo.toml --release --target x86_64-unknown-none -p os-kernel --bin os-kernel -- -C code-model=kernel -C relocation-model=static
-    cargo build --manifest-path os/Cargo.toml --release --target x86_64-unknown-none -p os-sysd-bin --bin os-sysd-bin
-    cargo build --manifest-path os/Cargo.toml --release --target x86_64-unknown-none -p os-console-bin --bin os-console-bin
-    cargo build --manifest-path os/Cargo.toml --release --target x86_64-unknown-none -p os-explorer-bin --bin os-explorer-bin
-    cargo build --manifest-path os/Cargo.toml --release --target x86_64-unknown-none -p os-blkdrv-bin --bin os-blkdrv-bin
-    cargo build --manifest-path os/Cargo.toml --release --target x86_64-unknown-none -p os-inputdrv-bin --bin os-inputdrv-bin
-    cargo build --manifest-path os/Cargo.toml --release --target x86_64-unknown-none -p os-gpudrv-bin --bin os-gpudrv-bin
-    cargo build --manifest-path os/Cargo.toml --release -p os-boot-uefi --bin os-boot-uefi --target x86_64-unknown-uefi
+    cargo rustc --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-kernel --bin os-kernel -- -C code-model=kernel -C relocation-model=static
+    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-sysd-bin --bin os-sysd-bin
+    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-console-bin --bin os-console-bin
+    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-explorer-bin --bin os-explorer-bin
+    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-blkdrv-bin --bin os-blkdrv-bin
+    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-inputdrv-bin --bin os-inputdrv-bin
+    cargo build --manifest-path os/Cargo.toml --profile release-baremetal --target x86_64-unknown-none -p os-gpudrv-bin --bin os-gpudrv-bin
+    cargo build --manifest-path os/Cargo.toml --profile release-baremetal -p os-boot-uefi --bin os-boot-uefi --target x86_64-unknown-uefi
     cargo run --manifest-path os/Cargo.toml --release -p os-bench -- check --baseline benches/baseline.json --base {{base}} --require-binaries
 
 # Run headless Dual-CPL3 QEMU/OVMF end-to-end console regression (ci|gui; requires qemu-system-x86_64 + OVMF on Linux/WSL)

@@ -23,7 +23,9 @@ fn main() {
         ld_path.display()
     );
     println!("cargo:rustc-link-arg-bin=os-gpudrv-bin=--no-pie");
-    if std::env::var("PROFILE").as_deref() == Ok("release") {
+    if std::env::var("OPT_LEVEL").as_deref() != Ok("0") {
         println!("cargo:rustc-link-arg-bin=os-gpudrv-bin=--strip-all");
+        println!("cargo:rustc-link-arg-bin=os-gpudrv-bin=--icf=all");
+        println!("cargo:rustc-link-arg-bin=os-gpudrv-bin=--gc-sections");
     }
 }
