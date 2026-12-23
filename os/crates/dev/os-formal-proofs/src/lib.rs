@@ -21,6 +21,12 @@ pub mod kani_procmgr_pipeline_mm;
 #[cfg(kani)]
 pub mod kani_color_stream_isolation;
 
+#[cfg(kani)]
+pub mod kani_core_mm_sched;
+
+#[cfg(kani)]
+pub mod kani_core_drv_log;
+
 /// Deterministic O(1) zero-loop CRC32C word-slice stub for structural Kani harnesses
 /// that already stub `os_abi::codec::crc32c_abi`; real Castagnoli CRC32C is verified
 /// by `os-abi` unit suites and golden vectors.
@@ -93,6 +99,7 @@ pub const fn verified_os_surface_anchors() -> usize {
         + core::mem::size_of::<os_svc_devmgr::DriverMatchTable<4>>()
         + core::mem::size_of::<os_svc_storage::contract::StoragePurposeCap>()
         + core::mem::size_of::<os_svc_compositor::LayerScene<4>>()
+        + core::mem::size_of::<os_drv_core::DriverTelemetrySnapshot>()
         + core::mem::size_of::<os_drv_block::IsolatedBlockDomain<4>>()
         + core::mem::size_of::<os_drv_accel::AccelClassManager<4>>()
         + core::mem::size_of::<os_drv_platform::PlatformDriverHost<4>>()

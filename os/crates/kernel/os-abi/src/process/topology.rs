@@ -192,18 +192,14 @@ impl<const MAX_CPUS: usize> CoreTopologyTable<MAX_CPUS> {
             return Err(KernelErrorCode::InvalidField);
         }
         let bit = 1u64 << idx;
-        // Clear any prior cluster/class bits for this slot before applying new descriptor.
+        let prev = self.cores[idx];
         self.online_mask &= !bit;
         self.p_core_mask &= !bit;
         self.e_core_mask &= !bit;
         self.lpe_core_mask &= !bit;
         self.primary_smt_mask &= !bit;
-        for m in &mut self.llc_cluster_masks {
-            *m &= !bit;
-        }
-        for m in &mut self.numa_node_masks {
-            *m &= !bit;
-        }
+        self.llc_cluster_masks[usize::from(prev.llc_cluster_id) & (MAX_LLC_CLUSTERS - 1)] &= !bit;
+        self.numa_node_masks[usize::from(prev.numa_node_id) & (MAX_NUMA_NODES - 1)] &= !bit;
         self.cores[idx] = desc;
         if (desc.flags & CPU_CORE_FLAG_ONLINE) != 0 {
             self.online_mask |= bit;
