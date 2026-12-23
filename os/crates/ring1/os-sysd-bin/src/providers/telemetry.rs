@@ -258,7 +258,7 @@ impl LiveTelemetryQueryProvider<'_> {
         let pgb = ABI_PAGE_BYTES as u64;
         let shm_elf_bytes = s.mem_committed_pages.saturating_mul(pgb);
         reset_kv_table(out, "MEMORY COMMIT & PAGE POOL TELEMETRY (mem.stats)");
-        push_kv_bytes(out, "shm_elf_committed", shm_elf_bytes, DOM_MM);
+        push_kv_bytes(out, "commit_boot_and_dyn", shm_elf_bytes, DOM_MM);
         push_kv_bytes(out, "stacks_and_pt_pool", BOOT_INFRA_BYTES, DOM_BOOT_MM);
         push_kv_bytes_dom(
             out,

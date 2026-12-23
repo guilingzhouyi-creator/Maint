@@ -24,22 +24,22 @@
 
 | 需求 | 首选本地实现 | 适用边界 | 禁止的重复实现 |
 | --- | --- | --- | --- |
-| 有界单所有者 FIFO | `os/crates/kernel/os-abi/src/fixed_ring.rs` `FixedRing<T, CAP>` | `Copy` 元素、编译期容量、2 的幂容量、无堆 | 在驱动中重新写 `% Q` 环、`VecDeque` 替代、手写 head/tail |
-| 多生产者固定环 | `os-abi/src/mpsc_ring.rs` `MpscBatchRingV2` | 受限批量 IPC 和共享环 | 每个驱动自定义 MPSC 环或无界队列 |
-| 共享内存 SPSC | `os-abi/src/shm_spsc.rs`、`shm_ring.rs` | 固定槽位、明确 owner、CRC 和背压 | 直接共享裸指针或自定义发布协议 |
+| 有界单所有者 FIFO | [固定环](../crates/kernel/os-abi/src/sync/fixed_ring.rs) `FixedRing<T, CAP>` | `Copy` 元素、编译期容量、2 的幂容量、无堆 | 在驱动中重新写 `% Q` 环、`VecDeque` 替代、手写 head/tail |
+| 多生产者固定环 | [多生产者队列](../crates/kernel/os-abi/src/sync/mpsc_ring.rs) `MpscBatchRing` | 受限批量 IPC 和共享环 | 每个驱动自定义 MPSC 环或无界队列 |
+| 共享内存 SPSC | [生产与消费端](../crates/kernel/os-abi/src/sync/shm_spsc.rs)、[ShmRingHeader](../crates/kernel/os-abi/src/sync/shm_ring.rs) | 固定槽位、明确 owner、CRC 和背压 | 直接共享裸指针或自定义发布协议 |
 | 64 槽占用与分配 | `SlotMask64`、`AtomicBitPool64`、`GenSlotPool64` | 槽位上限 64、代次句柄、O(1) 释放 | `Vec<bool>`、重复 bit scan、裸索引无代次 |
 | 4096 位集合 | `BitSet4096` | 固定上限的页面、能力或对象集合 | 每个模块自定义 bitset |
 | 缓存线隔离和 SeqLock | `CachePadded`、`SeqLockWords` | SMP 计数、只读快照和有界词集合 | 手写 padding、无证明的原子顺序 |
 | 名称索引 | `NameBucketIndex128`、`fnv1a32_bucket_128` | 128 桶确定性索引和受限名称 | 各服务自定义 hash 表、把 hash 当安全身份 |
-| CRC32C 与摘要 | `os-abi/src/codec.rs`、`crypto.rs`、架构硬件后端 | ABI 帧、摘要、固定格式验证 | 散落的 CRC、字符串 hash 代替摘要、重复 `ranges_overlap` |
+| CRC32C 与摘要 | [CRC32C](../crates/kernel/os-abi/src/codec/crc32c.rs)、[摘要](../crates/kernel/os-abi/src/codec/crypto.rs)、架构硬件后端 | ABI 帧、摘要、固定格式验证 | 散落的 CRC、字符串 hash 代替摘要、重复 `ranges_overlap` |
 | SHA-256 和恒时比较 | `os_abi::Sha256`、`ct_eq`、`domain_hash` | 绑定摘要、意图摘要和审计 | 自制哈希、普通比较处理秘密值 |
-| 规范 UTF-8/ASCII | `os-abi/src/utf8.rs`、`ascii_fmt.rs` | ABI 和固定缓冲区文本 | 每个服务自写截断、边界或大小写逻辑 |
+| 规范 UTF-8/ASCII | [UTF-8](../crates/kernel/os-abi/src/codec/utf8.rs)、[ASCII](../crates/kernel/os-abi/src/codec/ascii_fmt.rs) | ABI 和固定缓冲区文本 | 每个服务自写截断、边界或大小写逻辑 |
 | 固定容量缓存/逐出 | Ring1 现有 `eviction`、`storage_views` 和项目登记的 LRU/逐出类型 | 有明确容量、版本和恢复语义 | 无界 HashMap、隐式全局缓存、静默丢弃 |
-| 定时器 | `os-tcb/src/sched/timer_wheel.rs`、`KernelAsyncPort` | 有界定时器、取消代次和批量完成 | 每个服务自写时间轮或轮询 sleep |
-| 异步请求/完成 | `os-abi::AsyncSqeV2/AsyncCqeV2`、`KernelAsyncPort` | Ring1/Ring2 到 Ring0 的批量事件 | 额外 syscall ABI、阻塞式自定义 RPC |
-| 批量 IPC | `BatchSqeV2`、`BatchCqeV2`、`BatchPumpV2` | 固定缓冲描述、操作上限和完成回执 | 每个服务自定义批量格式 |
+| 定时器 | [时间轮](../crates/kernel/os-tcb/src/sched/timer_wheel.rs)、[KernelAsyncPort](../crates/kernel/os-tcb/src/runtime/async_port.rs) | 有界定时器、取消代次和批量完成 | 每个服务自写时间轮或轮询 sleep |
+| [异步请求/完成](../crates/kernel/os-abi/src/ipc/async_abi.rs) | `os-abi::AsyncSqe/AsyncCqe`、`KernelAsyncPort` | Ring1/Ring2 到 Ring0 的批量事件 | 额外 syscall ABI、阻塞式自定义 RPC |
+| [批量 IPC](../crates/kernel/os-abi/src/ipc/batch_ipc.rs) 与[分派](../crates/kernel/os-tcb/src/dispatch/batch_pump.rs) | `BatchSqe`、`BatchCqe`、`BatchPump` | 固定缓冲描述、操作上限和完成回执 | 每个服务自定义批量格式 |
 | 能力槽位和代次 | `os-tcb/src/cspace`、`GenHandle`、`lease`、`cap_obj` | 不可伪造能力、撤销、租期和范围 | 全局整数 ID、路径、裸指针、模型生成权限 |
-| 状态机 | `os-abi/src/state_machine.rs`、各 FSM SSOT | 显式状态、单向转移和终态 | 分散布尔值、字符串状态、隐式回退 |
+| 状态机 | [状态机](../crates/kernel/os-abi/src/sync/state_machine.rs)、各 FSM SSOT | 显式状态、单向转移和终态 | 分散布尔值、字符串状态、隐式回退 |
 | 操作/计划契约 | `operation_abi`、`native_bus`、`idl`、`bus_frame` | 版本化 Operation IR、预览、批准和回执 | 直接把自然语言或 JSON 转成 Ring0 调用 |
 | 驱动请求和设备生命周期 | `driver_abi`、`driver_loop`、`device_abi`、对应 `os-drv-*` | 驱动域隔离、取消、复位和 DMA 许可 | 每个驱动重新定义请求状态机 |
 | DMA/IOMMU 描述 | `dma_nvme`、`driver_grant`、`passthrough_abi`、架构 IOMMU 模块 | 页权限、设备域、IOTLB 失效和生命周期 | 物理地址直传、无 IOMMU 回退、整堆映射 |
@@ -59,9 +59,9 @@
 | 主题 | 优先参考实现 | 从中借鉴 | GateOS 适配要求 |
 | --- | --- | --- | --- |
 | Rust 有界容器、原子和内存序 | Rust `core`/`alloc` 文档与源码，<https://doc.rust-lang.org/core/> | API 语义、Ordering、整数边界、Option/Result 约定 | Ring0 继续零堆和 safe Rust，不能为了模仿泛型实现引入分配或 unsafe |
-| Rust 原子环和并发容器 | `crossbeam` bounded/channel 设计，<https://github.com/crossbeam-rs/crossbeam> | 生产者消费者协议、epoch/回收思路、测试方法 | GateOS 固定容量、无 GC、无阻塞热路径。复用思想前先对照本地 `MpscBatchRingV2` |
+| Rust 原子环和并发容器 | `crossbeam` bounded/channel 设计，<https://github.com/crossbeam-rs/crossbeam> | 生产者消费者协议、epoch/回收思路、测试方法 | GateOS 固定容量、无 GC、无阻塞热路径。复用思想前先对照本地 `MpscBatchRing` |
 | Linux lock-free ring | Linux tracing ring buffer 文档，<https://docs.kernel.org/trace/ring-buffer-design.html> | head/tail、嵌套写入、提交和读取边界 | 只参考协议，不复制 Linux 的上下文假设。保留 GateOS 的固定槽位、能力和回执 |
-| Linux io_uring | 内核文档，<https://docs.kernel.org/userspace-api/io_uring.html> | SQE/CQE、批量提交、取消和异步完成 | GateOS 使用已有 `AsyncSqeV2/AsyncCqeV2`，不能另造 syscall ABI。必须保留能力范围和审计 |
+| Linux io_uring | 内核文档，<https://docs.kernel.org/userspace-api/io_uring.html> | SQE/CQE、批量提交、取消和异步完成 | GateOS 使用已有 `AsyncSqe/AsyncCqe`，不能另造 syscall ABI。必须保留能力范围和审计 |
 | eBPF verifier | Linux BPF 文档，<https://docs.kernel.org/bpf/verifier.html> | 有界执行、状态抽象、拒绝不安全程序 | GateOS 不把 verifier 当授权。操作仍需能力、预算、批准和对象绑定 |
 | Linux device model / driver core | <https://docs.kernel.org/driver-api/driver-model/index.html> | 设备生命周期、绑定、热插拔和引用关系 | GateOS 使用隔离驱动域、固定状态机和明确复位，不把驱动放入 Ring0 |
 | DMA API | <https://docs.kernel.org/core-api/dma-api-howto.html> | mapping ownership、同步、方向和回收 | 映射绑定设备域和请求代次，默认拒绝无 IOMMU 的物理 DMA |
@@ -78,6 +78,21 @@
 | Cap'n Proto / FlatBuffers | <https://capnproto.org/>、<https://flatbuffers.dev/> | 零拷贝 schema、版本和访问边界 | GateOS 已有 `idl`、TLV、bus frame。除非 ABI 评估证明必要，不新增第三种 wire format |
 | OpenTelemetry | <https://opentelemetry.io/docs/specs/otel/> | trace/span/context、聚合指标和语义约定 | 观测字段必须脱敏、有界且不改变执行。回执和安全审计使用本地契约 |
 | Linux perf/PMU | <https://perf.wiki.kernel.org/> | 计数器、采样、基准隔离和事件解释 | 计数器只能做诊断或基准，不能直接授予能力或改变租户公平性 |
+
+### 3.1 进程、循环和按需服务的参考边界
+
+下表按机制比较。风险指直接套用到 GateOS 时可能破坏的约束，不代表来源系统存在相应漏洞。落点列含待实现改造。移植代码前另核具体版本、许可证、依赖、内存和并发假设。
+
+| 成熟机制 | 直接迁移的风险 | GateOS 的复用与改造 | 可证伪的验收 |
+| --- | --- | --- | --- |
+| [Windows SCM 控制处理](https://learn.microsoft.com/en-us/windows/win32/services/service-control-handler-function)快速返回，长停止进入等待状态 | 唯一控制入口同步等人或设备，照搬平台超时 | [sysd](../crates/ring1/os-sysd-bin/src/lib.rs)登记暂停状态和期限，[审批](../crates/ring1/os-sysd-bin/src/ui/approval_modal.rs)和停止由完成事件继续推进 | 人始终不答、驱动不返回时，其他退出与撤权仍按期限处理 |
+| [Windows Job Objects](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects)的组限额与子树终止 | 按首个请求者的父子关系误杀共享服务，把终止当成已释放 | [KernelJobQuotaTree](../crates/kernel/os-tcb/src/sched/job_tree.rs)约束页与进程。共享实例归工作区，客户端持独立租约 | A 退出不影响 B。最后释放后对账，隔离中的页不可再分配 |
+| [launchd 历史文档](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html)区分系统守护与登录代理、驻留与按需 | 用登录自启代替授权，业务服务在用户注销后继续访问数据 | [SystemProcManager](../crates/ring1/os-svc-procmgr/src/manager.rs)管理系统单元。[UserProcessManager](../crates/ring2/os-user-procmgr/src/job_mgr.rs)提交用户意图。会话监督单独授权装载 | 登录空闲可零终端、零业务实例。注销拒绝续租，不影响其他会话 |
+| [systemd.socket](https://www.freedesktop.org/software/systemd/man/latest/systemd.socket.html)把入口寿命与工作进程分开 | 每连接起进程，暴露隐式网络监听或无界积压 | [IDL 目录](../crates/ring1/os-svc-bus/src/idl_registry.rs)提供受限发现。授权后按实例键合并启动，有界等待，端点绑定代际 | 列目录不启动。并发同键只装载一次，排队超限返回背压，旧端点失效 |
+| [Linux epoll](https://man7.org/linux/man-pages/man7/epoll.7.html)的兴趣集合与就绪集合 | 限量消费后遗漏边沿，或热队列持续独占 | [KernelWaitsetTable](../crates/kernel/os-tcb/src/runtime/waitset.rs)与[内核等待](../crates/boot/os-kernel/src/proc/waitset.rs)对照，[AsyncTaskScheduler](../crates/ring1/os-svc-procmgr/src/async_sched.rs)保留未完工作，轮转后再等待 | 在登记前后发布事件，满批后不再通知，剩余任务仍被处理，冷队列不会饿死 |
+| [Zircon 对象与句柄](https://fuchsia.dev/fuchsia-src/concepts/kernel/concepts)按进程表、类型和权限解析 | 把整数、路径或旧槽号当作授权，混用进程域与交互权 | [调用域检查](../crates/kernel/os-tcb/src/ipc/channel_pin.rs)结合当前主体、对象代际和操作范围。单独检查焦点与表面 | 另一客户端重放同一数值、过期句柄或后台请求原始按键均拒绝 |
+
+对照[系统架构](SYSTEM_ARCHITECTURE.md)中的 QNX 消息传递、Plan 9 命名空间和 seL4 能力委托。分别检查同步等待环、对象可见范围和每一跳的授权衰减。用[依赖图](../crates/ring1/os-svc-procmgr/src/dag.rs)管理硬依赖，用[监督循环](../crates/ring1/os-svc-procmgr/src/loop_engine.rs)处理故障。启动图无环仍要拒绝互等的同步调用。名称可解析仍要检查对象权限。收到消息仍要重验当前代际。不得据此声称继承其他内核的实时性或证明结果。
 
 ## 4. 算法和数据结构的选择门
 
@@ -104,7 +119,7 @@
 - 用 `Vec`、`HashMap`、`String` 或无界 channel 替代 Ring0 的固定容量结构。
 - 在驱动中自写环形队列、DMA 映射、IRQ 状态机、取消协议或重复 CRC/范围判断。
 - 以全局整数、路径、设备序号、模型输出或字符串替代能力和代次。
-- 引入第二套与已有 `AsyncSqeV2/AsyncCqeV2`、`BatchSqeV2/BatchCqeV2`、`BusFrameHeaderV2` 平行的 ABI。
+- 引入第二套与已有 `AsyncSqe/AsyncCqe`、`BatchSqe/BatchCqe`、`BusFrameHeader` 平行的 ABI。
 - 为了微优化复制算法实现却没有基准、等价测试或回退路径。
 - 使用博客、单个代码片段、模型建议或未固定版本的“最佳实践”作为唯一依据。
 
@@ -127,12 +142,12 @@
 
 | 新需求 | 先扩展 |
 | --- | --- |
-| 新异步事件 | `AsyncEventKind`、`AsyncSqeV2`、`AsyncCqeV2`、`KernelAsyncPort` |
-| 新批量操作 | `BatchSqeV2`、`BatchCqeV2`、`BatchPumpV2` |
-| 新设备类型 | `DeviceDescV2`、`DriverMatchRuleV2`、`DriverClassManagerPort`、对应隔离 driver host |
-| 新 DMA 能力 | `DriverGrantBundleV2`、`IommuMapDescV2`、`DeviceAdmissionPort` |
-| 新计划动作 | `OperationManifestV2`、`NativeOperationSpec`、`PLAN_LIFECYCLE_FSM` |
-| 新资源或对象 | `TypedResourceRef`、`GlobalObjectRefV2`、`ObjectVersion`、能力槽位 |
+| 新异步事件 | `AsyncEventKind`、`AsyncSqe`、`AsyncCqe`、`KernelAsyncPort` |
+| 新批量操作 | `BatchSqe`、`BatchCqe`、`BatchPump` |
+| 新设备类型 | `DeviceDesc`、`DriverMatchRule`、`DriverClassManagerPort`、对应隔离 driver host |
+| 新 DMA 能力 | `DriverGrantBundle`、`IommuMapDesc`、`DeviceAdmissionPort` |
+| 新计划动作 | `OperationManifest`、`NativeOperationSpec`、`PLAN_LIFECYCLE_FSM` |
+| 新资源或对象 | `TypedResourceRef`、`GlobalObjectRef`、`ObjectVersion`、能力槽位 |
 | 新回执阶段 | `OperationReceiptLedger`、governance receipt 和现有状态机 |
 | 新共享分发代价模型 | `FanoutCostModel`、`VerifiedPlan` 和统一规划验证器 |
 | 新缓存/逐出策略 | 现有 Ring1 cache/eviction 模块和固定容量测试 |
@@ -172,12 +187,12 @@
 
 ```text
 搜索本地符号：
-FixedRing, MpscBatchRingV2, LocalSpscProducer, SlotMask64,
+FixedRing, MpscBatchRing, LocalSpscProducer, SlotMask64,
 GenSlotPool64, BitSet4096, CachePadded, SeqLockWords,
-NameBucketIndex128, Crc32cHasher, Sha256, AsyncSqeV2, AsyncCqeV2,
-BatchSqeV2, BatchCqeV2, KernelAsyncPort, CapSpace, GenHandle,
-DriverDomainLoop, IommuMapDescV2, DriverGrantBundleV2,
-OperationManifestV2, NativeOperationSpec, PLAN_LIFECYCLE_FSM,
+NameBucketIndex128, Crc32cHasher, Sha256, AsyncSqe, AsyncCqe,
+BatchSqe, BatchCqe, KernelAsyncPort, CapSpace, GenHandle,
+DriverDomainLoop, IommuMapDesc, DriverGrantBundle,
+OperationManifest, NativeOperationSpec, PLAN_LIFECYCLE_FSM,
 FanoutCostModel, VerifiedPlan
 
 阅读入口：
@@ -202,6 +217,8 @@ os/docs-internal/ATG_INTEGRATION.md
 不要把一次临时错误、未经验证的性能猜测、秘密、完整载荷或临时能力写进长期记忆。若本地实现后来变更，记录应标注过期并指向新 SSOT。
 
 ## 9. 当前 GateOS 交接重点
+
+进程工作先查[分级、模式与循环](PROCESS_TOPOLOGY.md)，申请服务时查[服务登记、租约与回收](SERVICE_ACTIVATION.md)。把第 3.1 节对应的反例加入受影响的契约测试，再走真实启动和退出路径。
 
 1. 共享分发继续使用 `FanoutCostModel` 设计路线，先扩展现有 v1，不新建第二套 HPWL 或路径计费。
 2. Ring0 继续使用 `os-abi` 的 ABI、固定环、位图、CRC/SHA、能力、DMA 和异步事件。任何新低阶结构先证明本地类型不适用。

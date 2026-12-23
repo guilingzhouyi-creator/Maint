@@ -104,15 +104,15 @@ impl ConsoleApp {
                     redraw = true;
                     self.console.grid.mark_all_dirty();
                 }
-                let freshness =
-                    DataFreshness::from_u8(typed_table.freshness).unwrap_or(DataFreshness::Live);
+                let freshness = DataFreshness::from_u8(typed_table.freshness)
+                    .unwrap_or(DataFreshness::Unavailable);
                 let ok = typed_table.status == 0;
                 let saw_blocked = typed_table.notice_len > 0
                     && os_abi::utf8::contains_ascii_ci(typed_table.notice_bytes(), b"BLOCKED:");
                 if typed_table.table.col_count > 0 {
-                    self.console.set_last_cmd_ok(ok);
-                    self.console.render_table_with_provenance(
+                    self.console.render_table_with_status_and_provenance(
                         &typed_table.table,
+                        typed_table.status,
                         freshness,
                         typed_table.origin_badge,
                     );

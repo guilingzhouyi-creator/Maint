@@ -112,7 +112,7 @@ pub(crate) fn handle_storage_fs_query(
                     IdlColumnDesc::new("ID", 5),
                     IdlColumnDesc::new("KIND", 11),
                     IdlColumnDesc::new("NAME", 20),
-                    IdlColumnDesc::new("SIZE", 14),
+                    IdlColumnDesc::new("LOGICAL", 14),
                     IdlColumnDesc::new("VER", 5),
                 ],
             );

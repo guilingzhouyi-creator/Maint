@@ -185,13 +185,15 @@ fn schema_driven_param_value_pipe_completion_and_quiet_enter_zero_alloc() {
     );
     assert_eq!(c.input_str(), "sys.status |> where ");
 
-    // 6. Precise parse error messages (not generic invalid syntax).
+    // 6. Precise parse error messages (not generic invalid syntax) & preserved safe draft.
     c.draft.clear();
     for &b in b"storage.growth --window\n" {
         let _ = c.feed_serial_byte(b, 17);
     }
-    assert!(grid_contains(&c, "--flag requires a value"));
+    assert!(grid_contains(&c, "--window requires a value"));
+    assert_eq!(c.input_str(), "storage.growth --window ");
 
+    c.draft.clear();
     for &b in b"storage.mount --volume-id 9999 --target /a\n" {
         let _ = c.feed_serial_byte(b, 18);
     }

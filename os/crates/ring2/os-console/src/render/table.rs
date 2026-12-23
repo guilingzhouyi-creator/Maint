@@ -206,8 +206,32 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         freshness: DataFreshness,
         badge: StreamOriginBadge,
     ) {
+        self.render_table_with_status_and_provenance(table, 0, freshness, badge);
+    }
+
+    /// Render a Ring 1-delivered [`IdlResultTable`] preserving exact wire `status` on active job
+    /// completion and emitting explicit zero-row sample semantics when `table.row_count == 0`.
+    pub fn render_table_with_status_and_provenance(
+        &mut self,
+        table: &IdlResultTable,
+        status: u16,
+        freshness: DataFreshness,
+        badge: StreamOriginBadge,
+    ) {
         self.render_table_inner(table, Some((freshness, badge)));
-        self.finish_active_job(0);
+        if table.row_count == 0 && status == 0 {
+            let title = table.title_str().as_bytes();
+            let hint = if os_abi::utf8::contains_ascii_ci(title, b"PROCESS")
+                || os_abi::utf8::contains_ascii_ci(title, b"SCHED")
+            {
+                "0 matches in this sample (running = executing, runnable = ready to run)"
+            } else {
+                "0 matches in this sample"
+            };
+            self.push_status_line(hint, PAL_TOK_MUTED);
+        }
+        self.set_last_cmd_ok(status == 0);
+        self.finish_active_job(i32::from(status));
         self.advance_to_new_prompt();
     }
 

@@ -4,6 +4,10 @@ Use the [repository workflow](../AGENTS.md#start-here--implementation-and-review
 
 For system-level design, hardware use, driver isolation, human interaction, or AI collaboration, read [the system architecture supplement](docs-internal/SYSTEM_ARCHITECTURE.md) and [the mature implementation reference directory](docs-internal/REFERENCE_IMPLEMENTATIONS.md) before editing. They record what is implemented, what is only a design contract, which mature local and external implementations should be reused, and which hardware or production-provider evidence is still required.
 
+For boot, process, event loop or service work, use [process topology](docs-internal/PROCESS_TOPOLOGY.md) and [service activation](docs-internal/SERVICE_ACTIVATION.md). Distinguish libraries, buildable binaries and running instances. State the boot mode, required functions, execution realm, event consumer, budget and teardown owner. Prove progress with no foreground process and instance-scoped exit before adding clients. Business service requests confer no system role or direct spawn authority.
+
+For desktop, console and SDK work, also read the [terminal lifecycle](docs-internal/TERMINAL_LIFECYCLE.md), then check [shell operations](docs-internal/CONSOLE_ARCHITECTURE.md) and [command output](docs-internal/CONSOLE_PROJECTION.md). The resident Ring2 desktop loop is pending. It will request a separate on-demand terminal process. Keep terminal exit independent of session logout. Verify actual producers and consumers before relying on a full-screen boot demo, a port or a display label.
+
 ## Protect the trust boundary
 
 - Before changing a path, trace caller → validation → state transition → observable effect → cleanup. Identify the privilege level, owner, maximum work and memory, failure result and recovery point. Keep policy, protocol parsing and device-specific work outside the minimal trusted core. Follow the [dependency and source gates](crates/dev/os-gates/src/checks.rs) and driver tiers. Check normal and feature-enabled dependency edges.

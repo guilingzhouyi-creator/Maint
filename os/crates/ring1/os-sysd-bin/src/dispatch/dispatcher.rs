@@ -75,7 +75,8 @@ impl SysdRuntimeState {
         reply.req_seq = req.req_seq;
         let render_epoch = self.stream_ring.render_epoch();
         reply.render_epoch = render_epoch;
-        let freshness = DataFreshness::from_u8(status.freshness).unwrap_or(DataFreshness::Live);
+        let freshness =
+            DataFreshness::from_u8(status.freshness).unwrap_or(DataFreshness::Unavailable);
         reply.freshness = freshness as u8;
         reply.origin_badge =
             StreamOriginBadge::new(req.domain_id, ProcessRealm::GovernanceControl, freshness, 0);

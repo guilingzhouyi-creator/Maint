@@ -158,7 +158,7 @@ impl DiskStorageQueryService {
         out.reset_with_title_bytes(b"STORAGE DISKS & MEDIA PROFILES (disk.list)");
         let _ = out.add_column(IdlColumnDesc::new("DISK", 6));
         let _ = out.add_column(IdlColumnDesc::new("MEDIA", 10));
-        let _ = out.add_column(IdlColumnDesc::new("USED", 14));
+        let _ = out.add_column(IdlColumnDesc::new("ALLOC_USED", 14));
         let _ = out.add_column(IdlColumnDesc::new("CAPACITY", 16));
         let _ = out.add_column(IdlColumnDesc::new("GEN", 5));
         let _ = out.add_column(IdlColumnDesc::new("STATE", 8));
