@@ -91,11 +91,14 @@ pub fn proof_fast_status_128b_seqlock_roundtrip_and_odd_reject() {
 ///    and UTF-8 safe bounded notice truncation.
 #[kani::proof]
 #[kani::unwind(8)]
+// ALLOW_REASON: Sound deterministic CRC32C hasher stub avoids CBMC bit-vector blowup; real CRC32C proved separately.
 #[kani::stub(
     os_abi::codec::Crc32cHasher::write_u32_words,
     crate::stub_hasher_write_u32_words
 )]
+// ALLOW_REASON: Sound deterministic CRC32C step stub avoids CBMC bit-vector blowup; real CRC32C proved separately.
 #[kani::stub(os_abi::codec::crc32c_step_u32, crate::stub_crc32c_step_u32)]
+// ALLOW_REASON: Sound deterministic CRC32C update stub avoids CBMC bit-vector blowup; real CRC32C proved separately.
 #[kani::stub(os_abi::codec::crc32c_update, stub_crc32c_update_fast)]
 pub fn proof_typed_table_reply_crc_and_notice_utf8_bounds() {
     let req_seq: u32 = kani::any();

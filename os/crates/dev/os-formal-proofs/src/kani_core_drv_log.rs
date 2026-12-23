@@ -204,10 +204,12 @@ pub fn proof_s3_fifo_cache_capacity_and_dirty_r2_protection() {
 ///     and retaining sticky anomalies immune to normal log storms.
 #[kani::proof]
 #[kani::unwind(8)]
+// ALLOW_REASON: Sound deterministic CRC32C stub avoids CBMC bit-vector blowup; real CRC32C proved separately.
 #[kani::stub(
     os_abi::codec::Crc32cHasher::write_u32_words,
     crate::stub_hasher_write_u32_words
 )]
+// ALLOW_REASON: Sound deterministic CRC32C step stub avoids CBMC bit-vector blowup; real CRC32C proved separately.
 #[kani::stub(os_abi::codec::crc32c_step_u32, crate::stub_crc32c_step_u32)]
 pub fn proof_dual_tier_log_normal_eviction_and_anomaly_dedup() {
     let subsys: u16 = kani::any();
@@ -318,11 +320,14 @@ impl HardwareDriverAdapter for ProofDummyAdapter {
 ///     `CircuitBreakerCell`, blocks quarantined intake, and restores only on `operator_recover`.
 #[kani::proof]
 #[kani::unwind(10)]
+// ALLOW_REASON: Sound deterministic CRC32C stub avoids CBMC bit-vector blowup; real CRC32C proved separately.
 #[kani::stub(os_abi::codec::crc32c_abi, stub_drv_crc32c_abi)]
+// ALLOW_REASON: Sound deterministic CRC32C hasher stub avoids CBMC bit-vector blowup; real CRC32C proved separately.
 #[kani::stub(
     os_abi::codec::Crc32cHasher::write_u32_words,
     crate::stub_hasher_write_u32_words
 )]
+// ALLOW_REASON: Sound deterministic CRC32C step stub avoids CBMC bit-vector blowup; real CRC32C proved separately.
 #[kani::stub(os_abi::codec::crc32c_step_u32, crate::stub_crc32c_step_u32)]
 pub fn proof_driver_adapter_host_fault_circuit_quarantine() {
     let fault_code: u16 = kani::any();

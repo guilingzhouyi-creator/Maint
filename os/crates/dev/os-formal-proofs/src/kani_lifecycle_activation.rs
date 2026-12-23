@@ -413,6 +413,7 @@ fn proof_session_activation_scope_narrow_evicts_shared_instance() {
 
 #[kani::proof]
 #[kani::unwind(18)]
+// ALLOW_REASON: Sound deterministic CRC32C hasher stub avoids CBMC bit-vector blowup; real CRC32C proved separately.
 #[kani::stub(
     os_abi::codec::Crc32cHasher::write_u32_words,
     crate::stub_hasher_write_u32_words

@@ -374,6 +374,7 @@ pub fn publish_process_table_snapshot(
     dst: &KernelProcessTableSnapshot,
     rt: &os_abi::runtime_telemetry::KernelRuntimeTelemetry,
 ) -> Option<(u64, u32)> {
+    // SAFETY: Single-core BSP read of `.bss` `PROC_TABLE` inside Ring 0 telemetry publication.
     let st = unsafe { &*(&raw const PROC_TABLE) };
     if st.active {
         rt.store_word(0, st.timer_irq_count);

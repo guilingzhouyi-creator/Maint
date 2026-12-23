@@ -1361,8 +1361,11 @@ fn kani_intrusive_cdt_acyclic_and_complete_revocation() {
 
 #[kani::proof]
 #[kani::unwind(26)]
+// ALLOW_REASON: Sound deterministic CRC32C stub avoids CBMC bit-vector blowup; real CRC32C proved separately.
 #[kani::stub(os_abi::codec::crc32c_abi, stub_crc32c_abi)]
+// ALLOW_REASON: Sound deterministic CRC32C update stub avoids CBMC bit-vector blowup; real CRC32C proved separately.
 #[kani::stub(os_abi::codec::crc32c_update, stub_crc32c_update)]
+// ALLOW_REASON: Sound deterministic CRC32C step stub avoids CBMC bit-vector blowup; real CRC32C proved separately.
 #[kani::stub(os_abi::codec::crc32c_step_u32, crate::stub_crc32c_step_u32)]
 fn kani_boot_handoff_page0_clip_and_elf_wx() {
     use os_abi::boot::MemoryMapEntry;
@@ -2236,7 +2239,9 @@ fn kani_device_inventory_bdf_uniqueness_and_seal() {
 
 #[kani::proof]
 #[kani::unwind(12)]
+// ALLOW_REASON: Sound deterministic CRC32C stub avoids CBMC bit-vector blowup; real CRC32C proved separately.
 #[kani::stub(os_abi::codec::crc32c_abi, stub_crc32c_abi)]
+// ALLOW_REASON: Sound deterministic CRC32C words14 stub avoids CBMC bit-vector blowup; real CRC32C proved separately.
 #[kani::stub(
     os_abi::codec::crc32c_words14_seeded,
     crate::stub_crc32c_words14_seeded
