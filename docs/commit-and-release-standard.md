@@ -39,6 +39,11 @@ Verification: <exact command> (PASS)
 | `CS011` | Disallowed internal jargon or numbering labels are rejected. |
 | `CS012` | Text must be UTF-8 without BOM, LF (`\n`) only, and free of local `file:///` URIs. |
 
+> **Trusted bot exemption (`dependabot[bot]`)**: Same-repo PRs opened by `dependabot[bot]`
+> are exempt from `CS007`/`CS008` prose checks in CI while keeping `CS002` header format,
+> `HARM001`/`HARM004` labels, security scans, and tests enforced. Title prefixes such as
+> `build(deps)` are never accepted as exemptions.
+
 ---
 
 ## 2. Dual-Track Merge Routing (`local_main` vs `pull_request`)

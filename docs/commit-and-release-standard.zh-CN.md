@@ -38,6 +38,8 @@ Verification: <实测命令> (PASS)
 | `CS011` | 禁止内部开发编号或未定义缩略术语。 |
 | `CS012` | 文本须为无 BOM UTF-8、仅 LF（`\n`）换行，且禁止本地 `file:///` URI。 |
 
+> **受信任机器人豁免（`dependabot[bot]`）**：仅当 `actor`、`author` 均为 `dependabot[bot]` 且源分支属于本仓时，豁免 CI 中的 `CS007`/`CS008` 正文与 `Verification:` 校验；`CS002` 标题格式、`HARM001`/`HARM004` 标签、安全扫描与测试仍严格执行（绝不按标题前缀豁免）。
+
 ---
 
 ## 2. 双轨统一路由（本地 `main` vs Pull Request）

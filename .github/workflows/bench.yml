@@ -28,15 +28,69 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Detect whether runtime, Cargo, or benchmark inputs changed
+        id: scope
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:EVENT_NAME -ne 'pull_request' -or [string]::IsNullOrWhiteSpace($env:BASE_REF)) {
+            "run_bench=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+          git fetch --no-tags origin $env:BASE_REF
+          $changed = @(git diff --name-only "origin/$($env:BASE_REF)...HEAD" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+          if ($LASTEXITCODE -ne 0 -or $changed.Count -eq 0) {
+            "run_bench=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+          $runBench = $false
+          foreach ($f in $changed) {
+            $norm = ($f -replace '\\', '/').Trim()
+            $isNonRuntime = (
+              $norm -like 'docs/*' -or
+              $norm -like '*.md' -or
+              $norm -eq '.github/PULL_REQUEST_TEMPLATE.md' -or
+              $norm -eq '.github/CODEOWNERS' -or
+              $norm -eq '.github/labels.yml' -or
+              $norm -eq '.github/dependabot.yml' -or
+              ($norm -like '.github/workflows/*' -and $norm -ne '.github/workflows/bench.yml') -or
+              $norm -eq 'typos.toml' -or
+              $norm -eq 'rustfmt.toml' -or
+              $norm -eq '.editorconfig' -or
+              $norm -like 'LICENSE*' -or
+              $norm -like 'COPYING*'
+            )
+            if (-not $isNonRuntime) {
+              $runBench = $true
+              break
+            }
+          }
+          if ($runBench) {
+            Write-Output "Runtime, Cargo, or benchmark files touched ($($changed.Count) changed); running full SLA gate."
+            "run_bench=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          } else {
+            Write-Output "Non-runtime files only ($($changed.Count) changed); skipping 3-layer build & SLA benchmark."
+            "run_bench=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            if (Test-Path env:GITHUB_STEP_SUMMARY) {
+              "### 3-Layer Micro & Sandbox SLA Gate (Skipped)`n`nOnly non-runtime files changed ($($changed.Count) file(s)); skipped release build and 167-metric SLA suite.`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            }
+          }
+
       - name: Install Rust stable toolchain
+        if: steps.scope.outputs.run_bench == 'true'
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Cache Cargo registry & benchmark targets
+        if: steps.scope.outputs.run_bench == 'true'
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: bench-gate
 
       - name: Build isolated stripped release binaries and maint-dev
+        if: steps.scope.outputs.run_bench == 'true'
         run: |
           cargo build --release --locked -p maint-cli --bin maint
           cargo build --release --locked -p maintd-user --bin maintd-user
@@ -44,6 +98,7 @@ jobs:
           cargo build --profile release-dev --locked -p maint-dev --bin maint-dev --features mimalloc-alloc
 
       - name: Enforce baseline anti-relaxation lock & 3-layer micro/sandbox gradient SLA gate
+        if: steps.scope.outputs.run_bench == 'true'
         shell: pwsh
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -61,7 +116,7 @@ jobs:
           .\target\release-dev\maint-dev.exe bench --sandbox-only --exe-path .\target\release\maint.exe --iterations 3 --out-json bench-report.json --out-md bench-report.md
 
       - name: Publish benchmark summary
-        if: always()
+        if: always() && steps.scope.outputs.run_bench == 'true'
         shell: pwsh
         run: |
           if (Test-Path -LiteralPath bench-report.md) {
@@ -69,7 +124,7 @@ jobs:
           }
 
       - name: Upload benchmark artifacts
-        if: always()
+        if: always() && steps.scope.outputs.run_bench == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: windows-bench-report

@@ -182,6 +182,10 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          PR_ACTOR: ${{ github.actor }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO_FULL: ${{ github.repository }}
           PR_CROSS_REPO: ${{ github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           $ErrorActionPreference = 'Stop'
@@ -213,22 +217,28 @@ jobs:
             $revRc = $LASTEXITCODE
           }
           $specRc = 0
-          $prBodyPath = Join-Path $env:RUNNER_TEMP 'maint-pr-body.md'
-          $normalizedBody = ($env:PR_BODY -replace "`r`n", "`n") -replace "`r", "`n"
-          [System.IO.File]::WriteAllText($prBodyPath, $normalizedBody, [System.Text.UTF8Encoding]::new($false))
-          $prBodyOut = .\target\release-dev\maint-dev.exe changelog lint-commit --mode pr-body --title $env:PR_TITLE --file $prBodyPath --format human 2>&1
-          if ($LASTEXITCODE -ne 0) {
-            $specRc = $LASTEXITCODE
-            Write-Output ($prBodyOut -join "`n")
-          }
+          $isTrustedDependabot = ($env:PR_ACTOR -eq 'dependabot[bot]') -and ($env:PR_AUTHOR -eq 'dependabot[bot]') -and ($env:PR_HEAD_REPO -eq $env:REPO_FULL)
+          $prBodyOut = @()
           $rangeOut = @()
-          if (-not [string]::IsNullOrWhiteSpace($env:PR_BASE_SHA) -and -not [string]::IsNullOrWhiteSpace($env:PR_HEAD_SHA)) {
-            $mergeBase = (git merge-base $env:PR_BASE_SHA $env:PR_HEAD_SHA 2>$null | Select-Object -First 1)
-            $rangeStart = if (-not [string]::IsNullOrWhiteSpace($mergeBase)) { $mergeBase.Trim() } else { $env:PR_BASE_SHA }
-            $rangeOut = .\target\release-dev\maint-dev.exe changelog lint-commit --mode commit --range "$rangeStart..$($env:PR_HEAD_SHA)" --format human 2>&1
+          if ($isTrustedDependabot) {
+            Write-Output 'Trusted dependabot[bot] PR detected; exempting CS007/CS008 PR-body and commit-body prose checks (compat/review/SARIF/title still enforced).'
+          } else {
+            $prBodyPath = Join-Path $env:RUNNER_TEMP 'maint-pr-body.md'
+            $normalizedBody = ($env:PR_BODY -replace "`r`n", "`n") -replace "`r", "`n"
+            [System.IO.File]::WriteAllText($prBodyPath, $normalizedBody, [System.Text.UTF8Encoding]::new($false))
+            $prBodyOut = .\target\release-dev\maint-dev.exe changelog lint-commit --mode pr-body --title $env:PR_TITLE --file $prBodyPath --format human 2>&1
             if ($LASTEXITCODE -ne 0) {
               $specRc = $LASTEXITCODE
-              Write-Output ($rangeOut -join "`n")
+              Write-Output ($prBodyOut -join "`n")
+            }
+            if (-not [string]::IsNullOrWhiteSpace($env:PR_BASE_SHA) -and -not [string]::IsNullOrWhiteSpace($env:PR_HEAD_SHA)) {
+              $mergeBase = (git merge-base $env:PR_BASE_SHA $env:PR_HEAD_SHA 2>$null | Select-Object -First 1)
+              $rangeStart = if (-not [string]::IsNullOrWhiteSpace($mergeBase)) { $mergeBase.Trim() } else { $env:PR_BASE_SHA }
+              $rangeOut = .\target\release-dev\maint-dev.exe changelog lint-commit --mode commit --range "$rangeStart..$($env:PR_HEAD_SHA)" --format human 2>&1
+              if ($LASTEXITCODE -ne 0) {
+                $specRc = $LASTEXITCODE
+                Write-Output ($rangeOut -join "`n")
+              }
             }
           }
           $ErrorActionPreference = $prev
@@ -239,9 +249,9 @@ jobs:
             Get-Content -LiteralPath review-summary.md -Raw | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
           }
           if (Test-Path env:GITHUB_STEP_SUMMARY) {
-            $specStatus = if ($specRc -eq 0) { 'PASS' } else { 'FAIL' }
+            $specStatus = if ($isTrustedDependabot) { 'EXEMPT: trusted dependabot[bot]' } elseif ($specRc -eq 0) { 'PASS' } else { 'FAIL' }
             "### Unified Commit & PR Body Specification ($specStatus)`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-            if ($specRc -ne 0) {
+            if (-not $isTrustedDependabot -and $specRc -ne 0) {
               "``````text`n$(($prBodyOut + $rangeOut) -join "`n")`n``````" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
             }
           }
@@ -318,7 +328,17 @@ jobs:
             }
 
             // 3. Bilingual Changelog & security-boundary labeling
-            const isDependabot = (pr.user && pr.user.login === 'dependabot[bot]') || String(pr.title || '').startsWith('build(deps)');
+            // Strictly bind Dependabot exemption to GitHub bot login + same-repo head (never PR title prefix).
+            const isDependabot = Boolean(
+              pr.user &&
+              pr.user.login === 'dependabot[bot]' &&
+              pr.head &&
+              pr.head.repo &&
+              pr.head.repo.full_name === `${owner}/${repo}`
+            );
+            if (isDependabot) {
+              notes.push('Trusted `dependabot[bot]` PR: `CS007`/`CS008` commit/PR-body prose checks are exempt; `HARM001`/`HARM004`, security scans, and tests remain enforced.');
+            }
             if (!isDependabot && names.some(f => f.startsWith('crates/'))) {
               if (!nameSet.has('CHANGELOG.md')) {
                 notes.push('Code under `crates/` changed without editing `CHANGELOG.md` `[Unreleased]` (add user-visible Added/Fixed/Performance/Changed bullets or run `maint-dev changelog sync --approve`).');
