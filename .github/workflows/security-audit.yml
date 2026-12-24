@@ -116,11 +116,28 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_ACTOR: ${{ github.actor }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          REPO_FULL: ${{ github.repository }}
         run: |
           set -euo pipefail
+          is_trusted_dependabot=0
+          if [ "${PR_ACTOR}" = "dependabot[bot]" ] && [ "${PR_AUTHOR}" = "dependabot[bot]" ] && [ "${PR_HEAD_REPO}" = "${REPO_FULL}" ]; then
+            is_trusted_dependabot=1
+            echo "Trusted dependabot[bot] PR detected; exempting CS007/CS008 body/Verification prose while still validating commit headers."
+          fi
           for sha in $(git rev-list --no-merges "${PR_BASE}..${PR_HEAD}"); do
-            msg_file="$(mktemp)"
-            git log -n 1 --format=%B "$sha" > "$msg_file"
-            SKIP_COMMIT_LINT=0 sh .githooks/commit-msg "$msg_file"
-            rm -f "$msg_file"
+            if [ "${is_trusted_dependabot}" -eq 1 ]; then
+              hdr="$(git log -n 1 --format=%s "$sha")"
+              if ! printf '%s\n' "$hdr" | grep -Eq '^(feat|fix|perf|security|refactor|docs|style|test|build|ci|chore)\([A-Za-z0-9._, /-]+\)(!)?: .{6,}$'; then
+                echo "commit-msg [CS002]: invalid header '$hdr' on dependabot commit $sha" >&2
+                exit 1
+              fi
+            else
+              msg_file="$(mktemp)"
+              git log -n 1 --format=%B "$sha" > "$msg_file"
+              SKIP_COMMIT_LINT=0 sh .githooks/commit-msg "$msg_file"
+              rm -f "$msg_file"
+            fi
           done
