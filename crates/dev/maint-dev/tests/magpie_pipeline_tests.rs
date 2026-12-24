@@ -1,5 +1,6 @@
 use maint_dev::git_merge_pr::{
-    PrMergeSnapshot, evaluate_merge_pr_snapshot, validate_co_authored_trailers,
+    PrMergeSnapshot, StatusCheckSummary, evaluate_merge_pr_snapshot, summarize_status_check_rollup,
+    validate_co_authored_trailers,
 };
 use maint_dev::pr_digest::{
     PR_DIGEST_SCHEMA, PR_REVIEW_STICKY_MARKER, PrDigestInput, build_pr_digest, classify_subsystem,
@@ -203,4 +204,114 @@ fn release_verify_checks_highest_semver_and_required_main_runs() {
         json!({"name": "Security & Repo Hygiene", "status": "completed", "conclusion": "success"}),
     ];
     assert_eq!(evaluate_required_main_runs(&ok_runs), "success");
+}
+
+#[test]
+fn summarize_status_check_rollup_deduplicates_superseded_runs() {
+    let checks = vec![
+        // Superseded cancelled run from older workflow run id (lower startedAt & run id)
+        json!({
+            "workflowName": "PR Automated Review",
+            "name": "Conventional PR Title Gate",
+            "status": "COMPLETED",
+            "conclusion": "CANCELLED",
+            "startedAt": "2026-12-24T08:33:51Z",
+            "completedAt": "2026-12-24T08:33:56Z",
+            "detailsUrl": "https://github.com/org/repo/actions/runs/51546586602/job/159308149608"
+        }),
+        // Newer passing run for the same workflow/job (should supersede the cancelled run)
+        json!({
+            "workflowName": "PR Automated Review",
+            "name": "Conventional PR Title Gate",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2026-12-24T08:34:06Z",
+            "completedAt": "2026-12-24T08:34:09Z",
+            "detailsUrl": "https://github.com/org/repo/actions/runs/51546600923/job/159308238135"
+        }),
+        // Reverse order: newer run appears BEFORE older run in array
+        json!({
+            "workflowName": "PR Automated Review",
+            "name": "Clippy SARIF Inline Diff Review",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "startedAt": "2026-12-24T08:34:02Z",
+            "completedAt": "2026-12-24T08:35:18Z",
+            "detailsUrl": "https://github.com/org/repo/actions/runs/51546600923/job/159308237790"
+        }),
+        json!({
+            "workflowName": "PR Automated Review",
+            "name": "Clippy SARIF Inline Diff Review",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2026-12-24T08:33:51Z",
+            "completedAt": "2026-12-24T08:33:59Z",
+            "detailsUrl": "https://github.com/org/repo/actions/runs/51546586602/job/159308149000"
+        }),
+        // Cancelled run with NO newer attempt must still be counted as cancelled
+        json!({
+            "workflowName": "CI",
+            "name": "Standalone Cancelled Job",
+            "status": "COMPLETED",
+            "conclusion": "CANCELLED",
+            "startedAt": "2026-12-24T08:34:00Z",
+            "completedAt": "2026-12-24T08:34:05Z",
+            "detailsUrl": "https://github.com/org/repo/actions/runs/51546586573/job/159308199999"
+        }),
+        // Queued rerun with empty startedAt but higher run_id supersedes prior COMPLETED run
+        json!({
+            "workflowName": "Benchmarks",
+            "name": "3-Layer Micro & Sandbox SLA Gate",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2026-12-24T08:33:59Z",
+            "completedAt": "2026-12-24T08:47:24Z",
+            "detailsUrl": "https://github.com/org/repo/actions/runs/51546586856/job/159308198754"
+        }),
+        json!({
+            "workflowName": "Benchmarks",
+            "name": "3-Layer Micro & Sandbox SLA Gate",
+            "status": "QUEUED",
+            "conclusion": "",
+            "startedAt": "",
+            "completedAt": "",
+            "detailsUrl": "https://github.com/org/repo/actions/runs/51549999999/job/159399999999"
+        }),
+        // Distinct workflow sharing the same job name is tracked separately
+        json!({
+            "workflowName": "Other Workflow",
+            "name": "Conventional PR Title Gate",
+            "status": "COMPLETED",
+            "conclusion": "SKIPPED",
+            "startedAt": "2026-12-24T08:34:00Z",
+            "completedAt": "2026-12-24T08:34:01Z",
+            "detailsUrl": "https://github.com/org/repo/actions/runs/51546599999/job/159308200001"
+        }),
+        // Legacy StatusContext uses `context` and `state`
+        json!({
+            "context": "external/lint",
+            "state": "SUCCESS",
+            "startedAt": "2026-12-24T08:35:00Z"
+        }),
+        // CodeQL check without actions run URL
+        json!({
+            "workflowName": "",
+            "name": "CodeQL",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2026-12-24T08:52:03Z",
+            "completedAt": "2026-12-24T08:52:05Z",
+            "detailsUrl": "https://github.com/org/repo/runs/159317994722"
+        }),
+    ];
+    let summary = summarize_status_check_rollup(&checks);
+    assert_eq!(
+        summary,
+        StatusCheckSummary {
+            passed: 4,
+            failed: 1,
+            pending: 1,
+            cancelled: 1,
+        }
+    );
 }

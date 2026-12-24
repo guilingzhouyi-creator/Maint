@@ -10,6 +10,7 @@ use maint_core::error::MaintError;
 use maint_ops::deploy::resolve_repo_root;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Options for [`run_git_merge_pr`].
@@ -148,6 +149,141 @@ pub fn evaluate_merge_pr_snapshot(
     blockers
 }
 
+/// Aggregated latest-per-check counts derived from GitHub `statusCheckRollup`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StatusCheckSummary {
+    pub passed: usize,
+    pub failed: usize,
+    pub pending: usize,
+    pub cancelled: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CheckCandidate<'a> {
+    idx: usize,
+    run_id: u64,
+    job_id: u64,
+    started_at: &'a str,
+    completed_at: &'a str,
+    status: &'a str,
+    conclusion: &'a str,
+    state: &'a str,
+}
+
+fn parse_github_ids_from_url(url: &str) -> (u64, u64) {
+    let mut run_id = 0u64;
+    let mut job_id = 0u64;
+    let segs: Vec<&str> = url
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .split('/')
+        .collect();
+    for win in segs.windows(2) {
+        match win[0] {
+            "runs" => {
+                if let Ok(id) = win[1].parse::<u64>() {
+                    if segs.contains(&"actions") {
+                        run_id = id;
+                    } else {
+                        job_id = id;
+                    }
+                }
+            }
+            "job" => {
+                if let Ok(id) = win[1].parse::<u64>() {
+                    job_id = id;
+                }
+            }
+            _ => {}
+        }
+    }
+    (run_id, job_id)
+}
+
+fn is_newer_check(cand: &CheckCandidate<'_>, cur: &CheckCandidate<'_>) -> bool {
+    if cand.run_id > 0 && cur.run_id > 0 && cand.run_id != cur.run_id {
+        return cand.run_id > cur.run_id;
+    }
+    if cand.job_id > 0 && cur.job_id > 0 && cand.job_id != cur.job_id {
+        return cand.job_id > cur.job_id;
+    }
+    (cand.started_at, cand.completed_at, cand.idx) > (cur.started_at, cur.completed_at, cur.idx)
+}
+
+/// Deduplicate GitHub `statusCheckRollup` entries by `(workflowName, name|context)` and
+/// tally only the newest attempt per check so superseded cancelled runs do not block merges.
+#[must_use]
+pub fn summarize_status_check_rollup(checks: &[Value]) -> StatusCheckSummary {
+    let mut latest: BTreeMap<(String, String), CheckCandidate<'_>> = BTreeMap::new();
+    let mut anon: Vec<CheckCandidate<'_>> = Vec::new();
+
+    for (idx, c) in checks.iter().enumerate() {
+        let workflow = c.get("workflowName").and_then(Value::as_str).unwrap_or("");
+        // INTEROP_EXTERNAL: GitHub GraphQL statusCheckRollup union emits CheckRun.name or StatusContext.context.
+        let name = c
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| c.get("context").and_then(Value::as_str))
+            .unwrap_or("");
+        let details_url = c.get("detailsUrl").and_then(Value::as_str).unwrap_or("");
+        let (run_id, job_id) = parse_github_ids_from_url(details_url);
+        let cand = CheckCandidate {
+            idx,
+            run_id,
+            job_id,
+            started_at: c.get("startedAt").and_then(Value::as_str).unwrap_or(""),
+            completed_at: c.get("completedAt").and_then(Value::as_str).unwrap_or(""),
+            status: c.get("status").and_then(Value::as_str).unwrap_or(""),
+            conclusion: c.get("conclusion").and_then(Value::as_str).unwrap_or(""),
+            state: c.get("state").and_then(Value::as_str).unwrap_or(""),
+        };
+
+        if name.is_empty() {
+            anon.push(cand);
+            continue;
+        }
+        let key = (workflow.to_owned(), name.to_owned());
+        match latest.get(&key) {
+            Some(cur) if !is_newer_check(&cand, cur) => {}
+            _ => {
+                latest.insert(key, cand);
+            }
+        }
+    }
+
+    let mut summary = StatusCheckSummary::default();
+    for c in latest.into_values().chain(anon) {
+        if !c.status.is_empty() || !c.conclusion.is_empty() {
+            if !c.status.is_empty() && c.status != "COMPLETED" {
+                summary.pending += 1;
+            } else if c.conclusion == "SUCCESS"
+                || c.conclusion == "NEUTRAL"
+                || c.conclusion == "SKIPPED"
+            {
+                summary.passed += 1;
+            } else if c.conclusion == "CANCELLED" {
+                summary.cancelled += 1;
+            } else if !c.conclusion.is_empty() {
+                summary.failed += 1;
+            } else {
+                summary.pending += 1;
+            }
+        } else if !c.state.is_empty() {
+            match c.state {
+                "SUCCESS" => summary.passed += 1,
+                "PENDING" | "EXPECTED" => summary.pending += 1,
+                _ => summary.failed += 1,
+            }
+        }
+    }
+    summary
+}
+
 fn fetch_pr_snapshot(repo_root: &Path, pr_number: u64) -> anyhow::Result<PrMergeSnapshot> {
     let out = hidden_command("gh")
         .current_dir(repo_root)
@@ -185,25 +321,11 @@ fn fetch_pr_snapshot(repo_root: &Path, pr_number: u64) -> anyhow::Result<PrMerge
                 .any(|l| l.get("name").and_then(Value::as_str) == Some("harm-stop"))
         });
 
-    let mut passed = 0usize;
-    let mut failed = 0usize;
-    let mut pending = 0usize;
-    let mut cancelled = 0usize;
-    if let Some(checks) = v.get("statusCheckRollup").and_then(Value::as_array) {
-        for c in checks {
-            let status = c.get("status").and_then(Value::as_str).unwrap_or("");
-            let conc = c.get("conclusion").and_then(Value::as_str).unwrap_or("");
-            if !status.is_empty() && status != "COMPLETED" {
-                pending += 1;
-            } else if conc == "SUCCESS" || conc == "NEUTRAL" || conc == "SKIPPED" {
-                passed += 1;
-            } else if conc == "CANCELLED" {
-                cancelled += 1;
-            } else if !conc.is_empty() {
-                failed += 1;
-            }
-        }
-    }
+    let checks = v
+        .get("statusCheckRollup")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let summary = summarize_status_check_rollup(checks);
 
     Ok(PrMergeSnapshot {
         state: v
@@ -237,10 +359,10 @@ fn fetch_pr_snapshot(repo_root: &Path, pr_number: u64) -> anyhow::Result<PrMerge
             .unwrap_or("")
             .to_owned(),
         commit_messages,
-        checks_passed: passed,
-        checks_failed: failed,
-        checks_pending: pending,
-        checks_cancelled: cancelled,
+        checks_passed: summary.passed,
+        checks_failed: summary.failed,
+        checks_pending: summary.pending,
+        checks_cancelled: summary.cancelled,
         has_harm_stop_label,
     })
 }
