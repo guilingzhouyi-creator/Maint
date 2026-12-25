@@ -191,17 +191,6 @@ impl<const CAP: usize> CommandFoldIndex<CAP> {
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
 {
-    /// Mark whether this console runs as a windowed Desktop child vs standalone System Console.
-    pub fn set_windowed(&mut self, windowed: bool) {
-        self.is_windowed = windowed;
-    }
-
-    #[inline(always)]
-    #[must_use]
-    pub const fn is_windowed(&self) -> bool {
-        self.is_windowed
-    }
-
     /// True iff Ring 1's live `KernelFastStatus` reports the `dev` diagnostics profile is active.
     #[inline(always)]
     #[must_use]

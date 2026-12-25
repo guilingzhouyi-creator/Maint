@@ -1,25 +1,57 @@
-//! Pinned bottom engineering status bar renderer for [`InteractiveConsole`] (`#![no_std]`, 0 heap).
+//! Refactored fullscreen-only bottom telemetry status bar with `Q16.16` staggered modular
+//! assembly reveal animation (`#![no_std]`, `#![forbid(unsafe_code)]`, 0 heap, 0 FPU).
 
 use os_abi::ascii_fmt::{copy_ascii_at, write_u64_dec};
-use os_abi::color_abi::{PAL_CONTEXT_FG, PAL_FG, PAL_LIST_SEL_BG, PAL_TOK_COMMAND};
+use os_abi::color_abi::{PAL_CONTEXT_FG, PAL_FG, PAL_LIST_SEL_BG, PAL_TOK_COMMAND, PAL_TOK_MUTED};
 use os_abi::constants::ABI_PAGE_BYTES;
-use os_abi::locale_abi::{
-    EnglishDefaultLocale, LocaleCatalogPort, MSG_STATUS_HINTS, english_default_message,
-};
+use os_abi::display::render_partition::ANIM_Q16_ONE;
+use os_abi::locale_abi::{EnglishDefaultLocale, LocaleCatalogPort};
 use os_abi::utf8::str_from_fixed;
 
 use crate::session::interactive_console::InteractiveConsole;
 
+#[inline]
+fn reveal_len(full_len: usize, progress_q16: i32) -> usize {
+    if progress_q16 <= 0 {
+        0
+    } else if progress_q16 >= ANIM_Q16_ONE {
+        full_len
+    } else {
+        (((full_len as i32) * (progress_q16 >> 8) + 128) >> 8).min(full_len as i32) as usize
+    }
+}
+
+#[inline(never)]
+fn write_revealed<const C: usize, const R: usize, const N: usize>(
+    grid: &mut crate::render::terminal_grid::TerminalGridSoA<C, R, N>,
+    row: usize,
+    col: usize,
+    buf: &[u8],
+    full_len: usize,
+    prog_q16: i32,
+    fg: u8,
+) -> usize {
+    let shown = reveal_len(full_len, prog_q16);
+    if shown > 0 {
+        grid.write_str_at(row, col, str_from_fixed(buf, shown), fg, PAL_LIST_SEL_BG)
+    } else {
+        col
+    }
+}
+
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
     InteractiveConsole<COLS, ROWS, CELLS>
 {
-    /// Paint the pinned 1-row bottom engineering status bar using neutral English defaults.
     pub fn paint_pinned_status_bar(&mut self) {
         self.paint_pinned_status_bar_with(&EnglishDefaultLocale);
     }
 
-    /// Paint the pinned 1-row bottom engineering status bar (`vr - 1`, `PAL_LIST_SEL_BG` `#313244`).
-    pub fn paint_pinned_status_bar_with(&mut self, locale: &dyn LocaleCatalogPort) {
+    /// Paint fullscreen-only refactored telemetry bar (strictly no-op when `is_windowed == true`).
+    #[cfg_attr(target_os = "none", inline(never))]
+    pub fn paint_pinned_status_bar_with(&mut self, _locale: &dyn LocaleCatalogPort) {
+        if self.is_windowed {
+            return;
+        }
         let vr = self.grid.visible_rows();
         let vc = self.grid.visible_cols();
         if vr < 4 || self.grid.scroll_rows() >= vr {
@@ -27,59 +59,86 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         }
         let bar_row = vr - 1;
         let snap = self.last_fast_status;
-        let epoch = snap.policy_epoch.max(self.policy_epoch);
-        let mut left = [0u8; 112];
-        let mut p = copy_ascii_at(&mut left, 0, " GateOS 0.1.0 | ep:");
-        p = write_u64_dec(&mut left, p, epoch);
-        p = copy_ascii_at(&mut left, p, " | commit:");
-        let used_bytes = snap
+        let mut buf = [0u8; 64];
+        let mut col = 0usize;
+
+        // Module 0: MEM <used>/<total>
+        let mut p = copy_ascii_at(&mut buf, 0, " MEM ");
+        let used = snap
             .mem_committed_pages
             .saturating_mul(ABI_PAGE_BYTES as u64);
-        let total_bytes = snap.mem_total_pages.saturating_mul(ABI_PAGE_BYTES as u64);
-        p = os_abi::units::format_bytes_iec_compact(used_bytes, &mut left, p);
-        if total_bytes > 0 {
-            p = copy_ascii_at(&mut left, p, "/");
-            p = os_abi::units::format_bytes_iec_compact(total_bytes, &mut left, p);
+        let total = snap.mem_total_pages.saturating_mul(ABI_PAGE_BYTES as u64);
+        p = os_abi::units::format_bytes_iec_compact(used, &mut buf, p);
+        if total > 0 {
+            p = copy_ascii_at(&mut buf, p, "/");
+            p = os_abi::units::format_bytes_iec_compact(total, &mut buf, p);
         }
-        p = copy_ascii_at(&mut left, p, " | procs:");
-        p = write_u64_dec(&mut left, p, u64::from(snap.active_procs));
-        p = copy_ascii_at(&mut left, p, " | cpu:");
-        p = write_u64_dec(&mut left, p, u64::from(snap.online_cpus.max(1)));
-        if snap.disks_online > 0 {
-            p = copy_ascii_at(&mut left, p, " | dsk:");
-            p = write_u64_dec(&mut left, p, u64::from(snap.disks_online));
+        col = write_revealed(
+            &mut self.grid,
+            bar_row,
+            col,
+            &buf,
+            p,
+            self.status_bar_anim.module_progress_q16(0),
+            PAL_FG,
+        );
+
+        // Modules 1..3: PROCS / CPU / DSK
+        let mods: [(&str, u64, bool); 3] = [
+            (" PROCS ", u64::from(snap.active_procs), true),
+            (" CPU ", u64::from(snap.online_cpus.max(1)), true),
+            (" DSK ", u64::from(snap.disks_online), snap.disks_online > 0),
+        ];
+        for (i, &(lbl, val, enabled)) in mods.iter().enumerate() {
+            if !enabled {
+                continue;
+            }
+            let n = copy_ascii_at(&mut buf, 0, lbl);
+            let n = write_u64_dec(&mut buf, n, val);
+            let prog = self.status_bar_anim.module_progress_q16(i + 1);
+            if reveal_len(n, prog) == 0 {
+                continue;
+            }
+            if col > 0 && col + 2 < vc {
+                col = self
+                    .grid
+                    .write_str_at(bar_row, col, " |", PAL_TOK_MUTED, PAL_LIST_SEL_BG);
+            }
+            col = write_revealed(&mut self.grid, bar_row, col, &buf, n, prog, PAL_FG);
         }
-        let left_s = str_from_fixed(&left, p);
-        let mut left_end = self
-            .grid
-            .write_str_at(bar_row, 0, left_s, PAL_FG, PAL_LIST_SEL_BG);
+
         if self.scroll_offset > 0 {
-            let mut sb = [0u8; 32];
-            let mut sp = copy_ascii_at(&mut sb, 0, " | SCROLL -");
-            sp = write_u64_dec(&mut sb, sp, self.scroll_offset as u64);
-            sp = copy_ascii_at(&mut sb, sp, "/");
-            sp = write_u64_dec(&mut sb, sp, self.scrollback_len() as u64);
-            left_end = self.grid.write_str_at(
+            let s = copy_ascii_at(&mut buf, 0, " | SCROLL -");
+            let s = write_u64_dec(&mut buf, s, self.scroll_offset as u64);
+            let s = copy_ascii_at(&mut buf, s, "/");
+            let s = write_u64_dec(&mut buf, s, self.scrollback_len() as u64);
+            col = self.grid.write_str_at(
                 bar_row,
-                left_end,
-                str_from_fixed(&sb, sp),
+                col,
+                str_from_fixed(&buf, s),
                 PAL_TOK_COMMAND,
                 PAL_LIST_SEL_BG,
             );
         }
 
-        let hints = locale.resolve(MSG_STATUS_HINTS, english_default_message(MSG_STATUS_HINTS));
-        let hints_cols = hints.chars().count();
-        if vc > left_end + hints_cols {
-            let start_c = vc - hints_cols;
+        let mut wn = copy_ascii_at(&mut buf, 0, "s");
+        wn = write_u64_dec(&mut buf, wn, u64::from(self.active_session_id.max(1)));
+        wn = copy_ascii_at(&mut buf, wn, "/");
+        wn = copy_ascii_at(&mut buf, wn, self.active_workspace_str());
+        wn = copy_ascii_at(&mut buf, wn, " ");
+        let ws_shown = reveal_len(wn, self.status_bar_anim.module_progress_q16(3));
+        if ws_shown > 0 && vc > col + ws_shown + 1 {
+            let start_c = vc - ws_shown;
             self.grid
-                .fill_span(bar_row, left_end, start_c, 0x20, PAL_FG, PAL_LIST_SEL_BG);
-            let end_c =
-                self.grid
-                    .write_str_at(bar_row, start_c, hints, PAL_CONTEXT_FG, PAL_LIST_SEL_BG);
-            self.grid.clear_row_tail(bar_row, end_c, PAL_LIST_SEL_BG);
-        } else {
-            self.grid.clear_row_tail(bar_row, left_end, PAL_LIST_SEL_BG);
+                .fill_span(bar_row, col, start_c, 0x20, PAL_FG, PAL_LIST_SEL_BG);
+            col = self.grid.write_str_at(
+                bar_row,
+                start_c,
+                str_from_fixed(&buf, ws_shown),
+                PAL_CONTEXT_FG,
+                PAL_LIST_SEL_BG,
+            );
         }
+        self.grid.clear_row_tail(bar_row, col, PAL_LIST_SEL_BG);
     }
 }

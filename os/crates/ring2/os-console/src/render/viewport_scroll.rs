@@ -177,39 +177,6 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
         self.grid.mark_all_dirty();
     }
 
-    /// Reconfigure viewport dimensions, optional top window-chrome inset, and UI scale override.
-    pub fn reconfigure_viewport_geometry_scaled(
-        &mut self,
-        fb_w: u16,
-        fb_h: u16,
-        extra_top_px: u16,
-        ui_scale_x100: u16,
-    ) {
-        let base = os_gfx_raster::client_palette_by_preset(
-            os_abi::color_abi::ConsoleThemePreset::from_u16(self.theme.preset_id)
-                .unwrap_or(os_abi::color_abi::ConsoleThemePreset::SlateDark),
-        );
-        self.theme.pad_y_px = base.pad_y_px.saturating_add(extra_top_px);
-        let cm = os_abi::display_scale::ConsoleCellMetrics::for_viewport(fb_w, fb_h, ui_scale_x100);
-        self.grid.set_visible_for_framebuffer_scaled(
-            fb_w,
-            fb_h,
-            self.theme.pad_x_px,
-            self.theme.pad_y_px,
-            cm,
-        );
-        let vr = self.grid.visible_rows();
-        self.grid
-            .set_reserved_bottom_rows(if vr >= 6 { 2 } else { u8::from(vr >= 4) });
-        self.needs_backdrop_flush = true;
-        self.grid.mark_all_dirty();
-    }
-
-    /// Reconfigure viewport dimensions and optional top window-chrome inset (resolution-independent).
-    pub fn reconfigure_viewport_geometry(&mut self, fb_w: u16, fb_h: u16, extra_top_px: u16) {
-        self.reconfigure_viewport_geometry_scaled(fb_w, fb_h, extra_top_px, 0);
-    }
-
     #[inline(always)]
     #[must_use]
     pub const fn theme_preset_id(&self) -> u16 {

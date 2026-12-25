@@ -388,6 +388,7 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             prompt_dirty: false,
             abs_line_counter: 0,
             is_windowed: false,
+            status_bar_anim: crate::session::status_bar_anim::StatusBarAssemblyAnim::ZERO,
         }
     };
 

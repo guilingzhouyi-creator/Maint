@@ -96,6 +96,7 @@ pub struct InteractiveConsole<
     pub(crate) prompt_dirty: bool,
     pub(crate) abs_line_counter: u64,
     pub(crate) is_windowed: bool,
+    pub(crate) status_bar_anim: crate::session::status_bar_anim::StatusBarAssemblyAnim,
 }
 
 impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
@@ -134,9 +135,8 @@ impl<const COLS: usize, const ROWS: usize, const CELLS: usize>
             self.theme.pad_x_px,
             self.theme.pad_y_px,
         );
-        let vr = self.grid.visible_rows();
-        self.grid
-            .set_reserved_bottom_rows(if vr >= 6 { 2 } else { u8::from(vr >= 4) });
+        self.status_bar_anim.complete_immediately();
+        self.apply_bottom_bar_reservation();
         self.switch_session_ref(scope, catalog)?;
         self.reset_fullscreen_header();
         Ok(())

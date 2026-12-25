@@ -74,6 +74,7 @@ impl ConsoleApp {
         force_window_repaint: false,
     };
 
+    #[inline(never)]
     fn dispatch_to_ring1(
         &mut self,
         inv: os_console::console::ParsedIdlInvocation,
@@ -219,11 +220,14 @@ impl Ring2AppCore for ConsoleApp {
         self.console
             .init_in_place_ref(fb_w, fb_h, preset, scope, regions.catalog)?;
         self.console.set_windowed(self.windowed);
+        let title_h = 26u16.saturating_mul(self.ui_scale.clamp(1, 2));
         if self.windowed {
-            let title_h = 26u16.saturating_mul(self.ui_scale.clamp(1, 2));
             self.console
                 .reconfigure_viewport_geometry(fb_w, fb_h, title_h);
             self.console.reset_fullscreen_header();
+        } else {
+            self.console
+                .start_status_bar_assembly(user_monotonic_ticks());
         }
         Ok(())
     }
@@ -346,7 +350,9 @@ impl Ring2AppCore for ConsoleApp {
     }
 
     fn on_idle_tick(&mut self, now_tick: u64) -> bool {
-        self.console.tick_scrollbar_autohide(now_tick)
+        let anim_dirty = self.console.tick_status_bar_assembly(now_tick);
+        let sb_dirty = self.console.tick_scrollbar_autohide(now_tick);
+        anim_dirty || sb_dirty
     }
 
     fn check_watchdog_rerender(&mut self, hb: &StreamRenderHeartbeat) -> Option<u32> {
